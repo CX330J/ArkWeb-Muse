@@ -388,7 +388,7 @@ function buildPlaceholderFingerprint(): MobileUsFingerprint {
     webglVendor: 'Qualcomm',
     webglRenderer: 'Adreno (TM) 740',
     timezone: 'America/New_York',
-    timezoneOffsetMinutes: -300,
+    timezoneOffsetMinutes: 300,
     locale: 'en-US',
     languages: ['en-US', 'en'],
     acceptLanguage: 'en-US,en;q=0.9',
