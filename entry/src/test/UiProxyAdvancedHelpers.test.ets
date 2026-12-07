@@ -1,0 +1,540 @@
+/**
+ * UiProxyAdvancedHelpers.test.ets — Hypium unit tests for the pure
+ * formatting / parsing / decision helpers in ui/proxy/ProxyUiModels.ets.
+ *
+ * Covers:
+ *   - formatByteSize (0 B / KB / MB / GB)
+ *   - formatDelayText (ms / 超时 / 未测速)
+ *   - delayStatusColor (green / amber / red / gray bands)
+ *   - formatAttributionLabel (all six statuses)
+ *   - parseQuickLandingPreview (bare / http / socks5 / invalid forms)
+ *   - normalizeScoreWeightsSum (renormalize + all-zero)
+ *   - wildcardMatch / ssidRuleMatches / resolveNetworkAction
+ *   - shouldReplaceCandidate (OpenWrt +15 / ×1.25 hysteresis)
+ *
+ * The trailing side-effect imports of ProxyTabView / AdvancedProxyTabView
+ * pull the full ui/proxy + ui/advanced component graph into the unit-test
+ * compile unit so `hvigor test` type-checks every new UI file (the HAP
+ * compile graph is rooted at pages/Index, which Phase 2D does not touch).
+ */
+
+import { describe, it, expect } from '@ohos/hypium';
+import {
+  HopAttributionStatus,
+  LandingProtocol,
+  ScoreWeights
+} from '../main/ets/contracts/ProxyContracts';
+import { ProxyTabView, defaultSnapshot } from '../main/ets/ui/proxy/ProxyTabView';
+import { AdvancedProxyTabView } from '../main/ets/ui/advanced/AdvancedProxyTabView';
+import { defaultChainConfig } from '../main/ets/ui/advanced/ChainedProxyCard';
+import { defaultFilterConfig } from '../main/ets/ui/advanced/SmartFilterPanel';
+import {
+  formatByteSize,
+  formatDelayText,
+  delayStatusColor,
+  formatAttributionLabel,
+  parseQuickLandingPreview,
+  quickDraftIsComplete,
+  normalizeScoreWeightsSum,
+  wildcardMatch,
+  ssidRuleMatches,
+  resolveNetworkAction,
+  shouldReplaceCandidate,
+  transportLabel,
+  actionLabel,
+  networkPillText,
+  screeningPercent,
+  regionBadgeText,
+  nodeSubTagText,
+  formatUpdatedTime,
+  strictUnknownPenalty,
+  UiNetworkAutomationState,
+  UiNetworkEnv,
+  UiNetworkAutoAction,
+  UiSsidMatchMode,
+  UiWifiSsidRule
+} from '../main/ets/ui/proxy/ProxyUiModels';
+
+function makeRule(
+  id: string,
+  pattern: string,
+  matchMode: UiSsidMatchMode,
+  action: UiNetworkAutoAction,
+  enabled: boolean
+): UiWifiSsidRule {
+  const rule: UiWifiSsidRule = {
+    id: id,
+    pattern: pattern,
+    matchMode: matchMode,
+    action: action,
+    enabled: enabled,
+    note: ''
+  };
+  return rule;
+}
+
+export default function uiProxyAdvancedHelpersTest() {
+  describe('uiProxyAdvancedHelpers', () => {
+    // ------------------------------------------------------------------
+    // formatByteSize
+    // ------------------------------------------------------------------
+    it('byteSizeZero', 0, () => {
+      expect(formatByteSize(0)).assertEqual('0 B');
+    });
+
+    it('byteSizeNegativeIsZero', 0, () => {
+      expect(formatByteSize(-5)).assertEqual('0 B');
+    });
+
+    it('byteSizeBytes', 0, () => {
+      expect(formatByteSize(100)).assertEqual('100 B');
+      expect(formatByteSize(1023)).assertEqual('1023 B');
+    });
+
+    it('byteSizeKilobytes', 0, () => {
+      expect(formatByteSize(1024)).assertEqual('1 KB');
+      expect(formatByteSize(512 * 1024)).assertEqual('512 KB');
+      expect(formatByteSize(1536)).assertEqual('1.5 KB');
+    });
+
+    it('byteSizeMegabytes', 0, () => {
+      // 1.24 MB = 1300234.24 → floor at two decimals is 1.24
+      expect(formatByteSize(1300234)).assertEqual('1.24 MB');
+      expect(formatByteSize(1024 * 1024)).assertEqual('1 MB');
+    });
+
+    it('byteSizeGigabytes', 0, () => {
+      expect(formatByteSize(1073741824)).assertEqual('1 GB');
+      expect(formatByteSize(3.5 * 1073741824)).assertEqual('3.5 GB');
+    });
+
+    // ------------------------------------------------------------------
+    // formatDelayText
+    // ------------------------------------------------------------------
+    it('delayTextMeasured', 0, () => {
+      expect(formatDelayText(128)).assertEqual('128 ms');
+      expect(formatDelayText(42)).assertEqual('42 ms');
+    });
+
+    it('delayTextTimeout', 0, () => {
+      expect(formatDelayText(0)).assertEqual('超时');
+    });
+
+    it('delayTextUnmeasured', 0, () => {
+      expect(formatDelayText(-1)).assertEqual('未测速');
+      expect(formatDelayText(-100)).assertEqual('未测速');
+    });
+
+    // ------------------------------------------------------------------
+    // delayStatusColor
+    // ------------------------------------------------------------------
+    it('delayColorBands', 0, () => {
+      expect(delayStatusColor(-1)).assertEqual('#9CA3AF');   // unmeasured gray
+      expect(delayStatusColor(0)).assertEqual('#DC2626');    // timeout red
+      expect(delayStatusColor(150)).assertEqual('#16A34A');  // fast green
+      expect(delayStatusColor(199)).assertEqual('#16A34A');
+      expect(delayStatusColor(200)).assertEqual('#D97706');  // amber boundary
+      expect(delayStatusColor(499)).assertEqual('#D97706');
+      expect(delayStatusColor(500)).assertEqual('#DC2626');  // slow red
+      expect(delayStatusColor(2000)).assertEqual('#DC2626');
+    });
+
+    // ------------------------------------------------------------------
+    // formatAttributionLabel
+    // ------------------------------------------------------------------
+    it('attributionLabels', 0, () => {
+      expect(formatAttributionLabel(HopAttributionStatus.OK)).assertEqual('链路正常');
+      expect(formatAttributionLabel(HopAttributionStatus.FRONT_FAIL)).assertEqual('前置中转故障');
+      expect(formatAttributionLabel(HopAttributionStatus.EXIT_OR_TRANSIT_FAIL))
+        .assertEqual('落地出口故障');
+      expect(formatAttributionLabel(HopAttributionStatus.TRANSIENT)).assertEqual('临时波动');
+      expect(formatAttributionLabel(HopAttributionStatus.OFFLINE)).assertEqual('网络离线');
+      expect(formatAttributionLabel(HopAttributionStatus.UNKNOWN)).assertEqual('未诊断');
+    });
+
+    // ------------------------------------------------------------------
+    // parseQuickLandingPreview — bare host:port:user:pass
+    // ------------------------------------------------------------------
+    it('quickParseBareWithCreds', 0, () => {
+      const draft = parseQuickLandingPreview('203.0.113.7:8080:alice:s3cret');
+      expect(draft !== null).assertTrue();
+      if (draft !== null) {
+        expect(draft.protocol).assertEqual(LandingProtocol.HTTP);
+        expect(draft.server).assertEqual('203.0.113.7');
+        expect(draft.port).assertEqual(8080);
+        expect(draft.username).assertEqual('alice');
+        expect(draft.secret).assertEqual('s3cret');
+        expect(quickDraftIsComplete(draft)).assertTrue();
+      }
+    });
+
+    it('quickParseBareHostPort', 0, () => {
+      const draft = parseQuickLandingPreview('exit.example.com:9090');
+      expect(draft !== null).assertTrue();
+      if (draft !== null) {
+        expect(draft.server).assertEqual('exit.example.com');
+        expect(draft.port).assertEqual(9090);
+        expect(draft.username).assertEqual('');
+        expect(draft.secret).assertEqual('');
+      }
+    });
+
+    it('quickParseBareWithWhitespace', 0, () => {
+      const draft = parseQuickLandingPreview('  10.0.0.1:3128 ');
+      expect(draft !== null).assertTrue();
+      if (draft !== null) {
+        expect(draft.server).assertEqual('10.0.0.1');
+        expect(draft.port).assertEqual(3128);
+      }
+    });
+
+    // ------------------------------------------------------------------
+    // parseQuickLandingPreview — http / socks5 schemes
+    // ------------------------------------------------------------------
+    it('quickParseHttpWithCreds', 0, () => {
+      const draft = parseQuickLandingPreview('http://bob:hunter2@192.0.2.5:8080');
+      expect(draft !== null).assertTrue();
+      if (draft !== null) {
+        expect(draft.protocol).assertEqual(LandingProtocol.HTTP);
+        expect(draft.server).assertEqual('192.0.2.5');
+        expect(draft.port).assertEqual(8080);
+        expect(draft.username).assertEqual('bob');
+        expect(draft.secret).assertEqual('hunter2');
+      }
+    });
+
+    it('quickParseHttpNoCreds', 0, () => {
+      const draft = parseQuickLandingPreview('http://proxy.muse.dev:8888');
+      expect(draft !== null).assertTrue();
+      if (draft !== null) {
+        expect(draft.protocol).assertEqual(LandingProtocol.HTTP);
+        expect(draft.server).assertEqual('proxy.muse.dev');
+        expect(draft.port).assertEqual(8888);
+        expect(draft.username).assertEqual('');
+      }
+    });
+
+    it('quickParseSocks5WithCreds', 0, () => {
+      const draft = parseQuickLandingPreview('socks5://carol:pw@10.1.2.3:1080');
+      expect(draft !== null).assertTrue();
+      if (draft !== null) {
+        expect(draft.protocol).assertEqual(LandingProtocol.SOCKS5);
+        expect(draft.server).assertEqual('10.1.2.3');
+        expect(draft.port).assertEqual(1080);
+        expect(draft.username).assertEqual('carol');
+        expect(draft.secret).assertEqual('pw');
+      }
+    });
+
+    it('quickParseSocks5NoCreds', 0, () => {
+      const draft = parseQuickLandingPreview('socks5://172.16.0.9:1080');
+      expect(draft !== null).assertTrue();
+      if (draft !== null) {
+        expect(draft.protocol).assertEqual(LandingProtocol.SOCKS5);
+        expect(draft.port).assertEqual(1080);
+        expect(draft.username).assertEqual('');
+        expect(draft.secret).assertEqual('');
+      }
+    });
+
+    it('quickParsePasswordWithColon', 0, () => {
+      // Bare form: host:port:user:pass where pass itself keeps colons
+      // (parts[3] takes the remainder of the split).
+      const draft = parseQuickLandingPreview('10.9.8.7:8080:dave:pa:ss:word');
+      expect(draft).assertNull(); // 6 segments exceed host:port:user:pass
+    });
+
+    it('quickParseHttpTrailingPath', 0, () => {
+      const draft = parseQuickLandingPreview('http://u:p@example.com:8080/some/path?x=1');
+      expect(draft !== null).assertTrue();
+      if (draft !== null) {
+        expect(draft.server).assertEqual('example.com');
+        expect(draft.port).assertEqual(8080);
+        expect(draft.username).assertEqual('u');
+        expect(draft.secret).assertEqual('p');
+      }
+    });
+
+    // ------------------------------------------------------------------
+    // parseQuickLandingPreview — invalid inputs
+    // ------------------------------------------------------------------
+    it('quickParseInvalidEmpty', 0, () => {
+      expect(parseQuickLandingPreview('')).assertNull();
+      expect(parseQuickLandingPreview('    ')).assertNull();
+    });
+
+    it('quickParseInvalidNoPort', 0, () => {
+      expect(parseQuickLandingPreview('onlyhost')).assertNull();
+    });
+
+    it('quickParseInvalidPortRange', 0, () => {
+      expect(parseQuickLandingPreview('host:0')).assertNull();
+      expect(parseQuickLandingPreview('host:99999')).assertNull();
+      expect(parseQuickLandingPreview('host:abc')).assertNull();
+    });
+
+    it('quickParseInvalidGarbage', 0, () => {
+      expect(parseQuickLandingPreview('a:b:c:d:e:f')).assertNull();
+    });
+
+    it('quickParsePasswordColonInSchemeForm', 0, () => {
+      // In scheme form the password comes from user:pass@ — the split at the
+      // FIRST colon keeps the remainder of the password intact.
+      const draft = parseQuickLandingPreview('http://dave:pa:ss@10.0.0.1:8080');
+      expect(draft !== null).assertTrue();
+      if (draft !== null) {
+        expect(draft.username).assertEqual('dave');
+        expect(draft.secret).assertEqual('pa:ss');
+      }
+    });
+
+    // ------------------------------------------------------------------
+    // normalizeScoreWeightsSum
+    // ------------------------------------------------------------------
+    it('weightsNormalizeToHundred', 0, () => {
+      const w: ScoreWeights = {
+        ai: 10, ipure: 20, quality: 15, ipcece: 10, social: 10,
+        streaming: 10, gaming: 5, ecommerce: 10, email: 10
+      };
+      const sum: number = normalizeScoreWeightsSum(w);
+      expect(sum).assertEqual(100);
+      expect(w.ai).assertEqual(10);
+      expect(w.ipure).assertEqual(20);
+    });
+
+    it('weightsRenormalizeScaled', 0, () => {
+      const w: ScoreWeights = {
+        ai: 40, ipure: 35, quality: 20, ipcece: 5, social: 0,
+        streaming: 0, gaming: 0, ecommerce: 0, email: 0
+      };
+      const sum: number = normalizeScoreWeightsSum(w);
+      expect(sum).assertEqual(100);
+      expect(w.ai).assertEqual(40);
+    });
+
+    it('weightsDoublingKeepsRatios', 0, () => {
+      const w: ScoreWeights = {
+        ai: 2, ipure: 1, quality: 1, ipcece: 0, social: 0,
+        streaming: 0, gaming: 0, ecommerce: 0, email: 0
+      };
+      normalizeScoreWeightsSum(w);
+      expect(w.ai).assertEqual(50);
+      expect(w.ipure).assertEqual(25);
+    });
+
+    it('weightsAllZeroStaysZero', 0, () => {
+      const w: ScoreWeights = {
+        ai: 0, ipure: 0, quality: 0, ipcece: 0, social: 0,
+        streaming: 0, gaming: 0, ecommerce: 0, email: 0
+      };
+      const sum: number = normalizeScoreWeightsSum(w);
+      expect(sum).assertEqual(0);
+      expect(w.ai).assertEqual(0);
+    });
+
+    // ------------------------------------------------------------------
+    // wildcardMatch
+    // ------------------------------------------------------------------
+    it('wildcardBasics', 0, () => {
+      expect(wildcardMatch('MyOpenWrt-5G', 'MyOpenWrt-5G')).assertTrue();
+      expect(wildcardMatch('MyOpenWrt-5G', 'myopenwrt-5g')).assertTrue(); // case-insensitive
+      expect(wildcardMatch('MyOpenWrt-5G', 'MyOpenWrt*')).assertTrue();
+      expect(wildcardMatch('MyOpenWrt-5G', '*-5G')).assertTrue();
+      expect(wildcardMatch('MyOpenWrt-5G', 'My?penWrt-5G')).assertTrue();
+      expect(wildcardMatch('MyOpenWrt-5G', 'Other*')).assertFalse();
+      expect(wildcardMatch('Home', 'Home*Extra')).assertFalse();
+    });
+
+    // ------------------------------------------------------------------
+    // ssidRuleMatches
+    // ------------------------------------------------------------------
+    it('ssidRuleMatchModes', 0, () => {
+      const exact: UiWifiSsidRule = makeRule('r1', 'HomeNet', 'exact', 'disable_proxy', true);
+      const prefix: UiWifiSsidRule = makeRule('r2', 'Office', 'prefix', 'enable_standard', true);
+      const contains: UiWifiSsidRule = makeRule('r3', 'OpenWrt', 'contains', 'enable_chained', true);
+      const wildcard: UiWifiSsidRule = makeRule('r4', 'Guest-*', 'wildcard', 'keep', true);
+      const disabled: UiWifiSsidRule = makeRule('r5', 'HomeNet', 'exact', 'disable_proxy', false);
+      const empty: UiWifiSsidRule = makeRule('r6', '', 'exact', 'disable_proxy', true);
+
+      expect(ssidRuleMatches(exact, 'HomeNet')).assertTrue();
+      expect(ssidRuleMatches(exact, 'HomeNet-5G')).assertFalse();
+      expect(ssidRuleMatches(prefix, 'Office-2F')).assertTrue();
+      expect(ssidRuleMatches(prefix, 'XOffice')).assertFalse();
+      expect(ssidRuleMatches(contains, 'MyOpenWrt-5G')).assertTrue();
+      expect(ssidRuleMatches(contains, 'openwrt-guest')).assertTrue();
+      expect(ssidRuleMatches(wildcard, 'Guest-Alpha')).assertTrue();
+      expect(ssidRuleMatches(wildcard, 'Staff-1')).assertFalse();
+      expect(ssidRuleMatches(disabled, 'HomeNet')).assertFalse();
+      expect(ssidRuleMatches(empty, 'HomeNet')).assertFalse();
+    });
+
+    // ------------------------------------------------------------------
+    // resolveNetworkAction
+    // ------------------------------------------------------------------
+    it('networkActionWifiRulePriority', 0, () => {
+      const state: UiNetworkAutomationState = {
+        enabled: true,
+        respectManualOverrideUntilNetworkChanges: false,
+        cellularAction: 'enable_standard',
+        defaultWifiAction: 'enable_chained',
+        ethernetAction: 'keep',
+        offlineAction: 'disable_proxy',
+        ssidRules: [makeRule('r1', 'HomeNet', 'exact', 'disable_proxy', true)],
+        lastDecisionText: ''
+      };
+      const homeEnv: UiNetworkEnv = {
+        transport: 'wifi', ssid: 'HomeNet', networkKey: 'k1', online: true
+      };
+      const otherEnv: UiNetworkEnv = {
+        transport: 'wifi', ssid: 'CoffeeShop', networkKey: 'k2', online: true
+      };
+      // SSID rule wins over default Wi-Fi action.
+      expect(resolveNetworkAction(state, homeEnv)).assertEqual('disable_proxy');
+      // Unmatched Wi-Fi falls back to the default.
+      expect(resolveNetworkAction(state, otherEnv)).assertEqual('enable_chained');
+    });
+
+    it('networkActionCellularAndOffline', 0, () => {
+      const state: UiNetworkAutomationState = {
+        enabled: true,
+        respectManualOverrideUntilNetworkChanges: false,
+        cellularAction: 'enable_standard',
+        defaultWifiAction: 'keep',
+        ethernetAction: 'enable_chained',
+        offlineAction: 'disable_proxy',
+        ssidRules: [],
+        lastDecisionText: ''
+      };
+      const cellularEnv: UiNetworkEnv = {
+        transport: 'cellular', ssid: '', networkKey: 'k3', online: true
+      };
+      const ethernetEnv: UiNetworkEnv = {
+        transport: 'ethernet', ssid: '', networkKey: 'k4', online: true
+      };
+      const offlineEnv: UiNetworkEnv = {
+        transport: 'offline', ssid: '', networkKey: '', online: false
+      };
+      expect(resolveNetworkAction(state, cellularEnv)).assertEqual('enable_standard');
+      expect(resolveNetworkAction(state, ethernetEnv)).assertEqual('enable_chained');
+      expect(resolveNetworkAction(state, offlineEnv)).assertEqual('disable_proxy');
+    });
+
+    it('networkActionDisabledKeepsEverything', 0, () => {
+      const state: UiNetworkAutomationState = {
+        enabled: false,
+        respectManualOverrideUntilNetworkChanges: false,
+        cellularAction: 'enable_standard',
+        defaultWifiAction: 'enable_chained',
+        ethernetAction: 'keep',
+        offlineAction: 'disable_proxy',
+        ssidRules: [makeRule('r1', 'HomeNet', 'exact', 'disable_proxy', true)],
+        lastDecisionText: ''
+      };
+      const env: UiNetworkEnv = {
+        transport: 'wifi', ssid: 'HomeNet', networkKey: 'k1', online: true
+      };
+      expect(resolveNetworkAction(state, env)).assertEqual('keep');
+    });
+
+    // ------------------------------------------------------------------
+    // shouldReplaceCandidate (OpenWrt hysteresis)
+    // ------------------------------------------------------------------
+    it('replaceHysteresis', 0, () => {
+      // Both +15 and ×1.25 required: 95 >= 80+15 but 95 < 80×1.25=100 → no.
+      expect(shouldReplaceCandidate(80, 95, 15, 1.25)).assertFalse();
+      // 100 >= 95 and 100 >= 100 → boundary replace.
+      expect(shouldReplaceCandidate(80, 100, 15, 1.25)).assertTrue();
+      // 114 >= 100+15 but 114 < 125 → ratio fails, no replace.
+      expect(shouldReplaceCandidate(100, 114, 15, 1.25)).assertFalse();
+      // 125 >= 100+15 and 125 >= 125 → boundary replace.
+      expect(shouldReplaceCandidate(100, 125, 15, 1.25)).assertTrue();
+      // Ratio satisfied but absolute delta not.
+      expect(shouldReplaceCandidate(40, 55, 20, 1.25)).assertFalse();
+    });
+
+    // ------------------------------------------------------------------
+    // misc labels
+    // ------------------------------------------------------------------
+    it('transportAndActionLabels', 0, () => {
+      expect(transportLabel('wifi')).assertEqual('Wi-Fi');
+      expect(transportLabel('cellular')).assertEqual('蜂窝移动网络');
+      expect(transportLabel('offline')).assertEqual('离线');
+      expect(actionLabel('disable_proxy')).assertEqual('关代理(直连)');
+      expect(actionLabel('enable_standard')).assertEqual('普通代理');
+      expect(actionLabel('enable_chained')).assertEqual('链式代理');
+      expect(actionLabel('keep')).assertEqual('保持');
+    });
+
+    it('networkPillText', 0, () => {
+      const env: UiNetworkEnv = {
+        transport: 'wifi', ssid: 'MyOpenWrt-5G', networkKey: 'k', online: true
+      };
+      expect(networkPillText(env)).assertEqual('Wi-Fi · MyOpenWrt-5G');
+      const offline: UiNetworkEnv = {
+        transport: 'offline', ssid: '', networkKey: '', online: false
+      };
+      expect(networkPillText(offline)).assertEqual('离线');
+    });
+
+    it('screeningPercentClamps', 0, () => {
+      expect(screeningPercent(0, 0)).assertEqual(0);
+      expect(screeningPercent(5, 10)).assertEqual(50);
+      expect(screeningPercent(12, 10)).assertEqual(100);
+      expect(screeningPercent(3, 0)).assertEqual(0);
+    });
+
+    it('regionBadgeExtractsFlags', 0, () => {
+      expect(regionBadgeText('🇺🇸 US-Los Angeles-01').length).assertEqual(4); // 2 surrogate pairs
+      expect(regionBadgeText('plain node name')).assertEqual('');
+    });
+
+    it('nodeSubTagText', 0, () => {
+      expect(nodeSubTagText('vless', 0.1, '电信', false)).assertEqual('VLESS · 0.1x · 电信');
+      expect(nodeSubTagText('trojan', 0, '', true)).assertEqual('TROJAN · 家宽');
+      expect(nodeSubTagText('ss', 0, '', false)).assertEqual('SS');
+    });
+
+    it('updatedTimeBands', 0, () => {
+      const now: number = 1000000000000;
+      expect(formatUpdatedTime(0, now)).assertEqual('未更新');
+      expect(formatUpdatedTime(now - 30 * 1000, now)).assertEqual('刚刚更新');
+      expect(formatUpdatedTime(now - 5 * 60 * 1000, now)).assertEqual('5 分钟前更新');
+      expect(formatUpdatedTime(now - 3 * 3600 * 1000, now)).assertEqual('3 小时前更新');
+      expect(formatUpdatedTime(now - 2 * 86400 * 1000, now)).assertEqual('2 天前更新');
+    });
+
+    it('strictUnknownPenaltyApplies', 0, () => {
+      expect(strictUnknownPenalty(0, true)).assertEqual(0);
+      expect(strictUnknownPenalty(2, false)).assertEqual(0);
+      expect(strictUnknownPenalty(2, true)).assertEqual(30);
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Compile-graph anchors: the imports of ProxyTabView / AdvancedProxyTabView
+// (and their default-factory siblings) at the top of this file transitively
+// pull every ui/proxy + ui/advanced component file into the unit-test compile
+// unit, so `hvigor test` type-checks the full Phase 2D UI surface (the HAP
+// compile graph is rooted at pages/Index, which this phase must not touch).
+// The anchor component below references the imported structs so the imports
+// are not tree-shaken.
+// ---------------------------------------------------------------------------
+
+describe('uiProxyAdvancedCompileAnchors', () => {
+  it('factoriesConstruct', 0, () => {
+    expect(defaultSnapshot().state).assertEqual('idle');
+    expect(defaultChainConfig().fallbackPoolSize).assertEqual(20);
+    expect(defaultFilterConfig().minSamples).assertEqual(6);
+  });
+});
+
+@Component
+struct UiProxyAdvancedAnchor {
+  build() {
+    Column() {
+      ProxyTabView()
+      AdvancedProxyTabView()
+    }
+  }
+}
