@@ -101,6 +101,14 @@ import {
   mapUiAutomationState,
   formatDecisionText
 } from './ProxyAutomationMapper';
+import {
+  applyDelaysToNodes,
+  BATCH_PING_CONCURRENCY,
+  DelayBatchCollector,
+  NotificationProfileResolution,
+  resolveNotificationTargetProfile,
+  runBoundedBatch
+} from './CoordinatorHelpers';
 
 const TAG: string = 'AppCoordinator';
 /** Download UI emitter ids (owned by WebDownloadService; string constants). */
@@ -169,7 +177,8 @@ function buildPlaceholderProfile(): MuseAccountProfile {
     webglVendor: 'Qualcomm',
     webglRenderer: 'Adreno (TM) 740',
     timezone: 'America/New_York',
-    timezoneOffsetMinutes: -300,
+    // Date.prototype.getTimezoneOffset() semantics: positive west of UTC.
+    timezoneOffsetMinutes: 300,
     locale: 'en-US',
     languages: ['en-US', 'en'],
     acceptLanguage: 'en-US,en;q=0.9',
@@ -397,30 +406,6 @@ function copyProxySnapshot(source: ProxySnapshot): ProxySnapshot {
   return copy;
 }
 
-function copyProxyNode(source: ProxyNode): ProxyNode {
-  const copy: ProxyNode = {
-    name: source.name,
-    type: source.type,
-    server: source.server,
-    port: source.port,
-    lines: source.lines,
-    airport: source.airport,
-    regionCode: source.regionCode,
-    regionLabel: source.regionLabel,
-    regionTier: source.regionTier,
-    isNativeTag: source.isNativeTag,
-    delayMs: source.delayMs,
-    alive: source.alive
-  };
-  if (source.multiplier !== undefined) {
-    copy.multiplier = source.multiplier;
-  }
-  if (source.ispTag !== undefined) {
-    copy.ispTag = source.ispTag;
-  }
-  return copy;
-}
-
 function copyDownloadState(source: DownloadTaskUiState): DownloadTaskUiState {
   const copy: DownloadTaskUiState = {
     visible: source.visible,
@@ -461,6 +446,8 @@ export class AppCoordinator {
   private pendingUrl: string = '';
   /** Route URL waiting for the post-switch web-host remount. */
   private pendingRouteUrl: string = '';
+  /** Notification tap that arrived before init() / during a profile switch. */
+  private pendingNotificationRouteJson: string = '';
   private downloadEventsBound: boolean = false;
   private downloadCompleted: boolean = false;
 
@@ -589,6 +576,10 @@ export class AppCoordinator {
       this.initialized = true;
       this.publish();
     }
+    // A notification tapped during cold start is replayed only now that the
+    // profile repository and controller wiring exist.
+    this.replayPendingNotificationRoute().catch((): void => {
+    });
   }
 
   private handleProxySnapshot(snap: ProxySnapshot): void {
@@ -829,6 +820,10 @@ export class AppCoordinator {
       this.switching = false;
       this.publish();
     }
+    // A notification tap that arrived mid-remount was stashed (never dropped):
+    // replay it now that the switch lock is released.
+    this.replayPendingNotificationRoute().catch((): void => {
+    });
   }
 
   async createProfile(): Promise<void> {
@@ -879,6 +874,9 @@ export class AppCoordinator {
       this.switching = false;
       this.publish();
     }
+    // Same rule as switchProfile(): a tap stashed mid-remount is replayed.
+    this.replayPendingNotificationRoute().catch((): void => {
+    });
   }
 
   async saveEditedFingerprint(profileId: string, updatedFp: MobileUsFingerprint): Promise<void> {
@@ -1013,31 +1011,75 @@ export class AppCoordinator {
     if (this.batchTesting) {
       return;
     }
+    // Failed pings against a stopped kernel are pure noise: gate first.
+    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+      this.toast('请先开启代理再测速');
+      return;
+    }
     this.batchTesting = true;
     this.publish();
     const targets: Array<ProxyNode> = this.nodes.slice(0, BATCH_PING_LIMIT);
-    for (let i = 0; i < targets.length; i++) {
-      const delay: number = await this.proxyManager.pingNode(targets[i].name);
-      this.applyNodeDelay(targets[i].name, delay);
+    const collector: DelayBatchCollector = new DelayBatchCollector(BATCH_PING_CONCURRENCY);
+    try {
+      await runBoundedBatch<ProxyNode>(targets, BATCH_PING_CONCURRENCY,
+        async (node: ProxyNode, index: number): Promise<void> => {
+          let delay: number = -1;
+          try {
+            delay = await this.proxyManager.pingNode(node.name);
+          } catch (err) {
+            delay = -1;
+          }
+          if (collector.record(node.name, delay)) {
+            this.flushPingBatch(collector);
+          }
+        });
+      // Final flush of any partial batch (targets not a multiple of 6).
+      if (collector.hasPending()) {
+        this.flushPingBatch(collector);
+      }
+    } finally {
+      this.batchTesting = false;
+      this.publish();
     }
-    this.batchTesting = false;
+    this.toast('测速完成：' + this.countAliveNodes(targets).toString() + ' / '
+      + targets.length.toString() + ' 可用');
+  }
+
+  /** Merge one batch of probe delays into `nodes` and publish once. */
+  private flushPingBatch(collector: DelayBatchCollector): void {
+    const delays: Map<string, number> = collector.take();
+    if (delays.size === 0) {
+      return;
+    }
+    this.nodes = applyDelaysToNodes(this.nodes, delays);
     this.publish();
   }
 
-  private applyNodeDelay(nodeName: string, delayMs: number): void {
-    const next: Array<ProxyNode> = [];
-    for (let i = 0; i < this.nodes.length; i++) {
-      const node: ProxyNode = this.nodes[i];
-      if (node.name === nodeName) {
-        const copy: ProxyNode = copyProxyNode(node);
-        copy.delayMs = delayMs;
-        copy.alive = delayMs > 0;
-        next.push(copy);
-      } else {
-        next.push(node);
+  /** Nodes in `targets` that finished alive (positive delay). */
+  private countAliveNodes(targets: Array<ProxyNode>): number {
+    let alive: number = 0;
+    for (let i = 0; i < targets.length; i++) {
+      const match: ProxyNode | null = this.findNodeByName(targets[i].name);
+      if (match !== null && match.alive) {
+        alive++;
       }
     }
-    this.nodes = next;
+    return alive;
+  }
+
+  private findNodeByName(nodeName: string): ProxyNode | null {
+    for (let i = 0; i < this.nodes.length; i++) {
+      if (this.nodes[i].name === nodeName) {
+        return this.nodes[i];
+      }
+    }
+    return null;
+  }
+
+  private applyNodeDelay(nodeName: string, delayMs: number): void {
+    const delays: Map<string, number> = new Map<string, number>();
+    delays.set(nodeName, delayMs);
+    this.nodes = applyDelaysToNodes(this.nodes, delays);
   }
 
   async selectNode(group: string, node: string): Promise<void> {
@@ -1751,24 +1793,33 @@ export class AppCoordinator {
    */
   async handleNotificationRoute(routeJson: string): Promise<void> {
     if (!this.initialized) {
+      // Cold-start race: EntryAbility writes the route before init() has
+      // finished. Stash the LATEST tap and replay it at the end of init().
+      this.pendingNotificationRouteJson = routeJson;
       return;
     }
     const route: NotificationRoute | null = parseNotificationRoute(routeJson);
     if (route === null) {
       return;
     }
-    const repo: ProfileRepository | null = this.repo;
-    let targetId: string = route.profileId;
-    if (targetId.length > 0 && (repo === null || repo.getProfileById(targetId) === null)) {
-      targetId = '';
-      this.toast('目标账号不存在，已回到当前账号');
+    if (this.switching) {
+      // A remount is already in flight: the live controller belongs to the
+      // OLD profile and is about to be torn down, so any navigation here
+      // would be lost. Stash the tap; the switch finally-block replays it.
+      this.pendingNotificationRouteJson = routeJson;
+      return;
     }
-    if (targetId.length > 0 && targetId !== this.activeProfile.id) {
+    const resolution: NotificationProfileResolution = resolveNotificationTargetProfile(
+      this.profiles, this.activeProfile.id, route.profileId);
+    if (resolution.missingTarget) {
+      this.toast('目标账号已不存在，已保留当前账号');
+    }
+    if (resolution.shouldSwitch) {
       // The current controller belongs to the OLD profile and is about to be
       // replaced by the remount; defer the URL until attachController().
       this.pendingRouteUrl = route.url;
-      await this.switchProfile(targetId);
-      if (this.activeProfile.id !== targetId) {
+      await this.switchProfile(resolution.targetProfileId);
+      if (this.activeProfile.id !== resolution.targetProfileId) {
         // Switch failed (busy / deleted): never leave a stale route pending.
         this.pendingRouteUrl = '';
         if (route.url.length > 0) {
@@ -1784,6 +1835,19 @@ export class AppCoordinator {
         .catch((): void => {
         });
     }
+  }
+
+  /**
+   * Replays a notification tap that arrived before init() finished. Runs
+   * after profiles/controller are ready so the switch + navigation are real.
+   */
+  private async replayPendingNotificationRoute(): Promise<void> {
+    const routeJson: string = this.pendingNotificationRouteJson;
+    if (routeJson.length === 0) {
+      return;
+    }
+    this.pendingNotificationRouteJson = '';
+    await this.handleNotificationRoute(routeJson);
   }
 
   handlePermissionRequest(event: OnPermissionRequestEvent): void {

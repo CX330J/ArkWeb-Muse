@@ -697,7 +697,7 @@ function defaultFingerprint(): MobileUsFingerprint {
     screenWidth: 1080, screenHeight: 2400, devicePixelRatio: 2.625,
     hardwareConcurrency: 8, deviceMemory: 8, maxTouchPoints: 5,
     webglVendor: 'Qualcomm', webglRenderer: 'Adreno (TM) 740',
-    timezone: 'America/New_York', timezoneOffsetMinutes: -300,
+    timezone: 'America/New_York', timezoneOffsetMinutes: 300,
     locale: 'en-US', languages: ['en-US', 'en'], acceptLanguage: 'en-US,en;q=0.9',
     seed: 123456789, fingerprintHash: 'deadbeef',
     canvasNoiseEnabled: true, webglNoiseEnabled: true, audioNoiseEnabled: true,
