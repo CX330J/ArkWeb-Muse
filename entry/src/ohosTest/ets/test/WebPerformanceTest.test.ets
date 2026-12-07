@@ -1,21 +1,30 @@
 /**
- * WebPerformanceTest.test.ets — ohosTest coverage for the ArkWeb performance
- * and notification-bridge policy added in the P10 web-perf-opt worktree.
+ * WebPerformanceTest.test.ets — local Hypium coverage for the ArkWeb
+ * performance and notification-bridge policy.
  *
  * Covers:
  *  - WebPerfTracker cold/warm stage timing and numeric sanitization.
  *  - configureControllerPerformance / resolveBfCacheSettings clamping.
- *  - buildScrollSmoothnessScript + isMuseOrigin guard.
+ *  - buildScrollSmoothnessScript (idempotent `__muse_scroll_opt` style) +
+ *    isMuseOrigin guard.
+ *  - RenderAnrPolicy grace period, responding reset, cooldown and
+ *    sliding-window recovery cap.
+ *  - Progress-publish coalescing at 0/25/50/75/100 boundaries.
  *  - MuseNotifyBridge legacy notify(), structured notifyPayload(),
  *    isEnabled()/isForeground() probes and cancel() forwarding.
  *  - javaScriptProxy permission JSON restricted to Muse HTTPS hosts.
  *
- * NOTE: List.test.ets intentionally does not register this suite yet; the
- * main integrator wires it after merging the worker branches.
+ * Mirrored pair: entry/src/test/WebPerformanceTest.test.ets and
+ * entry/src/ohosTest/ets/test/WebPerformanceTest.test.ets — keep both in
+ * sync; only the import paths differ.
  */
 import { describe, it, expect } from '@ohos/hypium';
 import { webview } from '@kit.ArkWeb';
 import {
+  ANR_GRACE_PERIOD_MS,
+  ANR_MAX_RECOVERIES_PER_WINDOW,
+  ANR_RECOVERY_COOLDOWN_MS,
+  ANR_RECOVERY_WINDOW_MS,
   BF_CACHE_DEFAULT_SIZE,
   BF_CACHE_DEFAULT_TTL_SEC,
   BF_CACHE_MAX_SIZE,
@@ -25,6 +34,8 @@ import {
   NOTIFY_BRIDGE_METHOD_LIST,
   PERF_UNAVAILABLE_MS,
   PREWARM_DEBOUNCE_MS,
+  PROGRESS_PUBLISH_THRESHOLDS,
+  RenderAnrPolicy,
   SCROLL_SMOOTHNESS_STYLE_ID,
   WebPerfSnapshot,
   WebPerfTracker,
@@ -36,11 +47,13 @@ import {
   formatPerfLog,
   isMuseOrigin,
   prewarmMuseOrigins,
+  progressBucket,
   resetPrewarmDebounce,
   resolveBfCacheSettings,
   resolveLargestContentfulPaintMs,
   sanitizeDurationMs,
-  shouldPrewarm
+  shouldPrewarm,
+  shouldPublishProgress
 } from '../../../main/ets/web/WebLifecycle';
 import { MuseNotifyBridge } from '../../../main/ets/web/MuseWebHost';
 
@@ -199,16 +212,166 @@ export default function webPerformanceTest() {
       });
     });
 
+    // ---------- Renderer ANR (not-responding) policy ----------
+
+    describe('renderAnrPolicy', () => {
+      it('armsOneGraceTimerPerEpisode', 0, () => {
+        const policy: RenderAnrPolicy = new RenderAnrPolicy();
+        expect(policy.onNotResponding(0, 1000)).assertTrue();
+        // The engine repeats the callback while stuck — no second timer.
+        expect(policy.onNotResponding(0, 1500)).assertFalse();
+        expect(policy.isAwaitingResponse()).assertTrue();
+        // Nothing happens before the deadline; recovery is due at it.
+        expect(policy.onGraceElapsed(1000 + ANR_GRACE_PERIOD_MS - 1)).assertFalse();
+        expect(policy.onGraceElapsed(1000 + ANR_GRACE_PERIOD_MS)).assertTrue();
+        expect(policy.isAwaitingResponse()).assertFalse();
+        expect(policy.getLastReason()).assertEqual(0);
+      });
+
+      it('respondingBeforeGraceCancelsRecovery', 0, () => {
+        const policy: RenderAnrPolicy = new RenderAnrPolicy();
+        policy.onNotResponding(1, 1000);
+        expect(policy.onResponding(2000)).assertTrue();
+        expect(policy.onGraceElapsed(1000 + ANR_GRACE_PERIOD_MS)).assertFalse();
+        expect(policy.isAwaitingResponse()).assertFalse();
+        // A later ANR is a fresh episode and may recover again.
+        expect(policy.onNotResponding(0, 5000)).assertTrue();
+        expect(policy.onGraceElapsed(5000 + ANR_GRACE_PERIOD_MS)).assertTrue();
+        // Responding without a pending episode is a no-op.
+        expect(policy.onResponding(9000)).assertFalse();
+      });
+
+      it('staleGraceTimerDoesNotFireInsideNewEpisode', 0, () => {
+        const policy: RenderAnrPolicy = new RenderAnrPolicy();
+        policy.onNotResponding(0, 1000);
+        policy.onResponding(2000);
+        policy.onNotResponding(0, 2500);
+        // The old timer fires at the first deadline — still inside the
+        // second episode's grace window, so it must not terminate.
+        expect(policy.onGraceElapsed(1000 + ANR_GRACE_PERIOD_MS)).assertFalse();
+        expect(policy.isAwaitingResponse()).assertTrue();
+        expect(policy.onGraceElapsed(2500 + ANR_GRACE_PERIOD_MS)).assertTrue();
+      });
+
+      it('cooldownBlocksImmediateSecondRecovery', 0, () => {
+        const policy: RenderAnrPolicy = new RenderAnrPolicy();
+        policy.onNotResponding(0, 1000);
+        expect(policy.onGraceElapsed(1000 + ANR_GRACE_PERIOD_MS)).assertTrue();
+        const firstRecoveryAt: number = 1000 + ANR_GRACE_PERIOD_MS;
+        policy.onRecoveryPerformed(firstRecoveryAt);
+        expect(policy.getRecoveryCount()).assertEqual(1);
+        // A hang right after recovery is refused: the cooldown protects
+        // against terminate/reload thrash.
+        const secondStart: number = firstRecoveryAt + 1000;
+        policy.onNotResponding(0, secondStart);
+        expect(policy.onGraceElapsed(secondStart + ANR_GRACE_PERIOD_MS)).assertFalse();
+        // Once the cooldown has fully elapsed, recovery is allowed again.
+        const thirdStart: number = firstRecoveryAt + ANR_RECOVERY_COOLDOWN_MS;
+        policy.onNotResponding(0, thirdStart);
+        expect(policy.onGraceElapsed(thirdStart + ANR_GRACE_PERIOD_MS)).assertTrue();
+      });
+
+      it('windowCapBoundsRecoveryStorm', 0, () => {
+        const policy: RenderAnrPolicy = new RenderAnrPolicy();
+        let cursor: number = 1000;
+        for (let i = 0; i < ANR_MAX_RECOVERIES_PER_WINDOW; i++) {
+          policy.onNotResponding(0, cursor);
+          expect(policy.onGraceElapsed(cursor + ANR_GRACE_PERIOD_MS)).assertTrue();
+          policy.onRecoveryPerformed(cursor + ANR_GRACE_PERIOD_MS);
+          cursor = cursor + ANR_GRACE_PERIOD_MS + ANR_RECOVERY_COOLDOWN_MS + 1;
+        }
+        expect(policy.getRecoveryCount()).assertEqual(ANR_MAX_RECOVERIES_PER_WINDOW);
+        // Cap reached inside the window: even a fresh episode is refused.
+        policy.onNotResponding(0, cursor);
+        expect(policy.onGraceElapsed(cursor + ANR_GRACE_PERIOD_MS)).assertFalse();
+        // The sliding window eventually frees a slot (the oldest recovery
+        // leaves), so a genuinely stuck page still self-heals.
+        const afterWindow: number =
+          1000 + ANR_RECOVERY_WINDOW_MS + ANR_GRACE_PERIOD_MS + 1;
+        policy.onNotResponding(0, afterWindow);
+        expect(policy.onGraceElapsed(afterWindow + ANR_GRACE_PERIOD_MS)).assertTrue();
+      });
+
+      it('recoversOnlyAfterGraceAndNotBefore', 0, () => {
+        const policy: RenderAnrPolicy = new RenderAnrPolicy();
+        // Grace timer firing without any ANR report is a no-op.
+        expect(policy.onGraceElapsed(1000)).assertFalse();
+        policy.onNotResponding(0, 2000);
+        expect(policy.onGraceElapsed(2000)).assertFalse();
+        expect(policy.isAwaitingResponse()).assertTrue();
+      });
+    });
+
+    // ---------- Progress-publish coalescing ----------
+
+    describe('progressPublishCoalescing', () => {
+      it('mapsProgressIntoFiveBuckets', 0, () => {
+        expect(PROGRESS_PUBLISH_THRESHOLDS.length).assertEqual(4);
+        expect(progressBucket(0)).assertEqual(0);
+        expect(progressBucket(24)).assertEqual(0);
+        expect(progressBucket(25)).assertEqual(1);
+        expect(progressBucket(49)).assertEqual(1);
+        expect(progressBucket(50)).assertEqual(2);
+        expect(progressBucket(74)).assertEqual(2);
+        expect(progressBucket(75)).assertEqual(3);
+        expect(progressBucket(99)).assertEqual(3);
+        expect(progressBucket(100)).assertEqual(4);
+        // Out-of-range samples clamp instead of throwing.
+        expect(progressBucket(-5)).assertEqual(0);
+        expect(progressBucket(140)).assertEqual(4);
+        expect(progressBucket(Number.NaN)).assertEqual(0);
+      });
+
+      it('publishesOnlyAtBoundaries', 0, () => {
+        expect(shouldPublishProgress(0, 0)).assertFalse();
+        expect(shouldPublishProgress(0, 24)).assertFalse();
+        expect(shouldPublishProgress(24, 25)).assertTrue();
+        expect(shouldPublishProgress(25, 49)).assertFalse();
+        expect(shouldPublishProgress(49, 50)).assertTrue();
+        expect(shouldPublishProgress(50, 74)).assertFalse();
+        expect(shouldPublishProgress(74, 75)).assertTrue();
+        expect(shouldPublishProgress(75, 99)).assertFalse();
+        expect(shouldPublishProgress(99, 100)).assertTrue();
+        expect(shouldPublishProgress(100, 100)).assertFalse();
+        // Navigation restarts / regressions republish once per bucket.
+        expect(shouldPublishProgress(100, 0)).assertTrue();
+        expect(shouldPublishProgress(30, 10)).assertTrue();
+        expect(shouldPublishProgress(40, 30)).assertFalse();
+        expect(shouldPublishProgress(80, 60)).assertTrue();
+      });
+
+      it('monotonicLoadPublishesFourTimes', 0, () => {
+        let published: number = 0;
+        let previous: number = 0;
+        for (let progress = 1; progress <= 100; progress++) {
+          if (shouldPublishProgress(previous, progress)) {
+            published++;
+          }
+          previous = progress;
+        }
+        // 25, 50, 75, 100 — begin/end publish separately in the host.
+        expect(published).assertEqual(4);
+      });
+    });
+
     // ---------- Scroll smoothness script + origin guard ----------
 
     describe('scrollSmoothness', () => {
       it('scriptIsIdempotentCssOnly', 0, () => {
         const script: string = buildScrollSmoothnessScript();
         expect(script.includes('overscroll-behavior-y:contain')).assertTrue();
-        expect(script.includes('-webkit-overflow-scrolling:touch')).assertTrue();
+        expect(script.includes('-webkit-tap-highlight-color:transparent')).assertTrue();
+        expect(script.includes('__muse_scroll_opt')).assertTrue();
         expect(script.includes(SCROLL_SMOOTHNESS_STYLE_ID)).assertTrue();
+        // Repeated onPageEnd injections must hit the getElementById guard
+        // instead of appending a second style node.
+        expect(script.includes('getElementById')).assertTrue();
         expect(script.includes('appendChild')).assertTrue();
         expect(script.includes('<script')).assertFalse();
+      });
+
+      it('styleIdIsStableForIdempotency', 0, () => {
+        expect(SCROLL_SMOOTHNESS_STYLE_ID).assertEqual('__muse_scroll_opt');
       });
 
       it('acceptsMuseHttpsOriginsOnly', 0, () => {

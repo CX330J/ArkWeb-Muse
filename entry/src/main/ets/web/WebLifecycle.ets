@@ -2,9 +2,10 @@
  * WebLifecycle.ets — renderer-crash recovery, BFCache tuning, engine prewarm,
  * web performance timing, scroll-smoothness hinting and bridge policy.
  *
- * Pure, unit-testable policy logic (RenderRecoveryPolicy, WebPerfBudget)
- * plus thin try/catch-guarded helpers around verified `webview.WebviewController`
- * APIs (`setBackForwardCacheOptions` WV:4651, static
+ * Pure, unit-testable policy logic (RenderRecoveryPolicy, RenderAnrPolicy,
+ * WebPerfBudget, progress-publish coalescing) plus thin try/catch-guarded
+ * helpers around verified `webview.WebviewController` APIs
+ * (`setBackForwardCacheOptions` WV:4651, static
  * `prepareForPageLoad` WV:3843, static `enableBackForwardCache` WV:4641).
  *
  * Everything in this file is UI-free so the local/ohos Hypium suites can
@@ -146,6 +147,140 @@ export class RenderRecoveryPolicy {
   /** Whether the caps are exhausted (no more automatic reloads). */
   isRecoveryExhausted(): boolean {
     return this.crashReloads > MAX_CRASH_RELOADS || this.otherReloads > MAX_OTHER_RELOADS;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Renderer ANR (not-responding) policy
+// ---------------------------------------------------------------------------
+
+/**
+ * Grace period granted to a renderer that reported "not responding" before
+ * the host terminates it. The engine fires `onRenderProcessNotResponding`
+ * when an input event or a navigation commit already timed out, so a short
+ * additional wait lets transient jank recover on its own.
+ */
+export const ANR_GRACE_PERIOD_MS: number = 3000;
+/** Minimum gap between two renderer recoveries (anti-thrash). */
+export const ANR_RECOVERY_COOLDOWN_MS: number = 30000;
+/** Sliding window for the recovery cap. */
+export const ANR_RECOVERY_WINDOW_MS: number = 300000;
+/** Maximum renderer recoveries inside one sliding window. */
+export const ANR_MAX_RECOVERIES_PER_WINDOW: number = 3;
+
+/**
+ * Pure policy for `onRenderProcessNotResponding` /
+ * `onRenderProcessResponding` (web.d.ts, @since 12).
+ *
+ * Flow: the engine reports an unresponsive renderer → the host arms one
+ * grace timer → if `onRenderProcessResponding` arrives first the episode is
+ * cancelled; otherwise the host terminates the renderer once (the existing
+ * `onRenderExited` backoff then reloads). Recoveries are bounded by a
+ * cooldown and a sliding-window cap, so a page that reliably hangs cannot
+ * thrash the app with terminate/reload cycles.
+ *
+ * No timers live in this class: the host owns `setTimeout` and calls
+ * `onGraceElapsed`, which keeps every branch unit-testable.
+ */
+export class RenderAnrPolicy {
+  private awaitingResponse: boolean = false;
+  private graceDeadlineMs: number = -1;
+  private recoveries: Array<number> = [];
+  private lastReason: number = -1;
+
+  /**
+   * Feed `onRenderProcessNotResponding`. Returns true when the host should
+   * arm the one-shot grace timer. The engine may fire this callback
+   * repeatedly while the renderer stays stuck; only the first report of an
+   * episode arms a timer.
+   */
+  onNotResponding(reason: number, nowMs: number = Date.now()): boolean {
+    this.lastReason = reason;
+    if (this.awaitingResponse) {
+      return false;
+    }
+    this.awaitingResponse = true;
+    this.graceDeadlineMs = nowMs + ANR_GRACE_PERIOD_MS;
+    return true;
+  }
+
+  /**
+   * Feed `onRenderProcessResponding`. Returns true when this cancelled a
+   * pending episode (the renderer recovered on its own before the grace
+   * timer fired).
+   */
+  onResponding(_nowMs: number = Date.now()): boolean {
+    const cancelled: boolean = this.awaitingResponse;
+    this.awaitingResponse = false;
+    this.graceDeadlineMs = -1;
+    return cancelled;
+  }
+
+  /**
+   * Grace timer fired. True → the host should terminate the stuck renderer
+   * now. False → the renderer responded first, the timer fired early for a
+   * newer episode, or the cooldown/window cap currently forbids recovery.
+   */
+  onGraceElapsed(nowMs: number = Date.now()): boolean {
+    if (!this.awaitingResponse) {
+      return false;
+    }
+    if (nowMs < this.graceDeadlineMs) {
+      return false;
+    }
+    this.awaitingResponse = false;
+    this.graceDeadlineMs = -1;
+    return this.canRecoverNow(nowMs);
+  }
+
+  /** Record a recovery the host actually performed (terminate succeeded). */
+  onRecoveryPerformed(nowMs: number = Date.now()): void {
+    this.pruneRecoveryWindow(nowMs);
+    this.recoveries.push(nowMs);
+  }
+
+  /** True when the cooldown and the sliding-window cap both allow recovery. */
+  canRecoverNow(nowMs: number): boolean {
+    this.pruneRecoveryWindow(nowMs);
+    if (this.recoveries.length >= ANR_MAX_RECOVERIES_PER_WINDOW) {
+      return false;
+    }
+    if (this.recoveries.length > 0) {
+      const last: number = this.recoveries[this.recoveries.length - 1];
+      if (nowMs >= last && (nowMs - last) < ANR_RECOVERY_COOLDOWN_MS) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Whether an ANR episode is waiting for its grace timer / response. */
+  isAwaitingResponse(): boolean {
+    return this.awaitingResponse;
+  }
+
+  /** Recovery timestamps still inside the sliding window (test hook). */
+  getRecoveryCount(): number {
+    return this.recoveries.length;
+  }
+
+  /** Last `RenderProcessNotRespondingReason` value reported (test hook). */
+  getLastReason(): number {
+    return this.lastReason;
+  }
+
+  /** Drop recoveries that fell out of the sliding window. */
+  private pruneRecoveryWindow(nowMs: number): void {
+    const kept: Array<number> = [];
+    for (let i = 0; i < this.recoveries.length; i++) {
+      const at: number = this.recoveries[i];
+      // Future timestamps (clock moved backwards) stay: the cap still
+      // bounds them, and dropping them would allow an unbounded storm.
+      if (nowMs < at || (nowMs - at) < ANR_RECOVERY_WINDOW_MS) {
+        kept.push(at);
+      }
+    }
+    this.recoveries = kept;
   }
 }
 
@@ -381,7 +516,7 @@ export function isMuseOrigin(rawUrl: string): boolean {
 }
 
 /** Idempotency marker for the injected scroll-smoothness style element. */
-export const SCROLL_SMOOTHNESS_STYLE_ID: string = 'muse-scroll-smoothness';
+export const SCROLL_SMOOTHNESS_STYLE_ID: string = '__muse_scroll_opt';
 
 /**
  * Lightweight document-end CSS hint applied on Muse origins only.
@@ -390,18 +525,62 @@ export const SCROLL_SMOOTHNESS_STYLE_ID: string = 'muse-scroll-smoothness';
  * overscroll into HarmonyOS edge gestures (back/home), which otherwise
  * competes with the web scroller and produces visible fling jank. It does
  * NOT alter layout, sticky headers, virtualizers or the bottom nav.
- * `-webkit-overflow-scrolling: touch` is a harmless legacy hint for
- * momentum scrolling. The IIFE is idempotent and swallows its own errors.
+ * `-webkit-tap-highlight-color: transparent` removes the grey tap flash
+ * that otherwise repaints a tapped row before its own pressed state runs.
+ * The `<style id="__muse_scroll_opt">` guard makes repeated onPageEnd
+ * injections idempotent (never duplicates DOM nodes). The IIFE swallows
+ * its own errors.
  */
 export function buildScrollSmoothnessScript(): string {
   return '(function(){try{' +
     'if(document.getElementById("' + SCROLL_SMOOTHNESS_STYLE_ID + '")){return "present";}' +
     'var s=document.createElement("style");' +
     's.id="' + SCROLL_SMOOTHNESS_STYLE_ID + '";' +
-    's.textContent="html,body{overscroll-behavior-y:contain;-webkit-overflow-scrolling:touch;}";' +
+    's.textContent="html,body{overscroll-behavior-y:contain;-webkit-tap-highlight-color:transparent;}";' +
     '(document.head||document.documentElement).appendChild(s);' +
     'return "applied";' +
     '}catch(e){return "error";}})();';
+}
+
+// ---------------------------------------------------------------------------
+// Progress publish coalescing
+// ---------------------------------------------------------------------------
+
+/** Boundaries at which the host republishes load state to its parent. */
+export const PROGRESS_PUBLISH_THRESHOLDS: Array<number> = [25, 50, 75, 100];
+
+/**
+ * Map a progress sample into its publish bucket: 0 (0–24), 1 (25–49),
+ * 2 (50–74), 3 (75–99), 4 (100). Invalid samples clamp into range
+ * instead of throwing.
+ */
+export function progressBucket(progress: number): number {
+  let value: number = progress;
+  if (!Number.isFinite(value)) {
+    value = 0;
+  }
+  if (value < 0) {
+    value = 0;
+  }
+  if (value > 100) {
+    value = 100;
+  }
+  for (let i = 0; i < PROGRESS_PUBLISH_THRESHOLDS.length; i++) {
+    if (value < PROGRESS_PUBLISH_THRESHOLDS[i]) {
+      return i;
+    }
+  }
+  return PROGRESS_PUBLISH_THRESHOLDS.length;
+}
+
+/**
+ * True only when progress crosses a 0/25/50/75/100 boundary. The host
+ * keeps its local @State progress bar live on every sample but forwards
+ * state to the parent only on these transitions (plus onPageBegin /
+ * onPageEnd), cutting parent ArkUI state churn by ~80 % per page load.
+ */
+export function shouldPublishProgress(previousProgress: number, nextProgress: number): boolean {
+  return progressBucket(previousProgress) !== progressBucket(nextProgress);
 }
 
 // ---------------------------------------------------------------------------
