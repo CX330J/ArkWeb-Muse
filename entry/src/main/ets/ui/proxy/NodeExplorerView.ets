@@ -8,10 +8,22 @@
  *   - AvailableOnly CheckBox  → 仅看可用 switch
  *   - search box              → TextInput over name / region / protocol
  * The region strip scrolls sideways on one row — zero wrapping, zero orphans.
+ *
+ * Performance (Round 3A):
+ *   - Filtering / sorting runs ONLY when a watched input actually changes
+ *     (150ms debounced search included), never inside a scroll frame.
+ *   - `filterAndSortNodes` pre-builds one O(1) purity Map instead of a linear
+ *     scan inside every comparator (was O(N² log N)).
+ *   - The list itself is a `LazyForEach` over `NodeExplorerDataSource` with
+ *     `cachedCount(6)`, so only the visible window is built (was eager
+ *     ForEach over up to 200 rows on every build).
+ *   - Region / sort pills are keyed by selection state so a tap repaints the
+ *     two affected chips instantly.
  */
 
 import {
-  ProxyNode
+  ProxyNode,
+  RegionTier
 } from '../../contracts/ProxyContracts';
 import {
   ProxyUiColors,
@@ -38,6 +50,17 @@ class CountryBucket {
   }
 }
 
+/** One friendly sort chip (label + NodeSortMode). */
+class SortOption {
+  readonly label: string;
+  readonly mode: NodeSortMode;
+
+  constructor(label: string, mode: NodeSortMode) {
+    this.label = label;
+    this.mode = mode;
+  }
+}
+
 /** Sort selector values, mirroring CardSort in MainWindow.xaml. */
 export enum NodeSortMode {
   SCORE = 'score',
@@ -48,12 +71,238 @@ export enum NodeSortMode {
   NAME = 'name'
 }
 
+/**
+ * Row cap for the virtualized list. 250 covers the 228-node / 3-airport pool
+ * with no artificial truncation while still bounding pathological subscriptions.
+ */
+export const NODE_LIST_MAX_COUNT: number = 250;
+
+/** Search debounce so filtering never competes with a 120Hz scroll frame. */
+const SEARCH_DEBOUNCE_MS: number = 150;
+
+/** Regions highlighted by dedicated chips; everything else is "其他". */
+const HIGHLIGHTED_REGIONS: Array<string> = ['US', 'JP', 'SG', 'TW', 'HK'];
+
+/**
+ * Builds the O(1) purity lookup once per rebuild. Duplicate node names keep
+ * the last entry; the host emits one entry per node.
+ */
+export function buildPurityScoreMap(entries: Array<NodePurityEntry>): Map<string, number> {
+  const map: Map<string, number> = new Map<string, number>();
+  for (let i = 0; i < entries.length; i++) {
+    const entry: NodePurityEntry = entries[i];
+    map.set(entry.nodeName, entry.compositeScore);
+  }
+  return map;
+}
+
+/** Purity chip value for a node, or -1 when no snapshot exists. */
+function purityScoreOf(purityByName: Map<string, number>, nodeName: string): number {
+  const score: number | undefined = purityByName.get(nodeName);
+  if (score === undefined) {
+    return -1;
+  }
+  return score;
+}
+
+/** Composite score key: purity snapshot if present, else inverse delay. */
+function sortScoreKey(node: ProxyNode, purityByName: Map<string, number>): number {
+  const score: number | undefined = purityByName.get(node.name);
+  if (score !== undefined) {
+    return score;
+  }
+  if (node.delayMs > 0) {
+    return Math.max(0, 100 - Math.floor(node.delayMs / 10));
+  }
+  return 0;
+}
+
+/** Delay sort key: unmeasured last, timeouts last-but-one. */
+function sortDelayKey(node: ProxyNode): number {
+  if (node.delayMs < 0) {
+    return 999999;
+  }
+  if (node.delayMs === 0) {
+    return 999998;
+  }
+  return node.delayMs;
+}
+
+/**
+ * Sorts in place following MainWindow.xaml.cs semantics:
+ *   ipure  → purity desc (missing = -1), then name
+ *   ipcece → purity desc (missing = -1), then name
+ *   current→ current node first, then delay desc
+ *   name   → name asc
+ *   score  → composite (purity snapshot if present, else inverse delay) desc
+ */
+function applyNodeSort(rows: Array<ProxyNode>, sortMode: NodeSortMode,
+  purityByName: Map<string, number>, activeNodeName: string): void {
+  if (sortMode === NodeSortMode.NAME) {
+    rows.sort((a: ProxyNode, b: ProxyNode) => a.name.localeCompare(b.name));
+    return;
+  }
+  if (sortMode === NodeSortMode.DELAY) {
+    rows.sort((a: ProxyNode, b: ProxyNode) => sortDelayKey(a) - sortDelayKey(b));
+    return;
+  }
+  if (sortMode === NodeSortMode.CURRENT) {
+    rows.sort((a: ProxyNode, b: ProxyNode) => {
+      const aActive: number = a.name === activeNodeName ? 1 : 0;
+      const bActive: number = b.name === activeNodeName ? 1 : 0;
+      if (aActive !== bActive) {
+        return bActive - aActive;
+      }
+      return b.delayMs - a.delayMs;
+    });
+    return;
+  }
+  if (sortMode === NodeSortMode.IPURE || sortMode === NodeSortMode.IPCECE) {
+    rows.sort((a: ProxyNode, b: ProxyNode) => {
+      const diff: number = purityScoreOf(purityByName, b.name)
+        - purityScoreOf(purityByName, a.name);
+      if (diff !== 0) {
+        return diff;
+      }
+      return a.name.localeCompare(b.name);
+    });
+    return;
+  }
+  // SCORE: composite (purity snapshot if present, else inverse delay).
+  rows.sort((a: ProxyNode, b: ProxyNode) => {
+    const diff: number = sortScoreKey(b, purityByName) - sortScoreKey(a, purityByName);
+    if (diff !== 0) {
+      return diff;
+    }
+    return a.name.localeCompare(b.name);
+  });
+}
+
+/**
+ * Pure, unit-testable filter + sort used by the view and the data source.
+ * Builds the purity Map ONCE before sorting (O(N + P + N log N)), applies the
+ * WinUI filter predicate (country AND availability AND search containment),
+ * then caps the result at `maxCount` (default 250).
+ */
+export function filterAndSortNodes(
+  nodes: Array<ProxyNode>,
+  purityEntries: Array<NodePurityEntry>,
+  countryKey: string,
+  searchText: string,
+  availableOnly: boolean,
+  sortMode: NodeSortMode,
+  activeNodeName: string,
+  maxCount: number = NODE_LIST_MAX_COUNT
+): Array<ProxyNode> {
+  const purityByName: Map<string, number> = buildPurityScoreMap(purityEntries);
+  const search: string = searchText.trim().toLowerCase();
+  const result: Array<ProxyNode> = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const node: ProxyNode = nodes[i];
+    if (availableOnly && !node.alive) {
+      continue;
+    }
+    if (countryKey !== 'all') {
+      if (countryKey === 'other') {
+        // "其他" = everything outside the five highlighted regions.
+        if (HIGHLIGHTED_REGIONS.indexOf(node.regionCode) >= 0) {
+          continue;
+        }
+      } else if (node.regionCode !== countryKey) {
+        continue;
+      }
+    }
+    if (search.length > 0) {
+      const haystack: string = (node.name + ' ' + node.regionLabel + ' ' + node.type
+        + ' ' + node.server).toLowerCase();
+      if (haystack.indexOf(search) < 0) {
+        continue;
+      }
+    }
+    result.push(node);
+  }
+  applyNodeSort(result, sortMode, purityByName, activeNodeName);
+  if (maxCount >= 0 && result.length > maxCount) {
+    return result.slice(0, maxCount);
+  }
+  return result;
+}
+
+/** Typed placeholder returned by getData for an empty data source. */
+function emptyProxyNode(): ProxyNode {
+  const node: ProxyNode = {
+    name: '',
+    type: '',
+    server: '',
+    port: 0,
+    lines: [],
+    airport: '',
+    regionCode: '',
+    regionLabel: '',
+    regionTier: RegionTier.UNKNOWN,
+    isNativeTag: false,
+    delayMs: -1,
+    alive: false
+  };
+  return node;
+}
+
+/**
+ * LazyForEach data source for the node list. `replaceAll` swaps the whole
+ * snapshot and notifies every registered listener with `onDataReloaded()`;
+ * registration is idempotent per listener instance.
+ */
+export class NodeExplorerDataSource implements IDataSource {
+  private data: Array<ProxyNode> = [];
+  private listeners: Array<DataChangeListener> = [];
+
+  totalCount(): number {
+    return this.data.length;
+  }
+
+  getData(index: number): ProxyNode {
+    if (this.data.length === 0) {
+      return emptyProxyNode();
+    }
+    // LazyForEach only asks for in-range indices; clamp defensively so a
+    // stray negative / fractional / NaN index can never yield undefined.
+    let safeIndex: number = Math.floor(index);
+    if (!isFinite(safeIndex) || safeIndex < 0) {
+      safeIndex = 0;
+    }
+    if (safeIndex >= this.data.length) {
+      safeIndex = this.data.length - 1;
+    }
+    return this.data[safeIndex];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (this.listeners.indexOf(listener) < 0) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const index: number = this.listeners.indexOf(listener);
+    if (index >= 0) {
+      this.listeners.splice(index, 1);
+    }
+  }
+
+  replaceAll(next: Array<ProxyNode>): void {
+    this.data = next.slice();
+    for (let i = 0; i < this.listeners.length; i++) {
+      this.listeners[i].onDataReloaded();
+    }
+  }
+}
+
 @Component
 export struct NodeExplorerView {
   // ---- data ---------------------------------------------------------------
-  @Prop nodes: Array<ProxyNode> = [];
-  @Prop activeNodeName: string = '';
-  @Prop purityEntries: Array<NodePurityEntry> = [];
+  @Prop @Watch('rebuildDataSource') nodes: Array<ProxyNode> = [];
+  @Prop @Watch('rebuildDataSource') activeNodeName: string = '';
+  @Prop @Watch('rebuildDataSource') purityEntries: Array<NodePurityEntry> = [];
 
   // ---- callbacks ----------------------------------------------------------
   onSelectNode: (nodeName: string) => void = () => {};
@@ -61,9 +310,12 @@ export struct NodeExplorerView {
 
   // ---- filter state -------------------------------------------------------
   @State searchText: string = '';
-  @State countryKey: string = 'all';
-  @State availableOnly: boolean = false;
-  @State sortMode: NodeSortMode = NodeSortMode.SCORE;
+  @State @Watch('rebuildDataSource') debouncedSearch: string = '';
+  @State @Watch('rebuildDataSource') countryKey: string = 'all';
+  @State @Watch('rebuildDataSource') availableOnly: boolean = false;
+  @State @Watch('rebuildDataSource') sortMode: NodeSortMode = NodeSortMode.SCORE;
+  /** Row count after filtering, mirrored from the data source for the empty state. */
+  @State resultCount: number = 0;
 
   private buckets: Array<CountryBucket> = [
     new CountryBucket('all', '全部', ''),
@@ -75,106 +327,57 @@ export struct NodeExplorerView {
     new CountryBucket('other', '其他', '')
   ];
 
-  /**
-   * Applies the WinUI filter predicate:
-   *   country match AND availability AND search containment,
-   * then the WinUI sort order.
-   */
-  private filteredNodes(): Array<ProxyNode> {
-    const search: string = this.searchText.trim().toLowerCase();
-    const result: Array<ProxyNode> = [];
-    for (let i = 0; i < this.nodes.length; i++) {
-      const node: ProxyNode = this.nodes[i];
-      if (this.availableOnly && !node.alive) {
-        continue;
-      }
-      if (this.countryKey !== 'all') {
-        if (this.countryKey === 'other') {
-          // "其他" = everything outside the five highlighted regions.
-          if (node.regionCode === 'US' || node.regionCode === 'JP'
-            || node.regionCode === 'SG' || node.regionCode === 'TW'
-            || node.regionCode === 'HK') {
-            continue;
-          }
-        } else if (node.regionCode !== this.countryKey) {
-          continue;
-        }
-      }
-      if (search.length > 0) {
-        const haystack: string = (node.name + ' ' + node.regionLabel + ' ' + node.type
-          + ' ' + node.server).toLowerCase();
-        if (haystack.indexOf(search) < 0) {
-          continue;
-        }
-      }
-      result.push(node);
+  private sortOptions: Array<SortOption> = [
+    new SortOption('推荐', NodeSortMode.SCORE),
+    new SortOption('延迟', NodeSortMode.DELAY),
+    new SortOption('纯净度', NodeSortMode.IPURE),
+    new SortOption('稳定性', NodeSortMode.IPCECE)
+  ];
+
+  private dataSource: NodeExplorerDataSource = new NodeExplorerDataSource();
+  /** O(1) purity lookup for row chips, rebuilt alongside the row snapshot. */
+  private purityByName: Map<string, number> = new Map<string, number>();
+  private searchDebounceTimer: number = -1;
+
+  aboutToAppear(): void {
+    this.rebuildDataSource();
+  }
+
+  aboutToDisappear(): void {
+    this.clearSearchDebounce();
+  }
+
+  private clearSearchDebounce(): void {
+    if (this.searchDebounceTimer !== -1) {
+      clearTimeout(this.searchDebounceTimer);
+      this.searchDebounceTimer = -1;
     }
-    this.applySort(result);
-    // Hard cap keeps the List pragmatic on very large subscriptions.
-    if (result.length > 200) {
-      return result.slice(0, 200);
-    }
-    return result;
+  }
+
+  private scheduleSearchDebounce(value: string): void {
+    this.clearSearchDebounce();
+    this.searchDebounceTimer = setTimeout(() => {
+      this.searchDebounceTimer = -1;
+      this.debouncedSearch = value;
+    }, SEARCH_DEBOUNCE_MS);
   }
 
   /**
-   * Sorts in place following MainWindow.xaml.cs semantics:
-   *   ipure  → VisibleIppure desc, then id
-   *   ipcece → Ping0 desc, then id
-   *   current→ current node first, then score desc
-   *   name   → name asc
-   *   score  → composite score desc, then name
+   * Single rebuild path: filters + sorts OFF the scroll frame, swaps the
+   * LazyForEach snapshot and refreshes the purity chip lookup.
    */
-  private applySort(rows: Array<ProxyNode>): void {
-    if (this.sortMode === NodeSortMode.NAME) {
-      rows.sort((a: ProxyNode, b: ProxyNode) => a.name.localeCompare(b.name));
-      return;
-    }
-    if (this.sortMode === NodeSortMode.DELAY) {
-      rows.sort((a: ProxyNode, b: ProxyNode) => sortDelayKey(a) - sortDelayKey(b));
-      return;
-    }
-    if (this.sortMode === NodeSortMode.CURRENT) {
-      rows.sort((a: ProxyNode, b: ProxyNode) => {
-        const aActive: number = a.name === this.activeNodeName ? 1 : 0;
-        const bActive: number = b.name === this.activeNodeName ? 1 : 0;
-        if (aActive !== bActive) {
-          return bActive - aActive;
-        }
-        return b.delayMs - a.delayMs;
-      });
-      return;
-    }
-    if (this.sortMode === NodeSortMode.IPURE || this.sortMode === NodeSortMode.IPCECE) {
-      rows.sort((a: ProxyNode, b: ProxyNode) => {
-        const diff: number = this.purityFor(b.name) - this.purityFor(a.name);
-        if (diff !== 0) {
-          return diff;
-        }
-        return a.name.localeCompare(b.name);
-      });
-      return;
-    }
-    // SCORE: composite (purity snapshot if present, else inverse delay).
-    rows.sort((a: ProxyNode, b: ProxyNode) => {
-      const diff: number = sortScoreKey(b, this.purityEntries)
-        - sortScoreKey(a, this.purityEntries);
-      if (diff !== 0) {
-        return diff;
-      }
-      return a.name.localeCompare(b.name);
-    });
+  private rebuildDataSource(): void {
+    this.purityByName = buildPurityScoreMap(this.purityEntries);
+    const rows: Array<ProxyNode> = filterAndSortNodes(this.nodes, this.purityEntries,
+      this.countryKey, this.debouncedSearch, this.availableOnly, this.sortMode,
+      this.activeNodeName, NODE_LIST_MAX_COUNT);
+    this.dataSource.replaceAll(rows);
+    this.resultCount = rows.length;
   }
 
   /** Purity chip value for a node, or -1 when no snapshot exists. */
   private purityFor(nodeName: string): number {
-    for (let i = 0; i < this.purityEntries.length; i++) {
-      const entry: NodePurityEntry = this.purityEntries[i];
-      if (entry.nodeName === nodeName) {
-        return entry.compositeScore;
-      }
-    }
-    return -1;
+    return purityScoreOf(this.purityByName, nodeName);
   }
 
   @Builder
@@ -330,7 +533,8 @@ export struct NodeExplorerView {
 
   build() {
     Column({ space: 8 }) {
-      // Search box (WinUI: name/id/slot containment)
+      // Search box (WinUI: name/id/slot containment). The text echoes
+      // immediately; filtering follows 150ms later via debouncedSearch.
       TextInput({ placeholder: '搜索节点名 / 地区 / 协议...', text: this.searchText })
         .fontSize(13)
         .height(38)
@@ -339,14 +543,17 @@ export struct NodeExplorerView {
         .borderRadius(10)
         .onChange((value: string) => {
           this.searchText = value;
+          this.scheduleSearchDebounce(value);
         })
 
       // Country filter: ONE horizontal row — pills scroll sideways, never wrap.
+      // Selection-aware keys repaint the affected chips on tap.
       Scroll() {
         Row({ space: 6 }) {
           ForEach(this.buckets, (bucket: CountryBucket) => {
             this.regionPill(bucket)
-          }, (bucket: CountryBucket) => bucket.key)
+          }, (bucket: CountryBucket) =>
+            bucket.key + (this.countryKey === bucket.key ? '_on' : '_off'))
         }
       }
       .scrollable(ScrollDirection.Horizontal)
@@ -371,10 +578,10 @@ export struct NodeExplorerView {
       // Friendly sort pills: one horizontal row, zero wrapping.
       Scroll() {
         Row({ space: 6 }) {
-          this.sortPill('推荐', NodeSortMode.SCORE)
-          this.sortPill('延迟', NodeSortMode.DELAY)
-          this.sortPill('纯净度', NodeSortMode.IPURE)
-          this.sortPill('稳定性', NodeSortMode.IPCECE)
+          ForEach(this.sortOptions, (option: SortOption) => {
+            this.sortPill(option.label, option.mode)
+          }, (option: SortOption) =>
+            option.mode + (this.sortMode === option.mode ? '_on' : '_off'))
         }
       }
       .scrollable(ScrollDirection.Horizontal)
@@ -383,8 +590,8 @@ export struct NodeExplorerView {
       .height(32)
       .width('100%')
 
-      // Node list
-      if (this.filteredNodes().length === 0) {
+      // Node list: virtualized, only the visible window (+6 cached) is built.
+      if (this.resultCount === 0) {
         Text('暂无节点')
           .fontSize(13)
           .fontColor(ProxyUiColors.textSecondary(isNodeDark()))
@@ -393,13 +600,16 @@ export struct NodeExplorerView {
           .textAlign(TextAlign.Center)
       } else {
         List({ space: 6 }) {
-          ForEach(this.filteredNodes(), (node: ProxyNode) => {
+          LazyForEach(this.dataSource, (node: ProxyNode) => {
             ListItem() {
               this.nodeRow(node)
             }
-          }, (node: ProxyNode) => node.name)
+          }, (node: ProxyNode) => node.name + '_' + node.delayMs.toString() + '_'
+            + (node.alive ? '1' : '0') + '_'
+            + (node.name === this.activeNodeName ? 'a' : 'i'))
         }
         .width('100%')
+        .cachedCount(6)
         .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.Spring)
       }
@@ -444,29 +654,4 @@ function latencyDotColor(delayMs: number): string {
     return ProxyUiColors.warn(isNodeDark());
   }
   return isNodeDark() ? '#FB923C' : '#EA580C';
-}
-
-/** Delay sort key: unmeasured last, timeouts last-but-one. */
-function sortDelayKey(node: ProxyNode): number {
-  if (node.delayMs < 0) {
-    return 999999;
-  }
-  if (node.delayMs === 0) {
-    return 999998;
-  }
-  return node.delayMs;
-}
-
-/** Composite score key: purity snapshot if present, else inverse delay. */
-function sortScoreKey(node: ProxyNode, purityEntries: Array<NodePurityEntry>): number {
-  for (let i = 0; i < purityEntries.length; i++) {
-    const entry: NodePurityEntry = purityEntries[i];
-    if (entry.nodeName === node.name) {
-      return entry.compositeScore;
-    }
-  }
-  if (node.delayMs > 0) {
-    return Math.max(0, 100 - Math.floor(node.delayMs / 10));
-  }
-  return 0;
 }

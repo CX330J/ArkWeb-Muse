@@ -17,6 +17,7 @@
  * The ring replaces the old separate status dot: smaller, sleeker and less
  * intrusive while still communicating proxy health at a glance.
  */
+import { curves } from '@kit.ArkUI';
 import { ProxyMode, ProxyRuntimeState } from '../../contracts/ProxyContracts';
 import {
   Palette,
@@ -193,12 +194,12 @@ export struct EdgeControlPill {
   @Prop activeDelayMs: number = 0;
   /** Current color mode. */
   @Prop isDark: boolean = false;
-  /** Top safe-area inset (vp). */
-  @Prop topInsetVp: number = 0;
-  /** Bottom safe-area inset (vp). */
-  @Prop bottomInsetVp: number = 0;
-  /** Full screen height (vp). */
-  @Prop screenHeightVp: number = 0;
+  /** Top safe-area inset (vp). Fold/unfold changes re-clamp the pill. */
+  @Prop @Watch('reclampForBounds') topInsetVp: number = 0;
+  /** Bottom safe-area inset (vp). Fold/unfold changes re-clamp the pill. */
+  @Prop @Watch('reclampForBounds') bottomInsetVp: number = 0;
+  /** Full screen height (vp). Rotation / resize re-clamps the pill. */
+  @Prop @Watch('reclampForBounds') screenHeightVp: number = 0;
   /** Persisted top position from the last cold start (vp). */
   @Prop initialTopVp: number = 120;
 
@@ -229,6 +230,16 @@ export struct EdgeControlPill {
     return getPalette(this.isDark);
   }
 
+  /**
+   * Re-clamps the pill into the visible safe area whenever the window bounds
+   * change (fold/unfold, rotation, inset updates) so it never drifts
+   * off-screen between cold starts.
+   */
+  private reclampForBounds(): void {
+    this.fabTopVp = clampFabTop(this.fabTopVp, this.topInsetVp, this.bottomInsetVp,
+      this.screenHeightVp, PILL_HEIGHT_VP);
+  }
+
   private pillSurfaceColor(): string {
     // Clean solid high-opacity surface in both themes (no blur, no glow).
     if (this.isDark) {
@@ -249,7 +260,10 @@ export struct EdgeControlPill {
     this.clearAutoCollapse();
     this.autoCollapseTimer = setTimeout(() => {
       this.autoCollapseTimer = -1;
-      this.getUIContext().animateTo({ duration: PILL_ANIM_MS, curve: Curve.EaseOut }, () => {
+      this.getUIContext().animateTo({
+        duration: PILL_ANIM_MS,
+        curve: curves.responsiveSpringMotion(0.32, 0.88)
+      }, () => {
         this.expanded = false;
       });
     }, AUTO_COLLAPSE_MS);
@@ -262,13 +276,19 @@ export struct EdgeControlPill {
   private handleTap(): void {
     if (this.expanded) {
       this.clearAutoCollapse();
-      this.getUIContext().animateTo({ duration: PILL_ANIM_MS, curve: Curve.EaseOut }, () => {
+      this.getUIContext().animateTo({
+        duration: PILL_ANIM_MS,
+        curve: curves.responsiveSpringMotion(0.32, 0.88)
+      }, () => {
         this.expanded = false;
       });
       this.onOpenHub();
       return;
     }
-    this.getUIContext().animateTo({ duration: PILL_ANIM_MS, curve: Curve.EaseOut }, () => {
+    this.getUIContext().animateTo({
+      duration: PILL_ANIM_MS,
+      curve: curves.responsiveSpringMotion(0.32, 0.88)
+    }, () => {
       this.expanded = true;
     });
     this.scheduleAutoCollapse();

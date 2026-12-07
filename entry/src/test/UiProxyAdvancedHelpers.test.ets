@@ -22,8 +22,17 @@ import { describe, it, expect } from '@ohos/hypium';
 import {
   HopAttributionStatus,
   LandingProtocol,
+  ProxyNode,
+  RegionTier,
   ScoreWeights
 } from '../main/ets/contracts/ProxyContracts';
+import {
+  filterAndSortNodes,
+  NodeExplorerDataSource,
+  NodePurityEntry,
+  NodeSortMode
+} from '../main/ets/ui/proxy/NodeExplorerView';
+import { clampFabTop } from '../main/ets/ui/shell/EdgeControlPill';
 import { ProxyTabView, defaultSnapshot } from '../main/ets/ui/proxy/ProxyTabView';
 import { AdvancedProxyTabView } from '../main/ets/ui/advanced/AdvancedProxyTabView';
 import { defaultChainConfig } from '../main/ets/ui/advanced/ChainedProxyCard';
@@ -71,6 +80,100 @@ function makeRule(
     note: ''
   };
   return rule;
+}
+
+/** Typed ProxyNode fixture for the node-explorer filter/sort/data-source tests. */
+function makeNode(name: string, regionCode: string, delayMs: number, alive: boolean): ProxyNode {
+  const node: ProxyNode = {
+    name: name,
+    type: 'vless',
+    server: name.toLowerCase() + '.example.com',
+    port: 443,
+    lines: [],
+    airport: 'unit-test',
+    regionCode: regionCode,
+    regionLabel: regionCode + ' Region',
+    regionTier: RegionTier.SUPPORTED,
+    isNativeTag: false,
+    delayMs: delayMs,
+    alive: alive
+  };
+  return node;
+}
+
+/** Typed purity snapshot fixture. */
+function makePurity(nodeName: string, score: number): NodePurityEntry {
+  const entry: NodePurityEntry = {
+    nodeName: nodeName,
+    compositeScore: score
+  };
+  return entry;
+}
+
+/** Builds `count` name-sortable nodes ("n000", "n001", ...). */
+function makeNumberedNodes(count: number): Array<ProxyNode> {
+  const nodes: Array<ProxyNode> = [];
+  for (let i = 0; i < count; i++) {
+    let digits: string = i.toString();
+    while (digits.length < 3) {
+      digits = '0' + digits;
+    }
+    nodes.push(makeNode('n' + digits, 'US', 100, true));
+  }
+  return nodes;
+}
+
+/**
+ * DataChangeListener double: counts `onDataReloaded` notifications and keeps
+ * the full interface surface implemented (required by ArkTS `implements`).
+ */
+class RecordingDataListener implements DataChangeListener {
+  reloadCount: number = 0;
+  addCount: number = 0;
+  moveCount: number = 0;
+  deleteCount: number = 0;
+  changeCount: number = 0;
+  datasetChangeCount: number = 0;
+
+  onDataReloaded(): void {
+    this.reloadCount = this.reloadCount + 1;
+  }
+
+  onDataAdded(index: number): void {
+    this.addCount = this.addCount + 1;
+  }
+
+  onDataAdd(index: number): void {
+    this.addCount = this.addCount + 1;
+  }
+
+  onDataMoved(from: number, to: number): void {
+    this.moveCount = this.moveCount + 1;
+  }
+
+  onDataMove(from: number, to: number): void {
+    this.moveCount = this.moveCount + 1;
+  }
+
+  onDataDeleted(index: number): void {
+    this.deleteCount = this.deleteCount + 1;
+  }
+
+  onDataDelete(index: number): void {
+    this.deleteCount = this.deleteCount + 1;
+  }
+
+  onDataChanged(index: number): void {
+    this.changeCount = this.changeCount + 1;
+  }
+
+  onDataChange(index: number): void {
+    this.changeCount = this.changeCount + 1;
+  }
+
+  onDatasetChange(dataOperations: DataOperation[]): void {
+    this.datasetChangeCount = this.datasetChangeCount + 1;
+  }
 }
 
 export default function uiProxyAdvancedHelpersTest() {
@@ -507,6 +610,237 @@ export default function uiProxyAdvancedHelpersTest() {
       expect(strictUnknownPenalty(0, true)).assertEqual(0);
       expect(strictUnknownPenalty(2, false)).assertEqual(0);
       expect(strictUnknownPenalty(2, true)).assertEqual(30);
+    });
+
+    // ------------------------------------------------------------------
+    // filterAndSortNodes — country buckets
+    // ------------------------------------------------------------------
+    it('nodeFilterCountryBuckets', 0, () => {
+      const nodes: Array<ProxyNode> = [
+        makeNode('us-1', 'US', 100, true),
+        makeNode('jp-1', 'JP', 100, true),
+        makeNode('de-1', 'DE', 100, true),
+        makeNode('none-1', '', 100, true)
+      ];
+      const all: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'all', '', false,
+        NodeSortMode.NAME, '');
+      expect(all.length).assertEqual(4);
+
+      const us: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'US', '', false,
+        NodeSortMode.NAME, '');
+      expect(us.length).assertEqual(1);
+      expect(us[0].name).assertEqual('us-1');
+
+      // 'other' = everything outside US/JP/SG/TW/HK (DE + unknown region).
+      const other: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'other', '', false,
+        NodeSortMode.NAME, '');
+      expect(other.length).assertEqual(2);
+      expect(other[0].name).assertEqual('de-1');
+      expect(other[1].name).assertEqual('none-1');
+    });
+
+    // ------------------------------------------------------------------
+    // filterAndSortNodes — availability + case-insensitive search
+    // ------------------------------------------------------------------
+    it('nodeFilterAvailableOnly', 0, () => {
+      const nodes: Array<ProxyNode> = [
+        makeNode('live-1', 'US', 120, true),
+        makeNode('dead-1', 'US', 0, false),
+        makeNode('live-2', 'JP', -1, true)
+      ];
+      const live: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'all', '', true,
+        NodeSortMode.NAME, '');
+      expect(live.length).assertEqual(2);
+      expect(live[0].name).assertEqual('live-1');
+      expect(live[1].name).assertEqual('live-2');
+    });
+
+    it('nodeFilterSearchCaseInsensitive', 0, () => {
+      const nodes: Array<ProxyNode> = [
+        makeNode('NASA-Los Angeles-01', 'US', 120, true),
+        makeNode('Tokyo-Edge', 'JP', 90, true)
+      ];
+      const nasa: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'all', '  nasa  ', false,
+        NodeSortMode.NAME, '');
+      expect(nasa.length).assertEqual(1);
+      expect(nasa[0].name).assertEqual('NASA-Los Angeles-01');
+
+      const tokyo: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'all', 'TOKYO', false,
+        NodeSortMode.NAME, '');
+      expect(tokyo.length).assertEqual(1);
+      expect(tokyo[0].name).assertEqual('Tokyo-Edge');
+
+      // Protocol containment still works (haystack includes node.type).
+      const protocol: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'all', 'VLE', false,
+        NodeSortMode.NAME, '');
+      expect(protocol.length).assertEqual(2);
+
+      const missing: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'all', 'nowhere', false,
+        NodeSortMode.NAME, '');
+      expect(missing.length).assertEqual(0);
+    });
+
+    // ------------------------------------------------------------------
+    // filterAndSortNodes — sort modes
+    // ------------------------------------------------------------------
+    it('nodeSortByName', 0, () => {
+      const nodes: Array<ProxyNode> = [
+        makeNode('bravo', 'US', 100, true),
+        makeNode('alpha', 'US', 100, true),
+        makeNode('charlie', 'US', 100, true)
+      ];
+      const sorted: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'all', '', false,
+        NodeSortMode.NAME, '');
+      expect(sorted[0].name).assertEqual('alpha');
+      expect(sorted[1].name).assertEqual('bravo');
+      expect(sorted[2].name).assertEqual('charlie');
+    });
+
+    it('nodeSortByDelay', 0, () => {
+      const nodes: Array<ProxyNode> = [
+        makeNode('slow', 'US', 300, true),
+        makeNode('fast', 'US', 90, true),
+        makeNode('timeout', 'US', 0, true),
+        makeNode('unmeasured', 'US', -1, true)
+      ];
+      const sorted: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'all', '', false,
+        NodeSortMode.DELAY, '');
+      expect(sorted[0].name).assertEqual('fast');
+      expect(sorted[1].name).assertEqual('slow');
+      expect(sorted[2].name).assertEqual('timeout');
+      expect(sorted[3].name).assertEqual('unmeasured');
+    });
+
+    it('nodeSortCurrentFirst', 0, () => {
+      const nodes: Array<ProxyNode> = [
+        makeNode('a', 'US', 100, true),
+        makeNode('b', 'JP', 50, true),
+        makeNode('c', 'SG', 200, true)
+      ];
+      const sorted: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'all', '', false,
+        NodeSortMode.CURRENT, 'b');
+      // Active node first; ties after that keep the legacy delay-desc order.
+      expect(sorted[0].name).assertEqual('b');
+      expect(sorted[1].name).assertEqual('c');
+      expect(sorted[2].name).assertEqual('a');
+    });
+
+    it('nodeSortByPurityUsesOneMap', 0, () => {
+      const nodes: Array<ProxyNode> = [
+        makeNode('a', 'US', 10, true),
+        makeNode('b', 'US', 20, true),
+        makeNode('c', 'US', 30, true),
+        makeNode('d', 'US', 40, true)
+      ];
+      const entries: Array<NodePurityEntry> = [
+        makePurity('a', 60),
+        makePurity('b', 95),
+        makePurity('c', 30)
+      ];
+      const sorted: Array<ProxyNode> = filterAndSortNodes(nodes, entries, 'all', '', false,
+        NodeSortMode.IPURE, '');
+      expect(sorted[0].name).assertEqual('b');
+      expect(sorted[1].name).assertEqual('a');
+      expect(sorted[2].name).assertEqual('c');
+      // No snapshot → -1, always last.
+      expect(sorted[3].name).assertEqual('d');
+    });
+
+    it('nodeSortByCompositeScore', 0, () => {
+      const nodes: Array<ProxyNode> = [
+        makeNode('purityHigh', 'US', 900, true),
+        makeNode('purityLow', 'US', 10, true),
+        makeNode('noPurity', 'US', 10, true)
+      ];
+      const entries: Array<NodePurityEntry> = [
+        makePurity('purityHigh', 88),
+        makePurity('purityLow', 20)
+      ];
+      const sorted: Array<ProxyNode> = filterAndSortNodes(nodes, entries, 'all', '', false,
+        NodeSortMode.SCORE, '');
+      // noPurity has no snapshot → 100 - 10/10 = 99 composite, above 88.
+      expect(sorted[0].name).assertEqual('noPurity');
+      expect(sorted[1].name).assertEqual('purityHigh');
+      expect(sorted[2].name).assertEqual('purityLow');
+    });
+
+    // ------------------------------------------------------------------
+    // filterAndSortNodes — row cap
+    // ------------------------------------------------------------------
+    it('nodeFilterCapsAt250', 0, () => {
+      const nodes: Array<ProxyNode> = makeNumberedNodes(260);
+      const capped: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'all', '', false,
+        NodeSortMode.NAME, '', 250);
+      expect(capped.length).assertEqual(250);
+      expect(capped[0].name).assertEqual('n000');
+      expect(capped[249].name).assertEqual('n249');
+    });
+
+    it('nodeFilterDefaultCapCovers228Pool', 0, () => {
+      // 3 airports × 76 nodes = 228 — the default 250 cap must not truncate.
+      const nodes: Array<ProxyNode> = makeNumberedNodes(228);
+      const all: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'all', '', false,
+        NodeSortMode.NAME, '');
+      expect(all.length).assertEqual(228);
+    });
+
+    // ------------------------------------------------------------------
+    // NodeExplorerDataSource
+    // ------------------------------------------------------------------
+    it('nodeDataSourceReplaceAllAndGetData', 0, () => {
+      const source: NodeExplorerDataSource = new NodeExplorerDataSource();
+      expect(source.totalCount()).assertEqual(0);
+      const first: Array<ProxyNode> = [
+        makeNode('a', 'US', 100, true),
+        makeNode('b', 'JP', 200, false)
+      ];
+      source.replaceAll(first);
+      expect(source.totalCount()).assertEqual(2);
+      expect(source.getData(0).name).assertEqual('a');
+      expect(source.getData(1).name).assertEqual('b');
+      // Defensive clamping: out-of-range indices resolve to a real node.
+      expect(source.getData(-5).name).assertEqual('a');
+      expect(source.getData(99).name).assertEqual('b');
+      // replaceAll snapshots the array — later caller mutation is invisible.
+      first.push(makeNode('c', 'DE', 300, true));
+      expect(source.totalCount()).assertEqual(2);
+    });
+
+    it('nodeDataSourceListenerLifecycle', 0, () => {
+      const source: NodeExplorerDataSource = new NodeExplorerDataSource();
+      const listener: RecordingDataListener = new RecordingDataListener();
+      source.registerDataChangeListener(listener);
+      source.replaceAll([makeNode('a', 'US', 100, true)]);
+      expect(listener.reloadCount).assertEqual(1);
+
+      // Duplicate registration stays idempotent (one notification per reload).
+      source.registerDataChangeListener(listener);
+      source.replaceAll([makeNode('b', 'US', 110, true)]);
+      expect(listener.reloadCount).assertEqual(2);
+
+      source.unregisterDataChangeListener(listener);
+      source.replaceAll([]);
+      expect(listener.reloadCount).assertEqual(2);
+      expect(source.totalCount()).assertEqual(0);
+    });
+
+    // ------------------------------------------------------------------
+    // clampFabTop — phone + unfolded tablet bounds
+    // ------------------------------------------------------------------
+    it('clampFabTopPhoneBounds', 0, () => {
+      // 800vp phone: status bar 36, gesture bar 20, pill 42.
+      expect(clampFabTop(100, 36, 20, 800, 42)).assertEqual(100);
+      expect(clampFabTop(5000, 36, 20, 800, 42)).assertEqual(682);
+      expect(clampFabTop(-40, 36, 20, 800, 42)).assertEqual(92);
+    });
+
+    it('clampFabTopUnfoldedTabletBounds', 0, () => {
+      // 900vp unfolded tablet: top inset 24, no bottom inset.
+      expect(clampFabTop(400, 24, 0, 900, 42)).assertEqual(400);
+      expect(clampFabTop(5000, 24, 0, 900, 42)).assertEqual(802);
+      expect(clampFabTop(-100, 24, 0, 900, 42)).assertEqual(80);
+      // Fold back to a 500vp window: the old tablet max lands on the new max.
+      expect(clampFabTop(802, 24, 0, 500, 42)).assertEqual(402);
     });
   });
 }
