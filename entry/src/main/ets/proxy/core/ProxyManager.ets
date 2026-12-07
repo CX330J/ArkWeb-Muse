@@ -59,6 +59,11 @@ import {
   PROBE_TIMEOUT_MS
 } from './ProxyConstants';
 import {
+  formatBatchRefreshSummary,
+  isPortConflictError,
+  shouldAutoRecoverKernel
+} from './ProxyRecoveryPolicy';
+import {
   ProxySettingsStore,
   ProxySettingsSnapshot
 } from './ProxySettings';
@@ -101,6 +106,10 @@ import {
   StickyTickDecision,
   WarmReserveResult
 } from '../chain/StickyHealthController';
+
+// Re-exported so callers that already depend on the manager module (e.g. the
+// multi-subscription refresh glue) can reuse the pure toast formatter.
+export { formatBatchRefreshSummary };
 
 interface DelayResponse {
   delay: number;
@@ -162,6 +171,10 @@ const TAG: string = 'ProxyManager';
 const READY_PROBE_INTERVAL_MS: number = 150;
 const READY_PROBE_MAX_TRIES: number = 20;
 const READY_PROBE_CAP_MS: number = 12000;
+/** Foreground liveness: grace before the single re-probe after a failed /version (ms). */
+const KERNEL_RECOVERY_RETRY_MS: number = 300;
+/** Port-conflict retry: socket release grace before the single kernel restart (ms). */
+const PORT_CONFLICT_RETRY_MS: number = 250;
 /** ArkWeb proxy override IPC timeout (ms). */
 const WEB_PROXY_TIMEOUT_MS: number = 8000;
 /** Auto-probe: bounded concurrency, per-probe timeout, candidate cap. */
@@ -680,6 +693,90 @@ export class ProxyManagerImpl implements IProxyManager {
     }
   }
 
+  /**
+   * True while a lifecycle op (enable/disable/restart/select) or a background
+   * auto-select owns the kernel. Foreground helpers use this to skip work
+   * instead of interleaving with an in-flight transition.
+   */
+  isBusy(): boolean {
+    return this.busy || this.autoSelecting;
+  }
+
+  /**
+   * Foreground kernel liveness self-recovery.
+   *
+   * HarmonyOS may freeze the app (and the native kernel socket) overnight;
+   * on the next foreground the runtime still claims RUNNING while
+   * 127.0.0.1:<mixedPort> is dead. ArkWeb must never stay pointed at that
+   * dead port, so:
+   *  1. fast-path out when not RUNNING / busy;
+   *  2. one cheap `/version` probe (~2ms) — healthy wake returns immediately;
+   *  3. on failure wait KERNEL_RECOVERY_RETRY_MS and re-probe once + ask the
+   *     native kernel whether it is still running;
+   *  4. still dead/frozen -> full restartIfRunning() revival;
+   *  5. revival failed -> drop the ArkWeb override and publish ERROR.
+   *
+   * Resolves true when the kernel is alive (or no action was needed), false
+   * only when recovery failed and the proxy runtime is now in ERROR.
+   */
+  async ensureKernelAlive(): Promise<boolean> {
+    if (this.state !== ProxyRuntimeState.RUNNING || this.busy) {
+      return true;
+    }
+    const probe: ControlResult = await this.control('/version', http.RequestMethod.GET, '', true);
+    if (probe.ok) {
+      return true;
+    }
+    // A device waking from a long freeze may need a beat to restore the
+    // local socket: give it one short grace and re-probe exactly once.
+    await ProxyManagerImpl.sleep(KERNEL_RECOVERY_RETRY_MS);
+    const retry: ControlResult = await this.control('/version', http.RequestMethod.GET, '', true);
+    const status = MihomoCore.status();
+    const coreRunning: boolean = status.ok && status.running === 1;
+    if (!shouldAutoRecoverKernel(this.state, this.busy, retry.ok, coreRunning)) {
+      // Either the kernel answered on the retry (healthy again) or a
+      // lifecycle op took over while we probed: never fight it.
+      return true;
+    }
+    this.logWarn('kernel unresponsive after foreground wake (probe=' + retry.ok.toString() +
+      ' running=' + coreRunning.toString() + '); restarting kernel');
+    const revived: boolean = await this.restartIfRunning();
+    if (revived) {
+      this.logInfo('kernel auto-recovered after foreground wake');
+      return true;
+    }
+    // restartIfRunning() refuses while another lifecycle op owns the kernel
+    // (e.g. the subscription auto-update reload): never tear that one down.
+    if (this.busy) {
+      return true;
+    }
+    // Serialize the failure cleanup: no new lifecycle op may start between
+    // the final liveness check and the ArkWeb override removal.
+    this.busy = true;
+    try {
+      // The kernel may have come back on its own (or via a completed
+      // concurrent restart) while restartIfRunning() was being rejected.
+      const finalProbe: ControlResult =
+        await this.control('/version', http.RequestMethod.GET, '', true);
+      if (finalProbe.ok) {
+        return true;
+      }
+      // Revival failed: ArkWeb must never keep a proxy override pointing at a
+      // dead local port, and the runtime must not keep claiming RUNNING.
+      try {
+        await this.removeWebProxy();
+      } catch (err) {
+        this.logWarn('kernel recovery: remove web proxy failed: ' + this.errText(err));
+      }
+      if (this.snapshot.state !== ProxyRuntimeState.ERROR) {
+        this.fail('kernel recovery failed after foreground wake');
+      }
+      return false;
+    } finally {
+      this.busy = false;
+    }
+  }
+
   async selectNode(group: string, node: string): Promise<boolean> {
     if (this.busy) {
       return false;
@@ -1022,15 +1119,26 @@ export class ProxyManagerImpl implements IProxyManager {
     };
     const yaml: string = ConfigBuilder.buildMihomoConfig(input);
     const configPath: string = this.filesDir + '/mihomo_active.yaml';
+    // Atomic replace: write the sibling .tmp file, close it, then rename over
+    // the live config. A crash/freeze mid-write can therefore never leave a
+    // truncated mihomo_active.yaml that the next start would parse.
+    const tmpPath: string = configPath + '.tmp';
     try {
-      const f = fileIo.openSync(configPath,
+      const f = fileIo.openSync(tmpPath,
         fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
       try {
         fileIo.writeSync(f.fd, yaml);
       } finally {
         fileIo.closeSync(f);
       }
+      fileIo.renameSync(tmpPath, configPath);
     } catch (err) {
+      // Never leave a partial temp file behind for the next start to trip on.
+      try {
+        fileIo.unlinkSync(tmpPath);
+      } catch (cleanupErr) {
+        // Best effort: the temp file is inert if it cannot be removed.
+      }
       return this.failEnable('config write failed: ' + this.errText(err));
     }
     const exitGroup: string = chain !== null ? chain.primaryExitGroupName : 'Muse · 出口';
@@ -1039,15 +1147,34 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.activeGroup = exitGroup;
     this.snapshot.mixedPort = snap.mixedPort;
     this.snapshot.controllerPort = snap.controllerPort;
-    const started = await MihomoCore.start(configPath);
+    let started = await MihomoCore.start(configPath);
     if (generation !== this.lifecycleGeneration) {
       return { ok: false, error: 'start canceled' };
     }
     if (!started.ok) {
-      MihomoCore.stop();
-      return this.failEnable('kernel start failed: ' +
-        (started.lastError !== undefined ? started.lastError
-          : (started.error !== undefined ? started.error : 'unknown')));
+      const firstError: string = started.lastError !== undefined ? started.lastError
+        : (started.error !== undefined ? started.error : 'unknown');
+      if (isPortConflictError(firstError)) {
+        // A previous kernel instance (or a sibling process) still owns the
+        // mixed/controller port: stop, give the OS a beat to release the
+        // socket, then retry ONCE cleanly before reporting failure.
+        this.logWarn('kernel start hit a port conflict; retrying once: ' + firstError);
+        MihomoCore.stop();
+        await ProxyManagerImpl.sleep(PORT_CONFLICT_RETRY_MS);
+        if (generation !== this.lifecycleGeneration) {
+          return { ok: false, error: 'start canceled' };
+        }
+        started = await MihomoCore.start(configPath);
+        if (generation !== this.lifecycleGeneration) {
+          return { ok: false, error: 'start canceled' };
+        }
+      }
+      if (!started.ok) {
+        MihomoCore.stop();
+        return this.failEnable('kernel start failed: ' +
+          (started.lastError !== undefined ? started.lastError
+            : (started.error !== undefined ? started.error : 'unknown')));
+      }
     }
     // Bounded readiness probe: count + total-time double bound.
     let ready: boolean = false;
