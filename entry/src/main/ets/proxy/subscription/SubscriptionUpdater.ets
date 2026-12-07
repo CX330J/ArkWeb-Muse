@@ -11,11 +11,12 @@
  *    kernel; interleaving with a mode switch or probe batch fails both.
  *  - NEVER auto-updates a subscription that has never been fetched
  *    (updatedAt == 0): adding already fetched it once.
- *  - Only a successful refresh of the ACTIVE subscription triggers a
- *    kernel reload (restartIfRunning).
+ *  - ANY successful refresh (active or not) triggers the pool-reload
+ *    callback: every saved airport contributes to the live merged Mihomo
+ *    pool, so a non-active provider update changes the kernel config too.
  */
 
-import { Subscriptions } from './Subscriptions';
+import { redactUrlSecrets, Subscriptions } from './Subscriptions';
 import { SubscriptionRecord } from '../../contracts/ProxyContracts';
 
 /** Default hours when the subscription did not declare an interval. */
@@ -59,7 +60,9 @@ export class SubscriptionUpdater {
     SubscriptionUpdater.lastCheckAt = now;
     const task: Promise<UpdateOutcome | null> = SubscriptionUpdater.run(subs, isBusy, onActiveUpdated)
       .catch((err: Object) => {
-        console.warn('SubscriptionUpdater: round failed ' + JSON.stringify(err));
+        // Redacted: exception text may embed the failing subscription URL.
+        console.warn(redactUrlSecrets(
+          'SubscriptionUpdater: round failed ' + JSON.stringify(err)));
         return null;
       })
       .then((value: UpdateOutcome | null) => {
@@ -91,24 +94,25 @@ export class SubscriptionUpdater {
     }
     const activeId: string = subs.getActiveId();
     let updatedAny: boolean = false;
-    let updatedActive: boolean = false;
     let errorText: string = '';
     for (let i = 0; i < due.length; i++) {
       const sub: SubscriptionRecord = due[i];
       const result = await subs.refreshSubscription(sub.id);
       if (result.ok) {
         updatedAny = true;
-        if (sub.id === activeId) {
-          updatedActive = true;
+        if (result.error !== undefined) {
+          // Fetch failed but the last-known-good cache was kept: surface it
+          // (redacted) without failing the round.
+          console.warn(redactUrlSecrets('SubscriptionUpdater: [' + sub.name + '] ' + result.error));
         }
       } else {
         errorText = result.error !== undefined ? result.error : 'subscription update failed';
-        console.warn('SubscriptionUpdater: [' + sub.name + '] ' + errorText);
+        console.warn(redactUrlSecrets('SubscriptionUpdater: [' + sub.name + '] ' + errorText));
       }
     }
-    // Only an active-subscription update requires a kernel reload; other
-    // updates just refresh the local cache.
-    if (updatedActive) {
+    // EVERY saved airport feeds the live merged pool, so a successful update
+    // of ANY subscription (not just the active one) needs a kernel reload.
+    if (updatedAny) {
       const restarted: boolean = await onActiveUpdated();
       if (!restarted) {
         errorText = errorText.length > 0 ? errorText : 'kernel reload after update failed';

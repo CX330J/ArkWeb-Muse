@@ -13,7 +13,11 @@
  *  - ChainBuilder + ConfigBuilder: junk excluded from the chained pool,
  *    candidates spread across ALL airports, uniform 2-space YAML output;
  *  - bounded concurrent auto-select: CONCURRENCY respected, lowest positive
- *    latency wins, failures ignored, region/airport prioritisation.
+ *    latency wins, failures ignored, region/airport prioritisation;
+ *  - secret-safe logging: redactUrlSecrets strips userinfo, query values and
+ *    >=16-char path tokens while preserving host + safe text;
+ *  - subscriptionDue edge cases (never-fetched, custom and default intervals);
+ *  - partially empty subscription inputs never erase the merged pool.
  *
  * NO real subscription URLs, airports, hosts or credentials appear here —
  * every fixture uses reserved `.test` hostnames and fictional names.
@@ -32,9 +36,13 @@ import {
 } from '../../../main/ets/contracts/ProxyContracts';
 import { ParsedSubscriptionData } from '../../../main/ets/proxy/subscription/SubscriptionLoader';
 import {
+  BatchRefreshSummary,
   mergeSubscriptionPools,
-  PooledSubscriptionInput
+  PooledSubscriptionInput,
+  redactUrlSecrets,
+  Subscriptions
 } from '../../../main/ets/proxy/subscription/Subscriptions';
+import { subscriptionDue } from '../../../main/ets/proxy/subscription/SubscriptionUpdater';
 import {
   BuildConfigInput,
   ChainConfigInjection,
@@ -329,6 +337,107 @@ export default function multiSubSmartChainTest() {
       expect(merged.groups[0].members.length).assertEqual(2);
       expect(merged.groups[0].members[0]).assertEqual('US 01');
       expect(merged.groups[0].members[1]).assertEqual('[机场B] US 01');
+    });
+
+    it('preservesPoolWhenSomeInputsAreEmpty', 0, () => {
+      const empty: PooledSubscriptionInput = makePoolInput('空订阅', makeData([], []));
+      const airportA: PooledSubscriptionInput = makePoolInput('机场A', makeData([
+        makeNode('US 01', 'us1.alpha.test', 443, '')
+      ], [
+        makeGroup('Auto', 'url-test', ['US 01'])
+      ]));
+      const airportB: PooledSubscriptionInput = makePoolInput('机场B', makeData([
+        makeNode('US 01', 'us2.beta.test', 443, '')
+      ], [
+        makeGroup('Auto', 'url-test', ['US 01'])
+      ]));
+
+      // Empty subscriptions interleaved before/between real ones must never
+      // erase nodes or groups contributed by the non-empty providers.
+      const merged: ParsedSubscriptionData =
+        mergeSubscriptionPools([empty, airportA, empty, airportB]);
+      expect(merged.proxies.length).assertEqual(2);
+      expect(merged.proxies[0].airport).assertEqual('机场A');
+      expect(merged.proxies[1].airport).assertEqual('机场B');
+      expect(merged.groups.length).assertEqual(1);
+      expect(merged.groups[0].members.length).assertEqual(2);
+      expect(merged.groups[0].members[0]).assertEqual('US 01');
+      expect(merged.groups[0].members[1]).assertEqual('[机场B] US 01');
+
+      // An all-empty input set yields a valid empty pool (never a crash).
+      const none: ParsedSubscriptionData = mergeSubscriptionPools([empty, empty]);
+      expect(none.proxies.length).assertEqual(0);
+      expect(none.groups.length).assertEqual(0);
+    });
+  });
+
+  describe('secretRedaction', () => {
+    it('redactsUserInfoQueryValuesAndLongPathTokens', 0, () => {
+      const dirty: string = 'fetch failed: https://alice:s3cret@sub.example.test/api/v1/' +
+        'abcdef0123456789abcdef?token=SECRET123&flag=1';
+      // Scheme + host + safe path survive; every secret becomes <redacted>.
+      expect(redactUrlSecrets(dirty)).assertEqual(
+        'fetch failed: https://<redacted>@sub.example.test/api/v1/<redacted>' +
+        '?token=<redacted>&flag=<redacted>');
+    });
+
+    it('redactsQueryValuesButKeepsParameterNames', 0, () => {
+      expect(redactUrlSecrets('https://sub.example.test/sub?token=abc123&name=muse'))
+        .assertEqual('https://sub.example.test/sub?token=<redacted>&name=<redacted>');
+      expect(redactUrlSecrets('https://sub.example.test/sub?token='))
+        .assertEqual('https://sub.example.test/sub?token=<redacted>');
+    });
+
+    it('redactsOnlyPathTokensOfSixteenOrMoreChars', 0, () => {
+      // 15 alphanumeric chars: an ordinary path segment, kept verbatim.
+      const shortToken: string = 'https://sub.example.test/t/abcdefghijklmno';
+      expect(redactUrlSecrets(shortToken)).assertEqual(shortToken);
+      // 16 chars: treated as a subscription secret.
+      expect(redactUrlSecrets('https://sub.example.test/t/abcdefghijklmnop'))
+        .assertEqual('https://sub.example.test/t/<redacted>');
+    });
+
+    it('preservesHostsAndNonUrlErrorText', 0, () => {
+      expect(redactUrlSecrets('https://sub.example.test/path/to/sub'))
+        .assertEqual('https://sub.example.test/path/to/sub');
+      expect(redactUrlSecrets('fetch failed: HTTP 500'))
+        .assertEqual('fetch failed: HTTP 500');
+      expect(redactUrlSecrets('subscription not found')).assertEqual('subscription not found');
+      expect(redactUrlSecrets('')).assertEqual('');
+    });
+  });
+
+  describe('subscriptionDueCheck', () => {
+    it('neverDueWithoutLastFetchTimestamp', 0, () => {
+      const now: number = 1700000000000;
+      expect(subscriptionDue(0, 1, now)).assertFalse();
+      expect(subscriptionDue(-1, 1, now)).assertFalse();
+    });
+
+    it('respectsCustomIntervalAndDefaultFallback', 0, () => {
+      const now: number = 1700000000000;
+      const hour: number = 3600000;
+      // Custom interval: 2h-old data is due at 1h, not due at 3h.
+      expect(subscriptionDue(now - 2 * hour, 1, now)).assertTrue();
+      expect(subscriptionDue(now - 2 * hour, 3, now)).assertFalse();
+      // Exactly at the boundary counts as due.
+      expect(subscriptionDue(now - hour, 1, now)).assertTrue();
+      // intervalHours <= 0 falls back to the 24h default.
+      expect(subscriptionDue(now - 23 * hour, 0, now)).assertFalse();
+      expect(subscriptionDue(now - 24 * hour, 0, now)).assertTrue();
+      expect(subscriptionDue(now - 23 * hour, -5, now)).assertFalse();
+    });
+  });
+
+  describe('batchRefresh', () => {
+    it('returnsZeroSummaryWithoutUrlSubscriptions', 0, async () => {
+      const subs: Subscriptions =
+        new Subscriptions(null, '/data/storage/el2/base/files', null);
+      const summary: BatchRefreshSummary = await subs.refreshAllSubscriptions();
+      expect(summary.total).assertEqual(0);
+      expect(summary.succeeded).assertEqual(0);
+      expect(summary.failed).assertEqual(0);
+      expect(summary.failedNames.length).assertEqual(0);
     });
   });
 

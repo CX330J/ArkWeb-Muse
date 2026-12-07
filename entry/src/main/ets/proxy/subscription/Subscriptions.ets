@@ -54,6 +54,175 @@ export interface PooledSubscriptionInput {
   data: ParsedSubscriptionData;
 }
 
+/** Fault-isolated batch refresh result (one entry per URL subscription). */
+export interface BatchRefreshSummary {
+  total: number;
+  succeeded: number;
+  failed: number;
+  failedNames: Array<string>;
+}
+
+/** Default worker count for refreshAllSubscriptions() (bounded fan-out). */
+const DEFAULT_REFRESH_CONCURRENCY: number = 3;
+
+// --------------------------------------------------------------------------
+// Secret-safe URL redaction (pure; applied to every warning/error log so an
+// airport subscription token can never reach hilog/console).
+// --------------------------------------------------------------------------
+
+/** First `http://` / `https://` at or after `from` in an already-lowered text. */
+function findUrlStart(lower: string, from: number): number {
+  const plain: number = lower.indexOf('http://', from);
+  const secure: number = lower.indexOf('https://', from);
+  if (plain < 0) {
+    return secure;
+  }
+  if (secure < 0) {
+    return plain;
+  }
+  return plain < secure ? plain : secure;
+}
+
+/** Characters that end a URL inside free-form log text. */
+function isUrlTerminator(c: string): boolean {
+  if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+    return true;
+  }
+  if (c === '"' || c === '\'' || c === '<' || c === '>' ||
+    c === ')' || c === ']' || c === '}' || c === ',' || c === ';') {
+    return true;
+  }
+  // Non-ASCII punctuation (e.g. Chinese commas/full stops) ends the URL too.
+  return c.charCodeAt(0) > 126;
+}
+
+function findUrlEnd(text: string, start: number): number {
+  let i: number = start;
+  while (i < text.length && !isUrlTerminator(text.charAt(i))) {
+    i++;
+  }
+  return i;
+}
+
+/** Replace runs of >= 16 alphanumeric chars (secret path tokens) in a path. */
+function redactLongTokens(value: string): string {
+  return value.replace(/[A-Za-z0-9]{16,}/g, '<redacted>');
+}
+
+/**
+ * Redact query values while keeping parameter names: `?token=abc&flag=1` ->
+ * `?token=<redacted>&flag=<redacted>`. A bare parameter is a value too.
+ */
+function redactQueryString(query: string): string {
+  if (query.length === 0) {
+    return query;
+  }
+  const parts: Array<string> = query.split('&');
+  const out: Array<string> = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part: string = parts[i];
+    if (part.length === 0) {
+      out.push('');
+      continue;
+    }
+    const eq: number = part.indexOf('=');
+    if (eq >= 0) {
+      out.push(part.substring(0, eq) + '=<redacted>');
+    } else {
+      out.push('<redacted>');
+    }
+  }
+  return out.join('&');
+}
+
+/** Redact the path/query/fragment portion of a URL (authority excluded). */
+function redactUrlTail(tail: string): string {
+  let path: string = tail;
+  let fragment: string = '';
+  let hasFragment: boolean = false;
+  const hashIdx: number = path.indexOf('#');
+  if (hashIdx >= 0) {
+    fragment = path.substring(hashIdx + 1);
+    path = path.substring(0, hashIdx);
+    hasFragment = true;
+  }
+  let query: string = '';
+  let hasQuery: boolean = false;
+  const queryIdx: number = path.indexOf('?');
+  if (queryIdx >= 0) {
+    query = path.substring(queryIdx + 1);
+    path = path.substring(0, queryIdx);
+    hasQuery = true;
+  }
+  let out: string = redactLongTokens(path);
+  if (hasQuery) {
+    out += '?' + redactQueryString(query);
+  }
+  if (hasFragment) {
+    out += '#' + redactLongTokens(fragment);
+  }
+  return out;
+}
+
+/** Redact ONE URL: userinfo -> `<redacted>@`, then path/query secrets. */
+function redactSingleUrl(url: string): string {
+  const marker: string = '://';
+  const schemeEnd: number = url.indexOf(marker);
+  if (schemeEnd < 0) {
+    return url;
+  }
+  const prefix: string = url.substring(0, schemeEnd + marker.length);
+  const rest: string = url.substring(schemeEnd + marker.length);
+  let authorityEnd: number = rest.length;
+  for (let i = 0; i < rest.length; i++) {
+    const c: string = rest.charAt(i);
+    if (c === '/' || c === '?' || c === '#') {
+      authorityEnd = i;
+      break;
+    }
+  }
+  let authority: string = rest.substring(0, authorityEnd);
+  // Last '@' separates userinfo from host (a password may itself contain '@').
+  const at: number = authority.lastIndexOf('@');
+  if (at >= 0) {
+    authority = '<redacted>@' + authority.substring(at + 1);
+  }
+  return prefix + authority + redactUrlTail(rest.substring(authorityEnd));
+}
+
+/**
+ * SECRET-SAFE URL REDACTION (pure, unit-tested).
+ *
+ * Subscription URLs carry secrets in three shapes:
+ *   1. userinfo      https://user:pass@host/...
+ *   2. query values  https://host/sub?token=...&key=...
+ *   3. path tokens   https://host/sub/<32-hex-token>
+ * Each is rewritten to `<redacted>` while scheme, host and safe path
+ * segments survive, so logs stay diagnosable without exposing tokens.
+ * Text outside `http(s)://…` spans (HTTP status, timeouts, names) is
+ * returned verbatim.
+ */
+export function redactUrlSecrets(text: string): string {
+  if (text.length === 0) {
+    return text;
+  }
+  const lower: string = text.toLowerCase();
+  let out: string = '';
+  let cursor: number = 0;
+  while (cursor < text.length) {
+    const start: number = findUrlStart(lower, cursor);
+    if (start < 0) {
+      out += text.substring(cursor);
+      break;
+    }
+    out += text.substring(cursor, start);
+    const end: number = findUrlEnd(text, start);
+    out += redactSingleUrl(text.substring(start, end));
+    cursor = end;
+  }
+  return out;
+}
+
 /** Generated group names that subscription groups must never shadow. */
 const RESERVED_GROUP_NAMES: Array<string> = [
   'Muse · 出口', 'Muse · 链式出口', 'Muse · 自动选择',
@@ -253,6 +422,11 @@ export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): 
     rules: []
   };
   return merged;
+}
+
+/** Shared cursor for the bounded batch-refresh worker pool. */
+class BatchRefreshState {
+  cursor: number = 0;
 }
 
 export class Subscriptions {
@@ -483,6 +657,89 @@ export class Subscriptions {
     return result;
   }
 
+  /**
+   * FAULT-ISOLATED batch refresh over ALL URL-backed subscriptions.
+   *
+   * A bounded worker pool (default concurrency 3) refreshes every saved
+   * airport that has a source URL; paste-only records (empty url) are
+   * skipped. Failures are isolated per subscription: one airport timing out
+   * or returning HTTP 500 neither aborts the batch nor touches that record's
+   * last-known-good cached YAML / node count / updatedAt. The merged
+   * redundant pool is rebuilt exactly ONCE at the end, and only when at
+   * least one fetch actually succeeded.
+   */
+  async refreshAllSubscriptions(concurrency?: number): Promise<BatchRefreshSummary> {
+    await this.init();
+    const targets: Array<SubscriptionRecord> = [];
+    for (let i = 0; i < this.records.length; i++) {
+      if (this.records[i].url.trim().length > 0) {
+        targets.push(this.records[i]);
+      }
+    }
+    const total: number = targets.length;
+    if (total === 0) {
+      return { total: 0, succeeded: 0, failed: 0, failedNames: [] };
+    }
+    const requested: number = concurrency !== undefined && concurrency > 0
+      ? Math.floor(concurrency) : DEFAULT_REFRESH_CONCURRENCY;
+    const limit: number = requested > 0 ? requested : DEFAULT_REFRESH_CONCURRENCY;
+    const workerCount: number = Math.min(limit, total);
+    const results: Array<SubscriptionOpResult | null> = [];
+    for (let i = 0; i < total; i++) {
+      results.push(null);
+    }
+    const state: BatchRefreshState = new BatchRefreshState();
+    const workers: Array<Promise<void>> = [];
+    for (let w = 0; w < workerCount; w++) {
+      workers.push(this.refreshBatchWorker(targets, results, state));
+    }
+    await Promise.all(workers);
+    let succeeded: number = 0;
+    const failedNames: Array<string> = [];
+    for (let i = 0; i < total; i++) {
+      const result: SubscriptionOpResult | null = results[i];
+      // A cache fallback (ok + error) is NOT a successful update: the record
+      // kept its previous data and must be retried on the next round.
+      if (result !== null && result.ok && result.error === undefined) {
+        succeeded++;
+      } else {
+        failedNames.push(targets[i].name);
+      }
+    }
+    if (succeeded > 0) {
+      // One registry flush + one pool rebuild for the whole batch.
+      await this.persist();
+      await this.getPooledData();
+    }
+    return {
+      total: total,
+      succeeded: succeeded,
+      failed: failedNames.length,
+      failedNames: failedNames
+    };
+  }
+
+  /** Worker body: claim the next index, refresh it, record the result. */
+  private async refreshBatchWorker(targets: Array<SubscriptionRecord>,
+    results: Array<SubscriptionOpResult | null>, state: BatchRefreshState): Promise<void> {
+    while (true) {
+      const index: number = state.cursor;
+      if (index >= targets.length) {
+        return;
+      }
+      state.cursor = index + 1;
+      let result: SubscriptionOpResult;
+      try {
+        result = await this.fetchInto(targets[index]);
+      } catch (err) {
+        // Last-resort isolation: fetchInto is defensive, but one provider
+        // must never be able to reject the whole batch.
+        result = { ok: false, error: 'refresh failed unexpectedly' };
+      }
+      results[index] = result;
+    }
+  }
+
   /** Remove a subscription: registry entry, disk cache, memory cache. */
   async remove(id: string): Promise<void> {
     const next: Array<SubscriptionRecord> = [];
@@ -512,6 +769,8 @@ export class Subscriptions {
     } catch (err) {
       this.logWarn('remove: cache unlink failed: ' + JSON.stringify(err));
     }
+    // A stale atomic-write temp file must never outlive its subscription.
+    this.unlinkQuietly(path + '.tmp');
     await this.persist();
     // Rebuild the merged redundant pool without the removed provider.
     await this.getPooledData();
@@ -605,6 +864,8 @@ export class Subscriptions {
       return mem;
     }
     const path: string = this.cachePath(id);
+    // A stale `<id>.yaml.tmp` left by an interrupted atomic write is ignored:
+    // only the final path is a valid last-known-good cache.
     try {
       if (!fileIo.accessSync(path)) {
         return null;
@@ -626,25 +887,46 @@ export class Subscriptions {
     return this.filesDir + '/' + SUB_DIR + '/' + id + '.yaml';
   }
 
+  /**
+   * ATOMIC disk persistence: write `<id>.yaml.tmp`, close the descriptor,
+   * then rename it over `<id>.yaml`. A process kill or write failure leaves
+   * the previous last-known-good YAML 100% intact; on any failure the temp
+   * file is unlinked best-effort so it can never be mistaken for a cache.
+   */
   private async writeRawYaml(id: string, yaml: string): Promise<void> {
     if (yaml.length === 0) {
       return;
     }
+    const dir: string = this.filesDir + '/' + SUB_DIR;
+    const path: string = this.cachePath(id);
+    const tmpPath: string = path + '.tmp';
     try {
-      const dir: string = this.filesDir + '/' + SUB_DIR;
       if (!fileIo.accessSync(dir)) {
         fileIo.mkdirSync(dir, true);
       }
-      const path: string = this.cachePath(id);
-      const f = fileIo.openSync(path,
+      const f = fileIo.openSync(tmpPath,
         fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
       try {
         fileIo.writeSync(f.fd, yaml);
       } finally {
         fileIo.closeSync(f);
       }
+      // POSIX rename: replaces the destination atomically in one step.
+      fileIo.renameSync(tmpPath, path);
     } catch (err) {
       this.logWarn('writeRawYaml failed: ' + JSON.stringify(err));
+      this.unlinkQuietly(tmpPath);
+    }
+  }
+
+  /** Best-effort unlink; a leftover temp file is harmless (never read). */
+  private unlinkQuietly(path: string): void {
+    try {
+      if (fileIo.accessSync(path)) {
+        fileIo.unlinkSync(path);
+      }
+    } catch (err) {
+      // Intentionally ignored: cleanup must never mask the original error.
     }
   }
 
@@ -700,10 +982,13 @@ export class Subscriptions {
   }
 
   private logWarn(msg: string): void {
+    // Central choke point: every warning/error log in this file is scrubbed
+    // of subscription credentials, query tokens and long path secrets.
+    const safe: string = redactUrlSecrets(msg);
     if (this.logger !== null) {
-      this.logger.warn(TAG, msg);
+      this.logger.warn(TAG, safe);
     } else {
-      console.warn(TAG + ': ' + msg);
+      console.warn(TAG + ': ' + safe);
     }
   }
 }
