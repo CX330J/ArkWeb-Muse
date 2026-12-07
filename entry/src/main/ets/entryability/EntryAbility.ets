@@ -6,7 +6,8 @@
  * - Publish safe-area insets / window size (vp) and dark-mode state into
  *   AppStorage BEFORE first frame, and keep them updated via listeners.
  * - Pragmatic window chrome: OFFSET keyboard avoidance, hidden window
- *   decor, immersive status bar colors that follow dark mode.
+ *   decor, edge-to-edge layout with a VISIBLE adaptive status bar (the
+ *   camera punch-hole row hosts it) and a HIDDEN bottom gesture bar (小白条).
  * - Validate muse.ai deep links (cold start + onNewWant) into AppStorage.
  * - Force the en-US app preferred language (mobile-US persona) when the
  *   stored preference allows it.
@@ -14,7 +15,7 @@
  * loadContent('pages/Index') stays intact — Phase 2 wires the full host.
  */
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
-import { KeyboardAvoidMode, window } from '@kit.ArkUI';
+import { display, KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { i18n } from '@kit.LocalizationKit';
 import { CoreServices } from '../core/CoreServices';
@@ -46,6 +47,8 @@ export default class EntryAbility extends UIAbility {
   private publishedBottomVp: number = -1;
   private publishedWidthVp: number = -1;
   private publishedHeightVp: number = -1;
+  /** True once loadContent succeeded — window APIs are safe to re-apply. */
+  private contentLoaded: boolean = false;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     // Core services (prefs + HUKS vault): start async, never block launch.
@@ -118,6 +121,13 @@ export default class EntryAbility extends UIAbility {
       if (windowClass === null) {
         return;
       }
+      this.contentLoaded = true;
+      // The window is fully alive only now: re-publish metrics/insets (the
+      // early UIContext px2vp can fail with 1300002) and re-assert the
+      // immersive chrome / window background that failed pre-first-frame.
+      this.publishWindowMetrics(windowClass);
+      this.publishAvoidAreaInsets(windowClass);
+      this.applyWindowChrome(windowClass);
       // Keyboard avoidance is a UIContext call; after content load is the
       // safe point and does not block first frame.
       this.applyKeyboardAvoidMode(windowClass);
@@ -130,19 +140,18 @@ export default class EntryAbility extends UIAbility {
     const previous: boolean | undefined = AppStorage.get<boolean>(IS_DARK_MODE);
     if (previous !== isDark) {
       AppStorage.setOrCreate(IS_DARK_MODE, isDark);
-      // Keep the window surface + system bar icons in sync with the new mode
-      // (status bar content must flip to white in dark mode immediately).
-      this.applyDarkModeChrome(isDark);
       appLogger.info(TAG, 'dark mode updated: ' + (isDark ? 'dark' : 'light'));
     }
-    // Some configuration changes (rotation / desktop mode) can restore the
-    // system bars — re-assert the full-immersive chrome every time.
+    // Always re-sync the window surface + system-bar chrome on configuration
+    // changes: the status bar content color must flip immediately in dark
+    // mode, and rotation / desktop mode can restore hidden system bars.
+    this.applyDarkModeChrome(isDark);
     this.reapplyWindowChrome();
   }
 
   onWindowStageRestore(windowStage: window.WindowStage): void {
     // Restored from a saved state: re-acquire the window and re-assert
-    // edge-to-edge + hidden system bars before content renders again.
+    // edge-to-edge + adaptive system bars before content renders again.
     let windowClass: window.Window | null = null;
     try {
       windowClass = windowStage.getMainWindowSync();
@@ -160,14 +169,15 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
-    // Coming back from background: the system may have re-shown the status
-    // bar / navigation indicator, so re-apply the immersive chrome.
+    // Coming back from background: the system may have re-shown the bottom
+    // navigation indicator, so re-apply the adaptive system-bar chrome.
     this.reapplyWindowChrome();
   }
 
   onWindowStageDestroy(): void {
     this.detachWindowListeners();
     this.mainWindow = null;
+    this.contentLoaded = false;
     appLogger.info(TAG, 'ability onWindowStageDestroy');
   }
 
@@ -254,21 +264,34 @@ export default class EntryAbility extends UIAbility {
 
   /**
    * Publishes safe-area insets in vp:
-   * - top: TYPE_SYSTEM top rect (status bar)
+   * - top: TYPE_SYSTEM top rect (status bar), raised to the camera cutout
+   *   height when that is taller, so the Web host never renders under the
+   *   punch-hole camera.
    * - bottom: TYPE_NAVIGATION_INDICATOR bottom rect (gesture bar), with
    *   TYPE_SYSTEM bottom as fallback.
    */
   private publishAvoidAreaInsets(windowClass: window.Window): void {
+    let topPx: number = 0;
     try {
       const systemArea: window.AvoidArea =
         windowClass.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
-      this.writeTopInset(systemArea.topRect.height);
+      topPx = systemArea.topRect.height;
       if (systemArea.bottomRect.height > 0) {
         this.writeBottomInset(systemArea.bottomRect.height);
       }
     } catch (err) {
       appLogger.errorObject(TAG, 'getWindowAvoidArea TYPE_SYSTEM exception', err as Object);
     }
+    try {
+      const cutoutArea: window.AvoidArea =
+        windowClass.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
+      if (cutoutArea.topRect.height > topPx) {
+        topPx = cutoutArea.topRect.height;
+      }
+    } catch (err) {
+      appLogger.errorObject(TAG, 'getWindowAvoidArea TYPE_CUTOUT exception', err as Object);
+    }
+    this.writeTopInset(topPx);
     try {
       const indicatorArea: window.AvoidArea =
         windowClass.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
@@ -310,18 +333,29 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate(SCREEN_HEIGHT_VP, heightVp);
   }
 
-  /** Density conversion through the window's UIContext (falls back to 1:1). */
+  /**
+   * Density conversion. The per-window UIContext path is exact but can throw
+   * WINDOW_STATE_ABNORMAL (1300002) before the window is shown, so fall back
+   * to the physical display density instead of a wrong 1:1 px→vp guess.
+   */
   private px2vp(px: number): number {
     const win: window.Window | null = this.mainWindow;
-    if (win === null) {
-      return px;
+    if (win !== null) {
+      try {
+        return win.getUIContext().px2vp(px);
+      } catch (err) {
+        // Window not ready yet — use the display density fallback below.
+      }
     }
     try {
-      return win.getUIContext().px2vp(px);
+      const density: number = display.getDefaultDisplaySync().densityPixels;
+      if (density > 0) {
+        return px / density;
+      }
     } catch (err) {
-      appLogger.errorObject(TAG, 'px2vp exception', err as Object);
-      return px;
+      appLogger.errorObject(TAG, 'display density exception', err as Object);
     }
+    return px;
   }
 
   // ==================== Window listeners ====================
@@ -332,10 +366,13 @@ export default class EntryAbility extends UIAbility {
 
     const avoidAreaCb: (data: window.AvoidAreaOptions) => void =
       (data: window.AvoidAreaOptions): void => {
-        if (data.type === window.AvoidAreaType.TYPE_SYSTEM) {
-          this.writeTopInset(data.area.topRect.height);
-          if (data.area.bottomRect.height > 0) {
-            this.writeBottomInset(data.area.bottomRect.height);
+        if (data.type === window.AvoidAreaType.TYPE_SYSTEM
+          || data.type === window.AvoidAreaType.TYPE_CUTOUT) {
+          // Recompute instead of trusting one rect: the top inset must be
+          // max(status bar, camera cutout) even when only one of them changes.
+          const win: window.Window | null = this.mainWindow;
+          if (win !== null) {
+            this.publishAvoidAreaInsets(win);
           }
         } else if (data.type === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) {
           if (data.area.bottomRect.height > 0) {
@@ -391,12 +428,13 @@ export default class EntryAbility extends UIAbility {
 
   /**
    * Pre-first-frame chrome: edge-to-edge layout, dark-mode window background
-   * (no white flash), hidden status/navigation bars, hidden window decor.
+   * (no white flash), visible adaptive status bar, hidden bottom gesture
+   * indicator (小白条), hidden window decor.
    *
-   * setWindowLayoutFullScreen(true) + applyImmersiveBars() make HarmonyOS
-   * hand the whole screen to the page: the top status bar and the bottom
-   * gesture indicator (小白条) are both hidden, so the Web host renders
-   * 100% edge-to-edge without any top/bottom padding.
+   * setWindowLayoutFullScreen(true) + applySystemBars() keep the top status
+   * bar visible so the camera punch-hole row is cleanly occupied by system
+   * chrome and can never overlap the muse.ai logo, while the bottom gesture
+   * indicator is hidden so the Web host owns the full bottom edge.
    */
   private applyWindowChrome(windowClass: window.Window): void {
     const isDark: boolean = this.resolveIsDarkMode();
@@ -413,9 +451,9 @@ export default class EntryAbility extends UIAbility {
     } catch (err) {
       appLogger.errorObject(TAG, 'setWindowLayoutFullScreen exception', err as Object);
     }
-    // True full-immersive: hide the top status bar and the bottom gesture
-    // indicator (小白条) so the web host owns every pixel of the screen.
-    this.applyImmersiveBars(windowClass);
+    // Adaptive immersive: keep the status bar (it hosts the punch-hole row)
+    // and hide only the bottom gesture indicator (小白条).
+    this.applySystemBars(windowClass);
     this.applySystemBarProperties(windowClass, isDark);
     // Hide the system-drawn window decor (title bar) — it overlaps the
     // status bar row on phones and is meaningless for a full-bleed web host.
@@ -435,22 +473,26 @@ export default class EntryAbility extends UIAbility {
   }
 
   /**
-   * Hides the top status bar and the bottom navigation indicator (小白条).
+   * Shows the top status bar and hides only the bottom navigation indicator
+   * (小白条). The status bar keeps the camera punch-hole area occupied by
+   * system chrome, so it never overlaps the muse.ai top logo; the hidden
+   * gesture bar gives the Web host the full bottom edge.
+   *
    * Each call is guarded twice — a synchronous try/catch for unsupported
    * device types and a Promise `.catch` for asynchronous rejection — so a
    * device that does not expose these bars can never crash the ability.
    */
-  private applyImmersiveBars(windowClass: window.Window): void {
+  private applySystemBars(windowClass: window.Window): void {
     if (deviceInfo.deviceType === '2in1') {
       return;
     }
     try {
-      windowClass.setSpecificSystemBarEnabled('status', false)
+      windowClass.setSpecificSystemBarEnabled('status', true)
         .catch((err: BusinessError) => {
-          appLogger.errorObject(TAG, 'hide status bar failed: ' + err.message, err);
+          appLogger.errorObject(TAG, 'show status bar failed: ' + err.message, err);
         });
     } catch (err) {
-      appLogger.errorObject(TAG, 'hide status bar exception', err as Object);
+      appLogger.errorObject(TAG, 'show status bar exception', err as Object);
     }
     try {
       windowClass.setSpecificSystemBarEnabled('navigationIndicator', false)
@@ -460,21 +502,23 @@ export default class EntryAbility extends UIAbility {
     } catch (err) {
       appLogger.errorObject(TAG, 'hide navigation indicator exception', err as Object);
     }
-    // Defensive fallback: an empty name list disables both system bars.
+    // Defensive fallback: keep only 'status' enabled. NEVER pass [] here —
+    // an empty list would hide the status bar as well.
+    const bars: Array<'status'> = ['status'];
     try {
-      windowClass.setWindowSystemBarEnable([])
+      windowClass.setWindowSystemBarEnable(bars)
         .catch((err: BusinessError) => {
-          appLogger.errorObject(TAG, 'setWindowSystemBarEnable([]) failed: ' + err.message, err);
+          appLogger.errorObject(TAG, 'setWindowSystemBarEnable([status]) failed: ' + err.message, err);
         });
     } catch (err) {
-      appLogger.errorObject(TAG, 'setWindowSystemBarEnable([]) exception', err as Object);
+      appLogger.errorObject(TAG, 'setWindowSystemBarEnable([status]) exception', err as Object);
     }
   }
 
-  /** Re-applies the full window chrome if the main window already exists. */
+  /** Re-applies the full window chrome once the window is fully alive. */
   private reapplyWindowChrome(): void {
     const windowClass: window.Window | null = this.mainWindow;
-    if (windowClass === null) {
+    if (windowClass === null || !this.contentLoaded) {
       return;
     }
     this.applyWindowChrome(windowClass);

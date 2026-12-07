@@ -222,11 +222,12 @@ struct Index {
         Stack() {}
           .width(1).height(1).opacity(0)
           .bindSheet($$this.hubVisible, this.hubModalBuilder, {
-            // Single fixed detent: the sheet never starts half-height and
-            // grows to full height, eliminating the half→full stutter.
-            height: SheetSize.LARGE,
-            // Keep the child content height stable while sliding (no reflow
-            // of the tab body / bottom buttons → no flicker).
+            // Half-screen first, swipe up to full-screen. CONTINUOUS keeps
+            // the tab content height stable while the detent changes, so the
+            // half→full transition has no snap jump and the bottom buttons
+            // never flicker.
+            detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+            preferType: SheetType.BOTTOM,
             scrollSizeMode: ScrollSizeMode.CONTINUOUS,
             dragBar: true,
             // ControlHubSheet renders its own header ✕ — no double close.

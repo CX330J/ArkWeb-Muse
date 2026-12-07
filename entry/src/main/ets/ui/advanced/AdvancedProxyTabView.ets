@@ -129,6 +129,12 @@ export struct AdvancedProxyTabView {
       }
       .align(Alignment.Top)
       .scrollBar(BarState.Off)
+      // Official sheet gesture handoff: swipe up expands the sheet to
+      // full-screen first, then scrolls the tab content.
+      .nestedScroll({
+        scrollForward: NestedScrollMode.PARENT_FIRST,
+        scrollBackward: NestedScrollMode.SELF_FIRST
+      })
       .layoutWeight(1)
     }
     .width('100%')

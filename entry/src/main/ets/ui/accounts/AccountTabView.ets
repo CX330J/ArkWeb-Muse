@@ -372,6 +372,12 @@ export struct AccountTabView {
       }
       .scrollable(ScrollDirection.Vertical)
       .scrollBar(BarState.Off)
+      // Official sheet gesture handoff: a swipe-up in the half-screen sheet
+      // expands the sheet to full-screen first, then scrolls the tab content.
+      .nestedScroll({
+        scrollForward: NestedScrollMode.PARENT_FIRST,
+        scrollBackward: NestedScrollMode.SELF_FIRST
+      })
       .width('100%')
       .layoutWeight(1)
       .align(Alignment.TopStart)

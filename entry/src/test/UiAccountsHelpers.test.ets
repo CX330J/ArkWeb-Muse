@@ -4,7 +4,7 @@
  * the light/dark palette completeness.
  */
 import { describe, it, expect } from '@ohos/hypium';
-import { clampFabTop } from '../main/ets/ui/shell/EdgeControlPill';
+import { clampFabTop, pillRingColor } from '../main/ets/ui/shell/EdgeControlPill';
 import {
   buildMobileUserAgent,
   clampNumberInRange,
@@ -105,6 +105,29 @@ export default function uiAccountsHelpersTest() {
     it('clampFabTop_nanFallsToMin', 0, () => {
       const result: number = clampFabTop(NaN, 0, 0, 800, 54);
       expect(result).assertEqual(56);
+    });
+
+    // ---------- pillRingColor ----------
+
+    it('pillRingColor_stateAndModeSemantics', 0, () => {
+      // Error always wins over the routing mode.
+      expect(pillRingColor(ProxyRuntimeState.ERROR, ProxyMode.CHAINED)).assertEqual('#EF4444');
+      expect(pillRingColor(ProxyRuntimeState.ERROR, ProxyMode.STANDARD)).assertEqual('#EF4444');
+      // Starting is amber regardless of mode.
+      expect(pillRingColor(ProxyRuntimeState.STARTING, ProxyMode.CHAINED)).assertEqual('#F59E0B');
+      // Running: chained = cyan, standard = emerald.
+      expect(pillRingColor(ProxyRuntimeState.RUNNING, ProxyMode.CHAINED)).assertEqual('#38BDF8');
+      expect(pillRingColor(ProxyRuntimeState.RUNNING, ProxyMode.STANDARD)).assertEqual('#22C55E');
+      // Idle / stopping / direct share the neutral slate ring.
+      expect(pillRingColor(ProxyRuntimeState.IDLE, ProxyMode.DIRECT)).assertEqual('#64748B');
+      expect(pillRingColor(ProxyRuntimeState.STOPPING, ProxyMode.STANDARD)).assertEqual('#64748B');
+    });
+
+    it('pillRingColor_isDeterministic', 0, () => {
+      expect(pillRingColor(ProxyRuntimeState.RUNNING, ProxyMode.CHAINED))
+        .assertEqual(pillRingColor(ProxyRuntimeState.RUNNING, ProxyMode.CHAINED));
+      expect(pillRingColor(ProxyRuntimeState.IDLE, ProxyMode.DIRECT))
+        .assertEqual(pillRingColor(ProxyRuntimeState.IDLE, ProxyMode.DIRECT));
     });
 
     // ---------- validateMobileFingerprintDraft ----------

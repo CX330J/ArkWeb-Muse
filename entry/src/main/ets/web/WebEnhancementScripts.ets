@@ -56,6 +56,69 @@ const HOVER_FIX_JS_BODY: string =
   'else{document.addEventListener(\'DOMContentLoaded\',attach,{once:true});}' +
   '}catch(e){}})();';
 
+/**
+ * `window.Notification` → native HarmonyOS notification bridge.
+ *
+ * Only activates when the native `museNotifyBridge` JS proxy is present
+ * (registered by MuseWebHost). It then:
+ *  - reports permission as granted and resolves requestPermission('granted');
+ *  - routes `new Notification(title, opts)` into the native publisher;
+ *  - watches document.title mutations and, while the page is hidden,
+ *    forwards debounced title changes (Muse AI message alerts) as native
+ *    notifications — ignoring empty or unchanged titles.
+ * The script is site-agnostic and leaves the native Notification untouched
+ * when the bridge is missing.
+ */
+const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
+  '(function(){try{' +
+  'var bridge=window.museNotifyBridge;' +
+  'if(!bridge||typeof bridge.notify!==\'function\'){return;}' +
+  'var notify=function(title,body,tag){try{' +
+  'bridge.notify(String(title||\'Muse\'),String(body||\'\'),String(tag||\'\'));' +
+  '}catch(e){}};' +
+  'var grant=function(cb){try{if(typeof cb===\'function\'){cb(\'granted\');}}catch(e){}' +
+  'try{return Promise.resolve(\'granted\');}catch(e){return null;}};' +
+  'var MuseNotification=function(title,options){' +
+  'var opts=options||{};' +
+  'this.title=String(title||\'Muse\');' +
+  'this.body=String(opts.body||\'\');' +
+  'this.tag=String(opts.tag||\'\');' +
+  'this.onclick=null;this.onclose=null;this.onerror=null;' +
+  'notify(this.title,this.body,this.tag);' +
+  'if(typeof opts.onclick===\'function\'){try{opts.onclick.call(this);}catch(e){}}' +
+  '};' +
+  'MuseNotification.prototype.close=function(){};' +
+  'MuseNotification.prototype.addEventListener=function(){};' +
+  'MuseNotification.prototype.removeEventListener=function(){};' +
+  'MuseNotification.permission=\'granted\';' +
+  'MuseNotification.maxActions=0;' +
+  'MuseNotification.requestPermission=function(cb){return grant(cb);};' +
+  'try{Object.defineProperty(window,\'Notification\',{' +
+  'configurable:true,writable:true,value:MuseNotification});}' +
+  'catch(e){window.Notification=MuseNotification;}' +
+  'var lastTitle=\'\';var timer=0;' +
+  'var check=function(){try{' +
+  'var title=String(document.title||\'\').replace(/^\\s+|\\s+$/g,\'\');' +
+  'if(title.length===0||title===lastTitle){return;}' +
+  'lastTitle=title;' +
+  'if(document.hidden===true){notify(title,\'\',\'page-title\');}' +
+  '}catch(e){}};' +
+  'var schedule=function(){try{' +
+  'if(timer){clearTimeout(timer);}' +
+  'timer=setTimeout(function(){timer=0;check();},800);' +
+  '}catch(e){}};' +
+  'var observe=function(){try{' +
+  'if(typeof MutationObserver!==\'function\'){return;}' +
+  'var target=document.head||document.documentElement;' +
+  'if(!target){return;}' +
+  'var observer=new MutationObserver(function(){schedule();});' +
+  'observer.observe(target,{subtree:true,childList:true,characterData:true});' +
+  '}catch(e){}};' +
+  'if(document.readyState===\'loading\'){' +
+  'document.addEventListener(\'DOMContentLoaded\',observe,{once:true});' +
+  '}else{observe();}' +
+  '}catch(e){}})();';
+
 const SCROLL_PERF_JS_BODY: string =
   '(function(){try{' +
   'if(typeof EventTarget===\'undefined\'){return;}' +
@@ -103,14 +166,22 @@ export const HOVER_FIX_JS: string = HOVER_FIX_JS_BODY;
 export const SCROLL_PERF_JS: string = SCROLL_PERF_JS_BODY;
 
 /**
+ * Native notification bridge shim for `window.Notification`. Registered on
+ * every page (`scriptRules: ['*']`) because auth/SSO pages also announce
+ * completion through the Web Notifications API.
+ */
+export const WEB_NOTIFICATION_BRIDGE_JS: string = WEB_NOTIFICATION_BRIDGE_JS_BODY;
+
+/**
  * ScriptItem shape (component/web.d.ts WEB:3550): { script, scriptRules,
  * urlRegexRules? }. Returns the default enhancement set scoped to the Muse
- * web origins.
+ * web origins (plus the all-pages notification bridge).
  */
 export function buildDefaultEnhancementScripts(): Array<ScriptItem> {
   const scripts: Array<ScriptItem> = [];
   scripts.push({ script: THEME_REPORT_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: HOVER_FIX_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: SCROLL_PERF_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
+  scripts.push({ script: WEB_NOTIFICATION_BRIDGE_JS, scriptRules: ['*'] });
   return scripts;
 }

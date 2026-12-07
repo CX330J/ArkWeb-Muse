@@ -7,7 +7,7 @@
  * continuous task keeps CPU quota and the listener alive while backgrounded.
  *
  * Why DATA_TRANSFER: it maps to "sustained network data transfer", which is
- * exactly what an app-scoped proxy tunnel does. AUDIO_*/LOCATION modes
+ * exactly what an app-scoped proxy tunnel does. AUDIO and LOCATION modes
  * require the corresponding real behavior and get revoked otherwise.
  *
  * Required engineering config (both present in module.json5, verified):

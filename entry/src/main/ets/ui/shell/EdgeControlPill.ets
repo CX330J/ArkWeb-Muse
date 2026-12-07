@@ -1,39 +1,45 @@
 /**
- * EdgeControlPill.ets — right-edge floating status capsule (Phase 2C).
+ * EdgeControlPill.ets — minimal ringed right-edge status capsule (Phase 5).
  *
- * Pragmatic Gemini-style pill docked to the right screen edge:
- * 1. Collapsed: 40x68 capsule with a 24vp circular account badge and an 8vp
- *    proxy status dot (plus a tiny second dot in chained mode).
- * 2. 1st tap expands the capsule to 176x68, revealing the active account
- *    name, the live route summary and a chevron. It auto-collapses after
- *    3500ms if untouched.
+ * Ultra-compact Gemini-style pill docked to the right screen edge:
+ * 1. Collapsed: a 34x38 handle containing ONLY a 26vp circular account
+ *    badge ("M1") wrapped in a 2.5vp status ring. The ring color encodes
+ *    the proxy runtime state + routing mode (see pillRingColor).
+ * 2. 1st tap expands the capsule to 172x44, revealing the ringed badge,
+ *    the active account name, the live route summary and a chevron. It
+ *    auto-collapses after 3500ms if untouched.
  * 3. 2nd tap (while expanded) cancels the timer, collapses the capsule and
  *    opens the Control Hub.
  * 4. Vertical drag repositions the pill; the position is committed on drag
  *    end via onPositionCommitted so it persists across cold starts.
  *
- * Fixes over the ArkWeb-ChatGPT ProxyFab reference: strict bottom clamp
- * (see clampFabTop) and persisted position. Hit testing stays default —
- * never HitTestMode.Transparent (broke taps in the reference app).
+ * The ring replaces the old separate status dot: smaller, sleeker and less
+ * intrusive while still communicating proxy health at a glance.
  */
 import { ProxyMode, ProxyRuntimeState } from '../../contracts/ProxyContracts';
 import {
   Palette,
-  FONT_BODY_SM,
   FONT_CAPTION,
   WEIGHT_BOLD,
   WEIGHT_SEMI,
   getPalette,
-  proxyStateColor,
   proxyStateLabel
 } from '../theme/DesignTokens';
 
-/** Height of the pill (vp). */
-const PILL_HEIGHT_VP: number = 68;
+/** Height of the pill used for drag clamping (expanded height, vp). */
+const PILL_HEIGHT_VP: number = 44;
 /** Width of the docked collapsed pill (vp). */
-const PILL_WIDTH_VP: number = 40;
+const PILL_WIDTH_VP: number = 34;
 /** Width of the expanded pill showing account + route summary (vp). */
-const PILL_EXPANDED_WIDTH_VP: number = 176;
+const PILL_EXPANDED_WIDTH_VP: number = 172;
+/** Collapsed pill height (vp). */
+const PILL_COLLAPSED_HEIGHT_VP: number = 38;
+/** Expanded pill height (vp). */
+const PILL_EXPANDED_HEIGHT_VP: number = 44;
+/** Account badge diameter (vp). */
+const BADGE_SIZE_VP: number = 26;
+/** Status ring stroke width around the badge (vp). */
+const BADGE_RING_WIDTH_VP: number = 2.5;
 /** Minimum clearance above (below top inset) and below the pill (vp). */
 const EDGE_MARGIN_VP: number = 56;
 /** Auto-collapse delay after the 1st tap (ms). */
@@ -86,6 +92,27 @@ export function pillRouteSummary(state: ProxyRuntimeState, mode: ProxyMode, acti
   return '直连';
 }
 
+/**
+ * Status ring color for the account badge:
+ * - ERROR                         → red     (异常)
+ * - STARTING                      → amber   (启动中)
+ * - RUNNING + CHAINED             → cyan    (链式两跳代理)
+ * - RUNNING (standard)            → green   (普通代理已连接)
+ * - IDLE / STOPPING / DIRECT      → slate   (直连未开启)
+ */
+export function pillRingColor(state: ProxyRuntimeState, mode: ProxyMode): string {
+  if (state === ProxyRuntimeState.ERROR) {
+    return '#EF4444';
+  }
+  if (state === ProxyRuntimeState.STARTING) {
+    return '#F59E0B';
+  }
+  if (state === ProxyRuntimeState.RUNNING) {
+    return mode === ProxyMode.CHAINED ? '#38BDF8' : '#22C55E';
+  }
+  return '#64748B';
+}
+
 @Component
 export struct EdgeControlPill {
   /** 2-char account badge (e.g. "M1"). */
@@ -119,7 +146,7 @@ export struct EdgeControlPill {
   };
 
   @State private fabTopVp: number = 120;
-  /** False = 40vp badge-only capsule, true = 176vp account/summary capsule. */
+  /** False = 34vp ringed-badge handle, true = 172vp account/summary pill. */
   @State private expanded: boolean = false;
 
   private dragStartTopVp: number = 120;
@@ -183,51 +210,40 @@ export struct EdgeControlPill {
     this.scheduleAutoCollapse();
   }
 
+  /**
+   * The only visual element: a 26vp accent badge with bold white initials,
+   * wrapped in a 2.5vp ring whose color encodes the proxy state.
+   */
   @Builder
   private badgeCircle() {
     Stack({ alignContent: Alignment.Center }) {
       Text(this.activeProfileBadge)
-        .fontSize(FONT_CAPTION)
+        .fontSize(11)
         .fontWeight(WEIGHT_BOLD)
         .fontColor('#FFFFFF')
         .maxLines(1)
     }
-    .width(24)
-    .height(24)
-    .borderRadius(12)
+    .width(BADGE_SIZE_VP)
+    .height(BADGE_SIZE_VP)
+    .borderRadius(BADGE_SIZE_VP / 2)
     .backgroundColor(this.activeProfileAccent)
-    .accessibilityText('当前账号徽标 ' + this.activeProfileBadge)
-  }
-
-  @Builder
-  private statusDotRow() {
-    Row() {
-      Circle()
-        .width(8)
-        .height(8)
-        .fill(proxyStateColor(this.proxyState, this.isDark))
-      if (this.proxyMode === ProxyMode.CHAINED) {
-        Circle()
-          .width(4)
-          .height(4)
-          .fill(proxyStateColor(this.proxyState, this.isDark))
-          .margin({ left: 3 })
-      }
-    }
-    .alignItems(VerticalAlign.Center)
-    .accessibilityText('代理状态 ' + proxyStateLabel(this.proxyState) +
-      (this.proxyMode === ProxyMode.CHAINED ? '，链式模式' : ''))
+    .border({
+      width: BADGE_RING_WIDTH_VP,
+      color: pillRingColor(this.proxyState, this.proxyMode)
+    })
+    .accessibilityText('当前账号徽标 ' + this.activeProfileBadge +
+      '，代理状态 ' + proxyStateLabel(this.proxyState))
   }
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
       if (this.expanded) {
-        // Expanded: badge + account name + route summary + chevron.
+        // Expanded: ringed badge + account name + route summary + chevron.
         Row() {
           this.badgeCircle()
           Column() {
             Text(this.activeProfileName + ' 🇺🇸')
-              .fontSize(FONT_BODY_SM)
+              .fontSize(12)
               .fontWeight(WEIGHT_SEMI)
               .fontColor(this.palette().textPrimary)
               .maxLines(1)
@@ -237,40 +253,32 @@ export struct EdgeControlPill {
               .fontColor(this.palette().textSecondary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .margin({ top: 3 })
+              .margin({ top: 1 })
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
           .margin({ left: 8 })
 
           Text('❯')
-            .fontSize(FONT_BODY_SM)
+            .fontSize(11)
             .fontWeight(WEIGHT_BOLD)
             .fontColor(this.palette().textMuted)
             .margin({ left: 4 })
         }
         .width('100%')
         .height('100%')
-        .padding({ left: 10, right: 10 })
+        .padding({ left: 6, right: 8 })
         .alignItems(VerticalAlign.Center)
       } else {
-        // Collapsed: 24vp badge over the 8vp proxy status dot.
-        Column() {
-          this.badgeCircle()
-          Row() {
-            this.statusDotRow()
-          }
-          .margin({ top: 7 })
-        }
-        .justifyContent(FlexAlign.Center)
-        .alignItems(HorizontalAlign.Center)
+        // Collapsed: the ringed badge alone — no separate status dot.
+        this.badgeCircle()
       }
     }
     .width(this.expanded ? PILL_EXPANDED_WIDTH_VP : PILL_WIDTH_VP)
-    .height(PILL_HEIGHT_VP)
+    .height(this.expanded ? PILL_EXPANDED_HEIGHT_VP : PILL_COLLAPSED_HEIGHT_VP)
     .borderRadius({
-      topLeft: 20,
-      bottomLeft: 20,
+      topLeft: this.expanded ? 22 : 19,
+      bottomLeft: this.expanded ? 22 : 19,
       topRight: 0,
       bottomRight: 0
     })

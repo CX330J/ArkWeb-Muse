@@ -26,6 +26,21 @@ const HOME_URL: string = 'https://muse.ai';
 const ERROR_PAGE_RAWFILE: string = 'web_error.html';
 const PREWARM_SOCKETS: number = 4;
 
+/**
+ * Bridge object exposed to the page as `window.museNotifyBridge`.
+ * WEB_NOTIFICATION_BRIDGE_JS calls `notify(title, body, tag)` from the
+ * page's `window.Notification` shim; the sink forwards it to the host.
+ */
+class MuseNotifyBridge {
+  onNotify: (title: string, body: string, tag: string) => void =
+    (title: string, body: string, tag: string): void => {
+    };
+
+  notify(title: string, body: string, tag: string): void {
+    this.onNotify(title, body, tag);
+  }
+}
+
 @Component
 export struct MuseWebHost {
   /** Account profile id backing this web view (isolation bookkeeping). */
@@ -59,11 +74,14 @@ export struct MuseWebHost {
   onContextMenuShowCallback?: (event: OnContextMenuShowEvent) => boolean;
   onTitleChange?: (title: string) => void;
   onRenderRecovered?: (reason: string) => void;
+  /** Web `window.Notification` events forwarded through the JS bridge. */
+  onWebNotificationCallback?: (title: string, body: string, tag: string) => void;
 
   private controller: webview.WebviewController = new webview.WebviewController();
   private recoveryPolicy: RenderRecoveryPolicy = new RenderRecoveryPolicy();
   private firstLoadDone: boolean = false;
   private lastTitle: string = '';
+  private readonly notifyBridge: MuseNotifyBridge = new MuseNotifyBridge();
   @State lastProgress: number = 0;
   @State isLoading: boolean = false;
 
@@ -71,6 +89,11 @@ export struct MuseWebHost {
     // Engine-level BFCache flags live in MyAbilityStage (app-global); the
     // controller-scoped sizing happens after attach via applyControllerBfCache.
     prewarmOrigin(this.initialUrl, PREWARM_SOCKETS);
+    this.notifyBridge.onNotify = (title: string, body: string, tag: string): void => {
+      if (this.onWebNotificationCallback) {
+        this.onWebNotificationCallback(title, body, tag);
+      }
+    };
   }
 
   /** Per-controller back/forward cache sizing (after attach). */
@@ -237,10 +260,11 @@ export struct MuseWebHost {
         .height('100%')
         // Match the theme surface so cold loads never flash white in dark mode.
         .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
-        // True edge-to-edge: the ability hides both the status bar and the
-        // bottom navigation indicator, so the Web surface must NOT inset
-        // itself — any padding here would re-introduce black bars.
-        .padding(0)
+        // Adaptive immersive layout: the status bar is visible and occupies
+        // the camera punch-hole row, so inset only the top by its height.
+        // The bottom gesture indicator (小白条) is hidden — bottom padding
+        // stays 0 so no height is wasted.
+        .padding({ top: this.topInsetVp, bottom: 0 })
         // --- core access switches ---
         .javaScriptAccess(true)
         .domStorageAccess(true)
@@ -257,6 +281,13 @@ export struct MuseWebHost {
         .runJavaScriptOnDocumentStart(this.documentStartScripts.length > 0
           ? this.documentStartScripts
           : buildDefaultEnhancementScripts())
+        // window.Notification shim target (WEB_NOTIFICATION_BRIDGE_JS).
+        .javaScriptProxy({
+          object: this.notifyBridge,
+          name: 'museNotifyBridge',
+          methodList: ['notify'],
+          controller: this.controller
+        })
         .optimizeParserBudget(true)
         .bypassVsyncCondition(WebBypassVsyncCondition.SCROLLBY_FROM_ZERO_OFFSET)
         .enableFollowSystemFontWeight(true)
@@ -384,14 +415,14 @@ export struct MuseWebHost {
           return GestureJudgeResult.CONTINUE;
         })
 
-      // Thin top progress bar (2vp) while loading.
+      // Thin top progress bar (2vp) while loading — below the status bar.
       if (this.isLoading && this.lastProgress < 100) {
         Row()
           .width(this.lastProgress + '%')
           .height(2)
           .backgroundColor('#4F6EF7')
           .borderRadius(1)
-          .margin({ top: 0 })
+          .margin({ top: this.topInsetVp })
       }
     }
     .width('100%')

@@ -724,7 +724,10 @@ export struct MuseWebHostPanel {
           onWindowNewCallback: (targetUrl: string, isUserTrigger: boolean,
             handler: ControllerHandler): void => this.handleWindowNew(targetUrl, isUserTrigger, handler),
           onContextMenuShowCallback: (event: OnContextMenuShowEvent): boolean =>
-            this.handleContextMenu(event)
+            this.handleContextMenu(event),
+          onWebNotificationCallback: (title: string, body: string, tag: string): void => {
+            this.coordinator?.handleWebNotification(title, body, tag);
+          }
         })
       }, (mountKey: string) => mountKey)
 

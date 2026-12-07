@@ -17,6 +17,8 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { emitter } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import { CoreServices } from '../core/CoreServices';
+import { AppNotificationService } from '../core/notifications/AppNotificationService';
+import { BackgroundKeeper } from '../proxy/core/BackgroundKeeper';
 import { FAB_TOP_VP, FILTER_CONFIG_JSON } from '../core/constants/StorageKeys';
 import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../core/constants/AppConfig';
 import { HUKS_PAYLOAD_PREFIX } from '../core/security/HuksVault';
@@ -439,11 +441,13 @@ export class AppCoordinator {
   private subs: Subscriptions | null = null;
   private readonly proxyManager: ProxyManagerImpl = new ProxyManagerImpl(CoreServices.logger);
   private readonly permissionCoordinator: WebPermissionCoordinator = new WebPermissionCoordinator();
+  private readonly notificationService: AppNotificationService = new AppNotificationService();
   private downloadCoordinator: WebDownloadCoordinator | null = null;
   private controller: webview.WebviewController | null = null;
 
   private initialized: boolean = false;
   private initStarted: boolean = false;
+  private pageVisible: boolean = true;
   private switching: boolean = false;
   private currentUrl: string = '';
   private pendingUrl: string = '';
@@ -518,6 +522,10 @@ export class AppCoordinator {
     this.initStarted = true;
     this.context = context;
     this.uiContext = uiContext;
+    // Ask for notification permission once, in the background — never block
+    // or fail app initialization because the user dismissed the dialog.
+    this.notificationService.ensurePermission(context).catch((): void => {
+    });
     try {
       await CoreServices.init(context);
       const logger: ILogger = CoreServices.logger;
@@ -574,7 +582,30 @@ export class AppCoordinator {
     this.automationState =
       mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
     this.refreshProxyData();
+    this.syncBackgroundKeeper(snap.state);
     this.publish();
+  }
+
+  /**
+   * Keep the DATA_TRANSFER continuous task in sync with the proxy runtime:
+   * acquire while running (mihomo's 127.0.0.1 listener must survive
+   * backgrounding); release when the user turns the proxy off in the
+   * foreground. Backgrounding itself is handled by onPageHide().
+   */
+  private syncBackgroundKeeper(state: ProxyRuntimeState): void {
+    const context: common.UIAbilityContext | null = this.context;
+    if (context === null) {
+      return;
+    }
+    if (state === ProxyRuntimeState.RUNNING) {
+      BackgroundKeeper.acquire(context).catch((): void => {
+      });
+      return;
+    }
+    if (state === ProxyRuntimeState.IDLE && this.pageVisible) {
+      BackgroundKeeper.release(context).catch((): void => {
+      });
+    }
   }
 
   private withActiveSubscription(snap: ProxySnapshot): ProxySnapshot {
@@ -933,6 +964,7 @@ export class AppCoordinator {
       await this.proxyManager.disable();
     }
     this.refreshProxyData();
+    this.syncBackgroundKeeper(this.proxySnapshot.state);
     this.publish();
     if (enable && !ok) {
       this.toast('代理启动失败：' + this.proxySnapshot.lastError);
@@ -1396,6 +1428,7 @@ export class AppCoordinator {
           message: report.preservedPrevious ? '无合格节点，保留既有名单' : '筛查完成'
         };
         this.screeningProgress = done;
+        this.publishScreeningNotification(report.evaluated.length);
       }
     } catch (err) {
       this.filterError = '筛查失败：' + this.errText(err);
@@ -1404,6 +1437,20 @@ export class AppCoordinator {
       this.screeningToken = null;
       this.publish();
     }
+  }
+
+  /** Concise completion alert; the stable tag updates one notification. */
+  private publishScreeningNotification(qualifiedCount: number): void {
+    const context: common.UIAbilityContext | null = this.context;
+    if (context === null) {
+      return;
+    }
+    const text: string = qualifiedCount > 0
+      ? '共 ' + qualifiedCount.toString() + ' 个节点达标，点击查看最优节点'
+      : '筛查完成，暂无达标节点';
+    this.notificationService.publishNotification(context, '智能筛查完成', text, 'screening')
+      .catch((): void => {
+      });
   }
 
   cancelSmartScreening(): void {
@@ -1483,6 +1530,20 @@ export class AppCoordinator {
 
   noteWebLoadState(state: WebLoadState): void {
     this.currentUrl = state.currentUrl;
+  }
+
+  /**
+   * Web `window.Notification` → native HarmonyOS notification. The page
+   * bridge (WEB_NOTIFICATION_BRIDGE_JS → museNotifyBridge → MuseWebHost)
+   * forwards title/body/tag here; tagged alerts update in place.
+   */
+  handleWebNotification(title: string, body: string, tag: string): void {
+    const context: common.UIAbilityContext | null = this.context;
+    if (context === null) {
+      return;
+    }
+    this.notificationService.publishNotification(context, title, body, tag).catch((): void => {
+    });
   }
 
   handlePermissionRequest(event: OnPermissionRequestEvent): void {
@@ -1635,13 +1696,28 @@ export class AppCoordinator {
   }
 
   onPageShow(): void {
+    this.pageVisible = true;
     this.refreshProxyData();
+    // A keep-alive acquired in onPageHide() for background WebSocket traffic
+    // is no longer needed in the foreground unless the proxy is running.
+    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+      this.syncBackgroundKeeper(ProxyRuntimeState.IDLE);
+    }
     this.publish();
   }
 
   onPageHide(): void {
+    this.pageVisible = false;
     // Network watcher stays alive so Wi-Fi automation keeps working while
-    // the page is backgrounded; nothing to tear down here.
+    // the page is backgrounded. Keep the process alive too: mihomo's local
+    // listener and ArkWeb's WebSocket/SSE streams must survive the switch
+    // away (Muse AI background generation & web notifications).
+    const context: common.UIAbilityContext | null = this.context;
+    if (context !== null
+      && (this.proxySnapshot.state === ProxyRuntimeState.RUNNING || this.initialized)) {
+      BackgroundKeeper.acquire(context).catch((): void => {
+      });
+    }
   }
 
   // --------------------------------------------------------------------------
