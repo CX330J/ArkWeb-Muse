@@ -191,6 +191,12 @@ export function formatDecisionText(decision: AutomationDecision | null): string 
   if (decision.matched && decision.ruleLabel.length > 0) {
     return '匹配 ' + decision.ruleLabel + ' → ' + decisionActionLabel(decision.action);
   }
+  // Unmatched decisions can still carry a meaningful label, e.g. the
+  // unknown-SSID hold 'Wi-Fi SSID 待识别'. Surfacing it explains why the
+  // default action was not applied instead of hiding it behind 默认策略.
+  if (!decision.matched && decision.ruleLabel.length > 0) {
+    return decision.ruleLabel + ' → ' + decisionActionLabel(decision.action);
+  }
   return '默认策略 → ' + decisionActionLabel(decision.action);
 }
 

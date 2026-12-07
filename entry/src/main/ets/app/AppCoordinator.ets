@@ -1060,6 +1060,22 @@ export class AppCoordinator {
   }
 
   /**
+   * Fire-and-forget live pool reload after a subscription mutation.
+   *
+   * The multi-airport mihomo config embeds every provider at start time, so
+   * the running kernel only sees added/removed/refreshed nodes after a
+   * restart. notifyPoolChanged() owns that decision (RUNNING + idle guard,
+   * busy deferral) and runs in the background so the subscription sheet
+   * never blocks on a kernel stop/start cycle.
+   */
+  private notifyPoolChangedSafe(): void {
+    this.proxyManager.notifyPoolChanged().catch((): void => {
+      CoreServices.logger.warn(TAG,
+        'notifyPoolChanged failed; pool reload deferred to next lifecycle op');
+    });
+  }
+
+  /**
    * Add a subscription. Returns '' on success or a concrete error string
    * (also toasted) so the sheet can surface it and reset its submitting state.
    * The mihomo kernel MUST be loaded before normalizeSubscription runs.
@@ -1084,7 +1100,7 @@ export class AppCoordinator {
     }
     await subs.getActiveData();
     this.refreshProxyData();
-    await this.restartIfRunning();
+    this.notifyPoolChangedSafe();
     this.refreshProxyData();
     this.toast('订阅已添加');
     this.publish();
@@ -1099,9 +1115,10 @@ export class AppCoordinator {
     this.proxyManager.ensureCoreLoaded();
     const result: SubscriptionOpResult = await subs.refreshSubscription(id);
     this.refreshProxyData();
-    if (id === subs.getActiveId()) {
-      await this.restartIfRunning();
-      this.refreshProxyData();
+    if (result.ok) {
+      // The merged pool changes even when a NON-active provider is refreshed,
+      // so the live kernel must reload for any successful refresh.
+      this.notifyPoolChangedSafe();
     }
     this.toast(result.ok ? '订阅已更新' : '订阅更新失败：'
       + (result.error !== undefined ? result.error : '未知错误'));
@@ -1141,7 +1158,7 @@ export class AppCoordinator {
     }
     await subs.remove(id);
     this.refreshProxyData();
-    await this.restartIfRunning();
+    this.notifyPoolChangedSafe();
     this.refreshProxyData();
     this.toast('订阅已删除');
     this.publish();
