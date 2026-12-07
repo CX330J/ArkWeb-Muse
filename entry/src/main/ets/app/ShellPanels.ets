@@ -21,6 +21,7 @@ import { US_MOBILE_DEVICE_PRESETS } from '../fingerprint/UsPersonaPresets';
 import { AccountTabView } from '../ui/accounts/AccountTabView';
 import { FingerprintDetailSheet } from '../ui/accounts/FingerprintDetailSheet';
 import { AdvancedProxyTabView } from '../ui/advanced/AdvancedProxyTabView';
+import { ControlHubSheet, HubTab } from '../ui/hub/ControlHubSheet';
 import { ProxyTabView } from '../ui/proxy/ProxyTabView';
 import { SubscriptionSheet } from '../ui/proxy/SubscriptionSheet';
 import {
@@ -210,10 +211,135 @@ export struct AdvancedTabHost {
   }
 }
 
+/**
+ * Control Hub modal host (phone bindSheet + tablet docked panel).
+ *
+ * CRITICAL ArkUI fix: `ControlHubSheet({ accountsTabBuilder: this.someBuilder })`
+ * used to rebind `this` inside the @Builder to ControlHubSheet, so the tab
+ * bodies read `this.ui` / `this.coordinator` from the WRONG instance (both
+ * undefined) — every tab rendered empty defaults (暂无账号 / 离线) and every
+ * button was dead. This host owns the live @State snapshot and passes the
+ * tab slots as ARROW WRAPPERS, which preserve the lexical `this` of this
+ * component; the 3 tabs therefore always see a defined coordinator and a
+ * live AppUiSnapshot.
+ */
+@Component
+export struct ControlHubModalHost {
+  coordinator: AppCoordinator | null = null;
+  @Prop isDark: boolean = false;
+  @Prop surfaceWidthVp: number = 400;
+  @Prop webLoadState: WebLoadState = buildEmptyWebLoadState();
+  /** Two-way bound active tab (shared with the page). */
+  @Link currentTab: HubTab;
+
+  onNavCommand: (cmd: WebNavCommand) => void = (cmd: WebNavCommand): void => {
+  };
+  onClose: () => void = (): void => {
+  };
+  onEditFingerprint: (profileId: string) => void = (profileId: string): void => {
+  };
+  onManageSubscriptions: () => void = (): void => {
+  };
+
+  @State private ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
+  private unsub: (() => void) | null = null;
+
+  aboutToAppear(): void {
+    const coordinator: AppCoordinator | null = this.coordinator;
+    if (coordinator !== null) {
+      this.unsub = coordinator.subscribe((snap: AppUiSnapshot): void => {
+        this.ui = snap;
+      });
+    }
+  }
+
+  aboutToDisappear(): void {
+    if (this.unsub !== null) {
+      this.unsub();
+      this.unsub = null;
+    }
+  }
+
+  @Builder
+  private renderAccountsTab() {
+    AccountTabHost({
+      ui: this.ui,
+      isDark: this.isDark,
+      coordinator: this.coordinator,
+      onEditFingerprint: (profileId: string): void => {
+        this.onEditFingerprint(profileId);
+      },
+      onOpenSelfTest: (): void => {
+        this.onNavCommand(WebNavCommand.OPEN_FP_TEST);
+      },
+      onCloseHub: (): void => {
+        this.onClose();
+      }
+    })
+  }
+
+  @Builder
+  private renderProxyTab() {
+    ProxyTabHost({
+      ui: this.ui,
+      isDark: this.isDark,
+      coordinator: this.coordinator,
+      onManageSubscriptions: (): void => {
+        this.onManageSubscriptions();
+      }
+    })
+  }
+
+  @Builder
+  private renderAdvancedTab() {
+    AdvancedTabHost({
+      ui: this.ui,
+      isDark: this.isDark,
+      coordinator: this.coordinator
+    })
+  }
+
+  build() {
+    ControlHubSheet({
+      activeProfile: this.ui.activeProfile,
+      proxySnapshot: this.ui.proxySnapshot,
+      webLoadState: this.webLoadState,
+      isDark: this.isDark,
+      currentTab: this.currentTab,
+      surfaceWidthVp: this.surfaceWidthVp,
+      onNavCommand: (command: WebNavCommand): void => {
+        this.onNavCommand(command);
+      },
+      onToggleProxy: (enable: boolean): void => {
+        this.coordinator?.toggleProxy(enable);
+      },
+      onOpenIncognito: (): void => {
+        this.onClose();
+        this.coordinator?.openIncognitoSession();
+      },
+      onClose: (): void => {
+        this.onClose();
+      },
+      // Arrow wrappers keep `this === ControlHubModalHost` inside the tab
+      // bodies (never ControlHubSheet), so this.ui / this.coordinator are
+      // always defined and always reactive.
+      accountsTabBuilder: (): void => {
+        this.renderAccountsTab();
+      },
+      proxyTabBuilder: (): void => {
+        this.renderProxyTab();
+      },
+      advancedTabBuilder: (): void => {
+        this.renderAdvancedTab();
+      }
+    })
+  }
+}
+
 /** Editable mobile-US fingerprint sheet host. */
 @Component
 export struct FingerprintSheetHost {
-  @Prop ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
+  @State private ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
   @Prop profileId: string = '';
   @Prop isDark: boolean = false;
   coordinator: AppCoordinator | null = null;
@@ -221,6 +347,24 @@ export struct FingerprintSheetHost {
   };
   onSelfTest: () => void = (): void => {
   };
+
+  private unsub: (() => void) | null = null;
+
+  aboutToAppear(): void {
+    const coordinator: AppCoordinator | null = this.coordinator;
+    if (coordinator !== null) {
+      this.unsub = coordinator.subscribe((snap: AppUiSnapshot): void => {
+        this.ui = snap;
+      });
+    }
+  }
+
+  aboutToDisappear(): void {
+    if (this.unsub !== null) {
+      this.unsub();
+      this.unsub = null;
+    }
+  }
 
   private resolvedProfile(): MuseAccountProfile {
     for (let i = 0; i < this.ui.profiles.length; i++) {
@@ -258,10 +402,28 @@ export struct FingerprintSheetHost {
 /** Multi-subscription manager sheet host. */
 @Component
 export struct SubscriptionSheetHost {
-  @Prop ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
+  @State private ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
   coordinator: AppCoordinator | null = null;
   onClose: () => void = (): void => {
   };
+
+  private unsub: (() => void) | null = null;
+
+  aboutToAppear(): void {
+    const coordinator: AppCoordinator | null = this.coordinator;
+    if (coordinator !== null) {
+      this.unsub = coordinator.subscribe((snap: AppUiSnapshot): void => {
+        this.ui = snap;
+      });
+    }
+  }
+
+  aboutToDisappear(): void {
+    if (this.unsub !== null) {
+      this.unsub();
+      this.unsub = null;
+    }
+  }
 
   build() {
     SubscriptionSheet({
@@ -354,6 +516,14 @@ interface PopupVisibilityEvent {
 function emptyMenuActions(): ContextMenuActions {
   const actions: ContextMenuActions = { copyText: '', navigateUrl: '', saveImageUrl: '' };
   return actions;
+}
+
+function buildEmptyWebLoadState(): WebLoadState {
+  const state: WebLoadState = {
+    currentUrl: '', title: '', progress: 0, isLoading: false,
+    canGoBack: false, canGoForward: false, hasError: false, errorDescription: ''
+  };
+  return state;
 }
 
 /**
@@ -530,6 +700,7 @@ export struct MuseWebHostPanel {
         MuseWebHost({
           profileId: this.ui.activeProfile.id,
           isIncognito: this.ui.activeProfile.isIncognito,
+          isDark: this.isDark,
           fingerprint: this.ui.activeProfile.fingerprint,
           initialUrl: this.ui.activeProfile.lastUrl.length > 0
             ? this.ui.activeProfile.lastUrl : MUSE_HOME_URL,
@@ -565,6 +736,9 @@ export struct MuseWebHostPanel {
       .bindSheet($$this.oauthVisible, this.oauthSheetBuilder, {
         height: SheetSize.LARGE,
         dragBar: true,
+        // WebOAuthSheet ships its own × button — no overlapping second X.
+        showClose: false,
+        backgroundColor: this.isDark ? '#111317' : '#F4F5F7',
         onDisappear: (): void => {
           this.oauthVisible = false;
           this.onOverlayChange(false);
@@ -591,5 +765,6 @@ export struct MuseWebHostPanel {
     .width('100%')
     .height('100%')
     .alignContent(Alignment.TopStart)
+    .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
   }
 }

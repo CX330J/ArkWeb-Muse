@@ -14,7 +14,12 @@ import { MobileUsFingerprint, SecChBrandVersion } from '../contracts/ProfileCont
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
 import { buildDefaultEnhancementScripts } from './WebEnhancementScripts';
 import { RenderRecoveryPolicy, configureControllerPerformance, prewarmOrigin } from './WebLifecycle';
-import { SchemeActionKind, SchemeDecision, dispatchExternalScheme, evaluateUrlNavigation } from './WebSchemeRouter';
+import {
+  SchemeActionKind,
+  SchemeDecision,
+  dispatchExternalScheme,
+  evaluateWebViewLoadIntercept
+} from './WebSchemeRouter';
 
 const DEFAULT_IN_APP_HOSTS: Array<string> = ['muse.ai', 'www.muse.ai', 'app.muse.ai', 'auth.muse.ai'];
 const HOME_URL: string = 'https://muse.ai';
@@ -36,6 +41,8 @@ export struct MuseWebHost {
   /** Safe-area insets for the top bar layout. */
   @Prop topInsetVp: number = 0;
   @Prop bottomInsetVp: number = 0;
+  /** Dark mode — drives the Web surface color (no white flash on load). */
+  @Prop isDark: boolean = false;
   /** In-app host allowlist (defaults to Muse origins). */
   @Prop inAppHosts: Array<string> = DEFAULT_IN_APP_HOSTS;
 
@@ -171,6 +178,17 @@ export struct MuseWebHost {
     }
   }
 
+  /**
+   * Web engine error codes that are normal traffic, never a real failure:
+   * - -3  (net::ERR_ABORTED): fired routinely on HTTP 302 redirects and
+   *   script-driven navigations. Rendering the error page here caused the
+   *   blank screen after the muse.ai → auth.muse.ai redirect.
+   * - -400 (net::ERR_CACHE_MISS): transient cache miss on revalidation.
+   */
+  private isTransientWebError(code: number): boolean {
+    return code === -3 || code === -400;
+  }
+
   private handleMainFrameError(request: WebResourceRequest, description: string): boolean {
     if (!request.isMainFrame()) {
       return false;
@@ -217,6 +235,8 @@ export struct MuseWebHost {
       Web({ src: '', controller: this.controller, incognitoMode: this.isIncognito })
         .width('100%')
         .height('100%')
+        // Match the theme surface so cold loads never flash white in dark mode.
+        .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
         // Keep content clear of the top bar and the bottom system bar.
         .padding({ top: this.topInsetVp, bottom: this.bottomInsetVp })
         // --- core access switches ---
@@ -261,8 +281,11 @@ export struct MuseWebHost {
         })
         .onLoadIntercept((event: OnLoadInterceptEvent) => {
           try {
+            // NEVER abort http(s): server redirects (muse.ai → auth.muse.ai →
+            // SSO hosts) must render in place. Only non-web schemes are
+            // dispatched or blocked here.
             const decision: SchemeDecision =
-              evaluateUrlNavigation(event.data.getRequestUrl(), this.inAppHosts);
+              evaluateWebViewLoadIntercept(event.data.getRequestUrl());
             return this.handleSchemeDecision(decision, event.data);
           } catch (err) {
             return false;
@@ -289,6 +312,12 @@ export struct MuseWebHost {
           this.publishState(false, '');
         })
         .onErrorReceive((event: OnErrorReceiveEvent) => {
+          const code: number = event.error.getErrorCode();
+          if (this.isTransientWebError(code)) {
+            // ERR_ABORTED / ERR_CACHE_MISS: normal redirect & JS navigation
+            // noise — never replace the live page with web_error.html.
+            return;
+          }
           const description: string = event.error.getErrorInfo();
           this.handleMainFrameError(event.request, description);
         })
@@ -366,6 +395,7 @@ export struct MuseWebHost {
     .width('100%')
     .height('100%')
     .alignContent(Alignment.TopStart)
+    .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
   }
 }
 
