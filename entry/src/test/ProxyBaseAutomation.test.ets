@@ -9,6 +9,12 @@
  *    ENABLE_STANDARD, offline -> KEEP, manual override suppression on the
  *    same network, network change (wifi:Home -> cellular) clearing the
  *    override and firing the cellular rule
+ *  - Round 1B hardening: quoted-SSID normalization (`"out world"` ==
+ *    `out world`), buildNetworkKey on quoted SSIDs, unknown/empty Wi-Fi SSID
+ *    hold-safe behavior when enabled SSID rules exist vs defaultWifiAction
+ *    when no SSID rules exist, and the asymmetric debounce classifier
+ *    (online -> offline = 1200ms; offline -> online and wifi -> cellular =
+ *    350ms)
  *  - ConfigBuilder.buildMihomoConfig: valid YAML in STANDARD and CHAINED
  *    modes, airport bypass domains before QUIC reject, parameterized ports,
  *    guaranteed MATCH
@@ -28,9 +34,16 @@ import {
 } from '../main/ets/contracts/NetworkAutomationContracts';
 import {
   buildNetworkKey,
+  classifyTransitionDebounceMs,
   createDefaultAutomationConfig,
   evaluateNetworkPolicy,
-  matchSsidPattern
+  hasEnabledSsidRules,
+  isUnknownWifiSsid,
+  matchSsidPattern,
+  normalizeSsid,
+  shouldHoldUnknownWifi,
+  UNKNOWN_SSID_PLACEHOLDER,
+  UNKNOWN_WIFI_HOLD_LABEL
 } from '../main/ets/proxy/core/NetworkAutoRuleEngine';
 import {
   ChainConfigInjection,
@@ -242,6 +255,167 @@ export default function proxyBaseAutomationTest() {
       expect(buildNetworkKey(NetworkTransportType.CELLULAR, '')).assertEqual('cellular');
       expect(buildNetworkKey(NetworkTransportType.ETHERNET, '')).assertEqual('ethernet');
       expect(buildNetworkKey(NetworkTransportType.OFFLINE, '')).assertEqual('offline');
+    });
+  });
+
+  describe('ssidNormalization', () => {
+    it('stripsSurroundingQuotes', 0, () => {
+      expect(normalizeSsid('"out world"')).assertEqual('out world');
+      expect(normalizeSsid('  "out world"  ')).assertEqual('out world');
+      // Case is preserved by normalizeSsid (matching lowercases separately).
+      expect(normalizeSsid('"Out World"')).assertEqual('Out World');
+    });
+
+    it('trimsPlainAndLeavesInnerQuotes', 0, () => {
+      expect(normalizeSsid('out world')).assertEqual('out world');
+      expect(normalizeSsid('  out world  ')).assertEqual('out world');
+      expect(normalizeSsid('')).assertEqual('');
+      expect(normalizeSsid('"')).assertEqual('"');
+      expect(normalizeSsid('a"b')).assertEqual('a"b');
+      // Only ONE outer pair is stripped.
+      expect(normalizeSsid('""out world""')).assertEqual('"out world"');
+    });
+
+    it('quotedSsidMatchesRuleLikeUnquoted', 0, () => {
+      // The dorm Wi-Fi arrives quoted from the OS; the rule is unquoted.
+      expect(matchSsidPattern('"out world"', 'out world', SsidMatchMode.EXACT)).assertTrue();
+      expect(matchSsidPattern('"out world"', 'OUT WORLD', SsidMatchMode.EXACT)).assertTrue();
+      expect(matchSsidPattern('"out world"', 'out *', SsidMatchMode.WILDCARD)).assertTrue();
+      expect(matchSsidPattern('"out world"', 'out', SsidMatchMode.PREFIX)).assertTrue();
+      expect(matchSsidPattern('"out world"', 'world', SsidMatchMode.CONTAINS)).assertTrue();
+      // Quoted pattern against unquoted live SSID must match too.
+      expect(matchSsidPattern('out world', '"out world"', SsidMatchMode.EXACT)).assertTrue();
+      // And a different network still does not match.
+      expect(matchSsidPattern('"out world"', 'campus', SsidMatchMode.EXACT)).assertFalse();
+    });
+
+    it('quotedSsidBuildsCleanNetworkKey', 0, () => {
+      expect(buildNetworkKey(NetworkTransportType.WIFI, '"out world"'))
+        .assertEqual('wifi:out world');
+      expect(buildNetworkKey(NetworkTransportType.WIFI, '  "out world"  '))
+        .assertEqual('wifi:out world');
+      // Quoted-empty and whitespace-only still collapse to the placeholder.
+      expect(buildNetworkKey(NetworkTransportType.WIFI, '""')).assertEqual('wifi:<unknown>');
+      expect(buildNetworkKey(NetworkTransportType.WIFI, '   ')).assertEqual('wifi:<unknown>');
+    });
+
+    it('unknownSsidDetection', 0, () => {
+      expect(isUnknownWifiSsid('')).assertTrue();
+      expect(isUnknownWifiSsid('   ')).assertTrue();
+      expect(isUnknownWifiSsid('""')).assertTrue();
+      expect(isUnknownWifiSsid(UNKNOWN_SSID_PLACEHOLDER)).assertTrue();
+      expect(isUnknownWifiSsid('<UNKNOWN>')).assertTrue();
+      expect(isUnknownWifiSsid('out world')).assertFalse();
+      expect(isUnknownWifiSsid('"out world"')).assertFalse();
+    });
+  });
+
+  describe('unknownWifiHoldSafe', () => {
+    it('holdsWhenEnabledRulesExistAndSsidUnknown', 0, () => {
+      const rules: Array<WifiSsidRule> = [
+        makeRule('out world', SsidMatchMode.EXACT, NetworkAutoAction.DISABLE_PROXY)
+      ];
+      const cfg: NetworkAutomationConfig = makeConfig(rules);
+      // A destructive default would otherwise fire on the transient SSID.
+      cfg.defaultWifiAction = NetworkAutoAction.ENABLE_CHAINED;
+      const empty: AutomationDecision = evaluateNetworkPolicy(cfg,
+        makeEnv(NetworkTransportType.WIFI, ''), '');
+      expect(empty.action).assertEqual(NetworkAutoAction.KEEP);
+      expect(empty.matched).assertFalse();
+      expect(empty.ruleLabel).assertEqual(UNKNOWN_WIFI_HOLD_LABEL);
+      // The literal placeholder string is treated the same way.
+      const placeholder: AutomationDecision = evaluateNetworkPolicy(cfg,
+        makeEnv(NetworkTransportType.WIFI, UNKNOWN_SSID_PLACEHOLDER), '');
+      expect(placeholder.action).assertEqual(NetworkAutoAction.KEEP);
+      expect(placeholder.ruleLabel).assertEqual(UNKNOWN_WIFI_HOLD_LABEL);
+    });
+
+    it('holdHelpersReportTrueOnlyForProtectableWifi', 0, () => {
+      const rules: Array<WifiSsidRule> = [
+        makeRule('out world', SsidMatchMode.EXACT, NetworkAutoAction.DISABLE_PROXY)
+      ];
+      const cfg: NetworkAutomationConfig = makeConfig(rules);
+      expect(hasEnabledSsidRules(cfg)).assertTrue();
+      expect(shouldHoldUnknownWifi(cfg, makeEnv(NetworkTransportType.WIFI, ''))).assertTrue();
+      // Known SSID: no hold, the rule gets evaluated.
+      expect(shouldHoldUnknownWifi(cfg, makeEnv(NetworkTransportType.WIFI, 'out world')))
+        .assertFalse();
+      // Non-Wi-Fi transports are never held by this rule.
+      expect(shouldHoldUnknownWifi(cfg, makeEnv(NetworkTransportType.CELLULAR, ''))).assertFalse();
+      expect(shouldHoldUnknownWifi(cfg, makeEnv(NetworkTransportType.OFFLINE, ''))).assertFalse();
+    });
+
+    it('disabledRulesDoNotTriggerHold', 0, () => {
+      const rule: WifiSsidRule =
+        makeRule('out world', SsidMatchMode.EXACT, NetworkAutoAction.DISABLE_PROXY);
+      rule.enabled = false;
+      const cfg: NetworkAutomationConfig = makeConfig([rule]);
+      cfg.defaultWifiAction = NetworkAutoAction.ENABLE_STANDARD;
+      expect(hasEnabledSsidRules(cfg)).assertFalse();
+      expect(shouldHoldUnknownWifi(cfg, makeEnv(NetworkTransportType.WIFI, ''))).assertFalse();
+      const decision: AutomationDecision = evaluateNetworkPolicy(cfg,
+        makeEnv(NetworkTransportType.WIFI, ''), '');
+      expect(decision.action).assertEqual(NetworkAutoAction.ENABLE_STANDARD);
+      expect(decision.ruleLabel).assertEqual('');
+    });
+
+    it('noRulesKeepsDefaultWifiAction', 0, () => {
+      // Backward compatibility: with zero SSID rules, an unknown SSID still
+      // falls through to defaultWifiAction exactly as before.
+      const cfg: NetworkAutomationConfig = makeConfig([]);
+      expect(shouldHoldUnknownWifi(cfg, makeEnv(NetworkTransportType.WIFI, ''))).assertFalse();
+      cfg.defaultWifiAction = NetworkAutoAction.ENABLE_STANDARD;
+      const decision: AutomationDecision = evaluateNetworkPolicy(cfg,
+        makeEnv(NetworkTransportType.WIFI, ''), '');
+      expect(decision.action).assertEqual(NetworkAutoAction.ENABLE_STANDARD);
+      expect(decision.ruleLabel).assertEqual('');
+    });
+
+    it('knownQuotedSsidStillMatchesItsRule', 0, () => {
+      // End-to-end dorm scenario: the OS reports `"out world"`; the rule is
+      // `out world -> disable_proxy`; the decision must be the rule's action.
+      const rules: Array<WifiSsidRule> = [
+        makeRule('out world', SsidMatchMode.EXACT, NetworkAutoAction.DISABLE_PROXY)
+      ];
+      const cfg: NetworkAutomationConfig = makeConfig(rules);
+      cfg.defaultWifiAction = NetworkAutoAction.ENABLE_CHAINED;
+      const decision: AutomationDecision = evaluateNetworkPolicy(cfg,
+        makeEnv(NetworkTransportType.WIFI, '"out world"'), '');
+      expect(decision.matched).assertTrue();
+      expect(decision.action).assertEqual(NetworkAutoAction.DISABLE_PROXY);
+      expect(decision.networkKey).assertEqual('wifi:out world');
+    });
+  });
+
+  describe('asymmetricDebounce', () => {
+    const ONLINE_MS: number = 350;
+    const OFFLINE_MS: number = 1200;
+
+    it('onlineToOfflineUsesGraceWindow', 0, () => {
+      expect(classifyTransitionDebounceMs(true, false, ONLINE_MS, OFFLINE_MS))
+        .assertEqual(1200);
+    });
+
+    it('offlineToOnlineUsesFastWindow', 0, () => {
+      expect(classifyTransitionDebounceMs(false, true, ONLINE_MS, OFFLINE_MS))
+        .assertEqual(350);
+    });
+
+    it('bearerSwitchOnlineToOnlineUsesFastWindow', 0, () => {
+      // wifi -> cellular (and cellular -> wifi) both end online.
+      expect(classifyTransitionDebounceMs(true, true, ONLINE_MS, OFFLINE_MS))
+        .assertEqual(350);
+    });
+
+    it('offlineToOfflineKeepsGraceWindow', 0, () => {
+      expect(classifyTransitionDebounceMs(false, false, ONLINE_MS, OFFLINE_MS))
+        .assertEqual(1200);
+    });
+
+    it('honorsArbitraryWindowParameters', 0, () => {
+      // The helper is pure: it must not hardcode 350/1200.
+      expect(classifyTransitionDebounceMs(true, false, 10, 99)).assertEqual(99);
+      expect(classifyTransitionDebounceMs(false, true, 10, 99)).assertEqual(10);
     });
   });
 

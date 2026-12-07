@@ -9,10 +9,21 @@
  *     switched mode on THIS network (manualOverrideNetworkKey equals the
  *     environment's networkKey), automation must not fight the user ->
  *     KEEP with suppressedByManualOverride.
- *  3. Wi-Fi: iterate enabled ssidRules in order; the first pattern match
+ *  3. Wi-Fi with an unknown/redacted SSID while the user has at least one
+ *     enabled SSID rule -> KEEP (hold, `Wi-Fi SSID 待识别`). HarmonyOS can
+ *     briefly report an empty SSID right after `netAvailable`; firing the
+ *     generic defaultWifiAction on that transient `<unknown>` could e.g.
+ *     switch dorm Wi-Fi `out world` into chained mode before the SSID is
+ *     readable. With no SSID rules configured there is nothing SSID-specific
+ *     to protect, so the defaultWifiAction still applies (backward compatible).
+ *  4. Wi-Fi: iterate enabled ssidRules in order; the first pattern match
  *     wins. No rule matched -> defaultWifiAction.
- *  4. Cellular / Ethernet / Offline: their dedicated config actions.
+ *  5. Cellular / Ethernet / Offline: their dedicated config actions.
  *
+ * SSID normalization: every SSID (live value, rule pattern and network key)
+ * goes through `normalizeSsid`, which trims whitespace and strips the
+ * surrounding double quotes some devices/Android-compat stacks wrap around
+ * the SSID (`"out world"` -> `out world`). Matching additionally lowercases.
  * SSID matching is case-insensitive after trimming both sides. WILDCARD
  * matching is implemented with a bounded DP scan (`*` = any run incl. empty,
  * `?` = exactly one char) — no RegExp is built from user input, so a pattern
@@ -32,9 +43,110 @@ import {
 /** Sentinel SSID used in networkKey when the SSID cannot be read. */
 export const UNKNOWN_SSID_PLACEHOLDER: string = '<unknown>';
 
-/** Normalize an SSID/pattern for comparison: trim + lowercase. */
+/** Label reported when automation holds because the Wi-Fi SSID is unreadable. */
+export const UNKNOWN_WIFI_HOLD_LABEL: string = 'Wi-Fi SSID 待识别';
+
+/**
+ * Normalize a raw SSID/pattern: trim whitespace and strip ONE pair of
+ * surrounding double quotes. Some devices (and Android-compat Wi-Fi stacks)
+ * hand back the SSID quoted, e.g. `"out world"` — the quotes are transport
+ * noise, not part of the network name, so every comparison and the derived
+ * networkKey must see `out world`.
+ *
+ * Case is preserved here; case-insensitive comparison is `normSsid`'s job.
+ */
+export function normalizeSsid(raw: string): string {
+  if (raw === undefined || raw === null) {
+    return '';
+  }
+  let value: string = raw.trim();
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    value = value.substring(1, value.length - 1);
+  }
+  return value.trim();
+}
+
+/** True when an SSID carries no usable network identity. */
+export function isUnknownWifiSsid(ssid: string): boolean {
+  const value: string = normalizeSsid(ssid);
+  return value.length === 0 || value.toLowerCase() === UNKNOWN_SSID_PLACEHOLDER;
+}
+
+/**
+ * True when the user configured at least one ENABLED SSID rule. Disabled
+ * rules do not count: they cannot protect anything, so the generic
+ * defaultWifiAction must keep applying.
+ */
+export function hasEnabledSsidRules(config: NetworkAutomationConfig): boolean {
+  for (let i = 0; i < config.ssidRules.length; i++) {
+    if (config.ssidRules[i].enabled) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when a Wi-Fi environment must be HELD (KEEP, no action) because its
+ * SSID is unknown/transient while the user has SSID-specific rules that
+ * could not be evaluated yet.
+ *
+ * Rationale: HarmonyOS may emit `netAvailable` for Wi-Fi 200-500ms before
+ * `getLinkedInfoSync()` exposes the real SSID. Applying defaultWifiAction on
+ * that `<unknown>` blip could flip proxy mode on dorm Wi-Fi (`out world`)
+ * before the rule that says `out world -> disable_proxy` gets a chance to
+ * match. Holding is the conservative choice: the bounded SSID retry in
+ * NetworkWatcher re-evaluates ~600ms later with the real SSID.
+ *
+ * With zero enabled SSID rules the user has expressed no SSID-specific
+ * intent, so this returns false and defaultWifiAction applies as before.
+ */
+export function shouldHoldUnknownWifi(config: NetworkAutomationConfig,
+  env: NetworkEnvironmentSnapshot): boolean {
+  if (env.transport !== NetworkTransportType.WIFI) {
+    return false;
+  }
+  if (!isUnknownWifiSsid(env.ssid)) {
+    return false;
+  }
+  return hasEnabledSsidRules(config);
+}
+
+/**
+ * Choose the debounce window (ms) for one network transition.
+ *
+ * Asymmetric on purpose:
+ *  - Any transition that ENDS online (`offline -> online`, `wifi -> cellular`,
+ *    `cellular -> wifi`, `ethernet -> wifi`, …) is confirmed with the fast
+ *    `onlineMs` window. The device already has a usable default network, so
+ *    waiting longer only delays automation.
+ *  - Any transition that ENDS offline (`online -> offline`) gets the longer
+ *    `offlineMs` grace window. During a Wi-Fi <-> 5G handoff HarmonyOS
+ *    commonly emits `netLost` (no default net) 500-1000ms BEFORE
+ *    `netAvailable(CELLULAR)`; a short window would emit a spurious OFFLINE
+ *    transition mid-handoff and automation would see a phantom network.
+ *
+ * Pure: the caller passes the windows, so the policy is fully unit-testable
+ * without timers or Kit APIs.
+ */
+export function classifyTransitionDebounceMs(prevOnline: boolean, nextOnline: boolean,
+  onlineMs: number, offlineMs: number): number {
+  if (nextOnline) {
+    // offline -> online or an online bearer switch: confirm fast.
+    return onlineMs;
+  }
+  if (prevOnline) {
+    // online -> offline: handoff gap candidate, wait out the grace window.
+    return offlineMs;
+  }
+  // offline -> offline: still no network; keep the same long window so a
+  // reconnect inside the gap cannot be split into two evaluations.
+  return offlineMs;
+}
+
+/** Normalize an SSID/pattern for comparison: trim + unquote + lowercase. */
 function normSsid(value: string): string {
-  return value.trim().toLowerCase();
+  return normalizeSsid(value).toLowerCase();
 }
 
 /**
@@ -99,8 +211,8 @@ export function matchSsidPattern(ssid: string, pattern: string, mode: SsidMatchM
 /** Build the deterministic network identity key for a snapshot's transport. */
 export function buildNetworkKey(transport: NetworkTransportType, ssid: string): string {
   if (transport === NetworkTransportType.WIFI) {
-    const trimmed: string = ssid.trim();
-    return 'wifi:' + (trimmed.length > 0 ? trimmed : UNKNOWN_SSID_PLACEHOLDER);
+    const normalized: string = normalizeSsid(ssid);
+    return 'wifi:' + (normalized.length > 0 ? normalized : UNKNOWN_SSID_PLACEHOLDER);
   }
   if (transport === NetworkTransportType.CELLULAR) {
     return 'cellular';
@@ -155,6 +267,13 @@ export function evaluateNetworkPolicy(config: NetworkAutomationConfig,
     return suppressed;
   }
   if (env.transport === NetworkTransportType.WIFI) {
+    // Transient/redacted SSID while SSID rules exist: hold instead of firing
+    // the generic defaultWifiAction on an identity we cannot verify yet.
+    if (shouldHoldUnknownWifi(config, env)) {
+      const hold: AutomationDecision = base;
+      hold.ruleLabel = UNKNOWN_WIFI_HOLD_LABEL;
+      return hold;
+    }
     for (let i = 0; i < config.ssidRules.length; i++) {
       const rule: WifiSsidRule = config.ssidRules[i];
       if (!rule.enabled) {

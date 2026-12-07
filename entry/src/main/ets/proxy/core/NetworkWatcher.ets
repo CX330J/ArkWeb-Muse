@@ -14,9 +14,23 @@
  *     Wrapped in try/catch: devices without Wi-Fi STA (or missing
  *     GET_WIFI_INFO permission) must not break the watcher.
  *
- * Event flow: raw system events -> queryCurrentEnvironment() -> 300ms
+ * Event flow: raw system events -> queryCurrentEnvironment() -> asymmetric
  * debounce timer -> notify listeners ONLY when networkKey or online actually
  * changed. Forced refresh (refreshNow) bypasses the debounce.
+ *
+ * Asymmetric debounce (why): during a Wi-Fi <-> 5G handoff HarmonyOS often
+ * emits `netLost` (no default net) 500-1000ms before `netAvailable(CELLULAR)`
+ * arrives. A single short window would publish a spurious OFFLINE snapshot
+ * mid-handoff, so transitions that END online are confirmed fast
+ * (ONLINE_DEBOUNCE_MS) while transitions that END offline wait out a longer
+ * grace window (OFFLINE_DEBOUNCE_MS). The choice is delegated to the pure
+ * `classifyTransitionDebounceMs` in NetworkAutoRuleEngine.
+ *
+ * Delayed SSID stabilization: `netAvailable` for Wi-Fi can fire 200-500ms
+ * before `getLinkedInfoSync()` reports the real SSID (returning ''). When a
+ * debounced evaluation lands on Wi-Fi with an unreadable SSID, ONE bounded
+ * retry is scheduled (SSID_RETRY_MS) before `wifi:<unknown>` is published, so
+ * dorm Wi-Fi (`out world`) is identified before automation runs.
  *
  * Synchronization note: system event callbacks run on the same JS thread as
  * the timer callback, so scheduleFire dedupes naturally by clearing the
@@ -29,13 +43,29 @@ import {
   NetworkEnvironmentSnapshot,
   NetworkTransportType
 } from '../../contracts/NetworkAutomationContracts';
-import { buildNetworkKey, UNKNOWN_SSID_PLACEHOLDER } from './NetworkAutoRuleEngine';
+import {
+  buildNetworkKey,
+  classifyTransitionDebounceMs,
+  isUnknownWifiSsid,
+  normalizeSsid,
+  UNKNOWN_SSID_PLACEHOLDER
+} from './NetworkAutoRuleEngine';
 
 /** Callback fired on a confirmed environment change (or forced refresh). */
 export type NetworkEnvironmentListener = (env: NetworkEnvironmentSnapshot) => void;
 
-/** Debounce window for rapid Wi-Fi <-> cellular flapping. */
-const DEBOUNCE_MS: number = 300;
+/** Debounce window for transitions that END online (incl. bearer switches). */
+const ONLINE_DEBOUNCE_MS: number = 350;
+
+/**
+ * Grace window for transitions that END offline. Long enough to swallow the
+ * 500-1000ms `netLost` gap HarmonyOS emits during a Wi-Fi <-> 5G handoff, so
+ * the gap coalesces into `wifi:out world -> cellular` with no OFFLINE blip.
+ */
+const OFFLINE_DEBOUNCE_MS: number = 1200;
+
+/** Delay before retrying an unreadable Wi-Fi SSID (once per transition). */
+const SSID_RETRY_MS: number = 600;
 
 interface BearerProbe {
   transport: NetworkTransportType;
@@ -53,6 +83,10 @@ export class NetworkWatcher {
   private static lastEnv: NetworkEnvironmentSnapshot | null = null;
   /** Serialized monotonic counter so late timers cannot fire stale snapshots. */
   private static pendingGeneration: number = 0;
+  /** Pending bounded SSID retry timer (0 = none). */
+  private static ssidRetryTimer: number = 0;
+  /** Set once the one allowed SSID retry was spent for the current transition. */
+  private static ssidRetryUsed: boolean = false;
 
   /** Start listening; idempotent, re-invocations only swap the listener. */
   static start(listener: NetworkEnvironmentListener): void {
@@ -114,6 +148,7 @@ export class NetworkWatcher {
       clearTimeout(NetworkWatcher.debounceTimer);
       NetworkWatcher.debounceTimer = 0;
     }
+    NetworkWatcher.cancelSsidRetry();
     NetworkWatcher.pendingGeneration++;
     const net: connection.NetConnection | null = NetworkWatcher.netConnection;
     NetworkWatcher.netConnection = null;
@@ -162,6 +197,9 @@ export class NetworkWatcher {
    * Used right after start() and by applyAutomationNow().
    */
   static refreshNow(): void {
+    // A manual refresh publishes immediately; a pending SSID stabilization
+    // retry would only duplicate that, so drop it.
+    NetworkWatcher.cancelSsidRetry();
     NetworkWatcher.evaluateAndNotify(true);
   }
 
@@ -174,10 +212,16 @@ export class NetworkWatcher {
   }
 
   /**
-   * Debounced evaluation: rapid flaps coalesce into one snapshot query one
-   * debounce window after the LAST raw event.
+   * Debounced evaluation: rapid flaps coalesce into one snapshot query after
+   * the LAST raw event. The window length is asymmetric — see
+   * classifyTransitionDebounceMs — so a handoff's offline gap is absorbed
+   * while genuine online arrivals are confirmed fast.
    */
   private static scheduleFire(): void {
+    // Any raw event supersedes a pending SSID retry and starts a fresh
+    // transition, re-arming the one-retry budget.
+    NetworkWatcher.cancelSsidRetry();
+    NetworkWatcher.ssidRetryUsed = false;
     if (NetworkWatcher.debounceTimer !== 0) {
       clearTimeout(NetworkWatcher.debounceTimer);
     }
@@ -190,11 +234,75 @@ export class NetworkWatcher {
         return;
       }
       NetworkWatcher.evaluateAndNotify(false);
-    }, DEBOUNCE_MS);
+    }, NetworkWatcher.currentDebounceMs());
+  }
+
+  /**
+   * Window for the NEXT evaluation, derived from the transition direction:
+   * `lastEnv.online -> probed.online`. Probing here costs one cheap sync call
+   * and keeps the timing decision identical to what the fired snapshot sees.
+   */
+  private static currentDebounceMs(): number {
+    const prevOnline: boolean = NetworkWatcher.lastEnv !== null
+      ? NetworkWatcher.lastEnv.online : true;
+    let nextOnline: boolean = true;
+    try {
+      nextOnline = NetworkWatcher.probeBearer().online;
+    } catch (err) {
+      // Probe failures degrade to "assume online" (fast window).
+      nextOnline = true;
+    }
+    return classifyTransitionDebounceMs(prevOnline, nextOnline,
+      ONLINE_DEBOUNCE_MS, OFFLINE_DEBOUNCE_MS);
   }
 
   private static evaluateAndNotify(forced: boolean): void {
     const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+    // Wi-Fi arrived but the OS has not exposed the SSID yet: give it ONE
+    // bounded retry before publishing `wifi:<unknown>`.
+    if (!forced && NetworkWatcher.shouldRetrySsid(env)) {
+      NetworkWatcher.scheduleSsidRetry();
+      return;
+    }
+    NetworkWatcher.publish(env, forced);
+  }
+
+  /** One retry per transition, and only for a Wi-Fi snapshot with no SSID. */
+  private static shouldRetrySsid(env: NetworkEnvironmentSnapshot): boolean {
+    if (NetworkWatcher.ssidRetryUsed) {
+      return false;
+    }
+    if (env.transport !== NetworkTransportType.WIFI) {
+      return false;
+    }
+    return isUnknownWifiSsid(env.ssid);
+  }
+
+  private static scheduleSsidRetry(): void {
+    NetworkWatcher.cancelSsidRetry();
+    NetworkWatcher.ssidRetryUsed = true;
+    NetworkWatcher.pendingGeneration++;
+    const generation: number = NetworkWatcher.pendingGeneration;
+    NetworkWatcher.ssidRetryTimer = setTimeout(() => {
+      NetworkWatcher.ssidRetryTimer = 0;
+      if (generation !== NetworkWatcher.pendingGeneration) {
+        return;
+      }
+      // ssidRetryUsed stays true, so this evaluation publishes even if the
+      // SSID is still unreadable — the retry budget is spent.
+      NetworkWatcher.evaluateAndNotify(false);
+    }, SSID_RETRY_MS);
+  }
+
+  private static cancelSsidRetry(): void {
+    if (NetworkWatcher.ssidRetryTimer !== 0) {
+      clearTimeout(NetworkWatcher.ssidRetryTimer);
+      NetworkWatcher.ssidRetryTimer = 0;
+    }
+  }
+
+  /** Emit the snapshot to the listener when it represents a real change. */
+  private static publish(env: NetworkEnvironmentSnapshot, forced: boolean): void {
     const prev: NetworkEnvironmentSnapshot | null = NetworkWatcher.lastEnv;
     if (!forced && prev !== null &&
       prev.networkKey === env.networkKey && prev.online === env.online) {
@@ -314,8 +422,8 @@ export class NetworkWatcher {
    * Read the linked Wi-Fi SSID. getLinkedInfoSync requires
    * ohos.permission.GET_WIFI_INFO (declared in module.json5) and throws
    * BusinessError when STA is disabled — degrade to '' and let the key fall
-   * back to `wifi:<unknown>`.
-   * Some builds return the SSID wrapped in double quotes; strip them.
+   * back to `wifi:<unknown>`. Surrounding quotes are stripped by
+   * normalizeSsid, matching the rule engine's comparison path.
    */
   private static readSsid(): string {
     try {
@@ -323,15 +431,11 @@ export class NetworkWatcher {
       if (info === undefined || info === null) {
         return '';
       }
-      let ssid: string = info.ssid;
+      const ssid: string = info.ssid;
       if (ssid === undefined || ssid === null) {
         return '';
       }
-      ssid = ssid.trim();
-      if (ssid.length >= 2 && ssid.startsWith('"') && ssid.endsWith('"')) {
-        ssid = ssid.substring(1, ssid.length - 1);
-      }
-      return ssid.trim();
+      return normalizeSsid(ssid);
     } catch (err) {
       // STA disabled / permission denied / capability unsupported: not fatal.
       return '';
