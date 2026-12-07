@@ -25,7 +25,6 @@ import {
   SPACE_LG,
   RADIUS_MD,
   RADIUS_LG,
-  RADIUS_PILL,
   FONT_CAPTION,
   FONT_BODY_SM,
   FONT_BODY,
@@ -33,9 +32,7 @@ import {
   WEIGHT_SEMI,
   WEIGHT_BOLD,
   getPalette,
-  proxyStateColor,
-  proxyStateLabel,
-  proxyModeLabel
+  proxyStateColor
 } from '../theme/DesignTokens';
 
 /** Tabs of the Control Hub segmented switcher. */
@@ -118,16 +115,31 @@ export struct ControlHubSheet {
     return this.surfaceWidthVp < PHONE_BREAKPOINT_VP;
   }
 
-  private proxySummaryText(): string {
-    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
-      return proxyStateLabel(this.proxySnapshot.state);
+  /**
+   * Single crisp status line for the inset proxy bar. Idle/direct reads
+   * "直连"; running shows the routing mode + live delay; transitional and
+   * error states stay explicit. The old double label (mode pill + state
+   * text) is intentionally gone.
+   */
+  private proxyStatusText(): string {
+    if (this.proxySnapshot.state === ProxyRuntimeState.STARTING) {
+      return '启动中...';
     }
-    if (this.proxySnapshot.mode === ProxyMode.DIRECT) {
-      return '未启用代理';
+    if (this.proxySnapshot.state === ProxyRuntimeState.STOPPING) {
+      return '停止中...';
     }
-    const node: string = this.proxySnapshot.activeNode;
+    if (this.proxySnapshot.state === ProxyRuntimeState.ERROR) {
+      return '异常';
+    }
+    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING ||
+      this.proxySnapshot.mode === ProxyMode.DIRECT) {
+      return '直连';
+    }
     const delayText: string = Math.round(this.proxySnapshot.activeDelayMs).toString() + 'ms';
-    return node + ' · ' + delayText;
+    if (this.proxySnapshot.mode === ProxyMode.CHAINED) {
+      return '链式 · ' + delayText;
+    }
+    return '代理 · ' + delayText;
   }
 
   @Builder
@@ -175,7 +187,7 @@ export struct ControlHubSheet {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .borderRadius(RADIUS_MD)
-    .backgroundColor(tab === this.currentTab ? this.palette().bgCard : Color.Transparent)
+    .backgroundColor(tab === this.currentTab ? this.palette().bgElevated : Color.Transparent)
     .onClick(() => {
       this.currentTab = tab;
     })
@@ -193,7 +205,8 @@ export struct ControlHubSheet {
     .height(40)
     .padding(3)
     .borderRadius(RADIUS_LG)
-    .backgroundColor(this.palette().bgElevated)
+    .backgroundColor(this.palette().bgCard)
+    .border({ width: 0.5, color: this.palette().border })
     .accessibilityText('控制中枢分区切换')
   }
 
@@ -277,43 +290,40 @@ export struct ControlHubSheet {
       .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_MD, bottom: SPACE_MD })
       .alignItems(VerticalAlign.Center)
 
-      // ===== 2. Live proxy strip =====
-      Row() {
-        Circle()
-          .width(8)
-          .height(8)
-          .fill(proxyStateColor(this.proxySnapshot.state, this.isDark))
-          .accessibilityText('代理状态 ' + proxyStateLabel(this.proxySnapshot.state))
+      // ===== 2. Inset live proxy bar (soft card, no harsh full-width band) =====
+      Column() {
+        Row() {
+          Circle()
+            .width(8)
+            .height(8)
+            .fill(proxyStateColor(this.proxySnapshot.state, this.isDark))
+            .accessibilityText('代理状态 ' + this.proxyStatusText())
 
-        Text(proxyModeLabel(this.proxySnapshot.mode))
-          .fontSize(FONT_CAPTION)
-          .fontWeight(WEIGHT_SEMI)
-          .fontColor(this.palette().textPrimary)
-          .padding({ left: SPACE_SM, right: SPACE_SM, top: 2, bottom: 2 })
-          .borderRadius(RADIUS_PILL)
-          .backgroundColor(this.palette().bgCard)
-          .margin({ left: SPACE_SM })
+          Text(this.proxyStatusText())
+            .fontSize(FONT_BODY_SM)
+            .fontWeight(WEIGHT_MEDIUM)
+            .fontColor(this.palette().textPrimary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+            .margin({ left: SPACE_SM })
 
-        Text(this.proxySummaryText())
-          .fontSize(FONT_CAPTION)
-          .fontColor(this.palette().textSecondary)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-          .margin({ left: SPACE_SM })
-
-        Toggle({ type: ToggleType.Switch, isOn: this.proxySnapshot.state === ProxyRuntimeState.RUNNING })
-          .selectedColor(this.palette().accent)
-          .onChange((isOn: boolean) => {
-            this.onToggleProxy(isOn);
-          })
-          .accessibilityText('代理开关')
+          Toggle({ type: ToggleType.Switch, isOn: this.proxySnapshot.state === ProxyRuntimeState.RUNNING })
+            .selectedColor(this.palette().accent)
+            .onChange((isOn: boolean) => {
+              this.onToggleProxy(isOn);
+            })
+            .accessibilityText('代理开关')
+        }
+        .width('100%')
+        .padding({ left: 12, right: 10, top: 8, bottom: 8 })
+        .borderRadius(RADIUS_MD)
+        .backgroundColor(this.palette().bgCard)
+        .border({ width: 0.5, color: this.palette().border })
+        .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .height(44)
-      .padding({ left: SPACE_LG, right: SPACE_LG })
-      .backgroundColor(this.palette().bgElevated)
-      .alignItems(VerticalAlign.Center)
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: 2, bottom: 10 })
 
       // ===== 3. Segmented tab switcher =====
       Column() {

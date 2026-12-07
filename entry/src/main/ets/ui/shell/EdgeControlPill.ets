@@ -5,9 +5,9 @@
  * 1. Collapsed: a 34x38 handle containing ONLY a 26vp circular account
  *    badge ("M1") wrapped in a 2.5vp status ring. The ring color encodes
  *    the proxy runtime state + routing mode (see pillRingColor).
- * 2. 1st tap expands the capsule to 172x44, revealing the ringed badge,
- *    the active account name, the live route summary and a chevron. It
- *    auto-collapses after 3500ms if untouched.
+ * 2. 1st tap expands the capsule to 136x42, revealing the ringed badge,
+ *    a concise account name ("Muse 1" / "Muse 2" / "无痕"), the live route
+ *    summary and a chevron. It auto-collapses after 3500ms if untouched.
  * 3. 2nd tap (while expanded) cancels the timer, collapses the capsule and
  *    opens the Control Hub.
  * 4. Vertical drag repositions the pill; the position is committed on drag
@@ -27,15 +27,21 @@ import {
 } from '../theme/DesignTokens';
 
 /** Height of the pill used for drag clamping (expanded height, vp). */
-const PILL_HEIGHT_VP: number = 44;
+const PILL_HEIGHT_VP: number = 42;
 /** Width of the docked collapsed pill (vp). */
 const PILL_WIDTH_VP: number = 34;
 /** Width of the expanded pill showing account + route summary (vp). */
-const PILL_EXPANDED_WIDTH_VP: number = 172;
+const PILL_EXPANDED_WIDTH_VP: number = 136;
 /** Collapsed pill height (vp). */
 const PILL_COLLAPSED_HEIGHT_VP: number = 38;
 /** Expanded pill height (vp). */
-const PILL_EXPANDED_HEIGHT_VP: number = 44;
+const PILL_EXPANDED_HEIGHT_VP: number = 42;
+/** Corner radius of the expanded pill's left edge (vp). */
+const PILL_EXPANDED_RADIUS_VP: number = 21;
+/** Corner radius of the collapsed pill's left edge (vp). */
+const PILL_COLLAPSED_RADIUS_VP: number = 19;
+/** Maximum characters shown for a user-renamed pill label. */
+const PILL_NAME_MAX_CHARS: number = 10;
 /** Account badge diameter (vp). */
 const BADGE_SIZE_VP: number = 26;
 /** Status ring stroke width around the badge (vp). */
@@ -46,6 +52,63 @@ const EDGE_MARGIN_VP: number = 56;
 const AUTO_COLLAPSE_MS: number = 3500;
 /** Expand / collapse animation duration (ms). */
 const PILL_ANIM_MS: number = 220;
+
+/**
+ * Returns the slot digits when the badge is exactly "M" + digits
+ * ("M1" → "1", "M12" → "12"); returns '' for any other badge.
+ */
+function badgeSlotDigits(badge: string): string {
+  const trimmed: string = badge.trim();
+  if (trimmed.length < 2 || trimmed.charAt(0) !== 'M') {
+    return '';
+  }
+  const digits: string = trimmed.substring(1);
+  for (let i = 0; i < digits.length; i++) {
+    const code: number = digits.charCodeAt(i);
+    if (code < 48 || code > 57) {
+      return '';
+    }
+  }
+  return digits;
+}
+
+/** Trims a custom pill label to PILL_NAME_MAX_CHARS without dangling separators. */
+function truncatePillName(name: string): string {
+  if (name.length <= PILL_NAME_MAX_CHARS) {
+    return name;
+  }
+  let cut: string = name.substring(0, PILL_NAME_MAX_CHARS).trim();
+  while (cut.length > 0) {
+    const last: string = cut.charAt(cut.length - 1);
+    if (last === '·' || last === '-' || last === ' ') {
+      cut = cut.substring(0, cut.length - 1).trim();
+    } else {
+      break;
+    }
+  }
+  return cut.length > 0 ? cut : name.substring(0, PILL_NAME_MAX_CHARS);
+}
+
+/**
+ * Short, effortless label for the expanded pill:
+ * - incognito profiles              → "无痕"
+ * - default Muse slots (M1/M2 ...)  → "Muse 1" / "Muse 2"
+ * - user renames                    → trimmed to ~10 chars
+ */
+export function formatShortPillName(badge: string, fullName: string): string {
+  const trimmedName: string = fullName.trim();
+  if (trimmedName.startsWith('无痕') || badge.trim() === '无') {
+    return '无痕';
+  }
+  const digits: string = badgeSlotDigits(badge);
+  if (digits.length > 0 && trimmedName.startsWith('Muse')) {
+    return 'Muse ' + digits;
+  }
+  if (trimmedName.length === 0) {
+    return badge.trim();
+  }
+  return truncatePillName(trimmedName);
+}
 
 /**
  * Clamps a candidate pill top position to the visible screen area.
@@ -146,7 +209,7 @@ export struct EdgeControlPill {
   };
 
   @State private fabTopVp: number = 120;
-  /** False = 34vp ringed-badge handle, true = 172vp account/summary pill. */
+  /** False = 34vp ringed-badge handle, true = 136vp account/summary pill. */
   @State private expanded: boolean = false;
 
   private dragStartTopVp: number = 120;
@@ -238,11 +301,11 @@ export struct EdgeControlPill {
   build() {
     Stack({ alignContent: Alignment.Center }) {
       if (this.expanded) {
-        // Expanded: ringed badge + account name + route summary + chevron.
+        // Expanded: ringed badge + concise account name + route + chevron.
         Row() {
           this.badgeCircle()
           Column() {
-            Text(this.activeProfileName + ' 🇺🇸')
+            Text(formatShortPillName(this.activeProfileBadge, this.activeProfileName))
               .fontSize(12)
               .fontWeight(WEIGHT_SEMI)
               .fontColor(this.palette().textPrimary)
@@ -277,8 +340,8 @@ export struct EdgeControlPill {
     .width(this.expanded ? PILL_EXPANDED_WIDTH_VP : PILL_WIDTH_VP)
     .height(this.expanded ? PILL_EXPANDED_HEIGHT_VP : PILL_COLLAPSED_HEIGHT_VP)
     .borderRadius({
-      topLeft: this.expanded ? 22 : 19,
-      bottomLeft: this.expanded ? 22 : 19,
+      topLeft: this.expanded ? PILL_EXPANDED_RADIUS_VP : PILL_COLLAPSED_RADIUS_VP,
+      bottomLeft: this.expanded ? PILL_EXPANDED_RADIUS_VP : PILL_COLLAPSED_RADIUS_VP,
       topRight: 0,
       bottomRight: 0
     })
@@ -302,10 +365,12 @@ export struct EdgeControlPill {
       this.handleTap();
     })
     .accessibilityText(this.expanded
-      ? '控制悬浮条已展开，当前 ' + this.activeProfileName + '，' +
+      ? '控制悬浮条已展开，当前 ' +
+        formatShortPillName(this.activeProfileBadge, this.activeProfileName) + '，' +
         pillRouteSummary(this.proxyState, this.proxyMode, this.activeDelayMs) +
         '，再次点击打开控制中枢'
-      : '控制悬浮条，当前 ' + this.activeProfileName + '，' +
+      : '控制悬浮条，当前 ' +
+        formatShortPillName(this.activeProfileBadge, this.activeProfileName) + '，' +
         pillRouteSummary(this.proxyState, this.proxyMode, this.activeDelayMs) +
         '，点击展开')
     .gesture(
