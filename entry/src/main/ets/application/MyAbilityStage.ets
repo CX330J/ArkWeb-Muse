@@ -110,6 +110,16 @@ export default class MyAbilityStage extends AbilityStage {
       appLogger.errorObject(TAG, 'setUserAgentClientHintsEnabled exception', err as Object);
     }
 
+    // Web debugging is disabled by default; set it explicitly so a debug
+    // system property or a leftover debug build can never leave the DevTools
+    // socket reachable in production (security + avoided engine bookkeeping).
+    try {
+      webview.WebviewController.setWebDebuggingAccess(false);
+      appLogger.info(TAG, 'web debugging access disabled');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setWebDebuggingAccess exception', err as Object);
+    }
+
     // Automatic preconnection to high-frequency URLs from the previous
     // application lifecycle.
     try {

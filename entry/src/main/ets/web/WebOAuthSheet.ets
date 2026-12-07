@@ -26,10 +26,18 @@
  * baseline attributes (javaScriptAccess, domStorageAccess, multiWindowAccess
  * so second-level popups load in-place instead of stalling).
  *
+ * Performance parity with MuseWebHost (verified API 26 web.d.ts): async
+ * render mode, HTTP cache reuse, parser-budget optimization, vsync bypass
+ * for scroll-from-zero, contained overscroll, hidden scrollbars, immersive
+ * keyboard, media proxy, meta-viewport parsing, per-controller BFCache
+ * (4 pages / 5 min), Accept-Language on the deferred load and the same
+ * idempotent document-end scroll-smoothness hint.
+ *
  * Strict ArkTS: no `any`, no deprecated getContext(), no bare promptAction.
  */
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
+import { buildScrollSmoothnessScript, configureControllerPerformance } from './WebLifecycle';
 import {
   dispatchExternalScheme,
   evaluateWebViewLoadIntercept,
@@ -42,6 +50,11 @@ const A11Y_BACK: string = '返回上一页';
 const A11Y_RELOAD: string = '重新加载';
 const A11Y_CLOSE: string = '关闭登录窗口';
 const TOP_BAR_HEIGHT_VP: number = 48;
+/** Popup loads keep the account's mobile-US Accept-Language. */
+const POPUP_ACCEPT_LANGUAGE: string = 'en-US,en;q=0.9';
+/** Sheet-local BFCache sizing: 4 pages / 5 minutes (short-lived popups). */
+const POPUP_BF_CACHE_SIZE: number = 4;
+const POPUP_BF_CACHE_TTL_SEC: number = 300;
 
 /** Host-supplied identity of the popup (what to show in the top bar). */
 export interface OAuthPopupDescriptor {
@@ -199,6 +212,23 @@ export struct WebOAuthSheet {
     }
   }
 
+  /**
+   * Same idempotent, async CSS-only smoothness hint as the main host.
+   * OAuth pages are scrollable too (consent/account pickers); the style is
+   * harmless off-origin, never blocks the UI thread and failures vanish.
+   */
+  private applyScrollSmoothnessHint(): void {
+    try {
+      const pending: Promise<string> =
+        this.popupController.runJavaScript(buildScrollSmoothnessScript());
+      pending.catch((): void => {
+        // Navigation raced the hint / CSP refused the style — non-fatal.
+      });
+    } catch (err) {
+      // Controller detached — non-fatal.
+    }
+  }
+
   build() {
     Column() {
       // ---- Top bar: back (if history) · truncated host/title · reload · close ----
@@ -265,7 +295,14 @@ export struct WebOAuthSheet {
 
       // ---- Popup web content ----
       Column() {
-        Web({ src: '', controller: this.popupController, incognitoMode: this.isIncognito })
+        Web({
+          src: '',
+          controller: this.popupController,
+          // Same engine smoothness as the main host: async GPU composition
+          // keeps OAuth page flings off the ArkUI main thread.
+          renderMode: RenderMode.ASYNC_RENDER,
+          incognitoMode: this.isIncognito
+        })
           .javaScriptAccess(true)
           .domStorageAccess(true)
           .onlineImageAccess(true)
@@ -273,6 +310,18 @@ export struct WebOAuthSheet {
           .fileAccess(false)
           .darkMode(WebDarkMode.Auto)
           .mixedMode(MixedMode.Compatible)
+          // --- caching / rendering / smoothness (verified API 26 web.d.ts) ---
+          .cacheMode(CacheMode.Default)
+          .metaViewport(true)
+          .optimizeParserBudget(true)
+          .bypassVsyncCondition(WebBypassVsyncCondition.SCROLLBY_FROM_ZERO_OFFSET)
+          .overScrollMode(OverScrollMode.NEVER)
+          .horizontalScrollBarAccess(false)
+          .verticalScrollBarAccess(false)
+          .enableFollowSystemFontWeight(true)
+          .enableFullscreenVideoOverlay(true)
+          .enableMediaNetworkProxy(true)
+          .keyboardAppearance(WebKeyboardAppearanceMode.IMMERSIVE)
           .backgroundColor(this.themeBg())
           .width('100%')
           .layoutWeight(1)
@@ -290,11 +339,18 @@ export struct WebOAuthSheet {
             } catch (err) {
               console.warn('WebOAuthSheet setCustomUserAgent failed: ' + JSON.stringify(err));
             }
+            // Per-controller back/forward cache sizing (4 pages / 5 min):
+            // back from an SSO redirect is instant instead of a reload.
+            configureControllerPerformance(
+              this.popupController, POPUP_BF_CACHE_SIZE, POPUP_BF_CACHE_TTL_SEC);
             // Plain external/article links released the opener with
             // setWebController(null): load the target here, in-sheet.
             if (this.loadUrlOnAttach && this.popupUrl.length > 0) {
               try {
-                this.popupController.loadUrl(this.popupUrl);
+                const headers: Array<Header> = [
+                  { headerKey: 'Accept-Language', headerValue: POPUP_ACCEPT_LANGUAGE }
+                ];
+                this.popupController.loadUrl(this.popupUrl, headers);
               } catch (err) {
                 console.error('WebOAuthSheet loadUrl(onAttach) failed: ' + JSON.stringify(err));
               }
@@ -312,12 +368,17 @@ export struct WebOAuthSheet {
           })
           .onPageBegin((event: OnPageBeginEvent) => {
             this.pageTitle = '';
+            // Reset the 2vp bar so a new popup navigation never starts at
+            // the previous page's 100 %.
+            this.progress = 0;
             if (event && event.url && event.url.length > 0) {
               this.currentUrl = event.url;
             }
           })
           .onPageEnd(() => {
             this.syncBackState();
+            // Idempotent, async, CSS-only: safe on every completed load.
+            this.applyScrollSmoothnessHint();
           })
           .onLoadIntercept((event: OnLoadInterceptEvent) => {
             try {

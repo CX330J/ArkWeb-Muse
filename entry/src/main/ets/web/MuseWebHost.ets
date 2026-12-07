@@ -14,6 +14,12 @@
  *   decouples ArkWeb GPU composition from the ArkUI main thread.
  * - `overScrollMode(OverScrollMode.NEVER)` avoids double overscroll with
  *   HarmonyOS edge gestures (the documented default is already NEVER).
+ * - `metaViewport(true)` makes the mobile viewport authoritative, avoiding
+ *   a 980 px fallback layout + reflow on every load.
+ * - `onRenderProcessNotResponding`/`onRenderProcessResponding` feed
+ *   RenderAnrPolicy: one grace period, then a bounded terminate/reload.
+ * - Progress state is published to the parent only on 0/25/50/75/100
+ *   crossings, not on every onProgressChange sample.
  * - FCP/FMP/LCP callbacks feed WebPerfTracker and log numeric-only timings.
  * - A document-end CSS hint keeps vertical overscroll inside the page.
  *
@@ -27,9 +33,11 @@ import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
 import { appLogger } from '../core/logging/SafeLogger';
 import { buildDefaultEnhancementScripts } from './WebEnhancementScripts';
 import {
+  ANR_GRACE_PERIOD_MS,
   BF_CACHE_DEFAULT_SIZE,
   BF_CACHE_DEFAULT_TTL_SEC,
   NOTIFY_BRIDGE_METHOD_LIST,
+  RenderAnrPolicy,
   RenderRecoveryPolicy,
   WebPerfSnapshot,
   WebPerfTracker,
@@ -39,7 +47,8 @@ import {
   formatPerfLog,
   isMuseOrigin,
   prewarmMuseOrigins,
-  resolveLargestContentfulPaintMs
+  resolveLargestContentfulPaintMs,
+  shouldPublishProgress
 } from './WebLifecycle';
 import {
   SchemeActionKind,
@@ -152,6 +161,7 @@ export struct MuseWebHost {
 
   private controller: webview.WebviewController = new webview.WebviewController();
   private recoveryPolicy: RenderRecoveryPolicy = new RenderRecoveryPolicy();
+  private anrPolicy: RenderAnrPolicy = new RenderAnrPolicy();
   private perfTracker: WebPerfTracker = new WebPerfTracker();
   private firstLoadDone: boolean = false;
   private lastTitle: string = '';
@@ -330,6 +340,38 @@ export struct MuseWebHost {
   }
 
   /**
+   * Renderer ANR handling (`onRenderProcessNotResponding`, web.d.ts @since 12):
+   * grant exactly one grace period, then terminate the stuck renderer. The
+   * existing `onRenderExited` handler owns the reload/backoff, so recovery
+   * never double-loads. RenderAnrPolicy bounds repeated recoveries with a
+   * cooldown and a sliding-window cap, so a page that reliably hangs cannot
+   * thrash the app; the ANR callback itself repeats while the renderer stays
+   * stuck, which is what re-arms the grace timer after a blocked attempt.
+   */
+  private handleRenderNotResponding(reason: number): void {
+    if (!this.anrPolicy.onNotResponding(reason)) {
+      return;
+    }
+    setTimeout(() => {
+      if (!this.anrPolicy.onGraceElapsed()) {
+        return;
+      }
+      let terminated: boolean = false;
+      try {
+        terminated = this.controller.terminateRenderProcess();
+      } catch (err) {
+        // Controller detached or renderer already gone — nothing to do.
+      }
+      if (terminated) {
+        this.anrPolicy.onRecoveryPerformed();
+        if (this.onRenderRecovered) {
+          this.onRenderRecovered('renderer-anr-terminated');
+        }
+      }
+    }, ANR_GRACE_PERIOD_MS);
+  }
+
+  /**
    * Web engine error codes that are normal traffic, never a real failure:
    * - -3  (net::ERR_ABORTED): fired routinely on HTTP 302 redirects and
    *   script-driven navigations. Rendering the error page here caused the
@@ -419,6 +461,10 @@ export struct MuseWebHost {
           .mixedMode(MixedMode.Compatible)
           .zoomAccess(false)
           .geolocationAccess(false)
+          // Parse the page's <meta name="viewport"> even when a UA ever lacks
+          // the Mobile token: the mobile layout is used immediately instead
+          // of laying out at 980 px and reflowing (visible zoom/scroll lag).
+          .metaViewport(true)
           // --- rendering / smoothness (verified web.d.ts names) ---
           // Reuse HTTP disk + memory cache for JS bundles, avatars and images
           // instead of re-downloading on every navigation/tab switch. Cookie
@@ -483,12 +529,21 @@ export struct MuseWebHost {
             }
           })
           .onProgressChange((event: OnProgressChangeEvent) => {
+            const previous: number = this.lastProgress;
             this.lastProgress = event.newProgress;
-            this.publishState(false, '');
+            // The local @State drives the 2vp bar on every sample; the parent
+            // only hears about 0/25/50/75/100 crossings (plus begin/end),
+            // which cuts parent ArkUI state churn by ~80 % per load.
+            if (shouldPublishProgress(previous, event.newProgress)) {
+              this.publishState(false, '');
+            }
           })
           .onPageBegin((event: OnPageBeginEvent) => {
             this.perfTracker.markPageBegin();
             this.isLoading = true;
+            // Reset the bar for the new navigation (previous page may have
+            // ended at 100 and the bar must not start stale).
+            this.lastProgress = 0;
             this.publishState(false, '');
           })
           .onPageEnd((event: OnPageEndEvent) => {
@@ -565,6 +620,14 @@ export struct MuseWebHost {
             } else if (this.onRenderRecovered) {
               this.onRenderRecovered('renderer-exit-deferred-or-capped');
             }
+          })
+          .onRenderProcessNotResponding((data: RenderProcessNotRespondingData) => {
+            this.handleRenderNotResponding(data.reason);
+          })
+          .onRenderProcessResponding(() => {
+            // The renderer recovered on its own before the grace timer:
+            // cancel the pending termination.
+            this.anrPolicy.onResponding();
           })
           .onWindowNew((event: OnWindowNewEvent) => {
             if (this.onWindowNewCallback) {
