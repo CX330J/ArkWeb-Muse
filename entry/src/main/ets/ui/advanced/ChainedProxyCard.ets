@@ -1,17 +1,17 @@
 /**
- * ChainedProxyCard.ets — OpenWrt Mihomo `dialer-proxy` Studio (Tab 3 left).
+ * ChainedProxyCard.ets — plain-language OpenWrt `dialer-proxy` chained exit.
  *
- * Ports `_refs/analysis-openwrt.md` §2.5 / §2.6 / §4.6 "Chain" control set:
- *   - Master toggle switching ProxyMode CHAINED ↔ STANDARD.
- *   - 2-hop visual topology [前置中转] ──▶ [落地出口] with the 1-hop vs 2-hop
- *     attribution badge (`attribute_active` semantics) + diagnostic button.
- *   - Landing exit editor: HTTP | SOCKS5 | VLESS | Trojan, quick import
- *     (`host:port:user:pass` / `http(s)://u:p@h:p` / `socks5://...`),
- *     password masked via InputType.Password, HUKS storage note badge.
- *   - Transit pool & resilience: mode chips, pinned transit picker, slots,
- *     pool size, fail threshold, cooldown, protocol gate, QUIC reject,
- *     separate transit probe, always-on airport-domain bypass badge.
- *   - Primary action: 保存链式配置并重启生效.
+ * Radical simplification for normal users:
+ *   - One master row: `链式出口` + switch (no subtitles).
+ *   - Three scannable cards when enabled: `落地代理`, `中转方式`, and
+ *     actions (`保存配置` / `链路检测`).
+ *   - Every router-grade knob is folded into one default-collapsed
+ *     `高级参数` drawer (`@State advancedExpanded`).
+ *
+ * The full backend engine is untouched: ProxyMode CHAINED ↔ STANDARD,
+ * landing exit editor (HTTP / SOCKS5 / VLESS / Trojan), transit pool,
+ * QUIC gate, airport-domain bypass and 1-hop/2-hop attribution all still
+ * flow through the same @Prop / callback contract.
  */
 
 import {
@@ -28,7 +28,6 @@ import {
   ProxyUiColors,
   formatAttributionLabel,
   attributionColor,
-  formatDelayText,
   parseQuickLandingPreview,
   QuickLandingDraft,
   quickDraftIsComplete
@@ -37,24 +36,11 @@ import {
   FilterChip,
   ToggleRow,
   NumberFieldRow,
-  PrimaryButton,
-  GhostButton,
   ErrorBanner,
   MIN_TOUCH_VP
 } from '../proxy/ProxyUiWidgets';
 
 /** Immutable chip definition pairing an enum value with its label. */
-class ChipDef {
-  readonly value: string;
-  readonly label: string;
-
-  constructor(value: string, label: string) {
-    this.value = value;
-    this.label = label;
-  }
-}
-
-/** Chip definition whose value keeps its enum type (protocol chips). */
 class ProtocolChip {
   readonly value: LandingProtocol;
   readonly label: string;
@@ -65,19 +51,16 @@ class ProtocolChip {
   }
 }
 
-/** Protocol chip labels in display order. */
+/**
+ * Protocol chips in display order. `LandingProtocol` has no SS member and
+ * the chain builder has no Shadowsocks landing branch, so SS is not offered
+ * (showing it would silently emit the wrong mihomo proxy type).
+ */
 const PROTOCOL_CHIPS: Array<ProtocolChip> = [
-  new ProtocolChip(LandingProtocol.HTTP, 'HTTP'),
   new ProtocolChip(LandingProtocol.SOCKS5, 'SOCKS5'),
+  new ProtocolChip(LandingProtocol.HTTP, 'HTTP'),
   new ProtocolChip(LandingProtocol.VLESS, 'VLESS'),
   new ProtocolChip(LandingProtocol.TROJAN, 'Trojan')
-];
-
-/** Transit selection mode chips (OpenWrt v3.1 semantics). */
-const TRANSIT_MODE_CHIPS: Array<ChipDef> = [
-  new ChipDef(TransitSelectionMode.AUTO_FALLBACK_POOL, '自动容灾优选池'),
-  new ChipDef(TransitSelectionMode.SINGLE_NODE, '指定单一前置'),
-  new ChipDef(TransitSelectionMode.REGION_PRIORITY, '按地区优选')
 ];
 
 /** True when the landing protocol exposes a username field. */
@@ -88,6 +71,85 @@ function protocolHasUsername(protocol: LandingProtocol): boolean {
 /** True when the landing protocol exposes an SNI field. */
 function protocolHasSni(protocol: LandingProtocol): boolean {
   return protocol === LandingProtocol.VLESS || protocol === LandingProtocol.TROJAN;
+}
+
+/**
+ * Parses `vless://uuid@host:port?...#name` and `trojan://secret@host:port`
+ * share links. The shared quick parser only understands HTTP/SOCKS5.
+ * Returns null for every other input.
+ */
+function parseExtendedLanding(raw: string): QuickLandingDraft | null {
+  const input: string = raw.trim();
+  const lower: string = input.toLowerCase();
+  let protocol: LandingProtocol = LandingProtocol.VLESS;
+  let rest: string = '';
+  if (lower.indexOf('vless://') === 0) {
+    protocol = LandingProtocol.VLESS;
+    rest = input.substring('vless://'.length);
+  } else if (lower.indexOf('trojan://') === 0) {
+    protocol = LandingProtocol.TROJAN;
+    rest = input.substring('trojan://'.length);
+  } else {
+    return null;
+  }
+
+  const hash: number = rest.indexOf('#');
+  if (hash >= 0) {
+    rest = rest.substring(0, hash);
+  }
+
+  let query: string = '';
+  const question: number = rest.indexOf('?');
+  if (question >= 0) {
+    query = rest.substring(question + 1);
+    rest = rest.substring(0, question);
+  }
+
+  const slash: number = rest.indexOf('/');
+  if (slash >= 0) {
+    rest = rest.substring(0, slash);
+  }
+
+  let secret: string = '';
+  const at: number = rest.lastIndexOf('@');
+  if (at >= 0) {
+    secret = rest.substring(0, at);
+    rest = rest.substring(at + 1);
+  }
+
+  const colon: number = rest.lastIndexOf(':');
+  if (colon <= 0) {
+    return null;
+  }
+  const server: string = rest.substring(0, colon).trim();
+  const port: number = Number.parseInt(rest.substring(colon + 1).trim(), 10);
+  if (server.length === 0 || isNaN(port) || port <= 0 || port > 65535) {
+    return null;
+  }
+
+  let sni: string = '';
+  const params: Array<string> = query.split('&');
+  for (let i = 0; i < params.length; i++) {
+    const pair: string = params[i];
+    const eq: number = pair.indexOf('=');
+    if (eq > 0) {
+      const key: string = pair.substring(0, eq).toLowerCase();
+      if (key === 'sni' || key === 'servername' || key === 'peer') {
+        sni = pair.substring(eq + 1);
+      }
+    }
+  }
+
+  const draft: QuickLandingDraft = {
+    protocol: protocol,
+    name: '落地出口 ' + server,
+    server: server,
+    port: port,
+    username: '',
+    secret: secret,
+    sni: sni
+  };
+  return draft;
 }
 
 @Component
@@ -121,7 +183,9 @@ export struct ChainedProxyCard {
   @State editSecret: string = '';
   @State editSni: string = '';
   @State editSkipCertVerify: boolean = false;
-  @State editorDirty: boolean = false;
+
+  // ---- collapsed expert drawer -------------------------------------------
+  @State private advancedExpanded: boolean = false;
 
   aboutToAppear(): void {
     this.syncFromConfig(this.config);
@@ -139,7 +203,6 @@ export struct ChainedProxyCard {
     // The encrypted secret is never decrypted into the editor; editing it
     // requires re-entry (masked input starts empty).
     this.editSecret = '';
-    this.editorDirty = false;
   }
 
   /** Builds a config patch from current editor state and emits it. */
@@ -178,127 +241,80 @@ export struct ChainedProxyCard {
   /** Applies a quick-import draft to the editor fields. */
   private applyQuickDraft(draft: QuickLandingDraft): void {
     this.editProtocol = draft.protocol;
+    this.editName = draft.name;
     this.editServer = draft.server;
     this.editPortText = draft.port.toString();
     this.editUsername = draft.username;
     this.editSecret = draft.secret;
-    this.editorDirty = true;
+    this.editSni = draft.sni;
   }
 
   private runQuickImport(): void {
-    const draft: QuickLandingDraft | null = parseQuickLandingPreview(this.quickImportText);
+    let draft: QuickLandingDraft | null = parseQuickLandingPreview(this.quickImportText);
+    if (draft === null) {
+      draft = parseExtendedLanding(this.quickImportText);
+    }
     if (draft === null) {
       this.quickImportOk = false;
-      this.quickImportMessage = '无法解析：支持 host:port:user:pass、http://user:pass@host:port、socks5://...';
+      this.quickImportMessage = '无法解析';
       return;
     }
     if (!quickDraftIsComplete(draft)) {
       this.quickImportOk = false;
-      this.quickImportMessage = '解析结果缺少服务器或端口';
+      this.quickImportMessage = '缺少服务器或端口';
       return;
     }
     this.applyQuickDraft(draft);
     this.quickImportOk = true;
-    this.quickImportMessage = '已解析填入：' + draft.server + ':' + draft.port.toString()
-      + '（' + (draft.protocol === LandingProtocol.SOCKS5 ? 'SOCKS5' : 'HTTP') + '）';
+    this.quickImportMessage = '已填入 ' + draft.server + ':' + draft.port.toString();
     this.quickImportText = '';
   }
 
-  @Builder
-  topologyCard() {
-    Column({ space: 12 }) {
-      Text('两跳链路拓扑')
-        .fontSize(13)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(ProxyUiColors.text(isChainDark()))
-
-      // [前置中转] ──▶ [落地出口]
-      Row({ space: 10 }) {
-        Column({ space: 4 }) {
-          Text('前置中转')
-            .fontSize(11)
-            .fontColor(ProxyUiColors.textTertiary(isChainDark()))
-          Text(this.attribution.activeFrontName.length > 0 ? this.attribution.activeFrontName : '未指定')
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.text(isChainDark()))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(formatDelayText(this.attribution.frontDelayMs))
-            .fontSize(12)
-            .fontColor(ProxyUiColors.textSecondary(isChainDark()))
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-        .padding(10)
-        .borderRadius(12)
-        .backgroundColor(ProxyUiColors.field(isChainDark()))
-
-        Text('──▶')
-          .fontSize(16)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(ProxyUiColors.diagramLine(isChainDark()))
-
-        Column({ space: 4 }) {
-          Text('落地出口')
-            .fontSize(11)
-            .fontColor(ProxyUiColors.textTertiary(isChainDark()))
-          Text(this.attribution.activeChainName.length > 0 ? this.attribution.activeChainName
-            : (this.editName.length > 0 ? this.editName : '未配置'))
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.text(isChainDark()))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text((this.attribution.overheadMs >= 0
-            ? '+' + this.attribution.overheadMs.toString() + 'ms' : '未测'))
-            .fontSize(12)
-            .fontColor(ProxyUiColors.textSecondary(isChainDark()))
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-        .padding(10)
-        .borderRadius(12)
-        .backgroundColor(ProxyUiColors.field(isChainDark()))
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      // Attribution badge + probe button
-      Row({ space: 8 }) {
-        Text(formatAttributionLabel(this.attribution.status))
-          .fontSize(12)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(attributionColor(this.attribution.status, isChainDark()))
-          .backgroundColor(ProxyUiColors.chipRest(isChainDark()))
-          .borderRadius(10)
-          .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-          .layoutWeight(1)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-        GhostButton({
-          label: '1跳/2跳归因诊断',
-          onButtonClick: () => this.onRunAttributionProbe()
-        })
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
+  private setTransitMode(mode: TransitSelectionMode): void {
+    if (this.config.transitMode !== mode) {
+      this.config.transitMode = mode;
+      this.emitConfig();
     }
-    .width('100%')
+  }
+
+  private hasAttributionResult(): boolean {
+    return this.attribution.checkedAt > 0
+      || this.attribution.status !== HopAttributionStatus.UNKNOWN;
+  }
+
+  private attributionPillText(): string {
+    let text: string = formatAttributionLabel(this.attribution.status);
+    if (this.attribution.overheadMs >= 0) {
+      text = text + ' · +' + this.attribution.overheadMs.toString() + 'ms';
+    }
+    return text;
   }
 
   @Builder
-  landingEditor() {
-    Column({ space: 12 }) {
-      Text('落地出口配置')
-        .fontSize(13)
+  modeButton(label: string, selected: boolean, mode: TransitSelectionMode) {
+    Button(label)
+      .fontSize(14)
+      .fontWeight(selected ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(selected ? '#FFFFFF' : ProxyUiColors.chipRestText(isChainDark()))
+      .backgroundColor(selected ? ProxyUiColors.chipSelected(isChainDark())
+        : ProxyUiColors.chipRest(isChainDark()))
+      .borderRadius(10)
+      .height(MIN_TOUCH_VP)
+      .layoutWeight(1)
+      .onClick(() => this.setTransitMode(mode))
+  }
+
+  @Builder
+  landingCard() {
+    Column({ space: 10 }) {
+      Text('落地代理')
+        .fontSize(14)
         .fontWeight(FontWeight.Bold)
         .fontColor(ProxyUiColors.text(isChainDark()))
 
-      // Quick import bar
       Row({ space: 8 }) {
-        TextInput({ placeholder: 'host:port:user:pass 或 http(s)://… / socks5://…', text: this.quickImportText })
+        TextInput({ placeholder: '粘贴代理链接 socks5:// / http:// / vless://',
+          text: this.quickImportText })
           .fontSize(13)
           .height(MIN_TOUCH_VP)
           .layoutWeight(1)
@@ -308,51 +324,43 @@ export struct ChainedProxyCard {
           .onChange((value: string) => {
             this.quickImportText = value;
           })
-        Button('一键解析填入')
-          .fontSize(12)
+        Button('解析')
+          .fontSize(13)
           .fontWeight(FontWeight.Medium)
           .fontColor('#FFFFFF')
           .backgroundColor(ProxyUiColors.chipSelected(isChainDark()))
           .borderRadius(10)
           .height(MIN_TOUCH_VP)
+          .width(64)
           .onClick(() => this.runQuickImport())
       }
       .width('100%')
+      .alignItems(VerticalAlign.Center)
 
       if (this.quickImportMessage.length > 0) {
         Text(this.quickImportMessage)
           .fontSize(12)
           .fontColor(this.quickImportOk ? ProxyUiColors.success(isChainDark())
             : ProxyUiColors.danger(isChainDark()))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
       }
 
-      // Protocol chips
-      Row({ space: 6 }) {
+      Flex({ wrap: FlexWrap.Wrap }) {
         ForEach(PROTOCOL_CHIPS, (chip: ProtocolChip) => {
           FilterChip({
             label: chip.label,
             selected: this.editProtocol === chip.value,
             onChipClick: () => {
               this.editProtocol = chip.value;
-              this.editorDirty = true;
             }
           })
         }, (chip: ProtocolChip) => chip.value)
       }
       .width('100%')
 
-      TextInput({ placeholder: '落地名称', text: this.editName })
-        .fontSize(14)
-        .height(MIN_TOUCH_VP)
-        .backgroundColor(ProxyUiColors.field(isChainDark()))
-        .fontColor(ProxyUiColors.text(isChainDark()))
-        .borderRadius(10)
-        .onChange((value: string) => {
-          this.editName = value;
-          this.editorDirty = true;
-        })
-
-      TextInput({ placeholder: '服务器地址', text: this.editServer })
+      TextInput({ placeholder: '服务器', text: this.editServer })
         .fontSize(14)
         .height(MIN_TOUCH_VP)
         .backgroundColor(ProxyUiColors.field(isChainDark()))
@@ -360,30 +368,18 @@ export struct ChainedProxyCard {
         .borderRadius(10)
         .onChange((value: string) => {
           this.editServer = value;
-          this.editorDirty = true;
         })
 
-      Row({ space: 8 }) {
-        Text('端口')
-          .fontSize(14)
-          .fontColor(ProxyUiColors.text(isChainDark()))
-          .width(64)
-        TextInput({ text: this.editPortText, placeholder: '8080' })
-          .type(InputType.Number)
-          .fontSize(14)
-          .height(MIN_TOUCH_VP)
-          .width(120)
-          .textAlign(TextAlign.Center)
-          .backgroundColor(ProxyUiColors.field(isChainDark()))
-          .fontColor(ProxyUiColors.text(isChainDark()))
-          .borderRadius(10)
-          .onChange((value: string) => {
-            this.editPortText = value;
-            this.editorDirty = true;
-          })
-        Blank()
-      }
-      .width('100%')
+      TextInput({ placeholder: '端口', text: this.editPortText })
+        .type(InputType.Number)
+        .fontSize(14)
+        .height(MIN_TOUCH_VP)
+        .backgroundColor(ProxyUiColors.field(isChainDark()))
+        .fontColor(ProxyUiColors.text(isChainDark()))
+        .borderRadius(10)
+        .onChange((value: string) => {
+          this.editPortText = value;
+        })
 
       if (protocolHasUsername(this.editProtocol)) {
         TextInput({ placeholder: '用户名', text: this.editUsername })
@@ -394,12 +390,10 @@ export struct ChainedProxyCard {
           .borderRadius(10)
           .onChange((value: string) => {
             this.editUsername = value;
-            this.editorDirty = true;
           })
       }
 
-      TextInput({ placeholder: protocolHasUsername(this.editProtocol) ? '密码' : '密码 / UUID',
-        text: this.editSecret })
+      TextInput({ placeholder: '密码 / UUID', text: this.editSecret })
         .type(InputType.Password)
         .fontSize(14)
         .height(MIN_TOUCH_VP)
@@ -408,11 +402,10 @@ export struct ChainedProxyCard {
         .borderRadius(10)
         .onChange((value: string) => {
           this.editSecret = value;
-          this.editorDirty = true;
         })
 
       if (protocolHasSni(this.editProtocol)) {
-        TextInput({ placeholder: 'SNI（VLESS / Trojan）', text: this.editSni })
+        TextInput({ placeholder: 'SNI', text: this.editSni })
           .fontSize(14)
           .height(MIN_TOUCH_VP)
           .backgroundColor(ProxyUiColors.field(isChainDark()))
@@ -420,232 +413,218 @@ export struct ChainedProxyCard {
           .borderRadius(10)
           .onChange((value: string) => {
             this.editSni = value;
-            this.editorDirty = true;
           })
       }
-
-      ToggleRow({
-        label: '跳过证书校验',
-        hint: '仅自签落地建议开启；公网落地请保持关闭',
-        isOn: this.editSkipCertVerify,
-        onToggle: (on: boolean) => {
-          this.editSkipCertVerify = on;
-          this.editorDirty = true;
-        }
-      })
-
-      // HUKS note badge — never print credentials in plaintext
-      Row({ space: 6 }) {
-        Text('🔒')
-          .fontSize(12)
-        Text('落地凭据经鸿蒙 HUKS 硬件加密存储，绝不明文落盘')
-          .fontSize(11)
-          .fontColor(ProxyUiColors.lockedBadgeText(isChainDark()))
-          .layoutWeight(1)
-      }
-      .width('100%')
-      .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-      .borderRadius(10)
-      .backgroundColor(ProxyUiColors.lockedBadge(isChainDark()))
-      .alignItems(VerticalAlign.Center)
     }
     .width('100%')
+    .padding(12)
+    .borderRadius(12)
+    .border({ width: 1, color: ProxyUiColors.divider(isChainDark()) })
+    .alignItems(HorizontalAlign.Start)
   }
 
   @Builder
-  transitPoolSettings() {
-    Column({ space: 12 }) {
-      Text('前置中转池与容灾')
-        .fontSize(13)
+  transitCard() {
+    Column({ space: 10 }) {
+      Text('中转方式')
+        .fontSize(14)
         .fontWeight(FontWeight.Bold)
         .fontColor(ProxyUiColors.text(isChainDark()))
 
-      // Transit mode chips
-      Row({ space: 6 }) {
-        ForEach(TRANSIT_MODE_CHIPS, (chip: ChipDef) => {
-          FilterChip({
-            label: chip.label,
-            selected: this.config.transitMode === transitModeOf(chip.value),
-            onChipClick: () => {
-              this.config.transitMode = transitModeOf(chip.value);
-              this.emitConfig();
-            }
-          })
-        }, (chip: ChipDef) => chip.value)
+      Row({ space: 8 }) {
+        this.modeButton('自动优选',
+          this.config.transitMode !== TransitSelectionMode.SINGLE_NODE,
+          TransitSelectionMode.AUTO_FALLBACK_POOL)
+        this.modeButton('指定节点',
+          this.config.transitMode === TransitSelectionMode.SINGLE_NODE,
+          TransitSelectionMode.SINGLE_NODE)
       }
       .width('100%')
 
-      // Pinned transit picker (SINGLE_NODE only)
       if (this.config.transitMode === TransitSelectionMode.SINGLE_NODE) {
-        Column({ space: 6 }) {
-          Text('指定前置节点')
+        if (this.transitCandidates.length === 0) {
+          Text('暂无可用节点')
             .fontSize(12)
-            .fontColor(ProxyUiColors.textSecondary(isChainDark()))
-          if (this.transitCandidates.length === 0) {
-            Text('订阅中暂无可用前置节点')
-              .fontSize(12)
-              .fontColor(ProxyUiColors.textTertiary(isChainDark()))
-          } else {
-            Scroll() {
-              Row({ space: 6 }) {
-                ForEach(this.transitCandidates.slice(0, 24), (node: ProxyNode) => {
-                  FilterChip({
-                    label: node.name,
-                    selected: this.config.pinnedTransitNode === node.name,
-                    onChipClick: () => {
-                      this.config.pinnedTransitNode = node.name;
-                      this.emitConfig();
-                    }
-                  })
-                }, (node: ProxyNode) => node.name)
-              }
-            }
-            .scrollable(ScrollDirection.Horizontal)
-            .scrollBar(BarState.Off)
+            .fontColor(ProxyUiColors.textTertiary(isChainDark()))
             .width('100%')
+        } else {
+          Scroll() {
+            Row({ space: 6 }) {
+              ForEach(this.transitCandidates.slice(0, 24), (node: ProxyNode) => {
+                FilterChip({
+                  label: node.name,
+                  selected: this.config.pinnedTransitNode === node.name,
+                  onChipClick: () => {
+                    this.config.pinnedTransitNode = node.name;
+                    this.emitConfig();
+                  }
+                })
+              }, (node: ProxyNode) => node.name)
+            }
           }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .width('100%')
         }
-        .width('100%')
       }
+    }
+    .width('100%')
+    .padding(12)
+    .borderRadius(12)
+    .border({ width: 1, color: ProxyUiColors.divider(isChainDark()) })
+    .alignItems(HorizontalAlign.Start)
+  }
 
-      NumberFieldRow({
-        label: '单主机最大槽位 (1-4)',
-        hint: '共享前置主机名的槽位上限，防止单点坍塌',
-        fieldValue: this.config.maxSlotsPerSharedHost.toString(),
-        onFieldChange: (value: string) => {
-          this.config.maxSlotsPerSharedHost = clampInt(value, 1, 4, 4);
-          this.emitConfig();
-        }
-      })
+  @Builder
+  actionCard() {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        Button(this.saving ? '保存中…' : '保存配置')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#FFFFFF')
+          .backgroundColor(this.saving ? ProxyUiColors.divider(isChainDark())
+            : ProxyUiColors.chipSelected(isChainDark()))
+          .borderRadius(10)
+          .height(46)
+          .layoutWeight(1)
+          .enabled(!this.saving)
+          .onClick(() => this.onSave())
 
-      NumberFieldRow({
-        label: '优选池容量 (4-20)',
-        hint: '自动容灾池成员数（参考实现 20）',
-        fieldValue: this.config.fallbackPoolSize.toString(),
-        onFieldChange: (value: string) => {
-          this.config.fallbackPoolSize = clampInt(value, 4, 20, 20);
-          this.emitConfig();
-        }
-      })
+        Button('链路检测')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ProxyUiColors.primary(isChainDark()))
+          .backgroundColor(ProxyUiColors.primarySoft(isChainDark()))
+          .borderRadius(10)
+          .height(46)
+          .layoutWeight(1)
+          .onClick(() => this.onRunAttributionProbe())
+      }
+      .width('100%')
 
-      NumberFieldRow({
-        label: '连续失败切换阈值 (1-5)',
-        hint: '连续 N 轮失败后切换前置',
-        fieldValue: this.config.consecutiveFailThreshold.toString(),
-        onFieldChange: (value: string) => {
-          this.config.consecutiveFailThreshold = clampInt(value, 1, 5, 3);
-          this.emitConfig();
-        }
-      })
-
-      NumberFieldRow({
-        label: '切换冷却秒数',
-        hint: '切换后冷却期内不再自动切换',
-        fieldValue: this.config.switchCooldownSeconds.toString(),
-        onFieldChange: (value: string) => {
-          this.config.switchCooldownSeconds = clampInt(value, 60, 3600, 1800);
-          this.emitConfig();
-        }
-      })
+      if (this.hasAttributionResult()) {
+        Text(this.attributionPillText())
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(attributionColor(this.attribution.status, isChainDark()))
+          .backgroundColor(ProxyUiColors.chipRest(isChainDark()))
+          .borderRadius(10)
+          .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+          .width('100%')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
 
       Divider()
         .color(ProxyUiColors.divider(isChainDark()))
 
-      ToggleRow({
-        label: '严格前置协议准入 (VLESS+Reality/WS/Trojan)',
-        hint: '不符合的前置节点不进入链式池',
-        isOn: this.config.strictProtocolGate,
-        onToggle: (on: boolean) => {
-          this.config.strictProtocolGate = on;
-          this.emitConfig();
-        }
-      })
-
-      ToggleRow({
-        label: '拦截海外 QUIC (UDP/443)',
-        hint: '落地 HTTP 出口无法承载 UDP；国内 QUIC 保持直连',
-        isOn: this.config.rejectOverseasQuic,
-        onToggle: (on: boolean) => {
-          this.config.rejectOverseasQuic = on;
-          this.emitConfig();
-        }
-      })
-
-      ToggleRow({
-        label: '独立探测前置节点归因',
-        hint: '开启 1-hop 归因：区分前置故障与落地故障',
-        isOn: this.config.probeTransitSeparately,
-        onToggle: (on: boolean) => {
-          this.config.probeTransitSeparately = on;
-          this.emitConfig();
-        }
-      })
-
-      // Read-only ON badge: airport domain bypass (anti-self-loop)
-      Row({ space: 6 }) {
-        Text('机场中转域名直连防自环 ✓')
-          .fontSize(11)
+      Row() {
+        Text(this.advancedExpanded ? '高级参数 ▴' : '高级参数 ▾')
+          .fontSize(13)
           .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.lockedBadgeText(isChainDark()))
-          .layoutWeight(1)
+          .fontColor(ProxyUiColors.primary(isChainDark()))
+        Blank()
       }
       .width('100%')
-      .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-      .borderRadius(10)
-      .backgroundColor(ProxyUiColors.lockedBadge(isChainDark()))
+      .constraintSize({ minHeight: MIN_TOUCH_VP })
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.advancedExpanded = !this.advancedExpanded;
+      })
+
+      if (this.advancedExpanded) {
+        ToggleRow({
+          label: '跳过证书验证',
+          isOn: this.editSkipCertVerify,
+          onToggle: (on: boolean) => {
+            this.editSkipCertVerify = on;
+          }
+        })
+
+        ToggleRow({
+          label: '拒绝海外 QUIC',
+          isOn: this.config.rejectOverseasQuic,
+          onToggle: (on: boolean) => {
+            this.config.rejectOverseasQuic = on;
+            this.emitConfig();
+          }
+        })
+
+        Row() {
+          Text('机场域名直连')
+            .fontSize(14)
+            .fontColor(ProxyUiColors.text(isChainDark()))
+            .layoutWeight(1)
+          Text('已开启')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(ProxyUiColors.success(isChainDark()))
+        }
+        .width('100%')
+        .padding({ top: 6, bottom: 6 })
+        .constraintSize({ minHeight: MIN_TOUCH_VP })
+        .alignItems(VerticalAlign.Center)
+
+        NumberFieldRow({
+          label: '容灾池大小',
+          fieldValue: this.config.fallbackPoolSize.toString(),
+          onFieldChange: (value: string) => {
+            this.config.fallbackPoolSize = clampInt(value, 4, 20, 20);
+            this.emitConfig();
+          }
+        })
+
+        NumberFieldRow({
+          label: '故障阈值',
+          fieldValue: this.config.consecutiveFailThreshold.toString(),
+          onFieldChange: (value: string) => {
+            this.config.consecutiveFailThreshold = clampInt(value, 1, 5, 3);
+            this.emitConfig();
+          }
+        })
+
+        NumberFieldRow({
+          label: '冷却时间',
+          fieldValue: this.config.switchCooldownSeconds.toString(),
+          onFieldChange: (value: string) => {
+            this.config.switchCooldownSeconds = clampInt(value, 60, 3600, 1800);
+            this.emitConfig();
+          }
+        })
+      }
     }
     .width('100%')
+    .padding(12)
+    .borderRadius(12)
+    .border({ width: 1, color: ProxyUiColors.divider(isChainDark()) })
+    .alignItems(HorizontalAlign.Start)
   }
 
   build() {
-    Column({ space: 14 }) {
-      // Master toggle
+    Column({ space: 12 }) {
+      // Master switch — the only thing a normal user needs to see.
       Row({ space: 10 }) {
-        Column({ space: 3 }) {
-          Text('启用两跳链式代理（前置中转 → 落地出口）')
-            .fontSize(15)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(ProxyUiColors.text(isChainDark()))
-          Text('开启后切换为链式模式，关闭后回到普通代理')
-            .fontSize(11)
-            .fontColor(ProxyUiColors.textTertiary(isChainDark()))
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
+        Text('链式出口')
+          .fontSize(17)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(ProxyUiColors.text(isChainDark()))
+          .layoutWeight(1)
 
         Toggle({ type: ToggleType.Switch, isOn: this.chainEnabled })
           .onChange((on: boolean) => this.onChainToggle(on))
       }
       .width('100%')
+      .alignItems(VerticalAlign.Center)
 
       if (this.lastError.length > 0) {
         ErrorBanner({ message: this.lastError })
       }
 
       if (this.chainEnabled) {
-        Divider()
-          .color(ProxyUiColors.divider(isChainDark()))
-
-        this.topologyCard()
-
-        Divider()
-          .color(ProxyUiColors.divider(isChainDark()))
-
-        this.landingEditor()
-
-        Divider()
-          .color(ProxyUiColors.divider(isChainDark()))
-
-        this.transitPoolSettings()
-
-        Divider()
-          .color(ProxyUiColors.divider(isChainDark()))
-
-        PrimaryButton({
-          label: this.saving ? '保存中…' : '保存链式配置并重启生效',
-          isEnabled: !this.saving,
-          onButtonClick: () => this.onSave()
-        })
+        this.landingCard()
+        this.transitCard()
+        this.actionCard()
       }
     }
     .width('100%')
@@ -679,17 +658,6 @@ function clampInt(text: string, min: number, max: number, fallback: number): num
     return max;
   }
   return parsed;
-}
-
-/** Converts a chip string value back to the TransitSelectionMode enum. */
-function transitModeOf(value: string): TransitSelectionMode {
-  if (value === TransitSelectionMode.SINGLE_NODE) {
-    return TransitSelectionMode.SINGLE_NODE;
-  }
-  if (value === TransitSelectionMode.REGION_PRIORITY) {
-    return TransitSelectionMode.REGION_PRIORITY;
-  }
-  return TransitSelectionMode.AUTO_FALLBACK_POOL;
 }
 
 /** Default chain config keeps the @Prop initializer type-clean. */

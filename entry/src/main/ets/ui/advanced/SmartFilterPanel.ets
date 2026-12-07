@@ -1,16 +1,16 @@
 /**
- * SmartFilterPanel.ets — OpenWrt Smart Node Filtering & Purity Scoring
- * Studio (Tab 3 right).
+ * SmartFilterPanel.ets — plain-language smart node filtering.
  *
- * Ports `_refs/analysis-openwrt.md` §3 + §4.6 "Filter"/"Scoring" control set:
- *   - Live smart screening runner (network → screen → planning → verify →
- *     evaluated) with progress, qualified count, and apply button.
- *   - Static filter rules: metadata-node exclusion, blocked-region chips
- *     (HK/MO/CN/RU/IR/KP/CU/SY/BY/VE/MM/SD), preferred-region presets,
- *     dedupe mode, and the OpenWrt-gap NEW features (multiplier ceiling,
- *     ISP allow-list, native/residential tag).
- *   - Scoring & anti-flap: 9-weight sliders normalized live to 100%, strict
- *     `unknown ≠ clean`, min samples, dwell, +15 / ×1.25 hysteresis.
+ * Radical simplification for normal users:
+ *   - Card 1 `智能筛选`: one primary action, compact progress, apply button.
+ *   - Card 2 `常用偏好`: only three plain-language controls + save.
+ *   - Card 3: a default-collapsed `高级参数` drawer that folds every
+ *     router-grade rule (blocked regions, dedupe, multiplier, ISP,
+ *     strict-unknown penalty, scoring weights).
+ *
+ * The screening engine, static filter engine and scoring pipeline are
+ * untouched; this file only projects the same @Prop / callback contract
+ * with zero subtitles and zero horizontal overflow.
  */
 
 import {
@@ -21,7 +21,6 @@ import {
 } from '../../contracts/ProxyContracts';
 import {
   ProxyUiColors,
-  screeningPhaseLabel,
   screeningPercent,
   normalizeScoreWeightsSum
 } from '../proxy/ProxyUiModels';
@@ -30,9 +29,9 @@ import {
   ToggleRow,
   NumberFieldRow,
   PrimaryButton,
-  GhostButton,
   ErrorBanner,
-  WeightSliderRow
+  WeightSliderRow,
+  MIN_TOUCH_VP
 } from '../proxy/ProxyUiWidgets';
 
 /** Immutable chip definition pairing a value with its label. */
@@ -50,26 +49,39 @@ class ChipDef {
 const BLOCKED_REGIONS: Array<string> =
   ['HK', 'MO', 'CN', 'RU', 'IR', 'KP', 'CU', 'SY', 'BY', 'VE', 'MM', 'SD'];
 
-/** Dedupe mode chips. */
+/** Dedupe mode chips (values match the filter engine's canonical keys). */
 const DEDUPE_CHIPS: Array<ChipDef> = [
   new ChipDef('name', '按名称'),
-  new ChipDef('host_port', '按主机端口'),
+  new ChipDef('server_port', '按地址'),
   new ChipDef('exit_ip', '按出口IP')
 ];
 
-/** ISP allow-list chips (OpenWrt gap feature: parse from node name text). */
+/** ISP allow-list chips (empty value = no ISP filter). */
 const ISP_CHIPS: Array<ChipDef> = [
-  new ChipDef('any', '不限'),
+  new ChipDef('', '不限'),
   new ChipDef('电信', '电信'),
   new ChipDef('联通', '联通'),
   new ChipDef('移动', '移动'),
   new ChipDef('CN2', 'CN2')
 ];
 
-/** Preferred-region presets (§3.8.2 documented order ambiguity resolved
- * deliberately: US-first and latency-near-first both offered). */
-const PRESET_US_FIRST: string = '美国优先 US→JP→SG';
-const PRESET_NEAR_FIRST: string = '低延迟近邻 JP→SG→US';
+/** Preferred-region presets (plain-language, no region jargon). */
+const PREF_US: Array<string> = ['US', 'JP', 'SG'];
+const PREF_APAC: Array<string> = ['JP', 'SG', 'US'];
+const PREF_NONE: Array<string> = [];
+
+/** Order-sensitive region list equality for preset selection. */
+function regionsEqual(a: Array<string>, b: Array<string>): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
 
 @Component
 export struct SmartFilterPanel {
@@ -89,13 +101,8 @@ export struct SmartFilterPanel {
   onSave: () => void = () => {};
 
   // ---- local state --------------------------------------------------------
-  @State scoringExpanded: boolean = true;
+  @State private expertExpanded: boolean = false;
   @State multiplierText: string = '';
-  @State minSamplesText: string = '';
-  @State dwellText: string = '';
-  @State replaceDeltaText: string = '';
-  @State replaceRatioText: string = '';
-  @State preferredOrderText: string = '';
 
   aboutToAppear(): void {
     this.syncFromConfig(this.filterConfig);
@@ -103,15 +110,40 @@ export struct SmartFilterPanel {
 
   private syncFromConfig(config: NodeFilterConfig): void {
     this.multiplierText = config.maxMultiplier > 0 ? config.maxMultiplier.toString() : '0';
-    this.minSamplesText = config.minSamples.toString();
-    this.dwellText = config.dwellSeconds.toString();
-    this.replaceDeltaText = config.replacePointDelta.toString();
-    this.replaceRatioText = formatRatio(config.replaceRatio);
-    this.preferredOrderText = joinRegions(config.preferredRegions);
   }
 
+  /**
+   * Emits the draft config. Legacy defaults are normalized first: the engine
+   * treats an empty ISP string as "no ISP filter" (not the literal `any`) and
+   * `server_port` as the address dedupe key (not `host_port`).
+   */
   private emitConfig(): void {
+    if (this.filterConfig.ispFilter === 'any') {
+      this.filterConfig.ispFilter = '';
+    }
+    if (this.filterConfig.dedupeMode === 'host_port') {
+      this.filterConfig.dedupeMode = 'server_port';
+    }
     this.onConfigChange(this.filterConfig);
+  }
+
+  private isIspSelected(value: string): boolean {
+    if (value.length === 0) {
+      return this.filterConfig.ispFilter.length === 0 || this.filterConfig.ispFilter === 'any';
+    }
+    return this.filterConfig.ispFilter === value;
+  }
+
+  private isDedupeSelected(value: string): boolean {
+    if (value === 'name') {
+      return this.filterConfig.dedupeMode === 'name'
+        || this.filterConfig.dedupeMode === 'none';
+    }
+    if (value === 'server_port') {
+      return this.filterConfig.dedupeMode === 'server_port'
+        || this.filterConfig.dedupeMode === 'host_port';
+    }
+    return this.filterConfig.dedupeMode === value;
   }
 
   private toggleBlockedRegion(code: string): void {
@@ -126,9 +158,16 @@ export struct SmartFilterPanel {
     this.emitConfig();
   }
 
-  private setPreferredOrder(codes: Array<string>): void {
-    this.filterConfig.preferredRegions = codes;
-    this.preferredOrderText = joinRegions(codes);
+  private isRegionBlocked(code: string): boolean {
+    return this.filterConfig.blockedRegions.indexOf(code) >= 0;
+  }
+
+  private applyPreferredPreset(order: Array<string>): void {
+    const copy: Array<string> = [];
+    for (let i = 0; i < order.length; i++) {
+      copy.push(order[i]);
+    }
+    this.filterConfig.preferredRegions = copy;
     this.emitConfig();
   }
 
@@ -153,253 +192,10 @@ export struct SmartFilterPanel {
       w.quality = value;
     } else if (key === 'ipcece') {
       w.ipcece = value;
-    } else if (key === 'social') {
-      w.social = value;
-    } else if (key === 'streaming') {
-      w.streaming = value;
-    } else if (key === 'gaming') {
-      w.gaming = value;
-    } else if (key === 'ecommerce') {
-      w.ecommerce = value;
-    } else if (key === 'email') {
-      w.email = value;
     }
     normalizeScoreWeightsSum(w);
     this.filterConfig.weights = w;
     this.emitConfig();
-  }
-
-  @Builder
-  runnerCard() {
-    Column({ space: 12 }) {
-      Text('智能筛选运行器')
-        .fontSize(13)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(ProxyUiColors.text(isFilterDark()))
-
-      Text('流程：网络探测 → 节点筛查（连通性 + Muse + IPure/IPCECE）→ 冻结候选 → 复验 → 完成')
-        .fontSize(11)
-        .fontColor(ProxyUiColors.textTertiary(isFilterDark()))
-        .lineHeight(16)
-
-      PrimaryButton({
-        label: this.screeningActive ? '取消筛选' : '开始智能筛选',
-        onButtonClick: () => {
-          if (this.screeningActive) {
-            this.onCancelScreening();
-          } else {
-            this.onStartScreening();
-          }
-        }
-      })
-
-      // Live progress
-      Row({ space: 8 }) {
-        Text(screeningPhaseLabel(this.progress.phase))
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.primary(isFilterDark()))
-        Blank()
-        Text(this.progress.completed.toString() + ' / ' + this.progress.total.toString())
-          .fontSize(13)
-          .fontColor(ProxyUiColors.textSecondary(isFilterDark()))
-      }
-      .width('100%')
-
-      Progress({
-        value: screeningPercent(this.progress.completed, this.progress.total),
-        total: 100,
-        type: ProgressType.Linear
-      })
-        .width('100%')
-        .height(8)
-        .color(ProxyUiColors.primary(isFilterDark()))
-        .backgroundColor(ProxyUiColors.field(isFilterDark()))
-
-      Row({ space: 8 }) {
-        Text('合格节点数: ' + this.progress.qualifiedCount.toString())
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.success(isFilterDark()))
-        Blank()
-        if (this.progress.message.length > 0) {
-          Text(this.progress.message)
-            .fontSize(11)
-            .fontColor(ProxyUiColors.textTertiary(isFilterDark()))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-      }
-      .width('100%')
-
-      if (this.screeningActive) {
-        Row({ space: 10 }) {
-          LoadingProgress()
-            .width(16)
-            .height(16)
-            .color(ProxyUiColors.primary(isFilterDark()))
-          Text('筛选进行中，可随时取消；结果将在完成后可应用。')
-            .fontSize(12)
-            .fontColor(ProxyUiColors.textSecondary(isFilterDark()))
-        }
-        .width('100%')
-      }
-
-      if (this.hasPendingResult) {
-        GhostButton({
-          label: '应用筛选结果',
-          onButtonClick: () => this.onApplyResult()
-        })
-      }
-    }
-    .width('100%')
-    .alignItems(HorizontalAlign.Start)
-  }
-
-  /** Equal-width preset button so both presets fit inside the card. */
-  @Builder
-  presetButton(label: string, order: Array<string>) {
-    Button(label)
-      .fontSize(13)
-      .fontWeight(FontWeight.Medium)
-      .fontColor(ProxyUiColors.primary(isFilterDark()))
-      .backgroundColor(ProxyUiColors.primarySoft(isFilterDark()))
-      .borderRadius(10)
-      .height(40)
-      .layoutWeight(1)
-      .padding({ left: 10, right: 10 })
-      .onClick(() => {
-        this.setPreferredOrder(order);
-      })
-      .accessibilityText('优先地区预设 ' + label)
-  }
-
-  @Builder
-  staticRulesCard() {
-    Column({ space: 12 }) {
-      Text('静态筛选规则')
-        .fontSize(13)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(ProxyUiColors.text(isFilterDark()))
-
-      ToggleRow({
-        label: '剔除流量/到期/官网/交流群等无效节点',
-        hint: 'OpenWrt METADATA 正则：剩余流量 / 套餐到期 / 官网 / 交流群 …',
-        isOn: this.filterConfig.excludeMetadataNodes,
-        onToggle: (on: boolean) => {
-          this.filterConfig.excludeMetadataNodes = on;
-          this.emitConfig();
-        }
-      })
-
-      Text('屏蔽地区（OpenWrt BLOCKED 名单）')
-        .fontSize(12)
-        .fontColor(ProxyUiColors.textSecondary(isFilterDark()))
-      Flex({ wrap: FlexWrap.Wrap }) {
-        ForEach(BLOCKED_REGIONS, (code: string) => {
-          FilterChip({
-            label: code,
-            selected: this.filterConfig.blockedRegions.indexOf(code) >= 0,
-            onChipClick: () => this.toggleBlockedRegion(code)
-          })
-        }, (code: string) => code)
-      }
-      .width('100%')
-
-      Text('优先地区顺序')
-        .fontSize(12)
-        .fontColor(ProxyUiColors.textSecondary(isFilterDark()))
-      Text(this.preferredOrderText.length > 0 ? this.preferredOrderText : '未设置')
-        .fontSize(13)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(ProxyUiColors.primary(isFilterDark()))
-      Row({ space: 8 }) {
-        this.presetButton('美区优先 US→JP', ['US', 'JP', 'SG'])
-        this.presetButton('亚太近邻 JP→SG', ['JP', 'SG', 'US'])
-      }
-      .width('100%')
-
-      Text('去重方式')
-        .fontSize(12)
-        .fontColor(ProxyUiColors.textSecondary(isFilterDark()))
-      Row({ space: 6 }) {
-        ForEach(DEDUPE_CHIPS, (chip: ChipDef) => {
-          FilterChip({
-            label: chip.label,
-            selected: this.filterConfig.dedupeMode === chip.value,
-            onChipClick: () => {
-              this.filterConfig.dedupeMode = chip.value;
-              this.emitConfig();
-            }
-          })
-        }, (chip: ChipDef) => chip.value)
-      }
-      .width('100%')
-
-      Divider()
-        .color(ProxyUiColors.divider(isFilterDark()))
-
-      Text('名称标签加成筛选（OpenWrt 新增能力）')
-        .fontSize(12)
-        .fontColor(ProxyUiColors.textSecondary(isFilterDark()))
-
-      NumberFieldRow({
-        label: '倍率上限',
-        hint: '0 = 不限；如 1.0 只保留 ≤1.0x 倍率节点（解析 -N倍 名称标签）',
-        fieldValue: this.multiplierText,
-        onFieldChange: (value: string) => {
-          this.multiplierText = value;
-          const parsed: number = Number.parseFloat(value);
-          if (!isNaN(parsed) && parsed >= 0) {
-            this.filterConfig.maxMultiplier = parsed;
-            this.emitConfig();
-          }
-        }
-      })
-
-      Text('运营商偏好（解析节点名称中的 ISP 标签）')
-        .fontSize(12)
-        .fontColor(ProxyUiColors.textSecondary(isFilterDark()))
-      Scroll() {
-        Row({ space: 6 }) {
-          ForEach(ISP_CHIPS, (chip: ChipDef) => {
-            FilterChip({
-              label: chip.label,
-              selected: this.filterConfig.ispFilter === chip.value,
-              onChipClick: () => {
-                this.filterConfig.ispFilter = chip.value;
-                this.emitConfig();
-              }
-            })
-          }, (chip: ChipDef) => chip.value)
-        }
-      }
-      .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Off)
-      .width('100%')
-
-      ToggleRow({
-        label: '仅保留家宽/原生标签',
-        hint: '要求节点名称含 家宽/原生 标签或实测住宅类型',
-        isOn: this.filterConfig.nativeOnly,
-        onToggle: (on: boolean) => {
-          this.filterConfig.nativeOnly = on;
-          this.emitConfig();
-        }
-      })
-    }
-    .width('100%')
-    .alignItems(HorizontalAlign.Start)
-  }
-
-  @Builder
-  weightRow(label: string, key: string) {
-    WeightSliderRow({
-      label: label,
-      weightValue: this.weightOf(key),
-      normalizedPct: this.normalizedShare(this.weightOf(key)),
-      onWeightChange: (value: number) => this.setWeight(key, value)
-    })
   }
 
   private weightOf(key: string): number {
@@ -420,40 +216,270 @@ export struct SmartFilterPanel {
   }
 
   @Builder
-  scoringCard() {
+  runnerCard() {
     Column({ space: 12 }) {
-      Row() {
-        Text('综合评分与防抖动')
-          .fontSize(13)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(ProxyUiColors.text(isFilterDark()))
-          .layoutWeight(1)
-        Text(this.scoringExpanded ? '收起 ▲' : '展开 ▼')
-          .fontSize(12)
+      Text('智能筛选')
+        .fontSize(14)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(ProxyUiColors.text(isFilterDark()))
+
+      PrimaryButton({
+        label: this.screeningActive ? '停止筛选' : '一键智能筛选',
+        onButtonClick: () => {
+          if (this.screeningActive) {
+            this.onCancelScreening();
+          } else {
+            // Push the normalized draft first so the pipeline never starts
+            // with a legacy `any` ISP filter.
+            this.emitConfig();
+            this.onStartScreening();
+          }
+        }
+      })
+
+      Text('已筛 ' + this.progress.completed.toString() + ' / '
+        + this.progress.total.toString() + ' · 合格 '
+        + this.progress.qualifiedCount.toString())
+        .fontSize(13)
+        .fontColor(ProxyUiColors.textSecondary(isFilterDark()))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+
+      Progress({
+        value: screeningPercent(this.progress.completed, this.progress.total),
+        total: 100,
+        type: ProgressType.Linear
+      })
+        .width('100%')
+        .height(8)
+        .color(ProxyUiColors.primary(isFilterDark()))
+        .backgroundColor(ProxyUiColors.field(isFilterDark()))
+
+      if (this.hasPendingResult) {
+        Button('应用筛选结果')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.primary(isFilterDark()))
-          .padding({ left: 12, right: 4, top: 8, bottom: 8 })
-          .onClick(() => {
-            this.scoringExpanded = !this.scoringExpanded;
-          })
+          .backgroundColor(ProxyUiColors.primarySoft(isFilterDark()))
+          .borderRadius(10)
+          .height(44)
+          .width('100%')
+          .onClick(() => this.onApplyResult())
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  prefChip(label: string, selected: boolean, order: Array<string>) {
+    Text(label)
+      .fontSize(13)
+      .fontWeight(selected ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(selected ? '#FFFFFF' : ProxyUiColors.chipRestText(isFilterDark()))
+      .backgroundColor(selected ? ProxyUiColors.chipSelected(isFilterDark())
+        : ProxyUiColors.chipRest(isFilterDark()))
+      .borderRadius(10)
+      .height(40)
+      .textAlign(TextAlign.Center)
+      .layoutWeight(1)
+      .onClick(() => this.applyPreferredPreset(order))
+      .accessibilityText('地区偏好 ' + label + (selected ? '，已选中' : '，未选中'))
+  }
+
+  @Builder
+  preferenceCard() {
+    Column({ space: 12 }) {
+      Text('常用偏好')
+        .fontSize(14)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(ProxyUiColors.text(isFilterDark()))
+
+      ToggleRow({
+        label: '过滤无效节点',
+        isOn: this.filterConfig.excludeMetadataNodes,
+        onToggle: (on: boolean) => {
+          this.filterConfig.excludeMetadataNodes = on;
+          this.emitConfig();
+        }
+      })
+
+      Column({ space: 8 }) {
+        Text('地区偏好')
+          .fontSize(14)
+          .fontColor(ProxyUiColors.text(isFilterDark()))
+
+        Row({ space: 8 }) {
+          this.prefChip('美区优先',
+            regionsEqual(this.filterConfig.preferredRegions, PREF_US), PREF_US)
+          this.prefChip('亚太优先',
+            regionsEqual(this.filterConfig.preferredRegions, PREF_APAC), PREF_APAC)
+          this.prefChip('不限',
+            this.filterConfig.preferredRegions.length === 0, PREF_NONE)
+        }
+        .width('100%')
       }
       .width('100%')
+      .alignItems(HorizontalAlign.Start)
 
-      if (this.scoringExpanded) {
-        Text('四维权重（其余五维 AI 场景权重固定 0，保存时自动归一化到 100%）')
-          .fontSize(11)
-          .fontColor(ProxyUiColors.textTertiary(isFilterDark()))
+      ToggleRow({
+        label: '仅原生 / 家宽',
+        isOn: this.filterConfig.nativeOnly,
+        onToggle: (on: boolean) => {
+          this.filterConfig.nativeOnly = on;
+          this.emitConfig();
+        }
+      })
 
-        this.weightRow('AI 权重', 'ai')
-        this.weightRow('IPure 纯净度', 'ipure')
-        this.weightRow('链路质量', 'quality')
-        this.weightRow('IPCECE', 'ipcece')
+      PrimaryButton({
+        label: this.saving ? '保存中…' : '保存偏好',
+        isEnabled: !this.saving,
+        onButtonClick: () => {
+          this.emitConfig();
+          this.onSave();
+        }
+      })
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
 
+  @Builder
+  regionChip(code: string) {
+    Text(code)
+      .fontSize(12)
+      .fontWeight(this.isRegionBlocked(code) ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.isRegionBlocked(code) ? '#FFFFFF'
+        : ProxyUiColors.chipRestText(isFilterDark()))
+      .backgroundColor(this.isRegionBlocked(code)
+        ? ProxyUiColors.chipSelected(isFilterDark()) : ProxyUiColors.chipRest(isFilterDark()))
+      .borderRadius(15)
+      .height(30)
+      .padding({ left: 10, right: 10 })
+      .margin({ right: 6, bottom: 6 })
+      .textAlign(TextAlign.Center)
+      .onClick(() => this.toggleBlockedRegion(code))
+  }
+
+  @Builder
+  dedupeChip(label: string, value: string) {
+    Text(label)
+      .fontSize(13)
+      .fontWeight(this.isDedupeSelected(value)
+        ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.isDedupeSelected(value) ? '#FFFFFF'
+        : ProxyUiColors.chipRestText(isFilterDark()))
+      .backgroundColor(this.isDedupeSelected(value)
+        ? ProxyUiColors.chipSelected(isFilterDark()) : ProxyUiColors.chipRest(isFilterDark()))
+      .borderRadius(10)
+      .height(38)
+      .textAlign(TextAlign.Center)
+      .layoutWeight(1)
+      .onClick(() => {
+        this.filterConfig.dedupeMode = value;
+        this.emitConfig();
+      })
+  }
+
+  @Builder
+  weightRow(label: string, key: string) {
+    WeightSliderRow({
+      label: label,
+      weightValue: this.weightOf(key),
+      normalizedPct: this.normalizedShare(this.weightOf(key)),
+      onWeightChange: (value: number) => this.setWeight(key, value)
+    })
+  }
+
+  @Builder
+  expertCard() {
+    Column({ space: 12 }) {
+      Row() {
+        Text(this.expertExpanded ? '高级参数 ▴' : '高级参数 ▾')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ProxyUiColors.primary(isFilterDark()))
+        Blank()
+      }
+      .width('100%')
+      .constraintSize({ minHeight: MIN_TOUCH_VP })
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.expertExpanded = !this.expertExpanded;
+      })
+
+      if (this.expertExpanded) {
         Divider()
           .color(ProxyUiColors.divider(isFilterDark()))
 
+        Column({ space: 8 }) {
+          Text('屏蔽地区')
+            .fontSize(14)
+            .fontColor(ProxyUiColors.text(isFilterDark()))
+
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(BLOCKED_REGIONS, (code: string) => {
+              this.regionChip(code)
+            }, (code: string) => code)
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+
+        Column({ space: 8 }) {
+          Text('去重方式')
+            .fontSize(14)
+            .fontColor(ProxyUiColors.text(isFilterDark()))
+
+          Row({ space: 6 }) {
+            ForEach(DEDUPE_CHIPS, (chip: ChipDef) => {
+              this.dedupeChip(chip.label, chip.value)
+            }, (chip: ChipDef) => chip.value)
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+
+        NumberFieldRow({
+          label: '倍率上限',
+          fieldValue: this.multiplierText,
+          onFieldChange: (value: string) => {
+            this.multiplierText = value;
+            const parsed: number = Number.parseFloat(value);
+            if (!isNaN(parsed) && parsed >= 0) {
+              this.filterConfig.maxMultiplier = parsed;
+              this.emitConfig();
+            }
+          }
+        })
+
+        Column({ space: 8 }) {
+          Text('运营商')
+            .fontSize(14)
+            .fontColor(ProxyUiColors.text(isFilterDark()))
+
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(ISP_CHIPS, (chip: ChipDef) => {
+              FilterChip({
+                label: chip.label,
+                selected: this.isIspSelected(chip.value),
+                onChipClick: () => {
+                  this.filterConfig.ispFilter = chip.value;
+                  this.emitConfig();
+                }
+              })
+            }, (chip: ChipDef) => chip.value)
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+
         ToggleRow({
-          label: '严格模式：未知 IP 不视为纯净 (Unknown ≠ Clean)',
-          hint: '未知来源按 30 分惩罚，与 OpenWrt `purity or 30` 对齐',
+          label: '严格未知扣分',
           isOn: this.filterConfig.requireStrictUnknownNotClean,
           onToggle: (on: boolean) => {
             this.filterConfig.requireStrictUnknownNotClean = on;
@@ -464,66 +490,18 @@ export struct SmartFilterPanel {
         Divider()
           .color(ProxyUiColors.divider(isFilterDark()))
 
-        NumberFieldRow({
-          label: '最少样本数',
-          hint: '低于该样本数不参与排名（默认 6）',
-          fieldValue: this.minSamplesText,
-          onFieldChange: (value: string) => {
-            this.minSamplesText = value;
-            const parsed: number = Number.parseInt(value, 10);
-            if (!isNaN(parsed) && parsed >= 0) {
-              this.filterConfig.minSamples = parsed;
-              this.emitConfig();
-            }
-          }
-        })
+        Column({ space: 4 }) {
+          Text('评分权重')
+            .fontSize(14)
+            .fontColor(ProxyUiColors.text(isFilterDark()))
 
-        NumberFieldRow({
-          label: '最低驻留时长 (秒)',
-          hint: '节点入选后最短驻留，防抖动（默认 21600 = 6 小时）',
-          fieldValue: this.dwellText,
-          onFieldChange: (value: string) => {
-            this.dwellText = value;
-            const parsed: number = Number.parseInt(value, 10);
-            if (!isNaN(parsed) && parsed >= 0) {
-              this.filterConfig.dwellSeconds = parsed;
-              this.emitConfig();
-            }
-          }
-        })
-
-        NumberFieldRow({
-          label: '替换需领先分数',
-          hint: '与倍率同时满足才允许替换（默认 +15）',
-          fieldValue: this.replaceDeltaText,
-          onFieldChange: (value: string) => {
-            this.replaceDeltaText = value;
-            const parsed: number = Number.parseInt(value, 10);
-            if (!isNaN(parsed) && parsed >= 0) {
-              this.filterConfig.replacePointDelta = parsed;
-              this.emitConfig();
-            }
-          }
-        })
-
-        NumberFieldRow({
-          label: '替换倍率 (×)',
-          hint: '与分数差同时满足才允许替换（默认 1.25×）',
-          fieldValue: this.replaceRatioText,
-          onFieldChange: (value: string) => {
-            this.replaceRatioText = value;
-            const parsed: number = Number.parseFloat(value);
-            if (!isNaN(parsed) && parsed >= 1) {
-              this.filterConfig.replaceRatio = parsed;
-              this.emitConfig();
-            }
-          }
-        })
-
-        Text('防抖动规则：替换要求 新分数 ≥ 旧分数 + 15 且 ≥ 旧分数 × 1.25（驻留期内禁止替换）')
-          .fontSize(11)
-          .fontColor(ProxyUiColors.textTertiary(isFilterDark()))
-          .lineHeight(16)
+          this.weightRow('AI', 'ai')
+          this.weightRow('IP纯净度', 'ipure')
+          this.weightRow('线路质量', 'quality')
+          this.weightRow('风险评分', 'ipcece')
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
       }
     }
     .width('100%')
@@ -546,7 +524,7 @@ export struct SmartFilterPanel {
       .alignItems(HorizontalAlign.Start)
 
       Column({ space: 12 }) {
-        this.staticRulesCard()
+        this.preferenceCard()
       }
       .width('100%')
       .padding(16)
@@ -555,7 +533,7 @@ export struct SmartFilterPanel {
       .alignItems(HorizontalAlign.Start)
 
       Column({ space: 12 }) {
-        this.scoringCard()
+        this.expertCard()
       }
       .width('100%')
       .padding(16)
@@ -563,45 +541,11 @@ export struct SmartFilterPanel {
       .backgroundColor(ProxyUiColors.card(isFilterDark()))
       .alignItems(HorizontalAlign.Start)
 
-      PrimaryButton({
-        label: this.saving ? '保存中…' : '保存筛选策略',
-        isEnabled: !this.saving,
-        onButtonClick: () => this.onSave()
-      })
-
       Blank().height(12)
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
   }
-}
-
-/** Formats a ratio as `1.25` style text. */
-function formatRatio(ratio: number): string {
-  const fixed: string = ratio.toFixed(2);
-  if (fixed.indexOf('.') >= 0) {
-    let end: number = fixed.length;
-    while (end > 0 && fixed.charAt(end - 1) === '0') {
-      end--;
-    }
-    if (end > 0 && fixed.charAt(end - 1) === '.') {
-      end--;
-    }
-    return fixed.substring(0, end);
-  }
-  return fixed;
-}
-
-/** Joins region codes as US→JP→SG. */
-function joinRegions(codes: Array<string>): string {
-  let result: string = '';
-  for (let i = 0; i < codes.length; i++) {
-    if (i > 0) {
-      result = result + '→';
-    }
-    result = result + codes[i];
-  }
-  return result;
 }
 
 /** Default filter config keeps the @Prop initializer type-clean. */
@@ -617,7 +561,7 @@ export function defaultFilterConfig(): NodeFilterConfig {
     preferredRegions: ['US', 'JP', 'SG'],
     dedupeMode: 'name',
     maxMultiplier: 0,
-    ispFilter: 'any',
+    ispFilter: '',
     nativeOnly: false,
     requireStrictUnknownNotClean: true,
     weights: weights,
