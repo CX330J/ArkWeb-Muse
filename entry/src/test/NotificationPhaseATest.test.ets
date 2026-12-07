@@ -29,6 +29,19 @@ import {
   buildDefaultEnhancementScripts,
   WEB_NOTIFICATION_BRIDGE_JS
 } from '../main/ets/web/WebEnhancementScripts';
+import {
+  applyDelaysToNodes,
+  BATCH_PING_CONCURRENCY,
+  DelayBatchCollector,
+  NotificationProfileResolution,
+  resolveNotificationTargetProfile,
+  runBoundedBatch
+} from '../main/ets/app/CoordinatorHelpers';
+import {
+  ProxyNode,
+  RegionTier
+} from '../main/ets/contracts/ProxyContracts';
+import { MuseAccountProfile, MobileUsFingerprint } from '../main/ets/contracts/ProfileContracts';
 
 /** Structured payload emitted by the upgraded JS shim. */
 const STRUCTURED_JSON: string = '{"eventId":"evt-1","source":"websocket","profileId":"m1",'
@@ -78,6 +91,113 @@ function countOccurrences(haystack: string, needle: string): number {
     from = at + needle.length;
   }
   return count;
+}
+
+// ---------- CoordinatorHelpers fixtures ----------
+
+function makeProxyNode(name: string, delayMs: number, alive: boolean): ProxyNode {
+  const node: ProxyNode = {
+    name: name,
+    type: 'vless',
+    server: name + '.node.test',
+    port: 443,
+    lines: ['- name: ' + name, '  type: vless'],
+    airport: 'Fixture',
+    regionCode: 'US',
+    regionLabel: 'US',
+    regionTier: RegionTier.UNITED_STATES,
+    isNativeTag: false,
+    delayMs: delayMs,
+    alive: alive
+  };
+  return node;
+}
+
+function buildProfileFingerprintFixture(): MobileUsFingerprint {
+  const fp: MobileUsFingerprint = {
+    presetId: 'pixel_us_01',
+    deviceLabel: 'Pixel 8 (US)',
+    deviceModel: 'Pixel 8',
+    androidVersion: '14',
+    buildId: 'UD1A.230803.024',
+    chromeMajor: 131,
+    chromeFullVersion: '131.0.6778.81',
+    isMobile: true,
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8)',
+    brands: [{ brand: 'Google Chrome', majorVersion: '131', fullVersion: '131.0.6778.81' }],
+    platform: 'Android',
+    platformVersion: '14.0.0',
+    screenWidth: 412,
+    screenHeight: 915,
+    devicePixelRatio: 2.625,
+    hardwareConcurrency: 8,
+    deviceMemory: 8,
+    maxTouchPoints: 5,
+    webglVendor: 'Qualcomm',
+    webglRenderer: 'Adreno (TM) 740',
+    timezone: 'America/New_York',
+    timezoneOffsetMinutes: 300,
+    locale: 'en-US',
+    languages: ['en-US', 'en'],
+    acceptLanguage: 'en-US,en;q=0.9',
+    seed: 123456789,
+    fingerprintHash: 'deadbeef',
+    canvasNoiseEnabled: true,
+    webglNoiseEnabled: true,
+    audioNoiseEnabled: true,
+    clientRectsNoiseEnabled: true,
+    webrtcProtectionEnabled: true,
+    hideWebViewArtifacts: true
+  };
+  return fp;
+}
+
+function makeAccountProfile(id: string): MuseAccountProfile {
+  const profile: MuseAccountProfile = {
+    id: id,
+    name: 'Account ' + id,
+    badgeText: 'M',
+    accentColor: '#0A59F7',
+    createdAt: 0,
+    lastUsedAt: 0,
+    cookieCount: 0,
+    lastUrl: '',
+    fingerprint: buildProfileFingerprintFixture(),
+    isIncognito: false
+  };
+  return profile;
+}
+
+/** In-flight counter for the bounded-concurrency assertion. */
+class BatchCounter {
+  inFlight: number = 0;
+  maxInFlight: number = 0;
+  handled: number = 0;
+}
+
+/**
+ * Worker that yields for 2 ms so overlap between workers is observable.
+ * `failAt` is the index of the one item whose worker rejects.
+ */
+function delayedBatchWorker(counter: BatchCounter, failAt: number): (item: string) => Promise<void> {
+  return (item: string): Promise<void> => {
+    counter.inFlight++;
+    if (counter.inFlight > counter.maxInFlight) {
+      counter.maxInFlight = counter.inFlight;
+    }
+    const index: number = parseInt(item.substring('item-'.length), 10);
+    return new Promise<void>((resolve: () => void, reject: (err: Error) => void): void => {
+      setTimeout((): void => {
+        counter.inFlight--;
+        counter.handled++;
+        if (index === failAt) {
+          reject(new Error('worker failure at ' + item));
+          return;
+        }
+        resolve();
+      }, 2);
+    });
+  };
 }
 
 export default function notificationPhaseATest() {
@@ -391,6 +511,164 @@ export default function notificationPhaseATest() {
       expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('headObserver.disconnect()')).assertLargerOrEqual(0);
       // Head churn only rebinds when a TITLE node actually appears/disappears.
       expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('nodeName==="TITLE"')).assertLargerOrEqual(0);
+    });
+
+    // ---------- CoordinatorHelpers: runBoundedBatch ----------
+
+    it('boundedBatchRespectsConcurrencyAndHandlesAll', 0, async () => {
+      const items: Array<string> = [];
+      for (let i = 0; i < 20; i++) {
+        items.push('item-' + i.toString());
+      }
+      const counter: BatchCounter = new BatchCounter();
+      await runBoundedBatch<string>(items, BATCH_PING_CONCURRENCY,
+        delayedBatchWorker(counter, -1));
+      // Never more than 6 in flight, and the pool actually saturates it.
+      expect(BATCH_PING_CONCURRENCY).assertEqual(6);
+      expect(counter.maxInFlight <= BATCH_PING_CONCURRENCY).assertTrue();
+      expect(counter.maxInFlight).assertEqual(BATCH_PING_CONCURRENCY);
+      expect(counter.handled).assertEqual(items.length);
+    });
+
+    it('boundedBatchIsolatesWorkerErrors', 0, async () => {
+      const items: Array<string> = [];
+      for (let i = 0; i < 12; i++) {
+        items.push('item-' + i.toString());
+      }
+      const counter: BatchCounter = new BatchCounter();
+      const handledNames: Array<string> = [];
+      // item-5 rejects; every sibling must still run.
+      await runBoundedBatch<string>(items, BATCH_PING_CONCURRENCY,
+        async (item: string): Promise<void> => {
+          if (item === 'item-5') {
+            throw new Error('boom');
+          }
+          handledNames.push(item);
+          await delayedBatchWorker(counter, -1)(item);
+        });
+      expect(handledNames.length).assertEqual(11);
+      expect(handledNames.indexOf('item-5')).assertEqual(-1);
+      expect(handledNames.indexOf('item-11')).assertLargerOrEqual(0);
+    });
+
+    it('boundedBatchHandlesEmptyAndTinyInput', 0, async () => {
+      let calls: number = 0;
+      await runBoundedBatch<string>([], 6, async (item: string): Promise<void> => {
+        calls++;
+      });
+      expect(calls).assertEqual(0);
+      await runBoundedBatch<string>(['only'], 6, async (item: string): Promise<void> => {
+        calls++;
+      });
+      expect(calls).assertEqual(1);
+    });
+
+    // ---------- CoordinatorHelpers: DelayBatchCollector ----------
+
+    it('batchCollectorFlushesEverySixCompletions', 0, () => {
+      const collector: DelayBatchCollector = new DelayBatchCollector(6);
+      for (let i = 0; i < 5; i++) {
+        expect(collector.record('n' + i.toString(), 100 + i)).assertFalse();
+      }
+      expect(collector.hasPending()).assertTrue();
+      // 6th completion triggers a flush.
+      expect(collector.record('n5', 105)).assertTrue();
+      const flushed: Map<string, number> = collector.take();
+      expect(flushed.size).assertEqual(6);
+      const n0: number | undefined = flushed.get('n0');
+      const n5: number | undefined = flushed.get('n5');
+      expect(n0 !== undefined && n0 === 100).assertTrue();
+      expect(n5 !== undefined && n5 === 105).assertTrue();
+      // take() drains: no double-flush of the same batch.
+      expect(collector.hasPending()).assertFalse();
+      expect(collector.take().size).assertEqual(0);
+      expect(collector.completedCount()).assertEqual(6);
+    });
+
+    // ---------- CoordinatorHelpers: applyDelaysToNodes ----------
+
+    it('applyDelaysUpdatesOnlyTargetsInOnePass', 0, () => {
+      const originals: Array<ProxyNode> = [
+        makeProxyNode('a', 0, true),
+        makeProxyNode('b', 120, true),
+        makeProxyNode('c', 0, true)
+      ];
+      const delays: Map<string, number> = new Map<string, number>();
+      delays.set('a', 88);
+      delays.set('c', -1);
+      const next: Array<ProxyNode> = applyDelaysToNodes(originals, delays);
+
+      expect(next.length).assertEqual(3);
+      expect(next[0].delayMs).assertEqual(88);
+      expect(next[0].alive).assertTrue();
+      // Negative delay = probe failure.
+      expect(next[2].delayMs).assertEqual(-1);
+      expect(next[2].alive).assertFalse();
+      // Untouched node keeps its identity and value.
+      expect(next[1] === originals[1]).assertTrue();
+      expect(next[1].delayMs).assertEqual(120);
+      // Inputs are never mutated.
+      expect(originals[0].delayMs).assertEqual(0);
+      expect(originals[2].alive).assertTrue();
+      // Changed nodes are fresh copies, not aliases of the originals.
+      expect(next[0] === originals[0]).assertFalse();
+    });
+
+    it('applyDelaysWithNoMatchesReturnsSameValues', 0, () => {
+      const originals: Array<ProxyNode> = [makeProxyNode('a', 10, true)];
+      const next: Array<ProxyNode> = applyDelaysToNodes(originals, new Map<string, number>());
+      expect(next.length).assertEqual(1);
+      expect(next[0] === originals[0]).assertTrue();
+    });
+
+    // ---------- CoordinatorHelpers: resolveNotificationTargetProfile ----------
+
+    it('notificationRouteKeepsActiveOnEmptyRequest', 0, () => {
+      const profiles: Array<MuseAccountProfile> = [
+        makeAccountProfile('m1'), makeAccountProfile('m2')
+      ];
+      const keep: NotificationProfileResolution =
+        resolveNotificationTargetProfile(profiles, 'm1', '');
+      expect(keep.targetProfileId).assertEqual('m1');
+      expect(keep.shouldSwitch).assertFalse();
+      expect(keep.missingTarget).assertFalse();
+      // Requesting the already-active profile is a no-op, never a remount.
+      const same: NotificationProfileResolution =
+        resolveNotificationTargetProfile(profiles, 'm1', 'm1');
+      expect(same.shouldSwitch).assertFalse();
+      expect(same.missingTarget).assertFalse();
+    });
+
+    it('notificationRouteSwitchesToKnownProfile', 0, () => {
+      const profiles: Array<MuseAccountProfile> = [
+        makeAccountProfile('m1'), makeAccountProfile('m2')
+      ];
+      const target: NotificationProfileResolution =
+        resolveNotificationTargetProfile(profiles, 'm1', 'm2');
+      expect(target.targetProfileId).assertEqual('m2');
+      expect(target.shouldSwitch).assertTrue();
+      expect(target.missingTarget).assertFalse();
+    });
+
+    it('notificationRouteFlagsDeletedProfileAndStaysActive', 0, () => {
+      const profiles: Array<MuseAccountProfile> = [
+        makeAccountProfile('m1'), makeAccountProfile('m2')
+      ];
+      const deleted: NotificationProfileResolution =
+        resolveNotificationTargetProfile(profiles, 'm1', 'gone');
+      expect(deleted.targetProfileId).assertEqual('m1');
+      expect(deleted.shouldSwitch).assertFalse();
+      expect(deleted.missingTarget).assertTrue();
+    });
+
+    it('notificationRouteNeverInventsDeletedBeforeProfilesLoad', 0, () => {
+      // Empty list = profiles not loaded yet: an unknown id must NOT be
+      // reported as deleted (no misleading toast during cold start).
+      const pending: NotificationProfileResolution =
+        resolveNotificationTargetProfile([], 'm1', 'm2');
+      expect(pending.targetProfileId).assertEqual('m1');
+      expect(pending.shouldSwitch).assertFalse();
+      expect(pending.missingTarget).assertFalse();
     });
   });
 }
