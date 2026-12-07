@@ -180,6 +180,51 @@ class ProbeCounter {
   maxInFlight: number = 0;
 }
 
+/** Count `- name: <group>` occurrences inside the `proxy-groups:` section. */
+function countGroupDefinitions(yaml: string, groupName: string): number {
+  const lines: Array<string> = yaml.split('\n');
+  let inGroups: boolean = false;
+  let count: number = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line: string = lines[i];
+    const trimmed: string = line.trim();
+    if (trimmed === 'proxy-groups:') {
+      inGroups = true;
+      continue;
+    }
+    if (inGroups && line.length > 0 && line.charAt(0) !== ' ') {
+      inGroups = false;
+    }
+    if (!inGroups) {
+      continue;
+    }
+    // Accept both quoted (`- name: "X"`) and bare (`- name: X`) forms.
+    if (trimmed === '- name: ' + groupName || trimmed === '- name: "' + groupName + '"') {
+      count++;
+    }
+  }
+  return count;
+}
+
+/** The `proxies: [...]` line of the group block that starts at `nameLine`. */
+function groupProxiesLineOf(yaml: string, nameLine: string): string {
+  const lines: Array<string> = yaml.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const trimmedLine: string = lines[i].trim();
+    if (trimmedLine === nameLine || trimmedLine === nameLine.replace(/"/g, '')) {
+      for (let j = i + 1; j < lines.length; j++) {
+        if (lines[j].trim().startsWith('proxies:')) {
+          return lines[j].trim();
+        }
+        if (lines[j].trim().startsWith('- name:')) {
+          break;
+        }
+      }
+    }
+  }
+  return '';
+}
+
 /** Probe fn resolving after a tiny delay so worker overlap is observable. */
 function delayedProbe(delays: Map<string, number>,
   counter: ProbeCounter): (name: string) => Promise<number> {
@@ -435,6 +480,69 @@ export default function multiSubSmartChainTest() {
       }
       expect(oddIndent).assertEqual(0);
       expect(tabLines).assertEqual(0);
+    });
+
+    it('emitsTheChainedExitGroupExactlyOnce', 0, () => {
+      const candidates: Array<ProxyNode> = [
+        makeNode('US 01', 'us1.alpha.test', 443, '机场A'),
+        makeNode('JP 01', 'jp1.beta.test', 443, '机场B')
+      ];
+      const out = buildChainedPool(candidates, chainConfigOf(20, 4), 'secret',
+        new Map<string, number>(), new Set<string>(), '');
+      const injection: ChainConfigInjection = {
+        enabled: true,
+        extraProxiesYaml: out.extraProxiesYaml,
+        extraGroupsYaml: out.extraGroupsYaml,
+        primaryExitGroupName: out.primaryExitGroupName,
+        airportBypassDomains: out.airportBypassDomains,
+        rejectOverseasQuic: true
+      };
+      const yaml: string = ConfigBuilder.buildMihomoConfig(
+        makeBuildInput(makeData(candidates, []), ProxyMode.CHAINED, injection));
+
+      // The composer's `Muse · 链式出口` is the ONLY definition of that name.
+      expect(countGroupDefinitions(yaml, 'Muse · 链式出口')).assertEqual(1);
+      // The synthetic standard exit group is absent in chained mode.
+      expect(countGroupDefinitions(yaml, 'Muse · 出口')).assertEqual(0);
+      // Other composer groups stay single-instance.
+      expect(countGroupDefinitions(yaml, '自动容灾优选')).assertEqual(1);
+      expect(countGroupDefinitions(yaml, '邻近优选池')).assertEqual(1);
+      expect(countGroupDefinitions(yaml, '远端备用池')).assertEqual(1);
+      // The auto-select group is still emitted exactly once.
+      expect(countGroupDefinitions(yaml, 'Muse · 自动选择')).assertEqual(1);
+      // Composer pool wiring survives: the exit group routes through the
+      // fallback pool, and the fast auto-select path is spliced in.
+      const exitProxies: string = groupProxiesLineOf(yaml, '- name: Muse · 链式出口');
+      expect(exitProxies.indexOf('自动容灾优选') > 0).assertTrue();
+      expect(exitProxies.indexOf('Muse · 自动选择') > 0).assertTrue();
+      // Rules still MATCH into the deduplicated exit group.
+      expect(yaml.indexOf('MATCH,Muse · 链式出口"')).assertLarger(0);
+    });
+
+    it('appliesPersistedSelectionToTheComposerExitGroup', 0, () => {
+      const candidates: Array<ProxyNode> = [
+        makeNode('US 01', 'us1.alpha.test', 443, '机场A'),
+        makeNode('JP 01', 'jp1.beta.test', 443, '机场B')
+      ];
+      const out = buildChainedPool(candidates, chainConfigOf(20, 4), 'secret',
+        new Map<string, number>(), new Set<string>(), '');
+      const injection: ChainConfigInjection = {
+        enabled: true,
+        extraProxiesYaml: out.extraProxiesYaml,
+        extraGroupsYaml: out.extraGroupsYaml,
+        primaryExitGroupName: out.primaryExitGroupName,
+        airportBypassDomains: out.airportBypassDomains,
+        rejectOverseasQuic: true
+      };
+      const input: BuildConfigInput =
+        makeBuildInput(makeData(candidates, []), ProxyMode.CHAINED, injection);
+      // Persisted user choice inside the deduplicated exit group.
+      input.groupSelections.set('Muse · 链式出口', '邻近优选池');
+      const yaml: string = ConfigBuilder.buildMihomoConfig(input);
+      expect(countGroupDefinitions(yaml, 'Muse · 链式出口')).assertEqual(1);
+      const exitProxies: string = groupProxiesLineOf(yaml, '- name: Muse · 链式出口');
+      // Selection hoisted to the head of the composer group's member list.
+      expect(exitProxies.indexOf('proxies: [邻近优选池')).assertEqual(0);
     });
   });
 

@@ -90,11 +90,16 @@ import {
   STICKY_ACTION_KEEP,
   STICKY_ACTION_OFFLINE,
   STICKY_ACTION_RECOVERED,
+  STICKY_ATTRIBUTION_EXIT_OR_TRANSIT_FAIL,
+  STICKY_ATTRIBUTION_FRONT_FAIL,
+  STICKY_ATTRIBUTION_OFFLINE,
+  STICKY_ATTRIBUTION_OK,
   STICKY_PROBE_OFFLINE,
   StickyHealthController,
   StickyProbeFn,
   StickySwitchFn,
-  StickyTickDecision
+  StickyTickDecision,
+  WarmReserveResult
 } from '../chain/StickyHealthController';
 
 interface DelayResponse {
@@ -536,6 +541,18 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   async enable(): Promise<boolean> {
+    return this.enableInternal(true);
+  }
+
+  /**
+   * Enable with explicit manual/automation provenance.
+   *
+   * `isManual === false` is used by `evaluateAndApply()` so automation NEVER
+   * records a manual override: doing so used to mark the automation's own
+   * enable/disable/mode change as a user decision on that network, which then
+   * suppressed every subsequent rule evaluation until the network changed.
+   */
+  private async enableInternal(isManual: boolean): Promise<boolean> {
     if (this.busy) {
       this.logWarn('enable rejected: busy');
       return false;
@@ -556,7 +573,9 @@ export class ProxyManagerImpl implements IProxyManager {
       await this.settings.loadAll();
       await this.settings.saveEnabled(true);
       // Manual action on this network: protect it from automation.
-      this.recordManualOverride();
+      if (isManual) {
+        this.recordManualOverride();
+      }
       const result: EnableResult = await this.startCore(generation);
       if (result.ok) {
         this.publish(ProxyRuntimeState.RUNNING, true);
@@ -574,6 +593,11 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   async disable(): Promise<void> {
+    await this.disableInternal(true);
+  }
+
+  /** Disable with explicit manual/automation provenance (see enableInternal). */
+  private async disableInternal(isManual: boolean): Promise<void> {
     if (this.busy) {
       this.logWarn('disable rejected: busy');
       return;
@@ -588,7 +612,9 @@ export class ProxyManagerImpl implements IProxyManager {
       if (this.settings !== null) {
         await this.settings.saveEnabled(false);
       }
-      this.recordManualOverride();
+      if (isManual) {
+        this.recordManualOverride();
+      }
       await this.removeWebProxy();
       const stopped = MihomoCore.stop();
       if (!stopped.ok) {
@@ -718,6 +744,15 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   async setMode(mode: ProxyMode): Promise<void> {
+    await this.setModeInternal(mode, true);
+  }
+
+  /**
+   * Mode switch with explicit manual/automation provenance. Only a user mode
+   * change records `manualOverrideNetworkKey`; automation re-applying its own
+   * policy must never lock the network against future evaluations.
+   */
+  private async setModeInternal(mode: ProxyMode, isManual: boolean): Promise<void> {
     if (this.mode === mode) {
       return;
     }
@@ -726,7 +761,9 @@ export class ProxyManagerImpl implements IProxyManager {
       await this.settings.saveMode(mode);
     }
     // Manual mode switch on this network: protect from automation.
-    this.recordManualOverride();
+    if (isManual) {
+      this.recordManualOverride();
+    }
     if (this.state === ProxyRuntimeState.RUNNING) {
       await this.restartIfRunning();
     }
@@ -763,6 +800,27 @@ export class ProxyManagerImpl implements IProxyManager {
     return snap.automation;
   }
 
+  /**
+   * Subscription pool changed (provider added / deleted / refreshed).
+   *
+   * The live mihomo config embeds the pooled proxy list at start time, so a
+   * pool edit is invisible to the kernel until it reloads. When the proxy is
+   * RUNNING and idle, restart cleanly so the new airports join the pool (and
+   * the sticky topology) immediately; otherwise the change is simply picked
+   * up by the next enable()/restart.
+   */
+  async notifyPoolChanged(): Promise<void> {
+    if (this.state !== ProxyRuntimeState.RUNNING) {
+      return;
+    }
+    if (this.busy || this.autoSelecting) {
+      this.logInfo('pool changed while busy; live restart deferred to next lifecycle op');
+      return;
+    }
+    this.logInfo('subscription pool changed; restarting live kernel to refresh the proxy pool');
+    await this.restartIfRunning();
+  }
+
   async saveAutomationConfig(cfg: NetworkAutomationConfig): Promise<void> {
     if (this.settings === null) {
       return;
@@ -770,10 +828,21 @@ export class ProxyManagerImpl implements IProxyManager {
     await this.settings.saveAutomation(cfg);
   }
 
-  /** Force a policy evaluation against the CURRENT environment. */
+  /**
+   * Force a policy evaluation against the CURRENT environment ("立即执行一次").
+   *
+   * An explicit user tap must ALWAYS evaluate and apply. Any manual override
+   * recorded on the current network is therefore cleared first: the user is
+   * asking automation to run right now, so the previous "leave me alone"
+   * decision no longer applies to this evaluation.
+   */
   async applyAutomationNow(): Promise<AutomationDecision> {
     const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
     NetworkWatcher.refreshNow();
+    if (this.manualOverrideNetworkKey.length > 0 &&
+      this.manualOverrideNetworkKey === env.networkKey) {
+      this.manualOverrideNetworkKey = '';
+    }
     return this.evaluateAndApply(env);
   }
 
@@ -883,6 +952,15 @@ export class ProxyManagerImpl implements IProxyManager {
   // core lifecycle internals
   // --------------------------------------------------------------------------
 
+  /**
+   * A chain injection is usable only when it is enabled AND carries at least
+   * one pre-rendered proxy block. Anything else (null, disabled, empty pool)
+   * cannot produce a 2-hop route and must degrade to standard mode.
+   */
+  private static isUsableChain(chain: ChainConfigInjection | null): boolean {
+    return chain !== null && chain.enabled && chain.extraProxiesYaml.length > 0;
+  }
+
   private async startCore(generation: number): Promise<EnableResult> {
     if (this.settings === null || this.subs === null) {
       return { ok: false, error: 'runtime not wired' };
@@ -915,6 +993,16 @@ export class ProxyManagerImpl implements IProxyManager {
         this.logWarn('chain builder failed: ' + JSON.stringify(err));
         chain = null;
       }
+    }
+    // Graceful CHAINED -> STANDARD degradation: with no usable injection
+    // (landing exit unconfigured, secret missing, empty chain pool) the
+    // kernel can only run the standard `Muse · 出口` route. Report the mode
+    // we ACTUALLY run instead of claiming CHAINED while running standard.
+    if (this.mode === ProxyMode.CHAINED && !ProxyManagerImpl.isUsableChain(chain)) {
+      this.logWarn('chained mode requested but no usable chain injection; ' +
+        'degrading to standard routing for this session');
+      this.mode = ProxyMode.STANDARD;
+      chain = null;
     }
     // Persisted selections -> Map for the builder.
     const selections: Map<string, string> = new Map();
@@ -1013,6 +1101,10 @@ export class ProxyManagerImpl implements IProxyManager {
       return { ok: false, error: 'start canceled' };
     }
     this.snapshot.state = ProxyRuntimeState.RUNNING;
+    // Re-assert the mode we actually built (chained may have degraded to
+    // standard above; `publish` also stamps it, this keeps it correct even
+    // before the first listener notification).
+    this.snapshot.mode = this.mode;
     this.snapshot.lastError = '';
     return { ok: true };
   }
@@ -1283,6 +1375,9 @@ export class ProxyManagerImpl implements IProxyManager {
       // No live leaf resolved: never keep a stale active from a previous run.
       this.stickyHealth.observeActive('', PoolTier.FAR);
     }
+    // A successful start implies the device is online; clear any stale
+    // offline latch left by a previous run's network watcher event.
+    this.stickyHealth.onNetworkChanged(true);
     this.startStickyHeartbeat();
   }
 
@@ -1372,6 +1467,12 @@ export class ProxyManagerImpl implements IProxyManager {
    * One heartbeat: dual-URL active probe + 3-consecutive-round anti-flap
    * failover. Every 4th healthy tick also runs the conservative
    * promotion/proactive evaluation (cooldowns gate the actual switch).
+   *
+   * Healthy ticks (when the proactive pass did NOT run) also advance the warm
+   * standby reserve: ONE extra dual-URL probe of the stalest diverse reserve
+   * so a failover always has a proven candidate ready. The extra probe is
+   * skipped on proactive ticks to keep the heartbeat's total probe budget
+   * bounded.
    */
   private async stickyTick(): Promise<void> {
     if (this.state !== ProxyRuntimeState.RUNNING || this.busy || this.autoSelecting) {
@@ -1388,11 +1489,13 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     this.applyStickyDecision(decision);
     let proactiveSwitched: boolean = false;
+    let proactiveRan: boolean = false;
     const healthy: boolean = decision.action === STICKY_ACTION_KEEP ||
       decision.action === STICKY_ACTION_RECOVERED;
     if (healthy && !decision.switched) {
       this.stickyTickCount++;
       if (this.stickyTickCount % STICKY_PROACTIVE_EVERY_TICKS === 0) {
+        proactiveRan = true;
         const proactive: StickyTickDecision =
           await this.stickyHealth.evaluateProactiveOrPromote(probeFn, switchFn);
         if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING) {
@@ -1400,6 +1503,16 @@ export class ProxyManagerImpl implements IProxyManager {
         }
         this.applyStickyDecision(proactive);
         proactiveSwitched = proactive.switched;
+      }
+    }
+    // Warm standby reserve probing on healthy ticks (one probe per tick).
+    if (healthy && !decision.switched && !proactiveRan && !proactiveSwitched) {
+      const warm: WarmReserveResult = await this.stickyHealth.tickWarmReserve(probeFn);
+      if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING) {
+        return;
+      }
+      if (!warm.skipped) {
+        this.logInfo('sticky warm reserve: ' + warm.detail);
       }
     }
     this.persistStickyState(decision.switched || proactiveSwitched);
@@ -1440,6 +1553,11 @@ export class ProxyManagerImpl implements IProxyManager {
   private applyStickyDecision(decision: StickyTickDecision): void {
     if (decision.switched && decision.switchedTo.length > 0) {
       this.updateActiveSnapshot(decision.switchedTo, decision.delayMs);
+      // A switch was just verified: report a healthy chain/front pair.
+      if (this.mode === ProxyMode.CHAINED) {
+        this.snapshot.attribution.status = HopAttributionStatus.OK;
+        this.snapshot.attribution.checkedAt = Date.now();
+      }
       this.publish(ProxyRuntimeState.RUNNING, true);
       this.logInfo('sticky ' + decision.action + ': ' + decision.detail);
       return;
@@ -1456,9 +1574,46 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       this.publish(ProxyRuntimeState.RUNNING, true);
     }
+    // Accurate hop attribution for the UI: an exit/transit fault keeps the
+    // chain red but the front hop green (and its delay is surfaced). Only
+    // active-probe outcomes carry a meaningful attribution; advisory
+    // decisions (no-candidate / deferred / skipped) leave it untouched.
+    if (this.mode === ProxyMode.CHAINED && ProxyManagerImpl.hasAttribution(decision.action)) {
+      this.applyAttribution(decision);
+    }
     if (decision.action === STICKY_ACTION_ACTIVE_FAILING ||
       decision.action === STICKY_ACTION_OFFLINE) {
       this.logWarn('sticky ' + decision.action + ': ' + decision.detail);
+    }
+  }
+
+  /** Actions produced by an active-node probe (carry a real attribution). */
+  private static hasAttribution(action: string): boolean {
+    return action === STICKY_ACTION_KEEP || action === STICKY_ACTION_RECOVERED ||
+      action === STICKY_ACTION_ACTIVE_FAILING || action === STICKY_ACTION_OFFLINE;
+  }
+
+  /** Map the tick's attribution token onto the live HopAttributionResult. */
+  private applyAttribution(decision: StickyTickDecision): void {
+    let status: HopAttributionStatus = HopAttributionStatus.UNKNOWN;
+    if (decision.attributionStatus === STICKY_ATTRIBUTION_OK) {
+      status = HopAttributionStatus.OK;
+    } else if (decision.attributionStatus === STICKY_ATTRIBUTION_FRONT_FAIL) {
+      status = HopAttributionStatus.FRONT_FAIL;
+    } else if (decision.attributionStatus === STICKY_ATTRIBUTION_EXIT_OR_TRANSIT_FAIL) {
+      status = HopAttributionStatus.EXIT_OR_TRANSIT_FAIL;
+    } else if (decision.attributionStatus === STICKY_ATTRIBUTION_OFFLINE) {
+      status = HopAttributionStatus.OFFLINE;
+    } else {
+      return;
+    }
+    this.snapshot.attribution.status = status;
+    this.snapshot.attribution.checkedAt = Date.now();
+    if (decision.frontDelayMs > 0) {
+      this.snapshot.attribution.frontDelayMs = decision.frontDelayMs;
+      const chainDelay: number = this.snapshot.attribution.chainDelayMs;
+      this.snapshot.attribution.overheadMs = chainDelay > decision.frontDelayMs
+        ? chainDelay - decision.frontDelayMs : 0;
     }
   }
 
@@ -1509,6 +1664,11 @@ export class ProxyManagerImpl implements IProxyManager {
       this.manualOverrideNetworkKey !== env.networkKey) {
       this.manualOverrideNetworkKey = '';
     }
+    // Transport handoff (Wi-Fi <-> 5G, offline): reset the consecutive
+    // failure streak and tell the sticky controller whether to probe at all.
+    // Without this, the first probes after a handoff routinely fail while
+    // routes settle and would accumulate towards a false quarantine.
+    this.stickyHealth.onNetworkChanged(env.online);
     await this.evaluateAndApply(env);
   }
 
@@ -1523,22 +1683,24 @@ export class ProxyManagerImpl implements IProxyManager {
     if (decision.suppressedByManualOverride) {
       return decision;
     }
+    // AUTOMATION provenance: never record a manual override here. The internal
+    // variants keep this action from poisoning `manualOverrideNetworkKey`.
     if (decision.action === NetworkAutoAction.DISABLE_PROXY) {
       if (this.state === ProxyRuntimeState.RUNNING) {
-        await this.disable();
+        await this.disableInternal(false);
       }
     } else if (decision.action === NetworkAutoAction.ENABLE_STANDARD) {
       if (this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.STANDARD) {
-        await this.setMode(ProxyMode.STANDARD);
+        await this.setModeInternal(ProxyMode.STANDARD, false);
         if (this.state !== ProxyRuntimeState.RUNNING) {
-          await this.enable();
+          await this.enableInternal(false);
         }
       }
     } else if (decision.action === NetworkAutoAction.ENABLE_CHAINED) {
       if (this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.CHAINED) {
-        await this.setMode(ProxyMode.CHAINED);
+        await this.setModeInternal(ProxyMode.CHAINED, false);
         if (this.state !== ProxyRuntimeState.RUNNING) {
-          await this.enable();
+          await this.enableInternal(false);
         }
       }
     }
