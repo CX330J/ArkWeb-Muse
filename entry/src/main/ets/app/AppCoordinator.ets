@@ -66,10 +66,14 @@ import {
 import { DownloadTaskUiState, WebLoadState } from '../contracts/WebContracts';
 import { ProfileRepository } from '../profiles/ProfileRepository';
 import { SessionIsolator } from '../profiles/SessionIsolator';
-import { ProxyManagerImpl } from '../proxy/core/ProxyManager';
+import { formatBatchRefreshSummary, ProxyManagerImpl } from '../proxy/core/ProxyManager';
 import { ProxySettingsStore } from '../proxy/core/ProxySettings';
 import { createDefaultAutomationConfig } from '../proxy/core/NetworkAutoRuleEngine';
-import { Subscriptions, SubscriptionOpResult } from '../proxy/subscription/Subscriptions';
+import {
+  BatchRefreshSummary,
+  Subscriptions,
+  SubscriptionOpResult
+} from '../proxy/subscription/Subscriptions';
 import { SubscriptionUpdater, UpdateOutcome } from '../proxy/subscription/SubscriptionUpdater';
 import { ChainConfigInjection } from '../proxy/config/ConfigBuilder';
 import { buildChainedPool } from '../proxy/chain/ChainBuilder';
@@ -1168,12 +1172,31 @@ export class AppCoordinator {
     this.publish();
   }
 
+  /**
+   * Refresh subscriptions from the UI. With multiple saved airports every
+   * URL-backed provider is refreshed as one fault-isolated batch (one final
+   * pool rebuild, one toast); with at most one subscription the original
+   * single-subscription path is unchanged.
+   */
   async refreshActiveSubscription(): Promise<void> {
     const subs: Subscriptions | null = this.subs;
     if (subs === null) {
       return;
     }
     this.proxyManager.ensureCoreLoaded();
+    const records: Array<SubscriptionRecord> = subs.list();
+    if (records.length > 1) {
+      const summary: BatchRefreshSummary = await subs.refreshAllSubscriptions(3);
+      this.refreshProxyData();
+      if (summary.succeeded > 0) {
+        // Every airport feeds the merged pool, so any successful update
+        // requires a live kernel reload.
+        this.notifyPoolChangedSafe();
+      }
+      this.toast(formatBatchRefreshSummary(summary.succeeded, summary.total));
+      this.publish();
+      return;
+    }
     const active: SubscriptionRecord | null = subs.getActive();
     if (active !== null) {
       await this.refreshSubscription(active.id);
@@ -2093,9 +2116,9 @@ export class AppCoordinator {
 
   /**
    * Throttled (30 min) foreground subscription auto-update. The updater skips
-   * while the kernel is busy and only reloads the kernel when the ACTIVE
-   * provider was refreshed, so a healthy foreground return costs zero network
-   * and zero kernel restarts.
+   * while the kernel is busy and, because every airport feeds the merged pool,
+   * reloads the kernel after any successful provider refresh; a quiet
+   * foreground return costs zero network and zero kernel restarts.
    */
   private maybeAutoUpdateSubscriptions(): void {
     const subs: Subscriptions | null = this.subs;

@@ -57,7 +57,6 @@ export class SubscriptionUpdater {
     if (now - SubscriptionUpdater.lastCheckAt < CHECK_THROTTLE_MS) {
       return Promise.resolve(null);
     }
-    SubscriptionUpdater.lastCheckAt = now;
     const task: Promise<UpdateOutcome | null> = SubscriptionUpdater.run(subs, isBusy, onActiveUpdated)
       .catch((err: Object) => {
         // Redacted: exception text may embed the failing subscription URL.
@@ -86,12 +85,16 @@ export class SubscriptionUpdater {
       }
     }
     if (due.length === 0) {
+      SubscriptionUpdater.lastCheckAt = now;
       return null;
     }
-    // Kernel busy (switching / probing): do not interleave.
+    // Kernel busy (switching / probing): do not interleave. The throttle is
+    // deliberately NOT advanced: a foreground return that lands during a mode
+    // switch must not postpone the next attempt by a full 30 minutes.
     if (isBusy()) {
       return null;
     }
+    SubscriptionUpdater.lastCheckAt = now;
     const activeId: string = subs.getActiveId();
     let updatedAny: boolean = false;
     let errorText: string = '';
