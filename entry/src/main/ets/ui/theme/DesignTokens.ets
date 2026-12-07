@@ -1,0 +1,135 @@
+/**
+ * DesignTokens.ets — shared pragmatic design tokens (Phase 2C Gemini UI).
+ *
+ * Clean HarmonyOS system-inspired light/dark palette plus spacing, radius and
+ * typography scales. No flashy effects: high contrast, crisp readability,
+ * generous touch targets. Pure helpers only (no UI state) so unit tests and
+ * sibling workers can import them without pulling in components.
+ */
+import { ProxyMode, ProxyRuntimeState } from '../../contracts/ProxyContracts';
+
+/** Complete light/dark palette for all Muse shell surfaces. */
+export interface Palette {
+  bgPage: string;
+  bgCard: string;
+  bgElevated: string;
+  border: string;
+  textPrimary: string;
+  textSecondary: string;
+  textMuted: string;
+  accent: string;
+  success: string;
+  warning: string;
+  danger: string;
+  pillBg: string;
+}
+
+const LIGHT_PALETTE: Palette = {
+  bgPage: '#F4F5F7',
+  bgCard: '#FFFFFF',
+  bgElevated: '#EEF0F4',
+  border: '#E2E6EC',
+  textPrimary: '#111827',
+  textSecondary: '#4B5563',
+  textMuted: '#8B95A5',
+  accent: '#0A59F7',
+  success: '#16A34A',
+  warning: '#D97706',
+  danger: '#DC2626',
+  pillBg: '#FAFFFFFF'
+};
+
+const DARK_PALETTE: Palette = {
+  bgPage: '#111317',
+  bgCard: '#1B1E24',
+  bgElevated: '#252932',
+  border: '#2E3440',
+  textPrimary: '#F3F4F6',
+  textSecondary: '#B0B8C5',
+  textMuted: '#7C8594',
+  accent: '#3B82F6',
+  success: '#22C55E',
+  warning: '#F59E0B',
+  danger: '#EF4444',
+  pillBg: '#F01F232B'
+};
+
+/** Returns the complete palette for the requested color mode. */
+export function getPalette(isDark: boolean): Palette {
+  if (isDark) {
+    return DARK_PALETTE;
+  }
+  return LIGHT_PALETTE;
+}
+
+/** Spacing scale (vp). */
+export const SPACE_XS: number = 4;
+export const SPACE_SM: number = 8;
+export const SPACE_MD: number = 12;
+export const SPACE_LG: number = 16;
+export const SPACE_XL: number = 20;
+
+/** Corner radius scale (vp). */
+export const RADIUS_SM: number = 8;
+export const RADIUS_MD: number = 12;
+export const RADIUS_LG: number = 16;
+export const RADIUS_PILL: number = 999;
+
+/** Typography scale (vp). */
+export const FONT_CAPTION: number = 11;
+export const FONT_BODY_SM: number = 13;
+export const FONT_BODY: number = 15;
+export const FONT_SUBHEAD: number = 17;
+export const FONT_TITLE: number = 20;
+
+/** Font weight helpers. */
+export const WEIGHT_REGULAR: number = 400;
+export const WEIGHT_MEDIUM: number = 500;
+export const WEIGHT_SEMI: number = 600;
+export const WEIGHT_BOLD: number = 700;
+
+/** Minimum comfortable touch target (vp). */
+export const TOUCH_TARGET: number = 44;
+
+/** Semantic color for a proxy runtime state, adapted to color mode. */
+export function proxyStateColor(state: ProxyRuntimeState, isDark: boolean): string {
+  const palette: Palette = getPalette(isDark);
+  if (state === ProxyRuntimeState.RUNNING) {
+    return palette.success;
+  }
+  if (state === ProxyRuntimeState.STARTING || state === ProxyRuntimeState.STOPPING) {
+    return palette.warning;
+  }
+  if (state === ProxyRuntimeState.ERROR) {
+    return palette.danger;
+  }
+  return palette.textMuted;
+}
+
+/** Compact Chinese label for a proxy runtime state. */
+export function proxyStateLabel(state: ProxyRuntimeState): string {
+  if (state === ProxyRuntimeState.RUNNING) {
+    return '运行中';
+  }
+  if (state === ProxyRuntimeState.STARTING) {
+    return '启动中';
+  }
+  if (state === ProxyRuntimeState.STOPPING) {
+    return '停止中';
+  }
+  if (state === ProxyRuntimeState.ERROR) {
+    return '异常';
+  }
+  return '未开启';
+}
+
+/** Compact Chinese label for a proxy routing mode. */
+export function proxyModeLabel(mode: ProxyMode): string {
+  if (mode === ProxyMode.CHAINED) {
+    return '链式代理';
+  }
+  if (mode === ProxyMode.STANDARD) {
+    return '普通代理';
+  }
+  return '直连';
+}

@@ -1,0 +1,300 @@
+/**
+ * UiAccountsHelpers.test.ets — Hypium unit tests for the Phase 2C pure UI
+ * helpers: pill drag clamping, mobile-US fingerprint draft validation, and
+ * the light/dark palette completeness.
+ */
+import { describe, it, expect } from '@ohos/hypium';
+import { clampFabTop } from '../main/ets/ui/shell/EdgeControlPill';
+import {
+  buildMobileUserAgent,
+  clampNumberInRange,
+  uaWarningText,
+  validateMobileFingerprintDraft
+} from '../main/ets/ui/accounts/FingerprintDetailSheet';
+import { getPalette, Palette, proxyStateColor, proxyStateLabel } from '../main/ets/ui/theme/DesignTokens';
+import { MobileUsFingerprint, SecChBrandVersion } from '../main/ets/contracts/ProfileContracts';
+import { ProxyMode, ProxyRuntimeState } from '../main/ets/contracts/ProxyContracts';
+
+/** Builds a valid mobile-US baseline fingerprint for mutation in tests. */
+function makeValidFingerprint(): MobileUsFingerprint {
+  const brands: Array<SecChBrandVersion> = [];
+  const chromeBrand: SecChBrandVersion = {
+    brand: 'Google Chrome',
+    majorVersion: '131',
+    fullVersion: '131.0.6778.81'
+  };
+  brands.push(chromeBrand);
+  const fp: MobileUsFingerprint = {
+    presetId: 'pixel_us_01',
+    deviceLabel: 'Pixel 8 (US)',
+    deviceModel: 'Pixel 8',
+    androidVersion: '14',
+    buildId: 'UD1A.230803.024',
+    chromeMajor: 131,
+    chromeFullVersion: '131.0.6778.81',
+    isMobile: true,
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+      'Chrome/131.0.0.0 Mobile Safari/537.36',
+    brands: brands,
+    platform: 'Android',
+    platformVersion: '14.0.0',
+    screenWidth: 412,
+    screenHeight: 915,
+    devicePixelRatio: 2.625,
+    hardwareConcurrency: 8,
+    deviceMemory: 8,
+    maxTouchPoints: 5,
+    webglVendor: 'Qualcomm',
+    webglRenderer: 'Adreno (TM) 740',
+    timezone: 'America/New_York',
+    timezoneOffsetMinutes: -300,
+    locale: 'en-US',
+    languages: ['en-US', 'en'],
+    acceptLanguage: 'en-US,en;q=0.9',
+    seed: 123456789,
+    fingerprintHash: 'deadbeef',
+    canvasNoiseEnabled: true,
+    webglNoiseEnabled: true,
+    audioNoiseEnabled: true,
+    clientRectsNoiseEnabled: true,
+    webrtcProtectionEnabled: true,
+    hideWebViewArtifacts: true
+  };
+  return fp;
+}
+
+export default function uiAccountsHelpersTest() {
+  describe('uiAccountsHelpers', () => {
+    // ---------- clampFabTop ----------
+
+    it('clampFabTop_middleStays', 0, () => {
+      // 800vp screen, 0 insets, 54vp pill -> legal range [56, 690].
+      const result: number = clampFabTop(300, 0, 0, 800, 54);
+      expect(result).assertEqual(300);
+    });
+
+    it('clampFabTop_bottomNeverEscapes', 0, () => {
+      // Candidate far below the screen must clamp to screenHeight - insets - pill - 56.
+      const result: number = clampFabTop(5000, 0, 0, 800, 54);
+      expect(result).assertEqual(800 - 0 - 54 - 56);
+    });
+
+    it('clampFabTop_bottomRespectsBottomInset', 0, () => {
+      const result: number = clampFabTop(5000, 0, 40, 800, 54);
+      expect(result).assertEqual(800 - 40 - 54 - 56);
+    });
+
+    it('clampFabTop_topRespectsTopInsetAndClearance', 0, () => {
+      const result: number = clampFabTop(-500, 50, 0, 800, 54);
+      expect(result).assertEqual(50 + 56);
+    });
+
+    it('clampFabTop_tinyScreenUsesMaxFloor', 0, () => {
+      // Degenerate case: max bound below min bound -> must equal min bound.
+      const result: number = clampFabTop(0, 100, 100, 200, 54);
+      expect(result).assertEqual(156);
+    });
+
+    it('clampFabTop_persistsExactlyAtBounds', 0, () => {
+      expect(clampFabTop(56, 0, 0, 800, 54)).assertEqual(56);
+      expect(clampFabTop(690, 0, 0, 800, 54)).assertEqual(690);
+      expect(clampFabTop(691, 0, 0, 800, 54)).assertEqual(690);
+      expect(clampFabTop(55, 0, 0, 800, 54)).assertEqual(56);
+    });
+
+    it('clampFabTop_nanFallsToMin', 0, () => {
+      const result: number = clampFabTop(NaN, 0, 0, 800, 54);
+      expect(result).assertEqual(56);
+    });
+
+    // ---------- validateMobileFingerprintDraft ----------
+
+    it('validate_validDraftPasses', 0, () => {
+      const validation = validateMobileFingerprintDraft(makeValidFingerprint());
+      expect(validation.isValid).assertTrue();
+      expect(validation.errors.length).assertEqual(0);
+    });
+
+    it('validate_enforcesIsMobileTrue', 0, () => {
+      const draft: MobileUsFingerprint = makeValidFingerprint();
+      draft.isMobile = false;
+      const validation = validateMobileFingerprintDraft(draft);
+      expect(validation.isValid).assertFalse();
+      expect(validation.errors.length).assertLarger(0);
+      // Normalized copy always forces mobile mode back on.
+      expect(validation.normalized.isMobile).assertTrue();
+    });
+
+    it('validate_enforcesUsLocale', 0, () => {
+      const draft: MobileUsFingerprint = makeValidFingerprint();
+      draft.locale = 'zh-CN';
+      const validation = validateMobileFingerprintDraft(draft);
+      expect(validation.isValid).assertFalse();
+      expect(validation.normalized.locale).assertEqual('en-US');
+    });
+
+    it('validate_forcesUsFieldsInNormalizedCopy', 0, () => {
+      // The US-timezone guard is exercised through the normalized copy:
+      // no matter the draft, normalized always carries a legal US timezone
+      // and the locked en-US locale + Accept-Language.
+      const draft: MobileUsFingerprint = makeValidFingerprint();
+      draft.timezone = 'America/Chicago';
+      const validation = validateMobileFingerprintDraft(draft);
+      expect(validation.isValid).assertTrue();
+      expect(validation.normalized.timezone).assertEqual('America/Chicago');
+      expect(validation.normalized.locale).assertEqual('en-US');
+      expect(validation.normalized.acceptLanguage).assertEqual('en-US,en;q=0.9');
+    });
+
+    it('validate_warnsOnMissingMobileInCustomUa', 0, () => {
+      const draft: MobileUsFingerprint = makeValidFingerprint();
+      draft.userAgent = 'Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0.0.0 Safari/537.36';
+      const validation = validateMobileFingerprintDraft(draft);
+      // Missing Mobile is a warning, not a blocking error.
+      expect(validation.isValid).assertTrue();
+      let foundMobileWarning: boolean = false;
+      for (const warning of validation.warnings) {
+        if (warning.indexOf('Mobile') >= 0) {
+          foundMobileWarning = true;
+          break;
+        }
+      }
+      expect(foundMobileWarning).assertTrue();
+      expect(uaWarningText(draft.userAgent).indexOf('Mobile') >= 0).assertTrue();
+    });
+
+    it('validate_warnsOnArkWebLeakInCustomUa', 0, () => {
+      const draft: MobileUsFingerprint = makeValidFingerprint();
+      draft.userAgent = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) ArkWeb/5.0.0 Mobile Safari/537.36';
+      const validation = validateMobileFingerprintDraft(draft);
+      expect(validation.isValid).assertTrue();
+      let foundLeakWarning: boolean = false;
+      for (const warning of validation.warnings) {
+        if (warning.indexOf('ArkWeb') >= 0) {
+          foundLeakWarning = true;
+          break;
+        }
+      }
+      expect(foundLeakWarning).assertTrue();
+      expect(uaWarningText(draft.userAgent).indexOf('ArkWeb') >= 0).assertTrue();
+    });
+
+    it('validate_flagsOutOfRangeHardwareNumbers', 0, () => {
+      const draft: MobileUsFingerprint = makeValidFingerprint();
+      draft.hardwareConcurrency = 64;
+      draft.deviceMemory = 1;
+      draft.maxTouchPoints = 2;
+      const validation = validateMobileFingerprintDraft(draft);
+      expect(validation.isValid).assertFalse();
+      expect(validation.errors.length).assertEqual(3);
+      // Normalized copy clamps back into legal ranges.
+      expect(validation.normalized.hardwareConcurrency).assertEqual(16);
+      expect(validation.normalized.deviceMemory).assertEqual(2);
+      expect(validation.normalized.maxTouchPoints).assertEqual(5);
+    });
+
+    it('validate_flagsOutOfRangeScreenNumbers', 0, () => {
+      const draft: MobileUsFingerprint = makeValidFingerprint();
+      draft.screenWidth = 1920;
+      draft.screenHeight = 100;
+      draft.devicePixelRatio = 8.0;
+      const validation = validateMobileFingerprintDraft(draft);
+      expect(validation.isValid).assertFalse();
+      expect(validation.errors.length).assertEqual(3);
+      expect(validation.normalized.screenWidth).assertEqual(540);
+      expect(validation.normalized.screenHeight).assertEqual(600);
+      expect(validation.normalized.devicePixelRatio).assertEqual(4.5);
+    });
+
+    it('validate_preservesEditableStringsVerbatim', 0, () => {
+      const draft: MobileUsFingerprint = makeValidFingerprint();
+      draft.webglVendor = 'ARM';
+      draft.webglRenderer = 'Mali-G715';
+      draft.buildId = 'AP4A.250105.002';
+      const validation = validateMobileFingerprintDraft(draft);
+      expect(validation.normalized.webglVendor).assertEqual('ARM');
+      expect(validation.normalized.webglRenderer).assertEqual('Mali-G715');
+      expect(validation.normalized.buildId).assertEqual('AP4A.250105.002');
+      expect(validation.normalized.acceptLanguage).assertEqual('en-US,en;q=0.9');
+    });
+
+    it('clampNumberInRange_basic', 0, () => {
+      expect(clampNumberInRange(5, 1, 10)).assertEqual(5);
+      expect(clampNumberInRange(0, 1, 10)).assertEqual(1);
+      expect(clampNumberInRange(99, 1, 10)).assertEqual(10);
+    });
+
+    it('buildMobileUserAgent_containsMobileMarker', 0, () => {
+      const ua: string = buildMobileUserAgent('15', 'Pixel 9 Pro', '131.0.6778.81');
+      expect(ua.indexOf('Android 15; Pixel 9 Pro') >= 0).assertTrue();
+      expect(ua.indexOf('Mobile Safari') >= 0).assertTrue();
+    });
+
+    // ---------- Palette ----------
+
+    it('palette_lightComplete', 0, () => {
+      const palette: Palette = getPalette(false);
+      const fields: Array<string> = [
+        palette.bgPage, palette.bgCard, palette.bgElevated, palette.border,
+        palette.textPrimary, palette.textSecondary, palette.textMuted,
+        palette.accent, palette.success, palette.warning, palette.danger, palette.pillBg
+      ];
+      for (const color of fields) {
+        expect(color.length).assertLarger(0);
+        expect(color.charAt(0)).assertEqual('#');
+      }
+    });
+
+    it('palette_darkComplete', 0, () => {
+      const palette: Palette = getPalette(true);
+      const fields: Array<string> = [
+        palette.bgPage, palette.bgCard, palette.bgElevated, palette.border,
+        palette.textPrimary, palette.textSecondary, palette.textMuted,
+        palette.accent, palette.success, palette.warning, palette.danger, palette.pillBg
+      ];
+      for (const color of fields) {
+        expect(color.length).assertLarger(0);
+        expect(color.charAt(0)).assertEqual('#');
+      }
+    });
+
+    it('palette_lightDarkDiffer', 0, () => {
+      const light: Palette = getPalette(false);
+      const dark: Palette = getPalette(true);
+      expect(light.bgPage !== dark.bgPage).assertTrue();
+      expect(light.textPrimary !== dark.textPrimary).assertTrue();
+    });
+
+    // ---------- proxyState helpers ----------
+
+    it('proxyStateLabels_coverAllStates', 0, () => {
+      expect(proxyStateLabel(ProxyRuntimeState.RUNNING)).assertEqual('运行中');
+      expect(proxyStateLabel(ProxyRuntimeState.STARTING)).assertEqual('启动中');
+      expect(proxyStateLabel(ProxyRuntimeState.STOPPING)).assertEqual('停止中');
+      expect(proxyStateLabel(ProxyRuntimeState.ERROR)).assertEqual('异常');
+      expect(proxyStateLabel(ProxyRuntimeState.IDLE)).assertEqual('未开启');
+    });
+
+    it('proxyStateColors_nonEmptyHex', 0, () => {
+      const states: Array<ProxyRuntimeState> = [
+        ProxyRuntimeState.IDLE,
+        ProxyRuntimeState.STARTING,
+        ProxyRuntimeState.RUNNING,
+        ProxyRuntimeState.STOPPING,
+        ProxyRuntimeState.ERROR
+      ];
+      for (const state of states) {
+        const lightColor: string = proxyStateColor(state, false);
+        const darkColor: string = proxyStateColor(state, true);
+        expect(lightColor.charAt(0)).assertEqual('#');
+        expect(darkColor.charAt(0)).assertEqual('#');
+      }
+    });
+
+    it('proxyModeEnumSanity', 0, () => {
+      expect(ProxyMode.DIRECT).assertEqual('direct');
+      expect(ProxyMode.STANDARD).assertEqual('standard');
+      expect(ProxyMode.CHAINED).assertEqual('chained');
+    });
+  });
+}

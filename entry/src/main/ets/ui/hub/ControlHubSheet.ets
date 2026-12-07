@@ -1,0 +1,449 @@
+/**
+ * ControlHubSheet.ets — responsive Control Hub container (Phase 2C).
+ *
+ * Renders inside a bindSheet on phone (screenWidthVp < 700) or a 380vp
+ * right-side panel on tablet/2in1. Owns only the shell: header, live proxy
+ * strip and the 3-tab segmented switcher. Tab bodies are injected through
+ * @BuilderParam slots so this file has ZERO compile coupling to the proxy/
+ * advanced tab implementations (Worker 8) — it never imports them.
+ */
+import { MobileUsFingerprint, MuseAccountProfile, SecChBrandVersion } from '../../contracts/ProfileContracts';
+import {
+  HopAttributionResult,
+  HopAttributionStatus,
+  ProxyMode,
+  ProxyRuntimeState,
+  ProxySnapshot,
+  ProxyTraffic
+} from '../../contracts/ProxyContracts';
+import { WebLoadState, WebNavCommand } from '../../contracts/WebContracts';
+import {
+  Palette,
+  SPACE_XS,
+  SPACE_SM,
+  SPACE_MD,
+  SPACE_LG,
+  RADIUS_SM,
+  RADIUS_MD,
+  RADIUS_LG,
+  RADIUS_PILL,
+  FONT_CAPTION,
+  FONT_BODY_SM,
+  FONT_BODY,
+  WEIGHT_MEDIUM,
+  WEIGHT_SEMI,
+  WEIGHT_BOLD,
+  getPalette,
+  proxyStateColor,
+  proxyStateLabel,
+  proxyModeLabel
+} from '../theme/DesignTokens';
+
+/** Tabs of the Control Hub segmented switcher. */
+export enum HubTab {
+  ACCOUNTS = 0,
+  PROXY = 1,
+  ADVANCED = 2
+}
+
+/** Width threshold (vp) below which the hub renders as a bottom sheet. */
+const PHONE_BREAKPOINT_VP: number = 700;
+
+/** Small square icon button used in the hub header (40vp touch target). */
+@Component
+struct HubIconButton {
+  @Prop label: string = '';
+  @Prop iconText: string = '';
+  @Prop isDark: boolean = false;
+  onTapped: () => void = (): void => {
+  };
+
+  private palette(): Palette {
+    return getPalette(this.isDark);
+  }
+
+  build() {
+    Text(this.iconText)
+      .fontSize(16)
+      .fontWeight(WEIGHT_SEMI)
+      .fontColor(this.palette().textSecondary)
+      .textAlign(TextAlign.Center)
+      .width(40)
+      .height(40)
+      .borderRadius(RADIUS_SM)
+      .backgroundColor(this.palette().bgElevated)
+      .onClick(() => {
+        this.onTapped();
+      })
+      .accessibilityText(this.label)
+  }
+}
+
+@Component
+export struct ControlHubSheet {
+  /** Active account shown in the header. */
+  @Prop activeProfile: MuseAccountProfile = buildPlaceholderProfile();
+  /** Live proxy snapshot for the strip. */
+  @Prop proxySnapshot: ProxySnapshot = buildIdleProxySnapshot();
+  /** Web view load state for nav-button enablement. */
+  @Prop webLoadState: WebLoadState = buildEmptyWebLoadState();
+  /** Current color mode. */
+  @Prop isDark: boolean = false;
+  /** Two-way bound active tab (shared with the host page). */
+  @Link currentTab: HubTab;
+
+  /** Width of the surface hosting this hub (used for responsiveness). */
+  @Prop surfaceWidthVp: number = 400;
+
+  // Quick browser actions.
+  onNavCommand: (cmd: WebNavCommand) => void = (cmd: WebNavCommand): void => {
+  };
+  onToggleProxy: (enable: boolean) => void = (enable: boolean): void => {
+  };
+  onOpenIncognito: () => void = (): void => {
+  };
+  onClose: () => void = (): void => {
+  };
+
+  // Tab body slots (zero coupling to worker-owned tab implementations).
+  @BuilderParam accountsTabBuilder: CustomBuilder = this.emptySlot;
+  @BuilderParam proxyTabBuilder: CustomBuilder = this.emptySlot;
+  @BuilderParam advancedTabBuilder: CustomBuilder = this.emptySlot;
+
+  private palette(): Palette {
+    return getPalette(this.isDark);
+  }
+
+  private isPhoneLayout(): boolean {
+    return this.surfaceWidthVp < PHONE_BREAKPOINT_VP;
+  }
+
+  private proxySummaryText(): string {
+    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+      return proxyStateLabel(this.proxySnapshot.state);
+    }
+    if (this.proxySnapshot.mode === ProxyMode.DIRECT) {
+      return '未启用代理';
+    }
+    const node: string = this.proxySnapshot.activeNode;
+    const delayText: string = Math.round(this.proxySnapshot.activeDelayMs).toString() + 'ms';
+    return node + ' · ' + delayText;
+  }
+
+  @Builder
+  private emptySlot() {
+    Column() {
+      Text('内容加载中...')
+        .fontSize(FONT_BODY_SM)
+        .fontColor(this.palette().textMuted)
+    }
+    .width('100%')
+    .padding(SPACE_LG)
+  }
+
+  @Builder
+  private navButton(labelText: string, iconText: string, enabled: boolean, cmd: WebNavCommand) {
+    Text(iconText)
+      .fontSize(16)
+      .fontColor(enabled ? this.palette().textSecondary : this.palette().textMuted)
+      .textAlign(TextAlign.Center)
+      .width(40)
+      .height(40)
+      .borderRadius(RADIUS_SM)
+      .backgroundColor(this.palette().bgElevated)
+      .opacity(enabled ? 1 : 0.45)
+      .onClick(() => {
+        if (enabled) {
+          this.onNavCommand(cmd);
+        }
+      })
+      .accessibilityText(labelText)
+  }
+
+  @Builder
+  private segmentCell(labelText: string, tab: HubTab) {
+    Row() {
+      Text(labelText)
+        .fontSize(FONT_BODY_SM)
+        .fontWeight(tab === this.currentTab ? WEIGHT_SEMI : WEIGHT_MEDIUM)
+        .fontColor(tab === this.currentTab ? this.palette().textPrimary : this.palette().textSecondary)
+        .maxLines(1)
+        .textAlign(TextAlign.Center)
+    }
+    .layoutWeight(1)
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .borderRadius(RADIUS_MD)
+    .backgroundColor(tab === this.currentTab ? this.palette().bgCard : Color.Transparent)
+    .onClick(() => {
+      this.currentTab = tab;
+    })
+    .accessibilityText('切换到' + labelText)
+  }
+
+  @Builder
+  private segmentedBar() {
+    Row() {
+      this.segmentCell('多开账号', HubTab.ACCOUNTS)
+      this.segmentCell('代理网络', HubTab.PROXY)
+      this.segmentCell('高级代理', HubTab.ADVANCED)
+    }
+    .width('100%')
+    .height(40)
+    .padding(3)
+    .borderRadius(RADIUS_LG)
+    .backgroundColor(this.palette().bgElevated)
+    .accessibilityText('控制中枢分区切换')
+  }
+
+  @Builder
+  private activeTabBody() {
+    if (this.currentTab === HubTab.ACCOUNTS) {
+      this.accountsTabBuilder()
+    } else if (this.currentTab === HubTab.PROXY) {
+      this.proxyTabBuilder()
+    } else {
+      this.advancedTabBuilder()
+    }
+  }
+
+  build() {
+    Column() {
+      // ===== 1. Compact header =====
+      Row() {
+        // Active account avatar + name + fingerprint subline.
+        Row() {
+          Text(this.activeProfile.badgeText)
+            .fontSize(FONT_BODY_SM)
+            .fontWeight(WEIGHT_BOLD)
+            .fontColor('#FFFFFF')
+            .textAlign(TextAlign.Center)
+            .width(36)
+            .height(36)
+            .borderRadius(18)
+            .backgroundColor(this.activeProfile.accentColor)
+            .accessibilityText('当前账号 ' + this.activeProfile.name)
+
+          Column() {
+            Text(this.activeProfile.name)
+              .fontSize(FONT_BODY)
+              .fontWeight(WEIGHT_SEMI)
+              .fontColor(this.palette().textPrimary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text('🇺🇸 ' + this.activeProfile.fingerprint.deviceModel + ' · ' +
+              this.activeProfile.fingerprint.timezone)
+              .fontSize(FONT_CAPTION)
+              .fontColor(this.palette().textSecondary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .margin({ top: 1 })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .margin({ left: SPACE_SM })
+          .layoutWeight(1)
+        }
+        .alignItems(VerticalAlign.Center)
+        .layoutWeight(1)
+
+        // Compact browser action buttons.
+        Row() {
+          this.navButton('后退', '←', this.webLoadState.canGoBack, WebNavCommand.BACK)
+          this.navButton('前进', '→', this.webLoadState.canGoForward, WebNavCommand.FORWARD)
+          this.navButton('刷新', '⟳', !this.webLoadState.isLoading, WebNavCommand.RELOAD)
+          HubIconButton({
+            label: '无痕模式',
+            iconText: '🕶',
+            isDark: this.isDark,
+            onTapped: (): void => {
+              this.onOpenIncognito();
+            }
+          })
+          HubIconButton({
+            label: '关闭控制中枢',
+            iconText: '✕',
+            isDark: this.isDark,
+            onTapped: (): void => {
+              this.onClose();
+            }
+          })
+        }
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_MD, bottom: SPACE_MD })
+      .alignItems(VerticalAlign.Center)
+
+      // ===== 2. Live proxy strip =====
+      Row() {
+        Circle()
+          .width(8)
+          .height(8)
+          .fill(proxyStateColor(this.proxySnapshot.state, this.isDark))
+          .accessibilityText('代理状态 ' + proxyStateLabel(this.proxySnapshot.state))
+
+        Text(proxyModeLabel(this.proxySnapshot.mode))
+          .fontSize(FONT_CAPTION)
+          .fontWeight(WEIGHT_SEMI)
+          .fontColor(this.palette().textPrimary)
+          .padding({ left: SPACE_SM, right: SPACE_SM, top: 2, bottom: 2 })
+          .borderRadius(RADIUS_PILL)
+          .backgroundColor(this.palette().bgCard)
+          .margin({ left: SPACE_SM })
+
+        Text(this.proxySummaryText())
+          .fontSize(FONT_CAPTION)
+          .fontColor(this.palette().textSecondary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+          .margin({ left: SPACE_SM })
+
+        Toggle({ type: ToggleType.Switch, isOn: this.proxySnapshot.state === ProxyRuntimeState.RUNNING })
+          .selectedColor(this.palette().accent)
+          .onChange((isOn: boolean) => {
+            this.onToggleProxy(isOn);
+          })
+          .accessibilityText('代理开关')
+      }
+      .width('100%')
+      .height(44)
+      .padding({ left: SPACE_LG, right: SPACE_LG })
+      .backgroundColor(this.palette().bgElevated)
+      .alignItems(VerticalAlign.Center)
+
+      // ===== 3. Segmented tab switcher =====
+      Column() {
+        this.segmentedBar()
+      }
+      .width('100%')
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_MD, bottom: SPACE_XS })
+
+      // ===== 4. Scrollable tab body =====
+      Scroll() {
+        Column() {
+          this.activeTabBody()
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+      }
+      .scrollable(ScrollDirection.Vertical)
+      .scrollBar(BarState.Off)
+      .width('100%')
+      .layoutWeight(1)
+      .align(Alignment.TopStart)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(this.palette().bgPage)
+    .borderRadius(this.isPhoneLayout() ? RADIUS_LG : 0)
+  }
+}
+
+/** Placeholder fingerprint used only before the host supplies a profile. */
+function buildPlaceholderFingerprint(): MobileUsFingerprint {
+  const brand: SecChBrandVersion = {
+    brand: 'Google Chrome',
+    majorVersion: '131',
+    fullVersion: '131.0.6778.81'
+  };
+  const brands: Array<SecChBrandVersion> = [brand];
+  const fp: MobileUsFingerprint = {
+    presetId: 'placeholder',
+    deviceLabel: 'Muse Device (US)',
+    deviceModel: 'Pixel 8',
+    androidVersion: '14',
+    buildId: 'UD1A.230803.024',
+    chromeMajor: 131,
+    chromeFullVersion: '131.0.6778.81',
+    isMobile: true,
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+      'Chrome/131.0.0.0 Mobile Safari/537.36',
+    brands: brands,
+    platform: 'Android',
+    platformVersion: '14.0.0',
+    screenWidth: 1080,
+    screenHeight: 2400,
+    devicePixelRatio: 2.625,
+    hardwareConcurrency: 8,
+    deviceMemory: 8,
+    maxTouchPoints: 5,
+    webglVendor: 'Qualcomm',
+    webglRenderer: 'Adreno (TM) 740',
+    timezone: 'America/New_York',
+    timezoneOffsetMinutes: -300,
+    locale: 'en-US',
+    languages: ['en-US', 'en'],
+    acceptLanguage: 'en-US,en;q=0.9',
+    seed: 123456789,
+    fingerprintHash: '00000000',
+    canvasNoiseEnabled: true,
+    webglNoiseEnabled: true,
+    audioNoiseEnabled: true,
+    clientRectsNoiseEnabled: true,
+    webrtcProtectionEnabled: true,
+    hideWebViewArtifacts: true
+  };
+  return fp;
+}
+
+function buildPlaceholderProfile(): MuseAccountProfile {
+  const profile: MuseAccountProfile = {
+    id: 'placeholder',
+    name: 'Muse 账号',
+    badgeText: 'M1',
+    accentColor: '#0A59F7',
+    createdAt: 0,
+    lastUsedAt: 0,
+    cookieCount: 0,
+    lastUrl: '',
+    fingerprint: buildPlaceholderFingerprint(),
+    isIncognito: false
+  };
+  return profile;
+}
+
+function buildIdleProxySnapshot(): ProxySnapshot {
+  const traffic: ProxyTraffic = {
+    uploadBytes: 0,
+    downloadBytes: 0,
+    activeConnections: 0
+  };
+  const attribution: HopAttributionResult = {
+    status: HopAttributionStatus.UNKNOWN,
+    chainDelayMs: 0,
+    frontDelayMs: 0,
+    overheadMs: 0,
+    activeChainName: '',
+    activeFrontName: '',
+    checkedAt: 0
+  };
+  const snapshot: ProxySnapshot = {
+    state: ProxyRuntimeState.IDLE,
+    mode: ProxyMode.DIRECT,
+    activeSubscriptionId: '',
+    activeGroup: '',
+    activeNode: '',
+    activeDelayMs: 0,
+    mixedPort: 0,
+    controllerPort: 0,
+    traffic: traffic,
+    attribution: attribution,
+    lastError: ''
+  };
+  return snapshot;
+}
+
+function buildEmptyWebLoadState(): WebLoadState {
+  const state: WebLoadState = {
+    currentUrl: '',
+    title: '',
+    progress: 0,
+    isLoading: false,
+    canGoBack: false,
+    canGoForward: false,
+    hasError: false,
+    errorDescription: ''
+  };
+  return state;
+}
