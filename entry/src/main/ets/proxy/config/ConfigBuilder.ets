@@ -1,0 +1,404 @@
+/**
+ * ConfigBuilder.ets — parameterized mihomo YAML generator.
+ *
+ * NO hardcoded ports (mixedPort / controllerPort come from BuildConfigInput),
+ * NO ChatGPT-specific rules — the Muse routing set is generic and driven by
+ * input parameters only.
+ *
+ * YAML indentation contract (the classic failure mode — read before editing):
+ * node/group blocks were normalized by SubscriptionLoader to base indent 0
+ * with INTERNAL relative indentation preserved. This builder re-indents every
+ * line of a block with ONE prefix ("    " for list items under `proxies:`),
+ * so "- name" sits at 4 and continuation keys land aligned under it:
+ *
+ *   blocks: ["- name: A", "  type: vless", "  reality-opts:", "    pk: x"]
+ *   + "    " ->  "    - name: A", "      type: vless", ...
+ *
+ * Group blocks are emitted VERBATIM (only the name field rewritten when the
+ * user persisted a selection) — never rebuilt field-by-field.
+ *
+ * Rules pipeline (in emission order):
+ *   1. airportBypassDomains DIRECT (prevents chain bootstrap loops)
+ *   2. RFC1918/LAN IP-CIDR DIRECT
+ *   3. subscription rules with GEOIP/GEOSITE dropped when no geo DB exists
+ *      (mihomo crashes at startup otherwise), non-DIRECT targets re-pointed
+ *      to the primary exit group
+ *   4. QUIC reject (AND,((NETWORK,UDP),(DST-PORT,443)),REJECT) for muse.ai
+ *      and, when rejectOverseasQuic, a catch-all UDP/443 reject — AFTER the
+ *      domestic/LAN bypasses so local UDP stays clean
+ *   5. MATCH,<primaryExitGroupName> (guaranteed)
+ */
+
+import {
+  ParsedSubscriptionData
+} from '../subscription/SubscriptionLoader';
+import { ProxyGroup, ProxyNode, ProxyMode } from '../../contracts/ProxyContracts';
+import { GroupSelectionEntry } from '../core/ProxySettings';
+
+/** Chain-mode injection payload produced by Phase 1D ChainBuilder/FallbackComposer. */
+export interface ChainConfigInjection {
+  enabled: boolean;
+  /** Pre-rendered YAML proxy blocks: transit + landing pairs. */
+  extraProxiesYaml: Array<string>;
+  /** Pre-rendered YAML group blocks from the FallbackComposer. */
+  extraGroupsYaml: Array<string>;
+  /** Primary exit group name, e.g. 'Muse · 出口' or 'Muse · 链式出口'. */
+  primaryExitGroupName: string;
+  /** Transit server domains routed DIRECT to avoid chain bootstrap loops. */
+  airportBypassDomains: Array<string>;
+  /** Reject overseas QUIC (UDP/443). */
+  rejectOverseasQuic: boolean;
+}
+
+/** Everything the builder needs. All ports/paths/selections parameterized. */
+export interface BuildConfigInput {
+  mixedPort: number;
+  controllerPort: number;
+  controllerSecret: string;
+  filesDir: string;
+  parsed: ParsedSubscriptionData;
+  /** Persisted group selections: group name -> chosen member. */
+  groupSelections: Map<string, string>;
+  mode: ProxyMode;
+  chainInjection?: ChainConfigInjection;
+  /** Order US nodes first inside generated auto-select groups. */
+  preferUsOrder?: boolean;
+}
+
+/** Primary exit group name in standard mode. */
+export const STANDARD_EXIT_GROUP: string = 'Muse · 出口';
+/** Primary exit group name in chained mode. */
+export const CHAINED_EXIT_GROUP: string = 'Muse · 链式出口';
+/** Auto-select group name emitted before region groups. */
+const AUTO_GROUP: string = 'Muse · 自动选择';
+
+const QUIC_REJECT_RULE: string = 'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT';
+
+/** Quote a YAML scalar with double quotes (escape backslash + quote). */
+function q(s: string): string {
+  return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+}
+
+/** Emit one normalized block with a uniform prefix (relative indents kept). */
+function emitBlock(block: Array<string>, prefix: string, out: Array<string>): void {
+  for (let i = 0; i < block.length; i++) {
+    out.push(prefix + block[i]);
+  }
+}
+
+/** True when the node name marks it as a US exit (name-based heuristic). */
+function isUsNodeName(name: string): boolean {
+  const lower: string = name.toLowerCase();
+  return lower.indexOf('us') >= 0 || lower.indexOf('美国') >= 0 ||
+    lower.indexOf('united states') >= 0 || lower.indexOf('🇺🇸') >= 0;
+}
+
+/** Replace a group block's name field value, preserving indentation. */
+function setGroupName(block: Array<string>, newName: string): void {
+  for (let i = 0; i < block.length; i++) {
+    const ln: string = block[i];
+    const trimmed: string = ln.trim();
+    const isNameLine: boolean = trimmed.startsWith('name:');
+    const isItemName: boolean = trimmed.startsWith('- name:');
+    if (isNameLine || isItemName) {
+      const ind: number = ln.length - ln.replace(/^\s+/, '').length;
+      const dash: string = isItemName ? '- ' : '';
+      block[i] = ' '.repeat(ind) + dash + 'name: ' + q(newName);
+      return;
+    }
+  }
+}
+
+/**
+ * Replace a group block's `proxies:` list contents (other fields untouched);
+ * when the block has no proxies list, append one at keyIndent.
+ */
+function setGroupProxies(block: Array<string>, keyIndent: number,
+  names: Array<string>): Array<string> {
+  const out: Array<string> = [];
+  let i: number = 0;
+  let replaced: boolean = false;
+  while (i < block.length) {
+    const ln: string = block[i];
+    const t: string = ln.trim();
+    const ind: number = ln.length - ln.replace(/^\s+/, '').length;
+    if (t.startsWith('proxies:')) {
+      out.push(' '.repeat(ind) + 'proxies:');
+      let j: number = i + 1;
+      while (j < block.length) {
+        const l2: string = block[j];
+        const t2: string = l2.trim();
+        const ind2: number = l2.length - l2.replace(/^\s+/, '').length;
+        if (t2.length === 0) {
+          j++;
+          continue;
+        }
+        if (t2.startsWith('- ') && ind2 > ind) {
+          j++;
+          continue;
+        }
+        break;
+      }
+      const itemIndent: string = ' '.repeat(ind + 2);
+      for (let k = 0; k < names.length; k++) {
+        out.push(itemIndent + '- ' + q(names[k]));
+      }
+      replaced = true;
+      i = j;
+      continue;
+    }
+    out.push(ln);
+    i++;
+  }
+  if (!replaced) {
+    out.push(' '.repeat(keyIndent) + 'proxies:');
+    const itemIndent: string = ' '.repeat(keyIndent + 2);
+    for (let k = 0; k < names.length; k++) {
+      out.push(itemIndent + '- ' + q(names[k]));
+    }
+  }
+  return out;
+}
+
+/** Copy a string array defensively. */
+function copyArray(src: Array<string>): Array<string> {
+  const out: Array<string> = [];
+  for (let i = 0; i < src.length; i++) {
+    out.push(src[i]);
+  }
+  return out;
+}
+
+export class ConfigBuilder {
+  /**
+   * Build the complete mihomo config YAML.
+   * Pure function over the input; writes nothing to disk (the caller
+   * persists the returned string).
+   */
+  static buildMihomoConfig(input: BuildConfigInput): string {
+    const L: Array<string> = [];
+    const nodes: Array<ProxyNode> = input.parsed.proxies;
+    const groups: Array<ProxyGroup> = input.parsed.groups;
+    const chain: ChainConfigInjection | undefined = input.chainInjection;
+    const chainActive: boolean = chain !== undefined && chain.enabled &&
+      chain.extraProxiesYaml.length > 0;
+    const exitGroup: string = chainActive && chain !== undefined
+      ? chain.primaryExitGroupName : STANDARD_EXIT_GROUP;
+
+    // ---------- header ----------
+    L.push('# Generated by ArkWeb-Muse ConfigBuilder; regenerated on every start.');
+    L.push('mixed-port: ' + input.mixedPort.toString());
+    L.push('allow-lan: false');
+    L.push('bind-address: 127.0.0.1');
+    L.push('mode: rule');
+    L.push('log-level: info');
+    L.push('ipv6: false');
+    L.push('unified-delay: true');
+    L.push('tcp-concurrent: true');
+    L.push('external-controller: 127.0.0.1:' + input.controllerPort.toString());
+    L.push('secret: ' + q(input.controllerSecret));
+    L.push('profile:');
+    L.push('  store-selected: false');
+    L.push('');
+    L.push('tun:');
+    L.push('  enable: false');
+    L.push('');
+    L.push('dns:');
+    L.push('  enable: false');
+    L.push('');
+
+    // ---------- proxies ----------
+    L.push('proxies:');
+    for (let i = 0; i < nodes.length; i++) {
+      emitBlock(nodes[i].lines, '    ', L);
+    }
+    // Chained mode: transit + landing blocks come pre-rendered from Phase 1D.
+    if (chainActive && chain !== undefined) {
+      for (let i = 0; i < chain.extraProxiesYaml.length; i++) {
+        const block: string = chain.extraProxiesYaml[i];
+        const lines: Array<string> = block.split('\n');
+        for (let k = 0; k < lines.length; k++) {
+          const ln: string = lines[k];
+          if (ln.trim().length === 0) {
+            continue;
+          }
+          // Re-indent pre-rendered blocks under the proxies list.
+          L.push(ln.startsWith('    ') || ln.startsWith('- ') ? '    ' + ln.replace(/^\s+/, '') : ln);
+        }
+      }
+    }
+    L.push('');
+
+    // ---------- primary exit group (first group; UI-facing entry point) ----------
+    const allTargets: Array<string> = [];
+    for (let i = 0; i < groups.length; i++) {
+      allTargets.push(groups[i].name);
+    }
+    for (let i = 0; i < nodes.length; i++) {
+      allTargets.push(nodes[i].name);
+    }
+    const firstPick: string = allTargets.length > 0 ? allTargets[0] : 'DIRECT';
+    L.push('proxy-groups:');
+    L.push('  - name: ' + q(exitGroup));
+    L.push('    type: select');
+    L.push('    proxies:');
+    L.push('      - ' + q(firstPick));
+    for (let i = 0; i < allTargets.length; i++) {
+      if (allTargets[i] !== firstPick) {
+        L.push('      - ' + q(allTargets[i]));
+      }
+    }
+    if (chainActive) {
+      L.push('      - ' + q(AUTO_GROUP));
+    }
+    L.push('      - DIRECT');
+
+    // ---------- auto-select group (chained mode keeps a fast standard path) ----------
+    if (chainActive) {
+      const autoMembers: Array<string> = ConfigBuilder.orderNodesForAutoSelect(nodes, input.preferUsOrder === true);
+      L.push('  - name: ' + q(AUTO_GROUP));
+      L.push('    type: url-test');
+      L.push('    url: ' + q('https://cp.cloudflare.com/generate_204'));
+      L.push('    interval: 300');
+      L.push('    tolerance: 80');
+      L.push('    proxies:');
+      for (let i = 0; i < autoMembers.length; i++) {
+        L.push('      - ' + q(autoMembers[i]));
+      }
+    }
+
+    // ---------- subscription groups (rebuilt from models, selection applied) ----------
+    for (let i = 0; i < groups.length; i++) {
+      const g: ProxyGroup = groups[i];
+      const block: Array<string> = gLines(g);
+      let members: Array<string> = copyArray(g.members);
+      const selection: string | undefined = input.groupSelections.get(g.name);
+      if (selection !== undefined && selection.length > 0 && members.indexOf(selection) >= 0) {
+        // Persisted user choice moves to the head so the kernel boots on it.
+        members = [selection].concat(members.filter((m: string) => m !== selection));
+      }
+      setGroupName(block, g.name);
+      const rewritten: Array<string> = setGroupProxies(block, 2, members);
+      emitBlock(rewritten, '    ', L);
+    }
+    // Chained-mode groups from the FallbackComposer arrive pre-rendered.
+    if (chainActive && chain !== undefined) {
+      for (let i = 0; i < chain.extraGroupsYaml.length; i++) {
+        const block: string = chain.extraGroupsYaml[i];
+        const lines: Array<string> = block.split('\n');
+        for (let k = 0; k < lines.length; k++) {
+          const ln: string = lines[k];
+          if (ln.trim().length === 0) {
+            continue;
+          }
+          L.push(ln.startsWith('    ') || ln.startsWith('  - ') ? '    ' + ln.replace(/^\s+/, '') : ln);
+        }
+      }
+    }
+    L.push('');
+
+    // ---------- rule-providers (must precede rules; only when rules reference them) ----------
+    const providers: Array<string> = input.parsed.ruleProviders;
+    if (providers.length > 0) {
+      L.push('rule-providers:');
+      for (let i = 0; i < providers.length; i++) {
+        let ln: string = providers[i];
+        // Rewrite relative provider paths to the app-private rules dir.
+        const relIdx: number = ln.indexOf('path');
+        if (relIdx >= 0 && ln.indexOf('./') >= 0) {
+          ln = ln.replace('./', input.filesDir + '/rules/');
+        }
+        L.push('  ' + ln);
+      }
+      L.push('');
+    }
+
+    // ---------- rules ----------
+    L.push('rules:');
+    // 1. Airport bypass FIRST — transit/landing endpoints must never loop
+    //    back through the proxy itself.
+    if (chainActive && chain !== undefined) {
+      for (let i = 0; i < chain.airportBypassDomains.length; i++) {
+        const domain: string = chain.airportBypassDomains[i].trim();
+        if (domain.length > 0) {
+          L.push('  - DOMAIN-SUFFIX,' + domain + ',DIRECT');
+        }
+      }
+    }
+    // 2. RFC1918 / LAN direct (no geo DB needed).
+    L.push('  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve');
+    L.push('  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve');
+    L.push('  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve');
+    L.push('  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve');
+    L.push('  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve');
+    // 3. Subscription rules: GEOIP/GEOSITE dropped (no local geo DB — mihomo
+    //    would crash fetching MMDB), other targets re-pointed to the exit.
+    let hasMatch: boolean = false;
+    for (let i = 0; i < input.parsed.rules.length; i++) {
+      const raw: string = input.parsed.rules[i];
+      const head: string = raw.split(',')[0].trim().toUpperCase();
+      if (head === 'GEOIP' || head === 'GEOSITE' || head === 'GEOIP6') {
+        continue;
+      }
+      if (head === 'MATCH') {
+        hasMatch = true;
+      }
+      const parts: Array<string> = raw.split(',');
+      let targetIndex: number = parts.length - 1;
+      if (parts[targetIndex].trim().toLowerCase() === 'no-resolve') {
+        targetIndex--;
+      }
+      if (targetIndex >= 0 && parts.length > 1) {
+        const target: string = parts[targetIndex].trim().replace(/^["']|["']$/g, '');
+        if (target !== 'DIRECT' && target !== 'REJECT' && target !== 'REJECT-DROP' &&
+          target !== 'PASS' && target !== exitGroup) {
+          parts[targetIndex] = exitGroup;
+        }
+      }
+      L.push('  - ' + q(parts.join(',')));
+    }
+    const wantQuicReject: boolean = chainActive && chain !== undefined
+      ? chain.rejectOverseasQuic : false;
+    // 4. Overseas QUIC reject (covers muse.ai & all UDP/443): forces HTTP/3
+    //    to fall back to TCP/TLS, which the local mixed inbound proxies
+    //    correctly. Emitted only when rejectOverseasQuic === true, AFTER the
+    //    domestic/LAN bypasses so local UDP stays untouched.
+    if (wantQuicReject) {
+      L.push('  - ' + q(QUIC_REJECT_RULE));
+    }
+    // 5. Guaranteed MATCH fallback.
+    if (!hasMatch) {
+      L.push('  - ' + q('MATCH,' + exitGroup));
+    }
+    L.push('');
+    return L.join('\n');
+  }
+
+  /** Auto-select member order: optionally US-first, then subscription order. */
+  private static orderNodesForAutoSelect(nodes: Array<ProxyNode>, preferUs: boolean): Array<string> {
+    const names: Array<string> = [];
+    const usNames: Array<string> = [];
+    for (let i = 0; i < nodes.length; i++) {
+      if (preferUs && isUsNodeName(nodes[i].name)) {
+        usNames.push(nodes[i].name);
+      } else {
+        names.push(nodes[i].name);
+      }
+    }
+    return usNames.concat(names);
+  }
+}
+
+/** Extract a group block's source lines (rebuilt from the strict model). */
+function gLines(g: ProxyGroup): Array<string> {
+  // ProxyGroup carries members; rebuild a minimal block from the model to
+  // keep the group definition strictly typed (no dynamic access).
+  const lines: Array<string> = [];
+  lines.push('- name: ' + g.name);
+  lines.push('  type: ' + g.type);
+  lines.push('  proxies:');
+  for (let i = 0; i < g.members.length; i++) {
+    lines.push('    - ' + g.members[i]);
+  }
+  return lines;
+}
