@@ -206,6 +206,167 @@ function q(s: string): string {
   return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
 }
 
+/** Count the leading spaces of a line (YAML indent). */
+function leadingSpacesOf(line: string): number {
+  return line.length - line.replace(/^\s+/, '').length;
+}
+
+/** Strip a surrounding YAML quote pair (single or double). */
+function stripYamlQuotes(value: string): string {
+  const v: string = value.trim();
+  if (v.length >= 2) {
+    const first: string = v.charAt(0);
+    const last: string = v.charAt(v.length - 1);
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      return v.substring(1, v.length - 1);
+    }
+  }
+  return v;
+}
+
+/** Split an inline YAML flow list body (`a, b, "c, d"`) into scalar names. */
+function splitInlineMembers(body: string): Array<string> {
+  const out: Array<string> = [];
+  const parts: Array<string> = body.split(',');
+  for (let i = 0; i < parts.length; i++) {
+    const name: string = stripYamlQuotes(parts[i]);
+    if (name.length > 0) {
+      out.push(name);
+    }
+  }
+  return out;
+}
+
+/**
+ * Split pre-rendered chain group lines into one block per `- name:` entry.
+ *
+ * `ChainBuilder` emits `extraGroupsYaml` as a FLAT array of single lines
+ * (tests/legacy callers may pass one multi-line block per entry), so both
+ * shapes are normalized to line arrays here. A new block starts at every
+ * top-level `- name:` line; all following lines belong to that group.
+ */
+function splitChainGroupBlocks(entries: Array<string>): Array<Array<string>> {
+  const blocks: Array<Array<string>> = [];
+  let current: Array<string> | null = null;
+  for (let i = 0; i < entries.length; i++) {
+    const raw: string = entries[i];
+    if (raw.trim().length === 0) {
+      continue;
+    }
+    const lines: Array<string> = raw.indexOf('\n') >= 0 ? raw.split('\n') : [raw];
+    for (let j = 0; j < lines.length; j++) {
+      const line: string = lines[j];
+      if (line.trim().length === 0) {
+        continue;
+      }
+      if (line.trim().startsWith('- name:')) {
+        if (current !== null) {
+          blocks.push(current);
+        }
+        current = [line];
+      } else if (current !== null) {
+        current.push(line);
+      }
+    }
+  }
+  if (current !== null) {
+    blocks.push(current);
+  }
+  return blocks;
+}
+
+/**
+ * Rewrite one pre-rendered chain group block so persisted `groupSelections`
+ * and the fast standard auto-select path keep working after deduplication.
+ *
+ * The chain composer emits `proxies: [...]` inline; a block list is also
+ * handled. The selected member is hoisted to the head and `extraMember` (the
+ * auto-select group) is inserted before DIRECT when it is missing.
+ * Indentation is preserved exactly, so the rewritten block still sits on the
+ * uniform 2-space grid.
+ */
+function rewriteChainGroupBlock(block: Array<string>, selection: string,
+  extraMember: string): Array<string> {
+  let listIndex: number = -1;
+  let inline: boolean = false;
+  for (let i = 0; i < block.length; i++) {
+    const t: string = block[i].trim();
+    if (t.startsWith('proxies:')) {
+      listIndex = i;
+      inline = t.substring('proxies:'.length).trim().startsWith('[');
+      break;
+    }
+  }
+  const members: Array<string> = [];
+  if (listIndex >= 0) {
+    if (inline) {
+      const line: string = block[listIndex];
+      const open: number = line.indexOf('[');
+      const close: number = line.lastIndexOf(']');
+      const body: string = close > open ? line.substring(open + 1, close) : '';
+      const parsed: Array<string> = splitInlineMembers(body);
+      for (let i = 0; i < parsed.length; i++) {
+        members.push(parsed[i]);
+      }
+    } else {
+      let j: number = listIndex + 1;
+      while (j < block.length && block[j].trim().startsWith('- ')) {
+        members.push(stripYamlQuotes(block[j].trim().substring(2)));
+        j++;
+      }
+    }
+  }
+  let ordered: Array<string> = members;
+  if (selection.length > 0 && ordered.indexOf(selection) >= 0) {
+    // Persisted user choice moves to the head so the kernel boots on it.
+    ordered = [selection].concat(ordered.filter((m: string): boolean => m !== selection));
+  }
+  if (extraMember.length > 0 && ordered.indexOf(extraMember) < 0) {
+    const directIdx: number = ordered.indexOf('DIRECT');
+    if (directIdx >= 0) {
+      ordered.splice(directIdx, 0, extraMember);
+    } else {
+      ordered.push(extraMember);
+    }
+  }
+  if (ordered.length === 0) {
+    return block;
+  }
+  if (listIndex < 0) {
+    // No proxies list at all: append one on the 2-space grid.
+    const out: Array<string> = [];
+    for (let i = 0; i < block.length; i++) {
+      out.push(block[i]);
+    }
+    out.push('  proxies: [' + ordered.join(', ') + ']');
+    return out;
+  }
+  const keyIndent: number = leadingSpacesOf(block[listIndex]);
+  const rebuilt: Array<string> = [];
+  for (let i = 0; i < listIndex; i++) {
+    rebuilt.push(block[i]);
+  }
+  if (inline) {
+    rebuilt.push(' '.repeat(keyIndent) + 'proxies: [' + ordered.join(', ') + ']');
+    for (let i = listIndex + 1; i < block.length; i++) {
+      rebuilt.push(block[i]);
+    }
+    return rebuilt;
+  }
+  let end: number = listIndex + 1;
+  while (end < block.length && block[end].trim().startsWith('- ')) {
+    end++;
+  }
+  rebuilt.push(block[listIndex]);
+  for (let i = 0; i < ordered.length; i++) {
+    rebuilt.push(' '.repeat(keyIndent + 2) + '- ' + ordered[i]);
+  }
+  for (let i = end; i < block.length; i++) {
+    rebuilt.push(block[i]);
+  }
+  return rebuilt;
+}
+
 /** Emit one normalized block with a uniform prefix (relative indents kept). */
 function emitBlock(block: Array<string>, prefix: string, out: Array<string>): void {
   for (let i = 0; i < block.length; i++) {
@@ -395,16 +556,27 @@ export class ConfigBuilder {
     for (let i = 0; i < nodes.length; i++) {
       nodeNames.add(nodes[i].name);
     }
+    // The chain composer already emits a `Muse · 链式出口` select group; the
+    // synthetic block below must be skipped in that case or the same group
+    // name is defined twice and mihomo keeps only the LAST definition (which
+    // silently drops the injected members / user selection).
+    const chainGroupBlocks: Array<Array<string>> = chainActive && chain !== undefined
+      ? splitChainGroupBlocks(chain.extraGroupsYaml) : [];
+    let chainDefinesExitGroup: boolean = false;
+    for (let i = 0; i < chainGroupBlocks.length; i++) {
+      if (groupNameOfPreRendered(chainGroupBlocks[i].join('\n')) === exitGroup) {
+        chainDefinesExitGroup = true;
+        break;
+      }
+    }
     const reservedGroupNames: Set<string> = new Set<string>();
     reservedGroupNames.add(exitGroup);
     if (chainActive) {
       reservedGroupNames.add(AUTO_GROUP);
-      if (chain !== undefined) {
-        for (let i = 0; i < chain.extraGroupsYaml.length; i++) {
-          const chainGroupName: string = groupNameOfPreRendered(chain.extraGroupsYaml[i]);
-          if (chainGroupName.length > 0) {
-            reservedGroupNames.add(chainGroupName);
-          }
+      for (let i = 0; i < chainGroupBlocks.length; i++) {
+        const chainGroupName: string = groupNameOfPreRendered(chainGroupBlocks[i].join('\n'));
+        if (chainGroupName.length > 0) {
+          reservedGroupNames.add(chainGroupName);
         }
       }
     }
@@ -428,19 +600,25 @@ export class ConfigBuilder {
     }
     const firstPick: string = allTargets.length > 0 ? allTargets[0] : 'DIRECT';
     L.push('proxy-groups:');
-    L.push('  - name: ' + q(exitGroup));
-    L.push('    type: select');
-    L.push('    proxies:');
-    L.push('      - ' + q(firstPick));
-    for (let i = 0; i < allTargets.length; i++) {
-      if (allTargets[i] !== firstPick) {
-        L.push('      - ' + q(allTargets[i]));
+    // Skip the synthetic exit group when the chain composer owns that name.
+    // The composer block (emitted below at the same 2-space indent) already
+    // carries the fallback/near/remote pool wiring and any persisted
+    // `groupSelections` are applied to composer groups through their members.
+    if (!chainDefinesExitGroup) {
+      L.push('  - name: ' + q(exitGroup));
+      L.push('    type: select');
+      L.push('    proxies:');
+      L.push('      - ' + q(firstPick));
+      for (let i = 0; i < allTargets.length; i++) {
+        if (allTargets[i] !== firstPick) {
+          L.push('      - ' + q(allTargets[i]));
+        }
       }
+      if (chainActive) {
+        L.push('      - ' + q(AUTO_GROUP));
+      }
+      L.push('      - DIRECT');
     }
-    if (chainActive) {
-      L.push('      - ' + q(AUTO_GROUP));
-    }
-    L.push('      - DIRECT');
 
     // ---------- auto-select group (chained mode keeps a fast standard path) ----------
     if (chainActive) {
@@ -488,10 +666,19 @@ export class ConfigBuilder {
       emitBlock(rewritten, '  ', L);
     }
     // Chained-mode groups from the FallbackComposer arrive pre-rendered.
-    if (chainActive && chain !== undefined) {
-      for (let i = 0; i < chain.extraGroupsYaml.length; i++) {
-        emitPreRendered(chain.extraGroupsYaml[i], '  ', L);
+    // The block that defines the exit group is deduplicated above (the
+    // synthetic select group is skipped), so apply the persisted selection
+    // and the fast auto-select member HERE instead: otherwise dropping the
+    // synthetic block would silently lose both behaviours.
+    for (let i = 0; i < chainGroupBlocks.length; i++) {
+      let block: Array<string> = chainGroupBlocks[i];
+      const chunkName: string = groupNameOfPreRendered(block.join('\n'));
+      if (chainDefinesExitGroup && chunkName === exitGroup) {
+        const selection: string | undefined = input.groupSelections.get(exitGroup);
+        const selectedName: string = selection !== undefined ? selection : '';
+        block = rewriteChainGroupBlock(block, selectedName, AUTO_GROUP);
       }
+      emitBlock(block, '  ', L);
     }
     L.push('');
 

@@ -26,10 +26,19 @@
  *   - `ClockFn` returns epoch seconds so the whole state machine is
  *     deterministic in unit tests.
  *   - The router updates the shared front-host EWMA only from an explicit
- *     1-hop front probe. On mobile the caller only exposes the 2-hop chain
- *     probe, so every recorded chain probe also updates the shared front-host
- *     EWMA. This keeps the host penalty (800 ms weight) meaningful without a
- *     second probe API.
+ *     1-hop front probe. On mobile the caller can supply that probe via the
+ *     optional `frontProbeFn` argument of `tickActiveHealth`; a 2-hop chain
+ *     failure whose 1-hop front still succeeds is attributed to the
+ *     exit/transit hop and does NOT inflate the shared front-host EWMA.
+ *     Without a separate front probe the chain probe itself updates the
+ *     host reputation (legacy behaviour, still meaningful for the 800 ms
+ *     host penalty).
+ *   - `onNetworkChanged(online)` marks transport handoffs: it resets the
+ *     consecutive failure streak and, while offline, makes every tick
+ *     short-circuit with `offline` so a tunnel ride never quarantines a
+ *     healthy node.
+ *   - `tickWarmReserve` runs ONE dual-URL probe of the stalest diverse
+ *     reserve per healthy heartbeat, so failover always has a proven standby.
  *   - AI/speed/UDP dimensions of the router daemon are intentionally out of
  *     scope; this controller owns probing, scoring, stickiness and failover.
  *
@@ -79,6 +88,17 @@ export const STICKY_ACTION_PROACTIVE_DEFERRED = 'proactive-deferred';
 export const STICKY_ACTION_PROACTIVE_UNPROVEN = 'proactive-unproven';
 export const STICKY_ACTION_NO_CANDIDATE = 'no-candidate';
 export const STICKY_ACTION_SKIPPED = 'skipped';
+
+/**
+ * Hop attribution tokens surfaced on every tick. They mirror the router
+ * daemon's 1-hop vs 2-hop attribution: a 2-hop chain failure whose 1-hop
+ * front probe still succeeds is an exit/transit failure, NOT a front failure,
+ * so the shared front-host reputation must not be poisoned by it.
+ */
+export const STICKY_ATTRIBUTION_OK = 'ok';
+export const STICKY_ATTRIBUTION_FRONT_FAIL = 'front_fail';
+export const STICKY_ATTRIBUTION_EXIT_OR_TRANSIT_FAIL = 'exit_or_transit_fail';
+export const STICKY_ATTRIBUTION_OFFLINE = 'offline';
 
 /** Persistence schema version (bump only when the JSON shape changes). */
 export const STICKY_STATE_VERSION = 1;
@@ -294,7 +314,25 @@ export interface StickyTickDecision {
   candidatesTried: number;
   candidateScore: number;
   advantageMs: number;
+  /** Hop attribution for the tick (`ok` / `front_fail` / `exit_or_transit_fail` / `offline`). */
+  attributionStatus: string;
+  /** 1-hop front probe delay (ms) when it was measured this tick, else 0. */
+  frontDelayMs: number;
   /** Human-readable detail for logs / status surfaces. */
+  detail: string;
+}
+
+/** Result of one warm-standby reserve probe (`tickWarmReserve`). */
+export interface WarmReserveResult {
+  /** Reserve candidate probed this call ('' when none eligible). */
+  nodeName: string;
+  tier: PoolTier | null;
+  /** Probe delay (ms); -1 on failure, -2 on offline. */
+  delayMs: number;
+  /** Probe succeeded and the sample was recorded. */
+  ok: boolean;
+  /** True when the reserve pool was empty / fully excluded this call. */
+  skipped: boolean;
   detail: string;
 }
 
@@ -417,6 +455,10 @@ export class StickyHealthController {
   private activeFailRounds: number = 0;
   private lastSwitchAt: number = 0;
   private probePhase: number = 0;
+  /** Network-handoff guard: while offline, ticks short-circuit (no quarantine). */
+  private networkOffline: boolean = false;
+  /** Warm-reserve scan cursor: rotated per call so probes spread across the pool. */
+  private warmReserveCursor: number = 0;
 
   constructor(clockFn?: ClockFn, policy?: StickyHealthPolicy) {
     this.clockFn = clockFn !== undefined ? clockFn : (): number => Math.floor(Date.now() / 1000);
@@ -515,6 +557,27 @@ export class StickyHealthController {
     return this.activeFailRounds;
   }
 
+  /**
+   * Network handoff hook (Wi-Fi <-> cellular, offline transitions).
+   *
+   * A transport change invalidates every in-flight failure streak: the very
+   * first probes after a handoff routinely fail while routes/DNS settle, and
+   * without this reset two handoffs in quick succession would accumulate
+   * `activeFailRounds` and falsely quarantine a perfectly healthy node.
+   *
+   * While offline the heartbeat must not probe at all — `tickActiveHealth`
+   * short-circuits with `offline` and records nothing, so a long tunnel ride
+   * cannot poison the reputation either.
+   */
+  onNetworkChanged(online: boolean): void {
+    this.activeFailRounds = 0;
+    this.networkOffline = !online;
+  }
+
+  isNetworkOffline(): boolean {
+    return this.networkOffline;
+  }
+
   // --------------------------------------------------------------------------
   // scoring
   // --------------------------------------------------------------------------
@@ -597,6 +660,19 @@ export class StickyHealthController {
    * and is ignored, exactly like `record()` in the router daemon.
    */
   recordProbe(nodeName: string, delayMs: number): void {
+    this.recordProbeWithHostPolicy(nodeName, delayMs, true);
+  }
+
+  /**
+   * `recordProbe` with control over the shared front-host EWMA.
+   *
+   * `penaliseHost === false` is the 1-hop/2-hop attribution protection: the
+   * chain failure still counts against the node (history + node EWMA), but
+   * the shared front host is spared because its own 1-hop probe succeeded.
+   * On a SUCCESS the host always gets the positive update (decay/lastOkAt),
+   * which is safe and keeps the host reputation honest.
+   */
+  private recordProbeWithHostPolicy(nodeName: string, delayMs: number, penaliseHost: boolean): void {
     if (delayMs === STICKY_PROBE_OFFLINE) {
       return;
     }
@@ -612,7 +688,9 @@ export class StickyHealthController {
     this.history.set(nodeName, rows.slice(start));
 
     this.updateNodeReputation(nodeName, success, atSec);
-    this.updateHostReputation(this.hostFor(nodeName), success, atSec);
+    if (success || penaliseHost) {
+      this.updateHostReputation(this.hostFor(nodeName), success, atSec);
+    }
   }
 
   private updateNodeReputation(nodeName: string, success: boolean, atSec: number): void {
@@ -1084,41 +1162,225 @@ export class StickyHealthController {
    * One active heartbeat. A dual-URL failure increments the consecutive
    * counter; only the 3rd consecutive failure starts a verified near-first
    * failover. The emergency gap (60 s) gates the actual switch.
+   *
+   * `frontProbeFn` (optional) is the 1-HOP front-transit probe. When the
+   * active node is a 2-hop chain (`meta.frontName !== meta.name`) and the
+   * chain round fails, the front is probed once:
+   *  - front OK   -> `exit_or_transit_fail`; the chain failure is recorded
+   *                  WITHOUT inflating the shared front-host EWMA (a brief
+   *                  Webshare exit hiccup must not poison healthy airports);
+   *  - front FAIL -> `front_fail`; the normal host-penalty path runs.
+   * Without `frontProbeFn` the 1-hop probe is routed through `probeFn`.
    */
-  async tickActiveHealth(probeFn: StickyProbeFn, switchFn: StickySwitchFn): Promise<StickyTickDecision> {
+  async tickActiveHealth(probeFn: StickyProbeFn, switchFn: StickySwitchFn,
+    frontProbeFn?: StickyProbeFn): Promise<StickyTickDecision> {
     if (this.active === null || this.active.length === 0) {
       const noActive: StickyTickDecision = this.baseDecision(STICKY_ACTION_NO_ACTIVE, STICKY_PROBE_FAIL);
       noActive.detail = 'no observed active node';
       return noActive;
+    }
+    if (this.networkOffline) {
+      const offline: StickyTickDecision = this.baseDecision(STICKY_ACTION_OFFLINE, STICKY_PROBE_OFFLINE);
+      offline.attributionStatus = STICKY_ATTRIBUTION_OFFLINE;
+      offline.detail = 'network offline (handoff); active node not probed or penalised';
+      return offline;
     }
     const activeName: string = this.active;
     const delay: number = await this.checkRouteDualUrl(activeName, probeFn);
 
     if (delay === STICKY_PROBE_OFFLINE) {
       const offline: StickyTickDecision = this.baseDecision(STICKY_ACTION_OFFLINE, delay);
+      offline.attributionStatus = STICKY_ATTRIBUTION_OFFLINE;
       offline.detail = 'controller offline; active node not penalised';
       return offline;
     }
 
-    this.recordProbe(activeName, delay);
+    const twoHop: boolean = this.isTwoHopNode(activeName);
+    let attribution: string = STICKY_ATTRIBUTION_OK;
+    let frontDelayMs: number = 0;
+    if (!this.isSuccess(delay) && twoHop) {
+      const front: string = this.frontNameFor(activeName);
+      const frontProbe: StickyProbeFn = frontProbeFn !== undefined ? frontProbeFn : probeFn;
+      const frontDelay: number = await frontProbe(front, this.policy.primaryUrl,
+        this.policy.probeMinBudgetMs);
+      if (frontDelay === STICKY_PROBE_OFFLINE) {
+        const offline: StickyTickDecision = this.baseDecision(STICKY_ACTION_OFFLINE, delay);
+        offline.attributionStatus = STICKY_ATTRIBUTION_OFFLINE;
+        offline.detail = 'front probe reports controller offline; active not penalised';
+        return offline;
+      }
+      if (this.isSuccess(frontDelay)) {
+        attribution = STICKY_ATTRIBUTION_EXIT_OR_TRANSIT_FAIL;
+        frontDelayMs = frontDelay;
+      } else {
+        attribution = STICKY_ATTRIBUTION_FRONT_FAIL;
+      }
+    }
+
+    // The exit-or-transit verdict records the chain failure for the NODE but
+    // leaves the shared front-host EWMA untouched (attribution protection).
+    this.recordProbeWithHostPolicy(activeName, delay,
+      attribution !== STICKY_ATTRIBUTION_EXIT_OR_TRANSIT_FAIL);
 
     if (!this.isSuccess(delay)) {
       this.activeFailRounds = this.activeFailRounds + 1;
       if (this.activeFailRounds >= this.policy.activeFailRounds) {
-        return await this.performFailover(probeFn, switchFn, delay, this.activeFailRounds);
+        const failed: StickyTickDecision =
+          await this.performFailover(probeFn, switchFn, delay, this.activeFailRounds);
+        failed.attributionStatus = attribution;
+        failed.frontDelayMs = frontDelayMs;
+        return failed;
       }
       const failing: StickyTickDecision = this.baseDecision(STICKY_ACTION_ACTIVE_FAILING, delay);
+      failing.attributionStatus = attribution;
+      failing.frontDelayMs = frontDelayMs;
       failing.detail = 'active probe failed round=' + this.activeFailRounds.toString() + '/' +
-        this.policy.activeFailRounds.toString() + ' node=' + activeName;
+        this.policy.activeFailRounds.toString() + ' node=' + activeName +
+        (attribution === STICKY_ATTRIBUTION_EXIT_OR_TRANSIT_FAIL
+          ? ' (front 1-hop OK: exit/transit fault, front host not penalised)' : '');
       return failing;
     }
 
     const recovered: boolean = this.activeFailRounds > 0;
     this.activeFailRounds = 0;
     const keep: StickyTickDecision = this.baseDecision(recovered ? STICKY_ACTION_RECOVERED : STICKY_ACTION_KEEP, delay);
+    keep.attributionStatus = STICKY_ATTRIBUTION_OK;
     keep.detail = 'active healthy delay=' + delay.toString() + 'ms' +
       (recovered ? ' (recovered)' : '');
     return keep;
+  }
+
+  /**
+   * Warm-standby reserve probing: keep at least one diverse, PROVEN standby
+   * ready so a failover never has to gamble on a cold candidate.
+   *
+   * Selection rules (OpenWrt v3.1 parity):
+   *  - `near` pool, unless fewer than 3 near nodes carry confirmed samples,
+   *    then the `far` pool;
+   *  - never the active node, a quarantined node, an abandoned node or a
+   *    backed-off node;
+   *  - at most `hostReserveMax` nodes per shared front host may be probed in
+   *    one rotation, so the reserve never concentrates on one airport;
+   *  - among eligible nodes the STALEST sample wins (rotation, not hot-spot).
+   *
+   * Exactly ONE dual-URL probe runs per call; success seeds history/EWMA.
+   */
+  async tickWarmReserve(probeFn: StickyProbeFn): Promise<WarmReserveResult> {
+    if (this.networkOffline) {
+      const offline: WarmReserveResult = {
+        nodeName: '',
+        tier: null,
+        delayMs: STICKY_PROBE_OFFLINE,
+        ok: false,
+        skipped: true,
+        detail: 'network offline; warm reserve probing skipped'
+      };
+      return offline;
+    }
+    let tier: PoolTier = this.warmReserveTier();
+    // An empty preferred pool (fresh near-only topology, or far-only setup)
+    // must not disable warm standby entirely: fall back to the other tier.
+    if (this.poolFor(tier).length === 0) {
+      const other: PoolTier = tier === PoolTier.NEAR ? PoolTier.FAR : PoolTier.NEAR;
+      if (this.poolFor(other).length > 0) {
+        tier = other;
+      }
+    }
+    const pool: Array<string> = this.poolFor(tier);
+    // Warm nodes already held per shared front host (a recent sample inside
+    // the rolling window). A host that already holds `hostReserveMax` warm
+    // reserves is capped: no further node from that host may become a reserve
+    // until one of its samples ages out. This keeps the standby set diverse
+    // instead of collapsing onto one airport's servers.
+    const warmHosts: Map<string, number> = new Map<string, number>();
+    for (const name of pool) {
+      if (name === this.active || this.recent(name).length === 0) {
+        continue;
+      }
+      const warmHost: string = this.hostFor(name);
+      const warmCount: number = warmHosts.has(warmHost) ? warmHosts.get(warmHost)! : 0;
+      warmHosts.set(warmHost, warmCount + 1);
+    }
+    let candidate: string = '';
+    let candidateLast: number = Number.MAX_SAFE_INTEGER;
+    for (let offset = 0; offset < pool.length; offset++) {
+      const index: number = (this.warmReserveCursor + offset) % pool.length;
+      const name: string = pool[index];
+      if (name === this.active) {
+        continue;
+      }
+      // Quarantined / abandoned / backed-off / EWMA-poisoned nodes are out.
+      if (this.candidateBlocked(name)) {
+        continue;
+      }
+      const host: string = this.hostFor(name);
+      const held: number = warmHosts.has(host) ? warmHosts.get(host)! : 0;
+      if (host !== 'unknown' && held >= this.policy.hostReserveMax) {
+        continue;
+      }
+      // Stalest sample wins (a never-probed node is stalest of all); ties
+      // break on the rotated scan order so consecutive calls spread out.
+      const last: number = this.lastProbeAt(name);
+      if (candidate.length === 0 || last < candidateLast) {
+        candidate = name;
+        candidateLast = last;
+      }
+    }
+    if (candidate.length === 0) {
+      const none: WarmReserveResult = {
+        nodeName: '',
+        tier: tier,
+        delayMs: 0,
+        ok: false,
+        skipped: true,
+        detail: 'no eligible warm reserve candidate in ' + tier.toString() + ' pool'
+      };
+      return none;
+    }
+    // Rotate the cursor past the probed node so consecutive calls spread out.
+    this.warmReserveCursor = (this.warmReserveCursor + 1) % Math.max(pool.length, 1);
+    const delay: number = await this.checkRouteDualUrl(candidate, probeFn);
+    const ok: boolean = this.isSuccess(delay);
+    if (delay !== STICKY_PROBE_OFFLINE) {
+      this.recordProbe(candidate, delay);
+    }
+    const result: WarmReserveResult = {
+      nodeName: candidate,
+      tier: tier,
+      delayMs: delay,
+      ok: ok,
+      skipped: false,
+      detail: 'warm reserve ' + (ok ? 'proven ' : 'probe failed ') + candidate +
+        (ok ? ' delay=' + delay.toString() + 'ms' : '')
+    };
+    return result;
+  }
+
+  /** `near` normally; `far` only when fewer than 3 near nodes are confirmed. */
+  private warmReserveTier(): PoolTier {
+    let confirmedNear: number = 0;
+    for (const name of this.nearPool) {
+      const stats: NodeHealthStats | null = this.computeStats(name);
+      if (stats !== null && stats.samples >= this.policy.candidateMinSamples &&
+        stats.successRate >= this.policy.candidateMinSuccess) {
+        confirmedNear++;
+      }
+    }
+    return confirmedNear < 3 ? PoolTier.FAR : PoolTier.NEAR;
+  }
+
+  /** True when the node is a 2-hop chain (front transit differs from exit). */
+  private isTwoHopNode(nodeName: string): boolean {
+    const meta: NodeTopologyMeta | undefined = this.topology.get(nodeName);
+    return meta !== undefined && meta.frontName.length > 0 && meta.frontName !== meta.name;
+  }
+
+  private frontNameFor(nodeName: string): string {
+    const meta: NodeTopologyMeta | undefined = this.topology.get(nodeName);
+    if (meta !== undefined && meta.frontName.length > 0) {
+      return meta.frontName;
+    }
+    return nodeName;
   }
 
   private async performFailover(probeFn: StickyProbeFn, switchFn: StickySwitchFn,
@@ -1750,6 +2012,8 @@ export class StickyHealthController {
       candidatesTried: 0,
       candidateScore: 0,
       advantageMs: 0,
+      attributionStatus: STICKY_ATTRIBUTION_OK,
+      frontDelayMs: 0,
       detail: ''
     };
     return decision;
