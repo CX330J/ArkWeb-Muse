@@ -47,8 +47,7 @@ import {
   buildNetworkKey,
   classifyTransitionDebounceMs,
   isUnknownWifiSsid,
-  normalizeSsid,
-  UNKNOWN_SSID_PLACEHOLDER
+  normalizeSsid
 } from './NetworkAutoRuleEngine';
 
 /** Callback fired on a confirmed environment change (or forced refresh). */

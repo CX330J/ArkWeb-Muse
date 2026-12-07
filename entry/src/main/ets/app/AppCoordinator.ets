@@ -47,7 +47,6 @@ import {
   ProxyRuntimeState,
   ProxySnapshot,
   ProxyTraffic,
-  ScoreWeights,
   ScreeningPhase,
   ScreeningProgress,
   SubscriptionRecord,
@@ -66,11 +65,14 @@ import {
 import { DownloadTaskUiState, WebLoadState } from '../contracts/WebContracts';
 import { ProfileRepository } from '../profiles/ProfileRepository';
 import { SessionIsolator } from '../profiles/SessionIsolator';
-import { formatBatchRefreshSummary, ProxyManagerImpl } from '../proxy/core/ProxyManager';
+import { formatBatchRefreshSummary } from '../proxy/core/ProxyRecoveryPolicy';
+import { ProxyManagerImpl } from '../proxy/core/ProxyManager';
 import { ProxySettingsStore } from '../proxy/core/ProxySettings';
 import { createDefaultAutomationConfig } from '../proxy/core/NetworkAutoRuleEngine';
 import {
   BatchRefreshSummary,
+  DEFAULT_REFRESH_CONCURRENCY,
+  redactUrlSecrets,
   Subscriptions,
   SubscriptionOpResult
 } from '../proxy/subscription/Subscriptions';
@@ -79,7 +81,12 @@ import { ChainConfigInjection } from '../proxy/config/ConfigBuilder';
 import { buildChainedPool } from '../proxy/chain/ChainBuilder';
 import { ChainBuildOutput } from '../proxy/chain/ChainModel';
 import { attributeChainHealth } from '../proxy/chain/HopAttribution';
-import { applyStaticFilters, enrichNodeMetadata, StaticFilterReport } from '../proxy/filter/FilterEngine';
+import {
+  applyStaticFilters,
+  defaultFilterConfig,
+  enrichNodeMetadata,
+  StaticFilterReport
+} from '../proxy/filter/FilterEngine';
 import {
   CancellationToken,
   DEFAULT_CONCURRENCY,
@@ -274,33 +281,6 @@ function buildDefaultChainConfig(): ChainAdvancedConfig {
   return config;
 }
 
-/** Default node filter (mirrors SmartFilterPanel defaults). */
-function buildDefaultFilterConfig(): NodeFilterConfig {
-  const weights: ScoreWeights = {
-    ai: 40, ipure: 35, quality: 20, ipcece: 5, social: 0,
-    streaming: 0, gaming: 0, ecommerce: 0, email: 0
-  };
-  const config: NodeFilterConfig = {
-    excludeMetadataNodes: true,
-    allowedProtocols: ['vless', 'trojan', 'vmess', 'ss', 'socks5', 'http'],
-    blockedRegions: ['HK', 'MO', 'CN', 'RU', 'IR', 'KP', 'CU', 'SY', 'BY', 'VE', 'MM', 'SD'],
-    preferredRegions: ['US', 'JP', 'SG'],
-    dedupeMode: 'name',
-    maxMultiplier: 0,
-    ispFilter: 'any',
-    nativeOnly: false,
-    requireStrictUnknownNotClean: true,
-    weights: weights,
-    minSamples: 6,
-    minSuccessRate: 0.65,
-    maxEwmaFail: 0.35,
-    dwellSeconds: 21600,
-    replacePointDelta: 15,
-    replaceRatio: 1.25
-  };
-  return config;
-}
-
 function buildIdleSwitchProgress(): ProfileSwitchProgress {
   const progress: ProfileSwitchProgress = {
     stage: SwitchProgressStage.IDLE,
@@ -381,7 +361,7 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     automationState: mapAutomationConfig(createDefaultAutomationConfig(), null),
     networkEnv: buildOfflineEnv(),
     chainConfig: buildDefaultChainConfig(),
-    filterConfig: buildDefaultFilterConfig(),
+    filterConfig: defaultFilterConfig(),
     screeningProgress: buildIdleScreeningProgress(),
     screeningActive: false,
     hasPendingScreeningResult: false,
@@ -485,7 +465,7 @@ export class AppCoordinator {
   private networkEnv: UiNetworkEnv = buildOfflineEnv();
 
   private chainConfig: ChainAdvancedConfig = buildDefaultChainConfig();
-  private filterConfig: NodeFilterConfig = buildDefaultFilterConfig();
+  private filterConfig: NodeFilterConfig = defaultFilterConfig();
   private screeningProgress: ScreeningProgress = buildIdleScreeningProgress();
   private screeningActive: boolean = false;
   private screeningToken: CancellationToken | null = null;
@@ -661,13 +641,13 @@ export class AppCoordinator {
   private loadFilterConfig(): NodeFilterConfig {
     const raw: string = CoreServices.prefs.getString(FILTER_CONFIG_JSON, '');
     if (raw.length === 0) {
-      return buildDefaultFilterConfig();
+      return defaultFilterConfig();
     }
     try {
       const parsed: NodeFilterConfig = JSON.parse(raw) as NodeFilterConfig;
       return parsed;
     } catch (err) {
-      return buildDefaultFilterConfig();
+      return defaultFilterConfig();
     }
   }
 
@@ -722,9 +702,12 @@ export class AppCoordinator {
         secret = await CoreServices.vault.decryptString(chain.landing.passwordEncrypted);
       }
     } catch (err) {
-      // Never log the cipher payload or any secret material.
-      CoreServices.logger.warn(TAG, 'landing secret decrypt failed');
-      secret = '';
+      // Never log the cipher payload or any secret material. A chain built
+      // with an empty password would be silently broken, so degrade to
+      // STANDARD routing (null injection) instead.
+      CoreServices.logger.warn(TAG,
+        'landing secret decrypt failed; degrading to standard routing');
+      return null;
     }
     const filter: NodeFilterConfig = this.filterConfig;
     const rawNodes: Array<ProxyNode> = this.proxyManager.getLoadedNodes();
@@ -1141,7 +1124,10 @@ export class AppCoordinator {
       ? await subs.addSubscriptionFromText(urlOrRaw, name)
       : await subs.addSubscriptionFromUrl(urlOrRaw, name);
     if (!result.ok) {
-      const error: string = result.error !== undefined ? result.error : '未知错误';
+      // Provider errors may embed the failing subscription URL: redact before
+      // the text reaches a toast or the sheet's inline error label.
+      const error: string = redactUrlSecrets(
+        result.error !== undefined ? result.error : '未知错误');
       this.toast('添加订阅失败：' + error);
       return error;
     }
@@ -1168,7 +1154,7 @@ export class AppCoordinator {
       this.notifyPoolChangedSafe();
     }
     this.toast(result.ok ? '订阅已更新' : '订阅更新失败：'
-      + (result.error !== undefined ? result.error : '未知错误'));
+      + redactUrlSecrets(result.error !== undefined ? result.error : '未知错误'));
     this.publish();
   }
 
@@ -1186,7 +1172,8 @@ export class AppCoordinator {
     this.proxyManager.ensureCoreLoaded();
     const records: Array<SubscriptionRecord> = subs.list();
     if (records.length > 1) {
-      const summary: BatchRefreshSummary = await subs.refreshAllSubscriptions(3);
+      const summary: BatchRefreshSummary =
+        await subs.refreshAllSubscriptions(DEFAULT_REFRESH_CONCURRENCY);
       this.refreshProxyData();
       if (summary.succeeded > 0) {
         // Every airport feeds the merged pool, so any successful update

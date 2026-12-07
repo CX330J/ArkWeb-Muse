@@ -17,6 +17,10 @@
  *  - secret-safe logging: redactUrlSecrets strips userinfo, query values and
  *    >=16-char path tokens while preserving host + safe text;
  *  - subscriptionDue edge cases (never-fetched, custom and default intervals);
+ *  - filter defaults: an empty ispFilter keeps untagged nodes, and the legacy
+ *    persisted 'any' / 'all' placeholders heal to "no ISP restriction";
+ *  - batch summary: all-success, partial failure with names, cache fallback
+ *    (ok:true + error) counted as failed, and the empty-input zero summary;
  *  - partially empty subscription inputs never erase the merged pool.
  *
  * NO real subscription URLs, airports, hosts or credentials appear here —
@@ -28,6 +32,7 @@ import {
   ChainAdvancedConfig,
   LandingExitConfig,
   LandingProtocol,
+  NodeFilterConfig,
   ProxyGroup,
   ProxyMode,
   ProxyNode,
@@ -37,12 +42,21 @@ import {
 import { ParsedSubscriptionData } from '../main/ets/proxy/subscription/SubscriptionLoader';
 import {
   BatchRefreshSummary,
+  DEFAULT_REFRESH_CONCURRENCY,
   mergeSubscriptionPools,
   PooledSubscriptionInput,
   redactUrlSecrets,
-  Subscriptions
+  Subscriptions,
+  SubscriptionOpResult,
+  summarizeBatchResults
 } from '../main/ets/proxy/subscription/Subscriptions';
 import { subscriptionDue } from '../main/ets/proxy/subscription/SubscriptionUpdater';
+import {
+  applyStaticFilters,
+  defaultFilterConfig,
+  REASON_ISP,
+  StaticFilterReport
+} from '../main/ets/proxy/filter/FilterEngine';
 import {
   BuildConfigInput,
   ChainConfigInjection,
@@ -120,6 +134,34 @@ function makePoolInput(subscriptionName: string,
     data: data
   };
   return input;
+}
+
+/** Clone the shipped default filter and override only the ISP field. */
+function filterConfigWithIsp(value: string): NodeFilterConfig {
+  const config: NodeFilterConfig = defaultFilterConfig();
+  config.ispFilter = value;
+  return config;
+}
+
+/** A subscription batch outcome that updated successfully. */
+function okOutcome(): SubscriptionOpResult {
+  const result: SubscriptionOpResult = { ok: true };
+  return result;
+}
+
+/** A hard failure (fetch/parse error, nothing updated). */
+function failedOutcome(error: string): SubscriptionOpResult {
+  const result: SubscriptionOpResult = { ok: false, error: error };
+  return result;
+}
+
+/** Cache fallback: ok + error means "previous cache kept", i.e. NOT updated. */
+function cacheFallbackOutcome(): SubscriptionOpResult {
+  const result: SubscriptionOpResult = {
+    ok: true,
+    error: 'fetch failed, using local cache (HTTP 500)'
+  };
+  return result;
 }
 
 function landingExit(): LandingExitConfig {
@@ -371,6 +413,40 @@ export default function multiSubSmartChainTest() {
     });
   });
 
+  describe('filterDefaults', () => {
+    it('defaultFilterConfigUsesEmptyIspFilterAndKeepsUntaggedNodes', 0, () => {
+      const config: NodeFilterConfig = defaultFilterConfig();
+      // Single source of truth: no ISP restriction on a fresh install.
+      expect(config.ispFilter).assertEqual('');
+      // An untagged US node (no ISP marker in its name) must survive.
+      const usNode: ProxyNode = makeNode('US 01', 'us1.alpha.test', 443, '机场A');
+      const report: StaticFilterReport = applyStaticFilters([usNode], config);
+      expect(report.kept.length).assertEqual(1);
+      expect(report.rejected.length).assertEqual(0);
+      expect(report.kept[0].name).assertEqual('US 01');
+    });
+
+    it('healsPersistedLegacyAnyAndAllIspFilters', 0, () => {
+      const usNode: ProxyNode = makeNode('US 01', 'us1.alpha.test', 443, '机场A');
+      // Devices that persisted the old broken default must heal automatically.
+      expect(applyStaticFilters([usNode], filterConfigWithIsp('any')).kept.length)
+        .assertEqual(1);
+      expect(applyStaticFilters([usNode], filterConfigWithIsp(' ALL ')).kept.length)
+        .assertEqual(1);
+      expect(applyStaticFilters([usNode], filterConfigWithIsp('')).kept.length)
+        .assertEqual(1);
+    });
+
+    it('concreteIspFilterStillExcludesUntaggedNodes', 0, () => {
+      const usNode: ProxyNode = makeNode('US 01', 'us1.alpha.test', 443, '机场A');
+      const report: StaticFilterReport =
+        applyStaticFilters([usNode], filterConfigWithIsp('CN2'));
+      expect(report.kept.length).assertEqual(0);
+      expect(report.rejected.length).assertEqual(1);
+      expect(report.rejected[0].reason).assertEqual(REASON_ISP);
+    });
+  });
+
   describe('secretRedaction', () => {
     it('redactsUserInfoQueryValuesAndLongPathTokens', 0, () => {
       const dirty: string = 'fetch failed: https://alice:s3cret@sub.example.test/api/v1/' +
@@ -438,6 +514,47 @@ export default function multiSubSmartChainTest() {
       expect(summary.succeeded).assertEqual(0);
       expect(summary.failed).assertEqual(0);
       expect(summary.failedNames.length).assertEqual(0);
+    });
+
+    it('summarizesAllSuccess', 0, () => {
+      const summary: BatchRefreshSummary = summarizeBatchResults(
+        ['机场A', '机场B', '机场C'],
+        [okOutcome(), okOutcome(), okOutcome()]);
+      expect(summary.total).assertEqual(3);
+      expect(summary.succeeded).assertEqual(3);
+      expect(summary.failed).assertEqual(0);
+      expect(summary.failedNames.length).assertEqual(0);
+    });
+
+    it('recordsTheFailedNameForPartialFailure', 0, () => {
+      const summary: BatchRefreshSummary = summarizeBatchResults(
+        ['机场A', '机场B'],
+        [okOutcome(), failedOutcome('HTTP 500')]);
+      expect(summary.total).assertEqual(2);
+      expect(summary.succeeded).assertEqual(1);
+      expect(summary.failed).assertEqual(1);
+      expect(summary.failedNames.length).assertEqual(1);
+      expect(summary.failedNames[0]).assertEqual('机场B');
+    });
+
+    it('countsCacheFallbackAsFailed', 0, () => {
+      // ok:true + error = the previous cache was kept, so the provider did
+      // NOT update and must be retried on the next round.
+      const summary: BatchRefreshSummary = summarizeBatchResults(
+        ['机场A'], [cacheFallbackOutcome()]);
+      expect(summary.succeeded).assertEqual(0);
+      expect(summary.failed).assertEqual(1);
+      expect(summary.failedNames[0]).assertEqual('机场A');
+    });
+
+    it('returnsZeroSummaryForEmptyInput', 0, () => {
+      const summary: BatchRefreshSummary = summarizeBatchResults([], []);
+      expect(summary.total).assertEqual(0);
+      expect(summary.succeeded).assertEqual(0);
+      expect(summary.failed).assertEqual(0);
+      expect(summary.failedNames.length).assertEqual(0);
+      // The exported worker bound is the documented default (3).
+      expect(DEFAULT_REFRESH_CONCURRENCY).assertEqual(3);
     });
   });
 
