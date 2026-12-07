@@ -1,12 +1,32 @@
 /**
- * FingerprintDetailSheet.ets — directly editable Mobile US fingerprint UI
- * (Phase 2C CRITICAL piece).
+ * FingerprintDetailSheet.ets — HarmonyOS 7 mobile-US fingerprint editor.
  *
  * The sheet ALWAYS stays in Mobile US Browser mode (isMobile === true,
- * en-US locale, US timezone) while letting the user edit every fingerprint
- * parameter directly: device model, Android/Chrome versions, custom UA,
- * screen + hardware specs, GPU/WebGL strings, noise seed and protection
- * switches. Quick device presets populate the form but never lock it.
+ * en-US locale, US timezone) while letting the user edit the fingerprint
+ * parameters that are ACTUALLY enforced at runtime:
+ *
+ *   web/MuseWebHost.ets
+ *     - setCustomUserAgent(userAgent)
+ *     - setUserAgentMetadata(userAgent, {brands, fullVersion, mobile, model,
+ *       platformVersion})  ← Sec-CH-UA + UA-CH hints
+ *     - Accept-Language request header (acceptLanguage)
+ *   fingerprint/FingerprintScriptBuilder.ets (document-start JS injection)
+ *     - navigator.userAgent / platform / vendor / languages / maxTouchPoints
+ *     - hardwareConcurrency, deviceMemory, userAgentData + getHighEntropyValues
+ *     - screen.width/height, devicePixelRatio
+ *     - Date.getTimezoneOffset + Intl.DateTimeFormat (timezone + offset + DST)
+ *     - WebGL vendor/renderer (gated by webglNoiseEnabled) + readPixels noise
+ *     - Canvas 2D / Audio / ClientRects noise, WebRTC relay-only guard,
+ *       window.chrome shim (hideWebViewArtifacts), seeded PRNG (seed)
+ *
+ * Audit note: `buildId` is stored but never reaches the UA or the injected
+ * script, so it is NOT shown as an editable control — it is preserved
+ * verbatim from the profile on save.
+ *
+ * Reactivity note: a @Builder receiving a changing by-value parameter inside
+ * a static-key ForEach never re-renders on device. Every dynamic chip/toggle
+ * here therefore reads `this.*` state directly and uses a selection-aware
+ * ForEach key.
  */
 import {
   MobileDevicePreset,
@@ -15,6 +35,7 @@ import {
   SecChBrandVersion,
   UsTimezoneId
 } from '../../contracts/ProfileContracts';
+import { getUsTimezoneOffsetMinutes } from '../../fingerprint/UsPersonaPresets';
 import {
   Palette,
   SPACE_XS,
@@ -23,7 +44,6 @@ import {
   SPACE_LG,
   RADIUS_SM,
   RADIUS_MD,
-  RADIUS_LG,
   RADIUS_PILL,
   FONT_CAPTION,
   FONT_BODY_SM,
@@ -31,7 +51,6 @@ import {
   WEIGHT_MEDIUM,
   WEIGHT_SEMI,
   WEIGHT_BOLD,
-  TOUCH_TARGET,
   getPalette
 } from '../theme/DesignTokens';
 
@@ -75,6 +94,18 @@ const MEMORY_MAX: number = 16;
 const TOUCH_MIN: number = 5;
 const TOUCH_MAX: number = 10;
 
+/** Compact layout constants for the sheet. */
+const CARD_RADIUS: number = 16;
+const FIELD_HEIGHT: number = 36;
+const SEGMENT_HEIGHT: number = 30;
+const ACTION_HEIGHT: number = 38;
+const PRIMARY_ACTION_BLUE: string = '#2563EB';
+
+/** Hardware segmented-picker option sets (all real navigator values). */
+const CORES_OPTIONS: Array<number> = [4, 6, 8, 12];
+const MEMORY_OPTIONS: Array<number> = [4, 6, 8, 12];
+const TOUCH_OPTIONS: Array<number> = [5, 10];
+
 /** The closed set of US timezones offered by the chip selector. */
 const US_TIMEZONE_OPTIONS: Array<UsTimezoneId> = [
   'America/New_York',
@@ -86,12 +117,30 @@ const US_TIMEZONE_OPTIONS: Array<UsTimezoneId> = [
   'Pacific/Honolulu'
 ];
 
+/** Short city name for a US timezone id ('New York', 'Los Angeles', ...). */
+function timezoneCityLabel(tz: UsTimezoneId): string {
+  if (tz === 'Pacific/Honolulu') {
+    return 'Honolulu';
+  }
+  return tz.replace('America/', '').replace('_', ' ');
+}
+
+/**
+ * UTC offset label for a getTimezoneOffset() minute value (positive = west
+ * of UTC), e.g. 300 -> 'UTC-5', 600 -> 'UTC-10'. All US zones are whole hours.
+ */
+function timezoneUtcLabel(tz: UsTimezoneId): string {
+  const minutesWest: number = getUsTimezoneOffsetMinutes(tz);
+  return 'UTC-' + Math.floor(minutesWest / 60).toString();
+}
+
 /**
  * Validates a mobile US fingerprint draft. Pure function: never mutates the
  * input. Enforces mobile-US invariants (isMobile true, en-US locale, US
  * timezone), range-checks screen/hardware numbers, and warns when a custom
  * User-Agent drops the Mobile marker or leaks ArkWeb/OpenHarmony markers.
- * `normalized` always carries clamped numbers and forced US fields.
+ * `normalized` always carries clamped numbers, forced US fields and a
+ * timezone offset derived from the selected zone id.
  */
 export function validateMobileFingerprintDraft(draft: MobileUsFingerprint): MobileDraftValidation {
   const errors: Array<string> = [];
@@ -136,6 +185,9 @@ export function validateMobileFingerprintDraft(draft: MobileUsFingerprint): Mobi
   }
   if (draft.chromeMajor < 90 || draft.chromeMajor > 200) {
     errors.push('Chrome 主版本号异常');
+  }
+  if (draft.chromeFullVersion.trim() === '') {
+    errors.push('Chrome 完整版本不能为空');
   }
   if (draft.seed < 0 || !isFinite(draft.seed)) {
     errors.push('噪声种子需为非负整数');
@@ -187,7 +239,9 @@ export function validateMobileFingerprintDraft(draft: MobileUsFingerprint): Mobi
     webglVendor: draft.webglVendor,
     webglRenderer: draft.webglRenderer,
     timezone: draft.timezone,
-    timezoneOffsetMinutes: draft.timezoneOffsetMinutes,
+    // getTimezoneOffset() semantics: positive = west of UTC (NY = +300).
+    // The injected script subtracts this from UTC, so it MUST match the zone.
+    timezoneOffsetMinutes: getUsTimezoneOffsetMinutes(draft.timezone),
     locale: 'en-US',
     languages: ['en-US', 'en'],
     acceptLanguage: 'en-US,en;q=0.9',
@@ -230,8 +284,11 @@ export function uaWarningText(userAgent: string): string {
 
 @Component
 export struct FingerprintDetailSheet {
-  /** The profile whose fingerprint is being edited. */
-  @Prop profile: MuseAccountProfile = placeholderSheetProfile();
+  /**
+   * The profile whose fingerprint is being edited. @Watch keeps the draft in
+   * sync when the host re-targets the sheet at another account (M1 → M2).
+   */
+  @Prop @Watch('syncFromProfile') profile: MuseAccountProfile = placeholderSheetProfile();
   /** Built-in US mobile device presets for the quick switcher. */
   @Prop presets: Array<MobileDevicePreset> = [];
   /** Current color mode. */
@@ -250,11 +307,12 @@ export struct FingerprintDetailSheet {
   onCancel: () => void = (): void => {
   };
 
-  // --- Draft fields (initialized from the profile in aboutToAppear) ---
+  // --- Draft fields (initialized from the profile) ---
   @State private draftPresetId: string = '';
   @State private draftDeviceLabel: string = '';
   @State private draftDeviceModel: string = '';
   @State private draftAndroidVersion: string = '';
+  /** Preserved verbatim on save; not exposed (no runtime effect). */
   @State private draftBuildId: string = '';
   @State private draftChromeMajor: number = 131;
   @State private draftChromeFullVersion: string = '';
@@ -277,14 +335,36 @@ export struct FingerprintDetailSheet {
   @State private draftWebrtcProtection: boolean = true;
   @State private draftHideWebView: boolean = true;
   @State private autoSyncUa: boolean = true;
+  /** Advanced drawer (collapsed by default to keep the sheet calm). */
+  @State private advancedExpanded: boolean = false;
 
   @State private saveErrors: Array<string> = [];
+
+  /** Profile id whose fingerprint is currently loaded into the draft. */
+  private syncedProfileId: string = '';
 
   private palette(): Palette {
     return getPalette(this.isDark);
   }
 
   aboutToAppear(): void {
+    this.loadDraftFromProfile();
+  }
+
+  /**
+   * @Watch target: reloads the draft when the host re-targets the sheet at
+   * another account (M1 → M2). Guarded by id so ordinary snapshot re-renders
+   * of the same profile never clobber in-progress edits.
+   */
+  syncFromProfile(): void {
+    if (this.profile.id === this.syncedProfileId) {
+      return;
+    }
+    this.loadDraftFromProfile();
+  }
+
+  /** Loads every draft field from the bound profile. */
+  private loadDraftFromProfile(): void {
     const fp: MobileUsFingerprint = this.profile.fingerprint;
     this.draftPresetId = fp.presetId;
     this.draftDeviceLabel = fp.deviceLabel;
@@ -311,12 +391,22 @@ export struct FingerprintDetailSheet {
     this.draftClientRectsNoise = fp.clientRectsNoiseEnabled;
     this.draftWebrtcProtection = fp.webrtcProtectionEnabled;
     this.draftHideWebView = fp.hideWebViewArtifacts;
-    this.autoSyncUa = true;
+    // A stored UA identical to the device-derived one means auto-sync was on.
+    const derivedUa: string = buildMobileUserAgent(fp.androidVersion, fp.deviceModel,
+      fp.chromeFullVersion);
+    this.autoSyncUa = fp.userAgent.trim() === '' || fp.userAgent === derivedUa;
     this.saveErrors = [];
+    this.syncedProfileId = this.profile.id;
   }
 
   private currentUaWarning(): string {
     return uaWarningText(this.draftUserAgent);
+  }
+
+  /** UA that the auto-sync mode will persist for the current device fields. */
+  private autoUaPreview(): string {
+    return buildMobileUserAgent(this.draftAndroidVersion, this.draftDeviceModel,
+      this.draftChromeFullVersion);
   }
 
   private applyPreset(preset: MobileDevicePreset): void {
@@ -344,8 +434,7 @@ export struct FingerprintDetailSheet {
 
   private syncUaFromDeviceFields(): void {
     if (this.autoSyncUa) {
-      this.draftUserAgent = buildMobileUserAgent(this.draftAndroidVersion, this.draftDeviceModel,
-        this.draftChromeFullVersion);
+      this.draftUserAgent = this.autoUaPreview();
     }
   }
 
@@ -363,6 +452,14 @@ export struct FingerprintDetailSheet {
       return fallback;
     }
     return parsed;
+  }
+
+  /** Mirrors chromeMajor from the typed full version so hints never drift. */
+  private syncChromeMajorFromFullVersion(fullVersion: string): void {
+    const majorParsed: number = Math.round(Number(fullVersion.split('.')[0]));
+    if (isFinite(majorParsed) && majorParsed > 0) {
+      this.draftChromeMajor = majorParsed;
+    }
   }
 
   private buildDraft(): MobileUsFingerprint {
@@ -389,9 +486,7 @@ export struct FingerprintDetailSheet {
       chromeMajor: this.draftChromeMajor,
       chromeFullVersion: this.draftChromeFullVersion,
       isMobile: true,
-      userAgent: this.autoSyncUa
-        ? buildMobileUserAgent(this.draftAndroidVersion, this.draftDeviceModel, this.draftChromeFullVersion)
-        : this.draftUserAgent,
+      userAgent: this.autoSyncUa ? this.autoUaPreview() : this.draftUserAgent,
       brands: brands,
       platform: 'Android',
       platformVersion: this.draftPlatformVersion,
@@ -404,7 +499,9 @@ export struct FingerprintDetailSheet {
       webglVendor: this.draftWebglVendor,
       webglRenderer: this.draftWebglRenderer,
       timezone: this.draftTimezone,
-      timezoneOffsetMinutes: this.profile.fingerprint.timezoneOffsetMinutes,
+      // Derived from the zone id so Date.getTimezoneOffset() always matches
+      // Intl.DateTimeFormat().resolvedOptions().timeZone.
+      timezoneOffsetMinutes: getUsTimezoneOffsetMinutes(this.draftTimezone),
       locale: 'en-US',
       languages: ['en-US', 'en'],
       acceptLanguage: 'en-US,en;q=0.9',
@@ -435,370 +532,782 @@ export struct FingerprintDetailSheet {
     this.draftSeedText = nextSeed.toString();
   }
 
-  // ---------- Builders ----------
-
-  @Builder
-  private sectionTitle(titleText: string) {
-    Text(titleText)
-      .fontSize(FONT_BODY_SM)
-      .fontWeight(WEIGHT_SEMI)
-      .fontColor(this.palette().textPrimary)
-      .margin({ top: SPACE_LG, bottom: SPACE_SM })
+  /** Live one-line model summary for the header card. */
+  private summaryLine(): string {
+    const model: string = this.draftDeviceModel.trim() === ''
+      ? '未命名机型' : this.draftDeviceModel.trim();
+    return model + ' · Android ' + this.draftAndroidVersion + ' · Chrome ' +
+      this.draftChromeMajor.toString() + ' · en-US · ' + timezoneCityLabel(this.draftTimezone);
   }
 
-  @Builder
-  private chip(labelText: string, isSelected: boolean, onTap: () => void) {
-    Text(labelText)
-      .fontSize(FONT_CAPTION)
-      .fontWeight(isSelected ? WEIGHT_SEMI : WEIGHT_MEDIUM)
-      .fontColor(isSelected ? '#FFFFFF' : this.palette().textSecondary)
-      .padding({ left: SPACE_MD, right: SPACE_MD, top: 6, bottom: 6 })
-      .borderRadius(RADIUS_PILL)
-      .backgroundColor(isSelected ? this.palette().accent : this.palette().bgElevated)
-      .border({
-        width: 0.5,
-        color: isSelected ? this.palette().accent : this.palette().border
-      })
-      .onClick(() => {
-        onTap();
-      })
+  private hashPreview(): string {
+    const hash: string = this.profile.fingerprint.fingerprintHash;
+    if (hash.length >= 8) {
+      return hash.slice(0, 8);
+    }
+    return hash.length > 0 ? hash : '--------';
   }
 
+  // ---------- Builders (dynamic values always read this.* directly) ----------
+
   @Builder
-  private timezoneChips() {
+  private cardHeader(titleText: string, hintText: string) {
     Row() {
-      ForEach(US_TIMEZONE_OPTIONS, (tz: UsTimezoneId) => {
-        Row() {
-          this.chip(tz.replace('America/', '').replace('Pacific/', ''), this.draftTimezone === tz,
-            (): void => {
-              this.draftTimezone = tz;
-            })
-        }
-        .margin({ right: SPACE_XS, bottom: SPACE_XS })
-      }, (tz: UsTimezoneId) => {
-        return tz;
-      })
-    }
-    .width('100%')
-  }
-
-  @Builder
-  private presetChips() {
-    Scroll() {
-      Row() {
-        ForEach(this.presets, (preset: MobileDevicePreset) => {
-          Row() {
-            this.chip(preset.displayName, this.draftPresetId === preset.id, (): void => {
-              this.applyPreset(preset);
-            })
-          }
-        }, (preset: MobileDevicePreset) => {
-          return preset.id;
-        })
-      }
-    }
-    .scrollable(ScrollDirection.Horizontal)
-    .scrollBar(BarState.Off)
-    .width('100%')
-  }
-
-  @Builder
-  private valueChipRow(labelText: string, options: Array<number>, selectedValue: number,
-    onPick: (value: number) => void) {
-    Row() {
-      Text(labelText)
-        .fontSize(FONT_CAPTION)
-        .fontColor(this.palette().textSecondary)
-        .width(120)
-      ForEach(options, (option: number) => {
-        Row() {
-          this.chip(option.toString(), selectedValue === option, (): void => {
-            onPick(option);
-          })
-        }
-        .margin({ left: SPACE_XS })
-      }, (option: number) => {
-        return option.toString();
-      })
-    }
-    .width('100%')
-    .margin({ top: SPACE_SM })
-  }
-
-  @Builder
-  private textFieldRow(labelText: string, placeholderText: string, valueText: string,
-    isNumeric: boolean, isDecimal: boolean, onChanged: (value: string) => void) {
-    Column() {
-      Text(labelText)
-        .fontSize(FONT_CAPTION)
-        .fontColor(this.palette().textSecondary)
-      TextInput({ text: valueText, placeholder: placeholderText })
+      Text(titleText)
         .fontSize(FONT_BODY_SM)
-        .fontColor(this.palette().textPrimary)
-        .placeholderColor(this.palette().textMuted)
-        .backgroundColor(this.palette().bgElevated)
-        .borderRadius(RADIUS_SM)
-        .height(40)
-        .margin({ top: SPACE_XS })
-        .type(isNumeric ? (isDecimal ? InputType.NUMBER_DECIMAL : InputType.Number) : InputType.Normal)
-        .onChange((value: string) => {
-          onChanged(value);
-        })
-        .accessibilityText(labelText)
-    }
-    .alignItems(HorizontalAlign.Start)
-  }
-
-  @Builder
-  private toggleRow(labelText: string, isOn: boolean, onToggle: (value: boolean) => void) {
-    Row() {
-      Text(labelText)
-        .fontSize(FONT_BODY_SM)
+        .fontWeight(WEIGHT_SEMI)
         .fontColor(this.palette().textPrimary)
         .layoutWeight(1)
-
-      Toggle({ type: ToggleType.Switch, isOn: isOn })
-        .selectedColor(this.palette().accent)
-        .onChange((value: boolean) => {
-          onToggle(value);
-        })
-        .accessibilityText(labelText)
+      if (hintText !== '') {
+        Text(hintText)
+          .fontSize(FONT_CAPTION)
+          .fontColor(this.palette().textMuted)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .margin({ left: SPACE_SM })
+      }
     }
     .width('100%')
-    .height(44)
     .alignItems(VerticalAlign.Center)
   }
 
   @Builder
-  private warningBanner(warningText: string) {
-    Row() {
-      Text('⚠️')
-        .fontSize(FONT_CAPTION)
-      Text(warningText)
-        .fontSize(FONT_CAPTION)
-        .fontColor(this.palette().warning)
-        .layoutWeight(1)
-        .margin({ left: SPACE_SM })
-    }
-    .width('100%')
-    .padding(SPACE_SM)
-    .borderRadius(RADIUS_SM)
-    .backgroundColor(this.palette().bgElevated)
-    .margin({ top: SPACE_SM })
+  private fieldLabel(labelText: string) {
+    Text(labelText)
+      .fontSize(FONT_CAPTION)
+      .fontColor(this.palette().textSecondary)
+      .margin({ bottom: SPACE_XS })
   }
 
   @Builder
-  private errorList() {
+  private summaryCard() {
     Column() {
-      ForEach(this.saveErrors, (errorText: string) => {
-        Row() {
-          Text('✕')
+      Row() {
+        Text(this.profile.badgeText)
+          .fontSize(FONT_BODY_SM)
+          .fontWeight(WEIGHT_BOLD)
+          .fontColor('#FFFFFF')
+          .textAlign(TextAlign.Center)
+          .width(36)
+          .height(36)
+          .borderRadius(18)
+          .backgroundColor(this.profile.accentColor)
+          .accessibilityText('账号徽标 ' + this.profile.badgeText)
+
+        Column() {
+          Text(this.profile.name)
+            .fontSize(FONT_BODY)
+            .fontWeight(WEIGHT_SEMI)
+            .fontColor(this.palette().textPrimary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(this.summaryLine())
             .fontSize(FONT_CAPTION)
-            .fontWeight(WEIGHT_BOLD)
-            .fontColor(this.palette().danger)
-          Text(errorText)
-            .fontSize(FONT_CAPTION)
-            .fontColor(this.palette().danger)
-            .layoutWeight(1)
-            .margin({ left: SPACE_SM })
+            .fontColor(this.palette().textSecondary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .margin({ top: 2 })
         }
-        .margin({ top: SPACE_XS })
-      }, (errorText: string) => {
-        return errorText;
-      })
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        .margin({ left: SPACE_MD })
+
+        Text('✕')
+          .fontSize(14)
+          .fontColor(this.palette().textMuted)
+          .textAlign(TextAlign.Center)
+          .width(30)
+          .height(30)
+          .borderRadius(15)
+          .backgroundColor(this.palette().bgElevated)
+          .onClick((): void => {
+            this.onCancel();
+          })
+          .accessibilityText('关闭指纹详情')
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Row() {
+        Text('FP #' + this.hashPreview())
+          .fontSize(FONT_CAPTION)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.palette().textSecondary)
+        Text('强制美区移动端 · 不可切桌面')
+          .fontSize(FONT_CAPTION)
+          .fontColor(this.palette().textMuted)
+          .margin({ left: SPACE_SM })
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .width('100%')
+      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+      .borderRadius(RADIUS_PILL)
+      .backgroundColor(this.palette().bgElevated)
+      .margin({ top: SPACE_MD })
+      .alignItems(VerticalAlign.Center)
     }
     .width('100%')
-    .padding(SPACE_SM)
-    .borderRadius(RADIUS_SM)
-    .backgroundColor(this.palette().bgElevated)
+    .padding(SPACE_LG)
+    .borderRadius(CARD_RADIUS)
+    .backgroundColor(this.palette().bgCard)
+    .border({ width: 0.5, color: this.palette().border })
   }
 
-  build() {
+  @Builder
+  private presetCard() {
     Column() {
+      this.cardHeader('机型预设', '点按填充，仍可继续微调')
       Scroll() {
+        Row({ space: SPACE_SM }) {
+          ForEach(this.presets, (preset: MobileDevicePreset) => {
+            Row() {
+              Text(preset.displayName)
+                .fontSize(12)
+                .fontWeight(this.draftPresetId === preset.id ? WEIGHT_SEMI : WEIGHT_MEDIUM)
+                .fontColor(this.draftPresetId === preset.id ? '#FFFFFF' : this.palette().textSecondary)
+                .maxLines(1)
+            }
+            .height(32)
+            .padding({ left: 12, right: 12 })
+            .borderRadius(16)
+            .backgroundColor(this.draftPresetId === preset.id
+              ? this.palette().accent : this.palette().bgElevated)
+            .border({
+              width: 0.5,
+              color: this.draftPresetId === preset.id
+                ? this.palette().accent : this.palette().border
+            })
+            .onClick((): void => {
+              this.applyPreset(preset);
+            })
+            .accessibilityText('机型预设 ' + preset.displayName)
+          }, (preset: MobileDevicePreset) => {
+            return preset.id + (this.draftPresetId === preset.id ? '_1' : '_0');
+          })
+        }
+        .padding({ top: 1, bottom: 1 })
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+      .margin({ top: SPACE_MD })
+      .align(Alignment.Start)
+    }
+    .width('100%')
+    .padding(SPACE_LG)
+    .borderRadius(CARD_RADIUS)
+    .backgroundColor(this.palette().bgCard)
+    .border({ width: 0.5, color: this.palette().border })
+  }
+
+  @Builder
+  private identityCard() {
+    Column() {
+      this.cardHeader('核心身份与时区', '')
+
+      // --- 机型名称 + Android 版本: compact two-column row ---
+      Row({ space: SPACE_SM }) {
         Column() {
-          // --- Top info badges ---
-          Column() {
-            Text('强制移动端美区浏览器模式（手机端绝不误切桌面网页）')
-              .fontSize(FONT_CAPTION)
-              .fontWeight(WEIGHT_SEMI)
-              .fontColor('#FFFFFF')
-              .padding({ left: SPACE_MD, right: SPACE_MD, top: SPACE_XS, bottom: SPACE_XS })
-              .borderRadius(RADIUS_PILL)
-              .backgroundColor(this.palette().accent)
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-
-          Column() {
-            Text('FP #' + this.profile.fingerprint.fingerprintHash.slice(0, 8) + ' · ' +
-              this.profile.fingerprint.deviceLabel)
-              .fontSize(FONT_CAPTION)
-              .fontColor(this.palette().textSecondary)
-              .padding({ left: SPACE_MD, right: SPACE_MD, top: SPACE_XS, bottom: SPACE_XS })
-              .borderRadius(RADIUS_PILL)
-              .backgroundColor(this.palette().bgElevated)
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-          .margin({ top: SPACE_SM })
-
-          // --- 0. Quick mobile preset switcher ---
-          this.sectionTitle('快速机型预设（点按填充表单，仍可继续手动修改）')
-          this.presetChips()
-
-          // --- 1. US region & timezone ---
-          this.sectionTitle('美区地域与时区')
-          this.timezoneChips()
-          Row() {
-            Text('语言：en-US（锁定）')
-              .fontSize(FONT_CAPTION)
-              .fontColor(this.palette().textMuted)
-            Text('Accept-Language: en-US,en;q=0.9')
-              .fontSize(FONT_CAPTION)
-              .fontColor(this.palette().textMuted)
-              .margin({ left: SPACE_MD })
-          }
-          .margin({ top: SPACE_SM })
-
-          // --- 2. Device model & browser version ---
-          this.sectionTitle('移动机型与浏览器版本')
-          this.textFieldRow('机型名称 deviceModel', '例如 Pixel 9 Pro', this.draftDeviceModel, false, false,
-            (value: string): void => {
+          this.fieldLabel('机型名称')
+          TextInput({ text: this.draftDeviceModel, placeholder: '例如 Pixel 9 Pro' })
+            .fontSize(FONT_BODY_SM)
+            .fontColor(this.palette().textPrimary)
+            .placeholderColor(this.palette().textMuted)
+            .backgroundColor(this.palette().bgElevated)
+            .borderRadius(RADIUS_SM)
+            .border({ width: 0.5, color: this.palette().border })
+            .height(FIELD_HEIGHT)
+            .onChange((value: string): void => {
               this.draftDeviceModel = value;
+              this.draftDeviceLabel = value.trim() === '' ? '' : value.trim() + ' (US)';
               this.syncUaFromDeviceFields();
             })
-          this.textFieldRow('Android 版本', '例如 15', this.draftAndroidVersion, false, false,
-            (value: string): void => {
+            .accessibilityText('机型名称 deviceModel')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Column() {
+          this.fieldLabel('Android 版本')
+          TextInput({ text: this.draftAndroidVersion, placeholder: '例如 15' })
+            .fontSize(FONT_BODY_SM)
+            .fontColor(this.palette().textPrimary)
+            .placeholderColor(this.palette().textMuted)
+            .backgroundColor(this.palette().bgElevated)
+            .borderRadius(RADIUS_SM)
+            .border({ width: 0.5, color: this.palette().border })
+            .height(FIELD_HEIGHT)
+            .onChange((value: string): void => {
               this.draftAndroidVersion = value;
               this.draftPlatformVersion = value + '.0.0';
               this.syncUaFromDeviceFields();
             })
-          this.textFieldRow('Build ID', '例如 AP4A.250105.002', this.draftBuildId, false, false,
-            (value: string): void => {
-              this.draftBuildId = value;
-            })
-          this.textFieldRow('Chrome 完整版本', '例如 131.0.6778.81', this.draftChromeFullVersion, false, false,
-            (value: string): void => {
-              this.draftChromeFullVersion = value;
-              const majorParsed: number = Math.round(Number(value.split('.')[0]));
-              if (isFinite(majorParsed) && majorParsed > 0) {
-                this.draftChromeMajor = majorParsed;
-              }
-              this.syncUaFromDeviceFields();
-            })
+            .accessibilityText('Android 版本')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .margin({ top: SPACE_MD })
+      .alignItems(VerticalAlign.Bottom)
 
-          Row() {
-            Text('自动按机型同步 UA')
-              .fontSize(FONT_BODY_SM)
-              .fontColor(this.palette().textPrimary)
-              .layoutWeight(1)
-            Toggle({ type: ToggleType.Switch, isOn: this.autoSyncUa })
-              .selectedColor(this.palette().accent)
-              .onChange((value: boolean): void => {
-                this.autoSyncUa = value;
-                this.syncUaFromDeviceFields();
+      // --- US timezone: horizontal scrollable chip strip (never overflows) ---
+      Column() {
+        this.fieldLabel('美国时区')
+        Scroll() {
+          Row({ space: 6 }) {
+            ForEach(US_TIMEZONE_OPTIONS, (tz: UsTimezoneId) => {
+              Row() {
+                Text(timezoneCityLabel(tz) + ' · ' + timezoneUtcLabel(tz))
+                  .fontSize(12)
+                  .fontWeight(this.draftTimezone === tz ? WEIGHT_SEMI : WEIGHT_MEDIUM)
+                  .fontColor(this.draftTimezone === tz ? '#FFFFFF' : this.palette().textSecondary)
+                  .maxLines(1)
+              }
+              .height(32)
+              .padding({ left: 12, right: 12 })
+              .borderRadius(16)
+              .backgroundColor(this.draftTimezone === tz
+                ? this.palette().accent : this.palette().bgElevated)
+              .border({
+                width: 0.5,
+                color: this.draftTimezone === tz ? this.palette().accent : this.palette().border
               })
-              .accessibilityText('自动按机型同步 UA')
+              .onClick((): void => {
+                this.draftTimezone = tz;
+              })
+              .accessibilityText('时区 ' + timezoneCityLabel(tz))
+            }, (tz: UsTimezoneId) => {
+              return tz + (this.draftTimezone === tz ? '_1' : '_0');
+            })
           }
-          .width('100%')
-          .height(44)
-          .margin({ top: SPACE_SM })
-          .alignItems(VerticalAlign.Center)
+          .padding({ top: 1, bottom: 1 })
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+        .align(Alignment.Start)
+      }
+      .alignItems(HorizontalAlign.Start)
+      .width('100%')
+      .margin({ top: SPACE_MD })
 
-          if (!this.autoSyncUa) {
-            Column() {
-              Text('自定义 User-Agent')
-                .fontSize(FONT_CAPTION)
-                .fontColor(this.palette().textSecondary)
-              TextArea({ text: this.draftUserAgent, placeholder: '输入完整移动端 User-Agent' })
-                .fontSize(FONT_CAPTION)
-                .fontColor(this.palette().textPrimary)
-                .placeholderColor(this.palette().textMuted)
-                .backgroundColor(this.palette().bgElevated)
-                .borderRadius(RADIUS_SM)
-                .height(88)
-                .margin({ top: SPACE_XS })
-                .onChange((value: string): void => {
-                  this.draftUserAgent = value;
-                })
-                .accessibilityText('自定义 User-Agent 输入框')
-              if (this.currentUaWarning() !== '') {
-                this.warningBanner(this.currentUaWarning())
-              }
+      // --- Runtime proof: standard offset + Intl zone stay in lockstep ---
+      Text('标准偏移 ' + getUsTimezoneOffsetMinutes(this.draftTimezone).toString() +
+        ' 分钟（夏令时自动切换）· Intl = ' + this.draftTimezone)
+        .fontSize(FONT_CAPTION)
+        .fontColor(this.palette().textMuted)
+        .maxLines(2)
+        .width('100%')
+        .margin({ top: SPACE_SM })
+
+      // --- Locked locale badge ---
+      Row() {
+        Text('语言 / 地区')
+          .fontSize(FONT_CAPTION)
+          .fontColor(this.palette().textSecondary)
+          .layoutWeight(1)
+        Text('🔒 en-US · en · q=0.9')
+          .fontSize(FONT_CAPTION)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.palette().textPrimary)
+          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+          .borderRadius(RADIUS_PILL)
+          .backgroundColor(this.palette().bgElevated)
+      }
+      .width('100%')
+      .margin({ top: SPACE_MD })
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .padding(SPACE_LG)
+    .borderRadius(CARD_RADIUS)
+    .backgroundColor(this.palette().bgCard)
+    .border({ width: 0.5, color: this.palette().border })
+  }
+
+  @Builder
+  private hardwareCard() {
+    Column() {
+      this.cardHeader('硬件与防追踪', '仅保留脚本真实生效项')
+
+      // --- CPU 核心 ---
+      Row() {
+        Text('CPU 核心')
+          .fontSize(FONT_CAPTION)
+          .fontColor(this.palette().textSecondary)
+          .width(76)
+        Row({ space: 6 }) {
+          ForEach(CORES_OPTIONS, (option: number) => {
+            Row() {
+              Text(option.toString())
+                .fontSize(12)
+                .fontWeight(this.draftHardwareConcurrency === option ? WEIGHT_SEMI : WEIGHT_MEDIUM)
+                .fontColor(this.draftHardwareConcurrency === option
+                  ? '#FFFFFF' : this.palette().textSecondary)
             }
-            .width('100%')
-            .alignItems(HorizontalAlign.Start)
-            .margin({ top: SPACE_SM })
-          }
+            .justifyContent(FlexAlign.Center)
+            .layoutWeight(1)
+            .height(SEGMENT_HEIGHT)
+            .borderRadius(RADIUS_SM)
+            .backgroundColor(this.draftHardwareConcurrency === option
+              ? this.palette().accent : this.palette().bgElevated)
+            .onClick((): void => {
+              this.draftHardwareConcurrency = option;
+            })
+            .accessibilityText('CPU 核心 ' + option.toString())
+          }, (option: number) => {
+            return option.toString() + (this.draftHardwareConcurrency === option ? '_1' : '_0');
+          })
+        }
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .margin({ top: SPACE_MD })
+      .alignItems(VerticalAlign.Center)
 
-          // --- 3. Screen & hardware specs ---
-          this.sectionTitle('屏幕与硬件规格')
-          this.textFieldRow('屏幕宽度 px（320-540）', '例如 412', this.draftScreenWidthText, true, false,
-            (value: string): void => {
-              this.draftScreenWidthText = value;
+      // --- 设备内存 ---
+      Row() {
+        Text('设备内存')
+          .fontSize(FONT_CAPTION)
+          .fontColor(this.palette().textSecondary)
+          .width(76)
+        Row({ space: 6 }) {
+          ForEach(MEMORY_OPTIONS, (option: number) => {
+            Row() {
+              Text(option.toString() + 'G')
+                .fontSize(12)
+                .fontWeight(this.draftDeviceMemory === option ? WEIGHT_SEMI : WEIGHT_MEDIUM)
+                .fontColor(this.draftDeviceMemory === option
+                  ? '#FFFFFF' : this.palette().textSecondary)
+            }
+            .justifyContent(FlexAlign.Center)
+            .layoutWeight(1)
+            .height(SEGMENT_HEIGHT)
+            .borderRadius(RADIUS_SM)
+            .backgroundColor(this.draftDeviceMemory === option
+              ? this.palette().accent : this.palette().bgElevated)
+            .onClick((): void => {
+              this.draftDeviceMemory = option;
             })
-          this.textFieldRow('屏幕高度 px（600-1200）', '例如 915', this.draftScreenHeightText, true, false,
-            (value: string): void => {
-              this.draftScreenHeightText = value;
-            })
-          this.textFieldRow('设备像素比（1.5-4.5）', '例如 2.625', this.draftDprText, true, true,
-            (value: string): void => {
-              this.draftDprText = value;
-            })
-          this.valueChipRow('CPU 核心数', [4, 6, 8], this.draftHardwareConcurrency,
-            (value: number): void => {
-              this.draftHardwareConcurrency = value;
-            })
-          this.valueChipRow('设备内存 GB', [4, 6, 8], this.draftDeviceMemory,
-            (value: number): void => {
-              this.draftDeviceMemory = value;
-            })
-          this.valueChipRow('最大触点数', [5, 10], this.draftMaxTouchPoints,
-            (value: number): void => {
-              this.draftMaxTouchPoints = value;
-            })
+            .accessibilityText('设备内存 ' + option.toString() + ' GB')
+          }, (option: number) => {
+            return option.toString() + (this.draftDeviceMemory === option ? '_1' : '_0');
+          })
+        }
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .margin({ top: SPACE_SM })
+      .alignItems(VerticalAlign.Center)
 
-          // --- 4. GPU / WebGL disguise ---
-          this.sectionTitle('GPU / WebGL 伪装')
-          this.textFieldRow('WebGL Vendor', '例如 Qualcomm', this.draftWebglVendor, false, false,
-            (value: string): void => {
-              this.draftWebglVendor = value;
+      // --- 触控点数 ---
+      Row() {
+        Text('触控点数')
+          .fontSize(FONT_CAPTION)
+          .fontColor(this.palette().textSecondary)
+          .width(76)
+        Row({ space: 6 }) {
+          ForEach(TOUCH_OPTIONS, (option: number) => {
+            Row() {
+              Text(option.toString())
+                .fontSize(12)
+                .fontWeight(this.draftMaxTouchPoints === option ? WEIGHT_SEMI : WEIGHT_MEDIUM)
+                .fontColor(this.draftMaxTouchPoints === option
+                  ? '#FFFFFF' : this.palette().textSecondary)
+            }
+            .justifyContent(FlexAlign.Center)
+            .layoutWeight(1)
+            .height(SEGMENT_HEIGHT)
+            .borderRadius(RADIUS_SM)
+            .backgroundColor(this.draftMaxTouchPoints === option
+              ? this.palette().accent : this.palette().bgElevated)
+            .onClick((): void => {
+              this.draftMaxTouchPoints = option;
             })
-          this.textFieldRow('WebGL Renderer', '例如 Adreno (TM) 740', this.draftWebglRenderer, false, false,
-            (value: string): void => {
-              this.draftWebglRenderer = value;
-            })
+            .accessibilityText('最大触点数 ' + option.toString())
+          }, (option: number) => {
+            return option.toString() + (this.draftMaxTouchPoints === option ? '_1' : '_0');
+          })
+        }
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .margin({ top: SPACE_SM })
+      .alignItems(VerticalAlign.Center)
 
-          // --- 5. Noise seed & protection switches ---
-          this.sectionTitle('噪声种子与防护开关')
-          Row() {
+      Divider()
+        .color(this.palette().border)
+        .strokeWidth(0.5)
+        .margin({ top: SPACE_MD, bottom: SPACE_XS })
+
+      // --- Real JS-enforced protection switches ---
+      Row() {
+        Text('Canvas 噪声')
+          .fontSize(FONT_BODY_SM)
+          .fontColor(this.palette().textPrimary)
+          .layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.draftCanvasNoise })
+          .selectedColor(this.palette().accent)
+          .onChange((value: boolean): void => {
+            this.draftCanvasNoise = value;
+          })
+          .accessibilityText('Canvas 2D 噪声')
+      }
+      .width('100%')
+      .height(40)
+      .alignItems(VerticalAlign.Center)
+
+      Divider().color(this.palette().border).strokeWidth(0.5)
+
+      Row() {
+        Text('WebGL 噪声')
+          .fontSize(FONT_BODY_SM)
+          .fontColor(this.palette().textPrimary)
+          .layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.draftWebglNoise })
+          .selectedColor(this.palette().accent)
+          .onChange((value: boolean): void => {
+            this.draftWebglNoise = value;
+          })
+          .accessibilityText('WebGL 噪声')
+      }
+      .width('100%')
+      .height(40)
+      .alignItems(VerticalAlign.Center)
+
+      Divider().color(this.palette().border).strokeWidth(0.5)
+
+      Row() {
+        Text('Audio 噪声')
+          .fontSize(FONT_BODY_SM)
+          .fontColor(this.palette().textPrimary)
+          .layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.draftAudioNoise })
+          .selectedColor(this.palette().accent)
+          .onChange((value: boolean): void => {
+            this.draftAudioNoise = value;
+          })
+          .accessibilityText('AudioContext 噪声')
+      }
+      .width('100%')
+      .height(40)
+      .alignItems(VerticalAlign.Center)
+
+      Divider().color(this.palette().border).strokeWidth(0.5)
+
+      Row() {
+        Text('ClientRects 噪声')
+          .fontSize(FONT_BODY_SM)
+          .fontColor(this.palette().textPrimary)
+          .layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.draftClientRectsNoise })
+          .selectedColor(this.palette().accent)
+          .onChange((value: boolean): void => {
+            this.draftClientRectsNoise = value;
+          })
+          .accessibilityText('ClientRects 噪声')
+      }
+      .width('100%')
+      .height(40)
+      .alignItems(VerticalAlign.Center)
+
+      Divider().color(this.palette().border).strokeWidth(0.5)
+
+      Row() {
+        Text('WebRTC 防泄漏')
+          .fontSize(FONT_BODY_SM)
+          .fontColor(this.palette().textPrimary)
+          .layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.draftWebrtcProtection })
+          .selectedColor(this.palette().accent)
+          .onChange((value: boolean): void => {
+            this.draftWebrtcProtection = value;
+          })
+          .accessibilityText('WebRTC 防真实 IP 泄漏')
+      }
+      .width('100%')
+      .height(40)
+      .alignItems(VerticalAlign.Center)
+
+      Divider().color(this.palette().border).strokeWidth(0.5)
+
+      Row() {
+        Text('隐藏 WebView 特征')
+          .fontSize(FONT_BODY_SM)
+          .fontColor(this.palette().textPrimary)
+          .layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.draftHideWebView })
+          .selectedColor(this.palette().accent)
+          .onChange((value: boolean): void => {
+            this.draftHideWebView = value;
+          })
+          .accessibilityText('隐藏 WebView 特征')
+      }
+      .width('100%')
+      .height(40)
+      .alignItems(VerticalAlign.Center)
+
+      Text('以上开关均由 document-start 脚本注入生效；WebGL 噪声同时控制 GPU 厂商/渲染器伪装。')
+        .fontSize(FONT_CAPTION)
+        .fontColor(this.palette().textMuted)
+        .width('100%')
+        .margin({ top: SPACE_SM })
+    }
+    .width('100%')
+    .padding(SPACE_LG)
+    .borderRadius(CARD_RADIUS)
+    .backgroundColor(this.palette().bgCard)
+    .border({ width: 0.5, color: this.palette().border })
+  }
+
+  @Builder
+  private advancedCard() {
+    Column() {
+      Row() {
+        Text('高级参数')
+          .fontSize(FONT_BODY_SM)
+          .fontWeight(WEIGHT_SEMI)
+          .fontColor(this.palette().textPrimary)
+          .layoutWeight(1)
+        Text(this.advancedExpanded ? '收起 ▴' : '展开 ▾')
+          .fontSize(FONT_CAPTION)
+          .fontColor(this.palette().textSecondary)
+      }
+      .width('100%')
+      .height(40)
+      .alignItems(VerticalAlign.Center)
+      .onClick((): void => {
+        this.advancedExpanded = !this.advancedExpanded;
+      })
+      .accessibilityText(this.advancedExpanded ? '收起高级参数' : '展开高级参数')
+
+      if (this.advancedExpanded) {
+        Divider().color(this.palette().border).strokeWidth(0.5)
+
+        // --- Screen resolution + DPR ---
+        Column() {
+          this.fieldLabel('屏幕分辨率 (px) 与 DPR')
+          Row({ space: SPACE_SM }) {
             Column() {
-              Text('噪声种子 seed')
-                .fontSize(FONT_CAPTION)
-                .fontColor(this.palette().textSecondary)
-              TextInput({ text: this.draftSeedText, placeholder: '例如 123456789' })
+              TextInput({ text: this.draftScreenWidthText, placeholder: '宽 412' })
                 .fontSize(FONT_BODY_SM)
                 .fontColor(this.palette().textPrimary)
                 .placeholderColor(this.palette().textMuted)
                 .backgroundColor(this.palette().bgElevated)
                 .borderRadius(RADIUS_SM)
-                .height(40)
+                .border({ width: 0.5, color: this.palette().border })
+                .height(FIELD_HEIGHT)
                 .type(InputType.Number)
-                .margin({ top: SPACE_XS })
                 .onChange((value: string): void => {
-                  this.draftSeedText = value;
+                  this.draftScreenWidthText = value;
                 })
-                .accessibilityText('噪声种子输入框')
+                .accessibilityText('屏幕宽度')
             }
-            .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
 
-            Button('随机种子')
+            Column() {
+              TextInput({ text: this.draftScreenHeightText, placeholder: '高 915' })
+                .fontSize(FONT_BODY_SM)
+                .fontColor(this.palette().textPrimary)
+                .placeholderColor(this.palette().textMuted)
+                .backgroundColor(this.palette().bgElevated)
+                .borderRadius(RADIUS_SM)
+                .border({ width: 0.5, color: this.palette().border })
+                .height(FIELD_HEIGHT)
+                .type(InputType.Number)
+                .onChange((value: string): void => {
+                  this.draftScreenHeightText = value;
+                })
+                .accessibilityText('屏幕高度')
+            }
+            .layoutWeight(1)
+
+            Column() {
+              TextInput({ text: this.draftDprText, placeholder: 'DPR 2.625' })
+                .fontSize(FONT_BODY_SM)
+                .fontColor(this.palette().textPrimary)
+                .placeholderColor(this.palette().textMuted)
+                .backgroundColor(this.palette().bgElevated)
+                .borderRadius(RADIUS_SM)
+                .border({ width: 0.5, color: this.palette().border })
+                .height(FIELD_HEIGHT)
+                .type(InputType.NUMBER_DECIMAL)
+                .onChange((value: string): void => {
+                  this.draftDprText = value;
+                })
+                .accessibilityText('设备像素比')
+            }
+            .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Bottom)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .margin({ top: SPACE_MD })
+
+        // --- Chrome version (drives UA + Sec-CH-UA brands) ---
+        Column() {
+          this.fieldLabel('Chrome 完整版本')
+          TextInput({ text: this.draftChromeFullVersion, placeholder: '例如 131.0.6778.81' })
+            .fontSize(FONT_BODY_SM)
+            .fontColor(this.palette().textPrimary)
+            .placeholderColor(this.palette().textMuted)
+            .backgroundColor(this.palette().bgElevated)
+            .borderRadius(RADIUS_SM)
+            .border({ width: 0.5, color: this.palette().border })
+            .height(FIELD_HEIGHT)
+            .onChange((value: string): void => {
+              this.draftChromeFullVersion = value;
+              this.syncChromeMajorFromFullVersion(value);
+              this.syncUaFromDeviceFields();
+            })
+            .accessibilityText('Chrome 完整版本')
+          Text('主版本 ' + this.draftChromeMajor.toString() + ' · Sec-CH-UA 品牌已同步')
+            .fontSize(FONT_CAPTION)
+            .fontColor(this.palette().textMuted)
+            .margin({ top: SPACE_XS })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .margin({ top: SPACE_MD })
+
+        // --- WebGL vendor / renderer ---
+        Column() {
+          this.fieldLabel('WebGL Vendor')
+          TextInput({ text: this.draftWebglVendor, placeholder: '例如 Qualcomm' })
+            .fontSize(FONT_BODY_SM)
+            .fontColor(this.palette().textPrimary)
+            .placeholderColor(this.palette().textMuted)
+            .backgroundColor(this.palette().bgElevated)
+            .borderRadius(RADIUS_SM)
+            .border({ width: 0.5, color: this.palette().border })
+            .height(FIELD_HEIGHT)
+            .onChange((value: string): void => {
+              this.draftWebglVendor = value;
+            })
+            .accessibilityText('WebGL Vendor')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .margin({ top: SPACE_MD })
+
+        Column() {
+          this.fieldLabel('WebGL Renderer')
+          TextInput({ text: this.draftWebglRenderer, placeholder: '例如 Adreno (TM) 740' })
+            .fontSize(FONT_BODY_SM)
+            .fontColor(this.palette().textPrimary)
+            .placeholderColor(this.palette().textMuted)
+            .backgroundColor(this.palette().bgElevated)
+            .borderRadius(RADIUS_SM)
+            .border({ width: 0.5, color: this.palette().border })
+            .height(FIELD_HEIGHT)
+            .onChange((value: string): void => {
+              this.draftWebglRenderer = value;
+            })
+            .accessibilityText('WebGL Renderer')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .margin({ top: SPACE_MD })
+
+        // --- User-Agent: auto-sync switch + custom editor ---
+        Row() {
+          Text('自动同步 UA')
+            .fontSize(FONT_BODY_SM)
+            .fontColor(this.palette().textPrimary)
+            .layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.autoSyncUa })
+            .selectedColor(this.palette().accent)
+            .onChange((value: boolean): void => {
+              this.autoSyncUa = value;
+              if (value) {
+                this.draftUserAgent = this.autoUaPreview();
+              }
+            })
+            .accessibilityText('自动按机型同步 UA')
+        }
+        .width('100%')
+        .height(40)
+        .margin({ top: SPACE_MD })
+        .alignItems(VerticalAlign.Center)
+
+        if (this.autoSyncUa) {
+          Text(this.autoUaPreview())
+            .fontSize(FONT_CAPTION)
+            .fontColor(this.palette().textMuted)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+            .padding(SPACE_SM)
+            .borderRadius(RADIUS_SM)
+            .backgroundColor(this.palette().bgElevated)
+        } else {
+          Column() {
+            this.fieldLabel('自定义 User-Agent')
+            TextArea({ text: this.draftUserAgent, placeholder: '输入完整移动端 User-Agent' })
               .fontSize(FONT_CAPTION)
               .fontColor(this.palette().textPrimary)
+              .placeholderColor(this.palette().textMuted)
               .backgroundColor(this.palette().bgElevated)
-              .height(40)
+              .borderRadius(RADIUS_SM)
+              .border({ width: 0.5, color: this.palette().border })
+              .height(88)
+              .onChange((value: string): void => {
+                this.draftUserAgent = value;
+              })
+              .accessibilityText('自定义 User-Agent')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+
+          if (this.currentUaWarning() !== '') {
+            Row() {
+              Text('⚠')
+                .fontSize(FONT_CAPTION)
+                .fontColor(this.palette().warning)
+              Text(this.currentUaWarning())
+                .fontSize(FONT_CAPTION)
+                .fontColor(this.palette().warning)
+                .layoutWeight(1)
+                .margin({ left: SPACE_SM })
+            }
+            .width('100%')
+            .padding(SPACE_SM)
+            .borderRadius(RADIUS_SM)
+            .backgroundColor(this.palette().bgElevated)
+            .margin({ top: SPACE_SM })
+          }
+        }
+
+        // --- Noise seed ---
+        Column() {
+          this.fieldLabel('噪声种子 seed')
+          Row() {
+            TextInput({ text: this.draftSeedText, placeholder: '例如 123456789' })
+              .fontSize(FONT_BODY_SM)
+              .fontColor(this.palette().textPrimary)
+              .placeholderColor(this.palette().textMuted)
+              .backgroundColor(this.palette().bgElevated)
+              .borderRadius(RADIUS_SM)
+              .border({ width: 0.5, color: this.palette().border })
+              .height(FIELD_HEIGHT)
+              .type(InputType.Number)
+              .layoutWeight(1)
+              .onChange((value: string): void => {
+                this.draftSeedText = value;
+              })
+              .accessibilityText('噪声种子')
+            Button('换种子')
+              .fontSize(FONT_CAPTION)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(this.palette().textPrimary)
+              .backgroundColor(this.palette().bgElevated)
+              .height(FIELD_HEIGHT)
+              .borderRadius(RADIUS_SM)
               .margin({ left: SPACE_SM })
               .onClick((): void => {
                 this.randomizeSeed();
@@ -806,45 +1315,121 @@ export struct FingerprintDetailSheet {
               .accessibilityText('随机生成噪声种子')
           }
           .width('100%')
-          .margin({ top: SPACE_SM })
-          .alignItems(VerticalAlign.Bottom)
+          .alignItems(VerticalAlign.Center)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .margin({ top: SPACE_MD })
+      }
+    }
+    .width('100%')
+    .padding(SPACE_LG)
+    .borderRadius(CARD_RADIUS)
+    .backgroundColor(this.palette().bgCard)
+    .border({ width: 0.5, color: this.palette().border })
+  }
 
-          Column() {
-            this.toggleRow('Canvas 2D 噪声', this.draftCanvasNoise, (value: boolean): void => {
-              this.draftCanvasNoise = value;
-            })
-            this.toggleRow('WebGL 噪声', this.draftWebglNoise, (value: boolean): void => {
-              this.draftWebglNoise = value;
-            })
-            this.toggleRow('AudioContext 噪声', this.draftAudioNoise, (value: boolean): void => {
-              this.draftAudioNoise = value;
-            })
-            this.toggleRow('ClientRects 微扰', this.draftClientRectsNoise, (value: boolean): void => {
-              this.draftClientRectsNoise = value;
-            })
-            this.toggleRow('WebRTC 防真实 IP 泄漏', this.draftWebrtcProtection, (value: boolean): void => {
-              this.draftWebrtcProtection = value;
-            })
-            this.toggleRow('隐藏 WebView/鸿蒙特征', this.draftHideWebView, (value: boolean): void => {
-              this.draftHideWebView = value;
-            })
-          }
-          .width('100%')
-          .margin({ top: SPACE_SM })
+  @Builder
+  private errorBanner() {
+    Column() {
+      Text('无法保存，请修正以下问题')
+        .fontSize(FONT_CAPTION)
+        .fontWeight(WEIGHT_SEMI)
+        .fontColor(this.palette().danger)
+        .width('100%')
+      ForEach(this.saveErrors, (errorText: string, index: number) => {
+        Row() {
+          Text('·')
+            .fontSize(FONT_CAPTION)
+            .fontColor(this.palette().danger)
+          Text(errorText)
+            .fontSize(FONT_CAPTION)
+            .fontColor(this.palette().danger)
+            .layoutWeight(1)
+            .margin({ left: SPACE_XS })
+        }
+        .width('100%')
+        .margin({ top: 2 })
+      }, (errorText: string, index: number) => {
+        return index.toString() + '_' + errorText;
+      })
+    }
+    .width('100%')
+    .padding({ left: SPACE_MD, right: SPACE_MD, top: SPACE_SM, bottom: SPACE_SM })
+    .borderRadius(RADIUS_MD)
+    .backgroundColor(this.isDark ? '#26EF4444' : '#14DC2626')
+    .border({ width: 0.5, color: this.palette().danger })
+    .margin({ bottom: SPACE_SM })
+  }
 
-          if (this.saveErrors.length > 0) {
-            Column() {
-              this.errorList()
-            }
-            .margin({ top: SPACE_MD })
-          }
+  @Builder
+  private actionBar() {
+    Column() {
+      if (this.saveErrors.length > 0) {
+        this.errorBanner()
+      }
 
-          Blank()
-            .height(SPACE_LG)
+      Row({ space: SPACE_SM }) {
+        Button('随机换机')
+          .fontSize(13)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.palette().textPrimary)
+          .backgroundColor(this.palette().bgElevated)
+          .height(ACTION_HEIGHT)
+          .borderRadius(RADIUS_MD)
+          .layoutWeight(1)
+          .onClick((): void => {
+            this.onRandomize();
+          })
+          .accessibilityText('随机生成全新美区指纹')
+
+        Button('指纹自检')
+          .fontSize(13)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.palette().textPrimary)
+          .backgroundColor(this.palette().bgElevated)
+          .height(ACTION_HEIGHT)
+          .borderRadius(RADIUS_MD)
+          .layoutWeight(1)
+          .onClick((): void => {
+            this.onOpenSelfTest();
+          })
+          .accessibilityText('打开指纹自检')
+
+        Button('保存')
+          .fontSize(13)
+          .fontWeight(WEIGHT_SEMI)
+          .fontColor('#FFFFFF')
+          .backgroundColor(PRIMARY_ACTION_BLUE)
+          .height(ACTION_HEIGHT)
+          .borderRadius(RADIUS_MD)
+          .layoutWeight(1)
+          .onClick((): void => {
+            this.trySave();
+          })
+          .accessibilityText('保存并应用指纹')
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_SM, bottom: SPACE_LG })
+    .backgroundColor(this.palette().bgCard)
+    .border({ width: { top: 0.5 }, color: this.palette().border })
+  }
+
+  build() {
+    Column() {
+      Scroll() {
+        Column({ space: SPACE_MD }) {
+          this.summaryCard()
+          this.presetCard()
+          this.identityCard()
+          this.hardwareCard()
+          this.advancedCard()
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
-        .padding(SPACE_LG)
+        .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_MD, bottom: SPACE_LG })
       }
       .scrollable(ScrollDirection.Vertical)
       .scrollBar(BarState.Off)
@@ -852,51 +1437,7 @@ export struct FingerprintDetailSheet {
       .layoutWeight(1)
       .align(Alignment.TopStart)
 
-      // --- Bottom sticky action row ---
-      Row() {
-        Button('随机全新美区指纹')
-          .fontSize(FONT_CAPTION)
-          .fontColor(this.palette().textPrimary)
-          .backgroundColor(this.palette().bgElevated)
-          .height(TOUCH_TARGET)
-          .borderRadius(RADIUS_MD)
-          .layoutWeight(1)
-          .onClick((): void => {
-            this.onRandomize();
-          })
-          .accessibilityText('随机全新美区指纹')
-
-        Button('取消')
-          .fontSize(FONT_CAPTION)
-          .fontColor(this.palette().textSecondary)
-          .backgroundColor(this.palette().bgElevated)
-          .height(TOUCH_TARGET)
-          .borderRadius(RADIUS_MD)
-          .layoutWeight(1)
-          .margin({ left: SPACE_SM })
-          .onClick((): void => {
-            this.onCancel();
-          })
-          .accessibilityText('取消编辑指纹')
-
-        Button('保存并应用')
-          .fontSize(FONT_CAPTION)
-          .fontWeight(WEIGHT_SEMI)
-          .fontColor('#FFFFFF')
-          .backgroundColor(this.palette().accent)
-          .height(TOUCH_TARGET)
-          .borderRadius(RADIUS_MD)
-          .layoutWeight(1)
-          .margin({ left: SPACE_SM })
-          .onClick((): void => {
-            this.trySave();
-          })
-          .accessibilityText('保存并应用指纹')
-      }
-      .width('100%')
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_SM, bottom: SPACE_LG })
-      .backgroundColor(this.palette().bgCard)
-      .border({ width: { top: 0.5 }, color: this.palette().border })
+      this.actionBar()
     }
     .width('100%')
     .height('100%')
@@ -930,7 +1471,7 @@ function placeholderSheetProfile(): MuseAccountProfile {
     webglVendor: 'Qualcomm',
     webglRenderer: 'Adreno (TM) 740',
     timezone: 'America/New_York',
-    timezoneOffsetMinutes: -300,
+    timezoneOffsetMinutes: 300,
     locale: 'en-US',
     languages: ['en-US', 'en'],
     acceptLanguage: 'en-US,en;q=0.9',
