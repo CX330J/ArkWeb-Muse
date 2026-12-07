@@ -8,6 +8,10 @@ import webHostLogicTest from './WebHostLogic.test';
 import webNativeBridgesTest from './WebNativeBridges.test';
 import uiAccountsHelpersTest from './UiAccountsHelpers.test';
 import uiProxyAdvancedHelpersTest from './UiProxyAdvancedHelpers.test';
+import multiSubSmartChainTest from './MultiSubSmartChainTest.test';
+import stickyHealthControllerTest from './StickyHealthControllerTest.test';
+import notificationPhaseATest from './NotificationPhaseATest.test';
+import webPerformanceTest from './WebPerformanceTest.test';
 
 export default function testsuite() {
   contractsSmokeTest();
@@ -19,4 +23,8 @@ export default function testsuite() {
   webNativeBridgesTest();
   uiAccountsHelpersTest();
   uiProxyAdvancedHelpersTest();
+  multiSubSmartChainTest();
+  stickyHealthControllerTest();
+  notificationPhaseATest();
+  webPerformanceTest();
 }

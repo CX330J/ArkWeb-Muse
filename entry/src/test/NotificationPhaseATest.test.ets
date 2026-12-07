@@ -1,0 +1,329 @@
+/**
+ * NotificationPhaseATest.test.ets — Hypium coverage for the Phase A
+ * notification models and the hardened `window.Notification` bridge.
+ *
+ * Pure helpers only: NotificationModels imports AppConfig (no @kit), and
+ * WebEnhancementScripts only exposes strings + ScriptItem literals, so the
+ * suite runs without NotificationKit / ArkWeb stubs.
+ */
+import { describe, it, expect } from '@ohos/hypium';
+import {
+  APP_FOREGROUND_KEY,
+  MAX_TRACKED_EVENT_IDS,
+  NOTIFICATION_ROUTE_KEY,
+  NotificationPayload,
+  NotificationRoute,
+  NotificationThrottle,
+  SESSION_COOLDOWN_MS,
+  TAG_COOLDOWN_MS,
+  TITLE_STARTUP_GRACE_MS,
+  notificationGroupName,
+  notificationIdForPayload,
+  notificationIdForSession,
+  parseBridgePayload,
+  parseNotificationRoute,
+  serializeNotificationRoute,
+  titleUnreadMarker
+} from '../main/ets/core/notifications/NotificationModels';
+import {
+  buildDefaultEnhancementScripts,
+  WEB_NOTIFICATION_BRIDGE_JS
+} from '../main/ets/web/WebEnhancementScripts';
+
+/** Structured payload emitted by the upgraded JS shim. */
+const STRUCTURED_JSON: string = '{"eventId":"evt-1","source":"websocket","profileId":"m1",'
+  + '"sessionId":"s1","messageId":"msg-1","title":"Muse","body":"Muse 有新回复",'
+  + '"url":"https://muse.ai/chat/s1","kind":"task","silent":true,"unreadCount":3,'
+  + '"timestamp":1700000000000}';
+
+function buildRouteFixture(url: string): NotificationRoute {
+  const route: NotificationRoute = {
+    profileId: 'm1',
+    sessionId: 's1',
+    url: url,
+    notificationId: 42,
+    action: 'open'
+  };
+  return route;
+}
+
+function buildPayloadFixture(): NotificationPayload {
+  const payload: NotificationPayload = {
+    eventId: 'evt-1',
+    source: 'websocket',
+    profileId: 'm1',
+    sessionId: 's1',
+    messageId: 'msg-1',
+    title: 'Muse',
+    body: '',
+    url: '',
+    kind: 'chat',
+    silent: false,
+    unreadCount: 0,
+    timestamp: 1
+  };
+  return payload;
+}
+
+export default function notificationPhaseATest() {
+  describe('notificationPhaseA', () => {
+
+    // ---------- storage keys ----------
+
+    it('storageKeysAreStable', 0, () => {
+      expect(NOTIFICATION_ROUTE_KEY).assertEqual('muse_notification_route');
+      expect(APP_FOREGROUND_KEY).assertEqual('muse_app_foreground');
+    });
+
+    // ---------- NotificationRoute serialize / parse ----------
+
+    it('routeRoundTrips', 0, () => {
+      const route: NotificationRoute = buildRouteFixture('https://muse.ai/chat/s1?x=1');
+      const parsed: NotificationRoute | null =
+        parseNotificationRoute(serializeNotificationRoute(route));
+      expect(parsed !== null).assertTrue();
+      if (parsed !== null) {
+        expect(parsed.profileId).assertEqual('m1');
+        expect(parsed.sessionId).assertEqual('s1');
+        expect(parsed.url).assertEqual('https://muse.ai/chat/s1?x=1');
+        expect(parsed.notificationId).assertEqual(42);
+        expect(parsed.action).assertEqual('open');
+      }
+    });
+
+    it('routeAllowsSubdomainAndEmptyUrl', 0, () => {
+      const sub: NotificationRoute | null =
+        parseNotificationRoute(serializeNotificationRoute(buildRouteFixture('https://app.muse.ai/x')));
+      expect(sub !== null).assertTrue();
+      const empty: NotificationRoute | null =
+        parseNotificationRoute(serializeNotificationRoute(buildRouteFixture('')));
+      expect(empty !== null).assertTrue();
+      if (empty !== null) {
+        expect(empty.url).assertEqual('');
+        expect(empty.profileId).assertEqual('m1');
+      }
+    });
+
+    it('routeRejectsUnsafeUrls', 0, () => {
+      expect(parseNotificationRoute(
+        '{"profileId":"m1","url":"https://evil.example/x"}') === null).assertTrue();
+      expect(parseNotificationRoute(
+        '{"profileId":"m1","url":"http://muse.ai/x"}') === null).assertTrue();
+      expect(parseNotificationRoute(
+        '{"profileId":"m1","url":"javascript:alert(1)"}') === null).assertTrue();
+      expect(parseNotificationRoute(
+        '{"profileId":"m1","url":"https://muse.ai.evil.example/x"}') === null).assertTrue();
+    });
+
+    it('routeRejectsMalformedOrEmptyInput', 0, () => {
+      expect(parseNotificationRoute('') === null).assertTrue();
+      expect(parseNotificationRoute('not-json') === null).assertTrue();
+      expect(parseNotificationRoute('{}') === null).assertTrue();
+      expect(parseNotificationRoute('{"profileId":"","sessionId":"","url":""}') === null).assertTrue();
+    });
+
+    it('routeSerializationDropsUnsafeUrl', 0, () => {
+      const serialized: string =
+        serializeNotificationRoute(buildRouteFixture('https://evil.example/x'));
+      const parsed: NotificationRoute | null = parseNotificationRoute(serialized);
+      expect(parsed !== null).assertTrue();
+      if (parsed !== null) {
+        expect(parsed.url).assertEqual('');
+        expect(parsed.profileId).assertEqual('m1');
+      }
+    });
+
+    // ---------- parseBridgePayload ----------
+
+    it('bridgePayloadParsesStructuredJson', 0, () => {
+      const payload: NotificationPayload =
+        parseBridgePayload(STRUCTURED_JSON, 'fallback', 'fallback-tag', 'fallback-profile');
+      expect(payload.eventId).assertEqual('evt-1');
+      expect(payload.source).assertEqual('websocket');
+      expect(payload.profileId).assertEqual('m1');
+      expect(payload.sessionId).assertEqual('s1');
+      expect(payload.messageId).assertEqual('msg-1');
+      expect(payload.title).assertEqual('Muse');
+      expect(payload.body).assertEqual('Muse 有新回复');
+      expect(payload.url).assertEqual('https://muse.ai/chat/s1');
+      expect(payload.kind).assertEqual('task');
+      expect(payload.silent).assertTrue();
+      expect(payload.unreadCount).assertEqual(3);
+      expect(payload.timestamp).assertEqual(1700000000000);
+    });
+
+    it('bridgePayloadParsesLegacyTriple', 0, () => {
+      const payload: NotificationPayload =
+        parseBridgePayload('Legacy title', 'Legacy body', 'tag-1', 'm1');
+      expect(payload.title).assertEqual('Legacy title');
+      expect(payload.body).assertEqual('Legacy body');
+      expect(payload.sessionId).assertEqual('tag-1');
+      expect(payload.messageId).assertEqual('tag-1');
+      expect(payload.profileId).assertEqual('m1');
+      expect(payload.source).assertEqual('web-notification');
+      expect(payload.kind).assertEqual('chat');
+      expect(payload.eventId.length > 0).assertTrue();
+    });
+
+    it('bridgePayloadFallsBackOnMalformedJson', 0, () => {
+      const payload: NotificationPayload =
+        parseBridgePayload('{broken', 'body', 'tag', 'm1');
+      expect(payload.title).assertEqual('{broken');
+      expect(payload.body).assertEqual('body');
+      expect(payload.sessionId).assertEqual('tag');
+    });
+
+    it('bridgePayloadDropsUnsafeUrl', 0, () => {
+      const payload: NotificationPayload = parseBridgePayload(
+        '{"eventId":"e1","title":"Muse","url":"https://evil.example/x","kind":"chat"}',
+        '', '', 'm1');
+      expect(payload.url).assertEqual('');
+      expect(payload.kind).assertEqual('chat');
+    });
+
+    it('bridgePayloadFillsMissingEventId', 0, () => {
+      const payload: NotificationPayload = parseBridgePayload(
+        '{"title":"Muse","sessionId":"s1","messageId":"m1","timestamp":1700000000000}',
+        '', '', 'm1');
+      expect(payload.eventId.length > 0).assertTrue();
+      expect(payload.eventId.indexOf('s1')).assertLargerOrEqual(0);
+    });
+
+    // ---------- NotificationThrottle ----------
+
+    it('throttlePerTagCooldown', 0, () => {
+      const throttle: NotificationThrottle = new NotificationThrottle();
+      expect(throttle.allow('tag-a', 's1', 'e1', 1000)).assertTrue();
+      expect(throttle.allow('tag-a', 's2', 'e2', 1000 + TAG_COOLDOWN_MS - 1)).assertFalse();
+      expect(throttle.allow('tag-a', 's2', 'e3', 1000 + TAG_COOLDOWN_MS)).assertTrue();
+    });
+
+    it('throttlePerSessionCooldown', 0, () => {
+      const throttle: NotificationThrottle = new NotificationThrottle();
+      expect(throttle.allow('tag-a', 's1', 'e1', 0)).assertTrue();
+      expect(throttle.allow('tag-b', 's1', 'e2', SESSION_COOLDOWN_MS - 1)).assertFalse();
+      expect(throttle.allow('tag-b', 's1', 'e3', SESSION_COOLDOWN_MS)).assertTrue();
+    });
+
+    it('throttleDedupesEventIds', 0, () => {
+      const throttle: NotificationThrottle = new NotificationThrottle();
+      expect(throttle.allow('tag-a', 's1', 'evt-1', 0)).assertTrue();
+      // Same event, different tag/session and far outside both cooldowns.
+      expect(throttle.allow('tag-b', 's2', 'evt-1', 60000)).assertFalse();
+    });
+
+    it('throttleEventRingBufferKeepsLast64', 0, () => {
+      const throttle: NotificationThrottle = new NotificationThrottle();
+      for (let i = 0; i < MAX_TRACKED_EVENT_IDS + 1; i++) {
+        const allowed: boolean = throttle.allow('t' + i.toString(), 's' + i.toString(),
+          'evt-' + i.toString(), i * 60000);
+        expect(allowed).assertTrue();
+      }
+      // evt-0 fell out of the ring buffer and may notify again…
+      expect(throttle.allow('t-new', 's-new', 'evt-0', 10000000)).assertTrue();
+      // …while the newest id is still remembered.
+      expect(throttle.allow('t-other', 's-other',
+        'evt-' + MAX_TRACKED_EVENT_IDS.toString(), 10000000)).assertFalse();
+    });
+
+    it('throttleResetClearsAllState', 0, () => {
+      const throttle: NotificationThrottle = new NotificationThrottle();
+      expect(throttle.allow('tag-a', 's1', 'evt-1', 0)).assertTrue();
+      throttle.reset();
+      expect(throttle.allow('tag-a', 's1', 'evt-1', 10)).assertTrue();
+    });
+
+    // ---------- title fallback ----------
+
+    it('titleStartupGraceSuppresses', 0, () => {
+      const throttle: NotificationThrottle = new NotificationThrottle();
+      expect(throttle.isMeaningfulTitleChange('Muse', '(1) Muse',
+        TITLE_STARTUP_GRACE_MS - 1)).assertFalse();
+      expect(throttle.isMeaningfulTitleChange('Muse', '(1) Muse',
+        TITLE_STARTUP_GRACE_MS)).assertTrue();
+    });
+
+    it('titleIgnoresNavigationAndIdentical', 0, () => {
+      const throttle: NotificationThrottle = new NotificationThrottle();
+      expect(throttle.isMeaningfulTitleChange('Muse', 'Muse', 10000)).assertFalse();
+      expect(throttle.isMeaningfulTitleChange('Muse', 'Chats', 10000)).assertFalse();
+      expect(throttle.isMeaningfulTitleChange('Muse', '', 10000)).assertFalse();
+    });
+
+    it('titleDetectsUnreadBadges', 0, () => {
+      const throttle: NotificationThrottle = new NotificationThrottle();
+      expect(throttle.isMeaningfulTitleChange('(1) Muse', '(2) Muse', 10000)).assertTrue();
+      expect(throttle.isMeaningfulTitleChange('(1) Muse', 'Muse', 10000)).assertTrue();
+      expect(throttle.isMeaningfulTitleChange('Muse', '• 新消息', 10000)).assertTrue();
+      expect(throttle.isMeaningfulTitleChange('Muse', 'Muse (1)', 10000)).assertTrue();
+      expect(throttle.isMeaningfulTitleChange('Muse (1)', 'Muse (2)', 10000)).assertTrue();
+      expect(titleUnreadMarker('(12) Muse')).assertEqual('(12)');
+      expect(titleUnreadMarker('[3] Muse')).assertEqual('[3]');
+      expect(titleUnreadMarker('Muse (2)')).assertEqual('(2)');
+      expect(titleUnreadMarker('Muse [4]')).assertEqual('[4]');
+      expect(titleUnreadMarker('• 新消息')).assertEqual('•');
+      expect(titleUnreadMarker('Muse 新消息')).assertEqual('新消息');
+      expect(titleUnreadMarker('Muse')).assertEqual('');
+    });
+
+    // ---------- ids / grouping ----------
+
+    it('notificationIdsAreStableAndGrouped', 0, () => {
+      const payload: NotificationPayload = buildPayloadFixture();
+      const first: number = notificationIdForPayload(payload);
+      const second: number = notificationIdForPayload(payload);
+      expect(first).assertEqual(second);
+      expect(first > 0).assertTrue();
+      expect(notificationIdForSession('m1', 's1')).assertEqual(first);
+      expect(notificationGroupName('m1')).assertEqual('muse:m1');
+      expect(notificationGroupName('')).assertEqual('muse:default');
+    });
+
+    // ---------- WEB_NOTIFICATION_BRIDGE_JS ----------
+
+    it('bridgeScriptIsMuseOriginScoped', 0, () => {
+      const scripts: Array<ScriptItem> = buildDefaultEnhancementScripts();
+      let bridgeFound: boolean = false;
+      for (let i = 0; i < scripts.length; i++) {
+        const rules: Array<string> = scripts[i].scriptRules;
+        // NEVER inject any enhancement script on '*' again.
+        expect(rules.indexOf('*')).assertEqual(-1);
+        if (scripts[i].script === WEB_NOTIFICATION_BRIDGE_JS) {
+          bridgeFound = true;
+          expect(rules.length).assertEqual(2);
+          expect(rules[0]).assertEqual('https://muse.ai');
+          expect(rules[1]).assertEqual('https://*.muse.ai');
+        }
+      }
+      expect(bridgeFound).assertTrue();
+    });
+
+    it('bridgeScriptAvoidsConstructorOnclick', 0, () => {
+      // The old shim called opts.onclick during construction — never again.
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('opts.onclick.call(this)')).assertEqual(-1);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf(
+        'this.onclick=(typeof opts.onclick==="function")?opts.onclick:null')).assertLargerOrEqual(0);
+    });
+
+    it('bridgeScriptGuardsHostnameAndPermission', 0, () => {
+      // IIFE-level origin guard + real permission getter.
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('(^|\\.)muse\\.ai$')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('isEnabled')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('"granted":"denied"')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('notifyPayload')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('isForeground')).assertLargerOrEqual(0);
+    });
+
+    it('bridgeScriptObservesWebSocketSafely', 0, () => {
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('new Proxy')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('delta.text_append')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('message.assistant')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('delta.message_done')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('approval_request')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('task.status')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('65536')).assertLargerOrEqual(0);
+      // No prompt / token / message text is ever logged.
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('console.log')).assertEqual(-1);
+    });
+  });
+}

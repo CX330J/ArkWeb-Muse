@@ -841,6 +841,16 @@ export struct MuseWebHostPanel {
           },
           onWebNotificationCallback: (title: string, body: string, tag: string): void => {
             this.coordinator?.handleWebNotification(title, body, tag);
+          },
+          // Live bridge capability probes + cancel sink: the page shim reports
+          // the REAL native permission/foreground state and can withdraw a
+          // tagged notification via `new Notification(...).close()`.
+          isNotificationEnabledProvider: (): boolean =>
+            this.coordinator !== null ? this.coordinator.isNotificationEnabled() : true,
+          isAppForegroundProvider: (): boolean =>
+            this.coordinator !== null ? this.coordinator.isAppForegroundForBridge() : true,
+          onWebNotificationCancel: (tag: string): void => {
+            this.coordinator?.handleWebNotificationCancel(tag);
           }
         })
       }, (mountKey: string) => mountKey)

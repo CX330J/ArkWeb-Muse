@@ -1,0 +1,1211 @@
+/**
+ * StickyHealthControllerTest.test.ets — deterministic state-machine tests for
+ * the OpenWrt v3.1 sticky health controller port.
+ *
+ * Every test injects a fake epoch clock and a mock probe/switch, so the suite
+ * exercises exact policy math and time gates without sleeping, networking or
+ * touching a real mihomo core.
+ *
+ * Coverage map:
+ *  - composite score: P50/P90 interpolation, jitter cap, Laplace failure
+ *    penalty, sample penalty, EWMA escalation/decay, shared-host EWMA;
+ *  - dual-URL round-robin fallback, phase alternation, offline short-circuit,
+ *    dynamic timeout budget clamping;
+ *  - sticky anti-flap: 1/2 misses keep, 3rd consecutive miss fails over;
+ *  - multi-probe verification: proven 2/3, unproven 3/3, unproven 2/3 fails;
+ *  - emergency gap 60 s, switch cooldown 1800 s, abandon 600 s,
+ *    quarantine 1800 s, exponential backoff schedule;
+ *  - host/provider diversity ordering;
+ *  - conservative proactive switching and far -> near promotion;
+ *  - near-first failover and far fallback;
+ *  - cold-start bounded-concurrency screening;
+ *  - JSON state export/import round-trip.
+ */
+
+import { describe, it, expect } from '@ohos/hypium';
+import {
+  CandidateVerifyResult,
+  ClockFn,
+  DEFAULT_MOBILE_STICKY_POLICY,
+  InitialPickResult,
+  NodeHealthStats,
+  NodeTopologyMeta,
+  PoolTier,
+  STICKY_ACTION_ACTIVE_FAILING,
+  STICKY_ACTION_FAILOVER_DEFERRED,
+  STICKY_ACTION_FAILOVER_EXHAUSTED,
+  STICKY_ACTION_FAILOVER_SWITCHED,
+  STICKY_ACTION_KEEP,
+  STICKY_ACTION_NO_ACTIVE,
+  STICKY_ACTION_NO_CANDIDATE,
+  STICKY_ACTION_OFFLINE,
+  STICKY_ACTION_PROACTIVE_DEFERRED,
+  STICKY_ACTION_PROACTIVE_SWITCHED,
+  STICKY_ACTION_PROACTIVE_UNPROVEN,
+  STICKY_ACTION_PROMOTED,
+  STICKY_ACTION_RECOVERED,
+  STICKY_ACTION_SKIPPED,
+  STICKY_ACTION_SWITCH_FAILED,
+  STICKY_PROBE_FAIL,
+  STICKY_PROBE_OFFLINE,
+  StickyHealthController,
+  StickyProbeFn,
+  StickySwitchFn,
+  StickyTickDecision
+} from '../main/ets/proxy/chain/StickyHealthController';
+
+// ---------------------------------------------------------------- helpers
+
+/** Deterministic epoch clock. */
+class FakeClock {
+  seconds: number;
+
+  constructor(start: number) {
+    this.seconds = start;
+  }
+
+  advance(seconds: number): void {
+    this.seconds += seconds;
+  }
+}
+
+function clockFnOf(clock: FakeClock): ClockFn {
+  return (): number => clock.seconds;
+}
+
+function controllerAt(clock: FakeClock): StickyHealthController {
+  return new StickyHealthController(clockFnOf(clock));
+}
+
+function nearMeta(name: string, frontHost: string, provider: string): NodeTopologyMeta {
+  return {
+    name: name,
+    frontName: 'front-' + name,
+    frontHost: frontHost,
+    provider: provider,
+    tier: PoolTier.NEAR
+  };
+}
+
+function farMeta(name: string, frontHost: string, provider: string): NodeTopologyMeta {
+  return {
+    name: name,
+    frontName: 'front-' + name,
+    frontHost: frontHost,
+    provider: provider,
+    tier: PoolTier.FAR
+  };
+}
+
+/** Wrap a synchronous probe decision into the injectable async probe. */
+function probeFrom(fn: (name: string, url: string, timeoutMs: number) => number): StickyProbeFn {
+  return (name: string, url: string, timeoutMs: number): Promise<number> => {
+    return Promise.resolve(fn(name, url, timeoutMs));
+  };
+}
+
+interface SwitchCall {
+  nodeName: string;
+  tier: PoolTier;
+  reason: string;
+}
+
+class SwitchRecorder {
+  calls: Array<SwitchCall> = [];
+  accept: boolean = true;
+}
+
+function switchFnOf(recorder: SwitchRecorder): StickySwitchFn {
+  return (nodeName: string, tier: PoolTier, reason: string): Promise<boolean> => {
+    const call: SwitchCall = { nodeName: nodeName, tier: tier, reason: reason };
+    recorder.calls.push(call);
+    return Promise.resolve(recorder.accept);
+  };
+}
+
+/** Record `count` samples at `startAt + i * gapSec`, then leave the clock there. */
+function seedFlat(controller: StickyHealthController, clock: FakeClock, nodeName: string,
+  delayMs: number, count: number, startAt: number, gapSec: number): void {
+  for (let index = 0; index < count; index++) {
+    clock.seconds = startAt + index * gapSec;
+    controller.recordProbe(nodeName, delayMs);
+  }
+}
+
+function numOr(value: number | null, fallback: number): number {
+  return value === null ? fallback : value;
+}
+
+function nearlyEqual(actual: number, expected: number, epsilon: number): boolean {
+  return Math.abs(actual - expected) <= epsilon;
+}
+
+const EPS: number = 1e-6;
+const PRIMARY: string = DEFAULT_MOBILE_STICKY_POLICY.primaryUrl;
+const SECONDARY: string = DEFAULT_MOBILE_STICKY_POLICY.secondaryUrl;
+
+// ---------------------------------------------------------------- score
+
+export default function stickyHealthControllerTest() {
+  describe('stickyHealthScore', () => {
+    it('p50P90JitterSamplePenaltyExact', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('n1', 'h1', 'p1')], []);
+      const delays: Array<number> = [100, 200, 300, 400, 500];
+      for (const delay of delays) {
+        controller.recordProbe('n1', delay);
+      }
+      const stats: NodeHealthStats | null = controller.computeStats('n1');
+      expect(stats !== null).assertTrue();
+      if (stats !== null) {
+        expect(stats.samples).assertEqual(5);
+        expect(stats.ok).assertEqual(5);
+        expect(nearlyEqual(numOr(stats.median, -1), 300, EPS)).assertTrue();
+        expect(nearlyEqual(numOr(stats.p90, -1), 460, EPS)).assertTrue();
+        expect(nearlyEqual(numOr(stats.jitter, -1), 160, EPS)).assertTrue();
+        expect(nearlyEqual(stats.jitterPenalty, 96, EPS)).assertTrue();
+        expect(nearlyEqual(stats.samplePenalty, 30, EPS)).assertTrue();
+        expect(nearlyEqual(stats.adjustedSuccess, 7.0 / 9.0, EPS)).assertTrue();
+        expect(nearlyEqual(stats.failPenalty, (1.0 - 7.0 / 9.0) * 1200, EPS)).assertTrue();
+        expect(nearlyEqual(stats.score, 300 + 96 + 30 + (1.0 - 7.0 / 9.0) * 1200, EPS)).assertTrue();
+        expect(nearlyEqual(stats.successRate, 1.0, EPS)).assertTrue();
+        expect(stats.maxDelay).assertEqual(500);
+      }
+    });
+
+    it('jitterPenaltyCapsAt400ms', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('n1', 'h1', 'p1')], []);
+      for (let index = 0; index < 8; index++) {
+        controller.recordProbe('n1', 100);
+      }
+      controller.recordProbe('n1', 1000);
+      controller.recordProbe('n1', 1000);
+      const stats: NodeHealthStats | null = controller.computeStats('n1');
+      expect(stats !== null).assertTrue();
+      if (stats !== null) {
+        expect(nearlyEqual(numOr(stats.median, -1), 100, EPS)).assertTrue();
+        expect(nearlyEqual(numOr(stats.p90, -1), 1000, EPS)).assertTrue();
+        expect(nearlyEqual(numOr(stats.jitter, -1), 900, EPS)).assertTrue();
+        expect(nearlyEqual(stats.jitterPenalty, 240, EPS)).assertTrue();
+        expect(nearlyEqual(stats.samplePenalty, 0, EPS)).assertTrue();
+        // 10/10 successes still carries the Laplace term (12/14).
+        expect(nearlyEqual(stats.score, 100 + 240 + (1.0 - 12.0 / 14.0) * 1200, EPS)).assertTrue();
+      }
+    });
+
+    it('laplaceFailurePenaltyAndSamplePenalty', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('n1', 'h1', 'p1')], []);
+      controller.recordProbe('n1', STICKY_PROBE_FAIL);
+      controller.recordProbe('n1', STICKY_PROBE_FAIL);
+      controller.recordProbe('n1', STICKY_PROBE_FAIL);
+      controller.recordProbe('n1', 100);
+      controller.recordProbe('n1', 200);
+      controller.recordProbe('n1', 300);
+      const stats: NodeHealthStats | null = controller.computeStats('n1');
+      expect(stats !== null).assertTrue();
+      if (stats !== null) {
+        expect(stats.samples).assertEqual(6);
+        expect(stats.ok).assertEqual(3);
+        expect(nearlyEqual(stats.successRate, 0.5, EPS)).assertTrue();
+        expect(nearlyEqual(stats.adjustedSuccess, 0.5, EPS)).assertTrue();
+        expect(nearlyEqual(stats.failPenalty, 600, EPS)).assertTrue();
+        expect(nearlyEqual(stats.samplePenalty, 0, EPS)).assertTrue();
+        expect(nearlyEqual(numOr(stats.median, -1), 200, EPS)).assertTrue();
+      }
+    });
+
+    it('ewmaEscalatesAndDecaysToZero', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('n1', 'h1', 'p1')], []);
+      controller.recordProbe('n1', STICKY_PROBE_FAIL);
+      let stats: NodeHealthStats | null = controller.computeStats('n1');
+      expect(stats !== null).assertTrue();
+      if (stats !== null) {
+        expect(nearlyEqual(stats.ewmaFail, 0.18, EPS)).assertTrue();
+      }
+      controller.recordProbe('n1', STICKY_PROBE_FAIL);
+      stats = controller.computeStats('n1');
+      if (stats !== null) {
+        expect(nearlyEqual(stats.ewmaFail, 0.3276, EPS)).assertTrue();
+      }
+      controller.recordProbe('n1', STICKY_PROBE_FAIL);
+      stats = controller.computeStats('n1');
+      if (stats !== null) {
+        expect(nearlyEqual(stats.ewmaFail, 0.448632, EPS)).assertTrue();
+      }
+      for (let index = 0; index < 40; index++) {
+        controller.recordProbe('n1', 100);
+      }
+      stats = controller.computeStats('n1');
+      if (stats !== null) {
+        expect(nearlyEqual(stats.ewmaFail, 0, EPS)).assertTrue();
+        expect(stats.samples).assertEqual(40);
+        expect(stats.ok).assertEqual(40);
+      }
+    });
+
+    it('sharedHostEwmaPenaltyAppliesToSiblings', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('n1', 'shared-host', 'p1'),
+        nearMeta('n2', 'shared-host', 'p1')
+      ], []);
+      controller.recordProbe('n2', 100);
+      controller.recordProbe('n1', STICKY_PROBE_FAIL);
+      controller.recordProbe('n1', STICKY_PROBE_FAIL);
+      const stats: NodeHealthStats | null = controller.computeStats('n2');
+      expect(stats !== null).assertTrue();
+      if (stats !== null) {
+        expect(nearlyEqual(stats.ewmaFail, 0, EPS)).assertTrue();
+        expect(nearlyEqual(stats.hostEwmaFail, 0.4375, EPS)).assertTrue();
+        expect(nearlyEqual(stats.hostPenalty, 0.4375 * 800, EPS)).assertTrue();
+        expect(nearlyEqual(stats.score, 100 + 150 + 480 + 350, EPS)).assertTrue();
+        expect(stats.host).assertEqual('shared-host');
+      }
+    });
+  });
+
+  // -------------------------------------------------------------- dual URL
+
+  describe('stickyHealthDualUrl', () => {
+    it('primaryFailFallsBackToSecondary', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('n1', 'h1', 'p1')], []);
+      controller.observeActive('n1', PoolTier.NEAR);
+      clock.advance(60);
+      const urls: Array<string> = [];
+      const timeouts: Array<number> = [];
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        urls.push(url);
+        timeouts.push(timeoutMs);
+        return url === PRIMARY ? STICKY_PROBE_FAIL : 180;
+      });
+      const decision: StickyTickDecision = await controller.tickActiveHealth(probe,
+        switchFnOf(new SwitchRecorder()));
+      expect(decision.action).assertEqual(STICKY_ACTION_KEEP);
+      expect(decision.delayMs).assertEqual(180);
+      expect(urls.length).assertEqual(2);
+      expect(urls[0]).assertEqual(PRIMARY);
+      expect(urls[1]).assertEqual(SECONDARY);
+      // No history yet -> default median 250 ms -> 1750 -> clamped to 4000.
+      expect(timeouts[0]).assertEqual(4000);
+      const stats: NodeHealthStats | null = controller.computeStats('n1');
+      expect(stats !== null).assertTrue();
+      if (stats !== null) {
+        expect(stats.samples).assertEqual(1);
+        expect(stats.lastDelay).assertEqual(180);
+      }
+    });
+
+    it('probePhaseAlternatesEveryRound', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('n1', 'h1', 'p1')], []);
+      controller.observeActive('n1', PoolTier.NEAR);
+      clock.advance(60);
+      const urls: Array<string> = [];
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        urls.push(url);
+        return url === PRIMARY ? STICKY_PROBE_FAIL : 180;
+      });
+      const recorder = new SwitchRecorder();
+      await controller.tickActiveHealth(probe, switchFnOf(recorder));
+      expect(urls.length).assertEqual(2);
+      expect(urls[0]).assertEqual(PRIMARY);
+      expect(urls[1]).assertEqual(SECONDARY);
+      urls.length = 0;
+      await controller.tickActiveHealth(probe, switchFnOf(recorder));
+      expect(urls.length).assertEqual(1);
+      expect(urls[0]).assertEqual(SECONDARY);
+    });
+
+    it('offlineShortCircuitsAndNeverPenalises', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('n1', 'h1', 'p1')], []);
+      controller.observeActive('n1', PoolTier.NEAR);
+      clock.advance(60);
+      const urls: Array<string> = [];
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        urls.push(url);
+        return STICKY_PROBE_OFFLINE;
+      });
+      const decision: StickyTickDecision = await controller.tickActiveHealth(probe,
+        switchFnOf(new SwitchRecorder()));
+      expect(decision.action).assertEqual(STICKY_ACTION_OFFLINE);
+      expect(decision.delayMs).assertEqual(STICKY_PROBE_OFFLINE);
+      expect(urls.length).assertEqual(1);
+      expect(controller.computeStats('n1') === null).assertTrue();
+      expect(controller.getActiveFailRounds()).assertEqual(0);
+    });
+
+    it('noActiveNodeIsSafe', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('n1', 'h1', 'p1')], []);
+      const recorder = new SwitchRecorder();
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => 100);
+      const tick: StickyTickDecision = await controller.tickActiveHealth(probe, switchFnOf(recorder));
+      expect(tick.action).assertEqual(STICKY_ACTION_NO_ACTIVE);
+      const proactive: StickyTickDecision = await controller.evaluateProactiveOrPromote(probe,
+        switchFnOf(recorder));
+      expect(proactive.action).assertEqual(STICKY_ACTION_NO_ACTIVE);
+      expect(recorder.calls.length).assertEqual(0);
+    });
+
+    it('dynamicBudgetClampsTo6000ms', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('n1', 'h1', 'p1')], []);
+      seedFlat(controller, clock, 'n1', 2000, 6, 999000, 1);
+      clock.seconds = 1000000;
+      controller.observeActive('n1', PoolTier.NEAR);
+      clock.advance(60);
+      const timeouts: Array<number> = [];
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        timeouts.push(timeoutMs);
+        return 2000;
+      });
+      await controller.tickActiveHealth(probe, switchFnOf(new SwitchRecorder()));
+      expect(timeouts[0]).assertEqual(6000);
+    });
+  });
+
+  // ------------------------------------------------------------- anti-flap
+
+  describe('stickyHealthAntiFlap', () => {
+    it('twoMissesKeepAndThirdConsecutiveMissFailsOver', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('active', 'h1', 'p1'),
+        nearMeta('backup', 'h2', 'p2')
+      ], []);
+      controller.observeActive('active', PoolTier.NEAR);
+      clock.advance(60);
+      let activeCalls: number = 0;
+      let backupCalls: number = 0;
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        if (name === 'active') {
+          activeCalls++;
+          return STICKY_PROBE_FAIL;
+        }
+        backupCalls++;
+        return 120;
+      });
+      const recorder = new SwitchRecorder();
+      const switchFn = switchFnOf(recorder);
+
+      const first: StickyTickDecision = await controller.tickActiveHealth(probe, switchFn);
+      expect(first.action).assertEqual(STICKY_ACTION_ACTIVE_FAILING);
+      expect(first.failRounds).assertEqual(1);
+      expect(recorder.calls.length).assertEqual(0);
+      expect(controller.getActiveNode()).assertEqual('active');
+
+      const second: StickyTickDecision = await controller.tickActiveHealth(probe, switchFn);
+      expect(second.action).assertEqual(STICKY_ACTION_ACTIVE_FAILING);
+      expect(second.failRounds).assertEqual(2);
+      expect(recorder.calls.length).assertEqual(0);
+
+      const third: StickyTickDecision = await controller.tickActiveHealth(probe, switchFn);
+      expect(third.action).assertEqual(STICKY_ACTION_FAILOVER_SWITCHED);
+      expect(third.failRounds).assertEqual(3);
+      expect(third.switched).assertTrue();
+      expect(third.switchedTo).assertEqual('backup');
+      expect(third.switchedTier === PoolTier.NEAR).assertTrue();
+      expect(recorder.calls.length).assertEqual(1);
+      expect(recorder.calls[0].nodeName).assertEqual('backup');
+      expect(recorder.calls[0].tier === PoolTier.NEAR).assertTrue();
+      expect(controller.getActiveNode()).assertEqual('backup');
+      expect(controller.getActiveFailRounds()).assertEqual(0);
+      expect(controller.isQuarantined('active')).assertTrue();
+      expect(controller.isAbandoned('active')).assertTrue();
+      expect(activeCalls).assertEqual(6);
+      expect(backupCalls).assertEqual(3);
+    });
+
+    it('oneMissThenRecoveryResetsTheCounter', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('active', 'h1', 'p1')], []);
+      controller.observeActive('active', PoolTier.NEAR);
+      clock.advance(60);
+      let round: number = 0;
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        round++;
+        return round <= 2 ? STICKY_PROBE_FAIL : 150;
+      });
+      const recorder = new SwitchRecorder();
+      const failing: StickyTickDecision = await controller.tickActiveHealth(probe,
+        switchFnOf(recorder));
+      expect(failing.action).assertEqual(STICKY_ACTION_ACTIVE_FAILING);
+      expect(failing.failRounds).assertEqual(1);
+      const recovered: StickyTickDecision = await controller.tickActiveHealth(probe,
+        switchFnOf(recorder));
+      expect(recovered.action).assertEqual(STICKY_ACTION_RECOVERED);
+      expect(recovered.failRounds).assertEqual(0);
+      expect(controller.getActiveFailRounds()).assertEqual(0);
+      expect(recorder.calls.length).assertEqual(0);
+    });
+
+    it('failoverExhaustedKeepsTheActiveNode', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('active', 'h1', 'p1'),
+        nearMeta('dead', 'h2', 'p2')
+      ], []);
+      controller.observeActive('active', PoolTier.NEAR);
+      clock.advance(60);
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        return STICKY_PROBE_FAIL;
+      });
+      const recorder = new SwitchRecorder();
+      const switchFn = switchFnOf(recorder);
+      await controller.tickActiveHealth(probe, switchFn);
+      await controller.tickActiveHealth(probe, switchFn);
+      const decision: StickyTickDecision = await controller.tickActiveHealth(probe, switchFn);
+      expect(decision.action).assertEqual(STICKY_ACTION_FAILOVER_EXHAUSTED);
+      expect(decision.switched).assertFalse();
+      expect(decision.candidatesTried).assertEqual(1);
+      expect(recorder.calls.length).assertEqual(0);
+      expect(controller.getActiveNode()).assertEqual('active');
+    });
+
+    it('switchCallbackFailureLeavesTheActiveNode', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('active', 'h1', 'p1'),
+        nearMeta('backup', 'h2', 'p2')
+      ], []);
+      controller.observeActive('active', PoolTier.NEAR);
+      clock.advance(60);
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        return name === 'active' ? STICKY_PROBE_FAIL : 100;
+      });
+      const recorder = new SwitchRecorder();
+      recorder.accept = false;
+      const switchFn = switchFnOf(recorder);
+      await controller.tickActiveHealth(probe, switchFn);
+      await controller.tickActiveHealth(probe, switchFn);
+      const decision: StickyTickDecision = await controller.tickActiveHealth(probe, switchFn);
+      expect(decision.action).assertEqual(STICKY_ACTION_SWITCH_FAILED);
+      expect(decision.switched).assertFalse();
+      expect(recorder.calls.length).assertEqual(1);
+      expect(controller.getActiveNode()).assertEqual('active');
+    });
+  });
+
+  // ------------------------------------------------------- candidate verify
+
+  describe('stickyHealthCandidateVerify', () => {
+    it('provenCandidatePassesWithTwoOfThreeAndExitsEarly', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('c1', 'h1', 'p1')], []);
+      for (let index = 0; index < 4; index++) {
+        controller.recordProbe('c1', 100);
+      }
+      let calls: number = 0;
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        calls++;
+        return calls <= 2 ? 100 : STICKY_PROBE_FAIL;
+      });
+      const result: CandidateVerifyResult = await controller.verifyCandidate('c1', probe);
+      expect(result.proven).assertTrue();
+      expect(result.required).assertEqual(2);
+      expect(result.ok).assertTrue();
+      expect(result.probes).assertEqual(2);
+      expect(result.successes).assertEqual(2);
+      expect(result.failures).assertEqual(0);
+      expect(calls).assertEqual(2);
+    });
+
+    it('unprovenCandidateFailsOnTwoOfThree', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('c1', 'h1', 'p1')], []);
+      let calls: number = 0;
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        calls++;
+        return calls <= 2 ? 100 : STICKY_PROBE_FAIL;
+      });
+      const result: CandidateVerifyResult = await controller.verifyCandidate('c1', probe);
+      expect(result.proven).assertFalse();
+      expect(result.required).assertEqual(3);
+      expect(result.ok).assertFalse();
+      expect(result.probes).assertEqual(3);
+      expect(result.successes).assertEqual(2);
+      expect(result.failures).assertEqual(1);
+    });
+
+    it('unprovenCandidatePassesOnThreeOfThree', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('c1', 'h1', 'p1')], []);
+      const urls: Array<string> = [];
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        urls.push(url);
+        return 100;
+      });
+      const result: CandidateVerifyResult = await controller.verifyCandidate('c1', probe);
+      expect(result.proven).assertFalse();
+      expect(result.required).assertEqual(3);
+      expect(result.ok).assertTrue();
+      expect(result.probes).assertEqual(3);
+      expect(result.successes).assertEqual(3);
+      expect(urls[0]).assertEqual(PRIMARY);
+      expect(urls[1]).assertEqual(SECONDARY);
+      expect(urls[2]).assertEqual(PRIMARY);
+    });
+
+    it('unprovenCandidateExitsAfterFirstFailure', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('c1', 'h1', 'p1')], []);
+      let calls: number = 0;
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        calls++;
+        return STICKY_PROBE_FAIL;
+      });
+      const result: CandidateVerifyResult = await controller.verifyCandidate('c1', probe);
+      expect(result.ok).assertFalse();
+      expect(result.probes).assertEqual(1);
+      expect(result.failures).assertEqual(1);
+      expect(calls).assertEqual(1);
+    });
+  });
+
+  // ------------------------------------------------------------ cooldowns
+
+  describe('stickyHealthCooldowns', () => {
+    it('backoffScheduleMatchesRouterAndExpires', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('n1', 'h1', 'p1')], []);
+      expect(controller.backoffSecondsFor(0)).assertEqual(30);
+      expect(controller.backoffSecondsFor(1)).assertEqual(30);
+      expect(controller.backoffSecondsFor(2)).assertEqual(60);
+      expect(controller.backoffSecondsFor(3)).assertEqual(120);
+      expect(controller.backoffSecondsFor(4)).assertEqual(240);
+      expect(controller.backoffSecondsFor(5)).assertEqual(600);
+      expect(controller.backoffSecondsFor(6)).assertEqual(1200);
+      expect(controller.backoffSecondsFor(7)).assertEqual(1800);
+      expect(controller.backoffSecondsFor(8)).assertEqual(3600);
+      expect(controller.backoffSecondsFor(99)).assertEqual(3600);
+
+      controller.recordProbe('n1', STICKY_PROBE_FAIL);
+      controller.recordProbe('n1', STICKY_PROBE_FAIL);
+      controller.recordProbe('n1', STICKY_PROBE_FAIL);
+      expect(controller.isBackedOff('n1')).assertTrue();
+      clock.advance(119);
+      expect(controller.isBackedOff('n1')).assertTrue();
+      clock.advance(1);
+      expect(controller.isBackedOff('n1')).assertFalse();
+    });
+
+    it('emergencyGapQuarantineAndAbandonWindows', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('a', 'h1', 'p1'),
+        nearMeta('b', 'h2', 'p2'),
+        nearMeta('c', 'h3', 'p3')
+      ], []);
+      controller.observeActive('a', PoolTier.NEAR);
+      clock.advance(60);
+      const failing: Set<string> = new Set<string>();
+      failing.add('a');
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        return failing.has(name) ? STICKY_PROBE_FAIL : 100;
+      });
+      const recorder = new SwitchRecorder();
+      const switchFn = switchFnOf(recorder);
+
+      await controller.tickActiveHealth(probe, switchFn);
+      await controller.tickActiveHealth(probe, switchFn);
+      const firstSwitch: StickyTickDecision = await controller.tickActiveHealth(probe, switchFn);
+      expect(firstSwitch.action).assertEqual(STICKY_ACTION_FAILOVER_SWITCHED);
+      expect(firstSwitch.switchedTo).assertEqual('b');
+      expect(recorder.calls.length).assertEqual(1);
+      expect(controller.isQuarantined('a')).assertTrue();
+
+      // Make the new active fail immediately; the 60 s emergency gap blocks
+      // the next switch even though the 3-round threshold is met again.
+      failing.add('b');
+      await controller.tickActiveHealth(probe, switchFn);
+      await controller.tickActiveHealth(probe, switchFn);
+      const deferred: StickyTickDecision = await controller.tickActiveHealth(probe, switchFn);
+      expect(deferred.action).assertEqual(STICKY_ACTION_FAILOVER_DEFERRED);
+      expect(recorder.calls.length).assertEqual(1);
+
+      clock.advance(60);
+      const secondSwitch: StickyTickDecision = await controller.tickActiveHealth(probe, switchFn);
+      expect(secondSwitch.action).assertEqual(STICKY_ACTION_FAILOVER_SWITCHED);
+      expect(secondSwitch.switchedTo).assertEqual('c');
+      expect(recorder.calls.length).assertEqual(2);
+      expect(controller.isQuarantined('b')).assertTrue();
+
+      // Abandon = 600 s from the first switch, quarantine = 1800 s.
+      clock.advance(540); // now first switch + 600 s
+      expect(controller.isAbandoned('a')).assertFalse();
+      expect(controller.isQuarantined('a')).assertTrue();
+      clock.advance(1200); // now first switch + 1800 s
+      expect(controller.isQuarantined('a')).assertFalse();
+      // b was quarantined at first switch + 60 s.
+      expect(controller.isQuarantined('b')).assertTrue();
+      clock.advance(60);
+      expect(controller.isQuarantined('b')).assertFalse();
+    });
+  });
+
+  // ------------------------------------------------------------- ordering
+
+  describe('stickyHealthOrdering', () => {
+    it('independentHostAndProviderRankAheadOfSameHostSibling', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('cur', 'h1', 'p1'),
+        nearMeta('sib', 'h1', 'p1'),
+        nearMeta('samep', 'h2', 'p1'),
+        nearMeta('indep', 'h3', 'p3')
+      ], []);
+      const ordered: Array<string> = controller.orderedCandidates(PoolTier.NEAR, 'cur');
+      expect(ordered.length).assertEqual(3);
+      expect(ordered[0]).assertEqual('indep');
+      expect(ordered[1]).assertEqual('samep');
+      expect(ordered[2]).assertEqual('sib');
+    });
+
+    it('provenCandidateOutranksDiversityKeys', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('cur', 'h1', 'p1'),
+        nearMeta('sib', 'h1', 'p1'),
+        nearMeta('samep', 'h2', 'p1'),
+        nearMeta('indep', 'h3', 'p3')
+      ], []);
+      for (let index = 0; index < 4; index++) {
+        controller.recordProbe('sib', 100);
+      }
+      const ordered: Array<string> = controller.orderedCandidates(PoolTier.NEAR, 'cur');
+      expect(ordered[0]).assertEqual('sib');
+      expect(ordered[1]).assertEqual('indep');
+      expect(ordered[2]).assertEqual('samep');
+    });
+  });
+
+  // ------------------------------------------------------------ proactive
+
+  describe('stickyHealthProactive', () => {
+    it('healthyActiveIsNeverSwitched', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('a', 'h1', 'p1'),
+        nearMeta('c', 'h2', 'p2')
+      ], []);
+      controller.observeActive('a', PoolTier.NEAR);
+      seedFlat(controller, clock, 'a', 200, 10, 1000800, 100);
+      seedFlat(controller, clock, 'c', 50, 10, 1000800, 100);
+      clock.seconds = 1001800;
+      let probeCalls: number = 0;
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        probeCalls++;
+        return 50;
+      });
+      const recorder = new SwitchRecorder();
+      const decision: StickyTickDecision = await controller.evaluateProactiveOrPromote(probe,
+        switchFnOf(recorder));
+      expect(decision.action).assertEqual(STICKY_ACTION_NO_CANDIDATE);
+      expect(recorder.calls.length).assertEqual(0);
+      expect(probeCalls).assertEqual(0);
+      expect(controller.getActiveNode()).assertEqual('a');
+    });
+
+    it('degradedActiveSwitchesToIndependentProvenCandidate', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('a', 'h1', 'p1'),
+        nearMeta('c', 'h2', 'p2')
+      ], []);
+      controller.observeActive('a', PoolTier.NEAR);
+      seedFlat(controller, clock, 'a', 600, 10, 1000800, 100);
+      seedFlat(controller, clock, 'c', 100, 10, 1000800, 100);
+      clock.seconds = 1001800;
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        return 100;
+      });
+      const recorder = new SwitchRecorder();
+      const decision: StickyTickDecision = await controller.evaluateProactiveOrPromote(probe,
+        switchFnOf(recorder));
+      expect(decision.action).assertEqual(STICKY_ACTION_PROACTIVE_SWITCHED);
+      expect(decision.switched).assertTrue();
+      expect(decision.switchedTo).assertEqual('c');
+      expect(decision.switchedTier === PoolTier.NEAR).assertTrue();
+      expect(decision.reason).assertEqual('sustained composite score advantage');
+      // Candidate gets an 11th clean sample from the pre-switch probe:
+      // score = 100 + (1 - 13/15) * 1200 = 260; active = 600 + (2/14) * 1200.
+      expect(nearlyEqual(decision.candidateScore, 260, EPS)).assertTrue();
+      expect(nearlyEqual(decision.advantageMs, (600 + (2.0 / 14.0) * 1200) - 260, EPS)).assertTrue();
+      expect(recorder.calls.length).assertEqual(1);
+      expect(controller.getActiveNode()).assertEqual('c');
+      expect(controller.isAbandoned('a')).assertTrue();
+      expect(controller.isQuarantined('a')).assertFalse();
+      clock.advance(600);
+      expect(controller.isAbandoned('a')).assertFalse();
+    });
+
+    it('proactiveSwitchIsDeferredDuringCooldown', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('a', 'h1', 'p1'),
+        nearMeta('c', 'h2', 'p2')
+      ], []);
+      seedFlat(controller, clock, 'a', 600, 10, 999000, 100);
+      seedFlat(controller, clock, 'c', 100, 10, 999000, 100);
+      clock.seconds = 1000000;
+      controller.observeActive('a', PoolTier.NEAR);
+      clock.advance(100);
+      let probeCalls: number = 0;
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        probeCalls++;
+        return 100;
+      });
+      const recorder = new SwitchRecorder();
+      const decision: StickyTickDecision = await controller.evaluateProactiveOrPromote(probe,
+        switchFnOf(recorder));
+      expect(decision.action).assertEqual(STICKY_ACTION_PROACTIVE_DEFERRED);
+      expect(recorder.calls.length).assertEqual(0);
+      expect(probeCalls).assertEqual(0);
+    });
+
+    it('proactiveRejectsSmallAbsoluteAdvantage', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('a', 'h1', 'p1'),
+        nearMeta('c', 'h2', 'p2')
+      ], []);
+      controller.observeActive('a', PoolTier.NEAR);
+      seedFlat(controller, clock, 'a', 600, 10, 1000800, 100);
+      seedFlat(controller, clock, 'c', 500, 10, 1000800, 100);
+      clock.seconds = 1001800;
+      const recorder = new SwitchRecorder();
+      const decision: StickyTickDecision = await controller.evaluateProactiveOrPromote(
+        probeFrom((name: string, url: string, timeoutMs: number): number => 500),
+        switchFnOf(recorder));
+      expect(decision.action).assertEqual(STICKY_ACTION_NO_CANDIDATE);
+      expect(recorder.calls.length).assertEqual(0);
+    });
+
+    it('proactiveRejectsSmallRatioAdvantage', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('a', 'h1', 'p1'),
+        nearMeta('c', 'h2', 'p2')
+      ], []);
+      controller.observeActive('a', PoolTier.NEAR);
+      seedFlat(controller, clock, 'a', 1000, 10, 1000800, 100);
+      seedFlat(controller, clock, 'c', 800, 10, 1000800, 100);
+      clock.seconds = 1001800;
+      const recorder = new SwitchRecorder();
+      const decision: StickyTickDecision = await controller.evaluateProactiveOrPromote(
+        probeFrom((name: string, url: string, timeoutMs: number): number => 800),
+        switchFnOf(recorder));
+      expect(decision.action).assertEqual(STICKY_ACTION_NO_CANDIDATE);
+      expect(recorder.calls.length).assertEqual(0);
+    });
+
+    it('proactiveRequiresIndependentFrontHost', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('a', 'h1', 'p1'),
+        nearMeta('c', 'h1', 'p2')
+      ], []);
+      controller.observeActive('a', PoolTier.NEAR);
+      seedFlat(controller, clock, 'a', 600, 10, 1000800, 100);
+      seedFlat(controller, clock, 'c', 100, 10, 1000800, 100);
+      clock.seconds = 1001800;
+      const recorder = new SwitchRecorder();
+      const decision: StickyTickDecision = await controller.evaluateProactiveOrPromote(
+        probeFrom((name: string, url: string, timeoutMs: number): number => 100),
+        switchFnOf(recorder));
+      expect(decision.action).assertEqual(STICKY_ACTION_NO_CANDIDATE);
+      expect(recorder.calls.length).assertEqual(0);
+    });
+
+    it('proactiveRequiresTenCandidateSamples', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('a', 'h1', 'p1'),
+        nearMeta('c', 'h2', 'p2')
+      ], []);
+      controller.observeActive('a', PoolTier.NEAR);
+      seedFlat(controller, clock, 'a', 600, 10, 1000800, 100);
+      seedFlat(controller, clock, 'c', 100, 9, 1000900, 100);
+      clock.seconds = 1001800;
+      const recorder = new SwitchRecorder();
+      const decision: StickyTickDecision = await controller.evaluateProactiveOrPromote(
+        probeFrom((name: string, url: string, timeoutMs: number): number => 100),
+        switchFnOf(recorder));
+      expect(decision.action).assertEqual(STICKY_ACTION_NO_CANDIDATE);
+      expect(recorder.calls.length).assertEqual(0);
+    });
+
+    it('skipsProactiveSwitchingWhileActiveIsFailing', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('a', 'h1', 'p1'),
+        nearMeta('c', 'h2', 'p2')
+      ], []);
+      controller.observeActive('a', PoolTier.NEAR);
+      clock.advance(60);
+      await controller.tickActiveHealth(
+        probeFrom((name: string, url: string, timeoutMs: number): number => STICKY_PROBE_FAIL),
+        switchFnOf(new SwitchRecorder()));
+      expect(controller.getActiveFailRounds()).assertEqual(1);
+      let probeCalls: number = 0;
+      const recorder = new SwitchRecorder();
+      const decision: StickyTickDecision = await controller.evaluateProactiveOrPromote(
+        probeFrom((name: string, url: string, timeoutMs: number): number => {
+          probeCalls++;
+          return 100;
+        }),
+        switchFnOf(recorder));
+      expect(decision.action).assertEqual(STICKY_ACTION_SKIPPED);
+      expect(probeCalls).assertEqual(0);
+      expect(recorder.calls.length).assertEqual(0);
+    });
+
+    it('candidatePreSwitchProbeFailureBlocksTheSwitch', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('a', 'h1', 'p1'),
+        nearMeta('c', 'h2', 'p2')
+      ], []);
+      controller.observeActive('a', PoolTier.NEAR);
+      seedFlat(controller, clock, 'a', 600, 10, 1000800, 100);
+      seedFlat(controller, clock, 'c', 100, 10, 1000800, 100);
+      clock.seconds = 1001800;
+      const recorder = new SwitchRecorder();
+      const decision: StickyTickDecision = await controller.evaluateProactiveOrPromote(
+        probeFrom((name: string, url: string, timeoutMs: number): number => STICKY_PROBE_FAIL),
+        switchFnOf(recorder));
+      expect(decision.action).assertEqual(STICKY_ACTION_PROACTIVE_UNPROVEN);
+      expect(decision.candidatesTried).assertEqual(1);
+      expect(recorder.calls.length).assertEqual(0);
+      expect(controller.getActiveNode()).assertEqual('a');
+    });
+  });
+
+  // ------------------------------------------------------------- topology
+
+  describe('stickyHealthTopology', () => {
+    it('nearPoolIsExhaustedBeforeFarPool', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('active', 'h1', 'p1'),
+        nearMeta('near1', 'h2', 'p2')
+      ], [
+        farMeta('far1', 'h3', 'p3')
+      ]);
+      controller.observeActive('active', PoolTier.NEAR);
+      clock.advance(60);
+      let farCalls: number = 0;
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        if (name === 'active') {
+          return STICKY_PROBE_FAIL;
+        }
+        if (name === 'far1') {
+          farCalls++;
+          return 50;
+        }
+        return 100;
+      });
+      const recorder = new SwitchRecorder();
+      const switchFn = switchFnOf(recorder);
+      await controller.tickActiveHealth(probe, switchFn);
+      await controller.tickActiveHealth(probe, switchFn);
+      const decision: StickyTickDecision = await controller.tickActiveHealth(probe, switchFn);
+      expect(decision.action).assertEqual(STICKY_ACTION_FAILOVER_SWITCHED);
+      expect(decision.switchedTo).assertEqual('near1');
+      expect(decision.switchedTier === PoolTier.NEAR).assertTrue();
+      expect(farCalls).assertEqual(0);
+    });
+
+    it('fallsBackToFarWhenNearVerificationFails', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('active', 'h1', 'p1'),
+        nearMeta('near1', 'h2', 'p2')
+      ], [
+        farMeta('far1', 'h3', 'p3')
+      ]);
+      controller.observeActive('active', PoolTier.NEAR);
+      clock.advance(60);
+      let nearCalls: number = 0;
+      let farCalls: number = 0;
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        if (name === 'active') {
+          return STICKY_PROBE_FAIL;
+        }
+        if (name === 'near1') {
+          nearCalls++;
+          return STICKY_PROBE_FAIL;
+        }
+        farCalls++;
+        return 100;
+      });
+      const recorder = new SwitchRecorder();
+      const switchFn = switchFnOf(recorder);
+      await controller.tickActiveHealth(probe, switchFn);
+      await controller.tickActiveHealth(probe, switchFn);
+      const decision: StickyTickDecision = await controller.tickActiveHealth(probe, switchFn);
+      expect(decision.action).assertEqual(STICKY_ACTION_FAILOVER_SWITCHED);
+      expect(decision.switchedTo).assertEqual('far1');
+      expect(decision.switchedTier === PoolTier.FAR).assertTrue();
+      expect(decision.reason).assertEqual('nearby checks failed; verified remote replacement');
+      expect(nearCalls).assertEqual(1);
+      expect(farCalls).assertEqual(3);
+    });
+
+    it('promotesBackFromFarToStableNearCandidate', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('near1', 'h1', 'p1')
+      ], [
+        farMeta('far1', 'h2', 'p2')
+      ]);
+      controller.observeActive('far1', PoolTier.FAR);
+      seedFlat(controller, clock, 'near1', 100, 6, 1001400, 78);
+      clock.seconds = 1001800;
+      const recorder = new SwitchRecorder();
+      const decision: StickyTickDecision = await controller.evaluateProactiveOrPromote(
+        probeFrom((name: string, url: string, timeoutMs: number): number => 90),
+        switchFnOf(recorder));
+      expect(decision.action).assertEqual(STICKY_ACTION_PROMOTED);
+      expect(decision.switched).assertTrue();
+      expect(decision.switchedTo).assertEqual('near1');
+      expect(decision.switchedTier === PoolTier.NEAR).assertTrue();
+      expect(decision.reason).assertEqual('stable nearby connection recovered');
+      expect(recorder.calls.length).assertEqual(1);
+      expect(controller.getActiveNode()).assertEqual('near1');
+      expect(controller.isAbandoned('far1')).assertTrue();
+      expect(controller.isQuarantined('far1')).assertFalse();
+    });
+  });
+
+  // ------------------------------------------------------------ cold start
+
+  describe('stickyHealthInitialPick', () => {
+    it('screensDiverseHostsFirstAndPrefersNearPool', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('a1', 'h1', 'p1'),
+        nearMeta('a2', 'h1', 'p1'),
+        nearMeta('b1', 'h2', 'p2'),
+        nearMeta('c1', 'h3', 'p3'),
+        nearMeta('d1', 'h4', 'p4')
+      ], [
+        farMeta('f1', 'h5', 'p5')
+      ]);
+      const order: Array<string> = [];
+      const delays: Map<string, number> = new Map<string, number>();
+      delays.set('a1', 200);
+      delays.set('a2', 150);
+      delays.set('b1', 120);
+      delays.set('c1', 180);
+      delays.set('d1', 90);
+      delays.set('f1', 50);
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        order.push(name);
+        const value: number | undefined = delays.get(name);
+        return value !== undefined ? value : STICKY_PROBE_FAIL;
+      });
+      const result: InitialPickResult = await controller.selectInitialBest(probe, 1);
+      expect(order.length).assertEqual(5);
+      expect(order[0]).assertEqual('a1');
+      expect(order[1]).assertEqual('b1');
+      expect(order[2]).assertEqual('c1');
+      expect(order[3]).assertEqual('d1');
+      expect(order[4]).assertEqual('a2');
+      expect(order.indexOf('f1')).assertEqual(-1);
+      expect(result.selected === 'd1').assertTrue();
+      expect(result.tier === PoolTier.NEAR).assertTrue();
+      expect(result.probed).assertEqual(5);
+      expect(result.succeeded).assertEqual(5);
+      expect(controller.getActiveNode()).assertEqual('d1');
+      expect(controller.getActiveTier() === PoolTier.NEAR).assertTrue();
+    });
+
+    it('fallsBackToFarWhenEveryNearProbeFails', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('n1', 'h1', 'p1'),
+        nearMeta('n2', 'h2', 'p2')
+      ], [
+        farMeta('f1', 'h3', 'p3')
+      ]);
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        return name === 'f1' ? 80 : STICKY_PROBE_FAIL;
+      });
+      const result: InitialPickResult = await controller.selectInitialBest(probe, 2);
+      expect(result.selected === 'f1').assertTrue();
+      expect(result.tier === PoolTier.FAR).assertTrue();
+      expect(result.probed).assertEqual(3);
+      expect(result.succeeded).assertEqual(1);
+    });
+
+    it('boundsColdStartConcurrency', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      const nodes: Array<NodeTopologyMeta> = [];
+      for (let index = 0; index < 8; index++) {
+        nodes.push(nearMeta('n' + index.toString(), 'h' + index.toString(), 'p' + index.toString()));
+      }
+      controller.setTopology(nodes, []);
+      let inFlight: number = 0;
+      let maxInFlight: number = 0;
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        inFlight++;
+        if (inFlight > maxInFlight) {
+          maxInFlight = inFlight;
+        }
+        return Promise.resolve(100).then((value: number): number => {
+          inFlight--;
+          return value;
+        });
+      };
+      const result: InitialPickResult = await controller.selectInitialBest(probe, 3);
+      expect(result.probed).assertEqual(8);
+      expect(maxInFlight <= 3).assertTrue();
+      expect(maxInFlight >= 2).assertTrue();
+    });
+
+    it('selectsNothingWhenEveryProbeFails', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('n1', 'h1', 'p1')
+      ], []);
+      const result: InitialPickResult = await controller.selectInitialBest(
+        probeFrom((name: string, url: string, timeoutMs: number): number => STICKY_PROBE_FAIL), 1);
+      expect(result.selected === null).assertTrue();
+      expect(result.succeeded).assertEqual(0);
+      expect(controller.getActiveNode()).assertEqual('');
+    });
+  });
+
+  // ----------------------------------------------------------- persistence
+
+  describe('stickyHealthPersistence', () => {
+    it('exportImportExportIsByteIdenticalAndRestoresReputation', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('a', 'h1', 'p1'),
+        nearMeta('b', 'h2', 'p2')
+      ], []);
+      controller.observeActive('a', PoolTier.NEAR);
+      clock.advance(60);
+      const failing: Set<string> = new Set<string>();
+      failing.add('a');
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        return failing.has(name) ? STICKY_PROBE_FAIL : 100;
+      });
+      const recorder = new SwitchRecorder();
+      const switchFn = switchFnOf(recorder);
+      await controller.tickActiveHealth(probe, switchFn);
+      await controller.tickActiveHealth(probe, switchFn);
+      await controller.tickActiveHealth(probe, switchFn);
+      expect(controller.getActiveNode()).assertEqual('b');
+
+      // Give the new active a non-trivial failure reputation too.
+      controller.recordProbe('b', STICKY_PROBE_FAIL);
+      controller.recordProbe('b', STICKY_PROBE_FAIL);
+
+      const exported: string = controller.exportStateJson();
+      expect(exported.indexOf('"version"') > 0).assertTrue();
+      expect(exported.indexOf('"nodeState"') > 0).assertTrue();
+      expect(exported.indexOf('"hostState"') > 0).assertTrue();
+
+      const restored = controllerAt(clock);
+      restored.setTopology([
+        nearMeta('a', 'h1', 'p1'),
+        nearMeta('b', 'h2', 'p2')
+      ], []);
+      restored.importStateJson(exported);
+      const reExported: string = restored.exportStateJson();
+      expect(reExported).assertEqual(exported);
+      expect(restored.isQuarantined('a')).assertTrue();
+      expect(restored.isAbandoned('a')).assertTrue();
+
+      // Imported EWMA is applied to the next recorded sample: 0.3276 * 0.90.
+      restored.recordProbe('b', 100);
+      const stats: NodeHealthStats | null = restored.computeStats('b');
+      expect(stats !== null).assertTrue();
+      if (stats !== null) {
+        expect(nearlyEqual(stats.ewmaFail, 0.3276 * 0.90, EPS)).assertTrue();
+      }
+    });
+
+    it('malformedJsonIsIgnoredWithoutThrowing', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('n1', 'h1', 'p1')], []);
+      controller.importStateJson('{this is not json');
+      controller.importStateJson('');
+      controller.importStateJson('null');
+      const exported: string = controller.exportStateJson();
+      expect(exported.length > 0).assertTrue();
+    });
+
+    it('sanitizesHostileFieldsOnImport', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('n1', 'h1', 'p1'),
+        nearMeta('q1', 'h2', 'p2')
+      ], []);
+      const raw: string = '{"version":1,"savedAt":1000000,"lastSwitchAt":999999999999,' +
+        '"nodeState":[{"name":"n1","ewmaFail":2.5,"failStreak":-3,"lastFailureAt":-5},' +
+        '{"ewmaFail":0.5}],' +
+        '"hostState":[{"host":"h1","ewmaFail":-1,"failStreak":2,"lastFailureAt":3}],' +
+        '"abandoned":[{"name":"old","at":1}],' +
+        '"quarantine":[{"name":"q1","at":999900}]}';
+      controller.importStateJson(raw);
+      expect(controller.isQuarantined('q1')).assertTrue();
+      expect(controller.isAbandoned('old')).assertFalse();
+      const exported: string = controller.exportStateJson();
+      // EWMA clamped to 1.0, future lastSwitchAt clamped to "now".
+      expect(exported.indexOf('"ewmaFail":1') > 0).assertTrue();
+      expect(exported.indexOf('"lastSwitchAt":1000000') > 0).assertTrue();
+      expect(exported.indexOf('"host":"h1"') > 0).assertTrue();
+      expect(exported.indexOf('"name":"old"') > 0).assertFalse();
+    });
+  });
+}

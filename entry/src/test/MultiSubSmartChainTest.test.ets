@@ -1,0 +1,529 @@
+/**
+ * MultiSubSmartChainTest.test.ets — multi-subscription redundant pool,
+ * automatic junk-node filtering, and concurrent auto-probe/select.
+ *
+ * Covers:
+ *  - mergeSubscriptionPools: 3 subscriptions merged, airport tags preserved,
+ *    duplicate node names disambiguated in BOTH node.name and node.lines,
+ *    groups merged with remapped members + dangling refs dropped;
+ *  - isInfoOrJunkNode / filterRealProxyNodes: banner keywords (剩余流量 /
+ *    套餐到期 / 官网 …), loopback/placeholder servers, invalid ports, and
+ *    the keep-everything safety fallback;
+ *  - resolveTransitNameForChain: `Webshare | …` and `落地 | …` -> `前置 | …`;
+ *  - ChainBuilder + ConfigBuilder: junk excluded from the chained pool,
+ *    candidates spread across ALL airports, uniform 2-space YAML output;
+ *  - bounded concurrent auto-select: CONCURRENCY respected, lowest positive
+ *    latency wins, failures ignored, region/airport prioritisation.
+ *
+ * NO real subscription URLs, airports, hosts or credentials appear here —
+ * every fixture uses reserved `.test` hostnames and fictional names.
+ */
+
+import { describe, it, expect } from '@ohos/hypium';
+import {
+  ChainAdvancedConfig,
+  LandingExitConfig,
+  LandingProtocol,
+  ProxyGroup,
+  ProxyMode,
+  ProxyNode,
+  RegionTier,
+  TransitSelectionMode
+} from '../main/ets/contracts/ProxyContracts';
+import { ParsedSubscriptionData } from '../main/ets/proxy/subscription/SubscriptionLoader';
+import {
+  mergeSubscriptionPools,
+  PooledSubscriptionInput
+} from '../main/ets/proxy/subscription/Subscriptions';
+import {
+  BuildConfigInput,
+  ChainConfigInjection,
+  ConfigBuilder,
+  filterRealProxyNodes,
+  isInfoOrJunkNode,
+  isInfoOrJunkText
+} from '../main/ets/proxy/config/ConfigBuilder';
+import {
+  buildChainedPool,
+  resolveTransitNameForChain
+} from '../main/ets/proxy/chain/ChainBuilder';
+import { parseStructuredName } from '../main/ets/proxy/chain/ChainModel';
+import {
+  autoSelectRegionRank,
+  NodeProbeOutcome,
+  pickFastestProbe,
+  prioritizeAutoSelectNodes,
+  probeConcurrently
+} from '../main/ets/proxy/core/ProxyManager';
+
+// ---------------------------------------------------------------- fixtures
+
+function makeNode(name: string, server: string, port: number, airport: string): ProxyNode {
+  const node: ProxyNode = {
+    name: name,
+    type: 'vless',
+    server: server,
+    port: port,
+    lines: [
+      '- name: ' + name,
+      '  type: vless',
+      '  server: ' + server,
+      '  port: ' + port.toString(),
+      '  uuid: 00000000-0000-4000-8000-000000000000',
+      '  tls: true',
+      '  reality-opts:',
+      '    public-key: REDACTED-PUBLIC-KEY'
+    ],
+    airport: airport,
+    regionCode: '',
+    regionLabel: '',
+    regionTier: RegionTier.UNKNOWN,
+    isNativeTag: false,
+    delayMs: 0,
+    alive: true
+  };
+  return node;
+}
+
+function makeGroup(name: string, type: string, members: Array<string>): ProxyGroup {
+  const group: ProxyGroup = {
+    name: name,
+    type: type,
+    members: members,
+    now: ''
+  };
+  return group;
+}
+
+function makeData(proxies: Array<ProxyNode>, groups: Array<ProxyGroup>): ParsedSubscriptionData {
+  const data: ParsedSubscriptionData = {
+    proxies: proxies,
+    groups: groups,
+    ruleProviders: [],
+    rules: []
+  };
+  return data;
+}
+
+function makePoolInput(subscriptionName: string,
+  data: ParsedSubscriptionData): PooledSubscriptionInput {
+  const input: PooledSubscriptionInput = {
+    subscriptionName: subscriptionName,
+    data: data
+  };
+  return input;
+}
+
+function landingExit(): LandingExitConfig {
+  const landing: LandingExitConfig = {
+    enabled: true,
+    name: 'exit',
+    protocol: LandingProtocol.HTTP,
+    server: 'exit.example.test',
+    port: 8080,
+    username: 'muse',
+    passwordEncrypted: 'vault://cipher-payload',
+    uuidOrSecretEncrypted: '',
+    sni: '',
+    skipCertVerify: false
+  };
+  return landing;
+}
+
+function chainConfigOf(poolSize: number, maxSlots: number): ChainAdvancedConfig {
+  const cfg: ChainAdvancedConfig = {
+    enabled: true,
+    transitMode: TransitSelectionMode.AUTO_FALLBACK_POOL,
+    pinnedTransitNode: '',
+    landing: landingExit(),
+    probeTransitSeparately: true,
+    consecutiveFailThreshold: 3,
+    switchCooldownSeconds: 1800,
+    fallbackPoolSize: poolSize,
+    maxSlotsPerSharedHost: maxSlots,
+    strictProtocolGate: true,
+    rejectOverseasQuic: true,
+    bypassAirportDomains: true
+  };
+  return cfg;
+}
+
+function makeBuildInput(data: ParsedSubscriptionData, mode: ProxyMode,
+  chain: ChainConfigInjection | undefined): BuildConfigInput {
+  const selections: Map<string, string> = new Map<string, string>();
+  const input: BuildConfigInput = {
+    mixedPort: 17890,
+    controllerPort: 19090,
+    controllerSecret: 'test-secret',
+    filesDir: '/data/storage/el2/base/files',
+    parsed: data,
+    groupSelections: selections,
+    mode: mode,
+    chainInjection: chain,
+    preferUsOrder: true
+  };
+  return input;
+}
+
+/** Unique-name check helper (ArkTS-safe Set construction). */
+function uniqueCount(names: Array<string>): number {
+  const seen: Set<string> = new Set<string>();
+  for (let i = 0; i < names.length; i++) {
+    seen.add(names[i]);
+  }
+  return seen.size;
+}
+
+/** In-flight counter for the bounded-concurrency assertion. */
+class ProbeCounter {
+  inFlight: number = 0;
+  maxInFlight: number = 0;
+}
+
+/** Probe fn resolving after a tiny delay so worker overlap is observable. */
+function delayedProbe(delays: Map<string, number>,
+  counter: ProbeCounter): (name: string) => Promise<number> {
+  return (name: string): Promise<number> => {
+    counter.inFlight++;
+    if (counter.inFlight > counter.maxInFlight) {
+      counter.maxInFlight = counter.inFlight;
+    }
+    return new Promise<number>((resolve) => {
+      setTimeout((): void => {
+        counter.inFlight--;
+        const delay: number | undefined = delays.get(name);
+        resolve(delay !== undefined ? delay : -1);
+      }, 2);
+    });
+  };
+}
+
+// ------------------------------------------------------------------ suites
+
+export default function multiSubSmartChainTest() {
+  describe('multiSubPoolMerge', () => {
+    it('mergesThreeSubscriptionsWithAirportTags', 0, () => {
+      const airportA: PooledSubscriptionInput = makePoolInput('机场A', makeData([
+        makeNode('US 01', 'us1.alpha.test', 443, ''),
+        makeNode('JP 01', 'jp1.alpha.test', 443, '')
+      ], []));
+      const airportB: PooledSubscriptionInput = makePoolInput('机场B', makeData([
+        makeNode('US 01', 'us2.beta.test', 443, ''),
+        makeNode('SG 01', 'sg1.beta.test', 443, '')
+      ], []));
+      const vps: PooledSubscriptionInput = makePoolInput('我的VPS', makeData([
+        makeNode('VPS LA', 'vps.gamma.test', 8443, 'airport')
+      ], []));
+
+      const merged: ParsedSubscriptionData =
+        mergeSubscriptionPools([airportA, airportB, vps]);
+
+      expect(merged.proxies.length).assertEqual(5);
+      // Airport tags: every node knows which subscription it came from.
+      expect(merged.proxies[0].airport).assertEqual('机场A');
+      expect(merged.proxies[1].airport).assertEqual('机场A');
+      expect(merged.proxies[2].airport).assertEqual('机场B');
+      expect(merged.proxies[3].airport).assertEqual('机场B');
+      // Generic 'airport' tag is replaced by the subscription name.
+      expect(merged.proxies[4].airport).assertEqual('我的VPS');
+      // Duplicate name disambiguated in BOTH node.name and node.lines.
+      expect(merged.proxies[0].name).assertEqual('US 01');
+      expect(merged.proxies[2].name).assertEqual('[机场B] US 01');
+      expect(merged.proxies[2].lines[0]).assertEqual('- name: "[机场B] US 01"');
+      // Pooling clones: the per-subscription cache stays pristine.
+      expect(airportB.data.proxies[0].name).assertEqual('US 01');
+      // All pooled names are unique.
+      const names: Array<string> = [];
+      for (let i = 0; i < merged.proxies.length; i++) {
+        names.push(merged.proxies[i].name);
+      }
+      expect(uniqueCount(names)).assertEqual(5);
+    });
+
+    it('preservesExplicitAirportTagsAndRenamesRepeatedDuplicates', 0, () => {
+      const subA: PooledSubscriptionInput = makePoolInput('订阅A', makeData([
+        makeNode('Node X', 'x1.alpha.test', 443, '个人专线'),
+        makeNode('Node X', 'x2.alpha.test', 443, 'unknown')
+      ], []));
+      const subB: PooledSubscriptionInput = makePoolInput('订阅B', makeData([
+        makeNode('Node X', 'x3.beta.test', 443, 'default')
+      ], []));
+
+      const merged: ParsedSubscriptionData = mergeSubscriptionPools([subA, subB]);
+      expect(merged.proxies.length).assertEqual(3);
+      // Real explicit tag survives; generic placeholders are replaced.
+      expect(merged.proxies[0].airport).assertEqual('个人专线');
+      expect(merged.proxies[1].airport).assertEqual('订阅A');
+      expect(merged.proxies[2].airport).assertEqual('订阅B');
+      // First duplicate keeps its name; later ones are numbered uniquely.
+      expect(merged.proxies[1].name).assertEqual('[订阅A] Node X');
+      expect(merged.proxies[2].name).assertEqual('[订阅B] Node X');
+      expect(merged.proxies[1].lines[0]).assertEqual('- name: "[订阅A] Node X"');
+      expect(merged.proxies[2].lines[0]).assertEqual('- name: "[订阅B] Node X"');
+    });
+
+    it('mergesGroupsRemapsMembersAndDropsDangling', 0, () => {
+      const subA: PooledSubscriptionInput = makePoolInput('机场A', makeData([
+        makeNode('US 01', 'us1.alpha.test', 443, '')
+      ], [
+        makeGroup('Auto', 'url-test', ['US 01', '剩余流量：98GB']),
+        makeGroup('Empty', 'select', ['ghost-node']),
+        makeGroup('Muse · 出口', 'select', ['US 01'])
+      ]));
+      const subB: PooledSubscriptionInput = makePoolInput('机场B', makeData([
+        makeNode('US 01', 'us2.beta.test', 443, '')
+      ], [
+        makeGroup('Auto', 'url-test', ['US 01'])
+      ]));
+
+      const merged: ParsedSubscriptionData = mergeSubscriptionPools([subA, subB]);
+      // Reserved generated group name skipped; dangling-only group dropped.
+      expect(merged.groups.length).assertEqual(1);
+      expect(merged.groups[0].name).assertEqual('Auto');
+      // Member remapped to the disambiguated name; junk reference removed.
+      expect(merged.groups[0].members.length).assertEqual(2);
+      expect(merged.groups[0].members[0]).assertEqual('US 01');
+      expect(merged.groups[0].members[1]).assertEqual('[机场B] US 01');
+    });
+  });
+
+  describe('infoJunkFilter', () => {
+    it('matchesBannerKeywordsAndPlaceholderServers', 0, () => {
+      expect(isInfoOrJunkText('剩余流量：98.36 GB')).assertTrue();
+      expect(isInfoOrJunkText('套餐到期：2026-12-31')).assertTrue();
+      expect(isInfoOrJunkText('距离下次重置：3 天')).assertTrue();
+      expect(isInfoOrJunkText('永久官网 https://foo.test')).assertTrue();
+      expect(isInfoOrJunkText('TG群 @somechannel')).assertTrue();
+      expect(isInfoOrJunkText('公告：今晚维护')).assertTrue();
+      expect(isInfoOrJunkText('失联节点')).assertTrue();
+      expect(isInfoOrJunkText('traffic reset notice')).assertTrue();
+      expect(isInfoOrJunkText('🇺🇸 Los Angeles 01')).assertFalse();
+      // Our own `[subscription]` annotation never triggers junk keywords…
+      expect(isInfoOrJunkText('[交流群] US 01')).assertFalse();
+      // …but a banner hiding behind it is still detected.
+      expect(isInfoOrJunkText('[交流群] 剩余流量：1TB')).assertTrue();
+
+      // Loopback / placeholder servers and invalid ports are junk.
+      expect(isInfoOrJunkNode(makeNode('Loopback', '127.0.0.1', 443, 'A'))).assertTrue();
+      expect(isInfoOrJunkNode(makeNode('Local', 'localhost', 443, 'A'))).assertTrue();
+      expect(isInfoOrJunkNode(makeNode('Any', '0.0.0.0', 443, 'A'))).assertTrue();
+      expect(isInfoOrJunkNode(makeNode('V6Loop', '::1', 443, 'A'))).assertTrue();
+      expect(isInfoOrJunkNode(makeNode('Placeholder', 'example.com', 443, 'A'))).assertTrue();
+      expect(isInfoOrJunkNode(makeNode('Empty', '', 443, 'A'))).assertTrue();
+      expect(isInfoOrJunkNode(makeNode('BadPortZero', 'ok.alpha.test', 0, 'A'))).assertTrue();
+      expect(isInfoOrJunkNode(makeNode('BadPortHigh', 'ok.alpha.test', 70000, 'A'))).assertTrue();
+      expect(isInfoOrJunkNode(makeNode('UrlServer', 'https://banner.test', 443, 'A'))).assertTrue();
+      // A real node is never junk.
+      expect(isInfoOrJunkNode(makeNode('🇺🇸 US 01', 'us1.alpha.test', 443, 'A'))).assertFalse();
+    });
+
+    it('filtersMixedListAndKeepsAllWhenEverythingIsJunk', 0, () => {
+      const junkA: ProxyNode = makeNode('剩余流量：1TB', 'junk1.alpha.test', 443, 'A');
+      const junkB: ProxyNode = makeNode('套餐到期', 'junk2.alpha.test', 443, 'A');
+      const real: ProxyNode = makeNode('🇺🇸 US 01', 'us1.alpha.test', 443, 'A');
+
+      const mixed: Array<ProxyNode> = filterRealProxyNodes([junkA, real, junkB]);
+      expect(mixed.length).assertEqual(1);
+      expect(mixed[0].name).assertEqual('🇺🇸 US 01');
+
+      // Safety fallback: never return an empty pool for a tiny subscription.
+      const allJunk: Array<ProxyNode> = filterRealProxyNodes([junkA, junkB]);
+      expect(allJunk.length).assertEqual(2);
+    });
+  });
+
+  describe('chainNameResolution', () => {
+    it('mapsLandingChainToTransitName', 0, () => {
+      expect(resolveTransitNameForChain('Webshare | 机场A | 🇺🇸 US 01'))
+        .assertEqual('前置 | 机场A | 🇺🇸 US 01');
+      expect(resolveTransitNameForChain('落地 | 机场A | 🇯🇵 JP 01'))
+        .assertEqual('前置 | 机场A | 🇯🇵 JP 01');
+      // Labels may themselves contain the delimiter.
+      expect(resolveTransitNameForChain('Webshare | 机场A | US | 01'))
+        .assertEqual('前置 | 机场A | US | 01');
+      // Non-chain names resolve to ''.
+      expect(resolveTransitNameForChain('前置 | 机场A | 🇺🇸 US 01')).assertEqual('');
+      expect(resolveTransitNameForChain('plain-node')).assertEqual('');
+      expect(resolveTransitNameForChain('')).assertEqual('');
+    });
+  });
+
+  describe('chainPoolFiltering', () => {
+    it('dropsJunkCandidatesAndSpreadsAllAirports', 0, () => {
+      const candidates: Array<ProxyNode> = [
+        makeNode('US 01', 'us1.alpha.test', 443, '机场A'),
+        makeNode('DE 01', 'de1.alpha.test', 443, '机场A'),
+        makeNode('JP 01', 'jp1.beta.test', 443, '机场B'),
+        makeNode('SG 01', 'sg1.beta.test', 443, '机场B'),
+        makeNode('US 02', 'us1.gamma.test', 443, 'VPS'),
+        makeNode('TW 01', 'tw1.delta.test', 443, '机场D'),
+        makeNode('剩余流量：98GB', 'junk1.alpha.test', 443, '机场A'),
+        makeNode('套餐到期', '127.0.0.1', 443, '机场B')
+      ];
+      const healthScores: Map<string, number> = new Map<string, number>();
+      const degradedHosts: Set<string> = new Set<string>();
+
+      const out = buildChainedPool(candidates, chainConfigOf(20, 4), 'secret',
+        healthScores, degradedHosts, '');
+
+      // 8 candidates - 2 junk = 6 minted transit/chain pairs.
+      expect(out.pairs.length).assertEqual(6);
+      for (let i = 0; i < out.pairs.length; i++) {
+        expect(out.pairs[i].transitName.indexOf('剩余流量')).assertEqual(-1);
+        expect(out.pairs[i].transitName.indexOf('套餐到期')).assertEqual(-1);
+      }
+      // ALL four imported airports are represented in the pool.
+      const airports: Array<string> = [];
+      for (let i = 0; i < out.pairs.length; i++) {
+        airports.push(out.pairs[i].airport);
+      }
+      expect(uniqueCount(airports)).assertEqual(4);
+      // The first composer round alternates providers (no single-airport run).
+      const firstRound: Array<string> = [];
+      for (let i = 0; i < 4 && i < out.fallbackMembers.length; i++) {
+        const parsed = parseStructuredName(out.fallbackMembers[i]);
+        firstRound.push(parsed.airport);
+      }
+      expect(uniqueCount(firstRound)).assertEqual(4);
+      // Junk servers never become bypass domains.
+      expect(out.airportBypassDomains.indexOf('junk1.alpha.test')).assertEqual(-1);
+      expect(out.airportBypassDomains.length).assertEqual(6);
+      // Clean pool: zero validation issues.
+      expect(out.validationIssues.length).assertEqual(0);
+    });
+
+    it('chainedConfigIsUniformTwoSpaceYaml', 0, () => {
+      const candidates: Array<ProxyNode> = [
+        makeNode('US 01', 'us1.alpha.test', 443, '机场A'),
+        makeNode('JP 01', 'jp1.beta.test', 443, '机场B'),
+        makeNode('剩余流量：98GB', 'junk1.alpha.test', 443, '机场A')
+      ];
+      const out = buildChainedPool(candidates, chainConfigOf(20, 4), 'secret',
+        new Map<string, number>(), new Set<string>(), '');
+      const injection: ChainConfigInjection = {
+        enabled: true,
+        extraProxiesYaml: out.extraProxiesYaml,
+        extraGroupsYaml: out.extraGroupsYaml,
+        primaryExitGroupName: out.primaryExitGroupName,
+        airportBypassDomains: out.airportBypassDomains,
+        rejectOverseasQuic: true
+      };
+      const yaml: string = ConfigBuilder.buildMihomoConfig(
+        makeBuildInput(makeData(candidates, []), ProxyMode.CHAINED, injection));
+
+      // Junk nodes are absent from the whole generated config.
+      expect(yaml.indexOf('剩余流量')).assertEqual(-1);
+      // Chain groups + real transit names are present.
+      expect(yaml.indexOf('自动容灾优选')).assertLarger(0);
+      expect(yaml.indexOf('\n  - name: 前置 | 机场A | US 01')).assertLarger(0);
+      // Uniform 2-space grid: no tabs, no odd leading indent anywhere.
+      const lines: Array<string> = yaml.split('\n');
+      let oddIndent: number = 0;
+      let tabLines: number = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const line: string = lines[i];
+        if (line.trim().length === 0) {
+          continue;
+        }
+        if (line.indexOf('\t') >= 0) {
+          tabLines++;
+        }
+        const indent: number = line.length - line.trimStart().length;
+        if (indent % 2 !== 0) {
+          oddIndent++;
+        }
+      }
+      expect(oddIndent).assertEqual(0);
+      expect(tabLines).assertEqual(0);
+    });
+  });
+
+  describe('configBuilderJunkFiltering', () => {
+    it('dropsJunkNodesAndDanglingGroupMembers', 0, () => {
+      const real: ProxyNode = makeNode('🇺🇸 US 01', 'us1.alpha.test', 443, '机场A');
+      const junk: ProxyNode = makeNode('剩余流量：98GB', 'junk.alpha.test', 443, '机场A');
+      const group: ProxyGroup = makeGroup('Auto', 'select',
+        ['剩余流量：98GB', '🇺🇸 US 01', 'ghost-node']);
+      const yaml: string = ConfigBuilder.buildMihomoConfig(
+        makeBuildInput(makeData([real, junk], [group]), ProxyMode.STANDARD, undefined));
+
+      expect(yaml.indexOf('剩余流量')).assertEqual(-1);
+      expect(yaml.indexOf('ghost-node')).assertEqual(-1);
+      expect(yaml.indexOf('- name: "Auto"')).assertLarger(0);
+      expect(yaml.indexOf('"🇺🇸 US 01"')).assertLarger(0);
+    });
+
+    it('keepsNodesWhenEveryNodeLooksLikeJunk', 0, () => {
+      const junkOnly: Array<ProxyNode> = [
+        makeNode('剩余流量：1TB', 'junk.alpha.test', 443, '机场A')
+      ];
+      const yaml: string = ConfigBuilder.buildMihomoConfig(
+        makeBuildInput(makeData(junkOnly, []), ProxyMode.STANDARD, undefined));
+      // Safety fallback keeps the original list instead of 0 proxies.
+      expect(yaml.indexOf('剩余流量')).assertLarger(0);
+    });
+  });
+
+  describe('concurrentAutoSelect', () => {
+    it('probesWithBoundedConcurrencyAndPicksFastest', 0, async () => {
+      const names: Array<string> = [];
+      const delays: Map<string, number> = new Map<string, number>();
+      for (let i = 0; i < 12; i++) {
+        const name: string = 'Node-' + i.toString();
+        names.push(name);
+        delays.set(name, 100 + i);
+      }
+      delays.set('Node-3', -1);
+      delays.set('Node-7', 40);
+      const counter: ProbeCounter = new ProbeCounter();
+
+      const outcomes: Array<NodeProbeOutcome> =
+        await probeConcurrently(names, delayedProbe(delays, counter), 6);
+
+      expect(outcomes.length).assertEqual(12);
+      // Never more than 6 probes in flight; with 12 names it reaches the cap.
+      expect(counter.maxInFlight <= 6).assertTrue();
+      expect(counter.maxInFlight).assertEqual(6);
+      // Lowest POSITIVE delay wins; failures are ignored.
+      const best: NodeProbeOutcome | null = pickFastestProbe(outcomes);
+      expect(best !== null).assertTrue();
+      expect(best!.name).assertEqual('Node-7');
+      expect(best!.delay).assertEqual(40);
+    });
+
+    it('pickFastestIgnoresFailuresAndBreaksTiesByInputOrder', 0, () => {
+      const first: NodeProbeOutcome = { name: 'A', delay: 120, index: 0 };
+      const second: NodeProbeOutcome = { name: 'B', delay: 120, index: 1 };
+      const failed: NodeProbeOutcome = { name: 'C', delay: -1, index: 2 };
+      const zero: NodeProbeOutcome = { name: 'D', delay: 0, index: 3 };
+      const best: NodeProbeOutcome | null = pickFastestProbe([failed, second, zero, first]);
+      expect(best !== null).assertTrue();
+      expect(best!.name).assertEqual('A');
+      expect(pickFastestProbe([failed, zero])).assertNull();
+    });
+
+    it('prioritizesPreferredRegionsAndAirportDiversity', 0, () => {
+      const nodes: Array<ProxyNode> = [
+        makeNode('DE 01', 'de1.alpha.test', 443, 'Alpha'),
+        makeNode('🇺🇸 US 01', 'us1.alpha.test', 443, 'Alpha'),
+        makeNode('🇯🇵 JP 01', 'jp1.beta.test', 443, 'Beta'),
+        makeNode('🇸🇬 SG 01', 'sg1.gamma.test', 443, 'Gamma'),
+        makeNode('剩余流量：1TB', 'junk.alpha.test', 443, 'Alpha')
+      ];
+      const names: Array<string> = prioritizeAutoSelectNodes(nodes, 3);
+      expect(names.length).assertEqual(3);
+      expect(names.indexOf('剩余流量：1TB')).assertEqual(-1);
+      // One node per airport in the first round (true provider diversity).
+      expect(names[0]).assertEqual('🇺🇸 US 01');
+      expect(names[1]).assertEqual('🇯🇵 JP 01');
+      expect(names[2]).assertEqual('🇸🇬 SG 01');
+      // Region ranks: US < JP < SG < TW < HK < other.
+      expect(autoSelectRegionRank('🇺🇸 US 01')).assertEqual(0);
+      expect(autoSelectRegionRank('🇯🇵 JP 01')).assertEqual(1);
+      expect(autoSelectRegionRank('🇸🇬 SG 01')).assertEqual(2);
+      expect(autoSelectRegionRank('🇹🇼 TW 01')).assertEqual(3);
+      expect(autoSelectRegionRank('🇭🇰 HK 01')).assertEqual(4);
+      expect(autoSelectRegionRank('Germany 01')).assertEqual(5);
+    });
+  });
+}

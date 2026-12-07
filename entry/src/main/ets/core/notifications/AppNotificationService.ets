@@ -62,9 +62,20 @@ export function notificationIdForTag(tag: string): number {
 export class AppNotificationService {
   /** In-memory guard so a denial is never re-prompted this session. */
   private permissionPrompted: boolean = false;
+  /**
+   * Cached native permission state for the synchronous `window.Notification`
+   * bridge probe. Optimistic (true) until a check/user answer proves denied,
+   * so a transient "UI not ready" failure never flips the page to 'denied'.
+   */
+  private permissionEnabled: boolean = true;
   private nextRollingId: number = ROLLING_ID_START;
   private readonly agentCache: Map<string, WantAgent> = new Map<string, WantAgent>();
   private readonly trackedIds: Map<string, Array<number>> = new Map<string, Array<number>>();
+
+  /** Synchronous snapshot for `MuseNotifyBridge.isEnabled()`. */
+  isPermissionEnabled(): boolean {
+    return this.permissionEnabled;
+  }
 
   /**
    * Deferred permission UX. Returns true when notifications are enabled.
@@ -79,6 +90,7 @@ export class AppNotificationService {
     prefs: IPreferencesStore | null): Promise<boolean> {
     try {
       if (await notificationManager.isNotificationEnabled()) {
+        this.permissionEnabled = true;
         return true;
       }
     } catch (err) {
@@ -93,19 +105,24 @@ export class AppNotificationService {
       }
     }
     if (asked) {
+      // The system says disabled and the user already answered: a real denial.
+      this.permissionEnabled = false;
       return false;
     }
     try {
       await notificationManager.requestEnableNotification(context);
       this.permissionPrompted = true;
       await this.persistAsked(prefs);
-      return await notificationManager.isNotificationEnabled();
+      const enabled: boolean = await notificationManager.isNotificationEnabled();
+      this.permissionEnabled = enabled;
+      return enabled;
     } catch (err) {
       const code: number = this.errCode(err);
       const userDecided: boolean = code === ERROR_NOTIFICATION_DISABLED
         || code === ERROR_DIALOG_ALREADY_SHOWN;
       this.permissionPrompted = userDecided;
       if (userDecided) {
+        this.permissionEnabled = false;
         await this.persistAsked(prefs);
       }
       return false;

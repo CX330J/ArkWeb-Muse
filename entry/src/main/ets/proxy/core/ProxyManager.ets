@@ -76,7 +76,26 @@ import {
   isInfoOrJunkText
 } from '../config/ConfigBuilder';
 import { GROUP_FALLBACK, resolveTransitNameForChain } from '../chain/ChainBuilder';
-import { parseStructuredName } from '../chain/ChainModel';
+import {
+  isNearRegionLabel,
+  parseStructuredName,
+  StructuredNodeName
+} from '../chain/ChainModel';
+import {
+  DEFAULT_MOBILE_STICKY_POLICY,
+  InitialPickResult,
+  NodeTopologyMeta,
+  PoolTier,
+  STICKY_ACTION_ACTIVE_FAILING,
+  STICKY_ACTION_KEEP,
+  STICKY_ACTION_OFFLINE,
+  STICKY_ACTION_RECOVERED,
+  STICKY_PROBE_OFFLINE,
+  StickyHealthController,
+  StickyProbeFn,
+  StickySwitchFn,
+  StickyTickDecision
+} from '../chain/StickyHealthController';
 
 interface DelayResponse {
   delay: number;
@@ -146,6 +165,12 @@ const AUTO_PROBE_TIMEOUT_MS: number = 4500;
 const AUTO_PROBE_MAX_CANDIDATES: number = 24;
 /** Max nested-group depth followed when resolving the live leaf proxy. */
 const LIVE_GROUP_MAX_DEPTH: number = 4;
+/** Sticky health heartbeat cadence (mobile-friendly) and proactive cadence. */
+const STICKY_HEARTBEAT_INTERVAL_MS: number = 45000;
+const STICKY_PROACTIVE_EVERY_TICKS: number = 4;
+const STICKY_PERSIST_MIN_GAP_MS: number = 60000;
+/** Preferences key for the persisted sticky reputation (schema v3). */
+const STICKY_STATE_KEY: string = 'proxy.sticky_health_v3';
 
 /** Shared cursor for the bounded probe worker pool. */
 class ProbeState {
@@ -421,6 +446,19 @@ export class ProxyManagerImpl implements IProxyManager {
   private manualOverrideNetworkKey: string = '';
   private watcherStarted: boolean = false;
 
+  // ---- sticky health (OpenWrt v3.1 mobile port) ----
+  /** Dual-URL probing, 3-round anti-flap, cooldown/quarantine, diversity. */
+  private stickyHealth: StickyHealthController =
+    new StickyHealthController(undefined, DEFAULT_MOBILE_STICKY_POLICY);
+  /** Heartbeat interval id (-1 = stopped). */
+  private stickyTimerId: number = -1;
+  /** Heartbeat counter driving the slower proactive/promotion cadence. */
+  private stickyTickCount: number = 0;
+  /** Group the sticky switch callback selects inside. */
+  private stickyTargetGroup: string = '';
+  private stickyPersistencePrefs: IPreferencesStore | null = null;
+  private stickyLastPersistAt: number = 0;
+
   constructor(logger: ILogger | null) {
     this.logger = logger;
   }
@@ -447,6 +485,18 @@ export class ProxyManagerImpl implements IProxyManager {
     this.logger = logger;
     this.settings = new ProxySettingsStore(prefs, vault, logger);
     this.subs = new Subscriptions(prefs, this.filesDir, logger);
+    this.stickyPersistencePrefs = prefs;
+    // Restore the sticky reputation (EWMA/streak/abandon/quarantine). The
+    // controller tolerates malformed/legacy JSON by design; guard anyway so a
+    // broken preference file can never block proxy startup.
+    try {
+      const saved: string = prefs.getString(STICKY_STATE_KEY, '');
+      if (saved.length > 0) {
+        this.stickyHealth.importStateJson(saved);
+      }
+    } catch (err) {
+      this.logWarn('sticky state restore failed: ' + this.errText(err));
+    }
   }
 
   /** Attach the Phase 1D chain provider (transit/landing YAML builder). */
@@ -529,6 +579,8 @@ export class ProxyManagerImpl implements IProxyManager {
       return;
     }
     this.busy = true;
+    // Stop the sticky heartbeat before tearing the kernel down.
+    this.stopStickyHeartbeat();
     // Invalidate any in-flight start/auto-select pass before tearing down.
     this.lifecycleGeneration++;
     this.publish(ProxyRuntimeState.STOPPING);
@@ -571,6 +623,8 @@ export class ProxyManagerImpl implements IProxyManager {
       return true;
     }
     this.busy = true;
+    // The old kernel is about to die: stop probing before the restart.
+    this.stopStickyHeartbeat();
     // Invalidate any in-flight background auto-select from the old kernel.
     this.lifecycleGeneration++;
     this.publish(ProxyRuntimeState.STARTING);
@@ -633,6 +687,11 @@ export class ProxyManagerImpl implements IProxyManager {
             this.snapshot.attribution.checkedAt = Date.now();
           }
         }
+        // Manual selection is a deliberate route change: the sticky controller
+        // must observe it (resets fail rounds, starts the switch cooldown).
+        this.stickyTargetGroup = group.length > 0 ? group : this.snapshot.activeGroup;
+        this.stickyHealth.observeActive(node, this.tierForName(node));
+        this.persistStickyState(true);
         this.publish(ProxyRuntimeState.RUNNING, true);
       }
       return true;
@@ -651,7 +710,11 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   async pingNode(name: string): Promise<number> {
-    return this.probeDelay(name);
+    // Public contract: `> 0` delay, `-1` on any failure. The sticky probe
+    // distinguishes controller-offline (-2) internally, but pingNode keeps
+    // the legacy `<= 0` failure signal for callers/UI.
+    const delay: number = await this.probeDelay(name);
+    return delay > 0 ? delay : -1;
   }
 
   async setMode(mode: ProxyMode): Promise<void> {
@@ -731,7 +794,11 @@ export class ProxyManagerImpl implements IProxyManager {
       '/delay?timeout=' + timeout.toString() + '&url=' + encodeURIComponent(probeUrl),
       http.RequestMethod.GET);
     if (!result.ok) {
-      return -1;
+      // Transport failure to the LOCAL controller = device/controller offline
+      // (-2, never counted as a node failure). An HTTP error from a reachable
+      // controller = the chain probe failed (-1).
+      const error: string = result.error !== undefined ? result.error : '';
+      return error.indexOf('cannot reach') >= 0 ? STICKY_PROBE_OFFLINE : -1;
     }
     try {
       const parsed: DelayResponse = JSON.parse(result.body) as DelayResponse;
@@ -933,6 +1000,18 @@ export class ProxyManagerImpl implements IProxyManager {
       await this.removeWebProxy();
       return { ok: false, error: 'start canceled' };
     }
+    // Register the live topology + observed active route with the sticky
+    // controller and start the mobile heartbeat (dual-URL, 3-round anti-flap).
+    try {
+      await this.prepareStickyRuntime();
+    } catch (err) {
+      this.logWarn('sticky runtime prep failed: ' + this.errText(err));
+    }
+    if (generation !== this.lifecycleGeneration) {
+      this.stopStickyHeartbeat();
+      await this.removeWebProxy();
+      return { ok: false, error: 'start canceled' };
+    }
     this.snapshot.state = ProxyRuntimeState.RUNNING;
     this.snapshot.lastError = '';
     return { ok: true };
@@ -1101,18 +1180,32 @@ export class ProxyManagerImpl implements IProxyManager {
       if (plan.candidates.length === 0 || plan.targetGroup.length === 0) {
         return false;
       }
-      const outcomes: Array<NodeProbeOutcome> = await probeConcurrently(plan.candidates,
-        (name: string): Promise<number> =>
-          this.probeDelay(name, PRIMARY_PROBE_URL, AUTO_PROBE_TIMEOUT_MS),
-        AUTO_PROBE_CONCURRENCY);
+      // Register the two-tier topology (NEAR = JP/HK/TW/SG/KR) and remember
+      // the group the sticky switch callback selects inside.
+      this.applyStickyTopology(plan.candidates);
+      this.stickyTargetGroup = plan.targetGroup;
+      // Cold-start / manual auto-select: the OpenWrt v3.1 controller owns the
+      // screen (dual-URL probes, near-first/far-fallback, host/provider
+      // diversity, composite scoring). It falls back cleanly when empty.
+      const probeFn: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> =>
+        this.probeDelay(name, url, timeoutMs);
+      const pick: InitialPickResult =
+        await this.stickyHealth.selectInitialBest(probeFn, AUTO_PROBE_CONCURRENCY);
       if (generation !== this.lifecycleGeneration) {
         return false;
       }
-      const best: NodeProbeOutcome | null = pickFastestProbe(outcomes);
-      if (best === null) {
+      if (pick.selected === null || pick.selected.length === 0) {
         return false;
       }
-      const put: ControlResult = await this.putSelection(plan.targetGroup, best.name);
+      const bestName: string = pick.selected;
+      let bestDelay: number = 0;
+      for (let i = 0; i < pick.rows.length; i++) {
+        if (pick.rows[i].name === bestName) {
+          bestDelay = pick.rows[i].delayMs;
+          break;
+        }
+      }
+      const put: ControlResult = await this.putSelection(plan.targetGroup, bestName);
       if (!put.ok) {
         return false;
       }
@@ -1125,30 +1218,31 @@ export class ProxyManagerImpl implements IProxyManager {
       if (generation !== this.lifecycleGeneration) {
         return false;
       }
-      this.snapshot.activeNode = best.name;
-      this.snapshot.activeDelayMs = best.delay;
+      this.snapshot.activeNode = bestName;
+      this.snapshot.activeDelayMs = bestDelay > 0 ? bestDelay : 0;
       if (this.mode === ProxyMode.CHAINED) {
-        const front: string = resolveTransitNameForChain(best.name);
-        const frontName: string = front.length > 0 ? front : best.name;
-        this.snapshot.attribution.activeChainName = best.name;
+        const front: string = resolveTransitNameForChain(bestName);
+        const frontName: string = front.length > 0 ? front : bestName;
+        this.snapshot.attribution.activeChainName = bestName;
         this.snapshot.attribution.activeFrontName = frontName;
         const frontDelay: number = await this.probeDelay(frontName, PRIMARY_PROBE_URL,
           AUTO_PROBE_TIMEOUT_MS);
         if (generation !== this.lifecycleGeneration) {
           return false;
         }
-        this.snapshot.attribution.chainDelayMs = best.delay;
-        this.snapshot.attribution.frontDelayMs = frontDelay;
-        this.snapshot.attribution.overheadMs = frontDelay > 0
-          ? Math.max(0, best.delay - frontDelay) : 0;
+        this.snapshot.attribution.chainDelayMs = bestDelay > 0 ? bestDelay : 0;
+        this.snapshot.attribution.frontDelayMs = frontDelay > 0 ? frontDelay : 0;
+        this.snapshot.attribution.overheadMs = frontDelay > 0 && bestDelay > 0
+          ? Math.max(0, bestDelay - frontDelay) : 0;
         this.snapshot.attribution.status = frontDelay > 0
           ? HopAttributionStatus.OK : HopAttributionStatus.TRANSIENT;
         this.snapshot.attribution.checkedAt = Date.now();
       }
       this.logInfo('auto-select ' + (initial ? 'startup' : 'manual') + ' picked ' +
-        best.name + ' (' + best.delay.toString() + 'ms, ' +
-        outcomes.length.toString() + '/' + plan.candidates.length.toString() + ' probed)');
+        bestName + ' (' + bestDelay.toString() + 'ms, ' +
+        pick.rows.length.toString() + '/' + plan.candidates.length.toString() + ' probed)');
       this.publish(ProxyRuntimeState.RUNNING, true);
+      this.persistStickyState(true);
       return true;
     } catch (err) {
       this.logWarn('auto-select failed: ' + this.errText(err));
@@ -1159,12 +1253,250 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private cleanupAfterFailure(): void {
+    this.stopStickyHeartbeat();
     try {
       this.removeWebProxy().catch(() => {});
     } catch (err) {
       // Best effort.
     }
     MihomoCore.stop();
+  }
+
+  // --------------------------------------------------------------------------
+  // sticky health integration (OpenWrt v3.1 mobile port)
+  // --------------------------------------------------------------------------
+
+  /**
+   * Register the live topology + observed active route and start the sticky
+   * heartbeat. Called once at the end of a successful startCore().
+   */
+  private async prepareStickyRuntime(): Promise<void> {
+    const plan: AutoSelectPlan = await this.buildAutoSelectPlan();
+    this.applyStickyTopology(plan.candidates);
+    if (plan.targetGroup.length > 0) {
+      this.stickyTargetGroup = plan.targetGroup;
+    }
+    const active: string = this.snapshot.activeNode;
+    if (active.length > 0) {
+      this.stickyHealth.observeActive(active, this.tierForName(active));
+    } else {
+      // No live leaf resolved: never keep a stale active from a previous run.
+      this.stickyHealth.observeActive('', PoolTier.FAR);
+    }
+    this.startStickyHeartbeat();
+  }
+
+  /** Build the two-tier NodeTopologyMeta lists from live candidates. */
+  private applyStickyTopology(candidates: Array<string>): void {
+    const nodes: Array<ProxyNode> = this.getLoadedNodes();
+    const byName: Map<string, ProxyNode> = new Map<string, ProxyNode>();
+    for (let i = 0; i < nodes.length; i++) {
+      byName.set(nodes[i].name, nodes[i]);
+    }
+    const near: Array<NodeTopologyMeta> = [];
+    const far: Array<NodeTopologyMeta> = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const meta: NodeTopologyMeta = this.buildTopologyMeta(candidates[i], byName);
+      if (meta.tier === PoolTier.NEAR) {
+        near.push(meta);
+      } else {
+        far.push(meta);
+      }
+    }
+    this.stickyHealth.setTopology(near, far);
+  }
+
+  /**
+   * Topology metadata for one candidate. Chain names (`Webshare | airport |
+   * label`) resolve their 1-hop front name/server for host-diversity scoring.
+   */
+  private buildTopologyMeta(name: string, byName: Map<string, ProxyNode>): NodeTopologyMeta {
+    const parsed: StructuredNodeName = parseStructuredName(name);
+    const label: string = parsed.role === 'plain' ? name : parsed.label;
+    const transit: string = resolveTransitNameForChain(name);
+    const frontName: string = transit.length > 0 ? transit : name;
+    const frontNode: ProxyNode | undefined = byName.get(frontName);
+    const selfNode: ProxyNode | undefined = byName.get(name);
+    let frontHost: string = '';
+    if (frontNode !== undefined) {
+      frontHost = frontNode.server;
+    } else if (selfNode !== undefined) {
+      frontHost = selfNode.server;
+    }
+    let provider: string = parsed.airport;
+    if (selfNode !== undefined && selfNode.airport.length > 0) {
+      provider = selfNode.airport;
+    } else if (frontNode !== undefined && frontNode.airport.length > 0) {
+      provider = frontNode.airport;
+    }
+    const tier: PoolTier = isNearRegionLabel(label) ? PoolTier.NEAR : PoolTier.FAR;
+    const meta: NodeTopologyMeta = {
+      name: name,
+      frontName: frontName,
+      frontHost: frontHost,
+      provider: provider,
+      tier: tier
+    };
+    return meta;
+  }
+
+  /** Tier of a node name (structured labels drive the near-region test). */
+  private tierForName(name: string): PoolTier {
+    const parsed: StructuredNodeName = parseStructuredName(name);
+    const label: string = parsed.role === 'plain' ? name : parsed.label;
+    return isNearRegionLabel(label) ? PoolTier.NEAR : PoolTier.FAR;
+  }
+
+  /** Start the 45 s heartbeat (idempotent). */
+  private startStickyHeartbeat(): void {
+    if (this.stickyTimerId !== -1) {
+      return;
+    }
+    this.stickyTickCount = 0;
+    this.stickyTimerId = setInterval((): void => {
+      this.stickyTick().catch((err: Object): void => {
+        this.logWarn('sticky heartbeat failed: ' + this.errText(err));
+      });
+    }, STICKY_HEARTBEAT_INTERVAL_MS);
+  }
+
+  /** Stop the heartbeat (safe to call repeatedly). */
+  private stopStickyHeartbeat(): void {
+    if (this.stickyTimerId !== -1) {
+      clearInterval(this.stickyTimerId);
+      this.stickyTimerId = -1;
+    }
+  }
+
+  /**
+   * One heartbeat: dual-URL active probe + 3-consecutive-round anti-flap
+   * failover. Every 4th healthy tick also runs the conservative
+   * promotion/proactive evaluation (cooldowns gate the actual switch).
+   */
+  private async stickyTick(): Promise<void> {
+    if (this.state !== ProxyRuntimeState.RUNNING || this.busy || this.autoSelecting) {
+      return;
+    }
+    const generation: number = this.lifecycleGeneration;
+    const probeFn: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> =>
+      this.probeDelay(name, url, timeoutMs);
+    const switchFn: StickySwitchFn = (name: string, tier: PoolTier, reason: string): Promise<boolean> =>
+      this.stickySwitch(name, tier, reason);
+    const decision: StickyTickDecision = await this.stickyHealth.tickActiveHealth(probeFn, switchFn);
+    if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING) {
+      return;
+    }
+    this.applyStickyDecision(decision);
+    let proactiveSwitched: boolean = false;
+    const healthy: boolean = decision.action === STICKY_ACTION_KEEP ||
+      decision.action === STICKY_ACTION_RECOVERED;
+    if (healthy && !decision.switched) {
+      this.stickyTickCount++;
+      if (this.stickyTickCount % STICKY_PROACTIVE_EVERY_TICKS === 0) {
+        const proactive: StickyTickDecision =
+          await this.stickyHealth.evaluateProactiveOrPromote(probeFn, switchFn);
+        if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING) {
+          return;
+        }
+        this.applyStickyDecision(proactive);
+        proactiveSwitched = proactive.switched;
+      }
+    }
+    this.persistStickyState(decision.switched || proactiveSwitched);
+  }
+
+  /**
+   * Sticky switch callback: PUT the selection, route the exit group through
+   * the fallback pool when needed, drop stale connections, refresh snapshot.
+   */
+  private async stickySwitch(nodeName: string, tier: PoolTier, reason: string): Promise<boolean> {
+    if (this.state !== ProxyRuntimeState.RUNNING) {
+      return false;
+    }
+    const group: string = this.stickyTargetGroup.length > 0
+      ? this.stickyTargetGroup : this.snapshot.activeGroup;
+    if (group.length === 0) {
+      return false;
+    }
+    const put: ControlResult = await this.putSelection(group, nodeName);
+    if (!put.ok) {
+      this.logWarn('sticky switch rejected: ' + nodeName + ' in ' + group +
+        ' tier=' + tier.toString());
+      return false;
+    }
+    if (group === GROUP_FALLBACK && this.snapshot.activeGroup.length > 0 &&
+      this.snapshot.activeGroup !== GROUP_FALLBACK) {
+      await this.putSelection(this.snapshot.activeGroup, GROUP_FALLBACK);
+    }
+    await this.control('/connections', http.RequestMethod.DELETE);
+    const delay: number = await this.probeDelay(nodeName);
+    this.updateActiveSnapshot(nodeName, delay);
+    this.publish(ProxyRuntimeState.RUNNING, true);
+    this.logInfo('sticky switch -> ' + nodeName + ' (' + reason + ')');
+    return true;
+  }
+
+  /** Project a sticky decision onto the live ProxySnapshot. */
+  private applyStickyDecision(decision: StickyTickDecision): void {
+    if (decision.switched && decision.switchedTo.length > 0) {
+      this.updateActiveSnapshot(decision.switchedTo, decision.delayMs);
+      this.publish(ProxyRuntimeState.RUNNING, true);
+      this.logInfo('sticky ' + decision.action + ': ' + decision.detail);
+      return;
+    }
+    const activeAction: boolean = decision.action === STICKY_ACTION_KEEP ||
+      decision.action === STICKY_ACTION_RECOVERED ||
+      decision.action === STICKY_ACTION_ACTIVE_FAILING;
+    if (activeAction && decision.delayMs > 0) {
+      this.snapshot.activeDelayMs = decision.delayMs;
+      if (this.mode === ProxyMode.CHAINED) {
+        this.snapshot.attribution.chainDelayMs = decision.delayMs;
+        this.snapshot.attribution.status = HopAttributionStatus.OK;
+        this.snapshot.attribution.checkedAt = Date.now();
+      }
+      this.publish(ProxyRuntimeState.RUNNING, true);
+    }
+    if (decision.action === STICKY_ACTION_ACTIVE_FAILING ||
+      decision.action === STICKY_ACTION_OFFLINE) {
+      this.logWarn('sticky ' + decision.action + ': ' + decision.detail);
+    }
+  }
+
+  /** Refresh activeNode/activeDelayMs/attribution after a probe or switch. */
+  private updateActiveSnapshot(nodeName: string, delayMs: number): void {
+    this.snapshot.activeNode = nodeName;
+    this.snapshot.activeDelayMs = delayMs > 0 ? delayMs : 0;
+    if (this.mode === ProxyMode.CHAINED) {
+      const front: string = resolveTransitNameForChain(nodeName);
+      const frontName: string = front.length > 0 ? front : nodeName;
+      this.snapshot.attribution.activeChainName = nodeName;
+      this.snapshot.attribution.activeFrontName = frontName;
+      if (delayMs > 0) {
+        this.snapshot.attribution.chainDelayMs = delayMs;
+        this.snapshot.attribution.status = HopAttributionStatus.OK;
+        this.snapshot.attribution.checkedAt = Date.now();
+      }
+    }
+  }
+
+  /** Persist sticky reputation (best effort, throttled unless forced). */
+  private persistStickyState(force: boolean): void {
+    const prefs: IPreferencesStore | null = this.stickyPersistencePrefs;
+    if (prefs === null) {
+      return;
+    }
+    const now: number = Date.now();
+    if (!force && now - this.stickyLastPersistAt < STICKY_PERSIST_MIN_GAP_MS) {
+      return;
+    }
+    this.stickyLastPersistAt = now;
+    try {
+      const json: string = this.stickyHealth.exportStateJson();
+      prefs.putString(STICKY_STATE_KEY, json).catch((): void => {
+      });
+    } catch (err) {
+      this.logWarn('sticky state persist failed: ' + this.errText(err));
+    }
   }
 
   // --------------------------------------------------------------------------

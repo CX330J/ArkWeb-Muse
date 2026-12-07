@@ -1625,6 +1625,28 @@ export class AppCoordinator {
   }
 
   /**
+   * Synchronous capability probe for `museNotifyBridge.isEnabled()` /
+   * `Notification.permission` (cached native permission snapshot).
+   */
+  isNotificationEnabled(): boolean {
+    return this.notificationService.isPermissionEnabled();
+  }
+
+  /** Synchronous foreground probe for `museNotifyBridge.isForeground()`. */
+  isAppForegroundForBridge(): boolean {
+    return this.isAppForeground();
+  }
+
+  /** `window.Notification.close()` → withdraw the matching native entry. */
+  handleWebNotificationCancel(tag: string): void {
+    if (this.context === null) {
+      return;
+    }
+    this.notificationService.cancelByTag(this.activeProfile.id, tag).catch((): void => {
+    });
+  }
+
+  /**
    * A foreground user already sees the live page, so same-account events are
    * not worth a system notification. Events from another profile (stale page
    * or push bridge) still notify.
