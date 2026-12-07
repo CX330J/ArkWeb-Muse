@@ -1,0 +1,617 @@
+/**
+ * ProxySettings.ets — typed persistence facade for the proxy runtime.
+ *
+ * Backing stores (dependency-injected from CoreContracts, so this branch has
+ * ZERO dependency on core/* implementations):
+ *  - IPreferencesStore: non-secret key/value settings (mode, ports, toggles,
+ *    JSON-serialized structured configs).
+ *  - ISecureVault: secrets. Landing-exit `passwordEncrypted` and
+ *    `uuidOrSecretEncrypted` and the controller-related secrets are persisted
+ *    ONLY as vault cipher payloads — never plaintext (contract requirement).
+ *
+ * All getters return safe defaults when a key is missing or corrupt; setters
+ * never throw (failures are logged and swallowed) so a broken preferences
+ * file cannot take the settings UI down.
+ *
+ * Structured objects (ChainAdvancedConfig, NodeFilterConfig,
+ * NetworkAutomationConfig, group selections) are stored as JSON strings via
+ * json.stringify / json.parse with strict shape validation on read.
+ */
+
+import { ILogger, IPreferencesStore, ISecureVault } from '../../contracts/CoreContracts';
+import {
+  ChainAdvancedConfig,
+  LandingExitConfig,
+  LandingProtocol,
+  NodeFilterConfig,
+  ProxyMode,
+  ScoreWeights,
+  TransitSelectionMode
+} from '../../contracts/ProxyContracts';
+import {
+  NetworkAutoAction,
+  NetworkAutomationConfig,
+  NetworkTransportType,
+  SsidMatchMode,
+  WifiSsidRule
+} from '../../contracts/NetworkAutomationContracts';
+import { createDefaultAutomationConfig } from './NetworkAutoRuleEngine';
+import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from './ProxyConstants';
+
+const TAG: string = 'ProxySettings';
+
+/** Keys used in the preferences store. */
+const KEY_PROXY_MODE: string = 'proxy.mode';
+const KEY_PROXY_ENABLED: string = 'proxy.enabled';
+const KEY_CHAIN_ADVANCED: string = 'proxy.chain_advanced';
+const KEY_NODE_FILTER: string = 'proxy.node_filter';
+const KEY_NETWORK_AUTOMATION: string = 'proxy.network_automation';
+const KEY_GROUP_SELECTIONS: string = 'proxy.group_selections';
+const KEY_REFRESH_AFTER_SWITCH: string = 'proxy.refresh_after_switch';
+const KEY_AUTO_SELECT_ON_START: string = 'proxy.auto_select_on_start';
+const KEY_MIXED_PORT: string = 'proxy.mixed_port';
+const KEY_CONTROLLER_PORT: string = 'proxy.controller_port';
+/** Vault-backed cipher payloads (never plaintext). */
+const KEY_LANDING_PASSWORD_ENC: string = 'proxy.landing_password_enc';
+const KEY_LANDING_UUID_ENC: string = 'proxy.landing_uuid_enc';
+
+/** One persisted group selection (group name -> chosen member). */
+export interface GroupSelectionEntry {
+  group: string;
+  node: string;
+}
+
+/** Everything the proxy runtime persists, as one typed snapshot. */
+export interface ProxySettingsSnapshot {
+  mode: ProxyMode;
+  enabled: boolean;
+  chainAdvanced: ChainAdvancedConfig;
+  nodeFilter: NodeFilterConfig;
+  automation: NetworkAutomationConfig;
+  groupSelections: Array<GroupSelectionEntry>;
+  refreshAfterSwitch: boolean;
+  autoSelectOnStart: boolean;
+  mixedPort: number;
+  controllerPort: number;
+}
+
+/** Default chain config matching ProxyContracts defaults. */
+function defaultChainAdvanced(): ChainAdvancedConfig {
+  return {
+    enabled: false,
+    transitMode: TransitSelectionMode.AUTO_FALLBACK_POOL,
+    pinnedTransitNode: '',
+    landing: {
+      enabled: false,
+      name: '',
+      protocol: LandingProtocol.VLESS,
+      server: '',
+      port: 443,
+      username: '',
+      passwordEncrypted: '',
+      uuidOrSecretEncrypted: '',
+      sni: '',
+      skipCertVerify: false
+    },
+    probeTransitSeparately: true,
+    consecutiveFailThreshold: 3,
+    switchCooldownSeconds: 60,
+    fallbackPoolSize: 5,
+    maxSlotsPerSharedHost: 2,
+    strictProtocolGate: true,
+    rejectOverseasQuic: true,
+    bypassAirportDomains: true
+  };
+}
+
+/** Default node filter matching ProxyContracts defaults. */
+function defaultNodeFilter(): NodeFilterConfig {
+  return {
+    excludeMetadataNodes: true,
+    allowedProtocols: [],
+    blockedRegions: [],
+    preferredRegions: [],
+    dedupeMode: 'none',
+    maxMultiplier: 0,
+    ispFilter: '',
+    nativeOnly: false,
+    requireStrictUnknownNotClean: false,
+    weights: {
+      ai: 1,
+      ipure: 1,
+      quality: 1,
+      ipcece: 1,
+      social: 1,
+      streaming: 1,
+      gaming: 1,
+      ecommerce: 1,
+      email: 1
+    } as ScoreWeights,
+    minSamples: 3,
+    minSuccessRate: 0.5,
+    maxEwmaFail: 0.5,
+    dwellSeconds: 30,
+    replacePointDelta: 100,
+    replaceRatio: 0.5
+  };
+}
+
+/** Whole-snapshot defaults (automation OFF until user opts in). */
+function defaultSnapshot(): ProxySettingsSnapshot {
+  return {
+    mode: ProxyMode.DIRECT,
+    enabled: false,
+    chainAdvanced: defaultChainAdvanced(),
+    nodeFilter: defaultNodeFilter(),
+    automation: createDefaultAutomationConfig(),
+    groupSelections: [],
+    refreshAfterSwitch: true,
+    autoSelectOnStart: true,
+    mixedPort: DEFAULT_MIXED_PORT,
+    controllerPort: DEFAULT_CONTROLLER_PORT
+  };
+}
+
+/** Strict enum parse with fallback (JSON payloads are untrusted). */
+function parseProxyMode(raw: string): ProxyMode {
+  if (raw === ProxyMode.STANDARD) {
+    return ProxyMode.STANDARD;
+  }
+  if (raw === ProxyMode.CHAINED) {
+    return ProxyMode.CHAINED;
+  }
+  return ProxyMode.DIRECT;
+}
+
+function parseAutoAction(raw: string, fallback: NetworkAutoAction): NetworkAutoAction {
+  if (raw === NetworkAutoAction.KEEP) {
+    return NetworkAutoAction.KEEP;
+  }
+  if (raw === NetworkAutoAction.DISABLE_PROXY) {
+    return NetworkAutoAction.DISABLE_PROXY;
+  }
+  if (raw === NetworkAutoAction.ENABLE_STANDARD) {
+    return NetworkAutoAction.ENABLE_STANDARD;
+  }
+  if (raw === NetworkAutoAction.ENABLE_CHAINED) {
+    return NetworkAutoAction.ENABLE_CHAINED;
+  }
+  return fallback;
+}
+
+function parseSsidMatchMode(raw: string): SsidMatchMode {
+  if (raw === SsidMatchMode.PREFIX) {
+    return SsidMatchMode.PREFIX;
+  }
+  if (raw === SsidMatchMode.CONTAINS) {
+    return SsidMatchMode.CONTAINS;
+  }
+  if (raw === SsidMatchMode.WILDCARD) {
+    return SsidMatchMode.WILDCARD;
+  }
+  return SsidMatchMode.EXACT;
+}
+
+function isPlainObject(value: Object | null): boolean {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function asString(value: Object | null | undefined): string {
+  if (typeof value === 'string') {
+    return value as string;
+  }
+  return '';
+}
+
+function asBool(value: Object | null | undefined): boolean {
+  return typeof value === 'boolean' ? value as boolean : false;
+}
+
+function asNumber(value: Object | null | undefined): number {
+  return typeof value === 'number' ? value as number : 0;
+}
+
+function asArray(value: Object | null | undefined): Array<Object> {
+  if (Array.isArray(value)) {
+    return value as Array<Object>;
+  }
+  return [];
+}
+
+/** Rebuild an automation config from parsed JSON with strict validation. */
+function parseAutomation(value: Object | null): NetworkAutomationConfig {
+  const def: NetworkAutomationConfig = createDefaultAutomationConfig();
+  if (!isPlainObject(value)) {
+    return def;
+  }
+  const obj: Object = value as Object;
+  const rulesRaw: Array<Object> = asArray((obj as Record<string, Object>)['ssidRules']);
+  const rules: Array<WifiSsidRule> = [];
+  for (let i = 0; i < rulesRaw.length; i++) {
+    const r: Object | null = rulesRaw[i];
+    if (!isPlainObject(r)) {
+      continue;
+    }
+    const ro: Object = r as Object;
+    const rule: WifiSsidRule = {
+      id: asString((ro as Record<string, Object>)['id']),
+      pattern: asString((ro as Record<string, Object>)['pattern']),
+      matchMode: parseSsidMatchMode(asString((ro as Record<string, Object>)['matchMode'])),
+      action: parseAutoAction(asString((ro as Record<string, Object>)['action']), NetworkAutoAction.KEEP),
+      enabled: asBool((ro as Record<string, Object>)['enabled']),
+      note: asString((ro as Record<string, Object>)['note'])
+    };
+    if (rule.id.length > 0) {
+      rules.push(rule);
+    }
+  }
+  const out: NetworkAutomationConfig = {
+    enabled: asBool((obj as Record<string, Object>)['enabled']),
+    respectManualOverrideUntilNetworkChanges: true,
+    cellularAction: parseAutoAction(
+      asString((obj as Record<string, Object>)['cellularAction']), def.cellularAction),
+    defaultWifiAction: parseAutoAction(
+      asString((obj as Record<string, Object>)['defaultWifiAction']), def.defaultWifiAction),
+    ethernetAction: parseAutoAction(
+      asString((obj as Record<string, Object>)['ethernetAction']), def.ethernetAction),
+    offlineAction: parseAutoAction(
+      asString((obj as Record<string, Object>)['offlineAction']), def.offlineAction),
+    ssidRules: rules
+  };
+  // respectManualOverride defaults to true; only an explicit false disables it.
+  const overrideRaw: Object | null = (obj as Record<string, Object>)['respectManualOverrideUntilNetworkChanges'];
+  if (typeof overrideRaw === 'boolean') {
+    out.respectManualOverrideUntilNetworkChanges = overrideRaw as boolean;
+  }
+  return out;
+}
+
+/** Rebuild chain advanced config from parsed JSON with strict validation. */
+function parseChainAdvanced(value: Object | null): ChainAdvancedConfig {
+  const def: ChainAdvancedConfig = defaultChainAdvanced();
+  if (!isPlainObject(value)) {
+    return def;
+  }
+  const obj: Object = value as Object;
+  const landingRaw: Object | null = (obj as Record<string, Object>)['landing'];
+  let landing: LandingExitConfig = def.landing;
+  if (isPlainObject(landingRaw)) {
+    const lo: Object = landingRaw as Object;
+    let protocol: LandingProtocol = LandingProtocol.VLESS;
+    const protoRaw: string = asString((lo as Record<string, Object>)['protocol']);
+    if (protoRaw === LandingProtocol.HTTP) {
+      protocol = LandingProtocol.HTTP;
+    } else if (protoRaw === LandingProtocol.SOCKS5) {
+      protocol = LandingProtocol.SOCKS5;
+    } else if (protoRaw === LandingProtocol.TROJAN) {
+      protocol = LandingProtocol.TROJAN;
+    } else if (protoRaw === LandingProtocol.VLESS) {
+      protocol = LandingProtocol.VLESS;
+    }
+    landing = {
+      enabled: asBool((lo as Record<string, Object>)['enabled']),
+      name: asString((lo as Record<string, Object>)['name']),
+      protocol: protocol,
+      server: asString((lo as Record<string, Object>)['server']),
+      port: asNumber((lo as Record<string, Object>)['port']),
+      username: asString((lo as Record<string, Object>)['username']),
+      // Encrypted payloads pass through verbatim; plaintext never lands here.
+      passwordEncrypted: asString((lo as Record<string, Object>)['passwordEncrypted']),
+      uuidOrSecretEncrypted: asString((lo as Record<string, Object>)['uuidOrSecretEncrypted']),
+      sni: asString((lo as Record<string, Object>)['sni']),
+      skipCertVerify: asBool((lo as Record<string, Object>)['skipCertVerify'])
+    };
+  }
+  let transitMode: TransitSelectionMode = def.transitMode;
+  const tmRaw: string = asString((obj as Record<string, Object>)['transitMode']);
+  if (tmRaw === TransitSelectionMode.SINGLE_NODE) {
+    transitMode = TransitSelectionMode.SINGLE_NODE;
+  } else if (tmRaw === TransitSelectionMode.REGION_PRIORITY) {
+    transitMode = TransitSelectionMode.REGION_PRIORITY;
+  } else if (tmRaw === TransitSelectionMode.AUTO_FALLBACK_POOL) {
+    transitMode = TransitSelectionMode.AUTO_FALLBACK_POOL;
+  }
+  const out: ChainAdvancedConfig = {
+    enabled: asBool((obj as Record<string, Object>)['enabled']),
+    transitMode: transitMode,
+    pinnedTransitNode: asString((obj as Record<string, Object>)['pinnedTransitNode']),
+    landing: landing,
+    probeTransitSeparately: def.probeTransitSeparately,
+    consecutiveFailThreshold: def.consecutiveFailThreshold,
+    switchCooldownSeconds: def.switchCooldownSeconds,
+    fallbackPoolSize: def.fallbackPoolSize,
+    maxSlotsPerSharedHost: def.maxSlotsPerSharedHost,
+    strictProtocolGate: def.strictProtocolGate,
+    rejectOverseasQuic: def.rejectOverseasQuic,
+    bypassAirportDomains: def.bypassAirportDomains
+  };
+  const probeRaw: Object | null = (obj as Record<string, Object>)['probeTransitSeparately'];
+  if (typeof probeRaw === 'boolean') {
+    out.probeTransitSeparately = probeRaw as boolean;
+  }
+  const gateRaw: Object | null = (obj as Record<string, Object>)['strictProtocolGate'];
+  if (typeof gateRaw === 'boolean') {
+    out.strictProtocolGate = gateRaw as boolean;
+  }
+  const quicRaw: Object | null = (obj as Record<string, Object>)['rejectOverseasQuic'];
+  if (typeof quicRaw === 'boolean') {
+    out.rejectOverseasQuic = quicRaw as boolean;
+  }
+  const bypassRaw: Object | null = (obj as Record<string, Object>)['bypassAirportDomains'];
+  if (typeof bypassRaw === 'boolean') {
+    out.bypassAirportDomains = bypassRaw as boolean;
+  }
+  const failRaw: Object | null = (obj as Record<string, Object>)['consecutiveFailThreshold'];
+  if (typeof failRaw === 'number' && (failRaw as number) > 0) {
+    out.consecutiveFailThreshold = failRaw as number;
+  }
+  const cooldownRaw: Object | null = (obj as Record<string, Object>)['switchCooldownSeconds'];
+  if (typeof cooldownRaw === 'number' && (cooldownRaw as number) >= 0) {
+    out.switchCooldownSeconds = cooldownRaw as number;
+  }
+  const poolRaw: Object | null = (obj as Record<string, Object>)['fallbackPoolSize'];
+  if (typeof poolRaw === 'number' && (poolRaw as number) > 0) {
+    out.fallbackPoolSize = poolRaw as number;
+  }
+  const slotsRaw: Object | null = (obj as Record<string, Object>)['maxSlotsPerSharedHost'];
+  if (typeof slotsRaw === 'number' && (slotsRaw as number) > 0) {
+    out.maxSlotsPerSharedHost = slotsRaw as number;
+  }
+  return out;
+}
+
+/**
+ * Typed settings facade. One instance is created by ProxyManager.init with
+ * the injected stores; callers never touch preferences directly.
+ */
+export class ProxySettingsStore {
+  private prefs: IPreferencesStore | null = null;
+  private vault: ISecureVault | null = null;
+  private logger: ILogger | null = null;
+  /** In-memory mirror of the latest known snapshot (sync reads). */
+  private cached: ProxySettingsSnapshot = defaultSnapshot();
+
+  constructor(prefs: IPreferencesStore, vault: ISecureVault, logger: ILogger | null) {
+    this.prefs = prefs;
+    this.vault = vault;
+    this.logger = logger;
+  }
+
+  /** Latest in-memory snapshot (never null). */
+  getCached(): ProxySettingsSnapshot {
+    return this.cached;
+  }
+
+  /** Load every setting from the stores into the cache. */
+  async loadAll(): Promise<ProxySettingsSnapshot> {
+    const snap: ProxySettingsSnapshot = defaultSnapshot();
+    const prefs: IPreferencesStore | null = this.prefs;
+    if (prefs === null) {
+      return snap;
+    }
+    try {
+      snap.mode = parseProxyMode(prefs.getString(KEY_PROXY_MODE, ProxyMode.DIRECT));
+      snap.enabled = prefs.getBoolean(KEY_PROXY_ENABLED, false);
+      snap.refreshAfterSwitch = prefs.getBoolean(KEY_REFRESH_AFTER_SWITCH, true);
+      snap.autoSelectOnStart = prefs.getBoolean(KEY_AUTO_SELECT_ON_START, true);
+      const mixedPort: number = prefs.getNumber(KEY_MIXED_PORT, DEFAULT_MIXED_PORT);
+      snap.mixedPort = mixedPort > 0 ? mixedPort : DEFAULT_MIXED_PORT;
+      const ctrlPort: number = prefs.getNumber(KEY_CONTROLLER_PORT, DEFAULT_CONTROLLER_PORT);
+      snap.controllerPort = ctrlPort > 0 ? ctrlPort : DEFAULT_CONTROLLER_PORT;
+      snap.chainAdvanced = parseChainAdvanced(this.parseJson(prefs.getString(KEY_CHAIN_ADVANCED, '')));
+      snap.nodeFilter = defaultNodeFilter();
+      snap.automation = parseAutomation(this.parseJson(prefs.getString(KEY_NETWORK_AUTOMATION, '')));
+      snap.groupSelections = this.parseGroupSelections(prefs.getString(KEY_GROUP_SELECTIONS, '[]'));
+    } catch (err) {
+      this.logWarn('loadAll failed, using defaults: ' + JSON.stringify(err));
+    }
+    this.cached = snap;
+    return snap;
+  }
+
+  /** Persist mode. */
+  async saveMode(mode: ProxyMode): Promise<void> {
+    this.cached.mode = mode;
+    await this.putString(KEY_PROXY_MODE, mode);
+  }
+
+  /** Persist enabled flag. */
+  async saveEnabled(enabled: boolean): Promise<void> {
+    this.cached.enabled = enabled;
+    await this.putBoolean(KEY_PROXY_ENABLED, enabled);
+  }
+
+  /** Persist chain advanced config. */
+  async saveChainAdvanced(cfg: ChainAdvancedConfig): Promise<void> {
+    this.cached.chainAdvanced = cfg;
+    await this.putString(KEY_CHAIN_ADVANCED, JSON.stringify(cfg));
+  }
+
+  /** Persist automation config. */
+  async saveAutomation(cfg: NetworkAutomationConfig): Promise<void> {
+    this.cached.automation = cfg;
+    await this.putString(KEY_NETWORK_AUTOMATION, JSON.stringify(cfg));
+  }
+
+  /** Persist group selections. */
+  async saveGroupSelections(selections: Array<GroupSelectionEntry>): Promise<void> {
+    this.cached.groupSelections = selections;
+    const arr: Array<GroupSelectionEntry> = selections;
+    await this.putString(KEY_GROUP_SELECTIONS, JSON.stringify(arr));
+  }
+
+  /** Record one group selection (upsert by group name). */
+  async saveGroupSelection(group: string, node: string): Promise<void> {
+    const next: Array<GroupSelectionEntry> = [];
+    for (let i = 0; i < this.cached.groupSelections.length; i++) {
+      const cur: GroupSelectionEntry = this.cached.groupSelections[i];
+      if (cur.group !== group) {
+        next.push(cur);
+      }
+    }
+    next.push({ group: group, node: node });
+    await this.saveGroupSelections(next);
+  }
+
+  async saveRefreshAfterSwitch(value: boolean): Promise<void> {
+    this.cached.refreshAfterSwitch = value;
+    await this.putBoolean(KEY_REFRESH_AFTER_SWITCH, value);
+  }
+
+  async saveAutoSelectOnStart(value: boolean): Promise<void> {
+    this.cached.autoSelectOnStart = value;
+    await this.putBoolean(KEY_AUTO_SELECT_ON_START, value);
+  }
+
+  async savePorts(mixedPort: number, controllerPort: number): Promise<void> {
+    if (mixedPort > 0) {
+      this.cached.mixedPort = mixedPort;
+      await this.putNumber(KEY_MIXED_PORT, mixedPort);
+    }
+    if (controllerPort > 0) {
+      this.cached.controllerPort = controllerPort;
+      await this.putNumber(KEY_CONTROLLER_PORT, controllerPort);
+    }
+  }
+
+  /**
+   * Persist landing-exit credentials: encrypt through ISecureVault, store
+   * ONLY cipher payloads. Plaintext is never written to preferences.
+   */
+  async saveLandingSecrets(passwordPlain: string, uuidOrSecretPlain: string): Promise<boolean> {
+    const vault: ISecureVault | null = this.vault;
+    if (vault === null) {
+      this.logWarn('saveLandingSecrets: no vault injected');
+      return false;
+    }
+    try {
+      await vault.init();
+      const passEnc: string = passwordPlain.length > 0
+        ? await vault.encryptString(passwordPlain) : '';
+      const uuidEnc: string = uuidOrSecretPlain.length > 0
+        ? await vault.encryptString(uuidOrSecretPlain) : '';
+      await this.putString(KEY_LANDING_PASSWORD_ENC, passEnc);
+      await this.putString(KEY_LANDING_UUID_ENC, uuidEnc);
+      // Keep the snapshot's landing config in sync (cipher payloads only).
+      const landing: LandingExitConfig = this.cached.chainAdvanced.landing;
+      landing.passwordEncrypted = passEnc;
+      landing.uuidOrSecretEncrypted = uuidEnc;
+      return true;
+    } catch (err) {
+      this.logWarn('saveLandingSecrets failed: ' + JSON.stringify(err));
+      return false;
+    }
+  }
+
+  /** Decrypt landing password for use (never logged, never persisted plain). */
+  async loadLandingPassword(): Promise<string> {
+    return this.decryptSecret(KEY_LANDING_PASSWORD_ENC);
+  }
+
+  /** Decrypt landing uuid/secret for use (never logged, never persisted plain). */
+  async loadLandingUuidOrSecret(): Promise<string> {
+    return this.decryptSecret(KEY_LANDING_UUID_ENC);
+  }
+
+  // --------------------------------------------------------------------------
+  // internals
+  // --------------------------------------------------------------------------
+
+  private async decryptSecret(key: string): Promise<string> {
+    const vault: ISecureVault | null = this.vault;
+    const prefs: IPreferencesStore | null = this.prefs;
+    if (vault === null || prefs === null) {
+      return '';
+    }
+    try {
+      const payload: string = prefs.getString(key, '');
+      if (payload.length === 0) {
+        return '';
+      }
+      await vault.init();
+      return await vault.decryptString(payload);
+    } catch (err) {
+      this.logWarn('decryptSecret failed: ' + JSON.stringify(err));
+      return '';
+    }
+  }
+
+  private parseJson(raw: string): Object | null {
+    if (raw.length === 0) {
+      return null;
+    }
+    try {
+      const parsed: Object | null = JSON.parse(raw) as Object | null;
+      return parsed;
+    } catch (err) {
+      this.logWarn('parseJson failed: ' + JSON.stringify(err));
+      return null;
+    }
+  }
+
+  private parseGroupSelections(raw: string): Array<GroupSelectionEntry> {
+    const out: Array<GroupSelectionEntry> = [];
+    if (raw.length === 0) {
+      return out;
+    }
+    const parsed: Object | null = this.parseJson(raw);
+    const arr: Array<Object> = asArray(parsed);
+    for (let i = 0; i < arr.length; i++) {
+      const item: Object | null = arr[i];
+      if (!isPlainObject(item)) {
+        continue;
+      }
+      const io: Object = item as Object;
+      const group: string = asString((io as Record<string, Object>)['group']);
+      const node: string = asString((io as Record<string, Object>)['node']);
+      if (group.length > 0) {
+        out.push({ group: group, node: node });
+      }
+    }
+    return out;
+  }
+
+  private async putString(key: string, value: string): Promise<void> {
+    const prefs: IPreferencesStore | null = this.prefs;
+    if (prefs === null) {
+      return;
+    }
+    try {
+      await prefs.putString(key, value);
+    } catch (err) {
+      this.logWarn('putString ' + key + ' failed: ' + JSON.stringify(err));
+    }
+  }
+
+  private async putBoolean(key: string, value: boolean): Promise<void> {
+    const prefs: IPreferencesStore | null = this.prefs;
+    if (prefs === null) {
+      return;
+    }
+    try {
+      await prefs.putBoolean(key, value);
+    } catch (err) {
+      this.logWarn('putBoolean ' + key + ' failed: ' + JSON.stringify(err));
+    }
+  }
+
+  private async putNumber(key: string, value: number): Promise<void> {
+    const prefs: IPreferencesStore | null = this.prefs;
+    if (prefs === null) {
+      return;
+    }
+    try {
+      await prefs.putNumber(key, value);
+    } catch (err) {
+      this.logWarn('putNumber ' + key + ' failed: ' + JSON.stringify(err));
+    }
+  }
+
+  private logWarn(msg: string): void {
+    if (this.logger !== null) {
+      this.logger.warn(TAG, msg);
+    } else {
+      console.warn(TAG + ': ' + msg);
+    }
+  }
+}

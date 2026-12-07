@@ -1,0 +1,123 @@
+/**
+ * SubscriptionUpdater.ets — foreground interval-based subscription refresh.
+ *
+ * Design (carried from the vetted reference, adapted to the DI contract):
+ *  - FOREGROUND ONLY: callers (Phase 2 page lifecycle) invoke maybeUpdate()
+ *    when returning to foreground / on timers. Background updates fight the
+ *    continuous task and kernel rebuilds.
+ *  - 30-MIN THROTTLE between checks so frequent foreground returns do not
+ *    re-read the registry every time.
+ *  - SKIP WHEN BUSY: refreshing the active subscription may restart the
+ *    kernel; interleaving with a mode switch or probe batch fails both.
+ *  - NEVER auto-updates a subscription that has never been fetched
+ *    (updatedAt == 0): adding already fetched it once.
+ *  - Only a successful refresh of the ACTIVE subscription triggers a
+ *    kernel reload (restartIfRunning).
+ */
+
+import { Subscriptions } from './Subscriptions';
+import { SubscriptionRecord } from '../../contracts/ProxyContracts';
+
+/** Default hours when the subscription did not declare an interval. */
+const DEFAULT_INTERVAL_HOURS: number = 24;
+/** Minimum gap between checks (30 minutes). */
+const CHECK_THROTTLE_MS: number = 30 * 60 * 1000;
+
+export interface UpdateOutcome {
+  updated: boolean;
+  subscriptionId: string;
+  error?: string;
+}
+
+/** Pure due-check (unit-testable): lastFetchAt<=0 means "never fetched". */
+export function subscriptionDue(updatedAt: number, intervalHours: number, now: number): boolean {
+  if (updatedAt <= 0) {
+    return false;
+  }
+  const hours: number = intervalHours > 0 ? intervalHours : DEFAULT_INTERVAL_HOURS;
+  return now - updatedAt >= hours * 3600000;
+}
+
+export class SubscriptionUpdater {
+  /** Single-flight guard: concurrent triggers share one round. */
+  private static inFlight: Promise<UpdateOutcome | null> | null = null;
+  private static lastCheckAt: number = 0;
+
+  /**
+   * Run a throttled check. Fire-and-forget friendly; resolves null when the
+   * round was skipped (throttled / busy / nothing due / nothing updated).
+   */
+  static maybeUpdate(subs: Subscriptions, isBusy: () => boolean,
+    onActiveUpdated: () => Promise<boolean>): Promise<UpdateOutcome | null> {
+    if (SubscriptionUpdater.inFlight !== null) {
+      return SubscriptionUpdater.inFlight;
+    }
+    const now: number = Date.now();
+    if (now - SubscriptionUpdater.lastCheckAt < CHECK_THROTTLE_MS) {
+      return Promise.resolve(null);
+    }
+    SubscriptionUpdater.lastCheckAt = now;
+    const task: Promise<UpdateOutcome | null> = SubscriptionUpdater.run(subs, isBusy, onActiveUpdated)
+      .catch((err: Object) => {
+        console.warn('SubscriptionUpdater: round failed ' + JSON.stringify(err));
+        return null;
+      })
+      .then((value: UpdateOutcome | null) => {
+        SubscriptionUpdater.inFlight = null;
+        return value;
+      });
+    SubscriptionUpdater.inFlight = task;
+    return task;
+  }
+
+  private static async run(subs: Subscriptions, isBusy: () => boolean,
+    onActiveUpdated: () => Promise<boolean>): Promise<UpdateOutcome | null> {
+    await subs.init();
+    const now: number = Date.now();
+    const records: Array<SubscriptionRecord> = subs.list();
+    const due: Array<SubscriptionRecord> = [];
+    for (let i = 0; i < records.length; i++) {
+      const s: SubscriptionRecord = records[i];
+      if (subscriptionDue(s.updatedAt, s.updateIntervalHours, now)) {
+        due.push(s);
+      }
+    }
+    if (due.length === 0) {
+      return null;
+    }
+    // Kernel busy (switching / probing): do not interleave.
+    if (isBusy()) {
+      return null;
+    }
+    const activeId: string = subs.getActiveId();
+    let updatedAny: boolean = false;
+    let updatedActive: boolean = false;
+    let errorText: string = '';
+    for (let i = 0; i < due.length; i++) {
+      const sub: SubscriptionRecord = due[i];
+      const result = await subs.refreshSubscription(sub.id);
+      if (result.ok) {
+        updatedAny = true;
+        if (sub.id === activeId) {
+          updatedActive = true;
+        }
+      } else {
+        errorText = result.error !== undefined ? result.error : 'subscription update failed';
+        console.warn('SubscriptionUpdater: [' + sub.name + '] ' + errorText);
+      }
+    }
+    // Only an active-subscription update requires a kernel reload; other
+    // updates just refresh the local cache.
+    if (updatedActive) {
+      const restarted: boolean = await onActiveUpdated();
+      if (!restarted) {
+        errorText = errorText.length > 0 ? errorText : 'kernel reload after update failed';
+      }
+    }
+    return {
+      updated: updatedAny,
+      subscriptionId: activeId,
+      error: errorText.length > 0 ? errorText : undefined
+    };
+  }
+}
