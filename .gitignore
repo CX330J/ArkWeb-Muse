@@ -1,0 +1,47 @@
+# ===== Protected reference material (NEVER commit) =====
+_refs/
+
+# ===== Build outputs =====
+build/
+entry/build/
+**/build/
+.cxx/
+entry/.cxx/
+**/.cxx/
+.hvigor/
+entry/.hvigor/
+**/.hvigor/
+.entry/
+.preview/
+.test/
+.clangd
+.appanalyzer
+
+# ===== Dependency trees =====
+oh_modules/
+entry/oh_modules/
+node_modules/
+
+# ===== Packaged artifacts =====
+*.hap
+*.app
+*.hsp
+*.har
+
+# ===== Signing material & secrets (NEVER commit) =====
+*.p12
+*.cer
+*.p7b
+*.pem
+*.key
+*.csr
+*.der
+signing/
+.env
+.env.*
+local.properties
+
+# ===== Logs & OS noise =====
+*.log
+.DS_Store
+Thumbs.db

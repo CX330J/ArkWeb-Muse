@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "ArkWeb-Muse entry module: web host, fingerprint isolation, mihomo proxy bridge.",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {
+    "libmihomo.so": "file:./src/main/cpp/types/libmihomo"
+  }
+}

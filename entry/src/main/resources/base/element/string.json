@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "ArkWeb-Muse entry module"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Muse multi-account web host"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Muse Web"
+    },
+    {
+      "name": "perm_camera_reason",
+      "value": "允许网页在视频通话与扫码场景使用摄像头"
+    },
+    {
+      "name": "perm_mic_reason",
+      "value": "允许网页在语音对话场景使用麦克风"
+    }
+  ]
+}

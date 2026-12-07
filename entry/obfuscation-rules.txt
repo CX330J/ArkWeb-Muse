@@ -1,0 +1,8 @@
+# Define project specific obfuscation rules here.
+# Obfuscation is currently disabled in build-profile.json5 (enable: false).
+#
+# For more details, see
+#   https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/source-obfuscation
+
+# Keep native bridge module surface intact
+-keep-property-name
