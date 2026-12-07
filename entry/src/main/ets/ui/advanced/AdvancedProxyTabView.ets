@@ -76,16 +76,20 @@ export struct AdvancedProxyTabView {
 
   build() {
     Column({ space: 12 }) {
-      // Sub-segment bar
-      Row({ space: 4 }) {
-        this.subTabChip('链式代理', AdvancedSubTab.CHAINED)
-        this.subTabChip('智能筛选', AdvancedSubTab.SMART_FILTER)
+      // Sub-segment bar — inset 16vp so it aligns flush with the cards below.
+      Column() {
+        Row({ space: 4 }) {
+          this.subTabChip('链式代理', AdvancedSubTab.CHAINED)
+          this.subTabChip('智能筛选', AdvancedSubTab.SMART_FILTER)
+        }
+        .width('100%')
+        .padding(4)
+        .borderRadius(12)
+        .backgroundColor(ProxyUiColors.card(isAdvDark()))
+        .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .padding(4)
-      .borderRadius(14)
-      .backgroundColor(ProxyUiColors.card(isAdvDark()))
-      .alignItems(VerticalAlign.Center)
+      .padding({ left: 16, right: 16, top: 4, bottom: 8 })
 
       Scroll() {
         Column({ space: 12 }) {

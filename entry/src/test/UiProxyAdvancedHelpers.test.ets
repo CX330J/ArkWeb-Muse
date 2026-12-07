@@ -129,7 +129,7 @@ export default function uiProxyAdvancedHelpersTest() {
     // delayStatusColor
     // ------------------------------------------------------------------
     it('delayColorBands', 0, () => {
-      expect(delayStatusColor(-1)).assertEqual('#9CA3AF');   // unmeasured gray
+      expect(delayStatusColor(-1)).assertEqual('#475569');   // unmeasured neutral slate
       expect(delayStatusColor(0)).assertEqual('#DC2626');    // timeout red
       expect(delayStatusColor(150)).assertEqual('#16A34A');  // fast green
       expect(delayStatusColor(199)).assertEqual('#16A34A');

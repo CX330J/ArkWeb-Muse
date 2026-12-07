@@ -6,7 +6,7 @@
  * stay in sync with the shell theme without Worker 7 dependencies.
  */
 
-import { ProxyUiColors } from './ProxyUiModels';
+import { ProxyUiColors, isNeutralStatusColor } from './ProxyUiModels';
 
 /** Minimum touch target per HarmonyOS UX guidance. */
 export const MIN_TOUCH_VP: number = 44;
@@ -30,8 +30,9 @@ export struct FilterChip {
       .backgroundColor(this.selected ? ProxyUiColors.chipSelected(isProxyUiDarkLocal())
         : ProxyUiColors.chipRest(isProxyUiDarkLocal()))
       .borderRadius(16)
-      .padding({ left: 14, right: 14, top: 7, bottom: 7 })
-      .constraintSize({ minHeight: MIN_TOUCH_VP })
+      .height(32)
+      .padding({ left: 12, right: 12 })
+      .margin({ right: 8, bottom: 8 })
       .textAlign(TextAlign.Center)
       .accessibilityText(this.label + (this.selected ? '，已选中' : '，未选中'))
       .onClick(() => this.onChipClick())
@@ -47,21 +48,39 @@ export struct StatusPill {
   @Prop text: string = '';
   @Prop dotColor: string = '#9CA3AF';
   @Prop solid: boolean = false;
+  /** Force the calm neutral treatment (idle / stopped / untested). */
+  @Prop neutral: boolean = false;
+
+  private isNeutral(): boolean {
+    return this.neutral || isNeutralStatusColor(this.dotColor);
+  }
+
+  private neutralSurfaceColor(): string {
+    // Delay pills sit on a slightly cooler neutral than idle state pills.
+    if (this.text === '未测速') {
+      return ProxyUiColors.neutralSurfaceAlt(isProxyUiDarkLocal());
+    }
+    return ProxyUiColors.neutralSurface(isProxyUiDarkLocal());
+  }
 
   build() {
     Row({ space: 6 }) {
       Circle()
         .width(8)
         .height(8)
-        .fill(this.dotColor)
+        .fill(this.isNeutral() ? ProxyUiColors.neutralDot(isProxyUiDarkLocal()) : this.dotColor)
       Text(this.text)
         .fontSize(12)
         .fontWeight(FontWeight.Medium)
-        .fontColor(this.solid ? '#FFFFFF' : this.dotColor)
+        .fontColor(this.isNeutral() ? ProxyUiColors.neutralText(isProxyUiDarkLocal())
+          : (this.solid ? '#FFFFFF' : this.dotColor))
     }
-    .padding({ left: 10, right: 12, top: 5, bottom: 5 })
+    .padding({ left: 10, right: 10, top: 4, bottom: 4 })
     .borderRadius(14)
-    .backgroundColor(this.solid ? this.dotColor : this.dotColor + '1A')
+    .backgroundColor(this.isNeutral() ? this.neutralSurfaceColor()
+      : (this.solid ? this.dotColor : this.dotColor + '1A'))
+    .alignItems(VerticalAlign.Center)
+    .accessibilityText(this.text)
   }
 }
 

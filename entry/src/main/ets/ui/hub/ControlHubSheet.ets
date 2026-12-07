@@ -23,7 +23,6 @@ import {
   SPACE_SM,
   SPACE_MD,
   SPACE_LG,
-  RADIUS_SM,
   RADIUS_MD,
   RADIUS_LG,
   RADIUS_PILL,
@@ -49,11 +48,12 @@ export enum HubTab {
 /** Width threshold (vp) below which the hub renders as a bottom sheet. */
 const PHONE_BREAKPOINT_VP: number = 700;
 
-/** Small square icon button used in the hub header (40vp touch target). */
+/** Small square icon button used in the hub header (compact 32vp target). */
 @Component
 struct HubIconButton {
   @Prop label: string = '';
   @Prop iconText: string = '';
+  @Prop glyphSize: number = 16;
   @Prop isDark: boolean = false;
   onTapped: () => void = (): void => {
   };
@@ -64,13 +64,13 @@ struct HubIconButton {
 
   build() {
     Text(this.iconText)
-      .fontSize(16)
+      .fontSize(this.glyphSize)
       .fontWeight(WEIGHT_SEMI)
-      .fontColor(this.palette().textSecondary)
+      .fontColor(this.palette().textPrimary)
       .textAlign(TextAlign.Center)
-      .width(40)
-      .height(40)
-      .borderRadius(RADIUS_SM)
+      .width(32)
+      .height(32)
+      .borderRadius(10)
       .backgroundColor(this.palette().bgElevated)
       .onClick(() => {
         this.onTapped();
@@ -144,12 +144,13 @@ export struct ControlHubSheet {
   @Builder
   private navButton(labelText: string, iconText: string, enabled: boolean, cmd: WebNavCommand) {
     Text(iconText)
-      .fontSize(16)
-      .fontColor(enabled ? this.palette().textSecondary : this.palette().textMuted)
+      .fontSize(15)
+      .fontWeight(WEIGHT_MEDIUM)
+      .fontColor(enabled ? this.palette().textPrimary : this.palette().textMuted)
       .textAlign(TextAlign.Center)
-      .width(40)
-      .height(40)
-      .borderRadius(RADIUS_SM)
+      .width(32)
+      .height(32)
+      .borderRadius(10)
       .backgroundColor(this.palette().bgElevated)
       .opacity(enabled ? 1 : 0.45)
       .onClick(() => {
@@ -231,8 +232,7 @@ export struct ControlHubSheet {
               .fontColor(this.palette().textPrimary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text('🇺🇸 ' + this.activeProfile.fingerprint.deviceModel + ' · ' +
-              this.activeProfile.fingerprint.timezone)
+            Text('🇺🇸 ' + this.activeProfile.fingerprint.deviceModel)
               .fontSize(FONT_CAPTION)
               .fontColor(this.palette().textSecondary)
               .maxLines(1)
@@ -240,20 +240,21 @@ export struct ControlHubSheet {
               .margin({ top: 1 })
           }
           .alignItems(HorizontalAlign.Start)
-          .margin({ left: SPACE_SM })
+          .margin({ left: SPACE_SM, right: SPACE_SM })
           .layoutWeight(1)
         }
         .alignItems(VerticalAlign.Center)
         .layoutWeight(1)
 
-        // Compact browser action buttons.
-        Row() {
-          this.navButton('后退', '←', this.webLoadState.canGoBack, WebNavCommand.BACK)
-          this.navButton('前进', '→', this.webLoadState.canGoForward, WebNavCommand.FORWARD)
-          this.navButton('刷新', '⟳', !this.webLoadState.isLoading, WebNavCommand.RELOAD)
+        // Compact browser action buttons (32vp, 6vp gap) leave the title room.
+        Row({ space: 6 }) {
+          this.navButton('后退', '‹', this.webLoadState.canGoBack, WebNavCommand.BACK)
+          this.navButton('前进', '›', this.webLoadState.canGoForward, WebNavCommand.FORWARD)
+          this.navButton('刷新', '↻', !this.webLoadState.isLoading, WebNavCommand.RELOAD)
           HubIconButton({
             label: '无痕模式',
-            iconText: '🕶',
+            iconText: '隐',
+            glyphSize: 14,
             isDark: this.isDark,
             onTapped: (): void => {
               this.onOpenIncognito();
@@ -262,6 +263,7 @@ export struct ControlHubSheet {
           HubIconButton({
             label: '关闭控制中枢',
             iconText: '✕',
+            glyphSize: 15,
             isDark: this.isDark,
             onTapped: (): void => {
               this.onClose();
@@ -269,6 +271,7 @@ export struct ControlHubSheet {
           })
         }
         .alignItems(VerticalAlign.Center)
+        .margin({ left: SPACE_XS })
       }
       .width('100%')
       .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_MD, bottom: SPACE_MD })
