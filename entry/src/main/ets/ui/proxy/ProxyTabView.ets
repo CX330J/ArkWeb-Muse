@@ -3,8 +3,8 @@
  *
  * Assembles:
  *   1. Master proxy hero card (status, mode, exit node, latency, traffic,
- *      enable/disable, 智能选优, 批量测速, error banner).
- *   2. Active subscription bar (name + node count + 管理订阅 + 刷新订阅).
+ *      enable/disable, 自动选优, 测速, error banner).
+ *   2. Active subscription bar (name + node count + 订阅 + 刷新).
  *   3. NetworkAutomationCard (collapsible; live network summary always shown).
  *   4. NodeExplorerView (search / filter / sort / select / ping).
  *
@@ -93,6 +93,34 @@ function stateText(state: ProxyRuntimeState): string {
     return '异常';
   }
   return '已停止';
+}
+
+/**
+ * Hero delay badge text. A stopped proxy — or a snapshot without a positive
+ * measured delay — never renders the scary red `超时` pill; it shows a calm
+ * neutral `未测速` instead.
+ */
+function heroDelayText(snapshot: ProxySnapshot): string {
+  if (snapshot.state !== ProxyRuntimeState.RUNNING || snapshot.activeDelayMs <= 0) {
+    return '未测速';
+  }
+  return formatDelayText(snapshot.activeDelayMs);
+}
+
+/** Hero delay badge background: neutral slate unless a real delay exists. */
+function heroDelayBackground(snapshot: ProxySnapshot): string {
+  if (snapshot.state !== ProxyRuntimeState.RUNNING || snapshot.activeDelayMs <= 0) {
+    return ProxyUiColors.neutralSurfaceAlt(isProxyTabDark());
+  }
+  return delayStatusColor(snapshot.activeDelayMs);
+}
+
+/** Hero delay badge foreground: muted neutral unless a real delay exists. */
+function heroDelayForeground(snapshot: ProxySnapshot): string {
+  if (snapshot.state !== ProxyRuntimeState.RUNNING || snapshot.activeDelayMs <= 0) {
+    return ProxyUiColors.neutralText(isProxyTabDark());
+  }
+  return '#FFFFFF';
 }
 
 /** Neutral contract-shaped defaults so @Prop initializers stay type-clean. */
@@ -189,7 +217,7 @@ export struct ProxyTabView {
   @Builder
   heroCard() {
     Column({ space: 14 }) {
-      // Status line
+      // Status line: status pill + mode pill
       Row({ space: 10 }) {
         StatusPill({
           text: stateText(this.snapshot.state),
@@ -197,64 +225,64 @@ export struct ProxyTabView {
           solid: this.snapshot.state === ProxyRuntimeState.RUNNING
         })
         Blank()
-        Text('模式：' + modeLabel(this.snapshot.mode))
+        Text(modeLabel(this.snapshot.mode))
           .fontSize(13)
           .fontWeight(FontWeight.Medium)
           .fontColor(modeColor(this.snapshot.mode, isProxyTabDark()))
-          .backgroundColor(ProxyUiColors.primarySoft(isProxyTabDark()))
+          .backgroundColor(this.snapshot.mode === ProxyMode.DIRECT
+            ? ProxyUiColors.chipRest(isProxyTabDark())
+            : ProxyUiColors.primarySoft(isProxyTabDark()))
           .borderRadius(10)
           .padding({ left: 10, right: 10, top: 4, bottom: 4 })
       }
       .width('100%')
 
       // Active exit node
-      Column({ space: 4 }) {
-        Text('当前出口')
+      Text(this.snapshot.activeNode.length > 0 ? this.snapshot.activeNode : '未选择节点')
+        .fontSize(18)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(ProxyUiColors.text(isProxyTabDark()))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+
+      // Latency + traffic counters
+      Row({ space: 8 }) {
+        Text(heroDelayText(this.snapshot))
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(heroDelayForeground(this.snapshot))
+          .backgroundColor(heroDelayBackground(this.snapshot))
+          .borderRadius(10)
+          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+          .maxLines(1)
+
+        Blank()
+
+        Text('↑ ' + formatByteSize(this.snapshot.traffic.uploadBytes)
+          + '  ↓ ' + formatByteSize(this.snapshot.traffic.downloadBytes))
+          .fontSize(11)
+          .fontColor(ProxyUiColors.textSecondary(isProxyTabDark()))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.snapshot.traffic.activeConnections.toString() + ' 连接')
           .fontSize(11)
           .fontColor(ProxyUiColors.textTertiary(isProxyTabDark()))
-        Text(this.snapshot.activeNode.length > 0 ? this.snapshot.activeNode : '未选择节点')
-          .fontSize(17)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(ProxyUiColors.text(isProxyTabDark()))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       .width('100%')
-      .alignItems(HorizontalAlign.Start)
-
-      // Latency + traffic counters
-      Row({ space: 10 }) {
-        Text(formatDelayText(this.snapshot.activeDelayMs))
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#FFFFFF')
-          .backgroundColor(delayStatusColor(this.snapshot.activeDelayMs))
-          .borderRadius(10)
-          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-
-        Blank()
-
-        Text('↑ ' + formatByteSize(this.snapshot.traffic.uploadBytes))
-          .fontSize(12)
-          .fontColor(ProxyUiColors.textSecondary(isProxyTabDark()))
-        Text('↓ ' + formatByteSize(this.snapshot.traffic.downloadBytes))
-          .fontSize(12)
-          .fontColor(ProxyUiColors.textSecondary(isProxyTabDark()))
-        Text(this.snapshot.traffic.activeConnections.toString() + ' 连接')
-          .fontSize(12)
-          .fontColor(ProxyUiColors.textTertiary(isProxyTabDark()))
-      }
-      .width('100%')
+      .alignItems(VerticalAlign.Center)
 
       // Error banner
       if (this.snapshot.lastError.length > 0) {
         ErrorBanner({ message: this.snapshot.lastError })
       }
 
-      // Actions
+      // Actions: three equal-width buttons, zero clipping on narrow phones
       Row({ space: 8 }) {
         Button(this.snapshot.state === ProxyRuntimeState.RUNNING ? '关闭代理' : '开启代理')
-          .fontSize(15)
+          .fontSize(14)
           .fontWeight(FontWeight.Medium)
           .fontColor('#FFFFFF')
           .backgroundColor(this.snapshot.state === ProxyRuntimeState.RUNNING
@@ -262,34 +290,46 @@ export struct ProxyTabView {
             : ProxyUiColors.chipSelected(isProxyTabDark()))
           .borderRadius(12)
           .height(MIN_TOUCH_VP + 2)
-          .layoutWeight(2)
+          .layoutWeight(1)
           .enabled(this.snapshot.state !== ProxyRuntimeState.STARTING
             && this.snapshot.state !== ProxyRuntimeState.STOPPING)
           .onClick(() => this.onToggleProxy())
 
-        GhostButton({
-          label: '智能选优',
-          onButtonClick: () => this.onSmartSelect()
-        })
-        GhostButton({
-          label: this.batchTesting ? '测速中' : '批量测速',
-          isEnabled: !this.batchTesting,
-          onButtonClick: () => this.onBatchTest()
-        })
+        Button('自动选优')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ProxyUiColors.primary(isProxyTabDark()))
+          .backgroundColor(ProxyUiColors.primarySoft(isProxyTabDark()))
+          .borderRadius(12)
+          .height(MIN_TOUCH_VP + 2)
+          .layoutWeight(1)
+          .onClick(() => this.onSmartSelect())
+
+        Button(this.batchTesting ? '测速中' : '测速')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ProxyUiColors.primary(isProxyTabDark()))
+          .backgroundColor(ProxyUiColors.primarySoft(isProxyTabDark()))
+          .borderRadius(12)
+          .height(MIN_TOUCH_VP + 2)
+          .layoutWeight(1)
+          .enabled(!this.batchTesting)
+          .onClick(() => this.onBatchTest())
       }
       .width('100%')
 
       if (this.batchTesting) {
-        Row({ space: 10 }) {
+        Row({ space: 8 }) {
           LoadingProgress()
             .width(16)
             .height(16)
             .color(ProxyUiColors.primary(isProxyTabDark()))
-          Text('正在对节点批量测速，结果将实时更新…')
+          Text('正在测速…')
             .fontSize(12)
             .fontColor(ProxyUiColors.textSecondary(isProxyTabDark()))
         }
         .width('100%')
+        .alignItems(VerticalAlign.Center)
       }
     }
     .width('100%')
@@ -307,29 +347,36 @@ export struct ProxyTabView {
         Text('当前订阅')
           .fontSize(11)
           .fontColor(ProxyUiColors.textTertiary(isProxyTabDark()))
-        Text(this.activeSubscriptionName.length > 0 ? this.activeSubscriptionName : '未设置订阅')
-          .fontSize(14)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.text(isProxyTabDark()))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.activeSubscriptionNodeCount.toString() + ' 个节点')
-          .fontSize(11)
-          .fontColor(ProxyUiColors.textSecondary(isProxyTabDark()))
+        Row({ space: 6 }) {
+          Text(this.activeSubscriptionName.length > 0 ? this.activeSubscriptionName : '未设置订阅')
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(ProxyUiColors.text(isProxyTabDark()))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          Text(this.activeSubscriptionNodeCount.toString() + ' 个节点')
+            .fontSize(11)
+            .fontColor(ProxyUiColors.textSecondary(isProxyTabDark()))
+            .maxLines(1)
+        }
+        .width('100%')
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
 
-      GhostButton({
-        label: '管理订阅',
-        onButtonClick: () => {
-          this.onManageSubscriptions();
-        }
-      })
-      GhostButton({
-        label: '刷新订阅',
-        onButtonClick: () => this.onRefreshSubscription()
-      })
+      Row({ space: 6 }) {
+        GhostButton({
+          label: '订阅',
+          onButtonClick: () => {
+            this.onManageSubscriptions();
+          }
+        })
+        GhostButton({
+          label: '刷新',
+          onButtonClick: () => this.onRefreshSubscription()
+        })
+      }
     }
     .width('100%')
     .padding(14)

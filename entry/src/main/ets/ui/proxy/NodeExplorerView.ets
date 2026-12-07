@@ -3,13 +3,11 @@
  * mobile ArkUI for Tab 2.
  *
  * Port of `_refs/analysis-openwrt.md` §3.9.2 (WinUiNodeCard MainWindow):
- *   - CountryFilter ComboBox  → country filter chip bar
- *   - CardSort ComboBox       → sort selector chips (综合分/延迟/IPure/IPCECE/
- *                               当前优先/名称)
+ *   - CountryFilter ComboBox  → wrapping country filter chip bar
+ *   - CardSort ComboBox       → friendly sort chips (推荐/延迟/纯净度/稳定性)
  *   - AvailableOnly CheckBox  → 仅看可用 switch
  *   - search box              → TextInput over name / region / protocol
- * The WinUI "sorts change only this machine's display order, not the router
- * ranking policy" tooltip is preserved in the sort header caption.
+ * Chips wrap instead of scrolling sideways so no label is ever clipped.
  */
 
 import {
@@ -242,11 +240,11 @@ export struct NodeExplorerView {
             .padding({ left: 8, right: 8, top: 3, bottom: 3 })
         }
 
-        Text(formatDelayText(node.delayMs))
+        Text(nodeDelayText(node.delayMs))
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#FFFFFF')
-          .backgroundColor(delayStatusColor(node.delayMs))
+          .fontColor(nodeDelayForeground(node.delayMs))
+          .backgroundColor(nodeDelayBackground(node.delayMs))
           .borderRadius(10)
           .padding({ left: 8, right: 8, top: 3, bottom: 3 })
 
@@ -281,7 +279,7 @@ export struct NodeExplorerView {
       width: node.name === this.activeNodeName ? 1.5 : 0,
       color: ProxyUiColors.primary(isNodeDark())
     })
-    .accessibilityText('节点 ' + node.name + '，延迟 ' + formatDelayText(node.delayMs)
+    .accessibilityText('节点 ' + node.name + '，延迟 ' + nodeDelayText(node.delayMs)
       + (node.name === this.activeNodeName ? '，当前出口，点按查看' : '，点按选择，长按测速'))
     .gesture(LongPressGesture({ duration: 500 })
       .onAction(() => this.onPingNode(node.name)))
@@ -301,22 +299,18 @@ export struct NodeExplorerView {
           this.searchText = value;
         })
 
-      // Country filter chip bar
-      Scroll() {
-        Row({ space: 8 }) {
-          ForEach(this.buckets, (bucket: CountryBucket) => {
-            FilterChip({
-              label: bucket.label,
-              selected: this.countryKey === bucket.key,
-              onChipClick: () => {
-                this.countryKey = bucket.key;
-              }
-            })
-          }, (bucket: CountryBucket) => bucket.key)
-        }
+      // Country filter chip bar: wraps so every label stays fully visible.
+      Flex({ wrap: FlexWrap.Wrap }) {
+        ForEach(this.buckets, (bucket: CountryBucket) => {
+          FilterChip({
+            label: bucket.label,
+            selected: this.countryKey === bucket.key,
+            onChipClick: () => {
+              this.countryKey = bucket.key;
+            }
+          })
+        }, (bucket: CountryBucket) => bucket.key)
       }
-      .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Off)
       .width('100%')
 
       // Filter row: availability + sort chips
@@ -332,37 +326,23 @@ export struct NodeExplorerView {
       }
       .width('100%')
 
-      Text('排序（只影响本机显示顺序，不改变代理策略）')
-        .fontSize(11)
-        .fontColor(ProxyUiColors.textTertiary(isNodeDark()))
-
-      Scroll() {
-        Row({ space: 8 }) {
-          this.sortChip('综合分', NodeSortMode.SCORE)
-          this.sortChip('延迟', NodeSortMode.DELAY)
-          this.sortChip('IPure', NodeSortMode.IPURE)
-          this.sortChip('IPCECE', NodeSortMode.IPCECE)
-          this.sortChip('当前优先', NodeSortMode.CURRENT)
-          this.sortChip('名称', NodeSortMode.NAME)
-        }
+      // Friendly sort chips: wrap cleanly, zero mid-character clipping.
+      Flex({ wrap: FlexWrap.Wrap }) {
+        this.sortChip('推荐', NodeSortMode.SCORE)
+        this.sortChip('延迟', NodeSortMode.DELAY)
+        this.sortChip('纯净度', NodeSortMode.IPURE)
+        this.sortChip('稳定性', NodeSortMode.IPCECE)
       }
-      .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Off)
       .width('100%')
 
       // Node list
       if (this.filteredNodes().length === 0) {
-        Column({ space: 6 }) {
-          Text('没有符合条件的节点')
-            .fontSize(14)
-            .fontColor(ProxyUiColors.textSecondary(isNodeDark()))
-          Text('尝试切换地区筛选、关闭"仅看可用"，或刷新订阅。')
-            .fontSize(12)
-            .fontColor(ProxyUiColors.textTertiary(isNodeDark()))
-        }
-        .width('100%')
-        .padding(24)
-        .alignItems(HorizontalAlign.Center)
+        Text('暂无节点')
+          .fontSize(14)
+          .fontColor(ProxyUiColors.textSecondary(isNodeDark()))
+          .width('100%')
+          .padding(24)
+          .textAlign(TextAlign.Center)
       } else {
         List({ space: 8 }) {
           ForEach(this.filteredNodes(), (node: ProxyNode) => {
@@ -384,6 +364,34 @@ export struct NodeExplorerView {
 /** Local dark helper. */
 export function isNodeDark(): boolean {
   return AppStorage.get<boolean>('proxyUiDarkMode') === true;
+}
+
+/**
+ * Node row delay text. Loaded-but-unprobed nodes carry delayMs 0 and failed
+ * probes carry -1; both are unmeasured, so they render a calm `未测速`
+ * instead of a scary red `超时`.
+ */
+function nodeDelayText(delayMs: number): string {
+  if (delayMs <= 0) {
+    return '未测速';
+  }
+  return formatDelayText(delayMs);
+}
+
+/** Node row delay pill background: calm neutral when unmeasured. */
+function nodeDelayBackground(delayMs: number): string {
+  if (delayMs <= 0) {
+    return ProxyUiColors.neutralSurfaceAlt(isNodeDark());
+  }
+  return delayStatusColor(delayMs);
+}
+
+/** Node row delay pill foreground: muted neutral when unmeasured. */
+function nodeDelayForeground(delayMs: number): string {
+  if (delayMs <= 0) {
+    return ProxyUiColors.neutralText(isNodeDark());
+  }
+  return '#FFFFFF';
 }
 
 /** Delay sort key: unmeasured last, timeouts last-but-one. */
