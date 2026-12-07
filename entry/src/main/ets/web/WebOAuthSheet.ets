@@ -56,6 +56,24 @@ const POPUP_ACCEPT_LANGUAGE: string = 'en-US,en;q=0.9';
 const POPUP_BF_CACHE_SIZE: number = 4;
 const POPUP_BF_CACHE_TTL_SEC: number = 300;
 
+/**
+ * Redacted catch summary: BusinessError numeric code or Error name only.
+ *
+ * NEVER JSON.stringify a WebviewController error here: OAuth navigation
+ * failures can carry the failing URL (and its authorization code/token) in
+ * the error payload, which must never reach the system log.
+ */
+function describeCatchError(err: Object): string {
+  const be: BusinessError = err as BusinessError;
+  if (typeof be.code === 'number') {
+    return 'code=' + be.code.toString();
+  }
+  if (err instanceof Error) {
+    return 'name=' + err.name;
+  }
+  return 'unknown';
+}
+
 /** Host-supplied identity of the popup (what to show in the top bar). */
 export interface OAuthPopupDescriptor {
   /** Absolute URL the popup was opened with (event.targetUrl). */
@@ -129,7 +147,7 @@ export struct WebOAuthSheet {
       try {
         this.popupController.stop();
       } catch (err) {
-        console.warn('WebOAuthSheet stop failed: ' + JSON.stringify(err));
+        console.warn('WebOAuthSheet stop failed: ' + describeCatchError(err));
       }
     }
     this.attached = false;
@@ -192,7 +210,7 @@ export struct WebOAuthSheet {
         this.popupController.backward();
       }
     } catch (err) {
-      console.warn('WebOAuthSheet goBack failed: ' + JSON.stringify(err));
+      console.warn('WebOAuthSheet goBack failed: ' + describeCatchError(err));
     }
   }
 
@@ -200,7 +218,7 @@ export struct WebOAuthSheet {
     try {
       this.popupController.refresh();
     } catch (err) {
-      console.warn('WebOAuthSheet reload failed: ' + JSON.stringify(err));
+      console.warn('WebOAuthSheet reload failed: ' + describeCatchError(err));
     }
   }
 
@@ -337,7 +355,7 @@ export struct WebOAuthSheet {
                 }
               }
             } catch (err) {
-              console.warn('WebOAuthSheet setCustomUserAgent failed: ' + JSON.stringify(err));
+              console.warn('WebOAuthSheet setCustomUserAgent failed: ' + describeCatchError(err));
             }
             // Per-controller back/forward cache sizing (4 pages / 5 min):
             // back from an SSO redirect is instant instead of a reload.
@@ -352,7 +370,7 @@ export struct WebOAuthSheet {
                 ];
                 this.popupController.loadUrl(this.popupUrl, headers);
               } catch (err) {
-                console.error('WebOAuthSheet loadUrl(onAttach) failed: ' + JSON.stringify(err));
+                console.error('WebOAuthSheet loadUrl(onAttach) failed: ' + describeCatchError(err));
               }
             }
             this.syncBackState();
@@ -404,7 +422,7 @@ export struct WebOAuthSheet {
               try {
                 this.popupController.loadUrl(target);
               } catch (err) {
-                console.error('WebOAuthSheet loadUrl(2nd popup) failed: ' + JSON.stringify(err));
+                console.error('WebOAuthSheet loadUrl(2nd popup) failed: ' + describeCatchError(err));
               }
             }
           })
@@ -417,7 +435,7 @@ export struct WebOAuthSheet {
             try {
               event.request.deny();
             } catch (err) {
-              console.warn('WebOAuthSheet deny failed: ' + JSON.stringify(err));
+              console.warn('WebOAuthSheet deny failed: ' + describeCatchError(err));
             }
           })
       }

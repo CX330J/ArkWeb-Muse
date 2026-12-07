@@ -19,6 +19,7 @@ import {
   UiSsidMatchMode,
   UiWifiSsidRule,
   ProxyUiColors,
+  isProxyUiDark,
   resolveNetworkAction
 } from './ProxyUiModels';
 import { SegmentedBar, SegmentOption, ToggleRow, PrimaryButton } from './ProxyUiWidgets';
@@ -222,8 +223,8 @@ export struct NetworkAutomationCard {
       Text(rule.pattern)
         .fontSize(13)
         .fontWeight(FontWeight.Medium)
-        .fontColor(rule.enabled ? ProxyUiColors.text(isAutoDark())
-          : ProxyUiColors.textTertiary(isAutoDark()))
+        .fontColor(rule.enabled ? ProxyUiColors.text(isProxyUiDark())
+          : ProxyUiColors.textTertiary(isProxyUiDark()))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
@@ -233,8 +234,8 @@ export struct NetworkAutomationCard {
       Text(autoActionLabel(rule.action))
         .fontSize(11)
         .fontWeight(FontWeight.Medium)
-        .fontColor(this.actionColorFor(rule.action, isAutoDark()))
-        .backgroundColor(ProxyUiColors.chipRest(isAutoDark()))
+        .fontColor(this.actionColorFor(rule.action, isProxyUiDark()))
+        .backgroundColor(ProxyUiColors.chipRest(isProxyUiDark()))
         .borderRadius(8)
         .padding({ left: 6, right: 6, top: 2, bottom: 2 })
         .maxLines(1)
@@ -245,7 +246,7 @@ export struct NetworkAutomationCard {
 
       Text('✕')
         .fontSize(13)
-        .fontColor(ProxyUiColors.danger(isAutoDark()))
+        .fontColor(ProxyUiColors.danger(isProxyUiDark()))
         .width(28)
         .height(28)
         .textAlign(TextAlign.Center)
@@ -256,7 +257,7 @@ export struct NetworkAutomationCard {
     .height(40)
     .padding({ left: 10, right: 4 })
     .borderRadius(10)
-    .backgroundColor(ProxyUiColors.field(isAutoDark()))
+    .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
     .alignItems(VerticalAlign.Center)
   }
 
@@ -266,13 +267,13 @@ export struct NetworkAutomationCard {
       Text(this.editingRuleId.length > 0 ? '编辑 Wi-Fi 规则' : '新建 Wi-Fi 规则')
         .fontSize(12)
         .fontWeight(FontWeight.Medium)
-        .fontColor(ProxyUiColors.text(isAutoDark()))
+        .fontColor(ProxyUiColors.text(isProxyUiDark()))
 
       TextInput({ placeholder: 'Wi-Fi 名称或通配符', text: this.formPattern })
         .fontSize(13)
         .height(38)
-        .backgroundColor(ProxyUiColors.bg(isAutoDark()))
-        .fontColor(ProxyUiColors.text(isAutoDark()))
+        .backgroundColor(ProxyUiColors.bg(isProxyUiDark()))
+        .fontColor(ProxyUiColors.text(isProxyUiDark()))
         .borderRadius(10)
         .onChange((value: string) => {
           this.formPattern = value;
@@ -280,7 +281,7 @@ export struct NetworkAutomationCard {
 
       Text('匹配方式')
         .fontSize(11)
-        .fontColor(ProxyUiColors.textSecondary(isAutoDark()))
+        .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
       SegmentedBar({
         options: MATCH_SEGMENTS,
         selectedValue: this.formMatchMode,
@@ -293,7 +294,7 @@ export struct NetworkAutomationCard {
 
       Text('命中后执行')
         .fontSize(11)
-        .fontColor(ProxyUiColors.textSecondary(isAutoDark()))
+        .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
       SegmentedBar({
         options: ACTION_SEGMENTS,
         selectedValue: this.formAction,
@@ -307,8 +308,8 @@ export struct NetworkAutomationCard {
       TextInput({ placeholder: '备注（可选）', text: this.formNote })
         .fontSize(13)
         .height(36)
-        .backgroundColor(ProxyUiColors.bg(isAutoDark()))
-        .fontColor(ProxyUiColors.text(isAutoDark()))
+        .backgroundColor(ProxyUiColors.bg(isProxyUiDark()))
+        .fontColor(ProxyUiColors.text(isProxyUiDark()))
         .borderRadius(10)
         .onChange((value: string) => {
           this.formNote = value;
@@ -317,14 +318,14 @@ export struct NetworkAutomationCard {
       if (this.formError.length > 0) {
         Text(this.formError)
           .fontSize(11)
-          .fontColor(ProxyUiColors.danger(isAutoDark()))
+          .fontColor(ProxyUiColors.danger(isProxyUiDark()))
       }
 
       Row({ space: 8 }) {
         Button('取消')
           .fontSize(12)
-          .fontColor(ProxyUiColors.textSecondary(isAutoDark()))
-          .backgroundColor(ProxyUiColors.chipRest(isAutoDark()))
+          .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
+          .backgroundColor(ProxyUiColors.chipRest(isProxyUiDark()))
           .borderRadius(8)
           .height(36)
           .layoutWeight(1)
@@ -333,7 +334,7 @@ export struct NetworkAutomationCard {
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor('#FFFFFF')
-          .backgroundColor(ProxyUiColors.chipSelected(isAutoDark()))
+          .backgroundColor(ProxyUiColors.chipSelected(isProxyUiDark()))
           .borderRadius(8)
           .height(36)
           .layoutWeight(2)
@@ -344,7 +345,7 @@ export struct NetworkAutomationCard {
     .width('100%')
     .padding(10)
     .borderRadius(10)
-    .backgroundColor(ProxyUiColors.primarySoft(isAutoDark()))
+    .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
   }
 
   build() {
@@ -354,7 +355,7 @@ export struct NetworkAutomationCard {
         Text('网络自动切换')
           .fontSize(14)
           .fontWeight(600)
-          .fontColor(ProxyUiColors.text(isAutoDark()))
+          .fontColor(ProxyUiColors.text(isProxyUiDark()))
           .layoutWeight(1)
 
         Toggle({ type: ToggleType.Switch, isOn: this.state.enabled })
@@ -368,10 +369,10 @@ export struct NetworkAutomationCard {
         Text(this.livePillText())
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.currentEnv.online ? ProxyUiColors.success(isAutoDark())
-            : ProxyUiColors.textTertiary(isAutoDark()))
-          .backgroundColor(this.currentEnv.online ? ProxyUiColors.successSoft(isAutoDark())
-            : ProxyUiColors.chipRest(isAutoDark()))
+          .fontColor(this.currentEnv.online ? ProxyUiColors.success(isProxyUiDark())
+            : ProxyUiColors.textTertiary(isProxyUiDark()))
+          .backgroundColor(this.currentEnv.online ? ProxyUiColors.successSoft(isProxyUiDark())
+            : ProxyUiColors.chipRest(isProxyUiDark()))
           .borderRadius(8)
           .padding({ left: 9, right: 9, top: 3, bottom: 3 })
           .maxLines(1)
@@ -380,7 +381,7 @@ export struct NetworkAutomationCard {
         if (this.state.enabled) {
           Text('→ ' + autoActionLabel(resolveNetworkAction(this.state, this.currentEnv)))
             .fontSize(11)
-            .fontColor(ProxyUiColors.primary(isAutoDark()))
+            .fontColor(ProxyUiColors.primary(isProxyUiDark()))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
@@ -393,7 +394,7 @@ export struct NetworkAutomationCard {
       Text(this.expanded ? '收起设置 ▲' : '展开设置 ▼')
         .fontSize(12)
         .fontWeight(FontWeight.Medium)
-        .fontColor(ProxyUiColors.primary(isAutoDark()))
+        .fontColor(ProxyUiColors.primary(isProxyUiDark()))
         .padding({ top: 4, bottom: 4 })
         .onClick(() => {
           this.expanded = !this.expanded;
@@ -401,7 +402,7 @@ export struct NetworkAutomationCard {
 
       if (this.expanded) {
         Divider()
-          .color(ProxyUiColors.divider(isAutoDark()))
+          .color(ProxyUiColors.divider(isProxyUiDark()))
           .strokeWidth(0.5)
 
         // ---- Base transport rules (inline for direct state reactivity) -----
@@ -409,7 +410,7 @@ export struct NetworkAutomationCard {
           Text('蜂窝网络')
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.textSecondary(isAutoDark()))
+            .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
             .width(70)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -431,14 +432,14 @@ export struct NetworkAutomationCard {
         .alignItems(VerticalAlign.Center)
 
         Divider()
-          .color(ProxyUiColors.divider(isAutoDark()))
+          .color(ProxyUiColors.divider(isProxyUiDark()))
           .strokeWidth(0.5)
 
         Row({ space: 8 }) {
           Text('默认 Wi-Fi')
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.textSecondary(isAutoDark()))
+            .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
             .width(70)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -460,14 +461,14 @@ export struct NetworkAutomationCard {
         .alignItems(VerticalAlign.Center)
 
         Divider()
-          .color(ProxyUiColors.divider(isAutoDark()))
+          .color(ProxyUiColors.divider(isProxyUiDark()))
           .strokeWidth(0.5)
 
         Row({ space: 8 }) {
           Text('离线')
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.textSecondary(isAutoDark()))
+            .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
             .width(70)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -489,7 +490,7 @@ export struct NetworkAutomationCard {
         .alignItems(VerticalAlign.Center)
 
         Divider()
-          .color(ProxyUiColors.divider(isAutoDark()))
+          .color(ProxyUiColors.divider(isProxyUiDark()))
           .strokeWidth(0.5)
 
         // ---- Wi-Fi rules ---------------------------------------------------
@@ -497,18 +498,18 @@ export struct NetworkAutomationCard {
           Text('Wi-Fi 规则')
             .fontSize(13)
             .fontWeight(600)
-            .fontColor(ProxyUiColors.text(isAutoDark()))
+            .fontColor(ProxyUiColors.text(isProxyUiDark()))
             .layoutWeight(1)
           if (this.isOnWifi()) {
             Text('+ 自定义规则')
               .fontSize(11)
-              .fontColor(ProxyUiColors.primary(isAutoDark()))
+              .fontColor(ProxyUiColors.primary(isProxyUiDark()))
               .padding({ left: 6, right: 6, top: 4, bottom: 4 })
               .onClick(() => this.beginAddRule())
           }
           Text(this.state.ssidRules.length.toString() + ' 条')
             .fontSize(11)
-            .fontColor(ProxyUiColors.textTertiary(isAutoDark()))
+            .fontColor(ProxyUiColors.textTertiary(isProxyUiDark()))
         }
         .width('100%')
 
@@ -517,8 +518,8 @@ export struct NetworkAutomationCard {
           Button('+ 添加当前 Wi-Fi')
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.primary(isAutoDark()))
-            .backgroundColor(ProxyUiColors.primarySoft(isAutoDark()))
+            .fontColor(ProxyUiColors.primary(isProxyUiDark()))
+            .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
             .borderRadius(8)
             .height(36)
             .width('100%')
@@ -527,8 +528,8 @@ export struct NetworkAutomationCard {
           Button('+ 新建 Wi-Fi 规则')
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.primary(isAutoDark()))
-            .backgroundColor(ProxyUiColors.primarySoft(isAutoDark()))
+            .fontColor(ProxyUiColors.primary(isProxyUiDark()))
+            .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
             .borderRadius(8)
             .height(36)
             .width('100%')
@@ -545,7 +546,7 @@ export struct NetworkAutomationCard {
         } else {
           Text('暂无 Wi-Fi 规则')
             .fontSize(11)
-            .fontColor(ProxyUiColors.textTertiary(isAutoDark()))
+            .fontColor(ProxyUiColors.textTertiary(isProxyUiDark()))
         }
 
         // Inline add/edit form (shows after tapping the shortcut / 编辑)
@@ -554,7 +555,7 @@ export struct NetworkAutomationCard {
         }
 
         Divider()
-          .color(ProxyUiColors.divider(isAutoDark()))
+          .color(ProxyUiColors.divider(isProxyUiDark()))
           .strokeWidth(0.5)
 
         // ---- Bottom controls ----------------------------------------------
@@ -574,7 +575,7 @@ export struct NetworkAutomationCard {
     .width('100%')
     .padding(14)
     .borderRadius(14)
-    .backgroundColor(ProxyUiColors.card(isAutoDark()))
+    .backgroundColor(ProxyUiColors.card(isProxyUiDark()))
     .alignItems(HorizontalAlign.Start)
   }
 }
@@ -610,9 +611,4 @@ let ruleSeq: number = 0;
 export function genRuleId(): string {
   ruleSeq++;
   return 'ssid-rule-' + Date.now().toString() + '-' + ruleSeq.toString();
-}
-
-/** Local dark helper. */
-export function isAutoDark(): boolean {
-  return AppStorage.get<boolean>('proxyUiDarkMode') === true;
 }

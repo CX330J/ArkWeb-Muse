@@ -28,6 +28,7 @@ import {
 import {
   ProxyUiColors,
   formatDelayText,
+  isProxyUiDark,
   regionBadgeText,
   nodeSubTagText
 } from './ProxyUiModels';
@@ -386,9 +387,9 @@ export struct NodeExplorerView {
       .fontSize(12)
       .fontWeight(this.sortMode === mode ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.sortMode === mode ? '#FFFFFF'
-        : ProxyUiColors.chipRestText(isNodeDark()))
+        : ProxyUiColors.chipRestText(isProxyUiDark()))
       .backgroundColor(this.sortMode === mode
-        ? ProxyUiColors.chipSelected(isNodeDark()) : ProxyUiColors.chipRest(isNodeDark()))
+        ? ProxyUiColors.chipSelected(isProxyUiDark()) : ProxyUiColors.chipRest(isProxyUiDark()))
       .borderRadius(8)
       .height(30)
       .padding({ left: 12, right: 12 })
@@ -407,9 +408,9 @@ export struct NodeExplorerView {
       .fontSize(12)
       .fontWeight(this.countryKey === bucket.key ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.countryKey === bucket.key ? '#FFFFFF'
-        : ProxyUiColors.chipRestText(isNodeDark()))
+        : ProxyUiColors.chipRestText(isProxyUiDark()))
       .backgroundColor(this.countryKey === bucket.key
-        ? ProxyUiColors.chipSelected(isNodeDark()) : ProxyUiColors.chipRest(isNodeDark()))
+        ? ProxyUiColors.chipSelected(isProxyUiDark()) : ProxyUiColors.chipRest(isProxyUiDark()))
       .borderRadius(8)
       .height(30)
       .padding({ left: 12, right: 12 })
@@ -435,15 +436,15 @@ export struct NodeExplorerView {
             Text(node.regionCode.length > 0 ? node.regionCode : '🌍')
               .fontSize(11)
               .fontWeight(FontWeight.Bold)
-              .fontColor(ProxyUiColors.textSecondary(isNodeDark()))
-              .backgroundColor(ProxyUiColors.chipRest(isNodeDark()))
+              .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
+              .backgroundColor(ProxyUiColors.chipRest(isProxyUiDark()))
               .borderRadius(5)
               .padding({ left: 5, right: 5, top: 1, bottom: 1 })
           }
           Text(node.name)
             .fontSize(14)
             .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.text(isNodeDark()))
+            .fontColor(ProxyUiColors.text(isProxyUiDark()))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
@@ -453,7 +454,7 @@ export struct NodeExplorerView {
         Text(nodeSubTagText(node.type, node.multiplier === undefined ? 0 : node.multiplier,
           node.ispTag === undefined ? '' : node.ispTag, node.isNativeTag))
           .fontSize(11)
-          .fontColor(ProxyUiColors.textTertiary(isNodeDark()))
+          .fontColor(ProxyUiColors.textTertiary(isProxyUiDark()))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
@@ -467,8 +468,8 @@ export struct NodeExplorerView {
             .fontSize(11)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.purityFor(node.name) >= 70
-              ? ProxyUiColors.success(isNodeDark()) : ProxyUiColors.warn(isNodeDark()))
-            .backgroundColor(ProxyUiColors.chipRest(isNodeDark()))
+              ? ProxyUiColors.success(isProxyUiDark()) : ProxyUiColors.warn(isProxyUiDark()))
+            .backgroundColor(ProxyUiColors.chipRest(isProxyUiDark()))
             .borderRadius(8)
             .padding({ left: 6, right: 6, top: 2, bottom: 2 })
         }
@@ -481,28 +482,28 @@ export struct NodeExplorerView {
           Text(nodeDelayText(node.delayMs))
             .fontSize(11)
             .fontWeight(FontWeight.Medium)
-            .fontColor(node.delayMs > 0 ? ProxyUiColors.textSecondary(isNodeDark())
-              : ProxyUiColors.textTertiary(isNodeDark()))
+            .fontColor(node.delayMs > 0 ? ProxyUiColors.textSecondary(isProxyUiDark())
+              : ProxyUiColors.textTertiary(isProxyUiDark()))
             .maxLines(1)
         }
         .padding({ left: 7, right: 7, top: 3, bottom: 3 })
         .borderRadius(8)
-        .backgroundColor(ProxyUiColors.chipRest(isNodeDark()))
+        .backgroundColor(ProxyUiColors.chipRest(isProxyUiDark()))
         .alignItems(VerticalAlign.Center)
 
         if (node.name === this.activeNodeName) {
           Text('✓')
             .fontSize(14)
             .fontWeight(FontWeight.Bold)
-            .fontColor(ProxyUiColors.success(isNodeDark()))
+            .fontColor(ProxyUiColors.success(isProxyUiDark()))
             .width(20)
         } else {
           // Ping affordance: tap the 测 icon to trigger a single-node probe.
           Text('测')
             .fontSize(11)
             .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.primary(isNodeDark()))
-            .backgroundColor(ProxyUiColors.primarySoft(isNodeDark()))
+            .fontColor(ProxyUiColors.primary(isProxyUiDark()))
+            .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
             .borderRadius(13)
             .width(26)
             .height(26)
@@ -518,11 +519,11 @@ export struct NodeExplorerView {
     .padding({ left: 10, right: 8, top: 6, bottom: 6 })
     .borderRadius(10)
     .backgroundColor(node.name === this.activeNodeName
-      ? ProxyUiColors.primarySoft(isNodeDark()) : ProxyUiColors.field(isNodeDark()))
+      ? ProxyUiColors.primarySoft(isProxyUiDark()) : ProxyUiColors.field(isProxyUiDark()))
     .border({
       width: node.name === this.activeNodeName ? 1 : 0.5,
       color: node.name === this.activeNodeName
-        ? ProxyUiColors.primary(isNodeDark()) : ProxyUiColors.divider(isNodeDark())
+        ? ProxyUiColors.primary(isProxyUiDark()) : ProxyUiColors.divider(isProxyUiDark())
     })
     .accessibilityText('节点 ' + node.name + '，延迟 ' + nodeDelayText(node.delayMs)
       + (node.name === this.activeNodeName ? '，当前出口，点按查看' : '，点按选择，长按测速'))
@@ -538,8 +539,8 @@ export struct NodeExplorerView {
       TextInput({ placeholder: '搜索节点名 / 地区 / 协议...', text: this.searchText })
         .fontSize(13)
         .height(38)
-        .backgroundColor(ProxyUiColors.field(isNodeDark()))
-        .fontColor(ProxyUiColors.text(isNodeDark()))
+        .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
+        .fontColor(ProxyUiColors.text(isProxyUiDark()))
         .borderRadius(10)
         .onChange((value: string) => {
           this.searchText = value;
@@ -566,7 +567,7 @@ export struct NodeExplorerView {
       Row({ space: 8 }) {
         Text('仅看可用')
           .fontSize(12)
-          .fontColor(ProxyUiColors.text(isNodeDark()))
+          .fontColor(ProxyUiColors.text(isProxyUiDark()))
         Toggle({ type: ToggleType.Switch, isOn: this.availableOnly })
           .accessibilityText('仅看可用开关' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
           .onChange((on: boolean) => {
@@ -594,7 +595,7 @@ export struct NodeExplorerView {
       if (this.resultCount === 0) {
         Text('暂无节点')
           .fontSize(13)
-          .fontColor(ProxyUiColors.textSecondary(isNodeDark()))
+          .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
           .width('100%')
           .padding(20)
           .textAlign(TextAlign.Center)
@@ -619,11 +620,6 @@ export struct NodeExplorerView {
   }
 }
 
-/** Local dark helper. */
-export function isNodeDark(): boolean {
-  return AppStorage.get<boolean>('proxyUiDarkMode') === true;
-}
-
 /**
  * Node row delay text. Loaded-but-unprobed nodes carry delayMs 0 and failed
  * probes carry -1; both are unmeasured, so they render a calm `未测速`
@@ -642,16 +638,16 @@ function nodeDelayText(delayMs: number): string {
  */
 function latencyDotColor(delayMs: number): string {
   if (delayMs < 0) {
-    return ProxyUiColors.neutralDot(isNodeDark());
+    return ProxyUiColors.neutralDot(isProxyUiDark());
   }
   if (delayMs === 0) {
-    return ProxyUiColors.danger(isNodeDark());
+    return ProxyUiColors.danger(isProxyUiDark());
   }
   if (delayMs < 150) {
-    return ProxyUiColors.success(isNodeDark());
+    return ProxyUiColors.success(isProxyUiDark());
   }
   if (delayMs < 350) {
-    return ProxyUiColors.warn(isNodeDark());
+    return ProxyUiColors.warn(isProxyUiDark());
   }
-  return isNodeDark() ? '#FB923C' : '#EA580C';
+  return isProxyUiDark() ? '#FB923C' : '#EA580C';
 }

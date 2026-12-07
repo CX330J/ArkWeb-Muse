@@ -38,6 +38,26 @@ const DOWNLOAD_SUBDIR: string = 'web_download';
 let nextEmitterBaseId: number = 77000;
 
 /**
+ * Redacted catch summary: BusinessError numeric code + message only.
+ *
+ * NEVER JSON.stringify a raw error here: a download failure payload can embed
+ * the source URL (with its signed query) or the local temp path, and neither
+ * belongs in the system log.
+ */
+function describeCatchError(err: Object): string {
+  const be: BusinessError = err as BusinessError;
+  const code: number = typeof be.code === 'number' ? be.code : 0;
+  const message: string = typeof be.message === 'string' ? be.message : '';
+  if (message.length > 0) {
+    return 'code=' + code.toString() + ', ' + message;
+  }
+  if (err instanceof Error) {
+    return 'name=' + err.name;
+  }
+  return 'code=' + code.toString();
+}
+
+/**
  * Pure filename sanitizer + path builder (B2).
  * - strips /\:*?"<>| plus control chars (prevents separator injection),
  * - collapses/neutralizes `..` segments (prevents path traversal),
@@ -130,14 +150,14 @@ export async function streamCopyFile(srcPath: string, dstUri: string): Promise<v
       try {
         fileIo.closeSync(srcFile);
       } catch (err) {
-        console.warn(TAG + ' close src failed: ' + JSON.stringify(err));
+        console.warn(TAG + ' close src failed: ' + describeCatchError(err));
       }
     }
     if (dstFile !== null) {
       try {
         fileIo.closeSync(dstFile);
       } catch (err) {
-        console.warn(TAG + ' close dst failed: ' + JSON.stringify(err));
+        console.warn(TAG + ' close dst failed: ' + describeCatchError(err));
       }
     }
   }
@@ -166,10 +186,10 @@ function deleteQuietly(path: string): void {
   }
   try {
     fileIo.unlink(path).catch((err: BusinessError) => {
-      console.warn(TAG + ' unlink failed: ' + path + ' code=' + err.code);
+      console.warn(TAG + ' unlink failed: code=' + err.code);
     });
   } catch (err) {
-    console.warn(TAG + ' unlink threw: ' + JSON.stringify(err));
+    console.warn(TAG + ' unlink threw: ' + describeCatchError(err));
   }
 }
 
@@ -431,7 +451,7 @@ export class WebDownloadCoordinator {
         this.callbacksBound = true;
       }
     } catch (err) {
-      console.error(TAG + ' attachToController failed: ' + JSON.stringify(err));
+      console.error(TAG + ' attachToController failed: ' + describeCatchError(err));
     }
   }
 
@@ -462,7 +482,7 @@ export class WebDownloadCoordinator {
         item.start(this.currentTempPath);
         this.postState(DOWNLOAD_STATE_DOWNLOADING);
       } catch (err) {
-        console.error(TAG + ' onBeforeDownload failed: ' + JSON.stringify(err));
+        console.error(TAG + ' onBeforeDownload failed: ' + describeCatchError(err));
         this.postState(DOWNLOAD_STATE_FAILED);
       }
     });
@@ -474,7 +494,7 @@ export class WebDownloadCoordinator {
           this.postProgress(pct);
         }
       } catch (err) {
-        console.warn(TAG + ' onDownloadUpdated failed: ' + JSON.stringify(err));
+        console.warn(TAG + ' onDownloadUpdated failed: ' + describeCatchError(err));
       }
     });
     this.delegate.onDownloadFailed((item: webview.WebDownloadItem) => {
@@ -531,7 +551,7 @@ export class WebDownloadCoordinator {
       }
       await streamCopyFile(tempPath, uris[0]);
     } catch (err) {
-      console.error(TAG + ' saveCompletedFile failed: ' + JSON.stringify(err));
+      console.error(TAG + ' saveCompletedFile failed: ' + describeCatchError(err));
     } finally {
       deleteQuietly(tempPath);
       this.clearSession();
@@ -545,7 +565,7 @@ export class WebDownloadCoordinator {
       try {
         item.cancel();
       } catch (err) {
-        console.warn(TAG + ' cancel failed: ' + JSON.stringify(err));
+        console.warn(TAG + ' cancel failed: ' + describeCatchError(err));
       }
     }
     this.deleteTempQuietly();
@@ -562,7 +582,7 @@ export class WebDownloadCoordinator {
     try {
       emitter.emit<number>(DOWNLOAD_PROGRESS_EVENT_ID, { data: percent });
     } catch (err) {
-      console.warn(TAG + ' emit progress failed: ' + JSON.stringify(err));
+      console.warn(TAG + ' emit progress failed: ' + describeCatchError(err));
     }
   }
 
@@ -570,7 +590,7 @@ export class WebDownloadCoordinator {
     try {
       emitter.emit<number>(DOWNLOAD_STATE_EVENT_ID, { data: state });
     } catch (err) {
-      console.warn(TAG + ' emit state failed: ' + JSON.stringify(err));
+      console.warn(TAG + ' emit state failed: ' + describeCatchError(err));
     }
   }
 }

@@ -2,11 +2,12 @@
  * ProxyUiWidgets.ets — small shared building blocks for the proxy/advanced
  * tabs (Gemini-style clean, pragmatic cards; zero glow gimmicks).
  *
- * All widgets read the dark flag via AppStorage `proxyUiDarkMode` so they
- * stay in sync with the shell theme without Worker 7 dependencies.
+ * All widgets read the dark flag through the single-source `isProxyUiDark()`
+ * helper in ProxyUiModels, so they stay in sync with the shell theme without
+ * Worker 7 dependencies.
  */
 
-import { ProxyUiColors, isNeutralStatusColor } from './ProxyUiModels';
+import { ProxyUiColors, isNeutralStatusColor, isProxyUiDark } from './ProxyUiModels';
 
 /** Minimum touch target per HarmonyOS UX guidance. */
 export const MIN_TOUCH_VP: number = 44;
@@ -25,10 +26,10 @@ export struct FilterChip {
     Text(this.label)
       .fontSize(12)
       .fontWeight(this.selected ? FontWeight.Medium : FontWeight.Normal)
-      .fontColor(this.selected ? ProxyUiColors.chipSelectedText(isProxyUiDarkLocal())
-        : ProxyUiColors.chipRestText(isProxyUiDarkLocal()))
-      .backgroundColor(this.selected ? ProxyUiColors.chipSelected(isProxyUiDarkLocal())
-        : ProxyUiColors.chipRest(isProxyUiDarkLocal()))
+      .fontColor(this.selected ? ProxyUiColors.chipSelectedText(isProxyUiDark())
+        : ProxyUiColors.chipRestText(isProxyUiDark()))
+      .backgroundColor(this.selected ? ProxyUiColors.chipSelected(isProxyUiDark())
+        : ProxyUiColors.chipRest(isProxyUiDark()))
       .borderRadius(8)
       .height(30)
       .padding({ left: 11, right: 11 })
@@ -79,19 +80,19 @@ export struct SegmentedBar {
   }
 
   private trackColor(): string {
-    return isProxyUiDarkLocal() ? '#111317' : '#ECEEF2';
+    return isProxyUiDark() ? '#111317' : '#ECEEF2';
   }
 
   private activeBackground(): string {
     if (this.neutralActive) {
-      return isProxyUiDarkLocal() ? '#272D38' : '#FFFFFF';
+      return isProxyUiDark() ? '#272D38' : '#FFFFFF';
     }
-    return ProxyUiColors.chipSelected(isProxyUiDarkLocal());
+    return ProxyUiColors.chipSelected(isProxyUiDark());
   }
 
   private activeTextColor(): string {
     if (this.neutralActive) {
-      return ProxyUiColors.text(isProxyUiDarkLocal());
+      return ProxyUiColors.text(isProxyUiDark());
     }
     return '#FFFFFF';
   }
@@ -104,7 +105,7 @@ export struct SegmentedBar {
           .fontWeight(this.selectedValue === option.value
             ? FontWeight.Medium : FontWeight.Normal)
           .fontColor(this.selectedValue === option.value ? this.activeTextColor()
-            : ProxyUiColors.textSecondary(isProxyUiDarkLocal()))
+            : ProxyUiColors.textSecondary(isProxyUiDark()))
           .backgroundColor(this.selectedValue === option.value
             ? this.activeBackground() : Color.Transparent)
           .borderRadius(8)
@@ -147,9 +148,9 @@ export struct StatusPill {
   private neutralSurfaceColor(): string {
     // Delay pills sit on a slightly cooler neutral than idle state pills.
     if (this.text === '未测速') {
-      return ProxyUiColors.neutralSurfaceAlt(isProxyUiDarkLocal());
+      return ProxyUiColors.neutralSurfaceAlt(isProxyUiDark());
     }
-    return ProxyUiColors.neutralSurface(isProxyUiDarkLocal());
+    return ProxyUiColors.neutralSurface(isProxyUiDark());
   }
 
   build() {
@@ -157,11 +158,11 @@ export struct StatusPill {
       Circle()
         .width(8)
         .height(8)
-        .fill(this.isNeutral() ? ProxyUiColors.neutralDot(isProxyUiDarkLocal()) : this.dotColor)
+        .fill(this.isNeutral() ? ProxyUiColors.neutralDot(isProxyUiDark()) : this.dotColor)
       Text(this.text)
         .fontSize(11)
         .fontWeight(FontWeight.Medium)
-        .fontColor(this.isNeutral() ? ProxyUiColors.neutralText(isProxyUiDarkLocal())
+        .fontColor(this.isNeutral() ? ProxyUiColors.neutralText(isProxyUiDark())
           : (this.solid ? '#FFFFFF' : this.dotColor))
     }
     .padding({ left: 9, right: 9, top: 3, bottom: 3 })
@@ -187,12 +188,12 @@ export struct SettingRow {
     Column() {
       Text(this.label)
         .fontSize(13)
-        .fontColor(ProxyUiColors.text(isProxyUiDarkLocal()))
+        .fontColor(ProxyUiColors.text(isProxyUiDark()))
       if (this.hint.length > 0) {
         Text(this.hint)
           .fontSize(11)
           .fontColor(this.hintColor.length > 0 ? this.hintColor
-            : ProxyUiColors.textTertiary(isProxyUiDarkLocal()))
+            : ProxyUiColors.textTertiary(isProxyUiDark()))
           .margin({ top: 2 })
       }
     }
@@ -214,11 +215,11 @@ export struct ToggleRow {
       Column() {
         Text(this.label)
           .fontSize(13)
-          .fontColor(ProxyUiColors.text(isProxyUiDarkLocal()))
+          .fontColor(ProxyUiColors.text(isProxyUiDark()))
         if (this.hint.length > 0) {
           Text(this.hint)
             .fontSize(11)
-            .fontColor(ProxyUiColors.textTertiary(isProxyUiDarkLocal()))
+            .fontColor(ProxyUiColors.textTertiary(isProxyUiDark()))
             .margin({ top: 2 })
         }
       }
@@ -251,11 +252,11 @@ export struct NumberFieldRow {
       Column() {
         Text(this.label)
           .fontSize(13)
-          .fontColor(ProxyUiColors.text(isProxyUiDarkLocal()))
+          .fontColor(ProxyUiColors.text(isProxyUiDark()))
         if (this.hint.length > 0) {
           Text(this.hint)
             .fontSize(11)
-            .fontColor(ProxyUiColors.textTertiary(isProxyUiDarkLocal()))
+            .fontColor(ProxyUiColors.textTertiary(isProxyUiDark()))
             .margin({ top: 2 })
         }
       }
@@ -268,8 +269,8 @@ export struct NumberFieldRow {
         .height(36)
         .fontSize(13)
         .textAlign(TextAlign.Center)
-        .backgroundColor(ProxyUiColors.field(isProxyUiDarkLocal()))
-        .fontColor(ProxyUiColors.text(isProxyUiDarkLocal()))
+        .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
+        .fontColor(ProxyUiColors.text(isProxyUiDark()))
         .borderRadius(8)
         .onChange((value: string) => this.onFieldChange(value))
     }
@@ -295,11 +296,11 @@ export struct WeightSliderRow {
       Row() {
         Text(this.label)
           .fontSize(13)
-          .fontColor(ProxyUiColors.text(isProxyUiDarkLocal()))
+          .fontColor(ProxyUiColors.text(isProxyUiDark()))
           .layoutWeight(1)
         Text(this.weightValue.toString() + ' → ' + this.normalizedPct.toString() + '%')
           .fontSize(11)
-          .fontColor(ProxyUiColors.primary(isProxyUiDarkLocal()))
+          .fontColor(ProxyUiColors.primary(isProxyUiDark()))
           .fontWeight(FontWeight.Medium)
       }
       .width('100%')
@@ -312,9 +313,9 @@ export struct WeightSliderRow {
         style: SliderStyle.OutSet
       })
         .width('100%')
-        .trackColor(ProxyUiColors.field(isProxyUiDarkLocal()))
-        .selectedColor(ProxyUiColors.primary(isProxyUiDarkLocal()))
-        .blockColor(ProxyUiColors.primary(isProxyUiDarkLocal()))
+        .trackColor(ProxyUiColors.field(isProxyUiDark()))
+        .selectedColor(ProxyUiColors.primary(isProxyUiDark()))
+        .blockColor(ProxyUiColors.primary(isProxyUiDark()))
         .constraintSize({ minHeight: MIN_TOUCH_VP })
         .onChange((value: number, mode: SliderChangeMode) => {
           if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
@@ -344,8 +345,8 @@ export struct PrimaryButton {
       .fontSize(13)
       .fontWeight(FontWeight.Medium)
       .fontColor('#FFFFFF')
-      .backgroundColor(this.isEnabled ? ProxyUiColors.chipSelected(isProxyUiDarkLocal())
-        : ProxyUiColors.divider(isProxyUiDarkLocal()))
+      .backgroundColor(this.isEnabled ? ProxyUiColors.chipSelected(isProxyUiDark())
+        : ProxyUiColors.divider(isProxyUiDark()))
       .borderRadius(8)
       .height(36)
       .width('100%')
@@ -365,8 +366,8 @@ export struct GhostButton {
     Button(this.label)
       .fontSize(12)
       .fontWeight(FontWeight.Medium)
-      .fontColor(ProxyUiColors.primary(isProxyUiDarkLocal()))
-      .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDarkLocal()))
+      .fontColor(ProxyUiColors.primary(isProxyUiDark()))
+      .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
       .borderRadius(8)
       .height(32)
       .constraintSize({ minWidth: 32 })
@@ -386,8 +387,8 @@ export struct DangerGhostButton {
     Button(this.label)
       .fontSize(12)
       .fontWeight(FontWeight.Medium)
-      .fontColor(ProxyUiColors.danger(isProxyUiDarkLocal()))
-      .backgroundColor(ProxyUiColors.dangerSoft(isProxyUiDarkLocal()))
+      .fontColor(ProxyUiColors.danger(isProxyUiDark()))
+      .backgroundColor(ProxyUiColors.dangerSoft(isProxyUiDark()))
       .borderRadius(8)
       .height(32)
       .constraintSize({ minWidth: 32 })
@@ -409,15 +410,15 @@ export struct ErrorBanner {
       Text('!')
         .fontSize(13)
         .fontWeight(FontWeight.Bold)
-        .fontColor(ProxyUiColors.danger(isProxyUiDarkLocal()))
+        .fontColor(ProxyUiColors.danger(isProxyUiDark()))
         .width(20)
         .height(20)
         .borderRadius(10)
-        .backgroundColor(ProxyUiColors.dangerSoft(isProxyUiDarkLocal()))
+        .backgroundColor(ProxyUiColors.dangerSoft(isProxyUiDark()))
         .textAlign(TextAlign.Center)
       Text(this.message)
         .fontSize(12)
-        .fontColor(ProxyUiColors.danger(isProxyUiDarkLocal()))
+        .fontColor(ProxyUiColors.danger(isProxyUiDark()))
         .layoutWeight(1)
         .maxLines(3)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -425,15 +426,7 @@ export struct ErrorBanner {
     .width('100%')
     .padding(10)
     .borderRadius(10)
-    .backgroundColor(ProxyUiColors.dangerSoft(isProxyUiDarkLocal()))
+    .backgroundColor(ProxyUiColors.dangerSoft(isProxyUiDark()))
     .alignItems(VerticalAlign.Center)
   }
-}
-
-// ---------------------------------------------------------------------------
-// Dark helper local re-export (keeps this file dependency-light)
-// ---------------------------------------------------------------------------
-
-export function isProxyUiDarkLocal(): boolean {
-  return AppStorage.get<boolean>('proxyUiDarkMode') === true;
 }

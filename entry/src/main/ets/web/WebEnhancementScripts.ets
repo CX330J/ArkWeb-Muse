@@ -7,6 +7,12 @@
  * `ScriptItem.scriptRules` limiting them to the Muse web origins.
  */
 
+import {
+  SESSION_COOLDOWN_MS,
+  TAG_COOLDOWN_MS,
+  TITLE_STARTUP_GRACE_MS
+} from '../core/notifications/NotificationModels';
+
 /** Default script rule list — Muse web origins only. */
 export const DEFAULT_SCRIPT_RULES: Array<string> = ['https://muse.ai', 'https://*.muse.ai'];
 
@@ -73,8 +79,11 @@ const HOVER_FIX_JS_BODY: string =
  *    `bridge.isEnabled()` (no unconditional 'granted' lie).
  *  - `close()` asks the native side to cancel the matching tag.
  *  - A targeted `<title>` observer records a baseline, ignores the first
- *    1500 ms after load, only reports while backgrounded (`!isForeground()`
- *    or `document.hidden`), and throttles 1500 ms/tag + 5000 ms/session.
+ *    TITLE_STARTUP_GRACE_MS after load, only reports while backgrounded
+ *    (`!isForeground()` or `document.hidden`), and throttles
+ *    TAG_COOLDOWN_MS/tag + SESSION_COOLDOWN_MS/session. Those three values
+ *    are imported from NotificationModels so the JS shim and the native
+ *    NotificationThrottle can never drift apart.
  *    The observer is bound directly to the `<title>` element (childList +
  *    characterData + subtree) instead of the whole `<head>` subtree, so
  *    `<style>`/`<link>`/`<meta>` churn never schedules a title check. A
@@ -162,8 +171,8 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'lastTitle=title;' +
   'if(now<graceUntil){return;}' +
   'if(isForeground()&&document.hidden!==true){return;}' +
-  'if(now-lastTagNotifyAt<1500){return;}' +
-  'if(now-lastSessionNotifyAt<5000){return;}' +
+  'if(now-lastTagNotifyAt<' + TAG_COOLDOWN_MS.toString() + '){return;}' +
+  'if(now-lastSessionNotifyAt<' + SESSION_COOLDOWN_MS.toString() + '){return;}' +
   'lastTagNotifyAt=now;lastSessionNotifyAt=now;' +
   'post(buildPayload(title,"",titleTag,{data:{sessionId:titleTag,kind:"chat"}}));' +
   '}catch(e){}};' +
@@ -207,7 +216,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '}catch(e){}};' +
   'var installTitleObserver=function(){try{' +
   'lastTitle=safeText(document.title).replace(/^\\s+|\\s+$/g,"");' +
-  'graceUntil=Date.now()+1500;' +
+  'graceUntil=Date.now()+' + TITLE_STARTUP_GRACE_MS.toString() + ';' +
   'if(typeof MutationObserver!=="function"){return;}' +
   'bindTitleObserver();bindHeadObserver();' +
   '}catch(e){}};' +
