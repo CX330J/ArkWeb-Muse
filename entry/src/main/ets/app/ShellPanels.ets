@@ -458,6 +458,9 @@ export struct OAuthSheetHost {
   @Prop isIncognito: boolean = false;
   @Prop isDark: boolean = false;
   @Prop popupUrl: string = '';
+  /** True for plain links: the sheet loads popupUrl itself on attach. */
+  @Prop loadUrlOnAttach: boolean = false;
+  /** Plain (non-@Prop) so the EXACT controller reference reaches the Web. */
   popupController: webview.WebviewController = new webview.WebviewController();
   onClose: () => void = (): void => {
   };
@@ -466,6 +469,7 @@ export struct OAuthSheetHost {
     WebOAuthSheet({
       popupController: this.popupController,
       popupUrl: this.popupUrl,
+      loadUrlOnAttach: this.loadUrlOnAttach,
       accountUserAgent: this.fingerprint.userAgent,
       userAgentMetadata: buildArkWebUserAgentMetadata(this.fingerprint),
       isIncognito: this.isIncognito,
@@ -516,6 +520,81 @@ interface PopupVisibilityEvent {
   isVisible: boolean;
 }
 
+/**
+ * Host markers that identify a genuine OAuth/SSO popup. Such a window may
+ * call window.opener / postMessage, so it MUST keep its opener controller
+ * bound; releasing it would break the sign-in handshake.
+ */
+const OAUTH_POPUP_HOST_MARKERS: Array<string> = [
+  'accounts.google.com',
+  'appleid.apple.com',
+  'facebook.com',
+  'meta.com',
+  'github.com',
+  'login.microsoftonline.com',
+  'auth.muse.ai',
+  'oauth'
+];
+
+/** Lowercased hostname of a URL, without userinfo, port, path or query. */
+function extractPopupHost(lowerUrl: string): string {
+  const schemeEnd: number = lowerUrl.indexOf('://');
+  if (schemeEnd < 0) {
+    return '';
+  }
+  let rest: string = lowerUrl.substring(schemeEnd + 3);
+  const slash: number = rest.indexOf('/');
+  if (slash >= 0) {
+    rest = rest.substring(0, slash);
+  }
+  const question: number = rest.indexOf('?');
+  if (question >= 0) {
+    rest = rest.substring(0, question);
+  }
+  const hash: number = rest.indexOf('#');
+  if (hash >= 0) {
+    rest = rest.substring(0, hash);
+  }
+  const at: number = rest.lastIndexOf('@');
+  if (at >= 0) {
+    rest = rest.substring(at + 1);
+  }
+  const colon: number = rest.indexOf(':');
+  if (colon >= 0) {
+    rest = rest.substring(0, colon);
+  }
+  return rest;
+}
+
+/**
+ * True when a window.open target needs its opener left bound: empty /
+ * about:blank windows (the opener script writes the document) and known
+ * OAuth/SSO endpoints. Plain http(s) article links return false — the host
+ * releases the opener with setWebController(null) and the in-app browser
+ * sheet loads the URL itself, which can never deadlock OnWindowNew.
+ */
+export function isOAuthPopupUrl(rawUrl: string): boolean {
+  const trimmed: string = rawUrl.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  const lower: string = trimmed.toLowerCase();
+  if (lower.startsWith('about:')) {
+    return true;
+  }
+  // OAuth flows may live on any path/host (e.g. muse.ai/oauth/...).
+  if (lower.indexOf('oauth') >= 0) {
+    return true;
+  }
+  const host: string = extractPopupHost(lower);
+  for (let i = 0; i < OAUTH_POPUP_HOST_MARKERS.length; i++) {
+    if (host.indexOf(OAUTH_POPUP_HOST_MARKERS[i]) >= 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function emptyMenuActions(): ContextMenuActions {
   const actions: ContextMenuActions = { copyText: '', navigateUrl: '', saveImageUrl: '' };
   return actions;
@@ -551,6 +630,10 @@ export struct MuseWebHostPanel {
 
   @State private oauthVisible: boolean = false;
   @State private oauthUrl: string = '';
+  /** True when the sheet must load oauthUrl itself (plain external link). */
+  @State private oauthLoadOnAttach: boolean = false;
+  /** Keyed remount token: every popup/link gets a fresh sheet + controller. */
+  @State private oauthKey: string = '';
   @State private menuVisible: boolean = false;
   @State private menuKind: ContextMenuKind = ContextMenuKind.NONE;
   @State private menuActions: ContextMenuActions = emptyMenuActions();
@@ -602,11 +685,31 @@ export struct MuseWebHostPanel {
 
   private handleWindowNew(targetUrl: string, isUserTrigger: boolean, handler: ControllerHandler): void {
     const controller: webview.WebviewController = new webview.WebviewController();
-    handler.setWebController(controller);
+    const needsOpener: boolean = isOAuthPopupUrl(targetUrl);
+    if (!needsOpener && (targetUrl.startsWith('http://') || targetUrl.startsWith('https://'))) {
+      // Plain article/external link (target="_blank"): finish the handler
+      // FIRST so Chromium's OnWindowNew wait is released immediately — the
+      // main renderer can never block. The in-app sheet then loads the URL
+      // itself through a freshly attached controller.
+      handler.setWebController(null);
+      this.oauthController = controller;
+      this.oauthUrl = targetUrl;
+      this.oauthLoadOnAttach = true;
+      this.oauthKey = 'inapp_' + Date.now().toString();
+      this.oauthVisible = true;
+      this.onOverlayChange(true);
+      return;
+    }
+    // True OAuth popup (Google / Apple / Meta / GitHub) or about:blank:
+    // the window needs window.opener, so bind the EXACT controller
+    // reference (never a @Prop-decorated copy) before flipping visible.
     this.oauthController = controller;
     this.oauthUrl = targetUrl;
+    this.oauthLoadOnAttach = false;
+    this.oauthKey = 'oauth_' + Date.now().toString();
     this.oauthVisible = true;
     this.onOverlayChange(true);
+    handler.setWebController(controller);
   }
 
   private handleContextMenu(event: OnContextMenuShowEvent): boolean {
@@ -665,17 +768,22 @@ export struct MuseWebHostPanel {
 
   @Builder
   private oauthSheetBuilder() {
-    OAuthSheetHost({
-      fingerprint: this.ui.activeProfile.fingerprint,
-      isIncognito: this.ui.activeProfile.isIncognito,
-      isDark: this.isDark,
-      popupUrl: this.oauthUrl,
-      popupController: this.oauthController,
-      onClose: (): void => {
-        this.oauthVisible = false;
-        this.onOverlayChange(false);
-      }
-    })
+    // Keyed ForEach: each popup/link opens a FRESH OAuthSheetHost + <Web>,
+    // so a second link never reuses a controller whose sheet has closed.
+    ForEach([this.oauthKey], (sheetKey: string) => {
+      OAuthSheetHost({
+        fingerprint: this.ui.activeProfile.fingerprint,
+        isIncognito: this.ui.activeProfile.isIncognito,
+        isDark: this.isDark,
+        popupUrl: this.oauthUrl,
+        loadUrlOnAttach: this.oauthLoadOnAttach,
+        popupController: this.oauthController,
+        onClose: (): void => {
+          this.oauthVisible = false;
+          this.onOverlayChange(false);
+        }
+      })
+    }, (sheetKey: string) => sheetKey)
   }
 
   @Builder
@@ -739,12 +847,14 @@ export struct MuseWebHostPanel {
       .width(1)
       .height(1)
       .opacity(0)
-      .bindSheet($$this.oauthVisible, this.oauthSheetBuilder, {
+      .bindSheet($$this.oauthVisible, (): void => {
+        this.oauthSheetBuilder();
+      }, {
         height: SheetSize.LARGE,
-        dragBar: true,
-        // WebOAuthSheet ships its own × button — no overlapping second X.
         showClose: false,
-        backgroundColor: this.isDark ? '#111317' : '#F4F5F7',
+        dragBar: true,
+        scrollSizeMode: ScrollSizeMode.CONTINUOUS,
+        backgroundColor: this.isDark ? '#171717' : '#FFFFFF',
         onDisappear: (): void => {
           this.oauthVisible = false;
           this.onOverlayChange(false);

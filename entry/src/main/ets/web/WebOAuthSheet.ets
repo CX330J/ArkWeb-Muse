@@ -1,16 +1,23 @@
 /**
- * WebOAuthSheet.ets — pragmatic half-screen sheet for OAuth / SSO popups
- * (Google / Apple / Meta / GitHub sign-in) opened by the host page's
- * onWindowNew / onWindowNewExt handler (HarmonyOS 7 / API 26).
+ * WebOAuthSheet.ets — pragmatic sheet for OAuth / SSO popups and plain
+ * target="_blank" article links opened by the host page's onWindowNew /
+ * onWindowNewExt handler (HarmonyOS 7 / API 26).
  *
  * Contract with the host:
- *   1. Host creates `new webview.WebviewController()` for the popup.
- *   2. Inside its onWindowNew callback it MUST call
- *      `event.handler.setWebController(popupController)` immediately, then
- *      set `popupUrl` / flip `isVisible` to true so this component mounts
- *      with a controller already bound (binding later would block the new
- *      window and stall the popup).
- *   3. Host listens to onRequestClose to hide the sheet; onWindowExit fires
+ *   1. Host creates `new webview.WebviewController()` for the popup and
+ *      passes the EXACT reference. `popupController` is intentionally NOT
+ *      decorated with @Prop: @Prop deep-copies a WebviewController, so the
+ *      <Web> would mount a detached clone while the host bound the original
+ *      to ControllerHandler — Chromium's OnWindowNew wait then deadlocks
+ *      and the whole app freezes.
+ *   2. True OAuth popups (Google / Apple / Meta / GitHub / about:blank)
+ *      need the opener: host calls
+ *      `event.handler.setWebController(popupController)` immediately and
+ *      keeps `loadUrlOnAttach` false (the opener writes into the window).
+ *   3. Plain http(s) links do not need an opener: host calls
+ *      `event.handler.setWebController(null)` immediately and sets
+ *      `loadUrlOnAttach` true so this sheet loads `popupUrl` on attach.
+ *   4. Host listens to onRequestClose to hide the sheet; onWindowExit fires
  *      when the popup closes itself (sign-in finished) and routes here.
  *
  * The inner Web inherits the active account's mobile-US environment: the host
@@ -21,7 +28,14 @@
  *
  * Strict ArkTS: no `any`, no deprecated getContext(), no bare promptAction.
  */
+import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
+import {
+  dispatchExternalScheme,
+  evaluateWebViewLoadIntercept,
+  SchemeActionKind,
+  SchemeDecision
+} from './WebSchemeRouter';
 
 /** Accessibility labels (fixed strings; single-language host). */
 const A11Y_BACK: string = '返回上一页';
@@ -39,12 +53,21 @@ export interface OAuthPopupDescriptor {
 
 @Component
 export struct WebOAuthSheet {
-  /** Controller the host already associated via ControllerHandler. */
-  @Prop popupController: webview.WebviewController = new webview.WebviewController();
+  /**
+   * EXACT controller the host associated via ControllerHandler. Never
+   * decorate this with @Prop/@State: ArkUI would deep-copy the controller,
+   * the <Web> would mount the clone, and OnWindowNew would deadlock.
+   */
+  popupController: webview.WebviewController = new webview.WebviewController();
   /** Popup target URL (informational; the controller is already loading). */
   @Prop popupUrl: string = '';
   /** Optional display title from the host. */
   @Prop popupTitle: string = '';
+  /**
+   * True for plain external/article links whose opener was released with
+   * setWebController(null): load popupUrl once the Web is attached.
+   */
+  @Prop loadUrlOnAttach: boolean = false;
   /** Active account's mobile-US UA (setCustomUserAgent is per web context). */
   @Prop accountUserAgent: string = '';
   /** Active account's UA client hints metadata (may be omitted). */
@@ -58,6 +81,10 @@ export struct WebOAuthSheet {
   @State canGoBack: boolean = false;
   /** Live page title, truncated by the Text itself. */
   @State pageTitle: string = '';
+  /** Last navigation URL — host fallback while a new page has no title yet. */
+  @State currentUrl: string = '';
+  /** Main-frame load progress (0–100); drives the 2vp bar under the top bar. */
+  @State progress: number = 0;
 
   /** Host must close the sheet (mask tap / × button / onWindowExit). */
   onRequestClose: () => void = (): void => {
@@ -103,7 +130,8 @@ export struct WebOAuthSheet {
     if (this.popupTitle.length > 0) {
       return this.popupTitle;
     }
-    const raw: string = this.popupUrl;
+    // Prefer the latest in-sheet navigation over the original popup URL.
+    const raw: string = this.currentUrl.length > 0 ? this.currentUrl : this.popupUrl;
     if (raw.length === 0) {
       return '登录';
     }
@@ -112,6 +140,37 @@ export struct WebOAuthSheet {
     const slashEnd: number = afterScheme.indexOf('/');
     const host: string = slashEnd >= 0 ? afterScheme.substring(0, slashEnd) : afterScheme;
     return host.length === 0 ? '登录' : host;
+  }
+
+  private resolveHostContext(): common.UIAbilityContext | null {
+    try {
+      const ctx: common.Context | undefined = this.getUIContext().getHostContext();
+      return ctx === undefined ? null : ctx as common.UIAbilityContext;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  /**
+   * Sheet-local navigation policy: every renderable http(s)/about/blob/data
+   * navigation renders in place; tel:/mailto:/sms: and known app schemes are
+   * handed to the system; javascript: and unknown schemes are refused.
+   * Returns true to abort the navigation.
+   */
+  private handleLoadIntercept(requestUrl: string): boolean {
+    const decision: SchemeDecision = evaluateWebViewLoadIntercept(requestUrl);
+    if (decision.action === SchemeActionKind.BLOCK_UNSAFE) {
+      return true;
+    }
+    if (decision.action === SchemeActionKind.ALLOW_IN_WEB) {
+      return false;
+    }
+    const context: common.UIAbilityContext | null = this.resolveHostContext();
+    if (context === null) {
+      return true;
+    }
+    dispatchExternalScheme(context, decision);
+    return true;
   }
 
   private goBack(): void {
@@ -190,6 +249,16 @@ export struct WebOAuthSheet {
       .padding({ left: 8, right: 8 })
       .alignItems(VerticalAlign.Center)
 
+      // Sleek 2vp load indicator: only while a page is actively loading.
+      if (this.progress > 0 && this.progress < 100) {
+        Progress({ value: this.progress, total: 100, type: ProgressType.Linear })
+          .width('100%')
+          .height(2)
+          .style({ strokeWidth: 2 })
+          .color(this.isDark ? '#4C8DFF' : '#0A59F7')
+          .backgroundColor(Color.Transparent)
+      }
+
       Divider()
         .color(this.themeDivider())
         .strokeWidth(1)
@@ -221,6 +290,15 @@ export struct WebOAuthSheet {
             } catch (err) {
               console.warn('WebOAuthSheet setCustomUserAgent failed: ' + JSON.stringify(err));
             }
+            // Plain external/article links released the opener with
+            // setWebController(null): load the target here, in-sheet.
+            if (this.loadUrlOnAttach && this.popupUrl.length > 0) {
+              try {
+                this.popupController.loadUrl(this.popupUrl);
+              } catch (err) {
+                console.error('WebOAuthSheet loadUrl(onAttach) failed: ' + JSON.stringify(err));
+              }
+            }
             this.syncBackState();
             this.onSheetWebAttached(this.popupController);
           })
@@ -229,8 +307,27 @@ export struct WebOAuthSheet {
               this.pageTitle = event.title;
             }
           })
+          .onProgressChange((event: OnProgressChangeEvent) => {
+            this.progress = event.newProgress;
+          })
+          .onPageBegin((event: OnPageBeginEvent) => {
+            this.pageTitle = '';
+            if (event && event.url && event.url.length > 0) {
+              this.currentUrl = event.url;
+            }
+          })
           .onPageEnd(() => {
             this.syncBackState();
+          })
+          .onLoadIntercept((event: OnLoadInterceptEvent) => {
+            try {
+              // Never abort http(s): redirects through SSO / CDN hosts must
+              // render in-sheet. tel:/mailto:/app schemes hand off; only
+              // javascript: and unknown schemes are swallowed.
+              return this.handleLoadIntercept(event.data.getRequestUrl());
+            } catch (err) {
+              return false;
+            }
           })
           .multiWindowAccess(true)
           .allowWindowOpenMethod(true)
