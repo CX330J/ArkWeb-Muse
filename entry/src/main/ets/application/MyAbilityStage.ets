@@ -15,13 +15,18 @@ import { webview } from '@kit.ArkWeb';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { CoreServices } from '../core/CoreServices';
 import { appLogger } from '../core/logging/SafeLogger';
-import {
-  MUSE_HOME_URL,
-  WEB_CONNECTION_TIMEOUT_S,
-  WEB_SOCKET_IDLE_TIMEOUT_S
-} from '../core/constants/AppConfig';
+import { WEB_CONNECTION_TIMEOUT_S, WEB_SOCKET_IDLE_TIMEOUT_S } from '../core/constants/AppConfig';
+import { prewarmMuseOrigins } from '../web/WebLifecycle';
 
 const TAG: string = 'ArkWebMuseStage';
+
+/**
+ * Process-global guard. `initializeWebEngine` is documented to take effect
+ * globally and to be needed only once per application lifecycle; the guard
+ * also makes a defensive re-entry (multi-AbilityStage test harness, hot
+ * reload) a no-op instead of a second engine boot.
+ */
+let webEngineInitialized: boolean = false;
 
 export default class MyAbilityStage extends AbilityStage {
   onCreate(): void {
@@ -44,15 +49,26 @@ export default class MyAbilityStage extends AbilityStage {
   /**
    * Boots the web engine on the main thread, once, and enables
    * BackForwardCache for native-embed and media-take-over pages.
+   *
+   * `initializeWebEngine` loads libarkweb.so ahead of the first <Web>
+   * attach and lets ArkWeb auto-preconnect frequently visited origins.
+   * AbilityStage.onCreate is a main-thread callback, as required by the
+   * API; the module guard keeps the call idempotent.
    */
   private warmUpWebEngine(): void {
-    try {
-      webview.WebviewController.initializeWebEngine();
-      appLogger.info(TAG, 'web engine initialized');
-    } catch (err) {
-      appLogger.errorObject(TAG, 'web engine init exception', err as Object);
+    if (!webEngineInitialized) {
+      try {
+        webview.WebviewController.initializeWebEngine();
+        webEngineInitialized = true;
+        appLogger.info(TAG, 'web engine initialized');
+      } catch (err) {
+        appLogger.errorObject(TAG, 'web engine init exception', err as Object);
+      }
     }
     try {
+      // API 26 signature is enableBackForwardCache(features:
+      // BackForwardCacheSupportedFeatures), not a pair of booleans; both
+      // flags are enabled here.
       const features: webview.BackForwardCacheSupportedFeatures =
         new webview.BackForwardCacheSupportedFeatures();
       features.nativeEmbed = true;
@@ -133,12 +149,23 @@ export default class MyAbilityStage extends AbilityStage {
       appLogger.errorObject(TAG, 'enableAdvancedSecurityMode exception', err as Object);
     }
 
-    // Preconnect sockets to the muse.ai home page ahead of first load.
+    // DNS + TCP + TLS preconnect for both Muse origins before the first
+    // <Web> even mounts (muse.ai × 4 sockets, auth.muse.ai × 2). The helper
+    // debounces re-warms from tab switches and page ends, so this startup
+    // pass is not repeated needlessly.
     try {
-      webview.WebviewController.prepareForPageLoad(MUSE_HOME_URL, true, 4);
-      appLogger.info(TAG, 'preconnect prepared for ' + MUSE_HOME_URL);
+      const prewarmed: boolean = prewarmMuseOrigins();
+      appLogger.info(TAG, prewarmed
+        ? 'preconnect prepared for muse.ai + auth.muse.ai'
+        : 'preconnect debounced (already warm)');
     } catch (err) {
-      appLogger.errorObject(TAG, 'prepareForPageLoad exception', err as Object);
+      appLogger.errorObject(TAG, 'prewarmMuseOrigins exception', err as Object);
     }
+
+    // HTTP cache policy: the engine disk/memory cache is kept warm by the
+    // per-<Web> `cacheMode(CacheMode.Default)` in MuseWebHost (static JS
+    // bundles, avatars, images). It is intentionally NOT cleared here:
+    // per-account Cookie/localStorage isolation is owned by SessionIsolator
+    // and does not depend on wiping the shared HTTP cache.
   }
 }

@@ -1,10 +1,14 @@
 /**
- * WebLifecycle.ets — renderer-crash recovery, BFCache tuning, engine prewarm.
+ * WebLifecycle.ets — renderer-crash recovery, BFCache tuning, engine prewarm,
+ * web performance timing, scroll-smoothness hinting and bridge policy.
  *
- * Pure, unit-testable policy logic (RenderRecoveryPolicy) plus thin
- * try/catch-guarded helpers around verified `webview.WebviewController`
+ * Pure, unit-testable policy logic (RenderRecoveryPolicy, WebPerfBudget)
+ * plus thin try/catch-guarded helpers around verified `webview.WebviewController`
  * APIs (`setBackForwardCacheOptions` WV:4651, static
  * `prepareForPageLoad` WV:3843, static `enableBackForwardCache` WV:4641).
+ *
+ * Everything in this file is UI-free so the local/ohos Hypium suites can
+ * exercise it without an ArkUI tree.
  */
 import { webview } from '@kit.ArkWeb';
 
@@ -145,20 +149,82 @@ export class RenderRecoveryPolicy {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Back/forward cache policy (verified against API 26 @ohos.web.webview.d.ts)
+// ---------------------------------------------------------------------------
+
+/** Default pages kept alive in the back/forward cache (d.ts max is 50). */
+export const BF_CACHE_DEFAULT_SIZE: number = 6;
+/** Default back/forward cache lifetime in seconds. */
+export const BF_CACHE_DEFAULT_TTL_SEC: number = 600;
+/** BackForwardCacheOptions.size valid range (d.ts: default 1, max 50). */
+export const BF_CACHE_MIN_SIZE: number = 1;
+export const BF_CACHE_MAX_SIZE: number = 50;
+/** Conservative TTL bounds: 1 second .. 7 days. */
+export const BF_CACHE_MIN_TTL_SEC: number = 1;
+export const BF_CACHE_MAX_TTL_SEC: number = 604800;
+
+/** Sanitized BackForwardCacheOptions payload (pure, unit-testable). */
+export interface BfCacheSettings {
+  size: number;
+  timeToLive: number;
+}
+
+/** Clamp a requested page count into the engine-supported range. */
+export function clampBfCacheSize(size: number): number {
+  if (!Number.isFinite(size)) {
+    return BF_CACHE_DEFAULT_SIZE;
+  }
+  const floored: number = Math.floor(size);
+  if (floored < BF_CACHE_MIN_SIZE) {
+    return BF_CACHE_MIN_SIZE;
+  }
+  if (floored > BF_CACHE_MAX_SIZE) {
+    return BF_CACHE_MAX_SIZE;
+  }
+  return floored;
+}
+
+/** Clamp a requested cache lifetime into a safe range. */
+export function clampBfCacheTtlSec(ttlSec: number): number {
+  if (!Number.isFinite(ttlSec)) {
+    return BF_CACHE_DEFAULT_TTL_SEC;
+  }
+  const floored: number = Math.floor(ttlSec);
+  if (floored < BF_CACHE_MIN_TTL_SEC) {
+    return BF_CACHE_MIN_TTL_SEC;
+  }
+  if (floored > BF_CACHE_MAX_TTL_SEC) {
+    return BF_CACHE_MAX_TTL_SEC;
+  }
+  return floored;
+}
+
+/** Resolve a requested size/TTL pair into engine-safe values. */
+export function resolveBfCacheSettings(size: number, ttlSec: number): BfCacheSettings {
+  const settings: BfCacheSettings = {
+    size: clampBfCacheSize(size),
+    timeToLive: clampBfCacheTtlSec(ttlSec)
+  };
+  return settings;
+}
+
 /**
  * Apply back/forward cache options to the controller safely. Missing
  * back-forward cache support (older engine) throws BusinessError; the
  * helper swallows it — smoothness tuning must never break page load.
+ * Defaults: 6 pages / 600 s (API 26 defaults are 1 page / 600 s).
  */
 export function configureControllerPerformance(
   controller: webview.WebviewController,
-  bfCacheSize: number,
-  bfCacheTtlSec: number
+  bfCacheSize: number = BF_CACHE_DEFAULT_SIZE,
+  bfCacheTtlSec: number = BF_CACHE_DEFAULT_TTL_SEC
 ): void {
   try {
+    const settings: BfCacheSettings = resolveBfCacheSettings(bfCacheSize, bfCacheTtlSec);
     const options: webview.BackForwardCacheOptions = new webview.BackForwardCacheOptions();
-    options.size = bfCacheSize;
-    options.timeToLive = bfCacheTtlSec;
+    options.size = settings.size;
+    options.timeToLive = settings.timeToLive;
     controller.setBackForwardCacheOptions(options);
   } catch (err) {
     // BackForwardCache unavailable or parameters rejected — non-fatal.
@@ -195,4 +261,360 @@ export function prewarmOrigin(url: string, sockets: number): void {
   } catch (err) {
     // Invalid URL or socket count — prewarm is best-effort only.
   }
+}
+
+// ---------------------------------------------------------------------------
+// Muse origin prewarm with debounce
+// ---------------------------------------------------------------------------
+
+/** One origin preconnect target. */
+export interface PrewarmTarget {
+  url: string;
+  sockets: number;
+}
+
+/**
+ * Origins preconnected before the first <Web> mount. Socket counts are
+ * deliberately modest (HTTP/2 multiplexes the rest) and mirror the
+ * prepareForPageLoad recommendation in the ArkWeb performance guide.
+ */
+export const MUSE_PREWARM_TARGETS: Array<PrewarmTarget> = [
+  { url: 'https://muse.ai', sockets: 4 },
+  { url: 'https://auth.muse.ai', sockets: 2 }
+];
+
+/** Minimum gap between full re-warm passes (tab switches, page ends). */
+export const PREWARM_DEBOUNCE_MS: number = 15000;
+
+/** Module-level debounce state (shared by AbilityStage and every Web host). */
+let lastPrewarmAtMs: number = 0;
+
+/**
+ * Pure debounce predicate. A zero/negative last-run timestamp (never warmed
+ * or explicitly reset) or a backwards clock always permits a re-warm.
+ */
+export function shouldPrewarm(nowMs: number, lastPrewarmMs: number): boolean {
+  if (lastPrewarmMs <= 0) {
+    return true;
+  }
+  if (nowMs < lastPrewarmMs) {
+    return true;
+  }
+  return (nowMs - lastPrewarmMs) >= PREWARM_DEBOUNCE_MS;
+}
+
+/**
+ * Preconnect every Muse origin unless a pass ran within the debounce window.
+ * Returns true when a pass actually ran. Never throws.
+ */
+export function prewarmMuseOrigins(nowMs: number = Date.now()): boolean {
+  if (!shouldPrewarm(nowMs, lastPrewarmAtMs)) {
+    return false;
+  }
+  lastPrewarmAtMs = nowMs;
+  for (let i = 0; i < MUSE_PREWARM_TARGETS.length; i++) {
+    const target: PrewarmTarget = MUSE_PREWARM_TARGETS[i];
+    prewarmOrigin(target.url, target.sockets);
+  }
+  return true;
+}
+
+/** Test hook: forget the last prewarm so the next call always runs. */
+export function resetPrewarmDebounce(): void {
+  lastPrewarmAtMs = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Muse origin guard + scroll-smoothness hint
+// ---------------------------------------------------------------------------
+
+/** ASCII digits only (port validation). */
+function isDigitsOnly(value: string): boolean {
+  if (value.length === 0) {
+    return false;
+  }
+  for (let i = 0; i < value.length; i++) {
+    const code: number = value.charCodeAt(i);
+    if (code < 48 || code > 57) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * True for `https://muse.ai` and any HTTPS subdomain (www/app/auth/...).
+ * Rejects plain HTTP, lookalike domains (muse.ai.evil.com, notmuse.ai),
+ * embedded userinfo, malformed ports and every non-web scheme.
+ */
+export function isMuseOrigin(rawUrl: string): boolean {
+  const trimmed: string = rawUrl.trim().toLowerCase();
+  const schemePrefix: string = 'https://';
+  if (!trimmed.startsWith(schemePrefix)) {
+    return false;
+  }
+  let authority: string = trimmed.substring(schemePrefix.length);
+  const slash: number = authority.indexOf('/');
+  if (slash >= 0) {
+    authority = authority.substring(0, slash);
+  }
+  const query: number = authority.indexOf('?');
+  if (query >= 0) {
+    authority = authority.substring(0, query);
+  }
+  const hash: number = authority.indexOf('#');
+  if (hash >= 0) {
+    authority = authority.substring(0, hash);
+  }
+  if (authority.length === 0 || authority.indexOf('@') >= 0) {
+    return false;
+  }
+  const portColon: number = authority.lastIndexOf(':');
+  if (portColon >= 0) {
+    const port: string = authority.substring(portColon + 1);
+    if (!isDigitsOnly(port)) {
+      return false;
+    }
+    authority = authority.substring(0, portColon);
+  }
+  return authority === 'muse.ai' || authority.endsWith('.muse.ai');
+}
+
+/** Idempotency marker for the injected scroll-smoothness style element. */
+export const SCROLL_SMOOTHNESS_STYLE_ID: string = 'muse-scroll-smoothness';
+
+/**
+ * Lightweight document-end CSS hint applied on Muse origins only.
+ *
+ * `overscroll-behavior-y: contain` stops the page from chaining vertical
+ * overscroll into HarmonyOS edge gestures (back/home), which otherwise
+ * competes with the web scroller and produces visible fling jank. It does
+ * NOT alter layout, sticky headers, virtualizers or the bottom nav.
+ * `-webkit-overflow-scrolling: touch` is a harmless legacy hint for
+ * momentum scrolling. The IIFE is idempotent and swallows its own errors.
+ */
+export function buildScrollSmoothnessScript(): string {
+  return '(function(){try{' +
+    'if(document.getElementById("' + SCROLL_SMOOTHNESS_STYLE_ID + '")){return "present";}' +
+    'var s=document.createElement("style");' +
+    's.id="' + SCROLL_SMOOTHNESS_STYLE_ID + '";' +
+    's.textContent="html,body{overscroll-behavior-y:contain;-webkit-overflow-scrolling:touch;}";' +
+    '(document.head||document.documentElement).appendChild(s);' +
+    'return "applied";' +
+    '}catch(e){return "error";}})();';
+}
+
+// ---------------------------------------------------------------------------
+// Notification bridge policy (shared with MuseWebHost)
+// ---------------------------------------------------------------------------
+
+/** Methods exposed on `window.museNotifyBridge` (must match the class). */
+export const NOTIFY_BRIDGE_METHOD_LIST: Array<string> = [
+  'notify', 'notifyPayload', 'isEnabled', 'isForeground', 'cancel'
+];
+
+/**
+ * Hosts allowed to call the notification bridge. ArkWeb's documented
+ * `javascriptProxyPermission` matcher compares scheme and host exactly
+ * (no wildcard support is documented), so every known Muse subdomain is
+ * listed explicitly. The `*.muse.ai` entry records intent and becomes
+ * effective if a future engine adds wildcard matching.
+ */
+export const NOTIFY_BRIDGE_HOSTS: Array<string> = [
+  'muse.ai', 'www.muse.ai', 'app.muse.ai', 'auth.muse.ai', '*.muse.ai'
+];
+
+/**
+ * Build the `javaScriptProxy.permission` JSON string. Object-level rules
+ * grant every bridge method to the listed Muse origins and nothing else.
+ * Empty port/path mean "any port" / "any path" per the documented schema.
+ */
+export function buildNotifyBridgePermission(): string {
+  let rules: string = '';
+  for (let i = 0; i < NOTIFY_BRIDGE_HOSTS.length; i++) {
+    if (i > 0) {
+      rules += ',';
+    }
+    rules += '{"scheme":"https","host":"' + NOTIFY_BRIDGE_HOSTS[i] + '","port":"","path":""}';
+  }
+  return '{"javascriptProxyPermission":{"urlPermissionList":[' + rules + ']}}';
+}
+
+// ---------------------------------------------------------------------------
+// Web performance timing — millisecond counters only.
+// URLs, query strings, titles and page text are NEVER accepted or logged.
+// ---------------------------------------------------------------------------
+
+/** One immutable timing sample for the current (or last) page load. */
+export interface WebPerfSnapshot {
+  /** 1-based page-load index; 0 before the first onPageBegin. */
+  loadIndex: number;
+  /** True for the first load after cold start. */
+  isColdLoad: boolean;
+  /** Tracker start → onControllerAttached. */
+  coldStartMs: number;
+  /** onControllerAttached → onPageBegin. */
+  attachToPageBeginMs: number;
+  /** Engine-reported first contentful paint (ms after nav start). */
+  firstContentfulPaintMs: number;
+  /** Engine-reported first meaningful paint (ms after nav start). */
+  firstMeaningfulPaintMs: number;
+  /** Engine-reported largest contentful paint (ms after nav start). */
+  largestContentfulPaintMs: number;
+  /** onPageBegin → onPageEnd. */
+  pageLoadMs: number;
+  /** Cold: tracker start → onPageEnd. Warm: onPageBegin → onPageEnd. */
+  totalMs: number;
+}
+
+/** Sentinel for "metric not reported / not applicable". */
+export const PERF_UNAVAILABLE_MS: number = -1;
+/** Sanity cap: anything above 24 h is treated as a bogus clock sample. */
+const PERF_MAX_DURATION_MS: number = 86400000;
+
+/**
+ * Sanitize an engine/wall-clock duration: NaN/negative → -1 (unavailable),
+ * fractional → rounded, absurd values → 24 h cap.
+ */
+export function sanitizeDurationMs(value: number): number {
+  if (!Number.isFinite(value) || value < 0) {
+    return PERF_UNAVAILABLE_MS;
+  }
+  if (value > PERF_MAX_DURATION_MS) {
+    return PERF_MAX_DURATION_MS;
+  }
+  return Math.round(value);
+}
+
+/** Absolute timestamps keep their epoch value; only invalid input is -1. */
+function sanitizeTimestampMs(value: number): number {
+  if (!Number.isFinite(value) || value < 0) {
+    return PERF_UNAVAILABLE_MS;
+  }
+  return Math.round(value);
+}
+
+/**
+ * Pure timing budget for one `<Web>` host: cold start → controller attach →
+ * page begin → FCP/FMP/LCP → page end. Reused across navigations so warm
+ * loads are measured too. No strings are stored, so no page data can leak.
+ */
+export class WebPerfBudget {
+  private startedAtMs: number;
+  private attachedAtMs: number = PERF_UNAVAILABLE_MS;
+  private pageBeginAtMs: number = PERF_UNAVAILABLE_MS;
+  private pageEndAtMs: number = PERF_UNAVAILABLE_MS;
+  private fcpMs: number = PERF_UNAVAILABLE_MS;
+  private fmpMs: number = PERF_UNAVAILABLE_MS;
+  private lcpMs: number = PERF_UNAVAILABLE_MS;
+  private loadCount: number = 0;
+
+  constructor(startedAtMs: number = Date.now()) {
+    this.startedAtMs = sanitizeTimestampMs(startedAtMs);
+  }
+
+  /** Restart the cold-start clock (fresh component instance). */
+  markColdStart(nowMs: number = Date.now()): void {
+    this.startedAtMs = sanitizeTimestampMs(nowMs);
+    this.attachedAtMs = PERF_UNAVAILABLE_MS;
+    this.pageBeginAtMs = PERF_UNAVAILABLE_MS;
+    this.pageEndAtMs = PERF_UNAVAILABLE_MS;
+    this.loadCount = 0;
+    this.resetPaintMetrics();
+  }
+
+  markControllerAttached(nowMs: number = Date.now()): void {
+    this.attachedAtMs = sanitizeTimestampMs(nowMs);
+  }
+
+  /** Start a new load; paint metrics reset per navigation. */
+  markPageBegin(nowMs: number = Date.now()): void {
+    this.loadCount++;
+    this.pageBeginAtMs = sanitizeTimestampMs(nowMs);
+    this.pageEndAtMs = PERF_UNAVAILABLE_MS;
+    this.resetPaintMetrics();
+  }
+
+  markFirstContentfulPaint(metricMs: number): void {
+    this.fcpMs = sanitizeDurationMs(metricMs);
+  }
+
+  markFirstMeaningfulPaint(metricMs: number): void {
+    this.fmpMs = sanitizeDurationMs(metricMs);
+  }
+
+  markLargestContentfulPaint(metricMs: number): void {
+    this.lcpMs = sanitizeDurationMs(metricMs);
+  }
+
+  markPageEnd(nowMs: number = Date.now()): void {
+    this.pageEndAtMs = sanitizeTimestampMs(nowMs);
+  }
+
+  /** Current immutable sample (numbers only). */
+  snapshot(): WebPerfSnapshot {
+    const isCold: boolean = this.loadCount <= 1;
+    const totalStartMs: number = isCold ? this.startedAtMs : this.pageBeginAtMs;
+    const result: WebPerfSnapshot = {
+      loadIndex: this.loadCount,
+      isColdLoad: isCold,
+      coldStartMs: this.durationBetween(this.startedAtMs, this.attachedAtMs),
+      attachToPageBeginMs: this.durationBetween(this.attachedAtMs, this.pageBeginAtMs),
+      firstContentfulPaintMs: this.fcpMs,
+      firstMeaningfulPaintMs: this.fmpMs,
+      largestContentfulPaintMs: this.lcpMs,
+      pageLoadMs: this.durationBetween(this.pageBeginAtMs, this.pageEndAtMs),
+      totalMs: this.durationBetween(totalStartMs, this.pageEndAtMs)
+    };
+    return result;
+  }
+
+  private resetPaintMetrics(): void {
+    this.fcpMs = PERF_UNAVAILABLE_MS;
+    this.fmpMs = PERF_UNAVAILABLE_MS;
+    this.lcpMs = PERF_UNAVAILABLE_MS;
+  }
+
+  private durationBetween(startMs: number, endMs: number): number {
+    if (startMs < 0 || endMs < 0 || endMs < startMs) {
+      return PERF_UNAVAILABLE_MS;
+    }
+    return sanitizeDurationMs(endMs - startMs);
+  }
+}
+
+/** Host-facing name for the timing budget (used by MuseWebHost). */
+export class WebPerfTracker extends WebPerfBudget {
+  constructor(startedAtMs: number = Date.now()) {
+    super(startedAtMs);
+  }
+}
+
+/** Pick the LCP metric from the optional image/text paint timestamps. */
+export function resolveLargestContentfulPaintMs(imageMs?: number, textMs?: number): number {
+  const image: number = imageMs === undefined ? PERF_UNAVAILABLE_MS : sanitizeDurationMs(imageMs);
+  const text: number = textMs === undefined ? PERF_UNAVAILABLE_MS : sanitizeDurationMs(textMs);
+  if (image < 0) {
+    return text;
+  }
+  if (text < 0) {
+    return image;
+  }
+  return Math.max(image, text);
+}
+
+/**
+ * Compact hilog line: numeric counters only, never a URL, query or title.
+ * Format: `perf load=1 cold coldStart=250ms attachToBegin=50ms fcp=...`.
+ */
+export function formatPerfLog(snapshot: WebPerfSnapshot): string {
+  return 'perf load=' + snapshot.loadIndex.toString() +
+    (snapshot.isColdLoad ? ' cold' : ' warm') +
+    ' coldStart=' + snapshot.coldStartMs.toString() + 'ms' +
+    ' attachToBegin=' + snapshot.attachToPageBeginMs.toString() + 'ms' +
+    ' fcp=' + snapshot.firstContentfulPaintMs.toString() + 'ms' +
+    ' fmp=' + snapshot.firstMeaningfulPaintMs.toString() + 'ms' +
+    ' lcp=' + snapshot.largestContentfulPaintMs.toString() + 'ms' +
+    ' pageLoad=' + snapshot.pageLoadMs.toString() + 'ms' +
+    ' total=' + snapshot.totalMs.toString() + 'ms';
 }
