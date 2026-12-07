@@ -23,19 +23,108 @@ export struct FilterChip {
 
   build() {
     Text(this.label)
-      .fontSize(13)
+      .fontSize(12)
       .fontWeight(this.selected ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.selected ? ProxyUiColors.chipSelectedText(isProxyUiDarkLocal())
         : ProxyUiColors.chipRestText(isProxyUiDarkLocal()))
       .backgroundColor(this.selected ? ProxyUiColors.chipSelected(isProxyUiDarkLocal())
         : ProxyUiColors.chipRest(isProxyUiDarkLocal()))
-      .borderRadius(16)
-      .height(32)
-      .padding({ left: 12, right: 12 })
-      .margin({ right: 8, bottom: 8 })
+      .borderRadius(8)
+      .height(30)
+      .padding({ left: 11, right: 11 })
+      .margin({ right: 6, bottom: 6 })
+      .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
       .textAlign(TextAlign.Center)
       .accessibilityText(this.label + (this.selected ? '，已选中' : '，未选中'))
       .onClick(() => this.onChipClick())
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Single-row segmented bar (recessed track, equal-width segments)
+// ---------------------------------------------------------------------------
+
+/** One immutable segment definition (value + display label). */
+export class SegmentOption {
+  readonly value: string;
+  readonly label: string;
+
+  constructor(value: string, label: string) {
+    this.value = value;
+    this.label = label;
+  }
+}
+
+/**
+ * Crisp single-row segmented control. Renders N equal-width segments inside a
+ * recessed track so labels never wrap or orphan onto a second row.
+ *
+ * `barHeight` is the total track height; each segment is `barHeight - 6`
+ * (3vp track inset). The active segment is either the blue accent or, with
+ * `neutralActive`, a subtle elevated surface (for neutral tab switchers).
+ */
+@Component
+export struct SegmentedBar {
+  @Prop options: Array<SegmentOption> = [];
+  @Prop selectedValue: string = '';
+  @Prop barHeight: number = 36;
+  @Prop segmentFontSize: number = 12;
+  @Prop neutralActive: boolean = false;
+  onSelect: (value: string) => void = (value: string): void => {
+  };
+
+  private segmentHeight(): number {
+    return this.barHeight - 6;
+  }
+
+  private trackColor(): string {
+    return isProxyUiDarkLocal() ? '#111317' : '#ECEEF2';
+  }
+
+  private activeBackground(): string {
+    if (this.neutralActive) {
+      return isProxyUiDarkLocal() ? '#272D38' : '#FFFFFF';
+    }
+    return ProxyUiColors.chipSelected(isProxyUiDarkLocal());
+  }
+
+  private activeTextColor(): string {
+    if (this.neutralActive) {
+      return ProxyUiColors.text(isProxyUiDarkLocal());
+    }
+    return '#FFFFFF';
+  }
+
+  build() {
+    Row({ space: 2 }) {
+      ForEach(this.options, (option: SegmentOption) => {
+        Text(option.label)
+          .fontSize(this.segmentFontSize)
+          .fontWeight(this.selectedValue === option.value
+            ? FontWeight.Medium : FontWeight.Normal)
+          .fontColor(this.selectedValue === option.value ? this.activeTextColor()
+            : ProxyUiColors.textSecondary(isProxyUiDarkLocal()))
+          .backgroundColor(this.selectedValue === option.value
+            ? this.activeBackground() : Color.Transparent)
+          .borderRadius(8)
+          .height(this.segmentHeight())
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .textAlign(TextAlign.Center)
+          .accessibilityText(option.label
+            + (this.selectedValue === option.value ? '，已选中' : '，未选中'))
+          .onClick(() => this.onSelect(option.value))
+      }, (option: SegmentOption) => option.value
+        + (this.selectedValue === option.value ? '_on' : '_off'))
+    }
+    .width('100%')
+    .height(this.barHeight)
+    .padding(3)
+    .borderRadius(10)
+    .backgroundColor(this.trackColor())
+    .alignItems(VerticalAlign.Center)
   }
 }
 
@@ -70,13 +159,13 @@ export struct StatusPill {
         .height(8)
         .fill(this.isNeutral() ? ProxyUiColors.neutralDot(isProxyUiDarkLocal()) : this.dotColor)
       Text(this.text)
-        .fontSize(12)
+        .fontSize(11)
         .fontWeight(FontWeight.Medium)
         .fontColor(this.isNeutral() ? ProxyUiColors.neutralText(isProxyUiDarkLocal())
           : (this.solid ? '#FFFFFF' : this.dotColor))
     }
-    .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-    .borderRadius(14)
+    .padding({ left: 9, right: 9, top: 3, bottom: 3 })
+    .borderRadius(8)
     .backgroundColor(this.isNeutral() ? this.neutralSurfaceColor()
       : (this.solid ? this.dotColor : this.dotColor + '1A'))
     .alignItems(VerticalAlign.Center)
@@ -97,7 +186,7 @@ export struct SettingRow {
   build() {
     Column() {
       Text(this.label)
-        .fontSize(14)
+        .fontSize(13)
         .fontColor(ProxyUiColors.text(isProxyUiDarkLocal()))
       if (this.hint.length > 0) {
         Text(this.hint)
@@ -124,7 +213,7 @@ export struct ToggleRow {
     Row() {
       Column() {
         Text(this.label)
-          .fontSize(14)
+          .fontSize(13)
           .fontColor(ProxyUiColors.text(isProxyUiDarkLocal()))
         if (this.hint.length > 0) {
           Text(this.hint)
@@ -141,8 +230,8 @@ export struct ToggleRow {
         .onChange((on: boolean) => this.onToggle(on))
     }
     .width('100%')
-    .padding({ top: 6, bottom: 6 })
-    .constraintSize({ minHeight: MIN_TOUCH_VP })
+    .padding({ top: 4, bottom: 4 })
+    .constraintSize({ minHeight: 40 })
   }
 }
 
@@ -161,7 +250,7 @@ export struct NumberFieldRow {
     Row() {
       Column() {
         Text(this.label)
-          .fontSize(14)
+          .fontSize(13)
           .fontColor(ProxyUiColors.text(isProxyUiDarkLocal()))
         if (this.hint.length > 0) {
           Text(this.hint)
@@ -175,18 +264,18 @@ export struct NumberFieldRow {
 
       TextInput({ text: this.fieldValue, placeholder: '0' })
         .type(InputType.Number)
-        .width(96)
-        .height(40)
-        .fontSize(14)
+        .width(88)
+        .height(36)
+        .fontSize(13)
         .textAlign(TextAlign.Center)
         .backgroundColor(ProxyUiColors.field(isProxyUiDarkLocal()))
         .fontColor(ProxyUiColors.text(isProxyUiDarkLocal()))
-        .borderRadius(10)
+        .borderRadius(8)
         .onChange((value: string) => this.onFieldChange(value))
     }
     .width('100%')
-    .padding({ top: 6, bottom: 6 })
-    .constraintSize({ minHeight: MIN_TOUCH_VP })
+    .padding({ top: 4, bottom: 4 })
+    .constraintSize({ minHeight: 40 })
   }
 }
 
@@ -205,11 +294,11 @@ export struct WeightSliderRow {
     Column() {
       Row() {
         Text(this.label)
-          .fontSize(14)
+          .fontSize(13)
           .fontColor(ProxyUiColors.text(isProxyUiDarkLocal()))
           .layoutWeight(1)
         Text(this.weightValue.toString() + ' → ' + this.normalizedPct.toString() + '%')
-          .fontSize(12)
+          .fontSize(11)
           .fontColor(ProxyUiColors.primary(isProxyUiDarkLocal()))
           .fontWeight(FontWeight.Medium)
       }
@@ -252,13 +341,13 @@ export struct PrimaryButton {
 
   build() {
     Button(this.label)
-      .fontSize(15)
+      .fontSize(13)
       .fontWeight(FontWeight.Medium)
       .fontColor('#FFFFFF')
       .backgroundColor(this.isEnabled ? ProxyUiColors.chipSelected(isProxyUiDarkLocal())
         : ProxyUiColors.divider(isProxyUiDarkLocal()))
-      .borderRadius(12)
-      .height(46)
+      .borderRadius(8)
+      .height(36)
       .width('100%')
       .enabled(this.isEnabled)
       .accessibilityText(this.label + (this.isEnabled ? '' : '，不可用'))
@@ -274,14 +363,14 @@ export struct GhostButton {
 
   build() {
     Button(this.label)
-      .fontSize(13)
+      .fontSize(12)
       .fontWeight(FontWeight.Medium)
       .fontColor(ProxyUiColors.primary(isProxyUiDarkLocal()))
       .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDarkLocal()))
-      .borderRadius(10)
-      .height(40)
-      .constraintSize({ minWidth: MIN_TOUCH_VP })
-      .padding({ left: 14, right: 14 })
+      .borderRadius(8)
+      .height(32)
+      .constraintSize({ minWidth: 32 })
+      .padding({ left: 12, right: 12 })
       .enabled(this.isEnabled)
       .accessibilityText(this.label + (this.isEnabled ? '' : '，不可用'))
       .onClick(() => this.onButtonClick())
@@ -295,13 +384,13 @@ export struct DangerGhostButton {
 
   build() {
     Button(this.label)
-      .fontSize(13)
+      .fontSize(12)
       .fontWeight(FontWeight.Medium)
       .fontColor(ProxyUiColors.danger(isProxyUiDarkLocal()))
       .backgroundColor(ProxyUiColors.dangerSoft(isProxyUiDarkLocal()))
-      .borderRadius(10)
-      .height(36)
-      .constraintSize({ minWidth: MIN_TOUCH_VP })
+      .borderRadius(8)
+      .height(32)
+      .constraintSize({ minWidth: 32 })
       .padding({ left: 12, right: 12 })
       .onClick(() => this.onButtonClick())
   }
@@ -327,15 +416,15 @@ export struct ErrorBanner {
         .backgroundColor(ProxyUiColors.dangerSoft(isProxyUiDarkLocal()))
         .textAlign(TextAlign.Center)
       Text(this.message)
-        .fontSize(13)
+        .fontSize(12)
         .fontColor(ProxyUiColors.danger(isProxyUiDarkLocal()))
         .layoutWeight(1)
         .maxLines(3)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .width('100%')
-    .padding(12)
-    .borderRadius(12)
+    .padding(10)
+    .borderRadius(10)
     .backgroundColor(ProxyUiColors.dangerSoft(isProxyUiDarkLocal()))
     .alignItems(VerticalAlign.Center)
   }

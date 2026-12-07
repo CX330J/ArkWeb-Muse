@@ -12,11 +12,7 @@ import {
   Palette,
   SPACE_SM,
   RADIUS_SM,
-  RADIUS_MD,
-  RADIUS_PILL,
   FONT_CAPTION,
-  FONT_BODY_SM,
-  FONT_BODY,
   WEIGHT_SEMI,
   WEIGHT_BOLD,
   getPalette
@@ -42,12 +38,14 @@ export struct AccountCard {
     return getPalette(this.isDark);
   }
 
+  /**
+   * Only incognito profiles carry a text badge. The active account is already
+   * unmistakable from the accent left bar + accent hairline border, so the old
+   * `当前` pill was removed to keep the card clean.
+   */
   private statusPillText(): string {
     if (this.profile.isIncognito) {
       return '无痕';
-    }
-    if (this.isActive) {
-      return '当前';
     }
     return '';
   }
@@ -59,19 +57,19 @@ export struct AccountCard {
       // every card to the full screen height.
       Column()
         .width(3)
-        .height(32)
+        .height(28)
         .borderRadius(2)
         .backgroundColor(this.isActive ? this.profile.accentColor : Color.Transparent)
 
-      // Compact 32vp avatar badge circle.
+      // Compact 30vp avatar badge circle.
       Text(this.profile.badgeText)
-        .fontSize(FONT_BODY_SM)
+        .fontSize(12)
         .fontWeight(WEIGHT_BOLD)
         .fontColor('#FFFFFF')
         .textAlign(TextAlign.Center)
-        .width(32)
-        .height(32)
-        .borderRadius(16)
+        .width(30)
+        .height(30)
+        .borderRadius(15)
         .backgroundColor(this.profile.accentColor)
         .margin({ left: SPACE_SM })
         .accessibilityText('账号徽标 ' + this.profile.badgeText)
@@ -80,7 +78,7 @@ export struct AccountCard {
       Column() {
         Row() {
           Text(this.profile.name)
-            .fontSize(FONT_BODY)
+            .fontSize(14)
             .fontWeight(WEIGHT_SEMI)
             .fontColor(this.palette().textPrimary)
             .maxLines(1)
@@ -93,7 +91,7 @@ export struct AccountCard {
               .fontWeight(WEIGHT_SEMI)
               .fontColor(this.profile.isIncognito ? this.palette().textSecondary : '#FFFFFF')
               .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-              .borderRadius(RADIUS_PILL)
+              .borderRadius(8)
               .backgroundColor(this.profile.isIncognito
                 ? (this.isActive ? this.palette().bgCard : this.palette().bgElevated)
                 : this.palette().accent)
@@ -107,24 +105,24 @@ export struct AccountCard {
         // the Fingerprint Detail sheet, not on the list card.
         Text('🇺🇸 ' + this.profile.fingerprint.deviceModel + ' · ' +
           this.profile.cookieCount.toString() + ' Cookies')
-          .fontSize(12)
+          .fontSize(11)
           .fontColor(this.palette().textSecondary)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .margin({ top: 2 })
+          .margin({ top: 1 })
       }
       .alignItems(HorizontalAlign.Start)
       .margin({ left: SPACE_SM })
       .layoutWeight(1)
 
-      // Compact 36vp quick-menu button.
+      // Compact 32vp quick-menu button.
       Text('⋯')
-        .fontSize(18)
+        .fontSize(16)
         .fontWeight(WEIGHT_BOLD)
         .fontColor(this.palette().textSecondary)
         .textAlign(TextAlign.Center)
-        .width(36)
-        .height(36)
+        .width(32)
+        .height(32)
         .borderRadius(RADIUS_SM)
         .backgroundColor(this.isActive ? this.palette().bgCard : this.palette().bgElevated)
         .margin({ left: SPACE_SM })
@@ -134,9 +132,9 @@ export struct AccountCard {
         .accessibilityText('账号操作菜单 ' + this.profile.name)
     }
     .width('100%')
-    .constraintSize({ minHeight: 60 })
-    .padding({ top: 10, bottom: 10, left: 10, right: 8 })
-    .borderRadius(RADIUS_MD)
+    .constraintSize({ minHeight: 56 })
+    .padding({ top: 8, bottom: 8, left: 8, right: 6 })
+    .borderRadius(10)
     .backgroundColor(this.isActive ? this.palette().bgElevated : this.palette().bgCard)
     .border({
       width: 0.5,

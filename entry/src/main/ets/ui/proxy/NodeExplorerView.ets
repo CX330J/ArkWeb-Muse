@@ -3,11 +3,11 @@
  * mobile ArkUI for Tab 2.
  *
  * Port of `_refs/analysis-openwrt.md` §3.9.2 (WinUiNodeCard MainWindow):
- *   - CountryFilter ComboBox  → wrapping country filter chip bar
+ *   - CountryFilter ComboBox  → single-row horizontal region pill strip
  *   - CardSort ComboBox       → friendly sort chips (推荐/延迟/纯净度/稳定性)
  *   - AvailableOnly CheckBox  → 仅看可用 switch
  *   - search box              → TextInput over name / region / protocol
- * Chips wrap instead of scrolling sideways so no label is ever clipped.
+ * The region strip scrolls sideways on one row — zero wrapping, zero orphans.
  */
 
 import {
@@ -16,12 +16,9 @@ import {
 import {
   ProxyUiColors,
   formatDelayText,
-  delayStatusColor,
   regionBadgeText,
   nodeSubTagText
 } from './ProxyUiModels';
-import { FilterChip } from './ProxyUiWidgets';
-
 /** Flat purity entry the host passes down (Map is not @Prop-friendly). */
 export interface NodePurityEntry {
   nodeName: string;
@@ -70,10 +67,11 @@ export struct NodeExplorerView {
 
   private buckets: Array<CountryBucket> = [
     new CountryBucket('all', '全部', ''),
-    new CountryBucket('US', '🇺🇸 美国', 'US'),
-    new CountryBucket('JP', '🇯🇵 日本', 'JP'),
-    new CountryBucket('SG', '🇸🇬 新加坡', 'SG'),
-    new CountryBucket('TW', '🇹🇼 台湾', 'TW'),
+    new CountryBucket('US', '美国', 'US'),
+    new CountryBucket('JP', '日本', 'JP'),
+    new CountryBucket('SG', '新加坡', 'SG'),
+    new CountryBucket('TW', '台湾', 'TW'),
+    new CountryBucket('HK', '香港', 'HK'),
     new CountryBucket('other', '其他', '')
   ];
 
@@ -92,9 +90,10 @@ export struct NodeExplorerView {
       }
       if (this.countryKey !== 'all') {
         if (this.countryKey === 'other') {
-          // "其他" = everything outside the four highlighted regions.
+          // "其他" = everything outside the five highlighted regions.
           if (node.regionCode === 'US' || node.regionCode === 'JP'
-            || node.regionCode === 'SG' || node.regionCode === 'TW') {
+            || node.regionCode === 'SG' || node.regionCode === 'TW'
+            || node.regionCode === 'HK') {
             continue;
           }
         } else if (node.regionCode !== this.countryKey) {
@@ -179,33 +178,64 @@ export struct NodeExplorerView {
   }
 
   @Builder
-  sortChip(label: string, mode: NodeSortMode) {
-    FilterChip({
-      label: label,
-      selected: this.sortMode === mode,
-      onChipClick: () => {
+  sortPill(label: string, mode: NodeSortMode) {
+    Text(label)
+      .fontSize(12)
+      .fontWeight(this.sortMode === mode ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.sortMode === mode ? '#FFFFFF'
+        : ProxyUiColors.chipRestText(isNodeDark()))
+      .backgroundColor(this.sortMode === mode
+        ? ProxyUiColors.chipSelected(isNodeDark()) : ProxyUiColors.chipRest(isNodeDark()))
+      .borderRadius(8)
+      .height(30)
+      .padding({ left: 12, right: 12 })
+      .maxLines(1)
+      .textAlign(TextAlign.Center)
+      .accessibilityText('排序 ' + label
+        + (this.sortMode === mode ? '，已选中' : '，未选中'))
+      .onClick(() => {
         this.sortMode = mode;
-      }
-    })
+      })
+  }
+
+  @Builder
+  regionPill(bucket: CountryBucket) {
+    Text(bucket.label)
+      .fontSize(12)
+      .fontWeight(this.countryKey === bucket.key ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.countryKey === bucket.key ? '#FFFFFF'
+        : ProxyUiColors.chipRestText(isNodeDark()))
+      .backgroundColor(this.countryKey === bucket.key
+        ? ProxyUiColors.chipSelected(isNodeDark()) : ProxyUiColors.chipRest(isNodeDark()))
+      .borderRadius(8)
+      .height(30)
+      .padding({ left: 12, right: 12 })
+      .maxLines(1)
+      .textAlign(TextAlign.Center)
+      .accessibilityText('地区筛选 ' + bucket.label
+        + (this.countryKey === bucket.key ? '，已选中' : '，未选中'))
+      .onClick(() => {
+        this.countryKey = bucket.key;
+      })
   }
 
   @Builder
   nodeRow(node: ProxyNode) {
-    Row({ space: 12 }) {
+    Row({ space: 10 }) {
       // Left: region badge + name + sub-tags
-      Column({ space: 4 }) {
-        Row({ space: 8 }) {
+      Column({ space: 2 }) {
+        Row({ space: 6 }) {
           if (regionBadgeText(node.name).length > 0) {
             Text(regionBadgeText(node.name))
-              .fontSize(14)
+              .fontSize(13)
           } else {
             Text(node.regionCode.length > 0 ? node.regionCode : '🌍')
               .fontSize(11)
               .fontWeight(FontWeight.Bold)
               .fontColor(ProxyUiColors.textSecondary(isNodeDark()))
               .backgroundColor(ProxyUiColors.chipRest(isNodeDark()))
-              .borderRadius(6)
-              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(5)
+              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
           }
           Text(node.name)
             .fontSize(14)
@@ -227,8 +257,8 @@ export struct NodeExplorerView {
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
 
-      // Right: purity chip + delay pill + active checkmark
-      Row({ space: 8 }) {
+      // Right: purity chip + subtle latency dot + active checkmark
+      Row({ space: 6 }) {
         if (this.purityFor(node.name) >= 0) {
           Text('纯净 ' + this.purityFor(node.name).toString())
             .fontSize(11)
@@ -236,48 +266,60 @@ export struct NodeExplorerView {
             .fontColor(this.purityFor(node.name) >= 70
               ? ProxyUiColors.success(isNodeDark()) : ProxyUiColors.warn(isNodeDark()))
             .backgroundColor(ProxyUiColors.chipRest(isNodeDark()))
-            .borderRadius(10)
-            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            .borderRadius(8)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
         }
 
-        Text(nodeDelayText(node.delayMs))
-          .fontSize(12)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(nodeDelayForeground(node.delayMs))
-          .backgroundColor(nodeDelayBackground(node.delayMs))
-          .borderRadius(10)
-          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+        Row({ space: 4 }) {
+          Circle()
+            .width(6)
+            .height(6)
+            .fill(latencyDotColor(node.delayMs))
+          Text(nodeDelayText(node.delayMs))
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(node.delayMs > 0 ? ProxyUiColors.textSecondary(isNodeDark())
+              : ProxyUiColors.textTertiary(isNodeDark()))
+            .maxLines(1)
+        }
+        .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+        .borderRadius(8)
+        .backgroundColor(ProxyUiColors.chipRest(isNodeDark()))
+        .alignItems(VerticalAlign.Center)
 
         if (node.name === this.activeNodeName) {
           Text('✓')
-            .fontSize(15)
+            .fontSize(14)
             .fontWeight(FontWeight.Bold)
             .fontColor(ProxyUiColors.success(isNodeDark()))
-            .width(24)
+            .width(20)
         } else {
-          // Ping affordance: tap the ∿ icon to trigger a single-node probe.
+          // Ping affordance: tap the 测 icon to trigger a single-node probe.
           Text('测')
-            .fontSize(12)
+            .fontSize(11)
             .fontWeight(FontWeight.Medium)
             .fontColor(ProxyUiColors.primary(isNodeDark()))
             .backgroundColor(ProxyUiColors.primarySoft(isNodeDark()))
-            .borderRadius(12)
-            .width(28)
-            .height(28)
+            .borderRadius(13)
+            .width(26)
+            .height(26)
             .textAlign(TextAlign.Center)
+            .accessibilityText('测速节点 ' + node.name)
             .onClick(() => this.onPingNode(node.name))
         }
       }
       .alignItems(VerticalAlign.Center)
     }
     .width('100%')
-    .padding(12)
-    .borderRadius(12)
+    .constraintSize({ minHeight: 48 })
+    .padding({ left: 10, right: 8, top: 6, bottom: 6 })
+    .borderRadius(10)
     .backgroundColor(node.name === this.activeNodeName
       ? ProxyUiColors.primarySoft(isNodeDark()) : ProxyUiColors.field(isNodeDark()))
     .border({
-      width: node.name === this.activeNodeName ? 1.5 : 0,
-      color: ProxyUiColors.primary(isNodeDark())
+      width: node.name === this.activeNodeName ? 1 : 0.5,
+      color: node.name === this.activeNodeName
+        ? ProxyUiColors.primary(isNodeDark()) : ProxyUiColors.divider(isNodeDark())
     })
     .accessibilityText('节点 ' + node.name + '，延迟 ' + nodeDelayText(node.delayMs)
       + (node.name === this.activeNodeName ? '，当前出口，点按查看' : '，点按选择，长按测速'))
@@ -287,36 +329,36 @@ export struct NodeExplorerView {
   }
 
   build() {
-    Column({ space: 12 }) {
+    Column({ space: 8 }) {
       // Search box (WinUI: name/id/slot containment)
       TextInput({ placeholder: '搜索节点名 / 地区 / 协议...', text: this.searchText })
-        .fontSize(14)
-        .height(44)
+        .fontSize(13)
+        .height(38)
         .backgroundColor(ProxyUiColors.field(isNodeDark()))
         .fontColor(ProxyUiColors.text(isNodeDark()))
-        .borderRadius(12)
+        .borderRadius(10)
         .onChange((value: string) => {
           this.searchText = value;
         })
 
-      // Country filter chip bar: wraps so every label stays fully visible.
-      Flex({ wrap: FlexWrap.Wrap }) {
-        ForEach(this.buckets, (bucket: CountryBucket) => {
-          FilterChip({
-            label: bucket.label,
-            selected: this.countryKey === bucket.key,
-            onChipClick: () => {
-              this.countryKey = bucket.key;
-            }
-          })
-        }, (bucket: CountryBucket) => bucket.key)
+      // Country filter: ONE horizontal row — pills scroll sideways, never wrap.
+      Scroll() {
+        Row({ space: 6 }) {
+          ForEach(this.buckets, (bucket: CountryBucket) => {
+            this.regionPill(bucket)
+          }, (bucket: CountryBucket) => bucket.key)
+        }
       }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .edgeEffect(EdgeEffect.Spring)
+      .height(32)
       .width('100%')
 
       // Filter row: availability + sort chips
       Row({ space: 8 }) {
         Text('仅看可用')
-          .fontSize(13)
+          .fontSize(12)
           .fontColor(ProxyUiColors.text(isNodeDark()))
         Toggle({ type: ToggleType.Switch, isOn: this.availableOnly })
           .accessibilityText('仅看可用开关' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
@@ -326,25 +368,31 @@ export struct NodeExplorerView {
       }
       .width('100%')
 
-      // Friendly sort chips: wrap cleanly, zero mid-character clipping.
-      Flex({ wrap: FlexWrap.Wrap }) {
-        this.sortChip('推荐', NodeSortMode.SCORE)
-        this.sortChip('延迟', NodeSortMode.DELAY)
-        this.sortChip('纯净度', NodeSortMode.IPURE)
-        this.sortChip('稳定性', NodeSortMode.IPCECE)
+      // Friendly sort pills: one horizontal row, zero wrapping.
+      Scroll() {
+        Row({ space: 6 }) {
+          this.sortPill('推荐', NodeSortMode.SCORE)
+          this.sortPill('延迟', NodeSortMode.DELAY)
+          this.sortPill('纯净度', NodeSortMode.IPURE)
+          this.sortPill('稳定性', NodeSortMode.IPCECE)
+        }
       }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .edgeEffect(EdgeEffect.Spring)
+      .height(32)
       .width('100%')
 
       // Node list
       if (this.filteredNodes().length === 0) {
         Text('暂无节点')
-          .fontSize(14)
+          .fontSize(13)
           .fontColor(ProxyUiColors.textSecondary(isNodeDark()))
           .width('100%')
-          .padding(24)
+          .padding(20)
           .textAlign(TextAlign.Center)
       } else {
-        List({ space: 8 }) {
+        List({ space: 6 }) {
           ForEach(this.filteredNodes(), (node: ProxyNode) => {
             ListItem() {
               this.nodeRow(node)
@@ -378,20 +426,24 @@ function nodeDelayText(delayMs: number): string {
   return formatDelayText(delayMs);
 }
 
-/** Node row delay pill background: calm neutral when unmeasured. */
-function nodeDelayBackground(delayMs: number): string {
-  if (delayMs <= 0) {
-    return ProxyUiColors.neutralSurfaceAlt(isNodeDark());
+/**
+ * Subtle latency dot: `<150ms` green, `<350ms` amber, `>=350ms` orange,
+ * timeout (0) red, never-measured (<0) neutral gray.
+ */
+function latencyDotColor(delayMs: number): string {
+  if (delayMs < 0) {
+    return ProxyUiColors.neutralDot(isNodeDark());
   }
-  return delayStatusColor(delayMs);
-}
-
-/** Node row delay pill foreground: muted neutral when unmeasured. */
-function nodeDelayForeground(delayMs: number): string {
-  if (delayMs <= 0) {
-    return ProxyUiColors.neutralText(isNodeDark());
+  if (delayMs === 0) {
+    return ProxyUiColors.danger(isNodeDark());
   }
-  return '#FFFFFF';
+  if (delayMs < 150) {
+    return ProxyUiColors.success(isNodeDark());
+  }
+  if (delayMs < 350) {
+    return ProxyUiColors.warn(isNodeDark());
+  }
+  return isNodeDark() ? '#FB923C' : '#EA580C';
 }
 
 /** Delay sort key: unmeasured last, timeouts last-but-one. */

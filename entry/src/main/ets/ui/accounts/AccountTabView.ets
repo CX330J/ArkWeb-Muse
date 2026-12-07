@@ -20,14 +20,12 @@ import {
   SPACE_LG,
   SPACE_XL,
   RADIUS_SM,
-  RADIUS_MD,
   RADIUS_PILL,
   FONT_CAPTION,
   FONT_BODY_SM,
   WEIGHT_MEDIUM,
   WEIGHT_SEMI,
   WEIGHT_BOLD,
-  TOUCH_TARGET,
   getPalette
 } from '../theme/DesignTokens';
 import { AccountCard } from './AccountCard';
@@ -170,7 +168,7 @@ export struct AccountTabView {
         .margin({ left: SPACE_XS })
     }
     .width('100%')
-    .height(34)
+    .height(32)
     .padding({ left: SPACE_MD, right: SPACE_MD })
     .borderRadius(RADIUS_PILL)
     .backgroundColor(this.palette().bgElevated)
@@ -193,9 +191,9 @@ export struct AccountTabView {
         .layoutWeight(1)
     }
     .width('100%')
-    .height(36)
+    .height(32)
     .padding({ left: SPACE_MD, right: SPACE_MD })
-    .borderRadius(RADIUS_MD)
+    .borderRadius(RADIUS_SM)
     .backgroundColor(this.palette().bgElevated)
     .alignItems(VerticalAlign.Center)
     .accessibilityText('切换进度 ' + this.switchProgress.message)
@@ -215,7 +213,7 @@ export struct AccountTabView {
         .placeholderColor(this.palette().textMuted)
         .backgroundColor(this.palette().bgElevated)
         .borderRadius(RADIUS_SM)
-        .height(40)
+        .height(36)
         .maxLength(24)
         .margin({ top: SPACE_SM })
         .onChange((value: string) => {
@@ -231,7 +229,8 @@ export struct AccountTabView {
           .fontSize(FONT_BODY_SM)
           .fontColor(this.palette().textSecondary)
           .backgroundColor(this.palette().bgElevated)
-          .height(36)
+          .height(34)
+          .borderRadius(RADIUS_SM)
           .layoutWeight(1)
           .onClick(() => {
             this.cancelRename();
@@ -242,7 +241,8 @@ export struct AccountTabView {
           .fontSize(FONT_BODY_SM)
           .fontColor('#FFFFFF')
           .backgroundColor(this.palette().accent)
-          .height(36)
+          .height(34)
+          .borderRadius(RADIUS_SM)
           .layoutWeight(1)
           .margin({ left: SPACE_SM })
           .onClick(() => {
@@ -254,7 +254,7 @@ export struct AccountTabView {
     }
     .width('100%')
     .padding(SPACE_MD)
-    .borderRadius(RADIUS_MD)
+    .borderRadius(10)
     .backgroundColor(this.palette().bgCard)
     .border({ width: 0.5, color: this.palette().accent })
     .alignItems(HorizontalAlign.Start)
@@ -326,7 +326,7 @@ export struct AccountTabView {
       })
       .width('100%')
       .layoutWeight(1)
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_LG, bottom: SPACE_XL })
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: 12, bottom: SPACE_XL })
 
       // --- Bottom action bar ---
       Row() {
@@ -335,8 +335,8 @@ export struct AccountTabView {
           .fontWeight(WEIGHT_SEMI)
           .fontColor('#FFFFFF')
           .backgroundColor(this.palette().accent)
-          .height(TOUCH_TARGET)
-          .borderRadius(RADIUS_MD)
+          .height(40)
+          .borderRadius(10)
           .layoutWeight(1)
           .onClick(() => {
             this.onCreateProfile();
@@ -347,8 +347,8 @@ export struct AccountTabView {
           .fontSize(FONT_BODY_SM)
           .fontColor(this.palette().textPrimary)
           .backgroundColor(this.palette().bgElevated)
-          .height(TOUCH_TARGET)
-          .borderRadius(RADIUS_MD)
+          .height(40)
+          .borderRadius(10)
           .layoutWeight(1)
           .margin({ left: SPACE_SM })
           .onClick(() => {
@@ -357,7 +357,7 @@ export struct AccountTabView {
           .accessibilityText('打开指纹自检页')
       }
       .width('100%')
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_SM, bottom: SPACE_LG })
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_SM, bottom: 12 })
     }
     .width('100%')
     .height('100%')
