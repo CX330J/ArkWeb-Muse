@@ -13,7 +13,7 @@ import { common } from '@kit.AbilityKit';
 import { MobileUsFingerprint, SecChBrandVersion } from '../contracts/ProfileContracts';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
 import { buildDefaultEnhancementScripts } from './WebEnhancementScripts';
-import { RenderRecoveryPolicy, configureControllerPerformance, enableEngineBackForwardCache, prewarmOrigin } from './WebLifecycle';
+import { RenderRecoveryPolicy, configureControllerPerformance, prewarmOrigin } from './WebLifecycle';
 import { SchemeActionKind, SchemeDecision, dispatchExternalScheme, evaluateUrlNavigation } from './WebSchemeRouter';
 
 const DEFAULT_IN_APP_HOSTS: Array<string> = ['muse.ai', 'www.muse.ai', 'app.muse.ai', 'auth.muse.ai'];
@@ -56,13 +56,13 @@ export struct MuseWebHost {
   private controller: webview.WebviewController = new webview.WebviewController();
   private recoveryPolicy: RenderRecoveryPolicy = new RenderRecoveryPolicy();
   private firstLoadDone: boolean = false;
-  private lastProgress: number = 0;
   private lastTitle: string = '';
-  private isLoading: boolean = false;
+  @State lastProgress: number = 0;
+  @State isLoading: boolean = false;
 
   aboutToAppear(): void {
-    // Engine-level BFCache feature flags (static, app-global, best-effort).
-    enableEngineBackForwardCache(false, false);
+    // Engine-level BFCache flags live in MyAbilityStage (app-global); the
+    // controller-scoped sizing happens after attach via applyControllerBfCache.
     prewarmOrigin(this.initialUrl, PREWARM_SOCKETS);
   }
 
@@ -152,8 +152,15 @@ export struct MuseWebHost {
             this.controller.forward();
           }
           break;
-        case WebNavCommand.HOME:
-          this.controller.loadUrl(HOME_URL);
+        case WebNavCommand.HOME: {
+          const headers: Array<Header> = [
+            { headerKey: 'Accept-Language', headerValue: this.fingerprint.acceptLanguage }
+          ];
+          this.controller.loadUrl(HOME_URL, headers);
+          break;
+        }
+        case WebNavCommand.OPEN_FP_TEST:
+          this.controller.loadUrl($rawfile('fp_selftest.html'));
           break;
         default:
           break;
@@ -210,6 +217,8 @@ export struct MuseWebHost {
       Web({ src: '', controller: this.controller, incognitoMode: this.isIncognito })
         .width('100%')
         .height('100%')
+        // Keep content clear of the top bar and the bottom system bar.
+        .padding({ top: this.topInsetVp, bottom: this.bottomInsetVp })
         // --- core access switches ---
         .javaScriptAccess(true)
         .domStorageAccess(true)
@@ -352,14 +361,6 @@ export struct MuseWebHost {
           .backgroundColor('#4F6EF7')
           .borderRadius(1)
           .margin({ top: this.topInsetVp })
-      }
-
-      // Bottom safe-area spacer for inset handling (stack-bottom aligned).
-      if (this.bottomInsetVp > 0) {
-        Column()
-          .width('100%')
-          .height(this.bottomInsetVp)
-          .hitTestBehavior(HitTestMode.None)
       }
     }
     .width('100%')
