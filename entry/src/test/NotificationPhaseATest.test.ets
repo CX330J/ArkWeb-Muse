@@ -348,12 +348,8 @@ export default function notificationPhaseATest() {
       expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf(
         'typeof raw!=="string"||raw.length<12||raw.length>65536')).assertLargerOrEqual(0);
       expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('raw.length===0')).assertEqual(-1);
-      // Stage 2: foreground guard BEFORE parsing.
-      const foregroundAt: number =
-        WEB_NOTIFICATION_BRIDGE_JS.indexOf('isForeground()&&document.hidden!==true');
-      expect(foregroundAt).assertLargerOrEqual(0);
-      expect(foregroundAt < parseAt).assertTrue();
-      // Stage 3: O(1) streaming-delta rejection + actionable-marker gate.
+      // Stage 2: O(1) pure-JS streaming-delta rejection + actionable-marker
+      // gate — no native IPC on the ~99 % non-actionable streaming frames.
       const deltaAt: number =
         WEB_NOTIFICATION_BRIDGE_JS.indexOf('raw.indexOf("delta.text_append")>=0');
       expect(deltaAt).assertLargerOrEqual(0);
@@ -361,6 +357,16 @@ export default function notificationPhaseATest() {
       const markerAt: number = WEB_NOTIFICATION_BRIDGE_JS.indexOf('raw.indexOf("approval")<0');
       expect(markerAt).assertLargerOrEqual(0);
       expect(markerAt < parseAt).assertTrue();
+      // Stage 3: the foreground (native bridge) guard runs only for frames
+      // that survived the pre-filter, and still before JSON.parse.
+      const handlerAt: number = WEB_NOTIFICATION_BRIDGE_JS.indexOf('var handleMessage');
+      expect(handlerAt).assertLargerOrEqual(0);
+      const foregroundInHandlerAt: number =
+        WEB_NOTIFICATION_BRIDGE_JS.indexOf('isForeground()&&document.hidden!==true', handlerAt);
+      expect(foregroundInHandlerAt).assertLargerOrEqual(0);
+      expect(deltaAt < foregroundInHandlerAt).assertTrue();
+      expect(markerAt < foregroundInHandlerAt).assertTrue();
+      expect(foregroundInHandlerAt < parseAt).assertTrue();
       expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('raw.indexOf("task.status")<0')).assertLargerOrEqual(0);
       expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('raw.indexOf("message.assistant")<0')).assertLargerOrEqual(0);
       expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('raw.indexOf("delta.message_done")<0')).assertLargerOrEqual(0);

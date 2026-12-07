@@ -85,8 +85,10 @@ const HOVER_FIX_JS_BODY: string =
  *    `delta.message_done`, terminal `task.status`, `approval_request`).
  *    `delta.text_append` is explicitly ignored and NO message text, prompt
  *    or token is ever logged or forwarded. The message handler runs a
- *    zero-allocation fast path (size guard → foreground guard → O(1) marker
- *    pre-filter) so streaming frames never reach `JSON.parse`.
+ *    zero-allocation fast path (size guard → O(1) marker pre-filter →
+ *    foreground guard) so streaming frames never reach `JSON.parse` and,
+ *    on the ~99 % non-actionable frames, never cross the JS→native IPC
+ *    bridge for `isForeground()` either.
  */
 const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '(function(){try{' +
@@ -221,12 +223,14 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '||status==="errored"||status==="cancelled"||status==="canceled";};' +
   'var handleMessage=function(raw){try{' +
   'if(typeof raw!=="string"||raw.length<12||raw.length>65536){return;}' +
-  // Streaming fast path: never parse a frame while the chat is visible…
-  'if(isForeground()&&document.hidden!==true){return;}' +
-  // …and O(1)-reject token deltas + frames without any actionable marker.
+  // O(1) pure-JS pre-filter FIRST: reject token deltas and frames without
+  // any actionable marker before crossing the JS→native IPC bridge.
   'if(raw.indexOf("delta.text_append")>=0){return;}' +
   'if(raw.indexOf("approval")<0&&raw.indexOf("task.status")<0' +
   '&&raw.indexOf("message.assistant")<0&&raw.indexOf("delta.message_done")<0){return;}' +
+  // Only surviving (actionable) frames pay for the native isForeground()
+  // probe, and none of them are parsed or notified while the chat is visible.
+  'if(isForeground()&&document.hidden!==true){return;}' +
   'var obj=JSON.parse(raw);' +
   'if(!obj||typeof obj!=="object"){return;}' +
   'var eventName=readText(obj.event)||readText(obj.type);' +
