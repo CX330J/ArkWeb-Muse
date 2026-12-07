@@ -23,7 +23,6 @@ import {
   SPACE_SM,
   SPACE_MD,
   SPACE_LG,
-  RADIUS_MD,
   RADIUS_LG,
   FONT_CAPTION,
   FONT_BODY_SM,
@@ -119,6 +118,16 @@ export struct ControlHubSheet {
     return this.surfaceWidthVp < PHONE_BREAKPOINT_VP;
   }
 
+  /** Recessed segmented track: a touch darker than the page surface. */
+  private segmentTrackColor(): string {
+    return this.isDark ? '#15181D' : '#E9EDF2';
+  }
+
+  /** Elevated active segment pill. */
+  private segmentActiveColor(): string {
+    return this.isDark ? '#272D38' : '#FFFFFF';
+  }
+
   /**
    * Single crisp status line for the inset proxy bar. Idle/direct reads
    * "直连"; running shows the routing mode + live delay; transitional and
@@ -190,8 +199,8 @@ export struct ControlHubSheet {
     .layoutWeight(1)
     .height('100%')
     .justifyContent(FlexAlign.Center)
-    .borderRadius(RADIUS_MD)
-    .backgroundColor(tab === this.currentTab ? this.palette().bgElevated : Color.Transparent)
+    .borderRadius(8)
+    .backgroundColor(tab === this.currentTab ? this.segmentActiveColor() : Color.Transparent)
     .onClick(() => {
       this.currentTab = tab;
     })
@@ -200,17 +209,16 @@ export struct ControlHubSheet {
 
   @Builder
   private segmentedBar() {
-    Row() {
+    Row({ space: 2 }) {
       this.segmentCell('多开账号', HubTab.ACCOUNTS)
       this.segmentCell('代理网络', HubTab.PROXY)
       this.segmentCell('高级代理', HubTab.ADVANCED)
     }
     .width('100%')
-    .height(40)
+    .height(36)
     .padding(3)
-    .borderRadius(RADIUS_LG)
-    .backgroundColor(this.palette().bgCard)
-    .border({ width: 0.5, color: this.palette().border })
+    .borderRadius(10)
+    .backgroundColor(this.segmentTrackColor())
     .accessibilityText('控制中枢分区切换')
   }
 
@@ -232,20 +240,20 @@ export struct ControlHubSheet {
         // Active account avatar + name + fingerprint subline.
         Row() {
           Text(this.activeProfile.badgeText)
-            .fontSize(FONT_BODY_SM)
+            .fontSize(12)
             .fontWeight(WEIGHT_BOLD)
             .fontColor('#FFFFFF')
             .textAlign(TextAlign.Center)
-            .width(36)
-            .height(36)
-            .borderRadius(18)
+            .width(32)
+            .height(32)
+            .borderRadius(16)
             .backgroundColor(this.activeProfile.accentColor)
             .accessibilityText('当前账号 ' + this.activeProfile.name)
 
           Column() {
             Text(this.activeProfile.name)
               .fontSize(FONT_BODY)
-              .fontWeight(WEIGHT_SEMI)
+              .fontWeight(WEIGHT_BOLD)
               .fontColor(this.palette().textPrimary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -282,20 +290,20 @@ export struct ControlHubSheet {
         .margin({ left: SPACE_XS })
       }
       .width('100%')
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_MD, bottom: SPACE_MD })
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: 10, bottom: 10 })
       .alignItems(VerticalAlign.Center)
 
       // ===== 2. Inset live proxy bar (soft card, no harsh full-width band) =====
       Column() {
         Row() {
           Circle()
-            .width(8)
-            .height(8)
+            .width(7)
+            .height(7)
             .fill(proxyStateColor(this.proxySnapshot.state, this.isDark))
             .accessibilityText('代理状态 ' + this.proxyStatusText())
 
           Text(this.proxyStatusText())
-            .fontSize(FONT_BODY_SM)
+            .fontSize(12)
             .fontWeight(WEIGHT_MEDIUM)
             .fontColor(this.palette().textPrimary)
             .maxLines(1)
@@ -311,14 +319,15 @@ export struct ControlHubSheet {
             .accessibilityText('代理开关')
         }
         .width('100%')
-        .padding({ left: 12, right: 10, top: 8, bottom: 8 })
-        .borderRadius(RADIUS_MD)
+        .height(36)
+        .padding({ left: 12, right: 10 })
+        .borderRadius(10)
         .backgroundColor(this.palette().bgCard)
         .border({ width: 0.5, color: this.palette().border })
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: 2, bottom: 10 })
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: 0, bottom: 8 })
 
       // ===== 3. Segmented tab switcher =====
       Column() {

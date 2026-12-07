@@ -36,7 +36,6 @@ import { NodeExplorerView, NodePurityEntry } from './NodeExplorerView';
 import { NetworkAutomationCard, defaultAutomationState, defaultNetworkEnv } from './NetworkAutomationCard';
 import { SubscriptionSheet } from './SubscriptionSheet';
 import {
-  MIN_TOUCH_VP,
   ErrorBanner,
   GhostButton,
   StatusPill
@@ -216,9 +215,9 @@ export struct ProxyTabView {
 
   @Builder
   heroCard() {
-    Column({ space: 14 }) {
+    Column({ space: 10 }) {
       // Status line: status pill + mode pill
-      Row({ space: 10 }) {
+      Row({ space: 8 }) {
         StatusPill({
           text: stateText(this.snapshot.state),
           dotColor: stateColor(this.snapshot.state, isProxyTabDark()),
@@ -226,21 +225,21 @@ export struct ProxyTabView {
         })
         Blank()
         Text(modeLabel(this.snapshot.mode))
-          .fontSize(13)
+          .fontSize(11)
           .fontWeight(FontWeight.Medium)
           .fontColor(modeColor(this.snapshot.mode, isProxyTabDark()))
           .backgroundColor(this.snapshot.mode === ProxyMode.DIRECT
             ? ProxyUiColors.chipRest(isProxyTabDark())
             : ProxyUiColors.primarySoft(isProxyTabDark()))
-          .borderRadius(10)
-          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+          .borderRadius(8)
+          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
       }
       .width('100%')
 
       // Active exit node
       Text(this.snapshot.activeNode.length > 0 ? this.snapshot.activeNode : '未选择节点')
-        .fontSize(18)
-        .fontWeight(FontWeight.Bold)
+        .fontSize(15)
+        .fontWeight(600)
         .fontColor(ProxyUiColors.text(isProxyTabDark()))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -249,12 +248,12 @@ export struct ProxyTabView {
       // Latency + traffic counters
       Row({ space: 8 }) {
         Text(heroDelayText(this.snapshot))
-          .fontSize(13)
+          .fontSize(11)
           .fontWeight(FontWeight.Medium)
           .fontColor(heroDelayForeground(this.snapshot))
           .backgroundColor(heroDelayBackground(this.snapshot))
-          .borderRadius(10)
-          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+          .borderRadius(8)
+          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
           .maxLines(1)
 
         Blank()
@@ -282,36 +281,36 @@ export struct ProxyTabView {
       // Actions: three equal-width buttons, zero clipping on narrow phones
       Row({ space: 8 }) {
         Button(this.snapshot.state === ProxyRuntimeState.RUNNING ? '关闭代理' : '开启代理')
-          .fontSize(14)
+          .fontSize(13)
           .fontWeight(FontWeight.Medium)
           .fontColor('#FFFFFF')
           .backgroundColor(this.snapshot.state === ProxyRuntimeState.RUNNING
             ? ProxyUiColors.danger(isProxyTabDark())
             : ProxyUiColors.chipSelected(isProxyTabDark()))
-          .borderRadius(12)
-          .height(MIN_TOUCH_VP + 2)
+          .borderRadius(8)
+          .height(36)
           .layoutWeight(1)
           .enabled(this.snapshot.state !== ProxyRuntimeState.STARTING
             && this.snapshot.state !== ProxyRuntimeState.STOPPING)
           .onClick(() => this.onToggleProxy())
 
         Button('自动选优')
-          .fontSize(13)
+          .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.primary(isProxyTabDark()))
           .backgroundColor(ProxyUiColors.primarySoft(isProxyTabDark()))
-          .borderRadius(12)
-          .height(MIN_TOUCH_VP + 2)
+          .borderRadius(8)
+          .height(36)
           .layoutWeight(1)
           .onClick(() => this.onSmartSelect())
 
         Button(this.batchTesting ? '测速中' : '测速')
-          .fontSize(13)
+          .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.primary(isProxyTabDark()))
           .backgroundColor(ProxyUiColors.primarySoft(isProxyTabDark()))
-          .borderRadius(12)
-          .height(MIN_TOUCH_VP + 2)
+          .borderRadius(8)
+          .height(36)
           .layoutWeight(1)
           .enabled(!this.batchTesting)
           .onClick(() => this.onBatchTest())
@@ -321,11 +320,11 @@ export struct ProxyTabView {
       if (this.batchTesting) {
         Row({ space: 8 }) {
           LoadingProgress()
-            .width(16)
-            .height(16)
+            .width(14)
+            .height(14)
             .color(ProxyUiColors.primary(isProxyTabDark()))
           Text('正在测速…')
-            .fontSize(12)
+            .fontSize(11)
             .fontColor(ProxyUiColors.textSecondary(isProxyTabDark()))
         }
         .width('100%')
@@ -333,8 +332,8 @@ export struct ProxyTabView {
       }
     }
     .width('100%')
-    .padding(16)
-    .borderRadius(16)
+    .padding(14)
+    .borderRadius(14)
     .backgroundColor(ProxyUiColors.card(isProxyTabDark()))
     .accessibilityText('代理主控卡片，状态' + stateText(this.snapshot.state)
       + '，模式' + modeLabel(this.snapshot.mode))
@@ -343,14 +342,14 @@ export struct ProxyTabView {
   @Builder
   subscriptionBar() {
     Row({ space: 10 }) {
-      Column({ space: 3 }) {
+      Column({ space: 2 }) {
         Text('当前订阅')
           .fontSize(11)
           .fontColor(ProxyUiColors.textTertiary(isProxyTabDark()))
         Row({ space: 6 }) {
           Text(this.activeSubscriptionName.length > 0 ? this.activeSubscriptionName : '未设置订阅')
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
+            .fontSize(13)
+            .fontWeight(600)
             .fontColor(ProxyUiColors.text(isProxyTabDark()))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -379,8 +378,8 @@ export struct ProxyTabView {
       }
     }
     .width('100%')
-    .padding(14)
-    .borderRadius(14)
+    .padding({ left: 12, right: 10, top: 10, bottom: 10 })
+    .borderRadius(10)
     .backgroundColor(ProxyUiColors.card(isProxyTabDark()))
     .accessibilityText('订阅栏，' + this.activeSubscriptionName + '，'
       + this.activeSubscriptionNodeCount.toString() + '个节点')
@@ -389,7 +388,7 @@ export struct ProxyTabView {
   build() {
     Column() {
       Scroll() {
-        Column({ space: 12 }) {
+        Column({ space: 10 }) {
           this.heroCard()
           this.subscriptionBar()
 
@@ -408,10 +407,10 @@ export struct ProxyTabView {
             onRunOnceNow: () => this.onAutomationRunOnce()
           })
 
-          Column({ space: 12 }) {
+          Column({ space: 10 }) {
             Text('节点浏览器')
-              .fontSize(15)
-              .fontWeight(FontWeight.Bold)
+              .fontSize(14)
+              .fontWeight(600)
               .fontColor(ProxyUiColors.text(isProxyTabDark()))
             NodeExplorerView({
               nodes: this.nodes,
@@ -422,12 +421,12 @@ export struct ProxyTabView {
             })
           }
           .width('100%')
-          .padding(16)
-          .borderRadius(16)
+          .padding(14)
+          .borderRadius(14)
           .backgroundColor(ProxyUiColors.card(isProxyTabDark()))
           .alignItems(HorizontalAlign.Start)
 
-          Blank().height(24)
+          Blank().height(16)
         }
         .width('100%')
         .padding({ left: 16, right: 16, top: 12, bottom: 12 })

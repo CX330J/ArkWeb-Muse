@@ -16,6 +16,7 @@ import {
   ScreeningProgress
 } from '../../contracts/ProxyContracts';
 import { ProxyUiColors } from '../proxy/ProxyUiModels';
+import { SegmentedBar, SegmentOption } from '../proxy/ProxyUiWidgets';
 import { ChainedProxyCard, defaultChainConfig, defaultAttribution } from './ChainedProxyCard';
 import { SmartFilterPanel, defaultFilterConfig, defaultProgress } from './SmartFilterPanel';
 
@@ -24,6 +25,12 @@ enum AdvancedSubTab {
   CHAINED = 0,
   SMART_FILTER = 1
 }
+
+/** Sub-tab segments in display order. */
+const SUB_TAB_SEGMENTS: Array<SegmentOption> = [
+  new SegmentOption('chained', '链式代理'),
+  new SegmentOption('filter', '智能筛选')
+];
 
 @Component
 export struct AdvancedProxyTabView {
@@ -56,43 +63,25 @@ export struct AdvancedProxyTabView {
   // ---- local state --------------------------------------------------------
   @State subTab: AdvancedSubTab = AdvancedSubTab.CHAINED;
 
-  @Builder
-  subTabChip(label: string, tab: AdvancedSubTab) {
-    Text(label)
-      .fontSize(14)
-      .fontWeight(this.subTab === tab ? FontWeight.Bold : FontWeight.Normal)
-      .fontColor(this.subTab === tab ? '#FFFFFF' : ProxyUiColors.chipRestText(isAdvDark()))
-      .backgroundColor(this.subTab === tab ? ProxyUiColors.chipSelected(isAdvDark())
-        : Color.Transparent)
-      .borderRadius(10)
-      .textAlign(TextAlign.Center)
-      .constraintSize({ minHeight: 36 })
-      .padding({ left: 18, right: 18, top: 7, bottom: 7 })
-      .layoutWeight(1)
-      .onClick(() => {
-        this.subTab = tab;
-      })
-  }
-
   build() {
-    Column({ space: 12 }) {
+    Column({ space: 10 }) {
       // Sub-segment bar — inset 16vp so it aligns flush with the cards below.
       Column() {
-        Row({ space: 4 }) {
-          this.subTabChip('链式代理', AdvancedSubTab.CHAINED)
-          this.subTabChip('智能筛选', AdvancedSubTab.SMART_FILTER)
-        }
-        .width('100%')
-        .padding(4)
-        .borderRadius(12)
-        .backgroundColor(ProxyUiColors.card(isAdvDark()))
-        .alignItems(VerticalAlign.Center)
+        SegmentedBar({
+          options: SUB_TAB_SEGMENTS,
+          selectedValue: this.subTab === AdvancedSubTab.CHAINED ? 'chained' : 'filter',
+          barHeight: 36,
+          segmentFontSize: 13,
+          onSelect: (value: string) => {
+            this.subTab = value === 'chained' ? AdvancedSubTab.CHAINED : AdvancedSubTab.SMART_FILTER;
+          }
+        })
       }
       .width('100%')
-      .padding({ left: 16, right: 16, top: 4, bottom: 8 })
+      .padding({ left: 16, right: 16, top: 2, bottom: 6 })
 
       Scroll() {
-        Column({ space: 12 }) {
+        Column({ space: 10 }) {
           if (this.subTab === AdvancedSubTab.CHAINED) {
             ChainedProxyCard({
               chainEnabled: this.chainEnabled,

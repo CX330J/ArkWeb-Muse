@@ -30,8 +30,7 @@ import {
   NumberFieldRow,
   PrimaryButton,
   ErrorBanner,
-  WeightSliderRow,
-  MIN_TOUCH_VP
+  WeightSliderRow
 } from '../proxy/ProxyUiWidgets';
 
 /** Immutable chip definition pairing a value with its label. */
@@ -217,10 +216,10 @@ export struct SmartFilterPanel {
 
   @Builder
   runnerCard() {
-    Column({ space: 12 }) {
+    Column({ space: 10 }) {
       Text('智能筛选')
         .fontSize(14)
-        .fontWeight(FontWeight.Bold)
+        .fontWeight(600)
         .fontColor(ProxyUiColors.text(isFilterDark()))
 
       PrimaryButton({
@@ -240,7 +239,7 @@ export struct SmartFilterPanel {
       Text('已筛 ' + this.progress.completed.toString() + ' / '
         + this.progress.total.toString() + ' · 合格 '
         + this.progress.qualifiedCount.toString())
-        .fontSize(13)
+        .fontSize(11)
         .fontColor(ProxyUiColors.textSecondary(isFilterDark()))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -252,18 +251,18 @@ export struct SmartFilterPanel {
         type: ProgressType.Linear
       })
         .width('100%')
-        .height(8)
+        .height(6)
         .color(ProxyUiColors.primary(isFilterDark()))
         .backgroundColor(ProxyUiColors.field(isFilterDark()))
 
       if (this.hasPendingResult) {
         Button('应用筛选结果')
-          .fontSize(14)
+          .fontSize(13)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.primary(isFilterDark()))
           .backgroundColor(ProxyUiColors.primarySoft(isFilterDark()))
-          .borderRadius(10)
-          .height(44)
+          .borderRadius(8)
+          .height(36)
           .width('100%')
           .onClick(() => this.onApplyResult())
       }
@@ -275,13 +274,13 @@ export struct SmartFilterPanel {
   @Builder
   prefChip(label: string, selected: boolean, order: Array<string>) {
     Text(label)
-      .fontSize(13)
+      .fontSize(12)
       .fontWeight(selected ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(selected ? '#FFFFFF' : ProxyUiColors.chipRestText(isFilterDark()))
       .backgroundColor(selected ? ProxyUiColors.chipSelected(isFilterDark())
         : ProxyUiColors.chipRest(isFilterDark()))
-      .borderRadius(10)
-      .height(40)
+      .borderRadius(8)
+      .height(32)
       .textAlign(TextAlign.Center)
       .layoutWeight(1)
       .onClick(() => this.applyPreferredPreset(order))
@@ -290,10 +289,10 @@ export struct SmartFilterPanel {
 
   @Builder
   preferenceCard() {
-    Column({ space: 12 }) {
+    Column({ space: 10 }) {
       Text('常用偏好')
         .fontSize(14)
-        .fontWeight(FontWeight.Bold)
+        .fontWeight(600)
         .fontColor(ProxyUiColors.text(isFilterDark()))
 
       ToggleRow({
@@ -305,9 +304,9 @@ export struct SmartFilterPanel {
         }
       })
 
-      Column({ space: 8 }) {
+      Column({ space: 6 }) {
         Text('地区偏好')
-          .fontSize(14)
+          .fontSize(13)
           .fontColor(ProxyUiColors.text(isFilterDark()))
 
         Row({ space: 8 }) {
@@ -348,16 +347,16 @@ export struct SmartFilterPanel {
   @Builder
   regionChip(code: string) {
     Text(code)
-      .fontSize(12)
+      .fontSize(11)
       .fontWeight(this.isRegionBlocked(code) ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.isRegionBlocked(code) ? '#FFFFFF'
         : ProxyUiColors.chipRestText(isFilterDark()))
       .backgroundColor(this.isRegionBlocked(code)
         ? ProxyUiColors.chipSelected(isFilterDark()) : ProxyUiColors.chipRest(isFilterDark()))
-      .borderRadius(15)
-      .height(30)
-      .padding({ left: 10, right: 10 })
-      .margin({ right: 6, bottom: 6 })
+      .borderRadius(8)
+      .height(28)
+      .padding({ left: 9, right: 9 })
+      .margin({ right: 5, bottom: 5 })
       .textAlign(TextAlign.Center)
       .onClick(() => this.toggleBlockedRegion(code))
   }
@@ -365,15 +364,15 @@ export struct SmartFilterPanel {
   @Builder
   dedupeChip(label: string, value: string) {
     Text(label)
-      .fontSize(13)
+      .fontSize(12)
       .fontWeight(this.isDedupeSelected(value)
         ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.isDedupeSelected(value) ? '#FFFFFF'
         : ProxyUiColors.chipRestText(isFilterDark()))
       .backgroundColor(this.isDedupeSelected(value)
         ? ProxyUiColors.chipSelected(isFilterDark()) : ProxyUiColors.chipRest(isFilterDark()))
-      .borderRadius(10)
-      .height(38)
+      .borderRadius(8)
+      .height(32)
       .textAlign(TextAlign.Center)
       .layoutWeight(1)
       .onClick(() => {
@@ -394,16 +393,16 @@ export struct SmartFilterPanel {
 
   @Builder
   expertCard() {
-    Column({ space: 12 }) {
+    Column({ space: 10 }) {
       Row() {
         Text(this.expertExpanded ? '高级参数 ▴' : '高级参数 ▾')
-          .fontSize(13)
+          .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.primary(isFilterDark()))
         Blank()
       }
       .width('100%')
-      .constraintSize({ minHeight: MIN_TOUCH_VP })
+      .constraintSize({ minHeight: 40 })
       .alignItems(VerticalAlign.Center)
       .onClick(() => {
         this.expertExpanded = !this.expertExpanded;
@@ -412,10 +411,11 @@ export struct SmartFilterPanel {
       if (this.expertExpanded) {
         Divider()
           .color(ProxyUiColors.divider(isFilterDark()))
+          .strokeWidth(0.5)
 
-        Column({ space: 8 }) {
+        Column({ space: 6 }) {
           Text('屏蔽地区')
-            .fontSize(14)
+            .fontSize(13)
             .fontColor(ProxyUiColors.text(isFilterDark()))
 
           Flex({ wrap: FlexWrap.Wrap }) {
@@ -428,9 +428,9 @@ export struct SmartFilterPanel {
         .width('100%')
         .alignItems(HorizontalAlign.Start)
 
-        Column({ space: 8 }) {
+        Column({ space: 6 }) {
           Text('去重方式')
-            .fontSize(14)
+            .fontSize(13)
             .fontColor(ProxyUiColors.text(isFilterDark()))
 
           Row({ space: 6 }) {
@@ -456,9 +456,9 @@ export struct SmartFilterPanel {
           }
         })
 
-        Column({ space: 8 }) {
+        Column({ space: 6 }) {
           Text('运营商')
-            .fontSize(14)
+            .fontSize(13)
             .fontColor(ProxyUiColors.text(isFilterDark()))
 
           Flex({ wrap: FlexWrap.Wrap }) {
@@ -489,10 +489,11 @@ export struct SmartFilterPanel {
 
         Divider()
           .color(ProxyUiColors.divider(isFilterDark()))
+          .strokeWidth(0.5)
 
-        Column({ space: 4 }) {
+        Column({ space: 2 }) {
           Text('评分权重')
-            .fontSize(14)
+            .fontSize(13)
             .fontColor(ProxyUiColors.text(isFilterDark()))
 
           this.weightRow('AI', 'ai')
@@ -509,39 +510,39 @@ export struct SmartFilterPanel {
   }
 
   build() {
-    Column({ space: 12 }) {
+    Column({ space: 10 }) {
       if (this.lastError.length > 0) {
         ErrorBanner({ message: this.lastError })
       }
 
-      Column({ space: 12 }) {
+      Column({ space: 10 }) {
         this.runnerCard()
       }
       .width('100%')
-      .padding(16)
-      .borderRadius(16)
+      .padding(14)
+      .borderRadius(14)
       .backgroundColor(ProxyUiColors.card(isFilterDark()))
       .alignItems(HorizontalAlign.Start)
 
-      Column({ space: 12 }) {
+      Column({ space: 10 }) {
         this.preferenceCard()
       }
       .width('100%')
-      .padding(16)
-      .borderRadius(16)
+      .padding(14)
+      .borderRadius(14)
       .backgroundColor(ProxyUiColors.card(isFilterDark()))
       .alignItems(HorizontalAlign.Start)
 
-      Column({ space: 12 }) {
+      Column({ space: 10 }) {
         this.expertCard()
       }
       .width('100%')
-      .padding(16)
-      .borderRadius(16)
+      .padding(14)
+      .borderRadius(14)
       .backgroundColor(ProxyUiColors.card(isFilterDark()))
       .alignItems(HorizontalAlign.Start)
 
-      Blank().height(12)
+      Blank().height(8)
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
