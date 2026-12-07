@@ -36,7 +36,7 @@ import { clampFabTop } from '../main/ets/ui/shell/EdgeControlPill';
 import { ProxyTabView, defaultSnapshot } from '../main/ets/ui/proxy/ProxyTabView';
 import { AdvancedProxyTabView } from '../main/ets/ui/advanced/AdvancedProxyTabView';
 import { defaultChainConfig } from '../main/ets/ui/advanced/ChainedProxyCard';
-import { defaultFilterConfig } from '../main/ets/ui/advanced/SmartFilterPanel';
+import { defaultFilterConfig } from '../main/ets/proxy/filter/FilterEngine';
 import {
   formatByteSize,
   formatDelayText,

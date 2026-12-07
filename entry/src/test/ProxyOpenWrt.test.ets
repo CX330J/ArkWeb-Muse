@@ -99,7 +99,7 @@ import { attributeChainHealth } from '../main/ets/proxy/chain/HopAttribution';
 
 // ---------------------------------------------------------------- fixtures
 
-function defaultFilterConfig(): NodeFilterConfig {
+function openWrtFilterConfig(): NodeFilterConfig {
   const weights: ScoreWeights = defaultScoreWeights();
   const cfg: NodeFilterConfig = {
     excludeMetadataNodes: true,
@@ -450,7 +450,7 @@ export default function proxyOpenWrtTest() {
     });
 
     it('enrichNodeMetadataPopulatesFields', 0, () => {
-      const cfg = defaultFilterConfig();
+      const cfg = openWrtFilterConfig();
       const node = makeNode('🇺🇸家宽原生 0.1倍', 'vless', [
         '- name: x', '  type: vless'
       ], 'us-1.example.com', 443);
@@ -463,7 +463,7 @@ export default function proxyOpenWrtTest() {
     });
 
     it('staticFilterReportReasonsAndDedup', 0, () => {
-      const cfg = defaultFilterConfig();
+      const cfg = openWrtFilterConfig();
       const nodes: Array<ProxyNode> = [
         makeNode('剩余流量：120GB', 'vless', ['- name: a', '  type: vless']),
         makeNode(' hysteria2 节点', 'hysteria2', ['- name: b', '  type: hysteria2']),
@@ -701,7 +701,7 @@ export default function proxyOpenWrtTest() {
 
   describe('proxyOpenWrtSmartScorer', () => {
     it('oneLuckySampleFailsViability', 0, () => {
-      const cfg = defaultFilterConfig();
+      const cfg = openWrtFilterConfig();
       const stats = emptyChainStats();
       stats.total = 1;
       stats.ok = 1;
@@ -712,7 +712,7 @@ export default function proxyOpenWrtTest() {
     });
 
     it('viableAfterEnoughSamples', 0, () => {
-      const cfg = defaultFilterConfig();
+      const cfg = openWrtFilterConfig();
       const stats = emptyChainStats();
       stats.total = 10;
       stats.ok = 9;
@@ -804,7 +804,7 @@ export default function proxyOpenWrtTest() {
     });
 
     it('hysteresisDwellHoldsAndBothGateRequired', 0, () => {
-      const cfg = defaultFilterConfig();
+      const cfg = openWrtFilterConfig();
       // Within dwell: always keep.
       expect(shouldKeepIncumbent(50, 99, 0, 100, cfg)).assertTrue();
       // After dwell: +14 points (below delta 15) → keep.
@@ -1194,7 +1194,7 @@ export default function proxyOpenWrtTest() {
     });
 
     it('pipelineEvaluatesAndRanks', 0, async () => {
-      const cfg = defaultFilterConfig();
+      const cfg = openWrtFilterConfig();
       const nodeA = makeNode('US-alpha', 'vless', ['- name: a', '  type: vless'],
         'a.example.com', 443, 'US', RegionTier.UNITED_STATES);
       const nodeB = makeNode('JP-beta', 'vless', ['- name: b', '  type: vless'],
@@ -1224,7 +1224,7 @@ export default function proxyOpenWrtTest() {
     });
 
     it('pipelinePreservesPreviousWhenNothingQualifies', 0, async () => {
-      const cfg = defaultFilterConfig();
+      const cfg = openWrtFilterConfig();
       const nodeDead = makeNode('US-dead', 'vless', ['- name: c', '  type: vless'],
         'c.example.com', 443, 'US', RegionTier.UNITED_STATES);
       const token = new CancellationToken();
@@ -1238,7 +1238,7 @@ export default function proxyOpenWrtTest() {
     });
 
     it('pipelineCancelsBetweenPhases', 0, async () => {
-      const cfg = defaultFilterConfig();
+      const cfg = openWrtFilterConfig();
       const nodeA = makeNode('US-alpha', 'vless', ['- name: a', '  type: vless'],
         'a.example.com', 443, 'US', RegionTier.UNITED_STATES);
       const token = new CancellationToken();

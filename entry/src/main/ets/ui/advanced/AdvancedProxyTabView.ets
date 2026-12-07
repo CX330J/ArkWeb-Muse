@@ -17,8 +17,9 @@ import {
 } from '../../contracts/ProxyContracts';
 import { ProxyUiColors, isProxyUiDark } from '../proxy/ProxyUiModels';
 import { SegmentedBar, SegmentOption } from '../proxy/ProxyUiWidgets';
+import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
 import { ChainedProxyCard, defaultChainConfig, defaultAttribution } from './ChainedProxyCard';
-import { SmartFilterPanel, defaultFilterConfig, defaultProgress } from './SmartFilterPanel';
+import { SmartFilterPanel, defaultProgress } from './SmartFilterPanel';
 
 /** Sub-segment index. */
 enum AdvancedSubTab {

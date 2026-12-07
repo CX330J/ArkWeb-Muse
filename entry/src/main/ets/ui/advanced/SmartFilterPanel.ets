@@ -19,6 +19,7 @@ import {
   ScreeningProgress,
   ScoreWeights
 } from '../../contracts/ProxyContracts';
+import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
 import {
   ProxyUiColors,
   isProxyUiDark,
@@ -548,33 +549,6 @@ export struct SmartFilterPanel {
     .width('100%')
     .alignItems(HorizontalAlign.Start)
   }
-}
-
-/** Default filter config keeps the @Prop initializer type-clean. */
-export function defaultFilterConfig(): NodeFilterConfig {
-  const weights: ScoreWeights = {
-    ai: 40, ipure: 35, quality: 20, ipcece: 5, social: 0,
-    streaming: 0, gaming: 0, ecommerce: 0, email: 0
-  };
-  const config: NodeFilterConfig = {
-    excludeMetadataNodes: true,
-    allowedProtocols: ['vless', 'trojan', 'vmess', 'ss', 'socks5', 'http'],
-    blockedRegions: ['HK', 'MO', 'CN', 'RU', 'IR', 'KP', 'CU', 'SY', 'BY', 'VE', 'MM', 'SD'],
-    preferredRegions: ['US', 'JP', 'SG'],
-    dedupeMode: 'name',
-    maxMultiplier: 0,
-    ispFilter: '',
-    nativeOnly: false,
-    requireStrictUnknownNotClean: true,
-    weights: weights,
-    minSamples: 6,
-    minSuccessRate: 0.65,
-    maxEwmaFail: 0.35,
-    dwellSeconds: 21600,
-    replacePointDelta: 15,
-    replaceRatio: 1.25
-  };
-  return config;
 }
 
 /** Default progress keeps the @Prop initializer type-clean. */
