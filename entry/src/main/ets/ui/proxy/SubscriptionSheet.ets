@@ -37,7 +37,8 @@ export struct SubscriptionSheet {
   onRefreshSubscription: (id: string) => void = () => {};
   onActivateSubscription: (id: string) => void = () => {};
   onDeleteSubscription: (id: string) => void = () => {};
-  onAddSubscription: (name: string, url: string, pastePayload: string) => void = () => {};
+  onAddSubscription: (name: string, url: string, pastePayload: string) => Promise<string> =
+    async (): Promise<string> => '';
   onClose: () => void = () => {};
 
   // ---- local state --------------------------------------------------------
@@ -53,15 +54,17 @@ export struct SubscriptionSheet {
     this.nowMs = Date.now();
   }
 
-  private validateAndSubmit(): void {
+  private async validateAndSubmit(): Promise<void> {
     const name: string = this.inputName.trim();
     this.errorText = '';
     if (name.length === 0) {
       this.errorText = '请先填写订阅名称';
       return;
     }
+    let url: string = '';
+    let payload: string = '';
     if (this.addSource === AddSourceKind.URL) {
-      const url: string = this.inputUrl.trim();
+      url = this.inputUrl.trim();
       if (url.length === 0) {
         this.errorText = '请粘贴订阅链接';
         return;
@@ -70,17 +73,29 @@ export struct SubscriptionSheet {
         this.errorText = '订阅链接必须以 http:// 或 https:// 开头';
         return;
       }
-      this.submitting = true;
-      this.onAddSubscription(name, url, '');
-      return;
-    }
-    const payload: string = this.inputPaste.trim();
-    if (payload.length === 0) {
-      this.errorText = '请粘贴 YAML 配置或节点 URI';
-      return;
+    } else {
+      payload = this.inputPaste.trim();
+      if (payload.length === 0) {
+        this.errorText = '请粘贴 YAML 配置或节点 URI';
+        return;
+      }
     }
     this.submitting = true;
-    this.onAddSubscription(name, '', payload);
+    this.errorText = '';
+    try {
+      const err: string = await this.onAddSubscription(name, url, payload);
+      if (err.length > 0) {
+        this.errorText = err;
+      } else {
+        this.inputName = '';
+        this.inputUrl = '';
+        this.inputPaste = '';
+      }
+    } catch (e) {
+      this.errorText = e instanceof Error ? e.message : JSON.stringify(e);
+    } finally {
+      this.submitting = false;
+    }
   }
 
   @Builder

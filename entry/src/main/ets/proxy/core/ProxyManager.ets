@@ -496,6 +496,21 @@ export class ProxyManagerImpl implements IProxyManager {
     return this.subs;
   }
 
+  /**
+   * Ensure libmihomo.so is dlopen'd before ANY NAPI call that needs it
+   * (normalizeSubscription during subscription import, start during enable).
+   * Idempotent: cheap after the first successful load.
+   */
+  ensureCoreLoaded(): boolean {
+    if (MihomoCore.isAvailable()) {
+      return true;
+    }
+    if (this.bundleCodeDir.length === 0 || this.filesDir.length === 0) {
+      return false;
+    }
+    return MihomoCore.load(this.bundleCodeDir, this.filesDir).ok;
+  }
+
   // --------------------------------------------------------------------------
   // core lifecycle internals
   // --------------------------------------------------------------------------

@@ -1034,17 +1034,28 @@ export class AppCoordinator {
     }
   }
 
-  async addSubscription(name: string, urlOrRaw: string, isRaw: boolean): Promise<void> {
+  /**
+   * Add a subscription. Returns '' on success or a concrete error string
+   * (also toasted) so the sheet can surface it and reset its submitting state.
+   * The mihomo kernel MUST be loaded before normalizeSubscription runs.
+   */
+  async addSubscription(name: string, urlOrRaw: string, isRaw: boolean): Promise<string> {
     const subs: Subscriptions | null = this.subs;
     if (subs === null) {
-      return;
+      return '服务未初始化';
+    }
+    if (!this.proxyManager.ensureCoreLoaded()) {
+      const loadError: string = '内核加载失败';
+      this.toast('添加订阅失败：' + loadError);
+      return loadError;
     }
     const result: SubscriptionOpResult = isRaw
       ? await subs.addSubscriptionFromText(urlOrRaw, name)
       : await subs.addSubscriptionFromUrl(urlOrRaw, name);
     if (!result.ok) {
-      this.toast('添加订阅失败：' + (result.error !== undefined ? result.error : '未知错误'));
-      return;
+      const error: string = result.error !== undefined ? result.error : '未知错误';
+      this.toast('添加订阅失败：' + error);
+      return error;
     }
     await subs.getActiveData();
     this.refreshProxyData();
@@ -1052,6 +1063,7 @@ export class AppCoordinator {
     this.refreshProxyData();
     this.toast('订阅已添加');
     this.publish();
+    return '';
   }
 
   async refreshSubscription(id: string): Promise<void> {
@@ -1059,6 +1071,7 @@ export class AppCoordinator {
     if (subs === null) {
       return;
     }
+    this.proxyManager.ensureCoreLoaded();
     const result: SubscriptionOpResult = await subs.refreshSubscription(id);
     this.refreshProxyData();
     if (id === subs.getActiveId()) {
@@ -1075,6 +1088,7 @@ export class AppCoordinator {
     if (subs === null) {
       return;
     }
+    this.proxyManager.ensureCoreLoaded();
     const active: SubscriptionRecord | null = subs.getActive();
     if (active !== null) {
       await this.refreshSubscription(active.id);

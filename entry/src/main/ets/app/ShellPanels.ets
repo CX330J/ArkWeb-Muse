@@ -438,8 +438,11 @@ export struct SubscriptionSheetHost {
       onDeleteSubscription: (id: string): void => {
         this.coordinator?.deleteSubscription(id);
       },
-      onAddSubscription: (name: string, url: string, pastePayload: string): void => {
-        this.coordinator?.addSubscription(name, url.length > 0 ? url : pastePayload, url.length === 0);
+      onAddSubscription: (name: string, url: string, pastePayload: string): Promise<string> => {
+        return this.coordinator !== null
+          ? this.coordinator.addSubscription(name, url.length > 0 ? url : pastePayload,
+            url.length === 0)
+          : Promise.resolve('服务未初始化');
       },
       onClose: (): void => {
         this.onClose();
