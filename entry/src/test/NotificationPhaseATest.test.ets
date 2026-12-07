@@ -65,6 +65,21 @@ function buildPayloadFixture(): NotificationPayload {
   return payload;
 }
 
+/** Counts non-overlapping occurrences of `needle` inside `haystack`. */
+function countOccurrences(haystack: string, needle: string): number {
+  let count: number = 0;
+  let from: number = 0;
+  while (true) {
+    const at: number = haystack.indexOf(needle, from);
+    if (at < 0) {
+      break;
+    }
+    count++;
+    from = at + needle.length;
+  }
+  return count;
+}
+
 export default function notificationPhaseATest() {
   describe('notificationPhaseA', () => {
 
@@ -324,6 +339,52 @@ export default function notificationPhaseATest() {
       expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('65536')).assertLargerOrEqual(0);
       // No prompt / token / message text is ever logged.
       expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('console.log')).assertEqual(-1);
+    });
+
+    it('bridgeScriptWebSocketFastPathPrecedesJsonParse', 0, () => {
+      const parseAt: number = WEB_NOTIFICATION_BRIDGE_JS.indexOf('JSON.parse(raw)');
+      expect(parseAt).assertLarger(0);
+      // Stage 1: type/size guard.
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf(
+        'typeof raw!=="string"||raw.length<12||raw.length>65536')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('raw.length===0')).assertEqual(-1);
+      // Stage 2: foreground guard BEFORE parsing.
+      const foregroundAt: number =
+        WEB_NOTIFICATION_BRIDGE_JS.indexOf('isForeground()&&document.hidden!==true');
+      expect(foregroundAt).assertLargerOrEqual(0);
+      expect(foregroundAt < parseAt).assertTrue();
+      // Stage 3: O(1) streaming-delta rejection + actionable-marker gate.
+      const deltaAt: number =
+        WEB_NOTIFICATION_BRIDGE_JS.indexOf('raw.indexOf("delta.text_append")>=0');
+      expect(deltaAt).assertLargerOrEqual(0);
+      expect(deltaAt < parseAt).assertTrue();
+      const markerAt: number = WEB_NOTIFICATION_BRIDGE_JS.indexOf('raw.indexOf("approval")<0');
+      expect(markerAt).assertLargerOrEqual(0);
+      expect(markerAt < parseAt).assertTrue();
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('raw.indexOf("task.status")<0')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('raw.indexOf("message.assistant")<0')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('raw.indexOf("delta.message_done")<0')).assertLargerOrEqual(0);
+    });
+
+    it('bridgeScriptTitleObserverIsTargetedNotHeadSubtree', 0, () => {
+      // Direct observation of the <title> element only.
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('document.querySelector("title")')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf(
+        'titleObserver.observe(title,{subtree:true,childList:true,characterData:true})'))
+        .assertLargerOrEqual(0);
+      // The head observer is minimal: direct children only, never subtree.
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf(
+        'headObserver.observe(head,{childList:true})')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf(
+        'observer.observe(target,{subtree:true,childList:true,characterData:true})')).assertEqual(-1);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('var target=document.head||document.documentElement'))
+        .assertEqual(-1);
+      expect(countOccurrences(WEB_NOTIFICATION_BRIDGE_JS, 'subtree:true')).assertEqual(1);
+      // Rebinding disconnects the previous observers: zero observer leaks.
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('titleObserver.disconnect()')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('headObserver.disconnect()')).assertLargerOrEqual(0);
+      // Head churn only rebinds when a TITLE node actually appears/disappears.
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('nodeName==="TITLE"')).assertLargerOrEqual(0);
     });
   });
 }

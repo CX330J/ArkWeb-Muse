@@ -72,14 +72,21 @@ const HOVER_FIX_JS_BODY: string =
  *  - `Notification.permission` queries the real native permission through
  *    `bridge.isEnabled()` (no unconditional 'granted' lie).
  *  - `close()` asks the native side to cancel the matching tag.
- *  - A title observer records a baseline, ignores the first 1500 ms after
- *    load, only reports while backgrounded (`!isForeground()` or
- *    `document.hidden`), and throttles 1500 ms/tag + 5000 ms/session.
+ *  - A targeted `<title>` observer records a baseline, ignores the first
+ *    1500 ms after load, only reports while backgrounded (`!isForeground()`
+ *    or `document.hidden`), and throttles 1500 ms/tag + 5000 ms/session.
+ *    The observer is bound directly to the `<title>` element (childList +
+ *    characterData + subtree) instead of the whole `<head>` subtree, so
+ *    `<style>`/`<link>`/`<meta>` churn never schedules a title check. A
+ *    minimal non-subtree `{childList:true}` observer on `<head>` only
+ *    rebinds the title observer when a `<title>` is added/replaced.
  *  - A read-only `window.WebSocket` Proxy observes `message` events and
  *    reports terminal/alert metadata (`message.assistant`,
  *    `delta.message_done`, terminal `task.status`, `approval_request`).
  *    `delta.text_append` is explicitly ignored and NO message text, prompt
- *    or token is ever logged or forwarded.
+ *    or token is ever logged or forwarded. The message handler runs a
+ *    zero-allocation fast path (size guard → foreground guard → O(1) marker
+ *    pre-filter) so streaming frames never reach `JSON.parse`.
  */
 const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '(function(){try{' +
@@ -162,14 +169,45 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'if(titleTimer){clearTimeout(titleTimer);}' +
   'titleTimer=setTimeout(function(){titleTimer=0;checkTitle();},800);' +
   '}catch(e){}};' +
+  'var titleObserver=null;var headObserver=null;' +
+  'var observedTitle=null;var observedHead=null;' +
+  'var findTitle=function(){try{' +
+  'if(document.querySelector){return document.querySelector("title");}' +
+  'var list=document.getElementsByTagName?document.getElementsByTagName("title"):null;' +
+  'return list&&list.length?list[0]:null;}catch(e){return null;}};' +
+  'var bindTitleObserver=function(){try{' +
+  'var title=findTitle();' +
+  'if(title===observedTitle){return;}' +
+  'if(titleObserver){try{titleObserver.disconnect();}catch(e){}titleObserver=null;}' +
+  'observedTitle=title;' +
+  'if(!title||typeof MutationObserver!=="function"){return;}' +
+  'titleObserver=new MutationObserver(function(){scheduleTitleCheck();});' +
+  'titleObserver.observe(title,{subtree:true,childList:true,characterData:true});' +
+  '}catch(e){}};' +
+  'var hasTitleNode=function(nodes){try{' +
+  'if(!nodes){return false;}' +
+  'for(var i=0;i<nodes.length;i++){var n=nodes[i];if(n&&n.nodeName==="TITLE"){return true;}}' +
+  'return false;}catch(e){return false;}};' +
+  'var bindHeadObserver=function(){try{' +
+  'var head=document.head||document.documentElement;' +
+  'if(!head||head===observedHead){return;}' +
+  'if(headObserver){try{headObserver.disconnect();}catch(e){}headObserver=null;}' +
+  'observedHead=head;' +
+  'headObserver=new MutationObserver(function(records){try{' +
+  'var relevant=false;records=records||[];' +
+  'for(var i=0;i<records.length&&!relevant;i++){' +
+  'var rec=records[i];' +
+  'if(hasTitleNode(rec.addedNodes)||hasTitleNode(rec.removedNodes)){relevant=true;}}' +
+  'if(!relevant){return;}' +
+  'bindTitleObserver();bindHeadObserver();scheduleTitleCheck();' +
+  '}catch(e){}});' +
+  'headObserver.observe(head,{childList:true});' +
+  '}catch(e){}};' +
   'var installTitleObserver=function(){try{' +
   'lastTitle=safeText(document.title).replace(/^\\s+|\\s+$/g,"");' +
   'graceUntil=Date.now()+1500;' +
   'if(typeof MutationObserver!=="function"){return;}' +
-  'var target=document.head||document.documentElement;' +
-  'if(!target){return;}' +
-  'var observer=new MutationObserver(function(){scheduleTitleCheck();});' +
-  'observer.observe(target,{subtree:true,childList:true,characterData:true});' +
+  'bindTitleObserver();bindHeadObserver();' +
   '}catch(e){}};' +
   'if(document.readyState==="loading"){' +
   'document.addEventListener("DOMContentLoaded",installTitleObserver,{once:true});' +
@@ -182,7 +220,13 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var terminal=function(status){return status==="completed"||status==="failed"' +
   '||status==="errored"||status==="cancelled"||status==="canceled";};' +
   'var handleMessage=function(raw){try{' +
-  'if(typeof raw!=="string"||raw.length===0||raw.length>65536){return;}' +
+  'if(typeof raw!=="string"||raw.length<12||raw.length>65536){return;}' +
+  // Streaming fast path: never parse a frame while the chat is visible…
+  'if(isForeground()&&document.hidden!==true){return;}' +
+  // …and O(1)-reject token deltas + frames without any actionable marker.
+  'if(raw.indexOf("delta.text_append")>=0){return;}' +
+  'if(raw.indexOf("approval")<0&&raw.indexOf("task.status")<0' +
+  '&&raw.indexOf("message.assistant")<0&&raw.indexOf("delta.message_done")<0){return;}' +
   'var obj=JSON.parse(raw);' +
   'if(!obj||typeof obj!=="object"){return;}' +
   'var eventName=readText(obj.event)||readText(obj.type);' +
