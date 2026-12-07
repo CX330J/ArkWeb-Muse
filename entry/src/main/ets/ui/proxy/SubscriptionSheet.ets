@@ -50,6 +50,15 @@ export struct SubscriptionSheet {
   @State submitting: boolean = false;
   @State errorText: string = '';
 
+  /** Total merged redundant-pool size (sum of every saved subscription). */
+  private totalPooledNodeCount(): number {
+    let total: number = 0;
+    for (let i = 0; i < this.subscriptions.length; i++) {
+      total += this.subscriptions[i].nodeCount;
+    }
+    return total;
+  }
+
   private async validateAndSubmit(): Promise<void> {
     const name: string = this.inputName.trim();
     this.errorText = '';
@@ -129,18 +138,6 @@ export struct SubscriptionSheet {
           .enabled(!this.submitting)
           .onClick(() => this.onRefreshSubscription(record.id))
 
-        if (!record.active) {
-          Button('启用')
-            .fontSize(12)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.success(isSubDark()))
-            .backgroundColor(Color.Transparent)
-            .borderRadius(8)
-            .height(30)
-            .padding({ left: 8, right: 8 })
-            .onClick(() => this.onActivateSubscription(record.id))
-        }
-
         Button('删除')
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
@@ -158,8 +155,8 @@ export struct SubscriptionSheet {
     .borderRadius(12)
     .backgroundColor(ProxyUiColors.field(isSubDark()))
     .border({
-      width: record.active ? 1.5 : 1,
-      color: record.active ? ProxyUiColors.success(isSubDark())
+      width: record.id === this.activeSubscriptionId ? 1.5 : 1,
+      color: record.id === this.activeSubscriptionId ? ProxyUiColors.success(isSubDark())
         : ProxyUiColors.divider(isSubDark())
     })
   }
@@ -184,11 +181,15 @@ export struct SubscriptionSheet {
 
       Scroll() {
         Column({ space: 12 }) {
-          // Existing subscription cards
-          Text('已保存订阅')
+          // Existing subscription cards (one-line merged-pool hint, no subtitle)
+          Text(this.subscriptions.length > 0
+            ? '已保存订阅 · 共 ' + this.totalPooledNodeCount().toString() + ' 节点自动冗余'
+            : '已保存订阅')
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
             .fontColor(ProxyUiColors.text(isSubDark()))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
 
           if (this.subscriptions.length === 0) {
             Text('暂无订阅')
