@@ -1,15 +1,15 @@
 /**
- * NetworkAutomationCard.ets — Highly Customizable Wi-Fi SSID & Cellular
- * Network Automation card for Tab 2.
+ * NetworkAutomationCard.ets — Wi-Fi SSID & cellular network automation card
+ * for Tab 2.
  *
- * Header: master toggle + live network pill + last decision line.
- * Base transport rules: cellular / default-unmatched-Wi-Fi / offline, each
- * with an inline segmented action pill row (保持 / 关代理(直连) / 普通代理 /
- * 链式代理).
- * Custom Wi-Fi SSID rules: "+ 添加当前 Wi-Fi" 1-tap shortcut, inline add /
- * edit form (SSID pattern, match mode chips, action chips, note), existing
- * rule list with per-rule enable toggle + delete.
- * Bottom: manual-override hysteresis switch + run-once button.
+ * Header: master toggle + live network pill + resolved action.
+ * Base transport rules: cellular / default Wi-Fi / offline, each with an
+ * inline wrapping action chip row (保持 / 关闭代理 / 标准代理 / 链式代理).
+ * Wi-Fi rules: one-tap "+ 添加当前 Wi-Fi" (exact match → 关闭代理), a compact
+ * custom-rule form, and a 1-line rule list with enable toggle + delete.
+ * Bottom: manual-override switch + run-once button.
+ *
+ * Deliberately subtitle-free: crisp titles and live status values only.
  */
 
 import {
@@ -19,8 +19,6 @@ import {
   UiSsidMatchMode,
   UiWifiSsidRule,
   ProxyUiColors,
-  networkPillText,
-  actionLabel,
   matchModeLabel,
   resolveNetworkAction
 } from './ProxyUiModels';
@@ -38,7 +36,21 @@ const ACTION_CHOICES: Array<UiNetworkAutoAction> = [
 const MATCH_CHOICES: Array<UiSsidMatchMode> = ['exact', 'prefix', 'contains', 'wildcard'];
 
 /** The three base transport rule rows. */
-const BASE_RULE_LABELS: Array<string> = ['蜂窝移动网络', '默认未匹配 Wi-Fi', '网络离线'];
+const BASE_RULE_LABELS: Array<string> = ['蜂窝网络', '默认 Wi-Fi', '离线'];
+
+/** Crisp, everyday action labels for chips and badges. */
+function autoActionLabel(action: UiNetworkAutoAction): string {
+  if (action === 'disable_proxy') {
+    return '关闭代理';
+  }
+  if (action === 'enable_standard') {
+    return '标准代理';
+  }
+  if (action === 'enable_chained') {
+    return '链式代理';
+  }
+  return '保持';
+}
 
 @Component
 export struct NetworkAutomationCard {
@@ -57,6 +69,7 @@ export struct NetworkAutomationCard {
 
   // ---- local state --------------------------------------------------------
   @State expanded: boolean = false;
+  @State formVisible: boolean = false;
   @State editingRuleId: string = '';
   @State formPattern: string = '';
   @State formMatchMode: UiSsidMatchMode = 'exact';
@@ -77,6 +90,26 @@ export struct NetworkAutomationCard {
     return ProxyUiColors.textTertiary(dark);
   }
 
+  private isOnWifi(): boolean {
+    return this.currentEnv.transport === 'wifi' && this.currentEnv.ssid.length > 0;
+  }
+
+  private livePillText(): string {
+    if (this.currentEnv.transport === 'wifi') {
+      return this.currentEnv.ssid.length > 0 ? 'Wi-Fi · ' + this.currentEnv.ssid : 'Wi-Fi';
+    }
+    if (this.currentEnv.transport === 'cellular') {
+      return '蜂窝网络';
+    }
+    if (this.currentEnv.transport === 'ethernet') {
+      return '以太网';
+    }
+    if (this.currentEnv.transport === 'offline') {
+      return '离线';
+    }
+    return '未知网络';
+  }
+
   private beginAddRule(): void {
     this.editingRuleId = '';
     this.formPattern = this.currentEnv.transport === 'wifi' ? this.currentEnv.ssid : '';
@@ -84,6 +117,7 @@ export struct NetworkAutomationCard {
     this.formAction = 'disable_proxy';
     this.formNote = '';
     this.formError = '';
+    this.formVisible = true;
     this.expanded = true;
   }
 
@@ -94,13 +128,51 @@ export struct NetworkAutomationCard {
     this.formAction = rule.action;
     this.formNote = rule.note;
     this.formError = '';
+    this.formVisible = true;
     this.expanded = true;
+  }
+
+  /**
+   * One-tap "add current Wi-Fi": exact-match the live SSID and route it to
+   * 关闭代理. Reuses an existing exact rule id so repeated taps are idempotent.
+   */
+  private addCurrentWifiRule(): void {
+    const ssid: string = this.currentEnv.ssid.trim();
+    if (ssid.length === 0) {
+      this.beginAddRule();
+      return;
+    }
+    let existing: UiWifiSsidRule | null = null;
+    for (let i = 0; i < this.state.ssidRules.length; i++) {
+      const rule: UiWifiSsidRule = this.state.ssidRules[i];
+      if (rule.pattern === ssid && rule.matchMode === 'exact') {
+        existing = rule;
+        break;
+      }
+    }
+    const saved: UiWifiSsidRule = {
+      id: existing !== null ? existing.id : genRuleId(),
+      pattern: ssid,
+      matchMode: 'exact',
+      action: 'disable_proxy',
+      enabled: true,
+      note: existing !== null ? existing.note : ''
+    };
+    this.onSaveSsidRule(saved);
+  }
+
+  private closeForm(): void {
+    this.formVisible = false;
+    this.editingRuleId = '';
+    this.formPattern = '';
+    this.formNote = '';
+    this.formError = '';
   }
 
   private saveForm(): void {
     const pattern: string = this.formPattern.trim();
     if (pattern.length === 0) {
-      this.formError = 'SSID 规则文本不能为空';
+      this.formError = '规则不能为空';
       return;
     }
     const rule: UiWifiSsidRule = {
@@ -112,46 +184,37 @@ export struct NetworkAutomationCard {
       note: this.formNote.trim()
     };
     this.onSaveSsidRule(rule);
-    this.editingRuleId = '';
-    this.formPattern = '';
-    this.formNote = '';
-    this.formError = '';
+    this.closeForm();
   }
 
   @Builder
   actionChipRow(current: UiNetworkAutoAction, onPick: (a: UiNetworkAutoAction) => void) {
-    Row({ space: 6 }) {
+    Flex({ wrap: FlexWrap.Wrap }) {
       ForEach(ACTION_CHOICES, (choice: UiNetworkAutoAction) => {
         FilterChip({
-          label: actionLabel(choice),
+          label: autoActionLabel(choice),
           selected: current === choice,
           onChipClick: () => onPick(choice)
         })
       }, (choice: UiNetworkAutoAction) => choice)
     }
+    .width('100%')
   }
 
   @Builder
   baseRuleRow(index: number) {
-    Column({ space: 8 }) {
-      Row() {
-        Text(BASE_RULE_LABELS[index])
-          .fontSize(14)
-          .fontColor(ProxyUiColors.text(isAutoDark()))
-          .layoutWeight(1)
-        Text(actionLabel(this.baseActionFor(index)))
-          .fontSize(12)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.actionColorFor(this.baseActionFor(index), isAutoDark()))
-      }
-      .width('100%')
+    Column({ space: 6 }) {
+      Text(BASE_RULE_LABELS[index])
+        .fontSize(14)
+        .fontColor(ProxyUiColors.text(isAutoDark()))
+        .width('100%')
 
       this.actionChipRow(this.baseActionFor(index), (picked: UiNetworkAutoAction) => {
         this.onBaseActionChange(this.baseKeyFor(index), picked);
       })
     }
     .width('100%')
-    .padding({ top: 8, bottom: 8 })
+    .padding({ top: 6, bottom: 6 })
   }
 
   private baseActionFor(index: number): UiNetworkAutoAction {
@@ -176,78 +239,56 @@ export struct NetworkAutomationCard {
 
   @Builder
   ssidRuleRow(rule: UiWifiSsidRule) {
-    Column({ space: 6 }) {
-      Row({ space: 8 }) {
-        Column({ space: 3 }) {
-          Text(rule.pattern)
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(rule.enabled ? ProxyUiColors.text(isAutoDark())
-              : ProxyUiColors.textTertiary(isAutoDark()))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (rule.note.length > 0) {
-            Text(rule.note)
-              .fontSize(11)
-              .fontColor(ProxyUiColors.textTertiary(isAutoDark()))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-        }
-        .alignItems(HorizontalAlign.Start)
+    Row({ space: 8 }) {
+      Text(rule.pattern)
+        .fontSize(14)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(rule.enabled ? ProxyUiColors.text(isAutoDark())
+          : ProxyUiColors.textTertiary(isAutoDark()))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
+        .accessibilityText('编辑规则 ' + rule.pattern)
+        .onClick(() => this.beginEditRule(rule))
 
-        Toggle({ type: ToggleType.Switch, isOn: rule.enabled })
-          .accessibilityText('启用规则 ' + rule.pattern + (rule.enabled ? '，当前开启' : '，当前关闭'))
-          .onChange((on: boolean) => this.onToggleSsidRule(rule.id, on))
-      }
-      .width('100%')
+      Text(autoActionLabel(rule.action))
+        .fontSize(11)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.actionColorFor(rule.action, isAutoDark()))
+        .backgroundColor(ProxyUiColors.chipRest(isAutoDark()))
+        .borderRadius(8)
+        .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+        .maxLines(1)
 
-      Row({ space: 6 }) {
-        Text(matchModeLabel(rule.matchMode))
-          .fontSize(11)
-          .fontColor(ProxyUiColors.primary(isAutoDark()))
-          .backgroundColor(ProxyUiColors.primarySoft(isAutoDark()))
-          .borderRadius(8)
-          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-        Text(actionLabel(rule.action))
-          .fontSize(11)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.actionColorFor(rule.action, isAutoDark()))
-          .backgroundColor(ProxyUiColors.chipRest(isAutoDark()))
-          .borderRadius(8)
-          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+      Toggle({ type: ToggleType.Switch, isOn: rule.enabled })
+        .accessibilityText('启用规则 ' + rule.pattern + (rule.enabled ? '，当前开启' : '，当前关闭'))
+        .onChange((on: boolean) => this.onToggleSsidRule(rule.id, on))
 
-        Blank()
-
-        Text('编辑')
-          .fontSize(12)
-          .fontColor(ProxyUiColors.primary(isAutoDark()))
-          .padding({ left: 8, right: 8, top: 6, bottom: 6 })
-          .onClick(() => this.beginEditRule(rule))
-        Text('删除')
-          .fontSize(12)
-          .fontColor(ProxyUiColors.danger(isAutoDark()))
-          .padding({ left: 8, right: 8, top: 6, bottom: 6 })
-          .onClick(() => this.onDeleteSsidRule(rule.id))
-      }
-      .width('100%')
+      Text('✕')
+        .fontSize(14)
+        .fontColor(ProxyUiColors.danger(isAutoDark()))
+        .width(32)
+        .height(32)
+        .textAlign(TextAlign.Center)
+        .accessibilityText('删除规则 ' + rule.pattern)
+        .onClick(() => this.onDeleteSsidRule(rule.id))
     }
     .width('100%')
-    .padding(12)
+    .padding({ left: 12, right: 8, top: 6, bottom: 6 })
     .borderRadius(12)
     .backgroundColor(ProxyUiColors.field(isAutoDark()))
+    .alignItems(VerticalAlign.Center)
   }
 
   @Builder
   ruleForm() {
     Column({ space: 10 }) {
-      Text(this.editingRuleId.length > 0 ? '编辑 SSID 规则' : '新建 SSID 规则')
+      Text(this.editingRuleId.length > 0 ? '编辑 Wi-Fi 规则' : '新建 Wi-Fi 规则')
         .fontSize(13)
         .fontWeight(FontWeight.Medium)
         .fontColor(ProxyUiColors.text(isAutoDark()))
 
-      TextInput({ placeholder: 'SSID 规则文本（如 MyOpenWrt-5G）', text: this.formPattern })
+      TextInput({ placeholder: 'Wi-Fi 名称或通配符', text: this.formPattern })
         .fontSize(14)
         .height(MIN_TOUCH_VP)
         .backgroundColor(ProxyUiColors.bg(isAutoDark()))
@@ -260,7 +301,7 @@ export struct NetworkAutomationCard {
       Text('匹配方式')
         .fontSize(12)
         .fontColor(ProxyUiColors.textSecondary(isAutoDark()))
-      Row({ space: 6 }) {
+      Flex({ wrap: FlexWrap.Wrap }) {
         ForEach(MATCH_CHOICES, (mode: UiSsidMatchMode) => {
           FilterChip({
             label: matchModeLabel(mode),
@@ -271,6 +312,7 @@ export struct NetworkAutomationCard {
           })
         }, (mode: UiSsidMatchMode) => mode)
       }
+      .width('100%')
 
       Text('命中后执行')
         .fontSize(12)
@@ -279,7 +321,7 @@ export struct NetworkAutomationCard {
         this.formAction = picked;
       })
 
-      TextInput({ placeholder: '备注（可选，如：家里 OpenWrt 直连）', text: this.formNote })
+      TextInput({ placeholder: '备注（可选）', text: this.formNote })
         .fontSize(13)
         .height(MIN_TOUCH_VP)
         .backgroundColor(ProxyUiColors.bg(isAutoDark()))
@@ -303,12 +345,7 @@ export struct NetworkAutomationCard {
           .borderRadius(10)
           .height(40)
           .layoutWeight(1)
-          .onClick(() => {
-            this.editingRuleId = '';
-            this.formPattern = '';
-            this.formNote = '';
-            this.formError = '';
-          })
+          .onClick(() => this.closeForm())
         Button(this.editingRuleId.length > 0 ? '保存修改' : '保存规则')
           .fontSize(13)
           .fontWeight(FontWeight.Medium)
@@ -331,49 +368,43 @@ export struct NetworkAutomationCard {
     Column({ space: 12 }) {
       // ---- Header ---------------------------------------------------------
       Row({ space: 10 }) {
-        Column({ space: 3 }) {
-          Text('网络环境自动代理')
-            .fontSize(16)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(ProxyUiColors.text(isAutoDark()))
-          Text('按 Wi-Fi SSID 与蜂窝网络自动切换代理模式')
-            .fontSize(11)
-            .fontColor(ProxyUiColors.textTertiary(isAutoDark()))
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
+        Text('网络自动切换')
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(ProxyUiColors.text(isAutoDark()))
+          .layoutWeight(1)
 
         Toggle({ type: ToggleType.Switch, isOn: this.state.enabled })
-          .accessibilityText('网络环境自动代理总开关' + (this.state.enabled ? '，当前开启' : '，当前关闭'))
+          .accessibilityText('网络自动切换总开关' + (this.state.enabled ? '，当前开启' : '，当前关闭'))
           .onChange((on: boolean) => this.onMasterToggle(on))
       }
       .width('100%')
 
-      // Live network pill + decision line (visible even when collapsed)
+      // Live network pill + resolved action (visible even when collapsed)
       Row({ space: 8 }) {
-        Text(networkPillText(this.currentEnv))
+        Text(this.livePillText())
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.currentEnv.online ? ProxyUiColors.success(isAutoDark())
             : ProxyUiColors.textTertiary(isAutoDark()))
-          .backgroundColor(ProxyUiColors.chipRest(isAutoDark()))
+          .backgroundColor(this.currentEnv.online ? ProxyUiColors.successSoft(isAutoDark())
+            : ProxyUiColors.chipRest(isAutoDark()))
           .borderRadius(10)
           .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .constraintSize({ maxWidth: '70%' })
         if (this.state.enabled) {
-          Text('→ ' + actionLabel(resolveNetworkAction(this.state, this.currentEnv)))
+          Text('→ ' + autoActionLabel(resolveNetworkAction(this.state, this.currentEnv)))
             .fontSize(12)
             .fontColor(ProxyUiColors.primary(isAutoDark()))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
         }
       }
       .width('100%')
-
-      if (this.state.lastDecisionText.length > 0) {
-        Text(this.state.lastDecisionText)
-          .fontSize(11)
-          .fontColor(ProxyUiColors.textTertiary(isAutoDark()))
-          .maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-      }
+      .alignItems(VerticalAlign.Center)
 
       // Expand / collapse
       Text(this.expanded ? '收起设置 ▲' : '展开设置 ▼')
@@ -390,11 +421,6 @@ export struct NetworkAutomationCard {
           .color(ProxyUiColors.divider(isAutoDark()))
 
         // ---- Base transport rules -----------------------------------------
-        Text('基础网络规则')
-          .fontSize(13)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(ProxyUiColors.text(isAutoDark()))
-
         this.baseRuleRow(0)
         Divider()
           .color(ProxyUiColors.divider(isAutoDark()))
@@ -408,13 +434,20 @@ export struct NetworkAutomationCard {
         Divider()
           .color(ProxyUiColors.divider(isAutoDark()))
 
-        // ---- Custom Wi-Fi SSID rules --------------------------------------
-        Row() {
-          Text('Wi-Fi SSID 专属规则')
+        // ---- Wi-Fi rules ---------------------------------------------------
+        Row({ space: 8 }) {
+          Text('Wi-Fi 规则')
             .fontSize(13)
             .fontWeight(FontWeight.Bold)
             .fontColor(ProxyUiColors.text(isAutoDark()))
             .layoutWeight(1)
+          if (this.isOnWifi()) {
+            Text('+ 自定义规则')
+              .fontSize(12)
+              .fontColor(ProxyUiColors.primary(isAutoDark()))
+              .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+              .onClick(() => this.beginAddRule())
+          }
           Text(this.state.ssidRules.length.toString() + ' 条')
             .fontSize(12)
             .fontColor(ProxyUiColors.textTertiary(isAutoDark()))
@@ -422,8 +455,8 @@ export struct NetworkAutomationCard {
         .width('100%')
 
         // 1-tap shortcut when currently on Wi-Fi
-        if (this.currentEnv.transport === 'wifi' && this.currentEnv.ssid.length > 0) {
-          Button('+ 添加当前 Wi-Fi（' + this.currentEnv.ssid + '）')
+        if (this.isOnWifi()) {
+          Button('+ 添加当前 Wi-Fi')
             .fontSize(13)
             .fontWeight(FontWeight.Medium)
             .fontColor(ProxyUiColors.primary(isAutoDark()))
@@ -431,9 +464,9 @@ export struct NetworkAutomationCard {
             .borderRadius(12)
             .height(MIN_TOUCH_VP)
             .width('100%')
-            .onClick(() => this.beginAddRule())
+            .onClick(() => this.addCurrentWifiRule())
         } else {
-          Button('+ 新建 SSID 规则')
+          Button('+ 新建 Wi-Fi 规则')
             .fontSize(13)
             .fontWeight(FontWeight.Medium)
             .fontColor(ProxyUiColors.primary(isAutoDark()))
@@ -452,13 +485,13 @@ export struct NetworkAutomationCard {
           }
           .width('100%')
         } else {
-          Text('尚无 SSID 规则。加入家庭 OpenWrt Wi-Fi 后一键添加，即可回家自动直连。')
+          Text('暂无 Wi-Fi 规则')
             .fontSize(12)
             .fontColor(ProxyUiColors.textTertiary(isAutoDark()))
         }
 
         // Inline add/edit form (shows after tapping the shortcut / 编辑)
-        if (this.formPattern.length > 0 || this.editingRuleId.length > 0) {
+        if (this.formVisible) {
           this.ruleForm()
         }
 
@@ -467,14 +500,14 @@ export struct NetworkAutomationCard {
 
         // ---- Bottom controls ----------------------------------------------
         ToggleRow({
-          label: '同网络下手动切换代理后暂不覆盖',
-          hint: '手动选择保持到网络环境变化为止',
+          label: '手动操作优先',
+          hint: '',
           isOn: this.state.respectManualOverrideUntilNetworkChanges,
           onToggle: (on: boolean) => this.onManualOverrideToggle(on)
         })
 
         PrimaryButton({
-          label: '立即按当前网络执行一次',
+          label: '立即执行一次',
           onButtonClick: () => this.onRunOnceNow()
         })
       }

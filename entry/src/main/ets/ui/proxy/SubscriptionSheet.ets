@@ -1,10 +1,10 @@
 /**
  * SubscriptionSheet.ets — multi-subscription manager sheet for Tab 2.
  *
- * Lists SubscriptionRecord cards (name / node count / updated time / active
- * indicator / 更新 · 设为当前 · 删除) and an add-subscription form that
- * accepts BOTH a 订阅链接 URL and pasted YAML / node-URI payload, with
- * loading state and error banner.
+ * Lists SubscriptionRecord cards (name / node count / updated time / 启用
+ * badge / 更新 · 启用 · 删除) and an add-subscription form that accepts BOTH
+ * a 订阅链接 URL and pasted YAML / node-URI payload, with loading state and
+ * error banner. Crisp titles only — no helper paragraphs.
  */
 
 import {
@@ -18,8 +18,6 @@ import {
   MIN_TOUCH_VP,
   ErrorBanner,
   PrimaryButton,
-  GhostButton,
-  DangerGhostButton,
   FilterChip
 } from './ProxyUiWidgets';
 
@@ -65,7 +63,7 @@ export struct SubscriptionSheet {
     if (this.addSource === AddSourceKind.URL) {
       const url: string = this.inputUrl.trim();
       if (url.length === 0) {
-        this.errorText = '请粘贴订阅链接 URL';
+        this.errorText = '请粘贴订阅链接';
         return;
       }
       if (url.indexOf('http://') !== 0 && url.indexOf('https://') !== 0) {
@@ -78,7 +76,7 @@ export struct SubscriptionSheet {
     }
     const payload: string = this.inputPaste.trim();
     if (payload.length === 0) {
-      this.errorText = '请粘贴 YAML 配置或节点 URI（vless:// / trojan:// 等）';
+      this.errorText = '请粘贴 YAML 配置或节点 URI';
       return;
     }
     this.submitting = true;
@@ -87,55 +85,70 @@ export struct SubscriptionSheet {
 
   @Builder
   subscriptionCard(record: SubscriptionRecord) {
-    Row({ space: 12 }) {
-      Column({ space: 4 }) {
-        Row({ space: 8 }) {
-          Text(record.name)
-            .fontSize(15)
+    Column({ space: 8 }) {
+      Row({ space: 8 }) {
+        Text(record.name)
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ProxyUiColors.text(isSubDark()))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        if (record.active && record.id === this.activeSubscriptionId) {
+          Text('启用')
+            .fontSize(11)
             .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.text(isSubDark()))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-          if (record.active && record.id === this.activeSubscriptionId) {
-            Text('当前')
-              .fontSize(11)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#FFFFFF')
-              .backgroundColor(ProxyUiColors.success(isSubDark()))
-              .borderRadius(8)
-              .padding({ left: 8, right: 8, top: 2, bottom: 2 })
-          }
+            .fontColor('#FFFFFF')
+            .backgroundColor(ProxyUiColors.success(isSubDark()))
+            .borderRadius(8)
+            .padding({ left: 8, right: 8, top: 2, bottom: 2 })
         }
+      }
+      .width('100%')
+
+      Text(record.nodeCount.toString() + ' 个节点 · '
+        + formatUpdatedTime(record.updatedAt, this.nowMs))
+        .fontSize(12)
+        .fontColor(ProxyUiColors.textSecondary(isSubDark()))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
         .width('100%')
 
-        Text(record.nodeCount.toString() + ' 个节点 · ' + formatUpdatedTime(record.updatedAt, this.nowMs))
-          .fontSize(12)
-          .fontColor(ProxyUiColors.textSecondary(isSubDark()))
-      }
-      .alignItems(HorizontalAlign.Start)
-      .layoutWeight(1)
+      Row({ space: 6 }) {
+        Button('更新')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ProxyUiColors.primary(isSubDark()))
+          .backgroundColor(ProxyUiColors.primarySoft(isSubDark()))
+          .borderRadius(10)
+          .height(36)
+          .layoutWeight(1)
+          .enabled(!this.submitting)
+          .onClick(() => this.onRefreshSubscription(record.id))
 
-      Column({ space: 6 }) {
-        Row({ space: 6 }) {
-          GhostButton({
-            label: '更新',
-            isEnabled: !this.submitting,
-            onButtonClick: () => this.onRefreshSubscription(record.id)
-          })
-          if (!record.active) {
-            GhostButton({
-              label: '设为当前',
-              onButtonClick: () => this.onActivateSubscription(record.id)
-            })
-          }
-          DangerGhostButton({
-            label: '删除',
-            onButtonClick: () => this.onDeleteSubscription(record.id)
-          })
+        if (!record.active) {
+          Button('启用')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF')
+            .backgroundColor(ProxyUiColors.chipSelected(isSubDark()))
+            .borderRadius(10)
+            .height(36)
+            .layoutWeight(1)
+            .onClick(() => this.onActivateSubscription(record.id))
         }
+
+        Button('删除')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ProxyUiColors.danger(isSubDark()))
+          .backgroundColor(ProxyUiColors.dangerSoft(isSubDark()))
+          .borderRadius(10)
+          .height(36)
+          .layoutWeight(1)
+          .onClick(() => this.onDeleteSubscription(record.id))
       }
-      .alignItems(HorizontalAlign.End)
+      .width('100%')
     }
     .width('100%')
     .padding(14)
@@ -169,11 +182,15 @@ export struct SubscriptionSheet {
       Scroll() {
         Column({ space: 12 }) {
           // Existing subscription cards
+          Text('已保存订阅')
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(ProxyUiColors.text(isSubDark()))
+
           if (this.subscriptions.length === 0) {
-            Text('暂无订阅。添加一个订阅链接，或直接粘贴节点配置。')
+            Text('暂无订阅')
               .fontSize(13)
               .fontColor(ProxyUiColors.textTertiary(isSubDark()))
-              .padding({ top: 12, bottom: 12 })
           } else {
             ForEach(this.subscriptions, (record: SubscriptionRecord) => {
               this.subscriptionCard(record)
@@ -201,7 +218,7 @@ export struct SubscriptionSheet {
               }
             })
             FilterChip({
-              label: '粘贴 YAML / 节点 URI',
+              label: '粘贴配置',
               selected: this.addSource === AddSourceKind.PASTE,
               onChipClick: () => {
                 this.addSource = AddSourceKind.PASTE;
@@ -222,7 +239,7 @@ export struct SubscriptionSheet {
             })
 
           if (this.addSource === AddSourceKind.URL) {
-            TextInput({ placeholder: 'https://example.com/sub?token=…', text: this.inputUrl })
+            TextInput({ placeholder: '订阅链接', text: this.inputUrl })
               .fontSize(14)
               .height(MIN_TOUCH_VP)
               .backgroundColor(ProxyUiColors.field(isSubDark()))
@@ -232,7 +249,7 @@ export struct SubscriptionSheet {
                 this.inputUrl = value;
               })
           } else {
-            TextArea({ placeholder: '粘贴 YAML 配置或 vless://… / trojan://… 节点 URI 列表', text: this.inputPaste })
+            TextArea({ placeholder: '粘贴 YAML / 节点 URI', text: this.inputPaste })
               .fontSize(13)
               .height(120)
               .backgroundColor(ProxyUiColors.field(isSubDark()))
@@ -253,7 +270,7 @@ export struct SubscriptionSheet {
                 .width(18)
                 .height(18)
                 .color(ProxyUiColors.primary(isSubDark()))
-              Text('正在拉取并解析订阅…')
+              Text('正在添加…')
                 .fontSize(13)
                 .fontColor(ProxyUiColors.textSecondary(isSubDark()))
             }
@@ -262,7 +279,7 @@ export struct SubscriptionSheet {
           }
 
           PrimaryButton({
-            label: this.submitting ? '添加中…' : '添加订阅',
+            label: this.submitting ? '添加中…' : '添加',
             isEnabled: !this.submitting,
             onButtonClick: () => this.validateAndSubmit()
           })
