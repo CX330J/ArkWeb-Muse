@@ -69,6 +69,26 @@ const MAILTO: string = 'mailto:';
 const TEL: string = 'tel:';
 const SMS: string = 'sms:';
 
+/**
+ * Known third-party app schemes that deserve a system hand-off instead of a
+ * hard block. These are the only non-web schemes allowed out of the web view
+ * besides mailto:/sms:/tel:.
+ */
+const EXTERNAL_APP_SCHEMES: Array<string> = [
+  'weixin:',
+  'alipays:',
+  'alipay:',
+  'taobao:',
+  'tmall:',
+  'dingtalk:',
+  'mqq:',
+  'qq:',
+  'sinaweibo:',
+  'baiduboxapp:',
+  'unionpay:',
+  'upwallet:'
+];
+
 /** Strip whitespace; return lowercase scheme prefix including ':'. */
 function extractScheme(rawUrl: string): string {
   const trimmed: string = rawUrl.trim();
@@ -223,6 +243,86 @@ export function evaluateUrlNavigation(rawUrl: string, inAppHosts: Array<string>)
     reason: 'external-host'
   };
   return externalDecision;
+}
+
+/**
+ * Evaluate one `<Web>.onLoadIntercept` URL. Pure function, no side effects.
+ *
+ * This is deliberately MORE permissive than evaluateUrlNavigation: inside a
+ * live WebView every http(s) navigation — including server 302 redirects to
+ * auth/SSO hosts (auth.muse.ai → www.meta.com / accounts.google.com /
+ * appleid.apple.com), Cloudflare challenges and CDN hops — MUST render in
+ * place. Aborting them (returning `true` from onLoadIntercept) produces the
+ * observed blank screen with `ERR_ABORTED (-3)`.
+ *
+ * Rules:
+ * - http/https/resource/about/blob/data → ALLOW_IN_WEB (never abort)
+ * - mailto/sms → OPEN_EXTERNAL_WANT, tel → DIAL_PHONE
+ * - known third-party app schemes (weixin:, alipays:, ...) → OPEN_EXTERNAL_WANT
+ * - javascript:/vbscript:/anything else → BLOCK_UNSAFE
+ */
+export function evaluateWebViewLoadIntercept(rawUrl: string): SchemeDecision {
+  const trimmed: string = rawUrl.trim();
+  if (trimmed.length === 0) {
+    const allowEmpty: SchemeDecision = {
+      action: SchemeActionKind.ALLOW_IN_WEB, url: trimmed, target: '', reason: 'empty-url'
+    };
+    return allowEmpty;
+  }
+
+  const scheme: string = extractScheme(trimmed);
+
+  if (scheme === MAILTO) {
+    const mailtoDecision: SchemeDecision = {
+      action: SchemeActionKind.OPEN_EXTERNAL_WANT,
+      url: trimmed,
+      target: cleanTarget(trimmed.substring(MAILTO.length)),
+      reason: 'mailto-dispatch'
+    };
+    return mailtoDecision;
+  }
+  if (scheme === SMS) {
+    const smsDecision: SchemeDecision = {
+      action: SchemeActionKind.OPEN_EXTERNAL_WANT,
+      url: trimmed,
+      target: cleanTarget(trimmed.substring(SMS.length)),
+      reason: 'sms-messaging'
+    };
+    return smsDecision;
+  }
+  if (scheme === TEL) {
+    const telDecision: SchemeDecision = {
+      action: SchemeActionKind.DIAL_PHONE,
+      url: trimmed,
+      target: cleanTarget(trimmed.substring(TEL.length)),
+      reason: 'tel-dialer'
+    };
+    return telDecision;
+  }
+
+  // Every renderable web scheme stays in the <Web> component. This branch
+  // intentionally ignores the in-app host allowlist: a redirect chain may
+  // legitimately leave muse.ai for an SSO / payment / CDN origin.
+  if (WEB_SCHEMES.indexOf(scheme) >= 0) {
+    const allowInWeb: SchemeDecision = {
+      action: SchemeActionKind.ALLOW_IN_WEB, url: trimmed, target: '', reason: 'webview-load-allow'
+    };
+    return allowInWeb;
+  }
+
+  // Known external app schemes hand off to the system resolver.
+  if (EXTERNAL_APP_SCHEMES.indexOf(scheme) >= 0) {
+    const externalApp: SchemeDecision = {
+      action: SchemeActionKind.OPEN_EXTERNAL_WANT, url: trimmed, target: '', reason: 'external-app-scheme'
+    };
+    return externalApp;
+  }
+
+  // javascript:, vbscript: and every unknown scheme are refused outright.
+  const blocked: SchemeDecision = {
+    action: SchemeActionKind.BLOCK_UNSAFE, url: trimmed, target: '', reason: 'scheme-blocked'
+  };
+  return blocked;
 }
 
 /**

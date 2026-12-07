@@ -7,11 +7,9 @@
 import { common } from '@kit.AbilityKit';
 import { AppCoordinator, AppUiSnapshot, buildDefaultAppUiSnapshot } from '../app/AppCoordinator';
 import {
-  AccountTabHost,
-  AdvancedTabHost,
+  ControlHubModalHost,
   FingerprintSheetHost,
   MuseWebHostPanel,
-  ProxyTabHost,
   SubscriptionSheetHost
 } from '../app/ShellPanels';
 import {
@@ -19,9 +17,14 @@ import {
   SCREEN_HEIGHT_VP, SCREEN_WIDTH_VP
 } from '../core/constants/StorageKeys';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
-import { ControlHubSheet, HubTab } from '../ui/hub/ControlHubSheet';
+import { HubTab } from '../ui/hub/ControlHubSheet';
 import { setProxyUiDark } from '../ui/proxy/ProxyUiModels';
 import { EdgeControlPill } from '../ui/shell/EdgeControlPill';
+
+/** Width threshold (vp) below which the hub renders as a bottom sheet. */
+const PHONE_BREAKPOINT_VP: number = 700;
+/** Dock width of the tablet/2in1 Control Hub panel (vp). */
+const TABLET_HUB_WIDTH_VP: number = 380;
 
 function emptyWebLoadState(): WebLoadState {
   const state: WebLoadState = {
@@ -130,61 +133,33 @@ struct Index {
     })
   }
 
+  /**
+   * Control Hub modal host. The host owns the live AppUiSnapshot and wires
+   * the tab slots with arrow wrappers, so `this` inside every tab stays the
+   * host (never ControlHubSheet) — this is what keeps all 3 tabs alive.
+   */
   @Builder
-  private accountTabBuilder() {
-    AccountTabHost({
-      ui: this.ui, isDark: this.isDark, coordinator: this.coordinator,
+  private hubModalBuilder() {
+    ControlHubModalHost({
+      coordinator: this.coordinator,
+      isDark: this.isDark,
+      surfaceWidthVp: this.screenWidthVp < PHONE_BREAKPOINT_VP
+        ? this.screenWidthVp : TABLET_HUB_WIDTH_VP,
+      webLoadState: this.webLoadState,
+      currentTab: $hubTab,
+      onNavCommand: (command: WebNavCommand): void => { this.sendNav(command); },
+      onClose: (): void => { this.hubVisible = false; },
       onEditFingerprint: (profileId: string): void => {
         this.fpProfileId = profileId;
         this.fpVisible = true;
       },
-      onOpenSelfTest: (): void => this.sendNav(WebNavCommand.OPEN_FP_TEST),
-      onCloseHub: (): void => { this.hubVisible = false; }
-    })
-  }
-
-  @Builder
-  private proxyTabBuilder() {
-    ProxyTabHost({
-      ui: this.ui, isDark: this.isDark, coordinator: this.coordinator,
       onManageSubscriptions: (): void => { this.subVisible = true; }
     })
   }
 
   @Builder
-  private advancedTabBuilder() {
-    AdvancedTabHost({ ui: this.ui, isDark: this.isDark, coordinator: this.coordinator })
-  }
-
-  @Builder
-  private hubContent() {
-    ControlHubSheet({
-      activeProfile: this.ui.activeProfile,
-      proxySnapshot: this.ui.proxySnapshot,
-      webLoadState: this.webLoadState,
-      isDark: this.isDark,
-      currentTab: $hubTab,
-      surfaceWidthVp: this.screenWidthVp < 700 ? this.screenWidthVp : 380,
-      onNavCommand: (command: WebNavCommand): void => { this.sendNav(command); },
-      onToggleProxy: (enable: boolean): void => { this.coordinator.toggleProxy(enable); },
-      onOpenIncognito: (): void => {
-        this.hubVisible = false;
-        this.coordinator.openIncognitoSession();
-      },
-      onClose: (): void => { this.hubVisible = false; },
-      accountsTabBuilder: this.accountTabBuilder,
-      proxyTabBuilder: this.proxyTabBuilder,
-      advancedTabBuilder: this.advancedTabBuilder
-    })
-  }
-
-  @Builder
-  private hubSheetBuilder() { this.hubContent() }
-
-  @Builder
   private fingerprintSheetBuilder() {
     FingerprintSheetHost({
-      ui: this.ui,
       profileId: this.fpProfileId,
       isDark: this.isDark,
       coordinator: this.coordinator,
@@ -196,7 +171,7 @@ struct Index {
   @Builder
   private subscriptionSheetBuilder() {
     SubscriptionSheetHost({
-      ui: this.ui, coordinator: this.coordinator,
+      coordinator: this.coordinator,
       onClose: (): void => { this.subVisible = false; }
     })
   }
@@ -214,38 +189,45 @@ struct Index {
         .backgroundColor(this.isDark ? '#111317' : '#F4F5F7')
       }
 
-      if (this.hubVisible && this.screenWidthVp >= 700) {
-        Column() { this.hubContent() }
-          .width(380)
+      if (this.hubVisible && this.screenWidthVp >= PHONE_BREAKPOINT_VP) {
+        Column() { this.hubModalBuilder() }
+          .width(TABLET_HUB_WIDTH_VP)
           .height('100%')
           .backgroundColor(this.isDark ? '#111317' : '#F4F5F7')
           .shadow({ radius: 24, color: '#33000000', offsetX: -4, offsetY: 0 })
       }
 
-      EdgeControlPill({
-        activeProfileBadge: this.ui.activeProfile.badgeText,
-        activeProfileName: this.ui.activeProfile.name,
-        activeProfileAccent: this.ui.activeProfile.accentColor,
-        proxyState: this.ui.proxySnapshot.state,
-        proxyMode: this.ui.proxySnapshot.mode,
-        activeDelayMs: this.ui.proxySnapshot.activeDelayMs,
-        isDark: this.isDark,
-        topInsetVp: this.topInsetVp,
-        bottomInsetVp: this.bottomInsetVp,
-        screenHeightVp: this.screenHeightVp,
-        initialTopVp: this.ui.fabTopVp,
-        onPositionCommitted: (topVp: number): void => {
-          this.coordinator.persistFabTopVp(topVp);
-        },
-        onOpenHub: (): void => { this.hubVisible = true; }
-      })
+      // Never float the pill over the dimmed sheet backdrop.
+      if (!this.hubVisible) {
+        EdgeControlPill({
+          activeProfileBadge: this.ui.activeProfile.badgeText,
+          activeProfileName: this.ui.activeProfile.name,
+          activeProfileAccent: this.ui.activeProfile.accentColor,
+          proxyState: this.ui.proxySnapshot.state,
+          proxyMode: this.ui.proxySnapshot.mode,
+          activeDelayMs: this.ui.proxySnapshot.activeDelayMs,
+          isDark: this.isDark,
+          topInsetVp: this.topInsetVp,
+          bottomInsetVp: this.bottomInsetVp,
+          screenHeightVp: this.screenHeightVp,
+          initialTopVp: this.ui.fabTopVp,
+          onPositionCommitted: (topVp: number): void => {
+            this.coordinator.persistFabTopVp(topVp);
+          },
+          onOpenHub: (): void => { this.hubVisible = true; }
+        })
+      }
 
-      if (this.screenWidthVp < 700) {
+      if (this.screenWidthVp < PHONE_BREAKPOINT_VP) {
         Stack() {}
           .width(1).height(1).opacity(0)
-          .bindSheet($$this.hubVisible, this.hubSheetBuilder, {
-            height: SheetSize.LARGE, dragBar: true,
-            detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+          .bindSheet($$this.hubVisible, this.hubModalBuilder, {
+            height: SheetSize.LARGE,
+            detents: [SheetSize.LARGE, SheetSize.MEDIUM],
+            dragBar: true,
+            // ControlHubSheet renders its own header ✕ — no double close.
+            showClose: false,
+            backgroundColor: this.isDark ? '#111317' : '#F4F5F7',
             onDisappear: (): void => { this.hubVisible = false; }
           })
       }
@@ -253,16 +235,22 @@ struct Index {
       Stack() {}
         .width(1).height(1).opacity(0)
         .bindSheet($$this.fpVisible, this.fingerprintSheetBuilder, {
-          height: SheetSize.LARGE, dragBar: true,
+          height: SheetSize.LARGE,
+          dragBar: true,
+          showClose: false,
           title: { title: '美区移动指纹详情' },
+          backgroundColor: this.isDark ? '#111317' : '#F4F5F7',
           onDisappear: (): void => { this.fpVisible = false; }
         })
 
       Stack() {}
         .width(1).height(1).opacity(0)
         .bindSheet($$this.subVisible, this.subscriptionSheetBuilder, {
-          height: SheetSize.LARGE, dragBar: true,
-          title: { title: '管理订阅' },
+          height: SheetSize.LARGE,
+          dragBar: true,
+          // SubscriptionSheet has its own header + 完成 button.
+          showClose: false,
+          backgroundColor: this.isDark ? '#111317' : '#F4F5F7',
           onDisappear: (): void => { this.subVisible = false; }
         })
     }

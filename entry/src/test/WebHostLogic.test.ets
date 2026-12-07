@@ -14,7 +14,8 @@ import {
   SchemeActionKind,
   SchemeDecision,
   DEFAULT_IN_APP_HOSTS,
-  evaluateUrlNavigation
+  evaluateUrlNavigation,
+  evaluateWebViewLoadIntercept
 } from '../main/ets/web/WebSchemeRouter';
 
 export default function webHostLogicTest() {
@@ -211,6 +212,96 @@ export default function webHostLogicTest() {
         const decision: SchemeDecision =
           evaluateUrlNavigation('https://WWW.MUSE.AI/Chat', DEFAULT_IN_APP_HOSTS);
         expect(decision.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+      });
+    });
+
+    describe('evaluateWebViewLoadIntercept', () => {
+      it('museAiAllowedInWeb', 0, () => {
+        const decision: SchemeDecision =
+          evaluateWebViewLoadIntercept('https://muse.ai');
+        expect(decision.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+        expect(decision.reason).assertEqual('webview-load-allow');
+      });
+
+      it('authRedirectAllowedInWeb', 0, () => {
+        const decision: SchemeDecision =
+          evaluateWebViewLoadIntercept('https://auth.muse.ai/login?redirect=https%3A%2F%2Fmuse.ai');
+        expect(decision.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+      });
+
+      it('metaLoginAllowedInWeb', 0, () => {
+        const decision: SchemeDecision =
+          evaluateWebViewLoadIntercept('https://www.meta.com/login');
+        expect(decision.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+      });
+
+      it('googleOauthAllowedInWeb', 0, () => {
+        const decision: SchemeDecision =
+          evaluateWebViewLoadIntercept('https://accounts.google.com/o/oauth2/v2/auth?client_id=abc');
+        expect(decision.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+      });
+
+      it('appleIdAllowedInWeb', 0, () => {
+        const decision: SchemeDecision =
+          evaluateWebViewLoadIntercept('https://appleid.apple.com/auth/authorize');
+        expect(decision.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+      });
+
+      it('plainHttpAllowedInWeb', 0, () => {
+        const decision: SchemeDecision =
+          evaluateWebViewLoadIntercept('http://cdn.example.org/challenge.js');
+        expect(decision.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+      });
+
+      it('telGoesToDialer', 0, () => {
+        const decision: SchemeDecision =
+          evaluateWebViewLoadIntercept('tel:+12125550123');
+        expect(decision.action).assertEqual(SchemeActionKind.DIAL_PHONE);
+        expect(decision.target).assertEqual('+12125550123');
+        expect(decision.reason).assertEqual('tel-dialer');
+      });
+
+      it('mailtoDispatched', 0, () => {
+        const decision: SchemeDecision =
+          evaluateWebViewLoadIntercept('mailto:support@muse.ai?subject=hi');
+        expect(decision.action).assertEqual(SchemeActionKind.OPEN_EXTERNAL_WANT);
+        expect(decision.target).assertEqual('support@muse.ai');
+        expect(decision.reason).assertEqual('mailto-dispatch');
+      });
+
+      it('smsDispatched', 0, () => {
+        const decision: SchemeDecision =
+          evaluateWebViewLoadIntercept('sms:+12125550123?body=hello');
+        expect(decision.action).assertEqual(SchemeActionKind.OPEN_EXTERNAL_WANT);
+        expect(decision.target).assertEqual('+12125550123');
+      });
+
+      it('javascriptBlocked', 0, () => {
+        const decision: SchemeDecision =
+          evaluateWebViewLoadIntercept('javascript:alert(1)');
+        expect(decision.action).assertEqual(SchemeActionKind.BLOCK_UNSAFE);
+        expect(decision.reason).assertEqual('scheme-blocked');
+      });
+
+      it('weixinExternalAppDispatched', 0, () => {
+        const decision: SchemeDecision =
+          evaluateWebViewLoadIntercept('weixin://dl/business/?t=abc');
+        expect(decision.action).assertEqual(SchemeActionKind.OPEN_EXTERNAL_WANT);
+        expect(decision.reason).assertEqual('external-app-scheme');
+      });
+
+      it('unknownSchemeBlocked', 0, () => {
+        const decision: SchemeDecision =
+          evaluateWebViewLoadIntercept('customproto://payload');
+        expect(decision.action).assertEqual(SchemeActionKind.BLOCK_UNSAFE);
+      });
+
+      it('blobAndAboutStayInWeb', 0, () => {
+        const blob: SchemeDecision =
+          evaluateWebViewLoadIntercept('blob:https://muse.ai/1234-5678');
+        expect(blob.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+        const about: SchemeDecision = evaluateWebViewLoadIntercept('about:blank');
+        expect(about.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
       });
     });
   });

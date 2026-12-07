@@ -130,6 +130,9 @@ export default class EntryAbility extends UIAbility {
     const previous: boolean | undefined = AppStorage.get<boolean>(IS_DARK_MODE);
     if (previous !== isDark) {
       AppStorage.setOrCreate(IS_DARK_MODE, isDark);
+      // Keep the window surface + system bar icons in sync with the new mode
+      // (status bar content must flip to white in dark mode immediately).
+      this.applyDarkModeChrome(isDark);
       appLogger.info(TAG, 'dark mode updated: ' + (isDark ? 'dark' : 'light'));
     }
   }
@@ -359,31 +362,30 @@ export default class EntryAbility extends UIAbility {
   // ==================== Window chrome ====================
 
   /**
-   * Pre-first-frame chrome: dark-mode window background (no white flash),
-   * transparent system bars, hidden window decor.
+   * Pre-first-frame chrome: edge-to-edge layout, dark-mode window background
+   * (no white flash), transparent system bars, hidden window decor.
+   *
+   * setWindowLayoutFullScreen(true) makes HarmonyOS draw under the status /
+   * navigation bars. The page then owns the ONLY safe-area padding (passed to
+   * MuseWebHost as topInsetVp/bottomInsetVp), eliminating the old double
+   * black bars caused by both the window and the page insetting content.
    */
   private applyWindowChrome(windowClass: window.Window): void {
     const isDark: boolean = this.resolveIsDarkMode();
     try {
-      windowClass.setWindowBackgroundColor(isDark ? '#000000' : '#FFFFFF');
+      windowClass.setWindowBackgroundColor(isDark ? '#111317' : '#FFFFFF');
     } catch (err) {
       appLogger.errorObject(TAG, 'setWindowBackgroundColor exception', err as Object);
     }
-    if (deviceInfo.deviceType !== '2in1') {
-      try {
-        const barProperties: window.SystemBarProperties = {
-          statusBarColor: '#00000000',
-          navigationBarColor: '#00000000',
-          statusBarContentColor: isDark ? '#FFFFFF' : '#000000'
-        };
-        windowClass.setWindowSystemBarProperties(barProperties)
-          .catch((err: BusinessError) => {
-            appLogger.errorObject(TAG, 'setWindowSystemBarProperties failed: ' + err.message, err);
-          });
-      } catch (err) {
-        appLogger.errorObject(TAG, 'setWindowSystemBarProperties exception', err as Object);
-      }
+    try {
+      windowClass.setWindowLayoutFullScreen(true)
+        .catch((err: BusinessError) => {
+          appLogger.errorObject(TAG, 'setWindowLayoutFullScreen failed: ' + err.message, err);
+        });
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setWindowLayoutFullScreen exception', err as Object);
     }
+    this.applySystemBarProperties(windowClass, isDark);
     // Hide the system-drawn window decor (title bar) — it overlaps the
     // status bar row on phones and is meaningless for a full-bleed web host.
     try {
@@ -399,6 +401,40 @@ export default class EntryAbility extends UIAbility {
         appLogger.errorObject(TAG, 'setWindowDecorHeight exception', err as Object);
       }
     }
+  }
+
+  /** Transparent system bars with content color following the theme. */
+  private applySystemBarProperties(windowClass: window.Window, isDark: boolean): void {
+    if (deviceInfo.deviceType === '2in1') {
+      return;
+    }
+    try {
+      const barProperties: window.SystemBarProperties = {
+        statusBarColor: '#00000000',
+        navigationBarColor: '#00000000',
+        statusBarContentColor: isDark ? '#FFFFFF' : '#000000'
+      };
+      windowClass.setWindowSystemBarProperties(barProperties)
+        .catch((err: BusinessError) => {
+          appLogger.errorObject(TAG, 'setWindowSystemBarProperties failed: ' + err.message, err);
+        });
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setWindowSystemBarProperties exception', err as Object);
+    }
+  }
+
+  /** Re-apply surface + system bar colors after a day/night mode switch. */
+  private applyDarkModeChrome(isDark: boolean): void {
+    const windowClass: window.Window | null = this.mainWindow;
+    if (windowClass === null) {
+      return;
+    }
+    try {
+      windowClass.setWindowBackgroundColor(isDark ? '#111317' : '#FFFFFF');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setWindowBackgroundColor (config) exception', err as Object);
+    }
+    this.applySystemBarProperties(windowClass, isDark);
   }
 
   /** OFFSET keeps the web viewport height stable while the keyboard shows. */
