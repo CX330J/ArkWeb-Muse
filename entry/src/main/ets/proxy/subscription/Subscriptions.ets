@@ -48,6 +48,213 @@ export interface SubscriptionOpResult {
   error?: string;
 }
 
+/** One subscription's cached data fed into the multi-provider pool merge. */
+export interface PooledSubscriptionInput {
+  subscriptionName: string;
+  data: ParsedSubscriptionData;
+}
+
+/** Generated group names that subscription groups must never shadow. */
+const RESERVED_GROUP_NAMES: Array<string> = [
+  'Muse · 出口', 'Muse · 链式出口', 'Muse · 自动选择',
+  '自动容灾优选', '邻近优选池', '远端备用池'
+];
+
+/** Placeholder airport tags replaced by the owning subscription's name. */
+function isGenericAirportTag(tag: string): boolean {
+  const t: string = tag.trim().toLowerCase();
+  return t.length === 0 || t === 'airport' || t === 'unknown' || t === 'default';
+}
+
+/** Quote a YAML scalar with double quotes (escape backslash + quote). */
+function quoteYamlScalar(s: string): string {
+  return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+}
+
+/**
+ * Rewrite a node block's `name` scalar in place (first occurrence only),
+ * preserving indentation. The new name is ALWAYS quoted: disambiguated names
+ * start with `[`, which YAML would otherwise parse as a flow sequence.
+ */
+function renameNodeLines(lines: Array<string>, newName: string): Array<string> {
+  const quoted: string = quoteYamlScalar(newName);
+  const out: Array<string> = [];
+  let replaced: boolean = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line: string = lines[i];
+    const trimmed: string = line.trim();
+    const indent: number = line.length - line.trimStart().length;
+    if (!replaced && (trimmed.startsWith('- name:') || trimmed.startsWith('name:'))) {
+      const dash: string = trimmed.startsWith('- name:') ? '- ' : '';
+      out.push(' '.repeat(indent) + dash + 'name: ' + quoted);
+      replaced = true;
+      continue;
+    }
+    out.push(line);
+  }
+  if (!replaced) {
+    out.unshift('- name: ' + quoted);
+  }
+  return out;
+}
+
+/** Clone a node into the pooled view with a unique name + airport tag. */
+function cloneNodeForPool(node: ProxyNode, newName: string, airport: string): ProxyNode {
+  const lines: Array<string> = newName !== node.name
+    ? renameNodeLines(node.lines, newName)
+    : node.lines.slice();
+  const pooled: ProxyNode = {
+    name: newName,
+    type: node.type,
+    server: node.server,
+    port: node.port,
+    lines: lines,
+    airport: isGenericAirportTag(node.airport) ? airport : node.airport,
+    regionCode: node.regionCode,
+    regionLabel: node.regionLabel,
+    regionTier: node.regionTier,
+    isNativeTag: node.isNativeTag,
+    delayMs: node.delayMs,
+    alive: node.alive
+  };
+  if (node.multiplier !== undefined) {
+    pooled.multiplier = node.multiplier;
+  }
+  if (node.ispTag !== undefined) {
+    pooled.ispTag = node.ispTag;
+  }
+  return pooled;
+}
+
+function findGroup(groups: Array<ProxyGroup>, name: string): ProxyGroup | null {
+  for (let i = 0; i < groups.length; i++) {
+    if (groups[i].name === name) {
+      return groups[i];
+    }
+  }
+  return null;
+}
+
+function isBuiltinGroupTarget(name: string): boolean {
+  const upper: string = name.toUpperCase();
+  return upper === 'DIRECT' || upper === 'REJECT' || upper === 'REJECT-DROP' ||
+    upper === 'PASS' || upper === 'COMPATIBLE' || upper === 'GLOBAL';
+}
+
+/**
+ * Merge ALL saved subscriptions into ONE ParsedSubscriptionData (pure):
+ * - every node's `airport` becomes its subscription name (unless the node
+ *   already carries a real airport tag), so FallbackComposer can alternate
+ *   providers;
+ * - duplicate node names are disambiguated as `[<subName>] <origName>` in
+ *   BOTH `node.name` and the block's `name:` scalar line;
+ * - groups are merged by name, members are remapped through the renames and
+ *   dangling references (to filtered/missing nodes or dropped groups) are
+ *   removed. Input data is never mutated (nodes are cloned).
+ *
+ * Rules / rule-providers are intentionally NOT merged: providers ship
+ * conflicting rule sets and this app proxies only its own WebView, so the
+ * generated ConfigBuilder rules (bypass + QUIC reject + MATCH) are the
+ * authoritative routing set for the pooled config.
+ */
+export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): ParsedSubscriptionData {
+  const proxies: Array<ProxyNode> = [];
+  const groups: Array<ProxyGroup> = [];
+  const usedNames: Set<string> = new Set<string>();
+  for (let s = 0; s < inputs.length; s++) {
+    const input: PooledSubscriptionInput = inputs[s];
+    const trimmedName: string = input.subscriptionName.trim();
+    const subName: string = trimmedName.length > 0
+      ? trimmedName : '订阅' + (s + 1).toString();
+    const renames: Map<string, string> = new Map<string, string>();
+    for (let i = 0; i < input.data.proxies.length; i++) {
+      const node: ProxyNode = input.data.proxies[i];
+      let name: string = node.name;
+      if (usedNames.has(name)) {
+        let candidate: string = '[' + subName + '] ' + node.name;
+        let suffix: number = 2;
+        while (usedNames.has(candidate)) {
+          candidate = '[' + subName + ' #' + suffix.toString() + '] ' + node.name;
+          suffix++;
+        }
+        renames.set(node.name, candidate);
+        name = candidate;
+      }
+      usedNames.add(name);
+      proxies.push(cloneNodeForPool(node, name, subName));
+    }
+    for (let g = 0; g < input.data.groups.length; g++) {
+      const src: ProxyGroup = input.data.groups[g];
+      if (RESERVED_GROUP_NAMES.indexOf(src.name) >= 0) {
+        continue;
+      }
+      let target: ProxyGroup;
+      const existing: ProxyGroup | null = findGroup(groups, src.name);
+      if (existing === null) {
+        const created: ProxyGroup = {
+          name: src.name,
+          type: src.type,
+          members: [],
+          now: ''
+        };
+        groups.push(created);
+        target = created;
+      } else {
+        target = existing;
+      }
+      for (let m = 0; m < src.members.length; m++) {
+        const rawMember: string = src.members[m];
+        const renamed: string | undefined = renames.get(rawMember);
+        const member: string = renamed !== undefined ? renamed : rawMember;
+        if (member.length > 0 && target.members.indexOf(member) < 0) {
+          target.members.push(member);
+        }
+      }
+    }
+  }
+  // Drop references to names that do not exist in the merged config, then
+  // drop groups that became empty (mihomo rejects an empty proxies list).
+  const nodeNames: Set<string> = new Set<string>();
+  for (let i = 0; i < proxies.length; i++) {
+    nodeNames.add(proxies[i].name);
+  }
+  const groupNames: Set<string> = new Set<string>();
+  for (let i = 0; i < groups.length; i++) {
+    groupNames.add(groups[i].name);
+  }
+  let changed: boolean = true;
+  let guard: number = 0;
+  while (changed && guard < 4) {
+    changed = false;
+    guard++;
+    for (let i = groups.length - 1; i >= 0; i--) {
+      const g: ProxyGroup = groups[i];
+      const kept: Array<string> = [];
+      for (let m = 0; m < g.members.length; m++) {
+        const member: string = g.members[m];
+        if (nodeNames.has(member) || groupNames.has(member) || isBuiltinGroupTarget(member)) {
+          kept.push(member);
+        } else {
+          changed = true;
+        }
+      }
+      g.members = kept;
+      if (g.members.length === 0) {
+        groups.splice(i, 1);
+        groupNames.delete(g.name);
+        changed = true;
+      }
+    }
+  }
+  const merged: ParsedSubscriptionData = {
+    proxies: proxies,
+    groups: groups,
+    ruleProviders: [],
+    rules: []
+  };
+  return merged;
+}
+
 export class Subscriptions {
   private prefs: IPreferencesStore | null = null;
   private logger: ILogger | null = null;
@@ -56,6 +263,9 @@ export class Subscriptions {
   private activeId: string = '';
   /** id -> parsed data memory cache (populated by local reads and fetches). */
   private dataCache: Map<string, ParsedSubscriptionData> = new Map();
+  /** Merged view over ALL saved subscriptions (redundant pool). */
+  private pooledNodes: Array<ProxyNode> = [];
+  private pooledGroups: Array<ProxyGroup> = [];
   private initialized: boolean = false;
 
   constructor(prefs: IPreferencesStore | null, filesDir: string, logger: ILogger | null) {
@@ -116,6 +326,8 @@ export class Subscriptions {
         this.logWarn('setActive persist failed: ' + JSON.stringify(err));
       }
     }
+    // Active-first ordering changed: refresh the merged redundant pool.
+    await this.getPooledData();
   }
 
   /**
@@ -132,6 +344,47 @@ export class Subscriptions {
     return this.loadCached(active.id);
   }
 
+  /**
+   * LOCAL-ONLY merged view over ALL saved subscriptions (redundant pool).
+   *
+   * Memory cache -> disk YAML per record; NEVER touches the network. The
+   * active subscription is merged first so its ordering stays primary.
+   * Nodes are cloned with a unique name and their `airport` tagged with the
+   * owning subscription's display name, so ConfigBuilder/ChainBuilder can
+   * build a genuine multi-provider pool (3-4 airports + VPS).
+   *
+   * Returns null when no saved subscription has cached nodes.
+   */
+  async getPooledData(): Promise<ParsedSubscriptionData | null> {
+    await this.init();
+    if (this.records.length === 0) {
+      this.pooledNodes = [];
+      this.pooledGroups = [];
+      return null;
+    }
+    const ordered: Array<SubscriptionRecord> = this.orderedRecords();
+    const inputs: Array<PooledSubscriptionInput> = [];
+    for (let i = 0; i < ordered.length; i++) {
+      const data: ParsedSubscriptionData | null = await this.loadCached(ordered[i].id);
+      if (data !== null && data.proxies.length > 0) {
+        const input: PooledSubscriptionInput = {
+          subscriptionName: ordered[i].name,
+          data: data
+        };
+        inputs.push(input);
+      }
+    }
+    if (inputs.length === 0) {
+      this.pooledNodes = [];
+      this.pooledGroups = [];
+      return null;
+    }
+    const merged: ParsedSubscriptionData = mergeSubscriptionPools(inputs);
+    this.pooledNodes = merged.proxies;
+    this.pooledGroups = merged.groups;
+    return merged;
+  }
+
   /** Add a subscription by URL and immediately fetch it (explicit network). */
   async addSubscriptionFromUrl(url: string, name: string): Promise<SubscriptionOpResult> {
     await this.init();
@@ -142,6 +395,7 @@ export class Subscriptions {
     // Duplicate URL -> return the existing record untouched.
     for (let i = 0; i < this.records.length; i++) {
       if (this.records[i].url === trimmed) {
+        await this.getPooledData();
         return { ok: true, record: this.records[i] };
       }
     }
@@ -166,6 +420,8 @@ export class Subscriptions {
       this.activeId = id;
     }
     await this.persist();
+    // Rebuild the merged redundant pool so the new provider is usable.
+    await this.getPooledData();
     return { ok: true, record: record, data: fetched.data };
   }
 
@@ -196,6 +452,8 @@ export class Subscriptions {
       this.activeId = id;
     }
     await this.persist();
+    // Rebuild the merged redundant pool so the new provider is usable.
+    await this.getPooledData();
     return { ok: true, record: record, data: parsed.data };
   }
 
@@ -220,6 +478,8 @@ export class Subscriptions {
     if (result.ok) {
       await this.persist();
     }
+    // Cache may have changed (or fallen back to disk): refresh the pool.
+    await this.getPooledData();
     return result;
   }
 
@@ -253,10 +513,20 @@ export class Subscriptions {
       this.logWarn('remove: cache unlink failed: ' + JSON.stringify(err));
     }
     await this.persist();
+    // Rebuild the merged redundant pool without the removed provider.
+    await this.getPooledData();
   }
 
-  /** Latest loaded node list for the active subscription (empty when none). */
+  /**
+   * Latest loaded node list: the merged pool across ALL saved subscriptions
+   * once it has been built, else the active subscription's cache (empty when
+   * none). This is what ProxyManager.getLoadedNodes() exposes to the UI and
+   * to ChainBuilder.
+   */
   getLoadedNodes(): Array<ProxyNode> {
+    if (this.pooledNodes.length > 0) {
+      return this.pooledNodes;
+    }
     const active: SubscriptionRecord | null = this.getActive();
     if (active === null) {
       return [];
@@ -265,14 +535,34 @@ export class Subscriptions {
     return data !== undefined ? data.proxies : [];
   }
 
-  /** Latest loaded group list for the active subscription (empty when none). */
+  /** Latest loaded group list (merged pool first, else active subscription). */
   getLoadedGroups(): Array<ProxyGroup> {
+    if (this.pooledGroups.length > 0) {
+      return this.pooledGroups;
+    }
     const active: SubscriptionRecord | null = this.getActive();
     if (active === null) {
       return [];
     }
     const data: ParsedSubscriptionData | undefined = this.dataCache.get(active.id);
     return data !== undefined ? data.groups : [];
+  }
+
+  /** Records in merge order: active subscription first, then registry order. */
+  private orderedRecords(): Array<SubscriptionRecord> {
+    const out: Array<SubscriptionRecord> = [];
+    for (let i = 0; i < this.records.length; i++) {
+      if (this.records[i].id === this.activeId) {
+        out.push(this.records[i]);
+        break;
+      }
+    }
+    for (let i = 0; i < this.records.length; i++) {
+      if (this.records[i].id !== this.activeId) {
+        out.push(this.records[i]);
+      }
+    }
+    return out;
   }
 
   // --------------------------------------------------------------------------

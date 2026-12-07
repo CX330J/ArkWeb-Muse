@@ -79,6 +79,128 @@ const AUTO_GROUP: string = 'Muse · 自动选择';
 
 const QUIC_REJECT_RULE: string = 'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT';
 
+/**
+ * Banner / info keywords used to drop provider-injected dummy "nodes" whose
+ * names carry traffic stats, expiry notices, website/group links, etc.
+ * Matching is case-insensitive (ASCII); Chinese keywords are unaffected.
+ */
+const INFO_JUNK_KEYWORDS: Array<string> = [
+  '剩余流量', '套餐到期', '距离下次重置', '官网', '永久官网', '群', '频道',
+  '失联', '公告', '提示', '说明', '客服', '续费', '流量', '到期',
+  'expire', 'traffic', 'reset', 'website', 'channel', 'notice'
+];
+
+/** URL markers that only ever appear on placeholder / info entries. */
+const INFO_JUNK_URL_MARKERS: Array<string> = ['tg://', 'http://', 'https://'];
+
+/** Non-routable loopback / placeholder servers (exact match). */
+const PLACEHOLDER_SERVERS: Array<string> = ['127.0.0.1', 'localhost', '0.0.0.0', '::1', 'example.com'];
+
+/** Built-in mihomo targets that may appear in a group's member list. */
+function isBuiltinTarget(name: string): boolean {
+  const upper: string = name.toUpperCase();
+  return upper === 'DIRECT' || upper === 'REJECT' || upper === 'REJECT-DROP' ||
+    upper === 'PASS' || upper === 'COMPATIBLE' || upper === 'GLOBAL';
+}
+
+/**
+ * Strip OUR OWN `[subscription] ` disambiguation annotation before keyword
+ * matching. A subscription literally named "…交流群…" must not make every
+ * disambiguated node look like a banner; the provider's original node name
+ * after the annotation is what matters.
+ */
+function stripPoolAnnotation(text: string): string {
+  if (!text.startsWith('[')) {
+    return text;
+  }
+  const close: number = text.indexOf('] ');
+  if (close > 0 && close + 2 <= text.length) {
+    return text.substring(close + 2);
+  }
+  return text;
+}
+
+/**
+ * Pure text test for banner/info junk (name or server scalar).
+ * Deterministic: no I/O, no state.
+ */
+export function isInfoOrJunkText(text: string): boolean {
+  const lower: string = stripPoolAnnotation(text).toLowerCase();
+  for (let i = 0; i < INFO_JUNK_KEYWORDS.length; i++) {
+    if (lower.indexOf(INFO_JUNK_KEYWORDS[i]) >= 0) {
+      return true;
+    }
+  }
+  for (let i = 0; i < INFO_JUNK_URL_MARKERS.length; i++) {
+    if (lower.indexOf(INFO_JUNK_URL_MARKERS[i]) >= 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when a parsed entry is an info/banner dummy rather than a real proxy:
+ * - name/server carries a banner keyword or URL;
+ * - server is empty / loopback / placeholder;
+ * - port is outside the valid TCP range.
+ */
+export function isInfoOrJunkNode(node: ProxyNode): boolean {
+  if (isInfoOrJunkText(node.name) || isInfoOrJunkText(node.server)) {
+    return true;
+  }
+  const server: string = node.server.trim().toLowerCase();
+  if (server.length === 0) {
+    return true;
+  }
+  for (let i = 0; i < PLACEHOLDER_SERVERS.length; i++) {
+    if (server === PLACEHOLDER_SERVERS[i]) {
+      return true;
+    }
+  }
+  return node.port <= 0 || node.port > 65535;
+}
+
+/**
+ * Filter info/banner dummy nodes out of a candidate list.
+ * Safety fallback: when EVERY node would be dropped (tiny hand-written
+ * subscription), the original list is kept so the user never ends up with
+ * zero proxies.
+ */
+export function filterRealProxyNodes(nodes: Array<ProxyNode>): Array<ProxyNode> {
+  const kept: Array<ProxyNode> = [];
+  for (let i = 0; i < nodes.length; i++) {
+    if (!isInfoOrJunkNode(nodes[i])) {
+      kept.push(nodes[i]);
+    }
+  }
+  if (kept.length === 0 && nodes.length > 0) {
+    return nodes;
+  }
+  return kept;
+}
+
+/** Read the `name` field out of a pre-rendered group chunk (first block only). */
+function groupNameOfPreRendered(chunk: string): string {
+  const lines: Array<string> = chunk.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed: string = lines[i].trim();
+    let value: string = '';
+    if (trimmed.startsWith('- name:')) {
+      value = trimmed.substring('- name:'.length).trim();
+    } else if (trimmed.startsWith('name:')) {
+      value = trimmed.substring('name:'.length).trim();
+    } else {
+      continue;
+    }
+    if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+      value = value.substring(1, value.length - 1);
+    }
+    return value;
+  }
+  return '';
+}
+
 /** Quote a YAML scalar with double quotes (escape backslash + quote). */
 function q(s: string): string {
   return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
@@ -210,15 +332,6 @@ function setGroupProxies(block: Array<string>, keyIndent: number,
   return out;
 }
 
-/** Copy a string array defensively. */
-function copyArray(src: Array<string>): Array<string> {
-  const out: Array<string> = [];
-  for (let i = 0; i < src.length; i++) {
-    out.push(src[i]);
-  }
-  return out;
-}
-
 export class ConfigBuilder {
   /**
    * Build the complete mihomo config YAML.
@@ -227,7 +340,10 @@ export class ConfigBuilder {
    */
   static buildMihomoConfig(input: BuildConfigInput): string {
     const L: Array<string> = [];
-    const nodes: Array<ProxyNode> = input.parsed.proxies;
+    // Automatic info/banner filtering: provider dummy "nodes" (traffic stats,
+    // expiry notices, website/group links, loopback placeholders) must never
+    // reach the kernel or the exit-group candidate list.
+    const nodes: Array<ProxyNode> = filterRealProxyNodes(input.parsed.proxies);
     const groups: Array<ProxyGroup> = input.parsed.groups;
     const chain: ChainConfigInjection | undefined = input.chainInjection;
     const chainActive: boolean = chain !== undefined && chain.enabled &&
@@ -271,9 +387,41 @@ export class ConfigBuilder {
     L.push('');
 
     // ---------- primary exit group (first group; UI-facing entry point) ----------
-    const allTargets: Array<string> = [];
+    // Sanitise subscription groups BEFORE they enter any target list: a group
+    // whose name collides with a generated group / node would make mihomo
+    // reject the config ("proxy already exists"), and dangling members
+    // (filtered info nodes, unknown names) make group references invalid.
+    const nodeNames: Set<string> = new Set<string>();
+    for (let i = 0; i < nodes.length; i++) {
+      nodeNames.add(nodes[i].name);
+    }
+    const reservedGroupNames: Set<string> = new Set<string>();
+    reservedGroupNames.add(exitGroup);
+    if (chainActive) {
+      reservedGroupNames.add(AUTO_GROUP);
+      if (chain !== undefined) {
+        for (let i = 0; i < chain.extraGroupsYaml.length; i++) {
+          const chainGroupName: string = groupNameOfPreRendered(chain.extraGroupsYaml[i]);
+          if (chainGroupName.length > 0) {
+            reservedGroupNames.add(chainGroupName);
+          }
+        }
+      }
+    }
+    const emittedGroups: Array<ProxyGroup> = [];
+    const emittedGroupNames: Set<string> = new Set<string>();
     for (let i = 0; i < groups.length; i++) {
-      allTargets.push(groups[i].name);
+      const g: ProxyGroup = groups[i];
+      if (nodeNames.has(g.name) || reservedGroupNames.has(g.name) ||
+        emittedGroupNames.has(g.name)) {
+        continue;
+      }
+      emittedGroupNames.add(g.name);
+      emittedGroups.push(g);
+    }
+    const allTargets: Array<string> = [];
+    for (let i = 0; i < emittedGroups.length; i++) {
+      allTargets.push(emittedGroups[i].name);
     }
     for (let i = 0; i < nodes.length; i++) {
       allTargets.push(nodes[i].name);
@@ -309,14 +457,29 @@ export class ConfigBuilder {
     }
 
     // ---------- subscription groups (rebuilt from models, selection applied) ----------
-    for (let i = 0; i < groups.length; i++) {
-      const g: ProxyGroup = groups[i];
+    for (let i = 0; i < emittedGroups.length; i++) {
+      const g: ProxyGroup = emittedGroups[i];
       const block: Array<string> = gLines(g);
-      let members: Array<string> = copyArray(g.members);
+      // Keep only references that resolve in the emitted config.
+      const sanitized: Array<string> = [];
+      for (let k = 0; k < g.members.length; k++) {
+        const member: string = g.members[k];
+        if (nodeNames.has(member) || emittedGroupNames.has(member) ||
+          isBuiltinTarget(member)) {
+          if (sanitized.indexOf(member) < 0) {
+            sanitized.push(member);
+          }
+        }
+      }
+      let members: Array<string> = sanitized;
       const selection: string | undefined = input.groupSelections.get(g.name);
       if (selection !== undefined && selection.length > 0 && members.indexOf(selection) >= 0) {
         // Persisted user choice moves to the head so the kernel boots on it.
         members = [selection].concat(members.filter((m: string) => m !== selection));
+      }
+      if (members.length === 0) {
+        // mihomo requires at least one member; DIRECT is always available.
+        members = ['DIRECT'];
       }
       setGroupName(block, g.name);
       const rewritten: Array<string> = setGroupProxies(block, 2, members);

@@ -27,10 +27,13 @@ import {
   formatLandingChainName,
   formatTransitName,
   isNearRegionLabel,
+  LANDING_ROLE,
+  NAME_DELIMITER,
   parseStructuredName
 } from './ChainModel';
 import { composeFallbackOrder, FallbackRow } from './FallbackComposer';
 import { validateChainPool } from './ChainValidator';
+import { filterRealProxyNodes } from '../config/ConfigBuilder';
 
 /** Primary select group users pick from. */
 export const GROUP_PRIMARY = 'Muse · 链式出口';
@@ -42,6 +45,40 @@ export const GROUP_NEAR = '邻近优选池';
 export const GROUP_REMOTE = '远端备用池';
 
 const FALLBACK_PROBE_URL = 'https://cp.cloudflare.com/generate_204';
+
+/** Alternate landing-role prefix used by some imported chain names. */
+export const CHAIN_PREFIX: string = '落地';
+
+/**
+ * Map a landing chain name back to its 1:1 transit (front) name:
+ *   `Webshare | <airport> | <label>` -> `前置 | <airport> | <label>`
+ *   `落地 | <airport> | <label>`     -> `前置 | <airport> | <label>`
+ * Returns '' when the input is not a landing-chain name. The label may
+ * itself contain the ` | ` delimiter, so the split is done left-to-right
+ * (role, airport, rest-of-label) instead of a naive exact 3-way split.
+ */
+export function resolveTransitNameForChain(chainName: string): string {
+  const parsed = parseStructuredName(chainName);
+  if (parsed.role === 'landing') {
+    return formatTransitName(parsed.airport, parsed.label);
+  }
+  const firstDelim: number = chainName.indexOf(NAME_DELIMITER);
+  if (firstDelim > 0) {
+    const role: string = chainName.substring(0, firstDelim);
+    if (role === LANDING_ROLE || role === CHAIN_PREFIX) {
+      const rest: string = chainName.substring(firstDelim + NAME_DELIMITER.length);
+      const secondDelim: number = rest.indexOf(NAME_DELIMITER);
+      if (secondDelim > 0) {
+        const airport: string = rest.substring(0, secondDelim);
+        const label: string = rest.substring(secondDelim + NAME_DELIMITER.length);
+        if (label.length > 0) {
+          return formatTransitName(airport, label);
+        }
+      }
+    }
+  }
+  return '';
+}
 
 /**
  * Sanitise transit lines for the mobile core (port of `harmony_front`):
@@ -221,9 +258,17 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   const poolSize = chainConfig.fallbackPoolSize > 0 ? chainConfig.fallbackPoolSize : 20;
   const maxShared = chainConfig.maxSlotsPerSharedHost > 0 ? chainConfig.maxSlotsPerSharedHost : 4;
 
+  // 0. Automatic info/banner filtering: dummy nodes must never become a
+  //    transit hop (a "剩余流量" pseudo-node in the relay pool would blackhole
+  //    the whole chain). The helper keeps the original list when every node
+  //    would be dropped, so a tiny hand-written pool still works.
+  const realCandidates: Array<ProxyNode> = filterRealProxyNodes(candidates);
+
   // 1. Mint one transit+chain pair per candidate (implicit 1:1 pairing).
+  //    Every node carries its airport (subscription) tag, so the composer can
+  //    alternate ALL imported providers for true multi-provider failover.
   const rows: Array<CandidateRow> = [];
-  for (const node of candidates) {
+  for (const node of realCandidates) {
     const parsed = parseStructuredName(node.name);
     const airport = parsed.role === 'plain' ? (node.airport.length > 0 ? node.airport : 'airport')
       : parsed.airport;
