@@ -18,6 +18,9 @@
  *  - ConfigBuilder.buildMihomoConfig: valid YAML in STANDARD and CHAINED
  *    modes, airport bypass domains before QUIC reject, parameterized ports,
  *    guaranteed MATCH
+ *  - Round 4B recovery policy (zero-Kit ProxyRecoveryPolicy): port-conflict
+ *    detection, foreground kernel auto-recovery decision matrix, and the
+ *    batch-refresh toast summary
  *
  * Pure logic only: no Kit API, no device, no network.
  */
@@ -50,8 +53,13 @@ import {
   BuildConfigInput,
   ConfigBuilder
 } from '../main/ets/proxy/config/ConfigBuilder';
-import { ProxyMode, ProxyNode, ProxyGroup } from '../main/ets/contracts/ProxyContracts';
+import { ProxyMode, ProxyNode, ProxyGroup, ProxyRuntimeState } from '../main/ets/contracts/ProxyContracts';
 import { ParsedSubscriptionData } from '../main/ets/proxy/subscription/SubscriptionLoader';
+import {
+  formatBatchRefreshSummary,
+  isPortConflictError,
+  shouldAutoRecoverKernel
+} from '../main/ets/proxy/core/ProxyRecoveryPolicy';
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -715,6 +723,61 @@ export default function proxyBaseAutomationTest() {
       // Node blocks under `proxies:` use the same 2-space base indent.
       expect(yaml.indexOf('\n  - name: NodeA')).assertLarger(0);
       expect(yaml.indexOf('\n    type: vless')).assertLarger(0);
+    });
+  });
+
+  describe('proxyRecoveryPolicy', () => {
+    it('isPortConflictErrorDetectsBindFailures', 0, () => {
+      expect(isPortConflictError('listen tcp 127.0.0.1:17890: bind: address already in use'))
+        .assertTrue();
+      expect(isPortConflictError('listen tcp 127.0.0.1:19090: bind: address already in use'))
+        .assertTrue();
+      expect(isPortConflictError('bind: permission denied')).assertTrue();
+      expect(isPortConflictError('EADDRINUSE')).assertTrue();
+      expect(isPortConflictError('eaddrinuse: listen failed')).assertTrue();
+      expect(isPortConflictError('Port In Use')).assertTrue();
+      expect(isPortConflictError('ADDRESS ALREADY IN USE')).assertTrue();
+    });
+
+    it('isPortConflictErrorIgnoresUnrelatedFailures', 0, () => {
+      expect(isPortConflictError('')).assertFalse();
+      expect(isPortConflictError('kernel load failed: dlopen failed')).assertFalse();
+      expect(isPortConflictError('controller not ready; retry')).assertFalse();
+      expect(isPortConflictError('config write failed')).assertFalse();
+      // 'bind' without the kernel's 'bind:' prefix is not a port conflict.
+      expect(isPortConflictError('binding configuration invalid')).assertFalse();
+    });
+
+    it('shouldAutoRecoverOnlyWhenRunningIdleAndUnhealthy', 0, () => {
+      // Healthy RUNNING kernel: the fast-path probe already succeeded.
+      expect(shouldAutoRecoverKernel(ProxyRuntimeState.RUNNING, false, true, true)).assertFalse();
+      // Probe failed, core not running, or both: every dead/frozen variant.
+      expect(shouldAutoRecoverKernel(ProxyRuntimeState.RUNNING, false, false, true)).assertTrue();
+      expect(shouldAutoRecoverKernel(ProxyRuntimeState.RUNNING, false, true, false)).assertTrue();
+      expect(shouldAutoRecoverKernel(ProxyRuntimeState.RUNNING, false, false, false)).assertTrue();
+    });
+
+    it('shouldAutoRecoverNeverFightsBusyOrNonRunningStates', 0, () => {
+      // A busy manager owns the lifecycle even when everything looks dead.
+      expect(shouldAutoRecoverKernel(ProxyRuntimeState.RUNNING, true, false, false)).assertFalse();
+      expect(shouldAutoRecoverKernel(ProxyRuntimeState.RUNNING, true, true, true)).assertFalse();
+      // Non-RUNNING states never auto-recover.
+      expect(shouldAutoRecoverKernel(ProxyRuntimeState.IDLE, false, false, false)).assertFalse();
+      expect(shouldAutoRecoverKernel(ProxyRuntimeState.STARTING, false, false, false)).assertFalse();
+      expect(shouldAutoRecoverKernel(ProxyRuntimeState.STOPPING, false, false, false)).assertFalse();
+      expect(shouldAutoRecoverKernel(ProxyRuntimeState.ERROR, false, false, false)).assertFalse();
+      expect(shouldAutoRecoverKernel(ProxyRuntimeState.ERROR, false, true, true)).assertFalse();
+    });
+
+    it('formatBatchRefreshSummaryAllPartialNone', 0, () => {
+      expect(formatBatchRefreshSummary(3, 3)).assertEqual('已刷新全部 3 个订阅');
+      expect(formatBatchRefreshSummary(1, 1)).assertEqual('已刷新全部 1 个订阅');
+      expect(formatBatchRefreshSummary(2, 5)).assertEqual('已刷新 2/5 个订阅');
+      expect(formatBatchRefreshSummary(1, 3)).assertEqual('已刷新 1/3 个订阅');
+      expect(formatBatchRefreshSummary(0, 3)).assertEqual('订阅刷新失败');
+      // A zero/negative total refreshed nothing: failure, not "all done".
+      expect(formatBatchRefreshSummary(0, 0)).assertEqual('订阅刷新失败');
+      expect(formatBatchRefreshSummary(-1, 3)).assertEqual('订阅刷新失败');
     });
   });
 }

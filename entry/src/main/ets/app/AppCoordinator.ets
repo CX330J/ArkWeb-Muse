@@ -70,6 +70,7 @@ import { ProxyManagerImpl } from '../proxy/core/ProxyManager';
 import { ProxySettingsStore } from '../proxy/core/ProxySettings';
 import { createDefaultAutomationConfig } from '../proxy/core/NetworkAutoRuleEngine';
 import { Subscriptions, SubscriptionOpResult } from '../proxy/subscription/Subscriptions';
+import { SubscriptionUpdater, UpdateOutcome } from '../proxy/subscription/SubscriptionUpdater';
 import { ChainConfigInjection } from '../proxy/config/ConfigBuilder';
 import { buildChainedPool } from '../proxy/chain/ChainBuilder';
 import { ChainBuildOutput } from '../proxy/chain/ChainModel';
@@ -2035,6 +2036,89 @@ export class AppCoordinator {
     this.publish();
   }
 
+  // --------------------------------------------------------------------------
+  // foreground liveness & subscription freshness
+  // --------------------------------------------------------------------------
+
+  /**
+   * Wake-after-sleep kernel self-heal.
+   *
+   * HarmonyOS can freeze the app (and the native kernel socket) overnight
+   * while the runtime still claims RUNNING. ProxyManager.ensureKernelAlive()
+   * fast-paths a healthy wake (~2ms `/version` probe) and transparently
+   * restarts a frozen kernel; if revival fails it drops the ArkWeb override
+   * and publishes ERROR instead of leaving the web view pointed at a dead
+   * 127.0.0.1 port. Fire-and-forget: page show never waits on a restart.
+   */
+  private healKernelOnForeground(): void {
+    if (!this.initialized || this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+      return;
+    }
+    this.proxyManager.ensureKernelAlive()
+      .then((alive: boolean): void => {
+        // A revival replaces the kernel (STARTING -> RUNNING) and re-selects
+        // the live node, so re-read both the proxy snapshot and node cache.
+        this.refreshProxyData();
+        this.syncBackgroundKeeper(this.proxySnapshot.state);
+        this.publish();
+        if (!alive) {
+          CoreServices.logger.warn(TAG,
+            'kernel liveness recovery failed; ArkWeb proxy override removed');
+        }
+      })
+      .catch((err: Object): void => {
+        CoreServices.logger.warn(TAG, 'kernel liveness check failed: ' + this.errText(err));
+      });
+  }
+
+  /** True while any kernel-owning operation or foreground batch is in flight. */
+  private isKernelBusy(): boolean {
+    if (this.batchTesting || this.screeningActive) {
+      return true;
+    }
+    const state: ProxyRuntimeState = this.proxySnapshot.state;
+    if (state === ProxyRuntimeState.STARTING || state === ProxyRuntimeState.STOPPING) {
+      return true;
+    }
+    return this.proxyManager.isBusy();
+  }
+
+  /** Kernel reload hook for SubscriptionUpdater after an active-provider refresh. */
+  private async reloadKernelAfterSubscriptionUpdate(): Promise<boolean> {
+    const restarted: boolean = await this.proxyManager.restartIfRunning();
+    this.refreshProxyData();
+    this.publish();
+    return restarted;
+  }
+
+  /**
+   * Throttled (30 min) foreground subscription auto-update. The updater skips
+   * while the kernel is busy and only reloads the kernel when the ACTIVE
+   * provider was refreshed, so a healthy foreground return costs zero network
+   * and zero kernel restarts.
+   */
+  private maybeAutoUpdateSubscriptions(): void {
+    const subs: Subscriptions | null = this.subs;
+    if (!this.initialized || subs === null) {
+      return;
+    }
+    SubscriptionUpdater.maybeUpdate(subs,
+      (): boolean => this.isKernelBusy(),
+      (): Promise<boolean> => this.reloadKernelAfterSubscriptionUpdate())
+      .then((outcome: UpdateOutcome | null): void => {
+        if (outcome === null || !outcome.updated) {
+          return;
+        }
+        // Provider node caches changed: refresh the visible list even when the
+        // active provider (and therefore the kernel) was untouched.
+        this.refreshProxyData();
+        this.publish();
+      })
+      .catch((err: Object): void => {
+        CoreServices.logger.warn(TAG, 'subscription auto-update failed: ' + this.errText(err));
+      });
+  }
+
   onPageShow(): void {
     this.pageVisible = true;
     this.refreshProxyData();
@@ -2050,6 +2134,11 @@ export class AppCoordinator {
         });
     }
     this.publish();
+    // Foreground self-heal: revive a kernel frozen by an overnight background
+    // freeze, then let the 30-minute-throttled updater refresh stale
+    // providers. Both are fire-and-forget and never block the page show.
+    this.healKernelOnForeground();
+    this.maybeAutoUpdateSubscriptions();
   }
 
   onPageHide(): void {
