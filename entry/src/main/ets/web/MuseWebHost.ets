@@ -7,13 +7,40 @@
  * renderer-crash recovery, and the error page fallback. Permissions, file
  * chooser, downloads, OAuth sheet and context menu UI are delegated to the
  * parent through callbacks (owned by other workers).
+ *
+ * Performance additions (API 26 verified):
+ * - `cacheMode(CacheMode.Default)` reuses HTTP disk/memory cache.
+ * - `renderMode: RenderMode.ASYNC_RENDER` (WebOptions, not a modifier)
+ *   decouples ArkWeb GPU composition from the ArkUI main thread.
+ * - `overScrollMode(OverScrollMode.NEVER)` avoids double overscroll with
+ *   HarmonyOS edge gestures (the documented default is already NEVER).
+ * - FCP/FMP/LCP callbacks feed WebPerfTracker and log numeric-only timings.
+ * - A document-end CSS hint keeps vertical overscroll inside the page.
+ *
+ * `enableSmoothDragResize` is NOT declared in API 26 `web.d.ts` (verified),
+ * so it is intentionally omitted.
  */
 import { webview } from '@kit.ArkWeb';
 import { common } from '@kit.AbilityKit';
 import { MobileUsFingerprint, SecChBrandVersion } from '../contracts/ProfileContracts';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
+import { appLogger } from '../core/logging/SafeLogger';
 import { buildDefaultEnhancementScripts } from './WebEnhancementScripts';
-import { RenderRecoveryPolicy, configureControllerPerformance, prewarmOrigin } from './WebLifecycle';
+import {
+  BF_CACHE_DEFAULT_SIZE,
+  BF_CACHE_DEFAULT_TTL_SEC,
+  NOTIFY_BRIDGE_METHOD_LIST,
+  RenderRecoveryPolicy,
+  WebPerfSnapshot,
+  WebPerfTracker,
+  buildNotifyBridgePermission,
+  buildScrollSmoothnessScript,
+  configureControllerPerformance,
+  formatPerfLog,
+  isMuseOrigin,
+  prewarmMuseOrigins,
+  resolveLargestContentfulPaintMs
+} from './WebLifecycle';
 import {
   SchemeActionKind,
   SchemeDecision,
@@ -21,23 +48,55 @@ import {
   evaluateWebViewLoadIntercept
 } from './WebSchemeRouter';
 
+const TAG: string = 'MuseWebHost';
 const DEFAULT_IN_APP_HOSTS: Array<string> = ['muse.ai', 'www.muse.ai', 'app.muse.ai', 'auth.muse.ai'];
 const HOME_URL: string = 'https://muse.ai';
 const ERROR_PAGE_RAWFILE: string = 'web_error.html';
-const PREWARM_SOCKETS: number = 4;
+/** Sentinel tag used by notifyPayload() so the host can parse JSON. */
+const PAYLOAD_TAG: string = '__payload__';
+/** Stable permission JSON — built once, reused across every re-render. */
+const NOTIFY_BRIDGE_PERMISSION: string = buildNotifyBridgePermission();
 
 /**
  * Bridge object exposed to the page as `window.museNotifyBridge`.
- * WEB_NOTIFICATION_BRIDGE_JS calls `notify(title, body, tag)` from the
- * page's `window.Notification` shim; the sink forwards it to the host.
+ *
+ * Legacy `notify(title, body, tag)` is unchanged for WEB_NOTIFICATION_BRIDGE_JS
+ * and existing `onWebNotificationCallback` consumers. Worker 2 / AppCoordinator
+ * can additionally call `notifyPayload(json)`, which arrives through the same
+ * callback as `(json, '', '__payload__')` — no signature break.
  */
-class MuseNotifyBridge {
+export class MuseNotifyBridge {
   onNotify: (title: string, body: string, tag: string) => void =
     (title: string, body: string, tag: string): void => {
     };
+  onCancel: (tag: string) => void = (tag: string): void => {
+  };
+  /** Parent-provided capability probes; defaults preserve legacy behavior. */
+  isEnabledProvider: () => boolean = (): boolean => true;
+  isForegroundProvider: () => boolean = (): boolean => true;
 
   notify(title: string, body: string, tag: string): void {
     this.onNotify(title, body, tag);
+  }
+
+  /** Structured notification payload → `(payloadJson, '', '__payload__')`. */
+  notifyPayload(payloadJson: string): void {
+    this.onNotify(payloadJson, '', PAYLOAD_TAG);
+  }
+
+  /** Whether native notifications are currently permitted. */
+  isEnabled(): boolean {
+    return this.isEnabledProvider();
+  }
+
+  /** Whether the host app is currently in the foreground. */
+  isForeground(): boolean {
+    return this.isForegroundProvider();
+  }
+
+  /** Cancel/withdraw a tagged notification. */
+  cancel(tag: string): void {
+    this.onCancel(tag);
   }
 }
 
@@ -61,9 +120,18 @@ export struct MuseWebHost {
   /** In-app host allowlist (defaults to Muse origins). */
   @Prop inAppHosts: Array<string> = DEFAULT_IN_APP_HOSTS;
 
-  /** Imperative navigation command tick from the parent UI. */
-  @Prop @Watch('onCommandTick') navCommandTick: number = 0;
+  /**
+   * Imperative navigation command tick from the parent UI.
+   *
+   * ORDER MATTERS: @Prop values are synchronized in declaration order, so
+   * `pendingNavCommand` MUST be declared before the watched tick. Otherwise
+   * the @Watch callback can observe the stale default (RELOAD) — the bug
+   * that made 指纹自检 / OPEN_FP_TEST load the current page instead of the
+   * self-test page. `onCommandTick` additionally defers one microtask so
+   * every parent @Prop update in the same render has settled.
+   */
   @Prop pendingNavCommand: WebNavCommand = WebNavCommand.RELOAD;
+  @Prop @Watch('onCommandTick') navCommandTick: number = 0;
 
   /** Parent callbacks — permissions / file chooser / new window / menu UI. */
   onControllerReady?: (controller: webview.WebviewController) => void;
@@ -76,9 +144,15 @@ export struct MuseWebHost {
   onRenderRecovered?: (reason: string) => void;
   /** Web `window.Notification` events forwarded through the JS bridge. */
   onWebNotificationCallback?: (title: string, body: string, tag: string) => void;
+  /** Optional bridge capability probes (Worker 2 / AppCoordinator wiring). */
+  isNotificationEnabledProvider?: () => boolean;
+  isAppForegroundProvider?: () => boolean;
+  /** Optional cancel/withdraw sink for `museNotifyBridge.cancel(tag)`. */
+  onWebNotificationCancel?: (tag: string) => void;
 
   private controller: webview.WebviewController = new webview.WebviewController();
   private recoveryPolicy: RenderRecoveryPolicy = new RenderRecoveryPolicy();
+  private perfTracker: WebPerfTracker = new WebPerfTracker();
   private firstLoadDone: boolean = false;
   private lastTitle: string = '';
   private readonly notifyBridge: MuseNotifyBridge = new MuseNotifyBridge();
@@ -88,17 +162,31 @@ export struct MuseWebHost {
   aboutToAppear(): void {
     // Engine-level BFCache flags live in MyAbilityStage (app-global); the
     // controller-scoped sizing happens after attach via applyControllerBfCache.
-    prewarmOrigin(this.initialUrl, PREWARM_SOCKETS);
+    // Startup prewarm is shared/debounced with AbilityStage, so mounting a
+    // tab does not spam prepareForPageLoad.
+    this.perfTracker.markColdStart();
+    prewarmMuseOrigins();
     this.notifyBridge.onNotify = (title: string, body: string, tag: string): void => {
       if (this.onWebNotificationCallback) {
         this.onWebNotificationCallback(title, body, tag);
       }
     };
+    this.notifyBridge.onCancel = (tag: string): void => {
+      if (this.onWebNotificationCancel) {
+        this.onWebNotificationCancel(tag);
+      }
+    };
+    this.notifyBridge.isEnabledProvider = (): boolean => {
+      return this.isNotificationEnabledProvider ? this.isNotificationEnabledProvider() : true;
+    };
+    this.notifyBridge.isForegroundProvider = (): boolean => {
+      return this.isAppForegroundProvider ? this.isAppForegroundProvider() : true;
+    };
   }
 
   /** Per-controller back/forward cache sizing (after attach). */
   private applyControllerBfCache(): void {
-    configureControllerPerformance(this.controller, 3, 1200);
+    configureControllerPerformance(this.controller, BF_CACHE_DEFAULT_SIZE, BF_CACHE_DEFAULT_TTL_SEC);
   }
 
   /** Issue the deferred first load with the fingerprint Accept-Language. */
@@ -166,7 +254,25 @@ export struct MuseWebHost {
     }
   }
 
+  /**
+   * @Watch handler for `navCommandTick`. Defers one microtask so every
+   * parent @Prop assignment in the same render (notably pendingNavCommand)
+   * is applied before the command is read. The captured tick also drops
+   * stale microtasks when several ticks arrive in one batch — the latest
+   * command wins.
+   */
   onCommandTick(): void {
+    const observedTick: number = this.navCommandTick;
+    Promise.resolve().then((): void => {
+      if (observedTick !== this.navCommandTick) {
+        return;
+      }
+      this.executePendingNavCommand();
+    });
+  }
+
+  /** Execute the settled navigation command (post-@Prop-sync). */
+  private executePendingNavCommand(): void {
     try {
       switch (this.pendingNavCommand) {
         case WebNavCommand.RELOAD:
@@ -198,6 +304,28 @@ export struct MuseWebHost {
       this.publishState(false, '');
     } catch (err) {
       // accessStep / navigation before attach — swallowed by design.
+    }
+  }
+
+  /** Log one numeric-only perf line (never contains URLs or page text). */
+  private logPerf(): void {
+    const snapshot: WebPerfSnapshot = this.perfTracker.snapshot();
+    appLogger.info(TAG, formatPerfLog(snapshot));
+  }
+
+  /**
+   * Inject the idempotent overscroll-containment style on Muse origins only.
+   * Async by design: never blocks the UI thread and failures are invisible.
+   */
+  private applyScrollSmoothnessHint(): void {
+    try {
+      const script: string = buildScrollSmoothnessScript();
+      const pending: Promise<string> = this.controller.runJavaScript(script);
+      pending.catch((): void => {
+        // Page navigated away / CSP refused the style — non-fatal.
+      });
+    } catch (err) {
+      // Controller detached — non-fatal.
     }
   }
 
@@ -266,7 +394,14 @@ export struct MuseWebHost {
             .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
         }
 
-        Web({ src: '', controller: this.controller, incognitoMode: this.isIncognito })
+        Web({
+          src: '',
+          controller: this.controller,
+          incognitoMode: this.isIncognito,
+          // Async GPU composition keeps feed/chat fling off the ArkUI main
+          // thread. Max Web size in this mode is 7680 px — fine on phones.
+          renderMode: RenderMode.ASYNC_RENDER
+        })
           .width('100%')
           .layoutWeight(1)
           // Match the theme surface so cold loads never flash white in dark mode.
@@ -283,19 +418,31 @@ export struct MuseWebHost {
           .fileAccess(true)
           .mixedMode(MixedMode.Compatible)
           .zoomAccess(false)
+          .geolocationAccess(false)
           // --- rendering / smoothness (verified web.d.ts names) ---
+          // Reuse HTTP disk + memory cache for JS bundles, avatars and images
+          // instead of re-downloading on every navigation/tab switch. Cookie
+          // and localStorage isolation stays per-profile (SessionIsolator).
+          .cacheMode(CacheMode.Default)
           .darkMode(WebDarkMode.Auto)
           .horizontalScrollBarAccess(false)
           .verticalScrollBarAccess(false)
+          // NEVER (the documented default): the web page owns its overscroll,
+          // so HarmonyOS edge effects cannot double-apply during a fling.
+          .overScrollMode(OverScrollMode.NEVER)
           .runJavaScriptOnDocumentStart(this.documentStartScripts.length > 0
             ? this.documentStartScripts
             : buildDefaultEnhancementScripts())
           // window.Notification shim target (WEB_NOTIFICATION_BRIDGE_JS).
+          // The permission JSON restricts every method to Muse HTTPS hosts;
+          // notifyPayload() carries structured JSON with the legacy callback
+          // signature untouched.
           .javaScriptProxy({
             object: this.notifyBridge,
             name: 'museNotifyBridge',
-            methodList: ['notify'],
-            controller: this.controller
+            methodList: NOTIFY_BRIDGE_METHOD_LIST,
+            controller: this.controller,
+            permission: NOTIFY_BRIDGE_PERMISSION
           })
           .optimizeParserBudget(true)
           .bypassVsyncCondition(WebBypassVsyncCondition.SCROLLBY_FROM_ZERO_OFFSET)
@@ -315,6 +462,8 @@ export struct MuseWebHost {
             } catch (err) {
               // UA setup failure is non-fatal; load proceeds with defaults.
             }
+            this.perfTracker.markControllerAttached();
+            this.logPerf();
             this.applyControllerBfCache();
             this.loadInitialUrl();
             if (this.onControllerReady) {
@@ -338,13 +487,38 @@ export struct MuseWebHost {
             this.publishState(false, '');
           })
           .onPageBegin((event: OnPageBeginEvent) => {
+            this.perfTracker.markPageBegin();
             this.isLoading = true;
             this.publishState(false, '');
           })
           .onPageEnd((event: OnPageEndEvent) => {
+            this.perfTracker.markPageEnd();
+            this.logPerf();
             this.isLoading = false;
             this.recoveryPolicy.onSuccessfulPageEnd();
+            // Document-end smoothness hint on Muse origins only; the IIFE is
+            // idempotent and async so it never blocks the main thread.
+            if (isMuseOrigin(event.url)) {
+              this.applyScrollSmoothnessHint();
+            }
+            // Re-warm sockets dropped during an idle tab; debounced.
+            prewarmMuseOrigins();
             this.publishState(false, '');
+          })
+          .onFirstContentfulPaint((event: OnFirstContentfulPaintEvent) => {
+            this.perfTracker.markFirstContentfulPaint(event.firstContentfulPaintMs);
+            this.logPerf();
+          })
+          .onFirstMeaningfulPaint((event: FirstMeaningfulPaint) => {
+            const metric: number | undefined = event.firstMeaningfulPaintTime;
+            this.perfTracker.markFirstMeaningfulPaint(metric === undefined ? -1 : metric);
+            this.logPerf();
+          })
+          .onLargestContentfulPaint((event: LargestContentfulPaint) => {
+            const metric: number = resolveLargestContentfulPaintMs(
+              event.largestImagePaintTime, event.largestTextPaintTime);
+            this.perfTracker.markLargestContentfulPaint(metric);
+            this.logPerf();
           })
           .onTitleReceive((event: OnTitleReceiveEvent) => {
             this.lastTitle = event.title;
