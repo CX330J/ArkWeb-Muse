@@ -1,10 +1,10 @@
 /**
  * AccountTabView.ets — 多开账号 tab body of the Control Hub (Phase 2C).
  *
- * Contains the isolation shield badge grid, the live switch-progress banner,
- * the account card list, an inline rename bar, and the bottom action bar.
- * This tab is injected into ControlHubSheet through its accountsTabBuilder
- * slot, so it never leaks into the hub's compile surface.
+ * Contains one ultra-slim isolation status strip, the live switch-progress
+ * banner, the compact account card list, an inline rename bar, and the bottom
+ * action bar. This tab is injected into ControlHubSheet through its
+ * accountsTabBuilder slot, so it never leaks into the hub's compile surface.
  */
 import {
   IsolationAuditState,
@@ -24,7 +24,6 @@ import {
   RADIUS_PILL,
   FONT_CAPTION,
   FONT_BODY_SM,
-  FONT_BODY,
   WEIGHT_MEDIUM,
   WEIGHT_SEMI,
   WEIGHT_BOLD,
@@ -32,41 +31,6 @@ import {
   getPalette
 } from '../theme/DesignTokens';
 import { AccountCard } from './AccountCard';
-
-/** One badge cell of the isolation shield grid. */
-@Component
-struct ShieldBadge {
-  @Prop labelText: string = '';
-  @Prop isOk: boolean = true;
-  @Prop isDark: boolean = false;
-
-  private palette(): Palette {
-    return getPalette(this.isDark);
-  }
-
-  build() {
-    Row() {
-      Text(this.isOk ? '✓' : '!')
-        .fontSize(FONT_CAPTION)
-        .fontWeight(WEIGHT_BOLD)
-        .fontColor(this.isOk ? this.palette().success : this.palette().warning)
-
-      Text(this.labelText)
-        .fontSize(FONT_CAPTION)
-        .fontWeight(WEIGHT_MEDIUM)
-        .fontColor(this.isOk ? this.palette().success : this.palette().warning)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .margin({ left: SPACE_XS })
-    }
-    .height(28)
-    .padding({ left: SPACE_SM, right: SPACE_SM })
-    .borderRadius(RADIUS_PILL)
-    .backgroundColor(this.palette().bgElevated)
-    .alignItems(VerticalAlign.Center)
-    .accessibilityText(this.labelText + (this.isOk ? '，正常' : '，异常'))
-  }
-}
 
 @Component
 export struct AccountTabView {
@@ -114,6 +78,14 @@ export struct AccountTabView {
       || this.switchProgress.stage === SwitchProgressStage.WIPING
       || this.switchProgress.stage === SwitchProgressStage.RESTORING
       || this.switchProgress.stage === SwitchProgressStage.REMOUNTING;
+  }
+
+  /** True when every isolation guarantee currently holds. */
+  private isolationHealthy(): boolean {
+    return this.auditState.cookieIsolated
+      && this.auditState.storageIsolated
+      && this.auditState.usMobileFingerprintActive
+      && this.auditState.webrtcUdpBlocked;
   }
 
   private listKeyFor(profile: MuseAccountProfile): string {
@@ -176,53 +148,34 @@ export struct AccountTabView {
     this.renameDraftText = '';
   }
 
+  /**
+   * Ultra-slim isolation status strip (34vp) — replaces the old multi-row
+   * shield card that ate half of the half-screen sheet.
+   */
   @Builder
-  private shieldCard() {
-    Column() {
-      Row() {
-        Text('隔离防护盾')
-          .fontSize(FONT_BODY_SM)
-          .fontWeight(WEIGHT_SEMI)
-          .fontColor(this.palette().textPrimary)
-      }
-      .width('100%')
+  private statusStrip() {
+    Row() {
+      Text(this.isolationHealthy() ? '✓' : '!')
+        .fontSize(FONT_CAPTION)
+        .fontWeight(WEIGHT_BOLD)
+        .fontColor(this.isolationHealthy() ? this.palette().success : this.palette().warning)
 
-      Row() {
-        ShieldBadge({
-          labelText: 'Cookie 隔离',
-          isOk: this.auditState.cookieIsolated,
-          isDark: this.isDark
-        })
-        ShieldBadge({
-          labelText: 'Storage 隔离',
-          isOk: this.auditState.storageIsolated,
-          isDark: this.isDark
-        })
-      }
-      .width('100%')
-      .margin({ top: SPACE_SM })
-
-      Row() {
-        ShieldBadge({
-          labelText: '美区移动指纹',
-          isOk: this.auditState.usMobileFingerprintActive,
-          isDark: this.isDark
-        })
-        ShieldBadge({
-          labelText: 'WebRTC 防泄漏',
-          isOk: this.auditState.webrtcUdpBlocked,
-          isDark: this.isDark
-        })
-      }
-      .width('100%')
-      .margin({ top: SPACE_SM })
+      Text('独立会话 · 美区移动指纹 · 防泄漏')
+        .fontSize(FONT_CAPTION)
+        .fontWeight(WEIGHT_MEDIUM)
+        .fontColor(this.palette().textSecondary)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+        .margin({ left: SPACE_XS })
     }
     .width('100%')
-    .padding(SPACE_MD)
-    .borderRadius(RADIUS_MD)
-    .backgroundColor(this.palette().bgCard)
-    .border({ width: 0.5, color: this.palette().border })
-    .alignItems(HorizontalAlign.Start)
+    .height(34)
+    .padding({ left: SPACE_MD, right: SPACE_MD })
+    .borderRadius(RADIUS_PILL)
+    .backgroundColor(this.palette().bgElevated)
+    .alignItems(VerticalAlign.Center)
+    .accessibilityText('隔离防护状态，' + (this.isolationHealthy() ? '全部正常' : '存在异常'))
   }
 
   @Builder
@@ -309,68 +262,61 @@ export struct AccountTabView {
 
   build() {
     Column() {
-      Scroll() {
-        Column() {
-          // --- Isolation shield card ---
-          this.shieldCard()
-
-          // --- Inline switch progress banner ---
-          if (this.isSwitchInProgress()) {
-            Column() {
-              this.switchBanner()
-            }
-            .width('100%')
-            .margin({ top: SPACE_MD })
-          }
-
-          // --- Inline rename bar ---
-          if (this.renamingProfileId !== '') {
-            Column() {
-              this.renameBar()
-            }
-            .width('100%')
-            .margin({ top: SPACE_MD })
-          }
-
-          // --- Account card list ---
-          Column() {
-            ForEach(this.profiles, (profile: MuseAccountProfile) => {
-              Column() {
-                AccountCard({
-                  profile: profile,
-                  isActive: profile.id === this.activeProfileId,
-                  isDark: this.isDark,
-                  onCardTapped: (): void => {
-                    this.onSwitchProfile(profile.id);
-                  },
-                  onActionTapped: (): void => {
-                    this.openQuickMenu(profile);
-                  }
-                })
-              }
-              .width('100%')
-            }, (profile: MuseAccountProfile) => {
-              return this.listKeyFor(profile);
-            })
-
-            if (this.profiles.length === 0) {
-              Text('暂无账号，点击下方按钮新建独立美区账号')
-                .fontSize(FONT_BODY_SM)
-                .fontColor(this.palette().textMuted)
-                .margin({ top: SPACE_LG })
-            }
-          }
-          .width('100%')
-          .margin({ top: SPACE_MD })
-
-          Blank()
-            .height(SPACE_XL)
+      List({ space: 8 }) {
+        // --- Ultra-slim isolation status strip ---
+        ListItem() {
+          this.statusStrip()
         }
         .width('100%')
-        .alignItems(HorizontalAlign.Start)
-        .padding(SPACE_LG)
+
+        // --- Inline switch progress banner ---
+        if (this.isSwitchInProgress()) {
+          ListItem() {
+            this.switchBanner()
+          }
+          .width('100%')
+        }
+
+        // --- Inline rename bar ---
+        if (this.renamingProfileId !== '') {
+          ListItem() {
+            this.renameBar()
+          }
+          .width('100%')
+        }
+
+        // --- Compact account cards ---
+        ForEach(this.profiles, (profile: MuseAccountProfile) => {
+          ListItem() {
+            AccountCard({
+              profile: profile,
+              isActive: profile.id === this.activeProfileId,
+              isDark: this.isDark,
+              onCardTapped: (): void => {
+                this.onSwitchProfile(profile.id);
+              },
+              onActionTapped: (): void => {
+                this.openQuickMenu(profile);
+              }
+            })
+          }
+          .width('100%')
+        }, (profile: MuseAccountProfile) => {
+          return this.listKeyFor(profile);
+        })
+
+        if (this.profiles.length === 0) {
+          ListItem() {
+            Text('暂无账号')
+              .fontSize(FONT_BODY_SM)
+              .fontColor(this.palette().textMuted)
+              .width('100%')
+              .textAlign(TextAlign.Center)
+              .margin({ top: SPACE_LG })
+          }
+          .width('100%')
+        }
       }
-      .scrollable(ScrollDirection.Vertical)
       .scrollBar(BarState.Off)
       // Official sheet gesture handoff: a swipe-up in the half-screen sheet
       // expands the sheet to full-screen first, then scrolls the tab content.
@@ -380,11 +326,11 @@ export struct AccountTabView {
       })
       .width('100%')
       .layoutWeight(1)
-      .align(Alignment.TopStart)
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_LG, bottom: SPACE_XL })
 
       // --- Bottom action bar ---
       Row() {
-        Button('＋ 新建独立美区账号')
+        Button('＋ 新建账号')
           .fontSize(FONT_BODY_SM)
           .fontWeight(WEIGHT_SEMI)
           .fontColor('#FFFFFF')
@@ -397,7 +343,7 @@ export struct AccountTabView {
           })
           .accessibilityText('新建独立美区账号')
 
-        Button('指纹自检页')
+        Button('指纹自检')
           .fontSize(FONT_BODY_SM)
           .fontColor(this.palette().textPrimary)
           .backgroundColor(this.palette().bgElevated)
