@@ -196,7 +196,7 @@ export struct WebOAuthSheet {
 
       // ---- Popup web content ----
       Column() {
-        Web({ src: '', controller: this.popupController })
+        Web({ src: '', controller: this.popupController, incognitoMode: this.isIncognito })
           .javaScriptAccess(true)
           .domStorageAccess(true)
           .onlineImageAccess(true)
@@ -204,7 +204,6 @@ export struct WebOAuthSheet {
           .fileAccess(false)
           .darkMode(WebDarkMode.Auto)
           .mixedMode(MixedMode.Compatible)
-          .incognitoMode(this.isIncognito)
           .backgroundColor(this.themeBg())
           .width('100%')
           .layoutWeight(1)
@@ -213,7 +212,11 @@ export struct WebOAuthSheet {
             // Inherit the active account's mobile-US identity (per web context).
             try {
               if (this.accountUserAgent.length > 0) {
-                this.popupController.setCustomUserAgent(this.accountUserAgent, this.userAgentMetadata);
+                const metadata: webview.UserAgentMetadata | null = this.userAgentMetadata;
+                this.popupController.setCustomUserAgent(this.accountUserAgent);
+                if (metadata !== null) {
+                  this.popupController.setUserAgentMetadata(this.accountUserAgent, metadata);
+                }
               }
             } catch (err) {
               console.warn('WebOAuthSheet setCustomUserAgent failed: ' + JSON.stringify(err));
@@ -221,7 +224,7 @@ export struct WebOAuthSheet {
             this.syncBackState();
             this.onSheetWebAttached(this.popupController);
           })
-          .onTitleReceive((event) => {
+          .onTitleReceive((event: OnTitleReceiveEvent) => {
             if (event && event.title.length > 0) {
               this.pageTitle = event.title;
             }
@@ -231,7 +234,7 @@ export struct WebOAuthSheet {
           })
           .multiWindowAccess(true)
           .allowWindowOpenMethod(true)
-          .onWindowNew((event) => {
+          .onWindowNew((event: OnWindowNewEvent) => {
             if (!event) {
               return;
             }

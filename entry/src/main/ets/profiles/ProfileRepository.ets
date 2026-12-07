@@ -434,10 +434,6 @@ export class ProfileRepository implements IProfileRepository {
       this.logger.error(TAG, 'loadVault failed for ' + profileId + ': ' + JSON.stringify(err));
       return null;
     }
-    } catch (err) {
-      this.logger.error(TAG, 'loadVault failed for ' + profileId + ': ' + JSON.stringify(err));
-      return null;
-    }
   }
 
   async clearVault(profileId: string): Promise<void> {

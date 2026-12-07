@@ -159,6 +159,8 @@ export struct ProxyTabView {
   onAutomationToggleRule: (ruleId: string, enabled: boolean) => void = () => {};
   onAutomationOverrideToggle: (enabled: boolean) => void = () => {};
   onAutomationRunOnce: () => void = () => {};
+  /** Host-owned subscription manager sheet (Phase 3 wiring). */
+  onManageSubscriptions: () => void = () => {};
 
   // ---- sheet --------------------------------------------------------------
   @State sheetOpen: boolean = false;
@@ -321,7 +323,7 @@ export struct ProxyTabView {
       GhostButton({
         label: '管理订阅',
         onButtonClick: () => {
-          this.sheetOpen = true;
+          this.onManageSubscriptions();
         }
       })
       GhostButton({

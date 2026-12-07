@@ -1,0 +1,1711 @@
+/**
+ * AppCoordinator.ets — Phase 3 shell state & service coordinator.
+ *
+ * Owns every non-UI service the Index shell needs and pushes one immutable
+ * AppUiSnapshot to its listener after each state transition:
+ *   - core services (prefs / HUKS vault), profile repository, session isolator
+ *   - ProxyManagerImpl (standard + chained + network automation)
+ *   - subscription registry (shared with the manager), smart screening
+ *   - web permissions, downloads, fingerprint scripts, FAB position
+ *
+ * Strict ArkTS: no `any`, no `unknown`, no deprecated getContext(), and no
+ * bare promptAction — toasts go through UIContext.getPromptAction().
+ */
+
+import { common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { emitter } from '@kit.BasicServicesKit';
+import { webview } from '@kit.ArkWeb';
+import { CoreServices } from '../core/CoreServices';
+import { FAB_TOP_VP, FILTER_CONFIG_JSON } from '../core/constants/StorageKeys';
+import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../core/constants/AppConfig';
+import { HUKS_PAYLOAD_PREFIX } from '../core/security/HuksVault';
+import {
+  ILogger,
+  ISecureVault,
+  IPreferencesStore
+} from '../contracts/CoreContracts';
+import {
+  ChainAdvancedConfig,
+  HopAttributionResult,
+  HopAttributionStatus,
+  LandingExitConfig,
+  LandingProtocol,
+  NodeFilterConfig,
+  ProxyMode,
+  ProxyNode,
+  ProxyRuntimeState,
+  ProxySnapshot,
+  ProxyTraffic,
+  ScoreWeights,
+  ScreeningPhase,
+  ScreeningProgress,
+  SubscriptionRecord,
+  TransitSelectionMode
+} from '../contracts/ProxyContracts';
+import {
+  IsolationAuditState,
+  MobileUsFingerprint,
+  MuseAccountProfile,
+  ProfileSwitchProgress,
+  SwitchProgressStage
+} from '../contracts/ProfileContracts';
+import {
+  NetworkAutomationConfig
+} from '../contracts/NetworkAutomationContracts';
+import { DownloadTaskUiState, WebLoadState } from '../contracts/WebContracts';
+import { ProfileRepository } from '../profiles/ProfileRepository';
+import { SessionIsolator } from '../profiles/SessionIsolator';
+import { ProxyManagerImpl } from '../proxy/core/ProxyManager';
+import { ProxySettingsStore } from '../proxy/core/ProxySettings';
+import { createDefaultAutomationConfig } from '../proxy/core/NetworkAutoRuleEngine';
+import { Subscriptions, SubscriptionOpResult } from '../proxy/subscription/Subscriptions';
+import { ChainConfigInjection } from '../proxy/config/ConfigBuilder';
+import { buildChainedPool } from '../proxy/chain/ChainBuilder';
+import { ChainBuildOutput } from '../proxy/chain/ChainModel';
+import { attributeChainHealth } from '../proxy/chain/HopAttribution';
+import { applyStaticFilters, enrichNodeMetadata, StaticFilterReport } from '../proxy/filter/FilterEngine';
+import {
+  CancellationToken,
+  DEFAULT_CONCURRENCY,
+  ScreeningPipeline,
+  ScreeningReport
+} from '../proxy/filter/ScreeningPipeline';
+import { buildFingerprintDocumentStartScript } from '../fingerprint/FingerprintScriptBuilder';
+import { buildDefaultEnhancementScripts } from '../web/WebEnhancementScripts';
+import { WebPermissionCoordinator } from '../web/WebPermissions';
+import {
+  createWebDownloadCoordinator,
+  WebDownloadCoordinator
+} from '../web/WebDownloadService';
+import { NodePurityEntry } from '../ui/proxy/NodeExplorerView';
+import {
+  UiNetworkAutoAction,
+  UiNetworkAutomationState,
+  UiNetworkEnv,
+  UiWifiSsidRule
+} from '../ui/proxy/ProxyUiModels';
+import {
+  mapAutomationConfig,
+  mapNetworkEnvironment,
+  mapUiAutomationState,
+  formatDecisionText
+} from './ProxyAutomationMapper';
+
+const TAG: string = 'AppCoordinator';
+/** Download UI emitter ids (owned by WebDownloadService; string constants). */
+const DOWNLOAD_PROGRESS_EVENT: string = 'webDownloadProgress';
+const DOWNLOAD_STATE_EVENT: string = 'webDownloadState';
+const DOWNLOAD_STATE_DOWNLOADING: number = 1;
+const DOWNLOAD_STATE_SUCCESS: number = 2;
+const DOWNLOAD_STATE_FAILED: number = 3;
+/** Smart screening slots / batch ping cap. */
+const SCREENING_SLOTS: number = 5;
+const BATCH_PING_LIMIT: number = 60;
+
+/** One immutable UI snapshot pushed to the Index shell. */
+export interface AppUiSnapshot {
+  initialized: boolean;
+  fabTopVp: number;
+  webMountKey: string;
+  profiles: Array<MuseAccountProfile>;
+  activeProfile: MuseAccountProfile;
+  documentStartScripts: Array<ScriptItem>;
+  auditState: IsolationAuditState;
+  switchProgress: ProfileSwitchProgress;
+  proxySnapshot: ProxySnapshot;
+  subscriptions: Array<SubscriptionRecord>;
+  activeSubName: string;
+  activeSubNodeCount: number;
+  nodes: Array<ProxyNode>;
+  purityEntries: Array<NodePurityEntry>;
+  batchTesting: boolean;
+  automationState: UiNetworkAutomationState;
+  networkEnv: UiNetworkEnv;
+  chainConfig: ChainAdvancedConfig;
+  filterConfig: NodeFilterConfig;
+  screeningProgress: ScreeningProgress;
+  screeningActive: boolean;
+  hasPendingScreeningResult: boolean;
+  chainSaving: boolean;
+  filterSaving: boolean;
+  chainError: string;
+  filterError: string;
+  downloadState: DownloadTaskUiState;
+}
+
+/** Placeholder profile rendered before the repository finishes loading. */
+function buildPlaceholderProfile(): MuseAccountProfile {
+  const fp: MobileUsFingerprint = {
+    presetId: 'placeholder',
+    deviceLabel: 'Muse Device (US)',
+    deviceModel: 'Pixel 8',
+    androidVersion: '14',
+    buildId: 'UD1A.230803.024',
+    chromeMajor: 131,
+    chromeFullVersion: '131.0.6778.81',
+    isMobile: true,
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+      'Chrome/131.0.0.0 Mobile Safari/537.36',
+    brands: [{ brand: 'Google Chrome', majorVersion: '131', fullVersion: '131.0.6778.81' }],
+    platform: 'Android',
+    platformVersion: '14.0.0',
+    screenWidth: 412,
+    screenHeight: 915,
+    devicePixelRatio: 2.625,
+    hardwareConcurrency: 8,
+    deviceMemory: 8,
+    maxTouchPoints: 5,
+    webglVendor: 'Qualcomm',
+    webglRenderer: 'Adreno (TM) 740',
+    timezone: 'America/New_York',
+    timezoneOffsetMinutes: -300,
+    locale: 'en-US',
+    languages: ['en-US', 'en'],
+    acceptLanguage: 'en-US,en;q=0.9',
+    seed: 123456789,
+    fingerprintHash: '00000000',
+    canvasNoiseEnabled: true,
+    webglNoiseEnabled: true,
+    audioNoiseEnabled: true,
+    clientRectsNoiseEnabled: true,
+    webrtcProtectionEnabled: true,
+    hideWebViewArtifacts: true
+  };
+  const profile: MuseAccountProfile = {
+    id: 'placeholder',
+    name: 'Muse 账号',
+    badgeText: 'M1',
+    accentColor: '#0A59F7',
+    createdAt: 0,
+    lastUsedAt: 0,
+    cookieCount: 0,
+    lastUrl: '',
+    fingerprint: fp,
+    isIncognito: false
+  };
+  return profile;
+}
+
+/** Neutral idle proxy snapshot (matches ProxyManager.emptySnapshot shape). */
+function buildDefaultProxySnapshot(): ProxySnapshot {
+  const traffic: ProxyTraffic = {
+    uploadBytes: 0,
+    downloadBytes: 0,
+    activeConnections: 0
+  };
+  const attribution: HopAttributionResult = {
+    status: HopAttributionStatus.UNKNOWN,
+    chainDelayMs: -1,
+    frontDelayMs: -1,
+    overheadMs: -1,
+    activeChainName: '',
+    activeFrontName: '',
+    checkedAt: 0
+  };
+  const snapshot: ProxySnapshot = {
+    state: ProxyRuntimeState.IDLE,
+    mode: ProxyMode.DIRECT,
+    activeSubscriptionId: '',
+    activeGroup: '',
+    activeNode: '',
+    activeDelayMs: -1,
+    mixedPort: DEFAULT_MIXED_PORT,
+    controllerPort: DEFAULT_CONTROLLER_PORT,
+    traffic: traffic,
+    attribution: attribution,
+    lastError: ''
+  };
+  return snapshot;
+}
+
+/** Default chained-mode config (mirrors ProxySettingsStore defaults). */
+function buildDefaultChainConfig(): ChainAdvancedConfig {
+  const landing: LandingExitConfig = {
+    enabled: false,
+    name: '',
+    protocol: LandingProtocol.VLESS,
+    server: '',
+    port: 443,
+    username: '',
+    passwordEncrypted: '',
+    uuidOrSecretEncrypted: '',
+    sni: '',
+    skipCertVerify: false
+  };
+  const config: ChainAdvancedConfig = {
+    enabled: false,
+    transitMode: TransitSelectionMode.AUTO_FALLBACK_POOL,
+    pinnedTransitNode: '',
+    landing: landing,
+    probeTransitSeparately: true,
+    consecutiveFailThreshold: 3,
+    switchCooldownSeconds: 60,
+    fallbackPoolSize: 5,
+    maxSlotsPerSharedHost: 2,
+    strictProtocolGate: true,
+    rejectOverseasQuic: true,
+    bypassAirportDomains: true
+  };
+  return config;
+}
+
+/** Default node filter (mirrors SmartFilterPanel defaults). */
+function buildDefaultFilterConfig(): NodeFilterConfig {
+  const weights: ScoreWeights = {
+    ai: 40, ipure: 35, quality: 20, ipcece: 5, social: 0,
+    streaming: 0, gaming: 0, ecommerce: 0, email: 0
+  };
+  const config: NodeFilterConfig = {
+    excludeMetadataNodes: true,
+    allowedProtocols: ['vless', 'trojan', 'vmess', 'ss', 'socks5', 'http'],
+    blockedRegions: ['HK', 'MO', 'CN', 'RU', 'IR', 'KP', 'CU', 'SY', 'BY', 'VE', 'MM', 'SD'],
+    preferredRegions: ['US', 'JP', 'SG'],
+    dedupeMode: 'name',
+    maxMultiplier: 0,
+    ispFilter: 'any',
+    nativeOnly: false,
+    requireStrictUnknownNotClean: true,
+    weights: weights,
+    minSamples: 6,
+    minSuccessRate: 0.65,
+    maxEwmaFail: 0.35,
+    dwellSeconds: 21600,
+    replacePointDelta: 15,
+    replaceRatio: 1.25
+  };
+  return config;
+}
+
+function buildIdleSwitchProgress(): ProfileSwitchProgress {
+  const progress: ProfileSwitchProgress = {
+    stage: SwitchProgressStage.IDLE,
+    message: '',
+    targetProfileId: ''
+  };
+  return progress;
+}
+
+function buildIdleScreeningProgress(): ScreeningProgress {
+  const progress: ScreeningProgress = {
+    phase: ScreeningPhase.IDLE,
+    completed: 0,
+    total: 0,
+    qualifiedCount: 0,
+    message: ''
+  };
+  return progress;
+}
+
+function buildHiddenDownloadState(): DownloadTaskUiState {
+  const state: DownloadTaskUiState = {
+    visible: false,
+    fileName: '',
+    mimeType: '',
+    totalBytes: 0,
+    receivedBytes: 0,
+    percent: 0,
+    isDownloading: false,
+    completed: false,
+    errorText: ''
+  };
+  return state;
+}
+
+function buildOfflineEnv(): UiNetworkEnv {
+  const env: UiNetworkEnv = {
+    transport: 'offline',
+    ssid: '',
+    networkKey: 'offline',
+    online: false
+  };
+  return env;
+}
+
+function buildAuditState(profile: MuseAccountProfile): IsolationAuditState {
+  const audit: IsolationAuditState = {
+    cookieIsolated: true,
+    storageIsolated: true,
+    usMobileFingerprintActive: profile.fingerprint.isMobile,
+    webrtcUdpBlocked: profile.fingerprint.webrtcProtectionEnabled,
+    serviceWorkerDisabled: true,
+    activeProfileId: profile.id,
+    activeFingerprintHash: profile.fingerprint.fingerprintHash
+  };
+  return audit;
+}
+
+/** Initial snapshot rendered before init() resolves. */
+export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
+  const profile: MuseAccountProfile = buildPlaceholderProfile();
+  const snapshot: AppUiSnapshot = {
+    initialized: false,
+    fabTopVp: 150,
+    webMountKey: 'boot_' + Date.now().toString(),
+    profiles: [],
+    activeProfile: profile,
+    documentStartScripts: [],
+    auditState: buildAuditState(profile),
+    switchProgress: buildIdleSwitchProgress(),
+    proxySnapshot: buildDefaultProxySnapshot(),
+    subscriptions: [],
+    activeSubName: '',
+    activeSubNodeCount: 0,
+    nodes: [],
+    purityEntries: [],
+    batchTesting: false,
+    automationState: mapAutomationConfig(createDefaultAutomationConfig(), null),
+    networkEnv: buildOfflineEnv(),
+    chainConfig: buildDefaultChainConfig(),
+    filterConfig: buildDefaultFilterConfig(),
+    screeningProgress: buildIdleScreeningProgress(),
+    screeningActive: false,
+    hasPendingScreeningResult: false,
+    chainSaving: false,
+    filterSaving: false,
+    chainError: '',
+    filterError: '',
+    downloadState: buildHiddenDownloadState()
+  };
+  return snapshot;
+}
+
+function copyProxySnapshot(source: ProxySnapshot): ProxySnapshot {
+  const copy: ProxySnapshot = {
+    state: source.state,
+    mode: source.mode,
+    activeSubscriptionId: source.activeSubscriptionId,
+    activeGroup: source.activeGroup,
+    activeNode: source.activeNode,
+    activeDelayMs: source.activeDelayMs,
+    mixedPort: source.mixedPort,
+    controllerPort: source.controllerPort,
+    traffic: source.traffic,
+    attribution: source.attribution,
+    lastError: source.lastError
+  };
+  return copy;
+}
+
+function copyProxyNode(source: ProxyNode): ProxyNode {
+  const copy: ProxyNode = {
+    name: source.name,
+    type: source.type,
+    server: source.server,
+    port: source.port,
+    lines: source.lines,
+    airport: source.airport,
+    regionCode: source.regionCode,
+    regionLabel: source.regionLabel,
+    regionTier: source.regionTier,
+    isNativeTag: source.isNativeTag,
+    delayMs: source.delayMs,
+    alive: source.alive
+  };
+  if (source.multiplier !== undefined) {
+    copy.multiplier = source.multiplier;
+  }
+  if (source.ispTag !== undefined) {
+    copy.ispTag = source.ispTag;
+  }
+  return copy;
+}
+
+function copyDownloadState(source: DownloadTaskUiState): DownloadTaskUiState {
+  const copy: DownloadTaskUiState = {
+    visible: source.visible,
+    fileName: source.fileName,
+    mimeType: source.mimeType,
+    totalBytes: source.totalBytes,
+    receivedBytes: source.receivedBytes,
+    percent: source.percent,
+    isDownloading: source.isDownloading,
+    completed: source.completed,
+    errorText: source.errorText
+  };
+  return copy;
+}
+
+/**
+ * State & service coordinator for the Index shell. Construct once per page;
+ * call init() in aboutToAppear and subscribe() to receive snapshots.
+ */
+export class AppCoordinator {
+  private context: common.UIAbilityContext | null = null;
+  private uiContext: UIContext | null = null;
+  private repo: ProfileRepository | null = null;
+  private isolator: SessionIsolator | null = null;
+  private settings: ProxySettingsStore | null = null;
+  private subs: Subscriptions | null = null;
+  private readonly proxyManager: ProxyManagerImpl = new ProxyManagerImpl(CoreServices.logger);
+  private readonly permissionCoordinator: WebPermissionCoordinator = new WebPermissionCoordinator();
+  private downloadCoordinator: WebDownloadCoordinator | null = null;
+  private controller: webview.WebviewController | null = null;
+
+  private initialized: boolean = false;
+  private initStarted: boolean = false;
+  private switching: boolean = false;
+  private currentUrl: string = '';
+  private pendingUrl: string = '';
+  private downloadEventsBound: boolean = false;
+  private downloadCompleted: boolean = false;
+
+  private fabTopVp: number = 150;
+  private webMountKey: string = 'boot_' + Date.now().toString();
+  private profiles: Array<MuseAccountProfile> = [];
+  private activeProfile: MuseAccountProfile = buildPlaceholderProfile();
+  private documentStartScripts: Array<ScriptItem> = [];
+  private pendingStorageRestoreScript: string = '';
+  private auditState: IsolationAuditState = buildAuditState(buildPlaceholderProfile());
+  private switchProgress: ProfileSwitchProgress = buildIdleSwitchProgress();
+
+  private proxySnapshot: ProxySnapshot = buildDefaultProxySnapshot();
+  private subscriptions: Array<SubscriptionRecord> = [];
+  private activeSubName: string = '';
+  private activeSubNodeCount: number = 0;
+  private nodes: Array<ProxyNode> = [];
+  private purityEntries: Array<NodePurityEntry> = [];
+  private batchTesting: boolean = false;
+
+  private automationConfig: NetworkAutomationConfig = createDefaultAutomationConfig();
+  private automationState: UiNetworkAutomationState =
+    mapAutomationConfig(createDefaultAutomationConfig(), null);
+  private networkEnv: UiNetworkEnv = buildOfflineEnv();
+
+  private chainConfig: ChainAdvancedConfig = buildDefaultChainConfig();
+  private filterConfig: NodeFilterConfig = buildDefaultFilterConfig();
+  private screeningProgress: ScreeningProgress = buildIdleScreeningProgress();
+  private screeningActive: boolean = false;
+  private screeningToken: CancellationToken | null = null;
+  private screeningReport: ScreeningReport | null = null;
+  private hasPendingScreeningResult: boolean = false;
+  private chainSaving: boolean = false;
+  private filterSaving: boolean = false;
+  private chainError: string = '';
+  private filterError: string = '';
+
+  private downloadState: DownloadTaskUiState = buildHiddenDownloadState();
+
+  private snapshot: AppUiSnapshot = buildDefaultAppUiSnapshot();
+  private listeners: Array<(snap: AppUiSnapshot) => void> = [];
+
+  /** Register a snapshot listener; returns an unsubscribe function. */
+  subscribe(listener: (snap: AppUiSnapshot) => void): () => void {
+    this.listeners.push(listener);
+    listener(this.snapshot);
+    const list: Array<(snap: AppUiSnapshot) => void> = this.listeners;
+    return (): void => {
+      const index: number = list.indexOf(listener);
+      if (index >= 0) {
+        list.splice(index, 1);
+      }
+    };
+  }
+
+  /** Latest snapshot (never null). */
+  getSnapshot(): AppUiSnapshot {
+    return this.snapshot;
+  }
+
+  // --------------------------------------------------------------------------
+  // bootstrap
+  // --------------------------------------------------------------------------
+
+  async init(context: common.UIAbilityContext, uiContext: UIContext): Promise<void> {
+    if (this.initialized || this.initStarted) {
+      return;
+    }
+    this.initStarted = true;
+    this.context = context;
+    this.uiContext = uiContext;
+    try {
+      await CoreServices.init(context);
+      const logger: ILogger = CoreServices.logger;
+      const prefs: IPreferencesStore = CoreServices.prefs;
+      const vault: ISecureVault = CoreServices.vault;
+      this.fabTopVp = prefs.getNumber(FAB_TOP_VP, 150);
+
+      const repo: ProfileRepository = new ProfileRepository(vault, logger);
+      await repo.init(context.filesDir);
+      this.repo = repo;
+      this.isolator = new SessionIsolator(repo, logger);
+
+      const settings: ProxySettingsStore = new ProxySettingsStore(prefs, vault, logger);
+      await settings.loadAll();
+      this.settings = settings;
+      this.chainConfig = settings.getCached().chainAdvanced;
+      this.filterConfig = this.loadFilterConfig();
+
+      this.refreshProfiles();
+      this.rebuildDocumentStartScripts();
+      this.webMountKey = this.buildMountKey();
+
+      await this.proxyManager.init(context, context.filesDir, context.bundleCodeDir);
+      this.proxyManager.wireDependencies(prefs, vault, logger);
+      this.proxyManager.setChainInjectionBuilder((): Promise<ChainConfigInjection | null> =>
+        this.buildChainInjection());
+      this.subs = this.proxyManager.getSubscriptions();
+      if (this.subs !== null) {
+        await this.subs.init();
+        await this.subs.getActiveData();
+      }
+      this.proxyManager.subscribe((snap: ProxySnapshot): void => {
+        this.handleProxySnapshot(snap);
+      });
+      this.proxyManager.startNetworkWatcher();
+
+      this.automationConfig = await this.proxyManager.getAutomationConfig();
+      this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
+      this.automationState =
+        mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
+      this.refreshProxyData();
+      this.initialized = true;
+      this.publish();
+    } catch (err) {
+      CoreServices.logger.error(TAG, 'init failed: ' + this.errText(err));
+      this.initialized = true;
+      this.publish();
+    }
+  }
+
+  private handleProxySnapshot(snap: ProxySnapshot): void {
+    this.proxySnapshot = this.withActiveSubscription(snap);
+    this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
+    this.automationState =
+      mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
+    this.refreshProxyData();
+    this.publish();
+  }
+
+  private withActiveSubscription(snap: ProxySnapshot): ProxySnapshot {
+    const copy: ProxySnapshot = copyProxySnapshot(snap);
+    if (this.subs !== null) {
+      copy.activeSubscriptionId = this.subs.getActiveId();
+    }
+    return copy;
+  }
+
+  private refreshProxyData(): void {
+    this.proxySnapshot = this.withActiveSubscription(this.proxyManager.getSnapshot());
+    this.nodes = this.proxyManager.getLoadedNodes().slice();
+    const subs: Subscriptions | null = this.subs;
+    if (subs !== null) {
+      this.subscriptions = subs.list().slice();
+      const active: SubscriptionRecord | null = subs.getActive();
+      this.activeSubName = active !== null ? active.name : '';
+      this.activeSubNodeCount = active !== null ? active.nodeCount : 0;
+    }
+  }
+
+  private refreshProfiles(): void {
+    const repo: ProfileRepository | null = this.repo;
+    if (repo === null) {
+      return;
+    }
+    try {
+      this.profiles = repo.listProfiles();
+      this.activeProfile = repo.getActiveProfile();
+      this.auditState = buildAuditState(this.activeProfile);
+    } catch (err) {
+      CoreServices.logger.error(TAG, 'refreshProfiles failed: ' + this.errText(err));
+    }
+  }
+
+  private loadFilterConfig(): NodeFilterConfig {
+    const raw: string = CoreServices.prefs.getString(FILTER_CONFIG_JSON, '');
+    if (raw.length === 0) {
+      return buildDefaultFilterConfig();
+    }
+    try {
+      const parsed: NodeFilterConfig = JSON.parse(raw) as NodeFilterConfig;
+      return parsed;
+    } catch (err) {
+      return buildDefaultFilterConfig();
+    }
+  }
+
+  private buildMountKey(): string {
+    return this.activeProfile.id + '_' + this.activeProfile.fingerprint.fingerprintHash
+      + '_' + Date.now().toString();
+  }
+
+  private rebuildDocumentStartScripts(): void {
+    const scripts: Array<ScriptItem> = [];
+    const fingerprintScript: ScriptItem = {
+      script: buildFingerprintDocumentStartScript(this.activeProfile.fingerprint),
+      scriptRules: ['*']
+    };
+    scripts.push(fingerprintScript);
+    if (this.pendingStorageRestoreScript.length > 0) {
+      const restoreScript: ScriptItem = {
+        script: this.pendingStorageRestoreScript,
+        scriptRules: ['*']
+      };
+      scripts.push(restoreScript);
+    }
+    const defaults: Array<ScriptItem> = buildDefaultEnhancementScripts();
+    for (let i = 0; i < defaults.length; i++) {
+      scripts.push(defaults[i]);
+    }
+    this.documentStartScripts = scripts;
+  }
+
+  /**
+   * Resolve the chained-mode injection for ProxyManager.startCore():
+   * persisted chain + filter config, in-memory HUKS decryption of the landing
+   * secret (never logged), static filtering/enrichment, then ChainBuilder.
+   */
+  private async buildChainInjection(): Promise<ChainConfigInjection | null> {
+    const settings: ProxySettingsStore | null = this.settings;
+    if (settings === null) {
+      return null;
+    }
+    await settings.loadAll();
+    const chain: ChainAdvancedConfig = settings.getCached().chainAdvanced;
+    if (!chain.enabled || chain.landing.server.length === 0) {
+      return null;
+    }
+    let secret: string = '';
+    try {
+      if (chain.landing.protocol === LandingProtocol.VLESS) {
+        if (chain.landing.uuidOrSecretEncrypted.length > 0) {
+          secret = await CoreServices.vault.decryptString(chain.landing.uuidOrSecretEncrypted);
+        }
+      } else if (chain.landing.passwordEncrypted.length > 0) {
+        secret = await CoreServices.vault.decryptString(chain.landing.passwordEncrypted);
+      }
+    } catch (err) {
+      // Never log the cipher payload or any secret material.
+      CoreServices.logger.warn(TAG, 'landing secret decrypt failed');
+      secret = '';
+    }
+    const filter: NodeFilterConfig = this.filterConfig;
+    const rawNodes: Array<ProxyNode> = this.proxyManager.getLoadedNodes();
+    const candidates: Array<ProxyNode> = [];
+    for (let i = 0; i < rawNodes.length; i++) {
+      candidates.push(enrichNodeMetadata(rawNodes[i], filter));
+    }
+    const staticReport: StaticFilterReport = applyStaticFilters(candidates, filter);
+    const healthScores: Map<string, number> = new Map<string, number>();
+    const degradedHosts: Set<string> = new Set<string>();
+    const output: ChainBuildOutput = buildChainedPool(staticReport.kept, chain, secret,
+      healthScores, degradedHosts, this.proxySnapshot.activeNode);
+    const injection: ChainConfigInjection = {
+      enabled: true,
+      extraProxiesYaml: output.extraProxiesYaml,
+      extraGroupsYaml: output.extraGroupsYaml,
+      primaryExitGroupName: output.primaryExitGroupName,
+      airportBypassDomains: output.airportBypassDomains,
+      rejectOverseasQuic: chain.rejectOverseasQuic
+    };
+    return injection;
+  }
+
+  // --------------------------------------------------------------------------
+  // account switching & fingerprint editing
+  // --------------------------------------------------------------------------
+
+  private setSwitchProgress(stage: SwitchProgressStage, message: string,
+    targetProfileId: string): void {
+    const progress: ProfileSwitchProgress = {
+      stage: stage,
+      message: message,
+      targetProfileId: targetProfileId
+    };
+    this.switchProgress = progress;
+    this.publish();
+  }
+
+  private wipeSandbox(isolator: SessionIsolator): Promise<boolean> {
+    return isolator.sanitizeWebSandbox((): void => {
+      const controller: webview.WebviewController | null = this.controller;
+      if (controller !== null) {
+        try {
+          controller.removeCache(true);
+        } catch (err) {
+          // Cache removal is best-effort; cookies/storage are already gone.
+        }
+      }
+    });
+  }
+
+  async switchProfile(targetId: string): Promise<void> {
+    const repo: ProfileRepository | null = this.repo;
+    const isolator: SessionIsolator | null = this.isolator;
+    if (repo === null || isolator === null || this.switching) {
+      return;
+    }
+    const target: MuseAccountProfile | null = repo.getProfileById(targetId);
+    if (target === null) {
+      return;
+    }
+    if (this.activeProfile.id === targetId && !this.activeProfile.isIncognito) {
+      return;
+    }
+    this.switching = true;
+    try {
+      const current: MuseAccountProfile = this.activeProfile;
+      this.setSwitchProgress(SwitchProgressStage.CAPTURING, '正在保存当前账号会话…', targetId);
+      if (!current.isIncognito) {
+        const url: string = this.currentUrl.length > 0 ? this.currentUrl : current.lastUrl;
+        await isolator.captureActiveProfile(current.id, url,
+          (script: string): Promise<string> => this.runJs(script));
+      }
+      this.setSwitchProgress(SwitchProgressStage.WIPING, '正在清理 Web 沙箱…', targetId);
+      await this.wipeSandbox(isolator);
+      this.permissionCoordinator.resetSessionGrants();
+      this.setSwitchProgress(SwitchProgressStage.RESTORING, '正在恢复目标账号会话…', targetId);
+      const payload = await isolator.restoreProfileSession(targetId);
+      this.pendingStorageRestoreScript = payload !== null
+        ? isolator.buildStorageRestoreScript(payload.storage) : '';
+      this.setSwitchProgress(SwitchProgressStage.REMOUNTING, '正在切换美区指纹并重载…', targetId);
+      await repo.setActiveProfileId(targetId);
+      this.refreshProfiles();
+      this.rebuildDocumentStartScripts();
+      this.webMountKey = this.buildMountKey();
+      this.setSwitchProgress(SwitchProgressStage.DONE, '账号切换完成', targetId);
+      this.toast('已切换到 ' + target.name);
+    } catch (err) {
+      this.setSwitchProgress(SwitchProgressStage.FAILED,
+        '账号切换失败：' + this.errText(err), targetId);
+      this.toast('账号切换失败');
+    } finally {
+      this.switching = false;
+      this.publish();
+    }
+  }
+
+  async createProfile(): Promise<void> {
+    const repo: ProfileRepository | null = this.repo;
+    if (repo === null) {
+      return;
+    }
+    try {
+      const created: MuseAccountProfile = await repo.createProfile();
+      this.refreshProfiles();
+      this.publish();
+      await this.switchProfile(created.id);
+    } catch (err) {
+      this.toast('新建账号失败：' + this.errText(err));
+    }
+  }
+
+  async openIncognitoSession(): Promise<void> {
+    const repo: ProfileRepository | null = this.repo;
+    const isolator: SessionIsolator | null = this.isolator;
+    if (repo === null || isolator === null || this.switching) {
+      return;
+    }
+    this.switching = true;
+    try {
+      const current: MuseAccountProfile = this.activeProfile;
+      this.setSwitchProgress(SwitchProgressStage.CAPTURING, '正在保存当前账号会话…', 'incognito');
+      if (!current.isIncognito) {
+        const url: string = this.currentUrl.length > 0 ? this.currentUrl : current.lastUrl;
+        await isolator.captureActiveProfile(current.id, url,
+          (script: string): Promise<string> => this.runJs(script));
+      }
+      this.setSwitchProgress(SwitchProgressStage.WIPING, '正在清理 Web 沙箱…', 'incognito');
+      await this.wipeSandbox(isolator);
+      this.permissionCoordinator.resetSessionGrants();
+      const ephemeral: MuseAccountProfile = repo.createEphemeralIncognitoProfile();
+      this.activeProfile = ephemeral;
+      this.auditState = buildAuditState(ephemeral);
+      this.pendingStorageRestoreScript = '';
+      this.rebuildDocumentStartScripts();
+      this.webMountKey = this.buildMountKey();
+      this.setSwitchProgress(SwitchProgressStage.DONE, '无痕会话已开启', ephemeral.id);
+      this.toast('无痕会话已开启');
+    } catch (err) {
+      this.setSwitchProgress(SwitchProgressStage.FAILED,
+        '无痕会话失败：' + this.errText(err), 'incognito');
+    } finally {
+      this.switching = false;
+      this.publish();
+    }
+  }
+
+  async saveEditedFingerprint(profileId: string, updatedFp: MobileUsFingerprint): Promise<void> {
+    const repo: ProfileRepository | null = this.repo;
+    if (repo === null) {
+      return;
+    }
+    // CRITICAL: mobile-US only — never persist a desktop fingerprint.
+    updatedFp.isMobile = true;
+    const updated: MuseAccountProfile | null = await repo.updateProfileFingerprint(profileId, updatedFp);
+    if (updated === null) {
+      return;
+    }
+    this.refreshProfiles();
+    if (this.activeProfile.id === profileId) {
+      this.activeProfile = updated;
+      this.auditState = buildAuditState(updated);
+      this.rebuildDocumentStartScripts();
+      this.webMountKey = this.buildMountKey();
+    }
+    this.toast('美区指纹已保存并应用');
+    this.publish();
+  }
+
+  async regenerateFingerprint(profileId: string): Promise<void> {
+    const repo: ProfileRepository | null = this.repo;
+    if (repo === null) {
+      return;
+    }
+    const updated: MuseAccountProfile | null = await repo.regenerateFingerprint(profileId);
+    if (updated === null) {
+      return;
+    }
+    this.refreshProfiles();
+    if (this.activeProfile.id === profileId) {
+      this.activeProfile = updated;
+      this.auditState = buildAuditState(updated);
+      this.rebuildDocumentStartScripts();
+      this.webMountKey = this.buildMountKey();
+    }
+    this.toast('已生成新的美区移动指纹');
+    this.publish();
+  }
+
+  async renameProfile(profileId: string, name: string): Promise<void> {
+    const repo: ProfileRepository | null = this.repo;
+    if (repo === null || name.trim().length === 0) {
+      return;
+    }
+    await repo.updateProfileMeta(profileId, name.trim(), '');
+    this.refreshProfiles();
+    this.publish();
+  }
+
+  async clearProfileSession(profileId: string): Promise<void> {
+    const repo: ProfileRepository | null = this.repo;
+    if (repo === null) {
+      return;
+    }
+    await repo.clearVault(profileId);
+    this.refreshProfiles();
+    this.toast('账号会话已清空');
+    this.publish();
+  }
+
+  async deleteProfile(profileId: string): Promise<void> {
+    const repo: ProfileRepository | null = this.repo;
+    if (repo === null) {
+      return;
+    }
+    if (this.profiles.length <= 1) {
+      this.toast('至少保留一个账号');
+      return;
+    }
+    const deletingActive: boolean = this.activeProfile.id === profileId;
+    if (deletingActive) {
+      let nextId: string = '';
+      for (let i = 0; i < this.profiles.length; i++) {
+        if (this.profiles[i].id !== profileId) {
+          nextId = this.profiles[i].id;
+          break;
+        }
+      }
+      if (nextId.length === 0) {
+        return;
+      }
+      await this.switchProfile(nextId);
+    }
+    const ok: boolean = await repo.deleteProfile(profileId);
+    this.refreshProfiles();
+    if (ok) {
+      this.toast('账号已删除');
+    } else {
+      this.toast('删除失败');
+    }
+    this.publish();
+  }
+
+  // --------------------------------------------------------------------------
+  // proxy runtime
+  // --------------------------------------------------------------------------
+
+  async toggleProxy(enable: boolean): Promise<void> {
+    let ok: boolean = true;
+    if (enable) {
+      ok = await this.proxyManager.enable();
+    } else {
+      await this.proxyManager.disable();
+    }
+    this.refreshProxyData();
+    this.publish();
+    if (enable && !ok) {
+      this.toast('代理启动失败：' + this.proxySnapshot.lastError);
+    }
+  }
+
+  async runSmartAutoSelect(): Promise<void> {
+    const ok: boolean = await this.proxyManager.runAutoSelect();
+    this.refreshProxyData();
+    this.publish();
+    this.toast(ok ? '已选择最优节点' : '智能选优失败，请先开启代理');
+  }
+
+  async pingSingleNode(nodeName: string): Promise<void> {
+    const delay: number = await this.proxyManager.pingNode(nodeName);
+    this.applyNodeDelay(nodeName, delay);
+    this.publish();
+  }
+
+  async batchPingVisibleNodes(): Promise<void> {
+    if (this.batchTesting) {
+      return;
+    }
+    this.batchTesting = true;
+    this.publish();
+    const targets: Array<ProxyNode> = this.nodes.slice(0, BATCH_PING_LIMIT);
+    for (let i = 0; i < targets.length; i++) {
+      const delay: number = await this.proxyManager.pingNode(targets[i].name);
+      this.applyNodeDelay(targets[i].name, delay);
+    }
+    this.batchTesting = false;
+    this.publish();
+  }
+
+  private applyNodeDelay(nodeName: string, delayMs: number): void {
+    const next: Array<ProxyNode> = [];
+    for (let i = 0; i < this.nodes.length; i++) {
+      const node: ProxyNode = this.nodes[i];
+      if (node.name === nodeName) {
+        const copy: ProxyNode = copyProxyNode(node);
+        copy.delayMs = delayMs;
+        copy.alive = delayMs > 0;
+        next.push(copy);
+      } else {
+        next.push(node);
+      }
+    }
+    this.nodes = next;
+  }
+
+  async selectNode(group: string, node: string): Promise<void> {
+    const ok: boolean = await this.proxyManager.selectNode(group, node);
+    this.refreshProxyData();
+    this.publish();
+    if (!ok) {
+      this.toast('节点切换失败');
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // subscriptions
+  // --------------------------------------------------------------------------
+
+  private async restartIfRunning(): Promise<void> {
+    if (this.proxyManager.getSnapshot().state === ProxyRuntimeState.RUNNING) {
+      await this.proxyManager.restartIfRunning();
+    }
+  }
+
+  async addSubscription(name: string, urlOrRaw: string, isRaw: boolean): Promise<void> {
+    const subs: Subscriptions | null = this.subs;
+    if (subs === null) {
+      return;
+    }
+    const result: SubscriptionOpResult = isRaw
+      ? await subs.addSubscriptionFromText(urlOrRaw, name)
+      : await subs.addSubscriptionFromUrl(urlOrRaw, name);
+    if (!result.ok) {
+      this.toast('添加订阅失败：' + (result.error !== undefined ? result.error : '未知错误'));
+      return;
+    }
+    await subs.getActiveData();
+    this.refreshProxyData();
+    await this.restartIfRunning();
+    this.refreshProxyData();
+    this.toast('订阅已添加');
+    this.publish();
+  }
+
+  async refreshSubscription(id: string): Promise<void> {
+    const subs: Subscriptions | null = this.subs;
+    if (subs === null) {
+      return;
+    }
+    const result: SubscriptionOpResult = await subs.refreshSubscription(id);
+    this.refreshProxyData();
+    if (id === subs.getActiveId()) {
+      await this.restartIfRunning();
+      this.refreshProxyData();
+    }
+    this.toast(result.ok ? '订阅已更新' : '订阅更新失败：'
+      + (result.error !== undefined ? result.error : '未知错误'));
+    this.publish();
+  }
+
+  async refreshActiveSubscription(): Promise<void> {
+    const subs: Subscriptions | null = this.subs;
+    if (subs === null) {
+      return;
+    }
+    const active: SubscriptionRecord | null = subs.getActive();
+    if (active !== null) {
+      await this.refreshSubscription(active.id);
+    }
+  }
+
+  async activateSubscription(id: string): Promise<void> {
+    const subs: Subscriptions | null = this.subs;
+    if (subs === null) {
+      return;
+    }
+    await subs.setActive(id);
+    await subs.getActiveData();
+    this.refreshProxyData();
+    await this.restartIfRunning();
+    this.refreshProxyData();
+    this.toast('已切换当前订阅');
+    this.publish();
+  }
+
+  async deleteSubscription(id: string): Promise<void> {
+    const subs: Subscriptions | null = this.subs;
+    if (subs === null) {
+      return;
+    }
+    await subs.remove(id);
+    this.refreshProxyData();
+    await this.restartIfRunning();
+    this.refreshProxyData();
+    this.toast('订阅已删除');
+    this.publish();
+  }
+
+  // --------------------------------------------------------------------------
+  // network automation
+  // --------------------------------------------------------------------------
+
+  async saveNetworkAutomation(uiState: UiNetworkAutomationState): Promise<void> {
+    const config: NetworkAutomationConfig = mapUiAutomationState(uiState);
+    await this.proxyManager.saveAutomationConfig(config);
+    this.automationConfig = config;
+    this.automationState =
+      mapAutomationConfig(config, this.proxyManager.getLastAutomationDecision());
+    this.publish();
+  }
+
+  private cloneAutomationState(state: UiNetworkAutomationState): UiNetworkAutomationState {
+    const rules: Array<UiWifiSsidRule> = [];
+    for (let i = 0; i < state.ssidRules.length; i++) {
+      const rule: UiWifiSsidRule = state.ssidRules[i];
+      const copy: UiWifiSsidRule = {
+        id: rule.id,
+        pattern: rule.pattern,
+        matchMode: rule.matchMode,
+        action: rule.action,
+        enabled: rule.enabled,
+        note: rule.note
+      };
+      rules.push(copy);
+    }
+    const copy: UiNetworkAutomationState = {
+      enabled: state.enabled,
+      respectManualOverrideUntilNetworkChanges: state.respectManualOverrideUntilNetworkChanges,
+      cellularAction: state.cellularAction,
+      defaultWifiAction: state.defaultWifiAction,
+      ethernetAction: state.ethernetAction,
+      offlineAction: state.offlineAction,
+      ssidRules: rules,
+      lastDecisionText: state.lastDecisionText
+    };
+    return copy;
+  }
+
+  async setAutomationEnabled(enabled: boolean): Promise<void> {
+    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationState);
+    next.enabled = enabled;
+    await this.saveNetworkAutomation(next);
+  }
+
+  async setManualOverride(enabled: boolean): Promise<void> {
+    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationState);
+    next.respectManualOverrideUntilNetworkChanges = enabled;
+    await this.saveNetworkAutomation(next);
+  }
+
+  private parseUiAction(raw: string): UiNetworkAutoAction {
+    if (raw === 'disable_proxy') {
+      return 'disable_proxy';
+    }
+    if (raw === 'enable_standard') {
+      return 'enable_standard';
+    }
+    if (raw === 'enable_chained') {
+      return 'enable_chained';
+    }
+    return 'keep';
+  }
+
+  async setAutomationBaseAction(transport: string, action: string): Promise<void> {
+    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationState);
+    const parsed: UiNetworkAutoAction = this.parseUiAction(action);
+    if (transport === 'cellular') {
+      next.cellularAction = parsed;
+    } else if (transport === 'wifi') {
+      next.defaultWifiAction = parsed;
+    } else if (transport === 'ethernet') {
+      next.ethernetAction = parsed;
+    } else if (transport === 'offline') {
+      next.offlineAction = parsed;
+    }
+    await this.saveNetworkAutomation(next);
+  }
+
+  async upsertSsidRule(rule: UiWifiSsidRule): Promise<void> {
+    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationState);
+    let replaced: boolean = false;
+    for (let i = 0; i < next.ssidRules.length; i++) {
+      if (next.ssidRules[i].id === rule.id) {
+        next.ssidRules[i] = rule;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) {
+      next.ssidRules.push(rule);
+    }
+    await this.saveNetworkAutomation(next);
+  }
+
+  async toggleSsidRule(ruleId: string, enabled: boolean): Promise<void> {
+    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationState);
+    for (let i = 0; i < next.ssidRules.length; i++) {
+      if (next.ssidRules[i].id === ruleId) {
+        next.ssidRules[i].enabled = enabled;
+        break;
+      }
+    }
+    await this.saveNetworkAutomation(next);
+  }
+
+  async deleteSsidRule(ruleId: string): Promise<void> {
+    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationState);
+    const kept: Array<UiWifiSsidRule> = [];
+    for (let i = 0; i < next.ssidRules.length; i++) {
+      if (next.ssidRules[i].id !== ruleId) {
+        kept.push(next.ssidRules[i]);
+      }
+    }
+    next.ssidRules = kept;
+    await this.saveNetworkAutomation(next);
+  }
+
+  async runAutomationNow(): Promise<void> {
+    const decision = await this.proxyManager.applyAutomationNow();
+    this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
+    this.automationState =
+      mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
+    this.refreshProxyData();
+    this.toast(formatDecisionText(decision));
+    this.publish();
+  }
+
+  // --------------------------------------------------------------------------
+  // chained proxy
+  // --------------------------------------------------------------------------
+
+  private cloneChainConfig(config: ChainAdvancedConfig): ChainAdvancedConfig {
+    const landing: LandingExitConfig = {
+      enabled: config.landing.enabled,
+      name: config.landing.name,
+      protocol: config.landing.protocol,
+      server: config.landing.server,
+      port: config.landing.port,
+      username: config.landing.username,
+      passwordEncrypted: config.landing.passwordEncrypted,
+      uuidOrSecretEncrypted: config.landing.uuidOrSecretEncrypted,
+      sni: config.landing.sni,
+      skipCertVerify: config.landing.skipCertVerify
+    };
+    const copy: ChainAdvancedConfig = {
+      enabled: config.enabled,
+      transitMode: config.transitMode,
+      pinnedTransitNode: config.pinnedTransitNode,
+      landing: landing,
+      probeTransitSeparately: config.probeTransitSeparately,
+      consecutiveFailThreshold: config.consecutiveFailThreshold,
+      switchCooldownSeconds: config.switchCooldownSeconds,
+      fallbackPoolSize: config.fallbackPoolSize,
+      maxSlotsPerSharedHost: config.maxSlotsPerSharedHost,
+      strictProtocolGate: config.strictProtocolGate,
+      rejectOverseasQuic: config.rejectOverseasQuic,
+      bypassAirportDomains: config.bypassAirportDomains
+    };
+    return copy;
+  }
+
+  /** Draft-only update (Save persists); keeps the UI editor responsive. */
+  updateChainConfigDraft(config: ChainAdvancedConfig): void {
+    this.chainConfig = this.cloneChainConfig(config);
+    this.publish();
+  }
+
+  updateFilterConfigDraft(config: NodeFilterConfig): void {
+    this.filterConfig = config;
+    this.publish();
+  }
+
+  async setChainEnabled(enabled: boolean): Promise<void> {
+    const next: ChainAdvancedConfig = this.cloneChainConfig(this.chainConfig);
+    next.enabled = enabled;
+    await this.saveChainConfig(next, '');
+  }
+
+  /**
+   * Persist the chain config. A non-empty plaintext secret (or a draft field
+   * that is not yet a HUKS envelope) is encrypted via the vault first; cipher
+   * payloads are never logged. Applies the mode switch and restarts if running.
+   */
+  async saveChainConfig(config: ChainAdvancedConfig, newPlainSecret: string): Promise<void> {
+    const settings: ProxySettingsStore | null = this.settings;
+    if (settings === null) {
+      return;
+    }
+    this.chainSaving = true;
+    this.chainError = '';
+    this.publish();
+    try {
+      const next: ChainAdvancedConfig = this.cloneChainConfig(config);
+      let plain: string = newPlainSecret;
+      if (plain.length === 0) {
+        plain = next.landing.protocol === LandingProtocol.VLESS
+          ? next.landing.uuidOrSecretEncrypted : next.landing.passwordEncrypted;
+      }
+      if (plain.startsWith(HUKS_PAYLOAD_PREFIX)) {
+        plain = '';
+      }
+      if (plain.length > 0) {
+        const cipher: string = await CoreServices.vault.encryptString(plain);
+        if (next.landing.protocol === LandingProtocol.VLESS) {
+          next.landing.uuidOrSecretEncrypted = cipher;
+          // The draft may have mirrored plaintext into the unused field.
+          next.landing.passwordEncrypted = '';
+        } else {
+          next.landing.passwordEncrypted = cipher;
+          next.landing.uuidOrSecretEncrypted = '';
+        }
+      }
+      await settings.saveChainAdvanced(next);
+      this.chainConfig = next;
+      const wasRunning: boolean = this.proxyManager.getSnapshot().state === ProxyRuntimeState.RUNNING;
+      const previousMode: ProxyMode = this.proxySnapshot.mode;
+      const nextMode: ProxyMode = next.enabled ? ProxyMode.CHAINED : ProxyMode.STANDARD;
+      await this.proxyManager.setMode(nextMode);
+      if (wasRunning && previousMode === nextMode) {
+        await this.proxyManager.restartIfRunning();
+      }
+      this.refreshProxyData();
+      this.toast('链式配置已保存');
+    } catch (err) {
+      this.chainError = '保存失败：' + this.errText(err);
+      this.toast(this.chainError);
+    } finally {
+      this.chainSaving = false;
+      this.publish();
+    }
+  }
+
+  async runHopAttributionProbe(): Promise<void> {
+    if (this.proxyManager.getSnapshot().state !== ProxyRuntimeState.RUNNING) {
+      this.toast('请先开启代理再诊断链路');
+      return;
+    }
+    const current: ProxySnapshot = this.proxySnapshot;
+    let chainName: string = current.attribution.activeChainName;
+    let frontName: string = current.attribution.activeFrontName;
+    if (chainName.length === 0) {
+      chainName = current.activeNode;
+    }
+    if (frontName.length === 0) {
+      frontName = this.chainConfig.pinnedTransitNode.length > 0
+        ? this.chainConfig.pinnedTransitNode : chainName;
+    }
+    const result: HopAttributionResult = await attributeChainHealth(chainName, frontName,
+      (name: string): Promise<number> => this.proxyManager.pingNode(name));
+    const next: ProxySnapshot = copyProxySnapshot(this.proxySnapshot);
+    next.attribution = result;
+    this.proxySnapshot = next;
+    this.publish();
+  }
+
+  // --------------------------------------------------------------------------
+  // smart screening
+  // --------------------------------------------------------------------------
+
+  async startSmartScreening(): Promise<void> {
+    if (this.screeningActive) {
+      return;
+    }
+    this.screeningActive = true;
+    this.hasPendingScreeningResult = false;
+    this.screeningReport = null;
+    this.purityEntries = [];
+    const starting: ScreeningProgress = {
+      phase: ScreeningPhase.SCREEN,
+      completed: 0,
+      total: 0,
+      qualifiedCount: 0,
+      message: '准备筛查…'
+    };
+    this.screeningProgress = starting;
+    this.filterError = '';
+    this.publish();
+    const token: CancellationToken = new CancellationToken();
+    this.screeningToken = token;
+    const pipeline: ScreeningPipeline = new ScreeningPipeline(
+      this.filterConfig,
+      (name: string, url: string, timeoutMs: number): Promise<number> =>
+        this.proxyManager.probeDelay(name, url, timeoutMs),
+      token,
+      undefined,
+      undefined,
+      (progress: ScreeningProgress): void => {
+        this.screeningProgress = progress;
+        this.publish();
+      },
+      SCREENING_SLOTS,
+      DEFAULT_CONCURRENCY);
+    const previous: Array<ProxyNode> = [];
+    try {
+      const report: ScreeningReport =
+        await pipeline.run(this.proxyManager.getLoadedNodes().slice(), previous);
+      if (report.cancelled) {
+        this.screeningProgress = buildIdleScreeningProgress();
+      } else {
+        this.screeningReport = report;
+        this.hasPendingScreeningResult = report.evaluated.length > 0;
+        const entries: Array<NodePurityEntry> = [];
+        for (let i = 0; i < report.evaluated.length; i++) {
+          const entry: NodePurityEntry = {
+            nodeName: report.evaluated[i].node.name,
+            compositeScore: report.evaluated[i].compositeScore
+          };
+          entries.push(entry);
+        }
+        this.purityEntries = entries;
+        const done: ScreeningProgress = {
+          phase: ScreeningPhase.EVALUATED,
+          completed: report.evaluated.length,
+          total: report.evaluated.length,
+          qualifiedCount: report.evaluated.length,
+          message: report.preservedPrevious ? '无合格节点，保留既有名单' : '筛查完成'
+        };
+        this.screeningProgress = done;
+      }
+    } catch (err) {
+      this.filterError = '筛查失败：' + this.errText(err);
+    } finally {
+      this.screeningActive = false;
+      this.screeningToken = null;
+      this.publish();
+    }
+  }
+
+  cancelSmartScreening(): void {
+    const token: CancellationToken | null = this.screeningToken;
+    if (token !== null) {
+      token.cancel();
+      const progress: ScreeningProgress = {
+        phase: ScreeningPhase.IDLE,
+        completed: 0,
+        total: 0,
+        qualifiedCount: 0,
+        message: '正在取消…'
+      };
+      this.screeningProgress = progress;
+      this.publish();
+    }
+  }
+
+  async applyScreeningResult(): Promise<void> {
+    const report: ScreeningReport | null = this.screeningReport;
+    if (report === null || report.evaluated.length === 0) {
+      this.toast('暂无可应用的筛查结果');
+      return;
+    }
+    const topNode: string = report.evaluated[0].node.name;
+    await this.proxyManager.selectNode(this.proxySnapshot.activeGroup, topNode);
+    this.hasPendingScreeningResult = false;
+    this.screeningReport = null;
+    this.refreshProxyData();
+    this.toast('已应用筛查结果：' + topNode);
+    this.publish();
+  }
+
+  async saveFilterConfig(config: NodeFilterConfig): Promise<void> {
+    this.filterSaving = true;
+    this.filterError = '';
+    this.publish();
+    try {
+      await CoreServices.prefs.putString(FILTER_CONFIG_JSON, JSON.stringify(config));
+      this.filterConfig = config;
+      this.toast('筛选配置已保存');
+    } catch (err) {
+      this.filterError = '保存失败：' + this.errText(err);
+      this.toast(this.filterError);
+    } finally {
+      this.filterSaving = false;
+      this.publish();
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // web host integration
+  // --------------------------------------------------------------------------
+
+  attachController(controller: webview.WebviewController): void {
+    this.controller = controller;
+    // Each remount creates a new controller: detach the previous download
+    // delegate so a stale session can never intercept the new one.
+    const previous: WebDownloadCoordinator | null = this.downloadCoordinator;
+    if (previous !== null) {
+      previous.detach();
+      this.downloadCoordinator = null;
+    }
+    if (this.context !== null) {
+      const coordinator: WebDownloadCoordinator =
+        createWebDownloadCoordinator(controller, this.context);
+      coordinator.attachToController();
+      this.downloadCoordinator = coordinator;
+      this.subscribeDownloadEvents();
+    }
+    if (this.pendingUrl.length > 0) {
+      const url: string = this.pendingUrl;
+      this.pendingUrl = '';
+      this.loadUrl(url);
+    }
+  }
+
+  noteWebLoadState(state: WebLoadState): void {
+    this.currentUrl = state.currentUrl;
+  }
+
+  handlePermissionRequest(event: OnPermissionRequestEvent): void {
+    const context: common.UIAbilityContext | null = this.context;
+    const uiContext: UIContext | null = this.uiContext;
+    if (context === null || uiContext === null) {
+      try {
+        event.request.deny();
+      } catch (err) {
+        // Denying an already-dead request is harmless.
+      }
+      return;
+    }
+    this.permissionCoordinator.handlePermissionRequest(event, context, uiContext)
+      .catch((err: Error): void => {
+        CoreServices.logger.error(TAG, 'permission request failed: ' + err.message);
+      });
+  }
+
+  loadUrl(url: string): void {
+    if (url.length === 0) {
+      return;
+    }
+    const controller: webview.WebviewController | null = this.controller;
+    if (controller === null) {
+      // Deep link / context-menu navigation before attach: replay on attach.
+      this.pendingUrl = url;
+      return;
+    }
+    try {
+      const headers: Array<Header> = [
+        { headerKey: 'Accept-Language', headerValue: this.activeProfile.fingerprint.acceptLanguage }
+      ];
+      controller.loadUrl(url, headers);
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'loadUrl failed: ' + this.errText(err));
+    }
+  }
+
+  private runJs(script: string): Promise<string> {
+    const controller: webview.WebviewController | null = this.controller;
+    if (controller === null) {
+      return Promise.resolve('');
+    }
+    return new Promise<string>((resolve: (value: string) => void): void => {
+      try {
+        controller.runJavaScript(script, (err: BusinessError, result: string): void => {
+          if (err) {
+            resolve('');
+          } else {
+            resolve(result);
+          }
+        });
+      } catch (err) {
+        resolve('');
+      }
+    });
+  }
+
+  private subscribeDownloadEvents(): void {
+    if (this.downloadEventsBound) {
+      return;
+    }
+    this.downloadEventsBound = true;
+    const progressListener: Callback<emitter.GenericEventData<number>> =
+      (eventData: emitter.GenericEventData<number>): void => {
+        const raw: number | undefined = eventData.data;
+        if (raw === undefined) {
+          return;
+        }
+        const value: number = raw;
+        if (value < 0 || value > 100) {
+          return;
+        }
+        const next: DownloadTaskUiState = copyDownloadState(this.downloadState);
+        next.percent = value;
+        this.downloadState = next;
+        this.publish();
+      };
+    emitter.on<number>(DOWNLOAD_PROGRESS_EVENT, progressListener);
+    const stateListener: Callback<emitter.GenericEventData<number>> =
+      (eventData: emitter.GenericEventData<number>): void => {
+        const raw: number | undefined = eventData.data;
+        if (raw === undefined) {
+          return;
+        }
+        const value: number = raw;
+        const next: DownloadTaskUiState = copyDownloadState(this.downloadState);
+        if (value === DOWNLOAD_STATE_DOWNLOADING) {
+          next.visible = true;
+          next.isDownloading = true;
+          next.completed = false;
+          next.errorText = '';
+          this.downloadCompleted = false;
+        } else if (value === DOWNLOAD_STATE_SUCCESS) {
+          next.visible = true;
+          next.isDownloading = false;
+          next.completed = true;
+          next.percent = 100;
+          this.downloadCompleted = true;
+        } else if (value === DOWNLOAD_STATE_FAILED) {
+          next.visible = true;
+          next.isDownloading = false;
+          next.completed = false;
+          next.errorText = '下载失败，请重试';
+          this.downloadCompleted = false;
+        } else {
+          next.visible = false;
+          next.isDownloading = false;
+          next.completed = false;
+          next.errorText = '';
+          this.downloadCompleted = false;
+        }
+        this.downloadState = next;
+        this.publish();
+      };
+    emitter.on<number>(DOWNLOAD_STATE_EVENT, stateListener);
+  }
+
+  /** Dialog 保存 tap: true while the coordinator still owns the transfer. */
+  confirmDownloadDialog(): boolean {
+    const coordinator: WebDownloadCoordinator | null = this.downloadCoordinator;
+    return coordinator !== null && coordinator.hasActiveDownload();
+  }
+
+  /** Dialog close: save the finished file or cancel the in-flight transfer. */
+  async resolveDownloadDialog(): Promise<void> {
+    const coordinator: WebDownloadCoordinator | null = this.downloadCoordinator;
+    const context: common.UIAbilityContext | null = this.context;
+    if (coordinator !== null) {
+      if (this.downloadCompleted && context !== null) {
+        await coordinator.saveCompletedFile(context);
+      } else {
+        coordinator.cancelQuietly();
+      }
+    }
+    this.downloadCompleted = false;
+    this.downloadState = buildHiddenDownloadState();
+    this.publish();
+  }
+
+  async persistFabTopVp(topVp: number): Promise<void> {
+    this.fabTopVp = topVp;
+    try {
+      await CoreServices.prefs.putNumber(FAB_TOP_VP, topVp);
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'persistFabTopVp failed');
+    }
+    this.publish();
+  }
+
+  onPageShow(): void {
+    this.refreshProxyData();
+    this.publish();
+  }
+
+  onPageHide(): void {
+    // Network watcher stays alive so Wi-Fi automation keeps working while
+    // the page is backgrounded; nothing to tear down here.
+  }
+
+  // --------------------------------------------------------------------------
+  // snapshot / toast plumbing
+  // --------------------------------------------------------------------------
+
+  private buildSnapshot(): AppUiSnapshot {
+    const snap: AppUiSnapshot = {
+      initialized: this.initialized,
+      fabTopVp: this.fabTopVp,
+      webMountKey: this.webMountKey,
+      profiles: this.profiles,
+      activeProfile: this.activeProfile,
+      documentStartScripts: this.documentStartScripts,
+      auditState: this.auditState,
+      switchProgress: this.switchProgress,
+      proxySnapshot: this.proxySnapshot,
+      subscriptions: this.subscriptions,
+      activeSubName: this.activeSubName,
+      activeSubNodeCount: this.activeSubNodeCount,
+      nodes: this.nodes,
+      purityEntries: this.purityEntries,
+      batchTesting: this.batchTesting,
+      automationState: this.automationState,
+      networkEnv: this.networkEnv,
+      chainConfig: this.chainConfig,
+      filterConfig: this.filterConfig,
+      screeningProgress: this.screeningProgress,
+      screeningActive: this.screeningActive,
+      hasPendingScreeningResult: this.hasPendingScreeningResult,
+      chainSaving: this.chainSaving,
+      filterSaving: this.filterSaving,
+      chainError: this.chainError,
+      filterError: this.filterError,
+      downloadState: this.downloadState
+    };
+    return snap;
+  }
+
+  private publish(): void {
+    const snap: AppUiSnapshot = this.buildSnapshot();
+    this.snapshot = snap;
+    for (let i = 0; i < this.listeners.length; i++) {
+      try {
+        this.listeners[i](snap);
+      } catch (err) {
+        CoreServices.logger.error(TAG, 'snapshot listener exception: ' + this.errText(err));
+      }
+    }
+  }
+
+  private toast(message: string): void {
+    const uiContext: UIContext | null = this.uiContext;
+    if (uiContext === null) {
+      return;
+    }
+    try {
+      uiContext.getPromptAction().showToast({ message: message, duration: 2000 });
+    } catch (err) {
+      // Toasts are best-effort; never let them break a state transition.
+    }
+  }
+
+  private errText(err: Object | null | undefined): string {
+    return err instanceof Error ? err.message : JSON.stringify(err);
+  }
+}

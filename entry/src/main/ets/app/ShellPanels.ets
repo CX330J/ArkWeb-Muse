@@ -1,0 +1,595 @@
+/**
+ * ShellPanels.ets — thin host components that bind the Phase 2 tab views and
+ * modal sheets to AppCoordinator. Keeps pages/Index.ets under its 280-line
+ * budget while still wiring every callback explicitly.
+ */
+import { common } from '@kit.AbilityKit';
+import { webview } from '@kit.ArkWeb';
+import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
+import {
+  MobileUsFingerprint,
+  MuseAccountProfile
+} from '../contracts/ProfileContracts';
+import {
+  ChainAdvancedConfig,
+  NodeFilterConfig,
+  ProxyRuntimeState
+} from '../contracts/ProxyContracts';
+import { UiWifiSsidRule } from '../ui/proxy/ProxyUiModels';
+import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
+import { US_MOBILE_DEVICE_PRESETS } from '../fingerprint/UsPersonaPresets';
+import { AccountTabView } from '../ui/accounts/AccountTabView';
+import { FingerprintDetailSheet } from '../ui/accounts/FingerprintDetailSheet';
+import { AdvancedProxyTabView } from '../ui/advanced/AdvancedProxyTabView';
+import { ProxyTabView } from '../ui/proxy/ProxyTabView';
+import { SubscriptionSheet } from '../ui/proxy/SubscriptionSheet';
+import {
+  buildContextMenuActions,
+  classifyContextMenu,
+  ContextMenuActions,
+  ContextMenuKind,
+  WebContextMenuView
+} from '../web/WebContextMenu';
+import { WebOAuthSheet } from '../web/WebOAuthSheet';
+import { DownloadConfirmDialog } from '../web/WebDownloadService';
+import { handleShowFileSelector } from '../web/WebFileChooser';
+import { MuseWebHost } from '../web/MuseWebHost';
+import { MUSE_HOME_URL } from '../core/constants/AppConfig';
+import { AppCoordinator, AppUiSnapshot, buildDefaultAppUiSnapshot } from './AppCoordinator';
+
+/** Account tab host: profile list, isolation audit, switch progress. */
+@Component
+export struct AccountTabHost {
+  @Prop ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
+  @Prop isDark: boolean = false;
+  coordinator: AppCoordinator | null = null;
+  onEditFingerprint: (profileId: string) => void = (profileId: string): void => {
+  };
+  onOpenSelfTest: () => void = (): void => {
+  };
+  onCloseHub: () => void = (): void => {
+  };
+
+  build() {
+    AccountTabView({
+      profiles: this.ui.profiles,
+      activeProfileId: this.ui.activeProfile.id,
+      auditState: this.ui.auditState,
+      switchProgress: this.ui.switchProgress,
+      isDark: this.isDark,
+      onSwitchProfile: (profileId: string): void => {
+        this.coordinator?.switchProfile(profileId);
+      },
+      onCreateProfile: (): void => {
+        this.coordinator?.createProfile();
+      },
+      onOpenIncognito: (): void => {
+        this.onCloseHub();
+        this.coordinator?.openIncognitoSession();
+      },
+      onEditFingerprint: (profileId: string): void => {
+        this.onEditFingerprint(profileId);
+      },
+      onRenameProfile: (profileId: string, newName: string): void => {
+        this.coordinator?.renameProfile(profileId, newName);
+      },
+      onRegenerateFingerprint: (profileId: string): void => {
+        this.coordinator?.regenerateFingerprint(profileId);
+      },
+      onClearSession: (profileId: string): void => {
+        this.coordinator?.clearProfileSession(profileId);
+      },
+      onDeleteProfile: (profileId: string): void => {
+        this.coordinator?.deleteProfile(profileId);
+      },
+      onOpenSelfTest: (): void => {
+        this.onCloseHub();
+        this.onOpenSelfTest();
+      }
+    })
+  }
+}
+
+/** Proxy network tab host. */
+@Component
+export struct ProxyTabHost {
+  @Prop ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
+  @Prop isDark: boolean = false;
+  coordinator: AppCoordinator | null = null;
+  onManageSubscriptions: () => void = (): void => {
+  };
+
+  build() {
+    ProxyTabView({
+      snapshot: this.ui.proxySnapshot,
+      subscriptions: this.ui.subscriptions,
+      activeSubscriptionName: this.ui.activeSubName,
+      activeSubscriptionNodeCount: this.ui.activeSubNodeCount,
+      batchTesting: this.ui.batchTesting,
+      nodes: this.ui.nodes,
+      purityEntries: this.ui.purityEntries,
+      automationState: this.ui.automationState,
+      networkEnv: this.ui.networkEnv,
+      onToggleProxy: (): void => {
+        this.coordinator?.toggleProxy(
+          this.ui.proxySnapshot.state !== ProxyRuntimeState.RUNNING);
+      },
+      onSmartSelect: (): void => {
+        this.coordinator?.runSmartAutoSelect();
+      },
+      onBatchTest: (): void => {
+        this.coordinator?.batchPingVisibleNodes();
+      },
+      onRefreshSubscription: (): void => {
+        this.coordinator?.refreshActiveSubscription();
+      },
+      onSelectNode: (nodeName: string): void => {
+        this.coordinator?.selectNode(this.ui.proxySnapshot.activeGroup, nodeName);
+      },
+      onPingNode: (nodeName: string): void => {
+        this.coordinator?.pingSingleNode(nodeName);
+      },
+      onAutomationMasterToggle: (enabled: boolean): void => {
+        this.coordinator?.setAutomationEnabled(enabled);
+      },
+      onAutomationBaseChange: (transport: string, action: string): void => {
+        this.coordinator?.setAutomationBaseAction(transport, action);
+      },
+      onAutomationSaveRule: (rule: UiWifiSsidRule): void => {
+        this.coordinator?.upsertSsidRule(rule);
+      },
+      onAutomationDeleteRule: (ruleId: string): void => {
+        this.coordinator?.deleteSsidRule(ruleId);
+      },
+      onAutomationToggleRule: (ruleId: string, enabled: boolean): void => {
+        this.coordinator?.toggleSsidRule(ruleId, enabled);
+      },
+      onAutomationOverrideToggle: (enabled: boolean): void => {
+        this.coordinator?.setManualOverride(enabled);
+      },
+      onAutomationRunOnce: (): void => {
+        this.coordinator?.runAutomationNow();
+      },
+      onManageSubscriptions: (): void => {
+        this.onManageSubscriptions();
+      }
+    })
+  }
+}
+
+/** Advanced proxy tab host (chained proxy + smart screening). */
+@Component
+export struct AdvancedTabHost {
+  @Prop ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
+  @Prop isDark: boolean = false;
+  coordinator: AppCoordinator | null = null;
+
+  build() {
+    AdvancedProxyTabView({
+      chainEnabled: this.ui.chainConfig.enabled,
+      chainConfig: this.ui.chainConfig,
+      attribution: this.ui.proxySnapshot.attribution,
+      currentMode: this.ui.proxySnapshot.mode,
+      transitCandidates: this.ui.nodes,
+      filterConfig: this.ui.filterConfig,
+      screeningProgress: this.ui.screeningProgress,
+      screeningActive: this.ui.screeningActive,
+      hasPendingResult: this.ui.hasPendingScreeningResult,
+      chainSaving: this.ui.chainSaving,
+      filterSaving: this.ui.filterSaving,
+      chainError: this.ui.chainError,
+      filterError: this.ui.filterError,
+      onChainToggle: (enabled: boolean): void => {
+        this.coordinator?.setChainEnabled(enabled);
+      },
+      onRunAttributionProbe: (): void => {
+        this.coordinator?.runHopAttributionProbe();
+      },
+      onChainConfigChange: (config: ChainAdvancedConfig): void => {
+        this.coordinator?.updateChainConfigDraft(config);
+      },
+      onChainSave: (): void => {
+        this.coordinator?.saveChainConfig(this.ui.chainConfig, '');
+      },
+      onStartScreening: (): void => {
+        this.coordinator?.startSmartScreening();
+      },
+      onCancelScreening: (): void => {
+        this.coordinator?.cancelSmartScreening();
+      },
+      onApplyResult: (): void => {
+        this.coordinator?.applyScreeningResult();
+      },
+      onFilterConfigChange: (config: NodeFilterConfig): void => {
+        this.coordinator?.updateFilterConfigDraft(config);
+      },
+      onFilterSave: (): void => {
+        this.coordinator?.saveFilterConfig(this.ui.filterConfig);
+      }
+    })
+  }
+}
+
+/** Editable mobile-US fingerprint sheet host. */
+@Component
+export struct FingerprintSheetHost {
+  @Prop ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
+  @Prop profileId: string = '';
+  @Prop isDark: boolean = false;
+  coordinator: AppCoordinator | null = null;
+  onDone: () => void = (): void => {
+  };
+  onSelfTest: () => void = (): void => {
+  };
+
+  private resolvedProfile(): MuseAccountProfile {
+    for (let i = 0; i < this.ui.profiles.length; i++) {
+      if (this.ui.profiles[i].id === this.profileId) {
+        return this.ui.profiles[i];
+      }
+    }
+    return this.ui.activeProfile;
+  }
+
+  build() {
+    FingerprintDetailSheet({
+      profile: this.resolvedProfile(),
+      presets: US_MOBILE_DEVICE_PRESETS,
+      isDark: this.isDark,
+      onSave: (updated: MobileUsFingerprint): void => {
+        this.coordinator?.saveEditedFingerprint(this.profileId, updated);
+        this.onDone();
+      },
+      onRandomize: (): void => {
+        this.coordinator?.regenerateFingerprint(this.profileId);
+        this.onDone();
+      },
+      onOpenSelfTest: (): void => {
+        this.onDone();
+        this.onSelfTest();
+      },
+      onCancel: (): void => {
+        this.onDone();
+      }
+    })
+  }
+}
+
+/** Multi-subscription manager sheet host. */
+@Component
+export struct SubscriptionSheetHost {
+  @Prop ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
+  coordinator: AppCoordinator | null = null;
+  onClose: () => void = (): void => {
+  };
+
+  build() {
+    SubscriptionSheet({
+      subscriptions: this.ui.subscriptions,
+      activeSubscriptionId: this.ui.proxySnapshot.activeSubscriptionId,
+      onRefreshSubscription: (id: string): void => {
+        this.coordinator?.refreshSubscription(id);
+      },
+      onActivateSubscription: (id: string): void => {
+        this.coordinator?.activateSubscription(id);
+      },
+      onDeleteSubscription: (id: string): void => {
+        this.coordinator?.deleteSubscription(id);
+      },
+      onAddSubscription: (name: string, url: string, pastePayload: string): void => {
+        this.coordinator?.addSubscription(name, url.length > 0 ? url : pastePayload, url.length === 0);
+      },
+      onClose: (): void => {
+        this.onClose();
+      }
+    })
+  }
+}
+
+/** OAuth popup sheet host (inherits the active account's mobile-US identity). */
+@Component
+export struct OAuthSheetHost {
+  @Prop fingerprint: MobileUsFingerprint = buildDefaultAppUiSnapshot().activeProfile.fingerprint;
+  @Prop isIncognito: boolean = false;
+  @Prop isDark: boolean = false;
+  @Prop popupUrl: string = '';
+  popupController: webview.WebviewController = new webview.WebviewController();
+  onClose: () => void = (): void => {
+  };
+
+  build() {
+    WebOAuthSheet({
+      popupController: this.popupController,
+      popupUrl: this.popupUrl,
+      accountUserAgent: this.fingerprint.userAgent,
+      userAgentMetadata: buildArkWebUserAgentMetadata(this.fingerprint),
+      isIncognito: this.isIncognito,
+      isDark: this.isDark,
+      onRequestClose: (): void => {
+        this.onClose();
+      }
+    })
+  }
+}
+
+/** Long-press context menu host. */
+@Component
+export struct ContextMenuHost {
+  @Prop kind: ContextMenuKind = ContextMenuKind.NONE;
+  @Prop copyText: string = '';
+  @Prop navigateUrl: string = '';
+  @Prop saveImageUrl: string = '';
+  @Prop isDark: boolean = false;
+  menuResult: WebContextMenuResult | null = null;
+  hostContext: common.UIAbilityContext | null = null;
+  onNavigate: (url: string) => void = (url: string): void => {
+  };
+  onSaved: (ok: boolean) => void = (ok: boolean): void => {
+  };
+
+  build() {
+    WebContextMenuView({
+      kind: this.kind,
+      copyText: this.copyText,
+      navigateUrl: this.navigateUrl,
+      saveImageUrl: this.saveImageUrl,
+      isDark: this.isDark,
+      menuResult: this.menuResult,
+      hostContext: this.hostContext,
+      onNavigate: (url: string): void => {
+        this.onNavigate(url);
+      },
+      onSaved: (ok: boolean): void => {
+        this.onSaved(ok);
+      }
+    })
+  }
+}
+
+/** Popup visibility payload for bindPopup onStateChange. */
+interface PopupVisibilityEvent {
+  isVisible: boolean;
+}
+
+function emptyMenuActions(): ContextMenuActions {
+  const actions: ContextMenuActions = { copyText: '', navigateUrl: '', saveImageUrl: '' };
+  return actions;
+}
+
+/**
+ * Web host panel: owns the keyed MuseWebHost plus its per-session overlays
+ * (OAuth popup sheet, long-press context menu, download confirm dialog).
+ * The page only supplies the snapshot, nav ticks and a load-state callback.
+ */
+@Component
+export struct MuseWebHostPanel {
+  @Prop @Watch('onUiChanged') ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
+  @Prop isDark: boolean = false;
+  @Prop topInsetVp: number = 0;
+  @Prop bottomInsetVp: number = 0;
+  @Prop navCommandTick: number = 0;
+  @Prop pendingNavCommand: WebNavCommand = WebNavCommand.RELOAD;
+  @Prop @Watch('onCloseOverlayTick') closeOverlayTick: number = 0;
+  coordinator: AppCoordinator | null = null;
+  onLoadStateChange: (state: WebLoadState) => void = (state: WebLoadState): void => {
+  };
+  onOverlayChange: (open: boolean) => void = (open: boolean): void => {
+  };
+
+  @State private oauthVisible: boolean = false;
+  @State private oauthUrl: string = '';
+  @State private menuVisible: boolean = false;
+  @State private menuKind: ContextMenuKind = ContextMenuKind.NONE;
+  @State private menuActions: ContextMenuActions = emptyMenuActions();
+
+  private oauthController: webview.WebviewController = new webview.WebviewController();
+  private menuResult: WebContextMenuResult | null = null;
+  private downloadDialog: CustomDialogController | null = null;
+  private downloadDialogOpen: boolean = false;
+
+  private hostContext(): common.UIAbilityContext | null {
+    try {
+      const context = this.getUIContext().getHostContext();
+      return context === undefined ? null : context as common.UIAbilityContext;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  private onUiChanged(): void {
+    if (this.ui.downloadState.visible && !this.downloadDialogOpen) {
+      this.openDownloadDialog();
+    } else if (!this.ui.downloadState.visible && this.downloadDialogOpen) {
+      this.closeDownloadDialog();
+    }
+  }
+
+  private toast(message: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: message, duration: 2000 });
+    } catch (err) {
+      // Best-effort feedback only.
+    }
+  }
+
+  private handleFileSelector(event: OnShowFileSelectorEvent): boolean {
+    const context: common.UIAbilityContext | null = this.hostContext();
+    return context !== null && handleShowFileSelector(event, context);
+  }
+
+  private onCloseOverlayTick(): void {
+    if (this.oauthVisible) {
+      this.oauthVisible = false;
+    }
+    if (this.menuVisible) {
+      this.closeContextMenu();
+    }
+    this.onOverlayChange(false);
+  }
+
+  private handleWindowNew(targetUrl: string, isUserTrigger: boolean, handler: ControllerHandler): void {
+    const controller: webview.WebviewController = new webview.WebviewController();
+    handler.setWebController(controller);
+    this.oauthController = controller;
+    this.oauthUrl = targetUrl;
+    this.oauthVisible = true;
+    this.onOverlayChange(true);
+  }
+
+  private handleContextMenu(event: OnContextMenuShowEvent): boolean {
+    const kind: ContextMenuKind = classifyContextMenu(event.param);
+    if (kind === ContextMenuKind.NONE) {
+      return false;
+    }
+    this.menuKind = kind;
+    this.menuActions = buildContextMenuActions(event.param, kind);
+    this.menuResult = event.result;
+    this.menuVisible = true;
+    this.onOverlayChange(true);
+    return true;
+  }
+
+  private closeContextMenu(): void {
+    const result: WebContextMenuResult | null = this.menuResult;
+    this.menuResult = null;
+    this.menuVisible = false;
+    this.onOverlayChange(false);
+    if (result !== null) {
+      try {
+        result.closeContextMenu();
+      } catch (err) {
+        // Already closed by the web engine.
+      }
+    }
+  }
+
+  private openDownloadDialog(): void {
+    const controller: CustomDialogController = new CustomDialogController({
+      builder: DownloadConfirmDialog({
+        fileName: this.ui.downloadState.fileName,
+        onStartRequested: (): boolean => {
+          return this.coordinator !== null && this.coordinator.confirmDownloadDialog();
+        },
+        onCancelRequested: (): void => {
+          this.coordinator?.resolveDownloadDialog();
+          this.closeDownloadDialog();
+        }
+      }),
+      autoCancel: false,
+      customStyle: true
+    });
+    this.downloadDialog = controller;
+    this.downloadDialogOpen = true;
+    controller.open();
+  }
+
+  private closeDownloadDialog(): void {
+    this.downloadDialogOpen = false;
+    if (this.downloadDialog !== null) {
+      this.downloadDialog.close();
+    }
+  }
+
+  @Builder
+  private oauthSheetBuilder() {
+    OAuthSheetHost({
+      fingerprint: this.ui.activeProfile.fingerprint,
+      isIncognito: this.ui.activeProfile.isIncognito,
+      isDark: this.isDark,
+      popupUrl: this.oauthUrl,
+      popupController: this.oauthController,
+      onClose: (): void => {
+        this.oauthVisible = false;
+        this.onOverlayChange(false);
+      }
+    })
+  }
+
+  @Builder
+  private contextMenuBuilder() {
+    ContextMenuHost({
+      kind: this.menuKind,
+      copyText: this.menuActions.copyText,
+      navigateUrl: this.menuActions.navigateUrl,
+      saveImageUrl: this.menuActions.saveImageUrl,
+      isDark: this.isDark,
+      menuResult: this.menuResult,
+      hostContext: this.hostContext(),
+      onNavigate: (url: string): void => {
+        this.coordinator?.loadUrl(url);
+      },
+      onSaved: (ok: boolean): void => {
+        this.toast(ok ? '图片已保存到相册' : '图片保存失败');
+      }
+    })
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      ForEach([this.ui.webMountKey], (mountKey: string) => {
+        MuseWebHost({
+          profileId: this.ui.activeProfile.id,
+          isIncognito: this.ui.activeProfile.isIncognito,
+          fingerprint: this.ui.activeProfile.fingerprint,
+          initialUrl: this.ui.activeProfile.lastUrl.length > 0
+            ? this.ui.activeProfile.lastUrl : MUSE_HOME_URL,
+          documentStartScripts: this.ui.documentStartScripts,
+          topInsetVp: this.topInsetVp,
+          bottomInsetVp: this.bottomInsetVp,
+          navCommandTick: this.navCommandTick,
+          pendingNavCommand: this.pendingNavCommand,
+          onControllerReady: (controller: webview.WebviewController): void => {
+            this.coordinator?.attachController(controller);
+          },
+          onLoadStateChange: (state: WebLoadState): void => {
+            this.onLoadStateChange(state);
+            this.coordinator?.noteWebLoadState(state);
+          },
+          onShowFileSelectorCallback: (event: OnShowFileSelectorEvent): boolean =>
+            this.handleFileSelector(event),
+          onPermissionRequestCallback: (event: OnPermissionRequestEvent): void => {
+            this.coordinator?.handlePermissionRequest(event);
+          },
+          onWindowNewCallback: (targetUrl: string, isUserTrigger: boolean,
+            handler: ControllerHandler): void => this.handleWindowNew(targetUrl, isUserTrigger, handler),
+          onContextMenuShowCallback: (event: OnContextMenuShowEvent): boolean =>
+            this.handleContextMenu(event)
+        })
+      }, (mountKey: string) => mountKey)
+
+      Stack() {
+      }
+      .width(1)
+      .height(1)
+      .opacity(0)
+      .bindSheet($$this.oauthVisible, this.oauthSheetBuilder, {
+        height: SheetSize.LARGE,
+        dragBar: true,
+        onDisappear: (): void => {
+          this.oauthVisible = false;
+          this.onOverlayChange(false);
+        }
+      })
+
+      Stack() {
+      }
+      .width(1)
+      .height(1)
+      .opacity(0)
+      .bindPopup(this.menuVisible, {
+        builder: this.contextMenuBuilder,
+        placement: Placement.Bottom,
+        popupColor: Color.Transparent,
+        enableArrow: false,
+        onStateChange: (event: PopupVisibilityEvent): void => {
+          if (!event.isVisible) {
+            this.closeContextMenu();
+          }
+        }
+      })
+    }
+    .width('100%')
+    .height('100%')
+    .alignContent(Alignment.TopStart)
+  }
+}

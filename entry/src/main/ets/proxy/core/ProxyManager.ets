@@ -52,7 +52,12 @@ import {
   NetworkEnvironmentSnapshot
 } from '../../contracts/NetworkAutomationContracts';
 import { MihomoCore } from './MihomoCore';
-import { ProxyConstants as C } from './ProxyConstants';
+import {
+  DEFAULT_CONTROLLER_PORT,
+  DEFAULT_MIXED_PORT,
+  PRIMARY_PROBE_URL,
+  PROBE_TIMEOUT_MS
+} from './ProxyConstants';
 import {
   ProxySettingsStore,
   ProxySettingsSnapshot
@@ -417,9 +422,9 @@ export class ProxyManagerImpl implements IProxyManager {
       return -1;
     }
     const probeUrl: string = url !== undefined && url.length > 0
-      ? url : C.PRIMARY_PROBE_URL;
+      ? url : PRIMARY_PROBE_URL;
     const timeout: number = timeoutMs !== undefined && timeoutMs > 0
-      ? timeoutMs : C.PROBE_TIMEOUT_MS;
+      ? timeoutMs : PROBE_TIMEOUT_MS;
     const result: ControlResult = await this.control(
       '/proxies/' + encodeURIComponent(nodeName) +
       '/delay?timeout=' + timeout.toString() + '&url=' + encodeURIComponent(probeUrl),
@@ -480,6 +485,15 @@ export class ProxyManagerImpl implements IProxyManager {
       return this.subs.getLoadedGroups();
     }
     return [];
+  }
+
+  /**
+   * Subscription registry accessor (Phase 3 wiring): the shell shares the
+   * manager's single Subscriptions instance so add/refresh/activate calls and
+   * startCore() always see the same records and node cache.
+   */
+  getSubscriptions(): Subscriptions | null {
+    return this.subs;
   }
 
   // --------------------------------------------------------------------------
@@ -686,7 +700,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const request = http.createHttp();
     try {
       const port: number = this.snapshot.controllerPort > 0
-        ? this.snapshot.controllerPort : C.DEFAULT_CONTROLLER_PORT;
+        ? this.snapshot.controllerPort : DEFAULT_CONTROLLER_PORT;
       const response = await request.request(
         'http://127.0.0.1:' + port.toString() + path, {
         method: method,
@@ -833,8 +847,8 @@ export class ProxyManagerImpl implements IProxyManager {
       activeGroup: '',
       activeNode: '',
       activeDelayMs: 0,
-      mixedPort: C.DEFAULT_MIXED_PORT,
-      controllerPort: C.DEFAULT_CONTROLLER_PORT,
+      mixedPort: DEFAULT_MIXED_PORT,
+      controllerPort: DEFAULT_CONTROLLER_PORT,
       traffic: {
         uploadBytes: 0,
         downloadBytes: 0,

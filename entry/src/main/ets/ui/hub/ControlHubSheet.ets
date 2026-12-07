@@ -106,9 +106,9 @@ export struct ControlHubSheet {
   };
 
   // Tab body slots (zero coupling to worker-owned tab implementations).
-  @BuilderParam accountsTabBuilder: CustomBuilder = this.emptySlot;
-  @BuilderParam proxyTabBuilder: CustomBuilder = this.emptySlot;
-  @BuilderParam advancedTabBuilder: CustomBuilder = this.emptySlot;
+  @BuilderParam accountsTabBuilder: () => void = this.emptySlot;
+  @BuilderParam proxyTabBuilder: () => void = this.emptySlot;
+  @BuilderParam advancedTabBuilder: () => void = this.emptySlot;
 
   private palette(): Palette {
     return getPalette(this.isDark);
