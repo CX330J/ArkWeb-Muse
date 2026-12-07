@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no">
+  <meta name="color-scheme" content="light dark">
+  <title>Muse Web · 页面加载失败</title>
+  <style>
+    :root {
+      --muse-bg: #f5f6fa;
+      --muse-card: #ffffff;
+      --muse-text: #1c1e26;
+      --muse-text-dim: #6b7280;
+      --muse-accent: #4f6ef7;
+      --muse-accent-press: #3d55c8;
+      --muse-btn-ghost-bg: transparent;
+      --muse-btn-ghost-border: #d3d6e0;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --muse-bg: #121318;
+        --muse-card: #1d1f27;
+        --muse-text: #e8eaf2;
+        --muse-text-dim: #9aa0ae;
+        --muse-accent: #6d86ff;
+        --muse-accent-press: #5568d6;
+        --muse-btn-ghost-bg: transparent;
+        --muse-btn-ghost-border: #3a3d49;
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--muse-bg);
+      color: var(--muse-text);
+      font-family: -apple-system, "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+      -webkit-tap-highlight-color: transparent;
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      padding: max(24px, env(safe-area-inset-top)) 24px max(24px, env(safe-area-inset-bottom));
+      text-align: center;
+    }
+    .glyph {
+      width: 72px;
+      height: 72px;
+      border-radius: 20px;
+      background: var(--muse-card);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 34px;
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.08);
+      margin-bottom: 22px;
+      user-select: none;
+    }
+    .brand {
+      font-size: 21px;
+      font-weight: 700;
+      letter-spacing: 0.4px;
+      margin-bottom: 6px;
+    }
+    .brand span { color: var(--muse-accent); }
+    .title {
+      font-size: 17px;
+      font-weight: 600;
+      margin-bottom: 10px;
+    }
+    .desc {
+      font-size: 14px;
+      line-height: 1.7;
+      color: var(--muse-text-dim);
+      max-width: 320px;
+      margin-bottom: 30px;
+    }
+    .actions {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      width: 100%;
+      max-width: 300px;
+    }
+    button {
+      width: 100%;
+      height: 46px;
+      border-radius: 23px;
+      font-size: 15px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      transition: opacity 0.15s ease;
+      -webkit-appearance: none;
+      appearance: none;
+    }
+    button:active { opacity: 0.75; }
+    .btn-primary {
+      border: none;
+      background: var(--muse-accent);
+      color: #ffffff;
+    }
+    .btn-ghost {
+      background: var(--muse-btn-ghost-bg);
+      border: 1px solid var(--muse-btn-ghost-border);
+      color: var(--muse-text);
+    }
+    .hint {
+      margin-top: 26px;
+      font-size: 12px;
+      color: var(--muse-text-dim);
+      opacity: 0.7;
+    }
+  </style>
+</head>
+<body>
+  <div class="glyph" aria-hidden="true">&#127760;</div>
+  <div class="brand">Muse <span>Web</span></div>
+  <div class="title">页面加载失败或代理未就绪</div>
+  <div class="desc">
+    网络连接可能不可用，或当前代理链路尚未建立完成。<br>
+    请检查网络与代理状态后重试。
+  </div>
+  <div class="actions">
+    <button type="button" class="btn-primary" onclick="museReload()">重新加载</button>
+    <button type="button" class="btn-ghost" onclick="museBackOrHome()">返回 Muse 首页</button>
+  </div>
+  <div class="hint">Muse Web · 安全浏览</div>
+  <script>
+    function museReload() {
+      try {
+        // Prefer going back one entry: the error page replaced the failed
+        // main-frame URL inside the same history stack.
+        if (window.history && window.history.length > 1) {
+          window.history.back();
+          // If back() did not navigate away shortly after, retry in place.
+          window.setTimeout(function () {
+            window.location.reload();
+          }, 600);
+        } else {
+          window.location.reload();
+        }
+      } catch (e) {
+        window.location.reload();
+      }
+    }
+    function museBackOrHome() {
+      try {
+        window.location.href = 'https://muse.ai';
+      } catch (e) {
+        window.location.replace('https://muse.ai');
+      }
+    }
+  </script>
+</body>
+</html>

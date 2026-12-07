@@ -1,0 +1,217 @@
+/**
+ * WebHostLogic.test.ets — Hypium unit tests for the pure web-host logic:
+ * RenderRecoveryPolicy (crash cap, other cap, backoff ladder, pageEnd reset,
+ * invisible deferral) and WebSchemeRouter.evaluateUrlNavigation (Muse HTTPS
+ * allow, mailto/tel/sms dispatch, javascript: block).
+ */
+import { describe, it, expect } from '@ohos/hypium';
+import {
+  RenderRecoveryPolicy,
+  MAX_CRASH_RELOADS,
+  MAX_OTHER_RELOADS
+} from '../main/ets/web/WebLifecycle';
+import {
+  SchemeActionKind,
+  SchemeDecision,
+  DEFAULT_IN_APP_HOSTS,
+  evaluateUrlNavigation
+} from '../main/ets/web/WebSchemeRouter';
+
+export default function webHostLogicTest() {
+  describe('webHostLogic', () => {
+    describe('RenderRecoveryPolicy', () => {
+      it('crashCapIsFive', 0, () => {
+        expect(MAX_CRASH_RELOADS).assertEqual(5);
+      });
+
+      it('otherCapIsTen', 0, () => {
+        expect(MAX_OTHER_RELOADS).assertEqual(10);
+      });
+
+      it('crashBackoffLadder', 0, () => {
+        const policy: RenderRecoveryPolicy = new RenderRecoveryPolicy();
+        policy.onPageVisible(true);
+        const expected: Array<number> = [300, 600, 1200, 2400, 4000];
+        for (let i = 0; i < expected.length; i++) {
+          policy.onRenderExited('crash');
+          expect(policy.getBackoffDelayMs()).assertEqual(expected[i]);
+          // Visible → reload granted; consume it before the next exit.
+          expect(policy.shouldReloadNow2()).assertTrue();
+          expect(policy.consumeReload()).assertTrue();
+        }
+      });
+
+      it('crashCapExhaustedAfterFive', 0, () => {
+        const policy: RenderRecoveryPolicy = new RenderRecoveryPolicy();
+        policy.onPageVisible(true);
+        for (let i = 0; i < 5; i++) {
+          policy.onRenderExited('crash');
+          policy.consumeReload();
+        }
+        expect(policy.getCrashReloadCount()).assertEqual(5);
+        // 6th crash exceeds the cap of 5.
+        policy.onRenderExited('crash');
+        expect(policy.getCrashReloadCount()).assertEqual(6);
+        expect(policy.shouldReloadNow2()).assertFalse();
+        expect(policy.isRecoveryExhausted()).assertTrue();
+      });
+
+      it('otherCapExhaustedAfterTen', 0, () => {
+        const policy: RenderRecoveryPolicy = new RenderRecoveryPolicy();
+        policy.onPageVisible(true);
+        for (let i = 0; i < 10; i++) {
+          policy.onRenderExited('other');
+          policy.consumeReload();
+        }
+        expect(policy.getOtherReloadCount()).assertEqual(10);
+        policy.onRenderExited('oom');
+        expect(policy.getOtherReloadCount()).assertEqual(11);
+        expect(policy.shouldReloadNow2()).assertFalse();
+      });
+
+      it('resetOnSuccessfulPageEnd', 0, () => {
+        const policy: RenderRecoveryPolicy = new RenderRecoveryPolicy();
+        policy.onPageVisible(true);
+        policy.onRenderExited('crash');
+        policy.onRenderExited('crash');
+        policy.onRenderExited('other');
+        expect(policy.getCrashReloadCount()).assertEqual(2);
+        expect(policy.getOtherReloadCount()).assertEqual(1);
+        policy.onSuccessfulPageEnd();
+        expect(policy.getCrashReloadCount()).assertEqual(0);
+        expect(policy.getOtherReloadCount()).assertEqual(0);
+        expect(policy.isRecoveryExhausted()).assertFalse();
+        expect(policy.isReloadPending()).assertFalse();
+      });
+
+      it('invisibleDefersReload', 0, () => {
+        const policy: RenderRecoveryPolicy = new RenderRecoveryPolicy();
+        policy.onPageVisible(false);
+        policy.onRenderExited('crash');
+        expect(policy.getBackoffDelayMs()).assertEqual(300);
+        // Page invisible: reload is pending, not actionable.
+        expect(policy.isReloadPending()).assertTrue();
+        expect(policy.shouldReloadNow2()).assertFalse();
+        // Becoming visible releases the deferred reload.
+        policy.onPageVisible(true);
+        expect(policy.shouldReloadNow2()).assertTrue();
+        expect(policy.consumeReload()).assertTrue();
+      });
+
+      it('reasonFromEnumMapping', 0, () => {
+        // web.d.ts RenderExitReason: 0 ProcessAbnormalTermination,
+        // 1 ProcessWasKilled, 2 ProcessCrashed, 3 ProcessOom,
+        // 4 ProcessExitUnknown.
+        expect(RenderRecoveryPolicy.reasonFromEnum(0)).assertEqual('crash');
+        expect(RenderRecoveryPolicy.reasonFromEnum(1)).assertEqual('killed');
+        expect(RenderRecoveryPolicy.reasonFromEnum(2)).assertEqual('crash');
+        expect(RenderRecoveryPolicy.reasonFromEnum(3)).assertEqual('oom');
+        expect(RenderRecoveryPolicy.reasonFromEnum(4)).assertEqual('other');
+      });
+    });
+
+    describe('evaluateUrlNavigation', () => {
+      it('httpsMuseAllowedInWeb', 0, () => {
+        const decision: SchemeDecision =
+          evaluateUrlNavigation('https://muse.ai/chat', DEFAULT_IN_APP_HOSTS);
+        expect(decision.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+        expect(decision.reason).assertEqual('in-app-host');
+      });
+
+      it('httpsSubdomainMuseAllowedInWeb', 0, () => {
+        const decision: SchemeDecision =
+          evaluateUrlNavigation('https://app.muse.ai/home', DEFAULT_IN_APP_HOSTS);
+        expect(decision.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+      });
+
+      it('httpsExternalHostDispatched', 0, () => {
+        const decision: SchemeDecision =
+          evaluateUrlNavigation('https://example.com/page', DEFAULT_IN_APP_HOSTS);
+        expect(decision.action).assertEqual(SchemeActionKind.OPEN_EXTERNAL_WANT);
+        expect(decision.reason).assertEqual('external-host');
+      });
+
+      it('mailtoDispatched', 0, () => {
+        const decision: SchemeDecision =
+          evaluateUrlNavigation('mailto:support@muse.ai?subject=hi', DEFAULT_IN_APP_HOSTS);
+        expect(decision.action).assertEqual(SchemeActionKind.OPEN_EXTERNAL_WANT);
+        expect(decision.target).assertEqual('support@muse.ai');
+        expect(decision.reason).assertEqual('mailto-dispatch');
+      });
+
+      it('telGoesToDialer', 0, () => {
+        const decision: SchemeDecision =
+          evaluateUrlNavigation('tel:+12125550123', DEFAULT_IN_APP_HOSTS);
+        expect(decision.action).assertEqual(SchemeActionKind.DIAL_PHONE);
+        expect(decision.target).assertEqual('+12125550123');
+      });
+
+      it('smsDispatched', 0, () => {
+        const decision: SchemeDecision =
+          evaluateUrlNavigation('sms:+12125550123?body=hello', DEFAULT_IN_APP_HOSTS);
+        expect(decision.action).assertEqual(SchemeActionKind.OPEN_EXTERNAL_WANT);
+        expect(decision.target).assertEqual('+12125550123');
+        expect(decision.reason).assertEqual('sms-messaging');
+      });
+
+      it('javascriptBlocked', 0, () => {
+        const decision: SchemeDecision =
+          evaluateUrlNavigation('javascript:alert(1)', DEFAULT_IN_APP_HOSTS);
+        expect(decision.action).assertEqual(SchemeActionKind.BLOCK_UNSAFE);
+        expect(decision.reason).assertEqual('scheme-blocked');
+      });
+
+      it('vbscriptBlocked', 0, () => {
+        const decision: SchemeDecision =
+          evaluateUrlNavigation('vbscript:msgbox(1)', DEFAULT_IN_APP_HOSTS);
+        expect(decision.action).assertEqual(SchemeActionKind.BLOCK_UNSAFE);
+      });
+
+      it('aboutBlankAndDataAllowedInWeb', 0, () => {
+        const about: SchemeDecision =
+          evaluateUrlNavigation('about:blank', DEFAULT_IN_APP_HOSTS);
+        expect(about.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+        const data: SchemeDecision =
+          evaluateUrlNavigation('data:text/html,hello', DEFAULT_IN_APP_HOSTS);
+        expect(data.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+      });
+
+      it('blobAndResourceAllowedInWeb', 0, () => {
+        const blob: SchemeDecision =
+          evaluateUrlNavigation('blob:https://muse.ai/1234-5678', DEFAULT_IN_APP_HOSTS);
+        expect(blob.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+        const resource: SchemeDecision =
+          evaluateUrlNavigation('resource://rawfile/web_error.html', DEFAULT_IN_APP_HOSTS);
+        expect(resource.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+      });
+
+      it('defaultHostsUsedWhenListEmpty', 0, () => {
+        const decision: SchemeDecision =
+          evaluateUrlNavigation('https://auth.muse.ai/login', []);
+        expect(decision.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+      });
+
+      it('customHostListRespected', 0, () => {
+        const hosts: Array<string> = ['internal.example.org'];
+        const inside: SchemeDecision =
+          evaluateUrlNavigation('https://app.internal.example.org/x', hosts);
+        expect(inside.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+        const outside: SchemeDecision =
+          evaluateUrlNavigation('https://muse.ai', hosts);
+        expect(outside.action).assertEqual(SchemeActionKind.OPEN_EXTERNAL_WANT);
+      });
+
+      it('schemeCaseInsensitive', 0, () => {
+        const decision: SchemeDecision =
+          evaluateUrlNavigation('JAVASCRIPT:alert(1)', DEFAULT_IN_APP_HOSTS);
+        expect(decision.action).assertEqual(SchemeActionKind.BLOCK_UNSAFE);
+      });
+
+      it('inAppHostKeepsWwwSubdomain', 0, () => {
+        const decision: SchemeDecision =
+          evaluateUrlNavigation('https://WWW.MUSE.AI/Chat', DEFAULT_IN_APP_HOSTS);
+        expect(decision.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+      });
+    });
+  });
+}
