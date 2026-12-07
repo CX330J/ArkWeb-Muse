@@ -836,6 +836,9 @@ export struct MuseWebHostPanel {
             handler: ControllerHandler): void => this.handleWindowNew(targetUrl, isUserTrigger, handler),
           onContextMenuShowCallback: (event: OnContextMenuShowEvent): boolean =>
             this.handleContextMenu(event),
+          onTitleChange: (title: string): void => {
+            this.coordinator?.handleTitleChange(title);
+          },
           onWebNotificationCallback: (title: string, body: string, tag: string): void => {
             this.coordinator?.handleWebNotification(title, body, tag);
           }
@@ -847,9 +850,10 @@ export struct MuseWebHostPanel {
       .width(1)
       .height(1)
       .opacity(0)
-      .bindSheet($$this.oauthVisible, (): void => {
-        this.oauthSheetBuilder();
-      }, {
+      // CRITICAL: pass the @Builder reference itself (not an arrow wrapper).
+      // A plain closure loses the builder's binding and the sheet never
+      // renders, which made in-app browser links from the 动态 feed dead.
+      .bindSheet($$this.oauthVisible, this.oauthSheetBuilder, {
         height: SheetSize.LARGE,
         showClose: false,
         dragBar: true,

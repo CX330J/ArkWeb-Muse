@@ -18,6 +18,14 @@ import { emitter } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import { CoreServices } from '../core/CoreServices';
 import { AppNotificationService } from '../core/notifications/AppNotificationService';
+import {
+  APP_FOREGROUND_KEY,
+  NotificationPayload,
+  NotificationRoute,
+  NotificationThrottle,
+  parseBridgePayload,
+  parseNotificationRoute
+} from '../core/notifications/NotificationModels';
 import { BackgroundKeeper } from '../proxy/core/BackgroundKeeper';
 import { FAB_TOP_VP, FILTER_CONFIG_JSON } from '../core/constants/StorageKeys';
 import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../core/constants/AppConfig';
@@ -451,8 +459,16 @@ export class AppCoordinator {
   private switching: boolean = false;
   private currentUrl: string = '';
   private pendingUrl: string = '';
+  /** Route URL waiting for the post-switch web-host remount. */
+  private pendingRouteUrl: string = '';
   private downloadEventsBound: boolean = false;
   private downloadCompleted: boolean = false;
+
+  private readonly notificationThrottle: NotificationThrottle = new NotificationThrottle();
+  /** True once notifications are confirmed enabled (stops re-checking). */
+  private permissionConfirmed: boolean = false;
+  private titleBaseline: string = '';
+  private titleBaselineAt: number = 0;
 
   private fabTopVp: number = 150;
   private webMountKey: string = 'boot_' + Date.now().toString();
@@ -522,10 +538,9 @@ export class AppCoordinator {
     this.initStarted = true;
     this.context = context;
     this.uiContext = uiContext;
-    // Ask for notification permission once, in the background — never block
-    // or fail app initialization because the user dismissed the dialog.
-    this.notificationService.ensurePermission(context).catch((): void => {
-    });
+    // Notification permission is requested from Index.onPageShow() through
+    // ensureNotificationPermissionOnFirstShow(), i.e. only after the UI is
+    // loaded (requestEnableNotification fails before loadContent).
     try {
       await CoreServices.init(context);
       const logger: ILogger = CoreServices.logger;
@@ -618,13 +633,18 @@ export class AppCoordinator {
 
   private refreshProxyData(): void {
     this.proxySnapshot = this.withActiveSubscription(this.proxyManager.getSnapshot());
-    this.nodes = this.proxyManager.getLoadedNodes().slice();
+    const loadedNodes: Array<ProxyNode> = this.proxyManager.getLoadedNodes();
+    this.nodes = loadedNodes.slice();
     const subs: Subscriptions | null = this.subs;
     if (subs !== null) {
       this.subscriptions = subs.list().slice();
       const active: SubscriptionRecord | null = subs.getActive();
       this.activeSubName = active !== null ? active.name : '';
-      this.activeSubNodeCount = active !== null ? active.nodeCount : 0;
+      // The pool can aggregate nodes from several subscriptions (chained
+      // fallback pool), so prefer the real loaded node count when present.
+      this.activeSubNodeCount = loadedNodes.length > 0
+        ? loadedNodes.length
+        : (active !== null ? active.nodeCount : 0);
     }
   }
 
@@ -792,6 +812,11 @@ export class AppCoordinator {
       this.setSwitchProgress(SwitchProgressStage.REMOUNTING, '正在切换美区指纹并重载…', targetId);
       await repo.setActiveProfileId(targetId);
       this.refreshProfiles();
+      // New account: per-session throttles and the title baseline must not
+      // leak across profiles.
+      this.notificationThrottle.reset();
+      this.titleBaseline = '';
+      this.titleBaselineAt = 0;
       this.rebuildDocumentStartScripts();
       this.webMountKey = this.buildMountKey();
       this.setSwitchProgress(SwitchProgressStage.DONE, '账号切换完成', targetId);
@@ -1521,6 +1546,9 @@ export class AppCoordinator {
 
   attachController(controller: webview.WebviewController): void {
     this.controller = controller;
+    // New document: the title baseline restarts with the 1500 ms grace.
+    this.titleBaseline = '';
+    this.titleBaselineAt = Date.now();
     // Each remount creates a new controller: detach the previous download
     // delegate so a stale session can never intercept the new one.
     const previous: WebDownloadCoordinator | null = this.downloadCoordinator;
@@ -1535,6 +1563,15 @@ export class AppCoordinator {
       this.downloadCoordinator = coordinator;
       this.subscribeDownloadEvents();
     }
+    // A notification tapped while a profile switch was remounting wins over
+    // the generic pending navigation: it is the user's explicit intent.
+    if (this.pendingRouteUrl.length > 0) {
+      const routeUrl: string = this.pendingRouteUrl;
+      this.pendingRouteUrl = '';
+      this.pendingUrl = '';
+      this.loadUrl(routeUrl);
+      return;
+    }
     if (this.pendingUrl.length > 0) {
       const url: string = this.pendingUrl;
       this.pendingUrl = '';
@@ -1546,18 +1583,168 @@ export class AppCoordinator {
     this.currentUrl = state.currentUrl;
   }
 
+  // --------------------------------------------------------------------------
+  // notifications (Phase A)
+  // --------------------------------------------------------------------------
+
+  /**
+   * Deferred notification permission UX. Called from Index.onPageShow();
+   * the service persists that the user answered so we never nag, while a
+   * "UI not ready" failure stays retryable on the next foreground.
+   */
+  ensureNotificationPermissionOnFirstShow(): void {
+    if (this.permissionConfirmed) {
+      return;
+    }
+    const context: common.UIAbilityContext | null = this.context;
+    if (context === null) {
+      // init() has not captured the context yet — retry on the next show.
+      return;
+    }
+    // The service owns the "asked once" persistence: a denial is never
+    // re-prompted, while a transient "UI not ready" failure stays retryable
+    // on the next onPageShow().
+    this.notificationService.ensurePermissionOnce(context, CoreServices.prefs)
+      .then((enabled: boolean): void => {
+        if (enabled) {
+          this.permissionConfirmed = true;
+        }
+      })
+      .catch((): void => {
+      });
+  }
+
+  /** True only when the page is visible AND the ability is in foreground. */
+  private isAppForeground(): boolean {
+    if (!this.pageVisible) {
+      return false;
+    }
+    const stored: boolean | undefined = AppStorage.get<boolean>(APP_FOREGROUND_KEY);
+    // Before EntryAbility.onForeground publishes, trust page visibility.
+    return stored === undefined ? true : stored;
+  }
+
+  /**
+   * A foreground user already sees the live page, so same-account events are
+   * not worth a system notification. Events from another profile (stale page
+   * or push bridge) still notify.
+   */
+  private shouldSuppressWebNotification(payload: NotificationPayload): boolean {
+    if (!this.isAppForeground()) {
+      return false;
+    }
+    return payload.profileId.length === 0 || payload.profileId === this.activeProfile.id;
+  }
+
   /**
    * Web `window.Notification` → native HarmonyOS notification. The page
    * bridge (WEB_NOTIFICATION_BRIDGE_JS → museNotifyBridge → MuseWebHost)
-   * forwards title/body/tag here; tagged alerts update in place.
+   * forwards either a structured JSON payload (upgraded shim) or the legacy
+   * (title, body, tag) triple; both are normalized by parseBridgePayload.
    */
-  handleWebNotification(title: string, body: string, tag: string): void {
+  handleWebNotification(titleOrJson: string, body: string, tag: string): void {
     const context: common.UIAbilityContext | null = this.context;
     if (context === null) {
       return;
     }
-    this.notificationService.publishNotification(context, title, body, tag).catch((): void => {
+    const payload: NotificationPayload =
+      parseBridgePayload(titleOrJson, body, tag, this.activeProfile.id);
+    if (this.shouldSuppressWebNotification(payload)) {
+      return;
+    }
+    const now: number = Date.now();
+    if (!this.notificationThrottle.allow(tag, payload.sessionId, payload.eventId, now)) {
+      return;
+    }
+    this.notificationService.publishPayload(context, payload).catch((): void => {
     });
+  }
+
+  /**
+   * Native `onTitleReceive` fallback. Only unread-marker changes survive
+   * (badge appeared / count changed / cleared); plain page navigation and
+   * the first 1500 ms after load are ignored.
+   */
+  handleTitleChange(title: string): void {
+    const context: common.UIAbilityContext | null = this.context;
+    if (context === null) {
+      return;
+    }
+    const now: number = Date.now();
+    if (this.titleBaselineAt === 0) {
+      this.titleBaselineAt = now;
+      this.titleBaseline = title;
+      return;
+    }
+    const meaningful: boolean = this.notificationThrottle.isMeaningfulTitleChange(
+      this.titleBaseline, title, now - this.titleBaselineAt);
+    this.titleBaseline = title;
+    if (!meaningful || this.isAppForeground()) {
+      return;
+    }
+    const payload: NotificationPayload = {
+      eventId: 'title:' + this.activeProfile.id + ':' + title + ':'
+        + Math.floor(now / 60000).toString(),
+      source: 'title',
+      profileId: this.activeProfile.id,
+      sessionId: 'page-title',
+      messageId: '',
+      title: title,
+      body: '',
+      url: '',
+      kind: 'chat',
+      silent: false,
+      unreadCount: 0,
+      timestamp: now
+    };
+    if (!this.notificationThrottle.allow('page-title', 'title:' + this.activeProfile.id,
+      payload.eventId, now)) {
+      return;
+    }
+    this.notificationService.publishPayload(context, payload).catch((): void => {
+    });
+  }
+
+  /**
+   * Notification click-through: switch to the target profile (if needed),
+   * load the session URL once the remounted web host is ready, and clear the
+   * profile's notifications/badge.
+   */
+  async handleNotificationRoute(routeJson: string): Promise<void> {
+    if (!this.initialized) {
+      return;
+    }
+    const route: NotificationRoute | null = parseNotificationRoute(routeJson);
+    if (route === null) {
+      return;
+    }
+    const repo: ProfileRepository | null = this.repo;
+    let targetId: string = route.profileId;
+    if (targetId.length > 0 && (repo === null || repo.getProfileById(targetId) === null)) {
+      targetId = '';
+      this.toast('目标账号不存在，已回到当前账号');
+    }
+    if (targetId.length > 0 && targetId !== this.activeProfile.id) {
+      // The current controller belongs to the OLD profile and is about to be
+      // replaced by the remount; defer the URL until attachController().
+      this.pendingRouteUrl = route.url;
+      await this.switchProfile(targetId);
+      if (this.activeProfile.id !== targetId) {
+        // Switch failed (busy / deleted): never leave a stale route pending.
+        this.pendingRouteUrl = '';
+        if (route.url.length > 0) {
+          this.loadUrl(route.url);
+        }
+      }
+    } else if (route.url.length > 0) {
+      this.loadUrl(route.url);
+    }
+    const context: common.UIAbilityContext | null = this.context;
+    if (context !== null) {
+      this.notificationService.clearProfileNotifications(this.activeProfile.id)
+        .catch((): void => {
+        });
+    }
   }
 
   handlePermissionRequest(event: OnPermissionRequestEvent): void {
@@ -1672,9 +1859,45 @@ export class AppCoordinator {
           this.downloadCompleted = false;
         }
         this.downloadState = next;
+        this.syncDownloadKeeper(next.isDownloading);
         this.publish();
       };
     emitter.on<number>(DOWNLOAD_STATE_EVENT, stateListener);
+  }
+
+  /**
+   * A real file transfer is the only non-proxy reason to hold DATA_TRANSFER:
+   * acquire when it starts while backgrounded, release once it finishes.
+   */
+  private syncDownloadKeeper(downloading: boolean): void {
+    const context: common.UIAbilityContext | null = this.context;
+    if (context === null) {
+      return;
+    }
+    if (downloading) {
+      if (!this.pageVisible) {
+        BackgroundKeeper.acquire(context).catch((): void => {
+        });
+      }
+      return;
+    }
+    this.releaseKeeperIfIdle();
+  }
+
+  /** Release the keeper when neither the proxy nor a download needs it. */
+  private releaseKeeperIfIdle(): void {
+    const context: common.UIAbilityContext | null = this.context;
+    if (context === null) {
+      return;
+    }
+    if (this.proxySnapshot.state === ProxyRuntimeState.RUNNING) {
+      return;
+    }
+    if (this.downloadState.isDownloading) {
+      return;
+    }
+    BackgroundKeeper.release(context).catch((): void => {
+    });
   }
 
   /** Dialog 保存 tap: true while the coordinator still owns the transfer. */
@@ -1712,23 +1935,31 @@ export class AppCoordinator {
   onPageShow(): void {
     this.pageVisible = true;
     this.refreshProxyData();
-    // A keep-alive acquired in onPageHide() for background WebSocket traffic
-    // is no longer needed in the foreground unless the proxy is running.
-    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
-      this.syncBackgroundKeeper(ProxyRuntimeState.IDLE);
+    // A DATA_TRANSFER task acquired in onPageHide() is only still legitimate
+    // for a running proxy or an in-flight download.
+    this.releaseKeeperIfIdle();
+    // The user is looking at the app again: drop this profile's shade
+    // entries and reset the badge.
+    const context: common.UIAbilityContext | null = this.context;
+    if (context !== null) {
+      this.notificationService.clearProfileNotifications(this.activeProfile.id)
+        .catch((): void => {
+        });
     }
     this.publish();
   }
 
   onPageHide(): void {
     this.pageVisible = false;
-    // Network watcher stays alive so Wi-Fi automation keeps working while
-    // the page is backgrounded. Keep the process alive too: mihomo's local
-    // listener and ArkWeb's WebSocket/SSE streams must survive the switch
-    // away (Muse AI background generation & web notifications).
+    // DATA_TRANSFER is ONLY for real transfers: a RUNNING proxy tunnel or an
+    // active file download. Idle chat pages must NOT hold a continuous task
+    // (the system treats that as misuse and may suspend/cancel it).
     const context: common.UIAbilityContext | null = this.context;
-    if (context !== null
-      && (this.proxySnapshot.state === ProxyRuntimeState.RUNNING || this.initialized)) {
+    if (context === null) {
+      return;
+    }
+    if (this.proxySnapshot.state === ProxyRuntimeState.RUNNING
+      || this.downloadState.visible) {
       BackgroundKeeper.acquire(context).catch((): void => {
       });
     }

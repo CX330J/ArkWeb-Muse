@@ -30,11 +30,20 @@ import {
   DEEP_LINK_URL,
   US_LOCALE_FORCE_ENABLED
 } from '../core/constants/StorageKeys';
+import {
+  APP_FOREGROUND_KEY,
+  NOTIFICATION_ROUTE_KEY,
+  NotificationRoute,
+  serializeNotificationRoute
+} from '../core/notifications/NotificationModels';
 
 const TAG: string = 'ArkWebMuseAbility';
 
 /** Default for US_LOCALE_FORCE_ENABLED before preferences exist. */
 const US_LOCALE_DEFAULT: boolean = true;
+
+/** Clamp for numeric Want parameters (positive signed 32-bit). */
+const MAX_WANT_NUMBER: number = 2147483647;
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | null = null;
@@ -76,6 +85,13 @@ export default class EntryAbility extends UIAbility {
       appLogger.info(TAG, 'cold start deep link accepted');
     }
 
+    // Cold-start notification tap: stash the routing record for Index.
+    const coldStartRoute: string = this.extractNotificationRoute(want);
+    if (coldStartRoute.length > 0) {
+      AppStorage.setOrCreate(NOTIFICATION_ROUTE_KEY, coldStartRoute);
+      appLogger.info(TAG, 'cold start notification route accepted');
+    }
+
     // Align the app language with the mobile-US persona (default on).
     this.applyUsLocale();
     appLogger.info(TAG, 'ability onCreate');
@@ -90,6 +106,15 @@ export default class EntryAbility extends UIAbility {
         AppStorage.setOrCreate(DEEP_LINK_URL, deepLinkUrl);
         appLogger.info(TAG, 'warm start deep link accepted');
       }
+    }
+    // Warm-start notification tap: Index consumes and clears this key.
+    const routeJson: string = this.extractNotificationRoute(want);
+    if (routeJson.length > 0) {
+      const previousRoute: string | undefined = AppStorage.get<string>(NOTIFICATION_ROUTE_KEY);
+      if (previousRoute !== routeJson) {
+        AppStorage.setOrCreate(NOTIFICATION_ROUTE_KEY, routeJson);
+      }
+      appLogger.info(TAG, 'warm start notification route accepted');
     }
     appLogger.info(TAG, 'ability onNewWant');
   }
@@ -169,9 +194,17 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    // Publish app-level foreground state for notification suppression.
+    AppStorage.setOrCreate(APP_FOREGROUND_KEY, true);
     // Coming back from background: the system may have re-shown the bottom
     // navigation indicator, so re-apply the adaptive system-bar chrome.
     this.reapplyWindowChrome();
+  }
+
+  onBackground(): void {
+    // The process may still be alive with the WebSocket running; the page
+    // uses this flag to decide whether a new event deserves a notification.
+    AppStorage.setOrCreate(APP_FOREGROUND_KEY, false);
   }
 
   onWindowStageDestroy(): void {
@@ -201,6 +234,59 @@ export default class EntryAbility extends UIAbility {
       return '';
     }
     return uri;
+  }
+
+  /**
+   * Extracts the notification routing record from WantAgent parameters.
+   * Returns '' when the want carries no notification data (normal launch /
+   * deep link). Unsafe URLs are dropped; the route itself is still usable
+   * for account switching.
+   */
+  private extractNotificationRoute(want: Want): string {
+    const parameters: Record<string, Object> | undefined = want.parameters;
+    if (parameters === undefined || parameters === null) {
+      return '';
+    }
+    const profileId: string = this.readWantString(parameters, 'muse.profileId');
+    const sessionId: string = this.readWantString(parameters, 'muse.sessionId');
+    const rawUrl: string = this.readWantString(parameters, 'muse.url');
+    const url: string = rawUrl.length > 0 && isAllowedMuseHost(rawUrl) ? rawUrl : '';
+    if (profileId.length === 0 && sessionId.length === 0 && url.length === 0) {
+      return '';
+    }
+    const route: NotificationRoute = {
+      profileId: profileId,
+      sessionId: sessionId,
+      url: url,
+      notificationId: this.readWantNumber(parameters, 'muse.notificationId'),
+      action: this.readWantString(parameters, 'muse.action')
+    };
+    return serializeNotificationRoute(route);
+  }
+
+  private readWantString(parameters: Record<string, Object>, key: string): string {
+    const value: Object | undefined = parameters[key];
+    if (value === undefined || value === null) {
+      return '';
+    }
+    return value.toString();
+  }
+
+  /** Manual non-negative integer parse (no parseInt dependency in ArkTS). */
+  private readWantNumber(parameters: Record<string, Object>, key: string): number {
+    const text: string = this.readWantString(parameters, key);
+    let value: number = 0;
+    for (let i = 0; i < text.length; i++) {
+      const code: number = text.charCodeAt(i);
+      if (code < 48 || code > 57) {
+        return value;
+      }
+      value = value * 10 + (code - 48);
+      if (value > MAX_WANT_NUMBER) {
+        return MAX_WANT_NUMBER;
+      }
+    }
+    return value;
   }
 
   // ==================== Locale ====================
