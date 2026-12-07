@@ -31,6 +31,7 @@ import { common } from '@kit.AbilityKit';
 import { MobileUsFingerprint, SecChBrandVersion } from '../contracts/ProfileContracts';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
 import { appLogger } from '../core/logging/SafeLogger';
+import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
 import { buildDefaultEnhancementScripts } from './WebEnhancementScripts';
 import {
   ANR_GRACE_PERIOD_MS,
@@ -213,28 +214,6 @@ export struct MuseWebHost {
     } catch (err) {
       // Defensively swallowed: onControllerAttached guarantees attach order.
     }
-  }
-
-  private buildUserAgentMetadata(): webview.UserAgentMetadata {
-    const metadata: webview.UserAgentMetadata = new webview.UserAgentMetadata();
-    const brands: Array<webview.UserAgentBrandVersion> = [];
-    for (let i = 0; i < this.fingerprint.brands.length; i++) {
-      const brand: webview.UserAgentBrandVersion = new webview.UserAgentBrandVersion();
-      brand.setBrand(this.fingerprint.brands[i].brand);
-      brand.setMajorVersion(this.fingerprint.brands[i].majorVersion);
-      brand.setFullVersion(this.fingerprint.brands[i].fullVersion);
-      brands.push(brand);
-    }
-    metadata.setBrandVersionList(brands);
-    metadata.setMobile(true);
-    metadata.setPlatform('Android');
-    metadata.setFormFactors([webview.UserAgentFormFactor.MOBILE]);
-    metadata.setModel(this.fingerprint.deviceModel);
-    metadata.setPlatformVersion(this.fingerprint.platformVersion);
-    metadata.setFullVersion(this.fingerprint.chromeFullVersion);
-    metadata.setBitness('64');
-    metadata.setWow64(false);
-    return metadata;
   }
 
   private publishState(hasError: boolean, errorDescription: string): void {
@@ -457,7 +436,11 @@ export struct MuseWebHost {
           .databaseAccess(true)
           .onlineImageAccess(true)
           .imageAccess(true)
-          .fileAccess(true)
+          // Sandbox isolation: no app file-system access from loaded pages.
+          // `$rawfile()` pages (fp_selftest.html / web_error.html) are served
+          // from resources/resfile and are explicitly unaffected by this
+          // switch (verified in API 26 component/web.d.ts).
+          .fileAccess(false)
           .mixedMode(MixedMode.Compatible)
           .zoomAccess(false)
           .geolocationAccess(false)
@@ -503,10 +486,16 @@ export struct MuseWebHost {
           .onControllerAttached(() => {
             try {
               this.controller.setCustomUserAgent(this.fingerprint.userAgent);
-              this.controller.setUserAgentMetadata(this.fingerprint.userAgent, this.buildUserAgentMetadata());
+              // Single-source UA-CH builder shared with the OAuth popup
+              // (ShellPanels) so Sec-CH-UA-* can never diverge between the
+              // main web host and popup windows.
+              this.controller.setUserAgentMetadata(this.fingerprint.userAgent,
+                buildArkWebUserAgentMetadata(this.fingerprint));
               webview.WebCookieManager.putAcceptThirdPartyCookieEnabled(true);
             } catch (err) {
               // UA setup failure is non-fatal; load proceeds with defaults.
+              // Fixed marker only — never echo the UA string into the log.
+              appLogger.warn(TAG, 'UA setup failed');
             }
             this.perfTracker.markControllerAttached();
             this.logPerf();

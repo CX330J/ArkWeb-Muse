@@ -28,6 +28,7 @@ import {
   ProxyUiColors,
   formatAttributionLabel,
   attributionColor,
+  isProxyUiDark,
   parseQuickLandingPreview,
   QuickLandingDraft,
   quickDraftIsComplete
@@ -332,14 +333,14 @@ export struct ChainedProxyCard {
       Text('落地代理')
         .fontSize(14)
         .fontWeight(600)
-        .fontColor(ProxyUiColors.text(isChainDark()))
+        .fontColor(ProxyUiColors.text(isProxyUiDark()))
 
       if (this.config.landing.server.length > 0) {
         Text(this.savedLandingText())
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.success(isChainDark()))
-          .backgroundColor(ProxyUiColors.successSoft(isChainDark()))
+          .fontColor(ProxyUiColors.success(isProxyUiDark()))
+          .backgroundColor(ProxyUiColors.successSoft(isProxyUiDark()))
           .borderRadius(8)
           .padding({ left: 8, right: 8, top: 3, bottom: 3 })
           .maxLines(1)
@@ -354,8 +355,8 @@ export struct ChainedProxyCard {
           .fontSize(12)
           .height(38)
           .layoutWeight(1)
-          .backgroundColor(ProxyUiColors.field(isChainDark()))
-          .fontColor(ProxyUiColors.text(isChainDark()))
+          .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
+          .fontColor(ProxyUiColors.text(isProxyUiDark()))
           .borderRadius(10)
           .onChange((value: string) => {
             this.quickImportText = value;
@@ -364,7 +365,7 @@ export struct ChainedProxyCard {
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor('#FFFFFF')
-          .backgroundColor(ProxyUiColors.chipSelected(isChainDark()))
+          .backgroundColor(ProxyUiColors.chipSelected(isProxyUiDark()))
           .borderRadius(8)
           .height(38)
           .width(58)
@@ -376,8 +377,8 @@ export struct ChainedProxyCard {
       if (this.quickImportMessage.length > 0) {
         Text(this.quickImportMessage)
           .fontSize(11)
-          .fontColor(this.quickImportOk ? ProxyUiColors.success(isChainDark())
-            : ProxyUiColors.danger(isChainDark()))
+          .fontColor(this.quickImportOk ? ProxyUiColors.success(isProxyUiDark())
+            : ProxyUiColors.danger(isProxyUiDark()))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
@@ -396,8 +397,8 @@ export struct ChainedProxyCard {
       TextInput({ placeholder: '服务器', text: this.editServer })
         .fontSize(13)
         .height(38)
-        .backgroundColor(ProxyUiColors.field(isChainDark()))
-        .fontColor(ProxyUiColors.text(isChainDark()))
+        .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
+        .fontColor(ProxyUiColors.text(isProxyUiDark()))
         .borderRadius(10)
         .onChange((value: string) => {
           this.editServer = value;
@@ -407,8 +408,8 @@ export struct ChainedProxyCard {
         .type(InputType.Number)
         .fontSize(13)
         .height(38)
-        .backgroundColor(ProxyUiColors.field(isChainDark()))
-        .fontColor(ProxyUiColors.text(isChainDark()))
+        .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
+        .fontColor(ProxyUiColors.text(isProxyUiDark()))
         .borderRadius(10)
         .onChange((value: string) => {
           this.editPortText = value;
@@ -418,8 +419,8 @@ export struct ChainedProxyCard {
         TextInput({ placeholder: '用户名', text: this.editUsername })
           .fontSize(13)
           .height(38)
-          .backgroundColor(ProxyUiColors.field(isChainDark()))
-          .fontColor(ProxyUiColors.text(isChainDark()))
+          .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
+          .fontColor(ProxyUiColors.text(isProxyUiDark()))
           .borderRadius(10)
           .onChange((value: string) => {
             this.editUsername = value;
@@ -430,8 +431,8 @@ export struct ChainedProxyCard {
         .type(InputType.Password)
         .fontSize(13)
         .height(38)
-        .backgroundColor(ProxyUiColors.field(isChainDark()))
-        .fontColor(ProxyUiColors.text(isChainDark()))
+        .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
+        .fontColor(ProxyUiColors.text(isProxyUiDark()))
         .borderRadius(10)
         .onChange((value: string) => {
           this.editSecret = value;
@@ -441,8 +442,8 @@ export struct ChainedProxyCard {
         TextInput({ placeholder: 'SNI', text: this.editSni })
           .fontSize(13)
           .height(38)
-          .backgroundColor(ProxyUiColors.field(isChainDark()))
-          .fontColor(ProxyUiColors.text(isChainDark()))
+          .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
+          .fontColor(ProxyUiColors.text(isProxyUiDark()))
           .borderRadius(10)
           .onChange((value: string) => {
             this.editSni = value;
@@ -452,7 +453,7 @@ export struct ChainedProxyCard {
     .width('100%')
     .padding(10)
     .borderRadius(10)
-    .border({ width: 0.5, color: ProxyUiColors.divider(isChainDark()) })
+    .border({ width: 0.5, color: ProxyUiColors.divider(isProxyUiDark()) })
     .alignItems(HorizontalAlign.Start)
   }
 
@@ -462,7 +463,7 @@ export struct ChainedProxyCard {
       Text('中转方式')
         .fontSize(14)
         .fontWeight(600)
-        .fontColor(ProxyUiColors.text(isChainDark()))
+        .fontColor(ProxyUiColors.text(isProxyUiDark()))
 
       SegmentedBar({
         options: TRANSIT_SEGMENTS,
@@ -480,7 +481,7 @@ export struct ChainedProxyCard {
         if (this.transitCandidates.length === 0) {
           Text('暂无可用节点')
             .fontSize(11)
-            .fontColor(ProxyUiColors.textTertiary(isChainDark()))
+            .fontColor(ProxyUiColors.textTertiary(isProxyUiDark()))
             .width('100%')
         } else {
           Scroll() {
@@ -506,7 +507,7 @@ export struct ChainedProxyCard {
     .width('100%')
     .padding(10)
     .borderRadius(10)
-    .border({ width: 0.5, color: ProxyUiColors.divider(isChainDark()) })
+    .border({ width: 0.5, color: ProxyUiColors.divider(isProxyUiDark()) })
     .alignItems(HorizontalAlign.Start)
   }
 
@@ -518,8 +519,8 @@ export struct ChainedProxyCard {
           .fontSize(13)
           .fontWeight(FontWeight.Medium)
           .fontColor('#FFFFFF')
-          .backgroundColor(this.saving ? ProxyUiColors.divider(isChainDark())
-            : ProxyUiColors.chipSelected(isChainDark()))
+          .backgroundColor(this.saving ? ProxyUiColors.divider(isProxyUiDark())
+            : ProxyUiColors.chipSelected(isProxyUiDark()))
           .borderRadius(8)
           .height(36)
           .layoutWeight(1)
@@ -534,8 +535,8 @@ export struct ChainedProxyCard {
         Button('链路检测')
           .fontSize(13)
           .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.primary(isChainDark()))
-          .backgroundColor(ProxyUiColors.primarySoft(isChainDark()))
+          .fontColor(ProxyUiColors.primary(isProxyUiDark()))
+          .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
           .borderRadius(8)
           .height(36)
           .layoutWeight(1)
@@ -547,8 +548,8 @@ export struct ChainedProxyCard {
         Text(this.attributionPillText())
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
-          .fontColor(attributionColor(this.attribution.status, isChainDark()))
-          .backgroundColor(ProxyUiColors.chipRest(isChainDark()))
+          .fontColor(attributionColor(this.attribution.status, isProxyUiDark()))
+          .backgroundColor(ProxyUiColors.chipRest(isProxyUiDark()))
           .borderRadius(8)
           .padding({ left: 9, right: 9, top: 4, bottom: 4 })
           .width('100%')
@@ -557,14 +558,14 @@ export struct ChainedProxyCard {
       }
 
       Divider()
-        .color(ProxyUiColors.divider(isChainDark()))
+        .color(ProxyUiColors.divider(isProxyUiDark()))
         .strokeWidth(0.5)
 
       Row() {
         Text(this.advancedExpanded ? '高级参数 ▴' : '高级参数 ▾')
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.primary(isChainDark()))
+          .fontColor(ProxyUiColors.primary(isProxyUiDark()))
         Blank()
       }
       .width('100%')
@@ -595,12 +596,12 @@ export struct ChainedProxyCard {
         Row() {
           Text('机场域名直连')
             .fontSize(13)
-            .fontColor(ProxyUiColors.text(isChainDark()))
+            .fontColor(ProxyUiColors.text(isProxyUiDark()))
             .layoutWeight(1)
           Text('已开启')
             .fontSize(11)
             .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.success(isChainDark()))
+            .fontColor(ProxyUiColors.success(isProxyUiDark()))
         }
         .width('100%')
         .padding({ top: 4, bottom: 4 })
@@ -638,7 +639,7 @@ export struct ChainedProxyCard {
     .width('100%')
     .padding(10)
     .borderRadius(10)
-    .border({ width: 0.5, color: ProxyUiColors.divider(isChainDark()) })
+    .border({ width: 0.5, color: ProxyUiColors.divider(isProxyUiDark()) })
     .alignItems(HorizontalAlign.Start)
   }
 
@@ -649,7 +650,7 @@ export struct ChainedProxyCard {
         Text('链式出口')
           .fontSize(14)
           .fontWeight(600)
-          .fontColor(ProxyUiColors.text(isChainDark()))
+          .fontColor(ProxyUiColors.text(isProxyUiDark()))
           .layoutWeight(1)
 
         Toggle({ type: ToggleType.Switch, isOn: this.chainEnabled })
@@ -671,7 +672,7 @@ export struct ChainedProxyCard {
     .width('100%')
     .padding(14)
     .borderRadius(14)
-    .backgroundColor(ProxyUiColors.card(isChainDark()))
+    .backgroundColor(ProxyUiColors.card(isProxyUiDark()))
     .alignItems(HorizontalAlign.Start)
     .accessibilityText('链式代理设置卡片')
   }
@@ -744,9 +745,4 @@ export function defaultAttribution(): HopAttributionResult {
     checkedAt: 0
   };
   return attribution;
-}
-
-/** Local dark helper. */
-export function isChainDark(): boolean {
-  return AppStorage.get<boolean>('proxyUiDarkMode') === true;
 }

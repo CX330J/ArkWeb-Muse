@@ -13,7 +13,8 @@ import {
   SubscriptionRecord
 } from '../../contracts/ProxyContracts';
 import {
-  ProxyUiColors
+  ProxyUiColors,
+  isProxyUiDark
 } from './ProxyUiModels';
 import {
   MIN_TOUCH_VP,
@@ -26,6 +27,37 @@ import {
 enum AddSourceKind {
   URL = 'url',
   PASTE = 'paste'
+}
+
+/**
+ * Error-banner text sanitizer.
+ *
+ * Subscription failures often quote the subscription URL, whose query string
+ * may carry an access token. Strip every http(s) URL down to scheme://host/path
+ * (query + fragment removed) and cap the banner length so a hostile or verbose
+ * error can never dump credentials into the UI.
+ */
+export function sanitizeSubscriptionErrorText(raw: string): string {
+  let text: string = raw.trim();
+  if (text.length === 0) {
+    return '';
+  }
+  text = text.replace(/https?:\/\/[^\s"'<>]+/gi, (match: string): string => {
+    const queryAt: number = match.indexOf('?');
+    const fragmentAt: number = match.indexOf('#');
+    let cut: number = match.length;
+    if (queryAt >= 0 && queryAt < cut) {
+      cut = queryAt;
+    }
+    if (fragmentAt >= 0 && fragmentAt < cut) {
+      cut = fragmentAt;
+    }
+    return cut < match.length ? match.substring(0, cut) : match;
+  });
+  if (text.length > 160) {
+    text = text.substring(0, 160) + '…';
+  }
+  return text;
 }
 
 @Component
@@ -90,14 +122,16 @@ export struct SubscriptionSheet {
     try {
       const err: string = await this.onAddSubscription(name, url, payload);
       if (err.length > 0) {
-        this.errorText = err;
+        this.errorText = sanitizeSubscriptionErrorText(err);
       } else {
         this.inputName = '';
         this.inputUrl = '';
         this.inputPaste = '';
       }
     } catch (e) {
-      this.errorText = e instanceof Error ? e.message : JSON.stringify(e);
+      // Code/message only — never JSON.stringify (it can embed the URL).
+      this.errorText = sanitizeSubscriptionErrorText(
+        e instanceof Error ? e.message : '添加订阅失败');
     } finally {
       this.submitting = false;
     }
@@ -111,13 +145,13 @@ export struct SubscriptionSheet {
         Text(record.name)
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.text(isSubDark()))
+          .fontColor(ProxyUiColors.text(isProxyUiDark()))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
         Text(record.nodeCount.toString() + ' 个节点')
           .fontSize(12)
-          .fontColor(ProxyUiColors.textSecondary(isSubDark()))
+          .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
@@ -130,8 +164,8 @@ export struct SubscriptionSheet {
         Button('更新')
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.primary(isSubDark()))
-          .backgroundColor(ProxyUiColors.primarySoft(isSubDark()))
+          .fontColor(ProxyUiColors.primary(isProxyUiDark()))
+          .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
           .borderRadius(8)
           .height(30)
           .padding({ left: 10, right: 10 })
@@ -141,8 +175,8 @@ export struct SubscriptionSheet {
         Button('删除')
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.danger(isSubDark()))
-          .backgroundColor(ProxyUiColors.dangerSoft(isSubDark()))
+          .fontColor(ProxyUiColors.danger(isProxyUiDark()))
+          .backgroundColor(ProxyUiColors.dangerSoft(isProxyUiDark()))
           .borderRadius(8)
           .height(30)
           .padding({ left: 10, right: 10 })
@@ -153,11 +187,11 @@ export struct SubscriptionSheet {
     .width('100%')
     .padding({ left: 14, right: 10, top: 8, bottom: 8 })
     .borderRadius(12)
-    .backgroundColor(ProxyUiColors.field(isSubDark()))
+    .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
     .border({
       width: record.id === this.activeSubscriptionId ? 1.5 : 1,
-      color: record.id === this.activeSubscriptionId ? ProxyUiColors.success(isSubDark())
-        : ProxyUiColors.divider(isSubDark())
+      color: record.id === this.activeSubscriptionId ? ProxyUiColors.success(isProxyUiDark())
+        : ProxyUiColors.divider(isProxyUiDark())
     })
   }
 
@@ -168,11 +202,11 @@ export struct SubscriptionSheet {
         Text('管理订阅')
           .fontSize(18)
           .fontWeight(FontWeight.Bold)
-          .fontColor(ProxyUiColors.text(isSubDark()))
+          .fontColor(ProxyUiColors.text(isProxyUiDark()))
           .layoutWeight(1)
         Button('完成')
           .fontSize(14)
-          .fontColor(ProxyUiColors.primary(isSubDark()))
+          .fontColor(ProxyUiColors.primary(isProxyUiDark()))
           .backgroundColor(Color.Transparent)
           .onClick(() => this.onClose())
       }
@@ -187,14 +221,14 @@ export struct SubscriptionSheet {
             : '已保存订阅')
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
-            .fontColor(ProxyUiColors.text(isSubDark()))
+            .fontColor(ProxyUiColors.text(isProxyUiDark()))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
 
           if (this.subscriptions.length === 0) {
             Text('暂无订阅')
               .fontSize(13)
-              .fontColor(ProxyUiColors.textTertiary(isSubDark()))
+              .fontColor(ProxyUiColors.textTertiary(isProxyUiDark()))
           } else {
             ForEach(this.subscriptions, (record: SubscriptionRecord) => {
               this.subscriptionCard(record)
@@ -202,14 +236,14 @@ export struct SubscriptionSheet {
           }
 
           Divider()
-            .color(ProxyUiColors.divider(isSubDark()))
+            .color(ProxyUiColors.divider(isProxyUiDark()))
             .margin({ top: 4, bottom: 4 })
 
           // Add form
           Text('添加订阅')
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
-            .fontColor(ProxyUiColors.text(isSubDark()))
+            .fontColor(ProxyUiColors.text(isProxyUiDark()))
 
           // Source chips: URL or paste
           Row({ space: 8 }) {
@@ -235,8 +269,8 @@ export struct SubscriptionSheet {
           TextInput({ placeholder: '订阅名称', text: this.inputName })
             .fontSize(14)
             .height(MIN_TOUCH_VP)
-            .backgroundColor(ProxyUiColors.field(isSubDark()))
-            .fontColor(ProxyUiColors.text(isSubDark()))
+            .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
+            .fontColor(ProxyUiColors.text(isProxyUiDark()))
             .borderRadius(10)
             .onChange((value: string) => {
               this.inputName = value;
@@ -246,8 +280,8 @@ export struct SubscriptionSheet {
             TextInput({ placeholder: '订阅链接', text: this.inputUrl })
               .fontSize(14)
               .height(MIN_TOUCH_VP)
-              .backgroundColor(ProxyUiColors.field(isSubDark()))
-              .fontColor(ProxyUiColors.text(isSubDark()))
+              .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
+              .fontColor(ProxyUiColors.text(isProxyUiDark()))
               .borderRadius(10)
               .onChange((value: string) => {
                 this.inputUrl = value;
@@ -256,8 +290,8 @@ export struct SubscriptionSheet {
             TextArea({ placeholder: '粘贴 YAML / 节点 URI', text: this.inputPaste })
               .fontSize(13)
               .height(120)
-              .backgroundColor(ProxyUiColors.field(isSubDark()))
-              .fontColor(ProxyUiColors.text(isSubDark()))
+              .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
+              .fontColor(ProxyUiColors.text(isProxyUiDark()))
               .borderRadius(10)
               .onChange((value: string) => {
                 this.inputPaste = value;
@@ -273,10 +307,10 @@ export struct SubscriptionSheet {
               LoadingProgress()
                 .width(18)
                 .height(18)
-                .color(ProxyUiColors.primary(isSubDark()))
+                .color(ProxyUiColors.primary(isProxyUiDark()))
               Text('正在添加…')
                 .fontSize(13)
-                .fontColor(ProxyUiColors.textSecondary(isSubDark()))
+                .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
             }
             .width('100%')
             .justifyContent(FlexAlign.Center)
@@ -297,11 +331,6 @@ export struct SubscriptionSheet {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(ProxyUiColors.bg(isSubDark()))
+    .backgroundColor(ProxyUiColors.bg(isProxyUiDark()))
   }
-}
-
-/** Local dark helper (AppStorage-driven, no Worker 7 dependency). */
-export function isSubDark(): boolean {
-  return AppStorage.get<boolean>('proxyUiDarkMode') === true;
 }

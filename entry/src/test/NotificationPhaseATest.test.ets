@@ -449,6 +449,18 @@ export default function notificationPhaseATest() {
       expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('isForeground')).assertLargerOrEqual(0);
     });
 
+    it('bridgeScriptEmbedsNotificationModelConstants', 0, () => {
+      // Single source of truth (5B-8): the JS shim embeds the exact numeric
+      // values exported by NotificationModels, so the shim and the native
+      // NotificationThrottle can never drift apart.
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf(
+        'if(now-lastTagNotifyAt<' + TAG_COOLDOWN_MS.toString() + '){return;}')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf(
+        'if(now-lastSessionNotifyAt<' + SESSION_COOLDOWN_MS.toString() + '){return;}')).assertLargerOrEqual(0);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf(
+        'graceUntil=Date.now()+' + TITLE_STARTUP_GRACE_MS.toString() + ';')).assertLargerOrEqual(0);
+    });
+
     it('bridgeScriptObservesWebSocketSafely', 0, () => {
       expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('new Proxy')).assertLargerOrEqual(0);
       expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('delta.text_append')).assertLargerOrEqual(0);

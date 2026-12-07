@@ -15,7 +15,7 @@ import {
   ProxyNode,
   ScreeningProgress
 } from '../../contracts/ProxyContracts';
-import { ProxyUiColors } from '../proxy/ProxyUiModels';
+import { ProxyUiColors, isProxyUiDark } from '../proxy/ProxyUiModels';
 import { SegmentedBar, SegmentOption } from '../proxy/ProxyUiWidgets';
 import { ChainedProxyCard, defaultChainConfig, defaultAttribution } from './ChainedProxyCard';
 import { SmartFilterPanel, defaultFilterConfig, defaultProgress } from './SmartFilterPanel';
@@ -128,7 +128,7 @@ export struct AdvancedProxyTabView {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(ProxyUiColors.bg(isAdvDark()))
+    .backgroundColor(ProxyUiColors.bg(isProxyUiDark()))
   }
 }
 
@@ -147,9 +147,4 @@ function defaultFilterConfigRef(): NodeFilterConfig {
 
 function defaultProgressRef(): ScreeningProgress {
   return defaultProgress();
-}
-
-/** Local dark helper. */
-export function isAdvDark(): boolean {
-  return AppStorage.get<boolean>('proxyUiDarkMode') === true;
 }

@@ -340,9 +340,11 @@ export async function dispatchExternalScheme(
       return false;
     }
     try {
-      // The MakeCallOptions overload (since API 24) is the variant that is
-      // also declared available on 2in1 devices; the plain-arg legacy
-      // overload is phone/tablet only.
+      // The MakeCallOptions overload (since API 24, FaAndStageModel) opens
+      // the dial screen; isHideDialScreen:false keeps the number visible for
+      // the user to confirm. Telephony is NOT available on 2in1 (2in1.json
+      // omits SystemCapability.Telephony.CallManager), so this path only
+      // runs on phone/tablet.
       const options: call.MakeCallOptions = { isHideDialScreen: false };
       await call.makeCall(decision.target, options);
       return true;
