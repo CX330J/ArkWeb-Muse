@@ -1,26 +1,24 @@
 /**
  * AccountCard.ets — one multi-account card in the account list (Phase 2C).
  *
- * Clean elevated card: colored left accent strip when active, 36vp avatar
- * badge, name + 当前/无痕 pill, compact 2-line fingerprint metadata, and a
- * right action button opening the fingerprint quick menu.
+ * Compact elevated card (~60vp): fixed-height colored accent bar when active,
+ * 32vp avatar badge, name + 当前/无痕 pill, ONE concise metadata line
+ * (device model · cookie count) and a 36vp quick-menu button. The accent bar
+ * deliberately uses a fixed height — a percentage height stretched every card
+ * to the full list viewport.
  */
 import { MobileUsFingerprint, MuseAccountProfile, SecChBrandVersion } from '../../contracts/ProfileContracts';
 import {
   Palette,
-  SPACE_XS,
   SPACE_SM,
-  SPACE_MD,
-  SPACE_LG,
+  RADIUS_SM,
   RADIUS_MD,
   RADIUS_PILL,
   FONT_CAPTION,
   FONT_BODY_SM,
   FONT_BODY,
-  WEIGHT_MEDIUM,
   WEIGHT_SEMI,
   WEIGHT_BOLD,
-  TOUCH_TARGET,
   getPalette
 } from '../theme/DesignTokens';
 
@@ -56,26 +54,29 @@ export struct AccountCard {
 
   build() {
     Row() {
-      // Colored left accent strip (only on the active card).
+      // Fixed-height accent bar (only on the active card). NEVER '100%':
+      // percentage height resolved against the list viewport and stretched
+      // every card to the full screen height.
       Column()
         .width(3)
-        .height('100%')
+        .height(32)
+        .borderRadius(2)
         .backgroundColor(this.isActive ? this.profile.accentColor : Color.Transparent)
 
-      // Avatar badge circle.
+      // Compact 32vp avatar badge circle.
       Text(this.profile.badgeText)
         .fontSize(FONT_BODY_SM)
         .fontWeight(WEIGHT_BOLD)
         .fontColor('#FFFFFF')
         .textAlign(TextAlign.Center)
-        .width(36)
-        .height(36)
-        .borderRadius(18)
+        .width(32)
+        .height(32)
+        .borderRadius(16)
         .backgroundColor(this.profile.accentColor)
-        .margin({ left: SPACE_MD })
+        .margin({ left: SPACE_SM })
         .accessibilityText('账号徽标 ' + this.profile.badgeText)
 
-      // Name + status pill + compact 2-line metadata.
+      // Name + status pill, one concise metadata line underneath.
       Column() {
         Row() {
           Text(this.profile.name)
@@ -84,55 +85,57 @@ export struct AccountCard {
             .fontColor(this.palette().textPrimary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
 
           if (this.statusPillText() !== '') {
             Text(this.statusPillText())
               .fontSize(FONT_CAPTION)
               .fontWeight(WEIGHT_SEMI)
               .fontColor(this.profile.isIncognito ? this.palette().textSecondary : '#FFFFFF')
-              .padding({ left: SPACE_SM, right: SPACE_SM, top: 1, bottom: 1 })
+              .padding({ left: 6, right: 6, top: 1, bottom: 1 })
               .borderRadius(RADIUS_PILL)
-              .backgroundColor(this.profile.isIncognito ? this.palette().bgElevated : this.palette().accent)
+              .backgroundColor(this.profile.isIncognito
+                ? (this.isActive ? this.palette().bgCard : this.palette().bgElevated)
+                : this.palette().accent)
               .margin({ left: SPACE_SM })
           }
         }
+        .width('100%')
         .alignItems(VerticalAlign.Center)
 
-        Text('🇺🇸 ' + this.profile.fingerprint.deviceLabel + ' · ' + this.profile.fingerprint.timezone)
-          .fontSize(FONT_CAPTION)
+        // One concise metadata line — fingerprint hash & timezone live in
+        // the Fingerprint Detail sheet, not on the list card.
+        Text('🇺🇸 ' + this.profile.fingerprint.deviceModel + ' · ' +
+          this.profile.cookieCount.toString() + ' Cookies')
+          .fontSize(12)
           .fontColor(this.palette().textSecondary)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .margin({ top: 2 })
-
-        Text('FP #' + this.profile.fingerprint.fingerprintHash.slice(0, 8) + ' · ' +
-          this.profile.cookieCount.toString() + ' Cookies')
-          .fontSize(FONT_CAPTION)
-          .fontColor(this.palette().textMuted)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .margin({ top: 1 })
       }
       .alignItems(HorizontalAlign.Start)
-      .margin({ left: SPACE_MD })
+      .margin({ left: SPACE_SM })
       .layoutWeight(1)
 
-      // Right action button opening the quick menu.
+      // Compact 36vp quick-menu button.
       Text('⋯')
-        .fontSize(FONT_TITLE_CARD)
+        .fontSize(18)
         .fontWeight(WEIGHT_BOLD)
         .fontColor(this.palette().textSecondary)
         .textAlign(TextAlign.Center)
-        .width(TOUCH_TARGET)
-        .height(TOUCH_TARGET)
-        .margin({ right: SPACE_SM })
+        .width(36)
+        .height(36)
+        .borderRadius(RADIUS_SM)
+        .backgroundColor(this.isActive ? this.palette().bgCard : this.palette().bgElevated)
+        .margin({ left: SPACE_SM })
         .onClick(() => {
           this.onActionTapped();
         })
         .accessibilityText('账号操作菜单 ' + this.profile.name)
     }
     .width('100%')
-    .padding({ top: SPACE_MD, bottom: SPACE_MD })
+    .constraintSize({ minHeight: 60 })
+    .padding({ top: 10, bottom: 10, left: 10, right: 8 })
     .borderRadius(RADIUS_MD)
     .backgroundColor(this.isActive ? this.palette().bgElevated : this.palette().bgCard)
     .border({
@@ -207,5 +210,3 @@ function placeholderCardFingerprint(): MobileUsFingerprint {
   };
   return fp;
 }
-
-const FONT_TITLE_CARD: number = 20;

@@ -255,165 +255,178 @@ export struct MuseWebHost {
 
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
-      Web({ src: '', controller: this.controller, incognitoMode: this.isIncognito })
-        .width('100%')
-        .height('100%')
-        // Match the theme surface so cold loads never flash white in dark mode.
-        .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
-        // Adaptive immersive layout: the status bar is visible and occupies
-        // the camera punch-hole row, so inset only the top by its height.
-        // The bottom gesture indicator (小白条) is hidden — bottom padding
-        // stays 0 so no height is wasted.
-        .padding({ top: this.topInsetVp, bottom: 0 })
-        // --- core access switches ---
-        .javaScriptAccess(true)
-        .domStorageAccess(true)
-        .databaseAccess(true)
-        .onlineImageAccess(true)
-        .imageAccess(true)
-        .fileAccess(true)
-        .mixedMode(MixedMode.Compatible)
-        .zoomAccess(false)
-        // --- rendering / smoothness (verified web.d.ts names) ---
-        .darkMode(WebDarkMode.Auto)
-        .horizontalScrollBarAccess(false)
-        .verticalScrollBarAccess(false)
-        .runJavaScriptOnDocumentStart(this.documentStartScripts.length > 0
-          ? this.documentStartScripts
-          : buildDefaultEnhancementScripts())
-        // window.Notification shim target (WEB_NOTIFICATION_BRIDGE_JS).
-        .javaScriptProxy({
-          object: this.notifyBridge,
-          name: 'museNotifyBridge',
-          methodList: ['notify'],
-          controller: this.controller
-        })
-        .optimizeParserBudget(true)
-        .bypassVsyncCondition(WebBypassVsyncCondition.SCROLLBY_FROM_ZERO_OFFSET)
-        .enableFollowSystemFontWeight(true)
-        .enableFullscreenVideoOverlay(true)
-        .enableMediaNetworkProxy(true)
-        .keyboardAppearance(WebKeyboardAppearanceMode.IMMERSIVE)
-        // --- multi window ---
-        .multiWindowAccess(true)
-        .allowWindowOpenMethod(true)
-        // --- lifecycle wiring ---
-        .onControllerAttached(() => {
-          try {
-            this.controller.setCustomUserAgent(this.fingerprint.userAgent);
-            this.controller.setUserAgentMetadata(this.fingerprint.userAgent, this.buildUserAgentMetadata());
-            webview.WebCookieManager.putAcceptThirdPartyCookieEnabled(true);
-          } catch (err) {
-            // UA setup failure is non-fatal; load proceeds with defaults.
-          }
-          this.applyControllerBfCache();
-          this.loadInitialUrl();
-          if (this.onControllerReady) {
-            this.onControllerReady(this.controller);
-          }
-        })
-        .onLoadIntercept((event: OnLoadInterceptEvent) => {
-          try {
-            // NEVER abort http(s): server redirects (muse.ai → auth.muse.ai →
-            // SSO hosts) must render in place. Only non-web schemes are
-            // dispatched or blocked here.
-            const decision: SchemeDecision =
-              evaluateWebViewLoadIntercept(event.data.getRequestUrl());
-            return this.handleSchemeDecision(decision, event.data);
-          } catch (err) {
+      Column() {
+        // Physical status-bar spacer: a real layout node pushes the web
+        // surface below the camera cutout / Dynamic Island, so muse.ai's
+        // top header never renders underneath the system status bar.
+        if (this.topInsetVp > 0) {
+          Row()
+            .width('100%')
+            .height(this.topInsetVp)
+            .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
+        }
+
+        Web({ src: '', controller: this.controller, incognitoMode: this.isIncognito })
+          .width('100%')
+          .layoutWeight(1)
+          // Match the theme surface so cold loads never flash white in dark mode.
+          .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
+          // NOTE: no padding on <Web> itself — ArkWeb ignores padding on the
+          // component node, which is exactly why the physical spacer above is
+          // required. Bottom stays flush: the bottom bar already looks clean.
+          // --- core access switches ---
+          .javaScriptAccess(true)
+          .domStorageAccess(true)
+          .databaseAccess(true)
+          .onlineImageAccess(true)
+          .imageAccess(true)
+          .fileAccess(true)
+          .mixedMode(MixedMode.Compatible)
+          .zoomAccess(false)
+          // --- rendering / smoothness (verified web.d.ts names) ---
+          .darkMode(WebDarkMode.Auto)
+          .horizontalScrollBarAccess(false)
+          .verticalScrollBarAccess(false)
+          .runJavaScriptOnDocumentStart(this.documentStartScripts.length > 0
+            ? this.documentStartScripts
+            : buildDefaultEnhancementScripts())
+          // window.Notification shim target (WEB_NOTIFICATION_BRIDGE_JS).
+          .javaScriptProxy({
+            object: this.notifyBridge,
+            name: 'museNotifyBridge',
+            methodList: ['notify'],
+            controller: this.controller
+          })
+          .optimizeParserBudget(true)
+          .bypassVsyncCondition(WebBypassVsyncCondition.SCROLLBY_FROM_ZERO_OFFSET)
+          .enableFollowSystemFontWeight(true)
+          .enableFullscreenVideoOverlay(true)
+          .enableMediaNetworkProxy(true)
+          .keyboardAppearance(WebKeyboardAppearanceMode.IMMERSIVE)
+          // --- multi window ---
+          .multiWindowAccess(true)
+          .allowWindowOpenMethod(true)
+          // --- lifecycle wiring ---
+          .onControllerAttached(() => {
+            try {
+              this.controller.setCustomUserAgent(this.fingerprint.userAgent);
+              this.controller.setUserAgentMetadata(this.fingerprint.userAgent, this.buildUserAgentMetadata());
+              webview.WebCookieManager.putAcceptThirdPartyCookieEnabled(true);
+            } catch (err) {
+              // UA setup failure is non-fatal; load proceeds with defaults.
+            }
+            this.applyControllerBfCache();
+            this.loadInitialUrl();
+            if (this.onControllerReady) {
+              this.onControllerReady(this.controller);
+            }
+          })
+          .onLoadIntercept((event: OnLoadInterceptEvent) => {
+            try {
+              // NEVER abort http(s): server redirects (muse.ai → auth.muse.ai →
+              // SSO hosts) must render in place. Only non-web schemes are
+              // dispatched or blocked here.
+              const decision: SchemeDecision =
+                evaluateWebViewLoadIntercept(event.data.getRequestUrl());
+              return this.handleSchemeDecision(decision, event.data);
+            } catch (err) {
+              return false;
+            }
+          })
+          .onProgressChange((event: OnProgressChangeEvent) => {
+            this.lastProgress = event.newProgress;
+            this.publishState(false, '');
+          })
+          .onPageBegin((event: OnPageBeginEvent) => {
+            this.isLoading = true;
+            this.publishState(false, '');
+          })
+          .onPageEnd((event: OnPageEndEvent) => {
+            this.isLoading = false;
+            this.recoveryPolicy.onSuccessfulPageEnd();
+            this.publishState(false, '');
+          })
+          .onTitleReceive((event: OnTitleReceiveEvent) => {
+            this.lastTitle = event.title;
+            if (this.onTitleChange) {
+              this.onTitleChange(event.title);
+            }
+            this.publishState(false, '');
+          })
+          .onErrorReceive((event: OnErrorReceiveEvent) => {
+            const code: number = event.error.getErrorCode();
+            if (this.isTransientWebError(code)) {
+              // ERR_ABORTED / ERR_CACHE_MISS: normal redirect & JS navigation
+              // noise — never replace the live page with web_error.html.
+              return;
+            }
+            const description: string = event.error.getErrorInfo();
+            this.handleMainFrameError(event.request, description);
+          })
+          .onHttpErrorReceive((event: OnHttpErrorReceiveEvent) => {
+            if (!event.request.isMainFrame()) {
+              return;
+            }
+            const code: number = event.response.getResponseCode();
+            if (code >= 500) {
+              this.handleMainFrameError(event.request, 'HTTP ' + code);
+            }
+          })
+          .onRenderExited((event: OnRenderExitedEvent) => {
+            this.recoveryPolicy.onRenderExited(RenderRecoveryPolicy.reasonFromEnum(event.renderExitReason));
+            if (this.recoveryPolicy.shouldReloadNow2()) {
+              const delayMs: number = this.recoveryPolicy.getBackoffDelayMs();
+              this.recoveryPolicy.consumeReload();
+              setTimeout(() => {
+                try {
+                  const url: string = this.currentUrlSafe();
+                  this.controller.loadUrl(url.length > 0 ? url : HOME_URL);
+                } catch (err) {
+                  // Renderer restart race — next onRenderExited retries.
+                }
+                if (this.onRenderRecovered) {
+                  this.onRenderRecovered('renderer-exit-backoff-' + delayMs + 'ms');
+                }
+              }, delayMs);
+            } else if (this.onRenderRecovered) {
+              this.onRenderRecovered('renderer-exit-deferred-or-capped');
+            }
+          })
+          .onWindowNew((event: OnWindowNewEvent) => {
+            if (this.onWindowNewCallback) {
+              this.onWindowNewCallback(event.targetUrl, event.isUserTrigger, event.handler);
+            } else {
+              event.handler.setWebController(new webview.WebviewController());
+            }
+          })
+          .onShowFileSelector((event: OnShowFileSelectorEvent) => {
+            if (this.onShowFileSelectorCallback) {
+              return this.onShowFileSelectorCallback(event);
+            }
             return false;
-          }
-        })
-        .onProgressChange((event: OnProgressChangeEvent) => {
-          this.lastProgress = event.newProgress;
-          this.publishState(false, '');
-        })
-        .onPageBegin((event: OnPageBeginEvent) => {
-          this.isLoading = true;
-          this.publishState(false, '');
-        })
-        .onPageEnd((event: OnPageEndEvent) => {
-          this.isLoading = false;
-          this.recoveryPolicy.onSuccessfulPageEnd();
-          this.publishState(false, '');
-        })
-        .onTitleReceive((event: OnTitleReceiveEvent) => {
-          this.lastTitle = event.title;
-          if (this.onTitleChange) {
-            this.onTitleChange(event.title);
-          }
-          this.publishState(false, '');
-        })
-        .onErrorReceive((event: OnErrorReceiveEvent) => {
-          const code: number = event.error.getErrorCode();
-          if (this.isTransientWebError(code)) {
-            // ERR_ABORTED / ERR_CACHE_MISS: normal redirect & JS navigation
-            // noise — never replace the live page with web_error.html.
-            return;
-          }
-          const description: string = event.error.getErrorInfo();
-          this.handleMainFrameError(event.request, description);
-        })
-        .onHttpErrorReceive((event: OnHttpErrorReceiveEvent) => {
-          if (!event.request.isMainFrame()) {
-            return;
-          }
-          const code: number = event.response.getResponseCode();
-          if (code >= 500) {
-            this.handleMainFrameError(event.request, 'HTTP ' + code);
-          }
-        })
-        .onRenderExited((event: OnRenderExitedEvent) => {
-          this.recoveryPolicy.onRenderExited(RenderRecoveryPolicy.reasonFromEnum(event.renderExitReason));
-          if (this.recoveryPolicy.shouldReloadNow2()) {
-            const delayMs: number = this.recoveryPolicy.getBackoffDelayMs();
-            this.recoveryPolicy.consumeReload();
-            setTimeout(() => {
-              try {
-                const url: string = this.currentUrlSafe();
-                this.controller.loadUrl(url.length > 0 ? url : HOME_URL);
-              } catch (err) {
-                // Renderer restart race — next onRenderExited retries.
-              }
-              if (this.onRenderRecovered) {
-                this.onRenderRecovered('renderer-exit-backoff-' + delayMs + 'ms');
-              }
-            }, delayMs);
-          } else if (this.onRenderRecovered) {
-            this.onRenderRecovered('renderer-exit-deferred-or-capped');
-          }
-        })
-        .onWindowNew((event: OnWindowNewEvent) => {
-          if (this.onWindowNewCallback) {
-            this.onWindowNewCallback(event.targetUrl, event.isUserTrigger, event.handler);
-          } else {
-            event.handler.setWebController(new webview.WebviewController());
-          }
-        })
-        .onShowFileSelector((event: OnShowFileSelectorEvent) => {
-          if (this.onShowFileSelectorCallback) {
-            return this.onShowFileSelectorCallback(event);
-          }
-          return false;
-        })
-        .onPermissionRequest((event: OnPermissionRequestEvent) => {
-          if (this.onPermissionRequestCallback) {
-            this.onPermissionRequestCallback(event);
-          } else {
-            event.request.deny();
-          }
-        })
-        .onContextMenuShow((event: OnContextMenuShowEvent) => {
-          if (this.onContextMenuShowCallback) {
-            return this.onContextMenuShowCallback(event);
-          }
-          return false;
-        })
-        .onGestureRecognizerJudgeBegin((event: BaseGestureEvent, current: GestureRecognizer,
-          recognizers: Array<GestureRecognizer>) => {
-          // Preserve page scrolling: never steal pan gestures from the web.
-          return GestureJudgeResult.CONTINUE;
-        })
+          })
+          .onPermissionRequest((event: OnPermissionRequestEvent) => {
+            if (this.onPermissionRequestCallback) {
+              this.onPermissionRequestCallback(event);
+            } else {
+              event.request.deny();
+            }
+          })
+          .onContextMenuShow((event: OnContextMenuShowEvent) => {
+            if (this.onContextMenuShowCallback) {
+              return this.onContextMenuShowCallback(event);
+            }
+            return false;
+          })
+          .onGestureRecognizerJudgeBegin((event: BaseGestureEvent, current: GestureRecognizer,
+            recognizers: Array<GestureRecognizer>) => {
+            // Preserve page scrolling: never steal pan gestures from the web.
+            return GestureJudgeResult.CONTINUE;
+          })
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
 
       // Thin top progress bar (2vp) while loading — below the status bar.
       if (this.isLoading && this.lastProgress < 100) {
