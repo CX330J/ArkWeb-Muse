@@ -222,11 +222,16 @@ struct Index {
         Stack() {}
           .width(1).height(1).opacity(0)
           .bindSheet($$this.hubVisible, this.hubModalBuilder, {
+            // Single fixed detent: the sheet never starts half-height and
+            // grows to full height, eliminating the half→full stutter.
             height: SheetSize.LARGE,
-            detents: [SheetSize.LARGE, SheetSize.MEDIUM],
+            // Keep the child content height stable while sliding (no reflow
+            // of the tab body / bottom buttons → no flicker).
+            scrollSizeMode: ScrollSizeMode.CONTINUOUS,
             dragBar: true,
             // ControlHubSheet renders its own header ✕ — no double close.
             showClose: false,
+            enableOutsideInteractive: false,
             backgroundColor: this.isDark ? '#111317' : '#F4F5F7',
             onDisappear: (): void => { this.hubVisible = false; }
           })
@@ -236,6 +241,7 @@ struct Index {
         .width(1).height(1).opacity(0)
         .bindSheet($$this.fpVisible, this.fingerprintSheetBuilder, {
           height: SheetSize.LARGE,
+          scrollSizeMode: ScrollSizeMode.CONTINUOUS,
           dragBar: true,
           showClose: false,
           title: { title: '美区移动指纹详情' },
@@ -247,6 +253,7 @@ struct Index {
         .width(1).height(1).opacity(0)
         .bindSheet($$this.subVisible, this.subscriptionSheetBuilder, {
           height: SheetSize.LARGE,
+          scrollSizeMode: ScrollSizeMode.CONTINUOUS,
           dragBar: true,
           // SubscriptionSheet has its own header + 完成 button.
           showClose: false,

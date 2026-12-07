@@ -4,8 +4,12 @@
  * Pragmatic Gemini-style pill docked to the right screen edge:
  * 1. Collapsed: 40x68 capsule with a 24vp circular account badge and an 8vp
  *    proxy status dot (plus a tiny second dot in chained mode).
- * 2. Single tap immediately opens the Control Hub — no two-tap dance.
- * 3. Vertical drag repositions the pill; the position is committed on drag
+ * 2. 1st tap expands the capsule to 176x68, revealing the active account
+ *    name, the live route summary and a chevron. It auto-collapses after
+ *    3500ms if untouched.
+ * 3. 2nd tap (while expanded) cancels the timer, collapses the capsule and
+ *    opens the Control Hub.
+ * 4. Vertical drag repositions the pill; the position is committed on drag
  *    end via onPositionCommitted so it persists across cold starts.
  *
  * Fixes over the ArkWeb-ChatGPT ProxyFab reference: strict bottom clamp
@@ -15,8 +19,10 @@
 import { ProxyMode, ProxyRuntimeState } from '../../contracts/ProxyContracts';
 import {
   Palette,
+  FONT_BODY_SM,
   FONT_CAPTION,
   WEIGHT_BOLD,
+  WEIGHT_SEMI,
   getPalette,
   proxyStateColor,
   proxyStateLabel
@@ -24,10 +30,16 @@ import {
 
 /** Height of the pill (vp). */
 const PILL_HEIGHT_VP: number = 68;
-/** Width of the docked pill (vp). */
+/** Width of the docked collapsed pill (vp). */
 const PILL_WIDTH_VP: number = 40;
+/** Width of the expanded pill showing account + route summary (vp). */
+const PILL_EXPANDED_WIDTH_VP: number = 176;
 /** Minimum clearance above (below top inset) and below the pill (vp). */
 const EDGE_MARGIN_VP: number = 56;
+/** Auto-collapse delay after the 1st tap (ms). */
+const AUTO_COLLAPSE_MS: number = 3500;
+/** Expand / collapse animation duration (ms). */
+const PILL_ANIM_MS: number = 220;
 
 /**
  * Clamps a candidate pill top position to the visible screen area.
@@ -102,17 +114,24 @@ export struct EdgeControlPill {
   /** Called with the settled top position after a drag ends. */
   onPositionCommitted: (newTopVp: number) => void = (newTopVp: number) => {
   };
-  /** Called when the pill is tapped. */
+  /** Called on the 2nd tap (expanded pill). */
   onOpenHub: () => void = () => {
   };
 
   @State private fabTopVp: number = 120;
+  /** False = 40vp badge-only capsule, true = 176vp account/summary capsule. */
+  @State private expanded: boolean = false;
 
   private dragStartTopVp: number = 120;
+  private autoCollapseTimer: number = -1;
 
   aboutToAppear(): void {
     this.fabTopVp = clampFabTop(this.initialTopVp, this.topInsetVp, this.bottomInsetVp,
       this.screenHeightVp, PILL_HEIGHT_VP);
+  }
+
+  aboutToDisappear(): void {
+    this.clearAutoCollapse();
   }
 
   private palette(): Palette {
@@ -127,46 +146,127 @@ export struct EdgeControlPill {
     return this.palette().bgCard;
   }
 
+  private clearAutoCollapse(): void {
+    if (this.autoCollapseTimer !== -1) {
+      clearTimeout(this.autoCollapseTimer);
+      this.autoCollapseTimer = -1;
+    }
+  }
+
+  /** Starts the 3500ms auto-collapse window after the 1st tap. */
+  private scheduleAutoCollapse(): void {
+    this.clearAutoCollapse();
+    this.autoCollapseTimer = setTimeout(() => {
+      this.autoCollapseTimer = -1;
+      this.getUIContext().animateTo({ duration: PILL_ANIM_MS, curve: Curve.EaseOut }, () => {
+        this.expanded = false;
+      });
+    }, AUTO_COLLAPSE_MS);
+  }
+
+  /**
+   * 1st tap: expand + arm auto-collapse.
+   * 2nd tap: cancel timer, collapse, open the Control Hub.
+   */
+  private handleTap(): void {
+    if (this.expanded) {
+      this.clearAutoCollapse();
+      this.getUIContext().animateTo({ duration: PILL_ANIM_MS, curve: Curve.EaseOut }, () => {
+        this.expanded = false;
+      });
+      this.onOpenHub();
+      return;
+    }
+    this.getUIContext().animateTo({ duration: PILL_ANIM_MS, curve: Curve.EaseOut }, () => {
+      this.expanded = true;
+    });
+    this.scheduleAutoCollapse();
+  }
+
+  @Builder
+  private badgeCircle() {
+    Stack({ alignContent: Alignment.Center }) {
+      Text(this.activeProfileBadge)
+        .fontSize(FONT_CAPTION)
+        .fontWeight(WEIGHT_BOLD)
+        .fontColor('#FFFFFF')
+        .maxLines(1)
+    }
+    .width(24)
+    .height(24)
+    .borderRadius(12)
+    .backgroundColor(this.activeProfileAccent)
+    .accessibilityText('当前账号徽标 ' + this.activeProfileBadge)
+  }
+
+  @Builder
+  private statusDotRow() {
+    Row() {
+      Circle()
+        .width(8)
+        .height(8)
+        .fill(proxyStateColor(this.proxyState, this.isDark))
+      if (this.proxyMode === ProxyMode.CHAINED) {
+        Circle()
+          .width(4)
+          .height(4)
+          .fill(proxyStateColor(this.proxyState, this.isDark))
+          .margin({ left: 3 })
+      }
+    }
+    .alignItems(VerticalAlign.Center)
+    .accessibilityText('代理状态 ' + proxyStateLabel(this.proxyState) +
+      (this.proxyMode === ProxyMode.CHAINED ? '，链式模式' : ''))
+  }
+
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      Column() {
-        // 24vp crisp circular account badge.
-        Stack({ alignContent: Alignment.Center }) {
-          Text(this.activeProfileBadge)
-            .fontSize(FONT_CAPTION)
-            .fontWeight(WEIGHT_BOLD)
-            .fontColor('#FFFFFF')
-            .maxLines(1)
-        }
-        .width(24)
-        .height(24)
-        .borderRadius(12)
-        .backgroundColor(this.activeProfileAccent)
-        .accessibilityText('当前账号徽标 ' + this.activeProfileBadge)
-
-        // 8vp proxy status dot, plus a tiny 4vp dot when chained.
+      if (this.expanded) {
+        // Expanded: badge + account name + route summary + chevron.
         Row() {
-          Circle()
-            .width(8)
-            .height(8)
-            .fill(proxyStateColor(this.proxyState, this.isDark))
-          if (this.proxyMode === ProxyMode.CHAINED) {
-            Circle()
-              .width(4)
-              .height(4)
-              .fill(proxyStateColor(this.proxyState, this.isDark))
-              .margin({ left: 3 })
+          this.badgeCircle()
+          Column() {
+            Text(this.activeProfileName + ' 🇺🇸')
+              .fontSize(FONT_BODY_SM)
+              .fontWeight(WEIGHT_SEMI)
+              .fontColor(this.palette().textPrimary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(pillRouteSummary(this.proxyState, this.proxyMode, this.activeDelayMs))
+              .fontSize(FONT_CAPTION)
+              .fontColor(this.palette().textSecondary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .margin({ top: 3 })
           }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+          .margin({ left: 8 })
+
+          Text('❯')
+            .fontSize(FONT_BODY_SM)
+            .fontWeight(WEIGHT_BOLD)
+            .fontColor(this.palette().textMuted)
+            .margin({ left: 4 })
         }
-        .margin({ top: 7 })
+        .width('100%')
+        .height('100%')
+        .padding({ left: 10, right: 10 })
         .alignItems(VerticalAlign.Center)
-        .accessibilityText('代理状态 ' + proxyStateLabel(this.proxyState) +
-          (this.proxyMode === ProxyMode.CHAINED ? '，链式模式' : ''))
+      } else {
+        // Collapsed: 24vp badge over the 8vp proxy status dot.
+        Column() {
+          this.badgeCircle()
+          Row() {
+            this.statusDotRow()
+          }
+          .margin({ top: 7 })
+        }
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
       }
-      .justifyContent(FlexAlign.Center)
-      .alignItems(HorizontalAlign.Center)
     }
-    .width(PILL_WIDTH_VP)
+    .width(this.expanded ? PILL_EXPANDED_WIDTH_VP : PILL_WIDTH_VP)
     .height(PILL_HEIGHT_VP)
     .borderRadius({
       topLeft: 20,
@@ -189,13 +289,17 @@ export struct EdgeControlPill {
     // Dock to the right edge regardless of parent alignment.
     .position({ x: '100%', y: this.fabTopVp })
     .markAnchor({ x: '100%', y: 0 })
-    // Single tap opens the Control Hub immediately.
+    // 1st tap expands; 2nd tap opens the Control Hub.
     .onClick(() => {
-      this.onOpenHub();
+      this.handleTap();
     })
-    .accessibilityText('控制悬浮条，当前 ' + this.activeProfileName + '，' +
-      pillRouteSummary(this.proxyState, this.proxyMode, this.activeDelayMs) +
-      '，点击打开控制中枢')
+    .accessibilityText(this.expanded
+      ? '控制悬浮条已展开，当前 ' + this.activeProfileName + '，' +
+        pillRouteSummary(this.proxyState, this.proxyMode, this.activeDelayMs) +
+        '，再次点击打开控制中枢'
+      : '控制悬浮条，当前 ' + this.activeProfileName + '，' +
+        pillRouteSummary(this.proxyState, this.proxyMode, this.activeDelayMs) +
+        '，点击展开')
     .gesture(
       PanGesture({ direction: PanDirection.Vertical, distance: 5 })
         .onActionStart((event: GestureEvent) => {

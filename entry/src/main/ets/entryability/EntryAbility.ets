@@ -135,6 +135,34 @@ export default class EntryAbility extends UIAbility {
       this.applyDarkModeChrome(isDark);
       appLogger.info(TAG, 'dark mode updated: ' + (isDark ? 'dark' : 'light'));
     }
+    // Some configuration changes (rotation / desktop mode) can restore the
+    // system bars — re-assert the full-immersive chrome every time.
+    this.reapplyWindowChrome();
+  }
+
+  onWindowStageRestore(windowStage: window.WindowStage): void {
+    // Restored from a saved state: re-acquire the window and re-assert
+    // edge-to-edge + hidden system bars before content renders again.
+    let windowClass: window.Window | null = null;
+    try {
+      windowClass = windowStage.getMainWindowSync();
+    } catch (err) {
+      appLogger.errorObject(TAG, 'restore getMainWindowSync exception', err as Object);
+    }
+    if (windowClass !== null) {
+      this.mainWindow = windowClass;
+      this.publishWindowMetrics(windowClass);
+      this.publishAvoidAreaInsets(windowClass);
+      this.subscribeWindowListeners(windowClass);
+      this.applyWindowChrome(windowClass);
+    }
+    appLogger.info(TAG, 'ability onWindowStageRestore');
+  }
+
+  onForeground(): void {
+    // Coming back from background: the system may have re-shown the status
+    // bar / navigation indicator, so re-apply the immersive chrome.
+    this.reapplyWindowChrome();
   }
 
   onWindowStageDestroy(): void {
@@ -363,12 +391,12 @@ export default class EntryAbility extends UIAbility {
 
   /**
    * Pre-first-frame chrome: edge-to-edge layout, dark-mode window background
-   * (no white flash), transparent system bars, hidden window decor.
+   * (no white flash), hidden status/navigation bars, hidden window decor.
    *
-   * setWindowLayoutFullScreen(true) makes HarmonyOS draw under the status /
-   * navigation bars. The page then owns the ONLY safe-area padding (passed to
-   * MuseWebHost as topInsetVp/bottomInsetVp), eliminating the old double
-   * black bars caused by both the window and the page insetting content.
+   * setWindowLayoutFullScreen(true) + applyImmersiveBars() make HarmonyOS
+   * hand the whole screen to the page: the top status bar and the bottom
+   * gesture indicator (小白条) are both hidden, so the Web host renders
+   * 100% edge-to-edge without any top/bottom padding.
    */
   private applyWindowChrome(windowClass: window.Window): void {
     const isDark: boolean = this.resolveIsDarkMode();
@@ -385,6 +413,9 @@ export default class EntryAbility extends UIAbility {
     } catch (err) {
       appLogger.errorObject(TAG, 'setWindowLayoutFullScreen exception', err as Object);
     }
+    // True full-immersive: hide the top status bar and the bottom gesture
+    // indicator (小白条) so the web host owns every pixel of the screen.
+    this.applyImmersiveBars(windowClass);
     this.applySystemBarProperties(windowClass, isDark);
     // Hide the system-drawn window decor (title bar) — it overlaps the
     // status bar row on phones and is meaningless for a full-bleed web host.
@@ -401,6 +432,52 @@ export default class EntryAbility extends UIAbility {
         appLogger.errorObject(TAG, 'setWindowDecorHeight exception', err as Object);
       }
     }
+  }
+
+  /**
+   * Hides the top status bar and the bottom navigation indicator (小白条).
+   * Each call is guarded twice — a synchronous try/catch for unsupported
+   * device types and a Promise `.catch` for asynchronous rejection — so a
+   * device that does not expose these bars can never crash the ability.
+   */
+  private applyImmersiveBars(windowClass: window.Window): void {
+    if (deviceInfo.deviceType === '2in1') {
+      return;
+    }
+    try {
+      windowClass.setSpecificSystemBarEnabled('status', false)
+        .catch((err: BusinessError) => {
+          appLogger.errorObject(TAG, 'hide status bar failed: ' + err.message, err);
+        });
+    } catch (err) {
+      appLogger.errorObject(TAG, 'hide status bar exception', err as Object);
+    }
+    try {
+      windowClass.setSpecificSystemBarEnabled('navigationIndicator', false)
+        .catch((err: BusinessError) => {
+          appLogger.errorObject(TAG, 'hide navigation indicator failed: ' + err.message, err);
+        });
+    } catch (err) {
+      appLogger.errorObject(TAG, 'hide navigation indicator exception', err as Object);
+    }
+    // Defensive fallback: an empty name list disables both system bars.
+    try {
+      windowClass.setWindowSystemBarEnable([])
+        .catch((err: BusinessError) => {
+          appLogger.errorObject(TAG, 'setWindowSystemBarEnable([]) failed: ' + err.message, err);
+        });
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setWindowSystemBarEnable([]) exception', err as Object);
+    }
+  }
+
+  /** Re-applies the full window chrome if the main window already exists. */
+  private reapplyWindowChrome(): void {
+    const windowClass: window.Window | null = this.mainWindow;
+    if (windowClass === null) {
+      return;
+    }
+    this.applyWindowChrome(windowClass);
   }
 
   /** Transparent system bars with content color following the theme. */

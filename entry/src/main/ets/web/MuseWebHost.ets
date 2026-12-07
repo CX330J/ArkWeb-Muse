@@ -237,8 +237,10 @@ export struct MuseWebHost {
         .height('100%')
         // Match the theme surface so cold loads never flash white in dark mode.
         .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
-        // Keep content clear of the top bar and the bottom system bar.
-        .padding({ top: this.topInsetVp, bottom: this.bottomInsetVp })
+        // True edge-to-edge: the ability hides both the status bar and the
+        // bottom navigation indicator, so the Web surface must NOT inset
+        // itself — any padding here would re-introduce black bars.
+        .padding(0)
         // --- core access switches ---
         .javaScriptAccess(true)
         .domStorageAccess(true)
@@ -389,7 +391,7 @@ export struct MuseWebHost {
           .height(2)
           .backgroundColor('#4F6EF7')
           .borderRadius(1)
-          .margin({ top: this.topInsetVp })
+          .margin({ top: 0 })
       }
     }
     .width('100%')

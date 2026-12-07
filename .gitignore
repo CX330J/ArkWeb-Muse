@@ -45,3 +45,7 @@ local.properties
 *.log
 .DS_Store
 Thumbs.db
+
+# ===== IDE artifacts =====
+.idea/
+.clang-tidy
