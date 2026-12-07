@@ -4,7 +4,7 @@
  * the light/dark palette completeness.
  */
 import { describe, it, expect } from '@ohos/hypium';
-import { clampFabTop, pillRingColor } from '../main/ets/ui/shell/EdgeControlPill';
+import { clampFabTop, formatShortPillName, pillRingColor } from '../main/ets/ui/shell/EdgeControlPill';
 import {
   buildMobileUserAgent,
   clampNumberInRange,
@@ -128,6 +128,26 @@ export default function uiAccountsHelpersTest() {
         .assertEqual(pillRingColor(ProxyRuntimeState.RUNNING, ProxyMode.CHAINED));
       expect(pillRingColor(ProxyRuntimeState.IDLE, ProxyMode.DIRECT))
         .assertEqual(pillRingColor(ProxyRuntimeState.IDLE, ProxyMode.DIRECT));
+    });
+
+    // ---------- formatShortPillName ----------
+
+    it('formatShortPillName_defaultMuseUsesBadgeDigits', 0, () => {
+      // Default "Muse · US-N" accounts collapse to "Muse N" via the badge.
+      expect(formatShortPillName('M1', 'Muse · US-1')).assertEqual('Muse 1');
+      expect(formatShortPillName('M2', 'Muse · US-2')).assertEqual('Muse 2');
+      expect(formatShortPillName('M12', 'Muse · US-12')).assertEqual('Muse 12');
+      // Badge digits win even if the stored name drifted.
+      expect(formatShortPillName('M3', 'Muse · US-9')).assertEqual('Muse 3');
+    });
+
+    it('formatShortPillName_incognitoAndCustomRename', 0, () => {
+      // Incognito always reads 无痕, regardless of the stored name.
+      expect(formatShortPillName('IG', '无痕会话')).assertEqual('无痕');
+      expect(formatShortPillName('无', 'Incognito · US')).assertEqual('无痕');
+      // Custom renames are kept but trimmed cleanly to 10 characters.
+      expect(formatShortPillName('M1', '工作')).assertEqual('工作');
+      expect(formatShortPillName('W', 'Work Account Long Name')).assertEqual('Work Accou');
     });
 
     // ---------- validateMobileFingerprintDraft ----------
