@@ -97,6 +97,10 @@ export struct ControlHubSheet {
   };
   onToggleProxy: (enable: boolean) => void = (enable: boolean): void => {
   };
+  /**
+   * Retained for caller compatibility (the header 隐 button was removed —
+   * incognito is reachable from the Accounts tab); intentionally unused.
+   */
   onOpenIncognito: () => void = (): void => {
   };
   onClose: () => void = (): void => {
@@ -264,15 +268,6 @@ export struct ControlHubSheet {
           this.navButton('后退', '‹', this.webLoadState.canGoBack, WebNavCommand.BACK)
           this.navButton('前进', '›', this.webLoadState.canGoForward, WebNavCommand.FORWARD)
           this.navButton('刷新', '↻', !this.webLoadState.isLoading, WebNavCommand.RELOAD)
-          HubIconButton({
-            label: '无痕模式',
-            iconText: '隐',
-            glyphSize: 14,
-            isDark: this.isDark,
-            onTapped: (): void => {
-              this.onOpenIncognito();
-            }
-          })
           HubIconButton({
             label: '关闭控制中枢',
             iconText: '✕',

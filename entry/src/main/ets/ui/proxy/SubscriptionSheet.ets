@@ -1,18 +1,19 @@
 /**
  * SubscriptionSheet.ets — multi-subscription manager sheet for Tab 2.
  *
- * Lists SubscriptionRecord cards (name / node count / updated time / 启用
- * badge / 更新 · 启用 · 删除) and an add-subscription form that accepts BOTH
- * a 订阅链接 URL and pasted YAML / node-URI payload, with loading state and
- * error banner. Crisp titles only — no helper paragraphs.
+ * Lists SubscriptionRecord cards as one compact horizontal row (bold name +
+ * node-count caption on the left, inline 更新 · 启用 · 删除 actions on the
+ * right; the subtle green border already marks the active subscription) and
+ * an add-subscription form that accepts BOTH a 订阅链接 URL and pasted YAML /
+ * node-URI payload, with loading state and error banner. Crisp titles only —
+ * no helper paragraphs.
  */
 
 import {
   SubscriptionRecord
 } from '../../contracts/ProxyContracts';
 import {
-  ProxyUiColors,
-  formatUpdatedTime
+  ProxyUiColors
 } from './ProxyUiModels';
 import {
   MIN_TOUCH_VP,
@@ -48,11 +49,6 @@ export struct SubscriptionSheet {
   @State inputPaste: string = '';
   @State submitting: boolean = false;
   @State errorText: string = '';
-  private nowMs: number = 0;
-
-  aboutToAppear(): void {
-    this.nowMs = Date.now();
-  }
 
   private async validateAndSubmit(): Promise<void> {
     const name: string = this.inputName.trim();
@@ -100,74 +96,66 @@ export struct SubscriptionSheet {
 
   @Builder
   subscriptionCard(record: SubscriptionRecord) {
-    Column({ space: 8 }) {
-      Row({ space: 8 }) {
+    Row({ space: 8 }) {
+      // Left: bold name + concise node-count caption (hugs available width).
+      Column({ space: 2 }) {
         Text(record.name)
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.text(isSubDark()))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-        if (record.active && record.id === this.activeSubscriptionId) {
-          Text('启用')
-            .fontSize(11)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#FFFFFF')
-            .backgroundColor(ProxyUiColors.success(isSubDark()))
-            .borderRadius(8)
-            .padding({ left: 8, right: 8, top: 2, bottom: 2 })
-        }
+          .width('100%')
+        Text(record.nodeCount.toString() + ' 个节点')
+          .fontSize(12)
+          .fontColor(ProxyUiColors.textSecondary(isSubDark()))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
       }
-      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
 
-      Text(record.nodeCount.toString() + ' 个节点 · '
-        + formatUpdatedTime(record.updatedAt, this.nowMs))
-        .fontSize(12)
-        .fontColor(ProxyUiColors.textSecondary(isSubDark()))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width('100%')
-
-      Row({ space: 6 }) {
+      // Right: compact inline actions in a single tight row.
+      Row({ space: 4 }) {
         Button('更新')
-          .fontSize(13)
+          .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.primary(isSubDark()))
           .backgroundColor(ProxyUiColors.primarySoft(isSubDark()))
-          .borderRadius(10)
-          .height(36)
-          .layoutWeight(1)
+          .borderRadius(8)
+          .height(30)
+          .padding({ left: 10, right: 10 })
           .enabled(!this.submitting)
           .onClick(() => this.onRefreshSubscription(record.id))
 
         if (!record.active) {
           Button('启用')
-            .fontSize(13)
+            .fontSize(12)
             .fontWeight(FontWeight.Medium)
-            .fontColor('#FFFFFF')
-            .backgroundColor(ProxyUiColors.chipSelected(isSubDark()))
-            .borderRadius(10)
-            .height(36)
-            .layoutWeight(1)
+            .fontColor(ProxyUiColors.success(isSubDark()))
+            .backgroundColor(Color.Transparent)
+            .borderRadius(8)
+            .height(30)
+            .padding({ left: 8, right: 8 })
             .onClick(() => this.onActivateSubscription(record.id))
         }
 
         Button('删除')
-          .fontSize(13)
+          .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.danger(isSubDark()))
           .backgroundColor(ProxyUiColors.dangerSoft(isSubDark()))
-          .borderRadius(10)
-          .height(36)
-          .layoutWeight(1)
+          .borderRadius(8)
+          .height(30)
+          .padding({ left: 10, right: 10 })
           .onClick(() => this.onDeleteSubscription(record.id))
       }
-      .width('100%')
+      .alignItems(VerticalAlign.Center)
     }
     .width('100%')
-    .padding(14)
-    .borderRadius(14)
+    .padding({ left: 14, right: 10, top: 8, bottom: 8 })
+    .borderRadius(12)
     .backgroundColor(ProxyUiColors.field(isSubDark()))
     .border({
       width: record.active ? 1.5 : 1,

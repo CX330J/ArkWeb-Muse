@@ -5,9 +5,10 @@
  * 1. Collapsed: a 34x38 handle containing ONLY a 26vp circular account
  *    badge ("M1") wrapped in a 2.5vp status ring. The ring color encodes
  *    the proxy runtime state + routing mode (see pillRingColor).
- * 2. 1st tap expands the capsule to 136x42, revealing the ringed badge,
- *    a concise account name ("Muse 1" / "Muse 2" / "无痕"), the live route
- *    summary and a chevron. It auto-collapses after 3500ms if untouched.
+ * 2. 1st tap expands the capsule to a content-hugging 42vp row (auto width,
+ *    capped at 140vp), revealing the ringed badge, a concise account name
+ *    ("Muse 1" / "Muse 2" / "无痕"), the live route summary and a chevron.
+ *    It auto-collapses after 3500ms if untouched.
  * 3. 2nd tap (while expanded) cancels the timer, collapses the capsule and
  *    opens the Control Hub.
  * 4. Vertical drag repositions the pill; the position is committed on drag
@@ -30,8 +31,8 @@ import {
 const PILL_HEIGHT_VP: number = 42;
 /** Width of the docked collapsed pill (vp). */
 const PILL_WIDTH_VP: number = 34;
-/** Width of the expanded pill showing account + route summary (vp). */
-const PILL_EXPANDED_WIDTH_VP: number = 136;
+/** Max width of the expanded pill; actual width hugs its content (vp). */
+const PILL_EXPANDED_MAX_WIDTH_VP: number = 140;
 /** Collapsed pill height (vp). */
 const PILL_COLLAPSED_HEIGHT_VP: number = 38;
 /** Expanded pill height (vp). */
@@ -209,7 +210,7 @@ export struct EdgeControlPill {
   };
 
   @State private fabTopVp: number = 120;
-  /** False = 34vp ringed-badge handle, true = 136vp account/summary pill. */
+  /** False = 34vp ringed-badge handle, true = content-hugging summary pill. */
   @State private expanded: boolean = false;
 
   private dragStartTopVp: number = 120;
@@ -302,7 +303,9 @@ export struct EdgeControlPill {
     Stack({ alignContent: Alignment.Center }) {
       if (this.expanded) {
         // Expanded: ringed badge + concise account name + route + chevron.
-        Row() {
+        // No layoutWeight on the text column — the row hugs its content and
+        // the chevron sits 8vp after the text (no dead gap in between).
+        Row({ space: 8 }) {
           this.badgeCircle()
           Column() {
             Text(formatShortPillName(this.activeProfileBadge, this.activeProfileName))
@@ -319,25 +322,26 @@ export struct EdgeControlPill {
               .margin({ top: 1 })
           }
           .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-          .margin({ left: 8 })
 
           Text('❯')
             .fontSize(11)
             .fontWeight(WEIGHT_BOLD)
             .fontColor(this.palette().textMuted)
-            .margin({ left: 4 })
         }
-        .width('100%')
-        .height('100%')
-        .padding({ left: 6, right: 8 })
+        .height(PILL_EXPANDED_HEIGHT_VP)
+        .padding({ left: 8, right: 10 })
         .alignItems(VerticalAlign.Center)
+        .constraintSize({ maxWidth: PILL_EXPANDED_MAX_WIDTH_VP })
       } else {
         // Collapsed: the ringed badge alone — no separate status dot.
-        this.badgeCircle()
+        Column() {
+          this.badgeCircle()
+        }
+        .width(PILL_WIDTH_VP)
+        .height(PILL_COLLAPSED_HEIGHT_VP)
+        .justifyContent(FlexAlign.Center)
       }
     }
-    .width(this.expanded ? PILL_EXPANDED_WIDTH_VP : PILL_WIDTH_VP)
     .height(this.expanded ? PILL_EXPANDED_HEIGHT_VP : PILL_COLLAPSED_HEIGHT_VP)
     .borderRadius({
       topLeft: this.expanded ? PILL_EXPANDED_RADIUS_VP : PILL_COLLAPSED_RADIUS_VP,
