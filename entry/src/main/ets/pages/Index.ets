@@ -16,6 +16,7 @@ import {
   DEEP_LINK_URL, INSET_BOTTOM_VP, INSET_TOP_VP, IS_DARK_MODE,
   SCREEN_HEIGHT_VP, SCREEN_WIDTH_VP
 } from '../core/constants/StorageKeys';
+import { NOTIFICATION_ROUTE_KEY } from '../core/notifications/NotificationModels';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
 import { HubTab } from '../ui/hub/ControlHubSheet';
 import { setProxyUiDark } from '../ui/proxy/ProxyUiModels';
@@ -43,8 +44,10 @@ struct Index {
   @StorageProp(SCREEN_WIDTH_VP) private screenWidthVp: number = 400;
   @StorageProp(SCREEN_HEIGHT_VP) private screenHeightVp: number = 800;
   @StorageProp(DEEP_LINK_URL) @Watch('onDeepLinkChanged') private deepLinkUrl: string = '';
+  /** Pending notification click-through written by EntryAbility. */
+  @StorageProp(NOTIFICATION_ROUTE_KEY) @Watch('onNotificationRouteChanged') private notificationRouteJson: string = '';
 
-  @State private ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
+  @State @Watch('onUiChanged') private ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
   @State private webLoadState: WebLoadState = emptyWebLoadState();
   @State private hubVisible: boolean = false;
   @State private hubTab: HubTab = HubTab.ACCOUNTS;
@@ -84,7 +87,12 @@ struct Index {
     }
   }
 
-  onPageShow(): void { this.coordinator.onPageShow(); }
+  onPageShow(): void {
+    this.coordinator.onPageShow();
+    // Deferred permission UX: the system dialog is only legal after the UI
+    // has loaded, so the first page show is the earliest safe point.
+    this.coordinator.ensureNotificationPermissionOnFirstShow();
+  }
 
   onPageHide(): void { this.coordinator.onPageHide(); }
 
@@ -110,6 +118,27 @@ struct Index {
       this.coordinator.loadUrl(this.deepLinkUrl);
       AppStorage.setOrCreate(DEEP_LINK_URL, '');
     }
+  }
+
+  private onNotificationRouteChanged(): void { this.tryRouteNotification(); }
+
+  /**
+   * Cold-start notification taps are written to AppStorage before this page
+   * exists, so the @StorageProp watch may not fire. Retry whenever a fresh
+   * snapshot arrives until the coordinator is initialized.
+   */
+  private onUiChanged(): void { this.tryRouteNotification(); }
+
+  private tryRouteNotification(): void {
+    if (this.notificationRouteJson.length === 0 || !this.ui.initialized) {
+      return;
+    }
+    const routeJson: string = this.notificationRouteJson;
+    // Consume first so a failed route can never loop forever.
+    AppStorage.setOrCreate(NOTIFICATION_ROUTE_KEY, '');
+    this.coordinator.handleNotificationRoute(routeJson).catch((err: Error): void => {
+      console.error('notification route failed: ' + err.message);
+    });
   }
 
   private sendNav(command: WebNavCommand): void {

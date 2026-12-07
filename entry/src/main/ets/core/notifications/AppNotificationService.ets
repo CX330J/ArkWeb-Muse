@@ -1,61 +1,82 @@
 /**
- * AppNotificationService.ets — native HarmonyOS notification bridge.
+ * AppNotificationService.ets — native HarmonyOS notification bridge (Phase A).
  *
- * Two jobs:
- *  1. Ask once per session for notification permission (best-effort — a
- *     denial never breaks the app).
- *  2. Publish notifications that deep-link back into EntryAbility when
- *     tapped. Web `window.Notification` calls (via WEB_NOTIFICATION_BRIDGE_JS
- *     → museNotifyBridge → AppCoordinator.handleWebNotification) and
- *     background task completions both land here.
+ * Responsibilities:
+ *  1. Publish structured NotificationPayloads with per-kind SlotType,
+ *     per-profile grouping, badge numbers, appMessageId dedup and a
+ *     per-(profileId, sessionId, url) WantAgent carrying routing parameters.
+ *  2. Keep the legacy publishNotification(title, text, tag) API working by
+ *     delegating into publishPayload().
+ *  3. Deferred permission UX: ask at most once (persisted), retry only when
+ *     the system dialog was not ready, and guide the user to the system
+ *     notification settings after a denial.
+ *  4. Clear a profile's notifications / badge when the user returns to the app.
  *
- * Deterministic ids: a non-empty tag hashes to a stable positive 32-bit id,
- * so repeated alerts from the same page/tag update the existing notification
- * instead of spamming the shade. Untagged notifications use a rolling
- * counter.
- *
- * API verified against the API 26 SDK:
+ * API surface verified against the local API 26 SDK d.ts:
  *  - notificationManager.isNotificationEnabled(): Promise<boolean>
  *  - notificationManager.requestEnableNotification(context): Promise<void>
  *  - notificationManager.publish(request): Promise<void>
- *  - NotificationRequest.notificationSlotType: notificationManager.SlotType
- *  - ContentType.NOTIFICATION_CONTENT_BASIC_TEXT + normal: { title, text }
+ *  - notificationManager.cancel(id): Promise<void>
+ *  - notificationManager.cancelGroup(groupName): Promise<void>
+ *  - notificationManager.setBadgeNumber(badgeNumber): Promise<void>
+ *  - notificationManager.openNotificationSettingsWithResult(context) (API 26)
+ *  - notificationManager.openNotificationSettings(context) (API 13 fallback)
+ *  - NotificationRequest: id, notificationSlotType, content, wantAgent,
+ *    groupName, isAlertOnce, badgeNumber, appMessageId
+ *  - Want.parameters: Record<string, Object>
  */
 import { common, wantAgent, WantAgent, Want } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
+import { IPreferencesStore } from '../../contracts/CoreContracts';
+import {
+  NotificationKind,
+  NotificationPayload,
+  notificationGroupName,
+  notificationHash,
+  notificationIdForPayload,
+  notificationIdForSession
+} from './NotificationModels';
 
-/** Request code for the notification-tap WantAgent. */
+/** Preference key: the user already answered the system permission dialog. */
+const PERMISSION_ASKED_KEY: string = 'notif.permission_asked';
+/** Fallback request code when a hash somehow yields 0. */
 const WANT_AGENT_REQUEST_CODE: number = 0x3001;
-/** First id used for untagged (rolling-counter) notifications. */
+/** First id used for untagged (rolling-counter) legacy notifications. */
 const ROLLING_ID_START: number = 1000;
 /** Upper bound so ids stay in the positive signed 32-bit range. */
 const MAX_NOTIFICATION_ID: number = 2147483647;
+/** System error: the user rejected notification authorization. */
+const ERROR_NOTIFICATION_DISABLED: number = 1600004;
+/** System error: a notification dialog box is already displayed. */
+const ERROR_DIALOG_ALREADY_SHOWN: number = 1600013;
 
 /**
  * Stable positive 32-bit notification id for a tag (pure, unit-tested).
- * Empty tags return 0 — callers must then use the rolling counter instead.
+ * Kept for backwards compatibility; new code uses notificationIdForPayload.
  */
 export function notificationIdForTag(tag: string): number {
-  if (tag.length === 0) {
-    return 0;
-  }
-  let hash: number = 7;
-  for (let i = 0; i < tag.length; i++) {
-    hash = (hash * 31 + tag.charCodeAt(i)) % MAX_NOTIFICATION_ID;
-  }
-  return hash === 0 ? 1 : hash;
+  return notificationHash(tag);
 }
 
 export class AppNotificationService {
+  /** In-memory guard so a denial is never re-prompted this session. */
   private permissionPrompted: boolean = false;
   private nextRollingId: number = ROLLING_ID_START;
-  private cachedAgent: WantAgent | null = null;
+  private readonly agentCache: Map<string, WantAgent> = new Map<string, WantAgent>();
+  private readonly trackedIds: Map<string, Array<number>> = new Map<string, Array<number>>();
 
   /**
-   * Ensures notification permission. Prompts the user at most once per
-   * session; a denial is non-fatal and simply returns false.
+   * Deferred permission UX. Returns true when notifications are enabled.
+   *
+   * Only calls requestEnableNotification() when the user has never answered
+   * (persisted `notif.permission_asked`). A denial (1600004) or an already
+   * visible dialog (1600013) counts as answered and is persisted; any other
+   * failure (UI not loaded yet, service unavailable) is retryable on the next
+   * onPageShow().
    */
-  async ensurePermission(context: common.UIAbilityContext): Promise<boolean> {
+  async ensurePermissionOnce(context: common.UIAbilityContext,
+    prefs: IPreferencesStore | null): Promise<boolean> {
     try {
       if (await notificationManager.isNotificationEnabled()) {
         return true;
@@ -63,32 +84,72 @@ export class AppNotificationService {
     } catch (err) {
       return false;
     }
-    if (this.permissionPrompted) {
+    let asked: boolean = this.permissionPrompted;
+    if (!asked && prefs !== null) {
+      try {
+        asked = prefs.getBoolean(PERMISSION_ASKED_KEY, false);
+      } catch (err) {
+        asked = false;
+      }
+    }
+    if (asked) {
       return false;
     }
-    this.permissionPrompted = true;
     try {
       await notificationManager.requestEnableNotification(context);
+      this.permissionPrompted = true;
+      await this.persistAsked(prefs);
       return await notificationManager.isNotificationEnabled();
     } catch (err) {
-      // User denied or the system dialog is unavailable — best-effort only.
+      const code: number = this.errCode(err);
+      const userDecided: boolean = code === ERROR_NOTIFICATION_DISABLED
+        || code === ERROR_DIALOG_ALREADY_SHOWN;
+      this.permissionPrompted = userDecided;
+      if (userDecided) {
+        await this.persistAsked(prefs);
+      }
       return false;
     }
   }
 
+  /** Legacy per-session permission prompt (no persistence). */
+  async ensurePermission(context: common.UIAbilityContext): Promise<boolean> {
+    return this.ensurePermissionOnce(context, null);
+  }
+
   /**
-   * Publishes a native notification that opens EntryAbility when tapped.
-   * Returns false when permission is missing or publish fails.
+   * Opens the system notification settings for this app. Prefers the API 26
+   * variant that reports the user's final setting; falls back to the API 13
+   * variant on devices that do not expose it.
    */
-  async publishNotification(context: common.UIAbilityContext, title: string,
-    text: string, tag?: string): Promise<boolean> {
-    const safeTitle: string = title.trim().length > 0 ? title.trim() : 'Muse';
-    const safeText: string = text.trim().length > 0 ? text.trim() : 'Muse Web';
+  async openSystemNotificationSettings(context: common.UIAbilityContext): Promise<void> {
     try {
-      const agent: WantAgent = await this.resolveWantAgent(context);
+      await notificationManager.openNotificationSettingsWithResult(context);
+      return;
+    } catch (err) {
+      // Fall through to the older API (801 capability-not-supported etc.).
+    }
+    try {
+      await notificationManager.openNotificationSettings(context);
+    } catch (err) {
+      // Settings UI unavailable — best-effort guidance only.
+    }
+  }
+
+  /**
+   * Publishes a structured payload. Returns false when permission is missing
+   * or the publish call fails; never throws into the UI.
+   */
+  async publishPayload(context: common.UIAbilityContext,
+    payload: NotificationPayload): Promise<boolean> {
+    const safeTitle: string = payload.title.trim().length > 0 ? payload.title.trim() : 'Muse';
+    const safeText: string = payload.body.trim().length > 0 ? payload.body.trim() : 'Muse Web';
+    const notificationId: number = notificationIdForPayload(payload);
+    try {
+      const agent: WantAgent = await this.resolveWantAgent(context, payload, notificationId);
       const request: notificationManager.NotificationRequest = {
-        id: this.resolveId(tag),
-        notificationSlotType: notificationManager.SlotType.SOCIAL_COMMUNICATION,
+        id: notificationId,
+        notificationSlotType: this.slotTypeForKind(payload.kind),
         content: {
           notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
           normal: {
@@ -97,9 +158,16 @@ export class AppNotificationService {
             additionalText: 'Muse Web'
           }
         },
-        wantAgent: agent
+        wantAgent: agent,
+        groupName: notificationGroupName(payload.profileId),
+        isAlertOnce: true,
+        // The system accumulates badgeNumber per publish; unread events show
+        // their count, every other event still raises the badge by one.
+        badgeNumber: payload.unreadCount > 0 ? payload.unreadCount : 1,
+        appMessageId: payload.eventId
       };
       await notificationManager.publish(request);
+      this.trackId(payload.profileId, notificationId);
       return true;
     } catch (err) {
       // Missing permission / publish rejection: never propagate to the UI.
@@ -107,36 +175,162 @@ export class AppNotificationService {
     }
   }
 
-  /** Tagged notifications update in place; untagged ones roll forward. */
-  private resolveId(tag?: string): number {
-    if (tag !== undefined && tag.length > 0) {
-      const id: number = notificationIdForTag(tag);
-      if (id > 0) {
-        return id;
-      }
-    }
-    const id: number = this.nextRollingId;
-    this.nextRollingId = this.nextRollingId >= MAX_NOTIFICATION_ID ? ROLLING_ID_START : this.nextRollingId + 1;
-    return id;
+  /**
+   * Legacy API kept intact for existing callers (screening completion etc.).
+   * The tag becomes the session key so repeated alerts from the same tag
+   * update one notification instead of spamming the shade.
+   */
+  async publishNotification(context: common.UIAbilityContext, title: string,
+    text: string, tag?: string): Promise<boolean> {
+    const tagText: string = tag !== undefined ? tag : '';
+    const now: number = Date.now();
+    const payload: NotificationPayload = {
+      eventId: 'legacy:' + tagText + ':' + now.toString() + ':'
+        + this.nextRollingId.toString(),
+      source: 'local-task',
+      profileId: '',
+      sessionId: tagText,
+      messageId: tagText,
+      title: title,
+      body: text,
+      url: '',
+      kind: 'system',
+      silent: false,
+      unreadCount: 0,
+      timestamp: now
+    };
+    this.nextRollingId = this.nextRollingId >= MAX_NOTIFICATION_ID
+      ? ROLLING_ID_START : this.nextRollingId + 1;
+    return this.publishPayload(context, payload);
   }
 
-  /** Build (and cache) the WantAgent that reopens EntryAbility on tap. */
-  private async resolveWantAgent(context: common.UIAbilityContext): Promise<WantAgent> {
-    if (this.cachedAgent !== null) {
-      return this.cachedAgent;
+  /**
+   * Cancels every notification of a profile (group + individually tracked
+   * ids) and resets the app badge. Called when the app returns to the
+   * foreground or after a notification click routes the user.
+   */
+  async clearProfileNotifications(profileId: string): Promise<void> {
+    try {
+      await notificationManager.cancelGroup(notificationGroupName(profileId));
+    } catch (err) {
+      // No notifications in the group / permission missing.
     }
+    const ids: Array<number> | undefined = this.trackedIds.get(profileId);
+    if (ids !== undefined) {
+      for (let i = 0; i < ids.length; i++) {
+        try {
+          await notificationManager.cancel(ids[i]);
+        } catch (err) {
+          // Already dismissed by the user.
+        }
+      }
+      this.trackedIds.delete(profileId);
+    }
+    try {
+      await notificationManager.setBadgeNumber(0);
+    } catch (err) {
+      // Badge API unavailable — nothing else to do.
+    }
+  }
+
+  /** Cancels the notification a tag maps to (Web Notification close()). */
+  async cancelByTag(profileId: string, tag: string): Promise<void> {
+    const id: number = notificationIdForSession(profileId, tag);
+    try {
+      await notificationManager.cancel(id);
+    } catch (err) {
+      // Already dismissed / no such notification.
+    }
+    const ids: Array<number> | undefined = this.trackedIds.get(profileId);
+    if (ids !== undefined) {
+      const index: number = ids.indexOf(id);
+      if (index >= 0) {
+        ids.splice(index, 1);
+      }
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // internals
+  // --------------------------------------------------------------------------
+
+  private async persistAsked(prefs: IPreferencesStore | null): Promise<void> {
+    if (prefs === null) {
+      return;
+    }
+    try {
+      await prefs.putBoolean(PERMISSION_ASKED_KEY, true);
+    } catch (err) {
+      // Persistence is best-effort; the in-memory flag still prevents nagging.
+    }
+  }
+
+  private slotTypeForKind(kind: NotificationKind): notificationManager.SlotType {
+    if (kind === 'chat' || kind === 'approval') {
+      return notificationManager.SlotType.SOCIAL_COMMUNICATION;
+    }
+    if (kind === 'task') {
+      return notificationManager.SlotType.SERVICE_INFORMATION;
+    }
+    return notificationManager.SlotType.CONTENT_INFORMATION;
+  }
+
+  /**
+   * Builds (and caches) one WantAgent per (profileId, sessionId, url) with
+   * `muse.*` routing parameters consumed by EntryAbility.
+   */
+  private async resolveWantAgent(context: common.UIAbilityContext,
+    payload: NotificationPayload, notificationId: number): Promise<WantAgent> {
+    const key: string = payload.profileId + '|' + payload.sessionId + '|' + payload.url;
+    const cached: WantAgent | undefined = this.agentCache.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const parameters: Record<string, Object> = {
+      'muse.profileId': payload.profileId,
+      'muse.sessionId': payload.sessionId,
+      'muse.url': payload.url,
+      'muse.notificationId': notificationId,
+      'muse.action': 'open'
+    };
     const want: Want = {
       bundleName: context.abilityInfo.bundleName,
-      abilityName: context.abilityInfo.name
+      abilityName: context.abilityInfo.name,
+      parameters: parameters
     };
     const info: wantAgent.WantAgentInfo = {
       wants: [want],
       actionType: wantAgent.OperationType.START_ABILITY,
-      requestCode: WANT_AGENT_REQUEST_CODE,
+      requestCode: this.requestCodeFor(key),
       actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
     };
     const agent: WantAgent = await wantAgent.getWantAgent(info);
-    this.cachedAgent = agent;
+    this.agentCache.set(key, agent);
     return agent;
+  }
+
+  /** Stable positive request code per routing key. */
+  private requestCodeFor(key: string): number {
+    const hash: number = notificationHash(key);
+    return hash > 0 ? hash : WANT_AGENT_REQUEST_CODE;
+  }
+
+  private trackId(profileId: string, id: number): void {
+    let ids: Array<number> | undefined = this.trackedIds.get(profileId);
+    if (ids === undefined) {
+      ids = [];
+      this.trackedIds.set(profileId, ids);
+    }
+    if (ids.indexOf(id) < 0) {
+      ids.push(id);
+    }
+  }
+
+  private errCode(err: Object | null | undefined): number {
+    if (err === null || err === undefined) {
+      return 0;
+    }
+    const business: BusinessError = err as BusinessError;
+    return typeof business.code === 'number' ? business.code : 0;
   }
 }

@@ -59,64 +59,175 @@ const HOVER_FIX_JS_BODY: string =
 /**
  * `window.Notification` → native HarmonyOS notification bridge.
  *
- * Only activates when the native `museNotifyBridge` JS proxy is present
- * (registered by MuseWebHost). It then:
- *  - reports permission as granted and resolves requestPermission('granted');
- *  - routes `new Notification(title, opts)` into the native publisher;
- *  - watches document.title mutations and, while the page is hidden,
- *    forwards debounced title changes (Muse AI message alerts) as native
- *    notifications — ignoring empty or unchanged titles.
- * The script is site-agnostic and leaves the native Notification untouched
- * when the bridge is missing.
+ * STRICT ORIGIN SCOPE: injected only on `https://muse.ai` / `https://*.muse.ai`
+ * (scriptRules + a hostname guard inside the IIFE). Third-party OAuth / SSO
+ * pages must never see a replaced `window.Notification`.
+ *
+ * Behaviour:
+ *  - `new Notification(title, opts)` forwards a structured payload through
+ *    `bridge.notifyPayload(JSON)` (falling back to the legacy
+ *    `bridge.notify(title, body, tag)` while MuseWebHost still exposes only
+ *    the 3-arg form). `opts.onclick` is stored but NEVER invoked at
+ *    construction time — the page did not receive a user click.
+ *  - `Notification.permission` queries the real native permission through
+ *    `bridge.isEnabled()` (no unconditional 'granted' lie).
+ *  - `close()` asks the native side to cancel the matching tag.
+ *  - A title observer records a baseline, ignores the first 1500 ms after
+ *    load, only reports while backgrounded (`!isForeground()` or
+ *    `document.hidden`), and throttles 1500 ms/tag + 5000 ms/session.
+ *  - A read-only `window.WebSocket` Proxy observes `message` events and
+ *    reports terminal/alert metadata (`message.assistant`,
+ *    `delta.message_done`, terminal `task.status`, `approval_request`).
+ *    `delta.text_append` is explicitly ignored and NO message text, prompt
+ *    or token is ever logged or forwarded.
  */
 const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '(function(){try{' +
+  'var host=String(location.hostname||"").toLowerCase();' +
+  'if(!/(^|\\.)muse\\.ai$/.test(host)){return;}' +
   'var bridge=window.museNotifyBridge;' +
-  'if(!bridge||typeof bridge.notify!==\'function\'){return;}' +
-  'var notify=function(title,body,tag){try{' +
-  'bridge.notify(String(title||\'Muse\'),String(body||\'\'),String(tag||\'\'));' +
+  'if(!bridge){return;}' +
+  'var hasFn=function(name){try{return typeof bridge[name]==="function";}catch(e){return false;}};' +
+  'var safeText=function(v){return(v===undefined||v===null)?"":String(v);};' +
+  'var isEnabled=function(){try{return hasFn("isEnabled")?bridge.isEnabled()===true:true;}catch(e){return true;}};' +
+  'var isForeground=function(){try{return hasFn("isForeground")?bridge.isForeground()===true:false;}catch(e){return false;}};' +
+  'var permission=function(){return isEnabled()?"granted":"denied";};' +
+  'var eventSeq=0;' +
+  'var post=function(payload){try{' +
+  'if(hasFn("notifyPayload")){try{bridge.notifyPayload(JSON.stringify(payload));return;}catch(e){}}' +
+  'if(hasFn("notify")){bridge.notify(safeText(payload.title),safeText(payload.body),safeText(payload.tag));}' +
   '}catch(e){}};' +
-  'var grant=function(cb){try{if(typeof cb===\'function\'){cb(\'granted\');}}catch(e){}' +
-  'try{return Promise.resolve(\'granted\');}catch(e){return null;}};' +
+  'var buildPayload=function(title,body,tag,options){' +
+  'var opts=options||{};' +
+  'var data=(opts.data&&typeof opts.data==="object")?opts.data:{};' +
+  'var sessionId=safeText(tag||data.sessionId||data.session_id);' +
+  'var messageId=safeText(data.messageId||data.message_id);' +
+  'var url=safeText(data.url);' +
+  'var kind=safeText(data.kind);' +
+  'if(kind!=="chat"&&kind!=="task"&&kind!=="approval"&&kind!=="system"){kind="chat";}' +
+  'var unread=Number(data.unreadCount||data.unread_count||0);' +
+  'if(!isFinite(unread)||unread<0){unread=0;}' +
+  'eventSeq++;' +
+  'var now=Date.now();' +
+  'return{eventId:"web:"+sessionId+":"+messageId+":"+now.toString(36)+":"+eventSeq,' +
+  'source:"web-notification",profileId:"",sessionId:sessionId,messageId:messageId,' +
+  'title:safeText(title||"Muse"),body:safeText(body),url:url,kind:kind,' +
+  'silent:opts.silent===true,unreadCount:unread,timestamp:now,tag:safeText(tag)};' +
+  '};' +
   'var MuseNotification=function(title,options){' +
   'var opts=options||{};' +
-  'this.title=String(title||\'Muse\');' +
-  'this.body=String(opts.body||\'\');' +
-  'this.tag=String(opts.tag||\'\');' +
-  'this.onclick=null;this.onclose=null;this.onerror=null;' +
-  'notify(this.title,this.body,this.tag);' +
-  'if(typeof opts.onclick===\'function\'){try{opts.onclick.call(this);}catch(e){}}' +
+  'this.title=safeText(title||"Muse");' +
+  'this.body=safeText(opts.body);' +
+  'this.tag=safeText(opts.tag);' +
+  'this.data=opts.data;' +
+  'this.silent=opts.silent===true;' +
+  'this.onclick=(typeof opts.onclick==="function")?opts.onclick:null;' +
+  'this.onclose=null;this.onerror=null;this.__museClosed=false;' +
+  'post(buildPayload(this.title,this.body,this.tag,opts));' +
   '};' +
-  'MuseNotification.prototype.close=function(){};' +
+  'MuseNotification.prototype.close=function(){' +
+  'this.__museClosed=true;' +
+  'try{if(hasFn("cancel")){bridge.cancel(this.tag);}}catch(e){}' +
+  '};' +
   'MuseNotification.prototype.addEventListener=function(){};' +
   'MuseNotification.prototype.removeEventListener=function(){};' +
-  'MuseNotification.permission=\'granted\';' +
+  'MuseNotification.prototype.dispatchEvent=function(){return false;};' +
+  'try{Object.defineProperty(MuseNotification,"permission",{configurable:true,' +
+  'get:function(){return permission();}});}' +
+  'catch(e){MuseNotification.permission="granted";}' +
   'MuseNotification.maxActions=0;' +
-  'MuseNotification.requestPermission=function(cb){return grant(cb);};' +
-  'try{Object.defineProperty(window,\'Notification\',{' +
+  'MuseNotification.requestPermission=function(callback){' +
+  'try{if(typeof callback==="function"){callback(permission());}}catch(e){}' +
+  'try{return Promise.resolve(permission());}catch(e){return null;}' +
+  '};' +
+  'try{Object.defineProperty(window,"Notification",{' +
   'configurable:true,writable:true,value:MuseNotification});}' +
   'catch(e){window.Notification=MuseNotification;}' +
-  'var lastTitle=\'\';var timer=0;' +
-  'var check=function(){try{' +
-  'var title=String(document.title||\'\').replace(/^\\s+|\\s+$/g,\'\');' +
+  'var titleTag="page-title";' +
+  'var lastTitle="";var graceUntil=0;var titleTimer=0;' +
+  'var lastTagNotifyAt=0;var lastSessionNotifyAt=0;' +
+  'var checkTitle=function(){try{' +
+  'var now=Date.now();' +
+  'var title=safeText(document.title).replace(/^\\s+|\\s+$/g,"");' +
   'if(title.length===0||title===lastTitle){return;}' +
   'lastTitle=title;' +
-  'if(document.hidden===true){notify(title,\'\',\'page-title\');}' +
+  'if(now<graceUntil){return;}' +
+  'if(isForeground()&&document.hidden!==true){return;}' +
+  'if(now-lastTagNotifyAt<1500){return;}' +
+  'if(now-lastSessionNotifyAt<5000){return;}' +
+  'lastTagNotifyAt=now;lastSessionNotifyAt=now;' +
+  'post(buildPayload(title,"",titleTag,{data:{sessionId:titleTag,kind:"chat"}}));' +
   '}catch(e){}};' +
-  'var schedule=function(){try{' +
-  'if(timer){clearTimeout(timer);}' +
-  'timer=setTimeout(function(){timer=0;check();},800);' +
+  'var scheduleTitleCheck=function(){try{' +
+  'if(titleTimer){clearTimeout(titleTimer);}' +
+  'titleTimer=setTimeout(function(){titleTimer=0;checkTitle();},800);' +
   '}catch(e){}};' +
-  'var observe=function(){try{' +
-  'if(typeof MutationObserver!==\'function\'){return;}' +
+  'var installTitleObserver=function(){try{' +
+  'lastTitle=safeText(document.title).replace(/^\\s+|\\s+$/g,"");' +
+  'graceUntil=Date.now()+1500;' +
+  'if(typeof MutationObserver!=="function"){return;}' +
   'var target=document.head||document.documentElement;' +
   'if(!target){return;}' +
-  'var observer=new MutationObserver(function(){schedule();});' +
+  'var observer=new MutationObserver(function(){scheduleTitleCheck();});' +
   'observer.observe(target,{subtree:true,childList:true,characterData:true});' +
   '}catch(e){}};' +
-  'if(document.readyState===\'loading\'){' +
-  'document.addEventListener(\'DOMContentLoaded\',observe,{once:true});' +
-  '}else{observe();}' +
+  'if(document.readyState==="loading"){' +
+  'document.addEventListener("DOMContentLoaded",installTitleObserver,{once:true});' +
+  '}else{installTitleObserver();}' +
+  'var installWebSocketObserver=function(){try{' +
+  'var NativeWS=window.WebSocket;' +
+  'if(!NativeWS||NativeWS.__museObserved){return;}' +
+  'var readId=function(v){return(typeof v==="string"||typeof v==="number")?String(v):"";};' +
+  'var readText=function(v){return typeof v==="string"?v:"";};' +
+  'var terminal=function(status){return status==="completed"||status==="failed"' +
+  '||status==="errored"||status==="cancelled"||status==="canceled";};' +
+  'var handleMessage=function(raw){try{' +
+  'if(typeof raw!=="string"||raw.length===0||raw.length>65536){return;}' +
+  'var obj=JSON.parse(raw);' +
+  'if(!obj||typeof obj!=="object"){return;}' +
+  'var eventName=readText(obj.event)||readText(obj.type);' +
+  'if(eventName==="delta.text_append"){return;}' +
+  'var payload=(obj.payload&&typeof obj.payload==="object")?obj.payload:{};' +
+  'var sessionId=readId(payload.session_id)||readId(payload.sessionId)' +
+  '||readId(payload.conversation_id)||readId(obj.session_id)||readId(obj.sessionId);' +
+  'var messageId=readId(payload.message_id)||readId(payload.messageId)' +
+  '||readId(obj.message_id)||readId(obj.messageId);' +
+  'var status=readText(payload.status)||readText(obj.status);' +
+  'var kind="";var title="";var body="";' +
+  'if(eventName==="approval_request"||eventName==="approval.request"){' +
+  'kind="approval";title="Muse 待确认";body="有操作需要你的确认";' +
+  '}else if(eventName==="task.status"){' +
+  'if(!terminal(status)){return;}' +
+  'kind="task";title="Muse 任务";' +
+  'body=status==="completed"?"任务已完成":((status==="failed"||status==="errored")?"任务失败":"任务已取消");' +
+  '}else if(eventName==="message.assistant"||eventName==="delta.message_done"){' +
+  'kind="chat";title="Muse";body="Muse 有新回复";' +
+  '}else{return;}' +
+  'if(isForeground()&&document.hidden!==true){return;}' +
+  'var url="";' +
+  'try{url=String(location.href||"");}catch(e){url="";}' +
+  'var eventId="ws:"+eventName+":"+sessionId+":"+messageId+":"+status;' +
+  'post({eventId:eventId,source:"websocket",profileId:"",sessionId:sessionId,' +
+  'messageId:messageId,title:title,body:body,url:url,kind:kind,silent:false,' +
+  'unreadCount:0,timestamp:Date.now()});' +
+  '}catch(e){}};' +
+  'var Wrapped=new Proxy(NativeWS,{' +
+  'construct:function(target,args){' +
+  'var ws=new target(...args);' +
+  'try{ws.addEventListener("message",function(ev){handleMessage(ev&&ev.data);});}catch(e){}' +
+  'return ws;' +
+  '}' +
+  '});' +
+  'try{Wrapped.prototype=NativeWS.prototype;}catch(e){}' +
+  'var statics=["CONNECTING","OPEN","CLOSING","CLOSED"];' +
+  'for(var i=0;i<statics.length;i++){' +
+  'try{if(Wrapped[statics[i]]===undefined){Wrapped[statics[i]]=NativeWS[statics[i]];}}catch(e){}' +
+  '}' +
+  'try{Object.defineProperty(Wrapped,"__museObserved",{value:true});}' +
+  'catch(e){Wrapped.__museObserved=true;}' +
+  'window.WebSocket=Wrapped;' +
+  '}catch(e){}};' +
+  'installWebSocketObserver();' +
   '}catch(e){}})();';
 
 const SCROLL_PERF_JS_BODY: string =
@@ -166,22 +277,25 @@ export const HOVER_FIX_JS: string = HOVER_FIX_JS_BODY;
 export const SCROLL_PERF_JS: string = SCROLL_PERF_JS_BODY;
 
 /**
- * Native notification bridge shim for `window.Notification`. Registered on
- * every page (`scriptRules: ['*']`) because auth/SSO pages also announce
- * completion through the Web Notifications API.
+ * Native notification bridge shim for `window.Notification`.
+ *
+ * STRICTLY Muse origins only: `https://muse.ai` + `https://*.muse.ai`.
+ * Never `'*'` — third-party OAuth/SSO pages must keep the native
+ * `window.Notification` untouched. The IIFE additionally re-checks
+ * `location.hostname` as defense in depth.
  */
 export const WEB_NOTIFICATION_BRIDGE_JS: string = WEB_NOTIFICATION_BRIDGE_JS_BODY;
 
 /**
  * ScriptItem shape (component/web.d.ts WEB:3550): { script, scriptRules,
- * urlRegexRules? }. Returns the default enhancement set scoped to the Muse
- * web origins (plus the all-pages notification bridge).
+ * urlRegexRules? }. Returns the default enhancement set, every entry scoped
+ * to the Muse web origins (never an all-pages rule).
  */
 export function buildDefaultEnhancementScripts(): Array<ScriptItem> {
   const scripts: Array<ScriptItem> = [];
   scripts.push({ script: THEME_REPORT_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: HOVER_FIX_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: SCROLL_PERF_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
-  scripts.push({ script: WEB_NOTIFICATION_BRIDGE_JS, scriptRules: ['*'] });
+  scripts.push({ script: WEB_NOTIFICATION_BRIDGE_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   return scripts;
 }
