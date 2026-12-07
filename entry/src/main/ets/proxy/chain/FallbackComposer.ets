@@ -1,0 +1,293 @@
+/**
+ * FallbackComposer.ets — OpenWrt v3.1 4-pass host-aware fallback composer.
+ *
+ * Ports `webshare-subscription-v3.1.rb:353-488` (analysis-openwrt.md §2.6.2):
+ * - the healthy champion is pinned #1 (unless its host is degraded);
+ * - Pass 1: independent single-host servers first, alternating airports;
+ * - Pass 2: Trojan protocol diversity guarantee (if any Trojan exists);
+ * - Pass 3: shared-host round-robin, cap 4 healthy / 2 degraded slots per
+ *   shared host, distinct (port, regionCode) per shared host, at most
+ *   3 near + 1 remote per shared host;
+ * - Pass 4: fill remaining up to poolSize, demoting degraded hosts to tail.
+ *
+ * Result guarantees (measured in the source: 20 members / 20 distinct
+ * (server, port) / 17 distinct hostnames / 4 slots on the shared host).
+ */
+
+/** One candidate row fed to the composer. */
+export interface FallbackRow {
+  /** Chain (landing) name — the fallback group member. */
+  name: string;
+  /** Transit server hostname (the shared-host key). */
+  server: string;
+  port: number;
+  /** Region code used as the per-host country-diversity key. */
+  country: string;
+  /** Near-region node (HK/TW/JP/KR/SG). */
+  isNear: boolean;
+  /** Trojan transit (protocol diversity pass). */
+  isTrojan: boolean;
+  /** Chain health score (lower is better). */
+  healthScore: number;
+  /** Host currently degraded. */
+  degraded: boolean;
+  /** Airport (subscription source) for the alternation. */
+  airport: string;
+}
+
+/** Default pool size (§2.7: 20 members). */
+export const DEFAULT_POOL_SIZE = 20;
+/** Default shared-host cap (healthy). */
+export const DEFAULT_MAX_SLOTS_PER_SHARED_HOST = 4;
+/** Shared-host cap when the host is degraded. */
+export const DEFAULT_MAX_SLOTS_DEGRADED_HOST = 2;
+/** Max near slots per shared host (then one remote slot). */
+export const MAX_NEAR_PER_SHARED_HOST = 3;
+
+interface ComposerState {
+  chosen: Array<FallbackRow>;
+  chosenNames: Set<string>;
+  serverSlots: Map<string, number>;
+  serverPorts: Map<string, Set<number>>;
+  serverCountries: Map<string, Set<string>>;
+  serverNear: Map<string, number>;
+  serverRemote: Map<string, number>;
+}
+
+function newState(): ComposerState {
+  return {
+    chosen: [],
+    chosenNames: new Set<string>(),
+    serverSlots: new Map<string, number>(),
+    serverPorts: new Map<string, Set<number>>(),
+    serverCountries: new Map<string, Set<string>>(),
+    serverNear: new Map<string, number>(),
+    serverRemote: new Map<string, number>()
+  };
+}
+
+/**
+ * Admission lambda (port of `add_row`): dedup, slot cap, distinct
+ * (port, country) per shared host, and the ≤3 near + 1 remote shape.
+ */
+function tryAdmit(state: ComposerState, row: FallbackRow, maxSlots: number): boolean {
+  if (state.chosenNames.has(row.name)) {
+    return false;
+  }
+  const slots = state.serverSlots.has(row.server) ? state.serverSlots.get(row.server)! : 0;
+  if (slots >= maxSlots) {
+    return false;
+  }
+  let ports = state.serverPorts.get(row.server);
+  if (ports !== undefined && ports.has(row.port)) {
+    return false;
+  }
+  let countries = state.serverCountries.get(row.server);
+  if (countries !== undefined && countries.has(row.country)) {
+    return false;
+  }
+  // At most 3 near + 1 remote per shared host.
+  const nearCount = state.serverNear.has(row.server) ? state.serverNear.get(row.server)! : 0;
+  const remoteCount = state.serverRemote.has(row.server) ? state.serverRemote.get(row.server)! : 0;
+  if (row.isNear && nearCount >= MAX_NEAR_PER_SHARED_HOST) {
+    return false;
+  }
+  if (!row.isNear && remoteCount >= 1) {
+    return false;
+  }
+  state.chosen.push(row);
+  state.chosenNames.add(row.name);
+  state.serverSlots.set(row.server, slots + 1);
+  if (ports === undefined) {
+    ports = new Set<number>();
+    state.serverPorts.set(row.server, ports);
+  }
+  ports.add(row.port);
+  if (countries === undefined) {
+    countries = new Set<string>();
+    state.serverCountries.set(row.server, countries);
+  }
+  countries.add(row.country);
+  if (row.isNear) {
+    state.serverNear.set(row.server, nearCount + 1);
+  } else {
+    state.serverRemote.set(row.server, remoteCount + 1);
+  }
+  return true;
+}
+
+function slotsOf(state: ComposerState, server: string): number {
+  return state.serverSlots.has(server) ? state.serverSlots.get(server)! : 0;
+}
+
+function isSharedHost(rows: Array<FallbackRow>, server: string): boolean {
+  let count = 0;
+  for (const r of rows) {
+    if (r.server === server) {
+      count++;
+      if (count > 1) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Host slot cap: 4 healthy / 2 degraded (v3.1 semantics). */
+function maxSlotsFor(row: FallbackRow): number {
+  return row.degraded ? DEFAULT_MAX_SLOTS_DEGRADED_HOST : DEFAULT_MAX_SLOTS_PER_SHARED_HOST;
+}
+
+/**
+ * Compose the ordered fallback member list.
+ *
+ * @param rows all admissible chain candidates (one per minted chain)
+ * @param poolSize final member cap (default 20)
+ * @param maxSlotsPerSharedHost configured shared-host cap (default 4)
+ * @param championName chain to pin first (skipped when its host is degraded)
+ */
+export function composeFallbackOrder(rows: Array<FallbackRow>, poolSize?: number,
+  maxSlotsPerSharedHost?: number, championName?: string): Array<FallbackRow> {
+  const size = poolSize !== undefined && poolSize > 0 ? poolSize : DEFAULT_POOL_SIZE;
+  const state = newState();
+
+  // Champion pinning: healthy champion first.
+  if (championName !== undefined && championName.length > 0) {
+    for (const r of rows) {
+      if (r.name === championName) {
+        if (!r.degraded) {
+          tryAdmit(state, r, maxSlotsFor(r));
+        }
+        break;
+      }
+    }
+  }
+
+  // Classify shared vs independent hosts.
+  const sharedHosts: Set<string> = new Set<string>();
+  for (const r of rows) {
+    if (isSharedHost(rows, r.server)) {
+      sharedHosts.add(r.server);
+    }
+  }
+
+  // ---- Pass 1: independent single-host servers first, alternating airports.
+  const independent = rows.filter((r: FallbackRow): boolean => !sharedHosts.has(r.server));
+  // Alternate airports: bucket by airport, round-robin.
+  const byAirport: Map<string, Array<FallbackRow>> = new Map<string, Array<FallbackRow>>();
+  for (const r of independent) {
+    let bucket = byAirport.get(r.airport);
+    if (bucket === undefined) {
+      bucket = [];
+      byAirport.set(r.airport, bucket);
+    }
+    bucket.push(r);
+  }
+  const airportNames: Array<string> = [];
+  byAirport.forEach((bucket: Array<FallbackRow>, airport: string): void => {
+    airportNames.push(airport);
+  });
+  airportNames.sort();
+  // Health-order within each airport bucket.
+  for (const airport of airportNames) {
+    byAirport.get(airport)!.sort((a: FallbackRow, b: FallbackRow): number => a.healthScore - b.healthScore);
+  }
+  let airportCursor = 0;
+  let progress = true;
+  while (state.chosen.length < size && progress) {
+    progress = false;
+    for (let attempt = 0; attempt < airportNames.length && state.chosen.length < size; attempt++) {
+      const airport = airportNames[(airportCursor + attempt) % airportNames.length];
+      const bucket = byAirport.get(airport)!;
+      for (const r of bucket) {
+        if (tryAdmit(state, r, maxSlotsFor(r))) {
+          progress = true;
+          break;
+        }
+      }
+    }
+    airportCursor++;
+  }
+
+  // ---- Pass 2: Trojan protocol diversity guarantee.
+  const hasTrojan = rows.some((r: FallbackRow): boolean => r.isTrojan);
+  if (hasTrojan) {
+    const trojans = rows.filter((r: FallbackRow): boolean => r.isTrojan)
+      .sort((a: FallbackRow, b: FallbackRow): number => a.healthScore - b.healthScore);
+    for (const r of trojans) {
+      if (state.chosen.length >= size) {
+        break;
+      }
+      tryAdmit(state, r, maxSlotsFor(r));
+    }
+  }
+
+  // ---- Pass 3: shared-host round-robin (cap 4 healthy / 2 degraded,
+  // distinct (port, country), ≤3 near + 1 remote per host).
+  const sharedServers: Array<string> = [];
+  sharedHosts.forEach((server: string): void => {
+    sharedServers.push(server);
+  });
+  sharedServers.sort();
+  let sharedProgress = true;
+  while (state.chosen.length < size && sharedProgress) {
+    sharedProgress = false;
+    for (const server of sharedServers) {
+      if (state.chosen.length >= size) {
+        break;
+      }
+      const hostRows = rows.filter((r: FallbackRow): boolean => r.server === server);
+      // First healthy slots (nearest-first by near flag), then degraded.
+      const healthy = hostRows.filter((r: FallbackRow): boolean => !r.degraded)
+        .sort((a: FallbackRow, b: FallbackRow): number => a.healthScore - b.healthScore);
+      const degraded = hostRows.filter((r: FallbackRow): boolean => r.degraded)
+        .sort((a: FallbackRow, b: FallbackRow): number => a.healthScore - b.healthScore);
+      const cap = Math.min(
+        maxSlotsPerSharedHost !== undefined && maxSlotsPerSharedHost > 0 ? maxSlotsPerSharedHost
+          : DEFAULT_MAX_SLOTS_PER_SHARED_HOST,
+        maxSlotsFor(hostRows[0]));
+      // Near slots first (≤3), then remote (≤1).
+      for (const r of healthy) {
+        if (slotsOf(state, server) >= cap) {
+          break;
+        }
+        if (r.isNear && tryAdmit(state, r, cap)) {
+          sharedProgress = true;
+        }
+      }
+      for (const r of healthy) {
+        if (slotsOf(state, server) >= cap) {
+          break;
+        }
+        if (!r.isNear && tryAdmit(state, r, cap)) {
+          sharedProgress = true;
+        }
+      }
+      for (const r of degraded) {
+        if (slotsOf(state, server) >= cap) {
+          break;
+        }
+        if (tryAdmit(state, r, cap)) {
+          sharedProgress = true;
+        }
+      }
+    }
+  }
+
+  // ---- Pass 4: fill remaining up to poolSize, degraded to the tail.
+  const remaining = rows.slice()
+    .sort((a: FallbackRow, b: FallbackRow): number => {
+      if (a.degraded !== b.degraded) {
+        return a.degraded ? 1 : -1;
+      }
+      return a.healthScore - b.healthScore;
+    });
+  for (const r of remaining) {
+    if (state.chosen.length >= size) {
+      break;
+    }
+    tryAdmit(state, r, maxSlotsFor(r));
+  }
+
+  return state.chosen;
+}
