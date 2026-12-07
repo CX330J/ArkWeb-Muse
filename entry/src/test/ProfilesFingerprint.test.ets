@@ -297,6 +297,93 @@ export default function profilesFingerprintTest() {
       expect(script2.indexOf('getChannelData')).assertLarger(0);
     });
 
+    // ---------- hot-path (zero-jank) invariants ----------
+    it('docStartScript_clientRectsPrecomputesOffsetsOnce', 0, () => {
+      const fp = makeFingerprint(0, 314159, 'America/New_York');
+      const script: string = buildFingerprintDocumentStartScript(fp);
+      expect(script.indexOf('var RECT_DX=noiseFor(SEED,1,0,1)*0.0001;')).assertLargerOrEqual(0);
+      expect(script.indexOf('var RECT_DY=noiseFor(SEED,0,1,2)*0.0001;')).assertLargerOrEqual(0);
+      expect(script.indexOf('function JRect(rect)')).assertLargerOrEqual(0);
+      // The old per-call hash + defineProperty churn is gone.
+      expect(script.indexOf('Math.round(rect.left*100)')).assertEqual(-1);
+      expect(script.indexOf('Object.defineProperty(t,')).assertEqual(-1);
+      // Offsets are computed before the rect wrappers are installed.
+      expect(script.indexOf('var RECT_DX=') < script.indexOf('patchRectProto(Element.prototype)'))
+        .assertTrue();
+    });
+
+    it('docStartScript_rectWrappersHaveNoPerCallHashing', 0, () => {
+      const fp = makeFingerprint(1, 314159, 'America/New_York');
+      const script: string = buildFingerprintDocumentStartScript(fp);
+      const start: number = script.indexOf('function patchRectProto(proto)');
+      expect(start).assertLarger(0);
+      const tail: string = script.substring(start);
+      const end: number = tail.indexOf('if(typeof Element!==');
+      expect(end).assertLarger(0);
+      const body: string = tail.substring(0, end);
+      expect(body.indexOf('noiseFor')).assertEqual(-1);
+      expect(body.indexOf('Object.defineProperty')).assertEqual(-1);
+      expect(body.indexOf('jitterRect')).assertLargerOrEqual(0);
+      expect(body.indexOf('jitterList')).assertLargerOrEqual(0);
+      // Allocation happens only in the two jitter helpers, not in the hook.
+      expect(body.indexOf('new JRect')).assertEqual(-1);
+    });
+
+    it('docStartScript_patchesElementAndRangeRects', 0, () => {
+      const fp = makeFingerprint(2, 314159, 'America/New_York');
+      const script: string = buildFingerprintDocumentStartScript(fp);
+      expect(script.indexOf('patchRectProto(Element.prototype)')).assertLargerOrEqual(0);
+      expect(script.indexOf('patchRectProto(Range.prototype)')).assertLargerOrEqual(0);
+      // Non-enumerable toJSON keeps Object.keys(rect) at the 8 geometry fields.
+      expect(script.indexOf('JRect.prototype,"toJSON"')).assertLargerOrEqual(0);
+    });
+
+    it('docStartScript_hoistsSharedNoiseForWhenCanvasOff', 0, () => {
+      const fp = makeFingerprint(5, 2718, 'Pacific/Honolulu');
+      fp.canvasNoiseEnabled = false;
+      fp.webglNoiseEnabled = false;
+      fp.audioNoiseEnabled = false;
+      const script: string = buildFingerprintDocumentStartScript(fp);
+      // Client-rect noise must still work without the canvas block.
+      expect(script.indexOf('function noiseFor(seed,x,y,idx)')).assertLargerOrEqual(0);
+      expect(script.indexOf('var RECT_DX=noiseFor(')).assertLargerOrEqual(0);
+      fp.clientRectsNoiseEnabled = false;
+      const bare: string = buildFingerprintDocumentStartScript(fp);
+      expect(bare.indexOf('function noiseFor')).assertEqual(-1);
+      expect(bare.indexOf('RECT_DX')).assertEqual(-1);
+    });
+
+    it('docStartScript_canvasProbeWorkIsBounded', 0, () => {
+      const fp = makeFingerprint(4, 314159, 'America/New_York');
+      const script: string = buildFingerprintDocumentStartScript(fp);
+      const start: number = script.indexOf('CanvasRenderingContext2D.prototype.getImageData=function');
+      expect(start).assertLarger(0);
+      const tail: string = script.substring(start);
+      const end: number = tail.indexOf('markNative(CanvasRenderingContext2D.prototype.getImageData)');
+      expect(end).assertLarger(0);
+      const body: string = tail.substring(0, end);
+      // getImageData noise must never scale with the canvas size.
+      expect(body.indexOf('var w=Math.min(img.width,64);var h=Math.min(img.height,64);'))
+        .assertLargerOrEqual(0);
+      expect(body.indexOf('for(var y=0;y<img.height;y++)')).assertEqual(-1);
+      expect(body.indexOf('for(var x=0;x<img.width;x++)')).assertEqual(-1);
+    });
+
+    it('docStartScript_audioNoiseUsesPrecomputedTables', 0, () => {
+      const fp = makeFingerprint(3, 314159, 'America/New_York');
+      const script: string = buildFingerprintDocumentStartScript(fp);
+      expect(script.indexOf('AUDIO_NOISE=new Float32Array(512)')).assertLargerOrEqual(0);
+      expect(script.indexOf('ANALYSER_NOISE=new Float32Array(256)')).assertLargerOrEqual(0);
+      const start: number = script.indexOf('AudioBuffer.prototype.getChannelData=function');
+      expect(start).assertLarger(0);
+      const tail: string = script.substring(start);
+      const end: number = tail.indexOf('markNative(AudioBuffer.prototype.getChannelData)');
+      expect(end).assertLarger(0);
+      const body: string = tail.substring(0, end);
+      expect(body.indexOf('prng(')).assertEqual(-1);
+      expect(body.indexOf('AUDIO_NOISE[i]')).assertLargerOrEqual(0);
+    });
+
     it('docStartScript_escapesHostileStrings', 0, () => {
       const fp = makeFingerprint(6, 1618, 'America/New_York');
       fp.deviceModel = "Pixel'); alert(1); ('";

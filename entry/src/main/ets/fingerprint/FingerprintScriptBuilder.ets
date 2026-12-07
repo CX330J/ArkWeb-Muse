@@ -12,10 +12,14 @@
  *   3.  Screen / viewport / DPR consistency.
  *   4.  US timezone + Intl + Date virtualization (DST aware for NY/LA/
  *       Chicago/Denver, none for Phoenix/Honolulu).
- *   5.  Canvas 2D + OffscreenCanvas deterministic ±1 LSB noise.
+ *   5.  Canvas 2D + OffscreenCanvas deterministic ±1 LSB noise, bounded to
+ *       a 64×64 probe window so per-call cost is constant.
  *   6.  WebGL / WebGL2 vendor+renderer spoofing + readPixels noise.
  *   7.  AudioBuffer / AnalyserNode deterministic noise.
- *   8.  ClientRects deterministic sub-pixel noise (±0.0001 px).
+ *   8.  ClientRects deterministic sub-pixel noise (±0.0001 px). The
+ *       per-profile offsets are computed ONCE at script init; the
+ *       getBoundingClientRect/getClientRects hot paths (called hundreds of
+ *       times per second by virtualized chat lists) only copy rect fields.
  *   9.  WebRTC IP-leak guard (relay-only, candidate + SDP filtering).
  *   10. Cross-iframe patch propagation via contentWindow/contentDocument.
  *
@@ -87,6 +91,20 @@ function jsFullBrandsLiteral(brands: Array<SecChBrandVersion>): string {
   }
   out = out + ']';
   return out;
+}
+
+/**
+ * Deterministic ±1 hash noise shared by the canvas / WebGL / client-rect
+ * patches. Hoisted to IIFE scope (once) instead of being redeclared inside
+ * the canvas block, so rect and readPixels noise work even when canvas noise
+ * is disabled — and so the rect hot path never hashes per call.
+ */
+function buildNoiseForJs(): string {
+  return 'function noiseFor(seed,x,y,idx){'
+    + 'var h=Math.imul(x,374761393)^Math.imul(y,668265263)^Math.imul(idx,2246822519)^seed;'
+    + 'h=Math.imul(h^(h>>>13),1274126177);'
+    + 'return ((h^(h>>>16))&1)*2-1;'
+    + '}';
 }
 
 /** US DST rules: 2nd Sunday of March 2:00 local → 1st Sunday of November. */
@@ -184,6 +202,10 @@ export function buildFingerprintDocumentStartScript(fp: MobileUsFingerprint): st
     + 'return ((t^(t>>>14))>>>0)/4294967296;'
     + '};}'
     + 'var prng=mulberry32(SEED);'
+
+    // ===== shared deterministic noise (canvas / webgl / rects) =====
+    + ((fp.canvasNoiseEnabled || fp.webglNoiseEnabled || fp.clientRectsNoiseEnabled)
+      ? buildNoiseForJs() : '')
 
     // ===== defineProperty helper =====
     + 'function def(obj,prop,value){'
@@ -381,11 +403,6 @@ export function buildFingerprintDocumentStartScript(fp: MobileUsFingerprint): st
 function buildCanvasNoiseJs(): string {
   return ''
     + 'try{'
-    + 'function noiseFor(seed,x,y,idx){'
-    + 'var h=Math.imul(x,374761393)^Math.imul(y,668265263)^Math.imul(idx,2246822519)^seed;'
-    + 'h=Math.imul(h^(h>>>13),1274126177);'
-    + 'return ((h^(h>>>16))&1)*2-1;' // -1 or +1
-    + '}'
     + 'function perturbCanvas(ctx,w,h){'
     + 'try{'
     + 'var img=ctx.getImageData(0,0,Math.min(w,64),Math.min(h,64));'
@@ -409,8 +426,10 @@ function buildCanvasNoiseJs(): string {
     + 'var origGetImageData=CanvasRenderingContext2D.prototype.getImageData;'
     + 'CanvasRenderingContext2D.prototype.getImageData=function(sx,sy,sw,sh){'
     + 'var img=origGetImageData.apply(this,arguments);'
-    + 'try{var d=img.data;'
-    + 'for(var y=0;y<img.height;y++){for(var x=0;x<img.width;x++){'
+    // Bounded probe window: per-call cost stays at most 64x64x3 noise
+    // values even when an app reads a full-screen canvas every frame.
+    + 'try{var d=img.data;var w=Math.min(img.width,64);var h=Math.min(img.height,64);'
+    + 'for(var y=0;y<h;y++){for(var x=0;x<w;x++){'
     + 'var i=(y*img.width+x)*4;'
     + 'for(var c=0;c<3;c++){var n=noiseFor(SEED,sx+x,sy+y,i+c);if(d[i+c]!==0&&d[i+c]!==255){d[i+c]=Math.max(0,Math.min(255,d[i+c]+n));}}'
     + '}}'
@@ -462,12 +481,18 @@ function buildWebGLJs(): string {
 function buildAudioNoiseJs(): string {
   return ''
     + 'try{'
+    // Deterministic per-profile noise tables built once from the seeded
+    // PRNG; per-call work is a bounded add loop with no PRNG churn.
+    + 'var AUDIO_NOISE=new Float32Array(512);'
+    + 'for(var an=0;an<512;an++){AUDIO_NOISE[an]=(prng()-0.5)*2e-7;}'
+    + 'var ANALYSER_NOISE=new Float32Array(256);'
+    + 'for(var bn=0;bn<256;bn++){ANALYSER_NOISE[bn]=(prng()-0.5)*1e-7;}'
     + 'if(typeof AudioBuffer!=="undefined"&&AudioBuffer.prototype&&AudioBuffer.prototype.getChannelData){'
     + 'var origGetChannelData=AudioBuffer.prototype.getChannelData;'
     + 'AudioBuffer.prototype.getChannelData=function(ch){'
     + 'var data=origGetChannelData.apply(this,arguments);'
     + 'try{'
-    + 'for(var i=0;i<data.length&&i<512;i++){data[i]=data[i]+(prng()-0.5)*2e-7;}'
+    + 'for(var i=0;i<data.length&&i<512;i++){data[i]=data[i]+AUDIO_NOISE[i];}'
     + '}catch(_e){}'
     + 'return data;};'
     + 'markNative(AudioBuffer.prototype.getChannelData);}'
@@ -475,7 +500,7 @@ function buildAudioNoiseJs(): string {
     + 'var origGetFloatFreq=AnalyserNode.prototype.getFloatFrequencyData;'
     + 'AnalyserNode.prototype.getFloatFrequencyData=function(arr){'
     + 'var r=origGetFloatFreq.apply(this,arguments);'
-    + 'try{for(var i=0;i<arr.length&&i<256;i++){arr[i]=arr[i]+(prng()-0.5)*1e-7;}}catch(_e){}'
+    + 'try{for(var i=0;i<arr.length&&i<256;i++){arr[i]=arr[i]+ANALYSER_NOISE[i];}}catch(_e){}'
     + 'return r;};'
     + 'markNative(AnalyserNode.prototype.getFloatFrequencyData);}'
     + '}catch(_e){}';
@@ -485,35 +510,40 @@ function buildAudioNoiseJs(): string {
 function buildClientRectsJs(): string {
   return ''
     + 'try{'
-    + 'function jitterRect(rect){'
-    + 'try{'
-    + 'var dx=(noiseFor(SEED,Math.round(rect.left*100),Math.round(rect.top*100),1))*0.0001;'
-    + 'var dy=(noiseFor(SEED,Math.round(rect.top*100),Math.round(rect.left*100),2))*0.0001;'
-    + 'var t={};'
-    + 'Object.defineProperty(t,"x",{value:rect.x+dx,enumerable:true});'
-    + 'Object.defineProperty(t,"y",{value:rect.y+dy,enumerable:true});'
-    + 'Object.defineProperty(t,"width",{value:rect.width+dx,enumerable:true});'
-    + 'Object.defineProperty(t,"height",{value:rect.height+dy,enumerable:true});'
-    + 'Object.defineProperty(t,"top",{value:rect.top+dy,enumerable:true});'
-    + 'Object.defineProperty(t,"right",{value:rect.right+dx,enumerable:true});'
-    + 'Object.defineProperty(t,"bottom",{value:rect.bottom+dy,enumerable:true});'
-    + 'Object.defineProperty(t,"left",{value:rect.left+dx,enumerable:true});'
-    + 'Object.defineProperty(t,"toJSON",{value:function(){return this;},enumerable:false});'
-    + 'return t;'
-    + '}catch(_e){return rect;}'
+    // Offsets are hashed ONCE from the profile seed. The patched
+    // getBoundingClientRect/getClientRects wrappers (called hundreds of
+    // times per second during scrolling) only copy numbers — no hashing,
+    // no regex, no defineProperty, one small rect object per result.
+    + 'var RECT_DX=noiseFor(SEED,1,0,1)*0.0001;'
+    + 'var RECT_DY=noiseFor(SEED,0,1,2)*0.0001;'
+    + 'function JRect(rect){'
+    + 'this.x=rect.x+RECT_DX;this.y=rect.y+RECT_DY;'
+    + 'this.width=rect.width+RECT_DX;this.height=rect.height+RECT_DY;'
+    + 'this.top=rect.top+RECT_DY;this.right=rect.right+RECT_DX;'
+    + 'this.bottom=rect.bottom+RECT_DY;this.left=rect.left+RECT_DX;'
     + '}'
-    + 'var origGBCR=Element.prototype.getBoundingClientRect;'
-    + 'Element.prototype.getBoundingClientRect=function(){'
-    + 'var r=origGBCR.apply(this,arguments);'
-    + 'return jitterRect(r);};'
-    + 'markNative(Element.prototype.getBoundingClientRect);'
-    + 'var origGCRs=Element.prototype.getClientRects;'
-    + 'Element.prototype.getClientRects=function(){'
-    + 'var list=origGCRs.apply(this,arguments);'
-    + 'try{var out=[];for(var i=0;i<list.length;i++){out.push(jitterRect(list[i]));}'
-    + 'out.item=function(idx){return out[idx];};'
-    + 'return out;}catch(_e){return list;}};'
-    + 'markNative(Element.prototype.getClientRects);'
+    + 'try{Object.defineProperty(JRect.prototype,"toJSON",'
+    + '{value:function(){return this;},enumerable:false,configurable:true,writable:true});}'
+    + 'catch(_e){JRect.prototype.toJSON=function(){return this;};}'
+    + 'function jitterRect(rect){return rect?new JRect(rect):rect;}'
+    + 'function listItem(idx){return this[idx];}'
+    + 'function jitterList(list){'
+    + 'try{var n=list?list.length:0;var out=new Array(n);'
+    + 'for(var i=0;i<n;i++){out[i]=new JRect(list[i]);}'
+    + 'out.item=listItem;return out;}catch(_e){return list;}}'
+    + 'function patchRectProto(proto){'
+    + 'if(!proto){return;}'
+    + 'var origGBCR=proto.getBoundingClientRect;'
+    + 'if(origGBCR){proto.getBoundingClientRect=function(){'
+    + 'return jitterRect(origGBCR.call(this));};'
+    + 'markNative(proto.getBoundingClientRect);}'
+    + 'var origGCRs=proto.getClientRects;'
+    + 'if(origGCRs){proto.getClientRects=function(){'
+    + 'return jitterList(origGCRs.call(this));};'
+    + 'markNative(proto.getClientRects);}'
+    + '}'
+    + 'if(typeof Element!=="undefined"){patchRectProto(Element.prototype);}'
+    + 'if(typeof Range!=="undefined"){patchRectProto(Range.prototype);}'
     + '}catch(_e){}';
 }
 
