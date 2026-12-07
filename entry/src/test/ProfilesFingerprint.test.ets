@@ -341,7 +341,7 @@ export default function profilesFingerprintTest() {
         samesitePolicy: 1
       };
       const f: FormattedCookie = formatCookieForRestore(c);
-      expect(f.url).assertEqual('https://.example.com/app');
+      expect(f.url).assertEqual('https://example.com/app');
       expect(f.header.indexOf('session=abc==')).assertEqual(0);
       expect(f.header.indexOf('Domain=.example.com')).assertLarger(0);
       expect(f.header.indexOf('Path=/app')).assertLarger(0);
@@ -349,6 +349,64 @@ export default function profilesFingerprintTest() {
       expect(f.header.indexOf('HttpOnly')).assertLarger(0);
       expect(f.header.indexOf('Secure')).assertLarger(0);
       expect(f.header.indexOf('SameSite=Lax')).assertLarger(0);
+    });
+
+    it('formatCookie_leadingDotDomain_strippedInUrlKeptInHeader', 0, () => {
+      const c: CookieRecord = {
+        name: 'sid',
+        value: 'xyz',
+        domain: '.muse.ai',
+        path: '/',
+        expiresDate: '',
+        isSessionCookie: true,
+        isHttpOnly: false,
+        isSecure: true,
+        samesitePolicy: 1
+      };
+      const f: FormattedCookie = formatCookieForRestore(c);
+      // The URL must be a valid host URL (configCookieSync rejects
+      // 'https://.muse.ai/' with 17100002) while the Domain attribute
+      // keeps the leading dot so the cookie stays a domain cookie.
+      expect(f.url).assertEqual('https://muse.ai/');
+      expect(f.url.indexOf('.muse.ai')).assertEqual(-1);
+      expect(f.header.indexOf('Domain=.muse.ai')).assertLarger(0);
+    });
+
+    it('formatCookie_hostPrefixed_neverEmitsDomain', 0, () => {
+      const c: CookieRecord = {
+        name: '__Host-session',
+        value: 'tok',
+        domain: 'muse.ai',
+        path: '/',
+        expiresDate: '',
+        isSessionCookie: false,
+        isHttpOnly: true,
+        isSecure: true,
+        samesitePolicy: 2
+      };
+      const f: FormattedCookie = formatCookieForRestore(c);
+      expect(f.url).assertEqual('https://muse.ai/');
+      // RFC 6265bis: __Host- cookies MUST NOT carry a Domain attribute.
+      expect(f.header.indexOf('Domain=')).assertEqual(-1);
+      expect(f.header.indexOf('Secure')).assertLarger(0);
+      expect(f.header.indexOf('HttpOnly')).assertLarger(0);
+    });
+
+    it('formatCookie_samesiteNone_forcesSecure', 0, () => {
+      const c: CookieRecord = {
+        name: 'x',
+        value: '1',
+        domain: 'a.com',
+        path: '/',
+        expiresDate: '',
+        isSessionCookie: true,
+        isHttpOnly: false,
+        isSecure: false,
+        samesitePolicy: 0
+      };
+      const f: FormattedCookie = formatCookieForRestore(c);
+      expect(f.header.indexOf('SameSite=None')).assertLarger(0);
+      expect(f.header.indexOf('Secure')).assertLarger(0);
     });
 
     it('formatCookie_samesiteVariants_andDefaults', 0, () => {

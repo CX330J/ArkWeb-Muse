@@ -35,6 +35,15 @@ export interface FormattedCookie {
 /**
  * Pure helper: converts a captured CookieRecord into the canonical origin
  * URL + RFC-compliant Set-Cookie header pair for configCookieSync.
+ *
+ * URL rules: the origin URL must be a valid host URL — leading-dot domain
+ * cookies (e.g. `.muse.ai`) are stripped to `muse.ai` (a literal
+ * `https://.muse.ai/` makes configCookieSync throw 17100002), and `path`
+ * always starts with `/`.
+ * Header rules: `Domain=` is emitted ONLY for domain cookies (leading-dot)
+ * and NEVER for `__Host-`-prefixed cookies (RFC 6265bis: browsers reject
+ * `__Host-` cookies carrying a Domain attribute). `SameSite=None` always
+ * carries `Secure` (browsers reject None without it).
  */
 export function formatCookieForRestore(c: CookieRecord): FormattedCookie {
   let domain: string = c.domain.trim();
@@ -45,14 +54,30 @@ export function formatCookieForRestore(c: CookieRecord): FormattedCookie {
   if (path.length === 0) {
     path = '/';
   }
-  const url: string = 'https://' + domain + path;
+  if (!path.startsWith('/')) {
+    path = '/' + path;
+  }
+  let urlHost: string = domain;
+  while (urlHost.startsWith('.')) {
+    urlHost = urlHost.substring(1);
+  }
+  if (urlHost.length === 0) {
+    urlHost = 'localhost';
+  }
+  const url: string = 'https://' + urlHost + path;
+  const isHostPrefixed: boolean = c.name.startsWith('__Host-');
   let header: string = c.name + '=' + c.value;
-  header = header + '; Domain=' + domain;
+  if (domain.startsWith('.') && !isHostPrefixed) {
+    header = header + '; Domain=' + domain;
+  }
   header = header + '; Path=' + path;
   if (!c.isSessionCookie && c.expiresDate.length > 0) {
     header = header + '; Expires=' + c.expiresDate;
   }
   if (c.isSecure) {
+    header = header + '; Secure';
+  } else if (c.samesitePolicy === 0) {
+    // SameSite=None is invalid without Secure; force it.
     header = header + '; Secure';
   }
   if (c.isHttpOnly) {

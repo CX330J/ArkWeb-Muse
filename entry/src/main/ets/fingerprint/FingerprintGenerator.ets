@@ -39,7 +39,7 @@ const TAG: string = 'FingerprintGenerator';
 const GREASE_BRANDS: Array<string> = [
   'Not A;Brand',
   'Not(A:Brand',
-  'Not(A:Brand'
+  'Not?A_Brand'
 ];
 
 /** GREASE major versions paired with GREASE_BRANDS rotation slots. */
