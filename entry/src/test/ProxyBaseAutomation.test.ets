@@ -397,8 +397,8 @@ export default function proxyBaseAutomationTest() {
       expect(yaml.indexOf('unified-delay: true')).assertLarger(0);
       expect(yaml.indexOf('tcp-concurrent: true')).assertLarger(0);
       // Node blocks re-indented under proxies with relative indent kept.
-      expect(yaml.indexOf('    - name: US-East-01')).assertLarger(0);
-      expect(yaml.indexOf('      uuid: test-uuid')).assertLarger(0);
+      expect(yaml.indexOf('\n  - name: US-East-01')).assertLarger(0);
+      expect(yaml.indexOf('\n    uuid: test-uuid')).assertLarger(0);
       // Primary exit group in standard mode.
       expect(yaml.indexOf('"Muse · 出口"')).assertLarger(0);
       // GEOIP dropped (no local geo DB).
@@ -468,6 +468,79 @@ export default function proxyBaseAutomationTest() {
       const proxiesIdx: number = section.indexOf('proxies:');
       const firstItem: number = section.indexOf('- "JP-01"', proxiesIdx);
       expect(firstItem).assertLarger(proxiesIdx);
+    });
+
+    it('yamlV3ZeroIndentGroupMembersStayUniform', 0, () => {
+      // Regression: Go yaml.v3 (MihomoNormalizeSubscription) emits group
+      // members at the SAME indent as the `proxies:` key:
+      //   - name: AI
+      //     type: select
+      //     proxies:
+      //     - NodeA
+      //     - NodeB
+      // The old builder emitted subscription groups at 4 spaces after the
+      // 2-space exit group, so mihomo's yaml.v3 failed at startup with
+      // "did not find expected key".
+      const nodes: Array<ProxyNode> = [
+        makeNode('NodeA', 'a.example.com'),
+        makeNode('NodeB', 'b.example.com')
+      ];
+      const aiGroup: ProxyGroup = {
+        name: 'AI',
+        type: 'select',
+        members: ['NodeA', 'NodeB'],
+        now: ''
+      };
+      const data: ParsedSubscriptionData = {
+        proxies: nodes,
+        groups: [aiGroup],
+        ruleProviders: [],
+        rules: ['MATCH,AI']
+      };
+      const input: BuildConfigInput =
+        makeBuildInput(data, ProxyMode.STANDARD, undefined);
+      const yaml: string = ConfigBuilder.buildMihomoConfig(input);
+
+      // Every sequence item under `proxy-groups:` must share the exact same
+      // 2-space indent (exit group + subscription group).
+      const lines: Array<string> = yaml.split('\n');
+      const groupItemIndents: Array<number> = [];
+      let inGroups: boolean = false;
+      let orphanMembers: number = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const line: string = lines[i];
+        const trimmed: string = line.trim();
+        if (trimmed === 'proxy-groups:') {
+          inGroups = true;
+          continue;
+        }
+        if (inGroups && line.length > 0 && line.charAt(0) !== ' ') {
+          inGroups = false;
+        }
+        if (!inGroups) {
+          continue;
+        }
+        if (trimmed.startsWith('- name:')) {
+          groupItemIndents.push(line.length - line.replace(/^\s+/, '').length);
+        }
+        // Raw yaml.v3 member lines must never leak into the generated YAML.
+        if (trimmed === '- NodeA' || trimmed === '- NodeB') {
+          orphanMembers++;
+        }
+      }
+      expect(groupItemIndents.length).assertEqual(2);
+      for (let i = 0; i < groupItemIndents.length; i++) {
+        expect(groupItemIndents[i]).assertEqual(2);
+      }
+      expect(orphanMembers).assertEqual(0);
+
+      // The subscription group is rebuilt with quoted members, not the raw
+      // zero-indent lines, and its members align under `proxies:`.
+      expect(yaml.indexOf('  - name: "AI"\n    type: select\n' +
+        '    proxies:\n      - "NodeA"\n      - "NodeB"')).assertLarger(-1);
+      // Node blocks under `proxies:` use the same 2-space base indent.
+      expect(yaml.indexOf('\n  - name: NodeA')).assertLarger(0);
+      expect(yaml.indexOf('\n    type: vless')).assertLarger(0);
     });
   });
 }

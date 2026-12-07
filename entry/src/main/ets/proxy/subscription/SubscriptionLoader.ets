@@ -533,11 +533,40 @@ export class SubscriptionLoader {
       let name: string = fieldOf(norm[0], 'name');
       let type: string = fieldOf(norm[0], 'type');
       const proxies: Array<string> = [];
-      let inProxies: boolean = false;
+      let proxiesKeyIndent: number = -1;
       let baseIndent: number = -1;
       for (let k = 0; k < norm.length; k++) {
         const ln: string = norm[k];
+        const t: string = ln.trim();
+        if (t.length === 0) {
+          continue;
+        }
         const ind: number = indentOf(ln);
+        // Inside a `proxies:` list: accept items at OR deeper than the key.
+        // Go yaml.v3 (MihomoNormalizeSubscription) emits zero-indent lists:
+        //   proxies:
+        //   - NodeA
+        // so `ind === keyIndent` is a valid member, not the next key. Any
+        // non-list line closes the list.
+        if (proxiesKeyIndent >= 0) {
+          if (t.startsWith('- ') || t === '-') {
+            if (ind >= proxiesKeyIndent) {
+              if (t.startsWith('- ')) {
+                if (baseIndent < 0) {
+                  baseIndent = ind;
+                }
+                if (ind === baseIndent) {
+                  const v: string = yamlScalar(t.substring(2).trim());
+                  if (v.length > 0) {
+                    proxies.push(v);
+                  }
+                }
+              }
+              continue;
+            }
+          }
+          proxiesKeyIndent = -1;
+        }
         if (ind === 2) {
           if (name.length === 0) {
             const nm: string = fieldOf(ln, 'name');
@@ -551,21 +580,9 @@ export class SubscriptionLoader {
               type = tp;
             }
           }
-          if (ln.trim().startsWith('proxies:')) {
-            inProxies = true;
+          if (t.startsWith('proxies:')) {
+            proxiesKeyIndent = ind;
             continue;
-          }
-          inProxies = false;
-        }
-        if (inProxies && ln.trim().startsWith('- ')) {
-          if (baseIndent < 0) {
-            baseIndent = ind;
-          }
-          if (ind === baseIndent) {
-            const v: string = yamlScalar(ln.trim().substring(2).trim());
-            if (v.length > 0) {
-              proxies.push(v);
-            }
           }
         }
       }

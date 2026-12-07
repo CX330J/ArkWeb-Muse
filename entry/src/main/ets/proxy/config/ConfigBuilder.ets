@@ -8,11 +8,16 @@
  * YAML indentation contract (the classic failure mode — read before editing):
  * node/group blocks were normalized by SubscriptionLoader to base indent 0
  * with INTERNAL relative indentation preserved. This builder re-indents every
- * line of a block with ONE prefix ("    " for list items under `proxies:`),
- * so "- name" sits at 4 and continuation keys land aligned under it:
+ * line of a block with ONE prefix ("  " for list items under BOTH `proxies:`
+ * and `proxy-groups:`), so "- name" sits at 2 and continuation keys land
+ * aligned under it:
  *
  *   blocks: ["- name: A", "  type: vless", "  reality-opts:", "    pk: x"]
- *   + "    " ->  "    - name: A", "      type: vless", ...
+ *   + "  " ->  "  - name: A", "    type: vless", ...
+ *
+ * All items of one YAML sequence MUST share the same indent. Mixing 2-space
+ * (our own exit group) and 4-space (subscription groups) items under the same
+ * `proxy-groups:` key makes yaml.v3 fail with "did not find expected key".
  *
  * Group blocks are emitted VERBATIM (only the name field rewritten when the
  * user persisted a selection) — never rebuilt field-by-field.
@@ -82,7 +87,49 @@ function q(s: string): string {
 /** Emit one normalized block with a uniform prefix (relative indents kept). */
 function emitBlock(block: Array<string>, prefix: string, out: Array<string>): void {
   for (let i = 0; i < block.length; i++) {
-    out.push(prefix + block[i]);
+    const line: string = block[i];
+    if (line.trim().length === 0) {
+      continue;
+    }
+    out.push(prefix + line);
+  }
+}
+
+/**
+ * Emit a pre-rendered YAML chunk at the given base indent.
+ *
+ * ChainBuilder hands us EITHER one line per array entry (production: the
+ * entry already carries its relative indent, e.g. "  type: vless") OR a
+ * multi-line block whose base indent is arbitrary (tests/other callers).
+ * Single-line entries are prefixed as-is so their relative indent survives;
+ * multi-line blocks are shifted to base 0 first, then prefixed.
+ */
+function emitPreRendered(chunk: string, prefix: string, out: Array<string>): void {
+  if (chunk.trim().length === 0) {
+    return;
+  }
+  if (chunk.indexOf('\n') < 0) {
+    out.push(prefix + chunk);
+    return;
+  }
+  const lines: Array<string> = chunk.split('\n');
+  let base: number = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const ln: string = lines[i];
+    if (ln.trim().length === 0) {
+      continue;
+    }
+    const ind: number = ln.length - ln.replace(/^\s+/, '').length;
+    if (base < 0 || ind < base) {
+      base = ind;
+    }
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const ln: string = lines[i];
+    if (ln.trim().length === 0) {
+      continue;
+    }
+    out.push(prefix + (ln.length > base ? ln.substring(base) : ln.trim()));
   }
 }
 
@@ -133,7 +180,10 @@ function setGroupProxies(block: Array<string>, keyIndent: number,
           j++;
           continue;
         }
-        if (t2.startsWith('- ') && ind2 > ind) {
+        // Skip every existing list item, INCLUDING yaml.v3's zero-indent
+        // style where items sit at the same indent as `proxies:` itself
+        // ("  proxies:\n  - NodeA"). A non-list line (next key) ends the list.
+        if ((t2.startsWith('- ') || t2 === '-') && ind2 >= ind) {
           j++;
           continue;
         }
@@ -210,21 +260,12 @@ export class ConfigBuilder {
     // ---------- proxies ----------
     L.push('proxies:');
     for (let i = 0; i < nodes.length; i++) {
-      emitBlock(nodes[i].lines, '    ', L);
+      emitBlock(nodes[i].lines, '  ', L);
     }
     // Chained mode: transit + landing blocks come pre-rendered from Phase 1D.
     if (chainActive && chain !== undefined) {
       for (let i = 0; i < chain.extraProxiesYaml.length; i++) {
-        const block: string = chain.extraProxiesYaml[i];
-        const lines: Array<string> = block.split('\n');
-        for (let k = 0; k < lines.length; k++) {
-          const ln: string = lines[k];
-          if (ln.trim().length === 0) {
-            continue;
-          }
-          // Re-indent pre-rendered blocks under the proxies list.
-          L.push(ln.startsWith('    ') || ln.startsWith('- ') ? '    ' + ln.replace(/^\s+/, '') : ln);
-        }
+        emitPreRendered(chain.extraProxiesYaml[i], '  ', L);
       }
     }
     L.push('');
@@ -279,20 +320,14 @@ export class ConfigBuilder {
       }
       setGroupName(block, g.name);
       const rewritten: Array<string> = setGroupProxies(block, 2, members);
-      emitBlock(rewritten, '    ', L);
+      // Same 2-space prefix as the exit/auto groups above: one sequence MUST
+      // not mix indentation levels under `proxy-groups:`.
+      emitBlock(rewritten, '  ', L);
     }
     // Chained-mode groups from the FallbackComposer arrive pre-rendered.
     if (chainActive && chain !== undefined) {
       for (let i = 0; i < chain.extraGroupsYaml.length; i++) {
-        const block: string = chain.extraGroupsYaml[i];
-        const lines: Array<string> = block.split('\n');
-        for (let k = 0; k < lines.length; k++) {
-          const ln: string = lines[k];
-          if (ln.trim().length === 0) {
-            continue;
-          }
-          L.push(ln.startsWith('    ') || ln.startsWith('  - ') ? '    ' + ln.replace(/^\s+/, '') : ln);
-        }
+        emitPreRendered(chain.extraGroupsYaml[i], '  ', L);
       }
     }
     L.push('');
