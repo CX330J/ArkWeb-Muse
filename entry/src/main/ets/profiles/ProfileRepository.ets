@@ -94,14 +94,7 @@ export class ProfileRepository implements IProfileRepository {
   async init(filesDir: string): Promise<void> {
     this.profilesDir = filesDir + '/profiles';
     this.indexPath = this.profilesDir + '/index.json';
-    try {
-      if (!fileIo.accessSync(this.profilesDir)) {
-        fileIo.mkdirSync(this.profilesDir, true);
-      }
-    } catch (err) {
-      this.logger.error(TAG, 'ensure profiles dir failed: ' + JSON.stringify(err));
-      fileIo.mkdirSync(this.profilesDir, true);
-    }
+    this.ensureDir(this.profilesDir);
     await this.loadOrCreateIndex();
     this.initialized = true;
     this.logger.info(TAG, 'init ok, profiles=' + this.index.profiles.length.toString());
@@ -110,6 +103,81 @@ export class ProfileRepository implements IProfileRepository {
   private assertInitialized(): void {
     if (!this.initialized) {
       throw new Error('ProfileRepository not initialized: call init(filesDir) first');
+    }
+  }
+
+  /**
+   * Create a directory tree, tolerating a concurrent creator. Throws a
+   * contextual error only when the directory still does not exist afterwards.
+   */
+  private ensureDir(dirPath: string): void {
+    try {
+      if (!fileIo.accessSync(dirPath)) {
+        fileIo.mkdirSync(dirPath, true);
+      }
+    } catch (err) {
+      // A racing creator (EEXIST) is success as long as the dir now exists.
+      let exists: boolean = false;
+      try {
+        exists = fileIo.accessSync(dirPath);
+      } catch (accessErr) {
+        exists = false;
+      }
+      if (exists) {
+        return;
+      }
+      this.logger.error(TAG, 'ensure dir failed for ' + dirPath + ': ' + JSON.stringify(err));
+      throw new Error('ensure dir failed for ' + dirPath + ': ' + JSON.stringify(err));
+    }
+  }
+
+  /**
+   * Best-effort unlink used for temp-file cleanup; the temp path is never a
+   * valid last-known-good file, so a failed cleanup is harmless.
+   */
+  private unlinkQuietly(path: string): void {
+    try {
+      if (fileIo.accessSync(path)) {
+        fileIo.unlinkSync(path);
+      }
+    } catch (err) {
+      // Intentionally ignored: cleanup must never mask the original error.
+    }
+  }
+
+  /**
+   * ATOMIC file replacement: write `<path>.tmp`, close the descriptor, then
+   * rename it over `<path>`. POSIX rename replaces the destination in ONE
+   * step, so a process kill or write failure at any point leaves the previous
+   * file fully intact (there is no unlink window). The descriptor is always
+   * closed; on failure the temp file is unlinked best-effort and a contextual
+   * error is rethrown.
+   */
+  private writeFileAtomic(path: string, content: string): void {
+    const tmpPath: string = path + '.tmp';
+    let file: fileIo.File | null = null;
+    let committed: boolean = false;
+    try {
+      file = fileIo.openSync(tmpPath,
+        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      fileIo.writeSync(file.fd, content);
+      fileIo.closeSync(file);
+      file = null;
+      fileIo.renameSync(tmpPath, path);
+      committed = true;
+    } catch (err) {
+      throw new Error('atomic write failed for ' + path + ': ' + JSON.stringify(err));
+    } finally {
+      if (file !== null) {
+        try {
+          fileIo.closeSync(file);
+        } catch (closeErr) {
+          // Descriptor may already be unusable; temp cleanup still applies.
+        }
+      }
+      if (!committed) {
+        this.unlinkQuietly(tmpPath);
+      }
     }
   }
 
@@ -163,19 +231,11 @@ export class ProfileRepository implements IProfileRepository {
     return 'muse-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 46656).toString(36);
   }
 
-  /** Atomic index write: temp file → rename. */
+  /** Atomic index write: temp file → rename (destination replaced in place). */
   private async flushIndex(): Promise<void> {
     const json: string = JSON.stringify(this.index);
-    const tmpPath: string = this.indexPath + '.tmp';
     try {
-      const file = fileIo.openSync(tmpPath,
-        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      fileIo.writeSync(file.fd, json);
-      fileIo.closeSync(file);
-      if (fileIo.accessSync(this.indexPath)) {
-        fileIo.unlinkSync(this.indexPath);
-      }
-      fileIo.renameSync(tmpPath, this.indexPath);
+      this.writeFileAtomic(this.indexPath, json);
     } catch (err) {
       this.logger.error(TAG, 'flushIndex failed: ' + JSON.stringify(err));
       throw err as Error;
@@ -388,25 +448,16 @@ export class ProfileRepository implements IProfileRepository {
   async saveVault(profileId: string, payload: ProfileVaultPayload): Promise<void> {
     this.assertInitialized();
     const dirPath: string = this.profilesDir + '/' + profileId;
-    try {
-      if (!fileIo.accessSync(dirPath)) {
-        fileIo.mkdirSync(dirPath, true);
-      }
-    } catch (err) {
-      fileIo.mkdirSync(dirPath, true);
-    }
+    this.ensureDir(dirPath);
     const plain: string = JSON.stringify(payload);
     const cipher: string = await this.vault.encryptString(plain);
     const path: string = this.vaultPath(profileId);
-    const tmpPath: string = path + '.tmp';
-    const file = fileIo.openSync(tmpPath,
-      fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-    fileIo.writeSync(file.fd, cipher);
-    fileIo.closeSync(file);
-    if (fileIo.accessSync(path)) {
-      fileIo.unlinkSync(path);
+    try {
+      this.writeFileAtomic(path, cipher);
+    } catch (err) {
+      this.logger.error(TAG, 'saveVault failed for ' + profileId + ': ' + JSON.stringify(err));
+      throw err as Error;
     }
-    fileIo.renameSync(tmpPath, path);
     const entry: ProfileIndexEntry | null = this.findEntry(profileId);
     if (entry !== null) {
       entry.cookieCount = payload.cookies.length;

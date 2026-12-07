@@ -16,7 +16,8 @@ import {
   NodeFilterConfig,
   NodePuritySnapshot,
   ProxyNode,
-  RegionTier
+  RegionTier,
+  ScoreWeights
 } from '../../contracts/ProxyContracts';
 import {
   classifyNodeRegion,
@@ -57,6 +58,49 @@ export interface NodeDisplayQuery {
   searchText: string;
   /** Sort key (WinUI set + delay). */
   sortBy: string;
+}
+
+/**
+ * DEFAULT node filter — the single source of truth for a fresh install.
+ *
+ * `ispFilter` is deliberately EMPTY: only a CONCRETE ISP tag (电信 / CN2 / …)
+ * may exclude nodes. The legacy placeholder values '' / 'any' / 'all' are
+ * normalized to "no ISP restriction" by applyStaticFilters(), so devices that
+ * persisted `ispFilter: 'any'` from an earlier build heal automatically.
+ */
+export function defaultFilterConfig(): NodeFilterConfig {
+  const weights: ScoreWeights = {
+    ai: 40, ipure: 35, quality: 20, ipcece: 5, social: 0,
+    streaming: 0, gaming: 0, ecommerce: 0, email: 0
+  };
+  const config: NodeFilterConfig = {
+    excludeMetadataNodes: true,
+    allowedProtocols: ['vless', 'trojan', 'vmess', 'ss', 'socks5', 'http'],
+    blockedRegions: ['HK', 'MO', 'CN', 'RU', 'IR', 'KP', 'CU', 'SY', 'BY', 'VE', 'MM', 'SD'],
+    preferredRegions: ['US', 'JP', 'SG'],
+    dedupeMode: 'name',
+    maxMultiplier: 0,
+    ispFilter: '',
+    nativeOnly: false,
+    requireStrictUnknownNotClean: true,
+    weights: weights,
+    minSamples: 6,
+    minSuccessRate: 0.65,
+    maxEwmaFail: 0.35,
+    dwellSeconds: 21600,
+    replacePointDelta: 15,
+    replaceRatio: 1.25
+  };
+  return config;
+}
+
+/**
+ * True when an ISP filter value means "no restriction": the empty string and
+ * the legacy placeholders 'any' / 'all' (case-insensitive, trimmed).
+ */
+function isNeutralIspFilter(value: string): boolean {
+  const normalized: string = value.trim().toLowerCase();
+  return normalized.length === 0 || normalized === 'any' || normalized === 'all';
 }
 
 /**
@@ -376,6 +420,11 @@ export function applyStaticFilters(nodes: Array<ProxyNode>, config: NodeFilterCo
   const rejected: Array<RejectedNodeEntry> = [];
   const seenNames: Set<string> = new Set<string>();
   const seenEndpoints: Set<string> = new Set<string>();
+  // Backward-compat healing: '' / 'any' / 'all' mean "no ISP restriction".
+  // Without this, a persisted legacy `ispFilter: 'any'` would reject every
+  // node that does not literally carry the tag 'any' (i.e. all of them).
+  const ispFilter: string = config.ispFilter.trim();
+  const ispNeutral: boolean = isNeutralIspFilter(ispFilter);
   for (const node of nodes) {
     if (config.excludeMetadataNodes && isMetadataNode(node.name)) {
       rejected.push({ node: node, reason: REASON_METADATA });
@@ -399,8 +448,8 @@ export function applyStaticFilters(nodes: Array<ProxyNode>, config: NodeFilterCo
       rejected.push({ node: enriched, reason: REASON_MULTIPLIER });
       continue;
     }
-    if (config.ispFilter.length > 0
-      && (enriched.ispTag === undefined || enriched.ispTag !== config.ispFilter)) {
+    if (!ispNeutral
+      && (enriched.ispTag === undefined || enriched.ispTag !== ispFilter)) {
       rejected.push({ node: enriched, reason: REASON_ISP });
       continue;
     }

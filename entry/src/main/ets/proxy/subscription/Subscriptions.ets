@@ -63,7 +63,42 @@ export interface BatchRefreshSummary {
 }
 
 /** Default worker count for refreshAllSubscriptions() (bounded fan-out). */
-const DEFAULT_REFRESH_CONCURRENCY: number = 3;
+export const DEFAULT_REFRESH_CONCURRENCY: number = 3;
+
+/**
+ * Pure batch summary over one outcome per named subscription.
+ *
+ * A result counts as SUCCESS only when `ok` is true AND no `error` is set.
+ * The `ok: true` + `error` shape is the cache-fallback result (fetch failed,
+ * last-known-good cache kept): the provider did NOT update, so it must be
+ * reported as failed and retried on the next round. Missing outcomes are
+ * treated as failures too, so a name is never silently dropped.
+ */
+export function summarizeBatchResults(names: Array<string>,
+  outcomes: Array<SubscriptionOpResult>): BatchRefreshSummary {
+  const total: number = names.length;
+  let succeeded: number = 0;
+  const failedNames: Array<string> = [];
+  for (let i = 0; i < total; i++) {
+    if (i >= outcomes.length) {
+      failedNames.push(names[i]);
+      continue;
+    }
+    const result: SubscriptionOpResult = outcomes[i];
+    if (result.ok && result.error === undefined) {
+      succeeded++;
+    } else {
+      failedNames.push(names[i]);
+    }
+  }
+  const summary: BatchRefreshSummary = {
+    total: total,
+    succeeded: succeeded,
+    failed: failedNames.length,
+    failedNames: failedNames
+  };
+  return summary;
+}
 
 // --------------------------------------------------------------------------
 // Secret-safe URL redaction (pure; applied to every warning/error log so an
@@ -680,6 +715,10 @@ export class Subscriptions {
     if (total === 0) {
       return { total: 0, succeeded: 0, failed: 0, failedNames: [] };
     }
+    const names: Array<string> = [];
+    for (let i = 0; i < total; i++) {
+      names.push(targets[i].name);
+    }
     const requested: number = concurrency !== undefined && concurrency > 0
       ? Math.floor(concurrency) : DEFAULT_REFRESH_CONCURRENCY;
     const limit: number = requested > 0 ? requested : DEFAULT_REFRESH_CONCURRENCY;
@@ -694,29 +733,19 @@ export class Subscriptions {
       workers.push(this.refreshBatchWorker(targets, results, state));
     }
     await Promise.all(workers);
-    let succeeded: number = 0;
-    const failedNames: Array<string> = [];
+    const outcomes: Array<SubscriptionOpResult> = [];
     for (let i = 0; i < total; i++) {
       const result: SubscriptionOpResult | null = results[i];
-      // A cache fallback (ok + error) is NOT a successful update: the record
-      // kept its previous data and must be retried on the next round.
-      if (result !== null && result.ok && result.error === undefined) {
-        succeeded++;
-      } else {
-        failedNames.push(targets[i].name);
-      }
+      // A worker slot that never produced a result is a failure, not a skip.
+      outcomes.push(result !== null ? result : { ok: false, error: 'refresh did not run' });
     }
-    if (succeeded > 0) {
+    const summary: BatchRefreshSummary = summarizeBatchResults(names, outcomes);
+    if (summary.succeeded > 0) {
       // One registry flush + one pool rebuild for the whole batch.
       await this.persist();
       await this.getPooledData();
     }
-    return {
-      total: total,
-      succeeded: succeeded,
-      failed: failedNames.length,
-      failedNames: failedNames
-    };
+    return summary;
   }
 
   /** Worker body: claim the next index, refresh it, record the result. */
@@ -849,8 +878,20 @@ export class Subscriptions {
       }
       return { ok: false, error: parsed.error !== undefined ? parsed.error : 'fetch failed' };
     }
-    await this.writeRawYaml(record.id, parsed.rawYaml);
+    const cacheWritten: boolean = await this.writeRawYaml(record.id, parsed.rawYaml);
     this.dataCache.set(record.id, parsed.data);
+    if (!cacheWritten) {
+      // The fresh data is usable for this session (memory cache), but the
+      // on-disk last-known-good cache is unchanged. Do NOT advance updatedAt:
+      // that would tell the updater "refreshed" and postpone the retry by a
+      // full interval while a restart would still load the OLD nodes.
+      return {
+        ok: true,
+        record: record,
+        data: parsed.data,
+        error: 'cache write failed; kept previous cache'
+      };
+    }
     record.updatedAt = Date.now();
     record.nodeCount = parsed.data.proxies.length;
     record.updateIntervalHours = parsed.updateIntervalHours;
@@ -892,10 +933,14 @@ export class Subscriptions {
    * then rename it over `<id>.yaml`. A process kill or write failure leaves
    * the previous last-known-good YAML 100% intact; on any failure the temp
    * file is unlinked best-effort so it can never be mistaken for a cache.
+   *
+   * Returns true only when the rename committed; false means the PREVIOUS
+   * cache (if any) is still authoritative and the caller must not record the
+   * fetch as complete.
    */
-  private async writeRawYaml(id: string, yaml: string): Promise<void> {
+  private async writeRawYaml(id: string, yaml: string): Promise<boolean> {
     if (yaml.length === 0) {
-      return;
+      return false;
     }
     const dir: string = this.filesDir + '/' + SUB_DIR;
     const path: string = this.cachePath(id);
@@ -913,9 +958,11 @@ export class Subscriptions {
       }
       // POSIX rename: replaces the destination atomically in one step.
       fileIo.renameSync(tmpPath, path);
+      return true;
     } catch (err) {
       this.logWarn('writeRawYaml failed: ' + JSON.stringify(err));
       this.unlinkQuietly(tmpPath);
+      return false;
     }
   }
 
