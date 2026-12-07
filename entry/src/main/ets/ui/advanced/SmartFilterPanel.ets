@@ -183,8 +183,7 @@ export struct SmartFilterPanel {
         .lineHeight(16)
 
       PrimaryButton({
-        label: this.screeningActive ? '取消筛选'
-          : '开始智能筛选（连通性 + Muse + IPure/IPCECE）',
+        label: this.screeningActive ? '取消筛选' : '开始智能筛选',
         onButtonClick: () => {
           if (this.screeningActive) {
             this.onCancelScreening();
@@ -254,6 +253,25 @@ export struct SmartFilterPanel {
       }
     }
     .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  /** Equal-width preset button so both presets fit inside the card. */
+  @Builder
+  presetButton(label: string, order: Array<string>) {
+    Button(label)
+      .fontSize(13)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(ProxyUiColors.primary(isFilterDark()))
+      .backgroundColor(ProxyUiColors.primarySoft(isFilterDark()))
+      .borderRadius(10)
+      .height(40)
+      .layoutWeight(1)
+      .padding({ left: 10, right: 10 })
+      .onClick(() => {
+        this.setPreferredOrder(order);
+      })
+      .accessibilityText('优先地区预设 ' + label)
   }
 
   @Builder
@@ -296,14 +314,8 @@ export struct SmartFilterPanel {
         .fontWeight(FontWeight.Medium)
         .fontColor(ProxyUiColors.primary(isFilterDark()))
       Row({ space: 8 }) {
-        GhostButton({
-          label: '美国优先 US→JP→SG',
-          onButtonClick: () => this.setPreferredOrder(['US', 'JP', 'SG'])
-        })
-        GhostButton({
-          label: '低延迟近邻 JP→SG→US',
-          onButtonClick: () => this.setPreferredOrder(['JP', 'SG', 'US'])
-        })
+        this.presetButton('美区优先 US→JP', ['US', 'JP', 'SG'])
+        this.presetButton('亚太近邻 JP→SG', ['JP', 'SG', 'US'])
       }
       .width('100%')
 
@@ -377,6 +389,7 @@ export struct SmartFilterPanel {
       })
     }
     .width('100%')
+    .alignItems(HorizontalAlign.Start)
   }
 
   @Builder
@@ -514,6 +527,7 @@ export struct SmartFilterPanel {
       }
     }
     .width('100%')
+    .alignItems(HorizontalAlign.Start)
   }
 
   build() {

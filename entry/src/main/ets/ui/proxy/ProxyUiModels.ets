@@ -119,6 +119,26 @@ export class ProxyUiColors {
     return dark ? '#6B7280' : '#9CA3AF';
   }
 
+  /** Neutral surface behind idle / stopped status pills. */
+  static neutralSurface(dark: boolean): string {
+    return dark ? '#242934' : '#E8ECF2';
+  }
+
+  /** Slightly cooler neutral surface behind untested delay pills. */
+  static neutralSurfaceAlt(dark: boolean): string {
+    return dark ? '#242934' : '#EDF0F5';
+  }
+
+  /** Crisp muted-gray dot for neutral status pills (same in both modes). */
+  static neutralDot(dark: boolean): string {
+    return '#94A3B8';
+  }
+
+  /** High-contrast neutral pill text. */
+  static neutralText(dark: boolean): string {
+    return dark ? '#CBD5E1' : '#475569';
+  }
+
   /** Primary action / enabled accent. */
   static primary(dark: boolean): string {
     return dark ? '#3B82F6' : '#0A59F7';
@@ -206,6 +226,23 @@ export class ProxyUiColors {
 }
 
 // ---------------------------------------------------------------------------
+// Neutral status detection (idle / stopped / untested pills)
+// ---------------------------------------------------------------------------
+
+/**
+ * Neutral grays that should render as the calm idle/untested pill instead of
+ * a tinted semantic pill. Covers the legacy textTertiary values and the
+ * former unmeasured-delay gray.
+ */
+const NEUTRAL_STATUS_COLORS: Array<string> =
+  ['#9CA3AF', '#6B7280', '#94A3B8', '#B8C0CC', '#64748B', '#475569'];
+
+/** True when a status color denotes a neutral idle/untested state. */
+export function isNeutralStatusColor(color: string): boolean {
+  return NEUTRAL_STATUS_COLORS.indexOf(color.toUpperCase()) >= 0;
+}
+
+// ---------------------------------------------------------------------------
 // Pure formatting helpers (unit-tested in UiProxyAdvancedHelpers.test.ets)
 // ---------------------------------------------------------------------------
 
@@ -263,11 +300,14 @@ export function formatDelayText(delayMs: number): string {
 
 /**
  * Picks the pragmatic status color for a delay value.
- * `<200` green, `<500` amber, `0` (timeout) and above red, negative gray.
+ * `<200` green, `<500` amber, `0` (timeout) and above red.
+ * Negative values (never measured) use a solid neutral slate so the white
+ * badge text stays crisp in both light and dark modes (the old light gray
+ * produced white-on-light-gray, which was illegible in dark mode).
  */
 export function delayStatusColor(delayMs: number): string {
   if (delayMs < 0) {
-    return '#9CA3AF';
+    return '#475569';
   }
   if (delayMs === 0) {
     return '#DC2626';
