@@ -1,0 +1,236 @@
+/**
+ * WebFileChooser.ets — native `<input type="file">` bridge for the embedded
+ * muse.ai web experience (HarmonyOS 7 / API 26).
+ *
+ * Bowen's framework shipped no onShowFileSelector at all, so file uploads did
+ * nothing. This module routes by accept types / capture flag:
+ *   - capture                    → cameraPicker.pick (@kit.CameraKit)
+ *   - image/* / video/* or media extensions → photoAccessHelper.PhotoViewPicker
+ *   - everything else (incl. empty accept) → picker.DocumentViewPicker
+ * `handleShowFileSelector` guarantees `event.result.handleFileList([])` is
+ * called on cancel, error, or exception so the web page never hangs in a
+ * permanent "waiting for file" state.
+ *
+ * Strict ArkTS: no `any`, no deprecated getContext() (explicit
+ * common.UIAbilityContext parameter).
+ */
+import { common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import lazy { cameraPicker } from '@kit.CameraKit';
+import lazy { photoAccessHelper } from '@kit.MediaLibraryKit';
+import lazy { picker } from '@kit.CoreFileKit';
+
+/** Max files one upload may pick (chat attachments; matches reference UX). */
+const MAX_SELECT_COUNT: number = 9;
+
+/** Image extensions routed to the photo picker (without the leading dot). */
+const IMAGE_EXTS: Set<string> = new Set<string>([
+  'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'heic', 'heif', 'avif', 'svg'
+]);
+
+/** Video extensions routed to the photo picker (without the leading dot). */
+const VIDEO_EXTS: Set<string> = new Set<string>([
+  'mp4', 'mov', 'm4v', 'webm', 'avi', 'mkv', '3gp'
+]);
+
+/** Where a file selection should be satisfied from. */
+export enum FileChooserRoute {
+  CAMERA = 0,
+  PHOTO_PICKER = 1,
+  DOCUMENT_PICKER = 2
+}
+
+/**
+ * Pure routing decision for a show-file-selector event.
+ *
+ * Rules:
+ * - `isCapture === true` wins immediately → CAMERA (the page asked to shoot).
+ * - otherwise inspect acceptTypes: any `image/*` or known image ext, or any
+ *   `video/*` / known video ext → PHOTO_PICKER (system gallery, mixed list).
+ * - everything else — including an empty accept list and document
+ *   extensions like `.pdf` — → DOCUMENT_PICKER.
+ */
+export function classifyFileChooserRoute(acceptTypes: Array<string>, isCapture: boolean): FileChooserRoute {
+  if (isCapture) {
+    return FileChooserRoute.CAMERA;
+  }
+  let hasImage: boolean = false;
+  let hasVideo: boolean = false;
+  let hasOther: boolean = false;
+  for (const raw of acceptTypes) {
+    const t: string = raw.trim().toLowerCase();
+    if (t.length === 0) {
+      continue;
+    }
+    if (t.startsWith('image/')) {
+      hasImage = true;
+    } else if (t.startsWith('video/')) {
+      hasVideo = true;
+    } else if (t.startsWith('audio/')) {
+      // Muse may accept audio uploads; the photo picker has no audio view and
+      // camera capture is wrong, so treat audio as "other".
+      hasOther = true;
+    } else if (t.startsWith('.')) {
+      const ext: string = t.substring(1);
+      if (IMAGE_EXTS.has(ext)) {
+        hasImage = true;
+      } else if (VIDEO_EXTS.has(ext)) {
+        hasVideo = true;
+      } else {
+        hasOther = true;
+      }
+    } else if (t.includes('/')) {
+      // Unknown well-formed MIME type → conservative document route.
+      hasOther = true;
+    } else {
+      // Bare token (e.g. "pdf") → conservative document route.
+      hasOther = true;
+    }
+  }
+  if (hasOther) {
+    // Non-media types present (mixed media + documents, or pure documents):
+    // the document picker can select every listed type, the photo picker
+    // cannot — conservative route wins.
+    return FileChooserRoute.DOCUMENT_PICKER;
+  }
+  if (hasImage || hasVideo) {
+    return FileChooserRoute.PHOTO_PICKER;
+  }
+  // Empty accept list → generic documents.
+  return FileChooserRoute.DOCUMENT_PICKER;
+}
+
+/** Best-effort single-line log of the event we are about to route. */
+function describeSelectorEvent(event: OnShowFileSelectorEvent): string {
+  try {
+    return 'accept=' + JSON.stringify(event.fileSelector.getAcceptType())
+      + ', capture=' + event.fileSelector.isCapture()
+      + ', mode=' + event.fileSelector.getMode();
+  } catch (err) {
+    return 'uninspectable';
+  }
+}
+
+/**
+ * Native onShowFileSelector implementation. Returns `true` synchronously and
+ * back-fills `event.result.handleFileList(...)` when a picker resolves.
+ * EVERY failure path calls handleFileList([]) exactly once so the web page's
+ * file input never stays armed forever.
+ */
+export function handleShowFileSelector(event: OnShowFileSelectorEvent, context: common.UIAbilityContext): boolean {
+  if (!event) {
+    return false;
+  }
+  let acceptTypes: Array<string> = [];
+  let isCapture: boolean = false;
+  try {
+    acceptTypes = event.fileSelector.getAcceptType();
+    isCapture = event.fileSelector.isCapture();
+  } catch (err) {
+    console.error('fileSelector introspection failed: ' + JSON.stringify(err));
+    abortFileSelection(event);
+    return true;
+  }
+  const route: FileChooserRoute = classifyFileChooserRoute(acceptTypes, isCapture);
+  console.info('onShowFileSelector routed: ' + describeSelectorEvent(event) + ' → ' + route);
+  try {
+    if (route === FileChooserRoute.CAMERA) {
+      openCameraPicker(event, context);
+    } else if (route === FileChooserRoute.PHOTO_PICKER) {
+      openPhotoPicker(event);
+    } else {
+      openDocumentPicker(event);
+    }
+  } catch (err) {
+    console.error('picker launch failed: ' + JSON.stringify(err));
+    abortFileSelection(event);
+  }
+  return true;
+}
+
+/** Always called on cancel/error so ArkWeb's file input never hangs. */
+function abortFileSelection(event: OnShowFileSelectorEvent): void {
+  try {
+    event.result.handleFileList([]);
+  } catch (err) {
+    console.error('handleFileList([]) failed: ' + JSON.stringify(err));
+  }
+}
+
+/** Fill one handleFileList, guarding both re-entry and throw paths. */
+function deliverFileList(event: OnShowFileSelectorEvent, uris: Array<string>): void {
+  let done: boolean = false;
+  try {
+    event.result.handleFileList(uris);
+    done = true;
+  } catch (err) {
+    console.error('handleFileList failed: ' + JSON.stringify(err));
+  }
+  if (!done) {
+    abortFileSelection(event);
+  }
+}
+
+/** capture → system camera via cameraPicker.pick (no CAMERA permission needed). */
+function openCameraPicker(event: OnShowFileSelectorEvent, context: common.UIAbilityContext): void {
+  const profile: cameraPicker.PickerProfile = new cameraPicker.PickerProfile();
+  cameraPicker.pick(context, [cameraPicker.PickerMediaType.PHOTO], profile)
+    .then((result: cameraPicker.PickerResult) => {
+      if (result.resultCode === 0 && result.resultUri !== undefined && result.resultUri.length > 0) {
+        deliverFileList(event, [result.resultUri]);
+      } else {
+        // User cancelled or the camera failed: empty list = clean abort.
+        abortFileSelection(event);
+      }
+    })
+    .catch((err: BusinessError) => {
+      console.error('cameraPicker.pick failed: ' + err.code + ', ' + err.message);
+      abortFileSelection(event);
+    });
+}
+
+/** image/* / video/* → system gallery via photoAccessHelper.PhotoViewPicker. */
+function openPhotoPicker(event: OnShowFileSelectorEvent): void {
+  const acceptTypes: Array<string> = event.fileSelector.getAcceptType();
+  let wantsVideo: boolean = false;
+  let wantsImage: boolean = false;
+  for (const raw of acceptTypes) {
+    const t: string = raw.trim().toLowerCase();
+    if (t.startsWith('video/') || (t.startsWith('.') && VIDEO_EXTS.has(t.substring(1)))) {
+      wantsVideo = true;
+    } else if (t.startsWith('image/') || (t.startsWith('.') && IMAGE_EXTS.has(t.substring(1)))) {
+      wantsImage = true;
+    }
+  }
+  const photoPicker = new photoAccessHelper.PhotoViewPicker();
+  const options = new photoAccessHelper.PhotoSelectOptions();
+  if (wantsVideo && !wantsImage) {
+    options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE;
+  } else {
+    options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
+  }
+  options.maxSelectNumber = MAX_SELECT_COUNT;
+  photoPicker.select(options)
+    .then((result: photoAccessHelper.PhotoSelectResult) => {
+      deliverFileList(event, result.photoUris);
+    })
+    .catch((err: BusinessError) => {
+      console.error('PhotoViewPicker.select failed: ' + err.code + ', ' + err.message);
+      abortFileSelection(event);
+    });
+}
+
+/** Generic files → system document picker via picker.DocumentViewPicker. */
+function openDocumentPicker(event: OnShowFileSelectorEvent): void {
+  const docPicker = new picker.DocumentViewPicker();
+  const options = new picker.DocumentSelectOptions();
+  options.maxSelectNumber = MAX_SELECT_COUNT;
+  docPicker.select(options)
+    .then((uris: Array<string>) => {
+      deliverFileList(event, uris);
+    })
+    .catch((err: BusinessError) => {
+      console.error('DocumentViewPicker.select failed: ' + err.code + ', ' + err.message);
+      abortFileSelection(event);
+    });
+}
