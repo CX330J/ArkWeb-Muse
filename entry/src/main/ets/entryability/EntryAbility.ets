@@ -1,41 +1,413 @@
 /**
  * EntryAbility — Stage-model UI ability.
  *
- * Phase 0 keeps this minimal: load pages/Index. Phase 2 wires the full
- * web host, profile switching, and proxy controls onto it.
+ * Responsibilities (Phase 1A):
+ * - Kick off CoreServices.init as early as possible.
+ * - Publish safe-area insets / window size (vp) and dark-mode state into
+ *   AppStorage BEFORE first frame, and keep them updated via listeners.
+ * - Pragmatic window chrome: OFFSET keyboard avoidance, hidden window
+ *   decor, immersive status bar colors that follow dark mode.
+ * - Validate muse.ai deep links (cold start + onNewWant) into AppStorage.
+ * - Force the en-US app preferred language (mobile-US persona) when the
+ *   stored preference allows it.
+ *
+ * loadContent('pages/Index') stays intact — Phase 2 wires the full host.
  */
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
-import { window } from '@kit.ArkUI';
+import { KeyboardAvoidMode, window } from '@kit.ArkUI';
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
+import { i18n } from '@kit.LocalizationKit';
+import { CoreServices } from '../core/CoreServices';
+import { appLogger } from '../core/logging/SafeLogger';
+import { isAllowedMuseHost } from '../core/constants/AppConfig';
+import {
+  INSET_TOP_VP,
+  INSET_BOTTOM_VP,
+  SCREEN_WIDTH_VP,
+  SCREEN_HEIGHT_VP,
+  IS_DARK_MODE,
+  DEEP_LINK_URL,
+  US_LOCALE_FORCE_ENABLED
+} from '../core/constants/StorageKeys';
 
-const DOMAIN: number = 0x3200;
 const TAG: string = 'ArkWebMuseAbility';
 
+/** Default for US_LOCALE_FORCE_ENABLED before preferences exist. */
+const US_LOCALE_DEFAULT: boolean = true;
+
 export default class EntryAbility extends UIAbility {
+  private mainWindow: window.Window | null = null;
+  // Named callback members: window.off() only unregisters when handed the
+  // same function reference, so re-entry does not accumulate listeners.
+  private onAvoidAreaChangeCallback: ((data: window.AvoidAreaOptions) => void) | null = null;
+  private onWindowSizeChangeCallback: ((size: window.Size) => void) | null = null;
+  // Last values published to AppStorage — skip writes when unchanged.
+  private publishedTopVp: number = -1;
+  private publishedBottomVp: number = -1;
+  private publishedWidthVp: number = -1;
+  private publishedHeightVp: number = -1;
+
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    // Core services (prefs + HUKS vault): start async, never block launch.
+    try {
+      CoreServices.init(this.context).catch((err: BusinessError) => {
+        appLogger.errorObject(TAG, 'CoreServices.init failed: ' + err.message, err);
+      });
+    } catch (err) {
+      appLogger.errorObject(TAG, 'CoreServices.init exception', err as Object);
+    }
+
+    // Follow the system dark/light mode; publish before first frame so the
+    // page can pick the right background without a white flash.
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'setColorMode exception: %{public}s', JSON.stringify(err));
+      appLogger.errorObject(TAG, 'setColorMode exception', err as Object);
     }
-    hilog.info(DOMAIN, TAG, 'ability onCreate');
+    this.publishDarkMode();
+
+    // Cold-start deep link: validate want.uri before anything else.
+    const coldStartUrl: string = this.extractAllowedDeepLink(want);
+    AppStorage.setOrCreate(DEEP_LINK_URL, coldStartUrl);
+    if (coldStartUrl.length > 0) {
+      appLogger.info(TAG, 'cold start deep link accepted');
+    }
+
+    // Align the app language with the mobile-US persona (default on).
+    this.applyUsLocale();
+    appLogger.info(TAG, 'ability onCreate');
+  }
+
+  onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    // Warm-start deep link: republish only when the URL changed.
+    const deepLinkUrl: string = this.extractAllowedDeepLink(want);
+    if (deepLinkUrl.length > 0) {
+      const previous: string | undefined = AppStorage.get<string>(DEEP_LINK_URL);
+      if (previous !== deepLinkUrl) {
+        AppStorage.setOrCreate(DEEP_LINK_URL, deepLinkUrl);
+        appLogger.info(TAG, 'warm start deep link accepted');
+      }
+    }
+    appLogger.info(TAG, 'ability onNewWant');
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
-    windowStage.loadContent('pages/Index', (err) => {
-      if (err.code !== 0) {
-        hilog.error(DOMAIN, TAG, 'loadContent failed: %{public}s', JSON.stringify(err));
-      } else {
-        hilog.info(DOMAIN, TAG, 'loadContent ok');
+    // Critical order: publish all first-frame state BEFORE loadContent so
+    // the page never renders with zero insets or the wrong theme.
+    let windowClass: window.Window | null = null;
+    try {
+      windowClass = windowStage.getMainWindowSync();
+    } catch (err) {
+      appLogger.errorObject(TAG, 'getMainWindowSync exception', err as Object);
+    }
+
+    if (windowClass !== null) {
+      this.mainWindow = windowClass;
+      this.publishWindowMetrics(windowClass);
+      this.publishAvoidAreaInsets(windowClass);
+      this.subscribeWindowListeners(windowClass);
+      this.applyWindowChrome(windowClass);
+    }
+
+    windowStage.loadContent('pages/Index', (err: BusinessError) => {
+      if (err && err.code !== 0) {
+        appLogger.errorObject(TAG, 'loadContent failed', err);
+        return;
       }
+      appLogger.info(TAG, 'loadContent ok');
+      if (windowClass === null) {
+        return;
+      }
+      // Keyboard avoidance is a UIContext call; after content load is the
+      // safe point and does not block first frame.
+      this.applyKeyboardAvoidMode(windowClass);
     });
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {
-    hilog.debug(DOMAIN, TAG, 'configuration update: %{public}s', JSON.stringify(newConfig));
+    // Only COLOR_MODE_DARK counts as dark (Configuration defaults to light).
+    const isDark: boolean = newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    const previous: boolean | undefined = AppStorage.get<boolean>(IS_DARK_MODE);
+    if (previous !== isDark) {
+      AppStorage.setOrCreate(IS_DARK_MODE, isDark);
+      appLogger.info(TAG, 'dark mode updated: ' + (isDark ? 'dark' : 'light'));
+    }
+  }
+
+  onWindowStageDestroy(): void {
+    this.detachWindowListeners();
+    this.mainWindow = null;
+    appLogger.info(TAG, 'ability onWindowStageDestroy');
   }
 
   onDestroy(): void {
-    hilog.info(DOMAIN, TAG, 'ability onDestroy');
+    appLogger.info(TAG, 'ability onDestroy');
+  }
+
+  // ==================== Deep links ====================
+
+  /**
+   * Returns want.uri when it is an https URL on an allowed muse.ai host,
+   * otherwise '' (never throws, never logs the raw URL).
+   */
+  private extractAllowedDeepLink(want: Want): string {
+    const uri: string | undefined = want.uri;
+    if (uri === undefined || uri.length === 0) {
+      return '';
+    }
+    if (!isAllowedMuseHost(uri)) {
+      appLogger.warn(TAG, 'deep link rejected (host not allowed)');
+      return '';
+    }
+    return uri;
+  }
+
+  // ==================== Locale ====================
+
+  /**
+   * Forces the en-US app preferred language so the Web HTTP
+   * `Accept-Language` header aligns with the mobile-US persona. Guarded by
+   * the persisted preference (default true); wrapped in try/catch because
+   * the setting only takes effect after a cold start.
+   */
+  private applyUsLocale(): void {
+    let force: boolean = US_LOCALE_DEFAULT;
+    try {
+      if (CoreServices.prefs.isReady()) {
+        force = CoreServices.prefs.getBoolean(US_LOCALE_FORCE_ENABLED, US_LOCALE_DEFAULT);
+      }
+    } catch (err) {
+      appLogger.errorObject(TAG, 'read US_LOCALE_FORCE_ENABLED exception', err as Object);
+    }
+    if (!force) {
+      return;
+    }
+    try {
+      i18n.System.setAppPreferredLanguage('en-US');
+      appLogger.info(TAG, 'app preferred language set to en-US');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setAppPreferredLanguage exception', err as Object);
+    }
+  }
+
+  // ==================== Dark mode ====================
+
+  private publishDarkMode(): void {
+    const isDark: boolean = this.resolveIsDarkMode();
+    const previous: boolean | undefined = AppStorage.get<boolean>(IS_DARK_MODE);
+    if (previous !== isDark) {
+      AppStorage.setOrCreate(IS_DARK_MODE, isDark);
+    }
+  }
+
+  /** Configuration defaults to light; only DARK is treated as dark. */
+  private resolveIsDarkMode(): boolean {
+    const config: Configuration = this.context.config;
+    return config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+  }
+
+  // ==================== Window metrics (vp) ====================
+
+  /**
+   * Publishes window size in vp. Uses the UIContext px2vp so the density
+   * conversion always matches the running page.
+   */
+  private publishWindowMetrics(windowClass: window.Window): void {
+    try {
+      const rect: window.Rect = windowClass.getWindowProperties().windowRect;
+      this.writeSize(rect.width, rect.height);
+    } catch (err) {
+      appLogger.errorObject(TAG, 'getWindowProperties exception', err as Object);
+    }
+  }
+
+  /**
+   * Publishes safe-area insets in vp:
+   * - top: TYPE_SYSTEM top rect (status bar)
+   * - bottom: TYPE_NAVIGATION_INDICATOR bottom rect (gesture bar), with
+   *   TYPE_SYSTEM bottom as fallback.
+   */
+  private publishAvoidAreaInsets(windowClass: window.Window): void {
+    try {
+      const systemArea: window.AvoidArea =
+        windowClass.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      this.writeTopInset(systemArea.topRect.height);
+      if (systemArea.bottomRect.height > 0) {
+        this.writeBottomInset(systemArea.bottomRect.height);
+      }
+    } catch (err) {
+      appLogger.errorObject(TAG, 'getWindowAvoidArea TYPE_SYSTEM exception', err as Object);
+    }
+    try {
+      const indicatorArea: window.AvoidArea =
+        windowClass.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+      if (indicatorArea.bottomRect.height > 0) {
+        this.writeBottomInset(indicatorArea.bottomRect.height);
+      }
+    } catch (err) {
+      appLogger.errorObject(TAG, 'getWindowAvoidArea TYPE_NAVIGATION_INDICATOR exception', err as Object);
+    }
+  }
+
+  private writeTopInset(px: number): void {
+    const vp: number = this.px2vp(px);
+    if (vp <= 0 || vp === this.publishedTopVp) {
+      return;
+    }
+    this.publishedTopVp = vp;
+    AppStorage.setOrCreate(INSET_TOP_VP, vp);
+  }
+
+  private writeBottomInset(px: number): void {
+    const vp: number = this.px2vp(px);
+    if (vp <= 0 || vp === this.publishedBottomVp) {
+      return;
+    }
+    this.publishedBottomVp = vp;
+    AppStorage.setOrCreate(INSET_BOTTOM_VP, vp);
+  }
+
+  private writeSize(widthPx: number, heightPx: number): void {
+    const widthVp: number = this.px2vp(widthPx);
+    const heightVp: number = this.px2vp(heightPx);
+    if (widthVp === this.publishedWidthVp && heightVp === this.publishedHeightVp) {
+      return;
+    }
+    this.publishedWidthVp = widthVp;
+    this.publishedHeightVp = heightVp;
+    AppStorage.setOrCreate(SCREEN_WIDTH_VP, widthVp);
+    AppStorage.setOrCreate(SCREEN_HEIGHT_VP, heightVp);
+  }
+
+  /** Density conversion through the window's UIContext (falls back to 1:1). */
+  private px2vp(px: number): number {
+    const win: window.Window | null = this.mainWindow;
+    if (win === null) {
+      return px;
+    }
+    try {
+      return win.getUIContext().px2vp(px);
+    } catch (err) {
+      appLogger.errorObject(TAG, 'px2vp exception', err as Object);
+      return px;
+    }
+  }
+
+  // ==================== Window listeners ====================
+
+  private subscribeWindowListeners(windowClass: window.Window): void {
+    // Detach first so repeated entry never accumulates listeners.
+    this.detachWindowListeners();
+
+    const avoidAreaCb: (data: window.AvoidAreaOptions) => void =
+      (data: window.AvoidAreaOptions): void => {
+        if (data.type === window.AvoidAreaType.TYPE_SYSTEM) {
+          this.writeTopInset(data.area.topRect.height);
+          if (data.area.bottomRect.height > 0) {
+            this.writeBottomInset(data.area.bottomRect.height);
+          }
+        } else if (data.type === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) {
+          if (data.area.bottomRect.height > 0) {
+            this.writeBottomInset(data.area.bottomRect.height);
+          }
+        }
+      };
+    const sizeCb: (size: window.Size) => void = (size: window.Size): void => {
+      this.writeSize(size.width, size.height);
+    };
+
+    try {
+      windowClass.on('avoidAreaChange', avoidAreaCb);
+      this.onAvoidAreaChangeCallback = avoidAreaCb;
+    } catch (err) {
+      appLogger.errorObject(TAG, 'avoidAreaChange subscribe exception', err as Object);
+    }
+    try {
+      windowClass.on('windowSizeChange', sizeCb);
+      this.onWindowSizeChangeCallback = sizeCb;
+    } catch (err) {
+      appLogger.errorObject(TAG, 'windowSizeChange subscribe exception', err as Object);
+    }
+  }
+
+  private detachWindowListeners(): void {
+    const windowClass: window.Window | null = this.mainWindow;
+    const avoidAreaCb: ((data: window.AvoidAreaOptions) => void) | null =
+      this.onAvoidAreaChangeCallback;
+    const sizeCb: ((size: window.Size) => void) | null = this.onWindowSizeChangeCallback;
+    this.onAvoidAreaChangeCallback = null;
+    this.onWindowSizeChangeCallback = null;
+    if (windowClass === null) {
+      return;
+    }
+    if (avoidAreaCb !== null) {
+      try {
+        windowClass.off('avoidAreaChange', avoidAreaCb);
+      } catch (err) {
+        appLogger.errorObject(TAG, 'avoidAreaChange unsubscribe exception', err as Object);
+      }
+    }
+    if (sizeCb !== null) {
+      try {
+        windowClass.off('windowSizeChange', sizeCb);
+      } catch (err) {
+        appLogger.errorObject(TAG, 'windowSizeChange unsubscribe exception', err as Object);
+      }
+    }
+  }
+
+  // ==================== Window chrome ====================
+
+  /**
+   * Pre-first-frame chrome: dark-mode window background (no white flash),
+   * transparent system bars, hidden window decor.
+   */
+  private applyWindowChrome(windowClass: window.Window): void {
+    const isDark: boolean = this.resolveIsDarkMode();
+    try {
+      windowClass.setWindowBackgroundColor(isDark ? '#000000' : '#FFFFFF');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setWindowBackgroundColor exception', err as Object);
+    }
+    if (deviceInfo.deviceType !== '2in1') {
+      try {
+        const barProperties: window.SystemBarProperties = {
+          statusBarColor: '#00000000',
+          navigationBarColor: '#00000000',
+          statusBarContentColor: isDark ? '#FFFFFF' : '#000000'
+        };
+        windowClass.setWindowSystemBarProperties(barProperties)
+          .catch((err: BusinessError) => {
+            appLogger.errorObject(TAG, 'setWindowSystemBarProperties failed: ' + err.message, err);
+          });
+      } catch (err) {
+        appLogger.errorObject(TAG, 'setWindowSystemBarProperties exception', err as Object);
+      }
+    }
+    // Hide the system-drawn window decor (title bar) — it overlaps the
+    // status bar row on phones and is meaningless for a full-bleed web host.
+    try {
+      windowClass.setWindowDecorVisible(false);
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setWindowDecorVisible exception', err as Object);
+    }
+    // 2in1 devices also expose a decor height knob.
+    if (deviceInfo.deviceType === '2in1') {
+      try {
+        windowClass.setWindowDecorHeight(40);
+      } catch (err) {
+        appLogger.errorObject(TAG, 'setWindowDecorHeight exception', err as Object);
+      }
+    }
+  }
+
+  /** OFFSET keeps the web viewport height stable while the keyboard shows. */
+  private applyKeyboardAvoidMode(windowClass: window.Window): void {
+    try {
+      windowClass.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.OFFSET);
+      appLogger.info(TAG, 'keyboard avoid mode = OFFSET');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setKeyboardAvoidMode exception', err as Object);
+    }
   }
 }

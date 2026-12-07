@@ -1,0 +1,156 @@
+/**
+ * SafeLogger.ets — redacting logger facade over hilog.
+ *
+ * Implements `ILogger` from the locked Phase 0 contracts. Every message is
+ * passed through `redactSensitiveText` BEFORE it reaches hilog, so tokens,
+ * passwords, cookies and credential-bearing URLs never land in the
+ * system log even when callers leak them into log strings.
+ *
+ * `redactSensitiveText` is exported as a pure function so the local Hypium
+ * suite can verify all pattern classes without touching hilog.
+ */
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { ILogger } from '../../contracts/CoreContracts';
+import { APP_LOG_DOMAIN } from '../constants/AppConfig';
+
+const REDACTED: string = '<REDACTED>';
+
+/**
+ * Long random-looking token (query/subscription style): 16+ chars from a
+ * URL-safe alphabet. Guarded by the preceding `?[a-z_]*=` so ordinary words
+ * are never eaten.
+ */
+const TOKEN_PATTERN: RegExp = /[?&][a-z_]+=(?:mgst_)?[A-Za-z0-9_-]{16,}/g;
+
+/**
+ * Bearer authorization tokens: "Bearer <token>".
+ */
+const BEARER_PATTERN: RegExp = /[Bb]earer\s+[A-Za-z0-9._~+/=-]{8,}/g;
+
+/**
+ * Password-style key/value pairs in query strings, bodies and JSON:
+ * password=..., pwd=..., "password":"...".
+ */
+const PASSWORD_PATTERN: RegExp =
+  /([?&"]?(?:password|passwd|pwd|pass|secret|api_?key|access_?token|refresh_?token)"?\s*[:=]\s*)(?:"[^"]{1,256}"|[^&\s,}"']{1,256})/gi;
+
+/**
+ * Cookie (and set-cookie) header values: "Cookie: ..." up to the next
+ * header-like boundary or end of fragment.
+ */
+const COOKIE_PATTERN: RegExp = /((?:set-)?cookie\s*:\s*)(?:[^;\r\n]{1,1024})/gi;
+
+/**
+ * UUIDs assigned to credential-bearing keys: uuid=..., session=...,
+ * session_id=..., client_id=..., account_id=... .
+ */
+const CREDENTIAL_UUID_PATTERN: RegExp =
+  /((?:uuid|session|sessionid|session_id|client_?id|account_?id)\s*[=:]\s*)[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g;
+
+/**
+ * Basic-auth credentials in URLs: https://user:pass@host →
+ * https://<REDACTED>@host.
+ */
+const BASIC_AUTH_URL_PATTERN: RegExp = /(https?):\/\/([^\s/:@?#[\]]+):([^\s/:@?#[\]]+)@/g;
+
+/**
+ * Bare muse session tokens, always sensitive regardless of key context:
+ * "mgst_" followed by enough characters to be a real token.
+ */
+const MGST_PATTERN: RegExp = /mgst_[A-Za-z0-9_-]{8,}/g;
+
+/**
+ * Replaces the secret tail of a `key=token` style match with REDACTED,
+ * keeping the key prefix (and, for JSON form, the surrounding quotes).
+ */
+function redactTokenMatch(match: string): string {
+  const eqIndex: number = match.indexOf('=');
+  if (eqIndex < 0) {
+    return REDACTED;
+  }
+  return match.substring(0, eqIndex + 1) + REDACTED;
+}
+
+/**
+ * Redacts sensitive material from a log fragment.
+ *
+ * Order matters: URL basic-auth first (so the userinfo colon does not get
+ * consumed by the token rule), then bearer tokens, then key/value secrets,
+ * cookies, credential UUIDs, and finally bare mgst_ tokens.
+ */
+export function redactSensitiveText(input: string): string {
+  if (input.length === 0) {
+    return input;
+  }
+  let out: string = input;
+  out = out.replace(BASIC_AUTH_URL_PATTERN, '$1://<REDACTED>@');
+  out = out.replace(BEARER_PATTERN, 'Bearer ' + REDACTED);
+  out = out.replace(PASSWORD_PATTERN, '$1' + REDACTED);
+  out = out.replace(COOKIE_PATTERN, '$1' + REDACTED);
+  out = out.replace(CREDENTIAL_UUID_PATTERN, '$1' + REDACTED);
+  out = out.replace(MGST_PATTERN, 'mgst_' + REDACTED);
+  out = out.replace(TOKEN_PATTERN, redactTokenMatch);
+  return out;
+}
+
+/** Internal redaction for error objects without touching their shape. */
+function describeError(err: Object): string {
+  let text: string = '';
+  try {
+    text = JSON.stringify(err);
+  } catch (e) {
+    // JSON.stringify can throw on cyclic error objects; fall back to a
+    // generic marker rather than crashing the logger.
+    text = '[unserializable error]';
+  }
+  if (text === undefined || text === null) {
+    text = '[unserializable error]';
+  }
+  return redactSensitiveText(text);
+}
+
+/**
+ * hilog-backed logger. Messages are size-guarded and redacted; the error
+ * object variant is serialized defensively (cyclic errors included).
+ */
+export class SafeLogger implements ILogger {
+  private readonly domain: number;
+  private readonly maxLen: number;
+
+  constructor(domain: number, maxLen: number) {
+    this.domain = domain;
+    this.maxLen = maxLen;
+  }
+
+  debug(tag: string, msg: string): void {
+    hilog.debug(this.domain, tag, '%{public}s', this.clip(redactSensitiveText(msg)));
+  }
+
+  info(tag: string, msg: string): void {
+    hilog.info(this.domain, tag, '%{public}s', this.clip(redactSensitiveText(msg)));
+  }
+
+  warn(tag: string, msg: string): void {
+    hilog.warn(this.domain, tag, '%{public}s', this.clip(redactSensitiveText(msg)));
+  }
+
+  error(tag: string, msg: string): void {
+    hilog.error(this.domain, tag, '%{public}s', this.clip(redactSensitiveText(msg)));
+  }
+
+  /** Logs a serialized, redacted exception object at error level. */
+  errorObject(tag: string, msg: string, err: Object): void {
+    hilog.error(this.domain, tag, '%{public}s %{public}s', this.clip(redactSensitiveText(msg)),
+      this.clip(describeError(err)));
+  }
+
+  private clip(msg: string): string {
+    if (msg.length <= this.maxLen) {
+      return msg;
+    }
+    return msg.substring(0, this.maxLen) + '…(' + msg.length.toString() + ')';
+  }
+}
+
+/** App-wide default logger instance (shared domain, 4 KiB per line). */
+export const appLogger: SafeLogger = new SafeLogger(APP_LOG_DOMAIN, 4096);
