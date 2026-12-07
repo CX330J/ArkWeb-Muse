@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Muse Fingerprint Self-Test</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f7fa;
+    --card: #ffffff;
+    --text: #1a2233;
+    --muted: #5b6472;
+    --line: #e3e8ef;
+    --accent: #0284c7;
+    --good: #059669;
+    --bad: #dc2626;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #10151d;
+      --card: #1a2230;
+      --text: #e7ecf3;
+      --muted: #93a0b4;
+      --line: #2a3342;
+      --accent: #38bdf8;
+      --good: #34d399;
+      --bad: #f87171;
+    }
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+    padding: 16px 12px 32px;
+  }
+  .wrap { max-width: 560px; margin: 0 auto; }
+  h1 { font-size: 18px; margin-bottom: 4px; }
+  .sub { color: var(--muted); font-size: 12px; margin-bottom: 16px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px 14px;
+    margin-bottom: 12px;
+    word-break: break-all;
+  }
+  .card h2 {
+    font-size: 13px;
+    color: var(--accent);
+    margin-bottom: 8px;
+    letter-spacing: .3px;
+    text-transform: uppercase;
+  }
+  .row { display: flex; gap: 8px; margin: 3px 0; }
+  .k { color: var(--muted); min-width: 118px; flex-shrink: 0; }
+  .v { font-family: ui-monospace, "Cascadia Mono", Menlo, monospace; font-size: 12.5px; }
+  .ok { color: var(--good); font-weight: 600; }
+  .fail { color: var(--bad); font-weight: 600; }
+  canvas { border: 1px dashed var(--line); border-radius: 8px; margin: 6px 0; max-width: 100%; }
+  pre.hash {
+    font-family: ui-monospace, Menlo, monospace;
+    font-size: 13px;
+    background: rgba(127,127,127,.12);
+    border-radius: 8px;
+    padding: 8px 10px;
+    margin-top: 6px;
+    overflow-x: auto;
+  }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--line); color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Muse Fingerprint Self-Test</h1>
+  <div class="sub">Live mobile-browser fingerprint signals &middot; US persona check</div>
+
+  <div class="card" id="card-ua">
+    <h2>User Agent</h2>
+    <div class="row"><span class="k">userAgent</span><span class="v" id="v-ua">…</span></div>
+    <div class="row"><span class="k">mobile</span><span class="v" id="v-mobile">…</span></div>
+    <div class="row"><span class="k">model</span><span class="v" id="v-model">…</span></div>
+    <div class="row"><span class="k">platform</span><span class="v" id="v-platform">…</span></div>
+    <div class="row"><span class="k">platformVersion</span><span class="v" id="v-pv">…</span></div>
+    <div class="row"><span class="k">fullVersionList</span><span class="v" id="v-fvl">…</span></div>
+  </div>
+
+  <div class="card" id="card-locale">
+    <h2>Locale &amp; Timezone</h2>
+    <div class="row"><span class="k">language</span><span class="v" id="v-lang">…</span></div>
+    <div class="row"><span class="k">languages</span><span class="v" id="v-langs">…</span></div>
+    <div class="row"><span class="k">timeZone (Intl)</span><span class="v" id="v-tz">…</span></div>
+    <div class="row"><span class="k">getTimezoneOffset</span><span class="v" id="v-off">…</span></div>
+    <div class="row"><span class="k">toString()</span><span class="v" id="v-datestr">…</span></div>
+    <div class="row"><span class="k">toLocaleString</span><span class="v" id="v-localestr">…</span></div>
+  </div>
+
+  <div class="card" id="card-hw">
+    <h2>Hardware &amp; Screen</h2>
+    <div class="row"><span class="k">screen</span><span class="v" id="v-screen">…</span></div>
+    <div class="row"><span class="k">avail</span><span class="v" id="v-avail">…</span></div>
+    <div class="row"><span class="k">devicePixelRatio</span><span class="v" id="v-dpr">…</span></div>
+    <div class="row"><span class="k">hardwareConcurrency</span><span class="v" id="v-cores">…</span></div>
+    <div class="row"><span class="k">deviceMemory</span><span class="v" id="v-mem">…</span></div>
+    <div class="row"><span class="k">maxTouchPoints</span><span class="v" id="v-touch">…</span></div>
+    <div class="row"><span class="k">webdriver</span><span class="v" id="v-wd">…</span></div>
+  </div>
+
+  <div class="card" id="card-canvas">
+    <h2>Canvas 2D</h2>
+    <canvas id="cv" width="220" height="60"></canvas>
+    <div class="row"><span class="k">Canvas hash</span></div>
+    <pre class="hash" id="h-canvas">…</pre>
+  </div>
+
+  <div class="card" id="card-webgl">
+    <h2>WebGL</h2>
+    <div class="row"><span class="k">UNMASKED_VENDOR</span><span class="v" id="v-glvendor">…</span></div>
+    <div class="row"><span class="k">UNMASKED_RENDERER</span><span class="v" id="v-glrender">…</span></div>
+    <div class="row"><span class="k">VENDOR</span><span class="v" id="v-glvendor2">…</span></div>
+  </div>
+
+  <div class="card" id="card-audio">
+    <h2>AudioContext</h2>
+    <div class="row"><span class="k">Audio hash</span></div>
+    <pre class="hash" id="h-audio">…</pre>
+  </div>
+
+  <div class="card" id="card-rects">
+    <h2>ClientRects</h2>
+    <div class="row"><span class="k">Rects hash</span></div>
+    <pre class="hash" id="h-rects">…</pre>
+  </div>
+
+  <div class="card" id="card-iframe">
+    <h2>Iframe Consistency</h2>
+    <div class="row"><span class="k">UA match</span><span class="v" id="v-ifua">…</span></div>
+    <div class="row"><span class="k">TZ match</span><span class="v" id="v-iftz">…</span></div>
+    <div class="row"><span class="k">Languages match</span><span class="v" id="v-iflang">…</span></div>
+  </div>
+
+  <div class="card" id="card-webrtc">
+    <h2>WebRTC Leak Test</h2>
+    <div class="row"><span class="k">Non-relay candidates</span><span class="v" id="v-rtc">…</span></div>
+    <div class="row"><span class="k">Leaked IPs</span><span class="v" id="v-rtcip">…</span></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+(function () {
+  function $(id) { return document.getElementById(id); }
+  function setText(id, val) { var el = $(id); if (el) { el.textContent = String(val); } }
+
+  // ---- FNV-1a 32-bit hex hash of a string ----
+  function fnv1a(str) {
+    var h = 0x811C9DC5;
+    for (var i = 0; i < str.length; i++) {
+      h = h ^ (str.charCodeAt(i) & 0xFF);
+      h = (h * 0x01000193) >>> 0;
+      h = h % 4294967296;
+    }
+    var hex = (h >>> 0).toString(16).toUpperCase();
+    while (hex.length < 8) { hex = "0" + hex; }
+    return hex;
+  }
+
+  // ---- UA / userAgentData ----
+  var nav = window.navigator;
+  setText("v-ua", nav.userAgent);
+  var uad = nav.userAgentData || null;
+  if (uad && typeof uad.getHighEntropyValues === "function") {
+    uad.getHighEntropyValues(
+      ["architecture", "bitness", "fullVersionList", "mobile", "model",
+       "platform", "platformVersion", "uaFullVersion", "wow64", "formFactors"]
+    ).then(function (hv) {
+      setText("v-mobile", hv.mobile);
+      setText("v-model", hv.model);
+      setText("v-platform", hv.platform);
+      setText("v-pv", hv.platformVersion);
+      var fvl = hv.fullVersionList || [];
+      var parts = [];
+      for (var i = 0; i < fvl.length; i++) {
+        parts.push(fvl[i].brand + " " + fvl[i].version);
+      }
+      setText("v-fvl", parts.join(" | "));
+    }).catch(function () {
+      setText("v-mobile", uad.mobile);
+      setText("v-model", uad.model || "(n/a)");
+      setText("v-platform", uad.platform);
+      setText("v-pv", "(unavailable)");
+      setText("v-fvl", "(unavailable)");
+    });
+  } else {
+    setText("v-mobile", "(userAgentData missing)");
+  }
+
+  // ---- locale / timezone ----
+  setText("v-lang", nav.language);
+  setText("v-langs", (nav.languages || []).join(", "));
+  try {
+    var dtf = new Intl.DateTimeFormat();
+    setText("v-tz", dtf.resolvedOptions().timeZone + " / " + dtf.resolvedOptions().locale);
+  } catch (e) { setText("v-tz", "error: " + e); }
+  setText("v-off", new Date().getTimezoneOffset() + " min");
+  setText("v-datestr", new Date().toString());
+  setText("v-localestr", new Date().toLocaleString());
+
+  // ---- hardware / screen ----
+  setText("v-screen", screen.width + " x " + screen.height);
+  setText("v-avail", screen.availWidth + " x " + screen.availHeight);
+  setText("v-dpr", window.devicePixelRatio);
+  setText("v-cores", nav.hardwareConcurrency);
+  setText("v-mem", nav.deviceMemory);
+  setText("v-touch", nav.maxTouchPoints);
+  setText("v-wd", nav.webdriver);
+
+  // ---- canvas fingerprint ----
+  try {
+    var cv = $("cv");
+    var ctx = cv.getContext("2d");
+    ctx.fillStyle = "#f0f4ff";
+    ctx.fillRect(0, 0, 220, 60);
+    ctx.fillStyle = "#0284c7";
+    ctx.font = "16px Arial";
+    ctx.fillText("Muse FP ✓ ☂ ♥", 8, 24);
+    ctx.strokeStyle = "#7c3aed";
+    ctx.beginPath();
+    ctx.arc(180, 30, 18, 0, Math.PI * 1.5);
+    ctx.stroke();
+    ctx.strokeStyle = "rgba(5,150,105,0.6)";
+    ctx.beginPath();
+    ctx.moveTo(8, 48);
+    ctx.bezierCurveTo(60, 20, 140, 60, 200, 34);
+    ctx.stroke();
+    var data = cv.toDataURL();
+    setText("h-canvas", "sha-ish " + fnv1a(data) + " (" + data.length + " bytes)");
+  } catch (e) {
+    setText("h-canvas", "error: " + e);
+  }
+
+  // ---- webgl ----
+  try {
+    var gl = document.createElement("canvas").getContext("webgl");
+    if (gl) {
+      var dbg = gl.getExtension("WEBGL_debug_renderer_info");
+      if (dbg) {
+        setText("v-glvendor", gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL));
+        setText("v-glrender", gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL));
+      } else {
+        setText("v-glvendor", "(extension missing)");
+      }
+      setText("v-glvendor2", gl.getParameter(gl.VENDOR));
+    } else {
+      setText("v-glvendor", "(no webgl)");
+    }
+  } catch (e) {
+    setText("v-glvendor", "error: " + e);
+  }
+
+  // ---- audio fingerprint ----
+  try {
+    var AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtor) {
+      var actx = new AudioCtor();
+      var osc = actx.createOscillator();
+      var analyser = actx.createAnalyser();
+      var gain = actx.createGain();
+      var script = actx.createScriptProcessor ? actx.createScriptProcessor(4096, 1, 1) : null;
+      osc.type = "triangle";
+      osc.frequency.value = 10000;
+      gain.gain.value = 0;
+      var samples = null;
+      if (script) {
+        osc.connect(script);
+        script.connect(analyser);
+        script.onaudioprocess = function (ev) {
+          samples = ev.inputBuffer.getChannelData(0);
+        };
+      } else {
+        osc.connect(analyser);
+      }
+      osc.start(0);
+      setTimeout(function () {
+        try {
+          var buf = actx.createBuffer(1, 512, actx.sampleRate);
+          var chan = buf.getChannelData(0);
+          for (var i = 0; i < 512; i++) {
+            chan[i] = Math.sin((i * 110) / actx.sampleRate);
+          }
+          var acc = 0;
+          for (var j = 0; j < chan.length; j++) { acc += Math.abs(chan[j]) * (j + 1); }
+          var arr = new Float32Array(256);
+          analyser.getFloatFrequencyData(arr);
+          for (var k = 0; k < 128; k++) { acc += Math.abs(arr[k]) * (k + 1); }
+          setText("h-audio", "fnv " + fnv1a(String(acc)) + " raw=" + acc.toFixed(6));
+          try { osc.stop(); actx.close(); } catch (e2) {}
+        } catch (e) {
+          setText("h-audio", "error: " + e);
+        }
+      }, 120);
+    } else {
+      setText("h-audio", "(no AudioContext)");
+    }
+  } catch (e) {
+    setText("h-audio", "error: " + e);
+  }
+
+  // ---- client rects ----
+  try {
+    var probe = document.createElement("div");
+    probe.style.cssText = "position:absolute;left:-9999px;top:-9999px;font-size:13px;visibility:hidden;";
+    probe.textContent = "Muse rect probe 中文 English 123";
+    document.body.appendChild(probe);
+    var r = probe.getBoundingClientRect();
+    var rects = probe.getClientRects();
+    var acc = "" + r.left.toFixed(6) + "," + r.top.toFixed(6) + "," +
+      r.width.toFixed(6) + "," + r.height.toFixed(6) + "#" + rects.length;
+    setText("h-rects", "fnv " + fnv1a(acc) + " raw=[" + acc + "]");
+    document.body.removeChild(probe);
+  } catch (e) {
+    setText("h-rects", "error: " + e);
+  }
+
+  // ---- iframe consistency ----
+  try {
+    var ifr = document.createElement("iframe");
+    ifr.style.cssText = "position:absolute;width:0;height:0;left:-9999px;border:0;visibility:hidden;";
+    ifr.src = "about:blank";
+    document.body.appendChild(ifr);
+    setTimeout(function () {
+      try {
+        var iw = ifr.contentWindow;
+        var sameUa = iw.navigator.userAgent === navigator.userAgent;
+        setText("v-ifua", sameUa ? "MATCH" : "MISMATCH", "ok", "fail");
+        var el = $("v-ifua");
+        el.className = sameUa ? "ok" : "fail";
+        var tzOuter = new Date().getTimezoneOffset();
+        var tzInner = iw.eval ? iw.eval("new Date().getTimezoneOffset()") : null;
+        var sameTz = tzInner !== null && tzInner === tzOuter;
+        setText("v-iftz", sameTz ? "MATCH (" + tzOuter + ")" : "MISMATCH (" + tzOuter + " vs " + tzInner + ")");
+        el = $("v-iftz");
+        el.className = sameTz ? "ok" : "fail";
+        var langOuter = JSON.stringify(navigator.languages || []);
+        var langInner = iw.eval ? iw.eval("JSON.stringify(navigator.languages||[])") : null;
+        var sameLang = langInner !== null && langInner === langOuter;
+        setText("v-iflang", sameLang ? "MATCH" : "MISMATCH");
+        el = $("v-iflang");
+        el.className = sameLang ? "ok" : "fail";
+      } catch (e) {
+        setText("v-ifua", "error: " + e);
+      }
+      document.body.removeChild(ifr);
+    }, 80);
+  } catch (e) {
+    setText("v-ifua", "error: " + e);
+  }
+
+  // ---- webrtc leak test ----
+  try {
+    var PC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+    if (PC) {
+      var ips = {};
+      var total = 0;
+      var leaky = 0;
+      var pc = new PC({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+      pc.createDataChannel("probe");
+      pc.onicecandidate = function (ev) {
+        if (!ev || !ev.candidate || !ev.candidate.candidate) { return; }
+        total++;
+        var cand = ev.candidate.candidate;
+        var isRelay = cand.indexOf("typ relay") >= 0;
+        var m = cand.match(/(\d{1,3}(\.\d{1,3}){3}|[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7})/i);
+        if (!isRelay) {
+          leaky++;
+          if (m) { ips[m[1]] = true; }
+        }
+      };
+      pc.createOffer().then(function (offer) {
+        try { pc.setLocalDescription(offer); } catch (e) {}
+      }).catch(function () {});
+      setTimeout(function () {
+        try { pc.close(); } catch (e) {}
+        var names = Object.keys(ips);
+        setText("v-rtc", leaky + " leaky / " + total + " total");
+        var el = $("v-rtc");
+        el.className = leaky === 0 ? "ok" : "fail";
+        setText("v-rtcip", names.length === 0 ? "(none)" : names.join(", "));
+        el = $("v-rtcip");
+        el.className = names.length === 0 ? "ok" : "fail";
+      }, 1500);
+    } else {
+      setText("v-rtc", "(RTCPeerConnection unavailable)");
+      setText("v-rtcip", "(n/a)");
+    }
+  } catch (e) {
+    setText("v-rtc", "error: " + e);
+  }
+})();
+</script>
+</body>
+</html>
