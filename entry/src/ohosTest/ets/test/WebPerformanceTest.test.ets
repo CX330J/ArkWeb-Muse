@@ -23,6 +23,13 @@
  *    and the local error page may hide it — never onPageVisible (the
  *    LoadingProgress teardown that preceded both VizCompositorTh SIGSEGVs).
  *  - [MUSE_PERF] numeric-only in-page probe script + strict sanitizer.
+ *  - Iteration 24D: the probe is injected at document-END
+ *    (buildDeferredEnhancementScripts), never on the document-start path,
+ *    and the ICON_BOOST repair eliminates per-click/observer forced
+ *    reflows via generation-gated cancellable timers, a sig-gated
+ *    observer pass, a `document.hidden` guard and single-walk path
+ *    inspection.
+ *  - computeFirstScreenPaintMs: valid/zero/reversed/non-finite handling.
  *  - MuseNotifyBridge legacy notify(), structured notifyPayload(),
  *    isEnabled()/isForeground() probes and cancel() forwarding.
  *  - javaScriptProxy permission JSON restricted to Muse HTTPS hosts.
@@ -82,6 +89,7 @@ import {
   PROGRESS_BAR_MIN_STEP,
   StartupOverlayEvent,
   WEB_KEYBOARD_AVOID_MODE,
+  computeFirstScreenPaintMs,
   retiresStartupOverlay,
   shouldUpdateProgressBar
 } from '../../../main/ets/web/MuseWebHost';
@@ -103,9 +111,15 @@ import {
   ICON_BOOST_WINDOW_FLAG,
   ICON_RETRY_DATASET_KEY,
   ICON_RETRY_SCAN_DELAY_MS,
+  SVG_NUDGE_CLICK_DELAY_MS,
+  SVG_NUDGE_LOAD_EARLY_MS,
+  SVG_NUDGE_LOAD_LATE_MS,
+  SVG_NUDGE_ROUTE_DELAY_MS,
+  SVG_NUDGE_SETTLE_DELAY_MS,
   WEB_PERF_PROBE_DELAY_MS,
   WEB_PERF_PROBE_JS,
   WEB_PERF_WINDOW_FLAG,
+  buildDeferredEnhancementScripts,
   buildDefaultEnhancementScripts
 } from '../../../main/ets/web/WebEnhancementScripts';
 
@@ -730,6 +744,56 @@ export default function webPerformanceTest() {
         }
         expect(iconScriptFound).assertTrue();
       });
+
+      it('eliminatesPerClickAndObserverForcedReflows', 0, () => {
+        // Iteration 24D P0-1: generation-gated, fully cancellable timers.
+        expect(ICON_BOOST_JS.includes('var routeGen=0;var clickGen=0;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var clearAll=function(arr)')).assertTrue();
+        expect(ICON_BOOST_JS.includes('clearAll(routeTimers);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('clearAll(clickTimers);')).assertTrue();
+        // A hidden document never pays a forced layout.
+        expect(ICON_BOOST_JS.includes('if(document.hidden){return;}')).assertTrue();
+        // Single-pass path inspection: complexity + signature in ONE walk.
+        expect(ICON_BOOST_JS.includes('var inspectSvgPaths=function(svg)')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var sig=inspectSvgPaths(svg);')).assertTrue();
+        // The legacy name stays as an alias for the pinned lifecycle test.
+        expect(ICON_BOOST_JS.includes('var svgSignature=inspectSvgPaths;')).assertTrue();
+        // Early-exit nested-svg lookup instead of a full subtree traversal.
+        expect(ICON_BOOST_JS.includes('nd.querySelector("svg")')).assertTrue();
+        // The observer's pass is SIG-GATED, never forced.
+        expect(ICON_BOOST_JS.includes(
+          'requestAnimationFrame(function(){requestAnimationFrame(function(){runSvgNudge(false);});});'))
+          .assertTrue();
+
+        const routeStart: number = ICON_BOOST_JS.indexOf('var scheduleRouteNudge');
+        const clickStart: number = ICON_BOOST_JS.indexOf('var scheduleClickNudge');
+        const initialStart: number = ICON_BOOST_JS.indexOf('var armInitialNudge');
+        expect(routeStart >= 0).assertTrue();
+        expect(clickStart > routeStart).assertTrue();
+        expect(initialStart > clickStart).assertTrue();
+
+        // Route: exactly ONE sig-gated pass + ONE safety forced pass.
+        const routeBlock: string = ICON_BOOST_JS.substring(routeStart, clickStart);
+        expect(routeBlock.includes('runSvgNudge(false)')).assertTrue();
+        expect(routeBlock.includes('runSvgNudge(true)')).assertTrue();
+        expect(routeBlock.includes(',' + SVG_NUDGE_ROUTE_DELAY_MS.toString() + '));')).assertTrue();
+        expect(routeBlock.includes(',' + SVG_NUDGE_SETTLE_DELAY_MS.toString() + '));')).assertTrue();
+
+        // Click: exactly ONE sig-gated pass and ZERO forced passes.
+        const clickBlock: string = ICON_BOOST_JS.substring(clickStart, initialStart);
+        expect(clickBlock.includes('runSvgNudge(false)')).assertTrue();
+        expect(clickBlock.includes('runSvgNudge(true)')).assertFalse();
+        expect(clickBlock.includes(',' + SVG_NUDGE_CLICK_DELAY_MS.toString() + '));')).assertTrue();
+
+        // Cold-load safety: sig-gated at DOMContentLoaded + 250 ms and ONE
+        // forced safety pass at load + 1500 ms.
+        expect(SVG_NUDGE_LOAD_EARLY_MS).assertEqual(250);
+        expect(SVG_NUDGE_LOAD_LATE_MS).assertEqual(1500);
+        expect(ICON_BOOST_JS.includes(
+          'document.addEventListener("DOMContentLoaded",armInitialNudge,{once:true})')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'window.addEventListener("load",armSafetyNudge,{once:true})')).assertTrue();
+      });
     });
 
     // ---------- [MUSE_PERF] numeric-only telemetry (Iteration 15A) ----------
@@ -815,20 +879,46 @@ export default function webPerformanceTest() {
         expect(WEB_PERF_WINDOW_FLAG).assertEqual('__musePerfProbe');
       });
 
-      it('probeIsRegisteredOnMuseOnlyRules', 0, () => {
-        const scripts: Array<ScriptItem> = buildDefaultEnhancementScripts();
-        let found: boolean = false;
-        for (let i = 0; i < scripts.length; i++) {
+      it('probeIsDeferredToDocumentEndOnMuseOnlyRules', 0, () => {
+        // Iteration 24D: the probe is NOT on the document-start path.
+        const startScripts: Array<ScriptItem> = buildDefaultEnhancementScripts();
+        for (let i = 0; i < startScripts.length; i++) {
           // NEVER inject any enhancement script on '*' again.
-          expect(scripts[i].scriptRules.indexOf('*')).assertEqual(-1);
-          if (scripts[i].script === WEB_PERF_PROBE_JS) {
-            found = true;
-            expect(scripts[i].scriptRules.length).assertEqual(2);
-            expect(scripts[i].scriptRules[0]).assertEqual('https://muse.ai');
-            expect(scripts[i].scriptRules[1]).assertEqual('https://*.muse.ai');
-          }
+          expect(startScripts[i].scriptRules.indexOf('*')).assertEqual(-1);
+          expect(startScripts[i].script === WEB_PERF_PROBE_JS).assertFalse();
         }
-        expect(found).assertTrue();
+        // It is the single document-END script, on the same Muse-only rules.
+        const deferred: Array<ScriptItem> = buildDeferredEnhancementScripts();
+        expect(deferred.length).assertEqual(1);
+        expect(deferred[0].script === WEB_PERF_PROBE_JS).assertTrue();
+        expect(deferred[0].scriptRules.indexOf('*')).assertEqual(-1);
+        expect(deferred[0].scriptRules.length).assertEqual(2);
+        expect(deferred[0].scriptRules[0]).assertEqual('https://muse.ai');
+        expect(deferred[0].scriptRules[1]).assertEqual('https://*.muse.ai');
+      });
+    });
+
+    // ---------- First-screen-paint duration (Iteration 24D) ----------
+
+    describe('firstScreenPaintTelemetry', () => {
+      it('computesWholeMillisecondDuration', 0, () => {
+        expect(computeFirstScreenPaintMs(1000, 1450)).assertEqual(450);
+        expect(computeFirstScreenPaintMs(0, 0)).assertEqual(0);
+        expect(computeFirstScreenPaintMs(500, 500)).assertEqual(0);
+        expect(computeFirstScreenPaintMs(100.2, 100.9)).assertEqual(1);
+      });
+
+      it('rejectsInvalidReversedAndNonFiniteSamples', 0, () => {
+        expect(computeFirstScreenPaintMs(-1, 100)).assertEqual(-1);
+        expect(computeFirstScreenPaintMs(100, -1)).assertEqual(-1);
+        // Reversed samples are invalid: this is also what a microsecond
+        // navigationStartTime mixed with a millisecond paint time yields.
+        expect(computeFirstScreenPaintMs(1000, 900)).assertEqual(-1);
+        expect(computeFirstScreenPaintMs(1200000, 1800)).assertEqual(-1);
+        expect(computeFirstScreenPaintMs(Number.NaN, 100)).assertEqual(-1);
+        expect(computeFirstScreenPaintMs(100, Number.NaN)).assertEqual(-1);
+        expect(computeFirstScreenPaintMs(Number.POSITIVE_INFINITY, 100)).assertEqual(-1);
+        expect(computeFirstScreenPaintMs(100, Number.NEGATIVE_INFINITY)).assertEqual(-1);
       });
     });
 

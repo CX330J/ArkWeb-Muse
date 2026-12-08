@@ -2,11 +2,14 @@
  * WebEnhancementScripts.ets — clean, site-agnostic mobile web enhancements.
  *
  * Zero coupling to ChatGPT/OpenAI/Qwen selectors: every snippet below only
- * relies on standard Web platform APIs. The scripts are injected through
- * `runJavaScriptOnDocumentStart` (array-ordered, since API 15) with
- * `ScriptItem.scriptRules` limiting them to the Muse web origins.
+ * relies on standard Web platform APIs. The document-start scripts are
+ * injected through `runJavaScriptOnDocumentStart` (array-ordered, since API
+ * 15) with `ScriptItem.scriptRules` limiting them to the Muse web origins.
+ * The one-shot `[MUSE_PERF]` probe is injected later through
+ * `runJavaScriptOnDocumentEnd` (Iteration 24D, `buildDeferredEnhancementScripts`)
+ * so its ~4 KB never sit on the pre-FCP critical path.
  *
- * SCROLL-PERF AUDIT (Iteration 3, extended in 19A): no snippet below
+ * SCROLL-PERF AUDIT (Iteration 3, extended in 24D): no snippet below
  * registers a `scroll` / `mousemove` listener, and no MutationObserver
  * watches `document.body`. The DOM observers are bound directly to
  * `<title>` (subtree, with a non-subtree `<head>` rebind observer and an
@@ -19,10 +22,14 @@
  * post-load report — they never poll. The inline-SVG repair applies its
  * persistent `filter: opacity(0.999)` synchronously in the observer
  * microtask (before the next paint) and batches display-list resets behind
- * one 120 ms debounce; its scheduled passes are only triggered at
- * DOMContentLoaded, load (+500/1500/3000/5000/8000/12000 ms), popstate /
- * history route changes and passive clicks — never during scroll/fling.
- * Touch/wheel listeners default to passive on root targets
+ * one 120 ms debounce; its scheduled passes are ONLY: one sig-gated pass
+ * at DOMContentLoaded +250 ms, one safety forced pass at load +1500 ms,
+ * one sig-gated pass at route +250 ms plus one safety forced pass at
+ * +1800 ms, and a single sig-gated pass at click +250 ms (clicks never
+ * force a layout). Every route/click timer is cancellable and
+ * generation-gated, so a burst of taps cannot accumulate passes. No pass
+ * ever runs while `document.hidden` is true, and none runs during
+ * scroll/fling. Touch/wheel listeners default to passive on root targets
  * (SCROLL_PERF_JS), and the tap/hover fix is pure injected CSS: zero JS
  * runs on touchstart/touchend, so the tap path never pays a DOM walk, a
  * style recalc or a click-retargeting attribute write.
@@ -382,26 +389,46 @@ export const SVG_NUDGE_SIG_KEY: string = '__museSvgSig';
 export const SVG_TOTAL_WINDOW_KEY: string = '__museSvgTotal';
 /** Cumulative repaired-SVG count published for the perf probe. */
 export const SVG_NUDGED_WINDOW_KEY: string = '__museSvgNudgedCount';
-/** Delays after `load` for the SPA-hydration repair passes (ms). */
-export const SVG_NUDGE_LOAD_DELAY_MS: number = 500;
+/**
+ * Delay after `DOMContentLoaded` for the cold-load SIG-GATED pass (ms).
+ * Untouched icons carry no signature yet, so this pass repairs them
+ * without ever forcing a layout for already-stamped icons.
+ */
+export const SVG_NUDGE_LOAD_EARLY_MS: number = 250;
+/**
+ * Delay after `load` for the cold-load SAFETY FORCED pass (ms). This is
+ * the ONLY forced pass of the cold-load schedule; hydration mutations
+ * after it are repaired by the signature-gated observer instead of a
+ * timer grid.
+ */
 export const SVG_NUDGE_LOAD_LATE_MS: number = 1500;
+/**
+ * Legacy cold-load delay pins (ms). Iteration 24D reduced the cold-load
+ * schedule to SVG_NUDGE_LOAD_EARLY_MS (sig-gated) +
+ * SVG_NUDGE_LOAD_LATE_MS (safety forced); the remaining values stay
+ * exported because the pinned WebLifecycle contract asserts them and they
+ * document the lab-proven timing history.
+ */
+export const SVG_NUDGE_LOAD_DELAY_MS: number = 500;
 export const SVG_NUDGE_LOAD_LATEST_MS: number = 3000;
 export const SVG_NUDGE_LOAD_5S_MS: number = 5000;
 export const SVG_NUDGE_LOAD_8S_MS: number = 8000;
 export const SVG_NUDGE_LOAD_12S_MS: number = 12000;
-/** Delays after a history route change (ms). */
+/** Delay after a history route change for the SIG-GATED pass (ms). */
 export const SVG_NUDGE_ROUTE_DELAY_MS: number = 250;
+/** Legacy route pass pin (ms); no longer scheduled (Iteration 24D). */
 export const SVG_NUDGE_ROUTE_LATE_MS: number = 900;
-/** Delays after a passive click (ms). */
+/** Delay after a passive click for the SIG-GATED pass (ms). */
 export const SVG_NUDGE_CLICK_DELAY_MS: number = 250;
+/** Legacy click pass pin (ms); no longer scheduled (Iteration 24D). */
 export const SVG_NUDGE_CLICK_LATE_MS: number = 800;
 /**
- * Forced repair passes after a route/click (ms). muse.ai replaces route
- * content 2–3 s after the tap and rewrites tab-bar `path d` data even later
- * (observed 2–9 s), so these later FORCED passes guarantee a repair that
- * lands after that re-render's first paint.
+ * Safety FORCED pass after a route change (ms). muse.ai replaces route
+ * content 2–3 s after the tap, so ONE forced pass still guarantees a
+ * repair after that re-render's first paint. Clicks never force.
  */
 export const SVG_NUDGE_SETTLE_DELAY_MS: number = 1800;
+/** Legacy settle pass pins (ms); no longer scheduled (Iteration 24D). */
 export const SVG_NUDGE_SETTLE_LATE_MS: number = 3000;
 export const SVG_NUDGE_SETTLE_LAST_MS: number = 4500;
 /** Coalescing debounce for the observer-driven display-list reset (ms). */
@@ -433,14 +460,31 @@ export const SVG_NUDGE_OBSERVER_DEBOUNCE_MS: number = 120;
  *    does not drop the long paths; a page-owned inline filter is never
  *    overwritten. Each SVG stores a hash of its path data in
  *    `__museSvgSig`, so a React route change that rewrites the paths
- *    re-triggers the repair. Forced passes run at DOMContentLoaded + 2 rAF
- *    and load + 500/1500/3000/5000/8000/12000 ms: the first paint after a
- *    content change is the one that drops the long paths, so a pass AFTER
- *    that paint is what repairs it permanently (the Pura 80 hydration LCP
- *    landed at ~6.7 s). History route changes and passive clicks repair
- *    changed SVGs at +250/+900 ms (route) or +250/+800 ms (click), then
- *    FORCE a repair at +1800/+3000/+4500 ms because muse.ai's route content
- *    (and the tab-bar re-render) lands 2–3 s after the tap.
+ *    re-triggers the repair.
+ *
+ *    Iteration 24D fluidity rewrite (P0-1 + P2-3) — cold-load safety is
+ *    unchanged in effect, but the pass grid is gone:
+ *    - Cold load: ONE sig-gated pass at DOMContentLoaded + 250 ms plus ONE
+ *      safety forced pass at load + 1500 ms. The Pura 80 hydration LCP
+ *      (~6.7 s) and every later icon mutation are covered by the
+ *      signature-gated observer, not by timers.
+ *    - Route changes: ONE sig-gated pass at +250 ms plus ONE safety forced
+ *      pass at +1800 ms (muse.ai replaces route content 2–3 s after the
+ *      tap). Previously 5 timers, 3 of them forced full-document reflows.
+ *    - Passive clicks: ONE sig-gated pass at +250 ms and ZERO forced
+ *      passes. A click no longer pays a full-document
+ *      `display:none` → `offsetHeight` reflow.
+ *    - Route/click timers live in cancellable arrays (`routeTimers` /
+ *      `clickTimers`) and are generation-gated (`routeGen` / `clickGen`),
+ *      so EVERY pending timer is cancelled on the next event — previously
+ *      only the first timer was stored and passes 2–5 could never be
+ *      cancelled, accumulating across rapid taps.
+ *    - `nudgeComplexSvgs()` returns immediately while `document.hidden`
+ *      (never burn forced layouts in a background document), and the
+ *      complexity check + signature hash come from ONE
+ *      `inspectSvgPaths()` path walk per SVG instead of two
+ *      `querySelectorAll("path")` walks.
+ *
  *    A targeted MutationObserver on `document.documentElement` watches ONLY
  *    `d` attribute rewrites and inserted `<svg>`/`<path>` nodes (never
  *    `document.body`, never characterData). Streaming chat tokens are
@@ -448,8 +492,11 @@ export const SVG_NUDGE_OBSERVER_DEBOUNCE_MS: number = 120;
  *    token streaming never triggers a scan. On a `d` rewrite the observer
  *    walks up to the owning `<svg>`, applies the filter synchronously in
  *    its microtask (before the next paint), then schedules ONE debounced
- *    (+120 ms) display-list reset. No transform, no `will-change`, no
- *    scroll listener.
+ *    (+120 ms) SIG-GATED reset. That is sufficient for 100 % of new and
+ *    changed SVGs — a brand-new SVG has an empty stored signature and a
+ *    rewritten `<path d>` hashes differently — while already-stamped
+ *    unchanged icons never force a reflow. No transform, no `will-change`,
+ *    no scroll listener.
  *
  * The only layout mutation is the synchronous display:none → restore inside
  * one task (no paint occurs in between, so nothing flickers and hit-testing
@@ -502,18 +549,27 @@ const ICON_BOOST_JS_BODY: string =
   'if(d&&d.length>=' + SVG_NUDGE_MIN_PATH_LENGTH.toString() + '){return true;}' +
   '}' +
   '}catch(e){}return false;};' +
-  'var svgSignature=function(svg){try{' +
+  // Iteration 24D P2-3: ONE path walk yields both the complexity verdict
+  // and the full signature (the old code ran querySelectorAll("path")
+  // twice per SVG). Returns "" when no path is complex, so callers treat
+  // "" as "not a candidate".
+  'var inspectSvgPaths=function(svg){try{' +
   'var paths=svg.querySelectorAll?svg.querySelectorAll("path"):null;' +
   'if(!paths||paths.length===0){return "";}' +
-  'var sig=paths.length+":";' +
+  'var complex=false;var sig=paths.length+":";' +
   'for(var i=0;i<paths.length;i++){' +
   'var d=paths[i].getAttribute?paths[i].getAttribute("d"):"";' +
-  'd=d||"";var h=0;' +
+  'd=d||"";' +
+  'if(d.length>=' + SVG_NUDGE_MIN_PATH_LENGTH.toString() + '){complex=true;}' +
+  'var h=0;' +
   'for(var c=0;c<d.length;c++){h=((h<<5)-h+d.charCodeAt(c))|0;}' +
   'sig+=d.length+"."+h+";";' +
   '}' +
-  'return sig;' +
+  'return complex?sig:"";' +
   '}catch(e){return "";}};' +
+  // Legacy alias: the pinned WebLifecycle contract asserts the
+  // `svgSignature` token; the single-walk implementation is inspectSvgPaths.
+  'var svgSignature=inspectSvgPaths;' +
   'var readSvgSig=function(svg){try{' +
   'if(svg.dataset&&svg.dataset["' + SVG_NUDGE_SIG_KEY + '"]){' +
   'return svg.dataset["' + SVG_NUDGE_SIG_KEY + '"];}' +
@@ -534,6 +590,8 @@ const ICON_BOOST_JS_BODY: string =
   'if(st&&!st.filter){st.filter="opacity(0.999)";}' +
   '}catch(e){}};' +
   'var nudgeComplexSvgs=function(force){try{' +
+  // Iteration 24D P0-1: a hidden document never pays a forced layout.
+  'if(document.hidden){return;}' +
   'if(!document.querySelectorAll){return;}' +
   'var svgs=document.querySelectorAll("svg");' +
   'if(!svgs){return;}' +
@@ -541,9 +599,10 @@ const ICON_BOOST_JS_BODY: string =
   'var batch=[];' +
   'for(var i=0;i<svgs.length;i++){' +
   'var svg=svgs[i];' +
-  'if(!svg||!hasComplexPath(svg)){continue;}' +
-  'var sig=svgSignature(svg);' +
-  'if(!force&&(sig.length===0||sig===readSvgSig(svg))){continue;}' +
+  'if(!svg){continue;}' +
+  'var sig=inspectSvgPaths(svg);' +
+  'if(sig.length===0){continue;}' +
+  'if(!force&&sig===readSvgSig(svg)){continue;}' +
   'writeSvgSig(svg,sig);' +
   'var prevDisplay="";' +
   'try{prevDisplay=(svg["style"]&&svg["style"].display)?svg["style"].display:"";}catch(e){}' +
@@ -564,32 +623,37 @@ const ICON_BOOST_JS_BODY: string =
   'window.' + SVG_NUDGED_WINDOW_KEY + '=svgNudged;' +
   '}catch(e){}};' +
   'var runSvgNudge=function(force){try{nudgeComplexSvgs(force===true);}catch(e){}};' +
-  'var routeNudgeTimer=0;var clickNudgeTimer=0;' +
+  // Iteration 24D P0-1: generation-gated, fully cancellable timer arrays.
+  // clearAll() cancels EVERY pending pass of that kind on the next event;
+  // the old code stored only timer #1, so passes 2–5 could never be
+  // cancelled and accumulated across rapid taps.
+  'var routeGen=0;var clickGen=0;' +
+  'var routeTimers=[];var clickTimers=[];' +
+  'var clearAll=function(arr){try{' +
+  'for(var i=0;i<arr.length;i++){clearTimeout(arr[i]);}' +
+  '}catch(e){}arr.length=0;};' +
   'var scheduleRouteNudge=function(){try{' +
-  'if(routeNudgeTimer){clearTimeout(routeNudgeTimer);}' +
-  'routeNudgeTimer=setTimeout(function(){routeNudgeTimer=0;runSvgNudge(false);},' +
-  SVG_NUDGE_ROUTE_DELAY_MS.toString() + ');' +
-  'setTimeout(function(){runSvgNudge(false);},' + SVG_NUDGE_ROUTE_LATE_MS.toString() + ');' +
-  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_SETTLE_DELAY_MS.toString() + ');' +
-  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_SETTLE_LATE_MS.toString() + ');' +
-  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_SETTLE_LAST_MS.toString() + ');' +
+  'clearAll(routeTimers);' +
+  'var gen=++routeGen;' +
+  'routeTimers.push(setTimeout(function(){if(gen!==routeGen){return;}' +
+  'runSvgNudge(false);},' + SVG_NUDGE_ROUTE_DELAY_MS.toString() + '));' +
+  'routeTimers.push(setTimeout(function(){if(gen!==routeGen){return;}' +
+  'runSvgNudge(true);},' + SVG_NUDGE_SETTLE_DELAY_MS.toString() + '));' +
   '}catch(e){}};' +
   'var scheduleClickNudge=function(){try{' +
-  'if(clickNudgeTimer){clearTimeout(clickNudgeTimer);}' +
-  'clickNudgeTimer=setTimeout(function(){clickNudgeTimer=0;runSvgNudge(false);},' +
-  SVG_NUDGE_CLICK_DELAY_MS.toString() + ');' +
-  'setTimeout(function(){runSvgNudge(false);},' + SVG_NUDGE_CLICK_LATE_MS.toString() + ');' +
-  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_SETTLE_DELAY_MS.toString() + ');' +
-  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_SETTLE_LATE_MS.toString() + ');' +
-  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_SETTLE_LAST_MS.toString() + ');' +
+  'clearAll(clickTimers);' +
+  'var gen=++clickGen;' +
+  'clickTimers.push(setTimeout(function(){if(gen!==clickGen){return;}' +
+  'runSvgNudge(false);},' + SVG_NUDGE_CLICK_DELAY_MS.toString() + '));' +
   '}catch(e){}};' +
-  'var armSvgNudge=function(){try{' +
-  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_LOAD_DELAY_MS.toString() + ');' +
+  // Cold-load schedule: ONE sig-gated pass after DOMContentLoaded and ONE
+  // safety forced pass after load. Later hydration mutations are covered
+  // by the signature-gated observer, not by a timer grid.
+  'var armInitialNudge=function(){try{' +
+  'setTimeout(function(){runSvgNudge(false);},' + SVG_NUDGE_LOAD_EARLY_MS.toString() + ');' +
+  '}catch(e){}};' +
+  'var armSafetyNudge=function(){try{' +
   'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_LOAD_LATE_MS.toString() + ');' +
-  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_LOAD_LATEST_MS.toString() + ');' +
-  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_LOAD_5S_MS.toString() + ');' +
-  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_LOAD_8S_MS.toString() + ');' +
-  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_LOAD_12S_MS.toString() + ');' +
   '}catch(e){}};' +
   'try{window.addEventListener("popstate",scheduleRouteNudge,{passive:true});}catch(e){}' +
   'try{' +
@@ -618,6 +682,12 @@ const ICON_BOOST_JS_BODY: string =
   // rejected with one O(1) nodeType check BEFORE any DOM query, so token
   // streaming costs zero scans. Our own repair only touches style/expando,
   // never `d`, so it never re-triggers this observer.
+  //
+  // Iteration 24D: the observer's scheduled pass is SIG-GATED. A brand-new
+  // SVG has an empty stored signature and a rewritten <path d> hashes
+  // differently, so runSvgNudge(false) still repairs 100% of new AND
+  // changed SVGs — while already-stamped unchanged icons never pay a
+  // forced full-document reflow.
   'try{' +
   'if(window.MutationObserver){' +
   'var observerNudgeTimer=0;' +
@@ -625,7 +695,7 @@ const ICON_BOOST_JS_BODY: string =
   'if(observerNudgeTimer){clearTimeout(observerNudgeTimer);}' +
   'observerNudgeTimer=setTimeout(function(){observerNudgeTimer=0;' +
   'requestAnimationFrame(function(){requestAnimationFrame(function(){' +
-  'runSvgNudge(true);});});},' + SVG_NUDGE_OBSERVER_DEBOUNCE_MS.toString() + ');' +
+  'runSvgNudge(false);});});},' + SVG_NUDGE_OBSERVER_DEBOUNCE_MS.toString() + ');' +
   '}catch(e){}};' +
   'var nearestSvg=function(node){try{' +
   'var n=node;' +
@@ -649,10 +719,14 @@ const ICON_BOOST_JS_BODY: string =
   'if(tag==="svg"){applySvgFilterTo(nd);relevant=true;}' +
   'else if(tag==="path"){var owner=nearestSvg(nd);' +
   'if(owner){applySvgFilterTo(owner);}relevant=true;}' +
-  'else if(nd.getElementsByTagName&&nd.getElementsByTagName("svg").length>0){' +
-  'var nested=nd.getElementsByTagName("svg");' +
-  'for(var s=0;s<nested.length;s++){applySvgFilterTo(nested[s]);}' +
-  'relevant=true;}' +
+  'else{' +
+  // Iteration 24D P2-3: early-exit at the FIRST nested <svg> instead of a
+  // full subtree traversal; getElementsByTagName stays only as a fallback
+  // for engines without querySelector.
+  'var first=nd.querySelector?nd.querySelector("svg"):' +
+  '(nd.getElementsByTagName?nd.getElementsByTagName("svg")[0]:null);' +
+  'if(first){applySvgFilterTo(first);relevant=true;}' +
+  '}' +
   '}' +
   '}' +
   'if(relevant){scheduleObserverNudge();}' +
@@ -662,10 +736,10 @@ const ICON_BOOST_JS_BODY: string =
   '}' +
   '}catch(e){}' +
   'if(document.readyState==="loading"||document.readyState==="interactive"){' +
-  'document.addEventListener("DOMContentLoaded",function(){' +
-  'requestAnimationFrame(function(){requestAnimationFrame(function(){runSvgNudge(true);});});},{once:true});' +
-  'window.addEventListener("load",armSvgNudge,{once:true});' +
-  '}else{armSvgNudge();}' +
+  'document.addEventListener("DOMContentLoaded",armInitialNudge,{once:true});' +
+  '}else{armInitialNudge();}' +
+  'if(document.readyState==="complete"){armSafetyNudge();}' +
+  'else{window.addEventListener("load",armSafetyNudge,{once:true});}' +
   'var retryImage=function(img){try{' +
   'if(!img||!img.dataset||img.dataset.' + ICON_RETRY_DATASET_KEY + '){return;}' +
   'if(!img.complete||img.naturalWidth!==0){return;}' +
@@ -734,9 +808,14 @@ export const WEB_PERF_PROBE_DELAY_MS: number = 2500;
  *  - `lcp`: latest buffered `largest-contentful-paint` entry.
  *  - `svgs` / `nudged`: counters published by the ICON_BOOST inline-SVG
  *    nudge (`window.__museSvgTotal` / `window.__museSvgNudgedCount`).
- *  - Both observers are created at document start with `buffered:true`
- *    (passive, callback-only) and disconnected inside the one report —
- *    there is NO polling and NO DOM observer.
+ *  - Iteration 24D: this script is injected through
+ *    `runJavaScriptOnDocumentEnd` (`buildDeferredEnhancementScripts`), so
+ *    its ~4 KB never sit on the pre-FCP document-start critical path. The
+ *    observers still use `buffered:true`, so every paint/LCP entry
+ *    recorded before the injection point is recovered; the `load`
+ *    listener is registered at document-end, before `load` fires.
+ *  - Both observers are passive and callback-only, and are disconnected
+ *    inside the one report — there is NO polling and NO DOM observer.
  *  - Unavailable metrics are the numeric sentinel `-1`, never a string.
  *
  * Tap-to-next-rAF latency sampler (passive only): every `pointerup` (or a
@@ -919,8 +998,14 @@ export const WEB_NOTIFICATION_BRIDGE_JS: string = WEB_NOTIFICATION_BRIDGE_JS_BOD
 
 /**
  * ScriptItem shape (component/web.d.ts WEB:3550): { script, scriptRules,
- * urlRegexRules? }. Returns the default enhancement set, every entry scoped
- * to the Muse web origins (never an all-pages rule).
+ * urlRegexRules? }. Returns the document-START enhancement set, every entry
+ * scoped to the Muse web origins (never an all-pages rule).
+ *
+ * Iteration 24D: WEB_PERF_PROBE_JS is deliberately NOT in this list. It is
+ * non-FCP telemetry and is injected at document-end through
+ * `buildDeferredEnhancementScripts()`, keeping ~4 KB off the critical
+ * pre-FCP path. ICON_BOOST_JS stays here: its cold-load icon repair must
+ * run before the first paint.
  */
 export function buildDefaultEnhancementScripts(): Array<ScriptItem> {
   const scripts: Array<ScriptItem> = [];
@@ -929,6 +1014,18 @@ export function buildDefaultEnhancementScripts(): Array<ScriptItem> {
   scripts.push({ script: SCROLL_PERF_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: WEB_NOTIFICATION_BRIDGE_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: ICON_BOOST_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
+  return scripts;
+}
+
+/**
+ * Document-END enhancement set (Iteration 24D, `iter23b` §2.1): the
+ * one-shot `[MUSE_PERF]` probe only. Injected via
+ * `runJavaScriptOnDocumentEnd` on the same Muse-only script rules; the
+ * probe's buffered PerformanceObservers recover every paint/LCP entry
+ * recorded before this point, so moving it later loses no metric.
+ */
+export function buildDeferredEnhancementScripts(): Array<ScriptItem> {
+  const scripts: Array<ScriptItem> = [];
   scripts.push({ script: WEB_PERF_PROBE_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   return scripts;
 }

@@ -22,6 +22,11 @@
  * - Progress state is published to the parent only on 0/25/50/75/100
  *   crossings, not on every onProgressChange sample.
  * - FCP/FMP/LCP callbacks feed WebPerfTracker and log numeric-only timings.
+ * - Iteration 24D: the one-shot `[MUSE_PERF]` probe moved from
+ *   document-start to document-end (`runJavaScriptOnDocumentEnd`), keeping
+ *   its ~4 KB off the critical pre-FCP path. `onFirstScreenPaint` logs
+ *   `firstScreenPaint=<ms>ms` as measurement-only telemetry — it never
+ *   retires the startup overlay.
  * - The document-start enhancement sheet keeps vertical overscroll inside
  *   the page, so no per-page document-end `runJavaScript` IPC is needed.
  * - Remounts (account / incognito / fingerprint switches) immediately enter a
@@ -99,7 +104,10 @@ import {
 } from '../core/performance/FrameRateHelper';
 import { appLogger } from '../core/logging/SafeLogger';
 import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
-import { buildDefaultEnhancementScripts } from './WebEnhancementScripts';
+import {
+  buildDefaultEnhancementScripts,
+  buildDeferredEnhancementScripts
+} from './WebEnhancementScripts';
 import {
   ANR_GRACE_PERIOD_MS,
   BF_CACHE_DEFAULT_SIZE,
@@ -284,6 +292,34 @@ export function shouldPrefetchMuseUrl(rawUrl: string, proxyGateReady: boolean,
     return false;
   }
   return true;
+}
+
+/**
+ * First-screen-paint duration in whole milliseconds, or `-1` when the
+ * sample is unusable.
+ *
+ * `FirstScreenPaint` (component/web.d.ts since 23) documents BOTH
+ * `navigationStartTime` and `firstScreenPaintTime` in MILLISECONDS, so the
+ * duration is a plain subtraction. Older paint events
+ * (`FirstMeaningfulPaint`, `LargestContentfulPaint`,
+ * `OnFirstContentfulPaintEvent`) report `navigationStartTime` in
+ * MICROSECONDS instead; a mixed-unit sample would subtract to a negative
+ * value and is rejected here rather than logged as a bogus duration.
+ * Non-finite and negative inputs are rejected the same way. The result is
+ * measurement-only telemetry: it never retires the startup overlay.
+ */
+export function computeFirstScreenPaintMs(navigationStartTime: number,
+  firstScreenPaintTime: number): number {
+  if (!Number.isFinite(navigationStartTime) || !Number.isFinite(firstScreenPaintTime)) {
+    return -1;
+  }
+  if (navigationStartTime < 0 || firstScreenPaintTime < 0) {
+    return -1;
+  }
+  if (firstScreenPaintTime < navigationStartTime) {
+    return -1;
+  }
+  return Math.round(firstScreenPaintTime - navigationStartTime);
 }
 
 /**
@@ -1017,6 +1053,12 @@ export struct MuseWebHost {
           .runJavaScriptOnDocumentStart(this.documentStartScripts.length > 0
             ? this.documentStartScripts
             : buildDefaultEnhancementScripts())
+          // Iteration 24D (iter23b §2.1): the one-shot [MUSE_PERF] probe is
+          // non-FCP telemetry, so it is injected after the document has
+          // been parsed instead of on the critical pre-FCP path. Its
+          // buffered PerformanceObservers still recover every earlier
+          // paint/LCP entry, and it stays on the Muse-only script rules.
+          .runJavaScriptOnDocumentEnd(buildDeferredEnhancementScripts())
           // window.Notification shim target (WEB_NOTIFICATION_BRIDGE_JS).
           // The permission JSON restricts every method to Muse HTTPS hosts;
           // notifyPayload() carries structured JSON with the legacy callback
@@ -1234,6 +1276,18 @@ export struct MuseWebHost {
               event.largestImagePaintTime, event.largestTextPaintTime);
             this.perfTracker.markLargestContentfulPaint(metric);
             this.logPerf();
+          })
+          .onFirstScreenPaint((event: FirstScreenPaint) => {
+            // Iteration 24D telemetry ONLY. Deliberately does NOT call
+            // retireStartupOverlay()/markFirstContentReady(): overlay
+            // retirement stays on the crash-free FCP / onPageEnd /
+            // error-page policy (Iteration 18B Experiment A). Logs a
+            // numeric duration only — never event.url or page identity.
+            const durationMs: number = computeFirstScreenPaintMs(
+              event.navigationStartTime, event.firstScreenPaintTime);
+            if (durationMs >= 0) {
+              appLogger.info(TAG, 'firstScreenPaint=' + durationMs + 'ms');
+            }
           })
           .onTitleReceive((event: OnTitleReceiveEvent) => {
             this.lastTitle = event.title;
