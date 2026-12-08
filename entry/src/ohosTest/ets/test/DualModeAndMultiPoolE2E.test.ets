@@ -858,7 +858,7 @@ export default function dualModeAndMultiPoolE2ETest() {
         expect(pinned.pairs[0].transitName)
           .assertEqual('前置 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended');
         expect(pinned.pairs[0].chainName)
-          .assertEqual('Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended');
+          .assertEqual('Webshare exit | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended');
 
         const missing: ChainBuildOutput = buildPoolWith(landing,
           TransitSelectionMode.SINGLE_NODE, '不存在的节点', true);

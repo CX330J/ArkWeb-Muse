@@ -386,13 +386,15 @@ export default function proxyGatePolicyTest() {
       });
 
       it('prefersTheExactAirportAndLabelMatch', 0, () => {
+        // Members minted with the CURRENT neutral default landing role, so
+        // the exact airport+label match wins over the first label-only hit.
         const members: Array<string> = [
-          'Webshare | 机场B | US 01',
-          'Webshare | 机场A | US 01'
+          '落地出口 | 机场B | US 01',
+          '落地出口 | 机场A | US 01'
         ];
         const nodes: Array<ProxyNode> = [makeNode('US 01', 'us1.alpha.test', 443, '机场A')];
         expect(resolveChainedSelectionTarget('US 01', members, nodes))
-          .assertEqual('Webshare | 机场A | US 01');
+          .assertEqual('落地出口 | 机场A | US 01');
       });
 
       it('handlesLabelsThatContainTheDelimiter', 0, () => {

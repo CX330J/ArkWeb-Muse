@@ -9,8 +9,9 @@
  *
  * §2.1.1: per source node the pool mints exactly one transit
  * (`前置 | <airport> | <label>`) and one landing chain
- * (`Webshare | <airport> | <label>`), the chain's `dialer-proxy` naming its
- * own transit — pairing is implicit and 1:1.
+ * (`<landing> | <airport> | <label>`), the chain's `dialer-proxy` naming its
+ * own transit — pairing is implicit and 1:1. The landing role is the user's
+ * configured `landing.name` (default `落地出口`), never a personal brand.
  */
 
 import { LandingProtocol, LandingExitConfig } from '../../contracts/ProxyContracts';
@@ -30,8 +31,18 @@ export interface ChainValidationIssue {
 
 /** Transit role prefix (mihomo front hop). */
 export const TRANSIT_ROLE = '前置';
-/** Landing role prefix (mihomo chain exit). */
-export const LANDING_ROLE = 'Webshare';
+/**
+ * Default landing role prefix (mihomo chain exit).
+ *
+ * The role is USER CONFIGURABLE through `landing.name`:
+ * `formatLandingChainName` stamps the configured name into every chain, and
+ * `parseStructuredName` treats ANY first segment other than `前置` as a
+ * landing role — so custom names (`美国家宽`, `自建落地`, a user's own
+ * personal exit name) and legacy saved configs all keep parsing.
+ */
+export const DEFAULT_LANDING_NAME = '落地出口';
+/** Backward-compatible alias for the default landing role prefix. */
+export const LANDING_ROLE = DEFAULT_LANDING_NAME;
 /** Legacy landing role prefix used by some imported chain names. */
 export const LEGACY_LANDING_ROLE = '落地';
 /** Load-bearing name delimiter. */
@@ -48,7 +59,7 @@ export interface StructuredNodeName {
 /**
  * Source-node identity used when minting a chain pair: the innermost embedded
  * airport (when the source name already carried a `前置 | … | ` /
- * `Webshare | … | ` / legacy `落地 | … | ` prefix) plus the fully stripped
+ * `<landing> | … | ` / legacy `落地 | … | ` prefix) plus the fully stripped
  * label. `structured` is false for plain subscription names.
  */
 export interface SourceNodeIdentity {
@@ -100,12 +111,17 @@ export interface ParsedLandingInput {
 
 /**
  * Parse a structured name. Anything that is not
- * `前置 | airport | label` / `Webshare | airport | label` / legacy
- * `落地 | airport | label` (with the label itself allowed to contain ` | `)
- * is `plain`.
+ * `前置 | airport | label` / `<landing> | airport | label` (with the label
+ * itself allowed to contain ` | `) is `plain`.
+ *
+ * The landing role is USER CONFIGURABLE (`landing.name`, default `落地出口`),
+ * so EVERY first segment except `前置` is treated as a landing role. That
+ * makes chain detection work for any custom name (`美国家宽 | …`,
+ * `自建落地 | …`) and stays backward-compatible with saved configs that used
+ * a legacy personal prefix.
  *
  * Real airport labels carry their own qualifier segments
- * (`Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`), so everything after
+ * (`<landing> | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`), so everything after
  * the airport slot is the label — never a 3-way-only split.
  */
 export function parseStructuredName(raw: string): StructuredNodeName {
@@ -114,10 +130,11 @@ export function parseStructuredName(raw: string): StructuredNodeName {
     const role = parts[0];
     const airport = parts[1];
     const label = parts.slice(2).join(NAME_DELIMITER);
-    if (role === TRANSIT_ROLE) {
-      return { role: 'transit', airport: airport, label: label, raw: raw };
-    }
-    if (role === LANDING_ROLE || role === LEGACY_LANDING_ROLE) {
+    if (role.length > 0 && airport.length > 0) {
+      if (role === TRANSIT_ROLE) {
+        return { role: 'transit', airport: airport, label: label, raw: raw };
+      }
+      // Any other role prefix is a user-configurable landing chain.
       return { role: 'landing', airport: airport, label: label, raw: raw };
     }
   }
@@ -129,10 +146,10 @@ export function parseStructuredName(raw: string): StructuredNodeName {
  *
  * Imported pools can already contain our own generated names — either from a
  * previous chained config re-imported as a subscription, or because the
- * airport itself ships `前置 | …` / `Webshare | …` names. Minting a second
- * `前置 | …` / `Webshare | …` layer on top of such a name is what produced
+ * airport itself ships `前置 | …` / `<landing> | …` names. Minting a second
+ * `前置 | …` / `<landing> | …` layer on top of such a name is what produced
  * the live `duplicate name` boot failure, so every pre-existing role prefix is
- * stripped REPEATEDLY (`前置 | A | Webshare | B | label` -> `label`), and the
+ * stripped REPEATEDLY (`前置 | A | 落地出口 | B | label` -> `label`), and the
  * innermost embedded airport is kept as the provider slot.
  *
  * Plain names keep their raw text as the label and return `structured: false`.
@@ -248,9 +265,41 @@ export function formatTransitName(airport: string, label: string): string {
   return TRANSIT_ROLE + NAME_DELIMITER + airport + NAME_DELIMITER + label;
 }
 
-/** Format a landing chain name: `Webshare | <airport> | <label>`. */
-export function formatLandingChainName(airport: string, label: string): string {
-  return LANDING_ROLE + NAME_DELIMITER + airport + NAME_DELIMITER + label;
+/**
+ * Normalize a user-configured landing name into a chain role prefix.
+ *
+ * Blank names fall back to `落地出口`. The load-bearing `|` delimiter is
+ * replaced with its full-width form so a landing name can never split its own
+ * chain into extra segments, and `前置` (the transit role) is reserved.
+ */
+export function normalizeLandingRoleName(raw: string): string {
+  const trimmed: string = raw.trim();
+  if (trimmed.length === 0) {
+    return DEFAULT_LANDING_NAME;
+  }
+  let safe: string = '';
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch: string = trimmed.charAt(i);
+    safe += ch === '|' ? '｜' : ch;
+  }
+  if (safe === TRANSIT_ROLE) {
+    return DEFAULT_LANDING_NAME;
+  }
+  return safe;
+}
+
+/**
+ * Format a landing chain name: `<landingName> | <airport> | <label>`.
+ *
+ * `landingName` is the user's configured `landing.name` (optional for
+ * backward compatibility; blank/omitted -> `落地出口`), so the generated
+ * mihomo config never carries anyone's personal branding unless the user
+ * explicitly typed it themselves.
+ */
+export function formatLandingChainName(airport: string, label: string,
+  landingName?: string): string {
+  const role: string = normalizeLandingRoleName(landingName !== undefined ? landingName : '');
+  return role + NAME_DELIMITER + airport + NAME_DELIMITER + label;
 }
 
 /**

@@ -436,7 +436,7 @@ export default function iteration9UpgradeTest() {
     it('exitFailNamesTheLandingHop', 0, () => {
       expect(formatHopAttributionDetail(
         makeAttr(HopAttributionStatus.EXIT_OR_TRANSIT_FAIL, 90, -1, 0)))
-        .assertEqual('✗ Webshare 落地不通（前置 90ms 正常，问题在落地出口）');
+        .assertEqual('✗ 落地出口不通（前置 90ms 正常，问题在落地代理）');
     });
 
     it('transientIsClear', 0, () => {

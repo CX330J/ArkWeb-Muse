@@ -55,6 +55,7 @@ import {
   ErrorBanner
 } from '../proxy/ProxyUiWidgets';
 import { HUKS_PAYLOAD_PREFIX } from '../../core/security/HuksVault';
+import { DEFAULT_LANDING_NAME } from '../../proxy/chain/ChainModel';
 import { CARD_RADIUS, CARD_BORDER } from '../theme/DesignTokens';
 
 /** Local probe feedback auto-clears after this window (ms). */
@@ -462,9 +463,13 @@ export struct ChainedProxyCard {
 
   /** Builds a config patch from current editor state and emits it. */
   private emitConfig(): ChainAdvancedConfig {
+    // A blank landing name falls back to the neutral generic `落地出口`; the
+    // name is user-editable so anyone can brand their own exit (e.g.
+    // `美国家宽` / `自建落地`) and see it in every generated chain name.
+    const trimmedName: string = this.editName.trim();
     const landing: LandingExitConfig = {
       enabled: true,
-      name: this.editName,
+      name: trimmedName.length > 0 ? trimmedName : DEFAULT_LANDING_NAME,
       protocol: this.editProtocol,
       server: this.editServer,
       port: parsePortOr(this.editPortText, this.config.landing.port),
@@ -725,6 +730,21 @@ export struct ChainedProxyCard {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
       }
+
+      // Landing name is a free-form user label, NEVER a hardcoded brand: it
+      // is stamped into every generated chain (`<name> | airport | node`) and
+      // the hero pill (`链式出口 · <name>`). Blank saves as `落地出口`.
+      TextInput({ placeholder: '落地名称（如：美国家宽 / 自建落地）', text: this.editName })
+        .fontSize(13)
+        .height(38)
+        .backgroundColor(ProxyUiColors.field(this.darkMode))
+        .fontColor(ProxyUiColors.text(this.darkMode))
+        .borderRadius(10)
+        .accessibilityText('落地出口名称')
+        .onChange((value: string) => {
+          this.noteLandingEdit();
+          this.editName = value;
+        })
 
       SegmentedBar({
         options: PROTOCOL_SEGMENTS,

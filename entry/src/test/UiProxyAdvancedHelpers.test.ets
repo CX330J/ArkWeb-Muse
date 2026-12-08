@@ -877,15 +877,23 @@ export default function uiProxyAdvancedHelpersTest() {
       expect(modeLabel(ProxyMode.CHAINED)).assertEqual('链式出口');
       expect(modeLabel(ProxyMode.STANDARD)).assertEqual('普通');
       expect(modeLabel(ProxyMode.DIRECT)).assertEqual('直连');
-      // Dual-mode hero labels: Clash vs Webshare are explicit while running.
+      // Dual-mode hero labels: Clash vs the chained exit are explicit while
+      // running. The landing name is dynamic — no personal brand hardcoded.
       expect(heroModeLabel(ProxyMode.STANDARD, ProxyRuntimeState.RUNNING, false))
         .assertEqual('普通 · Clash');
       expect(heroModeLabel(ProxyMode.STANDARD, ProxyRuntimeState.RUNNING, true))
         .assertEqual('普通 · Clash');
       expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, false))
-        .assertEqual('链式出口 · Webshare');
+        .assertEqual('链式出口');
       expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true))
+        .assertEqual('链式出口');
+      // Only a real custom landing name is appended to the chained pill.
+      expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true, 'Webshare'))
         .assertEqual('链式出口 · Webshare');
+      expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true, '自建落地'))
+        .assertEqual('链式出口 · 自建落地');
+      expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true, '  '))
+        .assertEqual('链式出口');
       // Idle: a configured chain reads 链式待启, NEVER 直连.
       expect(heroModeLabel(ProxyMode.DIRECT, ProxyRuntimeState.IDLE, false)).assertEqual('直连');
       expect(heroModeLabel(ProxyMode.DIRECT, ProxyRuntimeState.IDLE, true)).assertEqual('链式待启');

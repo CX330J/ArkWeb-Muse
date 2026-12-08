@@ -842,7 +842,15 @@ export default function proxyOpenWrtTest() {
       const transit = formatTransitName('test-airport', '🇯🇵 东京 01');
       expect(transit).assertEqual('前置 | test-airport | 🇯🇵 东京 01');
       const chain = formatLandingChainName('test-airport', '🇯🇵 东京 01');
-      expect(chain).assertEqual('Webshare | test-airport | 🇯🇵 东京 01');
+      expect(chain).assertEqual('落地出口 | test-airport | 🇯🇵 东京 01');
+      // A user-configured landing name is stamped into the chain verbatim.
+      expect(formatLandingChainName('test-airport', '🇯🇵 东京 01', '美国家宽'))
+        .assertEqual('美国家宽 | test-airport | 🇯🇵 东京 01');
+      // Blank falls back to the neutral default; the transit role is reserved.
+      expect(formatLandingChainName('test-airport', 'x', '   '))
+        .assertEqual('落地出口 | test-airport | x');
+      expect(formatLandingChainName('test-airport', 'x', '前置'))
+        .assertEqual('落地出口 | test-airport | x');
       const parsed = parseStructuredName(transit);
       expect(parsed.role).assertEqual('transit');
       expect(parsed.airport).assertEqual('test-airport');
@@ -1070,10 +1078,10 @@ export default function proxyOpenWrtTest() {
       healthScores.set('前置 | test-airport | 🇯🇵 东京 01', 200);
       const degradedHosts: Set<string> = new Set<string>();
       const out = buildChainedPool(candidates, chainConfig, 'decrypted-plain', healthScores,
-        degradedHosts, 'Webshare | test-airport | 🇯🇵 东京 01');
+        degradedHosts, 'exit | test-airport | 🇯🇵 东京 01');
 
       expect(out.pairs.length).assertEqual(2);
-      expect(out.fallbackMembers[0]).assertEqual('Webshare | test-airport | 🇯🇵 东京 01');
+      expect(out.fallbackMembers[0]).assertEqual('exit | test-airport | 🇯🇵 东京 01');
       expect(out.primaryExitGroupName).assertEqual('Muse · 链式出口');
       // Each pair: transit lines sanitised + landing lines with dialer-proxy.
       for (const p of out.pairs) {

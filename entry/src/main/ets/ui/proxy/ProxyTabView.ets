@@ -37,6 +37,7 @@ import {
   UiWifiSsidRule
 } from './ProxyUiModels';
 import { CARD_RADIUS } from '../theme/DesignTokens';
+import { DEFAULT_LANDING_NAME } from '../../proxy/chain/ChainModel';
 import { NodeExplorerView, NodePurityEntry } from './NodeExplorerView';
 import { NetworkAutomationCard, defaultAutomationState, defaultNetworkEnv } from './NetworkAutomationCard';
 import {
@@ -63,22 +64,31 @@ export function modeLabel(mode: ProxyMode): string {
 /**
  * Hero-card mode pill label — state-aware dual-mode parity with the Control
  * Hub status line:
- *   RUNNING + CHAINED  → `链式出口 · Webshare`  (amber)
+ *   RUNNING + CHAINED  → `链式出口 · <landingName>` (amber) or `链式出口`
  *   RUNNING + STANDARD → `普通 · Clash`         (blue)
  *   RUNNING + DIRECT   → `直连`                 (neutral)
  *   not RUNNING + chained configured → `链式待启` (calm amber — NEVER 直连)
  *   not RUNNING + STANDARD           → `普通代理`
  *   not RUNNING + DIRECT             → `直连`
  *
+ * `landingName` is the user's configured `landing.name` (optional for
+ * backward compatibility). It is only appended when it is a real custom
+ * name — the neutral default `落地出口` must not produce a noisy suffix, and
+ * nobody's personal brand is ever hardcoded here.
+ *
  * `isChainedMode` mirrors the hub's `chainedConfigured` (mode CHAINED or a
  * saved chain config), so an idle app with a configured chain can never show
  * a contradictory `直连` badge next to the hub's `未开启 · 链式出口`.
  */
 export function heroModeLabel(mode: ProxyMode, state: ProxyRuntimeState,
-  isChainedMode: boolean): string {
+  isChainedMode: boolean, landingName?: string): string {
   if (state === ProxyRuntimeState.RUNNING) {
     if (mode === ProxyMode.CHAINED) {
-      return '链式出口 · Webshare';
+      const name: string = landingName !== undefined ? landingName.trim() : '';
+      if (name.length > 0 && name !== DEFAULT_LANDING_NAME) {
+        return '链式出口 · ' + name;
+      }
+      return '链式出口';
     }
     if (mode === ProxyMode.STANDARD) {
       return '普通 · Clash';
@@ -297,13 +307,20 @@ export struct ProxyTabView {
   @Prop networkEnv: UiNetworkEnv = defaultNetworkEnv();
   /**
    * Live chained-pool membership, passed straight to NodeExplorerView so the
-   * node list can badge the ~60 nodes that are in the live Webshare pool.
+   * node list can badge the ~60 nodes that are in the live chained pool.
    * Optional (empty default) — existing hosts compile unchanged.
    */
   @Prop chainedEligibleNames: Array<string> = [];
   @Prop isChainedMode: boolean = false;
-  /** True when a dedicated Webshare chain is saved (dual-mode hero label). */
+  /** True when a dedicated chained exit is saved (dual-mode hero label). */
   @Prop chainConfigured: boolean = false;
+  /**
+   * User-configured landing exit name (`landing.name`), appended to the
+   * RUNNING + CHAINED hero pill (`链式出口 · <name>`). Optional with an empty
+   * default so existing hosts compile unchanged; blank or the neutral
+   * `落地出口` default renders the clean `链式出口` label.
+   */
+  @Prop landingDisplayName: string = '';
   /** Persisted auto-probe / auto-switch schedule (live-tunable). */
   @Prop autoProbeIntervalSec: number = 60;
   @Prop autoSwitchCooldownSec: number = 180;
@@ -367,7 +384,7 @@ export struct ProxyTabView {
 
   @Builder
   heroCard() {
-    Column({ space: 8 }) {
+    Column({ space: 6 }) {
       // Status line: status pill + mode pill
       Row({ space: 8 }) {
         StatusPill({
@@ -376,7 +393,8 @@ export struct ProxyTabView {
           solid: this.snapshot.state === ProxyRuntimeState.RUNNING
         })
         Blank()
-        Text(heroModeLabel(this.snapshot.mode, this.snapshot.state, this.heroChainedConfigured()))
+        Text(heroModeLabel(this.snapshot.mode, this.snapshot.state,
+          this.heroChainedConfigured(), this.landingDisplayName))
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
           .fontColor(heroModeColor(this.snapshot.mode, this.snapshot.state,
@@ -510,39 +528,30 @@ export struct ProxyTabView {
       }
     }
     .width('100%')
-    .padding(12)
+    .padding(10)
     .borderRadius(CARD_RADIUS)
     .backgroundColor(ProxyUiColors.card(this.darkMode))
     .accessibilityText('代理主控卡片，状态' + stateText(this.snapshot.state)
       + '，模式' + heroModeLabel(this.snapshot.mode, this.snapshot.state,
-        this.heroChainedConfigured()))
+        this.heroChainedConfigured(), this.landingDisplayName))
   }
 
   @Builder
   subscriptionBar() {
-    Row({ space: 10 }) {
-      Column({ space: 2 }) {
-        Text('当前订阅')
-          .fontSize(11)
-          .fontColor(ProxyUiColors.textTertiary(this.darkMode))
-        Row({ space: 6 }) {
-          Text(this.subscriptionDisplayName())
-            .fontSize(13)
-            .fontWeight(600)
-            .fontColor(ProxyUiColors.text(this.darkMode))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-          Text(this.activeSubscriptionNodeCount.toString() + ' 个节点')
-            .fontSize(11)
-            .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-            .maxLines(1)
-        }
-        .width('100%')
-      }
-      .alignItems(HorizontalAlign.Start)
-      .layoutWeight(1)
-
+    // ONE crisp row: subscription name + node-count caption inline. The old
+    // `当前订阅` eyebrow line was redundant and cost a full caption row.
+    Row({ space: 8 }) {
+      Text(this.subscriptionDisplayName())
+        .fontSize(13)
+        .fontWeight(600)
+        .fontColor(ProxyUiColors.text(this.darkMode))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+      Text(this.activeSubscriptionNodeCount.toString() + ' 节点')
+        .fontSize(11)
+        .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+        .maxLines(1)
       Row({ space: 6 }) {
         GhostButton({
           label: '订阅',
@@ -557,9 +566,10 @@ export struct ProxyTabView {
       }
     }
     .width('100%')
-    .padding({ left: 12, right: 10, top: 8, bottom: 8 })
+    .padding({ left: 12, right: 10, top: 7, bottom: 7 })
     .borderRadius(10)
     .backgroundColor(ProxyUiColors.card(this.darkMode))
+    .alignItems(VerticalAlign.Center)
     .accessibilityText('订阅栏，' + this.subscriptionDisplayName() + '，'
       + this.activeSubscriptionNodeCount.toString() + '个节点')
   }
@@ -716,7 +726,7 @@ export struct ProxyTabView {
       // `.height('100%')` — an unbounded Scroll resolves it against the
       // viewport, stretching each node row to ~2113px on HarmonyOS 7.
       Scroll() {
-        Column({ space: 8 }) {
+        Column({ space: 6 }) {
           this.heroCard()
 
           this.subscriptionBar()
@@ -763,7 +773,7 @@ export struct ProxyTabView {
           Blank().height(12).width('100%')
         }
         .width('100%')
-        .padding({ left: 14, right: 14, top: 8, bottom: 16 })
+        .padding({ left: 12, right: 12, top: 6, bottom: 14 })
       }
       .align(Alignment.Top)
       .scrollBar(BarState.Off)

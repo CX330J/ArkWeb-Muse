@@ -161,9 +161,15 @@ export class ProxyUiColors {
     return ProxyUiColors.palette(dark).textSecondary;
   }
 
-  /** Primary action / enabled accent. */
+  /**
+   * Primary action / enabled accent.
+   *
+   * Dark mode uses the lighter `#60A5FA` (not the old `#3B82F6`) so primary
+   * INK on `chipRest` (#252932) and `primarySoft` (#1E2B45) clears WCAG AA
+   * 4.5:1 (the old blue measured ~3.96 / ~3.84). Light mode keeps #0A59F7.
+   */
   static primary(dark: boolean): string {
-    return dark ? '#3B82F6' : '#0A59F7';
+    return dark ? '#60A5FA' : '#0A59F7';
   }
 
   /** Soft tinted background behind primary elements. */
@@ -179,14 +185,15 @@ export class ProxyUiColors {
   /**
    * Success / healthy.
    *
-   * Light mode uses the deepened forest green `#15803D` (not the old
-   * `#16A34A`) so a SOLID success pill can carry crisp white ink at
-   * >= 4.5:1 (white on `#16A34A` was only ~3.3:1 and the dark ink used to
-   * compensate looked muddy on the live device). Dark mode keeps the bright
-   * pastel `#4ADE80`, which pairs with dark ink at >= 7:1.
+   * Light mode uses the deepened forest green `#166534` (one step below the
+   * former `#15803D`) so success INK on `successSoft` (#E7F6EC) clears WCAG
+   * AA 4.5:1 — `#15803D` measured 4.49, a rounding step under. It still
+   * carries crisp white ink as a SOLID pill (white on `#16A34A` was only
+   * ~3.3:1). Dark mode keeps the bright pastel `#4ADE80`, which pairs with
+   * dark ink at >= 7:1.
    */
   static success(dark: boolean): string {
-    return dark ? '#4ADE80' : '#15803D';
+    return dark ? '#4ADE80' : '#166534';
   }
 
   /** Success soft background. */
@@ -197,12 +204,13 @@ export class ProxyUiColors {
   /**
    * Warning / degraded.
    *
-   * Light mode deepens amber `#D97706` -> `#B45309` so white ink on the solid
-   * pill clears WCAG AA (white on `#D97706` was ~3.2:1); dark mode keeps the
-   * bright pastel `#FBBF24` with dark ink.
+   * Light mode deepens amber `#D97706` -> `#92400E` so warning INK on the
+   * light `chipRest` surface and on `warnSoft` clears WCAG AA 4.5:1
+   * (`#B45309` measured ~4.40); it also keeps white ink on the solid pill
+   * crisp. Dark mode keeps the bright pastel `#FBBF24` with dark ink.
    */
   static warn(dark: boolean): string {
-    return dark ? '#FBBF24' : '#B45309';
+    return dark ? '#FBBF24' : '#92400E';
   }
 
   /** Warning soft background. */
@@ -225,9 +233,15 @@ export class ProxyUiColors {
     return ProxyUiColors.palette(dark).bgElevated;
   }
 
-  /** Chip selected background (solid). */
+  /**
+   * Chip selected background (solid).
+   *
+   * Dark mode deepens `#3B82F6` -> `#2563EB` so the crisp WHITE chip label
+   * clears WCAG AA 4.5:1 (white on `#3B82F6` measured ~3.68). Light mode
+   * keeps #0A59F7 (white ink ~5.0:1).
+   */
   static chipSelected(dark: boolean): string {
-    return dark ? '#3B82F6' : '#0A59F7';
+    return dark ? '#2563EB' : '#0A59F7';
   }
 
   /** Chip selected foreground text. */
@@ -592,7 +606,7 @@ export function formatHopAttributionDetail(attr: HopAttributionResult): string {
   }
   if (attr.status === HopAttributionStatus.EXIT_OR_TRANSIT_FAIL) {
     const front: number = attr.frontDelayMs > 0 ? attr.frontDelayMs : 0;
-    return '✗ Webshare 落地不通（前置 ' + front.toString() + 'ms 正常，问题在落地出口）';
+    return '✗ 落地出口不通（前置 ' + front.toString() + 'ms 正常，问题在落地代理）';
   }
   if (attr.status === HopAttributionStatus.TRANSIENT) {
     return '⚠ 网络瞬时波动，请稍后重新检测';

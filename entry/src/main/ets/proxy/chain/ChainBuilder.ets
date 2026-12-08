@@ -41,9 +41,8 @@ import {
   formatLandingChainName,
   formatTransitName,
   isNearRegionLabel,
-  LANDING_ROLE,
   LEGACY_LANDING_ROLE,
-  NAME_DELIMITER,
+  normalizeLandingRoleName,
   parseStructuredName,
   resolveSourceNodeIdentity,
   SourceNodeIdentity
@@ -74,31 +73,17 @@ export const CHAIN_PREFIX: string = LEGACY_LANDING_ROLE;
 
 /**
  * Map a landing chain name back to its 1:1 transit (front) name:
- *   `Webshare | <airport> | <label>` -> `前置 | <airport> | <label>`
- *   `落地 | <airport> | <label>`     -> `前置 | <airport> | <label>`
- * Returns '' when the input is not a landing-chain name. The label may
- * itself contain the ` | ` delimiter, so the split is done left-to-right
- * (role, airport, rest-of-label) instead of a naive exact 3-way split.
+ *   `<landing> | <airport> | <label>` -> `前置 | <airport> | <label>`
+ *
+ * The landing role is user-configurable, so ANY role prefix other than the
+ * transit role resolves here (legacy saved configs included). Returns '' when
+ * the input is not a landing-chain name. The label may itself contain the
+ * ` | ` delimiter, so everything after the airport slot is the label.
  */
 export function resolveTransitNameForChain(chainName: string): string {
   const parsed = parseStructuredName(chainName);
   if (parsed.role === 'landing') {
     return formatTransitName(parsed.airport, parsed.label);
-  }
-  const firstDelim: number = chainName.indexOf(NAME_DELIMITER);
-  if (firstDelim > 0) {
-    const role: string = chainName.substring(0, firstDelim);
-    if (role === LANDING_ROLE || role === CHAIN_PREFIX) {
-      const rest: string = chainName.substring(firstDelim + NAME_DELIMITER.length);
-      const secondDelim: number = rest.indexOf(NAME_DELIMITER);
-      if (secondDelim > 0) {
-        const airport: string = rest.substring(0, secondDelim);
-        const label: string = rest.substring(secondDelim + NAME_DELIMITER.length);
-        if (label.length > 0) {
-          return formatTransitName(airport, label);
-        }
-      }
-    }
   }
   return '';
 }
@@ -481,8 +466,8 @@ function pruneOffendingPairs(pairs: Array<ChainPair>,
 
 /**
  * Provider slot a source node mints into: the innermost airport embedded in a
- * pre-existing `前置 | … | ` / `Webshare | … | ` / `落地 | … | ` name, else the
- * subscription tag (`airport` placeholder when untagged).
+ * pre-existing `前置 | … | ` / `<landing> | … | ` / `落地 | … | ` name, else
+ * the subscription tag (`airport` placeholder when untagged).
  */
 function mintedAirportOf(node: ProxyNode): string {
   const identity: SourceNodeIdentity = resolveSourceNodeIdentity(node.name);
@@ -519,8 +504,9 @@ function rowLabelOf(row: CandidateRow): string {
 
 /**
  * Match `pinnedTransitNode` against a row: exact node name, exact chain
- * name, exact transit name, or a structured `role | airport | label` match
- * (the legacy `落地 |` prefix included).
+ * name, exact transit name, or a structured `role | airport | label` match.
+ * The role is user-configurable, so any structured name (transit or landing)
+ * resolves by airport + label.
  */
 function matchesPinnedTransit(row: CandidateRow, pinned: string): boolean {
   if (row.node.name === pinned || row.chainName === pinned || row.transitName === pinned) {
@@ -528,20 +514,9 @@ function matchesPinnedTransit(row: CandidateRow, pinned: string): boolean {
   }
   const rowAirport: string = rowAirportOf(row);
   const rowLabel: string = rowLabelOf(row);
-  const firstDelim: number = pinned.indexOf(NAME_DELIMITER);
-  if (firstDelim > 0) {
-    const role: string = pinned.substring(0, firstDelim);
-    if (role === LANDING_ROLE || role === CHAIN_PREFIX || role === '前置') {
-      const rest: string = pinned.substring(firstDelim + NAME_DELIMITER.length);
-      const secondDelim: number = rest.indexOf(NAME_DELIMITER);
-      if (secondDelim > 0) {
-        const airport: string = rest.substring(0, secondDelim);
-        const label: string = rest.substring(secondDelim + NAME_DELIMITER.length);
-        if (label.length > 0) {
-          return airport === rowAirport && label === rowLabel;
-        }
-      }
-    }
+  const parsedPinned = parseStructuredName(pinned);
+  if (parsedPinned.role !== 'plain') {
+    return parsedPinned.airport === rowAirport && parsedPinned.label === rowLabel;
   }
   // Bare structured label (`US 01`) also identifies the row.
   return pinned === rowLabel;
@@ -588,6 +563,9 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   //    and any residual collision gets a deterministic ` #2`, ` #3` … label
   //    suffix (transitName and chainName stay 1:1 paired).
   const rows: Array<CandidateRow> = [];
+  // Landing role stamped into every chain name: the user's own
+  // `landing.name` (never a hardcoded personal brand), defaulting to 落地出口.
+  const landingRole: string = normalizeLandingRoleName(chainConfig.landing.name);
   const usedRenderedNames: Set<string> = new Set<string>();
   for (let i = 0; i < realCandidates.length; i++) {
     // Every plain pool emission claims its name(s) before any minting.
@@ -608,13 +586,13 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
     const airport: string = mintedAirportOf(node);
     const label: string = mintedLabelOf(node);
     let transitName = formatTransitName(airport, label);
-    let chainName = formatLandingChainName(airport, label);
+    let chainName = formatLandingChainName(airport, label, landingRole);
     let suffix: number = 2;
     while (usedRenderedNames.has(transitName) || usedRenderedNames.has(chainName) ||
       usedTransitNames.has(transitName) || usedChainNames.has(chainName)) {
       const suffixed: string = label + ' #' + suffix.toString();
       transitName = formatTransitName(airport, suffixed);
-      chainName = formatLandingChainName(airport, suffixed);
+      chainName = formatLandingChainName(airport, suffixed, landingRole);
       suffix++;
     }
     usedTransitNames.add(transitName);

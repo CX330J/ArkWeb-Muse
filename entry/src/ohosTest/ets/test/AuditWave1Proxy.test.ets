@@ -566,7 +566,9 @@ export default function auditWave1ProxyTest() {
         new Map<string, number>(), new Set<string>(), '');
       expect(out.pairs.length).assertEqual(1);
       expect(out.pairs[0].transitName).assertEqual('前置 | 机场B | JP 01');
-      expect(out.fallbackMembers[0]).assertEqual('Webshare | 机场B | JP 01');
+      // The landing role is the user-configured `landing.name` ('exit' here),
+      // never a hardcoded personal brand.
+      expect(out.fallbackMembers[0]).assertEqual('exit | 机场B | JP 01');
       expect(out.validationIssues.length).assertEqual(0);
     });
 

@@ -157,7 +157,7 @@ function sortDelayKey(node: ProxyNode): number {
 
 /**
  * True when a node row represents the live exit — including chained display
- * names such as `Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`, where
+ * names such as `落地出口 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`, where
  * the node itself is one ` | `-separated segment of the composite label.
  * A plain substring test is deliberately avoided (`AWS日本1` must not match
  * `AWS-JP10`).
@@ -521,7 +521,7 @@ export struct NodeExplorerView {
     return this.isChainedMode && this.chainedEligibleNames.length > 0;
   }
 
-  /** True when the node belongs to the live chained (Webshare) pool. */
+  /** True when the node belongs to the live chained exit pool. */
   private isChainedEligible(nodeName: string): boolean {
     return this.chainedEligibleNames.indexOf(nodeName) >= 0;
   }
@@ -598,10 +598,14 @@ export struct NodeExplorerView {
             }
             Text(node.name)
               .fontSize(14)
-              .fontWeight(FontWeight.Medium)
-              // Pool-ineligible rows are gently dimmed while a chained pool
-              // is live, so the 60 usable nodes read at a glance.
-              .fontColor(this.showPoolBadges() && !this.isChainedEligible(node.name)
+              // The active node reads bolder; its green frame carries the
+              // selection so no checkmark glyph eats horizontal space.
+              .fontWeight(this.isRowActive(node.name) ? FontWeight.Bold : FontWeight.Medium)
+              // The active row always reads primary; pool-ineligible rows are
+              // gently dimmed while a chained pool is live, so the 60 usable
+              // nodes read at a glance.
+              .fontColor(!this.isRowActive(node.name)
+                && this.showPoolBadges() && !this.isChainedEligible(node.name)
                 ? ProxyUiColors.textTertiary(this.darkMode)
                 : ProxyUiColors.text(this.darkMode))
               .maxLines(1)
@@ -641,7 +645,8 @@ export struct NodeExplorerView {
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
-        // Right: purity chip + subtle latency dot + active checkmark
+        // Right: purity chip + subtle latency dot. The active row is marked
+        // by the green frame around the whole card (no checkmark glyph).
         Row({ space: 6 }) {
           if (this.purityFor(node.name) >= 0) {
             Text('纯净 ' + this.purityFor(node.name).toString())
@@ -671,14 +676,6 @@ export struct NodeExplorerView {
           .borderRadius(8)
           .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
           .alignItems(VerticalAlign.Center)
-
-          if (this.isRowActive(node.name)) {
-            Text('✓')
-              .fontSize(14)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(ProxyUiColors.success(this.darkMode))
-              .width(18)
-          }
         }
         .alignItems(VerticalAlign.Center)
       }
@@ -714,12 +711,14 @@ export struct NodeExplorerView {
     .padding({ left: 10, right: 8, top: 8, bottom: 8 })
     .alignItems(VerticalAlign.Center)
     .borderRadius(10)
+    // Active selection is a crisp green frame + soft green tint ONLY — the
+    // old checkmark glyph was redundant and stole horizontal space.
     .backgroundColor(this.isRowActive(node.name)
-      ? ProxyUiColors.primarySoft(this.darkMode) : ProxyUiColors.field(this.darkMode))
+      ? ProxyUiColors.successSoft(this.darkMode) : ProxyUiColors.field(this.darkMode))
     .border({
-      width: this.isRowActive(node.name) ? 1 : 0.5,
+      width: this.isRowActive(node.name) ? 1.5 : 0.5,
       color: this.isRowActive(node.name)
-        ? ProxyUiColors.primary(this.darkMode) : ProxyUiColors.divider(this.darkMode)
+        ? ProxyUiColors.success(this.darkMode) : ProxyUiColors.divider(this.darkMode)
     })
   }
 
