@@ -20,6 +20,9 @@
  *  - resolveFrontNodeForCandidate / mirrorDelaysToNodeNames: structured chain
  *    names recover the real front host/provider and mirror chain latencies
  *    onto the plain pool node names rendered by the node list.
+ *  - shouldRetryColdBootVerification: exactly ONE bounded cold-boot re-probe
+ *    after a transient failure (never offline, never twice) — 100%
+ *    fail-closed, never direct traffic, never plain 1-hop chains.
  *
  * Pure logic only: no Kit API, no device, no network.
  *
@@ -49,6 +52,9 @@ import {
 } from '../../../main/ets/proxy/core/ProxyRecoveryPolicy';
 import {
   buildNodeLookupIndexes,
+  COLD_BOOT_VERIFY_MAX_RETRIES,
+  COLD_BOOT_VERIFY_RETRY_BACKOFF_MS,
+  COLD_BOOT_VERIFY_RETRY_BUDGET_MS,
   FastBootRaceConfig,
   fastBootRaceConfig,
   filterLandingChainCandidates,
@@ -61,6 +67,7 @@ import {
   resolveChainedSelectionTarget,
   resolveEffectiveProxyMode,
   resolveFrontNodeForCandidate,
+  shouldRetryColdBootVerification,
   STARTUP_TOTAL_BUDGET_MS,
   upgradeAutomationActionForChain
 } from '../../../main/ets/proxy/core/ProxyManager';
@@ -657,6 +664,53 @@ export default function proxyGatePolicyTest() {
         // the race must never reintroduce that budget on either path.
         expect(boot.probeTimeoutMs < 4000).assertTrue();
         expect(manual.probeTimeoutMs < 4000).assertTrue();
+      });
+    });
+
+    // ------------------------------------------- cold-boot verification retry (Iteration 24E)
+
+    describe('coldBootVerificationRetry', () => {
+      it('retriesOnceAfterATransientFirstFailure', 0, () => {
+        // One transient 504 / first-attempt timeout earns exactly one retry.
+        expect(COLD_BOOT_VERIFY_MAX_RETRIES).assertEqual(1);
+        expect(shouldRetryColdBootVerification(0, COLD_BOOT_VERIFY_MAX_RETRIES, true, false))
+          .assertTrue();
+      });
+
+      it('secondFailureFailsClosedWithoutAnotherRetry', 0, () => {
+        // The retry already happened: never a third attempt — the gate stays
+        // shut and the runtime publishes ERROR.
+        expect(shouldRetryColdBootVerification(1, COLD_BOOT_VERIFY_MAX_RETRIES, true, false))
+          .assertFalse();
+        expect(shouldRetryColdBootVerification(2, COLD_BOOT_VERIFY_MAX_RETRIES, true, false))
+          .assertFalse();
+      });
+
+      it('offlineNeverRetries', 0, () => {
+        // A truly offline device must not stall the boot with a pointless
+        // re-probe: fail closed immediately.
+        expect(shouldRetryColdBootVerification(0, COLD_BOOT_VERIFY_MAX_RETRIES, true, true))
+          .assertFalse();
+      });
+
+      it('nonTransientFailureNeverRetries', 0, () => {
+        expect(shouldRetryColdBootVerification(0, COLD_BOOT_VERIFY_MAX_RETRIES, false, false))
+          .assertFalse();
+      });
+
+      it('invalidInputsFailClosed', 0, () => {
+        expect(shouldRetryColdBootVerification(-1, 1, true, false)).assertFalse();
+        expect(shouldRetryColdBootVerification(NaN, 1, true, false)).assertFalse();
+        expect(shouldRetryColdBootVerification(0, NaN, true, false)).assertFalse();
+        expect(shouldRetryColdBootVerification(0, 0, true, false)).assertFalse();
+      });
+
+      it('retryLatencyStaysTightlyBounded', 0, () => {
+        // Backoff + retry race may add at most 3 s over the fast-boot budget
+        // (healthy boots still succeed on attempt #1 with 0 ms overhead).
+        expect(COLD_BOOT_VERIFY_RETRY_BACKOFF_MS + COLD_BOOT_VERIFY_RETRY_BUDGET_MS <= 3000)
+          .assertTrue();
+        expect(COLD_BOOT_VERIFY_RETRY_BUDGET_MS < STARTUP_TOTAL_BUDGET_MS).assertTrue();
       });
     });
 

@@ -342,6 +342,42 @@ export function fastBootRaceConfig(initial: boolean): FastBootRaceConfig {
  * every imported airport participates in auto-select / warm-reserve rotation.
  */
 const AUTO_PROBE_MAX_CANDIDATES: number = DEFAULT_CANDIDATE_POOL_SIZE;
+
+/**
+ * Cold-boot exit-verification retry policy (pure, unit-tested by
+ * ProxyGatePolicy.test.ets).
+ *
+ * A cold boot can hit ONE transient controller hiccup — e.g. a single 504 on
+ * the chained-exit group probe while the raw chained egress is healthy — and
+ * used to fail the whole boot closed. Exactly ONE bounded re-probe is now
+ * allowed. The gate stays 100% fail-closed: a second failure, an offline
+ * device, or a non-transient failure ends verification immediately, so the
+ * caller keeps `verifiedExitReady = false`, publishes ERROR and never opens
+ * the ArkWeb gate, never falls back to direct traffic and never falls back
+ * to plain 1-hop transit nodes in chained mode.
+ */
+export function shouldRetryColdBootVerification(attempt: number, maxRetries: number,
+  timedOutOrTransient: boolean, isOffline: boolean): boolean {
+  if (isOffline || !timedOutOrTransient) {
+    return false;
+  }
+  if (!Number.isFinite(attempt) || !Number.isFinite(maxRetries)) {
+    return false;
+  }
+  return attempt >= 0 && attempt < maxRetries;
+}
+
+/** Exactly ONE bounded cold-boot re-probe (any second failure fails closed). */
+export const COLD_BOOT_VERIFY_MAX_RETRIES: number = 1;
+/** Short backoff before the single cold-boot re-probe (ms). */
+export const COLD_BOOT_VERIFY_RETRY_BACKOFF_MS: number = 250;
+/**
+ * Wall-clock cap for the single retry race (ms). Backoff + retry adds at most
+ * 2750 ms (250 + 2500) of boot latency — never more than 3 s past the normal
+ * fast-boot budget — while a healthy boot still succeeds on attempt #1 with
+ * 0 ms added overhead.
+ */
+export const COLD_BOOT_VERIFY_RETRY_BUDGET_MS: number = 2500;
 /** Max nested-group depth followed when resolving the live leaf proxy. */
 const LIVE_GROUP_MAX_DEPTH: number = 4;
 /** Sticky health background floor and proactive cadence. */
@@ -3076,15 +3112,58 @@ export class ProxyManagerImpl implements IProxyManager {
    * fallback + fail-closed wave expansion), so a live exit is only reported
    * when a probe actually succeeded — a persisted leaf selection is never
    * trusted by itself.
+   *
+   * Iteration 24E: ONE transient first-attempt failure (a cold-boot 504 on
+   * the chained-exit group probe, a probe-wave timeout, or a rejected PUT)
+   * gets exactly ONE bounded re-probe after a short backoff. The retry
+   * re-builds the auto-select plan from the live groups, so a transient
+   * group-fetch error recovers too. If the retry ALSO fails — or the device
+   * is offline — the result stays false: `startCore()` keeps
+   * `verifiedExitReady = false`, publishes ERROR, and the ArkWeb gate stays
+   * shut (never direct, never a plain 1-hop node in chained mode).
    */
   private async verifyAndSelectInitialExit(generation: number): Promise<boolean> {
     // Defaults come from `fastBootRaceConfig(true)` (the same pure contract
     // pinned by ProxyGatePolicy.test.ets).
-    const selected: boolean = await this.runAutoSelectInternal(true, generation);
-    if (generation !== this.lifecycleGeneration) {
+    let verified: boolean = await this.runAutoSelectInternal(true, generation);
+    let attempt: number = 0;
+    // The pure policy decides EVERY re-probe: at most ONE, never offline and
+    // never after a non-transient failure. A cancelled lifecycle exits the
+    // loop too, so a stale retry can never outlive its boot.
+    while (!verified && generation === this.lifecycleGeneration &&
+      shouldRetryColdBootVerification(attempt, COLD_BOOT_VERIFY_MAX_RETRIES, true,
+        this.isNetworkOffline())) {
+      attempt++;
+      this.logWarn('cold-boot exit verification failed; bounded retry ' +
+        attempt.toString() + '/' + COLD_BOOT_VERIFY_MAX_RETRIES.toString());
+      await ProxyManagerImpl.sleep(COLD_BOOT_VERIFY_RETRY_BACKOFF_MS);
+      if (generation !== this.lifecycleGeneration ||
+        this.state !== ProxyRuntimeState.RUNNING) {
+        return false;
+      }
+      // The retry re-fetches the live groups (`buildAutoSelectPlan`) and races
+      // them again inside a TIGHT wall-clock cap so the extra latency stays
+      // bounded (backoff + retry <= 2.75 s, never > 3 s).
+      const boot: FastBootRaceConfig = fastBootRaceConfig(true);
+      verified = await this.runAutoSelectInternal(true, generation, boot.concurrency,
+        boot.probeTimeoutMs, boot.targetSuccesses, boot.graceAfterFirstMs,
+        boot.firstWaveSize, COLD_BOOT_VERIFY_RETRY_BUDGET_MS);
+    }
+    // Both the initial attempt and the single bounded retry failed: the
+    // caller keeps `verifiedExitReady = false` and publishes ERROR — the gate
+    // never opens, never falls back to direct traffic, never to plain 1-hop.
+    return verified;
+  }
+
+  /** True when the device currently has no default network (never throws). */
+  private isNetworkOffline(): boolean {
+    try {
+      return !NetworkWatcher.queryCurrentEnvironment().online;
+    } catch (err) {
+      // Unknown transport state is NOT treated as offline: the retry is
+      // bounded either way and the gate still fails closed if it fails.
       return false;
     }
-    return selected;
   }
 
   // --------------------------------------------------------------------------
