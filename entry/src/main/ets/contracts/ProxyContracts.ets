@@ -117,6 +117,14 @@ export interface SubscriptionRecord {
   nodeCount: number;
   updateIntervalHours: number;
   active: boolean;
+  /**
+   * Chained-mode pool membership. `false` keeps this subscription out of the
+   * merged chained transit pool; omitted (legacy persisted registries) means
+   * ENABLED, so existing installs keep their full airport pool after upgrade.
+   * Standard mode ignores this flag and always uses the single active
+   * subscription selected by `activeSubscriptionId`.
+   */
+  enabled?: boolean;
 }
 
 /**
@@ -279,6 +287,12 @@ export interface IProxyManager {
   runAutoSelect(): Promise<boolean>;
   pingNode(name: string): Promise<number>;
   setMode(mode: ProxyMode): Promise<void>;
+  /**
+   * Persist one subscription's membership in the CHAINED pool and re-resolve
+   * the live node list. Optional so lightweight facade mocks stay source
+   * compatible; ProxyManagerImpl always implements it.
+   */
+  setSubscriptionEnabled?(id: string, enabled: boolean): Promise<void>;
   /** Register a snapshot listener; returns an unsubscribe function. */
   subscribe(listener: (snap: ProxySnapshot) => void): () => void;
 }

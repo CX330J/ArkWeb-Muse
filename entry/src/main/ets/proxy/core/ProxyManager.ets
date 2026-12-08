@@ -556,6 +556,36 @@ export function resolveEffectiveProxyMode(snapshotMode: ProxyMode, chainEnabled:
 }
 
 /**
+ * Fail-closed error when CHAINED mode has no enabled subscription at all.
+ * Exported so the UI/tests share the exact user-facing Chinese wording.
+ */
+export const CHAINED_NO_ENABLED_SUBSCRIPTIONS_ERROR: string =
+  '请至少启用 1 个订阅作为链式前置机场';
+
+/** Empty string when at least one subscription is enabled, else the error. */
+export function chainedPoolStartError(enabledSubscriptionCount: number): string {
+  return enabledSubscriptionCount > 0 ? '' : CHAINED_NO_ENABLED_SUBSCRIPTIONS_ERROR;
+}
+
+/**
+ * Which subscription view a given runtime state renders.
+ *
+ * STANDARD always shows ONLY the single active subscription. CHAINED always
+ * shows the enabled-only merged pool. While idle (DIRECT, proxy off) the
+ * saved chain configuration decides, so the node list matches the mode the
+ * next 开启代理 will boot.
+ */
+export function resolvePoolViewMode(mode: ProxyMode, chainConfigured: boolean): ProxyMode {
+  if (mode === ProxyMode.STANDARD) {
+    return ProxyMode.STANDARD;
+  }
+  if (mode === ProxyMode.CHAINED) {
+    return ProxyMode.CHAINED;
+  }
+  return chainConfigured ? ProxyMode.CHAINED : ProxyMode.STANDARD;
+}
+
+/**
  * Automation must never start plain 1-hop nodes while the Webshare chain is
  * enabled: an ENABLE_STANDARD verdict is upgraded to ENABLE_CHAINED.
  */
@@ -1007,7 +1037,18 @@ export class ProxyManagerImpl implements IProxyManager {
     this.publish(ProxyRuntimeState.STARTING);
     const generation: number = this.lifecycleGeneration;
     try {
-      await this.settings.loadAll();
+      const snap: ProxySettingsSnapshot = await this.settings.loadAll();
+      // FAIL CLOSED before any kernel work: a chained boot with ZERO enabled
+      // subscriptions has no valid transit pool at all, so refuse it outright
+      // with the exact user-facing Chinese error (never fall back to direct).
+      const effectiveMode: ProxyMode = resolveEffectiveProxyMode(snap.mode,
+        snap.chainAdvanced.enabled, true, this.mode);
+      if (effectiveMode === ProxyMode.CHAINED && this.subs !== null) {
+        await this.subs.init();
+        if (chainedPoolStartError(this.subs.getEnabledSubscriptionIds().length).length > 0) {
+          return this.failBool(CHAINED_NO_ENABLED_SUBSCRIPTIONS_ERROR);
+        }
+      }
       await this.settings.saveEnabled(true);
       // Manual action on this network: protect it from automation.
       if (isManual) {
@@ -1586,6 +1627,12 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.settings !== null) {
       await this.settings.saveMode(mode);
     }
+    // Prime the enabled-only chained pool before any restart / UI read, so
+    // the first getLoadedNodes() after switching to CHAINED is already
+    // filtered (never the all-provider pool).
+    if (mode === ProxyMode.CHAINED && this.subs !== null) {
+      await this.subs.getEnabledPooledData();
+    }
     // Manual mode switch on this network: protect from automation.
     if (isManual) {
       this.recordManualOverride();
@@ -1605,6 +1652,72 @@ export class ProxyManagerImpl implements IProxyManager {
       this.liveChainMembers = [];
     }
     return true;
+  }
+
+  /**
+   * Enable/disable one subscription's membership in the CHAINED pool.
+   *
+   * Persists the flag, re-resolves the enabled-only pool immediately, and —
+   * when a chained kernel is live — restarts it so the updated airport set is
+   * actually applied. Zero enabled subscriptions FAIL CLOSED with a clear
+   * Chinese error instead of silently falling back to a disabled provider or
+   * a direct connection.
+   *
+   * STANDARD mode ignores this flag entirely (it renders only the single
+   * active subscription), so a toggle there only persists + republishes.
+   */
+  async setSubscriptionEnabled(id: string, enabled: boolean): Promise<void> {
+    const subs: Subscriptions | null = this.subs;
+    if (subs === null) {
+      this.logWarn('setSubscriptionEnabled ignored: proxy runtime not wired');
+      return;
+    }
+    const updated: boolean = await subs.setSubscriptionEnabled(id, enabled);
+    if (!updated) {
+      this.logWarn('setSubscriptionEnabled ignored: subscription not found');
+      return;
+    }
+    // Re-resolve the chained pool from local caches (no network here).
+    await subs.getEnabledPooledData();
+    if (this.poolViewMode() !== ProxyMode.CHAINED) {
+      // Standard mode: the visible list is the active subscription only, so a
+      // chained-pool flag change must not alter it. Still republish so
+      // listeners observe the persisted record change.
+      this.publish(this.state);
+      return;
+    }
+    const emptyError: string = chainedPoolStartError(subs.getEnabledSubscriptionIds().length);
+    if (emptyError.length > 0) {
+      // FAIL CLOSED: never keep routing through providers the user disabled.
+      this.lastError = emptyError;
+      this.snapshot.lastError = emptyError;
+      if (this.state === ProxyRuntimeState.RUNNING && !this.busy && !this.autoSelecting) {
+        // startCore() rebuilds the pool and refuses to boot chained with zero
+        // enabled providers; restartIfRunning() stops the old kernel first, so
+        // no connection can keep escaping through the now-disabled airports.
+        await this.restartIfRunning();
+        return;
+      }
+      if (this.state === ProxyRuntimeState.RUNNING) {
+        this.logWarn('chained pool disabled entirely while busy; live kernel reload deferred');
+      }
+      this.publish(this.state);
+      return;
+    }
+    // The pool is valid again: drop the fail-closed no-enabled error so it
+    // never lingers in the UI after the user re-enables an airport.
+    if (this.lastError === CHAINED_NO_ENABLED_SUBSCRIPTIONS_ERROR) {
+      this.lastError = '';
+      this.snapshot.lastError = '';
+    }
+    if (this.state === ProxyRuntimeState.RUNNING) {
+      // The live config embeds the chain pool: restart only when the enabled
+      // node set actually changed (notifyPoolChanged has a signature guard).
+      await this.notifyPoolChanged();
+    } else {
+      // Idle: publish the re-resolved pool so the UI drops/keeps rows now.
+      this.publish(this.state);
+    }
   }
 
   subscribe(listener: (snap: ProxySnapshot) => void): () => void {
@@ -1639,6 +1752,13 @@ export class ProxyManagerImpl implements IProxyManager {
     // schedule immediately so 自动优选巡检 never shows stale defaults.
     this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec,
       snap.autoSwitchEnabled);
+    // Idle chained boot: prime the enabled-only pool BEFORE the first UI
+    // paint, so getLoadedNodes() already shows exactly the airports the next
+    // 开启代理 will use. A running kernel built this cache in startCore().
+    if (snap.chainAdvanced.enabled && this.subs !== null &&
+      this.state !== ProxyRuntimeState.RUNNING) {
+      await this.subs.getEnabledPooledData();
+    }
     return snap.automation;
   }
 
@@ -1776,18 +1896,41 @@ export class ProxyManagerImpl implements IProxyManager {
     }
   }
 
+  /**
+   * MODE-AWARE subscription view (the exact node list the UI and ChainBuilder
+   * consume):
+   *   - STANDARD (or idle without a chain): ONLY the active subscription;
+   *   - CHAINED (or idle with a chain configured): ONLY enabled subscriptions.
+   * A disabled provider or a non-active standard provider must never leak
+   * into the visible list.
+   */
   getLoadedNodes(): Array<ProxyNode> {
-    if (this.subs !== null) {
-      return this.subs.getLoadedNodes();
+    const subs: Subscriptions | null = this.subs;
+    if (subs === null) {
+      return [];
     }
-    return [];
+    if (this.poolViewMode() === ProxyMode.CHAINED) {
+      return subs.getEnabledLoadedNodes();
+    }
+    return subs.getActiveLoadedNodes();
   }
 
   getLoadedGroups(): Array<ProxyGroup> {
-    if (this.subs !== null) {
-      return this.subs.getLoadedGroups();
+    const subs: Subscriptions | null = this.subs;
+    if (subs === null) {
+      return [];
     }
-    return [];
+    if (this.poolViewMode() === ProxyMode.CHAINED) {
+      return subs.getEnabledLoadedGroups();
+    }
+    return subs.getActiveLoadedGroups();
+  }
+
+  /** Current pool view, resolving idle DIRECT from the saved chain config. */
+  private poolViewMode(): ProxyMode {
+    const chainConfigured: boolean = this.settings !== null
+      ? this.settings.getCached().chainAdvanced.enabled : false;
+    return resolvePoolViewMode(this.mode, chainConfigured);
   }
 
   /**
@@ -1926,14 +2069,27 @@ export class ProxyManagerImpl implements IProxyManager {
       await settings.saveMode(ProxyMode.CHAINED);
     }
     // Local-only read (never network here; explicit refresh paths own that).
-    // Multi-subscription redundant pool: ALL saved providers are merged, so
-    // 3-4 airports + a personal VPS all enter the config and the chain pool.
-    let data: ParsedSubscriptionData | null = await subs.getPooledData();
-    if (data === null || data.proxies.length === 0) {
+    // MODE-AWARE POOL:
+    //  - CHAINED merges ONLY enabled subscriptions (enabled !== false);
+    //  - STANDARD boots ONLY the single active subscription, so switching it
+    //    can never silently drag another provider's nodes into the config.
+    let data: ParsedSubscriptionData | null = null;
+    if (this.mode === ProxyMode.CHAINED) {
+      data = await subs.getEnabledPooledData();
+      const emptyError: string = chainedPoolStartError(subs.getEnabledSubscriptionIds().length);
+      if (emptyError.length > 0) {
+        // FAIL CLOSED with the exact user-facing Chinese error: never boot a
+        // chained kernel with zero enabled airports.
+        return fail(emptyError);
+      }
+      if (data === null || data.proxies.length === 0) {
+        return fail('链式前置机场暂无可用的本地节点，请先刷新订阅');
+      }
+    } else {
       data = await subs.getActiveData();
-    }
-    if (data === null || data.proxies.length === 0) {
-      return fail('no local nodes; refresh a subscription first');
+      if (data === null || data.proxies.length === 0) {
+        return fail('no local nodes; refresh a subscription first');
+      }
     }
     // Phase 1D chain injection (optional): resolve transit/landing YAML.
     let chain: ChainConfigInjection | null = null;
