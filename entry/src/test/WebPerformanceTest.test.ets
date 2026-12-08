@@ -30,6 +30,8 @@ import {
   BF_CACHE_MAX_SIZE,
   BF_CACHE_MAX_TTL_SEC,
   BfCacheSettings,
+  FB_CONTENT_CDN_ORIGIN,
+  FB_STATIC_CDN_ORIGIN,
   MUSE_PREWARM_TARGETS,
   NOTIFY_BRIDGE_METHOD_LIST,
   PERF_UNAVAILABLE_MS,
@@ -56,6 +58,13 @@ import {
   shouldPublishProgress
 } from '../main/ets/web/WebLifecycle';
 import { MuseNotifyBridge } from '../main/ets/web/MuseWebHost';
+import {
+  ICON_BOOST_JS,
+  ICON_BOOST_WINDOW_FLAG,
+  ICON_RETRY_DATASET_KEY,
+  ICON_RETRY_SCAN_DELAY_MS,
+  buildDefaultEnhancementScripts
+} from '../main/ets/web/WebEnhancementScripts';
 
 export default function webPerformanceTest() {
   describe('webPerformance', () => {
@@ -422,6 +431,71 @@ export default function webPerformanceTest() {
         expect(prewarmMuseOrigins(1000 + PREWARM_DEBOUNCE_MS - 1)).assertFalse();
         expect(prewarmMuseOrigins(1000 + PREWARM_DEBOUNCE_MS)).assertTrue();
         resetPrewarmDebounce();
+      });
+    });
+
+    // ---------- Icon preconnect + broken-icon single retry (Iteration 12C) ----------
+
+    describe('iconBoostScript', () => {
+      it('preconnectsBothMetaCdnOrigins', 0, () => {
+        expect(ICON_BOOST_JS.includes(FB_STATIC_CDN_ORIGIN)).assertTrue();
+        expect(ICON_BOOST_JS.includes(FB_CONTENT_CDN_ORIGIN)).assertTrue();
+        expect(ICON_BOOST_JS.includes('rel="preconnect"')).assertTrue();
+        expect(ICON_BOOST_JS.includes('crossOrigin="anonymous"')).assertTrue();
+        // Existing page-level preconnect hints are detected, never duplicated.
+        expect(ICON_BOOST_JS.includes('querySelectorAll')).assertTrue();
+        expect(ICON_BOOST_JS.includes('appendChild')).assertTrue();
+      });
+
+      it('retriesBrokenImagesExactlyOnce', 0, () => {
+        // An icon that lost the race with proxy startup is complete with a
+        // zero natural width — exactly the broken-image signature.
+        expect(ICON_BOOST_JS.includes('naturalWidth!==0')).assertTrue();
+        expect(ICON_BOOST_JS.includes('img.dataset.' + ICON_RETRY_DATASET_KEY)).assertTrue();
+        // The one retry clears and re-sets src (cache-safe reload).
+        expect(ICON_BOOST_JS.includes('img.src="";img.src=absolute;')).assertTrue();
+        // Late failures (sub-views mounted after load) are caught too.
+        expect(ICON_BOOST_JS.includes('addEventListener("error",onResourceError,true)')).assertTrue();
+      });
+
+      it('scanRunsAfterLoadPlusFixedDelay', 0, () => {
+        expect(ICON_BOOST_JS.includes('addEventListener("load",afterLoad,{once:true})')).assertTrue();
+        expect(ICON_BOOST_JS.includes(',' + ICON_RETRY_SCAN_DELAY_MS.toString() + ');')).assertTrue();
+        expect(ICON_RETRY_SCAN_DELAY_MS).assertEqual(1500);
+      });
+
+      it('hintsAsyncDecodingWithoutLayoutMutation', 0, () => {
+        expect(ICON_BOOST_JS.includes('img.decoding="async"')).assertTrue();
+        expect(ICON_BOOST_JS.includes('getBoundingClientRect')).assertTrue();
+        // Passive only: no style/layout writes, no synthetic clicks/requests.
+        expect(ICON_BOOST_JS.includes('.style')).assertFalse();
+        expect(ICON_BOOST_JS.includes('.click(')).assertFalse();
+        expect(ICON_BOOST_JS.includes('fetch(')).assertFalse();
+        expect(ICON_BOOST_JS.includes('XMLHttpRequest')).assertFalse();
+      });
+
+      it('isIdempotentAndMuseOriginScoped', 0, () => {
+        expect(ICON_BOOST_JS.includes('window.' + ICON_BOOST_WINDOW_FLAG)).assertTrue();
+        // IIFE hostname guard: fp_selftest.html / third-party SSO never match.
+        expect(ICON_BOOST_JS.includes('(^|\\.)muse\\.ai$')).assertTrue();
+        expect(ICON_BOOST_WINDOW_FLAG).assertEqual('__museIconBoost');
+        expect(ICON_RETRY_DATASET_KEY).assertEqual('__museRetried');
+      });
+
+      it('isRegisteredWithMuseOnlyScriptRules', 0, () => {
+        const scripts: Array<ScriptItem> = buildDefaultEnhancementScripts();
+        let iconScriptFound: boolean = false;
+        for (let i = 0; i < scripts.length; i++) {
+          // NEVER inject any enhancement script on '*' again.
+          expect(scripts[i].scriptRules.indexOf('*')).assertEqual(-1);
+          if (scripts[i].script === ICON_BOOST_JS) {
+            iconScriptFound = true;
+            expect(scripts[i].scriptRules.length).assertEqual(2);
+            expect(scripts[i].scriptRules[0]).assertEqual('https://muse.ai');
+            expect(scripts[i].scriptRules[1]).assertEqual('https://*.muse.ai');
+          }
+        }
+        expect(iconScriptFound).assertTrue();
       });
     });
 

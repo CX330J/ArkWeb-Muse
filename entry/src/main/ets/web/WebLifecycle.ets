@@ -418,19 +418,30 @@ export const MUSE_PREWARM_TARGETS: Array<PrewarmTarget> = [
   { url: 'https://auth.muse.ai', sockets: 2 }
 ];
 
+/** Meta static CDN serving muse.ai's JS/CSS/icon/font bundles. */
+export const FB_STATIC_CDN_ORIGIN: string = 'https://static.xx.fbcdn.net';
+/** Meta content CDN serving muse.ai's icon/image/avatar payloads. */
+export const FB_CONTENT_CDN_ORIGIN: string = 'https://scontent.xx.fbcdn.net';
+
 /**
- * Post-gate warm-up set (Iteration 8B). Once the proxy exit is VERIFIED,
- * every Muse origin the first paint touches is preconnected: the marketing
- * site, the app shell and the SSO origin. Two sockets per origin is enough
- * (HTTP/2 multiplexes the rest) and removes one DNS + TCP + TLS round trip
+ * Post-gate warm-up set (Iteration 12C, expanded from 8B). Once the proxy
+ * exit is VERIFIED, every origin the first paint touches is preconnected:
+ * the app shell, the marketing site, the SSO origin and the two Meta CDNs
+ * that serve muse.ai's fixed UI assets (static JS/CSS/icon/font bundles and
+ * the icon/image/avatar payloads behind the bottom tab bar, sidebar menu and
+ * reward button). Socket counts are sized per origin's request concurrency —
+ * HTTP/2 multiplexes the rest — and remove one DNS + TCP + TLS round trip
  * per origin from the cold-FCP critical path.
  *
  * These targets are ONLY warmed through `prewarmPostGateOrigins()`, i.e.
- * never before the fail-closed proxy gate opens.
+ * never before the fail-closed proxy gate opens, so every socket travels
+ * through the verified proxy exit (ZERO direct leak).
  */
 export const POST_GATE_PREWARM_TARGETS: Array<PrewarmTarget> = [
-  { url: 'https://muse.ai', sockets: 2 },
-  { url: 'https://www.muse.ai', sockets: 2 },
+  { url: 'https://muse.ai', sockets: 6 },
+  { url: 'https://www.muse.ai', sockets: 4 },
+  { url: FB_STATIC_CDN_ORIGIN, sockets: 6 },
+  { url: FB_CONTENT_CDN_ORIGIN, sockets: 4 },
   { url: 'https://auth.muse.ai', sockets: 2 }
 ];
 

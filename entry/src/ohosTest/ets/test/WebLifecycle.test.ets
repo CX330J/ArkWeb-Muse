@@ -15,7 +15,14 @@ import {
   shouldBlockUrlForProxyGate,
   shouldPrewarm,
   resetPrewarmDebounce,
-  prewarmMuseOrigins
+  prewarmMuseOrigins,
+  POST_GATE_PREWARM_TARGETS,
+  PrewarmTarget,
+  FB_CONTENT_CDN_ORIGIN,
+  FB_STATIC_CDN_ORIGIN,
+  beginPostGatePrewarmEpoch,
+  prewarmPostGateOrigins,
+  resetPostGatePrewarmEpoch
 } from '../../../main/ets/web/WebLifecycle';
 
 export default function webLifecycleTest() {
@@ -93,6 +100,50 @@ export default function webLifecycleTest() {
         expect(prewarmMuseOrigins(5000)).assertTrue();
         expect(prewarmMuseOrigins(5001)).assertFalse();
         resetPrewarmDebounce();
+      });
+    });
+
+    // Iteration 12C: post-gate CDN preconnect set + epoch dedupe. Every
+    // target here is warmed ONLY after the verified proxy exit is up, so
+    // the icon CDNs never see a direct socket.
+    describe('postGatePrewarm', () => {
+      it('warmsAppShellSsoAndBothMetaIconCdns', 0, () => {
+        expect(POST_GATE_PREWARM_TARGETS.length).assertEqual(5);
+        expect(POST_GATE_PREWARM_TARGETS[0].url).assertEqual('https://muse.ai');
+        expect(POST_GATE_PREWARM_TARGETS[0].sockets).assertEqual(6);
+        expect(POST_GATE_PREWARM_TARGETS[1].url).assertEqual('https://www.muse.ai');
+        expect(POST_GATE_PREWARM_TARGETS[1].sockets).assertEqual(4);
+        expect(POST_GATE_PREWARM_TARGETS[2].url).assertEqual(FB_STATIC_CDN_ORIGIN);
+        expect(POST_GATE_PREWARM_TARGETS[2].sockets).assertEqual(6);
+        expect(POST_GATE_PREWARM_TARGETS[3].url).assertEqual(FB_CONTENT_CDN_ORIGIN);
+        expect(POST_GATE_PREWARM_TARGETS[3].sockets).assertEqual(4);
+        expect(POST_GATE_PREWARM_TARGETS[4].url).assertEqual('https://auth.muse.ai');
+        expect(POST_GATE_PREWARM_TARGETS[4].sockets).assertEqual(2);
+      });
+
+      it('usesHttpsOnlyAndEngineSafeSocketCounts', 0, () => {
+        for (let i = 0; i < POST_GATE_PREWARM_TARGETS.length; i++) {
+          const target: PrewarmTarget = POST_GATE_PREWARM_TARGETS[i];
+          // A plain-HTTP preconnect would be a downgrade; the gate policy
+          // and the engine only ever accept HTTPS origins here.
+          expect(target.url.startsWith('https://')).assertTrue();
+          // prepareForPageLoad rejects out-of-range socket counts (17100013).
+          expect(target.sockets >= 1).assertTrue();
+          expect(target.sockets <= 6).assertTrue();
+        }
+      });
+
+      it('warmsOncePerGateOpenEpoch', 0, () => {
+        resetPostGatePrewarmEpoch();
+        const epoch: number = beginPostGatePrewarmEpoch();
+        expect(prewarmPostGateOrigins(epoch, 1000)).assertTrue();
+        // Repeated state publishes while the gate stays open never re-warm.
+        expect(prewarmPostGateOrigins(epoch, 1001)).assertFalse();
+        // A new gate-open transition (or a fresh host mount) warms again.
+        const nextEpoch: number = beginPostGatePrewarmEpoch();
+        expect(nextEpoch > epoch).assertTrue();
+        expect(prewarmPostGateOrigins(nextEpoch, 2000)).assertTrue();
+        resetPostGatePrewarmEpoch();
       });
     });
   });
