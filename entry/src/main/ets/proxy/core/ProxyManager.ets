@@ -695,6 +695,19 @@ export function mirrorDelaysToNodeNames(delays: Map<string, number>,
   return merged;
 }
 
+/**
+ * Counters to publish after one `/connections` probe.
+ *
+ * A transient probe failure (`sample === null`) must NOT reset the visible
+ * upload/download/connection figures to zero: the 5 s poll would otherwise
+ * flash `0 B` while the tunnel is still up. The previous sample is kept; a
+ * successful probe (including a genuine zeroed counter) always wins.
+ */
+export function trafficAfterProbe(previous: ProxyTraffic,
+  sample: ProxyTraffic | null): ProxyTraffic {
+  return sample === null ? previous : sample;
+}
+
 export class ProxyManagerImpl implements IProxyManager {
   // ---- injected dependencies ----
   private logger: ILogger | null = null;
@@ -1455,9 +1468,11 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.state !== ProxyRuntimeState.RUNNING) {
       return empty;
     }
+    // A transient controller hiccup must not blank the hero-card counters.
+    const previous: ProxyTraffic = this.snapshot.traffic;
     const result: ControlResult = await this.control('/connections', http.RequestMethod.GET);
     if (!result.ok || result.body.length === 0) {
-      return empty;
+      return trafficAfterProbe(previous, null);
     }
     try {
       const body: ConnectionsBody = JSON.parse(result.body) as ConnectionsBody;
@@ -1469,10 +1484,10 @@ export class ProxyManagerImpl implements IProxyManager {
         downloadBytes: typeof body.downloadTotal === 'number' ? body.downloadTotal : 0,
         activeConnections: conns.length
       };
-      this.snapshot.traffic = traffic;
-      return traffic;
+      this.snapshot.traffic = trafficAfterProbe(previous, traffic);
+      return this.snapshot.traffic;
     } catch (err) {
-      return empty;
+      return trafficAfterProbe(previous, null);
     }
   }
 

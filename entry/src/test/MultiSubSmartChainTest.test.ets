@@ -39,6 +39,7 @@ import {
   ProxyGroup,
   ProxyMode,
   ProxyNode,
+  ProxyTraffic,
   RegionTier,
   TransitSelectionMode
 } from '../main/ets/contracts/ProxyContracts';
@@ -80,7 +81,8 @@ import {
   NodeProbeOutcome,
   pickFastestProbe,
   prioritizeAutoSelectNodes,
-  probeConcurrently
+  probeConcurrently,
+  trafficAfterProbe
 } from '../main/ets/proxy/core/ProxyManager';
 
 // ---------------------------------------------------------------- fixtures
@@ -1002,6 +1004,50 @@ export default function multiSubSmartChainTest() {
       expect(autoSelectRegionRank('🇹🇼 TW 01')).assertEqual(3);
       expect(autoSelectRegionRank('🇭🇰 HK 01')).assertEqual(4);
       expect(autoSelectRegionRank('Germany 01')).assertEqual(5);
+    });
+  });
+
+  /**
+   * P4 follow-up: the 5 s live-traffic poll must not blank the hero card when
+   * a single `/connections` probe fails transiently.
+   */
+  describe('trafficProbeReconciliation', () => {
+    it('preservesCountersOnTransientProbeFailure', 0, () => {
+      const previous: ProxyTraffic = {
+        uploadBytes: 1024,
+        downloadBytes: 4096,
+        activeConnections: 3
+      };
+      const kept: ProxyTraffic = trafficAfterProbe(previous, null);
+      expect(kept.uploadBytes).assertEqual(1024);
+      expect(kept.downloadBytes).assertEqual(4096);
+      expect(kept.activeConnections).assertEqual(3);
+    });
+
+    it('adoptsSuccessfulSampleIncludingGenuineZeros', 0, () => {
+      const previous: ProxyTraffic = {
+        uploadBytes: 1024,
+        downloadBytes: 4096,
+        activeConnections: 3
+      };
+      const sample: ProxyTraffic = {
+        uploadBytes: 2048,
+        downloadBytes: 8192,
+        activeConnections: 5
+      };
+      const next: ProxyTraffic = trafficAfterProbe(previous, sample);
+      expect(next.uploadBytes).assertEqual(2048);
+      expect(next.downloadBytes).assertEqual(8192);
+      expect(next.activeConnections).assertEqual(5);
+      const resetSample: ProxyTraffic = {
+        uploadBytes: 0,
+        downloadBytes: 0,
+        activeConnections: 0
+      };
+      const reset: ProxyTraffic = trafficAfterProbe(previous, resetSample);
+      expect(reset.uploadBytes).assertEqual(0);
+      expect(reset.downloadBytes).assertEqual(0);
+      expect(reset.activeConnections).assertEqual(0);
     });
   });
 }
