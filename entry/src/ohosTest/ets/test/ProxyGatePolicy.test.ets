@@ -64,6 +64,8 @@ import {
   upgradeAutomationActionForChain
 } from '../../../main/ets/proxy/core/ProxyManager';
 import { NetworkAutoAction } from '../../../main/ets/contracts/NetworkAutomationContracts';
+import { BuildConfigInput, ConfigBuilder } from '../../../main/ets/proxy/config/ConfigBuilder';
+import { ParsedSubscriptionData } from '../../../main/ets/proxy/subscription/SubscriptionLoader';
 
 function emptyTraffic(): ProxyTraffic {
   const traffic: ProxyTraffic = { uploadBytes: 0, downloadBytes: 0, activeConnections: 0 };
@@ -129,6 +131,27 @@ interface TestConnectionRow {
 
 function connectionsBody(rows: Array<TestConnectionRow>): string {
   return JSON.stringify({ downloadTotal: 0, uploadTotal: 0, connections: rows });
+}
+
+/** Minimal parsed subscription: enough to assert the generated YAML header. */
+function buildHeaderOnlyMihomoYaml(): string {
+  const parsed: ParsedSubscriptionData = {
+    proxies: [],
+    groups: [],
+    ruleProviders: [],
+    rules: []
+  };
+  const selections: Map<string, string> = new Map<string, string>();
+  const input: BuildConfigInput = {
+    mixedPort: 17890,
+    controllerPort: 19090,
+    controllerSecret: 'test-secret',
+    filesDir: '/data/storage/el2/base/files',
+    parsed: parsed,
+    groupSelections: selections,
+    mode: ProxyMode.STANDARD
+  };
+  return ConfigBuilder.buildMihomoConfig(input);
 }
 
 export default function proxyGatePolicyTest() {
@@ -632,6 +655,32 @@ export default function proxyGatePolicyTest() {
         // No plain 1-hop node can ever enter a chained auto-select plan.
         expect(chains.indexOf('🇺🇸美国Trojan1')).assertEqual(-1);
         expect(chains.indexOf('前置 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended')).assertEqual(-1);
+      });
+    });
+
+    // ------------------------------------------- mihomo transport tuning (Iteration 12C)
+
+    describe('mihomoTransportTuning', () => {
+      it('enablesConcurrentTcpAndKeepAliveInHeader', 0, () => {
+        const yaml: string = buildHeaderOnlyMihomoYaml();
+        expect(yaml.indexOf('tcp-concurrent: true')).assertLarger(0);
+        expect(yaml.indexOf('keep-alive-idle: 60')).assertLarger(0);
+        expect(yaml.indexOf('keep-alive-interval: 15')).assertLarger(0);
+        // Both keep-alive keys must stay top-level general keys: emitted
+        // after tcp-concurrent and before the controller block.
+        const concurrentIdx: number = yaml.indexOf('tcp-concurrent: true');
+        const idleIdx: number = yaml.indexOf('keep-alive-idle: 60');
+        const controllerIdx: number = yaml.indexOf('external-controller:');
+        expect(idleIdx > concurrentIdx).assertTrue();
+        expect(idleIdx < controllerIdx).assertTrue();
+      });
+
+      it('quicRejectUsesInstantRejectNeverDrop', 0, () => {
+        const yaml: string = buildHeaderOnlyMihomoYaml();
+        // UDP/443 is killed with the instant REJECT action; REJECT-DROP
+        // would black-hole the packet and stall the TCP fallback.
+        expect(yaml.indexOf('DST-PORT,443)),REJECT"')).assertLarger(0);
+        expect(yaml.indexOf('REJECT-DROP')).assertEqual(-1);
       });
     });
   });

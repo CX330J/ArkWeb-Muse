@@ -104,6 +104,12 @@ export const CHAINED_EXIT_GROUP: string = 'Muse · 链式出口';
 /** Auto-select group name emitted before region groups. */
 const AUTO_GROUP: string = 'Muse · 自动选择';
 
+/**
+ * QUIC/UDP-443 kill rule using the INSTANT `REJECT` action (never
+ * `REJECT-DROP`): an immediate TCP RST makes Chromium fall back to
+ * HTTPS-over-TCP at once, while `REJECT-DROP` would silently black-hole the
+ * packet and stall the first request for seconds.
+ */
 const QUIC_REJECT_RULE: string = 'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT';
 /** WebRTC / STUN / TURN / QUIC-over-UDP kill ports (always rejected). */
 const UDP_KILL_RULES: Array<string> = [
@@ -824,7 +830,15 @@ export class ConfigBuilder {
     L.push('log-level: info');
     L.push('ipv6: false');
     L.push('unified-delay: true');
+    // Iteration 12C transport tuning: concurrent TCP racing plus explicit
+    // keep-alive (seconds) so the many small icon/SVG/JS/font requests
+    // multiplexed over the 2-hop chain reuse warm sockets instead of paying
+    // a fresh handshake per asset. `tcp-concurrent` alone already races
+    // dual-stack connects; the keep-alive pair keeps idle tunnels alive
+    // between page navigations without pinning them for minutes.
     L.push('tcp-concurrent: true');
+    L.push('keep-alive-idle: 60');
+    L.push('keep-alive-interval: 15');
     L.push('external-controller: 127.0.0.1:' + input.controllerPort.toString());
     L.push('secret: ' + q(input.controllerSecret));
     L.push('profile:');

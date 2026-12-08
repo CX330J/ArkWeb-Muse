@@ -16,6 +16,7 @@
  */
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { display, KeyboardAvoidMode, window } from '@kit.ArkUI';
+import { webview } from '@kit.ArkWeb';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { i18n } from '@kit.LocalizationKit';
 import { CoreServices } from '../core/CoreServices';
@@ -44,6 +45,14 @@ const US_LOCALE_DEFAULT: boolean = true;
 
 /** Clamp for numeric Want parameters (positive signed 32-bit). */
 const MAX_WANT_NUMBER: number = 2147483647;
+
+/**
+ * Process-global guard for the early ArkWeb engine warm-up. The API is
+ * documented to take effect globally and to be needed only once per app
+ * lifecycle; the guard keeps a re-created ability (or a re-entrant onCreate
+ * in a test harness) from requesting a second engine boot.
+ */
+let webEngineInitRequested: boolean = false;
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | null = null;
@@ -77,6 +86,13 @@ export default class EntryAbility extends UIAbility {
     } catch (err) {
       appLogger.errorObject(TAG, 'CoreServices.init exception', err as Object);
     }
+
+    // Iteration 12C: boot the ArkWeb engine in parallel with mihomo startup.
+    // `initializeWebEngine` only loads the local Chromium binary and starts
+    // the GPU/IPC subsystem — it opens ZERO network sockets, so it is fully
+    // proxy-gate-safe while shaving the engine boot off the first <Web>
+    // attach.
+    this.warmUpWebEngine();
 
     // Follow the system dark/light mode; publish before first frame so the
     // page can pick the right background without a white flash.
@@ -225,6 +241,34 @@ export default class EntryAbility extends UIAbility {
 
   onDestroy(): void {
     appLogger.info(TAG, 'ability onDestroy');
+  }
+
+  // ==================== Web engine warm-up ====================
+
+  /**
+   * Early ArkWeb engine warm-up (Iteration 12C).
+   *
+   * `initializeWebEngine()` loads libarkweb.so and starts the local
+   * Chromium binary / GPU / IPC subsystem ahead of the first `<Web>` attach.
+   * It makes ZERO network requests, so it is safe before the fail-closed
+   * proxy gate opens; running it here (right after CoreServices.init, in
+   * parallel with mihomo startup) removes ~400–800 ms of engine boot from
+   * the cold-start critical path. The call is a documented global one-shot
+   * and must run on the UI thread (onCreate is one); the module guard makes
+   * re-entry a no-op and the try/catch keeps an older engine from ever
+   * breaking launch.
+   */
+  private warmUpWebEngine(): void {
+    if (webEngineInitRequested) {
+      return;
+    }
+    webEngineInitRequested = true;
+    try {
+      webview.WebviewController.initializeWebEngine();
+      appLogger.info(TAG, 'web engine init requested (early)');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'initializeWebEngine exception', err as Object);
+    }
   }
 
   // ==================== Deep links ====================

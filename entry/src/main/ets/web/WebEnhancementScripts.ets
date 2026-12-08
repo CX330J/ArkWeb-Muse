@@ -20,6 +20,7 @@ import {
   TAG_COOLDOWN_MS,
   TITLE_STARTUP_GRACE_MS
 } from '../core/notifications/NotificationModels';
+import { FB_CONTENT_CDN_ORIGIN, FB_STATIC_CDN_ORIGIN } from './WebLifecycle';
 
 /** Default script rule list — Muse web origins only. */
 export const DEFAULT_SCRIPT_RULES: Array<string> = ['https://muse.ai', 'https://*.muse.ai'];
@@ -316,6 +317,100 @@ const SCROLL_PERF_JS_BODY: string =
   'proto.addEventListener=patched;' +
   'proto.__musePassivePatch=true;}catch(e){}})();';
 
+// ---------------------------------------------------------------------------
+// Icon CDN preconnect + broken-icon single retry (Iteration 12C)
+// ---------------------------------------------------------------------------
+
+/** Idempotency flag guarding the icon-boost script (window property). */
+export const ICON_BOOST_WINDOW_FLAG: string = '__museIconBoost';
+/** `img.dataset` key marking an image that already consumed its one retry. */
+export const ICON_RETRY_DATASET_KEY: string = '__museRetried';
+/** Delay after the `load` event before the broken-image scan runs (ms). */
+export const ICON_RETRY_SCAN_DELAY_MS: number = 1500;
+
+/**
+ * Passive icon warm-up + broken-icon recovery for Muse pages.
+ *
+ * 1. Injects `<link rel="preconnect" crossorigin>` hints for the two Meta
+ *    CDNs behind muse.ai's fixed UI icons/fonts (unless the page already
+ *    declared the same preconnect) so the parser can warm sockets while the
+ *    document is still streaming.
+ * 2. After `load` + ICON_RETRY_SCAN_DELAY_MS, scans `<img>` elements whose
+ *    icon raced the proxy start or hit a transient TLS hiccup
+ *    (`complete && naturalWidth === 0`) and reloads each ONE time; the
+ *    `__museRetried` dataset flag makes the retry non-repeating, and a
+ *    capture-phase `error` listener covers icons mounted later by sub-views
+ *    (settings / tab panes) without polling.
+ * 3. Marks offscreen images `decoding="async"` (only when the page did not
+ *    choose a decoding hint) so decode work never blocks paint.
+ *
+ * No layout is mutated, no click is forged and no request is duplicated
+ * beyond the single retry. The scriptRules list limits injection to the Muse
+ * origins and the IIFE re-checks `location.hostname`, so `fp_selftest.html`
+ * (resource://) and third-party SSO pages never run it.
+ */
+const ICON_BOOST_JS_BODY: string =
+  '(function(){try{' +
+  'if(window.' + ICON_BOOST_WINDOW_FLAG + '){return "present";}' +
+  'window.' + ICON_BOOST_WINDOW_FLAG + '=true;' +
+  'var host=String(location.hostname||"").toLowerCase();' +
+  'if(!/(^|\\.)muse\\.ai$/.test(host)){return "skip";}' +
+  'var head=document.head||document.documentElement;' +
+  'var origins=["' + FB_STATIC_CDN_ORIGIN + '","' + FB_CONTENT_CDN_ORIGIN + '"];' +
+  'var addPreconnect=function(origin){try{' +
+  'if(!head){return;}' +
+  'var links=document.querySelectorAll(\'link[rel="preconnect"]\');' +
+  'for(var i=0;i<links.length;i++){' +
+  'var href=String(links[i].href||"");' +
+  'if(href===origin||href===origin+"/"){return;}' +
+  '}' +
+  'var link=document.createElement("link");' +
+  'link.rel="preconnect";link.href=origin;' +
+  'try{link.crossOrigin="anonymous";}catch(e){}' +
+  'head.appendChild(link);' +
+  '}catch(e){}};' +
+  'for(var i=0;i<origins.length;i++){addPreconnect(origins[i]);}' +
+  'var retryImage=function(img){try{' +
+  'if(!img||!img.dataset||img.dataset.' + ICON_RETRY_DATASET_KEY + '){return;}' +
+  'if(!img.complete||img.naturalWidth!==0){return;}' +
+  'var src=img.getAttribute("src");' +
+  'if(!src){return;}' +
+  'img.dataset.' + ICON_RETRY_DATASET_KEY + '="1";' +
+  'var absolute=img.src;' +
+  'img.src="";img.src=absolute;' +
+  '}catch(e){}};' +
+  'var onResourceError=function(ev){try{' +
+  'var node=ev&&ev.target;' +
+  'if(!node||node.tagName!=="IMG"){return;}' +
+  'retryImage(node);' +
+  '}catch(e){}};' +
+  'try{document.addEventListener("error",onResourceError,true);}catch(e){}' +
+  'var hintDecoding=function(){try{' +
+  'var imgs=document.querySelectorAll("img");' +
+  'var vw=window.innerWidth||0;var vh=window.innerHeight||0;' +
+  'for(var j=0;j<imgs.length;j++){' +
+  'var img=imgs[j];' +
+  'try{' +
+  'if(!img||img.getAttribute("decoding")){continue;}' +
+  'var rect=img.getBoundingClientRect?img.getBoundingClientRect():null;' +
+  'if(!rect){continue;}' +
+  'if(rect.bottom<0||rect.top>vh||rect.right<0||rect.left>vw){img.decoding="async";}' +
+  '}catch(e){}' +
+  '}' +
+  '}catch(e){}};' +
+  'var scanBroken=function(){try{' +
+  'var imgs=document.querySelectorAll("img");' +
+  'for(var k=0;k<imgs.length;k++){retryImage(imgs[k]);}' +
+  '}catch(e){}};' +
+  'var afterLoad=function(){' +
+  'setTimeout(function(){try{hintDecoding();scanBroken();}catch(e){}},' +
+  ICON_RETRY_SCAN_DELAY_MS.toString() + ');' +
+  '};' +
+  'if(document.readyState==="complete"){afterLoad();}' +
+  'else{window.addEventListener("load",afterLoad,{once:true});}' +
+  'return "armed";' +
+  '}catch(e){return "error";}})();';
+
 /**
  * Build the theme report script bound to a specific bridge callback name.
  * The injected JS calls `window[bridgeName]({dark, background})` only when
@@ -347,6 +442,13 @@ export const HOVER_FIX_JS: string = HOVER_FIX_JS_BODY;
 export const SCROLL_PERF_JS: string = SCROLL_PERF_JS_BODY;
 
 /**
+ * Passive icon-CDN preconnect + one-shot broken-icon retry (Muse origins
+ * only; see ICON_BOOST_JS_BODY). Idempotent per document via
+ * `window.__museIconBoost`, so repeated injections are harmless.
+ */
+export const ICON_BOOST_JS: string = ICON_BOOST_JS_BODY;
+
+/**
  * Native notification bridge shim for `window.Notification`.
  *
  * STRICTLY Muse origins only: `https://muse.ai` + `https://*.muse.ai`.
@@ -367,5 +469,6 @@ export function buildDefaultEnhancementScripts(): Array<ScriptItem> {
   scripts.push({ script: HOVER_FIX_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: SCROLL_PERF_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: WEB_NOTIFICATION_BRIDGE_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
+  scripts.push({ script: ICON_BOOST_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   return scripts;
 }
