@@ -19,6 +19,10 @@
  *    `oauth` substring only counts on a Muse host's path.
  *  - planIdlePrefetchRoutes: post-load idle tab prefetch is refused while the
  *    proxy gate is closed, in incognito, on non-Muse pages and after one pass.
+ *  - stringArraysEqual: reference fast path + element-wise content/order
+ *    equality (the single shared list comparator).
+ *  - composeFallbackOrder: airport-bucket alternation over empty / single /
+ *    multiple airport buckets (Iteration 22D).
  *
  * Pure logic only: no Kit API, no device, no network.
  *
@@ -55,9 +59,11 @@ import {
   planChainSecretSave,
   planIdlePrefetchRoutes,
   resolveManualProxyRequirement,
+  stringArraysEqual,
   transitionKeepsProxyRequired
 } from '../main/ets/app/CoordinatorHelpers';
 import { computeProxyGateView, ProxyGateView } from '../main/ets/proxy/core/ProxyRecoveryPolicy';
+import { composeFallbackOrder, FallbackRow } from '../main/ets/proxy/chain/FallbackComposer';
 
 function makeLanding(enabled: boolean, server: string, port: number,
   protocol: LandingProtocol): LandingExitConfig {
@@ -133,6 +139,23 @@ function gateSnapshot(state: ProxyRuntimeState, mode: ProxyMode): ProxySnapshot 
     gateReason: ''
   };
   return snapshot;
+}
+
+/** One healthy, independent NEAR candidate for the composer bucket tests. */
+function composerRow(name: string, airport: string, server: string, port: number,
+  health: number): FallbackRow {
+  const row: FallbackRow = {
+    name: name,
+    server: server,
+    port: port,
+    country: 'HK',
+    isNear: true,
+    isTrojan: false,
+    healthScore: health,
+    degraded: false,
+    airport: airport
+  };
+  return row;
 }
 
 export default function auditWave2WiringTest() {
@@ -451,6 +474,61 @@ export default function auditWave2WiringTest() {
           planIdlePrefetchRoutes('https://muse.ai/feed/?tab=latest#top', true, false, false);
         expect(withQuery.length).assertEqual(3);
         expect(withQuery.indexOf('https://muse.ai/feed')).assertEqual(-1);
+      });
+    });
+
+    // ----------------------------------------------------------------------
+    // Iter 22D: shared string-list equality + airport-bucket alternation.
+    // ----------------------------------------------------------------------
+
+    describe('stringArraysEqual', () => {
+      it('matchesReferenceContentAndOrder', 0, () => {
+        const shared: Array<string> = ['alpha', 'beta'];
+        // Reference fast path, equal contents, and empty/empty.
+        expect(stringArraysEqual(shared, shared)).assertTrue();
+        expect(stringArraysEqual(['alpha', 'beta'], ['alpha', 'beta'])).assertTrue();
+        expect(stringArraysEqual([], [])).assertTrue();
+        // Length, order and element changes are all detectable.
+        expect(stringArraysEqual(['alpha'], ['alpha', 'beta'])).assertFalse();
+        expect(stringArraysEqual(['alpha', 'beta'], ['beta', 'alpha'])).assertFalse();
+        expect(stringArraysEqual(['alpha', 'beta'], ['alpha', 'gamma'])).assertFalse();
+      });
+    });
+
+    describe('fallbackComposerAirportBuckets', () => {
+      it('emptyPoolComposesNothing', 0, () => {
+        expect(composeFallbackOrder([], 20, 4, '').length).assertEqual(0);
+      });
+
+      it('singleAirportBucketIsHealthOrdered', 0, () => {
+        const rows: Array<FallbackRow> = [
+          composerRow('a-high', 'AirportA', 'srv-a2', 443, 40),
+          composerRow('a-low', 'AirportA', 'srv-a1', 443, 10),
+          composerRow('a-mid', 'AirportA', 'srv-a3', 443, 20)
+        ];
+        const picked: Array<FallbackRow> = composeFallbackOrder(rows, 20, 4, '');
+        expect(picked.length).assertEqual(3);
+        expect(picked[0].name).assertEqual('a-low');
+        expect(picked[1].name).assertEqual('a-mid');
+        expect(picked[2].name).assertEqual('a-high');
+      });
+
+      it('multiAirportBucketsAlternateByHealth', 0, () => {
+        // Two airports, each holding two independent hosts: Pass 1 must take
+        // the healthiest node of each bucket in turn, never both from one
+        // airport back-to-back.
+        const rows: Array<FallbackRow> = [
+          composerRow('a-low', 'AirportA', 'srv-a1', 443, 10),
+          composerRow('b-low', 'AirportB', 'srv-b1', 443, 20),
+          composerRow('b-high', 'AirportB', 'srv-b2', 443, 30),
+          composerRow('a-high', 'AirportA', 'srv-a2', 443, 40)
+        ];
+        const picked: Array<FallbackRow> = composeFallbackOrder(rows, 20, 4, '');
+        expect(picked.length).assertEqual(4);
+        expect(picked[0].name).assertEqual('a-low');
+        expect(picked[1].name).assertEqual('b-low');
+        expect(picked[2].name).assertEqual('b-high');
+        expect(picked[3].name).assertEqual('a-high');
       });
     });
   });

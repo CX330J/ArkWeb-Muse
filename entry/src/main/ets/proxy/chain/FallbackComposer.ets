@@ -85,7 +85,7 @@ function tryAdmit(state: ComposerState, row: FallbackRow, maxSlots: number): boo
   if (state.chosenNames.has(row.name)) {
     return false;
   }
-  const slots = state.serverSlots.has(row.server) ? state.serverSlots.get(row.server)! : 0;
+  const slots: number = state.serverSlots.get(row.server) ?? 0;
   if (slots >= maxSlots) {
     return false;
   }
@@ -98,8 +98,8 @@ function tryAdmit(state: ComposerState, row: FallbackRow, maxSlots: number): boo
     return false;
   }
   // At most 3 near + 1 remote per shared host.
-  const nearCount = state.serverNear.has(row.server) ? state.serverNear.get(row.server)! : 0;
-  const remoteCount = state.serverRemote.has(row.server) ? state.serverRemote.get(row.server)! : 0;
+  const nearCount: number = state.serverNear.get(row.server) ?? 0;
+  const remoteCount: number = state.serverRemote.get(row.server) ?? 0;
   if (row.isNear && nearCount >= MAX_NEAR_PER_SHARED_HOST) {
     return false;
   }
@@ -128,7 +128,7 @@ function tryAdmit(state: ComposerState, row: FallbackRow, maxSlots: number): boo
 }
 
 function slotsOf(state: ComposerState, server: string): number {
-  return state.serverSlots.has(server) ? state.serverSlots.get(server)! : 0;
+  return state.serverSlots.get(server) ?? 0;
 }
 
 /**
@@ -138,7 +138,7 @@ function slotsOf(state: ComposerState, server: string): number {
 function computeSharedHosts(rows: Array<FallbackRow>): Set<string> {
   const counts: Map<string, number> = new Map<string, number>();
   for (const r of rows) {
-    const held = counts.has(r.server) ? counts.get(r.server)! : 0;
+    const held: number = counts.get(r.server) ?? 0;
     counts.set(r.server, held + 1);
   }
   const shared: Set<string> = new Set<string>();
@@ -185,13 +185,20 @@ function runComposerPasses(state: ComposerState, subset: Array<FallbackRow>,
   });
   // Health-order within each airport bucket.
   for (const airport of airportNames) {
-    byAirport.get(airport)!.sort((a: FallbackRow, b: FallbackRow): number => a.healthScore - b.healthScore);
+    const bucket = byAirport.get(airport);
+    if (bucket !== undefined) {
+      bucket.sort((a: FallbackRow, b: FallbackRow): number => a.healthScore - b.healthScore);
+    }
   }
   // Alternate airports by healthScore: the healthiest airport's best node
   // leads, so index #0 is the fastest healthy independent candidate.
   airportNames.sort((a: string, b: string): number => {
-    const ha: number = byAirport.get(a)![0].healthScore;
-    const hb: number = byAirport.get(b)![0].healthScore;
+    const bucketA = byAirport.get(a);
+    const bucketB = byAirport.get(b);
+    const ha: number = bucketA !== undefined && bucketA.length > 0
+      ? bucketA[0].healthScore : Number.MAX_SAFE_INTEGER;
+    const hb: number = bucketB !== undefined && bucketB.length > 0
+      ? bucketB[0].healthScore : Number.MAX_SAFE_INTEGER;
     if (ha !== hb) {
       return ha < hb ? -1 : 1;
     }
@@ -203,11 +210,13 @@ function runComposerPasses(state: ComposerState, subset: Array<FallbackRow>,
     progress = false;
     for (let attempt = 0; attempt < airportNames.length && state.chosen.length < limit; attempt++) {
       const airport = airportNames[(airportCursor + attempt) % airportNames.length];
-      const bucket = byAirport.get(airport)!;
-      for (const r of bucket) {
-        if (tryAdmit(state, r, maxSlotsFor(r))) {
-          progress = true;
-          break;
+      const bucket = byAirport.get(airport);
+      if (bucket !== undefined) {
+        for (const r of bucket) {
+          if (tryAdmit(state, r, maxSlotsFor(r))) {
+            progress = true;
+            break;
+          }
         }
       }
     }

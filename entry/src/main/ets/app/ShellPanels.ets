@@ -17,6 +17,7 @@ import {
   ProxyRuntimeState
 } from '../contracts/ProxyContracts';
 import { UiWifiSsidRule } from '../ui/proxy/ProxyUiModels';
+import { getPalette, Palette } from '../ui/theme/DesignTokens';
 import { normalizeLandingRoleName } from '../proxy/chain/ChainModel';
 import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
 import { US_MOBILE_DEVICE_PRESETS } from '../fingerprint/UsPersonaPresets';
@@ -828,6 +829,16 @@ export struct MuseWebHostPanel {
     })
   }
 
+  /**
+   * Root web-host surface: the dark page tone and the light card white both
+   * come from the shared palette (dark bgPage #111317 / light bgCard #FFFFFF),
+   * so the white web content blends into the shell in both modes.
+   */
+  private shellSurfaceColor(): string {
+    const palette: Palette = getPalette(this.isDark);
+    return this.isDark ? palette.bgPage : palette.bgCard;
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       ForEach([this.ui.webMountKey], (mountKey: string) => {
@@ -927,6 +938,6 @@ export struct MuseWebHostPanel {
     .width('100%')
     .height('100%')
     .alignContent(Alignment.TopStart)
-    .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
+    .backgroundColor(this.shellSurfaceColor())
   }
 }

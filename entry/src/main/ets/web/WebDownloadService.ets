@@ -111,18 +111,17 @@ export async function streamCopyFile(srcPath: string, dstUri: string): Promise<v
     srcFd = srcFile.fd;
     dstFile = fileIo.openSync(dstUri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
     dstFd = dstFile.fd;
+    // One 64 KB buffer reused for the whole copy: the final partial chunk is
+    // written with an explicit `length` instead of slicing a fresh ArrayBuffer
+    // per read, so large downloads create zero per-chunk garbage.
+    const buffer: ArrayBuffer = new ArrayBuffer(COPY_CHUNK_SIZE);
     let finished: boolean = false;
     while (!finished) {
-      const chunk: ArrayBuffer = new ArrayBuffer(COPY_CHUNK_SIZE);
-      const readLen: number = fileIo.readSync(srcFd, chunk);
+      const readLen: number = fileIo.readSync(srcFd, buffer);
       if (readLen <= 0) {
         break;
       }
-      if (readLen === COPY_CHUNK_SIZE) {
-        fileIo.writeSync(dstFd, chunk);
-      } else {
-        fileIo.writeSync(dstFd, chunk.slice(0, readLen));
-      }
+      fileIo.writeSync(dstFd, buffer, { length: readLen });
       if (readLen < COPY_CHUNK_SIZE) {
         finished = true;
       }

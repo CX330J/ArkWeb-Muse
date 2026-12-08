@@ -180,6 +180,7 @@ import {
   stabilizeNames,
   stabilizeSubscriptions,
   StableSubscriptionList,
+  stringArraysEqual,
   transitionKeepsProxyRequired,
   ProxyUiPublishSignals
 } from './CoordinatorHelpers';
@@ -1063,7 +1064,7 @@ export class AppCoordinator {
           enabledIds.push(stable.records[i].id);
         }
       }
-      if (!this.sameStringList(this.enabledSubscriptionIds, enabledIds)) {
+      if (!stringArraysEqual(this.enabledSubscriptionIds, enabledIds)) {
         this.enabledSubscriptionIds = enabledIds;
       }
       this.activeSubName = active !== null ? active.name : '';
@@ -3257,22 +3258,6 @@ export class AppCoordinator {
       return 0.84;
     }
     return value;
-  }
-
-  /** True when both string lists carry identical content in the same order. */
-  private sameStringList(a: Array<string>, b: Array<string>): boolean {
-    if (a === b) {
-      return true;
-    }
-    if (a.length !== b.length) {
-      return false;
-    }
-    for (let i = 0; i < a.length; i++) {
-      if (a[i] !== b[i]) {
-        return false;
-      }
-    }
-    return true;
   }
 
   /**
