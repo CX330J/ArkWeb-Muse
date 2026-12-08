@@ -56,7 +56,7 @@ export function shouldShowHomeShortcut(currentUrl: string): boolean {
   return url.length > 0 && !url.toLowerCase().startsWith(MUSE_HOME_ORIGIN);
 }
 
-/** Small square icon button used in the hub header (compact 32vp target). */
+/** Small square icon button used in the hub header (30vp visual, 44vp target). */
 @Component
 struct HubIconButton {
   @Prop label: string = '';
@@ -76,10 +76,12 @@ struct HubIconButton {
       .fontWeight(WEIGHT_SEMI)
       .fontColor(this.palette().textPrimary)
       .textAlign(TextAlign.Center)
-      .width(32)
-      .height(32)
+      .width(30)
+      .height(30)
       .borderRadius(10)
       .backgroundColor(this.palette().bgElevated)
+      // Visual stays compact; the effective hit target is a comfortable 44vp.
+      .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .onClick(() => {
         this.onTapped();
@@ -198,7 +200,7 @@ export struct ControlHubSheet {
     Column() {
       Text('内容加载中...')
         .fontSize(FONT_BODY_SM)
-        .fontColor(this.palette().textMuted)
+        .fontColor(this.palette().textTertiary)
     }
     .width('100%')
     .padding(SPACE_LG)
@@ -211,11 +213,12 @@ export struct ControlHubSheet {
       .fontWeight(WEIGHT_MEDIUM)
       .fontColor(enabled ? this.palette().textPrimary : this.palette().textMuted)
       .textAlign(TextAlign.Center)
-      .width(32)
-      .height(32)
+      .width(30)
+      .height(30)
       .borderRadius(10)
       .backgroundColor(this.palette().bgElevated)
       .opacity(enabled ? 1 : 0.45)
+      .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
       .onClick(() => {
         if (enabled) {
           this.onNavCommand(cmd);
@@ -232,6 +235,7 @@ export struct ControlHubSheet {
         .fontWeight(tab === this.currentTab ? WEIGHT_SEMI : WEIGHT_MEDIUM)
         .fontColor(tab === this.currentTab ? this.palette().textPrimary : this.palette().textSecondary)
         .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
         .textAlign(TextAlign.Center)
     }
     .layoutWeight(1)
@@ -257,7 +261,7 @@ export struct ControlHubSheet {
       this.segmentCell('高级代理', HubTab.ADVANCED)
     }
     .width('100%')
-    .height(36)
+    .height(32)
     .padding(3)
     .borderRadius(10)
     .backgroundColor(this.segmentTrackColor())
@@ -306,7 +310,9 @@ export struct ControlHubSheet {
 
   build() {
     Column() {
-      // ===== 1. Compact header =====
+      // ===== 1. Compact header (one 30vp identity line) =====
+      // Tight 19/14 line heights keep the two text rows inside the avatar's
+      // 30vp footprint instead of stretching the header to ~52vp.
       Row() {
         // Active account avatar + name + fingerprint subline.
         Row() {
@@ -315,9 +321,9 @@ export struct ControlHubSheet {
             .fontWeight(WEIGHT_BOLD)
             .fontColor('#FFFFFF')
             .textAlign(TextAlign.Center)
-            .width(32)
-            .height(32)
-            .borderRadius(16)
+            .width(30)
+            .height(30)
+            .borderRadius(15)
             .backgroundColor(this.activeProfile.accentColor)
             .accessibilityText('当前账号 ' + this.activeProfile.name)
 
@@ -325,15 +331,16 @@ export struct ControlHubSheet {
             Text(this.activeProfile.name)
               .fontSize(FONT_BODY)
               .fontWeight(WEIGHT_BOLD)
+              .lineHeight(19)
               .fontColor(this.palette().textPrimary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
             Text('🇺🇸 ' + this.activeProfile.fingerprint.deviceModel)
               .fontSize(FONT_CAPTION)
+              .lineHeight(14)
               .fontColor(this.palette().textSecondary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .margin({ top: 1 })
           }
           .alignItems(HorizontalAlign.Start)
           .margin({ left: SPACE_SM, right: SPACE_SM })
@@ -364,7 +371,7 @@ export struct ControlHubSheet {
         .margin({ left: SPACE_XS })
       }
       .width('100%')
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: 8, bottom: 6 })
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: 6, bottom: 4 })
       .alignItems(VerticalAlign.Center)
 
       // ===== 2. Inset live proxy bar (soft card, no harsh full-width band) =====
@@ -405,7 +412,7 @@ export struct ControlHubSheet {
                 ? '，当前开启' : '，当前关闭'))
         }
         .width('100%')
-        .height(34)
+        .height(32)
         .padding({ left: 12, right: 10 })
         .borderRadius(10)
         .backgroundColor(this.palette().bgCard)
@@ -413,14 +420,14 @@ export struct ControlHubSheet {
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: 0, bottom: 6 })
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: 0, bottom: 4 })
 
       // ===== 3. Segmented tab switcher =====
       Column() {
         this.segmentedBar()
       }
       .width('100%')
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: 4, bottom: 4 })
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: 2, bottom: 2 })
 
       // ===== 4. Tab body =====
       // NO outer Scroll here on purpose: every tab body owns exactly ONE

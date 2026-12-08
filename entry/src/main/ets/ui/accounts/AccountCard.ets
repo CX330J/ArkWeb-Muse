@@ -1,12 +1,16 @@
 /**
  * AccountCard.ets — one multi-account card in the account list (Phase 2C).
  *
- * Compact elevated card (~60vp, unified CARD_RADIUS / CARD_BORDER): fixed-
- * height colored accent bar when active, 32vp avatar badge, 15sp semibold
- * name + 当前/无痕 pill, ONE 12sp metadata line (device model · Cookie count)
- * and a compact quick-menu button with a 44vp hit target. The accent bar
- * deliberately uses a fixed height — a percentage height stretched every card
- * to the full list viewport.
+ * Compact elevated card (~56vp, unified CARD_RADIUS / CARD_BORDER): fixed-
+ * height colored accent bar when active, 28vp avatar badge, 15fp semibold
+ * name + 12fp status pill, ONE 12fp metadata line (device model · Cookie
+ * count) and a compact quick-menu button with a 44vp hit target. The accent
+ * bar deliberately uses a fixed height — a percentage height stretched every
+ * card to the full list viewport.
+ *
+ * Active vs inactive reads at a glance without shouting: the active card
+ * keeps a full-strength accent border + accent bar + tinted surface, while
+ * inactive cards stay on the neutral card surface with a hairline border.
  */
 import { MobileUsFingerprint, MuseAccountProfile, SecChBrandVersion } from '../../contracts/ProfileContracts';
 import {
@@ -14,7 +18,7 @@ import {
   SPACE_SM,
   CARD_RADIUS,
   CARD_BORDER,
-  FONT_CAPTION,
+  WEIGHT_MEDIUM,
   WEIGHT_SEMI,
   WEIGHT_BOLD,
   getPalette
@@ -41,6 +45,21 @@ export function activePillBackground(isDark: boolean): string {
   return isDark ? '#2563EB' : '#0A59F7';
 }
 
+/**
+ * Tinted active-card surface. The active card used to share bgElevated with
+ * the inactive cards, so the only cue was a thin accent border. A soft accent
+ * wash (8% light / 18% dark) makes 使用中 unmistakable without a loud fill.
+ * ArkUI 8-digit colors are #AARRGGBB (alpha FIRST) — hence the prefix. A
+ * malformed accent falls back to the plain elevated card surface.
+ */
+export function activeCardBackground(accentColor: string, isDark: boolean): string {
+  const accent: string = accentColor.trim();
+  if (accent.length !== 7 || accent.charAt(0) !== '#') {
+    return getPalette(isDark).bgElevated;
+  }
+  return (isDark ? '#2E' : '#14') + accent;
+}
+
 @Component
 export struct AccountCard {
   /** The account this card renders. */
@@ -63,9 +82,9 @@ export struct AccountCard {
 
   /**
    * Both status markers are explicit text badges (never color-only):
-   *   - incognito profile → `无痕`
-   *   - active profile    → `当前`
-   * An active incognito card carries both.
+   *   - active profile    → `✓ 使用中`
+   *   - incognito profile → `无痕` (only when not the active card, so the
+   *     row never carries two pills and never wraps)
    */
 
   build() {
@@ -80,19 +99,19 @@ export struct AccountCard {
         // every card to the full screen height.
         Column()
           .width(3)
-          .height(28)
+          .height(26)
           .borderRadius(2)
           .backgroundColor(this.isActive ? this.profile.accentColor : Color.Transparent)
 
-        // Compact 32vp avatar badge circle.
+        // Compact 28vp avatar badge circle.
         Text(this.profile.badgeText)
           .fontSize(12)
           .fontWeight(WEIGHT_BOLD)
           .fontColor('#FFFFFF')
           .textAlign(TextAlign.Center)
-          .width(32)
-          .height(32)
-          .borderRadius(16)
+          .width(28)
+          .height(28)
+          .borderRadius(14)
           .backgroundColor(this.profile.accentColor)
           .margin({ left: SPACE_SM })
           .accessibilityText('账号徽标 ' + this.profile.badgeText)
@@ -108,28 +127,28 @@ export struct AccountCard {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
 
-            if (this.profile.isIncognito) {
-              Text('无痕')
-                .fontSize(FONT_CAPTION)
-                .fontWeight(WEIGHT_SEMI)
-                .fontColor(this.palette().textSecondary)
-                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-                .borderRadius(8)
-                .backgroundColor(this.isActive ? this.palette().bgCard : this.palette().bgElevated)
-                .margin({ left: SPACE_SM })
-                .accessibilityText('无痕账号')
-            }
-
             if (this.isActive) {
-              Text('当前')
-                .fontSize(FONT_CAPTION)
+              Text('✓ 使用中')
+                .fontSize(12)
                 .fontWeight(WEIGHT_SEMI)
                 .fontColor('#FFFFFF')
-                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .maxLines(1)
+                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
                 .borderRadius(8)
                 .backgroundColor(activePillBackground(this.isDark))
                 .margin({ left: SPACE_SM })
                 .accessibilityText('当前使用中的账号')
+            } else if (this.profile.isIncognito) {
+              Text('无痕')
+                .fontSize(12)
+                .fontWeight(WEIGHT_MEDIUM)
+                .fontColor(this.palette().textSecondary)
+                .maxLines(1)
+                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                .borderRadius(8)
+                .backgroundColor(this.palette().bgElevated)
+                .margin({ left: SPACE_SM })
+                .accessibilityText('无痕账号')
             }
           }
           .width('100%')
@@ -142,7 +161,7 @@ export struct AccountCard {
             .fontColor(this.palette().textSecondary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .margin({ top: 2 })
+            .margin({ top: 1 })
         }
         .alignItems(HorizontalAlign.Start)
         .margin({ left: SPACE_SM })
@@ -156,31 +175,33 @@ export struct AccountCard {
       .accessibilityText('账号 ' + this.profile.name + (this.isActive ? '，当前使用中' : '') +
         '，点击切换到该账号')
 
-      // Compact 32vp quick-menu button (sibling of the clickable body).
+      // Compact 28vp quick-menu button (sibling of the clickable body).
       // The visual stays compact; the effective hit target is 44vp.
       Text('⋯')
         .fontSize(16)
         .fontWeight(WEIGHT_BOLD)
         .fontColor(this.palette().textSecondary)
         .textAlign(TextAlign.Center)
-        .width(32)
-        .height(32)
+        .width(28)
+        .height(28)
         .borderRadius(8)
-        .backgroundColor(this.isActive ? this.palette().bgCard : this.palette().bgElevated)
+        .backgroundColor(this.palette().bgElevated)
         .margin({ left: SPACE_SM })
-        .responseRegion({ x: -6, y: -6, width: 44, height: 44 })
+        .responseRegion({ x: -8, y: -8, width: 44, height: 44 })
         .onClick(() => {
           this.onActionTapped();
         })
         .accessibilityText('账号操作菜单 ' + this.profile.name)
     }
     .width('100%')
-    .constraintSize({ minHeight: 60 })
-    .padding({ top: 8, bottom: 8, left: 8, right: 8 })
+    .constraintSize({ minHeight: 56 })
+    .padding({ top: 7, bottom: 7, left: 8, right: 8 })
     .borderRadius(CARD_RADIUS)
-    .backgroundColor(this.isActive ? this.palette().bgElevated : this.palette().bgCard)
+    .backgroundColor(this.isActive
+      ? activeCardBackground(this.profile.accentColor, this.isDark)
+      : this.palette().bgCard)
     .border({
-      width: CARD_BORDER,
+      width: this.isActive ? 1 : CARD_BORDER,
       color: this.isActive ? this.profile.accentColor : this.palette().border
     })
     .clip(true)
