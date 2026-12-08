@@ -17,8 +17,15 @@
 
 import { fileIo } from '@kit.CoreFileKit';
 import { ILogger, IPreferencesStore, ISecureVault } from '../../contracts/CoreContracts';
-import { ProxyGroup, ProxyNode, SubscriptionRecord } from '../../contracts/ProxyContracts';
+import {
+  ProxyGroup,
+  ProxyNode,
+  RegionMatch,
+  RegionTier,
+  SubscriptionRecord
+} from '../../contracts/ProxyContracts';
 import { decodeYamlUnicodeEscapes } from '../chain/ChainModel';
+import { classifyNodeRegion } from '../filter/RegionDict';
 import {
   ParsedSubscriptionData,
   SubscriptionLoader,
@@ -319,6 +326,18 @@ function cloneNodeForPool(node: ProxyNode, newName: string, airport: string): Pr
   const lines: Array<string> = newName !== node.name
     ? renameNodeLines(node.lines, newName)
     : node.lines.slice();
+  // Enrich at merge/load time: a raw node with an empty region is classified
+  // from its name + server so the filter pills and alias search always have
+  // a real code to work with. Already-classified nodes are never re-guessed.
+  let regionCode: string = node.regionCode;
+  let regionLabel: string = node.regionLabel;
+  let regionTier: RegionTier = node.regionTier;
+  if (regionCode.length === 0) {
+    const match: RegionMatch = classifyNodeRegion(node.name, node.server);
+    regionCode = match.code;
+    regionLabel = match.label;
+    regionTier = match.tier;
+  }
   const pooled: ProxyNode = {
     name: newName,
     type: node.type,
@@ -326,9 +345,9 @@ function cloneNodeForPool(node: ProxyNode, newName: string, airport: string): Pr
     port: node.port,
     lines: lines,
     airport: isGenericAirportTag(node.airport) ? airport : node.airport,
-    regionCode: node.regionCode,
-    regionLabel: node.regionLabel,
-    regionTier: node.regionTier,
+    regionCode: regionCode,
+    regionLabel: regionLabel,
+    regionTier: regionTier,
     isNativeTag: node.isNativeTag,
     delayMs: node.delayMs,
     alive: node.alive

@@ -1104,28 +1104,29 @@ export default function uiProxyAdvancedHelpersTest() {
       expect(us.length).assertEqual(1);
       expect(us[0].name).assertEqual('us-1');
 
-      // 'other' = everything outside US/JP/SG/TW/HK (DE + unknown region).
+      // 'other' = everything outside the core six + GB/DE pills. DE now has
+      // its own (conditionally rendered) pill, so only the unknown remains.
       const other: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'other', '', false,
         NodeSortMode.NAME, '');
-      expect(other.length).assertEqual(2);
-      expect(other[0].name).assertEqual('de-1');
-      expect(other[1].name).assertEqual('none-1');
+      expect(other.length).assertEqual(1);
+      expect(other[0].name).assertEqual('none-1');
     });
 
     // ------------------------------------------------------------------
     // filterAndSortNodes — availability + case-insensitive search
     // ------------------------------------------------------------------
     it('nodeFilterAvailableOnly', 0, () => {
+      // 3-state semantics: only delayMs > 0 is 可用. Both a timed-out row
+      // (0) and a never-tested row (-1) are hidden by 仅看可用.
       const nodes: Array<ProxyNode> = [
         makeNode('live-1', 'US', 120, true),
         makeNode('dead-1', 'US', 0, false),
-        makeNode('live-2', 'JP', -1, true)
+        makeNode('untested-1', 'JP', -1, false)
       ];
       const live: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'all', '', true,
         NodeSortMode.NAME, '');
-      expect(live.length).assertEqual(2);
+      expect(live.length).assertEqual(1);
       expect(live[0].name).assertEqual('live-1');
-      expect(live[1].name).assertEqual('live-2');
     });
 
     it('nodeFilterSearchCaseInsensitive', 0, () => {

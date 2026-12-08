@@ -58,6 +58,38 @@ const KEY_REFRESH_AFTER_SWITCH: string = 'proxy.refresh_after_switch';
 const KEY_AUTO_SELECT_ON_START: string = 'proxy.auto_select_on_start';
 const KEY_MIXED_PORT: string = 'proxy.mixed_port';
 const KEY_CONTROLLER_PORT: string = 'proxy.controller_port';
+const KEY_AUTO_PROBE_INTERVAL_SEC: string = 'proxy.auto_probe_interval_sec';
+const KEY_AUTO_SWITCH_COOLDOWN_SEC: string = 'proxy.auto_switch_cooldown_sec';
+const KEY_AUTO_SWITCH_ENABLED: string = 'proxy.auto_switch_enabled';
+
+/** User-adjustable auto-probe / auto-switch schedule. */
+export interface AutoScheduleSnapshot {
+  /** Foreground probe heartbeat interval (15..1800 s). */
+  probeIntervalSec: number;
+  /** Proactive / fast-upgrade switch cooldown (30..3600 s). */
+  switchCooldownSec: number;
+  /** Proactive fast-upgrade switching; emergency failover always stays on. */
+  autoSwitchEnabled: boolean;
+}
+
+export const DEFAULT_AUTO_PROBE_INTERVAL_SEC: number = 60;
+export const DEFAULT_AUTO_SWITCH_COOLDOWN_SEC: number = 180;
+
+/** Clamp a probe interval into 15..1800 s (fallback = 60). */
+export function clampAutoProbeIntervalSec(value: number): number {
+  if (!Number.isFinite(value)) {
+    return DEFAULT_AUTO_PROBE_INTERVAL_SEC;
+  }
+  return Math.max(15, Math.min(1800, Math.round(value)));
+}
+
+/** Clamp a switch cooldown into 30..3600 s (fallback = 180). */
+export function clampAutoSwitchCooldownSec(value: number): number {
+  if (!Number.isFinite(value)) {
+    return DEFAULT_AUTO_SWITCH_COOLDOWN_SEC;
+  }
+  return Math.max(30, Math.min(3600, Math.round(value)));
+}
 /** Vault-backed cipher payloads (never plaintext). */
 const KEY_LANDING_PASSWORD_ENC: string = 'proxy.landing_password_enc';
 const KEY_LANDING_UUID_ENC: string = 'proxy.landing_uuid_enc';
@@ -80,6 +112,12 @@ export interface ProxySettingsSnapshot {
   autoSelectOnStart: boolean;
   mixedPort: number;
   controllerPort: number;
+  /** Live foreground heartbeat interval (default 60 s). */
+  autoProbeIntervalSec: number;
+  /** Proactive / fast-upgrade switch cooldown (default 180 s). */
+  autoSwitchCooldownSec: number;
+  /** Proactive fast-upgrade switching (emergency failover is never disabled). */
+  autoSwitchEnabled: boolean;
 }
 
 /** Default chain config matching ProxyContracts defaults. */
@@ -155,7 +193,10 @@ function defaultSnapshot(): ProxySettingsSnapshot {
     refreshAfterSwitch: true,
     autoSelectOnStart: true,
     mixedPort: DEFAULT_MIXED_PORT,
-    controllerPort: DEFAULT_CONTROLLER_PORT
+    controllerPort: DEFAULT_CONTROLLER_PORT,
+    autoProbeIntervalSec: DEFAULT_AUTO_PROBE_INTERVAL_SEC,
+    autoSwitchCooldownSec: DEFAULT_AUTO_SWITCH_COOLDOWN_SEC,
+    autoSwitchEnabled: true
   };
 }
 
@@ -413,6 +454,16 @@ export class ProxySettingsStore {
       const ctrlPort: number = prefs.getNumber(KEY_CONTROLLER_PORT, DEFAULT_CONTROLLER_PORT);
       snap.controllerPort = ctrlPort > 0 ? ctrlPort : DEFAULT_CONTROLLER_PORT;
       snap.chainAdvanced = parseChainAdvanced(this.parseJson(prefs.getString(KEY_CHAIN_ADVANCED, '')));
+      // The auto schedule is backward-compatible: a legacy install has no
+      // keys, so the switch cooldown inherits the persisted chain cooldown
+      // (never silently resets a deliberate 120 s choice to 180 s).
+      snap.autoProbeIntervalSec = clampAutoProbeIntervalSec(
+        prefs.getNumber(KEY_AUTO_PROBE_INTERVAL_SEC, DEFAULT_AUTO_PROBE_INTERVAL_SEC));
+      snap.autoSwitchCooldownSec = clampAutoSwitchCooldownSec(
+        prefs.getNumber(KEY_AUTO_SWITCH_COOLDOWN_SEC, snap.chainAdvanced.switchCooldownSeconds));
+      snap.autoSwitchEnabled = prefs.getBoolean(KEY_AUTO_SWITCH_ENABLED, true);
+      // Keep the two cooldown representations coherent even on first load.
+      snap.chainAdvanced.switchCooldownSeconds = snap.autoSwitchCooldownSec;
       snap.nodeFilter = defaultNodeFilter();
       snap.automation = parseAutomation(this.parseJson(prefs.getString(KEY_NETWORK_AUTOMATION, '')));
       snap.groupSelections = this.parseGroupSelections(prefs.getString(KEY_GROUP_SELECTIONS, '[]'));
@@ -475,6 +526,35 @@ export class ProxySettingsStore {
   async saveAutoSelectOnStart(value: boolean): Promise<void> {
     this.cached.autoSelectOnStart = value;
     await this.putBoolean(KEY_AUTO_SELECT_ON_START, value);
+  }
+
+  /**
+   * Persist the user-adjustable auto-probe / auto-switch schedule. Keeps
+   * `chainAdvanced.switchCooldownSeconds` in lock-step so a later chain config
+   * load cannot resurrect a stale cooldown.
+   */
+  async saveAutoSchedule(probeIntervalSec: number, switchCooldownSec: number,
+    autoSwitchEnabled: boolean): Promise<void> {
+    const probe: number = clampAutoProbeIntervalSec(probeIntervalSec);
+    const cooldown: number = clampAutoSwitchCooldownSec(switchCooldownSec);
+    this.cached.autoProbeIntervalSec = probe;
+    this.cached.autoSwitchCooldownSec = cooldown;
+    this.cached.autoSwitchEnabled = autoSwitchEnabled;
+    this.cached.chainAdvanced.switchCooldownSeconds = cooldown;
+    await this.putNumber(KEY_AUTO_PROBE_INTERVAL_SEC, probe);
+    await this.putNumber(KEY_AUTO_SWITCH_COOLDOWN_SEC, cooldown);
+    await this.putBoolean(KEY_AUTO_SWITCH_ENABLED, autoSwitchEnabled);
+    await this.putString(KEY_CHAIN_ADVANCED, JSON.stringify(this.cached.chainAdvanced));
+  }
+
+  /** Current auto schedule (in-memory mirror, never null). */
+  getAutoSchedule(): AutoScheduleSnapshot {
+    const schedule: AutoScheduleSnapshot = {
+      probeIntervalSec: this.cached.autoProbeIntervalSec,
+      switchCooldownSec: this.cached.autoSwitchCooldownSec,
+      autoSwitchEnabled: this.cached.autoSwitchEnabled
+    };
+    return schedule;
   }
 
   async savePorts(mixedPort: number, controllerPort: number): Promise<void> {

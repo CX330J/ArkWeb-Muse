@@ -24,8 +24,9 @@ import { MihomoCore } from '../core/MihomoCore';
 import {
   ProxyNode,
   ProxyGroup,
-  RegionTier
+  RegionMatch
 } from '../../contracts/ProxyContracts';
+import { classifyNodeRegion } from '../filter/RegionDict';
 
 interface ProviderPayload {
   name: string;
@@ -1230,11 +1231,6 @@ function intervalFromHeaders(header: Object): number {
   return 0;
 }
 
-/** Map node type -> region tier placeholder (real classification is Phase 1D/1B work). */
-function defaultTierForType(nodeType: string): RegionTier {
-  return RegionTier.UNKNOWN;
-}
-
 /** Mutable box so httpGetText can report the interval header. */
 class IntervalBox {
   hours: number = 0;
@@ -1452,6 +1448,10 @@ export class SubscriptionLoader {
         continue;
       }
       const lines: Array<string> = norm;
+      // Classify at PARSE time so no loaded node ever keeps an empty region
+      // code (the node explorer, filter pills and alias search all depend on
+      // a real code long before the screening pipeline runs).
+      const region: RegionMatch = classifyNodeRegion(name, server);
       const node: ProxyNode = {
         name: name,
         type: type.length > 0 ? type : 'unknown',
@@ -1459,12 +1459,13 @@ export class SubscriptionLoader {
         port: !isNaN(portNum) && portNum > 0 ? portNum : 0,
         lines: lines,
         airport: '',
-        regionCode: '',
-        regionLabel: '',
-        regionTier: defaultTierForType(type),
+        regionCode: region.code,
+        regionLabel: region.label,
+        regionTier: region.tier,
         isNativeTag: false,
-        delayMs: 0,
-        alive: true
+        // Freshly parsed, never probed = 未测速 (-1), NOT timeout (0).
+        delayMs: -1,
+        alive: false
       };
       nodes.push(node);
     }

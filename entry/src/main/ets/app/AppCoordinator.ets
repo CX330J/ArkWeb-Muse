@@ -78,7 +78,11 @@ import {
   resolveFrontNodeForCandidate
 } from '../proxy/core/ProxyManager';
 import { redactSensitiveText } from '../core/logging/SafeLogger';
-import { ProxySettingsStore, ProxySettingsSnapshot } from '../proxy/core/ProxySettings';
+import {
+  AutoScheduleSnapshot,
+  ProxySettingsStore,
+  ProxySettingsSnapshot
+} from '../proxy/core/ProxySettings';
 import {
   createDefaultAutomationConfig,
   evaluateNetworkPolicy
@@ -116,6 +120,7 @@ import {
 } from '../web/WebDownloadService';
 import { NodePurityEntry } from '../ui/proxy/NodeExplorerView';
 import {
+  ScreenedNodeBrief,
   UiNetworkAutoAction,
   UiNetworkAutomationState,
   UiNetworkEnv,
@@ -198,7 +203,13 @@ export interface AppUiSnapshot {
   chainedEligibleNames: Array<string>;
   screeningProgress: ScreeningProgress;
   screeningActive: boolean;
+  /** Top-3 winners of the last screening (`筛选胜出节点`). */
+  screeningTopNodes: Array<ScreenedNodeBrief>;
   hasPendingScreeningResult: boolean;
+  /** Persisted auto-probe / auto-switch schedule (live-tunable). */
+  autoProbeIntervalSec: number;
+  autoSwitchCooldownSec: number;
+  autoSwitchEnabled: boolean;
   chainSaving: boolean;
   filterSaving: boolean;
   chainError: string;
@@ -429,7 +440,11 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     chainedEligibleNames: [],
     screeningProgress: buildIdleScreeningProgress(),
     screeningActive: false,
+    screeningTopNodes: [],
     hasPendingScreeningResult: false,
+    autoProbeIntervalSec: 60,
+    autoSwitchCooldownSec: 180,
+    autoSwitchEnabled: true,
     chainSaving: false,
     filterSaving: false,
     chainError: '',
@@ -580,8 +595,12 @@ export class AppCoordinator {
   private chainedEligibleNames: Array<string> = [];
   private screeningProgress: ScreeningProgress = buildIdleScreeningProgress();
   private screeningActive: boolean = false;
+  private screeningTopNodes: Array<ScreenedNodeBrief> = [];
   private screeningToken: CancellationToken | null = null;
   private screeningReport: ScreeningReport | null = null;
+  private autoProbeIntervalSec: number = 60;
+  private autoSwitchCooldownSec: number = 180;
+  private autoSwitchEnabled: boolean = true;
   private hasPendingScreeningResult: boolean = false;
   private chainSaving: boolean = false;
   private filterSaving: boolean = false;
@@ -842,6 +861,10 @@ export class AppCoordinator {
    */
   private refreshProxyData(): void {
     this.proxySnapshot = this.withActiveSubscription(this.proxyManager.getSnapshot());
+    const schedule: AutoScheduleSnapshot = this.proxyManager.getAutoSchedule();
+    this.autoProbeIntervalSec = schedule.probeIntervalSec;
+    this.autoSwitchCooldownSec = schedule.switchCooldownSec;
+    this.autoSwitchEnabled = schedule.autoSwitchEnabled;
     const loadedNodes: Array<ProxyNode> = this.proxyManager.getLoadedNodes();
     // Preserve measured latencies across every refresh: the raw subscription
     // nodes carry delayMs=0, which would otherwise wipe the speed-test column
@@ -1697,7 +1720,8 @@ export class AppCoordinator {
 
   private applyNodeDelay(nodeName: string, delayMs: number): void {
     const delays: Map<string, number> = new Map<string, number>();
-    delays.set(nodeName, delayMs);
+    // Probe timeout (-1) is stored as 0 (超时), distinct from 未测速 (-1).
+    delays.set(nodeName, delayMs < 0 ? 0 : delayMs);
     this.nodes = applyDelaysToNodes(this.nodes, delays);
   }
 
@@ -2216,6 +2240,7 @@ export class AppCoordinator {
     this.screeningActive = true;
     this.hasPendingScreeningResult = false;
     this.screeningReport = null;
+    this.screeningTopNodes = [];
     this.purityEntries = [];
     const starting: ScreeningProgress = {
       phase: ScreeningPhase.SCREEN,
@@ -2270,6 +2295,22 @@ export class AppCoordinator {
           entries.push(entry);
         }
         this.purityEntries = entries;
+        // Actionable winners: the ranked report is already best-first.
+        const top: Array<ScreenedNodeBrief> = [];
+        const topLimit: number = report.evaluated.length < 3 ? report.evaluated.length : 3;
+        for (let i = 0; i < topLimit; i++) {
+          const verdict = report.evaluated[i];
+          const label: string = verdict.node.regionLabel.length > 0
+            ? verdict.node.regionLabel : verdict.node.regionCode;
+          const brief: ScreenedNodeBrief = {
+            name: verdict.node.name,
+            delayMs: verdict.node.delayMs,
+            score: verdict.compositeScore,
+            regionLabel: label
+          };
+          top.push(brief);
+        }
+        this.screeningTopNodes = top;
         const done: ScreeningProgress = {
           phase: ScreeningPhase.EVALUATED,
           completed: report.evaluated.length,
@@ -2362,6 +2403,22 @@ export class AppCoordinator {
       this.filterSaving = false;
       this.publish();
     }
+  }
+
+  /**
+   * Live-tune the auto-probe / auto-switch schedule. The manager persists it,
+   * pushes the cooldown + proactive gate into the sticky controller and
+   * re-arms only the heartbeat timer (zero kernel restart / disconnect).
+   */
+  async updateAutoSchedule(probeIntervalSec: number, switchCooldownSec: number,
+    autoSwitchEnabled: boolean): Promise<void> {
+    await this.proxyManager.updateAutoSchedule(probeIntervalSec, switchCooldownSec,
+      autoSwitchEnabled);
+    const schedule: AutoScheduleSnapshot = this.proxyManager.getAutoSchedule();
+    this.autoProbeIntervalSec = schedule.probeIntervalSec;
+    this.autoSwitchCooldownSec = schedule.switchCooldownSec;
+    this.autoSwitchEnabled = schedule.autoSwitchEnabled;
+    this.publish();
   }
 
   // --------------------------------------------------------------------------
@@ -3099,7 +3156,11 @@ export class AppCoordinator {
       chainedEligibleNames: this.chainedEligibleNames,
       screeningProgress: this.screeningProgress,
       screeningActive: this.screeningActive,
+      screeningTopNodes: this.screeningTopNodes,
       hasPendingScreeningResult: this.hasPendingScreeningResult,
+      autoProbeIntervalSec: this.autoProbeIntervalSec,
+      autoSwitchCooldownSec: this.autoSwitchCooldownSec,
+      autoSwitchEnabled: this.autoSwitchEnabled,
       chainSaving: this.chainSaving,
       filterSaving: this.filterSaving,
       chainError: this.chainError,

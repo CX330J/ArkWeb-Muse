@@ -157,6 +157,11 @@ export interface StickyHealthPolicy {
   switchCooldownSec: number;
   /** Conservative promotion/proactive switch cooldown. */
   proactiveCooldownSec: number;
+  /**
+   * Proactive / fast-upgrade switching. Emergency 3-round dead-node failover
+   * is a separate path and ALWAYS stays enabled, even when this is false.
+   */
+  proactiveEnabled: boolean;
   /** Minimum gap between two emergency failover switches. */
   emergencyMinGapSec: number;
   /** Recently-left node deprioritisation window. */
@@ -228,6 +233,7 @@ export const DEFAULT_MOBILE_STICKY_POLICY: StickyHealthPolicy = {
   activeFailRounds: 3,
   switchCooldownSec: 120,
   proactiveCooldownSec: 180,
+  proactiveEnabled: true,
   emergencyMinGapSec: 30,
   abandonCooldownSec: 300,
   quarantineSec: 900,
@@ -534,6 +540,7 @@ function clonePolicy(policy: StickyHealthPolicy): StickyHealthPolicy {
     activeFailRounds: policy.activeFailRounds,
     switchCooldownSec: policy.switchCooldownSec,
     proactiveCooldownSec: policy.proactiveCooldownSec,
+    proactiveEnabled: policy.proactiveEnabled,
     emergencyMinGapSec: policy.emergencyMinGapSec,
     abandonCooldownSec: policy.abandonCooldownSec,
     quarantineSec: policy.quarantineSec,
@@ -756,6 +763,38 @@ export class StickyHealthController {
       next.switchCooldownSec = Math.max(30, Math.min(3600, Math.round(switchCooldownSec)));
     }
     this.policy = next;
+  }
+
+  /**
+   * Apply the user's auto-optimisation schedule LIVE (no controller rebuild,
+   * no kernel restart). Proactive / fast-upgrade switching can be muted, but
+   * the emergency failover path (`activeFailRounds` misses) is never touched.
+   */
+  applyAutoSchedule(probeIntervalSec: number, switchCooldownSec: number,
+    autoSwitchEnabled: boolean): void {
+    const next: StickyHealthPolicy = clonePolicy(this.policy);
+    if (Number.isFinite(switchCooldownSec)) {
+      const cooldown: number = Math.max(30, Math.min(3600, Math.round(switchCooldownSec)));
+      next.switchCooldownSec = cooldown;
+      next.proactiveCooldownSec = cooldown;
+    }
+    next.proactiveEnabled = autoSwitchEnabled;
+    this.policy = next;
+  }
+
+  /** True when proactive / fast-upgrade switching is currently allowed. */
+  isProactiveEnabled(): boolean {
+    return this.policy.proactiveEnabled;
+  }
+
+  /** Current normal switch cooldown (seconds). */
+  getSwitchCooldownSec(): number {
+    return this.policy.switchCooldownSec;
+  }
+
+  /** Current proactive switch cooldown (seconds). */
+  getProactiveCooldownSec(): number {
+    return this.policy.proactiveCooldownSec;
   }
 
   // --------------------------------------------------------------------------
@@ -2287,6 +2326,14 @@ export class StickyHealthController {
       const noActive: StickyTickDecision = this.baseDecision(STICKY_ACTION_NO_ACTIVE, STICKY_PROBE_FAIL);
       noActive.detail = 'no observed active node';
       return noActive;
+    }
+    if (!this.policy.proactiveEnabled) {
+      // User muted proactive fast-upgrades. Emergency failover lives in
+      // `tickActiveHealth` and is deliberately NOT gated by this flag.
+      const disabled: StickyTickDecision =
+        this.baseDecision(STICKY_ACTION_SKIPPED, STICKY_PROBE_FAIL);
+      disabled.detail = 'proactive switching disabled by user (emergency failover active)';
+      return disabled;
     }
     if (this.activeFailRounds > 0) {
       const skipped: StickyTickDecision = this.baseDecision(STICKY_ACTION_SKIPPED, STICKY_PROBE_FAIL);

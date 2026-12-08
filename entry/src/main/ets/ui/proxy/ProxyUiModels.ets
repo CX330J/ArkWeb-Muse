@@ -13,6 +13,7 @@
  */
 
 import {
+  HopAttributionResult,
   HopAttributionStatus,
   LandingProtocol,
   RegionMatch,
@@ -63,6 +64,14 @@ export interface UiNetworkAutomationState {
   offlineAction: UiNetworkAutoAction;
   ssidRules: Array<UiWifiSsidRule>;
   lastDecisionText: string;
+}
+
+/** One smart-screening winner shown inside the 智能筛选 card (Top 3). */
+export interface ScreenedNodeBrief {
+  name: string;
+  delayMs: number;
+  score: number;
+  regionLabel: string;
 }
 
 /** Draft for a landing exit parsed from a quick-import string. */
@@ -559,6 +568,39 @@ export function formatAttributionLabel(status: HopAttributionStatus): string {
     return '网络离线';
   }
   return '未诊断';
+}
+
+/**
+ * Actionable 2-hop diagnostic sentence for the `链路检测` card.
+ *
+ * `OK` spells out the front / chain attribution when both hops measured
+ * positive, so `+0ms` never hides which hop actually carries the latency.
+ */
+export function formatHopAttributionDetail(attr: HopAttributionResult): string {
+  if (attr.status === HopAttributionStatus.OK) {
+    const front: number = attr.frontDelayMs;
+    const chain: number = attr.chainDelayMs;
+    if (front > 0 && chain > 0) {
+      const overhead: number = attr.overheadMs >= 0 ? attr.overheadMs : 0;
+      return '✓ 链路正常 · 前置 ' + front.toString() + 'ms → 落地总计 '
+        + chain.toString() + 'ms（跨洋 +' + overhead.toString() + 'ms）';
+    }
+    return '✓ 链路正常 · 总计 ' + (chain > 0 ? chain : 0).toString() + 'ms';
+  }
+  if (attr.status === HopAttributionStatus.FRONT_FAIL) {
+    return '✗ 前置机场节点不通（建议切换中转节点）';
+  }
+  if (attr.status === HopAttributionStatus.EXIT_OR_TRANSIT_FAIL) {
+    const front: number = attr.frontDelayMs > 0 ? attr.frontDelayMs : 0;
+    return '✗ Webshare 落地不通（前置 ' + front.toString() + 'ms 正常，问题在落地出口）';
+  }
+  if (attr.status === HopAttributionStatus.TRANSIENT) {
+    return '⚠ 网络瞬时波动，请稍后重新检测';
+  }
+  if (attr.status === HopAttributionStatus.OFFLINE) {
+    return '⚠ 网络离线，请检查网络连接';
+  }
+  return '未诊断 · 请点击链路检测';
 }
 
 /** Chooses badge color pair text for an attribution status. */

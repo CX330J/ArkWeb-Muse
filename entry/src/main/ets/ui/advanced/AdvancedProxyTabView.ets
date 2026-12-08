@@ -18,7 +18,12 @@ import {
   ProxyNode,
   ScreeningProgress
 } from '../../contracts/ProxyContracts';
-import { PROXY_UI_DARK_KEY, ProxyUiColors, isProxyUiDark } from '../proxy/ProxyUiModels';
+import {
+  PROXY_UI_DARK_KEY,
+  ProxyUiColors,
+  isProxyUiDark,
+  ScreenedNodeBrief
+} from '../proxy/ProxyUiModels';
 import { SegmentedBar, SegmentOption } from '../proxy/ProxyUiWidgets';
 import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
 import { ChainedProxyCard, defaultChainConfig, defaultAttribution } from './ChainedProxyCard';
@@ -47,6 +52,7 @@ export struct AdvancedProxyTabView {
   @Prop screeningProgress: ScreeningProgress = defaultProgressRef();
   @Prop screeningActive: boolean = false;
   @Prop hasPendingResult: boolean = false;
+  @Prop screeningTopNodes: Array<ScreenedNodeBrief> = [];
   @Prop chainSaving: boolean = false;
   @Prop filterSaving: boolean = false;
   @Prop chainError: string = '';
@@ -68,6 +74,7 @@ export struct AdvancedProxyTabView {
   onStartScreening: () => void = () => {};
   onCancelScreening: () => void = () => {};
   onApplyResult: () => void = () => {};
+  onApplyScreenedNode: (nodeName: string) => void = () => {};
   onFilterConfigChange: (config: NodeFilterConfig) => void = () => {};
   onFilterSave: () => void = () => {};
 
@@ -125,11 +132,14 @@ export struct AdvancedProxyTabView {
                 progress: this.screeningProgress,
                 screeningActive: this.screeningActive,
                 hasPendingResult: this.hasPendingResult,
+                topNodes: this.screeningTopNodes,
                 lastError: this.filterError,
                 saving: this.filterSaving,
                 onStartScreening: () => this.onStartScreening(),
                 onCancelScreening: () => this.onCancelScreening(),
                 onApplyResult: () => this.onApplyResult(),
+                onApplyScreenedNode: (nodeName: string) =>
+                  this.onApplyScreenedNode(nodeName),
                 onConfigChange: (config: NodeFilterConfig) => this.onFilterConfigChange(config),
                 onSave: () => this.onFilterSave()
               })

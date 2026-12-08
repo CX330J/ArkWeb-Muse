@@ -89,9 +89,14 @@ export class DelayBatchCollector {
     this.flushSize = flushSize > 0 ? flushSize : 1;
   }
 
-  /** Records one finished probe; true when a batch flush is due. */
+  /**
+   * Records one finished probe; true when a batch flush is due.
+   *
+   * A probe failure / timeout arrives as `-1` and is normalized to `0` so
+   * applyDelaysToNodes paints a red 超时 row instead of a grey 未测速 row.
+   */
   record(nodeName: string, delayMs: number): boolean {
-    this.pending.set(nodeName, delayMs);
+    this.pending.set(nodeName, delayMs < 0 ? 0 : delayMs);
     this.completed++;
     return this.completed % this.flushSize === 0;
   }

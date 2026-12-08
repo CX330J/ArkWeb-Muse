@@ -124,6 +124,12 @@ export struct ProxyTabHost {
       // Dual-mode hero: STANDARD reads 普通 · Clash, CHAINED reads
       // 链式出口 · Webshare, DIRECT reads 直连 only without a saved chain.
       chainConfigured: this.ui.chainConfig.enabled,
+      autoProbeIntervalSec: this.ui.autoProbeIntervalSec,
+      autoSwitchCooldownSec: this.ui.autoSwitchCooldownSec,
+      autoSwitchEnabled: this.ui.autoSwitchEnabled,
+      onAutoScheduleChange: (probeSec: number, cooldownSec: number, enabled: boolean): void => {
+        this.coordinator?.updateAutoSchedule(probeSec, cooldownSec, enabled);
+      },
       onToggleProxy: (): void => {
         this.coordinator?.toggleProxy(
           this.ui.proxySnapshot.state !== ProxyRuntimeState.RUNNING);
@@ -188,6 +194,7 @@ export struct AdvancedTabHost {
       filterConfig: this.ui.filterDraft,
       screeningProgress: this.ui.screeningProgress,
       screeningActive: this.ui.screeningActive,
+      screeningTopNodes: this.ui.screeningTopNodes,
       hasPendingResult: this.ui.hasPendingScreeningResult,
       chainSaving: this.ui.chainSaving,
       filterSaving: this.ui.filterSaving,
@@ -219,6 +226,9 @@ export struct AdvancedTabHost {
       },
       onApplyResult: (): void => {
         this.coordinator?.applyScreeningResult();
+      },
+      onApplyScreenedNode: (nodeName: string): void => {
+        this.coordinator?.selectNode(this.ui.proxySnapshot.activeGroup, nodeName);
       },
       onFilterConfigChange: (config: NodeFilterConfig): void => {
         this.coordinator?.updateFilterConfigDraft(config);

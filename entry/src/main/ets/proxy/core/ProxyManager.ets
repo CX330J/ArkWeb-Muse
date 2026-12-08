@@ -70,6 +70,11 @@ import {
   shouldCloseConnectionsOnSwitch
 } from './ProxyRecoveryPolicy';
 import {
+  AutoScheduleSnapshot,
+  clampAutoProbeIntervalSec,
+  clampAutoSwitchCooldownSec,
+  DEFAULT_AUTO_PROBE_INTERVAL_SEC,
+  DEFAULT_AUTO_SWITCH_COOLDOWN_SEC,
   ProxySettingsStore,
   ProxySettingsSnapshot
 } from './ProxySettings';
@@ -281,8 +286,7 @@ export function fastBootRaceConfig(initial: boolean): FastBootRaceConfig {
 const AUTO_PROBE_MAX_CANDIDATES: number = DEFAULT_CANDIDATE_POOL_SIZE;
 /** Max nested-group depth followed when resolving the live leaf proxy. */
 const LIVE_GROUP_MAX_DEPTH: number = 4;
-/** Sticky health heartbeat cadence (mobile-friendly) and proactive cadence. */
-const STICKY_HEARTBEAT_FG_MS: number = 20000;
+/** Sticky health background floor and proactive cadence. */
 const STICKY_HEARTBEAT_BG_MS: number = 90000;
 const STICKY_PROACTIVE_EVERY_TICKS: number = 2;
 /** Rolling warm-reserve probes per healthy tick (60-pool refresh). */
@@ -874,8 +878,12 @@ export class ProxyManagerImpl implements IProxyManager {
   private stickyLastPersistAt: number = 0;
   /** Measured node/chain delays for the UI (survive refreshProxyData). */
   private measuredDelays: Map<string, number> = new Map<string, number>();
-  /** Foreground drives the heartbeat cadence (20 s FG / 90 s BG). */
+  /** Foreground drives the heartbeat cadence (configured FG / >=90 s BG). */
   private appForeground: boolean = true;
+  /** User-tunable auto schedule (persisted; defaults 60 s / 180 s / on). */
+  private autoProbeIntervalSec: number = DEFAULT_AUTO_PROBE_INTERVAL_SEC;
+  private autoSwitchCooldownSec: number = DEFAULT_AUTO_SWITCH_COOLDOWN_SEC;
+  private autoSwitchEnabled: boolean = true;
   /** Last silent timed pool refresh (30 min cadence). */
   private lastTimedPoolRefreshAt: number = 0;
   /** Signature of the pool last written into the live kernel config. */
@@ -1458,7 +1466,11 @@ export class ProxyManagerImpl implements IProxyManager {
   getMeasuredDelays(): Map<string, number> {
     const merged: Map<string, number> = new Map<string, number>();
     this.stickyHealth.getLatestDelays().forEach((delay: number, name: string): void => {
-      merged.set(name, delay);
+      if (delay === STICKY_PROBE_OFFLINE) {
+        return;
+      }
+      // A failed sticky sample is a timeout (0), never 未测速 (-1).
+      merged.set(name, delay < 0 ? 0 : delay);
     });
     this.measuredDelays.forEach((delay: number, name: string): void => {
       merged.set(name, delay);
@@ -1531,15 +1543,20 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Record one measured delay (chain names also seed their transit name). */
   private recordMeasuredDelay(nodeName: string, delayMs: number): void {
+    // Controller-offline (-2) is not a node verdict: ignore it so a transient
+    // local-controller hiccup never wipes an existing measurement.
     if (nodeName.length === 0 || delayMs === STICKY_PROBE_OFFLINE) {
       return;
     }
-    this.measuredDelays.set(nodeName, delayMs);
+    // A real probe failure / timeout (-1) is stored as `0` (超时) so the UI
+    // can distinguish it from a never-probed node (-1, 未测速).
+    const stored: number = delayMs < 0 ? 0 : delayMs;
+    this.measuredDelays.set(nodeName, stored);
     // Chained mode: a chain measurement is the best available estimate for
     // its 1-hop transit hop, so mirror it under the front name too.
     const front: string = resolveTransitNameForChain(nodeName);
     if (front.length > 0 && front !== nodeName) {
-      this.measuredDelays.set(front, delayMs);
+      this.measuredDelays.set(front, stored);
     }
   }
 
@@ -1618,6 +1635,10 @@ export class ProxyManagerImpl implements IProxyManager {
       return this.defaultAutomation();
     }
     const snap: ProxySettingsSnapshot = await this.settings.loadAll();
+    // init() reads this before the first UI publish: adopt the persisted auto
+    // schedule immediately so 自动优选巡检 never shows stale defaults.
+    this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec,
+      snap.autoSwitchEnabled);
     return snap.automation;
   }
 
@@ -1812,6 +1833,53 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
+   * In-memory application of the auto schedule. Clamps both values, pushes
+   * the cooldown + proactive gate into the sticky controller, and NEVER
+   * touches the kernel. Callers decide whether to reschedule the heartbeat.
+   */
+  private applyAutoScheduleValues(probeIntervalSec: number, switchCooldownSec: number,
+    autoSwitchEnabled: boolean): void {
+    this.autoProbeIntervalSec = clampAutoProbeIntervalSec(probeIntervalSec);
+    this.autoSwitchCooldownSec = clampAutoSwitchCooldownSec(switchCooldownSec);
+    this.autoSwitchEnabled = autoSwitchEnabled;
+    this.stickyHealth.applyAutoSchedule(this.autoProbeIntervalSec, this.autoSwitchCooldownSec,
+      this.autoSwitchEnabled);
+  }
+
+  /** Current auto schedule as displayed by ProxyTabView. */
+  getAutoSchedule(): AutoScheduleSnapshot {
+    const schedule: AutoScheduleSnapshot = {
+      probeIntervalSec: this.autoProbeIntervalSec,
+      switchCooldownSec: this.autoSwitchCooldownSec,
+      autoSwitchEnabled: this.autoSwitchEnabled
+    };
+    return schedule;
+  }
+
+  /**
+   * Persist + apply the user's auto schedule LIVE.
+   *
+   * Zero-disconnect guarantee: the running kernel is never restarted and no
+   * connections are flushed. Only the foreground heartbeat timer is re-armed
+   * (stop + start) so a new probe interval takes effect immediately; the
+   * emergency 3-round dead-node failover remains armed even when proactive
+   * switching is muted.
+   */
+  async updateAutoSchedule(probeIntervalSec: number, switchCooldownSec: number,
+    autoSwitchEnabled: boolean): Promise<void> {
+    this.applyAutoScheduleValues(probeIntervalSec, switchCooldownSec, autoSwitchEnabled);
+    const settings: ProxySettingsStore | null = this.settings;
+    if (settings !== null) {
+      await settings.saveAutoSchedule(this.autoProbeIntervalSec, this.autoSwitchCooldownSec,
+        this.autoSwitchEnabled);
+    }
+    if (this.state === ProxyRuntimeState.RUNNING) {
+      this.stopStickyHeartbeat();
+      this.startStickyHeartbeat();
+    }
+  }
+
+  /**
    * Build the live mihomo config from the pooled subscription data (+ chain
    * injection in chained mode) and atomically write it to disk.
    *
@@ -1842,6 +1910,10 @@ export class ProxyManagerImpl implements IProxyManager {
     // P1-UI-20: the user's chain policy (fail threshold / switch cooldown)
     // must actually reach the sticky controller on every config build.
     this.applyChainPolicy(snap.chainAdvanced);
+    // Apply the persisted auto schedule on every config build (boot/restart),
+    // so the live heartbeat and proactive gates always match the saved UI.
+    this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec,
+      snap.autoSwitchEnabled);
     // STRICT WEBSHARE CHAIN: an enabled chain ALWAYS runs chained, even when
     // a legacy persisted `snap.mode` still says DIRECT/STANDARD. Heal that
     // persisted mode too so the next cold boot is chained from the first
@@ -2575,9 +2647,16 @@ export class ProxyManagerImpl implements IProxyManager {
     return isNearRegionLabel(label) ? PoolTier.NEAR : PoolTier.FAR;
   }
 
-  /** Current heartbeat cadence: 20 s foreground / 90 s background. */
+  /**
+   * Current heartbeat cadence: the user's autoProbeIntervalSec while
+   * foreground, floored at 90 s in background to protect battery/CPU.
+   */
   private heartbeatIntervalMs(): number {
-    return this.appForeground ? STICKY_HEARTBEAT_FG_MS : STICKY_HEARTBEAT_BG_MS;
+    const configured: number = this.autoProbeIntervalSec * 1000;
+    if (this.appForeground) {
+      return configured;
+    }
+    return Math.max(configured, STICKY_HEARTBEAT_BG_MS);
   }
 
   /** Start the adaptive heartbeat (idempotent). */

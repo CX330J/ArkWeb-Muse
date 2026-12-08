@@ -387,6 +387,173 @@ const CITY_ALIASES: Array<RegionAliasEntry> = [
   { alias: 'xiamen', code: 'CN' }, { alias: '厦门', code: 'CN' }, { alias: '廈門', code: 'CN' }
 ];
 
+/**
+ * Extended country aliases: ISO-3 codes, additional EN spellings and regions
+ * the original OpenWrt dictionary did not carry (Albania).
+ */
+const COUNTRY_EXTRA_ALIASES: Array<RegionAliasEntry> = [
+  // ISO-3 + alternate EN spellings for the core travel regions.
+  { alias: 'hkg', code: 'HK' }, { alias: 'twn', code: 'TW' }, { alias: 'jpn', code: 'JP' },
+  { alias: 'sgp', code: 'SG' }, { alias: 'kor', code: 'KR' }, { alias: 'gbr', code: 'GB' },
+  { alias: 'deu', code: 'DE' }, { alias: 'fra', code: 'DE' },
+  // Albania.
+  { alias: 'albania', code: 'AL' }, { alias: 'al', code: 'AL' },
+  { alias: '阿尔巴尼亚', code: 'AL' }, { alias: '阿爾巴尼亞', code: 'AL' }, { alias: '🇦🇱', code: 'AL' }
+];
+
+/**
+ * Extended city / metro / IATA aliases.
+ *
+ * These are only consulted when the country pass is inconclusive, so a name
+ * that already carries `美国` / `日本` can never be re-routed by a city word.
+ * They exist for the REAL airport naming style (`V美国 01`, `AWS-JP10`,
+ * `IEPL香港02`, `US-LAX-01`) and double as the search-alias vocabulary so
+ * typing `LAX`, `SJC`, `东京` or `狮城` filters the matching region.
+ */
+const CITY_EXTRA_ALIASES: Array<RegionAliasEntry> = [
+  // HK — districts + carrier names.
+  { alias: 'hkg', code: 'HK' }, { alias: 'kowloon', code: 'HK' },
+  { alias: '九龙', code: 'HK' }, { alias: '九龍', code: 'HK' },
+  { alias: '沙田', code: 'HK' }, { alias: 'shatin', code: 'HK' },
+  { alias: '荃湾', code: 'HK' }, { alias: '荃灣', code: 'HK' },
+  { alias: '葵涌', code: 'HK' }, { alias: '将军澳', code: 'HK' }, { alias: '將軍澳', code: 'HK' },
+  { alias: 'hkbn', code: 'HK' }, { alias: 'hkt', code: 'HK' }, { alias: 'pccw', code: 'HK' },
+  // TW — IATA + cities + carriers.
+  { alias: 'tpe', code: 'TW' }, { alias: 'khh', code: 'TW' },
+  { alias: '臺中', code: 'TW' }, { alias: '台南', code: 'TW' }, { alias: '臺南', code: 'TW' },
+  { alias: '新北', code: 'TW' }, { alias: 'hinet', code: 'TW' }, { alias: 'cht', code: 'TW' },
+  // JP — IATA + cities + carriers.
+  { alias: 'nrt', code: 'JP' }, { alias: 'hnd', code: 'JP' }, { alias: 'kix', code: 'JP' },
+  { alias: 'itm', code: 'JP' }, { alias: 'fuk', code: 'JP' }, { alias: 'cts', code: 'JP' },
+  { alias: 'tyo', code: 'JP' }, { alias: 'osa', code: 'JP' },
+  { alias: 'softbank', code: 'JP' }, { alias: 'kddi', code: 'JP' },
+  { alias: 'iij', code: 'JP' }, { alias: 'ntt', code: 'JP' },
+  // SG — IATA + districts.
+  { alias: 'sin', code: 'SG' }, { alias: 'jurong', code: 'SG' }, { alias: 'changi', code: 'SG' },
+  // KR — IATA + cities.
+  { alias: 'icn', code: 'KR' }, { alias: 'gmp', code: 'KR' }, { alias: 'pus', code: 'KR' },
+  // US — IATA, metro names, state / coast shorthands.
+  { alias: 'lax', code: 'US' }, { alias: 'sjc', code: 'US' }, { alias: 'sfo', code: 'US' },
+  { alias: 'sea', code: 'US' }, { alias: 'nyc', code: 'US' }, { alias: 'jfk', code: 'US' },
+  { alias: 'ewr', code: 'US' }, { alias: 'iad', code: 'US' }, { alias: 'dfw', code: 'US' },
+  { alias: 'ord', code: 'US' }, { alias: 'mia', code: 'US' }, { alias: 'atl', code: 'US' },
+  { alias: 'phx', code: 'US' }, { alias: 'den', code: 'US' }, { alias: 'las', code: 'US' },
+  { alias: 'pdx', code: 'US' }, { alias: 'bos', code: 'US' }, { alias: 'iah', code: 'US' },
+  { alias: 'buf', code: 'US' }, { alias: 'slc', code: 'US' }, { alias: 'cmh', code: 'US' },
+  { alias: 'newark', code: 'US' }, { alias: 'oregon', code: 'US' }, { alias: 'texas', code: 'US' },
+  { alias: 'california', code: 'US' }, { alias: 'salt lake', code: 'US' },
+  { alias: 'utah', code: 'US' }, { alias: 'ohio', code: 'US' },
+  { alias: '圣何塞', code: 'US' }, { alias: '聖何塞', code: 'US' },
+  { alias: '旧金山', code: 'US' }, { alias: '舊金山', code: 'US' },
+  { alias: '西雅图', code: 'US' }, { alias: '西雅圖', code: 'US' },
+  { alias: '纽约', code: 'US' }, { alias: '紐約', code: 'US' },
+  { alias: '阿什本', code: 'US' }, { alias: '弗吉尼亚', code: 'US' }, { alias: '弗吉尼亞', code: 'US' },
+  { alias: '达拉斯', code: 'US' }, { alias: '達拉斯', code: 'US' },
+  { alias: '迈阿密', code: 'US' }, { alias: '邁阿密', code: 'US' },
+  { alias: '亚特兰大', code: 'US' }, { alias: '亞特蘭大', code: 'US' },
+  { alias: '凤凰城', code: 'US' }, { alias: '鳳凰城', code: 'US' },
+  { alias: '拉斯维加斯', code: 'US' }, { alias: '拉斯維加斯', code: 'US' },
+  { alias: '硅谷', code: 'US' }, { alias: '矽谷', code: 'US' },
+  { alias: '圣克拉拉', code: 'US' }, { alias: '聖克拉拉', code: 'US' },
+  { alias: '弗里蒙特', code: 'US' }, { alias: '俄勒冈', code: 'US' }, { alias: '俄勒岡', code: 'US' },
+  { alias: '波士顿', code: 'US' }, { alias: '波士頓', code: 'US' },
+  { alias: '德州', code: 'US' }, { alias: '加州', code: 'US' },
+  { alias: '盐湖城', code: 'US' }, { alias: '鹽湖城', code: 'US' },
+  { alias: '俄亥俄', code: 'US' },
+  { alias: '美西', code: 'US' }, { alias: '美东', code: 'US' }, { alias: '美東', code: 'US' },
+  { alias: '美中', code: 'US' },
+  // GB — IATA + cities.
+  { alias: 'lhr', code: 'GB' }, { alias: 'lon', code: 'GB' }, { alias: 'coventry', code: 'GB' },
+  // DE — IATA + cities.
+  { alias: 'dusseldorf', code: 'DE' }, { alias: '杜塞尔多夫', code: 'DE' }, { alias: '杜塞爾多夫', code: 'DE' },
+  // CA — IATA + cities.
+  { alias: 'yyz', code: 'CA' }, { alias: 'yvr', code: 'CA' }, { alias: 'yul', code: 'CA' },
+  { alias: 'ottawa', code: 'CA' }, { alias: 'calgary', code: 'CA' }, { alias: 'edmonton', code: 'CA' },
+  { alias: '渥太华', code: 'CA' }, { alias: '渥太華', code: 'CA' },
+  { alias: '卡尔加里', code: 'CA' }, { alias: '卡爾加里', code: 'CA' },
+  { alias: '埃德蒙顿', code: 'CA' }, { alias: '埃德蒙頓', code: 'CA' },
+  // AU — IATA + cities.
+  { alias: 'syd', code: 'AU' }, { alias: 'mel', code: 'AU' }, { alias: 'bne', code: 'AU' },
+  { alias: 'per', code: 'AU' }, { alias: 'adelaide', code: 'AU' }, { alias: 'canberra', code: 'AU' },
+  { alias: 'brisbane', code: 'AU' }, { alias: '布里斯班', code: 'AU' },
+  { alias: '阿德莱德', code: 'AU' }, { alias: '阿德萊德', code: 'AU' },
+  { alias: '堪培拉', code: 'AU' },
+  // FR — IATA + cities.
+  { alias: 'cdg', code: 'FR' }, { alias: 'lyon', code: 'FR' }, { alias: 'toulouse', code: 'FR' },
+  { alias: 'nice', code: 'FR' }, { alias: '里昂', code: 'FR' }, { alias: '图卢兹', code: 'FR' },
+  { alias: '圖盧茲', code: 'FR' }, { alias: '尼斯', code: 'FR' },
+  // NL — IATA + cities.
+  { alias: 'ams', code: 'NL' }, { alias: 'rotterdam', code: 'NL' }, { alias: '鹿特丹', code: 'NL' },
+  { alias: '海牙', code: 'NL' },
+  // IN — IATA + cities.
+  { alias: 'bom', code: 'IN' }, { alias: 'del', code: 'IN' }, { alias: 'blr', code: 'IN' },
+  { alias: 'maa', code: 'IN' }, { alias: 'hyd', code: 'IN' },
+  { alias: 'kolkata', code: 'IN' }, { alias: 'pune', code: 'IN' },
+  { alias: '加尔各答', code: 'IN' }, { alias: '加爾各答', code: 'IN' },
+  { alias: '浦那', code: 'IN' },
+  // TR — IATA + cities.
+  { alias: 'ist', code: 'TR' }, { alias: 'ankara', code: 'TR' }, { alias: 'izmir', code: 'TR' },
+  { alias: '安卡拉', code: 'TR' }, { alias: '伊兹密尔', code: 'TR' }, { alias: '伊茲密爾', code: 'TR' },
+  // RU — IATA + cities.
+  { alias: 'led', code: 'RU' }, { alias: 'svx', code: 'RU' },
+  { alias: 'novosibirsk', code: 'RU' }, { alias: 'vladivostok', code: 'RU' },
+  { alias: '新西伯利亚', code: 'RU' }, { alias: '新西伯利亞', code: 'RU' },
+  { alias: '海参崴', code: 'RU' }, { alias: '海參崴', code: 'RU' },
+  // AE — IATA + cities.
+  { alias: 'dxb', code: 'AE' }, { alias: 'auh', code: 'AE' },
+  { alias: '阿布扎比', code: 'AE' }, { alias: '沙迦', code: 'AE' },
+  // AR — IATA + cities.
+  { alias: 'eze', code: 'AR' }, { alias: 'cordoba', code: 'AR' }, { alias: '科尔多瓦', code: 'AR' },
+  { alias: '科爾多瓦', code: 'AR' },
+  // AT — IATA + cities.
+  { alias: 'vie', code: 'AT' }, { alias: 'vienna', code: 'AT' }, { alias: 'salzburg', code: 'AT' },
+  { alias: '维也纳', code: 'AT' }, { alias: '維也納', code: 'AT' },
+  { alias: '萨尔茨堡', code: 'AT' }, { alias: '薩爾茨堡', code: 'AT' },
+  // AL — capital.
+  { alias: 'tirana', code: 'AL' }, { alias: 'tia', code: 'AL' }, { alias: '地拉那', code: 'AL' },
+  // MY — IATA + cities.
+  { alias: 'kul', code: 'MY' }, { alias: 'penang', code: 'MY' }, { alias: 'johor', code: 'MY' },
+  { alias: '槟城', code: 'MY' }, { alias: '檳城', code: 'MY' }, { alias: '新山', code: 'MY' },
+  // TH — IATA + cities.
+  { alias: 'bkk', code: 'TH' }, { alias: 'dmk', code: 'TH' }, { alias: 'phuket', code: 'TH' },
+  { alias: 'chiang mai', code: 'TH' }, { alias: '普吉', code: 'TH' },
+  { alias: '清迈', code: 'TH' }, { alias: '清邁', code: 'TH' },
+  // VN — IATA + cities.
+  { alias: 'sgn', code: 'VN' }, { alias: 'dad', code: 'VN' },
+  { alias: '胡志明市', code: 'VN' }, { alias: '岘港', code: 'VN' }, { alias: '峴港', code: 'VN' },
+  { alias: '芽庄', code: 'VN' }, { alias: '芽莊', code: 'VN' },
+  // PH — IATA + cities.
+  { alias: 'mnl', code: 'PH' }, { alias: 'ceb', code: 'PH' },
+  { alias: '宿务', code: 'PH' }, { alias: '宿霧', code: 'PH' },
+  { alias: '达沃', code: 'PH' }, { alias: '達沃', code: 'PH' },
+  // ID — IATA + cities.
+  { alias: 'cgk', code: 'ID' }, { alias: 'sub', code: 'ID' }, { alias: 'bali', code: 'ID' },
+  { alias: 'denpasar', code: 'ID' }, { alias: '巴厘岛', code: 'ID' }, { alias: '峇里島', code: 'ID' },
+  { alias: '登巴萨', code: 'ID' }, { alias: '登巴薩', code: 'ID' },
+  // CH — IATA + cities.
+  { alias: 'zrh', code: 'CH' }, { alias: 'gva', code: 'CH' }, { alias: 'basel', code: 'CH' },
+  { alias: 'bern', code: 'CH' }, { alias: '巴塞尔', code: 'CH' }, { alias: '巴塞爾', code: 'CH' },
+  { alias: '伯尔尼', code: 'CH' }, { alias: '伯爾尼', code: 'CH' },
+  // SE — IATA + cities.
+  { alias: 'arn', code: 'SE' }, { alias: 'gothenburg', code: 'SE' }, { alias: 'malmo', code: 'SE' },
+  { alias: '哥德堡', code: 'SE' }, { alias: '马尔默', code: 'SE' }, { alias: '馬爾默', code: 'SE' },
+  // IT — IATA + cities.
+  { alias: 'mxp', code: 'IT' }, { alias: 'fco', code: 'IT' }, { alias: 'venice', code: 'IT' },
+  { alias: 'florence', code: 'IT' }, { alias: 'naples', code: 'IT' }, { alias: 'turin', code: 'IT' },
+  { alias: '威尼斯', code: 'IT' }, { alias: '佛罗伦萨', code: 'IT' }, { alias: '佛羅倫斯', code: 'IT' },
+  { alias: '那不勒斯', code: 'IT' }, { alias: '都灵', code: 'IT' }, { alias: '杜林', code: 'IT' },
+  // ES — IATA + cities.
+  { alias: 'bcn', code: 'ES' }, { alias: 'valencia', code: 'ES' }, { alias: 'seville', code: 'ES' },
+  { alias: '瓦伦西亚', code: 'ES' }, { alias: '瓦倫西亞', code: 'ES' },
+  { alias: '塞维利亚', code: 'ES' }, { alias: '塞維利亞', code: 'ES' },
+  // BR — IATA + cities.
+  { alias: 'gru', code: 'BR' }, { alias: 'gig', code: 'BR' }, { alias: 'brasilia', code: 'BR' },
+  { alias: '巴西利亚', code: 'BR' }, { alias: '巴西利亞', code: 'BR' },
+  // MX — IATA + cities.
+  { alias: 'mty', code: 'MX' }, { alias: 'cancun', code: 'MX' }, { alias: 'guadalajara', code: 'MX' },
+  { alias: '坎昆', code: 'MX' }, { alias: '瓜达拉哈拉', code: 'MX' }, { alias: '瓜達拉哈拉', code: 'MX' }
+];
+
 /** ISO-2 code → Chinese display label. */
 const REGION_LABELS: Map<string, string> = new Map<string, string>();
 REGION_LABELS.set('US', '美国');
@@ -472,11 +639,18 @@ REGION_LABELS.set('JO', '约旦');
 REGION_LABELS.set('LB', '黎巴嫩');
 REGION_LABELS.set('IQ', '伊拉克');
 REGION_LABELS.set('SA', '沙特');
+REGION_LABELS.set('AL', '阿尔巴尼亚');
+
+/** Full alias tables (base + extended), used by classification and search. */
+const ALL_COUNTRY_ALIASES: Array<RegionAliasEntry> =
+  COUNTRY_ALIASES.concat(COUNTRY_EXTRA_ALIASES);
+const ALL_CITY_ALIASES: Array<RegionAliasEntry> =
+  CITY_ALIASES.concat(CITY_EXTRA_ALIASES);
 
 /** Longest-first sorted alias tables (module init, deterministic). */
-const COUNTRY_ALIASES_SORTED: Array<RegionAliasEntry> = COUNTRY_ALIASES.slice()
+const COUNTRY_ALIASES_SORTED: Array<RegionAliasEntry> = ALL_COUNTRY_ALIASES.slice()
   .sort((a: RegionAliasEntry, b: RegionAliasEntry): number => b.alias.length - a.alias.length);
-const CITY_ALIASES_SORTED: Array<RegionAliasEntry> = CITY_ALIASES.slice()
+const CITY_ALIASES_SORTED: Array<RegionAliasEntry> = ALL_CITY_ALIASES.slice()
   .sort((a: RegionAliasEntry, b: RegionAliasEntry): number => b.alias.length - a.alias.length);
 
 /** Known ISO-2 codes accepted by the uppercase-token pass. */
@@ -486,8 +660,84 @@ function collectCodes(entries: Array<RegionAliasEntry>): void {
     REGION_CODE_SET.add(e.code);
   }
 }
-collectCodes(COUNTRY_ALIASES);
-collectCodes(CITY_ALIASES);
+collectCodes(ALL_COUNTRY_ALIASES);
+collectCodes(ALL_CITY_ALIASES);
+
+/**
+ * Search vocabulary for one region code: every CN / Traditional CN / EN /
+ * IATA / city alias plus the display label, space-joined. The node explorer
+ * appends this to its search haystack, so `LAX`, `洛杉矶`, `东京`, `NRT`,
+ * `狮城`, `SIN`, `HKG` or `美国` each match every node in that region.
+ */
+const REGION_SEARCH_ALIAS_CACHE: Map<string, string> = new Map<string, string>();
+export function regionSearchAliases(code: string): string {
+  const upper: string = code.trim().toUpperCase();
+  if (upper.length === 0 || upper === REGION_OTHER) {
+    return '';
+  }
+  const cached: string | undefined = REGION_SEARCH_ALIAS_CACHE.get(upper);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const parts: Array<string> = [regionLabelOf(upper)];
+  for (let i = 0; i < ALL_COUNTRY_ALIASES.length; i++) {
+    const entry: RegionAliasEntry = ALL_COUNTRY_ALIASES[i];
+    if (entry.code === upper) {
+      parts.push(entry.alias);
+    }
+  }
+  for (let i = 0; i < ALL_CITY_ALIASES.length; i++) {
+    const entry: RegionAliasEntry = ALL_CITY_ALIASES[i];
+    if (entry.code === upper) {
+      parts.push(entry.alias);
+    }
+  }
+  const joined: string = parts.join(' ');
+  REGION_SEARCH_ALIAS_CACHE.set(upper, joined);
+  return joined;
+}
+
+/**
+ * Bounded UPPERCASE US state / metro tokens (`LA`, `SF`, `NY`, `VA`, `CA`,
+ * `DC`). `CA` (Canada) and `LA` (Laos) are real ISO codes, so those two are
+ * only re-attributed to the US when the same name also carries an
+ * unambiguous US city/state word (`Los Angeles CA 01`).
+ */
+const US_UPPER_TOKENS: Set<string> = new Set<string>(['LA', 'SF', 'NY', 'VA', 'CA', 'DC']);
+const US_ISO_CONFLICT_CODES: Set<string> = new Set<string>(['CA', 'LA']);
+
+function hasStandaloneUpperToken(raw: string, token: string): boolean {
+  let from = 0;
+  while (from <= raw.length - token.length) {
+    const idx = raw.indexOf(token, from);
+    if (idx < 0) {
+      return false;
+    }
+    const beforeOk = idx === 0 || !isUpperAscii(raw.charAt(idx - 1));
+    const end = idx + token.length;
+    const afterOk = end >= raw.length || !isUpperAscii(raw.charAt(end));
+    if (beforeOk && afterOk) {
+      return true;
+    }
+    from = idx + 1;
+  }
+  return false;
+}
+
+/** True when the (lowercased) text carries an unambiguous US city/state word. */
+function hasUsContext(text: string): boolean {
+  const anchors: Array<string> = ['los angeles', 'san francisco', 'san jose', 'new york',
+    'virginia', 'california', 'washington', 'seattle', 'chicago', 'dallas', 'miami',
+    'atlanta', 'boston', 'houston', 'phoenix', 'denver', 'ashburn', 'silicon valley',
+    'santa clara', 'fremont', '洛杉矶', '洛城', '旧金山', '圣何塞', '纽约', '阿什本',
+    '弗吉尼亚', '加州', '美西', '美东', '美中'];
+  for (let i = 0; i < anchors.length; i++) {
+    if (findBoundaryMatch(text, anchors[i]) >= 0) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /** Chinese display label for a region code (falls back to the code itself). */
 export function regionLabelOf(code: string): string {
@@ -524,20 +774,29 @@ function isAsciiAlias(alias: string): boolean {
 }
 
 /**
- * Word-boundary aware lookup (port of the Lua `contains()`): an ASCII alias
- * only counts when the characters immediately before/after the occurrence
- * are not `[a-z]`. Scans all occurrences and returns the first boundary-valid
+ * Word-boundary aware lookup (port of the Lua `contains()`).
+ *
+ * ASCII aliases only count when the characters immediately before/after the
+ * occurrence are not `[a-z]` (so `us` never matches `russia`). CJK / flag
+ * aliases carry no ASCII word boundary at all: real airport names glue an
+ * ASCII prefix straight onto the region (`V新加坡 01`, `AWS-JP10`,
+ * `IEPL香港02`), and applying the lowercase-letter rule to them silently
+ * missed every such node. Scans all occurrences and returns the first valid
  * one, or -1.
  */
 function findBoundaryMatch(text: string, alias: string): number {
   if (alias.length === 0) {
     return -1;
   }
+  const boundaryAware: boolean = isAsciiAlias(alias);
   let from = 0;
   while (from <= text.length - alias.length) {
     const idx = text.indexOf(alias, from);
     if (idx < 0) {
       return -1;
+    }
+    if (!boundaryAware) {
+      return idx;
     }
     const beforeOk = idx === 0 || !isLowerAscii(text.charAt(idx - 1));
     const end = idx + alias.length;
@@ -605,6 +864,34 @@ function passCountries(text: string, raw: string, found: Set<string>, spans: Arr
       found.add(code);
     }
   }
+  // Pass 2b: bounded UPPERCASE US state / metro tokens (`LAX`-style names
+  // often carry `LA` / `SF` / `NY` / `VA` / `CA` / `DC` as a standalone
+  // token). CA/LA collide with the ISO codes for Canada/Laos, so they only
+  // count when an unambiguous US city word is present too.
+  const usContext: boolean = hasUsContext(text);
+  US_UPPER_TOKENS.forEach((token: string): void => {
+    if (!hasStandaloneUpperToken(raw, token)) {
+      return;
+    }
+    if (US_ISO_CONFLICT_CODES.has(token) && !usContext) {
+      return;
+    }
+    found.add('US');
+  });
+}
+
+/** True when every found code is US or a US-conflicting ISO token. */
+function onlyUsAndConflictCodes(found: Set<string>): boolean {
+  let hasUs: boolean = false;
+  let onlyUs: boolean = true;
+  found.forEach((code: string): void => {
+    if (code === 'US') {
+      hasUs = true;
+    } else if (!US_ISO_CONFLICT_CODES.has(code)) {
+      onlyUs = false;
+    }
+  });
+  return hasUs && onlyUs;
 }
 
 /** Pass 3: city aliases, only when the country pass was inconclusive. */
@@ -631,9 +918,17 @@ function classifyText(raw: string): TextClassResult {
   passCountries(text, raw, found, spans);
   if (found.size === 1) {
     const code = singleCodeOf(found);
+    // `CA` / `LA` alone mean Canada / Laos; with a US city word in the same
+    // name (`Los Angeles CA 01`) the token is the US state / metro instead.
+    if (US_ISO_CONFLICT_CODES.has(code) && hasUsContext(text)) {
+      return { code: 'US', label: regionLabelOf('US'), reason: REASON_CITY };
+    }
     return { code: code, label: regionLabelOf(code), reason: REASON_COUNTRY };
   }
   if (found.size > 1) {
+    if (onlyUsAndConflictCodes(found) && hasUsContext(text)) {
+      return { code: 'US', label: regionLabelOf('US'), reason: REASON_CITY };
+    }
     return { code: REGION_OTHER, label: AMBIGUOUS_LABEL, reason: REASON_AMBIGUOUS };
   }
   passCities(text, found);

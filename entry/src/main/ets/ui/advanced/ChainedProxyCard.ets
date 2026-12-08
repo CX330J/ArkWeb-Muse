@@ -38,7 +38,7 @@ import {
 import {
   PROXY_UI_DARK_KEY,
   ProxyUiColors,
-  formatAttributionLabel,
+  formatHopAttributionDetail,
   attributionColor,
   isProxyUiDark,
   parseQuickLandingPreview,
@@ -583,11 +583,7 @@ export struct ChainedProxyCard {
   }
 
   private attributionPillText(): string {
-    let text: string = formatAttributionLabel(this.attribution.status);
-    if (this.attribution.overheadMs >= 0) {
-      text = text + ' · +' + this.attribution.overheadMs.toString() + 'ms';
-    }
-    return text;
+    return formatHopAttributionDetail(this.attribution);
   }
 
   /**
@@ -929,7 +925,7 @@ export struct ChainedProxyCard {
           .borderRadius(8)
           .padding({ left: 9, right: 9, top: 4, bottom: 4 })
           .width('100%')
-          .maxLines(1)
+          .maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
 

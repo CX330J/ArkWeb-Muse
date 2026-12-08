@@ -42,7 +42,8 @@ import { NetworkAutomationCard, defaultAutomationState, defaultNetworkEnv } from
 import {
   ErrorBanner,
   GhostButton,
-  StatusPill
+  StatusPill,
+  ToggleRow
 } from './ProxyUiWidgets';
 
 /**
@@ -236,6 +237,39 @@ export function defaultSnapshot(): ProxySnapshot {
   return snapshot;
 }
 
+/** Preset probe intervals (seconds) matching the chip row. */
+const PROBE_INTERVAL_PRESETS: Array<number> = [20, 60, 180, 300, 600];
+/** Preset switch cooldowns (seconds) matching the chip row. */
+const SWITCH_COOLDOWN_PRESETS: Array<number> = [60, 180, 300, 900, 1800];
+
+/** Compact chip label: `20秒` / `1分钟` / `3分钟`. */
+export function autoSchedulePresetLabel(seconds: number): string {
+  if (seconds < 60) {
+    return seconds.toString() + '秒';
+  }
+  return Math.round(seconds / 60).toString() + '分钟';
+}
+
+/**
+ * One-line status for the collapsed 自动优选巡检 card.
+ * `仅故障切换` when proactive switching is off (emergency failover stays on).
+ */
+function autoScheduleLongLabel(seconds: number): string {
+  if (seconds < 60) {
+    return seconds.toString() + ' 秒';
+  }
+  return Math.round(seconds / 60).toString() + ' 分钟';
+}
+
+export function autoScheduleStatusText(probeIntervalSec: number, switchCooldownSec: number,
+  autoSwitchEnabled: boolean): string {
+  if (!autoSwitchEnabled) {
+    return '仅故障切换';
+  }
+  return '每 ' + autoScheduleLongLabel(probeIntervalSec) + '测速 · '
+    + autoScheduleLongLabel(switchCooldownSec) + '切换冷却';
+}
+
 @Component
 export struct ProxyTabView {
   // ---- data ---------------------------------------------------------------
@@ -270,9 +304,15 @@ export struct ProxyTabView {
   @Prop isChainedMode: boolean = false;
   /** True when a dedicated Webshare chain is saved (dual-mode hero label). */
   @Prop chainConfigured: boolean = false;
+  /** Persisted auto-probe / auto-switch schedule (live-tunable). */
+  @Prop autoProbeIntervalSec: number = 60;
+  @Prop autoSwitchCooldownSec: number = 180;
+  @Prop autoSwitchEnabled: boolean = true;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   // ---- callbacks ----------------------------------------------------------
+  onAutoScheduleChange: (probeIntervalSec: number, switchCooldownSec: number,
+    autoSwitchEnabled: boolean) => void = () => {};
   onToggleProxy: () => void = () => {};
   onSmartSelect: () => void = () => {};
   onBatchTest: () => void = () => {};
@@ -289,6 +329,10 @@ export struct ProxyTabView {
   onAutomationRunOnce: () => void = () => {};
   /** Host-owned subscription manager sheet (Index.ets / SubscriptionSheetHost). */
   onManageSubscriptions: () => void = () => {};
+
+  // ---- local state --------------------------------------------------------
+  /** 自动优选巡检 expanded? Collapsed by default (one calm line). */
+  @State private scheduleExpanded: boolean = false;
 
   /**
    * Subscription bar title. When several airports are loaded, spell out that
@@ -520,6 +564,146 @@ export struct ProxyTabView {
       + this.activeSubscriptionNodeCount.toString() + '个节点')
   }
 
+  @Builder
+  probePresetChip(seconds: number) {
+    Text(autoSchedulePresetLabel(seconds))
+      .fontSize(11)
+      .fontWeight(this.autoProbeIntervalSec === seconds ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.autoProbeIntervalSec === seconds ? '#FFFFFF'
+        : ProxyUiColors.chipRestText(this.darkMode))
+      .backgroundColor(this.autoProbeIntervalSec === seconds
+        ? ProxyUiColors.chipSelected(this.darkMode) : ProxyUiColors.chipRest(this.darkMode))
+      .borderRadius(7)
+      .height(30)
+      .textAlign(TextAlign.Center)
+      .layoutWeight(1)
+      .maxLines(1)
+      .onClick(() => {
+        this.onAutoScheduleChange(seconds, this.autoSwitchCooldownSec,
+          this.autoSwitchEnabled);
+      })
+      .accessibilityText('自动测速间隔 ' + autoSchedulePresetLabel(seconds)
+        + (this.autoProbeIntervalSec === seconds ? '，已选中' : ''))
+  }
+
+  @Builder
+  cooldownPresetChip(seconds: number) {
+    Text(autoSchedulePresetLabel(seconds))
+      .fontSize(11)
+      .fontWeight(this.autoSwitchCooldownSec === seconds
+        ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.autoSwitchCooldownSec === seconds ? '#FFFFFF'
+        : ProxyUiColors.chipRestText(this.darkMode))
+      .backgroundColor(this.autoSwitchCooldownSec === seconds
+        ? ProxyUiColors.chipSelected(this.darkMode) : ProxyUiColors.chipRest(this.darkMode))
+      .borderRadius(7)
+      .height(30)
+      .textAlign(TextAlign.Center)
+      .layoutWeight(1)
+      .maxLines(1)
+      .onClick(() => {
+        this.onAutoScheduleChange(this.autoProbeIntervalSec, seconds,
+          this.autoSwitchEnabled);
+      })
+      .accessibilityText('切换冷却时间 ' + autoSchedulePresetLabel(seconds)
+        + (this.autoSwitchCooldownSec === seconds ? '，已选中' : ''))
+  }
+
+  /**
+   * 自动优选巡检 — one collapsed status line; expands into the proactive
+   * switch toggle + two preset chip rows. Every tap applies LIVE (heartbeat
+   * re-arm only, zero kernel restart / zero disconnect).
+   */
+  @Builder
+  autoScheduleCard() {
+    Column({ space: 0 }) {
+      Row({ space: 8 }) {
+        Text('自动优选巡检')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ProxyUiColors.text(this.darkMode))
+          .maxLines(1)
+        Text(autoScheduleStatusText(this.autoProbeIntervalSec,
+          this.autoSwitchCooldownSec, this.autoSwitchEnabled))
+          .fontSize(10)
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+          .maxLines(1)
+          .textAlign(TextAlign.End)
+          .layoutWeight(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.scheduleExpanded ? '收起 ▴' : '调整 ▾')
+          .fontSize(11)
+          .fontColor(ProxyUiColors.primary(this.darkMode))
+          .maxLines(1)
+      }
+      .width('100%')
+      .height(38)
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.scheduleExpanded = !this.scheduleExpanded;
+      })
+      .accessibilityText('自动优选巡检，' + autoScheduleStatusText(this.autoProbeIntervalSec,
+        this.autoSwitchCooldownSec, this.autoSwitchEnabled)
+        + (this.scheduleExpanded ? '，已展开' : '，点按调整'))
+
+      if (this.scheduleExpanded) {
+        Column({ space: 8 }) {
+          ToggleRow({
+            label: '自动择优切换',
+            hint: '发现明显更快邻近节点时无感切换；断线容灾始终开启',
+            isOn: this.autoSwitchEnabled,
+            onToggle: (on: boolean) => {
+              if (on === this.autoSwitchEnabled) {
+                return;
+              }
+              this.onAutoScheduleChange(this.autoProbeIntervalSec,
+                this.autoSwitchCooldownSec, on);
+            }
+          })
+
+          Column({ space: 5 }) {
+            Text('自动测速间隔')
+              .fontSize(11)
+              .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+              .width('100%')
+            Row({ space: 6 }) {
+              ForEach(PROBE_INTERVAL_PRESETS, (seconds: number) => {
+                this.probePresetChip(seconds)
+              }, (seconds: number) => 'p_' + seconds.toString()
+                + (this.autoProbeIntervalSec === seconds ? '_on' : '_off'))
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+
+          Column({ space: 5 }) {
+            Text('切换冷却时间')
+              .fontSize(11)
+              .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+              .width('100%')
+            Row({ space: 6 }) {
+              ForEach(SWITCH_COOLDOWN_PRESETS, (seconds: number) => {
+                this.cooldownPresetChip(seconds)
+              }, (seconds: number) => 'c_' + seconds.toString()
+                + (this.autoSwitchCooldownSec === seconds ? '_on' : '_off'))
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+        }
+        .width('100%')
+        .padding({ top: 2, bottom: 10 })
+        .alignItems(HorizontalAlign.Start)
+      }
+    }
+    .width('100%')
+    .padding({ left: 12, right: 12, top: 2, bottom: 2 })
+    .borderRadius(CARD_RADIUS)
+    .backgroundColor(ProxyUiColors.card(this.darkMode))
+  }
+
   build() {
     Column() {
       // ONE vertical scroll container for the whole tab. A single ListItem
@@ -552,7 +736,11 @@ export struct ProxyTabView {
             onRunOnceNow: () => this.onAutomationRunOnce()
           })
 
-          // NodeExplorerView owns its compact `节点浏览器` + `仅看可用` top
+          // 自动优选巡检 sits between network automation and the node list:
+          // collapsed to one line by default, live-tuning when expanded.
+          this.autoScheduleCard()
+
+          // NodeExplorerView owns its compact `节点列表` + `仅看可用` top
           // row, so this wrapper deliberately renders no duplicate title.
           Column({ space: 8 }) {
             NodeExplorerView({

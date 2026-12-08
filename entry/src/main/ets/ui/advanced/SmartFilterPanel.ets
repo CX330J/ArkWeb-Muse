@@ -21,11 +21,13 @@ import {
 } from '../../contracts/ProxyContracts';
 import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
 import {
+  formatDelayText,
   PROXY_UI_DARK_KEY,
   ProxyUiColors,
   isProxyUiDark,
   screeningPercent,
-  normalizeScoreWeightsSum
+  normalizeScoreWeightsSum,
+  ScreenedNodeBrief
 } from '../proxy/ProxyUiModels';
 import {
   FilterChip,
@@ -92,6 +94,8 @@ export struct SmartFilterPanel {
   @Prop progress: ScreeningProgress = defaultProgress();
   @Prop screeningActive: boolean = false;
   @Prop hasPendingResult: boolean = false;
+  /** Top-3 winners of the last completed screening (empty before any run). */
+  @Prop topNodes: Array<ScreenedNodeBrief> = [];
   @Prop lastError: string = '';
   @Prop saving: boolean = false;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
@@ -100,6 +104,8 @@ export struct SmartFilterPanel {
   onStartScreening: () => void = () => {};
   onCancelScreening: () => void = () => {};
   onApplyResult: () => void = () => {};
+  /** One-tap switch straight to a Top-3 winner. */
+  onApplyScreenedNode: (nodeName: string) => void = () => {};
   onConfigChange: (config: NodeFilterConfig) => void = () => {};
   onSave: () => void = () => {};
 
@@ -251,6 +257,13 @@ export struct SmartFilterPanel {
         .fontWeight(600)
         .fontColor(ProxyUiColors.text(this.darkMode))
 
+      Text('规则（屏蔽地区/倍率/去重）实时作用于代理池；一键筛选测速并推荐最优节点')
+        .fontSize(10)
+        .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+        .width('100%')
+        .maxLines(2)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+
       PrimaryButton({
         label: this.screeningActive ? '停止筛选' : '一键智能筛选',
         // 停止筛选 is destructive: danger tint instead of the primary blue.
@@ -297,6 +310,63 @@ export struct SmartFilterPanel {
         .height(6)
         .color(ProxyUiColors.primary(this.darkMode))
         .backgroundColor(ProxyUiColors.field(this.darkMode))
+
+      // Actionable Top-3 winners: the user can jump straight to a screened
+      // node without opening the explorer and hunting for the name.
+      if (this.topNodes.length > 0) {
+        Column({ space: 6 }) {
+          Text('筛选胜出节点（Top 3）')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(ProxyUiColors.text(this.darkMode))
+            .width('100%')
+
+          ForEach(this.topNodes, (node: ScreenedNodeBrief) => {
+            Row({ space: 8 }) {
+              Column({ space: 2 }) {
+                Text(node.name)
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(ProxyUiColors.text(this.darkMode))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+                Text((node.regionLabel.length > 0 ? node.regionLabel + ' · ' : '')
+                  + formatDelayText(node.delayMs) + ' · 评分 '
+                  + Math.round(node.score).toString())
+                  .fontSize(10)
+                  .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+
+              Button('切到此节点')
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(ProxyUiColors.primary(this.darkMode))
+                .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+                .borderRadius(7)
+                .height(28)
+                .padding({ left: 8, right: 8 })
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                .stateEffect(true)
+                .onClick(() => this.onApplyScreenedNode(node.name))
+                .accessibilityText('切换到筛选胜出节点 ' + node.name)
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+          }, (node: ScreenedNodeBrief) => node.name + '_' + node.delayMs.toString()
+            + '_' + Math.round(node.score).toString())
+        }
+        .width('100%')
+        .padding(8)
+        .borderRadius(8)
+        .backgroundColor(ProxyUiColors.field(this.darkMode))
+        .alignItems(HorizontalAlign.Start)
+      }
 
       if (this.hasPendingResult) {
         Button('应用筛选结果')

@@ -39,7 +39,13 @@ import {
   regionBadgeText,
   nodeSubTagText
 } from './ProxyUiModels';
-import { SegmentedBar, SegmentOption } from './ProxyUiWidgets';
+import {
+  countNodesForBucket,
+  effectiveRegionCode,
+  NodeRowPartition,
+  nodeMatchesListFilter,
+  partitionNodeRows
+} from './NodeListModel';
 /** Flat purity entry the host passes down (Map is not @Prop-friendly). */
 export interface NodePurityEntry {
   nodeName: string;
@@ -51,11 +57,13 @@ class CountryBucket {
   readonly key: string;
   readonly label: string;
   readonly matchCode: string;
+  readonly count: number;
 
-  constructor(key: string, label: string, matchCode: string) {
+  constructor(key: string, label: string, matchCode: string, count: number = 0) {
     this.key = key;
     this.label = label;
     this.matchCode = matchCode;
+    this.count = count;
   }
 }
 
@@ -69,15 +77,7 @@ export enum NodeSortMode {
   NAME = 'name'
 }
 
-/** Sort segments in display order (full-width segmented bar). */
-const SORT_SEGMENTS: Array<SegmentOption> = [
-  new SegmentOption(NodeSortMode.SCORE, '推荐'),
-  new SegmentOption(NodeSortMode.DELAY, '延迟'),
-  new SegmentOption(NodeSortMode.IPURE, '纯净度'),
-  new SegmentOption(NodeSortMode.IPCECE, '稳定性')
-];
-
-/** Maps a segment value back to the typed sort enum. */
+/** Maps a segment value back to the typed sort enum (kept for hosts/tests). */
 export function toNodeSortMode(value: string): NodeSortMode {
   if (value === NodeSortMode.DELAY) {
     return NodeSortMode.DELAY;
@@ -109,9 +109,6 @@ export const NODE_PAGE_STEP: number = 60;
 
 /** Search debounce so filtering never competes with a 120Hz scroll frame. */
 const SEARCH_DEBOUNCE_MS: number = 150;
-
-/** Regions highlighted by dedicated chips; everything else is "其他". */
-const HIGHLIGHTED_REGIONS: Array<string> = ['US', 'JP', 'SG', 'TW', 'HK'];
 
 /**
  * Builds the O(1) purity lookup once per rebuild. Duplicate node names keep
@@ -248,34 +245,18 @@ export function filterAndSortNodes(
   countryKey: string,
   searchText: string,
   availableOnly: boolean,
-  sortMode: NodeSortMode,
-  activeNodeName: string,
+  sortMode: NodeSortMode = NodeSortMode.DELAY,
+  activeNodeName: string = '',
   maxCount: number = NODE_LIST_MAX_COUNT
 ): Array<ProxyNode> {
   const purityByName: Map<string, number> = buildPurityScoreMap(purityEntries);
-  const search: string = searchText.trim().toLowerCase();
   const result: Array<ProxyNode> = [];
   for (let i = 0; i < nodes.length; i++) {
     const node: ProxyNode = nodes[i];
-    if (availableOnly && !node.alive) {
+    // Shared predicate: effective region code (never ''), alias-aware search
+    // (LAX / 东京 / 狮城), and 3-state availability (only delayMs > 0).
+    if (!nodeMatchesListFilter(node, countryKey, searchText, availableOnly)) {
       continue;
-    }
-    if (countryKey !== 'all') {
-      if (countryKey === 'other') {
-        // "其他" = everything outside the five highlighted regions.
-        if (HIGHLIGHTED_REGIONS.indexOf(node.regionCode) >= 0) {
-          continue;
-        }
-      } else if (node.regionCode !== countryKey) {
-        continue;
-      }
-    }
-    if (search.length > 0) {
-      const haystack: string = (node.name + ' ' + node.regionLabel + ' ' + node.type
-        + ' ' + node.server).toLowerCase();
-      if (haystack.indexOf(search) < 0) {
-        continue;
-      }
     }
     result.push(node);
   }
@@ -388,21 +369,23 @@ export struct NodeExplorerView {
   @State @Watch('onFilterChanged') debouncedSearch: string = '';
   @State @Watch('onFilterChanged') countryKey: string = 'all';
   @State @Watch('onFilterChanged') availableOnly: boolean = false;
-  @State @Watch('onFilterChanged') sortMode: NodeSortMode = NodeSortMode.SCORE;
+  /**
+   * Latency-first is the ONLY ordering now. The enum and the pure sort helper
+   * stay exported for hosts/tests, but the UI no longer exposes a selector.
+   */
+  @State @Watch('onFilterChanged') sortMode: NodeSortMode = NodeSortMode.DELAY;
   /** Row count after filtering, mirrored from the data source for the empty state. */
   @State resultCount: number = 0;
-  /** Number of rows currently rendered (grows by NODE_PAGE_STEP on demand). */
+  /** Number of primary rows currently rendered (grows by NODE_PAGE_STEP). */
   @State visibleCount: number = NODE_PAGE_INITIAL;
-
-  private buckets: Array<CountryBucket> = [
-    new CountryBucket('all', '全部', ''),
-    new CountryBucket('US', '美国', 'US'),
-    new CountryBucket('JP', '日本', 'JP'),
-    new CountryBucket('SG', '新加坡', 'SG'),
-    new CountryBucket('TW', '台湾', 'TW'),
-    new CountryBucket('HK', '香港', 'HK'),
-    new CountryBucket('other', '其他', '')
-  ];
+  /** Timed-out rows (`delayMs === 0`) kept out of the primary list. */
+  @State timedOutRows: Array<ProxyNode> = [];
+  /** Timed-out drawer expanded? Collapsed by default = calm, short list. */
+  @State showTimedOut: boolean = false;
+  /** Rendered timed-out window while expanded (bounded for 50+ timeouts). */
+  @State timedOutVisibleCount: number = NODE_PAGE_INITIAL;
+  /** Region pills with LIVE counts, rebuilt with every filter change. */
+  @State bucketRows: Array<CountryBucket> = [];
 
   private dataSource: NodeExplorerDataSource = new NodeExplorerDataSource();
   /** O(1) purity lookup for row chips, rebuilt alongside the row snapshot. */
@@ -454,24 +437,73 @@ export struct NodeExplorerView {
   private rebuildDataSource(resetWindow: boolean): void {
     this.purityByName = buildPurityScoreMap(this.purityEntries);
     const rows: Array<ProxyNode> = filterAndSortNodes(this.nodes, this.purityEntries,
-      this.countryKey, this.debouncedSearch, this.availableOnly, this.sortMode,
+      this.countryKey, this.debouncedSearch, this.availableOnly, NodeSortMode.DELAY,
       this.activeNodeName, NODE_LIST_MAX_COUNT);
-    this.dataSource.replaceAll(rows);
-    this.resultCount = rows.length;
+    const partition: NodeRowPartition = partitionNodeRows(rows, this.availableOnly);
+    this.dataSource.replaceAll(partition.primaryRows);
+    this.timedOutRows = partition.timedOutRows;
+    this.resultCount = partition.primaryRows.length;
+    this.rebuildBuckets();
     if (resetWindow) {
       this.visibleCount = NODE_PAGE_INITIAL;
+      this.timedOutVisibleCount = NODE_PAGE_INITIAL;
       return;
     }
-    if (this.visibleCount > rows.length) {
+    if (this.visibleCount > partition.primaryRows.length) {
       // Keep at least one page so a later data arrival still renders rows.
-      this.visibleCount = Math.max(NODE_PAGE_INITIAL, rows.length);
+      this.visibleCount = Math.max(NODE_PAGE_INITIAL, partition.primaryRows.length);
     }
+    if (this.timedOutVisibleCount > partition.timedOutRows.length) {
+      this.timedOutVisibleCount = Math.max(NODE_PAGE_INITIAL, partition.timedOutRows.length);
+    }
+  }
+
+  /**
+   * Rebuilds the region pills with LIVE counts. Counts honour the current
+   * search + 仅看可用 state but ignore the selected country (so every pill
+   * shows what tapping it would yield). 英国 / 德国 appear only when > 0.
+   */
+  private rebuildBuckets(): void {
+    const search: string = this.debouncedSearch;
+    const buckets: Array<CountryBucket> = [];
+    buckets.push(new CountryBucket('all', '全部', '',
+      countNodesForBucket(this.nodes, 'all', search, this.availableOnly)));
+    buckets.push(new CountryBucket('HK', '香港', 'HK',
+      countNodesForBucket(this.nodes, 'HK', search, this.availableOnly)));
+    buckets.push(new CountryBucket('TW', '台湾', 'TW',
+      countNodesForBucket(this.nodes, 'TW', search, this.availableOnly)));
+    buckets.push(new CountryBucket('JP', '日本', 'JP',
+      countNodesForBucket(this.nodes, 'JP', search, this.availableOnly)));
+    buckets.push(new CountryBucket('SG', '新加坡', 'SG',
+      countNodesForBucket(this.nodes, 'SG', search, this.availableOnly)));
+    buckets.push(new CountryBucket('KR', '韩国', 'KR',
+      countNodesForBucket(this.nodes, 'KR', search, this.availableOnly)));
+    buckets.push(new CountryBucket('US', '美国', 'US',
+      countNodesForBucket(this.nodes, 'US', search, this.availableOnly)));
+    const gbCount: number = countNodesForBucket(this.nodes, 'GB', search, this.availableOnly);
+    if (gbCount > 0 || this.countryKey === 'GB') {
+      buckets.push(new CountryBucket('GB', '英国', 'GB', gbCount));
+    }
+    const deCount: number = countNodesForBucket(this.nodes, 'DE', search, this.availableOnly);
+    if (deCount > 0 || this.countryKey === 'DE') {
+      buckets.push(new CountryBucket('DE', '德国', 'DE', deCount));
+    }
+    buckets.push(new CountryBucket('other', '其他', '',
+      countNodesForBucket(this.nodes, 'other', search, this.availableOnly)));
+    this.bucketRows = buckets;
   }
 
   /** Grows the rendered window by NODE_PAGE_STEP rows (capped at resultCount). */
   private expandVisibleRows(): void {
     const next: number = this.visibleCount + NODE_PAGE_STEP;
     this.visibleCount = next > this.resultCount ? this.resultCount : next;
+  }
+
+  /** Grows the expanded timed-out drawer window (bounded like the main list). */
+  private expandTimedOutRows(): void {
+    const next: number = this.timedOutVisibleCount + NODE_PAGE_STEP;
+    this.timedOutVisibleCount = next > this.timedOutRows.length
+      ? this.timedOutRows.length : next;
   }
 
   /** Purity chip value for a node, or -1 when no snapshot exists. */
@@ -501,12 +533,14 @@ export struct NodeExplorerView {
    * emoji, or a compact `TW` pill where the CN ROM font has no glyph).
    */
   private regionBadgeFor(node: ProxyNode): NodeRegionBadge {
-    return nodeRegionBadge(node.regionCode, node.name);
+    // Effective code: raw subscription rows often carry '' before parsing /
+    // merge enrichment, and a mis-bucketed row must never fall back to 🌍.
+    return nodeRegionBadge(effectiveRegionCode(node), node.name);
   }
 
   @Builder
   regionPill(bucket: CountryBucket) {
-    Text(bucket.label)
+    Text(bucket.label + ' ' + bucket.count.toString())
       .fontSize(12)
       .fontWeight(this.countryKey === bucket.key ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.countryKey === bucket.key ? '#FFFFFF'
@@ -694,11 +728,22 @@ export struct NodeExplorerView {
       // Compact title row: section title + availability switch on ONE line.
       // ProxyTabView renders no separate title, so this is the only one.
       Row({ space: 8 }) {
-        Text('节点浏览器')
-          .fontSize(13)
-          .fontWeight(600)
-          .fontColor(ProxyUiColors.text(this.darkMode))
-          .layoutWeight(1)
+        Row({ space: 6 }) {
+          Text('节点列表')
+            .fontSize(13)
+            .fontWeight(600)
+            .fontColor(ProxyUiColors.text(this.darkMode))
+            .maxLines(1)
+          Text('按延迟排序')
+            .fontSize(10)
+            .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+            .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+            .borderRadius(6)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .maxLines(1)
+        }
+        .layoutWeight(1)
+        .alignItems(VerticalAlign.Center)
         Text('仅看可用')
           .fontSize(12)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
@@ -730,10 +775,11 @@ export struct NodeExplorerView {
       // Selection-aware keys repaint the affected chips on tap.
       Scroll() {
         Row({ space: 6 }) {
-          ForEach(this.buckets, (bucket: CountryBucket) => {
+          ForEach(this.bucketRows, (bucket: CountryBucket) => {
             this.regionPill(bucket)
           }, (bucket: CountryBucket) =>
-            bucket.key + (this.countryKey === bucket.key ? '_on' : '_off'))
+            bucket.key + '_' + bucket.count.toString()
+              + (this.countryKey === bucket.key ? '_on' : '_off'))
         }
       }
       .scrollable(ScrollDirection.Horizontal)
@@ -743,22 +789,10 @@ export struct NodeExplorerView {
       .height(32)
       .width('100%')
 
-      // Sort selector: a full-width segmented bar flush with the search box
-      // and node cards — no floating, centered chip strip.
-      SegmentedBar({
-        options: SORT_SEGMENTS,
-        selectedValue: this.sortMode,
-        barHeight: 32,
-        segmentFontSize: 11,
-        onSelect: (value: string) => {
-          this.sortMode = toNodeSortMode(value);
-        }
-      })
-
-      // Node rows: a plain paginated Column — NOT a second scroll container.
-      // ProxyTabView already provides the tab's single vertical scroll, so a
-      // nested List here would only add gesture-arena latency.
-      if (this.resultCount === 0) {
+      // Alive rows are latency-first; timed-out rows live in the drawer below.
+      // A plain paginated Column — NOT a second scroll container, because
+      // ProxyTabView already owns the tab's single vertical scroll.
+      if (this.resultCount === 0 && this.timedOutRows.length === 0) {
         Text('暂无节点')
           .fontSize(13)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
@@ -767,6 +801,15 @@ export struct NodeExplorerView {
           .textAlign(TextAlign.Center)
       } else {
         Column({ space: 6 }) {
+          if (this.resultCount === 0 && this.timedOutRows.length > 0) {
+            Text('暂无可用节点')
+              .fontSize(13)
+              .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+              .width('100%')
+              .padding({ top: 14, bottom: 6 })
+              .textAlign(TextAlign.Center)
+          }
+
           ForEach(this.dataSource.slice(0, this.visibleCount), (node: ProxyNode) => {
             this.nodeRow(node)
           }, (node: ProxyNode) => node.name + '_' + node.delayMs.toString() + '_'
@@ -792,6 +835,57 @@ export struct NodeExplorerView {
               .onClick(() => this.expandVisibleRows())
               .accessibilityText('展开更多节点，已显示 ' + this.visibleCount.toString()
                 + ' 个，共 ' + this.resultCount.toString() + ' 个')
+          }
+
+          // Timed-out drawer: collapsed by default so 50 dead nodes never
+          // push the usable list off the first screen.
+          if (!this.availableOnly && this.timedOutRows.length > 0) {
+            Row({ space: 6 }) {
+              Text(this.showTimedOut
+                ? '收起超时节点 ▴'
+                : '已收起 ' + this.timedOutRows.length.toString() + ' 个超时节点 ▾')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+                .maxLines(1)
+                .layoutWeight(1)
+            }
+            .width('100%')
+            .height(36)
+            .padding({ left: 10, right: 10 })
+            .borderRadius(8)
+            .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+            .alignItems(VerticalAlign.Center)
+            .onClick(() => {
+              this.showTimedOut = !this.showTimedOut;
+            })
+            .accessibilityText(this.showTimedOut
+              ? '收起超时节点' : '展开 ' + this.timedOutRows.length.toString() + ' 个超时节点')
+
+            if (this.showTimedOut) {
+              ForEach(this.timedOutRows.slice(0, this.timedOutVisibleCount),
+                (node: ProxyNode) => {
+                  this.nodeRow(node)
+                }, (node: ProxyNode) => 't_' + node.name + '_' + node.delayMs.toString() + '_'
+                  + (this.isRowActive(node.name) ? 'a' : 'i')
+                  + '_' + (this.pingingNodeName === node.name ? 'p' : 'i')
+                  + '_' + this.purityFor(node.name).toString())
+
+              if (this.timedOutVisibleCount < this.timedOutRows.length) {
+                Button('展开更多超时节点 (' + this.timedOutVisibleCount.toString() + ' / '
+                  + this.timedOutRows.length.toString() + ')')
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+                  .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+                  .borderRadius(8)
+                  .height(36)
+                  .width('100%')
+                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                  .stateEffect(true)
+                  .onClick(() => this.expandTimedOutRows())
+              }
+            }
           }
         }
         .width('100%')
