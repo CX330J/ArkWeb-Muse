@@ -21,13 +21,30 @@
  */
 import { common } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { connection } from '@kit.NetworkKit';
 import lazy { http } from '@kit.NetworkKit';
 import lazy { image } from '@kit.ImageKit';
 import lazy { photoAccessHelper } from '@kit.MediaLibraryKit';
 import lazy { fileIo } from '@kit.CoreFileKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { appLogger } from '../core/logging/SafeLogger';
 
 const TAG: string = 'WebContextMenu';
+
+/**
+ * Redacted catch summary: BusinessError numeric code or Error name only.
+ * Image URLs / bearer query params must never reach the system log.
+ */
+function describeCatchError(err: Object): string {
+  const be: BusinessError = err as BusinessError;
+  if (typeof be.code === 'number') {
+    return 'code=' + be.code.toString();
+  }
+  if (err instanceof Error) {
+    return 'name=' + err.name;
+  }
+  return 'unknown';
+}
 
 /** What kind of long-press target the menu should serve. */
 export enum ContextMenuKind {
@@ -51,6 +68,48 @@ export interface ContextMenuItem {
   action: () => void;
 }
 
+/** Routing decision for a network-image save (IP-leak containment). */
+export interface ImageProxyDecision {
+  allow: boolean;
+  useLocalProxy: boolean;
+  proxyPort: number;
+}
+
+/**
+ * Pure image-save proxy policy.
+ *
+ * The image request MUST travel through the app's local Mihomo mixed port:
+ * `http`'s `usingProxy: true` means "system proxy / direct", which leaks the
+ * real IP. Policy:
+ *   - proxyPort > 0        → allow, explicit 127.0.0.1:<port> proxy.
+ *   - required & no port   → fail closed (no socket, no URL in the log).
+ *   - not required, no port→ allow intentional direct mode.
+ */
+export function resolveImageDownloadProxy(proxyRequired: boolean, proxyPort: number): ImageProxyDecision {
+  if (proxyPort > 0) {
+    const throughLocalProxy: ImageProxyDecision = {
+      allow: true,
+      useLocalProxy: true,
+      proxyPort: proxyPort
+    };
+    return throughLocalProxy;
+  }
+  if (proxyRequired) {
+    const failClosed: ImageProxyDecision = {
+      allow: false,
+      useLocalProxy: false,
+      proxyPort: 0
+    };
+    return failClosed;
+  }
+  const intentionalDirect: ImageProxyDecision = {
+    allow: true,
+    useLocalProxy: false,
+    proxyPort: 0
+  };
+  return intentionalDirect;
+}
+
 /**
  * Pure classification of a context-menu target. Mirrors the on-device
  * precedence: EDITABLE beats IMAGE (an image inside a contenteditable),
@@ -72,7 +131,7 @@ export function classifyContextMenu(param: WebContextMenuParam): ContextMenuKind
     }
     return ContextMenuKind.NONE;
   } catch (err) {
-    console.warn(TAG + ' classify failed: ' + JSON.stringify(err));
+    appLogger.warn(TAG, 'classify failed: ' + describeCatchError(err));
     return ContextMenuKind.NONE;
   }
 }
@@ -100,7 +159,7 @@ export function buildContextMenuActions(param: WebContextMenuParam, kind: Contex
         break;
     }
   } catch (err) {
-    console.warn(TAG + ' actions failed: ' + JSON.stringify(err));
+    appLogger.warn(TAG, 'actions failed: ' + describeCatchError(err));
   }
   return actions;
 }
@@ -111,9 +170,28 @@ export function buildContextMenuActions(param: WebContextMenuParam, kind: Contex
  * Call this from inside a SaveButton onClick so the security component's
  * temporary WRITE_IMAGEVIDEO authorization covers the write. Never throws.
  */
-export async function saveNetworkImageToGallery(imageUrl: string, context: common.UIAbilityContext): Promise<boolean> {
+export async function saveNetworkImageToGallery(imageUrl: string, context: common.UIAbilityContext,
+  proxyPort: number = 0, proxyRequired: boolean = false): Promise<boolean> {
   if (imageUrl.length === 0) {
     return false;
+  }
+  // P0-1: `usingProxy: true` means "system proxy", i.e. DIRECT when no system
+  // proxy is set — every image save leaked the real IP. Route explicitly
+  // through 127.0.0.1:<mixedPort>, or fail closed while the proxy is required
+  // but not yet running.
+  const decision: ImageProxyDecision = resolveImageDownloadProxy(proxyRequired, proxyPort);
+  if (!decision.allow) {
+    appLogger.warn(TAG, 'image save refused: proxy required but unavailable');
+    return false;
+  }
+  let proxySetting: boolean | connection.HttpProxy = false;
+  if (decision.useLocalProxy) {
+    const localProxy: connection.HttpProxy = {
+      host: '127.0.0.1',
+      port: decision.proxyPort,
+      exclusionList: []
+    };
+    proxySetting = localProxy;
   }
   let httpInstance: http.HttpRequest | undefined = undefined;
   let pixelMap: image.PixelMap | undefined = undefined;
@@ -129,15 +207,15 @@ export async function saveNetworkImageToGallery(imageUrl: string, context: commo
       connectTimeout: 60000,
       readTimeout: 60000,
       expectDataType: http.HttpDataType.ARRAY_BUFFER,
-      usingProxy: true
+      usingProxy: proxySetting
     });
     if (response.responseCode !== http.ResponseCode.OK) {
-      console.error(TAG + ' http status ' + response.responseCode);
+      appLogger.error(TAG, 'http status ' + response.responseCode.toString());
       return false;
     }
     const imageData: ArrayBuffer = response.result as ArrayBuffer;
     if (!imageData || imageData.byteLength === 0) {
-      console.error(TAG + ' empty image body');
+      appLogger.error(TAG, 'empty image body');
       return false;
     }
     // Re-encode through PixelMap → JPEG: gallery assets need a concrete format.
@@ -153,43 +231,42 @@ export async function saveNetworkImageToGallery(imageUrl: string, context: commo
     await fileIo.write(file.fd, packed);
     return true;
   } catch (err) {
-    const be: BusinessError = err as BusinessError;
-    console.error(TAG + ' save image failed: ' + be.code + ', ' + be.message);
+    appLogger.error(TAG, 'save image failed: ' + describeCatchError(err));
     return false;
   } finally {
     if (fileFd >= 0) {
       try {
         await fileIo.close(fileFd);
       } catch (err) {
-        console.warn(TAG + ' close fd failed: ' + JSON.stringify(err));
+        appLogger.warn(TAG, 'close fd failed: ' + describeCatchError(err));
       }
     }
     if (pixelMap !== undefined) {
       try {
         await pixelMap.release();
       } catch (err) {
-        console.warn(TAG + ' release pixelMap failed: ' + JSON.stringify(err));
+        appLogger.warn(TAG, 'release pixelMap failed: ' + describeCatchError(err));
       }
     }
     if (imageSource !== undefined) {
       try {
         await imageSource.release();
       } catch (err) {
-        console.warn(TAG + ' release imageSource failed: ' + JSON.stringify(err));
+        appLogger.warn(TAG, 'release imageSource failed: ' + describeCatchError(err));
       }
     }
     if (imagePackerApi !== undefined) {
       try {
         await imagePackerApi.release();
       } catch (err) {
-        console.warn(TAG + ' release packer failed: ' + JSON.stringify(err));
+        appLogger.warn(TAG, 'release packer failed: ' + describeCatchError(err));
       }
     }
     if (httpInstance !== undefined) {
       try {
         httpInstance.destroy();
       } catch (err) {
-        console.warn(TAG + ' destroy http failed: ' + JSON.stringify(err));
+        appLogger.warn(TAG, 'destroy http failed: ' + describeCatchError(err));
       }
     }
   }
@@ -204,8 +281,7 @@ export async function copyTextToPasteboard(text: string): Promise<void> {
     const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
     await pasteboard.getSystemPasteboard().setData(data);
   } catch (err) {
-    const be: BusinessError = err as BusinessError;
-    console.error(TAG + ' copy failed: ' + be.code + ', ' + be.message);
+    appLogger.error(TAG, 'copy failed: ' + describeCatchError(err));
   }
 }
 
@@ -218,13 +294,22 @@ export async function copyTextToPasteboard(text: string): Promise<void> {
 @Component
 export struct WebContextMenuView {
   /** Classification driving which rows are shown. */
-  @Prop kind: ContextMenuKind = ContextMenuKind.NONE;
+  @Prop @Watch('onMenuInputsChanged') kind: ContextMenuKind = ContextMenuKind.NONE;
   /** Host-derived action payloads (see buildContextMenuActions). */
-  @Prop copyText: string = '';
-  @Prop navigateUrl: string = '';
+  @Prop @Watch('onMenuInputsChanged') copyText: string = '';
+  @Prop @Watch('onMenuInputsChanged') navigateUrl: string = '';
   @Prop saveImageUrl: string = '';
   /** Dark-mode aware colors. */
   @Prop isDark: boolean = false;
+  /**
+   * Live Mihomo mixed port (0 = proxy not running). Wired by the host so the
+   * image save goes through 127.0.0.1:<mixedPort> instead of DIRECT.
+   */
+  @Prop proxyPort: number = 0;
+  /** When true, an unavailable proxy refuses the save (fail closed). */
+  @Prop proxyRequired: boolean = false;
+  /** Menu rows built once per input change instead of twice per build(). */
+  private cachedItems: Array<ContextMenuItem> = [];
   /** Live result handle from OnContextMenuShowEvent.result. */
   menuResult: WebContextMenuResult | null = null;
   /** Host callbacks (navigation + toasts). */
@@ -234,6 +319,19 @@ export struct WebContextMenuView {
   };
   /** Ability context used for the gallery write. */
   hostContext: common.UIAbilityContext | null = null;
+
+  aboutToAppear(): void {
+    this.rebuildVisibleItems();
+  }
+
+  /** @Watch hook for kind/copyText/navigateUrl: keeps the cache coherent. */
+  private onMenuInputsChanged(): void {
+    this.rebuildVisibleItems();
+  }
+
+  private rebuildVisibleItems(): void {
+    this.cachedItems = this.visibleItems();
+  }
 
   private menuBg(): string {
     return this.isDark ? '#262626' : '#FFFFFF';
@@ -255,7 +353,7 @@ export struct WebContextMenuView {
     try {
       this.menuResult.closeContextMenu();
     } catch (err) {
-      console.warn(TAG + ' closeContextMenu failed: ' + JSON.stringify(err));
+      appLogger.warn(TAG, 'closeContextMenu failed: ' + describeCatchError(err));
     }
   }
 
@@ -264,7 +362,7 @@ export struct WebContextMenuView {
       try {
         edit();
       } catch (err) {
-        console.warn(TAG + ' web edit failed: ' + JSON.stringify(err));
+        appLogger.warn(TAG, 'web edit failed: ' + describeCatchError(err));
       }
     }
     this.closeMenu();
@@ -358,18 +456,19 @@ export struct WebContextMenuView {
               this.onSaved(false);
               return;
             }
-            saveNetworkImageToGallery(targetUrl, ctx).then((ok: boolean) => {
-              this.onSaved(ok);
-            });
+            saveNetworkImageToGallery(targetUrl, ctx, this.proxyPort, this.proxyRequired)
+              .then((ok: boolean) => {
+                this.onSaved(ok);
+              });
           })
-        if (this.visibleItems().length > 0) {
+        if (this.cachedItems.length > 0) {
           Divider()
             .color(this.menuDivider())
             .strokeWidth(1)
             .margin({ top: 4, bottom: 4 })
         }
       }
-      ForEach(this.visibleItems(), (item: ContextMenuItem) => {
+      ForEach(this.cachedItems, (item: ContextMenuItem) => {
         Text(item.label)
           .fontSize(14)
           .fontColor(this.menuText())

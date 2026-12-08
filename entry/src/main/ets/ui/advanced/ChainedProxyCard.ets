@@ -41,6 +41,7 @@ import {
   NumberFieldRow,
   ErrorBanner
 } from '../proxy/ProxyUiWidgets';
+import { HUKS_PAYLOAD_PREFIX } from '../../core/security/HuksVault';
 
 /**
  * Protocol segments in display order. `LandingProtocol` has no SS member and
@@ -317,15 +318,43 @@ export struct ChainedProxyCard {
     this.quickImportText = '';
   }
 
-  /** One-line confirmation of the landing persisted on the host. */
-  private savedLandingText(): string {
-    let text: string = '已保存：' + this.config.landing.server + ':'
-      + this.config.landing.port.toString();
-    if (this.config.landing.passwordEncrypted.length > 0
-      || this.config.landing.uuidOrSecretEncrypted.length > 0) {
-      text = text + ' · 密钥已加密';
+  /**
+   * 0 = no secret configured, 1 = plaintext draft not yet persisted,
+   * 2 = HUKS envelope (`huks1:` prefix) persisted by saveChainConfig.
+   */
+  private landingSecretState(): number {
+    const pw: string = this.config.landing.passwordEncrypted;
+    const uuid: string = this.config.landing.uuidOrSecretEncrypted;
+    if (pw.startsWith(HUKS_PAYLOAD_PREFIX) || uuid.startsWith(HUKS_PAYLOAD_PREFIX)) {
+      return 2;
     }
-    return text;
+    if (pw.length > 0 || uuid.length > 0) {
+      return 1;
+    }
+    return 0;
+  }
+
+  /** True while the landing secret is a plaintext draft (not yet encrypted). */
+  private landingSecretIsDraft(): boolean {
+    return this.landingSecretState() === 1;
+  }
+
+  /**
+   * One-line status of the landing. P2-3: `密钥已加密` is only shown when the
+   * persisted secret actually starts with HUKS_PAYLOAD_PREFIX; a plaintext
+   * draft emitted by the editor is labelled as an unsaved draft instead.
+   */
+  private savedLandingText(): string {
+    const location: string = this.config.landing.server + ':'
+      + this.config.landing.port.toString();
+    const state: number = this.landingSecretState();
+    if (state === 1) {
+      return '草稿：' + location + ' · 待保存加密';
+    }
+    if (state === 2) {
+      return '已保存：' + location + ' · 密钥已加密';
+    }
+    return '已保存：' + location;
   }
 
   private setTransitMode(mode: TransitSelectionMode): void {
@@ -360,8 +389,10 @@ export struct ChainedProxyCard {
         Text(this.savedLandingText())
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.success(isProxyUiDark()))
-          .backgroundColor(ProxyUiColors.successSoft(isProxyUiDark()))
+          .fontColor(this.landingSecretIsDraft()
+            ? ProxyUiColors.warn(isProxyUiDark()) : ProxyUiColors.success(isProxyUiDark()))
+          .backgroundColor(this.landingSecretIsDraft()
+            ? ProxyUiColors.warnSoft(isProxyUiDark()) : ProxyUiColors.successSoft(isProxyUiDark()))
           .borderRadius(8)
           .padding({ left: 8, right: 8, top: 3, bottom: 3 })
           .maxLines(1)

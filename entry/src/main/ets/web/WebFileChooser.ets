@@ -139,7 +139,7 @@ export function handleShowFileSelector(event: OnShowFileSelectorEvent, context: 
     } else if (route === FileChooserRoute.PHOTO_PICKER) {
       openPhotoPicker(event);
     } else {
-      openDocumentPicker(event);
+      openDocumentPicker(event, context);
     }
   } catch (err) {
     console.error('picker launch failed: ' + JSON.stringify(err));
@@ -221,8 +221,10 @@ function openPhotoPicker(event: OnShowFileSelectorEvent): void {
 }
 
 /** Generic files → system document picker via picker.DocumentViewPicker. */
-function openDocumentPicker(event: OnShowFileSelectorEvent): void {
-  const docPicker = new picker.DocumentViewPicker();
+function openDocumentPicker(event: OnShowFileSelectorEvent, context: common.UIAbilityContext): void {
+  // API 26 recommended constructor: pass the ability context explicitly
+  // instead of relying on the deprecated zero-arg form.
+  const docPicker = new picker.DocumentViewPicker(context);
   const options = new picker.DocumentSelectOptions();
   options.maxSelectNumber = MAX_SELECT_COUNT;
   docPicker.select(options)

@@ -35,7 +35,6 @@ import {
 } from './ProxyUiModels';
 import { NodeExplorerView, NodePurityEntry } from './NodeExplorerView';
 import { NetworkAutomationCard, defaultAutomationState, defaultNetworkEnv } from './NetworkAutomationCard';
-import { SubscriptionSheet } from './SubscriptionSheet';
 import {
   ErrorBanner,
   GhostButton,
@@ -194,11 +193,8 @@ export struct ProxyTabView {
   onAutomationToggleRule: (ruleId: string, enabled: boolean) => void = () => {};
   onAutomationOverrideToggle: (enabled: boolean) => void = () => {};
   onAutomationRunOnce: () => void = () => {};
-  /** Host-owned subscription manager sheet (Phase 3 wiring). */
+  /** Host-owned subscription manager sheet (Index.ets / SubscriptionSheetHost). */
   onManageSubscriptions: () => void = () => {};
-
-  // ---- sheet --------------------------------------------------------------
-  @State sheetOpen: boolean = false;
 
   private activeSubscription(): SubscriptionRecord | null {
     for (let i = 0; i < this.subscriptions.length; i++) {
@@ -208,17 +204,6 @@ export struct ProxyTabView {
       }
     }
     return null;
-  }
-
-  @Builder
-  sheetBuilder() {
-    SubscriptionSheet({
-      subscriptions: this.subscriptions,
-      activeSubscriptionId: this.snapshot.activeSubscriptionId,
-      onClose: () => {
-        this.sheetOpen = false;
-      }
-    })
   }
 
   @Builder
@@ -475,13 +460,5 @@ export struct ProxyTabView {
     .width('100%')
     .height('100%')
     .backgroundColor(ProxyUiColors.bg(isProxyUiDark()))
-    .bindSheet($$this.sheetOpen, this.sheetBuilder, {
-      height: SheetSize.LARGE,
-      dragBar: true,
-      title: { title: '管理订阅' },
-      onDisappear: () => {
-        this.sheetOpen = false;
-      }
-    })
   }
 }

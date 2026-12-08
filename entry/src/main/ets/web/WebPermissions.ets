@@ -21,6 +21,21 @@ import { common, Permissions, Want } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
 import lazy { abilityAccessCtrl } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { appLogger } from '../core/logging/SafeLogger';
+
+const TAG: string = 'WebPermissions';
+
+/** Redacted catch summary: BusinessError code or Error name only. */
+function describeCatchError(err: Object): string {
+  const be: BusinessError = err as BusinessError;
+  if (typeof be.code === 'number') {
+    return 'code=' + be.code.toString();
+  }
+  if (err instanceof Error) {
+    return 'name=' + err.name;
+  }
+  return 'unknown';
+}
 
 /** Web permission resource names delivered by onPermissionRequest. */
 export const WEB_RESOURCE_AUDIO_CAPTURE: string = 'TYPE_AUDIO_CAPTURE';
@@ -93,8 +108,7 @@ export async function openAppSystemSettings(context: common.UIAbilityContext): P
     };
     await context.startAbility(want);
   } catch (err) {
-    const be: BusinessError = err as BusinessError;
-    console.error('openAppSystemSettings failed: ' + be.code + ', ' + be.message);
+    appLogger.error(TAG, 'openAppSystemSettings failed: ' + describeCatchError(err));
   }
 }
 
@@ -171,7 +185,7 @@ export class WebPermissionCoordinator {
         try {
           event.request.grant(resources);
         } catch (err) {
-          console.error('grant (cached origin) failed: ' + JSON.stringify(err));
+          appLogger.error(TAG, 'grant (cached origin) failed: ' + describeCatchError(err));
         }
         return;
       }
@@ -196,7 +210,7 @@ export class WebPermissionCoordinator {
             try {
               event.request.grant(resources);
             } catch (err) {
-              console.error('grant (allow once) failed: ' + JSON.stringify(err));
+              appLogger.error(TAG, 'grant (allow once) failed: ' + describeCatchError(err));
             }
           } else {
             WebPermissionCoordinator.denyQuietly(event);
@@ -211,7 +225,7 @@ export class WebPermissionCoordinator {
         this.dialogInFlight = false;
       }
     } catch (err) {
-      console.error('handlePermissionRequest failed: ' + JSON.stringify(err));
+      appLogger.error(TAG, 'handlePermissionRequest failed: ' + describeCatchError(err));
       WebPermissionCoordinator.denyQuietly(event);
     }
   }
@@ -220,7 +234,7 @@ export class WebPermissionCoordinator {
     try {
       event.request.deny();
     } catch (err) {
-      console.error('deny failed: ' + JSON.stringify(err));
+      appLogger.error(TAG, 'deny failed: ' + describeCatchError(err));
     }
   }
 
@@ -260,7 +274,7 @@ export class WebPermissionCoordinator {
         }
       }
     } catch (err) {
-      console.error('checkAccessTokenSync failed: ' + JSON.stringify(err));
+      appLogger.error(TAG, 'checkAccessTokenSync failed: ' + describeCatchError(err));
       allGranted = false;
     }
     if (allGranted) {
@@ -275,7 +289,7 @@ export class WebPermissionCoordinator {
       }
       return true;
     } catch (err) {
-      console.error('requestPermissionsFromUser failed: ' + JSON.stringify(err));
+      appLogger.error(TAG, 'requestPermissionsFromUser failed: ' + describeCatchError(err));
       return false;
     }
   }
@@ -302,7 +316,7 @@ export class WebPermissionCoordinator {
         await uiContext.getPromptAction().showDialog(options);
       return result.index;
     } catch (err) {
-      console.error('showDialog failed: ' + JSON.stringify(err));
+      appLogger.error(TAG, 'showDialog failed: ' + describeCatchError(err));
       return -1;
     }
   }
