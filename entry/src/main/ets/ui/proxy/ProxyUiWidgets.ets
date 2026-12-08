@@ -578,6 +578,7 @@ export struct PrimaryButton {
       .borderRadius(8)
       .height(36)
       .width('100%')
+      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
       .enabled(this.isEnabled)
       .accessibilityText(this.label + (this.isEnabled ? '' : '，不可用'))
       .onClick(() => this.onButtonClick())
@@ -599,8 +600,11 @@ export struct GhostButton {
       .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
       .borderRadius(8)
       .height(32)
-      .constraintSize({ minWidth: 32 })
+      .constraintSize({ minWidth: 44 })
       .padding({ left: 12, right: 12 })
+      // Visual height stays compact; the hit target reaches 44vp.
+      .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
+      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
       .enabled(this.isEnabled)
       .accessibilityText(this.label + (this.isEnabled ? '' : '，不可用'))
       .onClick(() => this.onButtonClick())
@@ -621,8 +625,10 @@ export struct DangerGhostButton {
       .backgroundColor(ProxyUiColors.dangerSoft(this.darkMode))
       .borderRadius(8)
       .height(32)
-      .constraintSize({ minWidth: 32 })
+      .constraintSize({ minWidth: 44 })
       .padding({ left: 12, right: 12 })
+      .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
+      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
       .onClick(() => this.onButtonClick())
   }
 }

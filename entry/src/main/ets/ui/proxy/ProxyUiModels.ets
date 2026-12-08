@@ -17,6 +17,7 @@ import {
   LandingProtocol,
   ScoreWeights
 } from '../../contracts/ProxyContracts';
+import { getPalette, Palette } from '../theme/DesignTokens';
 
 // ---------------------------------------------------------------------------
 // Network automation view-model types (mirror of NetworkAutomationContracts)
@@ -93,40 +94,49 @@ export function setProxyUiDark(dark: boolean): void {
 // ProxyUiColors — pragmatic light/dark palette helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Pragmatic proxy palette. Every NEUTRAL text / surface / border token
+ * delegates to `DesignTokens`, so 多开账号 / 代理网络 / 高级代理 render as ONE
+ * cohesive HarmonyOS 7 system instead of three slightly different grays.
+ */
 export class ProxyUiColors {
+  private static palette(dark: boolean): Palette {
+    return getPalette(dark);
+  }
+
   /** Page background. */
   static bg(dark: boolean): string {
-    return dark ? '#111317' : '#F4F5F7';
+    return ProxyUiColors.palette(dark).bgPage;
   }
 
   /** Card surface. */
   static card(dark: boolean): string {
-    return dark ? '#1B1E24' : '#FFFFFF';
+    return ProxyUiColors.palette(dark).bgCard;
   }
 
   /** Primary body text. */
   static text(dark: boolean): string {
-    return dark ? '#F3F4F6' : '#111827';
+    return ProxyUiColors.palette(dark).textPrimary;
   }
 
   /** Secondary body text. */
   static textSecondary(dark: boolean): string {
-    return dark ? '#9CA3AF' : '#6B7280';
+    return ProxyUiColors.palette(dark).textSecondary;
   }
 
-  /** Tertiary / hint text. */
+  /** Tertiary / hint text (WCAG AA >= 4.5:1 at 11–12sp in both modes). */
   static textTertiary(dark: boolean): string {
-    return dark ? '#6B7280' : '#9CA3AF';
+    return ProxyUiColors.palette(dark).textTertiary;
   }
 
   /** Neutral surface behind idle / stopped status pills. */
   static neutralSurface(dark: boolean): string {
-    return dark ? '#242934' : '#E8ECF2';
+    return ProxyUiColors.palette(dark).bgElevated;
   }
 
   /** Slightly cooler neutral surface behind untested delay pills. */
   static neutralSurfaceAlt(dark: boolean): string {
-    return dark ? '#242934' : '#EDF0F5';
+    return ProxyUiColors.palette(dark).bgElevated;
   }
 
   /** Crisp muted-gray dot for neutral status pills (same in both modes). */
@@ -136,7 +146,7 @@ export class ProxyUiColors {
 
   /** High-contrast neutral pill text. */
   static neutralText(dark: boolean): string {
-    return dark ? '#CBD5E1' : '#475569';
+    return ProxyUiColors.palette(dark).textSecondary;
   }
 
   /** Primary action / enabled accent. */
@@ -151,7 +161,7 @@ export class ProxyUiColors {
 
   /** Hairline separators and card outlines. */
   static divider(dark: boolean): string {
-    return dark ? '#2A2E37' : '#E5E7EB';
+    return ProxyUiColors.palette(dark).border;
   }
 
   /** Success / healthy. */
@@ -186,7 +196,7 @@ export class ProxyUiColors {
 
   /** Input field and chip resting background. */
   static field(dark: boolean): string {
-    return dark ? '#23272F' : '#F4F5F7';
+    return ProxyUiColors.palette(dark).bgElevated;
   }
 
   /** Chip selected background (solid). */
@@ -201,7 +211,7 @@ export class ProxyUiColors {
 
   /** Chip resting background. */
   static chipRest(dark: boolean): string {
-    return dark ? '#23272F' : '#EEF0F3';
+    return ProxyUiColors.palette(dark).bgElevated;
   }
 
   /** Chip resting text. */
@@ -235,7 +245,7 @@ export class ProxyUiColors {
  * former unmeasured-delay gray.
  */
 const NEUTRAL_STATUS_COLORS: Array<string> =
-  ['#9CA3AF', '#6B7280', '#94A3B8', '#B8C0CC', '#64748B', '#475569'];
+  ['#9CA3AF', '#6B7280', '#5B6472', '#94A3B8', '#B8C0CC', '#64748B', '#475569'];
 
 /** True when a status color denotes a neutral idle/untested state. */
 export function isNeutralStatusColor(color: string): boolean {
@@ -374,6 +384,34 @@ export function readableForegroundOn(background: string): string {
   const b: number = linearChannel(rgb[2] / 255);
   const luminance: number = 0.2126 * r + 0.7152 * g + 0.0722 * b;
   return luminance > 0.2 ? '#0B1F12' : '#FFFFFF';
+}
+
+/** WCAG relative luminance of a `#RRGGBB` / `#AARRGGBB` color (-1 = invalid). */
+export function relativeLuminance(color: string): number {
+  const rgb: Array<number> | null = parseHexRgb(color);
+  if (rgb === null) {
+    return -1;
+  }
+  const r: number = linearChannel(rgb[0] / 255);
+  const g: number = linearChannel(rgb[1] / 255);
+  const b: number = linearChannel(rgb[2] / 255);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/**
+ * WCAG 2.x contrast ratio between two colors (1..21). Returns 0 for an
+ * unparseable color so a broken token can never masquerade as passing AA.
+ * Used by unit tests to pin every caption / pill pairing at >= 4.5:1.
+ */
+export function contrastRatio(foreground: string, background: string): number {
+  const fg: number = relativeLuminance(foreground);
+  const bg: number = relativeLuminance(background);
+  if (fg < 0 || bg < 0) {
+    return 0;
+  }
+  const lighter: number = fg > bg ? fg : bg;
+  const darker: number = fg > bg ? bg : fg;
+  return (lighter + 0.05) / (darker + 0.05);
 }
 
 /** True when the text carries at least one CJK / full-width character. */

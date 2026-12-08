@@ -47,6 +47,7 @@ import { clampFabTop, pillRingColor, pillRouteSummary } from '../main/ets/ui/she
 import {
   ProxyTabView,
   defaultSnapshot,
+  heroModeLabel,
   heroNodeText,
   modeLabel,
   modePillBackground
@@ -695,6 +696,14 @@ export default function uiProxyAdvancedHelpersTest() {
       expect(modeLabel(ProxyMode.CHAINED)).assertEqual('链式出口');
       expect(modeLabel(ProxyMode.STANDARD)).assertEqual('普通');
       expect(modeLabel(ProxyMode.DIRECT)).assertEqual('直连');
+      // Dual-mode hero labels: Clash vs Webshare are explicit.
+      expect(heroModeLabel(ProxyMode.STANDARD, false)).assertEqual('普通 · Clash');
+      expect(heroModeLabel(ProxyMode.STANDARD, true)).assertEqual('普通 · Clash');
+      expect(heroModeLabel(ProxyMode.CHAINED, false)).assertEqual('链式出口 · Webshare');
+      expect(heroModeLabel(ProxyMode.CHAINED, true)).assertEqual('链式出口 · Webshare');
+      // 直连 only when no chain is configured; a saved-but-idle chain is explicit.
+      expect(heroModeLabel(ProxyMode.DIRECT, false)).assertEqual('直连');
+      expect(heroModeLabel(ProxyMode.DIRECT, true)).assertEqual('直连 · 链式未启用');
       // CHAINED gets the amber soft pill; STANDARD blue soft; DIRECT neutral.
       expect(modePillBackground(ProxyMode.CHAINED, false))
         .assertEqual(ProxyUiColors.warnSoft(false));

@@ -1,9 +1,10 @@
 /**
  * AccountCard.ets — one multi-account card in the account list (Phase 2C).
  *
- * Compact elevated card (~60vp): fixed-height colored accent bar when active,
- * 32vp avatar badge, name + 当前/无痕 pill, ONE concise metadata line
- * (device model · cookie count) and a 36vp quick-menu button. The accent bar
+ * Compact elevated card (~60vp, unified CARD_RADIUS / CARD_BORDER): fixed-
+ * height colored accent bar when active, 32vp avatar badge, 15sp semibold
+ * name + 当前/无痕 pill, ONE 12sp metadata line (device model · Cookie count)
+ * and a compact quick-menu button with a 44vp hit target. The accent bar
  * deliberately uses a fixed height — a percentage height stretched every card
  * to the full list viewport.
  */
@@ -11,7 +12,8 @@ import { MobileUsFingerprint, MuseAccountProfile, SecChBrandVersion } from '../.
 import {
   Palette,
   SPACE_SM,
-  RADIUS_SM,
+  CARD_RADIUS,
+  CARD_BORDER,
   FONT_CAPTION,
   WEIGHT_SEMI,
   WEIGHT_BOLD,
@@ -61,15 +63,15 @@ export struct AccountCard {
           .borderRadius(2)
           .backgroundColor(this.isActive ? this.profile.accentColor : Color.Transparent)
 
-        // Compact 30vp avatar badge circle.
+        // Compact 32vp avatar badge circle.
         Text(this.profile.badgeText)
           .fontSize(12)
           .fontWeight(WEIGHT_BOLD)
           .fontColor('#FFFFFF')
           .textAlign(TextAlign.Center)
-          .width(30)
-          .height(30)
-          .borderRadius(15)
+          .width(32)
+          .height(32)
+          .borderRadius(16)
           .backgroundColor(this.profile.accentColor)
           .margin({ left: SPACE_SM })
           .accessibilityText('账号徽标 ' + this.profile.badgeText)
@@ -78,7 +80,7 @@ export struct AccountCard {
         Column() {
           Row() {
             Text(this.profile.name)
-              .fontSize(14)
+              .fontSize(15)
               .fontWeight(WEIGHT_SEMI)
               .fontColor(this.palette().textPrimary)
               .maxLines(1)
@@ -115,12 +117,12 @@ export struct AccountCard {
           // One concise metadata line — fingerprint hash & timezone live in
           // the Fingerprint Detail sheet, not on the list card.
           Text('🇺🇸 ' + this.profile.fingerprint.deviceModel + ' · ' +
-            this.profile.cookieCount.toString() + ' Cookies')
-            .fontSize(11)
+            this.profile.cookieCount.toString() + ' 个 Cookie')
+            .fontSize(12)
             .fontColor(this.palette().textSecondary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .margin({ top: 1 })
+            .margin({ top: 2 })
         }
         .alignItems(HorizontalAlign.Start)
         .margin({ left: SPACE_SM })
@@ -135,6 +137,7 @@ export struct AccountCard {
         '，点击切换到该账号')
 
       // Compact 32vp quick-menu button (sibling of the clickable body).
+      // The visual stays compact; the effective hit target is 44vp.
       Text('⋯')
         .fontSize(16)
         .fontWeight(WEIGHT_BOLD)
@@ -142,21 +145,22 @@ export struct AccountCard {
         .textAlign(TextAlign.Center)
         .width(32)
         .height(32)
-        .borderRadius(RADIUS_SM)
+        .borderRadius(8)
         .backgroundColor(this.isActive ? this.palette().bgCard : this.palette().bgElevated)
         .margin({ left: SPACE_SM })
+        .responseRegion({ x: -6, y: -6, width: 44, height: 44 })
         .onClick(() => {
           this.onActionTapped();
         })
         .accessibilityText('账号操作菜单 ' + this.profile.name)
     }
     .width('100%')
-    .constraintSize({ minHeight: 56 })
+    .constraintSize({ minHeight: 60 })
     .padding({ top: 8, bottom: 8, left: 8, right: 6 })
-    .borderRadius(10)
+    .borderRadius(CARD_RADIUS)
     .backgroundColor(this.isActive ? this.palette().bgElevated : this.palette().bgCard)
     .border({
-      width: 0.5,
+      width: CARD_BORDER,
       color: this.isActive ? this.profile.accentColor : this.palette().border
     })
     .clip(true)

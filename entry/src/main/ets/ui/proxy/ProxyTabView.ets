@@ -29,12 +29,14 @@ import {
   formatDelayText,
   delayStatusColor,
   isProxyUiDark,
+  readableForegroundOn,
   toUserFacingProxyError,
   UiNetworkAutomationState,
   UiNetworkEnv,
   UiNetworkAutoAction,
   UiWifiSsidRule
 } from './ProxyUiModels';
+import { CARD_RADIUS } from '../theme/DesignTokens';
 import { NodeExplorerView, NodePurityEntry } from './NodeExplorerView';
 import { NetworkAutomationCard, defaultAutomationState, defaultNetworkEnv } from './NetworkAutomationCard';
 import {
@@ -55,6 +57,23 @@ export function modeLabel(mode: ProxyMode): string {
     return '链式出口';
   }
   return '直连';
+}
+
+/**
+ * Hero-card mode label — spells out the two first-class dual modes:
+ *   STANDARD → `普通 · Clash`          (direct subscription import)
+ *   CHAINED  → `链式出口 · Webshare`   (dedicated 2-hop advanced mode)
+ *   DIRECT   → `直连` ONLY when no chain is configured; a DIRECT runtime
+ *              with a saved chain must never masquerade as plain direct.
+ */
+export function heroModeLabel(mode: ProxyMode, chainConfigured: boolean): string {
+  if (mode === ProxyMode.STANDARD) {
+    return '普通 · Clash';
+  }
+  if (mode === ProxyMode.CHAINED) {
+    return '链式出口 · Webshare';
+  }
+  return chainConfigured ? '直连 · 链式未启用' : '直连';
 }
 
 /** Mode pill background: neutral direct, blue standard, amber chained. */
@@ -130,12 +149,17 @@ function heroDelayBackground(snapshot: ProxySnapshot, dark: boolean): string {
   return delayStatusColor(snapshot.activeDelayMs);
 }
 
-/** Hero delay badge foreground: muted neutral unless a real delay exists. */
+/**
+ * Hero delay badge foreground. The latency fill is the solid band color
+ * (green / amber / orange / red), so the ink must be chosen per fill:
+ * `readableForegroundOn` keeps every pill >= 4.5:1 in BOTH themes (white on
+ * light-mode green/amber was only ~3:1).
+ */
 function heroDelayForeground(snapshot: ProxySnapshot, dark: boolean): string {
   if (snapshot.state !== ProxyRuntimeState.RUNNING || snapshot.activeDelayMs <= 0) {
     return ProxyUiColors.neutralText(dark);
   }
-  return '#FFFFFF';
+  return readableForegroundOn(delayStatusColor(snapshot.activeDelayMs));
 }
 
 /**
@@ -218,6 +242,8 @@ export struct ProxyTabView {
    */
   @Prop chainedEligibleNames: Array<string> = [];
   @Prop isChainedMode: boolean = false;
+  /** True when a dedicated Webshare chain is saved (dual-mode hero label). */
+  @Prop chainConfigured: boolean = false;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   // ---- callbacks ----------------------------------------------------------
@@ -281,13 +307,15 @@ export struct ProxyTabView {
           solid: this.snapshot.state === ProxyRuntimeState.RUNNING
         })
         Blank()
-        Text(modeLabel(this.snapshot.mode))
+        Text(heroModeLabel(this.snapshot.mode, this.chainConfigured))
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
           .fontColor(modeColor(this.snapshot.mode, this.darkMode))
           .backgroundColor(modePillBackground(this.snapshot.mode, this.darkMode))
           .borderRadius(8)
           .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       .width('100%')
 
@@ -348,6 +376,7 @@ export struct ProxyTabView {
           // Zero horizontal padding: the three labels must never clip on a
           // 320-360vp phone.
           .padding({ left: 0, right: 0 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .enabled(this.snapshot.state !== ProxyRuntimeState.STARTING
             && this.snapshot.state !== ProxyRuntimeState.STOPPING)
           .onClick(() => this.onToggleProxy())
@@ -361,6 +390,7 @@ export struct ProxyTabView {
           .height(34)
           .layoutWeight(1)
           .padding({ left: 0, right: 0 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           // Never run two selection passes at once.
           .enabled(!this.autoSelecting && !this.batchTesting)
           .stateEffect(true)
@@ -375,6 +405,7 @@ export struct ProxyTabView {
           .height(34)
           .layoutWeight(1)
           .padding({ left: 0, right: 0 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .enabled(!this.batchTesting && !this.autoSelecting)
           .stateEffect(true)
           .onClick(() => this.onBatchTest())
@@ -409,10 +440,10 @@ export struct ProxyTabView {
     }
     .width('100%')
     .padding(12)
-    .borderRadius(14)
+    .borderRadius(CARD_RADIUS)
     .backgroundColor(ProxyUiColors.card(this.darkMode))
     .accessibilityText('代理主控卡片，状态' + stateText(this.snapshot.state)
-      + '，模式' + modeLabel(this.snapshot.mode))
+      + '，模式' + heroModeLabel(this.snapshot.mode, this.chainConfigured))
   }
 
   @Builder
@@ -509,7 +540,7 @@ export struct ProxyTabView {
           }
           .width('100%')
           .padding(12)
-          .borderRadius(14)
+          .borderRadius(CARD_RADIUS)
           .backgroundColor(ProxyUiColors.card(this.darkMode))
           .alignItems(HorizontalAlign.Start)
 

@@ -139,8 +139,14 @@ import {
   NotificationProfileResolution,
   resolveManualProxyRequirement,
   resolveNotificationTargetProfile,
+  reuseOrRebuildNodeList,
   runBoundedBatch,
-  transitionKeepsProxyRequired
+  shouldPublishWhileHubHidden,
+  stabilizeNames,
+  stabilizeSubscriptions,
+  StableSubscriptionList,
+  transitionKeepsProxyRequired,
+  ProxyUiPublishSignals
 } from './CoordinatorHelpers';
 
 const TAG: string = 'AppCoordinator';
@@ -489,6 +495,13 @@ export class AppCoordinator {
   private initialized: boolean = false;
   private initStarted: boolean = false;
   private pageVisible: boolean = true;
+  /**
+   * Control Hub visibility (pushed by Index.ets). While false the user is
+   * browsing muse.ai in ArkWeb: traffic-only ticks keep updating the internal
+   * snapshot but skip the ArkUI publish entirely, leaving the main thread at
+   * full 120 Hz headroom. Opening the hub republishes immediately.
+   */
+  private hubVisible: boolean = false;
   private switching: boolean = false;
   private currentUrl: string = '';
   private pendingUrl: string = '';
@@ -530,6 +543,12 @@ export class AppCoordinator {
   private activeSubName: string = '';
   private activeSubNodeCount: number = 0;
   private nodes: Array<ProxyNode> = [];
+  /** Last raw pool array the manager exposed (reference identity guard). */
+  private lastLoadedNodesRef: Array<ProxyNode> | null = null;
+  /** Last measured-delay map applied to `nodes` (content guard). */
+  private lastMeasuredDelays: Map<string, number> | null = null;
+  /** Signature backing the last projected subscription array. */
+  private lastSubscriptionsSignature: string = '';
   private purityEntries: Array<NodePurityEntry> = [];
   private batchTesting: boolean = false;
   private batchTestStatusText: string = '';
@@ -605,6 +624,26 @@ export class AppCoordinator {
   /** Latest snapshot (never null). */
   getSnapshot(): AppUiSnapshot {
     return this.snapshot;
+  }
+
+  /**
+   * Control Hub visibility (Index pushes this from its `hubVisible` watch).
+   *
+   * While the hub is closed, background traffic ticks update the internal
+   * snapshot but skip `publish()`. Opening the hub refreshes the projection
+   * and publishes immediately, so the sheet never renders a stale state.
+   */
+  setHubVisible(visible: boolean): void {
+    const wasVisible: boolean = this.hubVisible;
+    this.hubVisible = visible;
+    if (!visible || wasVisible) {
+      return;
+    }
+    this.refreshProxyData();
+    this.refreshGateView();
+    this.publish();
+    // Pick up the counters that changed while the hub was closed.
+    this.refreshTrafficTick();
   }
 
   // --------------------------------------------------------------------------
@@ -738,7 +777,12 @@ export class AppCoordinator {
     this.refreshGateView();
     this.syncBackgroundKeeper(snap.state);
     this.syncTrafficRefresh(snap.state);
-    this.publish();
+    // Hub closed: only a change the edge pill / web host actually paints is
+    // worth a full ArkUI publish. A traffic-only counter tick never is.
+    if (this.hubVisible
+      || shouldPublishWhileHubHidden(this.publishedSignals(), this.liveSignals())) {
+      this.publish();
+    }
   }
 
   /**
@@ -771,6 +815,16 @@ export class AppCoordinator {
     return copy;
   }
 
+  /**
+   * Re-read the manager snapshot into the shell projection.
+   *
+   * STABLE REFERENCES (120 Hz guard): the live-traffic poller runs every 5 s.
+   * A traffic-only tick changes neither the loaded pool reference nor any
+   * measured delay, so `nodes` (and `subscriptions` / `chainedEligibleNames`)
+   * keep their EXACT previous array identities. NodeExplorerView's
+   * `@Watch('nodes')` therefore never fires, and its 228-row filter/sort pass
+   * stays off the scrolling/tapping critical path.
+   */
   private refreshProxyData(): void {
     this.proxySnapshot = this.withActiveSubscription(this.proxyManager.getSnapshot());
     const loadedNodes: Array<ProxyNode> = this.proxyManager.getLoadedNodes();
@@ -778,15 +832,21 @@ export class AppCoordinator {
     // nodes carry delayMs=0, which would otherwise wipe the speed-test column
     // right after the user tested it.
     const measured: Map<string, number> = this.proxyManager.getMeasuredDelays();
-    this.nodes = measured.size > 0
-      ? applyDelaysToNodes(loadedNodes, measured) : loadedNodes.slice();
+    this.nodes = reuseOrRebuildNodeList(this.nodes, this.lastLoadedNodesRef,
+      this.lastMeasuredDelays, loadedNodes, measured);
+    this.lastLoadedNodesRef = loadedNodes;
+    this.lastMeasuredDelays = measured;
     // P1-APP-2/P1-UI-10: live chained-pool membership for row badges and the
     // single-ping eligibility gate. Empty outside CHAINED (fail closed).
-    this.chainedEligibleNames = this.proxyManager.getLiveChainedPlainNames();
+    this.chainedEligibleNames = stabilizeNames(this.chainedEligibleNames,
+      this.proxyManager.getLiveChainedPlainNames());
     const subs: Subscriptions | null = this.subs;
     if (subs !== null) {
-      this.subscriptions = subs.list().slice();
       const active: SubscriptionRecord | null = subs.getActive();
+      const stable: StableSubscriptionList = stabilizeSubscriptions(this.subscriptions,
+        this.lastSubscriptionsSignature, subs.list(), subs.getActiveId());
+      this.subscriptions = stable.records;
+      this.lastSubscriptionsSignature = stable.signature;
       this.activeSubName = active !== null ? active.name : '';
       // The pool can aggregate nodes from several subscriptions (chained
       // fallback pool), so prefer the real loaded node count when present.
@@ -2766,7 +2826,13 @@ export class AppCoordinator {
         const next: ProxySnapshot = copyProxySnapshot(this.proxySnapshot);
         next.traffic = traffic;
         this.proxySnapshot = next;
-        this.publish();
+        // The hero card's traffic counters are the ONLY consumer of this
+        // update. While the hub is closed nobody paints them, so the publish
+        // (and its whole-tree ArkUI diff) is skipped — full 120 Hz headroom
+        // for the ArkWeb surface. setHubVisible(true) republishes on open.
+        if (this.hubVisible) {
+          this.publish();
+        }
       })
       .catch((err: Object): void => {
         this.trafficRefreshInFlight = false;
@@ -2999,6 +3065,57 @@ export class AppCoordinator {
       proxyRequired: this.proxyRequired
     };
     return snap;
+  }
+
+  /** UI signals as of the last PUBLISHED snapshot (hub-closed comparison). */
+  private publishedSignals(): ProxyUiPublishSignals {
+    const snap: AppUiSnapshot = this.snapshot;
+    return this.signalsOf(snap);
+  }
+
+  /** UI signals of the CURRENT live state. */
+  private liveSignals(): ProxyUiPublishSignals {
+    const signals: ProxyUiPublishSignals = {
+      state: this.proxySnapshot.state,
+      mode: this.proxySnapshot.mode,
+      activeNode: this.proxySnapshot.activeNode,
+      activeDelayMs: this.proxySnapshot.activeDelayMs,
+      verifiedExitReady: this.proxySnapshot.verifiedExitReady === true,
+      lastError: this.proxySnapshot.lastError,
+      gateReady: this.proxyGateReady,
+      gateStatusText: this.proxyGateStatusText,
+      gateError: this.proxyGateError,
+      proxyRequired: this.proxyRequired,
+      nodes: this.nodes,
+      subscriptions: this.subscriptions,
+      chainedEligibleNames: this.chainedEligibleNames,
+      autoSelecting: this.autoSelecting,
+      batchTesting: this.batchTesting,
+      pingingNodeName: this.pingingNodeName
+    };
+    return signals;
+  }
+
+  private signalsOf(snap: AppUiSnapshot): ProxyUiPublishSignals {
+    const signals: ProxyUiPublishSignals = {
+      state: snap.proxySnapshot.state,
+      mode: snap.proxySnapshot.mode,
+      activeNode: snap.proxySnapshot.activeNode,
+      activeDelayMs: snap.proxySnapshot.activeDelayMs,
+      verifiedExitReady: snap.proxySnapshot.verifiedExitReady === true,
+      lastError: snap.proxySnapshot.lastError,
+      gateReady: snap.proxyGateReady,
+      gateStatusText: snap.proxyGateStatusText,
+      gateError: snap.proxyGateError,
+      proxyRequired: snap.proxyRequired,
+      nodes: snap.nodes,
+      subscriptions: snap.subscriptions,
+      chainedEligibleNames: snap.chainedEligibleNames,
+      autoSelecting: snap.autoSelecting,
+      batchTesting: snap.batchTesting,
+      pingingNodeName: snap.pingingNodeName
+    };
+    return signals;
   }
 
   private publish(): void {

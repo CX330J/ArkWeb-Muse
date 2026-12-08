@@ -184,13 +184,13 @@ export struct ControlHubSheet {
     }
     // An unmeasured delay must never render a meaningless `0ms`.
     if (this.proxySnapshot.activeDelayMs <= 0) {
-      return this.proxySnapshot.mode === ProxyMode.CHAINED ? '链式 · 已连接' : '代理 · 已连接';
+      return this.proxySnapshot.mode === ProxyMode.CHAINED ? '链式 · 已连接' : '普通 · 已连接';
     }
     const delayText: string = Math.round(this.proxySnapshot.activeDelayMs).toString() + 'ms';
     if (this.proxySnapshot.mode === ProxyMode.CHAINED) {
       return '链式 · ' + delayText;
     }
-    return '代理 · ' + delayText;
+    return '普通 · ' + delayText;
   }
 
   @Builder

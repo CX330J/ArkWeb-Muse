@@ -16,7 +16,13 @@
  *     (active match / valid switch target / deleted-profile fallback).
  */
 
-import { ChainAdvancedConfig, ProxyMode, ProxyNode } from '../contracts/ProxyContracts';
+import {
+  ChainAdvancedConfig,
+  ProxyMode,
+  ProxyNode,
+  ProxyRuntimeState,
+  SubscriptionRecord
+} from '../contracts/ProxyContracts';
 import { MuseAccountProfile } from '../contracts/ProfileContracts';
 
 /** Worker-pool width for batch ping (6 concurrent probes). */
@@ -276,6 +282,178 @@ export function isChainedProbeEligible(mode: ProxyMode, eligibleNames: Array<str
     return true;
   }
   return eligibleNames.indexOf(nodeName) >= 0;
+}
+
+// --------------------------------------------------------------------------
+// stable-reference projections (120Hz churn guards)
+// --------------------------------------------------------------------------
+
+/** Content equality for a string→number Map (null-safe). */
+export function stringNumberMapsEqual(a: Map<string, number> | null,
+  b: Map<string, number> | null): boolean {
+  if (a === null || b === null) {
+    return a === b;
+  }
+  if (a.size !== b.size) {
+    return false;
+  }
+  let equal: boolean = true;
+  a.forEach((value: number, key: string): void => {
+    if (!equal) {
+      return;
+    }
+    if (b.get(key) !== value) {
+      equal = false;
+    }
+  });
+  return equal;
+}
+
+/** Element-wise equality for two string arrays (reference fast path). */
+export function stringArraysEqual(a: Array<string>, b: Array<string>): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * True only when the visible node list must be rebuilt.
+ *
+ * The 5 s live-traffic poller re-reads the manager snapshot; on a traffic-only
+ * tick the loaded pool reference AND every measured delay are unchanged, so
+ * the coordinator keeps the EXACT same `nodes` array. NodeExplorerView's
+ * `@Watch('nodes')` therefore never fires, and its 228-row filter/sort pass
+ * stays off the scrolling/tapping critical path.
+ */
+export function shouldRebuildNodeList(previousLoaded: Array<ProxyNode> | null,
+  previousDelays: Map<string, number> | null,
+  loaded: Array<ProxyNode>, delays: Map<string, number>): boolean {
+  if (previousLoaded !== loaded) {
+    return true;
+  }
+  return !stringNumberMapsEqual(previousDelays, delays);
+}
+
+/**
+ * Identity-preserving node projection: unchanged inputs return the previous
+ * array untouched; a real pool/delay change produces a fresh merged array.
+ */
+export function reuseOrRebuildNodeList(previousNodes: Array<ProxyNode>,
+  previousLoaded: Array<ProxyNode> | null, previousDelays: Map<string, number> | null,
+  loaded: Array<ProxyNode>, delays: Map<string, number>): Array<ProxyNode> {
+  if (!shouldRebuildNodeList(previousLoaded, previousDelays, loaded, delays)) {
+    return previousNodes;
+  }
+  if (delays.size > 0) {
+    return applyDelaysToNodes(loaded, delays);
+  }
+  return loaded.slice();
+}
+
+/**
+ * Stable subscription-list signature. Deliberately excludes `url` (it may
+ * embed a provider token); every field the sheet paints participates.
+ */
+export function subscriptionsSignature(records: Array<SubscriptionRecord>,
+  activeId: string): string {
+  let signature: string = activeId + '|' + records.length.toString();
+  for (let i = 0; i < records.length; i++) {
+    const record: SubscriptionRecord = records[i];
+    signature = signature + '|' + record.id + ':' + record.name + ':'
+      + record.updatedAt.toString() + ':' + record.nodeCount.toString() + ':'
+      + record.updateIntervalHours.toString() + ':' + (record.active ? '1' : '0');
+  }
+  return signature;
+}
+
+/** Subscription projection that keeps the previous array when nothing changed. */
+export interface StableSubscriptionList {
+  records: Array<SubscriptionRecord>;
+  signature: string;
+}
+
+export function stabilizeSubscriptions(previous: Array<SubscriptionRecord>,
+  previousSignature: string, next: Array<SubscriptionRecord>,
+  activeId: string): StableSubscriptionList {
+  const signature: string = subscriptionsSignature(next, activeId);
+  if (signature === previousSignature) {
+    const stable: StableSubscriptionList = { records: previous, signature: signature };
+    return stable;
+  }
+  const changed: StableSubscriptionList = { records: next.slice(), signature: signature };
+  return changed;
+}
+
+/** String-array projection that keeps the previous array when unchanged. */
+export function stabilizeNames(previous: Array<string>, next: Array<string>): Array<string> {
+  if (stringArraysEqual(previous, next)) {
+    return previous;
+  }
+  return next.slice();
+}
+
+/**
+ * UI signals that must still reach the shell while the Control Hub is closed.
+ * Traffic byte counters are deliberately absent: the edge pill never paints
+ * them, so a background traffic tick must cost zero ArkUI state churn.
+ */
+export interface ProxyUiPublishSignals {
+  state: ProxyRuntimeState;
+  mode: ProxyMode;
+  activeNode: string;
+  activeDelayMs: number;
+  verifiedExitReady: boolean;
+  lastError: string;
+  gateReady: boolean;
+  gateStatusText: string;
+  gateError: string;
+  /** Native callers (context menu image save) read this fail-closed flag. */
+  proxyRequired: boolean;
+  nodes: Array<ProxyNode>;
+  subscriptions: Array<SubscriptionRecord>;
+  chainedEligibleNames: Array<string>;
+  autoSelecting: boolean;
+  batchTesting: boolean;
+  pingingNodeName: string;
+}
+
+/** True when a hub-closed snapshot would actually change something visible. */
+export function shouldPublishWhileHubHidden(previous: ProxyUiPublishSignals,
+  next: ProxyUiPublishSignals): boolean {
+  return previous.state !== next.state
+    || previous.mode !== next.mode
+    || previous.activeNode !== next.activeNode
+    || previous.activeDelayMs !== next.activeDelayMs
+    || previous.verifiedExitReady !== next.verifiedExitReady
+    || previous.lastError !== next.lastError
+    || previous.gateReady !== next.gateReady
+    || previous.gateStatusText !== next.gateStatusText
+    || previous.gateError !== next.gateError
+    || previous.proxyRequired !== next.proxyRequired
+    || previous.nodes !== next.nodes
+    || previous.subscriptions !== next.subscriptions
+    || previous.chainedEligibleNames !== next.chainedEligibleNames
+    || previous.autoSelecting !== next.autoSelecting
+    || previous.batchTesting !== next.batchTesting
+    || previous.pingingNodeName !== next.pingingNodeName;
+}
+
+/**
+ * P1-APP-14 recovery predicate: a failed bootstrap must render the retry
+ * surface (not an endless spinner) whenever init never completed and the
+ * coordinator reported a concrete (already redacted) error.
+ */
+export function shouldShowInitRecovery(initialized: boolean, gateError: string): boolean {
+  return !initialized && gateError.trim().length > 0;
 }
 
 /**

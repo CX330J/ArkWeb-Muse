@@ -20,7 +20,10 @@ import {
   SPACE_LG,
   SPACE_XL,
   RADIUS_SM,
+  RADIUS_MD,
   RADIUS_PILL,
+  CARD_RADIUS,
+  CARD_BORDER,
   FONT_CAPTION,
   FONT_BODY_SM,
   WEIGHT_MEDIUM,
@@ -343,9 +346,11 @@ export struct AccountTabView {
           .fontSize(FONT_BODY_SM)
           .fontColor(this.palette().textSecondary)
           .backgroundColor(this.palette().bgElevated)
-          .height(34)
-          .borderRadius(RADIUS_SM)
+          .height(40)
+          .borderRadius(RADIUS_MD)
           .layoutWeight(1)
+          .padding({ left: 0, right: 0 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .onClick(() => {
             this.cancelRename();
           })
@@ -355,9 +360,11 @@ export struct AccountTabView {
           .fontSize(FONT_BODY_SM)
           .fontColor('#FFFFFF')
           .backgroundColor(this.palette().accent)
-          .height(34)
-          .borderRadius(RADIUS_SM)
+          .height(40)
+          .borderRadius(RADIUS_MD)
           .layoutWeight(1)
+          .padding({ left: 0, right: 0 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .margin({ left: SPACE_SM })
           .onClick(() => {
             this.commitRename();
@@ -368,9 +375,9 @@ export struct AccountTabView {
     }
     .width('100%')
     .padding(SPACE_MD)
-    .borderRadius(10)
+    .borderRadius(CARD_RADIUS)
     .backgroundColor(this.palette().bgCard)
-    .border({ width: 0.5, color: this.palette().accent })
+    .border({ width: CARD_BORDER, color: this.palette().accent })
     .alignItems(HorizontalAlign.Start)
   }
 
@@ -449,10 +456,11 @@ export struct AccountTabView {
           .fontWeight(WEIGHT_SEMI)
           .fontColor('#FFFFFF')
           .backgroundColor(this.palette().accent)
-          .height(40)
-          .borderRadius(10)
+          .height(44)
+          .borderRadius(RADIUS_MD)
           .layoutWeight(1)
           .padding({ left: 0, right: 0 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .enabled(!this.createBusy)
           .onClick(() => {
             this.handleCreateProfile();
@@ -464,10 +472,11 @@ export struct AccountTabView {
           .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textPrimary)
           .backgroundColor(this.palette().bgElevated)
-          .height(40)
-          .borderRadius(10)
+          .height(44)
+          .borderRadius(RADIUS_MD)
           .layoutWeight(1)
           .padding({ left: 0, right: 0 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .margin({ left: SPACE_SM })
           .onClick(() => {
             this.onOpenIncognito();
@@ -478,10 +487,11 @@ export struct AccountTabView {
           .fontSize(FONT_BODY_SM)
           .fontColor(this.palette().textPrimary)
           .backgroundColor(this.palette().bgElevated)
-          .height(40)
-          .borderRadius(10)
+          .height(44)
+          .borderRadius(RADIUS_MD)
           .layoutWeight(1)
           .padding({ left: 0, right: 0 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .margin({ left: SPACE_SM })
           .onClick(() => {
             this.onOpenSelfTest();

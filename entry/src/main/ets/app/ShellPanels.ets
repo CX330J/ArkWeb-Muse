@@ -121,6 +121,9 @@ export struct ProxyTabHost {
       chainedEligibleNames: this.ui.chainedEligibleNames,
       isChainedMode: this.ui.proxySnapshot.mode === ProxyMode.CHAINED
         || this.ui.chainConfig.enabled,
+      // Dual-mode hero: STANDARD reads 普通 · Clash, CHAINED reads
+      // 链式出口 · Webshare, DIRECT reads 直连 only without a saved chain.
+      chainConfigured: this.ui.chainConfig.enabled,
       onToggleProxy: (): void => {
         this.coordinator?.toggleProxy(
           this.ui.proxySnapshot.state !== ProxyRuntimeState.RUNNING);

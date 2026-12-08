@@ -50,6 +50,7 @@ import {
   formatPerfLog,
   isMuseOrigin,
   prewarmMuseOrigins,
+  prewarmOrigin,
   resolveLargestContentfulPaintMs,
   shouldBlockUrlForProxyGate,
   shouldPublishProgress
@@ -65,6 +66,8 @@ const TAG: string = 'MuseWebHost';
 const DEFAULT_IN_APP_HOSTS: Array<string> = ['muse.ai', 'www.muse.ai', 'app.muse.ai', 'auth.muse.ai'];
 const HOME_URL: string = 'https://muse.ai';
 const ERROR_PAGE_RAWFILE: string = 'web_error.html';
+/** Modest HTTP/2 socket warm-up once the proxy exit is verified. */
+const POST_GATE_PREWARM_SOCKETS: number = 2;
 /** Sentinel tag used by notifyPayload() so the host can parse JSON. */
 const PAYLOAD_TAG: string = '__payload__';
 /** Stable permission JSON — built once, reused across every re-render. */
@@ -246,6 +249,10 @@ export struct MuseWebHost {
    */
   onProxyGateChanged(): void {
     if (this.proxyGateReady) {
+      // Post-gate socket warm-up: the FIRST TLS/HTTP2 connection to muse.ai
+      // now travels through the verified proxy exit, so it is safe to open.
+      // prepareForPageLoad is individually try/catch'd inside prewarmOrigin.
+      prewarmOrigin(HOME_URL, POST_GATE_PREWARM_SOCKETS);
       prewarmMuseOrigins();
       const shouldLoad: boolean = !this.firstLoadDone || this.needsReloadOnGateOpen;
       this.needsReloadOnGateOpen = false;
@@ -598,6 +605,9 @@ export struct MuseWebHost {
           // cleartext HTTP subresource that a MITM could tamper with.
           .mixedMode(MixedMode.None)
           .zoomAccess(false)
+          // Smooth pinch-zoom composition (API 9+): pinch gestures are
+          // animated by the compositor instead of reflowing on the UI thread.
+          .pinchSmooth(true)
           .geolocationAccess(false)
           // Parse the page's <meta name="viewport"> even when a UA ever lacks
           // the Mobile token: the mobile layout is used immediately instead

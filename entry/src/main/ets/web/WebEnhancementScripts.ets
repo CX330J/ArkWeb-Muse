@@ -5,6 +5,14 @@
  * relies on standard Web platform APIs. The scripts are injected through
  * `runJavaScriptOnDocumentStart` (array-ordered, since API 15) with
  * `ScriptItem.scriptRules` limiting them to the Muse web origins.
+ *
+ * SCROLL-PERF AUDIT (Iteration 3): no snippet below registers a `scroll` /
+ * `mousemove` listener, and no MutationObserver watches `document.body`. The
+ * only observer is bound directly to `<title>` (subtree), with a non-subtree
+ * `<head>` rebind observer and an 800 ms debounce — so long chat-thread
+ * flings never schedule a JS callback. Touch/wheel listeners default to
+ * passive on root targets (SCROLL_PERF_JS), and the hover fix runs only on
+ * touchstart/touchend, never during a scroll frame.
  */
 
 import {

@@ -1,21 +1,24 @@
 /**
  * ChainedProxyCard.ets — plain-language OpenWrt `dialer-proxy` chained exit.
  *
- * Radical simplification for normal users:
- *   - Card 1: `链式出口` master switch + a compact one-line `落地代理`
- *     summary (protocol badge · server:port · encryption tag) that expands
- *     the editor inline only when the user taps `修改`. A saved landing
- *     starts collapsed; an empty landing starts expanded — and the editor
- *     stays reachable even while 链式出口 is OFF so first-time users can
- *     enter `host:port:user:pass` and save BEFORE enabling the chain.
- *   - Card 2: `中转方式` (auto pool vs one pinned node), the `链路检测`
- *     attribution pill, equal-width save/probe buttons and the
- *     default-collapsed `高级参数` drawer.
- *   - Every router-grade knob stays folded into that drawer
- *     (`@State advancedExpanded`).
+ * Radical simplification for normal users — four-step hierarchy:
+ *   1. `链式出口` master switch + the plain-language dual-mode contract
+ *      (ON = strict 2-hop, OFF = standard Clash subscription mode).
+ *   2. `落地代理` card: a compact one-line summary (protocol badge ·
+ *      server:port · encryption tag) that expands the editor only when the
+ *      user taps `修改`. A saved landing starts collapsed; an empty landing
+ *      starts expanded — and the editor stays reachable even while 链式出口
+ *      is OFF so first-time users can enter `host:port:user:pass` and save
+ *      BEFORE enabling the chain.
+ *   3. `中转方式` (auto pool vs one pinned node), the `链路检测` attribution
+ *      pill and equal-width save/probe buttons.
+ *   4. The default-collapsed `高级设置` drawer (容灾池大小 60 / 连续故障阈值 /
+ *      切换冷却时间 / 机场域名直连 / 拒绝海外 QUIC / 严格协议门控 /
+ *      跳过证书验证).
  *
- * Both surfaces are sibling HarmonyOS 7 cards (radius 14 / padding 14 /
- * hairline border) — no nested bordered card-in-card boxes.
+ * Every surface is a sibling HarmonyOS 7 card (unified CARD_RADIUS 14 /
+ * padding 14 / CARD_BORDER 0.5 hairline) — no nested bordered card-in-card
+ * boxes.
  *
  * The full backend engine is untouched: ProxyMode CHAINED ↔ STANDARD,
  * landing exit editor (HTTP / SOCKS5 / VLESS / Trojan), transit pool,
@@ -52,6 +55,7 @@ import {
   ErrorBanner
 } from '../proxy/ProxyUiWidgets';
 import { HUKS_PAYLOAD_PREFIX } from '../../core/security/HuksVault';
+import { CARD_RADIUS, CARD_BORDER } from '../theme/DesignTokens';
 
 /** Local probe feedback auto-clears after this window (ms). */
 const PROBING_TIMEOUT_MS: number = 8000;
@@ -65,8 +69,8 @@ const TRANSIT_PICKER_LIMIT: number = 80;
  * (showing it would silently emit the wrong mihomo proxy type).
  */
 const PROTOCOL_SEGMENTS: Array<SegmentOption> = [
-  new SegmentOption('socks5', 'SOCKS5'),
   new SegmentOption('http', 'HTTP'),
+  new SegmentOption('socks5', 'SOCKS5'),
   new SegmentOption('vless', 'VLESS'),
   new SegmentOption('trojan', 'Trojan')
 ];
@@ -661,6 +665,8 @@ export struct ChainedProxyCard {
           .borderRadius(8)
           .height(38)
           .width(58)
+          .padding({ left: 0, right: 0 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .accessibilityText('解析代理链接')
           .onClick(() => this.runQuickImport())
       }
@@ -786,8 +792,9 @@ export struct ChainedProxyCard {
           .backgroundColor(this.saving ? ProxyUiColors.divider(this.darkMode)
             : ProxyUiColors.chipSelected(this.darkMode))
           .borderRadius(8)
-          .height(36)
+          .height(40)
           .width('100%')
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .enabled(!this.saving)
           .accessibilityText(this.saving ? '正在保存落地代理配置' : '保存落地代理配置')
           .onClick(() => this.saveNow())
@@ -896,8 +903,10 @@ export struct ChainedProxyCard {
           .backgroundColor(this.saving ? ProxyUiColors.divider(this.darkMode)
             : ProxyUiColors.chipSelected(this.darkMode))
           .borderRadius(8)
-          .height(36)
+          .height(40)
           .layoutWeight(1)
+          .padding({ left: 0, right: 0 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .enabled(!this.saving)
           .accessibilityText(this.saving ? '正在保存链式代理配置' : '保存链式代理配置')
           .onClick(() => this.saveNow())
@@ -908,8 +917,10 @@ export struct ChainedProxyCard {
           .fontColor(ProxyUiColors.primary(this.darkMode))
           .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
           .borderRadius(8)
-          .height(36)
+          .height(40)
           .layoutWeight(1)
+          .padding({ left: 0, right: 0 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .enabled(!this.probing && this.proxyRunning)
           .stateEffect(true)
           .accessibilityText(this.probing ? '链路检测中'
@@ -923,7 +934,7 @@ export struct ChainedProxyCard {
         .strokeWidth(0.5)
 
       Row() {
-        Text(this.advancedExpanded ? '高级参数 ▴' : '高级参数 ▾')
+        Text(this.advancedExpanded ? '高级设置 ▴' : '高级设置 ▾')
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.primary(this.darkMode))
@@ -935,9 +946,19 @@ export struct ChainedProxyCard {
       .onClick(() => {
         this.advancedExpanded = !this.advancedExpanded;
       })
-      .accessibilityText(this.advancedExpanded ? '收起高级参数' : '展开高级参数')
+      .accessibilityText(this.advancedExpanded ? '收起高级设置' : '展开高级设置')
 
       if (this.advancedExpanded) {
+        ToggleRow({
+          label: '严格协议门控',
+          hint: '仅允许受支持协议进入链式候选池',
+          isOn: this.config.strictProtocolGate,
+          onToggle: (on: boolean) => {
+            this.config.strictProtocolGate = on;
+            this.emitConfig();
+          }
+        })
+
         ToggleRow({
           label: '跳过证书验证',
           isOn: this.editSkipCertVerify,
@@ -967,6 +988,7 @@ export struct ChainedProxyCard {
 
         NumberFieldRow({
           label: '容灾池大小',
+          hint: '默认 60 路邻近中转',
           fieldValue: this.config.fallbackPoolSize.toString(),
           onFieldChange: (value: string) => {
             this.config.fallbackPoolSize = clampInt(value, 4, 80, 60);
@@ -975,7 +997,8 @@ export struct ChainedProxyCard {
         })
 
         NumberFieldRow({
-          label: '故障阈值',
+          label: '连续故障阈值',
+          hint: '连续失败达到该次数后切换',
           fieldValue: this.config.consecutiveFailThreshold.toString(),
           onFieldChange: (value: string) => {
             this.config.consecutiveFailThreshold = clampInt(value, 1, 5, 3);
@@ -984,7 +1007,8 @@ export struct ChainedProxyCard {
         })
 
         NumberFieldRow({
-          label: '冷却时间',
+          label: '切换冷却时间',
+          hint: '单位：秒',
           fieldValue: this.config.switchCooldownSeconds.toString(),
           onFieldChange: (value: string) => {
             this.config.switchCooldownSeconds = clampInt(value, 60, 3600, 180);
@@ -995,17 +1019,15 @@ export struct ChainedProxyCard {
     }
     .width('100%')
     .padding(14)
-    .borderRadius(14)
+    .borderRadius(CARD_RADIUS)
     .backgroundColor(ProxyUiColors.card(this.darkMode))
-    .border({ width: 0.5, color: ProxyUiColors.divider(this.darkMode) })
+    .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
     .alignItems(HorizontalAlign.Start)
   }
 
   build() {
     Column({ space: 10 }) {
-      // Card 1 — master switch + landing summary/editor. The landing editor
-      // stays reachable while the chain is OFF so first-time setup can be
-      // saved before enabling.
+      // Card 1 — master switch + the dual-mode contract.
       Column({ space: 10 }) {
         Row({ space: 10 }) {
           Text('链式出口')
@@ -1031,6 +1053,16 @@ export struct ChainedProxyCard {
         .width('100%')
         .alignItems(VerticalAlign.Center)
 
+        // Plain-language contract for the dedicated dual mode: CHAINED is a
+        // strict 2-hop exit, OFF is the standard Clash subscription mode.
+        Text('开启后全程强制两跳落地，严禁降级普通单跳；关闭则使用普通 Clash 订阅模式')
+          .fontSize(11)
+          .lineHeight(16)
+          .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+
         if (this.chainEnabled
           && (this.config.landing.server.length === 0 || this.config.landing.port <= 0)) {
           Text('⚠ 请先填写落地代理服务器与端口，否则链式出口无法连接')
@@ -1043,26 +1075,33 @@ export struct ChainedProxyCard {
             .maxLines(2)
             .accessibilityText('警告，落地代理服务器或端口为空')
         }
+      }
+      .width('100%')
+      .padding(14)
+      .borderRadius(CARD_RADIUS)
+      .backgroundColor(ProxyUiColors.card(this.darkMode))
+      .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+      .alignItems(HorizontalAlign.Start)
+      .accessibilityText('链式出口设置卡片')
 
-        Divider()
-          .color(ProxyUiColors.divider(this.darkMode))
-          .strokeWidth(0.5)
-
+      // Card 2 — landing exit. Auto-collapsed to one summary row when saved;
+      // first-time setup starts expanded and stays reachable while OFF.
+      Column() {
         this.landingSection()
       }
       .width('100%')
       .padding(14)
-      .borderRadius(14)
+      .borderRadius(CARD_RADIUS)
       .backgroundColor(ProxyUiColors.card(this.darkMode))
-      .border({ width: 0.5, color: ProxyUiColors.divider(this.darkMode) })
+      .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
       .alignItems(HorizontalAlign.Start)
-      .accessibilityText('链式出口设置卡片')
+      .accessibilityText('落地代理设置卡片')
 
       if (this.lastError.length > 0) {
         ErrorBanner({ message: this.lastError })
       }
 
-      // Card 2 — transit selection, probe verdict, actions, advanced drawer.
+      // Card 3 — transit selection, probe verdict, actions, advanced drawer.
       if (this.chainEnabled) {
         this.transitActionCard()
       }

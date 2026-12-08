@@ -23,6 +23,7 @@ import {
   PrimaryButton,
   FilterChip
 } from './ProxyUiWidgets';
+import { CARD_BORDER, CARD_RADIUS } from '../theme/DesignTokens';
 
 /** Source kind chosen for the add form. */
 enum AddSourceKind {
@@ -300,6 +301,7 @@ export struct SubscriptionSheet {
             .borderRadius(8)
             .height(30)
             .padding({ left: 8, right: 8 })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .enabled(!this.submitting)
             .accessibilityText('更新订阅 ' + record.name)
             .onClick(() => this.beginRefresh(record))
@@ -314,6 +316,7 @@ export struct SubscriptionSheet {
             .borderRadius(8)
             .height(30)
             .padding({ left: 8, right: 8 })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .enabled(!this.submitting)
             .accessibilityText('启用订阅 ' + record.name)
             .onClick(() => this.onActivateSubscription(record.id))
@@ -327,6 +330,7 @@ export struct SubscriptionSheet {
           .borderRadius(8)
           .height(30)
           .padding({ left: 8, right: 8 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .enabled(!this.submitting)
           .accessibilityText('删除订阅 ' + record.name)
           .onClick(() => this.confirmDelete(record))
@@ -335,10 +339,10 @@ export struct SubscriptionSheet {
     }
     .width('100%')
     .padding({ left: 14, right: 10, top: 8, bottom: 8 })
-    .borderRadius(12)
+    .borderRadius(CARD_RADIUS)
     .backgroundColor(ProxyUiColors.field(this.darkMode))
     .border({
-      width: record.id === this.activeSubscriptionId ? 1.5 : 1,
+      width: record.id === this.activeSubscriptionId ? 1 : CARD_BORDER,
       color: record.id === this.activeSubscriptionId ? ProxyUiColors.success(this.darkMode)
         : ProxyUiColors.divider(this.darkMode)
     })
@@ -357,6 +361,8 @@ export struct SubscriptionSheet {
           .fontSize(14)
           .fontColor(ProxyUiColors.primary(this.darkMode))
           .backgroundColor(Color.Transparent)
+          .padding({ left: 8, right: 8 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .accessibilityText('关闭订阅管理')
           .onClick(() => this.onClose())
       }
@@ -398,10 +404,11 @@ export struct SubscriptionSheet {
             .fontWeight(FontWeight.Bold)
             .fontColor(ProxyUiColors.text(this.darkMode))
 
-          // Source chips: URL or paste
+          // Source chips: URL or paste. Labels spell out the accepted formats
+          // so standard Clash imports are self-explanatory.
           Row({ space: 8 }) {
             FilterChip({
-              label: '订阅链接',
+              label: '订阅链接 (Clash)',
               selected: this.addSource === AddSourceKind.URL,
               onChipClick: () => {
                 this.addSource = AddSourceKind.URL;
@@ -409,7 +416,7 @@ export struct SubscriptionSheet {
               }
             })
             FilterChip({
-              label: '粘贴配置',
+              label: '粘贴配置 / 节点',
               selected: this.addSource === AddSourceKind.PASTE,
               onChipClick: () => {
                 this.addSource = AddSourceKind.PASTE;
@@ -418,6 +425,17 @@ export struct SubscriptionSheet {
             })
           }
           .width('100%')
+
+          Text('支持多机场订阅共同纳入合并池，普通代理可直接切换全部节点，'
+            + '链式模式自动从中优选 60 路邻近中转')
+            .fontSize(12)
+            .lineHeight(17)
+            .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+            .maxLines(3)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+            .accessibilityText('订阅导入说明：支持多机场合并池，普通代理可切换全部节点，'
+              + '链式模式自动优选 60 路邻近中转')
 
           TextInput({ placeholder: '订阅名称', text: this.inputName })
             .fontSize(14)
@@ -431,7 +449,7 @@ export struct SubscriptionSheet {
             })
 
           if (this.addSource === AddSourceKind.URL) {
-            TextInput({ placeholder: '订阅链接', text: this.inputUrl })
+            TextInput({ placeholder: 'Clash 订阅链接 (https://…)', text: this.inputUrl })
               .fontSize(14)
               .height(MIN_TOUCH_VP)
               .backgroundColor(ProxyUiColors.field(this.darkMode))
@@ -442,7 +460,7 @@ export struct SubscriptionSheet {
                 this.inputUrl = value;
               })
           } else {
-            TextArea({ placeholder: '粘贴 YAML / 节点 URI', text: this.inputPaste })
+            TextArea({ placeholder: '粘贴 Clash YAML / Base64 / 节点 URI', text: this.inputPaste })
               .fontSize(13)
               .height(120)
               .backgroundColor(ProxyUiColors.field(this.darkMode))

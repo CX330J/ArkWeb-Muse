@@ -16,6 +16,8 @@ export interface Palette {
   border: string;
   textPrimary: string;
   textSecondary: string;
+  /** 11–12sp caption/hint text — guaranteed >= 4.5:1 WCAG AA contrast. */
+  textTertiary: string;
   textMuted: string;
   accent: string;
   success: string;
@@ -31,6 +33,9 @@ const LIGHT_PALETTE: Palette = {
   border: '#E2E6EC',
   textPrimary: '#111827',
   textSecondary: '#4B5563',
+  // #9CA3AF on white is only ~2.5:1; #5B6472 reaches ~6:1 so every 11sp
+  // caption stays readable in sunlight and at 1.2x font scale.
+  textTertiary: '#5B6472',
   textMuted: '#8B95A5',
   accent: '#0A59F7',
   success: '#16A34A',
@@ -46,6 +51,8 @@ const DARK_PALETTE: Palette = {
   border: '#2E3440',
   textPrimary: '#F3F4F6',
   textSecondary: '#B0B8C5',
+  // #6B7280 on the dark page is ~4.1:1; #9CA3AF reaches ~7.3:1.
+  textTertiary: '#9CA3AF',
   textMuted: '#7C8594',
   accent: '#3B82F6',
   success: '#22C55E',
@@ -74,6 +81,11 @@ export const RADIUS_SM: number = 8;
 export const RADIUS_MD: number = 12;
 export const RADIUS_LG: number = 16;
 export const RADIUS_PILL: number = 999;
+
+/** Unified HarmonyOS 7 card radius (vp) shared by all three tabs. */
+export const CARD_RADIUS: number = 14;
+/** Hairline card border width (vp) — crisp in both light and dark mode. */
+export const CARD_BORDER: number = 0.5;
 
 /** Typography scale (vp). */
 export const FONT_CAPTION: number = 11;

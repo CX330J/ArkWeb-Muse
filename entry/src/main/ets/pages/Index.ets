@@ -6,6 +6,7 @@
  */
 import { common } from '@kit.AbilityKit';
 import { AppCoordinator, AppUiSnapshot, buildDefaultAppUiSnapshot } from '../app/AppCoordinator';
+import { shouldShowInitRecovery } from '../app/CoordinatorHelpers';
 import {
   ControlHubModalHost,
   FingerprintSheetHost,
@@ -49,7 +50,8 @@ struct Index {
 
   @State @Watch('onUiChanged') private ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
   @State private webLoadState: WebLoadState = emptyWebLoadState();
-  @State private hubVisible: boolean = false;
+  /** Pushed to the coordinator so hub-closed traffic ticks skip publishes. */
+  @State @Watch('onHubVisibleChanged') private hubVisible: boolean = false;
   @State private hubTab: HubTab = HubTab.ACCOUNTS;
   @State private fpVisible: boolean = false;
   @State private fpProfileId: string = '';
@@ -117,6 +119,11 @@ struct Index {
   }
 
   private onDarkModeChanged(): void { setProxyUiDark(this.isDark); }
+
+  /** Hub opened → coordinator refreshes + publishes the latest projection. */
+  private onHubVisibleChanged(): void {
+    this.coordinator.setHubVisible(this.hubVisible);
+  }
 
   private onDeepLinkChanged(): void {
     if (this.deepLinkUrl.length > 0) {
@@ -219,6 +226,48 @@ struct Index {
     Stack({ alignContent: Alignment.TopEnd }) {
       if (this.ui.initialized) {
         this.webHostBuilder()
+      } else if (shouldShowInitRecovery(this.ui.initialized, this.ui.proxyGateError)) {
+        // P1-APP-14: a failed bootstrap (HUKS / storage / kernel) must never
+        // leave an endless spinner. Show the concrete redacted error and a
+        // retry that re-runs AppCoordinator.init() from scratch.
+        Column({ space: 12 }) {
+          Text('⚠')
+            .fontSize(30)
+            .fontColor(this.isDark ? '#FBBF24' : '#B45309')
+          Text('初始化失败')
+            .fontSize(17)
+            .fontWeight(600)
+            .fontColor(this.isDark ? '#F3F4F6' : '#111827')
+          Text(this.ui.proxyGateError)
+            .fontSize(13)
+            .fontColor(this.isDark ? '#B0B8C5' : '#4B5563')
+            .textAlign(TextAlign.Center)
+            .maxLines(5)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text('安全代理环境尚未就绪，重试后将重新初始化')
+            .fontSize(11)
+            .fontColor(this.isDark ? '#9CA3AF' : '#5B6472')
+            .textAlign(TextAlign.Center)
+            .maxLines(2)
+          Button('重试初始化')
+            .height(40)
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF')
+            .backgroundColor(this.isDark ? '#3B82F6' : '#0A59F7')
+            .borderRadius(20)
+            .padding({ left: 24, right: 24 })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .accessibilityText('重试初始化安全代理环境')
+            .onClick(() => {
+              this.coordinator.retryProxyGate();
+            })
+        }
+        .width('100%').height('100%')
+        .padding({ left: 28, right: 28 })
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .backgroundColor(this.isDark ? '#111317' : '#F4F5F7')
       } else {
         Column() {
           LoadingProgress().width(32).height(32).color(this.isDark ? '#3B82F6' : '#0A59F7')
