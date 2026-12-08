@@ -6,7 +6,7 @@
  * WebPerfBudget, progress-publish coalescing) plus thin try/catch-guarded
  * helpers around verified `webview.WebviewController` APIs
  * (`setBackForwardCacheOptions` WV:4651, static
- * `prepareForPageLoad` WV:3843, static `enableBackForwardCache` WV:4641).
+ * `prepareForPageLoad` WV:3843).
  *
  * Everything in this file is UI-free so the local/ohos Hypium suites can
  * exercise it without an ArkUI tree.
@@ -367,25 +367,6 @@ export function configureControllerPerformance(
   }
 }
 
-/**
- * Enable the engine-level back/forward cache feature flags safely
- * (static, app-global, WV:4641). Call once at web engine setup.
- */
-export function enableEngineBackForwardCache(
-  nativeEmbed: boolean,
-  mediaTakeOver: boolean
-): void {
-  try {
-    const features: webview.BackForwardCacheSupportedFeatures =
-      new webview.BackForwardCacheSupportedFeatures();
-    features.nativeEmbed = nativeEmbed;
-    features.mediaTakeOver = mediaTakeOver;
-    webview.WebviewController.enableBackForwardCache(features);
-  } catch (err) {
-    // Feature flag rejected — non-fatal.
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Memory-pressure → ArkWeb trim bridge
 // (static `trimMemoryByPressureLevel` @since 14, PressureLevel MODERATE=1 /
@@ -696,7 +677,7 @@ export function continueResourceRequest(): WebResourceResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Muse origin guard + scroll-smoothness hint
+// Muse origin guard + OAuth-popup scroll-smoothness hint
 // ---------------------------------------------------------------------------
 
 /** ASCII digits only (port validation). */
@@ -755,7 +736,14 @@ export function isMuseOrigin(rawUrl: string): boolean {
 export const SCROLL_SMOOTHNESS_STYLE_ID: string = '__muse_scroll_opt';
 
 /**
- * Lightweight document-end CSS hint applied on Muse origins only.
+ * Lightweight document-end CSS hint kept for third-party OAuth popups.
+ *
+ * Muse origins no longer call this per page (Iteration 20C): the
+ * document-start `HOVER_FIX_JS` sheet in WebEnhancementScripts already
+ * applies the same overscroll containment at frame 0, so the main host
+ * saves an ArkTS→JS IPC round trip on every load. `WebOAuthSheet` still
+ * injects this script on `onPageEnd` for `accounts.google.com` & co.,
+ * which never receive the document-start sheet.
  *
  * `overscroll-behavior-y: contain` stops the page from chaining vertical
  * overscroll into HarmonyOS edge gestures (back/home), which otherwise
@@ -763,9 +751,9 @@ export const SCROLL_SMOOTHNESS_STYLE_ID: string = '__muse_scroll_opt';
  * NOT alter layout, sticky headers, virtualizers or the bottom nav.
  * `-webkit-tap-highlight-color: transparent` removes the grey tap flash
  * that otherwise repaints a tapped row before its own pressed state runs.
- * The `<style id="__muse_scroll_opt">` guard makes repeated onPageEnd
- * injections idempotent (never duplicates DOM nodes). The IIFE swallows
- * its own errors.
+ * The `<style id="__muse_scroll_opt">` guard makes repeated injections
+ * idempotent (never duplicates DOM nodes). The IIFE swallows its own
+ * errors.
  */
 export function buildScrollSmoothnessScript(): string {
   return '(function(){try{' +

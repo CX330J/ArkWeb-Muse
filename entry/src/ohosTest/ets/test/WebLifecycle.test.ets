@@ -15,6 +15,8 @@ import { AbilityConstant } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import {
   applyWebMemoryTrim,
+  buildScrollSmoothnessScript,
+  SCROLL_SMOOTHNESS_STYLE_ID,
   shouldBlockUrlForProxyGate,
   shouldClearWebRamCache,
   shouldPrewarm,
@@ -343,6 +345,24 @@ export default function webLifecycleTest() {
         expect(WEB_PERF_PROBE_JS.includes('requestAnimationFrame')).assertTrue();
         expect(WEB_PERF_PROBE_JS.includes('MutationObserver')).assertFalse();
         expect(WEB_PERF_PROBE_JS.includes('setInterval')).assertFalse();
+      });
+    });
+
+    // Iteration 20C: MuseWebHost no longer injects the document-end
+    // scroll-smoothness script (HOVER_FIX_JS contains overscroll at
+    // document-start), but the export stays for the third-party OAuth
+    // popup (WebOAuthSheet), which receives no document-start sheet.
+    describe('oauthPopupScrollHintRetained', () => {
+      it('buildScrollSmoothnessScriptStaysExportedForOAuthPopups', 0, () => {
+        const script: string = buildScrollSmoothnessScript();
+        expect(script.includes('overscroll-behavior-y:contain')).assertTrue();
+        expect(script.includes('-webkit-tap-highlight-color:transparent')).assertTrue();
+        expect(script.includes(SCROLL_SMOOTHNESS_STYLE_ID)).assertTrue();
+        expect(SCROLL_SMOOTHNESS_STYLE_ID).assertEqual('__muse_scroll_opt');
+        // Idempotent: repeated popup onPageEnd injections hit the guard
+        // instead of appending a second style node.
+        expect(script.includes('getElementById')).assertTrue();
+        expect(script.includes('<script')).assertFalse();
       });
     });
 

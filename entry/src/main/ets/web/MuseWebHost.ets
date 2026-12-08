@@ -22,7 +22,8 @@
  * - Progress state is published to the parent only on 0/25/50/75/100
  *   crossings, not on every onProgressChange sample.
  * - FCP/FMP/LCP callbacks feed WebPerfTracker and log numeric-only timings.
- * - A document-end CSS hint keeps vertical overscroll inside the page.
+ * - The document-start enhancement sheet keeps vertical overscroll inside
+ *   the page, so no per-page document-end `runJavaScript` IPC is needed.
  * - Remounts (account / incognito / fingerprint switches) immediately enter a
  *   theme-aware startup loading overlay until FCP or page end, so the empty
  *   controller can never expose a dead white surface (Iteration 9H, D1).
@@ -113,7 +114,6 @@ import {
   buildAcceptLanguageHeaders,
   buildNotifyBridgePermission,
   buildProxyGateBlockedResponse,
-  buildScrollSmoothnessScript,
   configureControllerPerformance,
   continueResourceRequest,
   formatPerfLog,
@@ -734,22 +734,6 @@ export struct MuseWebHost {
   }
 
   /**
-   * Inject the idempotent overscroll-containment style on Muse origins only.
-   * Async by design: never blocks the UI thread and failures are invisible.
-   */
-  private applyScrollSmoothnessHint(): void {
-    try {
-      const script: string = buildScrollSmoothnessScript();
-      const pending: Promise<string> = this.controller.runJavaScript(script);
-      pending.catch((): void => {
-        // Page navigated away / CSP refused the style — non-fatal.
-      });
-    } catch (err) {
-      // Controller detached — non-fatal.
-    }
-  }
-
-  /**
    * Arm the 120 Hz window from a hot `<Web>` `onTouch` sample.
    *
    * `touchKind` is the numeric ArkUI `TouchType` (`event.type`). The pure
@@ -1207,11 +1191,12 @@ export struct MuseWebHost {
             if (event.url && isMuseOrigin(event.url)) {
               this.lastRealUrl = event.url;
             }
-            // Document-end smoothness hint on Muse origins only; the IIFE is
-            // idempotent and async so it never blocks the main thread.
-            if (isMuseOrigin(event.url)) {
-              this.applyScrollSmoothnessHint();
-            }
+            // No document-end scroll-hint IPC here (Iteration 20C): the
+            // HOVER_FIX_JS sheet injected by runJavaScriptOnDocumentStart
+            // already applies the overscroll containment on Muse origins at
+            // frame 0. buildScrollSmoothnessScript() stays exported for the
+            // third-party OAuth popup (WebOAuthSheet), which receives no
+            // document-start sheet.
             // Re-warm sockets dropped during an idle tab; debounced. Never
             // while the gate is closed (would open a direct socket).
             if (this.proxyGateReady) {

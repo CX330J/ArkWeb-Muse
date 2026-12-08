@@ -11,9 +11,6 @@ const HTTPS_PREFIX: string = 'https://';
 /** Primary home page loaded by the web host. */
 export const MUSE_HOME_URL: string = 'https://muse.ai';
 
-/** Origins to preconnect during engine warm-up (Phase 2 may extend usage). */
-export const MUSE_PRECONNECT_ORIGINS: string[] = ['https://muse.ai', 'https://auth.muse.ai'];
-
 /** hilog service domain for the whole app ('MU' = 0x4D55). */
 export const APP_LOG_DOMAIN: number = 0x4D55;
 

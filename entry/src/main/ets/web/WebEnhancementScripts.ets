@@ -75,12 +75,13 @@ const THEME_REPORT_TEMPLATE: string =
  *    are zeroed, so a post-tap sticky `:hover` state snaps instead of
  *    animating. This is strictly CSS-only: NO `pointer-events: none`, no
  *    attribute mutation, no listener and no layout write on the click chain.
- *  - Iteration 16A folds the `html,body{overscroll-behavior-y:contain}`
- *    containment (previously only applied at onPageEnd by
- *    buildScrollSmoothnessScript) into this document-start sheet, so
- *    vertical overscroll never chains into HarmonyOS edge gestures from
- *    frame 0 — without an extra post-load `runJavaScript` IPC round trip.
- *    The onPageEnd script stays exported for backward compatibility.
+ *  - Iteration 16A/20C folds the `html,body{overscroll-behavior-y:contain}`
+ *    containment into this document-start sheet, so vertical overscroll
+ *    never chains into HarmonyOS edge gestures from frame 0 — with no
+ *    per-page `runJavaScript` IPC round trip on Muse origins.
+ *    `WebLifecycle.buildScrollSmoothnessScript()` stays exported for the
+ *    third-party OAuth popup origins (`WebOAuthSheet.ets`), which do not
+ *    receive this document-start sheet.
  *
  * The `<style id>` guard makes repeated document-start injections harmless.
  */
