@@ -16,7 +16,8 @@
  * Level mapping:
  *   MODERATE (0)             → UI caches
  *   LOW (1)                  → UI + fingerprint + web back/forward caches
- *   CRITICAL (2)             → everything, including inactive web caches
+ *   CRITICAL (2)             → everything, including inactive web caches and
+ *                              ArkWeb's RAM-only cache (disk/cookies kept)
  *   UI_HIDDEN (3)            → UI caches (hidden UI cannot repaint anyway)
  *   BACKGROUND_MODERATE (4)  → UI + web back/forward caches
  *   BACKGROUND_LOW (5)       → everything except the live WebView
@@ -43,9 +44,9 @@ export enum MemoryTrimSeverity {
 }
 
 /**
- * Structured trim decision. The four `trim*` / `purge*` flags are the only
- * destructive permissions granted; the two `keep*` flags are always true and
- * document the non-negotiable session invariants.
+ * Structured trim decision. The `trim*` / `purge*` / `clear*` flags are the
+ * only destructive permissions granted; the two `keep*` flags are always
+ * true and document the non-negotiable session invariants.
  */
 export interface MemoryTrimPlan {
   /** Raw level that produced this plan. */
@@ -62,6 +63,15 @@ export interface MemoryTrimPlan {
   readonly trimWebBackForwardCache: boolean;
   /** Safe to purge INACTIVE profile web caches (never the live muse.ai one). */
   readonly purgeInactiveWebCaches: boolean;
+  /**
+   * Safe to clear ArkWeb's RAM-only cache (`removeCache(clearRom = false)`).
+   * The persistent disk cache, cookies, localStorage and the live document
+   * all survive; only the in-memory image/JS cache is dropped. Granted for
+   * CRITICAL-class plans only (exactly the plans that already purge inactive
+   * web caches) — MODERATE / LOW / UI_HIDDEN / BACKGROUND_MODERATE never
+   * grant it.
+   */
+  readonly clearRamCache: boolean;
   /** ALWAYS true: the active session's cookies survive every pressure level. */
   readonly keepActiveSessionCookies: boolean;
   /** ALWAYS true: the live muse.ai WebView is never destroyed. */
@@ -82,6 +92,9 @@ function buildPlan(level: AbilityConstant.MemoryLevel, levelName: string,
     trimFingerprintCache: trimFingerprintCache,
     trimWebBackForwardCache: trimWebBackForwardCache,
     purgeInactiveWebCaches: purgeInactiveWebCaches,
+    // RAM-only engine cache flush is granted exactly for CRITICAL-class
+    // plans (the same plans allowed to purge inactive web caches).
+    clearRamCache: purgeInactiveWebCaches,
     keepActiveSessionCookies: true,
     keepLiveMuseWebView: true,
     hasWork: trimUiCaches || trimFingerprintCache || trimWebBackForwardCache

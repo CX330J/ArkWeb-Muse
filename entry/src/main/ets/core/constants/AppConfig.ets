@@ -20,8 +20,14 @@ export const APP_LOG_DOMAIN: number = 0x4D55;
 /** Web engine socket connection timeout in seconds. */
 export const WEB_CONNECTION_TIMEOUT_S: number = 15;
 
-/** Web engine socket idle timeout in seconds (min 30, max 300). */
-export const WEB_SOCKET_IDLE_TIMEOUT_S: number = 300;
+/**
+ * Web engine socket idle timeout in seconds (engine range [30, 300]).
+ * 90 s keeps every active browsing session's HTTP/2 multiplexed sockets
+ * warm while reclaiming idle socket + TLS session buffers 3.3× faster than
+ * the old 300 s ceiling (which held stale sockets across proxy switches
+ * and long chats).
+ */
+export const WEB_SOCKET_IDLE_TIMEOUT_S: number = 90;
 
 /**
  * Validates a URL (typically `want.uri`) for the muse.ai deep-link surface.

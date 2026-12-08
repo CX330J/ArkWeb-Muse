@@ -11,8 +11,12 @@
  * only the import paths differ.
  */
 import { describe, it, expect } from '@ohos/hypium';
+import { AbilityConstant } from '@kit.AbilityKit';
+import { webview } from '@kit.ArkWeb';
 import {
+  applyWebMemoryTrim,
   shouldBlockUrlForProxyGate,
+  shouldClearWebRamCache,
   shouldPrewarm,
   resetPrewarmDebounce,
   prewarmMuseOrigins,
@@ -24,8 +28,15 @@ import {
   prewarmPostGateOrigins,
   resetPostGatePrewarmEpoch,
   MUSE_PERF_LOG_PREFIX,
-  sanitizeMusePerfLine
+  sanitizeMusePerfLine,
+  resolveWebPressureLevel,
+  WEB_RAM_CACHE_CLEAR_ROM
 } from '../../../main/ets/web/WebLifecycle';
+import {
+  MemoryTrimPlan,
+  planForMemoryLevel
+} from '../../../main/ets/core/performance/MemoryPressurePolicy';
+import { WEB_SOCKET_IDLE_TIMEOUT_S } from '../../../main/ets/core/constants/AppConfig';
 import {
   HOVER_FIX_JS,
   ICON_BOOST_JS,
@@ -257,6 +268,97 @@ export default function webLifecycleTest() {
         expect(WEB_PERF_PROBE_JS.includes('requestAnimationFrame')).assertTrue();
         expect(WEB_PERF_PROBE_JS.includes('MutationObserver')).assertFalse();
         expect(WEB_PERF_PROBE_JS.includes('setInterval')).assertFalse();
+      });
+    });
+
+    // Iteration 17C: CRITICAL-class plans grant an ArkWeb RAM-only cache
+    // flush (`removeCache(false)`); MODERATE/LOW never do. The engine
+    // pressure mapping and the tightened idle socket timeout are pinned too.
+    describe('memoryPressureRamCacheFlush', () => {
+      it('ramCacheFlushIsCriticalClassOnly', 0, () => {
+        // Conservative plans never clear the engine RAM cache.
+        expect(shouldClearWebRamCache(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_MODERATE))).assertFalse();
+        expect(shouldClearWebRamCache(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW))).assertFalse();
+        expect(shouldClearWebRamCache(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_UI_HIDDEN))).assertFalse();
+        expect(shouldClearWebRamCache(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_MODERATE))).assertFalse();
+        // CRITICAL-class plans (the ones that already purge inactive web
+        // caches) grant the RAM-only flush.
+        expect(shouldClearWebRamCache(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL))).assertTrue();
+        expect(shouldClearWebRamCache(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL))).assertTrue();
+        expect(shouldClearWebRamCache(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW))).assertTrue();
+      });
+
+      it('clearRamCacheTracksInactiveCachePurgeAtEveryLevel', 0, () => {
+        const levels: Array<AbilityConstant.MemoryLevel> = [
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_MODERATE,
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW,
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL,
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_UI_HIDDEN,
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_MODERATE,
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW,
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL
+        ];
+        for (let i = 0; i < levels.length; i++) {
+          const plan: MemoryTrimPlan = planForMemoryLevel(levels[i]);
+          expect(plan.clearRamCache).assertEqual(plan.purgeInactiveWebCaches);
+        }
+      });
+
+      it('webRamCacheClearRomArgumentIsAlwaysFalse', 0, () => {
+        // removeCache(false) = RAM only; true would wipe the disk cache.
+        expect(WEB_RAM_CACHE_CLEAR_ROM).assertFalse();
+      });
+
+      it('resolveWebPressureLevelMappingIsExact', 0, () => {
+        // UI-only plans must not touch the engine at all.
+        expect(resolveWebPressureLevel(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_MODERATE)) === null).assertTrue();
+        expect(resolveWebPressureLevel(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_UI_HIDDEN)) === null).assertTrue();
+
+        const low: webview.PressureLevel | null = resolveWebPressureLevel(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW));
+        expect(low === webview.PressureLevel.MEMORY_PRESSURE_LEVEL_MODERATE).assertTrue();
+        const bgModerate: webview.PressureLevel | null = resolveWebPressureLevel(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_MODERATE));
+        expect(bgModerate === webview.PressureLevel.MEMORY_PRESSURE_LEVEL_MODERATE).assertTrue();
+
+        const critical: webview.PressureLevel | null = resolveWebPressureLevel(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL));
+        expect(critical === webview.PressureLevel.MEMORY_PRESSURE_LEVEL_CRITICAL).assertTrue();
+        const bgLow: webview.PressureLevel | null = resolveWebPressureLevel(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW));
+        expect(bgLow === webview.PressureLevel.MEMORY_PRESSURE_LEVEL_CRITICAL).assertTrue();
+        const bgCritical: webview.PressureLevel | null = resolveWebPressureLevel(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL));
+        expect(bgCritical === webview.PressureLevel.MEMORY_PRESSURE_LEVEL_CRITICAL).assertTrue();
+      });
+
+      it('applyWebMemoryTrimIsSafeWithoutController', 0, () => {
+        // No live Web component yet (or already torn down): every branch
+        // must no-op safely instead of throwing.
+        applyWebMemoryTrim(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL), null);
+        applyWebMemoryTrim(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_MODERATE), null);
+        applyWebMemoryTrim(planForMemoryLevel(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL), null);
+        expect(true).assertTrue();
+      });
+
+      it('webSocketIdleTimeoutStaysInTightenedRange', 0, () => {
+        // 90 s: inside the engine's [30, 300] clamp and the tightened
+        // [30, 120] budget; reclaims idle socket buffers 3.3× faster.
+        expect(WEB_SOCKET_IDLE_TIMEOUT_S >= 30).assertTrue();
+        expect(WEB_SOCKET_IDLE_TIMEOUT_S <= 120).assertTrue();
+        expect(WEB_SOCKET_IDLE_TIMEOUT_S).assertEqual(90);
       });
     });
   });

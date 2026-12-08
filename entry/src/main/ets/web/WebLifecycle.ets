@@ -413,6 +413,26 @@ export function resolveWebPressureLevel(plan: MemoryTrimPlan): webview.PressureL
 }
 
 /**
+ * `removeCache(clearRom)` argument used by the pressure trim: RAM ONLY.
+ * `false` clears the engine's in-memory cache while leaving the persistent
+ * disk (ROM) cache, cookies and localStorage 100% untouched — never flip
+ * this to `true` on a memory-pressure path.
+ */
+export const WEB_RAM_CACHE_CLEAR_ROM: boolean = false;
+
+/**
+ * True when the plan grants the RAM-only ArkWeb cache flush
+ * (`WebviewController.removeCache(false)`, WV:3610, @since 9).
+ *
+ * The flush is granted exactly for CRITICAL-class plans (`clearRamCache`,
+ * i.e. the same plans that purge inactive engine caches) and never for
+ * MODERATE / LOW / UI_HIDDEN / BACKGROUND_MODERATE.
+ */
+export function shouldClearWebRamCache(plan: MemoryTrimPlan): boolean {
+  return plan.clearRamCache;
+}
+
+/**
  * Apply one evaluated memory trim plan to ArkWeb.
  *
  * - `trimMemoryByPressureLevel` is a STATIC engine-wide call: it trims the
@@ -420,6 +440,11 @@ export function resolveWebPressureLevel(plan: MemoryTrimPlan): webview.PressureL
  * - When `trimWebBackForwardCache` is set, the live controller's BFCache is
  *   additionally tightened to one page / 30 s; the coordinator restores the
  *   defaults after the pressure window.
+ * - When `shouldClearWebRamCache` grants it, the live controller's RAM-only
+ *   cache is flushed via `removeCache(false)`: heavy multi-page image/JS
+ *   cache spikes are reclaimed immediately while the persistent disk cache,
+ *   cookies and login state survive. MODERATE / LOW plans never reach this
+ *   branch.
  * - Every call is individually guarded: a trim must never crash the app.
  */
 export function applyWebMemoryTrim(plan: MemoryTrimPlan,
@@ -434,6 +459,14 @@ export function applyWebMemoryTrim(plan: MemoryTrimPlan,
   }
   if (plan.trimWebBackForwardCache && controller !== null) {
     configureControllerPerformance(controller, BF_CACHE_PRESSURE_SIZE, BF_CACHE_PRESSURE_TTL_SEC);
+  }
+  if (shouldClearWebRamCache(plan) && controller !== null) {
+    try {
+      // RAM only: disk cache, cookies and localStorage stay intact.
+      controller.removeCache(WEB_RAM_CACHE_CLEAR_ROM);
+    } catch (err) {
+      // Controller not attached to a Web component (17100001) — non-fatal.
+    }
   }
 }
 
