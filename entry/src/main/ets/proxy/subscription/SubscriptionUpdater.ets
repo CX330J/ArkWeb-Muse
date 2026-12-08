@@ -30,6 +30,21 @@ export interface UpdateOutcome {
   error?: string;
 }
 
+/**
+ * Optional silent-refresh hooks (all optional so existing call sites and
+ * unit-test signatures stay 100 % source compatible).
+ */
+export interface UpdateHooks {
+  /**
+   * Signature of the live candidate pool BEFORE the fetch. When the signature
+   * after the refresh is identical, `onPoolReload` is skipped entirely: a
+   * provider that returns the same node list must never restart the kernel.
+   */
+  computeSignature?: () => string;
+  /** Called only when the pool actually changed (kernel reload / hot reload). */
+  onPoolReload?: () => Promise<boolean>;
+}
+
 /** Pure due-check (unit-testable): lastFetchAt<=0 means "never fetched". */
 export function subscriptionDue(updatedAt: number, intervalHours: number, now: number): boolean {
   if (updatedAt <= 0) {
@@ -49,7 +64,7 @@ export class SubscriptionUpdater {
    * round was skipped (throttled / busy / nothing due / nothing updated).
    */
   static maybeUpdate(subs: Subscriptions, isBusy: () => boolean,
-    onActiveUpdated: () => Promise<boolean>): Promise<UpdateOutcome | null> {
+    onActiveUpdated: () => Promise<boolean>, hooks?: UpdateHooks): Promise<UpdateOutcome | null> {
     if (SubscriptionUpdater.inFlight !== null) {
       return SubscriptionUpdater.inFlight;
     }
@@ -57,8 +72,9 @@ export class SubscriptionUpdater {
     if (now - SubscriptionUpdater.lastCheckAt < CHECK_THROTTLE_MS) {
       return Promise.resolve(null);
     }
-    const task: Promise<UpdateOutcome | null> = SubscriptionUpdater.run(subs, isBusy, onActiveUpdated)
-      .catch((err: Object) => {
+    const task: Promise<UpdateOutcome | null> =
+      SubscriptionUpdater.run(subs, isBusy, onActiveUpdated, hooks)
+        .catch((err: Object) => {
         // Redacted: exception text may embed the failing subscription URL.
         console.warn(redactUrlSecrets(
           'SubscriptionUpdater: round failed ' + JSON.stringify(err)));
@@ -73,9 +89,11 @@ export class SubscriptionUpdater {
   }
 
   private static async run(subs: Subscriptions, isBusy: () => boolean,
-    onActiveUpdated: () => Promise<boolean>): Promise<UpdateOutcome | null> {
+    onActiveUpdated: () => Promise<boolean>, hooks?: UpdateHooks): Promise<UpdateOutcome | null> {
     await subs.init();
     const now: number = Date.now();
+    const signatureBefore: string = hooks !== undefined && hooks.computeSignature !== undefined
+      ? hooks.computeSignature() : '';
     const records: Array<SubscriptionRecord> = subs.list();
     const due: Array<SubscriptionRecord> = [];
     for (let i = 0; i < records.length; i++) {
@@ -114,9 +132,24 @@ export class SubscriptionUpdater {
       }
     }
     // EVERY saved airport feeds the live merged pool, so a successful update
-    // of ANY subscription (not just the active one) needs a kernel reload.
+    // of ANY subscription (not just the active one) needs a kernel reload —
+    // but ONLY when the real candidate pool actually changed. An identical
+    // node list skips the reload entirely (zero disconnect).
     if (updatedAny) {
-      const restarted: boolean = await onActiveUpdated();
+      const signatureAfter: string = hooks !== undefined && hooks.computeSignature !== undefined
+        ? hooks.computeSignature() : '';
+      const unchanged: boolean = hooks !== undefined && hooks.computeSignature !== undefined &&
+        signatureBefore === signatureAfter;
+      if (unchanged) {
+        return {
+          updated: true,
+          subscriptionId: activeId,
+          error: errorText.length > 0 ? errorText : undefined
+        };
+      }
+      const reload: () => Promise<boolean> = hooks !== undefined && hooks.onPoolReload !== undefined
+        ? hooks.onPoolReload : onActiveUpdated;
+      const restarted: boolean = await reload();
       if (!restarted) {
         errorText = errorText.length > 0 ? errorText : 'kernel reload after update failed';
       }

@@ -132,12 +132,12 @@ export struct MuseWebHost {
   @Prop inAppHosts: Array<string> = DEFAULT_IN_APP_HOSTS;
 
   /**
-   * Fail-closed proxy gate. Defaults to `true` so existing callers compile
-   * unchanged; Wave 1B passes the live ProxyManager state from AppCoordinator.
-   * While `false`, every http(s) load is hard-blocked and a native gate
-   * overlay replaces the web surface (zero direct-connection IP leak).
+   * Fail-closed proxy gate. Defaults to `false` (CLOSED) so a caller that
+   * forgets to wire it can never leak a direct connection; ShellPanels always
+   * passes the live AppCoordinator value. While `false`, every http(s) load is
+   * hard-blocked and a native gate overlay replaces the web surface.
    */
-  @Prop @Watch('onProxyGateChanged') proxyGateReady: boolean = true;
+  @Prop @Watch('onProxyGateChanged') proxyGateReady: boolean = false;
   /** Localized status line shown while the gate is acquiring a proxy. */
   @Prop proxyGateStatusText: string = '正在建立安全代理链路…';
   /** Non-empty = gate failed; the overlay switches to the error variant. */

@@ -253,6 +253,15 @@ export interface ProxySnapshot {
   traffic: ProxyTraffic;
   attribution: HopAttributionResult;
   lastError: string;
+  /**
+   * Fail-closed exit verification: true ONLY after the booted kernel has a
+   * reachable, measured exit (node or 2-hop chain). ArkWeb / OAuth must stay
+   * hard-gated until this flips true, so a half-booted runtime can never leak
+   * a direct connection.
+   */
+  verifiedExitReady?: boolean;
+  /** Human-readable reason the gate is still closed (empty when ready). */
+  gateReason?: string;
 }
 
 /**

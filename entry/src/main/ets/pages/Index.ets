@@ -158,7 +158,12 @@ struct Index {
       closeOverlayTick: this.closeOverlayTick,
       coordinator: this.coordinator,
       onLoadStateChange: (state: WebLoadState): void => { this.webLoadState = state; },
-      onOverlayChange: (open: boolean): void => { this.overlayOpen = open; }
+      onOverlayChange: (open: boolean): void => { this.overlayOpen = open; },
+      // Gate overlay "代理设置" jumps straight to the Control Hub PROXY tab.
+      onOpenProxySettings: (): void => {
+        this.hubTab = HubTab.PROXY;
+        this.hubVisible = true;
+      }
     })
   }
 

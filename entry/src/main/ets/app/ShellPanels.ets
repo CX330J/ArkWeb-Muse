@@ -107,6 +107,8 @@ export struct ProxyTabHost {
       activeSubscriptionName: this.ui.activeSubName,
       activeSubscriptionNodeCount: this.ui.activeSubNodeCount,
       batchTesting: this.ui.batchTesting,
+      autoSelecting: this.ui.autoSelecting,
+      pingingNodeName: this.ui.pingingNodeName,
       nodes: this.ui.nodes,
       purityEntries: this.ui.purityEntries,
       automationState: this.ui.automationState,
@@ -460,6 +462,10 @@ export struct OAuthSheetHost {
   @Prop popupUrl: string = '';
   /** True for plain links: the sheet loads popupUrl itself on attach. */
   @Prop loadUrlOnAttach: boolean = false;
+  /** Fingerprint + WebRTC-shield scripts so OAuth never sees the real device. */
+  @Prop documentStartScripts: Array<ScriptItem> = [];
+  /** Fail-closed gate: no OAuth request may leave before the exit is ready. */
+  @Prop proxyGateReady: boolean = false;
   /** Plain (non-@Prop) so the EXACT controller reference reaches the Web. */
   popupController: webview.WebviewController = new webview.WebviewController();
   onClose: () => void = (): void => {
@@ -474,6 +480,8 @@ export struct OAuthSheetHost {
       userAgentMetadata: buildArkWebUserAgentMetadata(this.fingerprint),
       isIncognito: this.isIncognito,
       isDark: this.isDark,
+      documentStartScripts: this.documentStartScripts,
+      proxyGateReady: this.proxyGateReady,
       onRequestClose: (): void => {
         this.onClose();
       }
@@ -627,6 +635,9 @@ export struct MuseWebHostPanel {
   };
   onOverlayChange: (open: boolean) => void = (open: boolean): void => {
   };
+  /** Gate overlay "代理设置": opens the Control Hub on its PROXY tab. */
+  onOpenProxySettings: () => void = (): void => {
+  };
 
   @State private oauthVisible: boolean = false;
   @State private oauthUrl: string = '';
@@ -778,6 +789,8 @@ export struct MuseWebHostPanel {
         popupUrl: this.oauthUrl,
         loadUrlOnAttach: this.oauthLoadOnAttach,
         popupController: this.oauthController,
+        documentStartScripts: this.ui.documentStartScripts,
+        proxyGateReady: this.ui.proxyGateReady,
         onClose: (): void => {
           this.oauthVisible = false;
           this.onOverlayChange(false);
@@ -816,6 +829,15 @@ export struct MuseWebHostPanel {
           initialUrl: this.ui.activeProfile.lastUrl.length > 0
             ? this.ui.activeProfile.lastUrl : MUSE_HOME_URL,
           documentStartScripts: this.ui.documentStartScripts,
+          proxyGateReady: this.ui.proxyGateReady,
+          proxyGateStatusText: this.ui.proxyGateStatusText,
+          proxyGateError: this.ui.proxyGateError,
+          onRetryProxyGate: (): void => {
+            this.coordinator?.retryProxyGate();
+          },
+          onOpenProxySettings: (): void => {
+            this.onOpenProxySettings();
+          },
           topInsetVp: this.topInsetVp,
           bottomInsetVp: this.bottomInsetVp,
           navCommandTick: this.navCommandTick,

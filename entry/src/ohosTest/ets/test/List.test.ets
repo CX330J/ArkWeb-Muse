@@ -7,6 +7,7 @@ import notificationPhaseATest from './NotificationPhaseATest.test';
 import webPerformanceTest from './WebPerformanceTest.test';
 import webLifecycleTest from './WebLifecycle.test';
 import fingerprintScriptBuilderTest from './FingerprintScriptBuilder.test';
+import proxyGatePolicyTest from './ProxyGatePolicy.test';
 
 export default function testsuite() {
   abilityTest();
@@ -17,4 +18,5 @@ export default function testsuite() {
   webPerformanceTest();
   webLifecycleTest();
   fingerprintScriptBuilderTest();
+  proxyGatePolicyTest();
 }

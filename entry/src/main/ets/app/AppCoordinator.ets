@@ -60,15 +60,24 @@ import {
   SwitchProgressStage
 } from '../contracts/ProfileContracts';
 import {
-  NetworkAutomationConfig
+  NetworkAutomationConfig,
+  NetworkAutoAction
 } from '../contracts/NetworkAutomationContracts';
 import { DownloadTaskUiState, WebLoadState } from '../contracts/WebContracts';
 import { ProfileRepository } from '../profiles/ProfileRepository';
 import { SessionIsolator } from '../profiles/SessionIsolator';
-import { formatBatchRefreshSummary } from '../proxy/core/ProxyRecoveryPolicy';
-import { ProxyManagerImpl } from '../proxy/core/ProxyManager';
-import { ProxySettingsStore } from '../proxy/core/ProxySettings';
-import { createDefaultAutomationConfig } from '../proxy/core/NetworkAutoRuleEngine';
+import {
+  computePoolSignature,
+  computeProxyGateView,
+  formatBatchRefreshSummary,
+  ProxyGateView
+} from '../proxy/core/ProxyRecoveryPolicy';
+import { ProxyManagerImpl, prioritizeAutoSelectNodes } from '../proxy/core/ProxyManager';
+import { ProxySettingsStore, ProxySettingsSnapshot } from '../proxy/core/ProxySettings';
+import {
+  createDefaultAutomationConfig,
+  evaluateNetworkPolicy
+} from '../proxy/core/NetworkAutoRuleEngine';
 import {
   BatchRefreshSummary,
   DEFAULT_REFRESH_CONCURRENCY,
@@ -162,6 +171,16 @@ export interface AppUiSnapshot {
   chainError: string;
   filterError: string;
   downloadState: DownloadTaskUiState;
+  /** True while a bounded auto-select pass owns the kernel (选优中). */
+  autoSelecting: boolean;
+  /** Node name currently being probed by a manual 测 tap (empty when idle). */
+  pingingNodeName: string;
+  /** Fail-closed gate: ArkWeb/OAuth may only issue requests when true. */
+  proxyGateReady: boolean;
+  /** Gate overlay progress line (empty while ready). */
+  proxyGateStatusText: string;
+  /** Gate overlay error line (non-empty = acquisition failed). */
+  proxyGateError: string;
 }
 
 /** Placeholder profile rendered before the repository finishes loading. */
@@ -245,7 +264,9 @@ function buildDefaultProxySnapshot(): ProxySnapshot {
     controllerPort: DEFAULT_CONTROLLER_PORT,
     traffic: traffic,
     attribution: attribution,
-    lastError: ''
+    lastError: '',
+    verifiedExitReady: false,
+    gateReason: ''
   };
   return snapshot;
 }
@@ -271,9 +292,9 @@ function buildDefaultChainConfig(): ChainAdvancedConfig {
     landing: landing,
     probeTransitSeparately: true,
     consecutiveFailThreshold: 3,
-    switchCooldownSeconds: 60,
-    fallbackPoolSize: 5,
-    maxSlotsPerSharedHost: 2,
+    switchCooldownSeconds: 180,
+    fallbackPoolSize: 60,
+    maxSlotsPerSharedHost: 4,
     strictProtocolGate: true,
     rejectOverseasQuic: true,
     bypassAirportDomains: true
@@ -369,7 +390,12 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     filterSaving: false,
     chainError: '',
     filterError: '',
-    downloadState: buildHiddenDownloadState()
+    downloadState: buildHiddenDownloadState(),
+    autoSelecting: false,
+    pingingNodeName: '',
+    proxyGateReady: false,
+    proxyGateStatusText: '正在初始化安全代理环境…',
+    proxyGateError: ''
   };
   return snapshot;
 }
@@ -386,7 +412,9 @@ function copyProxySnapshot(source: ProxySnapshot): ProxySnapshot {
     controllerPort: source.controllerPort,
     traffic: source.traffic,
     attribution: source.attribution,
-    lastError: source.lastError
+    lastError: source.lastError,
+    verifiedExitReady: source.verifiedExitReady === true,
+    gateReason: source.gateReason !== undefined ? source.gateReason : ''
   };
   return copy;
 }
@@ -478,6 +506,33 @@ export class AppCoordinator {
 
   private downloadState: DownloadTaskUiState = buildHiddenDownloadState();
 
+  /** True while a bounded auto-select pass owns the kernel (选优中). */
+  private autoSelecting: boolean = false;
+  /** Node name being probed by a manual 测 tap (empty when idle). */
+  private pingingNodeName: string = '';
+  /**
+   * Fail-closed gate inputs. `proxyRequired` is true whenever the effective
+   * policy demands a proxy/chain (automation decision or the saved manual
+   * setting); only an intentional DIRECT (dorm router `out world` SSID rule
+   * -> DISABLE_PROXY, or the user explicitly turned the proxy off) sets it
+   * false and lets ArkWeb connect directly.
+   */
+  private proxyRequired: boolean = true;
+  private targetMode: ProxyMode = ProxyMode.CHAINED;
+  private proxyGateReady: boolean = false;
+  private proxyGateStatusText: string = '正在初始化安全代理环境…';
+  private proxyGateError: string = '';
+  /** True when the automation decision itself will boot the proxy/chain. */
+  private automationBootsProxy: boolean = false;
+  /**
+   * Explicit user intent to stay DIRECT (manual proxy-off tap). Wins over an
+   * automation rule that would otherwise demand a proxy, so a deliberate
+   * "turn it off" opens the gate instead of leaving the user stuck behind it.
+   */
+  private manualDirectIntent: boolean = false;
+  /** Network key the manual DIRECT intent was recorded on ('' = none). */
+  private manualDirectNetworkKey: string = '';
+
   private snapshot: AppUiSnapshot = buildDefaultAppUiSnapshot();
   private listeners: Array<(snap: AppUiSnapshot) => void> = [];
 
@@ -547,18 +602,39 @@ export class AppCoordinator {
       this.proxyManager.subscribe((snap: ProxySnapshot): void => {
         this.handleProxySnapshot(snap);
       });
-      this.proxyManager.startNetworkWatcher();
-
+      // Fail-closed decision BEFORE the first publish: the UI must mount with
+      // the gate CLOSED (or intentionally DIRECT), never with a half-known
+      // runtime that could let ArkWeb connect.
       this.automationConfig = await this.proxyManager.getAutomationConfig();
       this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
       this.automationState =
         mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
+      this.evaluateProxyRequirement(settings.getCached(), this.networkEnv);
       this.refreshProxyData();
+      // `initialized` FIRST so the gate projection uses the real policy (not
+      // the pre-init "initializing" placeholder) on the very first paint.
       this.initialized = true;
+      this.refreshGateView();
       this.publish();
+      // Boot the required proxy/chain now: the network watcher's initial
+      // refreshNow() evaluates + applies automation (verified exit), while a
+      // manual saved setting boots enable() directly. Either way the gate only
+      // opens after verifiedExitReady === true.
+      this.proxyManager.startNetworkWatcher();
+      if (this.proxyRequired && !this.automationBootsProxy && !this.manualDirectIntent &&
+        this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+        this.proxyManager.enable().then((): void => {
+          this.refreshProxyData();
+          this.refreshGateView();
+          this.publish();
+        }).catch((err: Object): void => {
+          CoreServices.logger.warn(TAG, 'startup proxy enable failed: ' + this.errText(err));
+        });
+      }
     } catch (err) {
       CoreServices.logger.error(TAG, 'init failed: ' + this.errText(err));
       this.initialized = true;
+      this.refreshGateView();
       this.publish();
     }
     // A notification tapped during cold start is replayed only now that the
@@ -572,7 +648,10 @@ export class AppCoordinator {
     this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
     this.automationState =
       mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
+    this.autoSelecting = this.proxyManager.isAutoSelecting();
     this.refreshProxyData();
+    this.syncProxyRequirementFromRuntime();
+    this.refreshGateView();
     this.syncBackgroundKeeper(snap.state);
     this.publish();
   }
@@ -610,7 +689,12 @@ export class AppCoordinator {
   private refreshProxyData(): void {
     this.proxySnapshot = this.withActiveSubscription(this.proxyManager.getSnapshot());
     const loadedNodes: Array<ProxyNode> = this.proxyManager.getLoadedNodes();
-    this.nodes = loadedNodes.slice();
+    // Preserve measured latencies across every refresh: the raw subscription
+    // nodes carry delayMs=0, which would otherwise wipe the speed-test column
+    // right after the user tested it.
+    const measured: Map<string, number> = this.proxyManager.getMeasuredDelays();
+    this.nodes = measured.size > 0
+      ? applyDelaysToNodes(loadedNodes, measured) : loadedNodes.slice();
     const subs: Subscriptions | null = this.subs;
     if (subs !== null) {
       this.subscriptions = subs.list().slice();
@@ -621,6 +705,126 @@ export class AppCoordinator {
       this.activeSubNodeCount = loadedNodes.length > 0
         ? loadedNodes.length
         : (active !== null ? active.nodeCount : 0);
+    }
+  }
+
+  /**
+   * Recompute whether a proxy/chain is REQUIRED for the current network and
+   * which mode it should run, then project the fail-closed gate view.
+   *
+   * Intentional DIRECT is the ONLY case that opens the gate without a
+   * verified exit: an automation DISABLE_PROXY decision (dorm router
+   * `out world`) or a saved manual setting that is off/direct.
+   */
+  private evaluateProxyRequirement(settings: ProxySettingsSnapshot,
+    env: UiNetworkEnv): void {
+    this.automationBootsProxy = false;
+    // A manual DIRECT intent is scoped to the network it was made on: leaving
+    // that network (Wi-Fi -> cellular) re-arms automation for the new one.
+    if (this.manualDirectIntent && this.manualDirectNetworkKey.length > 0 &&
+      this.manualDirectNetworkKey !== this.networkEnv.networkKey) {
+      this.manualDirectIntent = false;
+      this.manualDirectNetworkKey = '';
+    }
+    if (this.manualDirectIntent) {
+      // The user explicitly turned the proxy off: intentional DIRECT.
+      this.proxyRequired = false;
+      this.targetMode = ProxyMode.DIRECT;
+      return;
+    }
+    if (this.automationConfig.enabled) {
+      const decision = evaluateNetworkPolicy(this.automationConfig,
+        this.proxyManager.getCurrentNetwork(), '');
+      if (decision.action === NetworkAutoAction.ENABLE_CHAINED) {
+        this.proxyRequired = true;
+        this.targetMode = ProxyMode.CHAINED;
+        this.automationBootsProxy = true;
+        return;
+      }
+      if (decision.action === NetworkAutoAction.ENABLE_STANDARD) {
+        this.proxyRequired = true;
+        this.targetMode = ProxyMode.STANDARD;
+        this.automationBootsProxy = true;
+        return;
+      }
+      if (decision.action === NetworkAutoAction.DISABLE_PROXY) {
+        this.proxyRequired = false;
+        this.targetMode = ProxyMode.DIRECT;
+        return;
+      }
+    }
+    // KEEP / automation disabled: the saved manual setting decides.
+    this.proxyRequired = settings.enabled && settings.mode !== ProxyMode.DIRECT;
+    this.targetMode = settings.mode;
+    // Offline with no saved intent: nothing to acquire.
+    if (!env.online && !settings.enabled) {
+      this.proxyRequired = false;
+    }
+  }
+
+  /** Recompute the gate projection from the live snapshot + policy. */
+  private refreshGateView(): void {
+    const view: ProxyGateView = computeProxyGateView(this.initialized, this.proxyRequired,
+      this.proxySnapshot, this.targetMode);
+    this.proxyGateReady = view.ready;
+    this.proxyGateStatusText = view.statusText;
+    this.proxyGateError = view.errorText;
+  }
+
+  /** Gate overlay "重试连接": re-run automation or enable the manual proxy. */
+  async retryProxyGate(): Promise<void> {
+    // An explicit retry is a fresh acquisition request: the manual DIRECT
+    // intent no longer applies, so the gate must be re-armed and verified.
+    this.manualDirectIntent = false;
+    this.manualDirectNetworkKey = '';
+    this.proxyRequired = true;
+    this.proxyGateError = '';
+    this.proxyGateStatusText = this.targetMode === ProxyMode.CHAINED
+      ? '正在建立链式代理并验证出口…' : '正在建立安全代理并验证节点…';
+    this.proxyGateReady = false;
+    this.publish();
+    try {
+      if (this.automationConfig.enabled) {
+        await this.proxyManager.applyAutomationNow();
+      } else {
+        await this.proxyManager.enable();
+      }
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'proxy gate retry failed: ' + this.errText(err));
+    }
+    this.refreshProxyData();
+    this.refreshGateView();
+    this.publish();
+  }
+
+  /**
+   * Keep `proxyRequired` in sync with the live runtime after a manual toggle
+   * or mode change.
+   *
+   * An IDLE runtime opens the gate ONLY when the effective policy does not
+   * demand a proxy. If automation still requires one (e.g. the kernel dropped
+   * before the automation boot ran), the gate stays CLOSED — an idle runtime
+   * must never be mistaken for an intentional DIRECT.
+   */
+  private syncProxyRequirementFromRuntime(): void {
+    const state: ProxyRuntimeState = this.proxySnapshot.state;
+    const mode: ProxyMode = this.proxySnapshot.mode;
+    if (state === ProxyRuntimeState.RUNNING && mode !== ProxyMode.DIRECT) {
+      this.proxyRequired = true;
+      this.targetMode = mode;
+      return;
+    }
+    if (state === ProxyRuntimeState.IDLE) {
+      const settings: ProxySettingsStore | null = this.settings;
+      if (settings !== null) {
+        this.evaluateProxyRequirement(settings.getCached(), this.networkEnv);
+      }
+      return;
+    }
+    // STARTING / STOPPING / ERROR: keep the current requirement (a boot in
+    // progress must stay gated).
+    if (mode !== ProxyMode.DIRECT) {
+      this.targetMode = mode;
     }
   }
 
@@ -968,6 +1172,33 @@ export class AppCoordinator {
   // --------------------------------------------------------------------------
 
   async toggleProxy(enable: boolean): Promise<void> {
+    // Optimistic intent: close the gate IMMEDIATELY when the user enables the
+    // proxy, so ArkWeb can never connect during the async boot. Disabling is
+    // the intentional-DIRECT path and opens the gate.
+    if (enable) {
+      this.manualDirectIntent = false;
+      this.manualDirectNetworkKey = '';
+      this.proxyRequired = true;
+      // Show the mode that will actually boot (saved setting) while the async
+      // enable() reads its settings.
+      const settings: ProxySettingsStore | null = this.settings;
+      if (settings !== null && settings.getCached().mode !== ProxyMode.DIRECT) {
+        this.targetMode = settings.getCached().mode;
+      }
+      this.proxyGateReady = false;
+      this.proxyGateStatusText = this.targetMode === ProxyMode.CHAINED
+        ? '正在建立链式代理并验证出口…' : '正在建立安全代理并验证节点…';
+      this.proxyGateError = '';
+      this.publish();
+    } else {
+      this.manualDirectIntent = true;
+      this.manualDirectNetworkKey = this.networkEnv.networkKey;
+      this.proxyRequired = false;
+      this.proxyGateReady = true;
+      this.proxyGateStatusText = '';
+      this.proxyGateError = '';
+      this.publish();
+    }
     let ok: boolean = true;
     if (enable) {
       ok = await this.proxyManager.enable();
@@ -975,6 +1206,8 @@ export class AppCoordinator {
       await this.proxyManager.disable();
     }
     this.refreshProxyData();
+    this.syncProxyRequirementFromRuntime();
+    this.refreshGateView();
     this.syncBackgroundKeeper(this.proxySnapshot.state);
     this.publish();
     if (enable && !ok) {
@@ -983,16 +1216,52 @@ export class AppCoordinator {
   }
 
   async runSmartAutoSelect(): Promise<void> {
-    const ok: boolean = await this.proxyManager.runAutoSelect();
+    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+      this.toast('请先开启代理再选优');
+      return;
+    }
+    if (this.autoSelecting) {
+      return;
+    }
+    // Optimistic: the button flips to 选优中 before the async pass starts.
+    this.autoSelecting = true;
+    this.publish();
+    let ok: boolean = false;
+    try {
+      ok = await this.proxyManager.runAutoSelect();
+    } finally {
+      this.autoSelecting = false;
+    }
     this.refreshProxyData();
     this.publish();
-    this.toast(ok ? '已选择最优节点' : '智能选优失败，请先开启代理');
+    if (ok) {
+      const node: string = this.proxySnapshot.activeNode;
+      const delay: number = this.proxySnapshot.activeDelayMs;
+      this.toast(delay > 0 ? '已选择最优节点：' + node + ' · ' + delay.toString() + 'ms'
+        : '已选择最优节点：' + node);
+    } else {
+      this.toast('智能选优失败，请稍后重试');
+    }
   }
 
   async pingSingleNode(nodeName: string): Promise<void> {
-    const delay: number = await this.proxyManager.pingNode(nodeName);
+    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+      this.toast('请先开启代理再测速');
+      return;
+    }
+    this.pingingNodeName = nodeName;
+    this.publish();
+    let delay: number = -1;
+    try {
+      delay = await this.proxyManager.pingNode(nodeName);
+    } finally {
+      this.pingingNodeName = '';
+    }
+    // Sync back so background rotation + the node list both keep the value.
+    this.proxyManager.syncDelayFromExternalProbe(nodeName, delay);
     this.applyNodeDelay(nodeName, delay);
     this.publish();
+    this.toast(delay > 0 ? nodeName + ' · ' + delay.toString() + 'ms' : '测速超时');
   }
 
   async batchPingVisibleNodes(): Promise<void> {
@@ -1006,18 +1275,27 @@ export class AppCoordinator {
     }
     this.batchTesting = true;
     this.publish();
-    const targets: Array<ProxyNode> = this.nodes.slice(0, BATCH_PING_LIMIT);
+    // Probe the REAL 60-candidate pool spread across every airport (not just
+    // the first N visible rows), so 测速 covers the whole fallback pool.
+    const names: Array<string> = prioritizeAutoSelectNodes(this.nodes, BATCH_PING_LIMIT);
+    if (names.length === 0) {
+      this.batchTesting = false;
+      this.publish();
+      this.toast('暂无可测速节点');
+      return;
+    }
     const collector: DelayBatchCollector = new DelayBatchCollector(BATCH_PING_CONCURRENCY);
     try {
-      await runBoundedBatch<ProxyNode>(targets, BATCH_PING_CONCURRENCY,
-        async (node: ProxyNode, index: number): Promise<void> => {
+      await runBoundedBatch<string>(names, BATCH_PING_CONCURRENCY,
+        async (nodeName: string, index: number): Promise<void> => {
           let delay: number = -1;
           try {
-            delay = await this.proxyManager.pingNode(node.name);
+            delay = await this.proxyManager.pingNode(nodeName);
           } catch (err) {
             delay = -1;
           }
-          if (collector.record(node.name, delay)) {
+          this.proxyManager.syncDelayFromExternalProbe(nodeName, delay);
+          if (collector.record(nodeName, delay)) {
             this.flushPingBatch(collector);
           }
         });
@@ -1029,8 +1307,8 @@ export class AppCoordinator {
       this.batchTesting = false;
       this.publish();
     }
-    this.toast('测速完成：' + this.countAliveNodes(targets).toString() + ' / '
-      + targets.length.toString() + ' 可用');
+    this.toast('测速完成：' + this.countAliveNodes(names).toString() + ' / '
+      + names.length.toString() + ' 可用');
   }
 
   /** Merge one batch of probe delays into `nodes` and publish once. */
@@ -1043,11 +1321,11 @@ export class AppCoordinator {
     this.publish();
   }
 
-  /** Nodes in `targets` that finished alive (positive delay). */
-  private countAliveNodes(targets: Array<ProxyNode>): number {
+  /** Nodes in `names` that finished alive (positive delay). */
+  private countAliveNodes(names: Array<string>): number {
     let alive: number = 0;
-    for (let i = 0; i < targets.length; i++) {
-      const match: ProxyNode | null = this.findNodeByName(targets[i].name);
+    for (let i = 0; i < names.length; i++) {
+      const match: ProxyNode | null = this.findNodeByName(names[i]);
       if (match !== null && match.alive) {
         alive++;
       }
@@ -1223,10 +1501,21 @@ export class AppCoordinator {
 
   async saveNetworkAutomation(uiState: UiNetworkAutomationState): Promise<void> {
     const config: NetworkAutomationConfig = mapUiAutomationState(uiState);
-    await this.proxyManager.saveAutomationConfig(config);
+    // OPTIMISTIC: reflect the user's action in the SAME frame, before the
+    // async disk write, so every automation toggle feels instant (0 ms).
+    this.automationState = this.cloneAutomationState(uiState);
     this.automationConfig = config;
+    this.publish();
+    await this.proxyManager.saveAutomationConfig(config);
+    // Re-project the fail-closed requirement: enabling/disabling automation
+    // can flip the gate between "intentional DIRECT" and "proxy required".
+    const settings: ProxySettingsStore | null = this.settings;
+    if (settings !== null) {
+      this.evaluateProxyRequirement(settings.getCached(), this.networkEnv);
+    }
     this.automationState =
       mapAutomationConfig(config, this.proxyManager.getLastAutomationDecision());
+    this.refreshGateView();
     this.publish();
   }
 
@@ -1260,9 +1549,9 @@ export class AppCoordinator {
   async setAutomationEnabled(enabled: boolean): Promise<void> {
     const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationState);
     next.enabled = enabled;
+    // Optimistic publish happens inside saveNetworkAutomation (before await).
     await this.saveNetworkAutomation(next);
   }
-
   async setManualOverride(enabled: boolean): Promise<void> {
     const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationState);
     next.respectManualOverrideUntilNetworkChanges = enabled;
@@ -1342,6 +1631,8 @@ export class AppCoordinator {
     this.automationState =
       mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
     this.refreshProxyData();
+    this.syncProxyRequirementFromRuntime();
+    this.refreshGateView();
     this.toast(formatDecisionText(decision));
     this.publish();
   }
@@ -2114,7 +2405,11 @@ export class AppCoordinator {
     }
     SubscriptionUpdater.maybeUpdate(subs,
       (): boolean => this.isKernelBusy(),
-      (): Promise<boolean> => this.reloadKernelAfterSubscriptionUpdate())
+      (): Promise<boolean> => this.reloadKernelAfterSubscriptionUpdate(),
+      {
+        computeSignature: (): string => computePoolSignature(this.proxyManager.getLoadedNodes()),
+        onPoolReload: (): Promise<boolean> => this.reloadKernelAfterSubscriptionUpdate()
+      })
       .then((outcome: UpdateOutcome | null): void => {
         if (outcome === null || !outcome.updated) {
           return;
@@ -2131,7 +2426,10 @@ export class AppCoordinator {
 
   onPageShow(): void {
     this.pageVisible = true;
+    // Foreground cadence: 20 s sticky heartbeat (snappy failover).
+    this.proxyManager.setAppForeground(true);
     this.refreshProxyData();
+    this.refreshGateView();
     // A DATA_TRANSFER task acquired in onPageHide() is only still legitimate
     // for a running proxy or an in-flight download.
     this.releaseKeeperIfIdle();
@@ -2153,6 +2451,8 @@ export class AppCoordinator {
 
   onPageHide(): void {
     this.pageVisible = false;
+    // Background cadence: 90 s sticky heartbeat (low battery/CPU load).
+    this.proxyManager.setAppForeground(false);
     // DATA_TRANSFER is ONLY for real transfers: a RUNNING proxy tunnel or an
     // active file download. Idle chat pages must NOT hold a continuous task
     // (the system treats that as misuse and may suspend/cancel it).
@@ -2199,7 +2499,12 @@ export class AppCoordinator {
       filterSaving: this.filterSaving,
       chainError: this.chainError,
       filterError: this.filterError,
-      downloadState: this.downloadState
+      downloadState: this.downloadState,
+      autoSelecting: this.autoSelecting,
+      pingingNodeName: this.pingingNodeName,
+      proxyGateReady: this.proxyGateReady,
+      proxyGateStatusText: this.proxyGateStatusText,
+      proxyGateError: this.proxyGateError
     };
     return snap;
   }
