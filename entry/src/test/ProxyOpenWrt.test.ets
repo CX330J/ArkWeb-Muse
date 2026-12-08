@@ -18,7 +18,6 @@ import {
   LandingExitConfig,
   LandingProtocol,
   NodeFilterConfig,
-  NodePuritySnapshot,
   ProxyNode,
   RegionTier,
   ScoreWeights,
@@ -33,14 +32,12 @@ import {
 import {
   applyStaticFilters,
   enrichNodeMetadata,
-  filterAndSortNodesForDisplay,
   isHarmonyChainCompatible,
   isMetadataNode,
   isProtocolAllowed,
   parseIspTag,
   parseMultiplier,
   isNativeOrResidentialTag,
-  NodeDisplayQuery,
   REASON_DUPLICATE,
   REASON_METADATA,
   REASON_PROTOCOL,
@@ -502,64 +499,6 @@ export default function proxyOpenWrtTest() {
       expect(report.kept[0].name).assertEqual('🇯🇵 东京 01');
       expect(report.kept[1].name).assertEqual('🇸🇬 新加坡 01');
       expect(report.kept[2].name).assertEqual('🇸🇬 新加坡 01-dup');
-    });
-
-    it('displayFilterAndSort', 0, () => {
-      const n1 = makeNode('US-alpha', 'vless', ['- name: x', '  type: vless'],
-        'a.example.com', 443, 'US', RegionTier.UNITED_STATES);
-      n1.delayMs = 120;
-      n1.alive = true;
-      const n2 = makeNode('US-beta', 'vless', ['- name: x', '  type: vless'],
-        'b.example.com', 443, 'US', RegionTier.UNITED_STATES);
-      n2.delayMs = 80;
-      n2.alive = true;
-      const n3 = makeNode('JP-gamma', 'vless', ['- name: x', '  type: vless'],
-        'c.example.com', 443, 'JP', RegionTier.JAPAN);
-      n3.delayMs = 200;
-      n3.alive = true;
-      const dead = makeNode('US-dead', 'vless', ['- name: x', '  type: vless'],
-        'd.example.com', 443, 'US', RegionTier.UNITED_STATES);
-      dead.delayMs = 0;
-      dead.alive = false;
-
-      const purityMap: Map<string, NodePuritySnapshot> = new Map<string, NodePuritySnapshot>();
-      const snap2: NodePuritySnapshot = {
-        nodeName: 'US-beta', exitIp: '203.0.113.2', compositeScore: 88, healthScore: 100,
-        museReachable: true, isolated: false, evaluatedAt: 0
-      };
-      purityMap.set('US-beta', snap2);
-      const snap1: NodePuritySnapshot = {
-        nodeName: 'US-alpha', exitIp: '203.0.113.1', compositeScore: 70, healthScore: 150,
-        museReachable: true, isolated: false, evaluatedAt: 0
-      };
-      purityMap.set('US-alpha', snap1);
-
-      const q: NodeDisplayQuery = {
-        countryCode: 'US', availableOnly: true, searchText: '', sortBy: 'score'
-      };
-      const visible = filterAndSortNodesForDisplay([n1, n2, n3, dead], q, purityMap, '');
-      expect(visible.length).assertEqual(2);
-      expect(visible[0].name).assertEqual('US-beta');
-      expect(visible[1].name).assertEqual('US-alpha');
-
-      const qDelay: NodeDisplayQuery = {
-        countryCode: '', availableOnly: true, searchText: '', sortBy: 'delay'
-      };
-      const byDelay = filterAndSortNodesForDisplay([n1, n2, n3, dead], qDelay, purityMap, '');
-      expect(byDelay[0].name).assertEqual('US-beta');
-
-      const qCurrent: NodeDisplayQuery = {
-        countryCode: '', availableOnly: false, searchText: '', sortBy: 'current'
-      };
-      const byCurrent = filterAndSortNodesForDisplay([n1, n2, n3], qCurrent, purityMap, 'JP-gamma');
-      expect(byCurrent[0].name).assertEqual('JP-gamma');
-
-      const qSearch: NodeDisplayQuery = {
-        countryCode: '', availableOnly: false, searchText: 'ALPHA', sortBy: 'name'
-      };
-      const bySearch = filterAndSortNodesForDisplay([n1, n2], qSearch, purityMap, '');
-      expect(bySearch.length).assertEqual(1);
-      expect(bySearch[0].name).assertEqual('US-alpha');
     });
   });
 

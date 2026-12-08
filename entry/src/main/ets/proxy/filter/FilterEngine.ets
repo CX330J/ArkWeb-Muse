@@ -1,20 +1,18 @@
 /**
- * FilterEngine.ets — static node filtering + bonus name-tag parsers +
- * instant display filter/sort.
+ * FilterEngine.ets — static node filtering + bonus name-tag parsers.
  *
  * Ports the OpenWrt static stages (analysis-openwrt.md §3.1 junk/metadata,
  * §3.2 protocol gate incl. the harmony transit compatibility check §2.1.4)
  * and adds the explicitly-new name-tag parsers (multiplier / ISP / native)
  * that the source project lacked as code (§3.10 gap list, §4.5 recommendation).
  *
- * The display filter/sort ports the WinUI `MainWindow.xaml.cs` semantics
- * (§3.9.2): country filter, available-only, ordinal-insensitive search,
- * and sort orders score/ipure/ipcece/current/name with delay as an extra.
+ * Instant display filtering/sorting lives ONLY in
+ * `NodeExplorerView.filterAndSortNodes` (the single source of truth); the
+ * former FilterEngine duplicate (`filterAndSortNodesForDisplay`) was removed.
  */
 
 import {
   NodeFilterConfig,
-  NodePuritySnapshot,
   ProxyNode,
   RegionTier,
   ScoreWeights
@@ -46,18 +44,6 @@ export interface RejectedNodeEntry {
 export interface StaticFilterReport {
   kept: Array<ProxyNode>;
   rejected: Array<RejectedNodeEntry>;
-}
-
-/** Display-side query for the instant node list filter. */
-export interface NodeDisplayQuery {
-  /** Region code filter (e.g. 'US'); empty = all. */
-  countryCode: string;
-  /** Only alive nodes with a positive delay. */
-  availableOnly: boolean;
-  /** Free-text search over name/airport/server, case-insensitive. */
-  searchText: string;
-  /** Sort key (WinUI set + delay). */
-  sortBy: string;
 }
 
 /**
@@ -479,126 +465,4 @@ export function applyStaticFilters(nodes: Array<ProxyNode>, config: NodeFilterCo
   }
   const report: StaticFilterReport = { kept: kept, rejected: rejected };
   return report;
-}
-
-function normalizeSearch(s: string): string {
-  return s.toLowerCase();
-}
-
-/** True when the node matches the display query predicates (WinUI §3.9.2). */
-function matchesDisplayQuery(node: ProxyNode, query: NodeDisplayQuery, activeNodeName: string): boolean {
-  if (query.countryCode.length > 0 && node.regionCode !== query.countryCode) {
-    return false;
-  }
-  if (query.availableOnly && !(node.alive && node.delayMs > 0)) {
-    return false;
-  }
-  const q = normalizeSearch(query.searchText);
-  if (q.length > 0) {
-    const haystack = normalizeSearch(node.name + ' ' + node.airport + ' ' + node.server);
-    if (haystack.indexOf(q) < 0) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function purityDisplayValue(snapshot: NodePuritySnapshot | undefined, source: 'ipure' | 'ipcece'): number {
-  if (snapshot === undefined) {
-    return -1;
-  }
-  const sample = source === 'ipure' ? snapshot.ipure : snapshot.ipcece;
-  if (sample === undefined) {
-    return -1;
-  }
-  return sample.purity;
-}
-
-function purityRankValue(snapshot: NodePuritySnapshot | undefined, source: 'ipure' | 'ipcece'): number {
-  if (snapshot === undefined) {
-    return -1;
-  }
-  const sample = source === 'ipure' ? snapshot.ipure : snapshot.ipcece;
-  if (sample === undefined || sample.estimated) {
-    return -1;
-  }
-  return sample.purity;
-}
-
-function compareByName(a: ProxyNode, b: ProxyNode): number {
-  if (a.name < b.name) {
-    return -1;
-  }
-  if (a.name > b.name) {
-    return 1;
-  }
-  return 0;
-}
-
-/**
- * Instant display filter & sort (port of WinUI `MainWindow.xaml.cs`).
- * Pure: does not mutate inputs. `purityMap` keys are node names; missing
- * purity ranks below any present value but still displays.
- */
-export function filterAndSortNodesForDisplay(nodes: Array<ProxyNode>, query: NodeDisplayQuery,
-  purityMap: Map<string, NodePuritySnapshot>, activeNodeName: string): Array<ProxyNode> {
-  const visible: Array<ProxyNode> = [];
-  for (const node of nodes) {
-    if (matchesDisplayQuery(node, query, activeNodeName)) {
-      visible.push(node);
-    }
-  }
-  const sortBy = query.sortBy;
-  if (sortBy === 'name') {
-    visible.sort(compareByName);
-  } else if (sortBy === 'delay') {
-    visible.sort((a: ProxyNode, b: ProxyNode): number => {
-      const av = a.delayMs > 0 ? a.delayMs : Number.MAX_SAFE_INTEGER;
-      const bv = b.delayMs > 0 ? b.delayMs : Number.MAX_SAFE_INTEGER;
-      if (av !== bv) {
-        return av - bv;
-      }
-      return compareByName(a, b);
-    });
-  } else if (sortBy === 'ipure' || sortBy === 'ipcece') {
-    const source: 'ipure' | 'ipcece' = sortBy === 'ipure' ? 'ipure' : 'ipcece';
-    visible.sort((a: ProxyNode, b: ProxyNode): number => {
-      const av = purityDisplayValue(purityMap.get(a.name), source);
-      const bv = purityDisplayValue(purityMap.get(b.name), source);
-      if (av !== bv) {
-        return bv - av;
-      }
-      return compareByName(a, b);
-    });
-  } else if (sortBy === 'current') {
-    visible.sort((a: ProxyNode, b: ProxyNode): number => {
-      const aCurrent = a.name === activeNodeName ? 1 : 0;
-      const bCurrent = b.name === activeNodeName ? 1 : 0;
-      if (aCurrent !== bCurrent) {
-        return bCurrent - aCurrent;
-      }
-      return compareByName(a, b);
-    });
-  } else if (sortBy === 'ipcece_rank') {
-    // Ranking variant: estimated samples rank below present ones.
-    visible.sort((a: ProxyNode, b: ProxyNode): number => {
-      const av = purityRankValue(purityMap.get(a.name), 'ipcece');
-      const bv = purityRankValue(purityMap.get(b.name), 'ipcece');
-      if (av !== bv) {
-        return bv - av;
-      }
-      return compareByName(a, b);
-    });
-  } else {
-    // Default: score (composite) descending, then name.
-    visible.sort((a: ProxyNode, b: ProxyNode): number => {
-      const av = purityMap.has(a.name) ? purityMap.get(a.name)!.compositeScore : -1;
-      const bv = purityMap.has(b.name) ? purityMap.get(b.name)!.compositeScore : -1;
-      if (av !== bv) {
-        return bv - av;
-      }
-      return compareByName(a, b);
-    });
-  }
-  return visible;
 }
