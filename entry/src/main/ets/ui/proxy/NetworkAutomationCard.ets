@@ -27,7 +27,15 @@ import {
   resolveNetworkAction,
   readableForegroundOn
 } from './ProxyUiModels';
-import { SegmentedBar, SegmentOption, ToggleRow, PrimaryButton } from './ProxyUiWidgets';
+import {
+  SegmentedBar,
+  SegmentOption,
+  ToggleRow,
+  PrimaryButton,
+  TOGGLE_VISUAL_HEIGHT,
+  touchBandHeight,
+  touchBandOffsetY
+} from './ProxyUiWidgets';
 import { FONT_CAPTION } from '../theme/DesignTokens';
 import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 
@@ -321,7 +329,14 @@ export struct NetworkAutomationCard {
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
         .accessibilityText('编辑规则 ' + rule.pattern)
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+        // The 13fp label is compact; its tap band reaches 36vp.
+        .responseRegion({
+          x: 0,
+          y: touchBandOffsetY(18),
+          width: '100%',
+          height: touchBandHeight(18)
+        })
         .onClick(() => this.beginEditRule(rule))
 
       Text(this.compactActionLabel(rule.action))
@@ -335,6 +350,13 @@ export struct NetworkAutomationCard {
         .accessibilityText('规则动作 ' + autoActionLabel(rule.action))
 
       Toggle({ type: ToggleType.Switch, isOn: rule.enabled })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .responseRegion({
+          x: 0,
+          y: touchBandOffsetY(TOGGLE_VISUAL_HEIGHT),
+          width: '100%',
+          height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
+        })
         .accessibilityText('启用规则 ' + rule.pattern + (rule.enabled ? '，当前开启' : '，当前关闭'))
         .onChange((on: boolean) => {
           // Programmatic echo guard — a state refresh must not re-fire the
@@ -352,7 +374,7 @@ export struct NetworkAutomationCard {
         .height(28)
         .textAlign(TextAlign.Center)
         .responseRegion({ x: -8, y: -6, width: 44, height: 40 })
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .accessibilityText('删除规则 ' + rule.pattern)
         .onClick(() => this.confirmDeleteRule(rule))
     }
@@ -378,6 +400,7 @@ export struct NetworkAutomationCard {
         .backgroundColor(ProxyUiColors.bg(this.darkMode))
         .fontColor(ProxyUiColors.text(this.darkMode))
         .borderRadius(10)
+        .accessibilityText('Wi-Fi 名称或通配符')
         .onChange((value: string) => {
           this.formPattern = value;
         })
@@ -414,6 +437,7 @@ export struct NetworkAutomationCard {
         .backgroundColor(ProxyUiColors.bg(this.darkMode))
         .fontColor(ProxyUiColors.text(this.darkMode))
         .borderRadius(10)
+        .accessibilityText('规则备注')
         .onChange((value: string) => {
           this.formNote = value;
         })
@@ -431,6 +455,7 @@ export struct NetworkAutomationCard {
           .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
           .borderRadius(8)
           .height(36)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .layoutWeight(1)
           .onClick(() => this.closeForm())
         Button(this.editingRuleId.length > 0 ? '保存修改' : '保存规则')
@@ -440,6 +465,7 @@ export struct NetworkAutomationCard {
           .backgroundColor(ProxyUiColors.chipSelected(this.darkMode))
           .borderRadius(8)
           .height(36)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .layoutWeight(2)
           .onClick(() => this.saveForm())
       }
@@ -488,6 +514,14 @@ export struct NetworkAutomationCard {
         Blank()
 
         Toggle({ type: ToggleType.Switch, isOn: this.state.enabled })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          // The header row stays ~40vp; the switch tap band reaches 36vp.
+          .responseRegion({
+            x: 0,
+            y: touchBandOffsetY(TOGGLE_VISUAL_HEIGHT),
+            width: '100%',
+            height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
+          })
           .accessibilityText('网络自动切换总开关' + (this.state.enabled ? '，当前开启' : '，当前关闭'))
           .onChange((on: boolean) => {
             // Ignore programmatic echoes from the host snapshot.
@@ -503,7 +537,14 @@ export struct NetworkAutomationCard {
           .fontColor(ProxyUiColors.primary(this.darkMode))
           .maxLines(1)
           .padding({ left: 6, right: 2, top: 4, bottom: 4 })
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          // The chevron visual is compact; its tap band reaches 36vp.
+          .responseRegion({
+            x: 0,
+            y: touchBandOffsetY(25),
+            width: '100%',
+            height: touchBandHeight(25)
+          })
           .onClick(() => {
             animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
               curves.responsiveSpringMotion(0.3, 0.9), (): void => {
@@ -633,7 +674,14 @@ export struct NetworkAutomationCard {
                 .fontSize(11)
                 .fontColor(ProxyUiColors.primary(this.darkMode))
                 .padding({ left: 6, right: 6, top: 4, bottom: 4 })
-                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                // Compact caption link; its tap band reaches 36vp.
+                .responseRegion({
+                  x: 0,
+                  y: touchBandOffsetY(23),
+                  width: '100%',
+                  height: touchBandHeight(23)
+                })
                 .onClick(() => this.beginAddRule())
                 .accessibilityText('自定义 Wi-Fi 规则')
             }
@@ -653,6 +701,7 @@ export struct NetworkAutomationCard {
               .borderRadius(8)
               .height(36)
               .width('100%')
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => this.addCurrentWifiRule())
           } else {
             Button('+ 新建 Wi-Fi 规则')
@@ -663,6 +712,7 @@ export struct NetworkAutomationCard {
               .borderRadius(8)
               .height(36)
               .width('100%')
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => this.beginAddRule())
           }
 

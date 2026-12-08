@@ -40,6 +40,11 @@ import { getUsTimezoneOffsetMinutes } from '../../fingerprint/UsPersonaPresets';
 import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
+  TOGGLE_VISUAL_HEIGHT,
+  touchBandHeight,
+  touchBandOffsetY
+} from '../proxy/ProxyUiWidgets';
+import {
   Palette,
   SPACE_XS,
   SPACE_SM,
@@ -729,6 +734,13 @@ export struct FingerprintDetailSheet {
             })
             // Touch-down feedback precedes the multi-field preset apply.
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+            // Dense 32vp chip keeps its look; the tap band reaches 36vp.
+            .responseRegion({
+              x: 0,
+              y: touchBandOffsetY(32),
+              width: '100%',
+              height: touchBandHeight(32)
+            })
             .onClick((): void => {
               animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
                 curves.responsiveSpringMotion(0.3, 0.9), (): void => {
@@ -834,6 +846,13 @@ export struct FingerprintDetailSheet {
                 color: this.draftTimezone === tz ? this.palette().accent : this.palette().border
               })
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+              // Dense 32vp chip keeps its look; the tap band reaches 36vp.
+              .responseRegion({
+                x: 0,
+                y: touchBandOffsetY(32),
+                width: '100%',
+                height: touchBandHeight(32)
+              })
               .onClick((): void => {
                 animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
                   curves.responsiveSpringMotion(0.3, 0.9), (): void => {
@@ -918,6 +937,13 @@ export struct FingerprintDetailSheet {
             .backgroundColor(this.draftHardwareConcurrency === option
               ? this.palette().accentSolid : this.palette().bgElevated)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+            // 30vp segment visual, 36vp tap band.
+            .responseRegion({
+              x: 0,
+              y: touchBandOffsetY(SEGMENT_HEIGHT),
+              width: '100%',
+              height: touchBandHeight(SEGMENT_HEIGHT)
+            })
             .onClick((): void => {
               animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
                 curves.responsiveSpringMotion(0.3, 0.9), (): void => {
@@ -958,6 +984,13 @@ export struct FingerprintDetailSheet {
             .backgroundColor(this.draftDeviceMemory === option
               ? this.palette().accentSolid : this.palette().bgElevated)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+            // 30vp segment visual, 36vp tap band.
+            .responseRegion({
+              x: 0,
+              y: touchBandOffsetY(SEGMENT_HEIGHT),
+              width: '100%',
+              height: touchBandHeight(SEGMENT_HEIGHT)
+            })
             .onClick((): void => {
               animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
                 curves.responsiveSpringMotion(0.3, 0.9), (): void => {
@@ -998,6 +1031,13 @@ export struct FingerprintDetailSheet {
             .backgroundColor(this.draftMaxTouchPoints === option
               ? this.palette().accentSolid : this.palette().bgElevated)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+            // 30vp segment visual, 36vp tap band.
+            .responseRegion({
+              x: 0,
+              y: touchBandOffsetY(SEGMENT_HEIGHT),
+              width: '100%',
+              height: touchBandHeight(SEGMENT_HEIGHT)
+            })
             .onClick((): void => {
               animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
                 curves.responsiveSpringMotion(0.3, 0.9), (): void => {
@@ -1028,6 +1068,14 @@ export struct FingerprintDetailSheet {
           .layoutWeight(1)
         Toggle({ type: ToggleType.Switch, isOn: this.draftCanvasNoise })
           .selectedColor(this.palette().accent)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          // Compact switch visual; the tap band reaches 36vp.
+          .responseRegion({
+            x: 0,
+            y: touchBandOffsetY(TOGGLE_VISUAL_HEIGHT),
+            width: '100%',
+            height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
+          })
           .onChange((value: boolean): void => {
             this.draftCanvasNoise = value;
           })
@@ -1046,6 +1094,14 @@ export struct FingerprintDetailSheet {
           .layoutWeight(1)
         Toggle({ type: ToggleType.Switch, isOn: this.draftWebglNoise })
           .selectedColor(this.palette().accent)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          // Compact switch visual; the tap band reaches 36vp.
+          .responseRegion({
+            x: 0,
+            y: touchBandOffsetY(TOGGLE_VISUAL_HEIGHT),
+            width: '100%',
+            height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
+          })
           .onChange((value: boolean): void => {
             this.draftWebglNoise = value;
           })
@@ -1064,6 +1120,14 @@ export struct FingerprintDetailSheet {
           .layoutWeight(1)
         Toggle({ type: ToggleType.Switch, isOn: this.draftAudioNoise })
           .selectedColor(this.palette().accent)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          // Compact switch visual; the tap band reaches 36vp.
+          .responseRegion({
+            x: 0,
+            y: touchBandOffsetY(TOGGLE_VISUAL_HEIGHT),
+            width: '100%',
+            height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
+          })
           .onChange((value: boolean): void => {
             this.draftAudioNoise = value;
           })
@@ -1082,6 +1146,14 @@ export struct FingerprintDetailSheet {
           .layoutWeight(1)
         Toggle({ type: ToggleType.Switch, isOn: this.draftClientRectsNoise })
           .selectedColor(this.palette().accent)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          // Compact switch visual; the tap band reaches 36vp.
+          .responseRegion({
+            x: 0,
+            y: touchBandOffsetY(TOGGLE_VISUAL_HEIGHT),
+            width: '100%',
+            height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
+          })
           .onChange((value: boolean): void => {
             this.draftClientRectsNoise = value;
           })
@@ -1100,6 +1172,14 @@ export struct FingerprintDetailSheet {
           .layoutWeight(1)
         Toggle({ type: ToggleType.Switch, isOn: this.draftWebrtcProtection })
           .selectedColor(this.palette().accent)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          // Compact switch visual; the tap band reaches 36vp.
+          .responseRegion({
+            x: 0,
+            y: touchBandOffsetY(TOGGLE_VISUAL_HEIGHT),
+            width: '100%',
+            height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
+          })
           .onChange((value: boolean): void => {
             this.draftWebrtcProtection = value;
           })
@@ -1118,6 +1198,14 @@ export struct FingerprintDetailSheet {
           .layoutWeight(1)
         Toggle({ type: ToggleType.Switch, isOn: this.draftHideWebView })
           .selectedColor(this.palette().accent)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          // Compact switch visual; the tap band reaches 36vp.
+          .responseRegion({
+            x: 0,
+            y: touchBandOffsetY(TOGGLE_VISUAL_HEIGHT),
+            width: '100%',
+            height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
+          })
           .onChange((value: boolean): void => {
             this.draftHideWebView = value;
           })
@@ -1156,7 +1244,7 @@ export struct FingerprintDetailSheet {
       .width('100%')
       .height(36)
       .alignItems(VerticalAlign.Center)
-      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
       .onClick((): void => {
         animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
           curves.responsiveSpringMotion(0.3, 0.9), (): void => {
@@ -1308,6 +1396,14 @@ export struct FingerprintDetailSheet {
             .layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.autoSyncUa })
             .selectedColor(this.palette().accent)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+            // Compact switch visual; the tap band reaches 36vp.
+            .responseRegion({
+              x: 0,
+              y: touchBandOffsetY(TOGGLE_VISUAL_HEIGHT),
+              width: '100%',
+              height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
+            })
             .onChange((value: boolean): void => {
               this.autoSyncUa = value;
               if (value) {
@@ -1395,6 +1491,7 @@ export struct FingerprintDetailSheet {
               .backgroundColor(this.palette().bgElevated)
               .height(FIELD_HEIGHT)
               .borderRadius(RADIUS_SM)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .margin({ left: SPACE_SM })
               .onClick((): void => {
                 this.randomizeSeed();
@@ -1465,6 +1562,7 @@ export struct FingerprintDetailSheet {
           .backgroundColor(this.palette().bgElevated)
           .height(ACTION_HEIGHT)
           .borderRadius(RADIUS_MD)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .layoutWeight(1)
           .onClick((): void => {
             this.confirmRandomize();
@@ -1478,6 +1576,7 @@ export struct FingerprintDetailSheet {
           .backgroundColor(this.palette().bgElevated)
           .height(ACTION_HEIGHT)
           .borderRadius(RADIUS_MD)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .layoutWeight(1)
           .onClick((): void => {
             this.onOpenSelfTest();
@@ -1491,6 +1590,7 @@ export struct FingerprintDetailSheet {
           .backgroundColor(PRIMARY_ACTION_BLUE)
           .height(ACTION_HEIGHT)
           .borderRadius(RADIUS_MD)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .layoutWeight(1)
           .onClick((): void => {
             this.trySave();

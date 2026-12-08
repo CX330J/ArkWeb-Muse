@@ -8,6 +8,8 @@
  * of waiting for the next host snapshot.
  */
 
+import { curves } from '@kit.ArkUI';
+import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
 import {
   PROXY_UI_DARK_KEY,
   ProxyUiColors,
@@ -19,8 +21,41 @@ import {
 /** Minimum touch target per HarmonyOS UX guidance. */
 export const MIN_TOUCH_VP: number = 44;
 
+/**
+ * Minimum effective touch band for compact widgets (vp). A 30vp chip or a
+ * 28vp segment keeps its compact VISUAL height, while `responseRegion`
+ * expands its hit area to this band (>= 36vp) so a 120 Hz tap never misses.
+ */
+export const MIN_TOUCH_BAND_VP: number = 36;
+
+/** Visual height of the Toggle switch thumb track (vp). */
+export const TOGGLE_VISUAL_HEIGHT: number = 20;
+
 /** Fallback window after which an unconfirmed segment tap reverts (ms). */
 const SEGMENT_OPTIMISTIC_FALLBACK_MS: number = 500;
+
+/** 120 Hz interpolation window for the segment selection settle (ms). */
+const SEGMENT_ANIM_MS: number = 140;
+
+/**
+ * Effective touch-band height for a visual height — never below 36vp, so a
+ * compact chip/segment keeps its dense look without a sub-36vp hit area.
+ */
+export function touchBandHeight(visualHeight: number): number {
+  return visualHeight < MIN_TOUCH_BAND_VP ? MIN_TOUCH_BAND_VP : visualHeight;
+}
+
+/**
+ * Negative Y offset that CENTERS the >= 36vp touch band on a compact visual
+ * (30vp -> -3, 28vp -> -4, 32vp -> -2). Returns 0 when the visual already
+ * clears the minimum band, so tall controls keep their natural region.
+ */
+export function touchBandOffsetY(visualHeight: number): number {
+  if (visualHeight >= MIN_TOUCH_BAND_VP) {
+    return 0;
+  }
+  return (visualHeight - MIN_TOUCH_BAND_VP) / 2;
+}
 
 /**
  * Calm slate surface behind the `已停止` status pill: a soft light tint in
@@ -59,6 +94,14 @@ export struct FilterChip {
       .maxLines(1)
       .textOverflow({ overflow: TextOverflow.Ellipsis })
       .textAlign(TextAlign.Center)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+      // Visual stays a dense 30vp chip; the hit band reaches 36vp.
+      .responseRegion({
+        x: 0,
+        y: touchBandOffsetY(30),
+        width: '100%',
+        height: touchBandHeight(30)
+      })
       .accessibilityText(this.label + (this.selected ? '，已选中' : '，未选中'))
       .onClick(() => this.onChipClick())
   }
@@ -142,14 +185,22 @@ export struct SegmentedBar {
     if (this.effectiveSelected() === value) {
       return;
     }
-    this.optimisticValue = value;
+    // The highlight pill flips on the tap frame (animateTo runs `update`
+    // synchronously) and settles on the locked 120 Hz pipeline.
+    this.clearFallbackTimer();
+    animateAt120Hz(this.getUIContext(), SEGMENT_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.optimisticValue = value;
+      });
     this.onSelect(value);
     // The host is expected to echo selectedValue; if it does not, revert to
     // the last accepted value after a short grace period.
-    this.clearFallbackTimer();
     this.fallbackTimer = setTimeout(() => {
       this.fallbackTimer = -1;
-      this.optimisticValue = '';
+      animateAt120Hz(this.getUIContext(), SEGMENT_ANIM_MS,
+        curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+          this.optimisticValue = '';
+        });
     }, SEGMENT_OPTIMISTIC_FALLBACK_MS);
   }
 
@@ -199,6 +250,13 @@ export struct SegmentedBar {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .textAlign(TextAlign.Center)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          // Segment visuals stay `barHeight - 6`; the tap band is >= 36vp.
+          .responseRegion({
+            x: 0,
+            y: touchBandOffsetY(this.segmentHeight()),
+            width: '100%',
+            height: touchBandHeight(this.segmentHeight())
+          })
           .accessibilityText(option.label
             + (this.effectiveSelected() === option.value ? '，已选中' : '，未选中'))
           .onClick(() => this.selectOption(option.value))
@@ -391,6 +449,14 @@ export struct ToggleRow {
       .layoutWeight(1)
 
       Toggle({ type: ToggleType.Switch, isOn: this.isOn })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        // The switch track is compact; the tap band reaches 36vp.
+        .responseRegion({
+          x: 0,
+          y: touchBandOffsetY(TOGGLE_VISUAL_HEIGHT),
+          width: '100%',
+          height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
+        })
         .accessibilityText(this.label + (this.isOn ? '，当前开启' : '，当前关闭'))
         .onChange((on: boolean) => {
           // Programmatic prop echoes must never re-fire the host callback.
@@ -588,6 +654,7 @@ export struct WeightSliderRow {
         .selectedColor(ProxyUiColors.primary(this.darkMode))
         .blockColor(ProxyUiColors.primary(this.darkMode))
         .constraintSize({ minHeight: MIN_TOUCH_VP })
+        .accessibilityText(this.label + '权重滑块，当前 ' + this.dragValue.toString())
         .onChange((value: number, mode: SliderChangeMode) => {
           const rounded: number = Math.round(value);
           if (mode === SliderChangeMode.Moving) {
@@ -652,6 +719,14 @@ export struct PrimaryButton {
       .borderRadius(this.buttonRadius)
       .height(this.buttonHeight)
       .width('100%')
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+      // Hosts may shrink the visual CTA; the hit band never drops below 36vp.
+      .responseRegion({
+        x: 0,
+        y: touchBandOffsetY(this.buttonHeight),
+        width: '100%',
+        height: touchBandHeight(this.buttonHeight)
+      })
       .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
       .enabled(this.isEnabled)
       .accessibilityText(this.label + (this.isEnabled ? '' : '，不可用'))
@@ -676,6 +751,7 @@ export struct GhostButton {
       .height(32)
       .constraintSize({ minWidth: 44 })
       .padding({ left: 12, right: 12 })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       // Visual height stays compact; the hit target reaches 44vp.
       .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
       .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })

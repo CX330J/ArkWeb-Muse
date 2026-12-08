@@ -163,6 +163,9 @@ export struct AccountCard {
       }
       .layoutWeight(1)
       .alignItems(VerticalAlign.Center)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+      // The card body stays a compact row; the tap band is a full 44vp.
+      .responseRegion({ x: 0, y: -4, width: '100%', height: 44 })
       .onClick(() => {
         this.onCardTapped();
       })
@@ -182,6 +185,7 @@ export struct AccountCard {
         .backgroundColor(this.palette().bgElevated)
         .margin({ left: SPACE_SM })
         .responseRegion({ x: -8, y: -8, width: 44, height: 44 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
           this.onActionTapped();
         })

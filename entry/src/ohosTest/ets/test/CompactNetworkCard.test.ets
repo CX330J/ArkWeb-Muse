@@ -9,7 +9,9 @@
  *  - compact pill text derived from the SAME `resolveNetworkAction` the card
  *    renders (OFF wins; transport and action use the short words);
  *  - every ink/surface pair used by the compact header and the rule rows
- *    clears WCAG AA (>= 4.5:1) in light AND dark mode.
+ *    clears WCAG AA (>= 4.5:1) in light AND dark mode;
+ *  - the shared compact-widget touch band never drops below 36vp and stays
+ *    centered on the dense visual (chip / segment / switch).
  *
  * Pure logic only: no Kit API, no device, no network.
  *
@@ -28,6 +30,12 @@ import {
   UiNetworkEnv,
   UiWifiSsidRule
 } from '../../../main/ets/ui/proxy/ProxyUiModels';
+import {
+  MIN_TOUCH_BAND_VP,
+  TOGGLE_VISUAL_HEIGHT,
+  touchBandHeight,
+  touchBandOffsetY
+} from '../../../main/ets/ui/proxy/ProxyUiWidgets';
 
 /** Typed automation-state fixture (defaults match defaultAutomationState). */
 function stateOf(enabled: boolean, cellular: UiNetworkAutoAction,
@@ -212,6 +220,37 @@ export default function compactNetworkCardTest() {
       it('ruleDeleteInkMeetsAaOnField', 0, () => {
         expect(contrastRatio('#B91C1C', ProxyUiColors.field(false)) >= 4.5).assertTrue();
         expect(contrastRatio('#F87171', ProxyUiColors.field(true)) >= 4.5).assertTrue();
+      });
+    });
+
+    describe('touchBand', () => {
+      it('minimumBandIs36Vp', 0, () => {
+        expect(MIN_TOUCH_BAND_VP).assertEqual(36);
+        expect(touchBandHeight(30)).assertEqual(36);
+        expect(touchBandHeight(28)).assertEqual(36);
+        expect(touchBandHeight(32)).assertEqual(36);
+      });
+
+      it('tallControlsKeepNaturalHeight', 0, () => {
+        expect(touchBandHeight(36)).assertEqual(36);
+        expect(touchBandHeight(44)).assertEqual(44);
+        expect(touchBandOffsetY(36)).assertEqual(0);
+        expect(touchBandOffsetY(44)).assertEqual(0);
+      });
+
+      it('offsetCentersBandOnCompactVisual', 0, () => {
+        expect(touchBandOffsetY(30)).assertEqual(-3);
+        expect(touchBandOffsetY(28)).assertEqual(-4);
+        expect(touchBandOffsetY(32)).assertEqual(-2);
+        // visual + 2 * |offset| === band height (the band stays centered).
+        expect(30 + 2 * Math.abs(touchBandOffsetY(30))).assertEqual(touchBandHeight(30));
+        expect(28 + 2 * Math.abs(touchBandOffsetY(28))).assertEqual(touchBandHeight(28));
+      });
+
+      it('switchAndChipBandsClearMinimum', 0, () => {
+        expect(touchBandHeight(TOGGLE_VISUAL_HEIGHT)).assertEqual(36);
+        expect(touchBandOffsetY(TOGGLE_VISUAL_HEIGHT)).assertEqual(-8);
+        expect(touchBandHeight(30)).assertEqual(36);
       });
     });
   });
