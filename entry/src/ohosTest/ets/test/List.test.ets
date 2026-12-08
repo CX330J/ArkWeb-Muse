@@ -1,6 +1,13 @@
 import { describe, it, expect } from '@ohos/hypium';
 import abilityTest from './Ability.test';
+import contractsSmokeTest from './ContractsSmoke.test';
+import coreSecurityTest from './CoreSecurity.test';
+import profilesFingerprintTest from './ProfilesFingerprint.test';
 import proxyBaseAutomationTest from './ProxyBaseAutomation.test';
+import proxyOpenWrtTest from './ProxyOpenWrt.test';
+import webNativeBridgesTest from './WebNativeBridges.test';
+import uiAccountsHelpersTest from './UiAccountsHelpers.test';
+import uiProxyAdvancedHelpersTest from './UiProxyAdvancedHelpers.test';
 import multiSubSmartChainTest from './MultiSubSmartChainTest.test';
 import stickyHealthControllerTest from './StickyHealthControllerTest.test';
 import notificationPhaseATest from './NotificationPhaseATest.test';
@@ -22,7 +29,14 @@ import iteration10IntegrationTest from './Iteration10Integration.test';
 
 export default function testsuite() {
   abilityTest();
+  contractsSmokeTest();
+  coreSecurityTest();
+  profilesFingerprintTest();
   proxyBaseAutomationTest();
+  proxyOpenWrtTest();
+  webNativeBridgesTest();
+  uiAccountsHelpersTest();
+  uiProxyAdvancedHelpersTest();
   multiSubSmartChainTest();
   stickyHealthControllerTest();
   notificationPhaseATest();
