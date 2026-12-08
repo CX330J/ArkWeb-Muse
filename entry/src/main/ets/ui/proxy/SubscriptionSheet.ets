@@ -868,9 +868,11 @@ export struct SubscriptionSheet {
       .layoutWeight(1)
       .scrollBar(BarState.Off)
       // Continuous scrolling keeps the 120 Hz pump alive; the booster's idle
-      // timeout relaxes it as soon as the scroll stops.
+      // timeout relaxes it as soon as the scroll stops. Coalesced so a 120 Hz
+      // scroll callback re-arms at most once per rearm window instead of
+      // cancelling + recreating the idle timeout on every frame.
       .onDidScroll(() => {
-        this.scrollBooster.boostFor(120);
+        this.scrollBooster.coalescedBoostFor(120);
       })
     }
     .width('100%')

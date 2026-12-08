@@ -607,9 +607,11 @@ export struct AccountTabView {
         scrollBackward: NestedScrollMode.SELF_FIRST
       })
       // Continuous scrolling keeps the 120 Hz pump alive; 120 ms after the
-      // last scroll frame the booster relaxes to the idle rate.
+      // last scroll frame the booster relaxes to the idle rate. Coalesced so
+      // a 120 Hz scroll callback re-arms at most once per rearm window instead
+      // of cancelling + recreating the idle timeout on every frame.
       .onDidScroll(() => {
-        this.scrollBooster.boostFor(120);
+        this.scrollBooster.coalescedBoostFor(120);
       })
       .width('100%')
       // The list owns the whole top area: status strip + banner + rename bar

@@ -39,6 +39,13 @@ import {
   TW_FLAG_EMOJI
 } from '../../../main/ets/ui/proxy/ProxyUiModels';
 import {
+  buildPurityScoreMap,
+  filterAndSortNodes,
+  NodePurityEntry,
+  NodeSortMode,
+  NODE_LIST_MAX_COUNT
+} from '../../../main/ets/ui/proxy/NodeExplorerView';
+import {
   NodeTopologyMeta,
   PoolTier,
   STICKY_ACTION_FAILOVER_SWITCHED,
@@ -208,6 +215,32 @@ class PassthroughVault implements ISecureVault {
   decryptBytes(cipher: Uint8Array): Promise<Uint8Array> {
     return Promise.resolve(cipher);
   }
+}
+
+function makePurityEntry(nodeName: string, score: number): NodePurityEntry {
+  const entry: NodePurityEntry = {
+    nodeName: nodeName,
+    compositeScore: score
+  };
+  return entry;
+}
+
+function purityEntriesForReuse(): Array<NodePurityEntry> {
+  const entries: Array<NodePurityEntry> = [
+    makePurityEntry('alpha', 30),
+    makePurityEntry('bravo', 90),
+    makePurityEntry('charlie', 60)
+  ];
+  return entries;
+}
+
+function reuseSampleNodes(): Array<ProxyNode> {
+  const nodes: Array<ProxyNode> = [
+    makeNode('alpha', 'US', 120),
+    makeNode('bravo', 'US', 300),
+    makeNode('charlie', 'US', 200)
+  ];
+  return nodes;
 }
 
 // ------------------------------------------------------------------ suites
@@ -456,6 +489,52 @@ export default function iteration9UpgradeTest() {
         .assertEqual('⚠ 网络波动，请重试');
       expect(formatHopAttributionDetail(makeAttr(HopAttributionStatus.OFFLINE, -1, -1, 0)))
         .assertEqual('⚠ 当前离线');
+    });
+  });
+
+  describe('iteration20PurityMapReuse', () => {
+    it('prebuiltMapProducesIdenticalOrdering', 0, () => {
+      const nodes: Array<ProxyNode> = reuseSampleNodes();
+      const entries: Array<NodePurityEntry> = purityEntriesForReuse();
+      const rebuilt: Array<ProxyNode> = filterAndSortNodes(nodes, entries, 'all', '', false,
+        NodeSortMode.IPURE, '', NODE_LIST_MAX_COUNT);
+      const prebuilt: Map<string, number> = buildPurityScoreMap(entries);
+      const reused: Array<ProxyNode> = filterAndSortNodes(nodes, entries, 'all', '', false,
+        NodeSortMode.IPURE, '', NODE_LIST_MAX_COUNT, prebuilt);
+      expect(reused.length).assertEqual(rebuilt.length);
+      for (let i = 0; i < rebuilt.length; i++) {
+        expect(reused[i].name).assertEqual(rebuilt[i].name);
+      }
+      // Purity desc: bravo (90) → charlie (60) → alpha (30).
+      expect(reused[0].name).assertEqual('bravo');
+      expect(reused[2].name).assertEqual('alpha');
+    });
+
+    it('prebuiltMapIsUsedInsteadOfRebuilding', 0, () => {
+      const nodes: Array<ProxyNode> = reuseSampleNodes();
+      // An empty prebuilt map must win over the passed entries (proving the
+      // caller-supplied lookup is reused, not silently rebuilt).
+      const emptyMap: Map<string, number> = new Map<string, number>();
+      const rows: Array<ProxyNode> = filterAndSortNodes(nodes, purityEntriesForReuse(), 'all', '',
+        false, NodeSortMode.IPURE, '', NODE_LIST_MAX_COUNT, emptyMap);
+      // Missing purity sorts last by name: alpha → bravo → charlie.
+      expect(rows[0].name).assertEqual('alpha');
+      expect(rows[1].name).assertEqual('bravo');
+      expect(rows[2].name).assertEqual('charlie');
+    });
+
+    it('prebuiltMapMatchesScoreModeOrdering', 0, () => {
+      const nodes: Array<ProxyNode> = reuseSampleNodes();
+      const entries: Array<NodePurityEntry> = purityEntriesForReuse();
+      const rebuilt: Array<ProxyNode> = filterAndSortNodes(nodes, entries, 'all', '', false,
+        NodeSortMode.SCORE, '', NODE_LIST_MAX_COUNT);
+      const prebuilt: Map<string, number> = buildPurityScoreMap(entries);
+      const reused: Array<ProxyNode> = filterAndSortNodes(nodes, entries, 'all', '', false,
+        NodeSortMode.SCORE, '', NODE_LIST_MAX_COUNT, prebuilt);
+      expect(reused.length).assertEqual(rebuilt.length);
+      for (let i = 0; i < rebuilt.length; i++) {
+        expect(reused[i].name).assertEqual(rebuilt[i].name);
+      }
     });
   });
 

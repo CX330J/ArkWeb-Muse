@@ -249,6 +249,11 @@ function applyNodeSort(rows: Array<ProxyNode>, sortMode: NodeSortMode,
  * Builds the purity Map ONCE before sorting (O(N + P + N log N)), applies the
  * WinUI filter predicate (country AND availability AND search containment),
  * then caps the result at `maxCount` (default 250).
+ *
+ * Callers that already own a purity lookup (the view rebuilds one per
+ * snapshot for its row chips) pass it as `prebuiltPurityByName` so the map is
+ * NOT rebuilt a second time per filter/refresh. The result is identical
+ * either way — the prebuilt map is only a reuse optimisation.
  */
 export function filterAndSortNodes(
   nodes: Array<ProxyNode>,
@@ -258,9 +263,11 @@ export function filterAndSortNodes(
   availableOnly: boolean,
   sortMode: NodeSortMode = NodeSortMode.DELAY,
   activeNodeName: string = '',
-  maxCount: number = NODE_LIST_MAX_COUNT
+  maxCount: number = NODE_LIST_MAX_COUNT,
+  prebuiltPurityByName?: Map<string, number>
 ): Array<ProxyNode> {
-  const purityByName: Map<string, number> = buildPurityScoreMap(purityEntries);
+  const purityByName: Map<string, number> = prebuiltPurityByName === undefined
+    ? buildPurityScoreMap(purityEntries) : prebuiltPurityByName;
   const result: Array<ProxyNode> = [];
   for (let i = 0; i < nodes.length; i++) {
     const node: ProxyNode = nodes[i];
@@ -402,11 +409,6 @@ export struct NodeExplorerView {
   @State @Watch('onFilterChanged') debouncedSearch: string = '';
   @State @Watch('onFilterChanged') countryKey: string = 'all';
   @State @Watch('onFilterChanged') availableOnly: boolean = false;
-  /**
-   * Latency-first is the ONLY ordering now. The enum and the pure sort helper
-   * stay exported for hosts/tests, but the UI no longer exposes a selector.
-   */
-  @State @Watch('onFilterChanged') sortMode: NodeSortMode = NodeSortMode.DELAY;
   /** Row count after filtering, mirrored from the data source for the empty state. */
   @State resultCount: number = 0;
   /** Number of primary rows currently rendered (grows by NODE_PAGE_STEP). */
@@ -481,10 +483,12 @@ export struct NodeExplorerView {
    * or preserves the paginated window.
    */
   private rebuildDataSource(resetWindow: boolean): void {
+    // Build the purity lookup ONCE and reuse it for both the sort and the row
+    // chips (previously it was built twice per filter/refresh).
     this.purityByName = buildPurityScoreMap(this.purityEntries);
     const rows: Array<ProxyNode> = filterAndSortNodes(this.nodes, this.purityEntries,
       this.countryKey, this.debouncedSearch, this.availableOnly, NodeSortMode.DELAY,
-      this.activeNodeName, NODE_LIST_MAX_COUNT);
+      this.activeNodeName, NODE_LIST_MAX_COUNT, this.purityByName);
     const partition: NodeRowPartition = partitionNodeRows(rows, this.availableOnly);
     this.primaryRowsAll = partition.primaryRows;
     this.timedOutRows = partition.timedOutRows;
@@ -715,7 +719,8 @@ export struct NodeExplorerView {
         // by the green frame around the whole card (no checkmark glyph).
         Row({ space: 6 }) {
           if (this.purityFor(node.name) >= 0) {
-            Text('纯净 ' + this.purityFor(node.name).toString())
+            // Honest label: this is the composite score, not a purity figure.
+            Text('评分 ' + this.purityFor(node.name).toString())
               .fontSize(11)
               .fontWeight(FontWeight.Medium)
               .fontColor(this.purityFor(node.name) >= 70
@@ -730,7 +735,7 @@ export struct NodeExplorerView {
               .width(6)
               .height(6)
               .fill(latencyDotColor(node.delayMs, this.darkMode))
-            Text(nodeDelayText(node.delayMs))
+            Text(formatDelayText(node.delayMs))
               .fontSize(11)
               .fontWeight(FontWeight.Medium)
               .fontColor(node.delayMs > 0 ? ProxyUiColors.textSecondary(this.darkMode)
@@ -751,7 +756,7 @@ export struct NodeExplorerView {
       // same tap frame via the @State active-node rebuild.
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => this.onSelectNode(node.name))
-      .accessibilityText('节点 ' + node.name + '，延迟 ' + nodeDelayText(node.delayMs)
+      .accessibilityText('节点 ' + node.name + '，延迟 ' + formatDelayText(node.delayMs)
         + (this.isRowActive(node.name) ? '，当前出口，点按查看' : '，点按选择'))
 
       // Right-most: dedicated speed-test button. Always visible — including on
@@ -1027,21 +1032,6 @@ export struct NodeExplorerView {
     .width('100%')
     .alignItems(HorizontalAlign.Start)
   }
-}
-
-/**
- * Node row delay text. A measured probe timeout is exactly `0` and must read
- * a red `超时`; a never-measured node is negative and reads a calm gray
- * `未测速`. The two states must never collapse into one label.
- */
-function nodeDelayText(delayMs: number): string {
-  if (delayMs < 0) {
-    return '未测速';
-  }
-  if (delayMs === 0) {
-    return '超时';
-  }
-  return formatDelayText(delayMs);
 }
 
 /**

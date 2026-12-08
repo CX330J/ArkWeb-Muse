@@ -22,12 +22,6 @@ import {
   regionSearchAliases
 } from '../../proxy/filter/RegionDict';
 
-/** Regions that always get a dedicated filter pill (core six). */
-export const NODE_CORE_REGION_CODES: Array<string> = ['US', 'JP', 'SG', 'TW', 'HK', 'KR'];
-
-/** Extra region pills rendered only when their live count is > 0. */
-export const NODE_EXTRA_REGION_CODES: Array<string> = ['GB', 'DE'];
-
 /**
  * Codes that are NOT part of the `其他` bucket. Every code with a dedicated
  * pill (core six + GB/DE) is excluded so `其他` never double-counts them.
