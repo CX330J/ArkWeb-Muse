@@ -30,6 +30,7 @@ import {
   delayStatusFill,
   isProxyUiDark,
   readableForegroundOn,
+  stripInvisibleTwFlag,
   toUserFacingProxyError,
   UiNetworkAutomationState,
   UiNetworkEnv,
@@ -455,8 +456,10 @@ export struct ProxyTabView {
       }
       .width('100%')
 
-      // Active exit node (CHAINED never renders a 直连 fallback)
-      Text(heroNodeText(this.snapshot.mode, this.snapshot.activeNode))
+      // Active exit node (CHAINED never renders a 直连 fallback). Display-only
+      // strip: the CN ROM paints a raw 🇹🇼 pair as a blank gap, so composite
+      // names like `203.0.113.7 | example-airport | 🇹🇼 V-TW 01` must not leave one.
+      Text(stripInvisibleTwFlag(heroNodeText(this.snapshot.mode, this.snapshot.activeNode)))
         .fontSize(15)
         .fontWeight(600)
         .fontColor(ProxyUiColors.text(this.darkMode))

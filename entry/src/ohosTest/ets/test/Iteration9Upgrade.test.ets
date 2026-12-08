@@ -35,7 +35,8 @@ import {
   formatHopAttributionDetail,
   NodeRegionBadge,
   nodeRegionBadge,
-  stripInvisibleTwFlag
+  stripInvisibleTwFlag,
+  TW_FLAG_EMOJI
 } from '../../../main/ets/ui/proxy/ProxyUiModels';
 import {
   NodeTopologyMeta,
@@ -470,6 +471,12 @@ export default function iteration9UpgradeTest() {
       // Idempotent — the row re-runs it on every rebuild.
       const once: string = stripInvisibleTwFlag('🇹🇼 V-TW 01');
       expect(stripInvisibleTwFlag(once)).assertEqual('V-TW 01');
+      // Inline pair inside a composite chain name (hero card / smart-filter
+      // winner row): every ` | ` separator survives, only the pair and the
+      // space it leaves behind are dropped.
+      const chained: string = '203.0.113.7 | example-airport | ' + TW_FLAG_EMOJI + ' V-TW 01';
+      expect(stripInvisibleTwFlag(chained))
+        .assertEqual('203.0.113.7 | example-airport | V-TW 01');
     });
 
     it('twFlaggedNameGetsTwPillInsteadOfInvisibleGlyph', 0, () => {

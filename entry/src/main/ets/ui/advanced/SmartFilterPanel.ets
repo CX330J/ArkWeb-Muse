@@ -30,7 +30,8 @@ import {
   isProxyUiDark,
   screeningPercent,
   normalizeScoreWeightsSum,
-  ScreenedNodeBrief
+  ScreenedNodeBrief,
+  stripInvisibleTwFlag
 } from '../proxy/ProxyUiModels';
 import {
   FilterChip,
@@ -331,7 +332,10 @@ export struct SmartFilterPanel {
           ForEach(this.topNodes, (node: ScreenedNodeBrief) => {
             Row({ space: 8 }) {
               Column({ space: 2 }) {
-                Text(node.name)
+                // Display-only: the CN ROM paints a raw 🇹🇼 pair as a blank
+                // gap, so the visible copy drops it; the callback below still
+                // receives the RAW node name.
+                Text(stripInvisibleTwFlag(node.name))
                   .fontSize(12)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(ProxyUiColors.text(this.darkMode))
