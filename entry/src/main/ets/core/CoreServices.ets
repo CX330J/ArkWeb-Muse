@@ -8,6 +8,7 @@
  */
 import { common } from '@kit.AbilityKit';
 import { SafeLogger, appLogger } from './logging/SafeLogger';
+import { RetryableInit } from './RetryableInit';
 import { HuksVault } from './security/HuksVault';
 import { PreferencesStore } from './storage/PreferencesStore';
 
@@ -18,8 +19,12 @@ export class CoreServices {
   private static loggerInstance: SafeLogger = appLogger;
   private static vaultInstance: HuksVault = new HuksVault();
   private static prefsInstance: PreferencesStore = new PreferencesStore();
-  private static initPromise: Promise<void> | null = null;
-  private static initialized: boolean = false;
+  /**
+   * P1-APP-9: the init gate clears its in-flight slot on rejection, so a
+   * transient failure (locked prefs file / TEE error) is retryable instead
+   * of caching a permanent rejection for the whole process lifetime.
+   */
+  private static initGate: RetryableInit = new RetryableInit();
 
   /** Redacting logger (usable even before init). */
   static get logger(): SafeLogger {
@@ -38,29 +43,24 @@ export class CoreServices {
 
   /** Whether init has fully completed. */
   static get isInitialized(): boolean {
-    return CoreServices.initialized;
+    return CoreServices.initGate.isCompleted();
   }
 
   /**
    * Initializes logger + vault + preferences. Idempotent: concurrent and
-   * repeated calls share one in-flight promise. Never throws — failures
-   * are logged and rethrown to the awaiting caller only.
+   * repeated calls share one in-flight promise; a REJECTED attempt is not
+   * cached, so the next call retries. Never throws synchronously — failures
+   * are rethrown to the awaiting caller only.
    */
   static init(context: common.Context): Promise<void> {
-    if (CoreServices.initialized) {
-      return Promise.resolve();
-    }
-    if (CoreServices.initPromise !== null) {
-      return CoreServices.initPromise;
-    }
-    CoreServices.initPromise = CoreServices.prefsInstance.init(context)
-      .then(() => {
-        return CoreServices.vaultInstance.init();
-      })
-      .then(() => {
-        CoreServices.initialized = true;
-        CoreServices.loggerInstance.info('CoreServices', 'core services initialized');
-      });
-    return CoreServices.initPromise;
+    return CoreServices.initGate.run((): Promise<void> => {
+      return CoreServices.prefsInstance.init(context)
+        .then((): Promise<void> => {
+          return CoreServices.vaultInstance.init();
+        })
+        .then((): void => {
+          CoreServices.loggerInstance.info('CoreServices', 'core services initialized');
+        });
+    });
   }
 }

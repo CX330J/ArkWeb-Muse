@@ -71,6 +71,13 @@ export class AppNotificationService {
   private nextRollingId: number = ROLLING_ID_START;
   private readonly agentCache: Map<string, WantAgent> = new Map<string, WantAgent>();
   private readonly trackedIds: Map<string, Array<number>> = new Map<string, Array<number>>();
+  /**
+   * Published notification id per (profileId, session-or-kind) key.
+   * `cancelByTag()` consults this map first so a close() carrying the
+   * sessionId cancels the exact published id even when the payload's id was
+   * derived from the kind fallback (P2-APP-22).
+   */
+  private readonly sessionIds: Map<string, number> = new Map<string, number>();
 
   /** Synchronous snapshot for `MuseNotifyBridge.isEnabled()`. */
   isPermissionEnabled(): boolean {
@@ -185,6 +192,12 @@ export class AppNotificationService {
       };
       await notificationManager.publish(request);
       this.trackId(payload.profileId, notificationId);
+      // Map BOTH the published session key (sessionId, else kind) and the raw
+      // sessionId (possibly empty) so any close() variant resolves the exact
+      // published id instead of hashing a different suffix.
+      const suffix: string = payload.sessionId.length > 0 ? payload.sessionId : payload.kind;
+      this.sessionIds.set(this.sessionKey(payload.profileId, suffix), notificationId);
+      this.sessionIds.set(this.sessionKey(payload.profileId, payload.sessionId), notificationId);
       return true;
     } catch (err) {
       // Missing permission / publish rejection: never propagate to the UI.
@@ -243,6 +256,15 @@ export class AppNotificationService {
       }
       this.trackedIds.delete(profileId);
     }
+    const staleKeys: Array<string> = [];
+    this.sessionIds.forEach((value: number, key: string): void => {
+      if (key.startsWith(profileId + ':')) {
+        staleKeys.push(key);
+      }
+    });
+    for (let i = 0; i < staleKeys.length; i++) {
+      this.sessionIds.delete(staleKeys[i]);
+    }
     try {
       await notificationManager.setBadgeNumber(0);
     } catch (err) {
@@ -252,12 +274,15 @@ export class AppNotificationService {
 
   /** Cancels the notification a tag maps to (Web Notification close()). */
   async cancelByTag(profileId: string, tag: string): Promise<void> {
-    const id: number = notificationIdForSession(profileId, tag);
+    const key: string = this.sessionKey(profileId, tag);
+    const mapped: number | undefined = this.sessionIds.get(key);
+    const id: number = mapped !== undefined ? mapped : notificationIdForSession(profileId, tag);
     try {
       await notificationManager.cancel(id);
     } catch (err) {
       // Already dismissed / no such notification.
     }
+    this.sessionIds.delete(key);
     const ids: Array<number> | undefined = this.trackedIds.get(profileId);
     if (ids !== undefined) {
       const index: number = ids.indexOf(id);
@@ -330,6 +355,11 @@ export class AppNotificationService {
   private requestCodeFor(key: string): number {
     const hash: number = notificationHash(key);
     return hash > 0 ? hash : WANT_AGENT_REQUEST_CODE;
+  }
+
+  /** Key for the published-id map: profile + session-or-kind. */
+  private sessionKey(profileId: string, sessionOrKind: string): string {
+    return profileId + ':' + sessionOrKind;
   }
 
   private trackId(profileId: string, id: number): void {

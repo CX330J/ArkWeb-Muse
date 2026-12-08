@@ -31,10 +31,17 @@
  */
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { huks } from '@kit.UniversalKeystoreKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { ISecureVault } from '../../contracts/CoreContracts';
+import { RetryableInit } from '../RetryableInit';
 import { appLogger } from '../logging/SafeLogger';
 
 const TAG: string = 'HuksVault';
+
+/** HUKS error: the queried key does not exist (safe to generate). */
+export const HUKS_ERROR_KEY_NOT_FOUND: number = 12000011;
+/** HUKS error: a key with the same alias already exists (API 20+). */
+export const HUKS_ERROR_KEY_ALREADY_EXISTS: number = 12000017;
 
 /** HUKS key alias for the vault master key (v1). */
 export const VAULT_KEY_ALIAS: string = 'arkweb_muse_vault_aes256_v1';
@@ -338,6 +345,12 @@ async function gcmDecrypt(nonce: Uint8Array, combined: Uint8Array): Promise<Uint
 
 // ==================== The vault ====================
 
+/** Numeric BusinessError code of a caught object (-1 when unavailable). */
+function huksErrorCode(err: Object): number {
+  const business: BusinessError = err as BusinessError;
+  return typeof business.code === 'number' ? business.code : -1;
+}
+
 /**
  * Hardware-backed secure vault. One process-wide master key; every
  * `encryptBytes` call draws a fresh random nonce, so identical plaintexts
@@ -345,23 +358,23 @@ async function gcmDecrypt(nonce: Uint8Array, combined: Uint8Array): Promise<Uint
  */
 export class HuksVault implements ISecureVault {
   private ready: boolean = false;
-  private initPromise: Promise<void> | null = null;
+  /**
+   * P1-APP-9: a failed init is retryable — RetryableInit clears its in-flight
+   * slot on rejection instead of caching it for the process lifetime.
+   */
+  private readonly initGate: RetryableInit = new RetryableInit();
 
   /**
    * Idempotent async init: ensures the HUKS master key exists (generates it
-   * on first use). Concurrent callers share one in-flight promise.
+   * on first use). Concurrent callers share one in-flight promise; a failed
+   * attempt can be retried by the next caller.
    */
   init(): Promise<void> {
-    if (this.ready) {
-      return Promise.resolve();
-    }
-    if (this.initPromise !== null) {
-      return this.initPromise;
-    }
-    this.initPromise = this.ensureKey().then(() => {
-      this.ready = true;
+    return this.initGate.run((): Promise<void> => {
+      return this.ensureKey().then((): void => {
+        this.ready = true;
+      });
     });
-    return this.initPromise;
   }
 
   /** Whether `init` has completed successfully. */
@@ -400,7 +413,14 @@ export class HuksVault implements ISecureVault {
     });
   }
 
-  /** Ensures the master key exists, generating it on first launch. */
+  /**
+   * Ensures the master key exists, generating it on first launch.
+   *
+   * P1-APP-9: a transient `isKeyItemExist` failure (TEE/IPC hiccup) must NOT
+   * be treated as "key missing" — generating a replacement key would make
+   * every existing vault payload undecryptable. Only the explicit
+   * "not found" code (12000011) or a resolved `false` may trigger generation.
+   */
   private async ensureKey(): Promise<void> {
     const checkOptions: huks.HuksOptions = {
       properties: []
@@ -409,8 +429,12 @@ export class HuksVault implements ISecureVault {
     try {
       exists = await huks.isKeyItemExist(VAULT_KEY_ALIAS, checkOptions);
     } catch (err) {
-      // 12000011 "queried entity does not exist" lands here as a rejection
-      // on some builds; treat any check failure as "must generate".
+      const code: number = huksErrorCode(err);
+      if (code !== HUKS_ERROR_KEY_NOT_FOUND) {
+        appLogger.warn(TAG, 'vault key existence check failed: code=' + code.toString());
+        throw err as Error;
+      }
+      // 12000011 "queried entity does not exist" → genuinely missing.
       exists = false;
     }
     if (exists) {
@@ -420,7 +444,18 @@ export class HuksVault implements ISecureVault {
     const genOptions: huks.HuksOptions = {
       properties: makeGenerateProperties()
     };
-    await huks.generateKeyItem(VAULT_KEY_ALIAS, genOptions);
+    try {
+      await huks.generateKeyItem(VAULT_KEY_ALIAS, genOptions);
+    } catch (err) {
+      const code: number = huksErrorCode(err);
+      if (code === HUKS_ERROR_KEY_ALREADY_EXISTS) {
+        // A concurrent creator won the race: the key is present, keep it.
+        appLogger.info(TAG, 'vault master key already present');
+        return;
+      }
+      appLogger.warn(TAG, 'vault key generation failed: code=' + code.toString());
+      throw err as Error;
+    }
     appLogger.info(TAG, 'vault master key generated');
   }
 

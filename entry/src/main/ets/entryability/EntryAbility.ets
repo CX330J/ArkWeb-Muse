@@ -56,6 +56,15 @@ export default class EntryAbility extends UIAbility {
   private publishedBottomVp: number = -1;
   private publishedWidthVp: number = -1;
   private publishedHeightVp: number = -1;
+  /**
+   * True once a POSITIVE inset has been measured. Before that, a zero sample
+   * (pre-layout / API failure) is ignored so the first frame keeps its
+   * spacer; afterwards zero is a REAL value (system bars hidden, rotation,
+   * desktop mode) and must be published so the UI collapses the spacer
+   * (P2-APP-13).
+   */
+  private topInsetMeasured: boolean = false;
+  private bottomInsetMeasured: boolean = false;
   /** True once loadContent succeeded — window APIs are safe to re-apply. */
   private contentLoaded: boolean = false;
 
@@ -391,7 +400,17 @@ export default class EntryAbility extends UIAbility {
 
   private writeTopInset(px: number): void {
     const vp: number = this.px2vp(px);
-    if (vp <= 0 || vp === this.publishedTopVp) {
+    if (!Number.isFinite(vp) || vp < 0) {
+      return;
+    }
+    if (vp <= 0 && !this.topInsetMeasured) {
+      // Never publish zero before the first real measurement.
+      return;
+    }
+    if (vp > 0) {
+      this.topInsetMeasured = true;
+    }
+    if (vp === this.publishedTopVp) {
       return;
     }
     this.publishedTopVp = vp;
@@ -400,7 +419,17 @@ export default class EntryAbility extends UIAbility {
 
   private writeBottomInset(px: number): void {
     const vp: number = this.px2vp(px);
-    if (vp <= 0 || vp === this.publishedBottomVp) {
+    if (!Number.isFinite(vp) || vp < 0) {
+      return;
+    }
+    if (vp <= 0 && !this.bottomInsetMeasured) {
+      // Never publish zero before the first real measurement.
+      return;
+    }
+    if (vp > 0) {
+      this.bottomInsetMeasured = true;
+    }
+    if (vp === this.publishedBottomVp) {
       return;
     }
     this.publishedBottomVp = vp;

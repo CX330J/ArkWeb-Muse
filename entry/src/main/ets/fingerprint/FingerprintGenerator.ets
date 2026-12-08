@@ -210,6 +210,7 @@ export function generateUniqueMobileFingerprint(
     timezone = preferredTimezone;
   } else {
     let zone: UsTimezoneId = PRIMARY_US_TIMEZONES[0];
+    let foundFree: boolean = false;
     for (let i = 0; i < PRIMARY_US_TIMEZONES.length; i++) {
       const candidate: UsTimezoneId = PRIMARY_US_TIMEZONES[i];
       let used: boolean = false;
@@ -221,11 +222,15 @@ export function generateUniqueMobileFingerprint(
       }
       if (!used) {
         zone = candidate;
+        foundFree = true;
         break;
       }
     }
-    if (zone === PRIMARY_US_TIMEZONES[0]) {
-      // New_York may already be taken (or all zones taken): rotate.
+    if (!foundFree) {
+      // Every primary zone is already used: rotate deterministically by the
+      // existing profile count. NEVER rotate unconditionally — after a
+      // profile deletion that freed New_York, rotating by count would hand
+      // out an already-used zone (P2-APP-14).
       zone = PRIMARY_US_TIMEZONES[existing.length % PRIMARY_US_TIMEZONES.length];
     }
     timezone = zone;
@@ -305,6 +310,77 @@ export function accentColorForSlot(slotIndex: number): string {
     idx = idx + len;
   }
   return palette[idx];
+}
+
+/** Runtime-safe string read for legacy/partial fingerprint JSON. */
+function safeString(value: string | undefined | null, fallback: string): string {
+  return (typeof value === 'string' && value.length > 0) ? value : fallback;
+}
+
+/** Runtime-safe boolean read (legacy builds omitted protection toggles). */
+function safeBool(value: boolean | undefined | null, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback;
+}
+
+/** Runtime-safe finite-number read. */
+function safeNumber(value: number | undefined | null, fallback: number): number {
+  return (typeof value === 'number' && isFinite(value)) ? value : fallback;
+}
+
+/**
+ * Backfills a persisted fingerprint that may predate the current schema.
+ *
+ * `index.json` written by an older build can miss any field (the six
+ * protection toggles, timezone offset, device strings, …). `normalizeAndValidateFingerprint`
+ * assumes a complete object, so a partial legacy entry would otherwise throw
+ * during `AppCoordinator.init` (P1-APP-8) or silently disable the WebRTC /
+ * canvas shields. Every missing field is restored to a safe default here;
+ * protection toggles default to ON and `isMobile` is forced true by the
+ * normalizer afterwards.
+ */
+export function backfillMobileUsFingerprint(raw: MobileUsFingerprint): MobileUsFingerprint {
+  const androidVersion: string = safeString(raw.androidVersion, '15');
+  const model: string = safeString(raw.deviceModel, 'Pixel 9 Pro');
+  const chromeFull: string = safeString(raw.chromeFullVersion, '134.0.6998.135');
+  const chromeMajor: number = safeNumber(raw.chromeMajor, 134);
+  const timezone: UsTimezoneId = (raw.timezone !== undefined && raw.timezone !== null)
+    ? raw.timezone : 'America/New_York';
+  const out: MobileUsFingerprint = {
+    presetId: safeString(raw.presetId, 'custom'),
+    deviceLabel: safeString(raw.deviceLabel, model),
+    deviceModel: model,
+    androidVersion: androidVersion,
+    buildId: safeString(raw.buildId, ''),
+    chromeMajor: chromeMajor,
+    chromeFullVersion: chromeFull,
+    isMobile: true,
+    userAgent: safeString(raw.userAgent, ''),
+    brands: buildChromeBrands(chromeMajor, chromeFull),
+    platform: 'Android',
+    platformVersion: safeString(raw.platformVersion, androidVersion + '.0.0'),
+    screenWidth: safeNumber(raw.screenWidth, 1080),
+    screenHeight: safeNumber(raw.screenHeight, 2400),
+    devicePixelRatio: safeNumber(raw.devicePixelRatio, 2.625),
+    hardwareConcurrency: safeNumber(raw.hardwareConcurrency, 8),
+    deviceMemory: safeNumber(raw.deviceMemory, 8),
+    maxTouchPoints: safeNumber(raw.maxTouchPoints, 5),
+    webglVendor: safeString(raw.webglVendor, 'Google Inc. (ARM)'),
+    webglRenderer: safeString(raw.webglRenderer, 'ANGLE (ARM, Mali-G715, OpenGL ES 3.2)'),
+    timezone: timezone,
+    timezoneOffsetMinutes: safeNumber(raw.timezoneOffsetMinutes, 300),
+    locale: 'en-US',
+    languages: ['en-US', 'en'],
+    acceptLanguage: 'en-US,en;q=0.9',
+    seed: safeNumber(raw.seed, 0x6D2B79F5),
+    fingerprintHash: safeString(raw.fingerprintHash, ''),
+    canvasNoiseEnabled: safeBool(raw.canvasNoiseEnabled, true),
+    webglNoiseEnabled: safeBool(raw.webglNoiseEnabled, true),
+    audioNoiseEnabled: safeBool(raw.audioNoiseEnabled, true),
+    clientRectsNoiseEnabled: safeBool(raw.clientRectsNoiseEnabled, true),
+    webrtcProtectionEnabled: safeBool(raw.webrtcProtectionEnabled, true),
+    hideWebViewArtifacts: safeBool(raw.hideWebViewArtifacts, true)
+  };
+  return out;
 }
 
 /**

@@ -43,8 +43,10 @@ import {
   WebPerfSnapshot,
   WebPerfTracker,
   buildNotifyBridgePermission,
+  buildProxyGateBlockedResponse,
   buildScrollSmoothnessScript,
   configureControllerPerformance,
+  continueResourceRequest,
   formatPerfLog,
   isMuseOrigin,
   prewarmMuseOrigins,
@@ -182,6 +184,14 @@ export struct MuseWebHost {
   private anrPolicy: RenderAnrPolicy = new RenderAnrPolicy();
   private perfTracker: WebPerfTracker = new WebPerfTracker();
   private firstLoadDone: boolean = false;
+  /** True once the FIRST document finished loading (onPageEnd). */
+  private firstLoadCompleted: boolean = false;
+  /** Gate closed after a load: the page must be reloaded when it reopens. */
+  private needsReloadOnGateOpen: boolean = false;
+  /** A renderer-crash reload was granted but deferred by a closed gate. */
+  private deferredRenderRecovery: boolean = false;
+  /** Last REAL Muse URL seen — never about:blank / web_error.html. */
+  private lastRealUrl: string = '';
   private controllerAttached: boolean = false;
   private lastTitle: string = '';
   private readonly notifyBridge: MuseNotifyBridge = new MuseNotifyBridge();
@@ -194,6 +204,9 @@ export struct MuseWebHost {
     // Startup prewarm is shared/debounced with AbilityStage, so mounting a
     // tab does not spam prepareForPageLoad.
     this.perfTracker.markColdStart();
+    if (isMuseOrigin(this.initialUrl)) {
+      this.lastRealUrl = this.initialUrl;
+    }
     // Preconnect ONLY once the proxy gate is confirmed: a prewarm while the
     // gate is closed would open a direct socket to muse.ai and leak the IP.
     if (this.proxyGateReady) {
@@ -221,25 +234,49 @@ export struct MuseWebHost {
    * @Watch handler for `proxyGateReady`.
    *
    * Opening the gate (false → true): preconnect now that traffic may flow
-   * through the tunnel, and issue the deferred first load if the controller
-   * attached while the gate was still closed.
+   * through the tunnel, reload the last real Muse URL (a network-flap during
+   * the first load, or a gate close after a live session, must not leave a
+   * blank web view), and replay any renderer-crash recovery that was
+   * deferred while the gate was closed (P2-APP-12).
    *
-   * Closing the gate (true → false): best-effort `stop()` halts any in-flight
-   * load immediately so no further direct request can complete.
+   * Closing the gate (true → false): this is a REAL network kill switch
+   * (P0-APP-2). `stop()` only halts the navigation; replacing the document
+   * with about:blank destroys every live WebSocket / EventSource / JS
+   * reconnect timer so no direct socket can survive the proxy handoff.
    */
   onProxyGateChanged(): void {
     if (this.proxyGateReady) {
       prewarmMuseOrigins();
-      if (this.controllerAttached && !this.firstLoadDone) {
-        this.loadInitialUrl();
+      const shouldLoad: boolean = !this.firstLoadDone || this.needsReloadOnGateOpen;
+      this.needsReloadOnGateOpen = false;
+      if (this.deferredRenderRecovery) {
+        // A renderer recovery was granted while the gate was closed: it owns
+        // the reload (same target), so do not issue a second load.
+        this.deferredRenderRecovery = false;
+        if (this.controllerAttached) {
+          this.performRenderReload(0);
+        }
+      } else if (this.controllerAttached && shouldLoad) {
+        this.loadGateTarget();
       }
       return;
+    }
+    this.needsReloadOnGateOpen = true;
+    if (!this.firstLoadCompleted) {
+      // The initial load never finished: re-issue it when the gate reopens.
+      this.firstLoadDone = false;
     }
     if (this.controllerAttached) {
       try {
         this.controller.stop();
       } catch (err) {
         // Controller detached or already idle — nothing to halt.
+      }
+      try {
+        // Kill-switch: unload the document so live sockets and JS timers die.
+        this.controller.loadUrl('about:blank');
+      } catch (err) {
+        // Controller detached — the remount path reloads anyway.
       }
     }
   }
@@ -249,12 +286,52 @@ export struct MuseWebHost {
     configureControllerPerformance(this.controller, BF_CACHE_DEFAULT_SIZE, BF_CACHE_DEFAULT_TTL_SEC);
   }
 
+  /**
+   * The URL a gate-open reload must use: the last REAL Muse URL, else the
+   * configured initial URL, else the home page. Never about:blank or the
+   * local error page (loading those as "home" would brick the session).
+   */
+  private targetUrlAfterGateOpen(): string {
+    if (this.lastRealUrl.length > 0 && isMuseOrigin(this.lastRealUrl)) {
+      return this.lastRealUrl;
+    }
+    const initial: string = this.initialUrl.trim();
+    if (initial.length > 0 && initial !== 'about:blank'
+      && initial.indexOf(ERROR_PAGE_RAWFILE) < 0
+      && (initial.startsWith('https://') || initial.startsWith('http://'))) {
+      return initial;
+    }
+    return HOME_URL;
+  }
+
+  /** Loads the gate-open target through the verified proxy. */
+  private loadGateTarget(): void {
+    const target: string = this.targetUrlAfterGateOpen();
+    if (target.length === 0) {
+      return;
+    }
+    this.firstLoadDone = true;
+    this.firstLoadCompleted = false;
+    try {
+      const headers: Array<Header> = [
+        { headerKey: 'Accept-Language', headerValue: this.fingerprint.acceptLanguage }
+      ];
+      this.controller.loadUrl(target, headers);
+    } catch (err) {
+      // Defensively swallowed: onControllerAttached guarantees attach order.
+    }
+  }
+
   /** Issue the deferred first load with the fingerprint Accept-Language. */
   private loadInitialUrl(): void {
     if (this.firstLoadDone || this.initialUrl.length === 0) {
       return;
     }
     this.firstLoadDone = true;
+    this.firstLoadCompleted = false;
+    if (isMuseOrigin(this.initialUrl)) {
+      this.lastRealUrl = this.initialUrl;
+    }
     try {
       const headers: Array<Header> = [
         { headerKey: 'Accept-Language', headerValue: this.fingerprint.acceptLanguage }
@@ -405,6 +482,25 @@ export struct MuseWebHost {
         }
       }
     }, ANR_GRACE_PERIOD_MS);
+  }
+
+  /**
+   * Reloads after a renderer crash. The current URL is used only when it is
+   * a REAL Muse origin; about:blank (gate kill switch) and the local error
+   * page fall back to the gate-open target so recovery never "restores" a
+   * blank or error document (P2-APP-12).
+   */
+  private performRenderReload(delayMs: number): void {
+    try {
+      const url: string = this.currentUrlSafe();
+      const target: string = isMuseOrigin(url) ? url : this.targetUrlAfterGateOpen();
+      this.controller.loadUrl(target.length > 0 ? target : HOME_URL);
+    } catch (err) {
+      // Renderer restart race — next onRenderExited retries.
+    }
+    if (this.onRenderRecovered) {
+      this.onRenderRecovered('renderer-exit-backoff-' + delayMs + 'ms');
+    }
   }
 
   /**
@@ -596,6 +692,26 @@ export struct MuseWebHost {
               return true;
             }
           })
+          .onInterceptRequest((event: OnInterceptRequestEvent): WebResourceResponse => {
+            // SUBRESOURCE KILL SWITCH (P0-APP-2): onLoadIntercept only sees
+            // navigations. While the gate is closed, every http(s) fetch /
+            // XHR / script / image request is answered with a synthesized
+            // local 403 so ArkWeb never opens a direct socket for it.
+            try {
+              if (!this.proxyGateReady) {
+                const requestUrl: string = event.request.getRequestUrl();
+                if (shouldBlockUrlForProxyGate(requestUrl, false)) {
+                  return buildProxyGateBlockedResponse();
+                }
+              }
+              return continueResourceRequest();
+            } catch (err) {
+              // Introspection failure: fail CLOSED while the gate is closed.
+              return this.proxyGateReady
+                ? continueResourceRequest()
+                : buildProxyGateBlockedResponse();
+            }
+          })
           .onProgressChange((event: OnProgressChangeEvent) => {
             const previous: number = this.lastProgress;
             this.lastProgress = event.newProgress;
@@ -609,6 +725,11 @@ export struct MuseWebHost {
           .onPageBegin((event: OnPageBeginEvent) => {
             this.perfTracker.markPageBegin();
             this.isLoading = true;
+            // Remember only REAL Muse URLs: about:blank (gate kill switch)
+            // and resource:// error pages must never become the "home".
+            if (event.url && isMuseOrigin(event.url)) {
+              this.lastRealUrl = event.url;
+            }
             // Reset the bar for the new navigation (previous page may have
             // ended at 100 and the bar must not start stale).
             this.lastProgress = 0;
@@ -618,7 +739,11 @@ export struct MuseWebHost {
             this.perfTracker.markPageEnd();
             this.logPerf();
             this.isLoading = false;
+            this.firstLoadCompleted = true;
             this.recoveryPolicy.onSuccessfulPageEnd();
+            if (event.url && isMuseOrigin(event.url)) {
+              this.lastRealUrl = event.url;
+            }
             // Document-end smoothness hint on Muse origins only; the IIFE is
             // idempotent and async so it never blocks the main thread.
             if (isMuseOrigin(event.url)) {
@@ -679,19 +804,14 @@ export struct MuseWebHost {
               this.recoveryPolicy.consumeReload();
               setTimeout(() => {
                 // Gate may have closed during the backoff delay: never reload
-                // an external URL outside the proxy tunnel.
+                // an external URL outside the proxy tunnel. The granted
+                // recovery is NOT lost — it replays when the gate reopens
+                // (P2-APP-12).
                 if (!this.proxyGateReady) {
+                  this.deferredRenderRecovery = true;
                   return;
                 }
-                try {
-                  const url: string = this.currentUrlSafe();
-                  this.controller.loadUrl(url.length > 0 ? url : HOME_URL);
-                } catch (err) {
-                  // Renderer restart race — next onRenderExited retries.
-                }
-                if (this.onRenderRecovered) {
-                  this.onRenderRecovered('renderer-exit-backoff-' + delayMs + 'ms');
-                }
+                this.performRenderReload(delayMs);
               }, delayMs);
             } else if (this.onRenderRecovered) {
               this.onRenderRecovered('renderer-exit-deferred-or-capped');

@@ -13,6 +13,7 @@ import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { IPreferencesStore } from '../../contracts/CoreContracts';
+import { RetryableInit } from '../RetryableInit';
 import { appLogger } from '../logging/SafeLogger';
 
 const TAG: string = 'PrefsStore';
@@ -25,23 +26,22 @@ export const PREFS_FILE_NAME: string = 'arkweb_muse_prefs';
  */
 export class PreferencesStore implements IPreferencesStore {
   private store: preferences.Preferences | null = null;
-  private initPromise: Promise<void> | null = null;
+  /**
+   * P1-APP-9: a rejected init (locked/corrupt prefs file) must not be cached
+   * forever; RetryableInit allows the next caller to retry.
+   */
+  private readonly initGate: RetryableInit = new RetryableInit();
 
   /**
    * Idempotent async init. Accepts the broad `common.Context` contract type
    * (BaseContext) exactly as the SDK's `getPreferencesSync` expects.
    */
   init(context: Object): Promise<void> {
-    if (this.store !== null) {
-      return Promise.resolve();
-    }
-    if (this.initPromise !== null) {
-      return this.initPromise;
-    }
-    this.initPromise = this.openStore(context).then((store: preferences.Preferences) => {
-      this.store = store;
+    return this.initGate.run((): Promise<void> => {
+      return this.openStore(context).then((store: preferences.Preferences): void => {
+        this.store = store;
+      });
     });
-    return this.initPromise;
   }
 
   /** Whether the store is usable. */

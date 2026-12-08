@@ -20,6 +20,14 @@ import { WEB_CONNECTION_TIMEOUT_S, WEB_SOCKET_IDLE_TIMEOUT_S } from '../core/con
 const TAG: string = 'ArkWebMuseStage';
 
 /**
+ * AppStorage key reporting whether the engine-level non-proxy UDP block
+ * (`enableAdvancedSecurityMode({ disableNonProxyUDP: true })`) is active.
+ * Callers can read it to verify that WebRTC UDP traffic cannot bypass the
+ * proxy tunnel even if the JS shield were bypassed (P0-APP-4).
+ */
+export const ADVANCED_SECURITY_UDP_DISABLED_KEY: string = 'muse_advanced_security_udp_disabled';
+
+/**
  * Process-global guard. `initializeWebEngine` is documented to take effect
  * globally and to be needed only once per application lifecycle; the guard
  * also makes a defensive re-entry (multi-AbilityStage test harness, hot
@@ -151,15 +159,25 @@ export default class MyAbilityStage extends AbilityStage {
     // Advanced security mode (API 26): force WebRTC through the proxy
     // tunnel (no direct UDP — prevents real-IP leakage) and disable
     // persistent Service Workers (blocks MITM-via-SW attacks).
+    let udpDisabled: boolean = false;
     try {
       const securityParams: webview.SecurityParams = {
         disableNonProxyUDP: true,
         disableServiceWorker: true
       };
       webview.WebviewController.enableAdvancedSecurityMode(securityParams);
+      udpDisabled = true;
       appLogger.info(TAG, 'advanced security mode enabled (disableNonProxyUDP, disableServiceWorker)');
     } catch (err) {
       appLogger.errorObject(TAG, 'enableAdvancedSecurityMode exception', err as Object);
+    }
+    // Publish the engine-level UDP-block status so callers can verify the
+    // hard backstop behind the JS WebRTC shield. Best-effort: AppStorage is
+    // unavailable only in non-UI test harnesses.
+    try {
+      AppStorage.setOrCreate(ADVANCED_SECURITY_UDP_DISABLED_KEY, udpDisabled);
+    } catch (err) {
+      appLogger.errorObject(TAG, 'AppStorage UDP status publish exception', err as Object);
     }
 
     // NOTE: `prewarmMuseOrigins()` is deliberately NOT called here. DNS/TCP/

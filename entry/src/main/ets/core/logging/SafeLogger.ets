@@ -35,10 +35,16 @@ const PASSWORD_PATTERN: RegExp =
   /([?&"]?(?:password|passwd|pwd|pass|secret|api_?key|access_?token|refresh_?token)"?\s*[:=]\s*)(?:"[^"]{1,256}"|[^&\s,}"']{1,256})/gi;
 
 /**
- * Cookie (and set-cookie) header values: "Cookie: ..." up to the next
- * header-like boundary or end of fragment.
+ * Cookie (and set-cookie) header values: "Cookie: ..." through the END OF
+ * THE LINE. Stopping at `;` would leave every cookie after the first one
+ * (`Cookie: a=1; b=2` → `b=2`) in cleartext (P2-APP-10).
  */
-const COOKIE_PATTERN: RegExp = /((?:set-)?cookie\s*:\s*)(?:[^;\r\n]{1,1024})/gi;
+const COOKIE_PATTERN: RegExp = /((?:set-)?cookie\s*:\s*)(?:[^\r\n]{1,2048})/gi;
+
+/**
+ * HTTP Basic authorization credentials: "Authorization: Basic <base64>".
+ */
+const AUTHORIZATION_BASIC_PATTERN: RegExp = /([Aa]uthorization\s*:\s*[Bb]asic\s+)\S+/g;
 
 /**
  * UUIDs assigned to credential-bearing keys: uuid=..., session=...,
@@ -75,8 +81,9 @@ function redactTokenMatch(match: string): string {
  * Redacts sensitive material from a log fragment.
  *
  * Order matters: URL basic-auth first (so the userinfo colon does not get
- * consumed by the token rule), then bearer tokens, then key/value secrets,
- * cookies, credential UUIDs, and finally bare mgst_ tokens.
+ * consumed by the token rule), then bearer/basic authorization headers, then
+ * key/value secrets, cookies, credential UUIDs, and finally bare mgst_
+ * tokens.
  */
 export function redactSensitiveText(input: string): string {
   if (input.length === 0) {
@@ -85,6 +92,7 @@ export function redactSensitiveText(input: string): string {
   let out: string = input;
   out = out.replace(BASIC_AUTH_URL_PATTERN, '$1://<REDACTED>@');
   out = out.replace(BEARER_PATTERN, 'Bearer ' + REDACTED);
+  out = out.replace(AUTHORIZATION_BASIC_PATTERN, '$1' + REDACTED);
   out = out.replace(PASSWORD_PATTERN, '$1' + REDACTED);
   out = out.replace(COOKIE_PATTERN, '$1' + REDACTED);
   out = out.replace(CREDENTIAL_UUID_PATTERN, '$1' + REDACTED);
