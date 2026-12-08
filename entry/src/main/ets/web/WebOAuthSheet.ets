@@ -355,7 +355,9 @@ export struct WebOAuthSheet {
           // removes one more real-world signal from third-party SSO pages.
           .geolocationAccess(false)
           .darkMode(WebDarkMode.Auto)
-          .mixedMode(MixedMode.Compatible)
+          // P2-20: strict mixed content — an HTTPS OAuth page must never load
+          // a cleartext HTTP subresource that a MITM could tamper with.
+          .mixedMode(MixedMode.None)
           // Fingerprint + WebRTC-shield parity with the main host so popups
           // and in-app article links never leak the real fingerprint/IP.
           .runJavaScriptOnDocumentStart(this.documentStartScripts.length > 0

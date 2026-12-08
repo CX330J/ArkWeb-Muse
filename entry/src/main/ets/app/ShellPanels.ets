@@ -496,6 +496,10 @@ export struct ContextMenuHost {
   @Prop copyText: string = '';
   @Prop navigateUrl: string = '';
   @Prop saveImageUrl: string = '';
+  /** Live Mihomo mixed port (0 while the proxy is not RUNNING). */
+  @Prop proxyPort: number = 0;
+  /** Fail closed: while true, an unavailable proxy refuses the image save. */
+  @Prop proxyRequired: boolean = true;
   @Prop isDark: boolean = false;
   menuResult: WebContextMenuResult | null = null;
   hostContext: common.UIAbilityContext | null = null;
@@ -510,6 +514,8 @@ export struct ContextMenuHost {
       copyText: this.copyText,
       navigateUrl: this.navigateUrl,
       saveImageUrl: this.saveImageUrl,
+      proxyPort: this.proxyPort,
+      proxyRequired: this.proxyRequired,
       isDark: this.isDark,
       menuResult: this.menuResult,
       hostContext: this.hostContext,
@@ -713,14 +719,16 @@ export struct MuseWebHostPanel {
     }
     // True OAuth popup (Google / Apple / Meta / GitHub) or about:blank:
     // the window needs window.opener, so bind the EXACT controller
-    // reference (never a @Prop-decorated copy) before flipping visible.
+    // reference (never a @Prop-decorated copy) BEFORE flipping visible —
+    // otherwise the sheet's <Web> can mount while Chromium is still waiting
+    // inside OnWindowNew, which deadlocks the renderer.
     this.oauthController = controller;
     this.oauthUrl = targetUrl;
     this.oauthLoadOnAttach = false;
     this.oauthKey = 'oauth_' + Date.now().toString();
+    handler.setWebController(controller);
     this.oauthVisible = true;
     this.onOverlayChange(true);
-    handler.setWebController(controller);
   }
 
   private handleContextMenu(event: OnContextMenuShowEvent): boolean {
@@ -806,6 +814,11 @@ export struct MuseWebHostPanel {
       copyText: this.menuActions.copyText,
       navigateUrl: this.menuActions.navigateUrl,
       saveImageUrl: this.menuActions.saveImageUrl,
+      // P0-1 live wiring: only a RUNNING kernel has a usable mixed port; the
+      // save then goes through 127.0.0.1:<port> instead of a direct socket.
+      proxyPort: this.ui.proxySnapshot.state === ProxyRuntimeState.RUNNING
+        ? this.ui.proxySnapshot.mixedPort : 0,
+      proxyRequired: this.ui.proxyRequired,
       isDark: this.isDark,
       menuResult: this.menuResult,
       hostContext: this.hostContext(),

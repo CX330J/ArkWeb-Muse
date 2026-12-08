@@ -141,6 +141,8 @@ const DOWNLOAD_STATE_FAILED: number = 3;
 /** Smart screening slots / batch ping cap. */
 const SCREENING_SLOTS: number = 5;
 const BATCH_PING_LIMIT: number = 60;
+/** Live traffic/connection counter refresh cadence while RUNNING + visible. */
+const TRAFFIC_REFRESH_INTERVAL_MS: number = 5000;
 
 /** One immutable UI snapshot pushed to the Index shell. */
 export interface AppUiSnapshot {
@@ -181,6 +183,12 @@ export interface AppUiSnapshot {
   proxyGateStatusText: string;
   /** Gate overlay error line (non-empty = acquisition failed). */
   proxyGateError: string;
+  /**
+   * Live fail-closed policy: true when the effective automation/manual policy
+   * demands a proxy or chain. Native requests (e.g. image saves) must route
+   * through 127.0.0.1:<mixedPort> or refuse to open a socket while true.
+   */
+  proxyRequired: boolean;
 }
 
 /** Placeholder profile rendered before the repository finishes loading. */
@@ -395,7 +403,10 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     pingingNodeName: '',
     proxyGateReady: false,
     proxyGateStatusText: '正在初始化安全代理环境…',
-    proxyGateError: ''
+    proxyGateError: '',
+    // Fail closed by default: until the live policy says otherwise, native
+    // requests must not open a direct socket.
+    proxyRequired: true
   };
   return snapshot;
 }
@@ -463,6 +474,15 @@ export class AppCoordinator {
   private pendingNotificationRouteJson: string = '';
   private downloadEventsBound: boolean = false;
   private downloadCompleted: boolean = false;
+  /** Exact `emitter.on` callback references so dispose() can unregister them. */
+  private downloadProgressListener: Callback<emitter.GenericEventData<number>> | null = null;
+  private downloadStateListener: Callback<emitter.GenericEventData<number>> | null = null;
+  /** 5 s live traffic/connection counter refresh (RUNNING + visible only). */
+  private trafficRefreshTimerId: number = -1;
+  /** Guards against stacking polls on a wedged local controller. */
+  private trafficRefreshInFlight: boolean = false;
+  /** True once Index.aboutToDisappear() tore this coordinator down. */
+  private disposed: boolean = false;
 
   private readonly notificationThrottle: NotificationThrottle = new NotificationThrottle();
   /** True once notifications are confirmed enabled (stops re-checking). */
@@ -578,7 +598,8 @@ export class AppCoordinator {
       const repo: ProfileRepository = new ProfileRepository(vault, logger);
       await repo.init(context.filesDir);
       this.repo = repo;
-      this.isolator = new SessionIsolator(repo, logger);
+      const isolator: SessionIsolator = new SessionIsolator(repo, logger);
+      this.isolator = isolator;
 
       const settings: ProxySettingsStore = new ProxySettingsStore(prefs, vault, logger);
       await settings.loadAll();
@@ -587,6 +608,21 @@ export class AppCoordinator {
       this.filterConfig = this.loadFilterConfig();
 
       this.refreshProfiles();
+      // P2-1 cold start: align the persistent cookie jar + document-start
+      // storage replay with the ACTIVE profile. A previous process may have
+      // been killed between capture and restore, so the jar cannot be trusted
+      // until the vault session is re-applied. Defensive: a vault/HUKS failure
+      // must never block the boot (the gate still controls network access).
+      if (!this.activeProfile.isIncognito) {
+        try {
+          const payload = await isolator.restoreProfileSession(this.activeProfile.id);
+          this.pendingStorageRestoreScript = payload !== null
+            ? isolator.buildStorageRestoreScript(payload.storage) : '';
+        } catch (err) {
+          CoreServices.logger.warn(TAG,
+            'cold-start session restore failed: ' + this.errText(err));
+        }
+      }
       this.rebuildDocumentStartScripts();
       this.webMountKey = this.buildMountKey();
 
@@ -653,6 +689,7 @@ export class AppCoordinator {
     this.syncProxyRequirementFromRuntime();
     this.refreshGateView();
     this.syncBackgroundKeeper(snap.state);
+    this.syncTrafficRefresh(snap.state);
     this.publish();
   }
 
@@ -951,6 +988,9 @@ export class AppCoordinator {
   }
 
   private wipeSandbox(isolator: SessionIsolator): Promise<boolean> {
+    // P1-4: pass the LIVE controller so the injected page-context purge also
+    // deletes IndexedDB databases and CacheStorage entries — WebStorage /
+    // cookie clearing alone leaves them readable by the next account.
     return isolator.sanitizeWebSandbox((): void => {
       const controller: webview.WebviewController | null = this.controller;
       if (controller !== null) {
@@ -960,7 +1000,7 @@ export class AppCoordinator {
           // Cache removal is best-effort; cookies/storage are already gone.
         }
       }
-    });
+    }, (script: string): Promise<string> => this.runJs(script));
   }
 
   async switchProfile(targetId: string): Promise<void> {
@@ -2032,6 +2072,10 @@ export class AppCoordinator {
     }
     const payload: NotificationPayload =
       parseBridgePayload(titleOrJson, body, tag, this.activeProfile.id);
+    // P2-5: the page bridge is untrusted input. A forged profileId must never
+    // suppress the foreground notification or misroute it to another account's
+    // group/badge, so the live active profile is authoritative.
+    payload.profileId = this.activeProfile.id;
     if (this.shouldSuppressWebNotification(payload)) {
       return;
     }
@@ -2210,7 +2254,7 @@ export class AppCoordinator {
   }
 
   private subscribeDownloadEvents(): void {
-    if (this.downloadEventsBound) {
+    if (this.downloadEventsBound || this.disposed) {
       return;
     }
     this.downloadEventsBound = true;
@@ -2230,6 +2274,7 @@ export class AppCoordinator {
         this.publish();
       };
     emitter.on<number>(DOWNLOAD_PROGRESS_EVENT, progressListener);
+    this.downloadProgressListener = progressListener;
     const stateListener: Callback<emitter.GenericEventData<number>> =
       (eventData: emitter.GenericEventData<number>): void => {
         const raw: number | undefined = eventData.data;
@@ -2268,6 +2313,7 @@ export class AppCoordinator {
         this.publish();
       };
     emitter.on<number>(DOWNLOAD_STATE_EVENT, stateListener);
+    this.downloadStateListener = stateListener;
   }
 
   /**
@@ -2340,6 +2386,71 @@ export class AppCoordinator {
   // --------------------------------------------------------------------------
   // foreground liveness & subscription freshness
   // --------------------------------------------------------------------------
+
+  /**
+   * P2-10 live traffic counters. The hero card's upload/download/connection
+   * figures used to stay at 0 forever because `refreshTraffic()` had no
+   * caller. While the kernel is RUNNING and the page is visible, poll the
+   * local controller every 5 s; publish ONLY when a counter actually moved so
+   * an idle tunnel costs zero ArkUI state churn.
+   */
+  private syncTrafficRefresh(state: ProxyRuntimeState): void {
+    if (!this.disposed && this.pageVisible && state === ProxyRuntimeState.RUNNING) {
+      this.startTrafficRefresh();
+      return;
+    }
+    this.stopTrafficRefresh();
+  }
+
+  private startTrafficRefresh(): void {
+    if (this.disposed || this.trafficRefreshTimerId !== -1) {
+      return;
+    }
+    this.trafficRefreshTimerId = setInterval((): void => {
+      this.refreshTrafficTick();
+    }, TRAFFIC_REFRESH_INTERVAL_MS);
+  }
+
+  private stopTrafficRefresh(): void {
+    if (this.trafficRefreshTimerId !== -1) {
+      clearInterval(this.trafficRefreshTimerId);
+      this.trafficRefreshTimerId = -1;
+    }
+  }
+
+  private refreshTrafficTick(): void {
+    if (this.disposed || !this.pageVisible
+      || this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+      this.stopTrafficRefresh();
+      return;
+    }
+    if (this.trafficRefreshInFlight) {
+      return;
+    }
+    this.trafficRefreshInFlight = true;
+    this.proxyManager.refreshTraffic()
+      .then((traffic: ProxyTraffic): void => {
+        this.trafficRefreshInFlight = false;
+        // The runtime may have left RUNNING while the probe was in flight.
+        if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+          return;
+        }
+        const current: ProxyTraffic = this.proxySnapshot.traffic;
+        if (current.uploadBytes === traffic.uploadBytes
+          && current.downloadBytes === traffic.downloadBytes
+          && current.activeConnections === traffic.activeConnections) {
+          return;
+        }
+        const next: ProxySnapshot = copyProxySnapshot(this.proxySnapshot);
+        next.traffic = traffic;
+        this.proxySnapshot = next;
+        this.publish();
+      })
+      .catch((err: Object): void => {
+        this.trafficRefreshInFlight = false;
+        CoreServices.logger.warn(TAG, 'traffic refresh failed: ' + this.errText(err));
+      });
+  }
 
   /**
    * Wake-after-sleep kernel self-heal.
@@ -2430,6 +2541,8 @@ export class AppCoordinator {
     this.proxyManager.setAppForeground(true);
     this.refreshProxyData();
     this.refreshGateView();
+    // Resume the 5 s live traffic poll only while the kernel is running.
+    this.syncTrafficRefresh(this.proxySnapshot.state);
     // A DATA_TRANSFER task acquired in onPageHide() is only still legitimate
     // for a running proxy or an in-flight download.
     this.releaseKeeperIfIdle();
@@ -2453,6 +2566,8 @@ export class AppCoordinator {
     this.pageVisible = false;
     // Background cadence: 90 s sticky heartbeat (low battery/CPU load).
     this.proxyManager.setAppForeground(false);
+    // A hidden page has no visible counters: stop polling the controller.
+    this.stopTrafficRefresh();
     // DATA_TRANSFER is ONLY for real transfers: a RUNNING proxy tunnel or an
     // active file download. Idle chat pages must NOT hold a continuous task
     // (the system treats that as misuse and may suspend/cancel it).
@@ -2465,6 +2580,36 @@ export class AppCoordinator {
       BackgroundKeeper.acquire(context).catch((): void => {
       });
     }
+  }
+
+  // --------------------------------------------------------------------------
+  // teardown
+  // --------------------------------------------------------------------------
+
+  /**
+   * P2-6: unregister every global side effect this coordinator owns. The
+   * download emitter ids are process-global strings, so a page rebuild (hot
+   * reload / a second Index instance) would otherwise accumulate listeners
+   * that keep publishing into a dead coordinator.
+   */
+  dispose(): void {
+    this.disposed = true;
+    if (this.downloadProgressListener !== null) {
+      emitter.off<number>(DOWNLOAD_PROGRESS_EVENT, this.downloadProgressListener);
+      this.downloadProgressListener = null;
+    }
+    if (this.downloadStateListener !== null) {
+      emitter.off<number>(DOWNLOAD_STATE_EVENT, this.downloadStateListener);
+      this.downloadStateListener = null;
+    }
+    this.downloadEventsBound = false;
+    this.stopTrafficRefresh();
+    const coordinator: WebDownloadCoordinator | null = this.downloadCoordinator;
+    if (coordinator !== null) {
+      coordinator.detach();
+      this.downloadCoordinator = null;
+    }
+    this.listeners.splice(0, this.listeners.length);
   }
 
   // --------------------------------------------------------------------------
@@ -2504,7 +2649,8 @@ export class AppCoordinator {
       pingingNodeName: this.pingingNodeName,
       proxyGateReady: this.proxyGateReady,
       proxyGateStatusText: this.proxyGateStatusText,
-      proxyGateError: this.proxyGateError
+      proxyGateError: this.proxyGateError,
+      proxyRequired: this.proxyRequired
     };
     return snap;
   }
