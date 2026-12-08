@@ -1438,6 +1438,132 @@ export default function stickyHealthControllerTest() {
     });
   });
 
+  // ----------------------------------------------------- near-only stage
+
+  describe('stickyHealthNearOnlyStage', () => {
+    it('fastBootPicksNearOverFasterFarAndNeverProbesFar', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('jp', 'h1', 'p1')], [farMeta('us', 'h2', 'p2')]);
+      const probed: Array<string> = [];
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        probed.push(name);
+        // The US node is 5x faster; it must still never be touched.
+        return Promise.resolve(name === 'us' ? 50 : 280);
+      };
+      const result: InitialPickResult = await controller.selectInitialBestFast(
+        probe, 8, 3, 50, 2500);
+      expect(result.selected).assertEqual('jp');
+      expect(result.tier === PoolTier.NEAR).assertTrue();
+      expect(probed.indexOf('us')).assertEqual(-1);
+      expect(controller.getActiveTier() === PoolTier.NEAR).assertTrue();
+      expect(controller.getStage()).assertEqual('near-only');
+    });
+
+    it('fastBootFallsBackToFarOnlyWhenEveryNearNodeFails', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('jp', 'h1', 'p1'),
+        nearMeta('hk', 'h3', 'p3')
+      ], [farMeta('us', 'h2', 'p2')]);
+      const probed: Array<string> = [];
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        probed.push(name);
+        return Promise.resolve(name === 'us' ? 60 : STICKY_PROBE_FAIL);
+      };
+      const result: InitialPickResult = await controller.selectInitialBestFast(
+        probe, 8, 3, 50, 2500);
+      expect(result.selected).assertEqual('us');
+      expect(result.tier === PoolTier.FAR).assertTrue();
+      // Every near candidate was exhausted before the FAR emergency pass.
+      expect(probed.indexOf('jp') >= 0).assertTrue();
+      expect(probed.indexOf('hk') >= 0).assertTrue();
+      expect(probed.indexOf('us') > probed.indexOf('hk')).assertTrue();
+    });
+
+    it('coldStartWarmReserveProbesOnlyNear', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('active', 'h0', 'p0'),
+        nearMeta('n1', 'h1', 'p1'),
+        nearMeta('n2', 'h2', 'p2')
+      ], [
+        farMeta('f1', 'h3', 'p3'),
+        farMeta('f2', 'h4', 'p4')
+      ]);
+      controller.observeActive('active', PoolTier.NEAR);
+      const probed: Array<string> = [];
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        probed.push(name);
+        return 80;
+      });
+      const rows: Array<WarmReserveResult> = await controller.tickWarmReserveBatch(probe, 2);
+      expect(rows.length).assertEqual(2);
+      for (const row of rows) {
+        expect(row.tier === PoolTier.NEAR).assertTrue();
+      }
+      expect(probed.indexOf('f1')).assertEqual(-1);
+      expect(probed.indexOf('f2')).assertEqual(-1);
+      expect(controller.getStage()).assertEqual('near-only');
+    });
+
+    it('stageNeedsAProvenNearOutageAndRestoreWaitToRecover', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      const near: Array<NodeTopologyMeta> = [];
+      for (let index = 0; index < 8; index++) {
+        near.push(nearMeta('n' + index.toString(), 'h' + index.toString(),
+          'p' + (index % 3).toString()));
+      }
+      controller.setTopology(near, [farMeta('us', 'fh', 'fp')]);
+      // 7 of 8 proven dead: NOT enough to declare a near outage.
+      for (let index = 0; index < 7; index++) {
+        controller.recordProbe('n' + index.toString(), STICKY_PROBE_FAIL);
+        controller.recordProbe('n' + index.toString(), STICKY_PROBE_FAIL);
+      }
+      expect(controller.updateStage()).assertEqual('near-only');
+      // The 8th near node proves it too: now the outage is PROVEN.
+      controller.recordProbe('n7', STICKY_PROBE_FAIL);
+      controller.recordProbe('n7', STICKY_PROBE_FAIL);
+      expect(controller.updateStage()).assertEqual('reserve-probing');
+      // Near recovers after the dead samples age out of the window.
+      clock.advance(1801);
+      for (let index = 0; index < 3; index++) {
+        controller.recordProbe('n' + index.toString(), 100);
+        controller.recordProbe('n' + index.toString(), 110);
+      }
+      expect(controller.updateStage()).assertEqual('reserve-probing');
+      clock.advance(179);
+      expect(controller.updateStage()).assertEqual('reserve-probing');
+      clock.advance(1);
+      expect(controller.updateStage()).assertEqual('near-only');
+    });
+
+    it('promotesFarToNearAfterEmergencyGapEvenDuringProactiveCooldown', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('near1', 'h1', 'p1')], [farMeta('far1', 'h2', 'p2')]);
+      controller.observeActive('far1', PoolTier.FAR);
+      seedFlat(controller, clock, 'near1', 90, 4, 1000040, 10);
+      // 100 s since the switch: past the 30 s emergency gap, but well inside
+      // the 180 s proactive cooldown. FAR -> NEAR must still promote.
+      clock.seconds = 1000100;
+      const recorder = new SwitchRecorder();
+      const decision: StickyTickDecision = await controller.evaluateProactiveOrPromote(
+        probeFrom((name: string, url: string, timeoutMs: number): number => 85),
+        switchFnOf(recorder));
+      expect(decision.action).assertEqual(STICKY_ACTION_PROMOTED);
+      expect(decision.switched).assertTrue();
+      expect(decision.switchedTo).assertEqual('near1');
+      expect(decision.switchedTier === PoolTier.NEAR).assertTrue();
+      expect(decision.isEmergencyFailover).assertFalse();
+      expect(recorder.calls.length).assertEqual(1);
+      expect(controller.getActiveTier() === PoolTier.NEAR).assertTrue();
+    });
+  });
+
   // ----------------------------------------------------------- persistence
 
   describe('stickyHealthPersistence', () => {
@@ -1845,11 +1971,12 @@ export default function stickyHealthControllerTest() {
       expect(probed.indexOf('shared3')).assertEqual(-1);
     });
 
-    it('fallsBackToFarPoolWhenFewerThanThreeNearConfirmed', 0, async () => {
+    it('coldStartWarmsNearOnlyEvenWithZeroConfirmedNear', 0, async () => {
       const clock = new FakeClock(1000000);
       const controller = controllerAt(clock);
       controller.setTopology([
-        nearMeta('near1', 'h1', 'p1')
+        nearMeta('near1', 'h1', 'p1'),
+        nearMeta('near2', 'h3', 'p3')
       ], [
         farMeta('far1', 'h2', 'p2')
       ]);
@@ -1860,10 +1987,12 @@ export default function stickyHealthControllerTest() {
         return 75;
       });
       const result: WarmReserveResult = await controller.tickWarmReserve(probe);
-      // Only 1 confirmed near node (< 3) -> the FAR pool is used.
-      expect(result.tier === PoolTier.FAR).assertTrue();
-      expect(result.nodeName).assertEqual('far1');
-      expect(probed.indexOf('near1')).assertEqual(-1);
+      // Zero confirmed near samples is NOT a near outage: the cold-start
+      // reserve stays near-only and never touches the US/FAR pool.
+      expect(controller.getStage()).assertEqual('near-only');
+      expect(result.tier === PoolTier.NEAR).assertTrue();
+      expect(result.nodeName).assertEqual('near2');
+      expect(probed.indexOf('far1')).assertEqual(-1);
     });
 
     it('batchProbesTwoCandidatesAndReturnsEveryRow', 0, async () => {
@@ -1898,26 +2027,31 @@ export default function stickyHealthControllerTest() {
       expect(delays.get(rows[1].nodeName)).assertEqual(90);
     });
 
-    it('batchExplorerRotatesAcrossNearAndFarPools', 0, async () => {
+    it('batchExplorerStaysNearOnlyAndNeverProbesFar', 0, async () => {
       const clock = new FakeClock(1000000);
       const controller = controllerAt(clock);
       controller.setTopology([
         nearMeta('active', 'h0', 'p0'),
-        nearMeta('n1', 'h1', 'p1')
+        nearMeta('n1', 'h1', 'p1'),
+        nearMeta('n2', 'h4', 'p4')
       ], [
         farMeta('f1', 'h2', 'p2'),
         farMeta('f2', 'h3', 'p3')
       ]);
       controller.observeActive('active', PoolTier.NEAR);
-      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => 70);
+      const probed: Array<string> = [];
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        probed.push(name);
+        return 70;
+      });
       const rows: Array<WarmReserveResult> = await controller.tickWarmReserveBatch(probe, 2);
       expect(rows.length).assertEqual(2);
-      // Fewer than 3 confirmed near nodes -> slot 1 uses the FAR pool; the
-      // slot-2 explorer then sweeps the full near+far pool.
-      expect(rows[0].tier === PoolTier.FAR).assertTrue();
-      expect(rows[0].nodeName).assertEqual('f1');
+      // Cold-start near-only stage: BOTH slots stay in the near pool.
+      expect(rows[0].tier === PoolTier.NEAR).assertTrue();
       expect(rows[1].tier === PoolTier.NEAR).assertTrue();
-      expect(rows[1].nodeName).assertEqual('n1');
+      expect(probed.indexOf('f1')).assertEqual(-1);
+      expect(probed.indexOf('f2')).assertEqual(-1);
+      expect(controller.getStage()).assertEqual('near-only');
     });
 
     it('getLatestDelaysReportsLatestSampleAndFailure', 0, () => {

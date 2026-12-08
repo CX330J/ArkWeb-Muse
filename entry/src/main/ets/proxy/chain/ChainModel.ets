@@ -85,18 +85,25 @@ export interface ParsedLandingInput {
 }
 
 /**
- * Parse a structured name. Anything that is not exactly
- * `前置 | airport | label` / `Webshare | airport | label` is `plain`.
+ * Parse a structured name. Anything that is not
+ * `前置 | airport | label` / `Webshare | airport | label` (with the label
+ * itself allowed to contain ` | `) is `plain`.
+ *
+ * Real airport labels carry their own qualifier segments
+ * (`Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`), so everything after
+ * the airport slot is the label — never a 3-way-only split.
  */
 export function parseStructuredName(raw: string): StructuredNodeName {
   const parts = raw.split(NAME_DELIMITER);
-  if (parts.length === 3) {
+  if (parts.length >= 3) {
     const role = parts[0];
+    const airport = parts[1];
+    const label = parts.slice(2).join(NAME_DELIMITER);
     if (role === TRANSIT_ROLE) {
-      return { role: 'transit', airport: parts[1], label: parts[2], raw: raw };
+      return { role: 'transit', airport: airport, label: label, raw: raw };
     }
     if (role === LANDING_ROLE) {
-      return { role: 'landing', airport: parts[1], label: parts[2], raw: raw };
+      return { role: 'landing', airport: airport, label: label, raw: raw };
     }
   }
   return { role: 'plain', airport: '', label: raw, raw: raw };

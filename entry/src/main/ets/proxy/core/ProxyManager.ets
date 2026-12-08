@@ -516,6 +516,54 @@ export function prioritizeAutoSelectNodes(nodes: Array<ProxyNode>, cap: number):
   return out;
 }
 
+/**
+ * Effective runtime mode for a config build.
+ *
+ * STRICT WEBSHARE CHAIN: when `chainAdvanced.enabled` is true the runtime is
+ * ALWAYS chained, regardless of any legacy persisted mode. The old
+ * `disableInternal()` used to overwrite `settings.mode = DIRECT`, which made
+ * the next 开启代理 silently boot plain 1-hop airport nodes with no Webshare
+ * landing chain. A DIRECT mode without the chain is normalized to STANDARD
+ * (a running proxy must always have a real routing mode).
+ */
+export function resolveEffectiveProxyMode(snapshotMode: ProxyMode, chainEnabled: boolean,
+  applyModeFromSettings: boolean, currentMode: ProxyMode): ProxyMode {
+  if (chainEnabled) {
+    return ProxyMode.CHAINED;
+  }
+  const mode: ProxyMode = applyModeFromSettings ? snapshotMode : currentMode;
+  return mode === ProxyMode.DIRECT ? ProxyMode.STANDARD : mode;
+}
+
+/**
+ * Automation must never start plain 1-hop nodes while the Webshare chain is
+ * enabled: an ENABLE_STANDARD verdict is upgraded to ENABLE_CHAINED.
+ */
+export function upgradeAutomationActionForChain(action: NetworkAutoAction,
+  chainEnabled: boolean): NetworkAutoAction {
+  if (chainEnabled && action === NetworkAutoAction.ENABLE_STANDARD) {
+    return NetworkAutoAction.ENABLE_CHAINED;
+  }
+  return action;
+}
+
+/**
+ * Keep only live landing-chain members (`Webshare | ...`, legacy `落地 | ...`)
+ * from a group member list. Plain 1-hop subscription names are dropped, so
+ * chained auto-select can never probe or select a plain node.
+ */
+export function filterLandingChainCandidates(members: Array<string>): Array<string> {
+  const probeable: Array<string> = filterProbeCandidates(members);
+  const out: Array<string> = [];
+  for (let i = 0; i < probeable.length; i++) {
+    const parsed: StructuredNodeName | null = parseChainNameParts(probeable[i]);
+    if (parsed !== null && parsed.role === 'landing') {
+      out.push(probeable[i]);
+    }
+  }
+  return out;
+}
+
 /** Last positive cached delay from a mihomo proxy `history` array. */
 function lastHistoryDelay(history: Array<MihomoProxyHistoryEntry> | undefined): number {
   if (history === undefined || history === null) {
@@ -984,10 +1032,10 @@ export class ProxyManagerImpl implements IProxyManager {
         this.fail('kernel stop failed');
         return;
       }
+      // Live UI mode only: STOPPING the proxy must NEVER overwrite the
+      // user's persisted mode. The old `saveMode(DIRECT)` here made the next
+      // 开启代理 boot plain 1-hop airport nodes instead of the Webshare chain.
       this.mode = ProxyMode.DIRECT;
-      if (this.settings !== null) {
-        await this.settings.saveMode(ProxyMode.DIRECT);
-      }
       this.publish(ProxyRuntimeState.IDLE, true);
     } catch (err) {
       // Mid-stop exceptions can leave the kernel alive: stop again so the
@@ -1261,6 +1309,15 @@ export class ProxyManagerImpl implements IProxyManager {
       this.logWarn(this.lastError);
       return null;
     }
+    // STRICT CHAIN: the live target must be a landing chain. A plain 1-hop
+    // name (legacy pool / stale selection) is rejected, never selected.
+    const parsedChain: StructuredNodeName | null = parseChainNameParts(chainName);
+    if (parsedChain === null || parsedChain.role !== 'landing') {
+      this.lastError = '链式切换目标不是 Webshare 落地链路，已阻止直连节点: ' + chainName;
+      this.snapshot.lastError = this.lastError;
+      this.logWarn(this.lastError);
+      return null;
+    }
     let targetGroup: string = GROUP_FALLBACK;
     if (exitGroup.length > 0 && exitGroup !== GROUP_FALLBACK) {
       const exitMembers: Array<string> = await this.fetchGroupMembers(exitGroup);
@@ -1294,24 +1351,27 @@ export class ProxyManagerImpl implements IProxyManager {
     // distinguishes controller-offline (-2) internally, but pingNode keeps
     // the legacy `<= 0` failure signal for callers/UI.
     //
-    // Raw subscription nodes ARE emitted in `proxies:` by ConfigBuilder, so a
-    // direct probe of a plain node measures its real 1-hop latency. Only when
-    // that fails in CHAINED mode do we resolve the matching 2-hop chain name
-    // (a node may be chain-only after a pool refresh) and probe that.
-    let delay: number = await this.probeDelay(name);
+    // STRICT CHAIN: in chained mode a plain NodeExplorer row must be measured
+    // through its REAL 2-hop `Webshare | ...` chain, never through the plain
+    // 1-hop proxy (which is not the route the device actually uses). Probing
+    // the plain name first would report a meaningless airport latency.
+    let delay: number = -1;
     let measuredName: string = name;
-    if (delay === -1 && this.mode === ProxyMode.CHAINED &&
-      this.state === ProxyRuntimeState.RUNNING) {
+    const plainInChained: boolean = this.mode === ProxyMode.CHAINED &&
+      this.state === ProxyRuntimeState.RUNNING &&
+      parseStructuredName(name).role === 'plain';
+    if (plainInChained) {
       const fallbackMembers: Array<string> = await this.fetchGroupMembers(GROUP_FALLBACK);
       const chainName: string =
         resolveChainedSelectionTarget(name, fallbackMembers, this.getLoadedNodes());
-      if (chainName.length > 0 && chainName !== name) {
-        const chainDelay: number = await this.probeDelay(chainName);
-        if (chainDelay > 0) {
-          delay = chainDelay;
-          measuredName = chainName;
-        }
+      const parsedChain: StructuredNodeName | null = chainName.length > 0
+        ? parseChainNameParts(chainName) : null;
+      if (parsedChain !== null && parsedChain.role === 'landing' && chainName !== name) {
+        delay = await this.probeDelay(chainName);
+        measuredName = chainName;
       }
+    } else {
+      delay = await this.probeDelay(name);
     }
     this.recordMeasuredDelay(measuredName, delay);
     if (measuredName !== name && delay > 0) {
@@ -1627,8 +1687,16 @@ export class ProxyManagerImpl implements IProxyManager {
       return fail('runtime not wired');
     }
     const snap: ProxySettingsSnapshot = await settings.loadAll();
-    if (applyModeFromSettings) {
-      this.mode = snap.mode;
+    // STRICT WEBSHARE CHAIN: an enabled chain ALWAYS runs chained, even when
+    // a legacy persisted `snap.mode` still says DIRECT/STANDARD. Heal that
+    // persisted mode too so the next cold boot is chained from the first
+    // settings read.
+    this.mode = resolveEffectiveProxyMode(snap.mode, snap.chainAdvanced.enabled,
+      applyModeFromSettings, this.mode);
+    if (snap.chainAdvanced.enabled && snap.mode !== ProxyMode.CHAINED) {
+      this.logWarn('persisted mode was ' + snap.mode.toString() +
+        ' while the Webshare chain is enabled; healing to chained');
+      await settings.saveMode(ProxyMode.CHAINED);
     }
     // Local-only read (never network here; explicit refresh paths own that).
     // Multi-subscription redundant pool: ALL saved providers are merged, so
@@ -1651,7 +1719,10 @@ export class ProxyManagerImpl implements IProxyManager {
       }
     }
     if (this.mode === ProxyMode.CHAINED && !ProxyManagerImpl.isUsableChain(chain)) {
-      return fail('链式出口未就绪（请检查落地代理配置与密钥）');
+      // FAIL CLOSED: never downgrade an enabled Webshare chain to plain
+      // 1-hop airport nodes (that would expose the airport IP instead of the
+      // US static residential landing exit).
+      return fail('链式出口（Webshare）未就绪，已阻止降级为普通直连节点');
     }
     // Persisted selections -> Map for the builder.
     const selections: Map<string, string> = new Map();
@@ -1969,27 +2040,36 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private async buildAutoSelectPlan(): Promise<AutoSelectPlan> {
     const exitGroup: string = this.snapshot.activeGroup;
-    if (this.mode === ProxyMode.CHAINED && exitGroup.length > 0) {
-      const exitMembers: Array<string> = await this.fetchGroupMembers(exitGroup);
-      if (exitMembers.indexOf(GROUP_FALLBACK) >= 0) {
-        const chains: Array<string> =
-          filterProbeCandidates(await this.fetchGroupMembers(GROUP_FALLBACK));
-        if (chains.length > 0) {
-          const plan: AutoSelectPlan = { candidates: chains, targetGroup: GROUP_FALLBACK };
+    if (this.mode === ProxyMode.CHAINED) {
+      // STRICT CHAIN: only landing-chain members are ever probed/selected.
+      // The plain 1-hop subscription pool is deliberately NOT a fallback.
+      if (exitGroup.length > 0) {
+        const exitMembers: Array<string> = await this.fetchGroupMembers(exitGroup);
+        if (exitMembers.indexOf(GROUP_FALLBACK) >= 0) {
+          const chains: Array<string> =
+            filterLandingChainCandidates(await this.fetchGroupMembers(GROUP_FALLBACK));
+          if (chains.length > 0) {
+            const plan: AutoSelectPlan = { candidates: chains, targetGroup: GROUP_FALLBACK };
+            return plan;
+          }
+        }
+        const directMembers: Array<string> = filterLandingChainCandidates(exitMembers);
+        if (directMembers.length > 0) {
+          const plan: AutoSelectPlan = { candidates: directMembers, targetGroup: exitGroup };
           return plan;
         }
       }
-      const directMembers: Array<string> = filterProbeCandidates(exitMembers);
-      if (directMembers.length > 0) {
-        const plan: AutoSelectPlan = { candidates: directMembers, targetGroup: exitGroup };
-        return plan;
-      }
       const fallbackChains: Array<string> =
-        filterProbeCandidates(await this.fetchGroupMembers(GROUP_FALLBACK));
+        filterLandingChainCandidates(await this.fetchGroupMembers(GROUP_FALLBACK));
       if (fallbackChains.length > 0) {
         const plan: AutoSelectPlan = { candidates: fallbackChains, targetGroup: GROUP_FALLBACK };
         return plan;
       }
+      // FAIL CLOSED: an enabled Webshare chain with no usable landing chain
+      // must never fall through to plain 1-hop airport nodes.
+      this.logWarn('chained auto-select: no landing chain in the live pool; refusing plain nodes');
+      const none: AutoSelectPlan = { candidates: [], targetGroup: '' };
+      return none;
     }
     const plan: AutoSelectPlan = {
       candidates: prioritizeAutoSelectNodes(this.getLoadedNodes(), AUTO_PROBE_MAX_CANDIDATES),
@@ -2187,6 +2267,11 @@ export class ProxyManagerImpl implements IProxyManager {
       }
     }
     this.stickyHealth.setTopology(near, far);
+    // Exact NEAR/FAR split for diagnostics: a mis-parsed multi-segment label
+    // (e.g. `Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`) used to land in
+    // the FAR pool and sent boot probes to the US.
+    this.logInfo('sticky topology: ' + near.length.toString() + ' near, ' +
+      far.length.toString() + ' far');
     // Mirror the exact candidate names so external probes (manual 测 / 测速)
     // can tell whether the sticky controller knows a node before recording.
     this.stickyTopologyNames = new Set<string>();
@@ -2704,27 +2789,40 @@ export class ProxyManagerImpl implements IProxyManager {
     const config: NetworkAutomationConfig = await this.getAutomationConfig();
     const decision: AutomationDecision =
       evaluateNetworkPolicy(config, env, this.manualOverrideNetworkKey);
-    this.lastDecision = decision;
-    this.logInfo('automation decision: ' + decision.action + ' matched=' +
-      decision.matched.toString() + ' suppressed=' +
-      decision.suppressedByManualOverride.toString() + ' key=' + decision.networkKey);
     if (decision.suppressedByManualOverride) {
+      this.lastDecision = decision;
+      this.logInfo('automation decision: ' + decision.action + ' matched=' +
+        decision.matched.toString() + ' suppressed=true key=' + decision.networkKey);
       return decision;
     }
+    // STRICT WEBSHARE CHAIN: while the chain is enabled, automation can never
+    // start plain 1-hop nodes. An ENABLE_STANDARD verdict is upgraded to
+    // ENABLE_CHAINED (DISABLE_PROXY stays as configured, e.g. the home router
+    // `out world` SSID where the router already handles Webshare).
+    const snap: ProxySettingsSnapshot | null = this.settings !== null
+      ? await this.settings.loadAll() : null;
+    const chainEnabled: boolean = snap !== null && snap.chainAdvanced.enabled;
+    const action: NetworkAutoAction =
+      upgradeAutomationActionForChain(decision.action, chainEnabled);
+    decision.action = action;
+    this.lastDecision = decision;
+    this.logInfo('automation decision: ' + action + ' matched=' +
+      decision.matched.toString() + ' suppressed=false key=' + decision.networkKey +
+      (chainEnabled ? ' chain=enforced' : ''));
     // AUTOMATION provenance: never record a manual override here. The internal
     // variants keep this action from poisoning `manualOverrideNetworkKey`.
-    if (decision.action === NetworkAutoAction.DISABLE_PROXY) {
+    if (action === NetworkAutoAction.DISABLE_PROXY) {
       if (this.state === ProxyRuntimeState.RUNNING) {
         await this.disableInternal(false);
       }
-    } else if (decision.action === NetworkAutoAction.ENABLE_STANDARD) {
+    } else if (action === NetworkAutoAction.ENABLE_STANDARD) {
       if (this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.STANDARD) {
         await this.setModeInternal(ProxyMode.STANDARD, false);
         if (this.state !== ProxyRuntimeState.RUNNING) {
           await this.enableInternal(false);
         }
       }
-    } else if (decision.action === NetworkAutoAction.ENABLE_CHAINED) {
+    } else if (action === NetworkAutoAction.ENABLE_CHAINED) {
       if (this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.CHAINED) {
         await this.setModeInternal(ProxyMode.CHAINED, false);
         if (this.state !== ProxyRuntimeState.RUNNING) {

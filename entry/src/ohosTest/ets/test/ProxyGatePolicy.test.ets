@@ -50,13 +50,17 @@ import {
   buildNodeLookupIndexes,
   FastBootRaceConfig,
   fastBootRaceConfig,
+  filterLandingChainCandidates,
   mirrorDelaysToNodeNames,
   NodeLookupIndexes,
   prioritizeAutoSelectNodes,
   ProxyManagerImpl,
   resolveChainedSelectionTarget,
-  resolveFrontNodeForCandidate
+  resolveEffectiveProxyMode,
+  resolveFrontNodeForCandidate,
+  upgradeAutomationActionForChain
 } from '../../../main/ets/proxy/core/ProxyManager';
+import { NetworkAutoAction } from '../../../main/ets/contracts/NetworkAutomationContracts';
 
 function emptyTraffic(): ProxyTraffic {
   const traffic: ProxyTraffic = { uploadBytes: 0, downloadBytes: 0, activeConnections: 0 };
@@ -532,6 +536,56 @@ export default function proxyGatePolicyTest() {
         // the race must never reintroduce that budget on either path.
         expect(boot.probeTimeoutMs < 4000).assertTrue();
         expect(manual.probeTimeoutMs < 4000).assertTrue();
+      });
+    });
+
+    // ------------------------------------------- strict Webshare chain
+
+    describe('proxyStrictWebshareChain', () => {
+      it('enabledChainForcesChainedModeAndHealsLegacyDirect', 0, () => {
+        // A legacy persisted DIRECT (the old disableInternal bug) must boot
+        // chained, never as plain 1-hop airport nodes.
+        expect(resolveEffectiveProxyMode(ProxyMode.DIRECT, true, true, ProxyMode.DIRECT))
+          .assertEqual(ProxyMode.CHAINED);
+        expect(resolveEffectiveProxyMode(ProxyMode.STANDARD, true, false, ProxyMode.STANDARD))
+          .assertEqual(ProxyMode.CHAINED);
+        // Without the chain, a DIRECT mode normalizes to STANDARD for a live
+        // proxy; a saved CHAINED mode is preserved.
+        expect(resolveEffectiveProxyMode(ProxyMode.DIRECT, false, true, ProxyMode.DIRECT))
+          .assertEqual(ProxyMode.STANDARD);
+        expect(resolveEffectiveProxyMode(ProxyMode.CHAINED, false, true, ProxyMode.STANDARD))
+          .assertEqual(ProxyMode.CHAINED);
+      });
+
+      it('automationNeverStartsPlainNodesWhileTheChainIsEnabled', 0, () => {
+        expect(upgradeAutomationActionForChain(NetworkAutoAction.ENABLE_STANDARD, true))
+          .assertEqual(NetworkAutoAction.ENABLE_CHAINED);
+        expect(upgradeAutomationActionForChain(NetworkAutoAction.ENABLE_STANDARD, false))
+          .assertEqual(NetworkAutoAction.ENABLE_STANDARD);
+        // DISABLE_PROXY (router `out world` SSID) must keep working.
+        expect(upgradeAutomationActionForChain(NetworkAutoAction.DISABLE_PROXY, true))
+          .assertEqual(NetworkAutoAction.DISABLE_PROXY);
+        expect(upgradeAutomationActionForChain(NetworkAutoAction.ENABLE_CHAINED, true))
+          .assertEqual(NetworkAutoAction.ENABLE_CHAINED);
+      });
+
+      it('chainedAutoSelectPlanOnlyAcceptsLandingChains', 0, () => {
+        const members: Array<string> = [
+          'Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended',
+          'Webshare | example-airport | 🇭🇰香港01',
+          '🇺🇸美国Trojan1',
+          'DIRECT',
+          '自动容灾优选',
+          '前置 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended',
+          '剩余流量：98GB'
+        ];
+        const chains: Array<string> = filterLandingChainCandidates(members);
+        expect(chains.length).assertEqual(2);
+        expect(chains[0]).assertEqual('Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended');
+        expect(chains[1]).assertEqual('Webshare | example-airport | 🇭🇰香港01');
+        // No plain 1-hop node can ever enter a chained auto-select plan.
+        expect(chains.indexOf('🇺🇸美国Trojan1')).assertEqual(-1);
+        expect(chains.indexOf('前置 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended')).assertEqual(-1);
       });
     });
   });
