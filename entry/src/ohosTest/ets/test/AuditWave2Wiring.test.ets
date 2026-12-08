@@ -17,6 +17,8 @@
  *    refused before any probe records a meaningless -1.
  *  - isOAuthPopupTarget: exact host / dot-boundary suffix matching; the bare
  *    `oauth` substring only counts on a Muse host's path.
+ *  - planIdlePrefetchRoutes: post-load idle tab prefetch is refused while the
+ *    proxy gate is closed, in incognito, on non-Muse pages and after one pass.
  *
  * Pure logic only: no Kit API, no device, no network.
  *
@@ -48,8 +50,10 @@ import {
   isChainedProbeEligible,
   isOAuthPopupTarget,
   ManualProxyRequirement,
+  MUSE_IDLE_PREFETCH_ROUTES,
   normalizeLandingUsername,
   planChainSecretSave,
+  planIdlePrefetchRoutes,
   resolveManualProxyRequirement,
   transitionKeepsProxyRequired
 } from '../../../main/ets/app/CoordinatorHelpers';
@@ -388,6 +392,65 @@ export default function auditWave2WiringTest() {
         expect(isOAuthPopupTarget('https://evil.com/?next=https://muse.ai/oauth')).assertFalse();
         // A plain article link is handled by the in-app browser sheet.
         expect(isOAuthPopupTarget('https://example.com/article/123')).assertFalse();
+      });
+    });
+
+    // ----------------------------------------------------------------------
+    // Iter 16D: post-load idle prefetch of the fixed Muse tab routes.
+    // ----------------------------------------------------------------------
+
+    describe('planIdlePrefetchRoutes', () => {
+      it('closedGateNeverPrefetches', 0, () => {
+        // A prefetch opens a REAL socket through the tunnel: it must never
+        // run before the fail-closed gate opened.
+        expect(planIdlePrefetchRoutes('https://muse.ai/', false, false, false).length)
+          .assertEqual(0);
+      });
+
+      it('incognitoNeverPrefetches', 0, () => {
+        expect(planIdlePrefetchRoutes('https://muse.ai/', true, true, false).length)
+          .assertEqual(0);
+      });
+
+      it('nonMuseUrlNeverPrefetches', 0, () => {
+        expect(planIdlePrefetchRoutes('https://example.com/', true, false, false).length)
+          .assertEqual(0);
+        // Lookalike hosts and plain HTTP are not Muse origins.
+        expect(planIdlePrefetchRoutes('https://muse.ai.evil.com/', true, false, false).length)
+          .assertEqual(0);
+        expect(planIdlePrefetchRoutes('http://muse.ai/feed', true, false, false).length)
+          .assertEqual(0);
+      });
+
+      it('runsAtMostOncePerMount', 0, () => {
+        expect(planIdlePrefetchRoutes('https://muse.ai/', true, false, true).length)
+          .assertEqual(0);
+      });
+
+      it('warmsAllFourTabsFromTheHomePage', 0, () => {
+        const routes: Array<string> =
+          planIdlePrefetchRoutes('https://muse.ai/', true, false, false);
+        expect(routes.length).assertEqual(MUSE_IDLE_PREFETCH_ROUTES.length);
+        expect(routes.length).assertEqual(4);
+        expect(routes[0]).assertEqual('https://muse.ai/feed');
+        expect(routes[1]).assertEqual('https://muse.ai/ideas');
+        expect(routes[2]).assertEqual('https://muse.ai/goals');
+        expect(routes[3]).assertEqual('https://muse.ai/library/artifacts');
+      });
+
+      it('skipsTheCurrentTab', 0, () => {
+        const routes: Array<string> =
+          planIdlePrefetchRoutes('https://muse.ai/feed', true, false, false);
+        expect(routes.length).assertEqual(3);
+        expect(routes.indexOf('https://muse.ai/feed')).assertEqual(-1);
+        expect(routes.indexOf('https://muse.ai/ideas')).assertEqual(0);
+        expect(routes.indexOf('https://muse.ai/goals')).assertEqual(1);
+        expect(routes.indexOf('https://muse.ai/library/artifacts')).assertEqual(2);
+        // Query / fragment / trailing-slash variants still identify the tab.
+        const withQuery: Array<string> =
+          planIdlePrefetchRoutes('https://muse.ai/feed/?tab=latest#top', true, false, false);
+        expect(withQuery.length).assertEqual(3);
+        expect(withQuery.indexOf('https://muse.ai/feed')).assertEqual(-1);
       });
     });
   });

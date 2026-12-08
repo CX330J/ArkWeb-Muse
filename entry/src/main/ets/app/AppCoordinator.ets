@@ -171,6 +171,7 @@ import {
   normalizeLandingUsername,
   NotificationProfileResolution,
   planChainSecretSave,
+  planIdlePrefetchRoutes,
   resolveManualProxyRequirement,
   resolveNotificationTargetProfile,
   reuseOrRebuildNodeList,
@@ -201,6 +202,17 @@ const TRAFFIC_REFRESH_INTERVAL_MS: number = 5000;
  * rest of the session.
  */
 const BF_CACHE_RELAX_DELAY_MS: number = 60000;
+/**
+ * Iter 16D idle prefetch: wait this long after the first completed Muse page
+ * end before warming the fixed tab routes, so the warm-up never competes with
+ * the page's own subresources / first interactions.
+ */
+const IDLE_PREFETCH_START_DELAY_MS: number = 1800;
+/**
+ * Spacing between `prefetchPage()` calls — above ArkWeb's 500 ms engine
+ * throttle, so every call is actually admitted instead of silently dropped.
+ */
+const IDLE_PREFETCH_SPACING_MS: number = 650;
 
 /** One immutable UI snapshot pushed to the Index shell. */
 export interface AppUiSnapshot {
@@ -533,6 +545,16 @@ function copyDownloadState(source: DownloadTaskUiState): DownloadTaskUiState {
 }
 
 /**
+ * Iter 16D cold-start Phase A: first failure captured across the two parallel
+ * init branches. Both branches are always awaited to settlement BEFORE the
+ * error is rethrown, so a P1-APP-14 retry can never overlap a still-running
+ * branch from the failed attempt.
+ */
+class ColdStartBranchOutcome {
+  error: Error | null = null;
+}
+
+/**
  * State & service coordinator for the Index shell. Construct once per page;
  * call init() in aboutToAppear and subscribe() to receive snapshots.
  */
@@ -595,6 +617,15 @@ export class AppCoordinator {
   private readonly memoryPressurePolicy: MemoryPressurePolicy = new MemoryPressurePolicy();
   /** Restores default BFCache sizing after a high-pressure trim window. */
   private bfCacheRelaxTimerId: number = -1;
+  /**
+   * Iter 16D: one-shot post-load idle prefetch of the fixed Muse tab routes.
+   * `idlePrefetchDone` flips true when a pass is scheduled (at most once per
+   * mount); the timer id is -1 whenever no stagger timer is pending.
+   */
+  private idlePrefetchTimerId: number = -1;
+  private idlePrefetchRoutes: Array<string> = [];
+  private idlePrefetchIndex: number = 0;
+  private idlePrefetchDone: boolean = false;
   /** This instance's onMemoryLevel sink (identity-checked on dispose). */
   private ownMemoryLevelSink: ((level: AbilityConstant.MemoryLevel) => void) | null = null;
   /** Process-wide sink; EntryAbility forwards every onMemoryLevel here. */
@@ -760,7 +791,9 @@ export class AppCoordinator {
     // ensureNotificationPermissionOnFirstShow(), i.e. only after the UI is
     // loaded (requestEnableNotification fails before loadContent).
     try {
+      const initStartMs: number = Date.now();
       await CoreServices.init(context);
+      const coreDoneMs: number = Date.now();
       const logger: ILogger = CoreServices.logger;
       const prefs: IPreferencesStore = CoreServices.prefs;
       const vault: ISecureVault = CoreServices.vault;
@@ -768,47 +801,42 @@ export class AppCoordinator {
       this.edgePillYRatio = this.clampEdgePillYRatio(
         prefs.getNumber(EDGE_PILL_Y_RATIO, 0.24));
 
+      // Iter 16D Phase A: the two independent cold-start chains run in
+      // PARALLEL. Branch 1 restores the profile identity + HUKS session;
+      // branch 2 loads settings/subscriptions and dlopens the mihomo core.
+      // Both are awaited to settlement before the document-start scripts /
+      // web mount key are built (branch 1) and before the fail-closed gate
+      // decision is computed (both), so no observable ordering changed.
       const repo: ProfileRepository = new ProfileRepository(vault, logger);
-      await repo.init(context.filesDir);
-      this.repo = repo;
       const isolator: SessionIsolator = new SessionIsolator(repo, logger);
-      this.isolator = isolator;
-
       const settings: ProxySettingsStore = new ProxySettingsStore(prefs, logger);
-      await settings.loadAll();
+      const parallelStartMs: number = Date.now();
+      const outcome: ColdStartBranchOutcome = new ColdStartBranchOutcome();
+      const branches: Array<Promise<void>> = [
+        AppCoordinator.settleColdStartBranch(
+          this.initProfileBranch(context, repo, isolator), outcome),
+        AppCoordinator.settleColdStartBranch(
+          this.initRuntimeBranch(context, settings, prefs, vault, logger), outcome)
+      ];
+      await Promise.all(branches);
+      const parallelDoneMs: number = Date.now();
+      // Surface the first failure as a retryable init error (P1-APP-14) only
+      // AFTER the sibling branch settled, so a retry can never overlap it.
+      if (outcome.error !== null) {
+        throw outcome.error;
+      }
+
       this.settings = settings;
       this.chainConfig = settings.getCached().chainAdvanced;
       this.filterConfig = this.loadFilterConfig();
       this.filterDraft = this.cloneFilterConfig(this.filterConfig);
 
-      this.refreshProfiles();
-      // P2-1 cold start: align the persistent cookie jar + document-start
-      // storage replay with the ACTIVE profile. A previous process may have
-      // been killed between capture and restore, so the jar cannot be trusted
-      // until the vault session is re-applied. Defensive: a vault/HUKS failure
-      // must never block the boot (the gate still controls network access).
-      if (!this.activeProfile.isIncognito) {
-        try {
-          const payload = await isolator.restoreProfileSession(this.activeProfile.id);
-          this.pendingStorageRestoreScript = payload !== null
-            ? isolator.buildStorageRestoreScript(payload.storage) : '';
-        } catch (err) {
-          CoreServices.logger.warn(TAG,
-            'cold-start session restore failed: ' + this.errText(err));
-        }
-      }
+      // Identity + one-shot storage replay are final now: build the scripts
+      // and bump the mount key BEFORE the first publish, so <Web> always
+      // starts with the restored profile (never the placeholder).
       this.rebuildDocumentStartScripts();
       this.remountWebHost();
 
-      await this.proxyManager.init(context, context.filesDir, context.bundleCodeDir);
-      this.proxyManager.wireDependencies(prefs, vault, logger);
-      this.proxyManager.setChainInjectionBuilder((): Promise<ChainConfigInjection | null> =>
-        this.buildChainInjection());
-      this.subs = this.proxyManager.getSubscriptions();
-      if (this.subs !== null) {
-        await this.subs.init();
-        await this.subs.getActiveData();
-      }
       if (!this.proxySubscribed) {
         this.proxyManager.subscribe((snap: ProxySnapshot): void => {
           this.handleProxySnapshot(snap);
@@ -844,6 +872,12 @@ export class AppCoordinator {
           CoreServices.logger.warn(TAG, 'startup proxy enable failed: ' + this.errText(err));
         });
       }
+      // Compact numeric-only cold-start timing: no URLs, no profile names,
+      // no secrets. `parallel` is the Phase A wall time (both branches).
+      const totalMs: number = Date.now() - initStartMs;
+      CoreServices.logger.info(TAG, 'init timing: core=' + (coreDoneMs - initStartMs).toString()
+        + 'ms parallel=' + (parallelDoneMs - parallelStartMs).toString()
+        + 'ms total=' + totalMs.toString() + 'ms');
     } catch (err) {
       // P1-APP-14: keep the coordinator retryable. `initialized` stays false
       // and `initStarted` is released so the gate overlay's 重试 can re-run
@@ -859,6 +893,72 @@ export class AppCoordinator {
     // profile repository and controller wiring exist.
     this.replayPendingNotificationRoute().catch((): void => {
     });
+  }
+
+  /**
+   * Iter 16D Phase A, branch 1: profile repository + HUKS session restore.
+   * Runs concurrently with `initRuntimeBranch()`. The caller awaits BOTH
+   * branches before rebuilding document-start scripts or remounting the web
+   * host, so `pendingStorageRestoreScript` and `activeProfile` are always
+   * fully restored before `<Web>` loads.
+   */
+  private async initProfileBranch(context: common.UIAbilityContext,
+    repo: ProfileRepository, isolator: SessionIsolator): Promise<void> {
+    await repo.init(context.filesDir);
+    this.repo = repo;
+    this.isolator = isolator;
+    this.refreshProfiles();
+    // P2-1 cold start: align the persistent cookie jar + document-start
+    // storage replay with the ACTIVE profile. A previous process may have
+    // been killed between capture and restore, so the jar cannot be trusted
+    // until the vault session is re-applied. Defensive: a vault/HUKS failure
+    // must never block the boot (the gate still controls network access).
+    if (!this.activeProfile.isIncognito) {
+      try {
+        const payload = await isolator.restoreProfileSession(this.activeProfile.id);
+        this.pendingStorageRestoreScript = payload !== null
+          ? isolator.buildStorageRestoreScript(payload.storage) : '';
+      } catch (err) {
+        CoreServices.logger.warn(TAG,
+          'cold-start session restore failed: ' + this.errText(err));
+      }
+    }
+  }
+
+  /**
+   * Iter 16D Phase A, branch 2: settings, proxy manager wiring, subscription
+   * registry and the 68 MB `libmihomo_core.so` dlopen. Runs concurrently with
+   * the HUKS profile restore, so the core load overlaps the vault work
+   * instead of blocking the later `startCore()`.
+   */
+  private async initRuntimeBranch(context: common.UIAbilityContext,
+    settings: ProxySettingsStore, prefs: IPreferencesStore, vault: ISecureVault,
+    logger: ILogger): Promise<void> {
+    await settings.loadAll();
+    await this.proxyManager.init(context, context.filesDir, context.bundleCodeDir);
+    this.proxyManager.wireDependencies(prefs, vault, logger);
+    this.proxyManager.setChainInjectionBuilder((): Promise<ChainConfigInjection | null> =>
+      this.buildChainInjection());
+    this.subs = this.proxyManager.getSubscriptions();
+    if (this.subs !== null) {
+      await this.subs.init();
+      await this.subs.getActiveData();
+    }
+    // Warm the NAPI core here (idempotent; enable()/startCore() reuse the
+    // cached load result).
+    this.proxyManager.ensureCoreLoaded();
+  }
+
+  /** Awaits one cold-start branch without rejecting; keeps the first error. */
+  private static async settleColdStartBranch(branch: Promise<void>,
+    outcome: ColdStartBranchOutcome): Promise<void> {
+    try {
+      await branch;
+    } catch (err) {
+      if (outcome.error === null) {
+        outcome.error = err;
+      }
+    }
   }
 
   private handleProxySnapshot(snap: ProxySnapshot): void {
@@ -1211,6 +1311,12 @@ export class AppCoordinator {
    * auditable.
    */
   private remountWebHost(): void {
+    // Iter 16D: a remount is a NEW web session — cancel any pending idle
+    // prefetch timer and allow exactly one fresh post-load pass per mount.
+    this.clearIdlePrefetch();
+    this.idlePrefetchDone = false;
+    this.idlePrefetchRoutes = [];
+    this.idlePrefetchIndex = 0;
     this.webMountKey = this.buildMountKey();
   }
 
@@ -2637,6 +2743,77 @@ export class AppCoordinator {
   noteWebLoadState(state: WebLoadState): void {
     this.currentUrl = state.currentUrl;
     this.clearStorageRestoreAfterFirstMusePageEnd(state);
+    this.maybeScheduleIdlePrefetch(state);
+  }
+
+  /**
+   * Iter 16D: schedule the ONE post-load idle prefetch pass for the fixed
+   * Muse tab routes. Strictly post-gate: `planIdlePrefetchRoutes` refuses a
+   * closed gate, an incognito session, a non-Muse page and any repeat pass.
+   * A page that has not fully completed (still loading / errored / progress
+   * below 100) never schedules.
+   */
+  private maybeScheduleIdlePrefetch(state: WebLoadState): void {
+    if (this.disposed || this.idlePrefetchDone || this.idlePrefetchTimerId !== -1) {
+      return;
+    }
+    if (state.isLoading || state.hasError || state.progress < 100) {
+      return;
+    }
+    if (!isMuseOrigin(state.currentUrl)) {
+      return;
+    }
+    const routes: Array<string> = planIdlePrefetchRoutes(state.currentUrl,
+      this.proxyGateReady, this.activeProfile.isIncognito, this.idlePrefetchDone);
+    if (routes.length === 0) {
+      return;
+    }
+    this.idlePrefetchDone = true;
+    this.idlePrefetchRoutes = routes;
+    this.idlePrefetchIndex = 0;
+    this.idlePrefetchTimerId = setTimeout((): void => {
+      this.idlePrefetchTimerId = -1;
+      this.prefetchNextIdleRoute();
+    }, IDLE_PREFETCH_START_DELAY_MS);
+  }
+
+  /**
+   * Warms the next planned route, then re-arms the stagger timer. Every call
+   * re-checks disposal, the fail-closed gate and the live controller; a
+   * `prefetchPage` failure is swallowed (best-effort by design).
+   */
+  private prefetchNextIdleRoute(): void {
+    if (this.disposed || !this.proxyGateReady) {
+      return;
+    }
+    const controller: webview.WebviewController | null = this.controller;
+    if (controller === null) {
+      return;
+    }
+    if (this.idlePrefetchIndex >= this.idlePrefetchRoutes.length) {
+      return;
+    }
+    const url: string = this.idlePrefetchRoutes[this.idlePrefetchIndex];
+    this.idlePrefetchIndex++;
+    try {
+      controller.prefetchPage(url);
+    } catch (err) {
+      // Invalid URL / detached controller — prefetch is never fatal.
+    }
+    if (this.idlePrefetchIndex < this.idlePrefetchRoutes.length) {
+      this.idlePrefetchTimerId = setTimeout((): void => {
+        this.idlePrefetchTimerId = -1;
+        this.prefetchNextIdleRoute();
+      }, IDLE_PREFETCH_SPACING_MS);
+    }
+  }
+
+  /** Cancels any pending idle prefetch timer (idempotent). */
+  private clearIdlePrefetch(): void {
+    if (this.idlePrefetchTimerId !== -1) {
+      clearTimeout(this.idlePrefetchTimerId);
+      this.idlePrefetchTimerId = -1;
+    }
   }
 
   /**
@@ -3420,6 +3597,10 @@ export class AppCoordinator {
     this.disposed = true;
     // Memory pressure must never reach a dead coordinator.
     this.clearBfCacheRelax();
+    // P2-6 / Iter 16D: no idle prefetch timer may outlive the coordinator.
+    this.clearIdlePrefetch();
+    this.idlePrefetchRoutes = [];
+    this.idlePrefetchIndex = 0;
     if (AppCoordinator.memoryLevelSink === this.ownMemoryLevelSink) {
       AppCoordinator.memoryLevelSink = null;
     }

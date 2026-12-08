@@ -13,7 +13,9 @@
  *   - applyDelaysToNodes: one-pass immutable merge of probe delays into the
  *     node array (only changed nodes are cloned);
  *   - resolveNotificationTargetProfile: pure click-through resolution
- *     (active match / valid switch target / deleted-profile fallback).
+ *     (active match / valid switch target / deleted-profile fallback);
+ *   - planIdlePrefetchRoutes: strict post-gate / non-incognito / once-per-mount
+ *     planning of the fixed Muse tab prefetch routes.
  */
 
 import {
@@ -684,4 +686,114 @@ export function isOAuthPopupTarget(rawUrl: string): boolean {
   const museHost: boolean = target.host === MUSE_HOST_SUFFIX ||
     target.host.endsWith('.' + MUSE_HOST_SUFFIX);
   return museHost && target.path.indexOf('oauth') >= 0;
+}
+
+// --------------------------------------------------------------------------
+// post-load idle route prefetch (pure)
+// --------------------------------------------------------------------------
+
+/**
+ * Fixed `muse.ai` tab destinations (verified in the emu_v6 walkthrough),
+ * warmed at most ONCE per web mount, strictly after the fail-closed gate
+ * opened and the first Muse page finished loading. Kept here — not in the
+ * web layer — so the planning policy stays exercisable by the pure suite.
+ */
+export const MUSE_IDLE_PREFETCH_ROUTES: Array<string> = [
+  'https://muse.ai/feed',
+  'https://muse.ai/ideas',
+  'https://muse.ai/goals',
+  'https://muse.ai/library/artifacts'
+];
+
+/**
+ * Lowercased URL with query/fragment and any trailing slash removed, so
+ * `https://muse.ai/feed/?tab=1` still compares equal to `https://muse.ai/feed`.
+ */
+function normalizedMuseRoute(rawUrl: string): string {
+  let rest: string = rawUrl.trim().toLowerCase();
+  const hash: number = rest.indexOf('#');
+  if (hash >= 0) {
+    rest = rest.substring(0, hash);
+  }
+  const query: number = rest.indexOf('?');
+  if (query >= 0) {
+    rest = rest.substring(0, query);
+  }
+  while (rest.length > 1 && rest.endsWith('/')) {
+    rest = rest.substring(0, rest.length - 1);
+  }
+  return rest;
+}
+
+/**
+ * True only for `https://muse.ai` and its HTTPS subdomains. Local mirror of
+ * WebLifecycle.isMuseOrigin: this module must stay @kit-free so the local
+ * Hypium JSVM can exercise it without ArkWeb stubs.
+ */
+function isMusePrefetchOrigin(rawUrl: string): boolean {
+  const trimmed: string = rawUrl.trim().toLowerCase();
+  const schemePrefix: string = 'https://';
+  if (!trimmed.startsWith(schemePrefix)) {
+    return false;
+  }
+  let authority: string = trimmed.substring(schemePrefix.length);
+  const slash: number = authority.indexOf('/');
+  if (slash >= 0) {
+    authority = authority.substring(0, slash);
+  }
+  const query: number = authority.indexOf('?');
+  if (query >= 0) {
+    authority = authority.substring(0, query);
+  }
+  const hash: number = authority.indexOf('#');
+  if (hash >= 0) {
+    authority = authority.substring(0, hash);
+  }
+  if (authority.length === 0 || authority.indexOf('@') >= 0) {
+    return false;
+  }
+  const portColon: number = authority.lastIndexOf(':');
+  if (portColon >= 0) {
+    const port: string = authority.substring(portColon + 1);
+    if (port.length === 0) {
+      return false;
+    }
+    for (let i = 0; i < port.length; i++) {
+      const code: number = port.charCodeAt(i);
+      if (code < 48 || code > 57) {
+        return false;
+      }
+    }
+    authority = authority.substring(0, portColon);
+  }
+  return authority === MUSE_HOST_SUFFIX || authority.endsWith('.' + MUSE_HOST_SUFFIX);
+}
+
+/**
+ * Plans the ONE post-load idle prefetch pass for the fixed Muse tab routes.
+ *
+ * Returns [] when:
+ *  - the fail-closed proxy gate is not ready (a prefetch opens a REAL socket
+ *    through the tunnel — never before the gate opens),
+ *  - the session is incognito (strictly zero prefetch / minimal footprint),
+ *  - a pass already ran for this mount (at most once per session/mount),
+ *  - the current page is not an HTTPS Muse origin.
+ *
+ * Otherwise returns every fixed tab route except the page already shown.
+ */
+export function planIdlePrefetchRoutes(currentUrl: string, proxyGateReady: boolean,
+  isIncognito: boolean, alreadyPrefetched: boolean): Array<string> {
+  const routes: Array<string> = [];
+  if (!proxyGateReady || isIncognito || alreadyPrefetched ||
+    !isMusePrefetchOrigin(currentUrl)) {
+    return routes;
+  }
+  const current: string = normalizedMuseRoute(currentUrl);
+  for (let i = 0; i < MUSE_IDLE_PREFETCH_ROUTES.length; i++) {
+    const route: string = MUSE_IDLE_PREFETCH_ROUTES[i];
+    if (normalizedMuseRoute(route) !== current) {
+      routes.push(route);
+    }
+  }
+  return routes;
 }
