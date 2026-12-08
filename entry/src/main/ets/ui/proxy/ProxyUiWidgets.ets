@@ -105,7 +105,12 @@ export struct SegmentedBar {
   }
 
   private trackColor(): string {
-    return isProxyUiDark() ? '#111317' : '#ECEEF2';
+    if (isProxyUiDark()) {
+      return '#15181D';
+    }
+    // Navigation switchers sit on a slightly cooler track than the
+    // selection-level accent bars, matching ControlHubSheet's top tabs.
+    return this.neutralActive ? '#E9EDF2' : '#ECEEF2';
   }
 
   private activeBackground(): string {
@@ -122,6 +127,14 @@ export struct SegmentedBar {
     return '#FFFFFF';
   }
 
+  /** Subtle elevated-thumb shadow for neutral nav pills in light mode only. */
+  private segmentShadow(isActive: boolean): ShadowOptions {
+    if (!isActive || !this.neutralActive || isProxyUiDark()) {
+      return { radius: 0, color: '#00000000' };
+    }
+    return { radius: 6, color: '#14000000', offsetX: 0, offsetY: 2 };
+  }
+
   build() {
     Row({ space: 2 }) {
       ForEach(this.options, (option: SegmentOption) => {
@@ -134,6 +147,7 @@ export struct SegmentedBar {
           .backgroundColor(this.effectiveSelected() === option.value
             ? this.activeBackground() : Color.Transparent)
           .borderRadius(8)
+          .shadow(this.segmentShadow(this.effectiveSelected() === option.value))
           .height(this.segmentHeight())
           .layoutWeight(1)
           .maxLines(1)
@@ -184,7 +198,10 @@ export struct StatusPill {
       Circle()
         .width(8)
         .height(8)
-        .fill(this.isNeutral() ? ProxyUiColors.neutralDot(isProxyUiDark()) : this.dotColor)
+        // Solid pills use the dot color as their background, so the dot
+        // itself must flip to white or it vanishes into the pill.
+        .fill(this.isNeutral() ? ProxyUiColors.neutralDot(isProxyUiDark())
+          : (this.solid ? '#FFFFFF' : this.dotColor))
       Text(this.text)
         .fontSize(11)
         .fontWeight(FontWeight.Medium)

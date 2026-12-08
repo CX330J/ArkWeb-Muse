@@ -7,6 +7,10 @@
  *   - formatDelayText (ms / 超时 / 未测速)
  *   - delayStatusColor (green / amber / red / gray bands)
  *   - formatAttributionLabel (all six statuses)
+ *   - landingProtocolLabel / landingSecretStateOf (collapsed landing summary)
+ *   - shouldShowHomeShortcut (Control Hub header ⌂ policy)
+ *   - toNodeSortMode (node sort SegmentedBar mapping)
+ *   - nodeBadgePrefix (no duplicate flag emoji in node rows)
  *   - parseQuickLandingPreview (bare / http / socks5 / invalid forms)
  *   - normalizeScoreWeightsSum (renormalize + all-zero)
  *   - wildcardMatch / ssidRuleMatches / resolveNetworkAction
@@ -32,12 +36,19 @@ import {
   NodePurityEntry,
   NodeSortMode,
   NODE_PAGE_INITIAL,
-  NODE_PAGE_STEP
+  NODE_PAGE_STEP,
+  toNodeSortMode,
+  nodeBadgePrefix
 } from '../main/ets/ui/proxy/NodeExplorerView';
 import { clampFabTop } from '../main/ets/ui/shell/EdgeControlPill';
 import { ProxyTabView, defaultSnapshot } from '../main/ets/ui/proxy/ProxyTabView';
 import { AdvancedProxyTabView } from '../main/ets/ui/advanced/AdvancedProxyTabView';
-import { defaultChainConfig } from '../main/ets/ui/advanced/ChainedProxyCard';
+import {
+  defaultChainConfig,
+  landingProtocolLabel,
+  landingSecretStateOf
+} from '../main/ets/ui/advanced/ChainedProxyCard';
+import { shouldShowHomeShortcut } from '../main/ets/ui/hub/ControlHubSheet';
 import { defaultFilterConfig } from '../main/ets/proxy/filter/FilterEngine';
 import {
   formatByteSize,
@@ -255,6 +266,39 @@ export default function uiProxyAdvancedHelpersTest() {
       expect(formatAttributionLabel(HopAttributionStatus.TRANSIENT)).assertEqual('临时波动');
       expect(formatAttributionLabel(HopAttributionStatus.OFFLINE)).assertEqual('网络离线');
       expect(formatAttributionLabel(HopAttributionStatus.UNKNOWN)).assertEqual('未诊断');
+    });
+
+    // ------------------------------------------------------------------
+    // Collapsed landing summary helpers
+    // ------------------------------------------------------------------
+    it('landingProtocolBadges', 0, () => {
+      expect(landingProtocolLabel(LandingProtocol.HTTP)).assertEqual('HTTP');
+      expect(landingProtocolLabel(LandingProtocol.SOCKS5)).assertEqual('SOCKS5');
+      expect(landingProtocolLabel(LandingProtocol.VLESS)).assertEqual('VLESS');
+      expect(landingProtocolLabel(LandingProtocol.TROJAN)).assertEqual('Trojan');
+    });
+
+    it('landingSecretStateBands', 0, () => {
+      expect(landingSecretStateOf('', '')).assertEqual(0);
+      expect(landingSecretStateOf('plain-secret', '')).assertEqual(1);
+      expect(landingSecretStateOf('', 'plain-uuid')).assertEqual(1);
+      expect(landingSecretStateOf('huks1:cipher', '')).assertEqual(2);
+      expect(landingSecretStateOf('', 'huks1:cipher')).assertEqual(2);
+      // An encrypted envelope always wins over a stale plaintext mirror.
+      expect(landingSecretStateOf('plain', 'huks1:cipher')).assertEqual(2);
+    });
+
+    // ------------------------------------------------------------------
+    // Control Hub header home shortcut (⌂ only off the Muse home origin)
+    // ------------------------------------------------------------------
+    it('hubHomeShortcutPolicy', 0, () => {
+      expect(shouldShowHomeShortcut('')).assertFalse();
+      expect(shouldShowHomeShortcut('   ')).assertFalse();
+      expect(shouldShowHomeShortcut('https://muse.ai')).assertFalse();
+      expect(shouldShowHomeShortcut('https://muse.ai/videos')).assertFalse();
+      expect(shouldShowHomeShortcut('https://MUSE.AI/home')).assertFalse();
+      expect(shouldShowHomeShortcut('resource://rawfile/fp_selftest.html')).assertTrue();
+      expect(shouldShowHomeShortcut('https://auth.muse.ai/login')).assertTrue();
     });
 
     // ------------------------------------------------------------------
@@ -593,6 +637,14 @@ export default function uiProxyAdvancedHelpersTest() {
       expect(regionBadgeText('plain node name')).assertEqual('');
     });
 
+    it('nodeBadgeSkipsEmbeddedFlag', 0, () => {
+      // The name already carries its flag → no separate prefix, so the row
+      // never renders `🇯🇵 🇯🇵AWS日本09`.
+      expect(nodeBadgePrefix('🇯🇵AWS日本09')).assertEqual('');
+      expect(nodeBadgePrefix('🇺🇸 US-Los Angeles-01')).assertEqual('');
+      expect(nodeBadgePrefix('plain node name')).assertEqual('');
+    });
+
     it('nodeSubTagText', 0, () => {
       expect(nodeSubTagText('vless', 0.1, '电信', false)).assertEqual('VLESS · 0.1x · 电信');
       expect(nodeSubTagText('trojan', 0, '', true)).assertEqual('TROJAN · 家宽');
@@ -764,6 +816,19 @@ export default function uiProxyAdvancedHelpersTest() {
       expect(sorted[0].name).assertEqual('noPurity');
       expect(sorted[1].name).assertEqual('purityHigh');
       expect(sorted[2].name).assertEqual('purityLow');
+    });
+
+    // ------------------------------------------------------------------
+    // Sort SegmentedBar mapping (推荐 / 延迟 / 纯净度 / 稳定性)
+    // ------------------------------------------------------------------
+    it('nodeSortSegmentMapping', 0, () => {
+      expect(toNodeSortMode('score')).assertEqual(NodeSortMode.SCORE);
+      expect(toNodeSortMode('delay')).assertEqual(NodeSortMode.DELAY);
+      expect(toNodeSortMode('ipure')).assertEqual(NodeSortMode.IPURE);
+      expect(toNodeSortMode('ipcece')).assertEqual(NodeSortMode.IPCECE);
+      // Unknown / legacy values fall back to the recommended sort.
+      expect(toNodeSortMode('current')).assertEqual(NodeSortMode.SCORE);
+      expect(toNodeSortMode('')).assertEqual(NodeSortMode.SCORE);
     });
 
     // ------------------------------------------------------------------

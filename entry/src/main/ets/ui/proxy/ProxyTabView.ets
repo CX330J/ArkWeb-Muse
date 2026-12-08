@@ -167,6 +167,12 @@ export struct ProxyTabView {
   @Prop activeSubscriptionNodeCount: number = 0;
   @Prop batchTesting: boolean = false;
   /**
+   * Optional live batch-test progress / last summary, e.g.
+   * `测速完成：38 / 60 可用`. Empty by default so existing hosts compile
+   * unchanged; while testing it replaces the generic `正在测速…` label.
+   */
+  @Prop batchTestStatusText: string = '';
+  /**
    * Live "auto-select in flight" flag (Wave 1B wires it from the coordinator).
    * Safe default keeps every existing host call site compiling untouched.
    */
@@ -206,9 +212,31 @@ export struct ProxyTabView {
     return null;
   }
 
+  /**
+   * Subscription bar title. When several airports are loaded, spell out that
+   * the active one is part of a larger merged pool (e.g. `A 等 3 订阅`).
+   */
+  private subscriptionDisplayName(): string {
+    if (this.activeSubscriptionName.length === 0) {
+      return '未设置订阅';
+    }
+    if (this.subscriptions.length > 1) {
+      return this.activeSubscriptionName + ' 等 ' + this.subscriptions.length.toString() + ' 订阅';
+    }
+    return this.activeSubscriptionName;
+  }
+
+  /** In-flight caption: live batch-test progress, else auto-select. */
+  private progressStatusText(): string {
+    if (this.batchTesting) {
+      return this.batchTestStatusText.length > 0 ? this.batchTestStatusText : '正在测速…';
+    }
+    return '正在自动选优…';
+  }
+
   @Builder
   heroCard() {
-    Column({ space: 10 }) {
+    Column({ space: 8 }) {
       // Status line: status pill + mode pill
       Row({ space: 8 }) {
         StatusPill({
@@ -281,7 +309,7 @@ export struct ProxyTabView {
             ? ProxyUiColors.danger(isProxyUiDark())
             : ProxyUiColors.chipSelected(isProxyUiDark()))
           .borderRadius(8)
-          .height(36)
+          .height(34)
           .layoutWeight(1)
           .enabled(this.snapshot.state !== ProxyRuntimeState.STARTING
             && this.snapshot.state !== ProxyRuntimeState.STOPPING)
@@ -293,7 +321,7 @@ export struct ProxyTabView {
           .fontColor(ProxyUiColors.primary(isProxyUiDark()))
           .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
           .borderRadius(8)
-          .height(36)
+          .height(34)
           .layoutWeight(1)
           .enabled(!this.autoSelecting)
           .stateEffect(true)
@@ -305,7 +333,7 @@ export struct ProxyTabView {
           .fontColor(ProxyUiColors.primary(isProxyUiDark()))
           .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
           .borderRadius(8)
-          .height(36)
+          .height(34)
           .layoutWeight(1)
           .enabled(!this.batchTesting)
           .stateEffect(true)
@@ -319,7 +347,7 @@ export struct ProxyTabView {
             .width(14)
             .height(14)
             .color(ProxyUiColors.primary(isProxyUiDark()))
-          Text(this.autoSelecting ? '正在自动选优…' : '正在测速…')
+          Text(this.progressStatusText())
             .fontSize(11)
             .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
             .maxLines(1)
@@ -328,9 +356,19 @@ export struct ProxyTabView {
         .width('100%')
         .alignItems(VerticalAlign.Center)
       }
+
+      // Idle summary of the last batch test (e.g. `测速完成：38 / 60 可用`).
+      if (!this.batchTesting && !this.autoSelecting && this.batchTestStatusText.length > 0) {
+        Text(this.batchTestStatusText)
+          .fontSize(11)
+          .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
     }
     .width('100%')
-    .padding(14)
+    .padding(12)
     .borderRadius(14)
     .backgroundColor(ProxyUiColors.card(isProxyUiDark()))
     .accessibilityText('代理主控卡片，状态' + stateText(this.snapshot.state)
@@ -345,7 +383,7 @@ export struct ProxyTabView {
           .fontSize(11)
           .fontColor(ProxyUiColors.textTertiary(isProxyUiDark()))
         Row({ space: 6 }) {
-          Text(this.activeSubscriptionName.length > 0 ? this.activeSubscriptionName : '未设置订阅')
+          Text(this.subscriptionDisplayName())
             .fontSize(13)
             .fontWeight(600)
             .fontColor(ProxyUiColors.text(isProxyUiDark()))
@@ -376,30 +414,27 @@ export struct ProxyTabView {
       }
     }
     .width('100%')
-    .padding({ left: 12, right: 10, top: 10, bottom: 10 })
+    .padding({ left: 12, right: 10, top: 8, bottom: 8 })
     .borderRadius(10)
     .backgroundColor(ProxyUiColors.card(isProxyUiDark()))
-    .accessibilityText('订阅栏，' + this.activeSubscriptionName + '，'
+    .accessibilityText('订阅栏，' + this.subscriptionDisplayName() + '，'
       + this.activeSubscriptionNodeCount.toString() + '个节点')
   }
 
   build() {
     Column() {
-      // ONE vertical scroll container for the whole tab. NodeExplorerView is
-      // deliberately non-scrollable (paginated Column), so no inner List ever
-      // competes with this List for vertical gestures.
-      List({ space: 10 }) {
-        ListItem() {
+      // ONE vertical scroll container for the whole tab. A single ListItem
+      // taller than the viewport (40+ node rows ≈ 2113px) breaks ArkUI's
+      // lazy List layout on HarmonyOS 7 and renders a giant blank area, so
+      // the tab uses a plain Scroll + Column instead. NodeExplorerView is
+      // deliberately non-scrollable (paginated Column) — still exactly one
+      // vertical scroll container, zero nested scroll conflicts.
+      Scroll() {
+        Column({ space: 8 }) {
           this.heroCard()
-        }
-        .width('100%')
 
-        ListItem() {
           this.subscriptionBar()
-        }
-        .width('100%')
 
-        ListItem() {
           NetworkAutomationCard({
             state: this.automationState,
             currentEnv: this.networkEnv,
@@ -414,15 +449,10 @@ export struct ProxyTabView {
               this.onAutomationOverrideToggle(enabled),
             onRunOnceNow: () => this.onAutomationRunOnce()
           })
-        }
-        .width('100%')
 
-        ListItem() {
-          Column({ space: 10 }) {
-            Text('节点浏览器')
-              .fontSize(14)
-              .fontWeight(600)
-              .fontColor(ProxyUiColors.text(isProxyUiDark()))
+          // NodeExplorerView owns its compact `节点浏览器` + `仅看可用` top
+          // row, so this wrapper deliberately renders no duplicate title.
+          Column({ space: 8 }) {
             NodeExplorerView({
               nodes: this.nodes,
               activeNodeName: this.snapshot.activeNode,
@@ -433,18 +463,17 @@ export struct ProxyTabView {
             })
           }
           .width('100%')
-          .padding(14)
+          .padding(12)
           .borderRadius(14)
           .backgroundColor(ProxyUiColors.card(isProxyUiDark()))
           .alignItems(HorizontalAlign.Start)
-        }
-        .width('100%')
 
-        ListItem() {
-          Column().height(16).width('100%')
+          Blank().height(12).width('100%')
         }
         .width('100%')
+        .padding({ left: 14, right: 14, top: 8, bottom: 16 })
       }
+      .align(Alignment.Top)
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring)
       // Official sheet gesture handoff: swipe up expands the sheet to
@@ -455,7 +484,6 @@ export struct ProxyTabView {
       })
       .width('100%')
       .layoutWeight(1)
-      .padding({ left: 16, right: 16, top: 12, bottom: 20 })
     }
     .width('100%')
     .height('100%')

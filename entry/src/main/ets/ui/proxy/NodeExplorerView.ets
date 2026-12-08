@@ -4,8 +4,8 @@
  *
  * Port of `_refs/analysis-openwrt.md` §3.9.2 (WinUiNodeCard MainWindow):
  *   - CountryFilter ComboBox  → single-row horizontal region pill strip
- *   - CardSort ComboBox       → friendly sort chips (推荐/延迟/纯净度/稳定性)
- *   - AvailableOnly CheckBox  → 仅看可用 switch
+ *   - CardSort ComboBox       → full-width segmented bar (推荐/延迟/纯净度/稳定性)
+ *   - AvailableOnly CheckBox  → 仅看可用 switch in the compact title row
  *   - search box              → TextInput over name / region / protocol
  * The region strip scrolls sideways on one row — zero wrapping, zero orphans.
  *
@@ -20,8 +20,9 @@
  *     container (ProxyTabView's `List`), and a second vertical `List` nested
  *     inside it fights the outer scroll in the gesture arena, adding 200–500ms
  *     of disambiguation delay to every row / chip / button tap.
- *   - Region / sort pills are keyed by selection state so a tap repaints the
- *     two affected chips instantly.
+ *   - Region pills are keyed by selection state so a tap repaints the two
+ *     affected chips instantly; the sort SegmentedBar keeps its own
+ *     optimistic highlight.
  */
 
 import {
@@ -35,6 +36,7 @@ import {
   regionBadgeText,
   nodeSubTagText
 } from './ProxyUiModels';
+import { SegmentedBar, SegmentOption } from './ProxyUiWidgets';
 /** Flat purity entry the host passes down (Map is not @Prop-friendly). */
 export interface NodePurityEntry {
   nodeName: string;
@@ -54,17 +56,6 @@ class CountryBucket {
   }
 }
 
-/** One friendly sort chip (label + NodeSortMode). */
-class SortOption {
-  readonly label: string;
-  readonly mode: NodeSortMode;
-
-  constructor(label: string, mode: NodeSortMode) {
-    this.label = label;
-    this.mode = mode;
-  }
-}
-
 /** Sort selector values, mirroring CardSort in MainWindow.xaml. */
 export enum NodeSortMode {
   SCORE = 'score',
@@ -73,6 +64,28 @@ export enum NodeSortMode {
   IPCECE = 'ipcece',
   CURRENT = 'current',
   NAME = 'name'
+}
+
+/** Sort segments in display order (full-width segmented bar). */
+const SORT_SEGMENTS: Array<SegmentOption> = [
+  new SegmentOption(NodeSortMode.SCORE, '推荐'),
+  new SegmentOption(NodeSortMode.DELAY, '延迟'),
+  new SegmentOption(NodeSortMode.IPURE, '纯净度'),
+  new SegmentOption(NodeSortMode.IPCECE, '稳定性')
+];
+
+/** Maps a segment value back to the typed sort enum. */
+export function toNodeSortMode(value: string): NodeSortMode {
+  if (value === NodeSortMode.DELAY) {
+    return NodeSortMode.DELAY;
+  }
+  if (value === NodeSortMode.IPURE) {
+    return NodeSortMode.IPURE;
+  }
+  if (value === NodeSortMode.IPCECE) {
+    return NodeSortMode.IPCECE;
+  }
+  return NodeSortMode.SCORE;
 }
 
 /**
@@ -350,13 +363,6 @@ export struct NodeExplorerView {
     new CountryBucket('other', '其他', '')
   ];
 
-  private sortOptions: Array<SortOption> = [
-    new SortOption('推荐', NodeSortMode.SCORE),
-    new SortOption('延迟', NodeSortMode.DELAY),
-    new SortOption('纯净度', NodeSortMode.IPURE),
-    new SortOption('稳定性', NodeSortMode.IPCECE)
-  ];
-
   private dataSource: NodeExplorerDataSource = new NodeExplorerDataSource();
   /** O(1) purity lookup for row chips, rebuilt alongside the row snapshot. */
   private purityByName: Map<string, number> = new Map<string, number>();
@@ -412,27 +418,6 @@ export struct NodeExplorerView {
   }
 
   @Builder
-  sortPill(label: string, mode: NodeSortMode) {
-    Text(label)
-      .fontSize(12)
-      .fontWeight(this.sortMode === mode ? FontWeight.Medium : FontWeight.Normal)
-      .fontColor(this.sortMode === mode ? '#FFFFFF'
-        : ProxyUiColors.chipRestText(isProxyUiDark()))
-      .backgroundColor(this.sortMode === mode
-        ? ProxyUiColors.chipSelected(isProxyUiDark()) : ProxyUiColors.chipRest(isProxyUiDark()))
-      .borderRadius(8)
-      .height(30)
-      .padding({ left: 12, right: 12 })
-      .maxLines(1)
-      .textAlign(TextAlign.Center)
-      .accessibilityText('排序 ' + label
-        + (this.sortMode === mode ? '，已选中' : '，未选中'))
-      .onClick(() => {
-        this.sortMode = mode;
-      })
-  }
-
-  @Builder
   regionPill(bucket: CountryBucket) {
     Text(bucket.label)
       .fontSize(12)
@@ -462,10 +447,12 @@ export struct NodeExplorerView {
       Row({ space: 10 }) {
         Column({ space: 2 }) {
           Row({ space: 6 }) {
-            if (regionBadgeText(node.name).length > 0) {
-              Text(regionBadgeText(node.name))
+            // A node name that already carries its flag (e.g. `🇯🇵AWS日本09`)
+            // must not get a second, separate flag badge in front of it.
+            if (nodeBadgePrefix(node.name).length > 0) {
+              Text(nodeBadgePrefix(node.name))
                 .fontSize(13)
-            } else {
+            } else if (regionBadgeText(node.name).length === 0) {
               Text(node.regionCode.length > 0 ? node.regionCode : '🌍')
                 .fontSize(11)
                 .fontWeight(FontWeight.Bold)
@@ -573,14 +560,35 @@ export struct NodeExplorerView {
 
   build() {
     Column({ space: 8 }) {
+      // Compact title row: section title + availability switch on ONE line.
+      // ProxyTabView renders no separate title, so this is the only one.
+      Row({ space: 8 }) {
+        Text('节点浏览器')
+          .fontSize(13)
+          .fontWeight(600)
+          .fontColor(ProxyUiColors.text(isProxyUiDark()))
+          .layoutWeight(1)
+        Text('仅看可用')
+          .fontSize(12)
+          .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
+        Toggle({ type: ToggleType.Switch, isOn: this.availableOnly })
+          .accessibilityText('仅看可用开关' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
+          .onChange((on: boolean) => {
+            this.availableOnly = on;
+          })
+      }
+      .width('100%')
+      .height(30)
+      .alignItems(VerticalAlign.Center)
+
       // Search box (WinUI: name/id/slot containment). The text echoes
       // immediately; filtering follows 150ms later via debouncedSearch.
       TextInput({ placeholder: '搜索节点名 / 地区 / 协议...', text: this.searchText })
         .fontSize(13)
-        .height(38)
+        .height(34)
         .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
         .fontColor(ProxyUiColors.text(isProxyUiDark()))
-        .borderRadius(10)
+        .borderRadius(9)
         .onChange((value: string) => {
           this.searchText = value;
           this.scheduleSearchDebounce(value);
@@ -599,36 +607,21 @@ export struct NodeExplorerView {
       .scrollable(ScrollDirection.Horizontal)
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring)
+      .align(Alignment.Start)
       .height(32)
       .width('100%')
 
-      // Filter row: availability + sort chips
-      Row({ space: 8 }) {
-        Text('仅看可用')
-          .fontSize(12)
-          .fontColor(ProxyUiColors.text(isProxyUiDark()))
-        Toggle({ type: ToggleType.Switch, isOn: this.availableOnly })
-          .accessibilityText('仅看可用开关' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
-          .onChange((on: boolean) => {
-            this.availableOnly = on;
-          })
-      }
-      .width('100%')
-
-      // Friendly sort pills: one horizontal row, zero wrapping.
-      Scroll() {
-        Row({ space: 6 }) {
-          ForEach(this.sortOptions, (option: SortOption) => {
-            this.sortPill(option.label, option.mode)
-          }, (option: SortOption) =>
-            option.mode + (this.sortMode === option.mode ? '_on' : '_off'))
+      // Sort selector: a full-width segmented bar flush with the search box
+      // and node cards — no floating, centered chip strip.
+      SegmentedBar({
+        options: SORT_SEGMENTS,
+        selectedValue: this.sortMode,
+        barHeight: 32,
+        segmentFontSize: 11,
+        onSelect: (value: string) => {
+          this.sortMode = toNodeSortMode(value);
         }
-      }
-      .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Off)
-      .edgeEffect(EdgeEffect.Spring)
-      .height(32)
-      .width('100%')
+      })
 
       // Node rows: a plain paginated Column — NOT a second scroll container.
       // ProxyTabView already provides the tab's single vertical scroll, so a
@@ -683,6 +676,19 @@ function nodeDelayText(delayMs: number): string {
     return '未测速';
   }
   return formatDelayText(delayMs);
+}
+
+/**
+ * Leading flag badge for a node row. Returns '' when the node name already
+ * contains the flag itself (e.g. `🇯🇵AWS日本09`), so the row never renders
+ * the same flag twice.
+ */
+export function nodeBadgePrefix(nodeName: string): string {
+  const badge: string = regionBadgeText(nodeName);
+  if (badge.length === 0 || nodeName.indexOf(badge) >= 0) {
+    return '';
+  }
+  return badge;
 }
 
 /**
