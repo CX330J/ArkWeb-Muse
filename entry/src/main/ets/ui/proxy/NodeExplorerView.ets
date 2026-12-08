@@ -26,6 +26,18 @@
  *   - Region pills are keyed by selection state so a tap repaints the two
  *     affected chips instantly; the sort SegmentedBar keeps its own
  *     optimistic highlight.
+ *
+ * Performance (Iteration 24B):
+ *   - Region-pill counts come from ONE O(N) bucket tally with a bounded
+ *     region-code memo, not ten full pool scans.
+ *   - Row keys exclude the global 地区 / 仅看可用 filter, so surviving rows are
+ *     reused (not torn down) on a filter tap; a chained-pool bit keeps
+ *     链式池 / 池外 badges accurate.
+ *   - `nodes` / `activeNodeName` / `purityEntries` updates coalesce into one
+ *     microtask rebuild; the active ` | ` label is split once per change and
+ *     the region badge is computed once per row.
+ *   - Tapping a row paints the green selection optimistically on the tap
+ *     frame, then yields to the host echo (2s safety revert).
  */
 
 import { curves } from '@kit.ArkUI';
@@ -45,8 +57,10 @@ import {
   nodeSubTagText
 } from './ProxyUiModels';
 import {
-  countNodesForBucket,
+  buildNodeRowKey,
+  computeBucketCountsSinglePass,
   effectiveRegionCode,
+  NODE_REGION_MEMO_CAP,
   NodeRowPartition,
   nodeMatchesListFilter,
   partitionNodeRows
@@ -116,6 +130,9 @@ export const NODE_PAGE_STEP: number = 60;
 
 /** Search debounce so filtering never competes with a 120Hz scroll frame. */
 const SEARCH_DEBOUNCE_MS: number = 100;
+
+/** Safety window before an un-echoed optimistic selection is retired (ms). */
+const OPTIMISTIC_ACTIVE_TIMEOUT_MS: number = 2000;
 
 /** 120 Hz interpolation windows for chips and the timed-out drawer. */
 const CHIP_ANIM_MS: number = 140;
@@ -386,9 +403,11 @@ export struct NodeExplorerView {
   // ---- data ---------------------------------------------------------------
   // Data updates preserve the current paginated window; only filter changes
   // reset it (a live delay refresh must never yank the user back to row 40).
-  @Prop @Watch('onDataChanged') nodes: Array<ProxyNode> = [];
-  @Prop @Watch('onDataChanged') activeNodeName: string = '';
-  @Prop @Watch('onDataChanged') purityEntries: Array<NodePurityEntry> = [];
+  // All three feed ONE rebuild: a host publish that flips them together must
+  // coalesce into a single microtask rebuild, not up to three synchronous ones.
+  @Prop @Watch('scheduleDataRebuild') nodes: Array<ProxyNode> = [];
+  @Prop @Watch('scheduleDataRebuild') activeNodeName: string = '';
+  @Prop @Watch('scheduleDataRebuild') purityEntries: Array<NodePurityEntry> = [];
   /** Name of the node whose single-node probe is in flight ('' = none). */
   @Prop pingingNodeName: string = '';
   /**
@@ -436,16 +455,42 @@ export struct NodeExplorerView {
   /** Region pills with LIVE counts, rebuilt with every filter change. */
   @State bucketRows: Array<CountryBucket> = [];
 
+  /**
+   * Optimistic node selection. Tapping a row paints its green frame + bold ink
+   * on the VERY NEXT FRAME (0ms perceived latency) instead of waiting for the
+   * host echo; a 2s safety timer retires it if the host rejects/ignores.
+   */
+  @State private pendingActiveName: string = '';
+  /** Safety timeout that retires the optimistic selection (ms handle). */
+  private pendingActiveTimer: number = -1;
+
   /** O(1) purity lookup for row chips, rebuilt alongside the row snapshot. */
   private purityByName: Map<string, number> = new Map<string, number>();
   private searchDebounceTimer: number = -1;
+  /** True while a coalesced rebuild is already queued for this microtask. */
+  private rebuildScheduled: boolean = false;
+  /** True after unmount — queued microtasks / timers must not mutate state. */
+  private disposed: boolean = false;
+  /**
+   * Bounded effective-region memo for the bucket tally. Keys are
+   * `name + NUL + server` (deterministic), so entries are only dropped for
+   * memory hygiene when the pool changes shape or the cap is reached.
+   */
+  private regionMemo: Map<string, string> = new Map<string, string>();
+  private regionMemoPoolSize: number = -1;
+  private regionMemoLeadKey: string = '';
+  /** Trimmed ` | ` segments of the active node label, split ONCE per change. */
+  private activeSegments: Array<string> = [];
+  private activeSegmentsSource: string = '';
 
   aboutToAppear(): void {
     this.rebuildDataSource(true);
   }
 
   aboutToDisappear(): void {
+    this.disposed = true;
     this.clearSearchDebounce();
+    this.clearPendingActiveTimer();
   }
 
   private clearSearchDebounce(): void {
@@ -472,9 +517,24 @@ export struct NodeExplorerView {
    * Node data / active node / purity snapshot changed → rebuild but KEEP the
    * user's expanded window (clamped only when the result set shrank below
    * it), so live delay refreshes never collapse the list under the finger.
+   *
+   * Coalesced through ONE microtask: a single host publish typically flips
+   * `nodes`, `activeNodeName` and `purityEntries` together, and @Watch runs
+   * per prop — queueing the rebuild collapses that burst into one pass
+   * instead of up to three.
    */
-  private onDataChanged(): void {
-    this.rebuildDataSource(false);
+  private scheduleDataRebuild(): void {
+    if (this.disposed || this.rebuildScheduled) {
+      return;
+    }
+    this.rebuildScheduled = true;
+    Promise.resolve().then((): void => {
+      this.rebuildScheduled = false;
+      if (this.disposed) {
+        return;
+      }
+      this.rebuildDataSource(false);
+    });
   }
 
   /**
@@ -483,6 +543,12 @@ export struct NodeExplorerView {
    * or preserves the paginated window.
    */
   private rebuildDataSource(resetWindow: boolean): void {
+    // Host echo lands first: retire an optimistic selection it has confirmed.
+    this.reconcilePendingActive();
+    // Cache the active-name split once for this rebuild so isRowActive (up to
+    // 6 calls per row) never re-splits the composite `|` label.
+    this.refreshActiveSegments();
+    this.refreshRegionMemoForPool();
     // Build the purity lookup ONCE and reuse it for both the sort and the row
     // chips (previously it was built twice per filter/refresh).
     this.purityByName = buildPurityScoreMap(this.purityEntries);
@@ -517,38 +583,38 @@ export struct NodeExplorerView {
     this.visibleTimedOutRows = sliceVisibleWindow(this.timedOutRows, this.timedOutVisibleCount);
   }
 
+  /** Safe lookup for a tally that is always seeded but typed optional. */
+  private bucketCount(counts: Map<string, number>, key: string): number {
+    const value: number | undefined = counts.get(key);
+    return value === undefined ? 0 : value;
+  }
+
   /**
-   * Rebuilds the region pills with LIVE counts. Counts honour the current
-   * search + 仅看可用 state but ignore the selected country (so every pill
-   * shows what tapping it would yield). 英国 / 德国 appear only when > 0.
+   * Rebuilds the region pills with LIVE counts from ONE O(N) scan. Counts
+   * honour the current search + 仅看可用 state but ignore the selected country
+   * (so every pill shows what tapping it would yield). 英国 / 德国 appear only
+   * when > 0.
    */
   private rebuildBuckets(): void {
-    const search: string = this.debouncedSearch;
+    const counts: Map<string, number> = computeBucketCountsSinglePass(
+      this.nodes, this.debouncedSearch, this.availableOnly, this.regionMemo);
     const buckets: Array<CountryBucket> = [];
-    buckets.push(new CountryBucket('all', '全部', '',
-      countNodesForBucket(this.nodes, 'all', search, this.availableOnly)));
-    buckets.push(new CountryBucket('HK', '香港', 'HK',
-      countNodesForBucket(this.nodes, 'HK', search, this.availableOnly)));
-    buckets.push(new CountryBucket('TW', '台湾', 'TW',
-      countNodesForBucket(this.nodes, 'TW', search, this.availableOnly)));
-    buckets.push(new CountryBucket('JP', '日本', 'JP',
-      countNodesForBucket(this.nodes, 'JP', search, this.availableOnly)));
-    buckets.push(new CountryBucket('SG', '新加坡', 'SG',
-      countNodesForBucket(this.nodes, 'SG', search, this.availableOnly)));
-    buckets.push(new CountryBucket('KR', '韩国', 'KR',
-      countNodesForBucket(this.nodes, 'KR', search, this.availableOnly)));
-    buckets.push(new CountryBucket('US', '美国', 'US',
-      countNodesForBucket(this.nodes, 'US', search, this.availableOnly)));
-    const gbCount: number = countNodesForBucket(this.nodes, 'GB', search, this.availableOnly);
+    buckets.push(new CountryBucket('all', '全部', '', this.bucketCount(counts, 'all')));
+    buckets.push(new CountryBucket('HK', '香港', 'HK', this.bucketCount(counts, 'HK')));
+    buckets.push(new CountryBucket('TW', '台湾', 'TW', this.bucketCount(counts, 'TW')));
+    buckets.push(new CountryBucket('JP', '日本', 'JP', this.bucketCount(counts, 'JP')));
+    buckets.push(new CountryBucket('SG', '新加坡', 'SG', this.bucketCount(counts, 'SG')));
+    buckets.push(new CountryBucket('KR', '韩国', 'KR', this.bucketCount(counts, 'KR')));
+    buckets.push(new CountryBucket('US', '美国', 'US', this.bucketCount(counts, 'US')));
+    const gbCount: number = this.bucketCount(counts, 'GB');
     if (gbCount > 0 || this.countryKey === 'GB') {
       buckets.push(new CountryBucket('GB', '英国', 'GB', gbCount));
     }
-    const deCount: number = countNodesForBucket(this.nodes, 'DE', search, this.availableOnly);
+    const deCount: number = this.bucketCount(counts, 'DE');
     if (deCount > 0 || this.countryKey === 'DE') {
       buckets.push(new CountryBucket('DE', '德国', 'DE', deCount));
     }
-    buckets.push(new CountryBucket('other', '其他', '',
-      countNodesForBucket(this.nodes, 'other', search, this.availableOnly)));
+    buckets.push(new CountryBucket('other', '其他', '', this.bucketCount(counts, 'other')));
     this.bucketRows = buckets;
   }
 
@@ -572,9 +638,104 @@ export struct NodeExplorerView {
     return purityScoreOf(this.purityByName, nodeName);
   }
 
-  /** True when this row is the live exit (plain or chained composite name). */
+  private clearPendingActiveTimer(): void {
+    if (this.pendingActiveTimer !== -1) {
+      clearTimeout(this.pendingActiveTimer);
+      this.pendingActiveTimer = -1;
+    }
+  }
+
+  /**
+   * Host echo confirmed the optimistic pick → drop the local copy (the real
+   * `activeNodeName` now paints the same row). A mismatch is left to the 2s
+   * safety timer so a slow publish never flickers the selection off.
+   */
+  private reconcilePendingActive(): void {
+    if (this.pendingActiveName.length === 0) {
+      return;
+    }
+    if (!isNodeMatchingActive(this.pendingActiveName, this.activeNodeName)) {
+      return;
+    }
+    this.clearPendingActiveTimer();
+    this.pendingActiveName = '';
+  }
+
+  /**
+   * Split the active node label into its ` | ` segments ONCE per active-name
+   * change. `isRowActive` is consulted up to 6× per row, so re-splitting the
+   * composite string per call was pure waste.
+   */
+  private refreshActiveSegments(): void {
+    if (this.activeSegmentsSource === this.activeNodeName) {
+      return;
+    }
+    this.activeSegmentsSource = this.activeNodeName;
+    const segments: Array<string> = this.activeNodeName.split('|');
+    const out: Array<string> = [];
+    for (let i = 0; i < segments.length; i++) {
+      const trimmed: string = segments[i].trim();
+      if (trimmed.length > 0) {
+        out.push(trimmed);
+      }
+    }
+    this.activeSegments = out;
+  }
+
+  /**
+   * Drop the region memo when the pool snapshot changes shape (or the cap is
+   * hit). Keys are deterministic, so this is bounded-memory hygiene only — a
+   * stale entry can never change a count.
+   */
+  private refreshRegionMemoForPool(): void {
+    const size: number = this.nodes.length;
+    const lead: string = size === 0
+      ? '' : this.nodes[0].name + ':' + this.nodes[size - 1].name;
+    if (size !== this.regionMemoPoolSize || lead !== this.regionMemoLeadKey
+      || this.regionMemo.size >= NODE_REGION_MEMO_CAP) {
+      this.regionMemo.clear();
+      this.regionMemoPoolSize = size;
+      this.regionMemoLeadKey = lead;
+    }
+  }
+
+  /**
+   * Row tap: paint the optimistic selection FIRST (tap frame), arm the safety
+   * revert, then ask the host to switch.
+   */
+  private selectNode(nodeName: string): void {
+    const trimmed: string = nodeName.trim();
+    if (!this.isRowActive(trimmed)) {
+      this.pendingActiveName = trimmed;
+      this.clearPendingActiveTimer();
+      this.pendingActiveTimer = setTimeout((): void => {
+        this.pendingActiveTimer = -1;
+        this.pendingActiveName = '';
+      }, OPTIMISTIC_ACTIVE_TIMEOUT_MS);
+    }
+    this.onSelectNode(nodeName);
+  }
+
+  /**
+   * True when this row is the live exit (plain or chained composite name) or
+   * an optimistic pick awaiting the host echo. Uses the pre-split segment
+   * cache instead of re-splitting `activeNodeName` on every call.
+   */
   private isRowActive(nodeName: string): boolean {
-    return isNodeMatchingActive(nodeName, this.activeNodeName);
+    const node: string = nodeName.trim();
+    if (node.length === 0) {
+      return false;
+    }
+    // Between a prop publish and the coalesced rebuild, fall back to the live
+    // matcher so the selection never lags one frame behind the host echo.
+    if (this.activeSegmentsSource !== this.activeNodeName) {
+      return isNodeMatchingActive(nodeName, this.activeNodeName)
+        || (this.pendingActiveName.length > 0 && node === this.pendingActiveName);
+    }
+    if (this.activeSegments.indexOf(node) >= 0) {
+      return true;
+    }
+    return this.pendingActiveName.length > 0 && node === this.pendingActiveName;
   }
 
   /** True when the chained-pool badges are meaningful for this snapshot. */
@@ -585,6 +746,18 @@ export struct NodeExplorerView {
   /** True when the node belongs to the live chained exit pool. */
   private isChainedEligible(nodeName: string): boolean {
     return this.chainedEligibleNames.indexOf(nodeName) >= 0;
+  }
+
+  /**
+   * Row-key pool bit: `-` when badges are hidden, `e` (链式池) / `o` (池外)
+   * otherwise. Keeping it in the key repaints badge state after every pool
+   * rebuild without folding in the global country / availability filters.
+   */
+  private poolMarkFor(nodeName: string): string {
+    if (!this.showPoolBadges()) {
+      return '-';
+    }
+    return this.isChainedEligible(nodeName) ? 'e' : 'o';
   }
 
   /**
@@ -635,7 +808,7 @@ export struct NodeExplorerView {
    * parent Scroll viewport and inflate every row to full-screen height.
    */
   @Builder
-  nodeRow(node: ProxyNode) {
+  nodeRow(node: ProxyNode, badge: NodeRegionBadge) {
     Row({ space: 8 }) {
       // Left/centre: region badge + name + sub-tags + right-side chips.
       // This whole area is the "select node" target. It is a SEPARATE sibling
@@ -648,11 +821,11 @@ export struct NodeExplorerView {
             if (nodeBadgePrefix(node.name).length > 0) {
               Text(nodeBadgePrefix(node.name))
                 .fontSize(13)
-            } else if (this.regionBadgeFor(node).text.length > 0) {
+            } else if (badge.text.length > 0) {
               // Known region: flag emoji. TW always renders as a compact pill
               // because the CN ROM font paints the raw 🇹🇼 pair as a blank.
-              if (this.regionBadgeFor(node).pill) {
-                Text(this.regionBadgeFor(node).text)
+              if (badge.pill) {
+                Text(badge.text)
                   .fontSize(FONT_CAPTION)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(ProxyUiColors.textSecondary(this.darkMode))
@@ -661,7 +834,7 @@ export struct NodeExplorerView {
                   .padding({ left: 5, right: 5, top: 1, bottom: 1 })
                   .maxLines(1)
               } else {
-                Text(this.regionBadgeFor(node).text)
+                Text(badge.text)
                   .fontSize(13)
                   .maxLines(1)
               }
@@ -755,7 +928,7 @@ export struct NodeExplorerView {
       // Press feedback lands on touch-down; the green frame follows on the
       // same tap frame via the @State active-node rebuild.
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
-      .onClick(() => this.onSelectNode(node.name))
+      .onClick(() => this.selectNode(node.name))
       .accessibilityText('节点 ' + node.name + '，延迟 ' + formatDelayText(node.delayMs)
         + (this.isRowActive(node.name) ? '，当前出口，点按查看' : '，点按选择'))
 
@@ -934,15 +1107,12 @@ export struct NodeExplorerView {
           }
 
           ForEach(this.visibleRows, (node: ProxyNode) => {
-            this.nodeRow(node)
-          }, (node: ProxyNode) => this.countryKey + '_' + (this.availableOnly ? '1' : '0') + '_'
-            + node.name + '_' + node.delayMs.toString() + '_'
-            + (node.alive ? '1' : '0') + '_'
-            + (this.isRowActive(node.name) ? 'a' : 'i')
-            + '_' + (this.pingingNodeName === node.name ? 'p' : 'i')
+            this.nodeRow(node, this.regionBadgeFor(node))
+          }, (node: ProxyNode) => buildNodeRowKey(node.name, node.delayMs, node.alive,
+            this.isRowActive(node.name), this.pingingNodeName === node.name,
             // Purity chip value participates in the key so a fresh purity
             // snapshot repaints the row immediately.
-            + '_' + this.purityFor(node.name).toString())
+            this.purityFor(node.name), this.poolMarkFor(node.name)))
 
           if (this.visibleCount < this.resultCount) {
             Button('展开更多节点 (' + this.visibleCount.toString() + ' / '
@@ -994,13 +1164,11 @@ export struct NodeExplorerView {
               Column({ space: 6 }) {
                 ForEach(this.visibleTimedOutRows,
                   (node: ProxyNode) => {
-                    this.nodeRow(node)
-                  }, (node: ProxyNode) => 't_' + this.countryKey + '_'
-                    + (this.availableOnly ? '1' : '0') + '_'
-                    + node.name + '_' + node.delayMs.toString() + '_'
-                    + (this.isRowActive(node.name) ? 'a' : 'i')
-                    + '_' + (this.pingingNodeName === node.name ? 'p' : 'i')
-                    + '_' + this.purityFor(node.name).toString())
+                    this.nodeRow(node, this.regionBadgeFor(node))
+                  }, (node: ProxyNode) => 't_' + buildNodeRowKey(node.name, node.delayMs,
+                    node.alive, this.isRowActive(node.name),
+                    this.pingingNodeName === node.name, this.purityFor(node.name),
+                    this.poolMarkFor(node.name)))
 
                 if (this.timedOutVisibleCount < this.timedOutRows.length) {
                   Button('展开更多超时节点 (' + this.timedOutVisibleCount.toString() + ' / '

@@ -25,6 +25,8 @@ import {
   regionSearchAliases
 } from '../main/ets/proxy/filter/RegionDict';
 import {
+  buildNodeRowKey,
+  computeBucketCountsSinglePass,
   countNodesForBucket,
   effectiveRegionCode,
   NodeRowPartition,
@@ -241,6 +243,29 @@ function reuseSampleNodes(): Array<ProxyNode> {
     makeNode('charlie', 'US', 200)
   ];
   return nodes;
+}
+
+/** One node per bucket (plus `其他`) with mixed 3-state delays. */
+function bucketScanNodes(): Array<ProxyNode> {
+  const nodes: Array<ProxyNode> = [
+    makeNode('V美国 01', '', 120),
+    makeNode('V美国 02', '', 0),
+    makeNode('V日本 01', '', -1),
+    makeNode('V-HK 01', '', 90),
+    makeNode('V-TW 01', '', 200),
+    makeNode('V新加坡 01', '', 0),
+    makeNode('V韩国 01', '', 150),
+    makeNode('V英国 01', '', -1),
+    makeNode('V德国 01', '', 180),
+    makeNode('神秘节点', '', 60)
+  ];
+  return nodes;
+}
+
+/** Typed read of the single-pass tally (-1 flags a missing bucket). */
+function bucketCountOf(counts: Map<string, number>, key: string): number {
+  const value: number | undefined = counts.get(key);
+  return value === undefined ? -1 : value;
 }
 
 // ------------------------------------------------------------------ suites
@@ -571,6 +596,100 @@ export default function iteration9UpgradeTest() {
       const hk: NodeRegionBadge = nodeRegionBadge('HK', '🇭🇰 V-HK 01');
       expect(hk.text).assertEqual('');
       expect(hk.pill).assertFalse();
+    });
+  });
+
+  describe('iteration24NodeExplorerHotPath', () => {
+    it('singlePassBucketCountsMatchPerBucketScans', 0, () => {
+      const nodes: Array<ProxyNode> = bucketScanNodes();
+      const buckets: Array<string> = [
+        'all', 'HK', 'TW', 'JP', 'SG', 'US', 'GB', 'DE', 'KR', 'other'
+      ];
+      const searches: Array<string> = ['', '美国', '东京'];
+      for (let s = 0; s < searches.length; s++) {
+        for (let a = 0; a < 2; a++) {
+          const availableOnly: boolean = a === 1;
+          const counts: Map<string, number> = computeBucketCountsSinglePass(
+            nodes, searches[s], availableOnly);
+          for (let b = 0; b < buckets.length; b++) {
+            const expected: number = countNodesForBucket(nodes, buckets[b],
+              searches[s], availableOnly);
+            expect(bucketCountOf(counts, buckets[b])).assertEqual(expected);
+          }
+        }
+      }
+    });
+
+    it('regionMemoReusesClassificationsWithoutChangingCounts', 0, () => {
+      const nodes: Array<ProxyNode> = bucketScanNodes();
+      const memo: Map<string, string> = new Map<string, string>();
+      const cold: Map<string, number> = computeBucketCountsSinglePass(nodes, '', false, memo);
+      const memoSize: number = memo.size;
+      expect(memoSize > 0).assertTrue();
+      const warm: Map<string, number> = computeBucketCountsSinglePass(nodes, '', false, memo);
+      // Every raw regionCode is empty here, so all rows must have been memoised
+      // exactly once — the warm pass reuses them and grows nothing.
+      expect(memo.size).assertEqual(memoSize);
+      const buckets: Array<string> = [
+        'all', 'HK', 'TW', 'JP', 'SG', 'US', 'GB', 'DE', 'KR', 'other'
+      ];
+      for (let b = 0; b < buckets.length; b++) {
+        expect(bucketCountOf(warm, buckets[b])).assertEqual(bucketCountOf(cold, buckets[b]));
+        expect(bucketCountOf(warm, buckets[b]))
+          .assertEqual(countNodesForBucket(nodes, buckets[b], '', false));
+      }
+    });
+
+    it('rowKeyIgnoresFiltersAndTracksRowVisuals', 0, () => {
+      // Same row under country='all'/availableOnly=false...
+      const base: string = buildNodeRowKey('V美国 01', 120, true, false, false, 88, '-');
+      // ...and under country='HK'/availableOnly=true: the filter state is NOT
+      // an input, so surviving rows are reused instead of torn down.
+      const filtered: string = buildNodeRowKey('V美国 01', 120, true, false, false, 88, '-');
+      expect(filtered).assertEqual(base);
+      expect(base.indexOf('all') < 0).assertTrue();
+      // Every visual input participates in the key.
+      expect(buildNodeRowKey('V美国 01', 121, true, false, false, 88, '-') === base)
+        .assertFalse();
+      expect(buildNodeRowKey('V美国 01', 120, false, false, false, 88, '-') === base)
+        .assertFalse();
+      expect(buildNodeRowKey('V美国 01', 120, true, true, false, 88, '-') === base)
+        .assertFalse();
+      expect(buildNodeRowKey('V美国 01', 120, true, false, true, 88, '-') === base)
+        .assertFalse();
+      expect(buildNodeRowKey('V美国 01', 120, true, false, false, 70, '-') === base)
+        .assertFalse();
+      // Chained-pool membership bit: hidden / 链式池 / 池外.
+      expect(buildNodeRowKey('V美国 01', 120, true, false, false, 88, 'e') === base)
+        .assertFalse();
+      expect(buildNodeRowKey('V美国 01', 120, true, false, false, 88, 'o') === base)
+        .assertFalse();
+    });
+
+    it('partitionSortsAliveAndUntestedDeterministically', 0, () => {
+      const rows: Array<ProxyNode> = [
+        makeNode('bravo', 'US', 120),
+        makeNode('alpha', 'US', 120),
+        makeNode('charlie', 'US', 120),
+        makeNode('node-b', 'US', -1),
+        makeNode('node-a', 'US', -1)
+      ];
+      const partition: NodeRowPartition = partitionNodeRows(rows, false);
+      expect(partition.primaryRows.length).assertEqual(5);
+      expect(partition.primaryRows[0].name).assertEqual('alpha');
+      expect(partition.primaryRows[1].name).assertEqual('bravo');
+      expect(partition.primaryRows[2].name).assertEqual('charlie');
+      // Alive rows always precede never-tested rows; those tie-break by name.
+      expect(partition.primaryRows[3].name).assertEqual('node-a');
+      expect(partition.primaryRows[4].name).assertEqual('node-b');
+      // Code-unit ordering (localeCompare would order `alpha` before `Bravo`).
+      const cased: Array<ProxyNode> = [
+        makeNode('alpha', 'US', 90),
+        makeNode('Bravo', 'US', 90)
+      ];
+      const sorted: NodeRowPartition = partitionNodeRows(cased, false);
+      expect(sorted.primaryRows[0].name).assertEqual('Bravo');
+      expect(sorted.primaryRows[1].name).assertEqual('alpha');
     });
   });
 }

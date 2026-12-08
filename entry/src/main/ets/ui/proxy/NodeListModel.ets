@@ -29,6 +29,29 @@ import {
 const OTHER_EXCLUDED_CODES: Array<string> = ['US', 'JP', 'SG', 'TW', 'HK', 'KR', 'GB', 'DE'];
 
 /**
+ * Every bucket the explorer tallies, in pill order: `全部` plus the eight
+ * dedicated region pills and the catch-all `其他`.
+ */
+export const NODE_BUCKET_KEYS: Array<string> = [
+  'all', 'HK', 'TW', 'JP', 'SG', 'US', 'GB', 'DE', 'KR', 'other'
+];
+
+/** Upper bound on the effective-region memo (name+server → ISO-2 code). */
+export const NODE_REGION_MEMO_CAP: number = 512;
+
+/** NUL separator so `name + server` memo keys can never collide. */
+const REGION_MEMO_SEP: string = String.fromCharCode(0);
+
+/** Classifier fallback used when the raw `regionCode` is not a real ISO-2. */
+function classifyEffectiveRegion(node: ProxyNode): string {
+  const match = classifyNodeRegion(node.name, node.server);
+  if (match.code !== REGION_OTHER && match.code.length === 2) {
+    return match.code;
+  }
+  return REGION_OTHER;
+}
+
+/**
  * Effective ISO-2 region code for a node. Raw subscription nodes carry an
  * empty `regionCode`, so fall back to the shared classifier (name first,
  * server hostname second). Ambiguous / unknown names map to `OTHER` — never
@@ -39,11 +62,35 @@ export function effectiveRegionCode(node: ProxyNode): string {
   if (raw.length === 2) {
     return raw;
   }
-  const match = classifyNodeRegion(node.name, node.server);
-  if (match.code !== REGION_OTHER && match.code.length === 2) {
-    return match.code;
+  return classifyEffectiveRegion(node);
+}
+
+/**
+ * `effectiveRegionCode` with an optional bounded memo. The raw ISO-2
+ * short-circuit stays free; only names that actually need the classifier are
+ * memoised, keyed by `name + server`. That key is deterministic, so a stale
+ * entry can never change a result — the memo is bounded-memory hygiene only
+ * (it is never written past `NODE_REGION_MEMO_CAP`).
+ */
+function effectiveRegionCodeWithMemo(node: ProxyNode,
+  regionMemo?: Map<string, string>): string {
+  const raw: string = node.regionCode.trim().toUpperCase();
+  if (raw.length === 2) {
+    return raw;
   }
-  return REGION_OTHER;
+  if (regionMemo === undefined) {
+    return classifyEffectiveRegion(node);
+  }
+  const memoKey: string = node.name + REGION_MEMO_SEP + node.server;
+  const cached: string | undefined = regionMemo.get(memoKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const code: string = classifyEffectiveRegion(node);
+  if (regionMemo.size < NODE_REGION_MEMO_CAP) {
+    regionMemo.set(memoKey, code);
+  }
+  return code;
 }
 
 /** Human label for the node's effective region (`其他` for unknown). */
@@ -55,14 +102,18 @@ export function effectiveRegionLabel(node: ProxyNode): string {
   return regionLabelOf(code);
 }
 
+/** Haystack for an ALREADY-RESOLVED region code (avoids a second classify). */
+function searchHaystackForCode(node: ProxyNode, code: string): string {
+  return (node.name + ' ' + node.regionLabel + ' ' + node.type + ' ' + node.server
+    + ' ' + regionLabelOf(code) + ' ' + regionSearchAliases(code)).toLowerCase();
+}
+
 /**
  * Lowercased search haystack: name / region label / protocol / server plus
  * every alias of the effective region (CN, Traditional CN, EN, IATA, city).
  */
 export function nodeSearchHaystack(node: ProxyNode): string {
-  const code: string = effectiveRegionCode(node);
-  return (node.name + ' ' + node.regionLabel + ' ' + node.type + ' ' + node.server
-    + ' ' + regionLabelOf(code) + ' ' + regionSearchAliases(code)).toLowerCase();
+  return searchHaystackForCode(node, effectiveRegionCode(node));
 }
 
 /** True when the node survives the region + availability + search filter. */
@@ -104,6 +155,88 @@ export function countNodesForBucket(nodes: Array<ProxyNode>, bucketKey: string,
   return count;
 }
 
+/** Safe `counts[key]++` for a Map (missing keys can never yield undefined). */
+function incrementBucketCount(counts: Map<string, number>, key: string): void {
+  const current: number | undefined = counts.get(key);
+  counts.set(key, current === undefined ? 1 : current + 1);
+}
+
+/**
+ * Tally EVERY region bucket in ONE O(N) pass.
+ *
+ * The previous `rebuildBuckets` walked the whole pool ten times (one
+ * `countNodesForBucket` per pill). This helper resolves the effective region
+ * code ONCE per node (memoised when raw `regionCode` is empty/OTHER), reuses
+ * it for the search haystack, then increments the availability/search-passing
+ * node's `all` count plus exactly one region bucket. Semantics are identical
+ * to ten `countNodesForBucket` calls: counts honour the current search +
+ * 仅看可用 state but ignore the selected country (every pill previews what
+ * tapping it would yield).
+ */
+export function computeBucketCountsSinglePass(nodes: Array<ProxyNode>, searchText: string,
+  availableOnly: boolean, regionMemo?: Map<string, string>): Map<string, number> {
+  const counts: Map<string, number> = new Map<string, number>();
+  for (let i = 0; i < NODE_BUCKET_KEYS.length; i++) {
+    counts.set(NODE_BUCKET_KEYS[i], 0);
+  }
+  const search: string = searchText.trim().toLowerCase();
+  for (let i = 0; i < nodes.length; i++) {
+    const node: ProxyNode = nodes[i];
+    // 3-state semantics: only a real measured delay (> 0) is 可用.
+    if (availableOnly && node.delayMs <= 0) {
+      continue;
+    }
+    const code: string = effectiveRegionCodeWithMemo(node, regionMemo);
+    if (search.length > 0 && searchHaystackForCode(node, code).indexOf(search) < 0) {
+      continue;
+    }
+    incrementBucketCount(counts, 'all');
+    if (OTHER_EXCLUDED_CODES.indexOf(code) >= 0) {
+      incrementBucketCount(counts, code);
+    } else {
+      incrementBucketCount(counts, 'other');
+    }
+  }
+  return counts;
+}
+
+/**
+ * Deterministic codepoint ordering for row names. Replaces
+ * `String.localeCompare`, which runs a full ICU collation per comparison
+ * (~1,800 calls per rebuild on a 250-row pool). The old ordering was
+ * case-insensitive-ish and locale-dependent; rows are now stably ordered by
+ * raw UTF-16 code unit, which is what the tie-breakers only ever needed.
+ */
+export function compareNodeNames(a: string, b: string): number {
+  if (a < b) {
+    return -1;
+  }
+  if (a > b) {
+    return 1;
+  }
+  return 0;
+}
+
+/**
+ * Stable `ForEach` row key.
+ *
+ * Deliberately EXCLUDES the active country pill and 仅看可用 filter: those are
+ * global render inputs, not row identity, so folding them in tore down and
+ * rebuilt every surviving row on each filter tap. Everything that changes a
+ * row's VISUALS is included — name, delay, alive, active, pinging, purity
+ * score and the chained-pool mark (`-` hidden, `e` 链式池, `o` 池外) — so a
+ * pool rebuild still repaints badges accurately.
+ */
+export function buildNodeRowKey(nodeName: string, delayMs: number, alive: boolean,
+  isActive: boolean, isPinging: boolean, purityScore: number, poolMark: string): string {
+  return nodeName + '_' + delayMs.toString()
+    + '_' + (alive ? '1' : '0')
+    + '_' + (isActive ? 'a' : 'i')
+    + '_' + (isPinging ? 'p' : 'i')
+    + '_' + purityScore.toString()
+    + '_' + poolMark;
+}
+
 /** Primary rows vs the collapsed timed-out footer. */
 export interface NodeRowPartition {
   /** Alive rows (ascending delay), then never-tested rows. */
@@ -140,9 +273,9 @@ export function partitionNodeRows(rows: Array<ProxyNode>,
     if (a.delayMs !== b.delayMs) {
       return a.delayMs - b.delayMs;
     }
-    return a.name.localeCompare(b.name);
+    return compareNodeNames(a.name, b.name);
   });
-  untested.sort((a: ProxyNode, b: ProxyNode): number => a.name.localeCompare(b.name));
+  untested.sort((a: ProxyNode, b: ProxyNode): number => compareNodeNames(a.name, b.name));
   const primary: Array<ProxyNode> = [];
   for (let i = 0; i < alive.length; i++) {
     primary.push(alive[i]);
