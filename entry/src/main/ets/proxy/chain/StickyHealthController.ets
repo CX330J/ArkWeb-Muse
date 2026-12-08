@@ -44,8 +44,12 @@
  *   - `tickWarmReserve` runs ONE dual-URL probe of the stalest diverse
  *     reserve per healthy heartbeat, so failover always has a proven standby.
  *   - `tickWarmReserveBatch(probeFn, 2)` probes the stalest near standby plus
- *     one round-robin explorer from the full (near + far) pool, keeping every
- *     one of the 60 candidates' delays fresh under low load.
+ *     one round-robin explorer from the stage-selected tier, keeping the
+ *     candidates' delays fresh under low load.
+ *   - OpenWrt v3.1 `@stage` parity: `near-only` is the normal state and the
+ *     only one that may pick/warm a transit (HK/TW/JP/KR/SG first); FAR is
+ *     emergency-only after a PROVEN near outage (`reserve-probing`) and the
+ *     controller promotes back to NEAR as soon as near recovers.
  *   - AI/speed/UDP dimensions of the router daemon are intentionally out of
  *     scope; this controller owns probing, scoring, stickiness and failover.
  *
@@ -64,6 +68,18 @@ export enum PoolTier {
   NEAR = 'near',
   FAR = 'far'
 }
+
+/**
+ * OpenWrt v3.1 `@stage` state machine (`webshare-health-v3.1.rb:643-668`):
+ *  - `near-only`: the normal state. Boot, manual auto-select and background
+ *    warming touch ONLY the near pool — a US/FAR transit is never chosen
+ *    while any near node is alive.
+ *  - `reserve-probing`: every near node has been sampled and fewer than 3 are
+ *    confirmed viable (a total near outage). FAR emergency backups are probed
+ *    and may be used, and the controller keeps probing near so it can promote
+ *    back automatically once near recovers.
+ */
+export type StickyStage = 'near-only' | 'reserve-probing';
 
 /** Probe sentinel: the probe ran but the chain failed. */
 export const STICKY_PROBE_FAIL = -1;
@@ -183,6 +199,9 @@ export interface StickyHealthPolicy {
   promoteMinSuccess: number;
   promoteMinSpanSec: number;
   promoteFreshnessSec: number;
+  /** Seconds near must stay confirmed before `reserve-probing` -> `near-only`
+   * (router `RESTORE_WAIT = 180`). */
+  restoreWaitSec: number;
   /** General viability gate (`viable?`). */
   viableMinSuccess: number;
   viableMaxEwmaFail: number;
@@ -235,10 +254,14 @@ export const DEFAULT_MOBILE_STICKY_POLICY: StickyHealthPolicy = {
   fastUpgradeMinAdvantageMs: 100,
   fastUpgradeMinAdvantageRatio: 0.30,
   fastUpgradeMinSamples: 3,
-  promoteMinSamples: 3,
+  // Mobile adaptation: a far -> near promotion is the single most important
+  // recovery action (the landing exit is already in the US, so staying on a
+  // US transit is pure added latency). Two samples at 85% are enough.
+  promoteMinSamples: 2,
   promoteMinSuccess: 0.85,
-  promoteMinSpanSec: 60,
+  promoteMinSpanSec: 0,
   promoteFreshnessSec: 300,
+  restoreWaitSec: 180,
   viableMinSuccess: 0.65,
   viableMaxEwmaFail: 0.35,
   candidateBlockStreak: 3,
@@ -525,8 +548,14 @@ export class StickyHealthController {
   private networkOffline: boolean = false;
   /** Warm-reserve scan cursor: rotated per call so probes spread across the pool. */
   private warmReserveCursor: number = 0;
-  /** Full-pool (near + far) round-robin cursor for batch explorer probes. */
+  /** Tier-scoped round-robin cursor for batch explorer probes. */
   private warmExplorerCursor: number = 0;
+  /** Background slot counter driving the OpenWrt `slot % 3` FAR interleave. */
+  private warmSlotCount: number = 0;
+  /** OpenWrt v3.1 `@stage`: near-only until a proven total near outage. */
+  private stage: StickyStage = 'near-only';
+  /** First moment near was confirmed again while in `reserve-probing` (0 = none). */
+  private nearRecoveredAt: number = 0;
 
   constructor(clockFn?: ClockFn, policy?: StickyHealthPolicy) {
     this.clockFn = clockFn !== undefined ? clockFn : (): number => Math.floor(Date.now() / 1000);
@@ -644,6 +673,74 @@ export class StickyHealthController {
 
   isNetworkOffline(): boolean {
     return this.networkOffline;
+  }
+
+  // --------------------------------------------------------------------------
+  // near-only stage machine (OpenWrt v3.1 `update_stage`)
+  // --------------------------------------------------------------------------
+
+  /** Current near-only stage (`near-only` / `reserve-probing`). */
+  getStage(): string {
+    return this.stage;
+  }
+
+  /**
+   * Recompute the OpenWrt v3.1 `@stage`.
+   *
+   * `reserve-probing` is entered ONLY on a PROVEN near outage: every near
+   * node must already carry >= 2 samples (`min(8, nearPool.length)` proven
+   * nodes) and fewer than 3 must be confirmed viable. A cold start with zero
+   * samples therefore stays `near-only` — the old "fewer than 3 confirmed ->
+   * probe FAR" rule fired on an EMPTY history and sent the very first boot
+   * probes to the US.
+   *
+   * Recovery is deliberately patient (router `RESTORE_WAIT = 180`): 3+
+   * confirmed near nodes with a near error rate <= 0.5 must hold for 180 s
+   * before the stage flips back to `near-only`.
+   */
+  updateStage(): string {
+    const near: Array<string> = this.nearPool;
+    const sampled: Array<NodeHealthStats> = [];
+    let nearProven: number = 0;
+    let confirmedNear: number = 0;
+    for (const name of near) {
+      const stats: NodeHealthStats | null = this.computeStats(name);
+      if (stats !== null && stats.samples >= 2) {
+        nearProven++;
+        sampled.push(stats);
+      }
+      if (this.viable(name, 2)) {
+        confirmedNear++;
+      }
+    }
+    let nearError: number = 0;
+    if (sampled.length > 0) {
+      let errored: number = 0;
+      for (const stats of sampled) {
+        if (stats.successRate < 0.5) {
+          errored++;
+        }
+      }
+      nearError = errored / sampled.length;
+    }
+    const enough: boolean = nearProven >= Math.min(8, near.length) && near.length > 0;
+    if (near.length === 0 || (enough && confirmedNear < 3)) {
+      this.stage = 'reserve-probing';
+      this.nearRecoveredAt = 0;
+    } else if (this.stage === 'reserve-probing') {
+      if (confirmedNear >= 3 && (sampled.length === 0 || nearError <= 0.5)) {
+        if (this.nearRecoveredAt === 0) {
+          this.nearRecoveredAt = this.now();
+        }
+        if (this.now() - this.nearRecoveredAt >= this.policy.restoreWaitSec) {
+          this.stage = 'near-only';
+          this.nearRecoveredAt = 0;
+        }
+      } else {
+        this.nearRecoveredAt = 0;
+      }
+    }
+    return this.stage;
   }
 
   // --------------------------------------------------------------------------
@@ -1109,36 +1206,31 @@ export class StickyHealthController {
   }
 
   /**
-   * Fast verified boot race (`< 2.5 s` on the happy path).
+   * Fast verified boot race (`< 2.5 s` on the happy path), STRICT NEAR-ONLY.
    *
-   * The legacy `selectInitialBest` screens the whole pool with dual-URL probes
-   * and a 4 s budget, so a 60-node pool with dead airports can stall boot for
-   * tens of seconds. This variant probes a SINGLE primary URL in bounded waves
-   * and resolves the race as soon as enough candidates are verified:
+   * Phase 1 (NEAR ONLY): waves 1-3 draw exclusively from the NEAR pool. The
+   * race stops as soon as ANY near node succeeds — a FAR (`美国`) transit is
+   * never probed, let alone selected, while a near node is alive.
    *
-   *  - Wave 1: 12 candidates (`firstWaveSize`; manual auto-select passes 24),
-   *    Wave 2: 16, Wave 3: everything left. Fallback waves are a little more
-   *    patient (3 s budget, 600 ms grace).
-   *  - Early exit when `targetSuccesses` succeeded, OR when at least one
-   *    succeeded and `graceAfterFirstMs` elapsed since the first success (so a
-   *    slightly faster peer in the same wave can still win), OR when the wave
-   *    completes with at least one success.
-   *  - Wave 2/3 only run when the previous wave had ZERO successes, keeping
-   *    100% fail-closed coverage without paying for it on the happy path.
+   * Phase 2 (FAR EMERGENCY ONLY): runs only when every NEAR wave failed (or
+   * the near pool is empty) and the controller is not offline. FAR rows are
+   * then raced as the last-resort emergency backup and `reserve-probing` is
+   * entered by the trailing `updateStage()`.
    *
-   * Every probe is recorded into the rolling history as it resolves. Probes
-   * still in flight when the race settles keep running quietly in the
-   * background and record their samples (`getLatestDelays()` sees them) but
-   * never block or reject the boot.
+   * Wave sizing / early exit semantics are unchanged: Wave 1 = 12 (manual
+   * auto-select passes 24), Wave 2 = +16, Wave 3 = everything left; fallback
+   * waves get a 3 s budget and 600 ms grace. Every probe is recorded into the
+   * rolling history as it resolves. Probes still in flight when the race
+   * settles keep running quietly in the background and record their samples
+   * (`getLatestDelays()` sees them) but never block or reject the boot.
    */
   async selectInitialBestFast(probeFn: StickyProbeFn, concurrency: number = 8,
     targetSuccesses: number = 3, graceAfterFirstMs: number = 800,
     probeBudgetMs: number = 2500,
     onProbeResult?: (nodeName: string, delayMs: number) => void,
     firstWaveSize: number = FAST_BOOT_WAVE1_SIZE): Promise<InitialPickResult> {
-    const ordered: Array<string> = this.fastBootOrder();
     const allRows: Array<InitialProbeRow> = [];
-    if (ordered.length === 0) {
+    if (this.nearPool.length === 0 && this.farPool.length === 0) {
       const empty: InitialPickResult = {
         selected: null, tier: null, score: 0, probed: 0, succeeded: 0, rows: allRows
       };
@@ -1148,32 +1240,23 @@ export class StickyHealthController {
     const budget: number = Math.max(1, probeBudgetMs);
     const limit: number = Math.max(1, concurrency);
 
-    // Wave 1/2 are drawn from the unblocked candidates only; quarantined /
-    // backed-off nodes are last-resort Wave 3 material (see fastBootOrder).
-    const unblockedCount: number = this.fastBootUnblockedCount();
-    const wave1End: number = Math.min(Math.max(1, firstWaveSize), unblockedCount);
-    const wave2End: number = Math.min(wave1End + FAST_BOOT_WAVE2_SIZE, unblockedCount);
-    let succeededTotal: number = 0;
-    let cursor: number = 0;
-    const ends: Array<number> = [wave1End, wave2End, ordered.length];
-    for (let w = 0; w < ends.length; w++) {
-      const end: number = ends[w];
-      if (cursor >= end) {
-        continue;
-      }
-      const wave: Array<string> = ordered.slice(cursor, end);
-      cursor = end;
-      const fallback: boolean = w > 0;
-      const result: FastWaveResult = await this.runFastWave(wave, probeFn, limit, targets,
-        fallback ? FAST_BOOT_FALLBACK_GRACE_MS : Math.max(0, graceAfterFirstMs),
-        fallback ? Math.max(budget, FAST_BOOT_FALLBACK_BUDGET_MS) : budget, onProbeResult);
-      for (const row of result.rows) {
+    // ---- Phase 1: NEAR ONLY. Never touch FAR while any near node succeeds.
+    const nearPhase: FastWaveResult = await this.runFastBootPhase(PoolTier.NEAR, probeFn,
+      limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize);
+    for (const row of nearPhase.rows) {
+      allRows.push(row);
+    }
+    let succeededTotal: number = nearPhase.succeeded;
+    const offline: boolean = nearPhase.offline;
+
+    // ---- Phase 2: FAR EMERGENCY FALLBACK ONLY (total near outage).
+    if (succeededTotal === 0 && !offline && this.farPool.length > 0) {
+      const farPhase: FastWaveResult = await this.runFastBootPhase(PoolTier.FAR, probeFn,
+        limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize);
+      for (const row of farPhase.rows) {
         allRows.push(row);
       }
-      succeededTotal += result.succeeded;
-      if (result.succeeded > 0 || result.offline) {
-        break;
-      }
+      succeededTotal += farPhase.succeeded;
     }
 
     let best: InitialProbeRow | null = null;
@@ -1189,6 +1272,9 @@ export class StickyHealthController {
     }
     if (best !== null) {
       this.observeActive(best.name, best.tier);
+    }
+    this.updateStage();
+    if (best !== null) {
       const picked: InitialPickResult = {
         selected: best.name,
         tier: best.tier,
@@ -1211,21 +1297,70 @@ export class StickyHealthController {
   }
 
   /**
-   * Candidate ordering for the fast boot race:
-   *  1. previously proven healthy nodes, lowest composite score first;
-   *  2. every unblocked NEAR candidate, round-robin across providers/airports;
-   *  3. every unblocked FAR candidate, round-robin across providers;
-   *  4. blocked (quarantined / backed-off / abandoned) nodes last, so they can
-   *     only ever be probed by the last-resort Wave 3.
+   * Run the fast-boot waves for ONE tier. Wave 1/2 are drawn from the
+   * unblocked candidates only; quarantined / backed-off nodes are last-resort
+   * Wave 3 material (see `fastBootOrderForTier`).
    */
-  private fastBootOrder(): Array<string> {
+  private async runFastBootPhase(tier: PoolTier, probeFn: StickyProbeFn, limit: number,
+    targets: number, graceAfterFirstMs: number, budget: number,
+    onProbeResult: ((nodeName: string, delayMs: number) => void) | undefined,
+    firstWaveSize: number): Promise<FastWaveResult> {
+    const rows: Array<InitialProbeRow> = [];
+    let succeeded: number = 0;
+    let offline: boolean = false;
+    const ordered: Array<string> = this.fastBootOrderForTier(tier);
+    if (ordered.length === 0) {
+      const empty: FastWaveResult = { rows: rows, succeeded: 0, offline: false };
+      return empty;
+    }
+    const unblockedCount: number = this.fastBootUnblockedCountForTier(tier);
+    const wave1End: number = Math.min(Math.max(1, firstWaveSize), unblockedCount);
+    const wave2End: number = Math.min(wave1End + FAST_BOOT_WAVE2_SIZE, unblockedCount);
+    let cursor: number = 0;
+    const ends: Array<number> = [wave1End, wave2End, ordered.length];
+    for (let w = 0; w < ends.length; w++) {
+      const end: number = ends[w];
+      if (cursor >= end) {
+        continue;
+      }
+      const wave: Array<string> = ordered.slice(cursor, end);
+      cursor = end;
+      const fallback: boolean = w > 0;
+      const result: FastWaveResult = await this.runFastWave(wave, probeFn, limit, targets,
+        fallback ? FAST_BOOT_FALLBACK_GRACE_MS : Math.max(0, graceAfterFirstMs),
+        fallback ? Math.max(budget, FAST_BOOT_FALLBACK_BUDGET_MS) : budget, onProbeResult);
+      for (const row of result.rows) {
+        rows.push(row);
+      }
+      succeeded += result.succeeded;
+      if (result.offline) {
+        offline = true;
+      }
+      if (result.succeeded > 0 || result.offline) {
+        break;
+      }
+    }
+    const phase: FastWaveResult = { rows: rows, succeeded: succeeded, offline: offline };
+    return phase;
+  }
+
+  /**
+   * Candidate ordering for one tier's fast boot race:
+   *  1. previously proven healthy nodes in THAT tier, lowest score first;
+   *  2. every unblocked node in THAT tier, round-robin across providers;
+   *  3. blocked (quarantined / backed-off / abandoned) nodes last, so they can
+   *     only ever be probed by the last-resort Wave 3.
+   *
+   * NEAR and FAR are never mixed in the same wave.
+   */
+  private fastBootOrderForTier(tier: PoolTier): Array<string> {
+    const pool: Array<string> = this.poolFor(tier);
     const taken: Set<string> = new Set<string>();
     const primary: Array<string> = [];
-    const all: Array<string> = this.nearPool.concat(this.farPool);
 
     const proven: Array<string> = [];
     const scores: Map<string, number> = new Map<string, number>();
-    for (const name of all) {
+    for (const name of pool) {
       if (this.candidateBlocked(name)) {
         continue;
       }
@@ -1251,18 +1386,14 @@ export class StickyHealthController {
       taken.add(name);
     }
 
-    const near: Array<string> = this.diverseProviderOrder(this.nearPool, taken);
-    for (const name of near) {
-      primary.push(name);
-    }
-    const far: Array<string> = this.diverseProviderOrder(this.farPool, taken);
-    for (const name of far) {
+    const diverse: Array<string> = this.diverseProviderOrder(pool, taken);
+    for (const name of diverse) {
       primary.push(name);
     }
 
     // Remaining names were all blocked above: last-resort Wave 3 material.
     const fallback: Array<string> = [];
-    for (const name of all) {
+    for (const name of pool) {
       if (!taken.has(name)) {
         fallback.push(name);
       }
@@ -1270,11 +1401,10 @@ export class StickyHealthController {
     return primary.concat(fallback);
   }
 
-  /** Count of candidates `fastBootOrder` placed before the blocked fallback. */
-  private fastBootUnblockedCount(): number {
+  /** Count of tier candidates placed before the blocked fallback. */
+  private fastBootUnblockedCountForTier(tier: PoolTier): number {
     let count: number = 0;
-    const all: Array<string> = this.nearPool.concat(this.farPool);
-    for (const name of all) {
+    for (const name of this.poolFor(tier)) {
       if (!this.candidateBlocked(name)) {
         count++;
       }
@@ -1647,9 +1777,10 @@ export class StickyHealthController {
    * Warm-standby reserve probing: keep at least one diverse, PROVEN standby
    * ready so a failover never has to gamble on a cold candidate.
    *
-   * Selection rules (OpenWrt v3.1 parity):
-   *  - `near` pool, unless fewer than 3 near nodes carry confirmed samples,
-   *    then the `far` pool;
+   * Selection rules (OpenWrt v3.1 near-only parity):
+   *  - `near` pool in the `near-only` stage (including a cold start with no
+   *    samples); the `far` pool only during a PROVEN near outage
+   *    (`reserve-probing`), and then only on every 3rd background slot;
    *  - never the active node, a quarantined node, an abandoned node or a
    *    backed-off node;
    *  - at most `hostReserveMax` nodes per shared front host may be probed in
@@ -1688,13 +1819,21 @@ export class StickyHealthController {
   }
 
   /**
-   * Low-load rolling probe of the full 60-candidate pool.
+   * Low-load rolling probe of the candidate pool, OpenWrt v3.1 stage-aware.
    *
-   * Slot 1: the stalest diverse warm-standby near candidate (host-capped).
-   * Slot 2+: one round-robin explorer over `nearPool + farPool`, skipping the
-   * active / quarantined / abandoned / backed-off nodes. Every probed row is
-   * returned so callers can refresh UI latencies; an offline probe stops the
-   * batch immediately (nothing is recorded).
+   * `near-only` stage: BOTH slots probe ONLY the near pool — zero FAR warming
+   * even at cold start with zero confirmed near samples.
+   *
+   * `reserve-probing` stage (proven near outage, or an empty near pool):
+   * `slot % 3 === 0` (or no near nodes at all) probes FAR; the other slots
+   * keep probing NEAR so recovery is detected and `updateStage()` can promote
+   * back automatically.
+   *
+   * Slot 1: the stalest diverse warm-standby candidate (host-capped).
+   * Slot 2+: one tier-scoped round-robin explorer, skipping the active /
+   * quarantined / abandoned / backed-off nodes. Every probed row is returned
+   * so callers can refresh UI latencies; an offline probe stops the batch
+   * immediately (nothing is recorded).
    */
   async tickWarmReserveBatch(probeFn: StickyProbeFn,
     batchSize: number = 2): Promise<Array<WarmReserveResult>> {
@@ -1702,6 +1841,7 @@ export class StickyHealthController {
     if (this.networkOffline) {
       return results;
     }
+    this.updateStage();
     const limit: number = Math.max(1, Math.floor(batchSize));
     const exclude: Set<string> = new Set<string>();
     for (let slot = 0; slot < limit; slot++) {
@@ -1731,6 +1871,7 @@ export class StickyHealthController {
         break;
       }
     }
+    this.warmSlotCount++;
     return results;
   }
 
@@ -1806,20 +1947,20 @@ export class StickyHealthController {
     return pick;
   }
 
-  /** Slot 2+: round-robin explorer over the FULL near + far candidate pool. */
+  /**
+   * Slot 2+: round-robin explorer scoped to the stage-selected tier. In
+   * `near-only` this can never emit a FAR node; in `reserve-probing` the
+   * `slot % 3` interleave decides whether this call explores FAR or keeps
+   * probing NEAR for recovery.
+   */
   private pickExplorerCandidate(exclude: Set<string>): WarmReservePick {
-    const full: Array<string> = [];
-    for (const name of this.nearPool) {
-      full.push(name);
-    }
-    for (const name of this.farPool) {
-      full.push(name);
-    }
+    const tier: PoolTier = this.warmReserveTier();
+    const pool: Array<string> = this.poolFor(tier);
     let candidate: string = '';
     let candidateTier: PoolTier | null = null;
-    for (let offset = 0; offset < full.length; offset++) {
-      const index: number = (this.warmExplorerCursor + offset) % full.length;
-      const name: string = full[index];
+    for (let offset = 0; offset < pool.length; offset++) {
+      const index: number = (this.warmExplorerCursor + offset) % pool.length;
+      const name: string = pool[index];
       if (name === this.active || exclude.has(name)) {
         continue;
       }
@@ -1832,7 +1973,7 @@ export class StickyHealthController {
       }
       candidate = name;
       candidateTier = meta.tier;
-      this.warmExplorerCursor = (index + 1) % Math.max(full.length, 1);
+      this.warmExplorerCursor = (index + 1) % Math.max(pool.length, 1);
       break;
     }
     const pick: WarmReservePick = { name: candidate, tier: candidateTier };
@@ -1862,17 +2003,24 @@ export class StickyHealthController {
     return out;
   }
 
-  /** `near` normally; `far` only when fewer than 3 near nodes are confirmed. */
+  /**
+   * Stage-aware warm-reserve tier (OpenWrt `background` region selection):
+   *  - `near-only` (the normal state, including a cold start with ZERO
+   *    confirmed near samples): ALWAYS near.
+   *  - `reserve-probing`: FAR only on `slot % 3 === 0` or when the near pool
+   *    is empty; the other slots keep probing NEAR so recovery is detected.
+   */
   private warmReserveTier(): PoolTier {
-    let confirmedNear: number = 0;
-    for (const name of this.nearPool) {
-      const stats: NodeHealthStats | null = this.computeStats(name);
-      if (stats !== null && stats.samples >= this.policy.candidateMinSamples &&
-        stats.successRate >= this.policy.candidateMinSuccess) {
-        confirmedNear++;
-      }
+    const nearOnly: boolean = this.stage === 'near-only';
+    const testFar: boolean = !nearOnly &&
+      (this.nearPool.length === 0 || this.warmSlotCount % 3 === 0);
+    if (testFar && this.farPool.length > 0) {
+      return PoolTier.FAR;
     }
-    return confirmedNear < 3 ? PoolTier.FAR : PoolTier.NEAR;
+    if (this.nearPool.length > 0) {
+      return PoolTier.NEAR;
+    }
+    return PoolTier.FAR;
   }
 
   /** True when the node is a 2-hop chain (front transit differs from exit). */
@@ -1991,6 +2139,10 @@ export class StickyHealthController {
    *     independent-host candidate with >= 60 ms AND >= 20% advantage;
    *  2. healthy active: a proven candidate with >= 3 samples, success
    *     >= 0.85 and a >= 100 ms AND >= 30% advantage (fast upgrade).
+   *
+   * A FAR -> NEAR promotion is evaluated FIRST whenever the active tier is
+   * FAR, and only waits for `emergencyMinGapSec` (never the full proactive
+   * cooldown), so the phone returns to a recovered HK/JP/SG transit quickly.
    * Proactive switches never drop live connections (`isEmergencyFailover`
    * stays false).
    */
@@ -2042,12 +2194,14 @@ export class StickyHealthController {
       return none;
     }
 
-    if (!this.switchAllowed(false)) {
+    if (!this.promotionSwitchAllowed(promotion)) {
       const deferred: StickyTickDecision = this.baseDecision(STICKY_ACTION_PROACTIVE_DEFERRED, STICKY_PROBE_FAIL);
       const elapsed: number = this.now() - this.lastSwitchAt;
+      const gateSec: number = promotion && this.activeTier === PoolTier.FAR
+        ? this.policy.emergencyMinGapSec : this.policy.proactiveCooldownSec;
       deferred.reason = reason;
       deferred.detail = 'switch deferred: cooldown remaining=' +
-        Math.max(this.policy.proactiveCooldownSec - elapsed, 0).toString() + 's';
+        Math.max(gateSec - elapsed, 0).toString() + 's';
       return deferred;
     }
 
@@ -2264,6 +2418,23 @@ export class StickyHealthController {
   private switchAllowed(emergency: boolean): boolean {
     const elapsed: number = this.now() - this.lastSwitchAt;
     if (emergency) {
+      return elapsed >= this.policy.emergencyMinGapSec;
+    }
+    return elapsed >= this.policy.proactiveCooldownSec;
+  }
+
+  /**
+   * Switch gate for a promotion / proactive pass.
+   *
+   * A FAR -> NEAR promotion is the phone's escape from a US transit node and
+   * is the highest-value recovery action, so it only waits for the (much
+   * shorter) emergency gap instead of the full 180 s proactive cooldown.
+   * Without this the phone stayed stuck on a US transit for up to 30 minutes
+   * after HK/JP/SG recovered.
+   */
+  private promotionSwitchAllowed(promotion: boolean): boolean {
+    const elapsed: number = this.now() - this.lastSwitchAt;
+    if (promotion && this.activeTier === PoolTier.FAR) {
       return elapsed >= this.policy.emergencyMinGapSec;
     }
     return elapsed >= this.policy.proactiveCooldownSec;

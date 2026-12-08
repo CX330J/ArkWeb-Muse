@@ -10,6 +10,14 @@
  *   3 near + 1 remote per shared host;
  * - Pass 4: fill remaining up to poolSize, demoting degraded hosts to tail.
  *
+ * Near-only policy (OpenWrt `webshare-health-v3.1.rb` parity): the landing
+ * exit is already a US static residential IP, so the 1st-hop transit must be
+ * as close as possible. The 4 passes therefore run on the NEAR block
+ * (`HK/TW/JP/KR/SG`) FIRST and on the FAR block SECOND: every admitted NEAR
+ * node sits strictly before every FAR node, and index #0 is always a healthy
+ * NEAR node whenever one exists. FAR rows only fill the tail as emergency
+ * backups (never more than ~20% of the pool).
+ *
  * Result guarantees (default mobile pool: up to 60 members / 60 distinct
  * (server, port) / every imported airport represented / at most 4 slots on
  * any shared host).
@@ -142,40 +150,16 @@ function maxSlotsFor(row: FallbackRow): number {
 }
 
 /**
- * Compose the ordered fallback member list.
+ * Run the OpenWrt v3.1 4-pass composer over one tier block (`nearRows` or
+ * `farRows`), admitting up to `limit` total members.
  *
- * @param rows all admissible chain candidates (one per minted chain)
- * @param poolSize final member cap (default 60)
- * @param maxSlotsPerSharedHost configured shared-host cap (default 4)
- * @param championName chain to pin first (skipped when its host is degraded)
+ * `sharedHosts` is computed over the FULL row set so a host shared between a
+ * near and a far row still obeys the per-host caps.
  */
-export function composeFallbackOrder(rows: Array<FallbackRow>, poolSize?: number,
-  maxSlotsPerSharedHost?: number, championName?: string): Array<FallbackRow> {
-  const size = poolSize !== undefined && poolSize > 0 ? poolSize : DEFAULT_POOL_SIZE;
-  const state = newState();
-
-  // Champion pinning: healthy champion first.
-  if (championName !== undefined && championName.length > 0) {
-    for (const r of rows) {
-      if (r.name === championName) {
-        if (!r.degraded) {
-          tryAdmit(state, r, maxSlotsFor(r));
-        }
-        break;
-      }
-    }
-  }
-
-  // Classify shared vs independent hosts.
-  const sharedHosts: Set<string> = new Set<string>();
-  for (const r of rows) {
-    if (isSharedHost(rows, r.server)) {
-      sharedHosts.add(r.server);
-    }
-  }
-
+function runComposerPasses(state: ComposerState, subset: Array<FallbackRow>,
+  sharedHosts: Set<string>, limit: number, maxSlotsPerSharedHost?: number): void {
   // ---- Pass 1: independent single-host servers first, alternating airports.
-  const independent = rows.filter((r: FallbackRow): boolean => !sharedHosts.has(r.server));
+  const independent = subset.filter((r: FallbackRow): boolean => !sharedHosts.has(r.server));
   // Alternate airports: bucket by airport, round-robin.
   const byAirport: Map<string, Array<FallbackRow>> = new Map<string, Array<FallbackRow>>();
   for (const r of independent) {
@@ -190,16 +174,25 @@ export function composeFallbackOrder(rows: Array<FallbackRow>, poolSize?: number
   byAirport.forEach((bucket: Array<FallbackRow>, airport: string): void => {
     airportNames.push(airport);
   });
-  airportNames.sort();
   // Health-order within each airport bucket.
   for (const airport of airportNames) {
     byAirport.get(airport)!.sort((a: FallbackRow, b: FallbackRow): number => a.healthScore - b.healthScore);
   }
+  // Alternate airports by healthScore: the healthiest airport's best node
+  // leads, so index #0 is the fastest healthy independent candidate.
+  airportNames.sort((a: string, b: string): number => {
+    const ha: number = byAirport.get(a)![0].healthScore;
+    const hb: number = byAirport.get(b)![0].healthScore;
+    if (ha !== hb) {
+      return ha < hb ? -1 : 1;
+    }
+    return a < b ? -1 : (a > b ? 1 : 0);
+  });
   let airportCursor = 0;
   let progress = true;
-  while (state.chosen.length < size && progress) {
+  while (state.chosen.length < limit && progress) {
     progress = false;
-    for (let attempt = 0; attempt < airportNames.length && state.chosen.length < size; attempt++) {
+    for (let attempt = 0; attempt < airportNames.length && state.chosen.length < limit; attempt++) {
       const airport = airportNames[(airportCursor + attempt) % airportNames.length];
       const bucket = byAirport.get(airport)!;
       for (const r of bucket) {
@@ -212,13 +205,13 @@ export function composeFallbackOrder(rows: Array<FallbackRow>, poolSize?: number
     airportCursor++;
   }
 
-  // ---- Pass 2: Trojan protocol diversity guarantee.
-  const hasTrojan = rows.some((r: FallbackRow): boolean => r.isTrojan);
+  // ---- Pass 2: Trojan protocol diversity guarantee (inside this block).
+  const hasTrojan = subset.some((r: FallbackRow): boolean => r.isTrojan);
   if (hasTrojan) {
-    const trojans = rows.filter((r: FallbackRow): boolean => r.isTrojan)
+    const trojans = subset.filter((r: FallbackRow): boolean => r.isTrojan)
       .sort((a: FallbackRow, b: FallbackRow): number => a.healthScore - b.healthScore);
     for (const r of trojans) {
-      if (state.chosen.length >= size) {
+      if (state.chosen.length >= limit) {
         break;
       }
       tryAdmit(state, r, maxSlotsFor(r));
@@ -229,17 +222,29 @@ export function composeFallbackOrder(rows: Array<FallbackRow>, poolSize?: number
   // distinct (port, country), ≤3 near + 1 remote per host).
   const sharedServers: Array<string> = [];
   sharedHosts.forEach((server: string): void => {
-    sharedServers.push(server);
+    let inSubset = false;
+    for (const r of subset) {
+      if (r.server === server) {
+        inSubset = true;
+        break;
+      }
+    }
+    if (inSubset) {
+      sharedServers.push(server);
+    }
   });
   sharedServers.sort();
   let sharedProgress = true;
-  while (state.chosen.length < size && sharedProgress) {
+  while (state.chosen.length < limit && sharedProgress) {
     sharedProgress = false;
     for (const server of sharedServers) {
-      if (state.chosen.length >= size) {
+      if (state.chosen.length >= limit) {
         break;
       }
-      const hostRows = rows.filter((r: FallbackRow): boolean => r.server === server);
+      const hostRows = subset.filter((r: FallbackRow): boolean => r.server === server);
+      if (hostRows.length === 0) {
+        continue;
+      }
       // First healthy slots (nearest-first by near flag), then degraded.
       const healthy = hostRows.filter((r: FallbackRow): boolean => !r.degraded)
         .sort((a: FallbackRow, b: FallbackRow): number => a.healthScore - b.healthScore);
@@ -277,8 +282,8 @@ export function composeFallbackOrder(rows: Array<FallbackRow>, poolSize?: number
     }
   }
 
-  // ---- Pass 4: fill remaining up to poolSize, degraded to the tail.
-  const remaining = rows.slice()
+  // ---- Pass 4: fill remaining up to the block limit, degraded to the tail.
+  const remaining = subset.slice()
     .sort((a: FallbackRow, b: FallbackRow): number => {
       if (a.degraded !== b.degraded) {
         return a.degraded ? 1 : -1;
@@ -286,11 +291,67 @@ export function composeFallbackOrder(rows: Array<FallbackRow>, poolSize?: number
       return a.healthScore - b.healthScore;
     });
   for (const r of remaining) {
-    if (state.chosen.length >= size) {
+    if (state.chosen.length >= limit) {
       break;
     }
     tryAdmit(state, r, maxSlotsFor(r));
   }
+}
+
+/**
+ * Compose the ordered fallback member list.
+ *
+ * NEAR rows are composed first (strict OpenWrt v3.1 `near-only` parity) and
+ * FAR rows only fill the remaining tail slots as emergency backups.
+ *
+ * @param rows all admissible chain candidates (one per minted chain)
+ * @param poolSize final member cap (default 60)
+ * @param maxSlotsPerSharedHost configured shared-host cap (default 4)
+ * @param championName chain to pin first (only when healthy AND near, or when
+ *   no healthy near node exists at all)
+ */
+export function composeFallbackOrder(rows: Array<FallbackRow>, poolSize?: number,
+  maxSlotsPerSharedHost?: number, championName?: string): Array<FallbackRow> {
+  const size = poolSize !== undefined && poolSize > 0 ? poolSize : DEFAULT_POOL_SIZE;
+  const state = newState();
+
+  const hasAnyHealthyNear: boolean =
+    rows.some((r: FallbackRow): boolean => r.isNear && !r.degraded);
+
+  // Champion pinning: a healthy NEAR champion always leads. A FAR champion is
+  // only pinned when NO healthy NEAR node exists (total near outage), so a
+  // stale US champion can never sit ahead of a healthy HK/JP/SG node.
+  if (championName !== undefined && championName.length > 0) {
+    for (const r of rows) {
+      if (r.name === championName) {
+        if (!r.degraded && (r.isNear || !hasAnyHealthyNear)) {
+          tryAdmit(state, r, maxSlotsFor(r));
+        }
+        break;
+      }
+    }
+  }
+
+  // Classify shared vs independent hosts over the FULL row set.
+  const sharedHosts: Set<string> = new Set<string>();
+  for (const r of rows) {
+    if (isSharedHost(rows, r.server)) {
+      sharedHosts.add(r.server);
+    }
+  }
+
+  const nearRows: Array<FallbackRow> = rows.filter((r: FallbackRow): boolean => r.isNear);
+  const farRows: Array<FallbackRow> = rows.filter((r: FallbackRow): boolean => !r.isNear);
+
+  // NEAR budget: keep the front 80% of the pool (at least size - 12) for
+  // diverse NEAR nodes while still reserving tail room for FAR emergency
+  // backups. With 60 slots that is 48-55 NEAR + 5-12 FAR.
+  const nearBudget: number = farRows.length > 0 && size >= 12
+    ? Math.max(size - Math.min(12, Math.floor(size * 0.2)), size - farRows.length)
+    : size;
+
+  runComposerPasses(state, nearRows, sharedHosts, nearBudget, maxSlotsPerSharedHost);
+  runComposerPasses(state, farRows, sharedHosts, size, maxSlotsPerSharedHost);
 
   return state.chosen;
 }

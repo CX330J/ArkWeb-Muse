@@ -74,7 +74,12 @@ import {
   buildChainedPool,
   resolveTransitNameForChain
 } from '../main/ets/proxy/chain/ChainBuilder';
-import { ChainPair, parseStructuredName } from '../main/ets/proxy/chain/ChainModel';
+import {
+  ChainPair,
+  isNearRegionLabel,
+  parseStructuredName
+} from '../main/ets/proxy/chain/ChainModel';
+import { composeFallbackOrder, FallbackRow } from '../main/ets/proxy/chain/FallbackComposer';
 import { validateChainPool, yamlScalar } from '../main/ets/proxy/chain/ChainValidator';
 import {
   autoSelectRegionRank,
@@ -112,6 +117,24 @@ function makeNode(name: string, server: string, port: number, airport: string): 
     alive: true
   };
   return node;
+}
+
+/** Typed FallbackRow fixture for the near-only composer tests. */
+function composerRow(name: string, server: string, port: number, country: string,
+  isNear: boolean, isTrojan: boolean, health: number, degraded: boolean,
+  airport: string): FallbackRow {
+  const row: FallbackRow = {
+    name: name,
+    server: server,
+    port: port,
+    country: country,
+    isNear: isNear,
+    isTrojan: isTrojan,
+    healthScore: health,
+    degraded: degraded,
+    airport: airport
+  };
+  return row;
 }
 
 function makeGroup(name: string, type: string, members: Array<string>): ProxyGroup {
@@ -756,13 +779,26 @@ export default function multiSubSmartChainTest() {
         airports.push(out.pairs[i].airport);
       }
       expect(uniqueCount(airports)).assertEqual(4);
-      // The first composer round alternates providers (no single-airport run).
-      const firstRound: Array<string> = [];
-      for (let i = 0; i < 4 && i < out.fallbackMembers.length; i++) {
+      // Near-only policy: the NEAR block leads and alternates its airports,
+      // and every admitted near chain precedes every far chain.
+      let nearCount = 0;
+      let farSeen = false;
+      for (let i = 0; i < out.fallbackMembers.length; i++) {
         const parsed = parseStructuredName(out.fallbackMembers[i]);
-        firstRound.push(parsed.airport);
+        if (isNearRegionLabel(parsed.label)) {
+          expect(farSeen).assertFalse();
+          nearCount++;
+        } else {
+          farSeen = true;
+        }
       }
-      expect(uniqueCount(firstRound)).assertEqual(4);
+      expect(nearCount).assertEqual(3);
+      const firstNearRound: Array<string> = [];
+      for (let i = 0; i < 2 && i < out.fallbackMembers.length; i++) {
+        const parsed = parseStructuredName(out.fallbackMembers[i]);
+        firstNearRound.push(parsed.airport);
+      }
+      expect(uniqueCount(firstNearRound)).assertEqual(2);
       // Junk servers never become bypass domains.
       expect(out.airportBypassDomains.indexOf('junk1.alpha.test')).assertEqual(-1);
       expect(out.airportBypassDomains.length).assertEqual(6);
@@ -1053,6 +1089,57 @@ export default function multiSubSmartChainTest() {
       expect(reset.uploadBytes).assertEqual(0);
       expect(reset.downloadBytes).assertEqual(0);
       expect(reset.activeConnections).assertEqual(0);
+    });
+  });
+
+  // ------------------------------------------------ near-only chain policy
+
+  describe('chainNearOnlyPolicy', () => {
+    it('parsesMultiSegmentLandingLabelAndClassifiesNear', 0, () => {
+      const parsed = parseStructuredName('Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended');
+      expect(parsed.role).assertEqual('landing');
+      expect(parsed.airport).assertEqual('ExampleAirport');
+      expect(parsed.label).assertEqual('🇯🇵AWS-JP10 | ISP-Recommended');
+      expect(isNearRegionLabel(parsed.label)).assertTrue();
+      const us = parseStructuredName('Webshare | ExampleAirport | 🇺🇸美国Trojan1');
+      expect(us.role).assertEqual('landing');
+      expect(us.label).assertEqual('🇺🇸美国Trojan1');
+      expect(isNearRegionLabel(us.label)).assertFalse();
+      // Plain subscription names still parse as plain.
+      expect(parseStructuredName('🇸🇬 V新加坡 01').role).assertEqual('plain');
+    });
+
+    it('composerKeepsEveryNearNodeAheadOfFarAndIgnoresStaleFarChampion', 0, () => {
+      const rows: Array<FallbackRow> = [
+        composerRow('Webshare | ExampleAirport | 🇺🇸美国Trojan1', 'us1.example.com', 443, 'US',
+          false, true, 50, false, 'ExampleAirport'),
+        composerRow('Webshare | ExampleAirport | 🇺🇸美国Trojan2', 'us2.example.com', 443, 'US',
+          false, false, 60, false, 'ExampleAirport'),
+        composerRow('Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended', 'jp1.example.com', 443,
+          'JP', true, false, 120, false, 'ExampleAirport'),
+        composerRow('Webshare | example-airport | 🇭🇰香港01', 'hk1.example.com', 443,
+          'HK', true, false, 140, false, 'example-airport'),
+        composerRow('Webshare | ExampleAirport2 | 🇸🇬新加坡01', 'sg1.example.com', 443,
+          'SG', true, false, 160, false, 'ExampleAirport2')
+      ];
+      // The stale US Trojan is the persisted champion AND the fastest raw
+      // score; near-only policy must still lead with the healthy NEAR block.
+      const picked = composeFallbackOrder(rows, 60, 4,
+        'Webshare | ExampleAirport | 🇺🇸美国Trojan1');
+      expect(picked.length).assertEqual(5);
+      expect(picked[0].name).assertEqual('Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended');
+      expect(isNearRegionLabel(parseStructuredName(picked[0].name).label)).assertTrue();
+      let farSeen = false;
+      let nearCount = 0;
+      for (const row of picked) {
+        if (row.isNear) {
+          expect(farSeen).assertFalse();
+          nearCount++;
+        } else {
+          farSeen = true;
+        }
+      }
+      expect(nearCount).assertEqual(3);
     });
   });
 }

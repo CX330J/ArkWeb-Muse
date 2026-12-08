@@ -1153,7 +1153,7 @@ export default function proxyOpenWrtTest() {
       expect(countries.size).assertEqual(4);
     });
 
-    it('degradedSharedHostDemotedBehindHealthyIndependents', 0, () => {
+    it('degradedSharedHostStaysInNearBlockAndCappedAtTwo', 0, () => {
       const rows: Array<FallbackRow> = [
         composerRowFixture('deg-1', 'degraded.example.com', 5001, 'SG', true, false, 10, true, 'airport-b'),
         composerRowFixture('deg-2', 'degraded.example.com', 5002, 'TW', true, false, 11, true, 'airport-b'),
@@ -1162,12 +1162,13 @@ export default function proxyOpenWrtTest() {
         composerRowFixture('ind-3', 'ind3.example.com', 5103, 'JP', true, false, 220, false, 'airport-a')
       ];
       const picked = composeFallbackOrder(rows, 20, 4, '');
-      // Healthy independents come first; degraded shared host appears later.
+      // Near-only policy: even a DEGRADED near host stays inside the near
+      // block, strictly ahead of every healthy FAR independent.
       const idxInd1 = picked.findIndex((r: FallbackRow): boolean => r.name === 'ind-1');
       const idxDeg = picked.findIndex((r: FallbackRow): boolean => r.name === 'deg-1');
       expect(idxInd1).assertLarger(-1);
       expect(idxDeg).assertLarger(-1);
-      expect(idxInd1 < idxDeg).assertTrue();
+      expect(idxDeg < idxInd1).assertTrue();
       // Degraded shared host capped at 2 slots.
       const deg = picked.filter((r: FallbackRow): boolean => r.server === 'degraded.example.com');
       expect(deg.length).assertEqual(2);

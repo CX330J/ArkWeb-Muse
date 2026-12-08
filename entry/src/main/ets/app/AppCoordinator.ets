@@ -784,7 +784,10 @@ export class AppCoordinator {
       }
       if (decision.action === NetworkAutoAction.ENABLE_STANDARD) {
         this.proxyRequired = true;
-        this.targetMode = ProxyMode.STANDARD;
+        // STRICT WEBSHARE CHAIN: automation can never boot plain 1-hop nodes
+        // while the chain is enabled.
+        this.targetMode = settings.chainAdvanced.enabled
+          ? ProxyMode.CHAINED : ProxyMode.STANDARD;
         this.automationBootsProxy = true;
         return;
       }
@@ -797,6 +800,11 @@ export class AppCoordinator {
     // KEEP / automation disabled: the saved manual setting decides.
     this.proxyRequired = settings.enabled && settings.mode !== ProxyMode.DIRECT;
     this.targetMode = settings.mode;
+    // STRICT WEBSHARE CHAIN: a legacy persisted DIRECT/STANDARD (from the old
+    // disableInternal bug) must still display and boot as chained.
+    if (settings.chainAdvanced.enabled && this.proxyRequired) {
+      this.targetMode = ProxyMode.CHAINED;
+    }
     // Offline with no saved intent: nothing to acquire.
     if (!env.online && !settings.enabled) {
       this.proxyRequired = false;
@@ -1223,10 +1231,13 @@ export class AppCoordinator {
       this.manualDirectIntent = false;
       this.manualDirectNetworkKey = '';
       this.proxyRequired = true;
-      // Show the mode that will actually boot (saved setting) while the async
-      // enable() reads its settings.
+      // Show the mode that will actually boot while the async enable() reads
+      // its settings. STRICT WEBSHARE CHAIN: an enabled chain ALWAYS boots
+      // chained, even when a legacy persisted mode says DIRECT/STANDARD.
       const settings: ProxySettingsStore | null = this.settings;
-      if (settings !== null && settings.getCached().mode !== ProxyMode.DIRECT) {
+      if (settings !== null && settings.getCached().chainAdvanced.enabled) {
+        this.targetMode = ProxyMode.CHAINED;
+      } else if (settings !== null && settings.getCached().mode !== ProxyMode.DIRECT) {
         this.targetMode = settings.getCached().mode;
       }
       this.proxyGateReady = false;
