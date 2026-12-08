@@ -152,6 +152,70 @@ export default function fingerprintScriptBuilderTest() {
       });
     });
 
+    describe('dateVirtualization', () => {
+      // A site comparing getHours()/getDate() (device wall clock) against the
+      // spoofed getTimezoneOffset() detects Beijing UTC+8 instantly. Every
+      // local-time getter must be virtualized and NaN-safe.
+      it('patchesAndMasksEveryLocalTimeGetter', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        const names: Array<string> = [
+          'getFullYear', 'getYear', 'getMonth', 'getDate', 'getDay',
+          'getHours', 'getMinutes', 'getSeconds', 'getMilliseconds'
+        ];
+        for (let i = 0; i < names.length; i++) {
+          expect(script.indexOf('Date.prototype.' + names[i] + '=function()'))
+            .assertLargerOrEqual(0);
+          expect(script.indexOf('markNative(Date.prototype.' + names[i] + ')'))
+            .assertLargerOrEqual(0);
+        }
+        expect(script.indexOf(
+          'Date.prototype.getFullYear=function(){var t=this.getTime();return isNaN(t)?NaN:dateParts(this).y;};'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'Date.prototype.getYear=function(){var t=this.getTime();return isNaN(t)?NaN:dateParts(this).y-1900;};'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'Date.prototype.getHours=function(){var t=this.getTime();return isNaN(t)?NaN:dateParts(this).h;};'))
+          .assertLargerOrEqual(0);
+      });
+
+      it('invalidDatesReturnNaNAndInvalidDateString', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('return isNaN(t)?NaN:tzOffsetFor(t);')).assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'Date.prototype.toDateString=function(){var t=this.getTime();return isNaN(t)?"Invalid Date":toStrPrefix(this).trim();};'))
+          .assertLargerOrEqual(0);
+        // toTimeString/toString and the locale family are invalid-safe too.
+        expect(script.indexOf(
+          'Date.prototype.toTimeString=function(){var t=this.getTime();return isNaN(t)?"Invalid Date":usTimeString(this);};'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'Date.prototype.toString=function(){var t=this.getTime();return isNaN(t)?"Invalid Date":toStrPrefix(this)+usTimeString(this);};'))
+          .assertLargerOrEqual(0);
+      });
+
+      it('iframePropagationCopiesEveryDateGetter', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf(
+          '"getFullYear","getYear","getMonth","getDate","getDay","getHours",'
+          + '"getMinutes","getSeconds","getMilliseconds","toDateString"'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'win.Date.prototype[dateNames[di]]=Date.prototype[dateNames[di]]'))
+          .assertLargerOrEqual(0);
+      });
+
+      it('dstTableUsesUnpatchedUtcWeekdayArithmetic', 0, () => {
+        // Using new Date(y,m,1).getDay() would read the spoofed calendar
+        // (getDay is patched above); UTC arithmetic is timezone-independent.
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('new Date(Date.UTC(year,2,1))).getUTCDay()')).assertLargerOrEqual(0);
+        expect(script.indexOf('new Date(Date.UTC(year,10,1))).getUTCDay()')).assertLargerOrEqual(0);
+        expect(script.indexOf('14-((new Date(year,2,1)).getDay())')).assertEqual(-1);
+        expect(script.indexOf('7-((new Date(year,10,1)).getDay())')).assertEqual(-1);
+      });
+    });
+
     describe('iframePropagation', () => {
       it('propagatesWebRtcShieldIntoChildWindows', 0, () => {
         const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));

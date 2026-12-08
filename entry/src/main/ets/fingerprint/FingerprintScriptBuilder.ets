@@ -11,7 +11,9 @@
  *   2.  Navigator + userAgentData (mobile Android Chrome, en-US).
  *   3.  Screen / viewport / DPR consistency.
  *   4.  US timezone + Intl + Date virtualization (DST aware for NY/LA/
- *       Chicago/Denver, none for Phoenix/Honolulu).
+ *       Chicago/Denver, none for Phoenix/Honolulu). EVERY local-time getter
+ *       (getFullYear/getMonth/getDate/getDay/getHours/...) is virtualized and
+ *       NaN-safe, so getHours() can never reveal the device wall clock.
  *   5.  Canvas 2D + OffscreenCanvas deterministic ±1 LSB noise, bounded to
  *       a 64×64 probe window so per-call cost is constant.
  *   6.  WebGL / WebGL2 vendor+renderer spoofing + readPixels noise.
@@ -107,17 +109,31 @@ function buildNoiseForJs(): string {
     + '}';
 }
 
-/** US DST rules: 2nd Sunday of March 2:00 local → 1st Sunday of November. */
+/**
+ * US DST rules: 2nd Sunday of March 2:00 local → 1st Sunday of November.
+ *
+ * Weekday arithmetic deliberately uses `Date.UTC(...).getUTCDay()` — the UTC
+ * getters are NOT patched, so this stays correct after the local-time getters
+ * (`getDay`, `getDate`, ...) are virtualized. Using `new Date(y,m,1).getDay()`
+ * here would read the spoofed calendar and could shift the transition day.
+ */
 function buildUsDstTableJs(): string {
-  return 'function __usDstOffsetMinutes(ymDays,year,month,day,hours){' +
+  // NOTE: exactly four params — tzOffsetFor calls (year, month, day, hours).
+  // A stray leading parameter here would shift every argument and silently
+  // disable DST (month would receive the day-of-month, etc.).
+  return 'function __usDstOffsetMinutes(year,month,day,hours){' +
     'var dst=0;' +
     'if(month>2&&month<10){dst=60;}' +
     'else if(month===2){' +
-    'var secondSun=14-((new Date(year,2,1)).getDay());' +
+    'var dowMar1=(new Date(Date.UTC(year,2,1))).getUTCDay();' +
+    'var secondSun=8+((7-dowMar1)%7);' +
     'if(day>secondSun||(day===secondSun&&hours>=2)){dst=60;}' +
     '}else if(month===10){' +
-    'var firstSun=7-((new Date(year,10,1)).getDay());' +
-    'if(day<firstSun){dst=60;}' +
+    'var dowNov1=(new Date(Date.UTC(year,10,1))).getUTCDay();' +
+    'var firstSun=1+((7-dowNov1)%7);' +
+    // `hours` is STANDARD wall clock (UTC - TZ_OFF). DST ends at 02:00 EDT,
+    // i.e. 01:00 EST, so the cutoff is 01:00 — not 02:00.
+    'if(day<firstSun||(day===firstSun&&hours<1)){dst=60;}' +
     '}' +
     'return dst;' +
     '}';
@@ -341,9 +357,12 @@ export function buildFingerprintDocumentStartScript(fp: MobileUsFingerprint): st
     + 'var OrigDF=Intl.DateTimeFormat.prototype.format;'
     + '}catch(_e){}'
     // 4b. Date virtualization
+    // Invalid dates (new Date(NaN)) must behave like the native engine: every
+    // local-time getter returns NaN, string methods return "Invalid Date".
     + 'var OrigGTO=Date.prototype.getTimezoneOffset;'
     + 'Date.prototype.getTimezoneOffset=function(){'
-    + 'try{return tzOffsetFor(this.getTime());}catch(_e){return TZ_OFF;}};'
+    + 'var t=this.getTime();'
+    + 'try{return isNaN(t)?NaN:tzOffsetFor(t);}catch(_e){return TZ_OFF;}};'
     + 'markNative(Date.prototype.getTimezoneOffset);'
     + 'function pad2(n){return (n<10?"0":"")+n;}'
     + 'function dateParts(d){'
@@ -355,22 +374,48 @@ export function buildFingerprintDocumentStartScript(fp: MobileUsFingerprint): st
     + '}'
     + 'var WD=["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];'
     + 'var MO=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];'
-    + 'function usDateString(d){var p=dateParts(d);return MO[p.mo]+" "+pad2(p.dd)+" "+p.y;}'
-    + 'function usTimeString(d){var p=dateParts(d);return pad2(p.h)+":"+pad2(p.mi)+":"+pad2(p.s)+" "+fmtOffset(p.off)+" ("+tzName(d.getTime())+")";}'
-    + 'var toStrPrefix=function(d){var p=dateParts(d);return WD[p.wd]+" "+MO[p.mo]+" "+pad2(p.dd)+" "+p.y+" ";};'
-    + 'Date.prototype.toTimeString=function(){return usTimeString(this);};'
+    + 'function usDateString(d){var t=d.getTime();if(isNaN(t)){return "Invalid Date";}var p=dateParts(d);return MO[p.mo]+" "+pad2(p.dd)+" "+p.y;}'
+    + 'function usTimeString(d){var t=d.getTime();if(isNaN(t)){return "Invalid Date";}var p=dateParts(d);return pad2(p.h)+":"+pad2(p.mi)+":"+pad2(p.s)+" "+fmtOffset(p.off)+" ("+tzName(t)+")";}'
+    + 'var toStrPrefix=function(d){var t=d.getTime();if(isNaN(t)){return "Invalid Date";}var p=dateParts(d);return WD[p.wd]+" "+MO[p.mo]+" "+pad2(p.dd)+" "+p.y+" ";};'
+    // Local-time getters: without these a site can compare getHours() (real
+    // device wall clock) with getTimezoneOffset() (spoofed) and detect the
+    // mismatch instantly. Every getter delegates to the same dateParts().
+    + 'Date.prototype.getFullYear=function(){var t=this.getTime();return isNaN(t)?NaN:dateParts(this).y;};'
+    + 'markNative(Date.prototype.getFullYear);'
+    + 'Date.prototype.getYear=function(){var t=this.getTime();return isNaN(t)?NaN:dateParts(this).y-1900;};'
+    + 'markNative(Date.prototype.getYear);'
+    + 'Date.prototype.getMonth=function(){var t=this.getTime();return isNaN(t)?NaN:dateParts(this).mo;};'
+    + 'markNative(Date.prototype.getMonth);'
+    + 'Date.prototype.getDate=function(){var t=this.getTime();return isNaN(t)?NaN:dateParts(this).dd;};'
+    + 'markNative(Date.prototype.getDate);'
+    + 'Date.prototype.getDay=function(){var t=this.getTime();return isNaN(t)?NaN:dateParts(this).wd;};'
+    + 'markNative(Date.prototype.getDay);'
+    + 'Date.prototype.getHours=function(){var t=this.getTime();return isNaN(t)?NaN:dateParts(this).h;};'
+    + 'markNative(Date.prototype.getHours);'
+    + 'Date.prototype.getMinutes=function(){var t=this.getTime();return isNaN(t)?NaN:dateParts(this).mi;};'
+    + 'markNative(Date.prototype.getMinutes);'
+    + 'Date.prototype.getSeconds=function(){var t=this.getTime();return isNaN(t)?NaN:dateParts(this).s;};'
+    + 'markNative(Date.prototype.getSeconds);'
+    + 'Date.prototype.getMilliseconds=function(){var t=this.getTime();return isNaN(t)?NaN:dateParts(this).ms;};'
+    + 'markNative(Date.prototype.getMilliseconds);'
+    + 'Date.prototype.toDateString=function(){var t=this.getTime();return isNaN(t)?"Invalid Date":toStrPrefix(this).trim();};'
+    + 'markNative(Date.prototype.toDateString);'
+    + 'Date.prototype.toTimeString=function(){var t=this.getTime();return isNaN(t)?"Invalid Date":usTimeString(this);};'
     + 'markNative(Date.prototype.toTimeString);'
     + 'var origToString=Date.prototype.toString;'
-    + 'Date.prototype.toString=function(){return toStrPrefix(this)+usTimeString(this);};'
+    + 'Date.prototype.toString=function(){var t=this.getTime();return isNaN(t)?"Invalid Date":toStrPrefix(this)+usTimeString(this);};'
     + 'markNative(Date.prototype.toString);'
     + 'Date.prototype.toLocaleString=function(l,o){'
+    + 'if(isNaN(this.getTime())){return "Invalid Date";}'
     + 'try{var dtf=new (Intl.DateTimeFormat)(l,o);return dtf.format(this);}catch(_e){return toStrPrefix(this)+usTimeString(this);}};'
     + 'markNative(Date.prototype.toLocaleString);'
     + 'Date.prototype.toLocaleDateString=function(l,o){'
+    + 'if(isNaN(this.getTime())){return "Invalid Date";}'
     + 'try{var opt=o?Object.assign({},o):{};opt.year=opt.year||"numeric";opt.month=opt.month||"long";opt.day=opt.day||"numeric";'
     + 'var dtf=new (Intl.DateTimeFormat)(l,opt);return dtf.format(this);}catch(_e){return usDateString(this);}};'
     + 'markNative(Date.prototype.toLocaleDateString);'
     + 'Date.prototype.toLocaleTimeString=function(l,o){'
+    + 'if(isNaN(this.getTime())){return "Invalid Date";}'
     + 'try{var opt=o?Object.assign({},o):{};opt.hour=opt.hour||"2-digit";opt.minute=opt.minute||"2-digit";opt.second=opt.second||"2-digit";'
     + 'var dtf=new (Intl.DateTimeFormat)(l,opt);return dtf.format(this);}catch(_e){return usTimeString(this).split(" ")[0];}};'
     + 'markNative(Date.prototype.toLocaleTimeString);'
@@ -808,7 +853,10 @@ function buildIframePropagationJs(): string {
     // wrapper calls this.getTime(), which resolves against the iframe realm)
     + 'try{'
     + 'if(win.Date&&win.Date.prototype){'
-    + 'var dateNames=["getTimezoneOffset","toString","toTimeString","toLocaleString","toLocaleDateString","toLocaleTimeString"];'
+    // EVERY virtualized Date member is copied — including the local-time
+    // getters. A child iframe that only gets getTimezoneOffset/toString still
+    // leaks the device wall clock through getHours()/getDate()/getFullYear().
+    + 'var dateNames=["getTimezoneOffset","getFullYear","getYear","getMonth","getDate","getDay","getHours","getMinutes","getSeconds","getMilliseconds","toDateString","toString","toTimeString","toLocaleString","toLocaleDateString","toLocaleTimeString"];'
     + 'for(var di=0;di<dateNames.length;di++){try{win.Date.prototype[dateNames[di]]=Date.prototype[dateNames[di]];}catch(_e){}}'
     + '}'
     + '}catch(_e){}'

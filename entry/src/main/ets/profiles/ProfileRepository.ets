@@ -146,6 +146,38 @@ export class ProfileRepository implements IProfileRepository {
   }
 
   /**
+   * Recursively deletes a directory tree, including every encrypted vault
+   * file (`vault.enc`), `.tmp` leftovers and any nested subdirectory.
+   *
+   * `fileIo.rmdirSync` only removes an EMPTY directory; calling it directly on
+   * `profiles/<id>/` left `vault.enc` (encrypted credential blob) on disk
+   * forever. Children are unlinked first, deepest-last, then the now-empty
+   * directory is removed. Errors are logged by the caller.
+   */
+  private removeDirectoryRecursiveSync(dirPath: string): void {
+    let names: Array<string> = [];
+    try {
+      names = fileIo.listFileSync(dirPath);
+    } catch (err) {
+      // Directory may already be gone; treat as already deleted.
+      if (!fileIo.accessSync(dirPath)) {
+        return;
+      }
+      throw new Error('list dir failed for ' + dirPath + ': ' + JSON.stringify(err));
+    }
+    for (let i = 0; i < names.length; i++) {
+      const childPath: string = dirPath + '/' + names[i];
+      const stat: fileIo.Stat = fileIo.statSync(childPath);
+      if (stat.isDirectory()) {
+        this.removeDirectoryRecursiveSync(childPath);
+      } else {
+        fileIo.unlinkSync(childPath);
+      }
+    }
+    fileIo.rmdirSync(dirPath);
+  }
+
+  /**
    * ATOMIC file replacement: write `<path>.tmp`, close the descriptor, then
    * rename it over `<path>`. POSIX rename replaces the destination in ONE
    * step, so a process kill or write failure at any point leaves the previous
@@ -410,10 +442,12 @@ export class ProfileRepository implements IProfileRepository {
     const dirPath: string = this.profilesDir + '/' + id;
     try {
       if (fileIo.accessSync(dirPath)) {
-        fileIo.rmdirSync(dirPath);
+        // Must recurse: rmdirSync alone refuses a non-empty directory and
+        // would leave vault.enc (encrypted credentials) on disk.
+        this.removeDirectoryRecursiveSync(dirPath);
       }
     } catch (err) {
-      this.logger.warn(TAG, 'vault dir cleanup failed: ' + JSON.stringify(err));
+      this.logger.error(TAG, 'vault dir cleanup failed for ' + id + ': ' + JSON.stringify(err));
     }
     const remaining: Array<ProfileIndexEntry> = [];
     for (let i = 0; i < this.index.profiles.length; i++) {

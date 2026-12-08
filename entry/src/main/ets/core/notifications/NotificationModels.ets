@@ -122,6 +122,54 @@ function readOptionalString(value: string | undefined): string {
   return value === undefined ? '' : value;
 }
 
+/**
+ * Canonicalizes a notification click-through URL to `https://<host><path>`.
+ *
+ * Query strings and fragments are REMOVED: OAuth callbacks
+ * (`?code=...&state=...`), share tokens (`#access_token=...`) and other
+ * sensitive parameters otherwise persist inside the WantAgent parameters and
+ * AppStorage long after the notification is gone. Userinfo and port are also
+ * dropped so the stored value is a clean muse origin + path.
+ *
+ * Returns '' for empty or non-muse URLs. Pure string parsing (no URL class),
+ * so a hostile input can never throw.
+ */
+export function sanitizeNotificationUrl(rawUrl: string): string {
+  const trimmed: string = rawUrl.trim();
+  if (trimmed.length === 0 || !isAllowedMuseHost(trimmed)) {
+    return '';
+  }
+  const rest: string = trimmed.substring('https://'.length);
+  let cut: number = rest.length;
+  const queryIndex: number = rest.indexOf('?');
+  if (queryIndex >= 0 && queryIndex < cut) {
+    cut = queryIndex;
+  }
+  const hashIndex: number = rest.indexOf('#');
+  if (hashIndex >= 0 && hashIndex < cut) {
+    cut = hashIndex;
+  }
+  const withoutSensitiveTail: string = rest.substring(0, cut);
+  const slashIndex: number = withoutSensitiveTail.indexOf('/');
+  let authority: string = slashIndex >= 0
+    ? withoutSensitiveTail.substring(0, slashIndex)
+    : withoutSensitiveTail;
+  const path: string = slashIndex >= 0 ? withoutSensitiveTail.substring(slashIndex) : '/';
+  const atIndex: number = authority.lastIndexOf('@');
+  if (atIndex >= 0) {
+    authority = authority.substring(atIndex + 1);
+  }
+  const colonIndex: number = authority.indexOf(':');
+  if (colonIndex >= 0) {
+    authority = authority.substring(0, colonIndex);
+  }
+  const host: string = authority.toLowerCase();
+  if (host.length === 0) {
+    return '';
+  }
+  return 'https://' + host + path;
+}
+
 function readOptionalId(value: number | undefined): number {
   return value !== undefined && value > 0 ? value : 0;
 }
@@ -131,7 +179,8 @@ function readOptionalId(value: number | undefined): number {
  * forwarded to the Web host); the rest of the route is still usable.
  */
 export function serializeNotificationRoute(route: NotificationRoute): string {
-  const safeUrl: string = isAllowedMuseHost(route.url) ? route.url : '';
+  // Query/fragment stripped: WantAgent/AppStorage must never carry tokens.
+  const safeUrl: string = sanitizeNotificationUrl(route.url);
   const record: NotificationRouteRecord = {
     profileId: route.profileId,
     sessionId: route.sessionId,
@@ -163,11 +212,12 @@ export function parseNotificationRoute(raw: string): NotificationRoute | null {
   }
   const profileId: string = readOptionalString(parsed.profileId);
   const sessionId: string = readOptionalString(parsed.sessionId);
-  const rawUrl: string = readOptionalString(parsed.url);
+  const decodedUrl: string = readOptionalString(parsed.url);
   // A non-empty but unsafe URL poisons the route: never navigate off-muse.
-  if (rawUrl.length > 0 && !isAllowedMuseHost(rawUrl)) {
+  if (decodedUrl.length > 0 && !isAllowedMuseHost(decodedUrl)) {
     return null;
   }
+  const rawUrl: string = sanitizeNotificationUrl(decodedUrl);
   if (profileId.length === 0 && sessionId.length === 0 && rawUrl.length === 0) {
     return null;
   }
@@ -258,7 +308,8 @@ export function parseBridgePayload(rawOrTitle: string, fallbackBody: string,
       const parsed: BridgePayloadJson | null = JSON.parse(raw) as BridgePayloadJson;
       if (parsed !== null) {
         const urlRaw: string = readStringOr(parsed.url, '');
-        const url: string = isAllowedMuseHost(urlRaw) ? urlRaw : '';
+        // Unsafe URLs drop to ''; safe ones lose query/fragment (token leak).
+        const url: string = sanitizeNotificationUrl(urlRaw);
         const parsedProfile: string = readStringOr(parsed.profileId, '');
         const parsedTitle: string = readStringOr(parsed.title, '').trim();
         const payload: NotificationPayload = {

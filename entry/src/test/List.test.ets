@@ -14,6 +14,7 @@ import notificationPhaseATest from './NotificationPhaseATest.test';
 import webPerformanceTest from './WebPerformanceTest.test';
 import webLifecycleTest from './WebLifecycle.test';
 import fingerprintScriptBuilderTest from './FingerprintScriptBuilder.test';
+import privacyIsolationTest from './PrivacyIsolation.test';
 
 export default function testsuite() {
   contractsSmokeTest();
@@ -31,4 +32,5 @@ export default function testsuite() {
   webPerformanceTest();
   webLifecycleTest();
   fingerprintScriptBuilderTest();
+  privacyIsolationTest();
 }

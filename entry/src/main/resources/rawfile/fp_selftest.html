@@ -94,6 +94,8 @@
     <div class="row"><span class="k">languages</span><span class="v" id="v-langs">…</span></div>
     <div class="row"><span class="k">timeZone (Intl)</span><span class="v" id="v-tz">…</span></div>
     <div class="row"><span class="k">getTimezoneOffset</span><span class="v" id="v-off">…</span></div>
+    <div class="row"><span class="k">getHours / getDate</span><span class="v" id="v-hours">…</span></div>
+    <div class="row"><span class="k">Date vs US TZ</span><span class="v" id="v-hourscheck">…</span></div>
     <div class="row"><span class="k">toString()</span><span class="v" id="v-datestr">…</span></div>
     <div class="row"><span class="k">toLocaleString</span><span class="v" id="v-localestr">…</span></div>
   </div>
@@ -139,6 +141,7 @@
     <h2>Iframe Consistency</h2>
     <div class="row"><span class="k">UA match</span><span class="v" id="v-ifua">…</span></div>
     <div class="row"><span class="k">TZ match</span><span class="v" id="v-iftz">…</span></div>
+    <div class="row"><span class="k">Date.getHours match</span><span class="v" id="v-ifhours">…</span></div>
     <div class="row"><span class="k">Languages match</span><span class="v" id="v-iflang">…</span></div>
   </div>
 
@@ -208,6 +211,46 @@
     setText("v-tz", dtf.resolvedOptions().timeZone + " / " + dtf.resolvedOptions().locale);
   } catch (e) { setText("v-tz", "error: " + e); }
   setText("v-off", new Date().getTimezoneOffset() + " min");
+  // ---- local-time getters must agree with the spoofed offset ----
+  // If getHours()/getDate() were left native, the real device wall clock
+  // (e.g. Beijing UTC+8) would disagree with getTimezoneOffset() and expose
+  // the timezone spoof instantly. Probes use fixed UTC instants so the two
+  // DST regimes (EDT / EST) are both exercised.
+  try {
+    var probeSummer = new Date("2026-07-01T16:30:00Z");
+    var probeWinter = new Date("2026-01-15T16:30:00Z");
+    function pad2(n) { return (n < 10 ? "0" : "") + n; }
+    function expectedHour(d) {
+      var off = d.getTimezoneOffset();
+      return ((d.getUTCHours() - off / 60) % 24 + 24) % 24;
+    }
+    // getHours() must agree BOTH with the offset-derived value and with the
+    // virtualized toTimeString(); a native getHours would trip either check.
+    function timeStringAgrees(d) {
+      var prefix = pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":";
+      return d.toTimeString().indexOf(prefix) === 0;
+    }
+    var summerOk = probeSummer.getHours() === expectedHour(probeSummer)
+      && probeSummer.getMinutes() === 30
+      && probeSummer.getDate() === new Date(probeSummer.getTime()
+        - probeSummer.getTimezoneOffset() * 60000).getUTCDate()
+      && timeStringAgrees(probeSummer);
+    var winterOk = probeWinter.getHours() === expectedHour(probeWinter)
+      && probeWinter.getMinutes() === 30
+      && timeStringAgrees(probeWinter);
+    var offSummer = probeSummer.getTimezoneOffset();
+    var offWinter = probeWinter.getTimezoneOffset();
+    var usOffsetOk = offSummer >= 240 && offSummer <= 600
+      && offWinter >= 240 && offWinter <= 600;
+    setText("v-hours", "Jul " + probeSummer.getHours() + "h / Jan "
+      + probeWinter.getHours() + "h (" + probeSummer.getDate() + "/"
+      + probeWinter.getDate() + ", " + offSummer + "/" + offWinter + " min)");
+    var hoursOk = summerOk && winterOk && usOffsetOk;
+    setText("v-hourscheck", hoursOk
+      ? "PASS (getHours matches US offset)"
+      : "FAIL (getHours disagrees with offset)");
+    applyClass("v-hourscheck", hoursOk);
+  } catch (e) { setText("v-hourscheck", "error: " + e); }
   setText("v-datestr", new Date().toString());
   setText("v-localestr", new Date().toLocaleString());
 
@@ -346,6 +389,15 @@
         setText("v-iftz", sameTz ? "MATCH (" + tzOuter + ")" : "MISMATCH (" + tzOuter + " vs " + tzInner + ")");
         el = $("v-iftz");
         el.className = sameTz ? "ok" : "fail";
+        // Local-time getters must be virtualized inside child frames too.
+        var hoursOuter = new Date("2026-07-01T16:30:00Z").getHours();
+        var hoursInner = iw.eval
+          ? iw.eval("new Date('2026-07-01T16:30:00Z').getHours()") : null;
+        var sameHours = hoursInner !== null && hoursInner === hoursOuter;
+        setText("v-ifhours", sameHours
+          ? "MATCH (" + hoursOuter + "h)" : "MISMATCH (" + hoursOuter + " vs " + hoursInner + ")");
+        el = $("v-ifhours");
+        el.className = sameHours ? "ok" : "fail";
         var langOuter = JSON.stringify(navigator.languages || []);
         var langInner = iw.eval ? iw.eval("JSON.stringify(navigator.languages||[])") : null;
         var sameLang = langInner !== null && langInner === langOuter;
