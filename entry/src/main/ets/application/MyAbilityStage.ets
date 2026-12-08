@@ -16,7 +16,6 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { CoreServices } from '../core/CoreServices';
 import { appLogger } from '../core/logging/SafeLogger';
 import { WEB_CONNECTION_TIMEOUT_S, WEB_SOCKET_IDLE_TIMEOUT_S } from '../core/constants/AppConfig';
-import { prewarmMuseOrigins } from '../web/WebLifecycle';
 
 const TAG: string = 'ArkWebMuseStage';
 
@@ -51,9 +50,10 @@ export default class MyAbilityStage extends AbilityStage {
    * BackForwardCache for native-embed and media-take-over pages.
    *
    * `initializeWebEngine` loads libarkweb.so ahead of the first <Web>
-   * attach and lets ArkWeb auto-preconnect frequently visited origins.
-   * AbilityStage.onCreate is a main-thread callback, as required by the
-   * API; the module guard keeps the call idempotent.
+   * attach. Auto-preconnect is explicitly OFF (see applyWebEngineOptimizations)
+   * so engine startup never opens a direct connection before the proxy gate
+   * is confirmed. AbilityStage.onCreate is a main-thread callback, as
+   * required by the API; the module guard keeps the call idempotent.
    */
   private warmUpWebEngine(): void {
     if (!webEngineInitialized) {
@@ -120,11 +120,14 @@ export default class MyAbilityStage extends AbilityStage {
       appLogger.errorObject(TAG, 'setWebDebuggingAccess exception', err as Object);
     }
 
-    // Automatic preconnection to high-frequency URLs from the previous
-    // application lifecycle.
+    // Auto-preconnect MUST stay disabled. When enabled, ArkWeb opens direct
+    // TCP/TLS connections to `muse.ai` at process startup — BEFORE
+    // ProxyController.applyProxyOverride runs — which leaks the user's real
+    // IP to the origin. Preconnecting is instead triggered deliberately by
+    // MuseWebHost/web lifecycle only after the proxy gate is confirmed ready.
     try {
-      webview.WebviewController.setAutoPreconnect(true);
-      appLogger.info(TAG, 'auto preconnect enabled');
+      webview.WebviewController.setAutoPreconnect(false);
+      appLogger.info(TAG, 'auto preconnect disabled (proxy-gate safety)');
     } catch (err) {
       appLogger.errorObject(TAG, 'setAutoPreconnect exception', err as Object);
     }
@@ -159,18 +162,10 @@ export default class MyAbilityStage extends AbilityStage {
       appLogger.errorObject(TAG, 'enableAdvancedSecurityMode exception', err as Object);
     }
 
-    // DNS + TCP + TLS preconnect for both Muse origins before the first
-    // <Web> even mounts (muse.ai × 4 sockets, auth.muse.ai × 2). The helper
-    // debounces re-warms from tab switches and page ends, so this startup
-    // pass is not repeated needlessly.
-    try {
-      const prewarmed: boolean = prewarmMuseOrigins();
-      appLogger.info(TAG, prewarmed
-        ? 'preconnect prepared for muse.ai + auth.muse.ai'
-        : 'preconnect debounced (already warm)');
-    } catch (err) {
-      appLogger.errorObject(TAG, 'prewarmMuseOrigins exception', err as Object);
-    }
+    // NOTE: `prewarmMuseOrigins()` is deliberately NOT called here. DNS/TCP/
+    // TLS preconnect must only run after the proxy gate is confirmed ready
+    // (MuseWebHost owns that trigger), otherwise startup would open a direct
+    // connection to muse.ai and expose the real IP before the proxy applies.
 
     // HTTP cache policy: the engine disk/memory cache is kept warm by the
     // per-<Web> `cacheMode(CacheMode.Default)` in MuseWebHost (static JS

@@ -37,7 +37,11 @@
  */
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
-import { buildScrollSmoothnessScript, configureControllerPerformance } from './WebLifecycle';
+import {
+  buildScrollSmoothnessScript,
+  configureControllerPerformance,
+  shouldBlockUrlForProxyGate
+} from './WebLifecycle';
 import {
   dispatchExternalScheme,
   evaluateWebViewLoadIntercept,
@@ -107,6 +111,18 @@ export struct WebOAuthSheet {
   @Prop isIncognito: boolean = false;
   /** True when the host renders the dark theme. */
   @Prop isDark: boolean = false;
+  /**
+   * Fingerprint + WebRTC-shield document-start scripts. Attached to the
+   * popup <Web> so OAuth/SSO pages and target="_blank" articles never see
+   * the real device fingerprint or leak WebRTC candidates/IPs.
+   */
+  @Prop documentStartScripts: Array<ScriptItem> = [];
+  /**
+   * Fail-closed proxy gate (defaults true for source compatibility; Wave 1B
+   * passes the live value). While false, no http(s) popup URL is loaded and
+   * every http(s) intercept is aborted.
+   */
+  @Prop proxyGateReady: boolean = true;
 
   /** Whether the popup web has navigable history (back button visibility). */
   @State canGoBack: boolean = false;
@@ -189,6 +205,12 @@ export struct WebOAuthSheet {
    * Returns true to abort the navigation.
    */
   private handleLoadIntercept(requestUrl: string): boolean {
+    // FAIL-CLOSED PROXY GATE (checked FIRST): abort every http(s) navigation
+    // while the proxy is not confirmed, so an OAuth popup can never open a
+    // direct socket outside the tunnel and leak the real IP.
+    if (shouldBlockUrlForProxyGate(requestUrl, this.proxyGateReady)) {
+      return true;
+    }
     const decision: SchemeDecision = evaluateWebViewLoadIntercept(requestUrl);
     if (decision.action === SchemeActionKind.BLOCK_UNSAFE) {
       return true;
@@ -326,8 +348,16 @@ export struct WebOAuthSheet {
           .onlineImageAccess(true)
           .imageAccess(true)
           .fileAccess(false)
+          // OAuth pages never need the device location; denying it also
+          // removes one more real-world signal from third-party SSO pages.
+          .geolocationAccess(false)
           .darkMode(WebDarkMode.Auto)
           .mixedMode(MixedMode.Compatible)
+          // Fingerprint + WebRTC-shield parity with the main host so popups
+          // and in-app article links never leak the real fingerprint/IP.
+          .runJavaScriptOnDocumentStart(this.documentStartScripts.length > 0
+            ? this.documentStartScripts
+            : [])
           // --- caching / rendering / smoothness (verified API 26 web.d.ts) ---
           .cacheMode(CacheMode.Default)
           .metaViewport(true)
@@ -363,7 +393,7 @@ export struct WebOAuthSheet {
               this.popupController, POPUP_BF_CACHE_SIZE, POPUP_BF_CACHE_TTL_SEC);
             // Plain external/article links released the opener with
             // setWebController(null): load the target here, in-sheet.
-            if (this.loadUrlOnAttach && this.popupUrl.length > 0) {
+            if (this.proxyGateReady && this.loadUrlOnAttach && this.popupUrl.length > 0) {
               try {
                 const headers: Array<Header> = [
                   { headerKey: 'Accept-Language', headerValue: POPUP_ACCEPT_LANGUAGE }
@@ -418,7 +448,7 @@ export struct WebOAuthSheet {
             // target in this sheet's web so the initiating page is released.
             event.handler.setWebController(null);
             const target: string = event.targetUrl;
-            if (target.length > 0) {
+            if (this.proxyGateReady && target.length > 0) {
               try {
                 this.popupController.loadUrl(target);
               } catch (err) {

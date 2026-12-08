@@ -49,6 +49,7 @@ import {
   isMuseOrigin,
   prewarmMuseOrigins,
   resolveLargestContentfulPaintMs,
+  shouldBlockUrlForProxyGate,
   shouldPublishProgress
 } from './WebLifecycle';
 import {
@@ -131,6 +132,22 @@ export struct MuseWebHost {
   @Prop inAppHosts: Array<string> = DEFAULT_IN_APP_HOSTS;
 
   /**
+   * Fail-closed proxy gate. Defaults to `true` so existing callers compile
+   * unchanged; Wave 1B passes the live ProxyManager state from AppCoordinator.
+   * While `false`, every http(s) load is hard-blocked and a native gate
+   * overlay replaces the web surface (zero direct-connection IP leak).
+   */
+  @Prop @Watch('onProxyGateChanged') proxyGateReady: boolean = true;
+  /** Localized status line shown while the gate is acquiring a proxy. */
+  @Prop proxyGateStatusText: string = '正在建立安全代理链路…';
+  /** Non-empty = gate failed; the overlay switches to the error variant. */
+  @Prop proxyGateError: string = '';
+  /** Overlay action: retry proxy acquisition. */
+  onRetryProxyGate?: () => void;
+  /** Overlay action: open native proxy settings. */
+  onOpenProxySettings?: () => void;
+
+  /**
    * Imperative navigation command tick from the parent UI.
    *
    * ORDER MATTERS: @Prop values are synchronized in declaration order, so
@@ -165,6 +182,7 @@ export struct MuseWebHost {
   private anrPolicy: RenderAnrPolicy = new RenderAnrPolicy();
   private perfTracker: WebPerfTracker = new WebPerfTracker();
   private firstLoadDone: boolean = false;
+  private controllerAttached: boolean = false;
   private lastTitle: string = '';
   private readonly notifyBridge: MuseNotifyBridge = new MuseNotifyBridge();
   @State lastProgress: number = 0;
@@ -176,7 +194,11 @@ export struct MuseWebHost {
     // Startup prewarm is shared/debounced with AbilityStage, so mounting a
     // tab does not spam prepareForPageLoad.
     this.perfTracker.markColdStart();
-    prewarmMuseOrigins();
+    // Preconnect ONLY once the proxy gate is confirmed: a prewarm while the
+    // gate is closed would open a direct socket to muse.ai and leak the IP.
+    if (this.proxyGateReady) {
+      prewarmMuseOrigins();
+    }
     this.notifyBridge.onNotify = (title: string, body: string, tag: string): void => {
       if (this.onWebNotificationCallback) {
         this.onWebNotificationCallback(title, body, tag);
@@ -193,6 +215,33 @@ export struct MuseWebHost {
     this.notifyBridge.isForegroundProvider = (): boolean => {
       return this.isAppForegroundProvider ? this.isAppForegroundProvider() : true;
     };
+  }
+
+  /**
+   * @Watch handler for `proxyGateReady`.
+   *
+   * Opening the gate (false → true): preconnect now that traffic may flow
+   * through the tunnel, and issue the deferred first load if the controller
+   * attached while the gate was still closed.
+   *
+   * Closing the gate (true → false): best-effort `stop()` halts any in-flight
+   * load immediately so no further direct request can complete.
+   */
+  onProxyGateChanged(): void {
+    if (this.proxyGateReady) {
+      prewarmMuseOrigins();
+      if (this.controllerAttached && !this.firstLoadDone) {
+        this.loadInitialUrl();
+      }
+      return;
+    }
+    if (this.controllerAttached) {
+      try {
+        this.controller.stop();
+      } catch (err) {
+        // Controller detached or already idle — nothing to halt.
+      }
+    }
   }
 
   /** Per-controller back/forward cache sizing (after attach). */
@@ -265,6 +314,11 @@ export struct MuseWebHost {
     try {
       switch (this.pendingNavCommand) {
         case WebNavCommand.RELOAD:
+          // Gate closed: never refresh an external page (it would issue a
+          // direct request outside the proxy tunnel).
+          if (!this.proxyGateReady) {
+            break;
+          }
           this.controller.refresh();
           break;
         case WebNavCommand.BACK:
@@ -278,6 +332,9 @@ export struct MuseWebHost {
           }
           break;
         case WebNavCommand.HOME: {
+          if (!this.proxyGateReady) {
+            break;
+          }
           const headers: Array<Header> = [
             { headerKey: 'Accept-Language', headerValue: this.fingerprint.acceptLanguage }
           ];
@@ -484,6 +541,7 @@ export struct MuseWebHost {
           .allowWindowOpenMethod(true)
           // --- lifecycle wiring ---
           .onControllerAttached(() => {
+            this.controllerAttached = true;
             try {
               this.controller.setCustomUserAgent(this.fingerprint.userAgent);
               // Single-source UA-CH builder shared with the OAuth popup
@@ -500,18 +558,33 @@ export struct MuseWebHost {
             this.perfTracker.markControllerAttached();
             this.logPerf();
             this.applyControllerBfCache();
-            this.loadInitialUrl();
+            // Fail-closed: while the gate is closed, do not load ANY external
+            // URL and do not preconnect. The gate watcher (onProxyGateChanged)
+            // issues the deferred first load once the proxy is ready.
+            if (this.proxyGateReady) {
+              this.loadInitialUrl();
+              prewarmMuseOrigins();
+            }
             if (this.onControllerReady) {
               this.onControllerReady(this.controller);
             }
           })
           .onLoadIntercept((event: OnLoadInterceptEvent) => {
             try {
-              // NEVER abort http(s): server redirects (muse.ai → auth.muse.ai →
-              // SSO hosts) must render in place. Only non-web schemes are
-              // dispatched or blocked here.
+              const requestUrl: string = event.data.getRequestUrl();
+              // FAIL-CLOSED PROXY GATE (checked FIRST, before any routing):
+              // while the proxy is not confirmed, abort every http(s)
+              // navigation so ArkWeb can never open a direct socket outside
+              // the proxy tunnel. Local resource:/about:/data:/blob: pages
+              // still load so the fingerprint self-test keeps working.
+              if (shouldBlockUrlForProxyGate(requestUrl, this.proxyGateReady)) {
+                return true;
+              }
+              // NEVER abort http(s) once the gate is open: server redirects
+              // (muse.ai → auth.muse.ai → SSO hosts) must render in place.
+              // Only non-web schemes are dispatched or blocked here.
               const decision: SchemeDecision =
-                evaluateWebViewLoadIntercept(event.data.getRequestUrl());
+                evaluateWebViewLoadIntercept(requestUrl);
               return this.handleSchemeDecision(decision, event.data);
             } catch (err) {
               return false;
@@ -545,8 +618,11 @@ export struct MuseWebHost {
             if (isMuseOrigin(event.url)) {
               this.applyScrollSmoothnessHint();
             }
-            // Re-warm sockets dropped during an idle tab; debounced.
-            prewarmMuseOrigins();
+            // Re-warm sockets dropped during an idle tab; debounced. Never
+            // while the gate is closed (would open a direct socket).
+            if (this.proxyGateReady) {
+              prewarmMuseOrigins();
+            }
             this.publishState(false, '');
           })
           .onFirstContentfulPaint((event: OnFirstContentfulPaintEvent) => {
@@ -596,6 +672,11 @@ export struct MuseWebHost {
               const delayMs: number = this.recoveryPolicy.getBackoffDelayMs();
               this.recoveryPolicy.consumeReload();
               setTimeout(() => {
+                // Gate may have closed during the backoff delay: never reload
+                // an external URL outside the proxy tunnel.
+                if (!this.proxyGateReady) {
+                  return;
+                }
                 try {
                   const url: string = this.currentUrlSafe();
                   this.controller.loadUrl(url.length > 0 ? url : HOME_URL);
@@ -662,6 +743,89 @@ export struct MuseWebHost {
           .backgroundColor('#4F6EF7')
           .borderRadius(1)
           .margin({ top: this.topInsetVp })
+      }
+
+      // ---- Fail-closed proxy gate overlay (native HarmonyOS 7 surface) ----
+      // Covers the whole web area below the status-bar spacer while the proxy
+      // is not confirmed, so no page can render and no request can leak.
+      if (!this.proxyGateReady) {
+        Column({ space: 12 }) {
+          if (this.proxyGateError.length === 0) {
+            LoadingProgress()
+              .width(56)
+              .height(56)
+              .color('#4F6EF7')
+            Text(this.proxyGateStatusText)
+              .fontSize(16)
+              .fontWeight(500)
+              .fontColor(this.isDark ? '#E5E5E5' : '#182431')
+              .textAlign(TextAlign.Center)
+            Text('代理就绪前已拦截直连，防止真实 IP 泄露')
+              .fontSize(13)
+              .fontColor(this.isDark ? '#8A8A8A' : '#6B7280')
+              .textAlign(TextAlign.Center)
+            Button('代理设置')
+              .height(36)
+              .fontSize(14)
+              .fontColor(this.isDark ? '#9DB8FF' : '#2A54C7')
+              .backgroundColor(this.isDark ? '#1F2A44' : '#EEF3FF')
+              .borderRadius(18)
+              .accessibilityText('打开代理设置')
+              .onClick(() => {
+                if (this.onOpenProxySettings) {
+                  this.onOpenProxySettings();
+                }
+              })
+          } else {
+            Row({ space: 6 }) {
+              Text('⚠')
+                .fontSize(18)
+                .fontColor(this.isDark ? '#FBBF24' : '#B45309')
+              Text('代理不可用')
+                .fontSize(16)
+                .fontWeight(600)
+                .fontColor(this.isDark ? '#FBBF24' : '#B45309')
+            }
+            Text(this.proxyGateError)
+              .fontSize(13)
+              .fontColor(this.isDark ? '#D1D5DB' : '#4B5563')
+              .textAlign(TextAlign.Center)
+              .maxLines(4)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Row({ space: 10 }) {
+              Button('重试连接')
+                .height(38)
+                .fontSize(14)
+                .fontColor('#FFFFFF')
+                .backgroundColor('#4F6EF7')
+                .borderRadius(19)
+                .accessibilityText('重试连接代理')
+                .onClick(() => {
+                  if (this.onRetryProxyGate) {
+                    this.onRetryProxyGate();
+                  }
+                })
+              Button('代理设置')
+                .height(38)
+                .fontSize(14)
+                .fontColor(this.isDark ? '#9DB8FF' : '#2A54C7')
+                .backgroundColor(this.isDark ? '#1F2A44' : '#EEF3FF')
+                .borderRadius(19)
+                .accessibilityText('打开代理设置')
+                .onClick(() => {
+                  if (this.onOpenProxySettings) {
+                    this.onOpenProxySettings();
+                  }
+                })
+            }
+          }
+        }
+        .width('100%')
+        .height('100%')
+        .padding({ top: this.topInsetVp, left: 28, right: 28 })
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
       }
     }
     .width('100%')

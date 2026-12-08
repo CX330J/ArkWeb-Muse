@@ -1,0 +1,210 @@
+/**
+ * FingerprintScriptBuilder.test.ets — bulletproof WebRTC shield + iframe
+ * propagation structural contract.
+ *
+ * The generated document-start script cannot be executed in the local JSVM
+ * test runtime, so these tests pin the emitted code contract:
+ *  - constructor config is cloned and STUN/`all` are force-disabled;
+ *  - `setConfiguration()` re-locks `iceServers=[]` / `'relay'`;
+ *  - `onicecandidate` is wired through the NATIVE prototype descriptor;
+ *  - `createOffer`/`createAnswer`/`setLocalDescription`/description getters
+ *    and `getStats()` all scrub non-relay candidates and raw IP fields;
+ *  - every vendor constructor (standard/webkit/moz) is wrapped;
+ *  - iframes get the same WebRTC shield, navigator, screen, DPR, Date/Intl.
+ *
+ * Mirrored pair: entry/src/test/FingerprintScriptBuilder.test.ets and
+ * entry/src/ohosTest/ets/test/FingerprintScriptBuilder.test.ets — keep both
+ * in sync; only the import paths differ.
+ */
+import { describe, it, expect } from '@ohos/hypium';
+import {
+  MobileUsFingerprint,
+  SecChBrandVersion,
+  UsTimezoneId
+} from '../../../main/ets/contracts/ProfileContracts';
+import {
+  buildFingerprintDocumentStartScript,
+  escapeJsStringLiteral
+} from '../../../main/ets/fingerprint/FingerprintScriptBuilder';
+
+/** Complete, typed fixture (no presets/generator dependency). */
+function makeFingerprint(webrtcEnabled: boolean): MobileUsFingerprint {
+  const tz: UsTimezoneId = 'America/New_York';
+  const chromiumBrand: SecChBrandVersion = {
+    brand: 'Chromium', majorVersion: '131', fullVersion: '131.0.6778.81'
+  };
+  const chromeBrand: SecChBrandVersion = {
+    brand: 'Google Chrome', majorVersion: '131', fullVersion: '131.0.6778.81'
+  };
+  const brands: Array<SecChBrandVersion> = [chromiumBrand, chromeBrand];
+  const fp: MobileUsFingerprint = {
+    presetId: 'pixel_us_01',
+    deviceLabel: 'Pixel 8 (US)',
+    deviceModel: 'Pixel 8',
+    androidVersion: '14',
+    buildId: 'UD1A.230803.024',
+    chromeMajor: 131,
+    chromeFullVersion: '131.0.6778.81',
+    isMobile: true,
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 ' +
+      '(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+    brands: brands,
+    platform: 'Android',
+    platformVersion: '14.0.0',
+    screenWidth: 1080,
+    screenHeight: 2400,
+    devicePixelRatio: 2.625,
+    hardwareConcurrency: 8,
+    deviceMemory: 8,
+    maxTouchPoints: 5,
+    webglVendor: 'Qualcomm',
+    webglRenderer: 'Adreno (TM) 740',
+    timezone: tz,
+    timezoneOffsetMinutes: 300,
+    locale: 'en-US',
+    languages: ['en-US', 'en'],
+    acceptLanguage: 'en-US,en;q=0.9',
+    seed: 123456789,
+    fingerprintHash: 'deadbeef',
+    canvasNoiseEnabled: true,
+    webglNoiseEnabled: true,
+    audioNoiseEnabled: true,
+    clientRectsNoiseEnabled: true,
+    webrtcProtectionEnabled: webrtcEnabled,
+    hideWebViewArtifacts: true
+  };
+  return fp;
+}
+
+export default function fingerprintScriptBuilderTest() {
+  describe('fingerprintScriptBuilder', () => {
+    describe('webRtcShield', () => {
+      it('installsGuardForMainWindowAndAllVendorConstructors', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('function patchWebRtcOnWindow(win)')).assertLargerOrEqual(0);
+        expect(script.indexOf('patchWebRtcOnWindow(window)')).assertLargerOrEqual(0);
+        expect(script.indexOf('__museRtcPatched')).assertLargerOrEqual(0);
+        expect(script.indexOf('RTCPeerConnection')).assertLargerOrEqual(0);
+        expect(script.indexOf('webkitRTCPeerConnection')).assertLargerOrEqual(0);
+        expect(script.indexOf('mozRTCPeerConnection')).assertLargerOrEqual(0);
+      });
+
+      it('forcesEmptyIceServersAndRelayPolicyInConstructor', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('safe.iceServers=[];')).assertLargerOrEqual(0);
+        expect(script.indexOf('safe.iceTransportPolicy="relay";')).assertLargerOrEqual(0);
+        expect(script.indexOf('safe.iceCandidatePoolSize=0;')).assertLargerOrEqual(0);
+      });
+
+      it('reLocksSetConfigurationAgainstReEnable', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('inst.setConfiguration=function(config)')).assertLargerOrEqual(0);
+        expect(script.indexOf('next.iceServers=[];')).assertLargerOrEqual(0);
+        expect(script.indexOf('next.iceTransportPolicy="relay";')).assertLargerOrEqual(0);
+        expect(script.indexOf('next.iceCandidatePoolSize=0;')).assertLargerOrEqual(0);
+      });
+
+      it('wrapsOnIceCandidateThroughNativePrototypeDescriptor', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        // The old bug was a local `_onicecandidate` variable that never
+        // reached the real event target. The fix MUST read the native
+        // prototype accessor and delegate to its setter.
+        expect(script.indexOf('Object.getOwnPropertyDescriptor(proto,"onicecandidate")'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('protoDesc.set.call(inst,wrapped)')).assertLargerOrEqual(0);
+        expect(script.indexOf('var getHandler=function(){return storedHandler;};')).assertLargerOrEqual(0);
+        // Non-relay candidates are dropped, end-of-candidates (null) survives.
+        expect(script.indexOf('isLeakyCandidate')).assertLargerOrEqual(0);
+        expect(script.indexOf(' typ relay')).assertLargerOrEqual(0);
+        expect(script.indexOf('icecandidateerror')).assertLargerOrEqual(0);
+      });
+
+      it('scrubsOfferAnswerLocalDescriptionAndAllDescriptionGetters', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('inst.createOffer=function()')).assertLargerOrEqual(0);
+        expect(script.indexOf('inst.createAnswer=function()')).assertLargerOrEqual(0);
+        expect(script.indexOf('inst.setLocalDescription=function(desc)')).assertLargerOrEqual(0);
+        expect(script.indexOf('defineScrubbedGetter("localDescription")')).assertLargerOrEqual(0);
+        expect(script.indexOf('defineScrubbedGetter("currentLocalDescription")')).assertLargerOrEqual(0);
+        expect(script.indexOf('defineScrubbedGetter("pendingLocalDescription")')).assertLargerOrEqual(0);
+        expect(script.indexOf('scrubDesc')).assertLargerOrEqual(0);
+      });
+
+      it('scrubSdpStripsNonRelayCandidatesAndWildcardsConnectionLines', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('function scrubSdp(sdp)')).assertLargerOrEqual(0);
+        // CRLF, CR and LF-only SDP are all handled.
+        expect(script.indexOf('sdp.split(/\\r\\n|\\r|\\n/)')).assertLargerOrEqual(0);
+        expect(script.indexOf('a=candidate:')).assertLargerOrEqual(0);
+        expect(script.indexOf('c=IN IP4 0.0.0.0')).assertLargerOrEqual(0);
+        expect(script.indexOf('c=IN IP6 ::')).assertLargerOrEqual(0);
+      });
+
+      it('scrubsGetStatsLocalCandidatesPairsAndRawIpFields', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('inst.getStats=function()')).assertLargerOrEqual(0);
+        expect(script.indexOf('local-candidate')).assertLargerOrEqual(0);
+        expect(script.indexOf('candidate-pair')).assertLargerOrEqual(0);
+        expect(script.indexOf('candidateType!=="relay"')).assertLargerOrEqual(0);
+        expect(script.indexOf('clean[k]=stat[k]')).assertLargerOrEqual(0);
+        // Raw ip/address fields are copied only when they do not exist.
+        expect(script.indexOf('stat.ip!==undefined||stat.address!==undefined')).assertLargerOrEqual(0);
+      });
+    });
+
+    describe('iframePropagation', () => {
+      it('propagatesWebRtcShieldIntoChildWindows', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('typeof patchWebRtcOnWindow==="function"')).assertLargerOrEqual(0);
+        expect(script.indexOf('patchWebRtcOnWindow(win)')).assertLargerOrEqual(0);
+        expect(script.indexOf('function applyPatchToWin(win)')).assertLargerOrEqual(0);
+      });
+
+      it('propagatesNavigatorScreenAndDevicePixelRatio', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('def(nav,"userAgent",CFG.ua)')).assertLargerOrEqual(0);
+        expect(script.indexOf('def(nav,"userAgentData",UAD)')).assertLargerOrEqual(0);
+        expect(script.indexOf('def(scr,"width",CFG.screenWidth)')).assertLargerOrEqual(0);
+        expect(script.indexOf('def(win,"devicePixelRatio",CFG.devicePixelRatio)')).assertLargerOrEqual(0);
+      });
+
+      it('propagatesDateAndIntlTimezoneVirtualization', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('win.Date.prototype[dateNames[di]]=Date.prototype[dateNames[di]]'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('win.Intl.DateTimeFormat=Intl.DateTimeFormat')).assertLargerOrEqual(0);
+        expect(script.indexOf('getTimezoneOffset')).assertLargerOrEqual(0);
+      });
+
+      it('guardsContentWindowAndContentDocumentForCrossOrigin', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('HTMLIFrameElement.prototype,"contentWindow"')).assertLargerOrEqual(0);
+        expect(script.indexOf('HTMLIFrameElement.prototype,"contentDocument"')).assertLargerOrEqual(0);
+        expect(script.indexOf('d.defaultView')).assertLargerOrEqual(0);
+        // Every propagation step is locally try/caught so cross-origin
+        // property access cannot turn into a new thrown exception.
+        expect(script.indexOf('try{applyPatchToWin(w);}catch(_e){}')).assertLargerOrEqual(0);
+        expect(script.indexOf('try{if(d&&d.defaultView){applyPatchToWin(d.defaultView);}}catch(_e){}'))
+          .assertLargerOrEqual(0);
+      });
+    });
+
+    describe('toggles', () => {
+      it('webrtcOffRemovesShieldButKeepsIframePropagation', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(false));
+        expect(script.indexOf('function patchWebRtcOnWindow')).assertEqual(-1);
+        expect(script.indexOf('function guardPC')).assertEqual(-1);
+        expect(script.indexOf('safe.iceServers=[]')).assertEqual(-1);
+        // Iframe propagation is always emitted; its WebRTC call is a safe
+        // typeof guard, so it stays dormant when the shield is disabled.
+        expect(script.indexOf('function applyPatchToWin(win)')).assertLargerOrEqual(0);
+        expect(script.indexOf('typeof patchWebRtcOnWindow==="function"')).assertLargerOrEqual(0);
+      });
+
+      it('escapingRemainsIntact', 0, () => {
+        expect(escapeJsStringLiteral("it's")).assertEqual("it\\'s");
+        expect(escapeJsStringLiteral('<x>')).assertEqual('\\u003Cx\\u003E');
+      });
+    });
+  });
+}

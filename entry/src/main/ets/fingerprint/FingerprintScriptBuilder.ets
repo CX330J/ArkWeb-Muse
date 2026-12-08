@@ -547,50 +547,234 @@ function buildClientRectsJs(): string {
     + '}catch(_e){}';
 }
 
-/** WebRTC relay-only guard script. */
+/**
+ * Bulletproof WebRTC IP-leak lockdown.
+ *
+ * Emitted WITHOUT an outer try/catch on purpose: `patchWebRtcOnWindow` must
+ * be declared in the main IIFE `try{}` block so the later iframe-propagation
+ * block (strict-mode block scoping) can still see it. All risky work is
+ * guarded individually inside the function.
+ *
+ * Defense in depth, for the main window AND every same-origin iframe:
+ *  - constructor: clone config, force `iceServers=[]`,
+ *    `iceTransportPolicy='relay'`, `iceCandidatePoolSize=0`;
+ *  - `setConfiguration()`: re-force the same lock (a site cannot re-enable
+ *    STUN / `all` after construction);
+ *  - `addEventListener('icecandidate')`: drop every non-relay candidate;
+ *    `icecandidateerror` is silenced;
+ *  - `onicecandidate`: registered through the NATIVE prototype descriptor so
+ *    end-of-candidates (`ev.candidate === null`) still fires while every
+ *    non-relay candidate is dropped; the getter returns the user's own fn;
+ *  - `createOffer`/`createAnswer`/`setLocalDescription`: scrub SDP;
+ *  - `localDescription`/`currentLocalDescription`/`pendingLocalDescription`:
+ *    scrubbed getters;
+ *  - `getStats()`: drops `local-candidate`, non-relay `candidate-pair`, and
+ *    any `ip`/`address` field.
+ *
+ * `createDataChannel` is deliberately left working: sites probing WebRTC
+ * keep functioning, but no non-relay candidate or IP is ever exposed.
+ */
 function buildWebRtcGuardJs(): string {
   return ''
+    + 'function patchWebRtcOnWindow(win){'
+    + 'if(!win){return;}'
     + 'try{'
+    + 'if(win.__museRtcPatched===true){return;}'
+    + 'Object.defineProperty(win,"__museRtcPatched",{value:true,enumerable:false,configurable:false,writable:false});'
+    + '}catch(_markerErr){try{win.__museRtcPatched=true;}catch(_markerErr2){return;}}'
+    // ---- SDP scrubbers (relay candidate lines only; wildcard c= lines) ----
+    + 'function scrubSdp(sdp){'
+    + 'try{'
+    + 'if(typeof sdp!=="string"){return sdp;}'
+    + 'var lines=sdp.split(/\\r\\n|\\r|\\n/);'
+    + 'var out=[];'
+    + 'for(var i=0;i<lines.length;i++){'
+    + 'var line=lines[i];'
+    + 'if(line.indexOf("a=candidate:")===0){'
+    + 'if(line.indexOf(" typ relay")<0){continue;}'
+    + '}else if(line.indexOf("c=IN IP4 ")===0){'
+    + 'if(line.trim()!=="c=IN IP4 0.0.0.0"){line="c=IN IP4 0.0.0.0";}'
+    + '}else if(line.indexOf("c=IN IP6 ")===0){'
+    + 'if(line.trim()!=="c=IN IP6 ::"){line="c=IN IP6 ::";}'
+    + '}'
+    + 'out.push(line);'
+    + '}'
+    + 'return out.join("\\r\\n");'
+    + '}catch(_e){return sdp;}'
+    + '}'
+    + 'function scrubDesc(desc){'
+    + 'try{'
+    + 'if(!desc||typeof desc!=="object"||typeof desc.sdp!=="string"){return desc;}'
+    + 'return{type:desc.type,sdp:scrubSdp(desc.sdp)};'
+    + '}catch(_e){return desc;}'
+    + '}'
+    + 'function isLeakyCandidate(cand){'
+    + 'try{'
+    + 'if(!cand||!cand.candidate||typeof cand.candidate!=="string"){return false;}'
+    + 'if(cand.candidate.length===0){return false;}'
+    + 'return cand.candidate.indexOf(" typ relay")<0;'
+    + '}catch(_e){return false;}'
+    + '}'
     + 'function guardPC(OrigPC){'
+    + 'if(typeof OrigPC!=="function"){return OrigPC;}'
     + 'function PatchedPC(cfg,filters){'
     + 'var safe=cfg&&typeof cfg==="object"?Object.assign({},cfg):{};'
+    + 'safe.iceServers=[];'
     + 'safe.iceTransportPolicy="relay";'
+    + 'safe.iceCandidatePoolSize=0;'
     + 'var inst=new OrigPC(safe,filters);'
-    + 'function isLeaky(cand){'
-    + 'try{if(!cand||!cand.candidate||typeof cand.candidate!=="string"){return false;}'
-    + 'return cand.candidate.indexOf("typ relay")<0;}catch(_e){return false;}}'
+    // setConfiguration: cannot re-enable STUN / policy "all"
+    + 'try{'
+    + 'var origSetConfig=inst.setConfiguration;'
+    + 'if(typeof origSetConfig==="function"){'
+    + 'inst.setConfiguration=function(config){'
+    + 'var next=config&&typeof config==="object"?Object.assign({},config):{};'
+    + 'next.iceServers=[];next.iceTransportPolicy="relay";next.iceCandidatePoolSize=0;'
+    + 'return origSetConfig.call(inst,next);};'
+    + 'markNative(inst.setConfiguration);}'
+    + '}catch(_e){}'
+    // addEventListener('icecandidate') + silent icecandidateerror
+    + 'try{'
     + 'var origAddEventListener=inst.addEventListener?inst.addEventListener.bind(inst):null;'
     + 'if(origAddEventListener){'
     + 'inst.addEventListener=function(type,listener,options){'
     + 'if(type==="icecandidate"&&typeof listener==="function"){'
-    + 'var wrapped=function(ev){try{if(ev&&isLeaky(ev.candidate)){return;}}catch(_e){}return listener.call(this,ev);};'
+    + 'var wrapped=function(ev){try{if(ev&&isLeakyCandidate(ev.candidate)){return;}}catch(_e){}return listener.call(this,ev);};'
     + 'return origAddEventListener(type,wrapped,options);}'
-    + 'return origAddEventListener(type,listener,options);};}'
-    + 'var _onicecandidate=null;'
-    + 'try{Object.defineProperty(inst,"onicecandidate",{'
-    + 'get:function(){return _onicecandidate;},'
-    + 'set:function(fn){_onicecandidate=typeof fn==="function"?function(ev){try{if(ev&&isLeaky(ev.candidate)){return;}}catch(_e){}return fn.call(this,ev);}:fn;}'
-    + ',configurable:true,enumerable:true});}catch(_e){}'
+    + 'if(type==="icecandidateerror"&&typeof listener==="function"){'
+    + 'var silent=function(ev){void ev;return;};'
+    + 'return origAddEventListener(type,silent,options);}'
+    + 'return origAddEventListener(type,listener,options);};'
+    + 'markNative(inst.addEventListener);}'
+    + '}catch(_e){}'
+    // onicecandidate through the NATIVE prototype descriptor
+    + 'try{'
+    + 'var proto=OrigPC.prototype;'
+    + 'var protoDesc=proto?Object.getOwnPropertyDescriptor(proto,"onicecandidate"):null;'
+    + 'var storedHandler=null;'
+    + 'var getHandler=function(){return storedHandler;};'
+    + 'var setHandler=function(fn){'
+    + 'storedHandler=typeof fn==="function"?fn:null;'
+    + 'var wrapped=typeof fn==="function"?function(ev){try{if(ev&&isLeakyCandidate(ev.candidate)){return;}}catch(_e){}return fn.call(this,ev);}:fn;'
+    + 'if(protoDesc&&protoDesc.set){try{protoDesc.set.call(inst,wrapped);}catch(_e){}}'
+    + '};'
+    + 'markNative(getHandler);markNative(setHandler);'
+    + 'Object.defineProperty(inst,"onicecandidate",{'
+    + 'configurable:true,enumerable:true,'
+    + 'get:getHandler,set:setHandler'
+    + '});'
+    + '}catch(_e){}'
+    // createOffer / createAnswer -> scrubbed descriptor promise
+    + 'try{'
+    + 'var origCreateOffer=inst.createOffer;'
+    + 'if(typeof origCreateOffer==="function"){'
+    + 'inst.createOffer=function(){'
+    + 'var p=origCreateOffer.apply(inst,arguments);'
+    + 'if(!p||typeof p.then!=="function"){return p;}'
+    + 'return p.then(function(desc){return scrubDesc(desc);});};'
+    + 'markNative(inst.createOffer);}'
+    + '}catch(_e){}'
+    + 'try{'
+    + 'var origCreateAnswer=inst.createAnswer;'
+    + 'if(typeof origCreateAnswer==="function"){'
+    + 'inst.createAnswer=function(){'
+    + 'var p=origCreateAnswer.apply(inst,arguments);'
+    + 'if(!p||typeof p.then!=="function"){return p;}'
+    + 'return p.then(function(desc){return scrubDesc(desc);});};'
+    + 'markNative(inst.createAnswer);}'
+    + '}catch(_e){}'
+    // setLocalDescription scrubs the SDP it applies
+    + 'try{'
+    + 'var origSetLocalDescription=inst.setLocalDescription;'
+    + 'if(typeof origSetLocalDescription==="function"){'
+    + 'inst.setLocalDescription=function(desc){'
+    + 'return origSetLocalDescription.call(inst,desc?scrubDesc(desc):desc);};'
+    + 'markNative(inst.setLocalDescription);}'
+    + '}catch(_e){}'
+    // scrubbed description getters (native getters re-read, then scrub)
+    + 'try{'
+    + 'var proto2=OrigPC.prototype;'
+    + 'function defineScrubbedGetter(name){'
+    + 'try{'
+    + 'var d=proto2?Object.getOwnPropertyDescriptor(proto2,name):null;'
+    + 'if(!d||!d.get){return;}'
+    + 'var getter=function(){return scrubDesc(d.get.call(inst));};'
+    + 'markNative(getter);'
+    + 'Object.defineProperty(inst,name,{configurable:true,enumerable:true,get:getter});'
+    + '}catch(_e){}'
+    + '}'
+    + 'defineScrubbedGetter("localDescription");'
+    + 'defineScrubbedGetter("currentLocalDescription");'
+    + 'defineScrubbedGetter("pendingLocalDescription");'
+    + '}catch(_e){}'
+    // getStats(): no local-candidate / non-relay pair / raw ip|address
+    + 'try{'
+    + 'var origGetStats=inst.getStats;'
+    + 'if(typeof origGetStats==="function"){'
+    + 'inst.getStats=function(){'
+    + 'var p=origGetStats.apply(inst,arguments);'
+    + 'if(!p||typeof p.then!=="function"){return p;}'
+    + 'return p.then(function(report){'
+    + 'try{'
+    + 'if(!report||typeof report.forEach!=="function"){return report;}'
+    + 'var MapCtor=(win&&win.Map)?win.Map:Map;'
+    + 'var filtered=new MapCtor();'
+    + 'report.forEach(function(stat,key){'
+    + 'try{'
+    + 'if(!stat){return;}'
+    + 'var t=stat.type;'
+    + 'if(t==="local-candidate"){return;}'
+    + 'if(t==="candidate-pair"&&stat.candidateType&&stat.candidateType!=="relay"){return;}'
+    + 'var clean=stat;'
+    + 'if(stat.ip!==undefined||stat.address!==undefined){'
+    + 'clean={};'
+    + 'for(var k in stat){if(k!=="ip"&&k!=="address"){try{clean[k]=stat[k];}catch(_e2){}}}'
+    + '}'
+    + 'filtered.set(key,clean);'
+    + '}catch(_e){}'
+    + '});'
+    + 'return filtered;'
+    + '}catch(_e){return report;}'
+    + '});'
+    + '};'
+    + 'markNative(inst.getStats);}'
+    + '}catch(_e){}'
     + 'return inst;}'
     + 'PatchedPC.prototype=OrigPC.prototype;'
-    + 'PatchedPC.generateCertificate=OrigPC.generateCertificate;'
+    + 'try{if(OrigPC.generateCertificate){PatchedPC.generateCertificate=OrigPC.generateCertificate;}}catch(_e){}'
     + 'markNative(PatchedPC);'
+    + 'try{Object.defineProperty(PatchedPC,"name",{value:"RTCPeerConnection",enumerable:false});}catch(_e){}'
     + 'return PatchedPC;}'
-    + 'if(typeof RTCPeerConnection!=="undefined"){def(window,"RTCPeerConnection",guardPC(RTCPeerConnection));}'
-    + 'if(typeof webkitRTCPeerConnection!=="undefined"){def(window,"webkitRTCPeerConnection",guardPC(webkitRTCPeerConnection));}'
-    + '}catch(_e){}';
+    + 'try{if(typeof win.RTCPeerConnection!=="undefined"){def(win,"RTCPeerConnection",guardPC(win.RTCPeerConnection));}}catch(_e){}'
+    + 'try{if(typeof win.webkitRTCPeerConnection!=="undefined"){def(win,"webkitRTCPeerConnection",guardPC(win.webkitRTCPeerConnection));}}catch(_e){}'
+    + 'try{if(typeof win.mozRTCPeerConnection!=="undefined"){def(win,"mozRTCPeerConnection",guardPC(win.mozRTCPeerConnection));}}catch(_e){}'
+    + '}'
+    + 'try{patchWebRtcOnWindow(window);}catch(_e){}';
 }
 
-/** Cross-iframe patch propagation script. */
+/**
+ * Cross-iframe patch propagation script.
+ *
+ * Every same-origin child window receives the SAME environment as the top
+ * frame: navigator + userAgentData, screen + devicePixelRatio, the full
+ * WebRTC shield (`patchWebRtcOnWindow`), and the Date/Intl timezone
+ * virtualization. `contentWindow`/`contentDocument` property access is
+ * wrapped so any iframe the page touches (including dynamically created
+ * ones) is patched on first access. Cross-origin iframes throw on property
+ * access; every propagation step is individually try/caught so the getter
+ * itself never introduces a new throw.
+ */
 function buildIframePropagationJs(): string {
   return ''
     + 'try{'
     + 'function applyPatchToWin(win){'
     + 'try{'
     + 'if(!win||win===window){return;}'
-    + 'var g=win[GUARD];'
-    + 'if(g===true){return;}'
-    + 'Object.defineProperty(win,GUARD,{value:true,enumerable:false,configurable:false,writable:false});'
+    + 'if(win[GUARD]===true){return;}'
+    + 'try{Object.defineProperty(win,GUARD,{value:true,enumerable:false,configurable:false,writable:false});}'
+    + 'catch(_e){win[GUARD]=true;}'
+    // navigator + userAgentData
+    + 'try{'
     + 'var nav=win.navigator;'
     + 'if(nav){'
     + 'def(nav,"userAgent",CFG.ua);'
@@ -602,21 +786,49 @@ function buildIframePropagationJs(): string {
     + 'def(nav,"hardwareConcurrency",CFG.hardwareConcurrency);'
     + 'def(nav,"deviceMemory",CFG.deviceMemory);'
     + 'def(nav,"webdriver",false);'
+    + 'try{def(nav,"userAgentData",UAD);}catch(_e){}'
     + '}'
-    + 'try{def(win.navigator,"userAgentData",UAD);}catch(_e){}'
+    + '}catch(_e){}'
+    // screen + devicePixelRatio
+    + 'try{'
+    + 'var scr=win.screen;'
+    + 'if(scr){'
+    + 'def(scr,"width",CFG.screenWidth);'
+    + 'def(scr,"height",CFG.screenHeight);'
+    + 'def(scr,"availWidth",CFG.screenWidth);'
+    + 'def(scr,"availHeight",CFG.screenHeight);'
+    + 'def(scr,"colorDepth",24);'
+    + 'def(scr,"pixelDepth",24);'
+    + '}'
+    + 'def(win,"devicePixelRatio",CFG.devicePixelRatio);'
+    + '}catch(_e){}'
+    // WebRTC shield (no-op when webrtcProtectionEnabled is false)
+    + 'try{if(typeof patchWebRtcOnWindow==="function"){patchWebRtcOnWindow(win);}}catch(_e){}'
+    // Date timezone virtualization (copy the already-patched main fns; each
+    // wrapper calls this.getTime(), which resolves against the iframe realm)
+    + 'try{'
+    + 'if(win.Date&&win.Date.prototype){'
+    + 'var dateNames=["getTimezoneOffset","toString","toTimeString","toLocaleString","toLocaleDateString","toLocaleTimeString"];'
+    + 'for(var di=0;di<dateNames.length;di++){try{win.Date.prototype[dateNames[di]]=Date.prototype[dateNames[di]];}catch(_e){}}'
+    + '}'
+    + '}catch(_e){}'
+    // Intl.DateTimeFormat virtualization
+    + 'try{if(win.Intl&&typeof Intl!=="undefined"&&Intl.DateTimeFormat){win.Intl.DateTimeFormat=Intl.DateTimeFormat;}}catch(_e){}'
     + '}catch(_e){}'
     + '}'
     + 'if(typeof HTMLIFrameElement!=="undefined"&&HTMLIFrameElement.prototype){'
     + 'var origCW=Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype,"contentWindow");'
     + 'if(origCW&&origCW.get){'
-    + 'Object.defineProperty(HTMLIFrameElement.prototype,"contentWindow",{'
+    + 'try{Object.defineProperty(HTMLIFrameElement.prototype,"contentWindow",{'
     + 'get:function(){var w=origCW.get.call(this);try{applyPatchToWin(w);}catch(_e){}return w;},'
-    + 'configurable:true,enumerable:true});}'
+    + 'configurable:true,enumerable:true});}catch(_e){}'
+    + '}'
     + 'var origCD=Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype,"contentDocument");'
     + 'if(origCD&&origCD.get){'
-    + 'Object.defineProperty(HTMLIFrameElement.prototype,"contentDocument",{'
+    + 'try{Object.defineProperty(HTMLIFrameElement.prototype,"contentDocument",{'
     + 'get:function(){var d=origCD.get.call(this);try{if(d&&d.defaultView){applyPatchToWin(d.defaultView);}}catch(_e){}return d;},'
-    + 'configurable:true,enumerable:true});}'
+    + 'configurable:true,enumerable:true});}catch(_e){}'
+    + '}'
     + '}'
     + '}catch(_e){}';
 }

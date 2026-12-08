@@ -460,6 +460,48 @@ export function resetPrewarmDebounce(): void {
 }
 
 // ---------------------------------------------------------------------------
+// Fail-closed proxy gate URL policy
+// ---------------------------------------------------------------------------
+
+/** Schemes served locally by the engine — no network socket is opened. */
+const PROXY_GATE_INTERNAL_SCHEMES: Array<string> = [
+  'resource://', 'about:', 'data:', 'blob:', 'file://'
+];
+
+/**
+ * Pure fail-closed gate decision for `<Web>.onLoadIntercept`.
+ *
+ * While `proxyGateReady === false`, ANY `http://` / `https://` navigation
+ * (case-insensitive, trimmed) must be aborted so ArkWeb cannot open a
+ * socket outside the proxy tunnel and leak the real IP. Local/internal
+ * schemes (`resource://`, `about:`, `data:`, `blob:`, `file://` rawfile)
+ * never touch the network and stay allowed — this is what keeps
+ * `$rawfile('fp_selftest.html')`, `about:blank` and inline data pages
+ * working while the gate is closed.
+ *
+ * Non-web schemes (tel:/mailto:/javascript:/...) return false here and are
+ * classified afterwards by `evaluateWebViewLoadIntercept`
+ * (`javascript:` is still blocked there).
+ */
+export function shouldBlockUrlForProxyGate(rawUrl: string, proxyGateReady: boolean): boolean {
+  if (proxyGateReady) {
+    return false;
+  }
+  const trimmed: string = rawUrl.trim().toLowerCase();
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    return true;
+  }
+  for (let i = 0; i < PROXY_GATE_INTERNAL_SCHEMES.length; i++) {
+    if (trimmed.startsWith(PROXY_GATE_INTERNAL_SCHEMES[i])) {
+      return false;
+    }
+  }
+  // Unknown/non-web schemes open no direct HTTP socket; the scheme router
+  // decides their fate (dispatch or BLOCK_UNSAFE).
+  return false;
+}
+
+// ---------------------------------------------------------------------------
 // Muse origin guard + scroll-smoothness hint
 // ---------------------------------------------------------------------------
 

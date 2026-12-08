@@ -12,6 +12,8 @@ import multiSubSmartChainTest from './MultiSubSmartChainTest.test';
 import stickyHealthControllerTest from './StickyHealthControllerTest.test';
 import notificationPhaseATest from './NotificationPhaseATest.test';
 import webPerformanceTest from './WebPerformanceTest.test';
+import webLifecycleTest from './WebLifecycle.test';
+import fingerprintScriptBuilderTest from './FingerprintScriptBuilder.test';
 
 export default function testsuite() {
   contractsSmokeTest();
@@ -27,4 +29,6 @@ export default function testsuite() {
   stickyHealthControllerTest();
   notificationPhaseATest();
   webPerformanceTest();
+  webLifecycleTest();
+  fingerprintScriptBuilderTest();
 }
