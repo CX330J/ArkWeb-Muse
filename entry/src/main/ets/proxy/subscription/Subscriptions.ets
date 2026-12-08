@@ -270,9 +270,14 @@ function isGenericAirportTag(tag: string): boolean {
   return t.length === 0 || t === 'airport' || t === 'unknown' || t === 'default';
 }
 
-/** Quote a YAML scalar with double quotes (escape backslash + quote). */
+/** Quote a YAML scalar with double quotes (escape backslash, quote, breaks). */
 function quoteYamlScalar(s: string): string {
-  return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+  return '"' + s
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t') + '"';
 }
 
 /**
@@ -339,10 +344,30 @@ function findGroup(groups: Array<ProxyGroup>, name: string): ProxyGroup | null {
   return null;
 }
 
-function isBuiltinGroupTarget(name: string): boolean {
-  const upper: string = name.toUpperCase();
+/**
+ * mihomo builtin outbound names. A merged node or group carrying one of
+ * these names would shadow / resolve to the builtin (DIRECT = real-IP leak),
+ * so such names are never merged as group definitions and never resolve as
+ * group members.
+ */
+function isReservedBuiltinName(name: string): boolean {
+  const upper: string = name.trim().toUpperCase();
   return upper === 'DIRECT' || upper === 'REJECT' || upper === 'REJECT-DROP' ||
     upper === 'PASS' || upper === 'COMPATIBLE' || upper === 'GLOBAL';
+}
+
+/**
+ * Built-in mihomo targets allowed as members of a MERGED subscription group.
+ *
+ * DIRECT is deliberately absent: a merged airport group that lists DIRECT
+ * would give `muse.ai` (and every unmatched flow) a route around the proxy
+ * and leak the real device IP. GLOBAL / COMPATIBLE / PASS are excluded too:
+ * the first two can resolve to DIRECT and PASS only makes sense in rules.
+ * A group left with no members is dropped by the merge loop below.
+ */
+function isBuiltinGroupTarget(name: string): boolean {
+  const upper: string = name.toUpperCase();
+  return upper === 'REJECT' || upper === 'REJECT-DROP';
 }
 
 /**
@@ -354,7 +379,9 @@ function isBuiltinGroupTarget(name: string): boolean {
  *   BOTH `node.name` and the block's `name:` scalar line;
  * - groups are merged by name, members are remapped through the renames and
  *   dangling references (to filtered/missing nodes or dropped groups) are
- *   removed. Input data is never mutated (nodes are cloned).
+ *   removed. `DIRECT` members are stripped (an airport group must never be
+ *   able to leak the real IP) and a group left empty is dropped. Input data
+ *   is never mutated (nodes are cloned).
  *
  * Rules / rule-providers are intentionally NOT merged: providers ship
  * conflicting rule sets and this app proxies only its own WebView, so the
@@ -389,7 +416,7 @@ export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): 
     }
     for (let g = 0; g < input.data.groups.length; g++) {
       const src: ProxyGroup = input.data.groups[g];
-      if (RESERVED_GROUP_NAMES.indexOf(src.name) >= 0) {
+      if (RESERVED_GROUP_NAMES.indexOf(src.name) >= 0 || isReservedBuiltinName(src.name)) {
         continue;
       }
       let target: ProxyGroup;
@@ -420,7 +447,9 @@ export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): 
   // drop groups that became empty (mihomo rejects an empty proxies list).
   const nodeNames: Set<string> = new Set<string>();
   for (let i = 0; i < proxies.length; i++) {
-    nodeNames.add(proxies[i].name);
+    if (!isReservedBuiltinName(proxies[i].name)) {
+      nodeNames.add(proxies[i].name);
+    }
   }
   const groupNames: Set<string> = new Set<string>();
   for (let i = 0; i < groups.length; i++) {

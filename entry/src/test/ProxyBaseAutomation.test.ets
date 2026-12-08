@@ -123,6 +123,27 @@ function makeNode(name: string, server: string): ProxyNode {
   return node;
 }
 
+/** Node whose stored block carries a pre-quoted name (production shape). */
+function makeQuotedNode(name: string, server: string): ProxyNode {
+  const quotedName: string = '"' + name.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+  const node: ProxyNode = {
+    name: name,
+    type: 'vless',
+    server: server,
+    port: 443,
+    lines: ['- name: ' + quotedName, '  type: vless', '  server: ' + server,
+      '  port: 443', '  uuid: test-uuid'],
+    airport: 'test',
+    regionCode: 'US',
+    regionLabel: 'United States',
+    regionTier: 0,
+    isNativeTag: false,
+    delayMs: 0,
+    alive: true
+  };
+  return node;
+}
+
 function makeParsedData(): ParsedSubscriptionData {
   const proxies: Array<ProxyNode> = [
     makeNode('US-East-01', 'ust.example.com'),
@@ -746,8 +767,126 @@ export default function proxyBaseAutomationTest() {
       const emptyYaml: string = ConfigBuilder.buildMihomoConfig(
         makeBuildInput(emptyData, ProxyMode.STANDARD, undefined));
       expect(emptyYaml.indexOf('- name: "Muse · 出口"\n    type: select\n' +
-        '    proxies:\n      - REJECT')).assertLarger(-1);
+        '    proxies:\n      - "REJECT"')).assertLarger(-1);
       expect(emptyYaml.indexOf('MATCH,Muse · 出口"')).assertLarger(0);
+    });
+
+    it('subscriptionGroupsNeverEmitDirectAndFailClosed', 0, () => {
+      const nodes: Array<ProxyNode> = [
+        makeNode('NodeA', 'a.example.com'),
+        // Adversarial: a node literally named DIRECT must never resolve into
+        // any generated group.
+        makeNode('DIRECT', 'd.example.com')
+      ];
+      const leaky: ProxyGroup = {
+        name: 'Leaky',
+        type: 'select',
+        members: ['DIRECT', 'NodeA'],
+        now: ''
+      };
+      const onlyDirect: ProxyGroup = {
+        name: 'OnlyDirect',
+        type: 'select',
+        members: ['DIRECT'],
+        now: ''
+      };
+      // Adversarial: a subscription group named DIRECT would shadow the
+      // builtin outbound, so it is never emitted as a group definition.
+      const shadowGroup: ProxyGroup = {
+        name: 'DIRECT',
+        type: 'select',
+        members: ['NodeA'],
+        now: ''
+      };
+      const data: ParsedSubscriptionData = {
+        proxies: nodes,
+        groups: [leaky, onlyDirect, shadowGroup],
+        ruleProviders: [],
+        rules: []
+      };
+      const yaml: string = ConfigBuilder.buildMihomoConfig(
+        makeBuildInput(data, ProxyMode.STANDARD, undefined));
+
+      // The subscription group keeps its real member but NEVER DIRECT.
+      const leakyStart: number = yaml.indexOf('- name: "Leaky"');
+      expect(leakyStart).assertLarger(-1);
+      const leakySection: string = yaml.substring(leakyStart);
+      const nextGroup: number = leakySection.indexOf('- name:', 10);
+      const leakyBlock: string = nextGroup > 0
+        ? leakySection.substring(0, nextGroup) : leakySection;
+      expect(leakyBlock.indexOf('"NodeA"')).assertLarger(-1);
+      expect(leakyBlock.indexOf('DIRECT')).assertEqual(-1);
+
+      // A group that only listed DIRECT fails closed through REJECT.
+      expect(yaml.indexOf('- name: "OnlyDirect"\n    type: select\n' +
+        '    proxies:\n      - "REJECT"')).assertLarger(-1);
+      // The shadow group is not emitted at all.
+      expect(yaml.indexOf('- name: "DIRECT"')).assertEqual(-1);
+      // The DIRECT-named node never reaches the exit group.
+      const exitStart: number = yaml.indexOf('- name: "Muse · 出口"');
+      const exitSection: string = yaml.substring(exitStart,
+        yaml.indexOf('- name:', exitStart + 10));
+      expect(exitSection.indexOf('- "DIRECT"')).assertEqual(-1);
+    });
+
+    it('exitGroupListsRealNodesBeforeSubscriptionGroups', 0, () => {
+      const yaml: string = ConfigBuilder.buildMihomoConfig(
+        makeBuildInput(makeParsedData(), ProxyMode.STANDARD, undefined));
+      const exitStart: number = yaml.indexOf('- name: "Muse · 出口"');
+      expect(exitStart).assertLarger(-1);
+      const exitSection: string = yaml.substring(exitStart);
+      const nodeIdx: number = exitSection.indexOf('- "US-East-01"');
+      const groupIdx: number = exitSection.indexOf('- "Nodes"');
+      expect(nodeIdx).assertLarger(-1);
+      expect(groupIdx).assertLarger(-1);
+      // Concrete nodes are the default pick, never an airport-controlled group.
+      expect(nodeIdx).assertLess(groupIdx);
+    });
+
+    it('quotesSpecialCharacterGroupNamesAndMembers', 0, () => {
+      const trickyName: string = 'US, West #1: [LA] "edge"';
+      const trickyGroup: string = 'Pool, A #1: [x] "q"';
+      const group: ProxyGroup = {
+        name: trickyGroup,
+        type: 'select',
+        members: [trickyName],
+        now: ''
+      };
+      const data: ParsedSubscriptionData = {
+        proxies: [makeQuotedNode(trickyName, 'tricky.example.com')],
+        groups: [group],
+        ruleProviders: [],
+        rules: []
+      };
+      const yaml: string = ConfigBuilder.buildMihomoConfig(
+        makeBuildInput(data, ProxyMode.STANDARD, undefined));
+      // Group name + member survive as properly escaped double-quoted scalars.
+      expect(yaml.indexOf('- name: "Pool, A #1: [x] \\"q\\""')).assertLarger(-1);
+      expect(yaml.indexOf('- "US, West #1: [LA] \\"edge\\""')).assertLarger(-1);
+    });
+
+    it('rewriteChainGroupKeepsCommasInsideQuotedMembers', 0, () => {
+      // A quoted member carrying `,`, `#`, `:`, `[`, `]` and `"` must survive
+      // the ConfigBuilder rewrite of the composer's exit-group block intact.
+      const trickyChain: string = 'Webshare | a | US, West #1: [LA] "edge"';
+      const quotedChain: string = '"' + trickyChain
+        .replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+      const chain: ChainConfigInjection = makeChainInjection();
+      chain.extraGroupsYaml = [
+        '- name: "Muse · 链式出口"',
+        '  type: select',
+        '  proxies: ["自动容灾优选", ' + quotedChain + ']'
+      ];
+      const yaml: string = ConfigBuilder.buildMihomoConfig(
+        makeBuildInput(makeParsedData(), ProxyMode.CHAINED, chain));
+      const exitStart: number = yaml.indexOf('- name: "Muse · 链式出口"');
+      expect(exitStart).assertLarger(-1);
+      const exitSection: string = yaml.substring(exitStart);
+      const proxiesStart: number = exitSection.indexOf('proxies:');
+      const proxiesEnd: number = exitSection.indexOf('\n', proxiesStart);
+      const proxiesLine: string = exitSection.substring(proxiesStart, proxiesEnd);
+      expect(proxiesLine).assertEqual('proxies: ["自动容灾优选", ' +
+        '"Webshare | a | US, West #1: [LA] \\"edge\\"", "Muse · 自动选择"]');
     });
 
     it('museIsPinnedBeforeSubscriptionRules', 0, () => {
