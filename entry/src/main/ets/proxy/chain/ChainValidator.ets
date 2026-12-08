@@ -3,8 +3,9 @@
  *
  * Ports the OpenWrt validity invariants (analysis-openwrt.md §2.1.5) plus
  * the dangling-reference defect the source project actually had
- * (§2.1.2 warning: template referenced `Webshare-Upstream` which existed
- * nowhere — the port MUST assert reference integrity instead of copying it).
+ * (§2.1.2 warning: the template referenced a landing-upstream proxy that
+ * existed nowhere — the port MUST assert reference integrity instead of
+ * copying it).
  *
  * Invariants:
  * 1. Landing server non-empty, port in 1..65535, protocol HTTP/SOCKS5/VLESS/TROJAN.

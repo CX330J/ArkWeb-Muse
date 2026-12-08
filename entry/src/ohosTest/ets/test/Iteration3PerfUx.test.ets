@@ -10,7 +10,8 @@
  *  - loading-screen init-recovery predicate (`!initialized && error`);
  *  - unified caption / pill contrast >= 4.5:1 in light and dark mode;
  *  - ProxyUiColors neutral tokens delegate to DesignTokens;
- *  - dual-mode hero labels (普通 · Clash / 链式出口 · Webshare / 直连);
+ *  - dual-mode hero labels (普通 · Clash / 链式出口 / 直连), with a
+ *    user-configured landing name appended dynamically;
  *  - injected web scripts attach no scroll listeners and keep the title
  *    MutationObserver targeted + debounced.
  *
@@ -353,8 +354,17 @@ export default function iteration3PerfUxTest() {
         // RUNNING: the two first-class dual modes are explicit.
         expect(heroModeLabel(ProxyMode.STANDARD, ProxyRuntimeState.RUNNING, false))
           .assertEqual('普通 · Clash');
+        // No personal brand is hardcoded: without a landing name the pill is
+        // the clean `链式出口`; a user-configured name is appended.
         expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true))
-          .assertEqual('链式出口 · Webshare');
+          .assertEqual('链式出口');
+        expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true,
+          'Webshare')).assertEqual('链式出口 · Webshare');
+        expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true,
+          '美国家宽')).assertEqual('链式出口 · 美国家宽');
+        // The neutral default never produces a noisy suffix.
+        expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true,
+          '落地出口')).assertEqual('链式出口');
         expect(heroModeLabel(ProxyMode.DIRECT, ProxyRuntimeState.RUNNING, false))
           .assertEqual('直连');
         // Idle with a configured chain must NEVER degrade to 直连.

@@ -949,7 +949,7 @@ export default function multiSubSmartChainTest() {
       // ChainBuilder transit/landing scalars: quoted and escape-safe.
       expect(yaml.indexOf('- name: "前置 | 机场A | US, West #1: [LA] \\"edge\\""'))
         .assertLarger(-1);
-      expect(yaml.indexOf('- name: "Webshare | 机场A | US, West #1: [LA] \\"edge\\""'))
+      expect(yaml.indexOf('- name: "exit | 机场A | US, West #1: [LA] \\"edge\\""'))
         .assertLarger(-1);
       expect(yaml.indexOf('password: "p#1: \\"s\\""')).assertLarger(-1);
       expect(yaml.indexOf('dialer-proxy: "前置 | 机场A | US, West #1: [LA] \\"edge\\""'))
@@ -1271,7 +1271,7 @@ export default function multiSubSmartChainTest() {
       // the innermost embedded airport (ExampleAirport2) + stripped label.
       expect(out.pairs[0].airport).assertEqual('ExampleAirport');
       expect(out.pairs[0].transitName).assertEqual('前置 | ExampleAirport2 | 台湾1');
-      expect(out.pairs[0].chainName).assertEqual('Webshare | ExampleAirport2 | 台湾1');
+      expect(out.pairs[0].chainName).assertEqual('exit | ExampleAirport2 | 台湾1');
       expect(out.validationIssues.length).assertEqual(0);
     });
 
