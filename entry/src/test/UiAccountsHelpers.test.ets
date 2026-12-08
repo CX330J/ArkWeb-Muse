@@ -12,6 +12,8 @@ import {
   validateMobileFingerprintDraft
 } from '../main/ets/ui/accounts/FingerprintDetailSheet';
 import { getPalette, Palette, proxyStateColor, proxyStateLabel } from '../main/ets/ui/theme/DesignTokens';
+import { accountMetaText, activePillBackground } from '../main/ets/ui/accounts/AccountCard';
+import { contrastRatio } from '../main/ets/ui/proxy/ProxyUiModels';
 import { MobileUsFingerprint, SecChBrandVersion } from '../main/ets/contracts/ProfileContracts';
 import { ProxyMode, ProxyRuntimeState } from '../main/ets/contracts/ProxyContracts';
 
@@ -338,6 +340,21 @@ export default function uiAccountsHelpersTest() {
       expect(ProxyMode.DIRECT).assertEqual('direct');
       expect(ProxyMode.STANDARD).assertEqual('standard');
       expect(ProxyMode.CHAINED).assertEqual('chained');
+    });
+
+    // ---------- AccountCard metadata / active pill ----------
+
+    it('accountMetaText_isChineseAndSessionAware', 0, () => {
+      expect(accountMetaText('Pixel 9 Pro', 0)).assertEqual('Pixel 9 Pro · 无会话');
+      expect(accountMetaText('Pixel 9 Pro', 3)).assertEqual('Pixel 9 Pro · 3 条 Cookie');
+      expect(accountMetaText('  ', 0)).assertEqual('未知机型 · 无会话');
+      // The old English `0 Cookies` phrasing must never come back.
+      expect(accountMetaText('Pixel 9 Pro', 0).indexOf('Cookies') < 0).assertTrue();
+    });
+
+    it('accountActivePillMeetsAaInBothModes', 0, () => {
+      expect(contrastRatio('#FFFFFF', activePillBackground(false)) >= 4.5).assertTrue();
+      expect(contrastRatio('#FFFFFF', activePillBackground(true)) >= 4.5).assertTrue();
     });
   });
 }

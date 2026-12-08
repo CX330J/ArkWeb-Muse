@@ -214,6 +214,21 @@ export class ProxyUiColors {
     return ProxyUiColors.palette(dark).bgElevated;
   }
 
+  /** Recessed track behind the elevated HarmonyOS 7 segmented bar. */
+  static segmentedTrack(dark: boolean): string {
+    return dark ? '#1A1E26' : '#ECEEF3';
+  }
+
+  /** Elevated active-segment surface (never solid brand blue). */
+  static segmentedActiveSurface(dark: boolean): string {
+    return dark ? '#2C3340' : '#FFFFFF';
+  }
+
+  /** Hairline outline that keeps the dark-mode active segment crisp. */
+  static segmentedActiveBorder(dark: boolean): string {
+    return '#3B4454';
+  }
+
   /** Chip resting text. */
   static chipRestText(dark: boolean): string {
     return dark ? '#C8CDD5' : '#374151';

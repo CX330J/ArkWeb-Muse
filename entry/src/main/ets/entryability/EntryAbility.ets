@@ -542,22 +542,17 @@ export default class EntryAbility extends UIAbility {
   // ==================== Window chrome ====================
 
   /**
-   * Pre-first-frame chrome: edge-to-edge layout, dark-mode window background
-   * (no white flash), visible adaptive status bar, hidden bottom gesture
-   * indicator (小白条), hidden window decor.
+   * Pre-first-frame chrome: edge-to-edge layout, visible adaptive status bar,
+   * hidden bottom gesture indicator (小白条).
    *
-   * setWindowLayoutFullScreen(true) + applySystemBars() keep the top status
-   * bar visible so the camera punch-hole row is cleanly occupied by system
-   * chrome and can never overlap the muse.ai logo, while the bottom gesture
-   * indicator is hidden so the Web host owns the full bottom edge.
+   * Window-surface calls (`setWindowBackgroundColor` / `setWindowDecorVisible`)
+   * are deferred until `contentLoaded` is true: invoking them before
+   * `loadContent` completes throws WINDOW_STATE_ABNORMAL (1300002) into
+   * hilog on every cold start. The loadContent callback re-invokes this
+   * method after setting `contentLoaded`, so both still apply before the
+   * first visible frame.
    */
   private applyWindowChrome(windowClass: window.Window): void {
-    const isDark: boolean = this.resolveIsDarkMode();
-    try {
-      windowClass.setWindowBackgroundColor(isDark ? '#111317' : '#FFFFFF');
-    } catch (err) {
-      appLogger.errorObject(TAG, 'setWindowBackgroundColor exception', err as Object);
-    }
     try {
       windowClass.setWindowLayoutFullScreen(true)
         .catch((err: BusinessError) => {
@@ -569,7 +564,24 @@ export default class EntryAbility extends UIAbility {
     // Adaptive immersive: keep the status bar (it hosts the punch-hole row)
     // and hide only the bottom gesture indicator (小白条).
     this.applySystemBars(windowClass);
-    this.applySystemBarProperties(windowClass, isDark);
+    this.applySystemBarProperties(windowClass, this.resolveIsDarkMode());
+    if (!this.contentLoaded) {
+      return;
+    }
+    this.applyWindowSurfaceChrome(windowClass);
+  }
+
+  /**
+   * Window-surface-only chrome. Valid strictly AFTER `loadContent` completes;
+   * every call is wrapped so a rejected window API can never crash startup.
+   */
+  private applyWindowSurfaceChrome(windowClass: window.Window): void {
+    const isDark: boolean = this.resolveIsDarkMode();
+    try {
+      windowClass.setWindowBackgroundColor(isDark ? '#111317' : '#FFFFFF');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setWindowBackgroundColor exception', err as Object);
+    }
     // Hide the system-drawn window decor (title bar) — it overlaps the
     // status bar row on phones and is meaningless for a full-bleed web host.
     try {
@@ -665,10 +677,14 @@ export default class EntryAbility extends UIAbility {
     if (windowClass === null) {
       return;
     }
-    try {
-      windowClass.setWindowBackgroundColor(isDark ? '#111317' : '#FFFFFF');
-    } catch (err) {
-      appLogger.errorObject(TAG, 'setWindowBackgroundColor (config) exception', err as Object);
+    // The window surface does not exist before loadContent completes; skip
+    // the background call (1300002) and only sync the system-bar ink.
+    if (this.contentLoaded) {
+      try {
+        windowClass.setWindowBackgroundColor(isDark ? '#111317' : '#FFFFFF');
+      } catch (err) {
+        appLogger.errorObject(TAG, 'setWindowBackgroundColor (config) exception', err as Object);
+      }
     }
     this.applySystemBarProperties(windowClass, isDark);
   }

@@ -361,6 +361,14 @@ export struct SmartFilterPanel {
             this.filterConfig.preferredRegions.length === 0, PREF_NONE)
         }
         .width('100%')
+
+        Text('用于普通 Clash 模式与智能筛选；链式模式中转自动遵循 OpenWrt 邻近优先（港/台/日/韩/新）')
+          .fontSize(11)
+          .lineHeight(16)
+          .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
@@ -374,15 +382,26 @@ export struct SmartFilterPanel {
         }
       })
 
-      PrimaryButton({
-        label: this.saving ? '保存中…' : '保存偏好',
-        isEnabled: !this.saving,
-        onButtonClick: () => {
+      // Secondary tinted action: the ONE bold blue CTA in this panel is
+      // `一键智能筛选` above, so saving preferences must not compete.
+      Button(this.saving ? '保存中…' : '保存偏好')
+        .fontSize(13)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.saving ? ProxyUiColors.textSecondary(this.darkMode)
+          : ProxyUiColors.primary(this.darkMode))
+        .backgroundColor(this.saving ? ProxyUiColors.divider(this.darkMode)
+          : ProxyUiColors.primarySoft(this.darkMode))
+        .borderRadius(10)
+        .height(38)
+        .width('100%')
+        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+        .enabled(!this.saving)
+        .accessibilityText('保存筛选偏好' + (this.saving ? '，保存中' : ''))
+        .onClick(() => {
           this.flushPendingEdits();
           this.emitConfig();
           this.onSave();
-        }
-      })
+        })
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)

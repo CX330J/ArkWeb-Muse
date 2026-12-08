@@ -51,7 +51,11 @@ import {
   delayStatusColor,
   readableForegroundOn
 } from '../../../main/ets/ui/proxy/ProxyUiModels';
-import { heroModeLabel } from '../../../main/ets/ui/proxy/ProxyTabView';
+import {
+  heroModeColor,
+  heroModeLabel,
+  heroModePillBackground
+} from '../../../main/ets/ui/proxy/ProxyTabView';
 import {
   HOVER_FIX_JS,
   SCROLL_PERF_JS,
@@ -332,10 +336,55 @@ export default function iteration3PerfUxTest() {
       });
 
       it('dualModeHeroLabels', 0, () => {
-        expect(heroModeLabel(ProxyMode.STANDARD, false)).assertEqual('普通 · Clash');
-        expect(heroModeLabel(ProxyMode.CHAINED, true)).assertEqual('链式出口 · Webshare');
-        expect(heroModeLabel(ProxyMode.DIRECT, false)).assertEqual('直连');
-        expect(heroModeLabel(ProxyMode.DIRECT, true)).assertEqual('直连 · 链式未启用');
+        // RUNNING: the two first-class dual modes are explicit.
+        expect(heroModeLabel(ProxyMode.STANDARD, ProxyRuntimeState.RUNNING, false))
+          .assertEqual('普通 · Clash');
+        expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true))
+          .assertEqual('链式出口 · Webshare');
+        expect(heroModeLabel(ProxyMode.DIRECT, ProxyRuntimeState.RUNNING, false))
+          .assertEqual('直连');
+        // Idle with a configured chain must NEVER degrade to 直连.
+        expect(heroModeLabel(ProxyMode.DIRECT, ProxyRuntimeState.IDLE, true))
+          .assertEqual('链式待启');
+        expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.IDLE, false))
+          .assertEqual('链式待启');
+        expect(heroModeLabel(ProxyMode.STANDARD, ProxyRuntimeState.IDLE, false))
+          .assertEqual('普通代理');
+        expect(heroModeLabel(ProxyMode.DIRECT, ProxyRuntimeState.IDLE, false))
+          .assertEqual('直连');
+      });
+
+      it('dualModeHeroPillColors', 0, () => {
+        // Chained = amber-soft, standard = blue-soft, direct = neutral.
+        expect(heroModePillBackground(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true, false))
+          .assertEqual(ProxyUiColors.warnSoft(false));
+        expect(heroModePillBackground(ProxyMode.CHAINED, ProxyRuntimeState.IDLE, true, true))
+          .assertEqual(ProxyUiColors.warnSoft(true));
+        expect(heroModePillBackground(ProxyMode.STANDARD, ProxyRuntimeState.RUNNING, false, false))
+          .assertEqual(ProxyUiColors.primarySoft(false));
+        expect(heroModePillBackground(ProxyMode.DIRECT, ProxyRuntimeState.RUNNING, false, false))
+          .assertEqual(ProxyUiColors.chipRest(false));
+        // Ink matches the fill family in both themes.
+        expect(heroModeColor(ProxyMode.CHAINED, ProxyRuntimeState.IDLE, true, false))
+          .assertEqual(ProxyUiColors.warn(false));
+        expect(heroModeColor(ProxyMode.STANDARD, ProxyRuntimeState.RUNNING, false, true))
+          .assertEqual(ProxyUiColors.primary(true));
+        expect(heroModeColor(ProxyMode.DIRECT, ProxyRuntimeState.RUNNING, false, true))
+          .assertEqual(ProxyUiColors.textTertiary(true));
+      });
+
+      it('segmentedBarNeutralTokens', 0, () => {
+        // Recessed track + elevated active surface (never solid brand blue).
+        expect(ProxyUiColors.segmentedTrack(false)).assertEqual('#ECEEF3');
+        expect(ProxyUiColors.segmentedTrack(true)).assertEqual('#1A1E26');
+        expect(ProxyUiColors.segmentedActiveSurface(false)).assertEqual('#FFFFFF');
+        expect(ProxyUiColors.segmentedActiveSurface(true)).assertEqual('#2C3340');
+        expect(ProxyUiColors.segmentedActiveBorder(true)).assertEqual('#3B4454');
+        // Active-segment ink stays WCAG AA on the elevated surface.
+        expect(contrastRatio(ProxyUiColors.text(false),
+          ProxyUiColors.segmentedActiveSurface(false)) >= 4.5).assertTrue();
+        expect(contrastRatio(ProxyUiColors.text(true),
+          ProxyUiColors.segmentedActiveSurface(true)) >= 4.5).assertTrue();
       });
     });
 

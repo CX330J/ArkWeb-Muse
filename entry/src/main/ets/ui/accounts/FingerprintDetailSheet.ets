@@ -312,7 +312,11 @@ export struct FingerprintDetailSheet {
   /** Called to open the fingerprint self-test page. */
   onOpenSelfTest: () => void = (): void => {
   };
-  /** Called to close without saving. */
+  /**
+   * Retained for host compatibility. The sheet no longer draws its own close
+   * button — the host's bindSheet header + swipe-down dismiss are the single
+   * close affordance, so the M1 summary card carries no duplicate `×`.
+   */
   onCancel: () => void = (): void => {
   };
 
@@ -645,19 +649,6 @@ export struct FingerprintDetailSheet {
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
         .margin({ left: SPACE_MD })
-
-        Text('✕')
-          .fontSize(14)
-          .fontColor(this.palette().textMuted)
-          .textAlign(TextAlign.Center)
-          .width(30)
-          .height(30)
-          .borderRadius(15)
-          .backgroundColor(this.palette().bgElevated)
-          .onClick((): void => {
-            this.onCancel();
-          })
-          .accessibilityText('关闭指纹详情')
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)

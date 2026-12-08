@@ -47,10 +47,11 @@ import { clampFabTop, pillRingColor, pillRouteSummary } from '../main/ets/ui/she
 import {
   ProxyTabView,
   defaultSnapshot,
+  heroModeColor,
   heroModeLabel,
+  heroModePillBackground,
   heroNodeText,
-  modeLabel,
-  modePillBackground
+  modeLabel
 } from '../main/ets/ui/proxy/ProxyTabView';
 import { AdvancedProxyTabView } from '../main/ets/ui/advanced/AdvancedProxyTabView';
 import {
@@ -696,23 +697,34 @@ export default function uiProxyAdvancedHelpersTest() {
       expect(modeLabel(ProxyMode.CHAINED)).assertEqual('链式出口');
       expect(modeLabel(ProxyMode.STANDARD)).assertEqual('普通');
       expect(modeLabel(ProxyMode.DIRECT)).assertEqual('直连');
-      // Dual-mode hero labels: Clash vs Webshare are explicit.
-      expect(heroModeLabel(ProxyMode.STANDARD, false)).assertEqual('普通 · Clash');
-      expect(heroModeLabel(ProxyMode.STANDARD, true)).assertEqual('普通 · Clash');
-      expect(heroModeLabel(ProxyMode.CHAINED, false)).assertEqual('链式出口 · Webshare');
-      expect(heroModeLabel(ProxyMode.CHAINED, true)).assertEqual('链式出口 · Webshare');
-      // 直连 only when no chain is configured; a saved-but-idle chain is explicit.
-      expect(heroModeLabel(ProxyMode.DIRECT, false)).assertEqual('直连');
-      expect(heroModeLabel(ProxyMode.DIRECT, true)).assertEqual('直连 · 链式未启用');
+      // Dual-mode hero labels: Clash vs Webshare are explicit while running.
+      expect(heroModeLabel(ProxyMode.STANDARD, ProxyRuntimeState.RUNNING, false))
+        .assertEqual('普通 · Clash');
+      expect(heroModeLabel(ProxyMode.STANDARD, ProxyRuntimeState.RUNNING, true))
+        .assertEqual('普通 · Clash');
+      expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, false))
+        .assertEqual('链式出口 · Webshare');
+      expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true))
+        .assertEqual('链式出口 · Webshare');
+      // Idle: a configured chain reads 链式待启, NEVER 直连.
+      expect(heroModeLabel(ProxyMode.DIRECT, ProxyRuntimeState.IDLE, false)).assertEqual('直连');
+      expect(heroModeLabel(ProxyMode.DIRECT, ProxyRuntimeState.IDLE, true)).assertEqual('链式待启');
+      expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.IDLE, false)).assertEqual('链式待启');
+      expect(heroModeLabel(ProxyMode.STANDARD, ProxyRuntimeState.IDLE, false))
+        .assertEqual('普通代理');
       // CHAINED gets the amber soft pill; STANDARD blue soft; DIRECT neutral.
-      expect(modePillBackground(ProxyMode.CHAINED, false))
+      expect(heroModePillBackground(ProxyMode.CHAINED, ProxyRuntimeState.IDLE, true, false))
         .assertEqual(ProxyUiColors.warnSoft(false));
-      expect(modePillBackground(ProxyMode.CHAINED, true))
+      expect(heroModePillBackground(ProxyMode.CHAINED, ProxyRuntimeState.IDLE, true, true))
         .assertEqual(ProxyUiColors.warnSoft(true));
-      expect(modePillBackground(ProxyMode.STANDARD, false))
+      expect(heroModePillBackground(ProxyMode.STANDARD, ProxyRuntimeState.RUNNING, false, false))
         .assertEqual(ProxyUiColors.primarySoft(false));
-      expect(modePillBackground(ProxyMode.DIRECT, false))
+      expect(heroModePillBackground(ProxyMode.DIRECT, ProxyRuntimeState.RUNNING, false, false))
         .assertEqual(ProxyUiColors.chipRest(false));
+      expect(heroModeColor(ProxyMode.CHAINED, ProxyRuntimeState.IDLE, true, true))
+        .assertEqual(ProxyUiColors.warn(true));
+      expect(heroModeColor(ProxyMode.STANDARD, ProxyRuntimeState.RUNNING, false, false))
+        .assertEqual(ProxyUiColors.primary(false));
     });
 
     it('heroNodeTextNeverDirectWhenChained', 0, () => {

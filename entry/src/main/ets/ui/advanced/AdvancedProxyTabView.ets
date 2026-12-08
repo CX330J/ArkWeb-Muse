@@ -85,9 +85,8 @@ export struct AdvancedProxyTabView {
           selectedValue: this.subTab === AdvancedSubTab.CHAINED ? 'chained' : 'filter',
           barHeight: 36,
           segmentFontSize: 13,
-          // Same neutral elevated pill as the hub's top tab switcher, so
-          // navigation-level bars never clash with blue action buttons.
-          neutralActive: true,
+          // Navigation-level bar: the shared elevated neutral style keeps it
+          // from clashing with the blue action buttons below.
           onSelect: (value: string) => {
             this.subTab = value === 'chained' ? AdvancedSubTab.CHAINED : AdvancedSubTab.SMART_FILTER;
           }

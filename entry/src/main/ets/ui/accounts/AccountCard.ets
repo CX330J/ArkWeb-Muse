@@ -20,6 +20,27 @@ import {
   getPalette
 } from '../theme/DesignTokens';
 
+/**
+ * One concise Chinese metadata line: `Pixel 9 Pro · 3 条 Cookie` or
+ * `Pixel 9 Pro · 无会话`. Never leaks the old English `0 Cookies` phrasing.
+ */
+export function accountMetaText(deviceModel: string, cookieCount: number): string {
+  const model: string = deviceModel.trim().length > 0 ? deviceModel.trim() : '未知机型';
+  if (cookieCount > 0) {
+    return model + ' · ' + cookieCount.toString() + ' 条 Cookie';
+  }
+  return model + ' · 无会话';
+}
+
+/**
+ * 当前 pill fill. The dark-mode accent `#3B82F6` only reaches ~3.7:1 against
+ * white 11sp text; the deeper `#2563EB` keeps the pill >= 4.5:1 (WCAG AA)
+ * while staying visually on the same blue accent ramp.
+ */
+export function activePillBackground(isDark: boolean): string {
+  return isDark ? '#2563EB' : '#0A59F7';
+}
+
 @Component
 export struct AccountCard {
   /** The account this card renders. */
@@ -106,7 +127,7 @@ export struct AccountCard {
                 .fontColor('#FFFFFF')
                 .padding({ left: 6, right: 6, top: 1, bottom: 1 })
                 .borderRadius(8)
-                .backgroundColor(this.palette().accent)
+                .backgroundColor(activePillBackground(this.isDark))
                 .margin({ left: SPACE_SM })
                 .accessibilityText('当前使用中的账号')
             }
@@ -116,8 +137,7 @@ export struct AccountCard {
 
           // One concise metadata line — fingerprint hash & timezone live in
           // the Fingerprint Detail sheet, not on the list card.
-          Text('🇺🇸 ' + this.profile.fingerprint.deviceModel + ' · ' +
-            this.profile.cookieCount.toString() + ' 个 Cookie')
+          Text(accountMetaText(this.profile.fingerprint.deviceModel, this.profile.cookieCount))
             .fontSize(12)
             .fontColor(this.palette().textSecondary)
             .maxLines(1)
@@ -156,7 +176,7 @@ export struct AccountCard {
     }
     .width('100%')
     .constraintSize({ minHeight: 60 })
-    .padding({ top: 8, bottom: 8, left: 8, right: 6 })
+    .padding({ top: 8, bottom: 8, left: 8, right: 8 })
     .borderRadius(CARD_RADIUS)
     .backgroundColor(this.isActive ? this.palette().bgElevated : this.palette().bgCard)
     .border({

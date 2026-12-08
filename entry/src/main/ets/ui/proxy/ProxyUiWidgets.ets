@@ -75,9 +75,14 @@ export class SegmentOption {
  * Crisp single-row segmented control. Renders N equal-width segments inside a
  * recessed track so labels never wrap or orphan onto a second row.
  *
+ * HarmonyOS 7 neutral segmented style: the active segment is an ELEVATED CARD
+ * surface (white with a soft shadow in light mode, `#2C3340` with a hairline
+ * outline in dark mode) with primary ink — solid brand blue is reserved for
+ * primary CTAs, so a segmented bar never competes with `保存配置` /
+ * `一键智能筛选` for attention.
+ *
  * `barHeight` is the total track height; each segment is `barHeight - 6`
- * (3vp track inset). The active segment is either the blue accent or, with
- * `neutralActive`, a subtle elevated surface (for neutral tab switchers).
+ * (3vp track inset).
  */
 @Component
 export struct SegmentedBar {
@@ -85,7 +90,6 @@ export struct SegmentedBar {
   @Prop @Watch('onSelectedPropChanged') selectedValue: string = '';
   @Prop barHeight: number = 36;
   @Prop segmentFontSize: number = 12;
-  @Prop neutralActive: boolean = false;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onSelect: (value: string) => void = (value: string): void => {
   };
@@ -145,34 +149,23 @@ export struct SegmentedBar {
   }
 
   private trackColor(): string {
-    if (this.darkMode) {
-      return '#15181D';
-    }
-    // Navigation switchers sit on a slightly cooler track than the
-    // selection-level accent bars, matching ControlHubSheet's top tabs.
-    return this.neutralActive ? '#E9EDF2' : '#ECEEF2';
+    return ProxyUiColors.segmentedTrack(this.darkMode);
   }
 
   private activeBackground(): string {
-    if (this.neutralActive) {
-      return this.darkMode ? '#272D38' : '#FFFFFF';
-    }
-    return ProxyUiColors.chipSelected(this.darkMode);
+    return ProxyUiColors.segmentedActiveSurface(this.darkMode);
   }
 
   private activeTextColor(): string {
-    if (this.neutralActive) {
-      return ProxyUiColors.text(this.darkMode);
-    }
-    return '#FFFFFF';
+    return ProxyUiColors.text(this.darkMode);
   }
 
-  /** Subtle elevated-thumb shadow for neutral nav pills in light mode only. */
+  /** Soft elevated-thumb shadow for the active pill in light mode only. */
   private segmentShadow(isActive: boolean): ShadowOptions {
-    if (!isActive || !this.neutralActive || this.darkMode) {
+    if (!isActive || this.darkMode) {
       return { radius: 0, color: '#00000000' };
     }
-    return { radius: 6, color: '#14000000', offsetX: 0, offsetY: 2 };
+    return { radius: 4, color: '#14000000', offsetX: 0, offsetY: 1 };
   }
 
   build() {
@@ -180,13 +173,16 @@ export struct SegmentedBar {
       ForEach(this.options, (option: SegmentOption) => {
         Text(option.label)
           .fontSize(this.segmentFontSize)
-          .fontWeight(this.effectiveSelected() === option.value
-            ? FontWeight.Medium : FontWeight.Normal)
+          .fontWeight(this.effectiveSelected() === option.value ? 600 : 500)
           .fontColor(this.effectiveSelected() === option.value ? this.activeTextColor()
             : ProxyUiColors.textSecondary(this.darkMode))
           .backgroundColor(this.effectiveSelected() === option.value
             ? this.activeBackground() : Color.Transparent)
           .borderRadius(8)
+          .border({
+            width: this.effectiveSelected() === option.value && this.darkMode ? 0.5 : 0,
+            color: ProxyUiColors.segmentedActiveBorder(this.darkMode)
+          })
           .shadow(this.segmentShadow(this.effectiveSelected() === option.value))
           .height(this.segmentHeight())
           .layoutWeight(1)
@@ -547,6 +543,9 @@ export struct PrimaryButton {
   @Prop isEnabled: boolean = true;
   /** Optional destructive styling (e.g. 停止筛选). */
   @Prop danger: boolean = false;
+  /** Optional size overrides for taller sheet-level CTAs (defaults 36 / 8). */
+  @Prop buttonHeight: number = 36;
+  @Prop buttonRadius: number = 8;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onButtonClick: () => void = () => {};
 
@@ -575,8 +574,8 @@ export struct PrimaryButton {
       .fontWeight(FontWeight.Medium)
       .fontColor(this.resolvedForegroundColor())
       .backgroundColor(this.resolvedBackgroundColor())
-      .borderRadius(8)
-      .height(36)
+      .borderRadius(this.buttonRadius)
+      .height(this.buttonHeight)
       .width('100%')
       .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
       .enabled(this.isEnabled)

@@ -18,10 +18,10 @@ import {
   isProxyUiDark
 } from './ProxyUiModels';
 import {
-  MIN_TOUCH_VP,
   ErrorBanner,
   PrimaryButton,
-  FilterChip
+  SegmentedBar,
+  SegmentOption
 } from './ProxyUiWidgets';
 import { CARD_BORDER, CARD_RADIUS } from '../theme/DesignTokens';
 
@@ -30,6 +30,12 @@ enum AddSourceKind {
   URL = 'url',
   PASTE = 'paste'
 }
+
+/** Full-width source selector segments for the add form. */
+const SUBSCRIPTION_SOURCE_SEGMENTS: Array<SegmentOption> = [
+  new SegmentOption(AddSourceKind.URL, '订阅链接 (Clash)'),
+  new SegmentOption(AddSourceKind.PASTE, '粘贴配置 / 节点')
+];
 
 /** Safety window after which a refresh spinner clears (ms). */
 const REFRESH_SPINNER_TIMEOUT_MS: number = 6000;
@@ -371,133 +377,143 @@ export struct SubscriptionSheet {
 
       Scroll() {
         Column({ space: 12 }) {
-          // Existing subscription cards (one-line merged-pool hint, no subtitle)
-          Text(this.subscriptions.length > 0
-            ? '已保存订阅 · 共 ' + this.totalPooledNodeCount().toString() + ' 节点自动冗余'
-            : '已保存订阅')
-            .fontSize(15)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(ProxyUiColors.text(this.darkMode))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          // Saved subscriptions — one left-aligned elevated card.
+          Column({ space: 10 }) {
+            Text(this.subscriptions.length > 0
+              ? '已保存订阅 · 共 ' + this.totalPooledNodeCount().toString() + ' 节点自动冗余'
+              : '已保存订阅')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(ProxyUiColors.text(this.darkMode))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
 
-          if (this.subscriptions.length === 0) {
-            Text('暂无订阅')
-              .fontSize(13)
-              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
-          } else {
-            ForEach(this.subscriptions, (record: SubscriptionRecord) => {
-              this.subscriptionCard(record)
-            }, (record: SubscriptionRecord) => record.id + '_' + record.nodeCount.toString()
-              + '_' + (record.id === this.activeSubscriptionId ? 'a' : 'i')
-              + '_' + (record.id === this.refreshingId ? 'r' : 'i')
-              + '_' + record.name)
+            if (this.subscriptions.length === 0) {
+              Text('暂无订阅')
+                .fontSize(13)
+                .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+            } else {
+              ForEach(this.subscriptions, (record: SubscriptionRecord) => {
+                this.subscriptionCard(record)
+              }, (record: SubscriptionRecord) => record.id + '_' + record.nodeCount.toString()
+                + '_' + (record.id === this.activeSubscriptionId ? 'a' : 'i')
+                + '_' + (record.id === this.refreshingId ? 'r' : 'i')
+                + '_' + record.name)
+            }
           }
+          .width('100%')
+          .padding(14)
+          .borderRadius(CARD_RADIUS)
+          .backgroundColor(ProxyUiColors.card(this.darkMode))
+          .alignItems(HorizontalAlign.Start)
 
-          Divider()
-            .color(ProxyUiColors.divider(this.darkMode))
-            .margin({ top: 4, bottom: 4 })
+          // Add form — matching left-aligned elevated card.
+          Column({ space: 10 }) {
+            Text('添加订阅')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(ProxyUiColors.text(this.darkMode))
+              .maxLines(1)
 
-          // Add form
-          Text('添加订阅')
-            .fontSize(15)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(ProxyUiColors.text(this.darkMode))
+            Text('支持直接导入 Clash 订阅链接、YAML、Base64 或节点链接；多订阅自动合并入池')
+              .fontSize(12)
+              .lineHeight(17)
+              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+              .accessibilityText('订阅导入说明：支持 Clash 链接、YAML、Base64 或节点链接，多订阅自动合并入池')
 
-          // Source chips: URL or paste. Labels spell out the accepted formats
-          // so standard Clash imports are self-explanatory.
-          Row({ space: 8 }) {
-            FilterChip({
-              label: '订阅链接 (Clash)',
-              selected: this.addSource === AddSourceKind.URL,
-              onChipClick: () => {
-                this.addSource = AddSourceKind.URL;
+            // Full-width neutral segmented source selector (never a floating
+            // pair of chips): solid brand blue stays reserved for the CTA.
+            SegmentedBar({
+              options: SUBSCRIPTION_SOURCE_SEGMENTS,
+              selectedValue: this.addSource,
+              barHeight: 36,
+              segmentFontSize: 12,
+              onSelect: (value: string) => {
+                this.addSource = value === AddSourceKind.PASTE
+                  ? AddSourceKind.PASTE : AddSourceKind.URL;
                 this.errorText = '';
               }
             })
-            FilterChip({
-              label: '粘贴配置 / 节点',
-              selected: this.addSource === AddSourceKind.PASTE,
-              onChipClick: () => {
-                this.addSource = AddSourceKind.PASTE;
-                this.errorText = '';
+
+            TextInput({ placeholder: '订阅名称', text: this.inputName })
+              .fontSize(14)
+              .height(42)
+              .backgroundColor(ProxyUiColors.field(this.darkMode))
+              .fontColor(ProxyUiColors.text(this.darkMode))
+              .border({ width: 0.5, color: ProxyUiColors.divider(this.darkMode) })
+              .borderRadius(10)
+              .padding({ left: 12, right: 12 })
+              .accessibilityText('订阅名称输入框')
+              .onChange((value: string) => {
+                this.inputName = value;
+              })
+
+            if (this.addSource === AddSourceKind.URL) {
+              TextInput({ placeholder: 'Clash 订阅链接 (https://…)', text: this.inputUrl })
+                .fontSize(14)
+                .height(42)
+                .backgroundColor(ProxyUiColors.field(this.darkMode))
+                .fontColor(ProxyUiColors.text(this.darkMode))
+                .border({ width: 0.5, color: ProxyUiColors.divider(this.darkMode) })
+                .borderRadius(10)
+                .padding({ left: 12, right: 12 })
+                .accessibilityText('订阅链接输入框')
+                .onChange((value: string) => {
+                  this.inputUrl = value;
+                })
+            } else {
+              TextArea({ placeholder: '粘贴 Clash YAML / Base64 / 节点 URI', text: this.inputPaste })
+                .fontSize(13)
+                .height(108)
+                .backgroundColor(ProxyUiColors.field(this.darkMode))
+                .fontColor(ProxyUiColors.text(this.darkMode))
+                .border({ width: 0.5, color: ProxyUiColors.divider(this.darkMode) })
+                .borderRadius(10)
+                .padding({ left: 12, right: 12, top: 8 })
+                .accessibilityText('订阅配置粘贴框')
+                .onChange((value: string) => {
+                  this.inputPaste = value;
+                })
+            }
+
+            if (this.errorText.length > 0) {
+              ErrorBanner({ message: this.errorText })
+            }
+
+            if (this.submitting) {
+              Row({ space: 10 }) {
+                LoadingProgress()
+                  .width(18)
+                  .height(18)
+                  .color(ProxyUiColors.primary(this.darkMode))
+                Text('正在添加…')
+                  .fontSize(13)
+                  .fontColor(ProxyUiColors.textSecondary(this.darkMode))
               }
+              .width('100%')
+              .justifyContent(FlexAlign.Center)
+            }
+
+            PrimaryButton({
+              label: this.submitting ? '添加中…' : '添加订阅',
+              isEnabled: !this.submitting,
+              buttonHeight: 42,
+              buttonRadius: 10,
+              onButtonClick: () => this.validateAndSubmit()
             })
           }
           .width('100%')
-
-          Text('支持多机场订阅共同纳入合并池，普通代理可直接切换全部节点，'
-            + '链式模式自动从中优选 60 路邻近中转')
-            .fontSize(12)
-            .lineHeight(17)
-            .fontColor(ProxyUiColors.textTertiary(this.darkMode))
-            .maxLines(3)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .width('100%')
-            .accessibilityText('订阅导入说明：支持多机场合并池，普通代理可切换全部节点，'
-              + '链式模式自动优选 60 路邻近中转')
-
-          TextInput({ placeholder: '订阅名称', text: this.inputName })
-            .fontSize(14)
-            .height(MIN_TOUCH_VP)
-            .backgroundColor(ProxyUiColors.field(this.darkMode))
-            .fontColor(ProxyUiColors.text(this.darkMode))
-            .borderRadius(10)
-            .accessibilityText('订阅名称输入框')
-            .onChange((value: string) => {
-              this.inputName = value;
-            })
-
-          if (this.addSource === AddSourceKind.URL) {
-            TextInput({ placeholder: 'Clash 订阅链接 (https://…)', text: this.inputUrl })
-              .fontSize(14)
-              .height(MIN_TOUCH_VP)
-              .backgroundColor(ProxyUiColors.field(this.darkMode))
-              .fontColor(ProxyUiColors.text(this.darkMode))
-              .borderRadius(10)
-              .accessibilityText('订阅链接输入框')
-              .onChange((value: string) => {
-                this.inputUrl = value;
-              })
-          } else {
-            TextArea({ placeholder: '粘贴 Clash YAML / Base64 / 节点 URI', text: this.inputPaste })
-              .fontSize(13)
-              .height(120)
-              .backgroundColor(ProxyUiColors.field(this.darkMode))
-              .fontColor(ProxyUiColors.text(this.darkMode))
-              .borderRadius(10)
-              .accessibilityText('订阅配置粘贴框')
-              .onChange((value: string) => {
-                this.inputPaste = value;
-              })
-          }
-
-          if (this.errorText.length > 0) {
-            ErrorBanner({ message: this.errorText })
-          }
-
-          if (this.submitting) {
-            Row({ space: 10 }) {
-              LoadingProgress()
-                .width(18)
-                .height(18)
-                .color(ProxyUiColors.primary(this.darkMode))
-              Text('正在添加…')
-                .fontSize(13)
-                .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-            }
-            .width('100%')
-            .justifyContent(FlexAlign.Center)
-          }
-
-          PrimaryButton({
-            label: this.submitting ? '添加中…' : '添加',
-            isEnabled: !this.submitting,
-            onButtonClick: () => this.validateAndSubmit()
-          })
+          .padding(14)
+          .borderRadius(CARD_RADIUS)
+          .backgroundColor(ProxyUiColors.card(this.darkMode))
+          .alignItems(HorizontalAlign.Start)
         }
         .width('100%')
-        .padding({ left: 20, right: 20, top: 4, bottom: 28 })
+        .padding({ left: 16, right: 16, top: 4, bottom: 28 })
       }
       .align(Alignment.Top)
       .layoutWeight(1)

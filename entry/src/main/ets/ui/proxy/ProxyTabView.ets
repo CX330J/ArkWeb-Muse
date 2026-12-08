@@ -60,42 +60,66 @@ export function modeLabel(mode: ProxyMode): string {
 }
 
 /**
- * Hero-card mode label — spells out the two first-class dual modes:
- *   STANDARD → `普通 · Clash`          (direct subscription import)
- *   CHAINED  → `链式出口 · Webshare`   (dedicated 2-hop advanced mode)
- *   DIRECT   → `直连` ONLY when no chain is configured; a DIRECT runtime
- *              with a saved chain must never masquerade as plain direct.
+ * Hero-card mode pill label — state-aware dual-mode parity with the Control
+ * Hub status line:
+ *   RUNNING + CHAINED  → `链式出口 · Webshare`  (amber)
+ *   RUNNING + STANDARD → `普通 · Clash`         (blue)
+ *   RUNNING + DIRECT   → `直连`                 (neutral)
+ *   not RUNNING + chained configured → `链式待启` (calm amber — NEVER 直连)
+ *   not RUNNING + STANDARD           → `普通代理`
+ *   not RUNNING + DIRECT             → `直连`
+ *
+ * `isChainedMode` mirrors the hub's `chainedConfigured` (mode CHAINED or a
+ * saved chain config), so an idle app with a configured chain can never show
+ * a contradictory `直连` badge next to the hub's `未开启 · 链式出口`.
  */
-export function heroModeLabel(mode: ProxyMode, chainConfigured: boolean): string {
+export function heroModeLabel(mode: ProxyMode, state: ProxyRuntimeState,
+  isChainedMode: boolean): string {
+  if (state === ProxyRuntimeState.RUNNING) {
+    if (mode === ProxyMode.CHAINED) {
+      return '链式出口 · Webshare';
+    }
+    if (mode === ProxyMode.STANDARD) {
+      return '普通 · Clash';
+    }
+    return '直连';
+  }
+  if (isChainedMode || mode === ProxyMode.CHAINED) {
+    return '链式待启';
+  }
   if (mode === ProxyMode.STANDARD) {
-    return '普通 · Clash';
+    return '普通代理';
   }
-  if (mode === ProxyMode.CHAINED) {
-    return '链式出口 · Webshare';
-  }
-  return chainConfigured ? '直连 · 链式未启用' : '直连';
+  return '直连';
 }
 
-/** Mode pill background: neutral direct, blue standard, amber chained. */
-export function modePillBackground(mode: ProxyMode, dark: boolean): string {
-  if (mode === ProxyMode.STANDARD) {
-    return ProxyUiColors.primarySoft(dark);
-  }
-  if (mode === ProxyMode.CHAINED) {
-    return ProxyUiColors.warnSoft(dark);
-  }
-  return ProxyUiColors.chipRest(dark);
+/** True when the hero pill must render with the chained amber treatment. */
+function heroModeIsChained(mode: ProxyMode, isChainedMode: boolean): boolean {
+  return isChainedMode || mode === ProxyMode.CHAINED;
 }
 
-/** Mode color: direct gray, standard blue, chained amber. */
-function modeColor(mode: ProxyMode, dark: boolean): string {
+/** Hero mode pill ink: chained amber, standard blue, direct neutral. */
+export function heroModeColor(mode: ProxyMode, state: ProxyRuntimeState,
+  isChainedMode: boolean, dark: boolean): string {
+  if (heroModeIsChained(mode, isChainedMode)) {
+    return ProxyUiColors.warn(dark);
+  }
   if (mode === ProxyMode.STANDARD) {
     return ProxyUiColors.primary(dark);
   }
-  if (mode === ProxyMode.CHAINED) {
-    return ProxyUiColors.warn(dark);
-  }
   return ProxyUiColors.textTertiary(dark);
+}
+
+/** Hero mode pill background: amber-soft, blue-soft or neutral chip rest. */
+export function heroModePillBackground(mode: ProxyMode, state: ProxyRuntimeState,
+  isChainedMode: boolean, dark: boolean): string {
+  if (heroModeIsChained(mode, isChainedMode)) {
+    return ProxyUiColors.warnSoft(dark);
+  }
+  if (mode === ProxyMode.STANDARD) {
+    return ProxyUiColors.primarySoft(dark);
+  }
+  return ProxyUiColors.chipRest(dark);
 }
 
 /** Runtime state to status dot color. */
@@ -296,6 +320,15 @@ export struct ProxyTabView {
     return '正在自动选优…';
   }
 
+  /**
+   * Chained configuration as the hub sees it: live chained mode OR a saved
+   * chain config. Keeps the hero pill and the Control Hub status line honest
+   * about an idle-but-configured chain.
+   */
+  private heroChainedConfigured(): boolean {
+    return this.isChainedMode || this.chainConfigured;
+  }
+
   @Builder
   heroCard() {
     Column({ space: 8 }) {
@@ -307,11 +340,13 @@ export struct ProxyTabView {
           solid: this.snapshot.state === ProxyRuntimeState.RUNNING
         })
         Blank()
-        Text(heroModeLabel(this.snapshot.mode, this.chainConfigured))
+        Text(heroModeLabel(this.snapshot.mode, this.snapshot.state, this.heroChainedConfigured()))
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
-          .fontColor(modeColor(this.snapshot.mode, this.darkMode))
-          .backgroundColor(modePillBackground(this.snapshot.mode, this.darkMode))
+          .fontColor(heroModeColor(this.snapshot.mode, this.snapshot.state,
+            this.heroChainedConfigured(), this.darkMode))
+          .backgroundColor(heroModePillBackground(this.snapshot.mode, this.snapshot.state,
+            this.heroChainedConfigured(), this.darkMode))
           .borderRadius(8)
           .padding({ left: 8, right: 8, top: 3, bottom: 3 })
           .maxLines(1)
@@ -443,7 +478,8 @@ export struct ProxyTabView {
     .borderRadius(CARD_RADIUS)
     .backgroundColor(ProxyUiColors.card(this.darkMode))
     .accessibilityText('代理主控卡片，状态' + stateText(this.snapshot.state)
-      + '，模式' + heroModeLabel(this.snapshot.mode, this.chainConfigured))
+      + '，模式' + heroModeLabel(this.snapshot.mode, this.snapshot.state,
+        this.heroChainedConfigured()))
   }
 
   @Builder
