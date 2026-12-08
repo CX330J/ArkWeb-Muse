@@ -40,6 +40,22 @@ import { WEB_SOCKET_IDLE_TIMEOUT_S } from '../main/ets/core/constants/AppConfig'
 import {
   HOVER_FIX_JS,
   ICON_BOOST_JS,
+  SVG_NUDGE_CLICK_DELAY_MS,
+  SVG_NUDGE_CLICK_LATE_MS,
+  SVG_NUDGE_LOAD_12S_MS,
+  SVG_NUDGE_LOAD_5S_MS,
+  SVG_NUDGE_LOAD_8S_MS,
+  SVG_NUDGE_LOAD_DELAY_MS,
+  SVG_NUDGE_LOAD_LATE_MS,
+  SVG_NUDGE_LOAD_LATEST_MS,
+  SVG_NUDGE_MIN_PATH_LENGTH,
+  SVG_NUDGE_OBSERVER_DEBOUNCE_MS,
+  SVG_NUDGE_ROUTE_DELAY_MS,
+  SVG_NUDGE_ROUTE_LATE_MS,
+  SVG_NUDGE_SETTLE_DELAY_MS,
+  SVG_NUDGE_SETTLE_LAST_MS,
+  SVG_NUDGE_SETTLE_LATE_MS,
+  SVG_NUDGE_SIG_KEY,
   WEB_PERF_PROBE_JS
 } from '../main/ets/web/WebEnhancementScripts';
 
@@ -232,8 +248,10 @@ export default function webLifecycleTest() {
       });
     });
 
-    // Iteration 16A: document-start overscroll CSS + inline-SVG first-paint
-    // nudge + passive tap telemetry contracts (static script pinning).
+    // Iteration 19A: document-start overscroll CSS + the empirically proven
+    // inline-SVG first-paint repair (persistent filter:opacity(0.999) +
+    // signature-deduped display-list reset + streaming-safe `d` observer) +
+    // passive tap telemetry contracts (static script pinning).
     describe('svgFirstPaintAndTapTelemetry', () => {
       it('hoverFixCarriesDocumentStartOverscrollContainment', 0, () => {
         expect(HOVER_FIX_JS.includes('overscroll-behavior-y:contain')).assertTrue();
@@ -241,20 +259,77 @@ export default function webLifecycleTest() {
         expect(HOVER_FIX_JS.includes('muse-tap-css')).assertTrue();
       });
 
-      it('iconBoostNudgesComplexSvgsOncePerSvg', 0, () => {
-        expect(ICON_BOOST_JS.includes('__museSvgNudged')).assertTrue();
-        expect(ICON_BOOST_JS.includes('scale(1.001)')).assertTrue();
+      it('iconBoostAppliesPersistentFilterToComplexPaths', 0, () => {
+        expect(SVG_NUDGE_MIN_PATH_LENGTH).assertEqual(300);
+        expect(SVG_NUDGE_SIG_KEY).assertEqual('__museSvgSig');
+        expect(ICON_BOOST_JS.includes('opacity(0.999)')).assertTrue();
+        expect(ICON_BOOST_JS.includes('d.length>=300')).assertTrue();
+        expect(ICON_BOOST_JS.includes('__museSvgSig')).assertTrue();
+        // A page-owned inline filter is never overwritten.
+        expect(ICON_BOOST_JS.includes('if(st&&!st.filter)')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(stf&&!stf.filter)')).assertTrue();
+      });
+
+      it('iconBoostBatchesDisplayListResetAndRestoresExactDisplay', 0, () => {
+        expect(ICON_BOOST_JS.includes('["style"].display="none"')).assertTrue();
+        expect(ICON_BOOST_JS.includes('void document.documentElement.offsetHeight'))
+          .assertTrue();
+        // The exact previous display value is restored (page-owned
+        // display:flex / display:none survive the reset untouched).
+        expect(ICON_BOOST_JS.includes('["style"].display=batch[k].display')).assertTrue();
+        expect(ICON_BOOST_JS.includes('svgSignature')).assertTrue();
+        expect(ICON_BOOST_JS.includes('readSvgSig')).assertTrue();
+        expect(ICON_BOOST_JS.includes('writeSvgSig')).assertTrue();
         expect(ICON_BOOST_JS.includes('__museSvgTotal')).assertTrue();
         expect(ICON_BOOST_JS.includes('__museSvgNudgedCount')).assertTrue();
-        expect(ICON_BOOST_JS.includes('d.length>=480')).assertTrue();
+      });
+
+      it('iconBoostObserverIsStreamingSafe', 0, () => {
+        expect(ICON_BOOST_JS.includes('MutationObserver')).assertTrue();
+        // documentElement only — never document.body.
+        expect(ICON_BOOST_JS.includes('observe(document.documentElement||document'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('attributeFilter:["d"]')).assertTrue();
+        expect(ICON_BOOST_JS.includes('childList:true')).assertTrue();
+        // Streaming text tokens are rejected with an O(1) nodeType check
+        // BEFORE any DOM query.
+        expect(ICON_BOOST_JS.includes('nodeType!==1')).assertTrue();
+        expect(ICON_BOOST_JS.includes('getElementsByTagName("svg")')).assertTrue();
+        expect(ICON_BOOST_JS.includes('characterData')).assertFalse();
+        expect(ICON_BOOST_JS.includes('observe(document.body')).assertFalse();
+        expect(ICON_BOOST_JS.includes('addEventListener("scroll"')).assertFalse();
+      });
+
+      it('iconBoostRetiresTheFailedTransformNudge', 0, () => {
+        expect(ICON_BOOST_JS.includes('scale(1.001)')).assertFalse();
+        expect(ICON_BOOST_JS.includes('will-change')).assertFalse();
+        expect(ICON_BOOST_JS.includes('transform')).assertFalse();
+        expect(ICON_BOOST_JS.includes('svg.dataset.__museSvgNudged')).assertFalse();
+        // Bracket style access keeps the passive-script contract
+        // (WebPerformanceTest bans the literal `.style`).
+        expect(ICON_BOOST_JS.includes('.style')).assertFalse();
+      });
+
+      it('iconBoostSchedulesHydrationRouteAndClickRepairs', 0, () => {
+        expect(SVG_NUDGE_LOAD_DELAY_MS).assertEqual(500);
+        expect(SVG_NUDGE_LOAD_LATE_MS).assertEqual(1500);
+        expect(SVG_NUDGE_LOAD_LATEST_MS).assertEqual(3000);
+        expect(SVG_NUDGE_LOAD_5S_MS).assertEqual(5000);
+        expect(SVG_NUDGE_LOAD_8S_MS).assertEqual(8000);
+        expect(SVG_NUDGE_LOAD_12S_MS).assertEqual(12000);
+        expect(SVG_NUDGE_ROUTE_DELAY_MS).assertEqual(250);
+        expect(SVG_NUDGE_ROUTE_LATE_MS).assertEqual(900);
+        expect(SVG_NUDGE_CLICK_DELAY_MS).assertEqual(250);
+        expect(SVG_NUDGE_CLICK_LATE_MS).assertEqual(800);
+        expect(SVG_NUDGE_SETTLE_DELAY_MS).assertEqual(1800);
+        expect(SVG_NUDGE_SETTLE_LATE_MS).assertEqual(3000);
+        expect(SVG_NUDGE_SETTLE_LAST_MS).assertEqual(4500);
+        expect(SVG_NUDGE_OBSERVER_DEBOUNCE_MS).assertEqual(120);
+        expect(ICON_BOOST_JS.includes('DOMContentLoaded')).assertTrue();
         expect(ICON_BOOST_JS.includes('pushState')).assertTrue();
         expect(ICON_BOOST_JS.includes('replaceState')).assertTrue();
         expect(ICON_BOOST_JS.includes('"popstate"')).assertTrue();
-        expect(ICON_BOOST_JS.includes('DOMContentLoaded')).assertTrue();
-        // The nudge must never observe the body or listen for scroll.
-        expect(ICON_BOOST_JS.includes('observe(document.body')).assertFalse();
-        expect(ICON_BOOST_JS.includes('MutationObserver')).assertFalse();
-        expect(ICON_BOOST_JS.includes('addEventListener("scroll"')).assertFalse();
+        expect(ICON_BOOST_JS.includes('addEventListener("click"')).assertTrue();
       });
 
       it('perfProbeReportsSvgCountsAndPassiveTapLatency', 0, () => {

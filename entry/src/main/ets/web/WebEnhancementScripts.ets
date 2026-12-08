@@ -6,20 +6,26 @@
  * `runJavaScriptOnDocumentStart` (array-ordered, since API 15) with
  * `ScriptItem.scriptRules` limiting them to the Muse web origins.
  *
- * SCROLL-PERF AUDIT (Iteration 3, extended in 16A): no snippet below
+ * SCROLL-PERF AUDIT (Iteration 3, extended in 19A): no snippet below
  * registers a `scroll` / `mousemove` listener, and no MutationObserver
- * watches `document.body`. The only DOM observers are bound directly to
+ * watches `document.body`. The DOM observers are bound directly to
  * `<title>` (subtree, with a non-subtree `<head>` rebind observer and an
- * 800 ms debounce) and the buffered PerformanceObserver pair in the perf
- * probe (paint + largest-contentful-paint), which disconnect inside their
- * single post-load report — they never watch the DOM and never poll. The
- * Iteration 16A inline-SVG recovery batches its style writes into two
- * `requestAnimationFrame` frames and is only triggered at DOMContentLoaded,
- * load (+450 ms hydration pass), popstate / history route changes and
- * passive clicks — never during scroll/fling. Touch/wheel listeners default
- * to passive on root targets (SCROLL_PERF_JS), and the tap/hover fix is pure
- * injected CSS: zero JS runs on touchstart/touchend, so the tap path never
- * pays a DOM walk, a style recalc or a click-retargeting attribute write.
+ * 800 ms debounce), the inline-SVG repair observer on
+ * `document.documentElement` (`attributeFilter: ['d']` + inserted
+ * SVG/path elements only; streaming text nodes are rejected with an O(1)
+ * `nodeType` check before any DOM query), and the buffered
+ * PerformanceObserver pair in the perf probe (paint +
+ * largest-contentful-paint), which disconnect inside their single
+ * post-load report — they never poll. The inline-SVG repair applies its
+ * persistent `filter: opacity(0.999)` synchronously in the observer
+ * microtask (before the next paint) and batches display-list resets behind
+ * one 120 ms debounce; its scheduled passes are only triggered at
+ * DOMContentLoaded, load (+500/1500/3000/5000/8000/12000 ms), popstate /
+ * history route changes and passive clicks — never during scroll/fling.
+ * Touch/wheel listeners default to passive on root targets
+ * (SCROLL_PERF_JS), and the tap/hover fix is pure injected CSS: zero JS
+ * runs on touchstart/touchend, so the tap path never pays a DOM walk, a
+ * style recalc or a click-retargeting attribute write.
  */
 
 import {
@@ -359,29 +365,46 @@ export const ICON_RETRY_DATASET_KEY: string = '__museRetried';
 export const ICON_RETRY_SCAN_DELAY_MS: number = 1500;
 
 // ---------------------------------------------------------------------------
-// Inline-SVG first-paint re-rasterization nudge (Iteration 16A)
+// Inline-SVG first-paint repair (Iteration 19A, proven in the 18B lab)
 // ---------------------------------------------------------------------------
 
 /**
  * Minimum `path.d` attribute length that identifies a complex icon path.
- * 480 is safely below the ~1169-char first-paint drop threshold observed on
- * the Pura 80 while staying above trivial ticks/dividers (~200 chars).
+ * 300 catches the microphone capsule, the smiley outer ring, the share arrow
+ * AND all five bottom-tab icons (Feed 1910, Ideas 1169, Goals 1923,
+ * Library 1472/1306) while staying above trivial ticks/dividers (~200).
  */
-export const SVG_NUDGE_MIN_PATH_LENGTH: number = 480;
-/** Micro scale that invalidates Skia's cached path raster tile. */
-export const SVG_NUDGE_SCALE: string = '1.001';
-/** Dataset key (with expando fallback) marking an SVG already nudged. */
-export const SVG_NUDGE_MARKER_KEY: string = '__museSvgNudged';
+export const SVG_NUDGE_MIN_PATH_LENGTH: number = 300;
+/** Dataset key (with expando fallback) storing the per-SVG path signature. */
+export const SVG_NUDGE_SIG_KEY: string = '__museSvgSig';
 /** Total inline `<svg>` count published for the perf probe. */
 export const SVG_TOTAL_WINDOW_KEY: string = '__museSvgTotal';
-/** Cumulative nudged-SVG count published for the perf probe. */
+/** Cumulative repaired-SVG count published for the perf probe. */
 export const SVG_NUDGED_WINDOW_KEY: string = '__museSvgNudgedCount';
-/** Delay after `load` for the SPA-hydration nudge pass (ms). */
-export const SVG_NUDGE_HYDRATION_DELAY_MS: number = 450;
-/** Coalescing debounce for history route-change nudges (ms). */
-export const SVG_NUDGE_ROUTE_DEBOUNCE_MS: number = 180;
-/** Coalescing debounce for passive click-triggered nudges (ms). */
-export const SVG_NUDGE_CLICK_DEBOUNCE_MS: number = 220;
+/** Delays after `load` for the SPA-hydration repair passes (ms). */
+export const SVG_NUDGE_LOAD_DELAY_MS: number = 500;
+export const SVG_NUDGE_LOAD_LATE_MS: number = 1500;
+export const SVG_NUDGE_LOAD_LATEST_MS: number = 3000;
+export const SVG_NUDGE_LOAD_5S_MS: number = 5000;
+export const SVG_NUDGE_LOAD_8S_MS: number = 8000;
+export const SVG_NUDGE_LOAD_12S_MS: number = 12000;
+/** Delays after a history route change (ms). */
+export const SVG_NUDGE_ROUTE_DELAY_MS: number = 250;
+export const SVG_NUDGE_ROUTE_LATE_MS: number = 900;
+/** Delays after a passive click (ms). */
+export const SVG_NUDGE_CLICK_DELAY_MS: number = 250;
+export const SVG_NUDGE_CLICK_LATE_MS: number = 800;
+/**
+ * Forced repair passes after a route/click (ms). muse.ai replaces route
+ * content 2–3 s after the tap and rewrites tab-bar `path d` data even later
+ * (observed 2–9 s), so these later FORCED passes guarantee a repair that
+ * lands after that re-render's first paint.
+ */
+export const SVG_NUDGE_SETTLE_DELAY_MS: number = 1800;
+export const SVG_NUDGE_SETTLE_LATE_MS: number = 3000;
+export const SVG_NUDGE_SETTLE_LAST_MS: number = 4500;
+/** Coalescing debounce for the observer-driven display-list reset (ms). */
+export const SVG_NUDGE_OBSERVER_DEBOUNCE_MS: number = 120;
 
 /**
  * Passive icon warm-up + broken-icon recovery for Muse pages.
@@ -398,20 +421,41 @@ export const SVG_NUDGE_CLICK_DEBOUNCE_MS: number = 220;
  *    (settings / tab panes) without polling.
  * 3. Marks offscreen images `decoding="async"` (only when the page did not
  *    choose a decoding hint) so decode work never blocks paint.
- * 4. Iteration 16A: nudges every complex inline `<svg>` (`path.d` length
- *    >= SVG_NUDGE_MIN_PATH_LENGTH) exactly once through a batched
- *    `scale(1.001)` → restore transform pair, forcing Skia to re-tessellate
- *    paths its first paint dropped. Counters are published on
- *    `window.__museSvgTotal` / `window.__museSvgNudgedCount` for the
- *    `[MUSE_PERF]` probe. Triggered at DOMContentLoaded, load (+450 ms
- *    hydration pass), popstate/history changes and passive clicks — no
- *    MutationObserver on document.body and no scroll listener.
+ * 4. Iteration 19A (empirically proven in the 18B lab, options B1 + B2a):
+ *    every inline `<svg>` whose `<path d>` is at least
+ *    SVG_NUDGE_MIN_PATH_LENGTH chars is repaired through a TRUE
+ *    display-list reset — `display:none` → one forced synchronous layout →
+ *    restore the exact previous display value. That destroys and re-records
+ *    the SVG paint display list (the retired 16A compositor-only transform
+ *    could not). In addition, a persistent `filter: opacity(0.999)` routes
+ *    every later raster through Skia's offscreen image-filter path, which
+ *    does not drop the long paths; a page-owned inline filter is never
+ *    overwritten. Each SVG stores a hash of its path data in
+ *    `__museSvgSig`, so a React route change that rewrites the paths
+ *    re-triggers the repair. Forced passes run at DOMContentLoaded + 2 rAF
+ *    and load + 500/1500/3000/5000/8000/12000 ms: the first paint after a
+ *    content change is the one that drops the long paths, so a pass AFTER
+ *    that paint is what repairs it permanently (the Pura 80 hydration LCP
+ *    landed at ~6.7 s). History route changes and passive clicks repair
+ *    changed SVGs at +250/+900 ms (route) or +250/+800 ms (click), then
+ *    FORCE a repair at +1800/+3000/+4500 ms because muse.ai's route content
+ *    (and the tab-bar re-render) lands 2–3 s after the tap.
+ *    A targeted MutationObserver on `document.documentElement` watches ONLY
+ *    `d` attribute rewrites and inserted `<svg>`/`<path>` nodes (never
+ *    `document.body`, never characterData). Streaming chat tokens are
+ *    rejected with an O(1) `nodeType !== 1` check before any DOM query, so
+ *    token streaming never triggers a scan. On a `d` rewrite the observer
+ *    walks up to the owning `<svg>`, applies the filter synchronously in
+ *    its microtask (before the next paint), then schedules ONE debounced
+ *    (+120 ms) display-list reset. No transform, no `will-change`, no
+ *    scroll listener.
  *
- * No layout is mutated (transform is compositor-only and restored in the
- * next frame), no click is forged and no request is duplicated beyond the
- * single retry. The scriptRules list limits injection to the Muse origins
- * and the IIFE re-checks `location.hostname`, so `fp_selftest.html`
- * (resource://) and third-party SSO pages never run it.
+ * The only layout mutation is the synchronous display:none → restore inside
+ * one task (no paint occurs in between, so nothing flickers and hit-testing
+ * is unchanged after the task). No click is forged and no request is
+ * duplicated beyond the single retry. The scriptRules list limits injection
+ * to the Muse origins and the IIFE re-checks `location.hostname`, so
+ * `fp_selftest.html` (resource://) and third-party SSO pages never run it.
  */
 const ICON_BOOST_JS_BODY: string =
   '(function(){try{' +
@@ -434,26 +478,21 @@ const ICON_BOOST_JS_BODY: string =
   'head.appendChild(link);' +
   '}catch(e){}};' +
   'for(var i=0;i<origins.length;i++){addPreconnect(origins[i]);}' +
-  // ---- Inline-SVG first-paint recovery (Iteration 16A) ----
+  // ---- Inline-SVG first-paint repair (Iteration 19A / lab B1 + B2a) ----
   // ArkWeb API 26's Skia first paint can drop complex inline
-  // <svg><path d="..."> payloads (d length ~1169+). A non-identity scale
-  // invalidates the cached path raster tile, so Skia tessellates and
-  // rasterizes the vector paths again. One nudge per SVG, applied and
-  // restored in two batched rAF write frames. Triggered ONLY at
-  // DOMContentLoaded, load (+450 ms SPA-hydration pass), popstate/history
-  // route changes and passive clicks — never by scroll/mousemove and never
-  // through a MutationObserver on document.body.
+  // <svg><path d="..."> payloads. A compositor-only transform (16A) could
+  // not restore them, so this pass (B1) destroys and re-records the SVG
+  // display list: hide every stale candidate, force ONE synchronous layout,
+  // then restore the exact previous display value. The path hash stored in
+  // __museSvgSig re-arms the repair whenever React rewrites the paths on a
+  // route switch. In addition (B2a), a persistent filter:opacity(0.999)
+  // routes later rasters through Skia's offscreen image-filter path, which
+  // does not drop the long paths; it is applied synchronously from the
+  // MutationObserver microtask (before the next paint), so even the FIRST
+  // paint of a re-rendered tab-bar icon takes the safe raster path.
   'var svgNudged=0;' +
   'window.' + SVG_TOTAL_WINDOW_KEY + '=0;' +
   'window.' + SVG_NUDGED_WINDOW_KEY + '=0;' +
-  'var isSvgNudged=function(svg){' +
-  'try{if(svg.dataset&&svg.dataset.' + SVG_NUDGE_MARKER_KEY + '){return true;}}catch(e){}' +
-  'try{return svg.' + SVG_NUDGE_MARKER_KEY + '===1;}catch(e){return false;}' +
-  '};' +
-  'var markSvgNudged=function(svg){try{' +
-  'if(svg.dataset){svg.dataset.' + SVG_NUDGE_MARKER_KEY + '="1";return;}' +
-  '}catch(e){}' +
-  'try{svg.' + SVG_NUDGE_MARKER_KEY + '=1;}catch(e){}};' +
   'var hasComplexPath=function(svg){try{' +
   'var paths=svg.querySelectorAll?svg.querySelectorAll("path"):null;' +
   'if(!paths){return false;}' +
@@ -462,7 +501,38 @@ const ICON_BOOST_JS_BODY: string =
   'if(d&&d.length>=' + SVG_NUDGE_MIN_PATH_LENGTH.toString() + '){return true;}' +
   '}' +
   '}catch(e){}return false;};' +
-  'var nudgeComplexSvgs=function(){try{' +
+  'var svgSignature=function(svg){try{' +
+  'var paths=svg.querySelectorAll?svg.querySelectorAll("path"):null;' +
+  'if(!paths||paths.length===0){return "";}' +
+  'var sig=paths.length+":";' +
+  'for(var i=0;i<paths.length;i++){' +
+  'var d=paths[i].getAttribute?paths[i].getAttribute("d"):"";' +
+  'd=d||"";var h=0;' +
+  'for(var c=0;c<d.length;c++){h=((h<<5)-h+d.charCodeAt(c))|0;}' +
+  'sig+=d.length+"."+h+";";' +
+  '}' +
+  'return sig;' +
+  '}catch(e){return "";}};' +
+  'var readSvgSig=function(svg){try{' +
+  'if(svg.dataset&&svg.dataset["' + SVG_NUDGE_SIG_KEY + '"]){' +
+  'return svg.dataset["' + SVG_NUDGE_SIG_KEY + '"];}' +
+  '}catch(e){}' +
+  'try{return svg["' + SVG_NUDGE_SIG_KEY + '"]||"";}catch(e){return "";}};' +
+  'var writeSvgSig=function(svg,sig){try{' +
+  'if(svg.dataset){svg.dataset["' + SVG_NUDGE_SIG_KEY + '"]=sig;return;}' +
+  '}catch(e){}' +
+  'try{svg["' + SVG_NUDGE_SIG_KEY + '"]=sig;}catch(e){}};' +
+  // Iter 19A B2a: persistent `filter: opacity(0.999)` makes Skia rasterize
+  // the SVG through the offscreen image-filter path instead of the direct
+  // path-tessellation path that drops long <path> data on first paint.
+  // Existing page-owned filters win. Called synchronously from the
+  // MutationObserver microtask so the very next paint is already safe.
+  'var applySvgFilterTo=function(svg){try{' +
+  'if(!svg||!hasComplexPath(svg)){return;}' +
+  'var st=svg["style"];' +
+  'if(st&&!st.filter){st.filter="opacity(0.999)";}' +
+  '}catch(e){}};' +
+  'var nudgeComplexSvgs=function(force){try{' +
   'if(!document.querySelectorAll){return;}' +
   'var svgs=document.querySelectorAll("svg");' +
   'if(!svgs){return;}' +
@@ -470,56 +540,55 @@ const ICON_BOOST_JS_BODY: string =
   'var batch=[];' +
   'for(var i=0;i<svgs.length;i++){' +
   'var svg=svgs[i];' +
-  'if(!svg||isSvgNudged(svg)||!hasComplexPath(svg)){continue;}' +
-  'markSvgNudged(svg);batch.push(svg);' +
+  'if(!svg||!hasComplexPath(svg)){continue;}' +
+  'var sig=svgSignature(svg);' +
+  'if(!force&&(sig.length===0||sig===readSvgSig(svg))){continue;}' +
+  'writeSvgSig(svg,sig);' +
+  'var prevDisplay="";' +
+  'try{prevDisplay=(svg["style"]&&svg["style"].display)?svg["style"].display:"";}catch(e){}' +
+  'batch.push({el:svg,display:prevDisplay});' +
   '}' +
   'if(batch.length===0){return;}' +
-  'requestAnimationFrame(function(){try{' +
-  'var restore=[];' +
-  'for(var j=0;j<batch.length;j++){' +
-  'try{' +
-  'var el=batch[j];var st=el["style"];' +
-  'if(!st){continue;}' +
-  'var prevTransform=st.transform||"";' +
-  'var prevWillChange=st.willChange||"";' +
-  'restore.push({el:el,transform:prevTransform,willChange:prevWillChange});' +
-  'st.transform=prevTransform?' +
-  '(prevTransform+" scale(' + SVG_NUDGE_SCALE + ')"):"scale(' + SVG_NUDGE_SCALE + ')";' +
-  'if(!prevWillChange){st.willChange="transform";}' +
-  '}catch(e){}' +
-  '}' +
-  'if(restore.length===0){return;}' +
-  'svgNudged+=restore.length;' +
+  'for(var j=0;j<batch.length;j++){try{batch[j].el["style"].display="none";}catch(e){}}' +
+  'void document.documentElement.offsetHeight;' +
+  'for(var k=0;k<batch.length;k++){' +
+  'try{batch[k].el["style"].display=batch[k].display;}catch(e){}}' +
+  'for(var k2=0;k2<batch.length;k2++){try{' +
+  'var stf=batch[k2].el["style"];' +
+  'if(stf&&!stf.filter){stf.filter="opacity(0.999)";}' +
+  '}catch(e){}}' +
+  'for(var m=0;m<batch.length;m++){try{' +
+  'if(!batch[m].el.__museSvgDone){batch[m].el.__museSvgDone=1;svgNudged++;}' +
+  '}catch(e){}}' +
   'window.' + SVG_NUDGED_WINDOW_KEY + '=svgNudged;' +
-  'requestAnimationFrame(function(){' +
-  'for(var k=0;k<restore.length;k++){' +
-  'try{' +
-  'var item=restore[k];var st2=item.el["style"];' +
-  'if(!st2){continue;}' +
-  'st2.transform=item.transform;st2.willChange=item.willChange;' +
-  '}catch(e){}' +
-  '}' +
-  '});' +
-  '}catch(e){}});' +
   '}catch(e){}};' +
-  'var scheduleSvgNudge=function(){try{' +
-  'requestAnimationFrame(function(){requestAnimationFrame(function(){' +
-  'nudgeComplexSvgs();});});' +
-  '}catch(e){try{nudgeComplexSvgs();}catch(e2){}}};' +
+  'var runSvgNudge=function(force){try{nudgeComplexSvgs(force===true);}catch(e){}};' +
   'var routeNudgeTimer=0;var clickNudgeTimer=0;' +
   'var scheduleRouteNudge=function(){try{' +
   'if(routeNudgeTimer){clearTimeout(routeNudgeTimer);}' +
-  'routeNudgeTimer=setTimeout(function(){routeNudgeTimer=0;' +
-  'scheduleSvgNudge();},' + SVG_NUDGE_ROUTE_DEBOUNCE_MS.toString() + ');' +
+  'routeNudgeTimer=setTimeout(function(){routeNudgeTimer=0;runSvgNudge(false);},' +
+  SVG_NUDGE_ROUTE_DELAY_MS.toString() + ');' +
+  'setTimeout(function(){runSvgNudge(false);},' + SVG_NUDGE_ROUTE_LATE_MS.toString() + ');' +
+  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_SETTLE_DELAY_MS.toString() + ');' +
+  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_SETTLE_LATE_MS.toString() + ');' +
+  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_SETTLE_LAST_MS.toString() + ');' +
   '}catch(e){}};' +
   'var scheduleClickNudge=function(){try{' +
   'if(clickNudgeTimer){clearTimeout(clickNudgeTimer);}' +
-  'clickNudgeTimer=setTimeout(function(){clickNudgeTimer=0;' +
-  'scheduleSvgNudge();},' + SVG_NUDGE_CLICK_DEBOUNCE_MS.toString() + ');' +
+  'clickNudgeTimer=setTimeout(function(){clickNudgeTimer=0;runSvgNudge(false);},' +
+  SVG_NUDGE_CLICK_DELAY_MS.toString() + ');' +
+  'setTimeout(function(){runSvgNudge(false);},' + SVG_NUDGE_CLICK_LATE_MS.toString() + ');' +
+  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_SETTLE_DELAY_MS.toString() + ');' +
+  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_SETTLE_LATE_MS.toString() + ');' +
+  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_SETTLE_LAST_MS.toString() + ');' +
   '}catch(e){}};' +
   'var armSvgNudge=function(){try{' +
-  'scheduleSvgNudge();setTimeout(scheduleSvgNudge,' +
-  SVG_NUDGE_HYDRATION_DELAY_MS.toString() + ');' +
+  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_LOAD_DELAY_MS.toString() + ');' +
+  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_LOAD_LATE_MS.toString() + ');' +
+  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_LOAD_LATEST_MS.toString() + ');' +
+  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_LOAD_5S_MS.toString() + ');' +
+  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_LOAD_8S_MS.toString() + ');' +
+  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_LOAD_12S_MS.toString() + ');' +
   '}catch(e){}};' +
   'try{window.addEventListener("popstate",scheduleRouteNudge,{passive:true});}catch(e){}' +
   'try{' +
@@ -539,8 +608,61 @@ const ICON_BOOST_JS_BODY: string =
   '}catch(e){}' +
   'try{document.addEventListener("click",scheduleClickNudge,' +
   '{capture:true,passive:true});}catch(e){}' +
+  // Mutation-driven repair: muse.ai's SPA can rewrite tab-bar path data at
+  // ANY time after a route change (observed 2-9 s after the tap), and it
+  // can mount new SVG icons at any time. A timer grid alone can miss that
+  // window, so a targeted observer watches ONLY `d` attribute changes and
+  // newly inserted SVG/path nodes on document.documentElement (never
+  // body). Streaming chat appends text nodes continuously: those are
+  // rejected with one O(1) nodeType check BEFORE any DOM query, so token
+  // streaming costs zero scans. Our own repair only touches style/expando,
+  // never `d`, so it never re-triggers this observer.
+  'try{' +
+  'if(window.MutationObserver){' +
+  'var observerNudgeTimer=0;' +
+  'var scheduleObserverNudge=function(){try{' +
+  'if(observerNudgeTimer){clearTimeout(observerNudgeTimer);}' +
+  'observerNudgeTimer=setTimeout(function(){observerNudgeTimer=0;' +
+  'requestAnimationFrame(function(){requestAnimationFrame(function(){' +
+  'runSvgNudge(true);});});},' + SVG_NUDGE_OBSERVER_DEBOUNCE_MS.toString() + ');' +
+  '}catch(e){}};' +
+  'var nearestSvg=function(node){try{' +
+  'var n=node;' +
+  'while(n&&n.nodeType===1){' +
+  'var t=n.tagName?String(n.tagName).toLowerCase():"";' +
+  'if(t==="svg"){return n;}' +
+  'n=n.parentNode;' +
+  '}' +
+  '}catch(e){}return null;};' +
+  'var svgObserver=new MutationObserver(function(muts){try{' +
+  'var relevant=false;' +
+  'for(var i=0;i<muts.length;i++){var mu=muts[i];' +
+  'if(mu.type==="attributes"){' +
+  'var host=nearestSvg(mu.target);' +
+  'if(host){applySvgFilterTo(host);}' +
+  'relevant=true;continue;}' +
+  'var nodes=mu.addedNodes||[];' +
+  'for(var j=0;j<nodes.length;j++){var nd=nodes[j];' +
+  'if(!nd||nd.nodeType!==1){continue;}' +
+  'var tag=nd.tagName?String(nd.tagName).toLowerCase():"";' +
+  'if(tag==="svg"){applySvgFilterTo(nd);relevant=true;}' +
+  'else if(tag==="path"){var owner=nearestSvg(nd);' +
+  'if(owner){applySvgFilterTo(owner);}relevant=true;}' +
+  'else if(nd.getElementsByTagName&&nd.getElementsByTagName("svg").length>0){' +
+  'var nested=nd.getElementsByTagName("svg");' +
+  'for(var s=0;s<nested.length;s++){applySvgFilterTo(nested[s]);}' +
+  'relevant=true;}' +
+  '}' +
+  '}' +
+  'if(relevant){scheduleObserverNudge();}' +
+  '}catch(e){}});' +
+  'svgObserver.observe(document.documentElement||document,{subtree:true,' +
+  'childList:true,attributes:true,attributeFilter:["d"]});' +
+  '}' +
+  '}catch(e){}' +
   'if(document.readyState==="loading"||document.readyState==="interactive"){' +
-  'document.addEventListener("DOMContentLoaded",scheduleSvgNudge,{once:true});' +
+  'document.addEventListener("DOMContentLoaded",function(){' +
+  'requestAnimationFrame(function(){requestAnimationFrame(function(){runSvgNudge(true);});});},{once:true});' +
   'window.addEventListener("load",armSvgNudge,{once:true});' +
   '}else{armSvgNudge();}' +
   'var retryImage=function(img){try{' +
