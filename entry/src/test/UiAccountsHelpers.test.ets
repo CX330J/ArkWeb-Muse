@@ -13,6 +13,7 @@ import {
 } from '../main/ets/ui/accounts/FingerprintDetailSheet';
 import { getPalette, Palette, proxyStateColor, proxyStateLabel } from '../main/ets/ui/theme/DesignTokens';
 import { accountMetaText, activePillBackground } from '../main/ets/ui/accounts/AccountCard';
+import { isFingerprintSelfTestUrl } from '../main/ets/ui/hub/ControlHubSheet';
 import { contrastRatio } from '../main/ets/ui/proxy/ProxyUiModels';
 import { MobileUsFingerprint, SecChBrandVersion } from '../main/ets/contracts/ProfileContracts';
 import { ProxyMode, ProxyRuntimeState } from '../main/ets/contracts/ProxyContracts';
@@ -355,6 +356,26 @@ export default function uiAccountsHelpersTest() {
     it('accountActivePillMeetsAaInBothModes', 0, () => {
       expect(contrastRatio('#FFFFFF', activePillBackground(false)) >= 4.5).assertTrue();
       expect(contrastRatio('#FFFFFF', activePillBackground(true)) >= 4.5).assertTrue();
+    });
+
+    // ---------- Index self-test top bar URL policy ----------
+
+    it('isFingerprintSelfTestUrl_matchesLocalSelfTestPage', 0, () => {
+      expect(isFingerprintSelfTestUrl('resource://rawfile/fp_selftest.html')).assertTrue();
+      // Case/whitespace and optional query/hash must not hide the bar.
+      expect(isFingerprintSelfTestUrl('  RESOURCE://RAWFILE/FP_SELFTEST.HTML  ')).assertTrue();
+      expect(isFingerprintSelfTestUrl('resource://rawfile/fp_selftest.html?run=1')).assertTrue();
+      // A file:// resolution of the same rawfile page is still local.
+      expect(isFingerprintSelfTestUrl('file:///data/storage/el2/base/resources/rawfile/fp_selftest.html'))
+        .assertTrue();
+    });
+
+    it('isFingerprintSelfTestUrl_rejectsHomeAndOtherPages', 0, () => {
+      expect(isFingerprintSelfTestUrl('')).assertFalse();
+      expect(isFingerprintSelfTestUrl('   ')).assertFalse();
+      expect(isFingerprintSelfTestUrl('https://muse.ai')).assertFalse();
+      expect(isFingerprintSelfTestUrl('https://muse.ai/fp_selftest.html')).assertFalse();
+      expect(isFingerprintSelfTestUrl('resource://rawfile/web_error.html')).assertFalse();
     });
   });
 }

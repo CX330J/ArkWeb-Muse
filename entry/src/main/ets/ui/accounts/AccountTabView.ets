@@ -1,10 +1,13 @@
 /**
  * AccountTabView.ets — 多开账号 tab body of the Control Hub (Phase 2C).
  *
- * Contains one ultra-slim isolation status strip, the live switch-progress
- * banner, the compact account card list, an inline rename bar, and the bottom
- * action bar. This tab is injected into ControlHubSheet through its
- * accountsTabBuilder slot, so it never leaks into the hub's compile surface.
+ * Top-to-bottom order matches what the user expects: the ultra-slim
+ * isolation status strip, the live switch-progress banner, the inline rename
+ * bar and the compact account card list all scroll at the top; the fixed
+ * compact action bar (＋ 新建账号 / 无痕浏览 / 指纹自检) stays pinned at the
+ * bottom within thumb reach. This tab is injected into ControlHubSheet
+ * through its accountsTabBuilder slot, so it never leaks into the hub's
+ * compile surface.
  */
 import {
   IsolationAuditState,
@@ -28,7 +31,7 @@ import {
   WEIGHT_BOLD,
   getPalette
 } from '../theme/DesignTokens';
-import { AccountCard } from './AccountCard';
+import { AccountCard, activePillBackground } from './AccountCard';
 
 @Component
 export struct AccountTabView {
@@ -107,7 +110,7 @@ export struct AccountTabView {
 
   /**
    * Scrolls the rename bar into view and focuses its input. The bar is a
-   * ListItem above the cards, so a scrolled-down list used to hide it.
+   * ListItem near the top, so a scrolled-down list used to hide it.
    */
   private revealRenameBar(): void {
     if (this.renameFocusTimer !== -1) {
@@ -119,7 +122,7 @@ export struct AccountTabView {
         return;
       }
       // The rename bar is a ListItem right after the status strip (index 1),
-      // so index 0 reveals it directly beneath the fixed top action bar.
+      // so index 0 reveals it at the top of the list viewport.
       try {
         this.listScroller.scrollToIndex(0);
       } catch (err) {
@@ -272,8 +275,9 @@ export struct AccountTabView {
 
   /**
    * Slim isolation status strip (30vp) — replaces the old multi-row shield
-   * card that ate half of the half-screen sheet. The strip doubles as the
-   * 指纹自检 entry so the top action bar can stay a clean two-button row.
+   * card that ate half of the half-screen sheet. It stays a secondary
+   * 指纹自检 shortcut; the fixed bottom bar keeps the primary actions
+   * within thumb reach.
    */
   @Builder
   private statusStrip() {
@@ -337,43 +341,75 @@ export struct AccountTabView {
     .accessibilityText('切换进度 ' + this.switchProgress.message)
   }
 
-  /** One compact 36vp top action bar: 新建账号 (primary) + 无痕浏览. */
+  /**
+   * Fixed compact bottom action bar (38vp buttons + safe bottom padding):
+   * ＋ 新建账号 (primary) / 无痕浏览 / 指纹自检. Pinned below the scrolling
+   * list so the primary actions are always within thumb reach.
+   */
   @Builder
-  private topActionBar() {
-    Row({ space: SPACE_SM }) {
-      Button('＋ 新建账号')
-        .fontSize(FONT_BODY_SM)
-        .fontWeight(WEIGHT_SEMI)
-        .fontColor('#FFFFFF')
-        .backgroundColor(this.palette().accent)
-        .height(36)
-        .borderRadius(RADIUS_MD)
-        .layoutWeight(1)
-        .padding({ left: 0, right: 0 })
-        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-        .enabled(!this.createBusy)
-        .onClick(() => {
-          this.handleCreateProfile();
-        })
-        .accessibilityText('新建独立美区账号')
+  private bottomActionBar() {
+    Column() {
+      Divider()
+        .width('100%')
+        .strokeWidth(CARD_BORDER)
+        .color(this.palette().border)
 
-      Button('无痕浏览')
-        .fontSize(FONT_BODY_SM)
-        .fontWeight(WEIGHT_MEDIUM)
-        .fontColor(this.palette().textPrimary)
-        .backgroundColor(this.palette().bgElevated)
-        .height(36)
-        .borderRadius(RADIUS_MD)
-        .layoutWeight(1)
-        .padding({ left: 0, right: 0 })
-        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-        .border({ width: CARD_BORDER, color: this.palette().border })
-        .onClick(() => {
-          this.onOpenIncognito();
-        })
-        .accessibilityText('打开无痕会话')
+      Row({ space: SPACE_SM }) {
+        Button('＋ 新建账号')
+          .fontSize(FONT_BODY_SM)
+          .fontWeight(WEIGHT_SEMI)
+          .fontColor('#FFFFFF')
+          // White on the dark-mode accent `#3B82F6` is only ~3.7:1; the
+          // AA-safe `#2563EB` step keeps the label >= 4.5:1 in both modes.
+          .backgroundColor(activePillBackground(this.isDark))
+          .height(38)
+          .borderRadius(RADIUS_MD)
+          .layoutWeight(1)
+          .padding({ left: 0, right: 0 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .enabled(!this.createBusy)
+          .onClick(() => {
+            this.handleCreateProfile();
+          })
+          .accessibilityText('新建独立美区账号')
+
+        Button('无痕浏览')
+          .fontSize(FONT_BODY_SM)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.palette().textPrimary)
+          .backgroundColor(this.palette().bgElevated)
+          .height(38)
+          .borderRadius(RADIUS_MD)
+          .layoutWeight(1)
+          .padding({ left: 0, right: 0 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .border({ width: CARD_BORDER, color: this.palette().border })
+          .onClick(() => {
+            this.onOpenIncognito();
+          })
+          .accessibilityText('打开无痕会话')
+
+        Button('指纹自检')
+          .fontSize(FONT_BODY_SM)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.palette().textPrimary)
+          .backgroundColor(this.palette().bgElevated)
+          .height(38)
+          .borderRadius(RADIUS_MD)
+          .layoutWeight(1)
+          .padding({ left: 0, right: 0 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .border({ width: CARD_BORDER, color: this.palette().border })
+          .onClick(() => {
+            this.onOpenSelfTest();
+          })
+          .accessibilityText('打开指纹自检页')
+      }
+      .width('100%')
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_SM, bottom: SPACE_MD })
     }
     .width('100%')
+    .backgroundColor(this.palette().bgPage)
   }
 
   @Builder
@@ -444,13 +480,6 @@ export struct AccountTabView {
 
   build() {
     Column() {
-      // --- Fixed compact top action bar (36vp): always reachable ---
-      Column() {
-        this.topActionBar()
-      }
-      .width('100%')
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: 10, bottom: 2 })
-
       List({ space: 8, scroller: this.listScroller }) {
         // --- Slim isolation status strip (carries the 自检 entry) ---
         ListItem() {
@@ -514,8 +543,13 @@ export struct AccountTabView {
         scrollBackward: NestedScrollMode.SELF_FIRST
       })
       .width('100%')
+      // The list owns the whole top area: status strip + banner + rename bar
+      // + cards all sit directly below the hub's segmented switcher.
       .layoutWeight(1)
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: 6, bottom: SPACE_LG })
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: 6, bottom: SPACE_SM })
+
+      // --- Fixed bottom action bar: always within thumb reach ---
+      this.bottomActionBar()
     }
     .width('100%')
     .height('100%')

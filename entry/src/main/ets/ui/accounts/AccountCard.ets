@@ -3,14 +3,16 @@
  *
  * Compact elevated card (~56vp, unified CARD_RADIUS / CARD_BORDER): fixed-
  * height colored accent bar when active, 28vp avatar badge, 15fp semibold
- * name + 12fp status pill, ONE 12fp metadata line (device model · Cookie
- * count) and a compact quick-menu button with a 44vp hit target. The accent
- * bar deliberately uses a fixed height — a percentage height stretched every
- * card to the full list viewport.
+ * name, ONE 12fp metadata line (device model · Cookie count) and a compact
+ * quick-menu button with a 44vp hit target. The accent bar deliberately uses
+ * a fixed height — a percentage height stretched every card to the full list
+ * viewport.
  *
- * Active vs inactive reads at a glance without shouting: the active card
- * keeps a full-strength accent border + accent bar + tinted surface, while
- * inactive cards stay on the neutral card surface with a hairline border.
+ * Active vs inactive reads at a glance without shouting, and without any
+ * text badge: the active card keeps a 1.5vp accent border + left accent bar
+ * + soft tinted surface, while inactive cards stay on the neutral card
+ * surface with a hairline border. An incognito card still carries its
+ * explicit `无痕` text badge (never color-only).
  */
 import { MobileUsFingerprint, MuseAccountProfile, SecChBrandVersion } from '../../contracts/ProfileContracts';
 import {
@@ -81,10 +83,10 @@ export struct AccountCard {
   }
 
   /**
-   * Both status markers are explicit text badges (never color-only):
-   *   - active profile    → `✓ 使用中`
-   *   - incognito profile → `无痕` (only when not the active card, so the
-   *     row never carries two pills and never wraps)
+   * The active state is expressed ONLY by the outer accent frame, the left
+   * vertical accent bar and the soft tinted surface — no `使用中` text badge.
+   * An incognito profile keeps its explicit `无痕` badge so the account type
+   * is never color-only.
    */
 
   build() {
@@ -116,7 +118,8 @@ export struct AccountCard {
           .margin({ left: SPACE_SM })
           .accessibilityText('账号徽标 ' + this.profile.badgeText)
 
-        // Name + status pill, one concise metadata line underneath.
+        // Name (+ 无痕 badge for incognito profiles), one concise metadata
+        // line underneath. The active card carries no text badge at all.
         Column() {
           Row() {
             Text(this.profile.name)
@@ -127,18 +130,7 @@ export struct AccountCard {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
 
-            if (this.isActive) {
-              Text('✓ 使用中')
-                .fontSize(12)
-                .fontWeight(WEIGHT_SEMI)
-                .fontColor('#FFFFFF')
-                .maxLines(1)
-                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-                .borderRadius(8)
-                .backgroundColor(activePillBackground(this.isDark))
-                .margin({ left: SPACE_SM })
-                .accessibilityText('当前使用中的账号')
-            } else if (this.profile.isIncognito) {
+            if (this.profile.isIncognito) {
               Text('无痕')
                 .fontSize(12)
                 .fontWeight(WEIGHT_MEDIUM)
@@ -201,7 +193,9 @@ export struct AccountCard {
       ? activeCardBackground(this.profile.accentColor, this.isDark)
       : this.palette().bgCard)
     .border({
-      width: this.isActive ? 1 : CARD_BORDER,
+      // 1.5vp outer accent frame is the sole active-state outline cue; the
+      // 3×26vp left bar and soft tint complete it without any text badge.
+      width: this.isActive ? 1.5 : CARD_BORDER,
       color: this.isActive ? this.profile.accentColor : this.palette().border
     })
     .clip(true)

@@ -56,6 +56,21 @@ export function shouldShowHomeShortcut(currentUrl: string): boolean {
   return url.length > 0 && !url.toLowerCase().startsWith(MUSE_HOME_ORIGIN);
 }
 
+/**
+ * True ONLY while the WebView is showing the local fingerprint self-test
+ * page. Index reuses this to render its native `‹ 返回主页` top bar; every
+ * other page (muse.ai, external auth, web_error) stays fully immersive.
+ * Both local schemes the engine may report for `$rawfile()` are accepted,
+ * and matching is case-insensitive with an optional query/hash suffix.
+ */
+export function isFingerprintSelfTestUrl(url: string): boolean {
+  const normalized: string = url.trim().toLowerCase();
+  if (normalized.indexOf('fp_selftest.html') < 0) {
+    return false;
+  }
+  return normalized.startsWith('resource://rawfile/') || normalized.startsWith('file://');
+}
+
 /** Small square icon button used in the hub header (30vp visual, 44vp target). */
 @Component
 struct HubIconButton {

@@ -19,9 +19,19 @@ import {
 } from '../core/constants/StorageKeys';
 import { NOTIFICATION_ROUTE_KEY } from '../core/notifications/NotificationModels';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
-import { HubTab } from '../ui/hub/ControlHubSheet';
+import { HubTab, isFingerprintSelfTestUrl } from '../ui/hub/ControlHubSheet';
 import { setProxyUiDark } from '../ui/proxy/ProxyUiModels';
 import { EdgeControlPill } from '../ui/shell/EdgeControlPill';
+import {
+  CARD_BORDER,
+  FONT_BODY,
+  Palette,
+  SPACE_LG,
+  SPACE_MD,
+  WEIGHT_MEDIUM,
+  WEIGHT_SEMI,
+  getPalette
+} from '../ui/theme/DesignTokens';
 
 /** Width threshold (vp) below which the hub renders as a bottom sheet. */
 const PHONE_BREAKPOINT_VP: number = 700;
@@ -158,25 +168,98 @@ struct Index {
     this.navTick = this.navTick + 1;
   }
 
+  private palette(): Palette {
+    return getPalette(this.isDark);
+  }
+
+  /** True only while the local fingerprint self-test page is on screen. */
+  private selfTestBarVisible(): boolean {
+    return isFingerprintSelfTestUrl(this.webLoadState.currentUrl);
+  }
+
+  /**
+   * Native `‹ 返回主页` bar for the local fingerprint self-test page. It sits
+   * above the web host (never overlays it), owns the status-bar safe area and
+   * disappears completely on muse.ai so normal browsing stays full-screen.
+   */
+  @Builder
+  private selfTestTopBar() {
+    Row() {
+      Text('‹ 返回主页')
+        .fontSize(FONT_BODY)
+        .fontWeight(WEIGHT_MEDIUM)
+        // Dark-mode accent `#3B82F6` on the dark bar is ~3.9:1; the lighter
+        // blue step keeps the link >= 4.5:1 (WCAG AA) in both themes.
+        .fontColor(this.isDark ? '#93C5FD' : this.palette().accent)
+        .height(44)
+        .padding({ left: SPACE_LG, right: SPACE_MD })
+        .textAlign(TextAlign.Center)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .onClick(() => {
+          // Reuse the hub's nav pipeline: bumping the tick makes the mounted
+          // web host execute WebNavCommand.HOME in one tap, no hub required.
+          this.sendNav(WebNavCommand.HOME);
+        })
+        .accessibilityText('返回主页')
+
+      Text('指纹与 WebRTC 自检')
+        .fontSize(FONT_BODY)
+        .fontWeight(WEIGHT_SEMI)
+        .fontColor(this.palette().textPrimary)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .textAlign(TextAlign.End)
+        .layoutWeight(1)
+        .padding({ right: SPACE_LG })
+    }
+    .width('100%')
+    .height(44)
+    .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
+    // Hairline divider: crisp native separation without a shadow.
+    .border({ width: { bottom: CARD_BORDER }, color: this.palette().border })
+  }
+
   @Builder
   private webHostBuilder() {
-    MuseWebHostPanel({
-      ui: this.ui,
-      isDark: this.isDark,
-      topInsetVp: this.topInsetVp,
-      bottomInsetVp: this.bottomInsetVp,
-      navCommandTick: this.navTick,
-      pendingNavCommand: this.pendingNav,
-      closeOverlayTick: this.closeOverlayTick,
-      coordinator: this.coordinator,
-      onLoadStateChange: (state: WebLoadState): void => { this.webLoadState = state; },
-      onOverlayChange: (open: boolean): void => { this.overlayOpen = open; },
-      // Gate overlay "代理设置" jumps straight to the Control Hub PROXY tab.
-      onOpenProxySettings: (): void => {
-        this.hubTab = HubTab.PROXY;
-        this.hubVisible = true;
+    Column() {
+      // Shown ONLY over `resource://rawfile/fp_selftest.html`. The bar
+      // consumes the status-bar inset itself, so the host below receives
+      // topInsetVp 0 and never draws a second spacer.
+      if (this.selfTestBarVisible()) {
+        if (this.topInsetVp > 0) {
+          Row()
+            .width('100%')
+            .height(this.topInsetVp)
+            .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
+        }
+        this.selfTestTopBar()
       }
-    })
+
+      Column() {
+        MuseWebHostPanel({
+          ui: this.ui,
+          isDark: this.isDark,
+          topInsetVp: this.selfTestBarVisible() ? 0 : this.topInsetVp,
+          bottomInsetVp: this.bottomInsetVp,
+          navCommandTick: this.navTick,
+          pendingNavCommand: this.pendingNav,
+          closeOverlayTick: this.closeOverlayTick,
+          coordinator: this.coordinator,
+          onLoadStateChange: (state: WebLoadState): void => { this.webLoadState = state; },
+          onOverlayChange: (open: boolean): void => { this.overlayOpen = open; },
+          // Gate overlay "代理设置" jumps straight to the Control Hub PROXY tab.
+          onOpenProxySettings: (): void => {
+            this.hubTab = HubTab.PROXY;
+            this.hubVisible = true;
+          }
+        })
+      }
+      .width('100%')
+      .layoutWeight(1)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
   }
 
   /**
