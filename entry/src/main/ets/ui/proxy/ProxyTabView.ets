@@ -41,15 +41,29 @@ import {
   StatusPill
 } from './ProxyUiWidgets';
 
-/** Human label for a proxy mode. */
-function modeLabel(mode: ProxyMode): string {
+/**
+ * Human label for a proxy mode. CHAINED must always read `链式出口` — the
+ * hero card must never degrade to `直连` while a chain is active.
+ */
+export function modeLabel(mode: ProxyMode): string {
   if (mode === ProxyMode.STANDARD) {
     return '普通';
   }
   if (mode === ProxyMode.CHAINED) {
-    return '链式';
+    return '链式出口';
   }
   return '直连';
+}
+
+/** Mode pill background: neutral direct, blue standard, amber chained. */
+export function modePillBackground(mode: ProxyMode, dark: boolean): string {
+  if (mode === ProxyMode.STANDARD) {
+    return ProxyUiColors.primarySoft(dark);
+  }
+  if (mode === ProxyMode.CHAINED) {
+    return ProxyUiColors.warnSoft(dark);
+  }
+  return ProxyUiColors.chipRest(dark);
 }
 
 /** Mode color: direct gray, standard blue, chained amber. */
@@ -120,6 +134,18 @@ function heroDelayForeground(snapshot: ProxySnapshot): string {
     return ProxyUiColors.neutralText(isProxyUiDark());
   }
   return '#FFFFFF';
+}
+
+/**
+ * Hero exit-node text. In CHAINED mode a missing node — or a stray direct
+ * marker left over from a previous mode — must never surface `直连`.
+ */
+export function heroNodeText(mode: ProxyMode, activeNode: string): string {
+  const directLabel: boolean = activeNode === '直连' || activeNode === 'DIRECT';
+  if (mode === ProxyMode.CHAINED) {
+    return activeNode.length === 0 || directLabel ? '未选择链式出口' : activeNode;
+  }
+  return activeNode.length > 0 ? activeNode : '未选择节点';
 }
 
 /** Neutral contract-shaped defaults so @Prop initializers stay type-clean. */
@@ -249,16 +275,14 @@ export struct ProxyTabView {
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
           .fontColor(modeColor(this.snapshot.mode, isProxyUiDark()))
-          .backgroundColor(this.snapshot.mode === ProxyMode.DIRECT
-            ? ProxyUiColors.chipRest(isProxyUiDark())
-            : ProxyUiColors.primarySoft(isProxyUiDark()))
+          .backgroundColor(modePillBackground(this.snapshot.mode, isProxyUiDark()))
           .borderRadius(8)
           .padding({ left: 8, right: 8, top: 3, bottom: 3 })
       }
       .width('100%')
 
-      // Active exit node
-      Text(this.snapshot.activeNode.length > 0 ? this.snapshot.activeNode : '未选择节点')
+      // Active exit node (CHAINED never renders a 直连 fallback)
+      Text(heroNodeText(this.snapshot.mode, this.snapshot.activeNode))
         .fontSize(15)
         .fontWeight(600)
         .fontColor(ProxyUiColors.text(isProxyUiDark()))
@@ -429,6 +453,9 @@ export struct ProxyTabView {
       // the tab uses a plain Scroll + Column instead. NodeExplorerView is
       // deliberately non-scrollable (paginated Column) — still exactly one
       // vertical scroll container, zero nested scroll conflicts.
+      // REGRESSION GUARD: no descendant of this Scroll may use
+      // `.height('100%')` — an unbounded Scroll resolves it against the
+      // viewport, stretching each node row to ~2113px on HarmonyOS 7.
       Scroll() {
         Column({ space: 8 }) {
           this.heroCard()

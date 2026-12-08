@@ -438,6 +438,11 @@ export struct NodeExplorerView {
       })
   }
 
+  /**
+   * Compact node card (~50vp). Height is driven by padding + minHeight only:
+   * a `.height('100%')` anywhere inside would resolve against the unbounded
+   * parent Scroll viewport and inflate every row to full-screen height.
+   */
   @Builder
   nodeRow(node: ProxyNode) {
     Row({ space: 8 }) {
@@ -522,7 +527,6 @@ export struct NodeExplorerView {
         .alignItems(VerticalAlign.Center)
       }
       .layoutWeight(1)
-      .height('100%')
       .alignItems(VerticalAlign.Center)
       .onClick(() => this.onSelectNode(node.name))
       .accessibilityText('节点 ' + node.name + '，延迟 ' + nodeDelayText(node.delayMs)
@@ -538,6 +542,7 @@ export struct NodeExplorerView {
         .borderRadius(8)
         .width(40)
         .height(30)
+        .padding({ left: 0, right: 0 })
         .constraintSize({ minWidth: 38 })
         .enabled(this.pingingNodeName !== node.name)
         .stateEffect(true)
@@ -546,8 +551,9 @@ export struct NodeExplorerView {
           + (this.pingingNodeName === node.name ? '，测速中' : ''))
     }
     .width('100%')
-    .constraintSize({ minHeight: 48 })
-    .padding({ left: 10, right: 8, top: 6, bottom: 6 })
+    .constraintSize({ minHeight: 50 })
+    .padding({ left: 10, right: 8, top: 8, bottom: 8 })
+    .alignItems(VerticalAlign.Center)
     .borderRadius(10)
     .backgroundColor(node.name === this.activeNodeName
       ? ProxyUiColors.primarySoft(isProxyUiDark()) : ProxyUiColors.field(isProxyUiDark()))

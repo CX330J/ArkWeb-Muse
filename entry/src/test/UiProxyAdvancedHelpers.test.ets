@@ -26,6 +26,7 @@ import { describe, it, expect } from '@ohos/hypium';
 import {
   HopAttributionStatus,
   LandingProtocol,
+  ProxyMode,
   ProxyNode,
   RegionTier,
   ScoreWeights
@@ -41,7 +42,13 @@ import {
   nodeBadgePrefix
 } from '../main/ets/ui/proxy/NodeExplorerView';
 import { clampFabTop } from '../main/ets/ui/shell/EdgeControlPill';
-import { ProxyTabView, defaultSnapshot } from '../main/ets/ui/proxy/ProxyTabView';
+import {
+  ProxyTabView,
+  defaultSnapshot,
+  heroNodeText,
+  modeLabel,
+  modePillBackground
+} from '../main/ets/ui/proxy/ProxyTabView';
 import { AdvancedProxyTabView } from '../main/ets/ui/advanced/AdvancedProxyTabView';
 import {
   defaultChainConfig,
@@ -51,6 +58,7 @@ import {
 import { shouldShowHomeShortcut } from '../main/ets/ui/hub/ControlHubSheet';
 import { defaultFilterConfig } from '../main/ets/proxy/filter/FilterEngine';
 import {
+  ProxyUiColors,
   formatByteSize,
   formatDelayText,
   delayStatusColor,
@@ -664,6 +672,34 @@ export default function uiProxyAdvancedHelpersTest() {
       expect(strictUnknownPenalty(0, true)).assertEqual(0);
       expect(strictUnknownPenalty(2, false)).assertEqual(0);
       expect(strictUnknownPenalty(2, true)).assertEqual(30);
+    });
+
+    // ------------------------------------------------------------------
+    // ProxyTabView hero card — chained mode labels
+    // ------------------------------------------------------------------
+    it('proxyModeHeroLabels', 0, () => {
+      // CHAINED must read 链式出口 and never degrade to 直连.
+      expect(modeLabel(ProxyMode.CHAINED)).assertEqual('链式出口');
+      expect(modeLabel(ProxyMode.STANDARD)).assertEqual('普通');
+      expect(modeLabel(ProxyMode.DIRECT)).assertEqual('直连');
+      // CHAINED gets the amber soft pill; STANDARD blue soft; DIRECT neutral.
+      expect(modePillBackground(ProxyMode.CHAINED, false))
+        .assertEqual(ProxyUiColors.warnSoft(false));
+      expect(modePillBackground(ProxyMode.CHAINED, true))
+        .assertEqual(ProxyUiColors.warnSoft(true));
+      expect(modePillBackground(ProxyMode.STANDARD, false))
+        .assertEqual(ProxyUiColors.primarySoft(false));
+      expect(modePillBackground(ProxyMode.DIRECT, false))
+        .assertEqual(ProxyUiColors.chipRest(false));
+    });
+
+    it('heroNodeTextNeverDirectWhenChained', 0, () => {
+      expect(heroNodeText(ProxyMode.CHAINED, '🇯🇵AWS日本09')).assertEqual('🇯🇵AWS日本09');
+      expect(heroNodeText(ProxyMode.CHAINED, '')).assertEqual('未选择链式出口');
+      expect(heroNodeText(ProxyMode.CHAINED, '直连')).assertEqual('未选择链式出口');
+      expect(heroNodeText(ProxyMode.CHAINED, 'DIRECT')).assertEqual('未选择链式出口');
+      expect(heroNodeText(ProxyMode.STANDARD, '')).assertEqual('未选择节点');
+      expect(heroNodeText(ProxyMode.DIRECT, 'DIRECT')).assertEqual('DIRECT');
     });
 
     // ------------------------------------------------------------------
