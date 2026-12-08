@@ -583,22 +583,31 @@ export struct ProxyTabView {
         this.heroChainedConfigured(), this.landingDisplayName))
   }
 
+  /**
+   * One-line subscription bar caption: `<name> · <N> 节点`.
+   *
+   * The name and the node count used to be two separate `Text`s with
+   * `.layoutWeight(1)` on the first only, which pushed the count to the far
+   * right and left a huge awkward middle gap (`ExampleAirport 等 3 订阅        · 181 节点`).
+   * They are now composed into ONE string so they read naturally side by side.
+   */
+  private subscriptionBarText(): string {
+    return this.subscriptionDisplayName() + ' · '
+      + this.subscriptionNodeCount().toString() + ' 节点';
+  }
+
   @Builder
   subscriptionBar() {
     // ONE crisp row: subscription name + node-count caption inline. The old
     // `当前订阅` eyebrow line was redundant and cost a full caption row.
     Row({ space: 8 }) {
-      Text(this.subscriptionDisplayName())
+      Text(this.subscriptionBarText())
         .fontSize(13)
         .fontWeight(600)
         .fontColor(ProxyUiColors.text(this.darkMode))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
-      Text('· ' + this.subscriptionNodeCount().toString() + ' 节点')
-        .fontSize(11)
-        .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-        .maxLines(1)
       Row({ space: 6 }) {
         GhostButton({
           label: '订阅',

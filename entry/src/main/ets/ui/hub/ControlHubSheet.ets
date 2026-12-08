@@ -23,7 +23,6 @@ import {
   SPACE_SM,
   SPACE_LG,
   RADIUS_LG,
-  FONT_CAPTION,
   FONT_BODY_SM,
   FONT_BODY,
   WEIGHT_MEDIUM,
@@ -331,10 +330,12 @@ export struct ControlHubSheet {
   build() {
     Column() {
       // ===== 1. Compact header (one 30vp identity line) =====
-      // Tight 19/14 line heights keep the two text rows inside the avatar's
-      // 30vp footprint instead of stretching the header to ~52vp.
+      // Avatar badge + account name only, vertically centered on the single
+      // 30vp line. The old `🇺🇸 <deviceModel>` fingerprint subline added a
+      // second row of clutter (and doubled the header height) for a fact the
+      // Accounts tab already shows, so it is gone.
       Row() {
-        // Active account avatar + name + fingerprint subline.
+        // Active account avatar + name.
         Row() {
           Text(this.activeProfile.badgeText)
             .fontSize(12)
@@ -347,24 +348,15 @@ export struct ControlHubSheet {
             .backgroundColor(this.activeProfile.accentColor)
             .accessibilityText('当前账号 ' + this.activeProfile.name)
 
-          Column() {
-            Text(this.activeProfile.name)
-              .fontSize(FONT_BODY)
-              .fontWeight(WEIGHT_BOLD)
-              .lineHeight(19)
-              .fontColor(this.palette().textPrimary)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text('🇺🇸 ' + this.activeProfile.fingerprint.deviceModel)
-              .fontSize(FONT_CAPTION)
-              .lineHeight(14)
-              .fontColor(this.palette().textSecondary)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .alignItems(HorizontalAlign.Start)
-          .margin({ left: SPACE_SM, right: SPACE_SM })
-          .layoutWeight(1)
+          Text(this.activeProfile.name)
+            .fontSize(FONT_BODY)
+            .fontWeight(WEIGHT_BOLD)
+            .lineHeight(19)
+            .fontColor(this.palette().textPrimary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .margin({ left: SPACE_SM, right: SPACE_SM })
+            .layoutWeight(1)
         }
         .alignItems(VerticalAlign.Center)
         .layoutWeight(1)

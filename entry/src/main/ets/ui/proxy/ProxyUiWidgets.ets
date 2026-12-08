@@ -22,6 +22,14 @@ export const MIN_TOUCH_VP: number = 44;
 /** Fallback window after which an unconfirmed segment tap reverts (ms). */
 const SEGMENT_OPTIMISTIC_FALLBACK_MS: number = 500;
 
+/**
+ * Calm slate surface behind the `已停止` status pill: a soft light tint in
+ * light mode and an elevated dark surface in dark mode — never a dark grey
+ * fill that would make the neutral ink unreadable.
+ */
+const STOPPED_SOFT_LIGHT: string = '#F1F5F9';
+const STOPPED_SOFT_DARK: string = '#222731';
+
 /** Debounce before a typed numeric field is committed to the host (ms). */
 const NUMBER_FIELD_COMMIT_DEBOUNCE_MS: number = 600;
 
@@ -210,6 +218,31 @@ export struct SegmentedBar {
 // Status pill (dot + text)
 // ---------------------------------------------------------------------------
 
+/**
+ * Semantic tone of a status dot color: `success` / `warn` / `danger` /
+ * `primary` (the fallback for any unknown accent).
+ *
+ * Non-solid pills need the tone to pick the matching SOFT surface + AA ink;
+ * painting the raw `dotColor` at 10% alpha as the surface (the old behavior)
+ * produced the unreadable dark-red-on-dark-grey `异常` pill in light mode.
+ */
+export function statusPillTone(dotColor: string): string {
+  const c: string = dotColor.trim().toUpperCase();
+  if (c === '#B91C1C' || c === '#DC2626' || c === '#EF4444' || c === '#F87171'
+    || c === '#991B1B' || c === '#7F1D1D') {
+    return 'danger';
+  }
+  if (c === '#92400E' || c === '#B45309' || c === '#D97706' || c === '#F59E0B'
+    || c === '#FBBF24' || c === '#A16207') {
+    return 'warn';
+  }
+  if (c === '#166534' || c === '#15803D' || c === '#16A34A' || c === '#22C55E'
+    || c === '#4ADE80' || c === '#14532D') {
+    return 'success';
+  }
+  return 'primary';
+}
+
 @Component
 export struct StatusPill {
   @Prop text: string = '';
@@ -228,6 +261,15 @@ export struct StatusPill {
     if (this.text === '未测速') {
       return ProxyUiColors.neutralSurfaceAlt(this.darkMode);
     }
+    // Stopped / transitional states keep their semantic hue in the SURFACE
+    // (calm slate / amber) while the ink stays neutral: `已停止` used to be a
+    // nearly invisible neutral-on-neutral pill.
+    if (this.text === '启动中' || this.text === '停止中') {
+      return ProxyUiColors.warnSoft(this.darkMode);
+    }
+    if (this.text === '已停止') {
+      return this.darkMode ? STOPPED_SOFT_DARK : STOPPED_SOFT_LIGHT;
+    }
     return ProxyUiColors.neutralSurface(this.darkMode);
   }
 
@@ -240,23 +282,80 @@ export struct StatusPill {
     return readableForegroundOn(this.dotColor);
   }
 
+  /**
+   * Semantic ink for a NON-solid pill (dot + label).
+   *
+   * The old `dotColor` ink over `dotColor + '1A'` (10% alpha) collapsed to
+   * dark-red-on-dark-grey in light mode: the 10% alpha tint over the card
+   * surface is nearly the surface color, so a deepened light-mode red
+   * (`#B91C1C`) landed on a mid-grey and became unreadable. Non-solid pills
+   * now use the AA-safe semantic inks from the shared palette, which are
+   * pinned >= 4.5:1 against the soft fills returned by `softBackground()`.
+   */
+  private softForeground(): string {
+    const tone: string = statusPillTone(this.dotColor);
+    if (tone === 'danger') {
+      return ProxyUiColors.danger(this.darkMode);
+    }
+    if (tone === 'warn') {
+      return ProxyUiColors.warn(this.darkMode);
+    }
+    if (tone === 'success') {
+      return ProxyUiColors.success(this.darkMode);
+    }
+    return ProxyUiColors.primary(this.darkMode);
+  }
+
+  /** Neutral dot: amber while transitional, slate otherwise. */
+  private neutralDotColor(): string {
+    if (this.text === '启动中' || this.text === '停止中') {
+      return ProxyUiColors.warn(this.darkMode);
+    }
+    return ProxyUiColors.neutralDot(this.darkMode);
+  }
+
+  /** Neutral ink: amber while transitional, otherwise the AA-safe slate. */
+  private neutralTextColor(): string {
+    if (this.text === '启动中' || this.text === '停止中') {
+      return ProxyUiColors.warn(this.darkMode);
+    }
+    return ProxyUiColors.neutralText(this.darkMode);
+  }
+
+  /** Light tinted soft fill (light) / elevated soft fill (dark) — never grey. */
+  private softBackground(): string {
+    const tone: string = statusPillTone(this.dotColor);
+    if (tone === 'danger') {
+      return ProxyUiColors.dangerSoft(this.darkMode);
+    }
+    if (tone === 'warn') {
+      return ProxyUiColors.warnSoft(this.darkMode);
+    }
+    if (tone === 'success') {
+      return ProxyUiColors.successSoft(this.darkMode);
+    }
+    return ProxyUiColors.primarySoft(this.darkMode);
+  }
+
   build() {
     Row({ space: 6 }) {
       Circle()
         .width(8)
         .height(8)
-        .fill(this.isNeutral() ? ProxyUiColors.neutralDot(this.darkMode)
-          : (this.solid ? this.solidForeground() : this.dotColor))
+        .fill(this.isNeutral() ? this.neutralDotColor()
+          : (this.solid ? this.solidForeground() : this.softForeground()))
       Text(this.text)
         .fontSize(11)
         .fontWeight(FontWeight.Medium)
-        .fontColor(this.isNeutral() ? ProxyUiColors.neutralText(this.darkMode)
-          : (this.solid ? this.solidForeground() : this.dotColor))
+        .fontColor(this.isNeutral() ? this.neutralTextColor()
+          : (this.solid ? this.solidForeground() : this.softForeground()))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .padding({ left: 9, right: 9, top: 3, bottom: 3 })
     .borderRadius(8)
     .backgroundColor(this.isNeutral() ? this.neutralSurfaceColor()
-      : (this.solid ? this.dotColor : this.dotColor + '1A'))
+      : (this.solid ? this.dotColor : this.softBackground()))
     .alignItems(VerticalAlign.Center)
     .accessibilityText(this.text)
   }
