@@ -31,7 +31,12 @@ import {
   nodeMatchesListFilter,
   partitionNodeRows
 } from '../../../main/ets/ui/proxy/NodeListModel';
-import { formatHopAttributionDetail } from '../../../main/ets/ui/proxy/ProxyUiModels';
+import {
+  formatHopAttributionDetail,
+  NodeRegionBadge,
+  nodeRegionBadge,
+  stripInvisibleTwFlag
+} from '../../../main/ets/ui/proxy/ProxyUiModels';
 import {
   NodeTopologyMeta,
   PoolTier,
@@ -450,6 +455,36 @@ export default function iteration9UpgradeTest() {
         .assertEqual('⚠ 网络波动，请重试');
       expect(formatHopAttributionDetail(makeAttr(HopAttributionStatus.OFFLINE, -1, -1, 0)))
         .assertEqual('⚠ 当前离线');
+    });
+  });
+
+  describe('iteration9InvisibleTwFlag', () => {
+    it('stripInvisibleTwFlagRemovesOnlyTheTwPair', 0, () => {
+      // CN ROM paints the raw pair as a blank gap: the display copy drops it
+      // AND the separator space, while other flags / plain names stay intact.
+      expect(stripInvisibleTwFlag('🇹🇼 V-TW 01')).assertEqual('V-TW 01');
+      expect(stripInvisibleTwFlag('V-TW 🇹🇼 01')).assertEqual('V-TW 01');
+      expect(stripInvisibleTwFlag('V-TW 01')).assertEqual('V-TW 01');
+      expect(stripInvisibleTwFlag('🇭🇰 V-HK 01')).assertEqual('🇭🇰 V-HK 01');
+      expect(stripInvisibleTwFlag('🇯🇵 V日本 01')).assertEqual('🇯🇵 V日本 01');
+      // Idempotent — the row re-runs it on every rebuild.
+      const once: string = stripInvisibleTwFlag('🇹🇼 V-TW 01');
+      expect(stripInvisibleTwFlag(once)).assertEqual('V-TW 01');
+    });
+
+    it('twFlaggedNameGetsTwPillInsteadOfInvisibleGlyph', 0, () => {
+      // A carried 🇹🇼 pair must no longer suppress the compact pill...
+      const carried: NodeRegionBadge = nodeRegionBadge('TW', '🇹🇼 V-TW 01');
+      expect(carried.text).assertEqual('TW');
+      expect(carried.pill).assertTrue();
+      // ...even when the code is only inferable from the name itself.
+      const inferred: NodeRegionBadge = nodeRegionBadge('', '🇹🇼 V-TW 01');
+      expect(inferred.text).assertEqual('TW');
+      expect(inferred.pill).assertTrue();
+      // Visible flags still suppress the badge entirely.
+      const hk: NodeRegionBadge = nodeRegionBadge('HK', '🇭🇰 V-HK 01');
+      expect(hk.text).assertEqual('');
+      expect(hk.pill).assertFalse();
     });
   });
 }

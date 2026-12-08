@@ -41,6 +41,7 @@ import {
   isProxyUiDark,
   nodeRegionBadge,
   regionBadgeText,
+  stripInvisibleTwFlag,
   nodeSubTagText
 } from './ProxyUiModels';
 import {
@@ -642,8 +643,8 @@ export struct NodeExplorerView {
               Text(nodeBadgePrefix(node.name))
                 .fontSize(13)
             } else if (this.regionBadgeFor(node).text.length > 0) {
-              // Known region: flag emoji. TW (and unknown codes) render as a
-              // compact pill because the CN ROM font has no 🇹🇼 glyph.
+              // Known region: flag emoji. TW always renders as a compact pill
+              // because the CN ROM font paints the raw 🇹🇼 pair as a blank.
               if (this.regionBadgeFor(node).pill) {
                 Text(this.regionBadgeFor(node).text)
                   .fontSize(FONT_CAPTION)
@@ -659,7 +660,7 @@ export struct NodeExplorerView {
                   .maxLines(1)
               }
             }
-            Text(node.name)
+            Text(stripInvisibleTwFlag(node.name))
               .fontSize(14)
               // The active node reads bolder; its green frame carries the
               // selection so no checkmark glyph eats horizontal space.

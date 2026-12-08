@@ -959,27 +959,75 @@ export function inferRegionCodeFromName(nodeName: string): string {
 
 /** Region badge rendering decision for one node row. */
 export interface NodeRegionBadge {
-  /** '' when the name already carries its own flag emoji (no badge). */
+  /**
+   * '' when the name already carries its own (visible) flag emoji, so no
+   * badge is rendered. Never '' for TW: that region always gets the pill.
+   */
   text: string;
   /** True when `text` is a short code that must render as a pill. */
   pill: boolean;
 }
 
 /**
+ * The 🇹🇼 regional-indicator pair, built from its two code points so the
+ * invisible glyph can never be confused with a blank in source.
+ */
+export const TW_FLAG_EMOJI: string = String.fromCodePoint(0x1F1F9, 0x1F1FC);
+
+/**
+ * DISPLAY-ONLY cleanup for node names that carry the 🇹🇼 regional-indicator
+ * pair. HarmonyOS CN ROM fonts intentionally paint this pair as a blank gap,
+ * so `🇹🇼 V-TW 01` rendered as an unlabelled ` V-TW 01` in the live
+ * screenshot. The node row renders this stripped copy in front of our
+ * compact `TW` pill; the RAW `node.name` (selection / probing / row keys) is
+ * never altered.
+ *
+ * Leading and inline pairs are removed together with the separator space
+ * they leave behind, and the result is idempotent. Other flags (🇭🇰 / 🇯🇵)
+ * render natively and are kept verbatim.
+ */
+export function stripInvisibleTwFlag(name: string): string {
+  if (name.indexOf(TW_FLAG_EMOJI) < 0) {
+    return name;
+  }
+  let result: string = '';
+  let rest: string = name;
+  let idx: number = rest.indexOf(TW_FLAG_EMOJI);
+  while (idx >= 0) {
+    result = result + rest.substring(0, idx);
+    rest = rest.substring(idx + TW_FLAG_EMOJI.length);
+    // Drop the separator space that followed the invisible pair so an
+    // inline removal never leaves a double gap.
+    if (rest.charAt(0) === ' ') {
+      rest = rest.substring(1);
+    }
+    idx = rest.indexOf(TW_FLAG_EMOJI);
+  }
+  result = result + rest;
+  // A leading pair leaves a stray leading gap behind — trim the display copy.
+  let start: number = 0;
+  while (start < result.length && result.charAt(start) === ' ') {
+    start++;
+  }
+  let end: number = result.length;
+  while (end > start && result.charAt(end - 1) === ' ') {
+    end--;
+  }
+  return result.substring(start, end);
+}
+
+/**
  * Decide the leading region badge for a node row.
  *
- * - the name already carries a flag emoji -> no separate badge;
- * - `TW` renders a compact `TW` pill on purpose: HarmonyOS CN ROM fonts
- *   frequently have no glyph for the 🇹🇼 regional-indicator pair, which left
- *   an awkward blank gap in the live screenshot;
+ * - a name that carries the invisible 🇹🇼 pair (typically leading) ALWAYS
+ *   gets the compact `TW` pill — the CN ROM font paints the raw pair as a
+ *   blank gap, which left row 1 (`🇹🇼 V-TW 01`) unlabelled;
+ * - `TW` renders a compact `TW` pill on purpose (same CN ROM reason);
+ * - a name that carries any OTHER flag emoji -> no separate badge;
  * - other known ISO-2 codes render their flag emoji;
  * - unknown/empty region codes fall back to a code pill, then 🌍.
  */
 export function nodeRegionBadge(regionCode: string, nodeName: string): NodeRegionBadge {
-  if (regionBadgeText(nodeName).length > 0) {
-    const carried: NodeRegionBadge = { text: '', pill: false };
-    return carried;
-  }
   let code: string = regionCode.trim().toUpperCase();
   // Non-ISO placeholders (`OTHER`, `UNKNOWN`) are not renderable codes.
   if (code.length !== 2) {
@@ -988,9 +1036,13 @@ export function nodeRegionBadge(regionCode: string, nodeName: string): NodeRegio
   if (code.length === 0) {
     code = inferRegionCodeFromName(nodeName);
   }
-  if (code === 'TW') {
+  if (code === 'TW' || nodeName.indexOf(TW_FLAG_EMOJI) === 0) {
     const tw: NodeRegionBadge = { text: 'TW', pill: true };
     return tw;
+  }
+  if (regionBadgeText(nodeName).length > 0) {
+    const carried: NodeRegionBadge = { text: '', pill: false };
+    return carried;
   }
   const flag: string = regionCodeToFlagEmoji(code);
   if (flag.length > 0) {
