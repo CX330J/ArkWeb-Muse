@@ -1018,7 +1018,6 @@ export struct ChainedProxyCard {
       if (this.advancedExpanded) {
         ToggleRow({
           label: '严格协议门控',
-          hint: '仅允许受支持协议进入链式候选池',
           isOn: this.config.strictProtocolGate,
           onToggle: (on: boolean) => {
             this.config.strictProtocolGate = on;
@@ -1055,7 +1054,6 @@ export struct ChainedProxyCard {
 
         NumberFieldRow({
           label: '容灾池大小',
-          hint: '默认 60 路邻近中转',
           fieldValue: this.config.fallbackPoolSize.toString(),
           onFieldChange: (value: string) => {
             this.config.fallbackPoolSize = clampInt(value, 4, 80, 60);
@@ -1065,7 +1063,6 @@ export struct ChainedProxyCard {
 
         NumberFieldRow({
           label: '连续故障阈值',
-          hint: '连续失败达到该次数后切换',
           fieldValue: this.config.consecutiveFailThreshold.toString(),
           onFieldChange: (value: string) => {
             this.config.consecutiveFailThreshold = clampInt(value, 1, 5, 3);
@@ -1075,7 +1072,6 @@ export struct ChainedProxyCard {
 
         NumberFieldRow({
           label: '切换冷却时间',
-          hint: '单位：秒',
           fieldValue: this.config.switchCooldownSeconds.toString(),
           onFieldChange: (value: string) => {
             this.config.switchCooldownSeconds = clampInt(value, 60, 3600, 180);
@@ -1119,16 +1115,6 @@ export struct ChainedProxyCard {
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
-
-        // Plain-language contract for the dedicated dual mode: CHAINED is a
-        // strict 2-hop exit, OFF is the standard Clash subscription mode.
-        Text('开启后全程强制两跳落地，严禁降级普通单跳；关闭则使用普通 Clash 订阅模式')
-          .fontSize(11)
-          .lineHeight(16)
-          .fontColor(ProxyUiColors.textTertiary(this.darkMode))
-          .maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
 
         if (this.chainEnabled
           && (this.config.landing.server.length === 0 || this.config.landing.port <= 0)) {

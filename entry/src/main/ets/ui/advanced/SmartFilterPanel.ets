@@ -258,13 +258,6 @@ export struct SmartFilterPanel {
         .fontWeight(600)
         .fontColor(ProxyUiColors.text(this.darkMode))
 
-      Text('规则（屏蔽地区/倍率/去重）实时作用于代理池；一键筛选测速并推荐最优节点')
-        .fontSize(FONT_CAPTION)
-        .fontColor(ProxyUiColors.textTertiary(this.darkMode))
-        .width('100%')
-        .maxLines(2)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-
       PrimaryButton({
         label: this.screeningActive ? '停止筛选' : '一键智能筛选',
         // 停止筛选 is destructive: danger tint instead of the primary blue.
@@ -432,14 +425,6 @@ export struct SmartFilterPanel {
             this.filterConfig.preferredRegions.length === 0, PREF_NONE)
         }
         .width('100%')
-
-        Text('用于普通 Clash 模式与智能筛选；链式模式中转自动遵循 OpenWrt 邻近优先（港/台/日/韩/新）')
-          .fontSize(11)
-          .lineHeight(16)
-          .fontColor(ProxyUiColors.textTertiary(this.darkMode))
-          .maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)

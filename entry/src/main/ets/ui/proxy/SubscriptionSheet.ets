@@ -680,15 +680,6 @@ export struct SubscriptionSheet {
               .fontColor(ProxyUiColors.text(this.darkMode))
               .maxLines(1)
 
-            Text('支持直接导入 Clash 订阅链接、YAML、Base64 或节点链接；多订阅自动合并入池')
-              .fontSize(12)
-              .lineHeight(17)
-              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
-              .maxLines(2)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .width('100%')
-              .accessibilityText('订阅导入说明：支持 Clash 链接、YAML、Base64 或节点链接，多订阅自动合并入池')
-
             // Full-width neutral segmented source selector (never a floating
             // pair of chips): solid brand blue stays reserved for the CTA.
             SegmentedBar({
