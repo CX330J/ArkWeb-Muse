@@ -371,6 +371,9 @@ export class PurityHttpClient {
         return result;
       }
       throw new Error('unexpected_payload');
+    } catch (err) {
+      // arkts-limited-throw: rethrow a typed Error, never the raw catch value.
+      throw err as Error;
     } finally {
       req.destroy();
     }
