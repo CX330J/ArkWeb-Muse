@@ -12,7 +12,7 @@
  * Proven async-resilience behavior (carried over from ArkWeb-ChatGPT):
  *  - per-process random controller secret (two UUIDs concatenated)
  *  - non-blocking kernel start + bounded /version readiness probe
- *    (20 x 150ms, 12s overall cap)
+ *    (60 x 50ms, 6s overall cap)
  *  - applyProxyOverride/removeProxyOverride with 8s timeout
  *  - every controller call sets usingProxy:false and a Bearer secret header
  *  - busy-flag serialization of lifecycle ops; listeners isolated per call
@@ -191,6 +191,15 @@ interface AutoSelectPlan {
   targetGroup: string;
 }
 
+/**
+ * Group membership captured while walking the live active-selection chain.
+ * Reused by the boot plan so `startCore()` does not fetch the same
+ * `/proxies/<group>` documents a second time.
+ */
+interface LiveGroupMembers {
+  byGroup: Map<string, Array<string>>;
+}
+
 /** Live mihomo selection target resolved from a chained-mode node tap. */
 interface ChainedSelectionTarget {
   /** Group that actually accepts the chain name (自动容灾优选 by default). */
@@ -215,10 +224,16 @@ interface ActiveConfigResult {
 export type ChainInjectionBuilder = () => Promise<ChainConfigInjection | null>;
 
 const TAG: string = 'ProxyManager';
-/** Readiness probe cadence (ms) and overall cap (ms). */
-const READY_PROBE_INTERVAL_MS: number = 150;
-const READY_PROBE_MAX_TRIES: number = 20;
-const READY_PROBE_CAP_MS: number = 12000;
+/**
+ * Readiness probe cadence (ms) and overall cap (ms). 50 ms cadence reaches a
+ * booting controller in well under a second; the 6 s cap still bounds a frozen
+ * kernel without stretching a healthy boot.
+ */
+const READY_PROBE_INTERVAL_MS: number = 50;
+const READY_PROBE_MAX_TRIES: number = 60;
+const READY_PROBE_CAP_MS: number = 6000;
+/** Extra socket-read slack over the mihomo `/delay?timeout=` budget (ms). */
+const PROBE_READ_TIMEOUT_PAD_MS: number = 600;
 /** Foreground liveness: grace before the single re-probe after a failed /version (ms). */
 const KERNEL_RECOVERY_RETRY_MS: number = 300;
 /**
@@ -233,21 +248,28 @@ const PORT_CONFLICT_RETRY_MS: number = 250;
 const WEB_PROXY_TIMEOUT_MS: number = 8000;
 /**
  * Fast verified boot race sizing. Stage 1 probes a single primary URL in
- * bounded waves so a working airport reaches RUNNING in ~1.5-2.5 s instead of
+ * bounded waves so a working airport reaches RUNNING in ~1-2.5 s instead of
  * scanning all 60 candidates with dual-URL 4 s budgets.
  *
- * Cold-start tuning (Iteration 8A): concurrency 10 / 2 verified successes /
- * 350 ms post-first grace / 2.2 s per-probe budget. Two verified NEAR chains
- * are enough to pick the faster winner immediately, and the ArkWeb gate now
- * opens right after the 2-hop chain is selected — the optional 1-hop
- * attribution probe runs asynchronously afterwards.
+ * Iteration 10E cold-start tuning: concurrency 12 / 2 verified successes /
+ * 200 ms post-first grace / 1.8 s per-probe budget. Wave 1 front-loads the
+ * last-known-good route plus up to 3 proven/fast nodes, then races the rest
+ * airport-diverse. Two verified NEAR chains are enough to pick the faster
+ * winner immediately, and the ArkWeb gate opens right after the 2-hop chain is
+ * selected — the optional 1-hop attribution probe runs asynchronously.
  */
-const STARTUP_PROBE_CONCURRENCY: number = 10;
-const STARTUP_PROBE_TIMEOUT_MS: number = 2200;
+const STARTUP_PROBE_CONCURRENCY: number = 12;
+const STARTUP_PROBE_TIMEOUT_MS: number = 1800;
 const STARTUP_TARGET_SUCCESSES: number = 2;
-const STARTUP_GRACE_AFTER_FIRST_MS: number = 350;
+const STARTUP_GRACE_AFTER_FIRST_MS: number = 200;
 /** Wave 1 size: 12 at boot keeps the verified gate opening in ~1-2 s. */
 const STARTUP_WAVE_SIZE: number = 12;
+/**
+ * HARD wall-clock cap for the entire verified boot race (all waves, the
+ * secondary-URL pass and the FAR fallback). Worst-case total outage fails
+ * closed at this deadline instead of stacking 60+ sequential probe timeouts.
+ */
+export const STARTUP_TOTAL_BUDGET_MS: number = 8000;
 /** Manual "自动选优" race: wider wave, crisper (~2-3 s) result. */
 const MANUAL_PROBE_CONCURRENCY: number = 10;
 const MANUAL_PROBE_TIMEOUT_MS: number = 2500;
@@ -544,6 +566,29 @@ export function prioritizeAutoSelectNodes(nodes: Array<ProxyNode>, cap: number):
       }
     }
   }
+  return out;
+}
+
+/**
+ * Move the last-known-good route to the FRONT of a fresh auto-select plan.
+ *
+ * The verified boot race front-loads the previous active node so a still-alive
+ * route is re-verified with a single probe (~250 ms) instead of waiting behind
+ * a dozen unrelated candidates. Order-stable (only the preferred name moves),
+ * and a preferred name outside the plan leaves the list untouched.
+ */
+export function frontLoadAutoSelectCandidate(candidates: Array<string>,
+  preferred: string): Array<string> {
+  if (preferred.length === 0) {
+    return candidates;
+  }
+  const index: number = candidates.indexOf(preferred);
+  if (index <= 0) {
+    return candidates;
+  }
+  const out: Array<string> = candidates.slice();
+  out.splice(index, 1);
+  out.unshift(preferred);
   return out;
 }
 
@@ -1026,6 +1071,12 @@ export class ProxyManagerImpl implements IProxyManager {
   private stickyTopologyNames: Set<string> = new Set<string>();
   /** Last live `自动容灾优选` landing-chain members (60-chain pool snapshot). */
   private liveChainMembers: Array<string> = [];
+  /**
+   * Boot-cycle auto-select plan cache: `prepareStickyRuntime()` builds the
+   * plan from the fresh live groups, and the verified initial race reuses it
+   * instead of issuing the same `/proxies` walks twice.
+   */
+  private bootPlanCache: AutoSelectPlan | null = null;
   /**
    * User-tapped transit that must stay inside the chained build even when it
    * is outside the normal 60-slot pool (temporary preferred override).
@@ -2128,10 +2179,14 @@ export class ProxyManagerImpl implements IProxyManager {
       ? url : PRIMARY_PROBE_URL;
     const timeout: number = timeoutMs !== undefined && timeoutMs > 0
       ? timeoutMs : PROBE_TIMEOUT_MS;
+    // P1-PERF: the socket read must expire shortly AFTER mihomo's own probe
+    // budget. The old unconditional 10 s readTimeout let one hung `/delay`
+    // request stall a 1.8-2.2 s startup probe by a full 10 s.
+    const readTimeoutMs: number = Math.min(10000, timeout + PROBE_READ_TIMEOUT_PAD_MS);
     const result: ControlResult = await this.control(
       '/proxies/' + encodeURIComponent(nodeName) +
       '/delay?timeout=' + timeout.toString() + '&url=' + encodeURIComponent(probeUrl),
-      http.RequestMethod.GET);
+      http.RequestMethod.GET, '', false, readTimeoutMs);
     if (!result.ok) {
       // Transport failure to the LOCAL controller = device/controller offline
       // (-2, never counted as a node failure). An HTTP 404 means the proxy
@@ -2483,6 +2538,10 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private async startCore(generation: number): Promise<EnableResult> {
+    const bootStartedAt: number = Date.now();
+    // A failed start must never leave a plan from an older kernel config
+    // behind for the next verified race.
+    this.bootPlanCache = null;
     if (this.settings === null || this.subs === null) {
       return { ok: false, error: 'runtime not wired' };
     }
@@ -2495,7 +2554,9 @@ export class ProxyManagerImpl implements IProxyManager {
     if (!load.ok) {
       return this.failEnable('kernel load failed: ' + (load.error !== undefined ? load.error : 'unknown'));
     }
+    const configStartedAt: number = Date.now();
     const cfg: ActiveConfigResult = await this.buildActiveConfig(true);
+    const configMs: number = Date.now() - configStartedAt;
     if (!cfg.ok) {
       return this.failEnable(cfg.error !== undefined ? cfg.error : 'config build failed');
     }
@@ -2510,6 +2571,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.activeGroup = exitGroup;
     this.snapshot.mixedPort = cfg.mixedPort;
     this.snapshot.controllerPort = cfg.controllerPort;
+    const kernelStartedAt: number = Date.now();
     let started: CoreOpResult = await ProxyManagerImpl.startKernelBounded(configPath);
     if (generation !== this.lifecycleGeneration) {
       return { ok: false, error: 'start canceled' };
@@ -2539,7 +2601,9 @@ export class ProxyManagerImpl implements IProxyManager {
             : (started.error !== undefined ? started.error : 'unknown')));
       }
     }
+    const kernelMs: number = Date.now() - kernelStartedAt;
     // Bounded readiness probe: count + total-time double bound.
+    const readyStartedAt: number = Date.now();
     let ready: boolean = false;
     const deadline: number = Date.now() + READY_PROBE_CAP_MS;
     for (let i = 0; i < READY_PROBE_MAX_TRIES; i++) {
@@ -2560,16 +2624,19 @@ export class ProxyManagerImpl implements IProxyManager {
       MihomoCore.stop();
       return this.failEnable('controller not ready; retry');
     }
+    const readyMs: number = Date.now() - readyStartedAt;
     // Fail-closed default: the exit is NOT verified yet. Keep the gate shut
     // from here until an exit probe actually succeeds.
     this.snapshot.verifiedExitReady = false;
     this.snapshot.gateReason = '正在验证出口节点…';
+    const webProxyStartedAt: number = Date.now();
     try {
       await this.applyWebProxy(cfg.mixedPort);
     } catch (err) {
       MihomoCore.stop();
       return this.failEnable('apply web proxy failed: ' + this.errText(err));
     }
+    const webProxyMs: number = Date.now() - webProxyStartedAt;
     if (generation !== this.lifecycleGeneration) {
       await this.removeWebProxy();
       return { ok: false, error: 'start canceled' };
@@ -2577,7 +2644,8 @@ export class ProxyManagerImpl implements IProxyManager {
     // Resolve the LIVE leaf selection from mihomo (group -> now -> ... -> leaf)
     // so snapshot.activeNode / attribution are never empty after a clean boot.
     // This is what makes 链路检测 probe the real 2-hop chain + 1-hop transit.
-    await this.syncLiveActiveSelection(exitGroup);
+    // The walk also captures group membership for the boot plan below.
+    const liveGroups: LiveGroupMembers = await this.syncLiveActiveSelection(exitGroup);
     if (generation !== this.lifecycleGeneration) {
       await this.removeWebProxy();
       return { ok: false, error: 'start canceled' };
@@ -2585,7 +2653,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // Register the live topology + observed active route with the sticky
     // controller and start the mobile heartbeat (dual-URL, 3-round anti-flap).
     try {
-      await this.prepareStickyRuntime();
+      await this.prepareStickyRuntime(liveGroups);
     } catch (err) {
       this.logWarn('sticky runtime prep failed: ' + this.errText(err));
     }
@@ -2603,7 +2671,15 @@ export class ProxyManagerImpl implements IProxyManager {
     // VERIFY the exit BEFORE reporting success. `applyWebProxy` already points
     // ArkWeb at 127.0.0.1:<mixedPort>, so even the failure path below can never
     // leak a direct connection.
+    const verifyStartedAt: number = Date.now();
     const verified: boolean = await this.verifyAndSelectInitialExit(generation);
+    const verifyMs: number = Date.now() - verifyStartedAt;
+    // Single-line boot telemetry: phase durations only (no node names, URLs
+    // or secrets), so a slow boot can be diagnosed from one log line.
+    this.logInfo('boot timing: config=' + configMs.toString() + 'ms kernel=' +
+      kernelMs.toString() + 'ms ready=' + readyMs.toString() + 'ms webProxy=' +
+      webProxyMs.toString() + 'ms verify=' + verifyMs.toString() + 'ms total=' +
+      (Date.now() - bootStartedAt).toString() + 'ms');
     if (generation !== this.lifecycleGeneration) {
       return { ok: false, error: 'start canceled' };
     }
@@ -2626,10 +2702,11 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /**
    * Boot-time exit verification: the Stage 1 fast verified boot race
-   * (concurrency 8, single primary URL, 2.5 s budget, early exit once 3
-   * candidates succeed or the 800 ms post-first-success grace elapses).
-   * Returns true as soon as a live node/chain with a positive delay is
-   * selected and applied — normally in ~1.5-2.5 s.
+   * (concurrency 12, single primary URL, 1.8 s per-probe budget, early exit
+   * once 2 candidates succeed or the 200 ms post-first-success grace elapses,
+   * all inside an 8 s wall-clock cap). Returns true as soon as a live
+   * node/chain with a positive delay is selected and applied — normally in
+   * ~1-2.5 s.
    *
    * `runAutoSelectInternal` owns the candidate screen (near-first with far
    * fallback + fail-closed wave expansion), so a live exit is only reported
@@ -2657,9 +2734,10 @@ export class ProxyManagerImpl implements IProxyManager {
    * probes real names instead of the empty string (which used to 404 and
    * falsely report `前置中转故障 · +0ms`).
    */
-  private async syncLiveActiveSelection(exitGroup: string): Promise<void> {
+  private async syncLiveActiveSelection(exitGroup: string): Promise<LiveGroupMembers> {
+    const members: LiveGroupMembers = { byGroup: new Map<string, Array<string>>() };
     if (exitGroup.length === 0) {
-      return;
+      return members;
     }
     let current: string = exitGroup;
     let info: MihomoProxyInfo | null = null;
@@ -2667,15 +2745,20 @@ export class ProxyManagerImpl implements IProxyManager {
       const result: ControlResult = await this.control(
         '/proxies/' + encodeURIComponent(current), http.RequestMethod.GET);
       if (!result.ok) {
-        return;
+        return members;
       }
       let parsed: MihomoProxyInfo;
       try {
         parsed = JSON.parse(result.body) as MihomoProxyInfo;
       } catch (err) {
-        return;
+        return members;
       }
       info = parsed;
+      // Keep the group membership from this walk so buildAutoSelectPlan()
+      // does not fetch the exact same document again during this boot.
+      if (parsed.all !== undefined && parsed.all !== null) {
+        members.byGroup.set(current, parsed.all.slice());
+      }
       const next: string = parsed.now !== undefined ? parsed.now : '';
       const isGroup: boolean = parsed.all !== undefined && parsed.all !== null;
       if (!isGroup || next.length === 0 || next === current) {
@@ -2684,7 +2767,7 @@ export class ProxyManagerImpl implements IProxyManager {
       current = next;
     }
     if (info === null) {
-      return;
+      return members;
     }
     let leafName: string = current;
     const hasAll: boolean = info.all !== undefined && info.all !== null;
@@ -2698,7 +2781,7 @@ export class ProxyManagerImpl implements IProxyManager {
       leafName = info.all[0];
     }
     if (leafName.length === 0) {
-      return;
+      return members;
     }
     this.snapshot.activeNode = leafName;
     this.snapshot.activeGroup = exitGroup;
@@ -2711,6 +2794,7 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     this.logInfo('live selection: ' + leafName +
       (cachedDelay > 0 ? ' (' + cachedDelay.toString() + 'ms)' : ''));
+    return members;
   }
 
   /** Fetch a group's `all` member names from the live controller. */
@@ -2745,34 +2829,55 @@ export class ProxyManagerImpl implements IProxyManager {
    *    inside the exit group.
    * Standard mode probes the pooled real nodes and selects in the exit group.
    */
-  private async buildAutoSelectPlan(): Promise<AutoSelectPlan> {
+  private async buildAutoSelectPlan(live?: LiveGroupMembers): Promise<AutoSelectPlan> {
     const exitGroup: string = this.snapshot.activeGroup;
+    // Last-known-good route (persisted selection resolved by
+    // syncLiveActiveSelection) always races first.
+    const lastGood: string = this.snapshot.activeNode;
     if (this.mode === ProxyMode.CHAINED) {
       // STRICT CHAIN: only landing-chain members are ever probed/selected.
       // The plain 1-hop subscription pool is deliberately NOT a fallback.
       if (exitGroup.length > 0) {
-        const exitMembers: Array<string> = await this.fetchGroupMembers(exitGroup);
+        const cachedExit: Array<string> | undefined =
+          live !== undefined ? live.byGroup.get(exitGroup) : undefined;
+        const exitMembers: Array<string> = cachedExit !== undefined
+          ? cachedExit : await this.fetchGroupMembers(exitGroup);
         if (exitMembers.indexOf(GROUP_FALLBACK) >= 0) {
-          const chains: Array<string> =
-            filterLandingChainCandidates(await this.fetchGroupMembers(GROUP_FALLBACK));
+          const cachedFallback: Array<string> | undefined =
+            live !== undefined ? live.byGroup.get(GROUP_FALLBACK) : undefined;
+          const fallbackMembers: Array<string> = cachedFallback !== undefined
+            ? cachedFallback : await this.fetchGroupMembers(GROUP_FALLBACK);
+          const chains: Array<string> = filterLandingChainCandidates(fallbackMembers);
           if (chains.length > 0) {
             this.liveChainMembers = chains.slice();
-            const plan: AutoSelectPlan = { candidates: chains, targetGroup: GROUP_FALLBACK };
+            const plan: AutoSelectPlan = {
+              candidates: frontLoadAutoSelectCandidate(chains, lastGood),
+              targetGroup: GROUP_FALLBACK
+            };
             return plan;
           }
         }
         const directMembers: Array<string> = filterLandingChainCandidates(exitMembers);
         if (directMembers.length > 0) {
           this.liveChainMembers = directMembers.slice();
-          const plan: AutoSelectPlan = { candidates: directMembers, targetGroup: exitGroup };
+          const plan: AutoSelectPlan = {
+            candidates: frontLoadAutoSelectCandidate(directMembers, lastGood),
+            targetGroup: exitGroup
+          };
           return plan;
         }
       }
-      const fallbackChains: Array<string> =
-        filterLandingChainCandidates(await this.fetchGroupMembers(GROUP_FALLBACK));
+      const cachedFallbackOnly: Array<string> | undefined =
+        live !== undefined ? live.byGroup.get(GROUP_FALLBACK) : undefined;
+      const fallbackMembersOnly: Array<string> = cachedFallbackOnly !== undefined
+        ? cachedFallbackOnly : await this.fetchGroupMembers(GROUP_FALLBACK);
+      const fallbackChains: Array<string> = filterLandingChainCandidates(fallbackMembersOnly);
       if (fallbackChains.length > 0) {
         this.liveChainMembers = fallbackChains.slice();
-        const plan: AutoSelectPlan = { candidates: fallbackChains, targetGroup: GROUP_FALLBACK };
+        const plan: AutoSelectPlan = {
+          candidates: frontLoadAutoSelectCandidate(fallbackChains, lastGood),
+          targetGroup: GROUP_FALLBACK
+        };
         return plan;
       }
       this.liveChainMembers = [];
@@ -2783,7 +2888,8 @@ export class ProxyManagerImpl implements IProxyManager {
       return none;
     }
     const plan: AutoSelectPlan = {
-      candidates: prioritizeAutoSelectNodes(this.getLoadedNodes(), AUTO_PROBE_MAX_CANDIDATES),
+      candidates: frontLoadAutoSelectCandidate(
+        prioritizeAutoSelectNodes(this.getLoadedNodes(), AUTO_PROBE_MAX_CANDIDATES), lastGood),
       targetGroup: exitGroup
     };
     return plan;
@@ -2802,10 +2908,11 @@ export class ProxyManagerImpl implements IProxyManager {
    * `stickyHealth.selectInitialBestFast` races a bounded wave of candidates
    * with a SINGLE primary URL and a tight per-probe budget, then resolves as
    * soon as enough candidates are verified. Boot (`initial === true`) uses
-   * concurrency 10 / 2 successes / 350 ms grace / 2.2 s budget; the manual
-   * `"自动选优"` button uses concurrency 10 / 6 successes / 1.2 s grace so it
-   * finishes in ~2-3 s. Stragglers keep probing quietly in the background and
-   * feed `measuredDelays`, so the node list lights up without blocking boot.
+   * concurrency 12 / 2 successes / 200 ms grace / 1.8 s budget inside an 8 s
+   * wall-clock cap; the manual `"自动选优"` button uses concurrency 10 /
+   * 6 successes / 1.2 s grace so it finishes in ~2-3 s. Stragglers keep
+   * probing quietly in the background and feed `measuredDelays`, so the node
+   * list lights up without blocking boot.
    *
    * COLD BOOT: the optional 1-hop attribution probe runs ASYNCHRONOUSLY after
    * `publish(RUNNING, true)` — the fail-closed ArkWeb gate opens as soon as
@@ -2821,7 +2928,8 @@ export class ProxyManagerImpl implements IProxyManager {
     probeTimeoutMs: number = fastBootRaceConfig(initial).probeTimeoutMs,
     targetSuccesses: number = fastBootRaceConfig(initial).targetSuccesses,
     graceAfterFirstMs: number = fastBootRaceConfig(initial).graceAfterFirstMs,
-    firstWaveSize: number = fastBootRaceConfig(initial).firstWaveSize): Promise<boolean> {
+    firstWaveSize: number = fastBootRaceConfig(initial).firstWaveSize,
+    totalBudgetMs: number = STARTUP_TOTAL_BUDGET_MS): Promise<boolean> {
     if (this.state !== ProxyRuntimeState.RUNNING) {
       return false;
     }
@@ -2833,7 +2941,16 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     this.autoSelecting = true;
     try {
-      const plan: AutoSelectPlan = await this.buildAutoSelectPlan();
+      // Boot-cycle dedupe: `prepareStickyRuntime()` already walked the live
+      // groups moments ago, so the verified initial pass reuses that plan
+      // instead of re-fetching `/proxies` for the same kernel config.
+      let plan: AutoSelectPlan;
+      if (initial && this.bootPlanCache !== null) {
+        plan = this.bootPlanCache;
+        this.bootPlanCache = null;
+      } else {
+        plan = await this.buildAutoSelectPlan();
+      }
       if (generation !== this.lifecycleGeneration) {
         return false;
       }
@@ -2856,7 +2973,7 @@ export class ProxyManagerImpl implements IProxyManager {
         };
       const pick: InitialPickResult = await this.stickyHealth.selectInitialBestFast(
         probeFn, concurrency, targetSuccesses, graceAfterFirstMs, probeTimeoutMs,
-        onProbeResult, firstWaveSize);
+        onProbeResult, firstWaveSize, totalBudgetMs);
       if (generation !== this.lifecycleGeneration) {
         return false;
       }
@@ -3009,8 +3126,13 @@ export class ProxyManagerImpl implements IProxyManager {
    * Register the live topology + observed active route and start the sticky
    * heartbeat. Called once at the end of a successful startCore().
    */
-  private async prepareStickyRuntime(): Promise<void> {
-    const plan: AutoSelectPlan = await this.buildAutoSelectPlan();
+  private async prepareStickyRuntime(live?: LiveGroupMembers): Promise<void> {
+    // Reuse the membership captured by syncLiveActiveSelection() so this boot
+    // does not fetch the same /proxies group documents again.
+    const plan: AutoSelectPlan = await this.buildAutoSelectPlan(live);
+    // Hand the freshly walked plan to the verified initial race so startCore
+    // does not fetch the same live groups a second time.
+    this.bootPlanCache = plan;
     this.applyStickyTopology(plan.candidates);
     if (plan.targetGroup.length > 0) {
       this.stickyTargetGroup = plan.targetGroup;
@@ -3758,11 +3880,18 @@ export class ProxyManagerImpl implements IProxyManager {
    * through the proxy it manages) and ALWAYS Bearer-authenticated.
    */
   private async control(path: string, method: http.RequestMethod = http.RequestMethod.GET,
-    body: string = '', probe: boolean = false): Promise<ControlResult> {
+    body: string = '', probe: boolean = false,
+    readTimeoutMs?: number): Promise<ControlResult> {
     const request = http.createHttp();
     try {
       const port: number = this.snapshot.controllerPort > 0
         ? this.snapshot.controllerPort : DEFAULT_CONTROLLER_PORT;
+      // Defaults preserve every non-probe caller; `readTimeoutMs` lets the
+      // `/delay` probe path bound the socket read to its own probe budget.
+      let readTimeout: number = probe ? 2000 : 10000;
+      if (readTimeoutMs !== undefined && readTimeoutMs > 0) {
+        readTimeout = Math.min(10000, Math.floor(readTimeoutMs));
+      }
       const response = await request.request(
         'http://127.0.0.1:' + port.toString() + path, {
         method: method,
@@ -3772,7 +3901,7 @@ export class ProxyManagerImpl implements IProxyManager {
         },
         extraData: body,
         connectTimeout: 700,
-        readTimeout: probe ? 2000 : 10000,
+        readTimeout: readTimeout,
         expectDataType: http.HttpDataType.STRING,
         usingCache: false,
         usingProxy: false

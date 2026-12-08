@@ -1443,6 +1443,94 @@ export default function stickyHealthControllerTest() {
       expect(result.rows.length > 12).assertTrue();
       expect(result.rows.length < 40).assertTrue();
     });
+
+    it('settlesFastWithoutWaitingForSlowOrHungWaveSiblings', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(12), []);
+      const fastNode: string = 'n0p0';
+      let fastProbes: number = 0;
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        if (name === fastNode) {
+          fastProbes++;
+          return Promise.resolve(200);
+        }
+        // Eleven siblings hang far past the post-first-success grace: the
+        // boot race must settle on the ONE verified node without awaiting
+        // these un-settled probe promises.
+        return new Promise<number>((resolve: (value: number) => void): void => {
+          // Never settles.
+        });
+      };
+      const startedAt: number = Date.now();
+      // Iteration 10E boot config: 12-wide wave, 2 target successes, 200 ms
+      // grace, 1.8 s per-probe budget.
+      const result: InitialPickResult = await controller.selectInitialBestFast(
+        probe, 12, 2, 200, 1800);
+      const elapsed: number = Date.now() - startedAt;
+      expect(fastProbes).assertEqual(1);
+      expect(result.selected).assertEqual(fastNode);
+      expect(result.tier === PoolTier.NEAR).assertTrue();
+      // ~200 ms probe + 200 ms grace; the hung workers add nothing.
+      expect(elapsed < 600).assertTrue();
+    });
+
+    it('hardTotalBudgetFailsClosedWhenEveryProbeHangs', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(30), fastBootFarPool(30));
+      let probed: number = 0;
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        probed++;
+        return new Promise<number>((resolve: (value: number) => void): void => {
+          // Never settles: only the hard wall-clock deadline can end this.
+        });
+      };
+      const startedAt: number = Date.now();
+      // A deliberately tiny budget keeps the test fast; production passes the
+      // 8000 ms STARTUP_TOTAL_BUDGET_MS constant.
+      const result: InitialPickResult = await controller.selectInitialBestFast(
+        probe, 12, 2, 200, 1800, undefined, 12, 800);
+      const elapsed: number = Date.now() - startedAt;
+      // Fail closed: no verified exit, no gate.
+      expect(result.selected === null).assertTrue();
+      expect(result.tier === null).assertTrue();
+      expect(result.succeeded).assertEqual(0);
+      // The deadline stopped the race after wave 1 instead of walking all 60
+      // candidates (and the secondary/FAR phases never started).
+      expect(probed <= 12).assertTrue();
+      expect(probed < 60).assertTrue();
+      expect(elapsed < 2500).assertTrue();
+      expect(controller.getActiveNode()).assertEqual('');
+    });
+
+    it('frontLoadsTheHealthyActiveNodeAndMixesAirportsInWaveOne', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(30), []);
+      // Last-known-good route: a node that provider round-robin would put
+      // late in the pool (index 27, provider p0).
+      const lastGood: string = 'n27p0';
+      controller.observeActive(lastGood, PoolTier.NEAR);
+      const order: Array<string> = [];
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        order.push(name);
+        return Promise.resolve(100);
+      };
+      const result: InitialPickResult = await controller.selectInitialBestFast(
+        probe, 12, 2, 50, 1800);
+      expect(result.selected !== null).assertTrue();
+      // Slot 0 is the last-known-good route, not an unknown candidate.
+      expect(order[0]).assertEqual(lastGood);
+      // Wave 1 (12 probes) still races all three enabled airports instead of
+      // burning the whole wave on the active node's airport.
+      const firstWave: Array<string> = order.slice(0, 12);
+      const providers: Set<string> = new Set<string>();
+      for (const name of firstWave) {
+        providers.add(name.substring(name.length - 2));
+      }
+      expect(providers.size).assertEqual(3);
+    });
   });
 
   // ----------------------------------------------------- near-only stage
