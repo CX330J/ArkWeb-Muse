@@ -418,6 +418,62 @@ export const MUSE_PREWARM_TARGETS: Array<PrewarmTarget> = [
   { url: 'https://auth.muse.ai', sockets: 2 }
 ];
 
+/**
+ * Post-gate warm-up set (Iteration 8B). Once the proxy exit is VERIFIED,
+ * every Muse origin the first paint touches is preconnected: the marketing
+ * site, the app shell and the SSO origin. Two sockets per origin is enough
+ * (HTTP/2 multiplexes the rest) and removes one DNS + TCP + TLS round trip
+ * per origin from the cold-FCP critical path.
+ *
+ * These targets are ONLY warmed through `prewarmPostGateOrigins()`, i.e.
+ * never before the fail-closed proxy gate opens.
+ */
+export const POST_GATE_PREWARM_TARGETS: Array<PrewarmTarget> = [
+  { url: 'https://muse.ai', sockets: 2 },
+  { url: 'https://www.muse.ai', sockets: 2 },
+  { url: 'https://auth.muse.ai', sockets: 2 }
+];
+
+/** Monotonic gate-open epoch allocator (module-wide). */
+let postGateEpochCounter: number = 0;
+/** Last gate-open epoch whose origins were already warmed. */
+let lastPrewarmedPostGateEpoch: number = -1;
+
+/**
+ * Allocate a fresh gate-open epoch. Called exactly once per false→true gate
+ * transition and once per web-host mount while the gate is already open.
+ * Every other state publish keeps the current epoch, so it never re-warms.
+ */
+export function beginPostGatePrewarmEpoch(): number {
+  postGateEpochCounter++;
+  return postGateEpochCounter;
+}
+
+/**
+ * Warm every post-gate origin ONCE per gate-open epoch. Repeated state
+ * publishes while the gate stays open are deduplicated here, so ArkWeb never
+ * spams `prepareForPageLoad`. The shared debounce clock is advanced too, so
+ * the generic onPageEnd re-warm cannot immediately duplicate the pass.
+ * Returns true when a pass actually ran. Never throws.
+ */
+export function prewarmPostGateOrigins(epoch: number, nowMs: number = Date.now()): boolean {
+  if (epoch === lastPrewarmedPostGateEpoch) {
+    return false;
+  }
+  lastPrewarmedPostGateEpoch = epoch;
+  lastPrewarmAtMs = nowMs;
+  for (let i = 0; i < POST_GATE_PREWARM_TARGETS.length; i++) {
+    const target: PrewarmTarget = POST_GATE_PREWARM_TARGETS[i];
+    prewarmOrigin(target.url, target.sockets);
+  }
+  return true;
+}
+
+/** Test hook: forget the warmed epoch so the next call always runs. */
+export function resetPostGatePrewarmEpoch(): void {
+  lastPrewarmedPostGateEpoch = -1;
+}
+
 /** Minimum gap between full re-warm passes (tab switches, page ends). */
 export const PREWARM_DEBOUNCE_MS: number = 15000;
 

@@ -31,6 +31,100 @@
 
 import { MobileUsFingerprint, SecChBrandVersion } from '../contracts/ProfileContracts';
 
+// ---------------------------------------------------------------------------
+// Bounded LRU cache for generated document-start scripts
+// ---------------------------------------------------------------------------
+
+/**
+ * The full spoofing bundle is ~25–30 KB of assembled JavaScript. A profile
+ * switch, a fingerprint edit and every web-host remount call
+ * `rebuildDocumentStartScripts()` for the SAME active profile; re-assembling
+ * the identical string is pure wasted work on the cold-FCP critical path.
+ *
+ * The cache is keyed by a deterministic signature that covers EVERY field
+ * reaching the emitted bytes (including the noise toggles and the derived
+ * DST behaviour) plus `fingerprintHash`, so an edited/regenerated profile
+ * always misses and rebuilds. Four entries keep the common "switch back and
+ * forth between two accounts" flow warm without unbounded memory.
+ */
+export const FINGERPRINT_SCRIPT_CACHE_CAPACITY: number = 4;
+/** Separator unlikely to appear in any fingerprint scalar (avoids collisions). */
+const FP_CACHE_KEY_SEPARATOR: string = '\u0001';
+
+let fpScriptCacheKeys: Array<string> = [];
+let fpScriptCacheScripts: Array<string> = [];
+let fpScriptCacheHits: number = 0;
+let fpScriptCacheMisses: number = 0;
+
+/** Cache counters for diagnostics and unit tests. */
+export interface FingerprintScriptCacheStats {
+  hits: number;
+  misses: number;
+  size: number;
+}
+
+/** Current cache counters (never exposes the scripts themselves). */
+export function getFingerprintScriptCacheStats(): FingerprintScriptCacheStats {
+  const stats: FingerprintScriptCacheStats = {
+    hits: fpScriptCacheHits,
+    misses: fpScriptCacheMisses,
+    size: fpScriptCacheKeys.length
+  };
+  return stats;
+}
+
+/** Test hook: drop every cached script and reset the counters. */
+export function resetFingerprintScriptCache(): void {
+  fpScriptCacheKeys = [];
+  fpScriptCacheScripts = [];
+  fpScriptCacheHits = 0;
+  fpScriptCacheMisses = 0;
+}
+
+/**
+ * Deterministic cache key covering every spoofing field that reaches the
+ * generated script, plus the fingerprint hash. Fields are concatenated in a
+ * FIXED order (never object property order), so two equivalent fingerprints
+ * constructed by different code paths share one cache entry.
+ */
+export function buildFingerprintScriptCacheKey(fp: MobileUsFingerprint): string {
+  const brands: Array<string> = [];
+  for (let i = 0; i < fp.brands.length; i++) {
+    brands.push(fp.brands[i].brand + '|' + fp.brands[i].majorVersion
+      + '|' + fp.brands[i].fullVersion);
+  }
+  const parts: Array<string> = [
+    fp.fingerprintHash,
+    fp.userAgent,
+    brands.join(','),
+    fp.isMobile ? '1' : '0',
+    fp.deviceModel,
+    fp.platform,
+    fp.platformVersion,
+    fp.chromeFullVersion,
+    fp.maxTouchPoints.toString(),
+    fp.hardwareConcurrency.toString(),
+    fp.deviceMemory.toString(),
+    fp.screenWidth.toString(),
+    fp.screenHeight.toString(),
+    fp.devicePixelRatio.toString(),
+    fp.timezone,
+    fp.timezoneOffsetMinutes.toString(),
+    fp.locale,
+    fp.languages.join(','),
+    fp.seed.toString(),
+    fp.canvasNoiseEnabled ? '1' : '0',
+    fp.webglNoiseEnabled ? '1' : '0',
+    fp.audioNoiseEnabled ? '1' : '0',
+    fp.clientRectsNoiseEnabled ? '1' : '0',
+    fp.webrtcProtectionEnabled ? '1' : '0',
+    fp.hideWebViewArtifacts ? '1' : '0',
+    fp.webglVendor,
+    fp.webglRenderer
+  ];
+  return parts.join(FP_CACHE_KEY_SEPARATOR);
+}
+
 /** Escapes a string for safe embedding inside a single-quoted JS literal. */
 export function escapeJsStringLiteral(raw: string): string {
   let out: string = '';
@@ -140,11 +234,42 @@ function buildUsDstTableJs(): string {
 }
 
 /**
- * Builds the complete document-start spoofing script for one profile.
- * The returned string is plain ES5-compatible JavaScript, safe to inject
- * with `runJavaScriptOnDocumentStart`.
+ * Builds (or returns the cached) complete document-start spoofing script for
+ * one profile. The returned string is plain ES5-compatible JavaScript, safe
+ * to inject with `runJavaScriptOnDocumentStart`.
+ *
+ * A cache hit is O(entries) on a 4-item array (~0.01 ms) instead of a full
+ * ~25–30 KB string assembly. The LRU touch keeps the active profile hot when
+ * the user alternates between accounts.
  */
 export function buildFingerprintDocumentStartScript(fp: MobileUsFingerprint): string {
+  const key: string = buildFingerprintScriptCacheKey(fp);
+  const cachedIndex: number = fpScriptCacheKeys.indexOf(key);
+  if (cachedIndex >= 0) {
+    fpScriptCacheHits++;
+    const cachedScript: string = fpScriptCacheScripts[cachedIndex];
+    // LRU touch: move the hit to the tail so eviction drops the coldest entry.
+    if (cachedIndex !== fpScriptCacheKeys.length - 1) {
+      fpScriptCacheKeys.splice(cachedIndex, 1);
+      fpScriptCacheScripts.splice(cachedIndex, 1);
+      fpScriptCacheKeys.push(key);
+      fpScriptCacheScripts.push(cachedScript);
+    }
+    return cachedScript;
+  }
+  fpScriptCacheMisses++;
+  const built: string = buildFingerprintDocumentStartScriptUncached(fp);
+  if (fpScriptCacheKeys.length >= FINGERPRINT_SCRIPT_CACHE_CAPACITY) {
+    fpScriptCacheKeys.splice(0, 1);
+    fpScriptCacheScripts.splice(0, 1);
+  }
+  fpScriptCacheKeys.push(key);
+  fpScriptCacheScripts.push(built);
+  return built;
+}
+
+/** Uncached script assembly (the single source of truth for emitted bytes). */
+function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): string {
   const cfg: string = escapeJsStringLiteral(JSON.stringify({
     ua: fp.userAgent,
     brands: fp.brands,

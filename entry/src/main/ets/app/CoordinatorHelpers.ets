@@ -18,6 +18,7 @@
 
 import {
   ChainAdvancedConfig,
+  LandingProtocol,
   ProxyMode,
   ProxyNode,
   ProxyRuntimeState,
@@ -473,6 +474,117 @@ export function chainLandingComplete(config: ChainAdvancedConfig): boolean {
 /** P2-APP-3: structural config equality (skip a pointless kernel restart). */
 export function chainConfigsEqual(a: ChainAdvancedConfig, b: ChainAdvancedConfig): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
+}
+
+// --------------------------------------------------------------------------
+// Landing credential policy (pure)
+// --------------------------------------------------------------------------
+
+/** Which HUKS-encrypted landing field carries the protocol secret. */
+export enum ChainSecretField {
+  /** VLESS UUID (`uuidOrSecretEncrypted`). */
+  UUID = 'uuid',
+  /** Trojan / HTTP / SOCKS5 password (`passwordEncrypted`). */
+  PASSWORD = 'password'
+}
+
+/**
+ * Trim the landing username. Copy-pasted proxy credentials routinely carry a
+ * trailing space/newline; an untrimmed value corrupts the HTTP basic-auth
+ * header and silently fails the landing hop. The SECRET is never trimmed —
+ * spaces are legal password characters.
+ */
+export function normalizeLandingUsername(raw: string): string {
+  return raw.trim();
+}
+
+/**
+ * Single source of truth for the protocol→field mapping shared by
+ * `saveChainConfig()` and `buildChainInjection()`: VLESS keeps its UUID in
+ * `uuidOrSecretEncrypted`; every other landing protocol keeps the password in
+ * `passwordEncrypted` (the mapping existing persisted configs already use).
+ */
+export function chainSecretFieldFor(protocol: LandingProtocol): ChainSecretField {
+  return protocol === LandingProtocol.VLESS ? ChainSecretField.UUID : ChainSecretField.PASSWORD;
+}
+
+/**
+ * P1-PROXY-9: VLESS/Trojan ALWAYS need their protocol secret; HTTP/SOCKS5
+ * need one only when a username is configured. An empty credential produces
+ * a silently broken landing, so the caller must fail closed.
+ */
+export function chainLandingSecretRequired(protocol: LandingProtocol, username: string): boolean {
+  if (protocol === LandingProtocol.VLESS || protocol === LandingProtocol.TROJAN) {
+    return true;
+  }
+  return username.trim().length > 0;
+}
+
+/** Outcome of planning one `saveChainConfig()` secret update. */
+export interface ChainSecretSavePlan {
+  /**
+   * Plaintext that must be HUKS-encrypted into `targetField`. Empty means
+   * "leave the existing envelope untouched".
+   */
+  plaintextToEncrypt: string;
+  /** True when a persisted HUKS envelope must be preserved byte-for-byte. */
+  preserveExisting: boolean;
+  /** Protocol-appropriate destination field. */
+  targetField: ChainSecretField;
+  /**
+   * True when the field the active protocol does NOT read currently holds
+   * plaintext (the editor mirrors a typed secret into both draft fields) and
+   * must be cleared so plaintext never reaches the preferences store.
+   */
+  clearUnusedPlaintextField: boolean;
+}
+
+/**
+ * Pure save-time secret decision.
+ *
+ *  - Explicit `newPlainSecret` → ALWAYS encrypt into the protocol field
+ *    (even if the text happens to start with the HUKS prefix).
+ *  - Empty `newPlainSecret` + plaintext draft in the protocol field → encrypt
+ *    that draft (the UI mirrors a typed secret into both fields).
+ *  - Empty `newPlainSecret` + existing HUKS envelope → preserve it 100%
+ *    intact (changing only transitMode / pool size must never drop it).
+ *  - Empty field → nothing to encrypt; the injection gate fails closed if the
+ *    protocol requires a secret.
+ */
+export function planChainSecretSave(protocol: LandingProtocol, newPlainSecret: string,
+  passwordEncrypted: string, uuidOrSecretEncrypted: string,
+  huksPrefix: string): ChainSecretSavePlan {
+  const targetField: ChainSecretField = chainSecretFieldFor(protocol);
+  const existing: string = targetField === ChainSecretField.UUID
+    ? uuidOrSecretEncrypted : passwordEncrypted;
+  const unused: string = targetField === ChainSecretField.UUID
+    ? passwordEncrypted : uuidOrSecretEncrypted;
+  const unusedHoldsPlaintext: boolean = unused.length > 0 && !unused.startsWith(huksPrefix);
+  if (newPlainSecret.length > 0) {
+    const explicitPlan: ChainSecretSavePlan = {
+      plaintextToEncrypt: newPlainSecret,
+      preserveExisting: false,
+      targetField: targetField,
+      clearUnusedPlaintextField: unusedHoldsPlaintext
+    };
+    return explicitPlan;
+  }
+  if (existing.length > 0 && !existing.startsWith(huksPrefix)) {
+    const draftPlan: ChainSecretSavePlan = {
+      plaintextToEncrypt: existing,
+      preserveExisting: false,
+      targetField: targetField,
+      clearUnusedPlaintextField: unusedHoldsPlaintext
+    };
+    return draftPlan;
+  }
+  const preservePlan: ChainSecretSavePlan = {
+    plaintextToEncrypt: '',
+    preserveExisting: existing.length > 0,
+    targetField: targetField,
+    clearUnusedPlaintextField: unusedHoldsPlaintext
+  };
+  return preservePlan;
 }
 
 // --------------------------------------------------------------------------

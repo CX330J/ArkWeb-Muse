@@ -346,7 +346,14 @@ export class AppNotificationService {
       requestCode: this.requestCodeFor(key),
       actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
     };
-    const agent: WantAgent = await wantAgent.getWantAgent(info);
+    let agent: WantAgent;
+    try {
+      agent = await wantAgent.getWantAgent(info);
+    } catch (err) {
+      // Rethrow unchanged: publishPayload() owns the user-facing fallback and
+      // must not cache a failed agent for this routing key.
+      throw err as Error;
+    }
     this.agentCache.set(key, agent);
     return agent;
   }

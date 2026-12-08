@@ -11,6 +11,8 @@
  *    and `getStats()` all scrub non-relay candidates and raw IP fields;
  *  - every vendor constructor (standard/webkit/moz) is wrapped;
  *  - iframes get the same WebRTC shield, navigator, screen, DPR, Date/Intl.
+ *  - the bounded generated-script LRU: hits return identical bytes, any
+ *    spoofing-field / hash edit invalidates, and eviction is bounded.
  *
  * Mirrored pair: entry/src/test/FingerprintScriptBuilder.test.ets and
  * entry/src/ohosTest/ets/test/FingerprintScriptBuilder.test.ets — keep both
@@ -24,7 +26,12 @@ import {
 } from '../main/ets/contracts/ProfileContracts';
 import {
   buildFingerprintDocumentStartScript,
-  escapeJsStringLiteral
+  buildFingerprintScriptCacheKey,
+  escapeJsStringLiteral,
+  FINGERPRINT_SCRIPT_CACHE_CAPACITY,
+  FingerprintScriptCacheStats,
+  getFingerprintScriptCacheStats,
+  resetFingerprintScriptCache
 } from '../main/ets/fingerprint/FingerprintScriptBuilder';
 
 /** Complete, typed fixture (no presets/generator dependency). */
@@ -343,6 +350,110 @@ export default function fingerprintScriptBuilderTest() {
       it('escapingRemainsIntact', 0, () => {
         expect(escapeJsStringLiteral("it's")).assertEqual("it\\'s");
         expect(escapeJsStringLiteral('<x>')).assertEqual('\\u003Cx\\u003E');
+      });
+    });
+
+    // ---------- Generated-script LRU cache (Iteration 8B) ----------
+
+    describe('scriptCache', () => {
+      it('cacheHitReturnsTheIdenticalScript', 0, () => {
+        resetFingerprintScriptCache();
+        const fp: MobileUsFingerprint = makeFingerprint(true);
+        const first: string = buildFingerprintDocumentStartScript(fp);
+        const second: string = buildFingerprintDocumentStartScript(fp);
+        expect(first === second).assertTrue();
+        const stats: FingerprintScriptCacheStats = getFingerprintScriptCacheStats();
+        expect(stats.hits).assertEqual(1);
+        expect(stats.misses).assertEqual(1);
+        expect(stats.size).assertEqual(1);
+        resetFingerprintScriptCache();
+      });
+
+      it('seedEditMissesAndRebuilds', 0, () => {
+        resetFingerprintScriptCache();
+        const fp: MobileUsFingerprint = makeFingerprint(true);
+        const before: string = buildFingerprintDocumentStartScript(fp);
+        // A regenerated fingerprint always changes seed + hash.
+        fp.seed = 987654321;
+        fp.fingerprintHash = 'cafebabe';
+        const after: string = buildFingerprintDocumentStartScript(fp);
+        expect(before === after).assertFalse();
+        const stats: FingerprintScriptCacheStats = getFingerprintScriptCacheStats();
+        expect(stats.hits).assertEqual(0);
+        expect(stats.misses).assertEqual(2);
+        expect(stats.size).assertEqual(2);
+        resetFingerprintScriptCache();
+      });
+
+      it('hashChangeInvalidatesEvenWithIdenticalSpoofFields', 0, () => {
+        resetFingerprintScriptCache();
+        const fp: MobileUsFingerprint = makeFingerprint(true);
+        buildFingerprintDocumentStartScript(fp);
+        // The hash alone is part of the cache key: a profile save that only
+        // re-hashes the same fields still regenerates the entry.
+        fp.fingerprintHash = '01234567';
+        buildFingerprintDocumentStartScript(fp);
+        const stats: FingerprintScriptCacheStats = getFingerprintScriptCacheStats();
+        expect(stats.misses).assertEqual(2);
+        expect(stats.hits).assertEqual(0);
+        resetFingerprintScriptCache();
+      });
+
+      it('toggleChangeInvalidatesTheEntry', 0, () => {
+        resetFingerprintScriptCache();
+        const fp: MobileUsFingerprint = makeFingerprint(true);
+        const withShield: string = buildFingerprintDocumentStartScript(fp);
+        fp.webrtcProtectionEnabled = false;
+        const withoutShield: string = buildFingerprintDocumentStartScript(fp);
+        expect(withShield === withoutShield).assertFalse();
+        expect(withoutShield.indexOf('function patchWebRtcOnWindow')).assertEqual(-1);
+        resetFingerprintScriptCache();
+      });
+
+      it('cacheIsBoundedAndEvictsTheColdestEntry', 0, () => {
+        resetFingerprintScriptCache();
+        const fp: MobileUsFingerprint = makeFingerprint(true);
+        for (let i = 0; i < FINGERPRINT_SCRIPT_CACHE_CAPACITY; i++) {
+          fp.seed = 1000 + i;
+          fp.fingerprintHash = 'h' + i.toString();
+          buildFingerprintDocumentStartScript(fp);
+        }
+        expect(getFingerprintScriptCacheStats().size).assertEqual(FINGERPRINT_SCRIPT_CACHE_CAPACITY);
+        // One more distinct fingerprint evicts the oldest (h0).
+        fp.seed = 9999;
+        fp.fingerprintHash = 'h-last';
+        buildFingerprintDocumentStartScript(fp);
+        let stats: FingerprintScriptCacheStats = getFingerprintScriptCacheStats();
+        expect(stats.size).assertEqual(FINGERPRINT_SCRIPT_CACHE_CAPACITY);
+        expect(stats.misses).assertEqual(FINGERPRINT_SCRIPT_CACHE_CAPACITY + 1);
+        // A still-cached entry is a hit (and becomes the most recent).
+        fp.seed = 1001;
+        fp.fingerprintHash = 'h1';
+        buildFingerprintDocumentStartScript(fp);
+        stats = getFingerprintScriptCacheStats();
+        expect(stats.hits).assertEqual(1);
+        // The evicted entry must rebuild instead of returning stale bytes.
+        fp.seed = 1000;
+        fp.fingerprintHash = 'h0';
+        buildFingerprintDocumentStartScript(fp);
+        stats = getFingerprintScriptCacheStats();
+        expect(stats.misses).assertEqual(FINGERPRINT_SCRIPT_CACHE_CAPACITY + 2);
+        resetFingerprintScriptCache();
+      });
+
+      it('cacheKeyCoversEverySpoofingField', 0, () => {
+        const a: MobileUsFingerprint = makeFingerprint(true);
+        const b: MobileUsFingerprint = makeFingerprint(true);
+        // Independently constructed, equivalent fingerprints share a key.
+        expect(buildFingerprintScriptCacheKey(a) === buildFingerprintScriptCacheKey(b)).assertTrue();
+        b.timezoneOffsetMinutes = 240;
+        expect(buildFingerprintScriptCacheKey(a) === buildFingerprintScriptCacheKey(b)).assertFalse();
+        b.timezoneOffsetMinutes = a.timezoneOffsetMinutes;
+        b.screenWidth = 1440;
+        expect(buildFingerprintScriptCacheKey(a) === buildFingerprintScriptCacheKey(b)).assertFalse();
+        b.screenWidth = a.screenWidth;
+        b.canvasNoiseEnabled = false;
+        expect(buildFingerprintScriptCacheKey(a) === buildFingerprintScriptCacheKey(b)).assertFalse();
       });
     });
   });

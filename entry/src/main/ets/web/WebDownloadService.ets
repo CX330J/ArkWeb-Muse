@@ -144,6 +144,10 @@ export async function streamCopyFile(srcPath: string, dstUri: string): Promise<v
         finished = true;
       }
     }
+  } catch (err) {
+    // Rethrow unchanged: the caller reports 保存失败, and the finally below
+    // still closes both descriptors on every error path.
+    throw err as Error;
   } finally {
     if (srcFile !== null) {
       try {
