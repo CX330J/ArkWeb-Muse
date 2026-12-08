@@ -36,16 +36,57 @@ function issue(code: string, subject: string, message: string): ChainValidationI
   return i;
 }
 
+/**
+ * Decode the body of a YAML double-quoted scalar.
+ *
+ * `ConfigBuilder.q()` emits `\\`, `\"`, `\n`, `\r` and `\t` escapes, so the
+ * validator MUST decode them before comparing a `dialer-proxy` target with an
+ * emitted proxy name. Without this, a node label containing a quote or a
+ * backslash produced a false `dangling_dialer_proxy` issue.
+ */
+function unescapeDoubleQuoted(body: string): string {
+  let out: string = '';
+  let i: number = 0;
+  while (i < body.length) {
+    const ch: string = body.charAt(i);
+    if (ch !== '\\' || i + 1 >= body.length) {
+      out += ch;
+      i++;
+      continue;
+    }
+    const esc: string = body.charAt(i + 1);
+    if (esc === 'n') {
+      out += '\n';
+    } else if (esc === 'r') {
+      out += '\r';
+    } else if (esc === 't') {
+      out += '\t';
+    } else {
+      // `\\` -> `\`, `\"` -> `"`; unknown escapes decode to the escaped char
+      // (identity), matching ConfigBuilder.unquoteYamlScalar().
+      out += esc;
+    }
+    i += 2;
+  }
+  return out;
+}
+
 /** Extract a scalar `key: value` from YAML lines (empty when absent). */
 export function yamlScalar(lines: Array<string>, key: string): string {
   for (const line of lines) {
-    const trimmed = line.trim();
+    let trimmed = line.trim();
+    // ChainBuilder transit/landing blocks are YAML list items (`- name: ...`);
+    // strip the dash so the same scalar reader works for both styles.
+    if (trimmed.startsWith('- ')) {
+      trimmed = trimmed.substring(2).trim();
+    }
     if (trimmed.startsWith(key + ':')) {
       let v = trimmed.substring(key.length + 1).trim();
       if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) {
-        v = v.substring(1, v.length - 1);
+        v = unescapeDoubleQuoted(v.substring(1, v.length - 1));
       } else if (v.startsWith("'") && v.endsWith("'") && v.length >= 2) {
-        v = v.substring(1, v.length - 1);
+        // YAML single quotes escape an apostrophe by doubling it.
+        v = v.substring(1, v.length - 1).replace(/''/g, "'");
       }
       return v;
     }

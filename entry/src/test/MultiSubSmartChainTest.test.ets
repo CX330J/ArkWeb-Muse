@@ -10,6 +10,9 @@
  *    套餐到期 / 官网 …), loopback/placeholder servers, invalid ports, and
  *    the keep-everything safety fallback;
  *  - resolveTransitNameForChain: `Webshare | …` and `落地 | …` -> `前置 | …`;
+ *  - ChainValidator.yamlScalar: `q()`-escaped double-quoted scalars (`\"`,
+ *    `\\`, `\n`, `\r`, `\t`) and single-quoted `''` decode correctly, so a
+ *    quote/backslash in a node name never raises a false dangling-ref issue;
  *  - ChainBuilder + ConfigBuilder: junk excluded from the chained pool,
  *    candidates spread across ALL airports, uniform 2-space YAML output;
  *  - bounded concurrent auto-select: CONCURRENCY respected, lowest positive
@@ -63,13 +66,15 @@ import {
   ConfigBuilder,
   filterRealProxyNodes,
   isInfoOrJunkNode,
-  isInfoOrJunkText
+  isInfoOrJunkText,
+  q
 } from '../main/ets/proxy/config/ConfigBuilder';
 import {
   buildChainedPool,
   resolveTransitNameForChain
 } from '../main/ets/proxy/chain/ChainBuilder';
-import { parseStructuredName } from '../main/ets/proxy/chain/ChainModel';
+import { ChainPair, parseStructuredName } from '../main/ets/proxy/chain/ChainModel';
+import { validateChainPool, yamlScalar } from '../main/ets/proxy/chain/ChainValidator';
 import {
   autoSelectRegionRank,
   NodeProbeOutcome,
@@ -659,6 +664,58 @@ export default function multiSubSmartChainTest() {
       expect(resolveTransitNameForChain('前置 | 机场A | 🇺🇸 US 01')).assertEqual('');
       expect(resolveTransitNameForChain('plain-node')).assertEqual('');
       expect(resolveTransitNameForChain('')).assertEqual('');
+    });
+  });
+
+  describe('chainValidatorQuoteParsing', () => {
+    it('decodesEscapedQuotesAndBackslashesInDoubleQuotedScalars', 0, () => {
+      expect(yamlScalar(['- name: "A \\"quoted\\" node"'], 'name'))
+        .assertEqual('A "quoted" node');
+      // q() escapes `\` as `\\`; yamlScalar must decode it back.
+      expect(yamlScalar(['dialer-proxy: "前置 | A | x \\\\ y"'], 'dialer-proxy'))
+        .assertEqual('前置 | A | x \\ y');
+      // \n / \r / \t round-trip with ConfigBuilder.q().
+      expect(yamlScalar(['name: "a\\nb\\tc"'], 'name')).assertEqual('a\nb\tc');
+    });
+
+    it('decodesSingleQuotedDoubledApostrophes', 0, () => {
+      expect(yamlScalar(["name: 'O''Brien'"], 'name')).assertEqual("O'Brien");
+    });
+
+    it('validatesEscapedDialerProxyWithoutDanglingIssues', 0, () => {
+      // A chain/transit name containing quotes AND a backslash must survive
+      // the q() -> yamlScalar() round-trip so reference integrity holds.
+      const transitName: string = '前置 | 机场A | US "West" \\ 01';
+      const chainName: string = 'Webshare | 机场A | US "West" \\ 01';
+      const transitLines: Array<string> = [
+        '- name: ' + q(transitName),
+        '  type: vless'
+      ];
+      const landingLines: Array<string> = [
+        '- name: ' + q(chainName),
+        '  type: http',
+        '  dialer-proxy: ' + q(transitName)
+      ];
+      const pair: ChainPair = {
+        transitName: transitName,
+        chainName: chainName,
+        transitServer: 'us1.alpha.test',
+        transitPort: 443,
+        regionCode: 'US',
+        airport: '机场A',
+        isNear: false,
+        transitYamlLines: transitLines,
+        landingYamlLines: landingLines
+      };
+      const issues = validateChainPool({
+        pairs: [pair],
+        landingProtocol: LandingProtocol.HTTP,
+        landingServer: 'exit.example.test',
+        landingPort: 8080,
+        strictProtocolGate: false,
+        emittedProxyNames: [transitName, chainName]
+      });
+      expect(issues.length).assertEqual(0);
     });
   });
 

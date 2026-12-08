@@ -15,6 +15,11 @@
  *    (parse + defensive handling of malformed controller payloads).
  *  - prioritizeAutoSelectNodes: the real 60-candidate pool spread across all
  *    airports (no single-airport hot spot).
+ *  - resolveChainedSelectionTarget: a plain NodeExplorer tap resolves to its
+ *    `Webshare | <airport> | <label>` chain (or is rejected outside the pool).
+ *  - resolveFrontNodeForCandidate / mirrorDelaysToNodeNames: structured chain
+ *    names recover the real front host/provider and mirror chain latencies
+ *    onto the plain pool node names rendered by the node list.
  *
  * Pure logic only: no Kit API, no device, no network.
  *
@@ -42,8 +47,13 @@ import {
   shouldCloseConnectionsOnSwitch
 } from '../main/ets/proxy/core/ProxyRecoveryPolicy';
 import {
+  buildNodeLookupIndexes,
+  mirrorDelaysToNodeNames,
+  NodeLookupIndexes,
   prioritizeAutoSelectNodes,
-  ProxyManagerImpl
+  ProxyManagerImpl,
+  resolveChainedSelectionTarget,
+  resolveFrontNodeForCandidate
 } from '../main/ets/proxy/core/ProxyManager';
 
 function emptyTraffic(): ProxyTraffic {
@@ -320,6 +330,169 @@ export default function proxyGatePolicyTest() {
         const names: Array<string> = prioritizeAutoSelectNodes(nodes, 60);
         expect(names.length).assertEqual(1);
         expect(names[0]).assertEqual('real-node');
+      });
+    });
+
+    describe('resolveChainedSelectionTarget', () => {
+      const poolNodes: Array<ProxyNode> = [
+        makeNode('🇺🇸 US 01', 'us1.alpha.test', 443, '机场A'),
+        makeNode('[机场B] 🇯🇵 JP 01', 'jp1.beta.test', 443, '机场B'),
+        makeNode('DE 01', 'de1.alpha.test', 443, '机场A')
+      ];
+
+      it('keepsAnExistingFallbackMemberAsIs', 0, () => {
+        const members: Array<string> = ['Webshare | 机场A | 🇺🇸 US 01'];
+        expect(resolveChainedSelectionTarget('Webshare | 机场A | 🇺🇸 US 01', members, poolNodes))
+          .assertEqual('Webshare | 机场A | 🇺🇸 US 01');
+      });
+
+      it('mapsAPlainPoolNodeToItsLandingChain', 0, () => {
+        const members: Array<string> = [
+          'Webshare | 机场A | 🇺🇸 US 01',
+          'Webshare | 机场B | [机场B] 🇯🇵 JP 01'
+        ];
+        expect(resolveChainedSelectionTarget('🇺🇸 US 01', members, poolNodes))
+          .assertEqual('Webshare | 机场A | 🇺🇸 US 01');
+        expect(resolveChainedSelectionTarget('[机场B] 🇯🇵 JP 01', members, poolNodes))
+          .assertEqual('Webshare | 机场B | [机场B] 🇯🇵 JP 01');
+      });
+
+      it('usesTheAirportPlaceholderForUntaggedNodes', 0, () => {
+        const nodes: Array<ProxyNode> = [makeNode('US 09', 'us9.alpha.test', 443, '')];
+        const members: Array<string> = ['Webshare | airport | US 09'];
+        expect(resolveChainedSelectionTarget('US 09', members, nodes))
+          .assertEqual('Webshare | airport | US 09');
+      });
+
+      it('fallsBackToTheChainLabelWhenTheAirportTagDrifted', 0, () => {
+        const members: Array<string> = ['Webshare | 机场Renamed | 🇺🇸 US 01'];
+        expect(resolveChainedSelectionTarget('🇺🇸 US 01', members, poolNodes))
+          .assertEqual('Webshare | 机场Renamed | 🇺🇸 US 01');
+      });
+
+      it('resolvesStructuredTransitNames', 0, () => {
+        const nodes: Array<ProxyNode> = [
+          makeNode('前置 | 机场A | 🇺🇸 US 01', 'us1.alpha.test', 443, '机场A')
+        ];
+        const members: Array<string> = ['Webshare | 机场A | 🇺🇸 US 01'];
+        expect(resolveChainedSelectionTarget('前置 | 机场A | 🇺🇸 US 01', members, nodes))
+          .assertEqual('Webshare | 机场A | 🇺🇸 US 01');
+      });
+
+      it('prefersTheExactAirportAndLabelMatch', 0, () => {
+        const members: Array<string> = [
+          'Webshare | 机场B | US 01',
+          'Webshare | 机场A | US 01'
+        ];
+        const nodes: Array<ProxyNode> = [makeNode('US 01', 'us1.alpha.test', 443, '机场A')];
+        expect(resolveChainedSelectionTarget('US 01', members, nodes))
+          .assertEqual('Webshare | 机场A | US 01');
+      });
+
+      it('handlesLabelsThatContainTheDelimiter', 0, () => {
+        const nodes: Array<ProxyNode> = [makeNode('US | 01', 'us1.alpha.test', 443, '机场A')];
+        // Exact airport+label match with a delimiter inside the label.
+        expect(resolveChainedSelectionTarget('US | 01',
+          ['Webshare | 机场A | US | 01'], nodes))
+          .assertEqual('Webshare | 机场A | US | 01');
+        // Airport drift: the tolerant label fallback still matches.
+        expect(resolveChainedSelectionTarget('US | 01',
+          ['Webshare | Renamed | US | 01'], nodes))
+          .assertEqual('Webshare | Renamed | US | 01');
+      });
+
+      it('rejectsNodesOutsideTheLiveChainPool', 0, () => {
+        const members: Array<string> = ['Webshare | 机场A | 🇺🇸 US 01'];
+        // Loaded but not part of the live 60-slot pool.
+        expect(resolveChainedSelectionTarget('DE 01', members, poolNodes)).assertEqual('');
+        // Unknown node and empty inputs.
+        expect(resolveChainedSelectionTarget('ghost-node', members, poolNodes)).assertEqual('');
+        expect(resolveChainedSelectionTarget('', members, poolNodes)).assertEqual('');
+        expect(resolveChainedSelectionTarget('🇺🇸 US 01', [], poolNodes)).assertEqual('');
+      });
+    });
+
+    describe('resolveFrontNodeForCandidate', () => {
+      const poolNodes: Array<ProxyNode> = [
+        makeNode('🇺🇸 US 01', 'us1.alpha.test', 443, '机场A'),
+        makeNode('[机场B] 🇯🇵 JP 01', 'jp1.beta.test', 443, '机场B'),
+        makeNode('DE 01', 'de1.alpha.test', 443, '机场A')
+      ];
+      const indexes: NodeLookupIndexes = buildNodeLookupIndexes(poolNodes);
+
+      it('resolvesALandingChainToItsFrontNode', 0, () => {
+        const node: ProxyNode | undefined = resolveFrontNodeForCandidate(
+          'Webshare | 机场A | 🇺🇸 US 01', indexes.byName, indexes.byAirportLabel,
+          indexes.byLabel);
+        expect(node !== undefined).assertTrue();
+        expect(node!.server).assertEqual('us1.alpha.test');
+        expect(node!.airport).assertEqual('机场A');
+        // The transit form resolves identically (hop attribution).
+        const transit: ProxyNode | undefined = resolveFrontNodeForCandidate(
+          '前置 | 机场A | 🇺🇸 US 01', indexes.byName, indexes.byAirportLabel, indexes.byLabel);
+        expect(transit !== undefined).assertTrue();
+        expect(transit!.server).assertEqual('us1.alpha.test');
+      });
+
+      it('returnsTheNodeItselfForPlainCandidates', 0, () => {
+        const node: ProxyNode | undefined = resolveFrontNodeForCandidate(
+          'DE 01', indexes.byName, indexes.byAirportLabel, indexes.byLabel);
+        expect(node !== undefined).assertTrue();
+        expect(node!.server).assertEqual('de1.alpha.test');
+      });
+
+      it('fallsBackToTheLabelWhenTheAirportTagDrifted', 0, () => {
+        const node: ProxyNode | undefined = resolveFrontNodeForCandidate(
+          'Webshare | 机场Renamed | 🇺🇸 US 01', indexes.byName, indexes.byAirportLabel,
+          indexes.byLabel);
+        expect(node !== undefined).assertTrue();
+        expect(node!.server).assertEqual('us1.alpha.test');
+      });
+
+      it('resolvesLabelsThatContainTheDelimiter', 0, () => {
+        const nodes: Array<ProxyNode> = [makeNode('US | 01', 'us1.alpha.test', 443, '机场A')];
+        const localIndexes: NodeLookupIndexes = buildNodeLookupIndexes(nodes);
+        const node: ProxyNode | undefined = resolveFrontNodeForCandidate(
+          'Webshare | 机场A | US | 01', localIndexes.byName, localIndexes.byAirportLabel,
+          localIndexes.byLabel);
+        expect(node !== undefined).assertTrue();
+        expect(node!.server).assertEqual('us1.alpha.test');
+      });
+
+      it('returnsUndefinedForUnknownCandidates', 0, () => {
+        expect(resolveFrontNodeForCandidate('Webshare | 机场A | ghost',
+          indexes.byName, indexes.byAirportLabel, indexes.byLabel) === undefined).assertTrue();
+        expect(resolveFrontNodeForCandidate('',
+          indexes.byName, indexes.byAirportLabel, indexes.byLabel) === undefined).assertTrue();
+      });
+    });
+
+    describe('mirrorDelaysToNodeNames', () => {
+      const poolNodes: Array<ProxyNode> = [
+        makeNode('🇺🇸 US 01', 'us1.alpha.test', 443, '机场A'),
+        makeNode('DE 01', 'de1.alpha.test', 443, '机场A')
+      ];
+      const indexes: NodeLookupIndexes = buildNodeLookupIndexes(poolNodes);
+
+      it('mirrorsChainDelaysOntoPlainNodeNames', 0, () => {
+        const delays: Map<string, number> = new Map<string, number>();
+        delays.set('Webshare | 机场A | 🇺🇸 US 01', 180);
+        delays.set('DE 01', 55);
+        const merged: Map<string, number> = mirrorDelaysToNodeNames(delays, indexes);
+        // Chain sample mirrored to the plain row AND the transit name.
+        expect(merged.get('🇺🇸 US 01')).assertEqual(180);
+        expect(merged.get('前置 | 机场A | 🇺🇸 US 01')).assertEqual(180);
+        // Standard-mode plain samples are untouched.
+        expect(merged.get('DE 01')).assertEqual(55);
+      });
+
+      it('keepsExplicitPlainMeasurementsOverMirroredChainEstimates', 0, () => {
+        const delays: Map<string, number> = new Map<string, number>();
+        delays.set('Webshare | 机场A | 🇺🇸 US 01', 180);
+        delays.set('🇺🇸 US 01', 90);
+        const merged: Map<string, number> = mirrorDelaysToNodeNames(delays, indexes);
+        expect(merged.get('🇺🇸 US 01')).assertEqual(90);
+        expect(merged.get('Webshare | 机场A | 🇺🇸 US 01')).assertEqual(180);
       });
     });
   });

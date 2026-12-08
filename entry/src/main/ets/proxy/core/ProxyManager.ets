@@ -85,11 +85,15 @@ import {
   isInfoOrJunkNode,
   isInfoOrJunkText
 } from '../config/ConfigBuilder';
-import { GROUP_FALLBACK, resolveTransitNameForChain } from '../chain/ChainBuilder';
+import { CHAIN_PREFIX, GROUP_FALLBACK, resolveTransitNameForChain } from '../chain/ChainBuilder';
 import {
+  formatLandingChainName,
   isNearRegionLabel,
+  LANDING_ROLE,
+  NAME_DELIMITER,
   parseStructuredName,
-  StructuredNodeName
+  StructuredNodeName,
+  TRANSIT_ROLE
 } from '../chain/ChainModel';
 import {
   DEFAULT_MOBILE_STICKY_POLICY,
@@ -166,6 +170,14 @@ export interface NodeProbeOutcome {
 interface AutoSelectPlan {
   candidates: Array<string>;
   targetGroup: string;
+}
+
+/** Live mihomo selection target resolved from a chained-mode node tap. */
+interface ChainedSelectionTarget {
+  /** Group that actually accepts the chain name (自动容灾优选 by default). */
+  group: string;
+  /** Structured chain name (`Webshare | <airport> | <label>`). */
+  node: string;
 }
 
 /** Result of building + atomically writing the live mihomo config. */
@@ -469,6 +481,220 @@ function lastHistoryDelay(history: Array<MihomoProxyHistoryEntry> | undefined): 
   return 0;
 }
 
+// --------------------------------------------------------------------------
+// chained-topology name resolution (pure, unit-tested)
+// --------------------------------------------------------------------------
+
+/** Three lookup indexes over the loaded subscription pool nodes. */
+export interface NodeLookupIndexes {
+  /** Exact loaded node name -> node (plain subscription names). */
+  byName: Map<string, ProxyNode>;
+  /** `airport + '\u0000' + label` -> node (structured chain/transit names). */
+  byAirportLabel: Map<string, ProxyNode>;
+  /** Plain label -> node (airport-drift fallback). */
+  byLabel: Map<string, ProxyNode>;
+}
+
+/**
+ * Airport tag `ChainBuilder.buildChainedPool` mints into a structured name:
+ * a structured node carries its own airport slot; a plain subscription node
+ * carries its provider tag (`'airport'` placeholder when untagged).
+ */
+function chainAirportOfNode(node: ProxyNode): string {
+  const parsed: StructuredNodeName = parseStructuredName(node.name);
+  if (parsed.role !== 'plain') {
+    return parsed.airport;
+  }
+  return node.airport.length > 0 ? node.airport : 'airport';
+}
+
+/** Label `ChainBuilder.buildChainedPool` mints into a structured name. */
+function chainLabelOfNode(node: ProxyNode): string {
+  const parsed: StructuredNodeName = parseStructuredName(node.name);
+  return parsed.role === 'plain' ? node.name : parsed.label;
+}
+
+/**
+ * Parse a LIVE chain/transit member name, tolerating labels that themselves
+ * contain the ` | ` delimiter (`Webshare | 机场A | US | 01`).
+ *
+ * `parseStructuredName` requires exactly three parts; `resolveTransitNameForChain`
+ * already splits left-to-right for the same reason. Returns null for names
+ * that are not structured (plain subscription names).
+ */
+function parseChainNameParts(raw: string): StructuredNodeName | null {
+  const parsed: StructuredNodeName = parseStructuredName(raw);
+  if (parsed.role !== 'plain') {
+    return parsed;
+  }
+  const first: number = raw.indexOf(NAME_DELIMITER);
+  if (first <= 0) {
+    return null;
+  }
+  const role: string = raw.substring(0, first);
+  if (role !== LANDING_ROLE && role !== TRANSIT_ROLE && role !== CHAIN_PREFIX) {
+    return null;
+  }
+  const rest: string = raw.substring(first + NAME_DELIMITER.length);
+  const second: number = rest.indexOf(NAME_DELIMITER);
+  if (second <= 0) {
+    return null;
+  }
+  const label: string = rest.substring(second + NAME_DELIMITER.length);
+  if (label.length === 0) {
+    return null;
+  }
+  const parts: StructuredNodeName = {
+    role: role === TRANSIT_ROLE ? 'transit' : 'landing',
+    airport: rest.substring(0, second),
+    label: label,
+    raw: raw
+  };
+  return parts;
+}
+
+/**
+ * Build the three lookup indexes ONCE per topology/UI pass. The loaded pool
+ * carries PLAIN subscription node names, while mihomo groups carry structured
+ * chain names (`Webshare | <airport> | <label>`); these indexes bridge the
+ * two without any O(n) scan per candidate.
+ */
+export function buildNodeLookupIndexes(nodes: Array<ProxyNode>): NodeLookupIndexes {
+  const byName: Map<string, ProxyNode> = new Map<string, ProxyNode>();
+  const byAirportLabel: Map<string, ProxyNode> = new Map<string, ProxyNode>();
+  const byLabel: Map<string, ProxyNode> = new Map<string, ProxyNode>();
+  for (let i = 0; i < nodes.length; i++) {
+    const node: ProxyNode = nodes[i];
+    if (node.name.length === 0) {
+      continue;
+    }
+    byName.set(node.name, node);
+    const airport: string = chainAirportOfNode(node);
+    const label: string = chainLabelOfNode(node);
+    byAirportLabel.set(airport + '\u0000' + label, node);
+    byLabel.set(label, node);
+  }
+  const indexes: NodeLookupIndexes = {
+    byName: byName,
+    byAirportLabel: byAirportLabel,
+    byLabel: byLabel
+  };
+  return indexes;
+}
+
+/**
+ * Resolve a candidate chain/transit name back to its loaded pool node so the
+ * topology metadata can recover the REAL front host (`node.server`) and the
+ * provider (`node.airport`) instead of degrading to `'unknown'`.
+ *
+ * Lookup order for structured names: exact `airport\0label`, then plain
+ * `label` (airport tag drifted after a re-import), then the raw name.
+ */
+export function resolveFrontNodeForCandidate(candidateName: string,
+  byName: Map<string, ProxyNode>, byAirportLabel: Map<string, ProxyNode>,
+  byLabel: Map<string, ProxyNode>): ProxyNode | undefined {
+  if (candidateName.length === 0) {
+    return undefined;
+  }
+  const parsed: StructuredNodeName | null = parseChainNameParts(candidateName);
+  if (parsed === null) {
+    return byName.get(candidateName);
+  }
+  const exact: ProxyNode | undefined =
+    byAirportLabel.get(parsed.airport + '\u0000' + parsed.label);
+  if (exact !== undefined) {
+    return exact;
+  }
+  const labelMatch: ProxyNode | undefined = byLabel.get(parsed.label);
+  if (labelMatch !== undefined) {
+    return labelMatch;
+  }
+  return byName.get(candidateName);
+}
+
+/**
+ * Map a tapped NodeExplorer row (a PLAIN subscription node name) to the
+ * structured chain name that `自动容灾优选` actually contains.
+ *
+ * Returns the requested name when it already is a fallback member, the minted
+ * `Webshare | <airport> | <label>` name when it resolves, or `''` when the
+ * node is outside the live 60-slot chain pool (the caller must NOT send an
+ * invalid `PUT` to `Muse · 链式出口`).
+ */
+export function resolveChainedSelectionTarget(requestedNode: string,
+  fallbackMembers: Array<string>, loadedNodes: Array<ProxyNode>): string {
+  if (requestedNode.length === 0 || fallbackMembers.length === 0) {
+    return '';
+  }
+  if (fallbackMembers.indexOf(requestedNode) >= 0) {
+    return requestedNode;
+  }
+  const requested: StructuredNodeName | null = parseChainNameParts(requestedNode);
+  let node: ProxyNode | undefined = undefined;
+  for (let i = 0; i < loadedNodes.length; i++) {
+    if (loadedNodes[i].name === requestedNode) {
+      node = loadedNodes[i];
+      break;
+    }
+  }
+  let label: string = requested !== null ? requested.label : requestedNode;
+  let chainName: string = '';
+  if (node !== undefined) {
+    label = chainLabelOfNode(node);
+    chainName = formatLandingChainName(chainAirportOfNode(node), label);
+  } else if (requested !== null) {
+    chainName = formatLandingChainName(requested.airport, requested.label);
+  }
+  if (chainName.length > 0 && fallbackMembers.indexOf(chainName) >= 0) {
+    return chainName;
+  }
+  // The pool may have been composed under a different airport tag (a
+  // re-imported / renamed subscription): fall back to the chain LABEL.
+  for (let i = 0; i < fallbackMembers.length; i++) {
+    const member: string = fallbackMembers[i];
+    const parsedMember: StructuredNodeName | null = parseChainNameParts(member);
+    if (parsedMember !== null && parsedMember.role === 'landing' &&
+      parsedMember.label === label) {
+      return member;
+    }
+  }
+  return '';
+}
+
+/**
+ * Mirror every measured chain/transit delay onto its matching PLAIN pool node
+ * name. `NodeExplorerView` renders `ProxyNode.name`, while background probes
+ * and auto-select measure structured chain names, so without this mirror the
+ * whole list shows `未测速` in chained mode. An explicit measurement for the
+ * plain name always wins over a mirrored chain estimate.
+ */
+export function mirrorDelaysToNodeNames(delays: Map<string, number>,
+  indexes: NodeLookupIndexes): Map<string, number> {
+  const merged: Map<string, number> = new Map<string, number>();
+  delays.forEach((delay: number, name: string): void => {
+    merged.set(name, delay);
+  });
+  const names: Array<string> = [];
+  merged.forEach((_delay: number, name: string): void => {
+    names.push(name);
+  });
+  for (let i = 0; i < names.length; i++) {
+    const name: string = names[i];
+    const delay: number = merged.get(name)!;
+    // Chained mode: the 1-hop front transit name is the same route's estimate.
+    const front: string = resolveTransitNameForChain(name);
+    if (front.length > 0 && front !== name && !merged.has(front)) {
+      merged.set(front, delay);
+    }
+    const frontNode: ProxyNode | undefined =
+      resolveFrontNodeForCandidate(name, indexes.byName, indexes.byAirportLabel, indexes.byLabel);
+    if (frontNode !== undefined && frontNode.name !== name && !merged.has(frontNode.name)) {
+      merged.set(frontNode.name, delay);
+    }
+  }
+  return merged;
+}
+
 export class ProxyManagerImpl implements IProxyManager {
   // ---- injected dependencies ----
   private logger: ILogger | null = null;
@@ -573,7 +799,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.watcherStarted = true;
     NetworkWatcher.start((env: NetworkEnvironmentSnapshot) => {
       this.handleNetworkChange(env).catch((err: Object) => {
-        this.logWarn('network change handling failed: ' + JSON.stringify(err));
+        this.logWarn('network change handling failed: ' + this.errText(err));
       });
     });
     // Manual override protection keys off the CURRENT network; seed it.
@@ -842,29 +1068,79 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     this.busy = true;
     try {
+      let chainedTarget: ChainedSelectionTarget | null = null;
+      let selectedGroup: string = group;
+      let selectedNode: string = node;
       if (this.state === ProxyRuntimeState.RUNNING) {
-        const target: string = group.length > 0 ? group : node;
-        const put = await this.putSelection(group.length > 0 ? group : target, node);
-        if (!put.ok) {
-          return false;
+        if (this.mode === ProxyMode.CHAINED) {
+          // NodeExplorer rows are PLAIN subscription names, but the chained
+          // exit group only accepts groups and 自动容灾优选 only accepts
+          // structured chain names: resolve the tap to its chain first.
+          const exitGroup: string = group.length > 0 ? group : this.snapshot.activeGroup;
+          chainedTarget = await this.resolveChainedSelection(exitGroup, node);
+          if (chainedTarget === null) {
+            // Outside the live 60-slot chain pool: never send an invalid PUT.
+            return false;
+          }
+          selectedGroup = chainedTarget.group;
+          selectedNode = chainedTarget.node;
+          const put: ControlResult = await this.putSelection(selectedGroup, selectedNode);
+          if (!put.ok) {
+            this.lastError = '链式节点切换被内核拒绝: ' + selectedNode;
+            this.snapshot.lastError = this.lastError;
+            this.logWarn(this.lastError);
+            return false;
+          }
+          if (selectedGroup === GROUP_FALLBACK && exitGroup.length > 0 &&
+            exitGroup !== GROUP_FALLBACK) {
+            // The exit group must actually route through the fallback pool or
+            // the tap has no effect on the live route.
+            const exitPut: ControlResult = await this.putSelection(exitGroup, GROUP_FALLBACK);
+            if (!exitPut.ok) {
+              this.lastError = '链式出口无法切换到自动容灾优选组';
+              this.snapshot.lastError = this.lastError;
+              this.logWarn(this.lastError);
+              return false;
+            }
+          }
+        } else {
+          const target: string = group.length > 0 ? group : node;
+          const put: ControlResult = await this.putSelection(target, node);
+          if (!put.ok) {
+            return false;
+          }
         }
       }
       if (this.settings !== null) {
-        await this.settings.saveGroupSelection(group, node);
+        if (chainedTarget !== null) {
+          const exitGroup: string = group.length > 0 ? group : this.snapshot.activeGroup;
+          if (exitGroup.length > 0 && exitGroup !== chainedTarget.group) {
+            // Boot on the fallback pool so the persisted chain can take effect.
+            await this.settings.saveGroupSelection(exitGroup, chainedTarget.group);
+          }
+          await this.settings.saveGroupSelection(chainedTarget.group, chainedTarget.node);
+        } else {
+          await this.settings.saveGroupSelection(group, node);
+        }
       }
       if (this.state === ProxyRuntimeState.RUNNING) {
         // ZERO-DISCONNECT: `PUT /proxies/<group>` only affects NEW connections;
         // the live muse.ai stream keeps its established sockets.
         // Manual selection must also refresh the live snapshot: the UI delay
         // pill and 链路检测 both read these fields.
-        const delay: number = await this.probeDelay(node);
-        this.recordMeasuredDelay(node, delay);
-        this.snapshot.activeNode = node;
+        const delay: number = await this.probeDelay(selectedNode);
+        this.recordMeasuredDelay(selectedNode, delay);
+        if (chainedTarget !== null && selectedNode !== node) {
+          // Light up the tapped plain row immediately (getMeasuredDelays
+          // mirrors chain samples onto plain names as well).
+          this.recordMeasuredDelay(node, delay);
+        }
+        this.snapshot.activeNode = selectedNode;
         this.snapshot.activeDelayMs = delay > 0 ? delay : 0;
         if (this.mode === ProxyMode.CHAINED) {
-          const front: string = resolveTransitNameForChain(node);
-          this.snapshot.attribution.activeChainName = node;
-          this.snapshot.attribution.activeFrontName = front.length > 0 ? front : node;
+          const front: string = resolveTransitNameForChain(selectedNode);
+          this.snapshot.attribution.activeChainName = selectedNode;
+          this.snapshot.attribution.activeFrontName = front.length > 0 ? front : selectedNode;
           if (delay > 0) {
             this.snapshot.attribution.chainDelayMs = delay;
             this.snapshot.attribution.status = HopAttributionStatus.OK;
@@ -873,8 +1149,11 @@ export class ProxyManagerImpl implements IProxyManager {
         }
         // Manual selection is a deliberate route change: the sticky controller
         // must observe it (resets fail rounds, starts the switch cooldown).
-        this.stickyTargetGroup = group.length > 0 ? group : this.snapshot.activeGroup;
-        this.stickyHealth.observeActive(node, this.tierForName(node));
+        // In chained mode the switch target is 自动容灾优选 (the exit group does
+        // not accept chain names), never the exit group itself.
+        this.stickyTargetGroup = chainedTarget !== null
+          ? chainedTarget.group : (group.length > 0 ? group : this.snapshot.activeGroup);
+        this.stickyHealth.observeActive(selectedNode, this.tierForName(selectedNode));
         this.persistStickyState(true);
         this.publish(ProxyRuntimeState.RUNNING, true);
       }
@@ -882,6 +1161,53 @@ export class ProxyManagerImpl implements IProxyManager {
     } finally {
       this.busy = false;
     }
+  }
+
+  /**
+   * Resolve a chained-mode tap into a live selection target.
+   *
+   * Default topology (`Muse · 链式出口` -> `自动容灾优选` -> chains): the chain
+   * is selected inside `自动容灾优选` and the caller then points the exit group
+   * at `自动容灾优选`. A legacy direct-member topology (exit group lists the
+   * chains itself) selects the chain in the exit group instead.
+   *
+   * Returns null (with an informative `lastError` + log) when the tapped node
+   * is outside the live chain pool or the pool cannot be read.
+   */
+  private async resolveChainedSelection(exitGroup: string,
+    node: string): Promise<ChainedSelectionTarget | null> {
+    const fallbackMembers: Array<string> = await this.fetchGroupMembers(GROUP_FALLBACK);
+    if (fallbackMembers.length === 0) {
+      this.lastError = '链式候选池不可用，无法切换节点';
+      this.snapshot.lastError = this.lastError;
+      this.logWarn(this.lastError);
+      return null;
+    }
+    const chainName: string =
+      resolveChainedSelectionTarget(node, fallbackMembers, this.getLoadedNodes());
+    if (chainName.length === 0) {
+      this.lastError = '该节点不在当前链式候选池中，无法切换: ' + node;
+      this.snapshot.lastError = this.lastError;
+      this.logWarn(this.lastError);
+      return null;
+    }
+    let targetGroup: string = GROUP_FALLBACK;
+    if (exitGroup.length > 0 && exitGroup !== GROUP_FALLBACK) {
+      const exitMembers: Array<string> = await this.fetchGroupMembers(exitGroup);
+      if (exitMembers.length > 0 && exitMembers.indexOf(GROUP_FALLBACK) < 0) {
+        // Legacy direct-member topology: only an actual exit member works.
+        if (exitMembers.indexOf(chainName) >= 0) {
+          targetGroup = exitGroup;
+        } else {
+          this.lastError = '链式出口未包含该节点对应的链路: ' + chainName;
+          this.snapshot.lastError = this.lastError;
+          this.logWarn(this.lastError);
+          return null;
+        }
+      }
+    }
+    const target: ChainedSelectionTarget = { group: targetGroup, node: chainName };
+    return target;
   }
 
   /**
@@ -897,8 +1223,32 @@ export class ProxyManagerImpl implements IProxyManager {
     // Public contract: `> 0` delay, `-1` on any failure. The sticky probe
     // distinguishes controller-offline (-2) internally, but pingNode keeps
     // the legacy `<= 0` failure signal for callers/UI.
-    const delay: number = await this.probeDelay(name);
-    this.recordMeasuredDelay(name, delay);
+    //
+    // Raw subscription nodes ARE emitted in `proxies:` by ConfigBuilder, so a
+    // direct probe of a plain node measures its real 1-hop latency. Only when
+    // that fails in CHAINED mode do we resolve the matching 2-hop chain name
+    // (a node may be chain-only after a pool refresh) and probe that.
+    let delay: number = await this.probeDelay(name);
+    let measuredName: string = name;
+    if (delay === -1 && this.mode === ProxyMode.CHAINED &&
+      this.state === ProxyRuntimeState.RUNNING) {
+      const fallbackMembers: Array<string> = await this.fetchGroupMembers(GROUP_FALLBACK);
+      const chainName: string =
+        resolveChainedSelectionTarget(name, fallbackMembers, this.getLoadedNodes());
+      if (chainName.length > 0 && chainName !== name) {
+        const chainDelay: number = await this.probeDelay(chainName);
+        if (chainDelay > 0) {
+          delay = chainDelay;
+          measuredName = chainName;
+        }
+      }
+    }
+    this.recordMeasuredDelay(measuredName, delay);
+    if (measuredName !== name && delay > 0) {
+      // Light up the tapped plain row immediately (getMeasuredDelays mirrors
+      // chain samples onto plain names as well).
+      this.recordMeasuredDelay(name, delay);
+    }
     return delay > 0 ? delay : -1;
   }
 
@@ -915,8 +1265,9 @@ export class ProxyManagerImpl implements IProxyManager {
   /**
    * Measured delays for the UI: explicit probe results merged with the sticky
    * controller's latest per-node samples. Chain names are mapped back to BOTH
-   * the chain name and its 1-hop transit name so the node list can show a real
-   * latency for whichever row the user is looking at.
+   * the 1-hop transit name and the plain pool node name, so the node list can
+   * show a real latency for whichever row the user is looking at — in BOTH
+   * standard and chained modes.
    */
   getMeasuredDelays(): Map<string, number> {
     const merged: Map<string, number> = new Map<string, number>();
@@ -926,19 +1277,9 @@ export class ProxyManagerImpl implements IProxyManager {
     this.measuredDelays.forEach((delay: number, name: string): void => {
       merged.set(name, delay);
     });
-    // Chained mode: expose the 1-hop front under its own name as well.
-    const chainNames: Array<string> = [];
-    merged.forEach((delay: number, name: string): void => {
-      chainNames.push(name);
-    });
-    for (let i = 0; i < chainNames.length; i++) {
-      const name: string = chainNames[i];
-      const front: string = resolveTransitNameForChain(name);
-      if (front.length > 0 && front !== name && !merged.has(front)) {
-        merged.set(front, merged.get(name)!);
-      }
-    }
-    return merged;
+    // Chained mode: the pool is probed by chain name, while NodeExplorerView
+    // renders plain ProxyNode names — mirror every chain sample onto its node.
+    return mirrorDelaysToNodeNames(merged, buildNodeLookupIndexes(this.getLoadedNodes()));
   }
 
   /**
@@ -1233,7 +1574,7 @@ export class ProxyManagerImpl implements IProxyManager {
       try {
         chain = await this.chainInjectionBuilder();
       } catch (err) {
-        this.logWarn('chain builder failed: ' + JSON.stringify(err));
+        this.logWarn('chain builder failed: ' + this.errText(err));
         chain = null;
       }
     }
@@ -1731,15 +2072,14 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Build the two-tier NodeTopologyMeta lists from live candidates. */
   private applyStickyTopology(candidates: Array<string>): void {
-    const nodes: Array<ProxyNode> = this.getLoadedNodes();
-    const byName: Map<string, ProxyNode> = new Map<string, ProxyNode>();
-    for (let i = 0; i < nodes.length; i++) {
-      byName.set(nodes[i].name, nodes[i]);
-    }
+    // The loaded pool carries PLAIN subscription names while chained-mode
+    // candidates are structured chain names: build the bridge indexes ONCE so
+    // every candidate recovers its real front host + provider.
+    const indexes: NodeLookupIndexes = buildNodeLookupIndexes(this.getLoadedNodes());
     const near: Array<NodeTopologyMeta> = [];
     const far: Array<NodeTopologyMeta> = [];
     for (let i = 0; i < candidates.length; i++) {
-      const meta: NodeTopologyMeta = this.buildTopologyMeta(candidates[i], byName);
+      const meta: NodeTopologyMeta = this.buildTopologyMeta(candidates[i], indexes);
       if (meta.tier === PoolTier.NEAR) {
         near.push(meta);
       } else {
@@ -1760,15 +2100,17 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /**
    * Topology metadata for one candidate. Chain names (`Webshare | airport |
-   * label`) resolve their 1-hop front name/server for host-diversity scoring.
+   * label`) resolve their matching PLAIN pool node for the shared front-host
+   * (host-diversity EWMA) and provider keys.
    */
-  private buildTopologyMeta(name: string, byName: Map<string, ProxyNode>): NodeTopologyMeta {
+  private buildTopologyMeta(name: string, indexes: NodeLookupIndexes): NodeTopologyMeta {
     const parsed: StructuredNodeName = parseStructuredName(name);
     const label: string = parsed.role === 'plain' ? name : parsed.label;
     const transit: string = resolveTransitNameForChain(name);
     const frontName: string = transit.length > 0 ? transit : name;
-    const frontNode: ProxyNode | undefined = byName.get(frontName);
-    const selfNode: ProxyNode | undefined = byName.get(name);
+    const frontNode: ProxyNode | undefined =
+      resolveFrontNodeForCandidate(name, indexes.byName, indexes.byAirportLabel, indexes.byLabel);
+    const selfNode: ProxyNode | undefined = indexes.byName.get(name);
     let frontHost: string = '';
     if (frontNode !== undefined) {
       frontHost = frontNode.server;
@@ -2397,7 +2739,7 @@ export class ProxyManagerImpl implements IProxyManager {
       try {
         this.listeners[i](this.snapshot);
       } catch (err) {
-        this.logError('snapshot listener exception: ' + JSON.stringify(err));
+        this.logError('snapshot listener exception: ' + this.errText(err));
       }
     }
     if (changed) {
@@ -2446,8 +2788,29 @@ export class ProxyManagerImpl implements IProxyManager {
     }
   }
 
+  /**
+   * Concise, defensive error text for logs. Never serialises a whole error
+   * object graph into the log line and never throws on cyclic objects.
+   */
   private errText(err: Object | null | undefined): string {
-    return err instanceof Error ? err.message : JSON.stringify(err);
+    if (err instanceof Error) {
+      return err.message;
+    }
+    if (err === null || err === undefined) {
+      return 'unknown error';
+    }
+    let text: string = '';
+    try {
+      const serialized: string = JSON.stringify(err);
+      text = serialized !== undefined && serialized !== null ? serialized : '';
+    } catch (serializeErr) {
+      // Cyclic / unserializable error object: keep the log line meaningful.
+      return 'unserializable error';
+    }
+    if (text.length === 0) {
+      return 'unknown error';
+    }
+    return text.length > 512 ? text.substring(0, 512) + '…' : text;
   }
 
   private static emptySnapshot(): ProxySnapshot {
