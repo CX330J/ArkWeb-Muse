@@ -1167,3 +1167,44 @@ export function formatPerfLog(snapshot: WebPerfSnapshot): string {
     ' pageLoad=' + snapshot.pageLoadMs.toString() + 'ms' +
     ' total=' + snapshot.totalMs.toString() + 'ms';
 }
+
+/**
+ * Prefix of the in-page, numeric-only post-load performance telemetry line
+ * (`[MUSE_PERF] imgs=<n> broken=<n> fcp=<ms> lcp=<ms>`). Shared by the
+ * injected probe script and the native `onConsole` sanitizer.
+ */
+export const MUSE_PERF_LOG_PREFIX: string = '[MUSE_PERF] ';
+
+/** Exact numeric shape of the `[MUSE_PERF]` payload (prefix excluded). */
+const MUSE_PERF_BODY_PATTERN: RegExp =
+  new RegExp('^imgs=\\d{1,9} broken=\\d{1,9} fcp=-?\\d{1,9} lcp=-?\\d{1,9}$');
+
+/** Longest accepted console line (the real payload is ~44 chars). */
+const MUSE_PERF_MAX_LINE_LENGTH: number = 96;
+
+/**
+ * Strict numeric-only sanitizer for the in-page `[MUSE_PERF]` probe line.
+ *
+ * Returns the canonical `imgs=<n> broken=<n> fcp=<n> lcp=<n>` payload (the
+ * prefix is stripped) or '' when the console line is anything else. The
+ * exact-shape match means a page can NEVER smuggle a URL, title, prompt,
+ * script text or arbitrary token into hilog through this channel; a line
+ * with extra fields, reordered fields, non-numeric values or an embedded
+ * newline is rejected outright. Paint metrics use `-1` when unavailable.
+ */
+export function sanitizeMusePerfLine(raw: string): string {
+  if (raw.length === 0 || raw.length > MUSE_PERF_MAX_LINE_LENGTH) {
+    return '';
+  }
+  const trimmed: string = raw.trim();
+  if (!trimmed.startsWith(MUSE_PERF_LOG_PREFIX)) {
+    return '';
+  }
+  const body: string = trimmed.substring(MUSE_PERF_LOG_PREFIX.length);
+  // `$` in JS also matches before a final line terminator; an embedded
+  // newline would otherwise let a second forged line ride along.
+  if (body.indexOf('\n') >= 0 || body.indexOf('\r') >= 0) {
+    return '';
+  }
+  return MUSE_PERF_BODY_PATTERN.test(body) ? body : '';
+}

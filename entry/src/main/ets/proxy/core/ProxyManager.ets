@@ -646,6 +646,14 @@ export const SELECTION_BUSY_WAIT_MS: number = 2500;
 export const SELECTION_BUSY_POLL_MS: number = 150;
 
 /**
+ * A tapped 池外 node that times out during the chained rebuild must NEVER
+ * strand the runtime in ERROR: the one-shot preference is dropped and the
+ * last VERIFIED 2-hop chain stays live. Exported so the UI/tests share the
+ * exact user-facing Chinese wording.
+ */
+export const OUT_OF_POOL_TIMEOUT_ERROR: string = '该节点当前超时，已保持原可用链式线路';
+
+/**
  * Delay until the next sticky heartbeat after one tick.
  *
  * Healthy (`failStreak === 0`) keeps the user's normal interval; the first
@@ -715,6 +723,66 @@ export function pickSelectorGroupForNode(groups: Array<SelectorGroupInfo>, reque
 export function isStrictLandingChainName(raw: string): boolean {
   const parsed: StructuredNodeName | null = parseChainNameParts(raw);
   return parsed !== null && parsed.role === 'landing';
+}
+
+/**
+ * Decision for a user-tapped preferred (池外) chain whose post-rebuild probe
+ * came back dead/timed-out.
+ */
+export interface DeadPreferredTapDecision {
+  /** True when the tap must fall back to the verified pool chain. */
+  fallback: boolean;
+  /** True when the one-shot preferred transit must be cleared. */
+  clearPreferred: boolean;
+  /** Runtime state to publish after the fallback. */
+  state: ProxyRuntimeState;
+  /** ArkWeb gate: only a VERIFIED strict landing chain may keep it open. */
+  verifiedExitReady: boolean;
+  /** Exact user-facing reason ('' while the tapped node is alive). */
+  lastError: string;
+}
+
+/**
+ * Decide what a dead/timed-out preferred (池外) chain probe means.
+ *
+ * `delayMs <= 0` covers a probe timeout, an HTTP failure and a controller-
+ * offline transport error. The tap is refused, the temporary preference is
+ * dropped, and the runtime keeps RUNNING with the ArkWeb gate open ONLY when
+ * the fallback is a VERIFIED strict landing chain
+ * (`<landing> | <airport> | <label>`). A plain 1-hop name, a transit-only
+ * name, an unverified race, or no chain at all fails closed to ERROR: the
+ * strict 2-hop invariant is never weakened just to recover one tap.
+ */
+export function resolveDeadPreferredTap(delayMs: number, fallbackChain: string,
+  fallbackVerified: boolean): DeadPreferredTapDecision {
+  if (delayMs > 0) {
+    const alive: DeadPreferredTapDecision = {
+      fallback: false,
+      clearPreferred: false,
+      state: ProxyRuntimeState.RUNNING,
+      verifiedExitReady: true,
+      lastError: ''
+    };
+    return alive;
+  }
+  const usableFallback: boolean = fallbackVerified && isStrictLandingChainName(fallbackChain);
+  const dead: DeadPreferredTapDecision = {
+    fallback: true,
+    clearPreferred: true,
+    state: usableFallback ? ProxyRuntimeState.RUNNING : ProxyRuntimeState.ERROR,
+    verifiedExitReady: usableFallback,
+    lastError: OUT_OF_POOL_TIMEOUT_ERROR
+  };
+  return dead;
+}
+
+/**
+ * A tap while ERROR is a RECOVERY request, not a preference-only write: the
+ * kernel may be dead (outage) or alive with no verified exit (failed race).
+ * Both must restart/re-verify instead of silently saving the tap.
+ */
+export function shouldRecoverSelectionFromError(state: ProxyRuntimeState): boolean {
+  return state === ProxyRuntimeState.ERROR;
 }
 
 /**
@@ -1476,6 +1544,30 @@ export class ProxyManagerImpl implements IProxyManager {
       let selectedNode: string = node;
       /** Out-of-pool node this tap injected via the one-shot rebuild (P2-09). */
       let preferredSelection: string = '';
+      /** Positive pre-PUT probe sample for a rebuilt preferred chain. */
+      let preflightDelay: number = -1;
+      // A2: a tap while ERROR is a RECOVERY request. The kernel may be dead
+      // (an outage) or alive without a verified exit (a failed boot race); a
+      // full fail-closed restart converges both on a verified selection.
+      // Chained mode pins the tapped node into the rebuilt pool as a REAL
+      // 2-hop landing chain, never a plain 1-hop node.
+      if (shouldRecoverSelectionFromError(this.state)) {
+        if (this.mode === ProxyMode.CHAINED) {
+          const canonical: string = this.findLoadedNodeName(node);
+          if (canonical.length > 0) {
+            this.preferredChainNode = canonical;
+            preferredSelection = canonical;
+          }
+        }
+        const recovered: boolean = await this.recoverFromErrorForSelection();
+        if (!recovered) {
+          if (preferredSelection.length > 0 &&
+            this.preferredChainNode === preferredSelection) {
+            this.preferredChainNode = '';
+          }
+          return false;
+        }
+      }
       if (this.state === ProxyRuntimeState.RUNNING) {
         if (this.mode === ProxyMode.CHAINED) {
           // NodeExplorer rows are PLAIN subscription names, but the chained
@@ -1484,6 +1576,13 @@ export class ProxyManagerImpl implements IProxyManager {
           let exitGroup: string = group.length > 0 ? group : this.snapshot.activeGroup;
           chainedTarget = await this.resolveChainedSelection(exitGroup, node);
           if (chainedTarget === null) {
+            if (preferredSelection.length > 0) {
+              // Already pinned and rebuilt by the ERROR recovery above: the
+              // fresh live pool should contain its 2-hop chain. Never rebuild
+              // twice; if it is still absent, keep the verified route and
+              // report the dead tap instead of stranding the runtime.
+              return this.keepVerifiedChainAfterDeadTap(preferredSelection);
+            }
             // Outside the live 60-slot chain pool. A node that DOES exist in
             // the loaded subscription pool is dynamically rebuilt into the
             // chained config as a temporary preferred transit — still a real
@@ -1499,17 +1598,27 @@ export class ProxyManagerImpl implements IProxyManager {
               canonical);
             const rebuilt: boolean = await this.rebuildChainedConfigForPreferredNode();
             if (!rebuilt) {
-              return false;
+              return this.recoverAfterFailedPreferredRebuild(preferredSelection);
             }
             exitGroup = this.snapshot.activeGroup.length > 0
               ? this.snapshot.activeGroup : exitGroup;
             chainedTarget = await this.resolveChainedSelection(exitGroup, canonical);
             if (chainedTarget === null) {
-              return this.rejectSelection('链式候选池重建后仍未包含该节点: ' + node);
+              return this.keepVerifiedChainAfterDeadTap(preferredSelection);
             }
           }
           selectedGroup = chainedTarget.group;
           selectedNode = chainedTarget.node;
+          // A1: a rebuilt 池外 chain is probed BEFORE it may become the live
+          // route. A dead/timed-out tap must never strand the runtime; the
+          // positive sample is reused for the delay display below (no double
+          // probe).
+          if (preferredSelection.length > 0) {
+            preflightDelay = await this.probeDelay(selectedNode);
+            if (preflightDelay <= 0) {
+              return this.keepVerifiedChainAfterDeadTap(preferredSelection);
+            }
+          }
           const put: ControlResult = await this.putSelection(selectedGroup, selectedNode);
           if (!put.ok) {
             return this.rejectSelection('链式节点切换被内核拒绝: ' + selectedNode);
@@ -1575,7 +1684,8 @@ export class ProxyManagerImpl implements IProxyManager {
         // the live muse.ai stream keeps its established sockets.
         // Manual selection must also refresh the live snapshot: the node list
         // and 链路检测 both read these fields.
-        const delay: number = await this.probeDelay(selectedNode);
+        const delay: number = preflightDelay > 0
+          ? preflightDelay : await this.probeDelay(selectedNode);
         this.recordMeasuredDelay(selectedNode, delay);
         if (chainedTarget !== null && selectedNode !== node) {
           // Light up the tapped plain row immediately (getMeasuredDelays
@@ -1612,6 +1722,134 @@ export class ProxyManagerImpl implements IProxyManager {
       return true;
     } finally {
       this.busy = false;
+    }
+  }
+
+  /**
+   * Recover a runtime stuck in ERROR when the user taps a node (A2).
+   *
+   * A full fail-closed restart is the only path that converges "kernel dead"
+   * and "kernel alive but no verified exit" onto a verified selection.
+   * `selectNode()` already pinned the tapped chained node into the rebuilt
+   * pool, so the fresh config carries it as a REAL 2-hop landing chain.
+   */
+  private async recoverFromErrorForSelection(): Promise<boolean> {
+    if (this.settings === null || this.subs === null) {
+      return this.rejectSelection('代理内核未就绪，无法恢复');
+    }
+    const restarted: boolean = await this.restartLiveConfigForSelection('正在恢复代理内核…');
+    if (!restarted) {
+      // startCore() already published the concrete fail-closed reason.
+      return false;
+    }
+    this.logInfo('proxy runtime recovered from ERROR by user tap');
+    return true;
+  }
+
+  /**
+   * A preferred-chain rebuild failed (dead node + failed verification). The
+   * dead preference must never poison the runtime: drop it, rebuild the live
+   * config WITHOUT it, and let the verified race fall back to the best alive
+   * NEAR 2-hop chain in `自动容灾优选`. Only a failed second build leaves the
+   * runtime in ERROR — fail closed, because no chain was verified at all.
+   */
+  private async recoverAfterFailedPreferredRebuild(preferred: string): Promise<boolean> {
+    if (this.preferredChainNode === preferred) {
+      this.preferredChainNode = '';
+    }
+    const recovered: boolean = await this.restartLiveConfigForSelection('正在恢复可用链式线路…');
+    if (!recovered) {
+      // startCore() already published the concrete fail-closed reason.
+      return false;
+    }
+    this.lastError = OUT_OF_POOL_TIMEOUT_ERROR;
+    this.snapshot.lastError = OUT_OF_POOL_TIMEOUT_ERROR;
+    this.publish(ProxyRuntimeState.RUNNING, true);
+    this.logWarn(OUT_OF_POOL_TIMEOUT_ERROR + ' (rebuild failed: ' + preferred + ')');
+    return false;
+  }
+
+  /**
+   * Keep the last VERIFIED 2-hop chain live after a tapped chain probed dead.
+   *
+   * The preference is dropped so no future rebuild re-injects the dead node.
+   * `verifyAndSelectInitialExit` re-runs the bounded verified race over the
+   * live `自动容灾优选` landing chains (NEAR first), which re-selects and PUTs
+   * the best alive chain. The runtime stays RUNNING with the ArkWeb gate open
+   * because the rebuild/recovery start verified the currently selected chain
+   * moments ago; a failed re-race is transient and must not close a verified
+   * gate. Without any verified chain the runtime fails closed to ERROR.
+   */
+  private async keepVerifiedChainAfterDeadTap(preferred: string): Promise<boolean> {
+    let verified: boolean = false;
+    if (this.state === ProxyRuntimeState.RUNNING) {
+      verified = await this.verifyAndSelectInitialExit(this.lifecycleGeneration);
+    }
+    // The same pure decision the tests pin drives the runtime: a dead tap
+    // keeps RUNNING with the gate open ONLY when the surviving route is a
+    // verified STRICT landing chain. A plain/transit/empty leaf fails closed.
+    const decision: DeadPreferredTapDecision = resolveDeadPreferredTap(-1,
+      this.snapshot.activeNode, verified || this.snapshot.verifiedExitReady === true);
+    if (decision.clearPreferred && this.preferredChainNode === preferred) {
+      this.preferredChainNode = '';
+    }
+    this.lastError = decision.lastError;
+    this.snapshot.lastError = decision.lastError;
+    if (this.state === ProxyRuntimeState.RUNNING &&
+      decision.state === ProxyRuntimeState.RUNNING) {
+      this.snapshot.verifiedExitReady = true;
+      this.snapshot.gateReason = '';
+      this.publish(ProxyRuntimeState.RUNNING, true);
+      this.logWarn(decision.lastError + ' (dead tap: ' + preferred + ')');
+      return false;
+    }
+    // No verified 2-hop chain to keep: fail closed (never 1-hop, never direct).
+    this.snapshot.verifiedExitReady = decision.verifiedExitReady;
+    this.snapshot.gateReason = decision.lastError;
+    this.publish(ProxyRuntimeState.ERROR);
+    this.logWarn(decision.lastError + ' (no verified fallback: ' + preferred + ')');
+    return false;
+  }
+
+  /**
+   * Full fail-closed restart for a selection recovery path. The caller owns
+   * `busy` (selectNode), so this never re-checks it; `startCore()` runs the
+   * verified exit race and opens the ArkWeb gate only on success.
+   */
+  private async restartLiveConfigForSelection(gateReason: string): Promise<boolean> {
+    if (this.settings === null || this.subs === null) {
+      return false;
+    }
+    if (this.state !== ProxyRuntimeState.RUNNING &&
+      this.state !== ProxyRuntimeState.ERROR) {
+      return false;
+    }
+    this.stopStickyHeartbeat();
+    // Invalidate any in-flight background auto-select from the old kernel.
+    this.lifecycleGeneration++;
+    this.autoSelecting = false;
+    this.snapshot.verifiedExitReady = false;
+    this.snapshot.gateReason = gateReason;
+    this.publish(ProxyRuntimeState.STARTING);
+    const generation: number = this.lifecycleGeneration;
+    try {
+      // NEVER removeWebProxy() before the stop: keep every socket fail-closed.
+      const stopped = MihomoCore.stop();
+      if (!stopped.ok) {
+        this.fail('cannot stop previous kernel instance');
+        return false;
+      }
+      const result: EnableResult = await this.startCore(generation);
+      if (!result.ok) {
+        // startCore() already failed closed with a concrete reason.
+        return false;
+      }
+      this.publish(ProxyRuntimeState.RUNNING, true);
+      return true;
+    } catch (err) {
+      this.cleanupAfterFailure();
+      this.fail(this.errText(err));
+      return false;
     }
   }
 
@@ -1786,36 +2024,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // node from getPreferredChainNode().
       return true;
     }
-    if (this.settings === null || this.subs === null) {
-      return false;
-    }
-    this.stopStickyHeartbeat();
-    // Invalidate any in-flight background auto-select from the old kernel.
-    this.lifecycleGeneration++;
-    this.autoSelecting = false;
-    this.snapshot.verifiedExitReady = false;
-    this.snapshot.gateReason = '正在重建链式候选池…';
-    this.publish(ProxyRuntimeState.STARTING);
-    const generation: number = this.lifecycleGeneration;
-    try {
-      // NEVER removeWebProxy() before the stop: keep every socket fail-closed.
-      const stopped = MihomoCore.stop();
-      if (!stopped.ok) {
-        this.fail('cannot stop previous kernel instance');
-        return false;
-      }
-      const result: EnableResult = await this.startCore(generation);
-      if (!result.ok) {
-        // startCore() already failed closed with a concrete reason.
-        return false;
-      }
-      this.publish(ProxyRuntimeState.RUNNING, true);
-      return true;
-    } catch (err) {
-      this.cleanupAfterFailure();
-      this.fail(this.errText(err));
-      return false;
-    }
+    return this.restartLiveConfigForSelection('正在重建链式候选池…');
   }
 
   /**

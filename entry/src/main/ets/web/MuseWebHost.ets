@@ -73,6 +73,7 @@ import {
   ANR_GRACE_PERIOD_MS,
   BF_CACHE_DEFAULT_SIZE,
   BF_CACHE_DEFAULT_TTL_SEC,
+  MUSE_PERF_LOG_PREFIX,
   NOTIFY_BRIDGE_METHOD_LIST,
   RenderAnrPolicy,
   RenderRecoveryPolicy,
@@ -93,6 +94,7 @@ import {
   prewarmPostGateOrigins,
   resolveIncognitoMode,
   resolveLargestContentfulPaintMs,
+  sanitizeMusePerfLine,
   shouldBlockUrlForProxyGate,
   shouldPublishProgress,
   shouldShowStartupLoading
@@ -934,6 +936,24 @@ export struct MuseWebHost {
             }
             if (this.onControllerReady) {
               this.onControllerReady(this.controller);
+            }
+          })
+          .onConsole((event: OnConsoleEvent): boolean => {
+            // [MUSE_PERF] is the in-page, numeric-only post-load probe
+            // (WEB_PERF_PROBE_JS). The strict sanitizer rejects every URL,
+            // page text, prompt or arbitrary string, so a compromised page
+            // can never smuggle content into hilog through this channel.
+            // Returning true marks our line as consumed (no duplicate print);
+            // every other console message keeps the engine default.
+            try {
+              const line: string = sanitizeMusePerfLine(event.message.getMessage());
+              if (line.length === 0) {
+                return false;
+              }
+              appLogger.info(TAG, MUSE_PERF_LOG_PREFIX + line);
+              return true;
+            } catch (err) {
+              return false;
             }
           })
           .onLoadIntercept((event: OnLoadInterceptEvent) => {
