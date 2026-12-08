@@ -197,6 +197,14 @@ function fastBootFarPool(count: number): Array<NodeTopologyMeta> {
 const EPS: number = 1e-6;
 const PRIMARY: string = DEFAULT_MOBILE_STICKY_POLICY.primaryUrl;
 const SECONDARY: string = DEFAULT_MOBILE_STICKY_POLICY.secondaryUrl;
+/**
+ * Short head-start window for timer-wake tests. Production uses
+ * `FAST_BOOT_SLOT0_HEADSTART_MS` (1050 ms); waiting that long per test would
+ * make the suite slow and flake-prone, so the timer-wake scenario injects a
+ * 120 ms window instead. The fast-fail and happy-path scenarios keep the
+ * production default so they prove the real boot behaviour.
+ */
+const TEST_HEAD_START_MS: number = 120;
 
 // ---------------------------------------------------------------- score
 
@@ -1237,6 +1245,13 @@ export default function stickyHealthControllerTest() {
   // ------------------------------------------------------ fast boot race
 
   describe('stickyHealthFastBoot', () => {
+    it('slot0HeadStartWindowIs1050ms', 0, () => {
+      // Pura 80 API26 v8 §3.4: a cold 2-hop TLS probe takes ~700-1000 ms wall
+      // clock, so the old 450 ms window expired mid-probe and released all
+      // 11 siblings anyway. 1050 ms covers the measured cold-probe window.
+      expect(FAST_BOOT_SLOT0_HEADSTART_MS).assertEqual(1050);
+    });
+
     it('earlyExitsWhenThreeFastCandidatesSucceedInA60Pool', 0, async () => {
       const clock = new FakeClock(1000000);
       const controller = controllerAt(clock);
@@ -1784,17 +1799,19 @@ export default function stickyHealthControllerTest() {
         return Promise.resolve(110);
       };
       const startedAt: number = Date.now();
+      // Injected 120 ms window (production: FAST_BOOT_SLOT0_HEADSTART_MS =
+      // 1050 ms) keeps this timer-wake test fast without changing behaviour.
       const result: InitialPickResult = await controller.selectInitialBestFast(
-        probe, 12, 1, 150, 1800);
+        probe, 12, 1, 150, 1800, undefined, 12, 8000, TEST_HEAD_START_MS);
       const elapsed: number = Date.now() - startedAt;
       expect(result.selected !== null).assertTrue();
       expect(result.selected === remembered).assertFalse();
       expect(result.slot0Hit).assertFalse();
       expect(order[0]).assertEqual(remembered);
       expect(probed > 1).assertTrue();
-      // Siblings joined only after the 450 ms window and still settled the
+      // Siblings joined only after the injected window and still settled the
       // wave well before slot 0's 900 ms hang resolved.
-      expect(elapsed >= FAST_BOOT_SLOT0_HEADSTART_MS - 25).assertTrue();
+      expect(elapsed >= TEST_HEAD_START_MS - 25).assertTrue();
       expect(elapsed < 900).assertTrue();
     });
 
@@ -1820,6 +1837,31 @@ export default function stickyHealthControllerTest() {
       // probe waiting out the 450 ms head-start window).
       expect(probed >= 6).assertTrue();
       expect(elapsed < FAST_BOOT_SLOT0_HEADSTART_MS).assertTrue();
+    });
+  });
+
+  // ------------------------------------------------------ delay revision
+
+  describe('stickyHealthDelayRevision', () => {
+    it('incrementsStrictlyOnRecordedProbesAndIgnoresOffline', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('n1', 'h1', 'p1')], []);
+      const afterTopology: number = controller.getDelayRevision();
+      controller.recordProbe('n1', 120);
+      const afterSuccess: number = controller.getDelayRevision();
+      expect(afterSuccess > afterTopology).assertTrue();
+      controller.recordProbe('n1', STICKY_PROBE_FAIL);
+      const afterFailure: number = controller.getDelayRevision();
+      expect(afterFailure > afterSuccess).assertTrue();
+      // Controller-offline (-2) records NO sample: the revision must not move,
+      // so the ProxyManager mirrored-delay cache stays valid.
+      controller.recordProbe('n1', STICKY_PROBE_OFFLINE);
+      expect(controller.getDelayRevision()).assertEqual(afterFailure);
+      // Re-registering the topology changes what getLatestDelays() reports,
+      // so it must invalidate derived caches too.
+      controller.setTopology([nearMeta('n1', 'h1', 'p1')], []);
+      expect(controller.getDelayRevision() > afterFailure).assertTrue();
     });
   });
 

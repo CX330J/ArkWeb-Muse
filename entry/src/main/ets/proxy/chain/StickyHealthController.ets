@@ -161,8 +161,14 @@ const FAST_BOOT_MIN_REMAINING_MS = 400;
  * Worker 0 now probes the remembered last-known-good route ALONE; every
  * sibling waits on one shared gate that opens on this timer, or immediately
  * when slot 0 fails/times out first, or when the wave settles (success).
+ *
+ * Iteration 22C: the window is 1050 ms, not 450 ms. The Pura 80 API26 v8
+ * benchmark (`emu_v8_full_benchmark_report.md` §3.4) measured a cold 2-hop
+ * TLS probe at ~700-1000 ms wall clock even when mihomo reported 260-295 ms
+ * TTFB, so the old 450 ms timer expired mid-probe and released all 11
+ * siblings anyway — exactly the storm the head start exists to prevent.
  */
-export const FAST_BOOT_SLOT0_HEADSTART_MS: number = 450;
+export const FAST_BOOT_SLOT0_HEADSTART_MS: number = 1050;
 
 /** Name delimiter used by `Webshare | <airport> | <label>` chains. */
 const NAME_DELIMITER = ' | ';
@@ -693,6 +699,14 @@ export class StickyHealthController {
   private farPool: Array<string> = [];
 
   private history: Map<string, Array<StickySample>> = new Map<string, Array<StickySample>>();
+  /**
+   * Monotonic revision of everything `getLatestDelays()` reads (topology
+   * membership + per-node history). ProxyManager's mirrored-delay cache uses
+   * it as a cheap dirty flag: unchanged revision + unchanged measured-delay
+   * version + unchanged loaded-pool reference = reuse the mirrored map
+   * without rebuilding the lookup indexes or re-mirroring every sample.
+   */
+  private delayRevision: number = 0;
   private nodeState: Map<string, StickyNodeState> = new Map<string, StickyNodeState>();
   private hostState: Map<string, StickyHostState> = new Map<string, StickyHostState>();
   private abandoned: Map<string, number> = new Map<string, number>();
@@ -738,6 +752,8 @@ export class StickyHealthController {
    * sticky reputation; entries that disappeared from the pool are pruned.
    */
   setTopology(nearNodes: Array<NodeTopologyMeta>, farNodes: Array<NodeTopologyMeta>): void {
+    // Topology membership (and the pruned history) feeds getLatestDelays().
+    this.delayRevision++;
     this.topology = new Map<string, NodeTopologyMeta>();
     this.nearPool = [];
     this.farPool = [];
@@ -1079,6 +1095,8 @@ export class StickyHealthController {
     if (delayMs === STICKY_PROBE_OFFLINE) {
       return;
     }
+    // A real sample (success or failure) changed the latest-delay view.
+    this.delayRevision++;
     const atSec: number = this.now();
     const success: boolean = this.isSuccess(delayMs);
     const rows: Array<StickySample> = this.recent(nodeName);
@@ -1482,13 +1500,18 @@ export class StickyHealthController {
    * still in flight when the race settles keep running quietly in the
    * background and record their samples (`getLatestDelays()` sees them) but
    * never block or reject the boot.
+   *
+   * `headStartMs` overrides the uncontested slot-0 window for tests
+   * (production always uses `FAST_BOOT_SLOT0_HEADSTART_MS` = 1050 ms). The
+   * fast-fail immediate wake and the 8000 ms hard cap are unaffected.
    */
   async selectInitialBestFast(probeFn: StickyProbeFn, concurrency: number = 8,
     targetSuccesses: number = 3, graceAfterFirstMs: number = 800,
     probeBudgetMs: number = 2500,
     onProbeResult?: (nodeName: string, delayMs: number) => void,
     firstWaveSize: number = FAST_BOOT_WAVE1_SIZE,
-    totalBudgetMs: number = FAST_BOOT_TOTAL_BUDGET_MS): Promise<InitialPickResult> {
+    totalBudgetMs: number = FAST_BOOT_TOTAL_BUDGET_MS,
+    headStartMs: number = FAST_BOOT_SLOT0_HEADSTART_MS): Promise<InitialPickResult> {
     const allRows: Array<InitialProbeRow> = [];
     if (this.nearPool.length === 0 && this.farPool.length === 0) {
       const empty: InitialPickResult = {
@@ -1507,7 +1530,8 @@ export class StickyHealthController {
     // This is the ONLY phase allowed a slot-0 head start: the remembered
     // last-known-good route lives in the NEAR pool and Wave 1 is the boot wave.
     const nearPhase: FastWaveResult = await this.runFastBootPhase(PoolTier.NEAR, probeFn,
-      limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize, deadlineMs, true);
+      limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize, deadlineMs, true,
+      headStartMs);
     for (const row of nearPhase.rows) {
       allRows.push(row);
     }
@@ -1536,7 +1560,8 @@ export class StickyHealthController {
     if (succeededTotal === 0 && !offline && this.farPool.length > 0 &&
       this.fastBootHasBudget(deadlineMs)) {
       const farPhase: FastWaveResult = await this.runFastBootPhase(PoolTier.FAR, probeFn,
-        limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize, deadlineMs, false);
+        limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize, deadlineMs, false,
+        headStartMs);
       for (const row of farPhase.rows) {
         allRows.push(row);
       }
@@ -1593,7 +1618,8 @@ export class StickyHealthController {
     targets: number, graceAfterFirstMs: number, budget: number,
     onProbeResult: ((nodeName: string, delayMs: number) => void) | undefined,
     firstWaveSize: number, deadlineMs: number,
-    slot0HeadStartAllowed: boolean): Promise<FastWaveResult> {
+    slot0HeadStartAllowed: boolean,
+    headStartMs: number = FAST_BOOT_SLOT0_HEADSTART_MS): Promise<FastWaveResult> {
     const rows: Array<InitialProbeRow> = [];
     let succeeded: number = 0;
     let offline: boolean = false;
@@ -1643,7 +1669,7 @@ export class StickyHealthController {
         this.isRememberedSlot0(wave, tier);
       const result: FastWaveResult = await this.runFastWaveBounded(wave, probeFn, limit, targets,
         fallback ? FAST_BOOT_FALLBACK_GRACE_MS : Math.max(0, graceAfterFirstMs),
-        waveBudget, onProbeResult, this.policy.primaryUrl, deadlineMs, slot0HeadStart);
+        waveBudget, onProbeResult, this.policy.primaryUrl, deadlineMs, slot0HeadStart, headStartMs);
       for (const row of result.rows) {
         rows.push(row);
       }
@@ -1920,9 +1946,11 @@ export class StickyHealthController {
   private runFastWaveBounded(wave: Array<string>, probeFn: StickyProbeFn, concurrency: number,
     targetSuccesses: number, graceAfterFirstMs: number, probeBudgetMs: number,
     onProbeResult: ((nodeName: string, delayMs: number) => void) | undefined,
-    probeUrl: string, deadlineMs: number, slot0HeadStart: boolean = false): Promise<FastWaveResult> {
+    probeUrl: string, deadlineMs: number, slot0HeadStart: boolean = false,
+    headStartMs: number = FAST_BOOT_SLOT0_HEADSTART_MS): Promise<FastWaveResult> {
     const race: Promise<FastWaveResult> = this.runFastWave(wave, probeFn, concurrency,
-      targetSuccesses, graceAfterFirstMs, probeBudgetMs, onProbeResult, probeUrl, slot0HeadStart);
+      targetSuccesses, graceAfterFirstMs, probeBudgetMs, onProbeResult, probeUrl, slot0HeadStart,
+      headStartMs);
     if (deadlineMs <= 0) {
       return race;
     }
@@ -1968,7 +1996,8 @@ export class StickyHealthController {
   private runFastWave(wave: Array<string>, probeFn: StickyProbeFn, concurrency: number,
     targetSuccesses: number, graceAfterFirstMs: number, probeBudgetMs: number,
     onProbeResult: ((nodeName: string, delayMs: number) => void) | undefined,
-    probeUrl: string, slot0HeadStart: boolean = false): Promise<FastWaveResult> {
+    probeUrl: string, slot0HeadStart: boolean = false,
+    headStartMs: number = FAST_BOOT_SLOT0_HEADSTART_MS): Promise<FastWaveResult> {
     return new Promise<FastWaveResult>((resolve: (value: FastWaveResult) => void): void => {
       const state: FastBootWaveState = new FastBootWaveState();
       state.wave = wave;
@@ -1985,14 +2014,14 @@ export class StickyHealthController {
         state.workerCount > 1;
       if (state.slot0HeadStart) {
         // ONE shared wake-up gate for every sibling worker. It is resolved by
-        // `releaseHeadStart`: the 450 ms timer, a fast slot-0 failure, or a
-        // wave settle (success) — whichever happens first.
+        // `releaseHeadStart`: the head-start timer (1050 ms in production), a
+        // fast slot-0 failure, or a wave settle (success) — whichever first.
         state.headStartGate = new Promise<void>((openGate: () => void): void => {
           state.releaseHeadStartFn = openGate;
         });
         state.headStartTimer = setTimeout((): void => {
           this.releaseHeadStart(state);
-        }, FAST_BOOT_SLOT0_HEADSTART_MS);
+        }, headStartMs);
       }
       // Worker 0 starts first and synchronously grabs cursor 0, so it probes
       // wave[0] completely uncontested; every sibling blocks on the gate.
@@ -2006,8 +2035,8 @@ export class StickyHealthController {
 
   /**
    * Open the shared sibling wake-up gate of a slot-0 head start. Idempotent:
-   * clears the 450 ms timer and resolves the gate exactly once, so a settled
-   * wave can never leave a live head-start timer behind.
+   * clears the head-start timer and resolves the gate exactly once, so a
+   * settled wave can never leave a live head-start timer behind.
    */
   private releaseHeadStart(state: FastBootWaveState): void {
     if (state.headStartReleased) {
@@ -2030,8 +2059,8 @@ export class StickyHealthController {
     const gate: Promise<void> | null = state.headStartGate;
     if (workerIndex > 0 && state.slot0HeadStart && gate !== null) {
       // Siblings wait for Worker 0's head-start window. The gate opens on the
-      // 450 ms timer, immediately on a fast slot-0 failure/timeout, or when
-      // the wave settles — the loop below then exits without probing.
+      // head-start timer, immediately on a fast slot-0 failure/timeout, or
+      // when the wave settles — the loop below then exits without probing.
       try {
         await gate;
       } catch (err) {
@@ -2548,6 +2577,16 @@ export class StickyHealthController {
     }
     const pick: WarmReservePick = { name: candidate, tier: candidateTier };
     return pick;
+  }
+
+  /**
+   * Monotonic revision of the data behind `getLatestDelays()`. Incremented on
+   * every recorded probe and every topology re-registration; never reset. A
+   * consumer that caches a derived map can compare this counter instead of
+   * diffing the whole latest-delay map.
+   */
+  getDelayRevision(): number {
+    return this.delayRevision;
   }
 
   /**

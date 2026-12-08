@@ -1167,6 +1167,20 @@ export class ProxyManagerImpl implements IProxyManager {
   private stickyLastPersistAt: number = 0;
   /** Measured node/chain delays for the UI (survive refreshProxyData). */
   private measuredDelays: Map<string, number> = new Map<string, number>();
+  /** Bumped on every `measuredDelays` write; invalidates the mirrored cache. */
+  private measuredDelaysVersion: number = 0;
+  /**
+   * Mirrored-delay cache for `getMeasuredDelays()`. Rebuilding the lookup
+   * indexes + mirroring every chain sample is O(pool) per call, and
+   * `refreshProxyData()` runs on every snapshot publish even when zero new
+   * latency samples arrived. The cache is keyed by the measured-delay
+   * version, the sticky controller's delay revision, and the loaded-pool
+   * array reference — all three are cheap to compare.
+   */
+  private cachedMirroredDelays: Map<string, number> | null = null;
+  private cachedMirroredVersion: number = -1;
+  private cachedStickyRevision: number = -1;
+  private cachedMirroredNodesRef: Array<ProxyNode> | null = null;
   /** Foreground drives the heartbeat cadence (configured FG / >=90 s BG). */
   private appForeground: boolean = true;
   /** User-tunable auto schedule (persisted; defaults 60 s / 180 s / on). */
@@ -2139,8 +2153,27 @@ export class ProxyManagerImpl implements IProxyManager {
    * the 1-hop transit name and the plain pool node name, so the node list can
    * show a real latency for whichever row the user is looking at — in BOTH
    * standard and chained modes.
+   *
+   * Versioned cache (iter19c §6.3): `refreshProxyData()` calls this on every
+   * snapshot publish, but a publish with zero new latency samples must not
+   * re-run `getLatestDelays()`, `buildNodeLookupIndexes()` and
+   * `mirrorDelaysToNodeNames()` over the whole pool. When the measured-delay
+   * version, the sticky delay revision and the loaded-pool reference are all
+   * unchanged, the previously mirrored map is returned as-is. Every caller
+   * (UI projection, chain health scoring) treats it as read-only.
    */
   getMeasuredDelays(): Map<string, number> {
+    const loadedNodes: Array<ProxyNode> = this.getLoadedNodes();
+    // Read the sticky revision BEFORE building: a probe that lands mid-build
+    // then leaves the cache marked stale (a conservative rebuild next call)
+    // instead of being masked by a revision read after the snapshot.
+    const stickyRevision: number = this.stickyHealth.getDelayRevision();
+    if (this.cachedMirroredDelays !== null &&
+      this.cachedMirroredVersion === this.measuredDelaysVersion &&
+      this.cachedStickyRevision === stickyRevision &&
+      this.cachedMirroredNodesRef === loadedNodes) {
+      return this.cachedMirroredDelays;
+    }
     const merged: Map<string, number> = new Map<string, number>();
     this.stickyHealth.getLatestDelays().forEach((delay: number, name: string): void => {
       if (delay === STICKY_PROBE_OFFLINE) {
@@ -2154,7 +2187,13 @@ export class ProxyManagerImpl implements IProxyManager {
     });
     // Chained mode: the pool is probed by chain name, while NodeExplorerView
     // renders plain ProxyNode names — mirror every chain sample onto its node.
-    return mirrorDelaysToNodeNames(merged, buildNodeLookupIndexes(this.getLoadedNodes()));
+    const mirrored: Map<string, number> =
+      mirrorDelaysToNodeNames(merged, buildNodeLookupIndexes(loadedNodes));
+    this.cachedMirroredDelays = mirrored;
+    this.cachedMirroredVersion = this.measuredDelaysVersion;
+    this.cachedStickyRevision = stickyRevision;
+    this.cachedMirroredNodesRef = loadedNodes;
+    return mirrored;
   }
 
   /**
@@ -2229,6 +2268,9 @@ export class ProxyManagerImpl implements IProxyManager {
     // can distinguish it from a never-probed node (-1, 未测速).
     const stored: number = delayMs < 0 ? 0 : delayMs;
     this.measuredDelays.set(nodeName, stored);
+    // Dirty the mirrored-delay cache: the next getMeasuredDelays() must
+    // rebuild instead of returning a snapshot that predates this sample.
+    this.measuredDelaysVersion++;
     // Chained mode: a chain measurement is the best available estimate for
     // its 1-hop transit hop, so mirror it under the front name too.
     const front: string = resolveTransitNameForChain(nodeName);
