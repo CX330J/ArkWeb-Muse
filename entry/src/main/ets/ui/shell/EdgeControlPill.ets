@@ -225,6 +225,97 @@ export function clampFabTop(candidateTop: number, topInsetVp: number, bottomInse
   return clamped;
 }
 
+/** Clearance kept between the pill bottom and the open keyboard top (vp). */
+const IME_KEYBOARD_CLEARANCE_VP: number = 12;
+/**
+ * Minimum drop below the top inset even when an extreme IME covers nearly
+ * the whole screen: the pill must never ride up under the status bar.
+ */
+const IME_TOP_INSET_CLEARANCE_VP: number = 24;
+
+/** Non-negative finite sanitizer for the IME / inset inputs. */
+function nonNegative(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return value;
+}
+
+/** Screen height with the app's 800vp fallback for an unmeasured window. */
+function safeScreenHeightVp(screenHeightVp: number): number {
+  if (!Number.isFinite(screenHeightVp) || screenHeightVp <= 0) {
+    return 800;
+  }
+  return screenHeightVp;
+}
+
+/** Pill height with the drag-clamp fallback for an invalid sample. */
+function safePillHeightVp(pillHeightVp: number): number {
+  const height: number = nonNegative(pillHeightVp);
+  return height > 0 ? height : PILL_HEIGHT_VP;
+}
+
+/**
+ * Visible viewport height (vp) once the soft keyboard is subtracted.
+ *
+ * A closed (0 / negative / non-finite) IME returns the full screen height; a
+ * keyboard taller than the screen (mid-transition sample) floors at 0.
+ */
+export function effectiveEdgePillViewportHeightVp(screenHeightVp: number, imeHeightVp: number): number {
+  const screen: number = safeScreenHeightVp(screenHeightVp);
+  const ime: number = nonNegative(imeHeightVp);
+  return Math.max(0, screen - ime);
+}
+
+/**
+ * Lifts an already-clamped docked top above the open soft keyboard (vp).
+ *
+ * With the IME closed the docked top passes through untouched, so the pill
+ * glides back to the exact user-docked position. With the IME open the
+ * rendered top is capped at `visibleBottom - pillHeightVp`, keeping the
+ * capsule at least 12vp clear of the keyboard border (never half-cut there)
+ * while the `topInsetVp + 24` floor keeps it under the status bar even when
+ * the keyboard covers nearly the whole screen.
+ */
+function liftTopAboveIme(dockedTopVp: number, screenHeightVp: number, imeHeightVp: number,
+  topInsetVp: number, pillHeightVp: number): number {
+  const ime: number = nonNegative(imeHeightVp);
+  if (ime <= 0) {
+    return dockedTopVp;
+  }
+  const screen: number = safeScreenHeightVp(screenHeightVp);
+  const topInset: number = nonNegative(topInsetVp);
+  const pillHeight: number = safePillHeightVp(pillHeightVp);
+  const viewportHeight: number = effectiveEdgePillViewportHeightVp(screen, ime);
+  const visibleBottom: number = Math.max(topInset + pillHeight + IME_TOP_INSET_CLEARANCE_VP,
+    viewportHeight - IME_KEYBOARD_CLEARANCE_VP);
+  const maxTop: number = visibleBottom - pillHeight;
+  if (!Number.isFinite(dockedTopVp)) {
+    return maxTop;
+  }
+  return Math.min(dockedTopVp, maxTop);
+}
+
+/**
+ * IME-aware pill top (vp) for a persisted vertical ratio.
+ *
+ * Closed IME (`imeHeightVp <= 0`): returns the EXACT normal drag clamp
+ * (clampFabTop) for `yRatio`, so nothing about the docked position changes.
+ * Open IME: caps the rendered top so the pill sits fully above the keyboard
+ * (>= 12vp clearance) without ever mutating the ratio itself — closing the
+ * keyboard restores the original user-docked y.
+ */
+export function clampEdgePillTopForIme(screenHeightVp: number, imeHeightVp: number,
+  topInsetVp: number, bottomInsetVp: number, yRatio: number, pillHeightVp: number): number {
+  const screen: number = safeScreenHeightVp(screenHeightVp);
+  const topInset: number = nonNegative(topInsetVp);
+  const bottomInset: number = nonNegative(bottomInsetVp);
+  const pillHeight: number = safePillHeightVp(pillHeightVp);
+  const dockedTop: number = clampFabTop(clampPillYRatio(yRatio) * screen,
+    topInset, bottomInset, screen, pillHeight);
+  return liftTopAboveIme(dockedTop, screen, imeHeightVp, topInset, pillHeight);
+}
+
 /**
  * Compact one-line route summary for the pill accessibility text.
  * An unmeasured / non-positive delay never renders `0ms` / `-1ms`; it reads
@@ -301,6 +392,12 @@ export struct EdgeControlPill {
   @Prop @Watch('reclampForBounds') screenHeightVp: number = 0;
   /** Full screen width (vp) — the horizontal snap midpoint. */
   @Prop @Watch('reclampForBounds') screenWidthVp: number = 400;
+  /**
+   * Soft keyboard (IME) height in vp; 0 while closed. Opening / closing the
+   * keyboard glides the rendered pill above it (and back) at 120Hz without
+   * ever touching the docked top or the persisted yRatio.
+   */
+  @Prop @Watch('onImeHeightChanged') imeHeightVp: number = 0;
   /** Persisted dock side from the last cold start (`left` | `right`). */
   @Prop @Watch('onInitialPositionChanged') initialSide: string = PILL_SIDE_RIGHT;
   /** Persisted vertical ratio from the last cold start (0.10..0.84). */
@@ -315,6 +412,12 @@ export struct EdgeControlPill {
   };
 
   @State private fabTopVp: number = 120;
+  /**
+   * Rendered pill top (vp): equal to `fabTopVp` normally, and lifted above
+   * the open soft keyboard while `imeHeightVp > 0`. Purely derived — the
+   * docked top and the persisted yRatio are never rewritten by the IME.
+   */
+  @State private displayTopVp: number = 120;
   /** Docked side (`left` | `right`). */
   @State private dockSide: string = PILL_SIDE_RIGHT;
   /** Live horizontal drag offset from the docked edge (vp). */
@@ -346,6 +449,7 @@ export struct EdgeControlPill {
     this.dockSide = this.initialSide === PILL_SIDE_LEFT ? PILL_SIDE_LEFT : PILL_SIDE_RIGHT;
     this.dragDxVp = 0;
     this.fabTopVp = this.clampTop(this.ratioToTop(this.initialYRatio));
+    this.displayTopVp = this.renderedTop(this.fabTopVp);
   }
 
   /** Absolute pill top (vp) for a vertical ratio. */
@@ -360,6 +464,12 @@ export struct EdgeControlPill {
       this.screenHeightVp, PILL_HEIGHT_VP);
   }
 
+  /** Rendered top: the docked top lifted above the open soft keyboard. */
+  private renderedTop(dockedTop: number): number {
+    return liftTopAboveIme(dockedTop, this.screenHeightVp, this.imeHeightVp,
+      this.topInsetVp, PILL_HEIGHT_VP);
+  }
+
   private palette(): Palette {
     return getPalette(this.isDark);
   }
@@ -371,7 +481,23 @@ export struct EdgeControlPill {
    */
   private reclampForBounds(): void {
     this.fabTopVp = this.clampTop(this.fabTopVp);
+    this.displayTopVp = this.renderedTop(this.fabTopVp);
     this.dragDxVp = 0;
+  }
+
+  /**
+   * Soft keyboard opened or closed: glide the rendered pill above the
+   * keyboard (or back to the user-docked yRatio) at 120Hz. The docked top
+   * and the persisted yRatio are never touched here.
+   */
+  private onImeHeightChanged(): void {
+    this.getUIContext().animateTo({
+      duration: PILL_ANIM_MS,
+      curve: Curve.EaseOut,
+      expectedFrameRateRange: FRAME_RATE_120HZ
+    }, () => {
+      this.displayTopVp = this.renderedTop(this.fabTopVp);
+    });
   }
 
   /**
@@ -385,7 +511,8 @@ export struct EdgeControlPill {
   /** Absolute position: right-docked uses 100% + right anchor, left uses 0. */
   private dockPosition(): Position {
     const x: Length = this.dockSide === PILL_SIDE_RIGHT ? '100%' : 0;
-    const position: Position = { x: x, y: this.fabTopVp };
+    // Render from the IME-lifted top; `fabTopVp` keeps the docked position.
+    const position: Position = { x: x, y: this.displayTopVp };
     return position;
   }
 
@@ -678,12 +805,19 @@ export struct EdgeControlPill {
           // The drag math always uses the 34vp handle width, so the snap
           // distance is identical whether the capsule is open or closed.
           this.pillWidthVp = PILL_WIDTH_VP;
+          // Start from the VISIBLE top. While the IME lift is active the
+          // rendered pill sits above `fabTopVp`; rebasing keeps the capsule
+          // glued to the finger with zero dead zone and zero animation lag.
+          this.fabTopVp = this.displayTopVp;
           this.dragStartTopVp = this.fabTopVp;
           this.dragStartSide = this.dockSide;
           this.dragDxVp = 0;
         })
         .onActionUpdate((event: GestureEvent) => {
           this.fabTopVp = this.clampTop(this.dragStartTopVp + event.offsetY);
+          // Direct state write (no animateTo) keeps dragging immediate; the
+          // IME cap still prevents the capsule from entering the keyboard.
+          this.displayTopVp = this.renderedTop(this.fabTopVp);
           this.dragDxVp = event.offsetX;
         })
         .onActionEnd((event: GestureEvent) => {
@@ -691,7 +825,9 @@ export struct EdgeControlPill {
           const baseCenterX: number = this.dragStartSide === PILL_SIDE_LEFT
             ? width / 2 : this.screenWidthVp - width / 2;
           const nextSide: string = snapPillSide(baseCenterX + event.offsetX, this.screenWidthVp);
-          const nextTop: number = this.clampTop(this.fabTopVp);
+          // Commit the VISIBLE top (IME-lifted when the keyboard is open) so
+          // the persisted yRatio always matches what the user actually sees.
+          const nextTop: number = this.renderedTop(this.clampTop(this.fabTopVp));
           const height: number = this.screenHeightVp > 0 ? this.screenHeightVp : 800;
           const yRatio: number = clampPillYRatio(nextTop / height);
           // Mirror smoothly into the chosen edge; persisted on commit.
@@ -702,6 +838,7 @@ export struct EdgeControlPill {
             this.dockSide = nextSide;
             this.dragDxVp = 0;
             this.fabTopVp = nextTop;
+            this.displayTopVp = nextTop;
           });
           this.onPositionCommitted(nextSide, yRatio);
         })

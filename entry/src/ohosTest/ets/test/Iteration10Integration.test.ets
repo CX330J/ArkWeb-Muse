@@ -39,7 +39,10 @@ import {
   resolveEnabledSubscriptionIds
 } from '../../../main/ets/ui/proxy/SubscriptionSheetLogic';
 import {
+  clampEdgePillTopForIme,
+  clampFabTop,
   clampPillYRatio,
+  effectiveEdgePillViewportHeightVp,
   formatPillLabel,
   formatShortPillName,
   PILL_SIDE_LEFT,
@@ -236,6 +239,75 @@ export default function iteration10IntegrationTest() {
         expect(chained.indexOf('ms') < 0).assertTrue();
         expect(standard.indexOf('ms') < 0).assertTrue();
         expect(direct.indexOf('ms') < 0).assertTrue();
+      });
+    });
+
+    // ------------------------------------------------------------------
+    // Edge pill IME clamping (Iteration 22B)
+    // ------------------------------------------------------------------
+    describe('edgePillImeClamping', () => {
+      const SCREEN: number = 800;
+      const TOP_INSET: number = 24;
+      const BOTTOM_INSET: number = 24;
+      const PILL_HEIGHT: number = 42;
+
+      it('effectiveViewportHeightSubtractsOnlyTheOpenIme', 0, () => {
+        expect(effectiveEdgePillViewportHeightVp(SCREEN, 0)).assertEqual(800);
+        expect(effectiveEdgePillViewportHeightVp(SCREEN, 300)).assertEqual(500);
+        // A mid-transition IME taller than the screen floors at 0.
+        expect(effectiveEdgePillViewportHeightVp(SCREEN, 2000)).assertEqual(0);
+        // Closed / invalid samples mean "no keyboard".
+        expect(effectiveEdgePillViewportHeightVp(SCREEN, -50)).assertEqual(800);
+        expect(effectiveEdgePillViewportHeightVp(SCREEN, NaN)).assertEqual(800);
+      });
+
+      it('normalModeKeepsTheExactDockedClamp', 0, () => {
+        // Closed IME: the helper must return EXACTLY the drag clamp, so the
+        // docked position never changes while the keyboard is away.
+        expect(clampEdgePillTopForIme(SCREEN, 0, TOP_INSET, BOTTOM_INSET, 0.25, PILL_HEIGHT))
+          .assertEqual(200);
+        expect(clampEdgePillTopForIme(SCREEN, 0, TOP_INSET, BOTTOM_INSET, 0.25, PILL_HEIGHT))
+          .assertEqual(clampFabTop(0.25 * SCREEN, TOP_INSET, BOTTOM_INSET, SCREEN, PILL_HEIGHT));
+        // A bottom-docked ratio clamps exactly like the drag clamp does.
+        expect(clampEdgePillTopForIme(SCREEN, 0, TOP_INSET, BOTTOM_INSET, 0.84, PILL_HEIGHT))
+          .assertEqual(clampFabTop(0.84 * SCREEN, TOP_INSET, BOTTOM_INSET, SCREEN, PILL_HEIGHT));
+      });
+
+      it('openImeLiftsThePillAtLeast12vpAboveTheKeyboard', 0, () => {
+        const ime: number = 300;
+        const keyboardTop: number = SCREEN - ime;
+        const lifted: number = clampEdgePillTopForIme(SCREEN, ime, TOP_INSET, BOTTOM_INSET,
+          0.84, PILL_HEIGHT);
+        // Fully above the keyboard border: bottom <= keyboardTop - 12.
+        expect(lifted + PILL_HEIGHT <= keyboardTop - 12).assertTrue();
+        expect(lifted).assertEqual(keyboardTop - 12 - PILL_HEIGHT);
+        // The yRatio is an INPUT only: closing the IME restores the exact
+        // original docked y for the very same ratio.
+        const restored: number = clampEdgePillTopForIme(SCREEN, 0, TOP_INSET, BOTTOM_INSET,
+          0.84, PILL_HEIGHT);
+        expect(restored).assertEqual(clampFabTop(0.84 * SCREEN, TOP_INSET, BOTTOM_INSET,
+          SCREEN, PILL_HEIGHT));
+        expect(restored > lifted).assertTrue();
+      });
+
+      it('pillAlreadyAboveTheKeyboardDoesNotMove', 0, () => {
+        // Ratio 0.10 sits at y=80 — well above a 300vp keyboard.
+        const docked: number = clampEdgePillTopForIme(SCREEN, 0, TOP_INSET, BOTTOM_INSET,
+          0.10, PILL_HEIGHT);
+        expect(clampEdgePillTopForIme(SCREEN, 300, TOP_INSET, BOTTOM_INSET, 0.10, PILL_HEIGHT))
+          .assertEqual(docked);
+        // A hairline IME cannot pull a bottom-docked pill either.
+        expect(clampEdgePillTopForIme(SCREEN, 1, TOP_INSET, BOTTOM_INSET, 0.84, PILL_HEIGHT))
+          .assertEqual(clampFabTop(0.84 * SCREEN, TOP_INSET, BOTTOM_INSET, SCREEN, PILL_HEIGHT));
+      });
+
+      it('extremeImeStillStaysBelowTheTopInset', 0, () => {
+        // A near-fullscreen keyboard floors the lift at topInset + 24: the
+        // pill never rides up under the status bar.
+        const lifted: number = clampEdgePillTopForIme(SCREEN, 2000, TOP_INSET, BOTTOM_INSET,
+          0.84, PILL_HEIGHT);
+        expect(lifted).assertEqual(TOP_INSET + 24);
+        expect(lifted > TOP_INSET).assertTrue();
       });
     });
 

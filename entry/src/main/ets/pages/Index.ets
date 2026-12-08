@@ -14,7 +14,7 @@ import {
   SubscriptionSheetHost
 } from '../app/ShellPanels';
 import {
-  DEEP_LINK_URL, INSET_BOTTOM_VP, INSET_TOP_VP, IS_DARK_MODE,
+  DEEP_LINK_URL, IME_HEIGHT_VP, INSET_BOTTOM_VP, INSET_TOP_VP, IS_DARK_MODE,
   SCREEN_HEIGHT_VP, SCREEN_WIDTH_VP
 } from '../core/constants/StorageKeys';
 import { appLogger } from '../core/logging/SafeLogger';
@@ -58,6 +58,8 @@ struct Index {
   @StorageProp(INSET_BOTTOM_VP) private bottomInsetVp: number = 0;
   @StorageProp(SCREEN_WIDTH_VP) private screenWidthVp: number = 400;
   @StorageProp(SCREEN_HEIGHT_VP) private screenHeightVp: number = 800;
+  /** Live soft keyboard height (vp, 0 = closed) — lifts the floating pill. */
+  @StorageProp(IME_HEIGHT_VP) private imeHeightVp: number = 0;
   @StorageProp(DEEP_LINK_URL) @Watch('onDeepLinkChanged') private deepLinkUrl: string = '';
   /** Pending notification click-through written by EntryAbility. */
   @StorageProp(NOTIFICATION_ROUTE_KEY) @Watch('onNotificationRouteChanged') private notificationRouteJson: string = '';
@@ -221,7 +223,7 @@ struct Index {
     }
     .width('100%')
     .height(44)
-    .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
+    .backgroundColor(this.isDark ? this.palette().bgPage : this.palette().bgCard)
     // Hairline divider: crisp native separation without a shadow.
     .border({ width: { bottom: CARD_BORDER }, color: this.palette().border })
   }
@@ -237,7 +239,7 @@ struct Index {
           Row()
             .width('100%')
             .height(this.topInsetVp)
-            .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
+            .backgroundColor(this.isDark ? this.palette().bgPage : this.palette().bgCard)
         }
         this.selfTestTopBar()
       }
@@ -266,7 +268,7 @@ struct Index {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
+    .backgroundColor(this.isDark ? this.palette().bgPage : this.palette().bgCard)
   }
 
   /**
@@ -357,21 +359,21 @@ struct Index {
         .padding({ left: 28, right: 28 })
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
-        .backgroundColor(this.isDark ? '#111317' : '#F4F5F7')
+        .backgroundColor(this.palette().bgPage)
       } else {
         Column() {
           LoadingProgress().width(32).height(32).color(this.isDark ? '#3B82F6' : '#0A59F7')
         }
         .width('100%').height('100%')
         .justifyContent(FlexAlign.Center)
-        .backgroundColor(this.isDark ? '#111317' : '#F4F5F7')
+        .backgroundColor(this.palette().bgPage)
       }
 
       if (this.hubVisible && this.screenWidthVp >= PHONE_BREAKPOINT_VP) {
         Column() { this.hubModalBuilder() }
           .width(TABLET_HUB_WIDTH_VP)
           .height('100%')
-          .backgroundColor(this.isDark ? '#111317' : '#F4F5F7')
+          .backgroundColor(this.palette().bgPage)
           .shadow({ radius: 24, color: '#33000000', offsetX: -4, offsetY: 0 })
       }
 
@@ -390,6 +392,7 @@ struct Index {
           bottomInsetVp: this.bottomInsetVp,
           screenHeightVp: this.screenHeightVp,
           screenWidthVp: this.screenWidthVp,
+          imeHeightVp: this.imeHeightVp,
           initialSide: this.ui.edgePillSide,
           initialYRatio: this.ui.edgePillYRatio,
           onPositionCommitted: (side: string, yRatio: number): void => {
@@ -414,7 +417,7 @@ struct Index {
             // ControlHubSheet renders its own header ✕ — no double close.
             showClose: false,
             enableOutsideInteractive: false,
-            backgroundColor: this.isDark ? '#111317' : '#F4F5F7',
+            backgroundColor: this.palette().bgPage,
             // P2-UI-12: crossing the 700vp breakpoint destroys this phone
             // sheet and fires onDisappear — that must NOT dismiss the hub
             // (the tablet docked panel takes over). Only a real disappearance
@@ -437,7 +440,7 @@ struct Index {
           // swipe-down dismiss; the sheet body draws no duplicate close.
           showClose: true,
           title: { title: '美区移动指纹详情' },
-          backgroundColor: this.isDark ? '#111317' : '#F4F5F7',
+          backgroundColor: this.palette().bgPage,
           onDisappear: (): void => { this.fpVisible = false; }
         })
 
@@ -449,7 +452,7 @@ struct Index {
           dragBar: true,
           // SubscriptionSheet has its own header + 完成 button.
           showClose: false,
-          backgroundColor: this.isDark ? '#111317' : '#F4F5F7',
+          backgroundColor: this.palette().bgPage,
           onDisappear: (): void => { this.subVisible = false; }
         })
     }

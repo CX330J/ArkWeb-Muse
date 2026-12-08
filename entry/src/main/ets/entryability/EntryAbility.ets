@@ -29,6 +29,7 @@ import {
   INSET_BOTTOM_VP,
   SCREEN_WIDTH_VP,
   SCREEN_HEIGHT_VP,
+  IME_HEIGHT_VP,
   IS_DARK_MODE,
   DEEP_LINK_URL,
   US_LOCALE_FORCE_ENABLED
@@ -79,11 +80,14 @@ export default class EntryAbility extends UIAbility {
   // same function reference, so re-entry does not accumulate listeners.
   private onAvoidAreaChangeCallback: ((data: window.AvoidAreaOptions) => void) | null = null;
   private onWindowSizeChangeCallback: ((size: window.Size) => void) | null = null;
+  private onKeyboardHeightChangeCallback: ((heightPx: number) => void) | null = null;
   // Last values published to AppStorage — skip writes when unchanged.
   private publishedTopVp: number = -1;
   private publishedBottomVp: number = -1;
   private publishedWidthVp: number = -1;
   private publishedHeightVp: number = -1;
+  /** Last soft keyboard height published to AppStorage (vp, 0 = closed). */
+  private publishedImeHeightVp: number = 0;
   /**
    * True once a POSITIVE inset has been measured. Before that, a zero sample
    * (pre-layout / API failure) is ignored so the first frame keeps its
@@ -121,6 +125,12 @@ export default class EntryAbility extends UIAbility {
       appLogger.errorObject(TAG, 'setColorMode exception', err as Object);
     }
     this.publishDarkMode();
+
+    // The soft keyboard is closed at launch: publish the zero baseline so the
+    // shell's @StorageProp(IME_HEIGHT_VP) starts from a real value instead of
+    // a stale height left by a previous ability instance.
+    this.publishedImeHeightVp = 0;
+    AppStorage.setOrCreate(IME_HEIGHT_VP, 0);
 
     // Cold-start deep link: validate want.uri before anything else.
     const coldStartUrl: string = this.extractAllowedDeepLink(want);
@@ -532,6 +542,29 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate(SCREEN_HEIGHT_VP, heightVp);
   }
 
+  /** Px → vp for the IME height, clamping an invalid / negative sample to 0. */
+  private toVp(px: number): number {
+    const vp: number = this.px2vp(px);
+    if (!Number.isFinite(vp) || vp < 0) {
+      return 0;
+    }
+    return vp;
+  }
+
+  /**
+   * Publishes the soft keyboard height (vp) for the shell's IME-aware edge
+   * pill clamp. Writes AppStorage ONLY when the value changed; closing the
+   * keyboard publishes 0 so the pill glides back to its docked yRatio.
+   */
+  private writeImeHeight(px: number): void {
+    const vp: number = this.toVp(px);
+    if (vp === this.publishedImeHeightVp) {
+      return;
+    }
+    this.publishedImeHeightVp = vp;
+    AppStorage.setOrCreate(IME_HEIGHT_VP, vp);
+  }
+
   /**
    * Density conversion. The per-window UIContext path is exact but can throw
    * WINDOW_STATE_ABNORMAL (1300002) before the window is shown, so fall back
@@ -582,6 +615,12 @@ export default class EntryAbility extends UIAbility {
     const sizeCb: (size: window.Size) => void = (size: window.Size): void => {
       this.writeSize(size.width, size.height);
     };
+    // Soft keyboard height in px (0 when it closes). With KeyboardAvoidMode
+    // RESIZE the page layout shrinks but the floating edge pill must glide
+    // above the keyboard on its own, so the shell needs this value.
+    const keyboardCb: (heightPx: number) => void = (heightPx: number): void => {
+      this.writeImeHeight(heightPx);
+    };
 
     try {
       windowClass.on('avoidAreaChange', avoidAreaCb);
@@ -595,6 +634,12 @@ export default class EntryAbility extends UIAbility {
     } catch (err) {
       appLogger.errorObject(TAG, 'windowSizeChange subscribe exception', err as Object);
     }
+    try {
+      windowClass.on('keyboardHeightChange', keyboardCb);
+      this.onKeyboardHeightChangeCallback = keyboardCb;
+    } catch (err) {
+      appLogger.errorObject(TAG, 'keyboardHeightChange subscribe exception', err as Object);
+    }
   }
 
   private detachWindowListeners(): void {
@@ -602,8 +647,10 @@ export default class EntryAbility extends UIAbility {
     const avoidAreaCb: ((data: window.AvoidAreaOptions) => void) | null =
       this.onAvoidAreaChangeCallback;
     const sizeCb: ((size: window.Size) => void) | null = this.onWindowSizeChangeCallback;
+    const keyboardCb: ((heightPx: number) => void) | null = this.onKeyboardHeightChangeCallback;
     this.onAvoidAreaChangeCallback = null;
     this.onWindowSizeChangeCallback = null;
+    this.onKeyboardHeightChangeCallback = null;
     if (windowClass === null) {
       return;
     }
@@ -619,6 +666,13 @@ export default class EntryAbility extends UIAbility {
         windowClass.off('windowSizeChange', sizeCb);
       } catch (err) {
         appLogger.errorObject(TAG, 'windowSizeChange unsubscribe exception', err as Object);
+      }
+    }
+    if (keyboardCb !== null) {
+      try {
+        windowClass.off('keyboardHeightChange', keyboardCb);
+      } catch (err) {
+        appLogger.errorObject(TAG, 'keyboardHeightChange unsubscribe exception', err as Object);
       }
     }
   }

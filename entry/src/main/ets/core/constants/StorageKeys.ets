@@ -24,6 +24,13 @@ export const SCREEN_WIDTH_VP: string = 'core.screen.widthVp';
 /** Current window height in vp. */
 export const SCREEN_HEIGHT_VP: string = 'core.screen.heightVp';
 
+/**
+ * Current soft keyboard (IME) height in vp; 0 while the keyboard is closed.
+ * Written by EntryAbility from `window.on('keyboardHeightChange')` and read
+ * by the shell so the floating edge pill can glide above the open keyboard.
+ */
+export const IME_HEIGHT_VP: string = 'muse_ime_height_vp';
+
 // ==================== Preferences: edge pill docking ====================
 //
 // Persisted through PreferencesStore (NOT AppStorage) by AppCoordinator, so
