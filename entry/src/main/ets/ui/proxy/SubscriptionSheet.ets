@@ -515,6 +515,8 @@ export struct SubscriptionSheet {
         .borderRadius(7)
         .height(28)
         .padding({ left: 7, right: 7 })
+        // 28vp visual, 36vp minimum touch band.
+        .responseRegion({ x: 0, y: -4, width: '100%', height: 36 })
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .textAlign(TextAlign.Center)
@@ -541,6 +543,8 @@ export struct SubscriptionSheet {
       .borderRadius(7)
       .height(28)
       .padding({ left: 7, right: 7 })
+      // 28vp visual, 36vp minimum touch band.
+      .responseRegion({ x: 0, y: -4, width: '100%', height: 36 })
       .maxLines(1)
       .textOverflow({ overflow: TextOverflow.Ellipsis })
       .textAlign(TextAlign.Center)
@@ -570,6 +574,8 @@ export struct SubscriptionSheet {
       .borderRadius(7)
       .height(28)
       .padding({ left: 7, right: 7 })
+      // 28vp visual, 36vp minimum touch band.
+      .responseRegion({ x: 0, y: -4, width: '100%', height: 36 })
       .maxLines(1)
       .textOverflow({ overflow: TextOverflow.Ellipsis })
       .textAlign(TextAlign.Center)
@@ -603,6 +609,8 @@ export struct SubscriptionSheet {
       .borderRadius(7)
       .height(28)
       .padding({ left: 7, right: 7 })
+      // 28vp visual, 36vp minimum touch band.
+      .responseRegion({ x: 0, y: -4, width: '100%', height: 36 })
       .maxLines(1)
       .textOverflow({ overflow: TextOverflow.Ellipsis })
       .textAlign(TextAlign.Center)
@@ -719,6 +727,7 @@ export struct SubscriptionSheet {
           .backgroundColor(Color.Transparent)
           .padding({ left: 8, right: 8 })
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .accessibilityText('关闭订阅管理')
           .onClick(() => this.onClose())
       }

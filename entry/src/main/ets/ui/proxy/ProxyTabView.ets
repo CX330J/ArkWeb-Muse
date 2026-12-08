@@ -12,6 +12,7 @@
  * of ProxySnapshot + subscription list + automation state with callbacks.
  */
 
+import { curves } from '@kit.ArkUI';
 import {
   ProxyMode,
   ProxyRuntimeState,
@@ -47,6 +48,10 @@ import {
   StatusPill,
   ToggleRow
 } from './ProxyUiWidgets';
+import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+
+/** 120 Hz interpolation window for the 自动优选巡检 drawer. */
+const DRAWER_ANIM_MS: number = 180;
 
 /**
  * Human label for a proxy mode. CHAINED must always read `链式出口` — the
@@ -518,6 +523,11 @@ export struct ProxyTabView {
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .enabled(this.snapshot.state !== ProxyRuntimeState.STARTING
             && this.snapshot.state !== ProxyRuntimeState.STOPPING)
+          // 34vp visual, 36vp minimum touch band; press feedback on touch-down.
+          .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .accessibilityText(this.snapshot.state === ProxyRuntimeState.RUNNING
+            ? '关闭代理' : '开启代理')
           .onClick(() => this.onToggleProxy())
 
         Button(this.autoSelecting ? '选优中' : '自动选优')
@@ -533,6 +543,9 @@ export struct ProxyTabView {
           // Never run two selection passes at once.
           .enabled(!this.autoSelecting && !this.batchTesting)
           .stateEffect(true)
+          .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .accessibilityText(this.autoSelecting ? '正在自动选优' : '自动选优')
           .onClick(() => this.onSmartSelect())
 
         Button(this.batchTesting ? '测速中' : '测速')
@@ -547,6 +560,9 @@ export struct ProxyTabView {
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .enabled(!this.batchTesting && !this.autoSelecting)
           .stateEffect(true)
+          .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .accessibilityText(this.batchTesting ? '正在测速' : '测速')
           .onClick(() => this.onBatchTest())
       }
       .width('100%')
@@ -647,6 +663,9 @@ export struct ProxyTabView {
       .textAlign(TextAlign.Center)
       .layoutWeight(1)
       .maxLines(1)
+      // 30vp visual, 36vp minimum touch band; instant press feedback.
+      .responseRegion({ x: 0, y: -3, width: '100%', height: 36 })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .onClick(() => {
         this.onAutoScheduleChange(seconds, this.autoSwitchCooldownSec,
           this.autoSwitchEnabled);
@@ -670,6 +689,9 @@ export struct ProxyTabView {
       .textAlign(TextAlign.Center)
       .layoutWeight(1)
       .maxLines(1)
+      // 30vp visual, 36vp minimum touch band; instant press feedback.
+      .responseRegion({ x: 0, y: -3, width: '100%', height: 36 })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .onClick(() => {
         this.onAutoScheduleChange(this.autoProbeIntervalSec, seconds,
           this.autoSwitchEnabled);
@@ -708,8 +730,14 @@ export struct ProxyTabView {
       .width('100%')
       .height(38)
       .alignItems(VerticalAlign.Center)
+      // Press feedback lands on touch-down; the drawer flips on the same
+      // tap frame inside the 120 Hz animator.
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => {
-        this.scheduleExpanded = !this.scheduleExpanded;
+        animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
+          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+            this.scheduleExpanded = !this.scheduleExpanded;
+          });
       })
       .accessibilityText('自动优选巡检，' + autoScheduleStatusText(this.autoProbeIntervalSec,
         this.autoSwitchCooldownSec, this.autoSwitchEnabled)
@@ -764,6 +792,11 @@ export struct ProxyTabView {
         .width('100%')
         .padding({ top: 2, bottom: 10 })
         .alignItems(HorizontalAlign.Start)
+        .transition(TransitionEffect.OPACITY.animation({
+          duration: DRAWER_ANIM_MS,
+          curve: curves.responsiveSpringMotion(0.3, 0.9),
+          expectedFrameRateRange: FRAME_RATE_120HZ
+        }))
       }
     }
     .width('100%')

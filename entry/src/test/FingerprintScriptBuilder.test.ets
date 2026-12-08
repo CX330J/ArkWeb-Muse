@@ -14,9 +14,11 @@
  *  - the bounded generated-script LRU: hits return identical bytes, any
  *    spoofing-field / hash edit invalidates, and eviction is bounded.
  *  - zero-jank hot paths: precomputed rect offsets + native DOMRect, an
- *    allocation-free Date decomposition with a per-year DST bounds cache,
- *    a bounded Intl formatter LRU, and no observers / polling / input
- *    listeners in the injected script.
+ *    allocation-free Date decomposition with a per-year DST bounds cache and
+ *    a one-entry same-timestamp memo, a bounded Intl formatter LRU scanned
+ *    newest-first, the captured native Date#getTime for every virtualized
+ *    method, and no observers / polling / input listeners in the injected
+ *    script.
  *
  * Mirrored pair: entry/src/test/FingerprintScriptBuilder.test.ets and
  * entry/src/ohosTest/ets/test/FingerprintScriptBuilder.test.ets — keep both
@@ -215,16 +217,17 @@ export default function fingerprintScriptBuilderTest() {
           expect(script.indexOf('markNative(Date.prototype.' + names[i] + ')'))
             .assertLargerOrEqual(0);
         }
-        // Hot path: ONE getTime() call per getter; dateParts() is NaN-safe
-        // (invalid dates produce NaN fields) and allocation-free.
+        // Hot path: ONE internal-slot read per getter (the captured native
+        // getTime); dateParts() is NaN-safe (invalid dates produce NaN
+        // fields) and allocation-free.
         expect(script.indexOf(
-          'Date.prototype.getFullYear=function(){return dateParts(this.getTime()).y;};'))
+          'Date.prototype.getFullYear=function(){return dateParts(NativeGetTime.call(this)).y;};'))
           .assertLargerOrEqual(0);
         expect(script.indexOf(
-          'Date.prototype.getYear=function(){return dateParts(this.getTime()).y-1900;};'))
+          'Date.prototype.getYear=function(){return dateParts(NativeGetTime.call(this)).y-1900;};'))
           .assertLargerOrEqual(0);
         expect(script.indexOf(
-          'Date.prototype.getHours=function(){return dateParts(this.getTime()).h;};'))
+          'Date.prototype.getHours=function(){return dateParts(NativeGetTime.call(this)).h;};'))
           .assertLargerOrEqual(0);
       });
 
@@ -232,15 +235,15 @@ export default function fingerprintScriptBuilderTest() {
         const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
         expect(script.indexOf('return isNaN(t)?NaN:tzOffsetFor(t);')).assertLargerOrEqual(0);
         expect(script.indexOf(
-          'Date.prototype.toDateString=function(){var t=this.getTime();return isNaN(t)?"Invalid Date":toStrPrefix(t).trim();};'))
+          'Date.prototype.toDateString=function(){var t=NativeGetTime.call(this);return isNaN(t)?"Invalid Date":toStrPrefix(t).trim();};'))
           .assertLargerOrEqual(0);
         // toTimeString/toString and the locale family are invalid-safe too.
         expect(script.indexOf(
-          'Date.prototype.toTimeString=function(){var t=this.getTime();return isNaN(t)?"Invalid Date":usTimeString(t);};'))
+          'Date.prototype.toTimeString=function(){var t=NativeGetTime.call(this);return isNaN(t)?"Invalid Date":usTimeString(t);};'))
           .assertLargerOrEqual(0);
         // toString runs dateParts() once and builds every field from it.
         expect(script.indexOf(
-          'Date.prototype.toString=function(){var t=this.getTime();if(isNaN(t)){return "Invalid Date";}var p=dateParts(t);'))
+          'Date.prototype.toString=function(){var t=NativeGetTime.call(this);if(isNaN(t)){return "Invalid Date";}var p=dateParts(t);'))
           .assertLargerOrEqual(0);
         expect(script.indexOf('tzNameOf(p.off)')).assertLargerOrEqual(0);
       });
@@ -545,8 +548,16 @@ export default function fingerprintScriptBuilderTest() {
         // so a page-defined setter on Object.prototype cannot run).
         expect(script.indexOf('var oc=Object.create(null);')).assertLargerOrEqual(0);
         // Date.toLocale* uses the cache and the cached bound format fn.
-        expect(script.indexOf('return fmtFor(l,o).fmt(this);')).assertLargerOrEqual(0);
         expect(script.indexOf('return fmtFor(l,opt).fmt(this);')).assertLargerOrEqual(0);
+        expect(script.indexOf('return fmtFor(l,o).fmt(this);')).assertEqual(-1);
+        // toLocaleString applies the native date+time defaults when the
+        // caller supplies no component options; a bare DateTimeFormat would
+        // emit date-only and leak the spoof.
+        expect(script.indexOf(
+          'opt.year="numeric";opt.month="numeric";opt.day="numeric";opt.hour="numeric";opt.minute="numeric";opt.second="numeric";'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('opt.dateStyle===undefined&&opt.timeStyle===undefined'))
+          .assertLargerOrEqual(0);
         expect(script.indexOf('var entry={dtf:dtf,fmt:dtf.format};')).assertLargerOrEqual(0);
         // LRU touch + bounded eviction.
         expect(script.indexOf(
@@ -591,6 +602,95 @@ export default function fingerprintScriptBuilderTest() {
         expect(script.indexOf('var h=mimul(x,374761393)')).assertLargerOrEqual(0);
         // Canvas / WebGL per-pixel loops also use the captured intrinsics.
         expect(script.indexOf('mmax(0,mmin(255,d[i+c]+n))')).assertLargerOrEqual(0);
+      });
+
+      // ---------- Iteration 17E: remaining hot-path micro-audit ----------
+
+      it('nativeGetTimeCaptureKeepsEveryGetterOnTheInternalSlot', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        // ONE native handle captured before any patch. Every virtualized
+        // method reads the Date internal slot through it, so a page-patched
+        // `getTime` (or a Date subclass override) can neither slow the getter
+        // down nor change its result — native getHours()/toString() semantics.
+        expect(script.indexOf('var NativeGetTime=NativeDate.prototype.getTime;'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('var t=NativeGetTime.call(this);')).assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'Date.prototype.getFullYear=function(){return dateParts(NativeGetTime.call(this)).y;};'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'Date.prototype.getMilliseconds=function(){return dateParts(NativeGetTime.call(this)).ms;};'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'Date.prototype.getTimezoneOffset=function(){var t=NativeGetTime.call(this);'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'Date.prototype.toString=function(){var t=NativeGetTime.call(this);'))
+          .assertLargerOrEqual(0);
+        // No virtualized method may fall back to a prototype-chain lookup.
+        expect(script.indexOf('this.getTime()')).assertEqual(-1);
+      });
+
+      it('datePartsMemoizesTheExactEpochMsForSequentialGetters', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        // React reads getFullYear/getMonth/getDate/getHours on the SAME Date
+        // in sequence: the 2nd..nth getter is one identity check instead of
+        // another full calendar decomposition.
+        expect(script.indexOf('var DP_T=NaN;')).assertLargerOrEqual(0);
+        expect(script.indexOf('if(t===DP_T){return DP;}')).assertLargerOrEqual(0);
+        expect(script.indexOf('DP_T=t;')).assertLargerOrEqual(0);
+        // Memo check precedes all arithmetic; the record is only published
+        // after every field (including off) is written. NaN !== NaN, so
+        // invalid dates recompute and keep returning NaN fields.
+        expect(script.indexOf('if(t===DP_T){return DP;}')
+          < script.indexOf('var off=tzOffsetFor(t);')).assertTrue();
+        expect(script.indexOf('DP.off=off;') < script.indexOf('DP_T=t;')).assertTrue();
+      });
+
+      it('intlFormatterCacheScansNewestFirst', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        // Cache hits move to the tail, so the reverse scan finds the hottest
+        // option shape on the FIRST comparison instead of walking all 32.
+        expect(script.indexOf('for(var j=FMT_KEYS.length-1;j>=0;j--){')).assertLargerOrEqual(0);
+        expect(script.indexOf('for(var j=0;j<FMT_KEYS.length;j++){')).assertEqual(-1);
+        // LRU touch / bounded eviction semantics are unchanged.
+        expect(script.indexOf(
+          'FMT_KEYS.splice(j,1);FMT_VALS.splice(j,1);FMT_KEYS.push(key);FMT_VALS.push(hit);'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'if(FMT_KEYS.length>=FMT_CAP){FMT_KEYS.shift();FMT_VALS.shift();}'))
+          .assertLargerOrEqual(0);
+      });
+
+      it('navigatorScreenAndDprAreOneTimeDataProperties', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        // Navigator / screen / DPR are installed ONCE as data properties, so
+        // React-reconciliation reads cost a plain property load — no getter
+        // closure, no per-access work.
+        expect(script.indexOf('def(NAV,"userAgent",CFG.ua);')).assertLargerOrEqual(0);
+        expect(script.indexOf('def(NAV,"languages",Object.freeze(["en-US","en"]));'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('def(NAV,"maxTouchPoints",CFG.maxTouchPoints);'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('def(NAV,"hardwareConcurrency",CFG.hardwareConcurrency);'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('def(NAV,"deviceMemory",CFG.deviceMemory);')).assertLargerOrEqual(0);
+        expect(script.indexOf('def(window,"devicePixelRatio",CFG.devicePixelRatio);'))
+          .assertLargerOrEqual(0);
+        // No accessor is installed for any of the hot identity fields.
+        expect(script.indexOf('get:function(){return CFG')).assertEqual(-1);
+      });
+
+      it('rectHotPathAvoidsDoubleAllocationAndGlobalMath', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        // DOMRect.fromRect would build an intermediate object per call; the
+        // direct constructor gets ONE native rect from precomputed offsets.
+        expect(script.indexOf('DOMRect.fromRect')).assertEqual(-1);
+        expect(script.indexOf('jitterRect(origGBCR.call(this))')).assertLargerOrEqual(0);
+        expect(script.indexOf('jitterList(origGCRs.call(this))')).assertLargerOrEqual(0);
+        // Offsets stay hashed once at bootstrap, never per rect.
+        expect(script.indexOf('var RECT_DX=noiseFor(SEED,1,0,1)*0.0001;')).assertLargerOrEqual(0);
+        expect(script.indexOf('var RECT_DY=noiseFor(SEED,0,1,2)*0.0001;')).assertLargerOrEqual(0);
       });
     });
 

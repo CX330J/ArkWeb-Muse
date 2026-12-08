@@ -364,6 +364,9 @@ export struct SmartFilterPanel {
                 .padding({ left: 8, right: 8 })
                 .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                 .stateEffect(true)
+                // 28vp visual, 36vp minimum touch band.
+                .responseRegion({ x: 0, y: -4, width: '100%', height: 36 })
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
                 .onClick(() => this.onApplyScreenedNode(node.name))
                 .accessibilityText('切换到筛选胜出节点 ' + node.name)
             }
@@ -388,6 +391,8 @@ export struct SmartFilterPanel {
           .borderRadius(8)
           .height(36)
           .width('100%')
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .accessibilityText('应用筛选结果')
           .onClick(() => this.onApplyResult())
       }
     }
@@ -407,6 +412,8 @@ export struct SmartFilterPanel {
       .height(32)
       .textAlign(TextAlign.Center)
       .layoutWeight(1)
+      // 32vp visual, 36vp minimum touch band.
+      .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => this.applyPreferredPreset(order))
       .accessibilityText('地区偏好 ' + label + (selected ? '，已选中' : '，未选中'))
@@ -470,6 +477,7 @@ export struct SmartFilterPanel {
         .width('100%')
         .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
         .enabled(!this.saving)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .accessibilityText('保存筛选偏好' + (this.saving ? '，保存中' : ''))
         .onClick(() => {
           this.flushPendingEdits();
@@ -495,6 +503,8 @@ export struct SmartFilterPanel {
       .padding({ left: 9, right: 9 })
       .margin({ right: 5, bottom: 5 })
       .textAlign(TextAlign.Center)
+      // 28vp visual, 36vp minimum touch band (extends into the 5vp gap).
+      .responseRegion({ x: 0, y: -4, width: '100%', height: 36 })
       // Screen readers announce the STATE, not just the bare code.
       .accessibilityText('屏蔽地区 ' + code + (this.isRegionBlocked(code) ? '，已屏蔽' : '，未屏蔽'))
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
@@ -515,6 +525,8 @@ export struct SmartFilterPanel {
       .height(32)
       .textAlign(TextAlign.Center)
       .layoutWeight(1)
+      // 32vp visual, 36vp minimum touch band.
+      .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
       .accessibilityText('去重方式 ' + label + (this.isDedupeSelected(value) ? '，已选中' : ''))
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => {
@@ -556,6 +568,7 @@ export struct SmartFilterPanel {
             this.expertExpanded = !this.expertExpanded;
           });
       })
+      .accessibilityText(this.expertExpanded ? '收起高级设置' : '展开高级设置')
 
       if (this.expertExpanded) {
         Column({ space: 10 }) {

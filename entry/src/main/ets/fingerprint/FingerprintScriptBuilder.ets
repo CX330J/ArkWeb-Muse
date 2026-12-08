@@ -338,8 +338,13 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     // computation (DST bounds, dateParts) uses these, so it can neither
     // re-enter the patched Date constructor nor depend on page-patched
     // prototype getters — and the hot path allocates no Date at all.
+    // NativeGetTime is the internal-slot reader for every patched prototype
+    // method: `this.getTime()` would walk the (page-patchable) prototype on
+    // every call, while the captured native getTime is a direct slot read and
+    // matches what native getHours()/toString() would do on a subclass.
     + 'var NativeDate=Date;'
     + 'var NativeDateUTC=NativeDate.UTC;'
+    + 'var NativeGetTime=NativeDate.prototype.getTime;'
     + 'var NativeGetUTCFullYear=NativeDate.prototype.getUTCFullYear;'
     + 'var NativeGetUTCDay=NativeDate.prototype.getUTCDay;'
     // Closure-captured Math intrinsics: the per-pixel / per-rect / per-date
@@ -532,7 +537,10 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'if(o&&typeof o==="object"){'
     + 'for(var i=0;i<DTF_OPT_NAMES.length;i++){var v=o[DTF_OPT_NAMES[i]];if(v!==undefined){key+="\\u0001"+DTF_OPT_NAMES[i]+"="+String(v);}}'
     + '}'
-    + 'for(var j=0;j<FMT_KEYS.length;j++){'
+    // Scan newest → oldest: hits are moved to the tail, so the hottest option
+    // shape (the one used by the previous format call) matches on the FIRST
+    // comparison instead of walking the whole cache.
+    + 'for(var j=FMT_KEYS.length-1;j>=0;j--){'
     + 'if(FMT_KEYS[j]===key){'
     + 'var hit=FMT_VALS[j];'
     + 'if(j!==FMT_KEYS.length-1){FMT_KEYS.splice(j,1);FMT_VALS.splice(j,1);FMT_KEYS.push(key);FMT_VALS.push(hit);}'
@@ -549,9 +557,8 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     // 4b. Date virtualization
     // Invalid dates (new Date(NaN)) must behave like the native engine: every
     // local-time getter returns NaN, string methods return "Invalid Date".
-    + 'var OrigGTO=Date.prototype.getTimezoneOffset;'
     + 'Date.prototype.getTimezoneOffset=function(){'
-    + 'var t=this.getTime();'
+    + 'var t=NativeGetTime.call(this);'
     + 'try{return isNaN(t)?NaN:tzOffsetFor(t);}catch(_e){return TZ_OFF;}};'
     + 'markNative(Date.prototype.getTimezoneOffset);'
     + 'function pad2(n){return (n<10?"0":"")+n;}'
@@ -561,8 +568,15 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     // frame. Pure integer arithmetic on the already-offset epoch ms keeps
     // every field exact while allocating nothing (the shared DP record is
     // fully written before return and read immediately by the caller).
+    //
+    // One-entry memo keyed by the exact epoch-ms value: a React render reads
+    // getFullYear/getMonth/getDate/getHours on the SAME Date in sequence, so
+    // the 2nd..nth getter becomes a single identity check. NaN never equals
+    // itself, so invalid dates still recompute and return NaN fields.
     + 'var DP={y:0,mo:0,dd:0,h:0,mi:0,s:0,ms:0,wd:0,off:0};'
+    + 'var DP_T=NaN;'
     + 'function dateParts(t){'
+    + 'if(t===DP_T){return DP;}'
     + 'var off=tzOffsetFor(t);'
     + 'var local=t-off*60000;'
     + 'var days=mfloor(local/86400000);'
@@ -583,6 +597,7 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'DP.mo=m-1;'
     + 'DP.y=yoe+era*400+(m<=2?1:0);'
     + 'DP.off=off;'
+    + 'DP_T=t;'
     + 'return DP;'
     + '}'
     + 'var WD=["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];'
@@ -594,45 +609,55 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     // device wall clock) with getTimezoneOffset() (spoofed) and detect the
     // mismatch instantly. Every getter delegates to the same dateParts();
     // invalid dates naturally produce NaN fields, matching the engine.
-    + 'Date.prototype.getFullYear=function(){return dateParts(this.getTime()).y;};'
+    + 'Date.prototype.getFullYear=function(){return dateParts(NativeGetTime.call(this)).y;};'
     + 'markNative(Date.prototype.getFullYear);'
-    + 'Date.prototype.getYear=function(){return dateParts(this.getTime()).y-1900;};'
+    + 'Date.prototype.getYear=function(){return dateParts(NativeGetTime.call(this)).y-1900;};'
     + 'markNative(Date.prototype.getYear);'
-    + 'Date.prototype.getMonth=function(){return dateParts(this.getTime()).mo;};'
+    + 'Date.prototype.getMonth=function(){return dateParts(NativeGetTime.call(this)).mo;};'
     + 'markNative(Date.prototype.getMonth);'
-    + 'Date.prototype.getDate=function(){return dateParts(this.getTime()).dd;};'
+    + 'Date.prototype.getDate=function(){return dateParts(NativeGetTime.call(this)).dd;};'
     + 'markNative(Date.prototype.getDate);'
-    + 'Date.prototype.getDay=function(){return dateParts(this.getTime()).wd;};'
+    + 'Date.prototype.getDay=function(){return dateParts(NativeGetTime.call(this)).wd;};'
     + 'markNative(Date.prototype.getDay);'
-    + 'Date.prototype.getHours=function(){return dateParts(this.getTime()).h;};'
+    + 'Date.prototype.getHours=function(){return dateParts(NativeGetTime.call(this)).h;};'
     + 'markNative(Date.prototype.getHours);'
-    + 'Date.prototype.getMinutes=function(){return dateParts(this.getTime()).mi;};'
+    + 'Date.prototype.getMinutes=function(){return dateParts(NativeGetTime.call(this)).mi;};'
     + 'markNative(Date.prototype.getMinutes);'
-    + 'Date.prototype.getSeconds=function(){return dateParts(this.getTime()).s;};'
+    + 'Date.prototype.getSeconds=function(){return dateParts(NativeGetTime.call(this)).s;};'
     + 'markNative(Date.prototype.getSeconds);'
-    + 'Date.prototype.getMilliseconds=function(){return dateParts(this.getTime()).ms;};'
+    + 'Date.prototype.getMilliseconds=function(){return dateParts(NativeGetTime.call(this)).ms;};'
     + 'markNative(Date.prototype.getMilliseconds);'
-    + 'Date.prototype.toDateString=function(){var t=this.getTime();return isNaN(t)?"Invalid Date":toStrPrefix(t).trim();};'
+    + 'Date.prototype.toDateString=function(){var t=NativeGetTime.call(this);return isNaN(t)?"Invalid Date":toStrPrefix(t).trim();};'
     + 'markNative(Date.prototype.toDateString);'
-    + 'Date.prototype.toTimeString=function(){var t=this.getTime();return isNaN(t)?"Invalid Date":usTimeString(t);};'
+    + 'Date.prototype.toTimeString=function(){var t=NativeGetTime.call(this);return isNaN(t)?"Invalid Date":usTimeString(t);};'
     + 'markNative(Date.prototype.toTimeString);'
     + 'var origToString=Date.prototype.toString;'
     // One dateParts() pass builds the whole string (the old form ran it twice).
-    + 'Date.prototype.toString=function(){var t=this.getTime();if(isNaN(t)){return "Invalid Date";}var p=dateParts(t);return WD[p.wd]+" "+MO[p.mo]+" "+pad2(p.dd)+" "+p.y+" "+pad2(p.h)+":"+pad2(p.mi)+":"+pad2(p.s)+" "+fmtOffset(p.off)+" ("+tzNameOf(p.off)+")";};'
+    + 'Date.prototype.toString=function(){var t=NativeGetTime.call(this);if(isNaN(t)){return "Invalid Date";}var p=dateParts(t);return WD[p.wd]+" "+MO[p.mo]+" "+pad2(p.dd)+" "+p.y+" "+pad2(p.h)+":"+pad2(p.mi)+":"+pad2(p.s)+" "+fmtOffset(p.off)+" ("+tzNameOf(p.off)+")";};'
     + 'markNative(Date.prototype.toString);'
     // toLocale* go through the bounded formatter LRU; `fmt` is the cached
     // bound format function, so a cache hit allocates only the result string.
+    // toLocaleString applies the NATIVE date+time defaults (year/month/day/
+    // hour/minute/second) when the caller supplies no component options —
+    // `new Intl.DateTimeFormat()` alone defaults to date-only, so passing the
+    // bare options through would emit `1/15/2025` where the engine emits
+    // `1/15/2025, 12:00:00 PM` (a trivially detectable parity leak).
     + 'Date.prototype.toLocaleString=function(l,o){'
-    + 'var t=this.getTime();if(isNaN(t)){return "Invalid Date";}'
-    + 'try{return fmtFor(l,o).fmt(this);}catch(_e){return toStrPrefix(t)+usTimeString(t);}};'
+    + 'var t=NativeGetTime.call(this);if(isNaN(t)){return "Invalid Date";}'
+    + 'try{'
+    + 'var opt=o&&typeof o==="object"?Object.assign({},o):{};'
+    + 'if(opt.weekday===undefined&&opt.era===undefined&&opt.year===undefined&&opt.month===undefined&&opt.day===undefined&&opt.dayPeriod===undefined&&opt.hour===undefined&&opt.minute===undefined&&opt.second===undefined&&opt.fractionalSecondDigits===undefined&&opt.timeZoneName===undefined&&opt.dateStyle===undefined&&opt.timeStyle===undefined){'
+    + 'opt.year="numeric";opt.month="numeric";opt.day="numeric";opt.hour="numeric";opt.minute="numeric";opt.second="numeric";'
+    + '}'
+    + 'return fmtFor(l,opt).fmt(this);}catch(_e){return toStrPrefix(t)+usTimeString(t);}};'
     + 'markNative(Date.prototype.toLocaleString);'
     + 'Date.prototype.toLocaleDateString=function(l,o){'
-    + 'var t=this.getTime();if(isNaN(t)){return "Invalid Date";}'
+    + 'var t=NativeGetTime.call(this);if(isNaN(t)){return "Invalid Date";}'
     + 'try{var opt=o?Object.assign({},o):{};opt.year=opt.year||"numeric";opt.month=opt.month||"long";opt.day=opt.day||"numeric";'
     + 'return fmtFor(l,opt).fmt(this);}catch(_e){return usDateString(t);}};'
     + 'markNative(Date.prototype.toLocaleDateString);'
     + 'Date.prototype.toLocaleTimeString=function(l,o){'
-    + 'var t=this.getTime();if(isNaN(t)){return "Invalid Date";}'
+    + 'var t=NativeGetTime.call(this);if(isNaN(t)){return "Invalid Date";}'
     + 'try{var opt=o?Object.assign({},o):{};opt.hour=opt.hour||"2-digit";opt.minute=opt.minute||"2-digit";opt.second=opt.second||"2-digit";'
     + 'return fmtFor(l,opt).fmt(this);}catch(_e){return usTimeString(t).split(" ")[0];}};'
     + 'markNative(Date.prototype.toLocaleTimeString);'
@@ -1268,7 +1293,8 @@ function buildIframePropagationJs(): string {
     // WebRTC shield (no-op when webrtcProtectionEnabled is false)
     + 'try{if(typeof patchWebRtcOnWindow==="function"){patchWebRtcOnWindow(win);}}catch(_e){}'
     // Date timezone virtualization (copy the already-patched main fns; each
-    // wrapper calls this.getTime(), which resolves against the iframe realm)
+    // wrapper reads the iframe instance through the captured native getTime,
+    // which works cross-realm because Date slots are realm-agnostic)
     + 'try{'
     + 'if(win.Date&&win.Date.prototype){'
     // EVERY virtualized Date member is copied — including the local-time

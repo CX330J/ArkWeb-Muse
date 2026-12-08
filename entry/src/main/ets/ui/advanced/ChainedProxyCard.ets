@@ -26,6 +26,7 @@
  * flow through the same @Prop / callback contract.
  */
 
+import { curves } from '@kit.ArkUI';
 import {
   ChainAdvancedConfig,
   HopAttributionResult,
@@ -57,9 +58,13 @@ import {
 import { HUKS_PAYLOAD_PREFIX } from '../../core/security/HuksVault';
 import { stripLegacyLandingPrefix } from '../../proxy/chain/ChainModel';
 import { CARD_RADIUS, CARD_BORDER, FONT_CAPTION } from '../theme/DesignTokens';
+import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 
 /** Local probe feedback auto-clears after this window (ms). */
 const PROBING_TIMEOUT_MS: number = 8000;
+
+/** 120 Hz interpolation window for the landing editor / expert drawer. */
+const DRAWER_ANIM_MS: number = 180;
 
 /** Hard cap on rendered transit candidates (search narrows the rest). */
 const TRANSIT_PICKER_LIMIT: number = 80;
@@ -579,7 +584,11 @@ export struct ChainedProxyCard {
 
   private toggleLandingEditor(): void {
     this.landingUserToggled = true;
-    this.landingExpanded = !this.landingExpanded;
+    // Visual flip on the tap frame inside the 120 Hz animator.
+    animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.landingExpanded = !this.landingExpanded;
+      });
   }
 
   private setTransitMode(mode: TransitSelectionMode): void {
@@ -686,6 +695,8 @@ export struct ChainedProxyCard {
         .fontWeight(FontWeight.Medium)
         .fontColor(ProxyUiColors.primary(this.darkMode))
         .padding({ left: 6, right: 2, top: 4, bottom: 4 })
+        // ~24vp visual, 36vp minimum touch band; instant press feedback.
+        .responseRegion({ x: 0, y: -6, width: '100%', height: 36 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .onClick(() => this.toggleLandingEditor())
         .accessibilityText(this.landingExpanded ? '收起落地代理编辑' : '修改落地代理配置')
@@ -722,6 +733,7 @@ export struct ChainedProxyCard {
           .width(58)
           .padding({ left: 0, right: 0 })
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .accessibilityText('解析代理链接')
           .onClick(() => this.runQuickImport())
       }
@@ -834,6 +846,11 @@ export struct ChainedProxyCard {
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
+    .transition(TransitionEffect.OPACITY.animation({
+      duration: DRAWER_ANIM_MS,
+      curve: curves.responsiveSpringMotion(0.3, 0.9),
+      expectedFrameRateRange: FRAME_RATE_120HZ
+    }))
   }
 
   /** Landing section inside card 1: summary header + inline editor. */
@@ -868,6 +885,7 @@ export struct ChainedProxyCard {
           .width('100%')
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .enabled(!this.saving)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .accessibilityText(this.saving ? '正在保存落地代理配置' : '保存落地代理配置')
           .onClick(() => this.saveNow())
       }
@@ -982,6 +1000,7 @@ export struct ChainedProxyCard {
           .padding({ left: 0, right: 0 })
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .enabled(!this.saving)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .accessibilityText(this.saving ? '正在保存链式代理配置' : '保存链式代理配置')
           .onClick(() => this.saveNow())
 
@@ -1001,6 +1020,7 @@ export struct ChainedProxyCard {
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .enabled(!this.probing && this.proxyRunning)
           .stateEffect(true)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .accessibilityText(this.probing ? '链路检测中'
             : (this.proxyRunning ? '开始链路检测' : '代理未运行，无法检测链路'))
           .onClick(() => this.runAttributionProbe())
@@ -1021,74 +1041,87 @@ export struct ChainedProxyCard {
       .width('100%')
       .constraintSize({ minHeight: 40 })
       .alignItems(VerticalAlign.Center)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => {
-        this.advancedExpanded = !this.advancedExpanded;
+        animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
+          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+            this.advancedExpanded = !this.advancedExpanded;
+          });
       })
       .accessibilityText(this.advancedExpanded ? '收起高级设置' : '展开高级设置')
 
       if (this.advancedExpanded) {
-        ToggleRow({
-          label: '严格协议门控',
-          isOn: this.config.strictProtocolGate,
-          onToggle: (on: boolean) => {
-            this.config.strictProtocolGate = on;
-            this.emitConfig();
-          }
-        })
+        Column({ space: 10 }) {
+          ToggleRow({
+            label: '严格协议门控',
+            isOn: this.config.strictProtocolGate,
+            onToggle: (on: boolean) => {
+              this.config.strictProtocolGate = on;
+              this.emitConfig();
+            }
+          })
 
-        ToggleRow({
-          label: '跳过证书验证',
-          isOn: this.editSkipCertVerify,
-          onToggle: (on: boolean) => {
-            this.noteLandingEdit();
-            this.editSkipCertVerify = on;
-          }
-        })
+          ToggleRow({
+            label: '跳过证书验证',
+            isOn: this.editSkipCertVerify,
+            onToggle: (on: boolean) => {
+              this.noteLandingEdit();
+              this.editSkipCertVerify = on;
+            }
+          })
 
-        ToggleRow({
-          label: '拒绝海外 QUIC',
-          isOn: this.config.rejectOverseasQuic,
-          onToggle: (on: boolean) => {
-            this.config.rejectOverseasQuic = on;
-            this.emitConfig();
-          }
-        })
+          ToggleRow({
+            label: '拒绝海外 QUIC',
+            isOn: this.config.rejectOverseasQuic,
+            onToggle: (on: boolean) => {
+              this.config.rejectOverseasQuic = on;
+              this.emitConfig();
+            }
+          })
 
-        ToggleRow({
-          label: '机场域名直连',
-          isOn: this.config.bypassAirportDomains,
-          onToggle: (on: boolean) => {
-            this.config.bypassAirportDomains = on;
-            this.emitConfig();
-          }
-        })
+          ToggleRow({
+            label: '机场域名直连',
+            isOn: this.config.bypassAirportDomains,
+            onToggle: (on: boolean) => {
+              this.config.bypassAirportDomains = on;
+              this.emitConfig();
+            }
+          })
 
-        NumberFieldRow({
-          label: '容灾池大小',
-          fieldValue: this.config.fallbackPoolSize.toString(),
-          onFieldChange: (value: string) => {
-            this.config.fallbackPoolSize = clampInt(value, 4, 80, 60);
-            this.emitConfig();
-          }
-        })
+          NumberFieldRow({
+            label: '容灾池大小',
+            fieldValue: this.config.fallbackPoolSize.toString(),
+            onFieldChange: (value: string) => {
+              this.config.fallbackPoolSize = clampInt(value, 4, 80, 60);
+              this.emitConfig();
+            }
+          })
 
-        NumberFieldRow({
-          label: '连续故障阈值',
-          fieldValue: this.config.consecutiveFailThreshold.toString(),
-          onFieldChange: (value: string) => {
-            this.config.consecutiveFailThreshold = clampInt(value, 1, 5, 3);
-            this.emitConfig();
-          }
-        })
+          NumberFieldRow({
+            label: '连续故障阈值',
+            fieldValue: this.config.consecutiveFailThreshold.toString(),
+            onFieldChange: (value: string) => {
+              this.config.consecutiveFailThreshold = clampInt(value, 1, 5, 3);
+              this.emitConfig();
+            }
+          })
 
-        NumberFieldRow({
-          label: '切换冷却时间',
-          fieldValue: this.config.switchCooldownSeconds.toString(),
-          onFieldChange: (value: string) => {
-            this.config.switchCooldownSeconds = clampInt(value, 60, 3600, 180);
-            this.emitConfig();
-          }
-        })
+          NumberFieldRow({
+            label: '切换冷却时间',
+            fieldValue: this.config.switchCooldownSeconds.toString(),
+            onFieldChange: (value: string) => {
+              this.config.switchCooldownSeconds = clampInt(value, 60, 3600, 180);
+              this.emitConfig();
+            }
+          })
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .transition(TransitionEffect.OPACITY.animation({
+          duration: DRAWER_ANIM_MS,
+          curve: curves.responsiveSpringMotion(0.3, 0.9),
+          expectedFrameRateRange: FRAME_RATE_120HZ
+        }))
       }
     }
     .width('100%')
@@ -1112,6 +1145,8 @@ export struct ChainedProxyCard {
 
           Toggle({ type: ToggleType.Switch, isOn: this.chainEnabled })
             .enabled(!this.saving)
+            // Native Switch is 36x20vp; extend to the 36vp touch band.
+            .responseRegion({ x: 0, y: -8, width: 36, height: 36 })
             .accessibilityText('链式出口总开关'
               + (this.chainEnabled ? '，当前开启' : '，当前关闭')
               + (this.saving ? '，配置保存中' : ''))
