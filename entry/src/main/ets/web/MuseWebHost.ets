@@ -37,10 +37,31 @@
  *   (webview.d.ts since 10) that only runs after the proxy gate is open.
  * - `onInterceptRequest` fast path: gate open → immediate pass-through with
  *   zero URL parsing; gate closed → unchanged fail-closed 403 kill switch.
- * - Hot-callback audit: `onScroll`/`onTouch` only refresh one plain timestamp
+ * - Hot-callback audit: `onTouch` only refreshes one plain timestamp
  *   (no @State, no allocation); `onProgressChange` updates the local 2vp bar
  *   state but parent publishes stay coalesced at 0/25/50/75/100; the paint
  *   callbacks fire once per load, not per frame.
+ *
+ * Iteration 16C additions (zero-IPC 120 Hz scroll):
+ * - `.onScroll` is GONE: `OnScrollEvent` crosses the ArkWeb C++→ArkTS bridge
+ *   on every scroll frame, and each sample cancelled + recreated the
+ *   booster's idle `setTimeout`. The 120 Hz window is now derived purely
+ *   from `.onTouch`: Down / Up / Cancel arm immediately (fling budget
+ *   `FRAME_BOOST_FLING_MS` = 1600 ms on release), Move re-arms only after
+ *   `FRAME_BOOST_REARM_COALESCE_MS` (250 ms), which cuts timer churn during
+ *   fast drags by >95 % while keeping the whole drag + inertial fling at
+ *   120 Hz. The admission policy is the pure, unit-tested
+ *   `shouldRearmFrameBoost()`.
+ * - `.onPageVisible` feeds `RenderRecoveryPolicy.onPageVisible(true)` so a
+ *   renderer-crash reload deferred while the page was hidden replays as soon
+ *   as the new page is about to be drawn, and retires `awaitingFirstContent`
+ *   as a fast fallback when FCP reports late.
+ * - `keyboardAppearance` is theme-matched (`DARK_IMMERSIVE` / `LIGHT_IMMERSIVE`)
+ *   so the IME chrome follows light/dark mode with zero flash.
+ * - `onProgressChange` coalesces the local `@State` bar repaint through the
+ *   pure `shouldUpdateProgressBar()` (0 / 100 / regression / >= 8 % steps),
+ *   while parent publishes still key off the RAW sample stream, so the
+ *   0/25/50/75/100 boundary contract is unchanged.
  *
  * Iteration 14A corrections:
  * - `keyboardAvoidMode(WebKeyboardAvoidMode.RETURN_TO_UICONTEXT)` (web.d.ts
@@ -65,7 +86,12 @@ import { webview } from '@kit.ArkWeb';
 import { common } from '@kit.AbilityKit';
 import { MobileUsFingerprint, SecChBrandVersion } from '../contracts/ProfileContracts';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
-import { DisplaySync120HzBooster } from '../core/performance/FrameRateHelper';
+import {
+  DisplaySync120HzBooster,
+  FRAME_BOOST_FLING_MS,
+  isFrameBoostReleaseTouch,
+  shouldRearmFrameBoost
+} from '../core/performance/FrameRateHelper';
 import { appLogger } from '../core/logging/SafeLogger';
 import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
 import { buildDefaultEnhancementScripts } from './WebEnhancementScripts';
@@ -121,14 +147,21 @@ const PAYLOAD_TAG: string = '__payload__';
 /** Stable permission JSON — built once, reused across every re-render. */
 const NOTIFY_BRIDGE_PERMISSION: string = buildNotifyBridgePermission();
 
-/** Idle window (ms) after the last touch/scroll sample that keeps 120 Hz on. */
+/** Idle window (ms) after the last touch sample that keeps 120 Hz on. */
 export const FRAME_BOOST_IDLE_MS: number = 600;
 
 /** Same-URL prefetch throttle (ms); ArkWeb itself honours one per 500 ms. */
 export const PREFETCH_MIN_INTERVAL_MS: number = 500;
 
 /**
- * Pure 120 Hz-window predicate: keep the boost while the newest touch/scroll
+ * Smallest progress step (%) that justifies a local progress-bar repaint.
+ * `onProgressChange` fires 20–40 times per load; a 2vp bar that only moves
+ * in 8 % steps looks identical while cutting @State re-renders by >70 %.
+ */
+export const PROGRESS_BAR_MIN_STEP: number = 8;
+
+/**
+ * Pure 120 Hz-window predicate: keep the boost while the newest touch
  * sample is younger than `FRAME_BOOST_IDLE_MS`. A wall clock that moved
  * backwards returns false so a clock jump can never pin the display at
  * 120 Hz (battery fail-safe); the next real touch re-arms the window.
@@ -140,6 +173,45 @@ export const PREFETCH_MIN_INTERVAL_MS: number = 500;
 export function shouldKeepFrameBoost(lastInteractionMs: number, nowMs: number): boolean {
   const idleMs: number = nowMs - lastInteractionMs;
   return idleMs >= 0 && idleMs < FRAME_BOOST_IDLE_MS;
+}
+
+/** Clamps a progress sample into [0, 100]; non-finite → 0. */
+function clampProgressPercent(progress: number): number {
+  if (!Number.isFinite(progress) || progress < 0) {
+    return 0;
+  }
+  if (progress > 100) {
+    return 100;
+  }
+  return progress;
+}
+
+/**
+ * Pure admission predicate for the local 2vp progress bar repaint.
+ *
+ * The bar always repaints on 0 % (navigation start), 100 % (complete) and
+ * on a regression (navigation restart / redirect back to an earlier
+ * progress), and otherwise only when the new sample moved at least
+ * `PROGRESS_BAR_MIN_STEP` percent — a visually smooth bar at a fraction of
+ * the ArkUI rebuilds. Invalid (non-finite) samples never repaint.
+ *
+ * Parent publishes are deliberately NOT gated by this predicate: they key
+ * off the raw sample stream so the 0/25/50/75/100 boundary contract in
+ * `shouldPublishProgress` stays exact.
+ */
+export function shouldUpdateProgressBar(previous: number, next: number): boolean {
+  if (!Number.isFinite(next)) {
+    return false;
+  }
+  const nextValue: number = clampProgressPercent(next);
+  const previousValue: number = clampProgressPercent(previous);
+  if (nextValue === 0 || nextValue === 100) {
+    return true;
+  }
+  if (nextValue < previousValue) {
+    return true;
+  }
+  return nextValue - previousValue >= PROGRESS_BAR_MIN_STEP;
 }
 
 /**
@@ -297,7 +369,18 @@ export struct MuseWebHost {
    */
   private gateOpenEpoch: number = 0;
   private readonly notifyBridge: MuseNotifyBridge = new MuseNotifyBridge();
+  /**
+   * Coalesced progress-bar value (the only per-sample @State write left):
+   * repaints at 0/100, on regressions and on >= 8 % steps, see
+   * `shouldUpdateProgressBar`.
+   */
   @State lastProgress: number = 0;
+  /**
+   * Raw last `onProgressChange` sample. Plain field on purpose: it feeds the
+   * 0/25/50/75/100 parent-publish policy and `publishState`, so boundary
+   * crossings stay exact even when the bar repaint is coalesced.
+   */
+  private lastProgressSample: number = 0;
   @State isLoading: boolean = false;
   /**
    * True from a fresh host mount/remount until the first contentful paint or
@@ -326,6 +409,8 @@ export struct MuseWebHost {
   private frameBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
   /** Set once displaySync is unavailable (previewer / engine refusal). */
   private frameBoostUnavailable: boolean = false;
+  /** Wall-clock timestamp of the last forwarded boost arm (0 = none yet). */
+  private lastFrameBoostArmMs: number = 0;
 
   // ---- bounded prefetch bookkeeping ----
   private lastPrefetchUrl: string = '';
@@ -339,6 +424,7 @@ export struct MuseWebHost {
     // attaches, instead of waiting for onPageBegin of the eventual load.
     const startup: WebStartupLoadState = initialStartupLoadState();
     this.lastProgress = startup.progress;
+    this.lastProgressSample = startup.progress;
     this.isLoading = startup.isLoading;
     this.awaitingFirstContent = startup.awaitingFirstContent;
     // Engine-level BFCache flags live in MyAbilityStage (app-global); the
@@ -447,6 +533,7 @@ export struct MuseWebHost {
   private markLoadStarted(): void {
     const startup: WebStartupLoadState = initialStartupLoadState();
     this.lastProgress = startup.progress;
+    this.lastProgressSample = startup.progress;
     this.isLoading = startup.isLoading;
     this.awaitingFirstContent = startup.awaitingFirstContent;
   }
@@ -515,7 +602,7 @@ export struct MuseWebHost {
       // Controller not attached yet — defaults stand.
     }
     const state: WebLoadState = {
-      currentUrl: this.currentUrlSafe(), title: this.lastTitle, progress: this.lastProgress,
+      currentUrl: this.currentUrlSafe(), title: this.lastTitle, progress: this.lastProgressSample,
       isLoading: this.isLoading, canGoBack: canGoBack, canGoForward: canGoForward,
       hasError: hasError, errorDescription: errorDescription
     };
@@ -616,19 +703,30 @@ export struct MuseWebHost {
   }
 
   /**
-   * Arm the 120 Hz window from a hot `<Web>` touch/scroll callback.
+   * Arm the 120 Hz window from a hot `<Web>` `onTouch` sample.
    *
-   * The shared booster re-arms one idle timeout per sample (no allocation,
-   * no @State write) and relaxes itself once the gesture has been quiet for
-   * `FRAME_BOOST_IDLE_MS`. The engine clamps the request to the panel's real
-   * capability (60 Hz panels simply keep 60), so no device detection is
-   * needed.
+   * `touchKind` is the numeric ArkUI `TouchType` (`event.type`). The pure
+   * `shouldRearmFrameBoost` predicate coalesces Move samples inside the
+   * 250 ms window while Down/Up/Cancel always arm immediately; the booster
+   * then re-arms one idle timeout (no allocation, no @State write) and
+   * relaxes itself once the gesture has been quiet. Up/Cancel get the longer
+   * `FRAME_BOOST_FLING_MS` budget so inertial deceleration stays at 120 Hz.
+   * The engine clamps the request to the panel's real capability (60 Hz
+   * panels simply keep 60), so no device detection is needed.
    */
-  private armFrameRateBoost(): void {
+  private armFrameRateBoost(touchKind: number): void {
     if (this.frameBoostUnavailable || this.disposed) {
       return;
     }
-    this.frameBooster.boostFor(FRAME_BOOST_IDLE_MS);
+    const nowMs: number = Date.now();
+    if (!shouldRearmFrameBoost(touchKind, this.lastFrameBoostArmMs, nowMs)) {
+      return;
+    }
+    this.lastFrameBoostArmMs = nowMs;
+    const budgetMs: number = isFrameBoostReleaseTouch(touchKind)
+      ? FRAME_BOOST_FLING_MS
+      : FRAME_BOOST_IDLE_MS;
+    this.frameBooster.boostFor(budgetMs);
     if (!this.frameBooster.isRunning()) {
       // Previewer or an engine without DisplaySync: never retry per move.
       this.frameBoostUnavailable = true;
@@ -891,7 +989,12 @@ export struct MuseWebHost {
           // 2in1-conditional attribute: applied via modifier (phone/tablet only).
           .attributeModifier(FULLSCREEN_VIDEO_OVERLAY)
           .enableMediaNetworkProxy(true)
-          .keyboardAppearance(WebKeyboardAppearanceMode.IMMERSIVE)
+          // Theme-matched immersive IME chrome (web.d.ts since 26): the
+          // keyboard skin follows light/dark mode exactly, so switching the
+          // app theme never flashes the opposite-mode keyboard.
+          .keyboardAppearance(this.isDark
+            ? WebKeyboardAppearanceMode.DARK_IMMERSIVE
+            : WebKeyboardAppearanceMode.LIGHT_IMMERSIVE)
           // IME lift for the muse.ai bottom chat composer. RETURN_TO_UICONTEXT
           // (web.d.ts since 22) makes ArkWeb do NO component-level avoidance
           // and follow the UIContext mode instead; EntryAbility sets
@@ -1005,12 +1108,18 @@ export struct MuseWebHost {
             }
           })
           .onProgressChange((event: OnProgressChangeEvent) => {
-            const previous: number = this.lastProgress;
-            this.lastProgress = event.newProgress;
-            // The local @State drives the 2vp bar on every sample; the parent
-            // only hears about 0/25/50/75/100 crossings (plus begin/end),
-            // which cuts parent ArkUI state churn by ~80 % per load.
-            if (shouldPublishProgress(previous, event.newProgress)) {
+            // Two independent coalescers, both keyed off the RAW sample:
+            // 1. the local 2vp bar @State repaints only on 0/100, a
+            //    regression or an >= 8 % step (cuts local ArkUI rebuilds by
+            //    >70 % per load while looking identical on a 2vp bar);
+            // 2. the parent only hears about 0/25/50/75/100 crossings
+            //    (plus begin/end), cutting parent state churn by ~80 %.
+            const previousSample: number = this.lastProgressSample;
+            this.lastProgressSample = event.newProgress;
+            if (shouldUpdateProgressBar(this.lastProgress, event.newProgress)) {
+              this.lastProgress = event.newProgress;
+            }
+            if (shouldPublishProgress(previousSample, event.newProgress)) {
               this.publishState(false, '');
             }
           })
@@ -1025,6 +1134,7 @@ export struct MuseWebHost {
             // Reset the bar for the new navigation (previous page may have
             // ended at 100 and the bar must not start stale).
             this.lastProgress = 0;
+            this.lastProgressSample = 0;
             this.publishState(false, '');
           })
           .onPageEnd((event: OnPageEndEvent) => {
@@ -1048,6 +1158,15 @@ export struct MuseWebHost {
               prewarmMuseOrigins();
             }
             this.publishState(false, '');
+          })
+          .onPageVisible(() => {
+            // The old page is no longer drawn and the new one is about to be
+            // visible: a renderer-crash reload deferred while the page was
+            // hidden (RenderRecoveryPolicy.isReloadPending) may proceed now,
+            // and the startup overlay retires as a fast fallback when FCP
+            // reports late (onPageEnd is the other fallback).
+            this.recoveryPolicy.onPageVisible(true);
+            this.awaitingFirstContent = false;
           })
           .onFirstContentfulPaint((event: OnFirstContentfulPaintEvent) => {
             // D1: first real paint — retire the startup overlay immediately
@@ -1154,18 +1273,19 @@ export struct MuseWebHost {
             // Preserve page scrolling: never steal pan gestures from the web.
             return GestureJudgeResult.CONTINUE;
           })
-          // --- 120 Hz interaction window (shared DisplaySync booster) ---
-          // Global page scroll samples cover finger drags AND fling inertia
-          // (after touch-up). No @State write, no allocation: the hot path
-          // only re-arms the booster's idle timeout.
-          .onScroll((event: OnScrollEvent): void => {
-            this.armFrameRateBoost();
-          })
-          // Touch down/move/cancel arm immediately so the very first drag
-          // frame already runs at the panel's maximum rate; the 600 ms idle
-          // timer (not touch-up) stops it, so a fling keeps its budget.
+          // --- 120 Hz interaction window (zero-IPC, touch-driven) ---
+          // `.onScroll` is deliberately NOT wired: OnScrollEvent crosses the
+          // ArkWeb C++→ArkTS bridge on EVERY scroll frame, and each sample
+          // used to cancel + recreate the booster's idle setTimeout. The
+          // window is derived from touch samples instead:
+          //   Down          → arm immediately (drag start),
+          //   Move          → re-arm only every 250 ms (coalesced; a fast
+          //                   drag drops from ~120 arms/s to ~4),
+          //   Up / Cancel   → arm the 1600 ms inertial-fling budget.
+          // No @State write, no allocation on the hot path; the engine
+          // clamps the 120 Hz request to the panel's real capability.
           .onTouch((event: TouchEvent): void => {
-            this.armFrameRateBoost();
+            this.armFrameRateBoost(event.type);
           })
       }
       .width('100%')

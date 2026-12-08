@@ -10,6 +10,12 @@
  *  - RenderAnrPolicy grace period, responding reset, cooldown and
  *    sliding-window recovery cap.
  *  - Progress-publish coalescing at 0/25/50/75/100 boundaries.
+ *  - Touch-driven 120 Hz window (zero-IPC): Down/Up/Cancel arm immediately,
+ *    Move is coalesced to one arm per 250 ms, the release fling budget is
+ *    1600 ms, and a 120 Hz drag stream arms >95 % less often. Plus the
+ *    booster-level coalescedBoostFor() contract.
+ *  - Local progress-bar repaint coalescing: 0/100, regressions and >= 8 %
+ *    steps only, with the parent publish boundaries untouched.
  *  - [MUSE_PERF] numeric-only in-page probe script + strict sanitizer.
  *  - MuseNotifyBridge legacy notify(), structured notifyPayload(),
  *    isEnabled()/isForeground() probes and cancel() forwarding.
@@ -60,7 +66,23 @@ import {
   shouldPrewarm,
   shouldPublishProgress
 } from '../../../main/ets/web/WebLifecycle';
-import { MuseNotifyBridge } from '../../../main/ets/web/MuseWebHost';
+import {
+  FRAME_BOOST_IDLE_MS,
+  MuseNotifyBridge,
+  PROGRESS_BAR_MIN_STEP,
+  shouldUpdateProgressBar
+} from '../../../main/ets/web/MuseWebHost';
+import {
+  DisplaySync120HzBooster,
+  FRAME_BOOST_FLING_MS,
+  FRAME_BOOST_REARM_COALESCE_MS,
+  TOUCH_KIND_CANCEL,
+  TOUCH_KIND_DOWN,
+  TOUCH_KIND_MOVE,
+  TOUCH_KIND_UP,
+  isFrameBoostReleaseTouch,
+  shouldRearmFrameBoost
+} from '../../../main/ets/core/performance/FrameRateHelper';
 import {
   HOVER_FIX_JS,
   ICON_BOOST_JS,
@@ -367,6 +389,142 @@ export default function webPerformanceTest() {
         }
         // 25, 50, 75, 100 — begin/end publish separately in the host.
         expect(published).assertEqual(4);
+      });
+    });
+
+    // ---------- Touch-driven 120 Hz window (Iteration 16C, zero IPC) ----------
+
+    describe('frameBoostCoalescing', () => {
+      it('touchKindCodesMirrorArkUiTouchType', 0, () => {
+        // enums.d.ts TouchType order: Down, Up, Move, Cancel = 0..3.
+        expect(TOUCH_KIND_DOWN).assertEqual(0);
+        expect(TOUCH_KIND_UP).assertEqual(1);
+        expect(TOUCH_KIND_MOVE).assertEqual(2);
+        expect(TOUCH_KIND_CANCEL).assertEqual(3);
+      });
+
+      it('armsImmediatelyOnDownUpCancel', 0, () => {
+        // Drag start and both release kinds must never be coalesced, even
+        // when another arm happened in the same millisecond.
+        expect(shouldRearmFrameBoost(TOUCH_KIND_DOWN, 1000, 1000)).assertTrue();
+        expect(shouldRearmFrameBoost(TOUCH_KIND_UP, 1000, 1000)).assertTrue();
+        expect(shouldRearmFrameBoost(TOUCH_KIND_CANCEL, 1000, 1000)).assertTrue();
+        expect(isFrameBoostReleaseTouch(TOUCH_KIND_UP)).assertTrue();
+        expect(isFrameBoostReleaseTouch(TOUCH_KIND_CANCEL)).assertTrue();
+        expect(isFrameBoostReleaseTouch(TOUCH_KIND_DOWN)).assertFalse();
+        expect(isFrameBoostReleaseTouch(TOUCH_KIND_MOVE)).assertFalse();
+      });
+
+      it('throttlesMoveSamplesToTheCoalesceWindow', 0, () => {
+        expect(FRAME_BOOST_REARM_COALESCE_MS).assertEqual(250);
+        expect(shouldRearmFrameBoost(TOUCH_KIND_MOVE, 1000, 1000)).assertFalse();
+        expect(shouldRearmFrameBoost(TOUCH_KIND_MOVE, 1000, 1249)).assertFalse();
+        expect(shouldRearmFrameBoost(TOUCH_KIND_MOVE, 1000, 1250)).assertTrue();
+        expect(shouldRearmFrameBoost(TOUCH_KIND_MOVE, 1000, 5000)).assertTrue();
+        // First move ever (no arm on record) arms immediately.
+        expect(shouldRearmFrameBoost(TOUCH_KIND_MOVE, 0, 1)).assertTrue();
+        // Wall clock jumped backwards: recover on the next sample instead of
+        // freezing the boost forever.
+        expect(shouldRearmFrameBoost(TOUCH_KIND_MOVE, 1000, 500)).assertTrue();
+        // Unknown / hover kinds never start the pump.
+        expect(shouldRearmFrameBoost(9, 0, 1000)).assertFalse();
+        expect(shouldRearmFrameBoost(-1, 0, 1000)).assertFalse();
+      });
+
+      it('cutsDragRearmChurnByOver95Percent', 0, () => {
+        // 2 s of a fast 120 Hz drag after the initial Down.
+        const frameIntervalMs: number = 1000 / 120;
+        let lastArmMs: number = 1000;
+        let arms: number = 1; // the initial Down
+        let samples: number = 1;
+        for (let i = 1; i <= 240; i++) {
+          const nowMs: number = 1000 + i * frameIntervalMs;
+          samples++;
+          if (shouldRearmFrameBoost(TOUCH_KIND_MOVE, lastArmMs, nowMs)) {
+            lastArmMs = nowMs;
+            arms++;
+          }
+        }
+        // Still re-arms during the drag (the pump never relaxes mid-drag)…
+        expect(arms > 1).assertTrue();
+        // …but at ~4 arms/s instead of ~120 arms/s (>95 % less churn).
+        expect(arms * 20 <= samples).assertTrue();
+      });
+
+      it('flingBudgetOutlivesTheIdleWindow', 0, () => {
+        expect(FRAME_BOOST_FLING_MS).assertEqual(1600);
+        expect(FRAME_BOOST_IDLE_MS).assertEqual(600);
+        expect(FRAME_BOOST_FLING_MS > FRAME_BOOST_IDLE_MS).assertTrue();
+      });
+
+      it('coalescedBoostForForwardsAtMostOncePerGap', 0, () => {
+        const booster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
+        // First request always passes through (nothing to coalesce against).
+        expect(booster.coalescedBoostFor(FRAME_BOOST_IDLE_MS)).assertTrue();
+        // A second request inside the 250 ms window is swallowed.
+        expect(booster.coalescedBoostFor(FRAME_BOOST_IDLE_MS)).assertFalse();
+        // An explicit zero gap disables coalescing (release-kind semantics).
+        expect(booster.coalescedBoostFor(FRAME_BOOST_IDLE_MS, 0)).assertTrue();
+        expect(booster.coalescedBoostFor(FRAME_BOOST_IDLE_MS, 0)).assertTrue();
+        booster.dispose();
+        // A disposed booster can never forward again.
+        expect(booster.coalescedBoostFor(FRAME_BOOST_IDLE_MS, 0)).assertFalse();
+        expect(booster.isDisposed()).assertTrue();
+      });
+    });
+
+    // ---------- Local progress-bar repaint coalescing (Iteration 16C) ----------
+
+    describe('progressBarCoalescing', () => {
+      it('alwaysRepaintsOnBeginCompleteAndRestart', 0, () => {
+        expect(shouldUpdateProgressBar(0, 0)).assertTrue(); // next === 0
+        expect(shouldUpdateProgressBar(37, 0)).assertTrue();
+        expect(shouldUpdateProgressBar(99, 100)).assertTrue();
+        expect(shouldUpdateProgressBar(42, 100)).assertTrue();
+        // Regressions (navigation restart / redirect) repaint immediately.
+        expect(shouldUpdateProgressBar(100, 0)).assertTrue();
+        expect(shouldUpdateProgressBar(50, 40)).assertTrue();
+        expect(shouldUpdateProgressBar(1, 0)).assertTrue();
+      });
+
+      it('stepsAtLeastEightPercent', 0, () => {
+        expect(PROGRESS_BAR_MIN_STEP).assertEqual(8);
+        expect(shouldUpdateProgressBar(10, 17)).assertFalse();
+        expect(shouldUpdateProgressBar(10, 18)).assertTrue();
+        expect(shouldUpdateProgressBar(24, 25)).assertFalse();
+        expect(shouldUpdateProgressBar(30, 38)).assertTrue();
+        expect(shouldUpdateProgressBar(30, 30)).assertFalse();
+      });
+
+      it('ignoresInvalidSamplesAndClampsRange', 0, () => {
+        expect(shouldUpdateProgressBar(10, Number.NaN)).assertFalse();
+        expect(shouldUpdateProgressBar(Number.NaN, 5)).assertFalse();
+        expect(shouldUpdateProgressBar(Number.NaN, 8)).assertTrue();
+        // Out-of-range samples clamp before the step comparison.
+        expect(shouldUpdateProgressBar(-10, 5)).assertFalse();
+        expect(shouldUpdateProgressBar(120, 0)).assertTrue();
+      });
+
+      it('monotonicLoadRepaintsAtMostFifteenTimes', 0, () => {
+        let displayed: number = 0;
+        let repaints: number = 0;
+        let maxStep: number = 0;
+        for (let progress = 1; progress <= 100; progress++) {
+          if (shouldUpdateProgressBar(displayed, progress)) {
+            const step: number = progress - displayed;
+            if (step > maxStep) {
+              maxStep = step;
+            }
+            displayed = progress;
+            repaints++;
+          }
+        }
+        // The bar still lands on 100 % and never jumps more than one step.
+        expect(displayed).assertEqual(100);
+        expect(maxStep <= PROGRESS_BAR_MIN_STEP).assertTrue();
+        // 13 repaints for 100 samples: >70 % fewer local ArkUI rebuilds.
+        expect(repaints <= 15).assertTrue();
+        expect(repaints < 100 * 0.3).assertTrue();
       });
     });
 

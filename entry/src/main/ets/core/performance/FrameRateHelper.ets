@@ -12,6 +12,18 @@
  *      gesture tick; when the gesture stops the pump tears itself down and
  *      the compositor immediately relaxes to its idle frame rate.
  *
+ * Iteration 16C additions (zero-IPC 120 Hz touch window):
+ *   - The web host no longer listens to `onScroll` (per-frame ArkWeb→ArkTS
+ *     IPC) and derives the whole 120 Hz window from `onTouch` samples.
+ *   - `shouldRearmFrameBoost(touchKind, lastArmMs, nowMs)` is the pure,
+ *     ArkUI-free admission predicate: Down/Up/Cancel always arm (drag start
+ *     and inertial fling), Move samples inside
+ *     `FRAME_BOOST_REARM_COALESCE_MS` are coalesced, so a fast drag re-arms
+ *     a handful of times instead of once per frame.
+ *   - `coalescedBoostFor(ms, minRearmGapMs?)` is the booster-level variant
+ *     for callers that do not track their own arm timestamp; it forwards at
+ *     most one `boostFor` per gap and reports whether the request passed.
+ *
  * SDK verification (HarmonyOS 6 / API 26):
  *   - `ExpectedFrameRateRange { min, max, expected }` — global, since 11.
  *   - `AnimateParam.expectedFrameRateRange` — global, since 11.
@@ -46,6 +58,34 @@ export const MIN_BOOST_DURATION_MS: number = 16;
 
 /** Longest display-sync burst before the idle timeout force-relaxes. */
 export const MAX_BOOST_DURATION_MS: number = 60000;
+
+/**
+ * Numeric touch-kind codes mirroring ArkUI's `TouchType` order
+ * (`enums.d.ts`: Down = 0, Up = 1, Move = 2, Cancel = 3).
+ *
+ * The hot `<Web>.onTouch` path passes `event.type` straight into the pure
+ * predicates below, which keeps the coalescing policy 100 % unit-testable in
+ * plain Hypium without any ArkUI component context.
+ */
+export const TOUCH_KIND_DOWN: number = 0;
+export const TOUCH_KIND_UP: number = 1;
+export const TOUCH_KIND_MOVE: number = 2;
+export const TOUCH_KIND_CANCEL: number = 3;
+
+/**
+ * Fast-drag coalescing window (ms): Move samples arriving inside this gap
+ * reuse the previous boost arm instead of cancelling + recreating the idle
+ * timer, cutting `clearTimeout`/`setTimeout` churn by >95 % during a drag
+ * while the 600 ms idle window keeps the panel at 120 Hz throughout.
+ */
+export const FRAME_BOOST_REARM_COALESCE_MS: number = 250;
+
+/**
+ * Inertial-fling budget (ms) armed on touch Up / Cancel: after the finger
+ * lifts, the compositor keeps decelerating the fling for well over a second,
+ * so the pump must outlive the plain drag idle window.
+ */
+export const FRAME_BOOST_FLING_MS: number = 1600;
 
 /** Clamps a finite duration into [minValue, maxValue]; NaN/Infinity → min. */
 function clampDurationMs(value: number, minValue: number, maxValue: number): number {
@@ -82,6 +122,42 @@ export function isValidFrameRateRange(range: ExpectedFrameRateRange): boolean {
     return false;
   }
   return range.expected >= range.min && range.expected <= range.max;
+}
+
+/** True for the touch kinds that end a gesture and start the inertial fling. */
+export function isFrameBoostReleaseTouch(touchKind: number): boolean {
+  return touchKind === TOUCH_KIND_UP || touchKind === TOUCH_KIND_CANCEL;
+}
+
+/**
+ * Pure admission predicate for re-arming the 120 Hz pump from `onTouch`.
+ *
+ * - `Down`, `Up`, `Cancel` always arm immediately: Down starts the drag on
+ *   the very first frame, Up/Cancel fund the inertial fling deceleration.
+ * - `Move` arms only when at least `FRAME_BOOST_REARM_COALESCE_MS` elapsed
+ *   since the last arm, so a 120 Hz stream of move samples does not
+ *   cancel + recreate the booster's idle timeout on every frame.
+ * - `lastArmMs <= 0` means "no arm on record yet": arm immediately.
+ * - A wall clock that moved backwards re-arms instead of freezing the boost
+ *   forever (the next sample re-establishes the window).
+ * - Unknown / hover kinds never start the pump.
+ */
+export function shouldRearmFrameBoost(touchKind: number, lastArmMs: number,
+  nowMs: number): boolean {
+  if (touchKind === TOUCH_KIND_DOWN || isFrameBoostReleaseTouch(touchKind)) {
+    return true;
+  }
+  if (touchKind !== TOUCH_KIND_MOVE) {
+    return false;
+  }
+  if (lastArmMs <= 0) {
+    return true;
+  }
+  const elapsedMs: number = nowMs - lastArmMs;
+  if (elapsedMs < 0) {
+    return true;
+  }
+  return elapsedMs >= FRAME_BOOST_REARM_COALESCE_MS;
 }
 
 /**
@@ -128,7 +204,11 @@ export type DisplaySyncFrameListener = (timestampNanos: number) => void;
  * Lifecycle-safe 120 Hz `displaySync` burst controller.
  *
  * Typical gesture usage:
- *   `onTouch` / `onScroll` → `booster.boostFor(120)`
+ *   `onTouch` Down / Move    → `booster.boostFor(600)` (see
+ *                              `shouldRearmFrameBoost` for the coalesced
+ *                              Move cadence, or `coalescedBoostFor` when the
+ *                              caller does not track its own arm timestamp)
+ *   `onTouch` Up / Cancel    → `booster.boostFor(FRAME_BOOST_FLING_MS)`
  *   gesture end / page hide  → `booster.stop()` (idle timeout does it anyway)
  *   component unmount        → `booster.dispose()`
  *
@@ -143,6 +223,10 @@ export class DisplaySync120HzBooster {
   private running: boolean = false;
   private disposed: boolean = false;
   private frameListener: DisplaySyncFrameListener | null = null;
+  /** Wall-clock timestamp of the last forwarded `coalescedBoostFor` request. */
+  private lastCoalescedArmMs: number = 0;
+  /** False until the first `coalescedBoostFor` request passes through. */
+  private hasCoalescedArm: boolean = false;
 
   /** Stable arrow handler so `off('frame', handler)` matches `on(...)`. */
   private readonly frameHandler: (info: displaySync.IntervalInfo) => void =
@@ -180,6 +264,39 @@ export class DisplaySync120HzBooster {
       return;
     }
     this.armIdleTimer(sanitizeBoostDurationMs(durationMs));
+  }
+
+  /**
+   * Coalescing variant of `boostFor`: forwards at most ONE request per
+   * `minRearmGapMs` window (default `FRAME_BOOST_REARM_COALESCE_MS`), so a
+   * caller that does not track its own arm timestamp can drive this straight
+   * from a per-frame gesture callback without cancelling + recreating the
+   * idle timeout on every sample.
+   *
+   * Returns true when the request was forwarded to `boostFor` and false when
+   * it was swallowed by the coalescing window (or the booster is disposed).
+   * A non-positive / non-finite gap disables coalescing entirely — use that
+   * for touch Down / Up / Cancel, which must always arm immediately.
+   */
+  coalescedBoostFor(durationMs: number, minRearmGapMs?: number): boolean {
+    if (this.disposed) {
+      return false;
+    }
+    let gapMs: number = FRAME_BOOST_REARM_COALESCE_MS;
+    if (minRearmGapMs !== undefined) {
+      gapMs = (isFinite(minRearmGapMs) && minRearmGapMs > 0) ? minRearmGapMs : 0;
+    }
+    const nowMs: number = Date.now();
+    if (this.hasCoalescedArm) {
+      const elapsedMs: number = nowMs - this.lastCoalescedArmMs;
+      if (elapsedMs >= 0 && elapsedMs < gapMs) {
+        return false;
+      }
+    }
+    this.hasCoalescedArm = true;
+    this.lastCoalescedArmMs = nowMs;
+    this.boostFor(durationMs);
+    return true;
   }
 
   /** Stops the pump and relaxes to the compositor's idle frame rate. */
