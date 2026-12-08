@@ -3,8 +3,9 @@
  *
  * Responsibilities:
  *  1. Publish structured NotificationPayloads with per-kind SlotType,
- *     per-profile grouping, badge numbers, appMessageId dedup and a
- *     per-(profileId, sessionId, url) WantAgent carrying routing parameters.
+ *     per-profile grouping, badge numbers, appMessageId dedup and a fresh
+ *     WantAgent (validated URL + profileId + monotonic tap nonce) per
+ *     publish, so every tap is distinguishable downstream.
  *  2. Keep the legacy publishNotification(title, text, tag) API working by
  *     delegating into publishPayload().
  *  3. Deferred permission UX: ask at most once (persisted), retry only when
@@ -32,10 +33,12 @@ import { IPreferencesStore } from '../../contracts/CoreContracts';
 import {
   NotificationKind,
   NotificationPayload,
+  nextNotificationNonce,
   notificationGroupName,
   notificationHash,
   notificationIdForPayload,
-  notificationIdForSession
+  notificationIdForSession,
+  sanitizeNotificationTargetUrl
 } from './NotificationModels';
 
 /** Preference key: the user already answered the system permission dialog. */
@@ -69,7 +72,6 @@ export class AppNotificationService {
    */
   private permissionEnabled: boolean = true;
   private nextRollingId: number = ROLLING_ID_START;
-  private readonly agentCache: Map<string, WantAgent> = new Map<string, WantAgent>();
   private readonly trackedIds: Map<string, Array<number>> = new Map<string, Array<number>>();
   /**
    * Published notification id per (profileId, session-or-kind) key.
@@ -318,22 +320,30 @@ export class AppNotificationService {
   }
 
   /**
-   * Builds (and caches) one WantAgent per (profileId, sessionId, url) with
-   * `muse.*` routing parameters consumed by EntryAbility.
+   * Builds a FRESH WantAgent per publish with validated `muse.*` routing
+   * parameters consumed by EntryAbility.
+   *
+   * Deliberately not cached: a cached agent would freeze the first tap's
+   * nonce, so a later notification to the same (profileId, sessionId, url)
+   * would serialize an identical route and be swallowed by
+   * EntryAbility.onNewWant's unchanged-route guard. The notification itself
+   * still collapses by id/appMessageId, so the extra getWantAgent() call
+   * costs nothing user-visible.
    */
   private async resolveWantAgent(context: common.UIAbilityContext,
     payload: NotificationPayload, notificationId: number): Promise<WantAgent> {
-    const key: string = payload.profileId + '|' + payload.sessionId + '|' + payload.url;
-    const cached: WantAgent | undefined = this.agentCache.get(key);
-    if (cached !== undefined) {
-      return cached;
-    }
+    // Never trust the caller: re-validate the target and keep only safe
+    // routing ids/hash (OAuth codes, tokens and userinfo are stripped).
+    const safeUrl: string = sanitizeNotificationTargetUrl(payload.url);
+    const key: string = payload.profileId + '|' + payload.sessionId + '|' + safeUrl;
     const parameters: Record<string, Object> = {
       'muse.profileId': payload.profileId,
       'muse.sessionId': payload.sessionId,
-      'muse.url': payload.url,
+      'muse.url': safeUrl,
       'muse.notificationId': notificationId,
-      'muse.action': 'open'
+      'muse.action': 'open',
+      // Monotonic per publish: every tap produces a distinct route payload.
+      'muse.nonce': nextNotificationNonce()
     };
     const want: Want = {
       bundleName: context.abilityInfo.bundleName,
@@ -350,11 +360,10 @@ export class AppNotificationService {
     try {
       agent = await wantAgent.getWantAgent(info);
     } catch (err) {
-      // Rethrow unchanged: publishPayload() owns the user-facing fallback and
-      // must not cache a failed agent for this routing key.
+      // Rethrow unchanged: publishPayload() owns the user-facing fallback
+      // and there is no agent cache to poison.
       throw err as Error;
     }
-    this.agentCache.set(key, agent);
     return agent;
   }
 
