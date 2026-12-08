@@ -40,23 +40,6 @@ export function mapTransportToUi(value: NetworkTransportType): UiNetworkTranspor
   return 'unknown';
 }
 
-/** UI transport literal -> contract transport enum. */
-export function mapTransportFromUi(value: UiNetworkTransport): NetworkTransportType {
-  if (value === 'wifi') {
-    return NetworkTransportType.WIFI;
-  }
-  if (value === 'cellular') {
-    return NetworkTransportType.CELLULAR;
-  }
-  if (value === 'ethernet') {
-    return NetworkTransportType.ETHERNET;
-  }
-  if (value === 'offline') {
-    return NetworkTransportType.OFFLINE;
-  }
-  return NetworkTransportType.UNKNOWN;
-}
-
 /** Contract action -> UI action literal. */
 export function mapActionToUi(value: NetworkAutoAction): UiNetworkAutoAction {
   if (value === NetworkAutoAction.DISABLE_PROXY) {

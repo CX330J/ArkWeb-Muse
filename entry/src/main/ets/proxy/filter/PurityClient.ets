@@ -12,20 +12,14 @@
  *   score marked estimated.
  * - Per-IP cache: 30 min fresh, max 128 IPs, 429 → 3600 s backoff,
  *   semantic failure → 60 s retry, other failures → 1800 s backoff.
- * - Live fetch goes through the app's local mixed proxy (`http.createHttp()`
- *   with `usingProxy: { host, port, exclusionList }`).
  */
 
-import { http } from '@kit.NetworkKit';
-import { connection } from '@kit.NetworkKit';
 import { PuritySourceSample } from '../../contracts/ProxyContracts';
 
 /** IPure report freshness ceiling (3 h). */
 export const IPURE_MAX_REPORT_AGE_SEC = 10800;
 /** IPCECE report freshness ceiling (24 h). */
 export const IPCECE_MAX_REPORT_AGE_SEC = 86400;
-/** Cache freshness window (30 min). */
-export const CACHE_FRESH_SEC = 1800;
 /** Max cached IPs (LRU eviction). */
 export const CACHE_MAX_IPS = 128;
 /** Backoff: HTTP 429. */
@@ -330,52 +324,4 @@ export function classifyFetchFailure(statusCode: number, bodyText: string): numb
     return BACKOFF_SEMANTIC_SEC;
   }
   return BACKOFF_OTHER_SEC;
-}
-
-/**
- * Live purity fetcher. Queries go through the app's local mixed proxy so
- * the sampled exit IP is the CHAIN's egress, not the device's own.
- */
-export class PurityHttpClient {
-  private mixedPort: number;
-
-  constructor(mixedPort: number) {
-    this.mixedPort = mixedPort;
-  }
-
-  /**
-   * GET a purity endpoint through the mixed proxy; returns the body text.
-   * Throws on transport failure / non-200.
-   */
-  async fetchJson(url: string, timeoutMs: number): Promise<string> {
-    const usingProxyCfg: connection.HttpProxy = {
-      host: '127.0.0.1',
-      port: this.mixedPort,
-      exclusionList: []
-    };
-    const cfg: http.HttpRequestOptions = {
-      method: http.RequestMethod.GET,
-      connectTimeout: timeoutMs,
-      readTimeout: timeoutMs,
-      usingProxy: usingProxyCfg,
-      expectDataType: http.HttpDataType.STRING
-    };
-    const req = http.createHttp();
-    try {
-      const resp: http.HttpResponse = await req.request(url, cfg);
-      if (resp.responseCode !== 200) {
-        throw new Error('http_status_' + resp.responseCode);
-      }
-      const result = resp.result;
-      if (typeof result === 'string') {
-        return result;
-      }
-      throw new Error('unexpected_payload');
-    } catch (err) {
-      // arkts-limited-throw: rethrow a typed Error, never the raw catch value.
-      throw err as Error;
-    } finally {
-      req.destroy();
-    }
-  }
 }

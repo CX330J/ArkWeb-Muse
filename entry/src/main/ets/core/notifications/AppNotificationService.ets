@@ -54,14 +54,6 @@ const ERROR_NOTIFICATION_DISABLED: number = 1600004;
 /** System error: a notification dialog box is already displayed. */
 const ERROR_DIALOG_ALREADY_SHOWN: number = 1600013;
 
-/**
- * Stable positive 32-bit notification id for a tag (pure, unit-tested).
- * Kept for backwards compatibility; new code uses notificationIdForPayload.
- */
-export function notificationIdForTag(tag: string): number {
-  return notificationHash(tag);
-}
-
 export class AppNotificationService {
   /** In-memory guard so a denial is never re-prompted this session. */
   private permissionPrompted: boolean = false;

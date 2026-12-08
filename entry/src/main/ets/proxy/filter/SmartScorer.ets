@@ -12,7 +12,6 @@
  */
 
 import {
-  ChainAdvancedConfig,
   NodeFilterConfig,
   RegionTier,
   ScoreWeights
@@ -408,10 +407,4 @@ export function tierRank(tier: RegionTier): number {
     return 4;
   }
   return 5;
-}
-
-/** Chain-config viability re-check (used by the builder before emitting). */
-export function isChainConfigUsable(config: ChainAdvancedConfig): boolean {
-  return config.enabled && config.landing.enabled && config.landing.server.length > 0
-    && config.landing.port >= 1 && config.landing.port <= 65535;
 }

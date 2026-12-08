@@ -31,7 +31,8 @@ import {
   GROUP_PRIMARY,
   GROUP_REMOTE
 } from '../chain/ChainBuilder';
-import { AUTO_GROUP, STANDARD_EXIT_GROUP } from '../config/ConfigBuilder';
+import { AUTO_GROUP, q, STANDARD_EXIT_GROUP } from '../config/ConfigBuilder';
+import { appLogger } from '../../core/logging/SafeLogger';
 import { classifyNodeRegion } from '../filter/RegionDict';
 import {
   ParsedSubscriptionData,
@@ -312,23 +313,13 @@ export function isSubscriptionEnabled(record: SubscriptionRecord): boolean {
   return record.enabled !== false;
 }
 
-/** Quote a YAML scalar with double quotes (escape backslash, quote, breaks). */
-function quoteYamlScalar(s: string): string {
-  return '"' + s
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\n/g, '\\n')
-    .replace(/\r/g, '\\r')
-    .replace(/\t/g, '\\t') + '"';
-}
-
 /**
  * Rewrite a node block's `name` scalar in place (first occurrence only),
  * preserving indentation. The new name is ALWAYS quoted: disambiguated names
  * start with `[`, which YAML would otherwise parse as a flow sequence.
  */
 function renameNodeLines(lines: Array<string>, newName: string): Array<string> {
-  const quoted: string = quoteYamlScalar(newName);
+  const quoted: string = q(newName);
   const out: Array<string> = [];
   let replaced: boolean = false;
   for (let i = 0; i < lines.length; i++) {
@@ -1410,7 +1401,7 @@ export class Subscriptions {
     if (this.logger !== null) {
       this.logger.warn(TAG, safe);
     } else {
-      console.warn(TAG + ': ' + safe);
+      appLogger.warn(TAG, safe);
     }
   }
 }

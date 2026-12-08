@@ -93,15 +93,6 @@ function effectiveRegionCodeWithMemo(node: ProxyNode,
   return code;
 }
 
-/** Human label for the node's effective region (`其他` for unknown). */
-export function effectiveRegionLabel(node: ProxyNode): string {
-  const code: string = effectiveRegionCode(node);
-  if (code === REGION_OTHER) {
-    return node.regionLabel.length > 0 ? node.regionLabel : '其他';
-  }
-  return regionLabelOf(code);
-}
-
 /** Haystack for an ALREADY-RESOLVED region code (avoids a second classify). */
 function searchHaystackForCode(node: ProxyNode, code: string): string {
   return (node.name + ' ' + node.regionLabel + ' ' + node.type + ' ' + node.server

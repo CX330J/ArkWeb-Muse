@@ -54,7 +54,6 @@ import {
   ParsedSubscriptionData
 } from '../subscription/SubscriptionLoader';
 import { ProxyGroup, ProxyNode, ProxyMode } from '../../contracts/ProxyContracts';
-import { GroupSelectionEntry } from '../core/ProxySettings';
 
 /** Chain-mode injection payload produced by Phase 1D ChainBuilder/FallbackComposer. */
 export interface ChainConfigInjection {
@@ -99,8 +98,6 @@ export interface BuildConfigInput {
 
 /** Primary exit group name in standard mode. */
 export const STANDARD_EXIT_GROUP: string = 'Muse · 出口';
-/** Primary exit group name in chained mode. */
-export const CHAINED_EXIT_GROUP: string = 'Muse · 链式出口';
 /** Auto-select group name emitted before region groups. */
 export const AUTO_GROUP: string = 'Muse · 自动选择';
 

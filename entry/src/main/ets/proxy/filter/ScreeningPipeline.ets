@@ -20,7 +20,6 @@ import {
 } from '../../contracts/ProxyContracts';
 import { applyStaticFilters, StaticFilterReport } from './FilterEngine';
 import { CompositeScoreInput, computeCompositeScore, defaultScoreWeights, tierRank } from './SmartScorer';
-import { RegionTier } from '../../contracts/ProxyContracts';
 
 /** Default connectivity probe URL (gstatic 204, source convention). */
 export const PROBE_URL = 'https://www.gstatic.com/generate_204';
@@ -307,11 +306,6 @@ export class ScreeningPipeline {
     };
     return out;
   }
-}
-
-/** Static filter pass-through for callers that only need stage results. */
-export function runStaticScreening(nodes: Array<ProxyNode>, config: NodeFilterConfig): StaticFilterReport {
-  return applyStaticFilters(nodes, config);
 }
 
 /** Re-export for typed imports downstream (kept minimal, no cycles). */

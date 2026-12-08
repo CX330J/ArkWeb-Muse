@@ -35,11 +35,11 @@ import {
   toUserFacingProxyError,
   UiNetworkAutomationState,
   UiNetworkEnv,
-  UiNetworkAutoAction,
   UiWifiSsidRule
 } from './ProxyUiModels';
 import { CARD_RADIUS, FONT_CAPTION } from '../theme/DesignTokens';
 import { DEFAULT_LANDING_NAME } from '../../proxy/chain/ChainModel';
+import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../../proxy/core/ProxyConstants';
 import { NodeExplorerView, NodePurityEntry } from './NodeExplorerView';
 import { NetworkAutomationCard, defaultAutomationState, defaultNetworkEnv } from './NetworkAutomationCard';
 import {
@@ -248,8 +248,8 @@ export function defaultSnapshot(): ProxySnapshot {
     activeGroup: '',
     activeNode: '',
     activeDelayMs: -1,
-    mixedPort: 7890,
-    controllerPort: 9090,
+    mixedPort: DEFAULT_MIXED_PORT,
+    controllerPort: DEFAULT_CONTROLLER_PORT,
     traffic: defaultTraffic(),
     attribution: defaultAttribution(),
     lastError: ''

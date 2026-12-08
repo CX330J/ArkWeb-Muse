@@ -27,6 +27,7 @@ import {
   RegionMatch
 } from '../../contracts/ProxyContracts';
 import { classifyNodeRegion } from '../filter/RegionDict';
+import { q } from '../config/ConfigBuilder';
 
 interface ProviderPayload {
   name: string;
@@ -276,16 +277,6 @@ function isPlaceholderServer(server: string): boolean {
 function isRoutableNode(server: string, port: number): boolean {
   return server.trim().length > 0 && !isPlaceholderServer(server) &&
     port > 0 && port <= 65535;
-}
-
-/** Quote a YAML scalar (double quotes + the escapes parseYaml decodes). */
-function quoteYamlScalar(s: string): string {
-  return '"' + s
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\n/g, '\\n')
-    .replace(/\r/g, '\\r')
-    .replace(/\t/g, '\\t') + '"';
 }
 
 /** Percent-decode a URI component (identity on malformed escapes). */
@@ -571,10 +562,10 @@ function parseProxyUri(rest: string): ParsedProxyUri {
     body = body.substring(0, hash);
   }
   let query: string = '';
-  const q: number = body.indexOf('?');
-  if (q >= 0) {
-    query = body.substring(q + 1);
-    body = body.substring(0, q);
+  const queryIdx: number = body.indexOf('?');
+  if (queryIdx >= 0) {
+    query = body.substring(queryIdx + 1);
+    body = body.substring(0, queryIdx);
   }
   const slash: number = body.indexOf('/');
   if (slash >= 0) {
@@ -628,11 +619,11 @@ function appendWsOpts(lines: Array<string>, path: string, host: string): void {
   lines.push('  network: ws');
   lines.push('  ws-opts:');
   if (path.length > 0) {
-    lines.push('    path: ' + quoteYamlScalar(path));
+    lines.push('    path: ' + q(path));
   }
   if (host.length > 0) {
     lines.push('    headers:');
-    lines.push('      Host: ' + quoteYamlScalar(host));
+    lines.push('      Host: ' + q(host));
   }
 }
 
@@ -653,9 +644,9 @@ function buildSsProxy(uri: string): Array<string> {
     name = decodeUriText(rest.substring(hash + 1)).trim();
     rest = rest.substring(0, hash);
   }
-  const q: number = rest.indexOf('?');
-  if (q >= 0) {
-    rest = rest.substring(0, q);
+  const queryIdx: number = rest.indexOf('?');
+  if (queryIdx >= 0) {
+    rest = rest.substring(0, queryIdx);
   }
   let userInfo: string = '';
   let hostPort: string = rest;
@@ -692,12 +683,12 @@ function buildSsProxy(uri: string): Array<string> {
   if (!parsed.ok || !isRoutableNode(parsed.host, parsed.port)) {
     return lines;
   }
-  lines.push('- name: ' + quoteYamlScalar(name.length > 0 ? name : uriDisplayName(parsed)));
+  lines.push('- name: ' + q(name.length > 0 ? name : uriDisplayName(parsed)));
   lines.push('  type: ss');
-  lines.push('  server: ' + quoteYamlScalar(parsed.host));
+  lines.push('  server: ' + q(parsed.host));
   lines.push('  port: ' + parsed.port.toString());
-  lines.push('  cipher: ' + quoteYamlScalar(cipher));
-  lines.push('  password: ' + quoteYamlScalar(password));
+  lines.push('  cipher: ' + q(cipher));
+  lines.push('  password: ' + q(password));
   lines.push('  udp: true');
   return lines;
 }
@@ -732,13 +723,13 @@ function buildVmessProxy(uri: string): Array<string> {
   const name: string = json.ps !== undefined && json.ps.trim().length > 0
     ? json.ps.trim() : server + ':' + port.toString();
   const aid: number = json.aid !== undefined ? parseInt(json.aid.toString(), 10) : 0;
-  lines.push('- name: ' + quoteYamlScalar(name));
+  lines.push('- name: ' + q(name));
   lines.push('  type: vmess');
-  lines.push('  server: ' + quoteYamlScalar(server));
+  lines.push('  server: ' + q(server));
   lines.push('  port: ' + port.toString());
-  lines.push('  uuid: ' + quoteYamlScalar(uuid));
+  lines.push('  uuid: ' + q(uuid));
   lines.push('  alterId: ' + (isNaN(aid) ? '0' : aid.toString()));
-  lines.push('  cipher: ' + quoteYamlScalar(json.scy !== undefined && json.scy.length > 0
+  lines.push('  cipher: ' + q(json.scy !== undefined && json.scy.length > 0
     ? json.scy : 'auto'));
   lines.push('  udp: true');
   const network: string = json.net !== undefined ? json.net.toLowerCase() : '';
@@ -754,7 +745,7 @@ function buildVmessProxy(uri: string): Array<string> {
     lines.push('  tls: true');
     const sni: string = json.sni !== undefined && json.sni.length > 0 ? json.sni : host;
     if (sni.length > 0) {
-      lines.push('  servername: ' + quoteYamlScalar(sni));
+      lines.push('  servername: ' + q(sni));
     }
   }
   return lines;
@@ -771,18 +762,18 @@ function buildVlessProxy(uri: string): Array<string> {
   const query: UriQuery = parseUriQuery(parsed.query);
   const security: string = queryValue(query, 'security').toLowerCase();
   const network: string = queryValue(query, 'type').toLowerCase();
-  lines.push('- name: ' + quoteYamlScalar(uriDisplayName(parsed)));
+  lines.push('- name: ' + q(uriDisplayName(parsed)));
   lines.push('  type: vless');
-  lines.push('  server: ' + quoteYamlScalar(parsed.host));
+  lines.push('  server: ' + q(parsed.host));
   lines.push('  port: ' + parsed.port.toString());
-  lines.push('  uuid: ' + quoteYamlScalar(parsed.userInfo));
+  lines.push('  uuid: ' + q(parsed.userInfo));
   lines.push('  udp: true');
   if (security === 'tls' || security === 'reality') {
     lines.push('  tls: true');
     const sni: string = queryValue(query, 'sni').length > 0
       ? queryValue(query, 'sni') : queryValue(query, 'host');
     if (sni.length > 0) {
-      lines.push('  servername: ' + quoteYamlScalar(sni));
+      lines.push('  servername: ' + q(sni));
     }
     if (queryFlag(query, 'allowInsecure')) {
       lines.push('  skip-cert-verify: true');
@@ -795,7 +786,7 @@ function buildVlessProxy(uri: string): Array<string> {
   }
   const flow: string = queryValue(query, 'flow');
   if (flow.length > 0) {
-    lines.push('  flow: ' + quoteYamlScalar(flow));
+    lines.push('  flow: ' + q(flow));
   }
   return lines;
 }
@@ -811,13 +802,13 @@ function buildTrojanProxy(uri: string): Array<string> {
   const query: UriQuery = parseUriQuery(parsed.query);
   const sni: string = queryValue(query, 'sni').length > 0
     ? queryValue(query, 'sni') : queryValue(query, 'peer');
-  lines.push('- name: ' + quoteYamlScalar(uriDisplayName(parsed)));
+  lines.push('- name: ' + q(uriDisplayName(parsed)));
   lines.push('  type: trojan');
-  lines.push('  server: ' + quoteYamlScalar(parsed.host));
+  lines.push('  server: ' + q(parsed.host));
   lines.push('  port: ' + parsed.port.toString());
-  lines.push('  password: ' + quoteYamlScalar(parsed.userInfo));
+  lines.push('  password: ' + q(parsed.userInfo));
   if (sni.length > 0) {
-    lines.push('  sni: ' + quoteYamlScalar(sni));
+    lines.push('  sni: ' + q(sni));
   }
   if (queryFlag(query, 'allowInsecure')) {
     lines.push('  skip-cert-verify: true');

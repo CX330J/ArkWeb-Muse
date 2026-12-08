@@ -848,20 +848,6 @@ export function actionLabel(action: UiNetworkAutoAction): string {
   return '保持';
 }
 
-/** Human label for an SSID match mode. */
-export function matchModeLabel(mode: UiSsidMatchMode): string {
-  if (mode === 'exact') {
-    return '精确';
-  }
-  if (mode === 'prefix') {
-    return '前缀';
-  }
-  if (mode === 'contains') {
-    return '包含';
-  }
-  return '通配符';
-}
-
 /** Builds the live network pill text for the automation header. */
 export function networkPillText(env: UiNetworkEnv): string {
   if (env.transport === 'wifi') {

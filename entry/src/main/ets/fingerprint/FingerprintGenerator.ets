@@ -29,8 +29,6 @@ import {
   getUsTimezoneOffsetMinutes
 } from './UsPersonaPresets';
 
-const TAG: string = 'FingerprintGenerator';
-
 /**
  * GREASE brand strings rotated by chromeMajor % 3 (Chromium algorithm).
  * Real Chrome rotates among 'Not A;Brand', 'Not(A:Brand', 'Not?A:Brand'

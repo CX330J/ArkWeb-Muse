@@ -6,7 +6,7 @@
  * generous touch targets. Pure helpers only (no UI state) so unit tests and
  * sibling workers can import them without pulling in components.
  */
-import { ProxyMode, ProxyRuntimeState } from '../../contracts/ProxyContracts';
+import { ProxyRuntimeState } from '../../contracts/ProxyContracts';
 
 /** Complete light/dark palette for all Muse shell surfaces. */
 export interface Palette {
@@ -142,15 +142,4 @@ export function proxyStateLabel(state: ProxyRuntimeState): string {
     return '异常';
   }
   return '未开启';
-}
-
-/** Compact Chinese label for a proxy routing mode. */
-export function proxyModeLabel(mode: ProxyMode): string {
-  if (mode === ProxyMode.CHAINED) {
-    return '链式代理';
-  }
-  if (mode === ProxyMode.STANDARD) {
-    return '普通代理';
-  }
-  return '直连';
 }

@@ -19,9 +19,7 @@ import {
 } from '../../contracts/ProxyContracts';
 import {
   classifyNodeRegion,
-  REGION_OTHER,
-  REASON_AMBIGUOUS,
-  REASON_UNRECOGNIZED
+  REGION_OTHER
 } from './RegionDict';
 
 /** Reason strings emitted for dropped nodes (stable, unit-tested). */

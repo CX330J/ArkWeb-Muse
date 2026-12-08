@@ -80,14 +80,6 @@ const POPUP_ACCEPT_LANGUAGE: string = 'en-US,en;q=0.9';
 const POPUP_BF_CACHE_SIZE: number = 4;
 const POPUP_BF_CACHE_TTL_SEC: number = 300;
 
-/** Host-supplied identity of the popup (what to show in the top bar). */
-export interface OAuthPopupDescriptor {
-  /** Absolute URL the popup was opened with (event.targetUrl). */
-  url: string;
-  /** Optional page title; falls back to the compact host name. */
-  title: string;
-}
-
 @Component
 export struct WebOAuthSheet {
   /**

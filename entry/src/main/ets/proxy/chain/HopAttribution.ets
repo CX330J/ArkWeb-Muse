@@ -22,8 +22,7 @@ import { HopAttributionResult, HopAttributionStatus } from '../../contracts/Prox
  */
 export type HopProbeFn = (name: string) => Promise<number>;
 
-/** Sentinel values of the injectable probe. */
-export const PROBE_FAIL = -1;
+/** Sentinel value of the injectable probe: device-offline detection. */
 export const PROBE_OFFLINE = -2;
 
 /**
