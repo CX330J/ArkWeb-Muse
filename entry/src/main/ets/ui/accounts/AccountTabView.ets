@@ -14,17 +14,14 @@ import {
 } from '../../contracts/ProfileContracts';
 import {
   Palette,
-  SPACE_XS,
   SPACE_SM,
   SPACE_MD,
   SPACE_LG,
-  SPACE_XL,
   RADIUS_SM,
   RADIUS_MD,
   RADIUS_PILL,
   CARD_RADIUS,
   CARD_BORDER,
-  FONT_CAPTION,
   FONT_BODY_SM,
   WEIGHT_MEDIUM,
   WEIGHT_SEMI,
@@ -121,6 +118,8 @@ export struct AccountTabView {
       if (this.disposed) {
         return;
       }
+      // The rename bar is a ListItem right after the status strip (index 1),
+      // so index 0 reveals it directly beneath the fixed top action bar.
       try {
         this.listScroller.scrollToIndex(0);
       } catch (err) {
@@ -178,6 +177,15 @@ export struct AccountTabView {
 
   private palette(): Palette {
     return getPalette(this.isDark);
+  }
+
+  /**
+   * Link-style accent that keeps WCAG AA on the elevated strip in BOTH
+   * themes. The dark-mode accent `#3B82F6` only reaches ~3.9:1 on
+   * bgElevated, so dark mode uses a lighter step of the same blue ramp.
+   */
+  private linkAccent(): string {
+    return this.isDark ? '#93C5FD' : this.palette().accent;
   }
 
   private isSwitchInProgress(): boolean {
@@ -263,56 +271,109 @@ export struct AccountTabView {
   }
 
   /**
-   * Ultra-slim isolation status strip (34vp) — replaces the old multi-row
-   * shield card that ate half of the half-screen sheet.
+   * Slim isolation status strip (30vp) — replaces the old multi-row shield
+   * card that ate half of the half-screen sheet. The strip doubles as the
+   * 指纹自检 entry so the top action bar can stay a clean two-button row.
    */
   @Builder
   private statusStrip() {
     Row() {
       Text(this.isolationHealthy() ? '✓' : '!')
-        .fontSize(FONT_CAPTION)
+        .fontSize(12)
         .fontWeight(WEIGHT_BOLD)
         .fontColor(this.isolationHealthy() ? this.palette().success : this.palette().warning)
 
       Text('独立会话 · 美区移动指纹 · 防泄漏')
-        .fontSize(FONT_CAPTION)
+        .fontSize(12)
         .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.palette().textSecondary)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
-        .margin({ left: SPACE_XS })
+        .margin({ left: SPACE_SM })
+
+      Text('自检 ›')
+        .fontSize(12)
+        .fontWeight(WEIGHT_MEDIUM)
+        .fontColor(this.linkAccent())
+        .maxLines(1)
+        .margin({ left: SPACE_SM })
     }
     .width('100%')
-    .height(32)
+    .height(30)
     .padding({ left: SPACE_MD, right: SPACE_MD })
     .borderRadius(RADIUS_PILL)
     .backgroundColor(this.palette().bgElevated)
     .alignItems(VerticalAlign.Center)
-    .accessibilityText('隔离防护状态，' + (this.isolationHealthy() ? '全部正常' : '存在异常'))
+    // 30vp visual, 44vp touch band (7vp above/below).
+    .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+    .onClick(() => {
+      this.onOpenSelfTest();
+    })
+    .accessibilityText('隔离防护状态，' + (this.isolationHealthy() ? '全部正常' : '存在异常')
+      + '，点击打开指纹自检')
   }
 
   @Builder
   private switchBanner() {
     Row() {
       Text('⏳')
-        .fontSize(FONT_BODY_SM)
+        .fontSize(12)
       Text(this.switchProgress.message)
-        .fontSize(FONT_CAPTION)
+        .fontSize(12)
         .fontWeight(WEIGHT_MEDIUM)
-        .fontColor(this.palette().accent)
+        .fontColor(this.linkAccent())
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .margin({ left: SPACE_SM })
         .layoutWeight(1)
     }
     .width('100%')
-    .height(32)
+    .height(30)
     .padding({ left: SPACE_MD, right: SPACE_MD })
     .borderRadius(RADIUS_SM)
     .backgroundColor(this.palette().bgElevated)
     .alignItems(VerticalAlign.Center)
     .accessibilityText('切换进度 ' + this.switchProgress.message)
+  }
+
+  /** One compact 36vp top action bar: 新建账号 (primary) + 无痕浏览. */
+  @Builder
+  private topActionBar() {
+    Row({ space: SPACE_SM }) {
+      Button('＋ 新建账号')
+        .fontSize(FONT_BODY_SM)
+        .fontWeight(WEIGHT_SEMI)
+        .fontColor('#FFFFFF')
+        .backgroundColor(this.palette().accent)
+        .height(36)
+        .borderRadius(RADIUS_MD)
+        .layoutWeight(1)
+        .padding({ left: 0, right: 0 })
+        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+        .enabled(!this.createBusy)
+        .onClick(() => {
+          this.handleCreateProfile();
+        })
+        .accessibilityText('新建独立美区账号')
+
+      Button('无痕浏览')
+        .fontSize(FONT_BODY_SM)
+        .fontWeight(WEIGHT_MEDIUM)
+        .fontColor(this.palette().textPrimary)
+        .backgroundColor(this.palette().bgElevated)
+        .height(36)
+        .borderRadius(RADIUS_MD)
+        .layoutWeight(1)
+        .padding({ left: 0, right: 0 })
+        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+        .border({ width: CARD_BORDER, color: this.palette().border })
+        .onClick(() => {
+          this.onOpenIncognito();
+        })
+        .accessibilityText('打开无痕会话')
+    }
+    .width('100%')
   }
 
   @Builder
@@ -383,8 +444,15 @@ export struct AccountTabView {
 
   build() {
     Column() {
+      // --- Fixed compact top action bar (36vp): always reachable ---
+      Column() {
+        this.topActionBar()
+      }
+      .width('100%')
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: 10, bottom: 2 })
+
       List({ space: 8, scroller: this.listScroller }) {
-        // --- Ultra-slim isolation status strip ---
+        // --- Slim isolation status strip (carries the 自检 entry) ---
         ListItem() {
           this.statusStrip()
         }
@@ -430,7 +498,7 @@ export struct AccountTabView {
           ListItem() {
             Text('暂无账号')
               .fontSize(FONT_BODY_SM)
-              .fontColor(this.palette().textMuted)
+              .fontColor(this.palette().textTertiary)
               .width('100%')
               .textAlign(TextAlign.Center)
               .margin({ top: SPACE_LG })
@@ -447,59 +515,7 @@ export struct AccountTabView {
       })
       .width('100%')
       .layoutWeight(1)
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: 12, bottom: SPACE_XL })
-
-      // --- Bottom action bar: 3 equal buttons, 无痕 always visible ---
-      Row() {
-        Button('＋ 新建账号')
-          .fontSize(FONT_BODY_SM)
-          .fontWeight(WEIGHT_SEMI)
-          .fontColor('#FFFFFF')
-          .backgroundColor(this.palette().accent)
-          .height(44)
-          .borderRadius(RADIUS_MD)
-          .layoutWeight(1)
-          .padding({ left: 0, right: 0 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .enabled(!this.createBusy)
-          .onClick(() => {
-            this.handleCreateProfile();
-          })
-          .accessibilityText('新建独立美区账号')
-
-        Button('无痕')
-          .fontSize(FONT_BODY_SM)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(this.palette().textPrimary)
-          .backgroundColor(this.palette().bgElevated)
-          .height(44)
-          .borderRadius(RADIUS_MD)
-          .layoutWeight(1)
-          .padding({ left: 0, right: 0 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .margin({ left: SPACE_SM })
-          .onClick(() => {
-            this.onOpenIncognito();
-          })
-          .accessibilityText('打开无痕会话')
-
-        Button('指纹自检')
-          .fontSize(FONT_BODY_SM)
-          .fontColor(this.palette().textPrimary)
-          .backgroundColor(this.palette().bgElevated)
-          .height(44)
-          .borderRadius(RADIUS_MD)
-          .layoutWeight(1)
-          .padding({ left: 0, right: 0 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .margin({ left: SPACE_SM })
-          .onClick(() => {
-            this.onOpenSelfTest();
-          })
-          .accessibilityText('打开指纹自检页')
-      }
-      .width('100%')
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_SM, bottom: 12 })
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: 6, bottom: SPACE_LG })
     }
     .width('100%')
     .height('100%')

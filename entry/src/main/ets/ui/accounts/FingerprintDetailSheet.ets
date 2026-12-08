@@ -45,7 +45,6 @@ import {
   RADIUS_SM,
   RADIUS_MD,
   RADIUS_PILL,
-  FONT_CAPTION,
   FONT_BODY_SM,
   FONT_BODY,
   WEIGHT_MEDIUM,
@@ -103,9 +102,13 @@ const CHROME_FULL_VERSION_PATTERN: RegExp = new RegExp('^\\d+(\\.\\d+){1,3}$');
 
 /** Compact layout constants for the sheet. */
 const CARD_RADIUS: number = 16;
+const CARD_PADDING: number = 14;
+const SECTION_GAP: number = 10;
 const FIELD_HEIGHT: number = 36;
 const SEGMENT_HEIGHT: number = 30;
 const ACTION_HEIGHT: number = 38;
+/** Label size for key/value rows — 12fp keeps every caption crisp. */
+const FONT_LABEL: number = 12;
 const PRIMARY_ACTION_BLUE: string = '#2563EB';
 
 /** Hardware segmented-picker option sets (all real navigator values). */
@@ -598,8 +601,8 @@ export struct FingerprintDetailSheet {
         .layoutWeight(1)
       if (hintText !== '') {
         Text(hintText)
-          .fontSize(FONT_CAPTION)
-          .fontColor(this.palette().textMuted)
+          .fontSize(FONT_LABEL)
+          .fontColor(this.palette().textTertiary)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .margin({ left: SPACE_SM })
@@ -612,8 +615,10 @@ export struct FingerprintDetailSheet {
   @Builder
   private fieldLabel(labelText: string) {
     Text(labelText)
-      .fontSize(FONT_CAPTION)
+      .fontSize(FONT_LABEL)
       .fontColor(this.palette().textSecondary)
+      .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
       .margin({ bottom: SPACE_XS })
   }
 
@@ -622,13 +627,13 @@ export struct FingerprintDetailSheet {
     Column() {
       Row() {
         Text(this.profile.badgeText)
-          .fontSize(FONT_BODY_SM)
+          .fontSize(13)
           .fontWeight(WEIGHT_BOLD)
           .fontColor('#FFFFFF')
           .textAlign(TextAlign.Center)
-          .width(36)
-          .height(36)
-          .borderRadius(18)
+          .width(32)
+          .height(32)
+          .borderRadius(16)
           .backgroundColor(this.profile.accentColor)
           .accessibilityText('账号徽标 ' + this.profile.badgeText)
 
@@ -640,11 +645,11 @@ export struct FingerprintDetailSheet {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(this.summaryLine())
-            .fontSize(FONT_CAPTION)
+            .fontSize(FONT_LABEL)
             .fontColor(this.palette().textSecondary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .margin({ top: 2 })
+            .margin({ top: 1 })
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -655,26 +660,26 @@ export struct FingerprintDetailSheet {
 
       Row() {
         Text('FP #' + this.hashPreview())
-          .fontSize(FONT_CAPTION)
+          .fontSize(FONT_LABEL)
           .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textSecondary)
         Text('强制美区移动端 · 不可切桌面')
-          .fontSize(FONT_CAPTION)
-          .fontColor(this.palette().textMuted)
+          .fontSize(FONT_LABEL)
+          .fontColor(this.palette().textTertiary)
           .margin({ left: SPACE_SM })
           .layoutWeight(1)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       .width('100%')
-      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+      .padding({ left: 10, right: 10, top: 5, bottom: 5 })
       .borderRadius(RADIUS_PILL)
       .backgroundColor(this.palette().bgElevated)
-      .margin({ top: SPACE_MD })
+      .margin({ top: SECTION_GAP })
       .alignItems(VerticalAlign.Center)
     }
     .width('100%')
-    .padding(SPACE_LG)
+    .padding(CARD_PADDING)
     .borderRadius(CARD_RADIUS)
     .backgroundColor(this.palette().bgCard)
     .border({ width: 0.5, color: this.palette().border })
@@ -717,11 +722,11 @@ export struct FingerprintDetailSheet {
       .scrollable(ScrollDirection.Horizontal)
       .scrollBar(BarState.Off)
       .width('100%')
-      .margin({ top: SPACE_MD })
+      .margin({ top: SECTION_GAP })
       .align(Alignment.Start)
     }
     .width('100%')
-    .padding(SPACE_LG)
+    .padding(CARD_PADDING)
     .borderRadius(CARD_RADIUS)
     .backgroundColor(this.palette().bgCard)
     .border({ width: 0.5, color: this.palette().border })
@@ -778,7 +783,7 @@ export struct FingerprintDetailSheet {
         .layoutWeight(1)
       }
       .width('100%')
-      .margin({ top: SPACE_MD })
+      .margin({ top: SECTION_GAP })
       .alignItems(VerticalAlign.Bottom)
 
       // --- US timezone: horizontal scrollable chip strip (never overflows) ---
@@ -820,13 +825,13 @@ export struct FingerprintDetailSheet {
       }
       .alignItems(HorizontalAlign.Start)
       .width('100%')
-      .margin({ top: SPACE_MD })
+      .margin({ top: SECTION_GAP })
 
       // --- Runtime proof: standard offset + Intl zone stay in lockstep ---
       Text('标准偏移 ' + getUsTimezoneOffsetMinutes(this.draftTimezone).toString() +
         ' 分钟（夏令时自动切换）· Intl = ' + this.draftTimezone)
-        .fontSize(FONT_CAPTION)
-        .fontColor(this.palette().textMuted)
+        .fontSize(FONT_LABEL)
+        .fontColor(this.palette().textTertiary)
         .maxLines(2)
         .width('100%')
         .margin({ top: SPACE_SM })
@@ -834,11 +839,11 @@ export struct FingerprintDetailSheet {
       // --- Locked locale badge ---
       Row() {
         Text('语言 / 地区')
-          .fontSize(FONT_CAPTION)
+          .fontSize(FONT_LABEL)
           .fontColor(this.palette().textSecondary)
           .layoutWeight(1)
         Text('🔒 en-US · en · q=0.9')
-          .fontSize(FONT_CAPTION)
+          .fontSize(FONT_LABEL)
           .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textPrimary)
           .padding({ left: 8, right: 8, top: 3, bottom: 3 })
@@ -846,11 +851,11 @@ export struct FingerprintDetailSheet {
           .backgroundColor(this.palette().bgElevated)
       }
       .width('100%')
-      .margin({ top: SPACE_MD })
+      .margin({ top: SECTION_GAP })
       .alignItems(VerticalAlign.Center)
     }
     .width('100%')
-    .padding(SPACE_LG)
+    .padding(CARD_PADDING)
     .borderRadius(CARD_RADIUS)
     .backgroundColor(this.palette().bgCard)
     .border({ width: 0.5, color: this.palette().border })
@@ -864,8 +869,9 @@ export struct FingerprintDetailSheet {
       // --- CPU 核心 ---
       Row() {
         Text('CPU 核心')
-          .fontSize(FONT_CAPTION)
+          .fontSize(FONT_LABEL)
           .fontColor(this.palette().textSecondary)
+          .maxLines(1)
           .width(76)
         Row({ space: 6 }) {
           ForEach(CORES_OPTIONS, (option: number) => {
@@ -893,14 +899,15 @@ export struct FingerprintDetailSheet {
         .layoutWeight(1)
       }
       .width('100%')
-      .margin({ top: SPACE_MD })
+      .margin({ top: SECTION_GAP })
       .alignItems(VerticalAlign.Center)
 
       // --- 设备内存 ---
       Row() {
         Text('设备内存')
-          .fontSize(FONT_CAPTION)
+          .fontSize(FONT_LABEL)
           .fontColor(this.palette().textSecondary)
+          .maxLines(1)
           .width(76)
         Row({ space: 6 }) {
           ForEach(MEMORY_OPTIONS, (option: number) => {
@@ -934,8 +941,9 @@ export struct FingerprintDetailSheet {
       // --- 触控点数 ---
       Row() {
         Text('触控点数')
-          .fontSize(FONT_CAPTION)
+          .fontSize(FONT_LABEL)
           .fontColor(this.palette().textSecondary)
+          .maxLines(1)
           .width(76)
         Row({ space: 6 }) {
           ForEach(TOUCH_OPTIONS, (option: number) => {
@@ -969,7 +977,7 @@ export struct FingerprintDetailSheet {
       Divider()
         .color(this.palette().border)
         .strokeWidth(0.5)
-        .margin({ top: SPACE_MD, bottom: SPACE_XS })
+        .margin({ top: SECTION_GAP, bottom: SPACE_XS })
 
       // --- Real JS-enforced protection switches ---
       Row() {
@@ -985,7 +993,7 @@ export struct FingerprintDetailSheet {
           .accessibilityText('Canvas 2D 噪声')
       }
       .width('100%')
-      .height(40)
+      .height(36)
       .alignItems(VerticalAlign.Center)
 
       Divider().color(this.palette().border).strokeWidth(0.5)
@@ -1003,7 +1011,7 @@ export struct FingerprintDetailSheet {
           .accessibilityText('WebGL 噪声')
       }
       .width('100%')
-      .height(40)
+      .height(36)
       .alignItems(VerticalAlign.Center)
 
       Divider().color(this.palette().border).strokeWidth(0.5)
@@ -1021,7 +1029,7 @@ export struct FingerprintDetailSheet {
           .accessibilityText('AudioContext 噪声')
       }
       .width('100%')
-      .height(40)
+      .height(36)
       .alignItems(VerticalAlign.Center)
 
       Divider().color(this.palette().border).strokeWidth(0.5)
@@ -1039,7 +1047,7 @@ export struct FingerprintDetailSheet {
           .accessibilityText('ClientRects 噪声')
       }
       .width('100%')
-      .height(40)
+      .height(36)
       .alignItems(VerticalAlign.Center)
 
       Divider().color(this.palette().border).strokeWidth(0.5)
@@ -1057,7 +1065,7 @@ export struct FingerprintDetailSheet {
           .accessibilityText('WebRTC 防真实 IP 泄漏')
       }
       .width('100%')
-      .height(40)
+      .height(36)
       .alignItems(VerticalAlign.Center)
 
       Divider().color(this.palette().border).strokeWidth(0.5)
@@ -1075,17 +1083,17 @@ export struct FingerprintDetailSheet {
           .accessibilityText('隐藏 WebView 特征')
       }
       .width('100%')
-      .height(40)
+      .height(36)
       .alignItems(VerticalAlign.Center)
 
       Text('以上开关均由 document-start 脚本注入生效；WebGL 噪声同时控制 GPU 厂商/渲染器伪装。')
-        .fontSize(FONT_CAPTION)
-        .fontColor(this.palette().textMuted)
+        .fontSize(FONT_LABEL)
+        .fontColor(this.palette().textTertiary)
         .width('100%')
         .margin({ top: SPACE_SM })
     }
     .width('100%')
-    .padding(SPACE_LG)
+    .padding(CARD_PADDING)
     .borderRadius(CARD_RADIUS)
     .backgroundColor(this.palette().bgCard)
     .border({ width: 0.5, color: this.palette().border })
@@ -1101,11 +1109,11 @@ export struct FingerprintDetailSheet {
           .fontColor(this.palette().textPrimary)
           .layoutWeight(1)
         Text(this.advancedExpanded ? '收起 ▴' : '展开 ▾')
-          .fontSize(FONT_CAPTION)
+          .fontSize(FONT_LABEL)
           .fontColor(this.palette().textSecondary)
       }
       .width('100%')
-      .height(40)
+      .height(36)
       .alignItems(VerticalAlign.Center)
       .onClick((): void => {
         this.advancedExpanded = !this.advancedExpanded;
@@ -1175,7 +1183,7 @@ export struct FingerprintDetailSheet {
         }
         .alignItems(HorizontalAlign.Start)
         .width('100%')
-        .margin({ top: SPACE_MD })
+        .margin({ top: SECTION_GAP })
 
         // --- Chrome version (drives UA + Sec-CH-UA brands) ---
         Column() {
@@ -1196,13 +1204,13 @@ export struct FingerprintDetailSheet {
             })
             .accessibilityText('Chrome 完整版本')
           Text('主版本 ' + this.draftChromeMajor.toString() + ' · Sec-CH-UA 品牌已同步')
-            .fontSize(FONT_CAPTION)
-            .fontColor(this.palette().textMuted)
+            .fontSize(FONT_LABEL)
+            .fontColor(this.palette().textTertiary)
             .margin({ top: SPACE_XS })
         }
         .alignItems(HorizontalAlign.Start)
         .width('100%')
-        .margin({ top: SPACE_MD })
+        .margin({ top: SECTION_GAP })
 
         // --- WebGL vendor / renderer ---
         Column() {
@@ -1222,7 +1230,7 @@ export struct FingerprintDetailSheet {
         }
         .alignItems(HorizontalAlign.Start)
         .width('100%')
-        .margin({ top: SPACE_MD })
+        .margin({ top: SECTION_GAP })
 
         Column() {
           this.fieldLabel('WebGL Renderer')
@@ -1241,7 +1249,7 @@ export struct FingerprintDetailSheet {
         }
         .alignItems(HorizontalAlign.Start)
         .width('100%')
-        .margin({ top: SPACE_MD })
+        .margin({ top: SECTION_GAP })
 
         // --- User-Agent: auto-sync switch + custom editor ---
         Row() {
@@ -1260,14 +1268,14 @@ export struct FingerprintDetailSheet {
             .accessibilityText('自动按机型同步 UA')
         }
         .width('100%')
-        .height(40)
-        .margin({ top: SPACE_MD })
+        .height(36)
+        .margin({ top: SECTION_GAP })
         .alignItems(VerticalAlign.Center)
 
         if (this.autoSyncUa) {
           Text(this.autoUaPreview())
-            .fontSize(FONT_CAPTION)
-            .fontColor(this.palette().textMuted)
+            .fontSize(FONT_LABEL)
+            .fontColor(this.palette().textTertiary)
             .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
@@ -1278,7 +1286,7 @@ export struct FingerprintDetailSheet {
           Column() {
             this.fieldLabel('自定义 User-Agent')
             TextArea({ text: this.draftUserAgent, placeholder: '输入完整移动端 User-Agent' })
-              .fontSize(FONT_CAPTION)
+              .fontSize(FONT_LABEL)
               .fontColor(this.palette().textPrimary)
               .placeholderColor(this.palette().textMuted)
               .backgroundColor(this.palette().bgElevated)
@@ -1296,10 +1304,10 @@ export struct FingerprintDetailSheet {
           if (this.currentUaWarning() !== '') {
             Row() {
               Text('⚠')
-                .fontSize(FONT_CAPTION)
+                .fontSize(FONT_LABEL)
                 .fontColor(this.palette().warning)
               Text(this.currentUaWarning())
-                .fontSize(FONT_CAPTION)
+                .fontSize(FONT_LABEL)
                 .fontColor(this.palette().warning)
                 .layoutWeight(1)
                 .margin({ left: SPACE_SM })
@@ -1331,7 +1339,7 @@ export struct FingerprintDetailSheet {
               })
               .accessibilityText('噪声种子')
             Button('换种子')
-              .fontSize(FONT_CAPTION)
+              .fontSize(FONT_LABEL)
               .fontWeight(WEIGHT_MEDIUM)
               .fontColor(this.palette().textPrimary)
               .backgroundColor(this.palette().bgElevated)
@@ -1348,11 +1356,11 @@ export struct FingerprintDetailSheet {
         }
         .alignItems(HorizontalAlign.Start)
         .width('100%')
-        .margin({ top: SPACE_MD })
+        .margin({ top: SECTION_GAP })
       }
     }
     .width('100%')
-    .padding(SPACE_LG)
+    .padding(CARD_PADDING)
     .borderRadius(CARD_RADIUS)
     .backgroundColor(this.palette().bgCard)
     .border({ width: 0.5, color: this.palette().border })
@@ -1362,17 +1370,17 @@ export struct FingerprintDetailSheet {
   private errorBanner() {
     Column() {
       Text('无法保存，请修正以下问题')
-        .fontSize(FONT_CAPTION)
+        .fontSize(FONT_LABEL)
         .fontWeight(WEIGHT_SEMI)
         .fontColor(this.palette().danger)
         .width('100%')
       ForEach(this.saveErrors, (errorText: string, index: number) => {
         Row() {
           Text('·')
-            .fontSize(FONT_CAPTION)
+            .fontSize(FONT_LABEL)
             .fontColor(this.palette().danger)
           Text(errorText)
-            .fontSize(FONT_CAPTION)
+            .fontSize(FONT_LABEL)
             .fontColor(this.palette().danger)
             .layoutWeight(1)
             .margin({ left: SPACE_XS })
@@ -1449,7 +1457,7 @@ export struct FingerprintDetailSheet {
   build() {
     Column() {
       Scroll() {
-        Column({ space: SPACE_MD }) {
+        Column({ space: SECTION_GAP }) {
           this.summaryCard()
           this.presetCard()
           this.identityCard()
@@ -1458,7 +1466,7 @@ export struct FingerprintDetailSheet {
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
-        .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_MD, bottom: SPACE_LG })
+        .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_SM, bottom: SPACE_LG })
       }
       .scrollable(ScrollDirection.Vertical)
       .scrollBar(BarState.Off)
