@@ -22,6 +22,7 @@ import {
   notificationIdForSession,
   parseBridgePayload,
   parseNotificationRoute,
+  sanitizeNotificationUrl,
   serializeNotificationRoute,
   titleUnreadMarker
 } from '../main/ets/core/notifications/NotificationModels';
@@ -220,9 +221,48 @@ export default function notificationPhaseATest() {
       if (parsed !== null) {
         expect(parsed.profileId).assertEqual('m1');
         expect(parsed.sessionId).assertEqual('s1');
-        expect(parsed.url).assertEqual('https://muse.ai/chat/s1?x=1');
+        // Query strings are stripped before the route is persisted.
+        expect(parsed.url).assertEqual('https://muse.ai/chat/s1');
         expect(parsed.notificationId).assertEqual(42);
         expect(parsed.action).assertEqual('open');
+      }
+    });
+
+    it('sanitizeUrlStripsQueryFragmentUserinfoAndPort', 0, () => {
+      expect(sanitizeNotificationUrl('https://muse.ai/chat/s1?x=1')).assertEqual(
+        'https://muse.ai/chat/s1');
+      expect(sanitizeNotificationUrl('https://muse.ai/oauth/callback?code=SECRET&state=42'))
+        .assertEqual('https://muse.ai/oauth/callback');
+      expect(sanitizeNotificationUrl('https://app.muse.ai/p#access_token=SECRET'))
+        .assertEqual('https://app.muse.ai/p');
+      expect(sanitizeNotificationUrl('https://muse.ai?token=SECRET')).assertEqual(
+        'https://muse.ai/');
+      expect(sanitizeNotificationUrl('https://user:pass@muse.ai/x?a=1')).assertEqual(
+        'https://muse.ai/x');
+      expect(sanitizeNotificationUrl('https://muse.ai:443/x')).assertEqual('https://muse.ai/x');
+      expect(sanitizeNotificationUrl('')).assertEqual('');
+      expect(sanitizeNotificationUrl('   ')).assertEqual('');
+      expect(sanitizeNotificationUrl('https://evil.example/x?token=SECRET')).assertEqual('');
+      expect(sanitizeNotificationUrl('http://muse.ai/x')).assertEqual('');
+    });
+
+    it('routeSerializationAndParsingNeverPersistQueryOrFragment', 0, () => {
+      const serialized: string = serializeNotificationRoute(
+        buildRouteFixture('https://muse.ai/oauth?code=SECRET#access_token=SECRET'));
+      expect(serialized.indexOf('SECRET')).assertEqual(-1);
+      expect(serialized.indexOf('?')).assertEqual(-1);
+      expect(serialized.indexOf('#')).assertEqual(-1);
+      const parsed: NotificationRoute | null = parseNotificationRoute(serialized);
+      expect(parsed !== null).assertTrue();
+      if (parsed !== null) {
+        expect(parsed.url).assertEqual('https://muse.ai/oauth');
+      }
+      // A hostile hand-written record is scrubbed on parse too.
+      const hostile: NotificationRoute | null = parseNotificationRoute(
+        '{"profileId":"m1","url":"https://muse.ai/x?code=SECRET#tok"}');
+      expect(hostile !== null).assertTrue();
+      if (hostile !== null) {
+        expect(hostile.url).assertEqual('https://muse.ai/x');
       }
     });
 
@@ -314,6 +354,13 @@ export default function notificationPhaseATest() {
         '', '', 'm1');
       expect(payload.url).assertEqual('');
       expect(payload.kind).assertEqual('chat');
+    });
+
+    it('bridgePayloadStripsQueryAndFragmentFromUrl', 0, () => {
+      const payload: NotificationPayload = parseBridgePayload(
+        '{"eventId":"e1","title":"Muse","url":"https://muse.ai/cb?code=SECRET#tok","kind":"chat"}',
+        '', '', 'm1');
+      expect(payload.url).assertEqual('https://muse.ai/cb');
     });
 
     it('bridgePayloadFillsMissingEventId', 0, () => {

@@ -6,7 +6,8 @@
  * partitions on API 26 — see _refs/analysis-arkweb-sdk26.md §0/§6), so
  * per-account isolation is built as a logical switch:
  *   capture  — fetchAllCookies(false) full dump + JS storage snapshot
- *   sanitize — clearAllCookiesSync + clearSessionCookieSync +
+ *   sanitize — [optional JS] CacheStorage + IndexedDB purge, then
+ *              clearAllCookiesSync + clearSessionCookieSync +
  *              WebStorage.deleteAllData + WebDataBase.deleteHttpAuthCredentials
  *              + cache wipe + saveCookieSync
  *   restore  — configCookieSync per cookie (with HttpOnly) + storage replay
@@ -254,6 +255,80 @@ export function buildStorageRestoreScript(snapshot: StorageSnapshot): string {
 }
 
 /**
+ * Pure helper: builds the async purge script for the two browser stores that
+ * `WebStorage.deleteAllData` / cookie clearing do NOT touch — CacheStorage
+ * (`caches`) and IndexedDB.
+ *
+ * The script resolves (never rejects, never throws) with a small JSON count
+ * report: `{"caches":N,"dbs":N,"localStorage":bool,"sessionStorage":bool}`.
+ * A 4 s watchdog resolves with partial counts if a store hangs, so an account
+ * switch can never deadlock on a blocked IndexedDB delete.
+ *
+ * Note: `indexedDB.databases()` is Chromium-only (ArkWeb is Chromium based);
+ * when unavailable the database enumeration is skipped and reported as 0.
+ */
+export function buildIndexedDbAndCachePurgeScript(): string {
+  return '(function(){'
+    + 'try{'
+    + 'return new Promise(function(resolve){'
+    + 'var DONE=false,CACHES=0,DBS=0,LS=false,SS=false;'
+    + 'var timer=null;'
+    + 'function finish(){'
+    + 'if(DONE){return;}DONE=true;'
+    + 'try{if(timer!==null){clearTimeout(timer);}}catch(e){}'
+    + 'try{resolve(JSON.stringify({caches:CACHES,dbs:DBS,localStorage:LS,sessionStorage:SS}));}'
+    + 'catch(e){resolve("{}");}'
+    + '}'
+    + 'var pending=1;'
+    + 'function step(){pending--;if(pending<=0){finish();}}'
+    + 'try{timer=setTimeout(finish,4000);}catch(e){timer=null;}'
+    // CacheStorage: delete every named cache.
+    + 'try{'
+    + 'if(window.caches&&typeof window.caches.keys==="function"){'
+    + 'pending++;'
+    + 'window.caches.keys().then(function(keys){'
+    + 'keys=keys||[];var waits=[];'
+    + 'for(var i=0;i<keys.length;i++){(function(k){'
+    + 'waits.push(window.caches.delete(k).then(function(ok){if(ok){CACHES++;}},function(){}));'
+    + '})(keys[i]);}'
+    + 'if(waits.length===0){step();}else{Promise.all(waits).then(step,step);}'
+    + '},step);'
+    + '}'
+    + '}catch(e){}'
+    // IndexedDB: enumerate databases (Chromium) and delete each one.
+    + 'try{'
+    + 'if(window.indexedDB&&typeof window.indexedDB.databases==="function"){'
+    + 'pending++;'
+    + 'window.indexedDB.databases().then(function(dbs){'
+    + 'dbs=dbs||[];var waits=[];'
+    + 'for(var i=0;i<dbs.length;i++){(function(name){'
+    + 'if(!name){return;}'
+    + 'waits.push(new Promise(function(res){'
+    + 'try{var req=window.indexedDB.deleteDatabase(name);'
+    + 'if(!req){res();return;}'
+    + 'req.onsuccess=function(){DBS++;res();};'
+    + 'req.onerror=function(){res();};'
+    + 'req.onblocked=function(){res();};'
+    + '}catch(e){res();}'
+    + '}));'
+    + '})(dbs[i]&&dbs[i].name);}'
+    + 'if(waits.length===0){step();}else{Promise.all(waits).then(step,step);}'
+    + '},step);'
+    + '}'
+    + '}catch(e){}'
+    // Defensive WebStorage wipe (WebStorage.deleteAllData is authoritative,
+    // but a page can repopulate between calls).
+    + 'try{window.localStorage.clear();LS=true;}catch(e){}'
+    + 'try{window.sessionStorage.clear();SS=true;}catch(e){}'
+    + 'step();'
+    + '});'
+    + '}catch(e){'
+    + 'return JSON.stringify({caches:0,dbs:0,localStorage:false,sessionStorage:false});'
+    + '}'
+    + '})();';
+}
+
+/**
  * Session isolation engine. One ArkWeb profile per app means accounts take
  * turns: capture the outgoing session, wipe the sandbox, restore the
  * incoming session.
@@ -329,7 +404,25 @@ export class SessionIsolator implements ISessionIsolator {
     return out;
   }
 
-  async sanitizeWebSandbox(clearCacheFn: () => void): Promise<boolean> {
+  /**
+   * Wipes the single ArkWeb browser profile before switching accounts.
+   *
+   * `runJs` is optional only for backward compatibility: when provided (the
+   * Pass 4 wiring injects the live WebviewController), the async IndexedDB /
+   * CacheStorage purge runs FIRST while the old page is still alive. Cookies,
+   * HTTP auth, WebStorage and the HTTP cache are then cleared natively.
+   */
+  async sanitizeWebSandbox(clearCacheFn?: () => void,
+    runJs?: (script: string) => Promise<string>): Promise<boolean> {
+    if (runJs !== null && runJs !== undefined) {
+      try {
+        const report: string = await runJs(buildIndexedDbAndCachePurgeScript());
+        this.logger.info(TAG, 'storage purge report: ' + report);
+      } catch (err) {
+        // A hostile/broken page must never block the cookie/WebStorage wipe.
+        this.logger.warn(TAG, 'storage purge failed: ' + JSON.stringify(err));
+      }
+    }
     try {
       webview.WebCookieManager.clearAllCookiesSync(false);
       webview.WebCookieManager.clearSessionCookieSync();

@@ -15,6 +15,7 @@ import webPerformanceTest from './WebPerformanceTest.test';
 import webLifecycleTest from './WebLifecycle.test';
 import fingerprintScriptBuilderTest from './FingerprintScriptBuilder.test';
 import proxyGatePolicyTest from './ProxyGatePolicy.test';
+import privacyIsolationTest from './PrivacyIsolation.test';
 
 export default function testsuite() {
   contractsSmokeTest();
@@ -33,4 +34,5 @@ export default function testsuite() {
   webLifecycleTest();
   fingerprintScriptBuilderTest();
   proxyGatePolicyTest();
+  privacyIsolationTest();
 }
