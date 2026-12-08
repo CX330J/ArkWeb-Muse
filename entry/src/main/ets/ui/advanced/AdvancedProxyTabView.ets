@@ -26,6 +26,7 @@ import {
 } from '../proxy/ProxyUiModels';
 import { SegmentedBar, SegmentOption } from '../proxy/ProxyUiWidgets';
 import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
+import { DisplaySync120HzBooster } from '../../core/performance/FrameRateHelper';
 import { ChainedProxyCard, defaultChainConfig, defaultAttribution } from './ChainedProxyCard';
 import { SmartFilterPanel, defaultProgress } from './SmartFilterPanel';
 
@@ -80,6 +81,23 @@ export struct AdvancedProxyTabView {
 
   // ---- local state --------------------------------------------------------
   @State subTab: AdvancedSubTab = AdvancedSubTab.CHAINED;
+
+  /**
+   * Holds the vsync pump at 120 Hz while the tab scrolls; the idle timeout
+   * relaxes it as soon as the finger lifts (same pattern as AccountTabView).
+   */
+  private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
+
+  aboutToAppear(): void {
+    // A reused/re-appeared instance gets a fresh pump after teardown.
+    if (this.scrollBooster.isDisposed()) {
+      this.scrollBooster = new DisplaySync120HzBooster();
+    }
+  }
+
+  aboutToDisappear(): void {
+    this.scrollBooster.dispose();
+  }
 
   build() {
     Column({ space: 10 }) {
@@ -160,6 +178,10 @@ export struct AdvancedProxyTabView {
       }
       .align(Alignment.Top)
       .scrollBar(BarState.Off)
+      // 120 Hz pump while the tab scrolls (coalesced; idle-relaxed).
+      .onDidScroll(() => {
+        this.scrollBooster.coalescedBoostFor(120);
+      })
       // Official sheet gesture handoff: swipe up expands the sheet to
       // full-screen first, then scrolls the tab content.
       .nestedScroll({

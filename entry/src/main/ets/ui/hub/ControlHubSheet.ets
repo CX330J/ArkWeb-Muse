@@ -128,10 +128,21 @@ export struct ControlHubSheet {
    */
   @Prop chainConfigured: boolean = false;
   /** Two-way bound active tab (shared with the host page). */
-  @Link currentTab: HubTab;
+  @Link @Watch('onCurrentTabChanged') currentTab: HubTab;
 
   /** Width of the surface hosting this hub (used for responsiveness). */
   @Prop surfaceWidthVp: number = 400;
+
+  /**
+   * P2-7 lazy first-visit tab mount. A tab body is built only when it is
+   * first shown, so opening the hub on Accounts never pays for the 40-row
+   * proxy list / chained + smart-filter trees on frame 0. Once visited, the
+   * tab stays mounted under `Visibility.None`, so scroll state and unsaved
+   * drafts survive every later switch.
+   */
+  @State private visitedAccounts: boolean = true;
+  @State private visitedProxy: boolean = false;
+  @State private visitedAdvanced: boolean = false;
 
   // Quick browser actions.
   onNavCommand: (cmd: WebNavCommand) => void = (cmd: WebNavCommand): void => {
@@ -151,6 +162,27 @@ export struct ControlHubSheet {
   @BuilderParam accountsTabBuilder: () => void = this.emptySlot;
   @BuilderParam proxyTabBuilder: () => void = this.emptySlot;
   @BuilderParam advancedTabBuilder: () => void = this.emptySlot;
+
+  aboutToAppear(): void {
+    // Cold open: only the initially selected tab is built now; the other two
+    // mount lazily on their first visit (P2-7).
+    this.markTabVisited(this.currentTab);
+  }
+
+  /** @Watch: the first visit to a tab mounts its body; it then stays mounted. */
+  onCurrentTabChanged(): void {
+    this.markTabVisited(this.currentTab);
+  }
+
+  private markTabVisited(tab: HubTab): void {
+    if (tab === HubTab.ACCOUNTS) {
+      this.visitedAccounts = true;
+    } else if (tab === HubTab.PROXY) {
+      this.visitedProxy = true;
+    } else {
+      this.visitedAdvanced = true;
+    }
+  }
 
   private palette(): Palette {
     return getPalette(this.isDark);
@@ -308,39 +340,48 @@ export struct ControlHubSheet {
   }
 
   /**
-   * All three tab bodies stay mounted; the inactive ones are hidden (state
-   * and unsaved drafts preserved) and removed from hit-testing so they can
-   * never intercept a tap meant for the visible tab.
+   * Tab bodies mount on FIRST visit only (P2-7) and then stay mounted; the
+   * inactive ones are hidden with `Visibility.None` (the proven
+   * AdvancedProxyTabView pattern) so they leave the layout during continuous
+   * sheet-detent drags while their state and unsaved drafts stay intact.
+   * Hidden tabs are also removed from hit-testing so they can never intercept
+   * a tap meant for the visible tab.
    */
   @Builder
   private activeTabBody() {
     Stack({ alignContent: Alignment.TopStart }) {
-      Column() {
-        this.accountsTabBuilder()
+      if (this.visitedAccounts) {
+        Column() {
+          this.accountsTabBuilder()
+        }
+        .width('100%')
+        .height('100%')
+        .visibility(this.currentTab === HubTab.ACCOUNTS ? Visibility.Visible : Visibility.None)
+        .hitTestBehavior(this.currentTab === HubTab.ACCOUNTS
+          ? HitTestMode.Default : HitTestMode.None)
       }
-      .width('100%')
-      .height('100%')
-      .visibility(this.currentTab === HubTab.ACCOUNTS ? Visibility.Visible : Visibility.Hidden)
-      .hitTestBehavior(this.currentTab === HubTab.ACCOUNTS
-        ? HitTestMode.Default : HitTestMode.None)
 
-      Column() {
-        this.proxyTabBuilder()
+      if (this.visitedProxy) {
+        Column() {
+          this.proxyTabBuilder()
+        }
+        .width('100%')
+        .height('100%')
+        .visibility(this.currentTab === HubTab.PROXY ? Visibility.Visible : Visibility.None)
+        .hitTestBehavior(this.currentTab === HubTab.PROXY
+          ? HitTestMode.Default : HitTestMode.None)
       }
-      .width('100%')
-      .height('100%')
-      .visibility(this.currentTab === HubTab.PROXY ? Visibility.Visible : Visibility.Hidden)
-      .hitTestBehavior(this.currentTab === HubTab.PROXY
-        ? HitTestMode.Default : HitTestMode.None)
 
-      Column() {
-        this.advancedTabBuilder()
+      if (this.visitedAdvanced) {
+        Column() {
+          this.advancedTabBuilder()
+        }
+        .width('100%')
+        .height('100%')
+        .visibility(this.currentTab === HubTab.ADVANCED ? Visibility.Visible : Visibility.None)
+        .hitTestBehavior(this.currentTab === HubTab.ADVANCED
+          ? HitTestMode.Default : HitTestMode.None)
       }
-      .width('100%')
-      .height('100%')
-      .visibility(this.currentTab === HubTab.ADVANCED ? Visibility.Visible : Visibility.Hidden)
-      .hitTestBehavior(this.currentTab === HubTab.ADVANCED
-        ? HitTestMode.Default : HitTestMode.None)
     }
     .width('100%')
     .height('100%')

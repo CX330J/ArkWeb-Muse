@@ -308,6 +308,17 @@ export struct ChainedProxyCard {
   // ---- transit candidate picker ------------------------------------------
   @State private transitSearchText: string = '';
 
+  /**
+   * P2-2 memo for `visibleTransitCandidates()`: the picker body, its caption
+   * condition and the caption text each call it during one build, and the
+   * filter + sort walks the 200+ node pool every time. Cached keyed by the
+   * exact (search text, candidates array reference) pair, so a rebuild with
+   * unchanged inputs reuses the array instead of re-sorting it 3×.
+   */
+  private transitCacheSearch: string = '';
+  private transitCacheSource: Array<ProxyNode> | null = null;
+  private transitCacheResult: Array<ProxyNode> = [];
+
   // ---- collapsed expert drawer -------------------------------------------
   @State private advancedExpanded: boolean = false;
 
@@ -610,9 +621,15 @@ export struct ChainedProxyCard {
   /**
    * Search-filtered, NEAR-first transit candidates (max 80 rendered).
    * Copies before sorting so the host-owned @Prop array is never mutated.
+   * Memoized on (search text, candidates reference): repeated calls inside
+   * one build reuse the exact cached array (P2-2).
    */
   private visibleTransitCandidates(): Array<ProxyNode> {
     const search: string = this.transitSearchText.trim().toLowerCase();
+    if (this.transitCacheSource === this.transitCandidates
+      && this.transitCacheSearch === search) {
+      return this.transitCacheResult;
+    }
     const filtered: Array<ProxyNode> = [];
     for (let i = 0; i < this.transitCandidates.length; i++) {
       const node: ProxyNode = this.transitCandidates[i];
@@ -629,7 +646,11 @@ export struct ChainedProxyCard {
       const bDelay: number = b.delayMs > 0 ? b.delayMs : 999999;
       return aDelay - bDelay;
     });
-    return filtered.slice(0, TRANSIT_PICKER_LIMIT);
+    const visible: Array<ProxyNode> = filtered.slice(0, TRANSIT_PICKER_LIMIT);
+    this.transitCacheSearch = search;
+    this.transitCacheSource = this.transitCandidates;
+    this.transitCacheResult = visible;
+    return visible;
   }
 
   /** Caption for the candidate picker ('' when everything is visible). */

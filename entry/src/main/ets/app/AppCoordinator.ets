@@ -511,6 +511,17 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
   return snapshot;
 }
 
+/**
+ * P1-1: the 5 s live traffic/connection poll may run ONLY while every gate is
+ * open — the coordinator is alive, the page is foregrounded, the Control Hub
+ * is visible (its hero card is the only consumer of the counters) and the
+ * kernel is RUNNING. Pure so the mirrored unit suites can pin the invariant.
+ */
+export function shouldPollLiveTraffic(disposed: boolean, pageVisible: boolean,
+  hubVisible: boolean, state: ProxyRuntimeState): boolean {
+  return !disposed && pageVisible && hubVisible && state === ProxyRuntimeState.RUNNING;
+}
+
 function copyProxySnapshot(source: ProxySnapshot): ProxySnapshot {
   const copy: ProxySnapshot = {
     state: source.state,
@@ -574,6 +585,13 @@ export class AppCoordinator {
 
   private initialized: boolean = false;
   private initStarted: boolean = false;
+  /**
+   * P1-6 split cold-start timings (ms, numeric only): `initSubLoadMs` covers
+   * the awaited `getActiveData()` provider read, `initCoreLoadMs` covers the
+   * synchronous `ensureCoreLoaded()` dlopen. Surfaced in the `init timing:` log.
+   */
+  private initSubLoadMs: number = 0;
+  private initCoreLoadMs: number = 0;
   /**
    * P1-APP-14 retry hardening: a failed init() is re-run from scratch, but
    * the proxy snapshot subscription must not be registered twice (duplicate
@@ -758,6 +776,9 @@ export class AppCoordinator {
   setHubVisible(visible: boolean): void {
     const wasVisible: boolean = this.hubVisible;
     this.hubVisible = visible;
+    // P1-1: closing the hub stops the 5 s `/connections` poll on the same tap
+    // frame; opening it (re)starts the poll before the catch-up tick below.
+    this.syncTrafficRefresh(this.proxySnapshot.state);
     if (!visible || wasVisible) {
       return;
     }
@@ -777,6 +798,13 @@ export class AppCoordinator {
       return;
     }
     this.initStarted = true;
+    // P1-6: yield one macrotask BEFORE any synchronous cold-start work, so
+    // ArkUI paints the initial loading-spinner frame first. The `dlopen` of
+    // the 68 MB core and the YAML parsing otherwise block that very first
+    // frame, making the app look frozen on launch.
+    await new Promise<void>((resolve: () => void): void => {
+      setTimeout(resolve, 0);
+    });
     // EntryAbility.onMemoryLevel → this coordinator. Registered before the
     // long async init so a pressure spike during boot is still handled; the
     // policy is pure and every trim helper tolerates a null controller.
@@ -879,6 +907,8 @@ export class AppCoordinator {
       // no secrets. `parallel` is the Phase A wall time (both branches).
       const totalMs: number = Date.now() - initStartMs;
       CoreServices.logger.info(TAG, 'init timing: core=' + (coreDoneMs - initStartMs).toString()
+        + 'ms sub=' + this.initSubLoadMs.toString()
+        + 'ms coreSo=' + this.initCoreLoadMs.toString()
         + 'ms parallel=' + (parallelDoneMs - parallelStartMs).toString()
         + 'ms total=' + totalMs.toString() + 'ms');
     } catch (err) {
@@ -945,11 +975,18 @@ export class AppCoordinator {
     this.subs = this.proxyManager.getSubscriptions();
     if (this.subs !== null) {
       await this.subs.init();
+      // P1-6: the provider read and the core dlopen are the two long poles of
+      // this branch; time them separately so the `init timing:` line shows
+      // which one dominates a slow cold start.
+      const subStartMs: number = Date.now();
       await this.subs.getActiveData();
+      this.initSubLoadMs = Date.now() - subStartMs;
     }
     // Warm the NAPI core here (idempotent; enable()/startCore() reuse the
     // cached load result).
+    const coreStartMs: number = Date.now();
     this.proxyManager.ensureCoreLoaded();
+    this.initCoreLoadMs = Date.now() - coreStartMs;
   }
 
   /** Awaits one cold-start branch without rejecting; keeps the first error. */
@@ -3143,8 +3180,11 @@ export class AppCoordinator {
         }
         const next: DownloadTaskUiState = copyDownloadState(this.downloadState);
         next.percent = value;
+        // P1-8: percent ticks can arrive ~100 times per file. The download
+        // dialog paints the bar from its own emitter, so a full coordinator
+        // publish (and its whole-tree ArkUI diff) per tick is pure waste —
+        // the state listener below still publishes every real transition.
         this.downloadState = next;
-        this.publish();
       };
     emitter.on<number>(DOWNLOAD_PROGRESS_EVENT, progressListener);
     this.downloadProgressListener = progressListener;
@@ -3283,12 +3323,16 @@ export class AppCoordinator {
   /**
    * P2-10 live traffic counters. The hero card's upload/download/connection
    * figures used to stay at 0 forever because `refreshTraffic()` had no
-   * caller. While the kernel is RUNNING and the page is visible, poll the
-   * local controller every 5 s; publish ONLY when a counter actually moved so
-   * an idle tunnel costs zero ArkUI state churn.
+   * caller. While the kernel is RUNNING, the page is visible AND the Control
+   * Hub is open, poll the local controller every 5 s; publish ONLY when a
+   * counter actually moved so an idle tunnel costs zero ArkUI state churn.
+   *
+   * P1-1: the hub is the only consumer of these counters, so a closed hub
+   * stops the poll entirely — zero `/connections` probes while the user is
+   * browsing ArkWeb, and the interval is re-armed by `setHubVisible(true)`.
    */
   private syncTrafficRefresh(state: ProxyRuntimeState): void {
-    if (!this.disposed && this.pageVisible && state === ProxyRuntimeState.RUNNING) {
+    if (shouldPollLiveTraffic(this.disposed, this.pageVisible, this.hubVisible, state)) {
       this.startTrafficRefresh();
       return;
     }

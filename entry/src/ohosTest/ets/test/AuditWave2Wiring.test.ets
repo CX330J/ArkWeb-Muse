@@ -23,6 +23,9 @@
  *    equality (the single shared list comparator).
  *  - composeFallbackOrder: airport-bucket alternation over empty / single /
  *    multiple airport buckets (Iteration 22D).
+ *  - shouldPollLiveTraffic: the 5 s live traffic poll runs ONLY while the
+ *    coordinator is alive, the page is visible, the Control Hub is open and
+ *    the kernel is RUNNING (Iteration 24A).
  *
  * Pure logic only: no Kit API, no device, no network.
  *
@@ -64,6 +67,7 @@ import {
 } from '../../../main/ets/app/CoordinatorHelpers';
 import { computeProxyGateView, ProxyGateView } from '../../../main/ets/proxy/core/ProxyRecoveryPolicy';
 import { composeFallbackOrder, FallbackRow } from '../../../main/ets/proxy/chain/FallbackComposer';
+import { shouldPollLiveTraffic } from '../../../main/ets/app/AppCoordinator';
 
 function makeLanding(enabled: boolean, server: string, port: number,
   protocol: LandingProtocol): LandingExitConfig {
@@ -529,6 +533,43 @@ export default function auditWave2WiringTest() {
         expect(picked[1].name).assertEqual('b-low');
         expect(picked[2].name).assertEqual('b-high');
         expect(picked[3].name).assertEqual('a-high');
+      });
+    });
+
+    // ----------------------------------------------------------------------
+    // Iter 24A: the hub-gated 5 s live traffic poll (P1-1).
+    // ----------------------------------------------------------------------
+
+    describe('shouldPollLiveTraffic', () => {
+      it('pollsOnlyWhenAllFourGatesHold', 0, () => {
+        expect(shouldPollLiveTraffic(false, true, true, ProxyRuntimeState.RUNNING))
+          .assertTrue();
+      });
+
+      it('closedHubNeverPolls', 0, () => {
+        // The hero card is the only consumer: a closed hub must cost zero
+        // `/connections` probes on the local controller.
+        expect(shouldPollLiveTraffic(false, true, false, ProxyRuntimeState.RUNNING))
+          .assertFalse();
+      });
+
+      it('hiddenPageNeverPolls', 0, () => {
+        expect(shouldPollLiveTraffic(false, false, true, ProxyRuntimeState.RUNNING))
+          .assertFalse();
+      });
+
+      it('disposedCoordinatorNeverPolls', 0, () => {
+        expect(shouldPollLiveTraffic(true, true, true, ProxyRuntimeState.RUNNING))
+          .assertFalse();
+      });
+
+      it('nonRunningStatesNeverPoll', 0, () => {
+        expect(shouldPollLiveTraffic(false, true, true, ProxyRuntimeState.IDLE)).assertFalse();
+        expect(shouldPollLiveTraffic(false, true, true, ProxyRuntimeState.STARTING))
+          .assertFalse();
+        expect(shouldPollLiveTraffic(false, true, true, ProxyRuntimeState.STOPPING))
+          .assertFalse();
+        expect(shouldPollLiveTraffic(false, true, true, ProxyRuntimeState.ERROR)).assertFalse();
       });
     });
   });

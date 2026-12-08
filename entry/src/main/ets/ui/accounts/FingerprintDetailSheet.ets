@@ -37,7 +37,11 @@ import {
   UsTimezoneId
 } from '../../contracts/ProfileContracts';
 import { getUsTimezoneOffsetMinutes } from '../../fingerprint/UsPersonaPresets';
-import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+import {
+  animateAt120Hz,
+  DisplaySync120HzBooster,
+  FRAME_RATE_120HZ
+} from '../../core/performance/FrameRateHelper';
 import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
   TOGGLE_VISUAL_HEIGHT,
@@ -371,12 +375,26 @@ export struct FingerprintDetailSheet {
   /** Profile id whose fingerprint is currently loaded into the draft. */
   private syncedProfileId: string = '';
 
+  /**
+   * Holds the vsync pump at 120 Hz while the sheet scrolls; the idle timeout
+   * relaxes it as soon as the finger lifts (same pattern as AccountTabView).
+   */
+  private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
+
   private palette(): Palette {
     return getPalette(this.isDark);
   }
 
   aboutToAppear(): void {
+    // A reused/re-appeared instance gets a fresh pump after teardown.
+    if (this.scrollBooster.isDisposed()) {
+      this.scrollBooster = new DisplaySync120HzBooster();
+    }
     this.loadDraftFromProfile();
+  }
+
+  aboutToDisappear(): void {
+    this.scrollBooster.dispose();
   }
 
   /**
@@ -1621,6 +1639,10 @@ export struct FingerprintDetailSheet {
       }
       .scrollable(ScrollDirection.Vertical)
       .scrollBar(BarState.Off)
+      // 120 Hz pump while the sheet scrolls (coalesced; idle-relaxed).
+      .onDidScroll(() => {
+        this.scrollBooster.coalescedBoostFor(120);
+      })
       .width('100%')
       .layoutWeight(1)
       .align(Alignment.TopStart)

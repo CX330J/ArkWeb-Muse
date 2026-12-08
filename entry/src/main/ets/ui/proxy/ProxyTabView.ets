@@ -48,7 +48,11 @@ import {
   StatusPill,
   ToggleRow
 } from './ProxyUiWidgets';
-import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+import {
+  animateAt120Hz,
+  DisplaySync120HzBooster,
+  FRAME_RATE_120HZ
+} from '../../core/performance/FrameRateHelper';
 
 /** 120 Hz interpolation window for the 自动优选巡检 drawer. */
 const DRAWER_ANIM_MS: number = 180;
@@ -358,6 +362,23 @@ export struct ProxyTabView {
   // ---- local state --------------------------------------------------------
   /** 自动优选巡检 expanded? Collapsed by default (one calm line). */
   @State private scheduleExpanded: boolean = false;
+
+  /**
+   * Holds the vsync pump at 120 Hz while the tab scrolls; the idle timeout
+   * relaxes it as soon as the finger lifts (same pattern as AccountTabView).
+   */
+  private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
+
+  aboutToAppear(): void {
+    // A reused/re-appeared instance gets a fresh pump after teardown.
+    if (this.scrollBooster.isDisposed()) {
+      this.scrollBooster = new DisplaySync120HzBooster();
+    }
+  }
+
+  aboutToDisappear(): void {
+    this.scrollBooster.dispose();
+  }
 
   /** Enabled subscriptions in the chained pool (empty host list = all). */
   private enabledSubscriptionCount(): number {
@@ -869,6 +890,10 @@ export struct ProxyTabView {
       .align(Alignment.Top)
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring)
+      // 120 Hz pump while the list scrolls (coalesced; idle-relaxed).
+      .onDidScroll(() => {
+        this.scrollBooster.coalescedBoostFor(120);
+      })
       // Official sheet gesture handoff: swipe up expands the sheet to
       // full-screen first, then scrolls the tab content.
       .nestedScroll({
