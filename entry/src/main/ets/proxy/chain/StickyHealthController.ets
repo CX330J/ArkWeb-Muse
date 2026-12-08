@@ -128,14 +128,30 @@ export const STICKY_STATE_VERSION = 1;
 
 /**
  * Fast verified boot race sizing. Wave 1 is deliberately small (12) so a
- * working airport reaches `RUNNING` in ~1-2 s; waves 2/3 only run when every
- * earlier candidate failed (fail-closed expansion), never on the happy path.
+ * working airport reaches `RUNNING` in ~1-2 s; fallback waves only run when
+ * every earlier candidate failed (fail-closed expansion), never on the happy
+ * path.
  */
 const FAST_BOOT_WAVE1_SIZE = 12;
-const FAST_BOOT_WAVE2_SIZE = 16;
+/**
+ * Fallback waves are chunked to at most 12 candidates. The old "wave 3 =
+ * everything left" batch could probe 32+ dead nodes at once and push a total
+ * outage past a minute; chunks keep every expansion step bounded.
+ */
+const FAST_BOOT_FALLBACK_WAVE_SIZE = 12;
+/** Up to 3 proven / recently-fast nodes join the active route in Wave 1. */
+const FAST_BOOT_FRONT_LOAD_MAX = 3;
 /** Fallback waves are slightly more patient: they only run when wave 1 died. */
 const FAST_BOOT_FALLBACK_BUDGET_MS = 3000;
 const FAST_BOOT_FALLBACK_GRACE_MS = 600;
+/**
+ * HARD wall-clock cap for the whole boot race (all phases, all waves). A dead
+ * airport can no longer stack wave after wave into a >60 s tap-to-RUNNING;
+ * the race fails closed at the deadline instead.
+ */
+const FAST_BOOT_TOTAL_BUDGET_MS = 8000;
+/** Never start another wave with less than this much budget left (ms). */
+const FAST_BOOT_MIN_REMAINING_MS = 400;
 
 /** Name delimiter used by `Webshare | <airport> | <label>` chains. */
 const NAME_DELIMITER = ' | ';
@@ -1344,18 +1360,25 @@ export class StickyHealthController {
    * then raced as the last-resort emergency backup and `reserve-probing` is
    * entered by the trailing `updateStage()`.
    *
-   * Wave sizing / early exit semantics are unchanged: Wave 1 = 12 (manual
-   * auto-select passes 24), Wave 2 = +16, Wave 3 = everything left; fallback
-   * waves get a 3 s budget and 600 ms grace. Every probe is recorded into the
-   * rolling history as it resolves. Probes still in flight when the race
-   * settles keep running quietly in the background and record their samples
-   * (`getLatestDelays()` sees them) but never block or reject the boot.
+   * Wave sizing / early exit semantics: Wave 1 = 12 (manual auto-select passes
+   * 24); every fallback wave is chunked to at most 12 candidates; fallback
+   * waves get a 3 s budget and 600 ms grace. `totalBudgetMs` is a HARD
+   * wall-clock cap across every phase (8000 ms by default, `0` = unbounded for
+   * legacy callers): once less than 400 ms remains no further wave starts, and
+   * each in-flight wave is raced against the remaining time so even a
+   * misbehaving transport cannot hold the boot past the deadline.
+   *
+   * Every probe is recorded into the rolling history as it resolves. Probes
+   * still in flight when the race settles keep running quietly in the
+   * background and record their samples (`getLatestDelays()` sees them) but
+   * never block or reject the boot.
    */
   async selectInitialBestFast(probeFn: StickyProbeFn, concurrency: number = 8,
     targetSuccesses: number = 3, graceAfterFirstMs: number = 800,
     probeBudgetMs: number = 2500,
     onProbeResult?: (nodeName: string, delayMs: number) => void,
-    firstWaveSize: number = FAST_BOOT_WAVE1_SIZE): Promise<InitialPickResult> {
+    firstWaveSize: number = FAST_BOOT_WAVE1_SIZE,
+    totalBudgetMs: number = FAST_BOOT_TOTAL_BUDGET_MS): Promise<InitialPickResult> {
     const allRows: Array<InitialProbeRow> = [];
     if (this.nearPool.length === 0 && this.farPool.length === 0) {
       const empty: InitialPickResult = {
@@ -1366,10 +1389,12 @@ export class StickyHealthController {
     const targets: number = Math.max(1, targetSuccesses);
     const budget: number = Math.max(1, probeBudgetMs);
     const limit: number = Math.max(1, concurrency);
+    // Wall-clock deadline shared by every phase (`0` = unbounded).
+    const deadlineMs: number = totalBudgetMs > 0 ? Date.now() + totalBudgetMs : 0;
 
     // ---- Phase 1: NEAR ONLY. Never touch FAR while any near node succeeds.
     const nearPhase: FastWaveResult = await this.runFastBootPhase(PoolTier.NEAR, probeFn,
-      limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize);
+      limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize, deadlineMs);
     for (const row of nearPhase.rows) {
       allRows.push(row);
     }
@@ -1380,9 +1405,10 @@ export class StickyHealthController {
     // A primary URL can be blocked on an otherwise healthy near route; a
     // single secondary-URL pass over the first unblocked near candidates
     // avoids a needless FAR emergency fallback.
-    if (succeededTotal === 0 && !offline && this.nearPool.length > 0) {
+    if (succeededTotal === 0 && !offline && this.nearPool.length > 0 &&
+      this.fastBootHasBudget(deadlineMs)) {
       const secondaryPhase: FastWaveResult = await this.runSecondaryNearWave(probeFn,
-        limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize);
+        limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize, deadlineMs);
       for (const row of secondaryPhase.rows) {
         allRows.push(row);
       }
@@ -1393,9 +1419,10 @@ export class StickyHealthController {
     }
 
     // ---- Phase 2: FAR EMERGENCY FALLBACK ONLY (total near outage).
-    if (succeededTotal === 0 && !offline && this.farPool.length > 0) {
+    if (succeededTotal === 0 && !offline && this.farPool.length > 0 &&
+      this.fastBootHasBudget(deadlineMs)) {
       const farPhase: FastWaveResult = await this.runFastBootPhase(PoolTier.FAR, probeFn,
-        limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize);
+        limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize, deadlineMs);
       for (const row of farPhase.rows) {
         allRows.push(row);
       }
@@ -1440,14 +1467,16 @@ export class StickyHealthController {
   }
 
   /**
-   * Run the fast-boot waves for ONE tier. Wave 1/2 are drawn from the
-   * unblocked candidates only; quarantined / backed-off nodes are last-resort
-   * Wave 3 material (see `fastBootOrderForTier`).
+   * Run the fast-boot waves for ONE tier. Wave 1 and every fallback wave are
+   * drawn from the unblocked candidates only; quarantined / backed-off nodes
+   * are last-resort tail material (see `fastBootOrderForTier`). Fallback waves
+   * are chunked to `FAST_BOOT_FALLBACK_WAVE_SIZE` candidates, and no wave is
+   * started (or allowed to run) past the shared wall-clock deadline.
    */
   private async runFastBootPhase(tier: PoolTier, probeFn: StickyProbeFn, limit: number,
     targets: number, graceAfterFirstMs: number, budget: number,
     onProbeResult: ((nodeName: string, delayMs: number) => void) | undefined,
-    firstWaveSize: number): Promise<FastWaveResult> {
+    firstWaveSize: number, deadlineMs: number): Promise<FastWaveResult> {
     const rows: Array<InitialProbeRow> = [];
     let succeeded: number = 0;
     let offline: boolean = false;
@@ -1457,22 +1486,37 @@ export class StickyHealthController {
       return empty;
     }
     const unblockedCount: number = this.fastBootUnblockedCountForTier(tier);
-    const wave1End: number = Math.min(Math.max(1, firstWaveSize), unblockedCount);
-    const wave2End: number = Math.min(wave1End + FAST_BOOT_WAVE2_SIZE, unblockedCount);
     let cursor: number = 0;
-    const ends: Array<number> = [wave1End, wave2End, ordered.length];
-    for (let w = 0; w < ends.length; w++) {
-      const end: number = ends[w];
-      if (cursor >= end) {
-        continue;
+    let isFirstWave: boolean = true;
+    while (cursor < ordered.length) {
+      // HARD total-boot budget: stop expanding instead of stacking waves.
+      if (!this.fastBootHasBudget(deadlineMs)) {
+        break;
+      }
+      const fallback: boolean = !isFirstWave;
+      let end: number;
+      if (isFirstWave) {
+        end = Math.min(Math.max(1, firstWaveSize), unblockedCount);
+        isFirstWave = false;
+        if (end <= cursor) {
+          // Every candidate is blocked: jump straight to the last-resort tail.
+          continue;
+        }
+      } else if (cursor < unblockedCount) {
+        end = Math.min(cursor + FAST_BOOT_FALLBACK_WAVE_SIZE, unblockedCount);
+      } else {
+        end = Math.min(cursor + FAST_BOOT_FALLBACK_WAVE_SIZE, ordered.length);
       }
       const wave: Array<string> = ordered.slice(cursor, end);
       cursor = end;
-      const fallback: boolean = w > 0;
-      const result: FastWaveResult = await this.runFastWave(wave, probeFn, limit, targets,
+      const remainingMs: number = deadlineMs > 0 ? deadlineMs - Date.now() : 0;
+      const baseBudget: number = fallback ? Math.max(budget, FAST_BOOT_FALLBACK_BUDGET_MS) : budget;
+      // Clamp the per-probe budget to the time actually left in the race.
+      const waveBudget: number = deadlineMs > 0
+        ? Math.min(baseBudget, Math.max(1, remainingMs)) : baseBudget;
+      const result: FastWaveResult = await this.runFastWaveBounded(wave, probeFn, limit, targets,
         fallback ? FAST_BOOT_FALLBACK_GRACE_MS : Math.max(0, graceAfterFirstMs),
-        fallback ? Math.max(budget, FAST_BOOT_FALLBACK_BUDGET_MS) : budget, onProbeResult,
-        this.policy.primaryUrl);
+        waveBudget, onProbeResult, this.policy.primaryUrl, deadlineMs);
       for (const row of result.rows) {
         rows.push(row);
       }
@@ -1497,29 +1541,39 @@ export class StickyHealthController {
   private async runSecondaryNearWave(probeFn: StickyProbeFn, limit: number,
     targets: number, graceAfterFirstMs: number, budget: number,
     onProbeResult: ((nodeName: string, delayMs: number) => void) | undefined,
-    firstWaveSize: number): Promise<FastWaveResult> {
+    firstWaveSize: number, deadlineMs: number): Promise<FastWaveResult> {
     const ordered: Array<string> = this.fastBootOrderForTier(PoolTier.NEAR);
     if (ordered.length === 0) {
       const empty: FastWaveResult = { rows: [], succeeded: 0, offline: false };
       return empty;
     }
     const unblockedCount: number = this.fastBootUnblockedCountForTier(PoolTier.NEAR);
-    const end: number = Math.min(Math.max(1, firstWaveSize), unblockedCount);
+    // One bounded fallback wave: at most 12 candidates even for the manual
+    // (24-wide) pass, and never past the shared boot deadline.
+    const end: number = Math.min(Math.max(1, firstWaveSize),
+      Math.min(unblockedCount, FAST_BOOT_FALLBACK_WAVE_SIZE));
     const wave: Array<string> = ordered.slice(0, end);
     if (wave.length === 0) {
       const empty: FastWaveResult = { rows: [], succeeded: 0, offline: false };
       return empty;
     }
-    return this.runFastWave(wave, probeFn, limit, targets, Math.max(0, graceAfterFirstMs),
-      budget, onProbeResult, this.policy.secondaryUrl);
+    const remainingMs: number = deadlineMs > 0 ? deadlineMs - Date.now() : 0;
+    const waveBudget: number = deadlineMs > 0
+      ? Math.min(budget, Math.max(1, remainingMs)) : budget;
+    return this.runFastWaveBounded(wave, probeFn, limit, targets,
+      Math.max(0, graceAfterFirstMs), waveBudget, onProbeResult,
+      this.policy.secondaryUrl, deadlineMs);
   }
 
   /**
    * Candidate ordering for one tier's fast boot race:
-   *  1. previously proven healthy nodes in THAT tier, lowest score first;
-   *  2. every unblocked node in THAT tier, round-robin across providers;
-   *  3. blocked (quarantined / backed-off / abandoned) nodes last, so they can
-   *     only ever be probed by the last-resort Wave 3.
+   *  1. the LAST-KNOWN-GOOD active node of THAT tier (when unblocked) at slot
+   *     0, so a still-alive route is re-verified with a single probe;
+   *  2. up to 3 proven / recently-measured-fast nodes of THAT tier;
+   *  3. every remaining unblocked node in THAT tier, round-robin across
+   *     providers (so one dead airport cannot monopolise Wave 1);
+   *  4. blocked (quarantined / backed-off / abandoned) nodes last, so they can
+   *     only ever be probed by the last-resort fallback tail.
    *
    * NEAR and FAR are never mixed in the same wave.
    */
@@ -1528,15 +1582,58 @@ export class StickyHealthController {
     const taken: Set<string> = new Set<string>();
     const primary: Array<string> = [];
 
+    // 1. Last-known-good route: persisted/observed active node of this tier.
+    const active: string | null = this.active;
+    if (active !== null && active.length > 0 && !taken.has(active) &&
+      !this.candidateBlocked(active)) {
+      const meta: NodeTopologyMeta | undefined = this.topology.get(active);
+      if (meta !== undefined && meta.tier === tier) {
+        primary.push(active);
+        taken.add(active);
+      }
+    }
+
+    // 2. Proven / recently-fast front-load (max 3).
+    const frontLoad: Array<string> = this.fastBootFrontLoadForTier(tier, taken);
+    for (const name of frontLoad) {
+      primary.push(name);
+    }
+
+    // 3. Airport-diverse round-robin for the rest of Wave 1.
+    const diverse: Array<string> = this.diverseProviderOrder(pool, taken);
+    for (const name of diverse) {
+      primary.push(name);
+    }
+
+    // Remaining names were all blocked above: last-resort fallback material.
+    const fallback: Array<string> = [];
+    for (const name of pool) {
+      if (!taken.has(name)) {
+        fallback.push(name);
+      }
+    }
+    return primary.concat(fallback);
+  }
+
+  /**
+   * Up to `FAST_BOOT_FRONT_LOAD_MAX` proven / recently-measured-fast candidates
+   * for Wave 1 of one tier. "Proven" keeps the router's sample + success gate;
+   * the remaining slots are filled by the latest positive measurement so a
+   * node that was fast minutes ago is re-verified immediately instead of after
+   * a dozen unknown candidates. Emitted names are added to `taken`.
+   */
+  private fastBootFrontLoadForTier(tier: PoolTier, taken: Set<string>): Array<string> {
+    const pool: Array<string> = this.poolFor(tier);
+    const out: Array<string> = [];
     const proven: Array<string> = [];
     const scores: Map<string, number> = new Map<string, number>();
     for (const name of pool) {
-      if (this.candidateBlocked(name)) {
+      if (taken.has(name) || this.candidateBlocked(name)) {
         continue;
       }
       const stats: NodeHealthStats | null = this.computeStats(name);
       if (stats !== null && stats.samples >= this.policy.candidateMinSamples &&
-        stats.successRate >= this.policy.candidateMinSuccess) {
+        stats.successRate >= this.policy.candidateMinSuccess && stats.lastDelay !== null) {
         proven.push(name);
         scores.set(name, stats.score);
       }
@@ -1552,23 +1649,55 @@ export class StickyHealthController {
       return a < b ? -1 : (a > b ? 1 : 0);
     });
     for (const name of proven) {
-      primary.push(name);
+      if (out.length >= FAST_BOOT_FRONT_LOAD_MAX) {
+        break;
+      }
+      out.push(name);
       taken.add(name);
     }
-
-    const diverse: Array<string> = this.diverseProviderOrder(pool, taken);
-    for (const name of diverse) {
-      primary.push(name);
+    if (out.length >= FAST_BOOT_FRONT_LOAD_MAX) {
+      return out;
     }
-
-    // Remaining names were all blocked above: last-resort Wave 3 material.
-    const fallback: Array<string> = [];
+    // Fill with the fastest recent positive measurement (not yet proven).
+    const measured: Array<string> = [];
+    const lastDelays: Map<string, number> = new Map<string, number>();
     for (const name of pool) {
-      if (!taken.has(name)) {
-        fallback.push(name);
+      if (taken.has(name) || this.candidateBlocked(name)) {
+        continue;
+      }
+      const stats: NodeHealthStats | null = this.computeStats(name);
+      const lastDelay: number | null = stats !== null ? stats.lastDelay : null;
+      if (lastDelay !== null && lastDelay > 0) {
+        measured.push(name);
+        lastDelays.set(name, lastDelay);
       }
     }
-    return primary.concat(fallback);
+    measured.sort((a: string, b: string): number => {
+      const da: number | undefined = lastDelays.get(a);
+      const db: number | undefined = lastDelays.get(b);
+      const va: number = da !== undefined ? da : Number.MAX_SAFE_INTEGER;
+      const vb: number = db !== undefined ? db : Number.MAX_SAFE_INTEGER;
+      if (va !== vb) {
+        return va - vb;
+      }
+      return a < b ? -1 : (a > b ? 1 : 0);
+    });
+    for (const name of measured) {
+      if (out.length >= FAST_BOOT_FRONT_LOAD_MAX) {
+        break;
+      }
+      out.push(name);
+      taken.add(name);
+    }
+    return out;
+  }
+
+  /** True while the shared boot deadline still allows another wave. */
+  private fastBootHasBudget(deadlineMs: number): boolean {
+    if (deadlineMs <= 0) {
+      return true;
+    }
+    return deadlineMs - Date.now() > FAST_BOOT_MIN_REMAINING_MS;
   }
 
   /** Count of tier candidates placed before the blocked fallback. */
@@ -1621,6 +1750,55 @@ export class StickyHealthController {
       taken.add(name);
     }
     return out;
+  }
+
+  /**
+   * `runFastWave` with a HARD wall-clock bound. The wave normally resolves via
+   * its own early-exit (settle) path; this race guarantees that even a probe
+   * transport that never settles cannot hold the boot past the deadline.
+   * A timed-out wave contributes no rows and is treated as "no success".
+   */
+  private runFastWaveBounded(wave: Array<string>, probeFn: StickyProbeFn, concurrency: number,
+    targetSuccesses: number, graceAfterFirstMs: number, probeBudgetMs: number,
+    onProbeResult: ((nodeName: string, delayMs: number) => void) | undefined,
+    probeUrl: string, deadlineMs: number): Promise<FastWaveResult> {
+    const race: Promise<FastWaveResult> = this.runFastWave(wave, probeFn, concurrency,
+      targetSuccesses, graceAfterFirstMs, probeBudgetMs, onProbeResult, probeUrl);
+    if (deadlineMs <= 0) {
+      return race;
+    }
+    const remainingMs: number = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      const expired: FastWaveResult = { rows: [], succeeded: 0, offline: false };
+      return Promise.resolve(expired);
+    }
+    return new Promise<FastWaveResult>((resolve: (value: FastWaveResult) => void): void => {
+      let settled: boolean = false;
+      const timer: number = setTimeout((): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        const timedOut: FastWaveResult = { rows: [], succeeded: 0, offline: false };
+        resolve(timedOut);
+      }, remainingMs);
+      race.then((value: FastWaveResult): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      }).catch((): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        const failed: FastWaveResult = { rows: [], succeeded: 0, offline: false };
+        resolve(failed);
+      });
+    });
   }
 
   /**

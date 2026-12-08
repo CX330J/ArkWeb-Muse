@@ -51,6 +51,7 @@ import {
   FastBootRaceConfig,
   fastBootRaceConfig,
   filterLandingChainCandidates,
+  frontLoadAutoSelectCandidate,
   mirrorDelaysToNodeNames,
   NodeLookupIndexes,
   prioritizeAutoSelectNodes,
@@ -58,6 +59,7 @@ import {
   resolveChainedSelectionTarget,
   resolveEffectiveProxyMode,
   resolveFrontNodeForCandidate,
+  STARTUP_TOTAL_BUDGET_MS,
   upgradeAutomationActionForChain
 } from '../main/ets/proxy/core/ProxyManager';
 import { NetworkAutoAction } from '../main/ets/contracts/NetworkAutomationContracts';
@@ -505,21 +507,44 @@ export default function proxyGatePolicyTest() {
     });
 
     describe('fastBootRaceConfig', () => {
-      it('bootRaceIsTightEnoughToReachRunningInUnderThreeSeconds', 0, () => {
+      it('bootRaceIsTightEnoughToReachRunningInUnderTwoSeconds', 0, () => {
         const cfg: FastBootRaceConfig = fastBootRaceConfig(true);
-        // Iteration 8A cold-start tuning: concurrency 10, only TWO verified
-        // NEAR chains are needed to pick the faster winner, a 350 ms
-        // post-first-success window and a 2.2 s single-URL probe budget.
-        expect(cfg.concurrency).assertEqual(10);
+        // Iteration 10E cold-start tuning: concurrency 12, only TWO verified
+        // NEAR chains are needed to pick the faster winner, a 200 ms
+        // post-first-success window and a 1.8 s single-URL probe budget.
+        expect(cfg.concurrency).assertEqual(12);
         expect(cfg.targetSuccesses).assertEqual(2);
-        expect(cfg.graceAfterFirstMs).assertEqual(350);
+        expect(cfg.graceAfterFirstMs).assertEqual(200);
         // Wave 1 stays small (12) so only a fraction of the 60-pool is on the
         // critical path to a verified RUNNING.
         expect(cfg.firstWaveSize).assertEqual(12);
         // Single-URL race budget: wave 1 + the post-first-success grace must
-        // stay well under the 2.5-3 s verified boot target.
-        expect(cfg.probeTimeoutMs).assertEqual(2200);
-        expect(cfg.probeTimeoutMs + cfg.graceAfterFirstMs <= 2700).assertTrue();
+        // stay well under the 2.5 s verified boot target.
+        expect(cfg.probeTimeoutMs).assertEqual(1800);
+        expect(cfg.probeTimeoutMs + cfg.graceAfterFirstMs <= 2000).assertTrue();
+      });
+
+      it('hardTotalBootBudgetCapsTheWorstCaseAtEightSeconds', 0, () => {
+        // The whole race (every wave, the secondary-URL pass and the FAR
+        // fallback) shares one hard wall-clock deadline. A total outage must
+        // fail closed in <= 8-9 s, never stack probes into a >1 minute boot.
+        expect(STARTUP_TOTAL_BUDGET_MS).assertEqual(8000);
+        expect(STARTUP_TOTAL_BUDGET_MS <= 8000).assertTrue();
+      });
+
+      it('frontLoadsTheLastKnownGoodCandidateAndKeepsOrderStable', 0, () => {
+        const candidates: Array<string> = ['a1', 'b1', 'c1', 'd1'];
+        const reordered: Array<string> = frontLoadAutoSelectCandidate(candidates, 'c1');
+        expect(reordered[0]).assertEqual('c1');
+        expect(reordered.length).assertEqual(4);
+        expect(reordered[1]).assertEqual('a1');
+        expect(reordered[2]).assertEqual('b1');
+        expect(reordered[3]).assertEqual('d1');
+        // Already first / not in the plan / empty preference: untouched.
+        expect(frontLoadAutoSelectCandidate(candidates, 'a1')).assertEqual(candidates);
+        expect(frontLoadAutoSelectCandidate(candidates, 'ghost')).assertEqual(candidates);
+        expect(frontLoadAutoSelectCandidate(candidates, '')).assertEqual(candidates);
+        expect(frontLoadAutoSelectCandidate([], 'a1').length).assertEqual(0);
       });
 
       it('manualAutoSelectUsesAWiderWaveAndCrisperGrace', 0, () => {
@@ -530,7 +555,11 @@ export default function proxyGatePolicyTest() {
         expect(cfg.probeTimeoutMs).assertEqual(2500);
         // Top-24 diverse wave across every airport, not the whole 60-pool.
         expect(cfg.firstWaveSize).assertEqual(24);
-        expect(cfg.concurrency >= fastBootRaceConfig(true).concurrency).assertTrue();
+        // Boot races the widest parallel wave (12); the manual pass covers a
+        // WIDER candidate set (24) with a higher success target and a longer
+        // settle window so its verdict is stable.
+        expect(fastBootRaceConfig(true).concurrency >= cfg.concurrency).assertTrue();
+        expect(cfg.firstWaveSize > fastBootRaceConfig(true).firstWaveSize).assertTrue();
         expect(cfg.targetSuccesses > fastBootRaceConfig(true).targetSuccesses).assertTrue();
         expect(cfg.graceAfterFirstMs > fastBootRaceConfig(true).graceAfterFirstMs).assertTrue();
       });
