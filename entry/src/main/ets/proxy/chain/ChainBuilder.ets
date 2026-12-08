@@ -30,7 +30,8 @@ import {
   ChainAdvancedConfig,
   LandingExitConfig,
   LandingProtocol,
-  ProxyNode
+  ProxyNode,
+  TransitSelectionMode
 } from '../../contracts/ProxyContracts';
 import {
   ChainBuildOutput,
@@ -44,7 +45,13 @@ import {
   parseStructuredName
 } from './ChainModel';
 import { composeFallbackOrder, FallbackRow } from './FallbackComposer';
-import { validateChainPool } from './ChainValidator';
+import {
+  ISSUE_DANGLING_DIALER_PROXY,
+  ISSUE_DEPTH_3,
+  ISSUE_DUPLICATE_NAME,
+  ISSUE_PROTOCOL_GATE,
+  validateChainPool
+} from './ChainValidator';
 import { filterRealProxyNodes, q } from '../config/ConfigBuilder';
 import { DEFAULT_CANDIDATE_POOL_SIZE, DEFAULT_MAX_SLOTS_PER_HOST } from '../core/ProxyConstants';
 
@@ -103,6 +110,11 @@ export function resolveTransitNameForChain(chainName: string): string {
 export function sanitizeTransitLinesForMobile(lines: Array<string>, newName: string): Array<string> {
   const out: Array<string> = [];
   let inEchOpts = 0;
+  // YAML block-scalar continuation guard: when `name:` ends with `|`, `|-`,
+  // `|+`, `>`, `>-` or `>+`, every subsequent MORE-INDENTED line belongs to
+  // that scalar. Emitting them would leave orphaned text under the renamed
+  // key and corrupt the generated config, so they are consumed (skipped).
+  let nameBlockKeyIndent = -1;
   const type = scalarOf(lines, 'type').toLowerCase();
   const isVless = type === 'vless';
   for (const line of lines) {
@@ -112,19 +124,27 @@ export function sanitizeTransitLinesForMobile(lines: Array<string>, newName: str
       continue;
     }
     const trimmed = line.trim();
+    const indent = line.length - line.trimStart().length;
+    if (nameBlockKeyIndent >= 0) {
+      if (trimmed.length === 0) {
+        continue;
+      }
+      if (indent > nameBlockKeyIndent) {
+        continue;
+      }
+      nameBlockKeyIndent = -1; // fell back to the parent level
+    }
     // ech-opts block: skip key line and any deeper-indented children.
     if (inEchOpts > 0) {
       if (trimmed.length === 0) {
         continue;
       }
-      const indent = line.length - line.trimStart().length;
       if (indent > inEchOpts) {
         continue;
       }
       inEchOpts = 0; // fell back to the parent level
     }
     if (trimmed.startsWith('ech-opts:')) {
-      const indent = line.length - line.trimStart().length;
       inEchOpts = indent;
       continue;
     }
@@ -151,12 +171,16 @@ export function sanitizeTransitLinesForMobile(lines: Array<string>, newName: str
     // ALWAYS quoted: airport labels routinely contain `,`, `#`, `:`, `[`,
     // `]` or `"`, which would corrupt the YAML (or split an inline member)
     // if emitted bare.
-    if (trimmed.startsWith('- name:')) {
-      out.push('- name: ' + q(newName));
-      continue;
-    }
-    if (trimmed.startsWith('name:')) {
-      out.push('  name: ' + q(newName));
+    const isListItemName: boolean = trimmed.startsWith('- name:');
+    if (isListItemName || trimmed.startsWith('name:')) {
+      const rawValue: string = trimmed.substring((isListItemName ? '- name:' : 'name:').length).trim();
+      const blockScalar: boolean = rawValue === '|' || rawValue === '|-' || rawValue === '|+' ||
+        rawValue === '>' || rawValue === '>-' || rawValue === '>+';
+      // The `name` KEY column: a list item's key starts after "- ".
+      if (blockScalar) {
+        nameBlockKeyIndent = indent + (isListItemName ? 2 : 0);
+      }
+      out.push(isListItemName ? '- name: ' + q(newName) : '  name: ' + q(newName));
       continue;
     }
     // Drop nil values.
@@ -254,12 +278,215 @@ function quotedMembers(members: Array<string>): string {
   return quoted.join(', ');
 }
 
+/**
+ * Protected target domains (muse.ai + the identity/telemetry endpoints the
+ * WebView depends on). A DIRECT bypass rule for one of these — or for any
+ * PARENT suffix such as `ai` or `com` — would hand a protected destination a
+ * real-IP route, so those hosts are never accepted as bypass domains.
+ */
+const PROTECTED_BYPASS_DOMAINS: Array<string> = [
+  'muse.ai', 'google.com', 'googleapis.com', 'gstatic.com',
+  'apple.com', 'openai.com', 'chatgpt.com', 'cloudflare.com'
+];
+
+function isIpv4Literal(value: string): boolean {
+  const parts: Array<string> = value.split('.');
+  if (parts.length !== 4) {
+    return false;
+  }
+  for (let i = 0; i < parts.length; i++) {
+    const part: string = parts[i];
+    if (part.length === 0 || part.length > 3) {
+      return false;
+    }
+    for (let k = 0; k < part.length; k++) {
+      const c: number = part.charCodeAt(k);
+      if (c < 48 || c > 57) {
+        return false;
+      }
+    }
+    if (parseInt(part, 10) > 255) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isIpv6Literal(value: string): boolean {
+  if (value.indexOf(':') < 0 || value.length > 45) {
+    return false;
+  }
+  // Hex digits, colons and (IPv4-mapped) dots only; no whitespace/slashes.
+  if (!/^[0-9a-f:.]+$/.test(value)) {
+    return false;
+  }
+  const doubleColon: number = value.indexOf('::');
+  if (doubleColon >= 0 && value.indexOf('::', doubleColon + 1) >= 0) {
+    return false;
+  }
+  return true;
+}
+
+/** RFC-1123 hostname: 2+ labels, each 1..63 chars of [a-z0-9-], no edge '-'. */
+function isValidHostname(value: string): boolean {
+  if (value.length === 0 || value.length > 253) {
+    return false;
+  }
+  const labels: Array<string> = value.split('.');
+  if (labels.length < 2) {
+    return false;
+  }
+  for (let i = 0; i < labels.length; i++) {
+    const label: string = labels[i];
+    if (label.length === 0 || label.length > 63) {
+      return false;
+    }
+    if (label.charAt(0) === '-' || label.charAt(label.length - 1) === '-') {
+      return false;
+    }
+    for (let k = 0; k < label.length; k++) {
+      const ch: string = label.charAt(k);
+      const c: number = ch.charCodeAt(0);
+      const alnum: boolean = (c >= 48 && c <= 57) || (c >= 97 && c <= 122);
+      if (!alnum && ch !== '-') {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Validate a candidate `airportBypassDomains` entry.
+ *
+ * Accepts ONLY valid RFC-1123 hostnames with at least TWO dot-separated
+ * labels (rejects single-label hosts such as `ai`, `com`, `localhost`) or
+ * valid IPv4/IPv6 literals. Rejects any host equal to — or a parent suffix
+ * of — a protected target domain (`ai` would match `muse.ai`, `com` would
+ * match `google.com`).
+ */
+export function isValidBypassHost(host: string): boolean {
+  const lower: string = host.trim().toLowerCase();
+  if (lower.length === 0) {
+    return false;
+  }
+  const normalized: string = lower.endsWith('.')
+    ? lower.substring(0, lower.length - 1) : lower;
+  if (normalized.length === 0) {
+    return false;
+  }
+  if (!isIpv4Literal(normalized) && !isIpv6Literal(normalized) &&
+    !isValidHostname(normalized)) {
+    return false;
+  }
+  for (let i = 0; i < PROTECTED_BYPASS_DOMAINS.length; i++) {
+    const protectedDomain: string = PROTECTED_BYPASS_DOMAINS[i];
+    if (normalized === protectedDomain || protectedDomain.endsWith('.' + normalized)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 interface CandidateRow {
   node: ProxyNode;
   transitName: string;
   chainName: string;
   healthScore: number;
   degraded: boolean;
+}
+
+/** True for validation findings that can be fixed by dropping ONE pair. */
+function isPairLevelIssue(code: string): boolean {
+  return code === ISSUE_DANGLING_DIALER_PROXY || code === ISSUE_DEPTH_3 ||
+    code === ISSUE_PROTOCOL_GATE || code === ISSUE_DUPLICATE_NAME;
+}
+
+/**
+ * Drop every pair implicated in a pair-level `severity === 'error'` issue.
+ * Duplicate names keep their FIRST occurrence; dangling/depth/protocol pairs
+ * are removed outright. Callers re-validate the surviving pairs once.
+ */
+function pruneOffendingPairs(pairs: Array<ChainPair>,
+  issues: Array<ChainValidationIssue>): Array<ChainPair> {
+  const badSubjects: Set<string> = new Set<string>();
+  const duplicateSubjects: Set<string> = new Set<string>();
+  for (let i = 0; i < issues.length; i++) {
+    const issue: ChainValidationIssue = issues[i];
+    if (issue.severity !== 'error' || !isPairLevelIssue(issue.code)) {
+      continue;
+    }
+    if (issue.code === ISSUE_DUPLICATE_NAME) {
+      duplicateSubjects.add(issue.subject);
+    } else {
+      badSubjects.add(issue.subject);
+    }
+  }
+  if (badSubjects.size === 0 && duplicateSubjects.size === 0) {
+    return pairs;
+  }
+  const kept: Array<ChainPair> = [];
+  const keptNames: Set<string> = new Set<string>();
+  for (let i = 0; i < pairs.length; i++) {
+    const pair: ChainPair = pairs[i];
+    if (badSubjects.has(pair.transitName) || badSubjects.has(pair.chainName)) {
+      continue;
+    }
+    if (duplicateSubjects.has(pair.transitName) || duplicateSubjects.has(pair.chainName)) {
+      if (keptNames.has(pair.transitName) || keptNames.has(pair.chainName)) {
+        continue;
+      }
+    }
+    kept.push(pair);
+    keptNames.add(pair.transitName);
+    keptNames.add(pair.chainName);
+  }
+  return kept;
+}
+
+/** Airport tag of a candidate row (mirrors the minting rule in buildChainedPool). */
+function rowAirportOf(row: CandidateRow): string {
+  const parsed = parseStructuredName(row.node.name);
+  if (parsed.role !== 'plain') {
+    return parsed.airport;
+  }
+  return row.node.airport.length > 0 ? row.node.airport : 'airport';
+}
+
+/** Label of a candidate row (mirrors the minting rule in buildChainedPool). */
+function rowLabelOf(row: CandidateRow): string {
+  const parsed = parseStructuredName(row.node.name);
+  return parsed.role === 'plain' ? row.node.name : parsed.label;
+}
+
+/**
+ * Match `pinnedTransitNode` against a row: exact node name, exact chain
+ * name, exact transit name, or a structured `role | airport | label` match
+ * (the legacy `落地 |` prefix included).
+ */
+function matchesPinnedTransit(row: CandidateRow, pinned: string): boolean {
+  if (row.node.name === pinned || row.chainName === pinned || row.transitName === pinned) {
+    return true;
+  }
+  const rowAirport: string = rowAirportOf(row);
+  const rowLabel: string = rowLabelOf(row);
+  const firstDelim: number = pinned.indexOf(NAME_DELIMITER);
+  if (firstDelim > 0) {
+    const role: string = pinned.substring(0, firstDelim);
+    if (role === LANDING_ROLE || role === CHAIN_PREFIX || role === '前置') {
+      const rest: string = pinned.substring(firstDelim + NAME_DELIMITER.length);
+      const secondDelim: number = rest.indexOf(NAME_DELIMITER);
+      if (secondDelim > 0) {
+        const airport: string = rest.substring(0, secondDelim);
+        const label: string = rest.substring(secondDelim + NAME_DELIMITER.length);
+        if (label.length > 0) {
+          return airport === rowAirport && label === rowLabel;
+        }
+      }
+    }
+  }
+  // Bare structured label (`US 01`) also identifies the row.
+  return pinned === rowLabel;
 }
 
 /**
@@ -277,10 +504,6 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   decryptedLandingSecret: string, healthScores: Map<string, number>, degradedHosts: Set<string>,
   championName: string): ChainBuildOutput {
   const issues: Array<ChainValidationIssue> = [];
-  const pairs: Array<ChainPair> = [];
-  const airportBypass: Array<string> = [];
-  const bypassSeen: Set<string> = new Set<string>();
-  const emittedNames: Array<string> = [];
 
   const poolSize = chainConfig.fallbackPoolSize > 0
     ? chainConfig.fallbackPoolSize : DEFAULT_CANDIDATE_POOL_SIZE;
@@ -304,9 +527,6 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
     const label = parsed.role === 'plain' ? node.name : parsed.label;
     const transitName = formatTransitName(airport, label);
     const chainName = formatLandingChainName(airport, label);
-    const transitLines = sanitizeTransitLinesForMobile(node.lines, transitName);
-    const landingLines = buildLandingProxyLines(chainName, transitName,
-      chainConfig.landing, decryptedLandingSecret);
     const hs = healthScores.has(node.name) ? healthScores.get(node.name)! : Number.MAX_SAFE_INTEGER;
     rows.push({
       node: node,
@@ -315,15 +535,14 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
       healthScore: hs,
       degraded: degradedHosts.has(node.server)
     });
-    if (!bypassSeen.has(node.server)) {
-      bypassSeen.add(node.server);
-      airportBypass.push(node.server);
-    }
   }
 
-  // 2. Fallback order via the 4-pass host-aware composer.
+  // 2. Fallback order via the 4-pass host-aware composer. SINGLE_NODE
+  //    (指定节点) pins exactly ONE user-chosen transit; a missing pinned node
+  //    fails closed with a clear validation error instead of silently using
+  //    a different route.
   const composerRows: Array<FallbackRow> = rows.map((r: CandidateRow): FallbackRow => {
-    const label = parseStructuredName(r.node.name).label;
+    const label = rowLabelOf(r);
     const fr: FallbackRow = {
       name: r.chainName,
       server: r.node.server,
@@ -337,24 +556,61 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
     };
     return fr;
   });
-  const championChainName = championName.length > 0 ? championName : '';
-  const ordered = composeFallbackOrder(composerRows, poolSize, maxShared, championChainName);
+  let ordered: Array<FallbackRow> = [];
+  const pinnedTransit: string = chainConfig.pinnedTransitNode.trim();
+  if (chainConfig.transitMode === TransitSelectionMode.SINGLE_NODE &&
+    pinnedTransit.length > 0) {
+    let pinnedRow: CandidateRow | null = null;
+    for (let i = 0; i < rows.length; i++) {
+      if (matchesPinnedTransit(rows[i], pinnedTransit)) {
+        pinnedRow = rows[i];
+        break;
+      }
+    }
+    if (pinnedRow === null) {
+      const missing: ChainValidationIssue = {
+        code: 'pinned_transit_missing',
+        severity: 'error',
+        subject: pinnedTransit,
+        message: '指定的固定中转节点不存在于当前订阅池中'
+      };
+      issues.push(missing);
+      // FAIL CLOSED: no pair is emitted, so ProxyManager refuses to boot a
+      // chained config (isUsableChainInjection => false).
+      const empty: ChainBuildOutput = {
+        pairs: [],
+        fallbackMembers: [],
+        extraProxiesYaml: [],
+        extraGroupsYaml: [],
+        primaryExitGroupName: GROUP_PRIMARY,
+        airportBypassDomains: [],
+        validationIssues: issues
+      };
+      return empty;
+    }
+    const pinnedChainName: string = pinnedRow.chainName;
+    for (let i = 0; i < composerRows.length; i++) {
+      if (composerRows[i].name === pinnedChainName) {
+        ordered.push(composerRows[i]);
+        break;
+      }
+    }
+  } else {
+    const championChainName = championName.length > 0 ? championName : '';
+    ordered = composeFallbackOrder(composerRows, poolSize, maxShared, championChainName);
+  }
 
   // 3. Emit only the ordered subset as pairs (keeps output minimal).
-  const orderedNames: Set<string> = new Set<string>();
-  for (const row of ordered) {
-    orderedNames.add(row.name);
-  }
+  let pairs: Array<ChainPair> = [];
   const nameToRow: Map<string, CandidateRow> = new Map<string, CandidateRow>();
-  for (const r of rows) {
-    nameToRow.set(r.chainName, r);
+  for (let i = 0; i < rows.length; i++) {
+    nameToRow.set(rows[i].chainName, rows[i]);
   }
-  for (const row of ordered) {
-    const src = nameToRow.get(row.name);
+  for (let i = 0; i < ordered.length; i++) {
+    const src: CandidateRow | undefined = nameToRow.get(ordered[i].name);
     if (src === undefined) {
       continue;
     }
-    const label = parseStructuredName(src.node.name).label;
     const pair: ChainPair = {
       transitName: src.transitName,
       chainName: src.chainName,
@@ -362,7 +618,7 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
       transitPort: src.node.port,
       regionCode: src.node.regionCode,
       airport: src.node.airport,
-      isNear: isNearRegionLabel(label),
+      isNear: isNearRegionLabel(rowLabelOf(src)),
       transitYamlLines: sanitizeTransitLinesForMobile(src.node.lines, src.transitName),
       landingYamlLines: buildLandingProxyLines(src.chainName, src.transitName,
         chainConfig.landing, decryptedLandingSecret)
@@ -370,30 +626,86 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
     pairs.push(pair);
   }
 
-  // 4. Group membership: fallback members, near pool, remote pool.
-  const fallbackMembers: Array<string> = ordered.map((r: FallbackRow): string => r.name);
+  // 4. Structural validation. Any pair-level error (dangling dialer-proxy,
+  //    depth-3, duplicate name, protocol gate) prunes the offending pair(s)
+  //    ONCE; the survivors are re-validated and any remaining error is
+  //    surfaced so the runtime can fail closed.
+  let emittedNames: Array<string> = [];
+  for (let i = 0; i < pairs.length; i++) {
+    emittedNames.push(pairs[i].transitName);
+    emittedNames.push(pairs[i].chainName);
+  }
+  let validationIssues: Array<ChainValidationIssue> = validateChainPool({
+    pairs: pairs,
+    landingProtocol: chainConfig.landing.protocol,
+    landingServer: chainConfig.landing.server,
+    landingPort: chainConfig.landing.port,
+    strictProtocolGate: chainConfig.strictProtocolGate,
+    emittedProxyNames: emittedNames
+  });
+  const pruned: Array<ChainPair> = pruneOffendingPairs(pairs, validationIssues);
+  if (pruned.length !== pairs.length) {
+    pairs = pruned;
+    emittedNames = [];
+    for (let i = 0; i < pairs.length; i++) {
+      emittedNames.push(pairs[i].transitName);
+      emittedNames.push(pairs[i].chainName);
+    }
+    validationIssues = validateChainPool({
+      pairs: pairs,
+      landingProtocol: chainConfig.landing.protocol,
+      landingServer: chainConfig.landing.server,
+      landingPort: chainConfig.landing.port,
+      strictProtocolGate: chainConfig.strictProtocolGate,
+      emittedProxyNames: emittedNames
+    });
+  }
+  for (let i = 0; i < validationIssues.length; i++) {
+    if (validationIssues[i].severity === 'error') {
+      issues.push(validationIssues[i]);
+    }
+  }
+
+  // 5. Group membership: fallback members, near pool, remote pool.
+  const fallbackMembers: Array<string> = [];
   const nearMembers: Array<string> = [];
   const remoteMembers: Array<string> = [];
-  for (const pair of pairs) {
+  for (let i = 0; i < pairs.length; i++) {
+    const pair: ChainPair = pairs[i];
+    fallbackMembers.push(pair.chainName);
     if (pair.isNear) {
       nearMembers.push(pair.chainName);
     } else {
       remoteMembers.push(pair.chainName);
     }
   }
-  for (const p of pairs) {
-    emittedNames.push(p.transitName);
-    emittedNames.push(p.chainName);
+
+  // 6. Airport bypass domains: ONLY servers of pairs actually emitted, and
+  //    only when the user has not disabled the bypass. Invalid hosts (single
+  //    label, protected-domain suffixes) are dropped instead of emitting a
+  //    real-IP DIRECT hole.
+  const airportBypass: Array<string> = [];
+  if (chainConfig.bypassAirportDomains !== false) {
+    const bypassSeen: Set<string> = new Set<string>();
+    for (let i = 0; i < pairs.length; i++) {
+      const server: string = pairs[i].transitServer;
+      if (bypassSeen.has(server) || !isValidBypassHost(server)) {
+        continue;
+      }
+      bypassSeen.add(server);
+      airportBypass.push(server);
+    }
   }
 
-  // 5. YAML emission — proxies then groups (strings, zero anchors).
+  // 7. YAML emission — proxies then groups (strings, zero anchors).
   const extraProxiesYaml: Array<string> = [];
-  for (const pair of pairs) {
-    for (const line of pair.transitYamlLines) {
-      extraProxiesYaml.push(line);
+  for (let i = 0; i < pairs.length; i++) {
+    const pair: ChainPair = pairs[i];
+    for (let k = 0; k < pair.transitYamlLines.length; k++) {
+      extraProxiesYaml.push(pair.transitYamlLines[k]);
     }
-    for (const line of pair.landingYamlLines) {
-      extraProxiesYaml.push(line);
+    for (let k = 0; k < pair.landingYamlLines.length; k++) {
+      extraProxiesYaml.push(pair.landingYamlLines[k]);
     }
   }
 
@@ -434,19 +746,6 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
     extraGroupsYaml.push('  proxies: [' + quotedMembers(remoteMembers) + ']');
   } else {
     extraGroupsYaml.push('  proxies: [' + q(GROUP_FALLBACK) + ']');
-  }
-
-  // 6. Validation.
-  const validationIssues = validateChainPool({
-    pairs: pairs,
-    landingProtocol: chainConfig.landing.protocol,
-    landingServer: chainConfig.landing.server,
-    landingPort: chainConfig.landing.port,
-    strictProtocolGate: chainConfig.strictProtocolGate,
-    emittedProxyNames: emittedNames
-  });
-  for (const vi of validationIssues) {
-    issues.push(vi);
   }
 
   const output: ChainBuildOutput = {

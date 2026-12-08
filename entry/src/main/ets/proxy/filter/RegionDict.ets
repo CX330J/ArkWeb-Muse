@@ -28,9 +28,15 @@ export interface RegionAliasEntry {
 /** Default preferred regions for the US-Muse persona (tier order US > JP > SG > TW). */
 export const DEFAULT_PREFERRED_REGIONS: Array<string> = ['US', 'JP', 'SG', 'TW'];
 
-/** Default blocked (sanctioned / high-risk) regions. */
+/**
+ * Default blocked (sanctioned / high-risk) regions.
+ *
+ * HK is intentionally absent: it is a legitimate NEAR-region 1st-hop transit
+ * (the landing exit is a US residential IP), so blocking it starved the
+ * near-only pool. Only sanctioned / high-risk regions stay blocked.
+ */
 export const DEFAULT_BLOCKED_REGIONS: Array<string> =
-  ['HK', 'MO', 'CN', 'RU', 'IR', 'KP', 'CU', 'SY', 'BY', 'VE', 'MM', 'SD'];
+  ['MO', 'CN', 'RU', 'IR', 'KP', 'CU', 'SY', 'BY', 'VE', 'MM', 'SD'];
 
 /** Unrecognized / ambiguous region code. */
 export const REGION_OTHER = 'OTHER';
@@ -553,9 +559,23 @@ function isCoveredBySpan(spans: Array<RegionSpan>, start: number, end: number): 
   return false;
 }
 
+/**
+ * Two-letter ISO aliases that are ALSO ordinary English words. Matching them
+ * in the lowercased pass misclassifies names like `No.1 Premium` as Norway
+ * and `IT 01` style words as Italy. They are accepted only as UPPERCASE ISO
+ * tokens by Pass 2 (`NO`, `IT`, `MY`, `AT`, `BE`, `IN`).
+ */
+const LOWERCASE_AMBIGUOUS_ALIASES: Set<string> = new Set<string>(
+  ['no', 'it', 'my', 'at', 'be', 'in']);
+
 /** Pass 1 (longest-first countries + span suppression) and Pass 2 (ISO-2 tokens). */
 function passCountries(text: string, raw: string, found: Set<string>, spans: Array<RegionSpan>): void {
   for (const entry of COUNTRY_ALIASES_SORTED) {
+    if (entry.alias.length === 2 && isAsciiAlias(entry.alias) &&
+      LOWERCASE_AMBIGUOUS_ALIASES.has(entry.alias)) {
+      // Uppercase ISO tokens are handled by Pass 2 on the raw string.
+      continue;
+    }
     const idx = findBoundaryMatch(text, entry.alias);
     if (idx < 0) {
       continue;

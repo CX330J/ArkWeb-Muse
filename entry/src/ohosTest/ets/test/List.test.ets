@@ -10,6 +10,7 @@ import fingerprintScriptBuilderTest from './FingerprintScriptBuilder.test';
 import proxyGatePolicyTest from './ProxyGatePolicy.test';
 import privacyIsolationTest from './PrivacyIsolation.test';
 import webContextMenuProxyTest from './WebContextMenuProxy.test';
+import auditWave1ProxyTest from './AuditWave1Proxy.test';
 
 export default function testsuite() {
   abilityTest();
@@ -23,4 +24,5 @@ export default function testsuite() {
   proxyGatePolicyTest();
   privacyIsolationTest();
   webContextMenuProxyTest();
+  auditWave1ProxyTest();
 }

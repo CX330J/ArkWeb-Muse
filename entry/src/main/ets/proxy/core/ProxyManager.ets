@@ -36,6 +36,7 @@ import {
   ISecureVault
 } from '../../contracts/CoreContracts';
 import {
+  ChainAdvancedConfig,
   IProxyManager,
   HopAttributionStatus,
   ProxyGroup,
@@ -45,6 +46,7 @@ import {
   ProxySnapshot,
   ProxyTraffic
 } from '../../contracts/ProxyContracts';
+import { CoreOpResult } from 'libmihomo.so';
 import {
   AutomationDecision,
   NetworkAutoAction,
@@ -203,6 +205,12 @@ const READY_PROBE_MAX_TRIES: number = 20;
 const READY_PROBE_CAP_MS: number = 12000;
 /** Foreground liveness: grace before the single re-probe after a failed /version (ms). */
 const KERNEL_RECOVERY_RETRY_MS: number = 300;
+/**
+ * Hard cap on `MihomoCore.start()`. A frozen kernel parse/start must never
+ * latch `busy` forever: on timeout the kernel is stopped and the lifecycle
+ * fails closed so the next enable/restart can retry.
+ */
+const KERNEL_START_TIMEOUT_MS: number = 20000;
 /** Port-conflict retry: socket release grace before the single kernel restart (ms). */
 const PORT_CONFLICT_RETRY_MS: number = 250;
 /** ArkWeb proxy override IPC timeout (ms). */
@@ -353,7 +361,9 @@ export function pickFastestProbe(outcomes: Array<NodeProbeOutcome>): NodeProbeOu
 
 /** True for mihomo built-in targets that must never be probed as proxies. */
 function isBuiltinProxyName(name: string): boolean {
-  const upper: string = name.toUpperCase();
+  // Trim so ` DIRECT ` cannot sneak past the check while the kernel resolves
+  // it to the builtin outbound.
+  const upper: string = name.trim().toUpperCase();
   return upper === 'DIRECT' || upper === 'REJECT' || upper === 'REJECT-DROP' ||
     upper === 'PASS' || upper === 'COMPATIBLE' || upper === 'GLOBAL';
 }
@@ -545,6 +555,20 @@ export function upgradeAutomationActionForChain(action: NetworkAutoAction,
     return NetworkAutoAction.ENABLE_CHAINED;
   }
   return action;
+}
+
+/**
+ * A chain injection is usable only when it is enabled, carries at least one
+ * pre-rendered proxy block, AND has no structural validation errors. Anything
+ * else (null, disabled, empty pool, dangling refs, protocol-gate failures)
+ * cannot produce a safe 2-hop route and must FAIL CLOSED instead of silently
+ * degrading to plain 1-hop airport nodes.
+ */
+export function isUsableChainInjection(chain: ChainConfigInjection | null): boolean {
+  if (chain === null || !chain.enabled || chain.extraProxiesYaml.length === 0) {
+    return false;
+  }
+  return chain.validationErrors === undefined || chain.validationErrors.length === 0;
 }
 
 /**
@@ -852,8 +876,12 @@ export class ProxyManagerImpl implements IProxyManager {
   private lastPoolSignature: string = '';
   /** Single-flight guard for the silent timed pool refresh. */
   private timedRefreshRunning: boolean = false;
+  /** Re-entrancy guard: one sticky heartbeat at a time (P1-PROXY-5). */
+  private stickyTickRunning: boolean = false;
   /** Candidate names currently registered with the sticky controller. */
   private stickyTopologyNames: Set<string> = new Set<string>();
+  /** Last live `自动容灾优选` landing-chain members (60-chain pool snapshot). */
+  private liveChainMembers: Array<string> = [];
 
   constructor(logger: ILogger | null) {
     this.logger = logger;
@@ -880,7 +908,8 @@ export class ProxyManagerImpl implements IProxyManager {
   wireDependencies(prefs: IPreferencesStore, vault: ISecureVault, logger: ILogger | null): void {
     this.logger = logger;
     this.settings = new ProxySettingsStore(prefs, vault, logger);
-    this.subs = new Subscriptions(prefs, this.filesDir, logger);
+    // Pass the vault so subscription URLs are encrypted at rest (HUKS).
+    this.subs = new Subscriptions(prefs, this.filesDir, logger, vault);
     this.stickyPersistencePrefs = prefs;
     // Restore the sticky reputation (EWMA/streak/abandon/quarantine). The
     // controller tolerates malformed/legacy JSON by design; guard anyway so a
@@ -1164,12 +1193,18 @@ export class ProxyManagerImpl implements IProxyManager {
       if (finalProbe.ok) {
         return true;
       }
-      // Revival failed: ArkWeb must never keep a proxy override pointing at a
-      // dead local port, and the runtime must not keep claiming RUNNING.
-      try {
-        await this.removeWebProxy();
-      } catch (err) {
-        this.logWarn('kernel recovery: remove web proxy failed: ' + this.errText(err));
+      // Revival failed. P0-APP-2 (proxy side): while a proxy mode is
+      // requested, KEEP the ArkWeb override pointed at the dead local port so
+      // traffic stays fail-closed; only an intentional DIRECT runtime clears
+      // it. The runtime still drops out of RUNNING below.
+      if (this.mode === ProxyMode.DIRECT) {
+        try {
+          await this.removeWebProxy();
+        } catch (err) {
+          this.logWarn('kernel recovery: remove web proxy failed: ' + this.errText(err));
+        }
+      } else {
+        this.logWarn('kernel recovery: keeping ArkWeb proxy override pointed at the dead local port (fail-closed)');
       }
       if (this.snapshot.state !== ProxyRuntimeState.ERROR) {
         this.fail('kernel recovery failed after foreground wake');
@@ -1181,6 +1216,13 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   async selectNode(group: string, node: string): Promise<boolean> {
+    // P0-APP-5: a builtin outbound name (DIRECT / REJECT / GLOBAL / …) is
+    // never a real proxy. Refuse before touching the controller so a
+    // malicious subscription can never switch the live route to DIRECT.
+    if (isBuiltinProxyName(node) || isBuiltinProxyName(group)) {
+      this.logWarn('selectNode rejected builtin name: ' + node);
+      return false;
+    }
     if (this.busy) {
       return false;
     }
@@ -1301,6 +1343,8 @@ export class ProxyManagerImpl implements IProxyManager {
       this.logWarn(this.lastError);
       return null;
     }
+    // Keep the exact live 60-chain pool snapshot for the UI helpers.
+    this.liveChainMembers = filterLandingChainCandidates(fallbackMembers);
     const chainName: string =
       resolveChainedSelectionTarget(node, fallbackMembers, this.getLoadedNodes());
     if (chainName.length === 0) {
@@ -1350,6 +1394,12 @@ export class ProxyManagerImpl implements IProxyManager {
     // Public contract: `> 0` delay, `-1` on any failure. The sticky probe
     // distinguishes controller-offline (-2) internally, but pingNode keeps
     // the legacy `<= 0` failure signal for callers/UI.
+    //
+    // P0-APP-5: never probe a mihomo builtin (DIRECT/REJECT/…): the
+    // controller would resolve it to a real outbound or 404.
+    if (isBuiltinProxyName(name)) {
+      return -1;
+    }
     //
     // STRICT CHAIN: in chained mode a plain NodeExplorer row must be measured
     // through its REAL 2-hop `Webshare | ...` chain, never through the plain
@@ -1413,12 +1463,62 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
+   * P1-APP-2 helper: the EXACT live probe targets for the current mode.
+   *
+   *  - CHAINED: the live `自动容灾优选` landing-chain members (the real 2-hop
+   *    routes the device uses), never plain 1-hop subscription names;
+   *  - STANDARD: the prioritized real node pool.
+   *
+   * AppCoordinator / NodeExplorerView use this instead of re-deriving the
+   * pool, so a manual "全部测速" probes the same routes the runtime selected.
+   */
+  async getProbeTargets(): Promise<Array<string>> {
+    if (this.mode === ProxyMode.CHAINED) {
+      const chains: Array<string> =
+        filterLandingChainCandidates(await this.fetchGroupMembers(GROUP_FALLBACK));
+      if (chains.length > 0) {
+        this.liveChainMembers = chains.slice();
+      }
+      return chains;
+    }
+    return prioritizeAutoSelectNodes(this.getLoadedNodes(), AUTO_PROBE_MAX_CANDIDATES);
+  }
+
+  /**
+   * P1-APP-2 helper: plain pool-node names backing the LIVE chained pool.
+   *
+   * The chained exit group holds structured `Webshare | <airport> | <label>`
+   * names while NodeExplorerView renders plain `ProxyNode.name` rows; this
+   * maps the live 60-chain pool back onto those rows (deduplicated, live
+   * order preserved). Empty outside CHAINED mode or before a live pool is
+   * known (fail closed — never invent rows).
+   */
+  getLiveChainedPlainNames(): Array<string> {
+    if (this.mode !== ProxyMode.CHAINED || this.liveChainMembers.length === 0) {
+      return [];
+    }
+    const indexes: NodeLookupIndexes = buildNodeLookupIndexes(this.getLoadedNodes());
+    const out: Array<string> = [];
+    for (let i = 0; i < this.liveChainMembers.length; i++) {
+      const node: ProxyNode | undefined = resolveFrontNodeForCandidate(this.liveChainMembers[i],
+        indexes.byName, indexes.byAirportLabel, indexes.byLabel);
+      if (node !== undefined && out.indexOf(node.name) < 0) {
+        out.push(node.name);
+      }
+    }
+    return out;
+  }
+
+  /**
    * External probe result (manual 测 / 测速) synced back into the manager so
    * background warm-reserve rotations see it and the UI can persist it.
    */
   syncDelayFromExternalProbe(nodeName: string, delayMs: number): void {
     this.recordMeasuredDelay(nodeName, delayMs);
-    if (this.stickyTopologyNames.has(nodeName)) {
+    // P2-PROXY-7: ONLY positive samples enter the sticky reputation. A manual
+    // timeout (-1) is an operator action, not evidence the node is bad, and
+    // must never poison EWMA / backoff.
+    if (delayMs > 0 && this.stickyTopologyNames.has(nodeName)) {
       this.stickyHealth.recordProbe(nodeName, delayMs);
     }
   }
@@ -1445,11 +1545,20 @@ export class ProxyManagerImpl implements IProxyManager {
    * Mode switch with explicit manual/automation provenance. Only a user mode
    * change records `manualOverrideNetworkKey`; automation re-applying its own
    * policy must never lock the network against future evaluations.
+   *
+   * P2-PROXY-14: refuses cleanly while another lifecycle op owns the kernel
+   * (the in-memory mode would desync from the live kernel), and REVERTS both
+   * the in-memory and persisted mode when the required restart fails.
    */
-  private async setModeInternal(mode: ProxyMode, isManual: boolean): Promise<void> {
+  private async setModeInternal(mode: ProxyMode, isManual: boolean): Promise<boolean> {
     if (this.mode === mode) {
-      return;
+      return true;
     }
+    if (this.busy) {
+      this.logWarn('mode change rejected: busy');
+      return false;
+    }
+    const previous: ProxyMode = this.mode;
     this.mode = mode;
     if (this.settings !== null) {
       await this.settings.saveMode(mode);
@@ -1459,8 +1568,20 @@ export class ProxyManagerImpl implements IProxyManager {
       this.recordManualOverride();
     }
     if (this.state === ProxyRuntimeState.RUNNING) {
-      await this.restartIfRunning();
+      const restarted: boolean = await this.restartIfRunning();
+      if (!restarted) {
+        this.mode = previous;
+        if (this.settings !== null) {
+          await this.settings.saveMode(previous);
+        }
+        this.logWarn('mode change reverted: kernel restart failed');
+        return false;
+      }
     }
+    if (mode !== ProxyMode.CHAINED) {
+      this.liveChainMembers = [];
+    }
+    return true;
   }
 
   subscribe(listener: (snap: ProxySnapshot) => void): () => void {
@@ -1511,9 +1632,21 @@ export class ProxyManagerImpl implements IProxyManager {
       this.logInfo('pool changed while busy; live restart deferred to next lifecycle op');
       return;
     }
+    // P2-PROXY-13 / P2-APP-5: a zero-diff notification (provider metadata
+    // touched, identical candidate pool) must NOT restart a healthy kernel.
+    const signature: string = computePoolSignature(this.getLoadedNodes());
+    if (signature === this.lastPoolSignature) {
+      this.logInfo('pool changed notification ignored: candidate pool unchanged');
+      return;
+    }
     this.logInfo('subscription pool changed; restarting live kernel to refresh the proxy pool');
-    await this.restartIfRunning();
-    this.lastPoolSignature = computePoolSignature(this.getLoadedNodes());
+    const restarted: boolean = await this.restartIfRunning();
+    // Only claim the new signature when the kernel actually took it. A
+    // failed restart leaves the OLD config live, so the next notification
+    // must still see a difference and retry.
+    if (restarted) {
+      this.lastPoolSignature = signature;
+    }
   }
 
   async saveAutomationConfig(cfg: NetworkAutomationConfig): Promise<void> {
@@ -1546,6 +1679,10 @@ export class ProxyManagerImpl implements IProxyManager {
   // --------------------------------------------------------------------------
 
   async probeDelay(nodeName: string, url?: string, timeoutMs?: number): Promise<number> {
+    // P0-APP-5: builtin outbounds are not probeable proxies.
+    if (isBuiltinProxyName(nodeName)) {
+      return -1;
+    }
     if (this.state !== ProxyRuntimeState.RUNNING) {
       return -1;
     }
@@ -1559,10 +1696,14 @@ export class ProxyManagerImpl implements IProxyManager {
       http.RequestMethod.GET);
     if (!result.ok) {
       // Transport failure to the LOCAL controller = device/controller offline
-      // (-2, never counted as a node failure). An HTTP error from a reachable
-      // controller = the chain probe failed (-1).
+      // (-2, never counted as a node failure). An HTTP 404 means the proxy
+      // name does not exist in the live config (stale selection / hot-reload
+      // race) — also an offline-class condition, NOT a node failure (-1).
       const error: string = result.error !== undefined ? result.error : '';
-      return error.indexOf('cannot reach') >= 0 ? STICKY_PROBE_OFFLINE : -1;
+      if (error.indexOf('cannot reach') >= 0 || error.indexOf('(404)') >= 0) {
+        return STICKY_PROBE_OFFLINE;
+      }
+      return -1;
     }
     try {
       const parsed: DelayResponse = JSON.parse(result.body) as DelayResponse;
@@ -1651,12 +1792,17 @@ export class ProxyManagerImpl implements IProxyManager {
   // --------------------------------------------------------------------------
 
   /**
-   * A chain injection is usable only when it is enabled AND carries at least
-   * one pre-rendered proxy block. Anything else (null, disabled, empty pool)
-   * cannot produce a 2-hop route and must degrade to standard mode.
+   * P1-UI-20: push the persisted chain policy into the sticky controller.
+   * `consecutiveFailThreshold` is clamped 1..10 and `switchCooldownSeconds`
+   * 30..3600 so a malformed/legacy value can neither disable anti-flap nor
+   * freeze failover for a day.
    */
-  private static isUsableChain(chain: ChainConfigInjection | null): boolean {
-    return chain !== null && chain.enabled && chain.extraProxiesYaml.length > 0;
+  applyChainPolicy(chain: ChainAdvancedConfig): void {
+    const failThreshold: number = Number.isFinite(chain.consecutiveFailThreshold)
+      ? Math.max(1, Math.min(10, Math.round(chain.consecutiveFailThreshold))) : 3;
+    const cooldownSeconds: number = Number.isFinite(chain.switchCooldownSeconds)
+      ? Math.max(30, Math.min(3600, Math.round(chain.switchCooldownSeconds))) : 120;
+    this.stickyHealth.applyPolicyOverrides(failThreshold, cooldownSeconds);
   }
 
   /**
@@ -1687,6 +1833,9 @@ export class ProxyManagerImpl implements IProxyManager {
       return fail('runtime not wired');
     }
     const snap: ProxySettingsSnapshot = await settings.loadAll();
+    // P1-UI-20: the user's chain policy (fail threshold / switch cooldown)
+    // must actually reach the sticky controller on every config build.
+    this.applyChainPolicy(snap.chainAdvanced);
     // STRICT WEBSHARE CHAIN: an enabled chain ALWAYS runs chained, even when
     // a legacy persisted `snap.mode` still says DIRECT/STANDARD. Heal that
     // persisted mode too so the next cold boot is chained from the first
@@ -1718,7 +1867,7 @@ export class ProxyManagerImpl implements IProxyManager {
         chain = null;
       }
     }
-    if (this.mode === ProxyMode.CHAINED && !ProxyManagerImpl.isUsableChain(chain)) {
+    if (this.mode === ProxyMode.CHAINED && !isUsableChainInjection(chain)) {
       // FAIL CLOSED: never downgrade an enabled Webshare chain to plain
       // 1-hop airport nodes (that would expose the airport IP instead of the
       // US static residential landing exit).
@@ -1775,6 +1924,29 @@ export class ProxyManagerImpl implements IProxyManager {
     return result;
   }
 
+  /**
+   * P1-PROXY-11: race `MihomoCore.start()` against a hard 20 s cap. A kernel
+   * that never resolves (frozen worker, stuck parse) used to leave `busy`
+   * latched forever; on timeout the kernel is stopped (the native bridge
+   * cancels a pending start) and the caller fails closed.
+   */
+  private static async startKernelBounded(configPath: string): Promise<CoreOpResult> {
+    let timer: number = -1;
+    const timeoutPromise: Promise<CoreOpResult> = new Promise<CoreOpResult>(
+      (resolve: (value: CoreOpResult) => void): void => {
+        timer = setTimeout((): void => {
+          resolve({ ok: false, error: 'kernel start timed out after 20000ms' });
+        }, KERNEL_START_TIMEOUT_MS);
+      });
+    try {
+      return await Promise.race([MihomoCore.start(configPath), timeoutPromise]);
+    } finally {
+      if (timer !== -1) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
   private async startCore(generation: number): Promise<EnableResult> {
     if (this.settings === null || this.subs === null) {
       return { ok: false, error: 'runtime not wired' };
@@ -1803,7 +1975,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.activeGroup = exitGroup;
     this.snapshot.mixedPort = cfg.mixedPort;
     this.snapshot.controllerPort = cfg.controllerPort;
-    let started = await MihomoCore.start(configPath);
+    let started: CoreOpResult = await ProxyManagerImpl.startKernelBounded(configPath);
     if (generation !== this.lifecycleGeneration) {
       return { ok: false, error: 'start canceled' };
     }
@@ -1820,7 +1992,7 @@ export class ProxyManagerImpl implements IProxyManager {
         if (generation !== this.lifecycleGeneration) {
           return { ok: false, error: 'start canceled' };
         }
-        started = await MihomoCore.start(configPath);
+        started = await ProxyManagerImpl.startKernelBounded(configPath);
         if (generation !== this.lifecycleGeneration) {
           return { ok: false, error: 'start canceled' };
         }
@@ -2049,12 +2221,14 @@ export class ProxyManagerImpl implements IProxyManager {
           const chains: Array<string> =
             filterLandingChainCandidates(await this.fetchGroupMembers(GROUP_FALLBACK));
           if (chains.length > 0) {
+            this.liveChainMembers = chains.slice();
             const plan: AutoSelectPlan = { candidates: chains, targetGroup: GROUP_FALLBACK };
             return plan;
           }
         }
         const directMembers: Array<string> = filterLandingChainCandidates(exitMembers);
         if (directMembers.length > 0) {
+          this.liveChainMembers = directMembers.slice();
           const plan: AutoSelectPlan = { candidates: directMembers, targetGroup: exitGroup };
           return plan;
         }
@@ -2062,9 +2236,11 @@ export class ProxyManagerImpl implements IProxyManager {
       const fallbackChains: Array<string> =
         filterLandingChainCandidates(await this.fetchGroupMembers(GROUP_FALLBACK));
       if (fallbackChains.length > 0) {
+        this.liveChainMembers = fallbackChains.slice();
         const plan: AutoSelectPlan = { candidates: fallbackChains, targetGroup: GROUP_FALLBACK };
         return plan;
       }
+      this.liveChainMembers = [];
       // FAIL CLOSED: an enabled Webshare chain with no usable landing chain
       // must never fall through to plain 1-hop airport nodes.
       this.logWarn('chained auto-select: no landing chain in the live pool; refusing plain nodes');
@@ -2215,10 +2391,19 @@ export class ProxyManagerImpl implements IProxyManager {
     this.stopStickyHeartbeat();
     this.snapshot.verifiedExitReady = false;
     this.snapshot.gateReason = '';
-    try {
-      this.removeWebProxy().catch(() => {});
-    } catch (err) {
-      // Best effort.
+    // P0-APP-2 (proxy side): FAIL CLOSED. While a proxy mode is requested,
+    // ArkWeb must stay pointed at 127.0.0.1:<mixedPort> even though the
+    // kernel is dead — removing the override would let every socket escape
+    // directly with the real device IP. Only an intentional DIRECT runtime
+    // clears the override.
+    if (this.mode === ProxyMode.DIRECT) {
+      try {
+        this.removeWebProxy().catch(() => {});
+      } catch (err) {
+        // Best effort.
+      }
+    } else {
+      this.logWarn('cleanupAfterFailure: keeping ArkWeb proxy override pointed at the dead local port (fail-closed)');
     }
     MihomoCore.stop();
   }
@@ -2384,68 +2569,95 @@ export class ProxyManagerImpl implements IProxyManager {
    * keeps refreshing its latencies at a low, steady load.
    */
   private async stickyTick(): Promise<void> {
-    if (this.state !== ProxyRuntimeState.RUNNING || this.busy || this.autoSelecting) {
+    // P1-PROXY-5: a slow probe round (up to 6 s) can outlive the 20 s timer;
+    // a re-entrant tick would double the probe load and race the sticky
+    // state machine. Single-flight guard, always released in `finally`.
+    if (this.stickyTickRunning) {
       return;
     }
+    this.stickyTickRunning = true;
     const generation: number = this.lifecycleGeneration;
-    const probeFn: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> =>
-      this.probeDelay(name, url, timeoutMs);
-    const switchFn: StickySwitchFn = (name: string, tier: PoolTier, reason: string): Promise<boolean> =>
-      this.stickySwitch(name, tier, reason);
-    const frontProbeFn: StickyProbeFn | undefined = this.mode === ProxyMode.CHAINED
-      ? (name: string, url: string, timeoutMs: number): Promise<number> =>
-        this.probeDelay(name, url, timeoutMs)
-      : undefined;
-    const decision: StickyTickDecision =
-      await this.stickyHealth.tickActiveHealth(probeFn, switchFn, frontProbeFn);
-    if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING) {
-      return;
-    }
-    this.applyStickyDecision(decision);
-    let proactiveSwitched: boolean = false;
-    let proactiveRan: boolean = false;
-    const healthy: boolean = decision.action === STICKY_ACTION_KEEP ||
-      decision.action === STICKY_ACTION_RECOVERED;
-    if (healthy && !decision.switched) {
-      this.stickyTickCount++;
-      if (this.stickyTickCount % STICKY_PROACTIVE_EVERY_TICKS === 0) {
-        proactiveRan = true;
-        const proactive: StickyTickDecision =
-          await this.stickyHealth.evaluateProactiveOrPromote(probeFn, switchFn);
-        if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING) {
-          return;
-        }
-        this.applyStickyDecision(proactive);
-        proactiveSwitched = proactive.switched;
+    try {
+      if (this.state !== ProxyRuntimeState.RUNNING || this.busy || this.autoSelecting) {
+        return;
       }
-    }
-    // Rolling warm-reserve batch on healthy FOREGROUND ticks: 2 diverse
-    // candidates per tick keeps all 60 pool latencies fresh without a probe
-    // storm (background ticks stay probe-free apart from the active route).
-    if (healthy && !decision.switched && !proactiveRan && !proactiveSwitched &&
-      this.appForeground) {
-      const warmRows: Array<WarmReserveResult> =
-        await this.stickyHealth.tickWarmReserveBatch(probeFn, WARM_RESERVE_BATCH_SIZE);
+      // P1-PROXY-4: re-read the LIVE leaf before probing. A manual tap, a
+      // hot reload or an external controller call may have changed the
+      // selected chain without the sticky controller observing it.
+      await this.syncLiveActiveSelection(this.snapshot.activeGroup);
+      if (generation !== this.lifecycleGeneration ||
+        this.state !== ProxyRuntimeState.RUNNING) {
+        return;
+      }
+      const liveLeaf: string = this.snapshot.activeNode;
+      if (liveLeaf.length > 0 && liveLeaf !== this.stickyHealth.getActiveNode()) {
+        this.stickyHealth.observeActive(liveLeaf, this.tierForName(liveLeaf));
+        this.logInfo('sticky observed live leaf change: ' + liveLeaf);
+      }
+      const probeFn: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> =>
+        this.probeDelay(name, url, timeoutMs);
+      const switchFn: StickySwitchFn = (name: string, tier: PoolTier, reason: string): Promise<boolean> =>
+        this.stickySwitch(name, tier, reason);
+      const frontProbeFn: StickyProbeFn | undefined = this.mode === ProxyMode.CHAINED
+        ? (name: string, url: string, timeoutMs: number): Promise<number> =>
+          this.probeDelay(name, url, timeoutMs)
+        : undefined;
+      const decision: StickyTickDecision =
+        await this.stickyHealth.tickActiveHealth(probeFn, switchFn, frontProbeFn);
       if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING) {
         return;
       }
-      let updated: boolean = false;
-      for (let i = 0; i < warmRows.length; i++) {
-        if (warmRows[i].skipped) {
-          continue;
+      this.applyStickyDecision(decision);
+      let proactiveSwitched: boolean = false;
+      let proactiveRan: boolean = false;
+      const healthy: boolean = decision.action === STICKY_ACTION_KEEP ||
+        decision.action === STICKY_ACTION_RECOVERED;
+      if (healthy && !decision.switched) {
+        this.stickyTickCount++;
+        if (this.stickyTickCount % STICKY_PROACTIVE_EVERY_TICKS === 0) {
+          proactiveRan = true;
+          const proactive: StickyTickDecision =
+            await this.stickyHealth.evaluateProactiveOrPromote(probeFn, switchFn);
+          if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING) {
+            return;
+          }
+          this.applyStickyDecision(proactive);
+          proactiveSwitched = proactive.switched;
         }
-        this.recordMeasuredDelay(warmRows[i].nodeName, warmRows[i].delayMs);
-        updated = true;
-        this.logInfo('sticky warm reserve: ' + warmRows[i].detail);
       }
-      // Light listener notification so the node list picks up fresh latencies.
-      if (updated) {
-        this.publish(ProxyRuntimeState.RUNNING);
+      // Rolling warm-reserve batch on healthy FOREGROUND ticks: 2 diverse
+      // candidates per tick keeps all 60 pool latencies fresh without a probe
+      // storm (background ticks stay probe-free apart from the active route).
+      if (healthy && !decision.switched && !proactiveRan && !proactiveSwitched &&
+        this.appForeground) {
+        const warmRows: Array<WarmReserveResult> =
+          await this.stickyHealth.tickWarmReserveBatch(probeFn, WARM_RESERVE_BATCH_SIZE);
+        if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING) {
+          return;
+        }
+        let updated: boolean = false;
+        for (let i = 0; i < warmRows.length; i++) {
+          if (warmRows[i].skipped) {
+            continue;
+          }
+          this.recordMeasuredDelay(warmRows[i].nodeName, warmRows[i].delayMs);
+          updated = true;
+          this.logInfo('sticky warm reserve: ' + warmRows[i].detail);
+        }
+        // Light listener notification so the node list picks up fresh latencies.
+        if (updated) {
+          this.publish(ProxyRuntimeState.RUNNING);
+        }
       }
+      this.persistStickyState(decision.switched || proactiveSwitched);
+    } finally {
+      this.stickyTickRunning = false;
+      // P2-PROXY-18: the timed pool refresh is attempted on EVERY tick —
+      // including failing/exhausted ones — so a long outage cannot postpone
+      // the 30-minute provider refresh indefinitely. Its own single-flight
+      // guard + due check keep it a no-op otherwise.
+      this.maybeStartTimedPoolRefresh(generation);
     }
-    this.persistStickyState(decision.switched || proactiveSwitched);
-    // Silent 30-minute pool refresh (never blocks the heartbeat).
-    this.maybeStartTimedPoolRefresh(generation);
   }
 
   /**
@@ -2654,7 +2866,8 @@ export class ProxyManagerImpl implements IProxyManager {
    * heartbeat never awaits network fetches or a kernel reload.
    */
   private maybeStartTimedPoolRefresh(generation: number): void {
-    if (this.timedRefreshRunning || this.subs === null || this.busy || this.autoSelecting) {
+    if (this.state !== ProxyRuntimeState.RUNNING || this.timedRefreshRunning ||
+      this.subs === null || this.busy || this.autoSelecting) {
       return;
     }
     const now: number = Date.now();
@@ -2736,15 +2949,58 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** `PUT /configs?force=false` with `{ path }` — zero-disconnect reload. */
   private async hotReloadConfig(configPath: string): Promise<boolean> {
+    // P1-PROXY-4: a hot reload rebuilds the groups from the generated YAML
+    // (`store-selected: false`), so the live leaf selection is lost. Remember
+    // it BEFORE the reload and re-assert it afterwards when it is still part
+    // of the fallback pool.
+    const previousLeaf: string = this.snapshot.activeNode;
     const payload: string = JSON.stringify({ path: configPath });
     const result: ControlResult = await this.control('/configs?force=false',
       http.RequestMethod.PUT, payload);
     if (!result.ok) {
       return false;
     }
+    if (previousLeaf.length > 0) {
+      const members: Array<string> = await this.fetchGroupMembers(GROUP_FALLBACK);
+      if (members.indexOf(previousLeaf) >= 0) {
+        const put: ControlResult = await this.putSelection(GROUP_FALLBACK, previousLeaf);
+        if (!put.ok) {
+          this.logWarn('hot reload: re-assert selection rejected: ' + previousLeaf);
+        } else {
+          const now: string = await this.fetchGroupNow(GROUP_FALLBACK);
+          if (now !== previousLeaf) {
+            this.logWarn('hot reload: selection verify mismatch (now=' + now +
+              ' expected=' + previousLeaf + ')');
+          }
+        }
+        // The exit group must still route through the fallback pool.
+        if (this.snapshot.activeGroup.length > 0 &&
+          this.snapshot.activeGroup !== GROUP_FALLBACK) {
+          await this.putSelection(this.snapshot.activeGroup, GROUP_FALLBACK);
+        }
+      }
+    }
     // Give the kernel a beat to swap routes, then re-resolve the live leaf.
     await this.syncLiveActiveSelection(this.snapshot.activeGroup);
     return true;
+  }
+
+  /** Live `now` selection of a controller group ('' when unavailable). */
+  private async fetchGroupNow(group: string): Promise<string> {
+    if (group.length === 0) {
+      return '';
+    }
+    const result: ControlResult = await this.control(
+      '/proxies/' + encodeURIComponent(group), http.RequestMethod.GET);
+    if (!result.ok) {
+      return '';
+    }
+    try {
+      const info: MihomoProxyInfo = JSON.parse(result.body) as MihomoProxyInfo;
+      return info.now !== undefined ? info.now : '';
+    } catch (err) {
+      return '';
+    }
   }
 
   /** Persist sticky reputation (best effort, throttled unless forced). */

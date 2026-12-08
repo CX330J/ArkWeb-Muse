@@ -349,9 +349,20 @@ export default function proxyOpenWrtTest() {
     });
 
     it('blockedRegionMapsToBlockedTier', 0, () => {
+      // HK is a NEAR-region transit now, so a sanctioned region proves the
+      // BLOCKED mapping instead.
+      const m = classifyNodeRegion('🇷🇺 俄罗斯 01');
+      expect(m.code).assertEqual('RU');
+      expect(m.tier).assertEqual(RegionTier.BLOCKED);
+    });
+
+    it('hongKongIsNearTransitNotBlocked', 0, () => {
+      // P1-PROXY-2: HK must survive the default blocked-region list so the
+      // near-only transit pool can use it.
       const m = classifyNodeRegion('香港 HK 01');
       expect(m.code).assertEqual('HK');
-      expect(m.tier).assertEqual(RegionTier.BLOCKED);
+      expect(m.tier === RegionTier.BLOCKED).assertFalse();
+      expect(DEFAULT_BLOCKED_REGIONS.indexOf('HK')).assertEqual(-1);
     });
 
     it('unrecognizedFallsBackToServerHint', 0, () => {
@@ -467,7 +478,7 @@ export default function proxyOpenWrtTest() {
       const nodes: Array<ProxyNode> = [
         makeNode('剩余流量：120GB', 'vless', ['- name: a', '  type: vless']),
         makeNode(' hysteria2 节点', 'hysteria2', ['- name: b', '  type: hysteria2']),
-        makeNode('香港 01', 'vless', ['- name: c', '  type: vless'], 'hk.example.com'),
+        makeNode('🇷🇺 俄罗斯 01', 'vless', ['- name: c', '  type: vless'], 'ru.example.com'),
         makeNode('🇯🇵 东京 01', 'vless', ['- name: d', '  type: vless'], 'jp1.example.com'),
         makeNode('🇯🇵 东京 01', 'vless', ['- name: d2', '  type: vless'], 'jp2.example.com'),
         makeNode('🇸🇬 新加坡 01', 'trojan', ['- name: e', '  type: trojan'], 'sg.example.com'),
@@ -481,7 +492,7 @@ export default function proxyOpenWrtTest() {
       }
       expect(reasons.get('剩余流量：120GB')).assertEqual(REASON_METADATA);
       expect(reasons.get(' hysteria2 节点')).assertEqual(REASON_PROTOCOL);
-      expect(reasons.get('香港 01')).assertEqual(REASON_REGION_BLOCKED);
+      expect(reasons.get('🇷🇺 俄罗斯 01')).assertEqual(REASON_REGION_BLOCKED);
       expect(reasons.get('🇯🇵 东京 01')).assertEqual(REASON_DUPLICATE);
       // Kept: JP (first of its name), SG, SG-dup (distinct name AND distinct
       // server:port → both admissible under name-or-endpoint dedupe).

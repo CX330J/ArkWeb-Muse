@@ -76,7 +76,10 @@ export function defaultFilterConfig(): NodeFilterConfig {
   const config: NodeFilterConfig = {
     excludeMetadataNodes: true,
     allowedProtocols: ['vless', 'trojan', 'vmess', 'ss', 'socks5', 'http'],
-    blockedRegions: ['HK', 'MO', 'CN', 'RU', 'IR', 'KP', 'CU', 'SY', 'BY', 'VE', 'MM', 'SD'],
+    // HK is deliberately NOT blocked: it is a NEAR-region transit pool member
+    // (lowest-latency 1st hop for the US landing exit). Only sanctioned /
+    // high-risk regions stay blocked.
+    blockedRegions: ['MO', 'CN', 'RU', 'IR', 'KP', 'CU', 'SY', 'BY', 'VE', 'MM', 'SD'],
     preferredRegions: ['US', 'JP', 'SG'],
     dedupeMode: 'name',
     maxMultiplier: 0,
@@ -229,7 +232,11 @@ export function isHarmonyChainCompatible(node: ProxyNode): boolean {
     if (hasReality) {
       return true;
     }
-    return network === 'ws' && tlsOn;
+    if (!tlsOn) {
+      return false;
+    }
+    // Empty network = TCP (mihomo default); WS is the other supported shape.
+    return network.length === 0 || network === 'tcp' || network === 'ws';
   }
   if (type === 'trojan') {
     return network.length === 0 || network === 'ws';

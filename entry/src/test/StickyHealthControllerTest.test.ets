@@ -1318,7 +1318,14 @@ export default function stickyHealthControllerTest() {
       expect(result.tier === null).assertTrue();
       expect(result.succeeded).assertEqual(0);
       // Full fail-closed coverage: every one of the 60 candidates was probed.
-      expect(result.probed).assertEqual(60);
+      // The bounded secondary-URL near wave (P2-PROXY-17) adds a few extra
+      // probes on top, so assert COVERAGE rather than an exact call count.
+      expect(result.probed >= 60).assertTrue();
+      const covered: Set<string> = new Set<string>();
+      for (const row of result.rows) {
+        covered.add(row.name);
+      }
+      expect(covered.size).assertEqual(60);
       expect(controller.getActiveNode()).assertEqual('');
     });
 

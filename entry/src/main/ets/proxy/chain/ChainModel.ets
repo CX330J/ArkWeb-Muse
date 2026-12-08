@@ -124,18 +124,26 @@ export function formatLandingChainName(airport: string, label: string): string {
  * their name variants. Used for the 邻近优选池 / 远端备用池 split.
  */
 const NEAR_TOKENS: Array<string> = [
-  '香港', '🇭🇰', 'hong kong', 'hongkong', 'hk',
-  '台灣', '台湾', '台北', '🇹🇼', 'taiwan', 'taipei', 'tw',
+  '香港', '🇭🇰', 'hong kong', 'hongkong', 'hk', 'hkg',
+  '台灣', '台湾', '台北', '🇹🇼', 'taiwan', 'taipei', 'tw', 'tpe',
   '日本', '東京', '东京', '大阪', '🇯🇵', 'japan', 'tokyo', 'osaka', 'jp',
-  '韩国', '韓國', '首尔', '首爾', '🇰🇷', 'korea', 'seoul', 'kr',
-  '新加坡', '狮城', '獅城', '🇸🇬', 'singapore', 'sg'
+  'nrt', 'kix',
+  '韩国', '韓國', '首尔', '首爾', '🇰🇷', 'korea', 'seoul', 'kr', 'icn',
+  '新加坡', '狮城', '獅城', '🇸🇬', 'singapore', 'sg', 'sgp', 'khh'
 ];
 
-/** Word-boundary aware near-region test on the node LABEL (not full name). */
+/**
+ * Word-boundary aware near-region test on the node LABEL (not full name).
+ *
+ * ASCII 2- and 3-letter tokens (ISO-2 codes like `HK`/`JP`, IATA codes like
+ * `HKG`/`NRT`) use a LETTER-ONLY boundary so `HK01`, `JP2` and `HK_03` all
+ * match while `shop`/`skip`/`RUS` cannot. Digits and punctuation terminate a
+ * token: an airport suffix (`HK01`) is still the Hong Kong node.
+ */
 export function isNearRegionLabel(label: string): boolean {
   const lower = label.toLowerCase();
   for (const token of NEAR_TOKENS) {
-    if (token.length === 2 && isAsciiWord(token)) {
+    if ((token.length === 2 || token.length === 3) && isAsciiWord(token)) {
       if (containsAsciiWord(lower, token)) {
         return true;
       }
@@ -156,6 +164,14 @@ function isAsciiWord(token: string): boolean {
   return true;
 }
 
+/**
+ * Letter-only boundary test.
+ *
+ * A token may be followed/preceded by DIGITS or punctuation (`HK01`, `JP2`,
+ * `HK_03`, `hk-01`) — those are airport naming suffixes, not part of a
+ * different word. Only an adjacent ASCII LETTER invalidates the match, so
+ * `shop`/`skip`/`RUS` never masquerade as a near-region code.
+ */
 function containsAsciiWord(text: string, word: string): boolean {
   let from = 0;
   while (from <= text.length - word.length) {
@@ -163,9 +179,9 @@ function containsAsciiWord(text: string, word: string): boolean {
     if (idx < 0) {
       return false;
     }
-    const beforeOk = idx === 0 || !isAlphaNumeric(text.charAt(idx - 1));
+    const beforeOk = idx === 0 || !isAsciiLetter(text.charAt(idx - 1));
     const end = idx + word.length;
-    const afterOk = end >= text.length || !isAlphaNumeric(text.charAt(end));
+    const afterOk = end >= text.length || !isAsciiLetter(text.charAt(end));
     if (beforeOk && afterOk) {
       return true;
     }
@@ -174,9 +190,9 @@ function containsAsciiWord(text: string, word: string): boolean {
   return false;
 }
 
-function isAlphaNumeric(ch: string): boolean {
+function isAsciiLetter(ch: string): boolean {
   const c = ch.charCodeAt(0);
-  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
 }
 
 /**

@@ -101,7 +101,12 @@ export function hasDialerProxy(lines: Array<string>): boolean {
 
 /**
  * Strict transit protocol gate (port of `harmony_compatible?`, §2.1.4):
- * VLESS+Reality | VLESS+WS+TLS | Trojan (bare or WS) | VMess+WS.
+ * VLESS+Reality | VLESS+WS+TLS | VLESS+TCP+TLS | Trojan (bare or WS) |
+ * VMess+WS.
+ *
+ * VLESS over plain TCP with TLS is a first-class chain-compatible transport
+ * (an empty `network` key means TCP in mihomo). Only an unencrypted VLESS
+ * transport is rejected.
  */
 export function passesProtocolGate(lines: Array<string>): boolean {
   const type = yamlScalar(lines, 'type').toLowerCase();
@@ -120,7 +125,14 @@ export function passesProtocolGate(lines: Array<string>): boolean {
   const tls = yamlScalar(lines, 'tls').toLowerCase();
   const tlsOn = tls === 'true' || tls === 'yes';
   if (type === 'vless') {
-    return hasReality || (network === 'ws' && tlsOn);
+    if (hasReality) {
+      return true;
+    }
+    if (!tlsOn) {
+      return false;
+    }
+    // Empty network = TCP (mihomo default); WS is the other supported shape.
+    return network.length === 0 || network === 'tcp' || network === 'ws';
   }
   if (type === 'trojan') {
     return network.length === 0 || network === 'ws';

@@ -231,7 +231,22 @@ napi_value LoadCore(napi_env env, napi_callback_info info) {
                         (g_core.fnIsRunning ? 1 : 0) + (g_core.fnVersion ? 1 : 0) +
                         (g_core.fnLastError ? 1 : 0) + (g_core.fnFree ? 1 : 0));
     if (!hasCore) {
-        r.SetStr("error", std::string("dlopen ok but missing key symbols MihomoInit/MihomoStart/MihomoStop"));
+        // [KEY] Roll the failed load back completely. Leaving g_core.handle
+        // set made every RETRY return {ok:true, note:"already_loaded"} even
+        // though the kernel symbols were never bound.
+        dlclose(h);
+        g_core.handle = nullptr;
+        g_core.fnInit = nullptr;
+        g_core.fnStart = nullptr;
+        g_core.fnStop = nullptr;
+        g_core.fnIsRunning = nullptr;
+        g_core.fnVersion = nullptr;
+        g_core.fnLastError = nullptr;
+        g_core.fnFree = nullptr;
+        g_core.fnNormalize = nullptr;
+        g_core.libPath.clear();
+        g_core.loadError = "dlopen ok but missing key symbols MihomoInit/MihomoStart/MihomoStop";
+        r.SetStr("error", g_core.loadError);
     }
     return r.Value();
 }

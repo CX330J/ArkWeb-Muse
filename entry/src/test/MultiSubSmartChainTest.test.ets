@@ -883,7 +883,9 @@ export default function multiSubSmartChainTest() {
       // fallback pool, and the fast auto-select path is spliced in.
       const exitProxies: string = groupProxiesLineOf(yaml, 'Muse · 链式出口');
       expect(exitProxies.indexOf('自动容灾优选') > 0).assertTrue();
-      expect(exitProxies.indexOf('Muse · 自动选择') > 0).assertTrue();
+      // P1-PROXY-8: the plain 1-hop url-test group is NEVER a chained-exit
+      // member (it would expose plain airport nodes / DIRECT-adjacent routes).
+      expect(exitProxies.indexOf('Muse · 自动选择')).assertEqual(-1);
       // The chained exit group must never offer a DIRECT bypass.
       expect(exitProxies.indexOf('DIRECT')).assertEqual(-1);
       // `自动容灾优选` is a plain select group (Mihomo REST PUT target),
@@ -955,7 +957,7 @@ export default function multiSubSmartChainTest() {
       expect(countGroupDefinitions(yaml, 'Muse · 链式出口')).assertEqual(1);
       const exitProxies: string = groupProxiesLineOf(yaml, 'Muse · 链式出口');
       expect(exitProxies).assertEqual(
-        'proxies: ["自动容灾优选", "邻近优选池", "远端备用池", "Muse · 自动选择"]');
+        'proxies: ["自动容灾优选", "邻近优选池", "远端备用池"]');
     });
   });
 

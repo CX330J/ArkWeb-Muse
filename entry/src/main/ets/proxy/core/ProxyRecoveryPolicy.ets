@@ -106,15 +106,41 @@ export function isEmergencyFailoverReason(reason: string): boolean {
 }
 
 /**
- * Deterministic signature of the real candidate pool (`name|server|port|type`).
+ * Deterministic FNV-1a hash of a node's verbatim YAML lines.
+ *
+ * Rotated passwords / UUIDs / SNIs keep the same `name|server|port|type`
+ * tuple, so without the line hash a provider credential rotation looked like
+ * a no-op refresh and the kernel kept serving the OLD credentials until the
+ * next cold start.
+ */
+function hashNodeLines(lines: Array<string>): string {
+  let hash: number = 2166136261;
+  for (let i = 0; i < lines.length; i++) {
+    const line: string = lines[i];
+    for (let k = 0; k < line.length; k++) {
+      hash = hash ^ line.charCodeAt(k);
+      hash = Math.imul(hash, 16777619);
+    }
+    // Line separator so ["ab","c"] and ["a","bc"] differ.
+    hash = hash ^ 10;
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16);
+}
+
+/**
+ * Deterministic signature of the real candidate pool
+ * (`name|server|port|type|linesHash`).
  * A timed silent refresh compares this before touching the kernel: an
  * identical node list means ZERO reload (and therefore zero disconnect).
+ * The line hash makes rotated passwords/UUIDs/SNIs trigger the reload.
  */
 export function computePoolSignature(nodes: Array<ProxyNode>): string {
   const rows: Array<string> = [];
   for (let i = 0; i < nodes.length; i++) {
     const node: ProxyNode = nodes[i];
-    rows.push(node.name + '|' + node.server + '|' + node.port.toString() + '|' + node.type);
+    rows.push(node.name + '|' + node.server + '|' + node.port.toString() + '|' + node.type +
+      '|' + hashNodeLines(node.lines));
   }
   rows.sort();
   return rows.join('\n');
