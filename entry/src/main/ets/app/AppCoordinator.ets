@@ -12,7 +12,7 @@
  * bare promptAction — toasts go through UIContext.getPromptAction().
  */
 
-import { common } from '@kit.AbilityKit';
+import { AbilityConstant, common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { emitter } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
@@ -81,7 +81,7 @@ import {
   ProxyManagerImpl,
   resolveFrontNodeForCandidate
 } from '../proxy/core/ProxyManager';
-import { redactSensitiveText } from '../core/logging/SafeLogger';
+import { appLogger, redactSensitiveText } from '../core/logging/SafeLogger';
 import {
   AutoScheduleSnapshot,
   ProxySettingsStore,
@@ -120,9 +120,19 @@ import {
   ScreeningPipeline,
   ScreeningReport
 } from '../proxy/filter/ScreeningPipeline';
-import { buildFingerprintDocumentStartScript } from '../fingerprint/FingerprintScriptBuilder';
+import {
+  buildFingerprintDocumentStartScript,
+  resetFingerprintScriptCache
+} from '../fingerprint/FingerprintScriptBuilder';
 import { buildDefaultEnhancementScripts } from '../web/WebEnhancementScripts';
-import { isMuseOrigin } from '../web/WebLifecycle';
+import {
+  applyWebMemoryTrim,
+  BF_CACHE_DEFAULT_SIZE,
+  BF_CACHE_DEFAULT_TTL_SEC,
+  configureControllerPerformance,
+  isMuseOrigin
+} from '../web/WebLifecycle';
+import { MemoryPressurePolicy, MemoryTrimPlan } from '../core/performance/MemoryPressurePolicy';
 import { WebPermissionCoordinator } from '../web/WebPermissions';
 import {
   createWebDownloadCoordinator,
@@ -183,6 +193,12 @@ const SCREENING_SLOTS: number = 5;
 const BATCH_PING_LIMIT: number = 60;
 /** Live traffic/connection counter refresh cadence while RUNNING + visible. */
 const TRAFFIC_REFRESH_INTERVAL_MS: number = 5000;
+/**
+ * Default BFCache sizing is restored this long after a high-pressure trim,
+ * so a transient memory spike cannot disable back/forward navigation for the
+ * rest of the session.
+ */
+const BF_CACHE_RELAX_DELAY_MS: number = 60000;
 
 /** One immutable UI snapshot pushed to the Index shell. */
 export interface AppUiSnapshot {
@@ -566,6 +582,15 @@ export class AppCoordinator {
   /** True once Index.aboutToDisappear() tore this coordinator down. */
   private disposed: boolean = false;
 
+  /** Deterministic memory-pressure policy (cooldown-gated trim plans). */
+  private readonly memoryPressurePolicy: MemoryPressurePolicy = new MemoryPressurePolicy();
+  /** Restores default BFCache sizing after a high-pressure trim window. */
+  private bfCacheRelaxTimerId: number = -1;
+  /** This instance's onMemoryLevel sink (identity-checked on dispose). */
+  private ownMemoryLevelSink: ((level: AbilityConstant.MemoryLevel) => void) | null = null;
+  /** Process-wide sink; EntryAbility forwards every onMemoryLevel here. */
+  private static memoryLevelSink: ((level: AbilityConstant.MemoryLevel) => void) | null = null;
+
   private readonly notificationThrottle: NotificationThrottle = new NotificationThrottle();
   /** True once notifications are confirmed enabled (stops re-checking). */
   private permissionConfirmed: boolean = false;
@@ -709,6 +734,17 @@ export class AppCoordinator {
       return;
     }
     this.initStarted = true;
+    // EntryAbility.onMemoryLevel → this coordinator. Registered before the
+    // long async init so a pressure spike during boot is still handled; the
+    // policy is pure and every trim helper tolerates a null controller.
+    let sink: ((level: AbilityConstant.MemoryLevel) => void) | null = this.ownMemoryLevelSink;
+    if (sink === null) {
+      sink = (level: AbilityConstant.MemoryLevel): void => {
+        this.handleMemoryLevel(level);
+      };
+      this.ownMemoryLevelSink = sink;
+    }
+    AppCoordinator.memoryLevelSink = sink;
     this.context = context;
     this.uiContext = uiContext;
     // Notification permission is requested from Index.onPageShow() through
@@ -3254,6 +3290,77 @@ export class AppCoordinator {
   // --------------------------------------------------------------------------
 
   /**
+   * EntryAbility.onMemoryLevel → the live coordinator. The static hop keeps
+   * EntryAbility decoupled from the UI lifecycle: with no live coordinator
+   * (cold start / page rebuild) the event is a safe no-op.
+   */
+  static dispatchMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    const sink: ((level: AbilityConstant.MemoryLevel) => void) | null =
+      AppCoordinator.memoryLevelSink;
+    if (sink === null) {
+      return;
+    }
+    try {
+      sink(level);
+    } catch (err) {
+      appLogger.warn(TAG, 'memory-level handler failed');
+    }
+  }
+
+  /**
+   * Applies one system memory-pressure level.
+   *
+   * The pure `MemoryPressurePolicy` decides WHAT may be trimmed (cooldown
+   * gated; a severity escalation always bypasses it); this method only
+   * executes the permitted work: the rebuildable fingerprint-script LRU and
+   * ArkWeb's inactive engine caches. HARD INVARIANTS at every level: active
+   * profile cookies are never cleared, the live muse.ai WebView is never
+   * remounted or killed, and the fail-closed proxy gate is never weakened.
+   */
+  handleMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    if (this.disposed) {
+      return;
+    }
+    const plan: MemoryTrimPlan | null = this.memoryPressurePolicy.evaluate(level, Date.now());
+    if (plan === null) {
+      return;
+    }
+    appLogger.info(TAG, 'memory trim ' + plan.levelName);
+    if (plan.trimFingerprintCache) {
+      // Rebuildable LRU of document-start scripts — profiles and UA untouched.
+      resetFingerprintScriptCache();
+    }
+    if (plan.trimWebBackForwardCache || plan.purgeInactiveWebCaches) {
+      applyWebMemoryTrim(plan, this.controller);
+      if (plan.trimWebBackForwardCache) {
+        this.armBfCacheRelax();
+      }
+    }
+  }
+
+  /** (Re-)arms the one-shot BFCache relaxation back to defaults. */
+  private armBfCacheRelax(): void {
+    this.clearBfCacheRelax();
+    this.bfCacheRelaxTimerId = setTimeout((): void => {
+      this.bfCacheRelaxTimerId = -1;
+      if (this.disposed) {
+        return;
+      }
+      const controller: webview.WebviewController | null = this.controller;
+      if (controller !== null) {
+        configureControllerPerformance(controller, BF_CACHE_DEFAULT_SIZE, BF_CACHE_DEFAULT_TTL_SEC);
+      }
+    }, BF_CACHE_RELAX_DELAY_MS);
+  }
+
+  private clearBfCacheRelax(): void {
+    if (this.bfCacheRelaxTimerId !== -1) {
+      clearTimeout(this.bfCacheRelaxTimerId);
+      this.bfCacheRelaxTimerId = -1;
+    }
+  }
+
+  /**
    * P2-6: unregister every global side effect this coordinator owns. The
    * download emitter ids are process-global strings, so a page rebuild (hot
    * reload / a second Index instance) would otherwise accumulate listeners
@@ -3261,6 +3368,11 @@ export class AppCoordinator {
    */
   dispose(): void {
     this.disposed = true;
+    // Memory pressure must never reach a dead coordinator.
+    this.clearBfCacheRelax();
+    if (AppCoordinator.memoryLevelSink === this.ownMemoryLevelSink) {
+      AppCoordinator.memoryLevelSink = null;
+    }
     // P2-APP-19: release the global NetworkWatcher callback. A page rebuild
     // must never leave a dead coordinator reacting to network changes.
     this.proxyManager.stopNetworkWatcher();

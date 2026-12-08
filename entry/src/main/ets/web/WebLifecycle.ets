@@ -12,6 +12,7 @@
  * exercise it without an ArkUI tree.
  */
 import { webview } from '@kit.ArkWeb';
+import { MemoryTrimPlan } from '../core/performance/MemoryPressurePolicy';
 
 /** Why the renderer process exited (mirrors web.d.ts RenderExitReason). */
 export type RenderExitReasonKind = 'crash' | 'killed' | 'oom' | 'other';
@@ -382,6 +383,57 @@ export function enableEngineBackForwardCache(
     webview.WebviewController.enableBackForwardCache(features);
   } catch (err) {
     // Feature flag rejected — non-fatal.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Memory-pressure → ArkWeb trim bridge
+// (static `trimMemoryByPressureLevel` @since 14, PressureLevel MODERATE=1 /
+// CRITICAL=2 — verified in API 26 @ohos.web.webview.d.ts)
+// ---------------------------------------------------------------------------
+
+/** High-pressure BFCache sizing: at most one page for 30 seconds. */
+export const BF_CACHE_PRESSURE_SIZE: number = 1;
+export const BF_CACHE_PRESSURE_TTL_SEC: number = 30;
+
+/**
+ * Pure mapping from an evaluated memory trim plan to ArkWeb's PressureLevel:
+ *   purgeInactiveWebCaches       → CRITICAL (free all possible engine memory)
+ *   trimWebBackForwardCache only → MODERATE (cheap buffers only)
+ *   no web work                  → null, so no engine call is made at all.
+ */
+export function resolveWebPressureLevel(plan: MemoryTrimPlan): webview.PressureLevel | null {
+  if (plan.purgeInactiveWebCaches) {
+    return webview.PressureLevel.MEMORY_PRESSURE_LEVEL_CRITICAL;
+  }
+  if (plan.trimWebBackForwardCache) {
+    return webview.PressureLevel.MEMORY_PRESSURE_LEVEL_MODERATE;
+  }
+  return null;
+}
+
+/**
+ * Apply one evaluated memory trim plan to ArkWeb.
+ *
+ * - `trimMemoryByPressureLevel` is a STATIC engine-wide call: it trims the
+ *   engine's inactive caches only — never the live document, never cookies.
+ * - When `trimWebBackForwardCache` is set, the live controller's BFCache is
+ *   additionally tightened to one page / 30 s; the coordinator restores the
+ *   defaults after the pressure window.
+ * - Every call is individually guarded: a trim must never crash the app.
+ */
+export function applyWebMemoryTrim(plan: MemoryTrimPlan,
+  controller: webview.WebviewController | null): void {
+  const pressure: webview.PressureLevel | null = resolveWebPressureLevel(plan);
+  if (pressure !== null) {
+    try {
+      webview.WebviewController.trimMemoryByPressureLevel(pressure);
+    } catch (err) {
+      // Engine without the API or not initialized — non-fatal.
+    }
+  }
+  if (plan.trimWebBackForwardCache && controller !== null) {
+    configureControllerPerformance(controller, BF_CACHE_PRESSURE_SIZE, BF_CACHE_PRESSURE_TTL_SEC);
   }
 }
 

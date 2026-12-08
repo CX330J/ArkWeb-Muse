@@ -30,6 +30,7 @@
 
 import { describe, it, expect } from '@ohos/hypium';
 import { AbilityConstant } from '@kit.AbilityKit';
+import { webview } from '@kit.ArkWeb';
 import {
   FRAME_RATE_120HZ,
   MAX_ANIMATION_DURATION_MS,
@@ -47,6 +48,15 @@ import {
   planForMemoryLevel,
   shouldApplyMemoryTrim
 } from '../../../main/ets/core/performance/MemoryPressurePolicy';
+import {
+  BF_CACHE_DEFAULT_SIZE,
+  BF_CACHE_DEFAULT_TTL_SEC,
+  BF_CACHE_PRESSURE_SIZE,
+  BF_CACHE_PRESSURE_TTL_SEC,
+  BfCacheSettings,
+  resolveBfCacheSettings,
+  resolveWebPressureLevel
+} from '../../../main/ets/web/WebLifecycle';
 import {
   ProxyMode,
   ProxyNode,
@@ -622,6 +632,104 @@ export default function iteration3PerfUxTest() {
         // Clock moved backwards inside the window → suppress, never thrash.
         expect(shouldApplyMemoryTrim(5000, MemoryTrimSeverity.STANDARD, plan, 4000, 3000))
           .assertFalse();
+      });
+    });
+
+    // ------------------------------------------------------------------
+    // Memory pressure → ArkWeb trim bridge (static
+    // trimMemoryByPressureLevel; MODERATE=1 / CRITICAL=2)
+    // ------------------------------------------------------------------
+    describe('memoryPressureWebTrim', () => {
+      it('webPressureLevelMapsEveryMemoryLevel', 0, () => {
+        // No web work: UI-only plans must not touch the engine at all.
+        expect(resolveWebPressureLevel(
+          planForMemoryLevel(AbilityConstant.MemoryLevel.MEMORY_LEVEL_MODERATE)) === null)
+          .assertTrue();
+        expect(resolveWebPressureLevel(
+          planForMemoryLevel(AbilityConstant.MemoryLevel.MEMORY_LEVEL_UI_HIDDEN)) === null)
+          .assertTrue();
+
+        const low: webview.PressureLevel | null = resolveWebPressureLevel(
+          planForMemoryLevel(AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW));
+        expect(low !== null).assertTrue();
+        if (low !== null) {
+          expect(low).assertEqual(webview.PressureLevel.MEMORY_PRESSURE_LEVEL_MODERATE);
+        }
+
+        const bgModerate: webview.PressureLevel | null = resolveWebPressureLevel(
+          planForMemoryLevel(AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_MODERATE));
+        expect(bgModerate !== null).assertTrue();
+        if (bgModerate !== null) {
+          expect(bgModerate).assertEqual(webview.PressureLevel.MEMORY_PRESSURE_LEVEL_MODERATE);
+        }
+
+        const critical: webview.PressureLevel | null = resolveWebPressureLevel(
+          planForMemoryLevel(AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL));
+        expect(critical !== null).assertTrue();
+        if (critical !== null) {
+          expect(critical).assertEqual(webview.PressureLevel.MEMORY_PRESSURE_LEVEL_CRITICAL);
+        }
+
+        const bgLow: webview.PressureLevel | null = resolveWebPressureLevel(
+          planForMemoryLevel(AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW));
+        expect(bgLow !== null).assertTrue();
+        if (bgLow !== null) {
+          expect(bgLow).assertEqual(webview.PressureLevel.MEMORY_PRESSURE_LEVEL_CRITICAL);
+        }
+
+        const bgCritical: webview.PressureLevel | null = resolveWebPressureLevel(
+          planForMemoryLevel(AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL));
+        expect(bgCritical !== null).assertTrue();
+        if (bgCritical !== null) {
+          expect(bgCritical).assertEqual(webview.PressureLevel.MEMORY_PRESSURE_LEVEL_CRITICAL);
+        }
+      });
+
+      it('enginePressureEnumValuesArePinned', 0, () => {
+        // Pins the SDK contract the mapping depends on (webview.d.ts:318).
+        expect(webview.PressureLevel.MEMORY_PRESSURE_LEVEL_MODERATE).assertEqual(1);
+        expect(webview.PressureLevel.MEMORY_PRESSURE_LEVEL_CRITICAL).assertEqual(2);
+      });
+
+      it('cooldownSuppressesRepeatedEngineTrims', 0, () => {
+        const policy: MemoryPressurePolicy = new MemoryPressurePolicy(MEMORY_TRIM_COOLDOWN_MS);
+        const first: MemoryTrimPlan | null = policy.evaluate(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW, 1000);
+        expect(first !== null).assertTrue();
+        if (first !== null) {
+          const pressure: webview.PressureLevel | null = resolveWebPressureLevel(first);
+          expect(pressure !== null).assertTrue();
+          if (pressure !== null) {
+            expect(pressure).assertEqual(webview.PressureLevel.MEMORY_PRESSURE_LEVEL_MODERATE);
+          }
+        }
+        // Same level inside the window → suppressed: no second engine trim.
+        expect(policy.evaluate(AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW, 1500) === null)
+          .assertTrue();
+        // Escalation bypasses the cooldown and maps to CRITICAL.
+        const escalated: MemoryTrimPlan | null = policy.evaluate(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL, 1600);
+        expect(escalated !== null).assertTrue();
+        if (escalated !== null) {
+          const escalatedPressure: webview.PressureLevel | null =
+            resolveWebPressureLevel(escalated);
+          expect(escalatedPressure !== null).assertTrue();
+          if (escalatedPressure !== null) {
+            expect(escalatedPressure)
+              .assertEqual(webview.PressureLevel.MEMORY_PRESSURE_LEVEL_CRITICAL);
+          }
+        }
+      });
+
+      it('pressureBfCacheSizingIsTighterThanDefaults', 0, () => {
+        expect(BF_CACHE_PRESSURE_SIZE).assertEqual(1);
+        expect(BF_CACHE_PRESSURE_TTL_SEC).assertEqual(30);
+        expect(BF_CACHE_PRESSURE_SIZE < BF_CACHE_DEFAULT_SIZE).assertTrue();
+        expect(BF_CACHE_PRESSURE_TTL_SEC < BF_CACHE_DEFAULT_TTL_SEC).assertTrue();
+        const tightened: BfCacheSettings =
+          resolveBfCacheSettings(BF_CACHE_PRESSURE_SIZE, BF_CACHE_PRESSURE_TTL_SEC);
+        expect(tightened.size).assertEqual(1);
+        expect(tightened.timeToLive).assertEqual(30);
       });
     });
   });

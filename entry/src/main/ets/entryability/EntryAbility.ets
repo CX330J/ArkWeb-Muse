@@ -20,6 +20,7 @@ import { webview } from '@kit.ArkWeb';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { i18n } from '@kit.LocalizationKit';
 import { CoreServices } from '../core/CoreServices';
+import { AppCoordinator } from '../app/AppCoordinator';
 import { appLogger } from '../core/logging/SafeLogger';
 import { isAllowedMuseHost } from '../core/constants/AppConfig';
 import {
@@ -230,6 +231,20 @@ export default class EntryAbility extends UIAbility {
     // The process may still be alive with the WebSocket running; the page
     // uses this flag to decide whether a new event deserves a notification.
     AppStorage.setOrCreate(APP_FOREGROUND_KEY, false);
+  }
+
+  /**
+   * System memory pressure (Ability.onMemoryLevel, since API 9).
+   *
+   * Forwarded synchronously to the live AppCoordinator, which evaluates the
+   * pure MemoryPressurePolicy and trims only rebuildable caches (fingerprint
+   * script LRU + ArkWeb inactive engine caches). It never clears session
+   * cookies, never remounts/kills the live muse.ai WebView and never weakens
+   * the proxy gate. With no live coordinator (cold start / page rebuild)
+   * this is a safe no-op.
+   */
+  onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    AppCoordinator.dispatchMemoryLevel(level);
   }
 
   onWindowStageDestroy(): void {
