@@ -152,6 +152,17 @@ const FAST_BOOT_FALLBACK_GRACE_MS = 600;
 const FAST_BOOT_TOTAL_BUDGET_MS = 8000;
 /** Never start another wave with less than this much budget left (ms). */
 const FAST_BOOT_MIN_REMAINING_MS = 400;
+/**
+ * Uncontested slot-0 head start for the `targetSuccesses === 1` boot wave (ms).
+ *
+ * A cold boot used to launch 12 simultaneous 2-hop TLS handshakes, saturating
+ * CPU/DNS/goroutines so even a winning remembered probe took ~1.6 s wall
+ * clock and 11 stragglers kept competing with the first `muse.ai` burst.
+ * Worker 0 now probes the remembered last-known-good route ALONE; every
+ * sibling waits on one shared gate that opens on this timer, or immediately
+ * when slot 0 fails/times out first, or when the wave settles (success).
+ */
+export const FAST_BOOT_SLOT0_HEADSTART_MS: number = 450;
 
 /** Name delimiter used by `Webshare | <airport> | <label>` chains. */
 const NAME_DELIMITER = ' | ';
@@ -482,6 +493,12 @@ export interface InitialPickResult {
   probed: number;
   succeeded: number;
   rows: Array<InitialProbeRow>;
+  /**
+   * True when the verified pick was slot 0 of the fast race's first NEAR wave
+   * (the probe-verified last-known-good route). Pure boot telemetry: callers
+   * log it as the numeric `slot0=1` / `slot0=0` marker, never a node name.
+   */
+  slot0Hit: boolean;
 }
 
 /** Persisted node reputation (survives app restarts). */
@@ -566,6 +583,8 @@ interface FastWaveResult {
   succeeded: number;
   /** A probe reported the controller offline: stop expanding waves. */
   offline: boolean;
+  /** First candidate of the phase's first wave ('' when no wave ran). */
+  slot0Name: string;
 }
 
 /**
@@ -585,6 +604,14 @@ class FastBootWaveState {
   settled: boolean = false;
   graceTimer: number = -1;
   rows: Array<InitialProbeRow> = [];
+  slot0Name: string = '';
+  /** Uncontested slot-0 head start active for this wave. */
+  slot0HeadStart: boolean = false;
+  /** Shared sibling wake-up gate (resolved exactly once). */
+  headStartGate: Promise<void> | null = null;
+  releaseHeadStartFn: (() => void) | null = null;
+  headStartTimer: number = -1;
+  headStartReleased: boolean = false;
   resolveFn: ((value: FastWaveResult) => void) | null = null;
   onProbeResult: ((nodeName: string, delayMs: number) => void) | null = null;
 }
@@ -1408,7 +1435,10 @@ export class StickyHealthController {
         score: best.score,
         probed: rows.length,
         succeeded: succeeded,
-        rows: rows
+        rows: rows,
+        // The slow screening path has no boot waves, so it never reports a
+        // slot-0 hit (that marker is fast-race telemetry only).
+        slot0Hit: false
       };
       return picked;
     }
@@ -1418,7 +1448,8 @@ export class StickyHealthController {
       score: 0,
       probed: rows.length,
       succeeded: 0,
-      rows: rows
+      rows: rows,
+      slot0Hit: false
     };
     return none;
   }
@@ -1461,7 +1492,8 @@ export class StickyHealthController {
     const allRows: Array<InitialProbeRow> = [];
     if (this.nearPool.length === 0 && this.farPool.length === 0) {
       const empty: InitialPickResult = {
-        selected: null, tier: null, score: 0, probed: 0, succeeded: 0, rows: allRows
+        selected: null, tier: null, score: 0, probed: 0, succeeded: 0, rows: allRows,
+        slot0Hit: false
       };
       return empty;
     }
@@ -1472,13 +1504,16 @@ export class StickyHealthController {
     const deadlineMs: number = totalBudgetMs > 0 ? Date.now() + totalBudgetMs : 0;
 
     // ---- Phase 1: NEAR ONLY. Never touch FAR while any near node succeeds.
+    // This is the ONLY phase allowed a slot-0 head start: the remembered
+    // last-known-good route lives in the NEAR pool and Wave 1 is the boot wave.
     const nearPhase: FastWaveResult = await this.runFastBootPhase(PoolTier.NEAR, probeFn,
-      limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize, deadlineMs);
+      limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize, deadlineMs, true);
     for (const row of nearPhase.rows) {
       allRows.push(row);
     }
     let succeededTotal: number = nearPhase.succeeded;
     let offline: boolean = nearPhase.offline;
+    const slot0Name: string = nearPhase.slot0Name;
 
     // ---- Phase 1b: ONE bounded SECONDARY-URL near wave (P2-PROXY-17).
     // A primary URL can be blocked on an otherwise healthy near route; a
@@ -1501,7 +1536,7 @@ export class StickyHealthController {
     if (succeededTotal === 0 && !offline && this.farPool.length > 0 &&
       this.fastBootHasBudget(deadlineMs)) {
       const farPhase: FastWaveResult = await this.runFastBootPhase(PoolTier.FAR, probeFn,
-        limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize, deadlineMs);
+        limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize, deadlineMs, false);
       for (const row of farPhase.rows) {
         allRows.push(row);
       }
@@ -1530,7 +1565,8 @@ export class StickyHealthController {
         score: best.score,
         probed: allRows.length,
         succeeded: succeededTotal,
-        rows: allRows
+        rows: allRows,
+        slot0Hit: slot0Name.length > 0 && best.name === slot0Name
       };
       return picked;
     }
@@ -1540,7 +1576,8 @@ export class StickyHealthController {
       score: 0,
       probed: allRows.length,
       succeeded: 0,
-      rows: allRows
+      rows: allRows,
+      slot0Hit: false
     };
     return none;
   }
@@ -1555,13 +1592,15 @@ export class StickyHealthController {
   private async runFastBootPhase(tier: PoolTier, probeFn: StickyProbeFn, limit: number,
     targets: number, graceAfterFirstMs: number, budget: number,
     onProbeResult: ((nodeName: string, delayMs: number) => void) | undefined,
-    firstWaveSize: number, deadlineMs: number): Promise<FastWaveResult> {
+    firstWaveSize: number, deadlineMs: number,
+    slot0HeadStartAllowed: boolean): Promise<FastWaveResult> {
     const rows: Array<InitialProbeRow> = [];
     let succeeded: number = 0;
     let offline: boolean = false;
+    let slot0Name: string = '';
     const ordered: Array<string> = this.fastBootOrderForTier(tier);
     if (ordered.length === 0) {
-      const empty: FastWaveResult = { rows: rows, succeeded: 0, offline: false };
+      const empty: FastWaveResult = { rows: rows, succeeded: 0, offline: false, slot0Name: slot0Name };
       return empty;
     }
     const unblockedCount: number = this.fastBootUnblockedCountForTier(tier);
@@ -1572,6 +1611,7 @@ export class StickyHealthController {
       if (!this.fastBootHasBudget(deadlineMs)) {
         break;
       }
+      const firstWave: boolean = isFirstWave;
       const fallback: boolean = !isFirstWave;
       let end: number;
       if (isFirstWave) {
@@ -1588,14 +1628,22 @@ export class StickyHealthController {
       }
       const wave: Array<string> = ordered.slice(cursor, end);
       cursor = end;
+      if (firstWave && wave.length > 0) {
+        slot0Name = wave[0];
+      }
       const remainingMs: number = deadlineMs > 0 ? deadlineMs - Date.now() : 0;
       const baseBudget: number = fallback ? Math.max(budget, FAST_BOOT_FALLBACK_BUDGET_MS) : budget;
       // Clamp the per-probe budget to the time actually left in the race.
       const waveBudget: number = deadlineMs > 0
         ? Math.min(baseBudget, Math.max(1, remainingMs)) : baseBudget;
+      // Uncontested slot-0 head start: boot wave only (`targets === 1`), and
+      // only when slot 0 actually IS the remembered last-known-good route —
+      // an unknown/unverified slot 0 keeps the old full parallel wave.
+      const slot0HeadStart: boolean = firstWave && slot0HeadStartAllowed && targets === 1 &&
+        this.isRememberedSlot0(wave, tier);
       const result: FastWaveResult = await this.runFastWaveBounded(wave, probeFn, limit, targets,
         fallback ? FAST_BOOT_FALLBACK_GRACE_MS : Math.max(0, graceAfterFirstMs),
-        waveBudget, onProbeResult, this.policy.primaryUrl, deadlineMs);
+        waveBudget, onProbeResult, this.policy.primaryUrl, deadlineMs, slot0HeadStart);
       for (const row of result.rows) {
         rows.push(row);
       }
@@ -1607,8 +1655,25 @@ export class StickyHealthController {
         break;
       }
     }
-    const phase: FastWaveResult = { rows: rows, succeeded: succeeded, offline: offline };
+    const phase: FastWaveResult = {
+      rows: rows, succeeded: succeeded, offline: offline, slot0Name: slot0Name
+    };
     return phase;
+  }
+
+  /**
+   * True when `wave[0]` is the probe-verified last-known-good route of this
+   * tier (resolved across a landing-prefix rename). ONLY that remembered slot
+   * 0 may claim the uncontested head start: an arbitrary / unverified slot 0
+   * still races the full parallel wave so boot is never delayed by a node
+   * with no proven history.
+   */
+  private isRememberedSlot0(wave: Array<string>, tier: PoolTier): boolean {
+    if (wave.length === 0 || this.lastGoodNode.length === 0) {
+      return false;
+    }
+    const remembered: string = resolveLastGoodInPool(this.lastGoodNode, this.poolFor(tier));
+    return remembered.length > 0 && wave[0] === remembered;
   }
 
   /**
@@ -1623,7 +1688,7 @@ export class StickyHealthController {
     firstWaveSize: number, deadlineMs: number): Promise<FastWaveResult> {
     const ordered: Array<string> = this.fastBootOrderForTier(PoolTier.NEAR);
     if (ordered.length === 0) {
-      const empty: FastWaveResult = { rows: [], succeeded: 0, offline: false };
+      const empty: FastWaveResult = { rows: [], succeeded: 0, offline: false, slot0Name: '' };
       return empty;
     }
     const unblockedCount: number = this.fastBootUnblockedCountForTier(PoolTier.NEAR);
@@ -1633,7 +1698,7 @@ export class StickyHealthController {
       Math.min(unblockedCount, FAST_BOOT_FALLBACK_WAVE_SIZE));
     const wave: Array<string> = ordered.slice(0, end);
     if (wave.length === 0) {
-      const empty: FastWaveResult = { rows: [], succeeded: 0, offline: false };
+      const empty: FastWaveResult = { rows: [], succeeded: 0, offline: false, slot0Name: '' };
       return empty;
     }
     const remainingMs: number = deadlineMs > 0 ? deadlineMs - Date.now() : 0;
@@ -1855,15 +1920,15 @@ export class StickyHealthController {
   private runFastWaveBounded(wave: Array<string>, probeFn: StickyProbeFn, concurrency: number,
     targetSuccesses: number, graceAfterFirstMs: number, probeBudgetMs: number,
     onProbeResult: ((nodeName: string, delayMs: number) => void) | undefined,
-    probeUrl: string, deadlineMs: number): Promise<FastWaveResult> {
+    probeUrl: string, deadlineMs: number, slot0HeadStart: boolean = false): Promise<FastWaveResult> {
     const race: Promise<FastWaveResult> = this.runFastWave(wave, probeFn, concurrency,
-      targetSuccesses, graceAfterFirstMs, probeBudgetMs, onProbeResult, probeUrl);
+      targetSuccesses, graceAfterFirstMs, probeBudgetMs, onProbeResult, probeUrl, slot0HeadStart);
     if (deadlineMs <= 0) {
       return race;
     }
     const remainingMs: number = deadlineMs - Date.now();
     if (remainingMs <= 0) {
-      const expired: FastWaveResult = { rows: [], succeeded: 0, offline: false };
+      const expired: FastWaveResult = { rows: [], succeeded: 0, offline: false, slot0Name: '' };
       return Promise.resolve(expired);
     }
     return new Promise<FastWaveResult>((resolve: (value: FastWaveResult) => void): void => {
@@ -1873,7 +1938,7 @@ export class StickyHealthController {
           return;
         }
         settled = true;
-        const timedOut: FastWaveResult = { rows: [], succeeded: 0, offline: false };
+        const timedOut: FastWaveResult = { rows: [], succeeded: 0, offline: false, slot0Name: '' };
         resolve(timedOut);
       }, remainingMs);
       race.then((value: FastWaveResult): void => {
@@ -1889,7 +1954,7 @@ export class StickyHealthController {
         }
         settled = true;
         clearTimeout(timer);
-        const failed: FastWaveResult = { rows: [], succeeded: 0, offline: false };
+        const failed: FastWaveResult = { rows: [], succeeded: 0, offline: false, slot0Name: '' };
         resolve(failed);
       });
     });
@@ -1903,7 +1968,7 @@ export class StickyHealthController {
   private runFastWave(wave: Array<string>, probeFn: StickyProbeFn, concurrency: number,
     targetSuccesses: number, graceAfterFirstMs: number, probeBudgetMs: number,
     onProbeResult: ((nodeName: string, delayMs: number) => void) | undefined,
-    probeUrl: string): Promise<FastWaveResult> {
+    probeUrl: string, slot0HeadStart: boolean = false): Promise<FastWaveResult> {
     return new Promise<FastWaveResult>((resolve: (value: FastWaveResult) => void): void => {
       const state: FastBootWaveState = new FastBootWaveState();
       state.wave = wave;
@@ -1912,16 +1977,67 @@ export class StickyHealthController {
       state.workerCount = Math.max(1, Math.min(concurrency, wave.length));
       state.resolveFn = resolve;
       state.onProbeResult = onProbeResult !== undefined ? onProbeResult : null;
+      state.slot0Name = wave.length > 0 ? wave[0] : '';
+      // Uncontested slot-0 head start: ONLY a single-success boot wave with
+      // siblings to stagger can claim it (defense in depth on top of the
+      // caller's Wave-1/remembered-route gate).
+      state.slot0HeadStart = slot0HeadStart && targetSuccesses === 1 && wave.length > 1 &&
+        state.workerCount > 1;
+      if (state.slot0HeadStart) {
+        // ONE shared wake-up gate for every sibling worker. It is resolved by
+        // `releaseHeadStart`: the 450 ms timer, a fast slot-0 failure, or a
+        // wave settle (success) — whichever happens first.
+        state.headStartGate = new Promise<void>((openGate: () => void): void => {
+          state.releaseHeadStartFn = openGate;
+        });
+        state.headStartTimer = setTimeout((): void => {
+          this.releaseHeadStart(state);
+        }, FAST_BOOT_SLOT0_HEADSTART_MS);
+      }
+      // Worker 0 starts first and synchronously grabs cursor 0, so it probes
+      // wave[0] completely uncontested; every sibling blocks on the gate.
       for (let worker = 0; worker < state.workerCount; worker++) {
-        this.fastWaveWorker(state, probeFn, probeBudgetMs, probeUrl).catch((): void => {
+        this.fastWaveWorker(state, probeFn, probeBudgetMs, probeUrl, worker).catch((): void => {
           // A worker rejection must never reject the boot race.
         });
       }
     });
   }
 
+  /**
+   * Open the shared sibling wake-up gate of a slot-0 head start. Idempotent:
+   * clears the 450 ms timer and resolves the gate exactly once, so a settled
+   * wave can never leave a live head-start timer behind.
+   */
+  private releaseHeadStart(state: FastBootWaveState): void {
+    if (state.headStartReleased) {
+      return;
+    }
+    state.headStartReleased = true;
+    if (state.headStartTimer !== -1) {
+      clearTimeout(state.headStartTimer);
+      state.headStartTimer = -1;
+    }
+    const releaseFn: (() => void) | null = state.releaseHeadStartFn;
+    state.releaseHeadStartFn = null;
+    if (releaseFn !== null) {
+      releaseFn();
+    }
+  }
+
   private async fastWaveWorker(state: FastBootWaveState, probeFn: StickyProbeFn,
-    probeBudgetMs: number, probeUrl: string): Promise<void> {
+    probeBudgetMs: number, probeUrl: string, workerIndex: number): Promise<void> {
+    const gate: Promise<void> | null = state.headStartGate;
+    if (workerIndex > 0 && state.slot0HeadStart && gate !== null) {
+      // Siblings wait for Worker 0's head-start window. The gate opens on the
+      // 450 ms timer, immediately on a fast slot-0 failure/timeout, or when
+      // the wave settles — the loop below then exits without probing.
+      try {
+        await gate;
+      } catch (err) {
+        // The gate never rejects; a defensive catch keeps the race alive.
+      }
+    }
     while (!state.settled) {
       const index: number = state.cursor;
       state.cursor = index + 1;
@@ -1964,6 +2080,10 @@ export class StickyHealthController {
           this.settleFastWave(state);
           break;
         }
+      } else if (index === 0 && state.slot0HeadStart) {
+        // Slot 0 failed / timed out BEFORE the head-start window: wake the
+        // siblings immediately instead of making them wait out the timer.
+        this.releaseHeadStart(state);
       }
     }
     state.workersDone++;
@@ -1982,10 +2102,14 @@ export class StickyHealthController {
       clearTimeout(state.graceTimer);
       state.graceTimer = -1;
     }
+    // Wake every gated sibling and cancel the head-start timer: a settled
+    // wave must never leave a live timer that fires afterwards.
+    this.releaseHeadStart(state);
     const result: FastWaveResult = {
       rows: state.rows.slice(0),
       succeeded: state.succeeded,
-      offline: state.offline
+      offline: state.offline,
+      slot0Name: state.slot0Name
     };
     const resolveFn: ((value: FastWaveResult) => void) | null = state.resolveFn;
     state.resolveFn = null;

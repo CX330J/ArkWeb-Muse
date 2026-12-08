@@ -31,6 +31,7 @@ import {
   CandidateVerifyResult,
   ClockFn,
   DEFAULT_MOBILE_STICKY_POLICY,
+  FAST_BOOT_SLOT0_HEADSTART_MS,
   InitialPickResult,
   NodeHealthStats,
   NodeTopologyMeta,
@@ -152,6 +153,13 @@ function seedFlat(controller: StickyHealthController, clock: FakeClock, nodeName
     clock.seconds = startAt + index * gapSec;
     controller.recordProbe(nodeName, delayMs);
   }
+}
+
+/** Prime the controller's probe-verified last-good route (boot slot 0). */
+function rememberLastGoodRoute(controller: StickyHealthController, nodeName: string,
+  delayMs: number = 260): void {
+  controller.observeActive(nodeName, PoolTier.NEAR);
+  controller.recordProbe(nodeName, delayMs);
 }
 
 function numOr(value: number | null, fallback: number): number {
@@ -1532,6 +1540,7 @@ export default function stickyHealthControllerTest() {
       const result: InitialPickResult = await second.selectInitialBestFast(probe, 12, 1, 150, 1800);
       expect(order[0]).assertEqual(proven);
       expect(result.selected).assertEqual(proven);
+      expect(result.slot0Hit).assertTrue();
       expect(result.tier === PoolTier.NEAR).assertTrue();
     });
 
@@ -1563,11 +1572,13 @@ export default function stickyHealthControllerTest() {
       const result: InitialPickResult = await second.selectInitialBestFast(
         probe, 12, 1, 150, 1800);
       // Slot 0 is the PROBE-VERIFIED route of the previous session, never
-      // mihomo's arbitrary (and possibly dead) index-0 default. The observed
-      // active still follows immediately at slot 1.
+      // mihomo's arbitrary (and possibly dead) index-0 default. Iteration 18C:
+      // the remembered slot 0 races UNCONTESTED, so its first success settles
+      // the wave before the observed active at slot 1 is ever probed.
       expect(order[0]).assertEqual(proven);
-      expect(order[1]).assertEqual('n0p0');
+      expect(order.indexOf('n0p0')).assertEqual(-1);
       expect(result.selected).assertEqual(proven);
+      expect(result.slot0Hit).assertTrue();
       expect(result.tier === PoolTier.NEAR).assertTrue();
     });
 
@@ -1680,6 +1691,135 @@ export default function stickyHealthControllerTest() {
         providers.add(name.substring(name.length - 2));
       }
       expect(providers.size).assertEqual(3);
+    });
+
+    it('headStartsSlot0UncontestedWhenTheRememberedRouteIsAlive', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(30), []);
+      const remembered: string = 'n27p0';
+      rememberLastGoodRoute(controller, remembered);
+      let probed: number = 0;
+      const order: Array<string> = [];
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        probed++;
+        order.push(name);
+        if (name === remembered) {
+          return new Promise<number>((resolve: (value: number) => void): void => {
+            setTimeout((): void => {
+              resolve(250);
+            }, 40);
+          });
+        }
+        // Siblings answer instantly: a leaked head start would settle on one
+        // of them before the remembered slot-0 probe returns.
+        return Promise.resolve(200);
+      };
+      const startedAt: number = Date.now();
+      const result: InitialPickResult = await controller.selectInitialBestFast(
+        probe, 12, 1, 150, 1800);
+      const elapsed: number = Date.now() - startedAt;
+      // Happy path: ONLY the remembered slot 0 ever touched mihomo — zero
+      // 11-sibling TLS storm, zero stragglers competing with the first page.
+      expect(probed).assertEqual(1);
+      expect(order[0]).assertEqual(remembered);
+      expect(result.selected).assertEqual(remembered);
+      expect(result.slot0Hit).assertTrue();
+      expect(elapsed < FAST_BOOT_SLOT0_HEADSTART_MS).assertTrue();
+    });
+
+    it('wakesSiblingsImmediatelyWhenSlot0FailsFast', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(30), []);
+      const remembered: string = 'n27p0';
+      rememberLastGoodRoute(controller, remembered);
+      let probed: number = 0;
+      const order: Array<string> = [];
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        probed++;
+        order.push(name);
+        if (name === remembered) {
+          return new Promise<number>((resolve: (value: number) => void): void => {
+            setTimeout((): void => {
+              resolve(STICKY_PROBE_FAIL);
+            }, 20);
+          });
+        }
+        return Promise.resolve(120);
+      };
+      const startedAt: number = Date.now();
+      const result: InitialPickResult = await controller.selectInitialBestFast(
+        probe, 12, 1, 150, 1800);
+      const elapsed: number = Date.now() - startedAt;
+      expect(result.selected !== null).assertTrue();
+      expect(result.selected === remembered).assertFalse();
+      expect(result.slot0Hit).assertFalse();
+      expect(order[0]).assertEqual(remembered);
+      // The fast failure opened the gate at ~20 ms: siblings raced at once
+      // instead of waiting out the 450 ms head-start window.
+      expect(probed > 1).assertTrue();
+      expect(elapsed < 150).assertTrue();
+    });
+
+    it('launchesSiblingsAfterTheHeadStartWindowWhenSlot0Hangs', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(30), []);
+      const remembered: string = 'n27p0';
+      rememberLastGoodRoute(controller, remembered);
+      let probed: number = 0;
+      const order: Array<string> = [];
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        probed++;
+        order.push(name);
+        if (name === remembered) {
+          // Hangs well past the head-start window.
+          return new Promise<number>((resolve: (value: number) => void): void => {
+            setTimeout((): void => {
+              resolve(900);
+            }, 900);
+          });
+        }
+        return Promise.resolve(110);
+      };
+      const startedAt: number = Date.now();
+      const result: InitialPickResult = await controller.selectInitialBestFast(
+        probe, 12, 1, 150, 1800);
+      const elapsed: number = Date.now() - startedAt;
+      expect(result.selected !== null).assertTrue();
+      expect(result.selected === remembered).assertFalse();
+      expect(result.slot0Hit).assertFalse();
+      expect(order[0]).assertEqual(remembered);
+      expect(probed > 1).assertTrue();
+      // Siblings joined only after the 450 ms window and still settled the
+      // wave well before slot 0's 900 ms hang resolved.
+      expect(elapsed >= FAST_BOOT_SLOT0_HEADSTART_MS - 25).assertTrue();
+      expect(elapsed < 900).assertTrue();
+    });
+
+    it('manualAutoSelectSkipsTheHeadStartAndLaunchesAllWorkers', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(40), []);
+      const remembered: string = 'n27p0';
+      rememberLastGoodRoute(controller, remembered);
+      let probed: number = 0;
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        probed++;
+        return Promise.resolve(120);
+      };
+      const startedAt: number = Date.now();
+      // Manual "auto-select": 6 verified successes over a 24-wide wave.
+      const result: InitialPickResult = await controller.selectInitialBestFast(
+        probe, 10, 6, 1200, 2500, undefined, 24);
+      const elapsed: number = Date.now() - startedAt;
+      expect(result.selected !== null).assertTrue();
+      // targetSuccesses > 1 disables the stagger entirely: the six required
+      // successes were probed immediately (a stagger would leave exactly ONE
+      // probe waiting out the 450 ms head-start window).
+      expect(probed >= 6).assertTrue();
+      expect(elapsed < FAST_BOOT_SLOT0_HEADSTART_MS).assertTrue();
     });
   });
 

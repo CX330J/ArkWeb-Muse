@@ -1185,6 +1185,13 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private settingsCacheFresh: boolean = false;
   /**
+   * Boot telemetry: true when the verified startup pick was slot 0 of the
+   * first NEAR wave (the remembered last-known-good route). Logged as the
+   * numeric `slot0=1` marker on the `boot timing:` line — never a node name,
+   * URL or secret — so v8 benchmarks can prove head-start effectiveness.
+   */
+  private lastBootSlot0Hit: boolean = false;
+  /**
    * User-tapped transit that must stay inside the chained build even when it
    * is outside the normal 60-slot pool (temporary preferred override).
    */
@@ -2811,6 +2818,8 @@ export class ProxyManagerImpl implements IProxyManager {
     // A failed start must never leave a plan from an older kernel config
     // behind for the next verified race.
     this.bootPlanCache = null;
+    // Boot telemetry: a failed/absent verified pick reports slot0=0.
+    this.lastBootSlot0Hit = false;
     if (this.settings === null || this.subs === null) {
       return { ok: false, error: 'runtime not wired' };
     }
@@ -2954,12 +2963,14 @@ export class ProxyManagerImpl implements IProxyManager {
     const verifyStartedAt: number = Date.now();
     const verified: boolean = await this.verifyAndSelectInitialExit(generation);
     const verifyMs: number = Date.now() - verifyStartedAt;
-    // Single-line boot telemetry: phase durations only (no node names, URLs
-    // or secrets), so a slow boot can be diagnosed from one log line.
+    // Single-line boot telemetry: phase durations plus the numeric slot-0
+    // marker only (no node names, URLs or secrets), so a slow boot can be
+    // diagnosed from one log line and v8 benchmarks prove the head start.
     this.logInfo('boot timing: config=' + configMs.toString() + 'ms kernel=' +
       kernelMs.toString() + 'ms ready=' + readyMs.toString() + 'ms webProxy=' +
       webProxyMs.toString() + 'ms verify=' + verifyMs.toString() + 'ms total=' +
-      (Date.now() - bootStartedAt).toString() + 'ms');
+      (Date.now() - bootStartedAt).toString() + 'ms slot0=' +
+      (this.lastBootSlot0Hit ? '1' : '0'));
     if (generation !== this.lifecycleGeneration) {
       return { ok: false, error: 'start canceled' };
     }
@@ -3308,6 +3319,11 @@ export class ProxyManagerImpl implements IProxyManager {
         onProbeResult, firstWaveSize, totalBudgetMs);
       if (generation !== this.lifecycleGeneration) {
         return false;
+      }
+      // Numeric boot telemetry: did the verified startup pick come from the
+      // remembered slot 0 of the first NEAR wave? (No node name is logged.)
+      if (initial) {
+        this.lastBootSlot0Hit = pick.slot0Hit;
       }
       // Persist every screened delay for the UI (speed-test numbers survive
       // the next refreshProxyData()).
