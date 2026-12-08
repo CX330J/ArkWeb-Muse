@@ -33,6 +33,9 @@ import {
 import {
   FRAME_BOOST_IDLE_MS,
   PREFETCH_MIN_INTERVAL_MS,
+  StartupOverlayEvent,
+  retiresStartupOverlay,
+  shouldArmTransitionOverlay,
   shouldKeepFrameBoost,
   shouldPrefetchMuseUrl
 } from '../main/ets/web/MuseWebHost';
@@ -354,6 +357,93 @@ export default function webHostLogicTest() {
         // whole web area; the startup overlay must not stack on top of it.
         const state: WebStartupLoadState = initialStartupLoadState();
         expect(shouldShowStartupLoading(state, false)).assertFalse();
+      });
+    });
+
+    // ---------- Iteration 25B: return-home transition overlay (M5) ----------
+
+    describe('transitionOverlayPolicy', () => {
+      it('selfTestToHomeArmsTheOverlay', 0, () => {
+        // The local self-test document is torn down instantly, while the new
+        // muse.ai document needs ~1.7 s to reach FCP: the full-screen
+        // overlay must cover that gap (M5, `v9_back_home.jpeg`).
+        expect(shouldArmTransitionOverlay(
+          'resource://rawfile/fp_selftest.html', 'https://muse.ai')).assertTrue();
+        expect(shouldArmTransitionOverlay(
+          'file:///data/storage/el2/base/haps/entry/files/fp_selftest.html',
+          'https://muse.ai')).assertTrue();
+      });
+
+      it('errorPageToHomeArmsTheOverlay', 0, () => {
+        expect(shouldArmTransitionOverlay(
+          'resource://rawfile/web_error.html', 'https://muse.ai')).assertTrue();
+      });
+
+      it('spaNavigationNeverArmsTheOverlay', 0, () => {
+        // A live Muse page stays composed until the next document commits:
+        // a full-screen spinner would only flash over working content, so
+        // in-site navigation must never show it.
+        expect(shouldArmTransitionOverlay(
+          'https://muse.ai/feed', 'https://muse.ai/goals')).assertFalse();
+        expect(shouldArmTransitionOverlay(
+          'https://muse.ai', 'https://muse.ai')).assertFalse();
+        expect(shouldArmTransitionOverlay(
+          'https://www.muse.ai/chat', 'https://muse.ai')).assertFalse();
+        expect(shouldArmTransitionOverlay(
+          'https://auth.muse.ai/login', 'https://muse.ai')).assertFalse();
+      });
+
+      it('leavingAnOAuthPageForHomeArmsTheOverlay', 0, () => {
+        // Cross-document navigation away from a third-party auth page: the
+        // old surface is destroyed, so the cover is legitimate.
+        expect(shouldArmTransitionOverlay(
+          'https://accounts.google.com/o/oauth2/v2/auth?client_id=abc',
+          'https://muse.ai')).assertTrue();
+        expect(shouldArmTransitionOverlay(
+          'https://appleid.apple.com/auth/authorize', 'https://muse.ai')).assertTrue();
+      });
+
+      it('unknownPreviousSurfaceFailsSafeAndArms', 0, () => {
+        // Controller not attached / getUrl() threw / blank surface: covering
+        // an unknown surface is always preferable to exposing a blank one.
+        expect(shouldArmTransitionOverlay('', 'https://muse.ai')).assertTrue();
+        expect(shouldArmTransitionOverlay('   ', 'https://muse.ai')).assertTrue();
+        expect(shouldArmTransitionOverlay('about:blank', 'https://muse.ai')).assertTrue();
+        expect(shouldArmTransitionOverlay('not a url', 'https://muse.ai')).assertTrue();
+      });
+
+      it('invalidOrLocalTargetsNeverArm', 0, () => {
+        // No navigation target (or a local target that paints from memory):
+        // there is no multi-second blank window to cover.
+        expect(shouldArmTransitionOverlay('https://muse.ai', '')).assertFalse();
+        expect(shouldArmTransitionOverlay('https://muse.ai', '   ')).assertFalse();
+        expect(shouldArmTransitionOverlay('https://muse.ai',
+          'resource://rawfile/fp_selftest.html')).assertFalse();
+        expect(shouldArmTransitionOverlay('resource://rawfile/web_error.html',
+          'about:blank')).assertFalse();
+        expect(shouldArmTransitionOverlay('resource://rawfile/fp_selftest.html',
+          'javascript:alert(1)')).assertFalse();
+      });
+
+      it('comparisonIsTrimmedAndCaseInsensitive', 0, () => {
+        expect(shouldArmTransitionOverlay(
+          '  HTTPS://MUSE.AI/FEED  ', '  https://muse.ai/goals  ')).assertFalse();
+        expect(shouldArmTransitionOverlay(
+          'RESOURCE://RAWFILE/FP_SELFTEST.HTML', 'HTTPS://MUSE.AI')).assertTrue();
+      });
+    });
+
+    describe('startupOverlayRetirement', () => {
+      it('onlyRealContentRetiresTheOverlay', 0, () => {
+        // Iteration 18B Experiment A: `onPageVisible` must NEVER retire the
+        // overlay (it destroyed the LoadingProgress animation on the
+        // navigation-commit vsync frame — the VizCompositorTh SIGSEGV
+        // timing). FCP / page end / the local error page are the only
+        // retirement events, and no timer is ever involved.
+        expect(retiresStartupOverlay(StartupOverlayEvent.PAGE_VISIBLE)).assertFalse();
+        expect(retiresStartupOverlay(StartupOverlayEvent.FIRST_CONTENTFUL_PAINT)).assertTrue();
+        expect(retiresStartupOverlay(StartupOverlayEvent.PAGE_END)).assertTrue();
+        expect(retiresStartupOverlay(StartupOverlayEvent.ERROR_PAGE)).assertTrue();
       });
     });
 

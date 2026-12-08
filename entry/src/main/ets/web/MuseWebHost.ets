@@ -36,6 +36,10 @@
  *   keyed remount on every switch; the attach marker records the browser-side
  *   truth so a stale renderer teardown log cannot be mistaken for a stuck
  *   flag (D8).
+ * - Iteration 25B (M5): a host-initiated HOME load re-arms the full-screen
+ *   startup overlay only when the outgoing surface is not a live Muse page
+ *   (`shouldArmTransitionOverlay`). Local self-test / error pages → muse.ai
+ *   get the cover until FCP; Muse→Muse loads only run the thin top bar.
  *
  * Iteration 13C additions (every symbol re-verified in the installed
  * API 26 SDK `.d.ts` before use):
@@ -268,6 +272,38 @@ export function shouldUpdateProgressBar(previous: number, next: number): boolean
     return true;
   }
   return nextValue - previousValue >= PROGRESS_BAR_MIN_STEP;
+}
+
+/**
+ * Pure admission policy for the M5 return-home transition overlay
+ * (Iteration 25B).
+ *
+ * A host-initiated HOME load from the local fingerprint self-test page (or
+ * the local error page) replaces a `resource://` document that the engine
+ * tears down instantly, while the new muse.ai document needs ~1.7 s to reach
+ * first contentful paint — the blank white window reported as M5. For that
+ * transition the host re-arms the startup overlay, which is retired again
+ * ONLY by the proven crash-free FCP / `onPageEnd` / error-page policy
+ * (`retiresStartupOverlay`) — never by a timer.
+ *
+ * A transition between two Muse SPA URLs never arms the overlay: the live
+ * page stays composed until the next document commits, so a full-screen
+ * spinner would only flash over working content. Ordinary in-page SPA
+ * navigation (pushState / link taps) never reaches this predicate at all —
+ * it guards host-initiated loads only.
+ *
+ * `targetUrl` must be a real http(s) navigation; local `resource://` /
+ * `about:` / `data:` targets paint from memory and return false. An empty or
+ * unrecognizable PREVIOUS URL fails safe (arms): the controller may not be
+ * attached yet or `getUrl()` may have thrown, and covering an unknown
+ * surface is always preferable to exposing a blank one.
+ */
+export function shouldArmTransitionOverlay(previousUrl: string, targetUrl: string): boolean {
+  const target: string = targetUrl.trim().toLowerCase();
+  if (!target.startsWith('https://') && !target.startsWith('http://')) {
+    return false;
+  }
+  return !isMuseOrigin(previousUrl);
 }
 
 /**
@@ -609,16 +645,30 @@ export struct MuseWebHost {
   }
 
   /**
-   * Enter the loading state BEFORE issuing a host-initiated load. onPageBegin
-   * normally does this, but a fresh controller can take seconds to reach it;
-   * the overlay must already be up during that gap (D1). Also used by the
-   * renderer-crash reload path, where the old document is already gone.
+   * Start a host-initiated navigation WITHOUT the full-screen startup
+   * overlay: the thin top progress bar tracks the load while the still
+   * composed document stays visible. `awaitingFirstContent` is deliberately
+   * left untouched, so a Muse→Muse transition never flashes the spinner
+   * (Iteration 25B / M5).
    */
-  private markLoadStarted(): void {
+  private markNavigationStarted(): void {
     const startup: WebStartupLoadState = initialStartupLoadState();
     this.lastProgress = startup.progress;
     this.lastProgressSample = startup.progress;
     this.isLoading = startup.isLoading;
+  }
+
+  /**
+   * Enter the loading state BEFORE issuing a host-initiated load that has no
+   * live surface to keep on screen (first load, gate reopen, renderer crash,
+   * local self-test page). onPageBegin normally does this, but a fresh
+   * controller can take seconds to reach it; the overlay must already be up
+   * during that gap (D1). Also used by the renderer-crash reload path, where
+   * the old document is already gone.
+   */
+  private markLoadStarted(): void {
+    const startup: WebStartupLoadState = initialStartupLoadState();
+    this.markNavigationStarted();
     this.awaitingFirstContent = startup.awaitingFirstContent;
   }
 
@@ -746,7 +796,17 @@ export struct MuseWebHost {
           if (!this.proxyGateReady) {
             break;
           }
-          this.markLoadStarted();
+          // Iteration 25B (M5): re-arm the full-screen overlay only when the
+          // outgoing surface is NOT a live Muse page (self-test / local error
+          // page / external page → home). A Muse→Muse home load keeps the
+          // composed page on screen and only runs the thin top progress bar,
+          // so ordinary browsing never flashes an overlay. Retirement stays
+          // on the crash-free FCP / onPageEnd / error-page policy.
+          if (shouldArmTransitionOverlay(this.currentUrlSafe(), HOME_URL)) {
+            this.markLoadStarted();
+          } else {
+            this.markNavigationStarted();
+          }
           this.controller.loadUrl(HOME_URL,
             buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage));
           break;
