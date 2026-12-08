@@ -157,6 +157,53 @@ const FAST_BOOT_MIN_REMAINING_MS = 400;
 const NAME_DELIMITER = ' | ';
 
 /**
+ * `<airport> | <label>` part of a chain name ('' when there is no prefix).
+ * Used to survive a landing-prefix rename between sessions:
+ * `落地出口 | example-airport | 🇭🇰 V-HK 01` -> `203.0.113.7 | example-airport | 🇭🇰 V-HK 01`.
+ */
+function chainNameSuffix(name: string): string {
+  const parts: Array<string> = name.split(NAME_DELIMITER);
+  if (parts.length < 2) {
+    return '';
+  }
+  const tail: Array<string> = [];
+  for (let i = 1; i < parts.length; i++) {
+    tail.push(parts[i]);
+  }
+  return tail.join(NAME_DELIMITER).trim();
+}
+
+/**
+ * Resolve a persisted last-good route against the live candidate pool.
+ *
+ * Exact name match wins. When the landing proxy name changed between sessions
+ * (the landing IP literal replaced the old `落地出口` role prefix) the shared
+ * `<airport> | <label>` suffix identifies the same route. Returns '' when the
+ * route cannot be found — never a guess: the boot race then simply falls back
+ * to its normal provider-diverse ordering. This is ONLY a probe-order hint;
+ * the route is never trusted without a fresh live probe.
+ */
+export function resolveLastGoodInPool(lastGood: string, pool: Array<string>): string {
+  const wanted: string = lastGood.trim();
+  if (wanted.length === 0 || pool.length === 0) {
+    return '';
+  }
+  if (pool.indexOf(wanted) >= 0) {
+    return wanted;
+  }
+  const suffix: string = chainNameSuffix(wanted);
+  if (suffix.length === 0) {
+    return '';
+  }
+  for (const name of pool) {
+    if (chainNameSuffix(name) === suffix) {
+      return name;
+    }
+  }
+  return '';
+}
+
+/**
  * Configurable policy. Defaults mirror `webshare-health-v3.1.rb` exactly;
  * tests may override individual fields without touching the controller.
  */
@@ -1599,12 +1646,16 @@ export class StickyHealthController {
 
   /**
    * Candidate ordering for one tier's fast boot race:
-   *  1. the LAST-KNOWN-GOOD active node of THAT tier (when unblocked) at slot
-   *     0, so a still-alive route is re-verified with a single probe;
-   *  2. up to 3 proven / recently-measured-fast nodes of THAT tier;
-   *  3. every remaining unblocked node in THAT tier, round-robin across
+   *  1. the LAST-KNOWN-GOOD route of THAT tier (the REAL probe-verified route
+   *     of the previous session, resolved across a landing-prefix rename) at
+   *     slot 0 — ALWAYS ahead of `this.active`, which on a cold start is just
+   *     mihomo's arbitrary index-0 default (`store-selected: false`) and is
+   *     routinely an unverified, dead member;
+   *  2. the observed active of THAT tier, when different and unblocked;
+   *  3. up to 3 proven / recently-measured-fast nodes of THAT tier;
+   *  4. every remaining unblocked node in THAT tier, round-robin across
    *     providers (so one dead airport cannot monopolise Wave 1);
-   *  4. blocked (quarantined / backed-off / abandoned) nodes last, so they can
+   *  5. blocked (quarantined / backed-off / abandoned) nodes last, so they can
    *     only ever be probed by the last-resort fallback tail.
    *
    * NEAR and FAR are never mixed in the same wave.
@@ -1614,14 +1665,21 @@ export class StickyHealthController {
     const taken: Set<string> = new Set<string>();
     const primary: Array<string> = [];
 
-    // 1. Last-known-good route: the proven node of the previous session (or
-    //    an externally observed active) of this tier at slot 0, so a still-
-    //    alive route is re-verified with the very first probe of the race.
-    const remembered: string = this.lastGoodNode.length > 0 ? this.lastGoodNode : '';
+    // 1. Probe-verified last-known-good route FIRST. `this.active` must never
+    //    outrank it: at boot mihomo (store-selected: false) defaults every
+    //    select group to index 0, so `this.active` is an arbitrary unverified
+    //    member. lastGoodNode is NOT trusted here either — it is simply the
+    //    FIRST candidate the fail-closed race re-probes.
+    const lastGood: string = resolveLastGoodInPool(this.lastGoodNode, pool);
+    if (lastGood.length > 0 && !taken.has(lastGood) && !this.candidateBlocked(lastGood)) {
+      primary.push(lastGood);
+      taken.add(lastGood);
+    }
+
+    // 2. The externally observed active of this tier (when different).
     const active: string | null = this.active !== null && this.active.length > 0
-      ? this.active : (remembered.length > 0 ? remembered : null);
-    if (active !== null && active.length > 0 && !taken.has(active) &&
-      !this.candidateBlocked(active)) {
+      ? this.active : null;
+    if (active !== null && !taken.has(active) && !this.candidateBlocked(active)) {
       const meta: NodeTopologyMeta | undefined = this.topology.get(active);
       if (meta !== undefined && meta.tier === tier) {
         primary.push(active);
@@ -1629,13 +1687,13 @@ export class StickyHealthController {
       }
     }
 
-    // 2. Proven / recently-fast front-load (max 3).
+    // 3. Proven / recently-fast front-load (max 3).
     const frontLoad: Array<string> = this.fastBootFrontLoadForTier(tier, taken);
     for (const name of frontLoad) {
       primary.push(name);
     }
 
-    // 3. Airport-diverse round-robin for the rest of Wave 1.
+    // 4. Airport-diverse round-robin for the rest of Wave 1.
     const diverse: Array<string> = this.diverseProviderOrder(pool, taken);
     for (const name of diverse) {
       primary.push(name);

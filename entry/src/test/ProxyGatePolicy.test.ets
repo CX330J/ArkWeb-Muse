@@ -32,6 +32,7 @@ import { describe, it, expect } from '@ohos/hypium';
 import {
   HopAttributionResult,
   HopAttributionStatus,
+  ProxyGroup,
   ProxyMode,
   ProxyNode,
   ProxyRuntimeState,
@@ -64,7 +65,11 @@ import {
   upgradeAutomationActionForChain
 } from '../main/ets/proxy/core/ProxyManager';
 import { NetworkAutoAction } from '../main/ets/contracts/NetworkAutomationContracts';
-import { BuildConfigInput, ConfigBuilder } from '../main/ets/proxy/config/ConfigBuilder';
+import {
+  BuildConfigInput,
+  ChainConfigInjection,
+  ConfigBuilder
+} from '../main/ets/proxy/config/ConfigBuilder';
 import { ParsedSubscriptionData } from '../main/ets/proxy/subscription/SubscriptionLoader';
 
 function emptyTraffic(): ProxyTraffic {
@@ -150,6 +155,58 @@ function buildHeaderOnlyMihomoYaml(): string {
     parsed: parsed,
     groupSelections: selections,
     mode: ProxyMode.STANDARD
+  };
+  return ConfigBuilder.buildMihomoConfig(input);
+}
+
+function makeGroup(name: string, type: string, members: Array<string>): ProxyGroup {
+  const group: ProxyGroup = {
+    name: name,
+    type: type,
+    members: members,
+    now: ''
+  };
+  return group;
+}
+
+/**
+ * Minimal CHAINED fixture (a hand-rendered 2-hop injection) so the generated
+ * group blocks — including the `Muse · 自动选择` url-test group — are emitted.
+ */
+function buildChainedMihomoYaml(groups: Array<ProxyGroup>): string {
+  const proxies: Array<ProxyNode> = [
+    makeNode('US 01', 'us1.example.com', 443, '机场A'),
+    makeNode('JP 01', 'jp1.example.com', 443, '机场B')
+  ];
+  const parsed: ParsedSubscriptionData = {
+    proxies: proxies,
+    groups: groups,
+    ruleProviders: [],
+    rules: []
+  };
+  const injection: ChainConfigInjection = {
+    enabled: true,
+    extraProxiesYaml: [
+      '- name: "chain-a"\n  type: vless\n  server: landing.example.com\n  port: 443'
+    ],
+    extraGroupsYaml: [
+      '- name: "自动容灾优选"\n  type: select\n  proxies: ["chain-a"]',
+      '- name: "Muse · 链式出口"\n  type: select\n  proxies: ["自动容灾优选"]'
+    ],
+    primaryExitGroupName: 'Muse · 链式出口',
+    airportBypassDomains: [],
+    rejectOverseasQuic: true
+  };
+  const selections: Map<string, string> = new Map<string, string>();
+  const input: BuildConfigInput = {
+    mixedPort: 17890,
+    controllerPort: 19090,
+    controllerSecret: 'test-secret',
+    filesDir: '/data/storage/el2/base/files',
+    parsed: parsed,
+    groupSelections: selections,
+    mode: ProxyMode.CHAINED,
+    chainInjection: injection
   };
   return ConfigBuilder.buildMihomoConfig(input);
 }
@@ -681,6 +738,47 @@ export default function proxyGatePolicyTest() {
         // would black-hole the packet and stall the TCP fallback.
         expect(yaml.indexOf('DST-PORT,443)),REJECT"')).assertLarger(0);
         expect(yaml.indexOf('REJECT-DROP')).assertEqual(-1);
+      });
+
+      it('disablesProcessLookupInTheHeader', 0, () => {
+        // Iteration 16B: ArkWeb reaches mihomo over 127.0.0.1 and no rule
+        // uses PROCESS-NAME, so /proc lookups are pure per-flow overhead.
+        const yaml: string = buildHeaderOnlyMihomoYaml();
+        expect(yaml.indexOf('find-process-mode: off')).assertLarger(0);
+        const headerIdx: number = yaml.indexOf('find-process-mode: off');
+        expect(headerIdx < yaml.indexOf('proxies:')).assertTrue();
+      });
+    });
+
+    describe('coldBootProbeStormSuppression', () => {
+      it('marksTheChainedAutoSelectGroupLazy', 0, () => {
+        const yaml: string = buildChainedMihomoYaml([]);
+        // `Muse · 自动选择` races ALL plain airport nodes. Without `lazy`,
+        // mihomo probes every one of them the moment the kernel starts,
+        // starving the real exit-verification race on cold boot.
+        expect(yaml.indexOf('- name: "Muse · 自动选择"\n    type: url-test\n    lazy: true'))
+          .assertLarger(0);
+      });
+
+      it('marksSubscriptionProbeGroupsLazyButNeverSelectGroups', 0, () => {
+        const groups: Array<ProxyGroup> = [
+          makeGroup('Airport Auto', 'url-test', ['US 01', 'JP 01']),
+          makeGroup('Airport Failover', 'fallback', ['US 01', 'JP 01']),
+          makeGroup('Airport Balance', 'load-balance', ['US 01', 'JP 01']),
+          makeGroup('Airport Manual', 'select', ['US 01', 'JP 01'])
+        ];
+        const yaml: string = buildChainedMihomoYaml(groups);
+        expect(yaml.indexOf('- name: "Airport Auto"\n    type: url-test\n    lazy: true'))
+          .assertLarger(0);
+        expect(yaml.indexOf('- name: "Airport Failover"\n    type: fallback\n    lazy: true'))
+          .assertLarger(0);
+        expect(yaml.indexOf('- name: "Airport Balance"\n    type: load-balance\n    lazy: true'))
+          .assertLarger(0);
+        // A select group has no probe loop: it stays byte-identical.
+        expect(yaml.indexOf('- name: "Airport Manual"\n    type: select\n    lazy: true'))
+          .assertEqual(-1);
+        // Member lists still follow the (optional) lazy line on the grid.
+        expect(yaml.indexOf('    proxies:\n      - "US 01"\n      - "JP 01"')).assertLarger(0);
       });
     });
   });

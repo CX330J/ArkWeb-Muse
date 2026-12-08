@@ -828,6 +828,11 @@ export class ConfigBuilder {
     L.push('bind-address: 127.0.0.1');
     L.push('mode: rule');
     L.push('log-level: info');
+    // Iteration 16B: ArkWeb traffic reaches the kernel through
+    // 127.0.0.1:<mixedPort> and no rule uses PROCESS-NAME, so per-connection
+    // /proc process lookups are pure syscall overhead on the first-request
+    // path. Disabling them trims cold-boot and per-flow cost.
+    L.push('find-process-mode: off');
     L.push('ipv6: false');
     L.push('unified-delay: true');
     // Iteration 12C transport tuning: concurrent TCP racing plus explicit
@@ -950,6 +955,12 @@ export class ConfigBuilder {
       const autoMembers: Array<string> = ConfigBuilder.orderNodesForAutoSelect(nodes, input.preferUsOrder === true);
       L.push('  - name: ' + q(AUTO_GROUP));
       L.push('    type: url-test');
+      // Iteration 16B: mihomo probes every NON-lazy url-test member
+      // immediately when the kernel starts. This group is not the boot path
+      // (the sticky controller owns startup selection), so without `lazy`
+      // the kernel fired up to 180 simultaneous TCP/TLS handshakes that
+      // starved the real exit-verification race. Lazy = probe on first use.
+      L.push('    lazy: true');
       L.push('    url: ' + q('https://cp.cloudflare.com/generate_204'));
       L.push('    interval: 300');
       L.push('    tolerance: 80');
@@ -1151,6 +1162,18 @@ export class ConfigBuilder {
   }
 }
 
+/**
+ * True for mihomo group types that run their own background probe loop
+ * (`url-test`, `fallback`, `load-balance`). Those groups MUST be emitted with
+ * `lazy: true`: without it mihomo fires an unsolicited probe of every member
+ * at kernel boot, and a 180-node subscription storm starves the real exit
+ * verification race. `select` groups have no probe loop and are untouched.
+ */
+function isProbeGroupType(type: string): boolean {
+  const lower: string = type.trim().toLowerCase();
+  return lower === 'url-test' || lower === 'fallback' || lower === 'load-balance';
+}
+
 /** Extract a group block's source lines (rebuilt from the strict model). */
 function gLines(g: ProxyGroup): Array<string> {
   // ProxyGroup carries members; rebuild a minimal block from the model to
@@ -1158,6 +1181,12 @@ function gLines(g: ProxyGroup): Array<string> {
   const lines: Array<string> = [];
   lines.push('- name: ' + q(g.name));
   lines.push('  type: ' + g.type);
+  // Iteration 16B: never let a subscription probe group fire a cold-start
+  // url-test storm. The strict model has no extra fields, so a rebuilt group
+  // never already carries `lazy:` — emit it for every probe type.
+  if (isProbeGroupType(g.type)) {
+    lines.push('  lazy: true');
+  }
   lines.push('  proxies:');
   for (let i = 0; i < g.members.length; i++) {
     lines.push('    - ' + q(g.members[i]));

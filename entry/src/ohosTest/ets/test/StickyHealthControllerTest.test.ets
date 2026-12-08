@@ -35,6 +35,7 @@ import {
   NodeHealthStats,
   NodeTopologyMeta,
   PoolTier,
+  resolveLastGoodInPool,
   STICKY_ACTION_ACTIVE_FAILING,
   STICKY_ACTION_FAILOVER_DEFERRED,
   STICKY_ACTION_FAILOVER_EXHAUSTED,
@@ -1532,6 +1533,95 @@ export default function stickyHealthControllerTest() {
       expect(order[0]).assertEqual(proven);
       expect(result.selected).assertEqual(proven);
       expect(result.tier === PoolTier.NEAR).assertTrue();
+    });
+
+    it('lastGoodNodeOutranksTheUnverifiedIndexZeroActive', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const first = controllerAt(clock);
+      first.setTopology(fastBootNearPool(30), []);
+      // A full session proves one specific route healthy AS THE ACTIVE.
+      const proven: string = 'n27p0';
+      first.observeActive(proven, PoolTier.NEAR);
+      first.recordProbe(proven, 300);
+      const saved: string = first.exportStateJson();
+
+      // Cold start: mihomo (`store-selected: false`) booted the exit group on
+      // an arbitrary index-0 member and syncLiveActiveSelection observed it.
+      const clock2 = new FakeClock(1000100);
+      const second = controllerAt(clock2);
+      second.setTopology(fastBootNearPool(30), []);
+      second.importStateJson(saved);
+      second.observeActive('n0p0', PoolTier.NEAR);
+      expect(second.getActiveNode()).assertEqual('n0p0');
+      expect(second.getLastGoodNode()).assertEqual(proven);
+
+      const order: Array<string> = [];
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        order.push(name);
+        return Promise.resolve(name === proven ? 300 : 900);
+      };
+      const result: InitialPickResult = await second.selectInitialBestFast(
+        probe, 12, 1, 150, 1800);
+      // Slot 0 is the PROBE-VERIFIED route of the previous session, never
+      // mihomo's arbitrary (and possibly dead) index-0 default. The observed
+      // active still follows immediately at slot 1.
+      expect(order[0]).assertEqual(proven);
+      expect(order[1]).assertEqual('n0p0');
+      expect(result.selected).assertEqual(proven);
+      expect(result.tier === PoolTier.NEAR).assertTrue();
+    });
+
+    it('lastGoodNodeSurvivesALandingPrefixRename', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const legacy: string = '落地出口 | example-airport | 🇭🇰 V-HK 01';
+      const renamed: string = '203.0.113.7 | example-airport | 🇭🇰 V-HK 01';
+      // Session 1: the chain carried the legacy role prefix.
+      const first = controllerAt(clock);
+      first.setTopology([
+        nearMeta(legacy, 'h1', 'example-airport'),
+        nearMeta('n1p1', 'h2', 'p1'),
+        nearMeta('n2p2', 'h3', 'p2')
+      ], []);
+      first.observeActive(legacy, PoolTier.NEAR);
+      first.recordProbe(legacy, 290);
+      const saved: string = first.exportStateJson();
+      expect(saved.indexOf(legacy) > 0).assertTrue();
+
+      // Session 2: the landing proxy name is now the server IP literal.
+      const clock2 = new FakeClock(1000100);
+      const second = controllerAt(clock2);
+      second.setTopology([
+        nearMeta(renamed, 'h1', 'example-airport'),
+        nearMeta('n1p1', 'h2', 'p1'),
+        nearMeta('n2p2', 'h3', 'p2')
+      ], []);
+      second.importStateJson(saved);
+      // mihomo's arbitrary index-0 default again, as on every cold start.
+      second.observeActive('n1p1', PoolTier.NEAR);
+      const order: Array<string> = [];
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        order.push(name);
+        return Promise.resolve(name === renamed ? 290 : 800);
+      };
+      const result: InitialPickResult = await second.selectInitialBestFast(
+        probe, 12, 1, 150, 1800);
+      // The renamed landing is matched by its `<airport> | <label>` suffix and
+      // still takes slot 0 of Wave 1.
+      expect(order[0]).assertEqual(renamed);
+      expect(result.selected).assertEqual(renamed);
+    });
+
+    it('resolveLastGoodInPoolMatchesExactThenAirportLabelSuffix', 0, () => {
+      // Exact match wins even when the name also appears later in the pool.
+      expect(resolveLastGoodInPool('a | b | c', ['x | b | c', 'a | b | c']))
+        .assertEqual('a | b | c');
+      // Landing-prefix rename: same airport + label, different role prefix.
+      expect(resolveLastGoodInPool('落地出口 | example-airport | HK', ['203.0.113.7 | example-airport | HK']))
+        .assertEqual('203.0.113.7 | example-airport | HK');
+      // A plain name has no suffix: it can only match exactly.
+      expect(resolveLastGoodInPool('gone', ['a | b'])).assertEqual('');
+      expect(resolveLastGoodInPool('a | b', [])).assertEqual('');
+      expect(resolveLastGoodInPool('', ['a | b'])).assertEqual('');
     });
 
     it('oneFastNodeSettlesTheWaveWithinTheGraceWindow', 0, async () => {

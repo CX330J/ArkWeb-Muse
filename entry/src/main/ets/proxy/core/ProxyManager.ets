@@ -12,7 +12,7 @@
  * Proven async-resilience behavior (carried over from ArkWeb-ChatGPT):
  *  - per-process random controller secret (two UUIDs concatenated)
  *  - non-blocking kernel start + bounded /version readiness probe
- *    (60 x 50ms, 6s overall cap)
+ *    (120 x 25ms, 6s overall cap)
  *  - applyProxyOverride/removeProxyOverride with 8s timeout
  *  - every controller call sets usingProxy:false and a Bearer secret header
  *  - busy-flag serialization of lifecycle ops; listeners isolated per call
@@ -115,6 +115,7 @@ import {
   NodeHealthStats,
   NodeTopologyMeta,
   PoolTier,
+  resolveLastGoodInPool,
   STICKY_ACTION_ACTIVE_FAILING,
   STICKY_ACTION_KEEP,
   STICKY_ACTION_OFFLINE,
@@ -226,12 +227,14 @@ export type ChainInjectionBuilder = () => Promise<ChainConfigInjection | null>;
 
 const TAG: string = 'ProxyManager';
 /**
- * Readiness probe cadence (ms) and overall cap (ms). 50 ms cadence reaches a
- * booting controller in well under a second; the 6 s cap still bounds a frozen
- * kernel without stretching a healthy boot.
+ * Readiness probe cadence (ms) and overall cap (ms). Iteration 16B halves the
+ * cadence (50 -> 25 ms, tries 60 -> 120 so the 6 s cap is unchanged): a
+ * booting controller is usually reachable within a couple of polls, and each
+ * saved interval is ~25-75 ms off every cold boot. The cap still bounds a
+ * frozen kernel without stretching a healthy boot.
  */
-const READY_PROBE_INTERVAL_MS: number = 50;
-const READY_PROBE_MAX_TRIES: number = 60;
+const READY_PROBE_INTERVAL_MS: number = 25;
+const READY_PROBE_MAX_TRIES: number = 120;
 const READY_PROBE_CAP_MS: number = 6000;
 /** Extra socket-read slack over the mihomo `/delay?timeout=` budget (ms). */
 const PROBE_READ_TIMEOUT_PAD_MS: number = 600;
@@ -1175,6 +1178,13 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private bootPlanCache: AutoSelectPlan | null = null;
   /**
+   * One-shot flag: `enableInternal()` has JUST loaded the full settings
+   * snapshot, so the boot `buildActiveConfig()` may reuse
+   * `settings.getCached()` instead of re-reading every preference. Cleared
+   * after the boot build so restarts / timed refreshes reload as before.
+   */
+  private settingsCacheFresh: boolean = false;
+  /**
    * User-tapped transit that must stay inside the chained build even when it
    * is outside the normal 60-slot pool (temporary preferred override).
    */
@@ -1291,6 +1301,9 @@ export class ProxyManagerImpl implements IProxyManager {
     const generation: number = this.lifecycleGeneration;
     try {
       const snap: ProxySettingsSnapshot = await this.settings.loadAll();
+      // The cache is now fully loaded and every save*() keeps it in lock-step:
+      // let the boot `buildActiveConfig()` skip a duplicate preference read.
+      this.settingsCacheFresh = true;
       // FAIL CLOSED before any kernel work: a chained boot with ZERO enabled
       // subscriptions has no valid transit pool at all, so refuse it outright
       // with the exact user-facing Chinese error (never fall back to direct).
@@ -2650,7 +2663,17 @@ export class ProxyManagerImpl implements IProxyManager {
     if (settings === null || subs === null) {
       return fail('runtime not wired');
     }
-    const snap: ProxySettingsSnapshot = await settings.loadAll();
+    // Iteration 16B cold-boot trim: `enableInternal()` has JUST loaded the
+    // complete snapshot and every save*() mutates `getCached()` in place, so
+    // re-reading every preference here is pure duplicate I/O. One-shot: the
+    // flag is cleared so restarts / timed refreshes reload as before.
+    let snap: ProxySettingsSnapshot;
+    if (this.settingsCacheFresh) {
+      snap = settings.getCached();
+      this.settingsCacheFresh = false;
+    } else {
+      snap = await settings.loadAll();
+    }
     // P1-UI-20: the user's chain policy (fail threshold / switch cooldown)
     // must actually reach the sticky controller on every config build.
     this.applyChainPolicy(snap.chainAdvanced);
@@ -2876,8 +2899,19 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.verifiedExitReady = false;
     this.snapshot.gateReason = '正在验证出口节点…';
     const webProxyStartedAt: number = Date.now();
+    // Iteration 16B: `applyWebProxy` and `syncLiveActiveSelection` only need
+    // the READY kernel (mixed port / controller port), so they are
+    // independent — run them concurrently to shave another ~20-80 ms off
+    // boot. Error handling is unchanged: a failed web-proxy apply still
+    // stops the kernel and fails closed with the exact same message. The
+    // live walk is best-effort; the no-op catch only prevents an unhandled
+    // rejection when the boot aborts before awaiting it.
+    const webProxyPromise: Promise<void> = this.applyWebProxy(cfg.mixedPort);
+    const liveGroupsPromise: Promise<LiveGroupMembers> =
+      this.syncLiveActiveSelection(exitGroup);
+    liveGroupsPromise.catch((): void => {});
     try {
-      await this.applyWebProxy(cfg.mixedPort);
+      await webProxyPromise;
     } catch (err) {
       MihomoCore.stop();
       return this.failEnable('apply web proxy failed: ' + this.errText(err));
@@ -2891,7 +2925,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // so snapshot.activeNode / attribution are never empty after a clean boot.
     // This is what makes 链路检测 probe the real 2-hop chain + 1-hop transit.
     // The walk also captures group membership for the boot plan below.
-    const liveGroups: LiveGroupMembers = await this.syncLiveActiveSelection(exitGroup);
+    const liveGroups: LiveGroupMembers = await liveGroupsPromise;
     if (generation !== this.lifecycleGeneration) {
       await this.removeWebProxy();
       return { ok: false, error: 'start canceled' };
@@ -3077,9 +3111,6 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private async buildAutoSelectPlan(live?: LiveGroupMembers): Promise<AutoSelectPlan> {
     const exitGroup: string = this.snapshot.activeGroup;
-    // Last-known-good route (persisted selection resolved by
-    // syncLiveActiveSelection) always races first.
-    const lastGood: string = this.snapshot.activeNode;
     if (this.mode === ProxyMode.CHAINED) {
       // STRICT CHAIN: only landing-chain members are ever probed/selected.
       // The plain 1-hop subscription pool is deliberately NOT a fallback.
@@ -3097,7 +3128,7 @@ export class ProxyManagerImpl implements IProxyManager {
           if (chains.length > 0) {
             this.liveChainMembers = chains.slice();
             const plan: AutoSelectPlan = {
-              candidates: frontLoadAutoSelectCandidate(chains, lastGood),
+              candidates: frontLoadAutoSelectCandidate(chains, this.bootFrontLoadName(chains)),
               targetGroup: GROUP_FALLBACK
             };
             return plan;
@@ -3107,7 +3138,8 @@ export class ProxyManagerImpl implements IProxyManager {
         if (directMembers.length > 0) {
           this.liveChainMembers = directMembers.slice();
           const plan: AutoSelectPlan = {
-            candidates: frontLoadAutoSelectCandidate(directMembers, lastGood),
+            candidates: frontLoadAutoSelectCandidate(directMembers,
+              this.bootFrontLoadName(directMembers)),
             targetGroup: exitGroup
           };
           return plan;
@@ -3121,7 +3153,8 @@ export class ProxyManagerImpl implements IProxyManager {
       if (fallbackChains.length > 0) {
         this.liveChainMembers = fallbackChains.slice();
         const plan: AutoSelectPlan = {
-          candidates: frontLoadAutoSelectCandidate(fallbackChains, lastGood),
+          candidates: frontLoadAutoSelectCandidate(fallbackChains,
+            this.bootFrontLoadName(fallbackChains)),
           targetGroup: GROUP_FALLBACK
         };
         return plan;
@@ -3133,12 +3166,34 @@ export class ProxyManagerImpl implements IProxyManager {
       const none: AutoSelectPlan = { candidates: [], targetGroup: '' };
       return none;
     }
+    const standardPool: Array<string> =
+      prioritizeAutoSelectNodes(this.getLoadedNodes(), AUTO_PROBE_MAX_CANDIDATES);
     const plan: AutoSelectPlan = {
-      candidates: frontLoadAutoSelectCandidate(
-        prioritizeAutoSelectNodes(this.getLoadedNodes(), AUTO_PROBE_MAX_CANDIDATES), lastGood),
+      candidates: frontLoadAutoSelectCandidate(standardPool,
+        this.bootFrontLoadName(standardPool)),
       targetGroup: exitGroup
     };
     return plan;
+  }
+
+  /**
+   * Boot probe priority for a freshly built plan.
+   *
+   * The sticky controller's `lastGoodNode` is the route a REAL positive probe
+   * verified last session. It is resolved against the live pool (exact match,
+   * else the `<airport> | <label>` suffix across a landing-prefix rename) and
+   * front-loaded AHEAD of `snapshot.activeNode`, which after a
+   * `store-selected: false` boot is only mihomo's arbitrary index-0 default —
+   * frequently an unverified dead member. This is a probe-order hint only:
+   * the fail-closed gate still opens solely on a fresh live probe.
+   */
+  private bootFrontLoadName(pool: Array<string>): string {
+    const proven: string = resolveLastGoodInPool(this.stickyHealth.getLastGoodNode(), pool);
+    if (proven.length > 0) {
+      return proven;
+    }
+    const live: string = this.snapshot.activeNode;
+    return pool.indexOf(live) >= 0 ? live : '';
   }
 
   /**
@@ -3161,8 +3216,12 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.snapshot.activeNode.length > 0) {
       return;
     }
-    const remembered: string = this.stickyHealth.getLastGoodNode();
-    if (remembered.length === 0 || plan.candidates.indexOf(remembered) < 0) {
+    // Resolve across a landing-prefix rename (exact match first, then the
+    // shared `<airport> | <label>` suffix) so a renamed landing node still
+    // occupies slot 0 of Wave 1.
+    const remembered: string = resolveLastGoodInPool(
+      this.stickyHealth.getLastGoodNode(), plan.candidates);
+    if (remembered.length === 0) {
       return;
     }
     this.stickyHealth.observeActive(remembered, this.tierForName(remembered));
@@ -3411,14 +3470,20 @@ export class ProxyManagerImpl implements IProxyManager {
       this.stickyTargetGroup = plan.targetGroup;
     }
     const active: string = this.snapshot.activeNode;
-    if (active.length > 0) {
+    // Probe-order priority: the route a REAL probe verified last session is
+    // re-checked first, even when mihomo (`store-selected: false`) booted the
+    // exit group on an arbitrary index-0 member. Observing it here keeps the
+    // heartbeat / failover state anchored to a genuinely proven route instead
+    // of that unverified default. It is NEVER trusted without a fresh probe:
+    // the fail-closed gate still waits for the verified boot race.
+    const preferred: string = this.bootFrontLoadName(plan.candidates);
+    if (preferred.length > 0) {
+      this.stickyHealth.observeActive(preferred, this.tierForName(preferred));
+    } else if (active.length > 0) {
       this.stickyHealth.observeActive(active, this.tierForName(active));
     } else {
       // No live leaf resolved: never keep a stale active from a previous run.
       this.stickyHealth.observeActive('', PoolTier.FAR);
-      // ...but DO front-load the chain this device proved healthy last
-      // session so the verified race re-checks it on its very first probe.
-      this.observeRememberedRoute(plan);
     }
     // A successful start implies the device is online; clear any stale
     // offline latch left by a previous run's network watcher event.
