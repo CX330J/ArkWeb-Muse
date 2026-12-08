@@ -24,13 +24,23 @@
  *    persisted 'any' / 'all' placeholders heal to "no ISP restriction";
  *  - batch summary: all-success, partial failure with names, cache fallback
  *    (ok:true + error) counted as failed, and the empty-input zero summary;
- *  - partially empty subscription inputs never erase the merged pool.
+ *  - partially empty subscription inputs never erase the merged pool;
+ *  - ProxySettingsStore memoization: repeated loadAll() is an O(1) cache hit
+ *    with zero preference reads, forceReload bypasses it, every save*() keeps
+ *    the cached snapshot in lock-step, and a save through a SIBLING store
+ *    (AppCoordinator vs ProxyManager) invalidates this store's snapshot;
+ *  - chained landing UDP policy: SOCKS5/VLESS/Trojan landing blocks emit
+ *    `udp: false` (TCP-only 2-hop exit), the verified HTTP shape stays
+ *    untouched, and no emitted proxy ever enables UDP;
+ *  - large-pool determinism: 180 nodes across 3 airports mint 360 unique
+ *    names with byte-identical YAML across runs (mint-cache parity).
  *
  * NO real subscription URLs, airports, hosts or credentials appear here —
  * every fixture uses reserved `.test` hostnames and fictional names.
  */
 
 import { describe, it, expect } from '@ohos/hypium';
+import { IPreferencesStore } from '../main/ets/contracts/CoreContracts';
 import {
   ChainAdvancedConfig,
   LandingExitConfig,
@@ -43,6 +53,7 @@ import {
   RegionTier,
   TransitSelectionMode
 } from '../main/ets/contracts/ProxyContracts';
+import { ProxySettingsStore } from '../main/ets/proxy/core/ProxySettings';
 import { ParsedSubscriptionData } from '../main/ets/proxy/subscription/SubscriptionLoader';
 import {
   BatchRefreshSummary,
@@ -72,9 +83,11 @@ import {
 } from '../main/ets/proxy/config/ConfigBuilder';
 import {
   buildChainedPool,
+  buildLandingProxyLines,
   resolveTransitNameForChain
 } from '../main/ets/proxy/chain/ChainBuilder';
 import {
+  ChainBuildOutput,
   ChainPair,
   decodeYamlUnicodeEscapes,
   isNearRegionLabel,
@@ -211,6 +224,81 @@ function landingExit(): LandingExitConfig {
     skipCertVerify: false
   };
   return landing;
+}
+
+/** Landing fixture for any protocol (UDP-flag + dialer-shape assertions). */
+function landingWithProtocol(protocol: LandingProtocol, sni: string,
+  skipCertVerify: boolean): LandingExitConfig {
+  const landing: LandingExitConfig = {
+    enabled: true,
+    name: 'exit',
+    protocol: protocol,
+    server: 'exit.example.test',
+    port: 8080,
+    username: 'muse',
+    passwordEncrypted: 'vault://cipher-payload',
+    uuidOrSecretEncrypted: '',
+    sni: sni,
+    skipCertVerify: skipCertVerify
+  };
+  return landing;
+}
+
+/**
+ * In-memory IPreferencesStore that counts reads/writes, so the loadAll()
+ * memoization contract (repeat load = zero preference reads) is observable.
+ */
+class CountingPrefs implements IPreferencesStore {
+  strings: Map<string, string> = new Map<string, string>();
+  numbers: Map<string, number> = new Map<string, number>();
+  booleans: Map<string, boolean> = new Map<string, boolean>();
+  reads: number = 0;
+  writes: number = 0;
+
+  init(context: Object): Promise<void> {
+    return Promise.resolve();
+  }
+
+  getString(key: string, fallback: string): string {
+    this.reads++;
+    return this.strings.has(key) ? this.strings.get(key)! : fallback;
+  }
+
+  putString(key: string, value: string): Promise<void> {
+    this.writes++;
+    this.strings.set(key, value);
+    return Promise.resolve();
+  }
+
+  getNumber(key: string, fallback: number): number {
+    this.reads++;
+    return this.numbers.has(key) ? this.numbers.get(key)! : fallback;
+  }
+
+  putNumber(key: string, value: number): Promise<void> {
+    this.writes++;
+    this.numbers.set(key, value);
+    return Promise.resolve();
+  }
+
+  getBoolean(key: string, fallback: boolean): boolean {
+    this.reads++;
+    return this.booleans.has(key) ? this.booleans.get(key)! : fallback;
+  }
+
+  putBoolean(key: string, value: boolean): Promise<void> {
+    this.writes++;
+    this.booleans.set(key, value);
+    return Promise.resolve();
+  }
+
+  remove(key: string): Promise<void> {
+    this.writes++;
+    this.strings.delete(key);
+    this.numbers.delete(key);
+    this.booleans.delete(key);
+    return Promise.resolve();
+  }
 }
 
 function chainConfigOf(poolSize: number, maxSlots: number): ChainAdvancedConfig {
@@ -1302,6 +1390,225 @@ export default function multiSubSmartChainTest() {
       expect(out.pairs.length).assertEqual(1);
       expect(out.fallbackMembers.length).assertEqual(1);
       expect(out.validationIssues.length).assertEqual(0);
+    });
+  });
+
+  // ------------------------------- settings memoization (Iter 17D)
+
+  describe('proxySettingsMemoization', () => {
+    it('servesRepeatedLoadAllFromCacheWithoutPreferenceReads', 0, async () => {
+      const prefs: CountingPrefs = new CountingPrefs();
+      await prefs.putString('proxy.mode', ProxyMode.STANDARD);
+      await prefs.putBoolean('proxy.enabled', true);
+      const store: ProxySettingsStore = new ProxySettingsStore(prefs, null);
+
+      const first = await store.loadAll();
+      expect(first.mode).assertEqual(ProxyMode.STANDARD);
+      expect(first.enabled).assertTrue();
+      const readsAfterFirst: number = prefs.reads;
+      expect(readsAfterFirst).assertLarger(0);
+
+      // Cold boot loads the SAME snapshot from several call sites
+      // (AppCoordinator.init, getAutomationConfig, buildActiveConfig): the
+      // repeat call must be an O(1) cache hit with zero preference reads.
+      const second = await store.loadAll();
+      expect(prefs.reads).assertEqual(readsAfterFirst);
+      expect(second.mode).assertEqual(ProxyMode.STANDARD);
+      expect(second.enabled).assertTrue();
+      // Same mutability contract as before: the returned snapshot IS the
+      // cached snapshot (identical to getCached()).
+      expect(second === store.getCached()).assertTrue();
+    });
+
+    it('forceReloadBypassesTheMemoizedSnapshot', 0, async () => {
+      const prefs: CountingPrefs = new CountingPrefs();
+      const store: ProxySettingsStore = new ProxySettingsStore(prefs, null);
+      const first = await store.loadAll();
+      expect(first.mode).assertEqual(ProxyMode.DIRECT);
+      const readsAfterFirst: number = prefs.reads;
+
+      // A writer OUTSIDE the facade is invisible to the memoized snapshot…
+      await prefs.putString('proxy.mode', ProxyMode.CHAINED);
+      const memoized = await store.loadAll();
+      expect(memoized.mode).assertEqual(ProxyMode.DIRECT);
+      expect(prefs.reads).assertEqual(readsAfterFirst);
+
+      // …until an explicit forceReload performs a real disk read.
+      const forced = await store.loadAll(true);
+      expect(forced.mode).assertEqual(ProxyMode.CHAINED);
+      expect(prefs.reads).assertLarger(readsAfterFirst);
+    });
+
+    it('saveMethodsKeepTheCachedSnapshotFreshInPlace', 0, async () => {
+      const prefs: CountingPrefs = new CountingPrefs();
+      const store: ProxySettingsStore = new ProxySettingsStore(prefs, null);
+      await store.loadAll();
+      const readsAfterLoad: number = prefs.reads;
+
+      // EVERY save*() must keep `cached` in exact lock-step (the memoization
+      // precondition): mode, enabled, schedule (+ chain cooldown lock-step),
+      // ports, group selection, refresh/auto-select toggles.
+      await store.saveMode(ProxyMode.CHAINED);
+      await store.saveEnabled(true);
+      await store.saveAutoSchedule(30, 300, false);
+      await store.savePorts(20000, 20001);
+      await store.saveGroupSelection('Muse · 链式出口', '邻近优选池');
+      await store.saveRefreshAfterSwitch(false);
+      await store.saveAutoSelectOnStart(false);
+
+      // The saving instance stayed fresh, so this is still a cache hit.
+      const snap = await store.loadAll();
+      expect(prefs.reads).assertEqual(readsAfterLoad);
+      expect(snap.mode).assertEqual(ProxyMode.CHAINED);
+      expect(snap.enabled).assertTrue();
+      expect(snap.autoProbeIntervalSec).assertEqual(30);
+      expect(snap.autoSwitchCooldownSec).assertEqual(300);
+      expect(snap.autoSwitchEnabled).assertFalse();
+      // The chain cooldown stays in lock-step with the auto schedule.
+      expect(snap.chainAdvanced.switchCooldownSeconds).assertEqual(300);
+      expect(snap.mixedPort).assertEqual(20000);
+      expect(snap.controllerPort).assertEqual(20001);
+      expect(snap.refreshAfterSwitch).assertFalse();
+      expect(snap.autoSelectOnStart).assertFalse();
+      expect(snap.groupSelections.length).assertEqual(1);
+      expect(snap.groupSelections[0].group).assertEqual('Muse · 链式出口');
+      expect(snap.groupSelections[0].node).assertEqual('邻近优选池');
+    });
+
+    it('siblingStoreSaveInvalidatesThisStoresMemoizedSnapshot', 0, async () => {
+      // AppCoordinator and ProxyManager each own a ProxySettingsStore over the
+      // SAME preferences file. A chain-config save through the coordinator's
+      // store must be visible to the runtime store's next loadAll() — a stale
+      // cache here would let automation believe the chain is still disabled.
+      const prefs: CountingPrefs = new CountingPrefs();
+      const coordinatorStore: ProxySettingsStore = new ProxySettingsStore(prefs, null);
+      const runtimeStore: ProxySettingsStore = new ProxySettingsStore(prefs, null);
+      const coordinatorSnap = await coordinatorStore.loadAll();
+      const runtimeSnap = await runtimeStore.loadAll();
+      expect(coordinatorSnap.chainAdvanced.enabled).assertFalse();
+      expect(runtimeSnap.chainAdvanced.enabled).assertFalse();
+
+      const next: ChainAdvancedConfig = chainConfigOf(20, 4);
+      await coordinatorStore.saveChainAdvanced(next);
+
+      const refreshed = await runtimeStore.loadAll();
+      expect(refreshed.chainAdvanced.enabled).assertTrue();
+      expect(refreshed.chainAdvanced.fallbackPoolSize).assertEqual(20);
+      expect(refreshed.chainAdvanced.maxSlotsPerSharedHost).assertEqual(4);
+      // The writing store itself stays on its in-sync cache.
+      const readsBefore: number = prefs.reads;
+      const coordinatorAgain = await coordinatorStore.loadAll();
+      expect(prefs.reads).assertEqual(readsBefore);
+      expect(coordinatorAgain.chainAdvanced.enabled).assertTrue();
+    });
+  });
+
+  // ------------------------- chained landing UDP policy (Iter 17D)
+
+  describe('chainedLandingUdpPolicy', () => {
+    it('disablesUdpOnEveryUdpCapableLandingProtocol', 0, () => {
+      // SOCKS5 / VLESS / Trojan outbounds CAN relay UDP in mihomo, but this
+      // 2-hop residential exit is TCP-only by policy (`disable-udp: true`
+      // chain groups + UDP/QUIC kill rules), so no landing UDP relay buffer
+      // may ever be allocated.
+      const protocols: Array<LandingProtocol> = [
+        LandingProtocol.SOCKS5, LandingProtocol.VLESS, LandingProtocol.TROJAN
+      ];
+      for (let i = 0; i < protocols.length; i++) {
+        const lines: Array<string> = buildLandingProxyLines('chain', 'transit',
+          landingWithProtocol(protocols[i], 'exit.example.test', true), 'secret');
+        const joined: string = lines.join('\n');
+        expect(joined.indexOf('udp: false')).assertLarger(-1);
+        expect(joined.indexOf('udp: true')).assertEqual(-1);
+        // The 1:1 dialer reference stays the LAST key of every block.
+        expect(lines[lines.length - 1]).assertEqual('  dialer-proxy: "transit"');
+      }
+    });
+
+    it('keepsTheVerifiedHttpShapeWithoutAUdpKey', 0, () => {
+      // The mihomo HTTP outbound has no UDP relay at all, so there is nothing
+      // to disable: the verified 6-key + dialer-proxy shape stays byte-exact.
+      const lines: Array<string> = buildLandingProxyLines('chain', 'transit',
+        landingWithProtocol(LandingProtocol.HTTP, '', false), 'secret');
+      expect(lines.length).assertEqual(7);
+      expect(lines.join('\n').indexOf('udp')).assertEqual(-1);
+    });
+
+    it('chainedPoolEmitsUdpFalseOnEveryLandingBlock', 0, () => {
+      const cfg: ChainAdvancedConfig = chainConfigOf(20, 4);
+      cfg.landing = landingWithProtocol(LandingProtocol.VLESS, 'exit.example.test', true);
+      const candidates: Array<ProxyNode> = [
+        makeNode('US 01', 'us1.alpha.test', 443, '机场A'),
+        makeNode('JP 01', 'jp1.beta.test', 443, '机场B')
+      ];
+      const out = buildChainedPool(candidates, cfg, 'uuid-secret',
+        new Map<string, number>(), new Set<string>(), '');
+      expect(out.pairs.length).assertEqual(2);
+      for (let i = 0; i < out.pairs.length; i++) {
+        const landingYaml: string = out.pairs[i].landingYamlLines.join('\n');
+        expect(landingYaml.indexOf('udp: false')).assertLarger(-1);
+        expect(landingYaml.indexOf('udp: true')).assertEqual(-1);
+      }
+      // No emitted proxy (transit fixture included) ever enables UDP.
+      expect(out.extraProxiesYaml.join('\n').indexOf('udp: true')).assertEqual(-1);
+    });
+  });
+
+  // --------------------- large-pool mint cache (Iter 17D)
+
+  describe('largePoolMintDeterminism', () => {
+    it('mintsUniquePairsFor180NodesAcrossThreeAirports', 0, () => {
+      // Cold-boot scale: 3 airports x 60 nodes. The minted airport/label and
+      // plain name are resolved ONCE per node and cached on the row.
+      const candidates: Array<ProxyNode> = [];
+      const airports: Array<string> = ['机场A', '机场B', '机场C'];
+      for (let a = 0; a < airports.length; a++) {
+        for (let i = 0; i < 60; i++) {
+          const name: string = 'N' + a.toString() + '-' + i.toString();
+          const server: string = 'h' + a.toString() + '-' + i.toString() + '.alpha.test';
+          candidates.push(makeNode(name, server, 443, airports[a]));
+        }
+      }
+      const out: ChainBuildOutput = buildChainedPool(candidates,
+        chainConfigOf(180, 4), 'secret', new Map<string, number>(),
+        new Set<string>(), '');
+      expect(out.pairs.length).assertEqual(180);
+      expect(out.fallbackMembers.length).assertEqual(180);
+      const names: Array<string> = [];
+      for (let i = 0; i < out.pairs.length; i++) {
+        names.push(out.pairs[i].transitName);
+        names.push(out.pairs[i].chainName);
+      }
+      expect(uniqueCount(names)).assertEqual(360);
+      expect(out.validationIssues.length).assertEqual(0);
+      // One bypass domain per unique transit host.
+      expect(out.airportBypassDomains.length).assertEqual(180);
+      // Output is 100% deterministic across runs (caching changed nothing).
+      const again: ChainBuildOutput = buildChainedPool(candidates,
+        chainConfigOf(180, 4), 'secret', new Map<string, number>(),
+        new Set<string>(), '');
+      expect(again.extraProxiesYaml.join('\n'))
+        .assertEqual(out.extraProxiesYaml.join('\n'));
+      expect(again.extraGroupsYaml.join('\n')).assertEqual(out.extraGroupsYaml.join('\n'));
+      expect(again.fallbackMembers.join('|')).assertEqual(out.fallbackMembers.join('|'));
+    });
+
+    it('pinnedTransitMatchesStructuredAirportAndLabelFromTheMintCache', 0, () => {
+      // SINGLE_NODE pinning resolves through the CACHED row airport/label
+      // (not a re-parse of the source name): `Webshare | 机场B | JP 01`
+      // matches the `JP 01` node of 机场B by airport + label.
+      const cfg: ChainAdvancedConfig = chainConfigOf(20, 4);
+      cfg.transitMode = TransitSelectionMode.SINGLE_NODE;
+      cfg.pinnedTransitNode = 'Webshare | 机场B | JP 01';
+      const candidates: Array<ProxyNode> = [
+        makeNode('US 01', 'us1.alpha.test', 443, '机场A'),
+        makeNode('JP 01', 'jp2.beta.test', 443, '机场B')
+      ];
+      const out = buildChainedPool(candidates, cfg, 'secret',
+        new Map<string, number>(), new Set<string>(), '');
+      expect(out.pairs.length).assertEqual(1);
+      expect(out.pairs[0].transitName).assertEqual('前置 | 机场B | JP 01');
+      expect(out.pairs[0].chainName).assertEqual('exit | 机场B | JP 01');
     });
   });
 }

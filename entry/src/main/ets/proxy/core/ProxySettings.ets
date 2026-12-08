@@ -18,6 +18,11 @@
  * Structured objects (ChainAdvancedConfig, NodeFilterConfig,
  * NetworkAutomationConfig, group selections) are stored as JSON strings via
  * json.stringify / json.parse with strict shape validation on read.
+ *
+ * `loadAll()` memoizes its snapshot: the cold-boot callers (AppCoordinator,
+ * ProxyManager) each load once, every save*() keeps the cache in exact sync,
+ * and a process-wide write generation invalidates the cache when ANY store
+ * instance over the same preferences performs a save.
  */
 
 import { ILogger, IPreferencesStore } from '../../contracts/CoreContracts';
@@ -414,6 +419,20 @@ function parseChainAdvanced(value: Object | null): ChainAdvancedConfig {
 }
 
 /**
+ * Process-wide settings write generation shared by EVERY ProxySettingsStore
+ * instance.
+ *
+ * AppCoordinator and ProxyManager each construct their own store over the SAME
+ * preferences file, and both memoize `loadAll()`. A save through one instance
+ * must invalidate the other instance's snapshot — otherwise (for example) a
+ * chain-config save could stay invisible to the runtime and network automation
+ * would still believe the chain is disabled, downgrading a boot to plain
+ * 1-hop. Every completed preferences write bumps this counter; a store only
+ * serves its memoized snapshot while its load generation still matches.
+ */
+let settingsWriteGeneration: number = 0;
+
+/**
  * Typed settings facade. One instance is created by ProxyManager.init with
  * the injected stores; callers never touch preferences directly.
  */
@@ -422,6 +441,10 @@ export class ProxySettingsStore {
   private logger: ILogger | null = null;
   /** In-memory mirror of the latest known snapshot (sync reads). */
   private cached: ProxySettingsSnapshot = defaultSnapshot();
+  /** True once a full loadAll() read completed into `cached`. */
+  private loaded: boolean = false;
+  /** Write generation `cached` was loaded at (see settingsWriteGeneration). */
+  private loadedGeneration: number = 0;
 
   constructor(prefs: IPreferencesStore, logger: ILogger | null) {
     this.prefs = prefs;
@@ -433,13 +456,31 @@ export class ProxySettingsStore {
     return this.cached;
   }
 
-  /** Load every setting from the stores into the cache. */
-  async loadAll(): Promise<ProxySettingsSnapshot> {
+  /**
+   * Load every setting from the stores into the cache.
+   *
+   * COLD-START MEMOIZATION: `AppCoordinator.init()`, `ProxyManager.
+   * getAutomationConfig()` and `ProxyManager.buildActiveConfig()` all load the
+   * same snapshot, and every save*() below keeps `cached` in exact lock-step.
+   * Once a load has succeeded, a repeat call is therefore an O(1) cache hit
+   * instead of re-reading Preferences and re-parsing the `groupSelections` /
+   * `automation` / `chainAdvanced` JSON payloads.
+   *
+   * The memoized snapshot is invalidated when ANY store instance over the same
+   * preferences performs a save (shared write generation), so cross-instance
+   * writes are still observed. Pass `forceReload = true` to bypass the cache
+   * explicitly (e.g. a hypothetical writer outside this facade).
+   */
+  async loadAll(forceReload: boolean = false): Promise<ProxySettingsSnapshot> {
+    if (!forceReload && this.loaded && this.loadedGeneration === settingsWriteGeneration) {
+      return this.cached;
+    }
     const snap: ProxySettingsSnapshot = defaultSnapshot();
     const prefs: IPreferencesStore | null = this.prefs;
     if (prefs === null) {
       return snap;
     }
+    let readOk: boolean = true;
     try {
       snap.mode = parseProxyMode(prefs.getString(KEY_PROXY_MODE, ProxyMode.DIRECT));
       snap.enabled = prefs.getBoolean(KEY_PROXY_ENABLED, false);
@@ -464,9 +505,13 @@ export class ProxySettingsStore {
       snap.automation = parseAutomation(this.parseJson(prefs.getString(KEY_NETWORK_AUTOMATION, '')));
       snap.groupSelections = this.parseGroupSelections(prefs.getString(KEY_GROUP_SELECTIONS, '[]'));
     } catch (err) {
+      // A partial read is never memoized: the next call retries the disk.
+      readOk = false;
       this.logWarn('loadAll failed, using defaults: ' + JSON.stringify(err));
     }
     this.cached = snap;
+    this.loaded = readOk;
+    this.loadedGeneration = settingsWriteGeneration;
     return snap;
   }
 
@@ -613,6 +658,7 @@ export class ProxySettingsStore {
     } catch (err) {
       this.logWarn('putString ' + key + ' failed: ' + JSON.stringify(err));
     }
+    this.markPersisted();
   }
 
   private async putBoolean(key: string, value: boolean): Promise<void> {
@@ -625,6 +671,7 @@ export class ProxySettingsStore {
     } catch (err) {
       this.logWarn('putBoolean ' + key + ' failed: ' + JSON.stringify(err));
     }
+    this.markPersisted();
   }
 
   private async putNumber(key: string, value: number): Promise<void> {
@@ -636,6 +683,22 @@ export class ProxySettingsStore {
       await prefs.putNumber(key, value);
     } catch (err) {
       this.logWarn('putNumber ' + key + ' failed: ' + JSON.stringify(err));
+    }
+    this.markPersisted();
+  }
+
+  /**
+   * One preferences write completed: bump the process-wide generation so OTHER
+   * ProxySettingsStore instances reload, and keep THIS instance memoized only
+   * when it was fresh before the write. A store that was already stale
+   * (another instance wrote keys it never reloaded) must stay stale so its
+   * next loadAll() performs a real read.
+   */
+  private markPersisted(): void {
+    const wasFresh: boolean = this.loaded && this.loadedGeneration === settingsWriteGeneration;
+    settingsWriteGeneration++;
+    if (wasFresh) {
+      this.loadedGeneration = settingsWriteGeneration;
     }
   }
 

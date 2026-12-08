@@ -17,6 +17,12 @@
  * - NO `DIRECT` member is ever emitted in `Muse · 链式出口` or
  *   `自动容灾优选`: an empty pool fails closed through `REJECT` so traffic can
  *   never bypass the proxy chain.
+ * - EVERY chained landing block that CAN relay UDP in mihomo (SOCKS5 / VLESS /
+ *   Trojan) emits `udp: false`: the 2-hop residential exit is TCP-only, the
+ *   chain groups carry `disable-udp: true` and the rule set kills UDP/QUIC, so
+ *   a landing UDP relay would only burn kernel relay buffers. The HTTP
+ *   outbound has no UDP relay at all, so its verified 6-key + `dialer-proxy`
+ *   shape stays untouched.
  * - EVERY string scalar this builder SYNTHESIZES (renamed transit/chain
  *   names, landing server/username/password/uuid/sni/servername/dialer-proxy)
  *   and every inline group member is quoted through `ConfigBuilder.q()`:
@@ -200,6 +206,13 @@ function scalarOf(lines: Array<string>, key: string): string {
  * Build landing proxy lines. HTTP is the EXACT 6-key + dialer-proxy shape
  * verified in `harmony-ai.yaml`; SOCKS5/VLESS/TROJAN follow mihomo schema.
  *
+ * UDP RELAY: SOCKS5, VLESS and Trojan outbounds can relay UDP in mihomo, and
+ * this 2-hop landing is TCP-only by policy (`disable-udp: true` chain groups +
+ * the UDP/QUIC kill rules). Each of those blocks therefore emits an explicit
+ * `udp: false` so the kernel never allocates a UDP relay session/buffer for
+ * the residential exit. HTTP CONNECT has no UDP relay in mihomo at all, so
+ * the verified 6-key + dialer-proxy HTTP shape is kept byte-identical.
+ *
  * EVERY string scalar is quoted through the shared ConfigBuilder `q()`:
  * landing passwords and SNI/host values may contain `#`, `:`, `"` or spaces,
  * and an unquoted `#` would truncate the value as a YAML comment.
@@ -225,6 +238,8 @@ export function buildLandingProxyLines(chainName: string, transitName: string,
       lines.push('  username: ' + q(landing.username));
       lines.push('  password: ' + q(decryptedSecret));
     }
+    // TCP-only 2-hop exit: no UDP relay buffer on the landing.
+    lines.push('  udp: false');
     lines.push('  dialer-proxy: ' + q(transitName));
     return lines;
   }
@@ -233,7 +248,9 @@ export function buildLandingProxyLines(chainName: string, transitName: string,
     lines.push('  server: ' + q(landing.server));
     lines.push('  port: ' + landing.port);
     lines.push('  uuid: ' + q(decryptedSecret));
-    lines.push('  udp: true');
+    // TCP-only 2-hop exit: `udp: true` used to allocate a landing UDP relay
+    // even though the chain groups disable UDP and the rules kill UDP/QUIC.
+    lines.push('  udp: false');
     lines.push('  tls: true');
     if (landing.sni.length > 0) {
       lines.push('  servername: ' + q(landing.sni));
@@ -249,6 +266,8 @@ export function buildLandingProxyLines(chainName: string, transitName: string,
   lines.push('  server: ' + q(landing.server));
   lines.push('  port: ' + landing.port);
   lines.push('  password: ' + q(decryptedSecret));
+  // TCP-only 2-hop exit: no UDP relay buffer on the landing.
+  lines.push('  udp: false');
   if (landing.sni.length > 0) {
     lines.push('  sni: ' + q(landing.sni));
   }
@@ -384,6 +403,12 @@ interface CandidateRow {
   chainName: string;
   healthScore: number;
   degraded: boolean;
+  /** Provider slot minted into the pair (innermost airport / subscription). */
+  airport: string;
+  /** Fully stripped, Unicode-decoded label the pair was minted from. */
+  label: string;
+  /** Exact plain `name:` scalar ConfigBuilder emits for the source node. */
+  plainName: string;
 }
 
 /** True for validation findings that can be fixed by dropping ONE pair. */
@@ -407,7 +432,10 @@ function collectEmittedProxyNames(pairs: Array<ChainPair>,
   rows: Array<CandidateRow>): Array<string> {
   const names: Array<string> = [];
   for (let i = 0; i < rows.length; i++) {
-    names.push(emittedPlainNameOf(rows[i].node));
+    // The plain scalar was resolved ONCE at mint time; validation runs after
+    // every pass (and again after pruning) so re-scanning each node's lines
+    // here used to be pure duplicate work.
+    names.push(rows[i].plainName);
   }
   for (let i = 0; i < pairs.length; i++) {
     names.push(pairs[i].transitName);
@@ -465,41 +493,36 @@ function pruneOffendingPairs(pairs: Array<ChainPair>,
 }
 
 /**
- * Provider slot a source node mints into: the innermost airport embedded in a
- * pre-existing `前置 | … | ` / `<landing> | … | ` / `落地 | … | ` name, else
- * the subscription tag (`airport` placeholder when untagged).
+ * Resolve the provider slot + fully stripped label a source node mints into,
+ * in ONE `resolveSourceNodeIdentity()` pass:
+ *  - airport: the innermost airport embedded in a pre-existing
+ *    `前置 | … | ` / `<landing> | … | ` / `落地 | … | ` name, else the
+ *    subscription tag (`airport` placeholder when untagged);
+ *  - label: pre-existing role prefixes removed and Unicode escapes decoded, so
+ *    `前置 | ExampleAirport2 | 台湾1` becomes `台湾1` instead of minting a second
+ *    `前置 | …` layer.
+ *
+ * The result is cached on the CandidateRow so the composer, pin matching,
+ * emission and validation passes never re-parse the same name (180+ nodes
+ * across several passes during cold boot).
  */
-function mintedAirportOf(node: ProxyNode): string {
+function mintedIdentityOf(node: ProxyNode): SourceNodeIdentity {
   const identity: SourceNodeIdentity = resolveSourceNodeIdentity(node.name);
-  if (identity.structured && identity.airport.length > 0) {
-    return identity.airport;
-  }
-  return node.airport.length > 0 ? node.airport : 'airport';
-}
-
-/**
- * Fully stripped, Unicode-decoded, trimmed label a source node mints into.
- * Pre-existing role prefixes are removed so `前置 | ExampleAirport2 | 台湾1` becomes
- * `台湾1` instead of minting a second `前置 | …` layer.
- */
-function mintedLabelOf(node: ProxyNode): string {
-  const identity: SourceNodeIdentity = resolveSourceNodeIdentity(node.name);
+  const airport: string = identity.structured && identity.airport.length > 0
+    ? identity.airport
+    : (node.airport.length > 0 ? node.airport : 'airport');
   const decoded: string = decodeYamlUnicodeEscapes(identity.label).trim();
-  if (decoded.length > 0) {
-    return decoded;
+  let label: string = decoded;
+  if (label.length === 0) {
+    const fallback: string = decodeYamlUnicodeEscapes(node.name).trim();
+    label = fallback.length > 0 ? fallback : 'node';
   }
-  const fallback: string = decodeYamlUnicodeEscapes(node.name).trim();
-  return fallback.length > 0 ? fallback : 'node';
-}
-
-/** Airport tag of a candidate row (mirrors the minting rule in buildChainedPool). */
-function rowAirportOf(row: CandidateRow): string {
-  return mintedAirportOf(row.node);
-}
-
-/** Label of a candidate row (mirrors the minting rule in buildChainedPool). */
-function rowLabelOf(row: CandidateRow): string {
-  return mintedLabelOf(row.node);
+  const out: SourceNodeIdentity = {
+    airport: airport,
+    label: label,
+    structured: identity.structured
+  };
+  return out;
 }
 
 /**
@@ -512,14 +535,12 @@ function matchesPinnedTransit(row: CandidateRow, pinned: string): boolean {
   if (row.node.name === pinned || row.chainName === pinned || row.transitName === pinned) {
     return true;
   }
-  const rowAirport: string = rowAirportOf(row);
-  const rowLabel: string = rowLabelOf(row);
   const parsedPinned = parseStructuredName(pinned);
   if (parsedPinned.role !== 'plain') {
-    return parsedPinned.airport === rowAirport && parsedPinned.label === rowLabel;
+    return parsedPinned.airport === row.airport && parsedPinned.label === row.label;
   }
   // Bare structured label (`US 01`) also identifies the row.
-  return pinned === rowLabel;
+  return pinned === row.label;
 }
 
 /**
@@ -575,36 +596,40 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   const landingRole: string = normalizeLandingRoleName(chainConfig.landing.name,
     chainConfig.landing.server);
   const usedRenderedNames: Set<string> = new Set<string>();
+  // One `name:` line-scan per candidate; the scalar is reused for collision
+  // detection here AND cached on the row for validation below.
+  const plainNames: Array<string> = [];
   for (let i = 0; i < realCandidates.length; i++) {
     // Every plain pool emission claims its name(s) before any minting.
     const emitted: string = emittedPlainNameOf(realCandidates[i]);
+    plainNames.push(emitted);
     usedRenderedNames.add(emitted);
     usedRenderedNames.add(decodeYamlUnicodeEscapes(emitted));
   }
-  const usedTransitNames: Set<string> = new Set<string>();
-  const usedChainNames: Set<string> = new Set<string>();
   const seenSourceNames: Set<string> = new Set<string>();
-  for (const node of realCandidates) {
+  for (let i = 0; i < realCandidates.length; i++) {
+    const node: ProxyNode = realCandidates[i];
     // EXACT duplicate source names can never coexist in mihomo: keep the
     // first candidate only (preserves the duplicate-name pruning contract).
     if (seenSourceNames.has(node.name)) {
       continue;
     }
     seenSourceNames.add(node.name);
-    const airport: string = mintedAirportOf(node);
-    const label: string = mintedLabelOf(node);
+    const identity: SourceNodeIdentity = mintedIdentityOf(node);
+    const airport: string = identity.airport;
+    const label: string = identity.label;
     let transitName = formatTransitName(airport, label);
     let chainName = formatLandingChainName(airport, label, landingRole);
     let suffix: number = 2;
-    while (usedRenderedNames.has(transitName) || usedRenderedNames.has(chainName) ||
-      usedTransitNames.has(transitName) || usedChainNames.has(chainName)) {
+    // `usedRenderedNames` already holds every plain emission AND every minted
+    // name, so the former per-role sets were strict subsets of it — dropping
+    // them removes two O(N) Set allocations with zero output change.
+    while (usedRenderedNames.has(transitName) || usedRenderedNames.has(chainName)) {
       const suffixed: string = label + ' #' + suffix.toString();
       transitName = formatTransitName(airport, suffixed);
       chainName = formatLandingChainName(airport, suffixed, landingRole);
       suffix++;
     }
-    usedTransitNames.add(transitName);
-    usedChainNames.add(chainName);
     usedRenderedNames.add(transitName);
     usedRenderedNames.add(chainName);
     const hs = healthScores.has(node.name) ? healthScores.get(node.name)! : Number.MAX_SAFE_INTEGER;
@@ -613,7 +638,10 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
       transitName: transitName,
       chainName: chainName,
       healthScore: hs,
-      degraded: degradedHosts.has(node.server)
+      degraded: degradedHosts.has(node.server),
+      airport: airport,
+      label: label,
+      plainName: plainNames[i]
     });
   }
 
@@ -622,13 +650,12 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   //    fails closed with a clear validation error instead of silently using
   //    a different route.
   const composerRows: Array<FallbackRow> = rows.map((r: CandidateRow): FallbackRow => {
-    const label = rowLabelOf(r);
     const fr: FallbackRow = {
       name: r.chainName,
       server: r.node.server,
       port: r.node.port,
       country: r.node.regionCode.length > 0 ? r.node.regionCode : 'ZZ',
-      isNear: isNearRegionLabel(label),
+      isNear: isNearRegionLabel(r.label),
       isTrojan: r.node.type === 'trojan',
       healthScore: r.healthScore,
       degraded: r.degraded,
@@ -753,7 +780,7 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
       transitPort: src.node.port,
       regionCode: src.node.regionCode,
       airport: src.node.airport,
-      isNear: isNearRegionLabel(rowLabelOf(src)),
+      isNear: isNearRegionLabel(src.label),
       transitYamlLines: sanitizeTransitLinesForMobile(src.node.lines, src.transitName),
       landingYamlLines: buildLandingProxyLines(src.chainName, src.transitName,
         chainConfig.landing, decryptedLandingSecret)
