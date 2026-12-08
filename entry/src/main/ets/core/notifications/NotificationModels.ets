@@ -42,6 +42,14 @@ export interface NotificationRoute {
   url: string;
   notificationId: number;
   action: string;
+  /**
+   * Monotonic per-serialization token. Optional so every pre-nonce
+   * serialized payload (and every hand-built route) stays valid; when it is
+   * absent, serializeNotificationRoute() stamps a fresh one so two taps on
+   * notifications that target the same muse.ai URL still produce different
+   * JSON and always wake the AppStorage @Watch.
+   */
+  nonce?: number;
 }
 
 /** AppStorage key holding the serialized pending NotificationRoute. */
@@ -107,6 +115,7 @@ interface NotificationRouteRecord {
   url: string;
   notificationId: number;
   action: string;
+  nonce: number;
 }
 
 /** Lenient parse shape: a hostile/older record may miss any field. */
@@ -116,20 +125,43 @@ interface NotificationRouteJson {
   url?: string;
   notificationId?: number;
   action?: string;
+  nonce?: number;
 }
 
 function readOptionalString(value: string | undefined): string {
   return value === undefined ? '' : value;
 }
 
+/** Last nonce handed out; keeps nonces strictly increasing per process. */
+let lastNotificationNonce: number = 0;
+
 /**
- * Canonicalizes a notification click-through URL to `https://<host><path>`.
+ * Fresh monotonic nonce (millisecond timestamp with a +1 fallback inside
+ * the same millisecond). Every call is strictly larger than the previous
+ * one, so serialized routes built from identical fields never collide.
+ */
+export function nextNotificationNonce(): number {
+  const now: number = Date.now();
+  if (now > lastNotificationNonce) {
+    lastNotificationNonce = now;
+  } else {
+    lastNotificationNonce = lastNotificationNonce + 1;
+  }
+  return lastNotificationNonce;
+}
+
+/**
+ * Strict token-free canonicalization to `https://<host><path>`.
  *
  * Query strings and fragments are REMOVED: OAuth callbacks
  * (`?code=...&state=...`), share tokens (`#access_token=...`) and other
  * sensitive parameters otherwise persist inside the WantAgent parameters and
  * AppStorage long after the notification is gone. Userinfo and port are also
  * dropped so the stored value is a clean muse origin + path.
+ *
+ * Kept for callers that must never persist any query/fragment at all.
+ * Jump targets that need path + safe query + safe hash fidelity use
+ * sanitizeNotificationTargetUrl() instead.
  *
  * Returns '' for empty or non-muse URLs. Pure string parsing (no URL class),
  * so a hostile input can never throw.
@@ -170,23 +202,266 @@ export function sanitizeNotificationUrl(rawUrl: string): string {
   return 'https://' + host + path;
 }
 
+/** Query keys that carry only in-app routing identifiers (never secrets). */
+const SAFE_TARGET_QUERY_KEYS: Array<string> = [
+  'thread', 'thread_id',
+  'session', 'session_id',
+  'conversation', 'conversation_id',
+  'chat', 'chat_id',
+  'task', 'task_id',
+  'message', 'message_id',
+  'muse_profile', 'muse_session', 'muse_task'
+];
+
+const HTTPS_PREFIX: string = 'https://';
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 0x30 && code <= 0x39;
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5A) || (code >= 0x61 && code <= 0x7A);
+}
+
+/** Raw C0 / DEL control characters poison a URL (CR/LF header injection). */
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code: number = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7F) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Percent-encoded C0 / DEL bytes (`%0d`, `%0a`, `%00`, …) are just as bad. */
+function hasEncodedControlCharacters(value: string): boolean {
+  for (let i = 0; i + 2 < value.length; i++) {
+    if (value.charAt(i) !== '%') {
+      continue;
+    }
+    const high: number = hexValue(value.charAt(i + 1));
+    const low: number = hexValue(value.charAt(i + 2));
+    if (high < 0 || low < 0) {
+      continue;
+    }
+    const decoded: number = high * 16 + low;
+    if (decoded < 0x20 || decoded === 0x7F) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hexValue(ch: string): number {
+  const code: number = ch.charCodeAt(0);
+  if (isAsciiDigit(code)) {
+    return code - 0x30;
+  }
+  if (code >= 0x41 && code <= 0x46) {
+    return code - 0x41 + 10;
+  }
+  if (code >= 0x61 && code <= 0x66) {
+    return code - 0x61 + 10;
+  }
+  return -1;
+}
+
+function isSafeQueryKey(key: string): boolean {
+  return SAFE_TARGET_QUERY_KEYS.indexOf(key.toLowerCase()) >= 0;
+}
+
+/** Route ids are unreserved URL characters only; anything else is dropped. */
+function isSafeQueryValue(value: string): boolean {
+  if (value.length === 0) {
+    return false;
+  }
+  for (let i = 0; i < value.length; i++) {
+    const code: number = value.charCodeAt(i);
+    if (isAsciiDigit(code) || isAsciiLetter(code)) {
+      continue;
+    }
+    const ch: string = value.charAt(i);
+    if (ch === '-' || ch === '_' || ch === '.' || ch === '~' || ch === '%') {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Hash routing (`#/chat/<id>`, `#/thread/<id>/message/<id>`, …) is pure
+ * client-side state. Accept only `#/` followed by unreserved path chars so
+ * `#access_token=...` style secrets can never ride along.
+ */
+function isSafeHashFragment(fragment: string): boolean {
+  if (fragment.length < 3 || fragment.charAt(0) !== '#' || fragment.charAt(1) !== '/') {
+    return false;
+  }
+  for (let i = 2; i < fragment.length; i++) {
+    const code: number = fragment.charCodeAt(i);
+    if (isAsciiDigit(code) || isAsciiLetter(code)) {
+      continue;
+    }
+    const ch: string = fragment.charAt(i);
+    if (ch === '-' || ch === '_' || ch === '.' || ch === '~' || ch === '/') {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/** Keeps only whitelisted, value-safe query pairs (order preserved). */
+function sanitizeTargetQuery(rawQuery: string): string {
+  const pairs: Array<string> = rawQuery.split('&');
+  const kept: Array<string> = [];
+  for (let i = 0; i < pairs.length; i++) {
+    const pair: string = pairs[i];
+    if (pair.length === 0) {
+      continue;
+    }
+    const equalsIndex: number = pair.indexOf('=');
+    const key: string = equalsIndex >= 0 ? pair.substring(0, equalsIndex) : pair;
+    const value: string = equalsIndex >= 0 ? pair.substring(equalsIndex + 1) : '';
+    if (!isSafeQueryKey(key) || !isSafeQueryValue(value)) {
+      continue;
+    }
+    kept.push(key + '=' + value);
+  }
+  if (kept.length === 0) {
+    return '';
+  }
+  return '?' + kept.join('&');
+}
+
+/**
+ * Canonicalizes a notification click-through TARGET URL while keeping the
+ * thread/page locator intact:
+ *
+ *   https://muse.ai/thread/123?thread=123#/chat/123
+ *
+ * survives, whereas the old sanitizeNotificationUrl() reduced it to
+ * `https://muse.ai/thread/123` and often landed on home. Fidelity is still
+ * fenced by an allowlist:
+ *  - only `https://muse.ai` / `https://*.muse.ai` (http, javascript:, data:,
+ *    file: and suffix tricks like muse.ai.evil.com are rejected);
+ *  - query pairs only for route-ish keys (thread/session/conversation/chat/
+ *    task/message ids); OAuth and token parameters never survive;
+ *  - fragments only for `#/` hash-routing paths;
+ *  - credentials/userinfo, non-443 ports, raw control characters and
+ *    percent-encoded control bytes reject the whole URL.
+ *
+ * Returns '' for anything unsafe. Pure string parsing (no URL class), so a
+ * hostile input can never throw.
+ */
+export function sanitizeNotificationTargetUrl(rawUrl: string): string {
+  const trimmed: string = rawUrl.trim();
+  if (trimmed.length === 0 || hasControlCharacters(trimmed)
+    || hasEncodedControlCharacters(trimmed)) {
+    return '';
+  }
+  // Scheme + host allowlist (also rejects muse.ai.evil.com suffix tricks).
+  if (!isAllowedMuseHost(trimmed)) {
+    return '';
+  }
+  const rest: string = trimmed.substring(HTTPS_PREFIX.length);
+  let authorityEnd: number = rest.length;
+  const slashIndex: number = rest.indexOf('/');
+  if (slashIndex >= 0 && slashIndex < authorityEnd) {
+    authorityEnd = slashIndex;
+  }
+  const queryIndex: number = rest.indexOf('?');
+  if (queryIndex >= 0 && queryIndex < authorityEnd) {
+    authorityEnd = queryIndex;
+  }
+  const hashIndex: number = rest.indexOf('#');
+  if (hashIndex >= 0 && hashIndex < authorityEnd) {
+    authorityEnd = hashIndex;
+  }
+  let authority: string = rest.substring(0, authorityEnd);
+  // Credentials / userinfo are never part of a notification target.
+  if (authority.indexOf('@') >= 0) {
+    return '';
+  }
+  // Only the canonical https port is tolerated (and dropped).
+  const colonIndex: number = authority.indexOf(':');
+  if (colonIndex >= 0) {
+    if (authority.substring(colonIndex + 1) !== '443') {
+      return '';
+    }
+    authority = authority.substring(0, colonIndex);
+  }
+  const host: string = authority.toLowerCase();
+  if (host.length === 0) {
+    return '';
+  }
+  const tail: string = rest.substring(authorityEnd);
+  let pathEnd: number = tail.length;
+  const tailQueryIndex: number = tail.indexOf('?');
+  if (tailQueryIndex >= 0 && tailQueryIndex < pathEnd) {
+    pathEnd = tailQueryIndex;
+  }
+  const tailHashIndex: number = tail.indexOf('#');
+  if (tailHashIndex >= 0 && tailHashIndex < pathEnd) {
+    pathEnd = tailHashIndex;
+  }
+  let path: string = tail.substring(0, pathEnd);
+  if (path.length === 0) {
+    path = '/';
+  }
+  let query: string = '';
+  if (tailQueryIndex >= 0) {
+    let queryEnd: number = tail.length;
+    if (tailHashIndex > tailQueryIndex && tailHashIndex < queryEnd) {
+      queryEnd = tailHashIndex;
+    }
+    query = sanitizeTargetQuery(tail.substring(tailQueryIndex + 1, queryEnd));
+  }
+  let hashFragment: string = '';
+  if (tailHashIndex >= 0) {
+    const rawFragment: string = tail.substring(tailHashIndex);
+    if (isSafeHashFragment(rawFragment)) {
+      hashFragment = rawFragment;
+    }
+  }
+  return HTTPS_PREFIX + host + path + query + hashFragment;
+}
+
 function readOptionalId(value: number | undefined): number {
   return value !== undefined && value > 0 ? value : 0;
+}
+
+function readOptionalNonce(value: number | undefined): number | undefined {
+  if (value === undefined || value <= 0 || value > Number.MAX_SAFE_INTEGER) {
+    return undefined;
+  }
+  return Math.floor(value);
 }
 
 /**
  * Serializes a route for AppStorage. An unsafe URL is dropped (never
  * forwarded to the Web host); the rest of the route is still usable.
+ *
+ * A fresh monotonic nonce is stamped on every serialization unless the
+ * caller supplied one. Two taps on notifications that target the same
+ * muse.ai URL therefore produce different JSON, so EntryAbility.onNewWant's
+ * "previous route !== new route" guard can never swallow the second tap.
  */
 export function serializeNotificationRoute(route: NotificationRoute): string {
-  // Query/fragment stripped: WantAgent/AppStorage must never carry tokens.
-  const safeUrl: string = sanitizeNotificationUrl(route.url);
+  // Safe routing ids/query/hash survive; tokens and fragments never do.
+  const safeUrl: string = sanitizeNotificationTargetUrl(route.url);
+  const nonce: number = route.nonce !== undefined && route.nonce > 0
+    ? Math.floor(route.nonce)
+    : nextNotificationNonce();
   const record: NotificationRouteRecord = {
     profileId: route.profileId,
     sessionId: route.sessionId,
     url: safeUrl,
     notificationId: route.notificationId,
-    action: route.action
+    action: route.action,
+    nonce: nonce
   };
   return JSON.stringify(record);
 }
@@ -217,7 +492,7 @@ export function parseNotificationRoute(raw: string): NotificationRoute | null {
   if (decodedUrl.length > 0 && !isAllowedMuseHost(decodedUrl)) {
     return null;
   }
-  const rawUrl: string = sanitizeNotificationUrl(decodedUrl);
+  const rawUrl: string = sanitizeNotificationTargetUrl(decodedUrl);
   if (profileId.length === 0 && sessionId.length === 0 && rawUrl.length === 0) {
     return null;
   }
@@ -228,7 +503,53 @@ export function parseNotificationRoute(raw: string): NotificationRoute | null {
     notificationId: readOptionalId(parsed.notificationId),
     action: readOptionalString(parsed.action)
   };
+  const nonce: number | undefined = readOptionalNonce(parsed.nonce);
+  if (nonce !== undefined) {
+    route.nonce = nonce;
+  }
   return route;
+}
+
+/** Outcome of a gate-aware deferred notification navigation decision. */
+export interface PendingNotificationResolution {
+  /** URL the caller may load right now ('' while the gate is closed). */
+  navigateUrl: string;
+  /** URL the caller must keep pending ('' once released or invalid). */
+  remainingPendingUrl: string;
+}
+
+/**
+ * Pure gate-aware deferred jump helper.
+ *
+ * A cold-start notification tap can arrive long before the residential
+ * proxy gate is verified. Loading then would be aborted by MuseWebHost's
+ * onLoadIntercept and the target would be lost. This helper holds the
+ * sanitized target while `proxyGateReady === false` and releases it the
+ * instant the gate opens. Unsafe targets are dropped outright (never kept
+ * in a retry loop).
+ */
+export function resolvePendingNotificationUrl(pendingUrl: string,
+  proxyGateReady: boolean): PendingNotificationResolution {
+  const safeUrl: string = sanitizeNotificationTargetUrl(pendingUrl);
+  if (safeUrl.length === 0) {
+    const dropped: PendingNotificationResolution = {
+      navigateUrl: '',
+      remainingPendingUrl: ''
+    };
+    return dropped;
+  }
+  if (!proxyGateReady) {
+    const held: PendingNotificationResolution = {
+      navigateUrl: '',
+      remainingPendingUrl: safeUrl
+    };
+    return held;
+  }
+  const released: PendingNotificationResolution = {
+    navigateUrl: safeUrl,
+    remainingPendingUrl: ''
+  };
+  return released;
 }
 
 // ---------------------------------------------------------------------------
@@ -308,8 +629,9 @@ export function parseBridgePayload(rawOrTitle: string, fallbackBody: string,
       const parsed: BridgePayloadJson | null = JSON.parse(raw) as BridgePayloadJson;
       if (parsed !== null) {
         const urlRaw: string = readStringOr(parsed.url, '');
-        // Unsafe URLs drop to ''; safe ones lose query/fragment (token leak).
-        const url: string = sanitizeNotificationUrl(urlRaw);
+        // Unsafe URLs drop to ''; safe routing ids/hashes survive while
+        // OAuth codes, tokens and other secrets are still stripped.
+        const url: string = sanitizeNotificationTargetUrl(urlRaw);
         const parsedProfile: string = readStringOr(parsed.profileId, '');
         const parsedTitle: string = readStringOr(parsed.title, '').trim();
         const payload: NotificationPayload = {

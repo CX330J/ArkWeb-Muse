@@ -14,6 +14,7 @@ import {
   NotificationPayload,
   NotificationRoute,
   NotificationThrottle,
+  PendingNotificationResolution,
   SESSION_COOLDOWN_MS,
   TAG_COOLDOWN_MS,
   TITLE_STARTUP_GRACE_MS,
@@ -22,6 +23,8 @@ import {
   notificationIdForSession,
   parseBridgePayload,
   parseNotificationRoute,
+  resolvePendingNotificationUrl,
+  sanitizeNotificationTargetUrl,
   sanitizeNotificationUrl,
   serializeNotificationRoute,
   titleUnreadMarker
@@ -57,6 +60,18 @@ function buildRouteFixture(url: string): NotificationRoute {
     url: url,
     notificationId: 42,
     action: 'open'
+  };
+  return route;
+}
+
+function buildNonceRouteFixture(url: string, nonce: number): NotificationRoute {
+  const route: NotificationRoute = {
+    profileId: 'm1',
+    sessionId: 's1',
+    url: url,
+    notificationId: 42,
+    action: 'open',
+    nonce: nonce
   };
   return route;
 }
@@ -308,6 +323,151 @@ export default function notificationPhaseATest() {
       }
     });
 
+    // ---------- nonce: identical-target tap dedup ----------
+
+    it('routeDistinctNoncesSerializeDistinctly', 0, () => {
+      // Two taps on notifications that target the same muse.ai URL must
+      // never serialize to the same string, or AppStorage's @Watch (and
+      // EntryAbility.onNewWant's changed-route guard) swallows the second.
+      const first: string = serializeNotificationRoute(
+        buildNonceRouteFixture('https://muse.ai/thread/123', 1700000000001));
+      const second: string = serializeNotificationRoute(
+        buildNonceRouteFixture('https://muse.ai/thread/123', 1700000000002));
+      expect(first === second).assertFalse();
+      expect(first.indexOf('"nonce":1700000000001')).assertLargerOrEqual(0);
+      expect(second.indexOf('"nonce":1700000000002')).assertLargerOrEqual(0);
+      const parsedFirst: NotificationRoute | null = parseNotificationRoute(first);
+      const parsedSecond: NotificationRoute | null = parseNotificationRoute(second);
+      expect(parsedFirst !== null).assertTrue();
+      expect(parsedSecond !== null).assertTrue();
+      if (parsedFirst !== null && parsedSecond !== null) {
+        expect(parsedFirst.url).assertEqual('https://muse.ai/thread/123');
+        expect(parsedSecond.url).assertEqual('https://muse.ai/thread/123');
+        expect(parsedFirst.nonce === 1700000000001).assertTrue();
+        expect(parsedSecond.nonce === 1700000000002).assertTrue();
+      }
+    });
+
+    it('routeSerializationStampsFreshMonotonicNonce', 0, () => {
+      // EntryAbility builds routes without a nonce on every tap; the
+      // serializer itself must make each serialization unique and ordered.
+      const route: NotificationRoute = buildRouteFixture('https://muse.ai/thread/123');
+      const first: string = serializeNotificationRoute(route);
+      const second: string = serializeNotificationRoute(route);
+      expect(first === second).assertFalse();
+      const parsedFirst: NotificationRoute | null = parseNotificationRoute(first);
+      const parsedSecond: NotificationRoute | null = parseNotificationRoute(second);
+      expect(parsedFirst !== null).assertTrue();
+      expect(parsedSecond !== null).assertTrue();
+      if (parsedFirst !== null && parsedSecond !== null) {
+        const firstNonce: number | undefined = parsedFirst.nonce;
+        const secondNonce: number | undefined = parsedSecond.nonce;
+        expect(firstNonce !== undefined).assertTrue();
+        expect(secondNonce !== undefined).assertTrue();
+        if (firstNonce !== undefined && secondNonce !== undefined) {
+          expect(secondNonce > firstNonce).assertTrue();
+        }
+      }
+    });
+
+    it('routeParsesLegacyPayloadWithoutNonce', 0, () => {
+      // 100% backward compatibility with pre-nonce serialized payloads.
+      const parsed: NotificationRoute | null = parseNotificationRoute(
+        '{"profileId":"m1","sessionId":"s1","url":"https://muse.ai/thread/123",'
+          + '"notificationId":7,"action":"open"}');
+      expect(parsed !== null).assertTrue();
+      if (parsed !== null) {
+        expect(parsed.url).assertEqual('https://muse.ai/thread/123');
+        expect(parsed.notificationId).assertEqual(7);
+        expect(parsed.nonce === undefined).assertTrue();
+      }
+    });
+
+    // ---------- target URL fidelity ----------
+
+    it('sanitizeTargetPreservesPathQueryAndHash', 0, () => {
+      expect(sanitizeNotificationTargetUrl('https://muse.ai/thread/123')).assertEqual(
+        'https://muse.ai/thread/123');
+      expect(sanitizeNotificationTargetUrl(
+        'https://muse.ai/thread/123?thread=123&session_id=s-1')).assertEqual(
+        'https://muse.ai/thread/123?thread=123&session_id=s-1');
+      expect(sanitizeNotificationTargetUrl('https://app.muse.ai/chat/1#/chat/1')).assertEqual(
+        'https://app.muse.ai/chat/1#/chat/1');
+      expect(sanitizeNotificationTargetUrl('https://muse.ai/?thread=9#/thread/9')).assertEqual(
+        'https://muse.ai/?thread=9#/thread/9');
+      expect(sanitizeNotificationTargetUrl('https://muse.ai:443/thread/1?thread=1')).assertEqual(
+        'https://muse.ai/thread/1?thread=1');
+    });
+
+    it('sanitizeTargetDropsSecretsAndUnsafeParts', 0, () => {
+      // Whitelisted routing ids survive; OAuth/token parameters never do.
+      expect(sanitizeNotificationTargetUrl(
+        'https://muse.ai/oauth/callback?code=SECRET&state=42')).assertEqual(
+        'https://muse.ai/oauth/callback');
+      expect(sanitizeNotificationTargetUrl(
+        'https://muse.ai/p#access_token=SECRET')).assertEqual('https://muse.ai/p');
+      expect(sanitizeNotificationTargetUrl(
+        'https://muse.ai/p?token=SECRET&thread=7')).assertEqual('https://muse.ai/p?thread=7');
+      // Credentials, raw control characters and encoded CR/LF poison it.
+      expect(sanitizeNotificationTargetUrl('https://user:pass@muse.ai/x')).assertEqual('');
+      expect(sanitizeNotificationTargetUrl('https://muse.ai/x\nInjected: 1')).assertEqual('');
+      expect(sanitizeNotificationTargetUrl('https://muse.ai/x%0d%0aInjected')).assertEqual('');
+    });
+
+    it('sanitizeTargetRejectsNonMuseOriginsAndSchemes', 0, () => {
+      expect(sanitizeNotificationTargetUrl('')).assertEqual('');
+      expect(sanitizeNotificationTargetUrl('   ')).assertEqual('');
+      expect(sanitizeNotificationTargetUrl('http://muse.ai/thread/1')).assertEqual('');
+      expect(sanitizeNotificationTargetUrl('https://evil.example/thread/1')).assertEqual('');
+      expect(sanitizeNotificationTargetUrl('https://muse.ai.evil.example/thread/1'))
+        .assertEqual('');
+      expect(sanitizeNotificationTargetUrl('javascript:alert(1)')).assertEqual('');
+      expect(sanitizeNotificationTargetUrl('data:text/html,<script>alert(1)</script>'))
+        .assertEqual('');
+      expect(sanitizeNotificationTargetUrl('file:///etc/passwd')).assertEqual('');
+      expect(sanitizeNotificationTargetUrl('https://muse.ai:8443/thread/1')).assertEqual('');
+    });
+
+    it('routeKeepsSafeThreadQueryAndHash', 0, () => {
+      const route: NotificationRoute = buildRouteFixture(
+        'https://muse.ai/?thread=123#/chat/123');
+      const parsed: NotificationRoute | null =
+        parseNotificationRoute(serializeNotificationRoute(route));
+      expect(parsed !== null).assertTrue();
+      if (parsed !== null) {
+        expect(parsed.url).assertEqual('https://muse.ai/?thread=123#/chat/123');
+      }
+    });
+
+    // ---------- gate-aware deferred jump ----------
+
+    it('pendingNotificationHeldWhileGateClosed', 0, () => {
+      const resolution: PendingNotificationResolution = resolvePendingNotificationUrl(
+        'https://muse.ai/thread/123?thread=123#/chat/123', false);
+      // Nothing may load through a closed proxy gate…
+      expect(resolution.navigateUrl).assertEqual('');
+      // …but the exact target must survive until the gate opens.
+      expect(resolution.remainingPendingUrl).assertEqual(
+        'https://muse.ai/thread/123?thread=123#/chat/123');
+    });
+
+    it('pendingNotificationReleasedTheInstantGateOpens', 0, () => {
+      const resolution: PendingNotificationResolution = resolvePendingNotificationUrl(
+        'https://muse.ai/thread/123?thread=123', true);
+      expect(resolution.navigateUrl).assertEqual('https://muse.ai/thread/123?thread=123');
+      expect(resolution.remainingPendingUrl).assertEqual('');
+    });
+
+    it('pendingNotificationDropsUnsafeTargets', 0, () => {
+      const unsafe: PendingNotificationResolution =
+        resolvePendingNotificationUrl('https://evil.example/thread/1', false);
+      expect(unsafe.navigateUrl).assertEqual('');
+      expect(unsafe.remainingPendingUrl).assertEqual('');
+      const empty: PendingNotificationResolution = resolvePendingNotificationUrl('', true);
+      expect(empty.navigateUrl).assertEqual('');
+      expect(empty.remainingPendingUrl).assertEqual('');
+    });
+
     // ---------- parseBridgePayload ----------
 
     it('bridgePayloadParsesStructuredJson', 0, () => {
@@ -361,6 +521,14 @@ export default function notificationPhaseATest() {
         '{"eventId":"e1","title":"Muse","url":"https://muse.ai/cb?code=SECRET#tok","kind":"chat"}',
         '', '', 'm1');
       expect(payload.url).assertEqual('https://muse.ai/cb');
+    });
+
+    it('bridgePayloadPreservesSafeRoutingQueryAndHash', 0, () => {
+      const payload: NotificationPayload = parseBridgePayload(
+        '{"eventId":"e1","title":"Muse",'
+          + '"url":"https://muse.ai/thread/123?thread=123#/chat/123","kind":"chat"}',
+        '', '', 'm1');
+      expect(payload.url).assertEqual('https://muse.ai/thread/123?thread=123#/chat/123');
     });
 
     it('bridgePayloadFillsMissingEventId', 0, () => {
