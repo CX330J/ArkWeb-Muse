@@ -70,6 +70,17 @@ export const TITLE_STARTUP_GRACE_MS: number = 1500;
 /** eventId dedup ring size (last N ids). */
 export const MAX_TRACKED_EVENT_IDS: number = 64;
 
+/**
+ * Hard cap on the per-tag / per-session cooldown maps.
+ *
+ * A multi-hour browsing session can mint thousands of distinct tags/session
+ * ids; the cooldown maps would otherwise grow without bound. Once a map
+ * exceeds this cap, entries past their cooldown window are pruned first and
+ * the oldest remaining entries are then evicted FIFO, so cooldowns for
+ * recently seen tags/sessions are always honoured.
+ */
+export const NOTIFICATION_THROTTLE_MAX_KEYS: number = 256;
+
 /** Upper bound so ids stay in the positive signed 32-bit range. */
 const MAX_NOTIFICATION_ID: number = 2147483647;
 
@@ -789,10 +800,47 @@ export function titleUnreadMarker(title: string): string {
 }
 
 /**
+ * Keep a cooldown map bounded at NOTIFICATION_THROTTLE_MAX_KEYS entries.
+ *
+ * Only runs once the map is over the cap: cooldown entries that can no longer
+ * block anything (`nowMs - lastAt >= windowMs`) are pruned FIRST, and only
+ * then are the oldest remaining entries evicted FIFO until the cap holds.
+ * A `Map` iterates in insertion order, so the entries walked first are the
+ * oldest (least recently (re)inserted) and the newest stay enforced.
+ */
+function boundCooldownMap(map: Map<string, number>, nowMs: number, windowMs: number): void {
+  if (map.size <= NOTIFICATION_THROTTLE_MAX_KEYS) {
+    return;
+  }
+  const expired: Array<string> = [];
+  map.forEach((lastAt: number, key: string): void => {
+    if (nowMs - lastAt >= windowMs) {
+      expired.push(key);
+    }
+  });
+  for (let i = 0; i < expired.length; i++) {
+    map.delete(expired[i]);
+  }
+  if (map.size <= NOTIFICATION_THROTTLE_MAX_KEYS) {
+    return;
+  }
+  const insertionOrder: Array<string> = [];
+  map.forEach((_lastAt: number, key: string): void => {
+    insertionOrder.push(key);
+  });
+  let excess: number = map.size - NOTIFICATION_THROTTLE_MAX_KEYS;
+  for (let i = 0; i < insertionOrder.length && excess > 0; i++) {
+    map.delete(insertionOrder[i]);
+    excess--;
+  }
+}
+
+/**
  * Stateful notification gate:
  *  - eventId dedup over the last 64 ids (replays are dropped);
  *  - per-tag 1500 ms cooldown;
- *  - per-session 5000 ms cooldown.
+ *  - per-session 5000 ms cooldown;
+ *  - per-tag / per-session maps bounded to NOTIFICATION_THROTTLE_MAX_KEYS.
  * Timestamps are supplied by the caller so tests are deterministic.
  */
 export class NotificationThrottle {
@@ -828,11 +876,23 @@ export class NotificationThrottle {
     }
     if (tagKey.length > 0) {
       this.tagLastAt.set(tagKey, nowMs);
+      boundCooldownMap(this.tagLastAt, nowMs, TAG_COOLDOWN_MS);
     }
     if (sessionKey.length > 0) {
       this.sessionLastAt.set(sessionKey, nowMs);
+      boundCooldownMap(this.sessionLastAt, nowMs, SESSION_COOLDOWN_MS);
     }
     return true;
+  }
+
+  /** Diagnostics/tests: current number of tracked tag cooldown keys. */
+  trackedTagCount(): number {
+    return this.tagLastAt.size;
+  }
+
+  /** Diagnostics/tests: current number of tracked session cooldown keys. */
+  trackedSessionCount(): number {
+    return this.sessionLastAt.size;
   }
 
   /** Clears every cooldown / dedup record (profile switch, page remount). */

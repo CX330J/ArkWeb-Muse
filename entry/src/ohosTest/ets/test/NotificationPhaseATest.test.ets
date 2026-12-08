@@ -11,6 +11,7 @@ import {
   APP_FOREGROUND_KEY,
   MAX_TRACKED_EVENT_IDS,
   NOTIFICATION_ROUTE_KEY,
+  NOTIFICATION_THROTTLE_MAX_KEYS,
   NotificationPayload,
   NotificationRoute,
   NotificationThrottle,
@@ -43,8 +44,10 @@ import {
 } from '../../../main/ets/app/CoordinatorHelpers';
 import {
   ProxyNode,
+  ProxySnapshot,
   RegionTier
 } from '../../../main/ets/contracts/ProxyContracts';
+import { ProxyManagerImpl } from '../../../main/ets/proxy/core/ProxyManager';
 import { MuseAccountProfile, MobileUsFingerprint } from '../../../main/ets/contracts/ProfileContracts';
 
 /** Structured payload emitted by the upgraded JS shim. */
@@ -611,6 +614,68 @@ export default function notificationPhaseATest() {
       expect(throttle.allow('tag-a', 's1', 'evt-1', 0)).assertTrue();
       throttle.reset();
       expect(throttle.allow('tag-a', 's1', 'evt-1', 10)).assertTrue();
+    });
+
+    it('throttleBoundsTagAndSessionMapsTo256', 0, () => {
+      const throttle: NotificationThrottle = new NotificationThrottle();
+      // 400 distinct tag/session bursts all inside their cooldown windows
+      // (same timestamp, empty eventId so the dedup ring never interferes).
+      // The maps must evict FIFO rather than grow without bound.
+      const nowMs: number = 1000;
+      for (let i = 0; i < 400; i++) {
+        expect(throttle.allow('tag-' + i.toString(), 'session-' + i.toString(), '',
+          nowMs)).assertTrue();
+      }
+      expect(throttle.trackedTagCount() <= NOTIFICATION_THROTTLE_MAX_KEYS).assertTrue();
+      expect(throttle.trackedSessionCount() <= NOTIFICATION_THROTTLE_MAX_KEYS).assertTrue();
+      expect(NOTIFICATION_THROTTLE_MAX_KEYS).assertEqual(256);
+      // The newest entries survived the FIFO eviction, so their cooldowns are
+      // still enforced one millisecond later.
+      expect(throttle.allow('tag-399', 'fresh-session', '', nowMs + 1)).assertFalse();
+      expect(throttle.allow('fresh-tag', 'session-399', '', nowMs + 1)).assertFalse();
+    });
+
+    it('throttleStaysBoundedAcrossExpiredBurstWindow', 0, () => {
+      // Interleaved bursts spread far past both cooldown windows exercise the
+      // expired-entry prune path as well as the hard cap.
+      const throttle: NotificationThrottle = new NotificationThrottle();
+      const stepMs: number = SESSION_COOLDOWN_MS * 2;
+      for (let i = 0; i < 400; i++) {
+        const nowMs: number = 1000000 + i * stepMs;
+        expect(throttle.allow('t-' + i.toString(), 's-' + i.toString(), '',
+          nowMs)).assertTrue();
+      }
+      expect(throttle.trackedTagCount() <= NOTIFICATION_THROTTLE_MAX_KEYS).assertTrue();
+      expect(throttle.trackedSessionCount() <= NOTIFICATION_THROTTLE_MAX_KEYS).assertTrue();
+      const lastMs: number = 1000000 + 399 * stepMs;
+      expect(throttle.allow('t-399', 'other-session', '', lastMs + 1)).assertFalse();
+      expect(throttle.allow('other-tag', 's-399', '', lastMs + 1)).assertFalse();
+    });
+
+    // ---------- ProxyManagerImpl.shutdown ----------
+
+    it('proxyManagerShutdownIsIdempotentAndClearsListeners', 0, async () => {
+      const manager: ProxyManagerImpl = new ProxyManagerImpl(null);
+      let callbacks: number = 0;
+      const listener: (snap: ProxySnapshot) => void = (_snap: ProxySnapshot): void => {
+        callbacks++;
+      };
+      const unsubscribe: () => void = manager.subscribe(listener);
+      // Subscribe alone never pushes a snapshot.
+      expect(callbacks).assertEqual(0);
+      // Double shutdown must be a harmless no-op (idempotent teardown).
+      manager.shutdown();
+      manager.shutdown();
+      // The cleared listener must never fire again: a not-wired enable()
+      // publishes an ERROR snapshot internally.
+      expect(await manager.enable()).assertFalse();
+      expect(callbacks).assertEqual(0);
+      // A listener registered AFTER shutdown is honoured again.
+      const after: () => void = manager.subscribe(listener);
+      expect(await manager.enable()).assertFalse();
+      expect(callbacks).assertEqual(1);
+      after();
+      unsubscribe();
     });
 
     // ---------- title fallback ----------

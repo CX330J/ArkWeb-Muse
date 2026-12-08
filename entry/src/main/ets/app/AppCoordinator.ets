@@ -579,6 +579,8 @@ export class AppCoordinator {
    * listeners would double-publish every state transition).
    */
   private proxySubscribed: boolean = false;
+  /** Unsubscribe handle for the manager snapshot listener (see dispose()). */
+  private proxyUnsubscribe: (() => void) | null = null;
   private pageVisible: boolean = true;
   /**
    * Control Hub visibility (pushed by Index.ets). While false the user is
@@ -838,7 +840,7 @@ export class AppCoordinator {
       this.remountWebHost();
 
       if (!this.proxySubscribed) {
-        this.proxyManager.subscribe((snap: ProxySnapshot): void => {
+        this.proxyUnsubscribe = this.proxyManager.subscribe((snap: ProxySnapshot): void => {
           this.handleProxySnapshot(snap);
         });
         this.proxySubscribed = true;
@@ -3604,9 +3606,27 @@ export class AppCoordinator {
     if (AppCoordinator.memoryLevelSink === this.ownMemoryLevelSink) {
       AppCoordinator.memoryLevelSink = null;
     }
-    // P2-APP-19: release the global NetworkWatcher callback. A page rebuild
-    // must never leave a dead coordinator reacting to network changes.
-    this.proxyManager.stopNetworkWatcher();
+    // Unsubscribe the manager snapshot listener FIRST, so no in-flight
+    // transition can re-enter a dead coordinator while teardown runs.
+    const unsubscribe: (() => void) | null = this.proxyUnsubscribe;
+    if (unsubscribe !== null) {
+      unsubscribe();
+      this.proxyUnsubscribe = null;
+      this.proxySubscribed = false;
+    }
+    // P2-APP-19 / Iter 20A: release the global NetworkWatcher callback AND
+    // stop the sticky heartbeat timer plus any manager listeners. A page
+    // rebuild must never leave a dead coordinator reacting to network
+    // changes, nor a zombie heartbeat probing under a discarded manager.
+    this.proxyManager.shutdown();
+    // Release the DATA_TRANSFER continuous task only when nothing needs the
+    // tunnel kept alive. A RUNNING proxy keeps the keeper so its local
+    // listener survives backgrounding; explicit disable() still releases it.
+    const context: common.UIAbilityContext | null = this.context;
+    if (context !== null && this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+      BackgroundKeeper.release(context).catch((): void => {
+      });
+    }
     if (this.downloadProgressListener !== null) {
       emitter.off<number>(DOWNLOAD_PROGRESS_EVENT, this.downloadProgressListener);
       this.downloadProgressListener = null;

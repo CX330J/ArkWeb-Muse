@@ -25,6 +25,13 @@ import {
   SubscriptionRecord
 } from '../../contracts/ProxyContracts';
 import { decodeYamlUnicodeEscapes } from '../chain/ChainModel';
+import {
+  GROUP_FALLBACK,
+  GROUP_NEAR,
+  GROUP_PRIMARY,
+  GROUP_REMOTE
+} from '../chain/ChainBuilder';
+import { AUTO_GROUP, STANDARD_EXIT_GROUP } from '../config/ConfigBuilder';
 import { classifyNodeRegion } from '../filter/RegionDict';
 import {
   ParsedSubscriptionData,
@@ -285,8 +292,8 @@ function isHttpUrl(value: string): boolean {
 
 /** Generated group names that subscription groups must never shadow. */
 const RESERVED_GROUP_NAMES: Array<string> = [
-  'Muse · 出口', 'Muse · 链式出口', 'Muse · 自动选择',
-  '自动容灾优选', '邻近优选池', '远端备用池'
+  STANDARD_EXIT_GROUP, GROUP_PRIMARY, AUTO_GROUP,
+  GROUP_FALLBACK, GROUP_NEAR, GROUP_REMOTE
 ];
 
 /** Placeholder airport tags replaced by the owning subscription's name. */

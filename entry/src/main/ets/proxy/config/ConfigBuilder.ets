@@ -102,7 +102,7 @@ export const STANDARD_EXIT_GROUP: string = 'Muse · 出口';
 /** Primary exit group name in chained mode. */
 export const CHAINED_EXIT_GROUP: string = 'Muse · 链式出口';
 /** Auto-select group name emitted before region groups. */
-const AUTO_GROUP: string = 'Muse · 自动选择';
+export const AUTO_GROUP: string = 'Muse · 自动选择';
 
 /**
  * QUIC/UDP-443 kill rule using the INSTANT `REJECT` action (never
@@ -799,7 +799,14 @@ function filterRemoteHttpRuleProviders(lines: Array<string>): RuleProviderFilter
   return result;
 }
 
-/** Chained exit-group members that are actual 2-hop chain pools. */
+/**
+ * Chained exit-group members that are actual 2-hop chain pools.
+ *
+ * These names are canonically owned by ChainBuilder (GROUP_FALLBACK /
+ * GROUP_NEAR / GROUP_REMOTE), but ChainBuilder imports this module's `q()` /
+ * `filterRealProxyNodes()`, so importing it back here would create a cycle.
+ * Keep these literals in lock-step with those exports.
+ */
 const CHAIN_EXIT_MEMBERS: Array<string> = ['自动容灾优选', '邻近优选池', '远端备用池'];
 
 export class ConfigBuilder {

@@ -58,7 +58,6 @@ const TAG: string = 'ProxySettings';
 const KEY_PROXY_MODE: string = 'proxy.mode';
 const KEY_PROXY_ENABLED: string = 'proxy.enabled';
 const KEY_CHAIN_ADVANCED: string = 'proxy.chain_advanced';
-const KEY_NODE_FILTER: string = 'proxy.node_filter';
 const KEY_NETWORK_AUTOMATION: string = 'proxy.network_automation';
 const KEY_GROUP_SELECTIONS: string = 'proxy.group_selections';
 const KEY_REFRESH_AFTER_SWITCH: string = 'proxy.refresh_after_switch';

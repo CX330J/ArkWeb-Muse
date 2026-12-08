@@ -150,18 +150,6 @@ export function mapNetworkEnvironment(env: NetworkEnvironmentSnapshot): UiNetwor
   return mapped;
 }
 
-/** UI environment -> contract snapshot (detectedAt stamped now). */
-export function mapUiNetworkEnvironment(env: UiNetworkEnv): NetworkEnvironmentSnapshot {
-  const mapped: NetworkEnvironmentSnapshot = {
-    transport: mapTransportFromUi(env.transport),
-    ssid: env.ssid,
-    networkKey: env.networkKey,
-    online: env.online,
-    detectedAt: Date.now()
-  };
-  return mapped;
-}
-
 /** Human action label used by the automation decision banner. */
 function decisionActionLabel(action: NetworkAutoAction): string {
   if (action === NetworkAutoAction.DISABLE_PROXY) {
