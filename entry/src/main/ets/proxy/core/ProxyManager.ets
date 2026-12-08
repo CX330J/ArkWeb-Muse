@@ -206,12 +206,59 @@ const KERNEL_RECOVERY_RETRY_MS: number = 300;
 const PORT_CONFLICT_RETRY_MS: number = 250;
 /** ArkWeb proxy override IPC timeout (ms). */
 const WEB_PROXY_TIMEOUT_MS: number = 8000;
-/** Auto-probe: bounded concurrency, per-probe timeout, candidate cap. */
-const AUTO_PROBE_CONCURRENCY: number = 6;
-const AUTO_PROBE_TIMEOUT_MS: number = 4500;
-/** Startup verification probes are tighter so the gate opens in ~1-3 s. */
+/**
+ * Fast verified boot race sizing. Stage 1 probes a single primary URL in
+ * bounded waves so a working airport reaches RUNNING in ~1.5-2.5 s instead of
+ * scanning all 60 candidates with dual-URL 4 s budgets.
+ */
 const STARTUP_PROBE_CONCURRENCY: number = 8;
-const STARTUP_PROBE_TIMEOUT_MS: number = 3500;
+const STARTUP_PROBE_TIMEOUT_MS: number = 2500;
+const STARTUP_TARGET_SUCCESSES: number = 3;
+const STARTUP_GRACE_AFTER_FIRST_MS: number = 800;
+/** Wave 1 size: 12 at boot keeps the verified gate opening in ~1-2 s. */
+const STARTUP_WAVE_SIZE: number = 12;
+/** Manual "自动选优" race: wider wave, crisper (~2-3 s) result. */
+const MANUAL_PROBE_CONCURRENCY: number = 10;
+const MANUAL_PROBE_TIMEOUT_MS: number = 2500;
+const MANUAL_TARGET_SUCCESSES: number = 6;
+const MANUAL_GRACE_AFTER_FIRST_MS: number = 1200;
+const MANUAL_WAVE_SIZE: number = 24;
+
+/**
+ * Fast-boot race tuning (pure data, unit-tested by ProxyGatePolicy.test.ets).
+ * Exported so the fail-closed/2.5 s contract is pinned: a regression back to
+ * dual-URL multi-second probes fails the suite instead of the device.
+ */
+export interface FastBootRaceConfig {
+  concurrency: number;
+  probeTimeoutMs: number;
+  targetSuccesses: number;
+  graceAfterFirstMs: number;
+  firstWaveSize: number;
+}
+
+/** Race config for a boot (`initial`) or manual `"自动选优"` pass. */
+export function fastBootRaceConfig(initial: boolean): FastBootRaceConfig {
+  if (initial) {
+    const boot: FastBootRaceConfig = {
+      concurrency: STARTUP_PROBE_CONCURRENCY,
+      probeTimeoutMs: STARTUP_PROBE_TIMEOUT_MS,
+      targetSuccesses: STARTUP_TARGET_SUCCESSES,
+      graceAfterFirstMs: STARTUP_GRACE_AFTER_FIRST_MS,
+      firstWaveSize: STARTUP_WAVE_SIZE
+    };
+    return boot;
+  }
+  const manual: FastBootRaceConfig = {
+    concurrency: MANUAL_PROBE_CONCURRENCY,
+    probeTimeoutMs: MANUAL_PROBE_TIMEOUT_MS,
+    targetSuccesses: MANUAL_TARGET_SUCCESSES,
+    graceAfterFirstMs: MANUAL_GRACE_AFTER_FIRST_MS,
+    firstWaveSize: MANUAL_WAVE_SIZE
+  };
+  return manual;
+}
+
 /**
  * Probe candidate cap: the FULL 60-slot pool (DEFAULT_CANDIDATE_POOL_SIZE) so
  * every imported airport participates in auto-select / warm-reserve rotation.
@@ -1785,17 +1832,21 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
-   * Boot-time exit verification: a fast bounded auto-select (concurrency 8,
-   * 3.5 s per probe) over the prioritized 60-slot pool. Returns true as soon
-   * as a live node/chain with a positive delay is selected and applied.
+   * Boot-time exit verification: the Stage 1 fast verified boot race
+   * (concurrency 8, single primary URL, 2.5 s budget, early exit once 3
+   * candidates succeed or the 800 ms post-first-success grace elapses).
+   * Returns true as soon as a live node/chain with a positive delay is
+   * selected and applied — normally in ~1.5-2.5 s.
    *
-   * `runAutoSelectInternal` owns the full candidate screen (near-first with
-   * far fallback), so a live exit is only reported when a probe actually
-   * succeeded — a persisted leaf selection is never trusted by itself.
+   * `runAutoSelectInternal` owns the candidate screen (near-first with far
+   * fallback + fail-closed wave expansion), so a live exit is only reported
+   * when a probe actually succeeded — a persisted leaf selection is never
+   * trusted by itself.
    */
   private async verifyAndSelectInitialExit(generation: number): Promise<boolean> {
-    const selected: boolean = await this.runAutoSelectInternal(true, generation,
-      STARTUP_PROBE_CONCURRENCY, STARTUP_PROBE_TIMEOUT_MS);
+    // Defaults come from `fastBootRaceConfig(true)` (the same pure contract
+    // pinned by ProxyGatePolicy.test.ets).
+    const selected: boolean = await this.runAutoSelectInternal(true, generation);
     if (generation !== this.lifecycleGeneration) {
       return false;
     }
@@ -1940,18 +1991,26 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
-   * Bounded-concurrent probe-and-select engine:
-   * probe candidates (CONCURRENCY=6, timeout 4500ms) -> lowest positive delay
-   * -> PUT selection -> update snapshot + attribution -> publish. Guarded by
-   * the lifecycle generation so a concurrent disable/restart cancels the pass.
+   * Fast verified probe-and-select engine (Stage 1 of the two-stage boot).
+   *
+   * `stickyHealth.selectInitialBestFast` races a bounded wave of candidates
+   * with a SINGLE primary URL and a tight per-probe budget, then resolves as
+   * soon as enough candidates are verified. Boot (`initial === true`) uses
+   * concurrency 8 / 3 successes / 800 ms grace / 2.5 s budget; the manual
+   * `"自动选优"` button uses concurrency 10 / 6 successes / 1.2 s grace so it
+   * finishes in ~2-3 s. Stragglers keep probing quietly in the background and
+   * feed `measuredDelays`, so the node list lights up without blocking boot.
    *
    * ZERO-DISCONNECT: the selection is applied with `PUT /proxies/<group>`,
    * which only affects NEW connections; established streams survive. No
    * `/connections` flush happens here, not even on a cold start.
    */
   private async runAutoSelectInternal(initial: boolean, generation: number,
-    concurrency: number = AUTO_PROBE_CONCURRENCY,
-    probeTimeoutMs: number = AUTO_PROBE_TIMEOUT_MS): Promise<boolean> {
+    concurrency: number = fastBootRaceConfig(initial).concurrency,
+    probeTimeoutMs: number = fastBootRaceConfig(initial).probeTimeoutMs,
+    targetSuccesses: number = fastBootRaceConfig(initial).targetSuccesses,
+    graceAfterFirstMs: number = fastBootRaceConfig(initial).graceAfterFirstMs,
+    firstWaveSize: number = fastBootRaceConfig(initial).firstWaveSize): Promise<boolean> {
     if (this.state !== ProxyRuntimeState.RUNNING) {
       return false;
     }
@@ -1974,13 +2033,19 @@ export class ProxyManagerImpl implements IProxyManager {
       // the group the sticky switch callback selects inside.
       this.applyStickyTopology(plan.candidates);
       this.stickyTargetGroup = plan.targetGroup;
-      // Cold-start / manual auto-select: the OpenWrt v3.1 controller owns the
-      // screen (dual-URL probes, near-first/far-fallback, host/provider
-      // diversity, composite scoring). It falls back cleanly when empty.
+      // Stage 1: fast verified boot race (single URL, early exit). The full
+      // 60-pool keeps exploring in Stage 2 via the sticky heartbeat. Every
+      // probe result is mirrored into `measuredDelays` immediately, so the
+      // node list lights up while the race is still running.
       const probeFn: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> =>
         this.probeDelay(name, url, timeoutMs);
-      const pick: InitialPickResult =
-        await this.stickyHealth.selectInitialBest(probeFn, concurrency);
+      const onProbeResult: (nodeName: string, delayMs: number) => void =
+        (nodeName: string, delayMs: number): void => {
+          this.recordMeasuredDelay(nodeName, delayMs);
+        };
+      const pick: InitialPickResult = await this.stickyHealth.selectInitialBestFast(
+        probeFn, concurrency, targetSuccesses, graceAfterFirstMs, probeTimeoutMs,
+        onProbeResult, firstWaveSize);
       if (generation !== this.lifecycleGeneration) {
         return false;
       }

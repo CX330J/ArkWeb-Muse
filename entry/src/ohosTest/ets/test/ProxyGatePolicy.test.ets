@@ -48,6 +48,8 @@ import {
 } from '../../../main/ets/proxy/core/ProxyRecoveryPolicy';
 import {
   buildNodeLookupIndexes,
+  FastBootRaceConfig,
+  fastBootRaceConfig,
   mirrorDelaysToNodeNames,
   NodeLookupIndexes,
   prioritizeAutoSelectNodes,
@@ -493,6 +495,43 @@ export default function proxyGatePolicyTest() {
         const merged: Map<string, number> = mirrorDelaysToNodeNames(delays, indexes);
         expect(merged.get('🇺🇸 US 01')).assertEqual(90);
         expect(merged.get('Webshare | 机场A | 🇺🇸 US 01')).assertEqual(180);
+      });
+    });
+
+    describe('fastBootRaceConfig', () => {
+      it('bootRaceIsTightEnoughToReachRunningInUnderThreeSeconds', 0, () => {
+        const cfg: FastBootRaceConfig = fastBootRaceConfig(true);
+        expect(cfg.concurrency).assertEqual(8);
+        expect(cfg.targetSuccesses).assertEqual(3);
+        expect(cfg.graceAfterFirstMs).assertEqual(800);
+        // Wave 1 stays small (12) so only a fraction of the 60-pool is on the
+        // critical path to a verified RUNNING.
+        expect(cfg.firstWaveSize).assertEqual(12);
+        // Single-URL race budget: wave 1 + the post-first-success grace must
+        // stay well under the 2.5-3 s verified boot target.
+        expect(cfg.probeTimeoutMs).assertEqual(2500);
+        expect(cfg.probeTimeoutMs + cfg.graceAfterFirstMs <= 3300).assertTrue();
+      });
+
+      it('manualAutoSelectUsesAWiderWaveAndCrisperGrace', 0, () => {
+        const cfg: FastBootRaceConfig = fastBootRaceConfig(false);
+        expect(cfg.concurrency).assertEqual(10);
+        expect(cfg.targetSuccesses).assertEqual(6);
+        expect(cfg.graceAfterFirstMs).assertEqual(1200);
+        expect(cfg.probeTimeoutMs).assertEqual(2500);
+        // Top-24 diverse wave across every airport, not the whole 60-pool.
+        expect(cfg.firstWaveSize).assertEqual(24);
+        expect(cfg.concurrency > fastBootRaceConfig(true).concurrency).assertTrue();
+        expect(cfg.targetSuccesses > fastBootRaceConfig(true).targetSuccesses).assertTrue();
+      });
+
+      it('neverFallsBackToMultiSecondDualUrlProbeBudgets', 0, () => {
+        const boot: FastBootRaceConfig = fastBootRaceConfig(true);
+        const manual: FastBootRaceConfig = fastBootRaceConfig(false);
+        // The 46 s stall came from 4 s dual-URL probes across all 60 nodes;
+        // the race must never reintroduce that budget on either path.
+        expect(boot.probeTimeoutMs < 4000).assertTrue();
+        expect(manual.probeTimeoutMs < 4000).assertTrue();
       });
     });
   });

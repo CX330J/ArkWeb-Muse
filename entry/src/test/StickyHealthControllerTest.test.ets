@@ -19,6 +19,9 @@
  *  - conservative proactive switching and far -> near promotion;
  *  - near-first failover and far fallback;
  *  - cold-start bounded-concurrency screening;
+ *  - fast verified boot race: single-URL wave probing, 3-success / grace
+ *    early exit, wave 2 expansion only after an all-fail wave, provider
+ *    interleaving, proven-node priority and fail-closed full coverage;
  *  - JSON state export/import round-trip.
  */
 
@@ -155,6 +158,30 @@ function numOr(value: number | null, fallback: number): number {
 
 function nearlyEqual(actual: number, expected: number, epsilon: number): boolean {
   return Math.abs(actual - expected) <= epsilon;
+}
+
+/**
+ * `count` NEAR nodes spread round-robin over three providers (`p0`/`p1`/`p2`)
+ * with unique front hosts, named `n0..n<count-1>`; the provider is encoded in
+ * the last two name characters so probes can key off it.
+ */
+function fastBootNearPool(count: number): Array<NodeTopologyMeta> {
+  const nodes: Array<NodeTopologyMeta> = [];
+  for (let index = 0; index < count; index++) {
+    const provider: string = 'p' + (index % 3).toString();
+    nodes.push(nearMeta('n' + index.toString() + provider, 'h' + index.toString(), provider));
+  }
+  return nodes;
+}
+
+/** `count` FAR nodes (`f0..`) across the same three providers. */
+function fastBootFarPool(count: number): Array<NodeTopologyMeta> {
+  const nodes: Array<NodeTopologyMeta> = [];
+  for (let index = 0; index < count; index++) {
+    const provider: string = 'p' + (index % 3).toString();
+    nodes.push(farMeta('f' + index.toString() + provider, 'fh' + index.toString(), provider));
+  }
+  return nodes;
 }
 
 const EPS: number = 1e-6;
@@ -1194,6 +1221,220 @@ export default function stickyHealthControllerTest() {
       expect(result.selected === null).assertTrue();
       expect(result.succeeded).assertEqual(0);
       expect(controller.getActiveNode()).assertEqual('');
+    });
+  });
+
+  // ------------------------------------------------------ fast boot race
+
+  describe('stickyHealthFastBoot', () => {
+    it('earlyExitsWhenThreeFastCandidatesSucceedInA60Pool', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(30), fastBootFarPool(30));
+      let probed: number = 0;
+      let secondaryUsed: boolean = false;
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        probed++;
+        // Single-URL race: the fast path must only ever use the primary URL.
+        if (url !== PRIMARY) {
+          secondaryUsed = true;
+        }
+        return Promise.resolve(120);
+      };
+      const startedAt: number = Date.now();
+      const result: InitialPickResult = await controller.selectInitialBestFast(probe, 8, 3, 50, 2500);
+      const elapsed: number = Date.now() - startedAt;
+      expect(secondaryUsed).assertFalse();
+      expect(result.selected !== null).assertTrue();
+      expect(result.succeeded >= 3).assertTrue();
+      // 60 candidates exist, but the race settles after the first wave's
+      // early-exit instead of screening every node.
+      expect(result.probed < 60).assertTrue();
+      expect(probed < 60).assertTrue();
+      expect(elapsed < 2000).assertTrue();
+      expect(controller.getActiveNode()).assertEqual(result.selected);
+    });
+
+    it('picksTheFastestEarlyWinnerAndRecordsEverySample', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(12), []);
+      const delays: Map<string, number> = new Map<string, number>();
+      for (let index = 0; index < 12; index++) {
+        delays.set('n' + index.toString() + 'p' + (index % 3).toString(), 60 + index * 10);
+      }
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        const value: number | undefined = delays.get(name);
+        return Promise.resolve(value !== undefined ? value : STICKY_PROBE_FAIL);
+      };
+      const result: InitialPickResult = await controller.selectInitialBestFast(probe, 8, 3, 50, 2500);
+      let fastest: number = Number.MAX_SAFE_INTEGER;
+      for (const row of result.rows) {
+        if (row.ok && row.delayMs < fastest) {
+          fastest = row.delayMs;
+        }
+      }
+      expect(result.selected !== null).assertTrue();
+      expect(result.rows.length > 0).assertTrue();
+      expect(fastest).assertEqual(60);
+      let selectedDelay: number = -1;
+      for (const row of result.rows) {
+        if (row.name === result.selected) {
+          selectedDelay = row.delayMs;
+        }
+      }
+      expect(selectedDelay).assertEqual(60);
+      // Every completed probe seeded the rolling history / UI latency map.
+      const latest: Map<string, number> = controller.getLatestDelays();
+      for (const row of result.rows) {
+        expect(latest.has(row.name)).assertTrue();
+      }
+    });
+
+    it('expandsToWaveTwoOnlyWhenWaveOneHasNoSuccess', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      // 12 near candidates = exactly wave 1; all of them fail.
+      controller.setTopology(fastBootNearPool(12), fastBootFarPool(48));
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        return Promise.resolve(name.startsWith('n') ? STICKY_PROBE_FAIL : 180);
+      };
+      const result: InitialPickResult = await controller.selectInitialBestFast(probe, 8, 3, 50, 2500);
+      expect(result.selected !== null).assertTrue();
+      expect(result.tier === PoolTier.FAR).assertTrue();
+      expect(result.probed > 12).assertTrue();
+      expect(result.probed < 60).assertTrue();
+      expect(result.succeeded >= 1).assertTrue();
+    });
+
+    it('failsClosedWhenEveryCandidateFails', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(30), fastBootFarPool(30));
+      const result: InitialPickResult = await controller.selectInitialBestFast(
+        probeFrom((name: string, url: string, timeoutMs: number): number => STICKY_PROBE_FAIL),
+        8, 3, 50, 2500);
+      expect(result.selected === null).assertTrue();
+      expect(result.tier === null).assertTrue();
+      expect(result.succeeded).assertEqual(0);
+      // Full fail-closed coverage: every one of the 60 candidates was probed.
+      expect(result.probed).assertEqual(60);
+      expect(controller.getActiveNode()).assertEqual('');
+    });
+
+    it('interleavesAirportsSoOneDeadProviderCannotStallBoot', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      // 3 providers x 10 near nodes; provider p0 is completely dead and its
+      // probes NEVER settle, so a provider-serialised order would hang boot.
+      controller.setTopology(fastBootNearPool(30), []);
+      const providersSeen: Array<string> = [];
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        const provider: string = name.substring(name.length - 2);
+        providersSeen.push(provider);
+        if (provider === 'p0') {
+          return new Promise<number>((resolve: (value: number) => void): void => {
+            // Never settles: only an early-exit race can boot past this.
+          });
+        }
+        return Promise.resolve(100);
+      };
+      const startedAt: number = Date.now();
+      const result: InitialPickResult = await controller.selectInitialBestFast(probe, 8, 3, 50, 2500);
+      const elapsed: number = Date.now() - startedAt;
+      expect(result.selected !== null).assertTrue();
+      expect(result.tier === PoolTier.NEAR).assertTrue();
+      expect(elapsed < 2000).assertTrue();
+      // The first wave interleaves providers instead of exhausting p0 first.
+      const firstWave: Array<string> = providersSeen.slice(0, 12);
+      expect(firstWave.indexOf('p1') >= 0).assertTrue();
+      expect(firstWave.indexOf('p2') >= 0).assertTrue();
+      expect(result.selected !== null ? result.selected.endsWith('p1') ||
+        result.selected.endsWith('p2') : false).assertTrue();
+    });
+
+    it('probesPreviouslyProvenHealthyNodesBeforeUnknownOnes', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(30), []);
+      // Seed 4 healthy samples on a node that is registered LATE in the pool
+      // (index 27 -> p0, so provider round-robin would never put it first).
+      const proven: string = 'n27p0';
+      seedFlat(controller, clock, proven, 40, 4, 1000000, 10);
+      clock.seconds = 1000100;
+      const order: Array<string> = [];
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        order.push(name);
+        return Promise.resolve(name === proven ? 40 : 300);
+      };
+      const result: InitialPickResult = await controller.selectInitialBestFast(probe, 8, 3, 50, 2500);
+      expect(order[0]).assertEqual(proven);
+      expect(result.selected).assertEqual(proven);
+    });
+
+    it('reportsEveryProbeThroughTheOptionalCallback', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(12), []);
+      const seen: Map<string, number> = new Map<string, number>();
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        return Promise.resolve(150);
+      };
+      const onProbe = (nodeName: string, delayMs: number): void => {
+        seen.set(nodeName, delayMs);
+      };
+      const result: InitialPickResult = await controller.selectInitialBestFast(
+        probe, 8, 3, 50, 2500, onProbe);
+      expect(result.selected !== null).assertTrue();
+      // Every snapshot row was reported; in-flight stragglers that settle
+      // after the race may report too (they keep seeding measured delays).
+      expect(seen.size >= result.rows.length).assertTrue();
+      for (const row of result.rows) {
+        expect(seen.get(row.name)).assertEqual(row.delayMs);
+      }
+    });
+
+    it('stopsExpandingWavesWhenTheControllerIsOffline', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(30), fastBootFarPool(30));
+      let probed: number = 0;
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        probed++;
+        return Promise.resolve(STICKY_PROBE_OFFLINE);
+      };
+      const result: InitialPickResult = await controller.selectInitialBestFast(probe, 8, 3, 50, 2500);
+      expect(result.selected === null).assertTrue();
+      // Wave 1 only: an offline controller must not burn 60 probe timeouts.
+      expect(result.probed).assertEqual(12);
+      expect(probed).assertEqual(12);
+    });
+
+    it('emptyTopologyResolvesImmediately', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([], []);
+      const result: InitialPickResult = await controller.selectInitialBestFast(
+        probeFrom((name: string, url: string, timeoutMs: number): number => 100), 8, 3, 50, 2500);
+      expect(result.selected === null).assertTrue();
+      expect(result.probed).assertEqual(0);
+      expect(result.rows.length).assertEqual(0);
+    });
+
+    it('honoursACustomFirstWaveSizeForTheManualPick', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(40), []);
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        return Promise.resolve(90);
+      };
+      // Manual "自动选优" config: top-24 wave. A high success target forces
+      // the whole custom wave to complete (rather than an early 6-success exit).
+      const result: InitialPickResult = await controller.selectInitialBestFast(
+        probe, 10, 24, 50, 2500, undefined, 24);
+      expect(result.selected !== null).assertTrue();
+      expect(result.rows.length > 12).assertTrue();
+      expect(result.rows.length < 40).assertTrue();
     });
   });
 
