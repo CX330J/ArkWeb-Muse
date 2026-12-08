@@ -68,6 +68,7 @@ struct HubIconButton {
       .height(32)
       .borderRadius(10)
       .backgroundColor(this.palette().bgElevated)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .onClick(() => {
         this.onTapped();
       })
@@ -201,6 +202,9 @@ export struct ControlHubSheet {
     .justifyContent(FlexAlign.Center)
     .borderRadius(8)
     .backgroundColor(tab === this.currentTab ? this.segmentActiveColor() : Color.Transparent)
+    // Crisp pressed feedback: the whole cell is the hit target (not just the
+    // label text) and the light click effect lands on touch-down.
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
     .onClick(() => {
       this.currentTab = tab;
     })
@@ -336,19 +340,18 @@ export struct ControlHubSheet {
       .width('100%')
       .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_MD, bottom: SPACE_XS })
 
-      // ===== 4. Scrollable tab body =====
-      Scroll() {
-        Column() {
-          this.activeTabBody()
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
+      // ===== 4. Tab body =====
+      // NO outer Scroll here on purpose: every tab body owns exactly ONE
+      // scroll container (AccountTabView → List, ProxyTabView → List,
+      // AdvancedProxyTabView → Scroll). Wrapping them in a second Scroll used
+      // to create a 2–4 level nested gesture arena that ate taps and added
+      // 200–500ms of disambiguation delay to every control in the sheet.
+      Column() {
+        this.activeTabBody()
       }
-      .scrollable(ScrollDirection.Vertical)
-      .scrollBar(BarState.Off)
       .width('100%')
       .layoutWeight(1)
-      .align(Alignment.TopStart)
+      .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
     .height('100%')

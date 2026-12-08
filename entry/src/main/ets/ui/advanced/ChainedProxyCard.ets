@@ -168,7 +168,7 @@ export struct ChainedProxyCard {
   // ---- data ---------------------------------------------------------------
   @Prop chainEnabled: boolean = false;
   @Prop @Watch('onConfigPropChanged') config: ChainAdvancedConfig = defaultChainConfig();
-  @Prop attribution: HopAttributionResult = defaultAttribution();
+  @Prop @Watch('onAttributionPropChanged') attribution: HopAttributionResult = defaultAttribution();
   @Prop currentMode: ProxyMode = ProxyMode.DIRECT;
   @Prop transitCandidates: Array<ProxyNode> = [];
   @Prop saving: boolean = false;
@@ -198,6 +198,14 @@ export struct ChainedProxyCard {
   // ---- collapsed expert drawer -------------------------------------------
   @State private advancedExpanded: boolean = false;
 
+  /**
+   * Instant local "链路检测 in flight" flag. Set synchronously on tap and
+   * cleared when a fresh attribution result lands (checkedAt changes), so the
+   * button acknowledges the tap on the same frame even before the host starts
+   * its probe.
+   */
+  @State private probing: boolean = false;
+
   aboutToAppear(): void {
     this.syncFromConfig(this.config);
   }
@@ -211,6 +219,19 @@ export struct ChainedProxyCard {
     if (this.editServer.length === 0 && this.config.landing.server.length > 0) {
       this.syncFromConfig(this.config);
     }
+  }
+
+  /** A fresh attribution snapshot landed → the probe is no longer pending. */
+  onAttributionPropChanged(): void {
+    if (this.probing) {
+      this.probing = false;
+    }
+  }
+
+  /** Fires the probe and shows instant local feedback on the same frame. */
+  private runAttributionProbe(): void {
+    this.probing = true;
+    this.onRunAttributionProbe();
   }
 
   /** Copies contract config into the editor's working fields. */
@@ -532,7 +553,7 @@ export struct ChainedProxyCard {
             this.onSave();
           })
 
-        Button('链路检测')
+        Button(this.probing ? '检测中…' : '链路检测')
           .fontSize(13)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.primary(isProxyUiDark()))
@@ -540,7 +561,9 @@ export struct ChainedProxyCard {
           .borderRadius(8)
           .height(36)
           .layoutWeight(1)
-          .onClick(() => this.onRunAttributionProbe())
+          .enabled(!this.probing)
+          .stateEffect(true)
+          .onClick(() => this.runAttributionProbe())
       }
       .width('100%')
 
@@ -612,7 +635,7 @@ export struct ChainedProxyCard {
           label: '容灾池大小',
           fieldValue: this.config.fallbackPoolSize.toString(),
           onFieldChange: (value: string) => {
-            this.config.fallbackPoolSize = clampInt(value, 4, 20, 20);
+            this.config.fallbackPoolSize = clampInt(value, 4, 80, 60);
             this.emitConfig();
           }
         })
@@ -630,7 +653,7 @@ export struct ChainedProxyCard {
           label: '冷却时间',
           fieldValue: this.config.switchCooldownSeconds.toString(),
           onFieldChange: (value: string) => {
-            this.config.switchCooldownSeconds = clampInt(value, 60, 3600, 1800);
+            this.config.switchCooldownSeconds = clampInt(value, 60, 3600, 180);
             this.emitConfig();
           }
         })
@@ -723,8 +746,8 @@ export function defaultChainConfig(): ChainAdvancedConfig {
     landing: landing,
     probeTransitSeparately: true,
     consecutiveFailThreshold: 3,
-    switchCooldownSeconds: 1800,
-    fallbackPoolSize: 20,
+    switchCooldownSeconds: 180,
+    fallbackPoolSize: 60,
     maxSlotsPerSharedHost: 4,
     strictProtocolGate: true,
     rejectOverseasQuic: true,

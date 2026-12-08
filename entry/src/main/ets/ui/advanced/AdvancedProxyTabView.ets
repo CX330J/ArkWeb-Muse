@@ -93,7 +93,7 @@ export struct AdvancedProxyTabView {
               saving: this.chainSaving,
               lastError: this.chainError,
               onChainToggle: (enabled: boolean) => this.onChainToggle(enabled),
-              onRunAttributionProbe: () => this.onRunAttributionProbe(),
+              onRunAttributionProbe: (): void => this.onRunAttributionProbe(),
               onConfigChange: (config: ChainAdvancedConfig) => this.onChainConfigChange(config),
               onSave: () => this.onChainSave()
             })

@@ -167,6 +167,13 @@ export struct ProxyTabView {
   @Prop activeSubscriptionName: string = '';
   @Prop activeSubscriptionNodeCount: number = 0;
   @Prop batchTesting: boolean = false;
+  /**
+   * Live "auto-select in flight" flag (Wave 1B wires it from the coordinator).
+   * Safe default keeps every existing host call site compiling untouched.
+   */
+  @Prop autoSelecting: boolean = false;
+  /** Name of the node whose single-node probe is in flight ('' = none). */
+  @Prop pingingNodeName: string = '';
   @Prop nodes: Array<ProxyNode> = [];
   @Prop purityEntries: Array<NodePurityEntry> = [];
   @Prop automationState: UiNetworkAutomationState = defaultAutomationState();
@@ -295,7 +302,7 @@ export struct ProxyTabView {
             && this.snapshot.state !== ProxyRuntimeState.STOPPING)
           .onClick(() => this.onToggleProxy())
 
-        Button('自动选优')
+        Button(this.autoSelecting ? '选优中' : '自动选优')
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.primary(isProxyUiDark()))
@@ -303,6 +310,8 @@ export struct ProxyTabView {
           .borderRadius(8)
           .height(36)
           .layoutWeight(1)
+          .enabled(!this.autoSelecting)
+          .stateEffect(true)
           .onClick(() => this.onSmartSelect())
 
         Button(this.batchTesting ? '测速中' : '测速')
@@ -314,19 +323,22 @@ export struct ProxyTabView {
           .height(36)
           .layoutWeight(1)
           .enabled(!this.batchTesting)
+          .stateEffect(true)
           .onClick(() => this.onBatchTest())
       }
       .width('100%')
 
-      if (this.batchTesting) {
+      if (this.batchTesting || this.autoSelecting) {
         Row({ space: 8 }) {
           LoadingProgress()
             .width(14)
             .height(14)
             .color(ProxyUiColors.primary(isProxyUiDark()))
-          Text('正在测速…')
+          Text(this.autoSelecting ? '正在自动选优…' : '正在测速…')
             .fontSize(11)
             .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -388,11 +400,21 @@ export struct ProxyTabView {
 
   build() {
     Column() {
-      Scroll() {
-        Column({ space: 10 }) {
+      // ONE vertical scroll container for the whole tab. NodeExplorerView is
+      // deliberately non-scrollable (paginated Column), so no inner List ever
+      // competes with this List for vertical gestures.
+      List({ space: 10 }) {
+        ListItem() {
           this.heroCard()
-          this.subscriptionBar()
+        }
+        .width('100%')
 
+        ListItem() {
+          this.subscriptionBar()
+        }
+        .width('100%')
+
+        ListItem() {
           NetworkAutomationCard({
             state: this.automationState,
             currentEnv: this.networkEnv,
@@ -407,7 +429,10 @@ export struct ProxyTabView {
               this.onAutomationOverrideToggle(enabled),
             onRunOnceNow: () => this.onAutomationRunOnce()
           })
+        }
+        .width('100%')
 
+        ListItem() {
           Column({ space: 10 }) {
             Text('节点浏览器')
               .fontSize(14)
@@ -417,6 +442,7 @@ export struct ProxyTabView {
               nodes: this.nodes,
               activeNodeName: this.snapshot.activeNode,
               purityEntries: this.purityEntries,
+              pingingNodeName: this.pingingNodeName,
               onSelectNode: (nodeName: string) => this.onSelectNode(nodeName),
               onPingNode: (nodeName: string) => this.onPingNode(nodeName)
             })
@@ -426,14 +452,16 @@ export struct ProxyTabView {
           .borderRadius(14)
           .backgroundColor(ProxyUiColors.card(isProxyUiDark()))
           .alignItems(HorizontalAlign.Start)
-
-          Blank().height(16)
         }
         .width('100%')
-        .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+
+        ListItem() {
+          Column().height(16).width('100%')
+        }
+        .width('100%')
       }
-      .align(Alignment.Top)
       .scrollBar(BarState.Off)
+      .edgeEffect(EdgeEffect.Spring)
       // Official sheet gesture handoff: swipe up expands the sheet to
       // full-screen first, then scrolls the tab content.
       .nestedScroll({
@@ -442,6 +470,7 @@ export struct ProxyTabView {
       })
       .width('100%')
       .layoutWeight(1)
+      .padding({ left: 16, right: 16, top: 12, bottom: 20 })
     }
     .width('100%')
     .height('100%')

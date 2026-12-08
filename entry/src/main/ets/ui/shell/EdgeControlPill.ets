@@ -53,7 +53,13 @@ const EDGE_MARGIN_VP: number = 56;
 /** Auto-collapse delay after the 1st tap (ms). */
 const AUTO_COLLAPSE_MS: number = 3500;
 /** Expand / collapse animation duration (ms). */
-const PILL_ANIM_MS: number = 220;
+const PILL_ANIM_MS: number = 180;
+/**
+ * Vertical pan recognition threshold (vp). A normal tap moves the finger by
+ * only 1–3vp, so a 12vp gate keeps the tap recognizer out of the pan gesture
+ * arena entirely — taps resolve on touch-up with zero disambiguation delay.
+ */
+const PILL_PAN_DISTANCE_VP: number = 12;
 
 /**
  * Returns the slot digits when the badge is exactly "M" + digits
@@ -262,7 +268,7 @@ export struct EdgeControlPill {
       this.autoCollapseTimer = -1;
       this.getUIContext().animateTo({
         duration: PILL_ANIM_MS,
-        curve: curves.responsiveSpringMotion(0.32, 0.88)
+        curve: curves.responsiveSpringMotion(0.28, 0.90)
       }, () => {
         this.expanded = false;
       });
@@ -272,22 +278,26 @@ export struct EdgeControlPill {
   /**
    * 1st tap: expand + arm auto-collapse.
    * 2nd tap: cancel timer, collapse, open the Control Hub.
+   *
+   * The 2nd tap fires `onOpenHub()` FIRST (synchronously, on touch-up) and only
+   * then starts the collapse animation, so the hub sheet begins presenting on
+   * the very next frame instead of waiting for the pill animation to finish.
    */
   private handleTap(): void {
     if (this.expanded) {
       this.clearAutoCollapse();
+      this.onOpenHub();
       this.getUIContext().animateTo({
         duration: PILL_ANIM_MS,
-        curve: curves.responsiveSpringMotion(0.32, 0.88)
+        curve: curves.responsiveSpringMotion(0.28, 0.90)
       }, () => {
         this.expanded = false;
       });
-      this.onOpenHub();
       return;
     }
     this.getUIContext().animateTo({
       duration: PILL_ANIM_MS,
-      curve: curves.responsiveSpringMotion(0.32, 0.88)
+      curve: curves.responsiveSpringMotion(0.28, 0.90)
     }, () => {
       this.expanded = true;
     });
@@ -398,7 +408,7 @@ export struct EdgeControlPill {
         pillRouteSummary(this.proxyState, this.proxyMode, this.activeDelayMs) +
         '，点击展开')
     .gesture(
-      PanGesture({ direction: PanDirection.Vertical, distance: 5 })
+      PanGesture({ direction: PanDirection.Vertical, distance: PILL_PAN_DISTANCE_VP })
         .onActionStart((event: GestureEvent) => {
           this.dragStartTopVp = this.fabTopVp;
         })

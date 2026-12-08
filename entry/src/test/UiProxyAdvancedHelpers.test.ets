@@ -30,7 +30,9 @@ import {
   filterAndSortNodes,
   NodeExplorerDataSource,
   NodePurityEntry,
-  NodeSortMode
+  NodeSortMode,
+  NODE_PAGE_INITIAL,
+  NODE_PAGE_STEP
 } from '../main/ets/ui/proxy/NodeExplorerView';
 import { clampFabTop } from '../main/ets/ui/shell/EdgeControlPill';
 import { ProxyTabView, defaultSnapshot } from '../main/ets/ui/proxy/ProxyTabView';
@@ -825,6 +827,30 @@ export default function uiProxyAdvancedHelpersTest() {
     });
 
     // ------------------------------------------------------------------
+    // Paginated row window (no nested scrollable List inside Tab 2)
+    // ------------------------------------------------------------------
+    it('nodeDataSourceSliceWindow', 0, () => {
+      const source: NodeExplorerDataSource = new NodeExplorerDataSource();
+      const nodes: Array<ProxyNode> = makeNumberedNodes(100);
+      source.replaceAll(nodes);
+
+      // Initial page window.
+      const first: Array<ProxyNode> = source.slice(0, NODE_PAGE_INITIAL);
+      expect(first.length).assertEqual(NODE_PAGE_INITIAL);
+      expect(first[0].name).assertEqual('n000');
+
+      // One "展开更多节点" step.
+      const grown: Array<ProxyNode> = source.slice(0, NODE_PAGE_INITIAL + NODE_PAGE_STEP);
+      expect(grown.length).assertEqual(NODE_PAGE_INITIAL + NODE_PAGE_STEP);
+      expect(grown[grown.length - 1].name).assertEqual('n099');
+
+      // An over-long window clamps to the snapshot size (never undefined rows).
+      const clamped: Array<ProxyNode> = source.slice(0, 500);
+      expect(clamped.length).assertEqual(100);
+      expect(source.slice(0, 0).length).assertEqual(0);
+    });
+
+    // ------------------------------------------------------------------
     // clampFabTop — phone + unfolded tablet bounds
     // ------------------------------------------------------------------
     it('clampFabTopPhoneBounds', 0, () => {
@@ -858,7 +884,9 @@ export default function uiProxyAdvancedHelpersTest() {
 describe('uiProxyAdvancedCompileAnchors', () => {
   it('factoriesConstruct', 0, () => {
     expect(defaultSnapshot().state).assertEqual('idle');
-    expect(defaultChainConfig().fallbackPoolSize).assertEqual(20);
+    expect(defaultChainConfig().fallbackPoolSize).assertEqual(60);
+    expect(defaultChainConfig().maxSlotsPerSharedHost).assertEqual(4);
+    expect(defaultChainConfig().switchCooldownSeconds).assertEqual(180);
     expect(defaultFilterConfig().minSamples).assertEqual(6);
   });
 });
