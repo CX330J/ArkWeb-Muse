@@ -11,6 +11,7 @@ import proxyGatePolicyTest from './ProxyGatePolicy.test';
 import privacyIsolationTest from './PrivacyIsolation.test';
 import webContextMenuProxyTest from './WebContextMenuProxy.test';
 import auditWave1ProxyTest from './AuditWave1Proxy.test';
+import auditWave2WiringTest from './AuditWave2Wiring.test';
 
 export default function testsuite() {
   abilityTest();
@@ -25,4 +26,5 @@ export default function testsuite() {
   privacyIsolationTest();
   webContextMenuProxyTest();
   auditWave1ProxyTest();
+  auditWave2WiringTest();
 }

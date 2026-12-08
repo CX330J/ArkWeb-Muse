@@ -16,7 +16,7 @@
  *     (active match / valid switch target / deleted-profile fallback).
  */
 
-import { ProxyNode } from '../contracts/ProxyContracts';
+import { ChainAdvancedConfig, ProxyMode, ProxyNode } from '../contracts/ProxyContracts';
 import { MuseAccountProfile } from '../contracts/ProfileContracts';
 
 /** Worker-pool width for batch ping (6 concurrent probes). */
@@ -210,4 +210,182 @@ export function resolveNotificationTargetProfile(profiles: Array<MuseAccountProf
     missingTarget: true
   };
   return missing;
+}
+
+// --------------------------------------------------------------------------
+// fail-closed requirement projection (pure)
+// --------------------------------------------------------------------------
+
+/** Saved-manual-setting projection consumed by AppCoordinator. */
+export interface ManualProxyRequirement {
+  required: boolean;
+  targetMode: ProxyMode;
+}
+
+/**
+ * Resolve the fall-through (automation KEEP / disabled) saved-setting policy.
+ *
+ * STRICT WEBSHARE CHAIN healing: an enabled proxy whose persisted mode is a
+ * legacy DIRECT but whose chain is enabled is STILL required and boots
+ * CHAINED — the old disableInternal bug must never downgrade the chain to a
+ * plain 1-hop airport exit (or to direct).
+ */
+export function resolveManualProxyRequirement(enabled: boolean, mode: ProxyMode,
+  chainEnabled: boolean): ManualProxyRequirement {
+  if (!enabled) {
+    const off: ManualProxyRequirement = {
+      required: false,
+      targetMode: ProxyMode.DIRECT
+    };
+    return off;
+  }
+  const required: boolean = chainEnabled || mode !== ProxyMode.DIRECT;
+  let target: ProxyMode = mode;
+  if (chainEnabled) {
+    target = ProxyMode.CHAINED;
+  } else if (mode === ProxyMode.DIRECT) {
+    // An enabled proxy with a stale DIRECT mode boots STANDARD (healing).
+    target = ProxyMode.STANDARD;
+  }
+  const out: ManualProxyRequirement = {
+    required: required,
+    targetMode: target
+  };
+  return out;
+}
+
+/**
+ * P0-APP-1: STARTING / STOPPING / ERROR must never leave the gate open on a
+ * stale `proxyRequired === false`. Any non-DIRECT mode in a transitional
+ * state keeps the requirement armed unless the user explicitly chose DIRECT.
+ */
+export function transitionKeepsProxyRequired(mode: ProxyMode,
+  manualDirectIntent: boolean): boolean {
+  return mode !== ProxyMode.DIRECT && !manualDirectIntent;
+}
+
+/**
+ * P1-APP-2: a plain NodeExplorer row may only be single-probed while it is a
+ * member of the LIVE chained pool. Unknown pool state (no live names yet) is
+ * permissive so a just-booted kernel is never blocked; once the pool is known,
+ * nodes outside it are refused instead of recording a meaningless -1.
+ */
+export function isChainedProbeEligible(mode: ProxyMode, eligibleNames: Array<string>,
+  nodeName: string): boolean {
+  if (mode !== ProxyMode.CHAINED || eligibleNames.length === 0) {
+    return true;
+  }
+  return eligibleNames.indexOf(nodeName) >= 0;
+}
+
+/**
+ * P2-APP-3: a chained config is only persistable when its landing endpoint is
+ * complete. The same gate is enforced again by buildChainInjection() (fail
+ * closed), so a saved config can never silently boot an unusable chain.
+ */
+export function chainLandingComplete(config: ChainAdvancedConfig): boolean {
+  if (!config.enabled) {
+    return true;
+  }
+  const landing = config.landing;
+  return landing.enabled && landing.server.trim().length > 0 &&
+    landing.port >= 1 && landing.port <= 65535;
+}
+
+/** P2-APP-3: structural config equality (skip a pointless kernel restart). */
+export function chainConfigsEqual(a: ChainAdvancedConfig, b: ChainAdvancedConfig): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+// --------------------------------------------------------------------------
+// OAuth popup classification (pure)
+// --------------------------------------------------------------------------
+
+/**
+ * Host markers that identify a genuine OAuth/SSO popup. Matching is EXACT or
+ * DOT-BOUNDARY SUFFIX only (`host === marker || host.endsWith('.' + marker)`),
+ * so `accounts.google.com.evil.com` can never keep an opener bound.
+ */
+const OAUTH_POPUP_HOST_MARKERS: Array<string> = [
+  'accounts.google.com',
+  'appleid.apple.com',
+  'facebook.com',
+  'meta.com',
+  'github.com',
+  'login.microsoftonline.com',
+  'auth.muse.ai'
+];
+
+/** Muse-owned hosts: a path segment `oauth` marks their SSO flows. */
+const MUSE_HOST_SUFFIX: string = 'muse.ai';
+
+/** Lowercased host + path of an http(s) URL (userinfo/port/query dropped). */
+interface PopupTarget {
+  host: string;
+  path: string;
+}
+
+function parsePopupTarget(lowerUrl: string): PopupTarget {
+  const schemeEnd: number = lowerUrl.indexOf('://');
+  if (schemeEnd < 0) {
+    const invalid: PopupTarget = { host: '', path: '' };
+    return invalid;
+  }
+  let rest: string = lowerUrl.substring(schemeEnd + 3);
+  const hash: number = rest.indexOf('#');
+  if (hash >= 0) {
+    rest = rest.substring(0, hash);
+  }
+  const question: number = rest.indexOf('?');
+  if (question >= 0) {
+    rest = rest.substring(0, question);
+  }
+  const slash: number = rest.indexOf('/');
+  let authority: string = slash >= 0 ? rest.substring(0, slash) : rest;
+  const path: string = slash >= 0 ? rest.substring(slash) : '';
+  const at: number = authority.lastIndexOf('@');
+  if (at >= 0) {
+    authority = authority.substring(at + 1);
+  }
+  // Drop the port. DNS host markers only, so the simple colon split is safe.
+  const colon: number = authority.indexOf(':');
+  if (colon >= 0) {
+    authority = authority.substring(0, colon);
+  }
+  const target: PopupTarget = { host: authority, path: path };
+  return target;
+}
+
+function hostMatchesMarker(host: string, marker: string): boolean {
+  return host === marker || host.endsWith('.' + marker);
+}
+
+/**
+ * P2-APP-11: true only for windows that genuinely need their opener bound:
+ * empty/about:blank windows (the opener script writes the document) and
+ * known OAuth/SSO hosts. The `oauth` substring check is restricted to the
+ * PATH of Muse-owned hosts, so `https://evil.com/oauth` is a plain link and
+ * `https://accounts.google.com.evil.com` is never treated as Google.
+ */
+export function isOAuthPopupTarget(rawUrl: string): boolean {
+  const trimmed: string = rawUrl.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  const lower: string = trimmed.toLowerCase();
+  if (lower.startsWith('about:')) {
+    return true;
+  }
+  const target: PopupTarget = parsePopupTarget(lower);
+  if (target.host.length === 0) {
+    return false;
+  }
+  for (let i = 0; i < OAUTH_POPUP_HOST_MARKERS.length; i++) {
+    if (hostMatchesMarker(target.host, OAUTH_POPUP_HOST_MARKERS[i])) {
+      return true;
+    }
+  }
+  const museHost: boolean = target.host === MUSE_HOST_SUFFIX ||
+    target.host.endsWith('.' + MUSE_HOST_SUFFIX);
+  return museHost && target.path.indexOf('oauth') >= 0;
 }

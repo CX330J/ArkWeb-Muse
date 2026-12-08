@@ -102,11 +102,13 @@ struct Index {
   onBackPress(): boolean {
     if (this.fpVisible) { this.fpVisible = false; return true; }
     if (this.subVisible) { this.subVisible = false; return true; }
+    // P2-UI-12: close the TOPMOST modal first. The hub sheet/panel sits above
+    // the web host's overlay, so it must win over an overlay tick.
+    if (this.hubVisible) { this.hubVisible = false; return true; }
     if (this.overlayOpen) {
       this.closeOverlayTick = this.closeOverlayTick + 1;
       return true;
     }
-    if (this.hubVisible) { this.hubVisible = false; return true; }
     if (this.webLoadState.canGoBack) {
       this.sendNav(WebNavCommand.BACK);
       return true;
@@ -234,8 +236,9 @@ struct Index {
           .shadow({ radius: 24, color: '#33000000', offsetX: -4, offsetY: 0 })
       }
 
-      // Never float the pill over the dimmed sheet backdrop.
-      if (!this.hubVisible) {
+      // Never float the pill over the dimmed sheet backdrop, and never flash
+      // its placeholder before init resolves (P2-UI-12).
+      if (this.ui.initialized && !this.hubVisible) {
         EdgeControlPill({
           activeProfileBadge: this.ui.activeProfile.badgeText,
           activeProfileName: this.ui.activeProfile.name,
@@ -271,7 +274,15 @@ struct Index {
             showClose: false,
             enableOutsideInteractive: false,
             backgroundColor: this.isDark ? '#111317' : '#F4F5F7',
-            onDisappear: (): void => { this.hubVisible = false; }
+            // P2-UI-12: crossing the 700vp breakpoint destroys this phone
+            // sheet and fires onDisappear — that must NOT dismiss the hub
+            // (the tablet docked panel takes over). Only a real disappearance
+            // inside the phone layout closes it.
+            onDisappear: (): void => {
+              if (this.screenWidthVp < PHONE_BREAKPOINT_VP) {
+                this.hubVisible = false;
+              }
+            }
           })
       }
 

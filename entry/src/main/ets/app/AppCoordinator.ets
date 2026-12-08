@@ -72,7 +72,12 @@ import {
   formatBatchRefreshSummary,
   ProxyGateView
 } from '../proxy/core/ProxyRecoveryPolicy';
-import { ProxyManagerImpl, prioritizeAutoSelectNodes } from '../proxy/core/ProxyManager';
+import {
+  buildNodeLookupIndexes,
+  ProxyManagerImpl,
+  resolveFrontNodeForCandidate
+} from '../proxy/core/ProxyManager';
+import { redactSensitiveText } from '../core/logging/SafeLogger';
 import { ProxySettingsStore, ProxySettingsSnapshot } from '../proxy/core/ProxySettings';
 import {
   createDefaultAutomationConfig,
@@ -88,7 +93,7 @@ import {
 import { SubscriptionUpdater, UpdateOutcome } from '../proxy/subscription/SubscriptionUpdater';
 import { ChainConfigInjection } from '../proxy/config/ConfigBuilder';
 import { buildChainedPool } from '../proxy/chain/ChainBuilder';
-import { ChainBuildOutput } from '../proxy/chain/ChainModel';
+import { ChainBuildOutput, ChainValidationIssue } from '../proxy/chain/ChainModel';
 import { attributeChainHealth } from '../proxy/chain/HopAttribution';
 import {
   applyStaticFilters,
@@ -125,10 +130,17 @@ import {
 import {
   applyDelaysToNodes,
   BATCH_PING_CONCURRENCY,
+  chainConfigsEqual,
+  chainLandingComplete,
+  copyProxyNode,
   DelayBatchCollector,
+  isChainedProbeEligible,
+  ManualProxyRequirement,
   NotificationProfileResolution,
+  resolveManualProxyRequirement,
   resolveNotificationTargetProfile,
-  runBoundedBatch
+  runBoundedBatch,
+  transitionKeepsProxyRequired
 } from './CoordinatorHelpers';
 
 const TAG: string = 'AppCoordinator';
@@ -166,7 +178,12 @@ export interface AppUiSnapshot {
   automationState: UiNetworkAutomationState;
   networkEnv: UiNetworkEnv;
   chainConfig: ChainAdvancedConfig;
+  /** Persisted/live filter policy (committed). */
   filterConfig: NodeFilterConfig;
+  /** Editable filter draft; only 保存 commits it to `filterConfig`. */
+  filterDraft: NodeFilterConfig;
+  /** Plain pool rows that belong to the LIVE 60-slot chained pool. */
+  chainedEligibleNames: Array<string>;
   screeningProgress: ScreeningProgress;
   screeningActive: boolean;
   hasPendingScreeningResult: boolean;
@@ -357,10 +374,12 @@ function buildOfflineEnv(): UiNetworkEnv {
   return env;
 }
 
-function buildAuditState(profile: MuseAccountProfile): IsolationAuditState {
+function buildAuditState(profile: MuseAccountProfile, sanitizeClean: boolean): IsolationAuditState {
   const audit: IsolationAuditState = {
-    cookieIsolated: true,
-    storageIsolated: true,
+    // P0-APP-3: the audit card must never claim isolation after a failed
+    // sandbox wipe — a residue means the next account could inherit data.
+    cookieIsolated: sanitizeClean,
+    storageIsolated: sanitizeClean,
     usMobileFingerprintActive: profile.fingerprint.isMobile,
     webrtcUdpBlocked: profile.fingerprint.webrtcProtectionEnabled,
     serviceWorkerDisabled: true,
@@ -380,7 +399,7 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     profiles: [],
     activeProfile: profile,
     documentStartScripts: [],
-    auditState: buildAuditState(profile),
+    auditState: buildAuditState(profile, true),
     switchProgress: buildIdleSwitchProgress(),
     proxySnapshot: buildDefaultProxySnapshot(),
     subscriptions: [],
@@ -394,6 +413,8 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     networkEnv: buildOfflineEnv(),
     chainConfig: buildDefaultChainConfig(),
     filterConfig: defaultFilterConfig(),
+    filterDraft: defaultFilterConfig(),
+    chainedEligibleNames: [],
     screeningProgress: buildIdleScreeningProgress(),
     screeningActive: false,
     hasPendingScreeningResult: false,
@@ -499,7 +520,9 @@ export class AppCoordinator {
   private activeProfile: MuseAccountProfile = buildPlaceholderProfile();
   private documentStartScripts: Array<ScriptItem> = [];
   private pendingStorageRestoreScript: string = '';
-  private auditState: IsolationAuditState = buildAuditState(buildPlaceholderProfile());
+  private auditState: IsolationAuditState = buildAuditState(buildPlaceholderProfile(), true);
+  /** P0-APP-3: last sanitize verdict; false keeps the audit card honest. */
+  private lastSanitizeClean: boolean = true;
   private switchProgress: ProfileSwitchProgress = buildIdleSwitchProgress();
 
   private proxySnapshot: ProxySnapshot = buildDefaultProxySnapshot();
@@ -515,9 +538,15 @@ export class AppCoordinator {
   private automationState: UiNetworkAutomationState =
     mapAutomationConfig(createDefaultAutomationConfig(), null);
   private networkEnv: UiNetworkEnv = buildOfflineEnv();
+  /** P0-APP-1: network key of the last gate-policy evaluation. */
+  private lastEvaluatedNetworkKey: string = '';
 
   private chainConfig: ChainAdvancedConfig = buildDefaultChainConfig();
   private filterConfig: NodeFilterConfig = defaultFilterConfig();
+  /** P2-APP-2: editable draft; never applied until saveFilterConfig(). */
+  private filterDraft: NodeFilterConfig = defaultFilterConfig();
+  /** P1-APP-2: plain rows backing the live chained pool. */
+  private chainedEligibleNames: Array<string> = [];
   private screeningProgress: ScreeningProgress = buildIdleScreeningProgress();
   private screeningActive: boolean = false;
   private screeningToken: CancellationToken | null = null;
@@ -610,6 +639,7 @@ export class AppCoordinator {
       this.settings = settings;
       this.chainConfig = settings.getCached().chainAdvanced;
       this.filterConfig = this.loadFilterConfig();
+      this.filterDraft = this.cloneFilterConfig(this.filterConfig);
 
       this.refreshProfiles();
       // P2-1 cold start: align the persistent cookie jar + document-start
@@ -672,9 +702,14 @@ export class AppCoordinator {
         });
       }
     } catch (err) {
-      CoreServices.logger.error(TAG, 'init failed: ' + this.errText(err));
-      this.initialized = true;
-      this.refreshGateView();
+      // P1-APP-14: keep the coordinator retryable. `initialized` stays false
+      // and `initStarted` is released so the gate overlay's 重试 can re-run
+      // init() from scratch instead of being stuck on a permanent failure.
+      const message: string = redactSensitiveText(this.errText(err));
+      CoreServices.logger.error(TAG, 'init failed: ' + message);
+      this.proxyGateError = '初始化失败：' + message;
+      this.proxyGateStatusText = '';
+      this.initStarted = false;
       this.publish();
     }
     // A notification tapped during cold start is replayed only now that the
@@ -686,6 +721,15 @@ export class AppCoordinator {
   private handleProxySnapshot(snap: ProxySnapshot): void {
     this.proxySnapshot = this.withActiveSubscription(snap);
     this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
+    // P0-APP-1: a network handoff can happen while the app is backgrounded /
+    // frozen. Re-arm the fail-closed requirement for the NEW network BEFORE
+    // projection, so a stale `proxyRequired === false` from the previous
+    // network can never open the gate on a mid-handoff snapshot.
+    const settings: ProxySettingsStore | null = this.settings;
+    if (settings !== null && this.networkEnv.networkKey !== this.lastEvaluatedNetworkKey) {
+      this.evaluateProxyRequirement(settings.getCached(), this.networkEnv);
+      this.lastEvaluatedNetworkKey = this.networkEnv.networkKey;
+    }
     this.automationState =
       mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
     this.autoSelecting = this.proxyManager.isAutoSelecting();
@@ -736,6 +780,9 @@ export class AppCoordinator {
     const measured: Map<string, number> = this.proxyManager.getMeasuredDelays();
     this.nodes = measured.size > 0
       ? applyDelaysToNodes(loadedNodes, measured) : loadedNodes.slice();
+    // P1-APP-2/P1-UI-10: live chained-pool membership for row badges and the
+    // single-ping eligibility gate. Empty outside CHAINED (fail closed).
+    this.chainedEligibleNames = this.proxyManager.getLiveChainedPlainNames();
     const subs: Subscriptions | null = this.subs;
     if (subs !== null) {
       this.subscriptions = subs.list().slice();
@@ -797,14 +844,14 @@ export class AppCoordinator {
         return;
       }
     }
-    // KEEP / automation disabled: the saved manual setting decides.
-    this.proxyRequired = settings.enabled && settings.mode !== ProxyMode.DIRECT;
-    this.targetMode = settings.mode;
-    // STRICT WEBSHARE CHAIN: a legacy persisted DIRECT/STANDARD (from the old
-    // disableInternal bug) must still display and boot as chained.
-    if (settings.chainAdvanced.enabled && this.proxyRequired) {
-      this.targetMode = ProxyMode.CHAINED;
-    }
+    // KEEP / automation disabled: the saved manual setting decides. P1-APP-12:
+    // an enabled proxy with a legacy DIRECT mode still requires a proxy
+    // (healing to STANDARD), and an enabled chain ALWAYS requires CHAINED —
+    // the old disableInternal bug must never boot plain 1-hop nodes.
+    const manual: ManualProxyRequirement = resolveManualProxyRequirement(settings.enabled,
+      settings.mode, settings.chainAdvanced.enabled);
+    this.proxyRequired = manual.required;
+    this.targetMode = manual.targetMode;
     // Offline with no saved intent: nothing to acquire.
     if (!env.online && !settings.enabled) {
       this.proxyRequired = false;
@@ -817,11 +864,24 @@ export class AppCoordinator {
       this.proxySnapshot, this.targetMode);
     this.proxyGateReady = view.ready;
     this.proxyGateStatusText = view.statusText;
-    this.proxyGateError = view.errorText;
+    // P2-APP-9: the runtime error may embed a subscription URL / secret token;
+    // redact it before it reaches the overlay text (and any toast).
+    this.proxyGateError = redactSensitiveText(view.errorText);
   }
 
   /** Gate overlay "重试连接": re-run automation or enable the manual proxy. */
   async retryProxyGate(): Promise<void> {
+    // P1-APP-14: a failed init() left the coordinator uninitialized (services
+    // / settings / proxy runtime missing). Re-run the whole bootstrap first;
+    // init() publishes the fresh state (and can itself fail retryably).
+    if (!this.initialized) {
+      const context: common.UIAbilityContext | null = this.context;
+      const uiContext: UIContext | null = this.uiContext;
+      if (context !== null && uiContext !== null) {
+        await this.init(context, uiContext);
+      }
+      return;
+    }
     // An explicit retry is a fresh acquisition request: the manual DIRECT
     // intent no longer applies, so the gate must be re-armed and verified.
     this.manualDirectIntent = false;
@@ -870,22 +930,31 @@ export class AppCoordinator {
       }
       return;
     }
-    // STARTING / STOPPING / ERROR: keep the current requirement (a boot in
-    // progress must stay gated).
+    // STARTING / STOPPING / ERROR: P0-APP-1 — never preserve a stale `false`.
+    // Any non-DIRECT mode keeps the gate CLOSED unless the user explicitly
+    // chose DIRECT (manualDirectIntent), so a boot/retry can never leak.
     if (mode !== ProxyMode.DIRECT) {
       this.targetMode = mode;
+      this.proxyRequired = transitionKeepsProxyRequired(mode, this.manualDirectIntent);
     }
   }
 
-  private refreshProfiles(): void {
+  /**
+   * Reload the profile list. P1-APP-5: a live incognito session is NOT in the
+   * repository and must never be clobbered by a routine refresh — only an
+   * explicit switch (`forceActive`) re-adopts the repository's active id.
+   */
+  private refreshProfiles(forceActive: boolean = false): void {
     const repo: ProfileRepository | null = this.repo;
     if (repo === null) {
       return;
     }
     try {
       this.profiles = repo.listProfiles();
-      this.activeProfile = repo.getActiveProfile();
-      this.auditState = buildAuditState(this.activeProfile);
+      if (forceActive || !this.activeProfile.isIncognito) {
+        this.activeProfile = repo.getActiveProfile();
+      }
+      this.auditState = buildAuditState(this.activeProfile, this.lastSanitizeClean);
     } catch (err) {
       CoreServices.logger.error(TAG, 'refreshProfiles failed: ' + this.errText(err));
     }
@@ -902,6 +971,11 @@ export class AppCoordinator {
     } catch (err) {
       return defaultFilterConfig();
     }
+  }
+
+  /** Deep copy of a filter config (draft and committed never alias). */
+  private cloneFilterConfig(config: NodeFilterConfig): NodeFilterConfig {
+    return JSON.parse(JSON.stringify(config)) as NodeFilterConfig;
   }
 
   private buildMountKey(): string {
@@ -942,24 +1016,42 @@ export class AppCoordinator {
     }
     await settings.loadAll();
     const chain: ChainAdvancedConfig = settings.getCached().chainAdvanced;
-    if (!chain.enabled || chain.landing.server.length === 0) {
+    // P0-PROXY-2: fail closed unless the chain AND the landing endpoint are
+    // complete. A half-configured landing can never ship a broken pool.
+    if (!chain.enabled) {
       return null;
     }
-    let secret: string = '';
-    try {
-      if (chain.landing.protocol === LandingProtocol.VLESS) {
-        if (chain.landing.uuidOrSecretEncrypted.length > 0) {
-          secret = await CoreServices.vault.decryptString(chain.landing.uuidOrSecretEncrypted);
-        }
-      } else if (chain.landing.passwordEncrypted.length > 0) {
-        secret = await CoreServices.vault.decryptString(chain.landing.passwordEncrypted);
-      }
-    } catch (err) {
-      // Never log the cipher payload or any secret material. A chain built
-      // with an empty password would be silently broken, so degrade to
-      // STANDARD routing (null injection) instead.
+    const landing: LandingExitConfig = chain.landing;
+    if (!landing.enabled || landing.server.trim().length === 0
+      || landing.port < 1 || landing.port > 65535) {
       CoreServices.logger.warn(TAG,
-        'landing secret decrypt failed; degrading to standard routing');
+        'chain landing incomplete; refusing to build a chain injection');
+      return null;
+    }
+    // P1-PROXY-9: VLESS/Trojan ALWAYS need their protocol secret; HTTP/SOCKS5
+    // need one only when a username is configured. An empty credential would
+    // produce a silently broken landing, so refuse to boot it.
+    // Field mapping: VLESS carries its UUID in uuidOrSecretEncrypted;
+    // Trojan/HTTP/SOCKS5 carry the password in passwordEncrypted.
+    const secretProtocol: boolean = landing.protocol === LandingProtocol.VLESS
+      || landing.protocol === LandingProtocol.TROJAN;
+    const secretRequired: boolean = secretProtocol || landing.username.length > 0;
+    const cipher: string = landing.protocol === LandingProtocol.VLESS
+      ? landing.uuidOrSecretEncrypted : landing.passwordEncrypted;
+    let secret: string = '';
+    if (cipher.length > 0) {
+      try {
+        secret = await CoreServices.vault.decryptString(cipher);
+      } catch (err) {
+        // Never log the cipher payload or any secret material.
+        CoreServices.logger.warn(TAG,
+          'landing secret decrypt failed; refusing to boot the chain');
+        return null;
+      }
+    }
+    if (secretRequired && secret.length === 0) {
+      CoreServices.logger.warn(TAG,
+        'landing secret missing for protocol ' + landing.protocol.toString());
       return null;
     }
     const filter: NodeFilterConfig = this.filterConfig;
@@ -969,17 +1061,36 @@ export class AppCoordinator {
       candidates.push(enrichNodeMetadata(rawNodes[i], filter));
     }
     const staticReport: StaticFilterReport = applyStaticFilters(candidates, filter);
-    const healthScores: Map<string, number> = new Map<string, number>();
+    // P2-PROXY-3: real live health scores + degraded hosts feed the composer,
+    // so the fallback order reflects measured latency instead of defaults.
+    const healthScores: Map<string, number> = this.proxyManager.getMeasuredDelays();
     const degradedHosts: Set<string> = new Set<string>();
     const output: ChainBuildOutput = buildChainedPool(staticReport.kept, chain, secret,
       healthScores, degradedHosts, this.proxySnapshot.activeNode);
+    // P0-PROXY-2: structural chain errors fail closed (ProxyManager must never
+    // boot a partially valid chain pool).
+    const fatalErrors: Array<string> = [];
+    for (let i = 0; i < output.validationIssues.length; i++) {
+      const issue: ChainValidationIssue = output.validationIssues[i];
+      if (issue.severity === 'error') {
+        fatalErrors.push(issue.message);
+      }
+    }
+    if (fatalErrors.length > 0) {
+      for (let i = 0; i < fatalErrors.length; i++) {
+        CoreServices.logger.warn(TAG, 'chain validation error: ' + fatalErrors[i]);
+      }
+      return null;
+    }
     const injection: ChainConfigInjection = {
       enabled: true,
       extraProxiesYaml: output.extraProxiesYaml,
       extraGroupsYaml: output.extraGroupsYaml,
       primaryExitGroupName: output.primaryExitGroupName,
       airportBypassDomains: output.airportBypassDomains,
-      rejectOverseasQuic: chain.rejectOverseasQuic
+      rejectOverseasQuic: chain.rejectOverseasQuic,
+      bypassAirportDomains: chain.bypassAirportDomains,
+      validationErrors: fatalErrors
     };
     return injection;
   }
@@ -1038,15 +1149,43 @@ export class AppCoordinator {
           (script: string): Promise<string> => this.runJs(script));
       }
       this.setSwitchProgress(SwitchProgressStage.WIPING, '正在清理 Web 沙箱…', targetId);
-      await this.wipeSandbox(isolator);
+      // P0-APP-3: a failed wipe ABORTS the switch BEFORE any target session
+      // is restored — restoring into a dirty sandbox would cross-link accounts.
+      const clean: boolean = await this.wipeSandbox(isolator);
+      this.lastSanitizeClean = clean;
+      if (!clean) {
+        this.auditState = buildAuditState(current, false);
+        this.setSwitchProgress(SwitchProgressStage.FAILED,
+          '清理失败，已中止切换以防账号串联', targetId);
+        this.toast('清理失败，已中止切换以防账号串联');
+        this.publish();
+        return;
+      }
       this.permissionCoordinator.resetSessionGrants();
+      // P1-APP-13: persist the new active id BEFORE restoring its vault. A
+      // crash between the two then resumes on the target (never on an old
+      // profile whose cookies were already wiped). On failure, re-wipe the
+      // sandbox and restore the previous active id so a half-switch cannot
+      // strand the app on a mismatched profile.
+      try {
+        await repo.setActiveProfileId(targetId);
+      } catch (err) {
+        await this.wipeSandbox(isolator);
+        try {
+          await repo.setActiveProfileId(current.id);
+        } catch (restoreErr) {
+          CoreServices.logger.error(TAG,
+            'failed to restore previous active profile: ' + this.errText(restoreErr));
+        }
+        // arkts-limited-throw: rethrow a typed Error, never the raw catch value.
+        throw err as Error;
+      }
       this.setSwitchProgress(SwitchProgressStage.RESTORING, '正在恢复目标账号会话…', targetId);
       const payload = await isolator.restoreProfileSession(targetId);
       this.pendingStorageRestoreScript = payload !== null
         ? isolator.buildStorageRestoreScript(payload.storage) : '';
       this.setSwitchProgress(SwitchProgressStage.REMOUNTING, '正在切换美区指纹并重载…', targetId);
-      await repo.setActiveProfileId(targetId);
-      this.refreshProfiles();
+      this.refreshProfiles(true);
       // New account: per-session throttles and the title baseline must not
       // leak across profiles.
       this.notificationThrottle.reset();
@@ -1101,11 +1240,22 @@ export class AppCoordinator {
           (script: string): Promise<string> => this.runJs(script));
       }
       this.setSwitchProgress(SwitchProgressStage.WIPING, '正在清理 Web 沙箱…', 'incognito');
-      await this.wipeSandbox(isolator);
+      // P0-APP-3: never open an incognito session on top of a dirty sandbox
+      // (its whole promise is that nothing of the previous account survives).
+      const clean: boolean = await this.wipeSandbox(isolator);
+      this.lastSanitizeClean = clean;
+      if (!clean) {
+        this.auditState = buildAuditState(current, false);
+        this.setSwitchProgress(SwitchProgressStage.FAILED,
+          '清理失败，已中止切换以防账号串联', 'incognito');
+        this.toast('清理失败，已中止无痕会话以防账号串联');
+        this.publish();
+        return;
+      }
       this.permissionCoordinator.resetSessionGrants();
       const ephemeral: MuseAccountProfile = repo.createEphemeralIncognitoProfile();
       this.activeProfile = ephemeral;
-      this.auditState = buildAuditState(ephemeral);
+      this.auditState = buildAuditState(ephemeral, this.lastSanitizeClean);
       this.pendingStorageRestoreScript = '';
       this.rebuildDocumentStartScripts();
       this.webMountKey = this.buildMountKey();
@@ -1137,7 +1287,10 @@ export class AppCoordinator {
     this.refreshProfiles();
     if (this.activeProfile.id === profileId) {
       this.activeProfile = updated;
-      this.auditState = buildAuditState(updated);
+      this.auditState = buildAuditState(updated, this.lastSanitizeClean);
+      // P1-APP-3 follow-up: a remount for a NEW fingerprint must never replay
+      // a storage snapshot captured during a previous account switch.
+      this.pendingStorageRestoreScript = '';
       this.rebuildDocumentStartScripts();
       this.webMountKey = this.buildMountKey();
     }
@@ -1157,7 +1310,10 @@ export class AppCoordinator {
     this.refreshProfiles();
     if (this.activeProfile.id === profileId) {
       this.activeProfile = updated;
-      this.auditState = buildAuditState(updated);
+      this.auditState = buildAuditState(updated, this.lastSanitizeClean);
+      // P1-APP-3 follow-up: a remount for a NEW fingerprint must never replay
+      // a storage snapshot captured during a previous account switch.
+      this.pendingStorageRestoreScript = '';
       this.rebuildDocumentStartScripts();
       this.webMountKey = this.buildMountKey();
     }
@@ -1180,7 +1336,29 @@ export class AppCoordinator {
     if (repo === null) {
       return;
     }
+    const isActive: boolean = this.activeProfile.id === profileId;
+    const isolator: SessionIsolator | null = this.isolator;
+    // P1-APP-4: clearing the ACTIVE profile's session must also wipe the live
+    // Web sandbox — otherwise the cleared cookies/vault would still be live
+    // in the running web host. A failed wipe aborts the clear.
+    if (isActive && isolator !== null) {
+      const clean: boolean = await this.wipeSandbox(isolator);
+      this.lastSanitizeClean = clean;
+      if (!clean) {
+        this.auditState = buildAuditState(this.activeProfile, false);
+        this.toast('清理失败，已中止清空会话');
+        this.publish();
+        return;
+      }
+    }
     await repo.clearVault(profileId);
+    if (isActive) {
+      // Nothing may re-seed the wiped session: drop the switch-time storage
+      // replay, rebuild the document-start scripts and remount the web host.
+      this.pendingStorageRestoreScript = '';
+      this.rebuildDocumentStartScripts();
+      this.webMountKey = this.buildMountKey();
+    }
     this.refreshProfiles();
     this.toast('账号会话已清空');
     this.publish();
@@ -1266,7 +1444,8 @@ export class AppCoordinator {
     this.syncBackgroundKeeper(this.proxySnapshot.state);
     this.publish();
     if (enable && !ok) {
-      this.toast('代理启动失败：' + this.proxySnapshot.lastError);
+      // P2-APP-9: runtime errors may embed URLs / tokens — redact first.
+      this.toast('代理启动失败：' + redactSensitiveText(this.proxySnapshot.lastError));
     }
   }
 
@@ -1304,6 +1483,13 @@ export class AppCoordinator {
       this.toast('请先开启代理再测速');
       return;
     }
+    // P1-APP-2: in CHAINED mode only live-pool members are probeable. A row
+    // outside the pool is refused BEFORE any probe, so a meaningless -1 is
+    // never recorded (and mirrored onto an innocent plain row).
+    if (!isChainedProbeEligible(this.proxySnapshot.mode, this.chainedEligibleNames, nodeName)) {
+      this.toast('该节点不在当前 60 链式候选池中');
+      return;
+    }
     this.pingingNodeName = nodeName;
     this.publish();
     let delay: number = -1;
@@ -1328,9 +1514,13 @@ export class AppCoordinator {
       this.toast('请先开启代理再测速');
       return;
     }
-    // Probe the REAL 60-candidate pool spread across every airport (not just
-    // the first N visible rows), so 测速 covers the whole fallback pool.
-    const names: Array<string> = prioritizeAutoSelectNodes(this.nodes, BATCH_PING_LIMIT);
+    // P1-APP-2: probe the SAME live targets the runtime uses. In CHAINED mode
+    // these are the real 2-hop `Webshare | ...` chains (ProxyManager.pingNode
+    // maps the results back onto the plain rows); otherwise the prioritized
+    // 60-candidate pool spread across every airport.
+    const probeTargets: Array<string> = await this.proxyManager.getProbeTargets();
+    const names: Array<string> = probeTargets.length > BATCH_PING_LIMIT
+      ? probeTargets.slice(0, BATCH_PING_LIMIT) : probeTargets;
     if (names.length === 0) {
       this.toast('暂无可测速节点');
       return;
@@ -1580,6 +1770,30 @@ export class AppCoordinator {
       mapAutomationConfig(config, this.proxyManager.getLastAutomationDecision());
     this.refreshGateView();
     this.publish();
+    // P1-APP-6: an automation edit can flip the requirement ON while the
+    // kernel is idle. Kick the acquisition NOW so the fail-closed gate never
+    // spins forever waiting for a runtime that nobody started.
+    if (this.proxyRequired && !this.manualDirectIntent &&
+      this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+      this.kickProxyAcquisition();
+    }
+  }
+
+  /** P1-APP-6: fire-and-forget boot of the just-required proxy/chain. */
+  private kickProxyAcquisition(): void {
+    const acquisition: Promise<void> = this.automationConfig.enabled
+      ? this.proxyManager.applyAutomationNow().then((): void => {
+      })
+      : this.proxyManager.enable().then((): void => {
+      });
+    acquisition.then((): void => {
+      this.refreshProxyData();
+      this.syncProxyRequirementFromRuntime();
+      this.refreshGateView();
+      this.publish();
+    }).catch((err: Object): void => {
+      CoreServices.logger.warn(TAG, 'proxy acquisition kick failed: ' + this.errText(err));
+    });
   }
 
   private cloneAutomationState(state: UiNetworkAutomationState): UiNetworkAutomationState {
@@ -1741,7 +1955,9 @@ export class AppCoordinator {
   }
 
   updateFilterConfigDraft(config: NodeFilterConfig): void {
-    this.filterConfig = config;
+    // P2-APP-2: draft only. The committed `filterConfig` (which feeds the
+    // chain pool and screening) changes ONLY through saveFilterConfig().
+    this.filterDraft = this.cloneFilterConfig(config);
     this.publish();
   }
 
@@ -1766,9 +1982,21 @@ export class AppCoordinator {
     this.publish();
     try {
       const next: ChainAdvancedConfig = this.cloneChainConfig(config);
+      // P2-APP-3: an enabled chain with an incomplete landing endpoint can
+      // never boot; reject the save instead of persisting a config that the
+      // fail-closed injection gate will refuse later.
+      if (!chainLandingComplete(next)) {
+        this.chainError = '落地配置不完整，请填写落地服务器与端口后再保存';
+        this.toast(this.chainError);
+        return;
+      }
       let plain: string = newPlainSecret;
+      // VLESS keeps its UUID in uuidOrSecretEncrypted; Trojan/HTTP/SOCKS5 keep
+      // the password in passwordEncrypted (the exact fields buildChainInjection
+      // decrypts, and the mapping existing persisted configs already use).
+      const vlessSecret: boolean = next.landing.protocol === LandingProtocol.VLESS;
       if (plain.length === 0) {
-        plain = next.landing.protocol === LandingProtocol.VLESS
+        plain = vlessSecret
           ? next.landing.uuidOrSecretEncrypted : next.landing.passwordEncrypted;
       }
       if (plain.startsWith(HUKS_PAYLOAD_PREFIX)) {
@@ -1776,7 +2004,7 @@ export class AppCoordinator {
       }
       if (plain.length > 0) {
         const cipher: string = await CoreServices.vault.encryptString(plain);
-        if (next.landing.protocol === LandingProtocol.VLESS) {
+        if (vlessSecret) {
           next.landing.uuidOrSecretEncrypted = cipher;
           // The draft may have mirrored plaintext into the unused field.
           next.landing.passwordEncrypted = '';
@@ -1785,17 +2013,28 @@ export class AppCoordinator {
           next.landing.uuidOrSecretEncrypted = '';
         }
       }
+      // P2-APP-3: skip the kernel restart when nothing actually changed
+      // (saving the same draft twice must not drop live connections).
+      const persisted: ChainAdvancedConfig = settings.getCached().chainAdvanced;
+      const unchanged: boolean = chainConfigsEqual(persisted, next);
       await settings.saveChainAdvanced(next);
       this.chainConfig = next;
       const wasRunning: boolean = this.proxyManager.getSnapshot().state === ProxyRuntimeState.RUNNING;
       const previousMode: ProxyMode = this.proxySnapshot.mode;
       const nextMode: ProxyMode = next.enabled ? ProxyMode.CHAINED : ProxyMode.STANDARD;
       await this.proxyManager.setMode(nextMode);
-      if (wasRunning && previousMode === nextMode) {
-        await this.proxyManager.restartIfRunning();
+      let restarted: boolean = true;
+      if (wasRunning && previousMode === nextMode && !unchanged) {
+        restarted = await this.proxyManager.restartIfRunning();
       }
       this.refreshProxyData();
-      this.toast('链式配置已保存');
+      if (restarted) {
+        this.toast('链式配置已保存');
+      } else {
+        // The kernel is owned by another lifecycle op; the config IS saved,
+        // but the live pool still runs the old one.
+        this.toast('配置已保存，重启被占用，请稍后重试');
+      }
     } catch (err) {
       this.chainError = '保存失败：' + this.errText(err);
       this.toast(this.chainError);
@@ -1832,8 +2071,38 @@ export class AppCoordinator {
   // smart screening
   // --------------------------------------------------------------------------
 
+  /**
+   * P1-APP-2: map live chain targets onto typed screening candidates.
+   * Each candidate keeps its backing pool node's metadata (type / region /
+   * airport) while carrying the chain name the kernel actually selects.
+   * Targets without a backing pool node are dropped (fail closed).
+   */
+  private buildChainedScreeningInputs(targets: Array<string>): Array<ProxyNode> {
+    const indexes = buildNodeLookupIndexes(this.proxyManager.getLoadedNodes());
+    const out: Array<ProxyNode> = [];
+    for (let i = 0; i < targets.length; i++) {
+      const front: ProxyNode | undefined = resolveFrontNodeForCandidate(targets[i],
+        indexes.byName, indexes.byAirportLabel, indexes.byLabel);
+      if (front === undefined) {
+        continue;
+      }
+      const candidate: ProxyNode = copyProxyNode(front);
+      candidate.name = targets[i];
+      candidate.delayMs = 0;
+      candidate.alive = false;
+      out.push(candidate);
+    }
+    return out;
+  }
+
   async startSmartScreening(): Promise<void> {
     if (this.screeningActive) {
+      return;
+    }
+    // P1-APP-2: every screening phase probes the live kernel. A stopped
+    // runtime would fail every probe and wrongly mark the whole pool dead.
+    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+      this.toast('请先开启代理再筛查');
       return;
     }
     this.screeningActive = true;
@@ -1867,8 +2136,18 @@ export class AppCoordinator {
       DEFAULT_CONCURRENCY);
     const previous: Array<ProxyNode> = [];
     try {
-      const report: ScreeningReport =
-        await pipeline.run(this.proxyManager.getLoadedNodes().slice(), previous);
+      // P1-APP-2: CHAINED mode screens the live landing-chain targets (the
+      // real 2-hop routes), never the plain 1-hop subscription names.
+      let inputs: Array<ProxyNode> = this.proxyManager.getLoadedNodes().slice();
+      if (this.proxySnapshot.mode === ProxyMode.CHAINED) {
+        const targets: Array<string> = await this.proxyManager.getProbeTargets();
+        inputs = this.buildChainedScreeningInputs(targets);
+        if (inputs.length === 0) {
+          this.filterError = '链式候选池尚未就绪，请稍后再试';
+          return;
+        }
+      }
+      const report: ScreeningReport = await pipeline.run(inputs, previous);
       if (report.cancelled) {
         this.screeningProgress = buildIdleScreeningProgress();
       } else {
@@ -1939,10 +2218,18 @@ export class AppCoordinator {
       return;
     }
     const topNode: string = report.evaluated[0].node.name;
-    await this.proxyManager.selectNode(this.proxySnapshot.activeGroup, topNode);
+    // P1-APP-2: only claim success when the kernel really accepted the
+    // selection. On failure the pending report is kept so the user can retry.
+    const applied: boolean =
+      await this.proxyManager.selectNode(this.proxySnapshot.activeGroup, topNode);
+    this.refreshProxyData();
+    if (!applied) {
+      this.toast('应用筛查结果失败，请稍后重试');
+      this.publish();
+      return;
+    }
     this.hasPendingScreeningResult = false;
     this.screeningReport = null;
-    this.refreshProxyData();
     this.toast('已应用筛查结果：' + topNode);
     this.publish();
   }
@@ -1952,8 +2239,13 @@ export class AppCoordinator {
     this.filterError = '';
     this.publish();
     try {
-      await CoreServices.prefs.putString(FILTER_CONFIG_JSON, JSON.stringify(config));
-      this.filterConfig = config;
+      this.filterDraft = this.cloneFilterConfig(config);
+      const committed: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
+      await CoreServices.prefs.putString(FILTER_CONFIG_JSON, JSON.stringify(committed));
+      this.filterConfig = committed;
+      // The committed filter participates in chain building / screening, and
+      // a RUNNING kernel embeds it at config-build time: apply it live.
+      await this.restartIfRunning();
       this.toast('筛选配置已保存');
     } catch (err) {
       this.filterError = '保存失败：' + this.errText(err);
@@ -2238,6 +2530,13 @@ export class AppCoordinator {
 
   loadUrl(url: string): void {
     if (url.length === 0) {
+      return;
+    }
+    // P2-APP-20: during a profile switch the live controller belongs to the
+    // OLD profile and is about to be destroyed/remounted. Stash the URL; the
+    // post-switch attachController() replays it on the NEW controller.
+    if (this.switching) {
+      this.pendingRouteUrl = url;
       return;
     }
     const controller: webview.WebviewController | null = this.controller;
@@ -2583,6 +2882,24 @@ export class AppCoordinator {
     // providers. Both are fire-and-forget and never block the page show.
     this.healKernelOnForeground();
     this.maybeAutoUpdateSubscriptions();
+    // P0-APP-1: a network handoff that happened while the app was backgrounded
+    // or frozen must be enforced IMMEDIATELY on foreground. applyAutomationNow
+    // re-evaluates the CURRENT network and (re)boots the proxy/chain, then the
+    // requirement is re-armed before any web request can leave.
+    if (this.initialized && this.automationConfig.enabled) {
+      this.proxyManager.applyAutomationNow().then((): void => {
+        this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
+        this.automationState =
+          mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
+        this.refreshProxyData();
+        this.syncProxyRequirementFromRuntime();
+        this.refreshGateView();
+        this.publish();
+      }).catch((err: Object): void => {
+        CoreServices.logger.warn(TAG,
+          'foreground automation apply failed: ' + this.errText(err));
+      });
+    }
   }
 
   onPageHide(): void {
@@ -2617,6 +2934,9 @@ export class AppCoordinator {
    */
   dispose(): void {
     this.disposed = true;
+    // P2-APP-19: release the global NetworkWatcher callback. A page rebuild
+    // must never leave a dead coordinator reacting to network changes.
+    this.proxyManager.stopNetworkWatcher();
     if (this.downloadProgressListener !== null) {
       emitter.off<number>(DOWNLOAD_PROGRESS_EVENT, this.downloadProgressListener);
       this.downloadProgressListener = null;
@@ -2661,6 +2981,8 @@ export class AppCoordinator {
       networkEnv: this.networkEnv,
       chainConfig: this.chainConfig,
       filterConfig: this.filterConfig,
+      filterDraft: this.filterDraft,
+      chainedEligibleNames: this.chainedEligibleNames,
       screeningProgress: this.screeningProgress,
       screeningActive: this.screeningActive,
       hasPendingScreeningResult: this.hasPendingScreeningResult,

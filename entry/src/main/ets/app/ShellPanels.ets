@@ -13,6 +13,7 @@ import {
 import {
   ChainAdvancedConfig,
   NodeFilterConfig,
+  ProxyMode,
   ProxyRuntimeState
 } from '../contracts/ProxyContracts';
 import { UiWifiSsidRule } from '../ui/proxy/ProxyUiModels';
@@ -37,6 +38,7 @@ import { handleShowFileSelector } from '../web/WebFileChooser';
 import { MuseWebHost } from '../web/MuseWebHost';
 import { MUSE_HOME_URL } from '../core/constants/AppConfig';
 import { AppCoordinator, AppUiSnapshot, buildDefaultAppUiSnapshot } from './AppCoordinator';
+import { isOAuthPopupTarget } from './CoordinatorHelpers';
 
 /** Account tab host: profile list, isolation audit, switch progress. */
 @Component
@@ -114,6 +116,11 @@ export struct ProxyTabHost {
       purityEntries: this.ui.purityEntries,
       automationState: this.ui.automationState,
       networkEnv: this.ui.networkEnv,
+      // P1-UI-10/P1-UI-11: live chained-pool membership + mode so node rows
+      // badge the ~60 pool members and the explorer can refuse outside taps.
+      chainedEligibleNames: this.ui.chainedEligibleNames,
+      isChainedMode: this.ui.proxySnapshot.mode === ProxyMode.CHAINED
+        || this.ui.chainConfig.enabled,
       onToggleProxy: (): void => {
         this.coordinator?.toggleProxy(
           this.ui.proxySnapshot.state !== ProxyRuntimeState.RUNNING);
@@ -175,7 +182,8 @@ export struct AdvancedTabHost {
       attribution: this.ui.proxySnapshot.attribution,
       currentMode: this.ui.proxySnapshot.mode,
       transitCandidates: this.ui.nodes,
-      filterConfig: this.ui.filterConfig,
+      // P2-APP-2: the editor sees the DRAFT; only 保存 commits it.
+      filterConfig: this.ui.filterDraft,
       screeningProgress: this.ui.screeningProgress,
       screeningActive: this.ui.screeningActive,
       hasPendingResult: this.ui.hasPendingScreeningResult,
@@ -183,6 +191,8 @@ export struct AdvancedTabHost {
       filterSaving: this.ui.filterSaving,
       chainError: this.ui.chainError,
       filterError: this.ui.filterError,
+      // P0-UI-1: the attribution probe is only meaningful on a live kernel.
+      proxyRunning: this.ui.proxySnapshot.state === ProxyRuntimeState.RUNNING,
       onChainToggle: (enabled: boolean): void => {
         this.coordinator?.setChainEnabled(enabled);
       },
@@ -192,8 +202,12 @@ export struct AdvancedTabHost {
       onChainConfigChange: (config: ChainAdvancedConfig): void => {
         this.coordinator?.updateChainConfigDraft(config);
       },
-      onChainSave: (): void => {
-        this.coordinator?.saveChainConfig(this.ui.chainConfig, '');
+      // P0-UI-2: persist the EXACT config the card just emitted (a zero-arg
+      // call falls back to the host draft) so a typed landing secret is not
+      // dropped between the editor and the save.
+      onChainSave: (config?: ChainAdvancedConfig): void => {
+        this.coordinator?.saveChainConfig(
+          config !== undefined ? config : this.ui.chainConfig, '');
       },
       onStartScreening: (): void => {
         this.coordinator?.startSmartScreening();
@@ -208,7 +222,7 @@ export struct AdvancedTabHost {
         this.coordinator?.updateFilterConfigDraft(config);
       },
       onFilterSave: (): void => {
-        this.coordinator?.saveFilterConfig(this.ui.filterConfig);
+        this.coordinator?.saveFilterConfig(this.ui.filterDraft);
       }
     })
   }
@@ -307,6 +321,8 @@ export struct ControlHubModalHost {
       activeProfile: this.ui.activeProfile,
       proxySnapshot: this.ui.proxySnapshot,
       webLoadState: this.webLoadState,
+      // P0-UI-1: the hub header must show the strict chain state.
+      chainConfigured: this.ui.chainConfig.enabled,
       isDark: this.isDark,
       currentTab: this.currentTab,
       surfaceWidthVp: this.surfaceWidthVp,
@@ -536,78 +552,17 @@ interface PopupVisibilityEvent {
 }
 
 /**
- * Host markers that identify a genuine OAuth/SSO popup. Such a window may
- * call window.opener / postMessage, so it MUST keep its opener controller
- * bound; releasing it would break the sign-in handshake.
- */
-const OAUTH_POPUP_HOST_MARKERS: Array<string> = [
-  'accounts.google.com',
-  'appleid.apple.com',
-  'facebook.com',
-  'meta.com',
-  'github.com',
-  'login.microsoftonline.com',
-  'auth.muse.ai',
-  'oauth'
-];
-
-/** Lowercased hostname of a URL, without userinfo, port, path or query. */
-function extractPopupHost(lowerUrl: string): string {
-  const schemeEnd: number = lowerUrl.indexOf('://');
-  if (schemeEnd < 0) {
-    return '';
-  }
-  let rest: string = lowerUrl.substring(schemeEnd + 3);
-  const slash: number = rest.indexOf('/');
-  if (slash >= 0) {
-    rest = rest.substring(0, slash);
-  }
-  const question: number = rest.indexOf('?');
-  if (question >= 0) {
-    rest = rest.substring(0, question);
-  }
-  const hash: number = rest.indexOf('#');
-  if (hash >= 0) {
-    rest = rest.substring(0, hash);
-  }
-  const at: number = rest.lastIndexOf('@');
-  if (at >= 0) {
-    rest = rest.substring(at + 1);
-  }
-  const colon: number = rest.indexOf(':');
-  if (colon >= 0) {
-    rest = rest.substring(0, colon);
-  }
-  return rest;
-}
-
-/**
- * True when a window.open target needs its opener left bound: empty /
- * about:blank windows (the opener script writes the document) and known
- * OAuth/SSO endpoints. Plain http(s) article links return false — the host
- * releases the opener with setWebController(null) and the in-app browser
- * sheet loads the URL itself, which can never deadlock OnWindowNew.
+ * P2-APP-11: true when a window.open target needs its opener left bound:
+ * empty / about:blank windows (the opener script writes the document) and
+ * genuine OAuth/SSO hosts. Matching is EXACT host or dot-boundary suffix, so
+ * `accounts.google.com.evil.com` / `github.com.evil.com` can never keep an
+ * opener; the bare `oauth` substring only counts on a MUSE host's path.
+ * Plain http(s) article links return false — the host releases the opener
+ * with setWebController(null) and the in-app browser sheet loads the URL
+ * itself, which can never deadlock OnWindowNew.
  */
 export function isOAuthPopupUrl(rawUrl: string): boolean {
-  const trimmed: string = rawUrl.trim();
-  if (trimmed.length === 0) {
-    return true;
-  }
-  const lower: string = trimmed.toLowerCase();
-  if (lower.startsWith('about:')) {
-    return true;
-  }
-  // OAuth flows may live on any path/host (e.g. muse.ai/oauth/...).
-  if (lower.indexOf('oauth') >= 0) {
-    return true;
-  }
-  const host: string = extractPopupHost(lower);
-  for (let i = 0; i < OAUTH_POPUP_HOST_MARKERS.length; i++) {
-    if (host.indexOf(OAUTH_POPUP_HOST_MARKERS[i]) >= 0) {
-      return true;
-    }
-  }
-  return false;
+  return isOAuthPopupTarget(rawUrl);
 }
 
 function emptyMenuActions(): ContextMenuActions {
@@ -727,7 +682,22 @@ export struct MuseWebHostPanel {
     this.oauthUrl = targetUrl;
     this.oauthLoadOnAttach = false;
     this.oauthKey = 'oauth_' + Date.now().toString();
-    handler.setWebController(controller);
+    // P2-APP-11: a dead/abandoned renderer can throw here. Never let that
+    // leave a half-open sheet or a dangling handler — release the handler and
+    // close the sheet instead.
+    try {
+      handler.setWebController(controller);
+    } catch (err) {
+      try {
+        handler.setWebController(null);
+      } catch (releaseErr) {
+        // The handler is already gone; nothing left to release.
+      }
+      this.oauthVisible = false;
+      this.oauthKey = '';
+      this.onOverlayChange(false);
+      return;
+    }
     this.oauthVisible = true;
     this.onOverlayChange(true);
   }

@@ -1,0 +1,275 @@
+/**
+ * AuditWave2Wiring.test.ets — Stage 2 AppCoordinator / ShellPanels wiring.
+ *
+ * Pins the pure decisions added by the Stage 2 integration pass:
+ *  - resolveManualProxyRequirement: a legacy `enabled=true + mode=DIRECT`
+ *    with an enabled chain heals to CHAINED (and stays REQUIRED), so the
+ *    strict Webshare chain can never boot plain 1-hop airport nodes.
+ *  - transitionKeepsProxyRequired: STARTING / STOPPING / ERROR must never
+ *    preserve a stale `false`; the gate stays closed unless the user chose
+ *    DIRECT.
+ *  - chainLandingComplete / chainConfigsEqual: save-time validation and the
+ *    "identical config skips the kernel restart" rule.
+ *  - isChainedProbeEligible: a plain row outside the live 60-chain pool is
+ *    refused before any probe records a meaningless -1.
+ *  - isOAuthPopupTarget: exact host / dot-boundary suffix matching; the bare
+ *    `oauth` substring only counts on a Muse host's path.
+ *
+ * Pure logic only: no Kit API, no device, no network.
+ *
+ * Mirrored pair: entry/src/test/AuditWave2Wiring.test.ets and
+ * entry/src/ohosTest/ets/test/AuditWave2Wiring.test.ets — keep both in sync;
+ * only the import paths differ.
+ */
+
+import { describe, it, expect } from '@ohos/hypium';
+import {
+  ChainAdvancedConfig,
+  HopAttributionResult,
+  HopAttributionStatus,
+  LandingExitConfig,
+  LandingProtocol,
+  ProxyMode,
+  ProxyRuntimeState,
+  ProxySnapshot,
+  ProxyTraffic,
+  TransitSelectionMode
+} from '../main/ets/contracts/ProxyContracts';
+import {
+  chainConfigsEqual,
+  chainLandingComplete,
+  isChainedProbeEligible,
+  isOAuthPopupTarget,
+  ManualProxyRequirement,
+  resolveManualProxyRequirement,
+  transitionKeepsProxyRequired
+} from '../main/ets/app/CoordinatorHelpers';
+import { computeProxyGateView, ProxyGateView } from '../main/ets/proxy/core/ProxyRecoveryPolicy';
+
+function makeLanding(enabled: boolean, server: string, port: number,
+  protocol: LandingProtocol): LandingExitConfig {
+  const landing: LandingExitConfig = {
+    enabled: enabled,
+    name: 'webshare',
+    protocol: protocol,
+    server: server,
+    port: port,
+    username: '',
+    passwordEncrypted: '',
+    uuidOrSecretEncrypted: '',
+    sni: '',
+    skipCertVerify: false
+  };
+  return landing;
+}
+
+function makeChain(enabled: boolean, landing: LandingExitConfig): ChainAdvancedConfig {
+  const chain: ChainAdvancedConfig = {
+    enabled: enabled,
+    transitMode: TransitSelectionMode.AUTO_FALLBACK_POOL,
+    pinnedTransitNode: '',
+    landing: landing,
+    probeTransitSeparately: true,
+    consecutiveFailThreshold: 3,
+    switchCooldownSeconds: 180,
+    fallbackPoolSize: 60,
+    maxSlotsPerSharedHost: 4,
+    strictProtocolGate: true,
+    rejectOverseasQuic: true,
+    bypassAirportDomains: true
+  };
+  return chain;
+}
+
+function emptyTraffic(): ProxyTraffic {
+  const traffic: ProxyTraffic = {
+    uploadBytes: 0,
+    downloadBytes: 0,
+    activeConnections: 0
+  };
+  return traffic;
+}
+
+function emptyAttribution(): HopAttributionResult {
+  const attribution: HopAttributionResult = {
+    status: HopAttributionStatus.UNKNOWN,
+    chainDelayMs: -1,
+    frontDelayMs: -1,
+    overheadMs: -1,
+    activeChainName: '',
+    activeFrontName: '',
+    checkedAt: 0
+  };
+  return attribution;
+}
+
+function gateSnapshot(state: ProxyRuntimeState, mode: ProxyMode): ProxySnapshot {
+  const snapshot: ProxySnapshot = {
+    state: state,
+    mode: mode,
+    activeSubscriptionId: '',
+    activeGroup: 'Muse · 链式出口',
+    activeNode: '',
+    activeDelayMs: -1,
+    mixedPort: 17890,
+    controllerPort: 19090,
+    traffic: emptyTraffic(),
+    attribution: emptyAttribution(),
+    lastError: '出口不可用',
+    verifiedExitReady: false,
+    gateReason: ''
+  };
+  return snapshot;
+}
+
+export default function auditWave2WiringTest() {
+  describe('auditWave2Wiring', () => {
+    describe('resolveManualProxyRequirement', () => {
+      it('healsLegacyDirectWhenTheChainIsEnabled', 0, () => {
+        // P1-APP-12: the old disableInternal bug persisted DIRECT while the
+        // user had an enabled Webshare chain. It must stay REQUIRED + CHAINED.
+        const healed: ManualProxyRequirement =
+          resolveManualProxyRequirement(true, ProxyMode.DIRECT, true);
+        expect(healed.required).assertTrue();
+        expect(healed.targetMode).assertEqual(ProxyMode.CHAINED);
+      });
+
+      it('enabledStandardBootsStandard', 0, () => {
+        const standard: ManualProxyRequirement =
+          resolveManualProxyRequirement(true, ProxyMode.STANDARD, false);
+        expect(standard.required).assertTrue();
+        expect(standard.targetMode).assertEqual(ProxyMode.STANDARD);
+      });
+
+      it('enabledChainedBootsChained', 0, () => {
+        const chained: ManualProxyRequirement =
+          resolveManualProxyRequirement(true, ProxyMode.CHAINED, false);
+        expect(chained.required).assertTrue();
+        expect(chained.targetMode).assertEqual(ProxyMode.CHAINED);
+      });
+
+      it('disabledProxyIsIntentionalDirect', 0, () => {
+        const off: ManualProxyRequirement =
+          resolveManualProxyRequirement(false, ProxyMode.CHAINED, true);
+        expect(off.required).assertFalse();
+        expect(off.targetMode).assertEqual(ProxyMode.DIRECT);
+      });
+    });
+
+    describe('transitionKeepsProxyRequired', () => {
+      it('startingAndErrorKeepTheGateClosed', 0, () => {
+        // P0-APP-1: a stale `false` must never survive a transitional state.
+        expect(transitionKeepsProxyRequired(ProxyMode.CHAINED, false)).assertTrue();
+        expect(transitionKeepsProxyRequired(ProxyMode.STANDARD, false)).assertTrue();
+        const starting: ProxyGateView = computeProxyGateView(true,
+          transitionKeepsProxyRequired(ProxyMode.CHAINED, false),
+          gateSnapshot(ProxyRuntimeState.STARTING, ProxyMode.CHAINED), ProxyMode.CHAINED);
+        expect(starting.ready).assertFalse();
+        const error: ProxyGateView = computeProxyGateView(true,
+          transitionKeepsProxyRequired(ProxyMode.STANDARD, false),
+          gateSnapshot(ProxyRuntimeState.ERROR, ProxyMode.STANDARD), ProxyMode.STANDARD);
+        expect(error.ready).assertFalse();
+        expect(error.errorText).assertEqual('出口不可用');
+      });
+
+      it('manualDirectAndDirectModeStayOpen', 0, () => {
+        expect(transitionKeepsProxyRequired(ProxyMode.CHAINED, true)).assertFalse();
+        expect(transitionKeepsProxyRequired(ProxyMode.DIRECT, false)).assertFalse();
+      });
+    });
+
+    describe('chainLandingComplete', () => {
+      it('disabledChainNeedsNoLanding', 0, () => {
+        const off: ChainAdvancedConfig =
+          makeChain(false, makeLanding(false, '', 0, LandingProtocol.VLESS));
+        expect(chainLandingComplete(off)).assertTrue();
+      });
+
+      it('acceptsACompleteLanding', 0, () => {
+        const ok: ChainAdvancedConfig =
+          makeChain(true, makeLanding(true, 'land.example.com', 443, LandingProtocol.VLESS));
+        expect(chainLandingComplete(ok)).assertTrue();
+      });
+
+      it('rejectsMissingServerPortOrDisabledLanding', 0, () => {
+        expect(chainLandingComplete(
+          makeChain(true, makeLanding(true, '', 443, LandingProtocol.VLESS)))).assertFalse();
+        expect(chainLandingComplete(
+          makeChain(true, makeLanding(true, 'land.example.com', 0, LandingProtocol.VLESS))))
+          .assertFalse();
+        expect(chainLandingComplete(
+          makeChain(true, makeLanding(true, 'land.example.com', 70000, LandingProtocol.VLESS))))
+          .assertFalse();
+        expect(chainLandingComplete(
+          makeChain(true, makeLanding(false, 'land.example.com', 443, LandingProtocol.VLESS))))
+          .assertFalse();
+      });
+    });
+
+    describe('chainConfigsEqual', () => {
+      it('identicalConfigsSkipTheRestart', 0, () => {
+        const a: ChainAdvancedConfig =
+          makeChain(true, makeLanding(true, 'land.example.com', 443, LandingProtocol.TROJAN));
+        const b: ChainAdvancedConfig = JSON.parse(JSON.stringify(a)) as ChainAdvancedConfig;
+        expect(chainConfigsEqual(a, b)).assertTrue();
+      });
+
+      it('detectsMeaningfulChanges', 0, () => {
+        const a: ChainAdvancedConfig =
+          makeChain(true, makeLanding(true, 'land.example.com', 443, LandingProtocol.TROJAN));
+        const b: ChainAdvancedConfig = JSON.parse(JSON.stringify(a)) as ChainAdvancedConfig;
+        b.enabled = false;
+        expect(chainConfigsEqual(a, b)).assertFalse();
+        const c: ChainAdvancedConfig = JSON.parse(JSON.stringify(a)) as ChainAdvancedConfig;
+        c.landing.port = 8443;
+        expect(chainConfigsEqual(a, c)).assertFalse();
+      });
+    });
+
+    describe('isChainedProbeEligible', () => {
+      const eligible: Array<string> = ['🇺🇸 US 01', '🇯🇵 JP 02'];
+
+      it('standardModeAlwaysEligible', 0, () => {
+        expect(isChainedProbeEligible(ProxyMode.STANDARD, eligible, 'DE 01')).assertTrue();
+      });
+
+      it('unknownPoolIsPermissive', 0, () => {
+        expect(isChainedProbeEligible(ProxyMode.CHAINED, [], 'DE 01')).assertTrue();
+      });
+
+      it('knownPoolRejectsOutsiders', 0, () => {
+        expect(isChainedProbeEligible(ProxyMode.CHAINED, eligible, '🇺🇸 US 01')).assertTrue();
+        expect(isChainedProbeEligible(ProxyMode.CHAINED, eligible, 'DE 01')).assertFalse();
+      });
+    });
+
+    describe('isOAuthPopupTarget', () => {
+      it('blankWindowsAndKnownProvidersKeepTheOpener', 0, () => {
+        expect(isOAuthPopupTarget('')).assertTrue();
+        expect(isOAuthPopupTarget('about:blank')).assertTrue();
+        expect(isOAuthPopupTarget('https://accounts.google.com/o/oauth2/v2/auth')).assertTrue();
+        expect(isOAuthPopupTarget('https://login.microsoftonline.com/common/oauth2')).assertTrue();
+        expect(isOAuthPopupTarget('https://m.facebook.com/dialog/oauth')).assertTrue();
+        expect(isOAuthPopupTarget('https://user@appleid.apple.com:443/auth')).assertTrue();
+      });
+
+      it('museHostsKeepOAuthPaths', 0, () => {
+        expect(isOAuthPopupTarget('https://muse.ai/oauth/callback')).assertTrue();
+        expect(isOAuthPopupTarget('https://auth.muse.ai/login')).assertTrue();
+      });
+
+      it('rejectsLookalikeHostsAndForeignOAuthPaths', 0, () => {
+        // P2-APP-11: exact host or dot-boundary suffix ONLY.
+        expect(isOAuthPopupTarget('https://accounts.google.com.evil.com/oauth')).assertFalse();
+        expect(isOAuthPopupTarget('https://github.com.evil.com/login')).assertFalse();
+        expect(isOAuthPopupTarget('https://notfacebook.com/login')).assertFalse();
+        expect(isOAuthPopupTarget('https://muse.ai.evil.com/oauth')).assertFalse();
+        // The bare `oauth` substring only counts on a Muse host PATH.
+        expect(isOAuthPopupTarget('https://evil.com/oauth')).assertFalse();
+        expect(isOAuthPopupTarget('https://evil.com/?next=https://muse.ai/oauth')).assertFalse();
+        // A plain article link is handled by the in-app browser sheet.
+        expect(isOAuthPopupTarget('https://example.com/article/123')).assertFalse();
+      });
+    });
+  });
+}
