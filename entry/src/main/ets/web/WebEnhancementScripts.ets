@@ -11,8 +11,9 @@
  * only observer is bound directly to `<title>` (subtree), with a non-subtree
  * `<head>` rebind observer and an 800 ms debounce — so long chat-thread
  * flings never schedule a JS callback. Touch/wheel listeners default to
- * passive on root targets (SCROLL_PERF_JS), and the hover fix runs only on
- * touchstart/touchend, never during a scroll frame.
+ * passive on root targets (SCROLL_PERF_JS), and the tap/hover fix is pure
+ * injected CSS: zero JS runs on touchstart/touchend, so the tap path never
+ * pays a DOM walk, a style recalc or a click-retargeting attribute write.
  */
 
 import {
@@ -43,32 +44,47 @@ const THEME_REPORT_TEMPLATE: string =
   'window.addEventListener(\'load\',report,{once:true});' +
   'report();}catch(e){}})();';
 
+/**
+ * Instant-tap CSS (Iteration 12D, blueprint findings #10).
+ *
+ * The previous revision ran an O(DOM depth) `matches(':hover')` walk on EVERY
+ * `touchend` and set `pointer-events: none` on the tap chain for 120 ms —
+ * forcing style recalcs exactly on the click path and risking swallowed or
+ * retargeted synthetic clicks on buttons. This revision is pure injected
+ * CSS, so zero JS runs on a tap:
+ *
+ *  - `touch-action: manipulation` on interactive elements removes the
+ *    browser's double-tap-to-zoom 300 ms delay (0 ms instant tap) without
+ *    disabling page-owned pan/pinch gestures (`*` is deliberately NOT used,
+ *    so canvas/gesture surfaces keep their own `touch-action`).
+ *  - `-webkit-tap-highlight-color: transparent` removes the native tap
+ *    highlight overlay.
+ *  - Inside `@media (hover: none)` the hover transitions on those elements
+ *    are zeroed, so a post-tap sticky `:hover` state snaps instead of
+ *    animating. This is strictly CSS-only: NO `pointer-events: none`, no
+ *    attribute mutation, no listener and no layout write on the click chain.
+ *
+ * The `<style id>` guard makes repeated document-start injections harmless.
+ */
 const HOVER_FIX_JS_BODY: string =
   '(function(){try{' +
-  'var mq=window.matchMedia(\'(hover: none) and (pointer: coarse)\');' +
-  'if(!mq||!mq.matches){return;}' +
-  'var STYLE_ID=\'muse-sticky-hover-fix\';' +
-  'var touched=[];' +
-  'var clearHover=function(){for(var i=0;i<touched.length;i++){' +
-  'touched[i].removeAttribute(\'data-muse-hover-clear\');}touched.length=0;};' +
-  'var ensureStyle=function(){if(document.getElementById(STYLE_ID)){return;}' +
+  'var STYLE_ID=\'muse-tap-css\';' +
+  'if(document.getElementById(STYLE_ID)){return;}' +
+  'var CSS=\'a,button,[role="button"],input,textarea,select,summary,[tabindex]\' +' +
+  '\'{touch-action:manipulation;-webkit-tap-highlight-color:transparent}\' +' +
+  '\'@media (hover:none){\' +' +
+  '\'a:hover,button:hover,[role="button"]:hover,input:hover,textarea:hover,\' +' +
+  '\'select:hover,summary:hover,[tabindex]:hover{\' +' +
+  '\'transition-duration:0s!important;transition-delay:0s!important}\' +' +
+  '}\';' +
+  'var inject=function(){try{' +
+  'var head=document.head||document.documentElement;' +
+  'if(!head){return;}' +
   'var style=document.createElement(\'style\');style.id=STYLE_ID;' +
-  'style.textContent=\'[data-muse-hover-clear]{pointer-events:none!important}\';' +
-  '(document.head||document.documentElement).appendChild(style);};' +
-  'var onTouchEnd=function(ev){try{clearHover();var node=ev.target;' +
-  'if(!node||!(node instanceof Element)){return;}' +
-  'var cur=node;while(cur&&cur!==document.documentElement){' +
-  'if(cur.matches&&cur.matches(\':hover\')){' +
-  'cur.setAttribute(\'data-muse-hover-clear\',\'1\');touched.push(cur);}' +
-  'cur=cur.parentElement;}' +
-  'if(touched.length>0){window.setTimeout(clearHover,120);}}catch(e){}};' +
-  'var onTouchStart=function(){clearHover();};' +
-  'var attach=function(){try{ensureStyle();' +
-  'document.addEventListener(\'touchend\',onTouchEnd,{capture:true,passive:true});' +
-  'document.addEventListener(\'touchstart\',onTouchStart,{capture:true,passive:true});' +
+  'style.textContent=CSS;head.appendChild(style);' +
   '}catch(e){}};' +
-  'if(document.head||document.documentElement){attach();}' +
-  'else{document.addEventListener(\'DOMContentLoaded\',attach,{once:true});}' +
+  'if(document.head||document.documentElement){inject();}' +
+  'else{document.addEventListener(\'DOMContentLoaded\',inject,{once:true});}' +
   '}catch(e){}})();';
 
 /**
@@ -427,8 +443,11 @@ export function buildThemeReportJs(bridgeName: string): string {
 export const THEME_REPORT_JS: string = buildThemeReportJs(THEME_BRIDGE_NAME);
 
 /**
- * Neutralizes sticky `:hover` states on coarse-pointer touch screens by
- * transiently clearing `pointer-events` on the hovered chain after touchend.
+ * Instant-tap / sticky-hover CSS: `touch-action: manipulation` plus a
+ * transparent tap highlight on interactive elements, with the hover
+ * transition neutralized under `@media (hover: none)`. Pure CSS — no
+ * touchend listener and no `pointer-events: none` anywhere near the click
+ * chain (see HOVER_FIX_JS_BODY).
  */
 export const HOVER_FIX_JS: string = HOVER_FIX_JS_BODY;
 

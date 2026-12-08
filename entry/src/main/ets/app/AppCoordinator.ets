@@ -122,6 +122,7 @@ import {
 } from '../proxy/filter/ScreeningPipeline';
 import { buildFingerprintDocumentStartScript } from '../fingerprint/FingerprintScriptBuilder';
 import { buildDefaultEnhancementScripts } from '../web/WebEnhancementScripts';
+import { isMuseOrigin } from '../web/WebLifecycle';
 import { WebPermissionCoordinator } from '../web/WebPermissions';
 import {
   createWebDownloadCoordinator,
@@ -2554,6 +2555,33 @@ export class AppCoordinator {
 
   noteWebLoadState(state: WebLoadState): void {
     this.currentUrl = state.currentUrl;
+    this.clearStorageRestoreAfterFirstMusePageEnd(state);
+  }
+
+  /**
+   * Iteration 12D (blueprint finding #12): the document-start storage replay
+   * is a ONE-SHOT bootstrap for the active profile — `buildStorageRestoreScript`
+   * already no-ops on a non-matching origin and refuses to replay twice per
+   * mount (sessionStorage sentinel). Keeping it in the document-start list
+   * makes every later document (Level-2 / Level-3 navigations, SSO hops)
+   * re-parse and re-evaluate the whole snapshot for nothing. The first
+   * successful Muse page end proves the document-start pass already ran, so
+   * drop the script from the injection set and republish the script list.
+   *
+   * `isLoading` flips to false ONLY in MuseWebHost.onPageEnd, and `hasError`
+   * keeps failed loads from consuming the one-shot replay, so this fires
+   * exactly once per restore.
+   */
+  private clearStorageRestoreAfterFirstMusePageEnd(state: WebLoadState): void {
+    if (this.pendingStorageRestoreScript.length === 0) {
+      return;
+    }
+    if (state.isLoading || state.hasError || !isMuseOrigin(state.currentUrl)) {
+      return;
+    }
+    this.pendingStorageRestoreScript = '';
+    this.rebuildDocumentStartScripts();
+    this.publish();
   }
 
   // --------------------------------------------------------------------------

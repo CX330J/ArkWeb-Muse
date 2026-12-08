@@ -445,7 +445,12 @@ export default function iteration3PerfUxTest() {
     describe('webScriptScrollAudit', () => {
       it('noScrollListenersAndPassiveTouch', 0, () => {
         expect(SCROLL_PERF_JS.indexOf('passive:true') >= 0).assertTrue();
-        expect(HOVER_FIX_JS.indexOf('passive:true') >= 0).assertTrue();
+        // Iteration 12D: HOVER_FIX_JS is pure injected CSS — zero listeners
+        // and zero DOM work on the tap path (the old touchend walk and
+        // pointer-events:none mutation are gone).
+        expect(HOVER_FIX_JS.indexOf('touchend') < 0).assertTrue();
+        expect(HOVER_FIX_JS.indexOf('touchstart') < 0).assertTrue();
+        expect(HOVER_FIX_JS.indexOf('pointer-events') < 0).assertTrue();
         expect(SCROLL_PERF_JS.indexOf('"scroll"') < 0).assertTrue();
         expect(HOVER_FIX_JS.indexOf('"scroll"') < 0).assertTrue();
         expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('"scroll"') < 0).assertTrue();

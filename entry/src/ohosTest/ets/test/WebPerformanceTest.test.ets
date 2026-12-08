@@ -59,6 +59,7 @@ import {
 } from '../../../main/ets/web/WebLifecycle';
 import { MuseNotifyBridge } from '../../../main/ets/web/MuseWebHost';
 import {
+  HOVER_FIX_JS,
   ICON_BOOST_JS,
   ICON_BOOST_WINDOW_FLAG,
   ICON_RETRY_DATASET_KEY,
@@ -496,6 +497,44 @@ export default function webPerformanceTest() {
           }
         }
         expect(iconScriptFound).assertTrue();
+      });
+    });
+
+    // ---------- Instant tap + CSS-only hover fix (Iteration 12D) ----------
+
+    describe('hoverFixScript', () => {
+      it('usesInstantTapCssOnInteractiveElements', 0, () => {
+        // touch-action:manipulation removes the double-tap-zoom 300 ms delay
+        // (0 ms instant tap) and the transparent tap highlight kills the
+        // native sticky overlay.
+        expect(HOVER_FIX_JS.includes('touch-action:manipulation')).assertTrue();
+        expect(HOVER_FIX_JS.includes('-webkit-tap-highlight-color:transparent')).assertTrue();
+        // Interactive elements only — never `*`, which would break page-owned
+        // canvas/gesture handlers.
+        expect(HOVER_FIX_JS.includes(
+          'a,button,[role="button"],input,textarea,select,summary,[tabindex]')).assertTrue();
+        expect(HOVER_FIX_JS.includes('*{')).assertFalse();
+      });
+
+      it('neverWalksHoverChainOrBlocksClicks', 0, () => {
+        // Zero JS on touchend: no listener, no O(n) :hover walk, no attribute
+        // write and — critically — NO pointer-events:none near the click chain
+        // (the old fix swallowed/retargeted synthetic clicks on buttons).
+        expect(HOVER_FIX_JS.includes('touchend')).assertFalse();
+        expect(HOVER_FIX_JS.includes('touchstart')).assertFalse();
+        expect(HOVER_FIX_JS.includes('matches(')).assertFalse();
+        expect(HOVER_FIX_JS.includes('pointer-events')).assertFalse();
+        expect(HOVER_FIX_JS.includes('data-muse-hover-clear')).assertFalse();
+      });
+
+      it('keepsStickyHoverMitigationCssOnly', 0, () => {
+        // Any sticky-hover mitigation must live in @media (hover: none) and
+        // stay CSS-only (hover transitions snap instead of animating).
+        expect(HOVER_FIX_JS.includes('@media (hover:none)')).assertTrue();
+        expect(HOVER_FIX_JS.includes('transition-duration:0s!important')).assertTrue();
+        expect(HOVER_FIX_JS.includes('transition-delay:0s!important')).assertTrue();
+        // Idempotent per document: repeated document-start injections no-op.
+        expect(HOVER_FIX_JS.includes('getElementById(STYLE_ID)')).assertTrue();
       });
     });
 
