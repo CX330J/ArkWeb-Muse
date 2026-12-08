@@ -1,12 +1,20 @@
 /**
  * SubscriptionSheet.ets — multi-subscription manager sheet for Tab 2.
  *
- * Lists SubscriptionRecord cards as one compact horizontal row (bold name +
- * node-count caption on the left, inline 更新 · 启用 · 删除 actions on the
- * right; the subtle green border already marks the active subscription) and
- * an add-subscription form that accepts BOTH a 订阅链接 URL and pasted YAML /
- * node-URI payload, with loading state and error banner. Crisp titles only —
- * no helper paragraphs.
+ * Two clearly separated interaction models:
+ *   - CHAINED (链式前置池): every saved subscription is a pool member, each
+ *     card owns a native Switch that includes/excludes it from the merged
+ *     front-transit pool. The header reports `已启用 X/Y 个订阅 · 共 N 节点`.
+ *   - STANDARD (普通代理): exactly ONE subscription is the live single-hop
+ *     exit. The active card carries a non-interactive `✓ 使用中` status pill;
+ *     inactive cards carry an explicit outlined `切换` action (tapping the
+ *     card's left side switches too).
+ *
+ * Cards are compact: name + node-count caption on the left, the mode control
+ * on the right, and one tight 更新 · 删除 action row beneath. The add form
+ * accepts BOTH a 订阅链接 URL and pasted YAML / node-URI payload, with a
+ * loading state and a sanitized error banner. Crisp titles only — no helper
+ * paragraphs.
  */
 
 import {
@@ -23,6 +31,11 @@ import {
   SegmentedBar,
   SegmentOption
 } from './ProxyUiWidgets';
+import {
+  EMPTY_SUBSCRIPTION_HEADER,
+  formatSubscriptionHeaderSummary,
+  isSubscriptionEnabledInPool
+} from './SubscriptionSheetLogic';
 import { CARD_BORDER, CARD_RADIUS } from '../theme/DesignTokens';
 
 /** Source kind chosen for the add form. */
@@ -39,6 +52,24 @@ const SUBSCRIPTION_SOURCE_SEGMENTS: Array<SegmentOption> = [
 
 /** Safety window after which a refresh spinner clears (ms). */
 const REFRESH_SPINNER_TIMEOUT_MS: number = 6000;
+
+/**
+ * WCAG-AA inks for the compact card controls, measured against the exact
+ * surfaces they paint on (the shared palette's brand blue on `primarySoft`
+ * and red on `dangerSoft` land at ~3.8-4.2:1):
+ *   - light status `#166534` on `#E7F6EC`  ≈ 6.4:1
+ *   - dark  status `#4ADE80` on `#14301F`  ≈ 8.2:1
+ *   - light action `#0A59F7` on `#EEF0F4`  ≈ 4.9:1 (outlined 切换)
+ *   - dark  action `#93B4F8` on `#252932`  ≈ 7.0:1
+ *   - light 更新  `#0A59F7` on `#E8F0FE`  ≈ 4.8:1
+ *   - dark  更新  `#93B4F8` on `#1E2B45`  ≈ 6.8:1
+ *   - light 删除  `#B91C1C` on `#FDECEC`  ≈ 5.7:1
+ *   - dark  删除  `#F87171` on `#3B1D1D`  ≈ 5.5:1
+ */
+const STATUS_INK_LIGHT: string = '#166534';
+const ACTION_INK_LIGHT: string = '#0A59F7';
+const ACTION_INK_DARK: string = '#93B4F8';
+const DANGER_INK_LIGHT: string = '#B91C1C';
 
 /**
  * Error-banner text sanitizer.
@@ -76,12 +107,26 @@ export struct SubscriptionSheet {
   // ---- data ---------------------------------------------------------------
   @Prop @Watch('onSubscriptionsChanged') subscriptions: Array<SubscriptionRecord> = [];
   @Prop activeSubscriptionId: string = '';
+  /**
+   * Chained transit-pool mode. Standard mode (false) is a strict
+   * single-subscription selection; chained mode shows one pool Toggle per
+   * subscription. Optional with a safe default so existing hosts compile.
+   */
+  @Prop isChainedMode: boolean = false;
+  /**
+   * Subscriptions currently included in the chained front-transit pool.
+   * EMPTY means "not wired yet" → every saved subscription is enabled
+   * (resolved through SubscriptionSheetLogic for backward compatibility).
+   */
+  @Prop @Watch('onEnabledIdsChanged') enabledSubscriptionIds: Array<string> = [];
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   // ---- interaction callbacks (host wires these to the manager) ------------
   onRefreshSubscription: (id: string) => void = () => {};
   onActivateSubscription: (id: string) => void = () => {};
   onDeleteSubscription: (id: string) => void = () => {};
+  /** Include/exclude one subscription in the chained transit pool. */
+  onToggleSubscriptionEnabled: (id: string, enabled: boolean) => void = () => {};
   onAddSubscription: (name: string, url: string, pastePayload: string) => Promise<string> =
     async (): Promise<string> => '';
   onClose: () => void = () => {};
@@ -95,6 +140,19 @@ export struct SubscriptionSheet {
   @State errorText: string = '';
   /** Subscription id whose refresh spinner is live ('' = none). */
   @State private refreshingId: string = '';
+  /**
+   * Optimistic chained-pool selection.
+   *
+   * The host contract is "empty `enabledSubscriptionIds` = not wired yet, so
+   * every saved subscription is enabled". Without a local copy, a single
+   * switch tap would have to be re-derived from an empty host list and every
+   * OTHER switch would visually flip off until the host echoed a selection
+   * (which Stage-1 hosts never do). So the sheet keeps its own concrete list
+   * and only yields authority back to the host once it sends a non-empty one.
+   */
+  @State private poolEnabledIds: Array<string> = [];
+  /** True while `poolEnabledIds` reflects local taps rather than the host. */
+  @State private poolSelectionLocal: boolean = false;
 
   /** Node count captured when the refresh started (detects completion). */
   private refreshStartCount: number = -1;
@@ -105,15 +163,6 @@ export struct SubscriptionSheet {
   aboutToDisappear(): void {
     this.disposed = true;
     this.clearRefreshTimer();
-  }
-
-  /** Total merged redundant-pool size (sum of every saved subscription). */
-  private totalPooledNodeCount(): number {
-    let total: number = 0;
-    for (let i = 0; i < this.subscriptions.length; i++) {
-      total += this.subscriptions[i].nodeCount;
-    }
-    return total;
   }
 
   private clearRefreshTimer(): void {
@@ -237,119 +286,316 @@ export struct SubscriptionSheet {
     }
   }
 
+  // ---- mode-aware helpers -------------------------------------------------
+
+  /**
+   * Host selection arrived. A non-empty host list is authoritative and
+   * retires the optimistic local copy; an empty one means "still unwired",
+   * so local taps (if any) keep the sheet stable instead of snapping every
+   * switch back on.
+   */
+  private onEnabledIdsChanged(): void {
+    if (this.enabledSubscriptionIds.length > 0) {
+      this.poolSelectionLocal = false;
+      this.poolEnabledIds = [];
+    }
+  }
+
+  /**
+   * Effective chained-pool selection: local optimistic taps win while the
+   * host has not echoed a non-empty selection; otherwise the host is truth.
+   * An EMPTY result is a real "nothing enabled" state here (the default-all
+   * compatibility rule is applied by the pure helpers only for the host prop).
+   */
+  private effectivePoolEnabledIds(): Array<string> {
+    if (this.poolSelectionLocal) {
+      return this.poolEnabledIds;
+    }
+    return this.enabledSubscriptionIds;
+  }
+
+  /** Section header: chained pool summary vs standard single-select summary. */
+  private headerSummaryText(): string {
+    return formatSubscriptionHeaderSummary(this.isChainedMode, this.subscriptions,
+      this.effectivePoolEnabledIds(), this.activeSubscriptionId, !this.poolSelectionLocal);
+  }
+
+  /** True when this subscription is a member of the chained transit pool. */
+  private isPoolEnabled(id: string): boolean {
+    return isSubscriptionEnabledInPool(id, this.subscriptions,
+      this.effectivePoolEnabledIds(), !this.poolSelectionLocal);
+  }
+
+  /** Toggle guard: programmatic snapshot echoes must never re-fire the host. */
+  private onPoolToggle(record: SubscriptionRecord, isOn: boolean): void {
+    if (isOn === this.isPoolEnabled(record.id)) {
+      return;
+    }
+    // Materialize the CURRENT visual state first (the unwired host default is
+    // "all enabled"), then flip just this one id.
+    const next: Array<string> = [];
+    for (let i = 0; i < this.subscriptions.length; i++) {
+      const id: string = this.subscriptions[i].id;
+      const enabledAfterTap: boolean = id === record.id ? isOn : this.isPoolEnabled(id);
+      if (enabledAfterTap) {
+        next.push(id);
+      }
+    }
+    this.poolEnabledIds = next;
+    this.poolSelectionLocal = true;
+    this.onToggleSubscriptionEnabled(record.id, isOn);
+  }
+
+  /** AA-safe ink for the `✓ 使用中` status pill (both themes). */
+  private statusInk(): string {
+    return this.darkMode ? ProxyUiColors.success(true) : STATUS_INK_LIGHT;
+  }
+
+  /** AA-safe ink for the outlined `切换` action (both themes). */
+  private actionInk(): string {
+    return this.darkMode ? ACTION_INK_DARK : ACTION_INK_LIGHT;
+  }
+
+  /** AA-safe ink for the soft `更新` / `更新中` action (both themes). */
+  private refreshInk(): string {
+    return this.darkMode ? ACTION_INK_DARK : ACTION_INK_LIGHT;
+  }
+
+  /** AA-safe ink for the soft destructive `删除` action (both themes). */
+  private dangerInk(): string {
+    return this.darkMode ? ProxyUiColors.danger(true) : DANGER_INK_LIGHT;
+  }
+
+  /** Card identity key — every rendered state that changes the UI is in it. */
+  private cardKey(record: SubscriptionRecord): string {
+    const enabledFlag: string = this.isChainedMode
+      ? (this.isPoolEnabled(record.id) ? 'e' : 'd') : 's';
+    return record.id + '_' + record.nodeCount.toString()
+      + '_' + (this.isChainedMode ? 'c' : 'n')
+      + '_' + enabledFlag
+      + '_' + (record.id === this.activeSubscriptionId ? 'a' : 'i')
+      + '_' + (record.id === this.refreshingId ? 'r' : 'i')
+      + '_' + record.name;
+  }
+
+  // ---- shared card pieces -------------------------------------------------
+
+  /** Compact refresh action (spinner variant while this row is refreshing). */
   @Builder
-  subscriptionCard(record: SubscriptionRecord) {
-    Row({ space: 8 }) {
-      // Left: bold name + `当前` text badge + concise node-count caption.
-      Column({ space: 2 }) {
-        Row({ space: 6 }) {
-          Text(record.name)
-            .fontSize(15)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.text(this.darkMode))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-          if (record.id === this.activeSubscriptionId) {
-            // Text badge, not color-only: the active subscription is explicit.
-            Text('当前')
-              .fontSize(10)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(ProxyUiColors.success(this.darkMode))
-              .backgroundColor(ProxyUiColors.successSoft(this.darkMode))
-              .borderRadius(6)
-              .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-              .maxLines(1)
-              .accessibilityText('当前订阅')
-          }
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        Text(record.nodeCount.toString() + ' 个节点')
-          .fontSize(12)
-          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
-      }
-      .alignItems(HorizontalAlign.Start)
-      .layoutWeight(1)
-
-      // Right: compact inline actions in a single tight row.
+  refreshAction(record: SubscriptionRecord) {
+    if (this.refreshingId === record.id) {
       Row({ space: 4 }) {
-        if (this.refreshingId === record.id) {
-          Button() {
-            Row({ space: 4 }) {
-              LoadingProgress()
-                .width(12)
-                .height(12)
-                .color(ProxyUiColors.primary(this.darkMode))
-              Text('更新中')
-                .fontSize(11)
-                .fontColor(ProxyUiColors.primary(this.darkMode))
-                .maxLines(1)
-            }
-            .alignItems(VerticalAlign.Center)
-          }
-          .height(30)
-          .padding({ left: 8, right: 8 })
-          .borderRadius(8)
-          .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-          .enabled(false)
-          .accessibilityText('正在更新订阅 ' + record.name)
-        } else {
-          Button('更新')
-            .fontSize(11)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.primary(this.darkMode))
-            .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-            .borderRadius(8)
-            .height(30)
-            .padding({ left: 8, right: 8 })
-            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-            .enabled(!this.submitting)
-            .accessibilityText('更新订阅 ' + record.name)
-            .onClick(() => this.beginRefresh(record))
-        }
-
-        if (record.id !== this.activeSubscriptionId) {
-          Button('启用')
-            .fontSize(11)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.success(this.darkMode))
-            .backgroundColor(ProxyUiColors.successSoft(this.darkMode))
-            .borderRadius(8)
-            .height(30)
-            .padding({ left: 8, right: 8 })
-            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-            .enabled(!this.submitting)
-            .accessibilityText('启用订阅 ' + record.name)
-            .onClick(() => this.onActivateSubscription(record.id))
-        }
-
-        Button('删除')
-          .fontSize(11)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.danger(this.darkMode))
-          .backgroundColor(ProxyUiColors.dangerSoft(this.darkMode))
-          .borderRadius(8)
-          .height(30)
-          .padding({ left: 8, right: 8 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .enabled(!this.submitting)
-          .accessibilityText('删除订阅 ' + record.name)
-          .onClick(() => this.confirmDelete(record))
+        LoadingProgress()
+          .width(11)
+          .height(11)
+          .color(ProxyUiColors.primary(this.darkMode))
+        Text('更新中')
+          .fontSize(12)
+          .fontColor(this.refreshInk())
+          .maxLines(1)
       }
+      .height(28)
+      .padding({ left: 8, right: 8 })
+      .borderRadius(7)
+      .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
       .alignItems(VerticalAlign.Center)
+      .accessibilityText('正在更新订阅 ' + record.name)
+    } else {
+      Button('更新')
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.refreshInk())
+        .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+        .borderRadius(7)
+        .height(28)
+        .padding({ left: 10, right: 10 })
+        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+        .enabled(!this.submitting)
+        .accessibilityText('更新订阅 ' + record.name)
+        .onClick(() => this.beginRefresh(record))
+    }
+  }
+
+  /** Compact destructive action. */
+  @Builder
+  deleteAction(record: SubscriptionRecord) {
+    Button('删除')
+      .fontSize(12)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(this.dangerInk())
+      .backgroundColor(ProxyUiColors.dangerSoft(this.darkMode))
+      .borderRadius(7)
+      .height(28)
+      .padding({ left: 10, right: 10 })
+      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+      .enabled(!this.submitting)
+      .accessibilityText('删除订阅 ' + record.name)
+      .onClick(() => this.confirmDelete(record))
+  }
+
+  /** Name + node-count caption column shared by both modes. */
+  @Builder
+  cardIdentity(record: SubscriptionRecord) {
+    Column({ space: 1 }) {
+      Text(record.name)
+        .fontSize(14)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.identityNameColor(record))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+      Text(record.nodeCount.toString() + ' 个节点')
+        .fontSize(12)
+        .fontColor(this.identityCaptionColor(record))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+    }
+    .alignItems(HorizontalAlign.Start)
+    .width('100%')
+  }
+
+  /**
+   * Name ink. In chained mode an EXCLUDED pool member dims to the AA-safe
+   * secondary ink (never opacity, which would drop below 4.5:1); standard
+   * mode always uses primary ink.
+   */
+  private identityNameColor(record: SubscriptionRecord): string {
+    if (this.isChainedMode && !this.isPoolEnabled(record.id)) {
+      return ProxyUiColors.textSecondary(this.darkMode);
+    }
+    return ProxyUiColors.text(this.darkMode);
+  }
+
+  /** Caption ink, dimmed one AA-safe step for an excluded pool member. */
+  private identityCaptionColor(record: SubscriptionRecord): string {
+    if (this.isChainedMode && !this.isPoolEnabled(record.id)) {
+      return ProxyUiColors.textTertiary(this.darkMode);
+    }
+    return ProxyUiColors.textSecondary(this.darkMode);
+  }
+
+  /** Bottom action row (right-aligned 更新 · 删除). */
+  @Builder
+  cardActions(record: SubscriptionRecord) {
+    Row({ space: 6 }) {
+      Blank()
+      this.refreshAction(record)
+      this.deleteAction(record)
     }
     .width('100%')
-    .padding({ left: 14, right: 10, top: 8, bottom: 8 })
+    .alignItems(VerticalAlign.Center)
+  }
+
+  // ---- chained mode card: native pool Toggle ------------------------------
+
+  @Builder
+  chainedCard(record: SubscriptionRecord) {
+    Column({ space: 6 }) {
+      Row({ space: 8 }) {
+        // Narrow primary accent marks an INCLUDED pool member; an excluded
+        // one keeps a transparent spacer so the text column never shifts.
+        Column()
+          .width(3)
+          .height(30)
+          .borderRadius(2)
+          .backgroundColor(this.isPoolEnabled(record.id)
+            ? ProxyUiColors.primary(this.darkMode) : Color.Transparent)
+
+        Column() {
+          this.cardIdentity(record)
+        }
+        .layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.isPoolEnabled(record.id) })
+          .selectedColor(ProxyUiColors.primary(this.darkMode))
+          .accessibilityText(record.name
+            + (this.isPoolEnabled(record.id) ? '，已加入链式前置池' : '，未加入链式前置池'))
+          .onChange((isOn: boolean) => this.onPoolToggle(record, isOn))
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      this.cardActions(record)
+    }
+    .width('100%')
+    .padding({ left: 8, right: 10, top: 8, bottom: 8 })
+    .borderRadius(CARD_RADIUS)
+    .backgroundColor(ProxyUiColors.field(this.darkMode))
+    .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+  }
+
+  // ---- standard mode card: single-select status vs switch action ----------
+
+  @Builder
+  standardCard(record: SubscriptionRecord) {
+    Column({ space: 6 }) {
+      Row({ space: 8 }) {
+        // Crisp left accent on the active subscription (not color-only: the
+        // `✓ 使用中` pill below repeats the state as text).
+        Column()
+          .width(3)
+          .height(30)
+          .borderRadius(2)
+          .backgroundColor(record.id === this.activeSubscriptionId
+            ? ProxyUiColors.primary(this.darkMode) : Color.Transparent)
+
+        // Tapping the identity area of an inactive card switches to it (the
+        // outlined 切换 button remains the explicit, discoverable action).
+        Column() {
+          this.cardIdentity(record)
+        }
+        .layoutWeight(1)
+        .accessibilityText(record.id === this.activeSubscriptionId
+          ? record.name + '，当前使用中' : record.name + '，点击切换为使用')
+        .onClick(() => {
+          if (record.id !== this.activeSubscriptionId) {
+            this.onActivateSubscription(record.id);
+          }
+        })
+
+        if (record.id === this.activeSubscriptionId) {
+          // Status indicator, NOT a button: soft success fill, success ink.
+          Text('✓ 使用中')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.statusInk())
+            .backgroundColor(ProxyUiColors.successSoft(this.darkMode))
+            .borderRadius(8)
+            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .accessibilityText(record.name + '，当前使用中')
+        } else {
+          // Explicit outlined ACTION — visually distinct from the status pill.
+          Button('切换')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.actionInk())
+            .backgroundColor(Color.Transparent)
+            .border({ width: 1, color: this.actionInk() })
+            .borderRadius(8)
+            .height(30)
+            .constraintSize({ minWidth: 52 })
+            .padding({ left: 10, right: 10 })
+            .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .enabled(!this.submitting)
+            .accessibilityText('切换为使用订阅 ' + record.name)
+            .onClick(() => this.onActivateSubscription(record.id))
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      this.cardActions(record)
+    }
+    .width('100%')
+    .padding({ left: 8, right: 10, top: 8, bottom: 8 })
     .borderRadius(CARD_RADIUS)
     .backgroundColor(ProxyUiColors.field(this.darkMode))
     .border({
       width: record.id === this.activeSubscriptionId ? 1 : CARD_BORDER,
-      color: record.id === this.activeSubscriptionId ? ProxyUiColors.success(this.darkMode)
+      color: record.id === this.activeSubscriptionId ? ProxyUiColors.primary(this.darkMode)
         : ProxyUiColors.divider(this.darkMode)
     })
   }
@@ -373,21 +619,23 @@ export struct SubscriptionSheet {
           .onClick(() => this.onClose())
       }
       .width('100%')
-      .padding({ left: 20, right: 16, top: 16, bottom: 8 })
+      .padding({ left: 16, right: 12, top: 14, bottom: 6 })
 
       Scroll() {
-        Column({ space: 12 }) {
+        Column({ space: 10 }) {
           // Saved subscriptions — one left-aligned elevated card.
-          Column({ space: 10 }) {
-            Text(this.subscriptions.length > 0
-              ? '已保存订阅 · 共 ' + this.totalPooledNodeCount().toString() + ' 节点自动冗余'
-              : '已保存订阅')
-              .fontSize(15)
+          Column({ space: 8 }) {
+            Text(this.subscriptions.length > 0 ? this.headerSummaryText()
+              : EMPTY_SUBSCRIPTION_HEADER)
+              .fontSize(14)
               .fontWeight(FontWeight.Bold)
+              .lineHeight(19)
               .fontColor(ProxyUiColors.text(this.darkMode))
-              .maxLines(1)
+              .maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .width('100%')
+              .accessibilityText(this.subscriptions.length > 0
+                ? this.headerSummaryText() : EMPTY_SUBSCRIPTION_HEADER)
 
             if (this.subscriptions.length === 0) {
               Text('暂无订阅')
@@ -395,21 +643,22 @@ export struct SubscriptionSheet {
                 .fontColor(ProxyUiColors.textTertiary(this.darkMode))
             } else {
               ForEach(this.subscriptions, (record: SubscriptionRecord) => {
-                this.subscriptionCard(record)
-              }, (record: SubscriptionRecord) => record.id + '_' + record.nodeCount.toString()
-                + '_' + (record.id === this.activeSubscriptionId ? 'a' : 'i')
-                + '_' + (record.id === this.refreshingId ? 'r' : 'i')
-                + '_' + record.name)
+                if (this.isChainedMode) {
+                  this.chainedCard(record)
+                } else {
+                  this.standardCard(record)
+                }
+              }, (record: SubscriptionRecord) => this.cardKey(record))
             }
           }
           .width('100%')
-          .padding(14)
+          .padding(12)
           .borderRadius(CARD_RADIUS)
           .backgroundColor(ProxyUiColors.card(this.darkMode))
           .alignItems(HorizontalAlign.Start)
 
           // Add form — matching left-aligned elevated card.
-          Column({ space: 10 }) {
+          Column({ space: 8 }) {
             Text('添加订阅')
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
@@ -430,7 +679,7 @@ export struct SubscriptionSheet {
             SegmentedBar({
               options: SUBSCRIPTION_SOURCE_SEGMENTS,
               selectedValue: this.addSource,
-              barHeight: 36,
+              barHeight: 34,
               segmentFontSize: 12,
               onSelect: (value: string) => {
                 this.addSource = value === AddSourceKind.PASTE
@@ -441,7 +690,7 @@ export struct SubscriptionSheet {
 
             TextInput({ placeholder: '订阅名称', text: this.inputName })
               .fontSize(14)
-              .height(42)
+              .height(40)
               .backgroundColor(ProxyUiColors.field(this.darkMode))
               .fontColor(ProxyUiColors.text(this.darkMode))
               .border({ width: 0.5, color: ProxyUiColors.divider(this.darkMode) })
@@ -455,7 +704,7 @@ export struct SubscriptionSheet {
             if (this.addSource === AddSourceKind.URL) {
               TextInput({ placeholder: 'Clash 订阅链接 (https://…)', text: this.inputUrl })
                 .fontSize(14)
-                .height(42)
+                .height(40)
                 .backgroundColor(ProxyUiColors.field(this.darkMode))
                 .fontColor(ProxyUiColors.text(this.darkMode))
                 .border({ width: 0.5, color: ProxyUiColors.divider(this.darkMode) })
@@ -468,7 +717,7 @@ export struct SubscriptionSheet {
             } else {
               TextArea({ placeholder: '粘贴 Clash YAML / Base64 / 节点 URI', text: this.inputPaste })
                 .fontSize(13)
-                .height(108)
+                .height(96)
                 .backgroundColor(ProxyUiColors.field(this.darkMode))
                 .fontColor(ProxyUiColors.text(this.darkMode))
                 .border({ width: 0.5, color: ProxyUiColors.divider(this.darkMode) })
@@ -501,19 +750,19 @@ export struct SubscriptionSheet {
             PrimaryButton({
               label: this.submitting ? '添加中…' : '添加订阅',
               isEnabled: !this.submitting,
-              buttonHeight: 42,
+              buttonHeight: 40,
               buttonRadius: 10,
               onButtonClick: () => this.validateAndSubmit()
             })
           }
           .width('100%')
-          .padding(14)
+          .padding(12)
           .borderRadius(CARD_RADIUS)
           .backgroundColor(ProxyUiColors.card(this.darkMode))
           .alignItems(HorizontalAlign.Start)
         }
         .width('100%')
-        .padding({ left: 16, right: 16, top: 4, bottom: 28 })
+        .padding({ left: 12, right: 12, top: 4, bottom: 24 })
       }
       .align(Alignment.Top)
       .layoutWeight(1)
