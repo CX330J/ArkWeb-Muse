@@ -14,9 +14,12 @@
  *     (150ms debounced search included), never inside a scroll frame.
  *   - `filterAndSortNodes` pre-builds one O(1) purity Map instead of a linear
  *     scan inside every comparator (was O(N² log N)).
- *   - The list itself is a `LazyForEach` over `NodeExplorerDataSource` with
- *     `cachedCount(6)`, so only the visible window is built (was eager
- *     ForEach over up to 200 rows on every build).
+ *   - The rows are a paginated `ForEach` over a plain `Column` (initial window
+ *     `NODE_PAGE_INITIAL`, growable by `NODE_PAGE_STEP`) — deliberately NOT a
+ *     scrollable `List`. Tab 2 already owns exactly one vertical scroll
+ *     container (ProxyTabView's `List`), and a second vertical `List` nested
+ *     inside it fights the outer scroll in the gesture arena, adding 200–500ms
+ *     of disambiguation delay to every row / chip / button tap.
  *   - Region / sort pills are keyed by selection state so a tap repaints the
  *     two affected chips instantly.
  */
@@ -73,10 +76,20 @@ export enum NodeSortMode {
 }
 
 /**
- * Row cap for the virtualized list. 250 covers the 228-node / 3-airport pool
- * with no artificial truncation while still bounding pathological subscriptions.
+ * Row cap for the filtered result set. 250 covers the 228-node / 3-airport
+ * pool with no artificial truncation while still bounding pathological
+ * subscriptions.
  */
 export const NODE_LIST_MAX_COUNT: number = 250;
+
+/**
+ * Initially rendered row window. 40 lightweight rows build in <3ms inside the
+ * parent scroll container; the user grows the window with "展开更多节点".
+ */
+export const NODE_PAGE_INITIAL: number = 40;
+
+/** Rows appended per "展开更多节点" tap. */
+export const NODE_PAGE_STEP: number = 60;
 
 /** Search debounce so filtering never competes with a 120Hz scroll frame. */
 const SEARCH_DEBOUNCE_MS: number = 150;
@@ -296,6 +309,11 @@ export class NodeExplorerDataSource implements IDataSource {
       this.listeners[i].onDataReloaded();
     }
   }
+
+  /** Snapshot of `[start, end)` rows for the paginated ForEach window. */
+  slice(start: number, end: number): Array<ProxyNode> {
+    return this.data.slice(start, end);
+  }
 }
 
 @Component
@@ -304,6 +322,8 @@ export struct NodeExplorerView {
   @Prop @Watch('rebuildDataSource') nodes: Array<ProxyNode> = [];
   @Prop @Watch('rebuildDataSource') activeNodeName: string = '';
   @Prop @Watch('rebuildDataSource') purityEntries: Array<NodePurityEntry> = [];
+  /** Name of the node whose single-node probe is in flight ('' = none). */
+  @Prop pingingNodeName: string = '';
 
   // ---- callbacks ----------------------------------------------------------
   onSelectNode: (nodeName: string) => void = () => {};
@@ -317,6 +337,8 @@ export struct NodeExplorerView {
   @State @Watch('rebuildDataSource') sortMode: NodeSortMode = NodeSortMode.SCORE;
   /** Row count after filtering, mirrored from the data source for the empty state. */
   @State resultCount: number = 0;
+  /** Number of rows currently rendered (grows by NODE_PAGE_STEP on demand). */
+  @State visibleCount: number = NODE_PAGE_INITIAL;
 
   private buckets: Array<CountryBucket> = [
     new CountryBucket('all', '全部', ''),
@@ -365,7 +387,8 @@ export struct NodeExplorerView {
 
   /**
    * Single rebuild path: filters + sorts OFF the scroll frame, swaps the
-   * LazyForEach snapshot and refreshes the purity chip lookup.
+   * data source snapshot, refreshes the purity chip lookup and resets the
+   * paginated window so a new filter/search always starts from the top.
    */
   private rebuildDataSource(): void {
     this.purityByName = buildPurityScoreMap(this.purityEntries);
@@ -374,6 +397,13 @@ export struct NodeExplorerView {
       this.activeNodeName, NODE_LIST_MAX_COUNT);
     this.dataSource.replaceAll(rows);
     this.resultCount = rows.length;
+    this.visibleCount = NODE_PAGE_INITIAL;
+  }
+
+  /** Grows the rendered window by NODE_PAGE_STEP rows (capped at resultCount). */
+  private expandVisibleRows(): void {
+    const next: number = this.visibleCount + NODE_PAGE_STEP;
+    this.visibleCount = next > this.resultCount ? this.resultCount : next;
   }
 
   /** Purity chip value for a node, or -1 when no snapshot exists. */
@@ -425,94 +455,108 @@ export struct NodeExplorerView {
 
   @Builder
   nodeRow(node: ProxyNode) {
-    Row({ space: 10 }) {
-      // Left: region badge + name + sub-tags
-      Column({ space: 2 }) {
-        Row({ space: 6 }) {
-          if (regionBadgeText(node.name).length > 0) {
-            Text(regionBadgeText(node.name))
-              .fontSize(13)
-          } else {
-            Text(node.regionCode.length > 0 ? node.regionCode : '🌍')
-              .fontSize(11)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
-              .backgroundColor(ProxyUiColors.chipRest(isProxyUiDark()))
-              .borderRadius(5)
-              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+    Row({ space: 8 }) {
+      // Left/centre: region badge + name + sub-tags + right-side chips.
+      // This whole area is the "select node" target. It is a SEPARATE sibling
+      // of the 测 button, so tapping 测 can never bubble into onSelectNode.
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Row({ space: 6 }) {
+            if (regionBadgeText(node.name).length > 0) {
+              Text(regionBadgeText(node.name))
+                .fontSize(13)
+            } else {
+              Text(node.regionCode.length > 0 ? node.regionCode : '🌍')
+                .fontSize(11)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
+                .backgroundColor(ProxyUiColors.chipRest(isProxyUiDark()))
+                .borderRadius(5)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+            }
+            Text(node.name)
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(ProxyUiColors.text(isProxyUiDark()))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
           }
-          Text(node.name)
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.text(isProxyUiDark()))
+          .width('100%')
+
+          Text(nodeSubTagText(node.type, node.multiplier === undefined ? 0 : node.multiplier,
+            node.ispTag === undefined ? '' : node.ispTag, node.isNativeTag))
+            .fontSize(11)
+            .fontColor(ProxyUiColors.textTertiary(isProxyUiDark()))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
         }
-        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
 
-        Text(nodeSubTagText(node.type, node.multiplier === undefined ? 0 : node.multiplier,
-          node.ispTag === undefined ? '' : node.ispTag, node.isNativeTag))
-          .fontSize(11)
-          .fontColor(ProxyUiColors.textTertiary(isProxyUiDark()))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-      }
-      .alignItems(HorizontalAlign.Start)
-      .layoutWeight(1)
+        // Right: purity chip + subtle latency dot + active checkmark
+        Row({ space: 6 }) {
+          if (this.purityFor(node.name) >= 0) {
+            Text('纯净 ' + this.purityFor(node.name).toString())
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.purityFor(node.name) >= 70
+                ? ProxyUiColors.success(isProxyUiDark()) : ProxyUiColors.warn(isProxyUiDark()))
+              .backgroundColor(ProxyUiColors.chipRest(isProxyUiDark()))
+              .borderRadius(8)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          }
 
-      // Right: purity chip + subtle latency dot + active checkmark
-      Row({ space: 6 }) {
-        if (this.purityFor(node.name) >= 0) {
-          Text('纯净 ' + this.purityFor(node.name).toString())
-            .fontSize(11)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.purityFor(node.name) >= 70
-              ? ProxyUiColors.success(isProxyUiDark()) : ProxyUiColors.warn(isProxyUiDark()))
-            .backgroundColor(ProxyUiColors.chipRest(isProxyUiDark()))
-            .borderRadius(8)
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          Row({ space: 4 }) {
+            Circle()
+              .width(6)
+              .height(6)
+              .fill(latencyDotColor(node.delayMs))
+            Text(nodeDelayText(node.delayMs))
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(node.delayMs > 0 ? ProxyUiColors.textSecondary(isProxyUiDark())
+                : ProxyUiColors.textTertiary(isProxyUiDark()))
+              .maxLines(1)
+          }
+          .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+          .borderRadius(8)
+          .backgroundColor(ProxyUiColors.chipRest(isProxyUiDark()))
+          .alignItems(VerticalAlign.Center)
+
+          if (node.name === this.activeNodeName) {
+            Text('✓')
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(ProxyUiColors.success(isProxyUiDark()))
+              .width(18)
+          }
         }
-
-        Row({ space: 4 }) {
-          Circle()
-            .width(6)
-            .height(6)
-            .fill(latencyDotColor(node.delayMs))
-          Text(nodeDelayText(node.delayMs))
-            .fontSize(11)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(node.delayMs > 0 ? ProxyUiColors.textSecondary(isProxyUiDark())
-              : ProxyUiColors.textTertiary(isProxyUiDark()))
-            .maxLines(1)
-        }
-        .padding({ left: 7, right: 7, top: 3, bottom: 3 })
-        .borderRadius(8)
-        .backgroundColor(ProxyUiColors.chipRest(isProxyUiDark()))
         .alignItems(VerticalAlign.Center)
-
-        if (node.name === this.activeNodeName) {
-          Text('✓')
-            .fontSize(14)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(ProxyUiColors.success(isProxyUiDark()))
-            .width(20)
-        } else {
-          // Ping affordance: tap the 测 icon to trigger a single-node probe.
-          Text('测')
-            .fontSize(11)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.primary(isProxyUiDark()))
-            .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
-            .borderRadius(13)
-            .width(26)
-            .height(26)
-            .textAlign(TextAlign.Center)
-            .accessibilityText('测速节点 ' + node.name)
-            .onClick(() => this.onPingNode(node.name))
-        }
       }
+      .layoutWeight(1)
+      .height('100%')
       .alignItems(VerticalAlign.Center)
+      .onClick(() => this.onSelectNode(node.name))
+      .accessibilityText('节点 ' + node.name + '，延迟 ' + nodeDelayText(node.delayMs)
+        + (node.name === this.activeNodeName ? '，当前出口，点按查看' : '，点按选择'))
+
+      // Right-most: dedicated speed-test button. Always visible — including on
+      // the active node — so the user can re-probe the current exit.
+      Button(this.pingingNodeName === node.name ? '…' : '测')
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(ProxyUiColors.primary(isProxyUiDark()))
+        .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
+        .borderRadius(8)
+        .width(40)
+        .height(30)
+        .constraintSize({ minWidth: 38 })
+        .enabled(this.pingingNodeName !== node.name)
+        .stateEffect(true)
+        .onClick(() => this.onPingNode(node.name))
+        .accessibilityText('测速节点 ' + node.name
+          + (this.pingingNodeName === node.name ? '，测速中' : ''))
     }
     .width('100%')
     .constraintSize({ minHeight: 48 })
@@ -525,11 +569,6 @@ export struct NodeExplorerView {
       color: node.name === this.activeNodeName
         ? ProxyUiColors.primary(isProxyUiDark()) : ProxyUiColors.divider(isProxyUiDark())
     })
-    .accessibilityText('节点 ' + node.name + '，延迟 ' + nodeDelayText(node.delayMs)
-      + (node.name === this.activeNodeName ? '，当前出口，点按查看' : '，点按选择，长按测速'))
-    .gesture(LongPressGesture({ duration: 500 })
-      .onAction(() => this.onPingNode(node.name)))
-    .onClick(() => this.onSelectNode(node.name))
   }
 
   build() {
@@ -591,7 +630,9 @@ export struct NodeExplorerView {
       .height(32)
       .width('100%')
 
-      // Node list: virtualized, only the visible window (+6 cached) is built.
+      // Node rows: a plain paginated Column — NOT a second scroll container.
+      // ProxyTabView already provides the tab's single vertical scroll, so a
+      // nested List here would only add gesture-arena latency.
       if (this.resultCount === 0) {
         Text('暂无节点')
           .fontSize(13)
@@ -600,19 +641,31 @@ export struct NodeExplorerView {
           .padding(20)
           .textAlign(TextAlign.Center)
       } else {
-        List({ space: 6 }) {
-          LazyForEach(this.dataSource, (node: ProxyNode) => {
-            ListItem() {
-              this.nodeRow(node)
-            }
+        Column({ space: 6 }) {
+          ForEach(this.dataSource.slice(0, this.visibleCount), (node: ProxyNode) => {
+            this.nodeRow(node)
           }, (node: ProxyNode) => node.name + '_' + node.delayMs.toString() + '_'
             + (node.alive ? '1' : '0') + '_'
-            + (node.name === this.activeNodeName ? 'a' : 'i'))
+            + (node.name === this.activeNodeName ? 'a' : 'i')
+            + '_' + (this.pingingNodeName === node.name ? 'p' : 'i'))
+
+          if (this.visibleCount < this.resultCount) {
+            Button('展开更多节点 (' + this.visibleCount.toString() + ' / '
+              + this.resultCount.toString() + ')')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(ProxyUiColors.primary(isProxyUiDark()))
+              .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
+              .borderRadius(8)
+              .height(36)
+              .width('100%')
+              .stateEffect(true)
+              .onClick(() => this.expandVisibleRows())
+              .accessibilityText('展开更多节点，已显示 ' + this.visibleCount.toString()
+                + ' 个，共 ' + this.resultCount.toString() + ' 个')
+          }
         }
         .width('100%')
-        .cachedCount(6)
-        .scrollBar(BarState.Off)
-        .edgeEffect(EdgeEffect.Spring)
       }
     }
     .width('100%')

@@ -68,12 +68,37 @@ export class SegmentOption {
 @Component
 export struct SegmentedBar {
   @Prop options: Array<SegmentOption> = [];
-  @Prop selectedValue: string = '';
+  @Prop @Watch('onSelectedPropChanged') selectedValue: string = '';
   @Prop barHeight: number = 36;
   @Prop segmentFontSize: number = 12;
   @Prop neutralActive: boolean = false;
   onSelect: (value: string) => void = (value: string): void => {
   };
+
+  /**
+   * Local optimistic selection. A tap flips this synchronously on touch-up so
+   * the highlight pill jumps in the same frame, without waiting for the host
+   * to round-trip a new @Prop value (which used to visibly lag the finger).
+   */
+  @State private optimisticValue: string = '';
+
+  /** Host prop arrived → adopt it as the new truth. */
+  private onSelectedPropChanged(): void {
+    this.optimisticValue = this.selectedValue;
+  }
+
+  /** Rendered selection: optimistic while pending, host value otherwise. */
+  private effectiveSelected(): string {
+    return this.optimisticValue.length > 0 ? this.optimisticValue : this.selectedValue;
+  }
+
+  private selectOption(value: string): void {
+    if (this.effectiveSelected() === value) {
+      return;
+    }
+    this.optimisticValue = value;
+    this.onSelect(value);
+  }
 
   private segmentHeight(): number {
     return this.barHeight - 6;
@@ -102,11 +127,11 @@ export struct SegmentedBar {
       ForEach(this.options, (option: SegmentOption) => {
         Text(option.label)
           .fontSize(this.segmentFontSize)
-          .fontWeight(this.selectedValue === option.value
+          .fontWeight(this.effectiveSelected() === option.value
             ? FontWeight.Medium : FontWeight.Normal)
-          .fontColor(this.selectedValue === option.value ? this.activeTextColor()
+          .fontColor(this.effectiveSelected() === option.value ? this.activeTextColor()
             : ProxyUiColors.textSecondary(isProxyUiDark()))
-          .backgroundColor(this.selectedValue === option.value
+          .backgroundColor(this.effectiveSelected() === option.value
             ? this.activeBackground() : Color.Transparent)
           .borderRadius(8)
           .height(this.segmentHeight())
@@ -114,11 +139,12 @@ export struct SegmentedBar {
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .textAlign(TextAlign.Center)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .accessibilityText(option.label
-            + (this.selectedValue === option.value ? '，已选中' : '，未选中'))
-          .onClick(() => this.onSelect(option.value))
+            + (this.effectiveSelected() === option.value ? '，已选中' : '，未选中'))
+          .onClick(() => this.selectOption(option.value))
       }, (option: SegmentOption) => option.value
-        + (this.selectedValue === option.value ? '_on' : '_off'))
+        + (this.effectiveSelected() === option.value ? '_on' : '_off'))
     }
     .width('100%')
     .height(this.barHeight)
