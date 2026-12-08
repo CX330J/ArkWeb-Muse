@@ -16,7 +16,7 @@
  */
 
 import { fileIo } from '@kit.CoreFileKit';
-import { ILogger, IPreferencesStore } from '../../contracts/CoreContracts';
+import { ILogger, IPreferencesStore, ISecureVault } from '../../contracts/CoreContracts';
 import { ProxyGroup, ProxyNode, SubscriptionRecord } from '../../contracts/ProxyContracts';
 import {
   ParsedSubscriptionData,
@@ -35,6 +35,12 @@ interface RegistryEntry {
   id: string;
   name: string;
   url: string;
+  /**
+   * HUKS cipher payload of the subscription URL. When present, `url` holds a
+   * REDACTED display form only and `urlEncrypted` is the authoritative
+   * source. Legacy records carry a plaintext `url` and no `urlEncrypted`.
+   */
+  urlEncrypted?: string;
   updatedAt: number;
   nodeCount: number;
   updateIntervalHours: number;
@@ -400,6 +406,14 @@ export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): 
     const renames: Map<string, string> = new Map<string, string>();
     for (let i = 0; i < input.data.proxies.length; i++) {
       const node: ProxyNode = input.data.proxies[i];
+      // A node literally named after a mihomo builtin (DIRECT / REJECT /
+      // GLOBAL / COMPATIBLE / PASS / REJECT-DROP) would shadow or resolve to
+      // that builtin outbound — DIRECT means a real-IP leak. Such entries are
+      // dropped from the pooled `proxies` list ENTIRELY, not merely hidden
+      // from the name index.
+      if (isReservedBuiltinName(node.name)) {
+        continue;
+      }
       let name: string = node.name;
       if (usedNames.has(name)) {
         let candidate: string = '[' + subName + '] ' + node.name;
@@ -496,9 +510,12 @@ class BatchRefreshState {
 export class Subscriptions {
   private prefs: IPreferencesStore | null = null;
   private logger: ILogger | null = null;
+  private vault: ISecureVault | null = null;
   private filesDir: string = '';
   private records: Array<SubscriptionRecord> = [];
   private activeId: string = '';
+  /** id -> HUKS cipher payload of the subscription URL (never logged). */
+  private encryptedUrls: Map<string, string> = new Map();
   /** id -> parsed data memory cache (populated by local reads and fetches). */
   private dataCache: Map<string, ParsedSubscriptionData> = new Map();
   /** Merged view over ALL saved subscriptions (redundant pool). */
@@ -506,10 +523,17 @@ export class Subscriptions {
   private pooledGroups: Array<ProxyGroup> = [];
   private initialized: boolean = false;
 
-  constructor(prefs: IPreferencesStore | null, filesDir: string, logger: ILogger | null) {
+  /**
+   * The optional 4th `vault` argument keeps every existing 3-argument call
+   * site compiling untouched. When supplied, subscription URLs are encrypted
+   * at rest (HUKS) and only a redacted display URL is persisted.
+   */
+  constructor(prefs: IPreferencesStore | null, filesDir: string, logger: ILogger | null,
+    vault?: ISecureVault) {
     this.prefs = prefs;
     this.filesDir = filesDir;
     this.logger = logger;
+    this.vault = vault !== undefined ? vault : null;
   }
 
   /** Load registry from preferences (idempotent). */
@@ -630,27 +654,46 @@ export class Subscriptions {
     if (trimmed.length === 0) {
       return { ok: false, error: 'url is empty' };
     }
-    // Duplicate URL -> return the existing record untouched.
+    // Duplicate URL -> return the existing record untouched. Encrypted
+    // records are compared through their DECRYPTED form, legacy plaintext
+    // records through `url` directly.
     for (let i = 0; i < this.records.length; i++) {
-      if (this.records[i].url === trimmed) {
+      const existingUrl: string = await this.resolveRecordUrl(this.records[i]);
+      if (existingUrl.length > 0 && existingUrl === trimmed) {
         await this.getPooledData();
         return { ok: true, record: this.records[i] };
       }
     }
     const id: string = Date.now().toString() + '_' + Math.floor(Math.random() * 1000).toString();
     const displayName: string = name.trim().length > 0 ? name.trim() : nameFromUrl(trimmed);
+    let storedUrl: string = trimmed;
+    let urlEncrypted: string = '';
+    if (this.vault !== null) {
+      try {
+        urlEncrypted = await this.vault.encryptString(trimmed);
+      } catch (err) {
+        // Never silently persist a plaintext subscription token.
+        this.logWarn('subscription url encryption failed');
+        return { ok: false, error: 'failed to secure subscription url' };
+      }
+      storedUrl = redactUrlSecrets(trimmed);
+    }
     const record: SubscriptionRecord = {
       id: id,
       name: displayName,
-      url: trimmed,
+      url: storedUrl,
       updatedAt: 0,
       nodeCount: 0,
       updateIntervalHours: 0,
       active: true
     };
+    if (urlEncrypted.length > 0) {
+      this.encryptedUrls.set(id, urlEncrypted);
+    }
     // Fetch first: a registration without data is useless to the user.
     const fetched: SubscriptionOpResult = await this.fetchInto(record);
     if (!fetched.ok) {
+      this.encryptedUrls.delete(id);
       return fetched;
     }
     this.records.push(record);
@@ -736,8 +779,9 @@ export class Subscriptions {
     await this.init();
     const targets: Array<SubscriptionRecord> = [];
     for (let i = 0; i < this.records.length; i++) {
-      if (this.records[i].url.trim().length > 0) {
-        targets.push(this.records[i]);
+      const record: SubscriptionRecord = this.records[i];
+      if (record.url.trim().length > 0 || this.encryptedUrls.has(record.id)) {
+        targets.push(record);
       }
     }
     const total: number = targets.length;
@@ -808,6 +852,7 @@ export class Subscriptions {
     }
     this.records = next;
     this.dataCache.delete(id);
+    this.encryptedUrls.delete(id);
     if (this.activeId === id) {
       this.activeId = this.records.length > 0 ? this.records[0].id : '';
       const prefs: IPreferencesStore | null = this.prefs;
@@ -886,13 +931,36 @@ export class Subscriptions {
   // internals
   // --------------------------------------------------------------------------
 
+  /**
+   * Resolve a record's REAL source URL: HUKS-decrypted `urlEncrypted` when
+   * present, otherwise the legacy plaintext `url`. Returns '' when neither
+   * yields a usable URL (pasted subscriptions, decrypt failure).
+   */
+  private async resolveRecordUrl(record: SubscriptionRecord): Promise<string> {
+    const encrypted: string | undefined = this.encryptedUrls.get(record.id);
+    if (encrypted !== undefined && encrypted.length > 0) {
+      if (this.vault === null) {
+        this.logWarn('encrypted subscription url present but no secure vault is wired');
+        return '';
+      }
+      try {
+        return await this.vault.decryptString(encrypted);
+      } catch (err) {
+        this.logWarn('subscription url decryption failed');
+        return '';
+      }
+    }
+    return record.url;
+  }
+
   /** Fetch + cache one record; updates record metadata in place on success. */
   private async fetchInto(record: SubscriptionRecord): Promise<SubscriptionOpResult> {
-    if (record.url.length === 0) {
+    const sourceUrl: string = await this.resolveRecordUrl(record);
+    if (sourceUrl.length === 0) {
       // Pasted subscriptions have no source URL; nothing to refresh.
       return { ok: false, error: 'subscription has no source url (pasted content)' };
     }
-    const parsed: SubscriptionParseResult = await SubscriptionLoader.fetchAndParse(record.url);
+    const parsed: SubscriptionParseResult = await SubscriptionLoader.fetchAndParse(sourceUrl);
     if (!parsed.ok) {
       // Network/parse failure: fall back to whatever cache still exists.
       const cached: ParsedSubscriptionData | null = await this.loadCached(record.id);
@@ -1021,6 +1089,7 @@ export class Subscriptions {
       return out;
     }
     const arr: Array<Object> = parsed as Array<Object>;
+    this.encryptedUrls = new Map<string, string>();
     for (let i = 0; i < arr.length; i++) {
       const item: Object | null = arr[i];
       if (item === null || item === undefined || typeof item !== 'object') {
@@ -1030,6 +1099,10 @@ export class Subscriptions {
       const id: string = strField(io, 'id');
       if (id.length === 0) {
         continue;
+      }
+      const encrypted: string = strField(io, 'urlEncrypted');
+      if (encrypted.length > 0) {
+        this.encryptedUrls.set(id, encrypted);
       }
       out.push({
         id: id,
@@ -1050,7 +1123,25 @@ export class Subscriptions {
       return;
     }
     try {
-      await prefs.putString(KEY_REGISTRY, JSON.stringify(this.records));
+      // Registry entries carry the encrypted URL separately so the persisted
+      // `url` field can stay a redacted display value.
+      const entries: Array<RegistryEntry> = [];
+      for (let i = 0; i < this.records.length; i++) {
+        const record: SubscriptionRecord = this.records[i];
+        const encrypted: string | undefined = this.encryptedUrls.get(record.id);
+        const entry: RegistryEntry = {
+          id: record.id,
+          name: record.name,
+          url: record.url,
+          urlEncrypted: encrypted !== undefined ? encrypted : '',
+          updatedAt: record.updatedAt,
+          nodeCount: record.nodeCount,
+          updateIntervalHours: record.updateIntervalHours,
+          active: record.active
+        };
+        entries.push(entry);
+      }
+      await prefs.putString(KEY_REGISTRY, JSON.stringify(entries));
       await prefs.putString(KEY_ACTIVE_ID, this.activeId);
     } catch (err) {
       this.logWarn('persist failed: ' + JSON.stringify(err));

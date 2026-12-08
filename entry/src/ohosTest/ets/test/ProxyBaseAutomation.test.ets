@@ -885,8 +885,9 @@ export default function proxyBaseAutomationTest() {
       const proxiesStart: number = exitSection.indexOf('proxies:');
       const proxiesEnd: number = exitSection.indexOf('\n', proxiesStart);
       const proxiesLine: string = exitSection.substring(proxiesStart, proxiesEnd);
+      // P1-PROXY-8: no plain 1-hop auto-select group inside the chained exit.
       expect(proxiesLine).assertEqual('proxies: ["自动容灾优选", ' +
-        '"Webshare | a | US, West #1: [LA] \\"edge\\"", "Muse · 自动选择"]');
+        '"Webshare | a | US, West #1: [LA] \\"edge\\""]');
     });
 
     it('museIsPinnedBeforeSubscriptionRules', 0, () => {

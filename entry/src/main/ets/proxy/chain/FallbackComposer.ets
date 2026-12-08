@@ -131,17 +131,23 @@ function slotsOf(state: ComposerState, server: string): number {
   return state.serverSlots.has(server) ? state.serverSlots.get(server)! : 0;
 }
 
-function isSharedHost(rows: Array<FallbackRow>, server: string): boolean {
-  let count = 0;
+/**
+ * Shared-host set in O(N): count occurrences once, then mark every server
+ * seen more than once. (The previous per-row scan made composition O(N²).)
+ */
+function computeSharedHosts(rows: Array<FallbackRow>): Set<string> {
+  const counts: Map<string, number> = new Map<string, number>();
   for (const r of rows) {
-    if (r.server === server) {
-      count++;
-      if (count > 1) {
-        return true;
-      }
-    }
+    const held = counts.has(r.server) ? counts.get(r.server)! : 0;
+    counts.set(r.server, held + 1);
   }
-  return false;
+  const shared: Set<string> = new Set<string>();
+  counts.forEach((count: number, server: string): void => {
+    if (count > 1) {
+      shared.add(server);
+    }
+  });
+  return shared;
 }
 
 /** Host slot cap: 4 healthy / 2 degraded (v3.1 semantics). */
@@ -158,6 +164,9 @@ function maxSlotsFor(row: FallbackRow): number {
  */
 function runComposerPasses(state: ComposerState, subset: Array<FallbackRow>,
   sharedHosts: Set<string>, limit: number, maxSlotsPerSharedHost?: number): void {
+  const configuredCap: number =
+    maxSlotsPerSharedHost !== undefined && maxSlotsPerSharedHost > 0
+      ? maxSlotsPerSharedHost : DEFAULT_MAX_SLOTS_PER_SHARED_HOST;
   // ---- Pass 1: independent single-host servers first, alternating airports.
   const independent = subset.filter((r: FallbackRow): boolean => !sharedHosts.has(r.server));
   // Alternate airports: bucket by airport, round-robin.
@@ -250,32 +259,34 @@ function runComposerPasses(state: ComposerState, subset: Array<FallbackRow>,
         .sort((a: FallbackRow, b: FallbackRow): number => a.healthScore - b.healthScore);
       const degraded = hostRows.filter((r: FallbackRow): boolean => r.degraded)
         .sort((a: FallbackRow, b: FallbackRow): number => a.healthScore - b.healthScore);
-      const cap = Math.min(
-        maxSlotsPerSharedHost !== undefined && maxSlotsPerSharedHost > 0 ? maxSlotsPerSharedHost
-          : DEFAULT_MAX_SLOTS_PER_SHARED_HOST,
-        maxSlotsFor(hostRows[0]));
+      // Per-row cap: the configured cap AND the row's own healthy/degraded
+      // cap (P2-PROXY-2 / P2-APP-23). A degraded row therefore respects the
+      // tighter of the two instead of the first row's cap.
       // Near slots first (≤3), then remote (≤1).
       for (const r of healthy) {
-        if (slotsOf(state, server) >= cap) {
+        const rowCap = Math.min(configuredCap, maxSlotsFor(r));
+        if (slotsOf(state, server) >= rowCap) {
           break;
         }
-        if (r.isNear && tryAdmit(state, r, cap)) {
+        if (r.isNear && tryAdmit(state, r, rowCap)) {
           sharedProgress = true;
         }
       }
       for (const r of healthy) {
-        if (slotsOf(state, server) >= cap) {
+        const rowCap = Math.min(configuredCap, maxSlotsFor(r));
+        if (slotsOf(state, server) >= rowCap) {
           break;
         }
-        if (!r.isNear && tryAdmit(state, r, cap)) {
+        if (!r.isNear && tryAdmit(state, r, rowCap)) {
           sharedProgress = true;
         }
       }
       for (const r of degraded) {
-        if (slotsOf(state, server) >= cap) {
+        const rowCap = Math.min(configuredCap, maxSlotsFor(r));
+        if (slotsOf(state, server) >= rowCap) {
           break;
         }
-        if (tryAdmit(state, r, cap)) {
+        if (tryAdmit(state, r, rowCap)) {
           sharedProgress = true;
         }
       }
@@ -294,7 +305,7 @@ function runComposerPasses(state: ComposerState, subset: Array<FallbackRow>,
     if (state.chosen.length >= limit) {
       break;
     }
-    tryAdmit(state, r, maxSlotsFor(r));
+    tryAdmit(state, r, Math.min(configuredCap, maxSlotsFor(r)));
   }
 }
 
@@ -332,13 +343,8 @@ export function composeFallbackOrder(rows: Array<FallbackRow>, poolSize?: number
     }
   }
 
-  // Classify shared vs independent hosts over the FULL row set.
-  const sharedHosts: Set<string> = new Set<string>();
-  for (const r of rows) {
-    if (isSharedHost(rows, r.server)) {
-      sharedHosts.add(r.server);
-    }
-  }
+  // Classify shared vs independent hosts over the FULL row set (O(N)).
+  const sharedHosts: Set<string> = computeSharedHosts(rows);
 
   const nearRows: Array<FallbackRow> = rows.filter((r: FallbackRow): boolean => r.isNear);
   const farRows: Array<FallbackRow> = rows.filter((r: FallbackRow): boolean => !r.isNear);

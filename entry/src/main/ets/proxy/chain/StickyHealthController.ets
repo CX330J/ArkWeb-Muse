@@ -524,8 +524,64 @@ class FastBootWaveState {
  * 4. periodically: `evaluateProactiveOrPromote(probeFn, switchFn)`.
  * 5. persist/restore with `exportStateJson()` / `importStateJson()`.
  */
+/** Deep-enough copy of a policy (array copied, primitives by value). */
+function clonePolicy(policy: StickyHealthPolicy): StickyHealthPolicy {
+  const copy: StickyHealthPolicy = {
+    primaryUrl: policy.primaryUrl,
+    secondaryUrl: policy.secondaryUrl,
+    windowSec: policy.windowSec,
+    historyMax: policy.historyMax,
+    activeFailRounds: policy.activeFailRounds,
+    switchCooldownSec: policy.switchCooldownSec,
+    proactiveCooldownSec: policy.proactiveCooldownSec,
+    emergencyMinGapSec: policy.emergencyMinGapSec,
+    abandonCooldownSec: policy.abandonCooldownSec,
+    quarantineSec: policy.quarantineSec,
+    backoffScheduleSec: policy.backoffScheduleSec.slice(),
+    minSamples: policy.minSamples,
+    candidateMinSamples: policy.candidateMinSamples,
+    candidateMinSuccess: policy.candidateMinSuccess,
+    candidateVerifyProbes: policy.candidateVerifyProbes,
+    candidateVerifyRequired: policy.candidateVerifyRequired,
+    samplePenaltyMs: policy.samplePenaltyMs,
+    failPenaltyMs: policy.failPenaltyMs,
+    jitterWeight: policy.jitterWeight,
+    jitterCapMs: policy.jitterCapMs,
+    ewmaPenaltyMs: policy.ewmaPenaltyMs,
+    hostEwmaPenaltyMs: policy.hostEwmaPenaltyMs,
+    hostReserveMax: policy.hostReserveMax,
+    proactiveMinSamples: policy.proactiveMinSamples,
+    proactiveMinSpanSec: policy.proactiveMinSpanSec,
+    proactiveMinSuccess: policy.proactiveMinSuccess,
+    proactiveMinAdvantageMs: policy.proactiveMinAdvantageMs,
+    proactiveMinAdvantageRatio: policy.proactiveMinAdvantageRatio,
+    proactiveDegradedMedianMs: policy.proactiveDegradedMedianMs,
+    proactiveDegradedSuccess: policy.proactiveDegradedSuccess,
+    fastUpgradeMinAdvantageMs: policy.fastUpgradeMinAdvantageMs,
+    fastUpgradeMinAdvantageRatio: policy.fastUpgradeMinAdvantageRatio,
+    fastUpgradeMinSamples: policy.fastUpgradeMinSamples,
+    promoteMinSamples: policy.promoteMinSamples,
+    promoteMinSuccess: policy.promoteMinSuccess,
+    promoteMinSpanSec: policy.promoteMinSpanSec,
+    promoteFreshnessSec: policy.promoteFreshnessSec,
+    restoreWaitSec: policy.restoreWaitSec,
+    viableMinSuccess: policy.viableMinSuccess,
+    viableMaxEwmaFail: policy.viableMaxEwmaFail,
+    candidateBlockStreak: policy.candidateBlockStreak,
+    defaultMedianMs: policy.defaultMedianMs,
+    defaultScoreMedianMs: policy.defaultScoreMedianMs,
+    probeMinBudgetMs: policy.probeMinBudgetMs,
+    probeMaxBudgetMs: policy.probeMaxBudgetMs,
+    verifyProbeBudgetMs: policy.verifyProbeBudgetMs,
+    promoteProbeBudgetMs: policy.promoteProbeBudgetMs,
+    initialProbeBudgetMs: policy.initialProbeBudgetMs,
+    initialConcurrency: policy.initialConcurrency
+  };
+  return copy;
+}
+
 export class StickyHealthController {
-  private readonly policy: StickyHealthPolicy;
+  private policy: StickyHealthPolicy;
   private readonly clockFn: ClockFn;
 
   private topology: Map<string, NodeTopologyMeta> = new Map<string, NodeTopologyMeta>();
@@ -584,6 +640,14 @@ export class StickyHealthController {
     }
     for (const name of this.farPool) {
       known.add(name);
+    }
+    // P2-PROXY-16: an observed active that vanished from the new topology
+    // must be cleared — otherwise failover keeps excluding a ghost node and
+    // `getActiveNode()` reports a route that no longer exists.
+    if (this.active !== null && !known.has(this.active)) {
+      this.active = null;
+      this.activeTier = null;
+      this.activeFailRounds = 0;
     }
     this.pruneMapToKnown(this.history, known);
     this.pruneMapToKnown(this.nodeState, known);
@@ -675,6 +739,25 @@ export class StickyHealthController {
     return this.networkOffline;
   }
 
+  /**
+   * Apply the user's chain policy (P1-UI-20):
+   *  - `activeFailRounds`: consecutive failed rounds before failover (1..10);
+   *  - `switchCooldownSec`: normal switch cooldown (30..3600 s).
+   *
+   * The policy object is COPIED first so the shared module default is never
+   * mutated across controllers/tests.
+   */
+  applyPolicyOverrides(activeFailRounds: number, switchCooldownSec: number): void {
+    const next: StickyHealthPolicy = clonePolicy(this.policy);
+    if (Number.isFinite(activeFailRounds)) {
+      next.activeFailRounds = Math.max(1, Math.min(10, Math.round(activeFailRounds)));
+    }
+    if (Number.isFinite(switchCooldownSec)) {
+      next.switchCooldownSec = Math.max(30, Math.min(3600, Math.round(switchCooldownSec)));
+    }
+    this.policy = next;
+  }
+
   // --------------------------------------------------------------------------
   // near-only stage machine (OpenWrt v3.1 `update_stage`)
   // --------------------------------------------------------------------------
@@ -724,11 +807,15 @@ export class StickyHealthController {
       nearError = errored / sampled.length;
     }
     const enough: boolean = nearProven >= Math.min(8, near.length) && near.length > 0;
-    if (near.length === 0 || (enough && confirmedNear < 3)) {
+    // P2-PROXY-15: a 1-2 node NEAR pool can never produce 3 confirmed nodes,
+    // so the healthy threshold scales down to the pool size. Without this the
+    // stage latched in `reserve-probing` forever on tiny pools.
+    const minHealthy: number = Math.min(3, near.length);
+    if (near.length === 0 || (enough && confirmedNear < minHealthy)) {
       this.stage = 'reserve-probing';
       this.nearRecoveredAt = 0;
     } else if (this.stage === 'reserve-probing') {
-      if (confirmedNear >= 3 && (sampled.length === 0 || nearError <= 0.5)) {
+      if (confirmedNear >= minHealthy && (sampled.length === 0 || nearError <= 0.5)) {
         if (this.nearRecoveredAt === 0) {
           this.nearRecoveredAt = this.now();
         }
@@ -953,7 +1040,8 @@ export class StickyHealthController {
     for (let index = 0; index < this.policy.candidateVerifyProbes; index++) {
       const url: string = (index % 2) === 0 ? this.policy.primaryUrl : this.policy.secondaryUrl;
       const value: number = await probeFn(nodeName, url, this.policy.verifyProbeBudgetMs);
-      this.recordProbe(nodeName, value);
+      // Chain-only probe: never poison the shared front-host EWMA.
+      this.recordProbeWithHostPolicy(nodeName, value, false);
       results.push(value);
       if (this.isSuccess(value)) {
         successes++;
@@ -1247,7 +1335,23 @@ export class StickyHealthController {
       allRows.push(row);
     }
     let succeededTotal: number = nearPhase.succeeded;
-    const offline: boolean = nearPhase.offline;
+    let offline: boolean = nearPhase.offline;
+
+    // ---- Phase 1b: ONE bounded SECONDARY-URL near wave (P2-PROXY-17).
+    // A primary URL can be blocked on an otherwise healthy near route; a
+    // single secondary-URL pass over the first unblocked near candidates
+    // avoids a needless FAR emergency fallback.
+    if (succeededTotal === 0 && !offline && this.nearPool.length > 0) {
+      const secondaryPhase: FastWaveResult = await this.runSecondaryNearWave(probeFn,
+        limit, targets, graceAfterFirstMs, budget, onProbeResult, firstWaveSize);
+      for (const row of secondaryPhase.rows) {
+        allRows.push(row);
+      }
+      succeededTotal += secondaryPhase.succeeded;
+      if (secondaryPhase.offline) {
+        offline = true;
+      }
+    }
 
     // ---- Phase 2: FAR EMERGENCY FALLBACK ONLY (total near outage).
     if (succeededTotal === 0 && !offline && this.farPool.length > 0) {
@@ -1328,7 +1432,8 @@ export class StickyHealthController {
       const fallback: boolean = w > 0;
       const result: FastWaveResult = await this.runFastWave(wave, probeFn, limit, targets,
         fallback ? FAST_BOOT_FALLBACK_GRACE_MS : Math.max(0, graceAfterFirstMs),
-        fallback ? Math.max(budget, FAST_BOOT_FALLBACK_BUDGET_MS) : budget, onProbeResult);
+        fallback ? Math.max(budget, FAST_BOOT_FALLBACK_BUDGET_MS) : budget, onProbeResult,
+        this.policy.primaryUrl);
       for (const row of result.rows) {
         rows.push(row);
       }
@@ -1342,6 +1447,32 @@ export class StickyHealthController {
     }
     const phase: FastWaveResult = { rows: rows, succeeded: succeeded, offline: offline };
     return phase;
+  }
+
+  /**
+   * ONE bounded SECONDARY-URL wave over the first unblocked NEAR candidates
+   * (P2-PROXY-17). Runs only when every primary-URL near wave failed and the
+   * controller is not offline, so a blocked primary probe endpoint does not
+   * force an unnecessary FAR (US) emergency fallback.
+   */
+  private async runSecondaryNearWave(probeFn: StickyProbeFn, limit: number,
+    targets: number, graceAfterFirstMs: number, budget: number,
+    onProbeResult: ((nodeName: string, delayMs: number) => void) | undefined,
+    firstWaveSize: number): Promise<FastWaveResult> {
+    const ordered: Array<string> = this.fastBootOrderForTier(PoolTier.NEAR);
+    if (ordered.length === 0) {
+      const empty: FastWaveResult = { rows: [], succeeded: 0, offline: false };
+      return empty;
+    }
+    const unblockedCount: number = this.fastBootUnblockedCountForTier(PoolTier.NEAR);
+    const end: number = Math.min(Math.max(1, firstWaveSize), unblockedCount);
+    const wave: Array<string> = ordered.slice(0, end);
+    if (wave.length === 0) {
+      const empty: FastWaveResult = { rows: [], succeeded: 0, offline: false };
+      return empty;
+    }
+    return this.runFastWave(wave, probeFn, limit, targets, Math.max(0, graceAfterFirstMs),
+      budget, onProbeResult, this.policy.secondaryUrl);
   }
 
   /**
@@ -1460,7 +1591,8 @@ export class StickyHealthController {
    */
   private runFastWave(wave: Array<string>, probeFn: StickyProbeFn, concurrency: number,
     targetSuccesses: number, graceAfterFirstMs: number, probeBudgetMs: number,
-    onProbeResult?: (nodeName: string, delayMs: number) => void): Promise<FastWaveResult> {
+    onProbeResult: ((nodeName: string, delayMs: number) => void) | undefined,
+    probeUrl: string): Promise<FastWaveResult> {
     return new Promise<FastWaveResult>((resolve: (value: FastWaveResult) => void): void => {
       const state: FastBootWaveState = new FastBootWaveState();
       state.wave = wave;
@@ -1470,7 +1602,7 @@ export class StickyHealthController {
       state.resolveFn = resolve;
       state.onProbeResult = onProbeResult !== undefined ? onProbeResult : null;
       for (let worker = 0; worker < state.workerCount; worker++) {
-        this.fastWaveWorker(state, probeFn, probeBudgetMs).catch((): void => {
+        this.fastWaveWorker(state, probeFn, probeBudgetMs, probeUrl).catch((): void => {
           // A worker rejection must never reject the boot race.
         });
       }
@@ -1478,7 +1610,7 @@ export class StickyHealthController {
   }
 
   private async fastWaveWorker(state: FastBootWaveState, probeFn: StickyProbeFn,
-    probeBudgetMs: number): Promise<void> {
+    probeBudgetMs: number, probeUrl: string): Promise<void> {
     while (!state.settled) {
       const index: number = state.cursor;
       state.cursor = index + 1;
@@ -1488,7 +1620,7 @@ export class StickyHealthController {
       const name: string = state.wave[index];
       let delay: number = STICKY_PROBE_FAIL;
       try {
-        delay = await probeFn(name, this.policy.primaryUrl, probeBudgetMs);
+        delay = await probeFn(name, probeUrl, probeBudgetMs);
       } catch (err) {
         delay = STICKY_PROBE_FAIL;
       }
@@ -1496,8 +1628,9 @@ export class StickyHealthController {
         state.offline = true;
       }
       // Record immediately: even probes that finish after the race settles
-      // seed the rolling history / UI latencies.
-      this.recordProbe(name, delay);
+      // seed the rolling history / UI latencies. These are chain-only
+      // measurements, so the shared front-host EWMA stays untouched.
+      this.recordProbeWithHostPolicy(name, delay, false);
       const onProbe: ((nodeName: string, delayMs: number) => void) | null = state.onProbeResult;
       if (onProbe !== null) {
         try {
@@ -1584,9 +1717,10 @@ export class StickyHealthController {
     await Promise.all(workers);
 
     // Record in screening order so history/EWMA updates are deterministic
-    // even when probe promises resolve out of order.
+    // even when probe promises resolve out of order. Screening probes are
+    // chain-only: the shared front-host EWMA is never penalised here.
     for (let index = 0; index < total; index++) {
-      this.recordProbe(order[index], delays[index]);
+      this.recordProbeWithHostPolicy(order[index], delays[index], false);
       const result: ScreeningResult = {
         name: order[index],
         tier: tier,
@@ -1855,7 +1989,8 @@ export class StickyHealthController {
       const delay: number = await this.checkRouteDualUrl(pick.name, probeFn);
       const ok: boolean = this.isSuccess(delay);
       if (delay !== STICKY_PROBE_OFFLINE) {
-        this.recordProbe(pick.name, delay);
+        // Chain-only probe: node reputation updates, host EWMA is spared.
+        this.recordProbeWithHostPolicy(pick.name, delay, false);
       }
       const row: WarmReserveResult = {
         nodeName: pick.name,

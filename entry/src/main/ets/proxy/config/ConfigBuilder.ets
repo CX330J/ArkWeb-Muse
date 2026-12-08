@@ -69,6 +69,17 @@ export interface ChainConfigInjection {
   airportBypassDomains: Array<string>;
   /** Reject overseas QUIC (UDP/443). */
   rejectOverseasQuic: boolean;
+  /**
+   * When false, the airport bypass rule block is omitted entirely (the user
+   * disabled direct airport access). Defaults to true when absent.
+   */
+  bypassAirportDomains?: boolean;
+  /**
+   * Structural chain-validation failures. A non-empty list makes the chain
+   * injection unusable (ProxyManager fails closed instead of booting a
+   * partially valid chain pool).
+   */
+  validationErrors?: Array<string>;
 }
 
 /** Everything the builder needs. All ports/paths/selections parameterized. */
@@ -221,7 +232,18 @@ export function filterRealProxyNodes(nodes: Array<ProxyNode>): Array<ProxyNode> 
     }
   }
   if (kept.length === 0 && nodes.length > 0) {
-    return nodes;
+    // Safety fallback for a tiny hand-written subscription, but ONLY for
+    // entries that can still become a working proxy: a non-empty server and
+    // a valid TCP port. A banner pseudo-node (empty server / port 0) must
+    // never reach the kernel just because every other node looked like junk.
+    const usable: Array<ProxyNode> = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const node: ProxyNode = nodes[i];
+      if (node.server.trim().length > 0 && node.port > 0 && node.port <= 65535) {
+        usable.push(node);
+      }
+    }
+    return usable;
   }
   return kept;
 }
@@ -450,17 +472,19 @@ function splitChainGroupBlocks(entries: Array<string>): Array<Array<string>> {
 }
 
 /**
- * Rewrite one pre-rendered chain group block so persisted `groupSelections`
- * and the fast standard auto-select path keep working after deduplication.
+ * Rewrite one pre-rendered chain group block so a persisted
+ * `groupSelections` choice keeps working after deduplication.
  *
  * The chain composer emits `proxies: [...]` inline; a block list is also
  * handled. DIRECT is stripped (the chained exit must never bypass the
- * proxy), the selected member is hoisted to the head and `extraMember` (the
- * auto-select group) is appended when it is missing. Indentation is preserved
- * exactly, so the rewritten block still sits on the uniform 2-space grid.
+ * proxy) and the selected member is hoisted to the head.
+ *
+ * A plain 1-hop group (`Muse · 自动选择`, a url-test over raw airport nodes)
+ * is NEVER appended: the chained exit group must only ever route through the
+ * 2-hop landing chains. Indentation is preserved exactly, so the rewritten
+ * block still sits on the uniform 2-space grid.
  */
-function rewriteChainGroupBlock(block: Array<string>, selection: string,
-  extraMember: string): Array<string> {
+function rewriteChainGroupBlock(block: Array<string>, selection: string): Array<string> {
   let listIndex: number = -1;
   let inline: boolean = false;
   for (let i = 0; i < block.length; i++) {
@@ -497,9 +521,6 @@ function rewriteChainGroupBlock(block: Array<string>, selection: string,
   if (selection.length > 0 && ordered.indexOf(selection) >= 0) {
     // Persisted user choice moves to the head so the kernel boots on it.
     ordered = [selection].concat(ordered.filter((m: string): boolean => m !== selection));
-  }
-  if (extraMember.length > 0 && ordered.indexOf(extraMember) < 0) {
-    ordered.push(extraMember);
   }
   if (ordered.length === 0) {
     // Fail closed instead of silently routing direct.
@@ -589,10 +610,38 @@ function emitPreRendered(chunk: string, prefix: string, out: Array<string>): voi
   }
 }
 
-/** True when the node name marks it as a US exit (name-based heuristic). */
+/** ASCII letter-only boundary test (digits/punctuation are token breaks). */
+function hasAsciiWordToken(text: string, token: string): boolean {
+  let from: number = 0;
+  while (from <= text.length - token.length) {
+    const idx: number = text.indexOf(token, from);
+    if (idx < 0) {
+      return false;
+    }
+    const beforeCode: number = idx > 0 ? text.charCodeAt(idx - 1) : 0;
+    const beforeLetter: boolean = (beforeCode >= 65 && beforeCode <= 90) ||
+      (beforeCode >= 97 && beforeCode <= 122);
+    const end: number = idx + token.length;
+    const afterCode: number = end < text.length ? text.charCodeAt(end) : 0;
+    const afterLetter: boolean = (afterCode >= 65 && afterCode <= 90) ||
+      (afterCode >= 97 && afterCode <= 122);
+    if (!beforeLetter && !afterLetter) {
+      return true;
+    }
+    from = idx + 1;
+  }
+  return false;
+}
+
+/**
+ * True when the node name marks it as a US exit (name-based heuristic).
+ *
+ * `us` uses a word boundary so `Russia` / `Australia` (both contain the
+ * letters `us`) are never reordered as US nodes.
+ */
 function isUsNodeName(name: string): boolean {
   const lower: string = name.toLowerCase();
-  return lower.indexOf('us') >= 0 || lower.indexOf('美国') >= 0 ||
+  return hasAsciiWordToken(lower, 'us') || lower.indexOf('美国') >= 0 ||
     lower.indexOf('united states') >= 0 || lower.indexOf('🇺🇸') >= 0;
 }
 
@@ -665,6 +714,87 @@ function setGroupProxies(block: Array<string>, keyIndent: number,
   }
   return out;
 }
+
+/** One `rule-providers:` entry (name + normalized lines + declared type). */
+interface RuleProviderBlock {
+  name: string;
+  lines: Array<string>;
+  type: string;
+}
+
+/** Result of the remote-provider strip pass. */
+interface RuleProviderFilterResult {
+  lines: Array<string>;
+  /** Provider names that survived (RULE-SET rules may reference these). */
+  keptNames: Set<string>;
+}
+
+/**
+ * Split normalized `rule-providers:` lines into per-provider blocks.
+ * A top-level (indent 0) `name:` line starts a new block; everything more
+ * indented belongs to it.
+ */
+function splitRuleProviderBlocks(lines: Array<string>): Array<RuleProviderBlock> {
+  const blocks: Array<RuleProviderBlock> = [];
+  let current: RuleProviderBlock | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line: string = lines[i];
+    if (line.trim().length === 0) {
+      continue;
+    }
+    const indent: number = leadingSpacesOf(line);
+    const trimmed: string = line.trim();
+    const isTopLevel: boolean = indent === 0 && !trimmed.startsWith('- ') &&
+      trimmed.endsWith(':');
+    if (isTopLevel) {
+      const name: string = trimmed.substring(0, trimmed.length - 1).trim();
+      current = { name: name, lines: [line], type: '' };
+      blocks.push(current);
+      continue;
+    }
+    if (current === null) {
+      current = { name: '', lines: [], type: '' };
+      blocks.push(current);
+    }
+    current.lines.push(line);
+    if (current.type.length === 0 && trimmed.startsWith('type:')) {
+      current.type = unquoteYamlScalar(trimmed.substring('type:'.length).trim()).toLowerCase();
+    }
+  }
+  return blocks;
+}
+
+/**
+ * Drop REMOTE `type: http` rule-providers (P2-PROXY-12).
+ *
+ * A remote provider makes the kernel fetch a rule set over plain HTTP at
+ * startup — an unbounded, unauthenticated network fetch that can hang boot
+ * and leaks the request pattern outside the proxy. Only local/file/inline
+ * providers survive. Providers that are kept are returned verbatim.
+ */
+function filterRemoteHttpRuleProviders(lines: Array<string>): RuleProviderFilterResult {
+  const result: RuleProviderFilterResult = {
+    lines: [],
+    keptNames: new Set<string>()
+  };
+  const blocks: Array<RuleProviderBlock> = splitRuleProviderBlocks(lines);
+  for (let i = 0; i < blocks.length; i++) {
+    const block: RuleProviderBlock = blocks[i];
+    if (block.type === 'http') {
+      continue;
+    }
+    if (block.name.length > 0) {
+      result.keptNames.add(block.name);
+    }
+    for (let k = 0; k < block.lines.length; k++) {
+      result.lines.push(block.lines[k]);
+    }
+  }
+  return result;
+}
+
+/** Chained exit-group members that are actual 2-hop chain pools. */
+const CHAIN_EXIT_MEMBERS: Array<string> = ['自动容灾优选', '邻近优选池', '远端备用池'];
 
 export class ConfigBuilder {
   /**
@@ -788,15 +918,15 @@ export class ConfigBuilder {
       L.push('  - name: ' + q(exitGroup));
       L.push('    type: select');
       L.push('    proxies:');
-      if (allTargets.length === 0) {
-        // Fail closed: an exit group with no real member must never DIRECT.
+      if (allTargets.length === 0 || chainActive) {
+        // Fail closed. An empty target set must never DIRECT, and in CHAINED
+        // mode a synthetic exit group (the composer failed to define one)
+        // must never list plain 1-hop airport nodes — that would expose the
+        // airport IP instead of the 2-hop landing chain.
         L.push('      - ' + q('REJECT'));
       } else {
         for (let i = 0; i < allTargets.length; i++) {
           L.push('      - ' + q(allTargets[i]));
-        }
-        if (chainActive) {
-          L.push('      - ' + q(AUTO_GROUP));
         }
       }
     }
@@ -857,15 +987,25 @@ export class ConfigBuilder {
       const chunkName: string = groupNameOfPreRendered(block.join('\n'));
       if (chainDefinesExitGroup && chunkName === exitGroup) {
         const selection: string | undefined = input.groupSelections.get(exitGroup);
-        const selectedName: string = selection !== undefined ? selection : '';
-        block = rewriteChainGroupBlock(block, selectedName, AUTO_GROUP);
+        // A persisted selection is honoured ONLY when it names one of the
+        // real chain pools: a stale plain-node / auto-select selection must
+        // never reintroduce a 1-hop route into the chained exit.
+        const selectedName: string = selection !== undefined &&
+          CHAIN_EXIT_MEMBERS.indexOf(selection) >= 0 ? selection : '';
+        block = rewriteChainGroupBlock(block, selectedName);
       }
       emitBlock(block, '  ', L);
     }
     L.push('');
 
     // ---------- rule-providers (must precede rules; only when rules reference them) ----------
-    const providers: Array<string> = input.parsed.ruleProviders;
+    // REMOTE `type: http` providers are dropped: the kernel must never issue
+    // unbounded direct HTTP fetches at startup (P2-PROXY-12). Rules that
+    // referenced a dropped provider are skipped below so the config stays
+    // self-consistent.
+    const providerFilter: RuleProviderFilterResult =
+      filterRemoteHttpRuleProviders(input.parsed.ruleProviders);
+    const providers: Array<string> = providerFilter.lines;
     if (providers.length > 0) {
       L.push('rule-providers:');
       for (let i = 0; i < providers.length; i++) {
@@ -882,14 +1022,32 @@ export class ConfigBuilder {
 
     // ---------- rules ----------
     L.push('rules:');
-    // 1. Airport bypass FIRST — transit/landing endpoints must never loop
-    //    back through the proxy itself. An IP-literal transit server gets an
-    //    IP-CIDR /32 (IPv4) or IP-CIDR6 /128 (IPv6) bypass instead of a
-    //    meaningless DOMAIN-SUFFIX rule.
-    if (chainActive && chain !== undefined) {
+    // 1. RFC1918 / LAN direct (no geo DB needed). These MUST stay above the
+    //    UDP kill switch so local/LAN UDP keeps working. They also sit ABOVE
+    //    the airport bypass rules (defense in depth: a bogus bypass can never
+    //    override loopback/LAN handling).
+    L.push('  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve');
+    L.push('  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve');
+    L.push('  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve');
+    L.push('  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve');
+    L.push('  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve');
+    // 2. Explicit Muse pinning BEFORE any airport/subscription rule: no stale
+    //    airport rule (DIRECT, REJECT or a dead group) can hijack the target
+    //    site, and the pin outranks the airport bypass block below.
+    L.push('  - ' + q('DOMAIN-SUFFIX,' + MUSE_DOMAIN + ',' + exitGroup));
+    L.push('  - ' + q('DOMAIN,' + MUSE_DOMAIN + ',' + exitGroup));
+    // 3. Airport bypass: transit/landing endpoints must never loop back
+    //    through the proxy itself. Emitted ONLY as an exact `DOMAIN,<host>`
+    //    (a DOMAIN-SUFFIX rule for `ai`/`com` would hand protected target
+    //    domains a real-IP route). IP literals keep their CIDR form. The
+    //    whole block is skipped when the user disabled airport bypasses.
+    const bypassEnabled: boolean = chain !== undefined &&
+      chain.bypassAirportDomains !== false;
+    if (chainActive && chain !== undefined && bypassEnabled) {
       for (let i = 0; i < chain.airportBypassDomains.length; i++) {
         const domain: string = chain.airportBypassDomains[i].trim();
-        if (domain.length === 0) {
+        if (domain.length === 0 || domain.indexOf(',') >= 0 ||
+          domain.indexOf('#') >= 0 || /\s/.test(domain)) {
           continue;
         }
         if (isIpLiteral(domain)) {
@@ -899,21 +1057,10 @@ export class ConfigBuilder {
             L.push('  - IP-CIDR,' + domain + '/32,DIRECT,no-resolve');
           }
         } else {
-          L.push('  - DOMAIN-SUFFIX,' + domain + ',DIRECT');
+          L.push('  - DOMAIN,' + domain + ',DIRECT');
         }
       }
     }
-    // 2. RFC1918 / LAN direct (no geo DB needed). These MUST stay above the
-    //    UDP kill switch so local/LAN UDP keeps working.
-    L.push('  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve');
-    L.push('  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve');
-    L.push('  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve');
-    L.push('  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve');
-    L.push('  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve');
-    // 3. Explicit Muse pinning BEFORE any subscription rule: no stale airport
-    //    rule (DIRECT, REJECT or a dead group) can hijack the target site.
-    L.push('  - ' + q('DOMAIN-SUFFIX,' + MUSE_DOMAIN + ',' + exitGroup));
-    L.push('  - ' + q('DOMAIN,' + MUSE_DOMAIN + ',' + exitGroup));
     // 4. UDP / WebRTC STUN / QUIC leak kill rules, AFTER the LAN bypasses so
     //    zero non-LAN UDP (STUN 3478, TURN 5349, Google STUN 19302, QUIC 443)
     //    can ever escape outside the TCP proxy. rejectOverseasQuic defaults
@@ -928,15 +1075,24 @@ export class ConfigBuilder {
     // 5. Subscription rules: GEOIP/GEOSITE dropped (no local geo DB — mihomo
     //    would crash fetching MMDB). DIRECT-target rules are dropped whole:
     //    a third-party airport rule must never punch a hole in the shield.
-    //    Every remaining target is re-pointed to the exit group.
-    let hasMatch: boolean = false;
+    //    MATCH and PASS rules are ALWAYS dropped: a provider MATCH would end
+    //    the rule list before our own MATCH, and PASS would hand the flow to
+    //    the next rule set (possibly a DIRECT builtin). RULE-SET rules that
+    //    reference a dropped remote provider are skipped too. Every remaining
+    //    target is re-pointed to the exit group.
     for (let i = 0; i < input.parsed.rules.length; i++) {
       const raw: string = input.parsed.rules[i];
-      const head: string = raw.split(',')[0].trim().toUpperCase();
-      if (head === 'GEOIP' || head === 'GEOSITE' || head === 'GEOIP6') {
+      const parts: Array<string> = raw.split(',');
+      const head: string = parts[0].trim().toUpperCase();
+      if (head === 'GEOIP' || head === 'GEOSITE' || head === 'GEOIP6' || head === 'MATCH') {
         continue;
       }
-      const parts: Array<string> = raw.split(',');
+      if (head === 'RULE-SET' && parts.length >= 2) {
+        const providerName: string = parts[1].trim().replace(/^["']|["']$/g, '');
+        if (!providerFilter.keptNames.has(providerName)) {
+          continue;
+        }
+      }
       let targetIndex: number = parts.length - 1;
       if (parts[targetIndex].trim().toLowerCase() === 'no-resolve') {
         targetIndex--;
@@ -944,23 +1100,19 @@ export class ConfigBuilder {
       if (targetIndex >= 0 && parts.length > 1) {
         const target: string = parts[targetIndex].trim().replace(/^["']|["']$/g, '');
         const targetUpper: string = target.toUpperCase();
-        if (targetUpper === 'DIRECT') {
+        if (targetUpper === 'DIRECT' || targetUpper === 'PASS') {
           continue;
         }
         if (targetUpper !== 'REJECT' && targetUpper !== 'REJECT-DROP' &&
-          targetUpper !== 'PASS' && target !== exitGroup) {
+          target !== exitGroup) {
           parts[targetIndex] = exitGroup;
         }
       }
-      if (head === 'MATCH') {
-        hasMatch = true;
-      }
       L.push('  - ' + q(parts.join(',')));
     }
-    // 6. Guaranteed MATCH fallback.
-    if (!hasMatch) {
-      L.push('  - ' + q('MATCH,' + exitGroup));
-    }
+    // 6. Guaranteed MATCH fallback — ALWAYS emitted (subscription MATCH/PASS
+    //    rules can never short-circuit it).
+    L.push('  - ' + q('MATCH,' + exitGroup));
     L.push('');
     return L.join('\n');
   }

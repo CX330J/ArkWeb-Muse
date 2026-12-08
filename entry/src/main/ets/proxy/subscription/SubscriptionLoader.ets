@@ -49,6 +49,105 @@ interface NormalizeResult {
   providers: Array<ProviderRequest>;
 }
 
+/** Hard cap on a subscription / proxy-provider HTTP body (8 MB). */
+export const MAX_SUBSCRIPTION_BODY_BYTES: number = 8 * 1024 * 1024;
+/** Hard cap on the number of proxy-providers a subscription may declare. */
+export const MAX_PROXY_PROVIDERS: number = 16;
+
+/** Host component of an http(s) URL ('' when unparseable). */
+function hostOfHttpUrl(url: string): string {
+  const marker: string = '://';
+  const schemeEnd: number = url.indexOf(marker);
+  if (schemeEnd < 0) {
+    return '';
+  }
+  const rest: string = url.substring(schemeEnd + marker.length);
+  let end: number = rest.length;
+  for (let i = 0; i < rest.length; i++) {
+    const ch: string = rest.charAt(i);
+    if (ch === '/' || ch === '?' || ch === '#') {
+      end = i;
+      break;
+    }
+  }
+  let authority: string = rest.substring(0, end);
+  const at: number = authority.lastIndexOf('@');
+  if (at >= 0) {
+    authority = authority.substring(at + 1);
+  }
+  if (authority.startsWith('[')) {
+    const close: number = authority.indexOf(']');
+    return close > 0 ? authority.substring(1, close).toLowerCase() : '';
+  }
+  const colon: number = authority.lastIndexOf(':');
+  return (colon >= 0 ? authority.substring(0, colon) : authority).toLowerCase();
+}
+
+/** True for loopback / RFC1918 / link-local IPv4 literals. */
+function isPrivateIpv4Host(host: string): boolean {
+  const parts: Array<string> = host.split('.');
+  if (parts.length !== 4) {
+    return false;
+  }
+  const octets: Array<number> = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i].length === 0 || parts[i].length > 3) {
+      return false;
+    }
+    const value: number = parseInt(parts[i], 10);
+    if (isNaN(value) || value < 0 || value > 255) {
+      return false;
+    }
+    octets.push(value);
+  }
+  const a: number = octets[0];
+  const b: number = octets[1];
+  if (a === 0 || a === 10 || a === 127) {
+    return true;
+  }
+  if (a === 172 && b >= 16 && b <= 31) {
+    return true;
+  }
+  if (a === 192 && b === 168) {
+    return true;
+  }
+  if (a === 169 && b === 254) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Validate a `proxy-providers` URL before it is fetched.
+ *
+ * Only `http://` / `https://` are allowed, and loopback / `localhost` /
+ * `::1` / RFC1918 / link-local hosts are rejected so a malicious
+ * subscription cannot make the device probe its own LAN or local services.
+ */
+export function isAllowedProviderUrl(raw: string): boolean {
+  const url: string = raw.trim().toLowerCase();
+  if (!url.startsWith('https://') && !url.startsWith('http://')) {
+    return false;
+  }
+  const host: string = hostOfHttpUrl(url);
+  if (host.length === 0) {
+    return false;
+  }
+  if (host === 'localhost' || host === '::1' || host === '0.0.0.0') {
+    return false;
+  }
+  if (isPrivateIpv4Host(host)) {
+    return false;
+  }
+  // IPv6 unique-local / link-local literals (only for colon-bearing hosts —
+  // a public hostname like `fcbarcelona.example.com` must stay allowed).
+  if (host.indexOf(':') >= 0 &&
+    (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80'))) {
+    return false;
+  }
+  return true;
+}
+
 /** Parsed subscription content used by ConfigBuilder. */
 export interface ParsedSubscriptionData {
   proxies: Array<ProxyNode>;
@@ -373,6 +472,10 @@ export class SubscriptionLoader {
       failed.error = 'subscription body is empty';
       return failed;
     }
+    if (body.length > MAX_SUBSCRIPTION_BODY_BYTES) {
+      failed.error = 'subscription body exceeds the 8 MB limit';
+      return failed;
+    }
     const result: SubscriptionParseResult =
       await SubscriptionLoader.normalizeAndParse(body);
     result.updateIntervalHours = interval.hours;
@@ -409,12 +512,33 @@ export class SubscriptionLoader {
         return failed;
       }
       // 2-pass: the normalizer may report proxy-providers that need fetching.
+      if (normalized.providers.length > MAX_PROXY_PROVIDERS) {
+        failed.error = 'subscription declares more than 16 proxy-providers';
+        return failed;
+      }
       for (let i = 0; i < normalized.providers.length; i++) {
         const provider: ProviderRequest = normalized.providers[i];
+        if (!isAllowedProviderUrl(provider.url)) {
+          // SSRF guard: never fetch loopback / LAN / non-http provider URLs.
+          failed.error = 'proxy-provider url rejected (must be public http/https)';
+          return failed;
+        }
         const providerInterval: IntervalBox = new IntervalBox();
+        let providerBody: string = '';
+        try {
+          providerBody = await httpGetText(provider.url, providerInterval);
+        } catch (err) {
+          failed.error = 'proxy-provider fetch failed: ' +
+            (err instanceof Error ? err.message : JSON.stringify(err));
+          return failed;
+        }
+        if (providerBody.length > MAX_SUBSCRIPTION_BODY_BYTES) {
+          failed.error = 'proxy-provider body exceeds the 8 MB limit';
+          return failed;
+        }
         input.providers.push({
           name: provider.name,
-          body: await httpGetText(provider.url, providerInterval)
+          body: providerBody
         });
       }
       if (input.providers.length > 0) {
