@@ -52,6 +52,7 @@ import {
   fastBootRaceConfig,
   filterLandingChainCandidates,
   frontLoadAutoSelectCandidate,
+  isStrictLandingChainName,
   mirrorDelaysToNodeNames,
   NodeLookupIndexes,
   prioritizeAutoSelectNodes,
@@ -388,15 +389,20 @@ export default function proxyGatePolicyTest() {
       });
 
       it('prefersTheExactAirportAndLabelMatch', 0, () => {
-        // Members minted with the CURRENT neutral default landing role, so
+        // Members carry the landing SERVER IP role (an unnamed landing), so
         // the exact airport+label match wins over the first label-only hit.
         const members: Array<string> = [
-          '落地出口 | 机场B | US 01',
-          '落地出口 | 机场A | US 01'
+          '203.0.113.7 | 机场B | US 01',
+          '203.0.113.7 | 机场A | US 01'
         ];
         const nodes: Array<ProxyNode> = [makeNode('US 01', 'us1.alpha.test', 443, '机场A')];
         expect(resolveChainedSelectionTarget('US 01', members, nodes))
-          .assertEqual('落地出口 | 机场A | US 01');
+          .assertEqual('203.0.113.7 | 机场A | US 01');
+        // The match is role-agnostic: a pool minted under ANY role resolves.
+        expect(resolveChainedSelectionTarget('US 01', [
+          'Webshare | 机场B | US 01',
+          'Webshare | 机场A | US 01'
+        ], nodes)).assertEqual('Webshare | 机场A | US 01');
       });
 
       it('handlesLabelsThatContainTheDelimiter', 0, () => {
@@ -509,12 +515,12 @@ export default function proxyGatePolicyTest() {
     describe('fastBootRaceConfig', () => {
       it('bootRaceIsTightEnoughToReachRunningInUnderTwoSeconds', 0, () => {
         const cfg: FastBootRaceConfig = fastBootRaceConfig(true);
-        // Iteration 10E cold-start tuning: concurrency 12, only TWO verified
-        // NEAR chains are needed to pick the faster winner, a 200 ms
-        // post-first-success window and a 1.8 s single-URL probe budget.
+        // Iteration 12B cold-start tuning: concurrency 12, ONE verified NEAR
+        // chain is enough to open the gate, and a 150 ms post-first-success
+        // window settles the wave even while siblings are still probing.
         expect(cfg.concurrency).assertEqual(12);
-        expect(cfg.targetSuccesses).assertEqual(2);
-        expect(cfg.graceAfterFirstMs).assertEqual(200);
+        expect(cfg.targetSuccesses).assertEqual(1);
+        expect(cfg.graceAfterFirstMs).assertEqual(150);
         // Wave 1 stays small (12) so only a fraction of the 60-pool is on the
         // critical path to a verified RUNNING.
         expect(cfg.firstWaveSize).assertEqual(12);
@@ -608,6 +614,7 @@ export default function proxyGatePolicyTest() {
         const members: Array<string> = [
           'Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended',
           'Webshare | example-airport | 🇭🇰香港01',
+          '203.0.113.7 | example-airport | 🇭🇰 V-HK 01',
           '🇺🇸美国Trojan1',
           'DIRECT',
           '自动容灾优选',
@@ -615,9 +622,13 @@ export default function proxyGatePolicyTest() {
           '剩余流量：98GB'
         ];
         const chains: Array<string> = filterLandingChainCandidates(members);
-        expect(chains.length).assertEqual(2);
+        expect(chains.length).assertEqual(3);
         expect(chains[0]).assertEqual('Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended');
         expect(chains[1]).assertEqual('Webshare | example-airport | 🇭🇰香港01');
+        // An unnamed landing uses the bare server IP as its role — still a
+        // landing chain, never a plain 1-hop node.
+        expect(chains[2]).assertEqual('203.0.113.7 | example-airport | 🇭🇰 V-HK 01');
+        expect(isStrictLandingChainName('203.0.113.7 | example-airport | 🇭🇰 V-HK 01')).assertTrue();
         // No plain 1-hop node can ever enter a chained auto-select plan.
         expect(chains.indexOf('🇺🇸美国Trojan1')).assertEqual(-1);
         expect(chains.indexOf('前置 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended')).assertEqual(-1);

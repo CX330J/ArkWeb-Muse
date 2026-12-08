@@ -64,17 +64,17 @@ export function modeLabel(mode: ProxyMode): string {
 /**
  * Hero-card mode pill label — state-aware dual-mode parity with the Control
  * Hub status line:
- *   RUNNING + CHAINED  → `链式出口 · <landingName>` (amber) or `链式出口`
+ *   RUNNING + CHAINED  → `链式 · <landingName>` (amber) or `链式代理`
  *   RUNNING + STANDARD → `普通 · Clash`         (blue)
  *   RUNNING + DIRECT   → `直连`                 (neutral)
  *   not RUNNING + chained configured → `链式待启` (calm amber — NEVER 直连)
  *   not RUNNING + STANDARD           → `普通代理`
  *   not RUNNING + DIRECT             → `直连`
  *
- * `landingName` is the user's configured `landing.name` (optional for
- * backward compatibility). It is only appended when it is a real custom
- * name — the neutral default `落地出口` must not produce a noisy suffix, and
- * nobody's personal brand is ever hardcoded here.
+ * `landingName` is the user's configured `landing.name` with the legacy
+ * `落地出口` filler already stripped (a blank name resolves to the landing
+ * server IP upstream), so the pill reads `链式 · 203.0.113.7` or
+ * `链式 · Webshare` and never the noisy `落地出口` prefix.
  *
  * `isChainedMode` mirrors the hub's `chainedConfigured` (mode CHAINED or a
  * saved chain config), so an idle app with a configured chain can never show
@@ -86,9 +86,9 @@ export function heroModeLabel(mode: ProxyMode, state: ProxyRuntimeState,
     if (mode === ProxyMode.CHAINED) {
       const name: string = landingName !== undefined ? landingName.trim() : '';
       if (name.length > 0 && name !== DEFAULT_LANDING_NAME) {
-        return '链式出口 · ' + name;
+        return '链式 · ' + name;
       }
-      return '链式出口';
+      return '链式代理';
     }
     if (mode === ProxyMode.STANDARD) {
       return '普通 · Clash';
@@ -317,10 +317,10 @@ export struct ProxyTabView {
   /** True when a dedicated chained exit is saved (dual-mode hero label). */
   @Prop chainConfigured: boolean = false;
   /**
-   * User-configured landing exit name (`landing.name`), appended to the
-   * RUNNING + CHAINED hero pill (`链式出口 · <name>`). Optional with an empty
-   * default so existing hosts compile unchanged; blank or the neutral
-   * `落地出口` default renders the clean `链式出口` label.
+   * Resolved landing exit name (`landing.name`, or the landing server IP when
+   * the user set none), appended to the RUNNING + CHAINED hero pill
+   * (`链式 · <name>`). Optional with an empty default so existing hosts
+   * compile unchanged; blank renders the clean `链式代理` label.
    */
   @Prop landingDisplayName: string = '';
   /** Persisted auto-probe / auto-switch schedule (live-tunable). */

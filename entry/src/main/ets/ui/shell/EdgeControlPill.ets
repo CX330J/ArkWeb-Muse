@@ -5,14 +5,19 @@
  * 1. Collapsed: a 34x38 handle containing ONLY a 26vp circular account
  *    badge ("M1") wrapped in a 2.5vp status ring. The ring color encodes
  *    the proxy runtime state + routing mode (see pillRingColor).
- * 2. 1st tap expands the capsule to a content-hugging 42vp row (auto width,
- *    capped at 140vp), revealing the ringed badge, a concise account name
- *    ("Muse 1" / "Muse 2" / "无痕"), the live route summary and a chevron.
- *    The row MIRRORS per dock side so the badge always sits on the inward
- *    tip (where the collapsed circle lives):
+ * 2. 1st tap expands the capsule into a one-line summary row, revealing the
+ *    ringed badge, a concise account name ("Muse 1" / "Muse 2" / "无痕"), the
+ *    live route summary and a chevron. The row MIRRORS per dock side so the
+ *    badge always sits on the inward tip (where the collapsed circle lives):
  *      right → [badge] [name / mode] [❯] | screen wall
  *      left  → screen wall | [❮] [name / mode] [badge]
  *    It auto-collapses after 3500ms if untouched.
+ *
+ *    The capsule is ONE persistent Row in both states: the badge is mounted
+ *    once and the detail slot is a clipped container whose width/opacity
+ *    animate 0 <-> 92vp, so no subtree is created or destroyed mid-animation
+ *    (the old `if (expanded)` swap let ArkUI fade a brand-new Row in, which
+ *    read as a white flash on a left-docked pill).
  * 3. 2nd tap (while expanded) cancels the timer, collapses the capsule and
  *    opens the Control Hub.
  * 4. Vertical drag repositions the pill; the position is committed on drag
@@ -37,8 +42,6 @@ import {
 const PILL_HEIGHT_VP: number = 42;
 /** Width of the docked collapsed pill (vp). */
 const PILL_WIDTH_VP: number = 34;
-/** Max width of the expanded pill; actual width hugs its content (vp). */
-const PILL_EXPANDED_MAX_WIDTH_VP: number = 140;
 /** Collapsed pill height (vp). */
 const PILL_COLLAPSED_HEIGHT_VP: number = 38;
 /** Expanded pill height (vp). */
@@ -47,6 +50,26 @@ const PILL_EXPANDED_HEIGHT_VP: number = 42;
 const PILL_NAME_MAX_CHARS: number = 10;
 /** Account badge diameter (vp). */
 const BADGE_SIZE_VP: number = 26;
+/**
+ * Expandable detail slot (chevron + name/mode) content width (vp). The slot
+ * itself is a PERSISTENT, clipped container whose width animates between 0
+ * and `PILL_DETAIL_CONTENT_VP + PILL_DETAIL_GAP_VP`; the badge next to it is
+ * never torn down, so expanding can never flash.
+ */
+const PILL_DETAIL_CONTENT_VP: number = 84;
+/** Breathing gap between the badge and the detail slot (vp). */
+const PILL_DETAIL_GAP_VP: number = 8;
+/** Animated width of the detail slot when expanded (vp). */
+const PILL_DETAIL_WIDTH_VP: number = PILL_DETAIL_CONTENT_VP + PILL_DETAIL_GAP_VP;
+/** Collapsed horizontal padding: keeps the 34vp handle perfectly centred. */
+const PILL_COLLAPSED_PADDING_VP: number = (PILL_WIDTH_VP - BADGE_SIZE_VP) / 2;
+/** Expanded padding on the wall side (vp). */
+const PILL_EXPANDED_WALL_PADDING_VP: number = 10;
+/** Expanded padding on the badge (inward) side (vp). */
+const PILL_EXPANDED_INNER_PADDING_VP: number = 8;
+/** Expanded capsule width: badge + detail slot + both paddings (vp). */
+const PILL_EXPANDED_WIDTH_VP: number = BADGE_SIZE_VP + PILL_DETAIL_WIDTH_VP +
+  PILL_EXPANDED_WALL_PADDING_VP + PILL_EXPANDED_INNER_PADDING_VP;
 /** Status ring stroke width around the badge (vp). */
 const BADGE_RING_WIDTH_VP: number = 2.5;
 /** Minimum clearance above (below top inset) and below the pill (vp). */
@@ -295,7 +318,12 @@ export struct EdgeControlPill {
   @State private dockSide: string = PILL_SIDE_RIGHT;
   /** Live horizontal drag offset from the docked edge (vp). */
   @State private dragDxVp: number = 0;
-  /** Measured capsule width for the horizontal center calculation (vp). */
+  /**
+   * Docked handle width used by the horizontal center / edge-snap math (vp).
+   * The capsule's own width animates between the handle and the summary row,
+   * so a live measure would poison the drag distance — the handle width is
+   * the stable reference in both states.
+   */
   @State private pillWidthVp: number = PILL_WIDTH_VP;
   /** False = 34vp ringed-badge handle, true = content-hugging summary pill. */
   @State private expanded: boolean = false;
@@ -367,6 +395,27 @@ export struct EdgeControlPill {
     return anchor;
   }
 
+  /** Animated capsule width: the compact handle grows into the detail row. */
+  private capsuleWidthVp(): number {
+    return this.expanded ? PILL_EXPANDED_WIDTH_VP : PILL_WIDTH_VP;
+  }
+
+  /** Animated horizontal padding; mirrors per dock side. */
+  private capsulePadding(): Padding {
+    if (this.dockSide === PILL_SIDE_LEFT) {
+      const left: Padding = {
+        left: this.expanded ? PILL_EXPANDED_WALL_PADDING_VP : PILL_COLLAPSED_PADDING_VP,
+        right: this.expanded ? PILL_EXPANDED_INNER_PADDING_VP : PILL_COLLAPSED_PADDING_VP
+      };
+      return left;
+    }
+    const right: Padding = {
+      left: this.expanded ? PILL_EXPANDED_INNER_PADDING_VP : PILL_COLLAPSED_PADDING_VP,
+      right: this.expanded ? PILL_EXPANDED_WALL_PADDING_VP : PILL_COLLAPSED_PADDING_VP
+    };
+    return right;
+  }
+
   /** Side-aware capsule corners: flat edge against the screen border. */
   private capsuleRadius(): BorderRadiuses {
     const radius: number = PILL_DOCK_RADIUS_VP;
@@ -385,16 +434,6 @@ export struct EdgeControlPill {
       topRight: 0,
       bottomRight: 0
     };
-    return right;
-  }
-
-  /** Side-aware inner padding: the wall chevron keeps the same breathing room. */
-  private expandedPadding(): Padding {
-    if (this.dockSide === PILL_SIDE_LEFT) {
-      const left: Padding = { left: 10, right: 8 };
-      return left;
-    }
-    const right: Padding = { left: 8, right: 10 };
     return right;
   }
 
@@ -527,39 +566,74 @@ export struct EdgeControlPill {
       ? HorizontalAlign.End : HorizontalAlign.Start)
   }
 
+  /**
+   * Persistent, clipped detail slot: wall chevron + name/mode column.
+   *
+   * The slot ALWAYS exists (mounted from the first frame) and only its width /
+   * opacity animate, so expanding and collapsing never tear down a subtree.
+   * Its inner content keeps a FIXED width, so the text does not reflow while
+   * the slot is being revealed (that reflow was the visible "pop").
+   */
+  @Builder
+  private pillDetailSlot() {
+    Row() {
+      Row({ space: 6 }) {
+        if (this.dockSide === PILL_SIDE_LEFT) {
+          this.wallChevron()
+          this.pillTextColumn()
+        } else {
+          this.pillTextColumn()
+          this.wallChevron()
+        }
+      }
+      .width(PILL_DETAIL_CONTENT_VP)
+      .alignItems(VerticalAlign.Center)
+    }
+    .width(this.expanded ? PILL_DETAIL_WIDTH_VP : 0)
+    // Match the collapsed capsule's inner box so the invisible slot can never
+    // overflow (and stretch) the compact handle.
+    .height(this.expanded ? PILL_EXPANDED_HEIGHT_VP : PILL_COLLAPSED_HEIGHT_VP)
+    .padding(this.detailGapPadding())
+    .opacity(this.expanded ? 1 : 0)
+    .clip(true)
+    .alignItems(VerticalAlign.Center)
+  }
+
+  /**
+   * The 8vp breathing gap sits between the detail slot and the badge, so it
+   * lives on the badge side of the slot and collapses to 0 when collapsed.
+   */
+  private detailGapPadding(): Padding {
+    const gap: number = this.expanded ? PILL_DETAIL_GAP_VP : 0;
+    if (this.dockSide === PILL_SIDE_LEFT) {
+      const left: Padding = { right: gap };
+      return left;
+    }
+    const right: Padding = { left: gap };
+    return right;
+  }
+
   build() {
-    Stack({ alignContent: Alignment.Center }) {
-      if (this.expanded) {
-        // Expanded and mirrored per dock side. No latency value ever appears
-        // here, so heartbeat samples never repaint.
-        //   right → [badge] [name / mode] [❯] | wall
-        //   left  → wall | [❮] [name / mode] [badge]
-        Row({ space: 8 }) {
-          if (this.dockSide === PILL_SIDE_LEFT) {
-            this.wallChevron()
-            this.pillTextColumn()
-            this.badgeCircle()
-          } else {
-            this.badgeCircle()
-            this.pillTextColumn()
-            this.wallChevron()
-          }
-        }
-        .height(PILL_EXPANDED_HEIGHT_VP)
-        .padding(this.expandedPadding())
-        .alignItems(VerticalAlign.Center)
-        .constraintSize({ maxWidth: PILL_EXPANDED_MAX_WIDTH_VP })
+    // ONE persistent capsule Row for BOTH states. The ringed badge is mounted
+    // exactly once and simply glides as the detail slot reveals beside it, so
+    // no subtree is created/destroyed during the expand/collapse animation
+    // (the old `if (expanded) Row else Column` swapped subtrees and ArkUI
+    // faded the new Row in — the left-docked white flash).
+    //   right → [badge] [detail ❯] | wall
+    //   left  → wall | [detail ❮] [badge]
+    Row() {
+      if (this.dockSide === PILL_SIDE_LEFT) {
+        this.pillDetailSlot()
+        this.badgeCircle()
       } else {
-        // Collapsed: the ringed badge alone — no separate status dot.
-        Column() {
-          this.badgeCircle()
-        }
-        .width(PILL_WIDTH_VP)
-        .height(PILL_COLLAPSED_HEIGHT_VP)
-        .justifyContent(FlexAlign.Center)
+        this.badgeCircle()
+        this.pillDetailSlot()
       }
     }
+    .width(this.capsuleWidthVp())
     .height(this.expanded ? PILL_EXPANDED_HEIGHT_VP : PILL_COLLAPSED_HEIGHT_VP)
+    .padding(this.capsulePadding())
+    .alignItems(VerticalAlign.Center)
     .borderRadius(this.capsuleRadius())
     .backgroundColor(this.pillSurfaceColor())
     .border({
@@ -580,12 +654,6 @@ export struct EdgeControlPill {
     .position(this.dockPosition())
     .markAnchor(this.dockAnchor())
     .translate({ x: this.dragDxVp, y: 0 })
-    .onAreaChange((oldValue: Area, newValue: Area) => {
-      const width: number = Number(newValue.width);
-      if (Number.isFinite(width) && width > 0) {
-        this.pillWidthVp = width;
-      }
-    })
     // 1st tap expands; 2nd tap opens the Control Hub.
     .onClick(() => {
       this.handleTap();
@@ -603,6 +671,9 @@ export struct EdgeControlPill {
           // A drag is user intent: cancel the pending auto-collapse so the
           // capsule never shrinks out from under the finger mid-drag.
           this.clearAutoCollapse();
+          // The drag math always uses the 34vp handle width, so the snap
+          // distance is identical whether the capsule is open or closed.
+          this.pillWidthVp = PILL_WIDTH_VP;
           this.dragStartTopVp = this.fabTopVp;
           this.dragStartSide = this.dockSide;
           this.dragDxVp = 0;

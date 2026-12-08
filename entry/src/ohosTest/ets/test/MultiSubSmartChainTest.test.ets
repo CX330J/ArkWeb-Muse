@@ -1281,7 +1281,10 @@ export default function multiSubSmartChainTest() {
       // the innermost embedded airport (ExampleAirport2) + stripped label.
       expect(out.pairs[0].airport).assertEqual('ExampleAirport');
       expect(out.pairs[0].transitName).assertEqual('前置 | ExampleAirport2 | 台湾1');
+      // The fixture's landing name is `exit`, which is a genuine custom name
+      // (NOT the legacy `落地出口` filler), so it is stamped verbatim.
       expect(out.pairs[0].chainName).assertEqual('exit | ExampleAirport2 | 台湾1');
+      expect(out.pairs[0].chainName.indexOf('落地出口') >= 0).assertFalse();
       expect(out.validationIssues.length).assertEqual(0);
     });
 

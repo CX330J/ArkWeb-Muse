@@ -19,9 +19,10 @@
  *  - conservative proactive switching and far -> near promotion;
  *  - near-first failover and far fallback;
  *  - cold-start bounded-concurrency screening;
- *  - fast verified boot race: single-URL wave probing, 3-success / grace
+ *  - fast verified boot race: single-URL wave probing, one-success / grace
  *    early exit, wave 2 expansion only after an all-fail wave, provider
- *    interleaving, proven-node priority and fail-closed full coverage;
+ *    interleaving, proven-node priority, restored last-good front-loading and
+ *    fail-closed full coverage;
  *  - JSON state export/import round-trip.
  */
 
@@ -1502,6 +1503,65 @@ export default function stickyHealthControllerTest() {
       expect(probed < 60).assertTrue();
       expect(elapsed < 2500).assertTrue();
       expect(controller.getActiveNode()).assertEqual('');
+    });
+
+    it('restoredLastGoodNodeRacesFirstAfterAColdStart', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const first = controllerAt(clock);
+      first.setTopology(fastBootNearPool(30), []);
+      // A full session proves one specific chain healthy AS THE ACTIVE route
+      // (only the observed active qualifies as "last good").
+      const proven: string = 'n27p0';
+      first.observeActive(proven, PoolTier.NEAR);
+      first.recordProbe(proven, 300);
+      const saved: string = first.exportStateJson();
+      expect(saved.indexOf('"lastGoodNode":"' + proven + '"') > 0).assertTrue();
+
+      // Cold start: brand-new controller, SAME pool, no observed active yet.
+      const clock2 = new FakeClock(1000100);
+      const second = controllerAt(clock2);
+      second.setTopology(fastBootNearPool(30), []);
+      second.importStateJson(saved);
+      expect(second.getLastGoodNode()).assertEqual(proven);
+      const order: Array<string> = [];
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        order.push(name);
+        return Promise.resolve(name === proven ? 300 : 900);
+      };
+      const result: InitialPickResult = await second.selectInitialBestFast(probe, 12, 1, 150, 1800);
+      expect(order[0]).assertEqual(proven);
+      expect(result.selected).assertEqual(proven);
+      expect(result.tier === PoolTier.NEAR).assertTrue();
+    });
+
+    it('oneFastNodeSettlesTheWaveWithinTheGraceWindow', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(12), []);
+      const fastNode: string = 'n0p0';
+      const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
+        if (name === fastNode) {
+          // Answers ~100 ms after the race starts.
+          return new Promise<number>((resolve: (value: number) => void): void => {
+            setTimeout((): void => {
+              resolve(100);
+            }, 100);
+          });
+        }
+        // Eleven siblings never settle: only the grace timer can end this.
+        return new Promise<number>((resolve: (value: number) => void): void => {
+          // Never settles.
+        });
+      };
+      const startedAt: number = Date.now();
+      // Production boot config: 1 target success, 150 ms post-first grace.
+      const result: InitialPickResult = await controller.selectInitialBestFast(
+        probe, 12, 1, 150, 1800);
+      const elapsed: number = Date.now() - startedAt;
+      expect(result.selected).assertEqual(fastNode);
+      expect(result.succeeded).assertEqual(1);
+      // ~100 ms probe + 150 ms grace; the hung siblings add nothing.
+      expect(elapsed < 400).assertTrue();
     });
 
     it('frontLoadsTheHealthyActiveNodeAndMixesAirportsInWaveOne', 0, async () => {

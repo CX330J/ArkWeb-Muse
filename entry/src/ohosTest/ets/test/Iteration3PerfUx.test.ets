@@ -372,16 +372,19 @@ export default function iteration3PerfUxTest() {
         expect(heroModeLabel(ProxyMode.STANDARD, ProxyRuntimeState.RUNNING, false))
           .assertEqual('普通 · Clash');
         // No personal brand is hardcoded: without a landing name the pill is
-        // the clean `链式出口`; a user-configured name is appended.
+        // the clean `链式代理`; a resolved name (custom OR server IP) follows.
         expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true))
-          .assertEqual('链式出口');
+          .assertEqual('链式代理');
         expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true,
-          'Webshare')).assertEqual('链式出口 · Webshare');
+          'Webshare')).assertEqual('链式 · Webshare');
         expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true,
-          '美国家宽')).assertEqual('链式出口 · 美国家宽');
-        // The neutral default never produces a noisy suffix.
+          '美国家宽')).assertEqual('链式 · 美国家宽');
+        // Unnamed landings resolve to the server IP — never `落地出口`.
         expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true,
-          '落地出口')).assertEqual('链式出口');
+          '203.0.113.7')).assertEqual('链式 · 203.0.113.7');
+        // The legacy default never produces a noisy suffix.
+        expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true,
+          '落地出口')).assertEqual('链式代理');
         expect(heroModeLabel(ProxyMode.DIRECT, ProxyRuntimeState.RUNNING, false))
           .assertEqual('直连');
         // Idle with a configured chain must NEVER degrade to 直连.

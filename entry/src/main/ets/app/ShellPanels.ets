@@ -17,6 +17,7 @@ import {
   ProxyRuntimeState
 } from '../contracts/ProxyContracts';
 import { UiWifiSsidRule } from '../ui/proxy/ProxyUiModels';
+import { normalizeLandingRoleName } from '../proxy/chain/ChainModel';
 import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
 import { US_MOBILE_DEVICE_PRESETS } from '../fingerprint/UsPersonaPresets';
 import { AccountTabView } from '../ui/accounts/AccountTabView';
@@ -123,9 +124,11 @@ export struct ProxyTabHost {
       isChainedMode: this.ui.proxySnapshot.mode === ProxyMode.CHAINED
         || this.ui.chainConfig.enabled,
       // Dual-mode hero: STANDARD reads 普通 · Clash, CHAINED reads
-      // 链式出口 · <landing.name>, DIRECT reads 直连 only without a saved chain.
+      // 链式 · <landing name or server IP>, DIRECT reads 直连 only without a
+      // saved chain. A legacy `落地出口` prefix never leaks into the pill.
       chainConfigured: this.ui.chainConfig.enabled,
-      landingDisplayName: this.ui.chainConfig.landing.name,
+      landingDisplayName: normalizeLandingRoleName(this.ui.chainConfig.landing.name,
+        this.ui.chainConfig.landing.server),
       autoProbeIntervalSec: this.ui.autoProbeIntervalSec,
       autoSwitchCooldownSec: this.ui.autoSwitchCooldownSec,
       autoSwitchEnabled: this.ui.autoSwitchEnabled,

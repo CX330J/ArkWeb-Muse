@@ -520,7 +520,9 @@ export default function uiProxyAdvancedHelpersTest() {
         expect(editor.portText).assertEqual('6590');
         expect(editor.username).assertEqual('webshare_user');
         expect(editor.secret).assertEqual('w@p:ss');
-        expect(editor.name).assertEqual('落地出口 203.0.113.7');
+        // Unnamed landing: the editor stays blank so the bare server IP is
+        // shown (never a synthesized `落地出口 203.0.113.7`).
+        expect(editor.name).assertEqual('');
         expect(quickImportSuccessMessage(draft))
           .assertEqual('已填入 203.0.113.7:6590 · 用户名 webshare_user');
       }
@@ -885,16 +887,18 @@ export default function uiProxyAdvancedHelpersTest() {
       expect(heroModeLabel(ProxyMode.STANDARD, ProxyRuntimeState.RUNNING, true))
         .assertEqual('普通 · Clash');
       expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, false))
-        .assertEqual('链式出口');
+        .assertEqual('链式代理');
       expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true))
-        .assertEqual('链式出口');
-      // Only a real custom landing name is appended to the chained pill.
+        .assertEqual('链式代理');
+      // The resolved landing name (custom OR the bare server IP) is appended.
       expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true, 'Webshare'))
-        .assertEqual('链式出口 · Webshare');
+        .assertEqual('链式 · Webshare');
       expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true, '自建落地'))
-        .assertEqual('链式出口 · 自建落地');
+        .assertEqual('链式 · 自建落地');
+      expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true, '203.0.113.7'))
+        .assertEqual('链式 · 203.0.113.7');
       expect(heroModeLabel(ProxyMode.CHAINED, ProxyRuntimeState.RUNNING, true, '  '))
-        .assertEqual('链式出口');
+        .assertEqual('链式代理');
       // Idle: a configured chain reads 链式待启, NEVER 直连.
       expect(heroModeLabel(ProxyMode.DIRECT, ProxyRuntimeState.IDLE, false)).assertEqual('直连');
       expect(heroModeLabel(ProxyMode.DIRECT, ProxyRuntimeState.IDLE, true)).assertEqual('链式待启');

@@ -414,34 +414,42 @@ export default function iteration9UpgradeTest() {
   });
 
   describe('iteration9HopAttributionDetail', () => {
-    it('okWithBothHopsSpellsOutFrontAndChain', 0, () => {
+    it('okWithBothHopsStaysOnOneShortLine', 0, () => {
       const text: string = formatHopAttributionDetail(
-        makeAttr(HopAttributionStatus.OK, 120, 480, 360));
-      expect(text.indexOf('✓ 链路正常') >= 0).assertTrue();
-      expect(text.indexOf('前置 120ms') >= 0).assertTrue();
-      expect(text.indexOf('落地总计 480ms') >= 0).assertTrue();
-      expect(text.indexOf('跨洋 +360ms') >= 0).assertTrue();
+        makeAttr(HopAttributionStatus.OK, 120, 280, 160));
+      // The ✓ glyph alone carries the verdict: no `链路正常`, no `跨洋 +XXms`.
+      expect(text).assertEqual('✓ 前置 120ms → 总计 280ms');
+      expect(text.indexOf('链路正常') >= 0).assertFalse();
+      expect(text.indexOf('跨洋') >= 0).assertFalse();
     });
 
     it('okWithoutFrontShowsTotalOnly', 0, () => {
       expect(formatHopAttributionDetail(makeAttr(HopAttributionStatus.OK, -1, 300, 0)))
-        .assertEqual('✓ 链路正常 · 总计 300ms');
+        .assertEqual('✓ 总计 300ms');
+      // Neither hop measured: the bare ✓ verdict.
+      expect(formatHopAttributionDetail(makeAttr(HopAttributionStatus.OK, -1, -1, 0)))
+        .assertEqual('✓ 正常');
     });
 
     it('frontFailIsActionable', 0, () => {
       expect(formatHopAttributionDetail(makeAttr(HopAttributionStatus.FRONT_FAIL, -1, -1, 0)))
-        .assertEqual('✗ 前置机场节点不通（建议切换中转节点）');
+        .assertEqual('✗ 前置节点不通');
     });
 
     it('exitFailNamesTheLandingHop', 0, () => {
       expect(formatHopAttributionDetail(
         makeAttr(HopAttributionStatus.EXIT_OR_TRANSIT_FAIL, 90, -1, 0)))
-        .assertEqual('✗ 落地出口不通（前置 90ms 正常，问题在落地代理）');
+        .assertEqual('✗ 落地不通（前置 90ms）');
+      expect(formatHopAttributionDetail(
+        makeAttr(HopAttributionStatus.EXIT_OR_TRANSIT_FAIL, -1, -1, 0)))
+        .assertEqual('✗ 落地出口不通');
     });
 
     it('transientIsClear', 0, () => {
       expect(formatHopAttributionDetail(makeAttr(HopAttributionStatus.TRANSIENT, -1, -1, 0)))
-        .assertEqual('⚠ 网络瞬时波动，请稍后重新检测');
+        .assertEqual('⚠ 网络波动，请重试');
+      expect(formatHopAttributionDetail(makeAttr(HopAttributionStatus.OFFLINE, -1, -1, 0)))
+        .assertEqual('⚠ 当前离线');
     });
   });
 }

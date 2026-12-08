@@ -284,6 +284,8 @@ export default function iteration10IntegrationTest() {
       it('strictLandingChainDetectorRejectsPlainAndTransitNames', 0, () => {
         expect(isStrictLandingChainName('落地出口 | A | US 01')).assertTrue();
         expect(isStrictLandingChainName('自建落地 | A | US 01')).assertTrue();
+        // An UNNAMED landing role is the bare server IP: still a landing chain.
+        expect(isStrictLandingChainName('203.0.113.7 | example-airport | 🇭🇰 V-HK 01')).assertTrue();
         expect(isStrictLandingChainName('US 01')).assertFalse();
         expect(isStrictLandingChainName('前置 | A | US 01')).assertFalse();
         expect(isStrictLandingChainName('')).assertFalse();

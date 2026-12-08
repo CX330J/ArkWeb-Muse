@@ -39,6 +39,7 @@ import {
   ChainAdvancedConfig,
   IProxyManager,
   HopAttributionStatus,
+  LandingExitConfig,
   ProxyGroup,
   ProxyMode,
   ProxyNode,
@@ -251,17 +252,28 @@ const WEB_PROXY_TIMEOUT_MS: number = 8000;
  * bounded waves so a working airport reaches RUNNING in ~1-2.5 s instead of
  * scanning all 60 candidates with dual-URL 4 s budgets.
  *
- * Iteration 10E cold-start tuning: concurrency 12 / 2 verified successes /
- * 200 ms post-first grace / 1.8 s per-probe budget. Wave 1 front-loads the
- * last-known-good route plus up to 3 proven/fast nodes, then races the rest
- * airport-diverse. Two verified NEAR chains are enough to pick the faster
- * winner immediately, and the ArkWeb gate opens right after the 2-hop chain is
- * selected — the optional 1-hop attribution probe runs asynchronously.
+ * Iteration 12B cold-start tuning: concurrency 12 / ONE verified success /
+ * 150 ms post-first grace / 1.8 s per-probe budget. Wave 1 front-loads the
+ * last-known-good route (persisted across cold starts) plus up to 3
+ * proven/fast nodes, then races the rest airport-diverse. A single verified
+ * NEAR chain opens the ArkWeb gate the moment its probe returns — normally
+ * ~0.3-0.6 s after the kernel is ready — and the optional 1-hop attribution
+ * probe runs asynchronously afterwards.
  */
 const STARTUP_PROBE_CONCURRENCY: number = 12;
 const STARTUP_PROBE_TIMEOUT_MS: number = 1800;
-const STARTUP_TARGET_SUCCESSES: number = 2;
-const STARTUP_GRACE_AFTER_FIRST_MS: number = 200;
+/**
+ * ONE verified NEAR chain is enough to open the fail-closed gate. Waiting for
+ * a second success used to add a full slow-probe window to every boot even
+ * when the winner answered in ~300 ms.
+ */
+const STARTUP_TARGET_SUCCESSES: number = 1;
+/**
+ * Settle the wave this long after the FIRST verified success, no matter how
+ * many siblings are still in flight (a hung airport probe must never hold the
+ * boot). 150 ms keeps the gate opening right behind the winning probe.
+ */
+const STARTUP_GRACE_AFTER_FIRST_MS: number = 150;
 /** Wave 1 size: 12 at boot keeps the verified gate opening in ~1-2 s. */
 const STARTUP_WAVE_SIZE: number = 12;
 /**
@@ -919,9 +931,9 @@ export function resolveFrontNodeForCandidate(candidateName: string,
  * node is outside the live 60-slot chain pool (the caller must NOT send an
  * invalid `PUT` to `Muse · 链式出口`).
  *
- * `landingName` is the user's configured `landing.name` (default `落地出口`);
- * passing it keeps minted names identical to the live pool even when the user
- * renamed their landing exit.
+ * `landingName` is the resolved landing role (custom `landing.name`, else the
+ * landing server IP); it only mints a candidate when the pool carries no
+ * member with the same airport+label under a different role.
  */
 export function resolveChainedSelectionTarget(requestedNode: string,
   fallbackMembers: Array<string>, loadedNodes: Array<ProxyNode>,
@@ -941,9 +953,26 @@ export function resolveChainedSelectionTarget(requestedNode: string,
     }
   }
   let label: string = requested !== null ? requested.label : requestedNode;
-  let chainName: string = '';
+  // EXACT airport+label match FIRST, independent of the landing role prefix:
+  // the pool may have been minted under any role (a custom name, a server IP,
+  // or the legacy `落地出口`), and re-minting under today's role must not lose
+  // a member that already exists verbatim.
+  const wantedAirport: string = node !== undefined ? chainAirportOfNode(node)
+    : (requested !== null ? requested.airport : '');
   if (node !== undefined) {
     label = chainLabelOfNode(node);
+  }
+  if (wantedAirport.length > 0 && label.length > 0) {
+    for (let i = 0; i < fallbackMembers.length; i++) {
+      const candidate: StructuredNodeName | null = parseChainNameParts(fallbackMembers[i]);
+      if (candidate !== null && candidate.role === 'landing' &&
+        candidate.airport === wantedAirport && candidate.label === label) {
+        return fallbackMembers[i];
+      }
+    }
+  }
+  let chainName: string = '';
+  if (node !== undefined) {
     chainName = formatLandingChainName(chainAirportOfNode(node), label, landingName);
   } else if (requested !== null) {
     chainName = formatLandingChainName(requested.airport, requested.label, landingName);
@@ -1213,12 +1242,11 @@ export class ProxyManagerImpl implements IProxyManager {
       const result: EnableResult = await this.startCore(generation);
       if (result.ok) {
         this.publish(ProxyRuntimeState.RUNNING, true);
-        // startCore() already ran the verified initial auto-select; only kick
-        // another pass when it could not verify an exit (never re-probe the
-        // happy path twice and never delay the gate).
-        if (!this.isExitVerified()) {
-          this.kickAutoSelect(generation);
-        }
+        // NO second startup race here. startCore() already ran the verified
+        // initial auto-select (and logged `sticky topology: …` once); kicking
+        // another pass used to duplicate applyStickyTopology() and re-probe a
+        // route that had just failed closed. Recovery belongs to the sticky
+        // heartbeat, which keeps probing on its own cadence.
         return true;
       }
       return false;
@@ -1321,10 +1349,9 @@ export class ProxyManagerImpl implements IProxyManager {
       ok = result.ok;
       if (result.ok) {
         this.publish(ProxyRuntimeState.RUNNING, true);
-        // Verified initial select already ran inside startCore().
-        if (!this.isExitVerified()) {
-          this.kickAutoSelect(generation);
-        }
+        // Verified initial select already ran inside startCore(); a second
+        // startup pass would duplicate applyStickyTopology() and the
+        // `sticky topology:` log line. The sticky heartbeat owns recovery.
       }
       return ok;
     } catch (err) {
@@ -1623,7 +1650,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // name (legacy pool / stale selection) is rejected, never selected.
     const parsedChain: StructuredNodeName | null = parseChainNameParts(chainName);
     if (parsedChain === null || parsedChain.role !== 'landing') {
-      this.lastError = '链式切换目标不是' + normalizeLandingRoleName(landingName) +
+      this.lastError = '链式切换目标不是' + landingName +
         '链路，已阻止直连节点: ' + chainName;
       this.snapshot.lastError = this.lastError;
       this.logWarn(this.lastError);
@@ -1648,13 +1675,18 @@ export class ProxyManagerImpl implements IProxyManager {
     return target;
   }
 
-  /** User-configured landing role (`landing.name`, default handled by caller). */
+  /**
+   * Resolved landing role for chain naming / diagnostics: the user's custom
+   * `landing.name` when set, otherwise the landing server (IP / hostname).
+   * A legacy auto-generated `落地出口` prefix never leaks back out.
+   */
   private chainLandingName(): string {
     const settings: ProxySettingsStore | null = this.settings;
     if (settings === null) {
       return '';
     }
-    return settings.getCached().chainAdvanced.landing.name;
+    const landing: LandingExitConfig = settings.getCached().chainAdvanced.landing;
+    return normalizeLandingRoleName(landing.name, landing.server);
   }
 
   /**
@@ -1835,11 +1867,6 @@ export class ProxyManagerImpl implements IProxyManager {
       this.recordMeasuredDelay(name, delay);
     }
     return delay > 0 ? delay : -1;
-  }
-
-  /** True once the booted kernel has a verified, reachable exit. */
-  isExitVerified(): boolean {
-    return this.snapshot.verifiedExitReady === true;
   }
 
   /** True while a bounded probe-and-select pass owns the kernel. */
@@ -2470,7 +2497,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // FAIL CLOSED: never downgrade an enabled chained exit to plain 1-hop
       // airport nodes (that would expose the airport IP instead of the US
       // static residential landing exit).
-      return fail('链式出口（' + normalizeLandingRoleName(this.chainLandingName()) +
+      return fail('链式出口（' + this.chainLandingName() +
         '）未就绪，已阻止降级为普通直连节点');
     }
     // Persisted selections -> Map for the builder.
@@ -2905,11 +2932,31 @@ export class ProxyManagerImpl implements IProxyManager {
     return plan;
   }
 
-  /** Fire-and-forget startup pass; never blocks enable()/restart(). */
-  private kickAutoSelect(generation: number): void {
-    this.runAutoSelectInternal(true, generation).catch((err: Object): void => {
-      this.logWarn('startup auto-select failed: ' + this.errText(err));
-    });
+  /**
+   * Apply the persisted last-good route to the freshly loaded pool.
+   *
+   * `prepareStickyRuntime` restores the live leaf BEFORE the verified race
+   * runs; when that leaf is empty (a cold start where mihomo fell back to the
+   * first group member) the sticky controller still knows the chain proven
+   * healthy last session. Observing it here puts it at slot 0 of Wave 1, so
+   * the proven ~300 ms node is re-verified on the very first probe instead of
+   * after a round-robin walk. It is NEVER trusted without a new probe.
+   *
+   * `prepareStickyRuntime` already called this for the same plan; the race
+   * calls it again because that boot-time active can be CLEARED when the live
+   * leaf is not in the fresh pool. `lastGoodNode` is only rewritten by a
+   * successful probe of the CURRENTLY OBSERVED active, so this priming is
+   * idempotent and can never drift to a random standby node.
+   */
+  private observeRememberedRoute(plan: AutoSelectPlan): void {
+    if (this.snapshot.activeNode.length > 0) {
+      return;
+    }
+    const remembered: string = this.stickyHealth.getLastGoodNode();
+    if (remembered.length === 0 || plan.candidates.indexOf(remembered) < 0) {
+      return;
+    }
+    this.stickyHealth.observeActive(remembered, this.tierForName(remembered));
   }
 
   /**
@@ -2918,8 +2965,9 @@ export class ProxyManagerImpl implements IProxyManager {
    * `stickyHealth.selectInitialBestFast` races a bounded wave of candidates
    * with a SINGLE primary URL and a tight per-probe budget, then resolves as
    * soon as enough candidates are verified. Boot (`initial === true`) uses
-   * concurrency 12 / 2 successes / 200 ms grace / 1.8 s budget inside an 8 s
-   * wall-clock cap; the manual `"自动选优"` button uses concurrency 10 /
+   * concurrency 12 / ONE verified success / 150 ms grace / 1.8 s budget inside
+   * an 8 s wall-clock cap — a proven node answering in ~300 ms settles the
+   * wave at ~450 ms; the manual `"自动选优"` button uses concurrency 10 /
    * 6 successes / 1.2 s grace so it finishes in ~2-3 s. Stragglers keep
    * probing quietly in the background and feed `measuredDelays`, so the node
    * list lights up without blocking boot.
@@ -2968,9 +3016,15 @@ export class ProxyManagerImpl implements IProxyManager {
         return false;
       }
       // Register the two-tier topology (NEAR = JP/HK/TW/SG/KR) and remember
-      // the group the sticky switch callback selects inside.
-      this.applyStickyTopology(plan.candidates);
+      // the group the sticky switch callback selects inside. IDEMPOTENT per
+      // boot: `prepareStickyRuntime` already registered this exact plan, so
+      // only a DIFFERENT candidate set is re-applied (that double call used
+      // to log `sticky topology: …` twice back-to-back).
+      this.applyStickyTopologyIfChanged(plan.candidates);
       this.stickyTargetGroup = plan.targetGroup;
+      // Cold start with no live leaf: front-load the route this device proved
+      // healthy last session so it is re-verified by the FIRST probe.
+      this.observeRememberedRoute(plan);
       // Stage 1: fast verified boot race (single URL, early exit). The full
       // 60-pool keeps exploring in Stage 2 via the sticky heartbeat. Every
       // probe result is mirrored into `measuredDelays` immediately, so the
@@ -3153,11 +3207,39 @@ export class ProxyManagerImpl implements IProxyManager {
     } else {
       // No live leaf resolved: never keep a stale active from a previous run.
       this.stickyHealth.observeActive('', PoolTier.FAR);
+      // ...but DO front-load the chain this device proved healthy last
+      // session so the verified race re-checks it on its very first probe.
+      this.observeRememberedRoute(plan);
     }
     // A successful start implies the device is online; clear any stale
     // offline latch left by a previous run's network watcher event.
     this.stickyHealth.onNetworkChanged(true);
     this.startStickyHeartbeat();
+  }
+
+  /**
+   * Apply the topology only when the candidate set actually changed.
+   *
+   * `prepareStickyRuntime()` registers the plan captured moments earlier and
+   * the verified race then reuses that SAME plan; re-registering it was pure
+   * duplicated work (and produced two identical `sticky topology:` log lines
+   * on every boot). `setTopology` also prunes reputation, so skipping a no-op
+   * call keeps the controller state stable.
+   */
+  private applyStickyTopologyIfChanged(candidates: Array<string>): void {
+    if (candidates.length === this.stickyTopologyNames.size) {
+      let unchanged: boolean = true;
+      for (let i = 0; i < candidates.length; i++) {
+        if (!this.stickyTopologyNames.has(candidates[i])) {
+          unchanged = false;
+          break;
+        }
+      }
+      if (unchanged) {
+        return;
+      }
+    }
+    this.applyStickyTopology(candidates);
   }
 
   /** Build the two-tier NodeTopologyMeta lists from live candidates. */

@@ -11,7 +11,9 @@
  * (`前置 | <airport> | <label>`) and one landing chain
  * (`<landing> | <airport> | <label>`), the chain's `dialer-proxy` naming its
  * own transit — pairing is implicit and 1:1. The landing role is the user's
- * configured `landing.name` (default `落地出口`), never a personal brand.
+ * configured `landing.name`, or the bare landing SERVER (IP / hostname) when
+ * the user never named the exit, so chains read
+ * `203.0.113.7 | <airport> | <label>` instead of a `落地出口` filler.
  */
 
 import { LandingProtocol, LandingExitConfig } from '../../contracts/ProxyContracts';
@@ -32,15 +34,15 @@ export interface ChainValidationIssue {
 /** Transit role prefix (mihomo front hop). */
 export const TRANSIT_ROLE = '前置';
 /**
- * Default landing role prefix (mihomo chain exit).
+ * Legacy landing role prefix kept for PARSING backward compatibility only.
  *
- * The role is USER CONFIGURABLE through `landing.name`:
- * `formatLandingChainName` stamps the configured name into every chain, and
- * `parseStructuredName` treats ANY first segment other than `前置` as a
- * landing role — so custom names (`美国家宽`, `自建落地`, a user's own
- * personal exit name) and legacy saved configs all keep parsing.
+ * New chains never mint this role (an unnamed landing uses its server IP);
+ * `stripLegacyLandingPrefix` removes it from saved `landing.name` values and
+ * `parseStructuredName` still recognizes it in old pools.
  */
 export const DEFAULT_LANDING_NAME = '落地出口';
+/** Last-resort landing role when BOTH the name and the server are empty. */
+export const DEFAULT_LANDING_FALLBACK_NAME = '链式';
 /** Backward-compatible alias for the default landing role prefix. */
 export const LANDING_ROLE = DEFAULT_LANDING_NAME;
 /** Legacy landing role prefix used by some imported chain names. */
@@ -114,11 +116,12 @@ export interface ParsedLandingInput {
  * `前置 | airport | label` / `<landing> | airport | label` (with the label
  * itself allowed to contain ` | `) is `plain`.
  *
- * The landing role is USER CONFIGURABLE (`landing.name`, default `落地出口`),
- * so EVERY first segment except `前置` is treated as a landing role. That
- * makes chain detection work for any custom name (`美国家宽 | …`,
- * `自建落地 | …`) and stays backward-compatible with saved configs that used
- * a legacy personal prefix.
+ * The landing role is USER CONFIGURABLE (`landing.name`; the bare landing
+ * server IP when the user set no name), so EVERY first segment except `前置`
+ * is treated as a landing role. That makes chain detection work for any
+ * custom name (`美国家宽 | …`, `自建落地 | …`), for an IP role
+ * (`203.0.113.7 | …`) and stays backward-compatible with saved configs that
+ * used a legacy personal prefix.
  *
  * Real airport labels carry their own qualifier segments
  * (`<landing> | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`), so everything after
@@ -266,39 +269,80 @@ export function formatTransitName(airport: string, label: string): string {
 }
 
 /**
+ * Strip a legacy auto-generated landing prefix from a saved name.
+ *
+ * Older builds stamped `落地出口 <server>` (and, before that, the bare
+ * `落地出口`) into `landing.name` when the user never typed a name. Those are
+ * NOT real custom names, so they must resolve to the bare server IP instead of
+ * re-appearing in every generated chain (`落地出口 203.0.113.7 | …`).
+ *
+ * Returns the remaining genuine custom name (`''` when nothing is left).
+ */
+export function stripLegacyLandingPrefix(rawName: string): string {
+  const trimmed: string = rawName.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  if (trimmed === DEFAULT_LANDING_NAME) {
+    return '';
+  }
+  const prefix: string = DEFAULT_LANDING_NAME + ' ';
+  if (trimmed.startsWith(prefix)) {
+    return trimmed.substring(prefix.length).trim();
+  }
+  return trimmed;
+}
+
+/**
  * Normalize a user-configured landing name into a chain role prefix.
  *
- * Blank names fall back to `落地出口`. The load-bearing `|` delimiter is
- * replaced with its full-width form so a landing name can never split its own
- * chain into extra segments, and `前置` (the transit role) is reserved.
+ * Resolution order:
+ *  1. a legacy auto-generated `落地出口` / `落地出口 <server>` prefix is
+ *     stripped first (it was never a user choice);
+ *  2. a genuine custom name (`Webshare`, `美国家宽`, …) is used verbatim;
+ *  3. otherwise the landing SERVER (IP / hostname) is the name — the user
+ *     asked for the bare IP instead of the noisy `落地出口` prefix;
+ *  4. only when both are empty does the neutral `链式` fall back.
+ *
+ * The load-bearing `|` delimiter is replaced with its full-width form so a
+ * landing name can never split its own chain into extra segments, and `前置`
+ * (the transit role) is reserved.
  */
-export function normalizeLandingRoleName(raw: string): string {
-  const trimmed: string = raw.trim();
-  if (trimmed.length === 0) {
-    return DEFAULT_LANDING_NAME;
-  }
+export function normalizeLandingRoleName(raw: string, serverIp?: string): string {
+  const custom: string = stripLegacyLandingPrefix(raw);
   let safe: string = '';
-  for (let i = 0; i < trimmed.length; i++) {
-    const ch: string = trimmed.charAt(i);
-    safe += ch === '|' ? '｜' : ch;
+  if (custom.length > 0) {
+    for (let i = 0; i < custom.length; i++) {
+      const ch: string = custom.charAt(i);
+      safe += ch === '|' ? '｜' : ch;
+    }
+    if (safe === TRANSIT_ROLE) {
+      safe = '';
+    }
   }
-  if (safe === TRANSIT_ROLE) {
-    return DEFAULT_LANDING_NAME;
+  if (safe.length > 0) {
+    return safe;
   }
-  return safe;
+  const server: string = serverIp !== undefined ? serverIp.trim() : '';
+  if (server.length > 0) {
+    return server;
+  }
+  return DEFAULT_LANDING_FALLBACK_NAME;
 }
 
 /**
  * Format a landing chain name: `<landingName> | <airport> | <label>`.
  *
- * `landingName` is the user's configured `landing.name` (optional for
- * backward compatibility; blank/omitted -> `落地出口`), so the generated
- * mihomo config never carries anyone's personal branding unless the user
- * explicitly typed it themselves.
+ * `landingName` is the user's configured `landing.name` and `serverIp` the
+ * landing server it belongs to (both optional for backward compatibility):
+ * a blank/legacy name resolves to the server IP, so the generated mihomo
+ * config never carries the old `落地出口` filler unless the user typed it
+ * themselves.
  */
 export function formatLandingChainName(airport: string, label: string,
-  landingName?: string): string {
-  const role: string = normalizeLandingRoleName(landingName !== undefined ? landingName : '');
+  landingName?: string, serverIp?: string): string {
+  const role: string = normalizeLandingRoleName(landingName !== undefined ? landingName : '',
+    serverIp);
   return role + NAME_DELIMITER + airport + NAME_DELIMITER + label;
 }
 

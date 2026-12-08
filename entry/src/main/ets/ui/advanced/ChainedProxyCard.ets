@@ -55,7 +55,7 @@ import {
   ErrorBanner
 } from '../proxy/ProxyUiWidgets';
 import { HUKS_PAYLOAD_PREFIX } from '../../core/security/HuksVault';
-import { DEFAULT_LANDING_NAME } from '../../proxy/chain/ChainModel';
+import { stripLegacyLandingPrefix } from '../../proxy/chain/ChainModel';
 import { CARD_RADIUS, CARD_BORDER, FONT_CAPTION } from '../theme/DesignTokens';
 
 /** Local probe feedback auto-clears after this window (ms). */
@@ -214,7 +214,9 @@ function parseExtendedLanding(raw: string): QuickLandingDraft | null {
 
   const draft: QuickLandingDraft = {
     protocol: protocol,
-    name: '落地出口 ' + server,
+    // NEVER a synthesized `落地出口 <ip>` name: a blank name means "show the
+    // server IP", which is resolved at render time.
+    name: '',
     server: server,
     port: port,
     username: '',
@@ -435,7 +437,9 @@ export struct ChainedProxyCard {
 
   /** Copies contract config into the editor's working fields. */
   private syncFromConfig(config: ChainAdvancedConfig): void {
-    this.editName = config.landing.name;
+    // A legacy auto-generated `落地出口 <ip>` name is not a user choice: show
+    // it as blank so the field reads as "use the server IP".
+    this.editName = stripLegacyLandingPrefix(config.landing.name);
     this.editProtocol = config.landing.protocol;
     this.editServer = config.landing.server;
     this.editPortText = config.landing.port.toString();
@@ -463,13 +467,16 @@ export struct ChainedProxyCard {
 
   /** Builds a config patch from current editor state and emits it. */
   private emitConfig(): ChainAdvancedConfig {
-    // A blank landing name falls back to the neutral generic `落地出口`; the
-    // name is user-editable so anyone can brand their own exit (e.g.
-    // `美国家宽` / `自建落地`) and see it in every generated chain name.
-    const trimmedName: string = this.editName.trim();
+    // A blank landing name is the NORMAL case: it persists as '' and resolves
+    // to the landing server IP at render time, so chains read
+    // `203.0.113.7 | <airport> | <label>`. A genuine custom name
+    // (`美国家宽` / `自建落地`) is kept verbatim. The legacy auto-generated
+    // `落地出口` / `落地出口 <ip>` filler is stripped here so a saved old
+    // config heals itself the next time it is saved.
+    const trimmedName: string = stripLegacyLandingPrefix(this.editName);
     const landing: LandingExitConfig = {
       enabled: true,
-      name: trimmedName.length > 0 ? trimmedName : DEFAULT_LANDING_NAME,
+      name: trimmedName,
       protocol: this.editProtocol,
       server: this.editServer,
       port: parsePortOr(this.editPortText, this.config.landing.port),
@@ -733,14 +740,16 @@ export struct ChainedProxyCard {
 
       // Landing name is a free-form user label, NEVER a hardcoded brand: it
       // is stamped into every generated chain (`<name> | airport | node`) and
-      // the hero pill (`链式出口 · <name>`). Blank saves as `落地出口`.
-      TextInput({ placeholder: '落地名称（如：美国家宽 / 自建落地）', text: this.editName })
+      // the hero pill (`链式 · <name>`). Leaving it blank is the normal case:
+      // the bare landing server IP is used instead, so nobody has to see a
+      // `落地出口` filler in their chain names.
+      TextInput({ placeholder: '自定义名称（选填，留空默认显示 IP）', text: this.editName })
         .fontSize(13)
         .height(38)
         .backgroundColor(ProxyUiColors.field(this.darkMode))
         .fontColor(ProxyUiColors.text(this.darkMode))
         .borderRadius(10)
-        .accessibilityText('落地出口名称')
+        .accessibilityText('落地代理名称')
         .onChange((value: string) => {
           this.noteLandingEdit();
           this.editName = value;
@@ -937,6 +946,8 @@ export struct ChainedProxyCard {
       }
 
       if (this.hasAttributionResult()) {
+        // GUARANTEED one line: the verdict glyph carries the meaning, so the
+        // pill never wraps into a second, visually jarring row.
         Text(this.attributionPillText())
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
@@ -945,7 +956,7 @@ export struct ChainedProxyCard {
           .borderRadius(8)
           .padding({ left: 9, right: 9, top: 4, bottom: 4 })
           .width('100%')
-          .maxLines(2)
+          .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
 

@@ -568,8 +568,12 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   //    suffix (transitName and chainName stay 1:1 paired).
   const rows: Array<CandidateRow> = [];
   // Landing role stamped into every chain name: the user's own
-  // `landing.name` (never a hardcoded personal brand), defaulting to 落地出口.
-  const landingRole: string = normalizeLandingRoleName(chainConfig.landing.name);
+  // `landing.name` (never a hardcoded personal brand). A blank or legacy
+  // auto-generated `落地出口` name resolves to the landing SERVER (IP), so
+  // chains read `203.0.113.7 | <airport> | <label>` instead of the noisy
+  // `落地出口 203.0.113.7 | …`.
+  const landingRole: string = normalizeLandingRoleName(chainConfig.landing.name,
+    chainConfig.landing.server);
   const usedRenderedNames: Set<string> = new Set<string>();
   for (let i = 0; i < realCandidates.length; i++) {
     // Every plain pool emission claims its name(s) before any minting.

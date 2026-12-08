@@ -466,6 +466,13 @@ export interface StickyPersistedState {
   version?: number;
   savedAt?: number;
   lastSwitchAt?: number;
+  /**
+   * Last VERIFIED-healthy route of the previous session. Restored as the
+   * observed active so `selectInitialBestFast` probes it on tick 0 of Wave 1
+   * instead of waiting for a round-robin slot (a proven ~300 ms chain is
+   * re-verified immediately after a cold start).
+   */
+  lastGoodNode?: string;
   nodeState?: Array<StickyPersistedNodeState>;
   hostState?: Array<StickyPersistedHostState>;
   abandoned?: Array<StickyPersistedTimestamp>;
@@ -622,6 +629,12 @@ export class StickyHealthController {
   private activeTier: PoolTier | null = null;
   private activeFailRounds: number = 0;
   private lastSwitchAt: number = 0;
+  /**
+   * Last route that a REAL positive-delay probe verified. Persisted across
+   * cold starts so the next boot re-verifies the proven chain on tick 0
+   * instead of rediscovering it through a round-robin wave.
+   */
+  private lastGoodNode: string = '';
   private probePhase: number = 0;
   /** Network-handoff guard: while offline, ticks short-circuit (no quarantine). */
   private networkOffline: boolean = false;
@@ -731,6 +744,15 @@ export class StickyHealthController {
 
   getActiveNode(): string {
     return this.active !== null ? this.active : '';
+  }
+
+  /**
+   * Last route verified healthy by a real positive-delay probe ('' when the
+   * controller has never seen one). Used by the boot race to front-load the
+   * proven chain on tick 0.
+   */
+  getLastGoodNode(): string {
+    return this.lastGoodNode;
   }
 
   getActiveTier(): PoolTier | null {
@@ -995,6 +1017,12 @@ export class StickyHealthController {
     this.history.set(nodeName, rows.slice(start));
 
     this.updateNodeReputation(nodeName, success, atSec);
+    // Remember the ACTIVE route for the NEXT cold start. A standby /
+    // warm-reserve / candidate probe proves a node exists, not that it is the
+    // route this device actually uses, so only the observed active qualifies.
+    if (success && this.active !== null && this.active === nodeName) {
+      this.lastGoodNode = nodeName;
+    }
     if (success || penaliseHost) {
       this.updateHostReputation(this.hostFor(nodeName), success, atSec);
     }
@@ -1349,7 +1377,7 @@ export class StickyHealthController {
   }
 
   /**
-   * Fast verified boot race (`< 2.5 s` on the happy path), STRICT NEAR-ONLY.
+   * Fast verified boot race (`~0.5-1.5 s` on the happy path), STRICT NEAR-ONLY.
    *
    * Phase 1 (NEAR ONLY): waves 1-3 draw exclusively from the NEAR pool. The
    * race stops as soon as ANY near node succeeds — a FAR (`美国`) transit is
@@ -1362,11 +1390,15 @@ export class StickyHealthController {
    *
    * Wave sizing / early exit semantics: Wave 1 = 12 (manual auto-select passes
    * 24); every fallback wave is chunked to at most 12 candidates; fallback
-   * waves get a 3 s budget and 600 ms grace. `totalBudgetMs` is a HARD
-   * wall-clock cap across every phase (8000 ms by default, `0` = unbounded for
-   * legacy callers): once less than 400 ms remains no further wave starts, and
-   * each in-flight wave is raced against the remaining time so even a
-   * misbehaving transport cannot hold the boot past the deadline.
+   * waves get a 3 s budget and 600 ms grace. A wave ALSO settles
+   * `graceAfterFirstMs` after its FIRST verified success regardless of how
+   * many siblings are still in flight (boot: 150 ms, so a ~300 ms winner
+   * settles the race at ~450 ms even when other airport probes hang).
+   * `totalBudgetMs` is a HARD wall-clock cap across every phase (8000 ms by
+   * default, `0` = unbounded for legacy callers): once less than 400 ms
+   * remains no further wave starts, and each in-flight wave is raced against
+   * the remaining time so even a misbehaving transport cannot hold the boot
+   * past the deadline.
    *
    * Every probe is recorded into the rolling history as it resolves. Probes
    * still in flight when the race settles keep running quietly in the
@@ -1582,8 +1614,12 @@ export class StickyHealthController {
     const taken: Set<string> = new Set<string>();
     const primary: Array<string> = [];
 
-    // 1. Last-known-good route: persisted/observed active node of this tier.
-    const active: string | null = this.active;
+    // 1. Last-known-good route: the proven node of the previous session (or
+    //    an externally observed active) of this tier at slot 0, so a still-
+    //    alive route is re-verified with the very first probe of the race.
+    const remembered: string = this.lastGoodNode.length > 0 ? this.lastGoodNode : '';
+    const active: string | null = this.active !== null && this.active.length > 0
+      ? this.active : (remembered.length > 0 ? remembered : null);
     if (active !== null && active.length > 0 && !taken.has(active) &&
       !this.candidateBlocked(active)) {
       const meta: NodeTopologyMeta | undefined = this.topology.get(active);
@@ -2882,6 +2918,7 @@ export class StickyHealthController {
       version: STICKY_STATE_VERSION,
       savedAt: nowSec,
       lastSwitchAt: this.lastSwitchAt,
+      lastGoodNode: this.lastGoodNode,
       nodeState: nodes,
       hostState: hosts,
       abandoned: abandonedEntries,
@@ -2927,6 +2964,10 @@ export class StickyHealthController {
     this.hostState.clear();
     this.abandoned.clear();
     this.quarantine.clear();
+    // A restored last-good route only primes the next boot race; it is never
+    // trusted as an active selection until a probe verifies it again.
+    this.lastGoodNode = parsed.lastGoodNode !== undefined &&
+      typeof parsed.lastGoodNode === 'string' ? parsed.lastGoodNode.trim() : '';
 
     const nodeEntries: Array<StickyPersistedNodeState> = parsed.nodeState !== undefined &&
       Array.isArray(parsed.nodeState) ? parsed.nodeState : [];

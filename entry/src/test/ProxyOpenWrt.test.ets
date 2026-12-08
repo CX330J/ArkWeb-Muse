@@ -78,6 +78,8 @@ import {
   parseStructuredName,
   formatTransitName,
   formatLandingChainName,
+  normalizeLandingRoleName,
+  stripLegacyLandingPrefix,
   isNearRegionLabel
 } from '../main/ets/proxy/chain/ChainModel';
 import { ChainPair, ChainValidationIssue } from '../main/ets/proxy/chain/ChainModel';
@@ -841,22 +843,52 @@ export default function proxyOpenWrtTest() {
     it('structuredNameRoundTrip', 0, () => {
       const transit = formatTransitName('test-airport', '🇯🇵 东京 01');
       expect(transit).assertEqual('前置 | test-airport | 🇯🇵 东京 01');
+      // No name and no server: the neutral `链式` role is the last resort.
       const chain = formatLandingChainName('test-airport', '🇯🇵 东京 01');
-      expect(chain).assertEqual('落地出口 | test-airport | 🇯🇵 东京 01');
+      expect(chain).assertEqual('链式 | test-airport | 🇯🇵 东京 01');
       // A user-configured landing name is stamped into the chain verbatim.
       expect(formatLandingChainName('test-airport', '🇯🇵 东京 01', '美国家宽'))
         .assertEqual('美国家宽 | test-airport | 🇯🇵 东京 01');
-      // Blank falls back to the neutral default; the transit role is reserved.
-      expect(formatLandingChainName('test-airport', 'x', '   '))
-        .assertEqual('落地出口 | test-airport | x');
-      expect(formatLandingChainName('test-airport', 'x', '前置'))
-        .assertEqual('落地出口 | test-airport | x');
+      // An UNNAMED landing resolves to the bare server IP (never 落地出口).
+      expect(formatLandingChainName('test-airport', 'x', '', '203.0.113.7'))
+        .assertEqual('203.0.113.7 | test-airport | x');
+      expect(formatLandingChainName('test-airport', 'x', '   ', '203.0.113.7'))
+        .assertEqual('203.0.113.7 | test-airport | x');
+      // The transit role is reserved: the server IP takes over.
+      expect(formatLandingChainName('test-airport', 'x', '前置', '203.0.113.7'))
+        .assertEqual('203.0.113.7 | test-airport | x');
       const parsed = parseStructuredName(transit);
       expect(parsed.role).assertEqual('transit');
       expect(parsed.airport).assertEqual('test-airport');
       expect(parsed.label).assertEqual('🇯🇵 东京 01');
       const plain = parseStructuredName('random-node-name');
       expect(plain.role).assertEqual('plain');
+    });
+
+    it('legacyLandingFillerResolvesToTheServerIp', 0, () => {
+      // Legacy auto-generated names were never a user choice.
+      expect(stripLegacyLandingPrefix('落地出口 203.0.113.7')).assertEqual('203.0.113.7');
+      expect(stripLegacyLandingPrefix('落地出口')).assertEqual('');
+      expect(stripLegacyLandingPrefix('  落地出口   203.0.113.7  '))
+        .assertEqual('203.0.113.7');
+      // Genuine custom names survive untouched.
+      expect(stripLegacyLandingPrefix('Webshare')).assertEqual('Webshare');
+      expect(stripLegacyLandingPrefix('美国家宽')).assertEqual('美国家宽');
+
+      // normalizeLandingRoleName: blank / legacy -> server IP.
+      expect(normalizeLandingRoleName('', '203.0.113.7')).assertEqual('203.0.113.7');
+      expect(normalizeLandingRoleName('   ', '203.0.113.7')).assertEqual('203.0.113.7');
+      expect(normalizeLandingRoleName('落地出口', '203.0.113.7')).assertEqual('203.0.113.7');
+      expect(normalizeLandingRoleName('落地出口 203.0.113.7', '203.0.113.7'))
+        .assertEqual('203.0.113.7');
+      // A real custom name wins over the server IP.
+      expect(normalizeLandingRoleName('Webshare', '203.0.113.7')).assertEqual('Webshare');
+      expect(normalizeLandingRoleName('美国家宽', '203.0.113.7')).assertEqual('美国家宽');
+      // Only BOTH empty falls back to the neutral role.
+      expect(normalizeLandingRoleName('', '')).assertEqual('链式');
+      expect(normalizeLandingRoleName('落地出口', '   ')).assertEqual('链式');
+      // The load-bearing delimiter can never split a role into two segments.
+      expect(normalizeLandingRoleName('a|b', '1.2.3.4')).assertEqual('a｜b');
     });
 
     it('nearRegionLabelDetection', 0, () => {

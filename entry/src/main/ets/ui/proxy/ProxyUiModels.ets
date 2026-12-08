@@ -592,34 +592,36 @@ export function formatAttributionLabel(status: HopAttributionStatus): string {
 }
 
 /**
- * Actionable 2-hop diagnostic sentence for the `链路检测` card.
- *
- * `OK` spells out the front / chain attribution when both hops measured
- * positive, so `+0ms` never hides which hop actually carries the latency.
+ * Actionable 2-hop diagnostic for the `链路检测` card, guaranteed to read as
+ * ONE short line. The leading ✓ / ✗ / ⚠ glyph already carries the verdict, so
+ * the old `链路正常` words and the `跨洋 +XXms` overhead clause are gone (they
+ * forced a second wrapped line and read as noise next to the ✓).
  */
 export function formatHopAttributionDetail(attr: HopAttributionResult): string {
   if (attr.status === HopAttributionStatus.OK) {
     const front: number = attr.frontDelayMs;
     const chain: number = attr.chainDelayMs;
     if (front > 0 && chain > 0) {
-      const overhead: number = attr.overheadMs >= 0 ? attr.overheadMs : 0;
-      return '✓ 链路正常 · 前置 ' + front.toString() + 'ms → 落地总计 '
-        + chain.toString() + 'ms（跨洋 +' + overhead.toString() + 'ms）';
+      return '✓ 前置 ' + front.toString() + 'ms → 总计 ' + chain.toString() + 'ms';
     }
-    return '✓ 链路正常 · 总计 ' + (chain > 0 ? chain : 0).toString() + 'ms';
+    if (chain > 0) {
+      return '✓ 总计 ' + chain.toString() + 'ms';
+    }
+    return '✓ 正常';
   }
   if (attr.status === HopAttributionStatus.FRONT_FAIL) {
-    return '✗ 前置机场节点不通（建议切换中转节点）';
+    return '✗ 前置节点不通';
   }
   if (attr.status === HopAttributionStatus.EXIT_OR_TRANSIT_FAIL) {
-    const front: number = attr.frontDelayMs > 0 ? attr.frontDelayMs : 0;
-    return '✗ 落地出口不通（前置 ' + front.toString() + 'ms 正常，问题在落地代理）';
+    return attr.frontDelayMs > 0
+      ? '✗ 落地不通（前置 ' + attr.frontDelayMs.toString() + 'ms）'
+      : '✗ 落地出口不通';
   }
   if (attr.status === HopAttributionStatus.TRANSIENT) {
-    return '⚠ 网络瞬时波动，请稍后重新检测';
+    return '⚠ 网络波动，请重试';
   }
   if (attr.status === HopAttributionStatus.OFFLINE) {
-    return '⚠ 网络离线，请检查网络连接';
+    return '⚠ 当前离线';
   }
   return '未诊断 · 请点击链路检测';
 }
@@ -662,7 +664,9 @@ export function parseQuickLandingPreview(raw: string): QuickLandingDraft | null 
   }
   const draft: QuickLandingDraft = {
     protocol: parsed.protocol,
-    name: '落地出口 ' + parsed.server,
+    // Blank on purpose: an unnamed landing displays the bare server IP, so the
+    // quick import must never synthesize a `落地出口 <ip>` label.
+    name: '',
     server: parsed.server,
     port: parsed.port,
     username: parsed.username,
