@@ -37,6 +37,7 @@
  */
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
+import { appLogger } from '../core/logging/SafeLogger';
 import {
   buildScrollSmoothnessScript,
   configureControllerPerformance,
@@ -48,6 +49,8 @@ import {
   SchemeActionKind,
   SchemeDecision
 } from './WebSchemeRouter';
+
+const TAG: string = 'WebOAuthSheet';
 
 /** Accessibility labels (fixed strings; single-language host). */
 const A11Y_BACK: string = '返回上一页';
@@ -163,7 +166,7 @@ export struct WebOAuthSheet {
       try {
         this.popupController.stop();
       } catch (err) {
-        console.warn('WebOAuthSheet stop failed: ' + describeCatchError(err));
+        appLogger.warn(TAG, 'stop failed: ' + describeCatchError(err));
       }
     }
     this.attached = false;
@@ -232,7 +235,7 @@ export struct WebOAuthSheet {
         this.popupController.backward();
       }
     } catch (err) {
-      console.warn('WebOAuthSheet goBack failed: ' + describeCatchError(err));
+      appLogger.warn(TAG, 'goBack failed: ' + describeCatchError(err));
     }
   }
 
@@ -240,7 +243,7 @@ export struct WebOAuthSheet {
     try {
       this.popupController.refresh();
     } catch (err) {
-      console.warn('WebOAuthSheet reload failed: ' + describeCatchError(err));
+      appLogger.warn(TAG, 'reload failed: ' + describeCatchError(err));
     }
   }
 
@@ -385,7 +388,7 @@ export struct WebOAuthSheet {
                 }
               }
             } catch (err) {
-              console.warn('WebOAuthSheet setCustomUserAgent failed: ' + describeCatchError(err));
+              appLogger.warn(TAG, 'setCustomUserAgent failed: ' + describeCatchError(err));
             }
             // Per-controller back/forward cache sizing (4 pages / 5 min):
             // back from an SSO redirect is instant instead of a reload.
@@ -400,7 +403,7 @@ export struct WebOAuthSheet {
                 ];
                 this.popupController.loadUrl(this.popupUrl, headers);
               } catch (err) {
-                console.error('WebOAuthSheet loadUrl(onAttach) failed: ' + describeCatchError(err));
+                appLogger.error(TAG, 'loadUrl(onAttach) failed: ' + describeCatchError(err));
               }
             }
             this.syncBackState();
@@ -435,7 +438,10 @@ export struct WebOAuthSheet {
               // javascript: and unknown schemes are swallowed.
               return this.handleLoadIntercept(event.data.getRequestUrl());
             } catch (err) {
-              return false;
+              // P2-16: fail CLOSED. An introspection failure must never turn
+              // into an allowed navigation (a direct-IP leak vector).
+              appLogger.error(TAG, 'onLoadIntercept failed: ' + describeCatchError(err));
+              return true;
             }
           })
           .multiWindowAccess(true)
@@ -452,7 +458,7 @@ export struct WebOAuthSheet {
               try {
                 this.popupController.loadUrl(target);
               } catch (err) {
-                console.error('WebOAuthSheet loadUrl(2nd popup) failed: ' + describeCatchError(err));
+                appLogger.error(TAG, 'loadUrl(2nd popup) failed: ' + describeCatchError(err));
               }
             }
           })
@@ -465,7 +471,7 @@ export struct WebOAuthSheet {
             try {
               event.request.deny();
             } catch (err) {
-              console.warn('WebOAuthSheet deny failed: ' + describeCatchError(err));
+              appLogger.warn(TAG, 'deny failed: ' + describeCatchError(err));
             }
           })
       }
