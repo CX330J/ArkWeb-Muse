@@ -38,6 +38,7 @@
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { appLogger } from '../core/logging/SafeLogger';
+import { getPalette } from '../ui/theme/DesignTokens';
 import {
   buildProxyGateBlockedResponse,
   buildScrollSmoothnessScript,
@@ -612,7 +613,7 @@ export struct WebOAuthSheet {
               LoadingProgress()
                 .width(48)
                 .height(48)
-                .color('#4F6EF7')
+                .color(getPalette(this.isDark).accent)
               Text('代理未就绪，已拦截直连')
                 .fontSize(16)
                 .fontWeight(500)
@@ -642,7 +643,8 @@ export struct WebOAuthSheet {
                 .height(38)
                 .fontSize(14)
                 .fontColor('#FFFFFF')
-                .backgroundColor('#4F6EF7')
+                // White ink needs the solid (AA-safe) accent, not the link accent.
+                .backgroundColor(getPalette(this.isDark).accentSolid)
                 .borderRadius(19)
                 .accessibilityText('重新加载登录页面')
                 .onClick(() => {

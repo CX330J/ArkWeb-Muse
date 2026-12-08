@@ -90,6 +90,7 @@ import { webview } from '@kit.ArkWeb';
 import { common } from '@kit.AbilityKit';
 import { MobileUsFingerprint, SecChBrandVersion } from '../contracts/ProfileContracts';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
+import { getPalette } from '../ui/theme/DesignTokens';
 import {
   DisplaySync120HzBooster,
   FRAME_BOOST_FLING_MS,
@@ -1345,7 +1346,7 @@ export struct MuseWebHost {
         Row()
           .width(this.lastProgress + '%')
           .height(2)
-          .backgroundColor('#4F6EF7')
+          .backgroundColor(getPalette(this.isDark).accent)
           .borderRadius(1)
           .margin({ top: this.topInsetVp })
       }
@@ -1360,7 +1361,7 @@ export struct MuseWebHost {
           LoadingProgress()
             .width(44)
             .height(44)
-            .color(this.isDark ? '#9DB8FF' : '#4F6EF7')
+            .color(getPalette(this.isDark).accent)
           Text('正在加载…')
             .fontSize(14)
             .fontColor(this.isDark ? '#B7C0CE' : '#5B6472')
@@ -1383,7 +1384,7 @@ export struct MuseWebHost {
             LoadingProgress()
               .width(56)
               .height(56)
-              .color('#4F6EF7')
+              .color(getPalette(this.isDark).accent)
             Text(this.proxyGateStatusText)
               .fontSize(16)
               .fontWeight(500)
@@ -1426,7 +1427,8 @@ export struct MuseWebHost {
                 .height(38)
                 .fontSize(14)
                 .fontColor('#FFFFFF')
-                .backgroundColor('#4F6EF7')
+                // White ink needs the solid (AA-safe) accent, not the link accent.
+                .backgroundColor(getPalette(this.isDark).accentSolid)
                 .borderRadius(19)
                 .accessibilityText('重试连接代理')
                 .onClick(() => {

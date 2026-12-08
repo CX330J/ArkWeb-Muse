@@ -127,7 +127,17 @@ export function buildFingerprintScriptCacheKey(fp: MobileUsFingerprint): string 
   return parts.join(FP_CACHE_KEY_SEPARATOR);
 }
 
-/** Escapes a string for safe embedding inside a single-quoted JS literal. */
+/**
+ * Escapes a string for safe embedding inside a single-quoted JS literal.
+ *
+ * Besides quotes/backslashes/control characters, U+2028 LINE SEPARATOR and
+ * U+2029 PARAGRAPH SEPARATOR are escaped: they are legal inside a JSON string
+ * but act as line terminators in pre-ES2019 JavaScript source, so a raw one
+ * would terminate the `JSON.parse('…')` literal the config is embedded in.
+ * `JSON.stringify` leaves both characters unescaped, hence the explicit
+ * code-point checks — they cover FingerprintScriptBuilder AND SessionIsolator,
+ * which share this single escaping source of truth.
+ */
 export function escapeJsStringLiteral(raw: string): string {
   let out: string = '';
   for (let i = 0; i < raw.length; i++) {
@@ -150,7 +160,7 @@ export function escapeJsStringLiteral(raw: string): string {
       out = out + '\\u003C';
     } else if (ch === '>') {
       out = out + '\\u003E';
-    } else if (code < 0x20) {
+    } else if (code < 0x20 || code === 0x2028 || code === 0x2029) {
       let hex: string = code.toString(16);
       while (hex.length < 4) {
         hex = '0' + hex;

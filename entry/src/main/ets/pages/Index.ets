@@ -17,6 +17,7 @@ import {
   DEEP_LINK_URL, INSET_BOTTOM_VP, INSET_TOP_VP, IS_DARK_MODE,
   SCREEN_HEIGHT_VP, SCREEN_WIDTH_VP
 } from '../core/constants/StorageKeys';
+import { appLogger } from '../core/logging/SafeLogger';
 import { NOTIFICATION_ROUTE_KEY } from '../core/notifications/NotificationModels';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
 import { HubTab, isFingerprintSelfTestUrl } from '../ui/hub/ControlHubSheet';
@@ -32,7 +33,10 @@ import {
   WEIGHT_SEMI,
   getPalette
 } from '../ui/theme/DesignTokens';
+import { describeCatchError } from '../web/WebErrorText';
 
+/** hilog tag for shell bootstrap / notification routing failures. */
+const TAG: string = 'Index';
 /** Width threshold (vp) below which the hub renders as a bottom sheet. */
 const PHONE_BREAKPOINT_VP: number = 700;
 /** Dock width of the tablet/2in1 Control Hub panel (vp). */
@@ -83,7 +87,9 @@ struct Index {
     const host = uiContext.getHostContext();
     if (host !== undefined) {
       this.coordinator.init(host as common.UIAbilityContext, uiContext).catch((err: Error): void => {
-        console.error('AppCoordinator init failed: ' + err.message);
+        // SafeLogger redacts the line; describeCatchError keeps only the
+        // BusinessError code / Error name — never the raw message.
+        appLogger.warn(TAG, 'AppCoordinator init failed: ' + describeCatchError(err));
       });
     }
     if (this.deepLinkUrl.length > 0) {
@@ -159,7 +165,8 @@ struct Index {
     // Consume first so a failed route can never loop forever.
     AppStorage.setOrCreate(NOTIFICATION_ROUTE_KEY, '');
     this.coordinator.handleNotificationRoute(routeJson).catch((err: Error): void => {
-      console.error('notification route failed: ' + err.message);
+      // Redacted catch summary — route payloads may carry account URLs.
+      appLogger.warn(TAG, 'notification route failed: ' + describeCatchError(err));
     });
   }
 

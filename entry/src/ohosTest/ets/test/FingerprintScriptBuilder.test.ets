@@ -19,6 +19,8 @@
  *    newest-first, the captured native Date#getTime for every virtualized
  *    method, and no observers / polling / input listeners in the injected
  *    script.
+ *  - `escapeJsStringLiteral` escapes U+2028/U+2029 (raw JS line terminators)
+ *    while leaving CJK, accented text and emoji untouched.
  *
  * Mirrored pair: entry/src/test/FingerprintScriptBuilder.test.ets and
  * entry/src/ohosTest/ets/test/FingerprintScriptBuilder.test.ets — keep both
@@ -370,6 +372,51 @@ export default function fingerprintScriptBuilderTest() {
       it('escapingRemainsIntact', 0, () => {
         expect(escapeJsStringLiteral("it's")).assertEqual("it\\'s");
         expect(escapeJsStringLiteral('<x>')).assertEqual('\\u003Cx\\u003E');
+      });
+    });
+
+    // ---------- JS string literal escaping (Iteration 21B) ----------
+
+    describe('jsStringEscaping', () => {
+      it('escapesLineAndParagraphSeparators', 0, () => {
+        // U+2028/U+2029 are legal inside a JSON string but are line
+        // terminators in pre-ES2019 JavaScript source: left raw, they would
+        // terminate the single-quoted `JSON.parse('…')` literal the config is
+        // embedded in. JSON.stringify never escapes them, so the builder must.
+        const backslash: string = String.fromCharCode(0x5C);
+        const lineSep: string = String.fromCharCode(0x2028);
+        const paraSep: string = String.fromCharCode(0x2029);
+        expect(escapeJsStringLiteral(lineSep)).assertEqual(backslash + 'u2028');
+        expect(escapeJsStringLiteral(paraSep)).assertEqual(backslash + 'u2029');
+        // Escaped in context without disturbing the surrounding text.
+        expect(escapeJsStringLiteral('a' + lineSep + '中' + paraSep + 'z'))
+          .assertEqual('a' + backslash + 'u2028中' + backslash + 'u2029z');
+        // The raw separators must never survive the escape.
+        expect(escapeJsStringLiteral(lineSep).indexOf(lineSep)).assertEqual(-1);
+        expect(escapeJsStringLiteral(paraSep).indexOf(paraSep)).assertEqual(-1);
+      });
+
+      it('leavesNormalUnicodeCjkAndEmojiUntouched', 0, () => {
+        // Only the two separators are special-cased: CJK, accented text and
+        // astral-plane emoji (surrogate pairs) pass through byte-identical.
+        const emoji: string = String.fromCodePoint(0x1F600);
+        const normal: string = '中文 Café ' + emoji;
+        expect(escapeJsStringLiteral(normal)).assertEqual(normal);
+      });
+
+      it('generatedConfigNeverEmbedsRawLineSeparators', 0, () => {
+        // Fingerprint scalars reach the embedded config JSON verbatim: a raw
+        // U+2028 inside any of them would terminate the injected literal.
+        resetFingerprintScriptCache();
+        const lineSep: string = String.fromCharCode(0x2028);
+        const paraSep: string = String.fromCharCode(0x2029);
+        const fp: MobileUsFingerprint = makeFingerprint(true);
+        fp.deviceModel = 'Pixel' + lineSep + '8';
+        fp.locale = 'en-US' + paraSep;
+        const script: string = buildFingerprintDocumentStartScript(fp);
+        expect(script.indexOf(lineSep)).assertEqual(-1);
+        expect(script.indexOf(paraSep)).assertEqual(-1);
+        resetFingerprintScriptCache();
       });
     });
 
