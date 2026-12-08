@@ -15,8 +15,11 @@
 import {
   HopAttributionStatus,
   LandingProtocol,
+  RegionMatch,
   ScoreWeights
 } from '../../contracts/ProxyContracts';
+import { ParsedLandingInput, parseLandingQuickString } from '../../proxy/chain/ChainModel';
+import { classifyNodeRegion, REGION_OTHER } from '../../proxy/filter/RegionDict';
 import { getPalette, Palette } from '../theme/DesignTokens';
 
 // ---------------------------------------------------------------------------
@@ -164,9 +167,17 @@ export class ProxyUiColors {
     return ProxyUiColors.palette(dark).border;
   }
 
-  /** Success / healthy. */
+  /**
+   * Success / healthy.
+   *
+   * Light mode uses the deepened forest green `#15803D` (not the old
+   * `#16A34A`) so a SOLID success pill can carry crisp white ink at
+   * >= 4.5:1 (white on `#16A34A` was only ~3.3:1 and the dark ink used to
+   * compensate looked muddy on the live device). Dark mode keeps the bright
+   * pastel `#4ADE80`, which pairs with dark ink at >= 7:1.
+   */
   static success(dark: boolean): string {
-    return dark ? '#4ADE80' : '#16A34A';
+    return dark ? '#4ADE80' : '#15803D';
   }
 
   /** Success soft background. */
@@ -174,9 +185,15 @@ export class ProxyUiColors {
     return dark ? '#14301F' : '#E7F6EC';
   }
 
-  /** Warning / degraded. */
+  /**
+   * Warning / degraded.
+   *
+   * Light mode deepens amber `#D97706` -> `#B45309` so white ink on the solid
+   * pill clears WCAG AA (white on `#D97706` was ~3.2:1); dark mode keeps the
+   * bright pastel `#FBBF24` with dark ink.
+   */
   static warn(dark: boolean): string {
-    return dark ? '#FBBF24' : '#D97706';
+    return dark ? '#FBBF24' : '#B45309';
   }
 
   /** Warning soft background. */
@@ -329,11 +346,16 @@ export function formatDelayText(delayMs: number): string {
 }
 
 /**
- * Picks the pragmatic status color for a delay value.
+ * Picks the pragmatic LIGHT-MODE status color for a delay value.
  * `<200` green, `<500` amber, `0` (timeout) and above red.
  * Negative values (never measured) use a solid neutral slate so the white
  * badge text stays crisp in both light and dark modes (the old light gray
  * produced white-on-light-gray, which was illegible in dark mode).
+ *
+ * The green/amber bands are DEEPENED (`#15803D` / `#B45309`) so a solid pill
+ * can carry crisp white ink at >= 4.5:1 — the live light-mode screenshot
+ * showed `运行中` / `269 ms` rendering muddy dark ink on forest green/amber.
+ * Dark mode uses the bright pastel bands from `delayStatusFill()` instead.
  */
 export function delayStatusColor(delayMs: number): string {
   if (delayMs < 0) {
@@ -343,12 +365,39 @@ export function delayStatusColor(delayMs: number): string {
     return '#DC2626';
   }
   if (delayMs < 200) {
-    return '#16A34A';
+    return '#15803D';
   }
   if (delayMs < 500) {
-    return '#D97706';
+    return '#B45309';
   }
   return '#DC2626';
+}
+
+/**
+ * Theme-aware solid fill for a delay pill.
+ *
+ * Dark mode uses the bright pastel accents (`#4ADE80` / `#FBBF24` / `#F87171`)
+ * which pair with `readableForegroundOn()`'s near-black ink at >= 7:1; light
+ * mode uses the deepened bands above, which pair with crisp white ink at
+ * >= 4.5:1. Never returns a fill whose readable ink fails WCAG AA.
+ */
+export function delayStatusFill(delayMs: number, dark: boolean): string {
+  if (delayMs < 0) {
+    return ProxyUiColors.neutralDot(dark);
+  }
+  if (!dark) {
+    return delayStatusColor(delayMs);
+  }
+  if (delayMs === 0) {
+    return ProxyUiColors.danger(true);
+  }
+  if (delayMs < 200) {
+    return ProxyUiColors.success(true);
+  }
+  if (delayMs < 500) {
+    return ProxyUiColors.warn(true);
+  }
+  return ProxyUiColors.danger(true);
 }
 
 /**
@@ -389,10 +438,11 @@ function linearChannel(channel: number): number {
  * Picks a readable foreground for a solid colored pill / badge.
  *
  * Bright fills — dark-mode success `#4ADE80`, warning `#FBBF24`, danger
- * `#F87171`, and even the light-mode green `#16A34A` — would drop white text
- * to ~1.7-3.3:1. They get a near-black ink (`#0B1F12`, ~9:1) instead; darker
- * fills keep white. The 0.2 relative-luminance split keeps every solid
- * status pill at >= 4.5:1 contrast in both themes.
+ * `#F87171` — would drop white text to ~1.7-2.8:1, so they get a near-black
+ * ink (`#0B1F12`, >= 7:1). The DEEPENED light-mode fills (`#15803D` green,
+ * `#B45309` amber, `#DC2626` red, `#0A59F7` blue) stay below the 0.2
+ * relative-luminance split and keep crisp white ink at >= 4.5:1 — the live
+ * light-mode E2E screenshot showed muddy dark ink on forest green/amber.
  */
 export function readableForegroundOn(background: string): string {
   const rgb: Array<number> | null = parseHexRgb(background);
@@ -529,92 +579,47 @@ export function attributionColor(status: HopAttributionStatus, dark: boolean): s
  * Parses a quick landing-import string into a draft. Accepted forms:
  *  - `host:port:user:pass`        (bare; treated as HTTP)
  *  - `host:port`                  (bare, no credentials; HTTP)
- *  - `http://host:port`
+ *  - `user:pass@host:port`        (bare authority form; HTTP)
+ *  - `http://host:port` / `https://host:port`
  *  - `http://user:pass@host:port`
- *  - `socks5://host:port`
+ *  - `socks5://host:port` / `socks://` / `socks5h://`
  *  - `socks5://user:pass@host:port`
+ *
+ * Delegates to the SINGLE shared grammar in `ChainModel.parseLandingQuickString`
+ * so the UI preview and the persisted landing can never disagree:
+ *  - leading/trailing whitespace and scheme case are ignored;
+ *  - passwords may contain `:` (everything after the third field is rejoined)
+ *    and `@` (the LAST `@` separates userinfo from the host).
  * Returns null when the string cannot be understood.
  */
 export function parseQuickLandingPreview(raw: string): QuickLandingDraft | null {
-  const input: string = raw.trim();
-  if (input.length === 0) {
+  const parsed: ParsedLandingInput | null = parseLandingQuickString(raw);
+  if (parsed === null) {
     return null;
   }
-
-  let protocol: LandingProtocol = LandingProtocol.HTTP;
-  let rest: string = input;
-
-  // Scheme detection (only HTTP and SOCKS5 carry the quick-import grammar).
-  const lower: string = input.toLowerCase();
-  if (lower.indexOf('http://') === 0) {
-    protocol = LandingProtocol.HTTP;
-    rest = input.substring('http://'.length);
-  } else if (lower.indexOf('socks5://') === 0) {
-    protocol = LandingProtocol.SOCKS5;
-    rest = input.substring('socks5://'.length);
-  } else if (lower.indexOf('socks://') === 0) {
-    protocol = LandingProtocol.SOCKS5;
-    rest = input.substring('socks://'.length);
-  }
-
-  // Strip any path/query garbage after the authority.
-  const slash: number = rest.indexOf('/');
-  if (slash >= 0) {
-    rest = rest.substring(0, slash);
-  }
-
-  // Split credentials from host:port.
-  let userPart: string = '';
-  const at: number = rest.lastIndexOf('@');
-  if (at >= 0) {
-    userPart = rest.substring(0, at);
-    rest = rest.substring(at + 1);
-  }
-
-  // Parse userPart as user:pass (pass may itself contain ':' → split once).
-  let username: string = '';
-  let secret: string = '';
-  if (userPart.length > 0) {
-    const colon: number = userPart.indexOf(':');
-    if (colon >= 0) {
-      username = userPart.substring(0, colon);
-      secret = userPart.substring(colon + 1);
-    } else {
-      username = userPart;
-    }
-  }
-
-  // Parse host:port. Bare form expects host:port[:user[:pass]].
-  const parts: Array<string> = rest.split(':');
-  if (parts.length < 2 || parts.length > 4) {
-    return null;
-  }
-  const server: string = parts[0].trim();
-  const portText: string = parts[1].trim();
-  if (server.length === 0 || portText.length === 0) {
-    return null;
-  }
-  const port: number = Number.parseInt(portText, 10);
-  if (isNaN(port) || port <= 0 || port > 65535) {
-    return null;
-  }
-  if (parts.length >= 3 && username.length === 0) {
-    username = parts[2];
-  }
-  if (parts.length === 4 && secret.length === 0) {
-    secret = parts[3];
-  }
-
   const draft: QuickLandingDraft = {
-    protocol: protocol,
-    name: '落地出口 ' + server,
-    server: server,
-    port: port,
-    username: username,
-    secret: secret,
+    protocol: parsed.protocol,
+    name: '落地出口 ' + parsed.server,
+    server: parsed.server,
+    port: parsed.port,
+    username: parsed.username,
+    secret: parsed.password,
     sni: ''
   };
   return draft;
+}
+
+/**
+ * Success caption for the quick-import row. The parsed username is spelled
+ * out so a `host:port:user:pass` paste visibly lands in the 用户名 field
+ * instead of being silently dropped.
+ */
+export function quickImportSuccessMessage(draft: QuickLandingDraft): string {
+  let text: string = '已填入 ' + draft.server + ':' + draft.port.toString();
+  if (draft.username.length > 0) {
+    text = text + ' · 用户名 ' + draft.username;
+  }
+  return text;
 }
 
 /** True when the draft carries enough information to build a landing exit. */
@@ -823,6 +828,101 @@ export function regionBadgeText(nodeName: string): string {
     }
   }
   return result;
+}
+
+/**
+ * ISO-2 region code -> flag emoji (`HK` -> 🇭🇰, `JP` -> 🇯🇵, `TW` -> 🇹🇼).
+ *
+ * Algorithmic regional-indicator conversion (U+1F1E6 + letter offset) covers
+ * EVERY 2-letter A-Z code; `UK` is aliased to `GB` because the algorithmic
+ * form would render an invalid `🇺🇰` sequence. Returns '' for anything that
+ * is not a 2-letter code (callers fall back to a text pill / 🌍).
+ */
+export function regionCodeToFlagEmoji(code: string): string {
+  const upper: string = code.trim().toUpperCase();
+  if (upper === 'UK') {
+    return '🇬🇧';
+  }
+  if (upper.length !== 2) {
+    return '';
+  }
+  const first: number = upper.charCodeAt(0);
+  const second: number = upper.charCodeAt(1);
+  if (first < 65 || first > 90 || second < 65 || second > 90) {
+    return '';
+  }
+  return String.fromCodePoint(0x1F1E6 + (first - 65)) +
+    String.fromCodePoint(0x1F1E6 + (second - 65));
+}
+
+/**
+ * Infer an ISO-2 region code from a node NAME when the pool node carries no
+ * `regionCode` (raw subscription nodes never do). `日本高速1` -> `JP`,
+ * `台湾家宽4-Netflix` -> `TW`, `Russia 01` -> `RU` (never `US`).
+ *
+ * Delegates to the shared `RegionDict` classifier (longest-first alias match,
+ * ASCII word boundaries, ambiguity -> OTHER) so the badge can never disagree
+ * with the screening verdict. Returns '' when the name is unrecognized or
+ * ambiguous — callers then render the code pill / 🌍.
+ */
+export function inferRegionCodeFromName(nodeName: string): string {
+  const trimmed: string = nodeName.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  const match: RegionMatch = classifyNodeRegion(trimmed);
+  if (match.code === REGION_OTHER || match.code.length !== 2) {
+    return '';
+  }
+  return match.code;
+}
+
+/** Region badge rendering decision for one node row. */
+export interface NodeRegionBadge {
+  /** '' when the name already carries its own flag emoji (no badge). */
+  text: string;
+  /** True when `text` is a short code that must render as a pill. */
+  pill: boolean;
+}
+
+/**
+ * Decide the leading region badge for a node row.
+ *
+ * - the name already carries a flag emoji -> no separate badge;
+ * - `TW` renders a compact `TW` pill on purpose: HarmonyOS CN ROM fonts
+ *   frequently have no glyph for the 🇹🇼 regional-indicator pair, which left
+ *   an awkward blank gap in the live screenshot;
+ * - other known ISO-2 codes render their flag emoji;
+ * - unknown/empty region codes fall back to a code pill, then 🌍.
+ */
+export function nodeRegionBadge(regionCode: string, nodeName: string): NodeRegionBadge {
+  if (regionBadgeText(nodeName).length > 0) {
+    const carried: NodeRegionBadge = { text: '', pill: false };
+    return carried;
+  }
+  let code: string = regionCode.trim().toUpperCase();
+  // Non-ISO placeholders (`OTHER`, `UNKNOWN`) are not renderable codes.
+  if (code.length !== 2) {
+    code = '';
+  }
+  if (code.length === 0) {
+    code = inferRegionCodeFromName(nodeName);
+  }
+  if (code === 'TW') {
+    const tw: NodeRegionBadge = { text: 'TW', pill: true };
+    return tw;
+  }
+  const flag: string = regionCodeToFlagEmoji(code);
+  if (flag.length > 0) {
+    const emoji: NodeRegionBadge = { text: flag, pill: false };
+    return emoji;
+  }
+  if (code.length > 0) {
+    const codePill: NodeRegionBadge = { text: code, pill: true };
+    return codePill;
+  }
+  const globe: NodeRegionBadge = { text: '🌍', pill: true };
+  return globe;
 }
 
 /** Builds the compact sub-tag string for the node explorer row. */

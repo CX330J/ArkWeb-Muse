@@ -27,7 +27,7 @@ import {
   ProxyUiColors,
   formatByteSize,
   formatDelayText,
-  delayStatusColor,
+  delayStatusFill,
   isProxyUiDark,
   readableForegroundOn,
   toUserFacingProxyError,
@@ -170,20 +170,22 @@ function heroDelayBackground(snapshot: ProxySnapshot, dark: boolean): string {
   if (snapshot.state !== ProxyRuntimeState.RUNNING || snapshot.activeDelayMs <= 0) {
     return ProxyUiColors.neutralSurfaceAlt(dark);
   }
-  return delayStatusColor(snapshot.activeDelayMs);
+  // Theme-aware fill: deepened light-mode bands (white ink >= 4.5:1) vs the
+  // bright dark-mode pastels (near-black ink >= 7:1).
+  return delayStatusFill(snapshot.activeDelayMs, dark);
 }
 
 /**
- * Hero delay badge foreground. The latency fill is the solid band color
- * (green / amber / orange / red), so the ink must be chosen per fill:
- * `readableForegroundOn` keeps every pill >= 4.5:1 in BOTH themes (white on
- * light-mode green/amber was only ~3:1).
+ * Hero delay badge foreground. The latency fill is a solid band color, so the
+ * ink must be chosen per fill: light mode uses crisp WHITE on the deepened
+ * green/amber/red bands (the live light-mode screenshot showed muddy dark ink
+ * on `269 ms`), while the bright dark-mode pastels keep near-black ink.
  */
 function heroDelayForeground(snapshot: ProxySnapshot, dark: boolean): string {
   if (snapshot.state !== ProxyRuntimeState.RUNNING || snapshot.activeDelayMs <= 0) {
     return ProxyUiColors.neutralText(dark);
   }
-  return readableForegroundOn(delayStatusColor(snapshot.activeDelayMs));
+  return readableForegroundOn(delayStatusFill(snapshot.activeDelayMs, dark));
 }
 
 /**

@@ -42,8 +42,9 @@ import {
   attributionColor,
   isProxyUiDark,
   parseQuickLandingPreview,
-  QuickLandingDraft,
-  quickDraftIsComplete
+  quickDraftIsComplete,
+  quickImportSuccessMessage,
+  QuickLandingDraft
 } from '../proxy/ProxyUiModels';
 import {
   FilterChip,
@@ -220,6 +221,37 @@ function parseExtendedLanding(raw: string): QuickLandingDraft | null {
     sni: sni
   };
   return draft;
+}
+
+/**
+ * Editor-field snapshot a quick import must populate 1:1. Exported (pure) so
+ * the unit suite can prove a pasted `host:port:user:pass` lands protocol,
+ * server, port, username AND secret in the editor intact — the live E2E
+ * regression was a silently dropped username that produced HTTP 503 on every
+ * chain hop.
+ */
+export interface LandingEditorDraft {
+  name: string;
+  protocol: LandingProtocol;
+  server: string;
+  portText: string;
+  username: string;
+  secret: string;
+  sni: string;
+}
+
+/** Map a parsed quick-import draft onto the editor working fields. */
+export function quickDraftToEditor(draft: QuickLandingDraft): LandingEditorDraft {
+  const editor: LandingEditorDraft = {
+    name: draft.name,
+    protocol: draft.protocol,
+    server: draft.server,
+    portText: draft.port.toString(),
+    username: draft.username,
+    secret: draft.secret,
+    sni: draft.sni
+  };
+  return editor;
 }
 
 @Component
@@ -406,12 +438,20 @@ export struct ChainedProxyCard {
     this.editProtocol = config.landing.protocol;
     this.editServer = config.landing.server;
     this.editPortText = config.landing.port.toString();
-    this.editUsername = config.landing.username;
+    // A quick import (or any user edit) owns the credential fields. A stale
+    // async prop publish after 解析 must NEVER blank the parsed username or
+    // the typed secret — that silent drop produced HTTP 503 on every hop.
+    if (!this.landingUserEdited || this.editUsername.length === 0) {
+      this.editUsername = config.landing.username;
+    }
     this.editSni = config.landing.sni;
     this.editSkipCertVerify = config.landing.skipCertVerify;
-    // The encrypted secret is never decrypted into the editor; editing it
-    // requires re-entry (masked input starts empty).
-    this.editSecret = '';
+    if (!this.landingUserEdited) {
+      // The encrypted secret is never decrypted into the editor; editing it
+      // requires re-entry (masked input starts empty). A pending plaintext
+      // draft is preserved.
+      this.editSecret = '';
+    }
   }
 
   /** Marks the landing editor as user-owned and drops stale import hints. */
@@ -428,7 +468,10 @@ export struct ChainedProxyCard {
       protocol: this.editProtocol,
       server: this.editServer,
       port: parsePortOr(this.editPortText, this.config.landing.port),
-      username: this.editUsername,
+      // TRIM the username: a pasted `host:port:user:pass` may carry stray
+      // whitespace, and an untrimmed value silently fails HTTP basic auth
+      // (the live E2E 503). Usernames never contain meaningful edge spaces.
+      username: this.editUsername.trim(),
       passwordEncrypted: this.editSecret.length > 0 ? this.editSecret
         : this.config.landing.passwordEncrypted,
       uuidOrSecretEncrypted: this.editSecret.length > 0 ? this.editSecret
@@ -468,16 +511,20 @@ export struct ChainedProxyCard {
     this.onSave(next);
   }
 
-  /** Applies a quick-import draft to the editor fields. */
+  /** Applies a quick-import draft to the editor fields (1:1, never partial). */
   private applyQuickDraft(draft: QuickLandingDraft): void {
-    this.editProtocol = draft.protocol;
-    this.editName = draft.name;
-    this.editServer = draft.server;
-    this.editPortText = draft.port.toString();
-    this.editUsername = draft.username;
-    this.editSecret = draft.secret;
-    this.editSni = draft.sni;
+    const editor: LandingEditorDraft = quickDraftToEditor(draft);
+    this.editName = editor.name;
+    this.editProtocol = editor.protocol;
+    this.editServer = editor.server;
+    this.editPortText = editor.portText;
+    this.editUsername = editor.username;
+    this.editSecret = editor.secret;
+    this.editSni = editor.sni;
+    // From this instant the editor owns the credential fields: a stale async
+    // config echo must not re-sync and blank them.
     this.landingUserEdited = true;
+    this.quickImportMessage = '';
   }
 
   private runQuickImport(): void {
@@ -501,7 +548,9 @@ export struct ChainedProxyCard {
     // server would be lost and the stale empty landing would be persisted.
     this.emitConfig();
     this.quickImportOk = true;
-    this.quickImportMessage = '已填入 ' + draft.server + ':' + draft.port.toString();
+    // Spell out the parsed username so a dropped credential is visible
+    // immediately instead of surfacing as a 503 on the first chain hop.
+    this.quickImportMessage = quickImportSuccessMessage(draft);
     this.quickImportText = '';
   }
 

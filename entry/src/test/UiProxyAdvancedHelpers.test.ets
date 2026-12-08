@@ -25,6 +25,7 @@
 import { describe, it, expect } from '@ohos/hypium';
 import {
   HopAttributionStatus,
+  LandingExitConfig,
   LandingProtocol,
   ProxyMode,
   ProxyNode,
@@ -57,20 +58,34 @@ import { AdvancedProxyTabView } from '../main/ets/ui/advanced/AdvancedProxyTabVi
 import {
   defaultChainConfig,
   landingProtocolLabel,
-  landingSecretStateOf
+  landingSecretStateOf,
+  quickDraftToEditor,
+  LandingEditorDraft
 } from '../main/ets/ui/advanced/ChainedProxyCard';
 import { shouldShowHomeShortcut } from '../main/ets/ui/hub/ControlHubSheet';
 import { defaultFilterConfig } from '../main/ets/proxy/filter/FilterEngine';
 import {
+  landingConfigFromQuick,
+  parseLandingQuickString,
+  ParsedLandingInput
+} from '../main/ets/proxy/chain/ChainModel';
+import {
   ProxyUiColors,
+  contrastRatio,
   formatByteSize,
   formatDelayText,
   delayStatusColor,
+  delayStatusFill,
   formatAttributionLabel,
   parseQuickLandingPreview,
   quickDraftIsComplete,
+  quickImportSuccessMessage,
+  inferRegionCodeFromName,
+  nodeRegionBadge,
+  NodeRegionBadge,
   normalizeScoreWeightsSum,
   readableForegroundOn,
+  regionCodeToFlagEmoji,
   toUserFacingProxyError,
   wildcardMatch,
   ssidRuleMatches,
@@ -261,12 +276,37 @@ export default function uiProxyAdvancedHelpersTest() {
     it('delayColorBands', 0, () => {
       expect(delayStatusColor(-1)).assertEqual('#475569');   // unmeasured neutral slate
       expect(delayStatusColor(0)).assertEqual('#DC2626');    // timeout red
-      expect(delayStatusColor(150)).assertEqual('#16A34A');  // fast green
-      expect(delayStatusColor(199)).assertEqual('#16A34A');
-      expect(delayStatusColor(200)).assertEqual('#D97706');  // amber boundary
-      expect(delayStatusColor(499)).assertEqual('#D97706');
+      // Deepened light-mode bands: white ink clears WCAG AA on the solid pill.
+      expect(delayStatusColor(150)).assertEqual('#15803D');  // fast green
+      expect(delayStatusColor(199)).assertEqual('#15803D');
+      expect(delayStatusColor(200)).assertEqual('#B45309');  // amber boundary
+      expect(delayStatusColor(499)).assertEqual('#B45309');
       expect(delayStatusColor(500)).assertEqual('#DC2626');  // slow red
       expect(delayStatusColor(2000)).assertEqual('#DC2626');
+    });
+
+    it('delayStatusFillIsThemeAwareAndAaSafe', 0, () => {
+      // Light mode: deepened bands + crisp WHITE ink (the live E2E screenshot
+      // showed muddy dark ink on `运行中` / `269 ms`).
+      expect(delayStatusFill(150, false)).assertEqual('#15803D');
+      expect(delayStatusFill(269, false)).assertEqual('#B45309');
+      expect(delayStatusFill(0, false)).assertEqual('#DC2626');
+      expect(readableForegroundOn(delayStatusFill(150, false))).assertEqual('#FFFFFF');
+      expect(readableForegroundOn(delayStatusFill(269, false))).assertEqual('#FFFFFF');
+      expect(contrastRatio('#FFFFFF', '#15803D') >= 4.5).assertTrue();
+      expect(contrastRatio('#FFFFFF', '#B45309') >= 4.5).assertTrue();
+      // Dark mode: bright pastels keep the near-black ink at >= 7:1.
+      expect(delayStatusFill(150, true)).assertEqual('#4ADE80');
+      expect(delayStatusFill(269, true)).assertEqual('#FBBF24');
+      expect(delayStatusFill(0, true)).assertEqual('#F87171');
+      expect(readableForegroundOn(delayStatusFill(150, true))).assertEqual('#0B1F12');
+      expect(contrastRatio('#0B1F12', '#4ADE80') >= 7).assertTrue();
+      expect(contrastRatio('#0B1F12', '#FBBF24') >= 7).assertTrue();
+      // Bright red pastel is ~6.2:1 with the near-black ink (still AA).
+      expect(contrastRatio('#0B1F12', '#F87171') >= 4.5).assertTrue();
+      // Unmeasured stays a neutral slate dot in both themes.
+      expect(delayStatusFill(-1, false)).assertEqual('#94A3B8');
+      expect(delayStatusFill(-1, true)).assertEqual('#94A3B8');
     });
 
     // ------------------------------------------------------------------
@@ -410,10 +450,150 @@ export default function uiProxyAdvancedHelpersTest() {
     });
 
     it('quickParsePasswordWithColon', 0, () => {
-      // Bare form: host:port:user:pass where pass itself keeps colons
-      // (parts[3] takes the remainder of the split).
+      // Bare form: host:port:user:pass where the pass itself keeps colons
+      // (everything after the third field is rejoined, never rejected).
       const draft = parseQuickLandingPreview('10.9.8.7:8080:dave:pa:ss:word');
-      expect(draft).assertNull(); // 6 segments exceed host:port:user:pass
+      expect(draft !== null).assertTrue();
+      if (draft !== null) {
+        expect(draft.protocol).assertEqual(LandingProtocol.HTTP);
+        expect(draft.server).assertEqual('10.9.8.7');
+        expect(draft.port).assertEqual(8080);
+        expect(draft.username).assertEqual('dave');
+        expect(draft.secret).assertEqual('pa:ss:word');
+      }
+    });
+
+    it('quickParsePasswordWithAtSignAndBareUserinfo', 0, () => {
+      // The LAST '@' separates userinfo from the host, so a password may
+      // itself contain '@' in both bare and scheme forms.
+      const bare = parseQuickLandingPreview('alice:p@ss@203.0.113.9:8443');
+      expect(bare !== null).assertTrue();
+      if (bare !== null) {
+        expect(bare.server).assertEqual('203.0.113.9');
+        expect(bare.port).assertEqual(8443);
+        expect(bare.username).assertEqual('alice');
+        expect(bare.secret).assertEqual('p@ss');
+      }
+      const scheme = parseQuickLandingPreview('http://alice:p@ss@203.0.113.9:8443');
+      expect(scheme !== null).assertTrue();
+      if (scheme !== null) {
+        expect(scheme.username).assertEqual('alice');
+        expect(scheme.secret).assertEqual('p@ss');
+      }
+    });
+
+    it('quickParseHttpsAndCaseInsensitiveSchemes', 0, () => {
+      const https = parseQuickLandingPreview('https://bob:hunter2@198.51.100.7:443');
+      expect(https !== null).assertTrue();
+      if (https !== null) {
+        expect(https.protocol).assertEqual(LandingProtocol.HTTP);
+        expect(https.server).assertEqual('198.51.100.7');
+        expect(https.port).assertEqual(443);
+        expect(https.username).assertEqual('bob');
+        expect(https.secret).assertEqual('hunter2');
+      }
+      const upper = parseQuickLandingPreview('SOCKS5://carol:pw@10.1.2.3:1080');
+      expect(upper !== null).assertTrue();
+      if (upper !== null) {
+        expect(upper.protocol).assertEqual(LandingProtocol.SOCKS5);
+        expect(upper.username).assertEqual('carol');
+        expect(upper.secret).assertEqual('pw');
+      }
+      const socks5h = parseQuickLandingPreview('socks5h://10.1.2.3:1080');
+      expect(socks5h !== null).assertTrue();
+      if (socks5h !== null) {
+        expect(socks5h.protocol).assertEqual(LandingProtocol.SOCKS5);
+      }
+    });
+
+    it('quickDraftPopulatesFullEditorState', 0, () => {
+      // Regression guard for the live E2E defect: pasting
+      // `203.0.113.7:6590:<user>:<pass>` and tapping 解析 must carry
+      // protocol + server + port + username + secret into the editor intact.
+      const draft = parseQuickLandingPreview('203.0.113.7:6590:webshare_user:w@p:ss');
+      expect(draft !== null).assertTrue();
+      if (draft !== null) {
+        const editor: LandingEditorDraft = quickDraftToEditor(draft);
+        expect(editor.protocol).assertEqual(LandingProtocol.HTTP);
+        expect(editor.server).assertEqual('203.0.113.7');
+        expect(editor.portText).assertEqual('6590');
+        expect(editor.username).assertEqual('webshare_user');
+        expect(editor.secret).assertEqual('w@p:ss');
+        expect(editor.name).assertEqual('落地出口 203.0.113.7');
+        expect(quickImportSuccessMessage(draft))
+          .assertEqual('已填入 203.0.113.7:6590 · 用户名 webshare_user');
+      }
+      // No credentials -> the caption omits the username hint.
+      const anon = parseQuickLandingPreview('203.0.113.7:8080');
+      expect(anon !== null).assertTrue();
+      if (anon !== null) {
+        expect(quickImportSuccessMessage(anon)).assertEqual('已填入 203.0.113.7:8080');
+      }
+    });
+
+    it('chainModelQuickStringKeepsColonPassword', 0, () => {
+      // Direct ChainModel grammar test (the persisted landing path).
+      const parsed: ParsedLandingInput | null =
+        parseLandingQuickString('203.0.113.7:6590:alice:pa:ss:word');
+      expect(parsed !== null).assertTrue();
+      if (parsed !== null) {
+        expect(parsed.protocol).assertEqual(LandingProtocol.HTTP);
+        expect(parsed.server).assertEqual('203.0.113.7');
+        expect(parsed.port).assertEqual(6590);
+        expect(parsed.username).assertEqual('alice');
+        expect(parsed.password).assertEqual('pa:ss:word');
+      }
+      // Bare passwords may also contain '@' (no userinfo separator there).
+      const atPassword: ParsedLandingInput | null =
+        parseLandingQuickString('203.0.113.7:6590:alice:w@p:ss');
+      expect(atPassword !== null).assertTrue();
+      if (atPassword !== null) {
+        expect(atPassword.username).assertEqual('alice');
+        expect(atPassword.password).assertEqual('w@p:ss');
+      }
+    });
+
+    it('chainModelQuickStringHandlesHttpsAndWhitespace', 0, () => {
+      const https: ParsedLandingInput | null =
+        parseLandingQuickString('  https://bob:pw@198.51.100.7:443  ');
+      expect(https !== null).assertTrue();
+      if (https !== null) {
+        expect(https.protocol).assertEqual(LandingProtocol.HTTP);
+        expect(https.server).assertEqual('198.51.100.7');
+        expect(https.port).assertEqual(443);
+        expect(https.username).assertEqual('bob');
+        expect(https.password).assertEqual('pw');
+      }
+      const socks: ParsedLandingInput | null =
+        parseLandingQuickString('SOCKS5://10.1.2.3:1080');
+      expect(socks !== null).assertTrue();
+      if (socks !== null) {
+        expect(socks.protocol).assertEqual(LandingProtocol.SOCKS5);
+        expect(socks.username).assertEqual('');
+        expect(socks.password).assertEqual('');
+      }
+      // Malformed inputs still fail closed.
+      expect(parseLandingQuickString('')).assertNull();
+      expect(parseLandingQuickString('host:0')).assertNull();
+      expect(parseLandingQuickString('host:99999')).assertNull();
+    });
+
+    it('landingConfigFromQuickKeepsAllParsedFields', 0, () => {
+      const parsed: ParsedLandingInput | null =
+        parseLandingQuickString('socks5://carol:hunter2@10.1.2.3:1080');
+      expect(parsed !== null).assertTrue();
+      if (parsed !== null) {
+        const cfg: LandingExitConfig = landingConfigFromQuick(parsed, '落地出口 10.1.2.3',
+          'vault://cipher');
+        expect(cfg.enabled).assertTrue();
+        expect(cfg.name).assertEqual('落地出口 10.1.2.3');
+        expect(cfg.protocol).assertEqual(LandingProtocol.SOCKS5);
+        expect(cfg.server).assertEqual('10.1.2.3');
+        expect(cfg.port).assertEqual(1080);
+        expect(cfg.username).assertEqual('carol');
+        expect(cfg.passwordEncrypted).assertEqual('vault://cipher');
+        expect(cfg.uuidOrSecretEncrypted).assertEqual('');
+      }
     });
 
     it('quickParseHttpTrailingPath', 0, () => {
@@ -790,19 +970,93 @@ export default function uiProxyAdvancedHelpersTest() {
     // StatusPill — readable solid foreground in both themes
     // ------------------------------------------------------------------
     it('solidPillReadableForeground', 0, () => {
-      // Bright dark-mode accents need near-black ink (>= 4.5:1).
+      // Bright dark-mode accents need near-black ink (>= 7:1).
       expect(readableForegroundOn('#4ADE80')).assertEqual('#0B1F12'); // dark success
       expect(readableForegroundOn('#FBBF24')).assertEqual('#0B1F12'); // dark warning
       expect(readableForegroundOn('#F87171')).assertEqual('#0B1F12'); // dark danger
-      expect(readableForegroundOn('#16A34A')).assertEqual('#0B1F12'); // light success
-      expect(readableForegroundOn('#D97706')).assertEqual('#0B1F12'); // light warning
-      // Darker fills keep white.
+      // Deepened light-mode accents keep crisp WHITE ink (>= 4.5:1).
+      expect(readableForegroundOn('#15803D')).assertEqual('#FFFFFF'); // light success
+      expect(readableForegroundOn('#B45309')).assertEqual('#FFFFFF'); // light warning
       expect(readableForegroundOn('#DC2626')).assertEqual('#FFFFFF'); // light danger
       expect(readableForegroundOn('#0A59F7')).assertEqual('#FFFFFF'); // light primary
       expect(readableForegroundOn('#111317')).assertEqual('#FFFFFF'); // page dark
+      // The semantic tokens themselves resolve to the AA-safe pairs.
+      expect(readableForegroundOn(ProxyUiColors.success(false))).assertEqual('#FFFFFF');
+      expect(readableForegroundOn(ProxyUiColors.warn(false))).assertEqual('#FFFFFF');
+      expect(readableForegroundOn(ProxyUiColors.success(true))).assertEqual('#0B1F12');
+      expect(readableForegroundOn(ProxyUiColors.warn(true))).assertEqual('#0B1F12');
+      expect(contrastRatio('#FFFFFF', ProxyUiColors.success(false)) >= 4.5).assertTrue();
+      expect(contrastRatio('#FFFFFF', ProxyUiColors.warn(false)) >= 4.5).assertTrue();
+      expect(contrastRatio('#0B1F12', ProxyUiColors.success(true)) >= 7).assertTrue();
+      expect(contrastRatio('#0B1F12', ProxyUiColors.warn(true)) >= 7).assertTrue();
       // Alpha hex is tolerated; garbage falls back to white.
       expect(readableForegroundOn('#FF4ADE80')).assertEqual('#0B1F12');
       expect(readableForegroundOn('not-a-color')).assertEqual('#FFFFFF');
+    });
+
+    // ------------------------------------------------------------------
+    // Region code -> flag emoji / name inference (node explorer badges)
+    // ------------------------------------------------------------------
+    it('regionCodeToFlagEmojiMapsIso2Codes', 0, () => {
+      expect(regionCodeToFlagEmoji('HK')).assertEqual('🇭🇰');
+      expect(regionCodeToFlagEmoji('TW')).assertEqual('🇹🇼');
+      expect(regionCodeToFlagEmoji('JP')).assertEqual('🇯🇵');
+      expect(regionCodeToFlagEmoji('KR')).assertEqual('🇰🇷');
+      expect(regionCodeToFlagEmoji('SG')).assertEqual('🇸🇬');
+      expect(regionCodeToFlagEmoji('US')).assertEqual('🇺🇸');
+      expect(regionCodeToFlagEmoji('GB')).assertEqual('🇬🇧');
+      expect(regionCodeToFlagEmoji('UK')).assertEqual('🇬🇧');
+      expect(regionCodeToFlagEmoji('DE')).assertEqual('🇩🇪');
+      expect(regionCodeToFlagEmoji('fr')).assertEqual('🇫🇷');
+      expect(regionCodeToFlagEmoji(' nl ')).assertEqual('🇳🇱');
+      // Any 2-letter A-Z code maps algorithmically; invalid input -> ''.
+      expect(regionCodeToFlagEmoji('ZZ')).assertEqual('🇿🇿');
+      expect(regionCodeToFlagEmoji('')).assertEqual('');
+      expect(regionCodeToFlagEmoji('USA')).assertEqual('');
+      expect(regionCodeToFlagEmoji('1A')).assertEqual('');
+    });
+
+    it('inferRegionCodeFromNameHandlesRealAirportLabels', 0, () => {
+      // Live E2E rows: names without inline flags and empty regionCode.
+      expect(inferRegionCodeFromName('日本高速1')).assertEqual('JP');
+      expect(inferRegionCodeFromName('台湾家宽4-Netflix')).assertEqual('TW');
+      expect(inferRegionCodeFromName('🇭🇰香港01')).assertEqual('HK');
+      expect(inferRegionCodeFromName('新加坡01')).assertEqual('SG');
+      expect(inferRegionCodeFromName('V 新加坡 01')).assertEqual('SG');
+      expect(inferRegionCodeFromName('US 01')).assertEqual('US');
+      // ASCII tokens use letter-only boundaries: never Russia -> US.
+      expect(inferRegionCodeFromName('Russia 01')).assertEqual('RU');
+      expect(inferRegionCodeFromName('Australia 01')).assertEqual('AU');
+      expect(inferRegionCodeFromName('Germany IEPL')).assertEqual('DE');
+      expect(inferRegionCodeFromName('神秘节点')).assertEqual('');
+      expect(inferRegionCodeFromName('')).assertEqual('');
+    });
+
+    it('nodeRegionBadgeNeverFallsBackToAGlobeForKnownRegions', 0, () => {
+      // Name carries its own flag -> no duplicate badge.
+      const carried: NodeRegionBadge = nodeRegionBadge('', '🇯🇵AWS日本09');
+      expect(carried.text).assertEqual('');
+      // Region inferred from the name when regionCode is empty.
+      const jp: NodeRegionBadge = nodeRegionBadge('', '日本高速1');
+      expect(jp.text).assertEqual('🇯🇵');
+      expect(jp.pill).assertFalse();
+      // TW renders a compact pill: the CN ROM font has no 🇹🇼 glyph.
+      const tw: NodeRegionBadge = nodeRegionBadge('TW', '台湾家宽4-Netflix');
+      expect(tw.text).assertEqual('TW');
+      expect(tw.pill).assertTrue();
+      const twInferred: NodeRegionBadge = nodeRegionBadge('', '台湾家宽4-Netflix');
+      expect(twInferred.text).assertEqual('TW');
+      expect(twInferred.pill).assertTrue();
+      // Explicit region code wins over name inference.
+      const explicit: NodeRegionBadge = nodeRegionBadge('JP', 'Node 01');
+      expect(explicit.text).assertEqual('🇯🇵');
+      // Non-ISO placeholders (`OTHER`) fall back to name inference.
+      const other: NodeRegionBadge = nodeRegionBadge('OTHER', '日本高速1');
+      expect(other.text).assertEqual('🇯🇵');
+      // Unknown -> globe pill.
+      const unknown: NodeRegionBadge = nodeRegionBadge('', '神秘节点');
+      expect(unknown.text).assertEqual('🌍');
+      expect(unknown.pill).assertTrue();
     });
 
     // ------------------------------------------------------------------

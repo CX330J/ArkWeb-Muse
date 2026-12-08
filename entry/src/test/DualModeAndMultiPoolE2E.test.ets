@@ -332,6 +332,16 @@ function listContains(list: Array<string>, value: string): boolean {
   return list.indexOf(value) >= 0;
 }
 
+/** Find a merged group by exact name (null when absent). */
+function findGroupByName(groups: Array<ProxyGroup>, name: string): ProxyGroup | null {
+  for (let i = 0; i < groups.length; i++) {
+    if (groups[i].name === name) {
+      return groups[i];
+    }
+  }
+  return null;
+}
+
 /** Sticky probe recorder. */
 class ProbeLog {
   probed: Array<string> = [];
@@ -645,6 +655,45 @@ export default function dualModeAndMultiPoolE2ETest() {
           airports.push(real[i].airport);
         }
         expect(uniqueCount(airports)).assertEqual(3);
+      });
+
+      it('normalizesYamlUnicodeEscapesBeforeDeduplicating', 0, () => {
+        // Live E2E §3: one airport ships `\U0001F1EF\U0001F1F5 日本01` while
+        // another ships the raw `🇯🇵 日本01`. Both decode to the SAME rendered
+        // name, which used to reach the kernel as a `duplicate name` boot
+        // failure. Merge must normalize + disambiguate up front.
+        const escapedName: string = '\\U0001F1EF\\U0001F1F5 日本01';
+        const alpha: PooledSubscriptionInput = poolInput('Alpha', dataOf([
+          makeNode(escapedName, 'vless', 'jp1.alpha.test', 443, ''),
+          makeNode('🇭🇰香港01', 'vless', 'hk1.alpha.test', 443, '')
+        ], [makeGroup('Alpha Auto', 'url-test', [escapedName, '🇭🇰香港01']) ]));
+        const beta: PooledSubscriptionInput = poolInput('ExampleAirport2', dataOf([
+          makeNode('🇯🇵 日本01', 'vless', 'jp2.exampleairport2.test', 443, '')
+        ], [makeGroup('ExampleAirport2 Auto', 'url-test', ['🇯🇵 日本01']) ]));
+        const merged: ParsedSubscriptionData =
+          mergeSubscriptionPools([alpha, beta]);
+        expect(merged.proxies.length).assertEqual(3);
+        const names: Array<string> = [];
+        for (let i = 0; i < merged.proxies.length; i++) {
+          names.push(merged.proxies[i].name);
+          // No raw escape text survives into the pooled name.
+          expect(merged.proxies[i].name.indexOf('\\U')).assertEqual(-1);
+        }
+        // Decoded once, then disambiguated exactly like any other duplicate.
+        expect(names[0]).assertEqual('🇯🇵 日本01');
+        expect(names[1]).assertEqual('🇭🇰香港01');
+        expect(names[2]).assertEqual('[ExampleAirport2] 🇯🇵 日本01');
+        expect(uniqueCount(names)).assertEqual(3);
+        // The YAML `name:` scalar is rewritten to the final pooled name.
+        expect(merged.proxies[0].lines[0]).assertEqual('- name: "🇯🇵 日本01"');
+        expect(merged.proxies[2].lines[0]).assertEqual('- name: "[ExampleAirport2] 🇯🇵 日本01"');
+        // Group members are remapped through the escape normalization too.
+        const alphaGroup: ProxyGroup | null = findGroupByName(merged.groups, 'Alpha Auto');
+        expect(alphaGroup !== null).assertTrue();
+        if (alphaGroup !== null) {
+          expect(alphaGroup.members.indexOf('🇯🇵 日本01')).assertLarger(-1);
+          expect(alphaGroup.members.indexOf(escapedName)).assertEqual(-1);
+        }
       });
 
       it('buildsStandardYamlWithAllRealNodesAndAntiLeakRules', 0, () => {

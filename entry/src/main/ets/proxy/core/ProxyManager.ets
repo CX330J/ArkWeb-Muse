@@ -219,11 +219,17 @@ const WEB_PROXY_TIMEOUT_MS: number = 8000;
  * Fast verified boot race sizing. Stage 1 probes a single primary URL in
  * bounded waves so a working airport reaches RUNNING in ~1.5-2.5 s instead of
  * scanning all 60 candidates with dual-URL 4 s budgets.
+ *
+ * Cold-start tuning (Iteration 8A): concurrency 10 / 2 verified successes /
+ * 350 ms post-first grace / 2.2 s per-probe budget. Two verified NEAR chains
+ * are enough to pick the faster winner immediately, and the ArkWeb gate now
+ * opens right after the 2-hop chain is selected — the optional 1-hop
+ * attribution probe runs asynchronously afterwards.
  */
-const STARTUP_PROBE_CONCURRENCY: number = 8;
-const STARTUP_PROBE_TIMEOUT_MS: number = 2500;
-const STARTUP_TARGET_SUCCESSES: number = 3;
-const STARTUP_GRACE_AFTER_FIRST_MS: number = 800;
+const STARTUP_PROBE_CONCURRENCY: number = 10;
+const STARTUP_PROBE_TIMEOUT_MS: number = 2200;
+const STARTUP_TARGET_SUCCESSES: number = 2;
+const STARTUP_GRACE_AFTER_FIRST_MS: number = 350;
 /** Wave 1 size: 12 at boot keeps the verified gate opening in ~1-2 s. */
 const STARTUP_WAVE_SIZE: number = 12;
 /** Manual "自动选优" race: wider wave, crisper (~2-3 s) result. */
@@ -2267,10 +2273,15 @@ export class ProxyManagerImpl implements IProxyManager {
    * `stickyHealth.selectInitialBestFast` races a bounded wave of candidates
    * with a SINGLE primary URL and a tight per-probe budget, then resolves as
    * soon as enough candidates are verified. Boot (`initial === true`) uses
-   * concurrency 8 / 3 successes / 800 ms grace / 2.5 s budget; the manual
+   * concurrency 10 / 2 successes / 350 ms grace / 2.2 s budget; the manual
    * `"自动选优"` button uses concurrency 10 / 6 successes / 1.2 s grace so it
    * finishes in ~2-3 s. Stragglers keep probing quietly in the background and
    * feed `measuredDelays`, so the node list lights up without blocking boot.
+   *
+   * COLD BOOT: the optional 1-hop attribution probe runs ASYNCHRONOUSLY after
+   * `publish(RUNNING, true)` — the fail-closed ArkWeb gate opens as soon as
+   * the 2-hop chain is verified and selected, saving 0.5-2.2 s per start
+   * without weakening exit verification.
    *
    * ZERO-DISCONNECT: the selection is applied with `PUT /proxies/<group>`,
    * which only affects NEW connections; established streams survive. No
@@ -2350,29 +2361,49 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       this.snapshot.activeNode = bestName;
       this.snapshot.activeDelayMs = bestDelay > 0 ? bestDelay : 0;
+      let frontName: string = bestName;
       if (this.mode === ProxyMode.CHAINED) {
         const front: string = resolveTransitNameForChain(bestName);
-        const frontName: string = front.length > 0 ? front : bestName;
+        frontName = front.length > 0 ? front : bestName;
+        // Cheap synchronous naming: the 1:1 chain/front pair is coherent
+        // before the gate opens. Delay attribution is filled below.
         this.snapshot.attribution.activeChainName = bestName;
         this.snapshot.attribution.activeFrontName = frontName;
-        const frontDelay: number = await this.probeDelay(frontName, PRIMARY_PROBE_URL,
-          probeTimeoutMs);
-        if (generation !== this.lifecycleGeneration) {
-          return false;
-        }
         this.snapshot.attribution.chainDelayMs = bestDelay > 0 ? bestDelay : 0;
-        this.snapshot.attribution.frontDelayMs = frontDelay > 0 ? frontDelay : 0;
-        this.snapshot.attribution.overheadMs = frontDelay > 0 && bestDelay > 0
-          ? Math.max(0, bestDelay - frontDelay) : 0;
-        this.snapshot.attribution.status = frontDelay > 0
-          ? HopAttributionStatus.OK : HopAttributionStatus.TRANSIENT;
-        this.snapshot.attribution.checkedAt = Date.now();
       }
       this.logInfo('auto-select ' + (initial ? 'startup' : 'manual') + ' picked ' +
         bestName + ' (' + bestDelay.toString() + 'ms, ' +
         pick.rows.length.toString() + '/' + plan.candidates.length.toString() + ' probed)');
+      // The fail-closed ArkWeb gate opens the moment the VERIFIED 2-hop chain
+      // is selected. Cold boot must not wait for the optional 1-hop
+      // attribution probe (up to probeTimeoutMs), so it runs afterwards.
       this.publish(ProxyRuntimeState.RUNNING, true);
       this.persistStickyState(true);
+      if (this.mode === ProxyMode.CHAINED) {
+        if (initial) {
+          // Fire-and-forget, generation/state guarded inside.
+          this.fillAttributionAsync(bestName, frontName, bestDelay, probeTimeoutMs,
+            generation).catch((err: Object): void => {
+            this.logWarn('async hop attribution failed: ' + this.errText(err));
+          });
+        } else {
+          // Manual 自动选优 keeps the awaited attribution so the result is
+          // visible by the time the tap resolves.
+          const frontDelay: number = await this.probeDelay(frontName, PRIMARY_PROBE_URL,
+            probeTimeoutMs);
+          if (generation !== this.lifecycleGeneration) {
+            return false;
+          }
+          this.snapshot.attribution.chainDelayMs = bestDelay > 0 ? bestDelay : 0;
+          this.snapshot.attribution.frontDelayMs = frontDelay > 0 ? frontDelay : 0;
+          this.snapshot.attribution.overheadMs = frontDelay > 0 && bestDelay > 0
+            ? Math.max(0, bestDelay - frontDelay) : 0;
+          this.snapshot.attribution.status = frontDelay > 0
+            ? HopAttributionStatus.OK : HopAttributionStatus.TRANSIENT;
+          this.snapshot.attribution.checkedAt = Date.now();
+          this.publish(ProxyRuntimeState.RUNNING, true);
+        }
+      }
       return true;
     } catch (err) {
       this.logWarn('auto-select failed: ' + this.errText(err));
@@ -2385,6 +2416,39 @@ export class ProxyManagerImpl implements IProxyManager {
         this.autoSelecting = false;
       }
     }
+  }
+
+  /**
+   * Optional post-pick 1-hop attribution probe (cold boot only).
+   *
+   * Runs AFTER `publish(RUNNING, true)` has opened the fail-closed ArkWeb
+   * gate: the 2-hop chain is already verified and selected, so measuring the
+   * front hop is pure telemetry and must never delay boot. Generation-, state-
+   * and selection-guarded so a restart / disable / manual switch mid-probe
+   * can never resurrect a stale attribution on the new route.
+   */
+  private async fillAttributionAsync(chainName: string, frontName: string,
+    chainDelayMs: number, probeTimeoutMs: number, generation: number): Promise<void> {
+    const frontDelay: number = await this.probeDelay(frontName, PRIMARY_PROBE_URL,
+      probeTimeoutMs);
+    if (generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING) {
+      return;
+    }
+    if (this.snapshot.activeNode !== chainName) {
+      // A manual tap or sticky failover already moved the live route.
+      return;
+    }
+    this.snapshot.attribution.activeChainName = chainName;
+    this.snapshot.attribution.activeFrontName = frontName;
+    this.snapshot.attribution.chainDelayMs = chainDelayMs > 0 ? chainDelayMs : 0;
+    this.snapshot.attribution.frontDelayMs = frontDelay > 0 ? frontDelay : 0;
+    this.snapshot.attribution.overheadMs = frontDelay > 0 && chainDelayMs > 0
+      ? Math.max(0, chainDelayMs - frontDelay) : 0;
+    this.snapshot.attribution.status = frontDelay > 0
+      ? HopAttributionStatus.OK : HopAttributionStatus.TRANSIENT;
+    this.snapshot.attribution.checkedAt = Date.now();
+    this.publish(ProxyRuntimeState.RUNNING);
   }
 
   private cleanupAfterFailure(): void {

@@ -32,8 +32,10 @@ import {
 import {
   PROXY_UI_DARK_KEY,
   ProxyUiColors,
+  NodeRegionBadge,
   formatDelayText,
   isProxyUiDark,
+  nodeRegionBadge,
   regionBadgeText,
   nodeSubTagText
 } from './ProxyUiModels';
@@ -492,6 +494,16 @@ export struct NodeExplorerView {
     return this.chainedEligibleNames.indexOf(nodeName) >= 0;
   }
 
+  /**
+   * Leading region badge for a row. Raw subscription nodes carry an EMPTY
+   * `regionCode`, so `日本高速1` / `台湾家宽4-Netflix` used to fall back to a
+   * generic 🌍. The badge now derives the region from the node name (flag
+   * emoji, or a compact `TW` pill where the CN ROM font has no glyph).
+   */
+  private regionBadgeFor(node: ProxyNode): NodeRegionBadge {
+    return nodeRegionBadge(node.regionCode, node.name);
+  }
+
   @Builder
   regionPill(bucket: CountryBucket) {
     Text(bucket.label)
@@ -532,14 +544,23 @@ export struct NodeExplorerView {
             if (nodeBadgePrefix(node.name).length > 0) {
               Text(nodeBadgePrefix(node.name))
                 .fontSize(13)
-            } else if (regionBadgeText(node.name).length === 0) {
-              Text(node.regionCode.length > 0 ? node.regionCode : '🌍')
-                .fontSize(11)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-                .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
-                .borderRadius(5)
-                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+            } else if (this.regionBadgeFor(node).text.length > 0) {
+              // Known region: flag emoji. TW (and unknown codes) render as a
+              // compact pill because the CN ROM font has no 🇹🇼 glyph.
+              if (this.regionBadgeFor(node).pill) {
+                Text(this.regionBadgeFor(node).text)
+                  .fontSize(10)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+                  .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+                  .borderRadius(5)
+                  .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                  .maxLines(1)
+              } else {
+                Text(this.regionBadgeFor(node).text)
+                  .fontSize(13)
+                  .maxLines(1)
+              }
             }
             Text(node.name)
               .fontSize(14)

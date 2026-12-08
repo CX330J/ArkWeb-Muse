@@ -76,11 +76,14 @@ import {
 } from '../../../main/ets/proxy/chain/ChainBuilder';
 import {
   ChainPair,
+  decodeYamlUnicodeEscapes,
   isNearRegionLabel,
-  parseStructuredName
+  parseStructuredName,
+  resolveSourceNodeIdentity,
+  SourceNodeIdentity
 } from '../../../main/ets/proxy/chain/ChainModel';
 import { composeFallbackOrder, FallbackRow } from '../../../main/ets/proxy/chain/FallbackComposer';
-import { validateChainPool, yamlScalar } from '../../../main/ets/proxy/chain/ChainValidator';
+import { ISSUE_DUPLICATE_NAME, validateChainPool, yamlScalar } from '../../../main/ets/proxy/chain/ChainValidator';
 import {
   autoSelectRegionRank,
   NodeProbeOutcome,
@@ -1142,6 +1145,150 @@ export default function multiSubSmartChainTest() {
         }
       }
       expect(nearCount).assertEqual(3);
+    });
+  });
+
+  // ------------------------------------ rendered-name dedupe + escape decode
+
+  describe('renderedNameDedupeAndEscapeNormalization', () => {
+    it('decodesEightHexAndFourHexUnicodeEscapes', 0, () => {
+      // `\U0001F1EF\U0001F1F5 日本01` must become the same string as the
+      // airport's raw-emoji sibling so dedupe can catch the collision.
+      expect(decodeYamlUnicodeEscapes('\\U0001F1EF\\U0001F1F5 日本01'))
+        .assertEqual('🇯🇵 日本01');
+      // Two 4-hex surrogate escapes reconstruct the same flag.
+      expect(decodeYamlUnicodeEscapes('\\uD83C\\uDDEF\\uD83C\\uDDF5 日本01'))
+        .assertEqual('🇯🇵 日本01');
+      expect(decodeYamlUnicodeEscapes('\\x41\\x42')).assertEqual('AB');
+      // Raw names and unknown/incomplete escapes are preserved verbatim.
+      expect(decodeYamlUnicodeEscapes('🇯🇵 日本01')).assertEqual('🇯🇵 日本01');
+      expect(decodeYamlUnicodeEscapes('C:\\path\\node')).assertEqual('C:\\path\\node');
+      expect(decodeYamlUnicodeEscapes('\\U0001F1E')).assertEqual('\\U0001F1E');
+      expect(decodeYamlUnicodeEscapes('')).assertEqual('');
+    });
+
+    it('stripsRepeatedRolePrefixesAndKeepsInnermostAirport', 0, () => {
+      const single: SourceNodeIdentity = resolveSourceNodeIdentity('前置 | ExampleAirport2 | 台湾1');
+      expect(single.structured).assertTrue();
+      expect(single.airport).assertEqual('ExampleAirport2');
+      expect(single.label).assertEqual('台湾1');
+      const landing: SourceNodeIdentity =
+        resolveSourceNodeIdentity('Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended');
+      expect(landing.structured).assertTrue();
+      expect(landing.airport).assertEqual('ExampleAirport');
+      expect(landing.label).assertEqual('🇯🇵AWS-JP10 | ISP-Recommended');
+      // Legacy `落地 |` prefix is stripped too.
+      const legacy: SourceNodeIdentity = resolveSourceNodeIdentity('落地 | example-airport | 🇭🇰香港01');
+      expect(legacy.structured).assertTrue();
+      expect(legacy.airport).assertEqual('example-airport');
+      expect(legacy.label).assertEqual('🇭🇰香港01');
+      // REPEATED prefixes: the innermost airport + fully stripped label win.
+      const repeated: SourceNodeIdentity =
+        resolveSourceNodeIdentity('前置 | A | Webshare | B | 台湾1');
+      expect(repeated.structured).assertTrue();
+      expect(repeated.airport).assertEqual('B');
+      expect(repeated.label).assertEqual('台湾1');
+      const plain: SourceNodeIdentity = resolveSourceNodeIdentity('台湾1');
+      expect(plain.structured).assertFalse();
+      expect(plain.airport).assertEqual('');
+      expect(plain.label).assertEqual('台湾1');
+    });
+
+    it('mintsUniqueOneToOnePairsForPrefixedAndPlainSiblings', 0, () => {
+      // Live E2E §3: a source node literally named `前置 | ExampleAirport2 | 台湾1`
+      // alongside the plain `台湾1` sibling used to mint the SAME transit /
+      // chain name and mihomo rejected the config with `duplicate name`.
+      const candidates: Array<ProxyNode> = [
+        makeNode('前置 | ExampleAirport2 | 台湾1', 'tw1.exampleairport2.test', 443, 'ExampleAirport2'),
+        makeNode('台湾1', 'tw2.exampleairport2.test', 443, 'ExampleAirport2')
+      ];
+      const out = buildChainedPool(candidates, chainConfigOf(20, 4), 'secret',
+        new Map<string, number>(), new Set<string>(), '');
+      expect(out.pairs.length).assertEqual(2);
+      expect(out.fallbackMembers.length).assertEqual(2);
+      // Both pairs are unique and 1:1 paired (dialer-proxy -> its own transit).
+      const names: Array<string> = [];
+      for (let i = 0; i < out.pairs.length; i++) {
+        const pair: ChainPair = out.pairs[i];
+        names.push(pair.transitName);
+        names.push(pair.chainName);
+        const dialer: string = yamlScalar(pair.landingYamlLines, 'dialer-proxy');
+        expect(dialer).assertEqual(pair.transitName);
+        expect(pair.transitYamlLines.join('\n').indexOf(pair.transitName)).assertLarger(-1);
+      }
+      expect(uniqueCount(names)).assertEqual(4);
+      // Minted names never collide with the plain pool emissions either.
+      for (let i = 0; i < out.pairs.length; i++) {
+        expect(candidates[0].name === out.pairs[i].transitName).assertFalse();
+        expect(candidates[1].name === out.pairs[i].transitName).assertFalse();
+      }
+      // ZERO duplicate_name validation errors.
+      for (let i = 0; i < out.validationIssues.length; i++) {
+        expect(out.validationIssues[i].code === ISSUE_DUPLICATE_NAME).assertFalse();
+      }
+      expect(out.validationIssues.length).assertEqual(0);
+    });
+
+    it('escapedAndRawEmojiSiblingsMintDistinctNames', 0, () => {
+      // Live E2E §3: `\U0001F1EF\U0001F1F5 日本01` and its raw `🇯🇵 日本01`
+      // sibling are the SAME rendered name and must be disambiguated.
+      const escaped: ProxyNode = makeNode('\\U0001F1EF\\U0001F1F5 日本01',
+        'jp1.alpha.test', 443, 'Alpha');
+      const raw: ProxyNode = makeNode('🇯🇵 日本01', 'jp2.alpha.test', 443, 'Alpha');
+      const out = buildChainedPool([escaped, raw], chainConfigOf(20, 4), 'secret',
+        new Map<string, number>(), new Set<string>(), '');
+      expect(out.pairs.length).assertEqual(2);
+      const transitNames: Array<string> = [];
+      for (let i = 0; i < out.pairs.length; i++) {
+        transitNames.push(out.pairs[i].transitName);
+        expect(out.pairs[i].transitName.indexOf('🇯🇵 日本01')).assertLarger(-1);
+      }
+      expect(uniqueCount(transitNames)).assertEqual(2);
+      for (let i = 0; i < out.validationIssues.length; i++) {
+        expect(out.validationIssues[i].code === ISSUE_DUPLICATE_NAME).assertFalse();
+      }
+      expect(out.validationIssues.length).assertEqual(0);
+    });
+
+    it('legacyLandingRoleParsesAsLanding', 0, () => {
+      // `落地 | …` is a first-class legacy landing prefix (not a plain name).
+      const parsed = parseStructuredName('落地 | 机场A | 🇯🇵 JP 01');
+      expect(parsed.role).assertEqual('landing');
+      expect(parsed.airport).assertEqual('机场A');
+      expect(parsed.label).assertEqual('🇯🇵 JP 01');
+    });
+
+    it('nestedPrefixesKeepInnermostAirportInPool', 0, () => {
+      // `Webshare | ExampleAirport | 前置 | ExampleAirport2 | 台湾1` strips BOTH layers and
+      // mints from the innermost airport + fully stripped label.
+      const candidates: Array<ProxyNode> = [
+        makeNode('Webshare | ExampleAirport | 前置 | ExampleAirport2 | 台湾1', 'tw1.exampleairport2.test', 443, 'ExampleAirport')
+      ];
+      const out = buildChainedPool(candidates, chainConfigOf(20, 4), 'secret',
+        new Map<string, number>(), new Set<string>(), '');
+      expect(out.pairs.length).assertEqual(1);
+      // ChainPair.airport keeps the SUBSCRIPTION tag; the minted NAME uses
+      // the innermost embedded airport (ExampleAirport2) + stripped label.
+      expect(out.pairs[0].airport).assertEqual('ExampleAirport');
+      expect(out.pairs[0].transitName).assertEqual('前置 | ExampleAirport2 | 台湾1');
+      expect(out.pairs[0].chainName).assertEqual('Webshare | ExampleAirport2 | 台湾1');
+      expect(out.validationIssues.length).assertEqual(0);
+    });
+
+    it('exactDuplicateSourceNodesAreDroppedNotSuffixed', 0, () => {
+      // Two candidates with the SAME source name can never coexist in mihomo:
+      // the first wins, the duplicate is dropped (the historical prune
+      // contract), while DIFFERENT names rendering the same label are
+      // suffixed instead.
+      const candidates: Array<ProxyNode> = [
+        makeNode('US 01', 'us1.alpha.test', 443, '机场A'),
+        makeNode('US 01', 'us2.alpha.test', 443, '机场A')
+      ];
+      const out = buildChainedPool(candidates, chainConfigOf(20, 4), 'secret',
+        new Map<string, number>(), new Set<string>(), '');
+      expect(out.pairs.length).assertEqual(1);
+      expect(out.fallbackMembers.length).assertEqual(1);
+      expect(out.validationIssues.length).assertEqual(0);
     });
   });
 }

@@ -505,16 +505,19 @@ export default function proxyGatePolicyTest() {
     describe('fastBootRaceConfig', () => {
       it('bootRaceIsTightEnoughToReachRunningInUnderThreeSeconds', 0, () => {
         const cfg: FastBootRaceConfig = fastBootRaceConfig(true);
-        expect(cfg.concurrency).assertEqual(8);
-        expect(cfg.targetSuccesses).assertEqual(3);
-        expect(cfg.graceAfterFirstMs).assertEqual(800);
+        // Iteration 8A cold-start tuning: concurrency 10, only TWO verified
+        // NEAR chains are needed to pick the faster winner, a 350 ms
+        // post-first-success window and a 2.2 s single-URL probe budget.
+        expect(cfg.concurrency).assertEqual(10);
+        expect(cfg.targetSuccesses).assertEqual(2);
+        expect(cfg.graceAfterFirstMs).assertEqual(350);
         // Wave 1 stays small (12) so only a fraction of the 60-pool is on the
         // critical path to a verified RUNNING.
         expect(cfg.firstWaveSize).assertEqual(12);
         // Single-URL race budget: wave 1 + the post-first-success grace must
         // stay well under the 2.5-3 s verified boot target.
-        expect(cfg.probeTimeoutMs).assertEqual(2500);
-        expect(cfg.probeTimeoutMs + cfg.graceAfterFirstMs <= 3300).assertTrue();
+        expect(cfg.probeTimeoutMs).assertEqual(2200);
+        expect(cfg.probeTimeoutMs + cfg.graceAfterFirstMs <= 2700).assertTrue();
       });
 
       it('manualAutoSelectUsesAWiderWaveAndCrisperGrace', 0, () => {
@@ -525,8 +528,9 @@ export default function proxyGatePolicyTest() {
         expect(cfg.probeTimeoutMs).assertEqual(2500);
         // Top-24 diverse wave across every airport, not the whole 60-pool.
         expect(cfg.firstWaveSize).assertEqual(24);
-        expect(cfg.concurrency > fastBootRaceConfig(true).concurrency).assertTrue();
+        expect(cfg.concurrency >= fastBootRaceConfig(true).concurrency).assertTrue();
         expect(cfg.targetSuccesses > fastBootRaceConfig(true).targetSuccesses).assertTrue();
+        expect(cfg.graceAfterFirstMs > fastBootRaceConfig(true).graceAfterFirstMs).assertTrue();
       });
 
       it('neverFallsBackToMultiSecondDualUrlProbeBudgets', 0, () => {

@@ -18,6 +18,7 @@
 import { fileIo } from '@kit.CoreFileKit';
 import { ILogger, IPreferencesStore, ISecureVault } from '../../contracts/CoreContracts';
 import { ProxyGroup, ProxyNode, SubscriptionRecord } from '../../contracts/ProxyContracts';
+import { decodeYamlUnicodeEscapes } from '../chain/ChainModel';
 import {
   ParsedSubscriptionData,
   SubscriptionLoader,
@@ -406,24 +407,34 @@ export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): 
     const renames: Map<string, string> = new Map<string, string>();
     for (let i = 0; i < input.data.proxies.length; i++) {
       const node: ProxyNode = input.data.proxies[i];
+      // YAML/JSON Unicode escapes are normalized BEFORE deduplication:
+      // airports ship `\U0001F1F9\U0001F1FC 台湾01` and a raw `🇹🇼 台湾01`
+      // sibling, which the kernel later sees as the SAME name and rejects
+      // with `duplicate name`. Decoding here makes the two spellings collide
+      // in `usedNames` so the second one is disambiguated up front.
+      const decodedName: string = decodeYamlUnicodeEscapes(node.name);
       // A node literally named after a mihomo builtin (DIRECT / REJECT /
       // GLOBAL / COMPATIBLE / PASS / REJECT-DROP) would shadow or resolve to
       // that builtin outbound — DIRECT means a real-IP leak. Such entries are
       // dropped from the pooled `proxies` list ENTIRELY, not merely hidden
       // from the name index.
-      if (isReservedBuiltinName(node.name)) {
+      if (isReservedBuiltinName(decodedName)) {
         continue;
       }
-      let name: string = node.name;
+      let name: string = decodedName;
       if (usedNames.has(name)) {
-        let candidate: string = '[' + subName + '] ' + node.name;
+        let candidate: string = '[' + subName + '] ' + decodedName;
         let suffix: number = 2;
         while (usedNames.has(candidate)) {
-          candidate = '[' + subName + ' #' + suffix.toString() + '] ' + node.name;
+          candidate = '[' + subName + ' #' + suffix.toString() + '] ' + decodedName;
           suffix++;
         }
-        renames.set(node.name, candidate);
         name = candidate;
+      }
+      // Group members reference the ORIGINAL scalar, so every rename (escape
+      // normalization or duplicate disambiguation) is recorded.
+      if (name !== node.name) {
+        renames.set(node.name, name);
       }
       usedNames.add(name);
       proxies.push(cloneNodeForPool(node, name, subName));

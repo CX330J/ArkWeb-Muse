@@ -48,7 +48,7 @@ import {
 import {
   ProxyUiColors,
   contrastRatio,
-  delayStatusColor,
+  delayStatusFill,
   readableForegroundOn,
   relativeLuminance
 } from '../main/ets/ui/proxy/ProxyUiModels';
@@ -323,10 +323,23 @@ export default function iteration3PerfUxTest() {
       it('heroDelayPillsMeetAaOnEveryBand', 0, () => {
         const bands: Array<number> = [100, 250, 600, 0];
         for (let i = 0; i < bands.length; i++) {
-          const fill: string = delayStatusColor(bands[i]);
-          const ink: string = readableForegroundOn(fill);
-          expect(contrastRatio(ink, fill) >= 4.5).assertTrue();
+          // Light mode: deepened fill + crisp white ink.
+          const lightFill: string = delayStatusFill(bands[i], false);
+          const lightInk: string = readableForegroundOn(lightFill);
+          expect(contrastRatio(lightInk, lightFill) >= 4.5).assertTrue();
+          // Dark mode: bright pastel fill + near-black ink (AA, and >= 7:1
+          // on the green / amber bands).
+          const darkFill: string = delayStatusFill(bands[i], true);
+          const darkInk: string = readableForegroundOn(darkFill);
+          expect(contrastRatio(darkInk, darkFill) >= 4.5).assertTrue();
         }
+        // The bright dark-mode green/amber pastels clear 7:1 with dark ink.
+        expect(contrastRatio('#0B1F12', delayStatusFill(100, true)) >= 7).assertTrue();
+        expect(contrastRatio('#0B1F12', delayStatusFill(250, true)) >= 7).assertTrue();
+        // The live E2E light-mode pills render WHITE on green/amber, never
+        // the muddy dark ink that shipped in emu_v3_03.
+        expect(readableForegroundOn(delayStatusFill(100, false))).assertEqual('#FFFFFF');
+        expect(readableForegroundOn(delayStatusFill(250, false))).assertEqual('#FFFFFF');
       });
 
       it('neutralDelayPillMeetsAaInBothModes', 0, () => {

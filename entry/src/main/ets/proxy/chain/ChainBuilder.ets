@@ -37,12 +37,16 @@ import {
   ChainBuildOutput,
   ChainPair,
   ChainValidationIssue,
+  decodeYamlUnicodeEscapes,
   formatLandingChainName,
   formatTransitName,
   isNearRegionLabel,
   LANDING_ROLE,
+  LEGACY_LANDING_ROLE,
   NAME_DELIMITER,
-  parseStructuredName
+  parseStructuredName,
+  resolveSourceNodeIdentity,
+  SourceNodeIdentity
 } from './ChainModel';
 import { composeFallbackOrder, FallbackRow } from './FallbackComposer';
 import {
@@ -50,7 +54,8 @@ import {
   ISSUE_DEPTH_3,
   ISSUE_DUPLICATE_NAME,
   ISSUE_PROTOCOL_GATE,
-  validateChainPool
+  validateChainPool,
+  yamlScalar
 } from './ChainValidator';
 import { filterRealProxyNodes, q } from '../config/ConfigBuilder';
 import { DEFAULT_CANDIDATE_POOL_SIZE, DEFAULT_MAX_SLOTS_PER_HOST } from '../core/ProxyConstants';
@@ -65,7 +70,7 @@ export const GROUP_NEAR = '邻近优选池';
 export const GROUP_REMOTE = '远端备用池';
 
 /** Alternate landing-role prefix used by some imported chain names. */
-export const CHAIN_PREFIX: string = '落地';
+export const CHAIN_PREFIX: string = LEGACY_LANDING_ROLE;
 
 /**
  * Map a landing chain name back to its 1:1 transit (front) name:
@@ -403,6 +408,36 @@ function isPairLevelIssue(code: string): boolean {
 }
 
 /**
+ * Every proxy name that reaches the final `proxies:` list: the plain pool
+ * nodes emitted verbatim by ConfigBuilder followed by the minted transit and
+ * landing-chain names. Duplicates across this ENTIRE set are what mihomo
+ * rejects at boot, so validation must see the whole set — not just the pairs.
+ *
+ * The plain name is read from the node's OWN YAML `name:` scalar (that is what
+ * ConfigBuilder emits), falling back to the parsed model name when a caller
+ * supplies line-less fixtures. Only candidates that actually minted a row are
+ * included: an exact-duplicate source name was already dropped above.
+ */
+function collectEmittedProxyNames(pairs: Array<ChainPair>,
+  rows: Array<CandidateRow>): Array<string> {
+  const names: Array<string> = [];
+  for (let i = 0; i < rows.length; i++) {
+    names.push(emittedPlainNameOf(rows[i].node));
+  }
+  for (let i = 0; i < pairs.length; i++) {
+    names.push(pairs[i].transitName);
+    names.push(pairs[i].chainName);
+  }
+  return names;
+}
+
+/** The exact `name:` scalar ConfigBuilder will emit for a plain pool node. */
+function emittedPlainNameOf(node: ProxyNode): string {
+  const fromLines: string = yamlScalar(node.lines, 'name');
+  return fromLines.length > 0 ? fromLines : node.name;
+}
+
+/**
  * Drop every pair implicated in a pair-level `severity === 'error'` issue.
  * Duplicate names keep their FIRST occurrence; dangling/depth/protocol pairs
  * are removed outright. Callers re-validate the surviving pairs once.
@@ -444,19 +479,42 @@ function pruneOffendingPairs(pairs: Array<ChainPair>,
   return kept;
 }
 
+/**
+ * Provider slot a source node mints into: the innermost airport embedded in a
+ * pre-existing `前置 | … | ` / `Webshare | … | ` / `落地 | … | ` name, else the
+ * subscription tag (`airport` placeholder when untagged).
+ */
+function mintedAirportOf(node: ProxyNode): string {
+  const identity: SourceNodeIdentity = resolveSourceNodeIdentity(node.name);
+  if (identity.structured && identity.airport.length > 0) {
+    return identity.airport;
+  }
+  return node.airport.length > 0 ? node.airport : 'airport';
+}
+
+/**
+ * Fully stripped, Unicode-decoded, trimmed label a source node mints into.
+ * Pre-existing role prefixes are removed so `前置 | ExampleAirport2 | 台湾1` becomes
+ * `台湾1` instead of minting a second `前置 | …` layer.
+ */
+function mintedLabelOf(node: ProxyNode): string {
+  const identity: SourceNodeIdentity = resolveSourceNodeIdentity(node.name);
+  const decoded: string = decodeYamlUnicodeEscapes(identity.label).trim();
+  if (decoded.length > 0) {
+    return decoded;
+  }
+  const fallback: string = decodeYamlUnicodeEscapes(node.name).trim();
+  return fallback.length > 0 ? fallback : 'node';
+}
+
 /** Airport tag of a candidate row (mirrors the minting rule in buildChainedPool). */
 function rowAirportOf(row: CandidateRow): string {
-  const parsed = parseStructuredName(row.node.name);
-  if (parsed.role !== 'plain') {
-    return parsed.airport;
-  }
-  return row.node.airport.length > 0 ? row.node.airport : 'airport';
+  return mintedAirportOf(row.node);
 }
 
 /** Label of a candidate row (mirrors the minting rule in buildChainedPool). */
 function rowLabelOf(row: CandidateRow): string {
-  const parsed = parseStructuredName(row.node.name);
-  return parsed.role === 'plain' ? row.node.name : parsed.label;
+  return mintedLabelOf(row.node);
 }
 
 /**
@@ -519,14 +577,50 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   // 1. Mint one transit+chain pair per candidate (implicit 1:1 pairing).
   //    Every node carries its airport (subscription) tag, so the composer can
   //    alternate ALL imported providers for true multi-provider failover.
+  //
+  //    FINAL-RENDERED-NAME UNIQUENESS: ConfigBuilder emits EVERY pooled node
+  //    verbatim into `proxies:` and then appends the minted transit/landing
+  //    blocks, so a minted name must be unique across BOTH groups. A source
+  //    node literally named `前置 | ExampleAirport2 | 台湾1` used to collide with the
+  //    transit minted from its plain `台湾1` sibling, and escaped/raw-emoji
+  //    sibling names collided the same way — both surfaced as mihomo
+  //    `duplicate name` boot failures. Pre-existing role prefixes are stripped
+  //    and any residual collision gets a deterministic ` #2`, ` #3` … label
+  //    suffix (transitName and chainName stay 1:1 paired).
   const rows: Array<CandidateRow> = [];
+  const usedRenderedNames: Set<string> = new Set<string>();
+  for (let i = 0; i < realCandidates.length; i++) {
+    // Every plain pool emission claims its name(s) before any minting.
+    const emitted: string = emittedPlainNameOf(realCandidates[i]);
+    usedRenderedNames.add(emitted);
+    usedRenderedNames.add(decodeYamlUnicodeEscapes(emitted));
+  }
+  const usedTransitNames: Set<string> = new Set<string>();
+  const usedChainNames: Set<string> = new Set<string>();
+  const seenSourceNames: Set<string> = new Set<string>();
   for (const node of realCandidates) {
-    const parsed = parseStructuredName(node.name);
-    const airport = parsed.role === 'plain' ? (node.airport.length > 0 ? node.airport : 'airport')
-      : parsed.airport;
-    const label = parsed.role === 'plain' ? node.name : parsed.label;
-    const transitName = formatTransitName(airport, label);
-    const chainName = formatLandingChainName(airport, label);
+    // EXACT duplicate source names can never coexist in mihomo: keep the
+    // first candidate only (preserves the duplicate-name pruning contract).
+    if (seenSourceNames.has(node.name)) {
+      continue;
+    }
+    seenSourceNames.add(node.name);
+    const airport: string = mintedAirportOf(node);
+    const label: string = mintedLabelOf(node);
+    let transitName = formatTransitName(airport, label);
+    let chainName = formatLandingChainName(airport, label);
+    let suffix: number = 2;
+    while (usedRenderedNames.has(transitName) || usedRenderedNames.has(chainName) ||
+      usedTransitNames.has(transitName) || usedChainNames.has(chainName)) {
+      const suffixed: string = label + ' #' + suffix.toString();
+      transitName = formatTransitName(airport, suffixed);
+      chainName = formatLandingChainName(airport, suffixed);
+      suffix++;
+    }
+    usedTransitNames.add(transitName);
+    usedChainNames.add(chainName);
+    usedRenderedNames.add(transitName);
+    usedRenderedNames.add(chainName);
     const hs = healthScores.has(node.name) ? healthScores.get(node.name)! : Number.MAX_SAFE_INTEGER;
     rows.push({
       node: node,
@@ -630,11 +724,11 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   //    depth-3, duplicate name, protocol gate) prunes the offending pair(s)
   //    ONCE; the survivors are re-validated and any remaining error is
   //    surfaced so the runtime can fail closed.
-  let emittedNames: Array<string> = [];
-  for (let i = 0; i < pairs.length; i++) {
-    emittedNames.push(pairs[i].transitName);
-    emittedNames.push(pairs[i].chainName);
-  }
+  //
+  //    The emitted-name set is the WHOLE `proxies:` list: every plain pool
+  //    node (ConfigBuilder emits them verbatim) plus every minted pair. A
+  //    duplicate here is exactly what mihomo rejects at boot.
+  const emittedNames: Array<string> = collectEmittedProxyNames(pairs, rows);
   let validationIssues: Array<ChainValidationIssue> = validateChainPool({
     pairs: pairs,
     landingProtocol: chainConfig.landing.protocol,
@@ -646,18 +740,13 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   const pruned: Array<ChainPair> = pruneOffendingPairs(pairs, validationIssues);
   if (pruned.length !== pairs.length) {
     pairs = pruned;
-    emittedNames = [];
-    for (let i = 0; i < pairs.length; i++) {
-      emittedNames.push(pairs[i].transitName);
-      emittedNames.push(pairs[i].chainName);
-    }
     validationIssues = validateChainPool({
       pairs: pairs,
       landingProtocol: chainConfig.landing.protocol,
       landingServer: chainConfig.landing.server,
       landingPort: chainConfig.landing.port,
       strictProtocolGate: chainConfig.strictProtocolGate,
-      emittedProxyNames: emittedNames
+      emittedProxyNames: collectEmittedProxyNames(pairs, rows)
     });
   }
   for (let i = 0; i < validationIssues.length; i++) {
