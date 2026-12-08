@@ -353,21 +353,35 @@ export class ProfileRepository implements IProfileRepository {
       names = fileIo.listFileSync(dirPath);
     } catch (err) {
       // Directory may already be gone; treat as already deleted.
-      if (!fileIo.accessSync(dirPath)) {
+      let exists: boolean = false;
+      try {
+        exists = fileIo.accessSync(dirPath);
+      } catch (accessErr) {
+        exists = false;
+      }
+      if (!exists) {
         return;
       }
       throw new Error('list dir failed for ' + dirPath + ': ' + JSON.stringify(err));
     }
     for (let i = 0; i < names.length; i++) {
       const childPath: string = dirPath + '/' + names[i];
-      const stat: fileIo.Stat = fileIo.statSync(childPath);
-      if (stat.isDirectory()) {
-        this.removeDirectoryRecursiveSync(childPath);
-      } else {
-        fileIo.unlinkSync(childPath);
+      try {
+        const stat: fileIo.Stat = fileIo.statSync(childPath);
+        if (stat.isDirectory()) {
+          this.removeDirectoryRecursiveSync(childPath);
+        } else {
+          fileIo.unlinkSync(childPath);
+        }
+      } catch (err) {
+        throw new Error('remove child failed for ' + childPath + ': ' + JSON.stringify(err));
       }
     }
-    fileIo.rmdirSync(dirPath);
+    try {
+      fileIo.rmdirSync(dirPath);
+    } catch (err) {
+      throw new Error('remove dir failed for ' + dirPath + ': ' + JSON.stringify(err));
+    }
   }
 
   /**

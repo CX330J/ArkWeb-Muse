@@ -10,6 +10,9 @@
  *    DIRECT.
  *  - chainLandingComplete / chainConfigsEqual: save-time validation and the
  *    "identical config skips the kernel restart" rule.
+ *  - Landing credential policy: usernames are trimmed once, VLESS UUIDs and
+ *    password protocols map to their exact HUKS fields, and an empty edit
+ *    preserves an existing encrypted secret byte-for-byte (Iteration 8B).
  *  - isChainedProbeEligible: a plain row outside the live 60-chain pool is
  *    refused before any probe records a meaningless -1.
  *  - isOAuthPopupTarget: exact host / dot-boundary suffix matching; the bare
@@ -38,9 +41,15 @@ import {
 import {
   chainConfigsEqual,
   chainLandingComplete,
+  chainLandingSecretRequired,
+  chainSecretFieldFor,
+  ChainSecretField,
+  ChainSecretSavePlan,
   isChainedProbeEligible,
   isOAuthPopupTarget,
   ManualProxyRequirement,
+  normalizeLandingUsername,
+  planChainSecretSave,
   resolveManualProxyRequirement,
   transitionKeepsProxyRequired
 } from '../../../main/ets/app/CoordinatorHelpers';
@@ -223,6 +232,116 @@ export default function auditWave2WiringTest() {
         const c: ChainAdvancedConfig = JSON.parse(JSON.stringify(a)) as ChainAdvancedConfig;
         c.landing.port = 8443;
         expect(chainConfigsEqual(a, c)).assertFalse();
+      });
+    });
+
+    // ----------------------------------------------------------------------
+    // Landing credentials: username normalization + HUKS secret preservation
+    // (Iteration 8B — Webshare HTTP / SOCKS5 / Trojan / VLESS).
+    // ----------------------------------------------------------------------
+
+    describe('landingCredentials', () => {
+      const HUKS: string = 'huks1:';
+
+      it('trimsUsernameButKeepsInnerSpacesAndTheSecretUntouched', 0, () => {
+        // Copy-pasted Webshare usernames routinely carry trailing whitespace;
+        // an untrimmed value corrupts the basic-auth header.
+        expect(normalizeLandingUsername('  webshare-user \r\n')).assertEqual('webshare-user');
+        expect(normalizeLandingUsername('user name')).assertEqual('user name');
+        expect(normalizeLandingUsername('')).assertEqual('');
+      });
+
+      it('mapsEveryProtocolToItsExactCipherField', 0, () => {
+        // VLESS carries a UUID; every password protocol uses passwordEncrypted.
+        expect(chainSecretFieldFor(LandingProtocol.VLESS)).assertEqual(ChainSecretField.UUID);
+        expect(chainSecretFieldFor(LandingProtocol.TROJAN)).assertEqual(ChainSecretField.PASSWORD);
+        expect(chainSecretFieldFor(LandingProtocol.HTTP)).assertEqual(ChainSecretField.PASSWORD);
+        expect(chainSecretFieldFor(LandingProtocol.SOCKS5)).assertEqual(ChainSecretField.PASSWORD);
+      });
+
+      it('requiresSecretsForProtocolsAndUsernamedHttp', 0, () => {
+        expect(chainLandingSecretRequired(LandingProtocol.VLESS, '')).assertTrue();
+        expect(chainLandingSecretRequired(LandingProtocol.TROJAN, '')).assertTrue();
+        expect(chainLandingSecretRequired(LandingProtocol.HTTP, '')).assertFalse();
+        expect(chainLandingSecretRequired(LandingProtocol.SOCKS5, '')).assertFalse();
+        // HTTP/SOCKS5 with a configured username DO need the password.
+        expect(chainLandingSecretRequired(LandingProtocol.HTTP, '  webshare ')).assertTrue();
+        expect(chainLandingSecretRequired(LandingProtocol.SOCKS5, 'u')).assertTrue();
+      });
+
+      it('preservesHttpEnvelopeOnAnUnrelatedEdit', 0, () => {
+        // Changing only transitMode / fallbackPoolSize passes an empty secret:
+        // the existing passwordEncrypted envelope must survive byte-for-byte.
+        const plan: ChainSecretSavePlan =
+          planChainSecretSave(LandingProtocol.HTTP, '', 'huks1:AAAA', '', HUKS);
+        expect(plan.plaintextToEncrypt).assertEqual('');
+        expect(plan.preserveExisting).assertTrue();
+        expect(plan.targetField).assertEqual(ChainSecretField.PASSWORD);
+        expect(plan.clearUnusedPlaintextField).assertFalse();
+      });
+
+      it('preservesVlessEnvelopeOnAnUnrelatedEdit', 0, () => {
+        const plan: ChainSecretSavePlan =
+          planChainSecretSave(LandingProtocol.VLESS, '', '', 'huks1:BBBB', HUKS);
+        expect(plan.plaintextToEncrypt).assertEqual('');
+        expect(plan.preserveExisting).assertTrue();
+        expect(plan.targetField).assertEqual(ChainSecretField.UUID);
+      });
+
+      it('encryptsAnExplicitSecretIntoTheProtocolField', 0, () => {
+        const httpPlan: ChainSecretSavePlan =
+          planChainSecretSave(LandingProtocol.HTTP, 's3cret!', 'huks1:OLD', 'huks1:STALE', HUKS);
+        expect(httpPlan.plaintextToEncrypt).assertEqual('s3cret!');
+        expect(httpPlan.targetField).assertEqual(ChainSecretField.PASSWORD);
+        expect(httpPlan.preserveExisting).assertFalse();
+        // The unused field holds an ENVELOPE, not plaintext — it is cleared by
+        // the encryption branch, not by the plaintext guard.
+        expect(httpPlan.clearUnusedPlaintextField).assertFalse();
+
+        const vlessPlan: ChainSecretSavePlan =
+          planChainSecretSave(LandingProtocol.VLESS, 'uuid-1234', 'huks1:OLD', '', HUKS);
+        expect(vlessPlan.plaintextToEncrypt).assertEqual('uuid-1234');
+        expect(vlessPlan.targetField).assertEqual(ChainSecretField.UUID);
+      });
+
+      it('encryptsPlaintextMirroredIntoTheDraftField', 0, () => {
+        // ChainedProxyCard.emitConfig mirrors a typed secret into BOTH fields
+        // while newPlainSecret stays ''. The save path must still encrypt it.
+        const plan: ChainSecretSavePlan =
+          planChainSecretSave(LandingProtocol.HTTP, '', 'typed-secret', 'typed-secret', HUKS);
+        expect(plan.plaintextToEncrypt).assertEqual('typed-secret');
+        expect(plan.preserveExisting).assertFalse();
+        expect(plan.clearUnusedPlaintextField).assertTrue();
+      });
+
+      it('clearsAnUnusedPlaintextFieldButKeepsTheActiveEnvelope', 0, () => {
+        // Edge: the active protocol field holds a HUKS envelope while the
+        // unused field still carries a plaintext mirror. Preserve the envelope
+        // and clear the plaintext so it never reaches preferences.
+        const plan: ChainSecretSavePlan =
+          planChainSecretSave(LandingProtocol.HTTP, '', 'huks1:ENV', 'plain-mirror', HUKS);
+        expect(plan.plaintextToEncrypt).assertEqual('');
+        expect(plan.preserveExisting).assertTrue();
+        expect(plan.clearUnusedPlaintextField).assertTrue();
+      });
+
+      it('treatsAnExplicitPrefixLikePasswordAsPlaintext', 0, () => {
+        // An explicitly entered secret is ALWAYS encrypted — even if the user
+        // happens to type a value that starts with the HUKS prefix.
+        const plan: ChainSecretSavePlan =
+          planChainSecretSave(LandingProtocol.TROJAN, 'huks1:not-an-envelope', '', '', HUKS);
+        expect(plan.plaintextToEncrypt).assertEqual('huks1:not-an-envelope');
+        expect(plan.preserveExisting).assertFalse();
+      });
+
+      it('keepsMissingSecretsEmptySoInjectionFailsClosed', 0, () => {
+        const plan: ChainSecretSavePlan =
+          planChainSecretSave(LandingProtocol.HTTP, '', '', '', HUKS);
+        expect(plan.plaintextToEncrypt).assertEqual('');
+        expect(plan.preserveExisting).assertFalse();
+        expect(plan.targetField).assertEqual(ChainSecretField.PASSWORD);
+        // The injection gate refuses to boot when a required secret is empty.
+        expect(chainLandingSecretRequired(LandingProtocol.HTTP, 'webshare')).assertTrue();
       });
     });
 

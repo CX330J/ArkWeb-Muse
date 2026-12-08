@@ -309,13 +309,19 @@ async function gcmEncrypt(nonce: Uint8Array, plain: Uint8Array): Promise<Uint8Ar
     properties: makeSessionProperties(huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT, nonce),
     inData: plain
   };
-  const sessionHandle: huks.HuksSessionHandle = await huks.initSession(VAULT_KEY_ALIAS, options);
-  const result: huks.HuksReturnResult = await huks.finishSession(sessionHandle.handle, options);
-  const outData: Uint8Array | undefined = result.outData;
-  if (outData === undefined || outData.length === 0) {
-    throw new Error('HuksVault: HUKS encrypt produced no output data');
+  try {
+    const sessionHandle: huks.HuksSessionHandle = await huks.initSession(VAULT_KEY_ALIAS, options);
+    const result: huks.HuksReturnResult = await huks.finishSession(sessionHandle.handle, options);
+    const outData: Uint8Array | undefined = result.outData;
+    if (outData === undefined || outData.length === 0) {
+      throw new Error('HuksVault: HUKS encrypt produced no output data');
+    }
+    return outData;
+  } catch (err) {
+    // Rethrow unchanged: callers surface the contextual HUKS failure and the
+    // vault stays fail-closed. Swallowing here would return bogus ciphertext.
+    throw err as Error;
   }
-  return outData;
 }
 
 /**
@@ -334,13 +340,19 @@ async function gcmDecrypt(nonce: Uint8Array, combined: Uint8Array): Promise<Uint
     properties: props,
     inData: cipherOnly
   };
-  const sessionHandle: huks.HuksSessionHandle = await huks.initSession(VAULT_KEY_ALIAS, options);
-  const result: huks.HuksReturnResult = await huks.finishSession(sessionHandle.handle, options);
-  const outData: Uint8Array | undefined = result.outData;
-  if (outData === undefined || outData.length === 0) {
-    throw new Error('HuksVault: HUKS decrypt produced no output data');
+  try {
+    const sessionHandle: huks.HuksSessionHandle = await huks.initSession(VAULT_KEY_ALIAS, options);
+    const result: huks.HuksReturnResult = await huks.finishSession(sessionHandle.handle, options);
+    const outData: Uint8Array | undefined = result.outData;
+    if (outData === undefined || outData.length === 0) {
+      throw new Error('HuksVault: HUKS decrypt produced no output data');
+    }
+    return outData;
+  } catch (err) {
+    // Rethrow unchanged: a failed decrypt must never look like empty
+    // plaintext (that would silently drop an account session).
+    throw err as Error;
   }
-  return outData;
 }
 
 // ==================== The vault ====================
@@ -484,7 +496,12 @@ export class HuksVault implements ISecureVault {
  * Synchronous by design (12 bytes is trivial work for the crypto service).
  */
 export function randomBytes(len: number): Uint8Array {
-  const rand: cryptoFramework.Random = cryptoFramework.createRandom();
-  const blob: cryptoFramework.DataBlob = rand.generateRandomSync(len);
-  return blob.data;
+  try {
+    const rand: cryptoFramework.Random = cryptoFramework.createRandom();
+    const blob: cryptoFramework.DataBlob = rand.generateRandomSync(len);
+    return blob.data;
+  } catch (err) {
+    // Rethrow unchanged: a nonce must never fall back to predictable bytes.
+    throw err as Error;
+  }
 }

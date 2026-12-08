@@ -42,6 +42,7 @@ import {
   RenderRecoveryPolicy,
   WebPerfSnapshot,
   WebPerfTracker,
+  beginPostGatePrewarmEpoch,
   buildNotifyBridgePermission,
   buildProxyGateBlockedResponse,
   buildScrollSmoothnessScript,
@@ -50,7 +51,7 @@ import {
   formatPerfLog,
   isMuseOrigin,
   prewarmMuseOrigins,
-  prewarmOrigin,
+  prewarmPostGateOrigins,
   resolveLargestContentfulPaintMs,
   shouldBlockUrlForProxyGate,
   shouldPublishProgress
@@ -66,8 +67,6 @@ const TAG: string = 'MuseWebHost';
 const DEFAULT_IN_APP_HOSTS: Array<string> = ['muse.ai', 'www.muse.ai', 'app.muse.ai', 'auth.muse.ai'];
 const HOME_URL: string = 'https://muse.ai';
 const ERROR_PAGE_RAWFILE: string = 'web_error.html';
-/** Modest HTTP/2 socket warm-up once the proxy exit is verified. */
-const POST_GATE_PREWARM_SOCKETS: number = 2;
 /** Sentinel tag used by notifyPayload() so the host can parse JSON. */
 const PAYLOAD_TAG: string = '__payload__';
 /** Stable permission JSON — built once, reused across every re-render. */
@@ -197,6 +196,13 @@ export struct MuseWebHost {
   private lastRealUrl: string = '';
   private controllerAttached: boolean = false;
   private lastTitle: string = '';
+  /**
+   * Current proxy-gate-open epoch. A fresh epoch is allocated on every
+   * false→true transition (and on mount while the gate is already open), so
+   * the multi-origin preconnect runs exactly once per gate-open window and
+   * never on ordinary state publishes.
+   */
+  private gateOpenEpoch: number = 0;
   private readonly notifyBridge: MuseNotifyBridge = new MuseNotifyBridge();
   @State lastProgress: number = 0;
   @State isLoading: boolean = false;
@@ -212,8 +218,11 @@ export struct MuseWebHost {
     }
     // Preconnect ONLY once the proxy gate is confirmed: a prewarm while the
     // gate is closed would open a direct socket to muse.ai and leak the IP.
+    // A mount while the gate is already open is a NEW epoch, so a remount
+    // re-warms; ordinary state publishes never do.
     if (this.proxyGateReady) {
-      prewarmMuseOrigins();
+      this.gateOpenEpoch = beginPostGatePrewarmEpoch();
+      prewarmPostGateOrigins(this.gateOpenEpoch);
     }
     this.notifyBridge.onNotify = (title: string, body: string, tag: string): void => {
       if (this.onWebNotificationCallback) {
@@ -249,11 +258,14 @@ export struct MuseWebHost {
    */
   onProxyGateChanged(): void {
     if (this.proxyGateReady) {
-      // Post-gate socket warm-up: the FIRST TLS/HTTP2 connection to muse.ai
-      // now travels through the verified proxy exit, so it is safe to open.
-      // prepareForPageLoad is individually try/catch'd inside prewarmOrigin.
-      prewarmOrigin(HOME_URL, POST_GATE_PREWARM_SOCKETS);
-      prewarmMuseOrigins();
+      // Post-gate multi-origin socket warm-up: the FIRST TLS/HTTP2 connection
+      // to muse.ai / www.muse.ai / auth.muse.ai now travels through the
+      // verified proxy exit, so it is safe to open. Deduplicated per gate-open
+      // epoch — a re-published state while the gate stays open cannot spam
+      // prepareForPageLoad. Each call is individually try/catch'd inside
+      // prewarmOrigin.
+      this.gateOpenEpoch = beginPostGatePrewarmEpoch();
+      prewarmPostGateOrigins(this.gateOpenEpoch);
       const shouldLoad: boolean = !this.firstLoadDone || this.needsReloadOnGateOpen;
       this.needsReloadOnGateOpen = false;
       if (this.deferredRenderRecovery) {

@@ -132,11 +132,17 @@ import {
   BATCH_PING_CONCURRENCY,
   chainConfigsEqual,
   chainLandingComplete,
+  chainLandingSecretRequired,
+  chainSecretFieldFor,
+  ChainSecretField,
+  ChainSecretSavePlan,
   copyProxyNode,
   DelayBatchCollector,
   isChainedProbeEligible,
   ManualProxyRequirement,
+  normalizeLandingUsername,
   NotificationProfileResolution,
+  planChainSecretSave,
   resolveManualProxyRequirement,
   resolveNotificationTargetProfile,
   reuseOrRebuildNodeList,
@@ -494,6 +500,12 @@ export class AppCoordinator {
 
   private initialized: boolean = false;
   private initStarted: boolean = false;
+  /**
+   * P1-APP-14 retry hardening: a failed init() is re-run from scratch, but
+   * the proxy snapshot subscription must not be registered twice (duplicate
+   * listeners would double-publish every state transition).
+   */
+  private proxySubscribed: boolean = false;
   private pageVisible: boolean = true;
   /**
    * Control Hub visibility (pushed by Index.ets). While false the user is
@@ -697,7 +709,7 @@ export class AppCoordinator {
         }
       }
       this.rebuildDocumentStartScripts();
-      this.webMountKey = this.buildMountKey();
+      this.remountWebHost();
 
       await this.proxyManager.init(context, context.filesDir, context.bundleCodeDir);
       this.proxyManager.wireDependencies(prefs, vault, logger);
@@ -708,9 +720,12 @@ export class AppCoordinator {
         await this.subs.init();
         await this.subs.getActiveData();
       }
-      this.proxyManager.subscribe((snap: ProxySnapshot): void => {
-        this.handleProxySnapshot(snap);
-      });
+      if (!this.proxySubscribed) {
+        this.proxyManager.subscribe((snap: ProxySnapshot): void => {
+          this.handleProxySnapshot(snap);
+        });
+        this.proxySubscribed = true;
+      }
       // Fail-closed decision BEFORE the first publish: the UI must mount with
       // the gate CLOSED (or intentionally DIRECT), never with a half-known
       // runtime that could let ArkWeb connect.
@@ -1043,6 +1058,28 @@ export class AppCoordinator {
       + '_' + Date.now().toString();
   }
 
+  /**
+   * Remount invariant (Iteration 8B).
+   *
+   * The <Web> host is remounted ONLY when the web identity/session actually
+   * changes:
+   *   (a) cold boot (init),
+   *   (b) a real account switch,
+   *   (c) opening an incognito session,
+   *   (d) saving an edited fingerprint,
+   *   (e) regenerating a fingerprint,
+   *   (f) clearing the ACTIVE profile's session.
+   *
+   * Proxy mode toggles, node switches, traffic ticks, subscription refreshes
+   * and renames MUST NEVER bump the key: a remount destroys BFCache, in-flight
+   * requests, scroll position and live WebSockets. Every assignment to
+   * `webMountKey` goes through this single method so the invariant stays
+   * auditable.
+   */
+  private remountWebHost(): void {
+    this.webMountKey = this.buildMountKey();
+  }
+
   private rebuildDocumentStartScripts(): void {
     const scripts: Array<ScriptItem> = [];
     const fingerprintScript: ScriptItem = {
@@ -1075,7 +1112,10 @@ export class AppCoordinator {
       return null;
     }
     await settings.loadAll();
-    const chain: ChainAdvancedConfig = settings.getCached().chainAdvanced;
+    // Work on a defensive copy: the landing username is normalized for the
+    // kernel WITHOUT mutating the cached settings object.
+    const chain: ChainAdvancedConfig = this.cloneChainConfig(settings.getCached().chainAdvanced);
+    chain.landing.username = normalizeLandingUsername(chain.landing.username);
     // P0-PROXY-2: fail closed unless the chain AND the landing endpoint are
     // complete. A half-configured landing can never ship a broken pool.
     if (!chain.enabled) {
@@ -1091,12 +1131,12 @@ export class AppCoordinator {
     // P1-PROXY-9: VLESS/Trojan ALWAYS need their protocol secret; HTTP/SOCKS5
     // need one only when a username is configured. An empty credential would
     // produce a silently broken landing, so refuse to boot it.
-    // Field mapping: VLESS carries its UUID in uuidOrSecretEncrypted;
+    // Field mapping is shared with saveChainConfig() through
+    // chainSecretFieldFor(): VLESS carries its UUID in uuidOrSecretEncrypted;
     // Trojan/HTTP/SOCKS5 carry the password in passwordEncrypted.
-    const secretProtocol: boolean = landing.protocol === LandingProtocol.VLESS
-      || landing.protocol === LandingProtocol.TROJAN;
-    const secretRequired: boolean = secretProtocol || landing.username.length > 0;
-    const cipher: string = landing.protocol === LandingProtocol.VLESS
+    const secretRequired: boolean =
+      chainLandingSecretRequired(landing.protocol, landing.username);
+    const cipher: string = chainSecretFieldFor(landing.protocol) === ChainSecretField.UUID
       ? landing.uuidOrSecretEncrypted : landing.passwordEncrypted;
     let secret: string = '';
     if (cipher.length > 0) {
@@ -1252,7 +1292,7 @@ export class AppCoordinator {
       this.titleBaseline = '';
       this.titleBaselineAt = 0;
       this.rebuildDocumentStartScripts();
-      this.webMountKey = this.buildMountKey();
+      this.remountWebHost();
       this.setSwitchProgress(SwitchProgressStage.DONE, '账号切换完成', targetId);
       this.toast('已切换到 ' + target.name);
     } catch (err) {
@@ -1318,7 +1358,7 @@ export class AppCoordinator {
       this.auditState = buildAuditState(ephemeral, this.lastSanitizeClean);
       this.pendingStorageRestoreScript = '';
       this.rebuildDocumentStartScripts();
-      this.webMountKey = this.buildMountKey();
+      this.remountWebHost();
       this.setSwitchProgress(SwitchProgressStage.DONE, '无痕会话已开启', ephemeral.id);
       this.toast('无痕会话已开启');
     } catch (err) {
@@ -1352,7 +1392,7 @@ export class AppCoordinator {
       // a storage snapshot captured during a previous account switch.
       this.pendingStorageRestoreScript = '';
       this.rebuildDocumentStartScripts();
-      this.webMountKey = this.buildMountKey();
+      this.remountWebHost();
     }
     this.toast('美区指纹已保存并应用');
     this.publish();
@@ -1375,7 +1415,7 @@ export class AppCoordinator {
       // a storage snapshot captured during a previous account switch.
       this.pendingStorageRestoreScript = '';
       this.rebuildDocumentStartScripts();
-      this.webMountKey = this.buildMountKey();
+      this.remountWebHost();
     }
     this.toast('已生成新的美区移动指纹');
     this.publish();
@@ -1417,7 +1457,7 @@ export class AppCoordinator {
       // replay, rebuild the document-start scripts and remount the web host.
       this.pendingStorageRestoreScript = '';
       this.rebuildDocumentStartScripts();
-      this.webMountKey = this.buildMountKey();
+      this.remountWebHost();
     }
     this.refreshProfiles();
     this.toast('账号会话已清空');
@@ -2042,6 +2082,11 @@ export class AppCoordinator {
     this.publish();
     try {
       const next: ChainAdvancedConfig = this.cloneChainConfig(config);
+      // Webshare HTTP credentials are routinely copy-pasted with a trailing
+      // space/newline. Trim ONCE here so the persisted config, the mihomo
+      // basic-auth header and buildChainInjection() all see the exact same
+      // username; the secret itself is never trimmed (spaces are legal).
+      next.landing.username = normalizeLandingUsername(next.landing.username);
       // P2-APP-3: an enabled chain with an incomplete landing endpoint can
       // never boot; reject the save instead of persisting a config that the
       // fail-closed injection gate will refuse later.
@@ -2050,26 +2095,29 @@ export class AppCoordinator {
         this.toast(this.chainError);
         return;
       }
-      let plain: string = newPlainSecret;
-      // VLESS keeps its UUID in uuidOrSecretEncrypted; Trojan/HTTP/SOCKS5 keep
-      // the password in passwordEncrypted (the exact fields buildChainInjection
-      // decrypts, and the mapping existing persisted configs already use).
-      const vlessSecret: boolean = next.landing.protocol === LandingProtocol.VLESS;
-      if (plain.length === 0) {
-        plain = vlessSecret
-          ? next.landing.uuidOrSecretEncrypted : next.landing.passwordEncrypted;
-      }
-      if (plain.startsWith(HUKS_PAYLOAD_PREFIX)) {
-        plain = '';
-      }
-      if (plain.length > 0) {
-        const cipher: string = await CoreServices.vault.encryptString(plain);
-        if (vlessSecret) {
+      // Shared save plan (pure): an explicitly entered secret is ALWAYS
+      // re-encrypted into the protocol-appropriate field; an untouched edit
+      // (empty newPlainSecret) preserves the existing HUKS envelope 100%
+      // intact. Field mapping is identical to buildChainInjection().
+      const secretPlan: ChainSecretSavePlan = planChainSecretSave(next.landing.protocol,
+        newPlainSecret, next.landing.passwordEncrypted,
+        next.landing.uuidOrSecretEncrypted, HUKS_PAYLOAD_PREFIX);
+      if (secretPlan.plaintextToEncrypt.length > 0) {
+        const cipher: string = await CoreServices.vault.encryptString(secretPlan.plaintextToEncrypt);
+        if (secretPlan.targetField === ChainSecretField.UUID) {
           next.landing.uuidOrSecretEncrypted = cipher;
           // The draft may have mirrored plaintext into the unused field.
           next.landing.passwordEncrypted = '';
         } else {
           next.landing.passwordEncrypted = cipher;
+          next.landing.uuidOrSecretEncrypted = '';
+        }
+      } else if (secretPlan.clearUnusedPlaintextField) {
+        // Preserve the active HUKS envelope byte-for-byte, but never persist
+        // a plaintext secret in the field the active protocol does not read.
+        if (secretPlan.targetField === ChainSecretField.UUID) {
+          next.landing.passwordEncrypted = '';
+        } else {
           next.landing.uuidOrSecretEncrypted = '';
         }
       }
