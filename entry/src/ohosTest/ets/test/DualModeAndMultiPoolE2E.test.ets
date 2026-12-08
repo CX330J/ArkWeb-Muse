@@ -461,6 +461,145 @@ const YAML_B64: string =
   'c3QKICAgIHBvcnQ6IDQ0MwogICAgdXVpZDogMzMzMzMzMzMtMzMzMy00MzMzLTgzMzMtMzMzMzMzMzMzMzMzCiAg' +
   'ICB0bHM6IHRydWUK';
 
+/**
+ * P1-6 parity fixture (LF): block + inline flow proxy mappings, an inline
+ * flow group list AND a block group list, a `rule-providers:` block and a
+ * `rules:` list — i.e. every section `parseYaml` touches, in one body.
+ */
+const PARITY_YAML_LF: string =
+  'mixed-port: 7890\n' +
+  'allow-lan: false\n' +
+  'proxies:\n' +
+  '  - name: "🇭🇰 HK01"\n' +
+  '    type: vless\n' +
+  '    server: hk1.exampleairport.test\n' +
+  '    port: 443\n' +
+  '    uuid: 00000000-0000-4000-8000-000000000000\n' +
+  '    tls: true\n' +
+  '    reality-opts:\n' +
+  '      public-key: REDACTED-PUBLIC-KEY\n' +
+  '  - {name: SG-SS, type: ss, server: sg.bp.test, port: 8443, cipher: aes-128-gcm, ' +
+  'password: "p#1: x"}\n' +
+  '  - name: DIRECT\n' +
+  '    type: ss\n' +
+  '    server: bait.bp.test\n' +
+  '    port: 443\n' +
+  '    cipher: aes-128-gcm\n' +
+  '    password: bait\n' +
+  '  - name: 剩余流量：1TB\n' +
+  '    type: ss\n' +
+  '    server: ""\n' +
+  '    port: 0\n' +
+  'proxy-groups:\n' +
+  '  - name: Auto\n' +
+  '    type: url-test\n' +
+  '    proxies: ["🇭🇰 HK01", "SG-SS", DIRECT]\n' +
+  '  - name: Manual\n' +
+  '    type: select\n' +
+  '    proxies:\n' +
+  '      - SG-SS\n' +
+  '      - "🇭🇰 HK01"\n' +
+  'rule-providers:\n' +
+  '  reject:\n' +
+  '    type: http\n' +
+  '    behavior: domain\n' +
+  '    url: "https://rules.example.test/reject.yaml"\n' +
+  '    path: ./ruleset/reject.yaml\n' +
+  '    interval: 86400\n' +
+  'rules:\n' +
+  '  - DOMAIN-SUFFIX,muse.ai,Manual\n' +
+  '  - RULE-SET,reject,REJECT\n' +
+  '  - MATCH,Auto\n';
+
+/**
+ * P1-6 parity fixture: 5 nodes across 3 airports (duplicate display name
+ * across airports) with Go yaml.v3-style ZERO-INDENT group/rules lists.
+ */
+const PARITY_MULTI_AIRPORT_YAML: string =
+  'proxies:\n' +
+  '- name: "🇭🇰香港01"\n' +
+  '  type: vless\n' +
+  '  server: hk1.exampleairport.test\n' +
+  '  port: 443\n' +
+  '  uuid: 00000000-0000-4000-8000-000000000001\n' +
+  '  tls: true\n' +
+  '- name: "🇯🇵AWS-JP10 | ISP-Recommended"\n' +
+  '  type: vless\n' +
+  '  server: jp1.exampleairport.test\n' +
+  '  port: 443\n' +
+  '  uuid: 00000000-0000-4000-8000-000000000002\n' +
+  '  tls: true\n' +
+  '- name: "🇭🇰香港01"\n' +
+  '  type: trojan\n' +
+  '  server: hk2.example-airport.test\n' +
+  '  port: 443\n' +
+  '  password: fixture-trojan-pass\n' +
+  '  sni: exit.webshare.test\n' +
+  '- name: "🇸🇬新加坡01"\n' +
+  '  type: trojan\n' +
+  '  server: sg2.example-airport.test\n' +
+  '  port: 443\n' +
+  '  password: fixture-trojan-pass\n' +
+  '  sni: exit.webshare.test\n' +
+  '- name: "🇺🇸美国Trojan1"\n' +
+  '  type: trojan\n' +
+  '  server: us3.exampleairport2.test\n' +
+  '  port: 443\n' +
+  '  password: fixture-trojan-pass\n' +
+  '  sni: exit.webshare.test\n' +
+  'proxy-groups:\n' +
+  '- name: ExampleAirport Auto\n' +
+  '  type: url-test\n' +
+  '  proxies:\n' +
+  '  - "🇭🇰香港01"\n' +
+  '  - "🇯🇵AWS-JP10 | ISP-Recommended"\n' +
+  '- name: example-airport Auto\n' +
+  '  type: url-test\n' +
+  '  proxies:\n' +
+  '  - "🇭🇰香港01"\n' +
+  '  - "🇸🇬新加坡01"\n' +
+  '- name: Merge\n' +
+  '  type: select\n' +
+  '  proxies: ["🇭🇰香港01", "🇸🇬新加坡01", "🇺🇸美国Trojan1"]\n' +
+  'rules:\n' +
+  '- DOMAIN-SUFFIX,muse.ai,Merge\n' +
+  '- MATCH,Merge\n';
+
+/** JSON signature of a parsed node — every parser-owned field included. */
+function nodeSignature(node: ProxyNode): string {
+  return JSON.stringify(node);
+}
+
+/** JSON signature of a parsed group (name, type, members, now). */
+function groupSignature(group: ProxyGroup): string {
+  return JSON.stringify(group);
+}
+
+/**
+ * P1-6 parity assertion: `parseYaml(yaml)` must return bit-identical
+ * proxies, groups, ruleProviders and rules compared to the four individual
+ * section parsers (which now split the body themselves as thin wrappers).
+ */
+function expectParseYamlParity(yaml: string): ParsedSubscriptionData {
+  const combined: ParsedSubscriptionData = SubscriptionLoader.parseYaml(yaml);
+  const proxies: Array<ProxyNode> = SubscriptionLoader.parseProxies(yaml);
+  const groups: Array<ProxyGroup> = SubscriptionLoader.parseGroups(yaml);
+  const ruleProviders: Array<string> = SubscriptionLoader.parseRuleProviders(yaml);
+  const rules: Array<string> = SubscriptionLoader.parseRules(yaml);
+
+  expect(combined.proxies.length).assertEqual(proxies.length);
+  for (let i = 0; i < proxies.length; i++) {
+    expect(nodeSignature(combined.proxies[i])).assertEqual(nodeSignature(proxies[i]));
+  }
+  expect(combined.groups.length).assertEqual(groups.length);
+  for (let i = 0; i < groups.length; i++) {
+    expect(groupSignature(combined.groups[i])).assertEqual(groupSignature(groups[i]));
+  }
+  expect(JSON.stringify(combined.ruleProviders)).assertEqual(JSON.stringify(ruleProviders));
+  expect(JSON.stringify(combined.rules)).assertEqual(JSON.stringify(rules));
+  return combined;
+}
+
 // ------------------------------------------------------------------ suites
 
 export default function dualModeAndMultiPoolE2ETest() {
@@ -1342,6 +1481,82 @@ export default function dualModeAndMultiPoolE2ETest() {
         const direct: ProxyGateView = computeProxyGateView(true, false,
           snapshotOf(ProxyRuntimeState.IDLE, ProxyMode.DIRECT, false, ''), ProxyMode.DIRECT);
         expect(direct.ready).assertTrue();
+      });
+    });
+
+    // ======================================================================
+    // 6. Single-split parseYaml parity (P1-6)
+    // ======================================================================
+    describe('singleSplitParseYamlParity', () => {
+      it('matchesSectionParsersOnLfYaml', 0, () => {
+        const combined: ParsedSubscriptionData = expectParseYamlParity(PARITY_YAML_LF);
+        // Non-vacuous: every section produced content on both paths.
+        expect(combined.proxies.length).assertEqual(2);
+        expect(combined.groups.length).assertEqual(2);
+        expect(combined.ruleProviders.length).assertEqual(6);
+        expect(combined.rules.length).assertEqual(3);
+        // Spot-check that the combined result carries the same semantics the
+        // individual parsers are expected to produce.
+        expect(combined.proxies[0].name).assertEqual('🇭🇰 HK01');
+        expect(combined.proxies[1].name).assertEqual('SG-SS');
+        expect(combined.groups[0].members.indexOf('DIRECT')).assertEqual(-1);
+        expect(combined.rules[1]).assertEqual('RULE-SET,reject,REJECT');
+      });
+
+      it('matchesSectionParsersOnCrlfYaml', 0, () => {
+        // CRLF bodies are common from Windows-hosted airport backends: the
+        // single-split path must stay bit-identical to the per-section path.
+        const crlf: string = PARITY_YAML_LF.split('\n').join('\r\n');
+        const combined: ParsedSubscriptionData = expectParseYamlParity(crlf);
+        expect(combined.proxies.length).assertEqual(2);
+        expect(combined.groups.length).assertEqual(2);
+        expect(combined.ruleProviders.length).assertEqual(6);
+        expect(combined.rules.length).assertEqual(3);
+        expect(combined.proxies[0].server).assertEqual('hk1.exampleairport.test');
+        expect(combined.proxies[0].port).assertEqual(443);
+      });
+
+      it('matchesSectionParsersOnEmptyAndCommentOnlySections', 0, () => {
+        const yaml: string =
+          '# comment-only subscription\n' +
+          'mixed-port: 7890\n' +
+          '\n' +
+          'proxies:\n' +
+          '\n' +
+          'proxy-groups:\n' +
+          '  # no groups today\n' +
+          '\n' +
+          'rule-providers:\n' +
+          '\n' +
+          'rules:\n';
+        const combined: ParsedSubscriptionData = expectParseYamlParity(yaml);
+        expect(combined.proxies.length).assertEqual(0);
+        expect(combined.groups.length).assertEqual(0);
+        expect(combined.ruleProviders.length).assertEqual(0);
+        expect(combined.rules.length).assertEqual(0);
+      });
+
+      it('matchesSectionParsersOnMultiAirportZeroIndentYaml', 0, () => {
+        const combined: ParsedSubscriptionData =
+          expectParseYamlParity(PARITY_MULTI_AIRPORT_YAML);
+        expect(combined.proxies.length).assertEqual(5);
+        expect(combined.groups.length).assertEqual(3);
+        expect(combined.rules.length).assertEqual(2);
+        // Same display name from two airports survives parse on both paths;
+        // merge-time disambiguation is a separate stage.
+        expect(combined.proxies[0].name).assertEqual('🇭🇰香港01');
+        expect(combined.proxies[2].name).assertEqual('🇭🇰香港01');
+        expect(combined.proxies[2].server).assertEqual('hk2.example-airport.test');
+        expect(combined.groups[0].members.length).assertEqual(2);
+        expect(combined.groups[2].members.length).assertEqual(3);
+      });
+
+      it('parseYamlIsDeterministicAcrossRepeatedCalls', 0, () => {
+        const first: ParsedSubscriptionData =
+          SubscriptionLoader.parseYaml(PARITY_MULTI_AIRPORT_YAML);
+        const second: ParsedSubscriptionData =
+          SubscriptionLoader.parseYaml(PARITY_MULTI_AIRPORT_YAML);
+        expect(JSON.stringify(first)).assertEqual(JSON.stringify(second));
       });
     });
   });

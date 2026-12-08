@@ -11,8 +11,10 @@
  *   B4  emitter leak: the dialog stores the exact listener references returned
  *       by emitter.on and passes the SAME references to emitter.off in
  *       aboutToDisappear (no fresh arrow functions).
- *   B9  OOM: streamCopyFile copies in 64 KB chunks via openSync/readSync/
- *       writeSync — the whole file is never held in RAM.
+ *   B9  OOM: streamCopyFile copies in 64 KB chunks via the ASYNC
+ *       fileIo.open/read/write APIs — the whole file is never held in RAM
+ *       and the UI/JS thread never blocks on disk I/O while saving
+ *       50–100 MB media downloads.
  *
  * WebDownloadCoordinator is bound per WebviewController via attachToController
  * and fully detach()able: no static globals, no leaked listeners.
@@ -98,8 +100,12 @@ export function sanitizeDownloadFileName(suggestedName: string, fallbackExt?: st
 
 /**
  * Streaming chunked copy (B9). Reads `srcPath` in 64 KB buffers and writes to
- * the SAF `dstUri` returned by DocumentViewPicker.save(). Both descriptors are
- * always closed in `finally`, even on error paths.
+ * the SAF `dstUri` returned by DocumentViewPicker.save().
+ *
+ * Every descriptor operation uses the Promise-based `fileIo` API (verified
+ * API 26 `@ohos.file.fs`: open/read/write/close all return Promises), so the
+ * copy of a 50–100 MB media/artifact download never blocks the UI/JS thread.
+ * Both descriptors are always closed in `finally`, even on error paths.
  */
 export async function streamCopyFile(srcPath: string, dstUri: string): Promise<void> {
   let srcFd: number = -1;
@@ -107,9 +113,10 @@ export async function streamCopyFile(srcPath: string, dstUri: string): Promise<v
   let srcFile: fileIo.File | null = null;
   let dstFile: fileIo.File | null = null;
   try {
-    srcFile = fileIo.openSync(srcPath, fileIo.OpenMode.READ_ONLY);
+    srcFile = await fileIo.open(srcPath, fileIo.OpenMode.READ_ONLY);
     srcFd = srcFile.fd;
-    dstFile = fileIo.openSync(dstUri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+    dstFile = await fileIo.open(dstUri,
+      fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
     dstFd = dstFile.fd;
     // One 64 KB buffer reused for the whole copy: the final partial chunk is
     // written with an explicit `length` instead of slicing a fresh ArrayBuffer
@@ -117,11 +124,11 @@ export async function streamCopyFile(srcPath: string, dstUri: string): Promise<v
     const buffer: ArrayBuffer = new ArrayBuffer(COPY_CHUNK_SIZE);
     let finished: boolean = false;
     while (!finished) {
-      const readLen: number = fileIo.readSync(srcFd, buffer);
+      const readLen: number = await fileIo.read(srcFd, buffer);
       if (readLen <= 0) {
         break;
       }
-      fileIo.writeSync(dstFd, buffer, { length: readLen });
+      await fileIo.write(dstFd, buffer, { length: readLen });
       if (readLen < COPY_CHUNK_SIZE) {
         finished = true;
       }
@@ -133,14 +140,14 @@ export async function streamCopyFile(srcPath: string, dstUri: string): Promise<v
   } finally {
     if (srcFile !== null) {
       try {
-        fileIo.closeSync(srcFile);
+        await fileIo.close(srcFile);
       } catch (err) {
         CoreServices.logger.warn(TAG, 'close src failed: ' + describeCatchError(err));
       }
     }
     if (dstFile !== null) {
       try {
-        fileIo.closeSync(dstFile);
+        await fileIo.close(dstFile);
       } catch (err) {
         CoreServices.logger.warn(TAG, 'close dst failed: ' + describeCatchError(err));
       }

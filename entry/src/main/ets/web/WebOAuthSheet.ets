@@ -38,7 +38,14 @@
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { appLogger } from '../core/logging/SafeLogger';
+import {
+  DisplaySync120HzBooster,
+  FRAME_BOOST_FLING_MS,
+  isFrameBoostReleaseTouch,
+  shouldRearmFrameBoost
+} from '../core/performance/FrameRateHelper';
 import { getPalette } from '../ui/theme/DesignTokens';
+import { FRAME_BOOST_IDLE_MS, shouldUpdateProgressBar } from './MuseWebHost';
 import {
   buildProxyGateBlockedResponse,
   buildScrollSmoothnessScript,
@@ -141,6 +148,20 @@ export struct WebOAuthSheet {
   private attached: boolean = false;
   /** A popup load was deferred because the gate was closed at attach time. */
   private deferredLoadPending: boolean = false;
+  /** Set once the sheet leaves the tree; a disposed booster never re-arms. */
+  private disposed: boolean = false;
+
+  // ---- 120 Hz touch window (same policy as MuseWebHost) ----
+  /**
+   * Shared lifecycle-safe 120 Hz pump (`FrameRateHelper`). Every touch sample
+   * re-arms its idle timeout; the booster relaxes itself as soon as the
+   * gesture stops, so a static OAuth page never burns battery.
+   */
+  private frameBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
+  /** Set once displaySync is unavailable (previewer / engine refusal). */
+  private frameBoostUnavailable: boolean = false;
+  /** Wall-clock timestamp of the last forwarded boost arm (0 = none yet). */
+  private lastFrameBoostArmMs: number = 0;
 
   private themeBg(): string {
     return this.isDark ? '#171717' : '#FFFFFF';
@@ -159,6 +180,10 @@ export struct WebOAuthSheet {
   }
 
   aboutToDisappear(): void {
+    this.disposed = true;
+    // Always drop the 120 Hz request and its idle timer: a detached sheet
+    // must never keep the panel at 120 Hz while the user reads statically.
+    this.frameBooster.dispose();
     if (this.attached) {
       try {
         this.popupController.stop();
@@ -167,6 +192,32 @@ export struct WebOAuthSheet {
       }
     }
     this.attached = false;
+  }
+
+  /**
+   * Arm the 120 Hz window from a hot `<Web>` `onTouch` sample (parity with
+   * MuseWebHost): Down/Up/Cancel arm immediately, Move samples inside the
+   * 250 ms coalescing window are swallowed, and Up/Cancel get the longer
+   * inertial-fling budget. No @State write and no allocation on the hot path;
+   * the engine clamps the request to the panel's real capability.
+   */
+  private armFrameRateBoost(touchKind: number): void {
+    if (this.frameBoostUnavailable || this.disposed) {
+      return;
+    }
+    const nowMs: number = Date.now();
+    if (!shouldRearmFrameBoost(touchKind, this.lastFrameBoostArmMs, nowMs)) {
+      return;
+    }
+    this.lastFrameBoostArmMs = nowMs;
+    const budgetMs: number = isFrameBoostReleaseTouch(touchKind)
+      ? FRAME_BOOST_FLING_MS
+      : FRAME_BOOST_IDLE_MS;
+    this.frameBooster.boostFor(budgetMs);
+    if (!this.frameBooster.isRunning()) {
+      // Previewer or an engine without DisplaySync: never retry per move.
+      this.frameBoostUnavailable = true;
+    }
   }
 
   /** Compact display host, e.g. https://accounts.google.com/o/oauth2 → accounts.google.com. */
@@ -499,7 +550,13 @@ export struct WebOAuthSheet {
             }
           })
           .onProgressChange((event: OnProgressChangeEvent) => {
-            this.progress = event.newProgress;
+            // P2-5: onProgressChange fires 20–40 times per OAuth redirect;
+            // repaint the 2vp bar only on 0/100, a regression or an >= 8 %
+            // step (same coalescer as the main host) so a login redirect
+            // stops triggering redundant full-sheet rebuilds.
+            if (shouldUpdateProgressBar(this.progress, event.newProgress)) {
+              this.progress = event.newProgress;
+            }
           })
           .onPageBegin((event: OnPageBeginEvent) => {
             this.pageTitle = '';
@@ -604,6 +661,12 @@ export struct WebOAuthSheet {
             } catch (err) {
               appLogger.warn(TAG, 'deny failed: ' + describeCatchError(err));
             }
+          })
+          // --- 120 Hz interaction window (zero-IPC, touch-driven) ---
+          // `.onScroll` is deliberately NOT wired (per-frame ArkWeb→ArkTS
+          // IPC); the window is derived from coalesced touch samples instead.
+          .onTouch((event: TouchEvent): void => {
+            this.armFrameRateBoost(event.type);
           })
 
         // ---- Fail-closed overlay (gate closed / load failed) ----

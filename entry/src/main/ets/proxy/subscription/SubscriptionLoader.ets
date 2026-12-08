@@ -1157,9 +1157,12 @@ function normalizeBlock(block: Array<string>): Array<string> {
   return out;
 }
 
-/** Slice all lines under a top-level key until the next top-level key. */
-function sliceTopLevel(yaml: string, key: string): Array<string> {
-  const lines: Array<string> = yaml.split('\n');
+/**
+ * Slice all lines under a top-level key until the next top-level key.
+ * Takes the ALREADY-SPLIT line array so a full subscription YAML is split
+ * exactly once (P1-6) instead of once per parsed section.
+ */
+function sliceTopLevel(lines: Array<string>, key: string): Array<string> {
   const out: Array<string> = [];
   let inside: boolean = false;
   for (let i = 0; i < lines.length; i++) {
@@ -1383,21 +1386,25 @@ export class SubscriptionLoader {
 
   /** Parse final mihomo YAML into the strict ParsedSubscriptionData model. */
   static parseYaml(yaml: string): ParsedSubscriptionData {
-    const proxies: Array<ProxyNode> = SubscriptionLoader.parseProxies(yaml);
-    const groups: Array<ProxyGroup> = SubscriptionLoader.parseGroups(yaml);
-    const ruleProviders: Array<string> = SubscriptionLoader.parseRuleProviders(yaml);
-    const rules: Array<string> = SubscriptionLoader.parseRules(yaml);
+    // P1-6: split the (200–500 KB) subscription YAML exactly ONCE and feed
+    // the SAME line array to every section parser — previously each of the
+    // four public parsers re-split the whole body on every cold start.
+    const lines: Array<string> = yaml.split('\n');
     return {
-      proxies: proxies,
-      groups: groups,
-      ruleProviders: ruleProviders,
-      rules: rules
+      proxies: SubscriptionLoader.parseProxiesFromLines(lines),
+      groups: SubscriptionLoader.parseGroupsFromLines(lines),
+      ruleProviders: SubscriptionLoader.parseRuleProvidersFromLines(lines),
+      rules: SubscriptionLoader.parseRulesFromLines(lines)
     };
   }
 
   /** Parse the `proxies:` section into strict ProxyNode models. */
   static parseProxies(yaml: string): Array<ProxyNode> {
-    const seg: Array<string> = sliceTopLevel(yaml, 'proxies');
+    return SubscriptionLoader.parseProxiesFromLines(yaml.split('\n'));
+  }
+
+  private static parseProxiesFromLines(lines: Array<string>): Array<ProxyNode> {
+    const seg: Array<string> = sliceTopLevel(lines, 'proxies');
     const blocks: Array<Array<string>> = splitYamlList(seg);
     const nodes: Array<ProxyNode> = [];
     for (let i = 0; i < blocks.length; i++) {
@@ -1482,7 +1489,11 @@ export class SubscriptionLoader {
 
   /** Parse the `proxy-groups:` section into strict ProxyGroup models. */
   static parseGroups(yaml: string): Array<ProxyGroup> {
-    const seg: Array<string> = sliceTopLevel(yaml, 'proxy-groups');
+    return SubscriptionLoader.parseGroupsFromLines(yaml.split('\n'));
+  }
+
+  private static parseGroupsFromLines(lines: Array<string>): Array<ProxyGroup> {
+    const seg: Array<string> = sliceTopLevel(lines, 'proxy-groups');
     const blocks: Array<Array<string>> = splitYamlList(seg);
     const groups: Array<ProxyGroup> = [];
     for (let i = 0; i < blocks.length; i++) {
@@ -1579,7 +1590,10 @@ export class SubscriptionLoader {
    * provider definitions to reach the kernel verbatim.
    */
   static parseRuleProviders(yaml: string): Array<string> {
-    const lines: Array<string> = yaml.split('\n');
+    return SubscriptionLoader.parseRuleProvidersFromLines(yaml.split('\n'));
+  }
+
+  private static parseRuleProvidersFromLines(lines: Array<string>): Array<string> {
     const out: Array<string> = [];
     let inside: boolean = false;
     let baseIndent: number = -1;
@@ -1609,7 +1623,11 @@ export class SubscriptionLoader {
 
   /** Parse the `rules:` section into raw rule strings. */
   static parseRules(yaml: string): Array<string> {
-    const seg: Array<string> = sliceTopLevel(yaml, 'rules');
+    return SubscriptionLoader.parseRulesFromLines(yaml.split('\n'));
+  }
+
+  private static parseRulesFromLines(lines: Array<string>): Array<string> {
+    const seg: Array<string> = sliceTopLevel(lines, 'rules');
     const rules: Array<string> = [];
     for (let i = 0; i < seg.length; i++) {
       const t: string = seg[i].trim();
