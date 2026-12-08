@@ -14,8 +14,6 @@
 import {
   ChainAdvancedConfig,
   NodeFilterConfig,
-  NodePuritySnapshot,
-  PuritySourceSample,
   RegionTier,
   ScoreWeights
 } from '../../contracts/ProxyContracts';
@@ -184,7 +182,6 @@ export interface CompositeScoreResult {
 
 const UNKNOWN_PURITY = 30;
 const LOW_CONFIDENCE_CAP = 65;
-const STALE_CAP = 50;
 
 /** Default 9 weights (sum 100) — `pw2-desktop-preferences.lua:11`. */
 export function defaultScoreWeights(): ScoreWeights {
@@ -391,58 +388,6 @@ export function updateReputationState(prev: ReputationState, report: ReputationR
   state.lastEvidenceKey = report.evidenceKey;
   state.lastSampleAt = report.atSec > 0 ? report.atSec : nowSec;
   return state;
-}
-
-/**
- * Derive a composite snapshot from per-source samples (convenience used by
- * the screening pipeline): unknown purity stays 30, stale samples are capped
- * at 50 (older-scorer semantics preserved for ranking).
- */
-export function snapshotComposite(nodeName: string, exitIp: string, ipure?: PuritySourceSample,
-  ipcece?: PuritySourceSample, healthScore?: number, nowSec?: number): NodePuritySnapshot {
-  let ipureVal = 30;
-  let ipceceVal = 30;
-  if (ipure !== undefined && ipure.purity > 0) {
-    ipureVal = ipure.purity;
-    const age = (nowSec !== undefined ? nowSec : ipure.checkedAt) - ipure.checkedAt;
-    if (age > 10800) {
-      ipureVal = Math.min(ipureVal, STALE_CAP);
-    }
-  }
-  if (ipcece !== undefined && ipcece.purity > 0) {
-    ipceceVal = ipcece.purity;
-    const age = (nowSec !== undefined ? nowSec : ipcece.checkedAt) - ipcece.checkedAt;
-    if (age > 86400) {
-      ipceceVal = Math.min(ipceceVal, STALE_CAP);
-    }
-  }
-  const input: CompositeScoreInput = {
-    avgDelayMs: 99,
-    reliability: 0.9,
-    ipurePurity: ipureVal,
-    ipcecePurity: ipceceVal,
-    ipureComplete: ipure !== undefined && ipure.complete,
-    ipceceComplete: ipcece !== undefined && ipcece.complete,
-    ai: 0,
-    social: 0,
-    streaming: 0,
-    gaming: 0,
-    ecommerce: 0,
-    email: 0
-  };
-  const result = computeCompositeScore(input, defaultScoreWeights(), false);
-  const snapshot: NodePuritySnapshot = {
-    nodeName: nodeName,
-    exitIp: exitIp,
-    ipure: ipure,
-    ipcece: ipcece,
-    compositeScore: result.score,
-    healthScore: healthScore !== undefined ? healthScore : 0,
-    museReachable: false,
-    isolated: false,
-    evaluatedAt: nowSec !== undefined ? nowSec : 0
-  };
-  return snapshot;
 }
 
 /** Preferred-tier ordering helper for planning (US → JP → SG → others). */

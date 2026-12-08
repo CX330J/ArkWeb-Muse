@@ -352,13 +352,3 @@ export const PROFILE_ACCENT_PALETTE: Array<string> = [
   '#4F46E5',
   '#DB2777'
 ];
-
-/** Pick an accent color by account slot index (wraps around). */
-export function getAccentColorForSlot(slotIndex: number): string {
-  const len: number = PROFILE_ACCENT_PALETTE.length;
-  let idx: number = slotIndex % len;
-  if (idx < 0) {
-    idx = idx + len;
-  }
-  return PROFILE_ACCENT_PALETTE[idx];
-}

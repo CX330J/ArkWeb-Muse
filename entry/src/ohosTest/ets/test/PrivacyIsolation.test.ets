@@ -19,16 +19,25 @@ import { describe, it, expect } from '@ohos/hypium';
 import {
   buildIndexedDbAndCachePurgeScript,
   buildPurgeCompletionPollScript,
+  buildStorageRestoreScript,
   SessionIsolator
 } from '../../../main/ets/profiles/SessionIsolator';
+import { escapeJsStringLiteral } from '../../../main/ets/fingerprint/FingerprintScriptBuilder';
 import {
   IProfileRepository,
   MobileUsFingerprint,
   MuseAccountProfile,
   ProfileVaultPayload,
+  StorageSnapshot,
   UsTimezoneId
 } from '../../../main/ets/contracts/ProfileContracts';
 import { ILogger } from '../../../main/ets/contracts/CoreContracts';
+
+/**
+ * One literal backslash, built without a source-level escape sequence so the
+ * assertion strings survive any editor/tool escaping of `\\`.
+ */
+const BACKSLASH: string = String.fromCodePoint(0x5C);
 
 /**
  * Minimal IProfileRepository stub: sanitizeWebSandbox() never touches the
@@ -222,6 +231,77 @@ export default function privacyIsolationTest() {
         // 2.5 s cap + generous slack; never an infinite wait.
         expect(elapsed < 6000).assertTrue();
         expect(calls >= 2).assertTrue();
+      });
+    });
+
+    /**
+     * The restore script embeds captured storage keys/values inside
+     * single-quoted JS literals. It must reuse the shared
+     * `escapeJsStringLiteral()` (single source of truth with the fingerprint
+     * builder) so hostile values can never break out of the literal, close
+     * the surrounding `<script>` tag, or inject raw control characters.
+     */
+    describe('storageRestoreScriptEscaping', () => {
+      it('escapesQuotesBackslashesAndAngleBrackets', 0, () => {
+        const snap: StorageSnapshot = {
+          origin: 'https://muse.ai',
+          localStorage: [{ key: 'k' + String.fromCodePoint(0x22) + '1', value: '</script><b>' }],
+          sessionStorage: [{ key: 'it' + String.fromCodePoint(0x27) + 's', value: 'a' + BACKSLASH + 'b' }],
+          capturedAt: 1
+        };
+        const js: string = buildStorageRestoreScript(snap);
+        // Double / single quotes are backslash-escaped.
+        expect(js.indexOf(BACKSLASH + '"1')).assertLargerOrEqual(0);
+        expect(js.indexOf('it' + BACKSLASH + "'s")).assertLargerOrEqual(0);
+        // Angle brackets become unicode escapes: no literal script-close tag survives.
+        expect(js.indexOf(BACKSLASH + 'u003Cb' + BACKSLASH + 'u003E')).assertLargerOrEqual(0);
+        expect(js.indexOf('</script>')).assertEqual(-1);
+        // A literal backslash is doubled.
+        expect(js.indexOf('a' + BACKSLASH + BACKSLASH + 'b')).assertLargerOrEqual(0);
+      });
+
+      it('escapesNewlinesTabsAndControlCharacters', 0, () => {
+        const snap: StorageSnapshot = {
+          origin: '',
+          localStorage: [{
+            key: 'n',
+            value: 'l1' + String.fromCodePoint(0x0A) + 'l2'
+              + String.fromCodePoint(0x0D) + String.fromCodePoint(0x09) + 't'
+          }],
+          sessionStorage: [{
+            key: 'c',
+            value: String.fromCodePoint(0x01) + String.fromCodePoint(0x1F)
+          }],
+          capturedAt: 2
+        };
+        const js: string = buildStorageRestoreScript(snap);
+        // \n / \r / \t become two-character escape sequences.
+        expect(js.indexOf('l1' + BACKSLASH + 'nl2' + BACKSLASH + 'r'
+          + BACKSLASH + 'tt')).assertLargerOrEqual(0);
+        // No raw control characters leak into the emitted JS.
+        expect(js.indexOf(String.fromCodePoint(0x01))).assertEqual(-1);
+        expect(js.indexOf(String.fromCodePoint(0x1F))).assertEqual(-1);
+        expect(js.indexOf(String.fromCodePoint(0x0A))).assertEqual(-1);
+        // Sub-0x20 code units are emitted as lowercase \u00XX escapes.
+        expect(js.indexOf(BACKSLASH + 'u0001')).assertLargerOrEqual(0);
+        expect(js.indexOf(BACKSLASH + 'u001f')).assertLargerOrEqual(0);
+      });
+
+      it('matchesUnifiedEscapeJsStringLiteralOutput', 0, () => {
+        // A single hostile payload covering every escaped class.
+        const hostile: string = String.fromCodePoint(0x22) + String.fromCodePoint(0x27)
+          + String.fromCodePoint(0x3C) + String.fromCodePoint(0x3E) + BACKSLASH
+          + String.fromCodePoint(0x0A) + String.fromCodePoint(0x0D)
+          + String.fromCodePoint(0x09) + String.fromCodePoint(0x02);
+        const snap: StorageSnapshot = {
+          origin: '',
+          localStorage: [{ key: 'hostile', value: hostile }],
+          sessionStorage: [],
+          capturedAt: 3
+        };
+        const js: string = buildStorageRestoreScript(snap);
+        // The embedded form is exactly the shared escaper's output.
+        expect(js.indexOf(escapeJsStringLiteral(hostile))).assertLargerOrEqual(0);
       });
     });
   });

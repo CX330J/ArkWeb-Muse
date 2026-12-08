@@ -16,6 +16,7 @@
 
 import { webview } from '@kit.ArkWeb';
 import { ILogger } from '../contracts/CoreContracts';
+import { escapeJsStringLiteral } from '../fingerprint/FingerprintScriptBuilder';
 import {
   CookieRecord,
   IProfileRepository,
@@ -111,41 +112,6 @@ export function buildStorageCaptureJs(): string {
     + 'return JSON.stringify({origin:"",localStorage:[],sessionStorage:[],capturedAt:Date.now()});'
     + '}'
     + '})();';
-}
-
-/** Escapes a string for embedding inside a single-quoted JS literal. */
-function escapeForJs(raw: string): string {
-  let out: string = '';
-  for (let i = 0; i < raw.length; i++) {
-    const ch: string = raw.charAt(i);
-    const code: number = raw.charCodeAt(i);
-    if (ch === '\\') {
-      out = out + '\\\\';
-    } else if (ch === '\'') {
-      out = out + '\\\'';
-    } else if (ch === '"') {
-      out = out + '\\"';
-    } else if (ch === '\n') {
-      out = out + '\\n';
-    } else if (ch === '\r') {
-      out = out + '\\r';
-    } else if (ch === '\t') {
-      out = out + '\\t';
-    } else if (ch === '<') {
-      out = out + '\\u003C';
-    } else if (ch === '>') {
-      out = out + '\\u003E';
-    } else if (code < 0x20) {
-      let hex: string = code.toString(16);
-      while (hex.length < 4) {
-        hex = '0' + hex;
-      }
-      out = out + '\\u' + hex;
-    } else {
-      out = out + ch;
-    }
-  }
-  return out;
 }
 
 /**
@@ -254,21 +220,21 @@ export function buildStorageRestoreGuardKey(snapshot: StorageSnapshot): string {
  * and every subsequent document (reload / navigation) returns immediately.
  */
 export function buildStorageRestoreScript(snapshot: StorageSnapshot): string {
-  const origin: string = escapeForJs(snapshot.origin);
-  const guardKey: string = escapeForJs(buildStorageRestoreGuardKey(snapshot));
+  const origin: string = escapeJsStringLiteral(snapshot.origin);
+  const guardKey: string = escapeJsStringLiteral(buildStorageRestoreGuardKey(snapshot));
   let items: string = '';
   let count: number = 0;
   for (let i = 0; i < snapshot.localStorage.length; i++) {
     const e: StorageEntry = snapshot.localStorage[i];
     items = items + 'L[' + count.toString() + ']=["'
-      + escapeForJs(e.key) + '","' + escapeForJs(e.value) + '"];';
+      + escapeJsStringLiteral(e.key) + '","' + escapeJsStringLiteral(e.value) + '"];';
     count++;
   }
   let scount: number = 0;
   for (let i = 0; i < snapshot.sessionStorage.length; i++) {
     const e: StorageEntry = snapshot.sessionStorage[i];
     items = items + 'S[' + scount.toString() + ']=["'
-      + escapeForJs(e.key) + '","' + escapeForJs(e.value) + '"];';
+      + escapeJsStringLiteral(e.key) + '","' + escapeJsStringLiteral(e.value) + '"];';
     scount++;
   }
   return '(function(){'
@@ -326,7 +292,7 @@ function newPurgeToken(): string {
  */
 export function buildIndexedDbAndCachePurgeScript(token?: string): string {
   const rawToken: string = (token !== undefined && token.length > 0) ? token : newPurgeToken();
-  const safeToken: string = escapeForJs(rawToken);
+  const safeToken: string = escapeJsStringLiteral(rawToken);
   return '(function(){'
     + 'var KEY="__musePurge_' + safeToken + '";'
     + 'try{window[KEY]="pending";}catch(e){}'
@@ -397,7 +363,7 @@ export function buildIndexedDbAndCachePurgeScript(token?: string): string {
  * or `''` (page gone / key never created).
  */
 export function buildPurgeCompletionPollScript(token: string): string {
-  const safeToken: string = escapeForJs(token);
+  const safeToken: string = escapeJsStringLiteral(token);
   return '(function(){try{return String(window["__musePurge_' + safeToken + '"]||"");}'
     + 'catch(e){return "";}})();';
 }

@@ -213,19 +213,3 @@ export function validateChainPool(ctx: ChainValidationContext): Array<ChainValid
   }
   return issues;
 }
-
-/**
- * Validate a single transit proxy's YAML lines for name/dialer-proxy
- * integrity (used when importing external lines into the pool).
- */
-export function validateTransitLines(lines: Array<string>, expectedName: string): Array<ChainValidationIssue> {
-  const issues: Array<ChainValidationIssue> = [];
-  const name = yamlScalar(lines, 'name');
-  if (name.length === 0) {
-    issues.push(issue(ISSUE_LANDING_INVALID, expectedName, 'transit proxy has no name'));
-  }
-  if (hasDialerProxy(lines)) {
-    issues.push(issue(ISSUE_DEPTH_3, name.length > 0 ? name : expectedName, 'transit proxy is itself chained'));
-  }
-  return issues;
-}
