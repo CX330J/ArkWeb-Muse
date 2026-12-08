@@ -8,6 +8,10 @@
  * 2. 1st tap expands the capsule to a content-hugging 42vp row (auto width,
  *    capped at 140vp), revealing the ringed badge, a concise account name
  *    ("Muse 1" / "Muse 2" / "无痕"), the live route summary and a chevron.
+ *    The row MIRRORS per dock side so the badge always sits on the inward
+ *    tip (where the collapsed circle lives):
+ *      right → [badge] [name / mode] [❯] | screen wall
+ *      left  → screen wall | [❮] [name / mode] [badge]
  *    It auto-collapses after 3500ms if untouched.
  * 3. 2nd tap (while expanded) cancels the timer, collapses the capsule and
  *    opens the Control Hub.
@@ -384,6 +388,16 @@ export struct EdgeControlPill {
     return right;
   }
 
+  /** Side-aware inner padding: the wall chevron keeps the same breathing room. */
+  private expandedPadding(): Padding {
+    if (this.dockSide === PILL_SIDE_LEFT) {
+      const left: Padding = { left: 10, right: 8 };
+      return left;
+    }
+    const right: Padding = { left: 8, right: 10 };
+    return right;
+  }
+
   private pillSurfaceColor(): string {
     // Clean solid high-opacity surface in both themes (no blur, no glow).
     if (this.isDark) {
@@ -468,47 +482,71 @@ export struct EdgeControlPill {
       '，代理状态 ' + proxyStateLabel(this.proxyState))
   }
 
+  /** Wall-side chevron: hugs the docked edge on both sides. */
+  @Builder
+  private wallChevron() {
+    Text(this.dockSide === PILL_SIDE_LEFT ? '❮' : '❯')
+      .fontSize(12)
+      .fontWeight(WEIGHT_BOLD)
+      .fontColor(this.palette().textMuted)
+      .maxLines(1)
+  }
+
+  /**
+   * Account name + mode column. Alignment mirrors per dock side: the
+   * right-docked pill reads from the inward badge toward the wall (Start),
+   * the left-docked pill reads toward the inward badge (End).
+   */
+  @Builder
+  private pillTextColumn() {
+    Column() {
+      Text(formatPillLabel(this.activeProfileBadge, this.activeProfileName,
+        this.isIncognito))
+        .fontSize(12)
+        .fontWeight(WEIGHT_SEMI)
+        .lineHeight(16)
+        .fontColor(this.palette().textPrimary)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+      Row({ space: 4 }) {
+        // Subtle state dot: amber starting, red error, slate idle.
+        Circle()
+          .width(5)
+          .height(5)
+          .fill(pillRingColor(this.proxyState, this.proxyMode))
+        Text(pillModeSubtitle(this.proxyMode))
+          .fontSize(FONT_CAPTION)
+          .lineHeight(14)
+          .fontColor(this.palette().textSecondary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .alignItems(VerticalAlign.Center)
+    }
+    .alignItems(this.dockSide === PILL_SIDE_LEFT
+      ? HorizontalAlign.End : HorizontalAlign.Start)
+  }
+
   build() {
     Stack({ alignContent: Alignment.Center }) {
       if (this.expanded) {
-        // Expanded: ringed badge + account name + mode (+ status dot). No
-        // latency value ever appears here, so heartbeat samples never repaint.
+        // Expanded and mirrored per dock side. No latency value ever appears
+        // here, so heartbeat samples never repaint.
+        //   right → [badge] [name / mode] [❯] | wall
+        //   left  → wall | [❮] [name / mode] [badge]
         Row({ space: 8 }) {
-          this.badgeCircle()
-          Column() {
-            Text(formatPillLabel(this.activeProfileBadge, this.activeProfileName,
-              this.isIncognito))
-              .fontSize(12)
-              .fontWeight(WEIGHT_SEMI)
-              .lineHeight(16)
-              .fontColor(this.palette().textPrimary)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Row({ space: 4 }) {
-              // Subtle state dot: amber starting, red error, slate idle.
-              Circle()
-                .width(5)
-                .height(5)
-                .fill(pillRingColor(this.proxyState, this.proxyMode))
-              Text(pillModeSubtitle(this.proxyMode))
-                .fontSize(FONT_CAPTION)
-                .lineHeight(14)
-                .fontColor(this.palette().textSecondary)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
-            .alignItems(VerticalAlign.Center)
+          if (this.dockSide === PILL_SIDE_LEFT) {
+            this.wallChevron()
+            this.pillTextColumn()
+            this.badgeCircle()
+          } else {
+            this.badgeCircle()
+            this.pillTextColumn()
+            this.wallChevron()
           }
-          .alignItems(HorizontalAlign.Start)
-
-          Text(this.dockSide === PILL_SIDE_LEFT ? '❮' : '❯')
-            .fontSize(12)
-            .fontWeight(WEIGHT_BOLD)
-            .fontColor(this.palette().textMuted)
-            .maxLines(1)
         }
         .height(PILL_EXPANDED_HEIGHT_VP)
-        .padding({ left: 8, right: 10 })
+        .padding(this.expandedPadding())
         .alignItems(VerticalAlign.Center)
         .constraintSize({ maxWidth: PILL_EXPANDED_MAX_WIDTH_VP })
       } else {

@@ -716,7 +716,6 @@ export struct ProxyTabView {
         Column({ space: 8 }) {
           ToggleRow({
             label: '自动择优切换',
-            hint: '发现明显更快邻近节点时无感切换；断线容灾始终开启',
             isOn: this.autoSwitchEnabled,
             onToggle: (on: boolean) => {
               if (on === this.autoSwitchEnabled) {
