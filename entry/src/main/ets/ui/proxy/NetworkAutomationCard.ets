@@ -285,7 +285,7 @@ export struct NetworkAutomationCard {
       SegmentedBar({
         options: MATCH_SEGMENTS,
         selectedValue: this.formMatchMode,
-        barHeight: 36,
+        barHeight: 34,
         segmentFontSize: 12,
         onSelect: (value: string) => {
           this.formMatchMode = toMatchMode(value);
@@ -298,7 +298,7 @@ export struct NetworkAutomationCard {
       SegmentedBar({
         options: ACTION_SEGMENTS,
         selectedValue: this.formAction,
-        barHeight: 36,
+        barHeight: 34,
         segmentFontSize: 12,
         onSelect: (value: string) => {
           this.formAction = toAutoAction(value);
@@ -349,7 +349,7 @@ export struct NetworkAutomationCard {
   }
 
   build() {
-    Column({ space: 8 }) {
+    Column({ space: 6 }) {
       // ---- Header ---------------------------------------------------------
       Row({ space: 10 }) {
         Text('网络自动切换')
@@ -364,7 +364,8 @@ export struct NetworkAutomationCard {
       }
       .width('100%')
 
-      // Live network pill + resolved action (visible even when collapsed)
+      // Live network pill + resolved action + expand toggle on ONE row, so
+      // the collapsed card stays two rows tall instead of three.
       Row({ space: 8 }) {
         Text(this.livePillText())
           .fontSize(11)
@@ -385,20 +386,22 @@ export struct NetworkAutomationCard {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
+        } else {
+          Blank()
         }
+        Text(this.expanded ? '收起 ▴' : '展开 ▾')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ProxyUiColors.primary(isProxyUiDark()))
+          .padding({ left: 6, right: 2, top: 4, bottom: 4 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+          .onClick(() => {
+            this.expanded = !this.expanded;
+          })
+          .accessibilityText(this.expanded ? '收起网络自动切换设置' : '展开网络自动切换设置')
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
-
-      // Expand / collapse
-      Text(this.expanded ? '收起设置 ▲' : '展开设置 ▼')
-        .fontSize(12)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(ProxyUiColors.primary(isProxyUiDark()))
-        .padding({ top: 4, bottom: 4 })
-        .onClick(() => {
-          this.expanded = !this.expanded;
-        })
 
       if (this.expanded) {
         Divider()
@@ -418,7 +421,7 @@ export struct NetworkAutomationCard {
             SegmentedBar({
               options: ACTION_SEGMENTS,
               selectedValue: this.state.cellularAction,
-              barHeight: 36,
+              barHeight: 34,
               segmentFontSize: 12,
               onSelect: (value: string) => {
                 this.onBaseActionChange('cellular', toAutoAction(value));
@@ -447,7 +450,7 @@ export struct NetworkAutomationCard {
             SegmentedBar({
               options: ACTION_SEGMENTS,
               selectedValue: this.state.defaultWifiAction,
-              barHeight: 36,
+              barHeight: 34,
               segmentFontSize: 12,
               onSelect: (value: string) => {
                 this.onBaseActionChange('wifi', toAutoAction(value));
@@ -476,7 +479,7 @@ export struct NetworkAutomationCard {
             SegmentedBar({
               options: ACTION_SEGMENTS,
               selectedValue: this.state.offlineAction,
-              barHeight: 36,
+              barHeight: 34,
               segmentFontSize: 12,
               onSelect: (value: string) => {
                 this.onBaseActionChange('offline', toAutoAction(value));
@@ -573,7 +576,7 @@ export struct NetworkAutomationCard {
       }
     }
     .width('100%')
-    .padding(14)
+    .padding(12)
     .borderRadius(14)
     .backgroundColor(ProxyUiColors.card(isProxyUiDark()))
     .alignItems(HorizontalAlign.Start)

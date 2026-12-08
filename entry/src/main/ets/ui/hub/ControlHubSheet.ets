@@ -21,7 +21,6 @@ import {
   Palette,
   SPACE_XS,
   SPACE_SM,
-  SPACE_MD,
   SPACE_LG,
   RADIUS_LG,
   FONT_CAPTION,
@@ -43,6 +42,19 @@ export enum HubTab {
 
 /** Width threshold (vp) below which the hub renders as a bottom sheet. */
 const PHONE_BREAKPOINT_VP: number = 700;
+
+/** Muse home origin prefix (matches MUSE_HOME_URL / AppConfig). */
+const MUSE_HOME_ORIGIN: string = 'https://muse.ai';
+
+/**
+ * True when the header should offer the ⌂ home shortcut: any loaded page
+ * that is not the Muse home origin — e.g. the local
+ * `resource://rawfile/fp_selftest.html` self-test page.
+ */
+export function shouldShowHomeShortcut(currentUrl: string): boolean {
+  const url: string = currentUrl.trim();
+  return url.length > 0 && !url.toLowerCase().startsWith(MUSE_HOME_ORIGIN);
+}
 
 /** Small square icon button used in the hub header (compact 32vp target). */
 @Component
@@ -129,10 +141,19 @@ export struct ControlHubSheet {
     return this.isDark ? '#272D38' : '#FFFFFF';
   }
 
+  /** Subtle elevated-thumb shadow for the active tab in light mode only. */
+  private segmentShadow(active: boolean): ShadowOptions {
+    if (!active || this.isDark) {
+      return { radius: 0, color: '#00000000' };
+    }
+    return { radius: 6, color: '#14000000', offsetX: 0, offsetY: 2 };
+  }
+
   /**
    * Single crisp status line for the inset proxy bar. Idle/direct reads
-   * "直连"; running shows the routing mode + live delay; transitional and
-   * error states stay explicit. The old double label (mode pill + state
+   * "直连"; running shows the routing mode + live delay (or `已连接` when no
+   * delay has been measured yet, never a meaningless `0ms`); transitional
+   * and error states stay explicit. The old double label (mode pill + state
    * text) is intentionally gone.
    */
   private proxyStatusText(): string {
@@ -148,6 +169,10 @@ export struct ControlHubSheet {
     if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING ||
       this.proxySnapshot.mode === ProxyMode.DIRECT) {
       return '直连';
+    }
+    // An unmeasured delay must never render a meaningless `0ms`.
+    if (this.proxySnapshot.activeDelayMs <= 0) {
+      return this.proxySnapshot.mode === ProxyMode.CHAINED ? '链式 · 已连接' : '代理 · 已连接';
     }
     const delayText: string = Math.round(this.proxySnapshot.activeDelayMs).toString() + 'ms';
     if (this.proxySnapshot.mode === ProxyMode.CHAINED) {
@@ -202,6 +227,7 @@ export struct ControlHubSheet {
     .justifyContent(FlexAlign.Center)
     .borderRadius(8)
     .backgroundColor(tab === this.currentTab ? this.segmentActiveColor() : Color.Transparent)
+    .shadow(this.segmentShadow(tab === this.currentTab))
     // Crisp pressed feedback: the whole cell is the hit target (not just the
     // label text) and the light click effect lands on touch-down.
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
@@ -275,11 +301,14 @@ export struct ControlHubSheet {
         .alignItems(VerticalAlign.Center)
         .layoutWeight(1)
 
-        // Compact browser action buttons (32vp, 6vp gap) leave the title room.
+        // Genuinely useful actions only: system edge-swipe already handles
+        // back, so the old greyed-out ‹ / › pair is gone. A ⌂ shortcut
+        // appears while a non-home page (e.g. fp_selftest.html) is loaded.
         Row({ space: 6 }) {
-          this.navButton('后退', '‹', this.webLoadState.canGoBack, WebNavCommand.BACK)
-          this.navButton('前进', '›', this.webLoadState.canGoForward, WebNavCommand.FORWARD)
-          this.navButton('刷新', '↻', !this.webLoadState.isLoading, WebNavCommand.RELOAD)
+          if (shouldShowHomeShortcut(this.webLoadState.currentUrl)) {
+            this.navButton('回主页', '⌂', true, WebNavCommand.HOME)
+          }
+          this.navButton('刷新当前网页', '↻', !this.webLoadState.isLoading, WebNavCommand.RELOAD)
           HubIconButton({
             label: '关闭控制中枢',
             iconText: '✕',
@@ -294,7 +323,7 @@ export struct ControlHubSheet {
         .margin({ left: SPACE_XS })
       }
       .width('100%')
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: 10, bottom: 10 })
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: 8, bottom: 6 })
       .alignItems(VerticalAlign.Center)
 
       // ===== 2. Inset live proxy bar (soft card, no harsh full-width band) =====
@@ -323,7 +352,7 @@ export struct ControlHubSheet {
             .accessibilityText('代理开关')
         }
         .width('100%')
-        .height(36)
+        .height(34)
         .padding({ left: 12, right: 10 })
         .borderRadius(10)
         .backgroundColor(this.palette().bgCard)
@@ -331,14 +360,14 @@ export struct ControlHubSheet {
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: 0, bottom: 8 })
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: 0, bottom: 6 })
 
       // ===== 3. Segmented tab switcher =====
       Column() {
         this.segmentedBar()
       }
       .width('100%')
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_MD, bottom: SPACE_XS })
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: 4, bottom: 4 })
 
       // ===== 4. Tab body =====
       // NO outer Scroll here on purpose: every tab body owns exactly ONE
