@@ -33,15 +33,6 @@
  *
  * Iteration 13C additions (every symbol re-verified in the installed
  * API 26 SDK `.d.ts` before use):
- * - `keyboardAvoidMode(WebKeyboardAvoidMode.RESIZE_CONTENT)` (web.d.ts since
- *   12): the layout viewport shrinks with the IME, so muse.ai's bottom chat
- *   composer is lifted by the page itself instead of the whole web surface
- *   jumping under UIContext OFFSET. Takes effect because the app's UIContext
- *   mode is OFFSET, not RESIZE (documented override rule).
- * - `displaySync` 120 Hz window (`@ohos.graphics.displaySync.d.ts` since 11):
- *   touch/scroll interaction arms `setExpectedFrameRateRange({120, 60, 120})`
- *   and a 600 ms idle timer stops it again; `aboutToDisappear()` always stops
- *   it, so static reading never burns battery.
  * - `prefetchMuseUrl()`: bounded same-origin `controller.prefetchPage(url)`
  *   (webview.d.ts since 10) that only runs after the proxy gate is open.
  * - `onInterceptRequest` fast path: gate open → immediate pass-through with
@@ -51,17 +42,30 @@
  *   state but parent publishes stay coalesced at 0/25/50/75/100; the paint
  *   callbacks fire once per load, not per frame.
  *
+ * Iteration 14A corrections:
+ * - `keyboardAvoidMode(WebKeyboardAvoidMode.RETURN_TO_UICONTEXT)` (web.d.ts
+ *   since 22) replaces RESIZE_CONTENT. ArkWeb now does NO component-level IME
+ *   avoidance and follows the UIContext mode; EntryAbility sets
+ *   KeyboardAvoidMode.OFFSET, so the page is lifted exactly ONCE.
+ *   RESIZE_CONTENT additionally shrank the layout viewport on top of the
+ *   OFFSET, double-avoiding the IME and making the composer jump.
+ * - The local `displaySync` pump is replaced by the shared
+ *   `DisplaySync120HzBooster` from `core/performance/FrameRateHelper.ets`,
+ *   so the 120 Hz range literal lives in exactly one place and the booster
+ *   owns the idle timeout; `aboutToDisappear()` always disposes it, so static
+ *   reading never burns battery.
+ *
  * `enableSmoothDragResize` is NOT declared in API 26 `web.d.ts` (verified),
  * so it is intentionally omitted. `enableHapticFeedback` exists but defaults
  * to true and is not a rendering lever; `enableScrollDirectionalLock`'s
  * documented default (NESTED_SCROLL) is already active, so neither is
  * toggled here.
  */
-import { displaySync } from '@kit.ArkGraphics2D';
 import { webview } from '@kit.ArkWeb';
 import { common } from '@kit.AbilityKit';
 import { MobileUsFingerprint, SecChBrandVersion } from '../contracts/ProfileContracts';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
+import { DisplaySync120HzBooster } from '../core/performance/FrameRateHelper';
 import { appLogger } from '../core/logging/SafeLogger';
 import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
 import { buildDefaultEnhancementScripts } from './WebEnhancementScripts';
@@ -126,6 +130,10 @@ export const PREFETCH_MIN_INTERVAL_MS: number = 500;
  * sample is younger than `FRAME_BOOST_IDLE_MS`. A wall clock that moved
  * backwards returns false so a clock jump can never pin the display at
  * 120 Hz (battery fail-safe); the next real touch re-arms the window.
+ *
+ * Retained as the unit-tested statement of the window policy; the production
+ * pump (`DisplaySync120HzBooster`) re-arms the same 600 ms window on every
+ * gesture tick and relaxes when it elapses.
  */
 export function shouldKeepFrameBoost(lastInteractionMs: number, nowMs: number): boolean {
   const idleMs: number = nowMs - lastInteractionMs;
@@ -307,23 +315,15 @@ export struct MuseWebHost {
   /** Pending renderer-exit backoff reload timer. */
   private reloadTimerId: number = -1;
 
-  // ---- 120 Hz touch/scroll window (displaySync, API 11+) ----
-  /** Lazily created frame-rate requester; never touched by static reading. */
-  private frameSync: displaySync.DisplaySync | undefined = undefined;
-  private frameBoostActive: boolean = false;
+  // ---- 120 Hz touch/scroll window (shared DisplaySync booster) ----
+  /**
+   * Shared lifecycle-safe 120 Hz pump (`FrameRateHelper`). Every touch/scroll
+   * sample re-arms its 600 ms idle timeout; the booster relaxes itself as
+   * soon as the gesture stops, so static reading never burns battery.
+   */
+  private frameBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
   /** Set once displaySync is unavailable (previewer / engine refusal). */
   private frameBoostUnavailable: boolean = false;
-  private frameBoostLastEventMs: number = 0;
-  /** Pending idle-stop timer for the 120 Hz window. */
-  private frameBoostTimerId: number = -1;
-  /**
-   * displaySync frame sink — deliberately EMPTY. The running instance itself
-   * is the 120 Hz request; doing work here would add ArkTS→native traffic on
-   * every boosted frame. The arrow is stored so `off('frame')` stays possible.
-   */
-  private readonly onDisplaySyncFrame: (info: displaySync.IntervalInfo) => void =
-    (info: displaySync.IntervalInfo): void => {
-    };
 
   // ---- bounded prefetch bookkeeping ----
   private lastPrefetchUrl: string = '';
@@ -616,81 +616,21 @@ export struct MuseWebHost {
   /**
    * Arm the 120 Hz window from a hot `<Web>` touch/scroll callback.
    *
-   * O(1) by design: one wall-clock read, one boolean check; timers and the
-   * DisplaySync instance are only created on the inactive→active edge. The
-   * engine clamps the request to the panel's real capability (60 Hz panels
-   * simply keep 60), so no device detection is needed.
+   * The shared booster re-arms one idle timeout per sample (no allocation,
+   * no @State write) and relaxes itself once the gesture has been quiet for
+   * `FRAME_BOOST_IDLE_MS`. The engine clamps the request to the panel's real
+   * capability (60 Hz panels simply keep 60), so no device detection is
+   * needed.
    */
   private armFrameRateBoost(): void {
     if (this.frameBoostUnavailable || this.disposed) {
       return;
     }
-    this.frameBoostLastEventMs = Date.now();
-    if (this.frameBoostActive) {
-      return;
-    }
-    this.startFrameRateBoost();
-  }
-
-  /** Create (once) and start the 120 Hz request, then arm the idle stop. */
-  private startFrameRateBoost(): void {
-    try {
-      let sync: displaySync.DisplaySync | undefined = this.frameSync;
-      if (sync === undefined) {
-        const created: displaySync.DisplaySync = displaySync.create();
-        const range: ExpectedFrameRateRange = { expected: 120, min: 60, max: 120 };
-        created.setExpectedFrameRateRange(range);
-        created.on('frame', this.onDisplaySyncFrame);
-        this.frameSync = created;
-        sync = created;
-      }
-      sync.start();
-      this.frameBoostActive = true;
-    } catch (err) {
+    this.frameBooster.boostFor(FRAME_BOOST_IDLE_MS);
+    if (!this.frameBooster.isRunning()) {
       // Previewer or an engine without DisplaySync: never retry per move.
       this.frameBoostUnavailable = true;
-      this.frameBoostActive = false;
     }
-    this.scheduleFrameBoostIdleCheck();
-  }
-
-  private scheduleFrameBoostIdleCheck(): void {
-    if (this.frameBoostTimerId >= 0) {
-      clearTimeout(this.frameBoostTimerId);
-    }
-    this.frameBoostTimerId = setTimeout((): void => {
-      this.frameBoostTimerId = -1;
-      this.onFrameBoostIdle();
-    }, FRAME_BOOST_IDLE_MS);
-  }
-
-  /**
-   * Idle check: if interaction continued past the timer (the hot callbacks
-   * only update a timestamp once active), wait another full window instead
-   * of cutting an in-flight fling short.
-   */
-  private onFrameBoostIdle(): void {
-    if (!this.disposed && shouldKeepFrameBoost(this.frameBoostLastEventMs, Date.now())) {
-      this.scheduleFrameBoostIdleCheck();
-      return;
-    }
-    this.stopFrameRateBoost();
-  }
-
-  /** Drop the 120 Hz request immediately (idle timeout or unmount). */
-  private stopFrameRateBoost(): void {
-    if (this.frameBoostTimerId >= 0) {
-      clearTimeout(this.frameBoostTimerId);
-      this.frameBoostTimerId = -1;
-    }
-    if (this.frameBoostActive && this.frameSync !== undefined) {
-      try {
-        this.frameSync.stop();
-      } catch (err) {
-        // Engine already tore the sync scene down — nothing to stop.
-      }
-    }
-    this.frameBoostActive = false;
   }
 
   /**
@@ -763,7 +703,7 @@ export struct MuseWebHost {
     this.disposed = true;
     // Always drop the 120 Hz request and its idle timer: a detached host
     // must never keep the panel at 120 Hz while the user reads statically.
-    this.stopFrameRateBoost();
+    this.frameBooster.dispose();
     if (this.anrTimerId >= 0) {
       clearTimeout(this.anrTimerId);
       this.anrTimerId = -1;
@@ -950,14 +890,14 @@ export struct MuseWebHost {
           .attributeModifier(FULLSCREEN_VIDEO_OVERLAY)
           .enableMediaNetworkProxy(true)
           .keyboardAppearance(WebKeyboardAppearanceMode.IMMERSIVE)
-          // IME lift for the muse.ai bottom chat composer (web.d.ts since
-          // 12). RESIZE_CONTENT shrinks BOTH viewports, so the page reflows
-          // and a bottom-fixed composer rises with the keyboard — no
-          // full-surface pan, no covered input. RESIZE_VISUAL would leave
-          // fixed elements behind the IME; OVERLAYS_CONTENT would hide the
-          // input entirely. The app's UIContext mode is OFFSET (not RESIZE),
-          // so this attribute is honoured (documented override rule).
-          .keyboardAvoidMode(WebKeyboardAvoidMode.RESIZE_CONTENT)
+          // IME lift for the muse.ai bottom chat composer. RETURN_TO_UICONTEXT
+          // (web.d.ts since 22) makes ArkWeb do NO component-level avoidance
+          // and follow the UIContext mode instead; EntryAbility sets
+          // KeyboardAvoidMode.OFFSET, so the page is lifted exactly ONCE.
+          // RESIZE_CONTENT additionally shrank the layout viewport on top of
+          // the OFFSET, double-avoiding the IME and making the composer jump
+          // when the keyboard popped up.
+          .keyboardAvoidMode(WebKeyboardAvoidMode.RETURN_TO_UICONTEXT)
           // --- multi window ---
           .multiWindowAccess(true)
           .allowWindowOpenMethod(true)
@@ -1194,10 +1134,10 @@ export struct MuseWebHost {
             // Preserve page scrolling: never steal pan gestures from the web.
             return GestureJudgeResult.CONTINUE;
           })
-          // --- 120 Hz interaction window (displaySync) ---
+          // --- 120 Hz interaction window (shared DisplaySync booster) ---
           // Global page scroll samples cover finger drags AND fling inertia
-          // (after touch-up). O(1), no @State write, no allocation: the hot
-          // path only refreshes one timestamp while the window is active.
+          // (after touch-up). No @State write, no allocation: the hot path
+          // only re-arms the booster's idle timeout.
           .onScroll((event: OnScrollEvent): void => {
             this.armFrameRateBoost();
           })

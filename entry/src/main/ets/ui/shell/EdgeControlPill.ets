@@ -27,6 +27,7 @@
  * intrusive while still communicating proxy health at a glance.
  */
 import { curves } from '@kit.ArkUI';
+import { FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 import { ProxyMode, ProxyRuntimeState } from '../../contracts/ProxyContracts';
 import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
@@ -459,7 +460,8 @@ export struct EdgeControlPill {
       this.autoCollapseTimer = -1;
       this.getUIContext().animateTo({
         duration: PILL_ANIM_MS,
-        curve: curves.responsiveSpringMotion(0.28, 0.90)
+        curve: curves.responsiveSpringMotion(0.28, 0.90),
+        expectedFrameRateRange: FRAME_RATE_120HZ
       }, () => {
         this.expanded = false;
       });
@@ -480,7 +482,8 @@ export struct EdgeControlPill {
       this.onOpenHub();
       this.getUIContext().animateTo({
         duration: PILL_ANIM_MS,
-        curve: curves.responsiveSpringMotion(0.28, 0.90)
+        curve: curves.responsiveSpringMotion(0.28, 0.90),
+        expectedFrameRateRange: FRAME_RATE_120HZ
       }, () => {
         this.expanded = false;
       });
@@ -488,7 +491,8 @@ export struct EdgeControlPill {
     }
     this.getUIContext().animateTo({
       duration: PILL_ANIM_MS,
-      curve: curves.responsiveSpringMotion(0.28, 0.90)
+      curve: curves.responsiveSpringMotion(0.28, 0.90),
+      expectedFrameRateRange: FRAME_RATE_120HZ
     }, () => {
       this.expanded = true;
     });
@@ -692,7 +696,8 @@ export struct EdgeControlPill {
           const yRatio: number = clampPillYRatio(nextTop / height);
           // Mirror smoothly into the chosen edge; persisted on commit.
           this.getUIContext().animateTo({
-            curve: curves.responsiveSpringMotion()
+            curve: curves.responsiveSpringMotion(),
+            expectedFrameRateRange: FRAME_RATE_120HZ
           }, () => {
             this.dockSide = nextSide;
             this.dragDxVp = 0;
