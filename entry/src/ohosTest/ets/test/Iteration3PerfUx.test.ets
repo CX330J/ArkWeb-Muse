@@ -13,7 +13,13 @@
  *  - dual-mode hero labels (普通 · Clash / 链式出口 / 直连), with a
  *    user-configured landing name appended dynamically;
  *  - injected web scripts attach no scroll listeners and keep the title
- *    MutationObserver targeted + debounced.
+ *    MutationObserver targeted + debounced;
+ *  - the 120 Hz frame-rate helper exports a locked {120, 60, 120} range and
+ *    clamps hostile durations;
+ *  - the memory-pressure policy maps every AbilityConstant.MemoryLevel to a
+ *    structured trim plan, never touches live session cookies / the live
+ *    muse.ai WebView, and suppresses repeat trims inside its cooldown while
+ *    letting a severity escalation through.
  *
  * Pure logic only: no Kit API, no device, no network.
  *
@@ -23,6 +29,24 @@
  */
 
 import { describe, it, expect } from '@ohos/hypium';
+import { AbilityConstant } from '@kit.AbilityKit';
+import {
+  FRAME_RATE_120HZ,
+  MAX_ANIMATION_DURATION_MS,
+  MAX_BOOST_DURATION_MS,
+  MIN_BOOST_DURATION_MS,
+  isValidFrameRateRange,
+  sanitizeAnimationDurationMs,
+  sanitizeBoostDurationMs
+} from '../../../main/ets/core/performance/FrameRateHelper';
+import {
+  MEMORY_TRIM_COOLDOWN_MS,
+  MemoryPressurePolicy,
+  MemoryTrimPlan,
+  MemoryTrimSeverity,
+  planForMemoryLevel,
+  shouldApplyMemoryTrim
+} from '../../../main/ets/core/performance/MemoryPressurePolicy';
 import {
   ProxyMode,
   ProxyNode,
@@ -465,6 +489,139 @@ export default function iteration3PerfUxTest() {
         // 800 ms debounce keeps title churn off the scroll frame.
         expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf(
           'setTimeout(function(){titleTimer=0;checkTitle();},800)') >= 0).assertTrue();
+      });
+    });
+
+    // ------------------------------------------------------------------
+    // 120 Hz frame-rate helper + memory-pressure policy
+    // ------------------------------------------------------------------
+    describe('frameRateAndMemoryPolicy', () => {
+      it('frameRate120IsALockedRange', 0, () => {
+        expect(FRAME_RATE_120HZ.expected).assertEqual(120);
+        expect(FRAME_RATE_120HZ.min).assertEqual(60);
+        expect(FRAME_RATE_120HZ.max).assertEqual(120);
+        expect(isValidFrameRateRange(FRAME_RATE_120HZ)).assertTrue();
+        const inverted: ExpectedFrameRateRange = { expected: 120, min: 120, max: 60 };
+        expect(isValidFrameRateRange(inverted)).assertFalse();
+        const outsideRange: ExpectedFrameRateRange = { expected: 120, min: 60, max: 90 };
+        expect(isValidFrameRateRange(outsideRange)).assertFalse();
+      });
+
+      it('animationDurationIsSanitized', 0, () => {
+        expect(sanitizeAnimationDurationMs(-1)).assertEqual(0);
+        expect(sanitizeAnimationDurationMs(Number.NaN)).assertEqual(0);
+        expect(sanitizeAnimationDurationMs(0)).assertEqual(0);
+        expect(sanitizeAnimationDurationMs(180)).assertEqual(180);
+        expect(sanitizeAnimationDurationMs(MAX_ANIMATION_DURATION_MS + 1000))
+          .assertEqual(MAX_ANIMATION_DURATION_MS);
+      });
+
+      it('boostDurationIsClampedToAtLeastOneFrame', 0, () => {
+        expect(sanitizeBoostDurationMs(-5)).assertEqual(MIN_BOOST_DURATION_MS);
+        expect(sanitizeBoostDurationMs(0)).assertEqual(MIN_BOOST_DURATION_MS);
+        expect(sanitizeBoostDurationMs(500)).assertEqual(500);
+        expect(sanitizeBoostDurationMs(MAX_BOOST_DURATION_MS * 2))
+          .assertEqual(MAX_BOOST_DURATION_MS);
+      });
+
+      it('memoryLevelsMapToStructuredTrimPlans', 0, () => {
+        const moderate: MemoryTrimPlan =
+          planForMemoryLevel(AbilityConstant.MemoryLevel.MEMORY_LEVEL_MODERATE);
+        expect(moderate.trimUiCaches).assertTrue();
+        expect(moderate.trimFingerprintCache).assertFalse();
+        expect(moderate.trimWebBackForwardCache).assertFalse();
+        expect(moderate.purgeInactiveWebCaches).assertFalse();
+
+        const low: MemoryTrimPlan =
+          planForMemoryLevel(AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW);
+        expect(low.trimUiCaches).assertTrue();
+        expect(low.trimFingerprintCache).assertTrue();
+        expect(low.trimWebBackForwardCache).assertTrue();
+        expect(low.purgeInactiveWebCaches).assertFalse();
+
+        const critical: MemoryTrimPlan =
+          planForMemoryLevel(AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL);
+        expect(critical.trimUiCaches).assertTrue();
+        expect(critical.trimFingerprintCache).assertTrue();
+        expect(critical.trimWebBackForwardCache).assertTrue();
+        expect(critical.purgeInactiveWebCaches).assertTrue();
+      });
+
+      it('liveSessionAndWebViewSurviveEveryLevel', 0, () => {
+        const levels: Array<AbilityConstant.MemoryLevel> = [
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_MODERATE,
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW,
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL,
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_UI_HIDDEN,
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_MODERATE,
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW,
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL
+        ];
+        for (let i = 0; i < levels.length; i++) {
+          const plan: MemoryTrimPlan = planForMemoryLevel(levels[i]);
+          // The two non-negotiable invariants hold at EVERY pressure level.
+          expect(plan.keepActiveSessionCookies).assertTrue();
+          expect(plan.keepLiveMuseWebView).assertTrue();
+          expect(plan.hasWork).assertTrue();
+        }
+      });
+
+      it('cooldownSuppressesRepeatedSameLevelTrims', 0, () => {
+        const policy: MemoryPressurePolicy = new MemoryPressurePolicy(MEMORY_TRIM_COOLDOWN_MS);
+        const first: MemoryTrimPlan | null = policy.evaluate(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW, 1000);
+        expect(first !== null).assertTrue();
+        const repeat: MemoryTrimPlan | null = policy.evaluate(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW, 2000);
+        expect(repeat === null).assertTrue();
+        const afterWindow: MemoryTrimPlan | null = policy.evaluate(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW, 1000 + MEMORY_TRIM_COOLDOWN_MS);
+        expect(afterWindow !== null).assertTrue();
+      });
+
+      it('severityEscalationBypassesCooldown', 0, () => {
+        const policy: MemoryPressurePolicy = new MemoryPressurePolicy(5000);
+        expect(policy.evaluate(AbilityConstant.MemoryLevel.MEMORY_LEVEL_MODERATE, 100) !== null)
+          .assertTrue();
+        const escalated: MemoryTrimPlan | null = policy.evaluate(
+          AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL, 200);
+        expect(escalated !== null).assertTrue();
+        if (escalated !== null) {
+          expect(escalated.purgeInactiveWebCaches).assertTrue();
+        }
+      });
+
+      it('deescalationStaysCooledDownUntilWindowElapses', 0, () => {
+        const policy: MemoryPressurePolicy = new MemoryPressurePolicy(3000);
+        expect(policy.evaluate(AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL, 0) !== null)
+          .assertTrue();
+        expect(policy.evaluate(AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW, 1000) === null)
+          .assertTrue();
+        expect(policy.evaluate(AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW, 3000) !== null)
+          .assertTrue();
+      });
+
+      it('resetClearsCooldownHistory', 0, () => {
+        const policy: MemoryPressurePolicy = new MemoryPressurePolicy(10000);
+        expect(policy.evaluate(AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW, 100) !== null)
+          .assertTrue();
+        expect(policy.evaluate(AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW, 200) === null)
+          .assertTrue();
+        policy.reset();
+        expect(policy.getLastAppliedAtMs()).assertEqual(-1);
+        expect(policy.getLastLevelName()).assertEqual('');
+        expect(policy.evaluate(AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW, 300) !== null)
+          .assertTrue();
+        expect(policy.getLastLevelName()).assertEqual('low');
+      });
+
+      it('pureCooldownGateTreatsBackwardsClockAsCoolingDown', 0, () => {
+        const plan: MemoryTrimPlan =
+          planForMemoryLevel(AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW);
+        expect(shouldApplyMemoryTrim(-1, MemoryTrimSeverity.NONE, plan, 0, 3000)).assertTrue();
+        // Clock moved backwards inside the window → suppress, never thrash.
+        expect(shouldApplyMemoryTrim(5000, MemoryTrimSeverity.STANDARD, plan, 4000, 3000))
+          .assertFalse();
       });
     });
   });

@@ -9,12 +9,14 @@
  * through its accountsTabBuilder slot, so it never leaks into the hub's
  * compile surface.
  */
+import { curves } from '@kit.ArkUI';
 import {
   IsolationAuditState,
   MuseAccountProfile,
   ProfileSwitchProgress,
   SwitchProgressStage
 } from '../../contracts/ProfileContracts';
+import { animateAt120Hz, DisplaySync120HzBooster, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 import {
   Palette,
   SPACE_SM,
@@ -32,6 +34,9 @@ import {
   getPalette
 } from '../theme/DesignTokens';
 import { AccountCard, activePillBackground } from './AccountCard';
+
+/** Inline list-item insertion/removal window (120 Hz interpolated). */
+const LIST_ITEM_ANIM_MS: number = 160;
 
 @Component
 export struct AccountTabView {
@@ -69,20 +74,39 @@ export struct AccountTabView {
 
   @State private renamingProfileId: string = '';
   @State private renameDraftText: string = '';
-  /** Brief lock so rapid 新建账号 taps cannot create duplicate accounts. */
-  @State private createBusy: boolean = false;
+  /**
+   * Same-tick re-entrancy guard for 新建账号. Deliberately NOT a debounce:
+   * it releases on the next event-loop turn, so two deliberate taps 100ms
+   * apart both create accounts while a duplicated click event delivered in
+   * the same frame cannot double-create.
+   */
+  private createGuardArmed: boolean = false;
 
   /** Scroller for the account List — used to reveal the rename bar. */
   private listScroller: Scroller = new Scroller();
-  private createBusyTimer: number = -1;
+  /**
+   * Holds the vsync pump at 120 Hz while the account list is scrolling; the
+   * idle timeout relaxes it as soon as the finger lifts.
+   */
+  private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
+  private createGuardTimer: number = -1;
   private renameFocusTimer: number = -1;
   /** 250ms alert-presentation beat owned by showConfirm (P2-12). */
   private confirmTimer: number = -1;
   private disposed: boolean = false;
 
+  aboutToAppear(): void {
+    this.disposed = false;
+    // A reused/re-appeared instance gets a fresh pump after teardown.
+    if (this.scrollBooster.isDisposed()) {
+      this.scrollBooster = new DisplaySync120HzBooster();
+    }
+  }
+
   aboutToDisappear(): void {
     this.disposed = true;
-    this.clearCreateBusyTimer();
+    this.scrollBooster.dispose();
+    this.clearCreateGuardTimer();
     if (this.renameFocusTimer !== -1) {
       clearTimeout(this.renameFocusTimer);
       this.renameFocusTimer = -1;
@@ -93,25 +117,30 @@ export struct AccountTabView {
     }
   }
 
-  private clearCreateBusyTimer(): void {
-    if (this.createBusyTimer !== -1) {
-      clearTimeout(this.createBusyTimer);
-      this.createBusyTimer = -1;
+  private clearCreateGuardTimer(): void {
+    if (this.createGuardTimer !== -1) {
+      clearTimeout(this.createGuardTimer);
+      this.createGuardTimer = -1;
     }
   }
 
-  /** Debounced create: one account per deliberate tap, never a burst. */
+  /**
+   * Creates one account per deliberate tap. The guard is released on the
+   * next event-loop turn, so it never disables the button and never eats a
+   * normal second tap — it only collapses duplicate click events that land
+   * inside the same frame.
+   */
   private handleCreateProfile(): void {
-    if (this.createBusy) {
+    if (this.createGuardArmed) {
       return;
     }
-    this.createBusy = true;
+    this.createGuardArmed = true;
     this.onCreateProfile();
-    this.clearCreateBusyTimer();
-    this.createBusyTimer = setTimeout(() => {
-      this.createBusyTimer = -1;
-      this.createBusy = false;
-    }, 700);
+    this.clearCreateGuardTimer();
+    this.createGuardTimer = setTimeout(() => {
+      this.createGuardTimer = -1;
+      this.createGuardArmed = false;
+    }, 0);
   }
 
   /**
@@ -237,8 +266,11 @@ export struct AccountTabView {
         {
           title: '重命名',
           action: (): void => {
-            this.renamingProfileId = profile.id;
-            this.renameDraftText = profile.name;
+            animateAt120Hz(this.getUIContext(), LIST_ITEM_ANIM_MS,
+              curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                this.renamingProfileId = profile.id;
+                this.renameDraftText = profile.name;
+              });
             this.revealRenameBar();
           }
         },
@@ -267,17 +299,27 @@ export struct AccountTabView {
   }
 
   private commitRename(): void {
+    const profileId: string = this.renamingProfileId;
     const trimmedName: string = this.renameDraftText.trim();
-    if (this.renamingProfileId !== '' && trimmedName !== '') {
-      this.onRenameProfile(this.renamingProfileId, trimmedName);
+    // Visual state first: the bar closes on the tap frame, then the host
+    // rename runs — a heavy host update can never hold the bar open.
+    this.hideRenameBar();
+    if (profileId !== '' && trimmedName !== '') {
+      this.onRenameProfile(profileId, trimmedName);
     }
-    this.renamingProfileId = '';
-    this.renameDraftText = '';
   }
 
   private cancelRename(): void {
-    this.renamingProfileId = '';
-    this.renameDraftText = '';
+    this.hideRenameBar();
+  }
+
+  /** Clears the rename bar synchronously (120 Hz settle for dependent UI). */
+  private hideRenameBar(): void {
+    animateAt120Hz(this.getUIContext(), LIST_ITEM_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.renamingProfileId = '';
+        this.renameDraftText = '';
+      });
   }
 
   /**
@@ -318,6 +360,8 @@ export struct AccountTabView {
     .alignItems(VerticalAlign.Center)
     // 30vp visual, 44vp touch band (7vp above/below).
     .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+    // Touch-down feedback precedes the self-test page navigation.
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     .onClick(() => {
       this.onOpenSelfTest();
     })
@@ -374,7 +418,6 @@ export struct AccountTabView {
           .layoutWeight(1)
           .padding({ left: 0, right: 0 })
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .enabled(!this.createBusy)
           .onClick(() => {
             this.handleCreateProfile();
           })
@@ -501,6 +544,11 @@ export struct AccountTabView {
             this.switchBanner()
           }
           .width('100%')
+          .transition(TransitionEffect.OPACITY.animation({
+            duration: LIST_ITEM_ANIM_MS,
+            curve: curves.responsiveSpringMotion(0.3, 0.9),
+            expectedFrameRateRange: FRAME_RATE_120HZ
+          }))
         }
 
         // --- Inline rename bar ---
@@ -509,6 +557,11 @@ export struct AccountTabView {
             this.renameBar()
           }
           .width('100%')
+          .transition(TransitionEffect.OPACITY.animation({
+            duration: LIST_ITEM_ANIM_MS,
+            curve: curves.responsiveSpringMotion(0.3, 0.9),
+            expectedFrameRateRange: FRAME_RATE_120HZ
+          }))
         }
 
         // --- Compact account cards ---
@@ -549,6 +602,11 @@ export struct AccountTabView {
       .nestedScroll({
         scrollForward: NestedScrollMode.PARENT_FIRST,
         scrollBackward: NestedScrollMode.SELF_FIRST
+      })
+      // Continuous scrolling keeps the 120 Hz pump alive; 120 ms after the
+      // last scroll frame the booster relaxes to the idle rate.
+      .onDidScroll(() => {
+        this.scrollBooster.boostFor(120);
       })
       .width('100%')
       // The list owns the whole top area: status strip + banner + rename bar

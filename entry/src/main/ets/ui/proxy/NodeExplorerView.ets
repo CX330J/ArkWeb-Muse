@@ -28,6 +28,7 @@
  *     optimistic highlight.
  */
 
+import { curves } from '@kit.ArkUI';
 import {
   ProxyNode,
   RegionTier
@@ -50,6 +51,7 @@ import {
   partitionNodeRows
 } from './NodeListModel';
 import { FONT_CAPTION } from '../theme/DesignTokens';
+import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 /** Flat purity entry the host passes down (Map is not @Prop-friendly). */
 export interface NodePurityEntry {
   nodeName: string;
@@ -113,6 +115,10 @@ export const NODE_PAGE_STEP: number = 60;
 
 /** Search debounce so filtering never competes with a 120Hz scroll frame. */
 const SEARCH_DEBOUNCE_MS: number = 100;
+
+/** 120 Hz interpolation windows for chips and the timed-out drawer. */
+const CHIP_ANIM_MS: number = 140;
+const DRAWER_ANIM_MS: number = 180;
 
 /**
  * Builds the O(1) purity lookup once per rebuild. Duplicate node names keep
@@ -602,10 +608,17 @@ export struct NodeExplorerView {
       .padding({ left: 12, right: 12 })
       .maxLines(1)
       .textAlign(TextAlign.Center)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .accessibilityText('地区筛选 ' + bucket.label
         + (this.countryKey === bucket.key ? '，已选中' : '，未选中'))
       .onClick(() => {
-        this.countryKey = bucket.key;
+        if (bucket.key === this.countryKey) {
+          return;
+        }
+        animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+            this.countryKey = bucket.key;
+          });
       })
   }
 
@@ -798,8 +811,12 @@ export struct NodeExplorerView {
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           // Generous tap target: the whole label toggles, not just the switch.
           .padding({ top: 6, bottom: 6, left: 4, right: 2 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
           .onClick(() => {
-            this.availableOnly = !this.availableOnly;
+            animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+              curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                this.availableOnly = !this.availableOnly;
+              });
           })
           .accessibilityText('仅看可用' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
         Toggle({ type: ToggleType.Switch, isOn: this.availableOnly })
@@ -807,7 +824,10 @@ export struct NodeExplorerView {
           .onChange((on: boolean) => {
             // Echo guard: a snapshot re-render may deliver the same value back.
             if (on !== this.availableOnly) {
-              this.availableOnly = on;
+              animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                  this.availableOnly = on;
+                });
             }
           })
       }
@@ -939,37 +959,49 @@ export struct NodeExplorerView {
             .borderRadius(8)
             .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
             .alignItems(VerticalAlign.Center)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
             .onClick(() => {
-              this.showTimedOut = !this.showTimedOut;
+              animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
+                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                  this.showTimedOut = !this.showTimedOut;
+                });
             })
             .accessibilityText(this.showTimedOut
               ? '收起超时节点' : '展开 ' + this.timedOutRows.length.toString() + ' 个超时节点')
 
             if (this.showTimedOut) {
-              ForEach(this.visibleTimedOutRows,
-                (node: ProxyNode) => {
-                  this.nodeRow(node)
-                }, (node: ProxyNode) => 't_' + this.countryKey + '_'
-                  + (this.availableOnly ? '1' : '0') + '_'
-                  + node.name + '_' + node.delayMs.toString() + '_'
-                  + (this.isRowActive(node.name) ? 'a' : 'i')
-                  + '_' + (this.pingingNodeName === node.name ? 'p' : 'i')
-                  + '_' + this.purityFor(node.name).toString())
+              Column({ space: 6 }) {
+                ForEach(this.visibleTimedOutRows,
+                  (node: ProxyNode) => {
+                    this.nodeRow(node)
+                  }, (node: ProxyNode) => 't_' + this.countryKey + '_'
+                    + (this.availableOnly ? '1' : '0') + '_'
+                    + node.name + '_' + node.delayMs.toString() + '_'
+                    + (this.isRowActive(node.name) ? 'a' : 'i')
+                    + '_' + (this.pingingNodeName === node.name ? 'p' : 'i')
+                    + '_' + this.purityFor(node.name).toString())
 
-              if (this.timedOutVisibleCount < this.timedOutRows.length) {
-                Button('展开更多超时节点 (' + this.timedOutVisibleCount.toString() + ' / '
-                  + this.timedOutRows.length.toString() + ')')
-                  .fontSize(12)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-                  .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
-                  .borderRadius(8)
-                  .height(36)
-                  .width('100%')
-                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-                  .stateEffect(true)
-                  .onClick(() => this.expandTimedOutRows())
+                if (this.timedOutVisibleCount < this.timedOutRows.length) {
+                  Button('展开更多超时节点 (' + this.timedOutVisibleCount.toString() + ' / '
+                    + this.timedOutRows.length.toString() + ')')
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+                    .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+                    .borderRadius(8)
+                    .height(36)
+                    .width('100%')
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .stateEffect(true)
+                    .onClick(() => this.expandTimedOutRows())
+                }
               }
+              .width('100%')
+              .transition(TransitionEffect.OPACITY.animation({
+                duration: DRAWER_ANIM_MS,
+                curve: curves.responsiveSpringMotion(0.3, 0.9),
+                expectedFrameRateRange: FRAME_RATE_120HZ
+              }))
             }
           }
         }

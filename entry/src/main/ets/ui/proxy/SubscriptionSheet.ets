@@ -21,6 +21,7 @@
  * helper paragraphs.
  */
 
+import { curves } from '@kit.ArkUI';
 import {
   SubscriptionRecord
 } from '../../contracts/ProxyContracts';
@@ -42,6 +43,7 @@ import {
 } from './SubscriptionSheetLogic';
 import { CARD_BORDER, CARD_RADIUS } from '../theme/DesignTokens';
 import { redactSensitiveText } from '../../core/logging/SafeLogger';
+import { animateAt120Hz, DisplaySync120HzBooster, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 
 /** Source kind chosen for the add form. */
 enum AddSourceKind {
@@ -57,6 +59,12 @@ const SUBSCRIPTION_SOURCE_SEGMENTS: Array<SegmentOption> = [
 
 /** Safety window after which a refresh spinner clears (ms). */
 const REFRESH_SPINNER_TIMEOUT_MS: number = 6000;
+
+/** 120 Hz interpolation window for mode pills and the refresh spinner. */
+const PILL_ANIM_MS: number = 160;
+
+/** Optimistic 普通-selection window before the host echo must arrive (ms). */
+const STANDARD_OPTIMISTIC_TIMEOUT_MS: number = 2000;
 
 /**
  * WCAG-AA inks / fills for the compact single-row card controls, measured
@@ -99,7 +107,7 @@ export function sanitizeSubscriptionErrorText(raw: string): string {
 export struct SubscriptionSheet {
   // ---- data ---------------------------------------------------------------
   @Prop @Watch('onSubscriptionsChanged') subscriptions: Array<SubscriptionRecord> = [];
-  @Prop activeSubscriptionId: string = '';
+  @Prop @Watch('onActiveSubscriptionChanged') activeSubscriptionId: string = '';
   /**
    * Live chained transit-pool mode (host truth for the routing mode). Both
    * per-subscription switches (普通 / 链式) render on EVERY card regardless of
@@ -147,16 +155,49 @@ export struct SubscriptionSheet {
   @State private poolEnabledIds: Array<string> = [];
   /** True while `poolEnabledIds` reflects local taps rather than the host. */
   @State private poolSelectionLocal: boolean = false;
+  /**
+   * Optimistic 普通 single-select id. Tapping 普通 paints the new pill on the
+   * tap frame; the host echo (or a 2s safety timeout) retires it, so the
+   * sheet never waits for a round-trip before showing the selection.
+   */
+  @State private optimisticActiveId: string = '';
 
   /** Node count captured when the refresh started (detects completion). */
   private refreshStartCount: number = -1;
   private refreshTimer: number = -1;
+  /** Safety timeout that retires the optimistic 普通 selection. */
+  private optimisticTimer: number = -1;
+  /** Holds the vsync pump at 120 Hz while the subscription list scrolls. */
+  private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
   /** True after unmount — async continuations must not mutate state. */
   private disposed: boolean = false;
 
+  aboutToAppear(): void {
+    this.disposed = false;
+    // A reused/re-appeared instance gets a fresh pump after teardown.
+    if (this.scrollBooster.isDisposed()) {
+      this.scrollBooster = new DisplaySync120HzBooster();
+    }
+  }
+
   aboutToDisappear(): void {
     this.disposed = true;
+    this.scrollBooster.dispose();
     this.clearRefreshTimer();
+    this.clearOptimisticTimer();
+  }
+
+  private clearOptimisticTimer(): void {
+    if (this.optimisticTimer !== -1) {
+      clearTimeout(this.optimisticTimer);
+      this.optimisticTimer = -1;
+    }
+  }
+
+  /** Host 普通 selection echoed: the optimistic copy has done its job. */
+  private onActiveSubscriptionChanged(): void {
+    this.clearOptimisticTimer();
+    this.optimisticActiveId = '';
   }
 
   private clearRefreshTimer(): void {
@@ -168,7 +209,10 @@ export struct SubscriptionSheet {
 
   private finishRefresh(): void {
     this.clearRefreshTimer();
-    this.refreshingId = '';
+    animateAt120Hz(this.getUIContext(), PILL_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.refreshingId = '';
+      });
     this.refreshStartCount = -1;
   }
 
@@ -193,8 +237,12 @@ export struct SubscriptionSheet {
   }
 
   private beginRefresh(record: SubscriptionRecord): void {
-    this.refreshingId = record.id;
     this.refreshStartCount = record.nodeCount;
+    // Paint the spinner on the tap frame, then start the host refresh.
+    animateAt120Hz(this.getUIContext(), PILL_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.refreshingId = record.id;
+      });
     this.onRefreshSubscription(record.id);
     this.clearRefreshTimer();
     // The host gives no completion callback; nodeCount @Watch normally clears
@@ -353,7 +401,32 @@ export struct SubscriptionSheet {
 
   /** True when this subscription is the live STANDARD single-hop exit. */
   private isStandardActive(id: string): boolean {
+    if (this.optimisticActiveId.length > 0) {
+      return id === this.optimisticActiveId;
+    }
     return id === this.activeSubscriptionId;
+  }
+
+  /**
+   * 普通 tap: paint the optimistic selection first (tap frame), then ask the
+   * host to switch. The @Watch on `activeSubscriptionId` retires the
+   * optimistic copy as soon as the host echo arrives; a 2 s timeout covers a
+   * host that rejects/ignores the switch.
+   */
+  private activateStandard(record: SubscriptionRecord): void {
+    if (this.isStandardActive(record.id)) {
+      return;
+    }
+    animateAt120Hz(this.getUIContext(), PILL_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.optimisticActiveId = record.id;
+      });
+    this.clearOptimisticTimer();
+    this.optimisticTimer = setTimeout(() => {
+      this.optimisticTimer = -1;
+      this.optimisticActiveId = '';
+    }, STANDARD_OPTIMISTIC_TIMEOUT_MS);
+    this.onActivateSubscription(record.id);
   }
 
   /** Toggle guard: programmatic snapshot echoes must never re-fire the host. */
@@ -371,8 +444,12 @@ export struct SubscriptionSheet {
         next.push(id);
       }
     }
-    this.poolEnabledIds = next;
-    this.poolSelectionLocal = true;
+    // Visual flip first (tap frame), host notification after.
+    animateAt120Hz(this.getUIContext(), PILL_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.poolEnabledIds = next;
+        this.poolSelectionLocal = true;
+      });
     this.onToggleSubscriptionEnabled(record.id, isOn);
   }
 
@@ -423,6 +500,11 @@ export struct SubscriptionSheet {
       .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
       .justifyContent(FlexAlign.Center)
       .alignItems(VerticalAlign.Center)
+      .transition(TransitionEffect.OPACITY.animation({
+        duration: PILL_ANIM_MS,
+        curve: curves.responsiveSpringMotion(0.3, 0.9),
+        expectedFrameRateRange: FRAME_RATE_120HZ
+      }))
       .accessibilityText('正在更新订阅 ' + record.name)
     } else {
       Text('更新')
@@ -438,6 +520,11 @@ export struct SubscriptionSheet {
         .textAlign(TextAlign.Center)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .enabled(!this.submitting)
+        .transition(TransitionEffect.OPACITY.animation({
+          duration: PILL_ANIM_MS,
+          curve: curves.responsiveSpringMotion(0.3, 0.9),
+          expectedFrameRateRange: FRAME_RATE_120HZ
+        }))
         .accessibilityText('更新订阅 ' + record.name)
         .onClick(() => this.beginRefresh(record))
     }
@@ -491,9 +578,7 @@ export struct SubscriptionSheet {
       .accessibilityText('普通代理'
         + (this.isStandardActive(record.id) ? '已选中 ' : '切换至 ') + record.name)
       .onClick(() => {
-        if (!this.isStandardActive(record.id)) {
-          this.onActivateSubscription(record.id);
-        }
+        this.activateStandard(record);
       })
   }
 
@@ -773,6 +858,11 @@ export struct SubscriptionSheet {
       .align(Alignment.Top)
       .layoutWeight(1)
       .scrollBar(BarState.Off)
+      // Continuous scrolling keeps the 120 Hz pump alive; the booster's idle
+      // timeout relaxes it as soon as the scroll stops.
+      .onDidScroll(() => {
+        this.scrollBooster.boostFor(120);
+      })
     }
     .width('100%')
     .height('100%')

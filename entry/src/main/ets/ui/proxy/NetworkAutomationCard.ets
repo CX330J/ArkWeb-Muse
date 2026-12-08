@@ -14,6 +14,7 @@
  * Deliberately subtitle-free: crisp titles and live status values only.
  */
 
+import { curves } from '@kit.ArkUI';
 import {
   PROXY_UI_DARK_KEY,
   UiNetworkAutomationState,
@@ -28,6 +29,7 @@ import {
 } from './ProxyUiModels';
 import { SegmentedBar, SegmentOption, ToggleRow, PrimaryButton } from './ProxyUiWidgets';
 import { FONT_CAPTION } from '../theme/DesignTokens';
+import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 
 /** The four automation actions as compact single-row segments. */
 const ACTION_SEGMENTS: Array<SegmentOption> = [
@@ -44,6 +46,10 @@ const MATCH_SEGMENTS: Array<SegmentOption> = [
   new SegmentOption('contains', '包含'),
   new SegmentOption('wildcard', '通配符')
 ];
+
+/** 120 Hz interpolation windows for the drawer and the inline form. */
+const DRAWER_ANIM_MS: number = 180;
+const FORM_ANIM_MS: number = 160;
 
 /** Crisp, everyday action labels for chips and badges. */
 function autoActionLabel(action: UiNetworkAutoAction): string {
@@ -190,8 +196,11 @@ export struct NetworkAutomationCard {
     this.formAction = 'disable_proxy';
     this.formNote = '';
     this.formError = '';
-    this.formVisible = true;
-    this.expanded = true;
+    animateAt120Hz(this.getUIContext(), FORM_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.formVisible = true;
+        this.expanded = true;
+      });
   }
 
   private beginEditRule(rule: UiWifiSsidRule): void {
@@ -201,8 +210,11 @@ export struct NetworkAutomationCard {
     this.formAction = rule.action;
     this.formNote = rule.note;
     this.formError = '';
-    this.formVisible = true;
-    this.expanded = true;
+    animateAt120Hz(this.getUIContext(), FORM_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.formVisible = true;
+        this.expanded = true;
+      });
   }
 
   /**
@@ -235,11 +247,14 @@ export struct NetworkAutomationCard {
   }
 
   private closeForm(): void {
-    this.formVisible = false;
-    this.editingRuleId = '';
-    this.formPattern = '';
-    this.formNote = '';
-    this.formError = '';
+    animateAt120Hz(this.getUIContext(), FORM_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.formVisible = false;
+        this.editingRuleId = '';
+        this.formPattern = '';
+        this.formNote = '';
+        this.formError = '';
+      });
   }
 
   private saveForm(): void {
@@ -306,6 +321,7 @@ export struct NetworkAutomationCard {
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
         .accessibilityText('编辑规则 ' + rule.pattern)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
         .onClick(() => this.beginEditRule(rule))
 
       Text(this.compactActionLabel(rule.action))
@@ -335,6 +351,8 @@ export struct NetworkAutomationCard {
         .width(28)
         .height(28)
         .textAlign(TextAlign.Center)
+        .responseRegion({ x: -8, y: -6, width: 44, height: 40 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .accessibilityText('删除规则 ' + rule.pattern)
         .onClick(() => this.confirmDeleteRule(rule))
     }
@@ -431,6 +449,11 @@ export struct NetworkAutomationCard {
     .padding(10)
     .borderRadius(10)
     .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+    .transition(TransitionEffect.OPACITY.animation({
+      duration: FORM_ANIM_MS,
+      curve: curves.responsiveSpringMotion(0.3, 0.9),
+      expectedFrameRateRange: FRAME_RATE_120HZ
+    }))
   }
 
   build() {
@@ -482,7 +505,10 @@ export struct NetworkAutomationCard {
           .padding({ left: 6, right: 2, top: 4, bottom: 4 })
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
           .onClick(() => {
-            this.expanded = !this.expanded;
+            animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
+              curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                this.expanded = !this.expanded;
+              });
           })
           .accessibilityText(this.expanded ? '收起网络自动切换设置' : '展开网络自动切换规则')
       }
@@ -607,6 +633,7 @@ export struct NetworkAutomationCard {
                 .fontSize(11)
                 .fontColor(ProxyUiColors.primary(this.darkMode))
                 .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
                 .onClick(() => this.beginAddRule())
                 .accessibilityText('自定义 Wi-Fi 规则')
             }
@@ -678,6 +705,11 @@ export struct NetworkAutomationCard {
         .width('100%')
         .padding({ top: 8 })
         .alignItems(HorizontalAlign.Start)
+        .transition(TransitionEffect.OPACITY.animation({
+          duration: DRAWER_ANIM_MS,
+          curve: curves.responsiveSpringMotion(0.3, 0.9),
+          expectedFrameRateRange: FRAME_RATE_120HZ
+        }))
       }
     }
     .width('100%')
