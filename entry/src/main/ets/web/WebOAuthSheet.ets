@@ -39,8 +39,10 @@ import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { appLogger } from '../core/logging/SafeLogger';
 import {
+  buildProxyGateBlockedResponse,
   buildScrollSmoothnessScript,
   configureControllerPerformance,
+  continueResourceRequest,
   shouldBlockUrlForProxyGate
 } from './WebLifecycle';
 import {
@@ -121,11 +123,12 @@ export struct WebOAuthSheet {
    */
   @Prop documentStartScripts: Array<ScriptItem> = [];
   /**
-   * Fail-closed proxy gate (defaults true for source compatibility; Wave 1B
-   * passes the live value). While false, no http(s) popup URL is loaded and
-   * every http(s) intercept is aborted.
+   * Fail-closed proxy gate. Defaults to FALSE: a caller that forgets to wire
+   * it can never load a popup directly. While false, no http(s) popup URL is
+   * loaded, every http(s) navigation AND subresource intercept is answered
+   * with a local 403, and a live popup is torn down (P1-APP-11).
    */
-  @Prop proxyGateReady: boolean = true;
+  @Prop @Watch('onProxyGateChanged') proxyGateReady: boolean = false;
 
   /** Whether the popup web has navigable history (back button visibility). */
   @State canGoBack: boolean = false;
@@ -135,6 +138,8 @@ export struct WebOAuthSheet {
   @State currentUrl: string = '';
   /** Main-frame load progress (0–100); drives the 2vp bar under the top bar. */
   @State progress: number = 0;
+  /** Non-empty = main-frame load failed; the overlay offers a retry. */
+  @State loadError: string = '';
 
   /** Host must close the sheet (mask tap / × button / onWindowExit). */
   onRequestClose: () => void = (): void => {
@@ -144,6 +149,8 @@ export struct WebOAuthSheet {
   };
 
   private attached: boolean = false;
+  /** A popup load was deferred because the gate was closed at attach time. */
+  private deferredLoadPending: boolean = false;
 
   private themeBg(): string {
     return this.isDark ? '#171717' : '#FFFFFF';
@@ -229,6 +236,93 @@ export struct WebOAuthSheet {
     return true;
   }
 
+  /** Applies the account's mobile-US UA + client hints to this web context. */
+  private applyIdentity(): void {
+    try {
+      if (this.accountUserAgent.length > 0) {
+        const metadata: webview.UserAgentMetadata | null = this.userAgentMetadata;
+        this.popupController.setCustomUserAgent(this.accountUserAgent);
+        if (metadata !== null) {
+          this.popupController.setUserAgentMetadata(this.accountUserAgent, metadata);
+        }
+      }
+    } catch (err) {
+      appLogger.warn(TAG, 'setCustomUserAgent failed: ' + describeCatchError(err));
+    }
+  }
+
+  /**
+   * Loads `popupUrl` through the verified proxy.
+   *
+   * A ControllerHandler-bound OAuth popup may have started its first
+   * navigation with the DEFAULT UA before this sheet mounted (P1-APP-15);
+   * `stop()` first guarantees the document that actually renders was
+   * requested with the spoofed identity and the document-start scripts.
+   */
+  private loadPopupUrl(): void {
+    if (this.popupUrl.length === 0) {
+      return;
+    }
+    this.loadError = '';
+    this.deferredLoadPending = false;
+    try {
+      this.popupController.stop();
+    } catch (err) {
+      // No load in flight — fine.
+    }
+    try {
+      const headers: Array<Header> = [
+        { headerKey: 'Accept-Language', headerValue: POPUP_ACCEPT_LANGUAGE }
+      ];
+      this.popupController.loadUrl(this.popupUrl, headers);
+    } catch (err) {
+      appLogger.error(TAG, 'loadUrl failed: ' + describeCatchError(err));
+      this.loadError = '登录页面加载失败';
+    }
+  }
+
+  /**
+   * @Watch handler for `proxyGateReady`.
+   *
+   * Gate opens (false → true): replay the deferred popup load with the
+   * custom UA/metadata applied first. Gate closes (true → false): tear the
+   * popup document down (stop + about:blank) so no live OAuth socket keeps
+   * talking directly to the network (P1-APP-11, same policy as MuseWebHost).
+   */
+  onProxyGateChanged(): void {
+    if (this.proxyGateReady) {
+      this.loadError = '';
+      if (this.deferredLoadPending && this.popupUrl.length > 0) {
+        this.applyIdentity();
+        this.loadPopupUrl();
+      }
+      return;
+    }
+    this.deferredLoadPending = true;
+    if (this.attached) {
+      try {
+        this.popupController.stop();
+      } catch (err) {
+        // Popup already idle.
+      }
+      try {
+        this.popupController.loadUrl('about:blank');
+      } catch (err) {
+        // Controller detached — sheet teardown handles it.
+      }
+    }
+  }
+
+  /** Retry button: clear the error and reload through the verified proxy. */
+  private retryLoad(): void {
+    this.loadError = '';
+    if (!this.proxyGateReady) {
+      return;
+    }
+    this.applyIdentity();
+    this.loadPopupUrl();
+  }
+
   private goBack(): void {
     try {
       if (this.popupController.accessStep(-1)) {
@@ -240,6 +334,7 @@ export struct WebOAuthSheet {
   }
 
   private reload(): void {
+    this.loadError = '';
     try {
       this.popupController.refresh();
     } catch (err) {
@@ -280,6 +375,9 @@ export struct WebOAuthSheet {
           Button('‹')
             .width(40)
             .height(40)
+            // P1-UI-22: a fixed 40x40 Button still applies its default
+            // horizontal content padding, which clipped the glyph.
+            .padding({ left: 0, right: 0 })
             .fontSize(22)
             .fontColor(this.themeText())
             .backgroundColor(Color.Transparent)
@@ -298,6 +396,7 @@ export struct WebOAuthSheet {
         Button('⟳')
           .width(40)
           .height(40)
+          .padding({ left: 0, right: 0 })
           .fontSize(18)
           .fontColor(this.themeText())
           .backgroundColor(Color.Transparent)
@@ -308,6 +407,7 @@ export struct WebOAuthSheet {
         Button('×')
           .width(40)
           .height(40)
+          .padding({ left: 0, right: 0 })
           .fontSize(20)
           .fontColor(this.themeText())
           .backgroundColor(this.themeButtonBg())
@@ -337,7 +437,7 @@ export struct WebOAuthSheet {
         .strokeWidth(1)
 
       // ---- Popup web content ----
-      Column() {
+      Stack({ alignContent: Alignment.Center }) {
         Web({
           src: '',
           controller: this.popupController,
@@ -377,35 +477,25 @@ export struct WebOAuthSheet {
           .keyboardAppearance(WebKeyboardAppearanceMode.IMMERSIVE)
           .backgroundColor(this.themeBg())
           .width('100%')
-          .layoutWeight(1)
+          .height('100%')
           .onControllerAttached(() => {
             this.attached = true;
-            // Inherit the active account's mobile-US identity (per web context).
-            try {
-              if (this.accountUserAgent.length > 0) {
-                const metadata: webview.UserAgentMetadata | null = this.userAgentMetadata;
-                this.popupController.setCustomUserAgent(this.accountUserAgent);
-                if (metadata !== null) {
-                  this.popupController.setUserAgentMetadata(this.accountUserAgent, metadata);
-                }
-              }
-            } catch (err) {
-              appLogger.warn(TAG, 'setCustomUserAgent failed: ' + describeCatchError(err));
-            }
+            // P1-APP-15: apply the account identity IMMEDIATELY on attach,
+            // before any document can be requested.
+            this.applyIdentity();
             // Per-controller back/forward cache sizing (4 pages / 5 min):
             // back from an SSO redirect is instant instead of a reload.
             configureControllerPerformance(
               this.popupController, POPUP_BF_CACHE_SIZE, POPUP_BF_CACHE_TTL_SEC);
-            // Plain external/article links released the opener with
-            // setWebController(null): load the target here, in-sheet.
-            if (this.proxyGateReady && this.loadUrlOnAttach && this.popupUrl.length > 0) {
-              try {
-                const headers: Array<Header> = [
-                  { headerKey: 'Accept-Language', headerValue: POPUP_ACCEPT_LANGUAGE }
-                ];
-                this.popupController.loadUrl(this.popupUrl, headers);
-              } catch (err) {
-                appLogger.error(TAG, 'loadUrl(onAttach) failed: ' + describeCatchError(err));
+            // Explicit load with the spoofed UA already in place. A true
+            // OAuth popup whose opener already started a navigation is
+            // stopped first inside loadPopupUrl(). While the gate is closed
+            // the load is deferred to onProxyGateChanged().
+            if (this.popupUrl.length > 0) {
+              if (this.proxyGateReady) {
+                this.loadPopupUrl();
+              } else {
+                this.deferredLoadPending = true;
               }
             }
             this.syncBackState();
@@ -421,6 +511,8 @@ export struct WebOAuthSheet {
           })
           .onPageBegin((event: OnPageBeginEvent) => {
             this.pageTitle = '';
+            // A new navigation supersedes any previous error overlay.
+            this.loadError = '';
             // Reset the 2vp bar so a new popup navigation never starts at
             // the previous page's 100 %.
             this.progress = 0;
@@ -444,6 +536,51 @@ export struct WebOAuthSheet {
               // into an allowed navigation (a direct-IP leak vector).
               appLogger.error(TAG, 'onLoadIntercept failed: ' + describeCatchError(err));
               return true;
+            }
+          })
+          .onInterceptRequest((event: OnInterceptRequestEvent): WebResourceResponse => {
+            // Subresource kill switch: OAuth popup fetch/XHR/script requests
+            // must not reach the network while the gate is closed.
+            try {
+              if (!this.proxyGateReady) {
+                const requestUrl: string = event.request.getRequestUrl();
+                if (shouldBlockUrlForProxyGate(requestUrl, false)) {
+                  return buildProxyGateBlockedResponse();
+                }
+              }
+              return continueResourceRequest();
+            } catch (err) {
+              return this.proxyGateReady
+                ? continueResourceRequest()
+                : buildProxyGateBlockedResponse();
+            }
+          })
+          .onErrorReceive((event: OnErrorReceiveEvent) => {
+            try {
+              if (!event.request.isMainFrame()) {
+                return;
+              }
+              const code: number = event.error.getErrorCode();
+              // -3 ERR_ABORTED / -400 ERR_CACHE_MISS are redirect noise.
+              if (code === -3 || code === -400) {
+                return;
+              }
+              this.loadError = '网络错误 (' + code.toString() + ')';
+            } catch (err) {
+              // Introspection failure — keep the current overlay state.
+            }
+          })
+          .onHttpErrorReceive((event: OnHttpErrorReceiveEvent) => {
+            try {
+              if (!event.request.isMainFrame()) {
+                return;
+              }
+              const code: number = event.response.getResponseCode();
+              if (code >= 400) {
+                this.loadError = 'HTTP ' + code.toString();
+              }
+            } catch (err) {
+              // Introspection failure — keep the current overlay state.
             }
           })
           .multiWindowAccess(true)
@@ -476,6 +613,59 @@ export struct WebOAuthSheet {
               appLogger.warn(TAG, 'deny failed: ' + describeCatchError(err));
             }
           })
+
+        // ---- Fail-closed overlay (gate closed / load failed) ----
+        if (!this.proxyGateReady || this.loadError.length > 0) {
+          Column({ space: 10 }) {
+            if (!this.proxyGateReady) {
+              LoadingProgress()
+                .width(48)
+                .height(48)
+                .color('#4F6EF7')
+              Text('代理未就绪，已拦截直连')
+                .fontSize(16)
+                .fontWeight(500)
+                .fontColor(this.themeText())
+                .textAlign(TextAlign.Center)
+              Text('代理确认前不会向外部网络发送任何请求')
+                .fontSize(13)
+                .fontColor(this.isDark ? '#8A8A8A' : '#6B7280')
+                .textAlign(TextAlign.Center)
+            } else {
+              Row({ space: 6 }) {
+                Text('⚠')
+                  .fontSize(18)
+                  .fontColor(this.isDark ? '#FBBF24' : '#B45309')
+                Text('页面加载失败')
+                  .fontSize(16)
+                  .fontWeight(600)
+                  .fontColor(this.isDark ? '#FBBF24' : '#B45309')
+              }
+              Text(this.loadError)
+                .fontSize(13)
+                .fontColor(this.isDark ? '#D1D5DB' : '#4B5563')
+                .textAlign(TextAlign.Center)
+                .maxLines(3)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Button('重试')
+                .height(38)
+                .fontSize(14)
+                .fontColor('#FFFFFF')
+                .backgroundColor('#4F6EF7')
+                .borderRadius(19)
+                .accessibilityText('重新加载登录页面')
+                .onClick(() => {
+                  this.retryLoad();
+                })
+            }
+          }
+          .width('100%')
+          .height('100%')
+          .padding({ left: 24, right: 24 })
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
+          .backgroundColor(this.themeBg())
+        }
       }
       .width('100%')
       .layoutWeight(1)

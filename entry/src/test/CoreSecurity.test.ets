@@ -7,6 +7,7 @@
  */
 import { describe, it, expect } from '@ohos/hypium';
 import { redactSensitiveText } from '../main/ets/core/logging/SafeLogger';
+import { RetryableInit } from '../main/ets/core/RetryableInit';
 import { isAllowedMuseHost } from '../main/ets/core/constants/AppConfig';
 import {
   encodeBase64,
@@ -52,11 +53,32 @@ export default function coreSecurityTest() {
     it('redactsCookieHeaders', 0, () => {
       const a: string = redactSensitiveText('Cookie: sessionid=abcdef0123456789; theme=dark');
       expect(a.includes('abcdef0123456789')).assertFalse();
+      expect(a.includes('theme=dark')).assertFalse();
       expect(a.startsWith('Cookie:')).assertTrue();
 
       const b: string = redactSensitiveText('Set-Cookie: mgst_9f8e7d6c5b4a3210; Path=/');
       expect(b.includes('9f8e7d6c5b4a3210')).assertFalse();
       expect(b.startsWith('Set-Cookie:')).assertTrue();
+    });
+
+    it('redactsFullCookieHeaderLineThroughEndOfLine', 0, () => {
+      // P2-APP-10: redaction must not stop at the first ';'.
+      const out: string = redactSensitiveText('Cookie: a=1; b=2; c=3');
+      expect(out.includes('b=2')).assertFalse();
+      expect(out.includes('c=3')).assertFalse();
+      expect(out.startsWith('Cookie:')).assertTrue();
+      // Multi-line logs redact each header line independently.
+      const multi: string = redactSensitiveText('Cookie: x=1; y=2\r\nUser-Agent: ok');
+      expect(multi.includes('y=2')).assertFalse();
+      expect(multi.includes('User-Agent: ok')).assertTrue();
+    });
+
+    it('redactsAuthorizationBasicCredentials', 0, () => {
+      const out: string =
+        redactSensitiveText('Authorization: Basic dXNlcjpwYXNzd29yZA==');
+      expect(out.includes('dXNlcjpwYXNzd29yZA==')).assertFalse();
+      expect(out.indexOf('Basic')).assertLargerOrEqual(0);
+      expect(out.indexOf('<REDACTED>')).assertLargerOrEqual(0);
     });
 
     it('redactsBasicAuthUrls', 0, () => {
@@ -247,6 +269,61 @@ export default function coreSecurityTest() {
         threw = true;
       }
       expect(threw).assertTrue();
+    });
+
+    // ==================== RetryableInit (P1-APP-9) ====================
+
+    it('retryableInit_retriesAfterRejection', 0, async () => {
+      const gate: RetryableInit = new RetryableInit();
+      let attempts: number = 0;
+      const failing: () => Promise<void> = (): Promise<void> => {
+        attempts++;
+        return Promise.reject(new Error('transient'));
+      };
+      let firstRejected: boolean = false;
+      try {
+        await gate.run(failing);
+      } catch (err) {
+        firstRejected = true;
+      }
+      expect(firstRejected).assertTrue();
+      expect(attempts).assertEqual(1);
+      expect(gate.isCompleted()).assertFalse();
+      const succeeding: () => Promise<void> = (): Promise<void> => {
+        attempts++;
+        return Promise.resolve();
+      };
+      await gate.run(succeeding);
+      expect(attempts).assertEqual(2);
+      expect(gate.isCompleted()).assertTrue();
+      // Completed gate never re-runs the initializer.
+      await gate.run(failing);
+      expect(attempts).assertEqual(2);
+    });
+
+    it('retryableInit_sharesInFlightAttempt', 0, async () => {
+      const gate: RetryableInit = new RetryableInit();
+      let attempts: number = 0;
+      let releaseFn: () => void = (): void => {
+      };
+      let releaseReady: boolean = false;
+      const initializer: () => Promise<void> = (): Promise<void> => {
+        attempts++;
+        return new Promise<void>((resolve: () => void): void => {
+          releaseFn = resolve;
+          releaseReady = true;
+        });
+      };
+      const first: Promise<void> = gate.run(initializer);
+      const second: Promise<void> = gate.run(initializer);
+      expect(attempts).assertEqual(1);
+      expect(first === second).assertTrue();
+      if (releaseReady) {
+        releaseFn();
+      }
+      await first;
+      await second;
+      expect(gate.isCompleted()).assertTrue();
     });
   });
 }

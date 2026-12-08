@@ -21,6 +21,7 @@ import {
 } from '../main/ets/fingerprint/UsPersonaPresets';
 import {
   buildArkWebUserAgentMetadata,
+  backfillMobileUsFingerprint,
   buildChromeBrands,
   buildMobileChromeUserAgent,
   computeFingerprintHash,
@@ -32,7 +33,15 @@ import {
   escapeJsStringLiteral
 } from '../main/ets/fingerprint/FingerprintScriptBuilder';
 import {
+  buildCorruptIndexBackupPath,
+  planProfileIndexLoad,
+  ProfileIndexLoadAction,
+  ProfileIndexLoadPlan,
+  sanitizePersistedLastUrl
+} from '../main/ets/profiles/ProfileRepository';
+import {
   buildStorageCaptureJs,
+  buildStorageRestoreGuardKey,
   buildStorageRestoreScript,
   formatCookieForRestore,
   FormattedCookie,
@@ -195,6 +204,25 @@ export default function profilesFingerprintTest() {
       expect(fp.presetId).assertEqual('galaxy_s25_ultra');
       expect(fp.timezone).assertEqual('America/Phoenix');
       expect(fp.timezoneOffsetMinutes).assertEqual(420);
+    });
+
+    it('generateUnique_afterDeletingNewYorkUsesFreeZone', 0, () => {
+      // P2-APP-14: deleting the NY profile must free New_York for the next
+      // account instead of unconditionally rotating onto an already-used
+      // zone (the old `if (zone === PRIMARY[0])` branch did exactly that).
+      const existing: Array<MobileUsFingerprint> = [];
+      for (let i = 0; i < 5; i++) {
+        existing.push(generateUniqueMobileFingerprint(existing));
+      }
+      const remaining: Array<MobileUsFingerprint> = [];
+      for (let i = 1; i < existing.length; i++) {
+        remaining.push(existing[i]);
+      }
+      const next: MobileUsFingerprint = generateUniqueMobileFingerprint(remaining);
+      expect(next.timezone).assertEqual('America/New_York');
+      for (let i = 0; i < remaining.length; i++) {
+        expect(next.timezone === remaining[i].timezone).assertFalse();
+      }
     });
 
     it('fingerprintHash_deterministicAndDistinct', 0, () => {
@@ -574,6 +602,115 @@ export default function profilesFingerprintTest() {
       };
       const js2: string = buildStorageRestoreScript(emptySnap);
       expect(js2.indexOf('ORIGIN!==""')).assertLarger(0);
+    });
+
+    it('storageRestoreScript_isOneShotPerMount', 0, () => {
+      const snap: StorageSnapshot = {
+        origin: 'https://muse.ai',
+        localStorage: [{ key: 'tok', value: 'abc' }],
+        sessionStorage: [],
+        capturedAt: 777
+      };
+      const js: string = buildStorageRestoreScript(snap);
+      const guardKey: string = buildStorageRestoreGuardKey(snap);
+      expect(guardKey.indexOf('__muse_storage_restored_')).assertEqual(0);
+      expect(js.indexOf(guardKey)).assertLargerOrEqual(0);
+      // A reload must return BEFORE replaying the stale switch-time snapshot.
+      const guardCheck: number = js.indexOf('sessionStorage.getItem(GUARD)==="1"');
+      const replay: number = js.indexOf('replay(window.localStorage,L)');
+      expect(guardCheck).assertLargerOrEqual(0);
+      expect(replay).assertLargerOrEqual(0);
+      expect(guardCheck < replay).assertTrue();
+      // The sentinel is written only after the hydration replay.
+      const setGuard: number = js.indexOf('sessionStorage.setItem(GUARD,"1")');
+      expect(setGuard > replay).assertTrue();
+      // A different snapshot (new mount) uses a different sentinel.
+      const snapB: StorageSnapshot = {
+        origin: 'https://muse.ai',
+        localStorage: [{ key: 'tok', value: 'xyz' }],
+        sessionStorage: [],
+        capturedAt: 778
+      };
+      expect(buildStorageRestoreGuardKey(snapB) === guardKey).assertFalse();
+    });
+
+    // ---------- legacy fingerprint backfill ----------
+    it('backfill_restoresMissingProtectionTogglesAndFields', 0, () => {
+      // Legacy JSON may miss every field; the typed fixture mimics one.
+      const legacyRaw: string = '{"timezone":"America/Chicago","seed":42}';
+      const partial: MobileUsFingerprint = JSON.parse(legacyRaw) as MobileUsFingerprint;
+      const filled: MobileUsFingerprint = backfillMobileUsFingerprint(partial);
+      expect(filled.isMobile).assertTrue();
+      expect(filled.webrtcProtectionEnabled).assertTrue();
+      expect(filled.canvasNoiseEnabled).assertTrue();
+      expect(filled.webglNoiseEnabled).assertTrue();
+      expect(filled.audioNoiseEnabled).assertTrue();
+      expect(filled.clientRectsNoiseEnabled).assertTrue();
+      expect(filled.hideWebViewArtifacts).assertTrue();
+      expect(filled.deviceModel.length > 0).assertTrue();
+      const normalized: MobileUsFingerprint =
+        normalizeAndValidateFingerprint(filled, false);
+      // The normalizer rebuilds an empty/legacy UA from the device fields.
+      expect(normalized.userAgent.indexOf('Mobile Safari')).assertLarger(0);
+      expect(normalized.isMobile).assertTrue();
+      expect(normalized.timezone).assertEqual('America/Chicago');
+      expect(normalized.timezoneOffsetMinutes).assertEqual(360);
+      expect(normalized.fingerprintHash.length).assertEqual(8);
+    });
+
+    // ---------- persisted lastUrl sanitization (P2-APP-8) ----------
+    it('sanitizePersistedLastUrl_stripsQueryFragmentAndRejectsNonHttps', 0, () => {
+      expect(sanitizePersistedLastUrl('https://auth.muse.ai/callback?code=abc#frag'))
+        .assertEqual('https://auth.muse.ai/callback');
+      expect(sanitizePersistedLastUrl('https://muse.ai/chats?x=1'))
+        .assertEqual('https://muse.ai/chats');
+      expect(sanitizePersistedLastUrl('http://muse.ai/x')).assertEqual('https://muse.ai/');
+      expect(sanitizePersistedLastUrl('resource://rawfile/web_error.html'))
+        .assertEqual('https://muse.ai/');
+      expect(sanitizePersistedLastUrl('about:blank')).assertEqual('https://muse.ai/');
+      expect(sanitizePersistedLastUrl('data:text/html,hello')).assertEqual('https://muse.ai/');
+      expect(sanitizePersistedLastUrl('')).assertEqual('');
+    });
+
+    // ---------- corrupt index backup planning (P1-APP-8) ----------
+    it('planProfileIndexLoad_backsUpCorruptAndEmptyReads', 0, () => {
+      // Corrupt JSON → backup before recreation (never silently overwrite).
+      expect(planProfileIndexLoad('not json {{{', true).action)
+        .assertEqual(ProfileIndexLoadAction.BACKUP_AND_RECREATE);
+      // Empty read of an existing file (truncated / IO failure) → backup.
+      expect(planProfileIndexLoad('', true).action)
+        .assertEqual(ProfileIndexLoadAction.BACKUP_AND_RECREATE);
+      // Missing file → clean recreation without a backup.
+      expect(planProfileIndexLoad('', false).action)
+        .assertEqual(ProfileIndexLoadAction.RECREATE);
+      // Valid JSON with an empty profile list → recreate profile 1 cleanly.
+      expect(planProfileIndexLoad('{"profiles":[]}', true).action)
+        .assertEqual(ProfileIndexLoadAction.RECREATE);
+      // Wrong top-level shape → backup.
+      expect(planProfileIndexLoad('{"profiles":{}}', true).action)
+        .assertEqual(ProfileIndexLoadAction.BACKUP_AND_RECREATE);
+      expect(buildCorruptIndexBackupPath('/data/index.json', 123))
+        .assertEqual('/data/index.json.corrupt-123');
+    });
+
+    it('planProfileIndexLoad_normalizesLegacyEntries', 0, () => {
+      const raw: string = '{"version":1,"activeProfileId":"p1","nextBadgeNumber":2,'
+        + '"profiles":[{"id":"p1","name":"Muse · US-1","badgeText":"M1",'
+        + '"accentColor":"#123456","createdAt":1,"lastUsedAt":2,"cookieCount":3,'
+        + '"lastUrl":"https://auth.muse.ai/callback?code=secret#frag",'
+        + '"fingerprint":{"timezone":"America/Chicago","seed":42},"isIncognito":false}]}';
+      const plan: ProfileIndexLoadPlan = planProfileIndexLoad(raw, true);
+      expect(plan.action).assertEqual(ProfileIndexLoadAction.USE_PARSED);
+      const index = plan.index!;
+      expect(index.profiles.length).assertEqual(1);
+      expect(index.activeProfileId).assertEqual('p1');
+      // Query/fragment (OAuth code) stripped from the plaintext index.
+      expect(index.profiles[0].lastUrl).assertEqual('https://auth.muse.ai/callback');
+      // Legacy fingerprint backfilled: shields ON, mobile forced true.
+      expect(index.profiles[0].fingerprint.webrtcProtectionEnabled).assertTrue();
+      expect(index.profiles[0].fingerprint.canvasNoiseEnabled).assertTrue();
+      expect(index.profiles[0].fingerprint.isMobile).assertTrue();
+      expect(index.profiles[0].fingerprint.timezone).assertEqual('America/Chicago');
     });
   });
 }

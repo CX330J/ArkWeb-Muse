@@ -501,6 +501,48 @@ export function shouldBlockUrlForProxyGate(rawUrl: string, proxyGateReady: boole
   return false;
 }
 
+/** HTTP status of a request blocked by the closed proxy gate. */
+export const PROXY_GATE_BLOCKED_STATUS: number = 403;
+
+/**
+ * Synthesized empty 403 for `<Web>.onInterceptRequest` while the fail-closed
+ * proxy gate is closed (P0-APP-2).
+ *
+ * `onLoadIntercept` only covers NAVIGATIONS; a loaded page can still issue
+ * `fetch` / XHR / `<script>` / image subresource requests. Returning this
+ * response with `responseIsReady = true` makes ArkWeb consume a local 403
+ * body and NEVER opens a socket for the request.
+ */
+export function buildProxyGateBlockedResponse(): WebResourceResponse {
+  const response: WebResourceResponse = new WebResourceResponse();
+  response.setResponseCode(PROXY_GATE_BLOCKED_STATUS);
+  response.setReasonMessage('Forbidden');
+  response.setResponseMimeType('text/plain');
+  response.setResponseEncoding('utf-8');
+  response.setResponseData('');
+  const headers: Array<Header> = [
+    { headerKey: 'Cache-Control', headerValue: 'no-store' },
+    { headerKey: 'Content-Length', headerValue: '0' }
+  ];
+  response.setResponseHeader(headers);
+  response.setResponseIsReady(true);
+  return response;
+}
+
+/**
+ * ArkWeb's documented pass-through sentinel is a NULL return ("If the
+ * response value is null, the Web will continue to load the resources"),
+ * but the d.ts callback type has no null union. The generic assertion keeps
+ * the runtime contract without weakening the callback signature.
+ */
+function passthroughResponse<T>(): T {
+  return null as T;
+}
+
+export function continueResourceRequest(): WebResourceResponse {
+  return passthroughResponse<WebResourceResponse>();
+}
+
 // ---------------------------------------------------------------------------
 // Muse origin guard + scroll-smoothness hint
 // ---------------------------------------------------------------------------

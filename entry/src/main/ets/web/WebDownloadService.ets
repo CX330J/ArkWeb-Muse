@@ -25,6 +25,7 @@ import { common } from '@kit.AbilityKit';
 import { emitter } from '@kit.BasicServicesKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { DownloadTaskUiState } from '../contracts/WebContracts';
+import { CoreServices } from '../core/CoreServices';
 
 const TAG: string = 'WebDownloadService';
 
@@ -38,23 +39,21 @@ const DOWNLOAD_SUBDIR: string = 'web_download';
 let nextEmitterBaseId: number = 77000;
 
 /**
- * Redacted catch summary: BusinessError numeric code + message only.
+ * Redacted catch summary: BusinessError numeric code or Error name only.
  *
- * NEVER JSON.stringify a raw error here: a download failure payload can embed
- * the source URL (with its signed query) or the local temp path, and neither
- * belongs in the system log.
+ * NEVER include `be.message` here: a download failure payload can embed the
+ * source URL (with its signed query) or the local temp path, and neither
+ * belongs in the system log (P2-APP-10).
  */
 function describeCatchError(err: Object): string {
   const be: BusinessError = err as BusinessError;
-  const code: number = typeof be.code === 'number' ? be.code : 0;
-  const message: string = typeof be.message === 'string' ? be.message : '';
-  if (message.length > 0) {
-    return 'code=' + code.toString() + ', ' + message;
+  if (typeof be.code === 'number') {
+    return 'code=' + be.code.toString();
   }
   if (err instanceof Error) {
     return 'name=' + err.name;
   }
-  return 'code=' + code.toString();
+  return 'unknown';
 }
 
 /**
@@ -150,14 +149,14 @@ export async function streamCopyFile(srcPath: string, dstUri: string): Promise<v
       try {
         fileIo.closeSync(srcFile);
       } catch (err) {
-        console.warn(TAG + ' close src failed: ' + describeCatchError(err));
+        CoreServices.logger.warn(TAG, 'close src failed: ' + describeCatchError(err));
       }
     }
     if (dstFile !== null) {
       try {
         fileIo.closeSync(dstFile);
       } catch (err) {
-        console.warn(TAG + ' close dst failed: ' + describeCatchError(err));
+        CoreServices.logger.warn(TAG, 'close dst failed: ' + describeCatchError(err));
       }
     }
   }
@@ -174,7 +173,7 @@ export function ensureDownloadDir(cacheDir: string): void {
     const be: BusinessError = err as BusinessError;
     // 13900015 = EEXIST: concurrent creation, fine.
     if (be.code !== 13900015) {
-      console.error(TAG + ' mkdirSync failed: ' + be.code + ', ' + be.message);
+      CoreServices.logger.error(TAG, 'mkdirSync failed: code=' + be.code);
     }
   }
 }
@@ -186,10 +185,10 @@ function deleteQuietly(path: string): void {
   }
   try {
     fileIo.unlink(path).catch((err: BusinessError) => {
-      console.warn(TAG + ' unlink failed: code=' + err.code);
+      CoreServices.logger.warn(TAG, 'unlink failed: code=' + err.code);
     });
   } catch (err) {
-    console.warn(TAG + ' unlink threw: ' + describeCatchError(err));
+    CoreServices.logger.warn(TAG, 'unlink threw: ' + describeCatchError(err));
   }
 }
 
@@ -298,7 +297,9 @@ export struct DownloadConfirmDialog {
     this.percent = 0;
     this.completed = false;
     this.errorText = '';
-    this.fileName = '';
+    // `fileName` is an incoming @State assigned by the host before
+    // aboutToAppear; resetting it here wiped the name the dialog was given
+    // (P2-APP-7). It is refreshed on every new dialog instance instead.
   }
 
   private handleCancel(): void {
@@ -451,7 +452,7 @@ export class WebDownloadCoordinator {
         this.callbacksBound = true;
       }
     } catch (err) {
-      console.error(TAG + ' attachToController failed: ' + describeCatchError(err));
+      CoreServices.logger.error(TAG, 'attachToController failed: ' + describeCatchError(err));
     }
   }
 
@@ -482,7 +483,7 @@ export class WebDownloadCoordinator {
         item.start(this.currentTempPath);
         this.postState(DOWNLOAD_STATE_DOWNLOADING);
       } catch (err) {
-        console.error(TAG + ' onBeforeDownload failed: ' + describeCatchError(err));
+        CoreServices.logger.error(TAG, 'onBeforeDownload failed: ' + describeCatchError(err));
         this.postState(DOWNLOAD_STATE_FAILED);
       }
     });
@@ -494,7 +495,7 @@ export class WebDownloadCoordinator {
           this.postProgress(pct);
         }
       } catch (err) {
-        console.warn(TAG + ' onDownloadUpdated failed: ' + describeCatchError(err));
+        CoreServices.logger.warn(TAG, 'onDownloadUpdated failed: ' + describeCatchError(err));
       }
     });
     this.delegate.onDownloadFailed((item: webview.WebDownloadItem) => {
@@ -551,7 +552,7 @@ export class WebDownloadCoordinator {
       }
       await streamCopyFile(tempPath, uris[0]);
     } catch (err) {
-      console.error(TAG + ' saveCompletedFile failed: ' + describeCatchError(err));
+      CoreServices.logger.error(TAG, 'saveCompletedFile failed: ' + describeCatchError(err));
     } finally {
       deleteQuietly(tempPath);
       this.clearSession();
@@ -565,7 +566,7 @@ export class WebDownloadCoordinator {
       try {
         item.cancel();
       } catch (err) {
-        console.warn(TAG + ' cancel failed: ' + describeCatchError(err));
+        CoreServices.logger.warn(TAG, 'cancel failed: ' + describeCatchError(err));
       }
     }
     this.deleteTempQuietly();
@@ -582,7 +583,7 @@ export class WebDownloadCoordinator {
     try {
       emitter.emit<number>(DOWNLOAD_PROGRESS_EVENT_ID, { data: percent });
     } catch (err) {
-      console.warn(TAG + ' emit progress failed: ' + describeCatchError(err));
+      CoreServices.logger.warn(TAG, 'emit progress failed: ' + describeCatchError(err));
     }
   }
 
@@ -590,7 +591,7 @@ export class WebDownloadCoordinator {
     try {
       emitter.emit<number>(DOWNLOAD_STATE_EVENT_ID, { data: state });
     } catch (err) {
-      console.warn(TAG + ' emit state failed: ' + describeCatchError(err));
+      CoreServices.logger.warn(TAG, 'emit state failed: ' + describeCatchError(err));
     }
   }
 }

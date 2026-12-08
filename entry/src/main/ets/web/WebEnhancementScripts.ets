@@ -134,9 +134,14 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '};' +
   'var MuseNotification=function(title,options){' +
   'var opts=options||{};' +
+  'var data0=(opts.data&&typeof opts.data==="object")?opts.data:{};' +
   'this.title=safeText(title||"Muse");' +
   'this.body=safeText(opts.body);' +
   'this.tag=safeText(opts.tag);' +
+  // Same session key buildPayload() uses: tag || data.sessionId. The native
+  // side hashes the PUBLISHED sessionId, so close() must cancel that exact
+  // id even when `tag` is empty (P2-APP-22).
+  'this.__museSessionId=safeText(opts.tag||data0.sessionId||data0.session_id);' +
   'this.data=opts.data;' +
   'this.silent=opts.silent===true;' +
   'this.onclick=(typeof opts.onclick==="function")?opts.onclick:null;' +
@@ -145,7 +150,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '};' +
   'MuseNotification.prototype.close=function(){' +
   'this.__museClosed=true;' +
-  'try{if(hasFn("cancel")){bridge.cancel(this.tag);}}catch(e){}' +
+  'try{if(hasFn("cancel")){bridge.cancel(this.__museSessionId||this.tag);}}catch(e){}' +
   '};' +
   'MuseNotification.prototype.addEventListener=function(){};' +
   'MuseNotification.prototype.removeEventListener=function(){};' +

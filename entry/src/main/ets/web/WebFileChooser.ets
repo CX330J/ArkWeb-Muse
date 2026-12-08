@@ -212,18 +212,17 @@ function openCameraPicker(event: OnShowFileSelectorEvent, context: common.UIAbil
 function openPhotoPicker(event: OnShowFileSelectorEvent): void {
   const acceptTypes: Array<string> = event.fileSelector.getAcceptType();
   let wantsVideo: boolean = false;
-  let wantsImage: boolean = false;
   for (const raw of acceptTypes) {
     const t: string = raw.trim().toLowerCase();
     if (t.startsWith('video/') || (t.startsWith('.') && VIDEO_EXTS.has(t.substring(1)))) {
       wantsVideo = true;
-    } else if (t.startsWith('image/') || (t.startsWith('.') && IMAGE_EXTS.has(t.substring(1)))) {
-      wantsImage = true;
     }
   }
   const photoPicker = new photoAccessHelper.PhotoViewPicker();
   const options = new photoAccessHelper.PhotoSelectOptions();
-  if (wantsVideo && !wantsImage) {
+  // P2-APP-21: a mixed `image/*,video/*` input must open the combined picker;
+  // the old `wantsVideo && !wantsImage` check silently limited it to images.
+  if (wantsVideo) {
     options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE;
   } else {
     options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;

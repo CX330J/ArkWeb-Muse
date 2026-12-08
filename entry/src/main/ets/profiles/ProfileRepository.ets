@@ -24,6 +24,7 @@ import {
   UsTimezoneId
 } from '../contracts/ProfileContracts';
 import {
+  backfillMobileUsFingerprint,
   generateUniqueMobileFingerprint,
   normalizeAndValidateFingerprint,
   accentColorForSlot,
@@ -32,8 +33,11 @@ import {
 
 const TAG: string = 'ProfileRepository';
 
+/** Canonical home URL used when a persisted `lastUrl` is not acceptable. */
+export const FALLBACK_LAST_URL: string = 'https://muse.ai/';
+
 /** Metadata entry persisted inside index.json. */
-interface ProfileIndexEntry {
+export interface ProfileIndexEntry {
   id: string;
   name: string;
   badgeText: string;
@@ -47,11 +51,27 @@ interface ProfileIndexEntry {
 }
 
 /** Root shape of index.json. */
-interface ProfileIndexFile {
+export interface ProfileIndexFile {
   version: number;
   activeProfileId: string;
   nextBadgeNumber: number;
   profiles: Array<ProfileIndexEntry>;
+}
+
+/** How `loadOrCreateIndex()` should treat the on-disk index (P1-APP-8). */
+export enum ProfileIndexLoadAction {
+  /** Parsed + normalized successfully — use it as-is. */
+  USE_PARSED = 0,
+  /** Corrupt/partial file: rename to `.corrupt-<ts>` before recreating. */
+  BACKUP_AND_RECREATE = 1,
+  /** No usable file (fresh install / empty profile list): create profile 1. */
+  RECREATE = 2
+}
+
+/** Pure result of classifying the on-disk index state. */
+export interface ProfileIndexLoadPlan {
+  action: ProfileIndexLoadAction;
+  index: ProfileIndexFile | null;
 }
 
 /** Pure helper: builds the badge text for a slot number (M1, M2, ...). */
@@ -62,6 +82,189 @@ export function buildBadgeText(slotNumber: number): string {
 /** Pure helper: builds the default profile display name (Muse · US-N). */
 export function buildProfileName(slotNumber: number): string {
   return 'Muse · US-' + slotNumber.toString();
+}
+
+/**
+ * Pure helper: backup path for a corrupt/partial index.json. The original
+ * file is renamed to `<index>.corrupt-<epochMs>` before any recreation so a
+ * single parse/IO error can never silently destroy profile metadata
+ * (P1-APP-8).
+ */
+export function buildCorruptIndexBackupPath(indexPath: string, timestampMs: number): string {
+  return indexPath + '.corrupt-' + timestampMs.toString();
+}
+
+/**
+ * Pure helper: sanitizes a URL before it is persisted in the plaintext
+ * `index.json` and replayed as the next launch URL (P2-APP-8).
+ *
+ * OAuth callbacks carry `?code=…` / `#token=…`; persisting them would replay
+ * a one-time authorization code on the next cold start. Query strings and
+ * fragments are stripped, only `https://` survives, and every non-web scheme
+ * (`resource:`, `about:`, `data:`, `blob:`, `file:`, http:) falls back to the
+ * Muse home page. An empty input stays empty ("no last URL").
+ */
+export function sanitizePersistedLastUrl(rawUrl: string): string {
+  const trimmed: string = rawUrl.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  const lower: string = trimmed.toLowerCase();
+  if (!lower.startsWith('https://')) {
+    return FALLBACK_LAST_URL;
+  }
+  let clean: string = trimmed;
+  const hashIndex: number = clean.indexOf('#');
+  if (hashIndex >= 0) {
+    clean = clean.substring(0, hashIndex);
+  }
+  const queryIndex: number = clean.indexOf('?');
+  if (queryIndex >= 0) {
+    clean = clean.substring(0, queryIndex);
+  }
+  if (clean.length <= 'https://'.length) {
+    return FALLBACK_LAST_URL;
+  }
+  return clean;
+}
+
+/** Module-level empty index factory (usable by pure load planning). */
+function emptyProfileIndex(): ProfileIndexFile {
+  const idx: ProfileIndexFile = {
+    version: 1,
+    activeProfileId: '',
+    nextBadgeNumber: 1,
+    profiles: []
+  };
+  return idx;
+}
+
+/** Runtime-safe string read for legacy/partial index entries. */
+function entryString(value: string | undefined | null, fallback: string): string {
+  return (typeof value === 'string' && value.length > 0) ? value : fallback;
+}
+
+/** Runtime-safe finite-number read for legacy/partial index entries. */
+function entryNumber(value: number | undefined | null, fallback: number): number {
+  return (typeof value === 'number' && isFinite(value)) ? value : fallback;
+}
+
+/**
+ * Normalizes a parsed index: validates every entry, backfills legacy
+ * fingerprints through `backfillMobileUsFingerprint` +
+ * `normalizeAndValidateFingerprint` (missing WebRTC/canvas toggles become
+ * ON, `isMobile` becomes true), sanitizes `lastUrl`, drops duplicate ids,
+ * and repairs `activeProfileId` / `nextBadgeNumber`.
+ */
+export function normalizeProfileIndex(parsed: ProfileIndexFile): ProfileIndexFile {
+  const out: ProfileIndexFile = emptyProfileIndex();
+  const entries: Array<ProfileIndexEntry> = [];
+  const seenIds: Set<string> = new Set<string>();
+  const existingFps: Array<MobileUsFingerprint> = [];
+  const rawEntries: Array<ProfileIndexEntry> = parsed.profiles;
+  for (let i = 0; i < rawEntries.length; i++) {
+    const e: ProfileIndexEntry = rawEntries[i];
+    if (e === null || e === undefined) {
+      continue;
+    }
+    const id: string = entryString(e.id, '');
+    if (id.length === 0 || seenIds.has(id)) {
+      continue;
+    }
+    seenIds.add(id);
+    const rawFp: MobileUsFingerprint | null =
+      (e.fingerprint !== undefined && e.fingerprint !== null) ? e.fingerprint : null;
+    let fp: MobileUsFingerprint;
+    if (rawFp === null) {
+      // Missing fingerprint object (very old build): generate a fresh one.
+      fp = generateUniqueMobileFingerprint(existingFps);
+    } else {
+      fp = normalizeAndValidateFingerprint(backfillMobileUsFingerprint(rawFp), false);
+    }
+    existingFps.push(fp);
+    const entry: ProfileIndexEntry = {
+      id: id,
+      name: entryString(e.name, buildProfileName(i + 1)),
+      badgeText: entryString(e.badgeText, buildBadgeText(i + 1)),
+      accentColor: entryString(e.accentColor, accentColorForSlot(i)),
+      createdAt: entryNumber(e.createdAt, Date.now()),
+      lastUsedAt: entryNumber(e.lastUsedAt, Date.now()),
+      cookieCount: Math.max(0, entryNumber(e.cookieCount, 0)),
+      lastUrl: sanitizePersistedLastUrl(entryString(e.lastUrl, '')),
+      fingerprint: fp,
+      isIncognito: e.isIncognito === true
+    };
+    entries.push(entry);
+  }
+  out.profiles = entries;
+  if (entries.length === 0) {
+    return out;
+  }
+  let active: string = entryString(parsed.activeProfileId, '');
+  let activeFound: boolean = false;
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i].id === active) {
+      activeFound = true;
+      break;
+    }
+  }
+  out.activeProfileId = activeFound ? active : entries[0].id;
+  let next: number = entryNumber(parsed.nextBadgeNumber, 1);
+  if (next <= entries.length) {
+    next = entries.length + 1;
+  }
+  out.nextBadgeNumber = next;
+  out.version = entryNumber(parsed.version, 1);
+  return out;
+}
+
+/**
+ * Pure helper: classifies the on-disk index without touching the file
+ * system. Corrupt JSON / empty reads / malformed shapes request a backup
+ * before recreation; an empty profile list is recreated cleanly instead of
+ * leaving `getActiveProfile()` to throw later (P1-APP-8).
+ */
+export function planProfileIndexLoad(raw: string, fileExists: boolean): ProfileIndexLoadPlan {
+  const recreate: ProfileIndexLoadPlan = {
+    action: ProfileIndexLoadAction.RECREATE,
+    index: null
+  };
+  if (!fileExists) {
+    return recreate;
+  }
+  if (raw.length === 0) {
+    const backup: ProfileIndexLoadPlan = {
+      action: ProfileIndexLoadAction.BACKUP_AND_RECREATE,
+      index: null
+    };
+    return backup;
+  }
+  let parsed: ProfileIndexFile | null = null;
+  try {
+    parsed = JSON.parse(raw) as ProfileIndexFile;
+  } catch (err) {
+    parsed = null;
+  }
+  if (parsed === null || parsed === undefined || parsed.profiles === undefined
+    || parsed.profiles === null || !Array.isArray(parsed.profiles)) {
+    const backup: ProfileIndexLoadPlan = {
+      action: ProfileIndexLoadAction.BACKUP_AND_RECREATE,
+      index: null
+    };
+    return backup;
+  }
+  if (parsed.profiles.length === 0) {
+    return recreate;
+  }
+  const normalized: ProfileIndexFile = normalizeProfileIndex(parsed);
+  if (normalized.profiles.length === 0) {
+    return recreate;
+  }
+  const use: ProfileIndexLoadPlan = {
+    action: ProfileIndexLoadAction.USE_PARSED,
+    index: normalized
+  };
+  return use;
 }
 
 export class ProfileRepository implements IProfileRepository {
@@ -78,17 +281,7 @@ export class ProfileRepository implements IProfileRepository {
     this.profilesDir = '';
     this.indexPath = '';
     this.initialized = false;
-    this.index = ProfileRepository.emptyIndex();
-  }
-
-  private static emptyIndex(): ProfileIndexFile {
-    const idx: ProfileIndexFile = {
-      version: 1,
-      activeProfileId: '',
-      nextBadgeNumber: 1,
-      profiles: []
-    };
-    return idx;
+    this.index = emptyProfileIndex();
   }
 
   async init(filesDir: string): Promise<void> {
@@ -214,26 +407,70 @@ export class ProfileRepository implements IProfileRepository {
   }
 
   private async loadOrCreateIndex(): Promise<void> {
-    let loaded: boolean = false;
+    let exists: boolean = false;
+    let raw: string = '';
+    let readFailed: boolean = false;
     try {
-      if (fileIo.accessSync(this.indexPath)) {
-        const raw: string = fileIo.readTextSync(this.indexPath);
-        if (raw.length > 0) {
-          const parsed: ProfileIndexFile = JSON.parse(raw) as ProfileIndexFile;
-          if (parsed && parsed.profiles) {
-            this.index = parsed;
-            loaded = true;
-          }
-        }
+      exists = fileIo.accessSync(this.indexPath);
+      if (exists) {
+        raw = fileIo.readTextSync(this.indexPath);
       }
     } catch (err) {
-      this.logger.warn(TAG, 'index load failed, recreating: ' + JSON.stringify(err));
-      loaded = false;
+      // Distinguish a missing file (ENOENT → clean install) from a real IO
+      // failure (lock/permission): the latter must never silently wipe an
+      // existing index without a backup (P1-APP-8).
+      readFailed = true;
+      raw = '';
+      this.logger.warn(TAG, 'index read failed: ' + JSON.stringify(err));
     }
-    if (!loaded) {
-      this.index = ProfileRepository.emptyIndex();
-      await this.createInitialProfile();
-      await this.flushIndex();
+    let plan: ProfileIndexLoadPlan;
+    if (readFailed) {
+      const backup: ProfileIndexLoadPlan = {
+        action: ProfileIndexLoadAction.BACKUP_AND_RECREATE,
+        index: null
+      };
+      plan = backup;
+    } else {
+      plan = planProfileIndexLoad(raw, exists);
+    }
+    if (plan.action === ProfileIndexLoadAction.USE_PARSED && plan.index !== null) {
+      this.index = plan.index;
+      // Persist schema migration / lastUrl sanitization when normalization
+      // changed the on-disk representation. Failure is non-fatal: the
+      // in-memory index is already safe and the next write retries.
+      const normalizedJson: string = JSON.stringify(this.index);
+      if (normalizedJson !== raw) {
+        try {
+          this.writeFileAtomic(this.indexPath, normalizedJson);
+        } catch (err) {
+          this.logger.warn(TAG, 'index migration flush failed: ' + JSON.stringify(err));
+        }
+      }
+      return;
+    }
+    if (plan.action === ProfileIndexLoadAction.BACKUP_AND_RECREATE) {
+      this.backupCorruptIndex();
+    }
+    this.index = emptyProfileIndex();
+    await this.createInitialProfile();
+    await this.flushIndex();
+  }
+
+  /**
+   * Renames a corrupt/partial `index.json` to `index.json.corrupt-<ts>`
+   * before the fresh index is written. A failed backup is logged but never
+   * prevents recovery (the alternative is a permanently broken app).
+   */
+  private backupCorruptIndex(): void {
+    try {
+      if (!fileIo.accessSync(this.indexPath)) {
+        return;
+      }
+      const backupPath: string = buildCorruptIndexBackupPath(this.indexPath, Date.now());
+      fileIo.renameSync(this.indexPath, backupPath);
+      this.logger.warn(TAG, 'corrupt index backed up');
+    } catch (err) {
+      this.logger.error(TAG, 'corrupt index backup failed: ' + JSON.stringify(err));
     }
   }
 
@@ -495,7 +732,9 @@ export class ProfileRepository implements IProfileRepository {
     const entry: ProfileIndexEntry | null = this.findEntry(profileId);
     if (entry !== null) {
       entry.cookieCount = payload.cookies.length;
-      entry.lastUrl = payload.lastUrl;
+      // P2-APP-8: never persist OAuth callback query/fragment (one-time
+      // codes) or non-web URLs in the plaintext index.
+      entry.lastUrl = sanitizePersistedLastUrl(payload.lastUrl);
       entry.lastUsedAt = Date.now();
       await this.flushIndex();
     }

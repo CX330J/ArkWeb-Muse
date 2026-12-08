@@ -150,6 +150,42 @@ export default function fingerprintScriptBuilderTest() {
         // Raw ip/address fields are copied only when they do not exist.
         expect(script.indexOf('stat.ip!==undefined||stat.address!==undefined')).assertLargerOrEqual(0);
       });
+
+      it('pinsPrototypeConstructorToPatchedPC', 0, () => {
+        // `new (RTCPeerConnection.prototype.constructor)(…)` must yield the
+        // GUARDED constructor, never the native one (P0-APP-4).
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('protoP.__museRtcProtoPatched')).assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'Object.defineProperty(protoP,"constructor",{value:PatchedPC,writable:true,configurable:true})'))
+          .assertLargerOrEqual(0);
+      });
+
+      it('patchesNativePrototypeMethodsDirectly', 0, () => {
+        // `.prototype.setConfiguration.call(pc, …)` / `.createOffer.call(…)`
+        // bypass instance wrappers; the native prototype itself is patched.
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('patchProtoMethod("setConfiguration",function(orig){'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('patchProtoMethod("createOffer",function(orig){'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('patchProtoMethod("createAnswer",function(orig){'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('patchProtoMethod("setLocalDescription",function(orig){'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('patchProtoMethod("getStats",function(orig){'))
+          .assertLargerOrEqual(0);
+        // The prototype setConfiguration forces relay-only on every call.
+        expect(script.indexOf('return orig.call(this,lockRtcConfig(config));'))
+          .assertLargerOrEqual(0);
+      });
+
+      it('definesScrubbedDescriptionGettersOnPrototype', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('defineProtoGetter("localDescription")')).assertLargerOrEqual(0);
+        expect(script.indexOf('defineProtoGetter("currentLocalDescription")')).assertLargerOrEqual(0);
+        expect(script.indexOf('defineProtoGetter("pendingLocalDescription")')).assertLargerOrEqual(0);
+      });
     });
 
     describe('dateVirtualization', () => {
@@ -214,6 +250,35 @@ export default function fingerprintScriptBuilderTest() {
         expect(script.indexOf('14-((new Date(year,2,1)).getDay())')).assertEqual(-1);
         expect(script.indexOf('7-((new Date(year,10,1)).getDay())')).assertEqual(-1);
       });
+
+      it('pinsIntlPrototypeConstructorToPatchedDTF', 0, () => {
+        // `new (Intl.DateTimeFormat.prototype.constructor)()` must resolve
+        // the spoofed US timezone, not the device's real one (P1-APP-7).
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf(
+          'Object.defineProperty(PatchedDTF.prototype,"constructor",{value:PatchedDTF,writable:true,configurable:true})'))
+          .assertLargerOrEqual(0);
+      });
+
+      it('wrapsDateConstructorForLocalComponentsAndParse', 0, () => {
+        // `new Date(2025,0,1).getHours() === 0` and timezone-less
+        // Date.parse must use the spoofed US zone, not the engine zone.
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('var OrigDate=Date;')).assertLargerOrEqual(0);
+        expect(script.indexOf('function PatchedDate(){')).assertLargerOrEqual(0);
+        expect(script.indexOf('var asUtc=OrigDate.UTC(y,mo,dd,hh,mi,ss,mms);'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('PatchedDate.now=OrigDate.now;')).assertLargerOrEqual(0);
+        expect(script.indexOf('PatchedDate.UTC=OrigDate.UTC;')).assertLargerOrEqual(0);
+        expect(script.indexOf('PatchedDate.parse=function(str){')).assertLargerOrEqual(0);
+        expect(script.indexOf('var ISO_LOCAL_RE=')).assertLargerOrEqual(0);
+        // The native Date constructor must not be recoverable via
+        // `Date.prototype.constructor`.
+        expect(script.indexOf(
+          'Object.defineProperty(OrigDate.prototype,"constructor",{value:PatchedDate,writable:true,configurable:true})'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('def(window,"Date",PatchedDate);')).assertLargerOrEqual(0);
+      });
     });
 
     describe('iframePropagation', () => {
@@ -250,6 +315,16 @@ export default function fingerprintScriptBuilderTest() {
         expect(script.indexOf('try{applyPatchToWin(w);}catch(_e){}')).assertLargerOrEqual(0);
         expect(script.indexOf('try{if(d&&d.defaultView){applyPatchToWin(d.defaultView);}}catch(_e){}'))
           .assertLargerOrEqual(0);
+      });
+
+      it('propagatesIntoWindowOpenChildWindows', 0, () => {
+        // window.open() children never pass through the iframe getters.
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('var origOpen=window.open;')).assertLargerOrEqual(0);
+        expect(script.indexOf('window.__museOpenPatched')).assertLargerOrEqual(0);
+        expect(script.indexOf('var child=origOpen.apply(window,arguments);')).assertLargerOrEqual(0);
+        expect(script.indexOf('try{applyPatchToWin(child);}catch(_e){}')).assertLargerOrEqual(0);
+        expect(script.indexOf('def(window,"open",patchedOpen);')).assertLargerOrEqual(0);
       });
     });
 

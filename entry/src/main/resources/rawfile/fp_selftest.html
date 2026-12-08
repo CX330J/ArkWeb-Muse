@@ -96,6 +96,8 @@
     <div class="row"><span class="k">getTimezoneOffset</span><span class="v" id="v-off">…</span></div>
     <div class="row"><span class="k">getHours / getDate</span><span class="v" id="v-hours">…</span></div>
     <div class="row"><span class="k">Date vs US TZ</span><span class="v" id="v-hourscheck">…</span></div>
+    <div class="row"><span class="k">Intl ctor bypass</span><span class="v" id="v-intlctor">…</span></div>
+    <div class="row"><span class="k">Date components</span><span class="v" id="v-dateparts">…</span></div>
     <div class="row"><span class="k">toString()</span><span class="v" id="v-datestr">…</span></div>
     <div class="row"><span class="k">toLocaleString</span><span class="v" id="v-localestr">…</span></div>
   </div>
@@ -149,6 +151,8 @@
     <h2>WebRTC Leak Test</h2>
     <div class="row"><span class="k">Main-frame candidates</span><span class="v" id="v-rtc">…</span></div>
     <div class="row"><span class="k">SDP / stats leaks</span><span class="v" id="v-rtcsdp">…</span></div>
+    <div class="row"><span class="k">Ctor bypass</span><span class="v" id="v-rtcctor">…</span></div>
+    <div class="row"><span class="k">setConfig.call bypass</span><span class="v" id="v-rtccall">…</span></div>
     <div class="row"><span class="k">Iframe WebRTC</span><span class="v" id="v-rtciframe">…</span></div>
     <div class="row"><span class="k">Leaked IPs</span><span class="v" id="v-rtcip">…</span></div>
   </div>
@@ -251,6 +255,43 @@
       : "FAIL (getHours disagrees with offset)");
     applyClass("v-hourscheck", hoursOk);
   } catch (e) { setText("v-hourscheck", "error: " + e); }
+
+  // ---- native-constructor bypass probes (P0-APP-4 / P1-APP-7) ----
+  // `Intl.DateTimeFormat.prototype.constructor` must be the PATCHED formatter:
+  // the native one would resolve the device's real timezone.
+  try {
+    var NativeDTF = Intl.DateTimeFormat.prototype.constructor;
+    var ctorTz = new NativeDTF().resolvedOptions().timeZone;
+    var expectedTz = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+    var ctorOk = ctorTz === expectedTz && ctorTz !== "Asia/Shanghai";
+    setText("v-intlctor", ctorOk ? "PASS (" + ctorTz + ")" : "FAIL (" + ctorTz + ")");
+    applyClass("v-intlctor", ctorOk);
+  } catch (e) {
+    setText("v-intlctor", "error: " + e);
+    applyClass("v-intlctor", false);
+  }
+
+  // `new Date(2025, 0, 1)` (LOCAL components) and timezone-less
+  // `Date.parse` must be interpreted in the spoofed US timezone, not the
+  // device's real Asia/Shanghai zone.
+  try {
+    var localMidnight = new Date(2025, 0, 1);
+    var compOk = localMidnight.getHours() === 0
+      && localMidnight.getDate() === 1
+      && localMidnight.getMonth() === 0;
+    var parsedMs = Date.parse("2025-01-01T00:00:00");
+    var parsed = new Date(parsedMs);
+    var parseOk = parsed.getHours() === 0 && parsed.getDate() === 1;
+    var partsOk = compOk && parseOk;
+    setText("v-dateparts", partsOk
+      ? "PASS (components + parse use US TZ)"
+      : "FAIL (components " + localMidnight.getHours() + "h / parse "
+        + parsed.getHours() + "h)");
+    applyClass("v-dateparts", partsOk);
+  } catch (e) {
+    setText("v-dateparts", "error: " + e);
+    applyClass("v-dateparts", false);
+  }
   setText("v-datestr", new Date().toString());
   setText("v-localestr", new Date().toLocaleString());
 
@@ -442,7 +483,10 @@
   // The page deliberately tries to re-enable STUN / policy "all" through
   // setConfiguration() AFTER construction, inspects onicecandidate,
   // localDescription SDP and getStats(), and reports every non-relay signal.
-  function runRtcProbe(PC, done) {
+  // `bypassCall` routes the reconfiguration through the NATIVE prototype
+  // (`RTCPeerConnection.prototype.setConfiguration.call(pc, …)`) instead of
+  // the instance method, which is the bypass the shield must survive.
+  function runRtcProbe(PC, done, bypassCall) {
     var result = { leaky: 0, total: 0, sdpLeaks: 0, statsLeaks: 0, ips: {}, unavailable: false };
     var pc;
     try {
@@ -452,12 +496,15 @@
       done(result);
       return;
     }
+    var evilConfig = {
+      iceTransportPolicy: "all",
+      iceServers: [{ urls: "stun:stun1.l.google.com:19302" }]
+    };
     try {
-      if (pc.setConfiguration) {
-        pc.setConfiguration({
-          iceTransportPolicy: "all",
-          iceServers: [{ urls: "stun:stun1.l.google.com:19302" }]
-        });
+      if (bypassCall && PC.prototype && typeof PC.prototype.setConfiguration === "function") {
+        PC.prototype.setConfiguration.call(pc, evilConfig);
+      } else if (pc.setConfiguration) {
+        pc.setConfiguration(evilConfig);
       }
     } catch (e) {}
 
@@ -546,6 +593,65 @@
     }
   } catch (e) {
     setText("v-rtc", "error: " + e);
+  }
+
+  // ---- native constructor bypass: new (RTCPeerConnection.prototype.constructor)(…) ----
+  // Before the prototype hardening this recovered the NATIVE constructor and
+  // produced real host/STUN candidates.
+  try {
+    var CtorBase = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+    var NativeCtor = (CtorBase && CtorBase.prototype) ? CtorBase.prototype.constructor : null;
+    if (NativeCtor) {
+      runRtcProbe(NativeCtor, function (res) {
+        if (res.unavailable) {
+          setText("v-rtcctor", "(unavailable)");
+          return;
+        }
+        var bad = res.leaky + res.sdpLeaks + res.statsLeaks;
+        setText("v-rtcctor", bad === 0
+          ? "0 leaky / " + res.total + " total"
+          : bad + " leaky / " + res.total + " total");
+        applyClass("v-rtcctor", bad === 0);
+        var names = Object.keys(res.ips);
+        if (names.length > 0) {
+          var elCtor = $("v-rtcip");
+          if (elCtor) { elCtor.textContent = names.join(", "); elCtor.className = "fail"; }
+        }
+      });
+    } else {
+      setText("v-rtcctor", "(unavailable)");
+    }
+  } catch (e) {
+    setText("v-rtcctor", "error: " + e);
+    applyClass("v-rtcctor", false);
+  }
+
+  // ---- native prototype bypass: RTCPeerConnection.prototype.setConfiguration.call(…) ----
+  try {
+    var CallBase = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+    if (CallBase) {
+      runRtcProbe(CallBase, function (res) {
+        if (res.unavailable) {
+          setText("v-rtccall", "(unavailable)");
+          return;
+        }
+        var bad = res.leaky + res.sdpLeaks + res.statsLeaks;
+        setText("v-rtccall", bad === 0
+          ? "0 leaky / " + res.total + " total"
+          : bad + " leaky / " + res.total + " total");
+        applyClass("v-rtccall", bad === 0);
+        var names = Object.keys(res.ips);
+        if (names.length > 0) {
+          var elCall = $("v-rtcip");
+          if (elCall) { elCall.textContent = names.join(", "); elCall.className = "fail"; }
+        }
+      }, true);
+    } else {
+      setText("v-rtccall", "(unavailable)");
+    }
+  } catch (e) {
+    setText("v-rtccall", "error: " + e);
+    applyClass("v-rtccall", false);
   }
 
   // ---- iframe WebRTC leak test (contentWindow constructor) ----

@@ -18,6 +18,7 @@
 import { describe, it, expect } from '@ohos/hypium';
 import {
   buildIndexedDbAndCachePurgeScript,
+  buildPurgeCompletionPollScript,
   SessionIsolator
 } from '../main/ets/profiles/SessionIsolator';
 import {
@@ -143,6 +144,21 @@ export default function privacyIsolationTest() {
         expect(js.indexOf('throw')).assertEqual(-1);
         expect(js.indexOf('})();')).assertLargerOrEqual(0);
       });
+
+      it('publishesUniqueCompletionSentinel', 0, () => {
+        // P1-APP-1: runJavaScript does not await the returned Promise, so the
+        // script exposes window['__musePurge_<token>'] for native polling.
+        const js: string = buildIndexedDbAndCachePurgeScript('tok123');
+        expect(js.indexOf('var KEY="__musePurge_tok123";')).assertLargerOrEqual(0);
+        expect(js.indexOf('window[KEY]="pending"')).assertLargerOrEqual(0);
+        expect(js.indexOf('window[KEY]="done"')).assertLargerOrEqual(0);
+        // Generated tokens are unique per script build.
+        expect(buildIndexedDbAndCachePurgeScript() === buildIndexedDbAndCachePurgeScript())
+          .assertFalse();
+        const poll: string = buildPurgeCompletionPollScript('tok123');
+        expect(poll.indexOf('window["__musePurge_tok123"]')).assertLargerOrEqual(0);
+        expect(poll.indexOf('String(')).assertLargerOrEqual(0);
+      });
     });
 
     /**
@@ -152,24 +168,60 @@ export default function privacyIsolationTest() {
      * IndexedDB) through that hook before the native cookie/WebStorage wipe.
      */
     describe('sanitizeWebSandboxRunJsWiring', () => {
-      it('runsInjectedPagePurgeScript', 0, async () => {
+      it('runsInjectedPagePurgeScriptAndPollsCompletion', 0, async () => {
         const isolator: SessionIsolator = new SessionIsolator(
           new StubProfileRepository(), new SilentLogger());
         let purgeScript: string = '';
+        let pollScript: string = '';
         let purgeCalls: number = 0;
+        const runJs: (script: string) => Promise<string> =
+          (script: string): Promise<string> => {
+            purgeCalls++;
+            if (script.indexOf('indexedDB.databases') >= 0) {
+              purgeScript = script;
+              return Promise.resolve('{"caches":0,"dbs":0,"localStorage":false,"sessionStorage":false}');
+            }
+            pollScript = script;
+            // Quoted form mirrors how runJavaScript returns a JS string.
+            return Promise.resolve('"done"');
+          };
         try {
           await isolator.sanitizeWebSandbox((): void => {
-          }, (script: string): Promise<string> => {
-            purgeCalls++;
-            purgeScript = script;
-            return Promise.resolve('{"caches":0,"dbs":0,"localStorage":false,"sessionStorage":false}');
-          });
+          }, runJs);
         } catch (err) {
           // The native ArkWeb cookie APIs are stubs in the local JSVM; the
           // injected purge contract is the behaviour pinned by this case.
         }
-        expect(purgeCalls).assertEqual(1);
-        expect(purgeScript).assertEqual(buildIndexedDbAndCachePurgeScript());
+        // 1 purge script + at least one completion poll.
+        expect(purgeCalls >= 2).assertTrue();
+        expect(purgeScript.indexOf('var KEY="__musePurge_')).assertLargerOrEqual(0);
+        expect(pollScript.indexOf('window["__musePurge_')).assertLargerOrEqual(0);
+      });
+
+      it('continuesGracefullyWhenCompletionPollNeverFinishes', 0, async () => {
+        const isolator: SessionIsolator = new SessionIsolator(
+          new StubProfileRepository(), new SilentLogger());
+        let calls: number = 0;
+        const runJs: (script: string) => Promise<string> =
+          (script: string): Promise<string> => {
+            calls++;
+            if (script.indexOf('indexedDB.databases') >= 0) {
+              return Promise.resolve('{"caches":0,"dbs":0,"localStorage":false,"sessionStorage":false}');
+            }
+            // Never flips to done: sanitize must still return within the cap.
+            return Promise.resolve('pending');
+          };
+        const startedAt: number = Date.now();
+        try {
+          await isolator.sanitizeWebSandbox((): void => {
+          }, runJs);
+        } catch (err) {
+          // Native cookie APIs are stubs locally.
+        }
+        const elapsed: number = Date.now() - startedAt;
+        // 2.5 s cap + generous slack; never an infinite wait.
+        expect(elapsed < 6000).assertTrue();
+        expect(calls >= 2).assertTrue();
       });
     });
   });

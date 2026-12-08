@@ -218,12 +218,44 @@ export function parseStorageCaptureJson(raw: string): StorageSnapshot {
 }
 
 /**
+ * One-shot guard key for the document-start storage replay.
+ *
+ * The restore script is installed through `runJavaScriptOnDocumentStart`,
+ * which re-runs on EVERY document of the mount (reloads, hard navigations).
+ * Replaying the switch-time snapshot every time would overwrite freshly
+ * rotated runtime tokens with stale values (P1-APP-3). The first document
+ * that hydrates storage writes this sentinel into sessionStorage (which
+ * survives same-tab reloads but dies with the renderer/remount and with
+ * `WebStorage.deleteAllData` on the next account switch), and every later
+ * document returns early.
+ */
+export function buildStorageRestoreGuardKey(snapshot: StorageSnapshot): string {
+  // FNV-1a over the snapshot identity: a NEW snapshot (new capture time or
+  // different contents) gets a new sentinel, so a deliberate fresh mount can
+  // still hydrate while reloads of the same mount are skipped.
+  let hash: number = 0x811C9DC5;
+  const basis: string = snapshot.origin + '|' + snapshot.capturedAt.toString()
+    + '|' + snapshot.localStorage.length.toString()
+    + '|' + snapshot.sessionStorage.length.toString();
+  for (let i = 0; i < basis.length; i++) {
+    hash = hash ^ (basis.charCodeAt(i) & 0xFF);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return '__muse_storage_restored_' + (hash >>> 0).toString(16);
+}
+
+/**
  * Pure helper: builds the document-start storage replay script for a
  * snapshot. Guards `location.origin` and replays every entry inside
  * try/catch so hostile keys/values can never break the page.
+ *
+ * The replay is ONE-SHOT per mount: after hydrating localStorage /
+ * sessionStorage the script stores a per-snapshot sentinel in sessionStorage
+ * and every subsequent document (reload / navigation) returns immediately.
  */
 export function buildStorageRestoreScript(snapshot: StorageSnapshot): string {
   const origin: string = escapeForJs(snapshot.origin);
+  const guardKey: string = escapeForJs(buildStorageRestoreGuardKey(snapshot));
   let items: string = '';
   let count: number = 0;
   for (let i = 0; i < snapshot.localStorage.length; i++) {
@@ -243,6 +275,10 @@ export function buildStorageRestoreScript(snapshot: StorageSnapshot): string {
     + 'try{'
     + 'var ORIGIN=\'' + origin + '\';'
     + 'if(ORIGIN!==""&&window.location.origin!==ORIGIN){return;}'
+    + 'var GUARD=\'' + guardKey + '\';'
+    // One-shot guard: a reload/navigation of the same mount must never
+    // overwrite tokens the page refreshed after the first hydration.
+    + 'try{if(window.sessionStorage&&window.sessionStorage.getItem(GUARD)==="1"){return;}}catch(_e){}'
     + 'var L=[];var S=[];'
     + items
     + 'function replay(store,list){'
@@ -250,8 +286,21 @@ export function buildStorageRestoreScript(snapshot: StorageSnapshot): string {
     + '}'
     + 'try{replay(window.localStorage,L);}catch(e){}'
     + 'try{replay(window.sessionStorage,S);}catch(e){}'
+    // Set the sentinel AFTER the replay (the snapshot may itself contain a
+    // key named like the guard; ours must win).
+    + 'try{if(window.sessionStorage){window.sessionStorage.setItem(GUARD,"1");}}catch(e){}'
     + '}catch(e){}'
     + '})();';
+}
+
+/** Poll cadence for the page-context purge completion flag (P1-APP-1). */
+export const PURGE_POLL_INTERVAL_MS: number = 80;
+/** Hard cap for awaiting the purge; the switch continues on timeout. */
+export const PURGE_POLL_TIMEOUT_MS: number = 2500;
+
+/** Default token source when the caller does not supply one. */
+function newPurgeToken(): string {
+  return 'p' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1679616).toString(36);
 }
 
 /**
@@ -264,11 +313,23 @@ export function buildStorageRestoreScript(snapshot: StorageSnapshot): string {
  * A 4 s watchdog resolves with partial counts if a store hangs, so an account
  * switch can never deadlock on a blocked IndexedDB delete.
  *
+ * P1-APP-1: `runJavaScript` does NOT await a returned Promise, so the native
+ * side cannot know when the deletes actually finished. The script publishes
+ * a unique completion key (`window['__musePurge_<token>']`) that flips from
+ * `'pending'` to `'done'` once `indexedDB.databases()` + `caches.keys()` have
+ * settled (or the watchdog fires). `sanitizeWebSandbox()` polls that key
+ * before remounting the renderer, so pending deletes are not aborted by the
+ * mount-key change.
+ *
  * Note: `indexedDB.databases()` is Chromium-only (ArkWeb is Chromium based);
  * when unavailable the database enumeration is skipped and reported as 0.
  */
-export function buildIndexedDbAndCachePurgeScript(): string {
+export function buildIndexedDbAndCachePurgeScript(token?: string): string {
+  const rawToken: string = (token !== undefined && token.length > 0) ? token : newPurgeToken();
+  const safeToken: string = escapeForJs(rawToken);
   return '(function(){'
+    + 'var KEY="__musePurge_' + safeToken + '";'
+    + 'try{window[KEY]="pending";}catch(e){}'
     + 'try{'
     + 'return new Promise(function(resolve){'
     + 'var DONE=false,CACHES=0,DBS=0,LS=false,SS=false;'
@@ -276,6 +337,7 @@ export function buildIndexedDbAndCachePurgeScript(): string {
     + 'function finish(){'
     + 'if(DONE){return;}DONE=true;'
     + 'try{if(timer!==null){clearTimeout(timer);}}catch(e){}'
+    + 'try{window[KEY]="done";}catch(e){}'
     + 'try{resolve(JSON.stringify({caches:CACHES,dbs:DBS,localStorage:LS,sessionStorage:SS}));}'
     + 'catch(e){resolve("{}");}'
     + '}'
@@ -323,9 +385,21 @@ export function buildIndexedDbAndCachePurgeScript(): string {
     + 'step();'
     + '});'
     + '}catch(e){'
+    + 'try{window[KEY]="done";}catch(e2){}'
     + 'return JSON.stringify({caches:0,dbs:0,localStorage:false,sessionStorage:false});'
     + '}'
     + '})();';
+}
+
+/**
+ * Pure helper: reads the purge completion sentinel published by
+ * `buildIndexedDbAndCachePurgeScript(token)`. Returns `'pending'`, `'done'`
+ * or `''` (page gone / key never created).
+ */
+export function buildPurgeCompletionPollScript(token: string): string {
+  const safeToken: string = escapeForJs(token);
+  return '(function(){try{return String(window["__musePurge_' + safeToken + '"]||"");}'
+    + 'catch(e){return "";}})();';
 }
 
 /**
@@ -409,15 +483,20 @@ export class SessionIsolator implements ISessionIsolator {
    *
    * `runJs` is optional only for backward compatibility: when provided (the
    * Pass 4 wiring injects the live WebviewController), the async IndexedDB /
-   * CacheStorage purge runs FIRST while the old page is still alive. Cookies,
-   * HTTP auth, WebStorage and the HTTP cache are then cleared natively.
+   * CacheStorage purge runs FIRST while the old page is still alive. Because
+   * `runJavaScript` does not await the returned Promise, the purge publishes
+   * a completion sentinel that is polled here (80 ms cadence, 2.5 s cap) so
+   * the remount that follows cannot abort deletes that are still pending
+   * (P1-APP-1). A timeout is logged and the native wipe continues.
    */
   async sanitizeWebSandbox(clearCacheFn?: () => void,
     runJs?: (script: string) => Promise<string>): Promise<boolean> {
     if (runJs !== null && runJs !== undefined) {
+      const token: string = newPurgeToken();
       try {
-        const report: string = await runJs(buildIndexedDbAndCachePurgeScript());
+        const report: string = await runJs(buildIndexedDbAndCachePurgeScript(token));
         this.logger.info(TAG, 'storage purge report: ' + report);
+        await this.awaitPurgeCompletion(runJs, token);
       } catch (err) {
         // A hostile/broken page must never block the cookie/WebStorage wipe.
         this.logger.warn(TAG, 'storage purge failed: ' + JSON.stringify(err));
@@ -441,6 +520,54 @@ export class SessionIsolator implements ISessionIsolator {
       this.logger.warn(TAG, 'residual cookies remain after sanitize');
     }
     return !residual;
+  }
+
+  /**
+   * Polls the page-context purge completion sentinel until it flips to
+   * `'done'` or the timeout expires. Never throws and never blocks forever.
+   */
+  private async awaitPurgeCompletion(runJs: (script: string) => Promise<string>,
+    token: string): Promise<boolean> {
+    const pollScript: string = buildPurgeCompletionPollScript(token);
+    const deadlineMs: number = Date.now() + PURGE_POLL_TIMEOUT_MS;
+    while (Date.now() < deadlineMs) {
+      let state: string = '';
+      try {
+        state = await runJs(pollScript);
+      } catch (err) {
+        return false;
+      }
+      const normalized: string = SessionIsolator.normalizePollResult(state);
+      if (normalized === 'done') {
+        return true;
+      }
+      await SessionIsolator.sleep(PURGE_POLL_INTERVAL_MS);
+    }
+    this.logger.warn(TAG, 'storage purge completion timed out; continuing');
+    return false;
+  }
+
+  /** Strips the quotes runJavaScript may wrap around a string result. */
+  private static normalizePollResult(raw: string): string {
+    if (raw === null || raw === undefined) {
+      return '';
+    }
+    let text: string = raw.trim();
+    if (text.length >= 2 && text.charAt(0) === '"'
+      && text.charAt(text.length - 1) === '"') {
+      try {
+        text = JSON.parse(text) as string;
+      } catch (err) {
+        // Keep the raw text when it is not a JSON string literal.
+      }
+    }
+    return text;
+  }
+
+  private static sleep(ms: number): Promise<void> {
+    return new Promise<void>((resolve: () => void): void => {
+      setTimeout(resolve, ms);
+    });
   }
 
   async restoreProfileSession(profileId: string): Promise<ProfileVaultPayload | null> {
