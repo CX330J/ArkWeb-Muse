@@ -23,8 +23,10 @@ import {
   NotificationPayload,
   NotificationRoute,
   NotificationThrottle,
+  PendingNotificationResolution,
   parseBridgePayload,
-  parseNotificationRoute
+  parseNotificationRoute,
+  resolvePendingNotificationUrl
 } from '../core/notifications/NotificationModels';
 import { BackgroundKeeper } from '../proxy/core/BackgroundKeeper';
 import {
@@ -568,6 +570,13 @@ export class AppCoordinator {
   private pendingUrl: string = '';
   /** Route URL waiting for the post-switch web-host remount. */
   private pendingRouteUrl: string = '';
+  /**
+   * Sanitized notification target held while the proxy gate is closed. A
+   * cold-start tap can arrive long before the residential proxy is verified;
+   * loading it then would be aborted by MuseWebHost's onLoadIntercept and the
+   * target lost. Released the instant `proxyGateReady` flips true.
+   */
+  private pendingNotificationUrl: string = '';
   /** Notification tap that arrived before init() / during a profile switch. */
   private pendingNotificationRouteJson: string = '';
   private downloadEventsBound: boolean = false;
@@ -1035,6 +1044,35 @@ export class AppCoordinator {
     // P2-APP-9: the runtime error may embed a subscription URL / secret token;
     // redact it before it reaches the overlay text (and any toast).
     this.proxyGateError = redactSensitiveText(view.errorText);
+    // A cold-start notification tap was held closed-gate; the moment the gate
+    // opens this navigates the web host to the exact `muse.ai` target.
+    this.flushPendingNotificationUrl();
+  }
+
+  /**
+   * Gate-aware notification navigation: load the target immediately when the
+   * proxy gate is open, otherwise hold the sanitized URL until it opens.
+   */
+  private applyPendingNotificationUrl(url: string): void {
+    this.pendingNotificationUrl = url;
+    this.flushPendingNotificationUrl();
+  }
+
+  /**
+   * Release the held notification URL if (and only if) the gate is now open.
+   * Unsafe targets are dropped outright by resolvePendingNotificationUrl so a
+   * held value can never spin in a retry loop. No-op when nothing is held.
+   */
+  private flushPendingNotificationUrl(): void {
+    if (this.pendingNotificationUrl.length === 0) {
+      return;
+    }
+    const resolution: PendingNotificationResolution =
+      resolvePendingNotificationUrl(this.pendingNotificationUrl, this.proxyGateReady);
+    this.pendingNotificationUrl = resolution.remainingPendingUrl;
+    if (resolution.navigateUrl.length > 0) {
+      this.loadUrl(resolution.navigateUrl);
+    }
   }
 
   /** Gate overlay "重试连接": re-run automation or enable the manual proxy. */
@@ -2574,7 +2612,14 @@ export class AppCoordinator {
       this.subscribeDownloadEvents();
     }
     // A notification tapped while a profile switch was remounting wins over
-    // the generic pending navigation: it is the user's explicit intent.
+    // the generic pending navigation: it is the user's explicit intent. The
+    // gate may still be closed, in which case flush() keeps holding it.
+    if (this.pendingNotificationUrl.length > 0) {
+      this.pendingRouteUrl = '';
+      this.pendingUrl = '';
+      this.flushPendingNotificationUrl();
+      return;
+    }
     if (this.pendingRouteUrl.length > 0) {
       const routeUrl: string = this.pendingRouteUrl;
       this.pendingRouteUrl = '';
@@ -2798,18 +2843,23 @@ export class AppCoordinator {
     }
     if (resolution.shouldSwitch) {
       // The current controller belongs to the OLD profile and is about to be
-      // replaced by the remount; defer the URL until attachController().
-      this.pendingRouteUrl = route.url;
+      // replaced by the remount; defer the URL until attachController(). It is
+      // stored as a notification target so it is also held if the proxy gate
+      // re-closes mid-switch (a closed gate would abort the load).
+      this.pendingRouteUrl = '';
+      this.pendingNotificationUrl = route.url;
       await this.switchProfile(resolution.targetProfileId);
       if (this.activeProfile.id !== resolution.targetProfileId) {
         // Switch failed (busy / deleted): never leave a stale route pending.
-        this.pendingRouteUrl = '';
+        this.pendingNotificationUrl = '';
         if (route.url.length > 0) {
-          this.loadUrl(route.url);
+          this.applyPendingNotificationUrl(route.url);
         }
       }
     } else if (route.url.length > 0) {
-      this.loadUrl(route.url);
+      // Gate-aware: load now on a warm start, or hold until the proxy gate
+      // opens so a cold-start tap is never dropped by onLoadIntercept.
+      this.applyPendingNotificationUrl(route.url);
     }
     const context: common.UIAbilityContext | null = this.context;
     if (context !== null) {

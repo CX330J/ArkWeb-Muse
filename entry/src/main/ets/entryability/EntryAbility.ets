@@ -329,6 +329,13 @@ export default class EntryAbility extends UIAbility {
       notificationId: this.readWantNumber(parameters, 'muse.notificationId'),
       action: this.readWantString(parameters, 'muse.action')
     };
+    // Preserve the WantAgent's monotonic nonce so two taps targeting the same
+    // muse.ai URL still serialize differently (onNewWant's dedupe guard) and
+    // the exact tap identity survives to the coordinator.
+    const nonce: number = this.readWantNumber(parameters, 'muse.nonce');
+    if (nonce > 0) {
+      route.nonce = nonce;
+    }
     return serializeNotificationRoute(route);
   }
 

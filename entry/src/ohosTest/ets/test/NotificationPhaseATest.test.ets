@@ -468,6 +468,36 @@ export default function notificationPhaseATest() {
       expect(empty.remainingPendingUrl).assertEqual('');
     });
 
+    it('pendingNotificationHoldSurvivesRepeatedClosedGatePolls', 0, () => {
+      // The coordinator re-evaluates the hold on every gate projection; the
+      // exact target must never drift or get truncated while the gate is shut.
+      let held: string = 'https://muse.ai/thread/9?thread=9#/chat/9';
+      for (let i: number = 0; i < 3; i++) {
+        const poll: PendingNotificationResolution = resolvePendingNotificationUrl(held, false);
+        expect(poll.navigateUrl).assertEqual('');
+        held = poll.remainingPendingUrl;
+      }
+      expect(held).assertEqual('https://muse.ai/thread/9?thread=9#/chat/9');
+      // First open-gate poll releases the identical target and clears the hold.
+      const opened: PendingNotificationResolution = resolvePendingNotificationUrl(held, true);
+      expect(opened.navigateUrl).assertEqual('https://muse.ai/thread/9?thread=9#/chat/9');
+      expect(opened.remainingPendingUrl).assertEqual('');
+    });
+
+    it('pendingNotificationReleaseStripsTokensButKeepsLocator', 0, () => {
+      const withSecret: string =
+        'https://muse.ai/thread/7?thread=7&token=SECRET&access_token=ALSO_SECRET#/chat/7';
+      const held: PendingNotificationResolution = resolvePendingNotificationUrl(withSecret, false);
+      expect(held.navigateUrl).assertEqual('');
+      // Secrets never survive the hold; the route locator does.
+      expect(held.remainingPendingUrl.indexOf('SECRET')).assertEqual(-1);
+      expect(held.remainingPendingUrl.indexOf('thread=7')).assertLarger(-1);
+      const released: PendingNotificationResolution =
+        resolvePendingNotificationUrl(held.remainingPendingUrl, true);
+      expect(released.remainingPendingUrl).assertEqual('');
+      expect(released.navigateUrl.indexOf('SECRET')).assertEqual(-1);
+    });
+
     // ---------- parseBridgePayload ----------
 
     it('bridgePayloadParsesStructuredJson', 0, () => {
