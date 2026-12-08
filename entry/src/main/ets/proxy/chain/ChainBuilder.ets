@@ -17,6 +17,12 @@
  * - NO `DIRECT` member is ever emitted in `Muse · 链式出口` or
  *   `自动容灾优选`: an empty pool fails closed through `REJECT` so traffic can
  *   never bypass the proxy chain.
+ * - EVERY string scalar this builder SYNTHESIZES (renamed transit/chain
+ *   names, landing server/username/password/uuid/sni/servername/dialer-proxy)
+ *   and every inline group member is quoted through `ConfigBuilder.q()`:
+ *   airport labels containing `, # : [ ] "` can neither corrupt the YAML nor
+ *   split an inline member. Provider-owned transit lines stay verbatim
+ *   (they were already valid YAML from the normalizer).
  * - §2.5: unique transit server hostnames → airportBypassDomains.
  */
 
@@ -39,7 +45,7 @@ import {
 } from './ChainModel';
 import { composeFallbackOrder, FallbackRow } from './FallbackComposer';
 import { validateChainPool } from './ChainValidator';
-import { filterRealProxyNodes } from '../config/ConfigBuilder';
+import { filterRealProxyNodes, q } from '../config/ConfigBuilder';
 import { DEFAULT_CANDIDATE_POOL_SIZE, DEFAULT_MAX_SLOTS_PER_HOST } from '../core/ProxyConstants';
 
 /** Primary select group users pick from. */
@@ -142,12 +148,15 @@ export function sanitizeTransitLinesForMobile(lines: Array<string>, newName: str
       continue;
     }
     // Rename the name scalar (list-style `- name:` or map-style `name:`).
+    // ALWAYS quoted: airport labels routinely contain `,`, `#`, `:`, `[`,
+    // `]` or `"`, which would corrupt the YAML (or split an inline member)
+    // if emitted bare.
     if (trimmed.startsWith('- name:')) {
-      out.push('- name: ' + newName);
+      out.push('- name: ' + q(newName));
       continue;
     }
     if (trimmed.startsWith('name:')) {
-      out.push('  name: ' + newName);
+      out.push('  name: ' + q(newName));
       continue;
     }
     // Drop nil values.
@@ -176,60 +185,73 @@ function scalarOf(lines: Array<string>, key: string): string {
 /**
  * Build landing proxy lines. HTTP is the EXACT 6-key + dialer-proxy shape
  * verified in `harmony-ai.yaml`; SOCKS5/VLESS/TROJAN follow mihomo schema.
+ *
+ * EVERY string scalar is quoted through the shared ConfigBuilder `q()`:
+ * landing passwords and SNI/host values may contain `#`, `:`, `"` or spaces,
+ * and an unquoted `#` would truncate the value as a YAML comment.
  */
 export function buildLandingProxyLines(chainName: string, transitName: string,
   landing: LandingExitConfig, decryptedSecret: string): Array<string> {
   const lines: Array<string> = [];
-  lines.push('- name: ' + chainName);
+  lines.push('- name: ' + q(chainName));
   if (landing.protocol === LandingProtocol.HTTP) {
     lines.push('  type: http');
-    lines.push('  server: ' + landing.server);
+    lines.push('  server: ' + q(landing.server));
     lines.push('  port: ' + landing.port);
-    lines.push('  username: ' + landing.username);
-    lines.push('  password: ' + decryptedSecret);
-    lines.push('  dialer-proxy: ' + transitName);
+    lines.push('  username: ' + q(landing.username));
+    lines.push('  password: ' + q(decryptedSecret));
+    lines.push('  dialer-proxy: ' + q(transitName));
     return lines;
   }
   if (landing.protocol === LandingProtocol.SOCKS5) {
     lines.push('  type: socks5');
-    lines.push('  server: ' + landing.server);
+    lines.push('  server: ' + q(landing.server));
     lines.push('  port: ' + landing.port);
     if (landing.username.length > 0) {
-      lines.push('  username: ' + landing.username);
-      lines.push('  password: ' + decryptedSecret);
+      lines.push('  username: ' + q(landing.username));
+      lines.push('  password: ' + q(decryptedSecret));
     }
-    lines.push('  dialer-proxy: ' + transitName);
+    lines.push('  dialer-proxy: ' + q(transitName));
     return lines;
   }
   if (landing.protocol === LandingProtocol.VLESS) {
     lines.push('  type: vless');
-    lines.push('  server: ' + landing.server);
+    lines.push('  server: ' + q(landing.server));
     lines.push('  port: ' + landing.port);
-    lines.push('  uuid: ' + decryptedSecret);
+    lines.push('  uuid: ' + q(decryptedSecret));
     lines.push('  udp: true');
     lines.push('  tls: true');
     if (landing.sni.length > 0) {
-      lines.push('  servername: ' + landing.sni);
+      lines.push('  servername: ' + q(landing.sni));
     }
     if (landing.skipCertVerify) {
       lines.push('  skip-cert-verify: true');
     }
-    lines.push('  dialer-proxy: ' + transitName);
+    lines.push('  dialer-proxy: ' + q(transitName));
     return lines;
   }
   // TROJAN.
   lines.push('  type: trojan');
-  lines.push('  server: ' + landing.server);
+  lines.push('  server: ' + q(landing.server));
   lines.push('  port: ' + landing.port);
-  lines.push('  password: ' + decryptedSecret);
+  lines.push('  password: ' + q(decryptedSecret));
   if (landing.sni.length > 0) {
-    lines.push('  sni: ' + landing.sni);
+    lines.push('  sni: ' + q(landing.sni));
   }
   if (landing.skipCertVerify) {
     lines.push('  skip-cert-verify: true');
   }
-  lines.push('  dialer-proxy: ' + transitName);
+  lines.push('  dialer-proxy: ' + q(transitName));
   return lines;
+}
+
+/** Join group members as a quoted inline YAML flow list body. */
+function quotedMembers(members: Array<string>): string {
+  const quoted: Array<string> = [];
+  for (let i = 0; i < members.length; i++) {
+    quoted.push(q(members[i]));
+  }
+  return quoted.join(', ');
 }
 
 interface CandidateRow {
@@ -377,36 +399,41 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
 
   const extraGroupsYaml: Array<string> = [];
   // NO `DIRECT` member: a leaked direct route would expose the raw device IP.
-  extraGroupsYaml.push('- name: ' + GROUP_PRIMARY);
+  // Every group name and every inline member is double-quoted: chain names
+  // carry the ` | ` delimiter plus arbitrary airport labels (commas, `#`,
+  // `[`, `]`, quotes), so bare emission would corrupt the YAML or split a
+  // member inside `ConfigBuilder`'s inline-list parser.
+  extraGroupsYaml.push('- name: ' + q(GROUP_PRIMARY));
   extraGroupsYaml.push('  type: select');
-  extraGroupsYaml.push('  proxies: [' + GROUP_FALLBACK + ', ' + GROUP_NEAR + ', ' + GROUP_REMOTE + ']');
+  extraGroupsYaml.push('  proxies: [' +
+    quotedMembers([GROUP_FALLBACK, GROUP_NEAR, GROUP_REMOTE]) + ']');
   // `type: select` (NOT `fallback`): StickyHealthController switches this
   // group through `PUT /proxies/自动容灾优选`; mihomo rejects that REST call
   // on a fallback group with HTTP 400 `Must be a Selector`.
-  extraGroupsYaml.push('- name: ' + GROUP_FALLBACK);
+  extraGroupsYaml.push('- name: ' + q(GROUP_FALLBACK));
   extraGroupsYaml.push('  type: select');
   extraGroupsYaml.push('  disable-udp: true');
   if (fallbackMembers.length > 0) {
-    extraGroupsYaml.push('  proxies: [' + fallbackMembers.join(', ') + ']');
+    extraGroupsYaml.push('  proxies: [' + quotedMembers(fallbackMembers) + ']');
   } else {
     // Fail closed — never silently fall back to DIRECT.
-    extraGroupsYaml.push('  proxies: [REJECT]');
+    extraGroupsYaml.push('  proxies: [' + q('REJECT') + ']');
   }
-  extraGroupsYaml.push('- name: ' + GROUP_NEAR);
+  extraGroupsYaml.push('- name: ' + q(GROUP_NEAR));
   extraGroupsYaml.push('  type: select');
   extraGroupsYaml.push('  disable-udp: true');
   if (nearMembers.length > 0) {
-    extraGroupsYaml.push('  proxies: [' + nearMembers.join(', ') + ']');
+    extraGroupsYaml.push('  proxies: [' + quotedMembers(nearMembers) + ']');
   } else {
-    extraGroupsYaml.push('  proxies: [' + GROUP_FALLBACK + ']');
+    extraGroupsYaml.push('  proxies: [' + q(GROUP_FALLBACK) + ']');
   }
-  extraGroupsYaml.push('- name: ' + GROUP_REMOTE);
+  extraGroupsYaml.push('- name: ' + q(GROUP_REMOTE));
   extraGroupsYaml.push('  type: select');
   extraGroupsYaml.push('  disable-udp: true');
   if (remoteMembers.length > 0) {
-    extraGroupsYaml.push('  proxies: [' + remoteMembers.join(', ') + ']');
+    extraGroupsYaml.push('  proxies: [' + quotedMembers(remoteMembers) + ']');
   } else {
-    extraGroupsYaml.push('  proxies: [' + GROUP_FALLBACK + ']');
+    extraGroupsYaml.push('  proxies: [' + q(GROUP_FALLBACK) + ']');
   }
 
   // 6. Validation.

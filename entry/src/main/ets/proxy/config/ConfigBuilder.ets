@@ -39,7 +39,15 @@
  *   6. MATCH,<primaryExitGroupName> (guaranteed)
  *
  * Exit-group contract: `Muse · 出口` / `Muse · 链式出口` NEVER list DIRECT.
- * An empty target set fails closed through REJECT.
+ * An empty target set fails closed through REJECT. Subscription groups are
+ * sanitized the same way: DIRECT (and GLOBAL / COMPATIBLE, which can resolve
+ * to DIRECT) are stripped, and an empty member list falls back to REJECT.
+ * Nodes/groups literally named after a mihomo builtin are never referenced.
+ *
+ * Quoting contract: every scalar this builder synthesizes (group names,
+ * group members, secret, rule strings) goes through q() — double-quoted with
+ * `\`, `"`, newline, CR and tab escapes — so airport names containing
+ * `, # : [ ] "` cannot corrupt the YAML or silently reroute a member.
  */
 
 import {
@@ -113,11 +121,29 @@ const INFO_JUNK_URL_MARKERS: Array<string> = ['tg://', 'http://', 'https://'];
 /** Non-routable loopback / placeholder servers (exact match). */
 const PLACEHOLDER_SERVERS: Array<string> = ['127.0.0.1', 'localhost', '0.0.0.0', '::1', 'example.com'];
 
-/** Built-in mihomo targets that may appear in a group's member list. */
-function isBuiltinTarget(name: string): boolean {
-  const upper: string = name.toUpperCase();
+/**
+ * Any mihomo builtin outbound name. A subscription node or group carrying one
+ * of these names would shadow / resolve to the builtin (DIRECT = real-IP
+ * leak), so such names are never referenced by generated groups and never
+ * emitted as group definitions.
+ */
+function isReservedBuiltinName(name: string): boolean {
+  const upper: string = name.trim().toUpperCase();
   return upper === 'DIRECT' || upper === 'REJECT' || upper === 'REJECT-DROP' ||
     upper === 'PASS' || upper === 'COMPATIBLE' || upper === 'GLOBAL';
+}
+
+/**
+ * Built-in mihomo targets that may appear in a group's member list.
+ *
+ * DIRECT is deliberately ABSENT: a subscription group that lists DIRECT can
+ * route `muse.ai` around the proxy and leak the real device IP. GLOBAL and
+ * COMPATIBLE are excluded too because either can resolve to DIRECT. Only the
+ * fail-closed / non-routing builtins survive.
+ */
+function isBuiltinTarget(name: string): boolean {
+  const upper: string = name.toUpperCase();
+  return upper === 'REJECT' || upper === 'REJECT-DROP' || upper === 'PASS';
 }
 
 /**
@@ -211,16 +237,71 @@ function groupNameOfPreRendered(chunk: string): string {
       continue;
     }
     if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
-      value = value.substring(1, value.length - 1);
+      return unquoteYamlScalar(value);
+    }
+    if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
+      return unquoteYamlScalar(value);
     }
     return value;
   }
   return '';
 }
 
-/** Quote a YAML scalar with double quotes (escape backslash + quote). */
-function q(s: string): string {
-  return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+/**
+ * Quote a YAML scalar with double quotes.
+ *
+ * SINGLE escaping implementation, shared with ChainBuilder (exported): `\`
+ * and `"` are backslash-escaped and line breaks / tabs become `\n`, `\r`,
+ * `\t`. A node name or landing password containing `, # : [ ] " \` can then
+ * never corrupt the generated YAML or silently reroute a member.
+ */
+export function q(s: string): string {
+  return '"' + s
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t') + '"';
+}
+
+/** Decode a surrounding YAML quote pair (single or double), honouring escapes. */
+function unquoteYamlScalar(value: string): string {
+  const v: string = value.trim();
+  if (v.length < 2) {
+    return v;
+  }
+  const first: string = v.charAt(0);
+  const last: string = v.charAt(v.length - 1);
+  if (first === "'" && last === "'") {
+    return v.substring(1, v.length - 1).replace(/''/g, "'");
+  }
+  if (first !== '"' || last !== '"') {
+    return v;
+  }
+  const body: string = v.substring(1, v.length - 1);
+  let out: string = '';
+  let i: number = 0;
+  while (i < body.length) {
+    const ch: string = body.charAt(i);
+    if (ch !== '\\' || i + 1 >= body.length) {
+      out += ch;
+      i++;
+      continue;
+    }
+    const esc: string = body.charAt(i + 1);
+    if (esc === 'n') {
+      out += '\n';
+    } else if (esc === 'r') {
+      out += '\r';
+    } else if (esc === 't') {
+      out += '\t';
+    } else {
+      // Covers `\\`, `\"` and unknown escapes (identity).
+      out += esc;
+    }
+    i += 2;
+  }
+  return out;
 }
 
 /** Count the leading spaces of a line (YAML indent). */
@@ -246,30 +327,85 @@ function isIpv6Literal(server: string): boolean {
   return server.trim().indexOf(':') >= 0;
 }
 
-/** Strip a surrounding YAML quote pair (single or double). */
-function stripYamlQuotes(value: string): string {
-  const v: string = value.trim();
-  if (v.length >= 2) {
-    const first: string = v.charAt(0);
-    const last: string = v.charAt(v.length - 1);
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-      return v.substring(1, v.length - 1);
-    }
+/** Append one parsed inline member (quotes stripped, escapes decoded). */
+function pushInlineMember(out: Array<string>, raw: string): void {
+  const name: string = unquoteYamlScalar(raw);
+  if (name.length > 0) {
+    out.push(name);
   }
-  return v;
 }
 
-/** Split an inline YAML flow list body (`a, b, "c, d"`) into scalar names. */
+/**
+ * Split an inline YAML flow list body (`a, b, "c, d"`) into scalar names.
+ *
+ * QUOTE-AWARE: a comma inside a double- or single-quoted scalar is DATA, not
+ * a separator — airport names routinely look like
+ * `"Webshare | ExampleAirport | US, Los Angeles"`. A naive `body.split(',')` would cut
+ * that member in half and silently misroute the group.
+ */
 function splitInlineMembers(body: string): Array<string> {
   const out: Array<string> = [];
-  const parts: Array<string> = body.split(',');
-  for (let i = 0; i < parts.length; i++) {
-    const name: string = stripYamlQuotes(parts[i]);
-    if (name.length > 0) {
-      out.push(name);
+  let current: string = '';
+  let inDouble: boolean = false;
+  let inSingle: boolean = false;
+  let i: number = 0;
+  while (i < body.length) {
+    const ch: string = body.charAt(i);
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < body.length) {
+        current += ch + body.charAt(i + 1);
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = false;
+      }
+      current += ch;
+      i++;
+      continue;
     }
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+      current += ch;
+      i++;
+      continue;
+    }
+    // A quote only OPENS a scalar at the start of a member; an apostrophe or
+    // quote in the middle of a bare name (`Node's`) is plain data.
+    if (ch === '"' && current.trim().length === 0) {
+      inDouble = true;
+      current += ch;
+      i++;
+      continue;
+    }
+    if (ch === "'" && current.trim().length === 0) {
+      inSingle = true;
+      current += ch;
+      i++;
+      continue;
+    }
+    if (ch === ',') {
+      pushInlineMember(out, current);
+      current = '';
+      i++;
+      continue;
+    }
+    current += ch;
+    i++;
   }
+  pushInlineMember(out, current);
   return out;
+}
+
+/** Join members as a quoted inline YAML flow list body: `"a", "b"`. */
+function quoteMembers(members: Array<string>): string {
+  const quoted: Array<string> = [];
+  for (let i = 0; i < members.length; i++) {
+    quoted.push(q(members[i]));
+  }
+  return quoted.join(', ');
 }
 
 /**
@@ -346,7 +482,7 @@ function rewriteChainGroupBlock(block: Array<string>, selection: string,
     } else {
       let j: number = listIndex + 1;
       while (j < block.length && block[j].trim().startsWith('- ')) {
-        members.push(stripYamlQuotes(block[j].trim().substring(2)));
+        members.push(unquoteYamlScalar(block[j].trim().substring(2)));
         j++;
       }
     }
@@ -372,7 +508,7 @@ function rewriteChainGroupBlock(block: Array<string>, selection: string,
     for (let i = 0; i < block.length; i++) {
       out.push(block[i]);
     }
-    out.push('  proxies: [' + ordered.join(', ') + ']');
+    out.push('  proxies: [' + quoteMembers(ordered) + ']');
     return out;
   }
   const keyIndent: number = leadingSpacesOf(block[listIndex]);
@@ -381,7 +517,7 @@ function rewriteChainGroupBlock(block: Array<string>, selection: string,
     rebuilt.push(block[i]);
   }
   if (inline) {
-    rebuilt.push(' '.repeat(keyIndent) + 'proxies: [' + ordered.join(', ') + ']');
+    rebuilt.push(' '.repeat(keyIndent) + 'proxies: [' + quoteMembers(ordered) + ']');
     for (let i = listIndex + 1; i < block.length; i++) {
       rebuilt.push(block[i]);
     }
@@ -393,7 +529,7 @@ function rewriteChainGroupBlock(block: Array<string>, selection: string,
   }
   rebuilt.push(block[listIndex]);
   for (let i = 0; i < ordered.length; i++) {
-    rebuilt.push(' '.repeat(keyIndent + 2) + '- ' + ordered[i]);
+    rebuilt.push(' '.repeat(keyIndent + 2) + '- ' + q(ordered[i]));
   }
   for (let i = end; i < block.length; i++) {
     rebuilt.push(block[i]);
@@ -588,7 +724,9 @@ export class ConfigBuilder {
     // (filtered info nodes, unknown names) make group references invalid.
     const nodeNames: Set<string> = new Set<string>();
     for (let i = 0; i < nodes.length; i++) {
-      nodeNames.add(nodes[i].name);
+      if (!isReservedBuiltinName(nodes[i].name)) {
+        nodeNames.add(nodes[i].name);
+      }
     }
     // The chain composer already emits a `Muse · 链式出口` select group; the
     // synthetic block below must be skipped in that case or the same group
@@ -619,18 +757,24 @@ export class ConfigBuilder {
     for (let i = 0; i < groups.length; i++) {
       const g: ProxyGroup = groups[i];
       if (nodeNames.has(g.name) || reservedGroupNames.has(g.name) ||
-        emittedGroupNames.has(g.name)) {
+        emittedGroupNames.has(g.name) || isReservedBuiltinName(g.name)) {
         continue;
       }
       emittedGroupNames.add(g.name);
       emittedGroups.push(g);
     }
+    // Real nodes FIRST, subscription groups after: even though every emitted
+    // group is DIRECT-free by construction, the exit group's default pick
+    // (first member) must be a concrete proxy, never a group whose wiring the
+    // airport controls.
     const allTargets: Array<string> = [];
+    for (let i = 0; i < nodes.length; i++) {
+      if (!isReservedBuiltinName(nodes[i].name)) {
+        allTargets.push(nodes[i].name);
+      }
+    }
     for (let i = 0; i < emittedGroups.length; i++) {
       allTargets.push(emittedGroups[i].name);
-    }
-    for (let i = 0; i < nodes.length; i++) {
-      allTargets.push(nodes[i].name);
     }
     L.push('proxy-groups:');
     // Skip the synthetic exit group when the chain composer owns that name.
@@ -643,7 +787,7 @@ export class ConfigBuilder {
       L.push('    proxies:');
       if (allTargets.length === 0) {
         // Fail closed: an exit group with no real member must never DIRECT.
-        L.push('      - REJECT');
+        L.push('      - ' + q('REJECT'));
       } else {
         for (let i = 0; i < allTargets.length; i++) {
           L.push('      - ' + q(allTargets[i]));
@@ -690,8 +834,9 @@ export class ConfigBuilder {
         members = [selection].concat(members.filter((m: string) => m !== selection));
       }
       if (members.length === 0) {
-        // mihomo requires at least one member; DIRECT is always available.
-        members = ['DIRECT'];
+        // Fail closed: an empty subscription group must never route DIRECT
+        // (real-IP leak) — REJECT keeps the traffic inside the shield.
+        members = ['REJECT'];
       }
       setGroupName(block, g.name);
       const rewritten: Array<string> = setGroupProxies(block, 2, members);
@@ -822,6 +967,11 @@ export class ConfigBuilder {
     const names: Array<string> = [];
     const usNames: Array<string> = [];
     for (let i = 0; i < nodes.length; i++) {
+      // A node named DIRECT/REJECT would resolve to the builtin, so it can
+      // never become a member of the auto-select group.
+      if (isReservedBuiltinName(nodes[i].name)) {
+        continue;
+      }
       if (preferUs && isUsNodeName(nodes[i].name)) {
         usNames.push(nodes[i].name);
       } else {
@@ -837,11 +987,11 @@ function gLines(g: ProxyGroup): Array<string> {
   // ProxyGroup carries members; rebuild a minimal block from the model to
   // keep the group definition strictly typed (no dynamic access).
   const lines: Array<string> = [];
-  lines.push('- name: ' + g.name);
+  lines.push('- name: ' + q(g.name));
   lines.push('  type: ' + g.type);
   lines.push('  proxies:');
   for (let i = 0; i < g.members.length; i++) {
-    lines.push('    - ' + g.members[i]);
+    lines.push('    - ' + q(g.members[i]));
   }
   return lines;
 }

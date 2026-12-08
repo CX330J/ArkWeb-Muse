@@ -256,12 +256,14 @@ function countGroupDefinitions(yaml: string, groupName: string): number {
   return count;
 }
 
-/** The `proxies: [...]` line of the group block that starts at `nameLine`. */
-function groupProxiesLineOf(yaml: string, nameLine: string): string {
+/** The `proxies: [...]` line of the group block that starts at `groupName`. */
+function groupProxiesLineOf(yaml: string, groupName: string): string {
   const lines: Array<string> = yaml.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const trimmedLine: string = lines[i].trim();
-    if (trimmedLine === nameLine || trimmedLine === nameLine.replace(/"/g, '')) {
+    // Accept both quoted (`- name: "X"`) and bare (`- name: X`) forms.
+    if (trimmedLine === '- name: ' + groupName ||
+      trimmedLine === '- name: "' + groupName + '"') {
       for (let j = i + 1; j < lines.length; j++) {
         if (lines[j].trim().startsWith('proxies:')) {
           return lines[j].trim();
@@ -379,6 +381,47 @@ export default function multiSubSmartChainTest() {
       expect(merged.groups[0].members.length).assertEqual(2);
       expect(merged.groups[0].members[0]).assertEqual('US 01');
       expect(merged.groups[0].members[1]).assertEqual('[机场B] US 01');
+    });
+
+    it('stripsDirectFromMergedGroupsAndDropsDirectOnlyGroups', 0, () => {
+      const subA: PooledSubscriptionInput = makePoolInput('机场A', makeData([
+        makeNode('NodeA', 'a1.alpha.test', 443, ''),
+        // Adversarial: a node literally named DIRECT must never resolve.
+        makeNode('DIRECT', 'd1.alpha.test', 443, '')
+      ], [
+        makeGroup('Leaky', 'select', ['DIRECT', 'NodeA']),
+        makeGroup('OnlyDirect', 'select', ['DIRECT']),
+        makeGroup('RejectKeep', 'select', ['REJECT']),
+        makeGroup('RefLeaky', 'select', ['Leaky', 'OnlyDirect']),
+        // Adversarial: a group named DIRECT would shadow the builtin.
+        makeGroup('DIRECT', 'select', ['NodeA'])
+      ]));
+
+      const merged: ParsedSubscriptionData = mergeSubscriptionPools([subA]);
+      const names: Array<string> = [];
+      for (let i = 0; i < merged.groups.length; i++) {
+        names.push(merged.groups[i].name);
+      }
+      // DIRECT-only group and the DIRECT-named shadow group are dropped.
+      expect(names.indexOf('OnlyDirect')).assertEqual(-1);
+      expect(names.indexOf('DIRECT')).assertEqual(-1);
+      expect(names.indexOf('Leaky')).assertLarger(-1);
+      expect(names.indexOf('RejectKeep')).assertLarger(-1);
+      expect(names.indexOf('RefLeaky')).assertLarger(-1);
+      // No group may carry DIRECT after the merge.
+      for (let i = 0; i < merged.groups.length; i++) {
+        const members: Array<string> = merged.groups[i].members;
+        for (let m = 0; m < members.length; m++) {
+          expect(members[m].toUpperCase() !== 'DIRECT').assertTrue();
+        }
+      }
+      // Leaky keeps its real node; the dangling ref to the dropped group goes.
+      const leakyIdx: number = names.indexOf('Leaky');
+      expect(merged.groups[leakyIdx].members.length).assertEqual(1);
+      expect(merged.groups[leakyIdx].members[0]).assertEqual('NodeA');
+      const refIdx: number = names.indexOf('RefLeaky');
+      expect(merged.groups[refIdx].members.length).assertEqual(1);
+      expect(merged.groups[refIdx].members[0]).assertEqual('Leaky');
     });
 
     it('preservesPoolWhenSomeInputsAreEmpty', 0, () => {
@@ -684,9 +727,9 @@ export default function multiSubSmartChainTest() {
 
       // Junk nodes are absent from the whole generated config.
       expect(yaml.indexOf('剩余流量')).assertEqual(-1);
-      // Chain groups + real transit names are present.
+      // Chain groups + real transit names are present (quoted scalars).
       expect(yaml.indexOf('自动容灾优选')).assertLarger(0);
-      expect(yaml.indexOf('\n  - name: 前置 | 机场A | US 01')).assertLarger(0);
+      expect(yaml.indexOf('\n  - name: "前置 | 机场A | US 01"')).assertLarger(0);
       // Uniform 2-space grid: no tabs, no odd leading indent anywhere.
       const lines: Array<string> = yaml.split('\n');
       let oddIndent: number = 0;
@@ -738,14 +781,14 @@ export default function multiSubSmartChainTest() {
       expect(countGroupDefinitions(yaml, 'Muse · 自动选择')).assertEqual(1);
       // Composer pool wiring survives: the exit group routes through the
       // fallback pool, and the fast auto-select path is spliced in.
-      const exitProxies: string = groupProxiesLineOf(yaml, '- name: Muse · 链式出口');
+      const exitProxies: string = groupProxiesLineOf(yaml, 'Muse · 链式出口');
       expect(exitProxies.indexOf('自动容灾优选') > 0).assertTrue();
       expect(exitProxies.indexOf('Muse · 自动选择') > 0).assertTrue();
       // The chained exit group must never offer a DIRECT bypass.
       expect(exitProxies.indexOf('DIRECT')).assertEqual(-1);
       // `自动容灾优选` is a plain select group (Mihomo REST PUT target),
       // never a mihomo `fallback` group.
-      expect(yaml.indexOf('- name: 自动容灾优选\n    type: select')).assertLarger(0);
+      expect(yaml.indexOf('- name: "自动容灾优选"\n    type: select')).assertLarger(0);
       expect(yaml.indexOf('type: fallback')).assertEqual(-1);
       // Rules still MATCH into the deduplicated exit group.
       expect(yaml.indexOf('MATCH,Muse · 链式出口"')).assertLarger(0);
@@ -772,9 +815,47 @@ export default function multiSubSmartChainTest() {
       input.groupSelections.set('Muse · 链式出口', '邻近优选池');
       const yaml: string = ConfigBuilder.buildMihomoConfig(input);
       expect(countGroupDefinitions(yaml, 'Muse · 链式出口')).assertEqual(1);
-      const exitProxies: string = groupProxiesLineOf(yaml, '- name: Muse · 链式出口');
-      // Selection hoisted to the head of the composer group's member list.
-      expect(exitProxies.indexOf('proxies: [邻近优选池')).assertEqual(0);
+      const exitProxies: string = groupProxiesLineOf(yaml, 'Muse · 链式出口');
+      // Selection hoisted to the head of the composer group's member list
+      // (members stay double-quoted through the rewrite).
+      expect(exitProxies.indexOf('proxies: ["邻近优选池"')).assertEqual(0);
+    });
+
+    it('quotesSpecialCharacterNamesAndRoundTripsTheExitGroup', 0, () => {
+      // Commas, `#`, `:`, `[`, `]` and embedded quotes in an airport label
+      // and a landing password must survive every emission + rewrite pass.
+      const trickyLabel: string = 'US, West #1: [LA] "edge"';
+      const candidates: Array<ProxyNode> = [
+        makeNode(trickyLabel, 'us1.alpha.test', 443, '机场A')
+      ];
+      const out = buildChainedPool(candidates, chainConfigOf(20, 4), 'p#1: "s"',
+        new Map<string, number>(), new Set<string>(), '');
+      const injection: ChainConfigInjection = {
+        enabled: true,
+        extraProxiesYaml: out.extraProxiesYaml,
+        extraGroupsYaml: out.extraGroupsYaml,
+        primaryExitGroupName: out.primaryExitGroupName,
+        airportBypassDomains: out.airportBypassDomains,
+        rejectOverseasQuic: true
+      };
+      const yaml: string = ConfigBuilder.buildMihomoConfig(
+        makeBuildInput(makeData(candidates, []), ProxyMode.CHAINED, injection));
+
+      // ChainBuilder transit/landing scalars: quoted and escape-safe.
+      expect(yaml.indexOf('- name: "前置 | 机场A | US, West #1: [LA] \\"edge\\""'))
+        .assertLarger(-1);
+      expect(yaml.indexOf('- name: "Webshare | 机场A | US, West #1: [LA] \\"edge\\""'))
+        .assertLarger(-1);
+      expect(yaml.indexOf('password: "p#1: \\"s\\""')).assertLarger(-1);
+      expect(yaml.indexOf('dialer-proxy: "前置 | 机场A | US, West #1: [LA] \\"edge\\""'))
+        .assertLarger(-1);
+
+      // ConfigBuilder.rewriteChainGroupBlock re-emits every inline member
+      // quoted; the quote-aware parser kept commas INSIDE names intact.
+      expect(countGroupDefinitions(yaml, 'Muse · 链式出口')).assertEqual(1);
+      const exitProxies: string = groupProxiesLineOf(yaml, 'Muse · 链式出口');
+      expect(exitProxies).assertEqual(
+        'proxies: ["自动容灾优选", "邻近优选池", "远端备用池", "Muse · 自动选择"]');
     });
   });
 

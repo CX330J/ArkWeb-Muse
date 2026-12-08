@@ -892,7 +892,7 @@ export default function proxyOpenWrtTest() {
       expect(joined.indexOf('ech-opts')).assertEqual(-1);
       expect(joined.indexOf('support-x25519mlkem768')).assertEqual(-1);
       expect(joined.indexOf('REDACTED-ECH-CONFIG')).assertEqual(-1);
-      expect(joined.indexOf('- name: NEW-NAME')).assertEqual(0);
+      expect(joined.indexOf('- name: "NEW-NAME"')).assertEqual(0);
       expect(joined.indexOf('public-key: REDACTED-PUBLIC-KEY')).assertLarger(-1);
       // Zero YAML anchors.
       expect(joined.indexOf(': &')).assertEqual(-1);
@@ -922,32 +922,54 @@ export default function proxyOpenWrtTest() {
       const landing = landingOf(LandingProtocol.HTTP, 'exit.example.test', 8080, 'muse-user', '', false);
       const lines = buildLandingProxyLines('Webshare | a | x', '前置 | a | x', landing, 'plain-secret');
       expect(lines.length).assertEqual(7);
+      expect(lines[0]).assertEqual('- name: "Webshare | a | x"');
       expect(lines[1]).assertEqual('  type: http');
-      expect(lines[4]).assertEqual('  username: muse-user');
-      expect(lines[5]).assertEqual('  password: plain-secret');
-      expect(lines[6]).assertEqual('  dialer-proxy: 前置 | a | x');
+      expect(lines[4]).assertEqual('  username: "muse-user"');
+      expect(lines[5]).assertEqual('  password: "plain-secret"');
+      expect(lines[6]).assertEqual('  dialer-proxy: "前置 | a | x"');
     });
 
     it('landingSocks5VlessTrojanShapes', 0, () => {
       const socks = landingOf(LandingProtocol.SOCKS5, 's.example.test', 1080, 'u', '', false);
       const socksLines = buildLandingProxyLines('c', 't', socks, 'pw');
       expect(socksLines.join('\n').indexOf('type: socks5')).assertLarger(-1);
-      expect(socksLines.join('\n').indexOf('dialer-proxy: t')).assertLarger(-1);
+      expect(socksLines.join('\n').indexOf('dialer-proxy: "t"')).assertLarger(-1);
 
       const vless = landingOf(LandingProtocol.VLESS, 'v.example.test', 443, '', 'example.test', true);
       const vlessLines = buildLandingProxyLines('c', 't', vless, 'the-uuid');
       const vj = vlessLines.join('\n');
       expect(vj.indexOf('type: vless')).assertLarger(-1);
-      expect(vj.indexOf('uuid: the-uuid')).assertLarger(-1);
-      expect(vj.indexOf('servername: example.test')).assertLarger(-1);
+      expect(vj.indexOf('uuid: "the-uuid"')).assertLarger(-1);
+      expect(vj.indexOf('servername: "example.test"')).assertLarger(-1);
       expect(vj.indexOf('skip-cert-verify: true')).assertLarger(-1);
 
       const trojan = landingOf(LandingProtocol.TROJAN, 't2.example.test', 443, '', 'example.test', false);
       const trojanLines = buildLandingProxyLines('c', 't', trojan, 'the-pass');
       const tj = trojanLines.join('\n');
       expect(tj.indexOf('type: trojan')).assertLarger(-1);
-      expect(tj.indexOf('password: the-pass')).assertLarger(-1);
-      expect(tj.indexOf('sni: example.test')).assertLarger(-1);
+      expect(tj.indexOf('password: "the-pass"')).assertLarger(-1);
+      expect(tj.indexOf('sni: "example.test"')).assertLarger(-1);
+    });
+
+    it('quotesSpecialCharacterTransitAndLandingScalars', 0, () => {
+      // Commas, `#`, `:`, `[`, `]` and embedded quotes in an airport label
+      // must survive as escaped YAML scalars instead of corrupting the block.
+      const tricky: string = 'US, West #1: [LA] "edge"';
+      const transit = sanitizeTransitLinesForMobile(
+        vlessRealityLines('ORIGINAL', 't.example.com', 443), tricky);
+      expect(transit[0]).assertEqual('- name: "US, West #1: [LA] \\"edge\\""');
+      // The rest of the transit block is preserved verbatim.
+      expect(transit.join('\n').indexOf('server: t.example.com')).assertLarger(-1);
+
+      const landing = landingOf(LandingProtocol.HTTP, 'exit.example.test', 8080,
+        'user#1: "x"', '', false);
+      const lines = buildLandingProxyLines('Webshare | a | ' + tricky,
+        '前置 | a | ' + tricky, landing, 'p#1: "s"');
+      expect(lines[0]).assertEqual('- name: "Webshare | a | US, West #1: [LA] \\"edge\\""');
+      expect(lines[4]).assertEqual('  username: "user#1: \\"x\\""');
+      expect(lines[5]).assertEqual('  password: "p#1: \\"s\\""');
+      expect(lines[6]).assertEqual(
+        '  dialer-proxy: "前置 | a | US, West #1: [LA] \\"edge\\""');
     });
 
     it('danglingDialerProxyRejected', 0, () => {
@@ -1048,7 +1070,7 @@ export default function proxyOpenWrtTest() {
         expect(joinedT.indexOf('ech-opts')).assertEqual(-1);
         expect(joinedT.indexOf('support-x25519mlkem768')).assertEqual(-1);
         const joinedL = p.landingYamlLines.join('\n');
-        expect(joinedL.indexOf('dialer-proxy: ' + p.transitName)).assertLarger(-1);
+        expect(joinedL.indexOf('dialer-proxy: "' + p.transitName + '"')).assertLarger(-1);
       }
       // The fallback group is a plain `select` (Mihomo REST PUT target),
       // never `fallback`, and carries no fallback-only probe keys.
@@ -1061,10 +1083,10 @@ export default function proxyOpenWrtTest() {
       expect(groups.indexOf("expected-status: '204'")).assertEqual(-1);
       expect(groups.indexOf('disable-udp: true')).assertLarger(-1);
       expect(groups.indexOf('lazy: true')).assertEqual(-1);
-      // `Muse · 链式出口` never lists DIRECT.
-      expect(groups.indexOf('proxies: [' + GROUP_FALLBACK + ', 邻近优选池, 远端备用池, DIRECT]'))
+      // `Muse · 链式出口` never lists DIRECT, and every member is quoted.
+      expect(groups.indexOf('proxies: ["' + GROUP_FALLBACK + '", "邻近优选池", "远端备用池", DIRECT]'))
         .assertEqual(-1);
-      expect(groups.indexOf('proxies: [' + GROUP_FALLBACK + ', 邻近优选池, 远端备用池]'))
+      expect(groups.indexOf('proxies: ["' + GROUP_FALLBACK + '", "邻近优选池", "远端备用池"]'))
         .assertLarger(-1);
       // Airport bypass domains collected uniquely.
       expect(out.airportBypassDomains.length).assertEqual(2);
@@ -1079,8 +1101,8 @@ export default function proxyOpenWrtTest() {
       const groups = out.extraGroupsYaml.join('\n');
       expect(out.fallbackMembers.length).assertEqual(0);
       // Fail closed: REJECT, never DIRECT.
-      expect(groups.indexOf('- name: 自动容灾优选\n  type: select\n' +
-        '  disable-udp: true\n  proxies: [REJECT]')).assertLarger(-1);
+      expect(groups.indexOf('- name: "自动容灾优选"\n  type: select\n' +
+        '  disable-udp: true\n  proxies: ["REJECT"]')).assertLarger(-1);
       expect(groups.indexOf('DIRECT')).assertEqual(-1);
     });
 
