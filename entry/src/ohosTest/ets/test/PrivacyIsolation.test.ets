@@ -16,7 +16,91 @@
  * only the import paths differ.
  */
 import { describe, it, expect } from '@ohos/hypium';
-import { buildIndexedDbAndCachePurgeScript } from '../../../main/ets/profiles/SessionIsolator';
+import {
+  buildIndexedDbAndCachePurgeScript,
+  SessionIsolator
+} from '../../../main/ets/profiles/SessionIsolator';
+import {
+  IProfileRepository,
+  MobileUsFingerprint,
+  MuseAccountProfile,
+  ProfileVaultPayload,
+  UsTimezoneId
+} from '../../../main/ets/contracts/ProfileContracts';
+import { ILogger } from '../../../main/ets/contracts/CoreContracts';
+
+/**
+ * Minimal IProfileRepository stub: sanitizeWebSandbox() never touches the
+ * repository, so unused members fail loudly if that contract ever changes.
+ */
+class StubProfileRepository implements IProfileRepository {
+  init(filesDir: string): Promise<void> {
+    return Promise.resolve();
+  }
+
+  listProfiles(): Array<MuseAccountProfile> {
+    return [];
+  }
+
+  getActiveProfile(): MuseAccountProfile {
+    throw new Error('unused');
+  }
+
+  getProfileById(id: string): MuseAccountProfile | null {
+    return null;
+  }
+
+  createProfile(name?: string, presetId?: string, timezone?: UsTimezoneId): Promise<MuseAccountProfile> {
+    throw new Error('unused');
+  }
+
+  updateProfileMeta(id: string, name: string, accentColor: string): Promise<MuseAccountProfile | null> {
+    return Promise.resolve(null);
+  }
+
+  updateProfileFingerprint(id: string, fp: MobileUsFingerprint): Promise<MuseAccountProfile | null> {
+    return Promise.resolve(null);
+  }
+
+  regenerateFingerprint(id: string, presetId?: string): Promise<MuseAccountProfile | null> {
+    return Promise.resolve(null);
+  }
+
+  deleteProfile(id: string): Promise<boolean> {
+    return Promise.resolve(false);
+  }
+
+  setActiveProfileId(id: string): Promise<void> {
+    return Promise.resolve();
+  }
+
+  saveVault(profileId: string, payload: ProfileVaultPayload): Promise<void> {
+    return Promise.resolve();
+  }
+
+  loadVault(profileId: string): Promise<ProfileVaultPayload | null> {
+    return Promise.resolve(null);
+  }
+
+  clearVault(profileId: string): Promise<void> {
+    return Promise.resolve();
+  }
+}
+
+/** Silent ILogger stub — the purge contract is the only thing under test. */
+class SilentLogger implements ILogger {
+  debug(tag: string, msg: string): void {
+  }
+
+  info(tag: string, msg: string): void {
+  }
+
+  warn(tag: string, msg: string): void {
+  }
+
+  error(tag: string, msg: string): void {
+  }
+}
 
 export default function privacyIsolationTest() {
   describe('privacyIsolation', () => {
@@ -58,6 +142,34 @@ export default function privacyIsolationTest() {
         expect(js.indexOf('then(step,step)')).assertLargerOrEqual(0);
         expect(js.indexOf('throw')).assertEqual(-1);
         expect(js.indexOf('})();')).assertLargerOrEqual(0);
+      });
+    });
+
+    /**
+     * P1-4 wiring: AppCoordinator.wipeSandbox passes the live controller's
+     * runJs as the second sanitizeWebSandbox() argument. Pin that the
+     * isolator actually EXECUTES the page-context purge (CacheStorage +
+     * IndexedDB) through that hook before the native cookie/WebStorage wipe.
+     */
+    describe('sanitizeWebSandboxRunJsWiring', () => {
+      it('runsInjectedPagePurgeScript', 0, async () => {
+        const isolator: SessionIsolator = new SessionIsolator(
+          new StubProfileRepository(), new SilentLogger());
+        let purgeScript: string = '';
+        let purgeCalls: number = 0;
+        try {
+          await isolator.sanitizeWebSandbox((): void => {
+          }, (script: string): Promise<string> => {
+            purgeCalls++;
+            purgeScript = script;
+            return Promise.resolve('{"caches":0,"dbs":0,"localStorage":false,"sessionStorage":false}');
+          });
+        } catch (err) {
+          // The native ArkWeb cookie APIs are stubs in the local JSVM; the
+          // injected purge contract is the behaviour pinned by this case.
+        }
+        expect(purgeCalls).assertEqual(1);
+        expect(purgeScript).assertEqual(buildIndexedDbAndCachePurgeScript());
       });
     });
   });

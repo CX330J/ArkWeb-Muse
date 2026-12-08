@@ -85,6 +85,9 @@ struct Index {
       this.unsubscribe();
       this.unsubscribe = null;
     }
+    // P2-6/P2-10: release the process-global download emitter listeners and
+    // the live traffic refresh timer owned by the coordinator.
+    this.coordinator.dispose();
   }
 
   onPageShow(): void {

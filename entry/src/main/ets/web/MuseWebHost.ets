@@ -498,7 +498,9 @@ export struct MuseWebHost {
           // from resources/resfile and are explicitly unaffected by this
           // switch (verified in API 26 component/web.d.ts).
           .fileAccess(false)
-          .mixedMode(MixedMode.Compatible)
+          // P2-20: strict mixed content — an HTTPS page must never load a
+          // cleartext HTTP subresource that a MITM could tamper with.
+          .mixedMode(MixedMode.None)
           .zoomAccess(false)
           .geolocationAccess(false)
           // Parse the page's <meta name="viewport"> even when a UA ever lacks
@@ -587,7 +589,11 @@ export struct MuseWebHost {
                 evaluateWebViewLoadIntercept(requestUrl);
               return this.handleSchemeDecision(decision, event.data);
             } catch (err) {
-              return false;
+              // P2-16: fail CLOSED. An introspection failure must never turn
+              // into an allowed navigation (a direct-IP leak vector). Fixed
+              // marker only — the error payload may embed the failing URL.
+              appLogger.warn(TAG, 'onLoadIntercept failed; blocking navigation');
+              return true;
             }
           })
           .onProgressChange((event: OnProgressChangeEvent) => {

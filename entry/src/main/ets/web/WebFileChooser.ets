@@ -19,6 +19,25 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import lazy { cameraPicker } from '@kit.CameraKit';
 import lazy { photoAccessHelper } from '@kit.MediaLibraryKit';
 import lazy { picker } from '@kit.CoreFileKit';
+import { appLogger } from '../core/logging/SafeLogger';
+
+const TAG: string = 'WebFileChooser';
+
+/**
+ * Redacted catch summary: BusinessError numeric code or Error name only.
+ * Picker failures may embed the chosen file URI / path in their message, which
+ * must never reach the system log.
+ */
+function describeCatchError(err: Object): string {
+  const be: BusinessError = err as BusinessError;
+  if (typeof be.code === 'number') {
+    return 'code=' + be.code.toString();
+  }
+  if (err instanceof Error) {
+    return 'name=' + err.name;
+  }
+  return 'unknown';
+}
 
 /** Max files one upload may pick (chat attachments; matches reference UX). */
 const MAX_SELECT_COUNT: number = 9;
@@ -127,12 +146,12 @@ export function handleShowFileSelector(event: OnShowFileSelectorEvent, context: 
     acceptTypes = event.fileSelector.getAcceptType();
     isCapture = event.fileSelector.isCapture();
   } catch (err) {
-    console.error('fileSelector introspection failed: ' + JSON.stringify(err));
+    appLogger.warn(TAG, 'fileSelector introspection failed: ' + describeCatchError(err));
     abortFileSelection(event);
     return true;
   }
   const route: FileChooserRoute = classifyFileChooserRoute(acceptTypes, isCapture);
-  console.info('onShowFileSelector routed: ' + describeSelectorEvent(event) + ' → ' + route);
+  appLogger.info(TAG, 'onShowFileSelector routed: ' + describeSelectorEvent(event) + ' → ' + route);
   try {
     if (route === FileChooserRoute.CAMERA) {
       openCameraPicker(event, context);
@@ -142,7 +161,7 @@ export function handleShowFileSelector(event: OnShowFileSelectorEvent, context: 
       openDocumentPicker(event, context);
     }
   } catch (err) {
-    console.error('picker launch failed: ' + JSON.stringify(err));
+    appLogger.error(TAG, 'picker launch failed: ' + describeCatchError(err));
     abortFileSelection(event);
   }
   return true;
@@ -153,7 +172,7 @@ function abortFileSelection(event: OnShowFileSelectorEvent): void {
   try {
     event.result.handleFileList([]);
   } catch (err) {
-    console.error('handleFileList([]) failed: ' + JSON.stringify(err));
+    appLogger.warn(TAG, 'handleFileList([]) failed: ' + describeCatchError(err));
   }
 }
 
@@ -164,7 +183,7 @@ function deliverFileList(event: OnShowFileSelectorEvent, uris: Array<string>): v
     event.result.handleFileList(uris);
     done = true;
   } catch (err) {
-    console.error('handleFileList failed: ' + JSON.stringify(err));
+    appLogger.warn(TAG, 'handleFileList failed: ' + describeCatchError(err));
   }
   if (!done) {
     abortFileSelection(event);
@@ -184,7 +203,7 @@ function openCameraPicker(event: OnShowFileSelectorEvent, context: common.UIAbil
       }
     })
     .catch((err: BusinessError) => {
-      console.error('cameraPicker.pick failed: ' + err.code + ', ' + err.message);
+      appLogger.warn(TAG, 'cameraPicker.pick failed: ' + describeCatchError(err));
       abortFileSelection(event);
     });
 }
@@ -215,7 +234,7 @@ function openPhotoPicker(event: OnShowFileSelectorEvent): void {
       deliverFileList(event, result.photoUris);
     })
     .catch((err: BusinessError) => {
-      console.error('PhotoViewPicker.select failed: ' + err.code + ', ' + err.message);
+      appLogger.warn(TAG, 'PhotoViewPicker.select failed: ' + describeCatchError(err));
       abortFileSelection(event);
     });
 }
@@ -232,7 +251,7 @@ function openDocumentPicker(event: OnShowFileSelectorEvent, context: common.UIAb
       deliverFileList(event, uris);
     })
     .catch((err: BusinessError) => {
-      console.error('DocumentViewPicker.select failed: ' + err.code + ', ' + err.message);
+      appLogger.warn(TAG, 'DocumentViewPicker.select failed: ' + describeCatchError(err));
       abortFileSelection(event);
     });
 }
