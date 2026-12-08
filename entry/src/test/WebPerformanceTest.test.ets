@@ -10,6 +10,7 @@
  *  - RenderAnrPolicy grace period, responding reset, cooldown and
  *    sliding-window recovery cap.
  *  - Progress-publish coalescing at 0/25/50/75/100 boundaries.
+ *  - [MUSE_PERF] numeric-only in-page probe script + strict sanitizer.
  *  - MuseNotifyBridge legacy notify(), structured notifyPayload(),
  *    isEnabled()/isForeground() probes and cancel() forwarding.
  *  - javaScriptProxy permission JSON restricted to Muse HTTPS hosts.
@@ -32,6 +33,7 @@ import {
   BfCacheSettings,
   FB_CONTENT_CDN_ORIGIN,
   FB_STATIC_CDN_ORIGIN,
+  MUSE_PERF_LOG_PREFIX,
   MUSE_PREWARM_TARGETS,
   NOTIFY_BRIDGE_METHOD_LIST,
   PERF_UNAVAILABLE_MS,
@@ -54,6 +56,7 @@ import {
   resolveBfCacheSettings,
   resolveLargestContentfulPaintMs,
   sanitizeDurationMs,
+  sanitizeMusePerfLine,
   shouldPrewarm,
   shouldPublishProgress
 } from '../main/ets/web/WebLifecycle';
@@ -64,6 +67,9 @@ import {
   ICON_BOOST_WINDOW_FLAG,
   ICON_RETRY_DATASET_KEY,
   ICON_RETRY_SCAN_DELAY_MS,
+  WEB_PERF_PROBE_DELAY_MS,
+  WEB_PERF_PROBE_JS,
+  WEB_PERF_WINDOW_FLAG,
   buildDefaultEnhancementScripts
 } from '../main/ets/web/WebEnhancementScripts';
 
@@ -497,6 +503,106 @@ export default function webPerformanceTest() {
           }
         }
         expect(iconScriptFound).assertTrue();
+      });
+    });
+
+    // ---------- [MUSE_PERF] numeric-only telemetry (Iteration 15A) ----------
+
+    describe('musePerfTelemetry', () => {
+      it('acceptsOnlyTheExactNumericShape', 0, () => {
+        expect(MUSE_PERF_LOG_PREFIX).assertEqual('[MUSE_PERF] ');
+        expect(sanitizeMusePerfLine('[MUSE_PERF] imgs=42 broken=3 fcp=180 lcp=420'))
+          .assertEqual('imgs=42 broken=3 fcp=180 lcp=420');
+        // Unavailable paint metrics stay numeric (-1), never a string.
+        expect(sanitizeMusePerfLine('[MUSE_PERF] imgs=0 broken=0 fcp=-1 lcp=-1'))
+          .assertEqual('imgs=0 broken=0 fcp=-1 lcp=-1');
+        // Leading/trailing whitespace from the console bridge is tolerated.
+        expect(sanitizeMusePerfLine('  [MUSE_PERF] imgs=1 broken=0 fcp=12 lcp=34  '))
+          .assertEqual('imgs=1 broken=0 fcp=12 lcp=34');
+        // A trailing newline is trimmed before validation; the forwarded
+        // payload itself is always newline-free.
+        expect(sanitizeMusePerfLine('[MUSE_PERF] imgs=1 broken=0 fcp=1 lcp=1\n'))
+          .assertEqual('imgs=1 broken=0 fcp=1 lcp=1');
+      });
+
+      it('rejectsUrlsTextAndArbitraryStrings', 0, () => {
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=1 broken=0 fcp=1 lcp=1 https://muse.ai/chat')).assertEqual('');
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=1 broken=0 fcp=1 lcp=1 <script>alert(1)</script>')).assertEqual('');
+        expect(sanitizeMusePerfLine('[MUSE_PERF] imgs=one broken=0 fcp=1 lcp=1')).assertEqual('');
+        expect(sanitizeMusePerfLine('[MUSE_PERF] imgs=1 broken=0 fcp=1')).assertEqual('');
+        expect(sanitizeMusePerfLine('[MUSE_PERF] imgs=1 broken=0 fcp=1 lcp=1 extra=2'))
+          .assertEqual('');
+        expect(sanitizeMusePerfLine('[MUSE_PERF] broken=0 imgs=1 fcp=1 lcp=1')).assertEqual('');
+        expect(sanitizeMusePerfLine('[MUSE_PERF]imgs=1 broken=0 fcp=1 lcp=1')).assertEqual('');
+        expect(sanitizeMusePerfLine('[MUSE_PERF] imgs=1 broken=0 fcp=1 lcp=1.5')).assertEqual('');
+        expect(sanitizeMusePerfLine('perf load=1 cold fcp=90ms')).assertEqual('');
+        expect(sanitizeMusePerfLine('')).assertEqual('');
+      });
+
+      it('rejectsLogInjectionAndOversizedSamples', 0, () => {
+        // An embedded newline could forge a second log line: refused.
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=1 broken=0 fcp=1 lcp=1\n[MUSE_PERF] imgs=9 broken=9 fcp=9 lcp=9'))
+          .assertEqual('');
+        // Absurd counters are refused instead of bloating the log.
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=1234567890 broken=0 fcp=1 lcp=1')).assertEqual('');
+        // The whole line stays bounded (a huge tail is refused before any
+        // pattern work, so no unbounded string reaches hilog).
+        let oversized: string = '[MUSE_PERF] imgs=1 broken=0 fcp=1 lcp=1 ';
+        for (let i = 0; i < 10; i++) {
+          oversized = oversized + 'padding-padding-padding-';
+        }
+        expect(oversized.length > 96).assertTrue();
+        expect(sanitizeMusePerfLine(oversized)).assertEqual('');
+      });
+
+      it('probeScriptIsPassiveAndNumericOnly', 0, () => {
+        expect(WEB_PERF_PROBE_DELAY_MS).assertEqual(2500);
+        // The report runs AFTER the one-shot broken-icon retry completed.
+        expect(WEB_PERF_PROBE_DELAY_MS > ICON_RETRY_SCAN_DELAY_MS).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes('[MUSE_PERF] imgs=')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes('broken=')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes('fcp=')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes('lcp=')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes('largest-contentful-paint')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes('buffered:true')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes('getEntriesByType("paint")')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes('addEventListener("load"')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes(',' + WEB_PERF_PROBE_DELAY_MS.toString() + ');'))
+          .assertTrue();
+        // Passive only: no DOM mutation, no network, no polling, no prompts.
+        expect(WEB_PERF_PROBE_JS.includes('.style')).assertFalse();
+        expect(WEB_PERF_PROBE_JS.includes('appendChild')).assertFalse();
+        expect(WEB_PERF_PROBE_JS.includes('innerHTML')).assertFalse();
+        expect(WEB_PERF_PROBE_JS.includes('fetch(')).assertFalse();
+        expect(WEB_PERF_PROBE_JS.includes('XMLHttpRequest')).assertFalse();
+        expect(WEB_PERF_PROBE_JS.includes('setInterval')).assertFalse();
+        expect(WEB_PERF_PROBE_JS.includes('alert(')).assertFalse();
+        expect(WEB_PERF_PROBE_JS.includes('location.href')).assertFalse();
+        expect(WEB_PERF_PROBE_JS.includes('MutationObserver')).assertFalse();
+        // Muse-only guard + per-document idempotency flag.
+        expect(WEB_PERF_PROBE_JS.includes('(^|\\.)muse\\.ai$')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes('window.' + WEB_PERF_WINDOW_FLAG)).assertTrue();
+        expect(WEB_PERF_WINDOW_FLAG).assertEqual('__musePerfProbe');
+      });
+
+      it('probeIsRegisteredOnMuseOnlyRules', 0, () => {
+        const scripts: Array<ScriptItem> = buildDefaultEnhancementScripts();
+        let found: boolean = false;
+        for (let i = 0; i < scripts.length; i++) {
+          // NEVER inject any enhancement script on '*' again.
+          expect(scripts[i].scriptRules.indexOf('*')).assertEqual(-1);
+          if (scripts[i].script === WEB_PERF_PROBE_JS) {
+            found = true;
+            expect(scripts[i].scriptRules.length).assertEqual(2);
+            expect(scripts[i].scriptRules[0]).assertEqual('https://muse.ai');
+            expect(scripts[i].scriptRules[1]).assertEqual('https://*.muse.ai');
+          }
+        }
+        expect(found).assertTrue();
       });
     });
 

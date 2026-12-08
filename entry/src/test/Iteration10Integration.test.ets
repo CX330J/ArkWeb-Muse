@@ -27,6 +27,7 @@ import {
   LandingProtocol,
   ProxyMode,
   ProxyNode,
+  ProxyRuntimeState,
   RegionTier,
   SubscriptionRecord,
   TransitSelectionMode
@@ -48,11 +49,15 @@ import {
 } from '../main/ets/ui/shell/EdgeControlPill';
 import {
   computeStickyRescheduleDelayMs,
+  DeadPreferredTapDecision,
   isStrictLandingChainName,
+  OUT_OF_POOL_TIMEOUT_ERROR,
   pickSelectorGroupForNode,
   resolveChainedSelectionTarget,
+  resolveDeadPreferredTap,
   SELECTION_BUSY_ERROR,
-  SelectorGroupInfo
+  SelectorGroupInfo,
+  shouldRecoverSelectionFromError
 } from '../main/ets/proxy/core/ProxyManager';
 import { buildChainedPool } from '../main/ets/proxy/chain/ChainBuilder';
 import { ChainBuildOutput, parseStructuredName } from '../main/ets/proxy/chain/ChainModel';
@@ -327,6 +332,68 @@ export default function iteration10IntegrationTest() {
         expect(parsed.role).assertEqual('landing');
         expect(parsed.airport).assertEqual('机场A');
         expect(parsed.label).assertEqual('DE 01');
+      });
+    });
+
+    // ------------------------------------------------------------------
+    // Dead 池外 tap recovery (Iteration 15A)
+    // ------------------------------------------------------------------
+    describe('outOfPoolDeadTapRecovery', () => {
+      it('deadTapKeepsVerified2HopChainAndClearsPreference', 0, () => {
+        const decision: DeadPreferredTapDecision =
+          resolveDeadPreferredTap(-1, '落地出口 | 机场A | HK 01', true);
+        expect(decision.fallback).assertTrue();
+        expect(decision.clearPreferred).assertTrue();
+        // Never stranded in ERROR: the verified chain stays live and the
+        // ArkWeb gate stays open.
+        expect(decision.state).assertEqual(ProxyRuntimeState.RUNNING);
+        expect(decision.verifiedExitReady).assertTrue();
+        expect(decision.lastError).assertEqual(OUT_OF_POOL_TIMEOUT_ERROR);
+        expect(OUT_OF_POOL_TIMEOUT_ERROR).assertEqual('该节点当前超时，已保持原可用链式线路');
+      });
+
+      it('plainOrTransitFallbackIsNeverAccepted', 0, () => {
+        // STRICT 2-hop: a plain 1-hop name must never become the fallback.
+        const plain: DeadPreferredTapDecision =
+          resolveDeadPreferredTap(-1, 'HK 01', true);
+        expect(plain.fallback).assertTrue();
+        expect(plain.state).assertEqual(ProxyRuntimeState.ERROR);
+        expect(plain.verifiedExitReady).assertFalse();
+        const transit: DeadPreferredTapDecision =
+          resolveDeadPreferredTap(-1, '前置 | 机场A | HK 01', true);
+        expect(transit.state).assertEqual(ProxyRuntimeState.ERROR);
+        expect(transit.verifiedExitReady).assertFalse();
+      });
+
+      it('unverifiedOrMissingFallbackFailsClosed', 0, () => {
+        const unverified: DeadPreferredTapDecision =
+          resolveDeadPreferredTap(-1, '落地出口 | 机场A | HK 01', false);
+        expect(unverified.state).assertEqual(ProxyRuntimeState.ERROR);
+        expect(unverified.verifiedExitReady).assertFalse();
+        const missing: DeadPreferredTapDecision = resolveDeadPreferredTap(-1, '', true);
+        expect(missing.state).assertEqual(ProxyRuntimeState.ERROR);
+        expect(missing.verifiedExitReady).assertFalse();
+        // Every dead-tap decision still carries the concrete Chinese reason.
+        expect(missing.lastError).assertEqual(OUT_OF_POOL_TIMEOUT_ERROR);
+      });
+
+      it('alivePreferredChainIsNotClearedOrFallenBack', 0, () => {
+        const alive: DeadPreferredTapDecision = resolveDeadPreferredTap(180, '', false);
+        expect(alive.fallback).assertFalse();
+        expect(alive.clearPreferred).assertFalse();
+        expect(alive.state).assertEqual(ProxyRuntimeState.RUNNING);
+        expect(alive.lastError).assertEqual('');
+        // Zero / negative samples are timeouts, never a healthy route.
+        expect(resolveDeadPreferredTap(0, '', false).fallback).assertTrue();
+        expect(resolveDeadPreferredTap(-2, '', false).fallback).assertTrue();
+      });
+
+      it('errorStateTapIsARecoveryRequest', 0, () => {
+        expect(shouldRecoverSelectionFromError(ProxyRuntimeState.ERROR)).assertTrue();
+        expect(shouldRecoverSelectionFromError(ProxyRuntimeState.RUNNING)).assertFalse();
+        expect(shouldRecoverSelectionFromError(ProxyRuntimeState.IDLE)).assertFalse();
+        expect(shouldRecoverSelectionFromError(ProxyRuntimeState.STARTING)).assertFalse();
+        expect(shouldRecoverSelectionFromError(ProxyRuntimeState.STOPPING)).assertFalse();
       });
     });
 

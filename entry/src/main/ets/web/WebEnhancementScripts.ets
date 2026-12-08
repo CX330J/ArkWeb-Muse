@@ -8,12 +8,15 @@
  *
  * SCROLL-PERF AUDIT (Iteration 3): no snippet below registers a `scroll` /
  * `mousemove` listener, and no MutationObserver watches `document.body`. The
- * only observer is bound directly to `<title>` (subtree), with a non-subtree
- * `<head>` rebind observer and an 800 ms debounce — so long chat-thread
- * flings never schedule a JS callback. Touch/wheel listeners default to
- * passive on root targets (SCROLL_PERF_JS), and the tap/hover fix is pure
- * injected CSS: zero JS runs on touchstart/touchend, so the tap path never
- * pays a DOM walk, a style recalc or a click-retargeting attribute write.
+ * only DOM observer is bound directly to `<title>` (subtree), with a
+ * non-subtree `<head>` rebind observer and an 800 ms debounce — so long
+ * chat-thread flings never schedule a JS callback. The Iteration 15A perf
+ * probe adds exactly one buffered PerformanceObserver (largest-contentful-
+ * paint) that disconnects inside its single post-load report — it never
+ * watches the DOM and never polls. Touch/wheel listeners default to passive
+ * on root targets (SCROLL_PERF_JS), and the tap/hover fix is pure injected
+ * CSS: zero JS runs on touchstart/touchend, so the tap path never pays a DOM
+ * walk, a style recalc or a click-retargeting attribute write.
  */
 
 import {
@@ -21,7 +24,7 @@ import {
   TAG_COOLDOWN_MS,
   TITLE_STARTUP_GRACE_MS
 } from '../core/notifications/NotificationModels';
-import { FB_CONTENT_CDN_ORIGIN, FB_STATIC_CDN_ORIGIN } from './WebLifecycle';
+import { FB_CONTENT_CDN_ORIGIN, FB_STATIC_CDN_ORIGIN, MUSE_PERF_LOG_PREFIX } from './WebLifecycle';
 
 /** Default script rule list — Muse web origins only. */
 export const DEFAULT_SCRIPT_RULES: Array<string> = ['https://muse.ai', 'https://*.muse.ai'];
@@ -427,6 +430,87 @@ const ICON_BOOST_JS_BODY: string =
   'return "armed";' +
   '}catch(e){return "error";}})();';
 
+// ---------------------------------------------------------------------------
+// One-shot numeric-only post-load performance probe (Iteration 15A)
+// ---------------------------------------------------------------------------
+
+/** Idempotency flag guarding the perf probe (window property). */
+export const WEB_PERF_WINDOW_FLAG: string = '__musePerfProbe';
+/**
+ * Delay after `load` before the single probe report (ms). MUST stay above
+ * ICON_RETRY_SCAN_DELAY_MS so the broken-icon retry has already completed
+ * when `broken` is counted.
+ */
+export const WEB_PERF_PROBE_DELAY_MS: number = 2500;
+
+/**
+ * Passive, one-shot `[MUSE_PERF]` telemetry for automated Pura 80 benchmarks.
+ *
+ * Runs ONCE at `load` + WEB_PERF_PROBE_DELAY_MS and logs exactly one line:
+ * `[MUSE_PERF] imgs=<total> broken=<broken> fcp=<ms> lcp=<ms>`.
+ *
+ *  - `imgs` / `broken`: `document.images` count and the broken-icon signature
+ *    (`complete && naturalWidth === 0`) after the 1-shot retry completed.
+ *  - `fcp`: paint timing entry (`first-contentful-paint`).
+ *  - `lcp`: latest buffered `largest-contentful-paint` entry. The observer is
+ *    created at document start with `buffered:true` (passive, callback-only)
+ *    and disconnected inside the one report — there is NO polling.
+ *  - Unavailable metrics are the numeric sentinel `-1`, never a string.
+ *
+ * ZERO URLs, page text, prompts, DOM mutation or network requests: the
+ * script only reads counts/timings and calls `console.info`. The host side
+ * re-validates the line with `sanitizeMusePerfLine()` before it reaches
+ * hilog. Muse origins only (scriptRules + hostname guard + idempotency flag).
+ */
+const WEB_PERF_PROBE_JS_BODY: string =
+  '(function(){try{' +
+  'if(window.' + WEB_PERF_WINDOW_FLAG + '){return "present";}' +
+  'window.' + WEB_PERF_WINDOW_FLAG + '=true;' +
+  'var host=String(location.hostname||"").toLowerCase();' +
+  'if(!/(^|\\.)muse\\.ai$/.test(host)){return "skip";}' +
+  'var lcp=-1;' +
+  'try{' +
+  'if(typeof PerformanceObserver==="function"){' +
+  'var po=new PerformanceObserver(function(list){try{' +
+  'var entries=list.getEntries();' +
+  'for(var i=0;i<entries.length;i++){lcp=entries[i].startTime;}' +
+  '}catch(e){}});' +
+  'po.observe({type:"largest-contentful-paint",buffered:true});' +
+  'window.__musePerfLcpObserver=po;' +
+  '}' +
+  '}catch(e){}' +
+  'var report=function(){try{' +
+  'try{' +
+  'if(window.__musePerfLcpObserver){' +
+  'window.__musePerfLcpObserver.disconnect();' +
+  'window.__musePerfLcpObserver=null;' +
+  '}' +
+  '}catch(e){}' +
+  'var imgs=0;var broken=0;' +
+  'try{' +
+  'var list=document.images||[];' +
+  'imgs=list.length;' +
+  'for(var i=0;i<list.length;i++){' +
+  'try{if(list[i].complete&&list[i].naturalWidth===0){broken++;}}catch(e){}' +
+  '}' +
+  '}catch(e){}' +
+  'var fcp=-1;' +
+  'try{' +
+  'var paints=performance.getEntriesByType?performance.getEntriesByType("paint"):[];' +
+  'for(var j=0;j<paints.length;j++){' +
+  'if(paints[j].name==="first-contentful-paint"){fcp=paints[j].startTime;}' +
+  '}' +
+  '}catch(e){}' +
+  'console.info("' + MUSE_PERF_LOG_PREFIX + 'imgs="+imgs+" broken="+broken+' +
+  '" fcp="+Math.round(fcp)+" lcp="+Math.round(lcp));' +
+  '}catch(e){}};' +
+  'var schedule=function(){setTimeout(report,' +
+  WEB_PERF_PROBE_DELAY_MS.toString() + ');};' +
+  'if(document.readyState==="complete"){schedule();}' +
+  'else{window.addEventListener("load",schedule,{once:true});}' +
+  'return "armed";' +
+  '}catch(e){return "error";}})();';
+
 /**
  * Build the theme report script bound to a specific bridge callback name.
  * The injected JS calls `window[bridgeName]({dark, background})` only when
@@ -468,6 +552,13 @@ export const SCROLL_PERF_JS: string = SCROLL_PERF_JS_BODY;
 export const ICON_BOOST_JS: string = ICON_BOOST_JS_BODY;
 
 /**
+ * Passive one-shot `[MUSE_PERF]` numeric telemetry probe (Muse origins only;
+ * see WEB_PERF_PROBE_JS_BODY). Idempotent per document via
+ * `window.__musePerfProbe`.
+ */
+export const WEB_PERF_PROBE_JS: string = WEB_PERF_PROBE_JS_BODY;
+
+/**
  * Native notification bridge shim for `window.Notification`.
  *
  * STRICTLY Muse origins only: `https://muse.ai` + `https://*.muse.ai`.
@@ -489,5 +580,6 @@ export function buildDefaultEnhancementScripts(): Array<ScriptItem> {
   scripts.push({ script: SCROLL_PERF_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: WEB_NOTIFICATION_BRIDGE_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: ICON_BOOST_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
+  scripts.push({ script: WEB_PERF_PROBE_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   return scripts;
 }
