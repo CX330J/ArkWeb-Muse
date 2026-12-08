@@ -1,0 +1,205 @@
+/**
+ * MemoryPressurePolicy.ets — deterministic HarmonyOS memory-pressure policy.
+ *
+ * Maps `AbilityConstant.MemoryLevel` into a structured trim plan for the
+ * app's disposable caches. The policy is PURE (no I/O, no Kit calls, no
+ * timers): the host feeds the level and a monotonic timestamp, and the
+ * policy returns exactly what may be trimmed — or `null` while the cooldown
+ * window suppresses a repeated trim.
+ *
+ * Hard invariants (never overridden by any level):
+ *   - ACTIVE SESSION COOKIES ARE NEVER TOUCHED (`keepActiveSessionCookies`).
+ *   - The LIVE `muse.ai` WEBVIEW IS NEVER DESTROYED (`keepLiveMuseWebView`).
+ *   - Only inactive/back-forward web caches may be purged; the foreground
+ *     profile's cookies, storage and live renderer survive every level.
+ *
+ * Level mapping:
+ *   MODERATE (0)             → UI caches
+ *   LOW (1)                  → UI + fingerprint + web back/forward caches
+ *   CRITICAL (2)             → everything, including inactive web caches
+ *   UI_HIDDEN (3)            → UI caches (hidden UI cannot repaint anyway)
+ *   BACKGROUND_MODERATE (4)  → UI + web back/forward caches
+ *   BACKGROUND_LOW (5)       → everything except the live WebView
+ *   BACKGROUND_CRITICAL (6)  → everything except the live WebView
+ *
+ * Cooldown: a repeated plan at the same or lower severity inside
+ * `MEMORY_TRIM_COOLDOWN_MS` is suppressed, so a flapping memory-level
+ * callback can never thrash the caches. A severity ESCALATION always
+ * bypasses the cooldown — freeing more memory is urgent.
+ */
+
+import { AbilityConstant } from '@kit.AbilityKit';
+
+/** Default quiet window between two non-escalating trim passes. */
+export const MEMORY_TRIM_COOLDOWN_MS: number = 3000;
+
+/** Ordered trim severity; a higher value always bypasses the cooldown. */
+export enum MemoryTrimSeverity {
+  NONE = 0,
+  LIGHT = 1,
+  STANDARD = 2,
+  AGGRESSIVE = 3,
+  BACKGROUND_CRITICAL = 4
+}
+
+/**
+ * Structured trim decision. The four `trim*` / `purge*` flags are the only
+ * destructive permissions granted; the two `keep*` flags are always true and
+ * document the non-negotiable session invariants.
+ */
+export interface MemoryTrimPlan {
+  /** Raw level that produced this plan. */
+  readonly level: AbilityConstant.MemoryLevel;
+  /** Stable lower-case name for logs / diagnostics. */
+  readonly levelName: string;
+  /** Escalation rank used by the cooldown gate. */
+  readonly severity: MemoryTrimSeverity;
+  /** Safe to drop decoded images / layout caches / off-screen UI caches. */
+  readonly trimUiCaches: boolean;
+  /** Safe to drop cached fingerprint render artifacts (never profiles). */
+  readonly trimFingerprintCache: boolean;
+  /** Safe to clear WebView back/forward history caches (never live page). */
+  readonly trimWebBackForwardCache: boolean;
+  /** Safe to purge INACTIVE profile web caches (never the live muse.ai one). */
+  readonly purgeInactiveWebCaches: boolean;
+  /** ALWAYS true: the active session's cookies survive every pressure level. */
+  readonly keepActiveSessionCookies: boolean;
+  /** ALWAYS true: the live muse.ai WebView is never destroyed. */
+  readonly keepLiveMuseWebView: boolean;
+  /** True when at least one trim flag is set. */
+  readonly hasWork: boolean;
+}
+
+/** Builds a fully-populated plan; the two keep-invariants are hardcoded. */
+function buildPlan(level: AbilityConstant.MemoryLevel, levelName: string,
+  severity: MemoryTrimSeverity, trimUiCaches: boolean, trimFingerprintCache: boolean,
+  trimWebBackForwardCache: boolean, purgeInactiveWebCaches: boolean): MemoryTrimPlan {
+  const plan: MemoryTrimPlan = {
+    level: level,
+    levelName: levelName,
+    severity: severity,
+    trimUiCaches: trimUiCaches,
+    trimFingerprintCache: trimFingerprintCache,
+    trimWebBackForwardCache: trimWebBackForwardCache,
+    purgeInactiveWebCaches: purgeInactiveWebCaches,
+    keepActiveSessionCookies: true,
+    keepLiveMuseWebView: true,
+    hasWork: trimUiCaches || trimFingerprintCache || trimWebBackForwardCache
+      || purgeInactiveWebCaches
+  };
+  return plan;
+}
+
+/**
+ * Maps one memory level to its trim plan. Unknown enum values fall back to
+ * the conservative MODERATE plan (UI caches only) — never to a destructive
+ * one.
+ */
+export function planForMemoryLevel(level: AbilityConstant.MemoryLevel): MemoryTrimPlan {
+  if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL) {
+    return buildPlan(level, 'critical', MemoryTrimSeverity.AGGRESSIVE,
+      true, true, true, true);
+  }
+  if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL) {
+    return buildPlan(level, 'background-critical', MemoryTrimSeverity.BACKGROUND_CRITICAL,
+      true, true, true, true);
+  }
+  if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW) {
+    return buildPlan(level, 'low', MemoryTrimSeverity.STANDARD,
+      true, true, true, false);
+  }
+  if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW) {
+    return buildPlan(level, 'background-low', MemoryTrimSeverity.AGGRESSIVE,
+      true, true, true, true);
+  }
+  if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_MODERATE) {
+    return buildPlan(level, 'background-moderate', MemoryTrimSeverity.STANDARD,
+      true, false, true, false);
+  }
+  if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_UI_HIDDEN) {
+    return buildPlan(level, 'ui-hidden', MemoryTrimSeverity.LIGHT,
+      true, false, false, false);
+  }
+  // MEMORY_LEVEL_MODERATE and any future/unknown value: lightest safe plan.
+  return buildPlan(level, 'moderate', MemoryTrimSeverity.LIGHT,
+    true, false, false, false);
+}
+
+/**
+ * Cooldown gate. Deterministic: same inputs → same decision.
+ *
+ *   - no work to do                    → false
+ *   - first-ever trim                  → true
+ *   - severity escalation              → true (bypasses cooldown)
+ *   - same/lower severity after window → true
+ *   - same/lower severity inside window→ false (suppressed)
+ *
+ * A backwards clock (`nowMs < lastAppliedAtMs`) is treated as "inside the
+ * window" and suppressed rather than risking a trim storm.
+ */
+export function shouldApplyMemoryTrim(lastAppliedAtMs: number,
+  lastSeverity: MemoryTrimSeverity, nextPlan: MemoryTrimPlan, nowMs: number,
+  cooldownMs: number): boolean {
+  if (!nextPlan.hasWork) {
+    return false;
+  }
+  if (lastAppliedAtMs < 0) {
+    return true;
+  }
+  if (nextPlan.severity > lastSeverity) {
+    return true;
+  }
+  const safeCooldown: number = cooldownMs > 0 ? cooldownMs : 0;
+  return nowMs - lastAppliedAtMs >= safeCooldown;
+}
+
+/**
+ * Stateful cooldown wrapper around the pure policy. The host calls
+ * `evaluate(level, nowMs)` from `onMemoryLevel`; a `null` result means the
+ * callback was suppressed (nothing to trim, or still cooling down).
+ *
+ * The class performs no I/O and no trimming itself — it only decides.
+ */
+export class MemoryPressurePolicy {
+  private readonly cooldownMs: number;
+  private lastAppliedAtMs: number = -1;
+  private lastSeverity: MemoryTrimSeverity = MemoryTrimSeverity.NONE;
+  private lastPlan: MemoryTrimPlan | null = null;
+
+  constructor(cooldownMs: number = MEMORY_TRIM_COOLDOWN_MS) {
+    this.cooldownMs = cooldownMs > 0 ? cooldownMs : 0;
+  }
+
+  /** Returns the plan to apply, or null when suppressed by the cooldown. */
+  evaluate(level: AbilityConstant.MemoryLevel, nowMs: number): MemoryTrimPlan | null {
+    const plan: MemoryTrimPlan = planForMemoryLevel(level);
+    if (!shouldApplyMemoryTrim(this.lastAppliedAtMs, this.lastSeverity, plan,
+      nowMs, this.cooldownMs)) {
+      return null;
+    }
+    this.lastAppliedAtMs = nowMs;
+    this.lastSeverity = plan.severity;
+    this.lastPlan = plan;
+    return plan;
+  }
+
+  /** Clears the cooldown history (e.g. after a foreground/background swap). */
+  reset(): void {
+    this.lastAppliedAtMs = -1;
+    this.lastSeverity = MemoryTrimSeverity.NONE;
+    this.lastPlan = null;
+  }
+
+  getCooldownMs(): number {
+    return this.cooldownMs;
+  }
+
+  getLastAppliedAtMs(): number {
+    return this.lastAppliedAtMs;
+  }
+
+  /** Name of the last applied plan ('' before the first apply). */
+  getLastLevelName(): string {
+    return this.lastPlan === null ? '' : this.lastPlan.levelName;
+  }
+}

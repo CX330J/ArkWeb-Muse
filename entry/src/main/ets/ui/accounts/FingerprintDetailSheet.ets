@@ -28,6 +28,7 @@
  * here therefore reads `this.*` state directly and uses a selection-aware
  * ForEach key.
  */
+import { curves } from '@kit.ArkUI';
 import {
   MobileDevicePreset,
   MobileUsFingerprint,
@@ -36,6 +37,7 @@ import {
   UsTimezoneId
 } from '../../contracts/ProfileContracts';
 import { getUsTimezoneOffsetMinutes } from '../../fingerprint/UsPersonaPresets';
+import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
   Palette,
@@ -111,6 +113,10 @@ const ACTION_HEIGHT: number = 38;
 /** Label size for key/value rows — 12fp keeps every caption crisp. */
 const FONT_LABEL: number = 12;
 const PRIMARY_ACTION_BLUE: string = '#2563EB';
+
+/** 120 Hz interpolation windows for chips and the advanced drawer. */
+const CHIP_ANIM_MS: number = 140;
+const DRAWER_ANIM_MS: number = 180;
 
 /** Hardware segmented-picker option sets (all real navigator values). */
 const CORES_OPTIONS: Array<number> = [4, 6, 8, 12];
@@ -590,6 +596,15 @@ export struct FingerprintDetailSheet {
     return hash.length > 0 ? hash : '--------';
   }
 
+  /** 120 Hz opacity settle used by the advanced drawer's cards. */
+  private drawerTransition(): TransitionEffect {
+    return TransitionEffect.OPACITY.animation({
+      duration: DRAWER_ANIM_MS,
+      curve: curves.responsiveSpringMotion(0.3, 0.9),
+      expectedFrameRateRange: FRAME_RATE_120HZ
+    });
+  }
+
   // ---------- Builders (dynamic values always read this.* directly) ----------
 
   @Builder
@@ -712,8 +727,13 @@ export struct FingerprintDetailSheet {
               color: this.draftPresetId === preset.id
                 ? this.palette().accent : this.palette().border
             })
+            // Touch-down feedback precedes the multi-field preset apply.
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick((): void => {
-              this.applyPreset(preset);
+              animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                  this.applyPreset(preset);
+                });
             })
             .accessibilityText('机型预设 ' + preset.displayName)
           }, (preset: MobileDevicePreset) => {
@@ -813,8 +833,12 @@ export struct FingerprintDetailSheet {
                 width: 0.5,
                 color: this.draftTimezone === tz ? this.palette().accent : this.palette().border
               })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick((): void => {
-                this.draftTimezone = tz;
+                animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+                  curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                    this.draftTimezone = tz;
+                  });
               })
               .accessibilityText('时区 ' + timezoneCityLabel(tz))
             }, (tz: UsTimezoneId) => {
@@ -893,8 +917,12 @@ export struct FingerprintDetailSheet {
             .borderRadius(RADIUS_SM)
             .backgroundColor(this.draftHardwareConcurrency === option
               ? this.palette().accentSolid : this.palette().bgElevated)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick((): void => {
-              this.draftHardwareConcurrency = option;
+              animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                  this.draftHardwareConcurrency = option;
+                });
             })
             .accessibilityText('CPU 核心 ' + option.toString())
           }, (option: number) => {
@@ -929,8 +957,12 @@ export struct FingerprintDetailSheet {
             .borderRadius(RADIUS_SM)
             .backgroundColor(this.draftDeviceMemory === option
               ? this.palette().accentSolid : this.palette().bgElevated)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick((): void => {
-              this.draftDeviceMemory = option;
+              animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                  this.draftDeviceMemory = option;
+                });
             })
             .accessibilityText('设备内存 ' + option.toString() + ' GB')
           }, (option: number) => {
@@ -965,8 +997,12 @@ export struct FingerprintDetailSheet {
             .borderRadius(RADIUS_SM)
             .backgroundColor(this.draftMaxTouchPoints === option
               ? this.palette().accentSolid : this.palette().bgElevated)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick((): void => {
-              this.draftMaxTouchPoints = option;
+              animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                  this.draftMaxTouchPoints = option;
+                });
             })
             .accessibilityText('最大触点数 ' + option.toString())
           }, (option: number) => {
@@ -1120,8 +1156,12 @@ export struct FingerprintDetailSheet {
       .width('100%')
       .height(36)
       .alignItems(VerticalAlign.Center)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick((): void => {
-        this.advancedExpanded = !this.advancedExpanded;
+        animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
+          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+            this.advancedExpanded = !this.advancedExpanded;
+          });
       })
       .accessibilityText(this.advancedExpanded ? '收起高级参数' : '展开高级参数')
 
@@ -1189,6 +1229,7 @@ export struct FingerprintDetailSheet {
         .alignItems(HorizontalAlign.Start)
         .width('100%')
         .margin({ top: SECTION_GAP })
+        .transition(this.drawerTransition())
 
         // --- Chrome version (drives UA + Sec-CH-UA brands) ---
         Column() {
@@ -1216,6 +1257,7 @@ export struct FingerprintDetailSheet {
         .alignItems(HorizontalAlign.Start)
         .width('100%')
         .margin({ top: SECTION_GAP })
+        .transition(this.drawerTransition())
 
         // --- WebGL vendor / renderer ---
         Column() {
@@ -1236,6 +1278,7 @@ export struct FingerprintDetailSheet {
         .alignItems(HorizontalAlign.Start)
         .width('100%')
         .margin({ top: SECTION_GAP })
+        .transition(this.drawerTransition())
 
         Column() {
           this.fieldLabel('WebGL Renderer')
@@ -1255,6 +1298,7 @@ export struct FingerprintDetailSheet {
         .alignItems(HorizontalAlign.Start)
         .width('100%')
         .margin({ top: SECTION_GAP })
+        .transition(this.drawerTransition())
 
         // --- User-Agent: auto-sync switch + custom editor ---
         Row() {
@@ -1276,6 +1320,7 @@ export struct FingerprintDetailSheet {
         .height(36)
         .margin({ top: SECTION_GAP })
         .alignItems(VerticalAlign.Center)
+        .transition(this.drawerTransition())
 
         if (this.autoSyncUa) {
           Text(this.autoUaPreview())
@@ -1362,6 +1407,7 @@ export struct FingerprintDetailSheet {
         .alignItems(HorizontalAlign.Start)
         .width('100%')
         .margin({ top: SECTION_GAP })
+        .transition(this.drawerTransition())
       }
     }
     .width('100%')

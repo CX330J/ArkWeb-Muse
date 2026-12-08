@@ -7,7 +7,9 @@
  * @BuilderParam slots so this file has ZERO compile coupling to the proxy/
  * advanced tab implementations (Worker 8) — it never imports them.
  */
+import { curves } from '@kit.ArkUI';
 import { MobileUsFingerprint, MuseAccountProfile, SecChBrandVersion } from '../../contracts/ProfileContracts';
+import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
 import {
   HopAttributionResult,
   HopAttributionStatus,
@@ -42,6 +44,9 @@ export enum HubTab {
 
 /** Width threshold (vp) below which the hub renders as a bottom sheet. */
 const PHONE_BREAKPOINT_VP: number = 700;
+
+/** Segmented tab-switch animation window (120 Hz interpolated). */
+const TAB_SWITCH_ANIM_MS: number = 180;
 
 /** Muse home origin prefix (matches MUSE_HOME_URL / AppConfig). */
 const MUSE_HOME_ORIGIN: string = 'https://muse.ai';
@@ -234,6 +239,8 @@ export struct ControlHubSheet {
       .backgroundColor(this.palette().bgElevated)
       .opacity(enabled ? 1 : 0.45)
       .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
+      // Touch-down feedback lands on the tap frame, before any nav work.
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .onClick(() => {
         if (enabled) {
           this.onNavCommand(cmd);
@@ -268,7 +275,16 @@ export struct ControlHubSheet {
     // label text) and the light click effect lands on touch-down.
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
     .onClick(() => {
-      this.currentTab = tab;
+      if (tab === this.currentTab) {
+        return;
+      }
+      // The @Link flips synchronously inside animateTo, so the new tab body
+      // and the active segment repaint on the tap frame; the 120 Hz range
+      // only smooths the segment pill/shadow interpolation.
+      animateAt120Hz(this.getUIContext(), TAB_SWITCH_ANIM_MS,
+        curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+          this.currentTab = tab;
+        });
     })
     .accessibilityText('切换到' + labelText)
   }

@@ -13,6 +13,7 @@
  * with zero subtitles and zero horizontal overflow.
  */
 
+import { curves } from '@kit.ArkUI';
 import {
   NodeFilterConfig,
   ScreeningPhase,
@@ -21,6 +22,7 @@ import {
 } from '../../contracts/ProxyContracts';
 import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
 import { FONT_CAPTION } from '../theme/DesignTokens';
+import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 import {
   formatDelayText,
   PROXY_UI_DARK_KEY,
@@ -74,6 +76,10 @@ const ISP_CHIPS: Array<ChipDef> = [
 const PREF_US: Array<string> = ['US', 'JP', 'SG'];
 const PREF_APAC: Array<string> = ['JP', 'SG', 'US'];
 const PREF_NONE: Array<string> = [];
+
+/** 120 Hz interpolation windows for chips and the expert drawer. */
+const CHIP_ANIM_MS: number = 140;
+const DRAWER_ANIM_MS: number = 180;
 
 /** Order-sensitive region list equality for preset selection. */
 function regionsEqual(a: Array<string>, b: Array<string>): boolean {
@@ -189,7 +195,11 @@ export struct SmartFilterPanel {
     } else {
       regions.push(code);
     }
-    this.filterConfig.blockedRegions = regions;
+    // Visual chip flip first (tap frame), host config echo after.
+    animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.filterConfig.blockedRegions = regions;
+      });
     this.emitConfig();
   }
 
@@ -202,7 +212,10 @@ export struct SmartFilterPanel {
     for (let i = 0; i < order.length; i++) {
       copy.push(order[i]);
     }
-    this.filterConfig.preferredRegions = copy;
+    animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.filterConfig.preferredRegions = copy;
+      });
     this.emitConfig();
   }
 
@@ -390,6 +403,7 @@ export struct SmartFilterPanel {
       .height(32)
       .textAlign(TextAlign.Center)
       .layoutWeight(1)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => this.applyPreferredPreset(order))
       .accessibilityText('地区偏好 ' + label + (selected ? '，已选中' : '，未选中'))
   }
@@ -479,6 +493,7 @@ export struct SmartFilterPanel {
       .textAlign(TextAlign.Center)
       // Screen readers announce the STATE, not just the bare code.
       .accessibilityText('屏蔽地区 ' + code + (this.isRegionBlocked(code) ? '，已屏蔽' : '，未屏蔽'))
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .onClick(() => this.toggleBlockedRegion(code))
   }
 
@@ -497,8 +512,12 @@ export struct SmartFilterPanel {
       .textAlign(TextAlign.Center)
       .layoutWeight(1)
       .accessibilityText('去重方式 ' + label + (this.isDedupeSelected(value) ? '，已选中' : ''))
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => {
-        this.filterConfig.dedupeMode = value;
+        animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+            this.filterConfig.dedupeMode = value;
+          });
         this.emitConfig();
       })
   }
@@ -526,110 +545,126 @@ export struct SmartFilterPanel {
       .width('100%')
       .constraintSize({ minHeight: 40 })
       .alignItems(VerticalAlign.Center)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => {
-        this.expertExpanded = !this.expertExpanded;
+        animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
+          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+            this.expertExpanded = !this.expertExpanded;
+          });
       })
 
       if (this.expertExpanded) {
-        Divider()
-          .color(ProxyUiColors.divider(this.darkMode))
-          .strokeWidth(0.5)
+        Column({ space: 10 }) {
+          Divider()
+            .color(ProxyUiColors.divider(this.darkMode))
+            .strokeWidth(0.5)
 
-        Column({ space: 6 }) {
-          Text('屏蔽地区')
-            .fontSize(13)
-            .fontColor(ProxyUiColors.text(this.darkMode))
+          Column({ space: 6 }) {
+            Text('屏蔽地区')
+              .fontSize(13)
+              .fontColor(ProxyUiColors.text(this.darkMode))
 
-          Flex({ wrap: FlexWrap.Wrap }) {
-            ForEach(BLOCKED_REGIONS, (code: string) => {
-              this.regionChip(code)
-            }, (code: string) => code + (this.isRegionBlocked(code) ? '_1' : '_0'))
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(BLOCKED_REGIONS, (code: string) => {
+                this.regionChip(code)
+              }, (code: string) => code + (this.isRegionBlocked(code) ? '_1' : '_0'))
+            }
+            .width('100%')
           }
           .width('100%')
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
+          .alignItems(HorizontalAlign.Start)
 
-        Column({ space: 6 }) {
-          Text('去重方式')
-            .fontSize(13)
-            .fontColor(ProxyUiColors.text(this.darkMode))
+          Column({ space: 6 }) {
+            Text('去重方式')
+              .fontSize(13)
+              .fontColor(ProxyUiColors.text(this.darkMode))
 
-          Row({ space: 6 }) {
-            ForEach(DEDUPE_CHIPS, (chip: ChipDef) => {
-              this.dedupeChip(chip.label, chip.value)
-            }, (chip: ChipDef) => chip.value
-              + (this.isDedupeSelected(chip.value) ? '_1' : '_0'))
+            Row({ space: 6 }) {
+              ForEach(DEDUPE_CHIPS, (chip: ChipDef) => {
+                this.dedupeChip(chip.label, chip.value)
+              }, (chip: ChipDef) => chip.value
+                + (this.isDedupeSelected(chip.value) ? '_1' : '_0'))
+            }
+            .width('100%')
           }
           .width('100%')
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
+          .alignItems(HorizontalAlign.Start)
 
-        NumberFieldRow({
-          label: '倍率上限',
-          fieldValue: this.multiplierText,
-          onEditingChange: (editing: boolean) => {
-            this.multiplierEditing = editing;
-          },
-          onFieldChange: (value: string) => {
-            this.multiplierText = value;
-            const parsed: number = Number.parseFloat(value);
-            if (!isNaN(parsed) && parsed >= 0) {
-              this.filterConfig.maxMultiplier = parsed;
+          NumberFieldRow({
+            label: '倍率上限',
+            fieldValue: this.multiplierText,
+            onEditingChange: (editing: boolean) => {
+              this.multiplierEditing = editing;
+            },
+            onFieldChange: (value: string) => {
+              this.multiplierText = value;
+              const parsed: number = Number.parseFloat(value);
+              if (!isNaN(parsed) && parsed >= 0) {
+                this.filterConfig.maxMultiplier = parsed;
+                this.emitConfig();
+              }
+            }
+          })
+
+          Column({ space: 6 }) {
+            Text('运营商')
+              .fontSize(13)
+              .fontColor(ProxyUiColors.text(this.darkMode))
+
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(ISP_CHIPS, (chip: ChipDef) => {
+                FilterChip({
+                  label: chip.label,
+                  selected: this.isIspSelected(chip.value),
+                  onChipClick: () => {
+                    animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+                      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                        this.filterConfig.ispFilter = chip.value;
+                      });
+                    this.emitConfig();
+                  }
+                })
+              }, (chip: ChipDef) => chip.value
+                + (this.isIspSelected(chip.value) ? '_1' : '_0'))
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+
+          ToggleRow({
+            label: '严格未知扣分',
+            isOn: this.filterConfig.requireStrictUnknownNotClean,
+            onToggle: (on: boolean) => {
+              this.filterConfig.requireStrictUnknownNotClean = on;
               this.emitConfig();
             }
-          }
-        })
+          })
 
-        Column({ space: 6 }) {
-          Text('运营商')
-            .fontSize(13)
-            .fontColor(ProxyUiColors.text(this.darkMode))
+          Divider()
+            .color(ProxyUiColors.divider(this.darkMode))
+            .strokeWidth(0.5)
 
-          Flex({ wrap: FlexWrap.Wrap }) {
-            ForEach(ISP_CHIPS, (chip: ChipDef) => {
-              FilterChip({
-                label: chip.label,
-                selected: this.isIspSelected(chip.value),
-                onChipClick: () => {
-                  this.filterConfig.ispFilter = chip.value;
-                  this.emitConfig();
-                }
-              })
-            }, (chip: ChipDef) => chip.value
-              + (this.isIspSelected(chip.value) ? '_1' : '_0'))
+          Column({ space: 2 }) {
+            Text('评分权重')
+              .fontSize(13)
+              .fontColor(ProxyUiColors.text(this.darkMode))
+
+            this.weightRow('AI', 'ai')
+            this.weightRow('IP纯净度', 'ipure')
+            this.weightRow('线路质量', 'quality')
+            this.weightRow('风险评分', 'ipcece')
           }
           .width('100%')
+          .alignItems(HorizontalAlign.Start)
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
-
-        ToggleRow({
-          label: '严格未知扣分',
-          isOn: this.filterConfig.requireStrictUnknownNotClean,
-          onToggle: (on: boolean) => {
-            this.filterConfig.requireStrictUnknownNotClean = on;
-            this.emitConfig();
-          }
-        })
-
-        Divider()
-          .color(ProxyUiColors.divider(this.darkMode))
-          .strokeWidth(0.5)
-
-        Column({ space: 2 }) {
-          Text('评分权重')
-            .fontSize(13)
-            .fontColor(ProxyUiColors.text(this.darkMode))
-
-          this.weightRow('AI', 'ai')
-          this.weightRow('IP纯净度', 'ipure')
-          this.weightRow('线路质量', 'quality')
-          this.weightRow('风险评分', 'ipcece')
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
+        .transition(TransitionEffect.OPACITY.animation({
+          duration: DRAWER_ANIM_MS,
+          curve: curves.responsiveSpringMotion(0.3, 0.9),
+          expectedFrameRateRange: FRAME_RATE_120HZ
+        }))
       }
     }
     .width('100%')
