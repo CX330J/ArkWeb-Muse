@@ -8,12 +8,16 @@
  *     secondary only when the primary reports a probe failure).
  *   * A replacement must be verified with multiple probes and have a proven
  *     recent history; one lucky probe is never enough.
- *   * Proactive (latency) switching is disabled for healthy nodes. It is only
- *     considered when the active node is genuinely degraded, the candidate has
- *     a long, clean sample history, an independent front host, and the
- *     composite advantage is large.
+ *   * Proactive (latency) switching is seamless: a verified, proven candidate
+ *     that is meaningfully faster than a degraded active (>= 60 ms and
+ *     >= 20%), OR dramatically faster than a healthy active (>= 100 ms and
+ *     >= 30%), is adopted without dropping connections. Anti-thrash comes
+ *     from the cooldown + verification gates, not from a frozen route.
  *   * Every switch starts a cooldown; the node we left is temporarily
  *     abandoned and, after an emergency failure switch, quarantined.
+ *   * `isEmergencyFailover` distinguishes a 3-consecutive-round dead-node
+ *     switch (ProxyManager may flush connections) from a seamless proactive
+ *     upgrade / promotion (no connections are dropped).
  *   * Flaky nodes accumulate an EWMA failure penalty and exponential probe
  *     backoff so they cannot win the ranking with a short lucky streak.
  *
@@ -39,6 +43,9 @@
  *     healthy node.
  *   - `tickWarmReserve` runs ONE dual-URL probe of the stalest diverse
  *     reserve per healthy heartbeat, so failover always has a proven standby.
+ *   - `tickWarmReserveBatch(probeFn, 2)` probes the stalest near standby plus
+ *     one round-robin explorer from the full (near + far) pool, keeping every
+ *     one of the 60 candidates' delays fresh under low load.
  *   - AI/speed/UDP dimensions of the router daemon are intentionally out of
  *     scope; this controller owns probing, scoring, stickiness and failover.
  *
@@ -148,7 +155,7 @@ export interface StickyHealthPolicy {
   hostEwmaPenaltyMs: number;
   /** Warm-standby reserve cap per shared front host (policy parity). */
   hostReserveMax: number;
-  /** Conservative proactive switching gates. */
+  /** Proactive switching gates (degraded active). */
   proactiveMinSamples: number;
   proactiveMinSpanSec: number;
   proactiveMinSuccess: number;
@@ -156,6 +163,10 @@ export interface StickyHealthPolicy {
   proactiveMinAdvantageRatio: number;
   proactiveDegradedMedianMs: number;
   proactiveDegradedSuccess: number;
+  /** Seamless upgrade gates (healthy active, dramatically faster candidate). */
+  fastUpgradeMinAdvantageMs: number;
+  fastUpgradeMinAdvantageRatio: number;
+  fastUpgradeMinSamples: number;
   /** Far -> near promotion gates. */
   promoteMinSamples: number;
   promoteMinSuccess: number;
@@ -185,14 +196,14 @@ export const DEFAULT_MOBILE_STICKY_POLICY: StickyHealthPolicy = {
   windowSec: 1800,
   historyMax: 40,
   activeFailRounds: 3,
-  switchCooldownSec: 1800,
-  proactiveCooldownSec: 1800,
-  emergencyMinGapSec: 60,
-  abandonCooldownSec: 600,
-  quarantineSec: 1800,
+  switchCooldownSec: 120,
+  proactiveCooldownSec: 180,
+  emergencyMinGapSec: 30,
+  abandonCooldownSec: 300,
+  quarantineSec: 900,
   backoffScheduleSec: [30, 60, 120, 240, 600, 1200, 1800, 3600],
-  minSamples: 6,
-  candidateMinSamples: 4,
+  minSamples: 4,
+  candidateMinSamples: 2,
   candidateMinSuccess: 0.75,
   candidateVerifyProbes: 3,
   candidateVerifyRequired: 2,
@@ -203,17 +214,20 @@ export const DEFAULT_MOBILE_STICKY_POLICY: StickyHealthPolicy = {
   ewmaPenaltyMs: 600,
   hostEwmaPenaltyMs: 800,
   hostReserveMax: 2,
-  proactiveMinSamples: 10,
-  proactiveMinSpanSec: 900,
-  proactiveMinSuccess: 0.90,
-  proactiveMinAdvantageMs: 150,
-  proactiveMinAdvantageRatio: 0.30,
-  proactiveDegradedMedianMs: 450,
+  proactiveMinSamples: 3,
+  proactiveMinSpanSec: 45,
+  proactiveMinSuccess: 0.85,
+  proactiveMinAdvantageMs: 60,
+  proactiveMinAdvantageRatio: 0.20,
+  proactiveDegradedMedianMs: 280,
   proactiveDegradedSuccess: 0.85,
-  promoteMinSamples: 6,
-  promoteMinSuccess: 0.90,
-  promoteMinSpanSec: 300,
-  promoteFreshnessSec: 240,
+  fastUpgradeMinAdvantageMs: 100,
+  fastUpgradeMinAdvantageRatio: 0.30,
+  fastUpgradeMinSamples: 3,
+  promoteMinSamples: 3,
+  promoteMinSuccess: 0.85,
+  promoteMinSpanSec: 60,
+  promoteFreshnessSec: 300,
   viableMinSuccess: 0.65,
   viableMaxEwmaFail: 0.35,
   candidateBlockStreak: 3,
@@ -318,6 +332,12 @@ export interface StickyTickDecision {
   attributionStatus: string;
   /** 1-hop front probe delay (ms) when it was measured this tick, else 0. */
   frontDelayMs: number;
+  /**
+   * True ONLY for a 3-consecutive-round dead-node failover. False for
+   * seamless proactive latency upgrades, fast upgrades and promotions, so
+   * ProxyManager can switch those without flushing live connections.
+   */
+  isEmergencyFailover: boolean;
   /** Human-readable detail for logs / status surfaces. */
   detail: string;
 }
@@ -334,6 +354,12 @@ export interface WarmReserveResult {
   /** True when the reserve pool was empty / fully excluded this call. */
   skipped: boolean;
   detail: string;
+}
+
+/** One slot decision inside `tickWarmReserveBatch`. */
+interface WarmReservePick {
+  name: string;
+  tier: PoolTier | null;
 }
 
 /** One node screened during cold-start selection. */
@@ -459,6 +485,8 @@ export class StickyHealthController {
   private networkOffline: boolean = false;
   /** Warm-reserve scan cursor: rotated per call so probes spread across the pool. */
   private warmReserveCursor: number = 0;
+  /** Full-pool (near + far) round-robin cursor for batch explorer probes. */
+  private warmExplorerCursor: number = 0;
 
   constructor(clockFn?: ClockFn, policy?: StickyHealthPolicy) {
     this.clockFn = clockFn !== undefined ? clockFn : (): number => Math.floor(Date.now() / 1000);
@@ -1264,22 +1292,98 @@ export class StickyHealthController {
    *  - among eligible nodes the STALEST sample wins (rotation, not hot-spot).
    *
    * Exactly ONE dual-URL probe runs per call; success seeds history/EWMA.
+   * Backward-compatible single-node wrapper around `tickWarmReserveBatch`.
    */
   async tickWarmReserve(probeFn: StickyProbeFn): Promise<WarmReserveResult> {
     if (this.networkOffline) {
-      const offline: WarmReserveResult = {
-        nodeName: '',
-        tier: null,
-        delayMs: STICKY_PROBE_OFFLINE,
-        ok: false,
-        skipped: true,
-        detail: 'network offline; warm reserve probing skipped'
-      };
-      return offline;
+      return this.offlineWarmReserve();
+    }
+    const rows: Array<WarmReserveResult> = await this.tickWarmReserveBatch(probeFn, 1);
+    if (rows.length > 0) {
+      return rows[0];
     }
     let tier: PoolTier = this.warmReserveTier();
     // An empty preferred pool (fresh near-only topology, or far-only setup)
     // must not disable warm standby entirely: fall back to the other tier.
+    if (this.poolFor(tier).length === 0) {
+      const other: PoolTier = tier === PoolTier.NEAR ? PoolTier.FAR : PoolTier.NEAR;
+      if (this.poolFor(other).length > 0) {
+        tier = other;
+      }
+    }
+    const none: WarmReserveResult = {
+      nodeName: '',
+      tier: tier,
+      delayMs: 0,
+      ok: false,
+      skipped: true,
+      detail: 'no eligible warm reserve candidate in ' + tier.toString() + ' pool'
+    };
+    return none;
+  }
+
+  /**
+   * Low-load rolling probe of the full 60-candidate pool.
+   *
+   * Slot 1: the stalest diverse warm-standby near candidate (host-capped).
+   * Slot 2+: one round-robin explorer over `nearPool + farPool`, skipping the
+   * active / quarantined / abandoned / backed-off nodes. Every probed row is
+   * returned so callers can refresh UI latencies; an offline probe stops the
+   * batch immediately (nothing is recorded).
+   */
+  async tickWarmReserveBatch(probeFn: StickyProbeFn,
+    batchSize: number = 2): Promise<Array<WarmReserveResult>> {
+    const results: Array<WarmReserveResult> = [];
+    if (this.networkOffline) {
+      return results;
+    }
+    const limit: number = Math.max(1, Math.floor(batchSize));
+    const exclude: Set<string> = new Set<string>();
+    for (let slot = 0; slot < limit; slot++) {
+      const pick: WarmReservePick = slot === 0
+        ? this.pickStandbyCandidate(exclude)
+        : this.pickExplorerCandidate(exclude);
+      if (pick.name.length === 0 || pick.tier === null) {
+        break;
+      }
+      exclude.add(pick.name);
+      const delay: number = await this.checkRouteDualUrl(pick.name, probeFn);
+      const ok: boolean = this.isSuccess(delay);
+      if (delay !== STICKY_PROBE_OFFLINE) {
+        this.recordProbe(pick.name, delay);
+      }
+      const row: WarmReserveResult = {
+        nodeName: pick.name,
+        tier: pick.tier,
+        delayMs: delay,
+        ok: ok,
+        skipped: false,
+        detail: 'warm reserve ' + (ok ? 'proven ' : 'probe failed ') + pick.name +
+          (ok ? ' delay=' + delay.toString() + 'ms' : '')
+      };
+      results.push(row);
+      if (delay === STICKY_PROBE_OFFLINE) {
+        break;
+      }
+    }
+    return results;
+  }
+
+  private offlineWarmReserve(): WarmReserveResult {
+    const offline: WarmReserveResult = {
+      nodeName: '',
+      tier: null,
+      delayMs: STICKY_PROBE_OFFLINE,
+      ok: false,
+      skipped: true,
+      detail: 'network offline; warm reserve probing skipped'
+    };
+    return offline;
+  }
+
+  /** Slot 1: stalest diverse standby from the preferred tier. */
+  private pickStandbyCandidate(exclude: Set<string>): WarmReservePick {
+    let tier: PoolTier = this.warmReserveTier();
     if (this.poolFor(tier).length === 0) {
       const other: PoolTier = tier === PoolTier.NEAR ? PoolTier.FAR : PoolTier.NEAR;
       if (this.poolFor(other).length > 0) {
@@ -1294,7 +1398,7 @@ export class StickyHealthController {
     // instead of collapsing onto one airport's servers.
     const warmHosts: Map<string, number> = new Map<string, number>();
     for (const name of pool) {
-      if (name === this.active || this.recent(name).length === 0) {
+      if (name === this.active || exclude.has(name) || this.recent(name).length === 0) {
         continue;
       }
       const warmHost: string = this.hostFor(name);
@@ -1306,7 +1410,7 @@ export class StickyHealthController {
     for (let offset = 0; offset < pool.length; offset++) {
       const index: number = (this.warmReserveCursor + offset) % pool.length;
       const name: string = pool[index];
-      if (name === this.active) {
+      if (name === this.active || exclude.has(name)) {
         continue;
       }
       // Quarantined / abandoned / backed-off / EWMA-poisoned nodes are out.
@@ -1326,34 +1430,71 @@ export class StickyHealthController {
         candidateLast = last;
       }
     }
-    if (candidate.length === 0) {
-      const none: WarmReserveResult = {
-        nodeName: '',
-        tier: tier,
-        delayMs: 0,
-        ok: false,
-        skipped: true,
-        detail: 'no eligible warm reserve candidate in ' + tier.toString() + ' pool'
-      };
-      return none;
+    if (candidate.length > 0) {
+      // Rotate the cursor past the probed node so consecutive calls spread out.
+      this.warmReserveCursor = (this.warmReserveCursor + 1) % Math.max(pool.length, 1);
     }
-    // Rotate the cursor past the probed node so consecutive calls spread out.
-    this.warmReserveCursor = (this.warmReserveCursor + 1) % Math.max(pool.length, 1);
-    const delay: number = await this.checkRouteDualUrl(candidate, probeFn);
-    const ok: boolean = this.isSuccess(delay);
-    if (delay !== STICKY_PROBE_OFFLINE) {
-      this.recordProbe(candidate, delay);
-    }
-    const result: WarmReserveResult = {
-      nodeName: candidate,
-      tier: tier,
-      delayMs: delay,
-      ok: ok,
-      skipped: false,
-      detail: 'warm reserve ' + (ok ? 'proven ' : 'probe failed ') + candidate +
-        (ok ? ' delay=' + delay.toString() + 'ms' : '')
+    const pick: WarmReservePick = {
+      name: candidate,
+      tier: candidate.length > 0 ? tier : null
     };
-    return result;
+    return pick;
+  }
+
+  /** Slot 2+: round-robin explorer over the FULL near + far candidate pool. */
+  private pickExplorerCandidate(exclude: Set<string>): WarmReservePick {
+    const full: Array<string> = [];
+    for (const name of this.nearPool) {
+      full.push(name);
+    }
+    for (const name of this.farPool) {
+      full.push(name);
+    }
+    let candidate: string = '';
+    let candidateTier: PoolTier | null = null;
+    for (let offset = 0; offset < full.length; offset++) {
+      const index: number = (this.warmExplorerCursor + offset) % full.length;
+      const name: string = full[index];
+      if (name === this.active || exclude.has(name)) {
+        continue;
+      }
+      if (this.candidateBlocked(name)) {
+        continue;
+      }
+      const meta: NodeTopologyMeta | undefined = this.topology.get(name);
+      if (meta === undefined) {
+        continue;
+      }
+      candidate = name;
+      candidateTier = meta.tier;
+      this.warmExplorerCursor = (index + 1) % Math.max(full.length, 1);
+      break;
+    }
+    const pick: WarmReservePick = { name: candidate, tier: candidateTier };
+    return pick;
+  }
+
+  /**
+   * Latest recorded probe delay per node (ms), for UI latency sync after
+   * background probes. A node whose last sample failed maps to -1; nodes with
+   * no recorded sample are omitted.
+   */
+  getLatestDelays(): Map<string, number> {
+    const out: Map<string, number> = new Map<string, number>();
+    const names: Array<string> = [];
+    this.topology.forEach((meta: NodeTopologyMeta, name: string): void => {
+      names.push(name);
+    });
+    names.sort();
+    for (const name of names) {
+      const rows: Array<StickySample> | undefined = this.history.get(name);
+      if (rows === undefined || rows.length === 0) {
+        continue;
+      }
+      const last: StickySample = rows[rows.length - 1];
+      out.set(name, last.delayMs !== null ? last.delayMs : STICKY_PROBE_FAIL);
+    }
+    return out;
   }
 
   /** `near` normally; `far` only when fewer than 3 near nodes are confirmed. */
@@ -1424,6 +1565,7 @@ export class StickyHealthController {
       const exhausted: StickyTickDecision = this.baseDecision(STICKY_ACTION_FAILOVER_EXHAUSTED, delayMs);
       exhausted.failRounds = triggerRounds;
       exhausted.candidatesTried = tried.length;
+      exhausted.isEmergencyFailover = true;
       exhausted.detail = 'failover exhausted: no verified candidate, staying on ' + failedActive;
       return exhausted;
     }
@@ -1437,6 +1579,7 @@ export class StickyHealthController {
       failed.failRounds = triggerRounds;
       failed.candidatesTried = tried.length;
       failed.reason = reason;
+      failed.isEmergencyFailover = true;
       failed.detail = 'switch callback rejected candidate=' + verified;
       return failed;
     }
@@ -1451,6 +1594,8 @@ export class StickyHealthController {
     decision.reason = reason;
     decision.candidatesTried = tried.length;
     decision.candidateScore = candidateStats !== null ? candidateStats.score : 0;
+    // Dead-node failover: the ONLY path allowed to flush live connections.
+    decision.isEmergencyFailover = true;
     decision.detail = 'SWITCH ' + failedActive + ' -> ' + verified + ' tier=' + verifiedTier +
       ' reason=' + reason;
     return decision;
@@ -1460,6 +1605,7 @@ export class StickyHealthController {
     const deferred: StickyTickDecision = this.baseDecision(STICKY_ACTION_FAILOVER_DEFERRED, delayMs);
     deferred.failRounds = triggerRounds;
     deferred.candidatesTried = tried;
+    deferred.isEmergencyFailover = true;
     const elapsed: number = this.now() - this.lastSwitchAt;
     deferred.detail = 'switch deferred: emergency gap remaining=' +
       Math.max(this.policy.emergencyMinGapSec - elapsed, 0).toString() + 's';
@@ -1471,9 +1617,17 @@ export class StickyHealthController {
   // --------------------------------------------------------------------------
 
   /**
-   * Far -> near promotion and conservative proactive switching. Healthy
-   * actives are never switched; a degraded active only moves to a long-proven,
-   * independent-host candidate with a >= 150 ms and >= 30% score advantage.
+   * Far -> near promotion and seamless proactive switching.
+   *
+   * Two proactive paths are allowed, both guarded by `proactiveCooldownSec`,
+   * verified with `verifyCandidate` and skipping quarantined / abandoned /
+   * failing nodes:
+   *  1. degraded active (median >= 280 ms or success < 0.85): a proven,
+   *     independent-host candidate with >= 60 ms AND >= 20% advantage;
+   *  2. healthy active: a proven candidate with >= 3 samples, success
+   *     >= 0.85 and a >= 100 ms AND >= 30% advantage (fast upgrade).
+   * Proactive switches never drop live connections (`isEmergencyFailover`
+   * stays false).
    */
   async evaluateProactiveOrPromote(probeFn: StickyProbeFn,
     switchFn: StickySwitchFn): Promise<StickyTickDecision> {
@@ -1509,10 +1663,17 @@ export class StickyHealthController {
         reason = 'sustained composite score advantage';
       }
     }
+    if (candidate.length === 0) {
+      candidate = this.findFastUpgradeCandidate();
+      if (candidate.length > 0) {
+        candidateTier = this.activeTier;
+        reason = 'significantly faster proven candidate';
+      }
+    }
 
     if (candidate.length === 0 || candidateTier === null) {
       const none: StickyTickDecision = this.baseDecision(STICKY_ACTION_NO_CANDIDATE, STICKY_PROBE_FAIL);
-      none.detail = 'no candidate satisfies the conservative promotion/proactive gates';
+      none.detail = 'no candidate satisfies the promotion/proactive gates';
       return none;
     }
 
@@ -1525,14 +1686,33 @@ export class StickyHealthController {
       return deferred;
     }
 
-    const probe: number = await probeFn(candidate, this.policy.primaryUrl, this.policy.promoteProbeBudgetMs);
-    this.recordProbe(candidate, probe);
-    if (!this.isSuccess(probe)) {
-      const unproven: StickyTickDecision = this.baseDecision(STICKY_ACTION_PROACTIVE_UNPROVEN, probe);
-      unproven.candidatesTried = 1;
-      unproven.reason = reason;
-      unproven.detail = 'candidate failed the pre-switch probe candidate=' + candidate;
-      return unproven;
+    // Promotion keeps its single fresh probe; proactive upgrades are verified
+    // with the multi-probe candidate gate (one lucky probe is never enough).
+    let probe: number = 0;
+    if (promotion) {
+      probe = await probeFn(candidate, this.policy.primaryUrl, this.policy.promoteProbeBudgetMs);
+      this.recordProbe(candidate, probe);
+      if (!this.isSuccess(probe)) {
+        const unproven: StickyTickDecision = this.baseDecision(STICKY_ACTION_PROACTIVE_UNPROVEN, probe);
+        unproven.candidatesTried = 1;
+        unproven.reason = reason;
+        unproven.detail = 'candidate failed the pre-switch probe candidate=' + candidate;
+        return unproven;
+      }
+    } else {
+      const verify: CandidateVerifyResult = await this.verifyCandidate(candidate, probeFn);
+      if (!verify.ok) {
+        const lastProbe: number = verify.results.length > 0
+          ? verify.results[verify.results.length - 1] : STICKY_PROBE_FAIL;
+        const unproven: StickyTickDecision =
+          this.baseDecision(STICKY_ACTION_PROACTIVE_UNPROVEN, lastProbe);
+        unproven.candidatesTried = 1;
+        unproven.reason = reason;
+        unproven.detail = 'candidate failed verification (' + verify.successes.toString() + '/' +
+          verify.probes.toString() + ', required ' + verify.required.toString() + ') candidate=' + candidate;
+        return unproven;
+      }
+      probe = verify.results.length > 0 ? verify.results[verify.results.length - 1] : 0;
     }
 
     const currentStats: NodeHealthStats | null = this.computeStats(activeName);
@@ -1592,18 +1772,30 @@ export class StickyHealthController {
     return '';
   }
 
-  /** Long-proven, independent-host candidate with a large score advantage. */
+  /** True when the active node's own stats mark it as genuinely degraded. */
+  private activeIsDegraded(current: NodeHealthStats): boolean {
+    const median: number | null = current.median;
+    if (median === null) {
+      // Every recent sample failed: maximally degraded.
+      return true;
+    }
+    return median >= this.policy.proactiveDegradedMedianMs ||
+      current.successRate < this.policy.proactiveDegradedSuccess;
+  }
+
+  /**
+   * Degraded-active path: a proven, independent-host candidate with a
+   * >= 60 ms AND >= 20% composite advantage.
+   */
   private findProactiveCandidate(): string {
     if (this.activeTier === null) {
       return '';
     }
     const current: NodeHealthStats | null = this.computeStats(this.active !== null ? this.active : '');
-    if (current === null || current.median === null) {
+    if (current === null) {
       return '';
     }
-    const degraded: boolean = current.median >= this.policy.proactiveDegradedMedianMs ||
-      current.successRate < this.policy.proactiveDegradedSuccess;
-    if (!degraded) {
+    if (!this.activeIsDegraded(current)) {
       return '';
     }
     const currentHost: string = this.hostFor(this.active !== null ? this.active : '');
@@ -1637,6 +1829,61 @@ export class StickyHealthController {
       const advantage: number = current.score - stats.score;
       const required: number = Math.max(this.policy.proactiveMinAdvantageMs,
         current.score * this.policy.proactiveMinAdvantageRatio);
+      if (advantage < required) {
+        continue;
+      }
+      return name;
+    }
+    return '';
+  }
+
+  /**
+   * Healthy-active fast-upgrade path: even a healthy active is upgraded
+   * seamlessly when a proven candidate is dramatically faster
+   * (>= 100 ms AND >= 30% composite advantage).
+   */
+  private findFastUpgradeCandidate(): string {
+    if (this.activeTier === null) {
+      return '';
+    }
+    const activeName: string = this.active !== null ? this.active : '';
+    const current: NodeHealthStats | null = this.computeStats(activeName);
+    if (current === null) {
+      return '';
+    }
+    // The degraded path owns the degraded case; this path is only for a
+    // healthy active.
+    if (this.activeIsDegraded(current)) {
+      return '';
+    }
+    const currentHost: string = this.hostFor(activeName);
+    const candidates: Array<string> = this.ranked(this.activeTier, this.policy.fastUpgradeMinSamples);
+    for (const name of candidates) {
+      if (name === activeName) {
+        continue;
+      }
+      if (this.candidateBlocked(name)) {
+        continue;
+      }
+      if (currentHost !== 'unknown' && this.hostFor(name) === currentHost) {
+        continue;
+      }
+      const stats: NodeHealthStats | null = this.computeStats(name);
+      if (stats === null) {
+        continue;
+      }
+      if (stats.samples < this.policy.fastUpgradeMinSamples) {
+        continue;
+      }
+      if (stats.successRate < this.policy.proactiveMinSuccess) {
+        continue;
+      }
+      if (stats.lastDelay === null) {
+        continue;
+      }
+      const advantage: number = current.score - stats.score;
+      const required: number = Math.max(this.policy.fastUpgradeMinAdvantageMs,
+        current.score * this.policy.fastUpgradeMinAdvantageRatio);
       if (advantage < required) {
         continue;
       }
@@ -2014,6 +2261,7 @@ export class StickyHealthController {
       advantageMs: 0,
       attributionStatus: STICKY_ATTRIBUTION_OK,
       frontDelayMs: 0,
+      isEmergencyFailover: false,
       detail: ''
     };
     return decision;

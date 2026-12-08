@@ -182,10 +182,11 @@ export default function stickyHealthControllerTest() {
         expect(nearlyEqual(numOr(stats.p90, -1), 460, EPS)).assertTrue();
         expect(nearlyEqual(numOr(stats.jitter, -1), 160, EPS)).assertTrue();
         expect(nearlyEqual(stats.jitterPenalty, 96, EPS)).assertTrue();
-        expect(nearlyEqual(stats.samplePenalty, 30, EPS)).assertTrue();
+        // 5 samples already exceed the (responsive) minSamples of 4.
+        expect(nearlyEqual(stats.samplePenalty, 0, EPS)).assertTrue();
         expect(nearlyEqual(stats.adjustedSuccess, 7.0 / 9.0, EPS)).assertTrue();
         expect(nearlyEqual(stats.failPenalty, (1.0 - 7.0 / 9.0) * 1200, EPS)).assertTrue();
-        expect(nearlyEqual(stats.score, 300 + 96 + 30 + (1.0 - 7.0 / 9.0) * 1200, EPS)).assertTrue();
+        expect(nearlyEqual(stats.score, 300 + 96 + (1.0 - 7.0 / 9.0) * 1200, EPS)).assertTrue();
         expect(nearlyEqual(stats.successRate, 1.0, EPS)).assertTrue();
         expect(stats.maxDelay).assertEqual(500);
       }
@@ -283,7 +284,8 @@ export default function stickyHealthControllerTest() {
         expect(nearlyEqual(stats.ewmaFail, 0, EPS)).assertTrue();
         expect(nearlyEqual(stats.hostEwmaFail, 0.4375, EPS)).assertTrue();
         expect(nearlyEqual(stats.hostPenalty, 0.4375 * 800, EPS)).assertTrue();
-        expect(nearlyEqual(stats.score, 100 + 150 + 480 + 350, EPS)).assertTrue();
+        // 1 sample: sample penalty = (4 - 1) * 30 = 90; host penalty = 350.
+        expect(nearlyEqual(stats.score, 100 + 90 + 480 + 350, EPS)).assertTrue();
         expect(stats.host).assertEqual('shared-host');
       }
     });
@@ -436,6 +438,8 @@ export default function stickyHealthControllerTest() {
       expect(third.action).assertEqual(STICKY_ACTION_FAILOVER_SWITCHED);
       expect(third.failRounds).assertEqual(3);
       expect(third.switched).assertTrue();
+      // A dead-node failover is the ONLY emergency switch class.
+      expect(third.isEmergencyFailover).assertTrue();
       expect(third.switchedTo).assertEqual('backup');
       expect(third.switchedTier === PoolTier.NEAR).assertTrue();
       expect(recorder.calls.length).assertEqual(1);
@@ -672,15 +676,15 @@ export default function stickyHealthControllerTest() {
       expect(recorder.calls.length).assertEqual(2);
       expect(controller.isQuarantined('b')).assertTrue();
 
-      // Abandon = 600 s from the first switch, quarantine = 1800 s.
+      // Abandon = 300 s from the first switch, quarantine = 900 s.
       clock.advance(540); // now first switch + 600 s
       expect(controller.isAbandoned('a')).assertFalse();
       expect(controller.isQuarantined('a')).assertTrue();
-      clock.advance(1200); // now first switch + 1800 s
+      clock.advance(300); // now first switch + 900 s
       expect(controller.isQuarantined('a')).assertFalse();
-      // b was quarantined at first switch + 60 s.
+      // b was quarantined at first switch + 60 s -> expires 900 s later.
       expect(controller.isQuarantined('b')).assertTrue();
-      clock.advance(60);
+      clock.advance(60); // b quarantine 900 s elapsed
       expect(controller.isQuarantined('b')).assertFalse();
     });
   });
@@ -726,7 +730,7 @@ export default function stickyHealthControllerTest() {
   // ------------------------------------------------------------ proactive
 
   describe('stickyHealthProactive', () => {
-    it('healthyActiveIsNeverSwitched', 0, async () => {
+    it('healthyActiveKeepsRouteWhenCandidateIsNotDramaticallyFaster', 0, async () => {
       const clock = new FakeClock(1000000);
       const controller = controllerAt(clock);
       controller.setTopology([
@@ -735,12 +739,13 @@ export default function stickyHealthControllerTest() {
       ], []);
       controller.observeActive('a', PoolTier.NEAR);
       seedFlat(controller, clock, 'a', 200, 10, 1000800, 100);
-      seedFlat(controller, clock, 'c', 50, 10, 1000800, 100);
+      // 50 ms advantage is below the 100 ms fast-upgrade floor: no switch.
+      seedFlat(controller, clock, 'c', 150, 10, 1000800, 100);
       clock.seconds = 1001800;
       let probeCalls: number = 0;
       const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
         probeCalls++;
-        return 50;
+        return 150;
       });
       const recorder = new SwitchRecorder();
       const decision: StickyTickDecision = await controller.evaluateProactiveOrPromote(probe,
@@ -749,6 +754,37 @@ export default function stickyHealthControllerTest() {
       expect(recorder.calls.length).assertEqual(0);
       expect(probeCalls).assertEqual(0);
       expect(controller.getActiveNode()).assertEqual('a');
+    });
+
+    it('healthyActiveUpgradesSeamlesslyToDramaticallyFasterCandidate', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('a', 'h1', 'p1'),
+        nearMeta('c', 'h2', 'p2')
+      ], []);
+      controller.observeActive('a', PoolTier.NEAR);
+      seedFlat(controller, clock, 'a', 200, 10, 1000800, 100);
+      // 200 -> 50 ms is >= 100 ms AND >= 30% better: seamless fast upgrade
+      // even though the active node is perfectly healthy.
+      seedFlat(controller, clock, 'c', 50, 10, 1000800, 100);
+      clock.seconds = 1001800;
+      const recorder = new SwitchRecorder();
+      const decision: StickyTickDecision = await controller.evaluateProactiveOrPromote(
+        probeFrom((name: string, url: string, timeoutMs: number): number => 50),
+        switchFnOf(recorder));
+      expect(decision.action).assertEqual(STICKY_ACTION_PROACTIVE_SWITCHED);
+      expect(decision.switched).assertTrue();
+      expect(decision.switchedTo).assertEqual('c');
+      expect(decision.reason).assertEqual('significantly faster proven candidate');
+      // Proactive upgrades never flush live connections.
+      expect(decision.isEmergencyFailover).assertFalse();
+      // Candidate was verified twice: score = 50 + (1 - 14/16) * 1200 = 200.
+      expect(nearlyEqual(decision.candidateScore, 200, EPS)).assertTrue();
+      expect(recorder.calls.length).assertEqual(1);
+      expect(controller.getActiveNode()).assertEqual('c');
+      expect(controller.isAbandoned('a')).assertTrue();
+      expect(controller.isQuarantined('a')).assertFalse();
     });
 
     it('degradedActiveSwitchesToIndependentProvenCandidate', 0, async () => {
@@ -773,10 +809,11 @@ export default function stickyHealthControllerTest() {
       expect(decision.switchedTo).assertEqual('c');
       expect(decision.switchedTier === PoolTier.NEAR).assertTrue();
       expect(decision.reason).assertEqual('sustained composite score advantage');
-      // Candidate gets an 11th clean sample from the pre-switch probe:
-      // score = 100 + (1 - 13/15) * 1200 = 260; active = 600 + (2/14) * 1200.
-      expect(nearlyEqual(decision.candidateScore, 260, EPS)).assertTrue();
-      expect(nearlyEqual(decision.advantageMs, (600 + (2.0 / 14.0) * 1200) - 260, EPS)).assertTrue();
+      expect(decision.isEmergencyFailover).assertFalse();
+      // Candidate gets two verified clean samples (2/3 proven gate):
+      // score = 100 + (1 - 14/16) * 1200 = 250; active = 600 + (2/14) * 1200.
+      expect(nearlyEqual(decision.candidateScore, 250, EPS)).assertTrue();
+      expect(nearlyEqual(decision.advantageMs, (600 + (2.0 / 14.0) * 1200) - 250, EPS)).assertTrue();
       expect(recorder.calls.length).assertEqual(1);
       expect(controller.getActiveNode()).assertEqual('c');
       expect(controller.isAbandoned('a')).assertTrue();
@@ -867,7 +904,7 @@ export default function stickyHealthControllerTest() {
       expect(recorder.calls.length).assertEqual(0);
     });
 
-    it('proactiveRequiresTenCandidateSamples', 0, async () => {
+    it('proactiveRequiresMinimumCandidateSamples', 0, async () => {
       const clock = new FakeClock(1000000);
       const controller = controllerAt(clock);
       controller.setTopology([
@@ -876,12 +913,33 @@ export default function stickyHealthControllerTest() {
       ], []);
       controller.observeActive('a', PoolTier.NEAR);
       seedFlat(controller, clock, 'a', 600, 10, 1000800, 100);
-      seedFlat(controller, clock, 'c', 100, 9, 1000900, 100);
+      // Two samples are below proactiveMinSamples (3): never trusted.
+      seedFlat(controller, clock, 'c', 100, 2, 1000900, 100);
       clock.seconds = 1001800;
       const recorder = new SwitchRecorder();
       const decision: StickyTickDecision = await controller.evaluateProactiveOrPromote(
         probeFrom((name: string, url: string, timeoutMs: number): number => 100),
         switchFnOf(recorder));
+      expect(decision.action).assertEqual(STICKY_ACTION_NO_CANDIDATE);
+      expect(recorder.calls.length).assertEqual(0);
+    });
+
+    it('degradedActiveRejectsSubSixtyMsAdvantage', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('a', 'h1', 'p1'),
+        nearMeta('c', 'h2', 'p2')
+      ], []);
+      controller.observeActive('a', PoolTier.NEAR);
+      seedFlat(controller, clock, 'a', 300, 10, 1000800, 100);
+      seedFlat(controller, clock, 'c', 260, 10, 1000800, 100);
+      clock.seconds = 1001800;
+      const recorder = new SwitchRecorder();
+      const decision: StickyTickDecision = await controller.evaluateProactiveOrPromote(
+        probeFrom((name: string, url: string, timeoutMs: number): number => 260),
+        switchFnOf(recorder));
+      // 40 ms advantage is below the 60 ms degraded floor.
       expect(decision.action).assertEqual(STICKY_ACTION_NO_CANDIDATE);
       expect(recorder.calls.length).assertEqual(0);
     });
@@ -1027,6 +1085,8 @@ export default function stickyHealthControllerTest() {
       expect(decision.switchedTo).assertEqual('near1');
       expect(decision.switchedTier === PoolTier.NEAR).assertTrue();
       expect(decision.reason).assertEqual('stable nearby connection recovered');
+      // Promotions are seamless, never an emergency connection flush.
+      expect(decision.isEmergencyFailover).assertFalse();
       expect(recorder.calls.length).assertEqual(1);
       expect(controller.getActiveNode()).assertEqual('near1');
       expect(controller.isAbandoned('far1')).assertTrue();
@@ -1563,6 +1623,79 @@ export default function stickyHealthControllerTest() {
       expect(result.tier === PoolTier.FAR).assertTrue();
       expect(result.nodeName).assertEqual('far1');
       expect(probed.indexOf('near1')).assertEqual(-1);
+    });
+
+    it('batchProbesTwoCandidatesAndReturnsEveryRow', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('active', 'h0', 'p0'),
+        nearMeta('a', 'h1', 'p1'),
+        nearMeta('b', 'h2', 'p2'),
+        nearMeta('c', 'h3', 'p3')
+      ], []);
+      controller.observeActive('active', PoolTier.NEAR);
+      const probed: Array<string> = [];
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        probed.push(name);
+        return 90;
+      });
+      const rows: Array<WarmReserveResult> = await controller.tickWarmReserveBatch(probe, 2);
+      expect(rows.length).assertEqual(2);
+      // One standby + one round-robin explorer, never the same node twice.
+      expect(rows[0].nodeName !== rows[1].nodeName).assertTrue();
+      expect(probed.length).assertEqual(2);
+      for (const row of rows) {
+        expect(row.ok).assertTrue();
+        expect(row.delayMs).assertEqual(90);
+        expect(row.skipped).assertFalse();
+        expect(row.tier !== null).assertTrue();
+        expect(probed.indexOf(row.nodeName)).assertLarger(-1);
+      }
+      const delays: Map<string, number> = controller.getLatestDelays();
+      expect(delays.get(rows[0].nodeName)).assertEqual(90);
+      expect(delays.get(rows[1].nodeName)).assertEqual(90);
+    });
+
+    it('batchExplorerRotatesAcrossNearAndFarPools', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('active', 'h0', 'p0'),
+        nearMeta('n1', 'h1', 'p1')
+      ], [
+        farMeta('f1', 'h2', 'p2'),
+        farMeta('f2', 'h3', 'p3')
+      ]);
+      controller.observeActive('active', PoolTier.NEAR);
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => 70);
+      const rows: Array<WarmReserveResult> = await controller.tickWarmReserveBatch(probe, 2);
+      expect(rows.length).assertEqual(2);
+      // Fewer than 3 confirmed near nodes -> slot 1 uses the FAR pool; the
+      // slot-2 explorer then sweeps the full near+far pool.
+      expect(rows[0].tier === PoolTier.FAR).assertTrue();
+      expect(rows[0].nodeName).assertEqual('f1');
+      expect(rows[1].tier === PoolTier.NEAR).assertTrue();
+      expect(rows[1].nodeName).assertEqual('n1');
+    });
+
+    it('getLatestDelaysReportsLatestSampleAndFailure', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('ok', 'h1', 'p1'),
+        nearMeta('bad', 'h2', 'p2'),
+        nearMeta('none', 'h3', 'p3')
+      ], []);
+      controller.recordProbe('ok', 120);
+      controller.recordProbe('ok', 80);
+      controller.recordProbe('bad', 100);
+      controller.recordProbe('bad', STICKY_PROBE_FAIL);
+      const delays: Map<string, number> = controller.getLatestDelays();
+      expect(delays.get('ok')).assertEqual(80);
+      expect(delays.get('bad')).assertEqual(-1);
+      // A node that was never probed carries no fabricated latency.
+      expect(delays.has('none')).assertFalse();
     });
 
     it('skipsWhenOfflineOrWhenEveryCandidateIsExcluded', 0, async () => {

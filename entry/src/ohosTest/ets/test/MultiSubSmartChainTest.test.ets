@@ -741,6 +741,12 @@ export default function multiSubSmartChainTest() {
       const exitProxies: string = groupProxiesLineOf(yaml, '- name: Muse · 链式出口');
       expect(exitProxies.indexOf('自动容灾优选') > 0).assertTrue();
       expect(exitProxies.indexOf('Muse · 自动选择') > 0).assertTrue();
+      // The chained exit group must never offer a DIRECT bypass.
+      expect(exitProxies.indexOf('DIRECT')).assertEqual(-1);
+      // `自动容灾优选` is a plain select group (Mihomo REST PUT target),
+      // never a mihomo `fallback` group.
+      expect(yaml.indexOf('- name: 自动容灾优选\n    type: select')).assertLarger(0);
+      expect(yaml.indexOf('type: fallback')).assertEqual(-1);
       // Rules still MATCH into the deduplicated exit group.
       expect(yaml.indexOf('MATCH,Muse · 链式出口"')).assertLarger(0);
     });

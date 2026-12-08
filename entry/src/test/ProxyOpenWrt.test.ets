@@ -1050,19 +1050,61 @@ export default function proxyOpenWrtTest() {
         const joinedL = p.landingYamlLines.join('\n');
         expect(joinedL.indexOf('dialer-proxy: ' + p.transitName)).assertLarger(-1);
       }
-      // Groups emitted with fallback params.
+      // The fallback group is a plain `select` (Mihomo REST PUT target),
+      // never `fallback`, and carries no fallback-only probe keys.
       const groups = out.extraGroupsYaml.join('\n');
       expect(groups.indexOf(GROUP_FALLBACK)).assertLarger(-1);
-      expect(groups.indexOf('type: fallback')).assertLarger(-1);
-      expect(groups.indexOf('interval: 300')).assertLarger(-1);
-      expect(groups.indexOf('timeout: 6500')).assertLarger(-1);
-      expect(groups.indexOf("expected-status: '204'")).assertLarger(-1);
+      expect(groups.indexOf('type: select')).assertLarger(-1);
+      expect(groups.indexOf('type: fallback')).assertEqual(-1);
+      expect(groups.indexOf('interval: 300')).assertEqual(-1);
+      expect(groups.indexOf('timeout: 6500')).assertEqual(-1);
+      expect(groups.indexOf("expected-status: '204'")).assertEqual(-1);
       expect(groups.indexOf('disable-udp: true')).assertLarger(-1);
-      expect(groups.indexOf('lazy: true')).assertLarger(-1);
+      expect(groups.indexOf('lazy: true')).assertEqual(-1);
+      // `Muse · 链式出口` never lists DIRECT.
+      expect(groups.indexOf('proxies: [' + GROUP_FALLBACK + ', 邻近优选池, 远端备用池, DIRECT]'))
+        .assertEqual(-1);
+      expect(groups.indexOf('proxies: [' + GROUP_FALLBACK + ', 邻近优选池, 远端备用池]'))
+        .assertLarger(-1);
       // Airport bypass domains collected uniquely.
       expect(out.airportBypassDomains.length).assertEqual(2);
       // Zero validation issues for this clean build.
       expect(out.validationIssues.length).assertEqual(0);
+    });
+
+    it('fallbackGroupFailsClosedWithRejectWhenPoolEmpty', 0, () => {
+      const chainConfig = chainConfigOf(60, 4);
+      const out = buildChainedPool([], chainConfig, 'secret',
+        new Map<string, number>(), new Set<string>(), '');
+      const groups = out.extraGroupsYaml.join('\n');
+      expect(out.fallbackMembers.length).assertEqual(0);
+      // Fail closed: REJECT, never DIRECT.
+      expect(groups.indexOf('- name: 自动容灾优选\n  type: select\n' +
+        '  disable-udp: true\n  proxies: [REJECT]')).assertLarger(-1);
+      expect(groups.indexOf('DIRECT')).assertEqual(-1);
+    });
+
+    it('defaultPoolSizeIsSixtyAcrossAirports', 0, () => {
+      // A zero poolSize means "use the 60-slot default".
+      const chainConfig = chainConfigOf(0, 4);
+      const candidates: Array<ProxyNode> = [];
+      for (let i = 0; i < 70; i++) {
+        const name: string = 'US ' + i.toString();
+        const server: string = 'us' + i.toString() + '.alpha.test';
+        candidates.push(makeNode(name, 'vless', vlessRealityLines(name, server, 443),
+          server, 443, 'US', RegionTier.UNITED_STATES));
+      }
+      const out = buildChainedPool(candidates, chainConfig, 'secret',
+        new Map<string, number>(), new Set<string>(), '');
+      // 70 distinct independent hosts -> the first 60 fill the pool.
+      expect(out.fallbackMembers.length).assertEqual(60);
+      expect(out.pairs.length).assertEqual(60);
+      // No duplicate (server, port) entries in the 60-slot pool.
+      const endpoints: Set<string> = new Set<string>();
+      for (const pair of out.pairs) {
+        endpoints.add(pair.transitServer + ':' + pair.transitPort.toString());
+      }
+      expect(endpoints.size).assertEqual(60);
     });
   });
 
@@ -1138,6 +1180,41 @@ export default function proxyOpenWrtTest() {
       const nearOnHost = picked.filter((r: FallbackRow): boolean =>
         r.server === 'nearhost.example.com' && r.isNear);
       expect(nearOnHost.length <= 3).assertTrue();
+    });
+
+    it('distributesSixtySlotsAcrossAirportsWithHostCap', 0, () => {
+      const airports: Array<string> = ['airport-a', 'airport-b', 'airport-c'];
+      const nearCountries: Array<string> = ['JP', 'TW', 'SG'];
+      const remoteCountries: Array<string> = ['US', 'DE'];
+      const rows: Array<FallbackRow> = [];
+      // 15 shared hosts x 5 rows: 3 near (distinct countries) + 2 remote.
+      // The composer admits at most 3 near + 1 remote = 4 slots per host,
+      // so 15 hosts fill exactly the 60-slot default pool.
+      for (let host = 0; host < 15; host++) {
+        for (let slot = 0; slot < 5; slot++) {
+          const idx: number = host * 5 + slot;
+          const isNear: boolean = slot < 3;
+          const country: string = isNear ? nearCountries[slot] : remoteCountries[slot - 3];
+          rows.push(composerRowFixture('chain-' + idx.toString(),
+            'shared-' + host.toString() + '.example.com', 4000 + idx, country,
+            isNear, false, 100 + idx, false, airports[idx % 3]));
+        }
+      }
+      const picked = composeFallbackOrder(rows, 60, 4, '');
+      expect(picked.length).assertEqual(60);
+      const perHost: Map<string, number> = new Map<string, number>();
+      const seenAirports: Set<string> = new Set<string>();
+      for (const r of picked) {
+        const held: number = perHost.has(r.server) ? perHost.get(r.server)! : 0;
+        perHost.set(r.server, held + 1);
+        seenAirports.add(r.airport);
+      }
+      expect(perHost.size).assertEqual(15);
+      perHost.forEach((count: number): void => {
+        expect(count <= 4).assertTrue();
+      });
+      // Every imported airport participates in the deep pool.
+      expect(seenAirports.size).assertEqual(3);
     });
   });
 

@@ -36,7 +36,14 @@ import {
   WifiSsidRule
 } from '../../contracts/NetworkAutomationContracts';
 import { createDefaultAutomationConfig } from './NetworkAutoRuleEngine';
-import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from './ProxyConstants';
+import {
+  DEFAULT_CANDIDATE_POOL_SIZE,
+  DEFAULT_CONTROLLER_PORT,
+  DEFAULT_MAX_SLOTS_PER_HOST,
+  DEFAULT_MIXED_PORT,
+  LEGACY_CANDIDATE_POOL_SIZE,
+  LEGACY_MAX_SLOTS_PER_HOST
+} from './ProxyConstants';
 
 const TAG: string = 'ProxySettings';
 
@@ -95,9 +102,9 @@ function defaultChainAdvanced(): ChainAdvancedConfig {
     },
     probeTransitSeparately: true,
     consecutiveFailThreshold: 3,
-    switchCooldownSeconds: 60,
-    fallbackPoolSize: 5,
-    maxSlotsPerSharedHost: 2,
+    switchCooldownSeconds: 180,
+    fallbackPoolSize: DEFAULT_CANDIDATE_POOL_SIZE,
+    maxSlotsPerSharedHost: DEFAULT_MAX_SLOTS_PER_HOST,
     strictProtocolGate: true,
     rejectOverseasQuic: true,
     bypassAirportDomains: true
@@ -349,13 +356,20 @@ function parseChainAdvanced(value: Object | null): ChainAdvancedConfig {
   if (typeof cooldownRaw === 'number' && (cooldownRaw as number) >= 0) {
     out.switchCooldownSeconds = cooldownRaw as number;
   }
+  // Legacy installs persisted the old tiny defaults (pool 5 / 2 slots per
+  // host). Migrate those exact values to the deep 60-slot / 4-slot pool while
+  // leaving every deliberate custom value (10/30/40 …) untouched.
   const poolRaw: Object | null = (obj as Record<string, Object>)['fallbackPoolSize'];
   if (typeof poolRaw === 'number' && (poolRaw as number) > 0) {
-    out.fallbackPoolSize = poolRaw as number;
+    const pool: number = poolRaw as number;
+    out.fallbackPoolSize = pool === LEGACY_CANDIDATE_POOL_SIZE
+      ? DEFAULT_CANDIDATE_POOL_SIZE : pool;
   }
   const slotsRaw: Object | null = (obj as Record<string, Object>)['maxSlotsPerSharedHost'];
   if (typeof slotsRaw === 'number' && (slotsRaw as number) > 0) {
-    out.maxSlotsPerSharedHost = slotsRaw as number;
+    const slots: number = slotsRaw as number;
+    out.maxSlotsPerSharedHost = slots === LEGACY_MAX_SLOTS_PER_HOST
+      ? DEFAULT_MAX_SLOTS_PER_HOST : slots;
   }
   return out;
 }
