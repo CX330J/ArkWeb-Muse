@@ -34,6 +34,7 @@
 
 import { common, wantAgent, WantAgent, Want } from '@kit.AbilityKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
+import { appLogger } from '../../core/logging/SafeLogger';
 
 export interface KeepResult {
   ok: boolean;
@@ -77,7 +78,7 @@ export class BackgroundKeeper {
       BackgroundKeeper.active = false;
       BackgroundKeeper.continuousTaskId = 0;
       BackgroundKeeper.stopRenew();
-      console.info('BackgroundKeeper: continuous task canceled by system, reason='
+      appLogger.info('BackgroundKeeper', 'continuous task canceled by system, reason='
         + info.reason.toString());
     };
 
@@ -127,7 +128,7 @@ export class BackgroundKeeper {
         await BackgroundKeeper.findSystemTask(ctx);
       BackgroundKeeper.continuousTaskId = task !== null ? task.continuousTaskId : 0;
       BackgroundKeeper.startRenew(ctx);
-      console.info('BackgroundKeeper: continuous task started');
+      appLogger.info('BackgroundKeeper', 'continuous task started');
       return { ok: true };
     } catch (err) {
       // Missing permission / missing backgroundModes / system policy refusal
@@ -142,10 +143,10 @@ export class BackgroundKeeper {
         BackgroundKeeper.active = true;
         BackgroundKeeper.continuousTaskId = existing.continuousTaskId;
         BackgroundKeeper.startRenew(ctx);
-        console.info('BackgroundKeeper: system-side task exists, treating as active');
+        appLogger.info('BackgroundKeeper', 'system-side task exists, treating as active');
         return { ok: true };
       }
-      console.warn('BackgroundKeeper: start failed ' + text);
+      appLogger.warn('BackgroundKeeper', 'start failed ' + text);
       return { ok: false, error: text };
     }
   }
@@ -211,11 +212,11 @@ export class BackgroundKeeper {
       // Only stop renewing after a successful release: when the system call
       // fails the task may still exist and must keep being renewed.
       BackgroundKeeper.stopRenew();
-      console.info('BackgroundKeeper: continuous task stopped');
+      appLogger.info('BackgroundKeeper', 'continuous task stopped');
       return { ok: true };
     } catch (err) {
       const text: string = BackgroundKeeper.errText(err);
-      console.warn('BackgroundKeeper: stop failed ' + text);
+      appLogger.warn('BackgroundKeeper', 'stop failed ' + text);
       return { ok: false, error: text };
     }
   }
@@ -238,14 +239,14 @@ export class BackgroundKeeper {
       backgroundTaskManager.updateBackgroundRunning(ctx, [DATA_TRANSFER_MODE])
         .catch((err: Object) => {
           const text: string = BackgroundKeeper.errText(err);
-          console.warn('BackgroundKeeper: renew failed ' + text);
+          appLogger.warn('BackgroundKeeper', 'renew failed ' + text);
           BackgroundKeeper.findSystemTask(ctx).then((task:
             backgroundTaskManager.ContinuousTaskInfo | null) => {
             if (task === null) {
               BackgroundKeeper.active = false;
               BackgroundKeeper.continuousTaskId = 0;
               BackgroundKeeper.stopRenew();
-              console.info('BackgroundKeeper: system task gone, waiting for next acquire');
+              appLogger.info('BackgroundKeeper', 'system task gone, waiting for next acquire');
             }
           }).catch(() => {});
         });

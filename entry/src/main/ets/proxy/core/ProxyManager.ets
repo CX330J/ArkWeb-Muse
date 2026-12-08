@@ -26,7 +26,6 @@
  */
 
 import { webview } from '@kit.ArkWeb';
-import { common } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
@@ -35,6 +34,7 @@ import {
   IPreferencesStore,
   ISecureVault
 } from '../../contracts/CoreContracts';
+import { appLogger } from '../../core/logging/SafeLogger';
 import {
   ChainAdvancedConfig,
   IProxyManager,
@@ -378,6 +378,32 @@ export const COLD_BOOT_VERIFY_RETRY_BACKOFF_MS: number = 250;
  * 0 ms added overhead.
  */
 export const COLD_BOOT_VERIFY_RETRY_BUDGET_MS: number = 2500;
+/** On-disk filename of the live kernel config (controller secret inside). */
+const ACTIVE_CONFIG_FILENAME: string = '/mihomo_active.yaml';
+
+/**
+ * Best-effort unlink of the generated active mihomo config. The file carries
+ * the runtime controller secret and node credentials, so it must not linger
+ * at rest in the app sandbox after the proxy stops. Removing an already
+ * absent file is harmless (disable/shutdown may race a failed build).
+ */
+export function removeActiveConfigFile(path: string): void {
+  if (path.length === 0) {
+    return;
+  }
+  try {
+    fileIo.unlinkSync(path);
+  } catch (err) {
+    // Already absent or unlink refused: nothing else to clean up.
+  }
+  // A crash mid-atomic-write can leave the sibling `.tmp` copy behind; it
+  // carries the same secrets, so remove it too (best effort).
+  try {
+    fileIo.unlinkSync(path + '.tmp');
+  } catch (err) {
+    // No temp file present.
+  }
+}
 /** Max nested-group depth followed when resolving the live leaf proxy. */
 const LIVE_GROUP_MAX_DEPTH: number = 4;
 /** Sticky health background floor and proactive cadence. */
@@ -1242,6 +1268,14 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private bootPlanCache: AutoSelectPlan | null = null;
   /**
+   * D2-5: true when the LAST `runAutoSelectInternal` pass actually had
+   * probeable candidates and a target group. A failure with an empty/invalid
+   * pool is a permanent misconfiguration, so the cold-boot re-probe is
+   * skipped and the gate fails closed immediately; a failure with candidates
+   * (504 / timeout / rejected PUT) is transient and earns the single retry.
+   */
+  private lastAutoSelectHadCandidates: boolean = false;
+  /**
    * One-shot flag: `enableInternal()` has JUST loaded the full settings
    * snapshot, so the boot `buildActiveConfig()` may reuse
    * `settings.getCached()` instead of re-reading every preference. Cleared
@@ -1344,6 +1378,9 @@ export class ProxyManagerImpl implements IProxyManager {
     this.stopStickyHeartbeat();
     this.stopNetworkWatcher();
     this.listeners.splice(0, this.listeners.length);
+    // P0-2: the shell/page is being torn down; the on-disk config (controller
+    // secret + node credentials) must not survive in the app sandbox.
+    removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
   }
 
   // --------------------------------------------------------------------------
@@ -1472,11 +1509,18 @@ export class ProxyManagerImpl implements IProxyManager {
       // user's persisted mode. The old `saveMode(DIRECT)` here made the next
       // 开启代理 boot plain 1-hop airport nodes instead of the chained exit.
       this.mode = ProxyMode.DIRECT;
+      // P0-2: the kernel has stopped and will never re-read the file this
+      // session — unlink it so the controller secret + node credentials do
+      // not linger at rest in the app sandbox.
+      removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
       this.publish(ProxyRuntimeState.IDLE, true);
     } catch (err) {
       // Mid-stop exceptions can leave the kernel alive: stop again so the
       // "stopped" report is trustworthy.
       MihomoCore.stop();
+      // Best-effort cleanup on the same teardown path: the kernel was asked
+      // to stop, so the on-disk config must not outlive the disable.
+      removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
       this.fail(this.errText(err));
     } finally {
       this.busy = false;
@@ -2865,7 +2909,7 @@ export class ProxyManagerImpl implements IProxyManager {
       preferUsOrder: true
     };
     const yaml: string = ConfigBuilder.buildMihomoConfig(input);
-    const configPath: string = this.filesDir + '/mihomo_active.yaml';
+    const configPath: string = this.filesDir + ACTIVE_CONFIG_FILENAME;
     // Atomic replace: write the sibling .tmp file, close it, then rename over
     // the live config. A crash/freeze mid-write can therefore never leave a
     // truncated mihomo_active.yaml that the next start would parse.
@@ -2927,6 +2971,8 @@ export class ProxyManagerImpl implements IProxyManager {
     // A failed start must never leave a plan from an older kernel config
     // behind for the next verified race.
     this.bootPlanCache = null;
+    // D2-5: no verified pass has run yet in this boot cycle.
+    this.lastAutoSelectHadCandidates = false;
     // Boot telemetry: a failed/absent verified pick reports slot0=0.
     this.lastBootSlot0Hit = false;
     if (this.settings === null || this.subs === null) {
@@ -3127,12 +3173,17 @@ export class ProxyManagerImpl implements IProxyManager {
     // pinned by ProxyGatePolicy.test.ets).
     let verified: boolean = await this.runAutoSelectInternal(true, generation);
     let attempt: number = 0;
+    // D2-5: the retry is only justified when the failed pass actually had
+    // something to probe. An empty/invalid candidate pool is permanent
+    // misconfiguration, so `hasActiveExitCandidates()` is false and the gate
+    // fails closed without wasting the bounded retry budget.
+    const transient: boolean = this.hasActiveExitCandidates();
     // The pure policy decides EVERY re-probe: at most ONE, never offline and
     // never after a non-transient failure. A cancelled lifecycle exits the
     // loop too, so a stale retry can never outlive its boot.
     while (!verified && generation === this.lifecycleGeneration &&
-      shouldRetryColdBootVerification(attempt, COLD_BOOT_VERIFY_MAX_RETRIES, true,
-        this.isNetworkOffline())) {
+      shouldRetryColdBootVerification(attempt, COLD_BOOT_VERIFY_MAX_RETRIES,
+        transient, this.isNetworkOffline())) {
       attempt++;
       this.logWarn('cold-boot exit verification failed; bounded retry ' +
         attempt.toString() + '/' + COLD_BOOT_VERIFY_MAX_RETRIES.toString());
@@ -3153,6 +3204,15 @@ export class ProxyManagerImpl implements IProxyManager {
     // caller keeps `verifiedExitReady = false` and publishes ERROR — the gate
     // never opens, never falls back to direct traffic, never to plain 1-hop.
     return verified;
+  }
+
+  /**
+   * D2-5: whether the last verification pass had probeable exit candidates.
+   * `false` means the pool/group was empty or invalid — permanent, so the
+   * cold-boot retry must not fire and the gate fails closed immediately.
+   */
+  private hasActiveExitCandidates(): boolean {
+    return this.lastAutoSelectHadCandidates;
   }
 
   /** True when the device currently has no default network (never throws). */
@@ -3444,8 +3504,12 @@ export class ProxyManagerImpl implements IProxyManager {
         return false;
       }
       if (plan.candidates.length === 0 || plan.targetGroup.length === 0) {
+        // Empty entry pool / no routable group: a permanent configuration
+        // failure, not a transient probe hiccup, so record it for D2-5.
+        this.lastAutoSelectHadCandidates = false;
         return false;
       }
+      this.lastAutoSelectHadCandidates = true;
       // Register the two-tier topology (NEAR = JP/HK/TW/SG/KR) and remember
       // the group the sticky switch callback selects inside. IDEMPOTENT per
       // boot: `prepareStickyRuntime` already registered this exact plan, so
@@ -4528,7 +4592,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.logger !== null) {
       this.logger.info(TAG, msg);
     } else {
-      console.info(TAG + ': ' + msg);
+      appLogger.info(TAG, msg);
     }
   }
 
@@ -4536,7 +4600,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.logger !== null) {
       this.logger.warn(TAG, msg);
     } else {
-      console.warn(TAG + ': ' + msg);
+      appLogger.warn(TAG, msg);
     }
   }
 
@@ -4544,7 +4608,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.logger !== null) {
       this.logger.error(TAG, msg);
     } else {
-      console.error(TAG + ': ' + msg);
+      appLogger.error(TAG, msg);
     }
   }
 

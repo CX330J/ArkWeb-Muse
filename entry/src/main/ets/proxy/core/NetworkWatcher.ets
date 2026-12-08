@@ -39,6 +39,7 @@
 
 import { connection } from '@kit.NetworkKit';
 import { wifiManager } from '@kit.ConnectivityKit';
+import { appLogger } from '../../core/logging/SafeLogger';
 import {
   NetworkEnvironmentSnapshot,
   NetworkTransportType
@@ -115,7 +116,8 @@ export class NetworkWatcher {
         if (!err) {
           return;
         }
-        console.warn('NetworkWatcher: netConnection register failed ' + JSON.stringify(err));
+        appLogger.warn('NetworkWatcher',
+          'netConnection register failed ' + JSON.stringify(err));
         if (NetworkWatcher.netConnection === net) {
           NetworkWatcher.netConnection = null;
         }
@@ -128,7 +130,8 @@ export class NetworkWatcher {
     } catch (err) {
       // Missing GET_NETWORK_INFO permission or missing capability: degrade to
       // "wifi events only" instead of failing the whole watcher.
-      console.warn('NetworkWatcher: netConnection init failed ' + JSON.stringify(err));
+      appLogger.warn('NetworkWatcher',
+        'netConnection init failed ' + JSON.stringify(err));
       NetworkWatcher.netConnection = null;
     }
     NetworkWatcher.registerWifiChannel();
@@ -155,7 +158,8 @@ export class NetworkWatcher {
       try {
         net.unregister((err: Object) => {
           if (err) {
-            console.warn('NetworkWatcher: netConnection unregister failed ' + JSON.stringify(err));
+            appLogger.warn('NetworkWatcher',
+              'netConnection unregister failed ' + JSON.stringify(err));
           }
         });
       } catch (err) {
@@ -318,7 +322,7 @@ export class NetworkWatcher {
       listener(env);
     } catch (err) {
       // A throwing listener must not break the watcher loop.
-      console.error('NetworkWatcher: listener exception ' + JSON.stringify(err));
+      appLogger.error('NetworkWatcher', 'listener exception ' + JSON.stringify(err));
     }
   }
 
@@ -453,7 +457,8 @@ export class NetworkWatcher {
       NetworkWatcher.wifiRegistered = true;
     } catch (err) {
       // Devices without Wi-Fi STA or missing GET_WIFI_INFO: channel absent.
-      console.warn('NetworkWatcher: wifi channel unavailable ' + JSON.stringify(err));
+      appLogger.warn('NetworkWatcher',
+        'wifi channel unavailable ' + JSON.stringify(err));
       NetworkWatcher.wifiRegistered = false;
     }
   }
@@ -466,7 +471,7 @@ export class NetworkWatcher {
       wifiManager.off('wifiConnectionChange');
       NetworkWatcher.wifiRegistered = false;
     } catch (err) {
-      console.warn('NetworkWatcher: wifi channel off failed ' + JSON.stringify(err));
+      appLogger.warn('NetworkWatcher', 'wifi channel off failed ' + JSON.stringify(err));
     }
   }
 }

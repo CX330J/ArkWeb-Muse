@@ -26,6 +26,7 @@
  */
 
 import { ILogger, IPreferencesStore } from '../../contracts/CoreContracts';
+import { appLogger } from '../../core/logging/SafeLogger';
 import {
   ChainAdvancedConfig,
   LandingExitConfig,
@@ -38,7 +39,6 @@ import {
 import {
   NetworkAutoAction,
   NetworkAutomationConfig,
-  NetworkTransportType,
   SsidMatchMode,
   WifiSsidRule
 } from '../../contracts/NetworkAutomationContracts';
@@ -705,7 +705,7 @@ export class ProxySettingsStore {
     if (this.logger !== null) {
       this.logger.warn(TAG, msg);
     } else {
-      console.warn(TAG + ': ' + msg);
+      appLogger.warn(TAG, msg);
     }
   }
 }

@@ -28,6 +28,26 @@ const TOKEN_PATTERN: RegExp = /[?&][a-z_]+=(?:mgst_)?[A-Za-z0-9_-]{16,}/g;
 const BEARER_PATTERN: RegExp = /[Bb]earer\s+[A-Za-z0-9._~+/=-]{8,}/g;
 
 /**
+ * Marker for URL query values. Lowercase on purpose: this rule is scoped to
+ * query-string secrets, while the other pattern classes keep `<REDACTED>`.
+ */
+const QUERY_REDACTED: string = '<redacted>';
+
+/**
+ * Sensitive URL query parameters, redacted regardless of VALUE length.
+ *
+ * `TOKEN_PATTERN` below only catches 16+ character values, so a short but
+ * still credential-bearing `?token=abc` or `?pwd=123` used to reach the log
+ * verbatim (iter25c D1-5/D5-3). Every known secret-bearing key now has its
+ * value replaced, while benign diagnostic params (`plan=pro`, `page=2`, …)
+ * survive so logs stay useful — the locked CoreSecurity contract pins that.
+ * Idempotent: an existing `<redacted>` (or `<REDACTED>`) value re-replaces
+ * to itself.
+ */
+const URL_QUERY_SECRET_PATTERN: RegExp =
+  /([?&](?:access_?token|refresh_?token|id_?token|api_?key|authorization|password|passwd|session_?id|sessionid|signature|session|credential|ticket|secret|token|pwd|pass|auth|sig|code|key)[^=&#\s]*=)([^&#\s"'()\[\]{}]+)/gi;
+
+/**
  * Password-style key/value pairs in query strings, bodies and JSON:
  * password=..., pwd=..., "password":"...".
  */
@@ -149,7 +169,7 @@ function redactTokenMatch(match: string): string {
  * which no key=value rule can see), then URL basic-auth (so the userinfo
  * colon does not get consumed by the token rule), then bearer/basic
  * authorization headers, then key/value secrets, cookies, credential UUIDs,
- * and finally bare mgst_ tokens.
+ * short URL query secrets (any length), and finally bare mgst_ tokens.
  */
 export function redactSensitiveText(input: string): string {
   if (input.length === 0) {
@@ -163,6 +183,7 @@ export function redactSensitiveText(input: string): string {
   out = out.replace(PASSWORD_PATTERN, '$1' + REDACTED);
   out = out.replace(COOKIE_PATTERN, '$1' + REDACTED);
   out = out.replace(CREDENTIAL_UUID_PATTERN, '$1' + REDACTED);
+  out = out.replace(URL_QUERY_SECRET_PATTERN, '$1' + QUERY_REDACTED);
   out = out.replace(MGST_PATTERN, 'mgst_' + REDACTED);
   out = out.replace(TOKEN_PATTERN, redactTokenMatch);
   return out;

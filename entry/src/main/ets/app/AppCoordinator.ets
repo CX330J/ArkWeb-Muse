@@ -1520,13 +1520,27 @@ export class AppCoordinator {
     // P1-4: pass the LIVE controller so the injected page-context purge also
     // deletes IndexedDB databases and CacheStorage entries — WebStorage /
     // cookie clearing alone leaves them readable by the next account.
-    return isolator.sanitizeWebSandbox((): void => {
+    // P0-1: the HTTP cache wipe is FAIL-CLOSED. A throwing removeCache() is
+    // retried once; a second throw (or no controller and thus no proof of a
+    // wipe) makes sanitizeWebSandbox() return false and aborts the switch,
+    // so cached M1 responses can never leak into M2. With no WebView mounted
+    // yet there is no cache to leak, so that case succeeds.
+    return isolator.sanitizeWebSandbox((): boolean => {
       const controller: webview.WebviewController | null = this.controller;
-      if (controller !== null) {
+      if (controller === null) {
+        return true;
+      }
+      try {
+        controller.removeCache(true);
+        return true;
+      } catch (firstErr) {
         try {
           controller.removeCache(true);
-        } catch (err) {
-          // Cache removal is best-effort; cookies/storage are already gone.
+          return true;
+        } catch (retryErr) {
+          appLogger.warn(TAG,
+            'removeCache(true) failed twice; aborting account switch: ' + this.errText(retryErr));
+          return false;
         }
       }
     }, (script: string): Promise<string> => this.runJs(script));

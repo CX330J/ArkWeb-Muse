@@ -32,6 +32,7 @@ import {
   UsTimezoneId
 } from '../main/ets/contracts/ProfileContracts';
 import { ILogger } from '../main/ets/contracts/CoreContracts';
+import { redactSensitiveText } from '../main/ets/core/logging/SafeLogger';
 
 /**
  * One literal backslash, built without a source-level escape sequence so the
@@ -231,6 +232,93 @@ export default function privacyIsolationTest() {
         // 2.5 s cap + generous slack; never an infinite wait.
         expect(elapsed < 6000).assertTrue();
         expect(calls >= 2).assertTrue();
+      });
+    });
+
+    /**
+     * P0-1: the HTTP cache wipe is FAIL-CLOSED. A `clearCacheFn` that reports
+     * failure (or throws) must abort `sanitizeWebSandbox`, so the account
+     * switch never restores the target into a sandbox still holding the
+     * previous account's cached HTTP responses. A successful wipe proceeds.
+     */
+    describe('sanitizeWebSandboxCacheWipeFailClosed', () => {
+      it('returnsFalseWhenCacheWipeReportsFailure', 0, async () => {
+        const isolator: SessionIsolator = new SessionIsolator(
+          new StubProfileRepository(), new SilentLogger());
+        let result: boolean = true;
+        let called: boolean = false;
+        try {
+          result = await isolator.sanitizeWebSandbox((): boolean => {
+            called = true;
+            return false;
+          });
+        } catch (err) {
+          // Any native stub throw is itself fail-closed.
+          result = false;
+        }
+        expect(called).assertTrue();
+        expect(result).assertFalse();
+      });
+
+      it('returnsFalseWhenCacheWipeThrows', 0, async () => {
+        const isolator: SessionIsolator = new SessionIsolator(
+          new StubProfileRepository(), new SilentLogger());
+        let result: boolean = true;
+        try {
+          result = await isolator.sanitizeWebSandbox((): boolean => {
+            throw new Error('removeCache failed');
+          });
+        } catch (err) {
+          result = false;
+        }
+        // A throwing cache wipe is caught by the isolator and fails closed.
+        expect(result).assertFalse();
+      });
+
+      it('returnsTrueWhenCacheWipeSucceeds', 0, async () => {
+        const isolator: SessionIsolator = new SessionIsolator(
+          new StubProfileRepository(), new SilentLogger());
+        let result: boolean = false;
+        let called: boolean = false;
+        try {
+          result = await isolator.sanitizeWebSandbox((): boolean => {
+            called = true;
+            return true;
+          });
+        } catch (err) {
+          // Native cookie APIs are stubs locally.
+          result = false;
+        }
+        expect(called).assertTrue();
+        expect(result).assertTrue();
+      });
+    });
+
+    /**
+     * P0-3: short URL query secrets (`?token=abc`, `?pwd=123`) used to slip
+     * past the 16-char TOKEN_PATTERN. The new query rule redacts any value
+     * under a secret-bearing key regardless of length, keeps benign params
+     * (locked CoreSecurity contract pins `plan=pro`), and is idempotent.
+     */
+    describe('redactSensitiveTextUrlQuerySecrets', () => {
+      it('redactsShortUrlQuerySecretsRegardlessOfLength', 0, () => {
+        const url: string = 'https://example.com/sub?token=abc&flag=1';
+        const once: string = redactSensitiveText(url);
+        expect(once.includes('token=abc')).assertFalse();
+        expect(once.indexOf('token=<redacted>')).assertLargerOrEqual(0);
+        // Non-secret diagnostic params survive.
+        expect(once.indexOf('flag=1')).assertLargerOrEqual(0);
+        // Idempotent: a second pass is a no-op.
+        expect(redactSensitiveText(once)).assertEqual(once);
+
+        const shortPwd: string = redactSensitiveText(
+          'https://example.com/login?pwd=123&user=bob');
+        expect(shortPwd.includes('pwd=123')).assertFalse();
+        expect(shortPwd.indexOf('pwd=<redacted>')).assertLargerOrEqual(0);
+
+        const longToken: string = redactSensitiveText(
+          'https://example.com/cb?token=AbCdEf123456789012345678');
+        expect(longToken.includes('AbCdEf123456789012345678')).assertFalse();
       });
     });
 

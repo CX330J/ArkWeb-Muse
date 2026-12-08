@@ -194,11 +194,13 @@ export interface IProfileRepository {
  * Session isolation engine: capture -> wipe -> restore -> remount pipeline
  * over the single ArkWeb profile, driven by WebContracts.WebNavCommand flows.
  * `runJs` executes JavaScript inside the active <Web> component and returns
- * its string result; `clearCacheFn` wipes the web view's HTTP cache.
+ * its string result; `clearCacheFn` wipes the web view's HTTP cache. It may
+ * return `false` to signal that the cache wipe failed, which makes
+ * `sanitizeWebSandbox` fail closed (abort the account switch).
  */
 export interface ISessionIsolator {
   captureActiveProfile(profileId: string, activeUrl: string, runJs: (script: string) => Promise<string>): Promise<ProfileVaultPayload>;
-  sanitizeWebSandbox(clearCacheFn: () => void): Promise<boolean>;
+  sanitizeWebSandbox(clearCacheFn: () => void | boolean): Promise<boolean>;
   restoreProfileSession(profileId: string): Promise<ProfileVaultPayload | null>;
   buildStorageRestoreScript(snapshot: StorageSnapshot): string;
 }

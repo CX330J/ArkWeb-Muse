@@ -263,6 +263,15 @@ export function buildStorageRestoreScript(snapshot: StorageSnapshot): string {
 export const PURGE_POLL_INTERVAL_MS: number = 80;
 /** Hard cap for awaiting the purge; the switch continues on timeout. */
 export const PURGE_POLL_TIMEOUT_MS: number = 2500;
+/**
+ * Page-context watchdog for the injected purge script. It deliberately
+ * exceeds `PURGE_POLL_TIMEOUT_MS` (2500 ms): the sentinel must flip to
+ * `'done'` on its own BEFORE the native poll gives up, otherwise the poll
+ * would report a timeout on every switch and possibly remount while a slow
+ * `deleteDatabase()` is still settling. The extra 1.5 s is margin for a
+ * blocked IndexedDB delete.
+ */
+export const PURGE_JS_WATCHDOG_MS: number = 4000;
 
 /** Default token source when the caller does not supply one. */
 function newPurgeToken(): string {
@@ -309,7 +318,7 @@ export function buildIndexedDbAndCachePurgeScript(token?: string): string {
     + '}'
     + 'var pending=1;'
     + 'function step(){pending--;if(pending<=0){finish();}}'
-    + 'try{timer=setTimeout(finish,4000);}catch(e){timer=null;}'
+    + 'try{timer=setTimeout(finish,' + PURGE_JS_WATCHDOG_MS.toString() + ');}catch(e){timer=null;}'
     // CacheStorage: delete every named cache.
     + 'try{'
     + 'if(window.caches&&typeof window.caches.keys==="function"){'
@@ -455,7 +464,7 @@ export class SessionIsolator implements ISessionIsolator {
    * the remount that follows cannot abort deletes that are still pending
    * (P1-APP-1). A timeout is logged and the native wipe continues.
    */
-  async sanitizeWebSandbox(clearCacheFn?: () => void,
+  async sanitizeWebSandbox(clearCacheFn?: () => void | boolean,
     runJs?: (script: string) => Promise<string>): Promise<boolean> {
     if (runJs !== null && runJs !== undefined) {
       const token: string = newPurgeToken();
@@ -474,7 +483,15 @@ export class SessionIsolator implements ISessionIsolator {
       webview.WebStorage.deleteAllData(false);
       webview.WebDataBase.deleteHttpAuthCredentials();
       if (clearCacheFn !== null && clearCacheFn !== undefined) {
-        clearCacheFn();
+        // Fail closed: a cache wipe that reports failure (or throws) must
+        // abort the switch. Otherwise cached M1 HTTP responses stay readable
+        // by M2 even though cookies and WebStorage were cleared. A legacy
+        // void return counts as success; only an explicit `false` fails.
+        const cacheCleared: boolean = clearCacheFn() !== false;
+        if (cacheCleared === false) {
+          this.logger.error(TAG, 'cache wipe reported failure; aborting sanitize');
+          return false;
+        }
       }
       webview.WebCookieManager.saveCookieSync();
     } catch (err) {
