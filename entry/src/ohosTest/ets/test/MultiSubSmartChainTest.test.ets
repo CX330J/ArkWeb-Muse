@@ -617,6 +617,11 @@ export default function multiSubSmartChainTest() {
       expect(isInfoOrJunkText('TG群 @somechannel')).assertTrue();
       expect(isInfoOrJunkText('公告：今晚维护')).assertTrue();
       expect(isInfoOrJunkText('失联节点')).assertTrue();
+      // ExampleAirport2-style dummy announcement nodes carry no server: filter them.
+      expect(isInfoOrJunkText('-若无法使用请更新节点-')).assertTrue();
+      expect(isInfoOrJunkText('若无法使用请更新客户端')).assertTrue();
+      expect(isInfoOrJunkText('更新节点')).assertTrue();
+      expect(isInfoOrJunkText('更新客户端')).assertTrue();
       expect(isInfoOrJunkText('traffic reset notice')).assertTrue();
       expect(isInfoOrJunkText('🇺🇸 Los Angeles 01')).assertFalse();
       // Our own `[subscription]` annotation never triggers junk keywords…

@@ -161,6 +161,8 @@ export interface AppUiSnapshot {
   nodes: Array<ProxyNode>;
   purityEntries: Array<NodePurityEntry>;
   batchTesting: boolean;
+  /** Live batch-test progress (`正在测速 (12/60)…`) or last summary. */
+  batchTestStatusText: string;
   automationState: UiNetworkAutomationState;
   networkEnv: UiNetworkEnv;
   chainConfig: ChainAdvancedConfig;
@@ -387,6 +389,7 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     nodes: [],
     purityEntries: [],
     batchTesting: false,
+    batchTestStatusText: '',
     automationState: mapAutomationConfig(createDefaultAutomationConfig(), null),
     networkEnv: buildOfflineEnv(),
     chainConfig: buildDefaultChainConfig(),
@@ -506,6 +509,7 @@ export class AppCoordinator {
   private nodes: Array<ProxyNode> = [];
   private purityEntries: Array<NodePurityEntry> = [];
   private batchTesting: boolean = false;
+  private batchTestStatusText: string = '';
 
   private automationConfig: NetworkAutomationConfig = createDefaultAutomationConfig();
   private automationState: UiNetworkAutomationState =
@@ -1313,17 +1317,17 @@ export class AppCoordinator {
       this.toast('请先开启代理再测速');
       return;
     }
-    this.batchTesting = true;
-    this.publish();
     // Probe the REAL 60-candidate pool spread across every airport (not just
     // the first N visible rows), so 测速 covers the whole fallback pool.
     const names: Array<string> = prioritizeAutoSelectNodes(this.nodes, BATCH_PING_LIMIT);
     if (names.length === 0) {
-      this.batchTesting = false;
-      this.publish();
       this.toast('暂无可测速节点');
       return;
     }
+    this.batchTesting = true;
+    this.batchTestStatusText = '正在测速 (0/' + names.length.toString() + ')…';
+    this.publish();
+    CoreServices.logger.info(TAG, 'batch ping start: ' + names.length.toString() + ' targets');
     const collector: DelayBatchCollector = new DelayBatchCollector(BATCH_PING_CONCURRENCY);
     try {
       await runBoundedBatch<string>(names, BATCH_PING_CONCURRENCY,
@@ -1336,6 +1340,10 @@ export class AppCoordinator {
           }
           this.proxyManager.syncDelayFromExternalProbe(nodeName, delay);
           if (collector.record(nodeName, delay)) {
+            // Update the live caption BEFORE the flush publish so the UI
+            // never renders a stale `(x/60)` progress line.
+            this.batchTestStatusText = '正在测速 (' + collector.completedCount().toString()
+              + '/' + names.length.toString() + ')…';
             this.flushPingBatch(collector);
           }
         });
@@ -1344,11 +1352,15 @@ export class AppCoordinator {
         this.flushPingBatch(collector);
       }
     } finally {
+      const aliveCount: number = this.countAliveNodes(names);
+      this.batchTestStatusText = '最近测速：' + aliveCount.toString() + ' / '
+        + names.length.toString() + ' 可用';
       this.batchTesting = false;
       this.publish();
+      CoreServices.logger.info(TAG, 'batch ping complete: ' + aliveCount.toString()
+        + '/' + names.length.toString() + ' alive');
     }
-    this.toast('测速完成：' + this.countAliveNodes(names).toString() + ' / '
-      + names.length.toString() + ' 可用');
+    this.toast(this.batchTestStatusText);
   }
 
   /** Merge one batch of probe delays into `nodes` and publish once. */
@@ -2633,6 +2645,7 @@ export class AppCoordinator {
       nodes: this.nodes,
       purityEntries: this.purityEntries,
       batchTesting: this.batchTesting,
+      batchTestStatusText: this.batchTestStatusText,
       automationState: this.automationState,
       networkEnv: this.networkEnv,
       chainConfig: this.chainConfig,

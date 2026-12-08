@@ -98,6 +98,7 @@ import {
 import {
   DEFAULT_MOBILE_STICKY_POLICY,
   InitialPickResult,
+  NodeHealthStats,
   NodeTopologyMeta,
   PoolTier,
   STICKY_ACTION_ACTIVE_FAILING,
@@ -909,6 +910,9 @@ export class ProxyManagerImpl implements IProxyManager {
     this.lastError = '';
     // Invalidate any in-flight background auto-select from a previous run.
     this.lifecycleGeneration++;
+    // The cancelled pass may still be unwinding; its `finally` is generation-
+    // guarded, so clear the flag HERE for the fresh lifecycle.
+    this.autoSelecting = false;
     this.publish(ProxyRuntimeState.STARTING);
     const generation: number = this.lifecycleGeneration;
     try {
@@ -953,6 +957,9 @@ export class ProxyManagerImpl implements IProxyManager {
     this.stopStickyHeartbeat();
     // Invalidate any in-flight start/auto-select pass before tearing down.
     this.lifecycleGeneration++;
+    // Generation-guarded stale `finally` blocks will not clear this; reset it
+    // now so a fresh enable after this disable never sees a phantom pass.
+    this.autoSelecting = false;
     this.publish(ProxyRuntimeState.STOPPING);
     try {
       if (this.settings !== null) {
@@ -1004,6 +1011,9 @@ export class ProxyManagerImpl implements IProxyManager {
     this.stopStickyHeartbeat();
     // Invalidate any in-flight background auto-select from the old kernel.
     this.lifecycleGeneration++;
+    // Reset the in-flight marker for the new lifecycle; the stale pass cannot
+    // clear a fresh pass because its `finally` is generation-guarded.
+    this.autoSelecting = false;
     // FAIL-CLOSED restart: close the ArkWeb gate FIRST (verifiedExitReady =
     // false) but KEEP `ProxyController` pointed at 127.0.0.1:<mixedPort> so no
     // background socket can escape directly while the kernel reboots.
@@ -1698,6 +1708,11 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.settings === null || this.subs === null) {
       return { ok: false, error: 'runtime not wired' };
     }
+    // A fresh start just rebuilt the pool from disk, so the 30-minute silent
+    // refresh clock starts NOW. Without this reset (0 -> now-last > 30 min)
+    // the sticky heartbeat fired the timed refresh ~20 s after boot and its
+    // kernel restart tore down a perfectly healthy proxy.
+    this.lastTimedPoolRefreshAt = Date.now();
     const load = MihomoCore.load(this.bundleCodeDir, this.filesDir);
     if (!load.ok) {
       return this.failEnable('kernel load failed: ' + (load.error !== undefined ? load.error : 'unknown'));
@@ -2107,7 +2122,12 @@ export class ProxyManagerImpl implements IProxyManager {
       this.logWarn('auto-select failed: ' + this.errText(err));
       return false;
     } finally {
-      this.autoSelecting = false;
+      // Generation guard: a stale pass cancelled by enable/restart/disable must
+      // NEVER clear the flag of a fresh pass (that used to race a 9 ms
+      // fail-closed ERROR right after startup).
+      if (generation === this.lifecycleGeneration) {
+        this.autoSelecting = false;
+      }
     }
   }
 
@@ -2376,7 +2396,22 @@ export class ProxyManagerImpl implements IProxyManager {
     if (shouldCloseConnectionsOnSwitch(reason, isEmergencyFailoverReason(reason))) {
       await this.closeConnectionsForDeadProxy(previous);
     }
-    const delay: number = await this.probeDelay(nodeName);
+    let delay: number = await this.probeDelay(nodeName);
+    if (delay <= 0) {
+      // The confirmation probe can fail transiently right after the PUT
+      // (kernel still swapping routes). Never publish a meaningless 0 ms
+      // active delay: fall back to the last measured delay, then to the
+      // controller's last good sample for this node.
+      const measured: number | undefined = this.measuredDelays.get(nodeName);
+      if (measured !== undefined && measured > 0) {
+        delay = measured;
+      } else {
+        const stats: NodeHealthStats | null = this.stickyHealth.computeStats(nodeName);
+        if (stats !== null && stats.lastDelay !== null && stats.lastDelay > 0) {
+          delay = stats.lastDelay;
+        }
+      }
+    }
     this.recordMeasuredDelay(nodeName, delay);
     this.updateActiveSnapshot(nodeName, delay);
     this.publish(ProxyRuntimeState.RUNNING, true);
@@ -2552,8 +2587,10 @@ export class ProxyManagerImpl implements IProxyManager {
    * signature comparison of the real candidate pool:
    *  - unchanged  -> ZERO reload (no disconnect, no kernel churn);
    *  - changed    -> Mihomo hot-reload (`PUT /configs?force=false`) so live
-   *                  connections survive, falling back to restartIfRunning()
-   *                  only when the hot reload is rejected.
+   *                  connections survive;
+   *  - hot reload rejected -> ZERO restart: a healthy running kernel is never
+   *                  torn down for a background pool refresh. The rebuilt
+   *                  config stays on disk and is picked up on the next start.
    */
   private async silentTimedPoolRefresh(generation: number): Promise<void> {
     const subs: Subscriptions | null = this.subs;
@@ -2600,12 +2637,13 @@ export class ProxyManagerImpl implements IProxyManager {
         this.logInfo('timed pool refresh: candidate pool changed; kernel hot-reloaded');
         return;
       }
-      // Hot reload rejected: fall back to a clean restart (last resort).
-      this.logWarn('timed pool refresh: hot reload rejected; falling back to kernel restart');
-      const restarted: boolean = await this.restartIfRunning();
-      if (restarted) {
-        this.lastPoolSignature = cfg.signature;
-      }
+      // Hot reload rejected: NEVER restart a healthy, running kernel for a
+      // background pool refresh. Restarting here caused a 20 s-after-startup
+      // teardown of a perfectly good proxy (Defect A). The rebuilt config is
+      // already written to disk and will be used on the next start; the live
+      // kernel keeps serving existing and new connections (zero disconnect).
+      this.logInfo('timed pool refresh: hot reload unsupported; refreshed pool saved for next start');
+      return;
     } finally {
       this.timedRefreshRunning = false;
     }

@@ -112,6 +112,9 @@ const MUSE_DOMAIN: string = 'muse.ai';
 const INFO_JUNK_KEYWORDS: Array<string> = [
   '剩余流量', '套餐到期', '距离下次重置', '官网', '永久官网', '群', '频道',
   '失联', '公告', '提示', '说明', '客服', '续费', '流量', '到期',
+  // ExampleAirport2-style dummy announcement nodes (`-若无法使用请更新节点-`,
+  // `若无法使用请更新客户端`). They carry no server and only exist to nag.
+  '若无法使用', '请更新', '更新节点', '更新客户端',
   'expire', 'traffic', 'reset', 'website', 'channel', 'notice'
 ];
 
