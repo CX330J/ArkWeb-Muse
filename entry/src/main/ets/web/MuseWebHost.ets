@@ -54,8 +54,11 @@
  *   `shouldRearmFrameBoost()`.
  * - `.onPageVisible` feeds `RenderRecoveryPolicy.onPageVisible(true)` so a
  *   renderer-crash reload deferred while the page was hidden replays as soon
- *   as the new page is about to be drawn, and retires `awaitingFirstContent`
- *   as a fast fallback when FCP reports late.
+ *   as the new page is about to be drawn. It deliberately does NOT retire
+ *   `awaitingFirstContent` (Iteration 18B Experiment A): tearing the
+ *   LoadingProgress overlay down on the navigation-commit vsync frame
+ *   preceded both VizCompositorTh SIGSEGVs. FCP / `onPageEnd` / the local
+ *   error page retire the overlay again, as in crash-free v6.
  * - `keyboardAppearance` is theme-matched (`DARK_IMMERSIVE` / `LIGHT_IMMERSIVE`)
  *   so the IME chrome follows light/dark mode with zero flash.
  * - `onProgressChange` coalesces the local `@State` bar repaint through the
@@ -67,9 +70,9 @@
  * - `keyboardAvoidMode(WebKeyboardAvoidMode.RETURN_TO_UICONTEXT)` (web.d.ts
  *   since 22) replaces RESIZE_CONTENT. ArkWeb now does NO component-level IME
  *   avoidance and follows the UIContext mode; EntryAbility sets
- *   KeyboardAvoidMode.OFFSET, so the page is lifted exactly ONCE.
+ *   KeyboardAvoidMode.RESIZE, so the page is resized exactly ONCE.
  *   RESIZE_CONTENT additionally shrank the layout viewport on top of the
- *   OFFSET, double-avoiding the IME and making the composer jump.
+ *   UIContext resize, double-avoiding the IME and making the composer jump.
  * - The local `displaySync` pump is replaced by the shared
  *   `DisplaySync120HzBooster` from `core/performance/FrameRateHelper.ets`,
  *   so the 120 Hz range literal lives in exactly one place and the booster
@@ -159,6 +162,50 @@ export const PREFETCH_MIN_INTERVAL_MS: number = 500;
  * in 8 % steps looks identical while cutting @State re-renders by >70 %.
  */
 export const PROGRESS_BAR_MIN_STEP: number = 8;
+
+/**
+ * ArkWeb IME avoidance mode (Iteration 18B Experiment C).
+ *
+ * RETURN_TO_UICONTEXT (web.d.ts since 22) makes ArkWeb perform NO
+ * component-level avoidance: it follows the UIContext mode instead, which
+ * EntryAbility sets to `KeyboardAvoidMode.RESIZE`. The IME is therefore
+ * avoided exactly ONCE. RESIZE_CONTENT / RESIZE_VISUAL would shrink the
+ * layout viewport on top of that UIContext resize — double avoidance, the
+ * composer jump this constant exists to prevent.
+ *
+ * Exported so the mirrored unit tests pin the single-avoidance contract.
+ */
+export const WEB_KEYBOARD_AVOID_MODE: WebKeyboardAvoidMode =
+  WebKeyboardAvoidMode.RETURN_TO_UICONTEXT;
+
+/**
+ * Events evaluated by `retiresStartupOverlay()` for the D1 startup overlay.
+ *
+ * `PAGE_VISIBLE` is listed explicitly so the crash guard is unit-testable:
+ * Iteration 18B Experiment A showed that retiring the overlay inside
+ * `.onPageVisible` destroyed a running LoadingProgress
+ * `RSRenderPropertyAnimation` on the very vsync frame of navigation commit —
+ * the timing shared by both `VizCompositorTh` SIGSEGVs. Only real content
+ * may retire the overlay.
+ */
+export enum StartupOverlayEvent {
+  PAGE_VISIBLE = 0,
+  FIRST_CONTENTFUL_PAINT = 1,
+  PAGE_END = 2,
+  ERROR_PAGE = 3
+}
+
+/**
+ * Pure retirement policy for the remount startup overlay: only the first
+ * contentful paint, the page end, or the local error page may hide it.
+ * Everything else — notably `onPageVisible` — leaves it up (Iteration 18B
+ * Experiment A: crash-free v6 timing).
+ */
+export function retiresStartupOverlay(event: StartupOverlayEvent): boolean {
+  return event === StartupOverlayEvent.FIRST_CONTENTFUL_PAINT
+    || event === StartupOverlayEvent.PAGE_END
+    || event === StartupOverlayEvent.ERROR_PAGE;
+}
 
 /**
  * Pure 120 Hz-window predicate: keep the boost while the newest touch
@@ -851,7 +898,7 @@ export struct MuseWebHost {
       this.controller.loadUrl($rawfile(ERROR_PAGE_RAWFILE));
       // The local error page is real content: retire the startup overlay so
       // the user sees the failure UI instead of a spinner (D1).
-      this.awaitingFirstContent = false;
+      this.retireStartupOverlay(StartupOverlayEvent.ERROR_PAGE);
       this.publishState(true, description);
       return true;
     } catch (err) {
@@ -884,6 +931,19 @@ export struct MuseWebHost {
       return (ctx === undefined) ? undefined : (ctx as common.UIAbilityContext);
     } catch (err) {
       return undefined;
+    }
+  }
+
+  /**
+   * Single retirement point for the D1 startup overlay. Every callback that
+   * may hide it routes through the pure `retiresStartupOverlay()` policy, so
+   * `onPageVisible` can never retire it again (Iteration 18B Experiment A:
+   * destroying the LoadingProgress animation on the navigation-commit vsync
+   * frame preceded both VizCompositorTh SIGSEGVs).
+   */
+  private retireStartupOverlay(event: StartupOverlayEvent): void {
+    if (retiresStartupOverlay(event)) {
+      this.awaitingFirstContent = false;
     }
   }
 
@@ -998,11 +1058,11 @@ export struct MuseWebHost {
           // IME lift for the muse.ai bottom chat composer. RETURN_TO_UICONTEXT
           // (web.d.ts since 22) makes ArkWeb do NO component-level avoidance
           // and follow the UIContext mode instead; EntryAbility sets
-          // KeyboardAvoidMode.OFFSET, so the page is lifted exactly ONCE.
+          // KeyboardAvoidMode.RESIZE, so the page is resized exactly ONCE.
           // RESIZE_CONTENT additionally shrank the layout viewport on top of
-          // the OFFSET, double-avoiding the IME and making the composer jump
+          // that resize, double-avoiding the IME and making the composer jump
           // when the keyboard popped up.
-          .keyboardAvoidMode(WebKeyboardAvoidMode.RETURN_TO_UICONTEXT)
+          .keyboardAvoidMode(WEB_KEYBOARD_AVOID_MODE)
           // --- multi window ---
           .multiWindowAccess(true)
           .allowWindowOpenMethod(true)
@@ -1141,7 +1201,7 @@ export struct MuseWebHost {
             this.perfTracker.markPageEnd();
             this.logPerf();
             this.isLoading = false;
-            this.awaitingFirstContent = false;
+            this.retireStartupOverlay(StartupOverlayEvent.PAGE_END);
             this.firstLoadCompleted = true;
             this.recoveryPolicy.onSuccessfulPageEnd();
             if (event.url && isMuseOrigin(event.url)) {
@@ -1162,16 +1222,19 @@ export struct MuseWebHost {
           .onPageVisible(() => {
             // The old page is no longer drawn and the new one is about to be
             // visible: a renderer-crash reload deferred while the page was
-            // hidden (RenderRecoveryPolicy.isReloadPending) may proceed now,
-            // and the startup overlay retires as a fast fallback when FCP
-            // reports late (onPageEnd is the other fallback).
+            // hidden (RenderRecoveryPolicy.isReloadPending) may proceed now.
+            // Iteration 18B Experiment A: `awaitingFirstContent` is NOT
+            // retired here. Doing so destroyed the LoadingProgress overlay
+            // (a running RSRenderPropertyAnimation) on the very vsync frame
+            // after OnPageBegin — the exact timing of both VizCompositorTh
+            // SIGSEGVs. FCP / onPageEnd / the error page retire it again, as
+            // in crash-free v6.
             this.recoveryPolicy.onPageVisible(true);
-            this.awaitingFirstContent = false;
           })
           .onFirstContentfulPaint((event: OnFirstContentfulPaintEvent) => {
             // D1: first real paint — retire the startup overlay immediately
             // (onPageEnd is the fallback for pages that never report FCP).
-            this.awaitingFirstContent = false;
+            this.retireStartupOverlay(StartupOverlayEvent.FIRST_CONTENTFUL_PAINT);
             this.perfTracker.markFirstContentfulPaint(event.firstContentfulPaintMs);
             this.logPerf();
           })

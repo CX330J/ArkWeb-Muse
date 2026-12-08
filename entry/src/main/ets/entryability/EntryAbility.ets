@@ -5,9 +5,10 @@
  * - Kick off CoreServices.init as early as possible.
  * - Publish safe-area insets / window size (vp) and dark-mode state into
  *   AppStorage BEFORE first frame, and keep them updated via listeners.
- * - Pragmatic window chrome: OFFSET keyboard avoidance, hidden window
- *   decor, edge-to-edge layout with a VISIBLE adaptive status bar (the
- *   camera punch-hole row hosts it) and a HIDDEN bottom gesture bar (小白条).
+ * - Pragmatic window chrome: RESIZE keyboard avoidance (single avoidance
+ *   paired with ArkWeb's RETURN_TO_UICONTEXT), hidden window decor,
+ *   edge-to-edge layout with a VISIBLE adaptive status bar (the camera
+ *   punch-hole row hosts it) and a HIDDEN bottom gesture bar (小白条).
  * - Validate muse.ai deep links (cold start + onNewWant) into AppStorage.
  * - Force the en-US app preferred language (mobile-US persona) when the
  *   stored preference allows it.
@@ -46,6 +47,23 @@ const US_LOCALE_DEFAULT: boolean = true;
 
 /** Clamp for numeric Want parameters (positive signed 32-bit). */
 const MAX_WANT_NUMBER: number = 2147483647;
+
+/**
+ * UIContext IME avoidance mode (Iteration 18B Experiment C, device-proven on
+ * Pura 80 API26).
+ *
+ * RESIZE shrinks the window layout by the IME height: the full-screen page
+ * keeps its top edge below the status bar and the bottom `+ Message` composer
+ * stays fully above the keyboard. The previous OFFSET lifted the whole page
+ * up instead — chat text overlapped the status-bar clock while the bottom
+ * half of the composer pill was STILL clipped behind the keyboard toolbar.
+ *
+ * `MuseWebHost` keeps `WebKeyboardAvoidMode.RETURN_TO_UICONTEXT`, so ArkWeb
+ * performs no component-level avoidance and follows this UIContext resize:
+ * the IME is avoided exactly ONCE (no double avoidance, no composer jump).
+ * Exported so the mirrored unit tests can pin the single-avoidance contract.
+ */
+export const APP_KEYBOARD_AVOID_MODE: KeyboardAvoidMode = KeyboardAvoidMode.RESIZE;
 
 /**
  * Process-global guard for the early ArkWeb engine warm-up. The API is
@@ -760,11 +778,18 @@ export default class EntryAbility extends UIAbility {
     this.applySystemBarProperties(windowClass, isDark);
   }
 
-  /** OFFSET keeps the web viewport height stable while the keyboard shows. */
+  /**
+   * Iteration 18B Experiment C: RESIZE (not OFFSET) shrinks the window layout
+   * by the IME height, so the page keeps its top edge pinned below the status
+   * bar while the bottom composer and tab bar rise cleanly above the
+   * keyboard. ArkWeb itself does no avoidance
+   * (`WebKeyboardAvoidMode.RETURN_TO_UICONTEXT` in MuseWebHost), so this is
+   * the ONE and only IME avoidance applied.
+   */
   private applyKeyboardAvoidMode(windowClass: window.Window): void {
     try {
-      windowClass.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.OFFSET);
-      appLogger.info(TAG, 'keyboard avoid mode = OFFSET');
+      windowClass.getUIContext().setKeyboardAvoidMode(APP_KEYBOARD_AVOID_MODE);
+      appLogger.info(TAG, 'keyboard avoid mode = RESIZE');
     } catch (err) {
       appLogger.errorObject(TAG, 'setKeyboardAvoidMode exception', err as Object);
     }
