@@ -1,0 +1,362 @@
+/**
+ * Iteration10Integration.test.ets — Stage-2 wiring pins for Iteration 10A.
+ *
+ * Covers the seams that only exist after merging the six Iteration 9 feature
+ * worktrees:
+ *  - SubscriptionSheetLogic pool resolution / header sentences;
+ *  - EdgeControlPill drag helpers (vertical ratio, edge snap, incognito label,
+ *    latency-free mode subtitle);
+ *  - ProxyManager selection helpers: real Selector discovery for a stale
+ *    activeGroup, the concrete busy reason, and the STRICT 2-hop chained
+ *    rebuild for a node outside the live 60-slot pool;
+ *  - the adaptive fast-failover heartbeat delay (10 s burst on failure,
+ *    normal cadence on recovery, no burst while offline);
+ *  - the configurable landing role (no personal brand hardcoded).
+ *
+ * Pure logic only: no Kit API, no device, no network.
+ *
+ * Mirrored pair: entry/src/test/Iteration10Integration.test.ets and
+ * entry/src/ohosTest/ets/test/Iteration10Integration.test.ets — keep both in
+ * sync; only the import paths differ.
+ */
+
+import { describe, it, expect } from '@ohos/hypium';
+import {
+  ChainAdvancedConfig,
+  LandingExitConfig,
+  LandingProtocol,
+  ProxyMode,
+  ProxyNode,
+  RegionTier,
+  SubscriptionRecord,
+  TransitSelectionMode
+} from '../main/ets/contracts/ProxyContracts';
+import {
+  computePooledNodeCount,
+  formatSubscriptionHeaderSummary,
+  isSubscriptionEnabledInPool,
+  resolveEnabledSubscriptionIds
+} from '../main/ets/ui/proxy/SubscriptionSheetLogic';
+import {
+  clampPillYRatio,
+  formatPillLabel,
+  formatShortPillName,
+  PILL_SIDE_LEFT,
+  PILL_SIDE_RIGHT,
+  pillModeSubtitle,
+  snapPillSide
+} from '../main/ets/ui/shell/EdgeControlPill';
+import {
+  computeStickyRescheduleDelayMs,
+  isStrictLandingChainName,
+  pickSelectorGroupForNode,
+  resolveChainedSelectionTarget,
+  SELECTION_BUSY_ERROR,
+  SelectorGroupInfo
+} from '../main/ets/proxy/core/ProxyManager';
+import { buildChainedPool } from '../main/ets/proxy/chain/ChainBuilder';
+import { ChainBuildOutput, parseStructuredName } from '../main/ets/proxy/chain/ChainModel';
+
+// ---------------------------------------------------------------- fixtures
+
+function makeSub(id: string, name: string, nodeCount: number,
+  enabled: boolean): SubscriptionRecord {
+  const record: SubscriptionRecord = {
+    id: id,
+    name: name,
+    url: 'https://airport.example.com/sub?token=secret',
+    updatedAt: 1000,
+    nodeCount: nodeCount,
+    updateIntervalHours: 24,
+    active: false,
+    enabled: enabled
+  };
+  return record;
+}
+
+function makeNode(name: string, server: string, airport: string): ProxyNode {
+  const node: ProxyNode = {
+    name: name,
+    type: 'vless',
+    server: server,
+    port: 443,
+    lines: [
+      '- name: ' + name,
+      '  type: vless',
+      '  server: ' + server,
+      '  port: 443',
+      '  uuid: 00000000-0000-4000-8000-000000000000',
+      '  tls: true'
+    ],
+    airport: airport,
+    regionCode: '',
+    regionLabel: '',
+    regionTier: RegionTier.UNKNOWN,
+    isNativeTag: false,
+    delayMs: 0,
+    alive: true
+  };
+  return node;
+}
+
+function landingExit(name: string): LandingExitConfig {
+  const landing: LandingExitConfig = {
+    enabled: true,
+    name: name,
+    protocol: LandingProtocol.HTTP,
+    server: 'exit.example.test',
+    port: 8080,
+    username: 'muse',
+    passwordEncrypted: 'vault://cipher-payload',
+    uuidOrSecretEncrypted: '',
+    sni: '',
+    skipCertVerify: false
+  };
+  return landing;
+}
+
+function chainConfig(landingName: string, poolSize: number): ChainAdvancedConfig {
+  const config: ChainAdvancedConfig = {
+    enabled: true,
+    transitMode: TransitSelectionMode.AUTO_FALLBACK_POOL,
+    pinnedTransitNode: '',
+    landing: landingExit(landingName),
+    probeTransitSeparately: true,
+    consecutiveFailThreshold: 3,
+    switchCooldownSeconds: 1800,
+    fallbackPoolSize: poolSize,
+    maxSlotsPerSharedHost: 4,
+    strictProtocolGate: true,
+    rejectOverseasQuic: true,
+    bypassAirportDomains: true
+  };
+  return config;
+}
+
+function selectorGroup(name: string, type: string,
+  members: Array<string>): SelectorGroupInfo {
+  const group: SelectorGroupInfo = {
+    name: name,
+    type: type,
+    members: members
+  };
+  return group;
+}
+
+export default function iteration10IntegrationTest() {
+  describe('iteration10Integration', () => {
+    // ------------------------------------------------------------------
+    // Subscription sheet pool logic
+    // ------------------------------------------------------------------
+    describe('subscriptionSheetLogic', () => {
+      const subs: Array<SubscriptionRecord> = [
+        makeSub('a', '机场 A', 4, true),
+        makeSub('b', '机场 B', 3, false)
+      ];
+
+      it('emptySelectionMeansAllForBackwardCompatibility', 0, () => {
+        const resolved: Array<string> = resolveEnabledSubscriptionIds(subs, []);
+        expect(resolved.length).assertEqual(2);
+        expect(resolved[0]).assertEqual('a');
+        expect(resolved[1]).assertEqual('b');
+      });
+
+      it('explicitSelectionIsFilteredToExistingIds', 0, () => {
+        const resolved: Array<string> = resolveEnabledSubscriptionIds(subs, ['b', 'ghost']);
+        expect(resolved.length).assertEqual(1);
+        expect(resolved[0]).assertEqual('b');
+        expect(isSubscriptionEnabledInPool('b', subs, ['b'])).assertTrue();
+        expect(isSubscriptionEnabledInPool('a', subs, ['b'])).assertFalse();
+      });
+
+      it('pooledNodeCountUsesEnabledOnly', 0, () => {
+        expect(computePooledNodeCount(subs, [])).assertEqual(7);
+        expect(computePooledNodeCount(subs, ['a'])).assertEqual(4);
+        expect(computePooledNodeCount(subs, ['b'])).assertEqual(3);
+        // An authoritative empty selection (all toggled off) is NOT default-all.
+        expect(computePooledNodeCount(subs, [], false)).assertEqual(0);
+      });
+
+      it('chainedHeaderReportsEnabledRatioAndPooledNodes', 0, () => {
+        expect(formatSubscriptionHeaderSummary(true, subs, ['a'], 'a'))
+          .assertEqual('链式前置池 · 已启用 1/2 个订阅 · 共 4 节点');
+        expect(formatSubscriptionHeaderSummary(true, subs, [], 'a'))
+          .assertEqual('链式前置池 · 已启用 2/2 个订阅 · 共 7 节点');
+        expect(formatSubscriptionHeaderSummary(true, subs, [], 'a', false))
+          .assertEqual('链式前置池 · 已启用 0/2 个订阅 · 共 0 节点');
+      });
+
+      it('standardHeaderShowsTheSingleActiveSubscription', 0, () => {
+        expect(formatSubscriptionHeaderSummary(false, subs, ['a'], 'a'))
+          .assertEqual('普通代理 · 单选 1 个订阅（当前 4 节点）');
+        expect(formatSubscriptionHeaderSummary(false, subs, [], 'b'))
+          .assertEqual('普通代理 · 单选 1 个订阅（当前 3 节点）');
+      });
+    });
+
+    // ------------------------------------------------------------------
+    // Edge capsule helpers
+    // ------------------------------------------------------------------
+    describe('edgeControlPillHelpers', () => {
+      it('clampPillYRatioKeepsTheSafeBand', 0, () => {
+        expect(clampPillYRatio(0.24)).assertEqual(0.24);
+        expect(clampPillYRatio(-2)).assertEqual(0.10);
+        expect(clampPillYRatio(9)).assertEqual(0.84);
+        expect(clampPillYRatio(NaN)).assertEqual(0.24);
+      });
+
+      it('snapPillSideUsesThePillCenter', 0, () => {
+        expect(snapPillSide(100, 400)).assertEqual(PILL_SIDE_LEFT);
+        expect(snapPillSide(300, 400)).assertEqual(PILL_SIDE_RIGHT);
+        // Exactly on the midpoint docks right (>= half).
+        expect(snapPillSide(200, 400)).assertEqual(PILL_SIDE_RIGHT);
+        expect(snapPillSide(NaN, 400)).assertEqual(PILL_SIDE_RIGHT);
+      });
+
+      it('incognitoPillLabelIsLocalized', 0, () => {
+        // D5: the ephemeral profile is internally named `Incognito · US`, so
+        // the explicit flag is what yields the localized 无痕 label.
+        expect(formatPillLabel('IG', 'Incognito · US', true)).assertEqual('无痕');
+        expect(formatPillLabel('M1', 'Muse · US-1', false)).assertEqual('Muse 1');
+        expect(formatShortPillName('IG', 'Incognito · US')).assertEqual('Incognito');
+      });
+
+      it('modeSubtitleCarriesNoLatency', 0, () => {
+        const chained: string = pillModeSubtitle(ProxyMode.CHAINED);
+        const standard: string = pillModeSubtitle(ProxyMode.STANDARD);
+        const direct: string = pillModeSubtitle(ProxyMode.DIRECT);
+        expect(chained).assertEqual('链式');
+        expect(standard).assertEqual('普通');
+        expect(direct).assertEqual('直连');
+        expect(chained.indexOf('ms') < 0).assertTrue();
+        expect(standard.indexOf('ms') < 0).assertTrue();
+        expect(direct.indexOf('ms') < 0).assertTrue();
+      });
+    });
+
+    // ------------------------------------------------------------------
+    // Standard-mode Selector discovery (stale activeGroup)
+    // ------------------------------------------------------------------
+    describe('standardSelectorDiscovery', () => {
+      const groups: Array<SelectorGroupInfo> = [
+        selectorGroup('Muse · 自动选择', 'URLTest', ['🇺🇸 US 01']),
+        selectorGroup('Muse · 出口', 'Selector', ['DIRECT', '🇺🇸 US 01']),
+        selectorGroup('自动容灾优选', 'Selector', ['落地出口 | A | 🇺🇸 US 01'])
+      ];
+
+      it('stalePreferredGroupFallsBackToTheRealSelector', 0, () => {
+        // The remembered activeGroup after a mode toggle is the chained exit
+        // group, which does not exist / list the node in standard mode.
+        const hit = pickSelectorGroupForNode(groups, '🇺🇸 US 01', 'Muse · 链式出口');
+        expect(hit !== null).assertTrue();
+        expect(hit!.group).assertEqual('Muse · 出口');
+        expect(hit!.node).assertEqual('🇺🇸 US 01');
+      });
+
+      it('preferredSelectorWinsWhenItContainsTheNode', 0, () => {
+        const hit = pickSelectorGroupForNode(groups, '落地出口 | A | 🇺🇸 US 01', '自动容灾优选');
+        expect(hit !== null).assertTrue();
+        expect(hit!.group).assertEqual('自动容灾优选');
+      });
+
+      it('unicodeEscapedMemberMatchesTheRawName', 0, () => {
+        const escaped: string = '\\U0001F1FA\\U0001F1F8 US 01';
+        const hit = pickSelectorGroupForNode(groups, escaped, '');
+        expect(hit !== null).assertTrue();
+        expect(hit!.group).assertEqual('Muse · 出口');
+        expect(hit!.node).assertEqual('🇺🇸 US 01');
+      });
+
+      it('nonSelectorGroupsAndUnknownNodesAreIgnored', 0, () => {
+        expect(pickSelectorGroupForNode(groups, 'ghost-node', '')).assertNull();
+        expect(pickSelectorGroupForNode(groups, '', 'Muse · 出口')).assertNull();
+      });
+
+      it('busyReasonIsConcreteChinese', 0, () => {
+        expect(SELECTION_BUSY_ERROR).assertEqual('正在测速或切换中，请稍候再试');
+      });
+    });
+
+    // ------------------------------------------------------------------
+    // Chained outside-pool rebuild (STRICT 2-hop, never 1-hop)
+    // ------------------------------------------------------------------
+    describe('chainedOutsidePoolRebuild', () => {
+      it('strictLandingChainDetectorRejectsPlainAndTransitNames', 0, () => {
+        expect(isStrictLandingChainName('落地出口 | A | US 01')).assertTrue();
+        expect(isStrictLandingChainName('自建落地 | A | US 01')).assertTrue();
+        expect(isStrictLandingChainName('US 01')).assertFalse();
+        expect(isStrictLandingChainName('前置 | A | US 01')).assertFalse();
+        expect(isStrictLandingChainName('')).assertFalse();
+      });
+
+      it('mintsAndMatchesTheConfiguredLandingRole', 0, () => {
+        const nodes: Array<ProxyNode> = [makeNode('DE 01', 'de1.alpha.test', '机场A')];
+        const members: Array<string> = ['自建落地 | 机场A | DE 01'];
+        expect(resolveChainedSelectionTarget('DE 01', members, nodes, '自建落地'))
+          .assertEqual('自建落地 | 机场A | DE 01');
+        // Outside the live pool still resolves to '' — the caller must never
+        // fall back to a plain 1-hop PUT.
+        expect(resolveChainedSelectionTarget('DE 01', [], nodes, '自建落地')).assertEqual('');
+        expect(resolveChainedSelectionTarget('ghost', members, nodes, '自建落地'))
+          .assertEqual('');
+      });
+
+      it('preferredNodeIsForcedIntoTheCappedPoolAsA2HopChain', 0, () => {
+        const candidates: Array<ProxyNode> = [
+          makeNode('HK 01', 'hk1.alpha.test', '机场A'),
+          makeNode('JP 01', 'jp1.alpha.test', '机场B'),
+          makeNode('SG 01', 'sg1.alpha.test', '机场C'),
+          makeNode('DE 01', 'de1.alpha.test', '机场A')
+        ];
+        const health: Map<string, number> = new Map<string, number>();
+        health.set('HK 01', 10);
+        health.set('JP 01', 20);
+        health.set('SG 01', 30);
+        // The preferred node would normally be truncated out of a 2-slot pool.
+        health.set('DE 01', 999999);
+        const output: ChainBuildOutput = buildChainedPool(candidates,
+          chainConfig('自建落地', 2), 'secret', health, new Set<string>(), '', 'DE 01');
+        expect(output.fallbackMembers.length).assertEqual(2);
+        const expected: string = '自建落地 | 机场A | DE 01';
+        expect(output.fallbackMembers.indexOf(expected) >= 0).assertTrue();
+        // STRICT 2-hop: the member is a landing chain, never the plain node.
+        expect(output.fallbackMembers.indexOf('DE 01') < 0).assertTrue();
+        const parsed = parseStructuredName(expected);
+        expect(parsed.role).assertEqual('landing');
+        expect(parsed.airport).assertEqual('机场A');
+        expect(parsed.label).assertEqual('DE 01');
+      });
+    });
+
+    // ------------------------------------------------------------------
+    // Fast failover heartbeat integration
+    // ------------------------------------------------------------------
+    describe('fastFailoverHeartbeatIntegration', () => {
+      it('healthyUsesTheConfiguredInterval', 0, () => {
+        expect(computeStickyRescheduleDelayMs(60, 0, true)).assertEqual(60000);
+        expect(computeStickyRescheduleDelayMs(180, 0, true)).assertEqual(180000);
+      });
+
+      it('firstFailureSchedulesThe10sBurst', 0, () => {
+        expect(computeStickyRescheduleDelayMs(60, 1, true)).assertEqual(10000);
+        expect(computeStickyRescheduleDelayMs(60, 3, true)).assertEqual(10000);
+        // Background healthy cadence floors at 90 s, but a live failure still
+        // gets the fast 10 s confirmation burst.
+        expect(computeStickyRescheduleDelayMs(90, 1, true)).assertEqual(10000);
+      });
+
+      it('recoveryRelaxesImmediately', 0, () => {
+        expect(computeStickyRescheduleDelayMs(60, 0, true)).assertEqual(60000);
+      });
+
+      it('offlineNeverBursts', 0, () => {
+        expect(computeStickyRescheduleDelayMs(60, 2, false)).assertEqual(60000);
+        expect(computeStickyRescheduleDelayMs(90, 2, false)).assertEqual(90000);
+      });
+
+      it('nonFiniteStreakIsSafe', 0, () => {
+        expect(computeStickyRescheduleDelayMs(60, NaN, true)).assertEqual(60000);
+      });
+    });
+  });
+}

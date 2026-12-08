@@ -27,6 +27,12 @@ export const SCREEN_HEIGHT_VP: string = 'core.screen.heightVp';
 /** Floating-action-button top offset in vp (UI helper, Phase 2). */
 export const FAB_TOP_VP: string = 'core.fab.topVp';
 
+/** Edge pill docked side (`left` | `right`, persisted string, default right). */
+export const EDGE_PILL_SIDE: string = 'ui.edge_pill.side';
+
+/** Edge pill vertical ratio (0.10..0.84, persisted number, default 0.24). */
+export const EDGE_PILL_Y_RATIO: string = 'ui.edge_pill.y_ratio';
+
 // ==================== AppStorage: theme & deep link ====================
 
 /** Whether the system/app is in dark mode. */

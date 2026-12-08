@@ -285,6 +285,8 @@ export struct ProxyTabView {
   // ---- data ---------------------------------------------------------------
   @Prop snapshot: ProxySnapshot = defaultSnapshot();
   @Prop subscriptions: Array<SubscriptionRecord> = [];
+  /** IDs of subscriptions currently inside the chained transit pool. */
+  @Prop enabledSubscriptionIds: Array<string> = [];
   @Prop activeSubscriptionName: string = '';
   @Prop activeSubscriptionNodeCount: number = 0;
   @Prop batchTesting: boolean = false;
@@ -351,18 +353,63 @@ export struct ProxyTabView {
   /** 自动优选巡检 expanded? Collapsed by default (one calm line). */
   @State private scheduleExpanded: boolean = false;
 
+  /** Enabled subscriptions in the chained pool (empty host list = all). */
+  private enabledSubscriptionCount(): number {
+    if (this.enabledSubscriptionIds.length === 0) {
+      return this.subscriptions.length;
+    }
+    let count: number = 0;
+    for (let i = 0; i < this.subscriptions.length; i++) {
+      if (this.enabledSubscriptionIds.indexOf(this.subscriptions[i].id) >= 0) {
+        count++;
+      }
+    }
+    return count;
+  }
+
   /**
-   * Subscription bar title. When several airports are loaded, spell out that
-   * the active one is part of a larger merged pool (e.g. `A 等 3 订阅`).
+   * Subscription bar title, mode-aware:
+   *  - STANDARD: the single active subscription only (`<name>`);
+   *  - CHAINED: the enabled-pool summary — `<name> 等 X 订阅` when the whole
+   *    registry is enabled, else `已启用 X/Y 订阅` with the REAL enabled count.
    */
   private subscriptionDisplayName(): string {
-    if (this.activeSubscriptionName.length === 0) {
-      return '未设置订阅';
+    if (this.isChainedMode) {
+      if (this.subscriptions.length === 0) {
+        return '未设置订阅';
+      }
+      const enabled: number = this.enabledSubscriptionCount();
+      if (enabled === this.subscriptions.length) {
+        if (this.subscriptions.length === 1) {
+          return this.subscriptions[0].name;
+        }
+        const lead: string = this.activeSubscriptionName.length > 0
+          ? this.activeSubscriptionName : this.subscriptions[0].name;
+        return lead + ' 等 ' + enabled.toString() + ' 订阅';
+      }
+      return '已启用 ' + enabled.toString() + '/'
+        + this.subscriptions.length.toString() + ' 订阅';
     }
-    if (this.subscriptions.length > 1) {
-      return this.activeSubscriptionName + ' 等 ' + this.subscriptions.length.toString() + ' 订阅';
+    return this.activeSubscriptionName.length > 0 ? this.activeSubscriptionName : '未设置订阅';
+  }
+
+  /** Node count for the bar: chained = enabled-pool sum, else active sub. */
+  private subscriptionNodeCount(): number {
+    if (!this.isChainedMode) {
+      return this.activeSubscriptionNodeCount;
     }
-    return this.activeSubscriptionName;
+    if (this.subscriptions.length === 0) {
+      return this.activeSubscriptionNodeCount;
+    }
+    let total: number = 0;
+    for (let i = 0; i < this.subscriptions.length; i++) {
+      const record: SubscriptionRecord = this.subscriptions[i];
+      if (this.enabledSubscriptionIds.length === 0 ||
+        this.enabledSubscriptionIds.indexOf(record.id) >= 0) {
+        total += record.nodeCount;
+      }
+    }
+    return total > 0 ? total : this.activeSubscriptionNodeCount;
   }
 
   /** In-flight caption: live batch-test progress, else auto-select. */
@@ -548,7 +595,7 @@ export struct ProxyTabView {
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
-      Text(this.activeSubscriptionNodeCount.toString() + ' 节点')
+      Text('· ' + this.subscriptionNodeCount().toString() + ' 节点')
         .fontSize(11)
         .fontColor(ProxyUiColors.textSecondary(this.darkMode))
         .maxLines(1)
@@ -571,7 +618,7 @@ export struct ProxyTabView {
     .backgroundColor(ProxyUiColors.card(this.darkMode))
     .alignItems(VerticalAlign.Center)
     .accessibilityText('订阅栏，' + this.subscriptionDisplayName() + '，'
-      + this.activeSubscriptionNodeCount.toString() + '个节点')
+      + this.subscriptionNodeCount().toString() + '个节点')
   }
 
   @Builder

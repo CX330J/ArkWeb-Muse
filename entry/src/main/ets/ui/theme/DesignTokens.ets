@@ -40,7 +40,8 @@ const LIGHT_PALETTE: Palette = {
   accent: '#0A59F7',
   success: '#16A34A',
   warning: '#D97706',
-  danger: '#DC2626',
+  // #DC2626 on dangerSoft / chipRest measured ~4.2:1; #B91C1C clears AA.
+  danger: '#B91C1C',
   pillBg: '#FAFFFFFF'
 };
 

@@ -292,16 +292,18 @@ struct Index {
           activeProfileBadge: this.ui.activeProfile.badgeText,
           activeProfileName: this.ui.activeProfile.name,
           activeProfileAccent: this.ui.activeProfile.accentColor,
+          isIncognito: this.ui.activeProfile.isIncognito,
           proxyState: this.ui.proxySnapshot.state,
           proxyMode: this.ui.proxySnapshot.mode,
-          activeDelayMs: this.ui.proxySnapshot.activeDelayMs,
           isDark: this.isDark,
           topInsetVp: this.topInsetVp,
           bottomInsetVp: this.bottomInsetVp,
           screenHeightVp: this.screenHeightVp,
-          initialTopVp: this.ui.fabTopVp,
-          onPositionCommitted: (topVp: number): void => {
-            this.coordinator.persistFabTopVp(topVp);
+          screenWidthVp: this.screenWidthVp,
+          initialSide: this.ui.edgePillSide,
+          initialYRatio: this.ui.edgePillYRatio,
+          onPositionCommitted: (side: string, yRatio: number): void => {
+            this.coordinator.persistEdgePillPosition(side, yRatio);
           },
           onOpenHub: (): void => { this.hubVisible = true; }
         })

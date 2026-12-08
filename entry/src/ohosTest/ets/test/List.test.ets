@@ -16,6 +16,9 @@ import iteration3PerfUxTest from './Iteration3PerfUx.test';
 import dualModeAndMultiPoolE2ETest from './DualModeAndMultiPoolE2E.test';
 import iteration9UpgradeTest from './Iteration9Upgrade.test';
 import subscriptionModePoolTest from './SubscriptionModePool.test';
+import fastFailoverPolicyTest from './FastFailoverPolicy.test';
+import compactNetworkCardTest from './CompactNetworkCard.test';
+import iteration10IntegrationTest from './Iteration10Integration.test';
 
 export default function testsuite() {
   abilityTest();
@@ -35,4 +38,7 @@ export default function testsuite() {
   dualModeAndMultiPoolE2ETest();
   iteration9UpgradeTest();
   subscriptionModePoolTest();
+  fastFailoverPolicyTest();
+  compactNetworkCardTest();
+  iteration10IntegrationTest();
 }

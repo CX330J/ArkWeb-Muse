@@ -365,7 +365,7 @@ function pushInlineMember(out: Array<string>, raw: string): void {
  *
  * QUOTE-AWARE: a comma inside a double- or single-quoted scalar is DATA, not
  * a separator — airport names routinely look like
- * `"Webshare | ExampleAirport | US, Los Angeles"`. A naive `body.split(',')` would cut
+ * `"落地出口 | ExampleAirport | US, Los Angeles"`. A naive `body.split(',')` would cut
  * that member in half and silently misroute the group.
  */
 function splitInlineMembers(body: string): Array<string> {

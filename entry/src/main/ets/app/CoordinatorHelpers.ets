@@ -237,7 +237,7 @@ export interface ManualProxyRequirement {
 /**
  * Resolve the fall-through (automation KEEP / disabled) saved-setting policy.
  *
- * STRICT WEBSHARE CHAIN healing: an enabled proxy whose persisted mode is a
+ * STRICT chained exit healing: an enabled proxy whose persisted mode is a
  * legacy DIRECT but whose chain is enabled is STILL required and boots
  * CHAINED — the old disableInternal bug must never downgrade the chain to a
  * plain 1-hop airport exit (or to direct).
@@ -374,9 +374,13 @@ export function subscriptionsSignature(records: Array<SubscriptionRecord>,
   let signature: string = activeId + '|' + records.length.toString();
   for (let i = 0; i < records.length; i++) {
     const record: SubscriptionRecord = records[i];
+    // Chained-pool membership is user-visible (pool bar + toggles), so an
+    // enabled-flag flip MUST invalidate the stable subscription projection.
+    const enabledFlag: string = record.enabled !== false ? '1' : '0';
     signature = signature + '|' + record.id + ':' + record.name + ':'
       + record.updatedAt.toString() + ':' + record.nodeCount.toString() + ':'
-      + record.updateIntervalHours.toString() + ':' + (record.active ? '1' : '0');
+      + record.updateIntervalHours.toString() + ':' + (record.active ? '1' : '0') + ':'
+      + enabledFlag;
   }
   return signature;
 }
@@ -416,7 +420,11 @@ export interface ProxyUiPublishSignals {
   state: ProxyRuntimeState;
   mode: ProxyMode;
   activeNode: string;
-  activeDelayMs: number;
+  /**
+   * NOTE: latency is deliberately NOT a signal. The edge capsule renders no
+   * delay text, so a heartbeat latency tick must never repaint it while the
+   * hub is closed (the open hub refreshes on demand).
+   */
   verifiedExitReady: boolean;
   lastError: string;
   gateReady: boolean;
@@ -424,9 +432,6 @@ export interface ProxyUiPublishSignals {
   gateError: string;
   /** Native callers (context menu image save) read this fail-closed flag. */
   proxyRequired: boolean;
-  nodes: Array<ProxyNode>;
-  subscriptions: Array<SubscriptionRecord>;
-  chainedEligibleNames: Array<string>;
   autoSelecting: boolean;
   batchTesting: boolean;
   pingingNodeName: string;
@@ -438,16 +443,12 @@ export function shouldPublishWhileHubHidden(previous: ProxyUiPublishSignals,
   return previous.state !== next.state
     || previous.mode !== next.mode
     || previous.activeNode !== next.activeNode
-    || previous.activeDelayMs !== next.activeDelayMs
     || previous.verifiedExitReady !== next.verifiedExitReady
     || previous.lastError !== next.lastError
     || previous.gateReady !== next.gateReady
     || previous.gateStatusText !== next.gateStatusText
     || previous.gateError !== next.gateError
     || previous.proxyRequired !== next.proxyRequired
-    || previous.nodes !== next.nodes
-    || previous.subscriptions !== next.subscriptions
-    || previous.chainedEligibleNames !== next.chainedEligibleNames
     || previous.autoSelecting !== next.autoSelecting
     || previous.batchTesting !== next.batchTesting
     || previous.pingingNodeName !== next.pingingNodeName;

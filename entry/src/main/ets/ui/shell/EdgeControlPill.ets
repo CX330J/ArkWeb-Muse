@@ -38,10 +38,6 @@ const PILL_EXPANDED_MAX_WIDTH_VP: number = 140;
 const PILL_COLLAPSED_HEIGHT_VP: number = 38;
 /** Expanded pill height (vp). */
 const PILL_EXPANDED_HEIGHT_VP: number = 42;
-/** Corner radius of the expanded pill's left edge (vp). */
-const PILL_EXPANDED_RADIUS_VP: number = 21;
-/** Corner radius of the collapsed pill's left edge (vp). */
-const PILL_COLLAPSED_RADIUS_VP: number = 19;
 /** Maximum characters shown for a user-renamed pill label. */
 const PILL_NAME_MAX_CHARS: number = 10;
 /** Account badge diameter (vp). */
@@ -55,11 +51,20 @@ const AUTO_COLLAPSE_MS: number = 3500;
 /** Expand / collapse animation duration (ms). */
 const PILL_ANIM_MS: number = 180;
 /**
- * Vertical pan recognition threshold (vp). A normal tap moves the finger by
- * only 1–3vp, so a 12vp gate keeps the tap recognizer out of the pan gesture
- * arena entirely — taps resolve on touch-up with zero disambiguation delay.
+ * Pan recognition threshold (vp). 4vp keeps free X/Y dragging snappy while a
+ * normal tap (1–3vp of finger travel) still resolves on touch-up.
  */
-const PILL_PAN_DISTANCE_VP: number = 12;
+const PILL_PAN_DISTANCE_VP: number = 4;
+
+/** Docked sides. */
+export const PILL_SIDE_LEFT: string = 'left';
+export const PILL_SIDE_RIGHT: string = 'right';
+/** Vertical ratio band: never under the status bar / home indicator. */
+export const PILL_Y_RATIO_MIN: number = 0.10;
+export const PILL_Y_RATIO_MAX: number = 0.84;
+export const PILL_Y_RATIO_DEFAULT: number = 0.24;
+/** Docked capsule corner radius (vp). */
+const PILL_DOCK_RADIUS_VP: number = 20;
 
 /**
  * Returns the slot digits when the badge is exactly "M" + digits
@@ -116,6 +121,54 @@ export function formatShortPillName(badge: string, fullName: string): string {
     return badge.trim();
   }
   return truncatePillName(trimmedName);
+}
+
+/**
+ * Expanded-capsule account label. The incognito session is EPHEMERAL and
+ * named `Incognito · US` internally, so the explicit `isIncognito` flag is
+ * the only reliable source for the localized `无痕` label (defect D5).
+ */
+export function formatPillLabel(badge: string, fullName: string, isIncognito: boolean): string {
+  if (isIncognito) {
+    return '无痕';
+  }
+  return formatShortPillName(badge, fullName);
+}
+
+/** Short mode subtitle: `链式` / `普通` / `直连` — never a latency value. */
+export function pillModeSubtitle(mode: ProxyMode): string {
+  if (mode === ProxyMode.CHAINED) {
+    return '链式';
+  }
+  if (mode === ProxyMode.STANDARD) {
+    return '普通';
+  }
+  return '直连';
+}
+
+/** Clamp a persisted / dragged vertical ratio into the safe band. */
+export function clampPillYRatio(value: number): number {
+  if (!Number.isFinite(value)) {
+    return PILL_Y_RATIO_DEFAULT;
+  }
+  if (value < PILL_Y_RATIO_MIN) {
+    return PILL_Y_RATIO_MIN;
+  }
+  if (value > PILL_Y_RATIO_MAX) {
+    return PILL_Y_RATIO_MAX;
+  }
+  return value;
+}
+
+/**
+ * Snap the capsule to the nearest horizontal edge from its live CENTER.
+ * `centerX < screenWidth / 2` docks LEFT, otherwise RIGHT.
+ */
+export function snapPillSide(centerX: number, screenWidthVp: number): string {
+  if (!Number.isFinite(centerX) || !Number.isFinite(screenWidthVp) || screenWidthVp <= 0) {
+    return PILL_SIDE_RIGHT;
+  }
+  return centerX < screenWidthVp / 2 ? PILL_SIDE_LEFT : PILL_SIDE_RIGHT;
 }
 
 /**
@@ -207,8 +260,8 @@ export struct EdgeControlPill {
   @Prop proxyState: ProxyRuntimeState = ProxyRuntimeState.IDLE;
   /** Live proxy routing mode. */
   @Prop proxyMode: ProxyMode = ProxyMode.DIRECT;
-  /** Measured delay of the active route (ms). */
-  @Prop activeDelayMs: number = 0;
+  /** True for the ephemeral incognito session (localized `无痕` label). */
+  @Prop isIncognito: boolean = false;
   /** Current color mode. */
   @Prop isDark: boolean = false;
   /** Top safe-area inset (vp). Fold/unfold changes re-clamp the pill. */
@@ -217,30 +270,60 @@ export struct EdgeControlPill {
   @Prop @Watch('reclampForBounds') bottomInsetVp: number = 0;
   /** Full screen height (vp). Rotation / resize re-clamps the pill. */
   @Prop @Watch('reclampForBounds') screenHeightVp: number = 0;
-  /** Persisted top position from the last cold start (vp). */
-  @Prop @Watch('onInitialTopChanged') initialTopVp: number = 120;
+  /** Full screen width (vp) — the horizontal snap midpoint. */
+  @Prop @Watch('reclampForBounds') screenWidthVp: number = 400;
+  /** Persisted dock side from the last cold start (`left` | `right`). */
+  @Prop @Watch('onInitialPositionChanged') initialSide: string = PILL_SIDE_RIGHT;
+  /** Persisted vertical ratio from the last cold start (0.10..0.84). */
+  @Prop @Watch('onInitialPositionChanged') initialYRatio: number = PILL_Y_RATIO_DEFAULT;
 
-  /** Called with the settled top position after a drag ends. */
-  onPositionCommitted: (newTopVp: number) => void = (newTopVp: number) => {
-  };
+  /** Called with the settled dock side + vertical ratio after a drag ends. */
+  onPositionCommitted: (side: string, yRatio: number) => void =
+    (side: string, yRatio: number) => {
+    };
   /** Called on the 2nd tap (expanded pill). */
   onOpenHub: () => void = () => {
   };
 
   @State private fabTopVp: number = 120;
+  /** Docked side (`left` | `right`). */
+  @State private dockSide: string = PILL_SIDE_RIGHT;
+  /** Live horizontal drag offset from the docked edge (vp). */
+  @State private dragDxVp: number = 0;
+  /** Measured capsule width for the horizontal center calculation (vp). */
+  @State private pillWidthVp: number = PILL_WIDTH_VP;
   /** False = 34vp ringed-badge handle, true = content-hugging summary pill. */
   @State private expanded: boolean = false;
 
   private dragStartTopVp: number = 120;
+  private dragStartSide: string = PILL_SIDE_RIGHT;
   private autoCollapseTimer: number = -1;
 
   aboutToAppear(): void {
-    this.fabTopVp = clampFabTop(this.initialTopVp, this.topInsetVp, this.bottomInsetVp,
-      this.screenHeightVp, PILL_HEIGHT_VP);
+    this.restorePersistedPosition();
   }
 
   aboutToDisappear(): void {
     this.clearAutoCollapse();
+  }
+
+  /** Restore the persisted dock side + vertical ratio (cold launch). */
+  private restorePersistedPosition(): void {
+    this.dockSide = this.initialSide === PILL_SIDE_LEFT ? PILL_SIDE_LEFT : PILL_SIDE_RIGHT;
+    this.dragDxVp = 0;
+    this.fabTopVp = this.clampTop(this.ratioToTop(this.initialYRatio));
+  }
+
+  /** Absolute pill top (vp) for a vertical ratio. */
+  private ratioToTop(yRatio: number): number {
+    const height: number = this.screenHeightVp > 0 ? this.screenHeightVp : 800;
+    return clampPillYRatio(yRatio) * height;
+  }
+
+  /** Clamp a pill top inside the visible safe area. */
+  private clampTop(top: number): number {
+    return clampFabTop(top, this.topInsetVp, this.bottomInsetVp,
+      this.screenHeightVp, PILL_HEIGHT_VP);
   }
 
   private palette(): Palette {
@@ -253,17 +336,51 @@ export struct EdgeControlPill {
    * off-screen between cold starts.
    */
   private reclampForBounds(): void {
-    this.fabTopVp = clampFabTop(this.fabTopVp, this.topInsetVp, this.bottomInsetVp,
-      this.screenHeightVp, PILL_HEIGHT_VP);
+    this.fabTopVp = this.clampTop(this.fabTopVp);
+    this.dragDxVp = 0;
   }
 
   /**
-   * Persisted position arrived asynchronously after mount (settings load):
+   * Persisted side/ratio arrived asynchronously after mount (settings load):
    * restore it immediately instead of waiting for the next drag.
    */
-  private onInitialTopChanged(): void {
-    this.fabTopVp = clampFabTop(this.initialTopVp, this.topInsetVp, this.bottomInsetVp,
-      this.screenHeightVp, PILL_HEIGHT_VP);
+  private onInitialPositionChanged(): void {
+    this.restorePersistedPosition();
+  }
+
+  /** Absolute position: right-docked uses 100% + right anchor, left uses 0. */
+  private dockPosition(): Position {
+    const x: Length = this.dockSide === PILL_SIDE_RIGHT ? '100%' : 0;
+    const position: Position = { x: x, y: this.fabTopVp };
+    return position;
+  }
+
+  /** Mirror the anchor so the capsule always hugs its docked edge. */
+  private dockAnchor(): Position {
+    const x: Length = this.dockSide === PILL_SIDE_RIGHT ? '100%' : 0;
+    const anchor: Position = { x: x, y: 0 };
+    return anchor;
+  }
+
+  /** Side-aware capsule corners: flat edge against the screen border. */
+  private capsuleRadius(): BorderRadiuses {
+    const radius: number = PILL_DOCK_RADIUS_VP;
+    if (this.dockSide === PILL_SIDE_LEFT) {
+      const left: BorderRadiuses = {
+        topLeft: 0,
+        bottomLeft: 0,
+        topRight: radius,
+        bottomRight: radius
+      };
+      return left;
+    }
+    const right: BorderRadiuses = {
+      topLeft: radius,
+      bottomLeft: radius,
+      topRight: 0,
+      bottomRight: 0
+    };
+    return right;
   }
 
   private pillSurfaceColor(): string {
@@ -352,29 +469,37 @@ export struct EdgeControlPill {
   build() {
     Stack({ alignContent: Alignment.Center }) {
       if (this.expanded) {
-        // Expanded: ringed badge + concise account name + route + chevron.
-        // No layoutWeight on the text column — the row hugs its content and
-        // the chevron sits 8vp after the text (no dead gap in between).
+        // Expanded: ringed badge + account name + mode (+ status dot). No
+        // latency value ever appears here, so heartbeat samples never repaint.
         Row({ space: 8 }) {
           this.badgeCircle()
           Column() {
-            Text(formatShortPillName(this.activeProfileBadge, this.activeProfileName))
+            Text(formatPillLabel(this.activeProfileBadge, this.activeProfileName,
+              this.isIncognito))
               .fontSize(12)
               .fontWeight(WEIGHT_SEMI)
               .lineHeight(16)
               .fontColor(this.palette().textPrimary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(pillRouteSummary(this.proxyState, this.proxyMode, this.activeDelayMs))
-              .fontSize(FONT_CAPTION)
-              .lineHeight(14)
-              .fontColor(this.palette().textSecondary)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Row({ space: 4 }) {
+              // Subtle state dot: amber starting, red error, slate idle.
+              Circle()
+                .width(5)
+                .height(5)
+                .fill(pillRingColor(this.proxyState, this.proxyMode))
+              Text(pillModeSubtitle(this.proxyMode))
+                .fontSize(FONT_CAPTION)
+                .lineHeight(14)
+                .fontColor(this.palette().textSecondary)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .alignItems(VerticalAlign.Center)
           }
           .alignItems(HorizontalAlign.Start)
 
-          Text('❯')
+          Text(this.dockSide === PILL_SIDE_LEFT ? '❮' : '❯')
             .fontSize(12)
             .fontWeight(WEIGHT_BOLD)
             .fontColor(this.palette().textMuted)
@@ -395,58 +520,74 @@ export struct EdgeControlPill {
       }
     }
     .height(this.expanded ? PILL_EXPANDED_HEIGHT_VP : PILL_COLLAPSED_HEIGHT_VP)
-    .borderRadius({
-      topLeft: this.expanded ? PILL_EXPANDED_RADIUS_VP : PILL_COLLAPSED_RADIUS_VP,
-      bottomLeft: this.expanded ? PILL_EXPANDED_RADIUS_VP : PILL_COLLAPSED_RADIUS_VP,
-      topRight: 0,
-      bottomRight: 0
-    })
+    .borderRadius(this.capsuleRadius())
     .backgroundColor(this.pillSurfaceColor())
     .border({
-      width: { left: 1, top: 1, bottom: 1, right: 0 },
+      width: this.dockSide === PILL_SIDE_LEFT
+        ? { left: 0, top: 1, bottom: 1, right: 1 }
+        : { left: 1, top: 1, bottom: 1, right: 0 },
       color: this.palette().border
     })
     .shadow({
       radius: 10,
       color: this.isDark ? '#66000000' : '#1F000000',
-      offsetX: -2,
+      offsetX: this.dockSide === PILL_SIDE_LEFT ? 2 : -2,
       offsetY: 2
     })
     // NOTE: no `.clip(true)` — clipping the capsule also clipped its drop
     // shadow, leaving a harsh square halo on the page background.
-    // Dock to the right edge regardless of parent alignment.
-    .position({ x: '100%', y: this.fabTopVp })
-    .markAnchor({ x: '100%', y: 0 })
+    // Dock to the persisted edge; the live drag offset rides on translate.
+    .position(this.dockPosition())
+    .markAnchor(this.dockAnchor())
+    .translate({ x: this.dragDxVp, y: 0 })
+    .onAreaChange((oldValue: Area, newValue: Area) => {
+      const width: number = Number(newValue.width);
+      if (Number.isFinite(width) && width > 0) {
+        this.pillWidthVp = width;
+      }
+    })
     // 1st tap expands; 2nd tap opens the Control Hub.
     .onClick(() => {
       this.handleTap();
     })
     .accessibilityText(this.expanded
       ? '控制悬浮条已展开，当前 ' +
-        formatShortPillName(this.activeProfileBadge, this.activeProfileName) + '，' +
-        pillRouteSummary(this.proxyState, this.proxyMode, this.activeDelayMs) +
-        '，再次点击打开控制中枢'
+        formatPillLabel(this.activeProfileBadge, this.activeProfileName, this.isIncognito) +
+        '，' + pillModeSubtitle(this.proxyMode) + '，再次点击打开控制中枢'
       : '控制悬浮条，当前 ' +
-        formatShortPillName(this.activeProfileBadge, this.activeProfileName) + '，' +
-        pillRouteSummary(this.proxyState, this.proxyMode, this.activeDelayMs) +
-        '，点击展开')
+        formatPillLabel(this.activeProfileBadge, this.activeProfileName, this.isIncognito) +
+        '，' + pillModeSubtitle(this.proxyMode) + '，点击展开')
     .gesture(
-      PanGesture({ direction: PanDirection.Vertical, distance: PILL_PAN_DISTANCE_VP })
+      PanGesture({ direction: PanDirection.All, distance: PILL_PAN_DISTANCE_VP })
         .onActionStart((event: GestureEvent) => {
           // A drag is user intent: cancel the pending auto-collapse so the
           // capsule never shrinks out from under the finger mid-drag.
           this.clearAutoCollapse();
           this.dragStartTopVp = this.fabTopVp;
+          this.dragStartSide = this.dockSide;
+          this.dragDxVp = 0;
         })
         .onActionUpdate((event: GestureEvent) => {
-          this.fabTopVp = clampFabTop(this.dragStartTopVp + event.offsetY, this.topInsetVp,
-            this.bottomInsetVp, this.screenHeightVp, PILL_HEIGHT_VP);
+          this.fabTopVp = this.clampTop(this.dragStartTopVp + event.offsetY);
+          this.dragDxVp = event.offsetX;
         })
         .onActionEnd((event: GestureEvent) => {
-          this.fabTopVp = clampFabTop(this.fabTopVp, this.topInsetVp, this.bottomInsetVp,
-            this.screenHeightVp, PILL_HEIGHT_VP);
-          // Persist the settled position across cold starts.
-          this.onPositionCommitted(this.fabTopVp);
+          const width: number = this.pillWidthVp > 0 ? this.pillWidthVp : PILL_WIDTH_VP;
+          const baseCenterX: number = this.dragStartSide === PILL_SIDE_LEFT
+            ? width / 2 : this.screenWidthVp - width / 2;
+          const nextSide: string = snapPillSide(baseCenterX + event.offsetX, this.screenWidthVp);
+          const nextTop: number = this.clampTop(this.fabTopVp);
+          const height: number = this.screenHeightVp > 0 ? this.screenHeightVp : 800;
+          const yRatio: number = clampPillYRatio(nextTop / height);
+          // Mirror smoothly into the chosen edge; persisted on commit.
+          this.getUIContext().animateTo({
+            curve: curves.responsiveSpringMotion()
+          }, () => {
+            this.dockSide = nextSide;
+            this.dragDxVp = 0;
+            this.fabTopVp = nextTop;
+          });
+          this.onPositionCommitted(nextSide, yRatio);
         })
     )
   }

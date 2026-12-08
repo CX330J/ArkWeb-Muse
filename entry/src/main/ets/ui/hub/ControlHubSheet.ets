@@ -222,6 +222,11 @@ export struct ControlHubSheet {
       .onClick(() => {
         if (enabled) {
           this.onNavCommand(cmd);
+          // D7: 回主页 must also dismiss the Control Hub so the user lands
+          // directly on muse.ai instead of staring at the still-open sheet.
+          if (cmd === WebNavCommand.HOME) {
+            this.onClose();
+          }
         }
       })
       .accessibilityText(labelText)

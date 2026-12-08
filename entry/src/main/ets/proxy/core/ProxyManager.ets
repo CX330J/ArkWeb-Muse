@@ -94,14 +94,20 @@ import {
 } from '../config/ConfigBuilder';
 import { CHAIN_PREFIX, GROUP_FALLBACK, resolveTransitNameForChain } from '../chain/ChainBuilder';
 import {
+  decodeYamlUnicodeEscapes,
   formatLandingChainName,
   isNearRegionLabel,
   LANDING_ROLE,
   NAME_DELIMITER,
+  normalizeLandingRoleName,
   parseStructuredName,
   StructuredNodeName,
   TRANSIT_ROLE
 } from '../chain/ChainModel';
+import {
+  computeNextHeartbeatDelayMs,
+  shouldUseFastBurst
+} from '../chain/FastFailoverPolicy';
 import {
   DEFAULT_MOBILE_STICKY_POLICY,
   InitialPickResult,
@@ -167,6 +173,11 @@ interface MihomoProxyInfo {
   history?: Array<MihomoProxyHistoryEntry>;
 }
 
+/** Subset of mihomo's `GET /proxies` response we consume. */
+interface MihomoProxiesResponse {
+  proxies: Record<string, MihomoProxyInfo>;
+}
+
 /** One concurrent probe result (input order kept for deterministic ties). */
 export interface NodeProbeOutcome {
   name: string;
@@ -184,7 +195,7 @@ interface AutoSelectPlan {
 interface ChainedSelectionTarget {
   /** Group that actually accepts the chain name (自动容灾优选 by default). */
   group: string;
-  /** Structured chain name (`Webshare | <airport> | <label>`). */
+  /** Structured chain name (`落地出口 | <airport> | <label>`). */
   node: string;
 }
 
@@ -539,11 +550,11 @@ export function prioritizeAutoSelectNodes(nodes: Array<ProxyNode>, cap: number):
 /**
  * Effective runtime mode for a config build.
  *
- * STRICT WEBSHARE CHAIN: when `chainAdvanced.enabled` is true the runtime is
+ * STRICT chained exit: when `chainAdvanced.enabled` is true the runtime is
  * ALWAYS chained, regardless of any legacy persisted mode. The old
  * `disableInternal()` used to overwrite `settings.mode = DIRECT`, which made
- * the next 开启代理 silently boot plain 1-hop airport nodes with no Webshare
- * landing chain. A DIRECT mode without the chain is normalized to STANDARD
+ * the next 开启代理 silently boot plain 1-hop airport nodes with no landing
+ * chain configured. A DIRECT mode without the chain is normalized to STANDARD
  * (a running proxy must always have a real routing mode).
  */
 export function resolveEffectiveProxyMode(snapshotMode: ProxyMode, chainEnabled: boolean,
@@ -568,6 +579,88 @@ export function chainedPoolStartError(enabledSubscriptionCount: number): string 
 }
 
 /**
+ * User-facing reason a manual tap cannot start because another lifecycle op
+ * (heartbeat probe, quick ping, batch test) still owns the kernel.
+ */
+export const SELECTION_BUSY_ERROR: string = '正在测速或切换中，请稍候再试';
+/** Cooperative wait before a tap gives up on a busy kernel (ms). */
+export const SELECTION_BUSY_WAIT_MS: number = 2500;
+/** Busy-flag poll cadence during that wait (ms). */
+export const SELECTION_BUSY_POLL_MS: number = 150;
+
+/**
+ * Delay until the next sticky heartbeat after one tick.
+ *
+ * Healthy (`failStreak === 0`) keeps the user's normal interval; the first
+ * failed active probe (and only while online) switches the very next delay to
+ * the 10 s fast-retry burst, so a dead node is confirmed in ~15–20 s. Offline
+ * is a transport handoff, not a node failure, so it never bursts.
+ */
+export function computeStickyRescheduleDelayMs(normalIntervalSec: number, failStreak: number,
+  online: boolean): number {
+  const streak: number = shouldUseFastBurst(failStreak, online) ? failStreak : 0;
+  return computeNextHeartbeatDelayMs(normalIntervalSec, streak);
+}
+
+/**
+ * One live controller group considered for a standard-mode selection.
+ * Built from `GET /proxies`; only `type === 'Selector'` groups accept PUT.
+ */
+export interface SelectorGroupInfo {
+  name: string;
+  type: string;
+  members: Array<string>;
+}
+
+/**
+ * Find the REAL Selector group + exact live member name for a tapped node.
+ *
+ * This is the standard-mode fallback when the remembered `activeGroup` is
+ * stale (mode toggle, config rebuild) or empty: the controller is the only
+ * source of truth for which Selector currently lists the node. Matching is
+ * exact OR YAML-Unicode-decoded, because airports ship the same label both
+ * raw and escaped. `preferredGroup` wins when it is itself a matching
+ * Selector; otherwise the first matching Selector is returned.
+ */
+export function pickSelectorGroupForNode(groups: Array<SelectorGroupInfo>, requested: string,
+  preferredGroup: string): ChainedSelectionTarget | null {
+  if (requested.length === 0) {
+    return null;
+  }
+  const decoded: string = decodeYamlUnicodeEscapes(requested);
+  let fallback: ChainedSelectionTarget | null = null;
+  for (let i = 0; i < groups.length; i++) {
+    const group: SelectorGroupInfo = groups[i];
+    if (group.type !== 'Selector') {
+      continue;
+    }
+    for (let j = 0; j < group.members.length; j++) {
+      const member: string = group.members[j];
+      if (member === requested || decodeYamlUnicodeEscapes(member) === decoded) {
+        const hit: ChainedSelectionTarget = { group: group.name, node: member };
+        if (group.name === preferredGroup) {
+          return hit;
+        }
+        if (fallback === null) {
+          fallback = hit;
+        }
+        break;
+      }
+    }
+  }
+  return fallback;
+}
+
+/**
+ * STRICT CHAIN invariant: a selection target must be a 2-hop landing chain
+ * (`<landing> | <airport> | <label>`), never a plain 1-hop subscription name.
+ */
+export function isStrictLandingChainName(raw: string): boolean {
+  const parsed: StructuredNodeName | null = parseChainNameParts(raw);
+  return parsed !== null && parsed.role === 'landing';
+}
+
+/**
  * Which subscription view a given runtime state renders.
  *
  * STANDARD always shows ONLY the single active subscription. CHAINED always
@@ -586,7 +679,7 @@ export function resolvePoolViewMode(mode: ProxyMode, chainConfigured: boolean): 
 }
 
 /**
- * Automation must never start plain 1-hop nodes while the Webshare chain is
+ * Automation must never start plain 1-hop nodes while the chained exit is
  * enabled: an ENABLE_STANDARD verdict is upgraded to ENABLE_CHAINED.
  */
 export function upgradeAutomationActionForChain(action: NetworkAutoAction,
@@ -612,7 +705,7 @@ export function isUsableChainInjection(chain: ChainConfigInjection | null): bool
 }
 
 /**
- * Keep only live landing-chain members (`Webshare | ...`, legacy `落地 | ...`)
+ * Keep only live landing-chain members (`落地出口 | ...`, legacy `落地 | ...`)
  * from a group member list. Plain 1-hop subscription names are dropped, so
  * chained auto-select can never probe or select a plain node.
  */
@@ -676,7 +769,7 @@ function chainLabelOfNode(node: ProxyNode): string {
 
 /**
  * Parse a LIVE chain/transit member name, tolerating labels that themselves
- * contain the ` | ` delimiter (`Webshare | 机场A | US | 01`).
+ * contain the ` | ` delimiter (`落地出口 | 机场A | US | 01`).
  *
  * `parseStructuredName` requires exactly three parts; `resolveTransitNameForChain`
  * already splits left-to-right for the same reason. Returns null for names
@@ -716,7 +809,7 @@ function parseChainNameParts(raw: string): StructuredNodeName | null {
 /**
  * Build the three lookup indexes ONCE per topology/UI pass. The loaded pool
  * carries PLAIN subscription node names, while mihomo groups carry structured
- * chain names (`Webshare | <airport> | <label>`); these indexes bridge the
+ * chain names (`落地出口 | <airport> | <label>`); these indexes bridge the
  * two without any O(n) scan per candidate.
  */
 export function buildNodeLookupIndexes(nodes: Array<ProxyNode>): NodeLookupIndexes {
@@ -777,12 +870,17 @@ export function resolveFrontNodeForCandidate(candidateName: string,
  * structured chain name that `自动容灾优选` actually contains.
  *
  * Returns the requested name when it already is a fallback member, the minted
- * `Webshare | <airport> | <label>` name when it resolves, or `''` when the
+ * `<landing> | <airport> | <label>` name when it resolves, or `''` when the
  * node is outside the live 60-slot chain pool (the caller must NOT send an
  * invalid `PUT` to `Muse · 链式出口`).
+ *
+ * `landingName` is the user's configured `landing.name` (default `落地出口`);
+ * passing it keeps minted names identical to the live pool even when the user
+ * renamed their landing exit.
  */
 export function resolveChainedSelectionTarget(requestedNode: string,
-  fallbackMembers: Array<string>, loadedNodes: Array<ProxyNode>): string {
+  fallbackMembers: Array<string>, loadedNodes: Array<ProxyNode>,
+  landingName: string = ''): string {
   if (requestedNode.length === 0 || fallbackMembers.length === 0) {
     return '';
   }
@@ -801,9 +899,9 @@ export function resolveChainedSelectionTarget(requestedNode: string,
   let chainName: string = '';
   if (node !== undefined) {
     label = chainLabelOfNode(node);
-    chainName = formatLandingChainName(chainAirportOfNode(node), label);
+    chainName = formatLandingChainName(chainAirportOfNode(node), label, landingName);
   } else if (requested !== null) {
-    chainName = formatLandingChainName(requested.airport, requested.label);
+    chainName = formatLandingChainName(requested.airport, requested.label, landingName);
   }
   if (chainName.length > 0 && fallbackMembers.indexOf(chainName) >= 0) {
     return chainName;
@@ -898,8 +996,10 @@ export class ProxyManagerImpl implements IProxyManager {
   /** Dual-URL probing, 3-round anti-flap, cooldown/quarantine, diversity. */
   private stickyHealth: StickyHealthController =
     new StickyHealthController(undefined, DEFAULT_MOBILE_STICKY_POLICY);
-  /** Heartbeat interval id (-1 = stopped). */
+  /** Pending heartbeat timeout id (-1 = none scheduled). */
   private stickyTimerId: number = -1;
+  /** True while the adaptive heartbeat loop owns scheduling. */
+  private stickyHeartbeatActive: boolean = false;
   /** Heartbeat counter driving the slower proactive/promotion cadence. */
   private stickyTickCount: number = 0;
   /** Group the sticky switch callback selects inside. */
@@ -926,6 +1026,11 @@ export class ProxyManagerImpl implements IProxyManager {
   private stickyTopologyNames: Set<string> = new Set<string>();
   /** Last live `自动容灾优选` landing-chain members (60-chain pool snapshot). */
   private liveChainMembers: Array<string> = [];
+  /**
+   * User-tapped transit that must stay inside the chained build even when it
+   * is outside the normal 60-slot pool (temporary preferred override).
+   */
+  private preferredChainNode: string = '';
 
   constructor(logger: ILogger | null) {
     this.logger = logger;
@@ -1118,7 +1223,7 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       // Live UI mode only: STOPPING the proxy must NEVER overwrite the
       // user's persisted mode. The old `saveMode(DIRECT)` here made the next
-      // 开启代理 boot plain 1-hop airport nodes instead of the Webshare chain.
+      // 开启代理 boot plain 1-hop airport nodes instead of the chained exit.
       this.mode = ProxyMode.DIRECT;
       this.publish(ProxyRuntimeState.IDLE, true);
     } catch (err) {
@@ -1278,8 +1383,13 @@ export class ProxyManagerImpl implements IProxyManager {
       this.logWarn('selectNode rejected builtin name: ' + node);
       return false;
     }
+    // A quick ping / heartbeat probe may own the kernel for a moment. Waiting
+    // cooperatively turns a silent `false` into a real tap that just works.
     if (this.busy) {
-      return false;
+      const cleared: boolean = await this.waitForSelectionIdle();
+      if (!cleared || this.busy) {
+        return this.rejectSelection(SELECTION_BUSY_ERROR);
+      }
     }
     this.busy = true;
     try {
@@ -1291,20 +1401,37 @@ export class ProxyManagerImpl implements IProxyManager {
           // NodeExplorer rows are PLAIN subscription names, but the chained
           // exit group only accepts groups and 自动容灾优选 only accepts
           // structured chain names: resolve the tap to its chain first.
-          const exitGroup: string = group.length > 0 ? group : this.snapshot.activeGroup;
+          let exitGroup: string = group.length > 0 ? group : this.snapshot.activeGroup;
           chainedTarget = await this.resolveChainedSelection(exitGroup, node);
           if (chainedTarget === null) {
-            // Outside the live 60-slot chain pool: never send an invalid PUT.
-            return false;
+            // Outside the live 60-slot chain pool. A node that DOES exist in
+            // the loaded subscription pool is dynamically rebuilt into the
+            // chained config as a temporary preferred transit — still a real
+            // 2-hop landing chain, NEVER a plain 1-hop node.
+            const canonical: string = this.findLoadedNodeName(node);
+            if (canonical.length === 0) {
+              // Not loaded at all: keep the concrete resolve error.
+              return false;
+            }
+            this.preferredChainNode = canonical;
+            this.logInfo('chained tap outside pool; rebuilding with preferred transit ' +
+              canonical);
+            const rebuilt: boolean = await this.rebuildChainedConfigForPreferredNode();
+            if (!rebuilt) {
+              return false;
+            }
+            exitGroup = this.snapshot.activeGroup.length > 0
+              ? this.snapshot.activeGroup : exitGroup;
+            chainedTarget = await this.resolveChainedSelection(exitGroup, canonical);
+            if (chainedTarget === null) {
+              return this.rejectSelection('链式候选池重建后仍未包含该节点: ' + node);
+            }
           }
           selectedGroup = chainedTarget.group;
           selectedNode = chainedTarget.node;
           const put: ControlResult = await this.putSelection(selectedGroup, selectedNode);
           if (!put.ok) {
-            this.lastError = '链式节点切换被内核拒绝: ' + selectedNode;
-            this.snapshot.lastError = this.lastError;
-            this.logWarn(this.lastError);
-            return false;
+            return this.rejectSelection('链式节点切换被内核拒绝: ' + selectedNode);
           }
           if (selectedGroup === GROUP_FALLBACK && exitGroup.length > 0 &&
             exitGroup !== GROUP_FALLBACK) {
@@ -1312,17 +1439,34 @@ export class ProxyManagerImpl implements IProxyManager {
             // the tap has no effect on the live route.
             const exitPut: ControlResult = await this.putSelection(exitGroup, GROUP_FALLBACK);
             if (!exitPut.ok) {
-              this.lastError = '链式出口无法切换到自动容灾优选组';
-              this.snapshot.lastError = this.lastError;
-              this.logWarn(this.lastError);
-              return false;
+              return this.rejectSelection('链式出口无法切换到自动容灾优选组');
             }
           }
         } else {
+          // STANDARD: the remembered activeGroup can be stale after a mode
+          // toggle or config rebuild, so a rejected PUT falls back to
+          // discovering the REAL Selector group that currently lists the node.
           const target: string = group.length > 0 ? group : node;
           const put: ControlResult = await this.putSelection(target, node);
           if (!put.ok) {
-            return false;
+            const discovered: ChainedSelectionTarget | null =
+              await this.discoverSelectorForNode(node);
+            if (discovered === null) {
+              return this.rejectSelection('未找到包含该节点的可选代理组: ' + node);
+            }
+            const retry: ControlResult =
+              await this.putSelection(discovered.group, discovered.node);
+            if (!retry.ok) {
+              return this.rejectSelection('节点切换被内核拒绝: ' + node);
+            }
+            selectedGroup = discovered.group;
+            selectedNode = discovered.node;
+            this.snapshot.activeGroup = discovered.group;
+            this.logInfo('standard select auto-discovered Selector group: ' +
+              discovered.group + ' -> ' + discovered.node);
+          } else {
+            selectedGroup = target;
+            selectedNode = node;
           }
         }
       }
@@ -1335,14 +1479,14 @@ export class ProxyManagerImpl implements IProxyManager {
           }
           await this.settings.saveGroupSelection(chainedTarget.group, chainedTarget.node);
         } else {
-          await this.settings.saveGroupSelection(group, node);
+          await this.settings.saveGroupSelection(selectedGroup, selectedNode);
         }
       }
       if (this.state === ProxyRuntimeState.RUNNING) {
         // ZERO-DISCONNECT: `PUT /proxies/<group>` only affects NEW connections;
         // the live muse.ai stream keeps its established sockets.
-        // Manual selection must also refresh the live snapshot: the UI delay
-        // pill and 链路检测 both read these fields.
+        // Manual selection must also refresh the live snapshot: the node list
+        // and 链路检测 both read these fields.
         const delay: number = await this.probeDelay(selectedNode);
         this.recordMeasuredDelay(selectedNode, delay);
         if (chainedTarget !== null && selectedNode !== node) {
@@ -1367,9 +1511,14 @@ export class ProxyManagerImpl implements IProxyManager {
         // In chained mode the switch target is 自动容灾优选 (the exit group does
         // not accept chain names), never the exit group itself.
         this.stickyTargetGroup = chainedTarget !== null
-          ? chainedTarget.group : (group.length > 0 ? group : this.snapshot.activeGroup);
+          ? chainedTarget.group
+          : (selectedGroup.length > 0 ? selectedGroup : this.snapshot.activeGroup);
         this.stickyHealth.observeActive(selectedNode, this.tierForName(selectedNode));
         this.persistStickyState(true);
+        // A successful manual tap clears any previous selection error (e.g.
+        // the outside-pool notice consumed by the dynamic rebuild).
+        this.lastError = '';
+        this.snapshot.lastError = '';
         this.publish(ProxyRuntimeState.RUNNING, true);
       }
       return true;
@@ -1400,8 +1549,9 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     // Keep the exact live 60-chain pool snapshot for the UI helpers.
     this.liveChainMembers = filterLandingChainCandidates(fallbackMembers);
-    const chainName: string =
-      resolveChainedSelectionTarget(node, fallbackMembers, this.getLoadedNodes());
+    const landingName: string = this.chainLandingName();
+    const chainName: string = resolveChainedSelectionTarget(node, fallbackMembers,
+      this.getLoadedNodes(), landingName);
     if (chainName.length === 0) {
       this.lastError = '该节点不在当前链式候选池中，无法切换: ' + node;
       this.snapshot.lastError = this.lastError;
@@ -1412,7 +1562,8 @@ export class ProxyManagerImpl implements IProxyManager {
     // name (legacy pool / stale selection) is rejected, never selected.
     const parsedChain: StructuredNodeName | null = parseChainNameParts(chainName);
     if (parsedChain === null || parsedChain.role !== 'landing') {
-      this.lastError = '链式切换目标不是 Webshare 落地链路，已阻止直连节点: ' + chainName;
+      this.lastError = '链式切换目标不是' + normalizeLandingRoleName(landingName) +
+        '链路，已阻止直连节点: ' + chainName;
       this.snapshot.lastError = this.lastError;
       this.logWarn(this.lastError);
       return null;
@@ -1436,6 +1587,144 @@ export class ProxyManagerImpl implements IProxyManager {
     return target;
   }
 
+  /** User-configured landing role (`landing.name`, default handled by caller). */
+  private chainLandingName(): string {
+    const settings: ProxySettingsStore | null = this.settings;
+    if (settings === null) {
+      return '';
+    }
+    return settings.getCached().chainAdvanced.landing.name;
+  }
+
+  /**
+   * Cooperative wait for a busy lifecycle op. A heartbeat probe or quick ping
+   * usually clears in well under a second, so a tap waits instead of failing.
+   */
+  private async waitForSelectionIdle(): Promise<boolean> {
+    const deadline: number = Date.now() + SELECTION_BUSY_WAIT_MS;
+    while (this.busy) {
+      const remaining: number = deadline - Date.now();
+      if (remaining <= 0) {
+        return false;
+      }
+      await ProxyManagerImpl.sleep(Math.min(SELECTION_BUSY_POLL_MS, remaining));
+    }
+    return true;
+  }
+
+  /** Record + publish one concrete selection failure (never a silent false). */
+  private rejectSelection(message: string): boolean {
+    this.lastError = message;
+    this.snapshot.lastError = message;
+    this.logWarn(message);
+    this.publish(this.state);
+    return false;
+  }
+
+  /**
+   * Resolve a tapped name to the CANONICAL loaded node name (exact match,
+   * then YAML-Unicode-decoded match). '' when the node is not in the pool.
+   */
+  private findLoadedNodeName(requested: string): string {
+    if (requested.length === 0) {
+      return '';
+    }
+    const nodes: Array<ProxyNode> = this.getLoadedNodes();
+    for (let i = 0; i < nodes.length; i++) {
+      if (nodes[i].name === requested) {
+        return nodes[i].name;
+      }
+    }
+    const decoded: string = decodeYamlUnicodeEscapes(requested);
+    for (let i = 0; i < nodes.length; i++) {
+      if (decodeYamlUnicodeEscapes(nodes[i].name) === decoded) {
+        return nodes[i].name;
+      }
+    }
+    return '';
+  }
+
+  /**
+   * Read every live controller group and find the REAL `Selector` that holds
+   * `node`. Used when the remembered activeGroup is stale (mode toggle,
+   * config rebuild) so a standard-mode tap still lands on a valid PUT target.
+   */
+  private async discoverSelectorForNode(node: string): Promise<ChainedSelectionTarget | null> {
+    const result: ControlResult = await this.control('/proxies', http.RequestMethod.GET);
+    if (!result.ok || result.body.length === 0) {
+      return null;
+    }
+    let parsed: MihomoProxiesResponse;
+    try {
+      parsed = JSON.parse(result.body) as MihomoProxiesResponse;
+    } catch (err) {
+      return null;
+    }
+    if (parsed.proxies === undefined || parsed.proxies === null) {
+      return null;
+    }
+    const groups: Array<SelectorGroupInfo> = [];
+    const names: Array<string> = Object.keys(parsed.proxies);
+    for (let i = 0; i < names.length; i++) {
+      const info: MihomoProxyInfo = parsed.proxies[names[i]];
+      if (info.all !== undefined && info.all !== null) {
+        const group: SelectorGroupInfo = {
+          name: names[i],
+          type: info.type,
+          members: info.all
+        };
+        groups.push(group);
+      }
+    }
+    return pickSelectorGroupForNode(groups, node, this.snapshot.activeGroup);
+  }
+
+  /**
+   * Rebuild the live chained config so `preferredChainNode` is emitted as a
+   * real 2-hop landing chain, then let the caller select it.
+   *
+   * The kernel restart is fail-closed: the ArkWeb override stays pointed at
+   * the local mixed port while `verifiedExitReady` is false, exactly like
+   * restartIfRunning(). The caller owns `busy` (selectNode already holds it).
+   */
+  private async rebuildChainedConfigForPreferredNode(): Promise<boolean> {
+    if (this.state !== ProxyRuntimeState.RUNNING) {
+      // Idle: the next 开启代理 builds the config, which reads the preferred
+      // node from getPreferredChainNode().
+      return true;
+    }
+    if (this.settings === null || this.subs === null) {
+      return false;
+    }
+    this.stopStickyHeartbeat();
+    // Invalidate any in-flight background auto-select from the old kernel.
+    this.lifecycleGeneration++;
+    this.autoSelecting = false;
+    this.snapshot.verifiedExitReady = false;
+    this.snapshot.gateReason = '正在重建链式候选池…';
+    this.publish(ProxyRuntimeState.STARTING);
+    const generation: number = this.lifecycleGeneration;
+    try {
+      // NEVER removeWebProxy() before the stop: keep every socket fail-closed.
+      const stopped = MihomoCore.stop();
+      if (!stopped.ok) {
+        this.fail('cannot stop previous kernel instance');
+        return false;
+      }
+      const result: EnableResult = await this.startCore(generation);
+      if (!result.ok) {
+        // startCore() already failed closed with a concrete reason.
+        return false;
+      }
+      this.publish(ProxyRuntimeState.RUNNING, true);
+      return true;
+    } catch (err) {
+      this.cleanupAfterFailure();
+      this.fail(this.errText(err));
+      return false;
+    }
+  }
+
   /**
    * Manual "自动选优": the same fast bounded-concurrent probe engine used at
    * startup. Works in BOTH modes (standard node pool / chained relay pool)
@@ -1457,7 +1746,7 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     //
     // STRICT CHAIN: in chained mode a plain NodeExplorer row must be measured
-    // through its REAL 2-hop `Webshare | ...` chain, never through the plain
+    // through its REAL 2-hop `落地出口 | ...` chain, never through the plain
     // 1-hop proxy (which is not the route the device actually uses). Probing
     // the plain name first would report a meaningless airport latency.
     let delay: number = -1;
@@ -1467,8 +1756,8 @@ export class ProxyManagerImpl implements IProxyManager {
       parseStructuredName(name).role === 'plain';
     if (plainInChained) {
       const fallbackMembers: Array<string> = await this.fetchGroupMembers(GROUP_FALLBACK);
-      const chainName: string =
-        resolveChainedSelectionTarget(name, fallbackMembers, this.getLoadedNodes());
+      const chainName: string = resolveChainedSelectionTarget(name, fallbackMembers,
+        this.getLoadedNodes(), this.chainLandingName());
       const parsedChain: StructuredNodeName | null = chainName.length > 0
         ? parseChainNameParts(chainName) : null;
       if (parsedChain !== null && parsedChain.role === 'landing' && chainName !== name) {
@@ -1546,7 +1835,7 @@ export class ProxyManagerImpl implements IProxyManager {
   /**
    * P1-APP-2 helper: plain pool-node names backing the LIVE chained pool.
    *
-   * The chained exit group holds structured `Webshare | <airport> | <label>`
+   * The chained exit group holds structured `落地出口 | <airport> | <label>`
    * names while NodeExplorerView renders plain `ProxyNode.name` rows; this
    * maps the live 60-chain pool back onto those rows (deduplicated, live
    * order preserved). Empty outside CHAINED mode or before a live pool is
@@ -1650,6 +1939,8 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     if (mode !== ProxyMode.CHAINED) {
       this.liveChainMembers = [];
+      // A preferred chained transit is meaningless outside chained mode.
+      this.preferredChainNode = '';
     }
     return true;
   }
@@ -1926,6 +2217,15 @@ export class ProxyManagerImpl implements IProxyManager {
     return subs.getActiveLoadedGroups();
   }
 
+  /**
+   * Plain node the user explicitly tapped outside the normal chain pool, or
+   * '' when none. The chain-injection builder reads this so every rebuild
+   * keeps that node as a real 2-hop landing chain.
+   */
+  getPreferredChainNode(): string {
+    return this.preferredChainNode;
+  }
+
   /** Current pool view, resolving idle DIRECT from the saved chain config. */
   private poolViewMode(): ProxyMode {
     const chainConfigured: boolean = this.settings !== null
@@ -2057,7 +2357,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // so the live heartbeat and proactive gates always match the saved UI.
     this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec,
       snap.autoSwitchEnabled);
-    // STRICT WEBSHARE CHAIN: an enabled chain ALWAYS runs chained, even when
+    // STRICT chained exit: an enabled chain ALWAYS runs chained, even when
     // a legacy persisted `snap.mode` still says DIRECT/STANDARD. Heal that
     // persisted mode too so the next cold boot is chained from the first
     // settings read.
@@ -2065,7 +2365,7 @@ export class ProxyManagerImpl implements IProxyManager {
       applyModeFromSettings, this.mode);
     if (snap.chainAdvanced.enabled && snap.mode !== ProxyMode.CHAINED) {
       this.logWarn('persisted mode was ' + snap.mode.toString() +
-        ' while the Webshare chain is enabled; healing to chained');
+        ' while the chained exit is enabled; healing to chained');
       await settings.saveMode(ProxyMode.CHAINED);
     }
     // Local-only read (never network here; explicit refresh paths own that).
@@ -2102,10 +2402,11 @@ export class ProxyManagerImpl implements IProxyManager {
       }
     }
     if (this.mode === ProxyMode.CHAINED && !isUsableChainInjection(chain)) {
-      // FAIL CLOSED: never downgrade an enabled Webshare chain to plain
-      // 1-hop airport nodes (that would expose the airport IP instead of the
-      // US static residential landing exit).
-      return fail('链式出口（Webshare）未就绪，已阻止降级为普通直连节点');
+      // FAIL CLOSED: never downgrade an enabled chained exit to plain 1-hop
+      // airport nodes (that would expose the airport IP instead of the US
+      // static residential landing exit).
+      return fail('链式出口（' + normalizeLandingRoleName(this.chainLandingName()) +
+        '）未就绪，已阻止降级为普通直连节点');
     }
     // Persisted selections -> Map for the builder.
     const selections: Map<string, string> = new Map();
@@ -2475,7 +2776,7 @@ export class ProxyManagerImpl implements IProxyManager {
         return plan;
       }
       this.liveChainMembers = [];
-      // FAIL CLOSED: an enabled Webshare chain with no usable landing chain
+      // FAIL CLOSED: an enabled chained exit with no usable landing chain
       // must never fall through to plain 1-hop airport nodes.
       this.logWarn('chained auto-select: no landing chain in the live pool; refusing plain nodes');
       const none: AutoSelectPlan = { candidates: [], targetGroup: '' };
@@ -2745,7 +3046,7 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     this.stickyHealth.setTopology(near, far);
     // Exact NEAR/FAR split for diagnostics: a mis-parsed multi-segment label
-    // (e.g. `Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`) used to land in
+    // (e.g. `落地出口 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`) used to land in
     // the FAR pool and sent boot probes to the US.
     this.logInfo('sticky topology: ' + near.length.toString() + ' near, ' +
       far.length.toString() + ' far');
@@ -2761,7 +3062,7 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
-   * Topology metadata for one candidate. Chain names (`Webshare | airport |
+   * Topology metadata for one candidate. Chain names (`落地出口 | airport |
    * label`) resolve their matching PLAIN pool node for the shared front-host
    * (host-diversity EWMA) and provider keys.
    */
@@ -2804,34 +3105,71 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
-   * Current heartbeat cadence: the user's autoProbeIntervalSec while
-   * foreground, floored at 90 s in background to protect battery/CPU.
+   * Healthy heartbeat cadence: the user's autoProbeIntervalSec while
+   * foreground, floored at 90 s in background to protect battery/CPU. A
+   * failing active node is re-probed on the fast burst instead (see
+   * computeStickyRescheduleDelayMs) so a dead route fails over in ~15–20 s.
    */
-  private heartbeatIntervalMs(): number {
-    const configured: number = this.autoProbeIntervalSec * 1000;
+  private normalHeartbeatIntervalSec(): number {
     if (this.appForeground) {
-      return configured;
+      return this.autoProbeIntervalSec;
     }
-    return Math.max(configured, STICKY_HEARTBEAT_BG_MS);
+    return Math.max(this.autoProbeIntervalSec, Math.floor(STICKY_HEARTBEAT_BG_MS / 1000));
+  }
+
+  /** Arm (or re-arm) the single pending heartbeat timeout. */
+  private scheduleStickyHeartbeat(delayMs: number): void {
+    if (this.stickyTimerId !== -1) {
+      clearTimeout(this.stickyTimerId);
+      this.stickyTimerId = -1;
+    }
+    const delay: number = Math.max(1000, Math.round(delayMs));
+    this.stickyTimerId = setTimeout((): void => {
+      this.stickyTimerId = -1;
+      this.runStickyHeartbeatCycle();
+    }, delay);
+  }
+
+  /**
+   * One adaptive timeout cycle: probe, then reschedule with the delay the
+   * fresh fail streak asks for (10 s burst after a failure, normal cadence
+   * as soon as the active recovers).
+   */
+  private runStickyHeartbeatCycle(): void {
+    this.stickyTick().then((): void => {
+      this.rescheduleStickyHeartbeat();
+    }).catch((err: Object): void => {
+      this.logWarn('sticky heartbeat failed: ' + this.errText(err));
+      this.rescheduleStickyHeartbeat();
+    });
+  }
+
+  /** Pure scheduling seam (unit-tested via computeStickyRescheduleDelayMs). */
+  private rescheduleStickyHeartbeat(): void {
+    if (!this.stickyHeartbeatActive) {
+      return;
+    }
+    const streak: number = this.stickyHealth.getActiveFailRounds();
+    const online: boolean = !this.stickyHealth.isNetworkOffline();
+    this.scheduleStickyHeartbeat(
+      computeStickyRescheduleDelayMs(this.normalHeartbeatIntervalSec(), streak, online));
   }
 
   /** Start the adaptive heartbeat (idempotent). */
   private startStickyHeartbeat(): void {
-    if (this.stickyTimerId !== -1) {
+    if (this.stickyHeartbeatActive) {
       return;
     }
+    this.stickyHeartbeatActive = true;
     this.stickyTickCount = 0;
-    this.stickyTimerId = setInterval((): void => {
-      this.stickyTick().catch((err: Object): void => {
-        this.logWarn('sticky heartbeat failed: ' + this.errText(err));
-      });
-    }, this.heartbeatIntervalMs());
+    this.scheduleStickyHeartbeat(this.normalHeartbeatIntervalSec() * 1000);
   }
 
-  /** Stop the heartbeat (safe to call repeatedly). */
+  /** Stop the heartbeat, cancelling any pending timeout (no leaks). */
   private stopStickyHeartbeat(): void {
+    this.stickyHeartbeatActive = false;
     if (this.stickyTimerId !== -1) {
-      clearInterval(this.stickyTimerId);
+      clearTimeout(this.stickyTimerId);
       this.stickyTimerId = -1;
     }
   }
@@ -2847,7 +3185,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return;
     }
     this.appForeground = foreground;
-    if (this.stickyTimerId === -1) {
+    if (!this.stickyHeartbeatActive) {
       return;
     }
     this.stopStickyHeartbeat();
@@ -3350,10 +3688,10 @@ export class ProxyManagerImpl implements IProxyManager {
         decision.matched.toString() + ' suppressed=true key=' + decision.networkKey);
       return decision;
     }
-    // STRICT WEBSHARE CHAIN: while the chain is enabled, automation can never
+    // STRICT chained exit: while the chain is enabled, automation can never
     // start plain 1-hop nodes. An ENABLE_STANDARD verdict is upgraded to
     // ENABLE_CHAINED (DISABLE_PROXY stays as configured, e.g. the home router
-    // `out world` SSID where the router already handles Webshare).
+    // `out world` SSID where the router already handles the landing).
     const snap: ProxySettingsSnapshot | null = this.settings !== null
       ? await this.settings.loadAll() : null;
     const chainEnabled: boolean = snap !== null && snap.chainAdvanced.enabled;

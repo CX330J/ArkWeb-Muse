@@ -218,9 +218,16 @@ export class ProxyUiColors {
     return dark ? '#3A2E14' : '#FDF3E1';
   }
 
-  /** Error / failure. */
+  /**
+   * Error / failure.
+   *
+   * Light mode deepens `#DC2626` -> `#B91C1C` so danger INK on `dangerSoft`
+   * (#FDECEC) and `chipRest` (#EEF0F4) clears WCAG AA 4.5:1 (~5.6:1); the
+   * old red measured ~4.2:1 on the soft surfaces. It still pairs with crisp
+   * white ink as a solid pill. Dark mode keeps the pastel `#F87171`.
+   */
   static danger(dark: boolean): string {
-    return dark ? '#F87171' : '#DC2626';
+    return dark ? '#F87171' : '#B91C1C';
   }
 
   /** Error soft background. */

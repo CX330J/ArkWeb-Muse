@@ -27,7 +27,12 @@ import {
   parseNotificationRoute
 } from '../core/notifications/NotificationModels';
 import { BackgroundKeeper } from '../proxy/core/BackgroundKeeper';
-import { FAB_TOP_VP, FILTER_CONFIG_JSON } from '../core/constants/StorageKeys';
+import {
+  EDGE_PILL_SIDE,
+  EDGE_PILL_Y_RATIO,
+  FAB_TOP_VP,
+  FILTER_CONFIG_JSON
+} from '../core/constants/StorageKeys';
 import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../core/constants/AppConfig';
 import { HUKS_PAYLOAD_PREFIX } from '../core/security/HuksVault';
 import {
@@ -90,6 +95,7 @@ import {
 import {
   BatchRefreshSummary,
   DEFAULT_REFRESH_CONCURRENCY,
+  isSubscriptionEnabled,
   redactUrlSecrets,
   Subscriptions,
   SubscriptionOpResult
@@ -97,7 +103,11 @@ import {
 import { SubscriptionUpdater, UpdateOutcome } from '../proxy/subscription/SubscriptionUpdater';
 import { ChainConfigInjection } from '../proxy/config/ConfigBuilder';
 import { buildChainedPool } from '../proxy/chain/ChainBuilder';
-import { ChainBuildOutput, ChainValidationIssue } from '../proxy/chain/ChainModel';
+import {
+  ChainBuildOutput,
+  ChainValidationIssue,
+  decodeYamlUnicodeEscapes
+} from '../proxy/chain/ChainModel';
 import { attributeChainHealth } from '../proxy/chain/HopAttribution';
 import {
   applyStaticFilters,
@@ -121,6 +131,7 @@ import {
 import { NodePurityEntry } from '../ui/proxy/NodeExplorerView';
 import {
   ScreenedNodeBrief,
+  toUserFacingProxyError,
   UiNetworkAutoAction,
   UiNetworkAutomationState,
   UiNetworkEnv,
@@ -177,6 +188,10 @@ const TRAFFIC_REFRESH_INTERVAL_MS: number = 5000;
 export interface AppUiSnapshot {
   initialized: boolean;
   fabTopVp: number;
+  /** Persisted edge-pill docking (`left` | `right`). */
+  edgePillSide: string;
+  /** Persisted edge-pill vertical ratio (0.10..0.84). */
+  edgePillYRatio: number;
   webMountKey: string;
   profiles: Array<MuseAccountProfile>;
   activeProfile: MuseAccountProfile;
@@ -185,6 +200,8 @@ export interface AppUiSnapshot {
   switchProgress: ProfileSwitchProgress;
   proxySnapshot: ProxySnapshot;
   subscriptions: Array<SubscriptionRecord>;
+  /** IDs of saved subscriptions included in the chained transit pool. */
+  enabledSubscriptionIds: Array<string>;
   activeSubName: string;
   activeSubNodeCount: number;
   nodes: Array<ProxyNode>;
@@ -418,6 +435,8 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
   const snapshot: AppUiSnapshot = {
     initialized: false,
     fabTopVp: 150,
+    edgePillSide: 'right',
+    edgePillYRatio: 0.24,
     webMountKey: 'boot_' + Date.now().toString(),
     profiles: [],
     activeProfile: profile,
@@ -426,6 +445,7 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     switchProgress: buildIdleSwitchProgress(),
     proxySnapshot: buildDefaultProxySnapshot(),
     subscriptions: [],
+    enabledSubscriptionIds: [],
     activeSubName: '',
     activeSubNodeCount: 0,
     nodes: [],
@@ -555,6 +575,10 @@ export class AppCoordinator {
   private titleBaselineAt: number = 0;
 
   private fabTopVp: number = 150;
+  /** Edge pill docking restored on cold launch (`left` | `right`). */
+  private edgePillSide: string = 'right';
+  /** Edge pill vertical ratio restored on cold launch. */
+  private edgePillYRatio: number = 0.24;
   private webMountKey: string = 'boot_' + Date.now().toString();
   private profiles: Array<MuseAccountProfile> = [];
   private activeProfile: MuseAccountProfile = buildPlaceholderProfile();
@@ -567,6 +591,8 @@ export class AppCoordinator {
 
   private proxySnapshot: ProxySnapshot = buildDefaultProxySnapshot();
   private subscriptions: Array<SubscriptionRecord> = [];
+  /** Subscription ids currently feeding the chained transit pool. */
+  private enabledSubscriptionIds: Array<string> = [];
   private activeSubName: string = '';
   private activeSubNodeCount: number = 0;
   private nodes: Array<ProxyNode> = [];
@@ -697,6 +723,9 @@ export class AppCoordinator {
       const prefs: IPreferencesStore = CoreServices.prefs;
       const vault: ISecureVault = CoreServices.vault;
       this.fabTopVp = prefs.getNumber(FAB_TOP_VP, 150);
+      this.edgePillSide = prefs.getString(EDGE_PILL_SIDE, 'right') === 'left' ? 'left' : 'right';
+      this.edgePillYRatio = this.clampEdgePillYRatio(
+        prefs.getNumber(EDGE_PILL_Y_RATIO, 0.24));
 
       const repo: ProfileRepository = new ProfileRepository(vault, logger);
       await repo.init(context.filesDir);
@@ -885,6 +914,15 @@ export class AppCoordinator {
         this.lastSubscriptionsSignature, subs.list(), subs.getActiveId());
       this.subscriptions = stable.records;
       this.lastSubscriptionsSignature = stable.signature;
+      const enabledIds: Array<string> = [];
+      for (let i = 0; i < stable.records.length; i++) {
+        if (isSubscriptionEnabled(stable.records[i])) {
+          enabledIds.push(stable.records[i].id);
+        }
+      }
+      if (!this.sameStringList(this.enabledSubscriptionIds, enabledIds)) {
+        this.enabledSubscriptionIds = enabledIds;
+      }
       this.activeSubName = active !== null ? active.name : '';
       // The pool can aggregate nodes from several subscriptions (chained
       // fallback pool), so prefer the real loaded node count when present.
@@ -929,7 +967,7 @@ export class AppCoordinator {
       }
       if (decision.action === NetworkAutoAction.ENABLE_STANDARD) {
         this.proxyRequired = true;
-        // STRICT WEBSHARE CHAIN: automation can never boot plain 1-hop nodes
+        // STRICT chained exit: automation can never boot plain 1-hop nodes
         // while the chain is enabled.
         this.targetMode = settings.chainAdvanced.enabled
           ? ProxyMode.CHAINED : ProxyMode.STANDARD;
@@ -1184,12 +1222,38 @@ export class AppCoordinator {
       candidates.push(enrichNodeMetadata(rawNodes[i], filter));
     }
     const staticReport: StaticFilterReport = applyStaticFilters(candidates, filter);
+    // A user tap on a node outside the normal 60-slot pool sets a temporary
+    // preferred transit. The static filter may have dropped that row, so add
+    // it back explicitly; ChainBuilder then guarantees its 2-hop chain.
+    const preferredNodeName: string = this.proxyManager.getPreferredChainNode();
+    if (preferredNodeName.length > 0) {
+      const preferredDecoded: string = decodeYamlUnicodeEscapes(preferredNodeName);
+      let preferred: ProxyNode | null = null;
+      let alreadyKept: boolean = false;
+      for (let i = 0; i < rawNodes.length; i++) {
+        if (rawNodes[i].name === preferredNodeName ||
+          decodeYamlUnicodeEscapes(rawNodes[i].name) === preferredDecoded) {
+          preferred = rawNodes[i];
+          break;
+        }
+      }
+      for (let i = 0; i < staticReport.kept.length; i++) {
+        if (staticReport.kept[i].name === preferredNodeName ||
+          decodeYamlUnicodeEscapes(staticReport.kept[i].name) === preferredDecoded) {
+          alreadyKept = true;
+          break;
+        }
+      }
+      if (preferred !== null && !alreadyKept) {
+        staticReport.kept.push(enrichNodeMetadata(preferred, filter));
+      }
+    }
     // P2-PROXY-3: real live health scores + degraded hosts feed the composer,
     // so the fallback order reflects measured latency instead of defaults.
     const healthScores: Map<string, number> = this.proxyManager.getMeasuredDelays();
     const degradedHosts: Set<string> = new Set<string>();
     const output: ChainBuildOutput = buildChainedPool(staticReport.kept, chain, secret,
-      healthScores, degradedHosts, this.proxySnapshot.activeNode);
+      healthScores, degradedHosts, this.proxySnapshot.activeNode, preferredNodeName);
     // P0-PROXY-2: structural chain errors fail closed (ProxyManager must never
     // boot a partially valid chain pool).
     const fatalErrors: Array<string> = [];
@@ -1533,7 +1597,7 @@ export class AppCoordinator {
       this.manualDirectNetworkKey = '';
       this.proxyRequired = true;
       // Show the mode that will actually boot while the async enable() reads
-      // its settings. STRICT WEBSHARE CHAIN: an enabled chain ALWAYS boots
+      // its settings. STRICT chained exit: an enabled chain ALWAYS boots
       // chained, even when a legacy persisted mode says DIRECT/STANDARD.
       const settings: ProxySettingsStore | null = this.settings;
       if (settings !== null && settings.getCached().chainAdvanced.enabled) {
@@ -1638,7 +1702,7 @@ export class AppCoordinator {
       return;
     }
     // P1-APP-2: probe the SAME live targets the runtime uses. In CHAINED mode
-    // these are the real 2-hop `Webshare | ...` chains (ProxyManager.pingNode
+    // these are the real 2-hop `落地出口 | ...` chains (ProxyManager.pingNode
     // maps the results back onto the plain rows); otherwise the prioritized
     // 60-candidate pool spread across every airport.
     const probeTargets: Array<string> = await this.proxyManager.getProbeTargets();
@@ -1730,7 +1794,11 @@ export class AppCoordinator {
     this.refreshProxyData();
     this.publish();
     if (!ok) {
-      this.toast('节点切换失败');
+      // ALWAYS explain WHY: the manager records a concrete Chinese reason
+      // (busy wait, outside pool, controller rejection, …). Fall back only
+      // when it is genuinely empty.
+      const reason: string = this.proxyManager.getSnapshot().lastError;
+      this.toast(reason.length > 0 ? toUserFacingProxyError(reason) : '节点切换失败');
     }
   }
 
@@ -1869,6 +1937,25 @@ export class AppCoordinator {
     this.notifyPoolChangedSafe();
     this.refreshProxyData();
     this.toast('订阅已删除');
+    this.publish();
+  }
+
+  /**
+   * Stage-2 chained-pool toggle: persist the per-subscription membership,
+   * refresh the mode-aware node/subscription projection and publish at once.
+   *
+   * Disabling the LAST enabled subscription fails closed inside ProxyManager
+   * (`请至少启用 1 个订阅作为链式前置机场`); that concrete Chinese reason is
+   * surfaced here instead of leaving the user with an unexplained empty pool.
+   */
+  async setSubscriptionEnabled(id: string, enabled: boolean): Promise<void> {
+    const before: string = this.proxyManager.getSnapshot().lastError;
+    await this.proxyManager.setSubscriptionEnabled(id, enabled);
+    this.refreshProxyData();
+    const after: string = this.proxyManager.getSnapshot().lastError;
+    if (after.length > 0 && after !== before) {
+      this.toast(toUserFacingProxyError(after));
+    }
     this.publish();
   }
 
@@ -2106,7 +2193,7 @@ export class AppCoordinator {
     this.publish();
     try {
       const next: ChainAdvancedConfig = this.cloneChainConfig(config);
-      // Webshare HTTP credentials are routinely copy-pasted with a trailing
+      // Landing HTTP credentials are routinely copy-pasted with a trailing
       // space/newline. Trim ONCE here so the persisted config, the mihomo
       // basic-auth header and buildChainInjection() all see the exact same
       // username; the secret itself is never trimmed (spaces are legal).
@@ -2870,6 +2957,52 @@ export class AppCoordinator {
     this.publish();
   }
 
+  /** Clamp the persisted pill ratio into the safe `0.10..0.84` band. */
+  private clampEdgePillYRatio(value: number): number {
+    if (!Number.isFinite(value)) {
+      return 0.24;
+    }
+    if (value < 0.10) {
+      return 0.10;
+    }
+    if (value > 0.84) {
+      return 0.84;
+    }
+    return value;
+  }
+
+  /** True when both string lists carry identical content in the same order. */
+  private sameStringList(a: Array<string>, b: Array<string>): boolean {
+    if (a === b) {
+      return true;
+    }
+    if (a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Persist the floating capsule's dock side + vertical ratio so a cold start
+   * restores the exact left/right edge position.
+   */
+  async persistEdgePillPosition(side: string, yRatio: number): Promise<void> {
+    this.edgePillSide = side === 'left' ? 'left' : 'right';
+    this.edgePillYRatio = this.clampEdgePillYRatio(yRatio);
+    try {
+      await CoreServices.prefs.putString(EDGE_PILL_SIDE, this.edgePillSide);
+      await CoreServices.prefs.putNumber(EDGE_PILL_Y_RATIO, this.edgePillYRatio);
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'persistEdgePillPosition failed');
+    }
+    this.publish();
+  }
+
   // --------------------------------------------------------------------------
   // foreground liveness & subscription freshness
   // --------------------------------------------------------------------------
@@ -3134,6 +3267,8 @@ export class AppCoordinator {
     const snap: AppUiSnapshot = {
       initialized: this.initialized,
       fabTopVp: this.fabTopVp,
+      edgePillSide: this.edgePillSide,
+      edgePillYRatio: this.edgePillYRatio,
       webMountKey: this.webMountKey,
       profiles: this.profiles,
       activeProfile: this.activeProfile,
@@ -3142,6 +3277,7 @@ export class AppCoordinator {
       switchProgress: this.switchProgress,
       proxySnapshot: this.proxySnapshot,
       subscriptions: this.subscriptions,
+      enabledSubscriptionIds: this.enabledSubscriptionIds,
       activeSubName: this.activeSubName,
       activeSubNodeCount: this.activeSubNodeCount,
       nodes: this.nodes,
@@ -3188,16 +3324,12 @@ export class AppCoordinator {
       state: this.proxySnapshot.state,
       mode: this.proxySnapshot.mode,
       activeNode: this.proxySnapshot.activeNode,
-      activeDelayMs: this.proxySnapshot.activeDelayMs,
       verifiedExitReady: this.proxySnapshot.verifiedExitReady === true,
       lastError: this.proxySnapshot.lastError,
       gateReady: this.proxyGateReady,
       gateStatusText: this.proxyGateStatusText,
       gateError: this.proxyGateError,
       proxyRequired: this.proxyRequired,
-      nodes: this.nodes,
-      subscriptions: this.subscriptions,
-      chainedEligibleNames: this.chainedEligibleNames,
       autoSelecting: this.autoSelecting,
       batchTesting: this.batchTesting,
       pingingNodeName: this.pingingNodeName
@@ -3210,16 +3342,12 @@ export class AppCoordinator {
       state: snap.proxySnapshot.state,
       mode: snap.proxySnapshot.mode,
       activeNode: snap.proxySnapshot.activeNode,
-      activeDelayMs: snap.proxySnapshot.activeDelayMs,
       verifiedExitReady: snap.proxySnapshot.verifiedExitReady === true,
       lastError: snap.proxySnapshot.lastError,
       gateReady: snap.proxyGateReady,
       gateStatusText: snap.proxyGateStatusText,
       gateError: snap.proxyGateError,
       proxyRequired: snap.proxyRequired,
-      nodes: snap.nodes,
-      subscriptions: snap.subscriptions,
-      chainedEligibleNames: snap.chainedEligibleNames,
       autoSelecting: snap.autoSelecting,
       batchTesting: snap.batchTesting,
       pingingNodeName: snap.pingingNodeName

@@ -532,10 +532,14 @@ function matchesPinnedTransit(row: CandidateRow, pinned: string): boolean {
  * @param healthScores node name → chain health score (lower is better)
  * @param degradedHosts hostnames currently degraded (demoted to tail)
  * @param championName the live active chain to pin at #1
+ * @param preferredNodeName user-tapped node that MUST be built into the pool
+ *        even when it sits outside the normal `fallbackPoolSize` slice (a
+ *        chained-mode tap on one of the ~120 non-pool rows). The emitted
+ *        member is always the 2-hop landing chain, never the plain 1-hop node.
  */
 export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: ChainAdvancedConfig,
   decryptedLandingSecret: string, healthScores: Map<string, number>, degradedHosts: Set<string>,
-  championName: string): ChainBuildOutput {
+  championName: string, preferredNodeName: string = ''): ChainBuildOutput {
   const issues: Array<ChainValidationIssue> = [];
 
   const poolSize = chainConfig.fallbackPoolSize > 0
@@ -630,10 +634,27 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   });
   let ordered: Array<FallbackRow> = [];
   const pinnedTransit: string = chainConfig.pinnedTransitNode.trim();
+  // A manual tap on a node outside the normal pool is a temporary preferred
+  // transit: it must be part of the emitted 2-hop pool even when the composer
+  // would otherwise truncate it. Resolve it ONCE here.
+  let preferredRow: CandidateRow | null = null;
+  if (preferredNodeName.length > 0) {
+    for (let i = 0; i < rows.length; i++) {
+      if (matchesPinnedTransit(rows[i], preferredNodeName)) {
+        preferredRow = rows[i];
+        break;
+      }
+    }
+  }
   if (chainConfig.transitMode === TransitSelectionMode.SINGLE_NODE &&
     pinnedTransit.length > 0) {
     let pinnedRow: CandidateRow | null = null;
-    for (let i = 0; i < rows.length; i++) {
+    // The user's explicit tap temporarily overrides the configured pin, so
+    // the tapped node always becomes a real 2-hop landing chain.
+    if (preferredRow !== null) {
+      pinnedRow = preferredRow;
+    }
+    for (let i = 0; i < rows.length && pinnedRow === null; i++) {
       if (matchesPinnedTransit(rows[i], pinnedTransit)) {
         pinnedRow = rows[i];
         break;
@@ -668,8 +689,46 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
       }
     }
   } else {
-    const championChainName = championName.length > 0 ? championName : '';
+    // A preferred tapped chain is championed so the composer keeps it even
+    // before the hard inclusion step below.
+    const championChainName: string = preferredRow !== null
+      ? preferredRow.chainName
+      : (championName.length > 0 ? championName : '');
     ordered = composeFallbackOrder(composerRows, poolSize, maxShared, championChainName);
+  }
+  // HARD INCLUSION (chained tap outside the 60-slot pool): guarantee the
+  // preferred user node is emitted as a real 2-hop landing chain. The member
+  // is the minted `<landing> | <airport> | <label>` name — NEVER the plain
+  // 1-hop subscription node.
+  if (preferredRow !== null) {
+    const preferredName: string = preferredRow.chainName;
+    let preferredFallback: FallbackRow | null = null;
+    for (let i = 0; i < composerRows.length; i++) {
+      if (composerRows[i].name === preferredName) {
+        preferredFallback = composerRows[i];
+        break;
+      }
+    }
+    let existingAt: number = -1;
+    for (let i = 0; i < ordered.length; i++) {
+      if (ordered[i].name === preferredName) {
+        existingAt = i;
+        break;
+      }
+    }
+    if (preferredFallback !== null) {
+      if (existingAt > 0) {
+        // Pin it first (the extra member count is already respected).
+        ordered.splice(existingAt, 1);
+        ordered.unshift(preferredFallback);
+      } else if (existingAt < 0) {
+        ordered.unshift(preferredFallback);
+        // Keep the pool cap exact: the least-priority tail member makes room.
+        if (ordered.length > poolSize) {
+          ordered = ordered.slice(0, poolSize);
+        }
+      }
+    }
   }
 
   // 3. Emit only the ordered subset as pairs (keeps output minimal).

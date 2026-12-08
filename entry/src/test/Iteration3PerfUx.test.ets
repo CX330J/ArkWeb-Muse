@@ -99,22 +99,16 @@ function makeSub(id: string, name: string, nodeCount: number): SubscriptionRecor
 
 /** Neutral publish-signal fixture; mutate one field per assertion. */
 function makeSignals(): ProxyUiPublishSignals {
-  const nodes: Array<ProxyNode> = [makeNode('a', -1), makeNode('b', -1)];
-  const subs: Array<SubscriptionRecord> = [makeSub('s1', 'Airport A', 2)];
   const signals: ProxyUiPublishSignals = {
     state: ProxyRuntimeState.RUNNING,
     mode: ProxyMode.STANDARD,
     activeNode: 'a',
-    activeDelayMs: 120,
     verifiedExitReady: true,
     lastError: '',
     gateReady: true,
     gateStatusText: '',
     gateError: '',
     proxyRequired: true,
-    nodes: nodes,
-    subscriptions: subs,
-    chainedEligibleNames: [],
     autoSelecting: false,
     batchTesting: false,
     pingingNodeName: ''
@@ -128,16 +122,12 @@ function cloneSignals(base: ProxyUiPublishSignals): ProxyUiPublishSignals {
     state: base.state,
     mode: base.mode,
     activeNode: base.activeNode,
-    activeDelayMs: base.activeDelayMs,
     verifiedExitReady: base.verifiedExitReady,
     lastError: base.lastError,
     gateReady: base.gateReady,
     gateStatusText: base.gateStatusText,
     gateError: base.gateError,
     proxyRequired: base.proxyRequired,
-    nodes: base.nodes,
-    subscriptions: base.subscriptions,
-    chainedEligibleNames: base.chainedEligibleNames,
     autoSelecting: base.autoSelecting,
     batchTesting: base.batchTesting,
     pingingNodeName: base.pingingNodeName
@@ -239,10 +229,8 @@ export default function iteration3PerfUxTest() {
 
       it('visibleProxyChangesAlwaysPublish', 0, () => {
         const previous: ProxyUiPublishSignals = makeSignals();
-        const delayChanged: ProxyUiPublishSignals = cloneSignals(previous);
-        delayChanged.activeDelayMs = 88;
-        expect(shouldPublishWhileHubHidden(previous, delayChanged)).assertTrue();
-
+        // Latency is NOT a signal: the edge capsule renders no ms text, so a
+        // heartbeat sample must never repaint it while the hub is closed.
         const nodeChanged: ProxyUiPublishSignals = cloneSignals(previous);
         nodeChanged.activeNode = 'b';
         expect(shouldPublishWhileHubHidden(previous, nodeChanged)).assertTrue();
@@ -262,10 +250,6 @@ export default function iteration3PerfUxTest() {
         const requiredChanged: ProxyUiPublishSignals = cloneSignals(previous);
         requiredChanged.proxyRequired = false;
         expect(shouldPublishWhileHubHidden(previous, requiredChanged)).assertTrue();
-
-        const nodesChanged: ProxyUiPublishSignals = cloneSignals(previous);
-        nodesChanged.nodes = [makeNode('c', -1)];
-        expect(shouldPublishWhileHubHidden(previous, nodesChanged)).assertTrue();
 
         const stateChanged: ProxyUiPublishSignals = cloneSignals(previous);
         stateChanged.state = ProxyRuntimeState.ERROR;

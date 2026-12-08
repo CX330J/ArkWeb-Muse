@@ -106,6 +106,7 @@ export struct ProxyTabHost {
     ProxyTabView({
       snapshot: this.ui.proxySnapshot,
       subscriptions: this.ui.subscriptions,
+      enabledSubscriptionIds: this.ui.enabledSubscriptionIds,
       activeSubscriptionName: this.ui.activeSubName,
       activeSubscriptionNodeCount: this.ui.activeSubNodeCount,
       batchTesting: this.ui.batchTesting,
@@ -122,8 +123,9 @@ export struct ProxyTabHost {
       isChainedMode: this.ui.proxySnapshot.mode === ProxyMode.CHAINED
         || this.ui.chainConfig.enabled,
       // Dual-mode hero: STANDARD reads 普通 · Clash, CHAINED reads
-      // 链式出口 · Webshare, DIRECT reads 直连 only without a saved chain.
+      // 链式出口 · <landing.name>, DIRECT reads 直连 only without a saved chain.
       chainConfigured: this.ui.chainConfig.enabled,
+      landingDisplayName: this.ui.chainConfig.landing.name,
       autoProbeIntervalSec: this.ui.autoProbeIntervalSec,
       autoSwitchCooldownSec: this.ui.autoSwitchCooldownSec,
       autoSwitchEnabled: this.ui.autoSwitchEnabled,
@@ -460,6 +462,11 @@ export struct SubscriptionSheetHost {
     SubscriptionSheet({
       subscriptions: this.ui.subscriptions,
       activeSubscriptionId: this.ui.proxySnapshot.activeSubscriptionId,
+      // CHAINED (live or saved) = pool membership sheet; otherwise a strict
+      // single-subscription picker. The enabled ids drive the per-card toggles.
+      isChainedMode: this.ui.proxySnapshot.mode === ProxyMode.CHAINED
+        || this.ui.chainConfig.enabled,
+      enabledSubscriptionIds: this.ui.enabledSubscriptionIds,
       onRefreshSubscription: (id: string): void => {
         this.coordinator?.refreshSubscription(id);
       },
@@ -468,6 +475,9 @@ export struct SubscriptionSheetHost {
       },
       onDeleteSubscription: (id: string): void => {
         this.coordinator?.deleteSubscription(id);
+      },
+      onToggleSubscriptionEnabled: (id: string, enabled: boolean): void => {
+        this.coordinator?.setSubscriptionEnabled(id, enabled);
       },
       onAddSubscription: (name: string, url: string, pastePayload: string): Promise<string> => {
         return this.coordinator !== null
