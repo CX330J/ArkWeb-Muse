@@ -15,7 +15,6 @@ import {
   ChainAdvancedConfig,
   HopAttributionResult,
   NodeFilterConfig,
-  ProxyMode,
   ProxyNode,
   ScreeningProgress
 } from '../../contracts/ProxyContracts';
@@ -43,7 +42,6 @@ export struct AdvancedProxyTabView {
   @Prop chainEnabled: boolean = false;
   @Prop chainConfig: ChainAdvancedConfig = defaultChainConfigRef();
   @Prop attribution: HopAttributionResult = defaultAttributionRef();
-  @Prop currentMode: ProxyMode = ProxyMode.DIRECT;
   @Prop transitCandidates: Array<ProxyNode> = [];
   @Prop filterConfig: NodeFilterConfig = defaultFilterConfigRef();
   @Prop screeningProgress: ScreeningProgress = defaultProgressRef();
@@ -105,7 +103,6 @@ export struct AdvancedProxyTabView {
                 chainEnabled: this.chainEnabled,
                 config: this.chainConfig,
                 attribution: this.attribution,
-                currentMode: this.currentMode,
                 transitCandidates: this.transitCandidates,
                 saving: this.chainSaving,
                 lastError: this.chainError,

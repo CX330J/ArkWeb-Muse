@@ -76,8 +76,9 @@ export class SegmentOption {
  * recessed track so labels never wrap or orphan onto a second row.
  *
  * HarmonyOS 7 neutral segmented style: the active segment is an ELEVATED CARD
- * surface (white with a soft shadow in light mode, `#2C3340` with a hairline
- * outline in dark mode) with primary ink — solid brand blue is reserved for
+ * surface (white with a soft shadow in light mode, `#2B3240` with a `#3E4758`
+ * hairline outline inside the recessed `#11141A` dark track) with primary ink
+ * — solid brand blue is reserved for
  * primary CTAs, so a segmented bar never competes with `保存配置` /
  * `一键智能筛选` for attention.
  *
@@ -262,35 +263,10 @@ export struct StatusPill {
 }
 
 // ---------------------------------------------------------------------------
-// Labeled setting row: text on the left, control on the right
+// Toggle row: label + hint on the left, switch on the right
 // ---------------------------------------------------------------------------
 
-@Component
-export struct SettingRow {
-  @Prop label: string = '';
-  @Prop hint: string = '';
-  @Prop hintColor: string = '';
-  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
-
-  build() {
-    Column() {
-      Text(this.label)
-        .fontSize(13)
-        .fontColor(ProxyUiColors.text(this.darkMode))
-      if (this.hint.length > 0) {
-        Text(this.hint)
-          .fontSize(11)
-          .fontColor(this.hintColor.length > 0 ? this.hintColor
-            : ProxyUiColors.textTertiary(this.darkMode))
-          .margin({ top: 2 })
-      }
-    }
-    .alignItems(HorizontalAlign.Start)
-    .layoutWeight(1)
-  }
-}
-
-/** Toggle row: SettingRow + right-aligned switch. */
+/** Toggle row: label/hint column + right-aligned switch. */
 @Component
 export struct ToggleRow {
   @Prop label: string = '';
@@ -606,28 +582,6 @@ export struct GhostButton {
       .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
       .enabled(this.isEnabled)
       .accessibilityText(this.label + (this.isEnabled ? '' : '，不可用'))
-      .onClick(() => this.onButtonClick())
-  }
-}
-
-@Component
-export struct DangerGhostButton {
-  @Prop label: string = '';
-  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
-  onButtonClick: () => void = () => {};
-
-  build() {
-    Button(this.label)
-      .fontSize(12)
-      .fontWeight(FontWeight.Medium)
-      .fontColor(ProxyUiColors.danger(this.darkMode))
-      .backgroundColor(ProxyUiColors.dangerSoft(this.darkMode))
-      .borderRadius(8)
-      .height(32)
-      .constraintSize({ minWidth: 44 })
-      .padding({ left: 12, right: 12 })
-      .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
-      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
       .onClick(() => this.onButtonClick())
   }
 }

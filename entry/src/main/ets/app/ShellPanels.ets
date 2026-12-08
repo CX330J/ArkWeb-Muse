@@ -183,7 +183,6 @@ export struct AdvancedTabHost {
       chainEnabled: this.ui.chainConfig.enabled,
       chainConfig: this.ui.chainConfig,
       attribution: this.ui.proxySnapshot.attribution,
-      currentMode: this.ui.proxySnapshot.mode,
       transitCandidates: this.ui.nodes,
       // P2-APP-2: the editor sees the DRAFT; only 保存 commits it.
       filterConfig: this.ui.filterDraft,

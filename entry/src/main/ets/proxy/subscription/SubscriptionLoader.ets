@@ -183,6 +183,795 @@ function emptyResult(): SubscriptionParseResult {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Pure-TS subscription normalization fallback
+//
+// The native Go normalizer (MihomoCore.normalizeSubscription) is the primary
+// path, but it is unavailable when libmihomo.so failed to load (x86_64
+// emulator, stripped HAP, temporary NAPI fault). This fallback keeps standard
+// Clash subscriptions importable in that state:
+//   * Clash / mihomo YAML (`proxies:` key) passes through untouched;
+//   * Base64-wrapped YAML or URI lists are decoded (RFC 4648, URL-safe too)
+//     with a PURE-ARKTS decoder — util.Base64Helper is a no-op stub in the
+//     local unit-test runtime and cannot be relied on;
+//   * V2Ray URI lists (`ss://`, `vmess://`, `vless://`, `trojan://`) are
+//     synthesized into canonical mihomo `proxies:` blocks.
+// The returned YAML is always parsed by the same strict `parseYaml` pipeline,
+// so the 8 MB cap, reserved-builtin block, structural junk filter and group
+// sanitation apply identically to native and fallback output.
+// ---------------------------------------------------------------------------
+
+/** Result of the pure-TS normalization fallback. */
+export interface FallbackNormalizationResult {
+  ok: boolean;
+  yaml: string;
+  error: string;
+}
+
+/** Mutable cursor-free flag pair for the quote-aware flow parsers. */
+interface FlowSplitState {
+  inDouble: boolean;
+  inSingle: boolean;
+}
+
+/** Parsed V2Ray-style URI (scheme already stripped). */
+interface ParsedProxyUri {
+  ok: boolean;
+  userInfo: string;
+  host: string;
+  port: number;
+  query: string;
+  name: string;
+}
+
+/** Flattened query string (`k=v&k2=v2`, values percent-decoded). */
+interface UriQuery {
+  keys: Array<string>;
+  values: Array<string>;
+}
+
+/** Subset of the v2rayN `vmess://` JSON payload used by the emitter. */
+interface VmessJson {
+  v?: string;
+  ps?: string;
+  add?: string;
+  port?: string | number;
+  id?: string;
+  aid?: string | number;
+  net?: string;
+  host?: string;
+  path?: string;
+  tls?: string;
+  sni?: string;
+  scy?: string;
+}
+
+/** Builtin outbound names that must never be imported as proxy nodes. */
+function isReservedBuiltinNodeName(name: string): boolean {
+  const upper: string = name.trim().toUpperCase();
+  return upper === 'DIRECT' || upper === 'REJECT' || upper === 'REJECT-DROP' ||
+    upper === 'PASS' || upper === 'COMPATIBLE' || upper === 'GLOBAL';
+}
+
+/**
+ * Group members that would resolve to a real-IP or non-routing builtin.
+ * REJECT / REJECT-DROP stay legal (fail-closed targets); DIRECT / PASS /
+ * GLOBAL / COMPATIBLE never may (they can expose the device IP).
+ */
+function isBlockedGroupMember(name: string): boolean {
+  const upper: string = name.trim().toUpperCase();
+  return upper === 'DIRECT' || upper === 'PASS' || upper === 'COMPATIBLE' ||
+    upper === 'GLOBAL';
+}
+
+/** Loopback / placeholder servers that can never carry a working proxy. */
+function isPlaceholderServer(server: string): boolean {
+  const lower: string = server.trim().toLowerCase();
+  return lower === '127.0.0.1' || lower === 'localhost' || lower === '0.0.0.0' ||
+    lower === '::1' || lower === 'example.com';
+}
+
+/** True when a parsed node has a usable TCP endpoint. */
+function isRoutableNode(server: string, port: number): boolean {
+  return server.trim().length > 0 && !isPlaceholderServer(server) &&
+    port > 0 && port <= 65535;
+}
+
+/** Quote a YAML scalar (double quotes + the escapes parseYaml decodes). */
+function quoteYamlScalar(s: string): string {
+  return '"' + s
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t') + '"';
+}
+
+/** Percent-decode a URI component (identity on malformed escapes). */
+function decodeUriText(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch (err) {
+    return value;
+  }
+}
+
+/** Base64 alphabet character value (-1 when not a base64 char). */
+function base64Value(ch: string): number {
+  return 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'.indexOf(ch);
+}
+
+/** Pure UTF-8 byte decode ('' on invalid sequences). */
+function utf8DecodeBytes(bytes: Array<number>): string {
+  let out: string = '';
+  let i: number = 0;
+  while (i < bytes.length) {
+    const b0: number = bytes[i];
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+      i++;
+      continue;
+    }
+    let cp: number = -1;
+    let extra: number = 0;
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+      cp = b0 & 0x1F;
+      extra = 1;
+    } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+      cp = b0 & 0x0F;
+      extra = 2;
+    } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+      cp = b0 & 0x07;
+      extra = 3;
+    } else {
+      return '';
+    }
+    if (i + extra >= bytes.length) {
+      return '';
+    }
+    for (let k = 1; k <= extra; k++) {
+      const b: number = bytes[i + k];
+      if ((b & 0xC0) !== 0x80) {
+        return '';
+      }
+      cp = (cp << 6) | (b & 0x3F);
+    }
+    out += String.fromCodePoint(cp);
+    i += extra + 1;
+  }
+  return out;
+}
+
+/**
+ * Decode a Base64 payload (standard or URL-safe, padding optional) into a
+ * UTF-8 string. Returns '' whenever the input is not valid Base64 or the
+ * decoded bytes are not valid UTF-8, so a plain YAML/URI body is never
+ * mistaken for a base64 blob.
+ */
+function base64DecodeText(input: string): string {
+  let text: string = '';
+  for (let i = 0; i < input.length; i++) {
+    const ch: string = input.charAt(i);
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      continue;
+    }
+    if (ch === '-') {
+      text += '+';
+    } else if (ch === '_') {
+      text += '/';
+    } else {
+      text += ch;
+    }
+  }
+  if (text.length === 0) {
+    return '';
+  }
+  while (text.length % 4 !== 0) {
+    text += '=';
+  }
+  for (let i = 0; i < text.length; i++) {
+    const ch: string = text.charAt(i);
+    if (ch !== '=' && base64Value(ch) < 0) {
+      return '';
+    }
+    // Padding is only legal in the final two quad positions.
+    if (ch === '=' && i < text.length - 2) {
+      return '';
+    }
+  }
+  const bytes: Array<number> = [];
+  for (let i = 0; i < text.length; i += 4) {
+    const ch2: string = text.charAt(i + 2);
+    const ch3: string = text.charAt(i + 3);
+    const c0: number = base64Value(text.charAt(i));
+    const c1: number = base64Value(text.charAt(i + 1));
+    const c2: number = ch2 === '=' ? 0 : base64Value(ch2);
+    const c3: number = ch3 === '=' ? 0 : base64Value(ch3);
+    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) {
+      return '';
+    }
+    bytes.push(((c0 << 2) | (c1 >> 4)) & 0xFF);
+    if (ch2 !== '=') {
+      bytes.push((((c1 & 15) << 4) | (c2 >> 2)) & 0xFF);
+    }
+    if (ch3 !== '=') {
+      bytes.push((((c2 & 3) << 6) | c3) & 0xFF);
+    }
+  }
+  return utf8DecodeBytes(bytes);
+}
+
+/**
+ * Split a flow-style YAML body (`a, "b, c", d`) on TOP-LEVEL commas.
+ * Commas inside double/single quotes are data, never separators.
+ */
+function splitFlowTopLevel(body: string): Array<string> {
+  const out: Array<string> = [];
+  let current: string = '';
+  const state: FlowSplitState = { inDouble: false, inSingle: false };
+  let i: number = 0;
+  while (i < body.length) {
+    const ch: string = body.charAt(i);
+    if (state.inDouble) {
+      if (ch === '\\' && i + 1 < body.length) {
+        current += ch + body.charAt(i + 1);
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        state.inDouble = false;
+      }
+      current += ch;
+      i++;
+      continue;
+    }
+    if (state.inSingle) {
+      if (ch === '\'') {
+        state.inSingle = false;
+      }
+      current += ch;
+      i++;
+      continue;
+    }
+    if (ch === '"' && current.trim().length === 0) {
+      state.inDouble = true;
+      current += ch;
+      i++;
+      continue;
+    }
+    if (ch === '\'' && current.trim().length === 0) {
+      state.inSingle = true;
+      current += ch;
+      i++;
+      continue;
+    }
+    if (ch === ',') {
+      out.push(current.trim());
+      current = '';
+      i++;
+      continue;
+    }
+    current += ch;
+    i++;
+  }
+  out.push(current.trim());
+  return out;
+}
+
+/** Index of the first `:` outside quotes (-1 when absent). */
+function findFlowColon(entry: string): number {
+  const state: FlowSplitState = { inDouble: false, inSingle: false };
+  for (let i = 0; i < entry.length; i++) {
+    const ch: string = entry.charAt(i);
+    if (state.inDouble) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === '"') {
+        state.inDouble = false;
+      }
+      continue;
+    }
+    if (state.inSingle) {
+      if (ch === '\'') {
+        state.inSingle = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      state.inDouble = true;
+      continue;
+    }
+    if (ch === '\'') {
+      state.inSingle = true;
+      continue;
+    }
+    if (ch === ':') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Convert one inline flow mapping (`{name: A, type: ss, server: h, port: 443}`)
+ * into a canonical block item so the same field extraction / re-emission
+ * pipeline handles both YAML shapes. Returns null when the line is not a
+ * single flow mapping.
+ */
+function flowMappingToBlock(line: string): Array<string> | null {
+  const trimmed: string = line.trim();
+  if (!trimmed.startsWith('- {') || !trimmed.endsWith('}')) {
+    return null;
+  }
+  const body: string = trimmed.substring(3, trimmed.length - 1);
+  const entries: Array<string> = splitFlowTopLevel(body);
+  const out: Array<string> = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry: string = entries[i];
+    if (entry.length === 0) {
+      continue;
+    }
+    const colon: number = findFlowColon(entry);
+    if (colon <= 0) {
+      continue;
+    }
+    const key: string = entry.substring(0, colon).trim();
+    const value: string = entry.substring(colon + 1).trim();
+    if (key.length === 0 || value.length === 0) {
+      continue;
+    }
+    out.push((out.length === 0 ? '- ' : '  ') + key + ': ' + value);
+  }
+  return out.length > 0 ? out : null;
+}
+
+/** Parse `k=v&k2=v2` into parallel key/value arrays (values decoded). */
+function parseUriQuery(query: string): UriQuery {
+  const keys: Array<string> = [];
+  const values: Array<string> = [];
+  if (query.length > 0) {
+    const parts: Array<string> = query.split('&');
+    for (let i = 0; i < parts.length; i++) {
+      const part: string = parts[i];
+      if (part.length === 0) {
+        continue;
+      }
+      const eq: number = part.indexOf('=');
+      if (eq < 0) {
+        keys.push(decodeUriText(part));
+        values.push('');
+      } else {
+        keys.push(decodeUriText(part.substring(0, eq)));
+        values.push(decodeUriText(part.substring(eq + 1)));
+      }
+    }
+  }
+  const result: UriQuery = { keys: keys, values: values };
+  return result;
+}
+
+/** First query value for a key ('' when absent). */
+function queryValue(query: UriQuery, key: string): string {
+  for (let i = 0; i < query.keys.length; i++) {
+    if (query.keys[i] === key) {
+      return query.values[i];
+    }
+  }
+  return '';
+}
+
+/** Parse `userinfo@host:port?query#name` (scheme already stripped). */
+function parseProxyUri(rest: string): ParsedProxyUri {
+  let name: string = '';
+  let body: string = rest;
+  const hash: number = body.indexOf('#');
+  if (hash >= 0) {
+    name = decodeUriText(body.substring(hash + 1)).trim();
+    body = body.substring(0, hash);
+  }
+  let query: string = '';
+  const q: number = body.indexOf('?');
+  if (q >= 0) {
+    query = body.substring(q + 1);
+    body = body.substring(0, q);
+  }
+  const slash: number = body.indexOf('/');
+  if (slash >= 0) {
+    body = body.substring(0, slash);
+  }
+  let userInfo: string = '';
+  const at: number = body.lastIndexOf('@');
+  if (at >= 0) {
+    userInfo = decodeUriText(body.substring(0, at));
+    body = body.substring(at + 1);
+  }
+  let host: string = '';
+  let portText: string = '';
+  if (body.startsWith('[')) {
+    const close: number = body.indexOf(']');
+    if (close > 0) {
+      host = body.substring(1, close);
+      const tail: string = body.substring(close + 1);
+      portText = tail.startsWith(':') ? tail.substring(1) : tail;
+    }
+  } else {
+    const colon: number = body.lastIndexOf(':');
+    if (colon > 0) {
+      host = body.substring(0, colon);
+      portText = body.substring(colon + 1);
+    }
+  }
+  const port: number = parseInt(portText, 10);
+  const ok: boolean = host.trim().length > 0 && !isNaN(port) && port > 0 && port <= 65535;
+  const parsed: ParsedProxyUri = {
+    ok: ok,
+    userInfo: userInfo,
+    host: host.trim(),
+    port: ok ? port : 0,
+    query: query,
+    name: name
+  };
+  return parsed;
+}
+
+/** Display name fallback: the URI fragment, else `host:port`. */
+function uriDisplayName(parsed: ParsedProxyUri): string {
+  if (parsed.name.length > 0) {
+    return parsed.name;
+  }
+  return parsed.host + ':' + parsed.port.toString();
+}
+
+/** Emit a `ws-opts` block for a WebSocket transport. */
+function appendWsOpts(lines: Array<string>, path: string, host: string): void {
+  lines.push('  network: ws');
+  lines.push('  ws-opts:');
+  if (path.length > 0) {
+    lines.push('    path: ' + quoteYamlScalar(path));
+  }
+  if (host.length > 0) {
+    lines.push('    headers:');
+    lines.push('      Host: ' + quoteYamlScalar(host));
+  }
+}
+
+/** True for boolean-true query flags (`1` / `true`). */
+function queryFlag(query: UriQuery, key: string): boolean {
+  const value: string = queryValue(query, key).toLowerCase();
+  return value === '1' || value === 'true';
+}
+
+/** Build a Shadowsocks proxy block from an `ss://` URI. */
+function buildSsProxy(uri: string): Array<string> {
+  const lines: Array<string> = [];
+  // Fragment name first (used by both SIP002 and legacy forms).
+  let rest: string = uri;
+  let name: string = '';
+  const hash: number = rest.indexOf('#');
+  if (hash >= 0) {
+    name = decodeUriText(rest.substring(hash + 1)).trim();
+    rest = rest.substring(0, hash);
+  }
+  const q: number = rest.indexOf('?');
+  if (q >= 0) {
+    rest = rest.substring(0, q);
+  }
+  let userInfo: string = '';
+  let hostPort: string = rest;
+  const at: number = rest.lastIndexOf('@');
+  if (at >= 0) {
+    userInfo = rest.substring(0, at);
+    hostPort = rest.substring(at + 1);
+  } else {
+    // Legacy `ss://BASE64(method:password@host:port)`.
+    const decoded: string = base64DecodeText(rest);
+    if (decoded.length === 0) {
+      return lines;
+    }
+    const legacyAt: number = decoded.lastIndexOf('@');
+    if (legacyAt < 0) {
+      return lines;
+    }
+    userInfo = decoded.substring(0, legacyAt);
+    hostPort = decoded.substring(legacyAt + 1);
+  }
+  let credentials: string = userInfo;
+  if (credentials.indexOf(':') < 0) {
+    credentials = base64DecodeText(credentials);
+  } else {
+    credentials = decodeUriText(credentials);
+  }
+  const credColon: number = credentials.indexOf(':');
+  if (credColon <= 0) {
+    return lines;
+  }
+  const cipher: string = credentials.substring(0, credColon);
+  const password: string = credentials.substring(credColon + 1);
+  const parsed: ParsedProxyUri = parseProxyUri('@' + hostPort);
+  if (!parsed.ok || !isRoutableNode(parsed.host, parsed.port)) {
+    return lines;
+  }
+  lines.push('- name: ' + quoteYamlScalar(name.length > 0 ? name : uriDisplayName(parsed)));
+  lines.push('  type: ss');
+  lines.push('  server: ' + quoteYamlScalar(parsed.host));
+  lines.push('  port: ' + parsed.port.toString());
+  lines.push('  cipher: ' + quoteYamlScalar(cipher));
+  lines.push('  password: ' + quoteYamlScalar(password));
+  lines.push('  udp: true');
+  return lines;
+}
+
+/** Build a VMess proxy block from a `vmess://BASE64(JSON)` URI. */
+function buildVmessProxy(uri: string): Array<string> {
+  const lines: Array<string> = [];
+  let rest: string = uri;
+  const hash: number = rest.indexOf('#');
+  if (hash >= 0) {
+    rest = rest.substring(0, hash);
+  }
+  const decoded: string = base64DecodeText(rest);
+  if (decoded.length === 0) {
+    return lines;
+  }
+  let json: VmessJson | null = null;
+  try {
+    json = JSON.parse(decoded) as VmessJson | null;
+  } catch (err) {
+    return lines;
+  }
+  if (json === null || json === undefined) {
+    return lines;
+  }
+  const server: string = json.add !== undefined ? json.add.trim() : '';
+  const port: number = json.port !== undefined ? parseInt(json.port.toString(), 10) : 0;
+  const uuid: string = json.id !== undefined ? json.id.trim() : '';
+  if (!isRoutableNode(server, port) || uuid.length === 0) {
+    return lines;
+  }
+  const name: string = json.ps !== undefined && json.ps.trim().length > 0
+    ? json.ps.trim() : server + ':' + port.toString();
+  const aid: number = json.aid !== undefined ? parseInt(json.aid.toString(), 10) : 0;
+  lines.push('- name: ' + quoteYamlScalar(name));
+  lines.push('  type: vmess');
+  lines.push('  server: ' + quoteYamlScalar(server));
+  lines.push('  port: ' + port.toString());
+  lines.push('  uuid: ' + quoteYamlScalar(uuid));
+  lines.push('  alterId: ' + (isNaN(aid) ? '0' : aid.toString()));
+  lines.push('  cipher: ' + quoteYamlScalar(json.scy !== undefined && json.scy.length > 0
+    ? json.scy : 'auto'));
+  lines.push('  udp: true');
+  const network: string = json.net !== undefined ? json.net.toLowerCase() : '';
+  const host: string = json.host !== undefined ? json.host : '';
+  const path: string = json.path !== undefined ? json.path : '';
+  if (network === 'ws') {
+    appendWsOpts(lines, path, host);
+  } else if (network.length > 0 && network !== 'tcp') {
+    lines.push('  network: ' + network);
+  }
+  const tls: string = json.tls !== undefined ? json.tls.toLowerCase() : '';
+  if (tls === 'tls' || tls === 'reality') {
+    lines.push('  tls: true');
+    const sni: string = json.sni !== undefined && json.sni.length > 0 ? json.sni : host;
+    if (sni.length > 0) {
+      lines.push('  servername: ' + quoteYamlScalar(sni));
+    }
+  }
+  return lines;
+}
+
+/** Build a VLESS proxy block from a `vless://uuid@host:port?...` URI. */
+function buildVlessProxy(uri: string): Array<string> {
+  const lines: Array<string> = [];
+  const parsed: ParsedProxyUri = parseProxyUri(uri);
+  if (!parsed.ok || parsed.userInfo.length === 0 ||
+    !isRoutableNode(parsed.host, parsed.port)) {
+    return lines;
+  }
+  const query: UriQuery = parseUriQuery(parsed.query);
+  const security: string = queryValue(query, 'security').toLowerCase();
+  const network: string = queryValue(query, 'type').toLowerCase();
+  lines.push('- name: ' + quoteYamlScalar(uriDisplayName(parsed)));
+  lines.push('  type: vless');
+  lines.push('  server: ' + quoteYamlScalar(parsed.host));
+  lines.push('  port: ' + parsed.port.toString());
+  lines.push('  uuid: ' + quoteYamlScalar(parsed.userInfo));
+  lines.push('  udp: true');
+  if (security === 'tls' || security === 'reality') {
+    lines.push('  tls: true');
+    const sni: string = queryValue(query, 'sni').length > 0
+      ? queryValue(query, 'sni') : queryValue(query, 'host');
+    if (sni.length > 0) {
+      lines.push('  servername: ' + quoteYamlScalar(sni));
+    }
+    if (queryFlag(query, 'allowInsecure')) {
+      lines.push('  skip-cert-verify: true');
+    }
+  }
+  if (network === 'ws') {
+    appendWsOpts(lines, queryValue(query, 'path'), queryValue(query, 'host'));
+  } else if (network.length > 0 && network !== 'tcp') {
+    lines.push('  network: ' + network);
+  }
+  const flow: string = queryValue(query, 'flow');
+  if (flow.length > 0) {
+    lines.push('  flow: ' + quoteYamlScalar(flow));
+  }
+  return lines;
+}
+
+/** Build a Trojan proxy block from a `trojan://password@host:port?...` URI. */
+function buildTrojanProxy(uri: string): Array<string> {
+  const lines: Array<string> = [];
+  const parsed: ParsedProxyUri = parseProxyUri(uri);
+  if (!parsed.ok || parsed.userInfo.length === 0 ||
+    !isRoutableNode(parsed.host, parsed.port)) {
+    return lines;
+  }
+  const query: UriQuery = parseUriQuery(parsed.query);
+  const sni: string = queryValue(query, 'sni').length > 0
+    ? queryValue(query, 'sni') : queryValue(query, 'peer');
+  lines.push('- name: ' + quoteYamlScalar(uriDisplayName(parsed)));
+  lines.push('  type: trojan');
+  lines.push('  server: ' + quoteYamlScalar(parsed.host));
+  lines.push('  port: ' + parsed.port.toString());
+  lines.push('  password: ' + quoteYamlScalar(parsed.userInfo));
+  if (sni.length > 0) {
+    lines.push('  sni: ' + quoteYamlScalar(sni));
+  }
+  if (queryFlag(query, 'allowInsecure')) {
+    lines.push('  skip-cert-verify: true');
+  }
+  lines.push('  udp: true');
+  return lines;
+}
+
+/** True when the text carries at least one supported proxy URI line. */
+function hasProxyUriLine(text: string): boolean {
+  const lines: Array<string> = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const lower: string = lines[i].trim().toLowerCase();
+    if (lower.startsWith('ss://') || lower.startsWith('vmess://') ||
+      lower.startsWith('vless://') || lower.startsWith('trojan://')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** True when a top-level `proxies:` key exists (Clash / mihomo YAML). */
+function hasTopLevelProxiesKey(text: string): boolean {
+  const lines: Array<string> = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line: string = lines[i];
+    if (line.length > 0 && line.charAt(0) !== ' ' &&
+      line.trim().startsWith('proxies:')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Synthesize canonical mihomo YAML from a V2Ray URI list ('' when none). */
+function buildYamlFromUriList(text: string): string {
+  const out: Array<string> = ['proxies:'];
+  const lines: Array<string> = text.split('\n');
+  let nodeCount: number = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line: string = lines[i].trim();
+    if (line.length === 0 || line.startsWith('#')) {
+      continue;
+    }
+    const lower: string = line.toLowerCase();
+    let block: Array<string> = [];
+    if (lower.startsWith('ss://')) {
+      block = buildSsProxy(line.substring('ss://'.length));
+    } else if (lower.startsWith('vmess://')) {
+      block = buildVmessProxy(line.substring('vmess://'.length));
+    } else if (lower.startsWith('vless://')) {
+      block = buildVlessProxy(line.substring('vless://'.length));
+    } else if (lower.startsWith('trojan://')) {
+      block = buildTrojanProxy(line.substring('trojan://'.length));
+    }
+    if (block.length === 0) {
+      continue;
+    }
+    for (let k = 0; k < block.length; k++) {
+      out.push(block[k]);
+    }
+    nodeCount++;
+  }
+  return nodeCount > 0 ? out.join('\n') : '';
+}
+
+/** Recursive dispatcher backing `normalizeSubscriptionFallback`. */
+function normalizeFallbackText(text: string, depth: number): FallbackNormalizationResult {
+  let body: string = text;
+  // Strip a UTF-8 BOM that airports sometimes prepend.
+  if (body.length > 0 && body.charCodeAt(0) === 0xFEFF) {
+    body = body.substring(1);
+  }
+  if (body.trim().length === 0) {
+    const empty: FallbackNormalizationResult = {
+      ok: false,
+      yaml: '',
+      error: 'subscription body is empty'
+    };
+    return empty;
+  }
+  if (hasTopLevelProxiesKey(body)) {
+    const yaml: FallbackNormalizationResult = { ok: true, yaml: body, error: '' };
+    return yaml;
+  }
+  if (hasProxyUriLine(body)) {
+    const synthesized: string = buildYamlFromUriList(body);
+    if (synthesized.length > 0) {
+      const ok: FallbackNormalizationResult = { ok: true, yaml: synthesized, error: '' };
+      return ok;
+    }
+  }
+  if (depth < 2) {
+    // Only attempt Base64 when the body carries no YAML / URI structure: a
+    // decoded Clash subscription (YAML or a URI list) is re-dispatched, while
+    // an arbitrary text body decodes to garbage and is rejected below.
+    const decoded: string = base64DecodeText(body);
+    if (decoded.length > 0 && decoded.trim().length > 0 && decoded !== body) {
+      const nested: FallbackNormalizationResult = normalizeFallbackText(decoded, depth + 1);
+      if (nested.ok) {
+        return nested;
+      }
+    }
+  }
+  const invalid: FallbackNormalizationResult = {
+    ok: false,
+    yaml: '',
+    error: 'unrecognized subscription format (expected Clash YAML, Base64 or a URI list)'
+  };
+  return invalid;
+}
+
+/**
+ * Pure-TS normalization fallback: turns raw subscription text (Clash YAML,
+ * Base64-wrapped YAML / URI list, or a plain URI list) into mihomo YAML.
+ * Exported for the deterministic unit tests that exercise the no-native path.
+ */
+export function normalizeSubscriptionFallback(body: string): FallbackNormalizationResult {
+  return normalizeFallbackText(body, 0);
+}
+
+/**
+ * Parse raw subscription text through the PURE-TS pipeline only.
+ * Applies the same 8 MB cap and strict parse/validation as the native path,
+ * and returns the normalized YAML ready for cache persistence.
+ */
+export function parseSubscriptionTextFallback(text: string): SubscriptionParseResult {
+  const failed: SubscriptionParseResult = emptyResult();
+  if (text.trim().length === 0) {
+    failed.error = 'subscription body is empty';
+    return failed;
+  }
+  if (text.length > MAX_SUBSCRIPTION_BODY_BYTES) {
+    failed.error = 'subscription body exceeds the 8 MB limit';
+    return failed;
+  }
+  const normalized: FallbackNormalizationResult = normalizeSubscriptionFallback(text);
+  if (!normalized.ok) {
+    failed.error = normalized.error;
+    return failed;
+  }
+  const parsed: ParsedSubscriptionData = SubscriptionLoader.parseYaml(normalized.yaml);
+  if (parsed.proxies.length === 0) {
+    failed.error = 'no nodes parsed from subscription';
+    return failed;
+  }
+  const result: SubscriptionParseResult = {
+    ok: true,
+    data: parsed,
+    rawYaml: normalized.yaml,
+    updateIntervalHours: 0
+  };
+  return result;
+}
+
 /** Extract a scalar field value from a "- key: value" style line. */
 function fieldOf(line: string, key: string): string {
   const idx: number = line.indexOf(key + ':');
@@ -498,61 +1287,81 @@ export class SubscriptionLoader {
   /** Shared normalize (incl. proxy-providers 2-pass) + parse pipeline. */
   private static async normalizeAndParse(body: string): Promise<SubscriptionParseResult> {
     const failed: SubscriptionParseResult = emptyResult();
+    // Hard body cap applies to BOTH the network fetch and direct paste paths,
+    // before any parsing / decoding work can allocate on a hostile payload.
+    if (body.length > MAX_SUBSCRIPTION_BODY_BYTES) {
+      failed.error = 'subscription body exceeds the 8 MB limit';
+      return failed;
+    }
     let yamlText: string = '';
+    let nativeError: string = '';
     try {
       const input: NormalizeInput = { body: body, providers: [] };
       let normalized: NormalizeResult =
         JSON.parse(MihomoCore.normalizeSubscription(JSON.stringify(input))) as NormalizeResult;
       if (normalized === undefined || normalized === null) {
-        failed.error = 'normalizer returned empty result';
-        return failed;
-      }
-      if (!normalized.ok) {
-        failed.error = normalized.error !== undefined ? normalized.error : 'subscription format invalid';
-        return failed;
-      }
-      // 2-pass: the normalizer may report proxy-providers that need fetching.
-      if (normalized.providers.length > MAX_PROXY_PROVIDERS) {
-        failed.error = 'subscription declares more than 16 proxy-providers';
-        return failed;
-      }
-      for (let i = 0; i < normalized.providers.length; i++) {
-        const provider: ProviderRequest = normalized.providers[i];
-        if (!isAllowedProviderUrl(provider.url)) {
-          // SSRF guard: never fetch loopback / LAN / non-http provider URLs.
-          failed.error = 'proxy-provider url rejected (must be public http/https)';
+        nativeError = 'normalizer returned empty result';
+      } else if (!normalized.ok) {
+        nativeError = normalized.error !== undefined ? normalized.error : 'subscription format invalid';
+      } else {
+        // 2-pass: the normalizer may report proxy-providers that need fetching.
+        if (normalized.providers.length > MAX_PROXY_PROVIDERS) {
+          failed.error = 'subscription declares more than 16 proxy-providers';
           return failed;
         }
-        const providerInterval: IntervalBox = new IntervalBox();
-        let providerBody: string = '';
-        try {
-          providerBody = await httpGetText(provider.url, providerInterval);
-        } catch (err) {
-          failed.error = 'proxy-provider fetch failed: ' +
-            (err instanceof Error ? err.message : JSON.stringify(err));
-          return failed;
+        for (let i = 0; i < normalized.providers.length; i++) {
+          const provider: ProviderRequest = normalized.providers[i];
+          if (!isAllowedProviderUrl(provider.url)) {
+            // SSRF guard: never fetch loopback / LAN / non-http provider URLs.
+            failed.error = 'proxy-provider url rejected (must be public http/https)';
+            return failed;
+          }
+          const providerInterval: IntervalBox = new IntervalBox();
+          let providerBody: string = '';
+          try {
+            providerBody = await httpGetText(provider.url, providerInterval);
+          } catch (err) {
+            failed.error = 'proxy-provider fetch failed: ' +
+              (err instanceof Error ? err.message : JSON.stringify(err));
+            return failed;
+          }
+          if (providerBody.length > MAX_SUBSCRIPTION_BODY_BYTES) {
+            failed.error = 'proxy-provider body exceeds the 8 MB limit';
+            return failed;
+          }
+          input.providers.push({
+            name: provider.name,
+            body: providerBody
+          });
         }
-        if (providerBody.length > MAX_SUBSCRIPTION_BODY_BYTES) {
-          failed.error = 'proxy-provider body exceeds the 8 MB limit';
-          return failed;
+        if (input.providers.length > 0) {
+          normalized =
+            JSON.parse(MihomoCore.normalizeSubscription(JSON.stringify(input))) as NormalizeResult;
+          if (!normalized.ok || normalized.yaml.length === 0 || normalized.providers.length > 0) {
+            failed.error = normalized.error !== undefined ? normalized.error : 'proxy-providers incomplete';
+            return failed;
+          }
         }
-        input.providers.push({
-          name: provider.name,
-          body: providerBody
-        });
+        yamlText = normalized.yaml.length > 0 ? normalized.yaml : '';
+        if (yamlText.length === 0) {
+          nativeError = 'normalizer returned empty yaml';
+        }
       }
-      if (input.providers.length > 0) {
-        normalized =
-          JSON.parse(MihomoCore.normalizeSubscription(JSON.stringify(input))) as NormalizeResult;
-        if (!normalized.ok || normalized.yaml.length === 0 || normalized.providers.length > 0) {
-          failed.error = normalized.error !== undefined ? normalized.error : 'proxy-providers incomplete';
-          return failed;
-        }
-      }
-      yamlText = normalized.yaml;
     } catch (err) {
-      failed.error = 'normalize failed: ' +
+      // Native bridge unavailable (x86_64 emulator, dlopen failure, NAPI
+      // exception, local JSVM stub): the pure-TS fallback below takes over.
+      nativeError = 'normalize failed: ' +
         (err instanceof Error ? err.message : JSON.stringify(err));
+    }
+    if (yamlText.length === 0) {
+      const fallback: SubscriptionParseResult = parseSubscriptionTextFallback(body);
+      if (fallback.ok) {
+        return fallback;
+      }
+      const fallbackError: string = fallback.error !== undefined ? fallback.error : 'parse failed';
+      failed.error = nativeError.length > 0
+        ? nativeError + '; pure-TS fallback: ' + fallbackError
+        : fallbackError;
       return failed;
     }
     const parsed: ParsedSubscriptionData = SubscriptionLoader.parseYaml(yamlText);
@@ -588,7 +1397,11 @@ export class SubscriptionLoader {
     const blocks: Array<Array<string>> = splitYamlList(seg);
     const nodes: Array<ProxyNode> = [];
     for (let i = 0; i < blocks.length; i++) {
-      const norm: Array<string> = normalizeBlock(blocks[i]);
+      // Inline flow mappings (`- {name: A, type: ss, ...}`) are canonicalized
+      // into a block item first so the field extraction / line preservation
+      // below works identically for both YAML shapes.
+      const flowBlock: Array<string> | null = flowMappingToBlock(blocks[i][0]);
+      const norm: Array<string> = normalizeBlock(flowBlock !== null ? flowBlock : blocks[i]);
       let name: string = fieldOf(norm[0], 'name');
       let type: string = fieldOf(norm[0], 'type');
       let server: string = fieldOf(norm[0], 'server');
@@ -626,7 +1439,18 @@ export class SubscriptionLoader {
       if (name.length === 0) {
         continue;
       }
+      // A node named after a mihomo builtin (DIRECT / GLOBAL / COMPATIBLE /
+      // PASS / REJECT) would shadow that outbound — DIRECT means a raw IP
+      // leak. Structural junk (no server, loopback / placeholder server or an
+      // invalid TCP port) can never become a working proxy either. Both are
+      // dropped at PARSE time so no downstream stage can resurrect them.
+      if (isReservedBuiltinNodeName(name)) {
+        continue;
+      }
       const portNum: number = parseInt(port, 10);
+      if (!isRoutableNode(server, portNum)) {
+        continue;
+      }
       const lines: Array<string> = norm;
       const node: ProxyNode = {
         name: name,
@@ -681,7 +1505,7 @@ export class SubscriptionLoader {
                 }
                 if (ind === baseIndent) {
                   const v: string = yamlScalar(t.substring(2).trim());
-                  if (v.length > 0) {
+                  if (v.length > 0 && !isBlockedGroupMember(v)) {
                     proxies.push(v);
                   }
                 }
@@ -705,6 +1529,23 @@ export class SubscriptionLoader {
             }
           }
           if (t.startsWith('proxies:')) {
+            // Inline flow list (`proxies: [A, "B, C", D]`) — quote-aware so a
+            // comma inside a node name never splits a member.
+            const inlineBody: string = t.substring('proxies:'.length).trim();
+            if (inlineBody.startsWith('[')) {
+              const close: number = inlineBody.lastIndexOf(']');
+              const body: string = close > 0
+                ? inlineBody.substring(1, close) : inlineBody.substring(1);
+              const entries: Array<string> = splitFlowTopLevel(body);
+              for (let e = 0; e < entries.length; e++) {
+                const member: string = yamlScalar(entries[e].trim());
+                if (member.length > 0 && !isBlockedGroupMember(member) &&
+                  proxies.indexOf(member) < 0) {
+                  proxies.push(member);
+                }
+              }
+              continue;
+            }
             proxiesKeyIndent = ind;
             continue;
           }

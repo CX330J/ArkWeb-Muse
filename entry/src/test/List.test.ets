@@ -20,6 +20,7 @@ import webContextMenuProxyTest from './WebContextMenuProxy.test';
 import auditWave1ProxyTest from './AuditWave1Proxy.test';
 import auditWave2WiringTest from './AuditWave2Wiring.test';
 import iteration3PerfUxTest from './Iteration3PerfUx.test';
+import dualModeAndMultiPoolE2ETest from './DualModeAndMultiPoolE2E.test';
 
 export default function testsuite() {
   contractsSmokeTest();
@@ -43,4 +44,5 @@ export default function testsuite() {
   auditWave1ProxyTest();
   auditWave2WiringTest();
   iteration3PerfUxTest();
+  dualModeAndMultiPoolE2ETest();
 }

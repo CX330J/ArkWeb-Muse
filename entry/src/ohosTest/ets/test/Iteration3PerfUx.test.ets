@@ -49,7 +49,8 @@ import {
   ProxyUiColors,
   contrastRatio,
   delayStatusColor,
-  readableForegroundOn
+  readableForegroundOn,
+  relativeLuminance
 } from '../../../main/ets/ui/proxy/ProxyUiModels';
 import {
   heroModeColor,
@@ -376,10 +377,17 @@ export default function iteration3PerfUxTest() {
       it('segmentedBarNeutralTokens', 0, () => {
         // Recessed track + elevated active surface (never solid brand blue).
         expect(ProxyUiColors.segmentedTrack(false)).assertEqual('#ECEEF3');
-        expect(ProxyUiColors.segmentedTrack(true)).assertEqual('#1A1E26');
+        expect(ProxyUiColors.segmentedTrack(true)).assertEqual('#11141A');
         expect(ProxyUiColors.segmentedActiveSurface(false)).assertEqual('#FFFFFF');
-        expect(ProxyUiColors.segmentedActiveSurface(true)).assertEqual('#2C3340');
-        expect(ProxyUiColors.segmentedActiveBorder(true)).assertEqual('#3B4454');
+        expect(ProxyUiColors.segmentedActiveSurface(true)).assertEqual('#2B3240');
+        expect(ProxyUiColors.segmentedActiveBorder(true)).assertEqual('#3E4758');
+        // The recessed dark track must be visibly DARKER than the card surface
+        // (`#1B1E24`) so the segmented bar never vanishes into the card.
+        expect(relativeLuminance(ProxyUiColors.segmentedTrack(true)) <
+          relativeLuminance(getPalette(true).bgCard)).assertTrue();
+        // The elevated active pill must be LIGHTER than the track.
+        expect(relativeLuminance(ProxyUiColors.segmentedActiveSurface(true)) >
+          relativeLuminance(ProxyUiColors.segmentedTrack(true))).assertTrue();
         // Active-segment ink stays WCAG AA on the elevated surface.
         expect(contrastRatio(ProxyUiColors.text(false),
           ProxyUiColors.segmentedActiveSurface(false)) >= 4.5).assertTrue();

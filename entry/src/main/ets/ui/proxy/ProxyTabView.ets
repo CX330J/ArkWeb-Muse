@@ -288,16 +288,6 @@ export struct ProxyTabView {
   /** Host-owned subscription manager sheet (Index.ets / SubscriptionSheetHost). */
   onManageSubscriptions: () => void = () => {};
 
-  private activeSubscription(): SubscriptionRecord | null {
-    for (let i = 0; i < this.subscriptions.length; i++) {
-      const record: SubscriptionRecord = this.subscriptions[i];
-      if (record.id === this.snapshot.activeSubscriptionId) {
-        return record;
-      }
-    }
-    return null;
-  }
-
   /**
    * Subscription bar title. When several airports are loaded, spell out that
    * the active one is part of a larger merged pool (e.g. `A 等 3 订阅`).

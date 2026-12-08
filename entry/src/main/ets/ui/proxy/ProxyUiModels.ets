@@ -214,19 +214,24 @@ export class ProxyUiColors {
     return ProxyUiColors.palette(dark).bgElevated;
   }
 
-  /** Recessed track behind the elevated HarmonyOS 7 segmented bar. */
+  /**
+   * Recessed track behind the elevated HarmonyOS 7 segmented bar.
+   * Dark mode uses a deep `#11141A` well so the track reads as clearly
+   * recessed inside the `#1B1E24` card surface (the old `#1A1E26` was almost
+   * indistinguishable from the card and the bar visually vanished).
+   */
   static segmentedTrack(dark: boolean): string {
-    return dark ? '#1A1E26' : '#ECEEF3';
+    return dark ? '#11141A' : '#ECEEF3';
   }
 
   /** Elevated active-segment surface (never solid brand blue). */
   static segmentedActiveSurface(dark: boolean): string {
-    return dark ? '#2C3340' : '#FFFFFF';
+    return dark ? '#2B3240' : '#FFFFFF';
   }
 
   /** Hairline outline that keeps the dark-mode active segment crisp. */
   static segmentedActiveBorder(dark: boolean): string {
-    return '#3B4454';
+    return '#3E4758';
   }
 
   /** Chip resting text. */
@@ -838,29 +843,6 @@ export function nodeSubTagText(
     result = result + ' · 家宽';
   }
   return result;
-}
-
-/** Formats a ScreeningPhase enum into its live runner label. */
-export function screeningPhaseLabel(phase: string): string {
-  if (phase === 'network') {
-    return '网络探测';
-  }
-  if (phase === 'screen') {
-    return '节点筛查';
-  }
-  if (phase === 'planning') {
-    return '冻结候选';
-  }
-  if (phase === 'verify') {
-    return '复验';
-  }
-  if (phase === 'evaluated') {
-    return '完成';
-  }
-  if (phase === 'error') {
-    return '筛选出错';
-  }
-  return '未开始';
 }
 
 /** Percent (0..100) for the screening progress bar. */

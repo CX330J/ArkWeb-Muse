@@ -32,7 +32,6 @@ import {
   HopAttributionStatus,
   LandingExitConfig,
   LandingProtocol,
-  ProxyMode,
   ProxyNode,
   TransitSelectionMode
 } from '../../contracts/ProxyContracts';
@@ -229,7 +228,6 @@ export struct ChainedProxyCard {
   @Prop chainEnabled: boolean = false;
   @Prop @Watch('onConfigPropChanged') config: ChainAdvancedConfig = defaultChainConfig();
   @Prop @Watch('onAttributionPropChanged') attribution: HopAttributionResult = defaultAttribution();
-  @Prop currentMode: ProxyMode = ProxyMode.DIRECT;
   @Prop transitCandidates: Array<ProxyNode> = [];
   @Prop @Watch('onSavingPropChanged') saving: boolean = false;
   @Prop lastError: string = '';
