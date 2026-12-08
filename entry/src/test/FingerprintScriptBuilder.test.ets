@@ -13,6 +13,10 @@
  *  - iframes get the same WebRTC shield, navigator, screen, DPR, Date/Intl.
  *  - the bounded generated-script LRU: hits return identical bytes, any
  *    spoofing-field / hash edit invalidates, and eviction is bounded.
+ *  - zero-jank hot paths: precomputed rect offsets + native DOMRect, an
+ *    allocation-free Date decomposition with a per-year DST bounds cache,
+ *    a bounded Intl formatter LRU, and no observers / polling / input
+ *    listeners in the injected script.
  *
  * Mirrored pair: entry/src/test/FingerprintScriptBuilder.test.ets and
  * entry/src/ohosTest/ets/test/FingerprintScriptBuilder.test.ets — keep both
@@ -211,14 +215,16 @@ export default function fingerprintScriptBuilderTest() {
           expect(script.indexOf('markNative(Date.prototype.' + names[i] + ')'))
             .assertLargerOrEqual(0);
         }
+        // Hot path: ONE getTime() call per getter; dateParts() is NaN-safe
+        // (invalid dates produce NaN fields) and allocation-free.
         expect(script.indexOf(
-          'Date.prototype.getFullYear=function(){var t=this.getTime();return isNaN(t)?NaN:dateParts(this).y;};'))
+          'Date.prototype.getFullYear=function(){return dateParts(this.getTime()).y;};'))
           .assertLargerOrEqual(0);
         expect(script.indexOf(
-          'Date.prototype.getYear=function(){var t=this.getTime();return isNaN(t)?NaN:dateParts(this).y-1900;};'))
+          'Date.prototype.getYear=function(){return dateParts(this.getTime()).y-1900;};'))
           .assertLargerOrEqual(0);
         expect(script.indexOf(
-          'Date.prototype.getHours=function(){var t=this.getTime();return isNaN(t)?NaN:dateParts(this).h;};'))
+          'Date.prototype.getHours=function(){return dateParts(this.getTime()).h;};'))
           .assertLargerOrEqual(0);
       });
 
@@ -226,15 +232,17 @@ export default function fingerprintScriptBuilderTest() {
         const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
         expect(script.indexOf('return isNaN(t)?NaN:tzOffsetFor(t);')).assertLargerOrEqual(0);
         expect(script.indexOf(
-          'Date.prototype.toDateString=function(){var t=this.getTime();return isNaN(t)?"Invalid Date":toStrPrefix(this).trim();};'))
+          'Date.prototype.toDateString=function(){var t=this.getTime();return isNaN(t)?"Invalid Date":toStrPrefix(t).trim();};'))
           .assertLargerOrEqual(0);
         // toTimeString/toString and the locale family are invalid-safe too.
         expect(script.indexOf(
-          'Date.prototype.toTimeString=function(){var t=this.getTime();return isNaN(t)?"Invalid Date":usTimeString(this);};'))
+          'Date.prototype.toTimeString=function(){var t=this.getTime();return isNaN(t)?"Invalid Date":usTimeString(t);};'))
           .assertLargerOrEqual(0);
+        // toString runs dateParts() once and builds every field from it.
         expect(script.indexOf(
-          'Date.prototype.toString=function(){var t=this.getTime();return isNaN(t)?"Invalid Date":toStrPrefix(this)+usTimeString(this);};'))
+          'Date.prototype.toString=function(){var t=this.getTime();if(isNaN(t)){return "Invalid Date";}var p=dateParts(t);'))
           .assertLargerOrEqual(0);
+        expect(script.indexOf('tzNameOf(p.off)')).assertLargerOrEqual(0);
       });
 
       it('iframePropagationCopiesEveryDateGetter', 0, () => {
@@ -250,12 +258,21 @@ export default function fingerprintScriptBuilderTest() {
 
       it('dstTableUsesUnpatchedUtcWeekdayArithmetic', 0, () => {
         // Using new Date(y,m,1).getDay() would read the spoofed calendar
-        // (getDay is patched above); UTC arithmetic is timezone-independent.
+        // (getDay is patched above); the captured NATIVE Date/UTC getters are
+        // timezone-independent AND immune to page tampering.
         const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
-        expect(script.indexOf('new Date(Date.UTC(year,2,1))).getUTCDay()')).assertLargerOrEqual(0);
-        expect(script.indexOf('new Date(Date.UTC(year,10,1))).getUTCDay()')).assertLargerOrEqual(0);
+        expect(script.indexOf('NativeGetUTCDay.call(new NativeDate(NativeDateUTC(year,2,1)))'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('NativeGetUTCDay.call(new NativeDate(NativeDateUTC(year,10,1)))'))
+          .assertLargerOrEqual(0);
         expect(script.indexOf('14-((new Date(year,2,1)).getDay())')).assertEqual(-1);
         expect(script.indexOf('7-((new Date(year,10,1)).getDay())')).assertEqual(-1);
+        // The transition instants are zone-correct UTC bounds: 02:00 local
+        // standard for the start and 02:00 local daylight for the end.
+        expect(script.indexOf('__dstStart=NativeDateUTC(year,2,secondSun,2,0,0)+TZ_OFF*60000;'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('__dstEnd=NativeDateUTC(year,10,firstSun,2,0,0)+(TZ_OFF-60)*60000;'))
+          .assertLargerOrEqual(0);
       });
 
       it('pinsIntlPrototypeConstructorToPatchedDTF', 0, () => {
@@ -424,15 +441,156 @@ export default function fingerprintScriptBuilderTest() {
         // so right-left === width / bottom-top === height still hold. The old
         // code added the offset to width/height too, reporting a rectangle
         // whose own fields disagreed by 1e-4 px (trivially detectable).
-        expect(script.indexOf('this.width=rect.width;this.height=rect.height;'))
+        expect(script.indexOf('this.width=w;this.height=h;')).assertLargerOrEqual(0);
+        expect(script.indexOf('this.width=w+RECT_DX;')).assertEqual(-1);
+        expect(script.indexOf('this.height=h+RECT_DY;')).assertEqual(-1);
+        // Edges are derived from the translated origin, so right === left +
+        // width and bottom === top + height hold exactly (native DOMRect
+        // semantics) instead of adding the offset to both origin and edge.
+        expect(script.indexOf('this.top=y;this.right=rect+w;this.bottom=y+h;this.left=rect;'))
           .assertLargerOrEqual(0);
-        expect(script.indexOf('this.width=rect.width+RECT_DX;')).assertEqual(-1);
-        expect(script.indexOf('this.height=rect.height+RECT_DY;')).assertEqual(-1);
-        expect(script.indexOf('this.left=rect.left+RECT_DX;')).assertLargerOrEqual(0);
-        expect(script.indexOf('this.top=rect.top+RECT_DY;')).assertLargerOrEqual(0);
+        // Native DOMRect fast path (genuine DOMRect identity), JRect fallback.
+        expect(script.indexOf(
+          'new DOMRectCtor(rect.x+RECT_DX,rect.y+RECT_DY,rect.width,rect.height)'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'new JRect(rect.x+RECT_DX,rect.y+RECT_DY,rect.width,rect.height)'))
+          .assertLargerOrEqual(0);
         // Read-only patch: no style/layout writes that could reflow muse.ai.
         expect(script.indexOf('style.left')).assertEqual(-1);
         expect(script.indexOf('style.top')).assertEqual(-1);
+      });
+    });
+
+    // ---------- Zero-jank hot-path contract (Iteration 13B) ----------
+
+    describe('hotPathMicroOptimizations', () => {
+      it('rectHotPathBuildsOneNativeDomRectFromPrecomputedOffsets', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        // DOMRect is probed ONCE at bootstrap; each call then allocates a
+        // single rect from the precomputed ±0.0001 px translation.
+        expect(script.indexOf('var DOMRectCtor=null;')).assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'try{if(typeof DOMRect==="function"){var __probeRect=new DOMRect(0,0,0,0);'))
+          .assertLargerOrEqual(0);
+        // getBoundingClientRect: one monomorphic helper call, no hashing,
+        // no per-call closure/descriptor work.
+        expect(script.indexOf('return jitterRect(origGBCR.call(this));};'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'function jitterRect(rect){if(!rect){return rect;}return DOMRectCtor?new DOMRectCtor(rect.x+RECT_DX,rect.y+RECT_DY,rect.width,rect.height):new JRect(rect.x+RECT_DX,rect.y+RECT_DY,rect.width,rect.height);}'))
+          .assertLargerOrEqual(0);
+        // getClientRects: plain indexed loop, one rect per entry.
+        expect(script.indexOf(
+          'for(var i=0;i<n;i++){var r=list[i];out[i]=DOMRectCtor?new DOMRectCtor(r.x+RECT_DX,r.y+RECT_DY,r.width,r.height):new JRect(r.x+RECT_DX,r.y+RECT_DY,r.width,r.height);}'))
+          .assertLargerOrEqual(0);
+        // The fallback constructor takes numbers directly (no temp object).
+        expect(script.indexOf('function JRect(rect){var y=arguments[1],w=arguments[2],h=arguments[3];'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('RECT_DX=noiseFor(SEED,1,0,1)*0.0001')).assertLargerOrEqual(0);
+      });
+
+      it('dateHotPathIsAllocationFree', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        // Internal calendar math uses captured NATIVE handles and pure
+        // arithmetic: no Date allocation, no re-entry into the patched Date.
+        expect(script.indexOf('var NativeDate=Date;')).assertLargerOrEqual(0);
+        expect(script.indexOf('var NativeDateUTC=NativeDate.UTC;')).assertLargerOrEqual(0);
+        expect(script.indexOf('NativeGetUTCFullYear.call(new NativeDate(utcMs))'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'var DP={y:0,mo:0,dd:0,h:0,mi:0,s:0,ms:0,wd:0,off:0};')).assertLargerOrEqual(0);
+        expect(script.indexOf('function dateParts(t){')).assertLargerOrEqual(0);
+        expect(script.indexOf('var days=mfloor(local/86400000);')).assertLargerOrEqual(0);
+        // The emitted script never constructs the (patched) Date inside its
+        // own hot paths; only OrigDate/NativeDate handles are used.
+        expect(script.indexOf('new Date(')).assertEqual(-1);
+        // No per-call arguments array in either patched constructor.
+        expect(script.indexOf('Array.prototype.slice')).assertEqual(-1);
+        expect(script.indexOf('function PatchedDate(){var n=arguments.length;'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('function PatchedDTF(locales,options){'))
+          .assertLargerOrEqual(0);
+      });
+
+      it('dstBoundsAreCachedPerYearAndZoneCorrect', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf(
+          'var __dstWinStart=0,__dstWinEnd=0,__dstStart=0,__dstEnd=0,__dstReady=false;'))
+          .assertLargerOrEqual(0);
+        // O(1) hot path: numeric comparisons, no Date, no DST table walk.
+        expect(script.indexOf(
+          'if(!__dstReady||utcMs<__dstWinStart||utcMs>=__dstWinEnd){'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'return (utcMs>=__dstStart&&utcMs<__dstEnd)?TZ_OFF-60:TZ_OFF;'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('__usDstOffsetMinutes')).assertEqual(-1);
+        expect(script.indexOf('function tzName(utcMs)')).assertEqual(-1);
+      });
+
+      it('intlFormattersAreCachedInABoundedLru', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        // Cap 32: memory never grows with browsing time.
+        expect(script.indexOf('var FMT_KEYS=[],FMT_VALS=[],FMT_CAP=32;')).assertLargerOrEqual(0);
+        expect(script.indexOf('var fmtFor=function(l,o){')).assertLargerOrEqual(0);
+        // Fixed option-name key: no per-call for-in / array / sort churn.
+        expect(script.indexOf(
+          'var DTF_OPT_NAMES=["localeMatcher","calendar","numberingSystem","hour12","hourCycle","timeZone"'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'for(var i=0;i<DTF_OPT_NAMES.length;i++){var v=o[DTF_OPT_NAMES[i]];'))
+          .assertLargerOrEqual(0);
+        // The caller's options object is cloned, never mutated (null proto
+        // so a page-defined setter on Object.prototype cannot run).
+        expect(script.indexOf('var oc=Object.create(null);')).assertLargerOrEqual(0);
+        // Date.toLocale* uses the cache and the cached bound format fn.
+        expect(script.indexOf('return fmtFor(l,o).fmt(this);')).assertLargerOrEqual(0);
+        expect(script.indexOf('return fmtFor(l,opt).fmt(this);')).assertLargerOrEqual(0);
+        expect(script.indexOf('var entry={dtf:dtf,fmt:dtf.format};')).assertLargerOrEqual(0);
+        // LRU touch + bounded eviction.
+        expect(script.indexOf(
+          'FMT_KEYS.splice(j,1);FMT_VALS.splice(j,1);FMT_KEYS.push(key);FMT_VALS.push(hit);'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'if(FMT_KEYS.length>=FMT_CAP){FMT_KEYS.shift();FMT_VALS.shift();}'))
+          .assertLargerOrEqual(0);
+        // resolvedOptions is a ONE-TIME prototype patch, not a per-instance
+        // closure; construction no longer uses slice/concat/bind.apply.
+        expect(script.indexOf(
+          'Object.defineProperty(OrigDTF.prototype,"resolvedOptions"'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('inst.resolvedOptions=function')).assertEqual(-1);
+        expect(script.indexOf('Function.prototype.bind.apply')).assertEqual(-1);
+        // The PUBLIC constructor stays identity-fresh (no cached instance).
+        expect(script.indexOf('return OrigDTF(l,o);')).assertLargerOrEqual(0);
+      });
+
+      it('hotPathsStayObserverFreeAndPassive', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        // No observers, no polling, no global input/scroll handlers: nothing
+        // in the injected script can add per-frame work on muse.ai.
+        expect(script.indexOf('MutationObserver')).assertEqual(-1);
+        expect(script.indexOf('setInterval')).assertEqual(-1);
+        expect(script.indexOf('setTimeout')).assertEqual(-1);
+        expect(script.indexOf('requestAnimationFrame')).assertEqual(-1);
+        expect(script.indexOf('window.addEventListener')).assertEqual(-1);
+        expect(script.indexOf('document.addEventListener')).assertEqual(-1);
+        expect(script.indexOf('"scroll"')).assertEqual(-1);
+        expect(script.indexOf('"click"')).assertEqual(-1);
+        expect(script.indexOf('"touchstart"')).assertEqual(-1);
+        expect(script.indexOf('"touchmove"')).assertEqual(-1);
+        expect(script.indexOf('"wheel"')).assertEqual(-1);
+      });
+
+      it('mathIntrinsicsAreCapturedForHotLoops', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf(
+          'var mfloor=Math.floor,mimul=Math.imul,mmin=Math.min,mmax=Math.max,mabs=Math.abs;'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('var h=mimul(x,374761393)')).assertLargerOrEqual(0);
+        // Canvas / WebGL per-pixel loops also use the captured intrinsics.
+        expect(script.indexOf('mmax(0,mmin(255,d[i+c]+n))')).assertLargerOrEqual(0);
       });
     });
 
