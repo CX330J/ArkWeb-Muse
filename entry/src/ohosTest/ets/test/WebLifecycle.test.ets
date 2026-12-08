@@ -22,8 +22,15 @@ import {
   FB_STATIC_CDN_ORIGIN,
   beginPostGatePrewarmEpoch,
   prewarmPostGateOrigins,
-  resetPostGatePrewarmEpoch
+  resetPostGatePrewarmEpoch,
+  MUSE_PERF_LOG_PREFIX,
+  sanitizeMusePerfLine
 } from '../../../main/ets/web/WebLifecycle';
+import {
+  HOVER_FIX_JS,
+  ICON_BOOST_JS,
+  WEB_PERF_PROBE_JS
+} from '../../../main/ets/web/WebEnhancementScripts';
 
 export default function webLifecycleTest() {
   describe('webLifecycle', () => {
@@ -144,6 +151,112 @@ export default function webLifecycleTest() {
         expect(nextEpoch > epoch).assertTrue();
         expect(prewarmPostGateOrigins(nextEpoch, 2000)).assertTrue();
         resetPostGatePrewarmEpoch();
+      });
+    });
+
+    // Iteration 16A: [MUSE_PERF] accepts the legacy 4-field shape, the
+    // extended 6-field shape (svgs/nudged) and the tap-latency shape while
+    // rejecting every forged/non-numeric/URL payload.
+    describe('musePerfSanitizerFormats', () => {
+      it('acceptsLegacyFourFieldPayload', 0, () => {
+        expect(MUSE_PERF_LOG_PREFIX).assertEqual('[MUSE_PERF] ');
+        expect(sanitizeMusePerfLine('[MUSE_PERF] imgs=42 broken=3 fcp=180 lcp=420'))
+          .assertEqual('imgs=42 broken=3 fcp=180 lcp=420');
+        expect(sanitizeMusePerfLine('  [MUSE_PERF] imgs=0 broken=0 fcp=-1 lcp=-1\n'))
+          .assertEqual('imgs=0 broken=0 fcp=-1 lcp=-1');
+      });
+
+      it('acceptsExtendedSvgPayload', 0, () => {
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=42 broken=3 fcp=180 lcp=420 svgs=17 nudged=12'))
+          .assertEqual('imgs=42 broken=3 fcp=180 lcp=420 svgs=17 nudged=12');
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=0 broken=0 fcp=-1 lcp=-1 svgs=0 nudged=0'))
+          .assertEqual('imgs=0 broken=0 fcp=-1 lcp=-1 svgs=0 nudged=0');
+      });
+
+      it('acceptsTapLatencyPayload', 0, () => {
+        expect(sanitizeMusePerfLine('[MUSE_PERF] tap=17 maxTap=83 taps=9'))
+          .assertEqual('tap=17 maxTap=83 taps=9');
+        expect(sanitizeMusePerfLine('[MUSE_PERF] tap=0 maxTap=0 taps=1'))
+          .assertEqual('tap=0 maxTap=0 taps=1');
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] tap=123456 maxTap=654321 taps=123456789'))
+          .assertEqual('tap=123456 maxTap=654321 taps=123456789');
+      });
+
+      it('rejectsPartialExtendedAndTapPayloads', 0, () => {
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=1 broken=0 fcp=1 lcp=1 svgs=2')).assertEqual('');
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=1 broken=0 fcp=1 lcp=1 svgs=2 nudged=x')).assertEqual('');
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=1 broken=0 fcp=1 lcp=1 svgs=1234567890 nudged=1'))
+          .assertEqual('');
+        expect(sanitizeMusePerfLine('[MUSE_PERF] tap=1 maxTap=2')).assertEqual('');
+        expect(sanitizeMusePerfLine('[MUSE_PERF] tap=1 maxTap=2 taps=3 extra=4'))
+          .assertEqual('');
+        expect(sanitizeMusePerfLine('[MUSE_PERF] tap=1234567 maxTap=2 taps=3'))
+          .assertEqual('');
+        expect(sanitizeMusePerfLine('[MUSE_PERF] tap=-1 maxTap=2 taps=3')).assertEqual('');
+        expect(sanitizeMusePerfLine('[MUSE_PERF] tap=1 maxTap=2 taps=3 https://muse.ai'))
+          .assertEqual('');
+        expect(sanitizeMusePerfLine('tap=1 maxTap=2 taps=3')).assertEqual('');
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] tap=1 maxTap=2 taps=3\n[MUSE_PERF] tap=9 maxTap=9 taps=9'))
+          .assertEqual('');
+      });
+
+      it('keepsExtendedLineUnderThe128CharCap', 0, () => {
+        const widest: string = '[MUSE_PERF] imgs=999999999 broken=999999999' +
+          ' fcp=-999999999 lcp=-999999999 svgs=999999999 nudged=999999999';
+        expect(widest.length <= 128).assertTrue();
+        expect(sanitizeMusePerfLine(widest).length > 0).assertTrue();
+        let oversized: string = widest + ' ';
+        for (let i = 0; i < 6; i++) {
+          oversized = oversized + 'padding-padding-padding-';
+        }
+        expect(oversized.length > 128).assertTrue();
+        expect(sanitizeMusePerfLine(oversized)).assertEqual('');
+      });
+    });
+
+    // Iteration 16A: document-start overscroll CSS + inline-SVG first-paint
+    // nudge + passive tap telemetry contracts (static script pinning).
+    describe('svgFirstPaintAndTapTelemetry', () => {
+      it('hoverFixCarriesDocumentStartOverscrollContainment', 0, () => {
+        expect(HOVER_FIX_JS.includes('overscroll-behavior-y:contain')).assertTrue();
+        expect(HOVER_FIX_JS.includes('html,body{')).assertTrue();
+        expect(HOVER_FIX_JS.includes('muse-tap-css')).assertTrue();
+      });
+
+      it('iconBoostNudgesComplexSvgsOncePerSvg', 0, () => {
+        expect(ICON_BOOST_JS.includes('__museSvgNudged')).assertTrue();
+        expect(ICON_BOOST_JS.includes('scale(1.001)')).assertTrue();
+        expect(ICON_BOOST_JS.includes('__museSvgTotal')).assertTrue();
+        expect(ICON_BOOST_JS.includes('__museSvgNudgedCount')).assertTrue();
+        expect(ICON_BOOST_JS.includes('d.length>=480')).assertTrue();
+        expect(ICON_BOOST_JS.includes('pushState')).assertTrue();
+        expect(ICON_BOOST_JS.includes('replaceState')).assertTrue();
+        expect(ICON_BOOST_JS.includes('"popstate"')).assertTrue();
+        expect(ICON_BOOST_JS.includes('DOMContentLoaded')).assertTrue();
+        // The nudge must never observe the body or listen for scroll.
+        expect(ICON_BOOST_JS.includes('observe(document.body')).assertFalse();
+        expect(ICON_BOOST_JS.includes('MutationObserver')).assertFalse();
+        expect(ICON_BOOST_JS.includes('addEventListener("scroll"')).assertFalse();
+      });
+
+      it('perfProbeReportsSvgCountsAndPassiveTapLatency', 0, () => {
+        expect(WEB_PERF_PROBE_JS.includes(' svgs="+svgs+" nudged="+nudged'))
+          .assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes('[MUSE_PERF] tap=')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes('maxTap=')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes('taps=')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes('"pointerup"')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes('{capture:true,passive:true}')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes('requestAnimationFrame')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes('MutationObserver')).assertFalse();
+        expect(WEB_PERF_PROBE_JS.includes('setInterval')).assertFalse();
       });
     });
   });

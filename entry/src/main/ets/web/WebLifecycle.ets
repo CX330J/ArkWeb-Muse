@@ -1169,28 +1169,44 @@ export function formatPerfLog(snapshot: WebPerfSnapshot): string {
 }
 
 /**
- * Prefix of the in-page, numeric-only post-load performance telemetry line
- * (`[MUSE_PERF] imgs=<n> broken=<n> fcp=<ms> lcp=<ms>`). Shared by the
- * injected probe script and the native `onConsole` sanitizer.
+ * Prefix of the in-page, numeric-only performance telemetry lines. Shared by
+ * the injected probe script and the native `onConsole` sanitizer. Accepted
+ * payload shapes (prefix excluded):
+ *   legacy one-shot   `imgs=<n> broken=<n> fcp=<ms> lcp=<ms>`
+ *   extended one-shot `... svgs=<n> nudged=<n>`
+ *   tap latency       `tap=<ms> maxTap=<ms> taps=<n>`
  */
 export const MUSE_PERF_LOG_PREFIX: string = '[MUSE_PERF] ';
 
-/** Exact numeric shape of the `[MUSE_PERF]` payload (prefix excluded). */
-const MUSE_PERF_BODY_PATTERN: RegExp =
+/**
+ * Exact numeric shapes of the accepted `[MUSE_PERF]` payloads (prefix
+ * excluded). Iteration 15A's 4-field line stays valid verbatim; Iteration
+ * 16A adds the 6-field inline-SVG counters and the tap-latency line.
+ */
+const MUSE_PERF_LEGACY_BODY_PATTERN: RegExp =
   new RegExp('^imgs=\\d{1,9} broken=\\d{1,9} fcp=-?\\d{1,9} lcp=-?\\d{1,9}$');
+const MUSE_PERF_SVG_BODY_PATTERN: RegExp =
+  new RegExp('^imgs=\\d{1,9} broken=\\d{1,9} fcp=-?\\d{1,9} lcp=-?\\d{1,9}' +
+    ' svgs=\\d{1,9} nudged=\\d{1,9}$');
+const MUSE_PERF_TAP_BODY_PATTERN: RegExp =
+  new RegExp('^tap=\\d{1,6} maxTap=\\d{1,6} taps=\\d{1,9}$');
 
-/** Longest accepted console line (the real payload is ~44 chars). */
-const MUSE_PERF_MAX_LINE_LENGTH: number = 96;
+/** Longest accepted console line (the widest real payload is ~104 chars). */
+const MUSE_PERF_MAX_LINE_LENGTH: number = 128;
 
 /**
- * Strict numeric-only sanitizer for the in-page `[MUSE_PERF]` probe line.
+ * Strict numeric-only sanitizer for the in-page `[MUSE_PERF]` probe lines.
  *
- * Returns the canonical `imgs=<n> broken=<n> fcp=<n> lcp=<n>` payload (the
- * prefix is stripped) or '' when the console line is anything else. The
- * exact-shape match means a page can NEVER smuggle a URL, title, prompt,
+ * Returns the canonical numeric payload (prefix stripped) or '' when the
+ * console line is anything else. Exactly three shapes are accepted:
+ *   1. legacy 4-field `imgs= broken= fcp= lcp=` (100% backward compatible),
+ *   2. extended 6-field `... svgs= nudged=` (Iteration 16A),
+ *   3. tap latency `tap= maxTap= taps=` (Iteration 16A).
+ * The exact-shape match means a page can NEVER smuggle a URL, title, prompt,
  * script text or arbitrary token into hilog through this channel; a line
- * with extra fields, reordered fields, non-numeric values or an embedded
- * newline is rejected outright. Paint metrics use `-1` when unavailable.
+ * with extra fields, reordered fields, non-numeric values, out-of-range
+ * digits or an embedded newline is rejected outright. Paint metrics use
+ * `-1` when unavailable.
  */
 export function sanitizeMusePerfLine(raw: string): string {
   if (raw.length === 0 || raw.length > MUSE_PERF_MAX_LINE_LENGTH) {
@@ -1206,5 +1222,11 @@ export function sanitizeMusePerfLine(raw: string): string {
   if (body.indexOf('\n') >= 0 || body.indexOf('\r') >= 0) {
     return '';
   }
-  return MUSE_PERF_BODY_PATTERN.test(body) ? body : '';
+  if (MUSE_PERF_LEGACY_BODY_PATTERN.test(body)) {
+    return body;
+  }
+  if (MUSE_PERF_SVG_BODY_PATTERN.test(body)) {
+    return body;
+  }
+  return MUSE_PERF_TAP_BODY_PATTERN.test(body) ? body : '';
 }

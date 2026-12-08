@@ -6,17 +6,20 @@
  * `runJavaScriptOnDocumentStart` (array-ordered, since API 15) with
  * `ScriptItem.scriptRules` limiting them to the Muse web origins.
  *
- * SCROLL-PERF AUDIT (Iteration 3): no snippet below registers a `scroll` /
- * `mousemove` listener, and no MutationObserver watches `document.body`. The
- * only DOM observer is bound directly to `<title>` (subtree), with a
- * non-subtree `<head>` rebind observer and an 800 ms debounce — so long
- * chat-thread flings never schedule a JS callback. The Iteration 15A perf
- * probe adds exactly one buffered PerformanceObserver (largest-contentful-
- * paint) that disconnects inside its single post-load report — it never
- * watches the DOM and never polls. Touch/wheel listeners default to passive
- * on root targets (SCROLL_PERF_JS), and the tap/hover fix is pure injected
- * CSS: zero JS runs on touchstart/touchend, so the tap path never pays a DOM
- * walk, a style recalc or a click-retargeting attribute write.
+ * SCROLL-PERF AUDIT (Iteration 3, extended in 16A): no snippet below
+ * registers a `scroll` / `mousemove` listener, and no MutationObserver
+ * watches `document.body`. The only DOM observers are bound directly to
+ * `<title>` (subtree, with a non-subtree `<head>` rebind observer and an
+ * 800 ms debounce) and the buffered PerformanceObserver pair in the perf
+ * probe (paint + largest-contentful-paint), which disconnect inside their
+ * single post-load report — they never watch the DOM and never poll. The
+ * Iteration 16A inline-SVG recovery batches its style writes into two
+ * `requestAnimationFrame` frames and is only triggered at DOMContentLoaded,
+ * load (+450 ms hydration pass), popstate / history route changes and
+ * passive clicks — never during scroll/fling. Touch/wheel listeners default
+ * to passive on root targets (SCROLL_PERF_JS), and the tap/hover fix is pure
+ * injected CSS: zero JS runs on touchstart/touchend, so the tap path never
+ * pays a DOM walk, a style recalc or a click-retargeting attribute write.
  */
 
 import {
@@ -66,6 +69,12 @@ const THEME_REPORT_TEMPLATE: string =
  *    are zeroed, so a post-tap sticky `:hover` state snaps instead of
  *    animating. This is strictly CSS-only: NO `pointer-events: none`, no
  *    attribute mutation, no listener and no layout write on the click chain.
+ *  - Iteration 16A folds the `html,body{overscroll-behavior-y:contain}`
+ *    containment (previously only applied at onPageEnd by
+ *    buildScrollSmoothnessScript) into this document-start sheet, so
+ *    vertical overscroll never chains into HarmonyOS edge gestures from
+ *    frame 0 — without an extra post-load `runJavaScript` IPC round trip.
+ *    The onPageEnd script stays exported for backward compatibility.
  *
  * The `<style id>` guard makes repeated document-start injections harmless.
  */
@@ -73,13 +82,15 @@ const HOVER_FIX_JS_BODY: string =
   '(function(){try{' +
   'var STYLE_ID=\'muse-tap-css\';' +
   'if(document.getElementById(STYLE_ID)){return;}' +
-  'var CSS=\'a,button,[role="button"],input,textarea,select,summary,[tabindex]\' +' +
+  'var CSS=\'html,body{overscroll-behavior-y:contain;' +
+  '-webkit-tap-highlight-color:transparent}\' +' +
+  '\'a,button,[role="button"],input,textarea,select,summary,[tabindex]\' +' +
   '\'{touch-action:manipulation;-webkit-tap-highlight-color:transparent}\' +' +
   '\'@media (hover:none){\' +' +
   '\'a:hover,button:hover,[role="button"]:hover,input:hover,textarea:hover,\' +' +
   '\'select:hover,summary:hover,[tabindex]:hover{\' +' +
   '\'transition-duration:0s!important;transition-delay:0s!important}\' +' +
-  '}\';' +
+  '\'}\';' +
   'var inject=function(){try{' +
   'var head=document.head||document.documentElement;' +
   'if(!head){return;}' +
@@ -347,6 +358,31 @@ export const ICON_RETRY_DATASET_KEY: string = '__museRetried';
 /** Delay after the `load` event before the broken-image scan runs (ms). */
 export const ICON_RETRY_SCAN_DELAY_MS: number = 1500;
 
+// ---------------------------------------------------------------------------
+// Inline-SVG first-paint re-rasterization nudge (Iteration 16A)
+// ---------------------------------------------------------------------------
+
+/**
+ * Minimum `path.d` attribute length that identifies a complex icon path.
+ * 480 is safely below the ~1169-char first-paint drop threshold observed on
+ * the Pura 80 while staying above trivial ticks/dividers (~200 chars).
+ */
+export const SVG_NUDGE_MIN_PATH_LENGTH: number = 480;
+/** Micro scale that invalidates Skia's cached path raster tile. */
+export const SVG_NUDGE_SCALE: string = '1.001';
+/** Dataset key (with expando fallback) marking an SVG already nudged. */
+export const SVG_NUDGE_MARKER_KEY: string = '__museSvgNudged';
+/** Total inline `<svg>` count published for the perf probe. */
+export const SVG_TOTAL_WINDOW_KEY: string = '__museSvgTotal';
+/** Cumulative nudged-SVG count published for the perf probe. */
+export const SVG_NUDGED_WINDOW_KEY: string = '__museSvgNudgedCount';
+/** Delay after `load` for the SPA-hydration nudge pass (ms). */
+export const SVG_NUDGE_HYDRATION_DELAY_MS: number = 450;
+/** Coalescing debounce for history route-change nudges (ms). */
+export const SVG_NUDGE_ROUTE_DEBOUNCE_MS: number = 180;
+/** Coalescing debounce for passive click-triggered nudges (ms). */
+export const SVG_NUDGE_CLICK_DEBOUNCE_MS: number = 220;
+
 /**
  * Passive icon warm-up + broken-icon recovery for Muse pages.
  *
@@ -362,10 +398,19 @@ export const ICON_RETRY_SCAN_DELAY_MS: number = 1500;
  *    (settings / tab panes) without polling.
  * 3. Marks offscreen images `decoding="async"` (only when the page did not
  *    choose a decoding hint) so decode work never blocks paint.
+ * 4. Iteration 16A: nudges every complex inline `<svg>` (`path.d` length
+ *    >= SVG_NUDGE_MIN_PATH_LENGTH) exactly once through a batched
+ *    `scale(1.001)` → restore transform pair, forcing Skia to re-tessellate
+ *    paths its first paint dropped. Counters are published on
+ *    `window.__museSvgTotal` / `window.__museSvgNudgedCount` for the
+ *    `[MUSE_PERF]` probe. Triggered at DOMContentLoaded, load (+450 ms
+ *    hydration pass), popstate/history changes and passive clicks — no
+ *    MutationObserver on document.body and no scroll listener.
  *
- * No layout is mutated, no click is forged and no request is duplicated
- * beyond the single retry. The scriptRules list limits injection to the Muse
- * origins and the IIFE re-checks `location.hostname`, so `fp_selftest.html`
+ * No layout is mutated (transform is compositor-only and restored in the
+ * next frame), no click is forged and no request is duplicated beyond the
+ * single retry. The scriptRules list limits injection to the Muse origins
+ * and the IIFE re-checks `location.hostname`, so `fp_selftest.html`
  * (resource://) and third-party SSO pages never run it.
  */
 const ICON_BOOST_JS_BODY: string =
@@ -389,6 +434,115 @@ const ICON_BOOST_JS_BODY: string =
   'head.appendChild(link);' +
   '}catch(e){}};' +
   'for(var i=0;i<origins.length;i++){addPreconnect(origins[i]);}' +
+  // ---- Inline-SVG first-paint recovery (Iteration 16A) ----
+  // ArkWeb API 26's Skia first paint can drop complex inline
+  // <svg><path d="..."> payloads (d length ~1169+). A non-identity scale
+  // invalidates the cached path raster tile, so Skia tessellates and
+  // rasterizes the vector paths again. One nudge per SVG, applied and
+  // restored in two batched rAF write frames. Triggered ONLY at
+  // DOMContentLoaded, load (+450 ms SPA-hydration pass), popstate/history
+  // route changes and passive clicks — never by scroll/mousemove and never
+  // through a MutationObserver on document.body.
+  'var svgNudged=0;' +
+  'window.' + SVG_TOTAL_WINDOW_KEY + '=0;' +
+  'window.' + SVG_NUDGED_WINDOW_KEY + '=0;' +
+  'var isSvgNudged=function(svg){' +
+  'try{if(svg.dataset&&svg.dataset.' + SVG_NUDGE_MARKER_KEY + '){return true;}}catch(e){}' +
+  'try{return svg.' + SVG_NUDGE_MARKER_KEY + '===1;}catch(e){return false;}' +
+  '};' +
+  'var markSvgNudged=function(svg){try{' +
+  'if(svg.dataset){svg.dataset.' + SVG_NUDGE_MARKER_KEY + '="1";return;}' +
+  '}catch(e){}' +
+  'try{svg.' + SVG_NUDGE_MARKER_KEY + '=1;}catch(e){}};' +
+  'var hasComplexPath=function(svg){try{' +
+  'var paths=svg.querySelectorAll?svg.querySelectorAll("path"):null;' +
+  'if(!paths){return false;}' +
+  'for(var i=0;i<paths.length;i++){' +
+  'var d=paths[i].getAttribute?paths[i].getAttribute("d"):null;' +
+  'if(d&&d.length>=' + SVG_NUDGE_MIN_PATH_LENGTH.toString() + '){return true;}' +
+  '}' +
+  '}catch(e){}return false;};' +
+  'var nudgeComplexSvgs=function(){try{' +
+  'if(!document.querySelectorAll){return;}' +
+  'var svgs=document.querySelectorAll("svg");' +
+  'if(!svgs){return;}' +
+  'window.' + SVG_TOTAL_WINDOW_KEY + '=svgs.length;' +
+  'var batch=[];' +
+  'for(var i=0;i<svgs.length;i++){' +
+  'var svg=svgs[i];' +
+  'if(!svg||isSvgNudged(svg)||!hasComplexPath(svg)){continue;}' +
+  'markSvgNudged(svg);batch.push(svg);' +
+  '}' +
+  'if(batch.length===0){return;}' +
+  'requestAnimationFrame(function(){try{' +
+  'var restore=[];' +
+  'for(var j=0;j<batch.length;j++){' +
+  'try{' +
+  'var el=batch[j];var st=el["style"];' +
+  'if(!st){continue;}' +
+  'var prevTransform=st.transform||"";' +
+  'var prevWillChange=st.willChange||"";' +
+  'restore.push({el:el,transform:prevTransform,willChange:prevWillChange});' +
+  'st.transform=prevTransform?' +
+  '(prevTransform+" scale(' + SVG_NUDGE_SCALE + ')"):"scale(' + SVG_NUDGE_SCALE + ')";' +
+  'if(!prevWillChange){st.willChange="transform";}' +
+  '}catch(e){}' +
+  '}' +
+  'if(restore.length===0){return;}' +
+  'svgNudged+=restore.length;' +
+  'window.' + SVG_NUDGED_WINDOW_KEY + '=svgNudged;' +
+  'requestAnimationFrame(function(){' +
+  'for(var k=0;k<restore.length;k++){' +
+  'try{' +
+  'var item=restore[k];var st2=item.el["style"];' +
+  'if(!st2){continue;}' +
+  'st2.transform=item.transform;st2.willChange=item.willChange;' +
+  '}catch(e){}' +
+  '}' +
+  '});' +
+  '}catch(e){}});' +
+  '}catch(e){}};' +
+  'var scheduleSvgNudge=function(){try{' +
+  'requestAnimationFrame(function(){requestAnimationFrame(function(){' +
+  'nudgeComplexSvgs();});});' +
+  '}catch(e){try{nudgeComplexSvgs();}catch(e2){}}};' +
+  'var routeNudgeTimer=0;var clickNudgeTimer=0;' +
+  'var scheduleRouteNudge=function(){try{' +
+  'if(routeNudgeTimer){clearTimeout(routeNudgeTimer);}' +
+  'routeNudgeTimer=setTimeout(function(){routeNudgeTimer=0;' +
+  'scheduleSvgNudge();},' + SVG_NUDGE_ROUTE_DEBOUNCE_MS.toString() + ');' +
+  '}catch(e){}};' +
+  'var scheduleClickNudge=function(){try{' +
+  'if(clickNudgeTimer){clearTimeout(clickNudgeTimer);}' +
+  'clickNudgeTimer=setTimeout(function(){clickNudgeTimer=0;' +
+  'scheduleSvgNudge();},' + SVG_NUDGE_CLICK_DEBOUNCE_MS.toString() + ');' +
+  '}catch(e){}};' +
+  'var armSvgNudge=function(){try{' +
+  'scheduleSvgNudge();setTimeout(scheduleSvgNudge,' +
+  SVG_NUDGE_HYDRATION_DELAY_MS.toString() + ');' +
+  '}catch(e){}};' +
+  'try{window.addEventListener("popstate",scheduleRouteNudge,{passive:true});}catch(e){}' +
+  'try{' +
+  'var wrapHistory=function(name){try{' +
+  'var original=history[name];' +
+  'if(typeof original!=="function"||original.__museSvgWrapped){return;}' +
+  'var patched=function(){' +
+  'var result=original.apply(this,arguments);' +
+  'scheduleRouteNudge();' +
+  'return result;' +
+  '};' +
+  'try{Object.defineProperty(patched,"__museSvgWrapped",{value:true});}' +
+  'catch(e){patched.__museSvgWrapped=true;}' +
+  'history[name]=patched;' +
+  '}catch(e){}};' +
+  'wrapHistory("pushState");wrapHistory("replaceState");' +
+  '}catch(e){}' +
+  'try{document.addEventListener("click",scheduleClickNudge,' +
+  '{capture:true,passive:true});}catch(e){}' +
+  'if(document.readyState==="loading"||document.readyState==="interactive"){' +
+  'document.addEventListener("DOMContentLoaded",scheduleSvgNudge,{once:true});' +
+  'window.addEventListener("load",armSvgNudge,{once:true});' +
+  '}else{armSvgNudge();}' +
   'var retryImage=function(img){try{' +
   'if(!img||!img.dataset||img.dataset.' + ICON_RETRY_DATASET_KEY + '){return;}' +
   'if(!img.complete||img.naturalWidth!==0){return;}' +
@@ -444,22 +598,34 @@ export const WEB_PERF_WINDOW_FLAG: string = '__musePerfProbe';
 export const WEB_PERF_PROBE_DELAY_MS: number = 2500;
 
 /**
- * Passive, one-shot `[MUSE_PERF]` telemetry for automated Pura 80 benchmarks.
+ * Passive `[MUSE_PERF]` telemetry for automated Pura 80 benchmarks.
  *
- * Runs ONCE at `load` + WEB_PERF_PROBE_DELAY_MS and logs exactly one line:
- * `[MUSE_PERF] imgs=<total> broken=<broken> fcp=<ms> lcp=<ms>`.
+ * One-shot report at `load` + WEB_PERF_PROBE_DELAY_MS:
+ * `[MUSE_PERF] imgs=<n> broken=<n> fcp=<ms> lcp=<ms> svgs=<n> nudged=<n>`.
  *
  *  - `imgs` / `broken`: `document.images` count and the broken-icon signature
  *    (`complete && naturalWidth === 0`) after the 1-shot retry completed.
- *  - `fcp`: paint timing entry (`first-contentful-paint`).
- *  - `lcp`: latest buffered `largest-contentful-paint` entry. The observer is
- *    created at document start with `buffered:true` (passive, callback-only)
- *    and disconnected inside the one report — there is NO polling.
+ *  - `fcp`: paint timing entry (`first-contentful-paint`), read from
+ *    `performance.getEntriesByType("paint")` with a buffered `paint`
+ *    PerformanceObserver as fallback.
+ *  - `lcp`: latest buffered `largest-contentful-paint` entry.
+ *  - `svgs` / `nudged`: counters published by the ICON_BOOST inline-SVG
+ *    nudge (`window.__museSvgTotal` / `window.__museSvgNudgedCount`).
+ *  - Both observers are created at document start with `buffered:true`
+ *    (passive, callback-only) and disconnected inside the one report —
+ *    there is NO polling and NO DOM observer.
  *  - Unavailable metrics are the numeric sentinel `-1`, never a string.
+ *
+ * Tap-to-next-rAF latency sampler (passive only): every `pointerup` (or a
+ * `click` fallback on engines without PointerEvent) records
+ * `performance.now()` and one rAF later publishes the rounded delta into a
+ * tiny rolling summary. At most once per 3000 ms — and only after a tap —
+ * it logs `[MUSE_PERF] tap=<lastMs> maxTap=<maxMs> taps=<count>`. Zero DOM
+ * reads/writes, zero layout reads and no timer while the page is idle.
  *
  * ZERO URLs, page text, prompts, DOM mutation or network requests: the
  * script only reads counts/timings and calls `console.info`. The host side
- * re-validates the line with `sanitizeMusePerfLine()` before it reaches
+ * re-validates every line with `sanitizeMusePerfLine()` before it reaches
  * hilog. Muse origins only (scriptRules + hostname guard + idempotency flag).
  */
 const WEB_PERF_PROBE_JS_BODY: string =
@@ -468,7 +634,7 @@ const WEB_PERF_PROBE_JS_BODY: string =
   'window.' + WEB_PERF_WINDOW_FLAG + '=true;' +
   'var host=String(location.hostname||"").toLowerCase();' +
   'if(!/(^|\\.)muse\\.ai$/.test(host)){return "skip";}' +
-  'var lcp=-1;' +
+  'var lcp=-1;var fcpObserved=-1;' +
   'try{' +
   'if(typeof PerformanceObserver==="function"){' +
   'var po=new PerformanceObserver(function(list){try{' +
@@ -479,11 +645,34 @@ const WEB_PERF_PROBE_JS_BODY: string =
   'window.__musePerfLcpObserver=po;' +
   '}' +
   '}catch(e){}' +
+  'try{' +
+  'if(typeof PerformanceObserver==="function"){' +
+  'var poPaint=new PerformanceObserver(function(list){try{' +
+  'var paints=list.getEntries();' +
+  'for(var p=0;p<paints.length;p++){' +
+  'if(paints[p].name==="first-contentful-paint"){fcpObserved=paints[p].startTime;}' +
+  '}' +
+  '}catch(e){}});' +
+  'poPaint.observe({type:"paint",buffered:true});' +
+  'window.__musePerfPaintObserver=poPaint;' +
+  '}' +
+  '}catch(e){}' +
+  'var readCount=function(v){try{' +
+  'var n=Number(v);' +
+  'if(!isFinite(n)||n<0){return 0;}' +
+  'return Math.floor(n);' +
+  '}catch(e){return 0;}};' +
   'var report=function(){try{' +
   'try{' +
   'if(window.__musePerfLcpObserver){' +
   'window.__musePerfLcpObserver.disconnect();' +
   'window.__musePerfLcpObserver=null;' +
+  '}' +
+  '}catch(e){}' +
+  'try{' +
+  'if(window.__musePerfPaintObserver){' +
+  'window.__musePerfPaintObserver.disconnect();' +
+  'window.__musePerfPaintObserver=null;' +
   '}' +
   '}catch(e){}' +
   'var imgs=0;var broken=0;' +
@@ -501,9 +690,46 @@ const WEB_PERF_PROBE_JS_BODY: string =
   'if(paints[j].name==="first-contentful-paint"){fcp=paints[j].startTime;}' +
   '}' +
   '}catch(e){}' +
+  'if(fcp<0){fcp=fcpObserved;}' +
+  'var svgs=0;var nudged=0;' +
+  'try{' +
+  'svgs=readCount(window.' + SVG_TOTAL_WINDOW_KEY + ');' +
+  'nudged=readCount(window.' + SVG_NUDGED_WINDOW_KEY + ');' +
+  '}catch(e){}' +
   'console.info("' + MUSE_PERF_LOG_PREFIX + 'imgs="+imgs+" broken="+broken+' +
-  '" fcp="+Math.round(fcp)+" lcp="+Math.round(lcp));' +
+  '" fcp="+Math.round(fcp)+" lcp="+Math.round(lcp)+' +
+  '" svgs="+svgs+" nudged="+nudged);' +
   '}catch(e){}};' +
+  // Passive tap-to-next-rAF sampler. No DOM access, no layout read, no
+  // idle timer: emission rides the same rAF that measured the sample and
+  // is rate-limited to one line per 3000 ms.
+  'var tapCount=0;var tapLast=0;var tapMax=0;var tapReportAt=0;' +
+  'var reportTap=function(){try{' +
+  'if(tapCount<=0){return;}' +
+  'var now=Date.now();' +
+  'if(tapReportAt>0&&(now-tapReportAt)<3000){return;}' +
+  'tapReportAt=now;' +
+  'console.info("' + MUSE_PERF_LOG_PREFIX + 'tap="+tapLast+' +
+  '" maxTap="+tapMax+" taps="+tapCount);' +
+  '}catch(e){}};' +
+  'var sampleTap=function(){try{' +
+  'var t0=performance.now?performance.now():Date.now();' +
+  'requestAnimationFrame(function(){try{' +
+  'var now=performance.now?performance.now():Date.now();' +
+  'var dt=Math.round(now-t0);' +
+  'if(!isFinite(dt)||dt<0){dt=0;}' +
+  'tapCount++;tapLast=dt;' +
+  'if(dt>tapMax){tapMax=dt;}' +
+  'reportTap();' +
+  '}catch(e){}});' +
+  '}catch(e){}};' +
+  'try{' +
+  'if(typeof window.PointerEvent==="function"){' +
+  'document.addEventListener("pointerup",sampleTap,{capture:true,passive:true});' +
+  '}else{' +
+  'document.addEventListener("click",sampleTap,{capture:true,passive:true});' +
+  '}' +
+  '}catch(e){}' +
   'var schedule=function(){setTimeout(report,' +
   WEB_PERF_PROBE_DELAY_MS.toString() + ');};' +
   'if(document.readyState==="complete"){schedule();}' +
