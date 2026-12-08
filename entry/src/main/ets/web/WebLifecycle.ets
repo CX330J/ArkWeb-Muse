@@ -724,6 +724,173 @@ export function shouldPublishProgress(previousProgress: number, nextProgress: nu
 }
 
 // ---------------------------------------------------------------------------
+// Web-host remount / first-paint loading state (Iteration 9H, D1)
+// ---------------------------------------------------------------------------
+
+/**
+ * Minimal load-state snapshot used by the remount loading indicator.
+ *
+ * `awaitingFirstContent` is distinct from `isLoading`: every ordinary
+ * navigation sets `isLoading`, but only a FRESH host mount (account switch,
+ * incognito switch, fingerprint edit → keyed remount) starts with no painted
+ * content at all. That is exactly the window where the user used to stare at
+ * a dead white surface for 4–8 s on the Pura 80.
+ */
+export interface WebStartupLoadState {
+  progress: number;
+  isLoading: boolean;
+  awaitingFirstContent: boolean;
+}
+
+/**
+ * State applied the instant a `<Web>` host mounts or is remounted, BEFORE
+ * the controller attaches and before the first `loadUrl`. The host renders a
+ * lightweight theme-aware spinner/`正在加载…` overlay from this state until
+ * `onFirstContentfulPaint` or `onPageEnd`, so a remount can never expose an
+ * unpainted white surface.
+ */
+export function initialStartupLoadState(): WebStartupLoadState {
+  const state: WebStartupLoadState = {
+    progress: 0,
+    isLoading: true,
+    awaitingFirstContent: true
+  };
+  return state;
+}
+
+/**
+ * True while the host must cover the (still empty) web surface with the
+ * startup loading indicator.
+ *
+ * The fail-closed proxy gate overlay already owns the whole surface while
+ * `proxyGateReady === false`, so the startup overlay stays hidden then and
+ * appears the moment the gate opens (the state is still awaiting content).
+ * Once the first contentful paint / page end arrives the flag is cleared and
+ * ordinary navigations fall back to the thin top progress bar only.
+ */
+export function shouldShowStartupLoading(
+  state: WebStartupLoadState,
+  proxyGateReady: boolean
+): boolean {
+  if (!proxyGateReady) {
+    return false;
+  }
+  return state.isLoading && state.awaitingFirstContent;
+}
+
+// ---------------------------------------------------------------------------
+// Accept-Language header policy (Iteration 9H)
+// ---------------------------------------------------------------------------
+
+/** Fallback value matching the closed mobile-US persona. */
+export const DEFAULT_ACCEPT_LANGUAGE: string = 'en-US,en;q=0.9';
+/** Defensive bound; real Accept-Language values are far shorter. */
+const MAX_ACCEPT_LANGUAGE_LENGTH: number = 128;
+
+/**
+ * Sanitize a profile `acceptLanguage` into a single safe header value.
+ *
+ * ArkWeb exposes `loadUrl(url, headers)` for top-level GET navigations only;
+ * there is no engine-wide Accept-Language API (verified against the API 26
+ * `@ohos.web.webview.d.ts`). That makes the profile value a header VALUE, so
+ * CR/LF must never survive (header injection): CR, LF and TAB are folded to
+ * spaces, other control/non-ASCII bytes are dropped, whitespace is collapsed,
+ * and empty/overlong input falls back to the US default.
+ */
+export function sanitizeAcceptLanguage(raw: string): string {
+  let out: string = '';
+  for (let i = 0; i < raw.length; i++) {
+    const code: number = raw.charCodeAt(i);
+    if (code === 0x0D || code === 0x0A || code === 0x09) {
+      out += ' ';
+      continue;
+    }
+    if (code < 0x20 || code > 0x7E) {
+      continue;
+    }
+    out += raw.charAt(i);
+  }
+  let collapsed: string = '';
+  let pendingSpace: boolean = false;
+  for (let i = 0; i < out.length; i++) {
+    const ch: string = out.charAt(i);
+    if (ch === ' ') {
+      pendingSpace = collapsed.length > 0;
+      continue;
+    }
+    if (pendingSpace) {
+      collapsed += ' ';
+      pendingSpace = false;
+    }
+    collapsed += ch;
+  }
+  // Drop trailing separators left behind by stripped non-ASCII bytes, then
+  // require at least one ASCII letter so a punctuation-only value can never
+  // reach the wire.
+  let end: number = collapsed.length;
+  while (end > 0) {
+    const last: string = collapsed.charAt(end - 1);
+    if (last === ',' || last === ';' || last === ' ') {
+      end--;
+    } else {
+      break;
+    }
+  }
+  collapsed = collapsed.substring(0, end);
+  let hasLetter: boolean = false;
+  for (let i = 0; i < collapsed.length; i++) {
+    const code: number = collapsed.charCodeAt(i);
+    if ((code >= 0x41 && code <= 0x5A) || (code >= 0x61 && code <= 0x7A)) {
+      hasLetter = true;
+      break;
+    }
+  }
+  if (!hasLetter || collapsed.length > MAX_ACCEPT_LANGUAGE_LENGTH) {
+    return DEFAULT_ACCEPT_LANGUAGE;
+  }
+  return collapsed;
+}
+
+/**
+ * Build the `loadUrl` header array for a safe top-level GET navigation.
+ *
+ * Applied ONLY to `loadUrl` calls the host initiates itself (first load,
+ * gate-open reload, HOME). It is deliberately NOT applied to `refresh()`,
+ * `backward()`/`forward()` or page-initiated POST/OAuth redirects: those have
+ * no header parameter in ArkWeb, and re-issuing them as a GET would break
+ * auth flows and history semantics. Chromium carries the extra header across
+ * redirects of the SAME GET navigation, so muse.ai → auth.muse.ai SSO keeps
+ * the persona value without touching form submissions.
+ */
+export function buildAcceptLanguageHeaders(rawAcceptLanguage: string): Array<Header> {
+  const headers: Array<Header> = [
+    { headerKey: 'Accept-Language', headerValue: sanitizeAcceptLanguage(rawAcceptLanguage) }
+  ];
+  return headers;
+}
+
+// ---------------------------------------------------------------------------
+// ArkWeb incognito flag policy (Iteration 9H, D8)
+// ---------------------------------------------------------------------------
+
+/**
+ * Strictly normalize a profile incognito flag.
+ *
+ * `<Web>.incognitoMode` is read by ArkWeb when the Web component is CREATED,
+ * so AppCoordinator keys and remounts the host on every account/incognito
+ * switch. The new component receives the new profile's flag: `true` only for
+ * the ephemeral 无痕 session, `false` for every persistent account (M1, M2…).
+ * ArkWeb treats `undefined` / `null` as false; mirroring that here means a
+ * stale/partial snapshot can never silently enable incognito for a normal
+ * account. (A renderer-side `isIncognito:1` observed while the browser side
+ * reports 0 comes from the OLD incognito renderer still emitting during
+ * teardown — renderer logs and browser-process logs are not one timeline.)
+ */
+export function resolveIncognitoMode(isIncognito: boolean): boolean {
+  return isIncognito === true;
+}
+
+// ---------------------------------------------------------------------------
 // Notification bridge policy (shared with MuseWebHost)
 // ---------------------------------------------------------------------------
 

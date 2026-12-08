@@ -353,6 +353,89 @@ export default function fingerprintScriptBuilderTest() {
       });
     });
 
+    // ---------- AudioContext noise (Iteration 9H, raw=Infinity fix) ----------
+
+    describe('audioNoise', () => {
+      it('tablesAreSeededFiniteAndQuantizationSafe', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        // Tables are built ONCE from the seeded PRNG (no per-call prng churn).
+        expect(script.indexOf('var AUDIO_NOISE=new Float32Array(512);')).assertLargerOrEqual(0);
+        expect(script.indexOf('AUDIO_NOISE[an]=(prng()-0.5)*2e-6;')).assertLargerOrEqual(0);
+        expect(script.indexOf('var ANALYSER_NOISE=new Float32Array(256);')).assertLargerOrEqual(0);
+        expect(script.indexOf('ANALYSER_NOISE[bn]=(prng()-0.5)*1e-5;')).assertLargerOrEqual(0);
+        // Amplitudes stay inside the documented sub-audible 1e-7..1e-5 band.
+        expect(script.indexOf('*2e-6')).assertLargerOrEqual(0);
+        expect(script.indexOf('*1e-5')).assertLargerOrEqual(0);
+      });
+
+      it('silentAnalyserBinsAreFlooredBeforeDithering', 0, () => {
+        // Root cause of `raw=Infinity`: a silent AnalyserNode reports
+        // -Infinity dB per spec (20*log10(0)); `-Infinity + tiny` stays
+        // -Infinity, so every page sum became Infinity and every profile
+        // hashed identically. The wrapper MUST floor the bin first.
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('var ANALYSER_FLOOR=-100;')).assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'arr[i]=(finiteNumber(db)?db:ANALYSER_FLOOR)+ANALYSER_NOISE[i];'))
+          .assertLargerOrEqual(0);
+        // The old non-finite-unsafe form must be gone.
+        expect(script.indexOf('arr[i]=arr[i]+ANALYSER_NOISE[i];')).assertEqual(-1);
+        expect(script.indexOf('function finiteNumber(v){return typeof v==="number"&&isFinite(v);}'))
+          .assertLargerOrEqual(0);
+      });
+
+      it('channelDitherIsFiniteAndOneShotPerBufferChannel', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        // NaN/±Infinity samples are replaced by pure dither, never propagated.
+        expect(script.indexOf(
+          'data[i]=finiteNumber(sample)?sample+AUDIO_NOISE[i]:AUDIO_NOISE[i];'))
+          .assertLargerOrEqual(0);
+        // getChannelData returns the LIVE backing array: re-dithering every
+        // read would accumulate with the page's call count. A WeakMap bitmask
+        // makes the perturbation one-shot per (buffer, channel).
+        expect(script.indexOf(
+          'var AUDIO_PATCHED=(typeof WeakMap!=="undefined")?new WeakMap():null;'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('if(!AUDIO_PATCHED||(mask&bit)===0){')).assertLargerOrEqual(0);
+        expect(script.indexOf('AUDIO_PATCHED.set(this,mask|bit)')).assertLargerOrEqual(0);
+      });
+
+      it('audioBlockAbsentWhenDisabled', 0, () => {
+        resetFingerprintScriptCache();
+        const fp: MobileUsFingerprint = makeFingerprint(true);
+        fp.audioNoiseEnabled = false;
+        const script: string = buildFingerprintDocumentStartScript(fp);
+        expect(script.indexOf('AudioBuffer.prototype.getChannelData')).assertEqual(-1);
+        expect(script.indexOf('AnalyserNode.prototype.getFloatFrequencyData')).assertEqual(-1);
+        expect(script.indexOf('ANALYSER_FLOOR')).assertEqual(-1);
+        resetFingerprintScriptCache();
+      });
+    });
+
+    // ---------- ClientRects noise (Iteration 9H realism audit) ----------
+
+    describe('clientRectsNoise', () => {
+      it('jitterIsPureSubPixelTranslation', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        // ±0.0001 px: far below a device pixel, so layout/scroll are untouched.
+        expect(script.indexOf('var RECT_DX=noiseFor(SEED,1,0,1)*0.0001;')).assertLargerOrEqual(0);
+        expect(script.indexOf('var RECT_DY=noiseFor(SEED,0,1,2)*0.0001;')).assertLargerOrEqual(0);
+        // Every edge moves by the same offset and the box size is preserved,
+        // so right-left === width / bottom-top === height still hold. The old
+        // code added the offset to width/height too, reporting a rectangle
+        // whose own fields disagreed by 1e-4 px (trivially detectable).
+        expect(script.indexOf('this.width=rect.width;this.height=rect.height;'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('this.width=rect.width+RECT_DX;')).assertEqual(-1);
+        expect(script.indexOf('this.height=rect.height+RECT_DY;')).assertEqual(-1);
+        expect(script.indexOf('this.left=rect.left+RECT_DX;')).assertLargerOrEqual(0);
+        expect(script.indexOf('this.top=rect.top+RECT_DY;')).assertLargerOrEqual(0);
+        // Read-only patch: no style/layout writes that could reflow muse.ai.
+        expect(script.indexOf('style.left')).assertEqual(-1);
+        expect(script.indexOf('style.top')).assertEqual(-1);
+      });
+    });
+
     // ---------- Generated-script LRU cache (Iteration 8B) ----------
 
     describe('scriptCache', () => {

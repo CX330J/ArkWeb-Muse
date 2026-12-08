@@ -1,14 +1,25 @@
 /**
  * WebHostLogic.test.ets — Hypium unit tests for the pure web-host logic:
  * RenderRecoveryPolicy (crash cap, other cap, backoff ladder, pageEnd reset,
- * invisible deferral) and WebSchemeRouter.evaluateUrlNavigation (Muse HTTPS
- * allow, mailto/tel/sms dispatch, javascript: block).
+ * invisible deferral), WebSchemeRouter.evaluateUrlNavigation (Muse HTTPS
+ * allow, mailto/tel/sms dispatch, javascript: block), plus the Iteration 9H
+ * remount policies:
+ *  - startup loading state (D1: remount never exposes a dead white surface);
+ *  - Accept-Language sanitization + safe header construction;
+ *  - strict incognito flag normalization for the keyed remount (D8).
  */
 import { describe, it, expect } from '@ohos/hypium';
 import {
   RenderRecoveryPolicy,
   MAX_CRASH_RELOADS,
-  MAX_OTHER_RELOADS
+  MAX_OTHER_RELOADS,
+  DEFAULT_ACCEPT_LANGUAGE,
+  WebStartupLoadState,
+  buildAcceptLanguageHeaders,
+  initialStartupLoadState,
+  resolveIncognitoMode,
+  sanitizeAcceptLanguage,
+  shouldShowStartupLoading
 } from '../main/ets/web/WebLifecycle';
 import {
   SchemeActionKind,
@@ -302,6 +313,100 @@ export default function webHostLogicTest() {
         expect(blob.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
         const about: SchemeDecision = evaluateWebViewLoadIntercept('about:blank');
         expect(about.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+      });
+    });
+
+    // ---------- Iteration 9H: remount startup loading state (D1) ----------
+
+    describe('startupLoadingState', () => {
+      it('remountStartsLoadingAtZeroProgress', 0, () => {
+        const state: WebStartupLoadState = initialStartupLoadState();
+        expect(state.progress).assertEqual(0);
+        expect(state.isLoading).assertTrue();
+        expect(state.awaitingFirstContent).assertTrue();
+      });
+
+      it('overlayShownUntilFirstContentArrives', 0, () => {
+        const state: WebStartupLoadState = initialStartupLoadState();
+        expect(shouldShowStartupLoading(state, true)).assertTrue();
+        // onFirstContentfulPaint / onPageEnd clear the flag; the thin top
+        // progress bar may still run while isLoading stays true.
+        state.awaitingFirstContent = false;
+        expect(shouldShowStartupLoading(state, true)).assertFalse();
+      });
+
+      it('overlayHiddenWhenLoadFinished', 0, () => {
+        const state: WebStartupLoadState = initialStartupLoadState();
+        state.isLoading = false;
+        expect(shouldShowStartupLoading(state, true)).assertFalse();
+      });
+
+      it('failClosedGateOverlayOwnsTheSurface', 0, () => {
+        // While the proxy gate is closed the native gate overlay covers the
+        // whole web area; the startup overlay must not stack on top of it.
+        const state: WebStartupLoadState = initialStartupLoadState();
+        expect(shouldShowStartupLoading(state, false)).assertFalse();
+      });
+    });
+
+    // ---------- Iteration 9H: Accept-Language header policy ----------
+
+    describe('acceptLanguageHeader', () => {
+      it('personaValuePassesThrough', 0, () => {
+        expect(sanitizeAcceptLanguage('en-US,en;q=0.9')).assertEqual('en-US,en;q=0.9');
+        expect(sanitizeAcceptLanguage('  en-US,en;q=0.9  ')).assertEqual('en-US,en;q=0.9');
+      });
+
+      it('crlfCannotInjectASecondHeader', 0, () => {
+        const value: string = sanitizeAcceptLanguage('en-US\r\nX-Evil: 1');
+        expect(value.indexOf('\r')).assertEqual(-1);
+        expect(value.indexOf('\n')).assertEqual(-1);
+        expect(value).assertEqual('en-US X-Evil: 1');
+      });
+
+      it('controlAndNonAsciiBytesAreDropped', 0, () => {
+        expect(sanitizeAcceptLanguage('en-US\u0000\u0007,en')).assertEqual('en-US,en');
+        // Non-ASCII cannot travel in a header value; the trailing separator
+        // left behind is trimmed instead of reaching the wire.
+        expect(sanitizeAcceptLanguage('en-US,中文')).assertEqual('en-US');
+      });
+
+      it('emptyOrPunctuationOnlyFallsBackToUsDefault', 0, () => {
+        expect(sanitizeAcceptLanguage('')).assertEqual(DEFAULT_ACCEPT_LANGUAGE);
+        expect(sanitizeAcceptLanguage('   ')).assertEqual(DEFAULT_ACCEPT_LANGUAGE);
+        expect(sanitizeAcceptLanguage(';;,')).assertEqual(DEFAULT_ACCEPT_LANGUAGE);
+        expect(sanitizeAcceptLanguage('\r\n\t')).assertEqual(DEFAULT_ACCEPT_LANGUAGE);
+      });
+
+      it('overlongValueFallsBackToUsDefault', 0, () => {
+        let long: string = 'en-US';
+        while (long.length <= 128) {
+          long += ',en';
+        }
+        expect(sanitizeAcceptLanguage(long)).assertEqual(DEFAULT_ACCEPT_LANGUAGE);
+      });
+
+      it('buildsExactlyOneSafeHeader', 0, () => {
+        const headers = buildAcceptLanguageHeaders('en-US,en;q=0.9');
+        expect(headers.length).assertEqual(1);
+        expect(headers[0].headerKey).assertEqual('Accept-Language');
+        expect(headers[0].headerValue).assertEqual('en-US,en;q=0.9');
+        const hostile = buildAcceptLanguageHeaders('en-US\r\nX-Evil: 1');
+        expect(hostile.length).assertEqual(1);
+        expect(hostile[0].headerValue.indexOf('\r')).assertEqual(-1);
+      });
+    });
+
+    // ---------- Iteration 9H: incognito flag policy (D8) ----------
+
+    describe('incognitoFlagPolicy', () => {
+      it('onlyLiteralTrueEnablesIncognito', 0, () => {
+        // Persistent accounts (M1, M2…) must always mount with false; only
+        // the ephemeral 无痕 profile may mount with true. The host is keyed
+        // and remounted on every switch, so ArkWeb re-reads this flag at Web
+        // creation instead of keeping a stale incognito value.
+        expect(resolveIncognitoMode(true)).assertTrue();
+        expect(resolveIncognitoMode(false)).assertFalse();
       });
     });
   });

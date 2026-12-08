@@ -22,6 +22,13 @@
  *   crossings, not on every onProgressChange sample.
  * - FCP/FMP/LCP callbacks feed WebPerfTracker and log numeric-only timings.
  * - A document-end CSS hint keeps vertical overscroll inside the page.
+ * - Remounts (account / incognito / fingerprint switches) immediately enter a
+ *   theme-aware startup loading overlay until FCP or page end, so the empty
+ *   controller can never expose a dead white surface (Iteration 9H, D1).
+ * - `incognitoMode` is strictly the profile flag and is re-evaluated by the
+ *   keyed remount on every switch; the attach marker records the browser-side
+ *   truth so a stale renderer teardown log cannot be mistaken for a stuck
+ *   flag (D8).
  *
  * `enableSmoothDragResize` is NOT declared in API 26 `web.d.ts` (verified),
  * so it is intentionally omitted.
@@ -42,19 +49,24 @@ import {
   RenderRecoveryPolicy,
   WebPerfSnapshot,
   WebPerfTracker,
+  WebStartupLoadState,
   beginPostGatePrewarmEpoch,
+  buildAcceptLanguageHeaders,
   buildNotifyBridgePermission,
   buildProxyGateBlockedResponse,
   buildScrollSmoothnessScript,
   configureControllerPerformance,
   continueResourceRequest,
   formatPerfLog,
+  initialStartupLoadState,
   isMuseOrigin,
   prewarmMuseOrigins,
   prewarmPostGateOrigins,
+  resolveIncognitoMode,
   resolveLargestContentfulPaintMs,
   shouldBlockUrlForProxyGate,
-  shouldPublishProgress
+  shouldPublishProgress,
+  shouldShowStartupLoading
 } from './WebLifecycle';
 import {
   SchemeActionKind,
@@ -206,8 +218,23 @@ export struct MuseWebHost {
   private readonly notifyBridge: MuseNotifyBridge = new MuseNotifyBridge();
   @State lastProgress: number = 0;
   @State isLoading: boolean = false;
+  /**
+   * True from a fresh host mount/remount until the first contentful paint or
+   * page end. Drives the startup overlay (D1) so an account/incognito switch
+   * never exposes an unpainted white surface for 4–8 s.
+   */
+  @State awaitingFirstContent: boolean = true;
 
   aboutToAppear(): void {
+    // D1: a keyed remount (account switch / incognito switch / fingerprint
+    // edit) creates a brand-new host with an EMPTY controller. Reset the
+    // load state to "loading, 0 %, awaiting first paint" immediately — the
+    // overlay renders from the very first frame, before the controller even
+    // attaches, instead of waiting for onPageBegin of the eventual load.
+    const startup: WebStartupLoadState = initialStartupLoadState();
+    this.lastProgress = startup.progress;
+    this.isLoading = startup.isLoading;
+    this.awaitingFirstContent = startup.awaitingFirstContent;
     // Engine-level BFCache flags live in MyAbilityStage (app-global); the
     // controller-scoped sizing happens after attach via applyControllerBfCache.
     // Startup prewarm is shared/debounced with AbilityStage, so mounting a
@@ -306,6 +333,19 @@ export struct MuseWebHost {
   }
 
   /**
+   * Enter the loading state BEFORE issuing a host-initiated load. onPageBegin
+   * normally does this, but a fresh controller can take seconds to reach it;
+   * the overlay must already be up during that gap (D1). Also used by the
+   * renderer-crash reload path, where the old document is already gone.
+   */
+  private markLoadStarted(): void {
+    const startup: WebStartupLoadState = initialStartupLoadState();
+    this.lastProgress = startup.progress;
+    this.isLoading = startup.isLoading;
+    this.awaitingFirstContent = startup.awaitingFirstContent;
+  }
+
+  /**
    * The URL a gate-open reload must use: the last REAL Muse URL, else the
    * configured initial URL, else the home page. Never about:blank or the
    * local error page (loading those as "home" would brick the session).
@@ -331,11 +371,10 @@ export struct MuseWebHost {
     }
     this.firstLoadDone = true;
     this.firstLoadCompleted = false;
+    this.markLoadStarted();
     try {
-      const headers: Array<Header> = [
-        { headerKey: 'Accept-Language', headerValue: this.fingerprint.acceptLanguage }
-      ];
-      this.controller.loadUrl(target, headers);
+      this.controller.loadUrl(target,
+        buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage));
     } catch (err) {
       // Defensively swallowed: onControllerAttached guarantees attach order.
     }
@@ -351,11 +390,10 @@ export struct MuseWebHost {
     if (isMuseOrigin(this.initialUrl)) {
       this.lastRealUrl = this.initialUrl;
     }
+    this.markLoadStarted();
     try {
-      const headers: Array<Header> = [
-        { headerKey: 'Accept-Language', headerValue: this.fingerprint.acceptLanguage }
-      ];
-      this.controller.loadUrl(this.initialUrl, headers);
+      this.controller.loadUrl(this.initialUrl,
+        buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage));
     } catch (err) {
       // Defensively swallowed: onControllerAttached guarantees attach order.
     }
@@ -431,13 +469,13 @@ export struct MuseWebHost {
           if (!this.proxyGateReady) {
             break;
           }
-          const headers: Array<Header> = [
-            { headerKey: 'Accept-Language', headerValue: this.fingerprint.acceptLanguage }
-          ];
-          this.controller.loadUrl(HOME_URL, headers);
+          this.markLoadStarted();
+          this.controller.loadUrl(HOME_URL,
+            buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage));
           break;
         }
         case WebNavCommand.OPEN_FP_TEST:
+          this.markLoadStarted();
           this.controller.loadUrl($rawfile('fp_selftest.html'));
           break;
         default:
@@ -510,10 +548,12 @@ export struct MuseWebHost {
    * blank or error document (P2-APP-12).
    */
   private performRenderReload(delayMs: number): void {
+    this.markLoadStarted();
     try {
       const url: string = this.currentUrlSafe();
       const target: string = isMuseOrigin(url) ? url : this.targetUrlAfterGateOpen();
-      this.controller.loadUrl(target.length > 0 ? target : HOME_URL);
+      this.controller.loadUrl(target.length > 0 ? target : HOME_URL,
+        buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage));
     } catch (err) {
       // Renderer restart race — next onRenderExited retries.
     }
@@ -539,6 +579,9 @@ export struct MuseWebHost {
     }
     try {
       this.controller.loadUrl($rawfile(ERROR_PAGE_RAWFILE));
+      // The local error page is real content: retire the startup overlay so
+      // the user sees the failure UI instead of a spinner (D1).
+      this.awaitingFirstContent = false;
       this.publishState(true, description);
       return true;
     } catch (err) {
@@ -574,6 +617,16 @@ export struct MuseWebHost {
     }
   }
 
+  /** True while the remount startup overlay must cover the empty web surface. */
+  private showStartupLoading(): boolean {
+    const state: WebStartupLoadState = {
+      progress: this.lastProgress,
+      isLoading: this.isLoading,
+      awaitingFirstContent: this.awaitingFirstContent
+    };
+    return shouldShowStartupLoading(state, this.proxyGateReady);
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       Column() {
@@ -590,7 +643,16 @@ export struct MuseWebHost {
         Web({
           src: '',
           controller: this.controller,
-          incognitoMode: this.isIncognito,
+          // D8: the flag is strictly the active profile's `isIncognito`
+          // (true only for the ephemeral 无痕 session, false for every normal
+          // account such as M1). ArkWeb reads this option at Web CREATION,
+          // which is why AppCoordinator keys and remounts the host on every
+          // account/incognito switch — the new component always starts from
+          // the new profile flag, never a stale `true` left by the previous
+          // incognito mount. The attach marker below logs the browser-side
+          // truth; a renderer-side `isIncognito:1` seen during an M1 load is
+          // the OLD incognito renderer finishing teardown, not this controller.
+          incognitoMode: resolveIncognitoMode(this.isIncognito),
           // Async GPU composition keeps feed/chat fling off the ArkUI main
           // thread. Max Web size in this mode is 7680 px — fine on phones.
           renderMode: RenderMode.ASYNC_RENDER
@@ -662,6 +724,11 @@ export struct MuseWebHost {
           // --- lifecycle wiring ---
           .onControllerAttached(() => {
             this.controllerAttached = true;
+            // Numeric-only marker (D8): the browser-side truth for the
+            // incognito state actually bound to this controller. A stale
+            // renderer-side `isIncognito:1` after leaving incognito is then
+            // distinguishable from a real profile-state bug.
+            appLogger.info(TAG, 'attach incognito=' + (resolveIncognitoMode(this.isIncognito) ? '1' : '0'));
             try {
               this.controller.setCustomUserAgent(this.fingerprint.userAgent);
               // Single-source UA-CH builder shared with the OAuth popup
@@ -761,6 +828,7 @@ export struct MuseWebHost {
             this.perfTracker.markPageEnd();
             this.logPerf();
             this.isLoading = false;
+            this.awaitingFirstContent = false;
             this.firstLoadCompleted = true;
             this.recoveryPolicy.onSuccessfulPageEnd();
             if (event.url && isMuseOrigin(event.url)) {
@@ -779,6 +847,9 @@ export struct MuseWebHost {
             this.publishState(false, '');
           })
           .onFirstContentfulPaint((event: OnFirstContentfulPaintEvent) => {
+            // D1: first real paint — retire the startup overlay immediately
+            // (onPageEnd is the fallback for pages that never report FCP).
+            this.awaitingFirstContent = false;
             this.perfTracker.markFirstContentfulPaint(event.firstContentfulPaintMs);
             this.logPerf();
           })
@@ -891,6 +962,30 @@ export struct MuseWebHost {
           .backgroundColor('#4F6EF7')
           .borderRadius(1)
           .margin({ top: this.topInsetVp })
+      }
+
+      // Remount / first-paint overlay (D1). A keyed remount (account switch,
+      // incognito switch, fingerprint edit) starts with an EMPTY controller;
+      // until the new document paints, cover the web surface with a light
+      // theme-aware spinner so the user never sees a dead white screen.
+      // Hidden while the fail-closed gate overlay owns the surface.
+      if (this.showStartupLoading()) {
+        Column({ space: 10 }) {
+          LoadingProgress()
+            .width(44)
+            .height(44)
+            .color(this.isDark ? '#9DB8FF' : '#4F6EF7')
+          Text('正在加载…')
+            .fontSize(14)
+            .fontColor(this.isDark ? '#B7C0CE' : '#5B6472')
+            .textAlign(TextAlign.Center)
+        }
+        .width('100%')
+        .height('100%')
+        .padding({ top: this.topInsetVp, left: 24, right: 24 })
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
       }
 
       // ---- Fail-closed proxy gate overlay (native HarmonyOS 7 surface) ----
