@@ -373,15 +373,46 @@
       setTimeout(function () {
         try {
           var buf = actx.createBuffer(1, 512, actx.sampleRate);
-          var chan = buf.getChannelData(0);
+          var src = new Float32Array(512);
           for (var i = 0; i < 512; i++) {
-            chan[i] = Math.sin((i * 110) / actx.sampleRate);
+            src[i] = Math.sin((i * 110) / actx.sampleRate);
           }
+          // Fill through copyToChannel so the getChannelData() call below is
+          // the FIRST read of this buffer — that is the read the injected
+          // per-profile audio dither perturbs. Fall back to the direct write
+          // if the engine exposes but rejects copyToChannel.
+          var filled = false;
+          if (typeof buf.copyToChannel === "function") {
+            try {
+              buf.copyToChannel(src, 0);
+              filled = true;
+            } catch (eCopy) {
+              filled = false;
+            }
+          }
+          if (!filled) {
+            var tmp = buf.getChannelData(0);
+            for (var t = 0; t < 512; t++) { tmp[t] = src[t]; }
+          }
+          var chan = buf.getChannelData(0);
           var acc = 0;
-          for (var j = 0; j < chan.length; j++) { acc += Math.abs(chan[j]) * (j + 1); }
+          for (var j = 0; j < chan.length; j++) {
+            var sample = chan[j];
+            // Never let a broken/NaN engine sample poison the accumulator.
+            acc += Math.abs(isFinite(sample) ? sample : 0) * (j + 1);
+          }
           var arr = new Float32Array(256);
           analyser.getFloatFrequencyData(arr);
-          for (var k = 0; k < 128; k++) { acc += Math.abs(arr[k]) * (k + 1); }
+          for (var k = 0; k < 128; k++) {
+            // A silent analyser legally reports -Infinity (20*log10(0)).
+            // Summing that turns acc into Infinity, which hashes to the same
+            // constant string for EVERY profile. Floor it at the Web Audio
+            // minDecibels default (-100 dB) exactly like a real analyser's
+            // byte-domain floor, then keep summing finite dB values.
+            var db = arr[k];
+            acc += Math.abs(isFinite(db) ? db : -100) * (k + 1);
+          }
+          if (!isFinite(acc)) { acc = 0; }
           setText("h-audio", "fnv " + fnv1a(String(acc)) + " raw=" + acc.toFixed(6));
           try { osc.stop(); actx.close(); } catch (e2) {}
         } catch (e) {

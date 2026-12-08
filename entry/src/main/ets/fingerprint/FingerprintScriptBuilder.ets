@@ -713,16 +713,40 @@ function buildAudioNoiseJs(): string {
     + 'try{'
     // Deterministic per-profile noise tables built once from the seeded
     // PRNG; per-call work is a bounded add loop with no PRNG churn.
+    //
+    // Amplitudes are deliberately tiny (sub-audible) but sized to survive
+    // Float32 quantization: channel samples near 1.0 resolve at ~1.2e-7 and
+    // analyser dB bins near -100 dB resolve at ~7.6e-6. A smaller dither
+    // would be rounded away on the hottest paths and make every profile's
+    // hash identical.
     + 'var AUDIO_NOISE=new Float32Array(512);'
-    + 'for(var an=0;an<512;an++){AUDIO_NOISE[an]=(prng()-0.5)*2e-7;}'
+    + 'for(var an=0;an<512;an++){AUDIO_NOISE[an]=(prng()-0.5)*2e-6;}'
     + 'var ANALYSER_NOISE=new Float32Array(256);'
-    + 'for(var bn=0;bn<256;bn++){ANALYSER_NOISE[bn]=(prng()-0.5)*1e-7;}'
+    + 'for(var bn=0;bn<256;bn++){ANALYSER_NOISE[bn]=(prng()-0.5)*1e-5;}'
+    + 'var ANALYSER_FLOOR=-100;'
+    + 'function finiteNumber(v){return typeof v==="number"&&isFinite(v);}'
+    // getChannelData returns the LIVE backing store, so adding noise on every
+    // read would accumulate with the page's call count and drift the samples.
+    // A per-(buffer, channel) bitmask makes the dither one-shot and keeps
+    // playback intact (pages fill a fresh buffer through the first read; the
+    // fingerprint read of a rendered buffer still sees the perturbation).
+    + 'var AUDIO_PATCHED=(typeof WeakMap!=="undefined")?new WeakMap():null;'
     + 'if(typeof AudioBuffer!=="undefined"&&AudioBuffer.prototype&&AudioBuffer.prototype.getChannelData){'
     + 'var origGetChannelData=AudioBuffer.prototype.getChannelData;'
     + 'AudioBuffer.prototype.getChannelData=function(ch){'
     + 'var data=origGetChannelData.apply(this,arguments);'
     + 'try{'
-    + 'for(var i=0;i<data.length&&i<512;i++){data[i]=data[i]+AUDIO_NOISE[i];}'
+    + 'var chIdx=(typeof ch==="number"&&ch>=0)?(ch|0):0;'
+    + 'var bit=1<<chIdx;'
+    + 'var mask=AUDIO_PATCHED?AUDIO_PATCHED.get(this):undefined;'
+    + 'if(typeof mask!=="number"){mask=0;}'
+    + 'if(!AUDIO_PATCHED||(mask&bit)===0){'
+    + 'for(var i=0;i<data.length&&i<512;i++){'
+    + 'var sample=data[i];'
+    + 'data[i]=finiteNumber(sample)?sample+AUDIO_NOISE[i]:AUDIO_NOISE[i];'
+    + '}'
+    + 'if(AUDIO_PATCHED){try{AUDIO_PATCHED.set(this,mask|bit);}catch(_e){}}'
+    + '}'
     + '}catch(_e){}'
     + 'return data;};'
     + 'markNative(AudioBuffer.prototype.getChannelData);}'
@@ -730,7 +754,17 @@ function buildAudioNoiseJs(): string {
     + 'var origGetFloatFreq=AnalyserNode.prototype.getFloatFrequencyData;'
     + 'AnalyserNode.prototype.getFloatFrequencyData=function(arr){'
     + 'var r=origGetFloatFreq.apply(this,arguments);'
-    + 'try{for(var i=0;i<arr.length&&i<256;i++){arr[i]=arr[i]+ANALYSER_NOISE[i];}}catch(_e){}'
+    + 'try{'
+    + 'for(var i=0;i<arr.length&&i<256;i++){'
+    // A silent analyser legally reports -Infinity (20*log10(0)). Adding a
+    // finite dither to -Infinity leaves -Infinity, which turns any page's
+    // weighted sum into Infinity and collapses every profile to one constant
+    // hash. Floor the bin at the Web Audio minDecibels default (-100 dB)
+    // first, then apply the seed dither so the output is finite and distinct.
+    + 'var db=arr[i];'
+    + 'arr[i]=(finiteNumber(db)?db:ANALYSER_FLOOR)+ANALYSER_NOISE[i];'
+    + '}'
+    + '}catch(_e){}'
     + 'return r;};'
     + 'markNative(AnalyserNode.prototype.getFloatFrequencyData);}'
     + '}catch(_e){}';
@@ -744,11 +778,18 @@ function buildClientRectsJs(): string {
     // getBoundingClientRect/getClientRects wrappers (called hundreds of
     // times per second during scrolling) only copy numbers — no hashing,
     // no regex, no defineProperty, one small rect object per result.
+    //
+    // The jitter is a pure sub-pixel TRANSLATION (±0.0001 px): every edge
+    // moves by the same offset and width/height stay untouched, so
+    // `right-left === width` / `bottom-top === height` still hold. Adding
+    // the offset to width/height as well would report a rectangle whose
+    // own fields disagree — a trivially detectable and unrealistic shape —
+    // while still being far too small to affect layout or scrolling.
     + 'var RECT_DX=noiseFor(SEED,1,0,1)*0.0001;'
     + 'var RECT_DY=noiseFor(SEED,0,1,2)*0.0001;'
     + 'function JRect(rect){'
     + 'this.x=rect.x+RECT_DX;this.y=rect.y+RECT_DY;'
-    + 'this.width=rect.width+RECT_DX;this.height=rect.height+RECT_DY;'
+    + 'this.width=rect.width;this.height=rect.height;'
     + 'this.top=rect.top+RECT_DY;this.right=rect.right+RECT_DX;'
     + 'this.bottom=rect.bottom+RECT_DY;this.left=rect.left+RECT_DX;'
     + '}'
