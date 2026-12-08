@@ -41,6 +41,7 @@ import {
   NodeSortMode,
   NODE_PAGE_INITIAL,
   NODE_PAGE_STEP,
+  sliceVisibleWindow,
   toNodeSortMode,
   nodeBadgePrefix
 } from '../main/ets/ui/proxy/NodeExplorerView';
@@ -1341,6 +1342,55 @@ export default function uiProxyAdvancedHelpersTest() {
       const clamped: Array<ProxyNode> = source.slice(0, 500);
       expect(clamped.length).assertEqual(100);
       expect(source.slice(0, 0).length).assertEqual(0);
+    });
+
+    // ------------------------------------------------------------------
+    // Reactive row window (regression: filters appeared dead when the row
+    // COUNT did not change, because ForEach read a plain data source)
+    // ------------------------------------------------------------------
+    it('sliceVisibleWindowAlwaysReturnsAFreshArray', 0, () => {
+      const all: Array<ProxyNode> = makeNumberedNodes(100);
+      const first: Array<ProxyNode> = sliceVisibleWindow(all, NODE_PAGE_INITIAL);
+      expect(first.length).assertEqual(NODE_PAGE_INITIAL);
+      expect(first[0].name).assertEqual('n000');
+
+      // SAME inputs -> equal CONTENT but a NEW array identity. This identity
+      // change is what makes ArkUI re-evaluate ForEach after a filter tap.
+      const again: Array<ProxyNode> = sliceVisibleWindow(all, NODE_PAGE_INITIAL);
+      expect(again === first).assertFalse();
+      expect(again.length).assertEqual(first.length);
+
+      // Growing the window and clamping to the snapshot both behave.
+      expect(sliceVisibleWindow(all, NODE_PAGE_INITIAL + NODE_PAGE_STEP).length)
+        .assertEqual(NODE_PAGE_INITIAL + NODE_PAGE_STEP);
+      expect(sliceVisibleWindow(all, 500).length).assertEqual(100);
+      expect(sliceVisibleWindow(all, 0).length).assertEqual(0);
+      expect(sliceVisibleWindow([], NODE_PAGE_INITIAL).length).assertEqual(0);
+    });
+
+    it('countryFilterSwapRepaintsEvenWithUnchangedRowCount', 0, () => {
+      // Two countries with the SAME number of nodes: tapping HK -> JP keeps
+      // resultCount at 3, which is exactly the case that used to leave the
+      // list stale (visibleCount never changed).
+      const nodes: Array<ProxyNode> = [
+        makeNode('hk1', 'HK', 100, true),
+        makeNode('hk2', 'HK', 110, true),
+        makeNode('hk3', 'HK', 120, true),
+        makeNode('jp1', 'JP', 100, true),
+        makeNode('jp2', 'JP', 110, true),
+        makeNode('jp3', 'JP', 120, true)
+      ];
+      const hkRows: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'HK', '', false,
+        NodeSortMode.DELAY, '');
+      const jpRows: Array<ProxyNode> = filterAndSortNodes(nodes, [], 'JP', '', false,
+        NodeSortMode.DELAY, '');
+      expect(hkRows.length).assertEqual(jpRows.length);
+
+      const hkWindow: Array<ProxyNode> = sliceVisibleWindow(hkRows, NODE_PAGE_INITIAL);
+      const jpWindow: Array<ProxyNode> = sliceVisibleWindow(jpRows, NODE_PAGE_INITIAL);
+      expect(hkWindow === jpWindow).assertFalse();
+      expect(hkWindow[0].name).assertEqual('hk1');
+      expect(jpWindow[0].name).assertEqual('jp1');
     });
 
     // ------------------------------------------------------------------

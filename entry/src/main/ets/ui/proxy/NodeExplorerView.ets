@@ -11,7 +11,7 @@
  *
  * Performance (Round 3A):
  *   - Filtering / sorting runs ONLY when a watched input actually changes
- *     (150ms debounced search included), never inside a scroll frame.
+ *     (100ms debounced search included), never inside a scroll frame.
  *   - `filterAndSortNodes` pre-builds one O(1) purity Map instead of a linear
  *     scan inside every comparator (was O(N² log N)).
  *   - The rows are a paginated `ForEach` over a plain `Column` (initial window
@@ -20,6 +20,9 @@
  *     container (ProxyTabView's `List`), and a second vertical `List` nested
  *     inside it fights the outer scroll in the gesture arena, adding 200–500ms
  *     of disambiguation delay to every row / chip / button tap.
+ *   - The window is `@State visibleRows` (a FRESH array on every rebuild), not
+ *     a plain field: a country pill / search / 仅看可用 change that leaves the
+ *     row COUNT unchanged still repaints, because the array identity changes.
  *   - Region pills are keyed by selection state so a tap repaints the two
  *     affected chips instantly; the sort SegmentedBar keeps its own
  *     optimistic highlight.
@@ -109,7 +112,7 @@ export const NODE_PAGE_INITIAL: number = 40;
 export const NODE_PAGE_STEP: number = 60;
 
 /** Search debounce so filtering never competes with a 120Hz scroll frame. */
-const SEARCH_DEBOUNCE_MS: number = 150;
+const SEARCH_DEBOUNCE_MS: number = 100;
 
 /**
  * Builds the O(1) purity lookup once per rebuild. Duplicate node names keep
@@ -268,6 +271,21 @@ export function filterAndSortNodes(
   return result;
 }
 
+/**
+ * Paginated row window used by the reactive `@State` row arrays.
+ *
+ * The component keeps the FULL filtered snapshot (`primaryRowsAll`) plus the
+ * current window length (`visibleCount`); this pure helper produces the fresh
+ * array it assigns to `@State visibleRows`. Extracted so the "filter changed
+ * but the row count did not" regression is unit-testable without ArkUI.
+ */
+export function sliceVisibleWindow(all: Array<ProxyNode>, count: number): Array<ProxyNode> {
+  if (count <= 0 || all.length === 0) {
+    return [];
+  }
+  return all.slice(0, count);
+}
+
 /** Typed placeholder returned by getData for an empty data source. */
 function emptyProxyNode(): ProxyNode {
   const node: ProxyNode = {
@@ -288,9 +306,16 @@ function emptyProxyNode(): ProxyNode {
 }
 
 /**
- * LazyForEach data source for the node list. `replaceAll` swaps the whole
- * snapshot and notifies every registered listener with `onDataReloaded()`;
- * registration is idempotent per listener instance.
+ * Paginated node-window helper.
+ *
+ * NOTE: the live component no longer renders from this class — it iterates
+ * `@State visibleRows` / `@State visibleTimedOutRows` so a filter change with
+ * an UNCHANGED row count is still observable to ArkUI. The class is kept
+ * (and unit-tested) as the reference snapshot/slice implementation; do not
+ * wire it back into `ForEach` without also making the window reactive.
+ *
+ * `replaceAll` snapshots the array and notifies every registered listener
+ * with `onDataReloaded()`; registration is idempotent per listener.
  */
 export class NodeExplorerDataSource implements IDataSource {
   private data: Array<ProxyNode> = [];
@@ -379,8 +404,22 @@ export struct NodeExplorerView {
   @State resultCount: number = 0;
   /** Number of primary rows currently rendered (grows by NODE_PAGE_STEP). */
   @State visibleCount: number = NODE_PAGE_INITIAL;
+  /**
+   * REACTIVE row window — the single source the main ForEach iterates.
+   *
+   * `visibleCount` alone is NOT enough: when a country pill / search / 仅看可用
+   * changes but the row COUNT stays the same, `visibleCount` keeps its value,
+   * so ArkUI's dependency tracker sees no change and never re-evaluates
+   * `ForEach` over a plain data source. Assigning a FRESH array on every
+   * rebuild makes the filter change observable regardless of count.
+   */
+  @State visibleRows: Array<ProxyNode> = [];
+  /** Full filtered primary row snapshot (paginated into `visibleRows`). */
+  private primaryRowsAll: Array<ProxyNode> = [];
   /** Timed-out rows (`delayMs === 0`) kept out of the primary list. */
   @State timedOutRows: Array<ProxyNode> = [];
+  /** REACTIVE timed-out window (same rationale as `visibleRows`). */
+  @State visibleTimedOutRows: Array<ProxyNode> = [];
   /** Timed-out drawer expanded? Collapsed by default = calm, short list. */
   @State showTimedOut: boolean = false;
   /** Rendered timed-out window while expanded (bounded for 50+ timeouts). */
@@ -388,7 +427,6 @@ export struct NodeExplorerView {
   /** Region pills with LIVE counts, rebuilt with every filter change. */
   @State bucketRows: Array<CountryBucket> = [];
 
-  private dataSource: NodeExplorerDataSource = new NodeExplorerDataSource();
   /** O(1) purity lookup for row chips, rebuilt alongside the row snapshot. */
   private purityByName: Map<string, number> = new Map<string, number>();
   private searchDebounceTimer: number = -1;
@@ -441,22 +479,31 @@ export struct NodeExplorerView {
       this.countryKey, this.debouncedSearch, this.availableOnly, NodeSortMode.DELAY,
       this.activeNodeName, NODE_LIST_MAX_COUNT);
     const partition: NodeRowPartition = partitionNodeRows(rows, this.availableOnly);
-    this.dataSource.replaceAll(partition.primaryRows);
+    this.primaryRowsAll = partition.primaryRows;
     this.timedOutRows = partition.timedOutRows;
     this.resultCount = partition.primaryRows.length;
     this.rebuildBuckets();
     if (resetWindow) {
       this.visibleCount = NODE_PAGE_INITIAL;
       this.timedOutVisibleCount = NODE_PAGE_INITIAL;
-      return;
+    } else {
+      if (this.visibleCount > partition.primaryRows.length) {
+        // Keep at least one page so a later data arrival still renders rows.
+        this.visibleCount = Math.max(NODE_PAGE_INITIAL, partition.primaryRows.length);
+      }
+      if (this.timedOutVisibleCount > partition.timedOutRows.length) {
+        this.timedOutVisibleCount = Math.max(NODE_PAGE_INITIAL, partition.timedOutRows.length);
+      }
     }
-    if (this.visibleCount > partition.primaryRows.length) {
-      // Keep at least one page so a later data arrival still renders rows.
-      this.visibleCount = Math.max(NODE_PAGE_INITIAL, partition.primaryRows.length);
-    }
-    if (this.timedOutVisibleCount > partition.timedOutRows.length) {
-      this.timedOutVisibleCount = Math.max(NODE_PAGE_INITIAL, partition.timedOutRows.length);
-    }
+    // ALWAYS assign fresh arrays: this is what makes the filter change
+    // observable to ArkUI even when the row count is unchanged.
+    this.publishVisibleWindows();
+  }
+
+  /** Re-slices both paginated windows into their @State arrays. */
+  private publishVisibleWindows(): void {
+    this.visibleRows = sliceVisibleWindow(this.primaryRowsAll, this.visibleCount);
+    this.visibleTimedOutRows = sliceVisibleWindow(this.timedOutRows, this.timedOutVisibleCount);
   }
 
   /**
@@ -498,6 +545,7 @@ export struct NodeExplorerView {
   private expandVisibleRows(): void {
     const next: number = this.visibleCount + NODE_PAGE_STEP;
     this.visibleCount = next > this.resultCount ? this.resultCount : next;
+    this.visibleRows = sliceVisibleWindow(this.primaryRowsAll, this.visibleCount);
   }
 
   /** Grows the expanded timed-out drawer window (bounded like the main list). */
@@ -505,6 +553,7 @@ export struct NodeExplorerView {
     const next: number = this.timedOutVisibleCount + NODE_PAGE_STEP;
     this.timedOutVisibleCount = next > this.timedOutRows.length
       ? this.timedOutRows.length : next;
+    this.visibleTimedOutRows = sliceVisibleWindow(this.timedOutRows, this.timedOutVisibleCount);
   }
 
   /** Purity chip value for a node, or -1 when no snapshot exists. */
@@ -747,29 +796,62 @@ export struct NodeExplorerView {
         Text('仅看可用')
           .fontSize(12)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+          // Generous tap target: the whole label toggles, not just the switch.
+          .padding({ top: 6, bottom: 6, left: 4, right: 2 })
+          .onClick(() => {
+            this.availableOnly = !this.availableOnly;
+          })
+          .accessibilityText('仅看可用' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
         Toggle({ type: ToggleType.Switch, isOn: this.availableOnly })
           .accessibilityText('仅看可用开关' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
           .onChange((on: boolean) => {
-            this.availableOnly = on;
+            // Echo guard: a snapshot re-render may deliver the same value back.
+            if (on !== this.availableOnly) {
+              this.availableOnly = on;
+            }
           })
       }
       .width('100%')
-      .height(30)
+      // minHeight (not a fixed height) so the native Switch is never clipped.
+      .constraintSize({ minHeight: 38 })
       .alignItems(VerticalAlign.Center)
 
       // Search box (WinUI: name/id/slot containment). The text echoes
-      // immediately; filtering follows 150ms later via debouncedSearch.
-      TextInput({ placeholder: '搜索节点名 / 地区 / 协议...', text: this.searchText })
-        .fontSize(13)
-        .height(34)
-        .backgroundColor(ProxyUiColors.field(this.darkMode))
-        .fontColor(ProxyUiColors.text(this.darkMode))
-        .borderRadius(9)
-        .accessibilityText('搜索节点')
-        .onChange((value: string) => {
-          this.searchText = value;
-          this.scheduleSearchDebounce(value);
-        })
+      // immediately; filtering follows the debounce via debouncedSearch.
+      Row({ space: 6 }) {
+        TextInput({ placeholder: '搜索节点名 / 地区 / 协议...', text: this.searchText })
+          .fontSize(13)
+          .height(34)
+          .layoutWeight(1)
+          .backgroundColor(ProxyUiColors.field(this.darkMode))
+          .fontColor(ProxyUiColors.text(this.darkMode))
+          .borderRadius(9)
+          .accessibilityText('搜索节点')
+          .onChange((value: string) => {
+            this.searchText = value;
+            this.scheduleSearchDebounce(value);
+          })
+        if (this.searchText.length > 0) {
+          Button('✕')
+            .fontSize(12)
+            .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+            .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+            .borderRadius(9)
+            .width(34)
+            .height(34)
+            .padding(0)
+            .stateEffect(true)
+            .onClick(() => {
+              // Clear instantly — no debounce delay for an explicit reset.
+              this.clearSearchDebounce();
+              this.searchText = '';
+              this.debouncedSearch = '';
+            })
+            .accessibilityText('清空搜索')
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
 
       // Country filter: ONE horizontal row — pills scroll sideways, never wrap.
       // Selection-aware keys repaint the affected chips on tap.
@@ -810,9 +892,10 @@ export struct NodeExplorerView {
               .textAlign(TextAlign.Center)
           }
 
-          ForEach(this.dataSource.slice(0, this.visibleCount), (node: ProxyNode) => {
+          ForEach(this.visibleRows, (node: ProxyNode) => {
             this.nodeRow(node)
-          }, (node: ProxyNode) => node.name + '_' + node.delayMs.toString() + '_'
+          }, (node: ProxyNode) => this.countryKey + '_' + (this.availableOnly ? '1' : '0') + '_'
+            + node.name + '_' + node.delayMs.toString() + '_'
             + (node.alive ? '1' : '0') + '_'
             + (this.isRowActive(node.name) ? 'a' : 'i')
             + '_' + (this.pingingNodeName === node.name ? 'p' : 'i')
@@ -863,10 +946,12 @@ export struct NodeExplorerView {
               ? '收起超时节点' : '展开 ' + this.timedOutRows.length.toString() + ' 个超时节点')
 
             if (this.showTimedOut) {
-              ForEach(this.timedOutRows.slice(0, this.timedOutVisibleCount),
+              ForEach(this.visibleTimedOutRows,
                 (node: ProxyNode) => {
                   this.nodeRow(node)
-                }, (node: ProxyNode) => 't_' + node.name + '_' + node.delayMs.toString() + '_'
+                }, (node: ProxyNode) => 't_' + this.countryKey + '_'
+                  + (this.availableOnly ? '1' : '0') + '_'
+                  + node.name + '_' + node.delayMs.toString() + '_'
                   + (this.isRowActive(node.name) ? 'a' : 'i')
                   + '_' + (this.pingingNodeName === node.name ? 'p' : 'i')
                   + '_' + this.purityFor(node.name).toString())
