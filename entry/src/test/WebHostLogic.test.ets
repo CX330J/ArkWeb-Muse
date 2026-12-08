@@ -6,7 +6,9 @@
  * remount policies:
  *  - startup loading state (D1: remount never exposes a dead white surface);
  *  - Accept-Language sanitization + safe header construction;
- *  - strict incognito flag normalization for the keyed remount (D8).
+ *  - strict incognito flag normalization for the keyed remount (D8);
+ *  - Iteration 13C 120 Hz displaySync idle-window policy;
+ *  - Iteration 13C bounded same-origin prefetch admission policy.
  */
 import { describe, it, expect } from '@ohos/hypium';
 import {
@@ -28,6 +30,12 @@ import {
   evaluateUrlNavigation,
   evaluateWebViewLoadIntercept
 } from '../main/ets/web/WebSchemeRouter';
+import {
+  FRAME_BOOST_IDLE_MS,
+  PREFETCH_MIN_INTERVAL_MS,
+  shouldKeepFrameBoost,
+  shouldPrefetchMuseUrl
+} from '../main/ets/web/MuseWebHost';
 
 export default function webHostLogicTest() {
   describe('webHostLogic', () => {
@@ -407,6 +415,85 @@ export default function webHostLogicTest() {
         // creation instead of keeping a stale incognito value.
         expect(resolveIncognitoMode(true)).assertTrue();
         expect(resolveIncognitoMode(false)).assertFalse();
+      });
+    });
+
+    // ---------- Iteration 13C: 120 Hz displaySync idle window ----------
+
+    describe('frameRateBoostPolicy', () => {
+      it('idleWindowIsSixHundredMs', 0, () => {
+        expect(FRAME_BOOST_IDLE_MS).assertEqual(600);
+      });
+
+      it('keepsBoostWhileInteractionIsFresh', 0, () => {
+        expect(shouldKeepFrameBoost(1000, 1000)).assertTrue();
+        expect(shouldKeepFrameBoost(1000, 1300)).assertTrue();
+        expect(shouldKeepFrameBoost(1000, 1599)).assertTrue();
+      });
+
+      it('stopsBoostAfterIdleWindow', 0, () => {
+        // 600 ms of no touch/scroll samples: stop the 120 Hz request so a
+        // statically read page drops back to the system frame rate.
+        expect(shouldKeepFrameBoost(1000, 1600)).assertFalse();
+        expect(shouldKeepFrameBoost(1000, 5000)).assertFalse();
+      });
+
+      it('backwardsClockStopsBoostInsteadOfSticking', 0, () => {
+        // A wall-clock jump backwards must never pin the panel at 120 Hz.
+        expect(shouldKeepFrameBoost(1000, 500)).assertFalse();
+      });
+    });
+
+    // ---------- Iteration 13C: bounded same-origin prefetch ----------
+
+    describe('prefetchPolicy', () => {
+      it('admitsOnlyPostGateAttachedMuseUrls', 0, () => {
+        const now: number = 10000;
+        expect(shouldPrefetchMuseUrl('https://muse.ai/chat/1', true, true, '', 0, now))
+          .assertTrue();
+        // Closed gate: a prefetch would open a direct socket outside the tunnel.
+        expect(shouldPrefetchMuseUrl('https://muse.ai/chat/1', false, true, '', 0, now))
+          .assertFalse();
+        // Controller not attached yet.
+        expect(shouldPrefetchMuseUrl('https://muse.ai/chat/1', true, false, '', 0, now))
+          .assertFalse();
+      });
+
+      it('rejectsNonMuseAndLookalikeOrigins', 0, () => {
+        const now: number = 10000;
+        expect(shouldPrefetchMuseUrl('https://evil.com/x', true, true, '', 0, now))
+          .assertFalse();
+        expect(shouldPrefetchMuseUrl('https://muse.ai.evil.com/x', true, true, '', 0, now))
+          .assertFalse();
+        expect(shouldPrefetchMuseUrl('http://muse.ai/x', true, true, '', 0, now))
+          .assertFalse();
+        expect(shouldPrefetchMuseUrl('resource://rawfile/fp_selftest.html', true, true, '', 0, now))
+          .assertFalse();
+        expect(shouldPrefetchMuseUrl('   ', true, true, '', 0, now)).assertFalse();
+      });
+
+      it('throttlesSameUrlForFiveHundredMs', 0, () => {
+        const lastAt: number = 10000;
+        const target: string = 'https://muse.ai/a';
+        expect(shouldPrefetchMuseUrl(target, true, true, target, lastAt, lastAt))
+          .assertFalse();
+        expect(shouldPrefetchMuseUrl(target, true, true, target, lastAt,
+          lastAt + PREFETCH_MIN_INTERVAL_MS - 1)).assertFalse();
+        // The documented engine window has fully elapsed: admitted again.
+        expect(shouldPrefetchMuseUrl(target, true, true, target, lastAt,
+          lastAt + PREFETCH_MIN_INTERVAL_MS)).assertTrue();
+      });
+
+      it('differentMuseUrlBypassesSameUrlThrottle', 0, () => {
+        expect(shouldPrefetchMuseUrl('https://muse.ai/b', true, true,
+          'https://muse.ai/a', 10000, 10001)).assertTrue();
+      });
+
+      it('backwardsClockDoesNotLatchThrottle', 0, () => {
+        // Negative elapsed must not suppress the URL until the clock catches
+        // up; a fresh call after a clock change is admitted.
+        expect(shouldPrefetchMuseUrl('https://muse.ai/a', true, true,
+          'https://muse.ai/a', 10000, 500)).assertTrue();
       });
     });
   });
