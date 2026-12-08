@@ -26,6 +26,7 @@ import { emitter } from '@kit.BasicServicesKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { DownloadTaskUiState } from '../contracts/WebContracts';
 import { CoreServices } from '../core/CoreServices';
+import { describeCatchError } from './WebErrorText';
 
 const TAG: string = 'WebDownloadService';
 
@@ -37,24 +38,6 @@ const DOWNLOAD_SUBDIR: string = 'web_download';
 
 /** Emitter ids (one pair per coordinator instance, seeded from a counter). */
 let nextEmitterBaseId: number = 77000;
-
-/**
- * Redacted catch summary: BusinessError numeric code or Error name only.
- *
- * NEVER include `be.message` here: a download failure payload can embed the
- * source URL (with its signed query) or the local temp path, and neither
- * belongs in the system log (P2-APP-10).
- */
-function describeCatchError(err: Object): string {
-  const be: BusinessError = err as BusinessError;
-  if (typeof be.code === 'number') {
-    return 'code=' + be.code.toString();
-  }
-  if (err instanceof Error) {
-    return 'name=' + err.name;
-  }
-  return 'unknown';
-}
 
 /**
  * Pure filename sanitizer + path builder (B2).

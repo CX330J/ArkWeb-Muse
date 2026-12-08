@@ -26,25 +26,11 @@ import lazy { http } from '@kit.NetworkKit';
 import lazy { image } from '@kit.ImageKit';
 import lazy { photoAccessHelper } from '@kit.MediaLibraryKit';
 import lazy { fileIo } from '@kit.CoreFileKit';
-import { BusinessError, SuppressWarnings, SuppressWarningsType } from '@kit.BasicServicesKit';
+import { SuppressWarnings, SuppressWarningsType } from '@kit.BasicServicesKit';
 import { appLogger } from '../core/logging/SafeLogger';
+import { describeCatchError } from './WebErrorText';
 
 const TAG: string = 'WebContextMenu';
-
-/**
- * Redacted catch summary: BusinessError numeric code or Error name only.
- * Image URLs / bearer query params must never reach the system log.
- */
-function describeCatchError(err: Object): string {
-  const be: BusinessError = err as BusinessError;
-  if (typeof be.code === 'number') {
-    return 'code=' + be.code.toString();
-  }
-  if (err instanceof Error) {
-    return 'name=' + err.name;
-  }
-  return 'unknown';
-}
 
 /** What kind of long-press target the menu should serve. */
 export enum ContextMenuKind {

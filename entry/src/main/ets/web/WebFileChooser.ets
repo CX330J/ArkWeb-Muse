@@ -20,24 +20,9 @@ import lazy { cameraPicker } from '@kit.CameraKit';
 import lazy { photoAccessHelper } from '@kit.MediaLibraryKit';
 import lazy { picker } from '@kit.CoreFileKit';
 import { appLogger } from '../core/logging/SafeLogger';
+import { describeCatchError } from './WebErrorText';
 
 const TAG: string = 'WebFileChooser';
-
-/**
- * Redacted catch summary: BusinessError numeric code or Error name only.
- * Picker failures may embed the chosen file URI / path in their message, which
- * must never reach the system log.
- */
-function describeCatchError(err: Object): string {
-  const be: BusinessError = err as BusinessError;
-  if (typeof be.code === 'number') {
-    return 'code=' + be.code.toString();
-  }
-  if (err instanceof Error) {
-    return 'name=' + err.name;
-  }
-  return 'unknown';
-}
 
 /** Max files one upload may pick (chat attachments; matches reference UX). */
 const MAX_SELECT_COUNT: number = 9;

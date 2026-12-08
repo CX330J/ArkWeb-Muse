@@ -1,13 +1,15 @@
 /**
  * ProxySettings.ets — typed persistence facade for the proxy runtime.
  *
- * Backing stores (dependency-injected from CoreContracts, so this branch has
+ * Backing store (dependency-injected from CoreContracts, so this branch has
  * ZERO dependency on core/* implementations):
  *  - IPreferencesStore: non-secret key/value settings (mode, ports, toggles,
  *    JSON-serialized structured configs).
- *  - ISecureVault: secrets. Landing-exit `passwordEncrypted` and
- *    `uuidOrSecretEncrypted` and the controller-related secrets are persisted
- *    ONLY as vault cipher payloads — never plaintext (contract requirement).
+ *
+ * Landing-exit secrets are NOT stored here: AppCoordinator encrypts them once
+ * through the HUKS vault and persists the cipher payloads inside
+ * `chainAdvanced.landing.*Encrypted`, which is the single secret path
+ * (P2-04 removed the unused second storage path).
  *
  * All getters return safe defaults when a key is missing or corrupt; setters
  * never throw (failures are logged and swallowed) so a broken preferences
@@ -18,7 +20,7 @@
  * json.stringify / json.parse with strict shape validation on read.
  */
 
-import { ILogger, IPreferencesStore, ISecureVault } from '../../contracts/CoreContracts';
+import { ILogger, IPreferencesStore } from '../../contracts/CoreContracts';
 import {
   ChainAdvancedConfig,
   LandingExitConfig,
@@ -90,10 +92,6 @@ export function clampAutoSwitchCooldownSec(value: number): number {
   }
   return Math.max(30, Math.min(3600, Math.round(value)));
 }
-/** Vault-backed cipher payloads (never plaintext). */
-const KEY_LANDING_PASSWORD_ENC: string = 'proxy.landing_password_enc';
-const KEY_LANDING_UUID_ENC: string = 'proxy.landing_uuid_enc';
-
 /** One persisted group selection (group name -> chosen member). */
 export interface GroupSelectionEntry {
   group: string;
@@ -421,14 +419,12 @@ function parseChainAdvanced(value: Object | null): ChainAdvancedConfig {
  */
 export class ProxySettingsStore {
   private prefs: IPreferencesStore | null = null;
-  private vault: ISecureVault | null = null;
   private logger: ILogger | null = null;
   /** In-memory mirror of the latest known snapshot (sync reads). */
   private cached: ProxySettingsSnapshot = defaultSnapshot();
 
-  constructor(prefs: IPreferencesStore, vault: ISecureVault, logger: ILogger | null) {
+  constructor(prefs: IPreferencesStore, logger: ILogger | null) {
     this.prefs = prefs;
-    this.vault = vault;
     this.logger = logger;
   }
 
@@ -568,67 +564,9 @@ export class ProxySettingsStore {
     }
   }
 
-  /**
-   * Persist landing-exit credentials: encrypt through ISecureVault, store
-   * ONLY cipher payloads. Plaintext is never written to preferences.
-   */
-  async saveLandingSecrets(passwordPlain: string, uuidOrSecretPlain: string): Promise<boolean> {
-    const vault: ISecureVault | null = this.vault;
-    if (vault === null) {
-      this.logWarn('saveLandingSecrets: no vault injected');
-      return false;
-    }
-    try {
-      await vault.init();
-      const passEnc: string = passwordPlain.length > 0
-        ? await vault.encryptString(passwordPlain) : '';
-      const uuidEnc: string = uuidOrSecretPlain.length > 0
-        ? await vault.encryptString(uuidOrSecretPlain) : '';
-      await this.putString(KEY_LANDING_PASSWORD_ENC, passEnc);
-      await this.putString(KEY_LANDING_UUID_ENC, uuidEnc);
-      // Keep the snapshot's landing config in sync (cipher payloads only).
-      const landing: LandingExitConfig = this.cached.chainAdvanced.landing;
-      landing.passwordEncrypted = passEnc;
-      landing.uuidOrSecretEncrypted = uuidEnc;
-      return true;
-    } catch (err) {
-      this.logWarn('saveLandingSecrets failed: ' + JSON.stringify(err));
-      return false;
-    }
-  }
-
-  /** Decrypt landing password for use (never logged, never persisted plain). */
-  async loadLandingPassword(): Promise<string> {
-    return this.decryptSecret(KEY_LANDING_PASSWORD_ENC);
-  }
-
-  /** Decrypt landing uuid/secret for use (never logged, never persisted plain). */
-  async loadLandingUuidOrSecret(): Promise<string> {
-    return this.decryptSecret(KEY_LANDING_UUID_ENC);
-  }
-
   // --------------------------------------------------------------------------
   // internals
   // --------------------------------------------------------------------------
-
-  private async decryptSecret(key: string): Promise<string> {
-    const vault: ISecureVault | null = this.vault;
-    const prefs: IPreferencesStore | null = this.prefs;
-    if (vault === null || prefs === null) {
-      return '';
-    }
-    try {
-      const payload: string = prefs.getString(key, '');
-      if (payload.length === 0) {
-        return '';
-      }
-      await vault.init();
-      return await vault.decryptString(payload);
-    } catch (err) {
-      this.logWarn('decryptSecret failed: ' + JSON.stringify(err));
-      return '';
-    }
-  }
 
   private parseJson(raw: string): Object | null {
     if (raw.length === 0) {

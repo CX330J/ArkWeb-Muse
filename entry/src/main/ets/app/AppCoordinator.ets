@@ -32,7 +32,7 @@ import {
   EDGE_PILL_Y_RATIO,
   FILTER_CONFIG_JSON
 } from '../core/constants/StorageKeys';
-import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../core/constants/AppConfig';
+import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../proxy/core/ProxyConstants';
 import { HUKS_PAYLOAD_PREFIX } from '../core/security/HuksVault';
 import {
   ILogger,
@@ -728,7 +728,7 @@ export class AppCoordinator {
       const isolator: SessionIsolator = new SessionIsolator(repo, logger);
       this.isolator = isolator;
 
-      const settings: ProxySettingsStore = new ProxySettingsStore(prefs, vault, logger);
+      const settings: ProxySettingsStore = new ProxySettingsStore(prefs, logger);
       await settings.loadAll();
       this.settings = settings;
       this.chainConfig = settings.getCached().chainAdvanced;

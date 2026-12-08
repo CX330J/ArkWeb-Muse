@@ -716,10 +716,14 @@ export function normalizeScoreWeightsSum(w: ScoreWeights): number {
 }
 
 /**
- * SSID wildcard match supporting `*` (any run) and `?` (any single char),
- * implemented iteratively with backtracking (no regex dependency).
+ * CASE-INSENSITIVE SSID wildcard match supporting `*` (any run) and `?` (any
+ * single char), implemented iteratively with backtracking (no regex
+ * dependency). Both sides are lowercased here for the UI's pragmatic SSID
+ * preview semantics; the rule engine has its own
+ * `NetworkAutoRuleEngine.wildcardMatchCaseSensitive` that expects callers to
+ * normalize first (P2-07).
  */
-export function wildcardMatch(text: string, pattern: string): boolean {
+export function wildcardMatchIgnoreCase(text: string, pattern: string): boolean {
   const t: string = text.toLowerCase();
   const p: string = pattern.toLowerCase();
   let ti: number = 0;
@@ -749,6 +753,15 @@ export function wildcardMatch(text: string, pattern: string): boolean {
 }
 
 /**
+ * Backward-compatible alias for {@link wildcardMatchIgnoreCase}. Existing
+ * callers (including UiProxyAdvancedHelpers.test.ets) import this name; new
+ * code should use the explicit case-insensitive name.
+ */
+export function wildcardMatch(text: string, pattern: string): boolean {
+  return wildcardMatchIgnoreCase(text, pattern);
+}
+
+/**
  * Evaluates one SSID rule against the live SSID. Empty patterns never match
  * (prevents a blank rule from silently capturing every network).
  * Exact mode is case-sensitive (SSIDs are byte-exact per IEEE 802.11);
@@ -767,7 +780,7 @@ export function ssidRuleMatches(rule: UiWifiSsidRule, liveSsid: string): boolean
   if (rule.matchMode === 'contains') {
     return liveSsid.toLowerCase().indexOf(rule.pattern.toLowerCase()) >= 0;
   }
-  return wildcardMatch(liveSsid, rule.pattern);
+  return wildcardMatchIgnoreCase(liveSsid, rule.pattern);
 }
 
 /**

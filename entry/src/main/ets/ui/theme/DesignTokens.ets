@@ -90,7 +90,6 @@ export const SPACE_XS: number = 4;
 export const SPACE_SM: number = 8;
 export const SPACE_MD: number = 12;
 export const SPACE_LG: number = 16;
-export const SPACE_XL: number = 20;
 
 /** Corner radius scale (vp). */
 export const RADIUS_SM: number = 8;
@@ -107,17 +106,11 @@ export const CARD_BORDER: number = 0.5;
 export const FONT_CAPTION: number = 11;
 export const FONT_BODY_SM: number = 13;
 export const FONT_BODY: number = 15;
-export const FONT_SUBHEAD: number = 17;
-export const FONT_TITLE: number = 20;
 
 /** Font weight helpers. */
-export const WEIGHT_REGULAR: number = 400;
 export const WEIGHT_MEDIUM: number = 500;
 export const WEIGHT_SEMI: number = 600;
 export const WEIGHT_BOLD: number = 700;
-
-/** Minimum comfortable touch target (vp). */
-export const TOUCH_TARGET: number = 44;
 
 /** Semantic color for a proxy runtime state, adapted to color mode. */
 export function proxyStateColor(state: ProxyRuntimeState, isDark: boolean): string {

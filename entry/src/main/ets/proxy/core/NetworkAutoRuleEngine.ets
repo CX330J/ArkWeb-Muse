@@ -150,11 +150,16 @@ function normSsid(value: string): string {
 }
 
 /**
- * Shell-style wildcard match with `*` (any run, incl. empty) and `?`
- * (any single char). Iterative two-pointer DP: O(len(pattern)*len(text))
+ * CASE-SENSITIVE shell-style wildcard match with `*` (any run, incl. empty)
+ * and `?` (any single char). Iterative two-pointer DP: O(len(pattern)*len(text))
  * time, O(1) extra space, no regex — safe for arbitrary user patterns.
+ *
+ * This is the rule-engine variant: callers (`matchSsidPattern`) lowercase both
+ * sides BEFORE matching, so the comparison itself stays byte-exact. Do not
+ * confuse it with `ProxyUiModels.wildcardMatchIgnoreCase`, which lowercases
+ * internally for the UI's SSID preview path (P2-07).
  */
-export function wildcardMatch(text: string, pattern: string): boolean {
+export function wildcardMatchCaseSensitive(text: string, pattern: string): boolean {
   const t: string = text;
   const p: string = pattern;
   let ti: number = 0;
@@ -203,7 +208,7 @@ export function matchSsidPattern(ssid: string, pattern: string, mode: SsidMatchM
     return pat.length > 0 && s.indexOf(pat) >= 0;
   }
   if (mode === SsidMatchMode.WILDCARD) {
-    return wildcardMatch(s, pat);
+    return wildcardMatchCaseSensitive(s, pat);
   }
   return false;
 }

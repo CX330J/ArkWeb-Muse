@@ -20,22 +20,10 @@
 import { common, Permissions, Want } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
 import lazy { abilityAccessCtrl } from '@kit.AbilityKit';
-import { BusinessError } from '@kit.BasicServicesKit';
 import { appLogger } from '../core/logging/SafeLogger';
+import { describeCatchError } from './WebErrorText';
 
 const TAG: string = 'WebPermissions';
-
-/** Redacted catch summary: BusinessError code or Error name only. */
-function describeCatchError(err: Object): string {
-  const be: BusinessError = err as BusinessError;
-  if (typeof be.code === 'number') {
-    return 'code=' + be.code.toString();
-  }
-  if (err instanceof Error) {
-    return 'name=' + err.name;
-  }
-  return 'unknown';
-}
 
 /** Web permission resource names delivered by onPermissionRequest. */
 export const WEB_RESOURCE_AUDIO_CAPTURE: string = 'TYPE_AUDIO_CAPTURE';

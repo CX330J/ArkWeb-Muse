@@ -58,7 +58,7 @@ import {
   ConfigBuilder
 } from '../../../main/ets/proxy/config/ConfigBuilder';
 import { ProxyMode, ProxyNode, ProxyGroup, ProxyRuntimeState } from '../../../main/ets/contracts/ProxyContracts';
-import { IPreferencesStore, ISecureVault } from '../../../main/ets/contracts/CoreContracts';
+import { IPreferencesStore } from '../../../main/ets/contracts/CoreContracts';
 import { ParsedSubscriptionData } from '../../../main/ets/proxy/subscription/SubscriptionLoader';
 import { ProxySettingsStore } from '../../../main/ets/proxy/core/ProxySettings';
 import {
@@ -274,29 +274,6 @@ class MemoryPrefs implements IPreferencesStore {
     this.numbers.delete(key);
     this.booleans.delete(key);
     return Promise.resolve();
-  }
-}
-
-/** Pass-through ISecureVault (settings tests never touch real secrets). */
-class PassthroughVault implements ISecureVault {
-  init(): Promise<void> {
-    return Promise.resolve();
-  }
-
-  encryptString(plainText: string): Promise<string> {
-    return Promise.resolve(plainText);
-  }
-
-  decryptString(cipherPayload: string): Promise<string> {
-    return Promise.resolve(cipherPayload);
-  }
-
-  encryptBytes(plain: Uint8Array): Promise<Uint8Array> {
-    return Promise.resolve(plain);
-  }
-
-  decryptBytes(cipher: Uint8Array): Promise<Uint8Array> {
-    return Promise.resolve(cipher);
   }
 }
 
@@ -1074,8 +1051,7 @@ export default function proxyBaseAutomationTest() {
       const prefs: MemoryPrefs = new MemoryPrefs();
       const legacy: LegacyChainJson = { fallbackPoolSize: 5, maxSlotsPerSharedHost: 2 };
       await prefs.putString('proxy.chain_advanced', JSON.stringify(legacy));
-      const store: ProxySettingsStore =
-        new ProxySettingsStore(prefs, new PassthroughVault(), null);
+      const store: ProxySettingsStore = new ProxySettingsStore(prefs, null);
       const snap = await store.loadAll();
       // Existing installs heal to the 60-slot / 4-per-host defaults.
       expect(snap.chainAdvanced.fallbackPoolSize).assertEqual(60);
@@ -1088,8 +1064,7 @@ export default function proxyBaseAutomationTest() {
       const prefs: MemoryPrefs = new MemoryPrefs();
       const custom: LegacyChainJson = { fallbackPoolSize: 30, maxSlotsPerSharedHost: 3 };
       await prefs.putString('proxy.chain_advanced', JSON.stringify(custom));
-      const store: ProxySettingsStore =
-        new ProxySettingsStore(prefs, new PassthroughVault(), null);
+      const store: ProxySettingsStore = new ProxySettingsStore(prefs, null);
       const snap = await store.loadAll();
       expect(snap.chainAdvanced.fallbackPoolSize).assertEqual(30);
       expect(snap.chainAdvanced.maxSlotsPerSharedHost).assertEqual(3);

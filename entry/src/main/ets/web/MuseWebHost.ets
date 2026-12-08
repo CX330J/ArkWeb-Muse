@@ -191,7 +191,6 @@ export struct MuseWebHost {
   onWindowNewCallback?: (targetUrl: string, isUserTrigger: boolean, handler: ControllerHandler) => void;
   onContextMenuShowCallback?: (event: OnContextMenuShowEvent) => boolean;
   onTitleChange?: (title: string) => void;
-  onRenderRecovered?: (reason: string) => void;
   /** Web `window.Notification` events forwarded through the JS bridge. */
   onWebNotificationCallback?: (title: string, body: string, tag: string) => void;
   /** Optional bridge capability probes (Worker 2 / AppCoordinator wiring). */
@@ -318,7 +317,7 @@ export struct MuseWebHost {
         // the reload (same target), so do not issue a second load.
         this.deferredRenderRecovery = false;
         if (this.controllerAttached) {
-          this.performRenderReload(0);
+          this.performRenderReload();
         }
       } else if (this.controllerAttached && shouldLoad) {
         this.loadGateTarget();
@@ -556,9 +555,6 @@ export struct MuseWebHost {
       }
       if (terminated) {
         this.anrPolicy.onRecoveryPerformed();
-        if (this.onRenderRecovered) {
-          this.onRenderRecovered('renderer-anr-terminated');
-        }
       }
     }, ANR_GRACE_PERIOD_MS);
   }
@@ -585,7 +581,7 @@ export struct MuseWebHost {
    * page fall back to the gate-open target so recovery never "restores" a
    * blank or error document (P2-APP-12).
    */
-  private performRenderReload(delayMs: number): void {
+  private performRenderReload(): void {
     this.markLoadStarted();
     try {
       const url: string = this.currentUrlSafe();
@@ -594,9 +590,6 @@ export struct MuseWebHost {
         buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage));
     } catch (err) {
       // Renderer restart race — next onRenderExited retries.
-    }
-    if (this.onRenderRecovered) {
-      this.onRenderRecovered('renderer-exit-backoff-' + delayMs + 'ms');
     }
   }
 
@@ -948,10 +941,8 @@ export struct MuseWebHost {
                   this.deferredRenderRecovery = true;
                   return;
                 }
-                this.performRenderReload(delayMs);
+                this.performRenderReload();
               }, delayMs);
-            } else if (this.onRenderRecovered) {
-              this.onRenderRecovered('renderer-exit-deferred-or-capped');
             }
           })
           .onRenderProcessNotResponding((data: RenderProcessNotRespondingData) => {

@@ -53,6 +53,7 @@ import {
 } from './WebSchemeRouter';
 
 import { FullscreenVideoOverlayModifier, MetaViewportModifier } from './WebAttributeModifiers';
+import { describeCatchError } from './WebErrorText';
 
 // One shared, device-gated instance (see WebAttributeModifiers).
 const FULLSCREEN_VIDEO_OVERLAY: FullscreenVideoOverlayModifier = new FullscreenVideoOverlayModifier();
@@ -70,24 +71,6 @@ const POPUP_ACCEPT_LANGUAGE: string = 'en-US,en;q=0.9';
 /** Sheet-local BFCache sizing: 4 pages / 5 minutes (short-lived popups). */
 const POPUP_BF_CACHE_SIZE: number = 4;
 const POPUP_BF_CACHE_TTL_SEC: number = 300;
-
-/**
- * Redacted catch summary: BusinessError numeric code or Error name only.
- *
- * NEVER JSON.stringify a WebviewController error here: OAuth navigation
- * failures can carry the failing URL (and its authorization code/token) in
- * the error payload, which must never reach the system log.
- */
-function describeCatchError(err: Object): string {
-  const be: BusinessError = err as BusinessError;
-  if (typeof be.code === 'number') {
-    return 'code=' + be.code.toString();
-  }
-  if (err instanceof Error) {
-    return 'name=' + err.name;
-  }
-  return 'unknown';
-}
 
 /** Host-supplied identity of the popup (what to show in the top bar). */
 export interface OAuthPopupDescriptor {

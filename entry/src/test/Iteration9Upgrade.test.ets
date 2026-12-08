@@ -403,7 +403,7 @@ export default function iteration9UpgradeTest() {
       expect(manager.getAutoSchedule().switchCooldownSec).assertEqual(300);
       expect(manager.getAutoSchedule().autoSwitchEnabled).assertFalse();
 
-      const store: ProxySettingsStore = new ProxySettingsStore(prefs, vault, null);
+      const store: ProxySettingsStore = new ProxySettingsStore(prefs, null);
       const snap = await store.loadAll();
       expect(snap.autoProbeIntervalSec).assertEqual(30);
       expect(snap.autoSwitchCooldownSec).assertEqual(300);

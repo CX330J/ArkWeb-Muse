@@ -1107,7 +1107,7 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   wireDependencies(prefs: IPreferencesStore, vault: ISecureVault, logger: ILogger | null): void {
     this.logger = logger;
-    this.settings = new ProxySettingsStore(prefs, vault, logger);
+    this.settings = new ProxySettingsStore(prefs, logger);
     // Pass the vault so subscription URLs are encrypted at rest (HUKS).
     this.subs = new Subscriptions(prefs, this.filesDir, logger, vault);
     this.stickyPersistencePrefs = prefs;
@@ -1447,6 +1447,8 @@ export class ProxyManagerImpl implements IProxyManager {
       let chainedTarget: ChainedSelectionTarget | null = null;
       let selectedGroup: string = group;
       let selectedNode: string = node;
+      /** Out-of-pool node this tap injected via the one-shot rebuild (P2-09). */
+      let preferredSelection: string = '';
       if (this.state === ProxyRuntimeState.RUNNING) {
         if (this.mode === ProxyMode.CHAINED) {
           // NodeExplorer rows are PLAIN subscription names, but the chained
@@ -1465,6 +1467,7 @@ export class ProxyManagerImpl implements IProxyManager {
               return false;
             }
             this.preferredChainNode = canonical;
+            preferredSelection = canonical;
             this.logInfo('chained tap outside pool; rebuilding with preferred transit ' +
               canonical);
             const rebuilt: boolean = await this.rebuildChainedConfigForPreferredNode();
@@ -1492,6 +1495,13 @@ export class ProxyManagerImpl implements IProxyManager {
             if (!exitPut.ok) {
               return this.rejectSelection('链式出口无法切换到自动容灾优选组');
             }
+          }
+          if (preferredSelection.length > 0 && this.preferredChainNode === preferredSelection) {
+            // P2-09: the pin existed only to rebuild the config for this one
+            // out-of-pool tap. The rebuilt chain is live AND selected now, so
+            // drop it — a historical tap must not keep pinning an extra slot
+            // into every future chain build until a mode switch.
+            this.preferredChainNode = '';
           }
         } else {
           // STANDARD: the remembered activeGroup can be stale after a mode

@@ -14,35 +14,14 @@ export const MUSE_HOME_URL: string = 'https://muse.ai';
 /** Origins to preconnect during engine warm-up (Phase 2 may extend usage). */
 export const MUSE_PRECONNECT_ORIGINS: string[] = ['https://muse.ai', 'https://auth.muse.ai'];
 
-/**
- * Explicit deep-link host allowlist (kept for callers that want an exact
- * list; `isAllowedMuseHost` additionally accepts any subdomain of muse.ai).
- */
-export const ALLOWED_DEEP_LINK_HOSTS: string[] = ['muse.ai', 'www.muse.ai', 'app.muse.ai', 'auth.muse.ai'];
-
 /** hilog service domain for the whole app ('MU' = 0x4D55). */
 export const APP_LOG_DOMAIN: number = 0x4D55;
-
-/** Default mihomo mixed (HTTP+SOCKS) proxy port. */
-export const DEFAULT_MIXED_PORT: number = 17890;
-
-/** Default mihomo external controller port. */
-export const DEFAULT_CONTROLLER_PORT: number = 19090;
-
-/** BackForwardCache: maximum cached pages (instance option, Phase 2). */
-export const BFCACHE_SIZE: number = 5;
-
-/** BackForwardCache: entry lifetime in seconds (instance option, Phase 2). */
-export const BFCACHE_TTL_SECONDS: number = 600;
 
 /** Web engine socket connection timeout in seconds. */
 export const WEB_CONNECTION_TIMEOUT_S: number = 15;
 
 /** Web engine socket idle timeout in seconds (min 30, max 300). */
 export const WEB_SOCKET_IDLE_TIMEOUT_S: number = 300;
-
-/** App version, mirrored from AppScope/app.json5. */
-export const APP_VERSION: string = '1.0.0';
 
 /**
  * Validates a URL (typically `want.uri`) for the muse.ai deep-link surface.
