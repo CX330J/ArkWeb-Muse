@@ -28,6 +28,34 @@ const TAG: string = 'ArkWebMuseStage';
 export const ADVANCED_SECURITY_UDP_DISABLED_KEY: string = 'muse_advanced_security_udp_disabled';
 
 /**
+ * BFCache feature flags applied once at engine warm-up (Iter 16E).
+ *
+ * `nativeEmbed` stays OFF: muse.ai renders ZERO same-layer native embeds
+ * (`enableNativeEmbedMode` is off in MuseWebHost), so letting the engine
+ * retain native-embed surfaces in the back/forward cache would pin extra
+ * renderer memory for a capability the app never uses. `mediaTakeOver`
+ * stays ON so pages with active video/audio still restore instantly on
+ * back/forward.
+ */
+export interface BfCacheFeatureConfig {
+  nativeEmbed: boolean;
+  mediaTakeOver: boolean;
+}
+
+/**
+ * Pure, unit-testable resolver for the BFCache feature flags. Keeping the
+ * decision in one exported function lets the Hypium suites pin the memory
+ * contract (native embed off, media takeover on) without booting ArkWeb.
+ */
+export function resolveBfCacheFeatureConfig(): BfCacheFeatureConfig {
+  const config: BfCacheFeatureConfig = {
+    nativeEmbed: false,
+    mediaTakeOver: true
+  };
+  return config;
+}
+
+/**
  * Process-global guard. `initializeWebEngine` is documented to take effect
  * globally and to be needed only once per application lifecycle; the guard
  * also makes a defensive re-entry (multi-AbilityStage test harness, hot
@@ -55,7 +83,10 @@ export default class MyAbilityStage extends AbilityStage {
 
   /**
    * Boots the web engine on the main thread, once, and enables
-   * BackForwardCache for native-embed and media-take-over pages.
+   * BackForwardCache with the lean flag set: media takeover ON (instant
+   * media-page restore) and native embed OFF (the app renders no same-layer
+   * native embeds, so retaining their BFCache surfaces would only pin
+   * renderer memory).
    *
    * `initializeWebEngine` loads libarkweb.so ahead of the first <Web>
    * attach. Auto-preconnect is explicitly OFF (see applyWebEngineOptimizations)
@@ -75,14 +106,16 @@ export default class MyAbilityStage extends AbilityStage {
     }
     try {
       // API 26 signature is enableBackForwardCache(features:
-      // BackForwardCacheSupportedFeatures), not a pair of booleans; both
-      // flags are enabled here.
+      // BackForwardCacheSupportedFeatures), not a pair of booleans. The
+      // feature set is resolved by the pure helper so the memory contract
+      // (native embed off, media takeover on) is unit-tested.
+      const config: BfCacheFeatureConfig = resolveBfCacheFeatureConfig();
       const features: webview.BackForwardCacheSupportedFeatures =
         new webview.BackForwardCacheSupportedFeatures();
-      features.nativeEmbed = true;
-      features.mediaTakeOver = true;
+      features.nativeEmbed = config.nativeEmbed;
+      features.mediaTakeOver = config.mediaTakeOver;
       webview.WebviewController.enableBackForwardCache(features);
-      appLogger.info(TAG, 'back-forward cache enabled (nativeEmbed, mediaTakeOver)');
+      appLogger.info(TAG, 'back-forward cache enabled (mediaTakeOver only; nativeEmbed off)');
     } catch (err) {
       appLogger.errorObject(TAG, 'enableBackForwardCache exception', err as Object);
     }

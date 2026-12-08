@@ -597,6 +597,9 @@ export struct AccountTabView {
         }
       }
       .scrollBar(BarState.Off)
+      // Pre-lay out up to 6 cards above/below the viewport during idle
+      // frames, so a long account list never paints a blank row mid-fling.
+      .cachedCount(6)
       // Official sheet gesture handoff: a swipe-up in the half-screen sheet
       // expands the sheet to full-screen first, then scrolls the tab content.
       .nestedScroll({

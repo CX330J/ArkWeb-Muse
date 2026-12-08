@@ -19,7 +19,9 @@
  *  - the memory-pressure policy maps every AbilityConstant.MemoryLevel to a
  *    structured trim plan, never touches live session cookies / the live
  *    muse.ai WebView, and suppresses repeat trims inside its cooldown while
- *    letting a severity escalation through.
+ *    letting a severity escalation through;
+ *  - the lean BFCache feature set disables native embed but keeps media
+ *    takeover, and the engine timeouts stay inside safe bounds.
  *
  * Pure logic only: no Kit API, no device, no network.
  *
@@ -31,6 +33,14 @@
 import { describe, it, expect } from '@ohos/hypium';
 import { AbilityConstant } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
+import {
+  BfCacheFeatureConfig,
+  resolveBfCacheFeatureConfig
+} from '../main/ets/application/MyAbilityStage';
+import {
+  WEB_CONNECTION_TIMEOUT_S,
+  WEB_SOCKET_IDLE_TIMEOUT_S
+} from '../main/ets/core/constants/AppConfig';
 import {
   FRAME_RATE_120HZ,
   MAX_ANIMATION_DURATION_MS,
@@ -632,6 +642,29 @@ export default function iteration3PerfUxTest() {
         // Clock moved backwards inside the window → suppress, never thrash.
         expect(shouldApplyMemoryTrim(5000, MemoryTrimSeverity.STANDARD, plan, 4000, 3000))
           .assertFalse();
+      });
+    });
+
+    // ------------------------------------------------------------------
+    // Iter 16E — lean BFCache feature flags + engine timeout sanity
+    // ------------------------------------------------------------------
+    describe('bfCacheFeatureConfig', () => {
+      it('nativeEmbedOffAndMediaTakeOverOn', 0, () => {
+        // muse.ai renders no same-layer native embeds, so BFCache must not
+        // retain native-embed surfaces (extra renderer memory); media
+        // takeover stays on for instant media-page restore.
+        const config: BfCacheFeatureConfig = resolveBfCacheFeatureConfig();
+        expect(config.nativeEmbed).assertFalse();
+        expect(config.mediaTakeOver).assertTrue();
+      });
+
+      it('webEngineTimeoutsStayInSafeRange', 0, () => {
+        // A non-positive connection timeout would remove the socket bound;
+        // the engine clamps socket idle timeouts to [30, 300] seconds.
+        expect(WEB_CONNECTION_TIMEOUT_S > 0).assertTrue();
+        expect(WEB_CONNECTION_TIMEOUT_S <= 60).assertTrue();
+        expect(WEB_SOCKET_IDLE_TIMEOUT_S >= 30).assertTrue();
+        expect(WEB_SOCKET_IDLE_TIMEOUT_S <= 300).assertTrue();
       });
     });
 

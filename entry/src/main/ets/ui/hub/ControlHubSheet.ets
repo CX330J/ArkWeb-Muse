@@ -271,6 +271,9 @@ export struct ControlHubSheet {
     .borderRadius(8)
     .backgroundColor(tab === this.currentTab ? this.segmentActiveColor() : Color.Transparent)
     .shadow(this.segmentShadow(tab === this.currentTab))
+    // 26vp visual cell, 36vp vertical touch band (extends into the bar's
+    // 3vp padding, never into a neighbouring segment).
+    .responseRegion({ x: 0, y: -5, width: '100%', height: 36 })
     // Crisp pressed feedback: the whole cell is the hit target (not just the
     // label text) and the light click effect lands on touch-down.
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
@@ -424,6 +427,8 @@ export struct ControlHubSheet {
 
           Toggle({ type: ToggleType.Switch, isOn: this.proxySnapshot.state === ProxyRuntimeState.RUNNING })
             .selectedColor(this.palette().accent)
+            // Native Switch is 36x20vp; extend to the 36vp touch band.
+            .responseRegion({ x: 0, y: -8, width: 36, height: 36 })
             // Programmatic state flips (STARTING/STOPPING) must not be
             // re-fired as user toggles — that used to double-restart the
             // kernel (fail-open) while a transition was already in flight.

@@ -609,6 +609,8 @@ export struct NodeExplorerView {
       .padding({ left: 12, right: 12 })
       .maxLines(1)
       .textAlign(TextAlign.Center)
+      // 30vp visual, 36vp vertical touch band (the strip below is 36vp).
+      .responseRegion({ x: 0, y: 0, width: '100%', height: 36 })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .accessibilityText('地区筛选 ' + bucket.label
         + (this.countryKey === bucket.key ? '，已选中' : '，未选中'))
@@ -745,6 +747,9 @@ export struct NodeExplorerView {
       }
       .layoutWeight(1)
       .alignItems(VerticalAlign.Center)
+      // Press feedback lands on touch-down; the green frame follows on the
+      // same tap frame via the @State active-node rebuild.
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => this.onSelectNode(node.name))
       .accessibilityText('节点 ' + node.name + '，延迟 ' + nodeDelayText(node.delayMs)
         + (this.isRowActive(node.name) ? '，当前出口，点按查看' : '，点按选择'))
@@ -812,6 +817,8 @@ export struct NodeExplorerView {
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           // Generous tap target: the whole label toggles, not just the switch.
           .padding({ top: 6, bottom: 6, left: 4, right: 2 })
+          // Label-only control: guarantee the 36vp minimum touch band.
+          .responseRegion({ x: 0, y: -4, width: '100%', height: 36 })
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
           .onClick(() => {
             animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
@@ -821,6 +828,8 @@ export struct NodeExplorerView {
           })
           .accessibilityText('仅看可用' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
         Toggle({ type: ToggleType.Switch, isOn: this.availableOnly })
+          // Native Switch is 36x20vp; extend to the 36vp touch band.
+          .responseRegion({ x: 0, y: -8, width: 36, height: 36 })
           .accessibilityText('仅看可用开关' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
           .onChange((on: boolean) => {
             // Echo guard: a snapshot re-render may deliver the same value back.
@@ -861,6 +870,8 @@ export struct NodeExplorerView {
             .width(34)
             .height(34)
             .padding(0)
+            // 34vp visual, 36vp minimum touch target.
+            .responseRegion({ x: -1, y: -1, width: 36, height: 36 })
             .stateEffect(true)
             .onClick(() => {
               // Clear instantly — no debounce delay for an explicit reset.
@@ -888,8 +899,12 @@ export struct NodeExplorerView {
       .scrollable(ScrollDirection.Horizontal)
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring)
+      // Pin the pre-API-12 crisp 0.6 fling profile for this one-row chip
+      // strip (API 26 defaults to 0.75).
+      .friction(0.6)
       .align(Alignment.Start)
-      .height(32)
+      // 36vp strip = the pills' minimum touch band, zero layout shift.
+      .height(36)
       .width('100%')
 
       // Alive rows are latency-first; timed-out rows live in the drawer below.
