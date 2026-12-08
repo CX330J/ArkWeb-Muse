@@ -31,9 +31,33 @@
  *   truth so a stale renderer teardown log cannot be mistaken for a stuck
  *   flag (D8).
  *
+ * Iteration 13C additions (every symbol re-verified in the installed
+ * API 26 SDK `.d.ts` before use):
+ * - `keyboardAvoidMode(WebKeyboardAvoidMode.RESIZE_CONTENT)` (web.d.ts since
+ *   12): the layout viewport shrinks with the IME, so muse.ai's bottom chat
+ *   composer is lifted by the page itself instead of the whole web surface
+ *   jumping under UIContext OFFSET. Takes effect because the app's UIContext
+ *   mode is OFFSET, not RESIZE (documented override rule).
+ * - `displaySync` 120 Hz window (`@ohos.graphics.displaySync.d.ts` since 11):
+ *   touch/scroll interaction arms `setExpectedFrameRateRange({120, 60, 120})`
+ *   and a 600 ms idle timer stops it again; `aboutToDisappear()` always stops
+ *   it, so static reading never burns battery.
+ * - `prefetchMuseUrl()`: bounded same-origin `controller.prefetchPage(url)`
+ *   (webview.d.ts since 10) that only runs after the proxy gate is open.
+ * - `onInterceptRequest` fast path: gate open → immediate pass-through with
+ *   zero URL parsing; gate closed → unchanged fail-closed 403 kill switch.
+ * - Hot-callback audit: `onScroll`/`onTouch` only refresh one plain timestamp
+ *   (no @State, no allocation); `onProgressChange` updates the local 2vp bar
+ *   state but parent publishes stay coalesced at 0/25/50/75/100; the paint
+ *   callbacks fire once per load, not per frame.
+ *
  * `enableSmoothDragResize` is NOT declared in API 26 `web.d.ts` (verified),
- * so it is intentionally omitted.
+ * so it is intentionally omitted. `enableHapticFeedback` exists but defaults
+ * to true and is not a rendering lever; `enableScrollDirectionalLock`'s
+ * documented default (NESTED_SCROLL) is already active, so neither is
+ * toggled here.
  */
+import { displaySync } from '@kit.ArkGraphics2D';
 import { webview } from '@kit.ArkWeb';
 import { common } from '@kit.AbilityKit';
 import { MobileUsFingerprint, SecChBrandVersion } from '../contracts/ProfileContracts';
@@ -90,6 +114,47 @@ const ERROR_PAGE_RAWFILE: string = 'web_error.html';
 const PAYLOAD_TAG: string = '__payload__';
 /** Stable permission JSON — built once, reused across every re-render. */
 const NOTIFY_BRIDGE_PERMISSION: string = buildNotifyBridgePermission();
+
+/** Idle window (ms) after the last touch/scroll sample that keeps 120 Hz on. */
+export const FRAME_BOOST_IDLE_MS: number = 600;
+
+/** Same-URL prefetch throttle (ms); ArkWeb itself honours one per 500 ms. */
+export const PREFETCH_MIN_INTERVAL_MS: number = 500;
+
+/**
+ * Pure 120 Hz-window predicate: keep the boost while the newest touch/scroll
+ * sample is younger than `FRAME_BOOST_IDLE_MS`. A wall clock that moved
+ * backwards returns false so a clock jump can never pin the display at
+ * 120 Hz (battery fail-safe); the next real touch re-arms the window.
+ */
+export function shouldKeepFrameBoost(lastInteractionMs: number, nowMs: number): boolean {
+  const idleMs: number = nowMs - lastInteractionMs;
+  return idleMs >= 0 && idleMs < FRAME_BOOST_IDLE_MS;
+}
+
+/**
+ * Pure admission policy for `controller.prefetchPage()`:
+ * - proxy gate open (a prefetch opens a real socket through the tunnel),
+ * - controller attached (the call needs a live controller),
+ * - HTTPS Muse origin only (never warm a third-party host),
+ * - same URL throttled to `PREFETCH_MIN_INTERVAL_MS` (engine throttle).
+ */
+export function shouldPrefetchMuseUrl(rawUrl: string, proxyGateReady: boolean,
+  controllerAttached: boolean, lastPrefetchUrl: string, lastPrefetchAtMs: number,
+  nowMs: number): boolean {
+  if (!proxyGateReady || !controllerAttached) {
+    return false;
+  }
+  const target: string = rawUrl.trim();
+  if (!isMuseOrigin(target)) {
+    return false;
+  }
+  const elapsedMs: number = nowMs - lastPrefetchAtMs;
+  if (target === lastPrefetchUrl && elapsedMs >= 0 && elapsedMs < PREFETCH_MIN_INTERVAL_MS) {
+    return false;
+  }
+  return true;
+}
 
 /**
  * Bridge object exposed to the page as `window.museNotifyBridge`.
@@ -241,6 +306,28 @@ export struct MuseWebHost {
   private anrTimerId: number = -1;
   /** Pending renderer-exit backoff reload timer. */
   private reloadTimerId: number = -1;
+
+  // ---- 120 Hz touch/scroll window (displaySync, API 11+) ----
+  /** Lazily created frame-rate requester; never touched by static reading. */
+  private frameSync: displaySync.DisplaySync | undefined = undefined;
+  private frameBoostActive: boolean = false;
+  /** Set once displaySync is unavailable (previewer / engine refusal). */
+  private frameBoostUnavailable: boolean = false;
+  private frameBoostLastEventMs: number = 0;
+  /** Pending idle-stop timer for the 120 Hz window. */
+  private frameBoostTimerId: number = -1;
+  /**
+   * displaySync frame sink — deliberately EMPTY. The running instance itself
+   * is the 120 Hz request; doing work here would add ArkTS→native traffic on
+   * every boosted frame. The arrow is stored so `off('frame')` stays possible.
+   */
+  private readonly onDisplaySyncFrame: (info: displaySync.IntervalInfo) => void =
+    (info: displaySync.IntervalInfo): void => {
+    };
+
+  // ---- bounded prefetch bookkeeping ----
+  private lastPrefetchUrl: string = '';
+  private lastPrefetchAtMs: number = 0;
 
   aboutToAppear(): void {
     // D1: a keyed remount (account switch / incognito switch / fingerprint
@@ -527,6 +614,115 @@ export struct MuseWebHost {
   }
 
   /**
+   * Arm the 120 Hz window from a hot `<Web>` touch/scroll callback.
+   *
+   * O(1) by design: one wall-clock read, one boolean check; timers and the
+   * DisplaySync instance are only created on the inactive→active edge. The
+   * engine clamps the request to the panel's real capability (60 Hz panels
+   * simply keep 60), so no device detection is needed.
+   */
+  private armFrameRateBoost(): void {
+    if (this.frameBoostUnavailable || this.disposed) {
+      return;
+    }
+    this.frameBoostLastEventMs = Date.now();
+    if (this.frameBoostActive) {
+      return;
+    }
+    this.startFrameRateBoost();
+  }
+
+  /** Create (once) and start the 120 Hz request, then arm the idle stop. */
+  private startFrameRateBoost(): void {
+    try {
+      let sync: displaySync.DisplaySync | undefined = this.frameSync;
+      if (sync === undefined) {
+        const created: displaySync.DisplaySync = displaySync.create();
+        const range: ExpectedFrameRateRange = { expected: 120, min: 60, max: 120 };
+        created.setExpectedFrameRateRange(range);
+        created.on('frame', this.onDisplaySyncFrame);
+        this.frameSync = created;
+        sync = created;
+      }
+      sync.start();
+      this.frameBoostActive = true;
+    } catch (err) {
+      // Previewer or an engine without DisplaySync: never retry per move.
+      this.frameBoostUnavailable = true;
+      this.frameBoostActive = false;
+    }
+    this.scheduleFrameBoostIdleCheck();
+  }
+
+  private scheduleFrameBoostIdleCheck(): void {
+    if (this.frameBoostTimerId >= 0) {
+      clearTimeout(this.frameBoostTimerId);
+    }
+    this.frameBoostTimerId = setTimeout((): void => {
+      this.frameBoostTimerId = -1;
+      this.onFrameBoostIdle();
+    }, FRAME_BOOST_IDLE_MS);
+  }
+
+  /**
+   * Idle check: if interaction continued past the timer (the hot callbacks
+   * only update a timestamp once active), wait another full window instead
+   * of cutting an in-flight fling short.
+   */
+  private onFrameBoostIdle(): void {
+    if (!this.disposed && shouldKeepFrameBoost(this.frameBoostLastEventMs, Date.now())) {
+      this.scheduleFrameBoostIdleCheck();
+      return;
+    }
+    this.stopFrameRateBoost();
+  }
+
+  /** Drop the 120 Hz request immediately (idle timeout or unmount). */
+  private stopFrameRateBoost(): void {
+    if (this.frameBoostTimerId >= 0) {
+      clearTimeout(this.frameBoostTimerId);
+      this.frameBoostTimerId = -1;
+    }
+    if (this.frameBoostActive && this.frameSync !== undefined) {
+      try {
+        this.frameSync.stop();
+      } catch (err) {
+        // Engine already tore the sync scene down — nothing to stop.
+      }
+    }
+    this.frameBoostActive = false;
+  }
+
+  /**
+   * Bounded, same-origin, post-gate page prefetch.
+   *
+   * Exposed for the shell/coordinator to warm a KNOWN next Muse URL (e.g. a
+   * tapped conversation) so the document and its subresources come from
+   * ArkWeb's ~5-minute prefetch cache. Safety is enforced by
+   * `shouldPrefetchMuseUrl`: closed gate / detached controller / non-Muse
+   * origin / same-URL inside the 500 ms engine throttle are all refused.
+   * Best-effort by design: prefetch failures are invisible and non-fatal.
+   */
+  prefetchMuseUrl(url: string): void {
+    if (this.disposed) {
+      return;
+    }
+    const target: string = url.trim();
+    const nowMs: number = Date.now();
+    if (!shouldPrefetchMuseUrl(target, this.proxyGateReady, this.controllerAttached,
+      this.lastPrefetchUrl, this.lastPrefetchAtMs, nowMs)) {
+      return;
+    }
+    this.lastPrefetchUrl = target;
+    this.lastPrefetchAtMs = nowMs;
+    try {
+      this.controller.prefetchPage(target);
+    } catch (err) {
+      // Invalid URL / detached controller — best-effort by design.
+    }
+  }
+
+  /**
    * Renderer ANR handling (`onRenderProcessNotResponding`, web.d.ts @since 12):
    * grant exactly one grace period, then terminate the stuck renderer. The
    * existing `onRenderExited` handler owns the reload/backoff, so recovery
@@ -565,6 +761,9 @@ export struct MuseWebHost {
    */
   aboutToDisappear(): void {
     this.disposed = true;
+    // Always drop the 120 Hz request and its idle timer: a detached host
+    // must never keep the panel at 120 Hz while the user reads statically.
+    this.stopFrameRateBoost();
     if (this.anrTimerId >= 0) {
       clearTimeout(this.anrTimerId);
       this.anrTimerId = -1;
@@ -751,6 +950,14 @@ export struct MuseWebHost {
           .attributeModifier(FULLSCREEN_VIDEO_OVERLAY)
           .enableMediaNetworkProxy(true)
           .keyboardAppearance(WebKeyboardAppearanceMode.IMMERSIVE)
+          // IME lift for the muse.ai bottom chat composer (web.d.ts since
+          // 12). RESIZE_CONTENT shrinks BOTH viewports, so the page reflows
+          // and a bottom-fixed composer rises with the keyboard — no
+          // full-surface pan, no covered input. RESIZE_VISUAL would leave
+          // fixed elements behind the IME; OVERLAYS_CONTENT would hide the
+          // input entirely. The app's UIContext mode is OFFSET (not RESIZE),
+          // so this attribute is honoured (documented override rule).
+          .keyboardAvoidMode(WebKeyboardAvoidMode.RESIZE_CONTENT)
           // --- multi window ---
           .multiWindowAccess(true)
           .allowWindowOpenMethod(true)
@@ -815,23 +1022,26 @@ export struct MuseWebHost {
             }
           })
           .onInterceptRequest((event: OnInterceptRequestEvent): WebResourceResponse => {
+            // HOT-PATH FAST RETURN: gate open → pass through immediately.
+            // This callback fires for EVERY subresource (icons, JS chunks,
+            // images, fonts), so the open-gate path performs no URL read, no
+            // parsing and no allocation at all.
+            if (this.proxyGateReady) {
+              return continueResourceRequest();
+            }
             // SUBRESOURCE KILL SWITCH (P0-APP-2): onLoadIntercept only sees
             // navigations. While the gate is closed, every http(s) fetch /
             // XHR / script / image request is answered with a synthesized
             // local 403 so ArkWeb never opens a direct socket for it.
             try {
-              if (!this.proxyGateReady) {
-                const requestUrl: string = event.request.getRequestUrl();
-                if (shouldBlockUrlForProxyGate(requestUrl, false)) {
-                  return buildProxyGateBlockedResponse();
-                }
+              const requestUrl: string = event.request.getRequestUrl();
+              if (shouldBlockUrlForProxyGate(requestUrl, false)) {
+                return buildProxyGateBlockedResponse();
               }
               return continueResourceRequest();
             } catch (err) {
-              // Introspection failure: fail CLOSED while the gate is closed.
-              return this.proxyGateReady
-                ? continueResourceRequest()
-                : buildProxyGateBlockedResponse();
+              // Gate closed + introspection failure: fail CLOSED.
+              return buildProxyGateBlockedResponse();
             }
           })
           .onProgressChange((event: OnProgressChangeEvent) => {
@@ -983,6 +1193,19 @@ export struct MuseWebHost {
             recognizers: Array<GestureRecognizer>) => {
             // Preserve page scrolling: never steal pan gestures from the web.
             return GestureJudgeResult.CONTINUE;
+          })
+          // --- 120 Hz interaction window (displaySync) ---
+          // Global page scroll samples cover finger drags AND fling inertia
+          // (after touch-up). O(1), no @State write, no allocation: the hot
+          // path only refreshes one timestamp while the window is active.
+          .onScroll((event: OnScrollEvent): void => {
+            this.armFrameRateBoost();
+          })
+          // Touch down/move/cancel arm immediately so the very first drag
+          // frame already runs at the panel's maximum rate; the 600 ms idle
+          // timer (not touch-up) stops it, so a fling keeps its budget.
+          .onTouch((event: TouchEvent): void => {
+            this.armFrameRateBoost();
           })
       }
       .width('100%')
