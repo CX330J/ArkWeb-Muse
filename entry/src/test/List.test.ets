@@ -22,6 +22,7 @@ import auditWave2WiringTest from './AuditWave2Wiring.test';
 import iteration3PerfUxTest from './Iteration3PerfUx.test';
 import dualModeAndMultiPoolE2ETest from './DualModeAndMultiPoolE2E.test';
 import iteration9UpgradeTest from './Iteration9Upgrade.test';
+import subscriptionModePoolTest from './SubscriptionModePool.test';
 
 export default function testsuite() {
   contractsSmokeTest();
@@ -47,4 +48,5 @@ export default function testsuite() {
   iteration3PerfUxTest();
   dualModeAndMultiPoolE2ETest();
   iteration9UpgradeTest();
+  subscriptionModePoolTest();
 }

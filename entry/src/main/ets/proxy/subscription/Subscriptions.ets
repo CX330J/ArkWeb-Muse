@@ -53,6 +53,11 @@ interface RegistryEntry {
   nodeCount: number;
   updateIntervalHours: number;
   active: boolean;
+  /**
+   * Chained-pool membership. Always written so the flag round-trips; a
+   * legacy registry entry that predates this field is parsed as `true`.
+   */
+  enabled: boolean;
 }
 
 export interface SubscriptionOpResult {
@@ -282,6 +287,16 @@ const RESERVED_GROUP_NAMES: Array<string> = [
 function isGenericAirportTag(tag: string): boolean {
   const t: string = tag.trim().toLowerCase();
   return t.length === 0 || t === 'airport' || t === 'unknown' || t === 'default';
+}
+
+/**
+ * Chained-pool membership for one record. A legacy record that predates the
+ * `enabled` field (or any registry JSON written before this flag existed) is
+ * ENABLED, preserving the pre-9F "all saved airports form the chain pool"
+ * behavior for existing installs.
+ */
+export function isSubscriptionEnabled(record: SubscriptionRecord): boolean {
+  return record.enabled !== false;
 }
 
 /** Quote a YAML scalar with double quotes (escape backslash, quote, breaks). */
@@ -551,6 +566,14 @@ export class Subscriptions {
   /** Merged view over ALL saved subscriptions (redundant pool). */
   private pooledNodes: Array<ProxyNode> = [];
   private pooledGroups: Array<ProxyGroup> = [];
+  /**
+   * Merged view over ENABLED subscriptions only (chained-mode pool). Built by
+   * getEnabledPooledData() so ProxyManager.getLoadedNodes() can answer
+   * synchronously without ever exposing a disabled provider.
+   */
+  private enabledPooledNodes: Array<ProxyNode> = [];
+  private enabledPooledGroups: Array<ProxyGroup> = [];
+  private enabledPooledBuilt: boolean = false;
   private initialized: boolean = false;
 
   /**
@@ -598,6 +621,17 @@ export class Subscriptions {
     return this.activeId;
   }
 
+  /** IDs of subscriptions that feed the chained pool (`enabled !== false`). */
+  getEnabledSubscriptionIds(): Array<string> {
+    const out: Array<string> = [];
+    for (let i = 0; i < this.records.length; i++) {
+      if (isSubscriptionEnabled(this.records[i])) {
+        out.push(this.records[i].id);
+      }
+    }
+    return out;
+  }
+
   getActive(): SubscriptionRecord | null {
     for (let i = 0; i < this.records.length; i++) {
       if (this.records[i].id === this.activeId) {
@@ -620,6 +654,30 @@ export class Subscriptions {
     }
     // Active-first ordering changed: refresh the merged redundant pool.
     await this.getPooledData();
+  }
+
+  /**
+   * Persist one subscription's chained-pool membership.
+   *
+   * Returns false when the id is unknown (registry untouched). Local-only:
+   * no network fetch, only the registry write + enabled-pool rebuild.
+   */
+  async setSubscriptionEnabled(id: string, enabled: boolean): Promise<boolean> {
+    await this.init();
+    let found: boolean = false;
+    for (let i = 0; i < this.records.length; i++) {
+      if (this.records[i].id === id) {
+        this.records[i].enabled = enabled;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      return false;
+    }
+    await this.persist();
+    await this.getEnabledPooledData();
+    return true;
   }
 
   /**
@@ -648,33 +706,63 @@ export class Subscriptions {
    * Returns null when no saved subscription has cached nodes.
    */
   async getPooledData(): Promise<ParsedSubscriptionData | null> {
+    const merged: ParsedSubscriptionData | null = await this.buildPooledData(false);
+    // Rebuild the chained-pool view from the caches just (re)loaded, so a
+    // refresh / activation can never leave getEnabledPooledData() stale.
+    await this.buildPooledData(true);
+    return merged;
+  }
+
+  /**
+   * LOCAL-ONLY merged view over the subscriptions with `enabled !== false`
+   * (the chained-mode transit pool). Disabled providers contribute NO nodes
+   * and NO groups; legacy records without the flag count as enabled.
+   *
+   * Returns null when no enabled subscription has cached nodes.
+   */
+  async getEnabledPooledData(): Promise<ParsedSubscriptionData | null> {
+    return this.buildPooledData(true);
+  }
+
+  /** Shared pool builder (`enabledOnly` selects the chained-pool view). */
+  private async buildPooledData(enabledOnly: boolean): Promise<ParsedSubscriptionData | null> {
     await this.init();
-    if (this.records.length === 0) {
-      this.pooledNodes = [];
-      this.pooledGroups = [];
-      return null;
-    }
     const ordered: Array<SubscriptionRecord> = this.orderedRecords();
     const inputs: Array<PooledSubscriptionInput> = [];
     for (let i = 0; i < ordered.length; i++) {
-      const data: ParsedSubscriptionData | null = await this.loadCached(ordered[i].id);
+      const record: SubscriptionRecord = ordered[i];
+      if (enabledOnly && !isSubscriptionEnabled(record)) {
+        continue;
+      }
+      const data: ParsedSubscriptionData | null = await this.loadCached(record.id);
       if (data !== null && data.proxies.length > 0) {
         const input: PooledSubscriptionInput = {
-          subscriptionName: ordered[i].name,
+          subscriptionName: record.name,
           data: data
         };
         inputs.push(input);
       }
     }
     if (inputs.length === 0) {
-      this.pooledNodes = [];
-      this.pooledGroups = [];
+      this.assignPoolView(enabledOnly, [], []);
       return null;
     }
     const merged: ParsedSubscriptionData = mergeSubscriptionPools(inputs);
-    this.pooledNodes = merged.proxies;
-    this.pooledGroups = merged.groups;
+    this.assignPoolView(enabledOnly, merged.proxies, merged.groups);
     return merged;
+  }
+
+  /** Publish one pool view (all-provider or enabled-only) as the sync cache. */
+  private assignPoolView(enabledOnly: boolean, nodes: Array<ProxyNode>,
+    groups: Array<ProxyGroup>): void {
+    if (enabledOnly) {
+      this.enabledPooledNodes = nodes;
+      this.enabledPooledGroups = groups;
+      this.enabledPooledBuilt = true;
+      return;
+    }
+    this.pooledNodes = nodes;
+    this.pooledGroups = groups;
   }
 
   /** Add a subscription by URL and immediately fetch it (explicit network). */
@@ -715,7 +803,8 @@ export class Subscriptions {
       updatedAt: 0,
       nodeCount: 0,
       updateIntervalHours: 0,
-      active: true
+      active: true,
+      enabled: true
     };
     if (urlEncrypted.length > 0) {
       this.encryptedUrls.set(id, urlEncrypted);
@@ -754,7 +843,8 @@ export class Subscriptions {
       updatedAt: Date.now(),
       nodeCount: parsed.data.proxies.length,
       updateIntervalHours: 0,
-      active: true
+      active: true,
+      enabled: true
     };
     await this.writeRawYaml(id, parsed.rawYaml);
     this.dataCache.set(id, parsed.data);
@@ -912,8 +1002,11 @@ export class Subscriptions {
   /**
    * Latest loaded node list: the merged pool across ALL saved subscriptions
    * once it has been built, else the active subscription's cache (empty when
-   * none). This is what ProxyManager.getLoadedNodes() exposes to the UI and
-   * to ChainBuilder.
+   * none).
+   *
+   * Mode-aware callers (ProxyManager) use getActiveLoadedNodes() for STANDARD
+   * mode and getEnabledLoadedNodes() for CHAINED mode instead of this legacy
+   * all-provider view.
    */
   getLoadedNodes(): Array<ProxyNode> {
     if (this.pooledNodes.length > 0) {
@@ -934,6 +1027,61 @@ export class Subscriptions {
     }
     const active: SubscriptionRecord | null = this.getActive();
     if (active === null) {
+      return [];
+    }
+    const data: ParsedSubscriptionData | undefined = this.dataCache.get(active.id);
+    return data !== undefined ? data.groups : [];
+  }
+
+  /**
+   * STANDARD-mode node view: ONLY the single active subscription's cached
+   * nodes. This deliberately never falls back to the merged pool, so another
+   * provider's airports can never leak into the standard node list.
+   */
+  getActiveLoadedNodes(): Array<ProxyNode> {
+    const active: SubscriptionRecord | null = this.getActive();
+    if (active === null) {
+      return [];
+    }
+    const data: ParsedSubscriptionData | undefined = this.dataCache.get(active.id);
+    return data !== undefined ? data.proxies : [];
+  }
+
+  /** STANDARD-mode group view: ONLY the active subscription's groups. */
+  getActiveLoadedGroups(): Array<ProxyGroup> {
+    const active: SubscriptionRecord | null = this.getActive();
+    if (active === null) {
+      return [];
+    }
+    const data: ParsedSubscriptionData | undefined = this.dataCache.get(active.id);
+    return data !== undefined ? data.groups : [];
+  }
+
+  /**
+   * CHAINED-mode node view: the enabled-only merged pool once
+   * getEnabledPooledData() has built it. Before that first async build, the
+   * active subscription is the only safe sync answer (and only while it is
+   * itself enabled), so a disabled provider can never reach the UI.
+   */
+  getEnabledLoadedNodes(): Array<ProxyNode> {
+    if (this.enabledPooledBuilt) {
+      return this.enabledPooledNodes;
+    }
+    const active: SubscriptionRecord | null = this.getActive();
+    if (active === null || !isSubscriptionEnabled(active)) {
+      return [];
+    }
+    const data: ParsedSubscriptionData | undefined = this.dataCache.get(active.id);
+    return data !== undefined ? data.proxies : [];
+  }
+
+  /** CHAINED-mode group view (enabled-only pool; see getEnabledLoadedNodes). */
+  getEnabledLoadedGroups(): Array<ProxyGroup> {
+    if (this.enabledPooledBuilt) {
+      return this.enabledPooledGroups;
+    }
+    const active: SubscriptionRecord | null = this.getActive();
+    if (active === null || !isSubscriptionEnabled(active)) {
       return [];
     }
     const data: ParsedSubscriptionData | undefined = this.dataCache.get(active.id);
@@ -1141,7 +1289,9 @@ export class Subscriptions {
         updatedAt: numField(io, 'updatedAt'),
         nodeCount: numField(io, 'nodeCount'),
         updateIntervalHours: numField(io, 'updateIntervalHours'),
-        active: boolField(io, 'active')
+        active: boolField(io, 'active'),
+        // Legacy registry entries predate the chained-pool flag: ENABLED.
+        enabled: boolFieldDefault(io, 'enabled', true)
       });
     }
     return out;
@@ -1167,7 +1317,9 @@ export class Subscriptions {
           updatedAt: record.updatedAt,
           nodeCount: record.nodeCount,
           updateIntervalHours: record.updateIntervalHours,
-          active: record.active
+          active: record.active,
+          // Materialize the default so the persisted shape is explicit.
+          enabled: isSubscriptionEnabled(record)
         };
         entries.push(entry);
       }
@@ -1203,6 +1355,12 @@ function numField(obj: Object, key: string): number {
 function boolField(obj: Object, key: string): boolean {
   const v: Object | undefined = (obj as Record<string, Object>)[key];
   return typeof v === 'boolean' ? v as boolean : false;
+}
+
+/** Boolean field with an explicit fallback for legacy/absent values. */
+function boolFieldDefault(obj: Object, key: string, fallback: boolean): boolean {
+  const v: Object | undefined = (obj as Record<string, Object>)[key];
+  return typeof v === 'boolean' ? v as boolean : fallback;
 }
 
 /** Guess a display name from the URL (first host segment). */

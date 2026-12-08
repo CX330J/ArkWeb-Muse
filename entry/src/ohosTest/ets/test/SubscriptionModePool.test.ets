@@ -1,0 +1,362 @@
+/**
+ * SubscriptionModePool.test.ets — Iter 9F backend subscription semantics.
+ *
+ * Pins the exact mode-aware pool contract:
+ *  - a legacy registry JSON entry (no `enabled` field) defaults to ENABLED;
+ *  - setSubscriptionEnabled(false) persists across reload and removes that
+ *    subscription's nodes from getEnabledPooledData();
+ *  - STANDARD mode renders ONLY the active subscription (no cross-provider
+ *    leakage), and switching active follows cleanly;
+ *  - CHAINED mode merges ONLY enabled subscriptions;
+ *  - CHAINED mode with zero enabled subscriptions fails closed with the exact
+ *    Chinese error 请至少启用 1 个订阅作为链式前置机场.
+ *
+ * Every fixture uses reserved `.test` hostnames and fictional names; no real
+ * subscription URL, airport or credential appears here.
+ */
+
+import { describe, it, expect } from '@ohos/hypium';
+import { IPreferencesStore, ISecureVault } from '../../../main/ets/contracts/CoreContracts';
+import {
+  ProxyMode,
+  ProxyNode,
+  ProxyRuntimeState,
+  SubscriptionRecord
+} from '../../../main/ets/contracts/ProxyContracts';
+import {
+  Subscriptions,
+  SubscriptionOpResult
+} from '../../../main/ets/proxy/subscription/Subscriptions';
+import { ParsedSubscriptionData } from '../../../main/ets/proxy/subscription/SubscriptionLoader';
+import {
+  CHAINED_NO_ENABLED_SUBSCRIPTIONS_ERROR,
+  chainedPoolStartError,
+  ProxyManagerImpl,
+  resolvePoolViewMode
+} from '../../../main/ets/proxy/core/ProxyManager';
+
+const REGISTRY_KEY: string = 'subs.registry';
+const ACTIVE_KEY: string = 'subs.active_id';
+
+/** Shape persisted by a pre-9F build (no `enabled` field at all). */
+interface LegacyRegistryEntry {
+  id: string;
+  name: string;
+  url: string;
+  updatedAt: number;
+  nodeCount: number;
+  updateIntervalHours: number;
+  active: boolean;
+}
+
+/** Minimal in-memory IPreferencesStore (registry round-trip only). */
+class MemoryPrefs implements IPreferencesStore {
+  strings: Map<string, string> = new Map<string, string>();
+  numbers: Map<string, number> = new Map<string, number>();
+  booleans: Map<string, boolean> = new Map<string, boolean>();
+
+  init(context: Object): Promise<void> {
+    return Promise.resolve();
+  }
+
+  getString(key: string, fallback: string): string {
+    return this.strings.has(key) ? this.strings.get(key)! : fallback;
+  }
+
+  putString(key: string, value: string): Promise<void> {
+    this.strings.set(key, value);
+    return Promise.resolve();
+  }
+
+  getNumber(key: string, fallback: number): number {
+    return this.numbers.has(key) ? this.numbers.get(key)! : fallback;
+  }
+
+  putNumber(key: string, value: number): Promise<void> {
+    this.numbers.set(key, value);
+    return Promise.resolve();
+  }
+
+  getBoolean(key: string, fallback: boolean): boolean {
+    return this.booleans.has(key) ? this.booleans.get(key)! : fallback;
+  }
+
+  putBoolean(key: string, value: boolean): Promise<void> {
+    this.booleans.set(key, value);
+    return Promise.resolve();
+  }
+
+  remove(key: string): Promise<void> {
+    this.strings.delete(key);
+    this.numbers.delete(key);
+    this.booleans.delete(key);
+    return Promise.resolve();
+  }
+}
+
+/** Pass-through ISecureVault (no real HUKS in unit tests). */
+class PassthroughVault implements ISecureVault {
+  init(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  encryptString(plainText: string): Promise<string> {
+    return Promise.resolve(plainText);
+  }
+
+  decryptString(cipherPayload: string): Promise<string> {
+    return Promise.resolve(cipherPayload);
+  }
+
+  encryptBytes(plain: Uint8Array): Promise<Uint8Array> {
+    return Promise.resolve(plain);
+  }
+
+  decryptBytes(cipher: Uint8Array): Promise<Uint8Array> {
+    return Promise.resolve(cipher);
+  }
+}
+
+/** One-node subscription YAML (pure-TS fallback parses this everywhere). */
+function yamlNode(name: string, server: string): string {
+  return 'proxies:\n' +
+    '  - name: "' + name + '"\n' +
+    '    type: vless\n' +
+    '    server: ' + server + '\n' +
+    '    port: 443\n' +
+    '    uuid: 00000000-0000-4000-8000-000000000000\n' +
+    '    tls: true\n';
+}
+
+function nodeNames(nodes: Array<ProxyNode>): Array<string> {
+  const names: Array<string> = [];
+  for (let i = 0; i < nodes.length; i++) {
+    names.push(nodes[i].name);
+  }
+  return names;
+}
+
+function findRecord(records: Array<SubscriptionRecord>, id: string): SubscriptionRecord | null {
+  for (let i = 0; i < records.length; i++) {
+    if (records[i].id === id) {
+      return records[i];
+    }
+  }
+  return null;
+}
+
+function addedId(result: SubscriptionOpResult): string {
+  return result.record !== undefined ? result.record.id : '';
+}
+
+/** Wire a manager + subscriptions over one shared MemoryPrefs. */
+class PoolFixture {
+  prefs: MemoryPrefs = new MemoryPrefs();
+  manager: ProxyManagerImpl = new ProxyManagerImpl(null);
+  subs: Subscriptions | null = null;
+
+  async setup(): Promise<void> {
+    this.manager.wireDependencies(this.prefs, new PassthroughVault(), null);
+    this.subs = this.manager.getSubscriptions();
+    if (this.subs !== null) {
+      await this.subs.init();
+    }
+  }
+
+  async add(name: string, server: string, airport: string): Promise<string> {
+    if (this.subs === null) {
+      return '';
+    }
+    const result: SubscriptionOpResult =
+      await this.subs.addSubscriptionFromText(yamlNode(name, server), airport);
+    return addedId(result);
+  }
+}
+
+export default function subscriptionModePoolTest() {
+  describe('subscriptionModePool', () => {
+
+    it('legacyRegistryWithoutEnabledDefaultsToEnabledTrue', 0, async () => {
+      const prefs: MemoryPrefs = new MemoryPrefs();
+      const legacy: Array<LegacyRegistryEntry> = [
+        {
+          id: 'legacy-a',
+          name: '机场A',
+          url: 'https://a.example.test/sub',
+          updatedAt: 1,
+          nodeCount: 2,
+          updateIntervalHours: 24,
+          active: true
+        },
+        {
+          id: 'legacy-b',
+          name: '机场B',
+          url: 'https://b.example.test/sub',
+          updatedAt: 2,
+          nodeCount: 3,
+          updateIntervalHours: 24,
+          active: true
+        }
+      ];
+      prefs.strings.set(REGISTRY_KEY, JSON.stringify(legacy));
+      prefs.strings.set(ACTIVE_KEY, 'legacy-a');
+
+      const subs: Subscriptions = new Subscriptions(prefs, '', null);
+      await subs.init();
+      const records: Array<SubscriptionRecord> = subs.list();
+      expect(records.length).assertEqual(2);
+      // The missing optional flag is materialized as enabled === true.
+      expect(records[0].enabled === true).assertTrue();
+      expect(records[1].enabled === true).assertTrue();
+      const enabledIds: Array<string> = subs.getEnabledSubscriptionIds();
+      expect(enabledIds.length).assertEqual(2);
+      expect(enabledIds.indexOf('legacy-a')).assertLarger(-1);
+      expect(enabledIds.indexOf('legacy-b')).assertLarger(-1);
+      // 100% backward compatible: the active subscription is untouched.
+      expect(subs.getActiveId()).assertEqual('legacy-a');
+    });
+
+    it('setSubscriptionEnabledPersistsAndFiltersEnabledPool', 0, async () => {
+      const fixture: PoolFixture = new PoolFixture();
+      await fixture.setup();
+      const subs: Subscriptions = fixture.subs!;
+      const idA: string = await fixture.add('🇺🇸 US 01', 'us1.alpha.test', '机场A');
+      const idB: string = await fixture.add('🇯🇵 JP 01', 'jp1.beta.test', '机场B');
+      expect(idA.length > 0).assertTrue();
+      expect(idB.length > 0).assertTrue();
+
+      const before: ParsedSubscriptionData | null = await subs.getEnabledPooledData();
+      expect(before !== null).assertTrue();
+      const beforeNames: Array<string> = nodeNames(before!.proxies);
+      expect(beforeNames.indexOf('🇺🇸 US 01')).assertLarger(-1);
+      expect(beforeNames.indexOf('🇯🇵 JP 01')).assertLarger(-1);
+      // Enrichment survives the enabled merge: region is classified and an
+      // unprobed node keeps the -1 (未测速) sentinel, never 0 (timeout).
+      expect(before!.proxies[0].regionCode.length).assertLarger(0);
+      expect(before!.proxies[0].regionLabel.length).assertLarger(0);
+      expect(before!.proxies[0].delayMs).assertEqual(-1);
+
+      expect(await subs.setSubscriptionEnabled(idA, false)).assertTrue();
+      const after: ParsedSubscriptionData | null = await subs.getEnabledPooledData();
+      expect(after !== null).assertTrue();
+      const afterNames: Array<string> = nodeNames(after!.proxies);
+      expect(afterNames.indexOf('🇺🇸 US 01')).assertEqual(-1);
+      expect(afterNames.indexOf('🇯🇵 JP 01')).assertLarger(-1);
+      expect(subs.getEnabledSubscriptionIds().indexOf(idA)).assertEqual(-1);
+      expect(subs.getEnabledSubscriptionIds().indexOf(idB)).assertLarger(-1);
+      // The legacy all-provider pool still sees BOTH airports.
+      const all: ParsedSubscriptionData | null = await subs.getPooledData();
+      expect(all !== null).assertTrue();
+      expect(nodeNames(all!.proxies).indexOf('🇺🇸 US 01')).assertLarger(-1);
+
+      // Persisted registry carries the flag explicitly…
+      const raw: string | undefined = fixture.prefs.strings.get(REGISTRY_KEY);
+      expect(raw !== undefined).assertTrue();
+      expect(raw!.indexOf('"enabled":false') >= 0).assertTrue();
+
+      // …and survives a fresh Subscriptions instance (process restart).
+      const reloaded: Subscriptions = new Subscriptions(fixture.prefs, '', null);
+      await reloaded.init();
+      const recA: SubscriptionRecord | null = findRecord(reloaded.list(), idA);
+      expect(recA !== null).assertTrue();
+      expect(recA!.enabled === false).assertTrue();
+      const reloadedIds: Array<string> = reloaded.getEnabledSubscriptionIds();
+      expect(reloadedIds.indexOf(idA)).assertEqual(-1);
+      expect(reloadedIds.indexOf(idB)).assertLarger(-1);
+      // Unknown id: clean false, registry untouched.
+      expect(await reloaded.setSubscriptionEnabled('missing-id', false)).assertFalse();
+      expect(reloaded.getEnabledSubscriptionIds().indexOf(idB)).assertLarger(-1);
+    });
+
+    it('standardModeUsesOnlyTheActiveSubscription', 0, async () => {
+      const fixture: PoolFixture = new PoolFixture();
+      await fixture.setup();
+      const subs: Subscriptions = fixture.subs!;
+      const idA: string = await fixture.add('🇺🇸 US 01', 'us1.alpha.test', '机场A');
+      const idB: string = await fixture.add('🇯🇵 JP 01', 'jp1.beta.test', '机场B');
+      expect(idA.length > 0).assertTrue();
+      expect(idB.length > 0).assertTrue();
+      // Cold-start app flow loads the active subscription's cached data.
+      await subs.getActiveData();
+
+      // Idle (DIRECT) with no chain configured renders STANDARD.
+      expect(fixture.manager.getSnapshot().mode).assertEqual(ProxyMode.DIRECT);
+      expect(resolvePoolViewMode(ProxyMode.DIRECT, false)).assertEqual(ProxyMode.STANDARD);
+      let names: Array<string> = nodeNames(fixture.manager.getLoadedNodes());
+      expect(names.indexOf('🇺🇸 US 01')).assertLarger(-1);
+      expect(names.indexOf('🇯🇵 JP 01')).assertEqual(-1);
+
+      // Switching the active subscription switches the single-node list.
+      await subs.setActive(idB);
+      await subs.getActiveData();
+      names = nodeNames(fixture.manager.getLoadedNodes());
+      expect(names.indexOf('🇯🇵 JP 01')).assertLarger(-1);
+      expect(names.indexOf('🇺🇸 US 01')).assertEqual(-1);
+      // The standard view is a single subscription even after the merged
+      // all-provider pool has been rebuilt (setActive does that internally).
+      expect(fixture.manager.getLoadedGroups().length).assertEqual(0);
+    });
+
+    it('chainedModeMergesOnlyEnabledSubscriptions', 0, async () => {
+      const fixture: PoolFixture = new PoolFixture();
+      await fixture.setup();
+      const subs: Subscriptions = fixture.subs!;
+      const idA: string = await fixture.add('🇺🇸 US 01', 'us1.alpha.test', '机场A');
+      const idB: string = await fixture.add('🇯🇵 JP 01', 'jp1.beta.test', '机场B');
+      expect(idA.length > 0).assertTrue();
+      expect(idB.length > 0).assertTrue();
+
+      await fixture.manager.setMode(ProxyMode.CHAINED);
+      expect(resolvePoolViewMode(ProxyMode.CHAINED, false)).assertEqual(ProxyMode.CHAINED);
+      let names: Array<string> = nodeNames(fixture.manager.getLoadedNodes());
+      expect(names.indexOf('🇺🇸 US 01')).assertLarger(-1);
+      expect(names.indexOf('🇯🇵 JP 01')).assertLarger(-1);
+
+      // Disabling one airport drops it from the chained pool immediately.
+      await fixture.manager.setSubscriptionEnabled(idA, false);
+      names = nodeNames(fixture.manager.getLoadedNodes());
+      expect(names.indexOf('🇺🇸 US 01')).assertEqual(-1);
+      expect(names.indexOf('🇯🇵 JP 01')).assertLarger(-1);
+      const enabled: ParsedSubscriptionData | null = await subs.getEnabledPooledData();
+      expect(enabled !== null).assertTrue();
+      expect(nodeNames(enabled!.proxies).indexOf('🇺🇸 US 01')).assertEqual(-1);
+      expect(nodeNames(enabled!.proxies).indexOf('🇯🇵 JP 01')).assertLarger(-1);
+      // The disabled provider is still present in the legacy full pool.
+      const all: ParsedSubscriptionData | null = await subs.getPooledData();
+      expect(all !== null).assertTrue();
+      expect(nodeNames(all!.proxies).indexOf('🇺🇸 US 01')).assertLarger(-1);
+    });
+
+    it('chainedModeWithZeroEnabledSubscriptionsFailsClosed', 0, async () => {
+      const fixture: PoolFixture = new PoolFixture();
+      await fixture.setup();
+      const id: string = await fixture.add('🇺🇸 US 01', 'us1.alpha.test', '机场A');
+      expect(id.length > 0).assertTrue();
+      await fixture.manager.setMode(ProxyMode.CHAINED);
+      expect(fixture.manager.getLoadedNodes().length).assertEqual(1);
+
+      // Turn the only airport off: chained mode has nothing left to route
+      // through, so the pool must fail closed with the exact Chinese error.
+      await fixture.manager.setSubscriptionEnabled(id, false);
+      expect(fixture.subs!.getEnabledSubscriptionIds().length).assertEqual(0);
+      expect(fixture.manager.getSnapshot().lastError)
+        .assertEqual(CHAINED_NO_ENABLED_SUBSCRIPTIONS_ERROR);
+      expect(CHAINED_NO_ENABLED_SUBSCRIPTIONS_ERROR)
+        .assertEqual('请至少启用 1 个订阅作为链式前置机场');
+      expect(chainedPoolStartError(0)).assertEqual(CHAINED_NO_ENABLED_SUBSCRIPTIONS_ERROR);
+      expect(chainedPoolStartError(1)).assertEqual('');
+      // No disabled provider leaks into the visible chained pool.
+      expect(fixture.manager.getLoadedNodes().length).assertEqual(0);
+      // STARTING chained with zero enabled is refused BEFORE any kernel work
+      // and surfaces the exact Chinese error in the fail-closed snapshot.
+      expect(await fixture.manager.enable()).assertFalse();
+      expect(fixture.manager.getSnapshot().state).assertEqual(ProxyRuntimeState.ERROR);
+      expect(fixture.manager.getSnapshot().lastError)
+        .assertEqual(CHAINED_NO_ENABLED_SUBSCRIPTIONS_ERROR);
+
+      // Re-enabling restores the pool without any network access.
+      await fixture.manager.setSubscriptionEnabled(id, true);
+      expect(fixture.manager.getLoadedNodes().length).assertEqual(1);
+    });
+  });
+}
