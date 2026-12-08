@@ -31,7 +31,7 @@
  */
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { huks } from '@kit.UniversalKeystoreKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, SuppressWarnings, SuppressWarningsType } from '@kit.BasicServicesKit';
 import { ISecureVault } from '../../contracts/CoreContracts';
 import { RetryableInit } from '../RetryableInit';
 import { appLogger } from '../logging/SafeLogger';
@@ -494,9 +494,19 @@ export class HuksVault implements ISecureVault {
 /**
  * Cryptographically secure random bytes via CryptoArchitectureKit.
  * Synchronous by design (12 bytes is trivial work for the crypto service).
+ *
+ * CSPRNG (`SystemCapability.Security.CryptoFramework.Rand`) is optional per
+ * SysCap. Without it a nonce cannot be generated safely, so this FAILS
+ * CLOSED: the guarded throw below runs on every device that lacks the
+ * capability, and the warning is suppressed because the failure path is
+ * already explicit and audited (never fall back to predictable bytes).
  */
+@SuppressWarnings({ rules: [SuppressWarningsType.SYSCAP] })
 export function randomBytes(len: number): Uint8Array {
   try {
+    if (!canIUse('SystemCapability.Security.CryptoFramework.Rand')) {
+      throw new Error('CSPRNG unavailable');
+    }
     const rand: cryptoFramework.Random = cryptoFramework.createRandom();
     const blob: cryptoFramework.DataBlob = rand.generateRandomSync(len);
     return blob.data;

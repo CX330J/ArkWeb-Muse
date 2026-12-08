@@ -14,8 +14,9 @@
  *   decouples ArkWeb GPU composition from the ArkUI main thread.
  * - `overScrollMode(OverScrollMode.NEVER)` avoids double overscroll with
  *   HarmonyOS edge gestures (the documented default is already NEVER).
- * - `metaViewport(true)` makes the mobile viewport authoritative, avoiding
- *   a 980 px fallback layout + reflow on every load.
+ * - `metaViewport` is applied through a device-gated modifier (2in1 ignores
+ *   it), keeping the mobile viewport authoritative instead of the 980 px
+ *   fallback layout + reflow on every load.
  * - `onRenderProcessNotResponding`/`onRenderProcessResponding` feed
  *   RenderAnrPolicy: one grace period, then a bounded terminate/reload.
  * - Progress state is published to the parent only on 0/25/50/75/100
@@ -74,6 +75,12 @@ import {
   dispatchExternalScheme,
   evaluateWebViewLoadIntercept
 } from './WebSchemeRouter';
+
+import { FullscreenVideoOverlayModifier, MetaViewportModifier } from './WebAttributeModifiers';
+
+// One shared, device-gated instance (see WebAttributeModifiers).
+const FULLSCREEN_VIDEO_OVERLAY: FullscreenVideoOverlayModifier = new FullscreenVideoOverlayModifier();
+const META_VIEWPORT: MetaViewportModifier = new MetaViewportModifier();
 
 const TAG: string = 'MuseWebHost';
 const DEFAULT_IN_APP_HOSTS: Array<string> = ['muse.ai', 'www.muse.ai', 'app.muse.ai', 'auth.muse.ai'];
@@ -224,6 +231,17 @@ export struct MuseWebHost {
    * never exposes an unpainted white surface for 4–8 s.
    */
   @State awaitingFirstContent: boolean = true;
+  /**
+   * Set once the component leaves the tree. The host is remounted per
+   * `webMountKey` (account/incognito/fingerprint switch), so a stale host's
+   * pending timers must never fire `terminateRenderProcess()` or reload a
+   * detached controller.
+   */
+  private disposed: boolean = false;
+  /** Pending ANR grace timer (`handleRenderNotResponding`). */
+  private anrTimerId: number = -1;
+  /** Pending renderer-exit backoff reload timer. */
+  private reloadTimerId: number = -1;
 
   aboutToAppear(): void {
     // D1: a keyed remount (account switch / incognito switch / fingerprint
@@ -522,7 +540,11 @@ export struct MuseWebHost {
     if (!this.anrPolicy.onNotResponding(reason)) {
       return;
     }
-    setTimeout(() => {
+    this.anrTimerId = setTimeout(() => {
+      this.anrTimerId = -1;
+      if (this.disposed) {
+        return;
+      }
       if (!this.anrPolicy.onGraceElapsed()) {
         return;
       }
@@ -539,6 +561,22 @@ export struct MuseWebHost {
         }
       }
     }, ANR_GRACE_PERIOD_MS);
+  }
+
+  /**
+   * Clear every pending host timer on unmount. A keyed remount creates a new
+   * host; the old one must not terminate or reload a detached renderer.
+   */
+  aboutToDisappear(): void {
+    this.disposed = true;
+    if (this.anrTimerId >= 0) {
+      clearTimeout(this.anrTimerId);
+      this.anrTimerId = -1;
+    }
+    if (this.reloadTimerId >= 0) {
+      clearTimeout(this.reloadTimerId);
+      this.reloadTimerId = -1;
+    }
   }
 
   /**
@@ -686,7 +724,8 @@ export struct MuseWebHost {
           // Parse the page's <meta name="viewport"> even when a UA ever lacks
           // the Mobile token: the mobile layout is used immediately instead
           // of laying out at 980 px and reflowing (visible zoom/scroll lag).
-          .metaViewport(true)
+          // 2in1-conditional attribute: applied via modifier (phone/tablet only).
+          .attributeModifier(META_VIEWPORT)
           // --- rendering / smoothness (verified web.d.ts names) ---
           // Reuse HTTP disk + memory cache for JS bundles, avatars and images
           // instead of re-downloading on every navigation/tab switch. Cookie
@@ -715,7 +754,8 @@ export struct MuseWebHost {
           .optimizeParserBudget(true)
           .bypassVsyncCondition(WebBypassVsyncCondition.SCROLLBY_FROM_ZERO_OFFSET)
           .enableFollowSystemFontWeight(true)
-          .enableFullscreenVideoOverlay(true)
+          // 2in1-conditional attribute: applied via modifier (phone/tablet only).
+          .attributeModifier(FULLSCREEN_VIDEO_OVERLAY)
           .enableMediaNetworkProxy(true)
           .keyboardAppearance(WebKeyboardAppearanceMode.IMMERSIVE)
           // --- multi window ---
@@ -895,7 +935,11 @@ export struct MuseWebHost {
             if (this.recoveryPolicy.shouldReloadNow2()) {
               const delayMs: number = this.recoveryPolicy.getBackoffDelayMs();
               this.recoveryPolicy.consumeReload();
-              setTimeout(() => {
+              this.reloadTimerId = setTimeout(() => {
+                this.reloadTimerId = -1;
+                if (this.disposed) {
+                  return;
+                }
                 // Gate may have closed during the backoff delay: never reload
                 // an external URL outside the proxy tunnel. The granted
                 // recovery is NOT lost — it replays when the gate reopens

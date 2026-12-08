@@ -65,6 +65,71 @@ const BASIC_AUTH_URL_PATTERN: RegExp = /(https?):\/\/([^\s/:@?#[\]]+):([^\s/:@?#
  */
 const MGST_PATTERN: RegExp = /mgst_[A-Za-z0-9_-]{8,}/g;
 
+/** Characters that end a URL span inside free-form log text. */
+function isUrlEndChar(c: string): boolean {
+  if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+    return true;
+  }
+  if (c === '"' || c === '\'' || c === '<' || c === '>' ||
+    c === ')' || c === ']' || c === '}' || c === ',' || c === ';') {
+    return true;
+  }
+  return c.charCodeAt(0) > 126;
+}
+
+/** Redact runs of >= 16 alphanumerics (path/signed-image tokens). */
+function redactLongPathTokens(path: string): string {
+  return path.replace(/[A-Za-z0-9]{16,}/g, REDACTED);
+}
+
+/**
+ * Redact token-shaped path segments of every http(s) URL in the text.
+ *
+ * Subscription URLs (`/sub/<32-hex>`) and signed image URLs
+ * (`/img/<long-token>.png`) carry credentials in the PATH, where the
+ * query/bearer rules above cannot see them. Scheme, host and short path
+ * segments survive so logs stay diagnosable.
+ */
+function redactUrlPathTokens(text: string): string {
+  const lower: string = text.toLowerCase();
+  let out: string = '';
+  let cursor: number = 0;
+  while (cursor < text.length) {
+    const plain: number = lower.indexOf('http://', cursor);
+    const secure: number = lower.indexOf('https://', cursor);
+    let start: number = -1;
+    if (plain < 0) {
+      start = secure;
+    } else if (secure < 0) {
+      start = plain;
+    } else {
+      start = plain < secure ? plain : secure;
+    }
+    if (start < 0) {
+      out += text.substring(cursor);
+      break;
+    }
+    out += text.substring(cursor, start);
+    let end: number = start;
+    while (end < text.length && !isUrlEndChar(text.charAt(end))) {
+      end++;
+    }
+    const span: string = text.substring(start, end);
+    const schemeEnd: number = span.indexOf('://') + 3;
+    let pathStart: number = schemeEnd;
+    while (pathStart < span.length) {
+      const c: string = span.charAt(pathStart);
+      if (c === '/' || c === '?' || c === '#') {
+        break;
+      }
+      pathStart++;
+    }
+    out += span.substring(0, pathStart) + redactLongPathTokens(span.substring(pathStart));
+    cursor = end;
+  }
+  return out;
+}
+
 /**
  * Replaces the secret tail of a `key=token` style match with REDACTED,
  * keeping the key prefix (and, for JSON form, the surrounding quotes).
@@ -80,16 +145,18 @@ function redactTokenMatch(match: string): string {
 /**
  * Redacts sensitive material from a log fragment.
  *
- * Order matters: URL basic-auth first (so the userinfo colon does not get
- * consumed by the token rule), then bearer/basic authorization headers, then
- * key/value secrets, cookies, credential UUIDs, and finally bare mgst_
- * tokens.
+ * Order matters: URL path tokens first (long alphanumerics inside the path,
+ * which no key=value rule can see), then URL basic-auth (so the userinfo
+ * colon does not get consumed by the token rule), then bearer/basic
+ * authorization headers, then key/value secrets, cookies, credential UUIDs,
+ * and finally bare mgst_ tokens.
  */
 export function redactSensitiveText(input: string): string {
   if (input.length === 0) {
     return input;
   }
   let out: string = input;
+  out = redactUrlPathTokens(out);
   out = out.replace(BASIC_AUTH_URL_PATTERN, '$1://<REDACTED>@');
   out = out.replace(BEARER_PATTERN, 'Bearer ' + REDACTED);
   out = out.replace(AUTHORIZATION_BASIC_PATTERN, '$1' + REDACTED);

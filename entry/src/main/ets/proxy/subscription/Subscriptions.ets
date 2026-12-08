@@ -277,6 +277,12 @@ export function redactUrlSecrets(text: string): string {
   return out;
 }
 
+/** True when the value is an absolute http(s) URL (case-insensitive). */
+function isHttpUrl(value: string): boolean {
+  const lower: string = value.toLowerCase();
+  return lower.indexOf('http://') === 0 || lower.indexOf('https://') === 0;
+}
+
 /** Generated group names that subscription groups must never shadow. */
 const RESERVED_GROUP_NAMES: Array<string> = [
   'Muse · 出口', 'Muse · 链式出口', 'Muse · 自动选择',
@@ -606,10 +612,62 @@ export class Subscriptions {
       if (this.activeId.length === 0 && this.records.length > 0) {
         this.activeId = this.records[0].id;
       }
+      // P0-1: upgrade-path migration. Records written by pre-HUKS builds
+      // carry the FULL subscription URL in plaintext. Encrypt them now and
+      // rewrite the persisted registry with redacted display URLs only.
+      await this.migrateLegacyUrls();
     } catch (err) {
       this.logWarn('init failed: ' + JSON.stringify(err));
     }
     this.initialized = true;
+  }
+
+  /**
+   * One-shot legacy migration: every record that has no `urlEncrypted` but
+   * a real http(s) URL still gets HUKS-encrypted, then its in-memory `url`
+   * is replaced by the redacted display form and the registry re-persisted.
+   *
+   * Failure is fail-closed for PERSISTENCE, not for this session: the URL
+   * stays usable in memory, but `persist()` always redacts the stored `url`
+   * and never writes a plaintext token back to prefs.
+   *
+   * Records whose `url` is already a `<redacted>` placeholder are skipped:
+   * the secret is unrecoverable and re-encrypting the placeholder would be
+   * a lie (they need a re-add, which the UI already allows).
+   */
+  private async migrateLegacyUrls(): Promise<void> {
+    let dirty: boolean = false;
+    for (let i = 0; i < this.records.length; i++) {
+      const record: SubscriptionRecord = this.records[i];
+      if (this.encryptedUrls.has(record.id)) {
+        continue;
+      }
+      const url: string = record.url;
+      if (!isHttpUrl(url)) {
+        continue;
+      }
+      if (url.indexOf('<redacted>') >= 0) {
+        // Redacted display value with no cipher: nothing to recover.
+        continue;
+      }
+      if (this.vault === null) {
+        // Cannot encrypt: leave the record untouched in memory so the URL
+        // stays usable this session, but persist() will redact on write.
+        continue;
+      }
+      try {
+        const cipher: string = await this.vault.encryptString(url);
+        this.encryptedUrls.set(record.id, cipher);
+        record.url = redactUrlSecrets(url);
+        dirty = true;
+      } catch (err) {
+        // Never write the plaintext back; keep it in memory for this session.
+        this.logWarn('legacy subscription url encryption failed');
+      }
+    }
+    if (dirty) {
+      await this.persist();
+    }
   }
 
   /** All subscription records (read-only copy semantics by convention). */
@@ -1309,11 +1367,19 @@ export class Subscriptions {
       for (let i = 0; i < this.records.length; i++) {
         const record: SubscriptionRecord = this.records[i];
         const encrypted: string | undefined = this.encryptedUrls.get(record.id);
+        const hasCipher: boolean = encrypted !== undefined && encrypted.length > 0;
+        if (!hasCipher && isHttpUrl(record.url) && record.url.indexOf('<redacted>') < 0) {
+          // Fail-closed backstop: an un-migrated legacy URL must never be
+          // written back in plaintext, even if migration could not run.
+          this.logWarn('refusing to persist plaintext subscription url');
+        }
         const entry: RegistryEntry = {
           id: record.id,
           name: record.name,
-          url: record.url,
-          urlEncrypted: encrypted !== undefined ? encrypted : '',
+          // Redaction is idempotent and applied on EVERY write, so no code
+          // path can leak a token into preferences.
+          url: redactUrlSecrets(record.url),
+          urlEncrypted: hasCipher ? (encrypted as string) : '',
           updatedAt: record.updatedAt,
           nodeCount: record.nodeCount,
           updateIntervalHours: record.updateIntervalHours,

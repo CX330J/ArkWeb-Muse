@@ -36,7 +36,7 @@ import {
   UiNetworkAutoAction,
   UiWifiSsidRule
 } from './ProxyUiModels';
-import { CARD_RADIUS } from '../theme/DesignTokens';
+import { CARD_RADIUS, FONT_CAPTION } from '../theme/DesignTokens';
 import { DEFAULT_LANDING_NAME } from '../../proxy/chain/ChainModel';
 import { NodeExplorerView, NodePurityEntry } from './NodeExplorerView';
 import { NetworkAutomationCard, defaultAutomationState, defaultNetworkEnv } from './NetworkAutomationCard';
@@ -691,7 +691,7 @@ export struct ProxyTabView {
           .maxLines(1)
         Text(autoScheduleStatusText(this.autoProbeIntervalSec,
           this.autoSwitchCooldownSec, this.autoSwitchEnabled))
-          .fontSize(10)
+          .fontSize(FONT_CAPTION)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .maxLines(1)
           .textAlign(TextAlign.End)

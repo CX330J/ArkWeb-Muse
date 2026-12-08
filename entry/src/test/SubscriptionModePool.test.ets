@@ -25,7 +25,8 @@ import {
 } from '../main/ets/contracts/ProxyContracts';
 import {
   Subscriptions,
-  SubscriptionOpResult
+  SubscriptionOpResult,
+  redactUrlSecrets
 } from '../main/ets/proxy/subscription/Subscriptions';
 import { ParsedSubscriptionData } from '../main/ets/proxy/subscription/SubscriptionLoader';
 import {
@@ -100,11 +101,20 @@ class PassthroughVault implements ISecureVault {
     return Promise.resolve();
   }
 
+  /**
+   * Mirrors HuksVault's payload SHAPE (`huks1:` prefix) with a reversible
+   * transform, so the ciphertext never contains the plaintext as a substring
+   * — exactly like real AES-GCM. Tests can therefore assert that no secret
+   * leaks into persisted JSON.
+   */
   encryptString(plainText: string): Promise<string> {
-    return Promise.resolve(plainText);
+    return Promise.resolve('huks1:' + plainText.split('').reverse().join(''));
   }
 
   decryptString(cipherPayload: string): Promise<string> {
+    if (cipherPayload.startsWith('huks1:')) {
+      return Promise.resolve(cipherPayload.substring('huks1:'.length).split('').reverse().join(''));
+    }
     return Promise.resolve(cipherPayload);
   }
 
@@ -266,6 +276,96 @@ export default function subscriptionModePoolTest() {
       // Unknown id: clean false, registry untouched.
       expect(await reloaded.setSubscriptionEnabled('missing-id', false)).assertFalse();
       expect(reloaded.getEnabledSubscriptionIds().indexOf(idB)).assertLarger(-1);
+    });
+
+    it('legacyPlaintextUrlIsEncryptedAndRedactedOnInit', 0, async () => {
+      // P0-1: a pre-HUKS install persisted the FULL subscription URL. init()
+      // must encrypt it, rewrite the registry with a redacted display URL and
+      // still be able to resolve the real URL for refreshes.
+      const prefs: MemoryPrefs = new MemoryPrefs();
+      const secretUrl: string =
+        'https://airport.example.test/sub?token=abcdef0123456789abcdef0123456789';
+      const legacy: Array<LegacyRegistryEntry> = [
+        {
+          id: 'legacy-plain',
+          name: '机场A',
+          url: secretUrl,
+          updatedAt: 1,
+          nodeCount: 2,
+          updateIntervalHours: 24,
+          active: true
+        }
+      ];
+      prefs.strings.set(REGISTRY_KEY, JSON.stringify(legacy));
+      prefs.strings.set(ACTIVE_KEY, 'legacy-plain');
+
+      const subs: Subscriptions = new Subscriptions(prefs, '', null, new PassthroughVault());
+      await subs.init();
+
+      // In-memory record now carries the REDACTED display URL only.
+      const record: SubscriptionRecord | null = findRecord(subs.list(), 'legacy-plain');
+      expect(record !== null).assertTrue();
+      expect(record!.url.indexOf('abcdef0123456789') >= 0).assertFalse();
+      expect(record!.url.indexOf('<redacted>') >= 0).assertTrue();
+      expect(record!.url).assertEqual(redactUrlSecrets(secretUrl));
+
+      // Persisted registry: cipher present, NO plaintext token anywhere.
+      const raw: string | undefined = prefs.strings.get(REGISTRY_KEY);
+      expect(raw !== undefined).assertTrue();
+      expect(raw!.indexOf('abcdef0123456789') >= 0).assertFalse();
+      // PassthroughVault mirrors HuksVault's payload prefix.
+      expect(raw!.indexOf('huks1:') >= 0).assertTrue();
+
+      // A fresh instance decrypts the cipher and can still resolve the URL.
+      const reloaded: Subscriptions = new Subscriptions(prefs, '', null, new PassthroughVault());
+      await reloaded.init();
+      const reloadedRaw: string | undefined = prefs.strings.get(REGISTRY_KEY);
+      expect(reloadedRaw !== undefined).assertTrue();
+      expect(reloadedRaw!.indexOf('abcdef0123456789') >= 0).assertFalse();
+      expect(reloaded.list().length).assertEqual(1);
+      // Re-adding the SAME url must be detected as a duplicate. That check
+      // goes through resolveRecordUrl() (HUKS decrypt), so it proves the
+      // decrypted URL is still the authoritative source — and it is purely
+      // local (no network fetch for a duplicate).
+      const dup: SubscriptionOpResult = await reloaded.addSubscriptionFromUrl(secretUrl, 'dup');
+      expect(dup.ok).assertTrue();
+      expect(dup.record !== undefined).assertTrue();
+      expect(dup.record!.id).assertEqual('legacy-plain');
+      expect(reloaded.list().length).assertEqual(1);
+    });
+
+    it('legacyPlaintextUrlIsRedactedWhenNoVaultIsWired', 0, async () => {
+      // Fail-closed persistence: without a vault the URL stays usable in
+      // memory but the registry write must never contain the plaintext.
+      const prefs: MemoryPrefs = new MemoryPrefs();
+      const secretUrl: string =
+        'https://airport.example.test/sub?token=abcdef0123456789abcdef0123456789';
+      const legacy: Array<LegacyRegistryEntry> = [
+        {
+          id: 'legacy-novault',
+          name: '机场A',
+          url: secretUrl,
+          updatedAt: 1,
+          nodeCount: 2,
+          updateIntervalHours: 24,
+          active: true
+        }
+      ];
+      prefs.strings.set(REGISTRY_KEY, JSON.stringify(legacy));
+      prefs.strings.set(ACTIVE_KEY, 'legacy-novault');
+
+      const subs: Subscriptions = new Subscriptions(prefs, '', null);
+      await subs.init();
+      const record: SubscriptionRecord | null = findRecord(subs.list(), 'legacy-novault');
+      expect(record !== null).assertTrue();
+      // In-memory URL is untouched (still resolvable for this session).
+      expect(record!.url).assertEqual(secretUrl);
+      // Any registry write (triggered here by the enabled flag) is redacted.
+      expect(await subs.setSubscriptionEnabled('legacy-novault', true)).assertTrue();
+      const raw: string | undefined = prefs.strings.get(REGISTRY_KEY);
+      expect(raw !== undefined).assertTrue();
+      expect(raw!.indexOf('abcdef0123456789') >= 0).assertFalse();
+      expect(raw!.indexOf('<redacted>') >= 0).assertTrue();
     });
 
     it('standardModeUsesOnlyTheActiveSubscription', 0, async () => {

@@ -17,6 +17,7 @@ import {
   ProxyTraffic
 } from '../../contracts/ProxyContracts';
 import { WebLoadState, WebNavCommand } from '../../contracts/WebContracts';
+import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
   Palette,
   SPACE_XS,
@@ -340,7 +341,8 @@ export struct ControlHubSheet {
           Text(this.activeProfile.badgeText)
             .fontSize(12)
             .fontWeight(WEIGHT_BOLD)
-            .fontColor('#FFFFFF')
+            // Ink follows the badge fill so ANY accent stays AA.
+            .fontColor(readableForegroundOn(this.activeProfile.accentColor))
             .textAlign(TextAlign.Center)
             .width(30)
             .height(30)

@@ -46,6 +46,7 @@ import {
   nodeMatchesListFilter,
   partitionNodeRows
 } from './NodeListModel';
+import { FONT_CAPTION } from '../theme/DesignTokens';
 /** Flat purity entry the host passes down (Map is not @Prop-friendly). */
 export interface NodePurityEntry {
   nodeName: string;
@@ -583,7 +584,7 @@ export struct NodeExplorerView {
               // compact pill because the CN ROM font has no 🇹🇼 glyph.
               if (this.regionBadgeFor(node).pill) {
                 Text(this.regionBadgeFor(node).text)
-                  .fontSize(10)
+                  .fontSize(FONT_CAPTION)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(ProxyUiColors.textSecondary(this.darkMode))
                   .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
@@ -617,7 +618,7 @@ export struct NodeExplorerView {
           Row({ space: 6 }) {
             if (this.showPoolBadges()) {
               Text(this.isChainedEligible(node.name) ? '链式池' : '池外')
-                .fontSize(10)
+                .fontSize(FONT_CAPTION)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.isChainedEligible(node.name)
                   ? ProxyUiColors.success(this.darkMode)
@@ -734,7 +735,7 @@ export struct NodeExplorerView {
             .fontColor(ProxyUiColors.text(this.darkMode))
             .maxLines(1)
           Text('按延迟排序')
-            .fontSize(10)
+            .fontSize(FONT_CAPTION)
             .fontColor(ProxyUiColors.textTertiary(this.darkMode))
             .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
             .borderRadius(6)

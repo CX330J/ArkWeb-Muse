@@ -577,10 +577,14 @@ export default class EntryAbility extends UIAbility {
    */
   private applyWindowSurfaceChrome(windowClass: window.Window): void {
     const isDark: boolean = this.resolveIsDarkMode();
-    try {
-      windowClass.setWindowBackgroundColor(isDark ? '#111317' : '#FFFFFF');
-    } catch (err) {
-      appLogger.errorObject(TAG, 'setWindowBackgroundColor exception', err as Object);
+    // WindowManager background API is optional per SysCap; guard it so the
+    // static analyzer knows the call is device-gated (try/catch stays).
+    if (canIUse('SystemCapability.WindowManager.WindowManager.Core')) {
+      try {
+        windowClass.setWindowBackgroundColor(isDark ? '#111317' : '#FFFFFF');
+      } catch (err) {
+        appLogger.errorObject(TAG, 'setWindowBackgroundColor exception', err as Object);
+      }
     }
     // Hide the system-drawn window decor (title bar) — it overlaps the
     // status bar row on phones and is meaningless for a full-bleed web host.
@@ -610,35 +614,36 @@ export default class EntryAbility extends UIAbility {
    * device that does not expose these bars can never crash the ability.
    */
   private applySystemBars(windowClass: window.Window): void {
-    if (deviceInfo.deviceType === '2in1') {
-      return;
-    }
-    try {
-      windowClass.setSpecificSystemBarEnabled('status', true)
-        .catch((err: BusinessError) => {
-          appLogger.errorObject(TAG, 'show status bar failed: ' + err.message, err);
-        });
-    } catch (err) {
-      appLogger.errorObject(TAG, 'show status bar exception', err as Object);
-    }
-    try {
-      windowClass.setSpecificSystemBarEnabled('navigationIndicator', false)
-        .catch((err: BusinessError) => {
-          appLogger.errorObject(TAG, 'hide navigation indicator failed: ' + err.message, err);
-        });
-    } catch (err) {
-      appLogger.errorObject(TAG, 'hide navigation indicator exception', err as Object);
-    }
-    // Defensive fallback: keep only 'status' enabled. NEVER pass [] here —
-    // an empty list would hide the status bar as well.
-    const bars: Array<'status'> = ['status'];
-    try {
-      windowClass.setWindowSystemBarEnable(bars)
-        .catch((err: BusinessError) => {
-          appLogger.errorObject(TAG, 'setWindowSystemBarEnable([status]) failed: ' + err.message, err);
-        });
-    } catch (err) {
-      appLogger.errorObject(TAG, 'setWindowSystemBarEnable([status]) exception', err as Object);
+    // Inlined (not an early return) so static analysis sees the 2in1 guard
+    // directly around every call these APIs are unsupported on 2in1.
+    if (deviceInfo.deviceType !== '2in1') {
+      try {
+        windowClass.setSpecificSystemBarEnabled('status', true)
+          .catch((err: BusinessError) => {
+            appLogger.errorObject(TAG, 'show status bar failed: ' + err.message, err);
+          });
+      } catch (err) {
+        appLogger.errorObject(TAG, 'show status bar exception', err as Object);
+      }
+      try {
+        windowClass.setSpecificSystemBarEnabled('navigationIndicator', false)
+          .catch((err: BusinessError) => {
+            appLogger.errorObject(TAG, 'hide navigation indicator failed: ' + err.message, err);
+          });
+      } catch (err) {
+        appLogger.errorObject(TAG, 'hide navigation indicator exception', err as Object);
+      }
+      // Defensive fallback: keep only 'status' enabled. NEVER pass [] here —
+      // an empty list would hide the status bar as well.
+      const bars: Array<'status'> = ['status'];
+      try {
+        windowClass.setWindowSystemBarEnable(bars)
+          .catch((err: BusinessError) => {
+            appLogger.errorObject(TAG, 'setWindowSystemBarEnable([status]) failed: ' + err.message, err);
+          });
+      } catch (err) {
+        appLogger.errorObject(TAG, 'setWindowSystemBarEnable([status]) exception', err as Object);
+      }
     }
   }
 
@@ -653,21 +658,21 @@ export default class EntryAbility extends UIAbility {
 
   /** Transparent system bars with content color following the theme. */
   private applySystemBarProperties(windowClass: window.Window, isDark: boolean): void {
-    if (deviceInfo.deviceType === '2in1') {
-      return;
-    }
-    try {
-      const barProperties: window.SystemBarProperties = {
-        statusBarColor: '#00000000',
-        navigationBarColor: '#00000000',
-        statusBarContentColor: isDark ? '#FFFFFF' : '#000000'
-      };
-      windowClass.setWindowSystemBarProperties(barProperties)
-        .catch((err: BusinessError) => {
-          appLogger.errorObject(TAG, 'setWindowSystemBarProperties failed: ' + err.message, err);
-        });
-    } catch (err) {
-      appLogger.errorObject(TAG, 'setWindowSystemBarProperties exception', err as Object);
+    // Inlined 2in1 guard: setWindowSystemBarProperties is unsupported there.
+    if (deviceInfo.deviceType !== '2in1') {
+      try {
+        const barProperties: window.SystemBarProperties = {
+          statusBarColor: '#00000000',
+          navigationBarColor: '#00000000',
+          statusBarContentColor: isDark ? '#FFFFFF' : '#000000'
+        };
+        windowClass.setWindowSystemBarProperties(barProperties)
+          .catch((err: BusinessError) => {
+            appLogger.errorObject(TAG, 'setWindowSystemBarProperties failed: ' + err.message, err);
+          });
+      } catch (err) {
+        appLogger.errorObject(TAG, 'setWindowSystemBarProperties exception', err as Object);
+      }
     }
   }
 
@@ -679,7 +684,7 @@ export default class EntryAbility extends UIAbility {
     }
     // The window surface does not exist before loadContent completes; skip
     // the background call (1300002) and only sync the system-bar ink.
-    if (this.contentLoaded) {
+    if (this.contentLoaded && canIUse('SystemCapability.WindowManager.WindowManager.Core')) {
       try {
         windowClass.setWindowBackgroundColor(isDark ? '#111317' : '#FFFFFF');
       } catch (err) {

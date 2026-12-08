@@ -20,6 +20,12 @@ export interface Palette {
   textTertiary: string;
   textMuted: string;
   accent: string;
+  /**
+   * Accent fill for WHITE text/icons. `accent` is tuned for accent-on-surface
+   * (links, borders, glyphs) and is too light behind white ink in dark mode;
+   * `accentSolid` is the AA-safe solid-button/chip fill (>= 4.5:1 vs #FFFFFF).
+   */
+  accentSolid: string;
   success: string;
   warning: string;
   danger: string;
@@ -36,10 +42,15 @@ const LIGHT_PALETTE: Palette = {
   // #9CA3AF on white is only ~2.5:1; #5B6472 reaches ~6:1 so every 11sp
   // caption stays readable in sunlight and at 1.2x font scale.
   textTertiary: '#5B6472',
-  textMuted: '#8B95A5',
+  // Placeholder text is real text (not a disabled state): needs AA on white.
+  // #8B95A5 measured 3.03:1; #5B6472 reaches 5.98:1 on white / 5.48 on page.
+  textMuted: '#5B6472',
   accent: '#0A59F7',
-  success: '#16A34A',
-  warning: '#D97706',
+  accentSolid: '#0A59F7',
+  // Status glyphs sit on white cards: #16A34A was 3.30:1. #166534 = 7.13:1.
+  success: '#166534',
+  // #D97706 was 3.19:1 on white; #92400E = 7.09:1.
+  warning: '#92400E',
   // #DC2626 on dangerSoft / chipRest measured ~4.2:1; #B91C1C clears AA.
   danger: '#B91C1C',
   pillBg: '#FAFFFFFF'
@@ -54,11 +65,15 @@ const DARK_PALETTE: Palette = {
   textSecondary: '#B0B8C5',
   // #6B7280 on the dark page is ~4.1:1; #9CA3AF reaches ~7.3:1.
   textTertiary: '#9CA3AF',
-  textMuted: '#7C8594',
+  // #7C8594 was 4.48:1 on the dark card; #9CA3AF = 6.58:1.
+  textMuted: '#9CA3AF',
   accent: '#3B82F6',
+  // White ink on #3B82F6 is only 3.68:1; #2563EB clears AA for solid fills.
+  accentSolid: '#2563EB',
   success: '#22C55E',
   warning: '#F59E0B',
-  danger: '#EF4444',
+  // #EF4444 on the dark card measured 4.44:1; #F87171 = 6.04:1.
+  danger: '#F87171',
   pillBg: '#F01F232B'
 };
 

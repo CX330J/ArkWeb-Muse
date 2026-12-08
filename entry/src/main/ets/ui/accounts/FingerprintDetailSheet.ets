@@ -36,6 +36,7 @@ import {
   UsTimezoneId
 } from '../../contracts/ProfileContracts';
 import { getUsTimezoneOffsetMinutes } from '../../fingerprint/UsPersonaPresets';
+import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
   Palette,
   SPACE_XS,
@@ -696,14 +697,16 @@ export struct FingerprintDetailSheet {
               Text(preset.displayName)
                 .fontSize(12)
                 .fontWeight(this.draftPresetId === preset.id ? WEIGHT_SEMI : WEIGHT_MEDIUM)
-                .fontColor(this.draftPresetId === preset.id ? '#FFFFFF' : this.palette().textSecondary)
+                // Ink follows the selected fill so the chip stays AA.
+                .fontColor(this.draftPresetId === preset.id
+                  ? readableForegroundOn(this.palette().accentSolid) : this.palette().textSecondary)
                 .maxLines(1)
             }
             .height(32)
             .padding({ left: 12, right: 12 })
             .borderRadius(16)
             .backgroundColor(this.draftPresetId === preset.id
-              ? this.palette().accent : this.palette().bgElevated)
+              ? this.palette().accentSolid : this.palette().bgElevated)
             .border({
               width: 0.5,
               color: this.draftPresetId === preset.id
@@ -796,14 +799,16 @@ export struct FingerprintDetailSheet {
                 Text(timezoneCityLabel(tz) + ' · ' + timezoneUtcLabel(tz))
                   .fontSize(12)
                   .fontWeight(this.draftTimezone === tz ? WEIGHT_SEMI : WEIGHT_MEDIUM)
-                  .fontColor(this.draftTimezone === tz ? '#FFFFFF' : this.palette().textSecondary)
+                  // Ink follows the selected fill so the chip stays AA.
+                  .fontColor(this.draftTimezone === tz
+                    ? readableForegroundOn(this.palette().accentSolid) : this.palette().textSecondary)
                   .maxLines(1)
               }
               .height(32)
               .padding({ left: 12, right: 12 })
               .borderRadius(16)
               .backgroundColor(this.draftTimezone === tz
-                ? this.palette().accent : this.palette().bgElevated)
+                ? this.palette().accentSolid : this.palette().bgElevated)
               .border({
                 width: 0.5,
                 color: this.draftTimezone === tz ? this.palette().accent : this.palette().border
@@ -887,7 +892,7 @@ export struct FingerprintDetailSheet {
             .height(SEGMENT_HEIGHT)
             .borderRadius(RADIUS_SM)
             .backgroundColor(this.draftHardwareConcurrency === option
-              ? this.palette().accent : this.palette().bgElevated)
+              ? this.palette().accentSolid : this.palette().bgElevated)
             .onClick((): void => {
               this.draftHardwareConcurrency = option;
             })
@@ -923,7 +928,7 @@ export struct FingerprintDetailSheet {
             .height(SEGMENT_HEIGHT)
             .borderRadius(RADIUS_SM)
             .backgroundColor(this.draftDeviceMemory === option
-              ? this.palette().accent : this.palette().bgElevated)
+              ? this.palette().accentSolid : this.palette().bgElevated)
             .onClick((): void => {
               this.draftDeviceMemory = option;
             })
@@ -959,7 +964,7 @@ export struct FingerprintDetailSheet {
             .height(SEGMENT_HEIGHT)
             .borderRadius(RADIUS_SM)
             .backgroundColor(this.draftMaxTouchPoints === option
-              ? this.palette().accent : this.palette().bgElevated)
+              ? this.palette().accentSolid : this.palette().bgElevated)
             .onClick((): void => {
               this.draftMaxTouchPoints = option;
             })

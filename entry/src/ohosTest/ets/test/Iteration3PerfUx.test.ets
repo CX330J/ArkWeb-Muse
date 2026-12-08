@@ -58,6 +58,7 @@ import {
   heroModeLabel,
   heroModePillBackground
 } from '../../../main/ets/ui/proxy/ProxyTabView';
+import { PROFILE_ACCENT_PALETTE } from '../../../main/ets/fingerprint/UsPersonaPresets';
 import {
   HOVER_FIX_JS,
   SCROLL_PERF_JS,
@@ -285,6 +286,38 @@ export default function iteration3PerfUxTest() {
         expect(contrastRatio(light.textTertiary, light.bgCard) >= 4.5).assertTrue();
         expect(contrastRatio(dark.textTertiary, dark.bgPage) >= 4.5).assertTrue();
         expect(contrastRatio(dark.textTertiary, dark.bgCard) >= 4.5).assertTrue();
+      });
+
+      it('semanticStatusAndMutedTokensMeetAa', 0, () => {
+        const light: Palette = getPalette(false);
+        const dark: Palette = getPalette(true);
+        const surfacesLight: Array<string> = [light.bgPage, light.bgCard, light.bgElevated];
+        const surfacesDark: Array<string> = [dark.bgPage, dark.bgCard, dark.bgElevated];
+        for (let i = 0; i < surfacesLight.length; i++) {
+          expect(contrastRatio(light.success, surfacesLight[i]) >= 4.5).assertTrue();
+          expect(contrastRatio(light.warning, surfacesLight[i]) >= 4.5).assertTrue();
+          expect(contrastRatio(light.danger, surfacesLight[i]) >= 4.5).assertTrue();
+          expect(contrastRatio(light.textMuted, surfacesLight[i]) >= 4.5).assertTrue();
+        }
+        for (let i = 0; i < surfacesDark.length; i++) {
+          expect(contrastRatio(dark.success, surfacesDark[i]) >= 4.5).assertTrue();
+          expect(contrastRatio(dark.warning, surfacesDark[i]) >= 4.5).assertTrue();
+          expect(contrastRatio(dark.danger, surfacesDark[i]) >= 4.5).assertTrue();
+          expect(contrastRatio(dark.textMuted, surfacesDark[i]) >= 4.5).assertTrue();
+        }
+      });
+
+      it('accentSolidCarriesWhiteInk', 0, () => {
+        const light: Palette = getPalette(false);
+        const dark: Palette = getPalette(true);
+        expect(contrastRatio(light.accentSolid, '#FFFFFF') >= 4.5).assertTrue();
+        expect(contrastRatio(dark.accentSolid, '#FFFFFF') >= 4.5).assertTrue();
+      });
+
+      it('allPersonaAccentsCarryWhiteInk', 0, () => {
+        for (let i = 0; i < PROFILE_ACCENT_PALETTE.length; i++) {
+          expect(contrastRatio(PROFILE_ACCENT_PALETTE[i], '#FFFFFF') >= 4.5).assertTrue();
+        }
       });
 
       it('neutralProxyTokensDelegateToDesignTokens', 0, () => {

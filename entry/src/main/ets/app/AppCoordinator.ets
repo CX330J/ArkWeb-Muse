@@ -30,7 +30,6 @@ import { BackgroundKeeper } from '../proxy/core/BackgroundKeeper';
 import {
   EDGE_PILL_SIDE,
   EDGE_PILL_Y_RATIO,
-  FAB_TOP_VP,
   FILTER_CONFIG_JSON
 } from '../core/constants/StorageKeys';
 import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../core/constants/AppConfig';
@@ -187,7 +186,6 @@ const TRAFFIC_REFRESH_INTERVAL_MS: number = 5000;
 /** One immutable UI snapshot pushed to the Index shell. */
 export interface AppUiSnapshot {
   initialized: boolean;
-  fabTopVp: number;
   /** Persisted edge-pill docking (`left` | `right`). */
   edgePillSide: string;
   /** Persisted edge-pill vertical ratio (0.10..0.84). */
@@ -434,7 +432,6 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
   const profile: MuseAccountProfile = buildPlaceholderProfile();
   const snapshot: AppUiSnapshot = {
     initialized: false,
-    fabTopVp: 150,
     edgePillSide: 'right',
     edgePillYRatio: 0.24,
     webMountKey: 'boot_' + Date.now().toString(),
@@ -574,7 +571,6 @@ export class AppCoordinator {
   private titleBaseline: string = '';
   private titleBaselineAt: number = 0;
 
-  private fabTopVp: number = 150;
   /** Edge pill docking restored on cold launch (`left` | `right`). */
   private edgePillSide: string = 'right';
   /** Edge pill vertical ratio restored on cold launch. */
@@ -722,7 +718,6 @@ export class AppCoordinator {
       const logger: ILogger = CoreServices.logger;
       const prefs: IPreferencesStore = CoreServices.prefs;
       const vault: ISecureVault = CoreServices.vault;
-      this.fabTopVp = prefs.getNumber(FAB_TOP_VP, 150);
       this.edgePillSide = prefs.getString(EDGE_PILL_SIDE, 'right') === 'left' ? 'left' : 'right';
       this.edgePillYRatio = this.clampEdgePillYRatio(
         prefs.getNumber(EDGE_PILL_Y_RATIO, 0.24));
@@ -1105,6 +1100,9 @@ export class AppCoordinator {
       const parsed: NodeFilterConfig = JSON.parse(raw) as NodeFilterConfig;
       return parsed;
     } catch (err) {
+      // Corrupt config is reset to defaults, but never silently: the log
+      // carries no payload (the raw JSON may hold user rules), only a marker.
+      CoreServices.logger.warn(TAG, 'filter config corrupt; using defaults');
       return defaultFilterConfig();
     }
   }
@@ -1949,12 +1947,19 @@ export class AppCoordinator {
    * surfaced here instead of leaving the user with an unexplained empty pool.
    */
   async setSubscriptionEnabled(id: string, enabled: boolean): Promise<void> {
-    const before: string = this.proxyManager.getSnapshot().lastError;
-    await this.proxyManager.setSubscriptionEnabled(id, enabled);
-    this.refreshProxyData();
-    const after: string = this.proxyManager.getSnapshot().lastError;
-    if (after.length > 0 && after !== before) {
-      this.toast(toUserFacingProxyError(after));
+    try {
+      const before: string = this.proxyManager.getSnapshot().lastError;
+      await this.proxyManager.setSubscriptionEnabled(id, enabled);
+      this.refreshProxyData();
+      const after: string = this.proxyManager.getSnapshot().lastError;
+      if (after.length > 0 && after !== before) {
+        this.toast(toUserFacingProxyError(after));
+      }
+    } catch (err) {
+      // Persist / pool rebuild failures must surface as a sanitized toast,
+      // never as an unhandled rejection from the fire-and-forget UI wiring.
+      CoreServices.logger.warn(TAG, 'setSubscriptionEnabled failed');
+      this.toast('切换订阅状态失败，请重试');
     }
     this.publish();
   }
@@ -2947,16 +2952,6 @@ export class AppCoordinator {
     this.publish();
   }
 
-  async persistFabTopVp(topVp: number): Promise<void> {
-    this.fabTopVp = topVp;
-    try {
-      await CoreServices.prefs.putNumber(FAB_TOP_VP, topVp);
-    } catch (err) {
-      CoreServices.logger.warn(TAG, 'persistFabTopVp failed');
-    }
-    this.publish();
-  }
-
   /** Clamp the persisted pill ratio into the safe `0.10..0.84` band. */
   private clampEdgePillYRatio(value: number): number {
     if (!Number.isFinite(value)) {
@@ -3266,7 +3261,6 @@ export class AppCoordinator {
   private buildSnapshot(): AppUiSnapshot {
     const snap: AppUiSnapshot = {
       initialized: this.initialized,
-      fabTopVp: this.fabTopVp,
       edgePillSide: this.edgePillSide,
       edgePillYRatio: this.edgePillYRatio,
       webMountKey: this.webMountKey,

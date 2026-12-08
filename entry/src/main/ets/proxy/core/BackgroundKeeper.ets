@@ -113,7 +113,11 @@ export class BackgroundKeeper {
       return { ok: true };
     }
     try {
-      const agent: WantAgent = await BackgroundKeeper.buildAgent(ctx);
+      const agent: WantAgent | null = await BackgroundKeeper.buildAgent(ctx);
+      if (agent === null) {
+        // No tap target available: background keep-alive is best-effort.
+        return { ok: false, error: 'want agent unavailable' };
+      }
       await backgroundTaskManager.startBackgroundRunning(ctx,
         backgroundTaskManager.BackgroundMode.DATA_TRANSFER, agent);
       BackgroundKeeper.active = true;
@@ -256,7 +260,7 @@ export class BackgroundKeeper {
   }
 
   /** Build (and cache) the notification-tap WantAgent back into the app. */
-  private static async buildAgent(ctx: common.UIAbilityContext): Promise<WantAgent> {
+  private static async buildAgent(ctx: common.UIAbilityContext): Promise<WantAgent | null> {
     if (BackgroundKeeper.cachedAgent !== null) {
       return BackgroundKeeper.cachedAgent;
     }
@@ -270,7 +274,15 @@ export class BackgroundKeeper {
       requestCode: REQUEST_CODE,
       actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
     };
-    const agent: WantAgent = await wantAgent.getWantAgent(info);
+    // getWantAgent can reject on unsupported builds / invalid ability info.
+    // A missing tap target must not crash the keeper: callers handle null.
+    let agent: WantAgent | null = null;
+    try {
+      agent = await wantAgent.getWantAgent(info);
+    } catch (err) {
+      BackgroundKeeper.cachedAgent = null;
+      return null;
+    }
     BackgroundKeeper.cachedAgent = agent;
     return agent;
   }

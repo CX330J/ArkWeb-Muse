@@ -76,6 +76,8 @@ export struct AccountTabView {
   private listScroller: Scroller = new Scroller();
   private createBusyTimer: number = -1;
   private renameFocusTimer: number = -1;
+  /** 250ms alert-presentation beat owned by showConfirm (P2-12). */
+  private confirmTimer: number = -1;
   private disposed: boolean = false;
 
   aboutToDisappear(): void {
@@ -84,6 +86,10 @@ export struct AccountTabView {
     if (this.renameFocusTimer !== -1) {
       clearTimeout(this.renameFocusTimer);
       this.renameFocusTimer = -1;
+    }
+    if (this.confirmTimer !== -1) {
+      clearTimeout(this.confirmTimer);
+      this.confirmTimer = -1;
     }
   }
 
@@ -156,7 +162,8 @@ export struct AccountTabView {
     };
     // The action sheet is still dismissing when its action callback fires;
     // present the alert on the next beat so the two surfaces never race.
-    setTimeout(() => {
+    this.confirmTimer = setTimeout(() => {
+      this.confirmTimer = -1;
       if (this.disposed) {
         return;
       }
@@ -456,7 +463,8 @@ export struct AccountTabView {
         Button('保存')
           .fontSize(FONT_BODY_SM)
           .fontColor('#FFFFFF')
-          .backgroundColor(this.palette().accent)
+          // White ink needs the solid (AA-safe) accent, not the link accent.
+          .backgroundColor(this.palette().accentSolid)
           .height(40)
           .borderRadius(RADIUS_MD)
           .layoutWeight(1)

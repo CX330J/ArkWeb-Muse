@@ -20,6 +20,7 @@ import {
   ScoreWeights
 } from '../../contracts/ProxyContracts';
 import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
+import { FONT_CAPTION } from '../theme/DesignTokens';
 import {
   formatDelayText,
   PROXY_UI_DARK_KEY,
@@ -258,7 +259,7 @@ export struct SmartFilterPanel {
         .fontColor(ProxyUiColors.text(this.darkMode))
 
       Text('规则（屏蔽地区/倍率/去重）实时作用于代理池；一键筛选测速并推荐最优节点')
-        .fontSize(10)
+        .fontSize(FONT_CAPTION)
         .fontColor(ProxyUiColors.textTertiary(this.darkMode))
         .width('100%')
         .maxLines(2)
@@ -293,7 +294,7 @@ export struct SmartFilterPanel {
       // Live runner message (phase / per-node status) — never swallowed.
       if (this.progress.message.length > 0) {
         Text(this.progress.message)
-          .fontSize(10)
+          .fontSize(FONT_CAPTION)
           .fontColor(ProxyUiColors.textTertiary(this.darkMode))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -334,7 +335,7 @@ export struct SmartFilterPanel {
                 Text((node.regionLabel.length > 0 ? node.regionLabel + ' · ' : '')
                   + formatDelayText(node.delayMs) + ' · 评分 '
                   + Math.round(node.score).toString())
-                  .fontSize(10)
+                  .fontSize(FONT_CAPTION)
                   .fontColor(ProxyUiColors.textTertiary(this.darkMode))
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -491,6 +492,8 @@ export struct SmartFilterPanel {
       .padding({ left: 9, right: 9 })
       .margin({ right: 5, bottom: 5 })
       .textAlign(TextAlign.Center)
+      // Screen readers announce the STATE, not just the bare code.
+      .accessibilityText('屏蔽地区 ' + code + (this.isRegionBlocked(code) ? '，已屏蔽' : '，未屏蔽'))
       .onClick(() => this.toggleBlockedRegion(code))
   }
 
@@ -508,6 +511,7 @@ export struct SmartFilterPanel {
       .height(32)
       .textAlign(TextAlign.Center)
       .layoutWeight(1)
+      .accessibilityText('去重方式 ' + label + (this.isDedupeSelected(value) ? '，已选中' : ''))
       .onClick(() => {
         this.filterConfig.dedupeMode = value;
         this.emitConfig();

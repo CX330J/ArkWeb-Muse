@@ -477,6 +477,7 @@ export struct SubscriptionSheetHost {
         this.coordinator?.deleteSubscription(id);
       },
       onToggleSubscriptionEnabled: (id: string, enabled: boolean): void => {
+        // Fire-and-forget is safe: AppCoordinator catches and toasts internally.
         this.coordinator?.setSubscriptionEnabled(id, enabled);
       },
       onAddSubscription: (name: string, url: string, pastePayload: string): Promise<string> => {

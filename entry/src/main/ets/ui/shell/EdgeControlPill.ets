@@ -19,6 +19,7 @@
  */
 import { curves } from '@kit.ArkUI';
 import { ProxyMode, ProxyRuntimeState } from '../../contracts/ProxyContracts';
+import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
   Palette,
   FONT_CAPTION,
@@ -451,7 +452,8 @@ export struct EdgeControlPill {
       Text(this.activeProfileBadge)
         .fontSize(11)
         .fontWeight(WEIGHT_BOLD)
-        .fontColor('#FFFFFF')
+        // Ink follows the badge fill so ANY accent stays AA.
+        .fontColor(readableForegroundOn(this.activeProfileAccent))
         .maxLines(1)
     }
     .width(BADGE_SIZE_VP)

@@ -27,6 +27,7 @@ import {
   readableForegroundOn
 } from './ProxyUiModels';
 import { SegmentedBar, SegmentOption, ToggleRow, PrimaryButton } from './ProxyUiWidgets';
+import { FONT_CAPTION } from '../theme/DesignTokens';
 
 /** The four automation actions as compact single-row segments. */
 const ACTION_SEGMENTS: Array<SegmentOption> = [
@@ -494,7 +495,7 @@ export struct NetworkAutomationCard {
           // Last engine decision — one calm caption line, hidden when empty.
           if (this.state.lastDecisionText.length > 0) {
             Text(this.state.lastDecisionText)
-              .fontSize(10)
+              .fontSize(FONT_CAPTION)
               .fontColor(ProxyUiColors.textTertiary(this.darkMode))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })

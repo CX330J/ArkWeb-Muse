@@ -15,6 +15,7 @@
  * explicit `无痕` text badge (never color-only).
  */
 import { MobileUsFingerprint, MuseAccountProfile, SecChBrandVersion } from '../../contracts/ProfileContracts';
+import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
   Palette,
   SPACE_SM,
@@ -109,7 +110,8 @@ export struct AccountCard {
         Text(this.profile.badgeText)
           .fontSize(12)
           .fontWeight(WEIGHT_BOLD)
-          .fontColor('#FFFFFF')
+          // Ink follows the badge fill so ANY accent (legacy or new) stays AA.
+          .fontColor(readableForegroundOn(this.profile.accentColor))
           .textAlign(TextAlign.Center)
           .width(28)
           .height(28)

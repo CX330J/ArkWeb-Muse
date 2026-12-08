@@ -21,6 +21,7 @@
  *   slot id, which a web host must not assume).
  */
 import { common, Want } from '@kit.AbilityKit';
+import { deviceInfo, SuppressWarnings, SuppressWarningsType } from '@kit.BasicServicesKit';
 import { call } from '@kit.TelephonyKit';
 
 /** Declarative action kinds the router can decide. */
@@ -336,21 +337,7 @@ export async function dispatchExternalScheme(
   decision: SchemeDecision
 ): Promise<boolean> {
   if (decision.action === SchemeActionKind.DIAL_PHONE) {
-    if (decision.target.length === 0) {
-      return false;
-    }
-    try {
-      // The MakeCallOptions overload (since API 24, FaAndStageModel) opens
-      // the dial screen; isHideDialScreen:false keeps the number visible for
-      // the user to confirm. Telephony is NOT available on 2in1 (2in1.json
-      // omits SystemCapability.Telephony.CallManager), so this path only
-      // runs on phone/tablet.
-      const options: call.MakeCallOptions = { isHideDialScreen: false };
-      await call.makeCall(decision.target, options);
-      return true;
-    } catch (err) {
-      return false;
-    }
+    return await dialPhoneNumber(context, decision);
   }
   if (decision.action === SchemeActionKind.OPEN_EXTERNAL_WANT) {
     try {
@@ -365,4 +352,36 @@ export async function dispatchExternalScheme(
     }
   }
   return false;
+}
+
+/**
+ * Places a phone call via the system dial screen.
+ *
+ * Telephony is NOT available on 2in1 (2in1.json omits
+ * SystemCapability.Telephony.CallManager), so the call is device-gated. The
+ * static analyzer cannot prove the guard on `deviceInfo.deviceType`, hence
+ * the documented SYSCAP suppression — the runtime guard inside is the
+ * actual protection.
+ */
+@SuppressWarnings({ rules: [SuppressWarningsType.SYSCAP] })
+async function dialPhoneNumber(
+  context: common.UIAbilityContext,
+  decision: SchemeDecision
+): Promise<boolean> {
+  if (decision.target.length === 0) {
+    return false;
+  }
+  if (deviceInfo.deviceType === '2in1') {
+    return false;
+  }
+  try {
+    // The MakeCallOptions overload (since API 24, FaAndStageModel) opens
+    // the dial screen; isHideDialScreen:false keeps the number visible for
+    // the user to confirm.
+    const options: call.MakeCallOptions = { isHideDialScreen: false };
+    await call.makeCall(decision.target, options);
+    return true;
+  } catch (err) {
+    return false;
+  }
 }

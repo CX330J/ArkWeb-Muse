@@ -96,6 +96,25 @@ export default function coreSecurityTest() {
       expect(out.includes('plan=pro')).assertTrue();
     });
 
+    it('redactsPathTokensInSubscriptionAndSignedUrls', 0, () => {
+      // Subscription URL: the secret lives in the PATH, not the query.
+      const sub: string =
+        redactSensitiveText('fetch failed https://airport.example.test/sub/abcdef0123456789abcdef0123456789');
+      expect(sub.includes('abcdef0123456789abcdef0123456789')).assertFalse();
+      expect(sub.includes('airport.example.test/sub/')).assertTrue();
+
+      // Signed image URL with a long token plus a file extension.
+      const img: string =
+        redactSensitiveText('img https://cdn.example.test/img/9f8e7d6c5b4a32109f8e7d6c.png ok');
+      expect(img.includes('9f8e7d6c5b4a32109f8e7d6c')).assertFalse();
+      expect(img.includes('cdn.example.test/img/')).assertTrue();
+      expect(img.includes(' ok')).assertTrue();
+
+      // Short, human-readable path segments survive untouched.
+      const plain: string = 'GET https://muse.ai/api/v1/chats HTTP/1.1';
+      expect(redactSensitiveText(plain)).assertEqual(plain);
+    });
+
     it('redactsMgstTokens', 0, () => {
       const out: string = redactSensitiveText('auth ok, mgst_AAAABBBBCCCC1111');
       expect(out.includes('AAAABBBBCCCC1111')).assertFalse();

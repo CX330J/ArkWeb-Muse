@@ -549,6 +549,16 @@ export default function multiSubSmartChainTest() {
         .assertEqual('https://sub.example.test/t/<redacted>');
     });
 
+    it('redactionIsIdempotentForAlreadyRedactedUrls', 0, () => {
+      // persist() re-redacts on EVERY write, and migrateLegacyUrls() uses the
+      // literal `<redacted>` marker to tell "already sanitized" from "real
+      // secret". Double redaction must therefore be a no-op.
+      const once: string =
+        redactUrlSecrets('https://sub.example.test/sub/abcdef0123456789?token=SECRET123');
+      expect(once).assertEqual('https://sub.example.test/sub/<redacted>?token=<redacted>');
+      expect(redactUrlSecrets(once)).assertEqual(once);
+    });
+
     it('preservesHostsAndNonUrlErrorText', 0, () => {
       expect(redactUrlSecrets('https://sub.example.test/path/to/sub'))
         .assertEqual('https://sub.example.test/path/to/sub');

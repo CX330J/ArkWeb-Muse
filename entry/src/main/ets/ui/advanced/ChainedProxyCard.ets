@@ -56,7 +56,7 @@ import {
 } from '../proxy/ProxyUiWidgets';
 import { HUKS_PAYLOAD_PREFIX } from '../../core/security/HuksVault';
 import { DEFAULT_LANDING_NAME } from '../../proxy/chain/ChainModel';
-import { CARD_RADIUS, CARD_BORDER } from '../theme/DesignTokens';
+import { CARD_RADIUS, CARD_BORDER, FONT_CAPTION } from '../theme/DesignTokens';
 
 /** Local probe feedback auto-clears after this window (ms). */
 const PROBING_TIMEOUT_MS: number = 8000;
@@ -635,7 +635,7 @@ export struct ChainedProxyCard {
   landingSummaryRow() {
     Row({ space: 6 }) {
       Text(landingProtocolLabel(this.config.landing.protocol))
-        .fontSize(10)
+        .fontSize(FONT_CAPTION)
         .fontWeight(FontWeight.Medium)
         .fontColor(ProxyUiColors.primary(this.darkMode))
         .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
@@ -654,7 +654,7 @@ export struct ChainedProxyCard {
 
       if (this.landingSecretState() === 2) {
         Text('密钥已加密')
-          .fontSize(10)
+          .fontSize(FONT_CAPTION)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.success(this.darkMode))
           .backgroundColor(ProxyUiColors.successSoft(this.darkMode))
@@ -664,7 +664,7 @@ export struct ChainedProxyCard {
           .accessibilityText('密钥已加密')
       } else if (this.landingSecretState() === 1) {
         Text('待保存加密')
-          .fontSize(10)
+          .fontSize(FONT_CAPTION)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.warn(this.darkMode))
           .backgroundColor(ProxyUiColors.warnSoft(this.darkMode))
@@ -927,7 +927,7 @@ export struct ChainedProxyCard {
 
           if (this.transitPickerCaption().length > 0) {
             Text(this.transitPickerCaption())
-              .fontSize(10)
+              .fontSize(FONT_CAPTION)
               .fontColor(ProxyUiColors.textTertiary(this.darkMode))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -951,7 +951,7 @@ export struct ChainedProxyCard {
 
       if (!this.proxyRunning) {
         Text('代理未运行，启动后才能检测链路')
-          .fontSize(10)
+          .fontSize(FONT_CAPTION)
           .fontColor(ProxyUiColors.textTertiary(this.darkMode))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })

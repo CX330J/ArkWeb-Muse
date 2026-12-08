@@ -26,7 +26,7 @@ import lazy { http } from '@kit.NetworkKit';
 import lazy { image } from '@kit.ImageKit';
 import lazy { photoAccessHelper } from '@kit.MediaLibraryKit';
 import lazy { fileIo } from '@kit.CoreFileKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, SuppressWarnings, SuppressWarningsType } from '@kit.BasicServicesKit';
 import { appLogger } from '../core/logging/SafeLogger';
 
 const TAG: string = 'WebContextMenu';
@@ -169,7 +169,13 @@ export function buildContextMenuActions(param: WebContextMenuParam, kind: Contex
  * saves it into the system gallery via photoAccessHelper.createAsset.
  * Call this from inside a SaveButton onClick so the security component's
  * temporary WRITE_IMAGEVIDEO authorization covers the write. Never throws.
+ *
+ * The PERMISSION warning is a static-analysis false positive: the temporary
+ * grant is issued by the SaveButton security component at click time, and
+ * the app deliberately does NOT request a permanent WRITE_IMAGEVIDEO
+ * permission in module.json5.
  */
+@SuppressWarnings({ rules: [SuppressWarningsType.PERMISSION] })
 export async function saveNetworkImageToGallery(imageUrl: string, context: common.UIAbilityContext,
   proxyPort: number = 0, proxyRequired: boolean = false): Promise<boolean> {
   if (imageUrl.length === 0) {

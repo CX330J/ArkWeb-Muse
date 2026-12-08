@@ -336,14 +336,19 @@ export function getUsDevicePresetById(id: string): MobileDevicePreset | null {
   return null;
 }
 
-/** Accent colors for account badges (8 clean high-contrast colors). */
+/**
+ * Accent colors for account badges (8 colors, each >= 4.5:1 against #FFFFFF
+ * so the white slot number / initial painted on the badge stays WCAG AA).
+ * Deepened from the previous ramp: #0284C7→#0369A1 (5.93),
+ * #059669→#047857 (5.48), #D97706→#B45309 (5.02), #0891B2→#0E7490 (5.36).
+ */
 export const PROFILE_ACCENT_PALETTE: Array<string> = [
-  '#0284C7',
+  '#0369A1',
   '#7C3AED',
-  '#059669',
-  '#D97706',
+  '#047857',
+  '#B45309',
   '#DC2626',
-  '#0891B2',
+  '#0E7490',
   '#4F46E5',
   '#DB2777'
 ];

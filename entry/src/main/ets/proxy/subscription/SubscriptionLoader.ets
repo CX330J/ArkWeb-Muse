@@ -1203,6 +1203,14 @@ async function httpGetText(url: string, intervalOut: IntervalBox): Promise<strin
     intervalOut.hours = intervalFromHeaders(resp.header);
     const result: string | Object = resp.result;
     return typeof result === 'string' ? result : JSON.stringify(result);
+  } catch (err) {
+    // Keep only a numeric status code (safe, never the URL). Any other
+    // failure text may quote the URL — token in query or path — and this
+    // string reaches the UI/log, so it is never propagated verbatim.
+    if (err instanceof Error && /^HTTP \d{3}$/.test(err.message)) {
+      throw err;
+    }
+    throw new Error('http request failed');
   } finally {
     req.destroy();
   }

@@ -52,6 +52,12 @@ import {
   SchemeDecision
 } from './WebSchemeRouter';
 
+import { FullscreenVideoOverlayModifier, MetaViewportModifier } from './WebAttributeModifiers';
+
+// One shared, device-gated instance (see WebAttributeModifiers).
+const FULLSCREEN_VIDEO_OVERLAY: FullscreenVideoOverlayModifier = new FullscreenVideoOverlayModifier();
+const META_VIEWPORT: MetaViewportModifier = new MetaViewportModifier();
+
 const TAG: string = 'WebOAuthSheet';
 
 /** Accessibility labels (fixed strings; single-language host). */
@@ -465,14 +471,16 @@ export struct WebOAuthSheet {
             : [])
           // --- caching / rendering / smoothness (verified API 26 web.d.ts) ---
           .cacheMode(CacheMode.Default)
-          .metaViewport(true)
+          // 2in1-conditional attribute: applied via modifier (phone/tablet only).
+          .attributeModifier(META_VIEWPORT)
           .optimizeParserBudget(true)
           .bypassVsyncCondition(WebBypassVsyncCondition.SCROLLBY_FROM_ZERO_OFFSET)
           .overScrollMode(OverScrollMode.NEVER)
           .horizontalScrollBarAccess(false)
           .verticalScrollBarAccess(false)
           .enableFollowSystemFontWeight(true)
-          .enableFullscreenVideoOverlay(true)
+          // 2in1-conditional attribute: applied via modifier (phone/tablet only).
+          .attributeModifier(FULLSCREEN_VIDEO_OVERLAY)
           .enableMediaNetworkProxy(true)
           .keyboardAppearance(WebKeyboardAppearanceMode.IMMERSIVE)
           .backgroundColor(this.themeBg())

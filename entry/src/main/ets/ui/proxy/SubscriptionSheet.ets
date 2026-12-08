@@ -41,6 +41,7 @@ import {
   isSubscriptionEnabledInPool
 } from './SubscriptionSheetLogic';
 import { CARD_BORDER, CARD_RADIUS } from '../theme/DesignTokens';
+import { redactSensitiveText } from '../../core/logging/SafeLogger';
 
 /** Source kind chosen for the add form. */
 enum AddSourceKind {
@@ -79,27 +80,15 @@ const CHIP_ACTIVE_INK: string = '#FFFFFF';
  * Error-banner text sanitizer.
  *
  * Subscription failures often quote the subscription URL, whose query string
- * may carry an access token. Strip every http(s) URL down to scheme://host/path
- * (query + fragment removed) and cap the banner length so a hostile or verbose
- * error can never dump credentials into the UI.
+ * or PATH may carry an access token. Delegate to the shared logger redactor
+ * (query, userinfo and long path tokens), then cap the banner length so a
+ * hostile or verbose error can never dump credentials into the UI.
  */
 export function sanitizeSubscriptionErrorText(raw: string): string {
-  let text: string = raw.trim();
+  let text: string = redactSensitiveText(raw).trim();
   if (text.length === 0) {
     return '';
   }
-  text = text.replace(/https?:\/\/[^\s"'<>]+/gi, (match: string): string => {
-    const queryAt: number = match.indexOf('?');
-    const fragmentAt: number = match.indexOf('#');
-    let cut: number = match.length;
-    if (queryAt >= 0 && queryAt < cut) {
-      cut = queryAt;
-    }
-    if (fragmentAt >= 0 && fragmentAt < cut) {
-      cut = fragmentAt;
-    }
-    return cut < match.length ? match.substring(0, cut) : match;
-  });
   if (text.length > 160) {
     text = text.substring(0, 160) + '…';
   }
