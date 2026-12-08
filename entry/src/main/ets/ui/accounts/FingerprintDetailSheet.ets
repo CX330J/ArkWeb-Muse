@@ -314,8 +314,8 @@ export struct FingerprintDetailSheet {
   };
   /**
    * Retained for host compatibility. The sheet no longer draws its own close
-   * button — the host's bindSheet header + swipe-down dismiss are the single
-   * close affordance, so the M1 summary card carries no duplicate `×`.
+   * button — the host's native bindSheet `showClose` ✕ + swipe-down dismiss
+   * are the single close affordance, so the summary card has no duplicate `×`.
    */
   onCancel: () => void = (): void => {
   };

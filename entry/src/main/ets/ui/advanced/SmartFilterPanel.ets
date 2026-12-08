@@ -4,7 +4,7 @@
  * Radical simplification for normal users:
  *   - Card 1 `智能筛选`: one primary action, compact progress, apply button.
  *   - Card 2 `常用偏好`: only three plain-language controls + save.
- *   - Card 3: a default-collapsed `高级参数` drawer that folds every
+ *   - Card 3: a default-collapsed `高级设置` drawer that folds every
  *     router-grade rule (blocked regions, dedupe, multiplier, ISP,
  *     strict-unknown penalty, scoring weights).
  *
@@ -458,7 +458,7 @@ export struct SmartFilterPanel {
   expertCard() {
     Column({ space: 10 }) {
       Row() {
-        Text(this.expertExpanded ? '高级参数 ▴' : '高级参数 ▾')
+        Text(this.expertExpanded ? '高级设置 ▴' : '高级设置 ▾')
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.primary(this.darkMode))

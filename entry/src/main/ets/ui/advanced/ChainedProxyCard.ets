@@ -912,8 +912,12 @@ export struct ChainedProxyCard {
         Button(this.probing ? '检测中…' : '链路检测')
           .fontSize(13)
           .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.primary(this.darkMode))
-          .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+          .fontColor(this.probing || !this.proxyRunning
+            ? (this.darkMode ? '#8B97AD' : '#94A3B8')
+            : ProxyUiColors.primary(this.darkMode))
+          .backgroundColor(this.probing || !this.proxyRunning
+            ? (this.darkMode ? '#1F2532' : '#F1F5F9')
+            : ProxyUiColors.primarySoft(this.darkMode))
           .borderRadius(8)
           .height(40)
           .layoutWeight(1)

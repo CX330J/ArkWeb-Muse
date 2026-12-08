@@ -341,7 +341,9 @@ struct Index {
           height: SheetSize.LARGE,
           scrollSizeMode: ScrollSizeMode.CONTINUOUS,
           dragBar: true,
-          showClose: false,
+          // Native HarmonyOS top-right ✕ stays available alongside the
+          // swipe-down dismiss; the sheet body draws no duplicate close.
+          showClose: true,
           title: { title: '美区移动指纹详情' },
           backgroundColor: this.isDark ? '#111317' : '#F4F5F7',
           onDisappear: (): void => { this.fpVisible = false; }
