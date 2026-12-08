@@ -143,7 +143,11 @@ export function clampFabTop(candidateTop: number, topInsetVp: number, bottomInse
   return clamped;
 }
 
-/** Compact one-line route summary for the pill accessibility text. */
+/**
+ * Compact one-line route summary for the pill accessibility text.
+ * An unmeasured / non-positive delay never renders `0ms` / `-1ms`; it reads
+ * `链式 · 已连接` / `代理 · 已连接` instead.
+ */
 export function pillRouteSummary(state: ProxyRuntimeState, mode: ProxyMode, activeDelayMs: number): string {
   if (state === ProxyRuntimeState.ERROR) {
     return '异常';
@@ -154,11 +158,12 @@ export function pillRouteSummary(state: ProxyRuntimeState, mode: ProxyMode, acti
   if (state !== ProxyRuntimeState.RUNNING) {
     return '直连';
   }
+  const hasDelay: boolean = activeDelayMs > 0;
   if (mode === ProxyMode.CHAINED) {
-    return '链式 · ' + Math.round(activeDelayMs).toString() + 'ms';
+    return hasDelay ? '链式 · ' + Math.round(activeDelayMs).toString() + 'ms' : '链式 · 已连接';
   }
   if (mode === ProxyMode.STANDARD) {
-    return '代理 · ' + Math.round(activeDelayMs).toString() + 'ms';
+    return hasDelay ? '代理 · ' + Math.round(activeDelayMs).toString() + 'ms' : '代理 · 已连接';
   }
   return '直连';
 }
@@ -168,8 +173,8 @@ export function pillRouteSummary(state: ProxyRuntimeState, mode: ProxyMode, acti
  * - ERROR                         → red     (异常)
  * - STARTING                      → amber   (启动中)
  * - RUNNING + CHAINED             → cyan    (链式两跳代理)
- * - RUNNING (standard)            → green   (普通代理已连接)
- * - IDLE / STOPPING / DIRECT      → slate   (直连未开启)
+ * - RUNNING + STANDARD            → green   (普通代理已连接)
+ * - RUNNING + DIRECT / IDLE       → slate   (直连 — never green)
  */
 export function pillRingColor(state: ProxyRuntimeState, mode: ProxyMode): string {
   if (state === ProxyRuntimeState.ERROR) {
@@ -179,7 +184,13 @@ export function pillRingColor(state: ProxyRuntimeState, mode: ProxyMode): string
     return '#F59E0B';
   }
   if (state === ProxyRuntimeState.RUNNING) {
-    return mode === ProxyMode.CHAINED ? '#38BDF8' : '#22C55E';
+    if (mode === ProxyMode.CHAINED) {
+      return '#38BDF8';
+    }
+    if (mode === ProxyMode.STANDARD) {
+      return '#22C55E';
+    }
+    return '#64748B';
   }
   return '#64748B';
 }
@@ -207,7 +218,7 @@ export struct EdgeControlPill {
   /** Full screen height (vp). Rotation / resize re-clamps the pill. */
   @Prop @Watch('reclampForBounds') screenHeightVp: number = 0;
   /** Persisted top position from the last cold start (vp). */
-  @Prop initialTopVp: number = 120;
+  @Prop @Watch('onInitialTopChanged') initialTopVp: number = 120;
 
   /** Called with the settled top position after a drag ends. */
   onPositionCommitted: (newTopVp: number) => void = (newTopVp: number) => {
@@ -243,6 +254,15 @@ export struct EdgeControlPill {
    */
   private reclampForBounds(): void {
     this.fabTopVp = clampFabTop(this.fabTopVp, this.topInsetVp, this.bottomInsetVp,
+      this.screenHeightVp, PILL_HEIGHT_VP);
+  }
+
+  /**
+   * Persisted position arrived asynchronously after mount (settings load):
+   * restore it immediately instead of waiting for the next drag.
+   */
+  private onInitialTopChanged(): void {
+    this.fabTopVp = clampFabTop(this.initialTopVp, this.topInsetVp, this.bottomInsetVp,
       this.screenHeightVp, PILL_HEIGHT_VP);
   }
 
@@ -390,7 +410,8 @@ export struct EdgeControlPill {
       offsetX: -2,
       offsetY: 2
     })
-    .clip(true)
+    // NOTE: no `.clip(true)` — clipping the capsule also clipped its drop
+    // shadow, leaving a harsh square halo on the page background.
     // Dock to the right edge regardless of parent alignment.
     .position({ x: '100%', y: this.fabTopVp })
     .markAnchor({ x: '100%', y: 0 })
@@ -410,6 +431,9 @@ export struct EdgeControlPill {
     .gesture(
       PanGesture({ direction: PanDirection.Vertical, distance: PILL_PAN_DISTANCE_VP })
         .onActionStart((event: GestureEvent) => {
+          // A drag is user intent: cancel the pending auto-collapse so the
+          // capsule never shrinks out from under the finger mid-drag.
+          this.clearAutoCollapse();
           this.dragStartTopVp = this.fabTopVp;
         })
         .onActionUpdate((event: GestureEvent) => {

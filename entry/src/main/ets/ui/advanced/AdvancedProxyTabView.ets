@@ -5,6 +5,10 @@
  * ChainedProxyCard (dialer-proxy studio) and the SmartFilterPanel.
  * The host shell owns the config state; this view projects it with
  * callbacks upward.
+ *
+ * Both sub-tab bodies stay mounted (Visibility.Visible / None) so unsaved
+ * form drafts survive every switch — an if/else here used to destroy the
+ * chained-proxy editor (and the filter drawer) on each toggle.
  */
 
 import {
@@ -15,7 +19,7 @@ import {
   ProxyNode,
   ScreeningProgress
 } from '../../contracts/ProxyContracts';
-import { ProxyUiColors, isProxyUiDark } from '../proxy/ProxyUiModels';
+import { PROXY_UI_DARK_KEY, ProxyUiColors, isProxyUiDark } from '../proxy/ProxyUiModels';
 import { SegmentedBar, SegmentOption } from '../proxy/ProxyUiWidgets';
 import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
 import { ChainedProxyCard, defaultChainConfig, defaultAttribution } from './ChainedProxyCard';
@@ -49,12 +53,20 @@ export struct AdvancedProxyTabView {
   @Prop filterSaving: boolean = false;
   @Prop chainError: string = '';
   @Prop filterError: string = '';
+  /** True while the proxy kernel is RUNNING (gates the attribution probe). */
+  @Prop proxyRunning: boolean = true;
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   // ---- callbacks ----------------------------------------------------------
   onChainToggle: (enabled: boolean) => void = () => {};
   onRunAttributionProbe: () => void = () => {};
   onChainConfigChange: (config: ChainAdvancedConfig) => void = () => {};
-  onChainSave: () => void = () => {};
+  /**
+   * Optional argument carries the freshly emitted chain config, so hosts can
+   * persist the exact draft the user just saved. Zero-arg callbacks remain
+   * assignable (the parameter is optional).
+   */
+  onChainSave: (config?: ChainAdvancedConfig) => void = () => {};
   onStartScreening: () => void = () => {};
   onCancelScreening: () => void = () => {};
   onApplyResult: () => void = () => {};
@@ -86,35 +98,55 @@ export struct AdvancedProxyTabView {
 
       Scroll() {
         Column({ space: 10 }) {
-          if (this.subTab === AdvancedSubTab.CHAINED) {
-            ChainedProxyCard({
-              chainEnabled: this.chainEnabled,
-              config: this.chainConfig,
-              attribution: this.attribution,
-              currentMode: this.currentMode,
-              transitCandidates: this.transitCandidates,
-              saving: this.chainSaving,
-              lastError: this.chainError,
-              onChainToggle: (enabled: boolean) => this.onChainToggle(enabled),
-              onRunAttributionProbe: (): void => this.onRunAttributionProbe(),
-              onConfigChange: (config: ChainAdvancedConfig) => this.onChainConfigChange(config),
-              onSave: () => this.onChainSave()
-            })
-          } else {
-            SmartFilterPanel({
-              filterConfig: this.filterConfig,
-              progress: this.screeningProgress,
-              screeningActive: this.screeningActive,
-              hasPendingResult: this.hasPendingResult,
-              lastError: this.filterError,
-              saving: this.filterSaving,
-              onStartScreening: () => this.onStartScreening(),
-              onCancelScreening: () => this.onCancelScreening(),
-              onApplyResult: () => this.onApplyResult(),
-              onConfigChange: (config: NodeFilterConfig) => this.onFilterConfigChange(config),
-              onSave: () => this.onFilterSave()
-            })
+          // Both bodies stay alive; the hidden one is removed from layout
+          // (Visibility.None) and hit-testing so it can never steal gestures.
+          Stack({ alignContent: Alignment.TopStart }) {
+            Column() {
+              ChainedProxyCard({
+                chainEnabled: this.chainEnabled,
+                config: this.chainConfig,
+                attribution: this.attribution,
+                currentMode: this.currentMode,
+                transitCandidates: this.transitCandidates,
+                saving: this.chainSaving,
+                lastError: this.chainError,
+                proxyRunning: this.proxyRunning,
+                onChainToggle: (enabled: boolean) => this.onChainToggle(enabled),
+                onRunAttributionProbe: (): void => this.onRunAttributionProbe(),
+                onConfigChange: (config: ChainAdvancedConfig) => this.onChainConfigChange(config),
+                onSave: (config?: ChainAdvancedConfig): void => this.onChainSave(config)
+              })
+            }
+            .width('100%')
+            .visibility(this.subTab === AdvancedSubTab.CHAINED
+              ? Visibility.Visible : Visibility.None)
+            .hitTestBehavior(this.subTab === AdvancedSubTab.CHAINED
+              ? HitTestMode.Default : HitTestMode.None)
+
+            Column() {
+              SmartFilterPanel({
+                filterConfig: this.filterConfig,
+                progress: this.screeningProgress,
+                screeningActive: this.screeningActive,
+                hasPendingResult: this.hasPendingResult,
+                lastError: this.filterError,
+                saving: this.filterSaving,
+                onStartScreening: () => this.onStartScreening(),
+                onCancelScreening: () => this.onCancelScreening(),
+                onApplyResult: () => this.onApplyResult(),
+                onConfigChange: (config: NodeFilterConfig) => this.onFilterConfigChange(config),
+                onSave: () => this.onFilterSave()
+              })
+            }
+            .width('100%')
+            .visibility(this.subTab === AdvancedSubTab.SMART_FILTER
+              ? Visibility.Visible : Visibility.None)
+            .hitTestBehavior(this.subTab === AdvancedSubTab.SMART_FILTER
+              ? HitTestMode.Default : HitTestMode.None)
           }
+          .width('100%')
+          .alignContent(Alignment.TopStart)
+
           Blank().height(24)
         }
         .width('100%')
@@ -132,7 +164,7 @@ export struct AdvancedProxyTabView {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(ProxyUiColors.bg(isProxyUiDark()))
+    .backgroundColor(ProxyUiColors.bg(this.darkMode))
   }
 }
 

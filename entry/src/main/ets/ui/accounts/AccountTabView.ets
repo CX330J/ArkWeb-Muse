@@ -66,6 +66,112 @@ export struct AccountTabView {
 
   @State private renamingProfileId: string = '';
   @State private renameDraftText: string = '';
+  /** Brief lock so rapid 新建账号 taps cannot create duplicate accounts. */
+  @State private createBusy: boolean = false;
+
+  /** Scroller for the account List — used to reveal the rename bar. */
+  private listScroller: Scroller = new Scroller();
+  private createBusyTimer: number = -1;
+  private renameFocusTimer: number = -1;
+  private disposed: boolean = false;
+
+  aboutToDisappear(): void {
+    this.disposed = true;
+    this.clearCreateBusyTimer();
+    if (this.renameFocusTimer !== -1) {
+      clearTimeout(this.renameFocusTimer);
+      this.renameFocusTimer = -1;
+    }
+  }
+
+  private clearCreateBusyTimer(): void {
+    if (this.createBusyTimer !== -1) {
+      clearTimeout(this.createBusyTimer);
+      this.createBusyTimer = -1;
+    }
+  }
+
+  /** Debounced create: one account per deliberate tap, never a burst. */
+  private handleCreateProfile(): void {
+    if (this.createBusy) {
+      return;
+    }
+    this.createBusy = true;
+    this.onCreateProfile();
+    this.clearCreateBusyTimer();
+    this.createBusyTimer = setTimeout(() => {
+      this.createBusyTimer = -1;
+      this.createBusy = false;
+    }, 700);
+  }
+
+  /**
+   * Scrolls the rename bar into view and focuses its input. The bar is a
+   * ListItem above the cards, so a scrolled-down list used to hide it.
+   */
+  private revealRenameBar(): void {
+    if (this.renameFocusTimer !== -1) {
+      clearTimeout(this.renameFocusTimer);
+    }
+    this.renameFocusTimer = setTimeout(() => {
+      this.renameFocusTimer = -1;
+      if (this.disposed) {
+        return;
+      }
+      try {
+        this.listScroller.scrollToIndex(0);
+      } catch (err) {
+        // List not laid out yet — the bar still renders at the top.
+      }
+      try {
+        this.getUIContext().getFocusController().requestFocus('accountRenameInput');
+      } catch (err) {
+        // Focus is best-effort; the input remains tappable.
+      }
+    }, 120);
+  }
+
+  /** Confirmation dialog shared by 清空会话 / 删除账号. */
+  private showConfirm(title: string, message: string, confirmLabel: string,
+    onConfirm: () => void): void {
+    const params: AlertDialogParamWithButtons = {
+      title: title,
+      message: message,
+      autoCancel: true,
+      primaryButton: {
+        value: '取消',
+        action: (): void => {
+        }
+      },
+      secondaryButton: {
+        value: confirmLabel,
+        fontColor: this.palette().danger,
+        action: onConfirm
+      }
+    };
+    // The action sheet is still dismissing when its action callback fires;
+    // present the alert on the next beat so the two surfaces never race.
+    setTimeout(() => {
+      if (this.disposed) {
+        return;
+      }
+      this.getUIContext().showAlertDialog(params);
+    }, 250);
+  }
+
+  private confirmClearSession(profile: MuseAccountProfile): void {
+    this.showConfirm('清空会话', '确定清空「' + profile.name + '」的全部会话数据？该账号将退出登录。',
+      '清空', (): void => {
+        this.onClearSession(profile.id);
+      });
+  }
+
+  private confirmDeleteProfile(profile: MuseAccountProfile): void {
+    this.showConfirm('删除账号', '确定删除「' + profile.name + '」？该账号的隔离会话与指纹将一并移除。',
+      '删除', (): void => {
+        this.onDeleteProfile(profile.id);
+      });
+  }
 
   private palette(): Palette {
     return getPalette(this.isDark);
@@ -87,7 +193,13 @@ export struct AccountTabView {
   }
 
   private listKeyFor(profile: MuseAccountProfile): string {
-    return profile.id + '_' + profile.fingerprint.fingerprintHash + '_' + profile.cookieCount.toString();
+    // Every field a card paints participates in the key, including the
+    // active flag and the theme, so a switch/rename/theme flip repaints the
+    // exact rows that changed instead of reusing a stale card.
+    return profile.id + '_' + profile.name + '_' + profile.fingerprint.fingerprintHash
+      + '_' + profile.cookieCount.toString()
+      + '_' + (profile.id === this.activeProfileId ? 'a' : 'i')
+      + '_' + (this.isDark ? 'd' : 'l');
   }
 
   private openQuickMenu(profile: MuseAccountProfile): void {
@@ -106,6 +218,7 @@ export struct AccountTabView {
           action: (): void => {
             this.renamingProfileId = profile.id;
             this.renameDraftText = profile.name;
+            this.revealRenameBar();
           }
         },
         {
@@ -117,13 +230,13 @@ export struct AccountTabView {
         {
           title: '清空会话',
           action: (): void => {
-            this.onClearSession(profile.id);
+            this.confirmClearSession(profile);
           }
         },
         {
           title: '删除账号',
           action: (): void => {
-            this.onDeleteProfile(profile.id);
+            this.confirmDeleteProfile(profile);
           }
         }
       ],
@@ -208,6 +321,7 @@ export struct AccountTabView {
         .fontColor(this.palette().textPrimary)
 
       TextInput({ text: this.renameDraftText, placeholder: '输入新名称' })
+        .id('accountRenameInput')
         .fontSize(FONT_BODY_SM)
         .fontColor(this.palette().textPrimary)
         .placeholderColor(this.palette().textMuted)
@@ -262,7 +376,7 @@ export struct AccountTabView {
 
   build() {
     Column() {
-      List({ space: 8 }) {
+      List({ space: 8, scroller: this.listScroller }) {
         // --- Ultra-slim isolation status strip ---
         ListItem() {
           this.statusStrip()
@@ -328,7 +442,7 @@ export struct AccountTabView {
       .layoutWeight(1)
       .padding({ left: SPACE_LG, right: SPACE_LG, top: 12, bottom: SPACE_XL })
 
-      // --- Bottom action bar ---
+      // --- Bottom action bar: 3 equal buttons, 无痕 always visible ---
       Row() {
         Button('＋ 新建账号')
           .fontSize(FONT_BODY_SM)
@@ -338,10 +452,27 @@ export struct AccountTabView {
           .height(40)
           .borderRadius(10)
           .layoutWeight(1)
+          .padding({ left: 0, right: 0 })
+          .enabled(!this.createBusy)
           .onClick(() => {
-            this.onCreateProfile();
+            this.handleCreateProfile();
           })
           .accessibilityText('新建独立美区账号')
+
+        Button('无痕')
+          .fontSize(FONT_BODY_SM)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.palette().textPrimary)
+          .backgroundColor(this.palette().bgElevated)
+          .height(40)
+          .borderRadius(10)
+          .layoutWeight(1)
+          .padding({ left: 0, right: 0 })
+          .margin({ left: SPACE_SM })
+          .onClick(() => {
+            this.onOpenIncognito();
+          })
+          .accessibilityText('打开无痕会话')
 
         Button('指纹自检')
           .fontSize(FONT_BODY_SM)
@@ -350,6 +481,7 @@ export struct AccountTabView {
           .height(40)
           .borderRadius(10)
           .layoutWeight(1)
+          .padding({ left: 0, right: 0 })
           .margin({ left: SPACE_SM })
           .onClick(() => {
             this.onOpenSelfTest();

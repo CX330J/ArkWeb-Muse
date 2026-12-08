@@ -5,7 +5,9 @@
  *   - Card 1: `链式出口` master switch + a compact one-line `落地代理`
  *     summary (protocol badge · server:port · encryption tag) that expands
  *     the editor inline only when the user taps `修改`. A saved landing
- *     starts collapsed; an empty landing starts expanded.
+ *     starts collapsed; an empty landing starts expanded — and the editor
+ *     stays reachable even while 链式出口 is OFF so first-time users can
+ *     enter `host:port:user:pass` and save BEFORE enabling the chain.
  *   - Card 2: `中转方式` (auto pool vs one pinned node), the `链路检测`
  *     attribution pill, equal-width save/probe buttons and the
  *     default-collapsed `高级参数` drawer.
@@ -32,6 +34,7 @@ import {
   TransitSelectionMode
 } from '../../contracts/ProxyContracts';
 import {
+  PROXY_UI_DARK_KEY,
   ProxyUiColors,
   formatAttributionLabel,
   attributionColor,
@@ -49,6 +52,12 @@ import {
   ErrorBanner
 } from '../proxy/ProxyUiWidgets';
 import { HUKS_PAYLOAD_PREFIX } from '../../core/security/HuksVault';
+
+/** Local probe feedback auto-clears after this window (ms). */
+const PROBING_TIMEOUT_MS: number = 8000;
+
+/** Hard cap on rendered transit candidates (search narrows the rest). */
+const TRANSIT_PICKER_LIMIT: number = 80;
 
 /**
  * Protocol segments in display order. `LandingProtocol` has no SS member and
@@ -107,19 +116,25 @@ export function landingProtocolLabel(protocol: LandingProtocol): string {
 }
 
 /**
- * Secret state of a persisted landing:
+ * Secret state of a persisted landing, strictly protocol-aware:
  * 0 = no secret configured, 1 = plaintext draft not yet persisted,
  * 2 = HUKS envelope (`huks1:` prefix) persisted by saveChainConfig.
+ *
+ * VLESS authenticates with the UUID (`uuidOrSecretEncrypted`); HTTP /
+ * SOCKS5 / Trojan authenticate with `passwordEncrypted`. A stale value in
+ * the other slot must never claim a secret exists for the active protocol.
  */
 export function landingSecretStateOf(
+  protocol: LandingProtocol,
   passwordEncrypted: string,
   uuidOrSecretEncrypted: string
 ): number {
-  if (passwordEncrypted.startsWith(HUKS_PAYLOAD_PREFIX)
-    || uuidOrSecretEncrypted.startsWith(HUKS_PAYLOAD_PREFIX)) {
+  const primary: string = protocol === LandingProtocol.VLESS
+    ? uuidOrSecretEncrypted : passwordEncrypted;
+  if (primary.startsWith(HUKS_PAYLOAD_PREFIX)) {
     return 2;
   }
-  if (passwordEncrypted.length > 0 || uuidOrSecretEncrypted.length > 0) {
+  if (primary.length > 0) {
     return 1;
   }
   return 0;
@@ -214,12 +229,24 @@ export struct ChainedProxyCard {
   @Prop transitCandidates: Array<ProxyNode> = [];
   @Prop @Watch('onSavingPropChanged') saving: boolean = false;
   @Prop lastError: string = '';
+  /**
+   * True while the proxy kernel is RUNNING. A stopped proxy can never return
+   * an attribution verdict, so tapping 链路检测 then must not latch the local
+   * `probing` flag forever. Defaults true so existing hosts compile unchanged.
+   */
+  @Prop proxyRunning: boolean = true;
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   // ---- callbacks ----------------------------------------------------------
   onChainToggle: (enabled: boolean) => void = () => {};
   onRunAttributionProbe: () => void = () => {};
   onConfigChange: (config: ChainAdvancedConfig) => void = () => {};
-  onSave: () => void = () => {};
+  /**
+   * Optional first argument carries the freshly emitted config so a host can
+   * persist EXACTLY what the user sees (never a stale coordinator draft).
+   * Zero-argument callbacks remain assignable — the parameter is optional.
+   */
+  onSave: (config?: ChainAdvancedConfig) => void = () => {};
 
   // ---- quick import state -------------------------------------------------
   @State quickImportText: string = '';
@@ -236,6 +263,9 @@ export struct ChainedProxyCard {
   @State editSni: string = '';
   @State editSkipCertVerify: boolean = false;
 
+  // ---- transit candidate picker ------------------------------------------
+  @State private transitSearchText: string = '';
+
   // ---- collapsed expert drawer -------------------------------------------
   @State private advancedExpanded: boolean = false;
 
@@ -249,6 +279,12 @@ export struct ChainedProxyCard {
   /** True once the user tapped 修改/收起 (never auto-collapse afterwards). */
   private landingUserToggled: boolean = false;
 
+  /**
+   * True once the user touched any landing field. From then on an async
+   * host config echo must NEVER clobber a field the user just cleared.
+   */
+  private landingUserEdited: boolean = false;
+
   /** Previous `saving` value, used to detect the true → false transition. */
   private wasSaving: boolean = false;
 
@@ -257,11 +293,17 @@ export struct ChainedProxyCard {
 
   /**
    * Instant local "链路检测 in flight" flag. Set synchronously on tap and
-   * cleared when a fresh attribution result lands (checkedAt changes), so the
-   * button acknowledges the tap on the same frame even before the host starts
-   * its probe.
+   * cleared when a fresh attribution result lands (checkedAt changes) or
+   * after PROBING_TIMEOUT_MS, so a stopped/failed probe can never leave the
+   * button stuck on `检测中…`.
    */
   @State private probing: boolean = false;
+
+  /** Safety timer for the local probing flag. */
+  private probingTimer: number = -1;
+
+  /** True after unmount — async microtasks must not mutate state. */
+  private disposed: boolean = false;
 
   aboutToAppear(): void {
     this.syncFromConfig(this.config);
@@ -269,12 +311,28 @@ export struct ChainedProxyCard {
     this.wasSaving = this.saving;
   }
 
+  aboutToDisappear(): void {
+    this.disposed = true;
+    this.clearProbingTimer();
+  }
+
+  private clearProbingTimer(): void {
+    if (this.probingTimer !== -1) {
+      clearTimeout(this.probingTimer);
+      this.probingTimer = -1;
+    }
+  }
+
   /**
    * Re-hydrates the editor when a persisted landing arrives from the host
    * (e.g. after reopening the tab) and the editor is still empty. A non-empty
-   * `editServer` means the user is already typing, so it is never overwritten.
+   * `editServer` or any user edit means the user is already typing, so it is
+   * never overwritten.
    */
   onConfigPropChanged(): void {
+    if (this.disposed || this.landingUserEdited) {
+      return;
+    }
     if (this.editServer.length === 0 && this.config.landing.server.length > 0) {
       this.syncFromConfig(this.config);
       // A persisted landing can arrive after mount (async settings load):
@@ -287,6 +345,7 @@ export struct ChainedProxyCard {
 
   /** A fresh attribution snapshot landed → the probe is no longer pending. */
   onAttributionPropChanged(): void {
+    this.clearProbingTimer();
     if (this.probing) {
       this.probing = false;
     }
@@ -307,6 +366,9 @@ export struct ChainedProxyCard {
       return;
     }
     Promise.resolve().then((): void => {
+      if (this.disposed) {
+        return;
+      }
       const requested: boolean = this.saveRequested;
       this.saveRequested = false;
       if (requested && !this.saving && this.lastError.length === 0
@@ -317,9 +379,22 @@ export struct ChainedProxyCard {
     });
   }
 
-  /** Fires the probe and shows instant local feedback on the same frame. */
+  /**
+   * Fires the probe and shows instant local feedback on the same frame.
+   * A stopped proxy is refused locally (with the flag reset) so the button
+   * never latches on `检测中…`; a running probe auto-clears after 8s.
+   */
   private runAttributionProbe(): void {
+    if (!this.proxyRunning) {
+      this.probing = false;
+      return;
+    }
     this.probing = true;
+    this.clearProbingTimer();
+    this.probingTimer = setTimeout(() => {
+      this.probingTimer = -1;
+      this.probing = false;
+    }, PROBING_TIMEOUT_MS);
     this.onRunAttributionProbe();
   }
 
@@ -337,8 +412,14 @@ export struct ChainedProxyCard {
     this.editSecret = '';
   }
 
+  /** Marks the landing editor as user-owned and drops stale import hints. */
+  private noteLandingEdit(): void {
+    this.landingUserEdited = true;
+    this.quickImportMessage = '';
+  }
+
   /** Builds a config patch from current editor state and emits it. */
-  private emitConfig(): void {
+  private emitConfig(): ChainAdvancedConfig {
     const landing: LandingExitConfig = {
       enabled: true,
       name: this.editName,
@@ -368,6 +449,21 @@ export struct ChainedProxyCard {
       bypassAirportDomains: this.config.bypassAirportDomains
     };
     this.onConfigChange(next);
+    return next;
+  }
+
+  /** Flushes the editor into the host draft, then saves exactly that draft. */
+  private saveNow(): void {
+    // A focused numeric field commits on blur; blur it now so a value typed
+    // <600ms before tapping 保存配置 is not left behind in the draft field.
+    try {
+      this.getUIContext().getFocusController().clearFocus();
+    } catch (err) {
+      // No focused field — nothing to flush.
+    }
+    const next: ChainAdvancedConfig = this.emitConfig();
+    this.saveRequested = true;
+    this.onSave(next);
   }
 
   /** Applies a quick-import draft to the editor fields. */
@@ -379,6 +475,7 @@ export struct ChainedProxyCard {
     this.editUsername = draft.username;
     this.editSecret = draft.secret;
     this.editSni = draft.sni;
+    this.landingUserEdited = true;
   }
 
   private runQuickImport(): void {
@@ -408,8 +505,8 @@ export struct ChainedProxyCard {
 
   /** Secret state of the persisted landing (0 none / 1 draft / 2 encrypted). */
   private landingSecretState(): number {
-    return landingSecretStateOf(this.config.landing.passwordEncrypted,
-      this.config.landing.uuidOrSecretEncrypted);
+    return landingSecretStateOf(this.config.landing.protocol,
+      this.config.landing.passwordEncrypted, this.config.landing.uuidOrSecretEncrypted);
   }
 
   /** `server:port` of the persisted landing (the collapsed summary line). */
@@ -443,6 +540,42 @@ export struct ChainedProxyCard {
   }
 
   /**
+   * Search-filtered, NEAR-first transit candidates (max 80 rendered).
+   * Copies before sorting so the host-owned @Prop array is never mutated.
+   */
+  private visibleTransitCandidates(): Array<ProxyNode> {
+    const search: string = this.transitSearchText.trim().toLowerCase();
+    const filtered: Array<ProxyNode> = [];
+    for (let i = 0; i < this.transitCandidates.length; i++) {
+      const node: ProxyNode = this.transitCandidates[i];
+      if (search.length > 0 && node.name.toLowerCase().indexOf(search) < 0) {
+        continue;
+      }
+      filtered.push(node);
+    }
+    filtered.sort((a: ProxyNode, b: ProxyNode): number => {
+      if (a.regionTier !== b.regionTier) {
+        return a.regionTier - b.regionTier;
+      }
+      const aDelay: number = a.delayMs > 0 ? a.delayMs : 999999;
+      const bDelay: number = b.delayMs > 0 ? b.delayMs : 999999;
+      return aDelay - bDelay;
+    });
+    return filtered.slice(0, TRANSIT_PICKER_LIMIT);
+  }
+
+  /** Caption for the candidate picker ('' when everything is visible). */
+  private transitPickerCaption(): string {
+    const visible: number = this.visibleTransitCandidates().length;
+    if (this.transitSearchText.trim().length === 0
+      && visible >= this.transitCandidates.length) {
+      return '';
+    }
+    return '显示 ' + visible.toString() + ' / ' + this.transitCandidates.length.toString()
+      + ' 个候选 · 按近距离排序';
+  }
+
+  /**
    * Compact one-line landing summary: protocol badge + `server:port` +
    * encryption tag on the left, 修改 ▾ / 收起 ▴ on the right.
    */
@@ -452,8 +585,8 @@ export struct ChainedProxyCard {
       Text(landingProtocolLabel(this.config.landing.protocol))
         .fontSize(10)
         .fontWeight(FontWeight.Medium)
-        .fontColor(ProxyUiColors.primary(isProxyUiDark()))
-        .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
+        .fontColor(ProxyUiColors.primary(this.darkMode))
+        .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
         .borderRadius(6)
         .padding({ left: 6, right: 6, top: 2, bottom: 2 })
         .maxLines(1)
@@ -462,7 +595,7 @@ export struct ChainedProxyCard {
       Text(this.landingAddressText())
         .fontSize(12)
         .fontWeight(FontWeight.Medium)
-        .fontColor(ProxyUiColors.text(isProxyUiDark()))
+        .fontColor(ProxyUiColors.text(this.darkMode))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
@@ -471,8 +604,8 @@ export struct ChainedProxyCard {
         Text('密钥已加密')
           .fontSize(10)
           .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.success(isProxyUiDark()))
-          .backgroundColor(ProxyUiColors.successSoft(isProxyUiDark()))
+          .fontColor(ProxyUiColors.success(this.darkMode))
+          .backgroundColor(ProxyUiColors.successSoft(this.darkMode))
           .borderRadius(6)
           .padding({ left: 6, right: 6, top: 2, bottom: 2 })
           .maxLines(1)
@@ -481,8 +614,8 @@ export struct ChainedProxyCard {
         Text('待保存加密')
           .fontSize(10)
           .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.warn(isProxyUiDark()))
-          .backgroundColor(ProxyUiColors.warnSoft(isProxyUiDark()))
+          .fontColor(ProxyUiColors.warn(this.darkMode))
+          .backgroundColor(ProxyUiColors.warnSoft(this.darkMode))
           .borderRadius(6)
           .padding({ left: 6, right: 6, top: 2, bottom: 2 })
           .maxLines(1)
@@ -492,7 +625,7 @@ export struct ChainedProxyCard {
       Text(this.landingExpanded ? '收起 ▴' : '修改 ▾')
         .fontSize(12)
         .fontWeight(FontWeight.Medium)
-        .fontColor(ProxyUiColors.primary(isProxyUiDark()))
+        .fontColor(ProxyUiColors.primary(this.darkMode))
         .padding({ left: 6, right: 2, top: 4, bottom: 4 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .onClick(() => this.toggleLandingEditor())
@@ -512,20 +645,23 @@ export struct ChainedProxyCard {
           .fontSize(12)
           .height(38)
           .layoutWeight(1)
-          .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
-          .fontColor(ProxyUiColors.text(isProxyUiDark()))
+          .backgroundColor(ProxyUiColors.field(this.darkMode))
+          .fontColor(ProxyUiColors.text(this.darkMode))
           .borderRadius(10)
+          .accessibilityText('粘贴代理链接')
           .onChange((value: string) => {
             this.quickImportText = value;
+            this.quickImportMessage = '';
           })
         Button('解析')
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor('#FFFFFF')
-          .backgroundColor(ProxyUiColors.chipSelected(isProxyUiDark()))
+          .backgroundColor(ProxyUiColors.chipSelected(this.darkMode))
           .borderRadius(8)
           .height(38)
           .width(58)
+          .accessibilityText('解析代理链接')
           .onClick(() => this.runQuickImport())
       }
       .width('100%')
@@ -534,8 +670,8 @@ export struct ChainedProxyCard {
       if (this.quickImportMessage.length > 0) {
         Text(this.quickImportMessage)
           .fontSize(11)
-          .fontColor(this.quickImportOk ? ProxyUiColors.success(isProxyUiDark())
-            : ProxyUiColors.danger(isProxyUiDark()))
+          .fontColor(this.quickImportOk ? ProxyUiColors.success(this.darkMode)
+            : ProxyUiColors.danger(this.darkMode))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
@@ -547,6 +683,7 @@ export struct ChainedProxyCard {
         barHeight: 34,
         segmentFontSize: 12,
         onSelect: (value: string) => {
+          this.noteLandingEdit();
           this.editProtocol = toLandingProtocol(value);
         }
       })
@@ -554,10 +691,12 @@ export struct ChainedProxyCard {
       TextInput({ placeholder: '服务器', text: this.editServer })
         .fontSize(13)
         .height(38)
-        .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
-        .fontColor(ProxyUiColors.text(isProxyUiDark()))
+        .backgroundColor(ProxyUiColors.field(this.darkMode))
+        .fontColor(ProxyUiColors.text(this.darkMode))
         .borderRadius(10)
+        .accessibilityText('落地代理服务器')
         .onChange((value: string) => {
+          this.noteLandingEdit();
           this.editServer = value;
         })
 
@@ -565,10 +704,12 @@ export struct ChainedProxyCard {
         .type(InputType.Number)
         .fontSize(13)
         .height(38)
-        .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
-        .fontColor(ProxyUiColors.text(isProxyUiDark()))
+        .backgroundColor(ProxyUiColors.field(this.darkMode))
+        .fontColor(ProxyUiColors.text(this.darkMode))
         .borderRadius(10)
+        .accessibilityText('落地代理端口')
         .onChange((value: string) => {
+          this.noteLandingEdit();
           this.editPortText = value;
         })
 
@@ -576,10 +717,12 @@ export struct ChainedProxyCard {
         TextInput({ placeholder: '用户名', text: this.editUsername })
           .fontSize(13)
           .height(38)
-          .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
-          .fontColor(ProxyUiColors.text(isProxyUiDark()))
+          .backgroundColor(ProxyUiColors.field(this.darkMode))
+          .fontColor(ProxyUiColors.text(this.darkMode))
           .borderRadius(10)
+          .accessibilityText('落地代理用户名')
           .onChange((value: string) => {
+            this.noteLandingEdit();
             this.editUsername = value;
           })
       }
@@ -588,10 +731,12 @@ export struct ChainedProxyCard {
         .type(InputType.Password)
         .fontSize(13)
         .height(38)
-        .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
-        .fontColor(ProxyUiColors.text(isProxyUiDark()))
+        .backgroundColor(ProxyUiColors.field(this.darkMode))
+        .fontColor(ProxyUiColors.text(this.darkMode))
         .borderRadius(10)
+        .accessibilityText('落地代理密码或 UUID')
         .onChange((value: string) => {
+          this.noteLandingEdit();
           this.editSecret = value;
         })
 
@@ -599,10 +744,12 @@ export struct ChainedProxyCard {
         TextInput({ placeholder: 'SNI', text: this.editSni })
           .fontSize(13)
           .height(38)
-          .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
-          .fontColor(ProxyUiColors.text(isProxyUiDark()))
+          .backgroundColor(ProxyUiColors.field(this.darkMode))
+          .fontColor(ProxyUiColors.text(this.darkMode))
           .borderRadius(10)
+          .accessibilityText('落地代理 SNI')
           .onChange((value: string) => {
+            this.noteLandingEdit();
             this.editSni = value;
           })
       }
@@ -618,7 +765,7 @@ export struct ChainedProxyCard {
       Text('落地代理')
         .fontSize(13)
         .fontWeight(600)
-        .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
+        .fontColor(ProxyUiColors.textSecondary(this.darkMode))
 
       if (this.config.landing.server.length > 0) {
         this.landingSummaryRow()
@@ -626,6 +773,24 @@ export struct ChainedProxyCard {
 
       if (this.landingExpanded || this.config.landing.server.length === 0) {
         this.landingForm()
+      }
+
+      // First-time setup path: the chain is still OFF, so card 2 (and its
+      // 保存配置 button) is hidden — offer a save right here so the user can
+      // persist host:port:user:pass BEFORE enabling the chain.
+      if (!this.chainEnabled) {
+        Button(this.saving ? '保存中…' : '保存落地配置')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#FFFFFF')
+          .backgroundColor(this.saving ? ProxyUiColors.divider(this.darkMode)
+            : ProxyUiColors.chipSelected(this.darkMode))
+          .borderRadius(8)
+          .height(36)
+          .width('100%')
+          .enabled(!this.saving)
+          .accessibilityText(this.saving ? '正在保存落地代理配置' : '保存落地代理配置')
+          .onClick(() => this.saveNow())
       }
     }
     .width('100%')
@@ -639,7 +804,7 @@ export struct ChainedProxyCard {
       Text('中转方式')
         .fontSize(13)
         .fontWeight(600)
-        .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
+        .fontColor(ProxyUiColors.textSecondary(this.darkMode))
 
       SegmentedBar({
         options: TRANSIT_SEGMENTS,
@@ -657,12 +822,23 @@ export struct ChainedProxyCard {
         if (this.transitCandidates.length === 0) {
           Text('暂无可用节点')
             .fontSize(11)
-            .fontColor(ProxyUiColors.textTertiary(isProxyUiDark()))
+            .fontColor(ProxyUiColors.textTertiary(this.darkMode))
             .width('100%')
         } else {
+          TextInput({ placeholder: '搜索中转节点…', text: this.transitSearchText })
+            .fontSize(12)
+            .height(34)
+            .backgroundColor(ProxyUiColors.field(this.darkMode))
+            .fontColor(ProxyUiColors.text(this.darkMode))
+            .borderRadius(9)
+            .accessibilityText('搜索中转节点')
+            .onChange((value: string) => {
+              this.transitSearchText = value;
+            })
+
           Scroll() {
             Row({ space: 6 }) {
-              ForEach(this.transitCandidates.slice(0, 24), (node: ProxyNode) => {
+              ForEach(this.visibleTransitCandidates(), (node: ProxyNode) => {
                 FilterChip({
                   label: node.name,
                   selected: this.config.pinnedTransitNode === node.name,
@@ -671,12 +847,22 @@ export struct ChainedProxyCard {
                     this.emitConfig();
                   }
                 })
-              }, (node: ProxyNode) => node.name)
+              }, (node: ProxyNode) => node.name
+                + (this.config.pinnedTransitNode === node.name ? '_p' : '_i'))
             }
           }
           .scrollable(ScrollDirection.Horizontal)
           .scrollBar(BarState.Off)
           .width('100%')
+
+          if (this.transitPickerCaption().length > 0) {
+            Text(this.transitPickerCaption())
+              .fontSize(10)
+              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+          }
         }
       }
 
@@ -684,8 +870,8 @@ export struct ChainedProxyCard {
         Text(this.attributionPillText())
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
-          .fontColor(attributionColor(this.attribution.status, isProxyUiDark()))
-          .backgroundColor(ProxyUiColors.chipRest(isProxyUiDark()))
+          .fontColor(attributionColor(this.attribution.status, this.darkMode))
+          .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
           .borderRadius(8)
           .padding({ left: 9, right: 9, top: 4, bottom: 4 })
           .width('100%')
@@ -693,48 +879,54 @@ export struct ChainedProxyCard {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
 
+      if (!this.proxyRunning) {
+        Text('代理未运行，启动后才能检测链路')
+          .fontSize(10)
+          .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+
       Row({ space: 8 }) {
         Button(this.saving ? '保存中…' : '保存配置')
           .fontSize(13)
           .fontWeight(FontWeight.Medium)
           .fontColor('#FFFFFF')
-          .backgroundColor(this.saving ? ProxyUiColors.divider(isProxyUiDark())
-            : ProxyUiColors.chipSelected(isProxyUiDark()))
+          .backgroundColor(this.saving ? ProxyUiColors.divider(this.darkMode)
+            : ProxyUiColors.chipSelected(this.darkMode))
           .borderRadius(8)
           .height(36)
           .layoutWeight(1)
           .enabled(!this.saving)
-          .onClick(() => {
-            // Flush every editor field into the host draft first so 保存配置
-            // never persists a stale landing (e.g. an empty server).
-            this.emitConfig();
-            this.saveRequested = true;
-            this.onSave();
-          })
+          .accessibilityText(this.saving ? '正在保存链式代理配置' : '保存链式代理配置')
+          .onClick(() => this.saveNow())
 
         Button(this.probing ? '检测中…' : '链路检测')
           .fontSize(13)
           .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.primary(isProxyUiDark()))
-          .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
+          .fontColor(ProxyUiColors.primary(this.darkMode))
+          .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
           .borderRadius(8)
           .height(36)
           .layoutWeight(1)
-          .enabled(!this.probing)
+          .enabled(!this.probing && this.proxyRunning)
           .stateEffect(true)
+          .accessibilityText(this.probing ? '链路检测中'
+            : (this.proxyRunning ? '开始链路检测' : '代理未运行，无法检测链路'))
           .onClick(() => this.runAttributionProbe())
       }
       .width('100%')
 
       Divider()
-        .color(ProxyUiColors.divider(isProxyUiDark()))
+        .color(ProxyUiColors.divider(this.darkMode))
         .strokeWidth(0.5)
 
       Row() {
         Text(this.advancedExpanded ? '高级参数 ▴' : '高级参数 ▾')
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.primary(isProxyUiDark()))
+          .fontColor(ProxyUiColors.primary(this.darkMode))
         Blank()
       }
       .width('100%')
@@ -750,6 +942,7 @@ export struct ChainedProxyCard {
           label: '跳过证书验证',
           isOn: this.editSkipCertVerify,
           onToggle: (on: boolean) => {
+            this.noteLandingEdit();
             this.editSkipCertVerify = on;
           }
         })
@@ -763,20 +956,14 @@ export struct ChainedProxyCard {
           }
         })
 
-        Row() {
-          Text('机场域名直连')
-            .fontSize(13)
-            .fontColor(ProxyUiColors.text(isProxyUiDark()))
-            .layoutWeight(1)
-          Text('已开启')
-            .fontSize(11)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(ProxyUiColors.success(isProxyUiDark()))
-        }
-        .width('100%')
-        .padding({ top: 4, bottom: 4 })
-        .constraintSize({ minHeight: 40 })
-        .alignItems(VerticalAlign.Center)
+        ToggleRow({
+          label: '机场域名直连',
+          isOn: this.config.bypassAirportDomains,
+          onToggle: (on: boolean) => {
+            this.config.bypassAirportDomains = on;
+            this.emitConfig();
+          }
+        })
 
         NumberFieldRow({
           label: '容灾池大小',
@@ -809,41 +996,65 @@ export struct ChainedProxyCard {
     .width('100%')
     .padding(14)
     .borderRadius(14)
-    .backgroundColor(ProxyUiColors.card(isProxyUiDark()))
-    .border({ width: 0.5, color: ProxyUiColors.divider(isProxyUiDark()) })
+    .backgroundColor(ProxyUiColors.card(this.darkMode))
+    .border({ width: 0.5, color: ProxyUiColors.divider(this.darkMode) })
     .alignItems(HorizontalAlign.Start)
   }
 
   build() {
     Column({ space: 10 }) {
-      // Card 1 — master switch + collapsible landing summary/editor.
+      // Card 1 — master switch + landing summary/editor. The landing editor
+      // stays reachable while the chain is OFF so first-time setup can be
+      // saved before enabling.
       Column({ space: 10 }) {
         Row({ space: 10 }) {
           Text('链式出口')
             .fontSize(14)
             .fontWeight(600)
-            .fontColor(ProxyUiColors.text(isProxyUiDark()))
+            .fontColor(ProxyUiColors.text(this.darkMode))
             .layoutWeight(1)
 
           Toggle({ type: ToggleType.Switch, isOn: this.chainEnabled })
-            .onChange((on: boolean) => this.onChainToggle(on))
+            .enabled(!this.saving)
+            .accessibilityText('链式出口总开关'
+              + (this.chainEnabled ? '，当前开启' : '，当前关闭')
+              + (this.saving ? '，配置保存中' : ''))
+            .onChange((on: boolean) => {
+              // Ignore programmatic echoes; a duplicate toggle would restart
+              // the whole chain a second time.
+              if (on === this.chainEnabled) {
+                return;
+              }
+              this.onChainToggle(on);
+            })
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
 
-        if (this.chainEnabled) {
-          Divider()
-            .color(ProxyUiColors.divider(isProxyUiDark()))
-            .strokeWidth(0.5)
-
-          this.landingSection()
+        if (this.chainEnabled
+          && (this.config.landing.server.length === 0 || this.config.landing.port <= 0)) {
+          Text('⚠ 请先填写落地代理服务器与端口，否则链式出口无法连接')
+            .fontSize(11)
+            .fontColor(ProxyUiColors.warn(this.darkMode))
+            .backgroundColor(ProxyUiColors.warnSoft(this.darkMode))
+            .borderRadius(8)
+            .padding({ left: 9, right: 9, top: 5, bottom: 5 })
+            .width('100%')
+            .maxLines(2)
+            .accessibilityText('警告，落地代理服务器或端口为空')
         }
+
+        Divider()
+          .color(ProxyUiColors.divider(this.darkMode))
+          .strokeWidth(0.5)
+
+        this.landingSection()
       }
       .width('100%')
       .padding(14)
       .borderRadius(14)
-      .backgroundColor(ProxyUiColors.card(isProxyUiDark()))
-      .border({ width: 0.5, color: ProxyUiColors.divider(isProxyUiDark()) })
+      .backgroundColor(ProxyUiColors.card(this.darkMode))
+      .border({ width: 0.5, color: ProxyUiColors.divider(this.darkMode) })
       .alignItems(HorizontalAlign.Start)
       .accessibilityText('链式出口设置卡片')
 

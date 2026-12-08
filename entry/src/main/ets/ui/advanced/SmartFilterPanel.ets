@@ -21,6 +21,7 @@ import {
 } from '../../contracts/ProxyContracts';
 import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
 import {
+  PROXY_UI_DARK_KEY,
   ProxyUiColors,
   isProxyUiDark,
   screeningPercent,
@@ -87,12 +88,13 @@ function regionsEqual(a: Array<string>, b: Array<string>): boolean {
 @Component
 export struct SmartFilterPanel {
   // ---- data ---------------------------------------------------------------
-  @Prop filterConfig: NodeFilterConfig = defaultFilterConfig();
+  @Prop @Watch('onFilterConfigPropChanged') filterConfig: NodeFilterConfig = defaultFilterConfig();
   @Prop progress: ScreeningProgress = defaultProgress();
   @Prop screeningActive: boolean = false;
   @Prop hasPendingResult: boolean = false;
   @Prop lastError: string = '';
   @Prop saving: boolean = false;
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   // ---- callbacks ----------------------------------------------------------
   onStartScreening: () => void = () => {};
@@ -105,12 +107,37 @@ export struct SmartFilterPanel {
   @State private expertExpanded: boolean = false;
   @State multiplierText: string = '';
 
+  /** True while the 倍率上限 field has focus (external sync paused). */
+  private multiplierEditing: boolean = false;
+
   aboutToAppear(): void {
     this.syncFromConfig(this.filterConfig);
   }
 
+  /**
+   * Host config echo arrived (e.g. another card saved): adopt its multiplier
+   * unless the user is mid-edit in that exact field.
+   */
+  private onFilterConfigPropChanged(): void {
+    if (!this.multiplierEditing) {
+      this.syncFromConfig(this.filterConfig);
+    }
+  }
+
   private syncFromConfig(config: NodeFilterConfig): void {
     this.multiplierText = config.maxMultiplier > 0 ? config.maxMultiplier.toString() : '0';
+  }
+
+  /**
+   * A focused numeric field commits on blur; blur it before a save/start so
+   * a value typed moments earlier is not left behind in the draft field.
+   */
+  private flushPendingEdits(): void {
+    try {
+      this.getUIContext().getFocusController().clearFocus();
+    } catch (err) {
+      // No focused field — nothing to flush.
+    }
   }
 
   /**
@@ -222,16 +249,19 @@ export struct SmartFilterPanel {
       Text('智能筛选')
         .fontSize(14)
         .fontWeight(600)
-        .fontColor(ProxyUiColors.text(isProxyUiDark()))
+        .fontColor(ProxyUiColors.text(this.darkMode))
 
       PrimaryButton({
         label: this.screeningActive ? '停止筛选' : '一键智能筛选',
+        // 停止筛选 is destructive: danger tint instead of the primary blue.
+        danger: this.screeningActive,
         onButtonClick: () => {
           if (this.screeningActive) {
             this.onCancelScreening();
           } else {
             // Push the normalized draft first so the pipeline never starts
             // with a legacy `any` ISP filter.
+            this.flushPendingEdits();
             this.emitConfig();
             this.onStartScreening();
           }
@@ -242,10 +272,21 @@ export struct SmartFilterPanel {
         + this.progress.total.toString() + ' · 合格 '
         + this.progress.qualifiedCount.toString())
         .fontSize(11)
-        .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
+        .fontColor(ProxyUiColors.textSecondary(this.darkMode))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .width('100%')
+
+      // Live runner message (phase / per-node status) — never swallowed.
+      if (this.progress.message.length > 0) {
+        Text(this.progress.message)
+          .fontSize(10)
+          .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+          .accessibilityText('筛选进度 ' + this.progress.message)
+      }
 
       Progress({
         value: screeningPercent(this.progress.completed, this.progress.total),
@@ -254,15 +295,15 @@ export struct SmartFilterPanel {
       })
         .width('100%')
         .height(6)
-        .color(ProxyUiColors.primary(isProxyUiDark()))
-        .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
+        .color(ProxyUiColors.primary(this.darkMode))
+        .backgroundColor(ProxyUiColors.field(this.darkMode))
 
       if (this.hasPendingResult) {
         Button('应用筛选结果')
           .fontSize(13)
           .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.primary(isProxyUiDark()))
-          .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
+          .fontColor(ProxyUiColors.primary(this.darkMode))
+          .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
           .borderRadius(8)
           .height(36)
           .width('100%')
@@ -278,9 +319,9 @@ export struct SmartFilterPanel {
     Text(label)
       .fontSize(12)
       .fontWeight(selected ? FontWeight.Medium : FontWeight.Normal)
-      .fontColor(selected ? '#FFFFFF' : ProxyUiColors.chipRestText(isProxyUiDark()))
-      .backgroundColor(selected ? ProxyUiColors.chipSelected(isProxyUiDark())
-        : ProxyUiColors.chipRest(isProxyUiDark()))
+      .fontColor(selected ? '#FFFFFF' : ProxyUiColors.chipRestText(this.darkMode))
+      .backgroundColor(selected ? ProxyUiColors.chipSelected(this.darkMode)
+        : ProxyUiColors.chipRest(this.darkMode))
       .borderRadius(8)
       .height(32)
       .textAlign(TextAlign.Center)
@@ -295,7 +336,7 @@ export struct SmartFilterPanel {
       Text('常用偏好')
         .fontSize(14)
         .fontWeight(600)
-        .fontColor(ProxyUiColors.text(isProxyUiDark()))
+        .fontColor(ProxyUiColors.text(this.darkMode))
 
       ToggleRow({
         label: '过滤无效节点',
@@ -309,7 +350,7 @@ export struct SmartFilterPanel {
       Column({ space: 6 }) {
         Text('地区偏好')
           .fontSize(13)
-          .fontColor(ProxyUiColors.text(isProxyUiDark()))
+          .fontColor(ProxyUiColors.text(this.darkMode))
 
         Row({ space: 8 }) {
           this.prefChip('美区优先',
@@ -337,6 +378,7 @@ export struct SmartFilterPanel {
         label: this.saving ? '保存中…' : '保存偏好',
         isEnabled: !this.saving,
         onButtonClick: () => {
+          this.flushPendingEdits();
           this.emitConfig();
           this.onSave();
         }
@@ -352,9 +394,9 @@ export struct SmartFilterPanel {
       .fontSize(11)
       .fontWeight(this.isRegionBlocked(code) ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.isRegionBlocked(code) ? '#FFFFFF'
-        : ProxyUiColors.chipRestText(isProxyUiDark()))
+        : ProxyUiColors.chipRestText(this.darkMode))
       .backgroundColor(this.isRegionBlocked(code)
-        ? ProxyUiColors.chipSelected(isProxyUiDark()) : ProxyUiColors.chipRest(isProxyUiDark()))
+        ? ProxyUiColors.chipSelected(this.darkMode) : ProxyUiColors.chipRest(this.darkMode))
       .borderRadius(8)
       .height(28)
       .padding({ left: 9, right: 9 })
@@ -370,9 +412,9 @@ export struct SmartFilterPanel {
       .fontWeight(this.isDedupeSelected(value)
         ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.isDedupeSelected(value) ? '#FFFFFF'
-        : ProxyUiColors.chipRestText(isProxyUiDark()))
+        : ProxyUiColors.chipRestText(this.darkMode))
       .backgroundColor(this.isDedupeSelected(value)
-        ? ProxyUiColors.chipSelected(isProxyUiDark()) : ProxyUiColors.chipRest(isProxyUiDark()))
+        ? ProxyUiColors.chipSelected(this.darkMode) : ProxyUiColors.chipRest(this.darkMode))
       .borderRadius(8)
       .height(32)
       .textAlign(TextAlign.Center)
@@ -400,7 +442,7 @@ export struct SmartFilterPanel {
         Text(this.expertExpanded ? '高级参数 ▴' : '高级参数 ▾')
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.primary(isProxyUiDark()))
+          .fontColor(ProxyUiColors.primary(this.darkMode))
         Blank()
       }
       .width('100%')
@@ -412,18 +454,18 @@ export struct SmartFilterPanel {
 
       if (this.expertExpanded) {
         Divider()
-          .color(ProxyUiColors.divider(isProxyUiDark()))
+          .color(ProxyUiColors.divider(this.darkMode))
           .strokeWidth(0.5)
 
         Column({ space: 6 }) {
           Text('屏蔽地区')
             .fontSize(13)
-            .fontColor(ProxyUiColors.text(isProxyUiDark()))
+            .fontColor(ProxyUiColors.text(this.darkMode))
 
           Flex({ wrap: FlexWrap.Wrap }) {
             ForEach(BLOCKED_REGIONS, (code: string) => {
               this.regionChip(code)
-            }, (code: string) => code)
+            }, (code: string) => code + (this.isRegionBlocked(code) ? '_1' : '_0'))
           }
           .width('100%')
         }
@@ -433,12 +475,13 @@ export struct SmartFilterPanel {
         Column({ space: 6 }) {
           Text('去重方式')
             .fontSize(13)
-            .fontColor(ProxyUiColors.text(isProxyUiDark()))
+            .fontColor(ProxyUiColors.text(this.darkMode))
 
           Row({ space: 6 }) {
             ForEach(DEDUPE_CHIPS, (chip: ChipDef) => {
               this.dedupeChip(chip.label, chip.value)
-            }, (chip: ChipDef) => chip.value)
+            }, (chip: ChipDef) => chip.value
+              + (this.isDedupeSelected(chip.value) ? '_1' : '_0'))
           }
           .width('100%')
         }
@@ -448,6 +491,9 @@ export struct SmartFilterPanel {
         NumberFieldRow({
           label: '倍率上限',
           fieldValue: this.multiplierText,
+          onEditingChange: (editing: boolean) => {
+            this.multiplierEditing = editing;
+          },
           onFieldChange: (value: string) => {
             this.multiplierText = value;
             const parsed: number = Number.parseFloat(value);
@@ -461,7 +507,7 @@ export struct SmartFilterPanel {
         Column({ space: 6 }) {
           Text('运营商')
             .fontSize(13)
-            .fontColor(ProxyUiColors.text(isProxyUiDark()))
+            .fontColor(ProxyUiColors.text(this.darkMode))
 
           Flex({ wrap: FlexWrap.Wrap }) {
             ForEach(ISP_CHIPS, (chip: ChipDef) => {
@@ -473,7 +519,8 @@ export struct SmartFilterPanel {
                   this.emitConfig();
                 }
               })
-            }, (chip: ChipDef) => chip.value)
+            }, (chip: ChipDef) => chip.value
+              + (this.isIspSelected(chip.value) ? '_1' : '_0'))
           }
           .width('100%')
         }
@@ -490,13 +537,13 @@ export struct SmartFilterPanel {
         })
 
         Divider()
-          .color(ProxyUiColors.divider(isProxyUiDark()))
+          .color(ProxyUiColors.divider(this.darkMode))
           .strokeWidth(0.5)
 
         Column({ space: 2 }) {
           Text('评分权重')
             .fontSize(13)
-            .fontColor(ProxyUiColors.text(isProxyUiDark()))
+            .fontColor(ProxyUiColors.text(this.darkMode))
 
           this.weightRow('AI', 'ai')
           this.weightRow('IP纯净度', 'ipure')
@@ -523,7 +570,7 @@ export struct SmartFilterPanel {
       .width('100%')
       .padding(14)
       .borderRadius(14)
-      .backgroundColor(ProxyUiColors.card(isProxyUiDark()))
+      .backgroundColor(ProxyUiColors.card(this.darkMode))
       .alignItems(HorizontalAlign.Start)
 
       Column({ space: 10 }) {
@@ -532,7 +579,7 @@ export struct SmartFilterPanel {
       .width('100%')
       .padding(14)
       .borderRadius(14)
-      .backgroundColor(ProxyUiColors.card(isProxyUiDark()))
+      .backgroundColor(ProxyUiColors.card(this.darkMode))
       .alignItems(HorizontalAlign.Start)
 
       Column({ space: 10 }) {
@@ -541,7 +588,7 @@ export struct SmartFilterPanel {
       .width('100%')
       .padding(14)
       .borderRadius(14)
-      .backgroundColor(ProxyUiColors.card(isProxyUiDark()))
+      .backgroundColor(ProxyUiColors.card(this.darkMode))
       .alignItems(HorizontalAlign.Start)
 
       Blank().height(8)

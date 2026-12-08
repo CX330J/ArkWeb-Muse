@@ -2,15 +2,28 @@
  * ProxyUiWidgets.ets — small shared building blocks for the proxy/advanced
  * tabs (Gemini-style clean, pragmatic cards; zero glow gimmicks).
  *
- * All widgets read the dark flag through the single-source `isProxyUiDark()`
- * helper in ProxyUiModels, so they stay in sync with the shell theme without
- * Worker 7 dependencies.
+ * Every widget subscribes to the app-level dark flag through
+ * `@StorageProp(PROXY_UI_DARK_KEY)` (seeded from `isProxyUiDark()`), so a
+ * system theme flip re-renders every tab, sheet and chip immediately instead
+ * of waiting for the next host snapshot.
  */
 
-import { ProxyUiColors, isNeutralStatusColor, isProxyUiDark } from './ProxyUiModels';
+import {
+  PROXY_UI_DARK_KEY,
+  ProxyUiColors,
+  isNeutralStatusColor,
+  isProxyUiDark,
+  readableForegroundOn
+} from './ProxyUiModels';
 
 /** Minimum touch target per HarmonyOS UX guidance. */
 export const MIN_TOUCH_VP: number = 44;
+
+/** Fallback window after which an unconfirmed segment tap reverts (ms). */
+const SEGMENT_OPTIMISTIC_FALLBACK_MS: number = 500;
+
+/** Debounce before a typed numeric field is committed to the host (ms). */
+const NUMBER_FIELD_COMMIT_DEBOUNCE_MS: number = 600;
 
 // ---------------------------------------------------------------------------
 // Chip
@@ -20,16 +33,17 @@ export const MIN_TOUCH_VP: number = 44;
 export struct FilterChip {
   @Prop label: string = '';
   @Prop selected: boolean = false;
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onChipClick: () => void = () => {};
 
   build() {
     Text(this.label)
       .fontSize(12)
       .fontWeight(this.selected ? FontWeight.Medium : FontWeight.Normal)
-      .fontColor(this.selected ? ProxyUiColors.chipSelectedText(isProxyUiDark())
-        : ProxyUiColors.chipRestText(isProxyUiDark()))
-      .backgroundColor(this.selected ? ProxyUiColors.chipSelected(isProxyUiDark())
-        : ProxyUiColors.chipRest(isProxyUiDark()))
+      .fontColor(this.selected ? ProxyUiColors.chipSelectedText(this.darkMode)
+        : ProxyUiColors.chipRestText(this.darkMode))
+      .backgroundColor(this.selected ? ProxyUiColors.chipSelected(this.darkMode)
+        : ProxyUiColors.chipRest(this.darkMode))
       .borderRadius(8)
       .height(30)
       .padding({ left: 11, right: 11 })
@@ -72,6 +86,7 @@ export struct SegmentedBar {
   @Prop barHeight: number = 36;
   @Prop segmentFontSize: number = 12;
   @Prop neutralActive: boolean = false;
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onSelect: (value: string) => void = (value: string): void => {
   };
 
@@ -82,8 +97,26 @@ export struct SegmentedBar {
    */
   @State private optimisticValue: string = '';
 
+  /**
+   * Fallback timer: if the host rejects (or never echoes) the tap, the
+   * optimistic highlight must not stay stuck on the wrong segment.
+   */
+  private fallbackTimer: number = -1;
+
+  aboutToDisappear(): void {
+    this.clearFallbackTimer();
+  }
+
+  private clearFallbackTimer(): void {
+    if (this.fallbackTimer !== -1) {
+      clearTimeout(this.fallbackTimer);
+      this.fallbackTimer = -1;
+    }
+  }
+
   /** Host prop arrived → adopt it as the new truth. */
   private onSelectedPropChanged(): void {
+    this.clearFallbackTimer();
     this.optimisticValue = this.selectedValue;
   }
 
@@ -98,6 +131,13 @@ export struct SegmentedBar {
     }
     this.optimisticValue = value;
     this.onSelect(value);
+    // The host is expected to echo selectedValue; if it does not, revert to
+    // the last accepted value after a short grace period.
+    this.clearFallbackTimer();
+    this.fallbackTimer = setTimeout(() => {
+      this.fallbackTimer = -1;
+      this.optimisticValue = '';
+    }, SEGMENT_OPTIMISTIC_FALLBACK_MS);
   }
 
   private segmentHeight(): number {
@@ -105,7 +145,7 @@ export struct SegmentedBar {
   }
 
   private trackColor(): string {
-    if (isProxyUiDark()) {
+    if (this.darkMode) {
       return '#15181D';
     }
     // Navigation switchers sit on a slightly cooler track than the
@@ -115,21 +155,21 @@ export struct SegmentedBar {
 
   private activeBackground(): string {
     if (this.neutralActive) {
-      return isProxyUiDark() ? '#272D38' : '#FFFFFF';
+      return this.darkMode ? '#272D38' : '#FFFFFF';
     }
-    return ProxyUiColors.chipSelected(isProxyUiDark());
+    return ProxyUiColors.chipSelected(this.darkMode);
   }
 
   private activeTextColor(): string {
     if (this.neutralActive) {
-      return ProxyUiColors.text(isProxyUiDark());
+      return ProxyUiColors.text(this.darkMode);
     }
     return '#FFFFFF';
   }
 
   /** Subtle elevated-thumb shadow for neutral nav pills in light mode only. */
   private segmentShadow(isActive: boolean): ShadowOptions {
-    if (!isActive || !this.neutralActive || isProxyUiDark()) {
+    if (!isActive || !this.neutralActive || this.darkMode) {
       return { radius: 0, color: '#00000000' };
     }
     return { radius: 6, color: '#14000000', offsetX: 0, offsetY: 2 };
@@ -143,7 +183,7 @@ export struct SegmentedBar {
           .fontWeight(this.effectiveSelected() === option.value
             ? FontWeight.Medium : FontWeight.Normal)
           .fontColor(this.effectiveSelected() === option.value ? this.activeTextColor()
-            : ProxyUiColors.textSecondary(isProxyUiDark()))
+            : ProxyUiColors.textSecondary(this.darkMode))
           .backgroundColor(this.effectiveSelected() === option.value
             ? this.activeBackground() : Color.Transparent)
           .borderRadius(8)
@@ -180,6 +220,7 @@ export struct StatusPill {
   @Prop solid: boolean = false;
   /** Force the calm neutral treatment (idle / stopped / untested). */
   @Prop neutral: boolean = false;
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   private isNeutral(): boolean {
     return this.neutral || isNeutralStatusColor(this.dotColor);
@@ -188,9 +229,18 @@ export struct StatusPill {
   private neutralSurfaceColor(): string {
     // Delay pills sit on a slightly cooler neutral than idle state pills.
     if (this.text === '未测速') {
-      return ProxyUiColors.neutralSurfaceAlt(isProxyUiDark());
+      return ProxyUiColors.neutralSurfaceAlt(this.darkMode);
     }
-    return ProxyUiColors.neutralSurface(isProxyUiDark());
+    return ProxyUiColors.neutralSurface(this.darkMode);
+  }
+
+  /**
+   * Solid pills paint the dot color as their fill; the dot and label must
+   * flip to a readable ink (near-black on bright dark-mode green / amber,
+   * white on darker fills) so contrast stays >= 4.5:1 in both themes.
+   */
+  private solidForeground(): string {
+    return readableForegroundOn(this.dotColor);
   }
 
   build() {
@@ -198,15 +248,13 @@ export struct StatusPill {
       Circle()
         .width(8)
         .height(8)
-        // Solid pills use the dot color as their background, so the dot
-        // itself must flip to white or it vanishes into the pill.
-        .fill(this.isNeutral() ? ProxyUiColors.neutralDot(isProxyUiDark())
-          : (this.solid ? '#FFFFFF' : this.dotColor))
+        .fill(this.isNeutral() ? ProxyUiColors.neutralDot(this.darkMode)
+          : (this.solid ? this.solidForeground() : this.dotColor))
       Text(this.text)
         .fontSize(11)
         .fontWeight(FontWeight.Medium)
-        .fontColor(this.isNeutral() ? ProxyUiColors.neutralText(isProxyUiDark())
-          : (this.solid ? '#FFFFFF' : this.dotColor))
+        .fontColor(this.isNeutral() ? ProxyUiColors.neutralText(this.darkMode)
+          : (this.solid ? this.solidForeground() : this.dotColor))
     }
     .padding({ left: 9, right: 9, top: 3, bottom: 3 })
     .borderRadius(8)
@@ -226,17 +274,18 @@ export struct SettingRow {
   @Prop label: string = '';
   @Prop hint: string = '';
   @Prop hintColor: string = '';
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   build() {
     Column() {
       Text(this.label)
         .fontSize(13)
-        .fontColor(ProxyUiColors.text(isProxyUiDark()))
+        .fontColor(ProxyUiColors.text(this.darkMode))
       if (this.hint.length > 0) {
         Text(this.hint)
           .fontSize(11)
           .fontColor(this.hintColor.length > 0 ? this.hintColor
-            : ProxyUiColors.textTertiary(isProxyUiDark()))
+            : ProxyUiColors.textTertiary(this.darkMode))
           .margin({ top: 2 })
       }
     }
@@ -251,6 +300,7 @@ export struct ToggleRow {
   @Prop label: string = '';
   @Prop hint: string = '';
   @Prop isOn: boolean = false;
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onToggle: (on: boolean) => void = () => {};
 
   build() {
@@ -258,11 +308,11 @@ export struct ToggleRow {
       Column() {
         Text(this.label)
           .fontSize(13)
-          .fontColor(ProxyUiColors.text(isProxyUiDark()))
+          .fontColor(ProxyUiColors.text(this.darkMode))
         if (this.hint.length > 0) {
           Text(this.hint)
             .fontSize(11)
-            .fontColor(ProxyUiColors.textTertiary(isProxyUiDark()))
+            .fontColor(ProxyUiColors.textTertiary(this.darkMode))
             .margin({ top: 2 })
         }
       }
@@ -271,7 +321,13 @@ export struct ToggleRow {
 
       Toggle({ type: ToggleType.Switch, isOn: this.isOn })
         .accessibilityText(this.label + (this.isOn ? '，当前开启' : '，当前关闭'))
-        .onChange((on: boolean) => this.onToggle(on))
+        .onChange((on: boolean) => {
+          // Programmatic prop echoes must never re-fire the host callback.
+          if (on === this.isOn) {
+            return;
+          }
+          this.onToggle(on);
+        })
     }
     .width('100%')
     .padding({ top: 4, bottom: 4 })
@@ -283,39 +339,118 @@ export struct ToggleRow {
 // Numeric field row (TextInput.Number with a caption)
 // ---------------------------------------------------------------------------
 
+/**
+ * Numeric input that owns a local draft string.
+ *
+ * The host's clamped value is echoed back through `fieldValue`, but the field
+ * only adopts it while unfocused — so typing `''`, `'1'`, `'12'` never gets
+ * rewritten mid-keystroke, and the host is only notified on submit, blur or
+ * a short debounce instead of on every key. The host remains the source of
+ * truth: an invalid/empty draft snaps back to `fieldValue` on commit.
+ */
 @Component
 export struct NumberFieldRow {
   @Prop label: string = '';
   @Prop hint: string = '';
-  @Prop fieldValue: string = '';
+  @Prop @Watch('onFieldValueChanged') fieldValue: string = '';
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onFieldChange: (value: string) => void = () => {};
+  /** Optional focus transition hook (lets hosts pause external re-sync). */
+  onEditingChange: (editing: boolean) => void = () => {};
+
+  @State private draftText: string = '';
+
+  private editing: boolean = false;
+  private commitTimer: number = -1;
+  private disposed: boolean = false;
+
+  aboutToAppear(): void {
+    this.draftText = this.fieldValue;
+  }
+
+  aboutToDisappear(): void {
+    this.disposed = true;
+    this.clearCommitTimer();
+  }
+
+  /** External value changed → adopt it only when the user is not typing. */
+  private onFieldValueChanged(): void {
+    if (!this.editing) {
+      this.draftText = this.fieldValue;
+    }
+  }
+
+  private clearCommitTimer(): void {
+    if (this.commitTimer !== -1) {
+      clearTimeout(this.commitTimer);
+      this.commitTimer = -1;
+    }
+  }
+
+  /** Commits the current draft (empty input snaps back to the host value). */
+  private commitDraft(): void {
+    this.clearCommitTimer();
+    if (this.disposed) {
+      return;
+    }
+    const trimmed: string = this.draftText.trim();
+    if (trimmed.length === 0) {
+      this.draftText = this.fieldValue;
+      return;
+    }
+    this.onFieldChange(trimmed);
+  }
+
+  private scheduleCommit(): void {
+    this.clearCommitTimer();
+    this.commitTimer = setTimeout(() => {
+      this.commitTimer = -1;
+      this.commitDraft();
+    }, NUMBER_FIELD_COMMIT_DEBOUNCE_MS);
+  }
 
   build() {
     Row() {
       Column() {
         Text(this.label)
           .fontSize(13)
-          .fontColor(ProxyUiColors.text(isProxyUiDark()))
+          .fontColor(ProxyUiColors.text(this.darkMode))
         if (this.hint.length > 0) {
           Text(this.hint)
             .fontSize(11)
-            .fontColor(ProxyUiColors.textTertiary(isProxyUiDark()))
+            .fontColor(ProxyUiColors.textTertiary(this.darkMode))
             .margin({ top: 2 })
         }
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
 
-      TextInput({ text: this.fieldValue, placeholder: '0' })
+      TextInput({ text: this.draftText, placeholder: '0' })
         .type(InputType.Number)
         .width(88)
         .height(36)
         .fontSize(13)
         .textAlign(TextAlign.Center)
-        .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
-        .fontColor(ProxyUiColors.text(isProxyUiDark()))
+        .backgroundColor(ProxyUiColors.field(this.darkMode))
+        .fontColor(ProxyUiColors.text(this.darkMode))
         .borderRadius(8)
-        .onChange((value: string) => this.onFieldChange(value))
+        .accessibilityText(this.label + '数值输入框')
+        .onChange((value: string) => {
+          // Empty input is a legal transient draft; commit is deferred.
+          this.draftText = value;
+          this.scheduleCommit();
+        })
+        .onSubmit(() => {
+          this.commitDraft();
+        })
+        .onEditChange((isEditing: boolean) => {
+          const wasEditing: boolean = this.editing;
+          this.editing = isEditing;
+          if (wasEditing && !isEditing) {
+            this.commitDraft();
+          }
+          this.onEditingChange(isEditing);
+        })
     }
     .width('100%')
     .padding({ top: 4, bottom: 4 })
@@ -327,44 +462,73 @@ export struct NumberFieldRow {
 // Weight slider row with live normalized percentage
 // ---------------------------------------------------------------------------
 
+/**
+ * Slider row that keeps a local thumb value while the finger is down and
+ * only publishes the settled value on release / click. Re-emitting the host
+ * value on every `Moving` frame used to fight the gesture and jitter the
+ * thumb; the host draft still updates once per drag.
+ */
 @Component
 export struct WeightSliderRow {
   @Prop label: string = '';
-  @Prop weightValue: number = 0;
+  @Prop @Watch('onWeightValueChanged') weightValue: number = 0;
   @Prop normalizedPct: number = 0;
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onWeightChange: (value: number) => void = () => {};
+
+  @State private dragValue: number = 0;
+
+  private dragging: boolean = false;
+
+  aboutToAppear(): void {
+    this.dragValue = this.weightValue;
+  }
+
+  /** Host value changed → adopt unless the user is actively dragging. */
+  private onWeightValueChanged(): void {
+    if (!this.dragging) {
+      this.dragValue = this.weightValue;
+    }
+  }
 
   build() {
     Column() {
       Row() {
         Text(this.label)
           .fontSize(13)
-          .fontColor(ProxyUiColors.text(isProxyUiDark()))
+          .fontColor(ProxyUiColors.text(this.darkMode))
           .layoutWeight(1)
-        Text(this.weightValue.toString() + ' → ' + this.normalizedPct.toString() + '%')
+        Text(this.dragValue.toString() + ' → ' + this.normalizedPct.toString() + '%')
           .fontSize(11)
-          .fontColor(ProxyUiColors.primary(isProxyUiDark()))
+          .fontColor(ProxyUiColors.primary(this.darkMode))
           .fontWeight(FontWeight.Medium)
       }
       .width('100%')
 
       Slider({
-        value: this.weightValue,
+        value: this.dragValue,
         min: 0,
         max: 100,
         step: 1,
         style: SliderStyle.OutSet
       })
         .width('100%')
-        .trackColor(ProxyUiColors.field(isProxyUiDark()))
-        .selectedColor(ProxyUiColors.primary(isProxyUiDark()))
-        .blockColor(ProxyUiColors.primary(isProxyUiDark()))
+        .trackColor(ProxyUiColors.field(this.darkMode))
+        .selectedColor(ProxyUiColors.primary(this.darkMode))
+        .blockColor(ProxyUiColors.primary(this.darkMode))
         .constraintSize({ minHeight: MIN_TOUCH_VP })
         .onChange((value: number, mode: SliderChangeMode) => {
+          const rounded: number = Math.round(value);
+          if (mode === SliderChangeMode.Moving) {
+            // Track the finger locally; the host is not spammed per frame.
+            this.dragging = true;
+            this.dragValue = rounded;
+            return;
+          }
           if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
-            this.onWeightChange(Math.round(value));
-          } else if (mode === SliderChangeMode.Moving) {
-            this.onWeightChange(Math.round(value));
+            this.dragging = false;
+            this.dragValue = rounded;
+            this.onWeightChange(rounded);
           }
         })
     }
@@ -381,15 +545,36 @@ export struct WeightSliderRow {
 export struct PrimaryButton {
   @Prop label: string = '';
   @Prop isEnabled: boolean = true;
+  /** Optional destructive styling (e.g. 停止筛选). */
+  @Prop danger: boolean = false;
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onButtonClick: () => void = () => {};
+
+  private resolvedBackgroundColor(): string {
+    if (!this.isEnabled) {
+      return ProxyUiColors.divider(this.darkMode);
+    }
+    return this.danger ? ProxyUiColors.danger(this.darkMode)
+      : ProxyUiColors.chipSelected(this.darkMode);
+  }
+
+  private resolvedForegroundColor(): string {
+    if (!this.isEnabled) {
+      // Readable muted ink — never white-on-light-gray.
+      return ProxyUiColors.textSecondary(this.darkMode);
+    }
+    if (this.danger) {
+      return readableForegroundOn(ProxyUiColors.danger(this.darkMode));
+    }
+    return '#FFFFFF';
+  }
 
   build() {
     Button(this.label)
       .fontSize(13)
       .fontWeight(FontWeight.Medium)
-      .fontColor('#FFFFFF')
-      .backgroundColor(this.isEnabled ? ProxyUiColors.chipSelected(isProxyUiDark())
-        : ProxyUiColors.divider(isProxyUiDark()))
+      .fontColor(this.resolvedForegroundColor())
+      .backgroundColor(this.resolvedBackgroundColor())
       .borderRadius(8)
       .height(36)
       .width('100%')
@@ -403,14 +588,15 @@ export struct PrimaryButton {
 export struct GhostButton {
   @Prop label: string = '';
   @Prop isEnabled: boolean = true;
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onButtonClick: () => void = () => {};
 
   build() {
     Button(this.label)
       .fontSize(12)
       .fontWeight(FontWeight.Medium)
-      .fontColor(ProxyUiColors.primary(isProxyUiDark()))
-      .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
+      .fontColor(ProxyUiColors.primary(this.darkMode))
+      .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
       .borderRadius(8)
       .height(32)
       .constraintSize({ minWidth: 32 })
@@ -424,14 +610,15 @@ export struct GhostButton {
 @Component
 export struct DangerGhostButton {
   @Prop label: string = '';
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onButtonClick: () => void = () => {};
 
   build() {
     Button(this.label)
       .fontSize(12)
       .fontWeight(FontWeight.Medium)
-      .fontColor(ProxyUiColors.danger(isProxyUiDark()))
-      .backgroundColor(ProxyUiColors.dangerSoft(isProxyUiDark()))
+      .fontColor(ProxyUiColors.danger(this.darkMode))
+      .backgroundColor(ProxyUiColors.dangerSoft(this.darkMode))
       .borderRadius(8)
       .height(32)
       .constraintSize({ minWidth: 32 })
@@ -447,21 +634,22 @@ export struct DangerGhostButton {
 @Component
 export struct ErrorBanner {
   @Prop message: string = '';
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   build() {
     Row({ space: 8 }) {
       Text('!')
         .fontSize(13)
         .fontWeight(FontWeight.Bold)
-        .fontColor(ProxyUiColors.danger(isProxyUiDark()))
+        .fontColor(ProxyUiColors.danger(this.darkMode))
         .width(20)
         .height(20)
         .borderRadius(10)
-        .backgroundColor(ProxyUiColors.dangerSoft(isProxyUiDark()))
+        .backgroundColor(ProxyUiColors.dangerSoft(this.darkMode))
         .textAlign(TextAlign.Center)
       Text(this.message)
         .fontSize(12)
-        .fontColor(ProxyUiColors.danger(isProxyUiDark()))
+        .fontColor(ProxyUiColors.danger(this.darkMode))
         .layoutWeight(1)
         .maxLines(3)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -469,7 +657,7 @@ export struct ErrorBanner {
     .width('100%')
     .padding(10)
     .borderRadius(10)
-    .backgroundColor(ProxyUiColors.dangerSoft(isProxyUiDark()))
+    .backgroundColor(ProxyUiColors.dangerSoft(this.darkMode))
     .alignItems(VerticalAlign.Center)
   }
 }

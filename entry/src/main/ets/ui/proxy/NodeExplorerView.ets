@@ -30,6 +30,7 @@ import {
   RegionTier
 } from '../../contracts/ProxyContracts';
 import {
+  PROXY_UI_DARK_KEY,
   ProxyUiColors,
   formatDelayText,
   isProxyUiDark,
@@ -156,6 +157,34 @@ function sortDelayKey(node: ProxyNode): number {
 }
 
 /**
+ * True when a node row represents the live exit — including chained display
+ * names such as `Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`, where
+ * the node itself is one ` | `-separated segment of the composite label.
+ * A plain substring test is deliberately avoided (`AWS日本1` must not match
+ * `AWS-JP10`).
+ */
+export function isNodeMatchingActive(nodeName: string, activeNodeName: string): boolean {
+  const node: string = nodeName.trim();
+  const active: string = activeNodeName.trim();
+  if (node.length === 0 || active.length === 0) {
+    return false;
+  }
+  if (node === active) {
+    return true;
+  }
+  if (active.indexOf('|') < 0) {
+    return false;
+  }
+  const segments: Array<string> = active.split('|');
+  for (let i = 0; i < segments.length; i++) {
+    if (segments[i].trim() === node) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Sorts in place following MainWindow.xaml.cs semantics:
  *   ipure  → purity desc (missing = -1), then name
  *   ipcece → purity desc (missing = -1), then name
@@ -175,8 +204,8 @@ function applyNodeSort(rows: Array<ProxyNode>, sortMode: NodeSortMode,
   }
   if (sortMode === NodeSortMode.CURRENT) {
     rows.sort((a: ProxyNode, b: ProxyNode) => {
-      const aActive: number = a.name === activeNodeName ? 1 : 0;
-      const bActive: number = b.name === activeNodeName ? 1 : 0;
+      const aActive: number = isNodeMatchingActive(a.name, activeNodeName) ? 1 : 0;
+      const bActive: number = isNodeMatchingActive(b.name, activeNodeName) ? 1 : 0;
       if (aActive !== bActive) {
         return bActive - aActive;
       }
@@ -332,11 +361,21 @@ export class NodeExplorerDataSource implements IDataSource {
 @Component
 export struct NodeExplorerView {
   // ---- data ---------------------------------------------------------------
-  @Prop @Watch('rebuildDataSource') nodes: Array<ProxyNode> = [];
-  @Prop @Watch('rebuildDataSource') activeNodeName: string = '';
-  @Prop @Watch('rebuildDataSource') purityEntries: Array<NodePurityEntry> = [];
+  // Data updates preserve the current paginated window; only filter changes
+  // reset it (a live delay refresh must never yank the user back to row 40).
+  @Prop @Watch('onDataChanged') nodes: Array<ProxyNode> = [];
+  @Prop @Watch('onDataChanged') activeNodeName: string = '';
+  @Prop @Watch('onDataChanged') purityEntries: Array<NodePurityEntry> = [];
   /** Name of the node whose single-node probe is in flight ('' = none). */
   @Prop pingingNodeName: string = '';
+  /**
+   * Live chained-pool membership (exact node names). When non-empty and
+   * `isChainedMode` is true, eligible rows get a `链式池` badge and the rest
+   * a subtle `池外` marker. Optional — existing hosts compile unchanged.
+   */
+  @Prop chainedEligibleNames: Array<string> = [];
+  @Prop isChainedMode: boolean = false;
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   // ---- callbacks ----------------------------------------------------------
   onSelectNode: (nodeName: string) => void = () => {};
@@ -344,10 +383,10 @@ export struct NodeExplorerView {
 
   // ---- filter state -------------------------------------------------------
   @State searchText: string = '';
-  @State @Watch('rebuildDataSource') debouncedSearch: string = '';
-  @State @Watch('rebuildDataSource') countryKey: string = 'all';
-  @State @Watch('rebuildDataSource') availableOnly: boolean = false;
-  @State @Watch('rebuildDataSource') sortMode: NodeSortMode = NodeSortMode.SCORE;
+  @State @Watch('onFilterChanged') debouncedSearch: string = '';
+  @State @Watch('onFilterChanged') countryKey: string = 'all';
+  @State @Watch('onFilterChanged') availableOnly: boolean = false;
+  @State @Watch('onFilterChanged') sortMode: NodeSortMode = NodeSortMode.SCORE;
   /** Row count after filtering, mirrored from the data source for the empty state. */
   @State resultCount: number = 0;
   /** Number of rows currently rendered (grows by NODE_PAGE_STEP on demand). */
@@ -369,7 +408,7 @@ export struct NodeExplorerView {
   private searchDebounceTimer: number = -1;
 
   aboutToAppear(): void {
-    this.rebuildDataSource();
+    this.rebuildDataSource(true);
   }
 
   aboutToDisappear(): void {
@@ -391,19 +430,40 @@ export struct NodeExplorerView {
     }, SEARCH_DEBOUNCE_MS);
   }
 
+  /** Filter/search/sort changed → rebuild and restart from the first page. */
+  private onFilterChanged(): void {
+    this.rebuildDataSource(true);
+  }
+
+  /**
+   * Node data / active node / purity snapshot changed → rebuild but KEEP the
+   * user's expanded window (clamped only when the result set shrank below
+   * it), so live delay refreshes never collapse the list under the finger.
+   */
+  private onDataChanged(): void {
+    this.rebuildDataSource(false);
+  }
+
   /**
    * Single rebuild path: filters + sorts OFF the scroll frame, swaps the
-   * data source snapshot, refreshes the purity chip lookup and resets the
-   * paginated window so a new filter/search always starts from the top.
+   * data source snapshot, refreshes the purity chip lookup and either resets
+   * or preserves the paginated window.
    */
-  private rebuildDataSource(): void {
+  private rebuildDataSource(resetWindow: boolean): void {
     this.purityByName = buildPurityScoreMap(this.purityEntries);
     const rows: Array<ProxyNode> = filterAndSortNodes(this.nodes, this.purityEntries,
       this.countryKey, this.debouncedSearch, this.availableOnly, this.sortMode,
       this.activeNodeName, NODE_LIST_MAX_COUNT);
     this.dataSource.replaceAll(rows);
     this.resultCount = rows.length;
-    this.visibleCount = NODE_PAGE_INITIAL;
+    if (resetWindow) {
+      this.visibleCount = NODE_PAGE_INITIAL;
+      return;
+    }
+    if (this.visibleCount > rows.length) {
+      // Keep at least one page so a later data arrival still renders rows.
+      this.visibleCount = Math.max(NODE_PAGE_INITIAL, rows.length);
+    }
   }
 
   /** Grows the rendered window by NODE_PAGE_STEP rows (capped at resultCount). */
@@ -417,15 +477,30 @@ export struct NodeExplorerView {
     return purityScoreOf(this.purityByName, nodeName);
   }
 
+  /** True when this row is the live exit (plain or chained composite name). */
+  private isRowActive(nodeName: string): boolean {
+    return isNodeMatchingActive(nodeName, this.activeNodeName);
+  }
+
+  /** True when the chained-pool badges are meaningful for this snapshot. */
+  private showPoolBadges(): boolean {
+    return this.isChainedMode && this.chainedEligibleNames.length > 0;
+  }
+
+  /** True when the node belongs to the live chained (Webshare) pool. */
+  private isChainedEligible(nodeName: string): boolean {
+    return this.chainedEligibleNames.indexOf(nodeName) >= 0;
+  }
+
   @Builder
   regionPill(bucket: CountryBucket) {
     Text(bucket.label)
       .fontSize(12)
       .fontWeight(this.countryKey === bucket.key ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.countryKey === bucket.key ? '#FFFFFF'
-        : ProxyUiColors.chipRestText(isProxyUiDark()))
+        : ProxyUiColors.chipRestText(this.darkMode))
       .backgroundColor(this.countryKey === bucket.key
-        ? ProxyUiColors.chipSelected(isProxyUiDark()) : ProxyUiColors.chipRest(isProxyUiDark()))
+        ? ProxyUiColors.chipSelected(this.darkMode) : ProxyUiColors.chipRest(this.darkMode))
       .borderRadius(8)
       .height(30)
       .padding({ left: 12, right: 12 })
@@ -461,27 +536,52 @@ export struct NodeExplorerView {
               Text(node.regionCode.length > 0 ? node.regionCode : '🌍')
                 .fontSize(11)
                 .fontWeight(FontWeight.Bold)
-                .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
-                .backgroundColor(ProxyUiColors.chipRest(isProxyUiDark()))
+                .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+                .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
                 .borderRadius(5)
                 .padding({ left: 5, right: 5, top: 1, bottom: 1 })
             }
             Text(node.name)
               .fontSize(14)
               .fontWeight(FontWeight.Medium)
-              .fontColor(ProxyUiColors.text(isProxyUiDark()))
+              // Pool-ineligible rows are gently dimmed while a chained pool
+              // is live, so the 60 usable nodes read at a glance.
+              .fontColor(this.showPoolBadges() && !this.isChainedEligible(node.name)
+                ? ProxyUiColors.textTertiary(this.darkMode)
+                : ProxyUiColors.text(this.darkMode))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
           }
           .width('100%')
 
-          Text(nodeSubTagText(node.type, node.multiplier === undefined ? 0 : node.multiplier,
-            node.ispTag === undefined ? '' : node.ispTag, node.isNativeTag))
-            .fontSize(11)
-            .fontColor(ProxyUiColors.textTertiary(isProxyUiDark()))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Row({ space: 6 }) {
+            if (this.showPoolBadges()) {
+              Text(this.isChainedEligible(node.name) ? '链式池' : '池外')
+                .fontSize(10)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.isChainedEligible(node.name)
+                  ? ProxyUiColors.success(this.darkMode)
+                  : ProxyUiColors.textTertiary(this.darkMode))
+                .backgroundColor(this.isChainedEligible(node.name)
+                  ? ProxyUiColors.successSoft(this.darkMode)
+                  : ProxyUiColors.chipRest(this.darkMode))
+                .borderRadius(5)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                .maxLines(1)
+                .accessibilityText(this.isChainedEligible(node.name)
+                  ? '属于当前链式节点池' : '不在当前链式节点池')
+            }
+            Text(nodeSubTagText(node.type, node.multiplier === undefined ? 0 : node.multiplier,
+              node.ispTag === undefined ? '' : node.ispTag, node.isNativeTag))
+              .fontSize(11)
+              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -493,8 +593,8 @@ export struct NodeExplorerView {
               .fontSize(11)
               .fontWeight(FontWeight.Medium)
               .fontColor(this.purityFor(node.name) >= 70
-                ? ProxyUiColors.success(isProxyUiDark()) : ProxyUiColors.warn(isProxyUiDark()))
-              .backgroundColor(ProxyUiColors.chipRest(isProxyUiDark()))
+                ? ProxyUiColors.success(this.darkMode) : ProxyUiColors.warn(this.darkMode))
+              .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
               .borderRadius(8)
               .padding({ left: 6, right: 6, top: 2, bottom: 2 })
           }
@@ -503,24 +603,25 @@ export struct NodeExplorerView {
             Circle()
               .width(6)
               .height(6)
-              .fill(latencyDotColor(node.delayMs))
+              .fill(latencyDotColor(node.delayMs, this.darkMode))
             Text(nodeDelayText(node.delayMs))
               .fontSize(11)
               .fontWeight(FontWeight.Medium)
-              .fontColor(node.delayMs > 0 ? ProxyUiColors.textSecondary(isProxyUiDark())
-                : ProxyUiColors.textTertiary(isProxyUiDark()))
+              .fontColor(node.delayMs > 0 ? ProxyUiColors.textSecondary(this.darkMode)
+                : (node.delayMs === 0 ? ProxyUiColors.danger(this.darkMode)
+                  : ProxyUiColors.textTertiary(this.darkMode)))
               .maxLines(1)
           }
           .padding({ left: 7, right: 7, top: 3, bottom: 3 })
           .borderRadius(8)
-          .backgroundColor(ProxyUiColors.chipRest(isProxyUiDark()))
+          .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
           .alignItems(VerticalAlign.Center)
 
-          if (node.name === this.activeNodeName) {
+          if (this.isRowActive(node.name)) {
             Text('✓')
               .fontSize(14)
               .fontWeight(FontWeight.Bold)
-              .fontColor(ProxyUiColors.success(isProxyUiDark()))
+              .fontColor(ProxyUiColors.success(this.darkMode))
               .width(18)
           }
         }
@@ -530,15 +631,15 @@ export struct NodeExplorerView {
       .alignItems(VerticalAlign.Center)
       .onClick(() => this.onSelectNode(node.name))
       .accessibilityText('节点 ' + node.name + '，延迟 ' + nodeDelayText(node.delayMs)
-        + (node.name === this.activeNodeName ? '，当前出口，点按查看' : '，点按选择'))
+        + (this.isRowActive(node.name) ? '，当前出口，点按查看' : '，点按选择'))
 
       // Right-most: dedicated speed-test button. Always visible — including on
       // the active node — so the user can re-probe the current exit.
       Button(this.pingingNodeName === node.name ? '…' : '测')
         .fontSize(12)
         .fontWeight(FontWeight.Medium)
-        .fontColor(ProxyUiColors.primary(isProxyUiDark()))
-        .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
+        .fontColor(ProxyUiColors.primary(this.darkMode))
+        .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
         .borderRadius(8)
         .width(40)
         .height(30)
@@ -555,12 +656,12 @@ export struct NodeExplorerView {
     .padding({ left: 10, right: 8, top: 8, bottom: 8 })
     .alignItems(VerticalAlign.Center)
     .borderRadius(10)
-    .backgroundColor(node.name === this.activeNodeName
-      ? ProxyUiColors.primarySoft(isProxyUiDark()) : ProxyUiColors.field(isProxyUiDark()))
+    .backgroundColor(this.isRowActive(node.name)
+      ? ProxyUiColors.primarySoft(this.darkMode) : ProxyUiColors.field(this.darkMode))
     .border({
-      width: node.name === this.activeNodeName ? 1 : 0.5,
-      color: node.name === this.activeNodeName
-        ? ProxyUiColors.primary(isProxyUiDark()) : ProxyUiColors.divider(isProxyUiDark())
+      width: this.isRowActive(node.name) ? 1 : 0.5,
+      color: this.isRowActive(node.name)
+        ? ProxyUiColors.primary(this.darkMode) : ProxyUiColors.divider(this.darkMode)
     })
   }
 
@@ -572,11 +673,11 @@ export struct NodeExplorerView {
         Text('节点浏览器')
           .fontSize(13)
           .fontWeight(600)
-          .fontColor(ProxyUiColors.text(isProxyUiDark()))
+          .fontColor(ProxyUiColors.text(this.darkMode))
           .layoutWeight(1)
         Text('仅看可用')
           .fontSize(12)
-          .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
         Toggle({ type: ToggleType.Switch, isOn: this.availableOnly })
           .accessibilityText('仅看可用开关' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
           .onChange((on: boolean) => {
@@ -592,9 +693,10 @@ export struct NodeExplorerView {
       TextInput({ placeholder: '搜索节点名 / 地区 / 协议...', text: this.searchText })
         .fontSize(13)
         .height(34)
-        .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
-        .fontColor(ProxyUiColors.text(isProxyUiDark()))
+        .backgroundColor(ProxyUiColors.field(this.darkMode))
+        .fontColor(ProxyUiColors.text(this.darkMode))
         .borderRadius(9)
+        .accessibilityText('搜索节点')
         .onChange((value: string) => {
           this.searchText = value;
           this.scheduleSearchDebounce(value);
@@ -635,7 +737,7 @@ export struct NodeExplorerView {
       if (this.resultCount === 0) {
         Text('暂无节点')
           .fontSize(13)
-          .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .width('100%')
           .padding(20)
           .textAlign(TextAlign.Center)
@@ -645,16 +747,19 @@ export struct NodeExplorerView {
             this.nodeRow(node)
           }, (node: ProxyNode) => node.name + '_' + node.delayMs.toString() + '_'
             + (node.alive ? '1' : '0') + '_'
-            + (node.name === this.activeNodeName ? 'a' : 'i')
-            + '_' + (this.pingingNodeName === node.name ? 'p' : 'i'))
+            + (this.isRowActive(node.name) ? 'a' : 'i')
+            + '_' + (this.pingingNodeName === node.name ? 'p' : 'i')
+            // Purity chip value participates in the key so a fresh purity
+            // snapshot repaints the row immediately.
+            + '_' + this.purityFor(node.name).toString())
 
           if (this.visibleCount < this.resultCount) {
             Button('展开更多节点 (' + this.visibleCount.toString() + ' / '
               + this.resultCount.toString() + ')')
               .fontSize(12)
               .fontWeight(FontWeight.Medium)
-              .fontColor(ProxyUiColors.primary(isProxyUiDark()))
-              .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
+              .fontColor(ProxyUiColors.primary(this.darkMode))
+              .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
               .borderRadius(8)
               .height(36)
               .width('100%')
@@ -673,13 +778,16 @@ export struct NodeExplorerView {
 }
 
 /**
- * Node row delay text. Loaded-but-unprobed nodes carry delayMs 0 and failed
- * probes carry -1; both are unmeasured, so they render a calm `未测速`
- * instead of a scary red `超时`.
+ * Node row delay text. A measured probe timeout is exactly `0` and must read
+ * a red `超时`; a never-measured node is negative and reads a calm gray
+ * `未测速`. The two states must never collapse into one label.
  */
 function nodeDelayText(delayMs: number): string {
-  if (delayMs <= 0) {
+  if (delayMs < 0) {
     return '未测速';
+  }
+  if (delayMs === 0) {
+    return '超时';
   }
   return formatDelayText(delayMs);
 }
@@ -701,18 +809,18 @@ export function nodeBadgePrefix(nodeName: string): string {
  * Subtle latency dot: `<150ms` green, `<350ms` amber, `>=350ms` orange,
  * timeout (0) red, never-measured (<0) neutral gray.
  */
-function latencyDotColor(delayMs: number): string {
+function latencyDotColor(delayMs: number, dark: boolean): string {
   if (delayMs < 0) {
-    return ProxyUiColors.neutralDot(isProxyUiDark());
+    return ProxyUiColors.neutralDot(dark);
   }
   if (delayMs === 0) {
-    return ProxyUiColors.danger(isProxyUiDark());
+    return ProxyUiColors.danger(dark);
   }
   if (delayMs < 150) {
-    return ProxyUiColors.success(isProxyUiDark());
+    return ProxyUiColors.success(dark);
   }
   if (delayMs < 350) {
-    return ProxyUiColors.warn(isProxyUiDark());
+    return ProxyUiColors.warn(dark);
   }
-  return isProxyUiDark() ? '#FB923C' : '#EA580C';
+  return dark ? '#FB923C' : '#EA580C';
 }

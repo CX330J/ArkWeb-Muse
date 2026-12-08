@@ -13,6 +13,7 @@ import {
   SubscriptionRecord
 } from '../../contracts/ProxyContracts';
 import {
+  PROXY_UI_DARK_KEY,
   ProxyUiColors,
   isProxyUiDark
 } from './ProxyUiModels';
@@ -28,6 +29,9 @@ enum AddSourceKind {
   URL = 'url',
   PASTE = 'paste'
 }
+
+/** Safety window after which a refresh spinner clears (ms). */
+const REFRESH_SPINNER_TIMEOUT_MS: number = 6000;
 
 /**
  * Error-banner text sanitizer.
@@ -63,8 +67,9 @@ export function sanitizeSubscriptionErrorText(raw: string): string {
 @Component
 export struct SubscriptionSheet {
   // ---- data ---------------------------------------------------------------
-  @Prop subscriptions: Array<SubscriptionRecord> = [];
+  @Prop @Watch('onSubscriptionsChanged') subscriptions: Array<SubscriptionRecord> = [];
   @Prop activeSubscriptionId: string = '';
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   // ---- interaction callbacks (host wires these to the manager) ------------
   onRefreshSubscription: (id: string) => void = () => {};
@@ -81,6 +86,19 @@ export struct SubscriptionSheet {
   @State inputPaste: string = '';
   @State submitting: boolean = false;
   @State errorText: string = '';
+  /** Subscription id whose refresh spinner is live ('' = none). */
+  @State private refreshingId: string = '';
+
+  /** Node count captured when the refresh started (detects completion). */
+  private refreshStartCount: number = -1;
+  private refreshTimer: number = -1;
+  /** True after unmount — async continuations must not mutate state. */
+  private disposed: boolean = false;
+
+  aboutToDisappear(): void {
+    this.disposed = true;
+    this.clearRefreshTimer();
+  }
 
   /** Total merged redundant-pool size (sum of every saved subscription). */
   private totalPooledNodeCount(): number {
@@ -89,6 +107,74 @@ export struct SubscriptionSheet {
       total += this.subscriptions[i].nodeCount;
     }
     return total;
+  }
+
+  private clearRefreshTimer(): void {
+    if (this.refreshTimer !== -1) {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = -1;
+    }
+  }
+
+  private finishRefresh(): void {
+    this.clearRefreshTimer();
+    this.refreshingId = '';
+    this.refreshStartCount = -1;
+  }
+
+  /**
+   * Host snapshot arrived: a node-count change (or a deleted record) means
+   * the refresh completed, so the per-row spinner can stop.
+   */
+  private onSubscriptionsChanged(): void {
+    if (this.refreshingId.length === 0) {
+      return;
+    }
+    for (let i = 0; i < this.subscriptions.length; i++) {
+      const record: SubscriptionRecord = this.subscriptions[i];
+      if (record.id === this.refreshingId) {
+        if (record.nodeCount !== this.refreshStartCount) {
+          this.finishRefresh();
+        }
+        return;
+      }
+    }
+    this.finishRefresh();
+  }
+
+  private beginRefresh(record: SubscriptionRecord): void {
+    this.refreshingId = record.id;
+    this.refreshStartCount = record.nodeCount;
+    this.onRefreshSubscription(record.id);
+    this.clearRefreshTimer();
+    // The host gives no completion callback; nodeCount @Watch normally clears
+    // the spinner, and this safety window covers a no-op refresh.
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = -1;
+      this.refreshingId = '';
+    }, REFRESH_SPINNER_TIMEOUT_MS);
+  }
+
+  /** Confirms before deleting a subscription (name shown in the dialog). */
+  private confirmDelete(record: SubscriptionRecord): void {
+    const params: AlertDialogParamWithButtons = {
+      title: '删除订阅',
+      message: '确定删除「' + record.name + '」？该订阅的节点将一并移除。',
+      autoCancel: true,
+      primaryButton: {
+        value: '取消',
+        action: (): void => {
+        }
+      },
+      secondaryButton: {
+        value: '删除',
+        fontColor: ProxyUiColors.danger(this.darkMode),
+        action: (): void => {
+          this.onDeleteSubscription(record.id);
+        }
+      }
+    };
+    this.getUIContext().showAlertDialog(params);
   }
 
   private async validateAndSubmit(): Promise<void> {
@@ -121,6 +207,9 @@ export struct SubscriptionSheet {
     this.errorText = '';
     try {
       const err: string = await this.onAddSubscription(name, url, payload);
+      if (this.disposed) {
+        return;
+      }
       if (err.length > 0) {
         this.errorText = sanitizeSubscriptionErrorText(err);
       } else {
@@ -129,29 +218,50 @@ export struct SubscriptionSheet {
         this.inputPaste = '';
       }
     } catch (e) {
-      // Code/message only — never JSON.stringify (it can embed the URL).
-      this.errorText = sanitizeSubscriptionErrorText(
-        e instanceof Error ? e.message : '添加订阅失败');
+      if (!this.disposed) {
+        // Code/message only — never JSON.stringify (it can embed the URL).
+        this.errorText = sanitizeSubscriptionErrorText(
+          e instanceof Error ? e.message : '添加订阅失败');
+      }
     } finally {
-      this.submitting = false;
+      if (!this.disposed) {
+        this.submitting = false;
+      }
     }
   }
 
   @Builder
   subscriptionCard(record: SubscriptionRecord) {
     Row({ space: 8 }) {
-      // Left: bold name + concise node-count caption (hugs available width).
+      // Left: bold name + `当前` text badge + concise node-count caption.
       Column({ space: 2 }) {
-        Text(record.name)
-          .fontSize(15)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.text(isProxyUiDark()))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
+        Row({ space: 6 }) {
+          Text(record.name)
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(ProxyUiColors.text(this.darkMode))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          if (record.id === this.activeSubscriptionId) {
+            // Text badge, not color-only: the active subscription is explicit.
+            Text('当前')
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(ProxyUiColors.success(this.darkMode))
+              .backgroundColor(ProxyUiColors.successSoft(this.darkMode))
+              .borderRadius(6)
+              .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+              .maxLines(1)
+              .accessibilityText('当前订阅')
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
         Text(record.nodeCount.toString() + ' 个节点')
           .fontSize(12)
-          .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
@@ -161,37 +271,76 @@ export struct SubscriptionSheet {
 
       // Right: compact inline actions in a single tight row.
       Row({ space: 4 }) {
-        Button('更新')
-          .fontSize(12)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.primary(isProxyUiDark()))
-          .backgroundColor(ProxyUiColors.primarySoft(isProxyUiDark()))
-          .borderRadius(8)
+        if (this.refreshingId === record.id) {
+          Button() {
+            Row({ space: 4 }) {
+              LoadingProgress()
+                .width(12)
+                .height(12)
+                .color(ProxyUiColors.primary(this.darkMode))
+              Text('更新中')
+                .fontSize(11)
+                .fontColor(ProxyUiColors.primary(this.darkMode))
+                .maxLines(1)
+            }
+            .alignItems(VerticalAlign.Center)
+          }
           .height(30)
-          .padding({ left: 10, right: 10 })
-          .enabled(!this.submitting)
-          .onClick(() => this.onRefreshSubscription(record.id))
+          .padding({ left: 8, right: 8 })
+          .borderRadius(8)
+          .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+          .enabled(false)
+          .accessibilityText('正在更新订阅 ' + record.name)
+        } else {
+          Button('更新')
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(ProxyUiColors.primary(this.darkMode))
+            .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+            .borderRadius(8)
+            .height(30)
+            .padding({ left: 8, right: 8 })
+            .enabled(!this.submitting)
+            .accessibilityText('更新订阅 ' + record.name)
+            .onClick(() => this.beginRefresh(record))
+        }
+
+        if (record.id !== this.activeSubscriptionId) {
+          Button('启用')
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(ProxyUiColors.success(this.darkMode))
+            .backgroundColor(ProxyUiColors.successSoft(this.darkMode))
+            .borderRadius(8)
+            .height(30)
+            .padding({ left: 8, right: 8 })
+            .enabled(!this.submitting)
+            .accessibilityText('启用订阅 ' + record.name)
+            .onClick(() => this.onActivateSubscription(record.id))
+        }
 
         Button('删除')
-          .fontSize(12)
+          .fontSize(11)
           .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.danger(isProxyUiDark()))
-          .backgroundColor(ProxyUiColors.dangerSoft(isProxyUiDark()))
+          .fontColor(ProxyUiColors.danger(this.darkMode))
+          .backgroundColor(ProxyUiColors.dangerSoft(this.darkMode))
           .borderRadius(8)
           .height(30)
-          .padding({ left: 10, right: 10 })
-          .onClick(() => this.onDeleteSubscription(record.id))
+          .padding({ left: 8, right: 8 })
+          .enabled(!this.submitting)
+          .accessibilityText('删除订阅 ' + record.name)
+          .onClick(() => this.confirmDelete(record))
       }
       .alignItems(VerticalAlign.Center)
     }
     .width('100%')
     .padding({ left: 14, right: 10, top: 8, bottom: 8 })
     .borderRadius(12)
-    .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
+    .backgroundColor(ProxyUiColors.field(this.darkMode))
     .border({
       width: record.id === this.activeSubscriptionId ? 1.5 : 1,
-      color: record.id === this.activeSubscriptionId ? ProxyUiColors.success(isProxyUiDark())
-        : ProxyUiColors.divider(isProxyUiDark())
+      color: record.id === this.activeSubscriptionId ? ProxyUiColors.success(this.darkMode)
+        : ProxyUiColors.divider(this.darkMode)
     })
   }
 
@@ -202,12 +351,13 @@ export struct SubscriptionSheet {
         Text('管理订阅')
           .fontSize(18)
           .fontWeight(FontWeight.Bold)
-          .fontColor(ProxyUiColors.text(isProxyUiDark()))
+          .fontColor(ProxyUiColors.text(this.darkMode))
           .layoutWeight(1)
         Button('完成')
           .fontSize(14)
-          .fontColor(ProxyUiColors.primary(isProxyUiDark()))
+          .fontColor(ProxyUiColors.primary(this.darkMode))
           .backgroundColor(Color.Transparent)
+          .accessibilityText('关闭订阅管理')
           .onClick(() => this.onClose())
       }
       .width('100%')
@@ -221,29 +371,32 @@ export struct SubscriptionSheet {
             : '已保存订阅')
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
-            .fontColor(ProxyUiColors.text(isProxyUiDark()))
+            .fontColor(ProxyUiColors.text(this.darkMode))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
 
           if (this.subscriptions.length === 0) {
             Text('暂无订阅')
               .fontSize(13)
-              .fontColor(ProxyUiColors.textTertiary(isProxyUiDark()))
+              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
           } else {
             ForEach(this.subscriptions, (record: SubscriptionRecord) => {
               this.subscriptionCard(record)
-            }, (record: SubscriptionRecord) => record.id)
+            }, (record: SubscriptionRecord) => record.id + '_' + record.nodeCount.toString()
+              + '_' + (record.id === this.activeSubscriptionId ? 'a' : 'i')
+              + '_' + (record.id === this.refreshingId ? 'r' : 'i')
+              + '_' + record.name)
           }
 
           Divider()
-            .color(ProxyUiColors.divider(isProxyUiDark()))
+            .color(ProxyUiColors.divider(this.darkMode))
             .margin({ top: 4, bottom: 4 })
 
           // Add form
           Text('添加订阅')
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
-            .fontColor(ProxyUiColors.text(isProxyUiDark()))
+            .fontColor(ProxyUiColors.text(this.darkMode))
 
           // Source chips: URL or paste
           Row({ space: 8 }) {
@@ -269,9 +422,10 @@ export struct SubscriptionSheet {
           TextInput({ placeholder: '订阅名称', text: this.inputName })
             .fontSize(14)
             .height(MIN_TOUCH_VP)
-            .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
-            .fontColor(ProxyUiColors.text(isProxyUiDark()))
+            .backgroundColor(ProxyUiColors.field(this.darkMode))
+            .fontColor(ProxyUiColors.text(this.darkMode))
             .borderRadius(10)
+            .accessibilityText('订阅名称输入框')
             .onChange((value: string) => {
               this.inputName = value;
             })
@@ -280,9 +434,10 @@ export struct SubscriptionSheet {
             TextInput({ placeholder: '订阅链接', text: this.inputUrl })
               .fontSize(14)
               .height(MIN_TOUCH_VP)
-              .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
-              .fontColor(ProxyUiColors.text(isProxyUiDark()))
+              .backgroundColor(ProxyUiColors.field(this.darkMode))
+              .fontColor(ProxyUiColors.text(this.darkMode))
               .borderRadius(10)
+              .accessibilityText('订阅链接输入框')
               .onChange((value: string) => {
                 this.inputUrl = value;
               })
@@ -290,9 +445,10 @@ export struct SubscriptionSheet {
             TextArea({ placeholder: '粘贴 YAML / 节点 URI', text: this.inputPaste })
               .fontSize(13)
               .height(120)
-              .backgroundColor(ProxyUiColors.field(isProxyUiDark()))
-              .fontColor(ProxyUiColors.text(isProxyUiDark()))
+              .backgroundColor(ProxyUiColors.field(this.darkMode))
+              .fontColor(ProxyUiColors.text(this.darkMode))
               .borderRadius(10)
+              .accessibilityText('订阅配置粘贴框')
               .onChange((value: string) => {
                 this.inputPaste = value;
               })
@@ -307,10 +463,10 @@ export struct SubscriptionSheet {
               LoadingProgress()
                 .width(18)
                 .height(18)
-                .color(ProxyUiColors.primary(isProxyUiDark()))
+                .color(ProxyUiColors.primary(this.darkMode))
               Text('正在添加…')
                 .fontSize(13)
-                .fontColor(ProxyUiColors.textSecondary(isProxyUiDark()))
+                .fontColor(ProxyUiColors.textSecondary(this.darkMode))
             }
             .width('100%')
             .justifyContent(FlexAlign.Center)
@@ -331,6 +487,6 @@ export struct SubscriptionSheet {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(ProxyUiColors.bg(isProxyUiDark()))
+    .backgroundColor(ProxyUiColors.bg(this.darkMode))
   }
 }

@@ -28,11 +28,13 @@ import {
   LandingProtocol,
   ProxyMode,
   ProxyNode,
+  ProxyRuntimeState,
   RegionTier,
   ScoreWeights
 } from '../main/ets/contracts/ProxyContracts';
 import {
   filterAndSortNodes,
+  isNodeMatchingActive,
   NodeExplorerDataSource,
   NodePurityEntry,
   NodeSortMode,
@@ -41,7 +43,7 @@ import {
   toNodeSortMode,
   nodeBadgePrefix
 } from '../main/ets/ui/proxy/NodeExplorerView';
-import { clampFabTop } from '../main/ets/ui/shell/EdgeControlPill';
+import { clampFabTop, pillRingColor, pillRouteSummary } from '../main/ets/ui/shell/EdgeControlPill';
 import {
   ProxyTabView,
   defaultSnapshot,
@@ -66,6 +68,8 @@ import {
   parseQuickLandingPreview,
   quickDraftIsComplete,
   normalizeScoreWeightsSum,
+  readableForegroundOn,
+  toUserFacingProxyError,
   wildcardMatch,
   ssidRuleMatches,
   resolveNetworkAction,
@@ -287,13 +291,22 @@ export default function uiProxyAdvancedHelpersTest() {
     });
 
     it('landingSecretStateBands', 0, () => {
-      expect(landingSecretStateOf('', '')).assertEqual(0);
-      expect(landingSecretStateOf('plain-secret', '')).assertEqual(1);
-      expect(landingSecretStateOf('', 'plain-uuid')).assertEqual(1);
-      expect(landingSecretStateOf('huks1:cipher', '')).assertEqual(2);
-      expect(landingSecretStateOf('', 'huks1:cipher')).assertEqual(2);
-      // An encrypted envelope always wins over a stale plaintext mirror.
-      expect(landingSecretStateOf('plain', 'huks1:cipher')).assertEqual(2);
+      // HTTP / SOCKS5 / Trojan authenticate with the password slot only.
+      expect(landingSecretStateOf(LandingProtocol.HTTP, '', '')).assertEqual(0);
+      expect(landingSecretStateOf(LandingProtocol.HTTP, 'plain-secret', '')).assertEqual(1);
+      expect(landingSecretStateOf(LandingProtocol.HTTP, 'huks1:cipher', '')).assertEqual(2);
+      expect(landingSecretStateOf(LandingProtocol.SOCKS5, 'huks1:cipher', '')).assertEqual(2);
+      expect(landingSecretStateOf(LandingProtocol.TROJAN, 'plain-secret', '')).assertEqual(1);
+      // A stale UUID mirror must NOT claim a password exists for these.
+      expect(landingSecretStateOf(LandingProtocol.HTTP, '', 'huks1:stale-uuid')).assertEqual(0);
+      expect(landingSecretStateOf(LandingProtocol.TROJAN, '', 'plain-uuid')).assertEqual(0);
+
+      // VLESS authenticates with the UUID slot only.
+      expect(landingSecretStateOf(LandingProtocol.VLESS, '', '')).assertEqual(0);
+      expect(landingSecretStateOf(LandingProtocol.VLESS, '', 'plain-uuid')).assertEqual(1);
+      expect(landingSecretStateOf(LandingProtocol.VLESS, '', 'huks1:cipher')).assertEqual(2);
+      // A stale password mirror must NOT claim a UUID exists for VLESS.
+      expect(landingSecretStateOf(LandingProtocol.VLESS, 'huks1:stale-password', '')).assertEqual(0);
     });
 
     // ------------------------------------------------------------------
@@ -700,6 +713,101 @@ export default function uiProxyAdvancedHelpersTest() {
       expect(heroNodeText(ProxyMode.CHAINED, 'DIRECT')).assertEqual('未选择链式出口');
       expect(heroNodeText(ProxyMode.STANDARD, '')).assertEqual('未选择节点');
       expect(heroNodeText(ProxyMode.DIRECT, 'DIRECT')).assertEqual('DIRECT');
+    });
+
+    // ------------------------------------------------------------------
+    // NodeExplorerView — chained-name matching for the ✓ checkmark
+    // ------------------------------------------------------------------
+    it('nodeMatchesChainedActiveName', 0, () => {
+      const chained: string =
+        'Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended';
+      expect(isNodeMatchingActive('🇯🇵AWS-JP10', chained)).assertTrue();
+      expect(isNodeMatchingActive('Webshare', chained)).assertTrue();
+      expect(isNodeMatchingActive('ISP-Recommended', chained)).assertTrue();
+      // Prefix trap: the shorter node name must not match a longer segment.
+      expect(isNodeMatchingActive('🇯🇵AWS日本1', chained)).assertFalse();
+      expect(isNodeMatchingActive('AWS-JP10', chained)).assertFalse();
+      // Plain equality still works; empty inputs never match.
+      expect(isNodeMatchingActive('Node-A', 'Node-A')).assertTrue();
+      expect(isNodeMatchingActive('Node-A', 'Node-B')).assertFalse();
+      expect(isNodeMatchingActive('', chained)).assertFalse();
+      expect(isNodeMatchingActive('Node-A', '')).assertFalse();
+    });
+
+    // ------------------------------------------------------------------
+    // EdgeControlPill — route summary never renders 0ms / -1ms
+    // ------------------------------------------------------------------
+    it('pillRouteSummaryDelayGuard', 0, () => {
+      expect(pillRouteSummary(ProxyRuntimeState.RUNNING, ProxyMode.CHAINED, 0))
+        .assertEqual('链式 · 已连接');
+      expect(pillRouteSummary(ProxyRuntimeState.RUNNING, ProxyMode.CHAINED, -1))
+        .assertEqual('链式 · 已连接');
+      expect(pillRouteSummary(ProxyRuntimeState.RUNNING, ProxyMode.STANDARD, 0))
+        .assertEqual('代理 · 已连接');
+      expect(pillRouteSummary(ProxyRuntimeState.RUNNING, ProxyMode.STANDARD, -5))
+        .assertEqual('代理 · 已连接');
+      expect(pillRouteSummary(ProxyRuntimeState.RUNNING, ProxyMode.CHAINED, 88))
+        .assertEqual('链式 · 88ms');
+      expect(pillRouteSummary(ProxyRuntimeState.RUNNING, ProxyMode.STANDARD, 128))
+        .assertEqual('代理 · 128ms');
+      expect(pillRouteSummary(ProxyRuntimeState.IDLE, ProxyMode.DIRECT, 0)).assertEqual('直连');
+      expect(pillRouteSummary(ProxyRuntimeState.ERROR, ProxyMode.DIRECT, 0)).assertEqual('异常');
+    });
+
+    // ------------------------------------------------------------------
+    // EdgeControlPill — DIRECT while RUNNING keeps the neutral slate ring
+    // ------------------------------------------------------------------
+    it('pillRingColorDirectNeutral', 0, () => {
+      expect(pillRingColor(ProxyRuntimeState.RUNNING, ProxyMode.DIRECT)).assertEqual('#64748B');
+      expect(pillRingColor(ProxyRuntimeState.RUNNING, ProxyMode.STANDARD)).assertEqual('#22C55E');
+      expect(pillRingColor(ProxyRuntimeState.RUNNING, ProxyMode.CHAINED)).assertEqual('#38BDF8');
+      expect(pillRingColor(ProxyRuntimeState.IDLE, ProxyMode.DIRECT)).assertEqual('#64748B');
+      expect(pillRingColor(ProxyRuntimeState.ERROR, ProxyMode.CHAINED)).assertEqual('#EF4444');
+    });
+
+    // ------------------------------------------------------------------
+    // StatusPill — readable solid foreground in both themes
+    // ------------------------------------------------------------------
+    it('solidPillReadableForeground', 0, () => {
+      // Bright dark-mode accents need near-black ink (>= 4.5:1).
+      expect(readableForegroundOn('#4ADE80')).assertEqual('#0B1F12'); // dark success
+      expect(readableForegroundOn('#FBBF24')).assertEqual('#0B1F12'); // dark warning
+      expect(readableForegroundOn('#F87171')).assertEqual('#0B1F12'); // dark danger
+      expect(readableForegroundOn('#16A34A')).assertEqual('#0B1F12'); // light success
+      expect(readableForegroundOn('#D97706')).assertEqual('#0B1F12'); // light warning
+      // Darker fills keep white.
+      expect(readableForegroundOn('#DC2626')).assertEqual('#FFFFFF'); // light danger
+      expect(readableForegroundOn('#0A59F7')).assertEqual('#FFFFFF'); // light primary
+      expect(readableForegroundOn('#111317')).assertEqual('#FFFFFF'); // page dark
+      // Alpha hex is tolerated; garbage falls back to white.
+      expect(readableForegroundOn('#FF4ADE80')).assertEqual('#0B1F12');
+      expect(readableForegroundOn('not-a-color')).assertEqual('#FFFFFF');
+    });
+
+    // ------------------------------------------------------------------
+    // ProxyTabView — raw engine errors are sanitized into Chinese
+    // ------------------------------------------------------------------
+    it('userFacingProxyErrorSanitized', 0, () => {
+      expect(toUserFacingProxyError('')).assertEqual('');
+      expect(toUserFacingProxyError('   ')).assertEqual('');
+      expect(toUserFacingProxyError('dial tcp 1.2.3.4:443: i/o timeout'))
+        .assertEqual('连接超时，请检查网络或更换节点');
+      expect(toUserFacingProxyError('connect: connection refused'))
+        .assertEqual('连接被拒绝，请检查落地代理是否可用');
+      expect(toUserFacingProxyError('lookup example.com: no such host'))
+        .assertEqual('域名解析失败，请检查网络连接');
+      expect(toUserFacingProxyError('tls: failed to verify certificate'))
+        .assertEqual('证书校验失败，请检查节点配置');
+      expect(toUserFacingProxyError('401 Unauthorized'))
+        .assertEqual('认证失败，请检查订阅或代理配置');
+      expect(toUserFacingProxyError('network is unreachable'))
+        .assertEqual('网络不可达，请检查网络连接');
+      expect(toUserFacingProxyError('device offline')).assertEqual('网络已离线');
+      // Already-localized host messages survive untouched.
+      expect(toUserFacingProxyError('代理启动失败')).assertEqual('代理启动失败');
+      // Unknown English never leaks verbatim.
+      const generic: string = toUserFacingProxyError('segmentation fault in core');
+      expect(generic).assertEqual('代理运行异常，请重试');
     });
 
     // ------------------------------------------------------------------

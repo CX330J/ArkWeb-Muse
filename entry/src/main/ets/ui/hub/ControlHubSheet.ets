@@ -98,6 +98,13 @@ export struct ControlHubSheet {
   @Prop webLoadState: WebLoadState = buildEmptyWebLoadState();
   /** Current color mode. */
   @Prop isDark: boolean = false;
+  /**
+   * True when a chained exit is configured but the proxy is idle. Keeps the
+   * status line honest (`未开启 · 链式出口`) instead of the misleading
+   * `直连`. Optional so existing hosts compile unchanged; Stage 2 wires the
+   * live value from the coordinator.
+   */
+  @Prop chainConfigured: boolean = false;
   /** Two-way bound active tab (shared with the host page). */
   @Link currentTab: HubTab;
 
@@ -150,11 +157,12 @@ export struct ControlHubSheet {
   }
 
   /**
-   * Single crisp status line for the inset proxy bar. Idle/direct reads
-   * "直连"; running shows the routing mode + live delay (or `已连接` when no
-   * delay has been measured yet, never a meaningless `0ms`); transitional
-   * and error states stay explicit. The old double label (mode pill + state
-   * text) is intentionally gone.
+   * Single crisp status line for the inset proxy bar. Idle with a configured
+   * chain reads "未开启 · 链式出口" (never the misleading `直连`); idle with
+   * no chain reads "直连"; running shows the routing mode + live delay (or
+   * `已连接` when no delay has been measured yet, never a meaningless `0ms`);
+   * transitional and error states stay explicit. The old double label (mode
+   * pill + state text) is intentionally gone.
    */
   private proxyStatusText(): string {
     if (this.proxySnapshot.state === ProxyRuntimeState.STARTING) {
@@ -166,8 +174,12 @@ export struct ControlHubSheet {
     if (this.proxySnapshot.state === ProxyRuntimeState.ERROR) {
       return '异常';
     }
-    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING ||
-      this.proxySnapshot.mode === ProxyMode.DIRECT) {
+    const chainedConfigured: boolean = this.proxySnapshot.mode === ProxyMode.CHAINED
+      || this.chainConfigured;
+    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+      return chainedConfigured ? '未开启 · 链式出口' : '直连';
+    }
+    if (this.proxySnapshot.mode === ProxyMode.DIRECT) {
       return '直连';
     }
     // An unmeasured delay must never render a meaningless `0ms`.
@@ -252,15 +264,44 @@ export struct ControlHubSheet {
     .accessibilityText('控制中枢分区切换')
   }
 
+  /**
+   * All three tab bodies stay mounted; the inactive ones are hidden (state
+   * and unsaved drafts preserved) and removed from hit-testing so they can
+   * never intercept a tap meant for the visible tab.
+   */
   @Builder
   private activeTabBody() {
-    if (this.currentTab === HubTab.ACCOUNTS) {
-      this.accountsTabBuilder()
-    } else if (this.currentTab === HubTab.PROXY) {
-      this.proxyTabBuilder()
-    } else {
-      this.advancedTabBuilder()
+    Stack({ alignContent: Alignment.TopStart }) {
+      Column() {
+        this.accountsTabBuilder()
+      }
+      .width('100%')
+      .height('100%')
+      .visibility(this.currentTab === HubTab.ACCOUNTS ? Visibility.Visible : Visibility.Hidden)
+      .hitTestBehavior(this.currentTab === HubTab.ACCOUNTS
+        ? HitTestMode.Default : HitTestMode.None)
+
+      Column() {
+        this.proxyTabBuilder()
+      }
+      .width('100%')
+      .height('100%')
+      .visibility(this.currentTab === HubTab.PROXY ? Visibility.Visible : Visibility.Hidden)
+      .hitTestBehavior(this.currentTab === HubTab.PROXY
+        ? HitTestMode.Default : HitTestMode.None)
+
+      Column() {
+        this.advancedTabBuilder()
+      }
+      .width('100%')
+      .height('100%')
+      .visibility(this.currentTab === HubTab.ADVANCED ? Visibility.Visible : Visibility.Hidden)
+      .hitTestBehavior(this.currentTab === HubTab.ADVANCED
+        ? HitTestMode.Default : HitTestMode.None)
     }
+    .width('100%')
+    .height('100%')
+    .alignContent(Alignment.TopStart)
   }
 
   build() {
@@ -346,10 +387,22 @@ export struct ControlHubSheet {
 
           Toggle({ type: ToggleType.Switch, isOn: this.proxySnapshot.state === ProxyRuntimeState.RUNNING })
             .selectedColor(this.palette().accent)
+            // Programmatic state flips (STARTING/STOPPING) must not be
+            // re-fired as user toggles — that used to double-restart the
+            // kernel (fail-open) while a transition was already in flight.
+            .enabled(this.proxySnapshot.state !== ProxyRuntimeState.STARTING
+              && this.proxySnapshot.state !== ProxyRuntimeState.STOPPING)
             .onChange((isOn: boolean) => {
+              const current: boolean =
+                this.proxySnapshot.state === ProxyRuntimeState.RUNNING;
+              if (isOn === current) {
+                return;
+              }
               this.onToggleProxy(isOn);
             })
-            .accessibilityText('代理开关')
+            .accessibilityText('代理开关，' + this.proxyStatusText()
+              + (this.proxySnapshot.state === ProxyRuntimeState.RUNNING
+                ? '，当前开启' : '，当前关闭'))
         }
         .width('100%')
         .height(34)

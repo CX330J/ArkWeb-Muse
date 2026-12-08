@@ -39,83 +39,102 @@ export struct AccountCard {
   }
 
   /**
-   * Only incognito profiles carry a text badge. The active account is already
-   * unmistakable from the accent left bar + accent hairline border, so the old
-   * `当前` pill was removed to keep the card clean.
+   * Both status markers are explicit text badges (never color-only):
+   *   - incognito profile → `无痕`
+   *   - active profile    → `当前`
+   * An active incognito card carries both.
    */
-  private statusPillText(): string {
-    if (this.profile.isIncognito) {
-      return '无痕';
-    }
-    return '';
-  }
 
   build() {
     Row() {
-      // Fixed-height accent bar (only on the active card). NEVER '100%':
-      // percentage height resolved against the list viewport and stretched
-      // every card to the full screen height.
-      Column()
-        .width(3)
-        .height(28)
-        .borderRadius(2)
-        .backgroundColor(this.isActive ? this.profile.accentColor : Color.Transparent)
+      // Clickable card body: accent bar + avatar + name/status. The quick
+      // menu is a SIBLING of this row (not a child), so opening it can never
+      // bubble into the switch-account tap — the card's onClick is simply
+      // not on its ancestor path.
+      Row() {
+        // Fixed-height accent bar (only on the active card). NEVER '100%':
+        // percentage height resolved against the list viewport and stretched
+        // every card to the full screen height.
+        Column()
+          .width(3)
+          .height(28)
+          .borderRadius(2)
+          .backgroundColor(this.isActive ? this.profile.accentColor : Color.Transparent)
 
-      // Compact 30vp avatar badge circle.
-      Text(this.profile.badgeText)
-        .fontSize(12)
-        .fontWeight(WEIGHT_BOLD)
-        .fontColor('#FFFFFF')
-        .textAlign(TextAlign.Center)
-        .width(30)
-        .height(30)
-        .borderRadius(15)
-        .backgroundColor(this.profile.accentColor)
-        .margin({ left: SPACE_SM })
-        .accessibilityText('账号徽标 ' + this.profile.badgeText)
+        // Compact 30vp avatar badge circle.
+        Text(this.profile.badgeText)
+          .fontSize(12)
+          .fontWeight(WEIGHT_BOLD)
+          .fontColor('#FFFFFF')
+          .textAlign(TextAlign.Center)
+          .width(30)
+          .height(30)
+          .borderRadius(15)
+          .backgroundColor(this.profile.accentColor)
+          .margin({ left: SPACE_SM })
+          .accessibilityText('账号徽标 ' + this.profile.badgeText)
 
-      // Name + status pill, one concise metadata line underneath.
-      Column() {
-        Row() {
-          Text(this.profile.name)
-            .fontSize(14)
-            .fontWeight(WEIGHT_SEMI)
-            .fontColor(this.palette().textPrimary)
+        // Name + status pill, one concise metadata line underneath.
+        Column() {
+          Row() {
+            Text(this.profile.name)
+              .fontSize(14)
+              .fontWeight(WEIGHT_SEMI)
+              .fontColor(this.palette().textPrimary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+
+            if (this.profile.isIncognito) {
+              Text('无痕')
+                .fontSize(FONT_CAPTION)
+                .fontWeight(WEIGHT_SEMI)
+                .fontColor(this.palette().textSecondary)
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .borderRadius(8)
+                .backgroundColor(this.isActive ? this.palette().bgCard : this.palette().bgElevated)
+                .margin({ left: SPACE_SM })
+                .accessibilityText('无痕账号')
+            }
+
+            if (this.isActive) {
+              Text('当前')
+                .fontSize(FONT_CAPTION)
+                .fontWeight(WEIGHT_SEMI)
+                .fontColor('#FFFFFF')
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .borderRadius(8)
+                .backgroundColor(this.palette().accent)
+                .margin({ left: SPACE_SM })
+                .accessibilityText('当前使用中的账号')
+            }
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          // One concise metadata line — fingerprint hash & timezone live in
+          // the Fingerprint Detail sheet, not on the list card.
+          Text('🇺🇸 ' + this.profile.fingerprint.deviceModel + ' · ' +
+            this.profile.cookieCount.toString() + ' Cookies')
+            .fontSize(11)
+            .fontColor(this.palette().textSecondary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-
-          if (this.statusPillText() !== '') {
-            Text(this.statusPillText())
-              .fontSize(FONT_CAPTION)
-              .fontWeight(WEIGHT_SEMI)
-              .fontColor(this.profile.isIncognito ? this.palette().textSecondary : '#FFFFFF')
-              .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-              .borderRadius(8)
-              .backgroundColor(this.profile.isIncognito
-                ? (this.isActive ? this.palette().bgCard : this.palette().bgElevated)
-                : this.palette().accent)
-              .margin({ left: SPACE_SM })
-          }
+            .margin({ top: 1 })
         }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        // One concise metadata line — fingerprint hash & timezone live in
-        // the Fingerprint Detail sheet, not on the list card.
-        Text('🇺🇸 ' + this.profile.fingerprint.deviceModel + ' · ' +
-          this.profile.cookieCount.toString() + ' Cookies')
-          .fontSize(11)
-          .fontColor(this.palette().textSecondary)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .margin({ top: 1 })
+        .alignItems(HorizontalAlign.Start)
+        .margin({ left: SPACE_SM })
+        .layoutWeight(1)
       }
-      .alignItems(HorizontalAlign.Start)
-      .margin({ left: SPACE_SM })
       .layoutWeight(1)
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.onCardTapped();
+      })
+      .accessibilityText('账号 ' + this.profile.name + (this.isActive ? '，当前使用中' : '') +
+        '，点击切换到该账号')
 
-      // Compact 32vp quick-menu button.
+      // Compact 32vp quick-menu button (sibling of the clickable body).
       Text('⋯')
         .fontSize(16)
         .fontWeight(WEIGHT_BOLD)
@@ -142,11 +161,6 @@ export struct AccountCard {
     })
     .clip(true)
     .alignItems(VerticalAlign.Center)
-    .onClick(() => {
-      this.onCardTapped();
-    })
-    .accessibilityText('账号 ' + this.profile.name + (this.isActive ? '，当前使用中' : '') +
-      '，点击切换到该账号')
   }
 }
 

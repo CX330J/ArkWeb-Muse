@@ -94,6 +94,13 @@ const MEMORY_MAX: number = 16;
 const TOUCH_MIN: number = 5;
 const TOUCH_MAX: number = 10;
 
+/**
+ * Chrome full version must be dotted numeric (`131.0`, `131.0.6778`,
+ * `131.0.6778.81`) — arbitrary text would leak into the UA and Sec-CH-UA
+ * brands verbatim.
+ */
+const CHROME_FULL_VERSION_PATTERN: RegExp = new RegExp('^\\d+(\\.\\d+){1,3}$');
+
 /** Compact layout constants for the sheet. */
 const CARD_RADIUS: number = 16;
 const FIELD_HEIGHT: number = 36;
@@ -188,6 +195,8 @@ export function validateMobileFingerprintDraft(draft: MobileUsFingerprint): Mobi
   }
   if (draft.chromeFullVersion.trim() === '') {
     errors.push('Chrome 完整版本不能为空');
+  } else if (!CHROME_FULL_VERSION_PATTERN.test(draft.chromeFullVersion.trim())) {
+    errors.push('Chrome 完整版本需为点分数字（例如 131.0.6778.81）');
   }
   if (draft.seed < 0 || !isFinite(draft.seed)) {
     errors.push('噪声种子需为非负整数');
@@ -532,6 +541,31 @@ export struct FingerprintDetailSheet {
     this.draftSeedText = nextSeed.toString();
   }
 
+  /**
+   * 随机换机 discards the whole draft — confirm first so a stray tap can
+   * never silently replace a carefully tuned fingerprint.
+   */
+  private confirmRandomize(): void {
+    const params: AlertDialogParamWithButtons = {
+      title: '随机换机',
+      message: '将随机生成一套全新的美区设备指纹，当前未保存的修改会丢失。',
+      autoCancel: true,
+      primaryButton: {
+        value: '取消',
+        action: (): void => {
+        }
+      },
+      secondaryButton: {
+        value: '随机换机',
+        fontColor: PRIMARY_ACTION_BLUE,
+        action: (): void => {
+          this.onRandomize();
+        }
+      }
+    };
+    this.getUIContext().showAlertDialog(params);
+  }
+
   /** Live one-line model summary for the header card. */
   private summaryLine(): string {
     const model: string = this.draftDeviceModel.trim() === ''
@@ -720,6 +754,8 @@ export struct FingerprintDetailSheet {
             .border({ width: 0.5, color: this.palette().border })
             .height(FIELD_HEIGHT)
             .onChange((value: string): void => {
+              // Manual edit → the draft no longer matches the preset chip.
+              this.draftPresetId = '';
               this.draftDeviceModel = value;
               this.draftDeviceLabel = value.trim() === '' ? '' : value.trim() + ' (US)';
               this.syncUaFromDeviceFields();
@@ -740,6 +776,7 @@ export struct FingerprintDetailSheet {
             .border({ width: 0.5, color: this.palette().border })
             .height(FIELD_HEIGHT)
             .onChange((value: string): void => {
+              this.draftPresetId = '';
               this.draftAndroidVersion = value;
               this.draftPlatformVersion = value + '.0.0';
               this.syncUaFromDeviceFields();
@@ -1161,6 +1198,7 @@ export struct FingerprintDetailSheet {
             .border({ width: 0.5, color: this.palette().border })
             .height(FIELD_HEIGHT)
             .onChange((value: string): void => {
+              this.draftPresetId = '';
               this.draftChromeFullVersion = value;
               this.syncChromeMajorFromFullVersion(value);
               this.syncUaFromDeviceFields();
@@ -1379,7 +1417,7 @@ export struct FingerprintDetailSheet {
           .borderRadius(RADIUS_MD)
           .layoutWeight(1)
           .onClick((): void => {
-            this.onRandomize();
+            this.confirmRandomize();
           })
           .accessibilityText('随机生成全新美区指纹')
 

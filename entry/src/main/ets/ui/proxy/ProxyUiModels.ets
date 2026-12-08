@@ -322,6 +322,115 @@ export function delayStatusColor(delayMs: number): string {
 }
 
 /**
+ * Parses a `#RRGGBB` / `#AARRGGBB` (or bare `RRGGBB`) color into its three
+ * 0..255 channels. Returns null for anything else so callers can fall back.
+ */
+function parseHexRgb(color: string): Array<number> | null {
+  let text: string = color.trim();
+  if (text.startsWith('#')) {
+    text = text.substring(1);
+  }
+  if (text.length === 8) {
+    // #AARRGGBB — drop the alpha channel.
+    text = text.substring(2);
+  }
+  if (text.length !== 6) {
+    return null;
+  }
+  const r: number = Number.parseInt(text.substring(0, 2), 16);
+  const g: number = Number.parseInt(text.substring(2, 4), 16);
+  const b: number = Number.parseInt(text.substring(4, 6), 16);
+  if (isNaN(r) || isNaN(g) || isNaN(b)) {
+    return null;
+  }
+  const channels: Array<number> = [r, g, b];
+  return channels;
+}
+
+/** sRGB channel (0..1) → linear-light luminance component (WCAG). */
+function linearChannel(channel: number): number {
+  if (channel <= 0.03928) {
+    return channel / 12.92;
+  }
+  return Math.pow((channel + 0.055) / 1.055, 2.4);
+}
+
+/**
+ * Picks a readable foreground for a solid colored pill / badge.
+ *
+ * Bright fills — dark-mode success `#4ADE80`, warning `#FBBF24`, danger
+ * `#F87171`, and even the light-mode green `#16A34A` — would drop white text
+ * to ~1.7-3.3:1. They get a near-black ink (`#0B1F12`, ~9:1) instead; darker
+ * fills keep white. The 0.2 relative-luminance split keeps every solid
+ * status pill at >= 4.5:1 contrast in both themes.
+ */
+export function readableForegroundOn(background: string): string {
+  const rgb: Array<number> | null = parseHexRgb(background);
+  if (rgb === null) {
+    return '#FFFFFF';
+  }
+  const r: number = linearChannel(rgb[0] / 255);
+  const g: number = linearChannel(rgb[1] / 255);
+  const b: number = linearChannel(rgb[2] / 255);
+  const luminance: number = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return luminance > 0.2 ? '#0B1F12' : '#FFFFFF';
+}
+
+/** True when the text carries at least one CJK / full-width character. */
+function hasCjkText(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x2E80) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Maps raw (often English) proxy runtime errors onto a concise, clean Chinese
+ * user-facing sentence. Unknown English text never leaks verbatim — it maps
+ * to a generic retry hint — while text that already carries Chinese is kept
+ * (trimmed and capped) so localized host messages survive unchanged.
+ */
+export function toUserFacingProxyError(raw: string): string {
+  const text: string = raw.trim();
+  if (text.length === 0) {
+    return '';
+  }
+  const lower: string = text.toLowerCase();
+  if (lower.indexOf('timeout') >= 0 || lower.indexOf('timed out') >= 0) {
+    return '连接超时，请检查网络或更换节点';
+  }
+  if (lower.indexOf('refused') >= 0) {
+    return '连接被拒绝，请检查落地代理是否可用';
+  }
+  if (lower.indexOf('dns') >= 0 || lower.indexOf('resolve') >= 0
+    || lower.indexOf('no such host') >= 0) {
+    return '域名解析失败，请检查网络连接';
+  }
+  if (lower.indexOf('certificate') >= 0 || lower.indexOf('tls') >= 0
+    || lower.indexOf('ssl') >= 0) {
+    return '证书校验失败，请检查节点配置';
+  }
+  // Deliberately not a bare `auth` test — that would also match `authority`.
+  if (lower.indexOf('authentication') >= 0 || lower.indexOf('unauthorized') >= 0
+    || lower.indexOf('auth failed') >= 0 || lower.indexOf('forbidden') >= 0
+    || lower.indexOf('401') >= 0 || lower.indexOf('403') >= 0) {
+    return '认证失败，请检查订阅或代理配置';
+  }
+  if (lower.indexOf('unreachable') >= 0 || lower.indexOf('no route') >= 0) {
+    return '网络不可达，请检查网络连接';
+  }
+  if (lower.indexOf('offline') >= 0) {
+    return '网络已离线';
+  }
+  if (hasCjkText(text)) {
+    return text.length > 120 ? text.substring(0, 120) + '…' : text;
+  }
+  return '代理运行异常，请重试';
+}
+
+/**
  * Maps a hop attribution verdict to its stable Chinese UI label.
  * `链路正常` / `前置中转故障` / `落地出口故障` / `临时波动` / `网络离线` / `未诊断`.
  */
