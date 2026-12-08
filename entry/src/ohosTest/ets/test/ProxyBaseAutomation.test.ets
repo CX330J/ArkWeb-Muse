@@ -17,7 +17,11 @@
  *    350ms)
  *  - ConfigBuilder.buildMihomoConfig: valid YAML in STANDARD and CHAINED
  *    modes, airport bypass domains before QUIC reject, parameterized ports,
- *    guaranteed MATCH
+ *    guaranteed MATCH, no DIRECT in the exit groups, muse.ai pinned before
+ *    subscription rules, subscription DIRECT rules dropped, and the always-on
+ *    UDP/STUN/QUIC kill rules
+ *  - ProxySettingsStore: legacy pool defaults (5 / 2 slots) migrate to the
+ *    deep 60 / 4 defaults while deliberate custom values survive
  *  - Round 4B recovery policy (zero-Kit ProxyRecoveryPolicy): port-conflict
  *    detection, foreground kernel auto-recovery decision matrix, and the
  *    batch-refresh toast summary
@@ -54,7 +58,9 @@ import {
   ConfigBuilder
 } from '../../../main/ets/proxy/config/ConfigBuilder';
 import { ProxyMode, ProxyNode, ProxyGroup, ProxyRuntimeState } from '../../../main/ets/contracts/ProxyContracts';
+import { IPreferencesStore, ISecureVault } from '../../../main/ets/contracts/CoreContracts';
 import { ParsedSubscriptionData } from '../../../main/ets/proxy/subscription/SubscriptionLoader';
+import { ProxySettingsStore } from '../../../main/ets/proxy/core/ProxySettings';
 import {
   formatBatchRefreshSummary,
   isPortConflictError,
@@ -203,6 +209,80 @@ function indexOfRule(rules: Array<string>, needle: string): number {
     }
   }
   return -1;
+}
+
+/** Minimal in-memory IPreferencesStore for settings-facade tests. */
+class MemoryPrefs implements IPreferencesStore {
+  private strings: Map<string, string> = new Map<string, string>();
+  private numbers: Map<string, number> = new Map<string, number>();
+  private booleans: Map<string, boolean> = new Map<string, boolean>();
+
+  init(context: Object): Promise<void> {
+    return Promise.resolve();
+  }
+
+  getString(key: string, fallback: string): string {
+    return this.strings.has(key) ? this.strings.get(key)! : fallback;
+  }
+
+  putString(key: string, value: string): Promise<void> {
+    this.strings.set(key, value);
+    return Promise.resolve();
+  }
+
+  getNumber(key: string, fallback: number): number {
+    return this.numbers.has(key) ? this.numbers.get(key)! : fallback;
+  }
+
+  putNumber(key: string, value: number): Promise<void> {
+    this.numbers.set(key, value);
+    return Promise.resolve();
+  }
+
+  getBoolean(key: string, fallback: boolean): boolean {
+    return this.booleans.has(key) ? this.booleans.get(key)! : fallback;
+  }
+
+  putBoolean(key: string, value: boolean): Promise<void> {
+    this.booleans.set(key, value);
+    return Promise.resolve();
+  }
+
+  remove(key: string): Promise<void> {
+    this.strings.delete(key);
+    this.numbers.delete(key);
+    this.booleans.delete(key);
+    return Promise.resolve();
+  }
+}
+
+/** Pass-through ISecureVault (settings tests never touch real secrets). */
+class PassthroughVault implements ISecureVault {
+  init(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  encryptString(plainText: string): Promise<string> {
+    return Promise.resolve(plainText);
+  }
+
+  decryptString(cipherPayload: string): Promise<string> {
+    return Promise.resolve(cipherPayload);
+  }
+
+  encryptBytes(plain: Uint8Array): Promise<Uint8Array> {
+    return Promise.resolve(plain);
+  }
+
+  decryptBytes(cipher: Uint8Array): Promise<Uint8Array> {
+    return Promise.resolve(cipher);
+  }
+}
+
+/** Persisted chain JSON shape used by the migration tests. */
+interface LegacyChainJson {
+  fallbackPoolSize: number;
+  maxSlotsPerSharedHost: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -612,13 +692,19 @@ export default function proxyBaseAutomationTest() {
       expect(yaml.indexOf('MATCH,Muse · 链式出口"')).assertLarger(0);
     });
 
-    it('quicRejectOmittedWhenDisabled', 0, () => {
+    it('quicRejectOmittedWhenDisabledButGenericUdpKillRemains', 0, () => {
       const chain: ChainConfigInjection = makeChainInjection();
       chain.rejectOverseasQuic = false;
       const input: BuildConfigInput =
         makeBuildInput(makeParsedData(), ProxyMode.CHAINED, chain);
       const yaml: string = ConfigBuilder.buildMihomoConfig(input);
-      expect(yaml.indexOf('NETWORK,UDP')).assertEqual(-1);
+      // The optional UDP/443 rule is gone…
+      expect(yaml.indexOf('DST-PORT,443')).assertEqual(-1);
+      // …but the unconditional STUN/TURN/QUIC kill switch still shields UDP.
+      expect(yaml.indexOf('DST-PORT,3478')).assertLarger(0);
+      expect(yaml.indexOf('DST-PORT,5349')).assertLarger(0);
+      expect(yaml.indexOf('DST-PORT,19302')).assertLarger(0);
+      expect(yaml.indexOf('NETWORK,UDP,REJECT')).assertLarger(0);
     });
 
     it('matchAlwaysEmittedEvenWithoutRules', 0, () => {
@@ -629,13 +715,75 @@ export default function proxyBaseAutomationTest() {
       expect(yaml.indexOf('MATCH,Muse · 出口"')).assertLarger(0);
     });
 
-    it('nonDirectRulesRepointToExitGroup', 0, () => {
+    it('subscriptionDirectRulesAreDroppedAndOtherTargetsRepoint', 0, () => {
       const input: BuildConfigInput =
         makeBuildInput(makeParsedData(), ProxyMode.STANDARD, undefined);
       const yaml: string = ConfigBuilder.buildMihomoConfig(input);
-      // The subscription's own direct rule stays; proxied targets re-point.
-      expect(yaml.indexOf('DOMAIN-SUFFIX,example.com,DIRECT')).assertLarger(0);
+      // A third-party DIRECT rule must never punch a hole in the shield.
+      expect(yaml.indexOf('DOMAIN-SUFFIX,example.com,DIRECT')).assertEqual(-1);
+      // Proxied targets still re-point to the exit group.
       expect(yaml.indexOf('DOMAIN-SUFFIX,openai.com,Muse · 出口"')).assertLarger(0);
+    });
+
+    it('exitGroupNeverListsDirectAndFailsClosed', 0, () => {
+      // Standard mode with real targets: no DIRECT member.
+      const withTargets: string = ConfigBuilder.buildMihomoConfig(
+        makeBuildInput(makeParsedData(), ProxyMode.STANDARD, undefined));
+      const exitStart: number = withTargets.indexOf('- name: "Muse · 出口"');
+      expect(exitStart).assertLarger(-1);
+      const exitBlock: string = withTargets.substring(exitStart,
+        withTargets.indexOf('- name:', exitStart + 10));
+      expect(exitBlock.indexOf('DIRECT')).assertEqual(-1);
+      expect(exitBlock.indexOf('US-East-01')).assertLarger(0);
+
+      // Empty subscription: fail closed through REJECT, never DIRECT.
+      const emptyData: ParsedSubscriptionData = {
+        proxies: [],
+        groups: [],
+        ruleProviders: [],
+        rules: []
+      };
+      const emptyYaml: string = ConfigBuilder.buildMihomoConfig(
+        makeBuildInput(emptyData, ProxyMode.STANDARD, undefined));
+      expect(emptyYaml.indexOf('- name: "Muse · 出口"\n    type: select\n' +
+        '    proxies:\n      - REJECT')).assertLarger(-1);
+      expect(emptyYaml.indexOf('MATCH,Muse · 出口"')).assertLarger(0);
+    });
+
+    it('museIsPinnedBeforeSubscriptionRules', 0, () => {
+      const input: BuildConfigInput =
+        makeBuildInput(makeParsedData(), ProxyMode.STANDARD, undefined);
+      const yaml: string = ConfigBuilder.buildMihomoConfig(input);
+      const rules: Array<string> = ruleLinesOf(yaml);
+      const suffixIdx: number = indexOfRule(rules, 'DOMAIN-SUFFIX,muse.ai,Muse · 出口');
+      const exactIdx: number = indexOfRule(rules, 'DOMAIN,muse.ai,Muse · 出口');
+      const subIdx: number = indexOfRule(rules, 'DOMAIN-SUFFIX,openai.com');
+      expect(suffixIdx).assertLarger(-1);
+      expect(exactIdx).assertLarger(-1);
+      expect(suffixIdx).assertLess(subIdx);
+      expect(exactIdx).assertLess(subIdx);
+    });
+
+    it('udpStunQuicKillRulesFollowLanBypassesInStandardMode', 0, () => {
+      const input: BuildConfigInput =
+        makeBuildInput(makeParsedData(), ProxyMode.STANDARD, undefined);
+      const yaml: string = ConfigBuilder.buildMihomoConfig(input);
+      const rules: Array<string> = ruleLinesOf(yaml);
+      const lanIdx: number = indexOfRule(rules, '192.168.0.0/16');
+      const quicIdx: number = indexOfRule(rules, 'DST-PORT,443');
+      const stunIdx: number = indexOfRule(rules, 'DST-PORT,3478');
+      const turnIdx: number = indexOfRule(rules, 'DST-PORT,5349');
+      const googleStunIdx: number = indexOfRule(rules, 'DST-PORT,19302');
+      const udpIdx: number = indexOfRule(rules, 'NETWORK,UDP,REJECT');
+      // QUIC/443 is on by default even without a chain injection.
+      expect(quicIdx).assertLarger(lanIdx);
+      expect(stunIdx).assertLarger(lanIdx);
+      expect(turnIdx).assertLarger(lanIdx);
+      expect(googleStunIdx).assertLarger(lanIdx);
+      expect(udpIdx).assertLarger(lanIdx);
+      // Catch-all UDP reject comes last among the kill rules.
+      expect(udpIdx > quicIdx).assertTrue();
+      expect(udpIdx > stunIdx).assertTrue();
     });
 
     it('groupSelectionPlacedFirst', 0, () => {
@@ -778,6 +926,33 @@ export default function proxyBaseAutomationTest() {
       // A zero/negative total refreshed nothing: failure, not "all done".
       expect(formatBatchRefreshSummary(0, 0)).assertEqual('订阅刷新失败');
       expect(formatBatchRefreshSummary(-1, 3)).assertEqual('订阅刷新失败');
+    });
+  });
+
+  describe('proxySettingsMigration', () => {
+    it('migratesLegacyTinyPoolDefaultsToDeepPool', 0, async () => {
+      const prefs: MemoryPrefs = new MemoryPrefs();
+      const legacy: LegacyChainJson = { fallbackPoolSize: 5, maxSlotsPerSharedHost: 2 };
+      await prefs.putString('proxy.chain_advanced', JSON.stringify(legacy));
+      const store: ProxySettingsStore =
+        new ProxySettingsStore(prefs, new PassthroughVault(), null);
+      const snap = await store.loadAll();
+      // Existing installs heal to the 60-slot / 4-per-host defaults.
+      expect(snap.chainAdvanced.fallbackPoolSize).assertEqual(60);
+      expect(snap.chainAdvanced.maxSlotsPerSharedHost).assertEqual(4);
+      // The responsive default cooldown is part of the same defaults.
+      expect(snap.chainAdvanced.switchCooldownSeconds).assertEqual(180);
+    });
+
+    it('keepsDeliberateCustomPoolValues', 0, async () => {
+      const prefs: MemoryPrefs = new MemoryPrefs();
+      const custom: LegacyChainJson = { fallbackPoolSize: 30, maxSlotsPerSharedHost: 3 };
+      await prefs.putString('proxy.chain_advanced', JSON.stringify(custom));
+      const store: ProxySettingsStore =
+        new ProxySettingsStore(prefs, new PassthroughVault(), null);
+      const snap = await store.loadAll();
+      expect(snap.chainAdvanced.fallbackPoolSize).assertEqual(30);
+      expect(snap.chainAdvanced.maxSlotsPerSharedHost).assertEqual(3);
     });
   });
 }

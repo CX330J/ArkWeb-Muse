@@ -9,8 +9,14 @@
  * - §2.1.3 `harmony_chain`: the landing chain is rebuilt with exactly six
  *   keys + `dialer-proxy` (verified shape in `harmony-ai.yaml.redacted:1952`).
  * - §2.7 group topology: `Muse · 链式出口` (select) → `自动容灾优选`
- *   (fallback, disable-udp, interval 300, timeout 6500, expected-status '204',
- *   lazy) + `邻近优选池` (select) + `远端备用池` (select).
+ *   (SELECT, disable-udp) + `邻近优选池` (select) + `远端备用池` (select).
+ *   The fallback group is a plain `select` on purpose: `StickyHealthController`
+ *   drives it through `PUT /proxies/自动容灾优选` (HTTP 200). A mihomo
+ *   `fallback` group rejects that call with HTTP 400 `Must be a Selector`,
+ *   which silently broke both auto-select and sticky failover.
+ * - NO `DIRECT` member is ever emitted in `Muse · 链式出口` or
+ *   `自动容灾优选`: an empty pool fails closed through `REJECT` so traffic can
+ *   never bypass the proxy chain.
  * - §2.5: unique transit server hostnames → airportBypassDomains.
  */
 
@@ -34,17 +40,16 @@ import {
 import { composeFallbackOrder, FallbackRow } from './FallbackComposer';
 import { validateChainPool } from './ChainValidator';
 import { filterRealProxyNodes } from '../config/ConfigBuilder';
+import { DEFAULT_CANDIDATE_POOL_SIZE, DEFAULT_MAX_SLOTS_PER_HOST } from '../core/ProxyConstants';
 
 /** Primary select group users pick from. */
 export const GROUP_PRIMARY = 'Muse · 链式出口';
-/** Fallback (auto disaster-recovery) group. */
+/** Sticky-controller-driven disaster-recovery group (type: select). */
 export const GROUP_FALLBACK = '自动容灾优选';
 /** Near-region pool. */
 export const GROUP_NEAR = '邻近优选池';
 /** Remote backup pool. */
 export const GROUP_REMOTE = '远端备用池';
-
-const FALLBACK_PROBE_URL = 'https://cp.cloudflare.com/generate_204';
 
 /** Alternate landing-role prefix used by some imported chain names. */
 export const CHAIN_PREFIX: string = '落地';
@@ -255,8 +260,10 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   const bypassSeen: Set<string> = new Set<string>();
   const emittedNames: Array<string> = [];
 
-  const poolSize = chainConfig.fallbackPoolSize > 0 ? chainConfig.fallbackPoolSize : 20;
-  const maxShared = chainConfig.maxSlotsPerSharedHost > 0 ? chainConfig.maxSlotsPerSharedHost : 4;
+  const poolSize = chainConfig.fallbackPoolSize > 0
+    ? chainConfig.fallbackPoolSize : DEFAULT_CANDIDATE_POOL_SIZE;
+  const maxShared = chainConfig.maxSlotsPerSharedHost > 0
+    ? chainConfig.maxSlotsPerSharedHost : DEFAULT_MAX_SLOTS_PER_HOST;
 
   // 0. Automatic info/banner filtering: dummy nodes must never become a
   //    transit hop (a "剩余流量" pseudo-node in the relay pool would blackhole
@@ -369,22 +376,22 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   }
 
   const extraGroupsYaml: Array<string> = [];
+  // NO `DIRECT` member: a leaked direct route would expose the raw device IP.
   extraGroupsYaml.push('- name: ' + GROUP_PRIMARY);
   extraGroupsYaml.push('  type: select');
-  extraGroupsYaml.push('  proxies: [' + GROUP_FALLBACK + ', ' + GROUP_NEAR + ', ' + GROUP_REMOTE + ', DIRECT]');
+  extraGroupsYaml.push('  proxies: [' + GROUP_FALLBACK + ', ' + GROUP_NEAR + ', ' + GROUP_REMOTE + ']');
+  // `type: select` (NOT `fallback`): StickyHealthController switches this
+  // group through `PUT /proxies/自动容灾优选`; mihomo rejects that REST call
+  // on a fallback group with HTTP 400 `Must be a Selector`.
   extraGroupsYaml.push('- name: ' + GROUP_FALLBACK);
-  extraGroupsYaml.push('  type: fallback');
+  extraGroupsYaml.push('  type: select');
+  extraGroupsYaml.push('  disable-udp: true');
   if (fallbackMembers.length > 0) {
     extraGroupsYaml.push('  proxies: [' + fallbackMembers.join(', ') + ']');
   } else {
-    extraGroupsYaml.push('  proxies: [DIRECT]');
+    // Fail closed — never silently fall back to DIRECT.
+    extraGroupsYaml.push('  proxies: [REJECT]');
   }
-  extraGroupsYaml.push('  url: ' + FALLBACK_PROBE_URL);
-  extraGroupsYaml.push('  interval: 300');
-  extraGroupsYaml.push('  timeout: 6500');
-  extraGroupsYaml.push("  expected-status: '204'");
-  extraGroupsYaml.push('  disable-udp: true');
-  extraGroupsYaml.push('  lazy: true');
   extraGroupsYaml.push('- name: ' + GROUP_NEAR);
   extraGroupsYaml.push('  type: select');
   extraGroupsYaml.push('  disable-udp: true');

@@ -23,15 +23,23 @@
  * user persisted a selection) — never rebuilt field-by-field.
  *
  * Rules pipeline (in emission order):
- *   1. airportBypassDomains DIRECT (prevents chain bootstrap loops)
+ *   1. airportBypassDomains DIRECT (prevents chain bootstrap loops) plus an
+ *      IP-CIDR /32 bypass when a transit server is a raw IP literal
  *   2. RFC1918/LAN IP-CIDR DIRECT
- *   3. subscription rules with GEOIP/GEOSITE dropped when no geo DB exists
- *      (mihomo crashes at startup otherwise), non-DIRECT targets re-pointed
- *      to the primary exit group
- *   4. QUIC reject (AND,((NETWORK,UDP),(DST-PORT,443)),REJECT) for muse.ai
- *      and, when rejectOverseasQuic, a catch-all UDP/443 reject — AFTER the
- *      domestic/LAN bypasses so local UDP stays clean
- *   5. MATCH,<primaryExitGroupName> (guaranteed)
+ *   3. explicit muse.ai pinning to the exit group BEFORE any subscription
+ *      rule (a stale airport rule can never hijack the target site)
+ *   4. UDP / WebRTC STUN / QUIC leak kill rules — AFTER the LAN bypasses:
+ *      UDP/443 (when rejectOverseasQuic, also in standard mode), STUN/TURN
+ *      ports 3478/5349/19302 and a catch-all NETWORK,UDP,REJECT. Zero
+ *      non-LAN UDP can escape the TCP proxy directly.
+ *   5. subscription rules with GEOIP/GEOSITE dropped when no geo DB exists
+ *      (mihomo crashes at startup otherwise). Rules whose target is DIRECT
+ *      are dropped entirely (an airport rule must never punch a hole in the
+ *      anti-leak shield); every other target is re-pointed to the exit group.
+ *   6. MATCH,<primaryExitGroupName> (guaranteed)
+ *
+ * Exit-group contract: `Muse · 出口` / `Muse · 链式出口` NEVER list DIRECT.
+ * An empty target set fails closed through REJECT.
  */
 
 import {
@@ -78,6 +86,15 @@ export const CHAINED_EXIT_GROUP: string = 'Muse · 链式出口';
 const AUTO_GROUP: string = 'Muse · 自动选择';
 
 const QUIC_REJECT_RULE: string = 'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT';
+/** WebRTC / STUN / TURN / QUIC-over-UDP kill ports (always rejected). */
+const UDP_KILL_RULES: Array<string> = [
+  'AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT',
+  'AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT',
+  'AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT',
+  'NETWORK,UDP,REJECT'
+];
+/** Muse target pinned to the exit group before any subscription rule. */
+const MUSE_DOMAIN: string = 'muse.ai';
 
 /**
  * Banner / info keywords used to drop provider-injected dummy "nodes" whose
@@ -211,6 +228,24 @@ function leadingSpacesOf(line: string): number {
   return line.length - line.replace(/^\s+/, '').length;
 }
 
+/**
+ * True when a transit server is a raw IP literal rather than a hostname.
+ * IPv4 gets an `IP-CIDR,<ip>/32` bypass; IPv6 gets `IP-CIDR6,<ip>/128`.
+ */
+function isIpLiteral(server: string): boolean {
+  const value: string = server.trim();
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(value)) {
+    return true;
+  }
+  // Hostnames cannot contain ':', so any colon means an IPv6 literal.
+  return value.indexOf(':') >= 0;
+}
+
+/** True when the value is an IPv6 literal (colon present). */
+function isIpv6Literal(server: string): boolean {
+  return server.trim().indexOf(':') >= 0;
+}
+
 /** Strip a surrounding YAML quote pair (single or double). */
 function stripYamlQuotes(value: string): string {
   const v: string = value.trim();
@@ -280,10 +315,10 @@ function splitChainGroupBlocks(entries: Array<string>): Array<Array<string>> {
  * and the fast standard auto-select path keep working after deduplication.
  *
  * The chain composer emits `proxies: [...]` inline; a block list is also
- * handled. The selected member is hoisted to the head and `extraMember` (the
- * auto-select group) is inserted before DIRECT when it is missing.
- * Indentation is preserved exactly, so the rewritten block still sits on the
- * uniform 2-space grid.
+ * handled. DIRECT is stripped (the chained exit must never bypass the
+ * proxy), the selected member is hoisted to the head and `extraMember` (the
+ * auto-select group) is appended when it is missing. Indentation is preserved
+ * exactly, so the rewritten block still sits on the uniform 2-space grid.
  */
 function rewriteChainGroupBlock(block: Array<string>, selection: string,
   extraMember: string): Array<string> {
@@ -316,21 +351,20 @@ function rewriteChainGroupBlock(block: Array<string>, selection: string,
       }
     }
   }
-  let ordered: Array<string> = members;
+  // Never preserve a DIRECT member: the chained exit group must not be able
+  // to bypass the proxy chain (an old persisted block may still carry one).
+  let ordered: Array<string> = members.filter(
+    (m: string): boolean => m.trim().toUpperCase() !== 'DIRECT');
   if (selection.length > 0 && ordered.indexOf(selection) >= 0) {
     // Persisted user choice moves to the head so the kernel boots on it.
     ordered = [selection].concat(ordered.filter((m: string): boolean => m !== selection));
   }
   if (extraMember.length > 0 && ordered.indexOf(extraMember) < 0) {
-    const directIdx: number = ordered.indexOf('DIRECT');
-    if (directIdx >= 0) {
-      ordered.splice(directIdx, 0, extraMember);
-    } else {
-      ordered.push(extraMember);
-    }
+    ordered.push(extraMember);
   }
   if (ordered.length === 0) {
-    return block;
+    // Fail closed instead of silently routing direct.
+    ordered = ['REJECT'];
   }
   if (listIndex < 0) {
     // No proxies list at all: append one on the 2-space grid.
@@ -598,7 +632,6 @@ export class ConfigBuilder {
     for (let i = 0; i < nodes.length; i++) {
       allTargets.push(nodes[i].name);
     }
-    const firstPick: string = allTargets.length > 0 ? allTargets[0] : 'DIRECT';
     L.push('proxy-groups:');
     // Skip the synthetic exit group when the chain composer owns that name.
     // The composer block (emitted below at the same 2-space indent) already
@@ -608,16 +641,17 @@ export class ConfigBuilder {
       L.push('  - name: ' + q(exitGroup));
       L.push('    type: select');
       L.push('    proxies:');
-      L.push('      - ' + q(firstPick));
-      for (let i = 0; i < allTargets.length; i++) {
-        if (allTargets[i] !== firstPick) {
+      if (allTargets.length === 0) {
+        // Fail closed: an exit group with no real member must never DIRECT.
+        L.push('      - REJECT');
+      } else {
+        for (let i = 0; i < allTargets.length; i++) {
           L.push('      - ' + q(allTargets[i]));
         }
+        if (chainActive) {
+          L.push('      - ' + q(AUTO_GROUP));
+        }
       }
-      if (chainActive) {
-        L.push('      - ' + q(AUTO_GROUP));
-      }
-      L.push('      - DIRECT');
     }
 
     // ---------- auto-select group (chained mode keeps a fast standard path) ----------
@@ -701,32 +735,58 @@ export class ConfigBuilder {
     // ---------- rules ----------
     L.push('rules:');
     // 1. Airport bypass FIRST — transit/landing endpoints must never loop
-    //    back through the proxy itself.
+    //    back through the proxy itself. An IP-literal transit server gets an
+    //    IP-CIDR /32 (IPv4) or IP-CIDR6 /128 (IPv6) bypass instead of a
+    //    meaningless DOMAIN-SUFFIX rule.
     if (chainActive && chain !== undefined) {
       for (let i = 0; i < chain.airportBypassDomains.length; i++) {
         const domain: string = chain.airportBypassDomains[i].trim();
-        if (domain.length > 0) {
+        if (domain.length === 0) {
+          continue;
+        }
+        if (isIpLiteral(domain)) {
+          if (isIpv6Literal(domain)) {
+            L.push('  - IP-CIDR6,' + domain + '/128,DIRECT,no-resolve');
+          } else {
+            L.push('  - IP-CIDR,' + domain + '/32,DIRECT,no-resolve');
+          }
+        } else {
           L.push('  - DOMAIN-SUFFIX,' + domain + ',DIRECT');
         }
       }
     }
-    // 2. RFC1918 / LAN direct (no geo DB needed).
+    // 2. RFC1918 / LAN direct (no geo DB needed). These MUST stay above the
+    //    UDP kill switch so local/LAN UDP keeps working.
     L.push('  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve');
     L.push('  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve');
     L.push('  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve');
     L.push('  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve');
     L.push('  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve');
-    // 3. Subscription rules: GEOIP/GEOSITE dropped (no local geo DB — mihomo
-    //    would crash fetching MMDB), other targets re-pointed to the exit.
+    // 3. Explicit Muse pinning BEFORE any subscription rule: no stale airport
+    //    rule (DIRECT, REJECT or a dead group) can hijack the target site.
+    L.push('  - ' + q('DOMAIN-SUFFIX,' + MUSE_DOMAIN + ',' + exitGroup));
+    L.push('  - ' + q('DOMAIN,' + MUSE_DOMAIN + ',' + exitGroup));
+    // 4. UDP / WebRTC STUN / QUIC leak kill rules, AFTER the LAN bypasses so
+    //    zero non-LAN UDP (STUN 3478, TURN 5349, Google STUN 19302, QUIC 443)
+    //    can ever escape outside the TCP proxy. rejectOverseasQuic defaults
+    //    to TRUE and applies to standard mode as well.
+    const wantQuicReject: boolean = chain !== undefined ? chain.rejectOverseasQuic : true;
+    if (wantQuicReject) {
+      L.push('  - ' + q(QUIC_REJECT_RULE));
+    }
+    for (let i = 0; i < UDP_KILL_RULES.length; i++) {
+      L.push('  - ' + q(UDP_KILL_RULES[i]));
+    }
+    // 5. Subscription rules: GEOIP/GEOSITE dropped (no local geo DB — mihomo
+    //    would crash fetching MMDB). DIRECT-target rules are dropped whole:
+    //    a third-party airport rule must never punch a hole in the shield.
+    //    Every remaining target is re-pointed to the exit group.
     let hasMatch: boolean = false;
     for (let i = 0; i < input.parsed.rules.length; i++) {
       const raw: string = input.parsed.rules[i];
       const head: string = raw.split(',')[0].trim().toUpperCase();
       if (head === 'GEOIP' || head === 'GEOSITE' || head === 'GEOIP6') {
         continue;
-      }
-      if (head === 'MATCH') {
-        hasMatch = true;
       }
       const parts: Array<string> = raw.split(',');
       let targetIndex: number = parts.length - 1;
@@ -735,23 +795,21 @@ export class ConfigBuilder {
       }
       if (targetIndex >= 0 && parts.length > 1) {
         const target: string = parts[targetIndex].trim().replace(/^["']|["']$/g, '');
-        if (target !== 'DIRECT' && target !== 'REJECT' && target !== 'REJECT-DROP' &&
-          target !== 'PASS' && target !== exitGroup) {
+        const targetUpper: string = target.toUpperCase();
+        if (targetUpper === 'DIRECT') {
+          continue;
+        }
+        if (targetUpper !== 'REJECT' && targetUpper !== 'REJECT-DROP' &&
+          targetUpper !== 'PASS' && target !== exitGroup) {
           parts[targetIndex] = exitGroup;
         }
       }
+      if (head === 'MATCH') {
+        hasMatch = true;
+      }
       L.push('  - ' + q(parts.join(',')));
     }
-    const wantQuicReject: boolean = chainActive && chain !== undefined
-      ? chain.rejectOverseasQuic : false;
-    // 4. Overseas QUIC reject (covers muse.ai & all UDP/443): forces HTTP/3
-    //    to fall back to TCP/TLS, which the local mixed inbound proxies
-    //    correctly. Emitted only when rejectOverseasQuic === true, AFTER the
-    //    domestic/LAN bypasses so local UDP stays untouched.
-    if (wantQuicReject) {
-      L.push('  - ' + q(QUIC_REJECT_RULE));
-    }
-    // 5. Guaranteed MATCH fallback.
+    // 6. Guaranteed MATCH fallback.
     if (!hasMatch) {
       L.push('  - ' + q('MATCH,' + exitGroup));
     }

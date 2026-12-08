@@ -10,9 +10,12 @@
  *   3 near + 1 remote per shared host;
  * - Pass 4: fill remaining up to poolSize, demoting degraded hosts to tail.
  *
- * Result guarantees (measured in the source: 20 members / 20 distinct
- * (server, port) / 17 distinct hostnames / 4 slots on the shared host).
+ * Result guarantees (default mobile pool: up to 60 members / 60 distinct
+ * (server, port) / every imported airport represented / at most 4 slots on
+ * any shared host).
  */
+
+import { DEFAULT_CANDIDATE_POOL_SIZE, DEFAULT_MAX_SLOTS_PER_HOST } from '../core/ProxyConstants';
 
 /** One candidate row fed to the composer. */
 export interface FallbackRow {
@@ -35,10 +38,10 @@ export interface FallbackRow {
   airport: string;
 }
 
-/** Default pool size (§2.7: 20 members). */
-export const DEFAULT_POOL_SIZE = 20;
+/** Default pool size (deep 60-slot multi-airport rotation). */
+export const DEFAULT_POOL_SIZE = DEFAULT_CANDIDATE_POOL_SIZE;
 /** Default shared-host cap (healthy). */
-export const DEFAULT_MAX_SLOTS_PER_SHARED_HOST = 4;
+export const DEFAULT_MAX_SLOTS_PER_SHARED_HOST = DEFAULT_MAX_SLOTS_PER_HOST;
 /** Shared-host cap when the host is degraded. */
 export const DEFAULT_MAX_SLOTS_DEGRADED_HOST = 2;
 /** Max near slots per shared host (then one remote slot). */
@@ -142,7 +145,7 @@ function maxSlotsFor(row: FallbackRow): number {
  * Compose the ordered fallback member list.
  *
  * @param rows all admissible chain candidates (one per minted chain)
- * @param poolSize final member cap (default 20)
+ * @param poolSize final member cap (default 60)
  * @param maxSlotsPerSharedHost configured shared-host cap (default 4)
  * @param championName chain to pin first (skipped when its host is degraded)
  */
