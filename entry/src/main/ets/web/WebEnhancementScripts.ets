@@ -64,18 +64,35 @@
  *    pre-decoded (`img.decode()` warm, rejection swallowed), then a
  *    PROACTIVE `#__museNavGlyphHold` mount covers ONLY the `long === true`
  *    slots (Feed/Ideas/Goals/Library — never Chat/More) with those textures
- *    while the live `<svg>` nodes are left completely untouched. Teardown:
- *    one hard cap at NAV_HYDRATION_HOLD_MAX_MS (7,000 ms from mount) and,
- *    once `load` fires, NAV_HYDRATION_HOLD_AFTER_LOAD_MS (3,800 ms after
+ *    while the live `<svg>` nodes are left completely untouched. D10/D14
+ *    live proof: an `<img>` that loads while its ancestor is DETACHED never
+ *    paints when that subtree is appended later in ArkWeb, so the overlay
+ *    div is connected to the document FIRST and every held glyph is a
+ *    FRESH `<img>` appended to it BEFORE its data-URL `src` is assigned
+ *    (cache hit; load starts on a connected element) — `mountMissing()`
+ *    gets the same treatment. The layer is promoted into the CSS top layer
+ *    (guarded `showPopover()`) and forces exactly ONE synchronous
+ *    display-list record on ITSELF via `offsetWidth` (the pinned
+ *    two-`offsetHeight`-site contract stays intact). Held bitmaps carry no
+ *    filter. Teardown:
+ *    one hard cap at NAV_HYDRATION_HOLD_MAX_MS (10,000 ms from mount) and,
+ *    once `load` fires, NAV_HYDRATION_HOLD_AFTER_LOAD_MS (4,500 ms after
  *    load — whichever deadline is sooner), plus an INSTANT user-intent
  *    cancel: a capture-phase passive `pointerdown`/`touchstart` on the
  *    bottom nav ends the hold before the tap's active-state paints, so a
- *    tab switch in the first seconds is never masked. `prime()` runs
- *    re-sync the mounted `<img>` rects IN PLACE (a > 2 px l/t/w/h shift
- *    updates the style only, keeping the decoded texture mounted) instead
- *    of re-cloning. While the hold is active, `checkHold()` keeps the layer
- *    when `n >= shots.length` and lets `mountMissing()` take over cleanly
- *    on a real `n < shots.length` DOM removal. `scanNavSvg()` also queues
+ *    tab switch in the first seconds is never masked. The DCL+300 snapshot
+ *    can predate the settled layout (viewport meta + hydration move the
+ *    fixed nav down without any `resize` event — Iter 50 D1 live proof), so
+ *    the four `prime()` samples still refresh the snapshot, and every
+ *    `checkHold()` while the hold is mounted re-syncs the mounted `<img>`
+ *    rects IN PLACE from the LIVE icons by horizontal slot index
+ *    (`snap()`/`findIcons()` order). A > 2 px l/t/w/h shift rewrites only
+ *    the style (the decoded texture stays mounted, so no destroy/remount
+ *    flicker), and the stored shot rect follows so a later `mountMissing()`
+ *    takeover uses the same fresh geometry. While the hold is active,
+ *    `checkHold()` keeps the layer when `n >= shots.length` and lets
+ *    `mountMissing()` take over cleanly on a real `n < shots.length` DOM
+ *    removal. `scanNavSvg()` also queues
  *    a newly inserted vector child's enclosing nav `<svg>` (path-level
  *    hydration replacement), and `navProbe()` treats a vector node under a
  *    `<nav>` as strong so the observer reaches that scan. Still ZERO
@@ -942,13 +959,15 @@ export const NAV_HOLD_NONNAV_COALESCE_MS: number = 120;
  * released this many ms later — it covers the full ~1.1–2.5 s pill fade +
  * message-list mount that follows `load` in the measured cold starts.
  */
-export const NAV_HYDRATION_HOLD_AFTER_LOAD_MS: number = 3800;
+export const NAV_HYDRATION_HOLD_AFTER_LOAD_MS: number = 4500;
 /**
  * Hard cap (ms from mount) for the hydration hold even when `load` is slow:
  * the hold can never outlive this deadline, so a page that never fires
- * `load` still gets its layer torn down.
+ * `load` still gets its layer torn down. Live v21 R3/D3 runs measured pill
+ * fades ending up to ~1 s AFTER `mount + 7,000 ms` (late `load`), so the
+ * safety net is sized to the observed worst case.
  */
-export const NAV_HYDRATION_HOLD_MAX_MS: number = 7000;
+export const NAV_HYDRATION_HOLD_MAX_MS: number = 10000;
 
 /**
  * Passive icon warm-up + broken-icon recovery + non-mutating nav-glyph
@@ -1171,12 +1190,12 @@ const ICON_BOOST_JS_BODY: string =
   'var GMIN=' + NAV_GLYPH_MIN_ICON_PX.toString() + ';' +
   'var armed=false,shots=null,ov=null,mo=null,ft=0,wt=0,rh=0,ovSlots=null,holdTimer=0;' +
   // Iteration 50: proactive hydration bitmap hold state. HLOAD releases the
-  // layer 3,800 ms after `load`; HCAP bounds it 7,000 ms from mount. The
+  // layer 4,500 ms after `load`; HCAP bounds it 10,000 ms from mount. The
   // hold owns `ov`/`ovSlots` only while `ovHydration` is true, so a later
   // mountMissing() layer is never torn down by the hold's timers.
   'var HLOAD=' + NAV_HYDRATION_HOLD_AFTER_LOAD_MS.toString() + ';' +
   'var HCAP=' + NAV_HYDRATION_HOLD_MAX_MS.toString() + ';' +
-  'var hydrationHoldActive=false,hydrationHoldDone=false,ovHydration=false,ht=0,lt=0,hMountedAt=0,hNav=null,hSlots=null,hImgs=null;' +
+  'var hydrationHoldActive=false,hydrationHoldDone=false,ovHydration=false,ht=0,lt=0,hMountedAt=0,hNav=null,hSlots=null,hImgs=null,hRects=null;' +
   // ---- Iteration 46A: 1-frame Skia reset for replaced bottom-nav <svg> ----
   // React hydration can swap the 6 bottom-<nav> <svg> nodes IN PLACE while
   // all 6 stay mounted (`n === 6`), leaving Skia's first paint of the long
@@ -1500,6 +1519,11 @@ const ICON_BOOST_JS_BODY: string =
   // of its saved center, so surviving slots are never double-drawn and a
   // PARTIAL dropout (e.g. 6 -> 2) mounts exactly the missing glyphs.
   'var mountMissing=function(liveIcons){try{' +
+  // Iteration 50 (R2/R3 live proof): while the proactive hydration layer is
+  // mounted it IS the cover — a transient hydration teardown (n < 6, n = 0)
+  // must not replace it, or the layer dies mid-window and the pill fade is
+  // left naked. The 46A takeover resumes as soon as the hold ends.
+  'if(hydrationHoldActive&&ovHydration){return;}' +
   'if(document.hidden||!shots||shots.length<HMIN){return;}' +
   'var root=document.documentElement||document.body;' +
   'if(!root){return;}' +
@@ -1529,18 +1553,28 @@ const ICON_BOOST_JS_BODY: string =
   'st.position="fixed";st.left="0";st.top="0";' +
   'st.width="100vw";st.height="100vh";' +
   'st.pointerEvents="none";st.zIndex="2147483646";st.overflow="hidden";' +
+  // Iteration 50 live proof (D10/D14): connect the layer FIRST, then create
+  // every glyph as a FRESH <img>, append it, and only THEN assign src — an
+  // <img> that loads while detached never paints on ArkWeb.
+  'root.appendChild(d);ov=d;ovSlots=sel;' +
   'for(i=0;i<missing.length;i++){' +
   'var g=missing[i].n,sh=missing[i];' +
-  'if(g&&g.style){' +
-  'g.style.position="absolute";g.style.left=sh.l+"px";g.style.top=sh.t+"px";' +
-  'g.style.width=sh.w+"px";g.style.height=sh.h+"px";g.style.pointerEvents="none";' +
+  'if(g&&g.tagName==="IMG"&&g.src){' +
+  'var gf=document.createElement("img");gf.setAttribute("alt","");' +
+  'gf.style.position="absolute";gf.style.left=sh.l+"px";gf.style.top=sh.t+"px";' +
+  'gf.style.width=sh.w+"px";gf.style.height=sh.h+"px";gf.style.pointerEvents="none";' +
   // Iteration 44A: our private clones sit on Skia's safe offscreen raster
   // path explicitly; the page-wide CSS shield only covers live nodes.
+  'gf.style.filter="opacity(0.999)";' +
+  'd.appendChild(gf);' +
+  'gf.src=g.src;g=gf;' +
+  '}else if(g&&g.style){' +
+  'g.style.position="absolute";g.style.left=sh.l+"px";g.style.top=sh.t+"px";' +
+  'g.style.width=sh.w+"px";g.style.height=sh.h+"px";g.style.pointerEvents="none";' +
   'g.style.filter="opacity(0.999)";' +
-  '}' +
   'd.appendChild(g);' +
   '}' +
-  'root.appendChild(d);ov=d;ovSlots=sel;' +
+  '}' +
   // Iteration 44A: force exactly ONE synchronous display-list record on OUR
   // private overlay only (display:none -> offsetHeight -> block). Live
   // page nodes are never touched, so page SVGs keep zero forced reads.
@@ -1571,7 +1605,7 @@ const ICON_BOOST_JS_BODY: string =
   'if(nav&&withinNav(ev&&ev.target,nav)){endHydrationHold();}' +
   '}catch(e){}};' +
   // Once `load` fires, release HLOAD ms later — unless the HCAP deadline
-  // (mount + 7,000 ms) already fires sooner; then the hard cap stays.
+  // (mount + 10,000 ms) already fires sooner; then the hard cap stays.
   'var armLoadTimer=function(){try{' +
   'if(!hydrationHoldActive){return;}' +
   'var cap=hMountedAt+HCAP;' +
@@ -1592,28 +1626,28 @@ const ICON_BOOST_JS_BODY: string =
   // took over a real DOM removal is left to its own 3,500 ms failsafe.
   'if(ovHydration&&ov){hideOverlay();}' +
   '}catch(e){}};' +
-  // In-place rect re-sync used by the one-shot prime() samples while the
-  // hold is mounted: match each held slot to its nearest live icon by
-  // horizontal center proximity and fix a > 2 px l/t/w/h shift by writing
-  // ONLY the <img> style — the pre-decoded GPU texture stays mounted, so
-  // no destroy/remount flicker is possible.
+  // In-place rect re-sync used while the hold is mounted. Iter 50 live
+  // forensics (D1): the DCL+300 snapshot can predate the settled page
+  // layout (viewport meta + hydration move the fixed nav down by tens of
+  // px without any `resize` event), so a proximity gate can never migrate
+  // the layer. `snap()` iterates `findIcons()` in DOM (horizontal slot)
+  // order, therefore held slot index `hSlots[i]` always maps to
+  // `liveIcons[hSlots[i]]`. A > 2 px l/t/w/h shift rewrites ONLY the
+  // mounted <img> style and the stored shot rect — the pre-decoded GPU
+  // texture stays mounted, so no destroy/remount flicker is possible and
+  // a later mountMissing() takeover uses the same fresh geometry.
   'var resyncHydrationHold=function(liveIcons){try{' +
-  'if(!hydrationHoldActive||!ovHydration||!ov||!shots||!hImgs||!liveIcons){return;}' +
+  'if(!hydrationHoldActive||!ovHydration||!ov||!shots||!hImgs||!hRects||!liveIcons){return;}' +
+  'if(liveIcons.length<shots.length){return;}' +
   'for(var i=0;i<hImgs.length;i++){' +
-  'var shot=shots[hSlots[i]],img=hImgs[i];' +
-  'if(!shot||!img||!img.style){continue;}' +
-  'var cx=shot.l+shot.w/2,lim=Math.max(shot.w,shot.h),best=null,bestDx=0;' +
-  'for(var j=0;j<liveIcons.length;j++){' +
-  'var lr=liveIcons[j].getBoundingClientRect?liveIcons[j].getBoundingClientRect():null;' +
+  'var idx=hSlots[i],shot=shots[idx],img=hImgs[i],cur=hRects[i];' +
+  'if(!shot||!img||!img.style||!cur||idx>=liveIcons.length){continue;}' +
+  'var lr=liveIcons[idx].getBoundingClientRect?liveIcons[idx].getBoundingClientRect():null;' +
   'if(!lr||lr.width<GMIN||lr.height<GMIN){continue;}' +
-  'var dx=Math.abs(lr.left+lr.width/2-cx);' +
-  'if(dx>lim){continue;}' +
-  'if(best===null||dx<bestDx){best=lr;bestDx=dx;}' +
-  '}' +
-  'if(!best){continue;}' +
-  'if(Math.abs(best.left-shot.l)>2||Math.abs(best.top-shot.t)>2||' +
-  'Math.abs(best.width-shot.w)>2||Math.abs(best.height-shot.h)>2){' +
-  'shot.l=best.left;shot.t=best.top;shot.w=best.width;shot.h=best.height;' +
+  'if(Math.abs(lr.left-cur.l)>2||Math.abs(lr.top-cur.t)>2||' +
+  'Math.abs(lr.width-cur.w)>2||Math.abs(lr.height-cur.h)>2){' +
+  'cur.l=lr.left;cur.t=lr.top;cur.w=lr.width;cur.h=lr.height;' +
+  'shot.l=lr.left;shot.t=lr.top;shot.w=lr.width;shot.h=lr.height;' +
   'img.style.left=shot.l+"px";img.style.top=shot.t+"px";' +
   'img.style.width=shot.w+"px";img.style.height=shot.h+"px";' +
   '}' +
@@ -1621,6 +1655,10 @@ const ICON_BOOST_JS_BODY: string =
   '}catch(e){}};' +
   'var mountHydrationHold=function(){try{' +
   'if(hydrationHoldActive||hydrationHoldDone){return;}' +
+  // Iter 50 live proof (R1/R3): the pill fade can begin BEFORE the window
+  // `load` event (hydration starts at document-end; `load` may lag on
+  // subresources), so the hold arms at the FIRST snapshot and relies on the
+  // load + 4,500 ms release plus the 10,000 ms hard cap.
   'if(document.hidden||!shots||shots.length<HMIN){return;}' +
   'var root=document.documentElement||document.body;' +
   'if(!root){return;}' +
@@ -1634,23 +1672,54 @@ const ICON_BOOST_JS_BODY: string =
   'var st=d.style;' +
   'st.position="fixed";st.left="0";st.top="0";' +
   'st.width="100vw";st.height="100vh";' +
-  'st.pointerEvents="none";st.zIndex="2147483646";st.overflow="hidden";' +
+  'st.pointerEvents="none";st.zIndex="2147483647";st.overflow="hidden";' +
   'st.background="transparent";' +
-  'var imgs=[];' +
+  // Iteration 50 live proof (D10/D14): an <img> that LOADS while its
+  // ancestor is DETACHED never paints when that subtree is appended later
+  // on ArkWeb — the reused snap images and the freshly-built-but-detached
+  // images stayed invisible, while images appended to an ALREADY-CONNECTED
+  // overlay painted immediately. The overlay is therefore connected FIRST
+  // and every held glyph is a FRESH <img> appended to it BEFORE its src is
+  // assigned, so the load starts on a connected element (data-URL cache
+  // hit: decode is instant). No filter, no forced display-list record —
+  // the offsetHeight contract stays at exactly the two owned sites.
+  'root.appendChild(d);ov=d;ovSlots=sel;ovHydration=true;' +
+  // Top-layer promotion (Popover API, guarded; inert fallback) keeps the
+  // private layer above any page stacking context.
+  'try{' +
+  'if(d.showPopover){' +
+  'd.setAttribute("popover","manual");' +
+  'd.style.border="0";d.style.padding="0";d.style.margin="0";' +
+  'd.showPopover();' +
+  '}' +
+  '}catch(e){}' +
+  'var imgs=[],rects=[];' +
   'for(i=0;i<sel.length;i++){' +
   'var shot=shots[sel[i]],g=shot.n;' +
-  'if(g&&g.style){' +
+  'if(g&&g.tagName==="IMG"&&g.src){' +
+  'var gf=document.createElement("img");gf.setAttribute("alt","");' +
+  'gf.style.position="absolute";gf.style.left=shot.l+"px";gf.style.top=shot.t+"px";' +
+  'gf.style.width=shot.w+"px";gf.style.height=shot.h+"px";' +
+  'gf.style.pointerEvents="none";' +
+  'd.appendChild(gf);' +
+  'gf.src=g.src;g=gf;' +
+  '}else if(g&&g.style){' +
   'g.style.position="absolute";g.style.left=shot.l+"px";g.style.top=shot.t+"px";' +
   'g.style.width=shot.w+"px";g.style.height=shot.h+"px";g.style.pointerEvents="none";' +
-  'g.style.filter="opacity(0.999)";' +
+  'd.appendChild(g);' +
   '}' +
-  'd.appendChild(g);imgs.push(g);' +
+  'imgs.push(g);' +
+  'rects.push({l:shot.l,t:shot.t,w:shot.w,h:shot.h});' +
   '}' +
-  'root.appendChild(d);ov=d;ovSlots=sel;ovHydration=true;' +
-  'hSlots=sel;hImgs=imgs;' +
-  // The pre-decoded bitmaps need no forced display-list record: img.decode()
-  // already produced the GPU texture, and the offsetHeight contract stays at
-  // exactly the two owned sites (44A overlay record + 46A nav-svg reset).
+  // Iteration 50 live proof (R2/D15): a freshly mounted layer is not
+  // guaranteed to rasterize until a later paint pass; a pill fade starting
+  // < ~4 s after mount then finds the layer empty. Force exactly ONE
+  // synchronous display-list record on OUR private overlay
+  // (display:none -> offsetWidth -> block). offsetWIDTH (not offsetHeight)
+  // keeps the pinned two-site offsetHeight contract untouched, and live
+  // page nodes are never read or written.
+  'd.style.display="none";void d.offsetWidth;d.style.display="block";' +
+  'hSlots=sel;hImgs=imgs;hRects=rects;' +
   'window.' + NAV_HOLD_MOUNTS_WINDOW_KEY + '=(Number(window.' +
   NAV_HOLD_MOUNTS_WINDOW_KEY + ')||0)+1;' +
   'hydrationHoldActive=true;hMountedAt=Date.now();hNav=bottomNav();' +
@@ -1675,26 +1744,42 @@ const ICON_BOOST_JS_BODY: string =
   'if(!armed){return;}' +
   'if(document.hidden){disarm();return;}' +
   'var ic=findIcons(),n=ic?ic.length:0;' +
+  // Iteration 50 (D1 live proof): keep the stored shot GEOMETRY in lockstep
+  // with the live icons on every check. This is a rect-only sync (zero
+  // cloning / serialization) so the one-shot primes and mountMissing()
+  // always operate on the SETTLED nav position even when the page moved the
+  // fixed nav after the snapshot was taken.
+  'if(shots&&ic&&n>=shots.length){' +
+  'for(var g=0;g<shots.length;g++){' +
+  'var gr=ic[g].getBoundingClientRect?ic[g].getBoundingClientRect():null;' +
+  'if(!gr||gr.width<GMIN||gr.height<GMIN){continue;}' +
+  'var gs=shots[g];' +
+  'if(Math.abs(gr.left-gs.l)>2||Math.abs(gr.top-gs.t)>2||' +
+  'Math.abs(gr.width-gs.w)>2||Math.abs(gr.height-gs.h)>2){' +
+  'gs.l=gr.left;gs.t=gr.top;gs.w=gr.width;gs.h=gr.height;}' +
+  '}' +
+  '}' +
   'if(n>=HMIN){' +
   'if(shots===null||refresh===true){' +
-  // Iteration 50: while the hydration hold is mounted, a prime() sample
-  // must NOT re-clone or rebuild the layer; the in-place re-sync below
-  // updates the saved rects instead.
-  'if(!(hydrationHoldActive&&ovHydration&&ov)){' +
+  // Iteration 50: the one-shot prime() samples always refresh the
+  // snapshot (fresh geometry); a mounted hydration hold is never rebuilt,
+  // its <img> rects are moved in place by resyncHydrationHold() below.
   'var s=snap(ic);' +
   'if(s){shots=s;' +
   'try{window.' + SVG_TOTAL_WINDOW_KEY + '=document.querySelectorAll?' +
   'document.querySelectorAll("svg").length:n;}catch(e){}}' +
-  '}' +
   '}' +
   // Iteration 50: mount the proactive bitmap hold as soon as a snapshot
   // exists (cold start only / visible document only; guarded internally).
   'if(!hydrationHoldDone&&!hydrationHoldActive){mountHydrationHold();}' +
   // A full recovery (n >= shots.length) hides the layer immediately; a
   // partial one (e.g. 5 of 6 live) mounts only the missing slots.
-  // Iteration 50: a mounted hydration hold is KEPT at n >= shots.length
-  // (only its rects are re-synced); mountMissing() still takes over on a
-  // real DOM removal (n < shots.length).
+  // Iteration 50: while the hydration hold is ACTIVE it stays the sole
+  // cover — the transient hydration teardown (n dips below shots.length,
+  // including n = 0) must NOT hand over to mountMissing(), which would
+  // destroy the hold mid-window and leave the pill fade naked (R2/R3 live
+  // proof). mountMissing() itself declines while the hold layer is mounted;
+  // the 46A path resumes the moment the hold ends.
   'if(shots&&shots.length>=HMIN&&n<shots.length){mountMissing(ic);}' +
   'else if(hydrationHoldActive&&ovHydration){resyncHydrationHold(ic);}' +
   'else if(ov){hideOverlay();}' +

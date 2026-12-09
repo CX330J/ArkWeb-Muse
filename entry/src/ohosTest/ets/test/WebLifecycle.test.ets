@@ -613,8 +613,8 @@ export default function webLifecycleTest() {
       it('addsTheIter50ProactiveHydrationBitmapHold', 0, () => {
         // Iteration 50 (iter49a §A.2–A.7): the #F3F4F6 pill fade drops only
         // the long-path nav glyphs while the DOM keeps n = 6 at opacity 1.
-        expect(NAV_HYDRATION_HOLD_AFTER_LOAD_MS).assertEqual(3800);
-        expect(NAV_HYDRATION_HOLD_MAX_MS).assertEqual(7000);
+        expect(NAV_HYDRATION_HOLD_AFTER_LOAD_MS).assertEqual(4500);
+        expect(NAV_HYDRATION_HOLD_MAX_MS).assertEqual(10000);
         expect(ICON_BOOST_JS.includes('var HLOAD=' +
           NAV_HYDRATION_HOLD_AFTER_LOAD_MS.toString() + ';')).assertTrue();
         expect(ICON_BOOST_JS.includes('var HCAP=' +

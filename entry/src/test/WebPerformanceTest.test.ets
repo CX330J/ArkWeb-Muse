@@ -1397,14 +1397,14 @@ export default function webPerformanceTest() {
     // window, with instant nav-tap cancel and in-place rect re-sync.
     describe('iter50HydrationBitmapHold', () => {
       it('pinsTheHydrationHoldTimebounds', 0, () => {
-        expect(NAV_HYDRATION_HOLD_AFTER_LOAD_MS).assertEqual(3800);
-        expect(NAV_HYDRATION_HOLD_MAX_MS).assertEqual(7000);
+        expect(NAV_HYDRATION_HOLD_AFTER_LOAD_MS).assertEqual(4500);
+        expect(NAV_HYDRATION_HOLD_MAX_MS).assertEqual(10000);
         expect(ICON_BOOST_JS.includes('var HLOAD=' +
           NAV_HYDRATION_HOLD_AFTER_LOAD_MS.toString() + ';')).assertTrue();
         expect(ICON_BOOST_JS.includes('var HCAP=' +
           NAV_HYDRATION_HOLD_MAX_MS.toString() + ';')).assertTrue();
         // The hard cap is armed at mount; the post-load timer replaces it
-        // only when load + 3,800 ms lands before mount + 7,000 ms.
+        // only when load + 4,500 ms lands before mount + 10,000 ms.
         expect(ICON_BOOST_JS.includes('ht=setTimeout(endHydrationHold,HCAP);')).assertTrue();
         expect(ICON_BOOST_JS.includes('lt=setTimeout(endHydrationHold,HLOAD);')).assertTrue();
         expect(ICON_BOOST_JS.includes('var cap=hMountedAt+HCAP;')).assertTrue();
@@ -1428,6 +1428,11 @@ export default function webPerformanceTest() {
         expect(ICON_BOOST_JS.includes('var mountHydrationHold=function(){try{')).assertTrue();
         expect(ICON_BOOST_JS.includes(
           'if(hydrationHoldActive||hydrationHoldDone){return;}')).assertTrue();
+        // Arms at the FIRST snapshot (R1/R3 live proof: the pill fade can
+        // begin BEFORE the window `load` event); the load + 4,500 ms release
+        // and the 10,000 ms hard cap bound the layer.
+        expect(ICON_BOOST_JS.includes('if(document.readyState!=="complete"){return;}'))
+          .assertFalse();
         expect(ICON_BOOST_JS.includes(
           'if(document.hidden||!shots||shots.length<HMIN){return;}')).assertTrue();
         expect(ICON_BOOST_JS.includes(
@@ -1437,9 +1442,24 @@ export default function webPerformanceTest() {
         expect(ICON_BOOST_JS.includes(
           'window.' + NAV_HOLD_MOUNTS_WINDOW_KEY + '=(Number(window.' +
           NAV_HOLD_MOUNTS_WINDOW_KEY + ')||0)+1;')).assertTrue();
+        // D10/D14 live proof: an <img> that loads while its ancestor is
+        // DETACHED never paints in ArkWeb; every held glyph is a FRESH
+        // <img> appended to the CONNECTED overlay BEFORE its src is set.
+        expect(ICON_BOOST_JS.includes('if(g&&g.tagName==="IMG"&&g.src){')).assertTrue();
+        expect(ICON_BOOST_JS.includes('d.appendChild(gf);' +
+          'gf.src=g.src;g=gf;')).assertTrue();
+        // mountMissing() gets the same connected-first fresh-img treatment.
+        expect(ICON_BOOST_JS.includes(
+          'var gf=document.createElement("img");gf.setAttribute("alt","");')).assertTrue();
+        // Top-layer promotion + ONE forced display-list record on our own
+        // layer via offsetWidth (the two-site offsetHeight pin is intact).
+        expect(ICON_BOOST_JS.includes('d.showPopover();')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'd.style.display="none";void d.offsetWidth;d.style.display="block";'))
+          .assertTrue();
         // The hold layer is the same non-interactive, max-z overlay contract.
         expect(ICON_BOOST_JS.includes('st.width="100vw";st.height="100vh";')).assertTrue();
-        expect(ICON_BOOST_JS.includes('st.zIndex="2147483646";')).assertTrue();
+        expect(ICON_BOOST_JS.includes('st.zIndex="2147483647";')).assertTrue();
         expect(ICON_BOOST_JS.includes('st.background="transparent";')).assertTrue();
         expect(ICON_BOOST_JS.includes('g.style.pointerEvents="none";')).assertTrue();
       });
@@ -1464,18 +1484,37 @@ export default function webPerformanceTest() {
       });
 
       it('resyncsRectsInPlaceDuringPrimeWithoutRemounting', 0, () => {
+        // Iter 50 D1 live proof: the DCL+300 snapshot can predate the
+        // settled layout (viewport meta + hydration move the fixed nav
+        // down by tens of px with NO resize event), so the mounted layer
+        // tracks the LIVE icons by horizontal slot index instead.
         expect(ICON_BOOST_JS.includes(
           'var resyncHydrationHold=function(liveIcons){try{')).assertTrue();
-        expect(ICON_BOOST_JS.includes('Math.abs(best.left-shot.l)>2')).assertTrue();
-        expect(ICON_BOOST_JS.includes('Math.abs(best.top-shot.t)>2')).assertTrue();
-        expect(ICON_BOOST_JS.includes('Math.abs(best.width-shot.w)>2')).assertTrue();
-        expect(ICON_BOOST_JS.includes('Math.abs(best.height-shot.h)>2')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(liveIcons.length<shots.length){return;}'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'var idx=hSlots[i],shot=shots[idx],img=hImgs[i],cur=hRects[i];')).assertTrue();
+        expect(ICON_BOOST_JS.includes('Math.abs(lr.left-cur.l)>2')).assertTrue();
+        expect(ICON_BOOST_JS.includes('Math.abs(lr.top-cur.t)>2')).assertTrue();
+        expect(ICON_BOOST_JS.includes('Math.abs(lr.width-cur.w)>2')).assertTrue();
+        expect(ICON_BOOST_JS.includes('Math.abs(lr.height-cur.h)>2')).assertTrue();
         expect(ICON_BOOST_JS.includes(
           'img.style.left=shot.l+"px";img.style.top=shot.t+"px";')).assertTrue();
-        // prime() refresh is skipped while the hold is mounted (no re-clone),
-        // and the recovery branch keeps the layer via the in-place re-sync.
-        expect(ICON_BOOST_JS.includes(
-          'if(!(hydrationHoldActive&&ovHydration&&ov)){')).assertTrue();
+        // The mounted geometry is tracked separately from the stored shots
+        // and a later mountMissing() takeover uses the same fresh rects.
+        expect(ICON_BOOST_JS.includes('hSlots=sel;hImgs=imgs;hRects=rects;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('rects.push({l:shot.l,t:shot.t,w:shot.w,h:shot.h});'))
+          .assertTrue();
+        // Every check keeps the stored shot GEOMETRY in lockstep with the
+        // live icons (rect-only sync, zero cloning), so the one-shot primes
+        // and a mountMissing() takeover work on the SETTLED nav position.
+        expect(ICON_BOOST_JS.includes('if(shots&&ic&&n>=shots.length){')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(Math.abs(gr.left-gs.l)>2')).assertTrue();
+        expect(ICON_BOOST_JS.includes('gs.l=gr.left;gs.t=gr.top;gs.w=gr.width;gs.h=gr.height;'))
+          .assertTrue();
+        // prime() still refreshes the snapshot (fresh geometry) and the
+        // recovery branch keeps the mounted layer via the in-place re-sync.
+        expect(ICON_BOOST_JS.includes('var s=snap(ic);')).assertTrue();
         expect(ICON_BOOST_JS.includes(
           'else if(hydrationHoldActive&&ovHydration){resyncHydrationHold(ic);}')).assertTrue();
       });
@@ -1490,6 +1529,10 @@ export default function webPerformanceTest() {
         // endHydrationHold() removes ONLY its own layer; a mountMissing()
         // overlay is left to its own failsafe.
         expect(ICON_BOOST_JS.includes('if(ovHydration&&ov){hideOverlay();}')).assertTrue();
+        // R2/R3 live proof: the transient hydration teardown must not hand
+        // over to mountMissing() while the hydration layer is mounted.
+        expect(ICON_BOOST_JS.includes('if(hydrationHoldActive&&ovHydration){return;}'))
+          .assertTrue();
         expect(ICON_BOOST_JS.includes('ov=null;ovSlots=null;ovHydration=false;')).assertTrue();
         // Permanent disarm also ends the hydration hold.
         expect(ICON_BOOST_JS.includes('endHydrationHold();' +
