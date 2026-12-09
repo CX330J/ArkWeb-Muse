@@ -155,22 +155,40 @@ const FAST_BOOT_TOTAL_BUDGET_MS = 8000;
 /** Never start another wave with less than this much budget left (ms). */
 const FAST_BOOT_MIN_REMAINING_MS = 400;
 /**
- * Uncontested slot-0 head start for the `targetSuccesses === 1` boot wave (ms).
+ * Maximum number of probe-verified last-good routes remembered across boots.
  *
- * A cold boot used to launch 12 simultaneous 2-hop TLS handshakes, saturating
- * CPU/DNS/goroutines so even a winning remembered probe took ~1.6 s wall
- * clock and 11 stragglers kept competing with the first `muse.ai` burst.
- * Worker 0 now probes the remembered last-known-good route ALONE; every
- * sibling waits on one shared gate that opens on this timer, or immediately
- * when slot 0 fails/times out first, or when the wave settles (success).
- *
- * Iteration 22C: the window is 1050 ms, not 450 ms. The Pura 80 API26 v8
- * benchmark (`emu_v8_full_benchmark_report.md` §3.4) measured a cold 2-hop
- * TLS probe at ~700-1000 ms wall clock even when mihomo reported 260-295 ms
- * TTFB, so the old 450 ms timer expired mid-probe and released all 11
- * siblings anyway — exactly the storm the head start exists to prevent.
+ * The boot race front-loads ALL of them (most recently verified first) into
+ * Wave 1 and races the first `FAST_BOOT_HEADSTART_PACK_SIZE` of them
+ * concurrently at `t = 0 ms`, so a dead remembered route can never stall the
+ * other proven routes behind it.
  */
-export const FAST_BOOT_SLOT0_HEADSTART_MS: number = 1050;
+export const FAST_BOOT_TOP_GOOD_MAX: number = 4;
+
+/**
+ * Fast-pack size of the `targetSuccesses === 1` boot head start.
+ *
+ * Iteration 32B: the old head start probed ONE remembered route alone while
+ * all 11 siblings waited 1050 ms. When that single remembered route had died
+ * overnight (or after a Wi-Fi/cellular change) every other Wave-1 node sat
+ * idle for the whole window, pushing cold boot past the timeout and flashing
+ * `'代理不可用'`. The first `FAST_BOOT_HEADSTART_PACK_SIZE` workers now start
+ * IMMEDIATELY at `t = 0 ms` and race the persisted Top-4 last-good / diverse
+ * fast routes concurrently; only the unknown tail is staggered.
+ */
+export const FAST_BOOT_HEADSTART_PACK_SIZE: number = 4;
+
+/**
+ * Sibling stagger for the `targetSuccesses === 1` boot wave (ms).
+ *
+ * Workers beyond the fast pack wait on ONE shared gate that opens on this
+ * timer, IMMEDIATELY when every fast-pack probe has failed first, or when the
+ * wave settles (success) — whichever happens first. The four proven routes
+ * are already being re-verified in parallel, so 250 ms only throttles the
+ * unknown tail while they answer; the old 1050 ms window (Iteration 22C, sized
+ * for a SINGLE cold 2-hop TLS probe) is no longer needed because a dead
+ * remembered route can no longer freeze its three proven siblings.
+ */
+export const FAST_BOOT_SLOT0_HEADSTART_MS: number = 250;
 
 /** Name delimiter used by `Webshare | <airport> | <label>` chains. */
 const NAME_DELIMITER = ' | ';
@@ -513,8 +531,10 @@ export interface InitialPickResult {
   rows: Array<InitialProbeRow>;
   /**
    * True when the verified pick was slot 0 of the fast race's first NEAR wave
-   * (the probe-verified last-known-good route). Pure boot telemetry: callers
-   * log it as the numeric `slot0=1` / `slot0=0` marker, never a node name.
+   * (the head of the probe-verified last-known-good fast pack). Pure boot
+   * telemetry: callers log it as the numeric `slot0=1` / `slot0=0` marker,
+   * never a node name. With the Iteration 32B fast pack, a sibling pack route
+   * that wins instead still reports `false` (slot 0 itself did not win).
    */
   slot0Hit: boolean;
 }
@@ -552,9 +572,18 @@ export interface StickyPersistedState {
    * Last VERIFIED-healthy route of the previous session. Restored as the
    * observed active so `selectInitialBestFast` probes it on tick 0 of Wave 1
    * instead of waiting for a round-robin slot (a proven ~300 ms chain is
-   * re-verified immediately after a cold start).
+   * re-verified immediately after a cold start). Always the head of
+   * `lastGoodNodes`; kept for backward compatibility with legacy blobs.
    */
   lastGoodNode?: string;
+  /**
+   * Up to `FAST_BOOT_TOP_GOOD_MAX` VERIFIED-healthy routes of the previous
+   * session, most recently verified first. The boot race front-loads all of
+   * them into Wave 1 and re-verifies the leading
+   * `FAST_BOOT_HEADSTART_PACK_SIZE` concurrently at tick 0. Legacy blobs
+   * without this field restore as a 1-entry pack from `lastGoodNode`.
+   */
+  lastGoodNodes?: Array<string>;
   nodeState?: Array<StickyPersistedNodeState>;
   hostState?: Array<StickyPersistedHostState>;
   abandoned?: Array<StickyPersistedTimestamp>;
@@ -625,6 +654,10 @@ class FastBootWaveState {
   slot0Name: string = '';
   /** Uncontested slot-0 head start active for this wave. */
   slot0HeadStart: boolean = false;
+  /** Workers that start immediately at `t = 0` during a head start. */
+  headStartPackSize: number = 0;
+  /** Fast-pack probes still outstanding WITHOUT a verified success. */
+  headStartPackPending: number = 0;
   /** Shared sibling wake-up gate (resolved exactly once). */
   headStartGate: Promise<void> | null = null;
   releaseHeadStartFn: (() => void) | null = null;
@@ -730,9 +763,15 @@ export class StickyHealthController {
   private activeFailRounds: number = 0;
   private lastSwitchAt: number = 0;
   /**
-   * Last route that a REAL positive-delay probe verified. Persisted across
-   * cold starts so the next boot re-verifies the proven chain on tick 0
-   * instead of rediscovering it through a round-robin wave.
+   * Routes that a REAL positive-delay probe verified, most recently verified
+   * first (deduplicated, capped at `FAST_BOOT_TOP_GOOD_MAX`). Persisted across
+   * cold starts so the next boot re-verifies the whole fast pack on tick 0
+   * instead of rediscovering routes through a round-robin wave.
+   */
+  private lastGoodNodes: Array<string> = [];
+  /**
+   * Head of `lastGoodNodes` ('' when the pack is empty). Kept in sync on every
+   * mutation so `getLastGoodNode()` and every legacy caller stay exact.
    */
   private lastGoodNode: string = '';
   private probePhase: number = 0;
@@ -851,10 +890,62 @@ export class StickyHealthController {
   /**
    * Last route verified healthy by a real positive-delay probe ('' when the
    * controller has never seen one). Used by the boot race to front-load the
-   * proven chain on tick 0.
+   * proven chain on tick 0. Always the head of `getLastGoodNodes()`.
    */
   getLastGoodNode(): string {
     return this.lastGoodNode;
+  }
+
+  /**
+   * Probe-verified last-good routes, most recently verified first (at most
+   * `FAST_BOOT_TOP_GOOD_MAX`). Returns a copy so callers can never mutate the
+   * controller's boot memory.
+   */
+  getLastGoodNodes(): Array<string> {
+    return this.lastGoodNodes.slice(0);
+  }
+
+  /**
+   * Promote a probe-verified route to the front of `lastGoodNodes`: move to
+   * index 0 when already present, deduplicate, trim to
+   * `FAST_BOOT_TOP_GOOD_MAX`. `lastGoodNode` always mirrors index 0.
+   */
+  private promoteLastGood(nodeName: string): void {
+    if (nodeName.length === 0) {
+      return;
+    }
+    const next: Array<string> = [nodeName];
+    for (const name of this.lastGoodNodes) {
+      if (name !== nodeName) {
+        next.push(name);
+      }
+    }
+    this.lastGoodNodes = next.slice(0, FAST_BOOT_TOP_GOOD_MAX);
+    this.syncLastGoodNode();
+  }
+
+  /**
+   * Evict a route that just failed a live probe (or was abandoned /
+   * quarantined by a failover) from `lastGoodNodes`: a stale dead route must
+   * never keep occupying a fast-pack slot of the next boot race.
+   */
+  private demoteLastGood(nodeName: string): void {
+    if (this.lastGoodNodes.indexOf(nodeName) < 0) {
+      return;
+    }
+    const next: Array<string> = [];
+    for (const name of this.lastGoodNodes) {
+      if (name !== nodeName) {
+        next.push(name);
+      }
+    }
+    this.lastGoodNodes = next;
+    this.syncLastGoodNode();
+  }
+
+  /** `lastGoodNode` is always the head of `lastGoodNodes` (legacy mirror). */
+  private syncLastGoodNode(): void {
+    this.lastGoodNode = this.lastGoodNodes.length > 0 ? this.lastGoodNodes[0] : '';
   }
 
   getActiveTier(): PoolTier | null {
@@ -1124,8 +1215,14 @@ export class StickyHealthController {
     // Remember the ACTIVE route for the NEXT cold start. A standby /
     // warm-reserve / candidate probe proves a node exists, not that it is the
     // route this device actually uses, so only the observed active qualifies.
-    if (success && this.active !== null && this.active === nodeName) {
-      this.lastGoodNode = nodeName;
+    // A failure proves the opposite: evict the route from the fast pack so a
+    // dead remembered node cannot occupy a head-start slot on the next boot.
+    if (success) {
+      if (this.active !== null && this.active === nodeName) {
+        this.promoteLastGood(nodeName);
+      }
+    } else {
+      this.demoteLastGood(nodeName);
     }
     if (success || penaliseHost) {
       this.updateHostReputation(this.hostFor(nodeName), success, atSec);
@@ -1459,6 +1556,9 @@ export class StickyHealthController {
 
     if (best !== null) {
       this.observeActive(best.name, best.tier);
+      // A verified cold-start pick is a fresh proof of health: front of the
+      // fast pack for the next boot.
+      this.promoteLastGood(best.name);
       const picked: InitialPickResult = {
         selected: best.name,
         tier: best.tier,
@@ -1513,9 +1613,10 @@ export class StickyHealthController {
    * background and record their samples (`getLatestDelays()` sees them) but
    * never block or reject the boot.
    *
-   * `headStartMs` overrides the uncontested slot-0 window for tests
-   * (production always uses `FAST_BOOT_SLOT0_HEADSTART_MS` = 1050 ms). The
-   * fast-fail immediate wake and the 8000 ms hard cap are unaffected.
+   * `headStartMs` overrides the sibling stagger of the fast-pack head start
+   * for tests (production always uses `FAST_BOOT_SLOT0_HEADSTART_MS` =
+   * 250 ms). The fast-fail immediate wake and the 8000 ms hard cap are
+   * unaffected.
    */
   async selectInitialBestFast(probeFn: StickyProbeFn, concurrency: number = 8,
     targetSuccesses: number = 3, graceAfterFirstMs: number = 800,
@@ -1593,6 +1694,9 @@ export class StickyHealthController {
     }
     if (best !== null) {
       this.observeActive(best.name, best.tier);
+      // The verified boot winner is a fresh proof of health: front of the
+      // fast pack for the next boot.
+      this.promoteLastGood(best.name);
     }
     this.updateStage();
     if (best !== null) {
@@ -1674,9 +1778,11 @@ export class StickyHealthController {
       // Clamp the per-probe budget to the time actually left in the race.
       const waveBudget: number = deadlineMs > 0
         ? Math.min(baseBudget, Math.max(1, remainingMs)) : baseBudget;
-      // Uncontested slot-0 head start: boot wave only (`targets === 1`), and
-      // only when slot 0 actually IS the remembered last-known-good route —
-      // an unknown/unverified slot 0 keeps the old full parallel wave.
+      // Fast-pack head start: boot wave only (`targets === 1`), and only when
+      // slot 0 actually IS a remembered last-known-good route — an unknown /
+      // unverified slot 0 keeps the old full parallel wave. The first
+      // `FAST_BOOT_HEADSTART_PACK_SIZE` workers then race the persisted Top-4
+      // routes at `t = 0`; only the unknown tail is staggered.
       const slot0HeadStart: boolean = firstWave && slot0HeadStartAllowed && targets === 1 &&
         this.isRememberedSlot0(wave, tier);
       const result: FastWaveResult = await this.runFastWaveBounded(wave, probeFn, limit, targets,
@@ -1700,18 +1806,24 @@ export class StickyHealthController {
   }
 
   /**
-   * True when `wave[0]` is the probe-verified last-known-good route of this
-   * tier (resolved across a landing-prefix rename). ONLY that remembered slot
-   * 0 may claim the uncontested head start: an arbitrary / unverified slot 0
-   * still races the full parallel wave so boot is never delayed by a node
-   * with no proven history.
+   * True when `wave[0]` is a probe-verified last-known-good route of this tier
+   * (resolved across a landing-prefix rename). ONLY a remembered slot 0 may
+   * claim the fast-pack head start: an arbitrary / unverified slot 0 still
+   * races the full parallel wave so boot is never delayed by a node with no
+   * proven history.
    */
   private isRememberedSlot0(wave: Array<string>, tier: PoolTier): boolean {
-    if (wave.length === 0 || this.lastGoodNode.length === 0) {
+    if (wave.length === 0 || this.lastGoodNodes.length === 0) {
       return false;
     }
-    const remembered: string = resolveLastGoodInPool(this.lastGoodNode, this.poolFor(tier));
-    return remembered.length > 0 && wave[0] === remembered;
+    const pool: Array<string> = this.poolFor(tier);
+    for (const remembered of this.lastGoodNodes) {
+      const resolved: string = resolveLastGoodInPool(remembered, pool);
+      if (resolved.length > 0 && wave[0] === resolved) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -1749,11 +1861,12 @@ export class StickyHealthController {
 
   /**
    * Candidate ordering for one tier's fast boot race:
-   *  1. the LAST-KNOWN-GOOD route of THAT tier (the REAL probe-verified route
-   *     of the previous session, resolved across a landing-prefix rename) at
-   *     slot 0 — ALWAYS ahead of `this.active`, which on a cold start is just
-   *     mihomo's arbitrary index-0 default (`store-selected: false`) and is
-   *     routinely an unverified, dead member;
+   *  1. the LAST-KNOWN-GOOD routes of THAT tier (the REAL probe-verified
+   *     routes of the previous session, most recently verified first,
+   *     resolved across a landing-prefix rename) at slots `0..k-1` — ALWAYS
+   *     ahead of `this.active`, which on a cold start is just mihomo's
+   *     arbitrary index-0 default (`store-selected: false`) and is routinely
+   *     an unverified, dead member;
    *  2. the observed active of THAT tier, when different and unblocked;
    *  3. up to 3 proven / recently-measured-fast nodes of THAT tier;
    *  4. every remaining unblocked node in THAT tier, round-robin across
@@ -1768,15 +1881,19 @@ export class StickyHealthController {
     const taken: Set<string> = new Set<string>();
     const primary: Array<string> = [];
 
-    // 1. Probe-verified last-known-good route FIRST. `this.active` must never
-    //    outrank it: at boot mihomo (store-selected: false) defaults every
+    // 1. Probe-verified last-known-good routes FIRST, most recently verified
+    //    first (up to `FAST_BOOT_TOP_GOOD_MAX`). `this.active` must never
+    //    outrank them: at boot mihomo (store-selected: false) defaults every
     //    select group to index 0, so `this.active` is an arbitrary unverified
-    //    member. lastGoodNode is NOT trusted here either — it is simply the
-    //    FIRST candidate the fail-closed race re-probes.
-    const lastGood: string = resolveLastGoodInPool(this.lastGoodNode, pool);
-    if (lastGood.length > 0 && !taken.has(lastGood) && !this.candidateBlocked(lastGood)) {
-      primary.push(lastGood);
-      taken.add(lastGood);
+    //    member. The remembered list is NOT trusted here either — it is
+    //    simply the first candidates the fail-closed race re-probes, and the
+    //    leading `FAST_BOOT_HEADSTART_PACK_SIZE` of them race concurrently.
+    for (const remembered of this.lastGoodNodes) {
+      const resolved: string = resolveLastGoodInPool(remembered, pool);
+      if (resolved.length > 0 && !taken.has(resolved) && !this.candidateBlocked(resolved)) {
+        primary.push(resolved);
+        taken.add(resolved);
+      }
     }
 
     // 2. The externally observed active of this tier (when different).
@@ -2019,15 +2136,20 @@ export class StickyHealthController {
       state.resolveFn = resolve;
       state.onProbeResult = onProbeResult !== undefined ? onProbeResult : null;
       state.slot0Name = wave.length > 0 ? wave[0] : '';
-      // Uncontested slot-0 head start: ONLY a single-success boot wave with
-      // siblings to stagger can claim it (defense in depth on top of the
-      // caller's Wave-1/remembered-route gate).
+      // Fast-pack head start: ONLY a single-success boot wave with siblings to
+      // stagger can claim it (defense in depth on top of the caller's
+      // Wave-1/remembered-route gate).
       state.slot0HeadStart = slot0HeadStart && targetSuccesses === 1 && wave.length > 1 &&
         state.workerCount > 1;
       if (state.slot0HeadStart) {
-        // ONE shared wake-up gate for every sibling worker. It is resolved by
-        // `releaseHeadStart`: the head-start timer (1050 ms in production), a
-        // fast slot-0 failure, or a wave settle (success) — whichever first.
+        // The fast pack races the persisted Top-4 routes at t = 0; only the
+        // remaining workers wait on ONE shared wake-up gate. It is resolved
+        // by `releaseHeadStart`: the 250 ms stagger timer, the failure of
+        // EVERY fast-pack probe, or a wave settle (success) — whichever
+        // first.
+        state.headStartPackSize = Math.min(FAST_BOOT_HEADSTART_PACK_SIZE,
+          state.workerCount, wave.length);
+        state.headStartPackPending = state.headStartPackSize;
         state.headStartGate = new Promise<void>((openGate: () => void): void => {
           state.releaseHeadStartFn = openGate;
         });
@@ -2035,8 +2157,9 @@ export class StickyHealthController {
           this.releaseHeadStart(state);
         }, headStartMs);
       }
-      // Worker 0 starts first and synchronously grabs cursor 0, so it probes
-      // wave[0] completely uncontested; every sibling blocks on the gate.
+      // Workers 0..packSize-1 start first and synchronously grab cursor slots
+      // 0..packSize-1, so the persisted Top-4 routes are re-probed completely
+      // uncontested; every later worker blocks on the gate.
       for (let worker = 0; worker < state.workerCount; worker++) {
         this.fastWaveWorker(state, probeFn, probeBudgetMs, probeUrl, worker).catch((): void => {
           // A worker rejection must never reject the boot race.
@@ -2046,9 +2169,9 @@ export class StickyHealthController {
   }
 
   /**
-   * Open the shared sibling wake-up gate of a slot-0 head start. Idempotent:
-   * clears the head-start timer and resolves the gate exactly once, so a
-   * settled wave can never leave a live head-start timer behind.
+   * Open the shared tail wake-up gate of a fast-pack head start. Idempotent:
+   * clears the stagger timer and resolves the gate exactly once, so a settled
+   * wave can never leave a live stagger timer behind.
    */
   private releaseHeadStart(state: FastBootWaveState): void {
     if (state.headStartReleased) {
@@ -2069,10 +2192,11 @@ export class StickyHealthController {
   private async fastWaveWorker(state: FastBootWaveState, probeFn: StickyProbeFn,
     probeBudgetMs: number, probeUrl: string, workerIndex: number): Promise<void> {
     const gate: Promise<void> | null = state.headStartGate;
-    if (workerIndex > 0 && state.slot0HeadStart && gate !== null) {
-      // Siblings wait for Worker 0's head-start window. The gate opens on the
-      // head-start timer, immediately on a fast slot-0 failure/timeout, or
-      // when the wave settles — the loop below then exits without probing.
+    if (state.slot0HeadStart && gate !== null && workerIndex >= state.headStartPackSize) {
+      // Tail workers wait for the fast pack's stagger window. The gate opens
+      // on the stagger timer, immediately when EVERY fast-pack probe has
+      // failed first, or when the wave settles — the loop below then exits
+      // without probing.
       try {
         await gate;
       } catch (err) {
@@ -2121,10 +2245,16 @@ export class StickyHealthController {
           this.settleFastWave(state);
           break;
         }
-      } else if (index === 0 && state.slot0HeadStart) {
-        // Slot 0 failed / timed out BEFORE the head-start window: wake the
-        // siblings immediately instead of making them wait out the timer.
-        this.releaseHeadStart(state);
+      } else if (state.slot0HeadStart && index < state.headStartPackSize) {
+        // One fast-pack route failed / timed out. Once EVERY fast-pack probe
+        // has failed, wake the gated tail immediately instead of making it
+        // wait out the stagger timer.
+        if (state.headStartPackPending > 0) {
+          state.headStartPackPending--;
+          if (state.headStartPackPending === 0) {
+            this.releaseHeadStart(state);
+          }
+        }
       }
     }
     state.workersDone++;
@@ -3081,7 +3211,13 @@ export class StickyHealthController {
       if (emergency) {
         this.quarantine.set(previous, atSec);
       }
+      // The previous route just failed over (and may be quarantined): it must
+      // never keep a fast-pack slot of the next boot race.
+      this.demoteLastGood(previous);
     }
+    // Every `applySwitch` caller verified the new route with live probes
+    // first, so it is a fresh proof of health: front of the fast pack.
+    this.promoteLastGood(nodeName);
   }
 
   // --------------------------------------------------------------------------
@@ -3152,6 +3288,7 @@ export class StickyHealthController {
       savedAt: nowSec,
       lastSwitchAt: this.lastSwitchAt,
       lastGoodNode: this.lastGoodNode,
+      lastGoodNodes: this.lastGoodNodes.slice(0),
       nodeState: nodes,
       hostState: hosts,
       abandoned: abandonedEntries,
@@ -3197,10 +3334,19 @@ export class StickyHealthController {
     this.hostState.clear();
     this.abandoned.clear();
     this.quarantine.clear();
-    // A restored last-good route only primes the next boot race; it is never
-    // trusted as an active selection until a probe verifies it again.
-    this.lastGoodNode = parsed.lastGoodNode !== undefined &&
-      typeof parsed.lastGoodNode === 'string' ? parsed.lastGoodNode.trim() : '';
+    // A restored last-good pack only primes the next boot race; it is never
+    // trusted as an active selection until a probe verifies it again. Legacy
+    // blobs carry only the single `lastGoodNode`: restore it as a 1-entry
+    // pack so every caller sees the same head as before.
+    this.lastGoodNodes = this.sanitizeLastGoodList(parsed.lastGoodNodes);
+    if (this.lastGoodNodes.length === 0 && parsed.lastGoodNode !== undefined &&
+      typeof parsed.lastGoodNode === 'string') {
+      const legacy: string = parsed.lastGoodNode.trim();
+      if (legacy.length > 0) {
+        this.lastGoodNodes.push(legacy);
+      }
+    }
+    this.syncLastGoodNode();
 
     const nodeEntries: Array<StickyPersistedNodeState> = parsed.nodeState !== undefined &&
       Array.isArray(parsed.nodeState) ? parsed.nodeState : [];
@@ -3266,6 +3412,32 @@ export class StickyHealthController {
         target.set(name, at);
       }
     }
+  }
+
+  /**
+   * Sanitize a persisted last-good pack: string entries only, trimmed,
+   * deduplicated and capped at `FAST_BOOT_TOP_GOOD_MAX`. Hostile / malformed
+   * input yields an empty (or partial) pack, never an exception.
+   */
+  private sanitizeLastGoodList(value?: Array<string>): Array<string> {
+    const out: Array<string> = [];
+    if (value === undefined || !Array.isArray(value)) {
+      return out;
+    }
+    for (const raw of value) {
+      if (typeof raw !== 'string') {
+        continue;
+      }
+      const name: string = raw.trim();
+      if (name.length === 0 || out.indexOf(name) >= 0) {
+        continue;
+      }
+      out.push(name);
+      if (out.length >= FAST_BOOT_TOP_GOOD_MAX) {
+        break;
+      }
+    }
+    return out;
   }
 
   private safeEwma(value?: number): number {

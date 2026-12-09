@@ -21,8 +21,8 @@
  *  - cold-start bounded-concurrency screening;
  *  - fast verified boot race: single-URL wave probing, one-success / grace
  *    early exit, wave 2 expansion only after an all-fail wave, provider
- *    interleaving, proven-node priority, restored last-good front-loading and
- *    fail-closed full coverage;
+ *    interleaving, proven-node priority, restored Top-4 last-good fast pack
+ *    (concurrent t=0 race + 250 ms tail stagger) and fail-closed coverage;
  *  - JSON state export/import round-trip.
  */
 
@@ -31,7 +31,9 @@ import {
   CandidateVerifyResult,
   ClockFn,
   DEFAULT_MOBILE_STICKY_POLICY,
+  FAST_BOOT_HEADSTART_PACK_SIZE,
   FAST_BOOT_SLOT0_HEADSTART_MS,
+  FAST_BOOT_TOP_GOOD_MAX,
   InitialPickResult,
   NodeHealthStats,
   NodeTopologyMeta,
@@ -166,6 +168,17 @@ function rememberLastGoodRoute(controller: StickyHealthController, nodeName: str
   controller.recordProbe(nodeName, delayMs);
 }
 
+/**
+ * Prime the controller's fast pack with `names.length` verified routes. Each
+ * verified active is promoted to the FRONT, so the LAST name becomes the pack
+ * head (boot slot 0) and the list reads back in reverse insertion order.
+ */
+function rememberLastGoodPack(controller: StickyHealthController, names: Array<string>): void {
+  for (const name of names) {
+    rememberLastGoodRoute(controller, name);
+  }
+}
+
 function numOr(value: number | null, fallback: number): number {
   return value === null ? fallback : value;
 }
@@ -202,8 +215,8 @@ const EPS: number = 1e-6;
 const PRIMARY: string = DEFAULT_MOBILE_STICKY_POLICY.primaryUrl;
 const SECONDARY: string = DEFAULT_MOBILE_STICKY_POLICY.secondaryUrl;
 /**
- * Short head-start window for timer-wake tests. Production uses
- * `FAST_BOOT_SLOT0_HEADSTART_MS` (1050 ms); waiting that long per test would
+ * Short stagger window for timer-wake tests. Production uses
+ * `FAST_BOOT_SLOT0_HEADSTART_MS` (250 ms); waiting that long per test would
  * make the suite slow and flake-prone, so the timer-wake scenario injects a
  * 120 ms window instead. The fast-fail and happy-path scenarios keep the
  * production default so they prove the real boot behaviour.
@@ -1249,11 +1262,14 @@ export default function stickyHealthControllerTest() {
   // ------------------------------------------------------ fast boot race
 
   describe('stickyHealthFastBoot', () => {
-    it('slot0HeadStartWindowIs1050ms', 0, () => {
-      // Pura 80 API26 v8 §3.4: a cold 2-hop TLS probe takes ~700-1000 ms wall
-      // clock, so the old 450 ms window expired mid-probe and released all
-      // 11 siblings anyway. 1050 ms covers the measured cold-probe window.
-      expect(FAST_BOOT_SLOT0_HEADSTART_MS).assertEqual(1050);
+    it('fastPackConstantsPinTop4And250msStagger', 0, () => {
+      // Iteration 32B: the boot head start is a 4-wide fast pack racing the
+      // persisted Top-4 routes at t = 0, with only a 250 ms tail stagger —
+      // the old single-slot 1050 ms window froze 11 siblings behind a dead
+      // remembered route.
+      expect(FAST_BOOT_TOP_GOOD_MAX).assertEqual(4);
+      expect(FAST_BOOT_HEADSTART_PACK_SIZE).assertEqual(4);
+      expect(FAST_BOOT_SLOT0_HEADSTART_MS).assertEqual(250);
     });
 
     it('earlyExitsWhenThreeFastCandidatesSucceedInA60Pool', 0, async () => {
@@ -1591,11 +1607,12 @@ export default function stickyHealthControllerTest() {
       const result: InitialPickResult = await second.selectInitialBestFast(
         probe, 12, 1, 150, 1800);
       // Slot 0 is the PROBE-VERIFIED route of the previous session, never
-      // mihomo's arbitrary (and possibly dead) index-0 default. Iteration 18C:
-      // the remembered slot 0 races UNCONTESTED, so its first success settles
-      // the wave before the observed active at slot 1 is ever probed.
+      // mihomo's arbitrary (and possibly dead) index-0 default.
       expect(order[0]).assertEqual(proven);
-      expect(order.indexOf('n0p0')).assertEqual(-1);
+      // Iteration 32B: the observed active now races INSIDE the fast pack
+      // (slot 1) at t = 0 instead of waiting behind an uncontested slot 0.
+      expect(order.indexOf('n0p0') >= 0).assertTrue();
+      expect(order.indexOf('n0p0') < FAST_BOOT_HEADSTART_PACK_SIZE).assertTrue();
       expect(result.selected).assertEqual(proven);
       expect(result.slot0Hit).assertTrue();
       expect(result.tier === PoolTier.NEAR).assertTrue();
@@ -1712,111 +1729,146 @@ export default function stickyHealthControllerTest() {
       expect(providers.size).assertEqual(3);
     });
 
-    it('headStartsSlot0UncontestedWhenTheRememberedRouteIsAlive', 0, async () => {
+    it('racesThePersistedTop4PackAtZeroSoADeadSlot0CannotStallBoot', 0, async () => {
       const clock = new FakeClock(1000000);
       const controller = controllerAt(clock);
       controller.setTopology(fastBootNearPool(30), []);
-      const remembered: string = 'n27p0';
-      rememberLastGoodRoute(controller, remembered);
+      // Four probe-verified routes of the previous session. The LAST one
+      // remembered becomes the pack head (slot 0), the one before it slot 1.
+      rememberLastGoodPack(controller, ['n24p0', 'n25p1', 'n26p2', 'n27p0']);
+      const pack: Array<string> = controller.getLastGoodNodes();
+      expect(pack.length).assertEqual(FAST_BOOT_TOP_GOOD_MAX);
+      expect(pack[0]).assertEqual('n27p0');
+      expect(pack[1]).assertEqual('n26p2');
+      const deadSlot0: string = pack[0];
+      const fastSlot1: string = pack[1];
       let probed: number = 0;
       const order: Array<string> = [];
       const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
         probed++;
         order.push(name);
-        if (name === remembered) {
-          return new Promise<number>((resolve: (value: number) => void): void => {
-            setTimeout((): void => {
-              resolve(250);
-            }, 40);
+        if (name === deadSlot0) {
+          // The remembered head died overnight: its 2-hop TLS probe hangs
+          // until the per-probe budget kills it long after boot.
+          return new Promise<number>((): void => {
+            // Never settles.
           });
         }
-        // Siblings answer instantly: a leaked head start would settle on one
-        // of them before the remembered slot-0 probe returns.
+        if (name === fastSlot1) {
+          // The second remembered route answers in 120 ms.
+          return new Promise<number>((resolve: (value: number) => void): void => {
+            setTimeout((): void => {
+              resolve(120);
+            }, 120);
+          });
+        }
+        if (pack.indexOf(name) >= 0) {
+          return new Promise<number>((): void => {
+            // Never settles.
+          });
+        }
+        // Unknown tail answers instantly: a leaked stagger would settle on
+        // one of them before the fast pack answers.
         return Promise.resolve(200);
       };
       const startedAt: number = Date.now();
       const result: InitialPickResult = await controller.selectInitialBestFast(
         probe, 12, 1, 150, 1800);
       const elapsed: number = Date.now() - startedAt;
-      // Happy path: ONLY the remembered slot 0 ever touched mihomo — zero
-      // 11-sibling TLS storm, zero stragglers competing with the first page.
-      expect(probed).assertEqual(1);
-      expect(order[0]).assertEqual(remembered);
-      expect(result.selected).assertEqual(remembered);
-      expect(result.slot0Hit).assertTrue();
-      expect(elapsed < FAST_BOOT_SLOT0_HEADSTART_MS).assertTrue();
+      // All four remembered routes launched at t = 0, so slot 1's 120 ms
+      // answer won immediately — ZERO 250 ms stagger wait, zero 1050 ms stall.
+      expect(probed).assertEqual(FAST_BOOT_HEADSTART_PACK_SIZE);
+      expect(order.length).assertEqual(FAST_BOOT_HEADSTART_PACK_SIZE);
+      expect(order[0]).assertEqual(deadSlot0);
+      expect(order[1]).assertEqual(fastSlot1);
+      expect(result.selected).assertEqual(fastSlot1);
+      expect(result.slot0Hit).assertFalse();
+      expect(elapsed < 600).assertTrue();
     });
 
-    it('wakesSiblingsImmediatelyWhenSlot0FailsFast', 0, async () => {
+    it('wakesTheGatedTailImmediatelyWhenEveryFastPackProbeFailsFast', 0, async () => {
       const clock = new FakeClock(1000000);
       const controller = controllerAt(clock);
       controller.setTopology(fastBootNearPool(30), []);
-      const remembered: string = 'n27p0';
-      rememberLastGoodRoute(controller, remembered);
+      rememberLastGoodPack(controller, ['n24p0', 'n25p1', 'n26p2', 'n27p0']);
+      const pack: Array<string> = controller.getLastGoodNodes();
       let probed: number = 0;
       const order: Array<string> = [];
       const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
         probed++;
         order.push(name);
-        if (name === remembered) {
+        if (pack.indexOf(name) >= 0) {
+          // Every fast-pack route fails in 30 ms.
           return new Promise<number>((resolve: (value: number) => void): void => {
             setTimeout((): void => {
               resolve(STICKY_PROBE_FAIL);
-            }, 20);
+            }, 30);
           });
         }
-        return Promise.resolve(120);
+        // The tail is alive but slower than the 30 ms pack failures.
+        return new Promise<number>((resolve: (value: number) => void): void => {
+          setTimeout((): void => {
+            resolve(110);
+          }, 60);
+        });
       };
       const startedAt: number = Date.now();
       const result: InitialPickResult = await controller.selectInitialBestFast(
         probe, 12, 1, 150, 1800);
       const elapsed: number = Date.now() - startedAt;
-      expect(result.selected !== null).assertTrue();
-      expect(result.selected === remembered).assertFalse();
+      const selected: string = result.selected !== null ? result.selected : '';
+      expect(selected.length > 0).assertTrue();
+      expect(pack.indexOf(selected)).assertEqual(-1);
       expect(result.slot0Hit).assertFalse();
-      expect(order[0]).assertEqual(remembered);
-      // The fast failure opened the gate at ~20 ms: siblings raced at once
-      // instead of waiting out the 450 ms head-start window.
-      expect(probed > 1).assertTrue();
-      expect(elapsed < 150).assertTrue();
+      // All four pack routes were probed first, in pack order.
+      expect(order[0]).assertEqual(pack[0]);
+      expect(order[1]).assertEqual(pack[1]);
+      expect(order[2]).assertEqual(pack[2]);
+      expect(order[3]).assertEqual(pack[3]);
+      // The LAST pack failure opened the gate at ~30 ms: the whole 12-wide
+      // wave probed well before the 250 ms stagger timer.
+      expect(probed).assertEqual(12);
+      expect(elapsed < FAST_BOOT_SLOT0_HEADSTART_MS).assertTrue();
     });
 
-    it('launchesSiblingsAfterTheHeadStartWindowWhenSlot0Hangs', 0, async () => {
+    it('launchesTheGatedTailAtTheStaggerWhenEveryFastPackProbeHangs', 0, async () => {
       const clock = new FakeClock(1000000);
       const controller = controllerAt(clock);
       controller.setTopology(fastBootNearPool(30), []);
-      const remembered: string = 'n27p0';
-      rememberLastGoodRoute(controller, remembered);
+      rememberLastGoodPack(controller, ['n24p0', 'n25p1', 'n26p2', 'n27p0']);
+      const pack: Array<string> = controller.getLastGoodNodes();
       let probed: number = 0;
       const order: Array<string> = [];
       const probe: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> => {
         probed++;
         order.push(name);
-        if (name === remembered) {
-          // Hangs well past the head-start window.
-          return new Promise<number>((resolve: (value: number) => void): void => {
-            setTimeout((): void => {
-              resolve(900);
-            }, 900);
+        if (pack.indexOf(name) >= 0) {
+          // All four remembered routes hang past the stagger window.
+          return new Promise<number>((): void => {
+            // Never settles.
           });
         }
         return Promise.resolve(110);
       };
       const startedAt: number = Date.now();
-      // Injected 120 ms window (production: FAST_BOOT_SLOT0_HEADSTART_MS =
-      // 1050 ms) keeps this timer-wake test fast without changing behaviour.
+      // Injected 120 ms stagger (production: FAST_BOOT_SLOT0_HEADSTART_MS =
+      // 250 ms) keeps this timer-wake test fast without changing behaviour.
       const result: InitialPickResult = await controller.selectInitialBestFast(
         probe, 12, 1, 150, 1800, undefined, 12, 8000, TEST_HEAD_START_MS);
       const elapsed: number = Date.now() - startedAt;
-      expect(result.selected !== null).assertTrue();
-      expect(result.selected === remembered).assertFalse();
+      const selected: string = result.selected !== null ? result.selected : '';
+      expect(selected.length > 0).assertTrue();
+      expect(pack.indexOf(selected)).assertEqual(-1);
       expect(result.slot0Hit).assertFalse();
-      expect(order[0]).assertEqual(remembered);
-      expect(probed > 1).assertTrue();
-      // Siblings joined only after the injected window and still settled the
-      // wave well before slot 0's 900 ms hang resolved.
+      expect(order[0]).assertEqual(pack[0]);
+      expect(order[1]).assertEqual(pack[1]);
+      expect(order[2]).assertEqual(pack[2]);
+      expect(order[3]).assertEqual(pack[3]);
+      // The first four probes were the pack; the tail only joined when the
+      // stagger timer opened the gate, and then settled the wave at once.
+      expect(probed).assertEqual(12);
       expect(elapsed >= TEST_HEAD_START_MS - 25).assertTrue();
-      expect(elapsed < 900).assertTrue();
+      expect(elapsed < TEST_HEAD_START_MS + 400).assertTrue();
     });
 
     it('manualAutoSelectSkipsTheHeadStartAndLaunchesAllWorkers', 0, async () => {
@@ -1838,7 +1890,7 @@ export default function stickyHealthControllerTest() {
       expect(result.selected !== null).assertTrue();
       // targetSuccesses > 1 disables the stagger entirely: the six required
       // successes were probed immediately (a stagger would leave exactly ONE
-      // probe waiting out the 450 ms head-start window).
+      // probe waiting out the 250 ms fast-pack window).
       expect(probed >= 6).assertTrue();
       expect(elapsed < FAST_BOOT_SLOT0_HEADSTART_MS).assertTrue();
     });
@@ -2081,6 +2133,85 @@ export default function stickyHealthControllerTest() {
       expect(exported.indexOf('"lastSwitchAt":1000000') > 0).assertTrue();
       expect(exported.indexOf('"host":"h1"') > 0).assertTrue();
       expect(exported.indexOf('"name":"old"') > 0).assertFalse();
+    });
+
+    it('roundTripsTheTop4FastPackAcrossColdStarts', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(10), []);
+      // Five verified routes over the session; only the four most recent are
+      // remembered, most recently verified first.
+      rememberLastGoodPack(controller, ['n4p1', 'n5p2', 'n6p0', 'n7p1', 'n8p2']);
+      const pack: Array<string> = controller.getLastGoodNodes();
+      expect(pack.length).assertEqual(FAST_BOOT_TOP_GOOD_MAX);
+      expect(pack[0]).assertEqual('n8p2');
+      expect(pack[1]).assertEqual('n7p1');
+      expect(pack[2]).assertEqual('n6p0');
+      expect(pack[3]).assertEqual('n5p2');
+      // The legacy single-route accessor always mirrors the pack head.
+      expect(controller.getLastGoodNode()).assertEqual(pack[0]);
+
+      const exported: string = controller.exportStateJson();
+      expect(exported.indexOf('"lastGoodNode":"n8p2"') > 0).assertTrue();
+      expect(exported.indexOf('"lastGoodNodes":["n8p2","n7p1","n6p0","n5p2"]') > 0).assertTrue();
+
+      // Cold start: a brand-new controller restores the whole pack.
+      const restored = controllerAt(clock);
+      restored.setTopology(fastBootNearPool(10), []);
+      restored.importStateJson(exported);
+      expect(restored.getLastGoodNodes().join(',')).assertEqual(pack.join(','));
+      expect(restored.getLastGoodNode()).assertEqual(pack[0]);
+      // Export -> import -> export stays byte-identical.
+      expect(restored.exportStateJson()).assertEqual(exported);
+    });
+
+    it('restoresLegacySingleLastGoodNodeBlobsAsAOneEntryPack', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(10), []);
+      // Iteration 31 and earlier persisted only the single lastGoodNode.
+      controller.importStateJson('{"version":1,"savedAt":1000000,' +
+        '"lastGoodNode":"n7p1"}');
+      expect(controller.getLastGoodNode()).assertEqual('n7p1');
+      const pack: Array<string> = controller.getLastGoodNodes();
+      expect(pack.length).assertEqual(1);
+      expect(pack[0]).assertEqual('n7p1');
+      // The next export upgrades the blob to the array shape.
+      expect(controller.exportStateJson().indexOf('"lastGoodNodes":["n7p1"]') > 0).assertTrue();
+    });
+
+    it('evictsFailedRoutesFromTheFastPack', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(10), []);
+      rememberLastGoodPack(controller, ['n4p1', 'n5p2', 'n6p0']);
+      expect(controller.getLastGoodNodes().join(',')).assertEqual('n6p0,n5p2,n4p1');
+      // A live probe failure evicts the route from the pack immediately.
+      controller.recordProbe('n5p2', STICKY_PROBE_FAIL);
+      expect(controller.getLastGoodNodes().join(',')).assertEqual('n6p0,n4p1');
+      expect(controller.getLastGoodNode()).assertEqual('n6p0');
+      // Evicting the head promotes the next remembered route.
+      controller.recordProbe('n6p0', STICKY_PROBE_FAIL);
+      expect(controller.getLastGoodNodes().join(',')).assertEqual('n4p1');
+      expect(controller.getLastGoodNode()).assertEqual('n4p1');
+      controller.recordProbe('n4p1', STICKY_PROBE_FAIL);
+      expect(controller.getLastGoodNodes().length).assertEqual(0);
+      expect(controller.getLastGoodNode()).assertEqual('');
+    });
+
+    it('sanitizesHostileLastGoodNodeListsOnImport', 0, () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology(fastBootNearPool(10), []);
+      // Trimmed, deduplicated, string-only, capped at FAST_BOOT_TOP_GOOD_MAX.
+      controller.importStateJson('{"version":1,"savedAt":1000000,' +
+        '"lastGoodNodes":["  n1p0  ","n1p0","","n2p1",7,null,"n3p2","n4p0","n5p1"]}');
+      expect(controller.getLastGoodNodes().join(',')).assertEqual('n1p0,n2p1,n3p2,n4p0');
+      expect(controller.getLastGoodNode()).assertEqual('n1p0');
+      // A non-array field is ignored instead of throwing.
+      controller.importStateJson('{"version":1,"savedAt":1000000,"lastGoodNodes":"n1p0"}');
+      expect(controller.getLastGoodNodes().length).assertEqual(0);
+      expect(controller.getLastGoodNode()).assertEqual('');
     });
   });
 
