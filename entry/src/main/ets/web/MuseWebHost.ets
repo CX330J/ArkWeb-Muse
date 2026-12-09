@@ -40,6 +40,13 @@
  *   startup overlay only when the outgoing surface is not a live Muse page
  *   (`shouldArmTransitionOverlay`). Local self-test / error pages → muse.ai
  *   get the cover until FCP; Muse→Muse loads only run the thin top bar.
+ * - Iteration 32C: a gate-open navigation (`loadGateTarget()` / the deferred
+ *   render recovery / `loadInitialUrl()`) is issued BEFORE any prewarm
+ *   socket. The lean post-gate CDN warm-up then runs 450 ms later on a
+ *   cancellable timer guarded by `proxyGateReady && gateOpenEpoch === epoch`,
+ *   so a gate close / unmount before the delay opens ZERO sockets. The old
+ *   synchronous 22-socket `prepareForPageLoad` herd starved `onPageBegin`
+ *   by 1.9–5.7 s on every cold start (Iteration 32C profiling).
  *
  * Iteration 13C additions (every symbol re-verified in the installed
  * API 26 SDK `.d.ts` before use):
@@ -118,6 +125,7 @@ import {
   BF_CACHE_DEFAULT_TTL_SEC,
   MUSE_PERF_LOG_PREFIX,
   NOTIFY_BRIDGE_METHOD_LIST,
+  POST_GATE_PREWARM_DEFER_MS,
   RenderAnrPolicy,
   RenderRecoveryPolicy,
   WebPerfSnapshot,
@@ -331,6 +339,26 @@ export function shouldPrefetchMuseUrl(rawUrl: string, proxyGateReady: boolean,
 }
 
 /**
+ * Pure fail-closed admission policy for the deferred post-gate prewarm timer
+ * (Iteration 32C).
+ *
+ * The host issues the primary navigation FIRST and arms a cancellable
+ * `POST_GATE_PREWARM_DEFER_MS` (450 ms) timer for the lean secondary-origin
+ * warm-up. When the timer fires it may only run while BOTH invariants still
+ * hold:
+ *   - the proxy gate is still open (`proxyGateReady`), so no prewarm socket
+ *     can ever leave outside the verified tunnel;
+ *   - the gate-open epoch is unchanged, so a close → reopen cycle (or a
+ *     remount) cancels the previous window's warm-up instead of replaying it.
+ * A gate close / unmount before the delay elapses therefore opens ZERO
+ * prewarm sockets (100 % fail-closed).
+ */
+export function shouldRunDeferredPostGatePrewarm(proxyGateReady: boolean,
+  currentEpoch: number, scheduledEpoch: number): boolean {
+  return proxyGateReady && currentEpoch === scheduledEpoch;
+}
+
+/**
  * First-screen-paint duration in whole milliseconds, or `-1` when the
  * sample is unusable.
  *
@@ -519,6 +547,12 @@ export struct MuseWebHost {
   private anrTimerId: number = -1;
   /** Pending renderer-exit backoff reload timer. */
   private reloadTimerId: number = -1;
+  /**
+   * Pending deferred post-gate prewarm timer (Iteration 32C). Cancelled on
+   * unmount and the instant `proxyGateReady` flips false, so the lean CDN
+   * warm-up can never open a socket after the gate closes.
+   */
+  private postGatePrewarmTimerId: number = -1;
 
   // ---- 120 Hz touch/scroll window (shared DisplaySync booster) ----
   /**
@@ -558,10 +592,13 @@ export struct MuseWebHost {
     // Preconnect ONLY once the proxy gate is confirmed: a prewarm while the
     // gate is closed would open a direct socket to muse.ai and leak the IP.
     // A mount while the gate is already open is a NEW epoch, so a remount
-    // re-warms; ordinary state publishes never do.
+    // re-warms; ordinary state publishes never do. Iteration 32C: the warm-up
+    // is DEFERRED behind the primary navigation (onControllerAttached →
+    // loadInitialUrl), never fired synchronously from the mount.
     if (this.proxyGateReady) {
-      this.gateOpenEpoch = beginPostGatePrewarmEpoch();
-      prewarmPostGateOrigins(this.gateOpenEpoch);
+      const epoch: number = beginPostGatePrewarmEpoch();
+      this.gateOpenEpoch = epoch;
+      this.schedulePostGatePrewarm(epoch);
     }
     this.notifyBridge.onNotify = (title: string, body: string, tag: string): void => {
       if (this.onWebNotificationCallback) {
@@ -581,30 +618,61 @@ export struct MuseWebHost {
     };
   }
 
+  /** Cancel the pending deferred post-gate prewarm timer, if any. */
+  private clearPostGatePrewarmTimer(): void {
+    if (this.postGatePrewarmTimerId >= 0) {
+      clearTimeout(this.postGatePrewarmTimerId);
+      this.postGatePrewarmTimerId = -1;
+    }
+  }
+
+  /**
+   * Arm the ONE deferred post-gate prewarm pass for `epoch` (Iteration 32C).
+   *
+   * The primary navigation has already been issued when this is called, so
+   * the main document owns the freshly verified 2-hop chain for
+   * `POST_GATE_PREWARM_DEFER_MS` before any secondary-origin socket opens.
+   * Re-arming replaces the previous timer; the callback re-checks
+   * `shouldRunDeferredPostGatePrewarm` (gate still open + same epoch) and
+   * `disposed`, so a gate close, a newer gate-open window or a host unmount
+   * before the delay elapses opens ZERO prewarm sockets.
+   */
+  private schedulePostGatePrewarm(epoch: number): void {
+    this.clearPostGatePrewarmTimer();
+    this.postGatePrewarmTimerId = setTimeout(() => {
+      this.postGatePrewarmTimerId = -1;
+      if (this.disposed) {
+        return;
+      }
+      if (!shouldRunDeferredPostGatePrewarm(this.proxyGateReady, this.gateOpenEpoch, epoch)) {
+        return;
+      }
+      prewarmPostGateOrigins(epoch);
+    }, POST_GATE_PREWARM_DEFER_MS);
+  }
+
   /**
    * @Watch handler for `proxyGateReady`.
    *
-   * Opening the gate (false → true): preconnect now that traffic may flow
-   * through the tunnel, reload the last real Muse URL (a network-flap during
-   * the first load, or a gate close after a live session, must not leave a
-   * blank web view), and replay any renderer-crash recovery that was
-   * deferred while the gate was closed (P2-APP-12).
+   * Opening the gate (false → true): the primary navigation goes FIRST —
+   * `loadGateTarget()` / the deferred render recovery — with ZERO prewarm
+   * sockets competing for the freshly verified proxy exit. Only then is a
+   * fresh gate-open epoch allocated and the LEAN post-gate CDN warm-up armed
+   * on a cancellable `POST_GATE_PREWARM_DEFER_MS` timer (Iteration 32C: the
+   * old synchronous 22-socket `prepareForPageLoad` herd starved the main
+   * document by 1.9–5.7 s on every cold start). The timer callback re-checks
+   * the gate and the epoch, so a gate close / remount before the delay
+   * elapses opens zero sockets.
    *
    * Closing the gate (true → false): this is a REAL network kill switch
-   * (P0-APP-2). `stop()` only halts the navigation; replacing the document
-   * with about:blank destroys every live WebSocket / EventSource / JS
-   * reconnect timer so no direct socket can survive the proxy handoff.
+   * (P0-APP-2). Any pending prewarm timer is cancelled FIRST, then `stop()`
+   * halts the navigation and about:blank destroys every live WebSocket /
+   * EventSource / JS reconnect timer so no direct socket can survive the
+   * proxy handoff.
    */
   onProxyGateChanged(): void {
     if (this.proxyGateReady) {
-      // Post-gate multi-origin socket warm-up: the FIRST TLS/HTTP2 connection
-      // to muse.ai / www.muse.ai / auth.muse.ai now travels through the
-      // verified proxy exit, so it is safe to open. Deduplicated per gate-open
-      // epoch — a re-published state while the gate stays open cannot spam
-      // prepareForPageLoad. Each call is individually try/catch'd inside
-      // prewarmOrigin.
-      this.gateOpenEpoch = beginPostGatePrewarmEpoch();
-      prewarmPostGateOrigins(this.gateOpenEpoch);
+      // 1) PRIMARY NAVIGATION FIRST: nothing may open a socket ahead of it.
       const shouldLoad: boolean = !this.firstLoadDone || this.needsReloadOnGateOpen;
       this.needsReloadOnGateOpen = false;
       if (this.deferredRenderRecovery) {
@@ -617,8 +685,16 @@ export struct MuseWebHost {
       } else if (this.controllerAttached && shouldLoad) {
         this.loadGateTarget();
       }
+      // 2) Fresh epoch for THIS gate-open window (dedupe + cancellation).
+      const epoch: number = beginPostGatePrewarmEpoch();
+      this.gateOpenEpoch = epoch;
+      // 3) Lean secondary-origin warm-up 450 ms later, fail-closed guarded.
+      //    A gate close before then cancels it with ZERO sockets opened.
+      this.schedulePostGatePrewarm(epoch);
       return;
     }
+    // Kill switch first: a pending deferred prewarm must never survive it.
+    this.clearPostGatePrewarmTimer();
     this.needsReloadOnGateOpen = true;
     if (!this.firstLoadCompleted) {
       // The initial load never finished: re-issue it when the gate reopens.
@@ -940,6 +1016,8 @@ export struct MuseWebHost {
       clearTimeout(this.reloadTimerId);
       this.reloadTimerId = -1;
     }
+    // Iteration 32C: a detached host must never open prewarm sockets.
+    this.clearPostGatePrewarmTimer();
   }
 
   /**
@@ -1181,8 +1259,13 @@ export struct MuseWebHost {
             // URL and do not preconnect. The gate watcher (onProxyGateChanged)
             // issues the deferred first load once the proxy is ready.
             if (this.proxyGateReady) {
+              // Iteration 32C: the first load owns the proxy exit. The lean
+              // post-gate CDN warm-up is (re)anchored to THIS load, so it
+              // can never race it even when the gate opened before attach;
+              // the epoch guard still dedupes an already-warmed window.
               this.loadInitialUrl();
               prewarmMuseOrigins();
+              this.schedulePostGatePrewarm(this.gateOpenEpoch);
             }
             if (this.onControllerReady) {
               this.onControllerReady(this.controller);

@@ -22,7 +22,11 @@ import {
   shouldPrewarm,
   resetPrewarmDebounce,
   prewarmMuseOrigins,
+  POST_GATE_PREWARM_DEFER_MS,
+  POST_GATE_PREWARM_SOCKET_BUDGET,
   POST_GATE_PREWARM_TARGETS,
+  POST_GATE_REGIONAL_PREWARM_TARGETS,
+  postGatePrewarmTotalSockets,
   PrewarmTarget,
   FB_CONTENT_CDN_ORIGIN,
   FB_STATIC_CDN_ORIGIN,
@@ -142,19 +146,50 @@ export default function webLifecycleTest() {
     // Iteration 12C: post-gate CDN preconnect set + epoch dedupe. Every
     // target here is warmed ONLY after the verified proxy exit is up, so
     // the icon CDNs never see a direct socket.
+    // Iteration 32C: the socket counts are LEAN (HTTP/2 multiplexes streams
+    // over one TLS socket) and the pass is deferred behind the primary
+    // navigation, so the 22-socket TLS herd that starved the main document
+    // by 1.9–5.7 s on every cold start can never recur.
     describe('postGatePrewarm', () => {
       it('warmsAppShellSsoAndBothMetaIconCdns', 0, () => {
         expect(POST_GATE_PREWARM_TARGETS.length).assertEqual(5);
         expect(POST_GATE_PREWARM_TARGETS[0].url).assertEqual('https://muse.ai');
-        expect(POST_GATE_PREWARM_TARGETS[0].sockets).assertEqual(6);
+        expect(POST_GATE_PREWARM_TARGETS[0].sockets).assertEqual(2);
         expect(POST_GATE_PREWARM_TARGETS[1].url).assertEqual('https://www.muse.ai');
-        expect(POST_GATE_PREWARM_TARGETS[1].sockets).assertEqual(4);
+        expect(POST_GATE_PREWARM_TARGETS[1].sockets).assertEqual(1);
         expect(POST_GATE_PREWARM_TARGETS[2].url).assertEqual(FB_STATIC_CDN_ORIGIN);
-        expect(POST_GATE_PREWARM_TARGETS[2].sockets).assertEqual(6);
+        expect(POST_GATE_PREWARM_TARGETS[2].sockets).assertEqual(2);
         expect(POST_GATE_PREWARM_TARGETS[3].url).assertEqual(FB_CONTENT_CDN_ORIGIN);
-        expect(POST_GATE_PREWARM_TARGETS[3].sockets).assertEqual(4);
+        expect(POST_GATE_PREWARM_TARGETS[3].sockets).assertEqual(2);
         expect(POST_GATE_PREWARM_TARGETS[4].url).assertEqual('https://auth.muse.ai');
-        expect(POST_GATE_PREWARM_TARGETS[4].sockets).assertEqual(2);
+        expect(POST_GATE_PREWARM_TARGETS[4].sockets).assertEqual(1);
+      });
+
+      it('keepsTheWholePostGateSetWithinTheHttp2SocketBudget', 0, () => {
+        // 2 + 1 + 2 + 2 + 1 (pinned five) + 2 (observed regional CDN) = 10.
+        expect(postGatePrewarmTotalSockets()).assertEqual(10);
+        expect(postGatePrewarmTotalSockets() <= POST_GATE_PREWARM_SOCKET_BUDGET).assertTrue();
+        expect(POST_GATE_PREWARM_SOCKET_BUDGET).assertEqual(12);
+        // The observed regional host stays lean too (iter30c measured a
+        // 1,180.5 ms cold TCP+TLS connect on iad6; still post-gate only).
+        expect(POST_GATE_REGIONAL_PREWARM_TARGETS.length).assertEqual(1);
+        expect(POST_GATE_REGIONAL_PREWARM_TARGETS[0].sockets).assertEqual(2);
+        // Every single target is HTTP/2-sized: never more than 2 sockets.
+        for (let i = 0; i < POST_GATE_PREWARM_TARGETS.length; i++) {
+          expect(POST_GATE_PREWARM_TARGETS[i].sockets <= 2).assertTrue();
+        }
+        for (let i = 0; i < POST_GATE_REGIONAL_PREWARM_TARGETS.length; i++) {
+          expect(POST_GATE_REGIONAL_PREWARM_TARGETS[i].sockets <= 2).assertTrue();
+        }
+      });
+
+      it('defersTheWarmUpBehindThePrimaryNavigation', 0, () => {
+        // The host issues loadGateTarget()/loadInitialUrl() FIRST and arms
+        // the warm-up on a cancellable timer; 450 ms lets the main HTML
+        // document own the freshly verified 2-hop chain before any
+        // secondary-origin socket opens.
+        expect(POST_GATE_PREWARM_DEFER_MS).assertEqual(450);
+        expect(POST_GATE_PREWARM_DEFER_MS > 0).assertTrue();
       });
 
       it('usesHttpsOnlyAndEngineSafeSocketCounts', 0, () => {

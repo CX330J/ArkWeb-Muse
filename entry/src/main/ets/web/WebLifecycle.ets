@@ -504,21 +504,51 @@ export const FB_REGIONAL_CONTENT_CDN_ORIGIN: string = 'https://scontent-iad6-1.x
  * the app shell, the marketing site, the SSO origin and the two Meta CDNs
  * that serve muse.ai's fixed UI assets (static JS/CSS/icon/font bundles and
  * the icon/image/avatar payloads behind the bottom tab bar, sidebar menu and
- * reward button). Socket counts are sized per origin's request concurrency —
- * HTTP/2 multiplexes the rest — and remove one DNS + TCP + TLS round trip
- * per origin from the cold-FCP critical path.
+ * reward button).
+ *
+ * Iteration 32C — LEAN HTTP/2-SIZED SOCKET COUNTS. Cold-start profiling on
+ * the Pura 80 proved the old 22-socket table (6/4/6/4/2 plus the regional
+ * 2) opened 22 simultaneous 2-hop TLS handshakes right as the main document
+ * navigation needed the freshly verified residential exit: `gate open →
+ * onPageBegin` alone cost 1,863–5,728 ms (median 2,126). HTTP/2 multiplexes
+ * 100+ concurrent streams over ONE TLS socket, so 2 sockets per high-traffic
+ * origin (1 elsewhere) is ample while leaving the navigation full priority.
+ * Keep the total across BOTH post-gate tables within
+ * `POST_GATE_PREWARM_SOCKET_BUDGET` (12).
  *
  * These targets are ONLY warmed through `prewarmPostGateOrigins()`, i.e.
  * never before the fail-closed proxy gate opens, so every socket travels
  * through the verified proxy exit (ZERO direct leak).
  */
 export const POST_GATE_PREWARM_TARGETS: Array<PrewarmTarget> = [
-  { url: 'https://muse.ai', sockets: 6 },
-  { url: 'https://www.muse.ai', sockets: 4 },
-  { url: FB_STATIC_CDN_ORIGIN, sockets: 6 },
-  { url: FB_CONTENT_CDN_ORIGIN, sockets: 4 },
-  { url: 'https://auth.muse.ai', sockets: 2 }
+  { url: 'https://muse.ai', sockets: 2 },
+  { url: 'https://www.muse.ai', sockets: 1 },
+  { url: FB_STATIC_CDN_ORIGIN, sockets: 2 },
+  { url: FB_CONTENT_CDN_ORIGIN, sockets: 2 },
+  { url: 'https://auth.muse.ai', sockets: 1 }
 ];
+
+/**
+ * Delay (ms) between the gate-open navigation (`loadGateTarget()` /
+ * `loadInitialUrl()` / the deferred render recovery) and the secondary
+ * post-gate CDN warm-up pass (Iteration 32C).
+ *
+ * The main `https://muse.ai` HTML document gets 100 % priority on the newly
+ * verified 2-hop chain for the first 450 ms; by then the document request is
+ * already streaming and the lean secondary-origin sockets warm while the
+ * HTML parses. The host arms this through a cancellable timer guarded by
+ * `proxyGateReady && gateOpenEpoch === epoch`, so a gate close / unmount
+ * before the delay elapses opens ZERO prewarm sockets (100 % fail-closed).
+ */
+export const POST_GATE_PREWARM_DEFER_MS: number = 450;
+
+/**
+ * Hard cap on simultaneous TLS sockets across every post-gate target table.
+ * Cold-start profiling (Iteration 32C) showed 22 sockets starve the main
+ * navigation on a 2-hop residential exit; the lean tables use 10. HTTP/2
+ * multiplexes the rest of the streams over these few sockets.
+ */
+export const POST_GATE_PREWARM_SOCKET_BUDGET: number = 12;
 
 /**
  * Regional content-CDN targets added by Iteration 31A P0-2. Kept in a
@@ -547,6 +577,23 @@ export const POST_GATE_PREWARM_ORIGINS: Array<string> = [
   'https://auth.muse.ai'
 ];
 
+/**
+ * Sum of sockets requested by ONE post-gate warm pass across both target
+ * tables (Iteration 32C budget audit: 10 today, hard cap 12). The lean total
+ * keeps the main document navigation from competing with a TLS herd on the
+ * 2-hop residential exit.
+ */
+export function postGatePrewarmTotalSockets(): number {
+  let total: number = 0;
+  for (let i = 0; i < POST_GATE_PREWARM_TARGETS.length; i++) {
+    total += POST_GATE_PREWARM_TARGETS[i].sockets;
+  }
+  for (let i = 0; i < POST_GATE_REGIONAL_PREWARM_TARGETS.length; i++) {
+    total += POST_GATE_REGIONAL_PREWARM_TARGETS[i].sockets;
+  }
+  return total;
+}
+
 /** Monotonic gate-open epoch allocator (module-wide). */
 let postGateEpochCounter: number = 0;
 /** Last gate-open epoch whose origins were already warmed. */
@@ -568,6 +615,12 @@ export function beginPostGatePrewarmEpoch(): number {
  * spams `prepareForPageLoad`. The shared debounce clock is advanced too, so
  * the generic onPageEnd re-warm cannot immediately duplicate the pass.
  * Returns true when a pass actually ran. Never throws.
+ *
+ * Iteration 32C: the host never calls this synchronously on gate open — the
+ * primary navigation is issued FIRST and this pass runs from a cancellable
+ * `POST_GATE_PREWARM_DEFER_MS` timer guarded by
+ * `proxyGateReady && gateOpenEpoch === epoch`, so a gate close / unmount
+ * before the delay elapses opens zero prewarm sockets.
  */
 export function prewarmPostGateOrigins(epoch: number, nowMs: number = Date.now()): boolean {
   if (epoch === lastPrewarmedPostGateEpoch) {

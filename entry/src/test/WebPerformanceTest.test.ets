@@ -52,6 +52,11 @@
  *    approval previews (payload text → bounded background stream buffer →
  *    bounded DOM fallback), suppresses bare "Muse" title churn, and tags
  *    title events with source "title" plus the parsed unread count.
+ *  - Iteration 32C: the post-gate CDN warm-up is deferred 450 ms behind the
+ *    gate-open navigation and the two socket tables are lean HTTP/2-sized
+ *    (10 sockets ≤ 12 budget, down from 22); the deferred timer is
+ *    fail-closed via shouldRunDeferredPostGatePrewarm(proxyGateReady,
+ *    currentEpoch, scheduledEpoch) and epoch dedupe still holds.
  *  - computeFirstScreenPaintMs: valid/zero/reversed/non-finite handling.
  *  - MuseNotifyBridge legacy notify(), structured notifyPayload(),
  *    isEnabled()/isForeground() probes and cancel() forwarding.
@@ -81,7 +86,9 @@ import {
   MUSE_PREWARM_TARGETS,
   NOTIFY_BRIDGE_METHOD_LIST,
   PERF_UNAVAILABLE_MS,
+  POST_GATE_PREWARM_DEFER_MS,
   POST_GATE_PREWARM_ORIGINS,
+  POST_GATE_PREWARM_SOCKET_BUDGET,
   POST_GATE_PREWARM_TARGETS,
   POST_GATE_REGIONAL_PREWARM_TARGETS,
   PREWARM_DEBOUNCE_MS,
@@ -90,6 +97,7 @@ import {
   SCROLL_SMOOTHNESS_STYLE_ID,
   WebPerfSnapshot,
   WebPerfTracker,
+  beginPostGatePrewarmEpoch,
   buildNotifyBridgePermission,
   buildScrollSmoothnessScript,
   clampBfCacheSize,
@@ -97,8 +105,11 @@ import {
   configureControllerPerformance,
   formatPerfLog,
   isMuseOrigin,
+  postGatePrewarmTotalSockets,
   prewarmMuseOrigins,
+  prewarmPostGateOrigins,
   progressBucket,
+  resetPostGatePrewarmEpoch,
   resetPrewarmDebounce,
   resolveBfCacheSettings,
   resolveLargestContentfulPaintMs,
@@ -118,6 +129,7 @@ import {
   WEB_KEYBOARD_AVOID_MODE,
   computeFirstScreenPaintMs,
   retiresStartupOverlay,
+  shouldRunDeferredPostGatePrewarm,
   shouldUpdateProgressBar
 } from '../main/ets/web/MuseWebHost';
 import { APP_KEYBOARD_AVOID_MODE } from '../main/ets/entryability/EntryAbility';
@@ -753,6 +765,70 @@ export default function webPerformanceTest() {
         for (let i = 0; i < POST_GATE_PREWARM_ORIGINS.length; i++) {
           expect(POST_GATE_PREWARM_ORIGINS[i].startsWith('https://')).assertTrue();
         }
+      });
+    });
+
+    // ---------- Iteration 32C: deferred lean post-gate prewarm ----------
+
+    describe('iter32cDeferredPostGatePrewarm', () => {
+      it('defersSecondaryCdnWarmUpAfterTheGateOpenLoad', 0, () => {
+        // The old synchronous pass opened 22 sockets at the exact moment the
+        // main navigation needed the verified exit (gate open → onPageBegin
+        // alone measured 1,863–5,728 ms, median 2,126). 450 ms lets the main
+        // HTML document win the freshly verified 2-hop chain first.
+        expect(POST_GATE_PREWARM_DEFER_MS).assertEqual(450);
+        expect(POST_GATE_PREWARM_DEFER_MS > 0).assertTrue();
+      });
+
+      it('runsOnlyWhileTheSameGateOpenEpochIsStillLive', 0, () => {
+        // Fail-closed truth table for the deferred timer callback: a closed
+        // gate or a superseded gate-open epoch opens ZERO sockets.
+        expect(shouldRunDeferredPostGatePrewarm(false, 7, 7)).assertFalse();
+        expect(shouldRunDeferredPostGatePrewarm(true, 7, 7)).assertTrue();
+        // A close → reopen window allocates a newer epoch, so the stale
+        // timer from the previous window must never warm.
+        expect(shouldRunDeferredPostGatePrewarm(true, 8, 7)).assertFalse();
+        expect(shouldRunDeferredPostGatePrewarm(false, 8, 7)).assertFalse();
+        // A timer that fires before any epoch is allocated is stale too:
+        // gate open at mount always allocates one first.
+        expect(shouldRunDeferredPostGatePrewarm(true, 0, 1)).assertFalse();
+      });
+
+      it('keepsLeanHttp2SocketBudgetAcrossEveryPostGateTarget', 0, () => {
+        // 22 → 10 simultaneous TLS sockets: HTTP/2 multiplexes 100+ streams
+        // over ONE socket, so the lean set still covers every origin.
+        expect(postGatePrewarmTotalSockets()).assertEqual(10);
+        expect(postGatePrewarmTotalSockets() <= POST_GATE_PREWARM_SOCKET_BUDGET).assertTrue();
+        expect(POST_GATE_PREWARM_SOCKET_BUDGET).assertEqual(12);
+        expect(POST_GATE_PREWARM_TARGETS[0].sockets).assertEqual(2);
+        expect(POST_GATE_PREWARM_TARGETS[1].sockets).assertEqual(1);
+        expect(POST_GATE_PREWARM_TARGETS[2].sockets).assertEqual(2);
+        expect(POST_GATE_PREWARM_TARGETS[3].sockets).assertEqual(2);
+        expect(POST_GATE_PREWARM_TARGETS[4].sockets).assertEqual(1);
+        expect(POST_GATE_REGIONAL_PREWARM_TARGETS[0].sockets).assertEqual(2);
+        // Every post-gate target stays HTTPS-only, and the pre-gate set
+        // still never touches a Meta CDN (no direct-socket path exists).
+        for (let i = 0; i < POST_GATE_PREWARM_TARGETS.length; i++) {
+          expect(POST_GATE_PREWARM_TARGETS[i].url.startsWith('https://')).assertTrue();
+        }
+        for (let i = 0; i < MUSE_PREWARM_TARGETS.length; i++) {
+          expect(MUSE_PREWARM_TARGETS[i].url.includes('fbcdn.net')).assertFalse();
+        }
+      });
+
+      it('stillDedupesTheWarmUpPerGateOpenEpoch', 0, () => {
+        resetPostGatePrewarmEpoch();
+        const epoch: number = beginPostGatePrewarmEpoch();
+        expect(prewarmPostGateOrigins(epoch, 1000)).assertTrue();
+        // The controller attach re-anchors the deferred timer to the first
+        // load; when it fires for the SAME window, epoch dedupe keeps
+        // prepareForPageLoad from running a second time.
+        expect(prewarmPostGateOrigins(epoch, 1450)).assertFalse();
+        // A new gate-open window warms again exactly once.
+        const nextEpoch: number = beginPostGatePrewarmEpoch();
+        expect(prewarmPostGateOrigins(nextEpoch, 2000)).assertTrue();
+        expect(prewarmPostGateOrigins(nextEpoch, 2001)).assertFalse();
+        resetPostGatePrewarmEpoch();
       });
     });
 
