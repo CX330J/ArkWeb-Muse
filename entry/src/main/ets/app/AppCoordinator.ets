@@ -249,6 +249,29 @@ const IDLE_PREFETCH_START_DELAY_MS: number = 1800;
  * throttle, so every call is actually admitted instead of silently dropped.
  */
 const IDLE_PREFETCH_SPACING_MS: number = 650;
+/**
+ * Iter 48: master switch for the automatic post-load idle tab prefetch burst.
+ *
+ * Iter 47 emulator proof (`emu_v19_verification_report.md` §4) cracked the
+ * cold-start bottom-6-tab icon blink: in ArkWeb API 26 `RenderProcessMode.
+ * MULTIPLE`, each `controller.prefetchPage()` call spawns a FULL `web_render`
+ * child process (`isBrowserInitiated:1, is_same_document:0`). The 4-route
+ * burst at `IDLE_PREFETCH_START_DELAY_MS` (+1.8 s) spaced 650 ms apart spawned
+ * 4 renderer processes at +1.09 / +1.81 / +2.54 / +3.25 s right after FCP,
+ * flushed `GpuChannelExt` and produced 12 / 54 frames of 4-icon ghosting,
+ * while a steady state with zero in-flight `prefetchPage()` was a clean
+ * 0 / 18. `muse.ai` is a Next.js SPA whose tab taps use `history.pushState`
+ * plus `/_next/static/chunks/*.js`, already warmed cheaply by the low-priority
+ * JS `fetch` in `WebEnhancementScripts` WITHOUT extra renderer processes — so
+ * the full-HTML prefetch burst was 100% wasted CPU, RAM and proxy sockets.
+ *
+ * Disabled by default (explicitly typed `boolean`, never inlined as `false`,
+ * so the planner below stays compiled and remain re-enableable on an engine
+ * whose prefetch no longer costs a whole renderer). `planIdlePrefetchRoutes`,
+ * `MUSE_IDLE_PREFETCH_ROUTES` and `MuseWebHost.prefetchMuseUrl` stay intact
+ * for genuine user-intent prefetch and the pure-policy tests.
+ */
+export const ENABLE_IDLE_TAB_PREFETCH_PAGE: boolean = false;
 
 /** One immutable UI snapshot pushed to the Index shell. */
 export interface AppUiSnapshot {
@@ -3968,8 +3991,18 @@ export class AppCoordinator {
    * closed gate, an incognito session, a non-Muse page and any repeat pass.
    * A page that has not fully completed (still loading / errored / progress
    * below 100) never schedules.
+   *
+   * Iter 48: DISABLED by default (`ENABLE_IDLE_TAB_PREFETCH_PAGE === false`).
+   * Each `prefetchPage()` costs a full `web_render` child process in API 26
+   * MULTIPLE mode and caused the cold-start bottom-tab icon blink (see the
+   * flag's doc comment). The guard sits outermost so a cold start schedules
+   * ZERO prefetch timers and spawns ZERO extra renderer processes; the pure
+   * planner below is deliberately kept alive for future re-enablement.
    */
   private maybeScheduleIdlePrefetch(state: WebLoadState): void {
+    if (!ENABLE_IDLE_TAB_PREFETCH_PAGE) {
+      return;
+    }
     if (this.disposed || this.idlePrefetchDone || this.idlePrefetchTimerId !== -1) {
       return;
     }
@@ -3999,6 +4032,11 @@ export class AppCoordinator {
    * `prefetchPage` failure is swallowed (best-effort by design).
    */
   private prefetchNextIdleRoute(): void {
+    // Iter 48: defence in depth — a timer armed before the flag was disabled
+    // (or a direct call) must still never spawn an extra renderer process.
+    if (!ENABLE_IDLE_TAB_PREFETCH_PAGE) {
+      return;
+    }
     if (this.disposed || !this.proxyGateReady) {
       return;
     }

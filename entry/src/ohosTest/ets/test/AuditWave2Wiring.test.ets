@@ -19,6 +19,9 @@
  *    `oauth` substring only counts on a Muse host's path.
  *  - planIdlePrefetchRoutes: post-load idle tab prefetch is refused while the
  *    proxy gate is closed, in incognito, on non-Muse pages and after one pass.
+ *  - ENABLE_IDLE_TAB_PREFETCH_PAGE: the automatic 4-route idle prefetchPage()
+ *    burst is DISABLED by default (Iter 48; Iter 47 proved each call spawns a
+ *    full renderer process and blinked the cold-start bottom-tab icons).
  *  - stringArraysEqual: reference fast path + element-wise content/order
  *    equality (the single shared list comparator).
  *  - composeFallbackOrder: airport-bucket alternation over empty / single /
@@ -67,7 +70,10 @@ import {
 } from '../../../main/ets/app/CoordinatorHelpers';
 import { computeProxyGateView, ProxyGateView } from '../../../main/ets/proxy/core/ProxyRecoveryPolicy';
 import { composeFallbackOrder, FallbackRow } from '../../../main/ets/proxy/chain/FallbackComposer';
-import { shouldPollLiveTraffic } from '../../../main/ets/app/AppCoordinator';
+import {
+  ENABLE_IDLE_TAB_PREFETCH_PAGE,
+  shouldPollLiveTraffic
+} from '../../../main/ets/app/AppCoordinator';
 
 function makeLanding(enabled: boolean, server: string, port: number,
   protocol: LandingProtocol): LandingExitConfig {
@@ -478,6 +484,27 @@ export default function auditWave2WiringTest() {
           planIdlePrefetchRoutes('https://muse.ai/feed/?tab=latest#top', true, false, false);
         expect(withQuery.length).assertEqual(3);
         expect(withQuery.indexOf('https://muse.ai/feed')).assertEqual(-1);
+      });
+    });
+
+    // ----------------------------------------------------------------------
+    // Iter 48: the automatic idle prefetchPage() burst is OFF by default.
+    // ----------------------------------------------------------------------
+
+    describe('idleTabPrefetchPageDisabledByDefault', () => {
+      it('flagIsOff', 0, () => {
+        // Iter 47: in ArkWeb API 26 MULTIPLE mode each prefetchPage() spawns a
+        // full web_render child process (isBrowserInitiated:1,
+        // is_same_document:0); the 4-route cold-start burst flushed
+        // GpuChannelExt and caused 12/54 frames of bottom-tab icon ghosting.
+        expect(ENABLE_IDLE_TAB_PREFETCH_PAGE).assertFalse();
+      });
+
+      it('plannerStillWarmsTabsWhenExplicitlyEnabled', 0, () => {
+        // Disabling production scheduling must NOT regress the pure planner:
+        // it stays intact for genuine user-intent / future re-enable.
+        expect(planIdlePrefetchRoutes('https://muse.ai/', true, false, false).length)
+          .assertEqual(MUSE_IDLE_PREFETCH_ROUTES.length);
       });
     });
 
