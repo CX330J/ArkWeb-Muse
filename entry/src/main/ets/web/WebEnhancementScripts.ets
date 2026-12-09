@@ -126,6 +126,28 @@ const HOVER_FIX_JS_BODY: string =
   '}catch(e){}})();';
 
 /**
+ * Upper bound on the notification body forwarded through the bridge. The
+ * native side renders `NOTIFICATION_CONTENT_LONG_TEXT`, so a real 280-char
+ * reply preview fits without being truncated to a stub.
+ */
+export const WEB_NOTIFICATION_MAX_BODY_CHARS: number = 300;
+/** Upper bound on one extracted preview (payload field, stream, or DOM text). */
+export const WEB_NOTIFICATION_MAX_PREVIEW_CHARS: number = 280;
+/** Upper bound on the buffered background streaming reply per stream key. */
+export const WEB_NOTIFICATION_DELTA_BUFFER_CHARS: number = 320;
+/**
+ * Max concurrently buffered background streams. A multi-hour session can
+ * open many chats; the oldest buffer is evicted FIFO so memory stays tiny.
+ */
+export const WEB_NOTIFICATION_MAX_ACTIVE_STREAMS: number = 4;
+/** Max DOM elements inspected backwards by the background preview fallback. */
+export const WEB_NOTIFICATION_DOM_PREVIEW_WALK: number = 12;
+/** Max chars of a thread/approval title embedded in a notification title. */
+export const WEB_NOTIFICATION_TITLE_MAX_CHARS: number = 48;
+/** Max chars of a task name embedded in a notification title. */
+export const WEB_NOTIFICATION_TASK_TITLE_MAX_CHARS: number = 36;
+
+/**
  * `window.Notification` → native HarmonyOS notification bridge.
  *
  * STRICT ORIGIN SCOPE: injected only on `https://muse.ai` / `https://*.muse.ai`
@@ -137,7 +159,10 @@ const HOVER_FIX_JS_BODY: string =
  *    `bridge.notifyPayload(JSON)` (falling back to the legacy
  *    `bridge.notify(title, body, tag)` while MuseWebHost still exposes only
  *    the 3-arg form). `opts.onclick` is stored but NEVER invoked at
- *    construction time — the page did not receive a user click.
+ *    construction time — the page did not receive a user click. An empty
+ *    body falls back to the bounded background DOM preview, and every body
+ *    is clamped to WEB_NOTIFICATION_MAX_BODY_CHARS so the native
+ *    NOTIFICATION_CONTENT_LONG_TEXT preview receives the full text.
  *  - `Notification.permission` queries the real native permission through
  *    `bridge.isEnabled()` (no unconditional 'granted' lie).
  *  - `close()` asks the native side to cancel the matching tag.
@@ -147,6 +172,14 @@ const HOVER_FIX_JS_BODY: string =
  *    TAG_COOLDOWN_MS/tag + SESSION_COOLDOWN_MS/session. Those three values
  *    are imported from NotificationModels so the JS shim and the native
  *    NotificationThrottle can never drift apart.
+ *    Iteration 31F: a title transition is only forwarded when it carries an
+ *    unread count ("(3) Muse" / "[2] Muse" / "Muse (4)") or an unread marker
+ *    (bullet characters, a literal asterisk, unread/新消息/new message);
+ *    bare "Muse" and page navigation churn are dropped in JS before
+ *    crossing the bridge. The parsed unread count and the latest bounded
+ *    background DOM preview ride the payload
+ *    with `source: "title"`, so the native brand-only guard can suppress
+ *    empty title events without losing real unread transitions.
  *    The observer is bound directly to the `<title>` element (childList +
  *    characterData + subtree) instead of the whole `<head>` subtree, so
  *    `<style>`/`<link>`/`<meta>` churn never schedules a title check. A
@@ -155,12 +188,19 @@ const HOVER_FIX_JS_BODY: string =
  *  - A read-only `window.WebSocket` Proxy observes `message` events and
  *    reports terminal/alert metadata (`message.assistant`,
  *    `delta.message_done`, terminal `task.status`, `approval_request`).
- *    `delta.text_append` is explicitly ignored and NO message text, prompt
- *    or token is ever logged or forwarded. The message handler runs a
- *    zero-allocation fast path (size guard → O(1) marker pre-filter →
- *    foreground guard) so streaming frames never reach `JSON.parse` and,
- *    on the ~99 % non-actionable frames, never cross the JS→native IPC
- *    bridge for `isForeground()` either.
+ *    The message handler runs a zero-allocation fast path (size guard →
+ *    O(1) marker pre-filter → foreground guard) so streaming frames never
+ *    reach `JSON.parse` and, on the ~99 % non-actionable frames, never
+ *    cross the JS→native IPC bridge for `isForeground()` either.
+ *    Iteration 31F: while `document.hidden === true`, up to
+ *    WEB_NOTIFICATION_MAX_ACTIVE_STREAMS streams buffer
+ *    WEB_NOTIFICATION_DELTA_BUFFER_CHARS chars of `delta.text_append` text
+ *    keyed by session/message, and the terminal frame emits that real
+ *    assembled reply (payload text → stream buffer → bounded DOM preview →
+ *    neutral fallback). Task events carry the real task name/summary and
+ *    approval events the real tool/description instead of fixed stubs. No
+ *    message text, prompt or token is ever logged; nothing is parsed,
+ *    buffered or forwarded while the page is visible.
  */
 const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '(function(){try{' +
@@ -174,6 +214,145 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var isForeground=function(){try{return hasFn("isForeground")?bridge.isForeground()===true:false;}catch(e){return false;}};' +
   'var permission=function(){return isEnabled()?"granted":"denied";};' +
   'var eventSeq=0;' +
+  // ---- Iteration 31F: real message/task/approval preview extraction ----
+  // All bounds are embedded from the exported ArkTS constants so the shim
+  // and the mirrored Hypium tests can never drift apart.
+  'var MAX_BODY_CHARS=' + WEB_NOTIFICATION_MAX_BODY_CHARS.toString() + ';' +
+  'var PREVIEW_MAX=' + WEB_NOTIFICATION_MAX_PREVIEW_CHARS.toString() + ';' +
+  'var DELTA_BUFFER_CHARS=' + WEB_NOTIFICATION_DELTA_BUFFER_CHARS.toString() + ';' +
+  'var MAX_ACTIVE_STREAMS=' + WEB_NOTIFICATION_MAX_ACTIVE_STREAMS.toString() + ';' +
+  'var DOM_PREVIEW_WALK=' + WEB_NOTIFICATION_DOM_PREVIEW_WALK.toString() + ';' +
+  'var TITLE_MAX_CHARS=' + WEB_NOTIFICATION_TITLE_MAX_CHARS.toString() + ';' +
+  'var TASK_TITLE_MAX_CHARS=' + WEB_NOTIFICATION_TASK_TITLE_MAX_CHARS.toString() + ';' +
+  // Readable text only: strings are whitespace-collapsed and clamped; arrays
+  // of content blocks ([{type:"text",text:"..."}]) are joined; nested objects
+  // are probed in a fixed priority order. Numbers/booleans are never treated
+  // as text (raw ids/status must not leak into a preview).
+  'var collapseText=function(v){try{' +
+  'return safeText(v).replace(/\\s+/g," ").replace(/^\\s+|\\s+$/g,"");' +
+  '}catch(e){return "";}};' +
+  'var clampText=function(v,max){try{' +
+  'var t=collapseText(v);' +
+  'if(max>0&&t.length>max){t=t.slice(0,max);}' +
+  'return t;}catch(e){return "";}};' +
+  'var clampRaw=function(v,max){try{' +
+  'var t=safeText(v).replace(/^\\s+|\\s+$/g,"");' +
+  'if(max>0&&t.length>max){t=t.slice(0,max);}' +
+  'return t;}catch(e){return "";}};' +
+  'var TEXT_FIELDS=["text","content","body","message","summary","description",' +
+  '"prompt","preview","title","name","task_title","action","tool_name","reason","error",' +
+  '"delta","text_append"];' +
+  'var extractText=function(v,depth){try{' +
+  'if(v===undefined||v===null){return "";}' +
+  'var d=depth||0;' +
+  'if(d>3){return "";}' +
+  'if(typeof v==="string"){return clampText(v,PREVIEW_MAX);}' +
+  'if(typeof v!=="object"){return "";}' +
+  'if(Array.isArray(v)){' +
+  'var parts=[];var count=v.length<8?v.length:8;' +
+  'for(var i=0;i<count;i++){' +
+  'var part=extractText(v[i],d+1);' +
+  'if(part.length>0){parts.push(part);}' +
+  '}' +
+  'return clampText(parts.join(" "),PREVIEW_MAX);' +
+  '}' +
+  'for(var f=0;f<TEXT_FIELDS.length;f++){' +
+  'var field=TEXT_FIELDS[f];' +
+  'if(v[field]===undefined||v[field]===null){continue;}' +
+  'var text=extractText(v[field],d+1);' +
+  'if(text.length>0){return text;}' +
+  '}' +
+  'return "";' +
+  '}catch(e){return "";}};' +
+  // Streaming variant: preserves leading/trailing whitespace inside each
+  // delta chunk so "Hel" + "lo " + "world" assembles to "Hello world".
+  // The terminal frame collapses the assembled text once, before posting.
+  'var extractStreamText=function(v,depth){try{' +
+  'if(v===undefined||v===null){return "";}' +
+  'var d=depth||0;' +
+  'if(d>3){return "";}' +
+  'if(typeof v==="string"){' +
+  'return v.length>DELTA_BUFFER_CHARS?v.slice(0,DELTA_BUFFER_CHARS):v;}' +
+  'if(typeof v!=="object"){return "";}' +
+  'if(Array.isArray(v)){' +
+  'var parts=[];var count=v.length<8?v.length:8;' +
+  'for(var i=0;i<count;i++){' +
+  'var part=extractStreamText(v[i],d+1);' +
+  'if(part.length>0){parts.push(part);}' +
+  '}' +
+  'return parts.join("");' +
+  '}' +
+  'for(var f=0;f<TEXT_FIELDS.length;f++){' +
+  'var field=TEXT_FIELDS[f];' +
+  'if(v[field]===undefined||v[field]===null){continue;}' +
+  'var text=extractStreamText(v[field],d+1);' +
+  'if(text.length>0){return text;}' +
+  '}' +
+  'return "";' +
+  '}catch(e){return "";}};' +
+  // "(3) Muse" / "[2] Muse" / "3 Muse" / "Muse (4)" → 3 / 2 / 3 / 4.
+  'var parseUnreadCount=function(title){try{' +
+  'var t=safeText(title).replace(/^\\s+|\\s+$/g,"");' +
+  'if(t.length===0){return 0;}' +
+  'var match=/^\\(\\s*(\\d{1,4})\\s*\\)/.exec(t)||/^\\[\\s*(\\d{1,4})\\s*\\]/.exec(t)' +
+  '||/^(\\d{1,4})[\\s\\u00b7|\\-]/.exec(t)' +
+  '||/\\(\\s*(\\d{1,4})\\s*\\)\\s*$/.exec(t)||/\\[\\s*(\\d{1,4})\\s*\\]\\s*$/.exec(t);' +
+  'if(!match){return 0;}' +
+  'var n=Number(match[1]);' +
+  'if(!isFinite(n)||n<=0){return 0;}' +
+  'return Math.floor(n);' +
+  '}catch(e){return 0;}};' +
+  'var hasUnreadMarker=function(title){try{' +
+  'var t=safeText(title);' +
+  'if(t.length===0){return false;}' +
+  'if(t.indexOf("\\u2022")>=0||t.indexOf("\\u25cf")>=0||t.indexOf("\\u00b7")>=0' +
+  '||t.indexOf("*")>=0){return true;}' +
+  'var lower=t.toLowerCase();' +
+  'return lower.indexOf("unread")>=0||t.indexOf("新消息")>=0' +
+  '||lower.indexOf("new message")>=0;' +
+  '}catch(e){return false;}};' +
+  // Bounded background-only DOM fallback: the last few assistant/message
+  // elements, walking backwards at most DOM_PREVIEW_WALK nodes per selector.
+  // The reader refuses to touch the DOM while the page is visible, so
+  // foreground browsing pays exactly zero.
+  'var DOM_SELECTORS=["[data-message-author-role=\\"assistant\\"]",' +
+  '"[data-role=\\"assistant\\"]","[role=\\"listitem\\"]","article","main p"];' +
+  'var DOM_CHROME_SELECTOR="nav,header,footer,textarea,input,button,form,' +
+  '[role=\\"navigation\\"],[role=\\"banner\\"],[role=\\"contentinfo\\"]";' +
+  'var isTimestampLike=function(t){try{' +
+  'if(t.length===0){return true;}' +
+  'if(/^[.\\u2026\\u00b7*\\s-]+$/.test(t)){return true;}' +
+  'if(/^\\d{1,2}:\\d{2}(\\s*[AaPp]\\.?[Mm]\\.?)?$/.test(t)){return true;}' +
+  'if(/^(just now|刚刚|\\d+\\s*(s|m|h|d|sec|secs|min|mins|hour|hours|day|days|' +
+  '秒|分钟|小时|天)\\s*(ago|前)?)$/i.test(t)){return true;}' +
+  'return false;}catch(e){return false;}};' +
+  'var readDomNodeText=function(el){try{' +
+  'if(!el||el.isConnected===false){return "";}' +
+  'if(el.closest&&el.closest(DOM_CHROME_SELECTOR)){return "";}' +
+  'var raw=typeof el.innerText==="string"?el.innerText:el.textContent;' +
+  'var text=clampText(raw,PREVIEW_MAX);' +
+  // A backgrounded document can expose an empty innerText while textContent
+  // still carries the rendered reply; fall back instead of losing the preview.
+  'if(text.length===0&&typeof el.textContent==="string"){' +
+  'text=clampText(el.textContent,PREVIEW_MAX);}' +
+  'if(text.length===0||isTimestampLike(text)){return "";}' +
+  'return text;' +
+  '}catch(e){return "";}};' +
+  'var extractLatestDomPreview=function(){try{' +
+  'if(document.hidden!==true){return "";}' +
+  'if(!document.querySelectorAll){return "";}' +
+  'for(var s=0;s<DOM_SELECTORS.length;s++){' +
+  'var nodes=document.querySelectorAll(DOM_SELECTORS[s]);' +
+  'if(!nodes||nodes.length===0){continue;}' +
+  'var last=nodes.length-1;var stop=last-DOM_PREVIEW_WALK+1;' +
+  'if(stop<0){stop=0;}' +
+  'for(var i=last;i>=stop;i--){' +
+  'var text=readDomNodeText(nodes[i]);' +
+  'if(text.length>0){return text;}' +
+  '}' +
+  '}' +
+  'return "";' +
+  '}catch(e){return "";}};' +
   'var post=function(payload){try{' +
   'if(hasFn("notifyPayload")){try{bridge.notifyPayload(JSON.stringify(payload));return;}catch(e){}}' +
   'if(hasFn("notify")){bridge.notify(safeText(payload.title),safeText(payload.body),safeText(payload.tag));}' +
@@ -186,13 +365,18 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var url=safeText(data.url);' +
   'var kind=safeText(data.kind);' +
   'if(kind!=="chat"&&kind!=="task"&&kind!=="approval"&&kind!=="system"){kind="chat";}' +
+  // Iteration 31F: title-fallback events carry source:"title" so the native
+  // brand-only empty-title guard can distinguish them from page notifications.
+  'var source=safeText(opts.source);' +
+  'if(source!=="title"&&source!=="websocket"&&source!=="dom"&&source!=="local-task"){' +
+  'source="web-notification";}' +
   'var unread=Number(data.unreadCount||data.unread_count||0);' +
   'if(!isFinite(unread)||unread<0){unread=0;}' +
   'eventSeq++;' +
   'var now=Date.now();' +
   'return{eventId:"web:"+sessionId+":"+messageId+":"+now.toString(36)+":"+eventSeq,' +
-  'source:"web-notification",profileId:"",sessionId:sessionId,messageId:messageId,' +
-  'title:safeText(title||"Muse"),body:safeText(body),url:url,kind:kind,' +
+  'source:source,profileId:"",sessionId:sessionId,messageId:messageId,' +
+  'title:safeText(title||"Muse"),body:clampRaw(body,MAX_BODY_CHARS),url:url,kind:kind,' +
   'silent:opts.silent===true,unreadCount:unread,timestamp:now,tag:safeText(tag)};' +
   '};' +
   'var MuseNotification=function(title,options){' +
@@ -200,6 +384,9 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var data0=(opts.data&&typeof opts.data==="object")?opts.data:{};' +
   'this.title=safeText(title||"Muse");' +
   'this.body=safeText(opts.body);' +
+  // Iteration 31F: an empty body (the "Muse" stub case) falls back to the
+  // bounded background DOM preview; foreground pages never pay a DOM read.
+  'if(this.body.length===0){this.body=extractLatestDomPreview();}' +
   'this.tag=safeText(opts.tag);' +
   // Same session key buildPayload() uses: tag || data.sessionId. The native
   // side hashes the PUBLISHED sessionId, so close() must cancel that exact
@@ -238,11 +425,17 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'if(title.length===0||title===lastTitle){return;}' +
   'lastTitle=title;' +
   'if(now<graceUntil){return;}' +
+  // Iteration 31F: bare "Muse" / page navigation churn never posts. Only an
+  // unread count or an explicit unread marker is worth a notification.
+  'var unread=parseUnreadCount(title);' +
+  'if(unread===0&&!hasUnreadMarker(title)){return;}' +
   'if(isForeground()&&document.hidden!==true){return;}' +
   'if(now-lastTagNotifyAt<' + TAG_COOLDOWN_MS.toString() + '){return;}' +
   'if(now-lastSessionNotifyAt<' + SESSION_COOLDOWN_MS.toString() + '){return;}' +
   'lastTagNotifyAt=now;lastSessionNotifyAt=now;' +
-  'post(buildPayload(title,"",titleTag,{data:{sessionId:titleTag,kind:"chat"}}));' +
+  'var preview=extractLatestDomPreview();' +
+  'post(buildPayload(title,preview,titleTag,' +
+  '{source:"title",data:{sessionId:titleTag,kind:"chat",unreadCount:unread}}));' +
   '}catch(e){}};' +
   'var scheduleTitleCheck=function(){try{' +
   'if(titleTimer){clearTimeout(titleTimer);}' +
@@ -298,11 +491,54 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var readText=function(v){return typeof v==="string"?v:"";};' +
   'var terminal=function(status){return status==="completed"||status==="failed"' +
   '||status==="errored"||status==="cancelled"||status==="canceled";};' +
+  // Iteration 31F: bounded background-only stream buffer. While the page is
+  // hidden, delta.text_append text is accumulated per session/message (max
+  // MAX_ACTIVE_STREAMS streams, DELTA_BUFFER_CHARS chars each); the terminal
+  // frame consumes and clears it. The oldest stream is evicted FIFO.
+  'var streamBuffers={};var streamKeys=[];' +
+  'var takeStreamBuffer=function(key){try{' +
+  'var text=streamBuffers[key]||"";' +
+  'if(streamBuffers[key]!==undefined){' +
+  'delete streamBuffers[key];' +
+  'for(var i=0;i<streamKeys.length;i++){' +
+  'if(streamKeys[i]===key){streamKeys.splice(i,1);break;}' +
+  '}' +
+  '}' +
+  'return text;' +
+  '}catch(e){return "";}};' +
+  'var bufferDeltaText=function(frame){try{' +
+  'var obj=JSON.parse(frame);' +
+  'if(!obj||typeof obj!=="object"){return;}' +
+  'var eventName=readText(obj.event)||readText(obj.type);' +
+  'if(eventName!=="delta.text_append"){return;}' +
+  'var payload=(obj.payload&&typeof obj.payload==="object")?obj.payload:obj;' +
+  'var text=extractStreamText(payload);' +
+  'if(text.length===0){return;}' +
+  'var key=readId(payload.session_id)||readId(payload.sessionId)' +
+  '||readId(obj.session_id)||readId(obj.sessionId)' +
+  '||readId(payload.message_id)||readId(payload.messageId)' +
+  '||readId(obj.message_id)||readId(obj.messageId)||"default";' +
+  'if(streamBuffers[key]===undefined){' +
+  'if(streamKeys.length>=MAX_ACTIVE_STREAMS){' +
+  'var oldest=streamKeys.shift();' +
+  'if(oldest!==undefined){delete streamBuffers[oldest];}' +
+  '}' +
+  'streamKeys.push(key);streamBuffers[key]="";' +
+  '}' +
+  'var merged=streamBuffers[key]+text;' +
+  'if(merged.length>DELTA_BUFFER_CHARS){merged=merged.slice(0,DELTA_BUFFER_CHARS);}' +
+  'streamBuffers[key]=merged;' +
+  '}catch(e){}};' +
   'var handleMessage=function(raw){try{' +
   'if(typeof raw!=="string"||raw.length<12||raw.length>65536){return;}' +
   // O(1) pure-JS pre-filter FIRST: reject token deltas and frames without
   // any actionable marker before crossing the JS→native IPC bridge.
-  'if(raw.indexOf("delta.text_append")>=0){return;}' +
+  // Foreground streaming stays EXACTLY as cheap as before: one indexOf and
+  // a return — no JSON.parse, no buffer write, no bridge call.
+  'if(raw.indexOf("delta.text_append")>=0){' +
+  'if(document.hidden===true){bufferDeltaText(raw);}' +
+  'return;' +
+  '}' +
   'if(raw.indexOf("approval")<0&&raw.indexOf("task.status")<0' +
   '&&raw.indexOf("message.assistant")<0&&raw.indexOf("delta.message_done")<0){return;}' +
   // Only surviving (actionable) frames pay for the native isForeground()
@@ -320,13 +556,36 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var status=readText(payload.status)||readText(obj.status);' +
   'var kind="";var title="";var body="";' +
   'if(eventName==="approval_request"||eventName==="approval.request"){' +
-  'kind="approval";title="Muse 待确认";body="有操作需要你的确认";' +
+  'kind="approval";' +
+  'var approvalTitle=extractText(payload.title);' +
+  'var approvalDetail=extractText(payload)||extractText(payload.tool_name)' +
+  '||extractText(payload.description)||extractText(payload.prompt)' +
+  '||extractText(payload.action);' +
+  'if(approvalDetail===approvalTitle){approvalDetail="";}' +
+  'title=clampText(approvalTitle,TITLE_MAX_CHARS)||"Muse · 待确认";' +
+  'body=clampText(approvalDetail,MAX_BODY_CHARS)||"有操作需要你的确认";' +
   '}else if(eventName==="task.status"){' +
   'if(!terminal(status)){return;}' +
-  'kind="task";title="Muse 任务";' +
-  'body=status==="completed"?"任务已完成":((status==="failed"||status==="errored")?"任务失败":"任务已取消");' +
+  'kind="task";' +
+  'var taskName=extractText(payload.title)||extractText(payload.task_title)' +
+  '||extractText(payload.name);' +
+  'var taskDetail=extractText(payload.summary)||extractText(payload.result)' +
+  '||extractText(payload.message)||extractText(payload.error);' +
+  'var statusLabel=status==="completed"?"任务已完成":' +
+  '((status==="failed"||status==="errored")?"任务失败":"任务已取消");' +
+  'title=taskName?("Muse 任务 · "+taskName.slice(0,TASK_TITLE_MAX_CHARS)):"Muse 任务";' +
+  'body=clampText(taskDetail,MAX_BODY_CHARS)||statusLabel;' +
   '}else if(eventName==="message.assistant"||eventName==="delta.message_done"){' +
-  'kind="chat";title="Muse";body="Muse 有新回复";' +
+  'kind="chat";' +
+  'var threadTitle=extractText(payload.thread_title)' +
+  '||extractText(payload.conversation_title)||extractText(payload.title);' +
+  'var replyText=extractText(payload)||extractText(obj);' +
+  'if(replyText.length>0&&replyText===threadTitle){replyText="";}' +
+  'var buffered=takeStreamBuffer(sessionId||messageId||"default");' +
+  'if(replyText.length===0){replyText=buffered;}' +
+  'if(replyText.length===0){replyText=extractLatestDomPreview();}' +
+  'title=clampText(threadTitle,TITLE_MAX_CHARS)||"Muse · 新回复";' +
+  'body=clampText(replyText,MAX_BODY_CHARS)||"收到一条新回复，点击查看详情";' +
   '}else{return;}' +
   'if(isForeground()&&document.hidden!==true){return;}' +
   'var url="";' +

@@ -48,6 +48,10 @@
  *    regional CDN joins the POST-GATE-only prewarm; and ICON_BOOST learns
  *    up to 4 regional *.fbcdn.net hosts plus warms up to 4 same-origin
  *    Next.js chunk bundles once per document.
+ *  - Iteration 31F: WEB_NOTIFICATION_BRIDGE_JS extracts real message/task/
+ *    approval previews (payload text → bounded background stream buffer →
+ *    bounded DOM fallback), suppresses bare "Muse" title churn, and tags
+ *    title events with source "title" plus the parsed unread count.
  *  - computeFirstScreenPaintMs: valid/zero/reversed/non-finite handling.
  *  - MuseNotifyBridge legacy notify(), structured notifyPayload(),
  *    isEnabled()/isForeground() probes and cancel() forwarding.
@@ -148,6 +152,14 @@ import {
   SVG_NUDGE_SETTLE_DELAY_MS,
   SVG_RESIZE_DEBOUNCE_MS,
   SVG_RESIZE_MIN_DELTA_PX,
+  WEB_NOTIFICATION_BRIDGE_JS,
+  WEB_NOTIFICATION_DELTA_BUFFER_CHARS,
+  WEB_NOTIFICATION_DOM_PREVIEW_WALK,
+  WEB_NOTIFICATION_MAX_ACTIVE_STREAMS,
+  WEB_NOTIFICATION_MAX_BODY_CHARS,
+  WEB_NOTIFICATION_MAX_PREVIEW_CHARS,
+  WEB_NOTIFICATION_TASK_TITLE_MAX_CHARS,
+  WEB_NOTIFICATION_TITLE_MAX_CHARS,
   WEB_PERF_PROBE_DELAY_MS,
   WEB_PERF_PROBE_JS,
   WEB_PERF_WINDOW_FLAG,
@@ -1257,6 +1269,144 @@ export default function webPerformanceTest() {
         expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('isEnabled') >= 0).assertTrue();
         expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('isForeground') >= 0).assertTrue();
         expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('cancel') >= 0).assertTrue();
+      });
+    });
+
+    // ---------- Iteration 31F: real notification previews ----------
+
+    describe('iter31fNotificationPreview', () => {
+      it('extractsReadableTextFromPayloadsAndContentBlocks', 0, () => {
+        expect(WEB_NOTIFICATION_MAX_PREVIEW_CHARS).assertEqual(280);
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var extractText=function(v,depth)')).assertTrue();
+        // Priority order: text → content → body → message → summary → …
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var TEXT_FIELDS=["text","content","body","message","summary","description"')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('"tool_name"')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('"task_title"')).assertTrue();
+        // Bounded recursion + 280-char clamp.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('if(d>3){return "";}')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('clampText(v,PREVIEW_MAX)')).assertTrue();
+        // Arrays of content blocks ([{type:"text",text:"..."}]) are joined.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('Array.isArray(v)')).assertTrue();
+        // Numbers/booleans are never treated as preview text (ids/status).
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'if(typeof v!=="object"){return "";}')).assertTrue();
+      });
+
+      it('streamExtractorPreservesChunkSpacing', 0, () => {
+        expect(WEB_NOTIFICATION_MAX_ACTIVE_STREAMS).assertEqual(4);
+        expect(WEB_NOTIFICATION_DELTA_BUFFER_CHARS).assertEqual(320);
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var extractStreamText=function(v,depth)')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('extractStreamText(payload)')).assertTrue();
+        // Raw chunk text is NOT whitespace-collapsed before buffering, so
+        // "Hel" + "lo " + "world" assembles to "Hello world".
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'return v.length>DELTA_BUFFER_CHARS?v.slice(0,DELTA_BUFFER_CHARS):v;')).assertTrue();
+      });
+
+      it('parsesUnreadCountAndSuppressesBareTitleChurn', 0, () => {
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var parseUnreadCount=function(title)')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var hasUnreadMarker=function(title)')).assertTrue();
+        // Bare "Muse" / navigation titles without an unread marker never post.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'if(unread===0&&!hasUnreadMarker(title)){return;}')).assertTrue();
+        // Title events are tagged source:"title" with the parsed unread count.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          '{source:"title",data:{sessionId:titleTag,kind:"chat",unreadCount:unread}}')).assertTrue();
+        // The bounded background DOM preview supplies the body.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var preview=extractLatestDomPreview();')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'post(buildPayload(title,preview,titleTag,')).assertTrue();
+      });
+
+      it('readsBoundedDomPreviewOnlyWhenBackgrounded', 0, () => {
+        expect(WEB_NOTIFICATION_DOM_PREVIEW_WALK).assertEqual(12);
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var extractLatestDomPreview=function()')).assertTrue();
+        // NEVER during foreground browsing: the reader itself refuses.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'if(document.hidden!==true){return "";}')).assertTrue();
+        // Standard assistant/article selectors, walked backwards and bounded.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          '[data-message-author-role=\\"assistant\\"]')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('"article","main p"')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var last=nodes.length-1;var stop=last-DOM_PREVIEW_WALK+1;')).assertTrue();
+        // UI chrome and pure timestamps are skipped.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var isTimestampLike=function(t)')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('DOM_CHROME_SELECTOR')).assertTrue();
+      });
+
+      it('buffersBackgroundDeltaStreamsWithZeroForegroundCost', 0, () => {
+        // The O(1) foreground path is unchanged: one indexOf + return.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'if(raw.indexOf("delta.text_append")>=0){')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'if(document.hidden===true){bufferDeltaText(raw);}')).assertTrue();
+        // Bounded buffers with FIFO eviction and a hard char cap.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var bufferDeltaText=function(frame)')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'if(streamKeys.length>=MAX_ACTIVE_STREAMS){')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'if(merged.length>DELTA_BUFFER_CHARS){merged=merged.slice(0,DELTA_BUFFER_CHARS);}'))
+          .assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('streamBuffers[key]=merged;')).assertTrue();
+        // The terminal frame consumes and clears the buffer.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var buffered=takeStreamBuffer(sessionId||messageId||"default");')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var takeStreamBuffer=function(key)')).assertTrue();
+      });
+
+      it('messageEventsPreferPayloadThenStreamThenDom', 0, () => {
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var replyText=extractText(payload)||extractText(obj);')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'if(replyText.length===0){replyText=buffered;}')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'if(replyText.length===0){replyText=extractLatestDomPreview();}')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('"Muse · 新回复"')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          '"收到一条新回复，点击查看详情"')).assertTrue();
+        // The legacy generic stub is gone.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('"Muse 有新回复"')).assertEqual(-1);
+        expect(WEB_NOTIFICATION_TITLE_MAX_CHARS).assertEqual(48);
+      });
+
+      it('taskAndApprovalEventsCarryRealDetails', 0, () => {
+        expect(WEB_NOTIFICATION_TASK_TITLE_MAX_CHARS).assertEqual(36);
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var taskName=extractText(payload.title)||extractText(payload.task_title)')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          '"Muse 任务 · "+taskName.slice(0,TASK_TITLE_MAX_CHARS)')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('extractText(payload.summary)')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('extractText(payload.result)')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var approvalTitle=extractText(payload.title);')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var approvalDetail=extractText(payload)||extractText(payload.tool_name)')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('"Muse · 待确认"')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('"有操作需要你的确认"')).assertTrue();
+      });
+
+      it('notificationShimFillsEmptyBodyAndClampsLongText', 0, () => {
+        expect(WEB_NOTIFICATION_MAX_BODY_CHARS).assertEqual(300);
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'if(this.body.length===0){this.body=extractLatestDomPreview();}')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'body:clampRaw(body,MAX_BODY_CHARS)')).assertTrue();
+        // The bridge stays passive: no logging, no scroll listener and only
+        // the single <title> subtree observer.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('console.log')).assertEqual(-1);
+        expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('"scroll"')).assertEqual(-1);
+        expect(WEB_NOTIFICATION_BRIDGE_JS.split('subtree:true').length - 1).assertEqual(1);
       });
     });
 
