@@ -1084,15 +1084,24 @@ const ICON_BOOST_JS_BODY: string =
   'root.appendChild(d);ov=d;' +
   'ft=setTimeout(release,HMAX);' +
   '}catch(e){}};' +
-  'var checkHold=function(){try{' +
+  // Iteration 40A hot-path guard: hydration fires childList records on
+  // every React node churn during the cold window, so the >= 5 branch
+  // must never re-clone. `refresh` is true ONLY for the prime() samples
+  // (DCL / DCL + 300 ms / load); observer batches snap once and then
+  // reuse the stored snapshot.
+  'var checkHold=function(refresh){try{' +
   'if(!armed){return;}' +
   'if(document.hidden){release();return;}' +
   'var ic=findIcons(),n=ic?ic.length:0;' +
   'if(n>=HMIN){' +
-  'var s=snap(ic);if(s){shots=s;}' +
+  // Live icons are back: drop an active hold IMMEDIATELY, before any
+  // snapshot work.
+  'if(ov){release();return;}' +
+  'if(shots&&refresh!==true){return;}' +
+  'var s=snap(ic);' +
+  'if(s){shots=s;' +
   'try{window.' + SVG_TOTAL_WINDOW_KEY + '=document.querySelectorAll?' +
-  'document.querySelectorAll("svg").length:n;}catch(e){}' +
-  'if(ov){release();}' +
+  'document.querySelectorAll("svg").length:n;}catch(e){}}' +
   'return;' +
   '}' +
   'if(n<=1&&shots&&shots.length>=HMIN){mount();}' +
@@ -1100,7 +1109,7 @@ const ICON_BOOST_JS_BODY: string =
   'var prime=function(){try{' +
   'window.' + SVG_TOTAL_WINDOW_KEY + '=document.querySelectorAll?' +
   'document.querySelectorAll("svg").length:0;' +
-  'checkHold();' +
+  'checkHold(true);' +
   '}catch(e){}};' +
   'try{' +
   'if(window.MutationObserver){' +
@@ -1109,8 +1118,11 @@ const ICON_BOOST_JS_BODY: string =
   'var hit=false;' +
   'for(var i=0;i<ms.length&&!hit;i++){' +
   'var ad=(ms[i]&&ms[i].addedNodes)||[],rm=(ms[i]&&ms[i].removedNodes)||[],j;' +
-  'for(j=0;j<ad.length;j++){if(ad[j]&&ad[j].nodeType===1){hit=true;break;}}' +
-  'for(j=0;j<rm.length&&!hit;j++){if(rm[j]&&rm[j].nodeType===1){hit=true;break;}}' +
+  // Our own overlay insert/remove is not hydration churn.
+  'for(j=0;j<ad.length;j++){var an=ad[j];' +
+  'if(an&&an.nodeType===1&&an!==ov){hit=true;break;}}' +
+  'for(j=0;j<rm.length&&!hit;j++){var rn=rm[j];' +
+  'if(rn&&rn.nodeType===1&&rn!==ov){hit=true;break;}}' +
   '}' +
   'if(hit){checkHold();}' +
   '}catch(e){}});' +

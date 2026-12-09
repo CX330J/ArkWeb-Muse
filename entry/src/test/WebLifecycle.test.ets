@@ -419,6 +419,9 @@ export default function webLifecycleTest() {
         expect(ICON_BOOST_JS.includes('armed=false;shots=null;')).assertTrue();
         // iter38a: layout lands ~300 ms after DCL, so one re-prime runs there.
         expect(ICON_BOOST_JS.includes('setTimeout(prime,300);')).assertTrue();
+        // Only prime() refreshes the snapshot; hydration churn never re-clones.
+        expect(ICON_BOOST_JS.includes('var checkHold=function(refresh)')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(shots&&refresh!==true){return;}')).assertTrue();
       });
 
       it('defersCdnPreconnectUntilAfterLoad', 0, () => {

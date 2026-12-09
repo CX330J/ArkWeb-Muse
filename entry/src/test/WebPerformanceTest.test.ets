@@ -1116,8 +1116,21 @@ export default function webPerformanceTest() {
           'if(icons.length>=HMIN&&(!best||icons.length>best.length))')).assertTrue();
         expect(ICON_BOOST_JS.includes('if(ir&&ir.width>=GMIN&&ir.height>=GMIN)')).assertTrue();
         expect(ICON_BOOST_JS.includes('nr.top>vh*0.55&&nr.width>vw*0.65')).assertTrue();
-        // Live icons return: drop the overlay and finish the cold window.
-        expect(ICON_BOOST_JS.includes('if(ov){release();}')).assertTrue();
+        // Live icons return: drop the overlay IMMEDIATELY (before any
+        // snapshot work) and finish the cold window.
+        expect(ICON_BOOST_JS.includes('if(ov){release();return;}')).assertTrue();
+      });
+
+      it('neverReclonesOnHydrationChurnAfterTheFirstSnapshot', 0, () => {
+        // Only the prime() samples may refresh the snapshot; observer
+        // batches reuse the stored clone set.
+        expect(ICON_BOOST_JS.includes('var checkHold=function(refresh)')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(shots&&refresh!==true){return;}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var s=snap(ic);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('checkHold(true);')).assertTrue();
+        // Our own overlay insert/remove never re-enters checkHold.
+        expect(ICON_BOOST_JS.includes('if(an&&an.nodeType===1&&an!==ov)')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(rn&&rn.nodeType===1&&rn!==ov)')).assertTrue();
       });
 
       it('releasesOnRecoveryFailsafeResizeAndHidden', 0, () => {
