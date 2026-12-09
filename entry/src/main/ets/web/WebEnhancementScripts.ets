@@ -22,12 +22,13 @@
  *  - ONE non-mutating `#__museNavGlyphHold` overlay may be mounted during a
  *    <= 20 s cold-start window: when the bottom `<nav>` (`rect.top >
  *    innerHeight*0.55`, `rect.width > innerWidth*0.65`) shows `>= 5` visible
- *    (`>= 12 px`) `<svg>` icons, their deep clones plus exact viewport
- *    rectangles are snapshotted; if hydration collapses the live count to
- *    `<= 1`, the clones are placed over the empty circles until the live
- *    icons return (or a 3,500 ms failsafe / `>= 40 px` resize /
- *    `document.hidden`), then the overlay is removed and the observer
- *    disconnects permanently.
+ *    (`>= 12 px`, not CSS-hidden) `<svg>` icons, their deep clones plus exact
+ *    viewport rectangles are snapshotted; if hydration collapses the live
+ *    count to `<= 1`, the clones are placed over the empty circles until the
+ *    live icons return (Iteration 42A: HIDE the layer but STAY ARMED, so a
+ *    second collapse is still covered) or a 3,500 ms per-mount failsafe
+ *    hides the layer. Only the 20 s deadline or `document.hidden`
+ *    permanently disarms and disconnects the observer.
  *  - Meta CDN preconnects are deferred to `load + 1000 ms` (iter38a §2.2:
  *    zero `static` / `scontent` requests are needed for first paint), and
  *    the regional `scontent-*.fbcdn.net` learner starts in the same pass.
@@ -823,6 +824,16 @@ export const NAV_GLYPH_HOLD_ARM_WINDOW_MS: number = 20000;
 export const NAV_GLYPH_HOLD_MIN_ICONS: number = 5;
 /** Minimum `getBoundingClientRect` width/height of a visible glyph (px). */
 export const NAV_GLYPH_MIN_ICON_PX: number = 12;
+/**
+ * Numeric-only live-proof counters (Iteration 42A). The `[MUSE_PERF]`
+ * sanitizer accepts only exact shapes, so these are published as clean
+ * window numbers (readable by a live emulator probe / WebInspector) instead
+ * of widening the console payload:
+ *  - SHOTS: current stored clone count (6 when the layer is armed).
+ *  - MOUNTS: how many times `#__museNavGlyphHold` mounted in this document.
+ */
+export const NAV_HOLD_SHOTS_WINDOW_KEY: string = '__museNavHoldShots';
+export const NAV_HOLD_MOUNTS_WINDOW_KEY: string = '__museNavHoldMounts';
 
 /**
  * Passive icon warm-up + broken-icon recovery + non-mutating nav-glyph
@@ -862,15 +873,19 @@ export const NAV_GLYPH_MIN_ICON_PX: number = 12;
  *      (`getBoundingClientRect` / `getComputedStyle` / `cloneNode`).
  *    - When the live count collapses to `<= 1` (the SSR → skeleton
  *      teardown), ONE fixed non-interactive overlay (`position:fixed;
- *      inset:0; pointer-events:none; z-index:2147483646; contain:strict;`,
- *      `aria-hidden="true"`) is appended to `document.documentElement` and
- *      the cloned glyphs are placed at their exact saved pixels over the
- *      empty circles.
- *    - The overlay is removed and the observer disconnects PERMANENTLY the
- *      instant the live nav shows `>= 5` visible icons again, after the
- *      strict NAV_GLYPH_HOLD_MAX_MS failsafe, on a `>= 40 px` viewport
- *      height change (IME / orientation), or when `document.hidden`
- *      becomes true. Normal browsing afterwards costs exactly zero.
+ *      left:0; top:0; width:100vw; height:100vh; overflow:hidden;
+ *      pointer-events:none; z-index:2147483646;`, `aria-hidden="true"`) is
+ *      appended to `document.documentElement` and the cloned glyphs are
+ *      placed at their exact saved pixels over the empty circles.
+ *    - Iteration 42A: when the live nav shows `>= 5` visible icons again the
+ *      overlay is HIDDEN immediately but the window STAYS ARMED, so a second
+ *      hydration collapse inside the cold window is covered too (live-proof
+ *      runs 6/7 saw two collapses). Only the NAV_GLYPH_HOLD_ARM_WINDOW_MS
+ *      deadline or `document.hidden` disarms permanently. A `>= 40 px`
+ *      viewport height change (viewport meta / IME / orientation) hides the
+ *      layer, drops the stale snapshot, and keeps the window armed so the
+ *      next sighting re-snapshots at the new viewport. Normal browsing
+ *      afterwards costs exactly zero.
  * 4. After `load + ICON_RETRY_SCAN_DELAY_MS`, scans `<img>` elements whose
  *    icon raced the proxy start or hit a transient TLS hiccup
  *    (`complete && naturalWidth === 0`) and reloads each ONE time; the
@@ -1006,6 +1021,10 @@ const ICON_BOOST_JS_BODY: string =
   // 0 and the probe keeps emitting a clean numeric extended payload.
   'window.' + SVG_TOTAL_WINDOW_KEY + '=0;' +
   'window.' + SVG_NUDGED_WINDOW_KEY + '=0;' +
+  // Iteration 42A live-proof counters (numeric only; the strict
+  // [MUSE_PERF] sanitizer stays untouched).
+  'window.' + NAV_HOLD_SHOTS_WINDOW_KEY + '=0;' +
+  'window.' + NAV_HOLD_MOUNTS_WINDOW_KEY + '=0;' +
   // ---- Iteration 40A: non-mutating #__museNavGlyphHold continuity layer ----
   // The live page DOM is only ever READ (rects / computed style / cloneNode).
   // No style, display or data-* write ever touches muse.ai's own <svg> or
@@ -1016,13 +1035,21 @@ const ICON_BOOST_JS_BODY: string =
   'var HWIN=' + NAV_GLYPH_HOLD_ARM_WINDOW_MS.toString() + ';' +
   'var GMIN=' + NAV_GLYPH_MIN_ICON_PX.toString() + ';' +
   'var armed=false,shots=null,ov=null,mo=null,ft=0,wt=0,rh=0;' +
-  'var release=function(){try{' +
+  // Iteration 42A: hideOverlay() tears the layer down but KEEPS the cold
+  // window armed, so a second hydration collapse is still covered. Only
+  // disarm() ends the window (20 s deadline / document.hidden). The first
+  // live recovery must never permanently disconnect the observer again.
+  'var hideOverlay=function(){try{' +
   'if(ft){clearTimeout(ft);ft=0;}' +
+  'if(ov&&ov.parentNode){ov.parentNode.removeChild(ov);}' +
+  'ov=null;' +
+  '}catch(e){}};' +
+  'var disarm=function(){try{' +
+  'hideOverlay();' +
   'if(wt){clearTimeout(wt);wt=0;}' +
   'if(mo){try{mo.disconnect();}catch(e){}mo=null;}' +
   'armed=false;shots=null;' +
-  'if(ov&&ov.parentNode){ov.parentNode.removeChild(ov);}' +
-  'ov=null;' +
+  'try{window.' + NAV_HOLD_SHOTS_WINDOW_KEY + '=0;}catch(e){}' +
   '}catch(e){}};' +
   'var findIcons=function(){try{' +
   'var vw=window.innerWidth||0,vh=window.innerHeight||0;' +
@@ -1033,8 +1060,14 @@ const ICON_BOOST_JS_BODY: string =
   'if(!nr||!(nr.top>vh*0.55&&nr.width>vw*0.65)){continue;}' +
   'var all=navs[n].querySelectorAll?navs[n].querySelectorAll("svg"):[],icons=[];' +
   'for(var i=0;i<all.length;i++){' +
-  'var ir=all[i].getBoundingClientRect?all[i].getBoundingClientRect():null;' +
-  'if(ir&&ir.width>=GMIN&&ir.height>=GMIN){icons.push(all[i]);}' +
+  'var el=all[i];' +
+  'var ir=el.getBoundingClientRect?el.getBoundingClientRect():null;' +
+  'if(!ir||ir.width<GMIN||ir.height<GMIN){continue;}' +
+  // Iteration 42A: a CSS-hidden icon counts as collapsed, exactly like a
+  // 0x0 display:none rect. getComputedStyle only READS page nodes.
+  'var cs=window.getComputedStyle?window.getComputedStyle(el):null;' +
+  'if(cs&&(cs.visibility==="hidden"||cs.opacity==="0")){continue;}' +
+  'icons.push(el);' +
   '}' +
   'if(icons.length>=HMIN&&(!best||icons.length>best.length)){best=icons;}' +
   '}' +
@@ -1052,14 +1085,38 @@ const ICON_BOOST_JS_BODY: string =
   'var kids=n.childNodes||[];' +
   'for(var k=0;k<kids.length;k++){clean(kids[k]);}' +
   '}catch(e){}};' +
+  // Iteration 42A: computed paint is copied onto BOTH the cloned <svg> and
+  // each matching child vector element. Tailwind `currentColor` and
+  // per-path stroke/fill otherwise inherit from the LIVE tree, so a
+  // detached clone would render black/transparent.
+  'var VEC="path,circle,rect,line,polyline,polygon";' +
+  'var copyPaint=function(src,dst){try{' +
+  'var cs=window.getComputedStyle?window.getComputedStyle(src):null;' +
+  'if(!cs){return;}' +
+  'if(dst.style){' +
+  'if(cs.color){dst.style.color=cs.color;}' +
+  'if(cs.fill){dst.style.fill=cs.fill;}' +
+  'if(cs.stroke){dst.style.stroke=cs.stroke;}' +
+  'if(cs.strokeWidth){dst.style.strokeWidth=cs.strokeWidth;}' +
+  'if(cs.opacity){dst.style.opacity=cs.opacity;}' +
+  '}' +
+  'var ok=src.querySelectorAll?src.querySelectorAll(VEC):[];' +
+  'var dk=dst.querySelectorAll?dst.querySelectorAll(VEC):[];' +
+  'for(var k=0;k<ok.length&&k<dk.length;k++){' +
+  'var ocs=window.getComputedStyle?window.getComputedStyle(ok[k]):null;' +
+  'if(!ocs||!dk[k].style){continue;}' +
+  'if(ocs.fill){dk[k].style.fill=ocs.fill;}' +
+  'if(ocs.stroke){dk[k].style.stroke=ocs.stroke;}' +
+  'if(ocs.strokeWidth){dk[k].style.strokeWidth=ocs.strokeWidth;}' +
+  'if(ocs.opacity){dk[k].style.opacity=ocs.opacity;}' +
+  '}' +
+  '}catch(e){}};' +
   'var snap=function(icons){try{' +
-  'var out=[],CP=["color","fill","stroke","opacity"];' +
+  'var out=[];' +
   'for(var i=0;i<icons.length;i++){' +
   'var s=icons[i],r=s.getBoundingClientRect?s.getBoundingClientRect():null;' +
   'if(!r||r.width<GMIN||r.height<GMIN||!s.cloneNode){continue;}' +
-  'var c=s.cloneNode(true);clean(c);' +
-  'var cs=window.getComputedStyle?window.getComputedStyle(s):null;' +
-  'if(cs&&c.style){for(var p=0;p<CP.length;p++){if(cs[CP[p]]){c.style[CP[p]]=cs[CP[p]];}}}' +
+  'var c=s.cloneNode(true);clean(c);copyPaint(s,c);' +
   'out.push({n:c,l:r.left,t:r.top,w:r.width,h:r.height});' +
   '}' +
   'return out.length>=HMIN?out:null;' +
@@ -1071,8 +1128,9 @@ const ICON_BOOST_JS_BODY: string =
   'var d=document.createElement("div");' +
   'd.id=HOLD_ID;d.setAttribute("aria-hidden","true");' +
   'var st=d.style;' +
-  'st.position="fixed";st.inset="0";st.pointerEvents="none";' +
-  'st.zIndex="2147483646";st.contain="strict";' +
+  'st.position="fixed";st.left="0";st.top="0";' +
+  'st.width="100vw";st.height="100vh";' +
+  'st.pointerEvents="none";st.zIndex="2147483646";st.overflow="hidden";' +
   'for(var i=0;i<shots.length;i++){' +
   'var sh=shots[i],g=sh.n;' +
   'if(g&&g.style){' +
@@ -1082,26 +1140,32 @@ const ICON_BOOST_JS_BODY: string =
   'd.appendChild(g);' +
   '}' +
   'root.appendChild(d);ov=d;' +
-  'ft=setTimeout(release,HMAX);' +
+  'window.' + NAV_HOLD_MOUNTS_WINDOW_KEY + '=(Number(window.' +
+  NAV_HOLD_MOUNTS_WINDOW_KEY + ')||0)+1;' +
+  'ft=setTimeout(hideOverlay,HMAX);' +
   '}catch(e){}};' +
-  // Iteration 40A hot-path guard: hydration fires childList records on
-  // every React node churn during the cold window, so the >= 5 branch
-  // must never re-clone. `refresh` is true ONLY for the prime() samples
-  // (DCL / DCL + 300 ms / load); observer batches snap once and then
-  // reuse the stored snapshot.
+  // Iteration 42A hot-path guard: hydration fires childList records on
+  // every React node churn during the cold window, so the >= 5 branch must
+  // never re-clone per mutation. `refresh` is true ONLY for the four
+  // one-shot prime() samples (DCL / DCL + 300 ms / load / load + 500 ms);
+  // observer batches snapshot once (only while shots is null) and then
+  // reuse the stored clones. A live recovery HIDES the overlay but keeps
+  // the window armed, so a later hydration teardown is still covered.
   'var checkHold=function(refresh){try{' +
   'if(!armed){return;}' +
-  'if(document.hidden){release();return;}' +
+  'if(document.hidden){disarm();return;}' +
   'var ic=findIcons(),n=ic?ic.length:0;' +
   'if(n>=HMIN){' +
-  // Live icons are back: drop an active hold IMMEDIATELY, before any
-  // snapshot work.
-  'if(ov){release();return;}' +
-  'if(shots&&refresh!==true){return;}' +
+  // Live icons are back: hide an active hold IMMEDIATELY, before any
+  // snapshot work, but stay armed for the next collapse.
+  'if(ov){hideOverlay();}' +
+  'if(shots===null||refresh===true){' +
   'var s=snap(ic);' +
   'if(s){shots=s;' +
   'try{window.' + SVG_TOTAL_WINDOW_KEY + '=document.querySelectorAll?' +
   'document.querySelectorAll("svg").length:n;}catch(e){}}' +
+  '}' +
+  'try{window.' + NAV_HOLD_SHOTS_WINDOW_KEY + '=shots?shots.length:0;}catch(e){}' +
   'return;' +
   '}' +
   'if(n<=1&&shots&&shots.length>=HMIN){mount();}' +
@@ -1134,16 +1198,20 @@ const ICON_BOOST_JS_BODY: string =
   'if(!armed){return;}' +
   'var h=window.innerHeight||0;' +
   'if(Math.abs(h-rh)<' + SVG_RESIZE_MIN_DELTA_PX.toString() + '){return;}' +
-  'rh=h;release();' +
+  // Iteration 42A: the viewport meta / IME / rotation invalidates the saved
+  // rects. Hide the layer and drop the stale snapshot, but STAY ARMED so
+  // the next DOM sighting re-snapshots at the new viewport.
+  'rh=h;hideOverlay();shots=null;' +
+  'try{window.' + NAV_HOLD_SHOTS_WINDOW_KEY + '=0;}catch(e){}' +
   '}catch(e){}};' +
   'window.addEventListener("resize",onResize,{passive:true});' +
   'document.addEventListener("visibilitychange",function(){try{' +
-  'if(document.hidden&&armed){release();}' +
+  'if(document.hidden&&armed){disarm();}' +
   '}catch(e){}});' +
   '}catch(e){}' +
   'if(!document.hidden){' +
   'armed=true;rh=window.innerHeight||0;' +
-  'wt=setTimeout(release,HWIN);' +
+  'wt=setTimeout(disarm,HWIN);' +
   'if(document.readyState==="loading"){' +
   // iter38a: layout is ready ~300 ms after DCL (dcl300 sample), so a
   // second prime guarantees a snapshot even when the SSR icons were
@@ -1151,7 +1219,10 @@ const ICON_BOOST_JS_BODY: string =
   'document.addEventListener("DOMContentLoaded",function(){try{prime();' +
   'setTimeout(prime,300);}catch(e){}},{once:true});' +
   '}else{prime();}' +
-  'window.addEventListener("load",prime,{once:true});' +
+  // Iteration 42A: four one-shot primes total (DCL, DCL + 300 ms, load,
+  // load + 500 ms). Never a periodic poll.
+  'window.addEventListener("load",function(){try{prime();' +
+  'setTimeout(prime,500);}catch(e){}},{once:true});' +
   '}' +
   'var retryImage=function(img){try{' +
   'if(!img||!img.dataset||img.dataset.' + ICON_RETRY_DATASET_KEY + '){return;}' +

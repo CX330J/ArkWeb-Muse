@@ -52,6 +52,8 @@ import {
   NAV_GLYPH_HOLD_MIN_ICONS,
   NAV_GLYPH_HOLD_OVERLAY_ID,
   NAV_GLYPH_MIN_ICON_PX,
+  NAV_HOLD_MOUNTS_WINDOW_KEY,
+  NAV_HOLD_SHOTS_WINDOW_KEY,
   SVG_NUDGE_CLICK_DELAY_MS,
   SVG_NUDGE_CLICK_LATE_MS,
   SVG_NUDGE_LOAD_12S_MS,
@@ -372,30 +374,44 @@ export default function webLifecycleTest() {
           .assertTrue();
         expect(ICON_BOOST_JS.includes('var HWIN=' +
           NAV_GLYPH_HOLD_ARM_WINDOW_MS.toString() + ';')).assertTrue();
-        // Overlay contract: fixed viewport layer, non-interactive, hidden
-        // from accessibility, max z-index, strict containment.
+        // Iteration 42A overlay contract: fixed viewport layer sized with
+        // 100vw/100vh + overflow:hidden (NO `contain: strict`, which can
+        // suppress rendering without explicit dimensions), non-interactive,
+        // hidden from accessibility, max z-index.
         expect(ICON_BOOST_JS.includes('d.setAttribute("aria-hidden","true");')).assertTrue();
         expect(ICON_BOOST_JS.includes('st.position="fixed";')).assertTrue();
-        expect(ICON_BOOST_JS.includes('st.inset="0";')).assertTrue();
+        expect(ICON_BOOST_JS.includes('st.width="100vw";st.height="100vh";')).assertTrue();
+        expect(ICON_BOOST_JS.includes('st.overflow="hidden";')).assertTrue();
         expect(ICON_BOOST_JS.includes('st.pointerEvents="none";')).assertTrue();
         expect(ICON_BOOST_JS.includes('st.zIndex="2147483646";')).assertTrue();
-        expect(ICON_BOOST_JS.includes('st.contain="strict";')).assertTrue();
+        expect(ICON_BOOST_JS.includes('contain="strict"')).assertFalse();
         // Clones are placed at the exact saved viewport rectangles and the
-        // computed ink colors are copied ONTO THE CLONE.
+        // computed ink colors are copied onto BOTH the svg and its vectors.
         expect(ICON_BOOST_JS.includes('s.cloneNode(true)')).assertTrue();
-        expect(ICON_BOOST_JS.includes('CP=["color","fill","stroke","opacity"]'))
+        expect(ICON_BOOST_JS.includes('copyPaint(s,c);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('VEC="path,circle,rect,line,polyline,polygon"'))
           .assertTrue();
         expect(ICON_BOOST_JS.includes('g.style.left=sh.l+"px"')).assertTrue();
         expect(ICON_BOOST_JS.includes('g.style.top=sh.t+"px"')).assertTrue();
         expect(ICON_BOOST_JS.includes('g.style.width=sh.w+"px"')).assertTrue();
         expect(ICON_BOOST_JS.includes('g.style.height=sh.h+"px"')).assertTrue();
         // Bottom-nav geometry (iter38a: navy=669, navh=81) and the >= 40 px
-        // IME/orientation release.
+        // viewport gate.
         expect(ICON_BOOST_JS.includes('nr.top>vh*0.55&&nr.width>vw*0.65')).assertTrue();
         expect(ICON_BOOST_JS.includes(
           'Math.abs(h-rh)<' + SVG_RESIZE_MIN_DELTA_PX.toString() + '')).assertTrue();
-        // Strict 3,500 ms failsafe even when the live icons never return.
-        expect(ICON_BOOST_JS.includes('ft=setTimeout(release,HMAX);')).assertTrue();
+        // Strict 3,500 ms per-mount failsafe even when the live icons never
+        // return; it HIDES the layer without disarming the cold window.
+        expect(ICON_BOOST_JS.includes('ft=setTimeout(hideOverlay,HMAX);')).assertTrue();
+        // Iteration 42A live-proof counters (numeric only).
+        expect(NAV_HOLD_SHOTS_WINDOW_KEY).assertEqual('__museNavHoldShots');
+        expect(NAV_HOLD_MOUNTS_WINDOW_KEY).assertEqual('__museNavHoldMounts');
+        expect(ICON_BOOST_JS.includes('window.' + NAV_HOLD_SHOTS_WINDOW_KEY + '=0;'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('window.' + NAV_HOLD_MOUNTS_WINDOW_KEY + '=0;'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes(NAV_HOLD_MOUNTS_WINDOW_KEY + ')||0)+1;'))
+          .assertTrue();
         // Zero page-node writes: no dataset/style access on live svgs.
         expect(ICON_BOOST_JS.includes('svg.dataset')).assertFalse();
         expect(ICON_BOOST_JS.includes('svg["style"]')).assertFalse();
@@ -413,15 +429,40 @@ export default function webLifecycleTest() {
         expect(ICON_BOOST_JS.includes('attributeFilter')).assertFalse();
         expect(ICON_BOOST_JS.includes('characterData')).assertFalse();
         expect(ICON_BOOST_JS.includes('observe(document.body')).assertFalse();
-        // Armed once per cold document, disarmed permanently on recovery,
-        // failsafe, resize or hidden.
+        // Armed once per cold document; only the 20 s deadline / hidden
+        // transition permanently disarms (recovery and resize stay armed).
         expect(ICON_BOOST_JS.includes('armed=true;rh=window.innerHeight||0;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('wt=setTimeout(disarm,HWIN);')).assertTrue();
         expect(ICON_BOOST_JS.includes('armed=false;shots=null;')).assertTrue();
-        // iter38a: layout lands ~300 ms after DCL, so one re-prime runs there.
+        // iter38a: layout lands ~300 ms after DCL, so one re-prime runs there;
+        // Iteration 42A adds the load + 500 ms prime (four one-shot primes).
         expect(ICON_BOOST_JS.includes('setTimeout(prime,300);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('setTimeout(prime,500);')).assertTrue();
         // Only prime() refreshes the snapshot; hydration churn never re-clones.
         expect(ICON_BOOST_JS.includes('var checkHold=function(refresh)')).assertTrue();
-        expect(ICON_BOOST_JS.includes('if(shots&&refresh!==true){return;}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(shots===null||refresh===true){')).assertTrue();
+      });
+
+      it('separatesHideOverlayFromDisarmForMultiCycleCoverage', 0, () => {
+        // hideOverlay tears down the layer but leaves the window armed; only
+        // disarm ends the cold window.
+        expect(ICON_BOOST_JS.includes('var hideOverlay=function(){try{')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var disarm=function(){try{')).assertTrue();
+        expect(ICON_BOOST_JS.includes('disarm();')).assertTrue();
+        // A live recovery hides the layer but stays armed for the NEXT
+        // hydration teardown (Iteration 42A: runs 6/7 saw two collapses).
+        expect(ICON_BOOST_JS.includes('if(ov){hideOverlay();}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(ov){release();return;}')).assertFalse();
+        // A >= 40 px viewport change hides the layer, drops stale rects and
+        // STAYS ARMED so the next sighting re-snapshots at the new viewport.
+        expect(ICON_BOOST_JS.includes('rh=h;hideOverlay();shots=null;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('rh=h;release();')).assertFalse();
+        // hidden permanently disarms both the observer and the deadline.
+        expect(ICON_BOOST_JS.includes('if(document.hidden&&armed){disarm();}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(document.hidden){disarm();return;}')).assertTrue();
+        // CSS-hidden icons also count as collapsed.
+        expect(ICON_BOOST_JS.includes(
+          'cs.visibility==="hidden"||cs.opacity==="0"')).assertTrue();
       });
 
       it('defersCdnPreconnectUntilAfterLoad', 0, () => {

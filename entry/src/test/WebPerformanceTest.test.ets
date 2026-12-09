@@ -137,6 +137,8 @@ import {
   NAV_GLYPH_HOLD_MIN_ICONS,
   NAV_GLYPH_HOLD_OVERLAY_ID,
   NAV_GLYPH_MIN_ICON_PX,
+  NAV_HOLD_MOUNTS_WINDOW_KEY,
+  NAV_HOLD_SHOTS_WINDOW_KEY,
   NEXT_CHUNK_PREWARM_DELAY_MS,
   NEXT_CHUNK_PREWARM_MAX,
   NEXT_CHUNK_PREWARM_STAGGER_MS,
@@ -908,17 +910,18 @@ export default function webPerformanceTest() {
         expect(ICON_BOOST_JS.includes('window.__museSvgNudgedCount=0;')).assertTrue();
       });
 
-      it('releasesHoldOnViewportHeightResizeOnly', 0, () => {
-        // Iteration 26D's >= 40 px IME/orientation gate now releases the
-        // #__museNavGlyphHold overlay instead of forcing a repair pass.
+      it('hidesHoldAndStaysArmedOnViewportHeightResize', 0, () => {
+        // Iteration 42A: the >= 40 px IME/orientation/viewport-meta gate hides
+        // the overlay, drops the now-stale snapshot, and STAYS ARMED so the
+        // next sighting re-snapshots at the new viewport. It never disarms.
         expect(ICON_BOOST_JS.includes(
           'window.addEventListener("resize",onResize,{passive:true})')).assertTrue();
         expect(SVG_RESIZE_MIN_DELTA_PX).assertEqual(40);
         expect(ICON_BOOST_JS.includes(
           'if(Math.abs(h-rh)<' + SVG_RESIZE_MIN_DELTA_PX.toString() + '){return;}'))
           .assertTrue();
-        // A qualifying resize drops the overlay immediately (no reflow).
-        expect(ICON_BOOST_JS.includes('rh=h;release();')).assertTrue();
+        expect(ICON_BOOST_JS.includes('rh=h;hideOverlay();shots=null;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('rh=h;release();')).assertFalse();
         expect(ICON_BOOST_JS.includes('runSvgNudge')).assertFalse();
       });
     });
@@ -1090,22 +1093,35 @@ export default function webPerformanceTest() {
       it('mountsOneNonInteractiveOverlayAtSavedPixels', 0, () => {
         expect(ICON_BOOST_JS.includes('if(n<=1&&shots&&shots.length>=HMIN){mount();}')).assertTrue();
         expect(ICON_BOOST_JS.includes('d.setAttribute("aria-hidden","true");')).assertTrue();
+        // Iteration 42A: explicit 100vw/100vh, NO `contain: strict`.
         expect(ICON_BOOST_JS.includes(
-          'st.position="fixed";st.inset="0";st.pointerEvents="none";')).assertTrue();
+          'st.position="fixed";st.left="0";st.top="0";')).assertTrue();
         expect(ICON_BOOST_JS.includes(
-          'st.zIndex="2147483646";st.contain="strict";')).assertTrue();
+          'st.width="100vw";st.height="100vh";')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'st.pointerEvents="none";st.zIndex="2147483646";st.overflow="hidden";'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('contain="strict"')).assertFalse();
         expect(ICON_BOOST_JS.includes('g.style.left=sh.l+"px";g.style.top=sh.t+"px";'))
           .assertTrue();
         expect(ICON_BOOST_JS.includes('g.style.width=sh.w+"px";g.style.height=sh.h+"px";'))
           .assertTrue();
         expect(ICON_BOOST_JS.includes('document.documentElement||document.body')).assertTrue();
+        // Live-proof mount counter (numeric only).
+        expect(ICON_BOOST_JS.includes(NAV_HOLD_MOUNTS_WINDOW_KEY + ')||0)+1;'))
+          .assertTrue();
       });
 
       it('clonesOnlySvgsWithIdsAndHandlersStripped', 0, () => {
-        expect(ICON_BOOST_JS.includes('var c=s.cloneNode(true);clean(c);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var c=s.cloneNode(true);clean(c);copyPaint(s,c);'))
+          .assertTrue();
         expect(ICON_BOOST_JS.includes('n.removeAttribute("id")')).assertTrue();
         expect(ICON_BOOST_JS.includes('if(/^on/i.test(')).assertTrue();
-        expect(ICON_BOOST_JS.includes('CP=["color","fill","stroke","opacity"]')).assertTrue();
+        // Computed paint is copied onto the svg AND each vector child.
+        expect(ICON_BOOST_JS.includes(
+          'VEC="path,circle,rect,line,polyline,polygon"')).assertTrue();
+        expect(ICON_BOOST_JS.includes('dst.style.color=cs.color;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('dk[k].style.fill=ocs.fill;')).assertTrue();
         // The live page is never mutated: no dataset/style writes on svgs.
         expect(ICON_BOOST_JS.includes('svg.dataset')).assertFalse();
         expect(ICON_BOOST_JS.includes('svg["style"]')).assertFalse();
@@ -1114,18 +1130,22 @@ export default function webPerformanceTest() {
       it('snapshotsAtFiveVisibleIconsAndMountsOnCollapse', 0, () => {
         expect(ICON_BOOST_JS.includes(
           'if(icons.length>=HMIN&&(!best||icons.length>best.length))')).assertTrue();
-        expect(ICON_BOOST_JS.includes('if(ir&&ir.width>=GMIN&&ir.height>=GMIN)')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(!ir||ir.width<GMIN||ir.height<GMIN)')).assertTrue();
         expect(ICON_BOOST_JS.includes('nr.top>vh*0.55&&nr.width>vw*0.65')).assertTrue();
-        // Live icons return: drop the overlay IMMEDIATELY (before any
-        // snapshot work) and finish the cold window.
-        expect(ICON_BOOST_JS.includes('if(ov){release();return;}')).assertTrue();
+        // CSS-hidden icons count as collapsed.
+        expect(ICON_BOOST_JS.includes(
+          'cs.visibility==="hidden"||cs.opacity==="0"')).assertTrue();
+        // Live icons return: HIDE the overlay IMMEDIATELY (before any
+        // snapshot work) but stay armed for the next collapse.
+        expect(ICON_BOOST_JS.includes('if(ov){hideOverlay();}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(ov){release();return;}')).assertFalse();
       });
 
       it('neverReclonesOnHydrationChurnAfterTheFirstSnapshot', 0, () => {
-        // Only the prime() samples may refresh the snapshot; observer
-        // batches reuse the stored clone set.
+        // Only the four one-shot prime() samples may refresh the snapshot;
+        // observer batches reuse the stored clone set.
         expect(ICON_BOOST_JS.includes('var checkHold=function(refresh)')).assertTrue();
-        expect(ICON_BOOST_JS.includes('if(shots&&refresh!==true){return;}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(shots===null||refresh===true){')).assertTrue();
         expect(ICON_BOOST_JS.includes('var s=snap(ic);')).assertTrue();
         expect(ICON_BOOST_JS.includes('checkHold(true);')).assertTrue();
         // Our own overlay insert/remove never re-enters checkHold.
@@ -1133,17 +1153,33 @@ export default function webPerformanceTest() {
         expect(ICON_BOOST_JS.includes('if(rn&&rn.nodeType===1&&rn!==ov)')).assertTrue();
       });
 
-      it('releasesOnRecoveryFailsafeResizeAndHidden', 0, () => {
-        expect(ICON_BOOST_JS.includes('ft=setTimeout(release,HMAX);')).assertTrue();
-        expect(ICON_BOOST_JS.includes('wt=setTimeout(release,HWIN);')).assertTrue();
-        expect(ICON_BOOST_JS.includes('rh=h;release();')).assertTrue();
+      it('separatesHideOverlayFromDisarmForMultiCycleCoverage', 0, () => {
+        // Per-mount failsafe hides the layer but does NOT disarm.
+        expect(ICON_BOOST_JS.includes('ft=setTimeout(hideOverlay,HMAX);')).assertTrue();
+        // Only the 20 s arm deadline / hidden transition disarms.
+        expect(ICON_BOOST_JS.includes('wt=setTimeout(disarm,HWIN);')).assertTrue();
+        // A >= 40 px viewport change clears stale rects and stays armed.
+        expect(ICON_BOOST_JS.includes('rh=h;hideOverlay();shots=null;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('rh=h;release();')).assertFalse();
         expect(ICON_BOOST_JS.includes(
           'document.addEventListener("visibilitychange",function(){try{' +
-            'if(document.hidden&&armed){release();}')).assertTrue();
-        expect(ICON_BOOST_JS.includes('if(document.hidden){release();return;}')).assertTrue();
+            'if(document.hidden&&armed){disarm();}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(document.hidden){disarm();return;}')).assertTrue();
         // Permanent disarm also disconnects the observer.
         expect(ICON_BOOST_JS.includes('if(mo){try{mo.disconnect();}catch(e){}mo=null;}'))
           .assertTrue();
+      });
+
+      it('publishesNumericLiveProofCounters', 0, () => {
+        expect(NAV_HOLD_SHOTS_WINDOW_KEY).assertEqual('__museNavHoldShots');
+        expect(NAV_HOLD_MOUNTS_WINDOW_KEY).assertEqual('__museNavHoldMounts');
+        expect(ICON_BOOST_JS.includes('window.' + NAV_HOLD_SHOTS_WINDOW_KEY + '=0;'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('window.' + NAV_HOLD_MOUNTS_WINDOW_KEY + '=0;'))
+          .assertTrue();
+        // shots mirrors the stored clone count after every >= HMIN sighting.
+        expect(ICON_BOOST_JS.includes(
+          'window.' + NAV_HOLD_SHOTS_WINDOW_KEY + '=shots?shots.length:0;')).assertTrue();
       });
 
       it('observerIsChildListOnlyAndColdWindowScoped', 0, () => {
