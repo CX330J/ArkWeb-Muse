@@ -276,17 +276,32 @@ const WEB_PROXY_TIMEOUT_MS: number = 8000;
  * bounded waves so a working airport reaches RUNNING in ~1-2.5 s instead of
  * scanning all 60 candidates with dual-URL 4 s budgets.
  *
- * Iteration 12B cold-start tuning: concurrency 12 / ONE verified success /
- * 1.8 s per-probe budget. Iteration 32A tightens the post-first-success grace
- * from 150 ms to 50 ms. Wave 1 front-loads the last-known-good route
- * (persisted across cold starts) plus up to 3 proven/fast nodes, then races
- * the rest airport-diverse. A single verified NEAR chain opens the ArkWeb
- * gate the moment its probe returns — normally ~0.3-0.6 s after the kernel
- * is ready — and the optional 1-hop attribution probe runs asynchronously
- * afterwards.
+ * Iteration 32A EMPIRICAL tuning (Pura 80 API26, 5 cold-start runs): mihomo's
+ * `unified-delay` reports ~270-370 ms for a 2-hop landing chain, but the
+ * ACTUAL wall-clock duration of `GET /proxies/<chain>/delay` (2-hop dial +
+ * TLS + HTTP) is 1.45-2.20 s solo and 1.84-1.88 s under 12-way concurrency.
+ * The old concurrency 12 / 1800 ms budget produced 0/48 (0%) Wave-1
+ * successes — every probe 504'd just before its healthy chain answered —
+ * burned the whole budget and forced every cold boot onto the single retry
+ * (1/5 failed closed into a persistent `代理不可用`). Concurrency 4 / 5500 ms
+ * restores 38/48 (79%+) Wave-1 success and cuts `verify` from 7.7-9.2 s to
+ * ~1.5-2.5 s.
+ *
+ * Wave 1 races the 4 highest-priority diverse/remembered chains (1-to-1 with
+ * the persisted Top-4 fast pack); if all 4 fail, Wave 2 immediately races the
+ * next 4 diverse chains. ONE verified success plus the 50 ms grace opens the
+ * ArkWeb gate the moment the first chain answers, and the optional 1-hop
+ * attribution probe runs asynchronously afterwards.
  */
-const STARTUP_PROBE_CONCURRENCY: number = 12;
-const STARTUP_PROBE_TIMEOUT_MS: number = 1800;
+const STARTUP_PROBE_CONCURRENCY: number = 4;
+/**
+ * Per-probe wall-clock budget (ms). MUST stay well above the measured
+ * 1.45-2.20 s 2-hop dial + TLS wall-clock: `unified-delay` under-reports the
+ * real cost by ~5x, and a budget near the reported ~300 ms (or the old
+ * 1800 ms) 504s healthy chains right as they are about to answer. Do NOT
+ * regress this to 1800 ms without new device evidence.
+ */
+const STARTUP_PROBE_TIMEOUT_MS: number = 5500;
 /**
  * ONE verified NEAR chain is enough to open the fail-closed gate. Waiting for
  * a second success used to add a full slow-probe window to every boot even
@@ -301,25 +316,37 @@ const STARTUP_TARGET_SUCCESSES: number = 1;
  * 100 ms of sibling collection was pure cold-start latency.
  */
 const STARTUP_GRACE_AFTER_FIRST_MS: number = 50;
-/** Wave 1 size: 12 at boot keeps the verified gate opening in ~1-2 s. */
-const STARTUP_WAVE_SIZE: number = 12;
+/**
+ * Wave 1 size: 4 boot candidates — the persisted Top-4 fast pack / remembered
+ * route first, then the most diverse proven nodes. A failed wave immediately
+ * expands to the next 4, so coverage stays complete without 12-way 2-hop dial
+ * contention.
+ */
+const STARTUP_WAVE_SIZE: number = 4;
 /**
  * HARD wall-clock cap for the entire verified boot race (all waves, the
- * secondary-URL pass and the FAR fallback). Worst-case total outage fails
- * closed at this deadline instead of stacking 60+ sequential probe timeouts.
+ * secondary-URL pass and the FAR fallback). 10 s allows 1-2 full 4-way waves
+ * (each 2-hop probe may legitimately take ~2 s of wall-clock) before the
+ * fail-closed cap, instead of stacking 4-5 aborted waves inside 8 s.
  */
-export const STARTUP_TOTAL_BUDGET_MS: number = 8000;
+export const STARTUP_TOTAL_BUDGET_MS: number = 10000;
 /** Manual "自动选优" race: wider wave, crisper (~2-3 s) result. */
 const MANUAL_PROBE_CONCURRENCY: number = 10;
-const MANUAL_PROBE_TIMEOUT_MS: number = 2500;
+/**
+ * Manual per-probe budget (ms). Iteration 32A raises this above the measured
+ * 2-hop dial wall-clock too (1.45-2.20 s), so a live chain is never falsely
+ * reported dead by a premature 504.
+ */
+const MANUAL_PROBE_TIMEOUT_MS: number = 4500;
 const MANUAL_TARGET_SUCCESSES: number = 6;
 const MANUAL_GRACE_AFTER_FIRST_MS: number = 1200;
 const MANUAL_WAVE_SIZE: number = 24;
 
 /**
  * Fast-boot race tuning (pure data, unit-tested by ProxyGatePolicy.test.ets).
- * Exported so the fail-closed/2.5 s contract is pinned: a regression back to
- * dual-URL multi-second probes fails the suite instead of the device.
+ * Exported so the EMPIRICAL fail-closed contract is pinned: a regression back
+ * to 12-way contention or an 1800 ms 2-hop probe budget fails the suite
+ * instead of the device.
  */
 export interface FastBootRaceConfig {
   concurrency: number;
@@ -386,12 +413,14 @@ export const COLD_BOOT_VERIFY_MAX_RETRIES: number = 1;
 /** Short backoff before the single cold-boot re-probe (ms). */
 export const COLD_BOOT_VERIFY_RETRY_BACKOFF_MS: number = 250;
 /**
- * Wall-clock cap for the single retry race (ms). Backoff + retry adds at most
- * 2750 ms (250 + 2500) of boot latency — never more than 3 s past the normal
- * fast-boot budget — while a healthy boot still succeeds on attempt #1 with
- * 0 ms added overhead.
+ * Wall-clock cap for the single retry race (ms). The retry must fit a FULL
+ * 2-hop probe: measured 1.45-2.20 s dial + TLS wall-clock while
+ * `unified-delay` under-reports it as ~300 ms, so 5500 ms matches the boot
+ * probe budget. Backoff + retry adds at most 5750 ms (250 + 5500) past the
+ * normal fast-boot budget, while a healthy boot still succeeds on attempt #1
+ * with 0 ms added overhead.
  */
-export const COLD_BOOT_VERIFY_RETRY_BUDGET_MS: number = 2500;
+export const COLD_BOOT_VERIFY_RETRY_BUDGET_MS: number = 5500;
 /** On-disk filename of the live kernel config (controller secret inside). */
 const ACTIVE_CONFIG_FILENAME: string = '/mihomo_active.yaml';
 
@@ -1563,6 +1592,14 @@ export class ProxyManagerImpl implements IProxyManager {
    * URL or secret — so v8 benchmarks can prove head-start effectiveness.
    */
   private lastBootSlot0Hit: boolean = false;
+  /**
+   * Boot telemetry (iter32a): cumulative wall-clock spent inside
+   * `selectInitialBestFast` during this boot cycle (initial attempt + the
+   * single bounded retry). Logged as the numeric `probeWall=<ms>ms` field on
+   * the `boot timing:` line so the REAL 2-hop dial cost can be compared with
+   * mihomo's optimistic `unified-delay` without logging any node name.
+   */
+  private lastBootProbeWallMs: number = 0;
   /**
    * User-tapped transit that must stay inside the chained build even when it
    * is outside the normal 60-slot pool (temporary preferred override).
@@ -3581,8 +3618,10 @@ export class ProxyManagerImpl implements IProxyManager {
     this.bootPlanCache = null;
     // D2-5: no verified pass has run yet in this boot cycle.
     this.lastAutoSelectHadCandidates = false;
-    // Boot telemetry: a failed/absent verified pick reports slot0=0.
+    // Boot telemetry: a failed/absent verified pick reports slot0=0 and a
+    // boot that never reaches the probe race reports probeWall=0.
     this.lastBootSlot0Hit = false;
+    this.lastBootProbeWallMs = 0;
     if (this.settings === null || this.subs === null) {
       return { ok: false, error: 'runtime not wired' };
     }
@@ -3754,12 +3793,15 @@ export class ProxyManagerImpl implements IProxyManager {
     const verifyStartedAt: number = Date.now();
     const verified: boolean = await this.verifyAndSelectInitialExit(generation);
     const verifyMs: number = Date.now() - verifyStartedAt;
-    // Single-line boot telemetry: phase durations plus the numeric slot-0
-    // marker only (no node names, URLs or secrets), so a slow boot can be
-    // diagnosed from one log line and v8 benchmarks prove the head start.
+    // Single-line boot telemetry: phase durations plus the numeric slot-0 and
+    // probe-wall markers only (no node names, URLs or secrets), so a slow boot
+    // can be diagnosed from one log line and v8 benchmarks prove the head
+    // start. `probeWall` exposes the REAL 2-hop dial cost that mihomo's
+    // `unified-delay` under-reports (~300 ms reported vs 1.45-2.20 s real).
     this.logInfo('boot timing: config=' + configMs.toString() + 'ms kernel=' +
       kernelMs.toString() + 'ms ready=' + readyMs.toString() + 'ms webProxy=' +
-      webProxyMs.toString() + 'ms verify=' + verifyMs.toString() + 'ms total=' +
+      webProxyMs.toString() + 'ms verify=' + verifyMs.toString() + 'ms probeWall=' +
+      this.lastBootProbeWallMs.toString() + 'ms total=' +
       (Date.now() - bootStartedAt).toString() + 'ms slot0=' +
       (this.lastBootSlot0Hit ? '1' : '0'));
     if (generation !== this.lifecycleGeneration) {
@@ -3825,11 +3867,12 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /**
    * Boot-time exit verification: the Stage 1 fast verified boot race
-   * (concurrency 12, single primary URL, 1.8 s per-probe budget, early exit
-   * once ONE candidate succeeds and the 50 ms post-first-success grace
-   * elapses, all inside an 8 s wall-clock cap). Returns true as soon as a
-   * live node/chain with a positive delay is selected and applied — normally
-   * in ~1-2.5 s.
+   * (concurrency 4, single primary URL, 5.5 s per-probe budget — a healthy
+   * 2-hop chain takes 1.45-2.20 s of real dial + TLS wall-clock even though
+   * `unified-delay` reports ~300 ms — early exit once ONE candidate succeeds
+   * and the 50 ms post-first-success grace elapses, all inside a 10 s
+   * wall-clock cap). Returns true as soon as a live node/chain with a
+   * positive delay is selected and applied — normally in ~1.5-2.5 s.
    *
    * `runAutoSelectInternal` owns the candidate screen (near-first with far
    * fallback + fail-closed wave expansion), so a live exit is only reported
@@ -3870,8 +3913,8 @@ export class ProxyManagerImpl implements IProxyManager {
         return false;
       }
       // The retry re-fetches the live groups (`buildAutoSelectPlan`) and races
-      // them again inside a TIGHT wall-clock cap so the extra latency stays
-      // bounded (backoff + retry <= 2.75 s, never > 3 s).
+      // them again inside a bounded wall-clock cap that still fits a FULL
+      // 2-hop probe (backoff + retry <= 5.75 s).
       const boot: FastBootRaceConfig = fastBootRaceConfig(true);
       verified = await this.runAutoSelectInternal(true, generation, boot.concurrency,
         boot.probeTimeoutMs, boot.targetSuccesses, boot.graceAfterFirstMs,
@@ -4131,14 +4174,16 @@ export class ProxyManagerImpl implements IProxyManager {
    * Fast verified probe-and-select engine (Stage 1 of the two-stage boot).
    *
    * `stickyHealth.selectInitialBestFast` races a bounded wave of candidates
-   * with a SINGLE primary URL and a tight per-probe budget, then resolves as
-   * soon as enough candidates are verified. Boot (`initial === true`) uses
-   * concurrency 12 / ONE verified success / 50 ms grace / 1.8 s budget inside
-   * an 8 s wall-clock cap — a proven node answering in ~300 ms settles the
-   * wave at ~350 ms; the manual `"自动选优"` button uses concurrency 10 /
-   * 6 successes / 1.2 s grace so it finishes in ~2-3 s. Stragglers keep
-   * probing quietly in the background and feed `measuredDelays`, so the node
-   * list lights up without blocking boot.
+   * with a SINGLE primary URL and a per-probe budget that covers REAL 2-hop
+   * wall-clock, then resolves as soon as enough candidates are verified.
+   * Boot (`initial === true`) uses concurrency 4 / ONE verified success /
+   * 50 ms grace / 5.5 s per-probe budget inside a 10 s wall-clock cap — a
+   * healthy chain answers in 1.45-2.20 s of dial + TLS wall-clock
+   * (`unified-delay` reports only ~300 ms), so the gate opens ~50 ms after
+   * the first real answer; the manual `"自动选优"` button uses concurrency 10 /
+   * 6 successes / 1.2 s grace / 4.5 s probe budget so it finishes in ~2-3 s.
+   * Stragglers keep probing quietly in the background and feed
+   * `measuredDelays`, so the node list lights up without blocking boot.
    *
    * COLD BOOT: the optional 1-hop attribution probe runs ASYNCHRONOUSLY after
    * `publish(RUNNING, true)` — the fail-closed ArkWeb gate opens as soon as
@@ -4207,6 +4252,7 @@ export class ProxyManagerImpl implements IProxyManager {
         (nodeName: string, delayMs: number): void => {
           this.recordMeasuredDelay(nodeName, delayMs);
         };
+      const probeStartedAt: number = Date.now();
       const pick: InitialPickResult = await this.stickyHealth.selectInitialBestFast(
         probeFn, concurrency, targetSuccesses, graceAfterFirstMs, probeTimeoutMs,
         onProbeResult, firstWaveSize, totalBudgetMs);
@@ -4215,7 +4261,10 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       // Numeric boot telemetry: did the verified startup pick come from the
       // remembered slot 0 of the first NEAR wave? (No node name is logged.)
+      // `probeWall` accumulates across the initial pass and the bounded retry
+      // so a budget-burning failed wave stays visible in the boot log.
       if (initial) {
+        this.lastBootProbeWallMs += Date.now() - probeStartedAt;
         this.lastBootSlot0Hit = pick.slot0Hit;
       }
       // Persist every screened delay for the UI (speed-test numbers survive

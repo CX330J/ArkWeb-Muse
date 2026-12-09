@@ -613,30 +613,34 @@ export default function proxyGatePolicyTest() {
     });
 
     describe('fastBootRaceConfig', () => {
-      it('bootRaceIsTightEnoughToReachRunningInUnderTwoSeconds', 0, () => {
+      it('bootRaceMatchesEmpiricalTwoHopWallClock', 0, () => {
         const cfg: FastBootRaceConfig = fastBootRaceConfig(true);
-        // Iteration 12B cold-start tuning, tightened by iteration 32A:
-        // concurrency 12, ONE verified NEAR chain is enough to open the gate,
-        // and a 50 ms post-first-success window settles the wave even while
-        // siblings are still probing.
-        expect(cfg.concurrency).assertEqual(12);
+        // Iteration 32A empirical profiling (Pura 80 API26, 5 cold-start
+        // runs): mihomo's `unified-delay` reports ~270-370 ms for a 2-hop
+        // landing chain, but the REAL dial + TLS wall-clock is 1.45-2.20 s.
+        // Boot therefore races a 4-way wave (1-to-1 with the persisted Top-4
+        // fast pack) with a 5.5 s per-probe budget.
+        expect(cfg.concurrency).assertEqual(4);
         expect(cfg.targetSuccesses).assertEqual(1);
         expect(cfg.graceAfterFirstMs).assertEqual(50);
-        // Wave 1 stays small (12) so only a fraction of the 60-pool is on the
-        // critical path to a verified RUNNING.
-        expect(cfg.firstWaveSize).assertEqual(12);
-        // Single-URL race budget: wave 1 + the post-first-success grace must
-        // stay well under the 2.5 s verified boot target.
-        expect(cfg.probeTimeoutMs).assertEqual(1800);
-        expect(cfg.probeTimeoutMs + cfg.graceAfterFirstMs <= 2000).assertTrue();
+        // Wave 1 = the 4 highest-priority diverse/remembered chains; a failed
+        // wave immediately expands to the next 4.
+        expect(cfg.firstWaveSize).assertEqual(4);
+        // 5500 ms sits well above the measured 1.45-2.20 s 2-hop dial so a
+        // healthy chain never 504s right before it answers (the old 1800 ms
+        // budget produced 0/48 Wave-1 successes on Pura 80).
+        expect(cfg.probeTimeoutMs).assertEqual(5500);
+        expect(cfg.probeTimeoutMs > 2200).assertTrue();
       });
 
-      it('hardTotalBootBudgetCapsTheWorstCaseAtEightSeconds', 0, () => {
+      it('hardTotalBootBudgetCapsTheWorstCaseAtTenSeconds', 0, () => {
         // The whole race (every wave, the secondary-URL pass and the FAR
-        // fallback) shares one hard wall-clock deadline. A total outage must
-        // fail closed in <= 8-9 s, never stack probes into a >1 minute boot.
-        expect(STARTUP_TOTAL_BUDGET_MS).assertEqual(8000);
-        expect(STARTUP_TOTAL_BUDGET_MS <= 8000).assertTrue();
+        // fallback) shares one hard wall-clock deadline. 10 s allows 1-2 full
+        // 4-way waves (each 2-hop probe may legitimately take ~2 s) while a
+        // total outage still fails closed in <= 10-11 s instead of stacking
+        // aborted waves into a >1 minute boot.
+        expect(STARTUP_TOTAL_BUDGET_MS).assertEqual(10000);
+        expect(STARTUP_TOTAL_BUDGET_MS <= 10000).assertTrue();
       });
 
       it('frontLoadsTheLastKnownGoodCandidateAndKeepsOrderStable', 0, () => {
@@ -659,25 +663,32 @@ export default function proxyGatePolicyTest() {
         expect(cfg.concurrency).assertEqual(10);
         expect(cfg.targetSuccesses).assertEqual(6);
         expect(cfg.graceAfterFirstMs).assertEqual(1200);
-        expect(cfg.probeTimeoutMs).assertEqual(2500);
+        // Manual 自动选优 also stops getting false 504s on live 2-hop chains:
+        // 4.5 s covers the measured 1.45-2.20 s dial + TLS wall-clock.
+        expect(cfg.probeTimeoutMs).assertEqual(4500);
         // Top-24 diverse wave across every airport, not the whole 60-pool.
         expect(cfg.firstWaveSize).assertEqual(24);
-        // Boot races the widest parallel wave (12); the manual pass covers a
-        // WIDER candidate set (24) with a higher success target and a longer
-        // settle window so its verdict is stable.
-        expect(fastBootRaceConfig(true).concurrency >= cfg.concurrency).assertTrue();
+        // The manual pass is WIDER than the tight boot wave (10 vs 4 parallel
+        // probes, 24 vs 4 candidates) with a higher success target and a
+        // longer settle window so its verdict is stable.
+        expect(cfg.concurrency > fastBootRaceConfig(true).concurrency).assertTrue();
         expect(cfg.firstWaveSize > fastBootRaceConfig(true).firstWaveSize).assertTrue();
         expect(cfg.targetSuccesses > fastBootRaceConfig(true).targetSuccesses).assertTrue();
         expect(cfg.graceAfterFirstMs > fastBootRaceConfig(true).graceAfterFirstMs).assertTrue();
       });
 
-      it('neverFallsBackToMultiSecondDualUrlProbeBudgets', 0, () => {
+      it('probeBudgetsCoverRealTwoHopDialWallClock', 0, () => {
         const boot: FastBootRaceConfig = fastBootRaceConfig(true);
         const manual: FastBootRaceConfig = fastBootRaceConfig(false);
-        // The 46 s stall came from 4 s dual-URL probes across all 60 nodes;
-        // the race must never reintroduce that budget on either path.
-        expect(boot.probeTimeoutMs < 4000).assertTrue();
-        expect(manual.probeTimeoutMs < 4000).assertTrue();
+        // Empirical (Pura 80 API26, 5 runs): a real 2-hop dial + TLS costs
+        // 1.45-2.20 s even though `unified-delay` reports ~300 ms. The old
+        // 1800 ms budget produced 0/48 Wave-1 successes, so BOTH paths must
+        // keep budgets above the measured wall-clock.
+        expect(boot.probeTimeoutMs >= 5500).assertTrue();
+        expect(manual.probeTimeoutMs >= 4500).assertTrue();
+        // Each per-probe budget must still fit inside the whole-race cap.
+        expect(boot.probeTimeoutMs < STARTUP_TOTAL_BUDGET_MS).assertTrue();
+        expect(manual.probeTimeoutMs < STARTUP_TOTAL_BUDGET_MS).assertTrue();
       });
     });
 
@@ -839,9 +850,12 @@ export default function proxyGatePolicyTest() {
       });
 
       it('retryLatencyStaysTightlyBounded', 0, () => {
-        // Backoff + retry race may add at most 3 s over the fast-boot budget
-        // (healthy boots still succeed on attempt #1 with 0 ms overhead).
-        expect(COLD_BOOT_VERIFY_RETRY_BACKOFF_MS + COLD_BOOT_VERIFY_RETRY_BUDGET_MS <= 3000)
+        // The retry must fit a FULL 2-hop probe (measured 1.45-2.20 s dial +
+        // TLS wall-clock), so backoff + retry may add at most 5.75 s over the
+        // fast-boot budget (healthy boots still succeed on attempt #1 with
+        // 0 ms overhead).
+        expect(COLD_BOOT_VERIFY_RETRY_BUDGET_MS).assertEqual(5500);
+        expect(COLD_BOOT_VERIFY_RETRY_BACKOFF_MS + COLD_BOOT_VERIFY_RETRY_BUDGET_MS <= 6000)
           .assertTrue();
         expect(COLD_BOOT_VERIFY_RETRY_BUDGET_MS < STARTUP_TOTAL_BUDGET_MS).assertTrue();
       });
