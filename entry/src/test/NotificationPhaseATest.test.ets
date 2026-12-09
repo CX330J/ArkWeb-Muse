@@ -13,6 +13,7 @@ import {
   MAX_TRACKED_EVENT_IDS,
   NOTIFICATION_ROUTE_KEY,
   NOTIFICATION_THROTTLE_MAX_KEYS,
+  NOTIFY_PAYLOAD_SENTINEL,
   NotificationPayload,
   NotificationRoute,
   NotificationThrottle,
@@ -29,6 +30,7 @@ import {
   notificationIdForSession,
   parseBridgePayload,
   parseNotificationRoute,
+  resolveNotificationThrottleTag,
   resolvePendingNotificationUrl,
   sanitizeNotificationDisplayText,
   sanitizeNotificationTargetUrl,
@@ -601,6 +603,38 @@ export default function notificationPhaseATest() {
       expect(payload.eventId.indexOf('s1')).assertLargerOrEqual(0);
     });
 
+    // ---------- P1-1: real tag preserved through parse + throttle key ----------
+
+    it('bridgePayloadPreservesRealTagFromJsonAndLegacyTriple', 0, () => {
+      // Structured JSON carries a real tag alongside the payload.
+      const structured: NotificationPayload = parseBridgePayload(
+        '{"eventId":"e1","title":"Muse","sessionId":"s1","tag":"thread-42"}', '', '', 'm1');
+      expect(structured.tag).assertEqual('thread-42');
+      // Legacy triple: fallbackTag becomes the payload's tag.
+      const legacy: NotificationPayload =
+        parseBridgePayload('Legacy title', 'body', 'tag-legacy', 'm1');
+      expect(legacy.tag).assertEqual('tag-legacy');
+    });
+
+    it('resolveThrottleTagStripsSentinelAndPreservesRealTag', 0, () => {
+      // The structured-payload transport marker is NOT a tag.
+      expect(NOTIFY_PAYLOAD_SENTINEL).assertEqual('__payload__');
+      const structured: NotificationPayload = parseBridgePayload(
+        '{"eventId":"e1","title":"Muse","sessionId":"s1","tag":"thread-42"}',
+        '', NOTIFY_PAYLOAD_SENTINEL, 'm1');
+      expect(resolveNotificationThrottleTag(structured, NOTIFY_PAYLOAD_SENTINEL))
+        .assertEqual('thread-42');
+      // No real tag + sentinel callback → '' (no per-tag cooldown).
+      const noTag: NotificationPayload = parseBridgePayload(
+        '{"eventId":"e2","title":"Muse","sessionId":"s1"}',
+        '', NOTIFY_PAYLOAD_SENTINEL, 'm1');
+      expect(resolveNotificationThrottleTag(noTag, NOTIFY_PAYLOAD_SENTINEL)).assertEqual('');
+      // A genuine legacy callback tag is preserved verbatim.
+      const legacy: NotificationPayload =
+        parseBridgePayload('Legacy title', 'body', 'tag-legacy', 'm1');
+      expect(resolveNotificationThrottleTag(legacy, 'tag-legacy')).assertEqual('tag-legacy');
+    });
+
     // ---------- NotificationThrottle ----------
 
     it('throttlePerTagCooldown', 0, () => {
@@ -643,6 +677,30 @@ export default function notificationPhaseATest() {
       expect(throttle.allow('tag-a', 's1', 'evt-1', 0)).assertTrue();
       throttle.reset();
       expect(throttle.allow('tag-a', 's1', 'evt-1', 10)).assertTrue();
+    });
+
+    // ---------- P2-7: cooldown rejection never poisons the dedup ring ----------
+
+    it('throttleTagCooldownRejectionDoesNotPoisonEventId', 0, () => {
+      const throttle: NotificationThrottle = new NotificationThrottle();
+      // First event opens the tag cooldown window.
+      expect(throttle.allow('tag-a', 's1', 'evt-1', 1000)).assertTrue();
+      // A DIFFERENT event on the same tag inside the window is rejected…
+      expect(throttle.allow('tag-a', 's2', 'evt-2', 1000 + TAG_COOLDOWN_MS - 1)).assertFalse();
+      // …but evt-2 was never published, so once the tag cooldown expires it
+      // must still be eligible (the old code had already burned it).
+      expect(throttle.allow('tag-a', 's2', 'evt-2', 1000 + TAG_COOLDOWN_MS)).assertTrue();
+    });
+
+    it('throttleSessionCooldownRejectionDoesNotPoisonEventId', 0, () => {
+      const throttle: NotificationThrottle = new NotificationThrottle();
+      expect(throttle.allow('tag-a', 's1', 'evt-1', 0)).assertTrue();
+      // Same session, different tag/event, inside the session window.
+      expect(throttle.allow('tag-b', 's1', 'evt-2', SESSION_COOLDOWN_MS - 1)).assertFalse();
+      // After the session window the rejected event is still deliverable.
+      expect(throttle.allow('tag-b', 's1', 'evt-2', SESSION_COOLDOWN_MS)).assertTrue();
+      // A genuine duplicate of an ACCEPTED id is still deduped.
+      expect(throttle.allow('tag-c', 's9', 'evt-2', SESSION_COOLDOWN_MS * 3)).assertFalse();
     });
 
     it('throttleBoundsTagAndSessionMapsTo256', 0, () => {

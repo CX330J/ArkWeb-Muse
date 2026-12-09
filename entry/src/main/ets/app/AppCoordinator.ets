@@ -24,9 +24,12 @@ import {
   NotificationRoute,
   NotificationThrottle,
   PendingNotificationResolution,
+  formatNotificationDisplay,
   parseBridgePayload,
   parseNotificationRoute,
-  resolvePendingNotificationUrl
+  resolveNotificationThrottleTag,
+  resolvePendingNotificationUrl,
+  sanitizeNotificationTargetUrl
 } from '../core/notifications/NotificationModels';
 import { BackgroundKeeper } from '../proxy/core/BackgroundKeeper';
 import {
@@ -56,6 +59,7 @@ import {
   ProxyTraffic,
   ScreeningPhase,
   ScreeningProgress,
+  ScoreWeights,
   SubscriptionRecord,
   TransitSelectionMode
 } from '../contracts/ProxyContracts';
@@ -81,6 +85,7 @@ import {
 } from '../proxy/core/ProxyRecoveryPolicy';
 import {
   buildNodeLookupIndexes,
+  NodeLookupIndexes,
   ProxyManagerImpl,
   resolveFrontNodeForCandidate
 } from '../proxy/core/ProxyManager';
@@ -192,6 +197,12 @@ const TAG: string = 'AppCoordinator';
 /** Download UI emitter ids (owned by WebDownloadService; string constants). */
 const DOWNLOAD_PROGRESS_EVENT: string = 'webDownloadProgress';
 const DOWNLOAD_STATE_EVENT: string = 'webDownloadState';
+/**
+ * P2-20: the download coordinator announces the resolved file name on its
+ * own string emitter event, so the confirmation dialog can show it instead of
+ * an empty title.
+ */
+const DOWNLOAD_NAME_EVENT: string = 'webDownloadName';
 const DOWNLOAD_STATE_DOWNLOADING: number = 1;
 const DOWNLOAD_STATE_SUCCESS: number = 2;
 const DOWNLOAD_STATE_FAILED: number = 3;
@@ -625,11 +636,20 @@ export class AppCoordinator {
   private pendingNotificationUrl: string = '';
   /** Notification tap that arrived before init() / during a profile switch. */
   private pendingNotificationRouteJson: string = '';
+  /**
+   * P1-2: true while the navigation currently in flight was issued by the
+   * notification flush. MuseWebHost's own gate-open reload (`loadGateTarget`)
+   * must not also fire in that window — two competing loads lose the target.
+   * Cleared as soon as a real Muse page begins loading.
+   */
+  private gateOpenNavigationOwned: boolean = false;
   private downloadEventsBound: boolean = false;
   private downloadCompleted: boolean = false;
   /** Exact `emitter.on` callback references so dispose() can unregister them. */
   private downloadProgressListener: Callback<emitter.GenericEventData<number>> | null = null;
   private downloadStateListener: Callback<emitter.GenericEventData<number>> | null = null;
+  /** P2-20: resolved download file name (string emitter event). */
+  private downloadNameListener: Callback<emitter.GenericEventData<string>> | null = null;
   /** 5 s live traffic/connection counter refresh (RUNNING + visible only). */
   private trafficRefreshTimerId: number = -1;
   /** Guards against stacking polls on a wedged local controller. */
@@ -1216,8 +1236,21 @@ export class AppCoordinator {
       resolvePendingNotificationUrl(this.pendingNotificationUrl, this.proxyGateReady);
     this.pendingNotificationUrl = resolution.remainingPendingUrl;
     if (resolution.navigateUrl.length > 0) {
+      // P1-2: the flush owns this navigation. Mark it BEFORE issuing loadUrl
+      // so a concurrent host-side gate-open reload can never race it.
+      this.gateOpenNavigationOwned = true;
       this.loadUrl(resolution.navigateUrl);
     }
+  }
+
+  /**
+   * P1-2: true while the navigation in flight was issued by the notification
+   * flush (see `flushPendingNotificationUrl`). The web host consults this so
+   * its own gate-open reload does not issue a second, competing navigation
+   * that would lose the notification target.
+   */
+  ownsGateOpenNavigation(): boolean {
+    return this.gateOpenNavigationOwned;
   }
 
   /** Gate overlay "重试连接": re-run automation or enable the manual proxy. */
@@ -1246,6 +1279,14 @@ export class AppCoordinator {
     try {
       if (this.automationConfig.enabled) {
         await this.proxyManager.applyAutomationNow();
+        // P2-22: automation may decide KEEP (no rule change) and therefore
+        // leave a dead/idle runtime untouched. When a proxy is still required
+        // but nothing is RUNNING, fall back to a direct enable() so 重试连接
+        // actually re-acquires an exit instead of spinning on a closed gate.
+        if (this.proxyRequired &&
+          this.proxyManager.getSnapshot().state !== ProxyRuntimeState.RUNNING) {
+          await this.proxyManager.enable();
+        }
       } else {
         await this.proxyManager.enable();
       }
@@ -1311,20 +1352,107 @@ export class AppCoordinator {
     }
   }
 
+  /**
+   * P2-7: strict, field-by-field load of the persisted filter config.
+   *
+   * Malformed-but-valid JSON (`{}`, `{"weights":null}`, `"preferredRegions":
+   * "US"`) used to be cast straight to NodeFilterConfig and later crashed
+   * SmartFilterPanel on the first `.length` / numeric read. Every field is now
+   * validated against defaultFilterConfig(); an invalid field falls back to
+   * its default while valid siblings survive.
+   */
   private loadFilterConfig(): NodeFilterConfig {
+    const defaults: NodeFilterConfig = defaultFilterConfig();
     const raw: string = CoreServices.prefs.getString(FILTER_CONFIG_JSON, '');
     if (raw.length === 0) {
-      return defaultFilterConfig();
+      return defaults;
     }
+    let parsed: NodeFilterConfig | null = null;
     try {
-      const parsed: NodeFilterConfig = JSON.parse(raw) as NodeFilterConfig;
-      return parsed;
+      parsed = JSON.parse(raw) as NodeFilterConfig;
     } catch (err) {
       // Corrupt config is reset to defaults, but never silently: the log
       // carries no payload (the raw JSON may hold user rules), only a marker.
       CoreServices.logger.warn(TAG, 'filter config corrupt; using defaults');
-      return defaultFilterConfig();
+      return defaults;
     }
+    if (parsed === null || typeof parsed !== 'object') {
+      return defaults;
+    }
+    return this.mergeFilterConfig(parsed, defaults);
+  }
+
+  /** Validates one parsed record field-by-field against the defaults. */
+  private mergeFilterConfig(parsed: NodeFilterConfig, defaults: NodeFilterConfig): NodeFilterConfig {
+    const weights: ScoreWeights = this.mergeScoreWeights(parsed.weights, defaults.weights);
+    const config: NodeFilterConfig = {
+      excludeMetadataNodes: this.readBoolOr(parsed.excludeMetadataNodes,
+        defaults.excludeMetadataNodes),
+      allowedProtocols: this.readStringArrayOr(parsed.allowedProtocols, defaults.allowedProtocols),
+      blockedRegions: this.readStringArrayOr(parsed.blockedRegions, defaults.blockedRegions),
+      preferredRegions: this.readStringArrayOr(parsed.preferredRegions, defaults.preferredRegions),
+      dedupeMode: this.readStringOr(parsed.dedupeMode, defaults.dedupeMode),
+      maxMultiplier: this.readNumberOr(parsed.maxMultiplier, defaults.maxMultiplier),
+      ispFilter: this.readStringOr(parsed.ispFilter, defaults.ispFilter),
+      nativeOnly: this.readBoolOr(parsed.nativeOnly, defaults.nativeOnly),
+      requireStrictUnknownNotClean: this.readBoolOr(parsed.requireStrictUnknownNotClean,
+        defaults.requireStrictUnknownNotClean),
+      weights: weights,
+      minSamples: this.readNumberOr(parsed.minSamples, defaults.minSamples),
+      minSuccessRate: this.readNumberOr(parsed.minSuccessRate, defaults.minSuccessRate),
+      maxEwmaFail: this.readNumberOr(parsed.maxEwmaFail, defaults.maxEwmaFail),
+      dwellSeconds: this.readNumberOr(parsed.dwellSeconds, defaults.dwellSeconds),
+      replacePointDelta: this.readNumberOr(parsed.replacePointDelta, defaults.replacePointDelta),
+      replaceRatio: this.readNumberOr(parsed.replaceRatio, defaults.replaceRatio)
+    };
+    return config;
+  }
+
+  /** Every score weight must be a finite number; invalid ones use defaults. */
+  private mergeScoreWeights(parsed: ScoreWeights | undefined,
+    defaults: ScoreWeights): ScoreWeights {
+    if (parsed === undefined || parsed === null || typeof parsed !== 'object') {
+      return defaults;
+    }
+    const weights: ScoreWeights = {
+      ai: this.readNumberOr(parsed.ai, defaults.ai),
+      ipure: this.readNumberOr(parsed.ipure, defaults.ipure),
+      quality: this.readNumberOr(parsed.quality, defaults.quality),
+      ipcece: this.readNumberOr(parsed.ipcece, defaults.ipcece),
+      social: this.readNumberOr(parsed.social, defaults.social),
+      streaming: this.readNumberOr(parsed.streaming, defaults.streaming),
+      gaming: this.readNumberOr(parsed.gaming, defaults.gaming),
+      ecommerce: this.readNumberOr(parsed.ecommerce, defaults.ecommerce),
+      email: this.readNumberOr(parsed.email, defaults.email)
+    };
+    return weights;
+  }
+
+  private readBoolOr(value: boolean | undefined, fallback: boolean): boolean {
+    return typeof value === 'boolean' ? value : fallback;
+  }
+
+  private readStringOr(value: string | undefined, fallback: string): string {
+    return typeof value === 'string' ? value : fallback;
+  }
+
+  private readNumberOr(value: number | undefined, fallback: number): number {
+    return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  }
+
+  /** Keeps only string entries; a non-array value falls back wholesale. */
+  private readStringArrayOr(value: Array<string> | undefined,
+    fallback: Array<string>): Array<string> {
+    if (!Array.isArray(value)) {
+      return fallback;
+    }
+    const out: Array<string> = [];
+    for (let i = 0; i < value.length; i++) {
+      if (typeof value[i] === 'string') {
+        out.push(value[i]);
+      }
+    }
+    return out;
   }
 
   /** Deep copy of a filter config (draft and committed never alias). */
@@ -1362,6 +1490,8 @@ export class AppCoordinator {
     this.idlePrefetchDone = false;
     this.idlePrefetchRoutes = [];
     this.idlePrefetchIndex = 0;
+    // P1-2: the controller that owned the gate-open navigation is gone.
+    this.gateOpenNavigationOwned = false;
     this.webMountKey = this.buildMountKey();
   }
 
@@ -1619,6 +1749,24 @@ export class AppCoordinator {
         return;
       }
       this.permissionCoordinator.resetSessionGrants();
+      // P1-3: the OUTGOING renderer must stop BEFORE the target account's
+      // cookies are written into the shared jar. Otherwise a still-live page
+      // (reconnect timers, in-flight XHR, service worker) can re-issue a
+      // request that now carries the TARGET session — cross-linking accounts.
+      // stop() halts the load; about:blank tears the document down.
+      const activeCtrl: webview.WebviewController | null = this.controller;
+      if (activeCtrl !== null) {
+        try {
+          activeCtrl.stop();
+        } catch (err) {
+          // Controller already idle — nothing to halt.
+        }
+        try {
+          activeCtrl.loadUrl('about:blank');
+        } catch (err) {
+          // Controller detached; the remount replaces it anyway.
+        }
+      }
       // P1-APP-13: persist the new active id BEFORE restoring its vault. A
       // crash between the two then resumes on the target (never on an old
       // profile whose cookies were already wiped). On failure, re-wipe the
@@ -1737,22 +1885,31 @@ export class AppCoordinator {
     }
     // CRITICAL: mobile-US only — never persist a desktop fingerprint.
     updatedFp.isMobile = true;
-    const updated: MuseAccountProfile | null = await repo.updateProfileFingerprint(profileId, updatedFp);
-    if (updated === null) {
-      return;
+    // P2-6: a vault/IO failure must surface as a toast, never as an unhandled
+    // rejection from the fire-and-forget UI wiring.
+    try {
+      const updated: MuseAccountProfile | null =
+        await repo.updateProfileFingerprint(profileId, updatedFp);
+      if (updated === null) {
+        return;
+      }
+      this.refreshProfiles();
+      if (this.activeProfile.id === profileId) {
+        this.activeProfile = updated;
+        this.auditState = buildAuditState(updated, this.lastSanitizeClean);
+        // P1-APP-3 follow-up: a remount for a NEW fingerprint must never replay
+        // a storage snapshot captured during a previous account switch.
+        this.pendingStorageRestoreScript = '';
+        this.rebuildDocumentStartScripts();
+        this.remountWebHost();
+      }
+      this.toast('美区指纹已保存并应用');
+      this.publish();
+    } catch (err) {
+      CoreServices.logger.error(TAG, 'save fingerprint failed: '
+        + redactSensitiveText(this.errText(err)));
+      this.toast('指纹保存失败，请重试');
     }
-    this.refreshProfiles();
-    if (this.activeProfile.id === profileId) {
-      this.activeProfile = updated;
-      this.auditState = buildAuditState(updated, this.lastSanitizeClean);
-      // P1-APP-3 follow-up: a remount for a NEW fingerprint must never replay
-      // a storage snapshot captured during a previous account switch.
-      this.pendingStorageRestoreScript = '';
-      this.rebuildDocumentStartScripts();
-      this.remountWebHost();
-    }
-    this.toast('美区指纹已保存并应用');
-    this.publish();
   }
 
   async regenerateFingerprint(profileId: string): Promise<void> {
@@ -1760,22 +1917,28 @@ export class AppCoordinator {
     if (repo === null) {
       return;
     }
-    const updated: MuseAccountProfile | null = await repo.regenerateFingerprint(profileId);
-    if (updated === null) {
-      return;
+    try {
+      const updated: MuseAccountProfile | null = await repo.regenerateFingerprint(profileId);
+      if (updated === null) {
+        return;
+      }
+      this.refreshProfiles();
+      if (this.activeProfile.id === profileId) {
+        this.activeProfile = updated;
+        this.auditState = buildAuditState(updated, this.lastSanitizeClean);
+        // P1-APP-3 follow-up: a remount for a NEW fingerprint must never replay
+        // a storage snapshot captured during a previous account switch.
+        this.pendingStorageRestoreScript = '';
+        this.rebuildDocumentStartScripts();
+        this.remountWebHost();
+      }
+      this.toast('已生成新的美区移动指纹');
+      this.publish();
+    } catch (err) {
+      CoreServices.logger.error(TAG, 'regenerate fingerprint failed: '
+        + redactSensitiveText(this.errText(err)));
+      this.toast('指纹保存失败，请重试');
     }
-    this.refreshProfiles();
-    if (this.activeProfile.id === profileId) {
-      this.activeProfile = updated;
-      this.auditState = buildAuditState(updated, this.lastSanitizeClean);
-      // P1-APP-3 follow-up: a remount for a NEW fingerprint must never replay
-      // a storage snapshot captured during a previous account switch.
-      this.pendingStorageRestoreScript = '';
-      this.rebuildDocumentStartScripts();
-      this.remountWebHost();
-    }
-    this.toast('已生成新的美区移动指纹');
-    this.publish();
   }
 
   async renameProfile(profileId: string, name: string): Promise<void> {
@@ -1859,9 +2022,9 @@ export class AppCoordinator {
   // --------------------------------------------------------------------------
 
   async toggleProxy(enable: boolean): Promise<void> {
-    // Optimistic intent: close the gate IMMEDIATELY when the user enables the
-    // proxy, so ArkWeb can never connect during the async boot. Disabling is
-    // the intentional-DIRECT path and opens the gate.
+    // Enabling closes the gate IMMEDIATELY, so ArkWeb can never connect while
+    // the async boot runs. Disabling only becomes the intentional-DIRECT path
+    // once disable() has actually driven the runtime to IDLE (P1-12).
     if (enable) {
       this.manualDirectIntent = false;
       this.manualDirectNetworkKey = '';
@@ -1881,11 +2044,13 @@ export class AppCoordinator {
       this.proxyGateError = '';
       this.publish();
     } else {
-      this.manualDirectIntent = true;
-      this.manualDirectNetworkKey = this.networkEnv.networkKey;
+      // P1-12: do NOT open the gate optimistically here. disable() can be
+      // REJECTED (kernel busy) and the tunnel would still be live; claiming
+      // intentional DIRECT then would let ArkWeb bypass a still-running proxy.
+      // The gate is opened below ONLY after the runtime actually reaches IDLE.
       this.proxyRequired = false;
-      this.proxyGateReady = true;
-      this.proxyGateStatusText = '';
+      this.proxyGateReady = false;
+      this.proxyGateStatusText = '正在关闭代理…';
       this.proxyGateError = '';
       this.publish();
     }
@@ -1896,6 +2061,25 @@ export class AppCoordinator {
       await this.proxyManager.disable();
     }
     this.refreshProxyData();
+    if (!enable && this.proxyManager.getSnapshot().state !== ProxyRuntimeState.IDLE) {
+      // disable() was rejected (busy) or failed: the proxy may still be live.
+      // Revert the optimistic intent and keep the fail-closed gate SHUT.
+      this.manualDirectIntent = false;
+      this.manualDirectNetworkKey = '';
+      this.proxyRequired = true;
+      this.syncProxyRequirementFromRuntime();
+      this.refreshGateView();
+      this.syncBackgroundKeeper(this.proxySnapshot.state);
+      this.publish();
+      this.toast('代理正在切换中，请稍后再试');
+      return;
+    }
+    if (!enable) {
+      // The runtime is genuinely IDLE: this is the intentional DIRECT path.
+      this.manualDirectIntent = true;
+      this.manualDirectNetworkKey = this.networkEnv.networkKey;
+      this.proxyRequired = false;
+    }
     this.syncProxyRequirementFromRuntime();
     this.refreshGateView();
     this.syncBackgroundKeeper(this.proxySnapshot.state);
@@ -2182,10 +2366,11 @@ export class AppCoordinator {
   // subscriptions
   // --------------------------------------------------------------------------
 
-  private async restartIfRunning(): Promise<void> {
+  private async restartIfRunning(): Promise<boolean> {
     if (this.proxyManager.getSnapshot().state === ProxyRuntimeState.RUNNING) {
-      await this.proxyManager.restartIfRunning();
+      return await this.proxyManager.restartIfRunning();
     }
+    return true;
   }
 
   /**
@@ -2247,13 +2432,18 @@ export class AppCoordinator {
     this.proxyManager.ensureCoreLoaded();
     const result: SubscriptionOpResult = await subs.refreshSubscription(id);
     this.refreshProxyData();
-    if (result.ok) {
+    // P2-19: `ok` with an error means the fetch failed and the last-known-good
+    // local cache was kept — the provider did NOT update. Never claim 已更新.
+    const cacheFallback: boolean = result.ok && result.error !== undefined
+      && result.error.length > 0;
+    if (result.ok && !cacheFallback) {
       // The merged pool changes even when a NON-active provider is refreshed,
       // so the live kernel must reload for any successful refresh.
       this.notifyPoolChangedSafe();
     }
-    this.toast(result.ok ? '订阅已更新' : '订阅更新失败：'
-      + redactUrlSecrets(result.error !== undefined ? result.error : '未知错误'));
+    this.toast(cacheFallback ? '刷新失败，继续使用本地缓存'
+      : (result.ok ? '订阅已更新' : '订阅更新失败：'
+        + redactUrlSecrets(result.error !== undefined ? result.error : '未知错误')));
     this.publish();
   }
 
@@ -2279,7 +2469,13 @@ export class AppCoordinator {
         // requires a live kernel reload.
         this.notifyPoolChangedSafe();
       }
-      this.toast(formatBatchRefreshSummary(summary.succeeded, summary.total));
+      // P2-19: every provider served the local cache fallback (fetch failed,
+      // nothing updated) — say so instead of the neutral 刷新失败 wording that
+      // hides WHY nothing changed.
+      const allCacheFallback: boolean = summary.total > 0 && summary.succeeded === 0
+        && summary.failed === summary.total;
+      this.toast(allCacheFallback ? '刷新失败，继续使用本地缓存'
+        : formatBatchRefreshSummary(summary.succeeded, summary.total));
       this.publish();
       return;
     }
@@ -2624,18 +2820,23 @@ export class AppCoordinator {
       const wasRunning: boolean = this.proxyManager.getSnapshot().state === ProxyRuntimeState.RUNNING;
       const previousMode: ProxyMode = this.proxySnapshot.mode;
       const nextMode: ProxyMode = next.enabled ? ProxyMode.CHAINED : ProxyMode.STANDARD;
+      // P2-21: the facade's setMode() is void and SILENTLY refuses while
+      // another lifecycle op owns the kernel (it also reverts an internal
+      // restart failure). Snapshot the busy flag first so a refused switch is
+      // reported honestly instead of a false 链式配置已保存.
+      const busyBefore: boolean = this.proxyManager.isBusy();
       await this.proxyManager.setMode(nextMode);
+      const modeOk: boolean = !busyBefore;
       let restarted: boolean = true;
       if (wasRunning && previousMode === nextMode && !unchanged) {
         restarted = await this.proxyManager.restartIfRunning();
       }
       this.refreshProxyData();
-      if (restarted) {
+      if (modeOk && restarted) {
         this.toast('链式配置已保存');
       } else {
-        // The kernel is owned by another lifecycle op; the config IS saved,
-        // but the live pool still runs the old one.
-        this.toast('配置已保存，重启被占用，请稍后重试');
+        // The config IS persisted, but the live pool still runs the old one.
+        this.toast('配置已保存，但代理正忙暂未生效，请稍后重启代理');
       }
     } catch (err) {
       this.chainError = '保存失败：' + this.errText(err);
@@ -2756,10 +2957,27 @@ export class AppCoordinator {
       } else {
         this.screeningReport = report;
         this.hasPendingScreeningResult = report.evaluated.length > 0;
+        // P2-24: in CHAINED mode the report carries STRUCTURED chain names
+        // (`落地出口 | 机场 | 标签`) while NodeExplorer rows are PLAIN node
+        // names. Emitting the raw names produced purity chips / score sort
+        // that never lit up. Resolve each evaluated name back to its plain
+        // pool node name; names that cannot be resolved keep their own name.
+        const chained: boolean = this.proxySnapshot.mode === ProxyMode.CHAINED;
+        const indexes: NodeLookupIndexes | null = chained
+          ? buildNodeLookupIndexes(this.proxyManager.getLoadedNodes()) : null;
         const entries: Array<NodePurityEntry> = [];
         for (let i = 0; i < report.evaluated.length; i++) {
+          const evaluatedName: string = report.evaluated[i].node.name;
+          let plainName: string = evaluatedName;
+          if (indexes !== null) {
+            const front: ProxyNode | undefined = resolveFrontNodeForCandidate(evaluatedName,
+              indexes.byName, indexes.byAirportLabel, indexes.byLabel);
+            if (front !== undefined && front.name.length > 0) {
+              plainName = front.name;
+            }
+          }
           const entry: NodePurityEntry = {
-            nodeName: report.evaluated[i].node.name,
+            nodeName: plainName,
             compositeScore: report.evaluated[i].compositeScore
           };
           entries.push(entry);
@@ -2864,8 +3082,11 @@ export class AppCoordinator {
       this.filterConfig = committed;
       // The committed filter participates in chain building / screening, and
       // a RUNNING kernel embeds it at config-build time: apply it live.
-      await this.restartIfRunning();
-      this.toast('筛选配置已保存');
+      const restarted: boolean = await this.restartIfRunning();
+      // P2-21: the filter IS persisted; only the live kernel reload may have
+      // been refused because another lifecycle op owns it.
+      this.toast(restarted ? '筛选配置已保存'
+        : '配置已保存，但代理正忙暂未生效，请稍后重启代理');
     } catch (err) {
       this.filterError = '保存失败：' + this.errText(err);
       this.toast(this.filterError);
@@ -2939,6 +3160,12 @@ export class AppCoordinator {
 
   noteWebLoadState(state: WebLoadState): void {
     this.currentUrl = state.currentUrl;
+    // P1-2: a real http(s) Muse document has begun loading — the notification
+    // flush's navigation (if any) is now in flight on the live controller, so
+    // the web host no longer needs to treat it as owned.
+    if (state.isLoading && isMuseOrigin(state.currentUrl)) {
+      this.gateOpenNavigationOwned = false;
+    }
     this.clearStorageRestoreAfterFirstMusePageEnd(state);
     this.maybeScheduleIdlePrefetch(state);
   }
@@ -3134,8 +3361,17 @@ export class AppCoordinator {
     if (this.shouldSuppressWebNotification(payload)) {
       return;
     }
+    // P1-1 (audit-2): brand-only title noise is dropped BEFORE the throttle so
+    // it can never burn a real notification's cooldown window.
+    if (formatNotificationDisplay(payload).suppress) {
+      return;
+    }
     const now: number = Date.now();
-    if (!this.notificationThrottle.allow(tag, payload.sessionId, payload.eventId, now)) {
+    // P1-1 (audit-2): throttle on the REAL tag. The structured-payload
+    // transport marker ('__payload__') is not a tag — using it as the key put
+    // every structured event of every session into one shared cooldown.
+    const throttleTag: string = resolveNotificationThrottleTag(payload, tag);
+    if (!this.notificationThrottle.allow(throttleTag, payload.sessionId, payload.eventId, now)) {
       return;
     }
     this.notificationService.publishPayload(context, payload).catch((): void => {
@@ -3284,6 +3520,18 @@ export class AppCoordinator {
       this.pendingRouteUrl = url;
       return;
     }
+    // P1-2 (audit-2): while the proxy gate is CLOSED, an http(s) load would be
+    // aborted by MuseWebHost's onLoadIntercept and the target lost. Hold the
+    // sanitized Muse URL as a notification target instead, released the
+    // instant the gate opens. Non-Muse / non-http URLs (about:blank, error
+    // pages) always pass through — they open no socket.
+    if (!this.proxyGateReady && (url.startsWith('https://') || url.startsWith('http://'))) {
+      const safeTarget: string = sanitizeNotificationTargetUrl(url);
+      if (safeTarget.length > 0) {
+        this.pendingNotificationUrl = safeTarget;
+        return;
+      }
+    }
     const controller: webview.WebviewController | null = this.controller;
     if (controller === null) {
       // Deep link / context-menu navigation before attach: replay on attach.
@@ -3384,6 +3632,22 @@ export class AppCoordinator {
       };
     emitter.on<number>(DOWNLOAD_STATE_EVENT, stateListener);
     this.downloadStateListener = stateListener;
+    // P2-20: the coordinator announces the resolved file name separately (a
+    // string event, so it cannot ride the numeric state channel). Without
+    // this the confirmation dialog always showed an empty file name.
+    const nameListener: Callback<emitter.GenericEventData<string>> =
+      (eventData: emitter.GenericEventData<string>): void => {
+        const raw: string | undefined = eventData.data;
+        if (raw === undefined || raw.length === 0) {
+          return;
+        }
+        const next: DownloadTaskUiState = copyDownloadState(this.downloadState);
+        next.fileName = raw;
+        this.downloadState = next;
+        this.publish();
+      };
+    emitter.on<string>(DOWNLOAD_NAME_EVENT, nameListener);
+    this.downloadNameListener = nameListener;
   }
 
   /**
@@ -3820,6 +4084,10 @@ export class AppCoordinator {
     if (this.downloadStateListener !== null) {
       emitter.off<number>(DOWNLOAD_STATE_EVENT, this.downloadStateListener);
       this.downloadStateListener = null;
+    }
+    if (this.downloadNameListener !== null) {
+      emitter.off<string>(DOWNLOAD_NAME_EVENT, this.downloadNameListener);
+      this.downloadNameListener = null;
     }
     this.downloadEventsBound = false;
     this.stopTrafficRefresh();

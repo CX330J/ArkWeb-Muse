@@ -236,6 +236,11 @@ export class AppNotificationService {
    * Cancels every notification of a profile (group + individually tracked
    * ids) and resets the app badge. Called when the app returns to the
    * foreground or after a notification click routes the user.
+   *
+   * P2-21: legacy local-task notifications (`publishNotification()`, e.g.
+   * 智能筛查完成) are published with an EMPTY profileId and therefore land in
+   * the `muse:default` group, not the active profile's group. They must be
+   * cleared here as well or they survive every return to the foreground.
    */
   async clearProfileNotifications(profileId: string): Promise<void> {
     try {
@@ -243,30 +248,49 @@ export class AppNotificationService {
     } catch (err) {
       // No notifications in the group / permission missing.
     }
-    const ids: Array<number> | undefined = this.trackedIds.get(profileId);
-    if (ids !== undefined) {
-      for (let i = 0; i < ids.length; i++) {
-        try {
-          await notificationManager.cancel(ids[i]);
-        } catch (err) {
-          // Already dismissed by the user.
-        }
-      }
-      this.trackedIds.delete(profileId);
+    // The untagged legacy group is cleared for EVERY profile clear.
+    try {
+      await notificationManager.cancelGroup(notificationGroupName(''));
+    } catch (err) {
+      // No legacy notifications / permission missing.
     }
+    await this.cancelTrackedIds(profileId);
+    await this.cancelTrackedIds('');
+    this.dropSessionKeys(profileId + ':');
+    this.dropSessionKeys(':');
+    try {
+      await notificationManager.setBadgeNumber(0);
+    } catch (err) {
+      // Badge API unavailable — nothing else to do.
+    }
+  }
+
+  /** Cancels and forgets every tracked id of one profile bucket. */
+  private async cancelTrackedIds(profileId: string): Promise<void> {
+    const ids: Array<number> | undefined = this.trackedIds.get(profileId);
+    if (ids === undefined) {
+      return;
+    }
+    for (let i = 0; i < ids.length; i++) {
+      try {
+        await notificationManager.cancel(ids[i]);
+      } catch (err) {
+        // Already dismissed by the user.
+      }
+    }
+    this.trackedIds.delete(profileId);
+  }
+
+  /** Drops every published-id mapping whose key starts with `prefix`. */
+  private dropSessionKeys(prefix: string): void {
     const staleKeys: Array<string> = [];
     this.sessionIds.forEach((value: number, key: string): void => {
-      if (key.startsWith(profileId + ':')) {
+      if (key.startsWith(prefix)) {
         staleKeys.push(key);
       }
     });
     for (let i = 0; i < staleKeys.length; i++) {
       this.sessionIds.delete(staleKeys[i]);
-    }
-    try {
-      await notificationManager.setBadgeNumber(0);
-    } catch (err) {
-      // Badge API unavailable — nothing else to do.
     }
   }
 

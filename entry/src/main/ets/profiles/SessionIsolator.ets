@@ -15,6 +15,7 @@
  */
 
 import { webview } from '@kit.ArkWeb';
+import { isAllowedMuseHost } from '../core/constants/AppConfig';
 import { ILogger } from '../contracts/CoreContracts';
 import { escapeJsStringLiteral } from '../fingerprint/FingerprintScriptBuilder';
 import {
@@ -284,9 +285,13 @@ function newPurgeToken(): string {
  * (`caches`) and IndexedDB.
  *
  * The script resolves (never rejects, never throws) with a small JSON count
- * report: `{"caches":N,"dbs":N,"localStorage":bool,"sessionStorage":bool}`.
- * A 4 s watchdog resolves with partial counts if a store hangs, so an account
- * switch can never deadlock on a blocked IndexedDB delete.
+ * report: `{"caches":N,"dbs":N,"localStorage":bool,"sessionStorage":bool,
+ * "origin":"<location.origin>"}`. The `origin` field lets the native side
+ * prove WHICH document the purge ran on (P1-4): a purge executed on a
+ * non-Muse / non-blank origin means the page-context half of the wipe may
+ * not have covered the account's storage. A 4 s watchdog resolves with
+ * partial counts if a store hangs, so an account switch can never deadlock
+ * on a blocked IndexedDB delete.
  *
  * P1-APP-1: `runJavaScript` does NOT await a returned Promise, so the native
  * side cannot know when the deletes actually finished. The script publishes
@@ -308,12 +313,15 @@ export function buildIndexedDbAndCachePurgeScript(token?: string): string {
     + 'try{'
     + 'return new Promise(function(resolve){'
     + 'var DONE=false,CACHES=0,DBS=0,LS=false,SS=false;'
+    // P1-4: capture the document origin this purge actually ran on. Wrapped
+    // in its own try/catch so an opaque origin can never break the wipe.
+    + 'var ORIGIN="";try{ORIGIN=String(window.location.origin||"");}catch(e){ORIGIN="";}'
     + 'var timer=null;'
     + 'function finish(){'
     + 'if(DONE){return;}DONE=true;'
     + 'try{if(timer!==null){clearTimeout(timer);}}catch(e){}'
     + 'try{window[KEY]="done";}catch(e){}'
-    + 'try{resolve(JSON.stringify({caches:CACHES,dbs:DBS,localStorage:LS,sessionStorage:SS}));}'
+    + 'try{resolve(JSON.stringify({caches:CACHES,dbs:DBS,localStorage:LS,sessionStorage:SS,origin:ORIGIN}));}'
     + 'catch(e){resolve("{}");}'
     + '}'
     + 'var pending=1;'
@@ -361,9 +369,65 @@ export function buildIndexedDbAndCachePurgeScript(token?: string): string {
     + '});'
     + '}catch(e){'
     + 'try{window[KEY]="done";}catch(e2){}'
-    + 'return JSON.stringify({caches:0,dbs:0,localStorage:false,sessionStorage:false});'
+    + 'return JSON.stringify({caches:0,dbs:0,localStorage:false,sessionStorage:false,origin:""});'
     + '}'
     + '})();';
+}
+
+/** Parsed page-context purge report (P1-4). */
+export interface PurgeReport {
+  /** `location.origin` of the document the purge ran on ('' when unknown). */
+  origin: string;
+  caches: number;
+  dbs: number;
+}
+
+/**
+ * Pure helper: parses the JSON purge report (quoted or not) into a typed
+ * PurgeReport. Malformed / empty reports degrade to `origin: ''` so the
+ * caller can never be fooled into claiming a verified purge.
+ */
+export function parsePurgeReport(raw: string): PurgeReport {
+  const empty: PurgeReport = { origin: '', caches: 0, dbs: 0 };
+  if (raw === null || raw === undefined || raw.length === 0) {
+    return empty;
+  }
+  let text: string = raw.trim();
+  if (text.length >= 2 && text.charAt(0) === '"' && text.charAt(text.length - 1) === '"') {
+    try {
+      text = JSON.parse(text) as string;
+    } catch (err) {
+      return empty;
+    }
+  }
+  if (text.length === 0 || text.charAt(0) !== '{') {
+    return empty;
+  }
+  try {
+    const parsed: PurgeReport = JSON.parse(text) as PurgeReport;
+    const origin: string = typeof parsed.origin === 'string' ? parsed.origin : '';
+    const caches: number = typeof parsed.caches === 'number' && parsed.caches > 0
+      ? Math.floor(parsed.caches) : 0;
+    const dbs: number = typeof parsed.dbs === 'number' && parsed.dbs > 0
+      ? Math.floor(parsed.dbs) : 0;
+    const report: PurgeReport = { origin: origin, caches: caches, dbs: dbs };
+    return report;
+  } catch (err) {
+    return empty;
+  }
+}
+
+/**
+ * True when the purge ran on a document whose storage the wipe is expected to
+ * cover: a Muse origin, or an opaque/blank page (`about:blank` reports
+ * `'null'`, a torn-down renderer reports `''`). A real third-party origin
+ * means the account's IndexedDB/CacheStorage may NOT have been purged.
+ */
+export function isPurgeOriginCovered(origin: string): boolean {
+  if (origin.length === 0 || origin === 'null' || origin === 'about:blank') {
+    return true;
+  }
+  return isAllowedMuseHost(origin);
 }
 
 /**
@@ -470,7 +534,21 @@ export class SessionIsolator implements ISessionIsolator {
       const token: string = newPurgeToken();
       try {
         const report: string = await runJs(buildIndexedDbAndCachePurgeScript(token));
-        this.logger.info(TAG, 'storage purge report: ' + report);
+        // P1-4: report WHICH origin the page-context purge ran on. The native
+        // cookie / WebStorage / cache wipe below runs UNCONDITIONALLY — a
+        // non-Muse origin means the page half may have missed the account's
+        // IndexedDB/CacheStorage, so it is logged loudly instead of being
+        // silently assumed clean. about:blank / opaque origins are expected
+        // when a valid account switch happens behind a closed gate.
+        const parsed: PurgeReport = parsePurgeReport(report);
+        if (!isPurgeOriginCovered(parsed.origin)) {
+          this.logger.warn(TAG, 'storage purge ran on a non-Muse origin ('
+            + this.describeOrigin(parsed.origin) + '); page-context caches='
+            + parsed.caches.toString() + ' dbs=' + parsed.dbs.toString());
+        } else {
+          this.logger.info(TAG, 'storage purge report: origin=' + this.describeOrigin(parsed.origin)
+            + ' caches=' + parsed.caches.toString() + ' dbs=' + parsed.dbs.toString());
+        }
         await this.awaitPurgeCompletion(runJs, token);
       } catch (err) {
         // A hostile/broken page must never block the cookie/WebStorage wipe.
@@ -553,21 +631,56 @@ export class SessionIsolator implements ISessionIsolator {
     });
   }
 
+  /**
+   * Host-only description of a purge origin for logs: never the full URL,
+   * query or credentials. Opaque/blank origins are named literally.
+   */
+  private describeOrigin(origin: string): string {
+    if (origin.length === 0) {
+      return '<unknown>';
+    }
+    if (origin === 'null') {
+      return '<opaque>';
+    }
+    if (origin === 'about:blank') {
+      return 'about:blank';
+    }
+    if (!isAllowedMuseHost(origin)) {
+      return '<non-muse>';
+    }
+    const rest: string = origin.substring('https://'.length);
+    const slash: number = rest.indexOf('/');
+    return slash >= 0 ? rest.substring(0, slash) : rest;
+  }
+
   async restoreProfileSession(profileId: string): Promise<ProfileVaultPayload | null> {
     const payload: ProfileVaultPayload | null = await this.repo.loadVault(profileId);
     if (payload === null) {
       this.logger.info(TAG, 'no vault for profile ' + profileId + ' (fresh session)');
       return null;
     }
-    try {
-      for (let i = 0; i < payload.cookies.length; i++) {
+    // P2-14: ONE malformed cookie (bad domain / rejected attribute) must never
+    // abort restoring the rest of the account's cookies. Each config call is
+    // isolated; failures are counted and logged numerically (never values).
+    let failures: number = 0;
+    for (let i = 0; i < payload.cookies.length; i++) {
+      try {
         const item: FormattedCookie = formatCookieForRestore(payload.cookies[i]);
         // (url, header, incognito=false, includeHttpOnly=true) — API 14+ overload.
         webview.WebCookieManager.configCookieSync(item.url, item.header, false, true);
+      } catch (err) {
+        failures++;
       }
+    }
+    // ALWAYS persist whatever was accepted, even after per-cookie failures.
+    try {
       webview.WebCookieManager.saveCookieSync();
     } catch (err) {
-      this.logger.error(TAG, 'cookie restore failed: ' + JSON.stringify(err));
+      this.logger.error(TAG, 'cookie save failed after restore');
+    }
+    if (failures > 0) {
+      this.logger.warn(TAG, 'cookie restore: ' + failures.toString() + ' of '
+        + payload.cookies.length.toString() + ' cookies rejected');
     }
     this.logger.info(TAG, 'restored profile ' + profileId
       + ' cookies=' + payload.cookies.length.toString());

@@ -43,12 +43,16 @@ import {
   sanitizePersistedLastUrl
 } from '../main/ets/profiles/ProfileRepository';
 import {
+  buildIndexedDbAndCachePurgeScript,
   buildStorageCaptureJs,
   buildStorageRestoreGuardKey,
   buildStorageRestoreScript,
   formatCookieForRestore,
   FormattedCookie,
-  parseStorageCaptureJson
+  isPurgeOriginCovered,
+  parsePurgeReport,
+  parseStorageCaptureJson,
+  PurgeReport
 } from '../main/ets/profiles/SessionIsolator';
 
 /** Builds a complete fingerprint from a preset + overrides. */
@@ -707,6 +711,50 @@ export default function profilesFingerprintTest() {
         capturedAt: 778
       };
       expect(buildStorageRestoreGuardKey(snapB) === guardKey).assertFalse();
+    });
+
+    // ---------- P1-4: origin-aware IndexedDB / CacheStorage purge report ----------
+
+    it('purgeScriptReportsOrigin', 0, () => {
+      const js: string = buildIndexedDbAndCachePurgeScript('tok-1');
+      // The script captures location.origin and includes it in the report.
+      expect(js.indexOf('location.origin')).assertLargerOrEqual(0);
+      expect(js.indexOf('origin:ORIGIN')).assertLargerOrEqual(0);
+      // The watchdog/error fallbacks also carry an origin field (never throws).
+      expect(js.indexOf('origin:""')).assertLargerOrEqual(0);
+    });
+
+    it('parsePurgeReport_parsesOriginAndCounts', 0, () => {
+      const report: PurgeReport = parsePurgeReport(
+        '{"caches":3,"dbs":2,"localStorage":true,"sessionStorage":true,'
+          + '"origin":"https://muse.ai"}');
+      expect(report.origin).assertEqual('https://muse.ai');
+      expect(report.caches).assertEqual(3);
+      expect(report.dbs).assertEqual(2);
+      // runJavaScript may wrap the JSON string in quotes.
+      const quoted: PurgeReport = parsePurgeReport(
+        '"{\\"caches\\":1,\\"dbs\\":0,\\"origin\\":\\"https://app.muse.ai\\"}"');
+      expect(quoted.origin).assertEqual('https://app.muse.ai');
+      expect(quoted.caches).assertEqual(1);
+      // Malformed / empty input degrades to a safe empty report.
+      expect(parsePurgeReport('{}').origin).assertEqual('');
+      expect(parsePurgeReport('not json').origin).assertEqual('');
+      expect(parsePurgeReport('').origin).assertEqual('');
+    });
+
+    it('purgeOriginCoverage_acceptsMuseAndOpaqueRejectsThirdParty', 0, () => {
+      // Muse origins and opaque/blank pages are expected (valid closed-gate
+      // account switch from about:blank).
+      expect(isPurgeOriginCovered('https://muse.ai')).assertTrue();
+      expect(isPurgeOriginCovered('https://app.muse.ai')).assertTrue();
+      expect(isPurgeOriginCovered('null')).assertTrue();
+      expect(isPurgeOriginCovered('about:blank')).assertTrue();
+      expect(isPurgeOriginCovered('')).assertTrue();
+      // A real third-party origin means the page purge may have missed the
+      // account's IndexedDB/CacheStorage.
+      expect(isPurgeOriginCovered('https://evil.example')).assertFalse();
+      expect(isPurgeOriginCovered('https://muse.ai.evil.example')).assertFalse();
+      expect(isPurgeOriginCovered('http://muse.ai')).assertFalse();
     });
 
     // ---------- legacy fingerprint backfill ----------

@@ -145,8 +145,10 @@ export default function privacyIsolationTest() {
       it('alwaysResolvesNeverThrowsAndIsBounded', 0, () => {
         const js: string = buildIndexedDbAndCachePurgeScript();
         expect(js.indexOf('new Promise(function(resolve)')).assertLargerOrEqual(0);
-        expect(js.indexOf('resolve(JSON.stringify({caches:CACHES,dbs:DBS,localStorage:LS,sessionStorage:SS}))'))
-          .assertLargerOrEqual(0);
+        // P1-4: the report carries the purge document's origin so the native
+        // side can prove WHICH page the page-context wipe actually ran on.
+        expect(js.indexOf('resolve(JSON.stringify({caches:CACHES,dbs:DBS,localStorage:LS,'
+          + 'sessionStorage:SS,origin:ORIGIN}))')).assertLargerOrEqual(0);
         expect(js.indexOf('setTimeout(finish,4000)')).assertLargerOrEqual(0);
         expect(js.indexOf('clearTimeout(timer)')).assertLargerOrEqual(0);
         // A rejected store promise must never escape as an unhandled error.

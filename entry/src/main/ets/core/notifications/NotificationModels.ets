@@ -33,6 +33,37 @@ export interface NotificationPayload {
   silent: boolean;
   unreadCount: number;
   timestamp: number;
+  /**
+   * Real notification tag (`notify(title, body, tag)` / JSON `tag`).
+   * Optional so every pre-tag payload literal stays valid.
+   */
+  tag?: string;
+}
+
+/**
+ * Tag value the page bridge passes for a structured JSON payload
+ * (`museNotifyBridge.notifyPayload(json)` → `(json, '', '__payload__')`).
+ * It is a transport marker, NOT a real tag: using it as a throttle key would
+ * put every structured event of every session into one 1500 ms cooldown.
+ */
+export const NOTIFY_PAYLOAD_SENTINEL: string = '__payload__';
+
+/**
+ * Pure helper: the throttle tag for one event.
+ *
+ * A real `payload.tag` always wins. The structured-payload transport marker
+ * resolves to '' (no per-tag cooldown; the per-session cooldown still runs),
+ * while a genuine legacy callback tag is preserved verbatim.
+ */
+export function resolveNotificationThrottleTag(payload: NotificationPayload,
+  callbackTag: string): string {
+  if (payload.tag !== undefined && payload.tag.length > 0) {
+    return payload.tag;
+  }
+  if (callbackTag === NOTIFY_PAYLOAD_SENTINEL) {
+    return '';
+  }
+  return callbackTag;
 }
 
 /** Click-through routing record carried by the WantAgent parameters. */
@@ -581,6 +612,7 @@ interface BridgePayloadJson {
   silent?: boolean;
   unreadCount?: number;
   timestamp?: number;
+  tag?: string;
 }
 
 function normalizeKind(raw: string): NotificationKind {
@@ -658,7 +690,10 @@ export function parseBridgePayload(rawOrTitle: string, fallbackBody: string,
           silent: parsed.silent === true,
           unreadCount: readUnreadCount(parsed.unreadCount),
           timestamp: parsed.timestamp !== undefined && parsed.timestamp > 0
-            ? parsed.timestamp : Date.now()
+            ? parsed.timestamp : Date.now(),
+          // The shim may carry a REAL tag alongside the structured payload;
+          // preserving it keeps the per-tag throttle scoped to that thread.
+          tag: readStringOr(parsed.tag, '')
         };
         if (payload.eventId.length > 0) {
           return payload;
@@ -686,7 +721,10 @@ export function parseBridgePayload(rawOrTitle: string, fallbackBody: string,
     kind: 'chat',
     silent: false,
     unreadCount: 0,
-    timestamp: now
+    timestamp: now,
+    // The legacy triple's tag is a real tag: keep it on the payload so the
+    // throttle key survives even when the callback is replayed elsewhere.
+    tag: fallbackTag
   };
   return payload;
 }
@@ -851,14 +889,9 @@ export class NotificationThrottle {
   /** True when the event may be published; records it for dedup. */
   allow(tag: string, sessionId: string, eventId: string, nowMs: number): boolean {
     const id: string = eventId.trim();
-    if (id.length > 0) {
-      if (this.eventIds.indexOf(id) >= 0) {
-        return false;
-      }
-      this.eventIds.push(id);
-      if (this.eventIds.length > MAX_TRACKED_EVENT_IDS) {
-        this.eventIds.shift();
-      }
+    // P2-7: a replayed eventId is a hard duplicate…
+    if (id.length > 0 && this.eventIds.indexOf(id) >= 0) {
+      return false;
     }
     const tagKey: string = tag.trim();
     if (tagKey.length > 0) {
@@ -872,6 +905,15 @@ export class NotificationThrottle {
       const last: number | undefined = this.sessionLastAt.get(sessionKey);
       if (last !== undefined && nowMs - last < SESSION_COOLDOWN_MS) {
         return false;
+      }
+    }
+    // …but a cooldown rejection must NEVER poison the dedup ring: the id was
+    // not published, so it has to stay eligible once the cooldown expires.
+    // Only an ACCEPTED event is recorded, right before the true return.
+    if (id.length > 0) {
+      this.eventIds.push(id);
+      if (this.eventIds.length > MAX_TRACKED_EVENT_IDS) {
+        this.eventIds.shift();
       }
     }
     if (tagKey.length > 0) {
