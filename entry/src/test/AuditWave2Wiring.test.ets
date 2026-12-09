@@ -29,6 +29,20 @@
  *  - shouldPollLiveTraffic: the 5 s live traffic poll runs ONLY while the
  *    coordinator is alive, the page is visible, the Control Hub is open and
  *    the kernel is RUNNING (Iteration 24A).
+ *  - resolveManualDirectDisable: P1-12 — 关闭代理 records intentional DIRECT
+ *    ONLY after disable() was admitted AND the runtime reached IDLE; a busy
+ *    rejection keeps the fail-closed requirement armed.
+ *  - isSubscriptionCacheFallback / formatSubscriptionRefreshToast: P2-19 —
+ *    `ok + error` is a kept local cache, never a fresh "订阅已更新".
+ *  - summarizeBatchResults (fresh-succeeded pin): P2-19 — cache fallbacks are
+ *    excluded from the 已刷新 X/N count used by the batch toast.
+ *  - modeSwitchApplied / formatConfigSavedToast /
+ *    formatSubscriptionActivatedToast: P2-21 — a busy-rejected setMode() or a
+ *    failed restart must surface "未完成", never a live success.
+ *  - shouldFallbackEnableOnRetry: P2-22 — 重试连接 always re-acquires an exit
+ *    when automation decides KEEP.
+ *  - mapPurityNamesToPlain: P2-24 — chained screening scores are keyed by the
+ *    plain NodeExplorer row names.
  *
  * Pure logic only: no Kit API, no device, no network.
  *
@@ -57,17 +71,31 @@ import {
   chainSecretFieldFor,
   ChainSecretField,
   ChainSecretSavePlan,
+  formatConfigSavedToast,
+  formatSubscriptionActivatedToast,
+  formatSubscriptionRefreshToast,
   isChainedProbeEligible,
   isOAuthPopupTarget,
+  isSubscriptionCacheFallback,
+  ManualDirectDisableOutcome,
   ManualProxyRequirement,
+  mapPurityNamesToPlain,
+  modeSwitchApplied,
   MUSE_IDLE_PREFETCH_ROUTES,
   normalizeLandingUsername,
   planChainSecretSave,
   planIdlePrefetchRoutes,
+  resolveManualDirectDisable,
   resolveManualProxyRequirement,
+  shouldFallbackEnableOnRetry,
   stringArraysEqual,
   transitionKeepsProxyRequired
 } from '../main/ets/app/CoordinatorHelpers';
+import {
+  BatchRefreshSummary,
+  summarizeBatchResults,
+  SubscriptionOpResult
+} from '../main/ets/proxy/subscription/Subscriptions';
 import { computeProxyGateView, ProxyGateView } from '../main/ets/proxy/core/ProxyRecoveryPolicy';
 import { composeFallbackOrder, FallbackRow } from '../main/ets/proxy/chain/FallbackComposer';
 import {
@@ -597,6 +625,197 @@ export default function auditWave2WiringTest() {
         expect(shouldPollLiveTraffic(false, true, true, ProxyRuntimeState.STOPPING))
           .assertFalse();
         expect(shouldPollLiveTraffic(false, true, true, ProxyRuntimeState.ERROR)).assertFalse();
+      });
+    });
+
+    // ----------------------------------------------------------------------
+    // audit-1 P1-12: 关闭代理 may only record intentional DIRECT after IDLE.
+    // ----------------------------------------------------------------------
+
+    describe('manualDirectDisableOutcome', () => {
+      it('commitsOnlyAfterDisableReachedIdle', 0, () => {
+        const idle: ManualDirectDisableOutcome =
+          resolveManualDirectDisable(ProxyRuntimeState.IDLE, false);
+        expect(idle.commitDirectIntent).assertTrue();
+        expect(idle.proxyRequired).assertFalse();
+        expect(idle.toast).assertEqual('');
+      });
+
+      it('keepsTheGateArmedForEveryNonIdleOutcome', 0, () => {
+        // disable() may be rejected (busy) or fail to stop the kernel: the
+        // tunnel can still be live, so DIRECT intent must never be recorded.
+        const running: ManualDirectDisableOutcome =
+          resolveManualDirectDisable(ProxyRuntimeState.RUNNING, false);
+        expect(running.commitDirectIntent).assertFalse();
+        expect(running.proxyRequired).assertTrue();
+        expect(running.toast.length > 0).assertTrue();
+        const error: ManualDirectDisableOutcome =
+          resolveManualDirectDisable(ProxyRuntimeState.ERROR, false);
+        expect(error.commitDirectIntent).assertFalse();
+        expect(error.proxyRequired).assertTrue();
+        const stopping: ManualDirectDisableOutcome =
+          resolveManualDirectDisable(ProxyRuntimeState.STOPPING, false);
+        expect(stopping.commitDirectIntent).assertFalse();
+        const starting: ManualDirectDisableOutcome =
+          resolveManualDirectDisable(ProxyRuntimeState.STARTING, false);
+        expect(starting.commitDirectIntent).assertFalse();
+      });
+
+      it('treatsABusyRejectionAsNotAppliedEvenWhenIdle', 0, () => {
+        // A concurrent enable owns the kernel: disable() was rejected, so an
+        // IDLE-looking snapshot must not become a user DIRECT intent.
+        const busy: ManualDirectDisableOutcome =
+          resolveManualDirectDisable(ProxyRuntimeState.IDLE, true);
+        expect(busy.commitDirectIntent).assertFalse();
+        expect(busy.proxyRequired).assertTrue();
+        expect(busy.toast.length > 0).assertTrue();
+      });
+    });
+
+    // ----------------------------------------------------------------------
+    // audit-1 P2-19: cache-fallback refreshes are NOT fresh updates.
+    // ----------------------------------------------------------------------
+
+    describe('subscriptionRefreshReporting', () => {
+      it('classifiesCacheFallbackAsNotUpdated', 0, () => {
+        expect(isSubscriptionCacheFallback(true,
+          'fetch failed, using local cache (HTTP 500)')).assertTrue();
+        expect(isSubscriptionCacheFallback(true, '')).assertFalse();
+        expect(isSubscriptionCacheFallback(true, '   ')).assertFalse();
+        expect(isSubscriptionCacheFallback(false, 'fetch failed')).assertFalse();
+      });
+
+      it('neverClaimsAnUpdateForACacheFallback', 0, () => {
+        const cache: string = formatSubscriptionRefreshToast(true,
+          'fetch failed, using local cache (HTTP 500)');
+        expect(cache.indexOf('已保留本地缓存') >= 0).assertTrue();
+        expect(cache.indexOf('订阅已更新') < 0).assertTrue();
+        expect(cache.indexOf('HTTP 500') >= 0).assertTrue();
+        expect(formatSubscriptionRefreshToast(true, '')).assertEqual('订阅已更新');
+        const hard: string = formatSubscriptionRefreshToast(false, 'timeout');
+        expect(hard.indexOf('订阅更新失败') >= 0).assertTrue();
+        expect(hard.indexOf('timeout') >= 0).assertTrue();
+        expect(formatSubscriptionRefreshToast(false, '').indexOf('未知错误') >= 0)
+          .assertTrue();
+      });
+
+      it('excludesCacheFallbacksFromTheBatchFreshCount', 0, () => {
+        const fallback: SubscriptionOpResult = {
+          ok: true,
+          error: 'fetch failed, using local cache (HTTP 500)'
+        };
+        const hardFail: SubscriptionOpResult = { ok: false, error: 'HTTP 500' };
+        const fresh: SubscriptionOpResult = { ok: true };
+        const summary: BatchRefreshSummary =
+          summarizeBatchResults(['a', 'b', 'c'], [fallback, hardFail, fresh]);
+        expect(summary.total).assertEqual(3);
+        // ONLY the genuinely fresh provider counts as succeeded; the cache
+        // fallback must never inflate a 已刷新全部 N 个订阅 message.
+        expect(summary.succeeded).assertEqual(1);
+        expect(summary.failed).assertEqual(2);
+        expect(summary.failedNames.length).assertEqual(2);
+        const allFallback: BatchRefreshSummary =
+          summarizeBatchResults(['a', 'b'], [fallback, fallback]);
+        expect(allFallback.succeeded).assertEqual(0);
+        expect(allFallback.failed).assertEqual(2);
+      });
+    });
+
+    // ----------------------------------------------------------------------
+    // audit-1 P2-21: persist success must not masquerade as live success.
+    // ----------------------------------------------------------------------
+
+    describe('modeSwitchApplied', () => {
+      it('reportsBusyRejectionsAndRestartFailuresAsUnapplied', 0, () => {
+        // A changed mode is rejected outright while another op owns the kernel.
+        expect(modeSwitchApplied(ProxyMode.STANDARD, ProxyMode.CHAINED, true, true,
+          ProxyRuntimeState.RUNNING)).assertFalse();
+        // A failed internal restart reverts the mode and leaves the runtime
+        // ERROR (or STARTING while unwinding).
+        expect(modeSwitchApplied(ProxyMode.STANDARD, ProxyMode.CHAINED, false, true,
+          ProxyRuntimeState.ERROR)).assertFalse();
+        expect(modeSwitchApplied(ProxyMode.STANDARD, ProxyMode.CHAINED, false, true,
+          ProxyRuntimeState.STARTING)).assertFalse();
+      });
+
+      it('reportsGenuineModeChangesAsApplied', 0, () => {
+        expect(modeSwitchApplied(ProxyMode.STANDARD, ProxyMode.CHAINED, false, true,
+          ProxyRuntimeState.RUNNING)).assertTrue();
+        // Idle mode changes persist without a restart.
+        expect(modeSwitchApplied(ProxyMode.STANDARD, ProxyMode.CHAINED, false, false,
+          ProxyRuntimeState.IDLE)).assertTrue();
+        // Same-mode saves never depend on the busy flag: setMode() no-ops
+        // BEFORE its busy check, and no live switch is required.
+        expect(modeSwitchApplied(ProxyMode.CHAINED, ProxyMode.CHAINED, true, true,
+          ProxyRuntimeState.RUNNING)).assertTrue();
+      });
+
+      it('toastsHonestlyWhenTheLiveSwitchDidNotComplete', 0, () => {
+        expect(formatConfigSavedToast('链式配置', true, true))
+          .assertEqual('链式配置已保存');
+        const busy: string = formatConfigSavedToast('链式配置', false, true);
+        expect(busy.indexOf('已保存') >= 0).assertTrue();
+        expect(busy.indexOf('未完成') >= 0).assertTrue();
+        const restart: string = formatConfigSavedToast('筛选配置', true, false);
+        expect(restart.indexOf('已保存') >= 0).assertTrue();
+        expect(restart.indexOf('未完成') >= 0).assertTrue();
+        expect(formatSubscriptionActivatedToast(true)).assertEqual('已切换当前订阅');
+        const activation: string = formatSubscriptionActivatedToast(false);
+        expect(activation.indexOf('已切换当前订阅') >= 0).assertTrue();
+        expect(activation.indexOf('未完成') >= 0).assertTrue();
+      });
+    });
+
+    // ----------------------------------------------------------------------
+    // audit-1 P2-22: 重试连接 must always attempt a real acquisition.
+    // ----------------------------------------------------------------------
+
+    describe('retryProxyGateFallback', () => {
+      it('alwaysRetriesWhenArmedAndNotRunning', 0, () => {
+        // automation KEEP (the default Wi-Fi action) leaves the dead runtime
+        // untouched: the explicit retry must still call enable().
+        expect(shouldFallbackEnableOnRetry(true, ProxyRuntimeState.ERROR)).assertTrue();
+        expect(shouldFallbackEnableOnRetry(true, ProxyRuntimeState.IDLE)).assertTrue();
+        expect(shouldFallbackEnableOnRetry(true, ProxyRuntimeState.STARTING)).assertTrue();
+        expect(shouldFallbackEnableOnRetry(true, ProxyRuntimeState.STOPPING)).assertTrue();
+      });
+
+      it('neverFightsAHealthyOrIntentionalDirectRuntime', 0, () => {
+        expect(shouldFallbackEnableOnRetry(true, ProxyRuntimeState.RUNNING)).assertFalse();
+        expect(shouldFallbackEnableOnRetry(false, ProxyRuntimeState.ERROR)).assertFalse();
+        expect(shouldFallbackEnableOnRetry(false, ProxyRuntimeState.IDLE)).assertFalse();
+      });
+    });
+
+    // ----------------------------------------------------------------------
+    // audit-1 P2-24: chained purity scores are keyed by PLAIN row names.
+    // ----------------------------------------------------------------------
+
+    describe('purityPlainNameMapping', () => {
+      it('mapsChainedVerdictsBackToPlainRows', 0, () => {
+        const plain: Map<string, string> = new Map<string, string>();
+        plain.set('落地出口 | AirportA | JP-01', 'JP-01');
+        plain.set('落地出口 | AirportB | US-02', 'US-02');
+        const names: Array<string> = mapPurityNamesToPlain([
+          '落地出口 | AirportA | JP-01',
+          '落地出口 | AirportB | US-02'
+        ], plain);
+        expect(names.length).assertEqual(2);
+        expect(names[0]).assertEqual('JP-01');
+        expect(names[1]).assertEqual('US-02');
+      });
+
+      it('keepsUnresolvedNamesFailClosed', 0, () => {
+        // An unmapped chain keeps its own key: the chip simply stays hidden
+        // instead of lighting up an unrelated plain row.
+        const empty: Map<string, string> = new Map<string, string>();
+        const names: Array<string> =
+          mapPurityNamesToPlain(['落地出口 | AirportA | OFFLINE'], empty);
+        expect(names[0]).assertEqual('落地出口 | AirportA | OFFLINE');
+        const guarded: Map<string, string> = new Map<string, string>();
+        guarded.set('落地出口 | AirportA | JP-01', '');
+        expect(mapPurityNamesToPlain(['落地出口 | AirportA | JP-01'], guarded)[0])
+          .assertEqual('落地出口 | AirportA | JP-01');
       });
     });
   });

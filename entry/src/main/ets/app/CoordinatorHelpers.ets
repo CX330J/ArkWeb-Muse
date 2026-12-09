@@ -315,6 +315,139 @@ export function transitionKeepsProxyRequired(mode: ProxyMode,
   return mode !== ProxyMode.DIRECT && !manualDirectIntent;
 }
 
+// --------------------------------------------------------------------------
+// audit-wave-2 coordinator lifecycle decisions (pure)
+// --------------------------------------------------------------------------
+
+/** P1-12: outcome of a user-requested 关闭代理 after disable() settled. */
+export interface ManualDirectDisableOutcome {
+  /** True only when disable() was admitted AND drove the runtime to IDLE. */
+  commitDirectIntent: boolean;
+  /** Fail-closed policy flag the coordinator publishes after the attempt. */
+  proxyRequired: boolean;
+  /** Honest busy/failure toast; empty when the disable completed. */
+  toast: string;
+}
+
+/**
+ * P1-12: `toggleProxy(false)` may record "manual direct" ONLY after the
+ * runtime really reached IDLE. A busy rejection (`busyBefore === true`) can
+ * leave an IDLE-looking snapshot that a concurrent enable is about to start,
+ * so busy is disqualifying even when the state happens to read IDLE. Every
+ * other non-IDLE state means the tunnel may still be live: the intent is NOT
+ * recorded and the fail-closed requirement stays armed.
+ */
+export function resolveManualDirectDisable(state: ProxyRuntimeState,
+  busyBefore: boolean): ManualDirectDisableOutcome {
+  if (!busyBefore && state === ProxyRuntimeState.IDLE) {
+    const committed: ManualDirectDisableOutcome = {
+      commitDirectIntent: true,
+      proxyRequired: false,
+      toast: ''
+    };
+    return committed;
+  }
+  const rejected: ManualDirectDisableOutcome = {
+    commitDirectIntent: false,
+    proxyRequired: true,
+    toast: '代理关闭未完成，请稍后再试'
+  };
+  return rejected;
+}
+
+/**
+ * P2-21: `ProxyManager.setMode()` is void, so the coordinator must infer
+ * whether the requested mode really took effect:
+ *  - the same mode is a no-op success (setMode() returns before its busy check);
+ *  - a busy rejection leaves the old live mode untouched;
+ *  - a failed internal restart REVERTS the mode, and a runtime that left
+ *    RUNNING is the observable signal.
+ */
+export function modeSwitchApplied(previousMode: ProxyMode, nextMode: ProxyMode,
+  busyBefore: boolean, wasRunning: boolean, stateAfter: ProxyRuntimeState): boolean {
+  if (previousMode === nextMode) {
+    return true;
+  }
+  if (busyBefore) {
+    return false;
+  }
+  return !wasRunning || stateAfter === ProxyRuntimeState.RUNNING;
+}
+
+/**
+ * P2-21: honest save toast. The config IS persisted either way; only the live
+ * kernel switch/restart may have been refused (busy) or failed.
+ */
+export function formatConfigSavedToast(label: string, modeApplied: boolean,
+  restarted: boolean): string {
+  if (modeApplied && restarted) {
+    return label + '已保存';
+  }
+  return label + '已保存，但内核切换/重启未完成（请稍后重试）';
+}
+
+/** P2-21: honest subscription-activation toast (the switch itself persisted). */
+export function formatSubscriptionActivatedToast(restarted: boolean): string {
+  return restarted ? '已切换当前订阅'
+    : '已切换当前订阅，但内核重启未完成（请稍后重试）';
+}
+
+/**
+ * P2-22: 重试连接 must ALWAYS attempt a real acquisition. After automation
+ * evaluates (its default KEEP action leaves a dead/idle runtime untouched),
+ * fall back to enable() while the requirement is still armed and nothing is
+ * RUNNING.
+ */
+export function shouldFallbackEnableOnRetry(proxyRequired: boolean,
+  state: ProxyRuntimeState): boolean {
+  return proxyRequired && state !== ProxyRuntimeState.RUNNING;
+}
+
+/**
+ * P2-19: Subscriptions returns `ok: true` WITH an error when the provider
+ * fetch failed and the last-known-good local cache was kept. That is NOT a
+ * fresh update and must never be reported as one.
+ */
+export function isSubscriptionCacheFallback(ok: boolean, errorText: string): boolean {
+  return ok && errorText.trim().length > 0;
+}
+
+/**
+ * P2-19: honest single-subscription refresh toast. `errorText` must already
+ * be URL-redacted by the caller (it may embed a provider URL/token).
+ */
+export function formatSubscriptionRefreshToast(ok: boolean, errorText: string): string {
+  const detail: string = errorText.trim().length > 0 ? errorText.trim() : '未知错误';
+  if (!ok) {
+    return '订阅更新失败：' + detail;
+  }
+  if (isSubscriptionCacheFallback(ok, errorText)) {
+    return '已保留本地缓存（更新失败：' + detail + '）';
+  }
+  return '订阅已更新';
+}
+
+/**
+ * P2-24: CHAINED screening verdicts carry structured chain names
+ * (`落地出口 | 机场 | 标签`) while NodeExplorer rows are keyed by PLAIN node
+ * names. Map every verdict through the coordinator-resolved chain→plain
+ * table; an unresolved name keeps its own key so the chip stays hidden
+ * instead of lighting up an unrelated row.
+ */
+export function mapPurityNamesToPlain(evaluatedNames: Array<string>,
+  plainNameByChain: Map<string, string>): Array<string> {
+  const out: Array<string> = [];
+  for (let i = 0; i < evaluatedNames.length; i++) {
+    const mapped: string | undefined = plainNameByChain.get(evaluatedNames[i]);
+    if (mapped !== undefined && mapped.length > 0) {
+      out.push(mapped);
+    } else {
+      out.push(evaluatedNames[i]);
+    }
+  }
+  return out;
+}
+
 /**
  * P1-APP-2: a plain NodeExplorer row may only be single-probed while it is a
  * member of the LIVE chained pool. Unknown pool state (no live names yet) is

@@ -195,16 +195,25 @@ import {
   countPositiveDelays,
   DelayBatchCollector,
   formatBatchPingSummary,
+  formatConfigSavedToast,
+  formatSubscriptionActivatedToast,
+  formatSubscriptionRefreshToast,
   isChainedProbeEligible,
+  isSubscriptionCacheFallback,
+  ManualDirectDisableOutcome,
   ManualProxyRequirement,
+  mapPurityNamesToPlain,
+  modeSwitchApplied,
   normalizeLandingUsername,
   NotificationProfileResolution,
   planChainSecretSave,
   planIdlePrefetchRoutes,
+  resolveManualDirectDisable,
   resolveManualProxyRequirement,
   resolveNotificationTargetProfile,
   reuseOrRebuildNodeList,
   runBoundedBatch,
+  shouldFallbackEnableOnRetry,
   shouldPublishWhileHubHidden,
   stabilizeNames,
   stabilizeSubscriptions,
@@ -1746,16 +1755,21 @@ export class AppCoordinator {
     this.publish();
     try {
       if (this.automationConfig.enabled) {
-        await this.proxyManager.applyAutomationNow();
-        // P2-22: automation may decide KEEP (no rule change) and therefore
-        // leave a dead/idle runtime untouched. When a proxy is still required
-        // but nothing is RUNNING, fall back to a direct enable() so 重试连接
-        // actually re-acquires an exit instead of spinning on a closed gate.
-        if (this.proxyRequired &&
-          this.proxyManager.getSnapshot().state !== ProxyRuntimeState.RUNNING) {
-          await this.proxyManager.enable();
+        try {
+          await this.proxyManager.applyAutomationNow();
+        } catch (err) {
+          // A failed automation pass must not swallow the explicit retry: the
+          // enable() fallback below still re-acquires a verified exit.
+          CoreServices.logger.warn(TAG,
+            'proxy gate retry automation failed: ' + this.errText(err));
         }
-      } else {
+      }
+      // P2-22: automation may decide KEEP (the default Wi-Fi action) and
+      // therefore leave a dead/idle runtime untouched. When the proxy is
+      // still required but nothing is RUNNING, fall back to a direct enable()
+      // so 重试连接 ALWAYS triggers a real recovery attempt.
+      if (shouldFallbackEnableOnRetry(this.proxyRequired,
+        this.proxyManager.getSnapshot().state)) {
         await this.proxyManager.enable();
       }
     } catch (err) {
@@ -2823,8 +2837,10 @@ export class AppCoordinator {
 
   async toggleProxy(enable: boolean): Promise<void> {
     // Enabling closes the gate IMMEDIATELY, so ArkWeb can never connect while
-    // the async boot runs. Disabling only becomes the intentional-DIRECT path
-    // once disable() has actually driven the runtime to IDLE (P1-12).
+    // the async boot runs. Disabling NEVER changes the policy up front: the
+    // fail-closed requirement stays armed until disable() has actually driven
+    // the runtime to IDLE (P1-12).
+    let busyBefore: boolean = false;
     if (enable) {
       this.manualDirectIntent = false;
       this.manualDirectNetworkKey = '';
@@ -2844,15 +2860,11 @@ export class AppCoordinator {
       this.proxyGateError = '';
       this.publish();
     } else {
-      // P1-12: do NOT open the gate optimistically here. disable() can be
-      // REJECTED (kernel busy) and the tunnel would still be live; claiming
-      // intentional DIRECT then would let ArkWeb bypass a still-running proxy.
-      // The gate is opened below ONLY after the runtime actually reaches IDLE.
-      this.proxyRequired = false;
-      this.proxyGateReady = false;
-      this.proxyGateStatusText = '正在关闭代理…';
-      this.proxyGateError = '';
-      this.publish();
+      // P1-12: sample `busy` synchronously before disable() is entered. The
+      // manager checks the same flag before its first await, so this exactly
+      // identifies a busy rejection — which may leave an IDLE-looking runtime
+      // that a concurrent enable is about to start.
+      busyBefore = this.proxyManager.isBusy();
     }
     let ok: boolean = true;
     if (enable) {
@@ -2861,24 +2873,26 @@ export class AppCoordinator {
       await this.proxyManager.disable();
     }
     this.refreshProxyData();
-    if (!enable && this.proxyManager.getSnapshot().state !== ProxyRuntimeState.IDLE) {
-      // disable() was rejected (busy) or failed: the proxy may still be live.
-      // Revert the optimistic intent and keep the fail-closed gate SHUT.
-      this.manualDirectIntent = false;
-      this.manualDirectNetworkKey = '';
-      this.proxyRequired = true;
-      this.syncProxyRequirementFromRuntime();
-      this.refreshGateView();
-      this.syncBackgroundKeeper(this.proxySnapshot.state);
-      this.publish();
-      this.toast('代理正在切换中，请稍后再试');
-      return;
-    }
     if (!enable) {
-      // The runtime is genuinely IDLE: this is the intentional DIRECT path.
+      // P1-12: intentional DIRECT is committed ONLY after disable() was
+      // admitted AND the runtime genuinely reached IDLE. A busy rejection or
+      // a failed stop keeps the requirement armed and shows an honest toast.
+      const outcome: ManualDirectDisableOutcome =
+        resolveManualDirectDisable(this.proxySnapshot.state, busyBefore);
+      if (!outcome.commitDirectIntent) {
+        this.manualDirectIntent = false;
+        this.manualDirectNetworkKey = '';
+        this.proxyRequired = outcome.proxyRequired;
+        this.syncProxyRequirementFromRuntime();
+        this.refreshGateView();
+        this.syncBackgroundKeeper(this.proxySnapshot.state);
+        this.publish();
+        this.toast(outcome.toast);
+        return;
+      }
       this.manualDirectIntent = true;
       this.manualDirectNetworkKey = this.networkEnv.networkKey;
-      this.proxyRequired = false;
+      this.proxyRequired = outcome.proxyRequired;
     }
     this.syncProxyRequirementFromRuntime();
     this.refreshGateView();
@@ -3232,18 +3246,18 @@ export class AppCoordinator {
     this.proxyManager.ensureCoreLoaded();
     const result: SubscriptionOpResult = await subs.refreshSubscription(id);
     this.refreshProxyData();
-    // P2-19: `ok` with an error means the fetch failed and the last-known-good
-    // local cache was kept — the provider did NOT update. Never claim 已更新.
-    const cacheFallback: boolean = result.ok && result.error !== undefined
-      && result.error.length > 0;
+    // P2-19: `ok` with an error means the provider fetch failed and the
+    // last-known-good local cache was kept — the provider did NOT update.
+    // Never claim 已更新, and never reload the kernel for a cache fallback.
+    const errorText: string = result.error !== undefined ? result.error : '';
+    const cacheFallback: boolean = isSubscriptionCacheFallback(result.ok, errorText);
     if (result.ok && !cacheFallback) {
       // The merged pool changes even when a NON-active provider is refreshed,
       // so the live kernel must reload for any successful refresh.
       this.notifyPoolChangedSafe();
     }
-    this.toast(cacheFallback ? '刷新失败，继续使用本地缓存'
-      : (result.ok ? '订阅已更新' : '订阅更新失败：'
-        + redactUrlSecrets(result.error !== undefined ? result.error : '未知错误')));
+    // The error may embed a provider URL / token: redact before the toast.
+    this.toast(formatSubscriptionRefreshToast(result.ok, redactUrlSecrets(errorText)));
     this.publish();
   }
 
@@ -3269,13 +3283,12 @@ export class AppCoordinator {
         // requires a live kernel reload.
         this.notifyPoolChangedSafe();
       }
-      // P2-19: every provider served the local cache fallback (fetch failed,
-      // nothing updated) — say so instead of the neutral 刷新失败 wording that
-      // hides WHY nothing changed.
-      const allCacheFallback: boolean = summary.total > 0 && summary.succeeded === 0
-        && summary.failed === summary.total;
-      this.toast(allCacheFallback ? '刷新失败，继续使用本地缓存'
-        : formatBatchRefreshSummary(summary.succeeded, summary.total));
+      // P2-19: `summary.succeeded` counts ONLY fresh provider updates —
+      // summarizeBatchResults() already classifies every `ok + error` cache
+      // fallback as failed, so 已刷新全部 N 个订阅 can never be claimed for a
+      // stale cache. A zero-success round stays the neutral 订阅刷新失败 (the
+      // summary cannot prove that a cache exists for every provider).
+      this.toast(formatBatchRefreshSummary(summary.succeeded, summary.total));
       this.publish();
       return;
     }
@@ -3293,9 +3306,11 @@ export class AppCoordinator {
     await subs.setActive(id);
     await subs.getActiveData();
     this.refreshProxyData();
-    await this.restartIfRunning();
+    // P2-21: the switch IS persisted; only the live kernel reload can be
+    // refused (busy) or fail. Never toast a false live success.
+    const restarted: boolean = await this.restartIfRunning();
     this.refreshProxyData();
-    this.toast('已切换当前订阅');
+    this.toast(formatSubscriptionActivatedToast(restarted));
     this.publish();
   }
 
@@ -3622,22 +3637,19 @@ export class AppCoordinator {
       const nextMode: ProxyMode = next.enabled ? ProxyMode.CHAINED : ProxyMode.STANDARD;
       // P2-21: the facade's setMode() is void and SILENTLY refuses while
       // another lifecycle op owns the kernel (it also reverts an internal
-      // restart failure). Snapshot the busy flag first so a refused switch is
+      // restart failure). Snapshot busy first and inspect the post-call
+      // runtime state so both a refused switch and a failed restart are
       // reported honestly instead of a false 链式配置已保存.
       const busyBefore: boolean = this.proxyManager.isBusy();
       await this.proxyManager.setMode(nextMode);
-      const modeOk: boolean = !busyBefore;
+      const modeOk: boolean = modeSwitchApplied(previousMode, nextMode, busyBefore,
+        wasRunning, this.proxyManager.getSnapshot().state);
       let restarted: boolean = true;
       if (wasRunning && previousMode === nextMode && !unchanged) {
         restarted = await this.proxyManager.restartIfRunning();
       }
       this.refreshProxyData();
-      if (modeOk && restarted) {
-        this.toast('链式配置已保存');
-      } else {
-        // The config IS persisted, but the live pool still runs the old one.
-        this.toast('配置已保存，但代理正忙暂未生效，请稍后重启代理');
-      }
+      this.toast(formatConfigSavedToast('链式配置', modeOk, restarted));
     } catch (err) {
       this.chainError = '保存失败：' + this.errText(err);
       this.toast(this.chainError);
@@ -3760,24 +3772,33 @@ export class AppCoordinator {
         // P2-24: in CHAINED mode the report carries STRUCTURED chain names
         // (`落地出口 | 机场 | 标签`) while NodeExplorer rows are PLAIN node
         // names. Emitting the raw names produced purity chips / score sort
-        // that never lit up. Resolve each evaluated name back to its plain
-        // pool node name; names that cannot be resolved keep their own name.
+        // that never lit up. Resolve every evaluated chain back to its plain
+        // pool node through the shared lookup indexes, then let the pure
+        // mapper keep unresolved names unchanged (fail-safe: the chip stays
+        // hidden rather than lighting up an unrelated row).
         const chained: boolean = this.proxySnapshot.mode === ProxyMode.CHAINED;
         const indexes: NodeLookupIndexes | null = chained
           ? buildNodeLookupIndexes(this.proxyManager.getLoadedNodes()) : null;
-        const entries: Array<NodePurityEntry> = [];
+        const evaluatedNames: Array<string> = [];
+        const plainNameByChain: Map<string, string> = new Map<string, string>();
         for (let i = 0; i < report.evaluated.length; i++) {
           const evaluatedName: string = report.evaluated[i].node.name;
-          let plainName: string = evaluatedName;
-          if (indexes !== null) {
-            const front: ProxyNode | undefined = resolveFrontNodeForCandidate(evaluatedName,
-              indexes.byName, indexes.byAirportLabel, indexes.byLabel);
-            if (front !== undefined && front.name.length > 0) {
-              plainName = front.name;
-            }
+          evaluatedNames.push(evaluatedName);
+          if (indexes === null) {
+            continue;
           }
+          const front: ProxyNode | undefined = resolveFrontNodeForCandidate(evaluatedName,
+            indexes.byName, indexes.byAirportLabel, indexes.byLabel);
+          if (front !== undefined && front.name.length > 0) {
+            plainNameByChain.set(evaluatedName, front.name);
+          }
+        }
+        const purityNames: Array<string> =
+          mapPurityNamesToPlain(evaluatedNames, plainNameByChain);
+        const entries: Array<NodePurityEntry> = [];
+        for (let i = 0; i < purityNames.length; i++) {
           const entry: NodePurityEntry = {
-            nodeName: plainName,
+            nodeName: purityNames[i],
             compositeScore: report.evaluated[i].compositeScore
           };
           entries.push(entry);
@@ -3884,9 +3905,8 @@ export class AppCoordinator {
       // a RUNNING kernel embeds it at config-build time: apply it live.
       const restarted: boolean = await this.restartIfRunning();
       // P2-21: the filter IS persisted; only the live kernel reload may have
-      // been refused because another lifecycle op owns it.
-      this.toast(restarted ? '筛选配置已保存'
-        : '配置已保存，但代理正忙暂未生效，请稍后重启代理');
+      // been refused because another lifecycle op owns it (or failed).
+      this.toast(formatConfigSavedToast('筛选配置', true, restarted));
     } catch (err) {
       this.filterError = '保存失败：' + this.errText(err);
       this.toast(this.filterError);
