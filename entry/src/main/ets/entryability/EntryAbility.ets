@@ -65,6 +65,33 @@ const MAX_WANT_NUMBER: number = 2147483647;
  */
 export const APP_KEYBOARD_AVOID_MODE: KeyboardAvoidMode = KeyboardAvoidMode.RESIZE;
 
+/**
+ * Resolves the IME height (px) carried by an `avoidAreaChange` sample.
+ *
+ * HarmonyOS keeps updating the `AvoidAreaType.TYPE_KEYBOARD` bottom rect when
+ * the Huawei IME candidate bar / emoji panel grows or shrinks while the
+ * keyboard is already open, WITHOUT always re-firing `keyboardHeightChange`
+ * (Iteration 29A, Pura 80 API26 v12 sign-off). Both signals therefore feed
+ * `writeImeHeight`, whose unchanged-vp dedupe makes the duplicate a no-op and
+ * whose publish keeps the edge pill's 132vp IME clearance live at 120Hz.
+ *
+ * @param type avoid-area type of the sample.
+ * @param typeKeyboardValue the `AvoidAreaType.TYPE_KEYBOARD` enum value.
+ * @param bottomRectHeightPx sampled keyboard bottom-rect height in px.
+ * @returns the clamped (>= 0) keyboard height in px when the sample is the
+ *   keyboard area, or null for every other avoid-area type.
+ */
+export function resolveImeHeightFromAvoidArea(type: number, typeKeyboardValue: number,
+  bottomRectHeightPx: number): number | null {
+  if (type !== typeKeyboardValue) {
+    return null;
+  }
+  if (!Number.isFinite(bottomRectHeightPx) || bottomRectHeightPx < 0) {
+    return 0;
+  }
+  return bottomRectHeightPx;
+}
+
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | null = null;
   // Named callback members: window.off() only unregisters when handed the
@@ -575,6 +602,16 @@ export default class EntryAbility extends UIAbility {
         } else if (data.type === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) {
           if (data.area.bottomRect.height > 0) {
             this.writeBottomInset(data.area.bottomRect.height);
+          }
+        } else if (data.type === window.AvoidAreaType.TYPE_KEYBOARD) {
+          // Mid-session IME resizes (candidate bar / emoji panel) update this
+          // avoid area without always re-firing keyboardHeightChange. Publish
+          // through the same deduped writer: an unchanged height is a
+          // zero-cost no-op, a changed one glides the edge pill immediately.
+          const imeHeightPx: number | null = resolveImeHeightFromAvoidArea(
+            data.type, window.AvoidAreaType.TYPE_KEYBOARD, data.area.bottomRect.height);
+          if (imeHeightPx !== null) {
+            this.writeImeHeight(imeHeightPx);
           }
         }
       };

@@ -64,6 +64,7 @@ import {
 } from '../main/ets/proxy/core/ProxyManager';
 import { buildChainedPool } from '../main/ets/proxy/chain/ChainBuilder';
 import { ChainBuildOutput, parseStructuredName } from '../main/ets/proxy/chain/ChainModel';
+import { resolveImeHeightFromAvoidArea } from '../main/ets/entryability/EntryAbility';
 
 // ---------------------------------------------------------------- fixtures
 
@@ -337,6 +338,38 @@ export default function iteration10IntegrationTest() {
           0.84, PILL_HEIGHT);
         expect(lifted).assertEqual(TOP_INSET + 24);
         expect(lifted > TOP_INSET).assertTrue();
+      });
+    });
+
+    // ------------------------------------------------------------------
+    // IME avoid-area resolution (Iteration 29A)
+    // ------------------------------------------------------------------
+    describe('imeAvoidAreaResolution', () => {
+      // AvoidAreaType.TYPE_KEYBOARD = 3 in the API 26 SDK enum.
+      const KEYBOARD_TYPE: number = 3;
+
+      it('keyboardAvoidAreaResolvesTheImeHeight', 0, () => {
+        // A mid-session candidate-bar / emoji-panel resize (e.g. +141px)
+        // resolves to the exact new height; a closed keyboard resolves 0.
+        expect(resolveImeHeightFromAvoidArea(KEYBOARD_TYPE, KEYBOARD_TYPE, 987))
+          .assertEqual(987);
+        expect(resolveImeHeightFromAvoidArea(KEYBOARD_TYPE, KEYBOARD_TYPE, 0))
+          .assertEqual(0);
+      });
+
+      it('nonKeyboardAvoidAreasAreIgnored', 0, () => {
+        // System / cutout / navigation-indicator samples must never be
+        // mistaken for an IME height.
+        expect(resolveImeHeightFromAvoidArea(0, KEYBOARD_TYPE, 987)).assertNull();
+        expect(resolveImeHeightFromAvoidArea(1, KEYBOARD_TYPE, 987)).assertNull();
+        expect(resolveImeHeightFromAvoidArea(4, KEYBOARD_TYPE, 987)).assertNull();
+      });
+
+      it('negativeAndInvalidHeightsClampToZero', 0, () => {
+        expect(resolveImeHeightFromAvoidArea(KEYBOARD_TYPE, KEYBOARD_TYPE, -40))
+          .assertEqual(0);
+        expect(resolveImeHeightFromAvoidArea(KEYBOARD_TYPE, KEYBOARD_TYPE, NaN))
+          .assertEqual(0);
       });
     });
 
