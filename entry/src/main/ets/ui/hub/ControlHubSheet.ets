@@ -57,6 +57,21 @@ const HUB_TAB_COUNT: number = 3;
  */
 const HUB_SEGMENT_BAR_HEIGHT: number = 36;
 
+/**
+ * Header icon geometry. The vertical touch band stays a comfortable 44vp, but
+ * the horizontal bleed is capped at 4vp per side so adjacent buttons inside
+ * a 10vp gap have ZERO overlapping hit regions — `✕` can never steal a tap
+ * meant for `↻`.
+ *
+ *   visual: [0 .. 30]    region: [-4 .. 34]
+ *   next:   [40 .. 70]   region: [36 .. 74]
+ */
+export const HUB_HEADER_BUTTON_VISUAL_VP: number = 30;
+export const HUB_HEADER_BUTTON_GAP_VP: number = 10;
+export const HUB_HEADER_BUTTON_HIT_X_VP: number = -4;
+export const HUB_HEADER_BUTTON_HIT_WIDTH_VP: number = 38;
+export const HUB_HEADER_BUTTON_HIT_HEIGHT_VP: number = 44;
+
 /** Muse home origin prefix (matches MUSE_HOME_URL / AppConfig). */
 const MUSE_HOME_ORIGIN: string = 'https://muse.ai';
 
@@ -139,12 +154,18 @@ struct HubIconButton {
       .fontWeight(WEIGHT_SEMI)
       .fontColor(this.palette().textPrimary)
       .textAlign(TextAlign.Center)
-      .width(30)
-      .height(30)
+      .width(HUB_HEADER_BUTTON_VISUAL_VP)
+      .height(HUB_HEADER_BUTTON_VISUAL_VP)
       .borderRadius(10)
       .backgroundColor(this.palette().bgElevated)
-      // Visual stays compact; the effective hit target is a comfortable 44vp.
-      .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
+      // 30vp visual, 44vp vertical band, 38vp wide (4vp bleed each side) so
+      // adjacent header buttons never overlap horizontally.
+      .responseRegion({
+        x: HUB_HEADER_BUTTON_HIT_X_VP,
+        y: -7,
+        width: HUB_HEADER_BUTTON_HIT_WIDTH_VP,
+        height: HUB_HEADER_BUTTON_HIT_HEIGHT_VP
+      })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .onClick(() => {
         this.onTapped();
@@ -350,12 +371,18 @@ export struct ControlHubSheet {
       .fontWeight(WEIGHT_MEDIUM)
       .fontColor(enabled ? this.palette().textPrimary : this.palette().textMuted)
       .textAlign(TextAlign.Center)
-      .width(30)
-      .height(30)
+      .width(HUB_HEADER_BUTTON_VISUAL_VP)
+      .height(HUB_HEADER_BUTTON_VISUAL_VP)
       .borderRadius(10)
       .backgroundColor(this.palette().bgElevated)
       .opacity(enabled ? 1 : 0.45)
-      .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
+      // Same non-overlapping region as HubIconButton: 44vp tall, 38vp wide.
+      .responseRegion({
+        x: HUB_HEADER_BUTTON_HIT_X_VP,
+        y: -7,
+        width: HUB_HEADER_BUTTON_HIT_WIDTH_VP,
+        height: HUB_HEADER_BUTTON_HIT_HEIGHT_VP
+      })
       // Touch-down feedback lands on the tap frame, before any nav work.
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .onClick(() => {
@@ -541,7 +568,7 @@ export struct ControlHubSheet {
         // Genuinely useful actions only: system edge-swipe already handles
         // back, so the old greyed-out ‹ / › pair is gone. A ⌂ shortcut
         // appears while a non-home page (e.g. fp_selftest.html) is loaded.
-        Row({ space: 6 }) {
+        Row({ space: HUB_HEADER_BUTTON_GAP_VP }) {
           if (shouldShowHomeShortcut(this.webLoadState.currentUrl)) {
             this.navButton('回主页', '⌂', true, WebNavCommand.HOME)
           }

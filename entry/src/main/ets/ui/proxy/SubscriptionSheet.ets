@@ -117,8 +117,10 @@ export struct SubscriptionSheet {
   @Prop isChainedMode: boolean = false;
   /**
    * Subscriptions currently included in the chained front-transit pool.
-   * EMPTY means "not wired yet" → every saved subscription is enabled
-   * (resolved through SubscriptionSheetLogic for backward compatibility).
+   * With saved subscriptions this list is AUTHORITATIVE even when empty
+   * (the user disabled every subscription), so the sheet never paints a
+   * false all-green pool. Only the zero-subscription case falls back to the
+   * legacy default-all helper rule.
    */
   @Prop @Watch('onEnabledIdsChanged') enabledSubscriptionIds: Array<string> = [];
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
@@ -145,12 +147,9 @@ export struct SubscriptionSheet {
   /**
    * Optimistic chained-pool selection.
    *
-   * The host contract is "empty `enabledSubscriptionIds` = not wired yet, so
-   * every saved subscription is enabled". Without a local copy, a single
-   * switch tap would have to be re-derived from an empty host list and every
-   * OTHER switch would visually flip off until the host echoed a selection
-   * (which Stage-1 hosts never do). So the sheet keeps its own concrete list
-   * and only yields authority back to the host once it sends a non-empty one.
+   * Local taps paint immediately and stay authoritative only until the host
+   * echoes its own list. Once the host updates `enabledSubscriptionIds` it is
+   * truth — even when that echo is an empty `[]` (all subscriptions disabled).
    */
   @State private poolEnabledIds: Array<string> = [];
   /** True while `poolEnabledIds` reflects local taps rather than the host. */
@@ -331,16 +330,16 @@ export struct SubscriptionSheet {
   // ---- mode-aware helpers -------------------------------------------------
 
   /**
-   * Host selection arrived. A non-empty host list is authoritative and
-   * retires the optimistic local copy; an empty one means "still unwired",
-   * so local taps (if any) keep the sheet stable instead of snapping every
-   * switch back on.
+   * Host selection arrived: EVERY host update is authoritative and retires the
+   * optimistic local copy. This includes an EMPTY `[]` while subscriptions are
+   * saved — that is the user having disabled every subscription, not the
+   * legacy "still unwired" default. Silently expanding `[]` back to
+   * default-all made every pill render green while chain start failed with
+   * `请至少启用 1 个订阅`.
    */
   private onEnabledIdsChanged(): void {
-    if (this.enabledSubscriptionIds.length > 0) {
-      this.poolSelectionLocal = false;
-      this.poolEnabledIds = [];
-    }
+    this.poolSelectionLocal = false;
+    this.poolEnabledIds = [];
   }
 
   /**
@@ -377,7 +376,10 @@ export struct SubscriptionSheet {
       }
     }
     const resolvedEnabled: Array<string> = this.effectivePoolEnabledIds();
-    const defaultAll: boolean = !this.poolSelectionLocal;
+    // With saved subscriptions the host list is authoritative even when it is
+    // empty (all disabled); default-all only applies to the truly unwired
+    // zero-subscription case.
+    const defaultAll: boolean = !this.poolSelectionLocal && this.subscriptions.length === 0;
     let enabledCount: number = 0;
     for (let i = 0; i < this.subscriptions.length; i++) {
       const id: string = this.subscriptions[i].id;
@@ -395,8 +397,11 @@ export struct SubscriptionSheet {
 
   /** True when this subscription is a member of the chained transit pool. */
   private isPoolEnabled(id: string): boolean {
+    // Saved subscriptions + an empty host list mean "all disabled", so the
+    // legacy default-all expansion is only legal while nothing is saved.
+    const defaultAll: boolean = !this.poolSelectionLocal && this.subscriptions.length === 0;
     return isSubscriptionEnabledInPool(id, this.subscriptions,
-      this.effectivePoolEnabledIds(), !this.poolSelectionLocal);
+      this.effectivePoolEnabledIds(), defaultAll);
   }
 
   /** True when this subscription is the live STANDARD single-hop exit. */
@@ -434,8 +439,9 @@ export struct SubscriptionSheet {
     if (isOn === this.isPoolEnabled(record.id)) {
       return;
     }
-    // Materialize the CURRENT visual state first (the unwired host default is
-    // "all enabled"), then flip just this one id.
+    // Materialize the CURRENT visual state first (authoritative host list,
+    // where an empty selection really means nothing is enabled), then flip
+    // just this one id.
     const next: Array<string> = [];
     for (let i = 0; i < this.subscriptions.length; i++) {
       const id: string = this.subscriptions[i].id;

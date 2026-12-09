@@ -227,6 +227,74 @@ function defaultTraffic(): ProxyTraffic {
   return traffic;
 }
 
+/**
+ * Count of saved subscriptions that are members of the chained transit pool.
+ *
+ * The host's `enabledSubscriptionIds` is AUTHORITATIVE even when empty: with
+ * saved subscriptions an empty list means the user disabled every one, so the
+ * tab must report 0 instead of silently expanding it back to "all enabled"
+ * (which showed `3 订阅 · 181 节点` while chain start failed with
+ * `请至少启用 1 个订阅`).
+ */
+export function countEnabledSubscriptions(subscriptions: Array<SubscriptionRecord>,
+  enabledIds: Array<string>): number {
+  let count: number = 0;
+  for (let i = 0; i < subscriptions.length; i++) {
+    if (enabledIds.indexOf(subscriptions[i].id) >= 0) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/**
+ * Chained subscription-bar title with an accurate all-disabled state:
+ *  - no saved subscriptions           → `未设置订阅`
+ *  - none enabled (`[]` or stale ids) → `已停用全部订阅`
+ *  - whole registry enabled           → `<name> 等 X 订阅` / single `name`
+ *  - partial selection                → `已启用 X/Y 订阅`
+ */
+export function chainedSubscriptionDisplayName(subscriptions: Array<SubscriptionRecord>,
+  enabledIds: Array<string>, activeSubscriptionName: string): string {
+  if (subscriptions.length === 0) {
+    return '未设置订阅';
+  }
+  const enabled: number = countEnabledSubscriptions(subscriptions, enabledIds);
+  if (enabled === 0) {
+    return '已停用全部订阅';
+  }
+  if (enabled === subscriptions.length) {
+    if (subscriptions.length === 1) {
+      return subscriptions[0].name;
+    }
+    const lead: string = activeSubscriptionName.length > 0
+      ? activeSubscriptionName : subscriptions[0].name;
+    return lead + ' 等 ' + enabled.toString() + ' 订阅';
+  }
+  return '已启用 ' + enabled.toString() + '/' + subscriptions.length.toString() + ' 订阅';
+}
+
+/**
+ * Node total for the chained subscription bar: the sum across ENABLED
+ * subscriptions only. An all-disabled pool reports a truthful 0 rather than
+ * falling back to the active subscription's count (which made a fully
+ * disabled pool look populated).
+ */
+export function chainedSubscriptionNodeCount(subscriptions: Array<SubscriptionRecord>,
+  enabledIds: Array<string>, activeSubscriptionNodeCount: number): number {
+  if (subscriptions.length === 0) {
+    return activeSubscriptionNodeCount;
+  }
+  let total: number = 0;
+  for (let i = 0; i < subscriptions.length; i++) {
+    const record: SubscriptionRecord = subscriptions[i];
+    if (enabledIds.indexOf(record.id) >= 0) {
+      total += record.nodeCount;
+    }
+  }
+  return total;
+}
+
 function defaultAttribution(): HopAttributionResult {
   const attribution: HopAttributionResult = {
     status: HopAttributionStatus.UNKNOWN,
@@ -380,42 +448,17 @@ export struct ProxyTabView {
     this.scrollBooster.dispose();
   }
 
-  /** Enabled subscriptions in the chained pool (empty host list = all). */
-  private enabledSubscriptionCount(): number {
-    if (this.enabledSubscriptionIds.length === 0) {
-      return this.subscriptions.length;
-    }
-    let count: number = 0;
-    for (let i = 0; i < this.subscriptions.length; i++) {
-      if (this.enabledSubscriptionIds.indexOf(this.subscriptions[i].id) >= 0) {
-        count++;
-      }
-    }
-    return count;
-  }
-
   /**
    * Subscription bar title, mode-aware:
    *  - STANDARD: the single active subscription only (`<name>`);
    *  - CHAINED: the enabled-pool summary — `<name> 等 X 订阅` when the whole
-   *    registry is enabled, else `已启用 X/Y 订阅` with the REAL enabled count.
+   *    registry is enabled, `已启用 X/Y 订阅` for a partial selection, and
+   *    `已停用全部订阅` when the authoritative selection is empty.
    */
   private subscriptionDisplayName(): string {
     if (this.isChainedMode) {
-      if (this.subscriptions.length === 0) {
-        return '未设置订阅';
-      }
-      const enabled: number = this.enabledSubscriptionCount();
-      if (enabled === this.subscriptions.length) {
-        if (this.subscriptions.length === 1) {
-          return this.subscriptions[0].name;
-        }
-        const lead: string = this.activeSubscriptionName.length > 0
-          ? this.activeSubscriptionName : this.subscriptions[0].name;
-        return lead + ' 等 ' + enabled.toString() + ' 订阅';
-      }
-      return '已启用 ' + enabled.toString() + '/'
-        + this.subscriptions.length.toString() + ' 订阅';
+      return chainedSubscriptionDisplayName(this.subscriptions,
+        this.enabledSubscriptionIds, this.activeSubscriptionName);
     }
     return this.activeSubscriptionName.length > 0 ? this.activeSubscriptionName : '未设置订阅';
   }
@@ -425,18 +468,8 @@ export struct ProxyTabView {
     if (!this.isChainedMode) {
       return this.activeSubscriptionNodeCount;
     }
-    if (this.subscriptions.length === 0) {
-      return this.activeSubscriptionNodeCount;
-    }
-    let total: number = 0;
-    for (let i = 0; i < this.subscriptions.length; i++) {
-      const record: SubscriptionRecord = this.subscriptions[i];
-      if (this.enabledSubscriptionIds.length === 0 ||
-        this.enabledSubscriptionIds.indexOf(record.id) >= 0) {
-        total += record.nodeCount;
-      }
-    }
-    return total > 0 ? total : this.activeSubscriptionNodeCount;
+    return chainedSubscriptionNodeCount(this.subscriptions,
+      this.enabledSubscriptionIds, this.activeSubscriptionNodeCount);
   }
 
   /** In-flight caption: live batch-test progress, else auto-select. */

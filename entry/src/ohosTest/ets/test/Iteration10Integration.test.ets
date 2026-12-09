@@ -187,6 +187,10 @@ export default function iteration10IntegrationTest() {
         expect(computePooledNodeCount(subs, ['b'])).assertEqual(3);
         // An authoritative empty selection (all toggled off) is NOT default-all.
         expect(computePooledNodeCount(subs, [], false)).assertEqual(0);
+        // The legacy helper rule stays available for the explicit opt-in, but
+        // the sheet/tab now pass false once subscriptions are saved.
+        expect(isSubscriptionEnabledInPool('a', subs, [], true)).assertTrue();
+        expect(isSubscriptionEnabledInPool('a', subs, [], false)).assertFalse();
       });
 
       it('chainedHeaderReportsEnabledRatioAndPooledNodes', 0, () => {

@@ -79,6 +79,13 @@ struct Index {
 
   private readonly coordinator: AppCoordinator = new AppCoordinator();
   private unsubscribe: (() => void) | null = null;
+  /**
+   * Last web mount key seen in the pushed snapshot. When it changes the keyed
+   * <Web> is remounted for a different account/fingerprint, so every overlay
+   * belonging to the OUTGOING account (OAuth popup sheet, long-press context
+   * menu) must be torn down before it can leak across profiles.
+   */
+  private lastWebMountKey: string = '';
 
   aboutToAppear(): void {
     setProxyUiDark(this.isDark);
@@ -156,8 +163,21 @@ struct Index {
    * Cold-start notification taps are written to AppStorage before this page
    * exists, so the @StorageProp watch may not fire. Retry whenever a fresh
    * snapshot arrives until the coordinator is initialized.
+   *
+   * Every pushed snapshot also runs here: a changed `webMountKey` means the
+   * keyed web host is being remounted for a different account/fingerprint, so
+   * bump the close-overlay tick and clear the local overlay flag to tear down
+   * any live OAuth sheet or context menu from the outgoing account
+   * (audit-2 P1-6).
    */
-  private onUiChanged(): void { this.tryRouteNotification(); }
+  private onUiChanged(): void {
+    this.tryRouteNotification();
+    if (this.ui.webMountKey !== this.lastWebMountKey) {
+      this.lastWebMountKey = this.ui.webMountKey;
+      this.closeOverlayTick = this.closeOverlayTick + 1;
+      this.overlayOpen = false;
+    }
+  }
 
   private tryRouteNotification(): void {
     if (this.notificationRouteJson.length === 0 || !this.ui.initialized) {
@@ -302,7 +322,12 @@ struct Index {
       isDark: this.isDark,
       coordinator: this.coordinator,
       onDone: (): void => { this.fpVisible = false; },
-      onSelfTest: (): void => { this.sendNav(WebNavCommand.OPEN_FP_TEST); }
+      // P2-5: dismiss the Control Hub BEFORE navigating to the self-test page,
+      // otherwise the hub sheet stays on top and hides the WebView page.
+      onSelfTest: (): void => {
+        this.hubVisible = false;
+        this.sendNav(WebNavCommand.OPEN_FP_TEST);
+      }
     })
   }
 

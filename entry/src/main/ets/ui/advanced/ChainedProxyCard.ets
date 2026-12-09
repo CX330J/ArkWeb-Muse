@@ -426,6 +426,13 @@ export struct ChainedProxyCard {
       this.saveRequested = false;
       if (requested && !this.saving && this.lastError.length === 0
         && this.config.landing.server.length > 0) {
+        // P2-2: the plaintext secret was just persisted (encrypted). Drop the
+        // draft from UI state and re-hydrate from the saved config so it can
+        // never linger on screen or be silently re-encrypted as a VLESS UUID
+        // after a later protocol switch.
+        this.editSecret = '';
+        this.landingUserEdited = false;
+        this.syncFromConfig(this.config);
         this.landingExpanded = false;
         this.landingUserToggled = false;
       }

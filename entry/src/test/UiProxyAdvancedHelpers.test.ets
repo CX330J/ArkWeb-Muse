@@ -31,7 +31,8 @@ import {
   ProxyNode,
   ProxyRuntimeState,
   RegionTier,
-  ScoreWeights
+  ScoreWeights,
+  SubscriptionRecord
 } from '../main/ets/contracts/ProxyContracts';
 import {
   filterAndSortNodes,
@@ -48,6 +49,9 @@ import {
 import { clampFabTop, pillRingColor, pillRouteSummary } from '../main/ets/ui/shell/EdgeControlPill';
 import {
   ProxyTabView,
+  chainedSubscriptionDisplayName,
+  chainedSubscriptionNodeCount,
+  countEnabledSubscriptions,
   defaultSnapshot,
   heroModeColor,
   heroModeLabel,
@@ -65,6 +69,11 @@ import {
 } from '../main/ets/ui/advanced/ChainedProxyCard';
 import {
   computeSegmentThumbOffsetPercent,
+  HUB_HEADER_BUTTON_GAP_VP,
+  HUB_HEADER_BUTTON_HIT_HEIGHT_VP,
+  HUB_HEADER_BUTTON_HIT_WIDTH_VP,
+  HUB_HEADER_BUTTON_HIT_X_VP,
+  HUB_HEADER_BUTTON_VISUAL_VP,
   HubTab,
   hubTabIndex,
   shouldShowHomeShortcut
@@ -157,6 +166,21 @@ function makePurity(nodeName: string, score: number): NodePurityEntry {
     compositeScore: score
   };
   return entry;
+}
+
+/** Typed subscription fixture for the ProxyTabView pool-summary tests. */
+function makePoolSub(id: string, name: string, nodeCount: number): SubscriptionRecord {
+  const record: SubscriptionRecord = {
+    id: id,
+    name: name,
+    url: '',
+    updatedAt: 0,
+    nodeCount: nodeCount,
+    updateIntervalHours: 24,
+    active: false,
+    enabled: true
+  };
+  return record;
 }
 
 /** Builds `count` name-sortable nodes ("n000", "n001", ...). */
@@ -1506,6 +1530,58 @@ export default function uiProxyAdvancedHelpersTest() {
       expect(clampFabTop(-100, 24, 0, 900, 42)).assertEqual(80);
       // Fold back to a 500vp window: the old tablet max lands on the new max.
       expect(clampFabTop(802, 24, 0, 500, 42)).assertEqual(402);
+    });
+
+    // ------------------------------------------------------------------
+    // ProxyTabView chained pool summary — empty host list means DISABLED
+    // (audit-3 P1-1: all-disabled pool must never render as all-enabled)
+    // ------------------------------------------------------------------
+    it('enabledSubscriptionCountTreatsEmptyListAsDisabled', 0, () => {
+      const subs: Array<SubscriptionRecord> = [
+        makePoolSub('a', '机场 A', 4),
+        makePoolSub('b', '机场 B', 3)
+      ];
+      // Authoritative empty selection = the user disabled every subscription.
+      expect(countEnabledSubscriptions(subs, [])).assertEqual(0);
+      expect(countEnabledSubscriptions(subs, ['a'])).assertEqual(1);
+      expect(countEnabledSubscriptions(subs, ['a', 'b'])).assertEqual(2);
+      // Unknown/stale ids never resurrect a count.
+      expect(countEnabledSubscriptions(subs, ['ghost'])).assertEqual(0);
+      expect(countEnabledSubscriptions([], [])).assertEqual(0);
+    });
+
+    it('chainedPoolSummaryReportsAllDisabledTruthfully', 0, () => {
+      const subs: Array<SubscriptionRecord> = [
+        makePoolSub('a', '机场 A', 4),
+        makePoolSub('b', '机场 B', 3)
+      ];
+      expect(chainedSubscriptionDisplayName(subs, [], '机场 A')).assertEqual('已停用全部订阅');
+      expect(chainedSubscriptionNodeCount(subs, [], 99)).assertEqual(0);
+      expect(chainedSubscriptionDisplayName(subs, ['a'], '机场 A'))
+        .assertEqual('已启用 1/2 订阅');
+      expect(chainedSubscriptionNodeCount(subs, ['a'], 99)).assertEqual(4);
+      expect(chainedSubscriptionDisplayName(subs, ['a', 'b'], '机场 A'))
+        .assertEqual('机场 A 等 2 订阅');
+      expect(chainedSubscriptionNodeCount(subs, ['a', 'b'], 99)).assertEqual(7);
+      expect(chainedSubscriptionDisplayName([], [], '机场 A')).assertEqual('未设置订阅');
+      // No subscriptions: the active subscription's count is still the bar.
+      expect(chainedSubscriptionNodeCount([], [], 12)).assertEqual(12);
+    });
+
+    // ------------------------------------------------------------------
+    // Control Hub header hit regions — adjacent targets never overlap
+    // (audit-3 P2-3: ✕ must never steal a tap meant for ↻)
+    // ------------------------------------------------------------------
+    it('hubHeaderHitRegionsDoNotOverlapHorizontally', 0, () => {
+      // Region of one button, relative to its own left edge.
+      const regionRight: number = HUB_HEADER_BUTTON_HIT_X_VP + HUB_HEADER_BUTTON_HIT_WIDTH_VP;
+      // The next button starts one visual width + the row gap away.
+      const nextVisualLeft: number = HUB_HEADER_BUTTON_VISUAL_VP + HUB_HEADER_BUTTON_GAP_VP;
+      const nextRegionLeft: number = nextVisualLeft + HUB_HEADER_BUTTON_HIT_X_VP;
+      expect(regionRight <= nextRegionLeft).assertTrue();
+      // Full 44vp vertical touch band survives the horizontal trim.
+      expect(HUB_HEADER_BUTTON_HIT_HEIGHT_VP).assertEqual(44);
+      expect(HUB_HEADER_BUTTON_HIT_WIDTH_VP).assertEqual(38);
     });
   });
 }

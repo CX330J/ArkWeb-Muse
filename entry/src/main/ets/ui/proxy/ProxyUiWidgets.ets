@@ -643,6 +643,15 @@ export struct NumberFieldRow {
 
   private editing: boolean = false;
   private commitTimer: number = -1;
+  /**
+   * True between the blur commit and its zero-ms re-adopt pass. The pass
+   * snaps the TextInput back to the host value even when that value did NOT
+   * change (host clamped `100 → 80`, or rejected `abc`), which would leave
+   * the stale draft on screen because @Watch never fires for an identical
+   * `fieldValue`.
+   */
+  private pendingBlurSync: boolean = false;
+  private blurSyncTimerId: number = -1;
   private disposed: boolean = false;
 
   aboutToAppear(): void {
@@ -652,6 +661,7 @@ export struct NumberFieldRow {
   aboutToDisappear(): void {
     this.disposed = true;
     this.clearCommitTimer();
+    this.clearBlurSyncTimer();
   }
 
   /** External value changed → adopt it only when the user is not typing. */
@@ -666,6 +676,32 @@ export struct NumberFieldRow {
       clearTimeout(this.commitTimer);
       this.commitTimer = -1;
     }
+  }
+
+  private clearBlurSyncTimer(): void {
+    if (this.blurSyncTimerId !== -1) {
+      clearTimeout(this.blurSyncTimerId);
+      this.blurSyncTimerId = -1;
+    }
+  }
+
+  /**
+   * Post-blur re-adopt pass. Runs after `commitDraft()` (and after the host's
+   * synchronous echo), re-reading `fieldValue` so a clamped/rejected draft
+   * always snaps back cleanly. Skips while the user has already refocused.
+   */
+  private scheduleBlurSync(): void {
+    this.clearBlurSyncTimer();
+    this.blurSyncTimerId = setTimeout(() => {
+      this.blurSyncTimerId = -1;
+      if (this.disposed || !this.pendingBlurSync) {
+        return;
+      }
+      this.pendingBlurSync = false;
+      if (!this.editing) {
+        this.draftText = this.fieldValue;
+      }
+    }, 0);
   }
 
   /** Commits the current draft (empty input snaps back to the host value). */
@@ -728,7 +764,11 @@ export struct NumberFieldRow {
           const wasEditing: boolean = this.editing;
           this.editing = isEditing;
           if (wasEditing && !isEditing) {
+            // Snapshot the pending blur so the zero-ms pass can snap the
+            // visible draft back to the host value even without a @Prop echo.
+            this.pendingBlurSync = true;
             this.commitDraft();
+            this.scheduleBlurSync();
           }
           this.onEditingChange(isEditing);
         })

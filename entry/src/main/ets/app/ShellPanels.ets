@@ -418,12 +418,35 @@ export struct FingerprintSheetHost {
       presets: US_MOBILE_DEVICE_PRESETS,
       isDark: this.isDark,
       onSave: (updated: MobileUsFingerprint): void => {
-        this.coordinator?.saveEditedFingerprint(this.profileId, updated);
-        this.onDone();
+        const coordinator: AppCoordinator | null = this.coordinator;
+        if (coordinator === null) {
+          this.onDone();
+          return;
+        }
+        // P2-6: dismiss only AFTER the host persisted the edit, and always
+        // dismiss on failure so a rejected save can never leave the sheet
+        // stuck open with an unhandled rejection.
+        coordinator.saveEditedFingerprint(this.profileId, updated)
+          .then((): void => {
+            this.onDone();
+          })
+          .catch((): void => {
+            this.onDone();
+          });
       },
       onRandomize: (): void => {
-        this.coordinator?.regenerateFingerprint(this.profileId);
-        this.onDone();
+        const coordinator: AppCoordinator | null = this.coordinator;
+        if (coordinator === null) {
+          this.onDone();
+          return;
+        }
+        coordinator.regenerateFingerprint(this.profileId)
+          .then((): void => {
+            this.onDone();
+          })
+          .catch((): void => {
+            this.onDone();
+          });
       },
       onOpenSelfTest: (): void => {
         this.onDone();
@@ -637,6 +660,13 @@ export struct MuseWebHostPanel {
   @State private menuVisible: boolean = false;
   @State private menuKind: ContextMenuKind = ContextMenuKind.NONE;
   @State private menuActions: ContextMenuActions = emptyMenuActions();
+  /**
+   * Touch anchor (vp, relative to the web-host surface) of the current
+   * long-press. The 1×1 popup anchor Stack is positioned here so the menu
+   * opens under the user's finger instead of the surface's top-left corner.
+   */
+  @State private menuAnchorX: number = 0;
+  @State private menuAnchorY: number = 0;
 
   private oauthController: webview.WebviewController = new webview.WebviewController();
   private menuResult: WebContextMenuResult | null = null;
@@ -729,11 +759,42 @@ export struct MuseWebHostPanel {
     this.onOverlayChange(true);
   }
 
+  /**
+   * Converts one raw context-menu coordinate (px) to vp, clamped cleanly:
+   * non-finite / negative values collapse to 0 so a hostile or degenerate
+   * event can never position the anchor off-surface.
+   */
+  private menuAnchorVp(rawPx: number): number {
+    if (!isFinite(rawPx) || rawPx <= 0) {
+      return 0;
+    }
+    try {
+      const vp: number = this.getUIContext().px2vp(rawPx);
+      return isFinite(vp) && vp > 0 ? vp : 0;
+    } catch (err) {
+      return 0;
+    }
+  }
+
   private handleContextMenu(event: OnContextMenuShowEvent): boolean {
     const kind: ContextMenuKind = classifyContextMenu(event.param);
     if (kind === ContextMenuKind.NONE) {
       return false;
     }
+    // P2-4: anchor the menu at the ACTUAL touch point (px → vp). Without
+    // this the hidden 1×1 popup anchor sat at the surface top-left, so every
+    // custom menu opened pinned at `(0, 1)`.
+    let anchorX: number = 0;
+    let anchorY: number = 0;
+    try {
+      anchorX = this.menuAnchorVp(event.param.x());
+      anchorY = this.menuAnchorVp(event.param.y());
+    } catch (err) {
+      anchorX = 0;
+      anchorY = 0;
+    }
+    this.menuAnchorX = anchorX;
+    this.menuAnchorY = anchorY;
     this.menuKind = kind;
     this.menuActions = buildContextMenuActions(event.param, kind);
     this.menuResult = event.result;
@@ -923,6 +984,9 @@ export struct MuseWebHostPanel {
       .width(1)
       .height(1)
       .opacity(0)
+      // P2-4: the invisible popup anchor rides the long-press touch point, so
+      // the custom menu opens under the finger rather than the top-left.
+      .position({ x: this.menuAnchorX, y: this.menuAnchorY })
       .bindPopup(this.menuVisible, {
         builder: this.contextMenuBuilder,
         placement: Placement.Bottom,
