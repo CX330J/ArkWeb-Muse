@@ -758,21 +758,9 @@ export struct FingerprintDetailSheet {
   @Builder
   private summaryCard() {
     Column() {
-      // The native bindSheet header (protected Index page) is a fixed
-      // "美区移动指纹详情". When the draft is a Chinese persona we render the
-      // correct title here so the sheet is never left with only the
-      // misleading US wording; for a US persona the native header is already
-      // correct, so the line is omitted to avoid duplicating it verbatim.
-      if (isChineseFingerprintPersona(this.draftLocale, this.draftTimezone)) {
-        Text(fingerprintSheetTitle(this.draftLocale, this.draftTimezone))
-          .fontSize(FONT_BODY_SM)
-          .fontWeight(WEIGHT_BOLD)
-          .fontColor(this.palette().textPrimary)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
-          .margin({ bottom: SPACE_SM })
-      }
+      // The host's native bindSheet header renders the persona-aware title
+      // via fingerprintSheetTitle(...) (Index.ets), so no duplicate title
+      // line is drawn here.
       Row() {
         Text(this.profile.badgeText)
           .fontSize(13)

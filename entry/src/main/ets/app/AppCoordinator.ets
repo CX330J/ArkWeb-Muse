@@ -920,7 +920,9 @@ export class AppCoordinator {
       this.proxyManager.startNetworkWatcher();
       if (this.proxyRequired && !this.automationBootsProxy && !this.manualDirectIntent &&
         this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
-        this.proxyManager.enable().then((): void => {
+        // audit-1 P2-23: startup acquisition is NOT a user action — it must
+        // never record manualOverrideNetworkKey and poison automation.
+        this.proxyManager.enableForStartup().then((): void => {
           this.refreshProxyData();
           this.refreshGateView();
           this.publish();

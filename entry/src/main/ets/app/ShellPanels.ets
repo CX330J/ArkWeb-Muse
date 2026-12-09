@@ -533,6 +533,8 @@ export struct OAuthSheetHost {
   @Prop documentStartScripts: Array<ScriptItem> = [];
   /** Fail-closed gate: no OAuth request may leave before the exit is ready. */
   @Prop proxyGateReady: boolean = false;
+  /** Accept-Language for OAuth requests — matches the active profile. */
+  @Prop acceptLanguage: string = 'en-US,en;q=0.9';
   /** Plain (non-@Prop) so the EXACT controller reference reaches the Web. */
   popupController: webview.WebviewController = new webview.WebviewController();
   onClose: () => void = (): void => {
@@ -547,6 +549,7 @@ export struct OAuthSheetHost {
       userAgentMetadata: buildArkWebUserAgentMetadata(this.fingerprint),
       isIncognito: this.isIncognito,
       isDark: this.isDark,
+      acceptLanguage: this.acceptLanguage,
       documentStartScripts: this.documentStartScripts,
       proxyGateReady: this.proxyGateReady,
       onRequestClose: (): void => {
@@ -856,6 +859,8 @@ export struct MuseWebHostPanel {
         popupUrl: this.oauthUrl,
         loadUrlOnAttach: this.oauthLoadOnAttach,
         popupController: this.oauthController,
+        // audit-2 P2-12: OAuth requests carry the profile's Accept-Language.
+        acceptLanguage: this.ui.activeProfile.fingerprint.acceptLanguage,
         documentStartScripts: this.ui.documentStartScripts,
         proxyGateReady: this.ui.proxyGateReady,
         onClose: (): void => {
@@ -917,6 +922,10 @@ export struct MuseWebHostPanel {
           onRetryProxyGate: (): void => {
             this.coordinator?.retryProxyGate();
           },
+          // audit-2 P1-2: while the notification flush owns the navigation in
+          // flight, the host must NOT issue a second competing gate-open load.
+          onGateOpenLoadRequested: (): boolean =>
+            this.coordinator !== null ? this.coordinator.ownsGateOpenNavigation() : false,
           onOpenProxySettings: (): void => {
             this.onOpenProxySettings();
           },

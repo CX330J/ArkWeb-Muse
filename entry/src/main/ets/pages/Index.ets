@@ -19,7 +19,9 @@ import {
 } from '../core/constants/StorageKeys';
 import { appLogger } from '../core/logging/SafeLogger';
 import { NOTIFICATION_ROUTE_KEY } from '../core/notifications/NotificationModels';
+import { MuseAccountProfile } from '../contracts/ProfileContracts';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
+import { fingerprintSheetTitle } from '../ui/accounts/FingerprintDetailSheet';
 import { HubTab, isFingerprintSelfTestUrl } from '../ui/hub/ControlHubSheet';
 import { setProxyUiDark } from '../ui/proxy/ProxyUiModels';
 import { EdgeControlPill } from '../ui/shell/EdgeControlPill';
@@ -315,6 +317,22 @@ struct Index {
     })
   }
 
+  /** Profile targeted by the fingerprint sheet (mirrors FingerprintSheetHost). */
+  private editedFingerprintProfile(): MuseAccountProfile {
+    for (let i = 0; i < this.ui.profiles.length; i++) {
+      if (this.ui.profiles[i].id === this.fpProfileId) {
+        return this.ui.profiles[i];
+      }
+    }
+    return this.ui.activeProfile;
+  }
+
+  /** Dynamic sheet title: Chinese persona → '移动指纹详情', else US label. */
+  private fingerprintSheetTitleText(): string {
+    const profile: MuseAccountProfile = this.editedFingerprintProfile();
+    return fingerprintSheetTitle(profile.fingerprint.locale, profile.fingerprint.timezone);
+  }
+
   @Builder
   private fingerprintSheetBuilder() {
     FingerprintSheetHost({
@@ -464,7 +482,8 @@ struct Index {
           // Native HarmonyOS top-right ✕ stays available alongside the
           // swipe-down dismiss; the sheet body draws no duplicate close.
           showClose: true,
-          title: { title: '美区移动指纹详情' },
+          // Dynamic: a Chinese persona is never mislabelled '美区'.
+          title: { title: this.fingerprintSheetTitleText() },
           backgroundColor: this.palette().bgPage,
           onDisappear: (): void => { this.fpVisible = false; }
         })
