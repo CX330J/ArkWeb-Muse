@@ -52,6 +52,7 @@ import {
   NAV_GLYPH_HOLD_MIN_ICONS,
   NAV_GLYPH_HOLD_OVERLAY_ID,
   NAV_GLYPH_MIN_ICON_PX,
+  NAV_SVG_MIN_PATH_LENGTH,
   NAV_HOLD_MOUNTS_WINDOW_KEY,
   NAV_HOLD_SHOTS_WINDOW_KEY,
   SVG_NUDGE_CLICK_DELAY_MS,
@@ -323,15 +324,24 @@ export default function webLifecycleTest() {
       });
 
       it('runsOnePrivateDisplayListRecordAndPublishesCleanCounters', 0, () => {
-        // Iteration 44A: the ONLY display-list reset is the forced record on
-        // our OWN private #__museNavGlyphHold container (d), never a page
-        // node: display:none -> offsetHeight -> block exactly once.
+        // Iteration 44A: the private #__museNavGlyphHold container performs
+        // its own forced record (d): display:none -> offsetHeight -> block.
         expect(ICON_BOOST_JS.includes(
           'd.style.display="none";void d.offsetHeight;d.style.display="block";'))
           .assertTrue();
-        expect(ICON_BOOST_JS.indexOf('offsetHeight') ===
-          ICON_BOOST_JS.lastIndexOf('offsetHeight')).assertTrue();
-        // No page-node display resets or style writes survive.
+        // Iteration 46A adds exactly ONE more offsetHeight read: the
+        // laser-scoped reset on freshly replaced bottom-<nav> <svg> nodes.
+        expect(ICON_BOOST_JS.includes(
+          'svg.style.display="none";void svg.offsetHeight;svg.style.display="";'))
+          .assertTrue();
+        const firstRead: number = ICON_BOOST_JS.indexOf('offsetHeight');
+        const lastRead: number = ICON_BOOST_JS.lastIndexOf('offsetHeight');
+        expect(firstRead >= 0).assertTrue();
+        expect(lastRead > firstRead).assertTrue();
+        // No second read anywhere between the two owned reset sites.
+        const between: string = ICON_BOOST_JS.substring(firstRead + 11, lastRead);
+        expect(between.includes('offsetHeight')).assertFalse();
+        // No legacy page-node style resets survive.
         expect(ICON_BOOST_JS.includes('["style"].display="none"')).assertFalse();
         expect(ICON_BOOST_JS.includes('batch[k].display')).assertFalse();
         expect(ICON_BOOST_JS.includes('svgSignature')).assertFalse();
@@ -427,6 +437,20 @@ export default function webLifecycleTest() {
         expect(ICON_BOOST_JS.includes(
           'd.style.display="none";void d.offsetHeight;d.style.display="block";'))
           .assertTrue();
+        // Iteration 46A: held glyphs are pre-decoded <img> data-URL bitmaps
+        // (immune to Skia's inline-SVG path drop) with an inline-clone
+        // fallback when XMLSerializer is unavailable.
+        expect(ICON_BOOST_JS.includes(
+          'img.src="data:image/svg+xml;charset=utf-8,"+encodeURIComponent(xml);'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('typeof XMLSerializer!=="function"'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('c.setAttribute("xmlns","http://www.w3.org/2000/svg");'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('c.setAttribute("viewBox","0 0 "+ow+" "+oh);'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('out.push({n:img||c,l:sh.l,t:sh.t,w:sh.w,h:sh.h});'))
+          .assertTrue();
         // Internal SVG ids are prefix-rewritten (never stripped) so masks,
         // clips, gradients and <use> references survive the clone.
         expect(ICON_BOOST_JS.includes('var MGHP="__mgh_";')).assertTrue();
@@ -478,6 +502,52 @@ export default function webLifecycleTest() {
         // Only prime() refreshes the snapshot; hydration churn never re-clones.
         expect(ICON_BOOST_JS.includes('var checkHold=function(refresh)')).assertTrue();
         expect(ICON_BOOST_JS.includes('if(shots===null||refresh===true){')).assertTrue();
+      });
+
+      it('resetsNewlyReplacedBottomNavSvgsInOneBatchedFrame', 0, () => {
+        // Iteration 46A: React hydration replacing the 6 bottom-<nav> <svg>
+        // nodes in place (n === 6, all still mounted) leaves Skia's first
+        // paint of the long paths blank for 1-3 frames. Only the newly
+        // replaced nav nodes are reset, inside ONE requestAnimationFrame.
+        expect(NAV_SVG_MIN_PATH_LENGTH).assertEqual(80);
+        expect(ICON_BOOST_JS.includes('var NPMIN=' + NAV_SVG_MIN_PATH_LENGTH.toString() + ';'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('if(d&&String(d).length>=NPMIN){return true;}'))
+          .assertTrue();
+        // The expando (never a data-* attribute) guarantees one reset per node.
+        expect(ICON_BOOST_JS.includes('svg.__museNavSvgFixed=1;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('svg.__museNavSvgFixed')).assertTrue();
+        expect(ICON_BOOST_JS.includes('svg.__museNavSvgReset')).assertTrue();
+        expect(ICON_BOOST_JS.includes('svg.dataset')).assertFalse();
+        expect(ICON_BOOST_JS.includes('setAttribute("data-')).assertFalse();
+        // ONE batched rAF drives the reset; the 80 ms follow-up only re-checks
+        // an insertion that had zero layout in the immediate frame.
+        expect(ICON_BOOST_JS.includes('nraf=requestAnimationFrame(flushNavQueue);')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'setTimeout(function(){try{resetNavSvg(node);}catch(e){}},80);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(r&&r.width===0){laterReset(svg);}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(nq.indexOf(svg)>=0){return;}')).assertTrue();
+        // Strictly bottom-nav scoped: the nav lookup is resolved once per
+        // batch and every candidate must be a descendant of it.
+        expect(ICON_BOOST_JS.includes('var bottomNav=function(){try{')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(nr&&nr.top>vh*0.55&&nr.width>vw*0.65){return navs[n];}'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('var withinNav=function(el,nav){try{')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(svg.__museNavSvgFixed||!withinNav(svg,nav)||!hasLongPath(svg)){continue;}'))
+          .assertTrue();
+        // Parser-inserted SSR icons are stamped without a reset; only a
+        // later replacement re-queues.
+        expect(ICON_BOOST_JS.includes(
+          'if(document.readyState==="loading"&&shots===null){svg.__museNavSvgFixed=1;}'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('if(nav){try{scanNavSvg(an,nav);}catch(e){}}'))
+          .assertTrue();
+        // The <html>/<body> guard keeps a root replacement from walking the
+        // whole document.
+        expect(ICON_BOOST_JS.includes('if(nm==="html"||nm==="body"){return;}')).assertTrue();
+        // Still no full-document SVG scan and no characterData/attribute watch.
+        expect(ICON_BOOST_JS.includes('querySelectorAll("svg")')).assertTrue();
+        expect(ICON_BOOST_JS.includes('characterData')).assertFalse();
       });
 
       it('separatesHideOverlayFromDisarmForMultiCycleCoverage', 0, () => {

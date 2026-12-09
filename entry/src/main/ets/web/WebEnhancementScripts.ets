@@ -35,9 +35,26 @@
  *    Cloned SVGs keep their internal `<defs>`/`<mask>`/`<clipPath>` ids
  *    (rewritten to unique `__mgh_<idx>_<id>` names, never stripped) and
  *    `<defs>`/`<mask>`/`<clipPath>` descendants are never repainted, so
- *    masked/clipped icons survive the clone. Each clone also carries
+ *    masked/clipped icons survive the clone. Iteration 46A renders each
+ *    prepared clone into a pre-decoded `data:image/svg+xml;charset=utf-8,`
+ *    `<img>` bitmap (inline-clone fallback when `XMLSerializer` is absent),
+ *    so the continuity layer is also immune to Skia's inline-SVG
+ *    path-tessellation drop. Each clone/image also carries
  *    `filter: opacity(0.999)` and the private overlay performs one
  *    synchronous display-list record on itself (never on live page nodes).
+ *  - Iteration 46A adds ONE laser-scoped display-list reset for the OTHER
+ *    live-sweep signature: React hydration replacing the 6 bottom-`<nav>`
+ *    `<svg>` nodes IN PLACE (`n === 6`, all still mounted) leaves Skia's
+ *    first paint of the long paths blank for 1–3 frames. The same cold-start
+ *    `MutationObserver` scans only the ADDED subtrees, and for a newly
+ *    inserted `<svg>` inside the bottom `<nav>` (JS expando
+ *    `!svg.__museNavSvgFixed`, no `data-*` writes) with a `>= 80` char
+ *    `path@d` and `rect.width/height >= 12 px` it marks the expando and
+ *    queues the node for ONE batched `requestAnimationFrame`
+ *    `display:none → offsetHeight → restore` reset (at most 6 nodes). A
+ *    zero-layout insertion (`rect.width === 0`) gets ONE 80 ms follow-up
+ *    re-check, still at most one reset per node. No full-document scan and
+ *    no reset ever runs twice on the same node.
  *  - Meta CDN preconnects are deferred to `load + 1000 ms` (iter38a §2.2:
  *    zero `static` / `scontent` requests are needed for first paint), and
  *    the regional `scontent-*.fbcdn.net` learner starts in the same pass.
@@ -834,6 +851,14 @@ export const NAV_GLYPH_HOLD_MIN_ICONS: number = 5;
 /** Minimum `getBoundingClientRect` width/height of a visible glyph (px). */
 export const NAV_GLYPH_MIN_ICON_PX: number = 12;
 /**
+ * Minimum `path@d` length identifying a bottom-nav vector icon whose first
+ * Skia paint can drop its long paths (Iteration 46A). 80 catches every
+ * bottom-nav vector (Feed outer box, Ideas lightbulb, Goals outer box,
+ * Library 4-shape path) while staying above the short `=`/`✓` inner marks
+ * that paint reliably on their own.
+ */
+export const NAV_SVG_MIN_PATH_LENGTH: number = 80;
+/**
  * Numeric-only live-proof counters (Iteration 42A). The `[MUSE_PERF]`
  * sanitizer accepts only exact shapes, so these are published as clean
  * window numbers (readable by a live emulator probe / WebInspector) instead
@@ -1064,6 +1089,97 @@ const ICON_BOOST_JS_BODY: string =
   'var HWIN=' + NAV_GLYPH_HOLD_ARM_WINDOW_MS.toString() + ';' +
   'var GMIN=' + NAV_GLYPH_MIN_ICON_PX.toString() + ';' +
   'var armed=false,shots=null,ov=null,mo=null,ft=0,wt=0,rh=0,ovSlots=null;' +
+  // ---- Iteration 46A: 1-frame Skia reset for replaced bottom-nav <svg> ----
+  // React hydration can swap the 6 bottom-<nav> <svg> nodes IN PLACE while
+  // all 6 stay mounted (`n === 6`), leaving Skia's first paint of the long
+  // paths blank for 1-3 frames. Only those freshly replaced nav nodes are
+  // queued (JS expando `__museNavSvgFixed`, ZERO data-* writes) and reset
+  // inside ONE requestAnimationFrame. No full-document scan, no reset ever
+  // runs twice on the same node.
+  'var NPMIN=' + NAV_SVG_MIN_PATH_LENGTH.toString() + ';' +
+  'var nq=[],nraf=0;' +
+  // Bottom-nav geometry, resolved at most ONCE per mutation batch: every
+  // added subtree is skipped outright when the page has no fixed bottom nav,
+  // so the reset machinery costs nothing on ordinary content churn.
+  'var bottomNav=function(){try{' +
+  'var vw=window.innerWidth||0,vh=window.innerHeight||0;' +
+  'if(vw<=0||vh<=0||!document.querySelectorAll){return null;}' +
+  'var navs=document.querySelectorAll("nav");' +
+  'for(var n=0;n<navs.length;n++){' +
+  'var nr=navs[n].getBoundingClientRect?navs[n].getBoundingClientRect():null;' +
+  'if(nr&&nr.top>vh*0.55&&nr.width>vw*0.65){return navs[n];}' +
+  '}' +
+  '}catch(e){}' +
+  'return null;};' +
+  'var withinNav=function(el,nav){try{' +
+  'var p=el?el.parentNode:null;' +
+  'while(p){if(p===nav){return true;}p=p.parentNode;}' +
+  '}catch(e){}' +
+  'return false;};' +
+  'var hasLongPath=function(svg){try{' +
+  'var ps=svg.querySelectorAll?svg.querySelectorAll("path"):[];' +
+  'for(var i=0;i<ps.length;i++){' +
+  'var d=ps[i].getAttribute?ps[i].getAttribute("d"):null;' +
+  'if(d&&String(d).length>=NPMIN){return true;}' +
+  '}' +
+  '}catch(e){}' +
+  'return false;};' +
+  'var navSvgReady=function(svg){try{' +
+  'var r=svg&&svg.getBoundingClientRect?svg.getBoundingClientRect():null;' +
+  'return !!(r&&r.width>=GMIN&&r.height>=GMIN);' +
+  '}catch(e){return false;}};' +
+  'var resetNavSvg=function(svg){try{' +
+  'if(!svg||!svg.style||svg.__museNavSvgReset){return false;}' +
+  'if(!navSvgReady(svg)){return false;}' +
+  'svg.__museNavSvgReset=1;' +
+  // ONE synchronous display-list record on the freshly replaced page node.
+  'svg.style.display="none";void svg.offsetHeight;svg.style.display="";' +
+  'return true;' +
+  '}catch(e){return false;}};' +
+  'var laterReset=function(node){try{' +
+  'setTimeout(function(){try{resetNavSvg(node);}catch(e){}},80);' +
+  '}catch(e){}};' +
+  'var flushNavQueue=function(){try{' +
+  'nraf=0;' +
+  'var q=nq;nq=[];' +
+  'for(var i=0;i<q.length;i++){' +
+  'var svg=q[i];' +
+  'if(resetNavSvg(svg)){continue;}' +
+  // Zero layout in the immediate rAF: ONE 80 ms follow-up check only.
+  'var r=svg&&svg.getBoundingClientRect?svg.getBoundingClientRect():null;' +
+  'if(r&&r.width===0){laterReset(svg);}' +
+  '}' +
+  '}catch(e){}};' +
+  'var scheduleNavReset=function(){try{' +
+  'if(nraf){return;}' +
+  'if(typeof requestAnimationFrame!=="function"){flushNavQueue();return;}' +
+  'nraf=requestAnimationFrame(flushNavQueue);' +
+  '}catch(e){try{flushNavQueue();}catch(e2){}}};' +
+  'var queueNavSvg=function(svg){try{' +
+  'if(!svg||!svg.style||svg.__museNavSvgFixed){return;}' +
+  'svg.__museNavSvgFixed=1;' +
+  'if(nq.indexOf(svg)>=0){return;}' +
+  'nq.push(svg);' +
+  'scheduleNavReset();' +
+  '}catch(e){}};' +
+  'var scanNavSvg=function(node,nav){try{' +
+  'if(!node||!nav||node.nodeType!==1||node===ov){return;}' +
+  'var nm=String(node.nodeName||"").toLowerCase();' +
+  // Never walk the whole document from a <html>/<body> replacement.
+  'if(nm==="html"||nm==="body"){return;}' +
+  'var list=[];' +
+  'if(nm==="svg"){list.push(node);}' +
+  'var sub=node.querySelectorAll?node.querySelectorAll("svg"):[];' +
+  'for(var i=0;i<sub.length;i++){list.push(sub[i]);}' +
+  'for(var j=0;j<list.length;j++){' +
+  'var svg=list[j];' +
+  'if(svg.__museNavSvgFixed||!withinNav(svg,nav)||!hasLongPath(svg)){continue;}' +
+  // Parser-inserted SSR icons already paint correctly: record them without
+  // an unnecessary reset. Only a LATER (hydration) replacement re-queues.
+  'if(document.readyState==="loading"&&shots===null){svg.__museNavSvgFixed=1;}' +
+  'else{queueNavSvg(svg);}' +
+  '}' +
+  '}catch(e){}};' +
   // Iteration 42A: hideOverlay() tears the layer down but KEEPS the cold
   // window armed, so a second hydration collapse is still covered. Only
   // disarm() ends the window (20 s deadline / document.hidden). The first
@@ -1220,13 +1336,39 @@ const ICON_BOOST_JS_BODY: string =
   '}catch(e){}};' +
   'var snap=function(icons){try{' +
   'var out=[];' +
+  // Iteration 46A: the prepared clone is serialized into a pre-decoded
+  // <img> data-URL bitmap, which Chromium/ArkWeb rasterizes into a GPU
+  // texture BEFORE mountMissing() runs — immune to Skia's inline-SVG
+  // path-tessellation drop. The inline clone is only the fallback when
+  // XMLSerializer is unavailable.
+  'var bitmap=function(c,sh){try{' +
+  'if(typeof XMLSerializer!=="function"){return null;}' +
+  'c.setAttribute("xmlns","http://www.w3.org/2000/svg");' +
+  'if(!c.getAttribute("viewBox")){' +
+  'var ow=Number(c.getAttribute("width"))||sh.w;' +
+  'var oh=Number(c.getAttribute("height"))||sh.h;' +
+  'c.setAttribute("viewBox","0 0 "+ow+" "+oh);' +
+  '}' +
+  'c.setAttribute("width",String(sh.w));' +
+  'c.setAttribute("height",String(sh.h));' +
+  'var xml=new XMLSerializer().serializeToString(c);' +
+  'if(!xml||String(xml).indexOf("<svg")<0){return null;}' +
+  'var img=document.createElement("img");' +
+  'img.setAttribute("alt","");' +
+  'img.setAttribute("width",String(sh.w));' +
+  'img.setAttribute("height",String(sh.h));' +
+  'img.src="data:image/svg+xml;charset=utf-8,"+encodeURIComponent(xml);' +
+  'return img;' +
+  '}catch(e){return null;}};' +
   'for(var i=0;i<icons.length;i++){' +
   'var s=icons[i],r=s.getBoundingClientRect?s.getBoundingClientRect():null;' +
   'if(!r||r.width<GMIN||r.height<GMIN||!s.cloneNode){continue;}' +
   // Paint is copied first so prefixIds() can rewrite any url(#id) reference
   // the computed-style copy may have serialized into the clone.
   'var c=s.cloneNode(true);clean(c);copyPaint(s,c);prefixIds(c,i);' +
-  'out.push({n:c,l:r.left,t:r.top,w:r.width,h:r.height});' +
+  'var sh={l:r.left,t:r.top,w:r.width,h:r.height};' +
+  'var img=bitmap(c,sh);' +
+  'out.push({n:img||c,l:sh.l,t:sh.t,w:sh.w,h:sh.h});' +
   '}' +
   'return out.length>=HMIN?out:null;' +
   '}catch(e){return null;}};' +
@@ -1323,14 +1465,21 @@ const ICON_BOOST_JS_BODY: string =
   'if(window.MutationObserver){' +
   'mo=new MutationObserver(function(ms){try{' +
   'if(!armed){return;}' +
-  'var hit=false;' +
-  'for(var i=0;i<ms.length&&!hit;i++){' +
+  'var hit=false,nav=null;' +
+  'for(var i=0;i<ms.length;i++){' +
   'var ad=(ms[i]&&ms[i].addedNodes)||[],rm=(ms[i]&&ms[i].removedNodes)||[],j;' +
-  // Our own overlay insert/remove is not hydration churn.
   'for(j=0;j<ad.length;j++){var an=ad[j];' +
-  'if(an&&an.nodeType===1&&an!==ov){hit=true;break;}}' +
-  'for(j=0;j<rm.length&&!hit;j++){var rn=rm[j];' +
-  'if(rn&&rn.nodeType===1&&rn!==ov){hit=true;break;}}' +
+  'if(an&&an.nodeType===1&&an!==ov){' +
+  'hit=true;' +
+  'if(!nav){nav=bottomNav();}' +
+  // Iteration 46A: only the ADDED subtree is scanned, and only when a
+  // bottom nav exists, so a newly replaced nav <svg> is queued for the
+  // 1-frame reset while ordinary content churn costs one nav lookup per
+  // batch. Never a full-document SVG scan.
+  'if(nav){try{scanNavSvg(an,nav);}catch(e){}}' +
+  '}}' +
+  'for(j=0;j<rm.length;j++){var rn=rm[j];' +
+  'if(rn&&rn.nodeType===1&&rn!==ov){hit=true;}}' +
   '}' +
   'if(hit){checkHold();}' +
   '}catch(e){}});' +

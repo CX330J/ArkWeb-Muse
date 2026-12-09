@@ -139,6 +139,7 @@ import {
   NAV_GLYPH_MIN_ICON_PX,
   NAV_HOLD_MOUNTS_WINDOW_KEY,
   NAV_HOLD_SHOTS_WINDOW_KEY,
+  NAV_SVG_MIN_PATH_LENGTH,
   NEXT_CHUNK_PREWARM_DELAY_MS,
   NEXT_CHUNK_PREWARM_MAX,
   NEXT_CHUNK_PREWARM_STAGGER_MS,
@@ -904,14 +905,22 @@ export default function webPerformanceTest() {
         expect(ICON_BOOST_JS.includes('dirtySvgs')).assertFalse();
         expect(ICON_BOOST_JS.includes('coldLoadDone')).assertFalse();
         expect(ICON_BOOST_JS.includes('routeSawSvgChange')).assertFalse();
-        // Iteration 44A: no page-node display reset survives; the only
-        // offsetHeight read is the private overlay's single forced record.
+        // Iteration 46A: no page-node display reset survives; the only
+        // offsetHeight reads are the private overlay record and the
+        // laser-scoped reset on freshly replaced bottom-<nav> <svg> nodes.
         expect(ICON_BOOST_JS.includes('["style"].display="none"')).assertFalse();
         expect(ICON_BOOST_JS.includes(
           'd.style.display="none";void d.offsetHeight;d.style.display="block";'))
           .assertTrue();
-        expect(ICON_BOOST_JS.indexOf('offsetHeight') ===
-          ICON_BOOST_JS.lastIndexOf('offsetHeight')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'svg.style.display="none";void svg.offsetHeight;svg.style.display="";'))
+          .assertTrue();
+        const firstRead: number = ICON_BOOST_JS.indexOf('offsetHeight');
+        const lastRead: number = ICON_BOOST_JS.lastIndexOf('offsetHeight');
+        expect(firstRead >= 0).assertTrue();
+        expect(lastRead > firstRead).assertTrue();
+        expect(ICON_BOOST_JS.substring(firstRead + 11, lastRead)
+          .includes('offsetHeight')).assertFalse();
         // The perf probe still receives clean numeric counters.
         expect(ICON_BOOST_JS.includes('window.__museSvgNudgedCount=0;')).assertTrue();
       });
@@ -929,6 +938,30 @@ export default function webPerformanceTest() {
         expect(ICON_BOOST_JS.includes('rh=h;hideOverlay();shots=null;')).assertTrue();
         expect(ICON_BOOST_JS.includes('rh=h;release();')).assertFalse();
         expect(ICON_BOOST_JS.includes('runSvgNudge')).assertFalse();
+      });
+
+      it('resetsOnlyReplacedBottomNavSvgsAndHoldsImgBitmaps', 0, () => {
+        // Iteration 46A: the in-place hydration replacement (n === 6, all 6
+        // still mounted) gets ONE batched rAF reset strictly on the replaced
+        // bottom-<nav> <svg> nodes, and the continuity layer holds pre-decoded
+        // <img> data-URL bitmaps instead of inline SVG clones.
+        expect(NAV_SVG_MIN_PATH_LENGTH).assertEqual(80);
+        expect(ICON_BOOST_JS.includes('var NPMIN=' + NAV_SVG_MIN_PATH_LENGTH.toString() + ';'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('svg.__museNavSvgFixed=1;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('svg.__museNavSvgReset=1;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('nraf=requestAnimationFrame(flushNavQueue);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var withinNav=function(el,nav){try{')).assertTrue();
+        // Never a data-* attribute write on a live nav node.
+        expect(ICON_BOOST_JS.includes('setAttribute("data-')).assertFalse();
+        expect(ICON_BOOST_JS.includes('svg.dataset')).assertFalse();
+        // <img> data-URL bitmaps with an inline-clone fallback.
+        expect(ICON_BOOST_JS.includes(
+          'img.src="data:image/svg+xml;charset=utf-8,"+encodeURIComponent(xml);'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('typeof XMLSerializer!=="function"')).assertTrue();
+        expect(ICON_BOOST_JS.includes('out.push({n:img||c,l:sh.l,t:sh.t,w:sh.w,h:sh.h});'))
+          .assertTrue();
       });
     });
 
