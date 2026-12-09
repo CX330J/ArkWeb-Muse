@@ -758,7 +758,7 @@ export default function dualModeAndMultiPoolE2ETest() {
           makeNode('DIRECT', 'vless', 'bait.exampleairport.test', 443, '')
         ], [makeGroup('ExampleAirport Auto', 'url-test',
           ['🇭🇰香港01', '🇯🇵AWS-JP10 | ISP-Recommended', '剩余流量：98.36GB']) ]));
-        const example-airport: PooledSubscriptionInput = poolInput('example-airport', dataOf([
+        const exampleAirportA: PooledSubscriptionInput = poolInput('example-airport', dataOf([
           makeNode('🇭🇰香港01', 'vless', 'hk2.example-airport.test', 443, ''),
           makeNode('🇸🇬新加坡01', 'trojan', 'sg2.example-airport.test', 443, ''),
           makeNode('若无法使用请更新节点', 'vless', '', 0, '')
@@ -769,7 +769,7 @@ export default function dualModeAndMultiPoolE2ETest() {
         ], []));
 
         const merged: ParsedSubscriptionData =
-          mergeSubscriptionPools([exampleairport, example-airport, exampleairport2]);
+          mergeSubscriptionPools([exampleairport, exampleAirportA, exampleairport2]);
         // DIRECT bait dropped; duplicate HK renamed; junk banners retained
         // here (ConfigBuilder/ChainBuilder own keyword filtering).
         const names: Array<string> = [];
@@ -840,7 +840,7 @@ export default function dualModeAndMultiPoolE2ETest() {
           makeNode('🇭🇰香港01', 'vless', 'hk1.exampleairport.test', 443, ''),
           makeNode('🇯🇵AWS-JP10 | ISP-Recommended', 'vless', 'jp1.exampleairport.test', 443, '')
         ], []));
-        const example-airport: PooledSubscriptionInput = poolInput('example-airport', dataOf([
+        const exampleAirportA: PooledSubscriptionInput = poolInput('example-airport', dataOf([
           makeNode('🇭🇰香港01', 'vless', 'hk2.example-airport.test', 443, ''),
           makeNode('🇸🇬新加坡01', 'trojan', 'sg2.example-airport.test', 443, '')
         ], []));
@@ -848,7 +848,7 @@ export default function dualModeAndMultiPoolE2ETest() {
           makeNode('🇺🇸美国Trojan1', 'trojan', 'us3.exampleairport2.test', 443, '')
         ], []));
         const merged: ParsedSubscriptionData =
-          mergeSubscriptionPools([exampleairport, example-airport, exampleairport2]);
+          mergeSubscriptionPools([exampleairport, exampleAirportA, exampleairport2]);
         const real: Array<ProxyNode> = filterRealProxyNodes(merged.proxies);
         const yaml: string = ConfigBuilder.buildMihomoConfig(
           buildInputOf(dataOf(real, merged.groups), undefined));

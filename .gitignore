@@ -36,6 +36,8 @@ node_modules/
 *.key
 *.csr
 *.der
+*.jks
+*.keystore
 signing/
 .env
 .env.*
