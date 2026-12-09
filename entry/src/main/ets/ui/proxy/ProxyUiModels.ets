@@ -285,21 +285,6 @@ export class ProxyUiColors {
   static chipRestText(dark: boolean): string {
     return dark ? '#C8CDD5' : '#374151';
   }
-
-  /** Topology arrow / inactive diagram stroke. */
-  static diagramLine(dark: boolean): string {
-    return dark ? '#4B5563' : '#9CA3AF';
-  }
-
-  /** Locked / read-only badge background (HUKS, non-disableable gates). */
-  static lockedBadge(dark: boolean): string {
-    return dark ? '#1F2A24' : '#E7F4EC';
-  }
-
-  /** Locked / read-only badge text. */
-  static lockedBadgeText(dark: boolean): string {
-    return dark ? '#6EE7A0' : '#15803D';
-  }
 }
 
 // ---------------------------------------------------------------------------

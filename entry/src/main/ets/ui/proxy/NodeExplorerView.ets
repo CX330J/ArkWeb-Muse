@@ -57,11 +57,14 @@ import {
   nodeSubTagText
 } from './ProxyUiModels';
 import {
+  activeNodeMatchKeys,
   buildNodeRowKey,
   computeBucketCountsSinglePass,
   effectiveRegionCode,
+  isNodeMatchingActive,
   NODE_REGION_MEMO_CAP,
   NodeRowPartition,
+  nodeMatchesActiveKeys,
   nodeMatchesListFilter,
   partitionNodeRows
 } from './NodeListModel';
@@ -184,47 +187,17 @@ function sortDelayKey(node: ProxyNode): number {
 }
 
 /**
- * True when a node row represents the live exit — including chained display
- * names such as `落地出口 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`.
+ * Active-row matcher — re-exported from `NodeListModel` so the view and the
+ * unit suite share ONE implementation (the pure helper is directly testable
+ * without the ArkUI component graph).
  *
  * P2-17: ChainBuilder allows a node LABEL to contain the ` | ` delimiter, so
  * the plain row name can itself be multi-segment (`🇯🇵AWS-JP10 | ISP-Recommended`).
- * Comparing single segments therefore missed the live row. For a structured
- * `role | airport | <fullLabel>` name we strip the first TWO fields and compare
- * the FULL remainder against the row name, in addition to exact equality and
- * the single-segment fallback. A plain substring test is still avoided
- * (`AWS日本1` must not match `AWS-JP10`).
+ * The helper strips the first two `role | airport` fields and compares the
+ * FULL remainder (plus exact / ` | `-suffix boundaries), so the live row is
+ * highlighted and the `当前` sort hoists it without prefix false positives.
  */
-export function isNodeMatchingActive(nodeName: string, activeNodeName: string): boolean {
-  const node: string = nodeName.trim();
-  const active: string = activeNodeName.trim();
-  if (node.length === 0 || active.length === 0) {
-    return false;
-  }
-  if (node === active) {
-    return true;
-  }
-  if (active.indexOf('|') < 0) {
-    return false;
-  }
-  // Structured `role | airport | <fullLabel>`: the row name IS the full label.
-  const firstSep: number = active.indexOf('|');
-  const afterRole: string = active.substring(firstSep + 1);
-  const secondSep: number = afterRole.indexOf('|');
-  if (secondSep >= 0) {
-    const fullLabel: string = afterRole.substring(secondSep + 1).trim();
-    if (fullLabel === node) {
-      return true;
-    }
-  }
-  const segments: Array<string> = active.split('|');
-  for (let i = 0; i < segments.length; i++) {
-    if (segments[i].trim() === node) {
-      return true;
-    }
-  }
-  return false;
-}
+export { isNodeMatchingActive } from './NodeListModel';
 
 /**
  * Sorts in place following MainWindow.xaml.cs semantics:
@@ -677,36 +650,21 @@ export struct NodeExplorerView {
   }
 
   /**
-   * Split the active node label into its ` | ` segments ONCE per active-name
-   * change. `isRowActive` is consulted up to 6× per row, so re-splitting the
-   * composite string per call was pure waste.
+   * Split the active node label into its exact-match keys ONCE per active-name
+   * change. `isRowActive` is consulted up to 6× per row, so re-deriving the
+   * composite `|` variants per call was pure waste.
    *
-   * P2-17: a node LABEL may itself contain ` | `, so the `role | airport |
-   * <fullLabel>` remainder is ALSO cached as one candidate — otherwise a row
-   * named `🇯🇵AWS-JP10 | ISP-Recommended` (two segments) never matches a
-   * single segment.
+   * P2-17: a node LABEL may itself contain ` | `, so the cached key set
+   * includes the FULL `role | airport | <fullLabel>` remainder and every
+   * ` | `-boundary suffix — never a bare single-segment split — otherwise a
+   * row named `🇯🇵AWS-JP10 | ISP-Recommended` (two segments) never matches.
    */
   private refreshActiveSegments(): void {
     if (this.activeSegmentsSource === this.activeNodeName) {
       return;
     }
     this.activeSegmentsSource = this.activeNodeName;
-    const segments: Array<string> = this.activeNodeName.split('|');
-    const out: Array<string> = [];
-    for (let i = 0; i < segments.length; i++) {
-      const trimmed: string = segments[i].trim();
-      if (trimmed.length > 0) {
-        out.push(trimmed);
-      }
-    }
-    // Structured `role | airport | <fullLabel>`: cache the full label too.
-    if (segments.length >= 3) {
-      const fullLabel: string = segments.slice(2).join('|').trim();
-      if (fullLabel.length > 0 && out.indexOf(fullLabel) < 0) {
-        out.push(fullLabel);
-      }
-    }
-    this.activeSegments = out;
+    this.activeSegments = activeNodeMatchKeys(this.activeNodeName);
   }
 
   /**
@@ -759,7 +717,7 @@ export struct NodeExplorerView {
       return isNodeMatchingActive(nodeName, this.activeNodeName)
         || (this.pendingActiveName.length > 0 && node === this.pendingActiveName);
     }
-    if (this.activeSegments.indexOf(node) >= 0) {
+    if (nodeMatchesActiveKeys(node, this.activeSegments)) {
       return true;
     }
     return this.pendingActiveName.length > 0 && node === this.pendingActiveName;
@@ -1210,6 +1168,9 @@ export struct NodeExplorerView {
                     .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                     .stateEffect(true)
                     .onClick(() => this.expandTimedOutRows())
+                    .accessibilityText('展开更多超时节点，已显示 '
+                      + this.timedOutVisibleCount.toString() + ' 个，共 '
+                      + this.timedOutRows.length.toString() + ' 个')
                 }
               }
               .width('100%')

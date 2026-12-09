@@ -140,14 +140,14 @@ export struct NetworkAutomationCard {
       return dark ? '#93C5FD' : '#0A59F7';
     }
     if (action === 'enable_chained') {
-      return dark ? '#FBBF24' : '#92400E';
+      return ProxyUiColors.warn(dark);
     }
     return ProxyUiColors.textTertiary(dark);
   }
 
   /** AA-safe success ink for the live pill (light `success` is 4.49:1). */
   private pillInkColor(): string {
-    return this.darkMode ? '#4ADE80' : '#166534';
+    return ProxyUiColors.success(this.darkMode);
   }
 
   private isOnWifi(): boolean {
@@ -369,7 +369,7 @@ export struct NetworkAutomationCard {
 
       Text('✕')
         .fontSize(13)
-        .fontColor(this.darkMode ? '#F87171' : '#B91C1C')
+        .fontColor(ProxyUiColors.danger(this.darkMode))
         .width(28)
         .height(28)
         .textAlign(TextAlign.Center)
@@ -445,7 +445,7 @@ export struct NetworkAutomationCard {
       if (this.formError.length > 0) {
         Text(this.formError)
           .fontSize(11)
-          .fontColor(this.darkMode ? '#F87171' : '#B91C1C')
+          .fontColor(ProxyUiColors.danger(this.darkMode))
       }
 
       Row({ space: 8 }) {
@@ -457,6 +457,7 @@ export struct NetworkAutomationCard {
           .height(36)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .layoutWeight(1)
+          .accessibilityText('取消编辑 Wi-Fi 规则')
           .onClick(() => this.closeForm())
         Button(this.editingRuleId.length > 0 ? '保存修改' : '保存规则')
           .fontSize(12)
@@ -467,6 +468,7 @@ export struct NetworkAutomationCard {
           .height(36)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .layoutWeight(2)
+          .accessibilityText(this.editingRuleId.length > 0 ? '保存修改的 Wi-Fi 规则' : '保存新 Wi-Fi 规则')
           .onClick(() => this.saveForm())
       }
       .width('100%')
@@ -702,6 +704,7 @@ export struct NetworkAutomationCard {
               .height(36)
               .width('100%')
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+              .accessibilityText('添加当前 Wi-Fi 为直连规则')
               .onClick(() => this.addCurrentWifiRule())
           } else {
             Button('+ 新建 Wi-Fi 规则')
@@ -713,6 +716,7 @@ export struct NetworkAutomationCard {
               .height(36)
               .width('100%')
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+              .accessibilityText('新建 Wi-Fi 规则')
               .onClick(() => this.beginAddRule())
           }
 

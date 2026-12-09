@@ -80,7 +80,6 @@ const STANDARD_OPTIMISTIC_TIMEOUT_MS: number = 2000;
  * the sheet's AA contract for an 11fp label.
  */
 const ACTION_INK_DARK: string = '#93B4F8';
-const DANGER_INK_LIGHT: string = '#B91C1C';
 const CHAIN_ACTIVE_FILL: string = '#15803D';
 const CHIP_ACTIVE_INK: string = '#FFFFFF';
 
@@ -466,7 +465,7 @@ export struct SubscriptionSheet {
 
   /** AA-safe ink for the soft destructive `删除` action (both themes). */
   private dangerInk(): string {
-    return this.darkMode ? ProxyUiColors.danger(true) : DANGER_INK_LIGHT;
+    return ProxyUiColors.danger(this.darkMode);
   }
 
   /** Solid fill for an ACTIVE 普通 pill (white ink >= 4.5:1 in both themes). */

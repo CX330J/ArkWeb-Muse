@@ -42,10 +42,12 @@ export function accountMetaText(deviceModel: string, cookieCount: number): strin
 /**
  * 当前 pill fill. The dark-mode accent `#3B82F6` only reaches ~3.7:1 against
  * white 11sp text; the deeper `#2563EB` keeps the pill >= 4.5:1 (WCAG AA)
- * while staying visually on the same blue accent ramp.
+ * while staying visually on the same blue accent ramp. Delegates to the shared
+ * `accentSolid` token (light `#0A59F7` / dark `#2563EB`) — the AA-safe
+ * solid-button fill — so this can never drift from the rest of the shell.
  */
 export function activePillBackground(isDark: boolean): string {
-  return isDark ? '#2563EB' : '#0A59F7';
+  return getPalette(isDark).accentSolid;
 }
 
 /**

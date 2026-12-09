@@ -42,6 +42,78 @@ export const NODE_REGION_MEMO_CAP: number = 512;
 /** NUL separator so `name + server` memo keys can never collide. */
 const REGION_MEMO_SEP: string = String.fromCharCode(0);
 
+/** Delimiter between structured chain-name fields (`role | airport | label`). */
+const ACTIVE_NAME_DELIMITER: string = '|';
+
+/**
+ * Every row name that the active exit label can represent.
+ *
+ * P2-17: ChainBuilder stamps chains as `role | airport | <label>` and a node
+ * LABEL may itself contain the ` | ` delimiter (e.g.
+ * `落地出口 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`). Splitting on `|` and
+ * comparing single segments therefore missed the live row whenever the plain
+ * row name was multi-segment. The accepted keys are:
+ *
+ *   1. the FULL active label (exact match);
+ *   2. every ` | `-boundary suffix (the trailing label may be multi-segment);
+ *   3. the FULL remainder after stripping the `role | airport | ` header;
+ *   4. every individual field (legacy per-field match, preserved for hosts
+ *      that pass a bare role/airport/label fragment).
+ *
+ * Every key is compared by EXACT string equality — never a substring test —
+ * so `AWS日本1` can never match `AWS-JP10`.
+ */
+export function activeNodeMatchKeys(activeNodeName: string): Array<string> {
+  const active: string = activeNodeName.trim();
+  const keys: Array<string> = [];
+  if (active.length === 0) {
+    return keys;
+  }
+  keys.push(active);
+  const segments: Array<string> = active.split(ACTIVE_NAME_DELIMITER);
+  // (2) ` | `-boundary suffixes: join from each boundary and trim the padding
+  // so `A | B | C` also yields `B | C` (a multi-segment trailing label).
+  for (let i = 1; i < segments.length; i++) {
+    const suffix: string = segments.slice(i).join(ACTIVE_NAME_DELIMITER).trim();
+    if (suffix.length > 0 && keys.indexOf(suffix) < 0) {
+      keys.push(suffix);
+    }
+  }
+  // (3) structured `role | airport | <fullLabel>`: the label is the FULL
+  // remainder after the first two fields — never a single split segment.
+  if (segments.length >= 3) {
+    const fullLabel: string = segments.slice(2).join(ACTIVE_NAME_DELIMITER).trim();
+    if (fullLabel.length > 0 && keys.indexOf(fullLabel) < 0) {
+      keys.push(fullLabel);
+    }
+  }
+  // (4) individual fields (exact equality only).
+  for (let i = 0; i < segments.length; i++) {
+    const field: string = segments[i].trim();
+    if (field.length > 0 && keys.indexOf(field) < 0) {
+      keys.push(field);
+    }
+  }
+  return keys;
+}
+
+/** True when a row name exactly equals one pre-computed active-match key. */
+export function nodeMatchesActiveKeys(nodeName: string, activeKeys: Array<string>): boolean {
+  const node: string = nodeName.trim();
+  return node.length > 0 && activeKeys.indexOf(node) >= 0;
+}
+
+/**
+ * True when a node row represents the live exit — including chained display
+ * names such as `落地出口 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`.
+ *
+ * Delegates to {@link activeNodeMatchKeys} so the active-row highlight and the
+ * `当前` sort agree with the view's cached key set by construction.
+ */
+export function isNodeMatchingActive(nodeName: string, activeNodeName: string): boolean {
+  return nodeMatchesActiveKeys(nodeName, activeNodeMatchKeys(activeNodeName));
+}
+
 /** Classifier fallback used when the raw `regionCode` is not a real ISO-2. */
 function classifyEffectiveRegion(node: ProxyNode): string {
   const match = classifyNodeRegion(node.name, node.server);
