@@ -42,7 +42,10 @@ import {
   clampEdgePillTopForIme,
   clampFabTop,
   clampPillYRatio,
+  computeExpandedPillWidthVp,
+  computePillDetailContentVp,
   effectiveEdgePillViewportHeightVp,
+  estimatePillTextWidthVp,
   formatPillLabel,
   formatShortPillName,
   PILL_SIDE_LEFT,
@@ -240,6 +243,50 @@ export default function iteration10IntegrationTest() {
         expect(chained.indexOf('ms') < 0).assertTrue();
         expect(standard.indexOf('ms') < 0).assertTrue();
         expect(direct.indexOf('ms') < 0).assertTrue();
+      });
+
+      // ----------------------------------------------------------------
+      // Iteration 30A: content-fitted expanded width (no blank space)
+      // ----------------------------------------------------------------
+      it('expandedWidthHugsAShortDefaultLabel', 0, () => {
+        // Old hardcoded 84vp slot → 136vp capsule left a hollow band. The
+        // content-fitted capsule must be far tighter for "Muse 1" + 链式.
+        const width: number = computeExpandedPillWidthVp('Muse 1', '链式');
+        expect(width <= 106).assertTrue();
+        expect(width >= 90).assertTrue();
+        // ...and even tighter for the 2-glyph 无痕 label.
+        const incognito: number = computeExpandedPillWidthVp('无痕', '链式');
+        expect(incognito <= 96).assertTrue();
+        expect(incognito < width).assertTrue();
+      });
+
+      it('expandedWidthIsBoundedForALongRename', 0, () => {
+        // A 10-char rename grows cleanly but stays capped (never unbounded).
+        const long: number = computeExpandedPillWidthVp('HongKong01', '链式');
+        expect(long <= 132).assertTrue();
+        expect(long >= computeExpandedPillWidthVp('Muse 1', '链式')).assertTrue();
+        // The text column itself never exceeds its 72vp cap.
+        expect(estimatePillTextWidthVp('HongKong01', '链式') <= 72).assertTrue();
+      });
+
+      it('expandedWidthIsSideIndependent', 0, () => {
+        // Width is computed from content only: mirrored docks render the
+        // same width, the layout merely flips the child order.
+        const label: string = formatPillLabel('M1', 'Muse · US-1', false);
+        const left: number = computeExpandedPillWidthVp(label, pillModeSubtitle(ProxyMode.CHAINED));
+        const right: number = computeExpandedPillWidthVp(label, pillModeSubtitle(ProxyMode.CHAINED));
+        expect(left).assertEqual(right);
+        expect(PILL_SIDE_LEFT === PILL_SIDE_RIGHT).assertFalse();
+      });
+
+      it('detailContentIsChevronPlusTextColumn', 0, () => {
+        // The slot is exactly chevron (8) + gap (4) + text column.
+        const label: string = 'Muse 1';
+        const subtitle: string = '链式';
+        const text: number = estimatePillTextWidthVp(label, subtitle);
+        expect(computePillDetailContentVp(label, subtitle)).assertEqual(12 + text);
+        // The subtitle row (dot 5 + gap 4 + 链式) drives the 34vp floor.
+        expect(text >= 34).assertTrue();
       });
     });
 

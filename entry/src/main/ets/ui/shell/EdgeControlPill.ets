@@ -15,9 +15,9 @@
  *
  *    The capsule is ONE persistent Row in both states: the badge is mounted
  *    once and the detail slot is a clipped container whose width/opacity
- *    animate 0 <-> 92vp, so no subtree is created or destroyed mid-animation
- *    (the old `if (expanded)` swap let ArkUI fade a brand-new Row in, which
- *    read as a white flash on a left-docked pill).
+ *    animate 0 <-> content-fitted width, so no subtree is created or
+ *    destroyed mid-animation (the old `if (expanded)` swap let ArkUI fade a
+ *    brand-new Row in, which read as a white flash on a left-docked pill).
  * 3. 2nd tap (while expanded) cancels the timer, collapses the capsule and
  *    opens the Control Hub.
  * 4. Vertical drag repositions the pill; the position is committed on drag
@@ -51,26 +51,42 @@ const PILL_EXPANDED_HEIGHT_VP: number = 42;
 const PILL_NAME_MAX_CHARS: number = 10;
 /** Account badge diameter (vp). */
 const BADGE_SIZE_VP: number = 26;
-/**
- * Expandable detail slot (chevron + name/mode) content width (vp). The slot
- * itself is a PERSISTENT, clipped container whose width animates between 0
- * and `PILL_DETAIL_CONTENT_VP + PILL_DETAIL_GAP_VP`; the badge next to it is
- * never torn down, so expanding can never flash.
+/*
+ * Iteration 30A: the expanded detail slot is CONTENT-FITTED instead of the
+ * old hardcoded 84vp. The previous fixed width reserved ~30vp of dead space
+ * for a short label like "Muse 1", which read as a hollow gap between the
+ * name and the badge on a left-docked pill and as a blank tail past the
+ * chevron on a right-docked pill. The slot now hugs the actual glyphs.
  */
-const PILL_DETAIL_CONTENT_VP: number = 84;
+/** Wall chevron glyph width (vp). */
+const PILL_CHEVRON_W_VP: number = 8;
+/** Gap between the wall chevron and the name/mode column (vp). */
+const PILL_CHEVRON_GAP_VP: number = 4;
+/** Minimum text column width (vp) — keeps a one-char label legible. */
+const PILL_TEXT_COL_MIN_VP: number = 34;
+/** Maximum text column width (vp) — long custom names stay bounded. */
+const PILL_TEXT_COL_MAX_VP: number = 72;
+/** Safety slack added to the measured label width (vp). */
+const PILL_LABEL_SLACK_VP: number = 4;
+/** Glyph advance for CJK / full-width characters at 12fp (vp). */
+const PILL_CJK_ADVANCE_VP: number = 12.5;
+/** Glyph advance for CJK / full-width characters at 11fp (vp). */
+const PILL_CJK_ADVANCE_SMALL_VP: number = 11.5;
+/** Glyph advance for narrow ASCII (space, '.', '·', '-', i, l, 1, I) (vp). */
+const PILL_NARROW_ADVANCE_VP: number = 4.5;
+/** Glyph advance for the remaining ASCII / digits at 12fp (vp). */
+const PILL_ASCII_ADVANCE_VP: number = 7.5;
+/** Mode subtitle row: state dot + gap before the subtitle text (vp). */
+const PILL_SUBTITLE_DOT_VP: number = 5;
+const PILL_SUBTITLE_DOT_GAP_VP: number = 4;
 /** Breathing gap between the badge and the detail slot (vp). */
-const PILL_DETAIL_GAP_VP: number = 8;
-/** Animated width of the detail slot when expanded (vp). */
-const PILL_DETAIL_WIDTH_VP: number = PILL_DETAIL_CONTENT_VP + PILL_DETAIL_GAP_VP;
+const PILL_DETAIL_GAP_VP: number = 6;
 /** Collapsed horizontal padding: keeps the 34vp handle perfectly centred. */
 const PILL_COLLAPSED_PADDING_VP: number = (PILL_WIDTH_VP - BADGE_SIZE_VP) / 2;
 /** Expanded padding on the wall side (vp). */
-const PILL_EXPANDED_WALL_PADDING_VP: number = 10;
+const PILL_EXPANDED_WALL_PADDING_VP: number = 8;
 /** Expanded padding on the badge (inward) side (vp). */
-const PILL_EXPANDED_INNER_PADDING_VP: number = 8;
-/** Expanded capsule width: badge + detail slot + both paddings (vp). */
-const PILL_EXPANDED_WIDTH_VP: number = BADGE_SIZE_VP + PILL_DETAIL_WIDTH_VP +
-  PILL_EXPANDED_WALL_PADDING_VP + PILL_EXPANDED_INNER_PADDING_VP;
+const PILL_EXPANDED_INNER_PADDING_VP: number = 6;
 /** Status ring stroke width around the badge (vp). */
 const BADGE_RING_WIDTH_VP: number = 2.5;
 /** Minimum clearance above (below top inset) and below the pill (vp). */
@@ -173,6 +189,62 @@ export function pillModeSubtitle(mode: ProxyMode): string {
     return '普通';
   }
   return '直连';
+}
+
+/** Per-character advance estimate (vp); CJK/full-width glyphs are wider. */
+function pillCharAdvanceVp(code: number, cjkAdvanceVp: number): number {
+  if (code >= 0x2E80) {
+    return cjkAdvanceVp;
+  }
+  // Narrow ASCII: space, '.', '·', '-', 'i', 'l', '1', 'I'.
+  if (code === 32 || code === 46 || code === 183 || code === 45 ||
+    code === 105 || code === 108 || code === 49 || code === 73) {
+    return PILL_NARROW_ADVANCE_VP;
+  }
+  return PILL_ASCII_ADVANCE_VP;
+}
+
+/** Estimated rendered width (vp) of one single-line run of text. */
+function measurePillLineWidthVp(text: string, cjkAdvanceVp: number): number {
+  let width: number = 0;
+  for (let i = 0; i < text.length; i++) {
+    width += pillCharAdvanceVp(text.charCodeAt(i), cjkAdvanceVp);
+  }
+  return width;
+}
+
+/**
+ * Content-fitted width of the name/mode text column (vp).
+ *
+ * The column must fit BOTH the 12fp name line and the 11fp subtitle row
+ * (`dot + gap + mode`); the wider of the two wins, clamped to a legible
+ * minimum and a bounded maximum so a long custom rename can never bloat the
+ * capsule. This is what removes the old hardcoded 84vp slot: "Muse 1" +
+ * "链式" only needs ~43vp, so the capsule hugs its label instead of leaving
+ * a hollow blank band.
+ */
+export function estimatePillTextWidthVp(label: string, modeSubtitle: string): number {
+  const labelWidth: number = measurePillLineWidthVp(label, PILL_CJK_ADVANCE_VP) +
+    PILL_LABEL_SLACK_VP;
+  const subtitleWidth: number = PILL_SUBTITLE_DOT_VP + PILL_SUBTITLE_DOT_GAP_VP +
+    measurePillLineWidthVp(modeSubtitle, PILL_CJK_ADVANCE_SMALL_VP);
+  const raw: number = Math.ceil(Math.max(labelWidth, subtitleWidth));
+  return Math.min(PILL_TEXT_COL_MAX_VP, Math.max(PILL_TEXT_COL_MIN_VP, raw));
+}
+
+/** Detail slot content width (wall chevron + gap + text column), vp. */
+export function computePillDetailContentVp(label: string, modeSubtitle: string): number {
+  return PILL_CHEVRON_W_VP + PILL_CHEVRON_GAP_VP + estimatePillTextWidthVp(label, modeSubtitle);
+}
+
+/**
+ * Full expanded capsule width for the current label + mode (vp):
+ * badge + detail content + badge gap + wall/inner paddings. Mirrored dock
+ * sides produce the identical width (the layout only flips order).
+ */
+export function computeExpandedPillWidthVp(label: string, modeSubtitle: string): number {
+  return BADGE_SIZE_VP + computePillDetailContentVp(label, modeSubtitle) +
+    PILL_DETAIL_GAP_VP + PILL_EXPANDED_WALL_PADDING_VP + PILL_EXPANDED_INNER_PADDING_VP;
 }
 
 /** Clamp a persisted / dragged vertical ratio into the safe band. */
@@ -540,7 +612,25 @@ export struct EdgeControlPill {
 
   /** Animated capsule width: the compact handle grows into the detail row. */
   private capsuleWidthVp(): number {
-    return this.expanded ? PILL_EXPANDED_WIDTH_VP : PILL_WIDTH_VP;
+    if (!this.expanded) {
+      return PILL_WIDTH_VP;
+    }
+    return computeExpandedPillWidthVp(this.currentPillLabel(), this.currentModeSubtitle());
+  }
+
+  /** Current expanded-capsule account label (content-fitted width source). */
+  private currentPillLabel(): string {
+    return formatPillLabel(this.activeProfileBadge, this.activeProfileName, this.isIncognito);
+  }
+
+  /** Current mode subtitle (content-fitted width source). */
+  private currentModeSubtitle(): string {
+    return pillModeSubtitle(this.proxyMode);
+  }
+
+  /** Content-fitted detail slot content width for the live label + mode (vp). */
+  private detailContentVp(): number {
+    return computePillDetailContentVp(this.currentPillLabel(), this.currentModeSubtitle());
   }
 
   /** Animated horizontal padding; mirrors per dock side. */
@@ -693,11 +783,13 @@ export struct EdgeControlPill {
         .fontColor(this.palette().textPrimary)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
-      Row({ space: 4 }) {
+        .width('100%')
+        .textAlign(this.dockSide === PILL_SIDE_LEFT ? TextAlign.End : TextAlign.Start)
+      Row({ space: PILL_SUBTITLE_DOT_GAP_VP }) {
         // Subtle state dot: amber starting, red error, slate idle.
         Circle()
-          .width(5)
-          .height(5)
+          .width(PILL_SUBTITLE_DOT_VP)
+          .height(PILL_SUBTITLE_DOT_VP)
           .fill(pillRingColor(this.proxyState, this.proxyMode))
         Text(pillModeSubtitle(this.proxyMode))
           .fontSize(FONT_CAPTION)
@@ -708,6 +800,7 @@ export struct EdgeControlPill {
       }
       .alignItems(VerticalAlign.Center)
     }
+    .width(estimatePillTextWidthVp(this.currentPillLabel(), this.currentModeSubtitle()))
     .alignItems(this.dockSide === PILL_SIDE_LEFT
       ? HorizontalAlign.End : HorizontalAlign.Start)
   }
@@ -723,7 +816,7 @@ export struct EdgeControlPill {
   @Builder
   private pillDetailSlot() {
     Row() {
-      Row({ space: 6 }) {
+      Row({ space: PILL_CHEVRON_GAP_VP }) {
         if (this.dockSide === PILL_SIDE_LEFT) {
           this.wallChevron()
           this.pillTextColumn()
@@ -732,10 +825,12 @@ export struct EdgeControlPill {
           this.wallChevron()
         }
       }
-      .width(PILL_DETAIL_CONTENT_VP)
+      .width(this.detailContentVp())
       .alignItems(VerticalAlign.Center)
+      // Hug the badge: no hollow gap between the label and the inward badge.
+      .justifyContent(this.dockSide === PILL_SIDE_LEFT ? FlexAlign.End : FlexAlign.Start)
     }
-    .width(this.expanded ? PILL_DETAIL_WIDTH_VP : 0)
+    .width(this.expanded ? this.detailContentVp() + PILL_DETAIL_GAP_VP : 0)
     // Match the collapsed capsule's inner box so the invisible slot can never
     // overflow (and stretch) the compact handle.
     .height(this.expanded ? PILL_EXPANDED_HEIGHT_VP : PILL_COLLAPSED_HEIGHT_VP)
