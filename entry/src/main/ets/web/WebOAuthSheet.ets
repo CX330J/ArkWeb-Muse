@@ -47,6 +47,7 @@ import {
 import { getPalette } from '../ui/theme/DesignTokens';
 import { FRAME_BOOST_IDLE_MS, shouldUpdateProgressBar } from './MuseWebHost';
 import {
+  buildAcceptLanguageHeaders,
   buildProxyGateBlockedResponse,
   buildScrollSmoothnessScript,
   configureControllerPerformance,
@@ -74,11 +75,27 @@ const A11Y_BACK: string = '返回上一页';
 const A11Y_RELOAD: string = '重新加载';
 const A11Y_CLOSE: string = '关闭登录窗口';
 const TOP_BAR_HEIGHT_VP: number = 48;
-/** Popup loads keep the account's mobile-US Accept-Language. */
-const POPUP_ACCEPT_LANGUAGE: string = 'en-US,en;q=0.9';
 /** Sheet-local BFCache sizing: 4 pages / 5 minutes (short-lived popups). */
 const POPUP_BF_CACHE_SIZE: number = 4;
 const POPUP_BF_CACHE_TTL_SEC: number = 300;
+
+/**
+ * Pure attach-time load policy (P2-13 / audit-2).
+ *
+ * Only an opener-RELEASED plain http(s) link (`loadUrlOnAttach === true`,
+ * host already called `setWebController(null)`) may be stopped + reloaded by
+ * this sheet. Opener-bound OAuth popups (`window.open('', name)` + form
+ * submit / `about:blank`) keep `loadUrlOnAttach === false`: the opener owns
+ * the document and writes the login form into it, so a `stop()` + reload
+ * here would destroy that form and hang the sign-in flow.
+ */
+export function shouldLoadPopupOnAttach(loadUrlOnAttach: boolean, popupUrl: string): boolean {
+  if (!loadUrlOnAttach) {
+    return false;
+  }
+  const target: string = popupUrl.trim().toLowerCase();
+  return target.startsWith('http://') || target.startsWith('https://');
+}
 
 @Component
 export struct WebOAuthSheet {
@@ -99,6 +116,13 @@ export struct WebOAuthSheet {
   @Prop loadUrlOnAttach: boolean = false;
   /** Active account's mobile-US UA (setCustomUserAgent is per web context). */
   @Prop accountUserAgent: string = '';
+  /**
+   * Active account's mobile-US Accept-Language (P2-12). Popup loads must
+   * send the SAME header as the main host instead of a hardcoded literal,
+   * so an account with a different persona never diverges between the main
+   * web view and its OAuth popups.
+   */
+  @Prop acceptLanguage: string = 'en-US,en;q=0.9';
   /** Active account's UA client hints metadata (may be omitted). */
   @Prop userAgentMetadata: webview.UserAgentMetadata | null = null;
   /** Active account's incognito flag — popup inherits it. */
@@ -304,9 +328,9 @@ export struct WebOAuthSheet {
       // No load in flight — fine.
     }
     try {
-      const headers: Array<Header> = [
-        { headerKey: 'Accept-Language', headerValue: POPUP_ACCEPT_LANGUAGE }
-      ];
+      // P2-12: the popup carries the SAME sanitized Accept-Language as the
+      // main host (account fingerprint) — never a hardcoded literal.
+      const headers: Array<Header> = buildAcceptLanguageHeaders(this.acceptLanguage);
       this.popupController.loadUrl(this.popupUrl, headers);
     } catch (err) {
       appLogger.error(TAG, 'loadUrl failed: ' + describeCatchError(err));
@@ -327,7 +351,14 @@ export struct WebOAuthSheet {
       this.loadError = '';
       if (this.deferredLoadPending && this.popupUrl.length > 0) {
         this.applyIdentity();
-        this.loadPopupUrl();
+        // P2-13: replay the deferred load ONLY for opener-released http(s)
+        // links. An opener-bound popup must not be stopped + reloaded even
+        // when the gate reopens.
+        if (shouldLoadPopupOnAttach(this.loadUrlOnAttach, this.popupUrl)) {
+          this.loadPopupUrl();
+        } else {
+          this.deferredLoadPending = false;
+        }
       }
       return;
     }
@@ -522,16 +553,21 @@ export struct WebOAuthSheet {
             // back from an SSO redirect is instant instead of a reload.
             configureControllerPerformance(
               this.popupController, POPUP_BF_CACHE_SIZE, POPUP_BF_CACHE_TTL_SEC);
-            // Explicit load with the spoofed UA already in place. A true
-            // OAuth popup whose opener already started a navigation is
-            // stopped first inside loadPopupUrl(). While the gate is closed
-            // the load is deferred to onProxyGateChanged().
+            // P2-13: explicit load ONLY for opener-released plain http(s)
+            // links (`loadUrlOnAttach === true`). A true OAuth popup keeps
+            // the opener (`window.open('', name)` + form submit /
+            // about:blank) and writes its login form itself — the old
+            // unconditional stop()+load('about:blank') destroyed it. While
+            // the gate is closed the load is deferred to
+            // onProxyGateChanged() and re-checked there.
             if (this.popupUrl.length > 0) {
-              if (this.proxyGateReady) {
-                this.loadPopupUrl();
-              } else {
+              if (!this.proxyGateReady) {
                 this.deferredLoadPending = true;
+              } else if (shouldLoadPopupOnAttach(this.loadUrlOnAttach, this.popupUrl)) {
+                this.loadPopupUrl();
               }
+              // Else: identity already applied above; the opener owns the
+              // document and performs the navigation.
             }
             this.syncBackState();
             this.onSheetWebAttached(this.popupController);

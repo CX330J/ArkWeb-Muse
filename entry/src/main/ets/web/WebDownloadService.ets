@@ -35,6 +35,20 @@ const TAG: string = 'WebDownloadService';
 /** Streaming copy chunk size (64 KB) — B9: never buffer whole files. */
 const COPY_CHUNK_SIZE: number = 64 * 1024;
 
+/**
+ * P2-20 / audit-2: emitted whenever a NEW download is accepted, carrying the
+ * SANITIZED suggested file name (`{ value: string }`). The host dialog can
+ * therefore show a real name instead of a blank/placeholder label before the
+ * first progress tick. String event ids are the fully-typed generic API on
+ * API 26, matching the existing progress/state events.
+ */
+export const DOWNLOAD_NAME_EVENT: string = 'webDownloadName';
+
+/** Payload carried by {@link DOWNLOAD_NAME_EVENT}. */
+export interface DownloadSuggestedNamePayload {
+  value: string;
+}
+
 /** cacheDir subdirectory for in-flight downloads. */
 const DOWNLOAD_SUBDIR: string = 'web_download';
 
@@ -466,12 +480,29 @@ export class WebDownloadCoordinator {
   private bindDelegateCallbacks(): void {
     this.delegate.onBeforeDownload((item: webview.WebDownloadItem) => {
       try {
+        // P2-19: a new download supersedes any previous session. Cancel the
+        // stale item and drop its temp file BEFORE it can replace this
+        // coordinator's state, so the old transfer never keeps running (or
+        // reports into the new session's progress/state UI).
+        const stale: webview.WebDownloadItem | null = this.currentItem;
+        if (stale !== null && stale !== item) {
+          try {
+            stale.cancel();
+          } catch (err) {
+            CoreServices.logger.warn(TAG, 'cancel stale download failed: ' + describeCatchError(err));
+          }
+          this.deleteTempQuietly();
+        }
         this.currentItem = item;
         this.percent = 0;
         const suggested: string = this.safeSuggestedName(item);
         const cacheDir: string = this.resolveCacheDir();
         ensureDownloadDir(cacheDir);
+        const safeName: string = sanitizeDownloadFileName(suggested);
         this.currentTempPath = buildSafeDownloadPath(cacheDir, suggested);
+        // P2-20: publish the SANITIZED suggested name before the transfer
+        // starts so the dialog can render the real file name immediately.
+        this.postDownloadName(safeName);
         // Start immediately into the cache dir; the save picker runs on finish.
         item.start(this.currentTempPath);
         this.postState(DOWNLOAD_STATE_DOWNLOADING);
@@ -481,6 +512,11 @@ export class WebDownloadCoordinator {
       }
     });
     this.delegate.onDownloadUpdated((item: webview.WebDownloadItem) => {
+      // P2-19: stale-item events from a superseded/cancelled transfer must
+      // never advance the CURRENT session's progress bar.
+      if (this.currentItem !== null && item !== this.currentItem) {
+        return;
+      }
       try {
         const pct: number = item.getPercentComplete();
         if (pct !== this.percent) {
@@ -492,6 +528,11 @@ export class WebDownloadCoordinator {
       }
     });
     this.delegate.onDownloadFailed((item: webview.WebDownloadItem) => {
+      // P2-19: a stale failure (e.g. the item replaced above was cancelled)
+      // must not tear down the live session or flash 下载失败 for it.
+      if (this.currentItem !== null && item !== this.currentItem) {
+        return;
+      }
       try {
         this.deleteTempQuietly();
         this.postState(DOWNLOAD_STATE_FAILED);
@@ -500,6 +541,11 @@ export class WebDownloadCoordinator {
       }
     });
     this.delegate.onDownloadFinish((item: webview.WebDownloadItem) => {
+      // P2-19: a stale finish (previous session) must not mark the current
+      // transfer as completed.
+      if (this.currentItem !== null && item !== this.currentItem) {
+        return;
+      }
       this.postState(DOWNLOAD_STATE_SUCCESS);
     });
   }
@@ -577,6 +623,16 @@ export class WebDownloadCoordinator {
       emitter.emit<number>(DOWNLOAD_PROGRESS_EVENT_ID, { data: percent });
     } catch (err) {
       CoreServices.logger.warn(TAG, 'emit progress failed: ' + describeCatchError(err));
+    }
+  }
+
+  /** P2-20: publish the sanitized suggested file name of a new download. */
+  private postDownloadName(value: string): void {
+    try {
+      const payload: DownloadSuggestedNamePayload = { value: value };
+      emitter.emit<DownloadSuggestedNamePayload>(DOWNLOAD_NAME_EVENT, { data: payload });
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'emit name failed: ' + describeCatchError(err));
     }
   }
 

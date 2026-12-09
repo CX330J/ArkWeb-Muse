@@ -45,8 +45,63 @@ const TAG: string = 'ArkWebMuseAbility';
 /** Default for US_LOCALE_FORCE_ENABLED before preferences exist. */
 const US_LOCALE_DEFAULT: boolean = true;
 
-/** Clamp for numeric Want parameters (positive signed 32-bit). */
-const MAX_WANT_NUMBER: number = 2147483647;
+/**
+ * Clamp for the `muse.notificationId` Want parameter (positive signed
+ * 32-bit): notification ids are small integers and the OS APIs that consume
+ * them are int32-scoped.
+ */
+export const MAX_WANT_NUMBER: number = 2147483647;
+
+/**
+ * Clamp for the `muse.nonce` Want parameter (P2-8 / audit-2).
+ *
+ * The nonce is a `Date.now()`-scale millisecond timestamp (~1.7e12). The
+ * old shared 32-bit clamp truncated every nonce to 2147483647, so two taps
+ * (and every later tap) carried the SAME nonce and lost monotonic tap
+ * identity. Nonces are compared/serialized as JS numbers, so the correct
+ * ceiling is Number.MAX_SAFE_INTEGER.
+ */
+export const MAX_WANT_NONCE: number = Number.MAX_SAFE_INTEGER;
+
+/**
+ * Manual non-negative integer parse with an explicit ceiling (no parseInt
+ * dependency in ArkTS). Parsing stops at the first non-digit; a value that
+ * would exceed `maxValue` is clamped EXACTLY to `maxValue`.
+ */
+export function parseBoundedWantNumber(text: string, maxValue: number): number {
+  let value: number = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code: number = text.charCodeAt(i);
+    if (code < 48 || code > 57) {
+      return value;
+    }
+    value = value * 10 + (code - 48);
+    if (value > maxValue) {
+      return maxValue;
+    }
+  }
+  return value;
+}
+
+/**
+ * Pure publication policy for a bottom safe-area sample (P2-16).
+ *
+ * `writeBottomInset` ignores invalid samples and any zero that arrives
+ * BEFORE the first real measurement (pre-layout / API failure), but once a
+ * positive inset has been measured a later zero is a REAL value (gesture
+ * bar hidden, rotation, desktop mode) and must be published so the UI
+ * collapses its spacer. Extracted so the mirrored unit tests can pin the
+ * whole truth table without a live window.
+ */
+export function shouldPublishBottomInsetVp(vp: number, measured: boolean): boolean {
+  if (!Number.isFinite(vp) || vp < 0) {
+    return false;
+  }
+  if (vp <= 0 && !measured) {
+    return false;
+  }
+  return true;
+}
 
 /**
  * UIContext IME avoidance mode (Iteration 18B Experiment C, device-proven on
@@ -347,13 +402,15 @@ export default class EntryAbility extends UIAbility {
       profileId: profileId,
       sessionId: sessionId,
       url: url,
-      notificationId: this.readWantNumber(parameters, 'muse.notificationId'),
+      notificationId: this.readWantNumber(parameters, 'muse.notificationId', MAX_WANT_NUMBER),
       action: this.readWantString(parameters, 'muse.action')
     };
     // Preserve the WantAgent's monotonic nonce so two taps targeting the same
     // muse.ai URL still serialize differently (onNewWant's dedupe guard) and
-    // the exact tap identity survives to the coordinator.
-    const nonce: number = this.readWantNumber(parameters, 'muse.nonce');
+    // the exact tap identity survives to the coordinator. P2-8: the nonce is
+    // a Date.now()-scale value and MUST use the 53-bit ceiling — the shared
+    // 32-bit clamp truncated every nonce to 2147483647.
+    const nonce: number = this.readWantNumber(parameters, 'muse.nonce', MAX_WANT_NONCE);
     if (nonce > 0) {
       route.nonce = nonce;
     }
@@ -368,21 +425,9 @@ export default class EntryAbility extends UIAbility {
     return value.toString();
   }
 
-  /** Manual non-negative integer parse (no parseInt dependency in ArkTS). */
-  private readWantNumber(parameters: Record<string, Object>, key: string): number {
-    const text: string = this.readWantString(parameters, key);
-    let value: number = 0;
-    for (let i = 0; i < text.length; i++) {
-      const code: number = text.charCodeAt(i);
-      if (code < 48 || code > 57) {
-        return value;
-      }
-      value = value * 10 + (code - 48);
-      if (value > MAX_WANT_NUMBER) {
-        return MAX_WANT_NUMBER;
-      }
-    }
-    return value;
+  /** Manual non-negative integer parse with an explicit per-field ceiling. */
+  private readWantNumber(parameters: Record<string, Object>, key: string, maxValue: number): number {
+    return parseBoundedWantNumber(this.readWantString(parameters, key), maxValue);
   }
 
   // ==================== Locale ====================
@@ -477,9 +522,11 @@ export default class EntryAbility extends UIAbility {
     try {
       const indicatorArea: window.AvoidArea =
         windowClass.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
-      if (indicatorArea.bottomRect.height > 0) {
-        this.writeBottomInset(indicatorArea.bottomRect.height);
-      }
+      // P2-16: pass the height UNCONDITIONALLY. writeBottomInset ignores
+      // pre-measurement zeros itself and honors a real 0 after the first
+      // positive sample (gesture bar hidden / rotation / desktop mode), so a
+      // stale positive inset can never keep the bottom spacer inflated.
+      this.writeBottomInset(indicatorArea.bottomRect.height);
     } catch (err) {
       appLogger.errorObject(TAG, 'getWindowAvoidArea TYPE_NAVIGATION_INDICATOR exception', err as Object);
     }
@@ -506,11 +553,10 @@ export default class EntryAbility extends UIAbility {
 
   private writeBottomInset(px: number): void {
     const vp: number = this.px2vp(px);
-    if (!Number.isFinite(vp) || vp < 0) {
-      return;
-    }
-    if (vp <= 0 && !this.bottomInsetMeasured) {
-      // Never publish zero before the first real measurement.
+    // P2-16: shared pure policy — invalid samples are dropped, zero is
+    // ignored only BEFORE the first positive measurement, and a real zero
+    // after that is published (collapsing the spacer).
+    if (!shouldPublishBottomInsetVp(vp, this.bottomInsetMeasured)) {
       return;
     }
     if (vp > 0) {
@@ -600,9 +646,9 @@ export default class EntryAbility extends UIAbility {
             this.publishAvoidAreaInsets(win);
           }
         } else if (data.type === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) {
-          if (data.area.bottomRect.height > 0) {
-            this.writeBottomInset(data.area.bottomRect.height);
-          }
+          // P2-16: unconditional — a real 0 (hidden gesture bar) must
+          // collapse the bottom inset, not be swallowed by a > 0 guard.
+          this.writeBottomInset(data.area.bottomRect.height);
         } else if (data.type === window.AvoidAreaType.TYPE_KEYBOARD) {
           // Mid-session IME resizes (candidate bar / emoji panel) update this
           // avoid area without always re-firing keyboardHeightChange. Publish

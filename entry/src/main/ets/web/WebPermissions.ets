@@ -55,6 +55,32 @@ export function mapWebResourcesToOhosPermissions(resources: Array<string>): Arra
 }
 
 /**
+ * Filters a web permission request down to the resources this module is
+ * allowed to grant: audio + video capture, nothing else.
+ *
+ * P1-5 / audit-2: `event.request.grant()` accepts the ENTIRE accessible
+ * resource list, and Chromium can report additional resource types
+ * (e.g. `TYPE_PROTECTED_MEDIA_ID`) in the same request. Granting the raw
+ * list would let a hostile page smuggle a resource the user never saw in
+ * the consent dialog. Both grant call sites therefore pass ONLY this
+ * filtered list, and an empty result denies the request outright.
+ *
+ * Duplicates are collapsed; order is preserved for deterministic tests.
+ */
+export function filterGrantableWebResources(resources: Array<string>): Array<string> {
+  const grantable: Array<string> = [];
+  for (const resource of resources) {
+    if (resource !== WEB_RESOURCE_AUDIO_CAPTURE && resource !== WEB_RESOURCE_VIDEO_CAPTURE) {
+      continue;
+    }
+    if (!grantable.includes(resource)) {
+      grantable.push(resource);
+    }
+  }
+  return grantable;
+}
+
+/**
  * Normalizes an origin into the canonical allowlist key: trimmed, lowercased,
  * trailing slashes removed. Empty input maps to '' which can never be granted.
  */
@@ -163,15 +189,20 @@ export class WebPermissionCoordinator {
     try {
       const resources: Array<string> = event.request.getAccessibleResource();
       const origin: string = event.request.getOrigin();
+      // P1-5: NEVER grant the raw accessible-resource list. Only the two
+      // capture resources this coordinator gates may ride on a grant; a
+      // mixed request carrying e.g. TYPE_PROTECTED_MEDIA_ID is reduced to
+      // its capture subset (or denied when nothing grantable remains).
+      const grantable: Array<string> = filterGrantableWebResources(resources);
       const wanted: Array<Permissions> = mapWebResourcesToOhosPermissions(resources);
-      if (wanted.length === 0) {
+      if (wanted.length === 0 || grantable.length === 0) {
         WebPermissionCoordinator.denyQuietly(event);
         return;
       }
       // Stage 2 fast path: previously approved for THIS origin only.
       if (this.hasAll(origin, wanted)) {
         try {
-          event.request.grant(resources);
+          event.request.grant(grantable);
         } catch (err) {
           appLogger.error(TAG, 'grant (cached origin) failed: ' + describeCatchError(err));
         }
@@ -196,7 +227,7 @@ export class WebPermissionCoordinator {
           if (systemOk) {
             this.grantForOrigin(origin, wanted);
             try {
-              event.request.grant(resources);
+              event.request.grant(grantable);
             } catch (err) {
               appLogger.error(TAG, 'grant (allow once) failed: ' + describeCatchError(err));
             }

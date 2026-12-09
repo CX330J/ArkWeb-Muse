@@ -8,7 +8,16 @@
  *  - Accept-Language sanitization + safe header construction;
  *  - strict incognito flag normalization for the keyed remount (D8);
  *  - Iteration 13C 120 Hz displaySync idle-window policy;
- *  - Iteration 13C bounded same-origin prefetch admission policy.
+ *  - Iteration 13C bounded same-origin prefetch admission policy;
+ *  - Iteration 25B return-home transition overlay admission policy (M5);
+ *  - Iter 34C Domain-2 audit fixes: web permission grant filtering (P1-5),
+ *    notify payload sentinel (P1-2), OAuth popup attach-load policy (P2-13),
+ *    nonce parsing ceiling (P2-8), bottom-inset publication policy (P2-16)
+ *    and the post-gate prewarm deferral invariant (P2-17).
+ *
+ * Mirrored pair: entry/src/test/WebHostLogic.test.ets and
+ * entry/src/ohosTest/ets/test/WebHostLogic.test.ets — keep both in sync;
+ * only the import paths differ.
  */
 import { describe, it, expect } from '@ohos/hypium';
 import {
@@ -16,6 +25,7 @@ import {
   MAX_CRASH_RELOADS,
   MAX_OTHER_RELOADS,
   DEFAULT_ACCEPT_LANGUAGE,
+  POST_GATE_PREWARM_DEFER_MS,
   WebStartupLoadState,
   buildAcceptLanguageHeaders,
   initialStartupLoadState,
@@ -32,13 +42,24 @@ import {
 } from '../main/ets/web/WebSchemeRouter';
 import {
   FRAME_BOOST_IDLE_MS,
+  MuseNotifyBridge,
+  NOTIFY_PAYLOAD_SENTINEL,
   PREFETCH_MIN_INTERVAL_MS,
   StartupOverlayEvent,
   retiresStartupOverlay,
   shouldArmTransitionOverlay,
   shouldKeepFrameBoost,
-  shouldPrefetchMuseUrl
+  shouldPrefetchMuseUrl,
+  shouldRunDeferredPostGatePrewarm
 } from '../main/ets/web/MuseWebHost';
+import { filterGrantableWebResources } from '../main/ets/web/WebPermissions';
+import { shouldLoadPopupOnAttach } from '../main/ets/web/WebOAuthSheet';
+import {
+  MAX_WANT_NONCE,
+  MAX_WANT_NUMBER,
+  parseBoundedWantNumber,
+  shouldPublishBottomInsetVp
+} from '../main/ets/entryability/EntryAbility';
 
 export default function webHostLogicTest() {
   describe('webHostLogic', () => {
@@ -584,6 +605,162 @@ export default function webHostLogicTest() {
         // up; a fresh call after a clock change is admitted.
         expect(shouldPrefetchMuseUrl('https://muse.ai/a', true, true,
           'https://muse.ai/a', 10000, 500)).assertTrue();
+      });
+    });
+
+    // ---------- Iter 34C: web permission grant filtering (P1-5) ----------
+
+    describe('webPermissionGrantFilter', () => {
+      it('stripsUnvettedResourcesFromMixedRequests', 0, () => {
+        // A hostile mixed request must NEVER smuggle a resource the consent
+        // dialog never showed (e.g. TYPE_PROTECTED_MEDIA_ID) through the
+        // grant() call.
+        const mixed: Array<string> = [
+          'TYPE_AUDIO_CAPTURE', 'TYPE_PROTECTED_MEDIA_ID', 'TYPE_VIDEO_CAPTURE', 'TYPE_MIDI'
+        ];
+        const grantable: Array<string> = filterGrantableWebResources(mixed);
+        expect(grantable.length).assertEqual(2);
+        expect(grantable[0]).assertEqual('TYPE_AUDIO_CAPTURE');
+        expect(grantable[1]).assertEqual('TYPE_VIDEO_CAPTURE');
+        expect(grantable.includes('TYPE_PROTECTED_MEDIA_ID')).assertFalse();
+        expect(grantable.includes('TYPE_MIDI')).assertFalse();
+      });
+
+      it('returnsEmptySoCallersDenyWhenNothingGrantableRemains', 0, () => {
+        expect(filterGrantableWebResources(['TYPE_PROTECTED_MEDIA_ID']).length).assertEqual(0);
+        expect(filterGrantableWebResources([]).length).assertEqual(0);
+        expect(filterGrantableWebResources(['TYPE_MIDI', 'TYPE_CLIPBOARD']).length).assertEqual(0);
+      });
+
+      it('collapsesDuplicatesAndKeepsOrder', 0, () => {
+        const grantable: Array<string> = filterGrantableWebResources(
+          ['TYPE_VIDEO_CAPTURE', 'TYPE_VIDEO_CAPTURE', 'TYPE_AUDIO_CAPTURE']);
+        expect(grantable.length).assertEqual(2);
+        expect(grantable[0]).assertEqual('TYPE_VIDEO_CAPTURE');
+        expect(grantable[1]).assertEqual('TYPE_AUDIO_CAPTURE');
+      });
+    });
+
+    // ---------- Iter 34C: shared notify payload sentinel (P1-2) ----------
+
+    describe('notifyPayloadSentinel', () => {
+      it('isStableAcrossModules', 0, () => {
+        // AppCoordinator (iter34e) imports this exact shared constant, so the
+        // literal may never drift.
+        expect(NOTIFY_PAYLOAD_SENTINEL).assertEqual('__payload__');
+      });
+
+      it('notifyPayloadDeliversJsonWithSentinelTag', 0, () => {
+        const bridge: MuseNotifyBridge = new MuseNotifyBridge();
+        let seenTitle: string = '';
+        let seenBody: string = '';
+        let seenTag: string = '';
+        bridge.onNotify = (title: string, body: string, tag: string): void => {
+          seenTitle = title;
+          seenBody = body;
+          seenTag = tag;
+        };
+        bridge.notifyPayload('{"kind":"message"}');
+        expect(seenTitle).assertEqual('{"kind":"message"}');
+        expect(seenBody).assertEqual('');
+        expect(seenTag).assertEqual(NOTIFY_PAYLOAD_SENTINEL);
+      });
+    });
+
+    // ---------- Iter 34C: OAuth popup attach-load policy (P2-13) ----------
+
+    describe('oauthPopupAttachLoadPolicy', () => {
+      it('loadsOnlyOpenerReleasedHttpLinks', 0, () => {
+        // Plain target=_blank links release the opener and load on attach.
+        expect(shouldLoadPopupOnAttach(true, 'https://muse.ai/article')).assertTrue();
+        expect(shouldLoadPopupOnAttach(true, 'http://example.com/a')).assertTrue();
+        expect(shouldLoadPopupOnAttach(true, '  HTTPS://Example.com/X  ')).assertTrue();
+      });
+
+      it('neverReloadsOpenerBoundPopups', 0, () => {
+        // window.open('', name) + form submit: the opener owns the document;
+        // stop()+load() here would destroy the login form it wrote.
+        expect(shouldLoadPopupOnAttach(false, 'https://accounts.google.com/o/oauth2'))
+          .assertFalse();
+        expect(shouldLoadPopupOnAttach(false, 'about:blank')).assertFalse();
+      });
+
+      it('refusesNonHttpTargetsEvenWhenReleased', 0, () => {
+        expect(shouldLoadPopupOnAttach(true, 'about:blank')).assertFalse();
+        expect(shouldLoadPopupOnAttach(true, 'data:text/html,hello')).assertFalse();
+        expect(shouldLoadPopupOnAttach(true, 'resource://rawfile/x.html')).assertFalse();
+        expect(shouldLoadPopupOnAttach(true, '')).assertFalse();
+      });
+    });
+
+    // ---------- Iter 34C: Want nonce parsing ceiling (P2-8) ----------
+
+    describe('wantNonceParsing', () => {
+      it('preservesDateNowScaleNonces', 0, () => {
+        // A Date.now()-scale nonce must survive the Want parse intact; the
+        // old 32-bit clamp truncated every value to 2147483647.
+        expect(MAX_WANT_NONCE).assertEqual(Number.MAX_SAFE_INTEGER);
+        expect(parseBoundedWantNumber('1700000000001', MAX_WANT_NONCE))
+          .assertEqual(1700000000001);
+        expect(parseBoundedWantNumber('2147483648', MAX_WANT_NONCE))
+          .assertEqual(2147483648);
+      });
+
+      it('keepsNotificationIdsInInt32Range', 0, () => {
+        // notificationId stays on the 32-bit ceiling.
+        expect(MAX_WANT_NUMBER).assertEqual(2147483647);
+        expect(parseBoundedWantNumber('42', MAX_WANT_NUMBER)).assertEqual(42);
+        expect(parseBoundedWantNumber('9999999999999', MAX_WANT_NUMBER))
+          .assertEqual(MAX_WANT_NUMBER);
+      });
+
+      it('stopsAtFirstNonDigitAndRejectsJunk', 0, () => {
+        expect(parseBoundedWantNumber('', MAX_WANT_NONCE)).assertEqual(0);
+        expect(parseBoundedWantNumber('12x34', MAX_WANT_NONCE)).assertEqual(12);
+        expect(parseBoundedWantNumber('1700000000001x', MAX_WANT_NONCE))
+          .assertEqual(1700000000001);
+        expect(parseBoundedWantNumber('not-a-number', MAX_WANT_NONCE)).assertEqual(0);
+        expect(parseBoundedWantNumber('-5', MAX_WANT_NONCE)).assertEqual(0);
+      });
+    });
+
+    // ---------- Iter 34C: bottom inset publication policy (P2-16) ----------
+
+    describe('bottomInsetPublicationPolicy', () => {
+      it('ignoresPreMeasurementZeros', 0, () => {
+        // Before any real measurement, a zero sample must not wipe the
+        // first-frame spacer.
+        expect(shouldPublishBottomInsetVp(0, false)).assertFalse();
+      });
+
+      it('honorsRealZeroAfterMeasurement', 0, () => {
+        // Hidden gesture bar / rotation / desktop mode: the zero is real and
+        // must collapse the spacer.
+        expect(shouldPublishBottomInsetVp(0, true)).assertTrue();
+      });
+
+      it('publishesPositiveSamples', 0, () => {
+        expect(shouldPublishBottomInsetVp(34, false)).assertTrue();
+        expect(shouldPublishBottomInsetVp(34, true)).assertTrue();
+      });
+
+      it('rejectsInvalidSamples', 0, () => {
+        expect(shouldPublishBottomInsetVp(-1, true)).assertFalse();
+        expect(shouldPublishBottomInsetVp(NaN, true)).assertFalse();
+        expect(shouldPublishBottomInsetVp(Number.POSITIVE_INFINITY, true)).assertFalse();
+      });
+    });
+
+    // ---------- Iter 34C: post-gate prewarm deferral invariant (P2-17) ----------
+
+    describe('postGatePrewarmDeferral', () => {
+      it('neverAllowsAnUngatedOrStaleWarmUp', 0, () => {
+        // The ONLY warm-up after gate open is the deferred pass; removing
+        // the synchronous prewarm must not make it run outside its guards.
+        expect(POST_GATE_PREWARM_DEFER_MS).assertEqual(450);
+        expect(shouldRunDeferredPostGatePrewarm(false, 3, 3)).assertFalse();
+        expect(shouldRunDeferredPostGatePrewarm(true, 3, 3)).assertTrue();
+        expect(shouldRunDeferredPostGatePrewarm(true, 4, 3)).assertFalse();
       });
     });
   });

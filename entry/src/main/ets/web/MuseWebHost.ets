@@ -166,8 +166,13 @@ const TAG: string = 'MuseWebHost';
 const DEFAULT_IN_APP_HOSTS: Array<string> = ['muse.ai', 'www.muse.ai', 'app.muse.ai', 'auth.muse.ai'];
 const HOME_URL: string = 'https://muse.ai';
 const ERROR_PAGE_RAWFILE: string = 'web_error.html';
-/** Sentinel tag used by notifyPayload() so the host can parse JSON. */
-const PAYLOAD_TAG: string = '__payload__';
+/**
+ * Sentinel tag used by notifyPayload() so the host can parse JSON.
+ *
+ * P1-2 / audit-2: exported so AppCoordinator (iter34e) can import the exact
+ * shared constant instead of re-declaring the literal and silently drifting.
+ */
+export const NOTIFY_PAYLOAD_SENTINEL: string = '__payload__';
 /** Stable permission JSON — built once, reused across every re-render. */
 const NOTIFY_BRIDGE_PERMISSION: string = buildNotifyBridgePermission();
 
@@ -410,7 +415,7 @@ export class MuseNotifyBridge {
 
   /** Structured notification payload → `(payloadJson, '', '__payload__')`. */
   notifyPayload(payloadJson: string): void {
-    this.onNotify(payloadJson, '', PAYLOAD_TAG);
+    this.onNotify(payloadJson, '', NOTIFY_PAYLOAD_SENTINEL);
   }
 
   /** Whether native notifications are currently permitted. */
@@ -493,6 +498,18 @@ export struct MuseWebHost {
   isAppForegroundProvider?: () => boolean;
   /** Optional cancel/withdraw sink for `museNotifyBridge.cancel(tag)`. */
   onWebNotificationCancel?: (tag: string) => void;
+
+  /**
+   * Optional cold-start navigation authority (P1-2 / audit-2).
+   *
+   * The coordinator may navigate the shared controller to a notification
+   * deep link BEFORE the proxy gate opens. When this hook returns true the
+   * coordinator already issued that navigation, so the host must NOT
+   * overwrite it with `loadGateTarget()` / `loadInitialUrl()`; it only marks
+   * the first load as done. Returning false (or leaving the hook undefined)
+   * preserves the exact pre-existing behavior for every other caller.
+   */
+  onGateOpenLoadRequested?: () => boolean;
 
   private controller: webview.WebviewController = new webview.WebviewController();
   private recoveryPolicy: RenderRecoveryPolicy = new RenderRecoveryPolicy();
@@ -683,7 +700,14 @@ export struct MuseWebHost {
           this.performRenderReload();
         }
       } else if (this.controllerAttached && shouldLoad) {
-        this.loadGateTarget();
+        // P1-2: a coordinator-issued cold-start navigation (notification
+        // deep link) owns the controller. Marking the first load done keeps
+        // the host from ever replacing that document with the home page.
+        if (this.onGateOpenLoadRequested !== undefined && this.onGateOpenLoadRequested()) {
+          this.firstLoadDone = true;
+        } else {
+          this.loadGateTarget();
+        }
       }
       // 2) Fresh epoch for THIS gate-open window (dedupe + cancellation).
       const epoch: number = beginPostGatePrewarmEpoch();
@@ -1263,8 +1287,17 @@ export struct MuseWebHost {
               // post-gate CDN warm-up is (re)anchored to THIS load, so it
               // can never race it even when the gate opened before attach;
               // the epoch guard still dedupes an already-warmed window.
-              this.loadInitialUrl();
-              prewarmMuseOrigins();
+              // P1-2: a coordinator-issued cold-start navigation wins over
+              // the configured initial URL (notification deep link).
+              if (this.onGateOpenLoadRequested !== undefined && this.onGateOpenLoadRequested()) {
+                this.firstLoadDone = true;
+              } else {
+                this.loadInitialUrl();
+              }
+              // P2-17: NO synchronous prewarmMuseOrigins() here. The 450 ms
+              // deferred post-gate timer below already warms every origin;
+              // the old immediate call competed with this remount's primary
+              // navigation for the freshly verified proxy exit.
               this.schedulePostGatePrewarm(this.gateOpenEpoch);
             }
             if (this.onControllerReady) {
@@ -1463,6 +1496,13 @@ export struct MuseWebHost {
             if (this.recoveryPolicy.shouldReloadNow2()) {
               const delayMs: number = this.recoveryPolicy.getBackoffDelayMs();
               this.recoveryPolicy.consumeReload();
+              // P2-18: rapid repeated renderer exits must never stack backoff
+              // timers. Replacing the pending timer guarantees exactly ONE
+              // performRenderReload() per granted recovery.
+              if (this.reloadTimerId >= 0) {
+                clearTimeout(this.reloadTimerId);
+                this.reloadTimerId = -1;
+              }
               this.reloadTimerId = setTimeout(() => {
                 this.reloadTimerId = -1;
                 if (this.disposed) {
