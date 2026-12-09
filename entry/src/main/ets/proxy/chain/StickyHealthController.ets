@@ -129,6 +129,19 @@ export const STICKY_ATTRIBUTION_OFFLINE = 'offline';
 export const STICKY_STATE_VERSION = 1;
 
 /**
+ * P1-6: hard bounds on one emergency failover pass.
+ *
+ * The pool can hold up to 60 chains; verifying EVERY dead candidate
+ * sequentially (1-3 `/delay` calls at ~5 s each) used to let a single
+ * failover attempt run for MINUTES while the live route was dead and the gate
+ * open. Stop after this many candidates OR this much wall-clock; if nothing
+ * verified, the pass reports `failover-exhausted` (which the manager now
+ * surfaces) instead of stalling the heartbeat indefinitely.
+ */
+export const FAILOVER_MAX_CANDIDATES: number = 8;
+export const FAILOVER_MAX_WALL_MS: number = 10000;
+
+/**
  * Fast verified boot race sizing. Wave 1 is deliberately small (12) so a
  * working airport reaches `RUNNING` in ~1-2 s; fallback waves only run when
  * every earlier candidate failed (fail-closed expansion), never on the happy
@@ -383,10 +396,10 @@ export const DEFAULT_MOBILE_STICKY_POLICY: StickyHealthPolicy = {
   candidateBlockStreak: 3,
   defaultMedianMs: 250,
   defaultScoreMedianMs: 2000,
-  probeMinBudgetMs: 4000,
+  probeMinBudgetMs: 5500,
   probeMaxBudgetMs: 6000,
   verifyProbeBudgetMs: 5000,
-  promoteProbeBudgetMs: 4000,
+  promoteProbeBudgetMs: 5500,
   initialProbeBudgetMs: 4000,
   initialConcurrency: 4
 };
@@ -2794,9 +2807,18 @@ export class StickyHealthController {
     const tried: Array<string> = [];
     let verified: string = '';
     let verifiedTier: PoolTier | null = null;
+    // P1-6: hard budget for ONE failover pass — never scan a 60-chain pool of
+    // dead candidates sequentially for minutes. `Date.now()` (wall clock, not
+    // the injectable seconds clock) is the real elapsed cost being bounded.
+    const failoverStartedAt: number = Date.now();
+    const budgetSpent = (): boolean => Date.now() - failoverStartedAt >= FAILOVER_MAX_WALL_MS;
+    const outOfBudget = (): boolean => tried.length >= FAILOVER_MAX_CANDIDATES || budgetSpent();
 
     const nearCandidates: Array<string> = this.orderedCandidates(PoolTier.NEAR, failedActive);
     for (const name of nearCandidates) {
+      if (outOfBudget()) {
+        break;
+      }
       if (!this.switchAllowed(true)) {
         return this.failoverDeferred(delayMs, triggerRounds, tried.length);
       }
@@ -2809,9 +2831,12 @@ export class StickyHealthController {
       }
     }
 
-    if (verified.length === 0) {
+    if (verified.length === 0 && !outOfBudget()) {
       const farCandidates: Array<string> = this.orderedCandidates(PoolTier.FAR, failedActive);
       for (const name of farCandidates) {
+        if (outOfBudget()) {
+          break;
+        }
         if (!this.switchAllowed(true)) {
           return this.failoverDeferred(delayMs, triggerRounds, tried.length);
         }
@@ -2830,7 +2855,8 @@ export class StickyHealthController {
       exhausted.failRounds = triggerRounds;
       exhausted.candidatesTried = tried.length;
       exhausted.isEmergencyFailover = true;
-      exhausted.detail = 'failover exhausted: no verified candidate, staying on ' + failedActive;
+      exhausted.detail = 'failover exhausted: no verified candidate, staying on ' + failedActive +
+        (outOfBudget() ? ' (candidate/wall budget reached)' : '');
       return exhausted;
     }
 

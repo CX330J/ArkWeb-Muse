@@ -76,6 +76,7 @@ import {
   upgradeAutomationActionForChain
 } from '../../../main/ets/proxy/core/ProxyManager';
 import { NetworkAutoAction } from '../../../main/ets/contracts/NetworkAutomationContracts';
+import { isNodeMatchingActive } from '../../../main/ets/ui/proxy/NodeExplorerView';
 import {
   BuildConfigInput,
   ChainConfigInjection,
@@ -872,11 +873,19 @@ export default function proxyGatePolicyTest() {
         expect(resolveEffectiveProxyMode(ProxyMode.STANDARD, true, false, ProxyMode.STANDARD))
           .assertEqual(ProxyMode.CHAINED);
         // Without the chain, a DIRECT mode normalizes to STANDARD for a live
-        // proxy; a saved CHAINED mode is preserved.
+        // proxy.
         expect(resolveEffectiveProxyMode(ProxyMode.DIRECT, false, true, ProxyMode.DIRECT))
           .assertEqual(ProxyMode.STANDARD);
+        // P1-3: a persisted CHAINED with the chain DISABLED (a partial write /
+        // kill between saveChainConfig and setMode) must ALSO heal to STANDARD,
+        // never brick every enable with `链式出口未就绪`.
         expect(resolveEffectiveProxyMode(ProxyMode.CHAINED, false, true, ProxyMode.STANDARD))
-          .assertEqual(ProxyMode.CHAINED);
+          .assertEqual(ProxyMode.STANDARD);
+        expect(resolveEffectiveProxyMode(ProxyMode.CHAINED, false, true, ProxyMode.DIRECT))
+          .assertEqual(ProxyMode.STANDARD);
+        // A plain STANDARD stays STANDARD either way.
+        expect(resolveEffectiveProxyMode(ProxyMode.STANDARD, false, true, ProxyMode.STANDARD))
+          .assertEqual(ProxyMode.STANDARD);
       });
 
       it('automationNeverStartsPlainNodesWhileTheChainIsEnabled', 0, () => {
@@ -913,6 +922,28 @@ export default function proxyGatePolicyTest() {
         // No plain 1-hop node can ever enter a chained auto-select plan.
         expect(chains.indexOf('🇺🇸美国Trojan1')).assertEqual(-1);
         expect(chains.indexOf('前置 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended')).assertEqual(-1);
+      });
+    });
+
+    // ------------------------------------------- node explorer active match (P2-17)
+
+    describe('nodeExplorerActiveMatch', () => {
+      it('matchesStructuredChainAgainstMultiSegmentPlainLabel', 0, () => {
+        // P2-17: the plain row label itself contains ` | `, so segment
+        // equality missed the live row. The first two `role | airport` fields
+        // are stripped and the FULL remainder is compared.
+        const active: string = '203.0.113.7 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended';
+        expect(isNodeMatchingActive('🇯🇵AWS-JP10 | ISP-Recommended', active)).assertTrue();
+        // The single-segment fallback still works for a one-field label.
+        expect(isNodeMatchingActive('🇯🇵AWS-JP10', active)).assertTrue();
+        // Exact composite equality still matches.
+        expect(isNodeMatchingActive(active, active)).assertTrue();
+        // Prefix trap: a shorter name must never match a longer label.
+        expect(isNodeMatchingActive('🇯🇵AWS日本1', '203.0.113.7 | ExampleAirport | 🇯🇵AWS-JP10')).assertFalse();
+        expect(isNodeMatchingActive('🇯🇵AWS日本1 | ISP-Recommended', active)).assertFalse();
+        // Plain (non-composite) active names behave as before.
+        expect(isNodeMatchingActive('Node-A', 'Node-A')).assertTrue();
+        expect(isNodeMatchingActive('Node-A', 'Node-B')).assertFalse();
       });
     });
 

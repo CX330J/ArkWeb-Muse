@@ -23,8 +23,16 @@ import { CompositeScoreInput, computeCompositeScore, defaultScoreWeights, tierRa
 
 /** Default connectivity probe URL (gstatic 204, source convention). */
 export const PROBE_URL = 'https://www.gstatic.com/generate_204';
-/** Default per-probe timeout (ms). */
-export const PROBE_TIMEOUT_MS = 4000;
+/**
+ * Default per-probe timeout (ms).
+ *
+ * P1-13: raised 4000 -> 6000 to match the empirical 2-hop chained dial +
+ * TLS wall-clock (a healthy chain takes 1.45-2.20 s solo and 3.6-5.8 s on
+ * badly-peered transit). A 4 s budget cut healthy-but-slow chains, marking
+ * them dead before they could answer — so they never reached the finalists
+ * and a worse route could win.
+ */
+export const PROBE_TIMEOUT_MS = 6000;
 /** Default bounded concurrency for the network phase. */
 export const DEFAULT_CONCURRENCY = 4;
 /** Finalist count: max(6, 2 × slots) — `pw2-scan-session.lua:3`. */

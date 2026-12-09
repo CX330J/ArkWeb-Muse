@@ -185,10 +185,15 @@ function sortDelayKey(node: ProxyNode): number {
 
 /**
  * True when a node row represents the live exit — including chained display
- * names such as `落地出口 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`, where
- * the node itself is one ` | `-separated segment of the composite label.
- * A plain substring test is deliberately avoided (`AWS日本1` must not match
- * `AWS-JP10`).
+ * names such as `落地出口 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`.
+ *
+ * P2-17: ChainBuilder allows a node LABEL to contain the ` | ` delimiter, so
+ * the plain row name can itself be multi-segment (`🇯🇵AWS-JP10 | ISP-Recommended`).
+ * Comparing single segments therefore missed the live row. For a structured
+ * `role | airport | <fullLabel>` name we strip the first TWO fields and compare
+ * the FULL remainder against the row name, in addition to exact equality and
+ * the single-segment fallback. A plain substring test is still avoided
+ * (`AWS日本1` must not match `AWS-JP10`).
  */
 export function isNodeMatchingActive(nodeName: string, activeNodeName: string): boolean {
   const node: string = nodeName.trim();
@@ -201,6 +206,16 @@ export function isNodeMatchingActive(nodeName: string, activeNodeName: string): 
   }
   if (active.indexOf('|') < 0) {
     return false;
+  }
+  // Structured `role | airport | <fullLabel>`: the row name IS the full label.
+  const firstSep: number = active.indexOf('|');
+  const afterRole: string = active.substring(firstSep + 1);
+  const secondSep: number = afterRole.indexOf('|');
+  if (secondSep >= 0) {
+    const fullLabel: string = afterRole.substring(secondSep + 1).trim();
+    if (fullLabel === node) {
+      return true;
+    }
   }
   const segments: Array<string> = active.split('|');
   for (let i = 0; i < segments.length; i++) {
@@ -665,6 +680,11 @@ export struct NodeExplorerView {
    * Split the active node label into its ` | ` segments ONCE per active-name
    * change. `isRowActive` is consulted up to 6× per row, so re-splitting the
    * composite string per call was pure waste.
+   *
+   * P2-17: a node LABEL may itself contain ` | `, so the `role | airport |
+   * <fullLabel>` remainder is ALSO cached as one candidate — otherwise a row
+   * named `🇯🇵AWS-JP10 | ISP-Recommended` (two segments) never matches a
+   * single segment.
    */
   private refreshActiveSegments(): void {
     if (this.activeSegmentsSource === this.activeNodeName) {
@@ -677,6 +697,13 @@ export struct NodeExplorerView {
       const trimmed: string = segments[i].trim();
       if (trimmed.length > 0) {
         out.push(trimmed);
+      }
+    }
+    // Structured `role | airport | <fullLabel>`: cache the full label too.
+    if (segments.length >= 3) {
+      const fullLabel: string = segments.slice(2).join('|').trim();
+      if (fullLabel.length > 0 && out.indexOf(fullLabel) < 0) {
+        out.push(fullLabel);
       }
     }
     this.activeSegments = out;

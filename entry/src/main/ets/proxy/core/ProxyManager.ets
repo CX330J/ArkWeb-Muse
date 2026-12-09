@@ -48,7 +48,7 @@ import {
   ProxySnapshot,
   ProxyTraffic
 } from '../../contracts/ProxyContracts';
-import { CoreOpResult } from 'libmihomo.so';
+import { CoreOpResult, CoreStatusResult } from 'libmihomo.so';
 import {
   AutomationDecision,
   NetworkAutoAction,
@@ -130,9 +130,12 @@ import {
   PoolTier,
   resolveLastGoodInPool,
   STICKY_ACTION_ACTIVE_FAILING,
+  STICKY_ACTION_FAILOVER_DEFERRED,
+  STICKY_ACTION_FAILOVER_EXHAUSTED,
   STICKY_ACTION_KEEP,
   STICKY_ACTION_OFFLINE,
   STICKY_ACTION_RECOVERED,
+  STICKY_ACTION_SWITCH_FAILED,
   STICKY_ATTRIBUTION_EXIT_OR_TRANSIT_FAIL,
   STICKY_ATTRIBUTION_FRONT_FAIL,
   STICKY_ATTRIBUTION_OFFLINE,
@@ -204,6 +207,21 @@ export interface NodeProbeOutcome {
 interface AutoSelectPlan {
   candidates: Array<string>;
   targetGroup: string;
+}
+
+/**
+ * Result of one live `GET /proxies/<group>` read.
+ *
+ * `ok === false` means the CONTROLLER read failed (transport error, HTTP
+ * 5xx, malformed body) — a TRANSIENT condition that must never be conflated
+ * with a genuinely empty group (`ok === true, members: []`). Callers use this
+ * to (a) earn the bounded cold-boot retry, (b) avoid a full kernel restart on
+ * a node tap, and (c) avoid recording a fake timeout for a node that was
+ * never probed.
+ */
+export interface GroupMembersFetchResult {
+  ok: boolean;
+  members: Array<string>;
 }
 
 /**
@@ -736,6 +754,12 @@ export function frontLoadAutoSelectCandidate(candidates: Array<string>,
  * the next 开启代理 silently boot plain 1-hop airport nodes with no landing
  * chain configured. A DIRECT mode without the chain is normalized to STANDARD
  * (a running proxy must always have a real routing mode).
+ *
+ * P1-3: a persisted CHAINED mode with `chainAdvanced.enabled === false` is
+ * ALSO healed to STANDARD. A partial write / kill between `saveChainConfig`
+ * (which persists `enabled = false` first) and `setMode(STANDARD)` used to
+ * leave exactly that combination, and the next enable then failed closed with
+ * `链式出口（链式）未就绪` on every retry while the UI showed the chain off.
  */
 export function resolveEffectiveProxyMode(snapshotMode: ProxyMode, chainEnabled: boolean,
   applyModeFromSettings: boolean, currentMode: ProxyMode): ProxyMode {
@@ -743,7 +767,10 @@ export function resolveEffectiveProxyMode(snapshotMode: ProxyMode, chainEnabled:
     return ProxyMode.CHAINED;
   }
   const mode: ProxyMode = applyModeFromSettings ? snapshotMode : currentMode;
-  return mode === ProxyMode.DIRECT ? ProxyMode.STANDARD : mode;
+  if (mode === ProxyMode.DIRECT || mode === ProxyMode.CHAINED) {
+    return ProxyMode.STANDARD;
+  }
+  return mode;
 }
 
 /**
@@ -775,6 +802,13 @@ export const SELECTION_BUSY_POLL_MS: number = 150;
  * exact user-facing Chinese wording.
  */
 export const OUT_OF_POOL_TIMEOUT_ERROR: string = '该节点当前超时，已保持原可用链式线路';
+
+/**
+ * P1-7: user-facing reason the live route is dead and NO verified replacement
+ * exists (an emergency failover ran out of candidates). Exported so the UI and
+ * tests share the exact wording.
+ */
+export const FAILOVER_EXHAUSTED_ERROR: string = '当前线路不可用，暂无可用备用线路';
 
 /**
  * Delay until the next sticky heartbeat after one tick.
@@ -1486,6 +1520,23 @@ export function trafficAfterProbe(previous: ProxyTraffic,
 }
 
 export class ProxyManagerImpl implements IProxyManager {
+  /**
+   * P0-2: the controller secret MUST be process-scoped, never per-instance.
+   *
+   * The native bridge's embedded mihomo controller (`cshared_main.go`
+   * `controllerStarted`) is created ONCE per process and keeps the secret it
+   * was started with for the life of the process. A page/coordinator rebuild
+   * used to construct a NEW `ProxyManagerImpl` with a NEW random secret, so
+   * every `/version` poll against the still-running kernel returned 401, the
+   * 6 s readiness loop timed out, and `startCore()` stopped a perfectly
+   * healthy shared kernel (and the controller was never recreated with the new
+   * secret — the proxy stayed unusable until the process died). A static
+   * process-wide secret (still random, zero hardcoded values) matches the
+   * native lifetime exactly.
+   */
+  private static readonly PROCESS_SECRET: string =
+    util.generateRandomUUID(true) + util.generateRandomUUID(true);
+
   // ---- injected dependencies ----
   private logger: ILogger | null = null;
   private settings: ProxySettingsStore | null = null;
@@ -1499,7 +1550,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private lastError: string = '';
   private busy: boolean = false;
   private listeners: Array<(snap: ProxySnapshot) => void> = [];
-  private secret: string = util.generateRandomUUID(true) + util.generateRandomUUID(true);
+  private secret: string = ProxyManagerImpl.PROCESS_SECRET;
   private mode: ProxyMode = ProxyMode.DIRECT;
   private snapshot: ProxySnapshot = ProxyManagerImpl.emptySnapshot();
   /** Generation counter invalidating in-flight lifecycle ops after shutdown. */
@@ -1579,6 +1630,34 @@ export class ProxyManagerImpl implements IProxyManager {
    * (504 / timeout / rejected PUT) is transient and earns the single retry.
    */
   private lastAutoSelectHadCandidates: boolean = false;
+  /**
+   * P1-4: true when the LAST `buildAutoSelectPlan()` live group read FAILED
+   * (transport / HTTP error), as opposed to returning a genuinely empty
+   * group. A transient `/proxies/<group>` 500/timeout used to collapse to
+   * `[]`, be recorded as `lastAutoSelectHadCandidates = false`, and be
+   * misread as permanent misconfiguration — skipping the ONE bounded
+   * cold-boot retry exactly when it was needed.
+   */
+  private lastAutoSelectPlanFetchFailed: boolean = false;
+  /**
+   * P1-5: true when the LAST `resolveChainedSelection()` could not read the
+   * live fallback group (transient controller error). A node tap must then
+   * return a retryable error instead of treating the node as "outside the
+   * pool" and triggering a full kernel rebuild/restart.
+   */
+  private lastResolveWasTransientError: boolean = false;
+  /**
+   * P1-11: a subscription pool change arrived while a lifecycle op held the
+   * kernel. Drained once `busy` clears so a disabled provider is never left
+   * routing until the next manual enable/restart.
+   */
+  private pendingPoolChanged: boolean = false;
+  /**
+   * P1-11: a network-automation evaluation arrived while a lifecycle op held
+   * the kernel. Drained once `busy` clears so a Wi-Fi<->cellular handoff
+   * decision (DISABLE / mode change) is never silently dropped.
+   */
+  private pendingAutomationEval: boolean = false;
   /**
    * One-shot flag: `enableInternal()` has JUST loaded the full settings
    * snapshot, so the boot `buildActiveConfig()` may reuse
@@ -1709,6 +1788,67 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
+   * P2-23: boot-time acquisition (the saved `enabled` setting at app start).
+   *
+   * This is NOT a user action, so it must not record `manualOverrideNetworkKey`
+   * — otherwise a fresh launch on an SSID suppresses every later automation
+   * evaluation for that network until it changes, even though the user did
+   * nothing this session. `isManual === false` keeps automation in control.
+   */
+  async enableForStartup(): Promise<boolean> {
+    return this.enableInternal(false);
+  }
+
+  /**
+   * P1-11: schedule a microtask that drains work requested while `busy`.
+   * Never blocks the caller; every lifecycle `finally` calls this after it
+   * releases `busy`.
+   */
+  private schedulePendingLifecycleDrain(): void {
+    Promise.resolve().then((): void => {
+      this.drainPendingLifecycleWork();
+    }).catch((err: Object): void => {
+      this.logWarn('pending lifecycle drain failed: ' + this.errText(err));
+    });
+  }
+
+  /**
+   * P1-11: apply a subscription pool change / network-automation decision
+   * that arrived while another lifecycle op owned the kernel.
+   *
+   * Without this, `notifyPoolChanged()` logged "deferred to next lifecycle
+   * op" and returned (the disabled airport kept routing until a manual
+   * enable/restart), and a Wi-Fi<->cellular handoff decision (DISABLE / mode
+   * change) was dropped while the boot completed on the wrong network. The
+   * pending flags stay set until the kernel is genuinely idle.
+   */
+  private drainPendingLifecycleWork(): void {
+    if (this.busy || this.autoSelecting || this.replenishingPool) {
+      // Still owned: keep the flags and retry from the next lifecycle finally.
+      return;
+    }
+    if (this.pendingAutomationEval) {
+      this.pendingAutomationEval = false;
+      const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+      this.logInfo('draining deferred automation evaluation key=' + env.networkKey);
+      this.evaluateAndApply(env).then((): void => {
+        // A pool change may also be pending; drain it after automation.
+        this.schedulePendingLifecycleDrain();
+      }).catch((err: Object): void => {
+        this.logWarn('deferred automation evaluation failed: ' + this.errText(err));
+      });
+      return;
+    }
+    if (this.pendingPoolChanged) {
+      this.pendingPoolChanged = false;
+      this.logInfo('draining deferred pool-change notification');
+      this.notifyPoolChanged().catch((err: Object): void => {
+        this.logWarn('deferred pool-change notification failed: ' + this.errText(err));
+      });
+    }
+  }
+
+  /**
    * Enable with explicit manual/automation provenance.
    *
    * `isManual === false` is used by `evaluateAndApply()` so automation NEVER
@@ -1718,6 +1858,11 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private async enableInternal(isManual: boolean): Promise<boolean> {
     if (this.busy) {
+      // P1-11: an automation ENABLE that lands while a lifecycle op owns the
+      // kernel must not be lost — re-evaluate once `busy` clears.
+      if (!isManual) {
+        this.pendingAutomationEval = true;
+      }
       this.logWarn('enable rejected: busy');
       return false;
     }
@@ -1744,9 +1889,14 @@ export class ProxyManagerImpl implements IProxyManager {
       // FAIL CLOSED before any kernel work: a chained boot with ZERO enabled
       // subscriptions has no valid transit pool at all, so refuse it outright
       // with the exact user-facing Chinese error (never fall back to direct).
+      // The check also fires for an EXPLICIT in-session chained mode
+      // (`poolViewMode() === CHAINED`, e.g. a zero-enabled chained runtime),
+      // so this fail-closed guarantee is independent of the persisted mode.
       const effectiveMode: ProxyMode = resolveEffectiveProxyMode(snap.mode,
         snap.chainAdvanced.enabled, true, this.mode);
-      if (effectiveMode === ProxyMode.CHAINED && this.subs !== null) {
+      const chainedRuntime: boolean = effectiveMode === ProxyMode.CHAINED ||
+        this.poolViewMode() === ProxyMode.CHAINED;
+      if (chainedRuntime && this.subs !== null) {
         await this.subs.init();
         if (chainedPoolStartError(this.subs.getEnabledSubscriptionIds().length).length > 0) {
           return this.failBool(CHAINED_NO_ENABLED_SUBSCRIPTIONS_ERROR);
@@ -1773,6 +1923,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return this.failBool(this.errText(err));
     } finally {
       this.busy = false;
+      this.schedulePendingLifecycleDrain();
     }
   }
 
@@ -1783,6 +1934,11 @@ export class ProxyManagerImpl implements IProxyManager {
   /** Disable with explicit manual/automation provenance (see enableInternal). */
   private async disableInternal(isManual: boolean): Promise<void> {
     if (this.busy) {
+      // P1-11: an automation DISABLE that lands while a lifecycle op owns the
+      // kernel must not be lost — re-evaluate once `busy` clears.
+      if (!isManual) {
+        this.pendingAutomationEval = true;
+      }
       this.logWarn('disable rejected: busy');
       return;
     }
@@ -1839,6 +1995,7 @@ export class ProxyManagerImpl implements IProxyManager {
       this.fail(this.errText(err));
     } finally {
       this.busy = false;
+      this.schedulePendingLifecycleDrain();
     }
   }
 
@@ -1887,6 +2044,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return false;
     } finally {
       this.busy = false;
+      this.schedulePendingLifecycleDrain();
     }
   }
 
@@ -1977,6 +2135,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return false;
     } finally {
       this.busy = false;
+      this.schedulePendingLifecycleDrain();
     }
   }
 
@@ -1990,9 +2149,12 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     // A quick ping / heartbeat probe may own the kernel for a moment. Waiting
     // cooperatively turns a silent `false` into a real tap that just works.
-    if (this.busy) {
+    // P1-10: a manual 自动选优 race (`autoSelecting`) also owns the route — a
+    // tap that proceeded would be overwritten by the race's own PUT, so treat
+    // it as busy too and refuse with the busy reason if it never clears.
+    if (this.busy || this.autoSelecting) {
       const cleared: boolean = await this.waitForSelectionIdle();
-      if (!cleared || this.busy) {
+      if (!cleared || this.busy || this.autoSelecting) {
         return this.rejectSelection(SELECTION_BUSY_ERROR);
       }
     }
@@ -2035,6 +2197,19 @@ export class ProxyManagerImpl implements IProxyManager {
           let exitGroup: string = group.length > 0 ? group : this.snapshot.activeGroup;
           chainedTarget = await this.resolveChainedSelection(exitGroup, node);
           if (chainedTarget === null) {
+            if (this.lastResolveWasTransientError) {
+              // P1-5: the live chain pool could not be READ (transient
+              // controller 500/timeout). Never treat that as "outside the
+              // pool": a full chained rebuild would restart the kernel and
+              // close the gate for seconds on a purely transient hiccup.
+              // `resolveChainedSelection` already set a retryable lastError.
+              if (preferredSelection.length > 0 &&
+                this.preferredChainNode === preferredSelection) {
+                // Do not leave a pin from the ERROR-recovery restart behind.
+                this.preferredChainNode = '';
+              }
+              return this.rejectSelection(this.lastError);
+            }
             if (preferredSelection.length > 0) {
               // Already pinned and rebuilt by the ERROR recovery above: the
               // fresh live pool should contain its 2-hop chain. Never rebuild
@@ -2063,6 +2238,9 @@ export class ProxyManagerImpl implements IProxyManager {
               ? this.snapshot.activeGroup : exitGroup;
             chainedTarget = await this.resolveChainedSelection(exitGroup, canonical);
             if (chainedTarget === null) {
+              // The kernel was just rebuilt for this pin: whether the chain is
+              // genuinely absent or the pool read failed transiently, keep the
+              // freshly verified route instead of tearing the kernel down again.
               return this.keepVerifiedChainAfterDeadTap(preferredSelection);
             }
           }
@@ -2181,6 +2359,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return true;
     } finally {
       this.busy = false;
+      this.schedulePendingLifecycleDrain();
     }
   }
 
@@ -2321,11 +2500,26 @@ export class ProxyManagerImpl implements IProxyManager {
    * chains itself) selects the chain in the exit group instead.
    *
    * Returns null (with an informative `lastError` + log) when the tapped node
-   * is outside the live chain pool or the pool cannot be read.
+   * is outside the live chain pool or the pool cannot be read. P1-5: when the
+   * pool read FAILED transiently, `lastResolveWasTransientError` is set so
+   * `selectNode()` returns a retryable error instead of rebuilding the kernel.
    */
   private async resolveChainedSelection(exitGroup: string,
     node: string): Promise<ChainedSelectionTarget | null> {
-    const fallbackMembers: Array<string> = await this.fetchGroupMembers(GROUP_FALLBACK);
+    this.lastResolveWasTransientError = false;
+    const fallbackRead: GroupMembersFetchResult =
+      await this.fetchGroupMembersDetailed(GROUP_FALLBACK);
+    if (!fallbackRead.ok) {
+      // P1-5: a transient controller read failure is NOT "outside the pool".
+      // Mark it so selectNode() returns a clean retryable error instead of
+      // triggering a full kernel rebuild/restart for a node that may be live.
+      this.lastResolveWasTransientError = true;
+      this.lastError = '控制接口暂时无响应，请稍后重试';
+      this.snapshot.lastError = this.lastError;
+      this.logWarn(this.lastError + ' (group read failed: ' + GROUP_FALLBACK + ')');
+      return null;
+    }
+    const fallbackMembers: Array<string> = fallbackRead.members;
     if (fallbackMembers.length === 0) {
       this.lastError = '链式候选池不可用，无法切换节点';
       this.snapshot.lastError = this.lastError;
@@ -2389,10 +2583,12 @@ export class ProxyManagerImpl implements IProxyManager {
   /**
    * Cooperative wait for a busy lifecycle op. A heartbeat probe or quick ping
    * usually clears in well under a second, so a tap waits instead of failing.
+   * P1-10: an in-flight manual 自动选优 (`autoSelecting`) is treated as busy
+   * too, so a tap can never race (and be overwritten by) the race's own PUT.
    */
   private async waitForSelectionIdle(): Promise<boolean> {
     const deadline: number = Date.now() + SELECTION_BUSY_WAIT_MS;
-    while (this.busy) {
+    while (this.busy || this.autoSelecting) {
       const remaining: number = deadline - Date.now();
       if (remaining <= 0) {
         return false;
@@ -2539,7 +2735,17 @@ export class ProxyManagerImpl implements IProxyManager {
       this.state === ProxyRuntimeState.RUNNING &&
       parseStructuredName(name).role === 'plain';
     if (plainInChained) {
-      const fallbackMembers: Array<string> = await this.fetchGroupMembers(GROUP_FALLBACK);
+      const fallbackRead: GroupMembersFetchResult =
+        await this.fetchGroupMembersDetailed(GROUP_FALLBACK);
+      if (!fallbackRead.ok) {
+        // P2-14: the live group read FAILED (transient controller error). The
+        // node was never probed, so return -1 WITHOUT recording a fake `0`
+        // timeout — a stored 0 would mark a live node dead (超时) and let the
+        // ChainBuilder / replenish demote or evict a healthy pool slot.
+        this.logWarn('pingNode: group read failed; not recording a timeout for ' + name);
+        return -1;
+      }
+      const fallbackMembers: Array<string> = fallbackRead.members;
       const chainName: string = resolveChainedSelectionTarget(name, fallbackMembers,
         this.getLoadedNodes(), this.chainLandingName());
       const parsedChain: StructuredNodeName | null = chainName.length > 0
@@ -3007,6 +3213,11 @@ export class ProxyManagerImpl implements IProxyManager {
       return true;
     }
     if (this.busy) {
+      // P1-11: an automation mode change that lands while a lifecycle op owns
+      // the kernel must not be lost — re-evaluate once `busy` clears.
+      if (!isManual) {
+        this.pendingAutomationEval = true;
+      }
       this.logWarn('mode change rejected: busy');
       return false;
     }
@@ -3167,9 +3378,14 @@ export class ProxyManagerImpl implements IProxyManager {
       return;
     }
     if (this.busy || this.autoSelecting || this.replenishingPool) {
-      this.logInfo('pool changed while busy; live restart deferred to next lifecycle op');
+      // P1-11: do NOT silently drop the change. Remember it and drain it once
+      // the lifecycle op releases the kernel, so a disabled provider stops
+      // routing immediately instead of waiting for the next manual enable.
+      this.pendingPoolChanged = true;
+      this.logInfo('pool changed while busy; deferring live restart until the op finishes');
       return;
     }
+    this.pendingPoolChanged = false;
     // P2-PROXY-13 / P2-APP-5: a zero-diff notification (provider metadata
     // touched, identical candidate pool) must NOT restart a healthy kernel.
     const signature: string = computePoolSignature(this.getLoadedNodes());
@@ -3630,6 +3846,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.bootPlanCache = null;
     // D2-5: no verified pass has run yet in this boot cycle.
     this.lastAutoSelectHadCandidates = false;
+    this.lastAutoSelectPlanFetchFailed = false;
     // Boot telemetry: a failed/absent verified pick reports slot0=0 and a
     // boot that never reaches the probe race reports probeWall=0.
     this.lastBootSlot0Hit = false;
@@ -3676,6 +3893,18 @@ export class ProxyManagerImpl implements IProxyManager {
     // unhandled rejection when the kernel-start path aborts first.
     webProxyPromise.catch((): void => {});
     const kernelStartedAt: number = Date.now();
+    // P0-1: a retry from ERROR (or any re-enable) may run while the PREVIOUS
+    // kernel is still alive (a failed verification deliberately keeps it up so
+    // nothing escapes directly). `MihomoStart` returns 0 WITHOUT calling
+    // `ApplyConfig` when `running == true`, so the freshly rebuilt config
+    // (new subscriptions / edited chain) would be silently ignored and the old
+    // pool would keep routing. Stop the stale kernel first so the new YAML is
+    // always applied. The caller already owns generation/busy.
+    const staleStatus: CoreStatusResult = MihomoCore.status();
+    if (staleStatus.ok && staleStatus.running === 1) {
+      this.logInfo('startCore: stopping stale live kernel before applying the rebuilt config');
+      MihomoCore.stop();
+    }
     let started: CoreOpResult = await ProxyManagerImpl.startKernelBounded(configPath);
     if (generation !== this.lifecycleGeneration) {
       return { ok: false, error: 'start canceled' };
@@ -3942,9 +4171,12 @@ export class ProxyManagerImpl implements IProxyManager {
    * D2-5: whether the last verification pass had probeable exit candidates.
    * `false` means the pool/group was empty or invalid — permanent, so the
    * cold-boot retry must not fire and the gate fails closed immediately.
+   *
+   * P1-4: a transient live group READ failure is NOT permanent — it earns the
+   * one bounded retry so a cold-boot `/proxies/<group>` 500/timeout recovers.
    */
   private hasActiveExitCandidates(): boolean {
-    return this.lastAutoSelectHadCandidates;
+    return this.lastAutoSelectHadCandidates || this.lastAutoSelectPlanFetchFailed;
   }
 
   /** True when the device currently has no default network (never throws). */
@@ -4034,23 +4266,41 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Fetch a group's `all` member names from the live controller. */
   private async fetchGroupMembers(group: string): Promise<Array<string>> {
+    const result: GroupMembersFetchResult = await this.fetchGroupMembersDetailed(group);
+    return result.members;
+  }
+
+  /**
+   * Fetch a group's `all` member names, DISTINGUISHING a controller read
+   * failure (`ok: false`) from a genuinely empty group (`ok: true, []`).
+   *
+   * P1-4/P1-5/P2-14: callers that treat "no members" as "the node is outside
+   * the pool" (cold-boot retry gating, node-tap resolution, ping) must not
+   * collapse a transient `/proxies/<group>` 500/timeout into that verdict.
+   */
+  private async fetchGroupMembersDetailed(group: string): Promise<GroupMembersFetchResult> {
+    const failed: GroupMembersFetchResult = { ok: false, members: [] };
     if (group.length === 0) {
-      return [];
+      return failed;
     }
     const result: ControlResult = await this.control(
       '/proxies/' + encodeURIComponent(group), http.RequestMethod.GET);
     if (!result.ok) {
-      return [];
+      return failed;
     }
     try {
       const info: MihomoProxyInfo = JSON.parse(result.body) as MihomoProxyInfo;
       if (info.all !== undefined && info.all !== null) {
-        return info.all;
+        const okResult: GroupMembersFetchResult = { ok: true, members: info.all };
+        return okResult;
       }
     } catch (err) {
-      // Non-JSON body: no members.
+      // Non-JSON body: a failed read, never an empty group.
+      return failed;
     }
-    return [];
+    // Valid JSON with no `all`: the group is a real proxy, not a selector.
+    const emptyResult: GroupMembersFetchResult = { ok: true, members: [] };
+    return emptyResult;
   }
 
   /**
@@ -4066,21 +4316,45 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private async buildAutoSelectPlan(live?: LiveGroupMembers): Promise<AutoSelectPlan> {
     const exitGroup: string = this.snapshot.activeGroup;
+    // P1-4: a FAILED live group read (transport/HTTP error) is transient, not
+    // an empty pool. Track it so `verifyAndSelectInitialExit` still runs the
+    // one bounded cold-boot retry instead of failing closed as if the pool
+    // were permanently misconfigured. Cache hits (`live.byGroup`) never fail.
+    let fetchFailed: boolean = false;
     if (this.mode === ProxyMode.CHAINED) {
       // STRICT CHAIN: only landing-chain members are ever probed/selected.
       // The plain 1-hop subscription pool is deliberately NOT a fallback.
       if (exitGroup.length > 0) {
         const cachedExit: Array<string> | undefined =
           live !== undefined ? live.byGroup.get(exitGroup) : undefined;
-        const exitMembers: Array<string> = cachedExit !== undefined
-          ? cachedExit : await this.fetchGroupMembers(exitGroup);
+        let exitMembers: Array<string> = [];
+        if (cachedExit !== undefined) {
+          exitMembers = cachedExit;
+        } else {
+          const exitRead: GroupMembersFetchResult =
+            await this.fetchGroupMembersDetailed(exitGroup);
+          if (!exitRead.ok) {
+            fetchFailed = true;
+          }
+          exitMembers = exitRead.members;
+        }
         if (exitMembers.indexOf(GROUP_FALLBACK) >= 0) {
           const cachedFallback: Array<string> | undefined =
             live !== undefined ? live.byGroup.get(GROUP_FALLBACK) : undefined;
-          const fallbackMembers: Array<string> = cachedFallback !== undefined
-            ? cachedFallback : await this.fetchGroupMembers(GROUP_FALLBACK);
+          let fallbackMembers: Array<string> = [];
+          if (cachedFallback !== undefined) {
+            fallbackMembers = cachedFallback;
+          } else {
+            const fallbackRead: GroupMembersFetchResult =
+              await this.fetchGroupMembersDetailed(GROUP_FALLBACK);
+            if (!fallbackRead.ok) {
+              fetchFailed = true;
+            }
+            fallbackMembers = fallbackRead.members;
+          }
           const chains: Array<string> = filterLandingChainCandidates(fallbackMembers);
           if (chains.length > 0) {
+            this.lastAutoSelectPlanFetchFailed = false;
             this.liveChainMembers = chains.slice();
             const plan: AutoSelectPlan = {
               candidates: frontLoadAutoSelectCandidate(chains, this.bootFrontLoadName(chains)),
@@ -4091,6 +4365,7 @@ export class ProxyManagerImpl implements IProxyManager {
         }
         const directMembers: Array<string> = filterLandingChainCandidates(exitMembers);
         if (directMembers.length > 0) {
+          this.lastAutoSelectPlanFetchFailed = false;
           this.liveChainMembers = directMembers.slice();
           const plan: AutoSelectPlan = {
             candidates: frontLoadAutoSelectCandidate(directMembers,
@@ -4102,10 +4377,20 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       const cachedFallbackOnly: Array<string> | undefined =
         live !== undefined ? live.byGroup.get(GROUP_FALLBACK) : undefined;
-      const fallbackMembersOnly: Array<string> = cachedFallbackOnly !== undefined
-        ? cachedFallbackOnly : await this.fetchGroupMembers(GROUP_FALLBACK);
+      let fallbackMembersOnly: Array<string> = [];
+      if (cachedFallbackOnly !== undefined) {
+        fallbackMembersOnly = cachedFallbackOnly;
+      } else {
+        const fallbackOnlyRead: GroupMembersFetchResult =
+          await this.fetchGroupMembersDetailed(GROUP_FALLBACK);
+        if (!fallbackOnlyRead.ok) {
+          fetchFailed = true;
+        }
+        fallbackMembersOnly = fallbackOnlyRead.members;
+      }
       const fallbackChains: Array<string> = filterLandingChainCandidates(fallbackMembersOnly);
       if (fallbackChains.length > 0) {
+        this.lastAutoSelectPlanFetchFailed = false;
         this.liveChainMembers = fallbackChains.slice();
         const plan: AutoSelectPlan = {
           candidates: frontLoadAutoSelectCandidate(fallbackChains,
@@ -4115,12 +4400,21 @@ export class ProxyManagerImpl implements IProxyManager {
         return plan;
       }
       this.liveChainMembers = [];
-      // FAIL CLOSED: an enabled chained exit with no usable landing chain
-      // must never fall through to plain 1-hop airport nodes.
-      this.logWarn('chained auto-select: no landing chain in the live pool; refusing plain nodes');
+      // P1-4: remember whether the empty plan came from a FAILED read so the
+      // bounded cold-boot retry still fires on a transient controller error.
+      this.lastAutoSelectPlanFetchFailed = fetchFailed;
+      if (fetchFailed) {
+        this.logWarn('chained auto-select: live group read failed; treating as transient');
+      } else {
+        // FAIL CLOSED: an enabled chained exit with no usable landing chain
+        // must never fall through to plain 1-hop airport nodes.
+        this.logWarn('chained auto-select: no landing chain in the live pool; refusing plain nodes');
+      }
       const none: AutoSelectPlan = { candidates: [], targetGroup: '' };
       return none;
     }
+    // Standard mode reads only the local loaded pool — no live group fetch.
+    this.lastAutoSelectPlanFetchFailed = false;
     const standardPool: Array<string> =
       prioritizeAutoSelectNodes(this.getLoadedNodes(), AUTO_PROBE_MAX_CANDIDATES);
     const plan: AutoSelectPlan = {
@@ -4891,6 +5185,21 @@ export class ProxyManagerImpl implements IProxyManager {
       this.logInfo('sticky ' + decision.action + ': ' + decision.detail);
       return;
     }
+    // P1-7: a failed emergency failover must NEVER be silent. `failover
+    // exhausted` / `switch failed` / `failover deferred` used to match no
+    // branch — no log, no publish, no lastError — so the pill stayed green
+    // while every page load hung on a dead route.
+    if (decision.action === STICKY_ACTION_FAILOVER_EXHAUSTED ||
+      decision.action === STICKY_ACTION_SWITCH_FAILED ||
+      decision.action === STICKY_ACTION_FAILOVER_DEFERRED) {
+      this.logWarn('sticky ' + decision.action + ': ' + decision.detail);
+      if (decision.action === STICKY_ACTION_FAILOVER_EXHAUSTED) {
+        // Surface the actionable failure: no verified replacement exists.
+        this.lastError = FAILOVER_EXHAUSTED_ERROR;
+        this.snapshot.lastError = FAILOVER_EXHAUSTED_ERROR;
+      }
+      this.publish(ProxyRuntimeState.RUNNING);
+    }
     const activeAction: boolean = decision.action === STICKY_ACTION_KEEP ||
       decision.action === STICKY_ACTION_RECOVERED ||
       decision.action === STICKY_ACTION_ACTIVE_FAILING;
@@ -4903,12 +5212,30 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       this.publish(ProxyRuntimeState.RUNNING, true);
     }
+    // P2-15: a fresh heartbeat DEATH of the live chain must not be masked by a
+    // stale positive sample in `measuredDelays` (a boot-race / manual
+    // auto-select positive that later died). Record the failure as `0` so
+    // `inspectChainedPoolHealth` and the ChainBuilder champion pin see it.
+    if (decision.action === STICKY_ACTION_ACTIVE_FAILING && decision.delayMs <= 0 &&
+      decision.delayMs !== STICKY_PROBE_OFFLINE) {
+      const activeName: string = this.snapshot.activeNode;
+      if (activeName.length > 0) {
+        this.recordMeasuredDelay(activeName, 0);
+      }
+    }
     // Accurate hop attribution for the UI: an exit/transit fault keeps the
     // chain red but the front hop green (and its delay is surfaced). Only
     // active-probe outcomes carry a meaningful attribution; advisory
     // decisions (no-candidate / deferred / skipped) leave it untouched.
     if (this.mode === ProxyMode.CHAINED && ProxyManagerImpl.hasAttribution(decision.action)) {
+      const previousStatus: HopAttributionStatus = this.snapshot.attribution.status;
       this.applyAttribution(decision);
+      // P1-8: `applyAttribution` only mutates the shared snapshot object; no
+      // listener was notified, so 链路检测 kept rendering the stale `OK` until
+      // the next unrelated publish. Publish when the status actually changed.
+      if (this.snapshot.attribution.status !== previousStatus) {
+        this.publish(ProxyRuntimeState.RUNNING);
+      }
     }
     if (decision.action === STICKY_ACTION_ACTIVE_FAILING ||
       decision.action === STICKY_ACTION_OFFLINE) {
@@ -5057,8 +5384,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private async hotReloadConfig(configPath: string): Promise<boolean> {
     // P1-PROXY-4: a hot reload rebuilds the groups from the generated YAML
     // (`store-selected: false`), so the live leaf selection is lost. Remember
-    // it BEFORE the reload and re-assert it afterwards when it is still part
-    // of the fallback pool.
+    // it BEFORE the reload and re-assert it afterwards.
     const previousLeaf: string = this.snapshot.activeNode;
     const payload: string = JSON.stringify({ path: configPath });
     const result: ControlResult = await this.control('/configs?force=false',
@@ -5067,13 +5393,27 @@ export class ProxyManagerImpl implements IProxyManager {
       return false;
     }
     if (previousLeaf.length > 0) {
-      const members: Array<string> = await this.fetchGroupMembers(GROUP_FALLBACK);
-      if (members.indexOf(previousLeaf) >= 0) {
-        const put: ControlResult = await this.putSelection(GROUP_FALLBACK, previousLeaf);
+      // P1-9: re-assert the previous leaf in the group that ACTUALLY holds it.
+      // The old code only looked in `自动容灾优选` (GROUP_FALLBACK), which does
+      // not exist in STANDARD mode; there the reload silently reverted to the
+      // YAML index-0 member with NO probe while `verifiedExitReady` stayed
+      // true, moving live traffic onto an unverified/dead node. Resolve the
+      // live exit group first, then the fallback pool (chained topology).
+      const liveGroup: string = this.snapshot.activeGroup.length > 0
+        ? this.snapshot.activeGroup : GROUP_FALLBACK;
+      const liveRead: GroupMembersFetchResult = await this.fetchGroupMembersDetailed(liveGroup);
+      const reassertGroup: string = liveRead.ok && liveRead.members.indexOf(previousLeaf) >= 0
+        ? liveGroup : GROUP_FALLBACK;
+      const reassertRead: GroupMembersFetchResult = reassertGroup === liveGroup
+        ? liveRead : await this.fetchGroupMembersDetailed(reassertGroup);
+      const stillMember: boolean = reassertRead.ok &&
+        reassertRead.members.indexOf(previousLeaf) >= 0;
+      if (stillMember) {
+        const put: ControlResult = await this.putSelection(reassertGroup, previousLeaf);
         if (!put.ok) {
           this.logWarn('hot reload: re-assert selection rejected: ' + previousLeaf);
         } else {
-          const now: string = await this.fetchGroupNow(GROUP_FALLBACK);
+          const now: string = await this.fetchGroupNow(reassertGroup);
           if (now !== previousLeaf) {
             this.logWarn('hot reload: selection verify mismatch (now=' + now +
               ' expected=' + previousLeaf + ')');
@@ -5081,9 +5421,27 @@ export class ProxyManagerImpl implements IProxyManager {
         }
         // The exit group must still route through the fallback pool.
         if (this.snapshot.activeGroup.length > 0 &&
-          this.snapshot.activeGroup !== GROUP_FALLBACK) {
+          this.snapshot.activeGroup !== GROUP_FALLBACK && reassertGroup === GROUP_FALLBACK) {
           await this.putSelection(this.snapshot.activeGroup, GROUP_FALLBACK);
         }
+      } else if (reassertRead.ok) {
+        // P1-9: the previous leaf is GONE (replenished/rebuilt pool). Do NOT
+        // silently land on an unverified index-0 member — re-run the verified
+        // select so the live route is a freshly probed one.
+        this.logWarn('hot reload: previous leaf gone; re-running verified selection');
+        this.snapshot.verifiedExitReady = false;
+        const verified: boolean = await this.verifyAndSelectInitialExit(this.lifecycleGeneration);
+        if (!verified) {
+          // Could not re-verify: keep the gate closed (fail closed), never
+          // report a healthy unverified route.
+          this.snapshot.verifiedExitReady = false;
+          this.publish(ProxyRuntimeState.RUNNING);
+          return false;
+        }
+        this.snapshot.verifiedExitReady = true;
+        this.snapshot.gateReason = '';
+        // The gate reopened on a fresh verified route: notify listeners now.
+        this.publish(ProxyRuntimeState.RUNNING, true);
       }
     }
     // Give the kernel a beat to swap routes, then re-resolve the live leaf.

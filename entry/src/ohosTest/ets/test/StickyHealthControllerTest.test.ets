@@ -31,6 +31,8 @@ import {
   CandidateVerifyResult,
   ClockFn,
   DEFAULT_MOBILE_STICKY_POLICY,
+  FAILOVER_MAX_CANDIDATES,
+  FAILOVER_MAX_WALL_MS,
   FAST_BOOT_HEADSTART_PACK_SIZE,
   FAST_BOOT_SLOT0_HEADSTART_MS,
   FAST_BOOT_TOP_GOOD_MAX,
@@ -376,8 +378,9 @@ export default function stickyHealthControllerTest() {
       expect(urls.length).assertEqual(2);
       expect(urls[0]).assertEqual(PRIMARY);
       expect(urls[1]).assertEqual(SECONDARY);
-      // No history yet -> default median 250 ms -> 1750 -> clamped to 4000.
-      expect(timeouts[0]).assertEqual(4000);
+      // No history yet -> default median 250 ms -> 1750 -> clamped to the
+      // P1-13 floor (5500 ms, matching the empirical 2-hop dial wall-clock).
+      expect(timeouts[0]).assertEqual(5500);
       const stats: NodeHealthStats | null = controller.computeStats('n1');
       expect(stats !== null).assertTrue();
       if (stats !== null) {
@@ -585,6 +588,48 @@ export default function stickyHealthControllerTest() {
       expect(decision.switched).assertFalse();
       expect(recorder.calls.length).assertEqual(1);
       expect(controller.getActiveNode()).assertEqual('active');
+    });
+
+    // P1-6: failover must be bounded — never scan a 60-chain pool for minutes.
+    it('failoverStopsAtCandidateCap', 0, async () => {
+      expect(FAILOVER_MAX_CANDIDATES).assertEqual(8);
+      expect(FAILOVER_MAX_WALL_MS).assertEqual(10000);
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      // 1 active + 12 dead near candidates, all failing.
+      const near: Array<NodeTopologyMeta> = [nearMeta('active', 'h0', 'p0')];
+      for (let i = 1; i <= 12; i++) {
+        near.push(nearMeta('dead' + i.toString(), 'h' + i.toString(), 'p' + i.toString()));
+      }
+      controller.setTopology(near, []);
+      controller.observeActive('active', PoolTier.NEAR);
+      clock.advance(60);
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        return STICKY_PROBE_FAIL;
+      });
+      await controller.tickActiveHealth(probe, switchFnOf(new SwitchRecorder()));
+      await controller.tickActiveHealth(probe, switchFnOf(new SwitchRecorder()));
+      const decision: StickyTickDecision =
+        await controller.tickActiveHealth(probe, switchFnOf(new SwitchRecorder()));
+      expect(decision.action).assertEqual(STICKY_ACTION_FAILOVER_EXHAUSTED);
+      // The pass stopped at the candidate cap, not after all 12 dead nodes
+      // (each dead candidate burns 3 probes before the outcome is settled).
+      expect(decision.candidatesTried).assertEqual(FAILOVER_MAX_CANDIDATES);
+      expect(decision.candidatesTried < 12).assertTrue();
+    });
+  });
+
+  // ------------------------------------------------------- budget floors (P1-13)
+
+  describe('stickyHealthBudgetFloors', () => {
+    it('heartbeatAndPromotionFloorsMatchTwoHopWallClock', 0, () => {
+      // P1-13: a healthy 2-hop chain takes 1.45-5.8 s of dial + TLS wall-clock.
+      // A 4000 ms floor cut slow-but-alive chains; both floors are now 5500 ms.
+      expect(DEFAULT_MOBILE_STICKY_POLICY.probeMinBudgetMs).assertEqual(5500);
+      expect(DEFAULT_MOBILE_STICKY_POLICY.promoteProbeBudgetMs).assertEqual(5500);
+      // The min/max invariant must stay valid (min <= max).
+      expect(DEFAULT_MOBILE_STICKY_POLICY.probeMaxBudgetMs >=
+        DEFAULT_MOBILE_STICKY_POLICY.probeMinBudgetMs).assertTrue();
     });
   });
 

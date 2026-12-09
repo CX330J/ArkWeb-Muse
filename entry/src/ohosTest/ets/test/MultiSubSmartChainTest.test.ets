@@ -112,6 +112,7 @@ import {
   shouldReplenishChainedPool,
   trafficAfterProbe
 } from '../../../main/ets/proxy/core/ProxyManager';
+import { PROBE_TIMEOUT_MS as SCREENING_PROBE_TIMEOUT_MS } from '../../../main/ets/proxy/filter/ScreeningPipeline';
 
 // ---------------------------------------------------------------- fixtures
 
@@ -1276,6 +1277,13 @@ export default function multiSubSmartChainTest() {
   // ------------------- iter31d: dead-slot pool replenishment
 
   describe('chainedPoolReplenishment', () => {
+    it('screeningProbeBudgetCoversTwoHopWallClock', 0, () => {
+      // P1-13: the screening probe budget was raised 4000 -> 6000 ms so a
+      // healthy but slow 2-hop chain (3.6-5.8 s dial + TLS) is not marked dead
+      // before it can answer.
+      expect(SCREENING_PROBE_TIMEOUT_MS).assertEqual(6000);
+    });
+
     it('scoresAliveBelowUnprobedBelowDead', 0, () => {
       // Three-tier semantics: real delay < fresh/unprobed < timed-out.
       expect(scoreTransitForPool(180)).assertEqual(180);
