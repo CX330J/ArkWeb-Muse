@@ -594,6 +594,89 @@ export function shouldStartProxyEarlyDuringInit(proxyRequired: boolean,
     currentState === ProxyRuntimeState.IDLE;
 }
 
+/**
+ * Iter 42B: should `init()` JOIN the existing bootstrap instead of starting a
+ * new one? True once the process-shared coordinator completed (delivers the
+ * latest snapshot immediately) and while an attempt is still in flight (a
+ * second caller awaits the SAME promise). False only for a fresh/retried
+ * bootstrap. Pure so both mirrored suites pin the exact single-flight rule.
+ */
+export function shouldJoinInFlightInit(initialized: boolean,
+  hasInFlightPromise: boolean): boolean {
+  return initialized || hasInFlightPromise;
+}
+
+/**
+ * Iter 42B: resolve the monotonic startup anchor for one bootstrap attempt.
+ *
+ * Precedence: the explicit `launchAnchorMs` handed over by
+ * `EntryAbility.onCreate()` (the AbilityStage timestamp captured before any
+ * UIAbility ran) → the persisted `STAGE_STARTED_AT_MS` AppStorage copy → the
+ * local `fallbackNowMs`. Invalid/non-positive inputs are skipped so a broken
+ * caller can never poison the timeline with 0 / NaN / a backwards clock.
+ */
+export function resolveStartupAnchorMs(explicitLaunchAnchorMs: number,
+  stageStartedAtMs: number, fallbackNowMs: number): number {
+  if (Number.isFinite(explicitLaunchAnchorMs) && explicitLaunchAnchorMs > 0) {
+    return Math.round(explicitLaunchAnchorMs);
+  }
+  if (Number.isFinite(stageStartedAtMs) && stageStartedAtMs > 0) {
+    return Math.round(stageStartedAtMs);
+  }
+  if (Number.isFinite(fallbackNowMs) && fallbackNowMs > 0) {
+    return Math.round(fallbackNowMs);
+  }
+  return 0;
+}
+
+/**
+ * Iter 42B: pure single-flight state machine behind the process-shared
+ * AppCoordinator bootstrap.
+ *
+ * IDLE → `tryBegin()` (exactly ONE caller wins) → RUNNING → `complete()` or
+ * `fail()`. A failed attempt releases the gate back to IDLE so the
+ * P1-APP-14 retry can run from scratch; a completed attempt refuses every
+ * later start (callers join the resolved promise / latest snapshot instead).
+ * The coordinator consults this for real, so the mirrored tests exercise the
+ * exact production rule: one CoreServices.init, one ProfileRepository.init,
+ * one enableForStartup per launch.
+ */
+export class BootstrapInitGate {
+  private running: boolean = false;
+  private completed: boolean = false;
+
+  /** True for the FIRST caller of a fresh attempt; false otherwise. */
+  tryBegin(): boolean {
+    if (this.running || this.completed) {
+      return false;
+    }
+    this.running = true;
+    return true;
+  }
+
+  /** True while one attempt is in flight. */
+  isRunning(): boolean {
+    return this.running;
+  }
+
+  /** True once an attempt fully succeeded. */
+  isCompleted(): boolean {
+    return this.completed;
+  }
+
+  /** Mark the in-flight attempt successful; later starts are refused. */
+  complete(): void {
+    this.running = false;
+    this.completed = true;
+  }
+
+  /** Release a failed attempt so a retry may start from scratch. */
+  fail(): void {
+    this.running = false;
+    this.completed = false;
+  }
+}
+
 function copyProxySnapshot(source: ProxySnapshot): ProxySnapshot {
   const copy: ProxySnapshot = {
     state: source.state,
@@ -643,10 +726,72 @@ class ColdStartBranchOutcome {
 }
 
 /**
- * State & service coordinator for the Index shell. Construct once per page;
- * call init() in aboutToAppear and subscribe() to receive snapshots.
+ * State & service coordinator for the Index shell. ONE process-shared
+ * instance: EntryAbility.onCreate() preloads it via preloadForAbility(),
+ * Index acquires the same object through acquireShared(), calls the
+ * idempotent init() and subscribes for snapshots. EntryAbility.onDestroy()
+ * disposes it via disposeShared().
  */
 export class AppCoordinator {
+  /**
+   * Iter 42B: ONE coordinator per process. `EntryAbility.onCreate()` preloads
+   * it before `loadContent`, so profile/HUKS/settings/core work overlaps
+   * window chrome setup and page inflation; `Index` then acquires the SAME
+   * instance instead of constructing a page-scoped one (which used to start
+   * the whole bootstrap only after `aboutToAppear`, ~1.7 s later).
+   */
+  private static sharedCoordinator: AppCoordinator | null = null;
+
+  /**
+   * Returns the process-shared coordinator, creating it on first use.
+   * A disposed instance is never handed out again (the ability that owned
+   * it has exited); a fresh one replaces it.
+   */
+  static acquireShared(): AppCoordinator {
+    const current: AppCoordinator | null = AppCoordinator.sharedCoordinator;
+    if (current !== null && !current.disposed) {
+      return current;
+    }
+    const created: AppCoordinator = new AppCoordinator();
+    AppCoordinator.sharedCoordinator = created;
+    return created;
+  }
+
+  /** Current shared instance without creating one (tests / diagnostics). */
+  static peekShared(): AppCoordinator | null {
+    return AppCoordinator.sharedCoordinator;
+  }
+
+  /**
+   * EntryAbility.onCreate() entry point: acquire the shared coordinator and
+   * kick off its idempotent single-flight `init()` WITHOUT blocking the
+   * ability. `launchAnchorMs` is the AbilityStage timestamp so the startup
+   * timeline stays anchored to the real process start.
+   */
+  static preloadForAbility(context: common.UIAbilityContext,
+    launchAnchorMs: number): AppCoordinator {
+    const coordinator: AppCoordinator = AppCoordinator.acquireShared();
+    // `init()` resolves even on failure (it publishes a retryable gate
+    // error); the catch only guards an unexpected synchronous rejection.
+    coordinator.init(context, null, launchAnchorMs).catch((err: Error): void => {
+      appLogger.warn(TAG, 'coordinator preload init failed: ' + err.name);
+    });
+    return coordinator;
+  }
+
+  /**
+   * EntryAbility.onDestroy() teardown: dispose the shared coordinator (timers,
+   * emitter listeners, manager subscriptions, background keeper) and clear
+   * the singleton so a recreated ability preloads a clean instance.
+   */
+  static disposeShared(): void {
+    const current: AppCoordinator | null = AppCoordinator.sharedCoordinator;
+    AppCoordinator.sharedCoordinator = null;
+    if (current !== null) {
+      current.dispose();
+    }
+  }
+
   private context: common.UIAbilityContext | null = null;
   private uiContext: UIContext | null = null;
   private repo: ProfileRepository | null = null;
@@ -660,7 +805,13 @@ export class AppCoordinator {
   private controller: webview.WebviewController | null = null;
 
   private initialized: boolean = false;
-  private initStarted: boolean = false;
+  /**
+   * Iter 42B single-flight bootstrap: the in-flight/completed init promise
+   * (joined by every later caller) plus the pure state gate that guarantees
+   * EXACTLY one attempt starts.
+   */
+  private initPromise: Promise<void> | null = null;
+  private readonly initGate: BootstrapInitGate = new BootstrapInitGate();
   /**
    * P1-6 split cold-start timings (ms, numeric only): `initSubLoadMs` covers
    * the awaited `getActiveData()` provider read, `initCoreLoadMs` covers the
@@ -915,42 +1066,82 @@ export class AppCoordinator {
   // bootstrap
   // --------------------------------------------------------------------------
 
-  async init(context: common.UIAbilityContext, uiContext: UIContext): Promise<void> {
-    if (this.initialized || this.initStarted) {
-      return;
+  /**
+   * Late-bind the ArkUI context as soon as `Index.aboutToAppear()` exists.
+   *
+   * The EntryAbility preload starts the bootstrap with `uiContext === null`
+   * because no UIContext exists before `loadContent`; every consumer
+   * (`toast`, permission dialogs) already null-checks and simply no-ops until
+   * this binding lands. Binding is therefore safe before OR after init.
+   */
+  bindUiContext(uiContext: UIContext): void {
+    this.uiContext = uiContext;
+  }
+
+  /**
+   * Bootstrap core services, profile repository and the proxy runtime.
+   *
+   * Iter 42B single-flight/idempotent: `EntryAbility.onCreate()` starts it
+   * via `preloadForAbility()`, and `Index.aboutToAppear()` calls it again.
+   * The second call joins the SAME in-flight promise (or the resolved one
+   * after success) instead of restarting anything, so `CoreServices.init`,
+   * `ProfileRepository.init` and the startup proxy boot each run EXACTLY
+   * once. A failed attempt releases the gate for the P1-APP-14 retry.
+   */
+  init(context: common.UIAbilityContext, uiContext: UIContext | null,
+    launchAnchorMs: number = -1): Promise<void> {
+    if (uiContext !== null) {
+      this.uiContext = uiContext;
     }
-    this.initStarted = true;
+    if (this.disposed) {
+      return Promise.resolve();
+    }
+    if (shouldJoinInFlightInit(this.initialized, this.initPromise !== null)) {
+      const existing: Promise<void> | null = this.initPromise;
+      return existing !== null ? existing : Promise.resolve();
+    }
+    if (!this.initGate.tryBegin()) {
+      // Defensive: a RUNNING gate always has a promise to join above.
+      return Promise.resolve();
+    }
+    this.initPromise = this.runInit(context, launchAnchorMs);
+    return this.initPromise;
+  }
+
+  /** The one real bootstrap body behind the single-flight `init()` gate. */
+  private async runInit(context: common.UIAbilityContext,
+    launchAnchorMs: number): Promise<void> {
     // Iter 35C: each (re)try decides the early boot afresh; a failed attempt's
     // flag must not suppress the retry's post-init startup boot.
     this.earlyStartupTriggered = false;
-    // Iter 39: one fresh monotonic timeline + one script-byte audit per cold
-    // start. The anchor is the real MyAbilityStage.onCreate timestamp when
-    // available (AppStorage), else this moment.
-    let stageAtMs: number = Date.now();
+    // Iter 39/42B: one fresh monotonic timeline + one script-byte audit per
+    // cold start. The anchor prefers the explicit AbilityStage timestamp
+    // passed by EntryAbility.onCreate(), then its AppStorage copy, then now.
+    let stageAtMs: number = -1;
     try {
       const stageRaw: number | undefined = AppStorage.get<number>(STAGE_STARTED_AT_MS);
       if (stageRaw !== undefined) {
         stageAtMs = stageRaw;
       }
     } catch (err) {
-      // Non-UI harness: keep the local anchor.
+      // Non-UI harness: the explicit anchor / local clock below wins.
     }
+    const anchorMs: number = resolveStartupAnchorMs(launchAnchorMs, stageAtMs, Date.now());
     // Reuse the SAME tracker instance: MuseWebHost holds it as a plain member
     // (not @Prop), so replacing the object would leave the host marking a
     // detached timeline. reset() gives a retry a clean slate in place.
     this.startupTimeline.reset();
-    this.startupTimeline.markLaunch(stageAtMs);
-    this.startupTimeline.mark(StartupPhase.STAGE, stageAtMs);
+    this.startupTimeline.markLaunch(anchorMs);
+    this.startupTimeline.mark(StartupPhase.STAGE, anchorMs);
     this.startupTimeline.mark(StartupPhase.COORDINATOR_INIT, Date.now());
     this.scriptByteReport = null;
     this.startupLogEmitted = false;
-    // P1-6: yield one macrotask BEFORE any synchronous cold-start work, so
-    // ArkUI paints the initial loading-spinner frame first. The `dlopen` of
-    // the 68 MB core and the YAML parsing otherwise block that very first
-    // frame, making the app look frozen on launch.
-    await new Promise<void>((resolve: () => void): void => {
-      setTimeout(resolve, 0);
-    });
+    // Iter 42B: NO `setTimeout(0)` yield here. The bootstrap now starts in
+    // EntryAbility.onCreate(), BEFORE loadContent/window chrome, so the first
+    // ArkUI frame is no longer waiting behind this work — the old yield only
+    // added an extra event-loop tick to every cold start. The remaining long
+    // poles (HUKS restore, settings, core load) are already async and overlap
+    // page inflation.
     // EntryAbility.onMemoryLevel → this coordinator. Registered before the
     // long async init so a pressure spike during boot is still handled; the
     // policy is pure and every trim helper tolerates a null controller.
@@ -963,7 +1154,8 @@ export class AppCoordinator {
     }
     AppCoordinator.memoryLevelSink = sink;
     this.context = context;
-    this.uiContext = uiContext;
+    // `uiContext` may still be null during the preload; Index binds it via
+    // bindUiContext() (and its init() call passes it too).
     // Notification permission is requested from Index.onPageShow() through
     // ensureNotificationPermissionOnFirstShow(), i.e. only after the UI is
     // loaded (requestEnableNotification fails before loadContent).
@@ -1046,6 +1238,9 @@ export class AppCoordinator {
       // `initialized` FIRST so the gate projection uses the real policy (not
       // the pre-init "initializing" placeholder) on the very first paint.
       this.initialized = true;
+      // Iter 42B: the single-flight gate is DONE — every later init() caller
+      // joins the resolved promise and receives the initialized snapshot.
+      this.initGate.complete();
       this.refreshGateView();
       this.publish();
       // Boot the required proxy/chain now: the network watcher's initial
@@ -1078,14 +1273,16 @@ export class AppCoordinator {
         + 'ms parallel=' + (parallelDoneMs - parallelStartMs).toString()
         + 'ms total=' + totalMs.toString() + 'ms');
     } catch (err) {
-      // P1-APP-14: keep the coordinator retryable. `initialized` stays false
-      // and `initStarted` is released so the gate overlay's 重试 can re-run
-      // init() from scratch instead of being stuck on a permanent failure.
+      // P1-APP-14: keep the coordinator retryable. `initialized` stays false,
+      // the single-flight gate is released and the failed promise dropped so
+      // the gate overlay's 重试 can re-run init() from scratch instead of
+      // being stuck on a permanent failure.
       const message: string = redactSensitiveText(this.errText(err));
       CoreServices.logger.error(TAG, 'init failed: ' + message);
       this.proxyGateError = '初始化失败：' + message;
       this.proxyGateStatusText = '';
-      this.initStarted = false;
+      this.initGate.fail();
+      this.initPromise = null;
       this.publish();
     }
     // A notification tapped during cold start is replayed only now that the
@@ -1492,9 +1689,10 @@ export class AppCoordinator {
     // init() publishes the fresh state (and can itself fail retryably).
     if (!this.initialized) {
       const context: common.UIAbilityContext | null = this.context;
-      const uiContext: UIContext | null = this.uiContext;
-      if (context !== null && uiContext !== null) {
-        await this.init(context, uiContext);
+      // Iter 42B: a retry may legitimately run before Index bound the
+      // UIContext (preload started from EntryAbility); init() tolerates null.
+      if (context !== null) {
+        await this.init(context, this.uiContext);
       }
       return;
     }

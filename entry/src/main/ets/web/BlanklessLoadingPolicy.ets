@@ -63,7 +63,8 @@
  *   // ... trigger loadUrl(url) here ...
  *   if (prepared.prepared) {
  *     session.commitAfterLoad(prepared.generation,
- *       (key: string): number => enableBlanklessLoadingSafe(controller, key, true));
+ *       (key: string, isStart: boolean): number =>
+ *         enableBlanklessLoadingSafe(controller, key, isStart));
  *   }
  *   // On profile switch / incognito / logout / wipe / visual revision:
  *   session.invalidateOnTransition('account_switch', clearAllBlanklessCacheSafe);
@@ -142,7 +143,11 @@ export const BLANKLESS_REASON_INELIGIBLE_KEY: string = 'ineligible_key';
 export const BLANKLESS_REASON_STALE_GENERATION: string = 'stale_generation';
 /** Nothing was prepared for this generation (ineligible or already used). */
 export const BLANKLESS_REASON_NOT_PREPARED: string = 'not_prepared';
-/** `get` ran (snapshot detection recorded) but similarity was too low. */
+/**
+ * `get` succeeded but similarity was too low: the paired `set(key, false)`
+ * still ran (Huawei's documented get+set contract completes snapshot
+ * detection/capture) while interpolation stayed off.
+ */
 export const BLANKLESS_REASON_SIMILARITY_GATED: string = 'similarity_gated';
 /** `set(key, true)` returned SUCCESS and the transition frame is enabled. */
 export const BLANKLESS_REASON_ACTIVATED: string = 'activated';
@@ -212,7 +217,10 @@ export interface BlanklessCommitResult {
   activated: boolean;
   /** Key consumed by this commit; '' for stale/not-prepared calls. */
   key: string;
-  /** WebBlanklessErrorCode from the activator (ERR_UNKNOWN on throw). */
+  /**
+   * WebBlanklessErrorCode from the paired activator call (ERR_UNKNOWN on
+   * throw, and also when the `get` phase failed so no `set` was issued).
+   */
   errorCode: number;
   /** One of the BLANKLESS_REASON_* values. */
   reason: string;
@@ -231,8 +239,17 @@ export interface BlanklessTransitionResult {
 /** Pre-load info provider, normally wrapping queryBlanklessInfoSafe. */
 export type BlanklessInfoProvider = (key: string) => BlanklessInfoLike;
 
-/** Post-load activator, normally wrapping enableBlanklessLoadingSafe. */
-export type BlanklessActivator = (key: string) => number;
+/**
+ * Post-load activator, normally wrapping enableBlanklessLoadingSafe.
+ *
+ * `isStart === true` activates interpolation for a similar historical frame.
+ * `isStart === false` is the REQUIRED companion call after every successful
+ * `get`: Huawei's documented get+set contract needs the pair even when the
+ * lagging similarity is below threshold, otherwise ArkWeb discards the
+ * snapshot-detection state ("blankless clear last snapshot info") and the
+ * persistence cache stays empty forever.
+ */
+export type BlanklessActivator = (key: string, isStart: boolean) => number;
 
 /** Global cache clearer, normally clearAllBlanklessCacheSafe. */
 export type BlanklessCacheClearer = () => void;
@@ -549,8 +566,11 @@ export function shouldDeferSpinnerForActivatedBlankless(blanklessActivated: bool
  * - `prepareBeforeLoad` always runs `get` for an eligible navigation, even
  *   when similarity is 0 (loads 1-2), because the SDK starts snapshot
  *   detection on that call and future loads need the history.
- * - `commitAfterLoad` only calls `set(key, true)` when the info gate passed;
- *   it never forces interpolation for a low-similarity scene.
+ * - `commitAfterLoad` ALWAYS completes the paired `set` when `get` succeeded:
+ *   `set(key, true)` for a similar frame, `set(key, false)` for a low-
+ *   similarity one (the documented capture path). A failed `get` skips the
+ *   setter entirely (fail-safe); the setter is never reached for stale
+ *   generations or ineligible navigations.
  * - `invalidateOnTransition` clears the GLOBAL engine cache (omitted keys)
  *   at every boundary, which is the only safe option because historical
  *   keys may predate our tracking.
@@ -560,6 +580,11 @@ export class BlanklessSessionController {
   private pendingKey: string = '';
   private pendingGeneration: number = 0;
   private pendingActivate: boolean = false;
+  /**
+   * True when the pre-load `get` reported SUCCESS. Only that case owes ArkWeb
+   * the paired post-load `set` (true for a similar frame, false otherwise).
+   */
+  private pendingInfoSucceeded: boolean = false;
   private activeKey: string = '';
   private activeGeneration: number = 0;
 
@@ -596,6 +621,7 @@ export class BlanklessSessionController {
     this.pendingKey = '';
     this.pendingGeneration = 0;
     this.pendingActivate = false;
+    this.pendingInfoSucceeded = false;
     this.activeKey = '';
     this.activeGeneration = 0;
     const decision: BlanklessEligibilityResult = evaluateBlanklessEligibility(input);
@@ -621,6 +647,9 @@ export class BlanklessSessionController {
     this.pendingKey = decision.key;
     this.pendingGeneration = this.generation;
     this.pendingActivate = activate;
+    // Huawei's contract: a SUCCESSFUL `get` must be followed by the paired
+    // `set` (true or false). A failed get is not part of the pair.
+    this.pendingInfoSucceeded = info.errCode === BLANKLESS_ERR_SUCCESS;
     const prepared: BlanklessPrepareResult = {
       prepared: true,
       generation: this.generation,
@@ -633,9 +662,15 @@ export class BlanklessSessionController {
   }
 
   /**
-   * Post-load phase, called after the page-load API was triggered. A stale
-   * generation (profile switch, incognito entry, gate close, newer load) is
-   * rejected silently and the activator is NEVER called with the old key.
+   * Post-load phase, called after the page-load API was triggered.
+   *
+   * Completes Huawei's mandatory `get` + `set` pair whenever the `get`
+   * succeeded: `set(key, true)` for a frame at/above BLANKLESS_MIN_SIMILARITY,
+   * `set(key, false)` otherwise (snapshot detection/capture must still be
+   * committed or ArkWeb clears the last snapshot info and the cache stays
+   * empty). A stale generation (profile switch, incognito entry, gate close,
+   * newer load) is rejected silently, and a failed `get` skips the setter
+   * entirely — the activator is NEVER called in either case.
    */
   commitAfterLoad(expectedGeneration: number,
     activator: BlanklessActivator): BlanklessCommitResult {
@@ -672,26 +707,44 @@ export class BlanklessSessionController {
     }
     const key: string = this.pendingKey;
     const shouldActivate: boolean = this.pendingActivate;
+    const infoSucceeded: boolean = this.pendingInfoSucceeded;
     this.pendingKey = '';
     this.pendingGeneration = 0;
     this.pendingActivate = false;
+    this.pendingInfoSucceeded = false;
+    if (!infoSucceeded) {
+      // The pre-load `get` never reported SUCCESS (unbound controller /
+      // unsupported engine). There is no snapshot-detection state to
+      // complete, so the paired setter is skipped entirely (fail-safe).
+      const infoFailed: BlanklessCommitResult = {
+        committed: true,
+        activated: false,
+        key: key,
+        errorCode: BLANKLESS_ERR_UNKNOWN,
+        reason: BLANKLESS_REASON_SIMILARITY_GATED
+      };
+      return infoFailed;
+    }
+    let errorCode: number = BLANKLESS_ERR_UNKNOWN;
+    try {
+      // Paired call: true activates interpolation, false completes the
+      // documented get+set capture contract for a low-similarity frame.
+      errorCode = activator(key, shouldActivate);
+    } catch (err) {
+      errorCode = BLANKLESS_ERR_UNKNOWN;
+    }
     if (!shouldActivate) {
-      // `get` already ran, so a future snapshot is recorded; interpolation
-      // is skipped because the historical similarity was too low.
+      // `set(key, false)` was issued; interpolation stays OFF (`activated`
+      // is false, so the D1 spinner is never deferred). The setter's error
+      // code is recorded for on-device diagnosis.
       const gated: BlanklessCommitResult = {
         committed: true,
         activated: false,
         key: key,
-        errorCode: BLANKLESS_ERR_SUCCESS,
+        errorCode: errorCode,
         reason: BLANKLESS_REASON_SIMILARITY_GATED
       };
       return gated;
-    }
-    let errorCode: number = BLANKLESS_ERR_UNKNOWN;
-    try {
-      errorCode = activator(key);
-    } catch (err) {
-      errorCode = BLANKLESS_ERR_UNKNOWN;
     }
     if (errorCode === BLANKLESS_ERR_SUCCESS) {
       this.activeKey = key;
@@ -729,6 +782,7 @@ export class BlanklessSessionController {
     this.pendingKey = '';
     this.pendingGeneration = 0;
     this.pendingActivate = false;
+    this.pendingInfoSucceeded = false;
     this.activeKey = '';
     this.activeGeneration = 0;
     let cleared: boolean = false;

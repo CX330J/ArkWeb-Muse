@@ -12,10 +12,13 @@
  *    that order, with no SDK call before an allowed decision;
  *  - similarity gate: SUCCESS + finite similarity >= 0.35 only, so the
  *    lagging 0 on early loads never activates interpolation;
- *  - lifecycle: `get` before load records snapshots even on cold loads,
- *    `set` after load only for a warm similar frame, stale generations
- *    (profile switch mid-load) never activate, and every transition runs
- *    the GLOBAL cache clear;
+ *  - lifecycle: `get` before load records snapshots even on cold loads and
+ *    EVERY successful get is followed by the paired post-load `set` —
+ *    `set(key, true)` for a warm similar frame, `set(key, false)` for a
+ *    low-similarity capture (Huawei's documented get+set contract). A failed
+ *    get never calls the setter; stale generations (profile switch mid-load)
+ *    and incognito/gate-closed loads never reach it either, and every
+ *    transition runs the GLOBAL cache clear;
  *  - wrappers degrade silently on unsupported/unbound engines.
  *
  * Pure logic only: no device, no network, no ArkUI tree.
@@ -495,8 +498,10 @@ export default function blanklessLoadingPolicyTest() {
         ROUTE_CHAT, false, VISUAL_V1));
 
       let activations: number = 0;
-      const activator: BlanklessActivator = (key: string): number => {
+      let lastIsStart: boolean = true;
+      const activator: BlanklessActivator = (key: string, isStart: boolean): number => {
         activations++;
+        lastIsStart = isStart;
         return BLANKLESS_ERR_SUCCESS;
       };
       const committed: BlanklessCommitResult =
@@ -504,7 +509,11 @@ export default function blanklessLoadingPolicyTest() {
       expect(committed.committed).assertTrue();
       expect(committed.activated).assertFalse();
       expect(committed.reason).assertEqual(BLANKLESS_REASON_SIMILARITY_GATED);
-      expect(activations).assertEqual(0);
+      // Huawei's paired contract: a cold-load get is completed by set(key,
+      // false) so snapshot detection/capture persists for future loads.
+      expect(activations).assertEqual(1);
+      expect(lastIsStart).assertFalse();
+      expect(committed.errorCode).assertEqual(BLANKLESS_ERR_SUCCESS);
       expect(session.getPendingKey()).assertEqual('');
       expect(session.getActiveKey()).assertEqual('');
     });
@@ -521,13 +530,17 @@ export default function blanklessLoadingPolicyTest() {
 
       let activations: number = 0;
       let activatedKey: string = '';
-      const activator: BlanklessActivator = (key: string): number => {
+      let lastIsStart: boolean = false;
+      const activator: BlanklessActivator = (key: string, isStart: boolean): number => {
         activations++;
         activatedKey = key;
+        lastIsStart = isStart;
         return BLANKLESS_ERR_SUCCESS;
       };
       const committed: BlanklessCommitResult =
         session.commitAfterLoad(prepared.generation, activator);
+      // A warm similar frame activates with isStart === true.
+      expect(lastIsStart).assertTrue();
       expect(committed.committed).assertTrue();
       expect(committed.activated).assertTrue();
       expect(committed.errorCode).assertEqual(BLANKLESS_ERR_SUCCESS);
@@ -556,7 +569,7 @@ export default function blanklessLoadingPolicyTest() {
         session.prepareBeforeLoad(makeInput(M2_PROFILE), provider);
 
       let activations: number = 0;
-      const activator: BlanklessActivator = (key: string): number => {
+      const activator: BlanklessActivator = (key: string, isStart: boolean): number => {
         activations++;
         return BLANKLESS_ERR_SUCCESS;
       };
@@ -584,7 +597,7 @@ export default function blanklessLoadingPolicyTest() {
       };
       let activations: number = 0;
       let activatedKey: string = '';
-      const activator: BlanklessActivator = (key: string): number => {
+      const activator: BlanklessActivator = (key: string, isStart: boolean): number => {
         activations++;
         activatedKey = key;
         return BLANKLESS_ERR_SUCCESS;
@@ -633,7 +646,7 @@ export default function blanklessLoadingPolicyTest() {
         return warmInfo();
       };
       let activations: number = 0;
-      const activator: BlanklessActivator = (key: string): number => {
+      const activator: BlanklessActivator = (key: string, isStart: boolean): number => {
         activations++;
         return BLANKLESS_ERR_SUCCESS;
       };
@@ -679,7 +692,34 @@ export default function blanklessLoadingPolicyTest() {
       expect(prepared.info.similarity).assertEqual(0);
 
       let activations: number = 0;
-      const activator: BlanklessActivator = (key: string): number => {
+      const activator: BlanklessActivator = (key: string, isStart: boolean): number => {
+        activations++;
+        return BLANKLESS_ERR_SUCCESS;
+      };
+      const committed: BlanklessCommitResult =
+        session.commitAfterLoad(prepared.generation, activator);
+      expect(committed.committed).assertTrue();
+      expect(committed.activated).assertFalse();
+      // A failed get is NOT part of Huawei's get+set pair: no setter call.
+      expect(activations).assertEqual(0);
+      expect(committed.errorCode).assertEqual(BLANKLESS_ERR_UNKNOWN);
+      expect(committed.reason).assertEqual(BLANKLESS_REASON_SIMILARITY_GATED);
+    });
+
+    it('engineErrorOnGetNeverIssuesThePairedSetter', 0, () => {
+      const session: BlanklessSessionController = new BlanklessSessionController();
+      // Similarity is warm but the ENGINE reported an error: the get did not
+      // succeed, so no snapshot-detection state exists to complete.
+      const provider: BlanklessInfoProvider = (key: string): BlanklessInfoLike => {
+        return makeInfo(BLANKLESS_ERR_SIGNIFICANT_CHANGE, 0.9, 1200);
+      };
+      const prepared: BlanklessPrepareResult =
+        session.prepareBeforeLoad(makeInput(M1_PROFILE), provider);
+      expect(prepared.prepared).assertTrue();
+      expect(prepared.activateOnCommit).assertFalse();
+
+      let activations: number = 0;
+      const activator: BlanklessActivator = (key: string, isStart: boolean): number => {
         activations++;
         return BLANKLESS_ERR_SUCCESS;
       };
@@ -688,6 +728,35 @@ export default function blanklessLoadingPolicyTest() {
       expect(committed.committed).assertTrue();
       expect(committed.activated).assertFalse();
       expect(activations).assertEqual(0);
+      expect(committed.errorCode).assertEqual(BLANKLESS_ERR_UNKNOWN);
+      expect(committed.reason).assertEqual(BLANKLESS_REASON_SIMILARITY_GATED);
+    });
+
+    it('pairedFalseSetterErrorCodeIsRecordedOnTheCommit', 0, () => {
+      const session: BlanklessSessionController = new BlanklessSessionController();
+      const provider: BlanklessInfoProvider = (key: string): BlanklessInfoLike => {
+        return coldInfo();
+      };
+      const prepared: BlanklessPrepareResult =
+        session.prepareBeforeLoad(makeInput(M1_PROFILE), provider);
+      let pairedCalls: number = 0;
+      let pairedIsStart: boolean = true;
+      const activator: BlanklessActivator = (key: string, isStart: boolean): number => {
+        pairedCalls++;
+        pairedIsStart = isStart;
+        return BLANKLESS_ERR_SIGNIFICANT_CHANGE;
+      };
+      const committed: BlanklessCommitResult =
+        session.commitAfterLoad(prepared.generation, activator);
+      expect(pairedCalls).assertEqual(1);
+      expect(pairedIsStart).assertFalse();
+      expect(committed.committed).assertTrue();
+      expect(committed.activated).assertFalse();
+      // The paired setter's own error code is surfaced (numeric only).
+      expect(committed.errorCode).assertEqual(BLANKLESS_ERR_SIGNIFICANT_CHANGE);
+      expect(committed.reason).assertEqual(BLANKLESS_REASON_SIMILARITY_GATED);
+      expect(session.getActiveKey()).assertEqual('');
+      expect(session.getActiveGeneration()).assertEqual(0);
     });
 
     it('activatorThrowAndEngineRejectionNeverMarkActivation', 0, () => {
@@ -695,7 +764,7 @@ export default function blanklessLoadingPolicyTest() {
       const provider: BlanklessInfoProvider = (key: string): BlanklessInfoLike => {
         return warmInfo();
       };
-      const throwing: BlanklessActivator = (key: string): number => {
+      const throwing: BlanklessActivator = (key: string, isStart: boolean): number => {
         throw new Error('unsupported');
       };
       const throwingPrepare: BlanklessPrepareResult =
@@ -708,7 +777,7 @@ export default function blanklessLoadingPolicyTest() {
       expect(throwingCommit.reason).assertEqual(BLANKLESS_REASON_ACTIVATION_REJECTED);
       expect(session.getActiveKey()).assertEqual('');
 
-      const rejecting: BlanklessActivator = (key: string): number => {
+      const rejecting: BlanklessActivator = (key: string, isStart: boolean): number => {
         return BLANKLESS_ERR_KEY_NOT_MATCH;
       };
       const rejectingPrepare: BlanklessPrepareResult =
@@ -771,7 +840,7 @@ export default function blanklessLoadingPolicyTest() {
       expect(session.getPendingKey()).assertEqual('');
 
       let activations: number = 0;
-      const activator: BlanklessActivator = (key: string): number => {
+      const activator: BlanklessActivator = (key: string, isStart: boolean): number => {
         activations++;
         return BLANKLESS_ERR_SUCCESS;
       };
@@ -783,7 +852,7 @@ export default function blanklessLoadingPolicyTest() {
     it('freshSessionRejectsCommitWithoutPrepare', 0, () => {
       const session: BlanklessSessionController = new BlanklessSessionController();
       let activations: number = 0;
-      const activator: BlanklessActivator = (key: string): number => {
+      const activator: BlanklessActivator = (key: string, isStart: boolean): number => {
         activations++;
         return BLANKLESS_ERR_SUCCESS;
       };

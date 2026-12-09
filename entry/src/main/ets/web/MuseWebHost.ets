@@ -1071,8 +1071,10 @@ export struct MuseWebHost {
    *      similarity of the historical frame;
    *   2. `LOAD_DISPATCH` numeric timeline mark + `loadDispatch=<ms>ms` log;
    *   3. `loadUrl(target, Accept-Language)`;
-   *   4. `setBlanklessLoadingWithKey(key, true)` AFTER `loadUrl` — only when
-   *      the info gate reported SUCCESS with similarity >= 0.35.
+   *   4. `setBlanklessLoadingWithKey(key, isStart)` AFTER `loadUrl` — the
+   *      mandatory paired set whenever `get` succeeded: `true` for a frame
+   *      with similarity >= 0.35, `false` otherwise (completes snapshot
+   *      detection/capture without painting an unverified frame).
    *
    * The prepare/commit calls are generation-guarded, so a gate close or a
    * transition tick between steps 1 and 4 cancels the stale enable. Nothing
@@ -1125,9 +1127,13 @@ export struct MuseWebHost {
         + ' sim=0 commit=none err=0');
       return;
     }
+    // The activator forwards `isStart` unchanged: `true` activates a similar
+    // frame, `false` completes Huawei's paired get+set capture contract for a
+    // low-similarity load (never defers the D1 spinner — activated stays false).
     const commit: BlanklessCommitResult = this.blanklessSession.commitAfterLoad(
       prepared.generation,
-      (key: string): number => enableBlanklessLoadingSafe(this.controller, key, true));
+      (key: string, isStart: boolean): number =>
+        enableBlanklessLoadingSafe(this.controller, key, isStart));
     const similarityPercent: number = Math.round(prepared.info.similarity * 100);
     appLogger.info(TAG, 'blankless prep=' + prepared.reason
       + ' sim=' + similarityPercent.toString()

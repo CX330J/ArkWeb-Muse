@@ -79,7 +79,13 @@ struct Index {
   @State private navTick: number = 0;
   @State private pendingNav: WebNavCommand = WebNavCommand.RELOAD;
 
-  private readonly coordinator: AppCoordinator = new AppCoordinator();
+  /**
+   * Iter 42B: acquire the process-shared coordinator that
+   * `EntryAbility.onCreate()` already started booting. Constructing a
+   * page-scoped instance here was what delayed CoreServices/profile/core
+   * work until this page appeared (~1.7 s of stageToInit).
+   */
+  private readonly coordinator: AppCoordinator = AppCoordinator.acquireShared();
   private unsubscribe: (() => void) | null = null;
   /**
    * Last web mount key seen in the pushed snapshot. When it changes the keyed
@@ -91,12 +97,19 @@ struct Index {
 
   aboutToAppear(): void {
     setProxyUiDark(this.isDark);
+    const uiContext: UIContext = this.getUIContext();
+    // Iter 42B: a preload that finished before the page existed must be able
+    // to toast / run permission UX the moment the UI binds; subscribe() then
+    // immediately replays the LATEST snapshot (which may already carry
+    // `initialized === true`), so no state is ever missed.
+    this.coordinator.bindUiContext(uiContext);
     this.unsubscribe = this.coordinator.subscribe((snap: AppUiSnapshot): void => {
       this.ui = snap;
     });
-    const uiContext: UIContext = this.getUIContext();
     const host = uiContext.getHostContext();
     if (host !== undefined) {
+      // Joins the EntryAbility preload's in-flight (or completed) promise —
+      // never a second bootstrap.
       this.coordinator.init(host as common.UIAbilityContext, uiContext).catch((err: Error): void => {
         // SafeLogger redacts the line; describeCatchError keeps only the
         // BusinessError code / Error name — never the raw message.
@@ -114,9 +127,10 @@ struct Index {
       this.unsubscribe();
       this.unsubscribe = null;
     }
-    // P2-6/P2-10: release the process-global download emitter listeners and
-    // the live traffic refresh timer owned by the coordinator.
-    this.coordinator.dispose();
+    // Iter 42B: ONLY detach this page's UI listener. The coordinator is
+    // process-shared and still owns the live proxy/web session; a mere page
+    // rebuild must not tear it down. EntryAbility.onDestroy() disposes it on
+    // the real ability exit.
   }
 
   onPageShow(): void {

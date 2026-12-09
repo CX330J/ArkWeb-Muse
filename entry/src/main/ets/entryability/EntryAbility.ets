@@ -31,6 +31,7 @@ import {
   IME_HEIGHT_VP,
   IS_DARK_MODE,
   DEEP_LINK_URL,
+  STAGE_STARTED_AT_MS,
   US_LOCALE_FORCE_ENABLED
 } from '../core/constants/StorageKeys';
 import {
@@ -174,13 +175,18 @@ export default class EntryAbility extends UIAbility {
   private contentLoaded: boolean = false;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    // Core services (prefs + HUKS vault): start async, never block launch.
+    // Iter 42B: bootstrap the PROCESS-SHARED AppCoordinator HERE, before
+    // onWindowStageCreate() even runs. CoreServices (prefs + HUKS vault),
+    // ProfileRepository.init(), settings, the core load and the startup proxy
+    // boot now overlap window chrome setup and loadContent('pages/Index')
+    // instead of starting only after Index.aboutToAppear() (which cost ~1.7 s
+    // of stageToInit on the live emulator). init() is single-flight, so the
+    // page joins the same promise; the AbilityStage timestamp keeps the
+    // startup timeline anchored to the real process start.
     try {
-      CoreServices.init(this.context).catch((err: BusinessError) => {
-        appLogger.errorObject(TAG, 'CoreServices.init failed: ' + err.message, err);
-      });
+      AppCoordinator.preloadForAbility(this.context, this.resolveLaunchAnchorMs());
     } catch (err) {
-      appLogger.errorObject(TAG, 'CoreServices.init exception', err as Object);
+      appLogger.errorObject(TAG, 'coordinator preload exception', err as Object);
     }
 
     // ArkWeb engine warm-up is owned EXCLUSIVELY by MyAbilityStage.onCreate
@@ -359,7 +365,33 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    // Iter 42B: the REAL ability exit tears down the process-shared
+    // coordinator (proxy manager listeners, traffic timer, emitter handlers,
+    // background keeper) and resets the singleton, so a recreated ability
+    // preloads a clean instance. Index.aboutToDisappear() only detaches its
+    // UI listener and never destroys the shared bootstrap.
+    AppCoordinator.disposeShared();
     appLogger.info(TAG, 'ability onDestroy');
+  }
+
+  // ==================== Bootstrap ====================
+
+  /**
+   * Iter 42B: the monotonic anchor for the shared coordinator's startup
+   * timeline. `MyAbilityStage.onCreate()` always runs first and publishes the
+   * real process-entry timestamp; when AppStorage is unavailable (non-UI
+   * harness) the ability's own start time is the honest fallback.
+   */
+  private resolveLaunchAnchorMs(): number {
+    try {
+      const stageAtMs: number | undefined = AppStorage.get<number>(STAGE_STARTED_AT_MS);
+      if (stageAtMs !== undefined && Number.isFinite(stageAtMs) && stageAtMs > 0) {
+        return stageAtMs;
+      }
+    } catch (err) {
+      // Non-UI harness: fall through to the local clock.
+    }
+    return Date.now();
   }
 
   // ==================== Deep links ====================

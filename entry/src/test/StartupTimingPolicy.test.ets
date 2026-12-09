@@ -10,7 +10,13 @@
  *    marker, incognito, owner mismatch, epoch mismatch, zero/negative epoch)
  *    and the clean-matching skip + serialize/parse round trip;
  *  - exact UTF-8 byte lengths for ASCII, 2-byte, 3-byte CJK and 4-byte
- *    emoji/surrogate pairs, lone surrogates, and bundle summation.
+ *    emoji/surrogate pairs, lone surrogates, and bundle summation;
+ *  - Iter 42B process-shared coordinator bootstrap: the single-flight
+ *    `BootstrapInitGate` (exactly one start per attempt, retry after failure,
+ *    no re-run after success), the explicit-anchor precedence that keeps the
+ *    timeline aligned with the AbilityStage timestamp, listener re-attach
+ *    replaying the latest snapshot immediately, and `disposeShared()`
+ *    clearing the singleton.
  *
  * Pure logic only: no Kit API, no device, no network.
  *
@@ -45,6 +51,13 @@ import {
   StartupTimelineTracker,
   utf8ByteLength
 } from '../main/ets/web/StartupTimingPolicy';
+import {
+  AppCoordinator,
+  AppUiSnapshot,
+  BootstrapInitGate,
+  resolveStartupAnchorMs,
+  shouldJoinInFlightInit
+} from '../main/ets/app/AppCoordinator';
 
 /** Typed marker fixture keeps object literals ArkTS-clean. */
 function markerOf(owner: string, clean: boolean, epoch: number,
@@ -587,6 +600,91 @@ export default function startupTimingPolicyTest() {
       const report: ScriptBundleReport = measureScriptBundleBytes(entries);
       expect(report.entries[0].utf8Bytes).assertEqual(secretBody.length);
       expect(JSON.stringify(report).indexOf(secretBody) < 0).assertTrue();
+    });
+  });
+
+  describe('sharedCoordinatorBootstrap', () => {
+    it('singleFlightGateStartsExactlyOnceAndRefusesAfterSuccess', 0, () => {
+      const gate: BootstrapInitGate = new BootstrapInitGate();
+      expect(gate.isRunning()).assertFalse();
+      expect(gate.isCompleted()).assertFalse();
+      // EntryAbility preload wins the one and only start.
+      expect(gate.tryBegin()).assertTrue();
+      expect(gate.isRunning()).assertTrue();
+      expect(gate.isCompleted()).assertFalse();
+      // Index.aboutToAppear() (or a second ability) can never start again.
+      expect(gate.tryBegin()).assertFalse();
+      expect(gate.tryBegin()).assertFalse();
+      gate.complete();
+      expect(gate.isRunning()).assertFalse();
+      expect(gate.isCompleted()).assertTrue();
+      expect(gate.tryBegin()).assertFalse();
+    });
+
+    it('failedAttemptReleasesTheGateForRetry', 0, () => {
+      const gate: BootstrapInitGate = new BootstrapInitGate();
+      expect(gate.tryBegin()).assertTrue();
+      gate.fail();
+      expect(gate.isRunning()).assertFalse();
+      expect(gate.isCompleted()).assertFalse();
+      // P1-APP-14: the 重试初始化 path can start a fresh attempt.
+      expect(gate.tryBegin()).assertTrue();
+      gate.complete();
+      expect(gate.tryBegin()).assertFalse();
+    });
+
+    it('joinRuleCoversCompletedAndInFlightOnly', 0, () => {
+      expect(shouldJoinInFlightInit(false, false)).assertFalse();
+      expect(shouldJoinInFlightInit(false, true)).assertTrue();
+      expect(shouldJoinInFlightInit(true, false)).assertTrue();
+      expect(shouldJoinInFlightInit(true, true)).assertTrue();
+    });
+
+    it('startupAnchorPrefersTheExplicitAbilityStageTimestamp', 0, () => {
+      // EntryAbility hands over the real AbilityStage timestamp: launch and
+      // STAGE stay anchored to the process entry, not to page appearance.
+      expect(resolveStartupAnchorMs(1500, 1000, 9000)).assertEqual(1500);
+      expect(resolveStartupAnchorMs(-1, 1000, 9000)).assertEqual(1000);
+      expect(resolveStartupAnchorMs(0, 0, 9000)).assertEqual(9000);
+      expect(resolveStartupAnchorMs(Number.NaN, Number.NaN, 1234.6)).assertEqual(1235);
+      expect(resolveStartupAnchorMs(Number.POSITIVE_INFINITY, -5, -1)).assertEqual(0);
+      expect(resolveStartupAnchorMs(-0.5, 2500, 9000)).assertEqual(2500);
+    });
+
+    it('resubscribeReplaysTheLatestSnapshotImmediately', 0, () => {
+      const coordinator: AppCoordinator = new AppCoordinator();
+      const initial: AppUiSnapshot = coordinator.getSnapshot();
+      expect(initial.initialized).assertFalse();
+      let firstDeliveries: number = 0;
+      let firstSnapshot: AppUiSnapshot = initial;
+      const unsubscribe: () => void = coordinator.subscribe((snap: AppUiSnapshot): void => {
+        firstDeliveries++;
+        firstSnapshot = snap;
+      });
+      // Imperative hand-off: the listener is invoked synchronously with the
+      // CURRENT snapshot, so a page that appears AFTER init completed can
+      // never miss the `initialized === true` render.
+      expect(firstDeliveries).assertEqual(1);
+      expect(firstSnapshot === initial).assertTrue();
+      unsubscribe();
+      let secondDeliveries: number = 0;
+      const unsubscribeSecond: () => void =
+        coordinator.subscribe((snap: AppUiSnapshot): void => {
+          secondDeliveries++;
+        });
+      expect(secondDeliveries).assertEqual(1);
+      unsubscribeSecond();
+    });
+
+    it('sharedSingletonIsReusedAndDisposeClearsIt', 0, () => {
+      const first: AppCoordinator = AppCoordinator.acquireShared();
+      const second: AppCoordinator = AppCoordinator.acquireShared();
+      expect(first === second).assertTrue();
+      expect(AppCoordinator.peekShared() === first).assertTrue();
+      // EntryAbility.onDestroy(): the singleton is disposed and reset so a
+      // recreated ability preloads a clean instance.
+      AppCoordinator.disposeShared();
+      expect(AppCoordinator.peekShared() === null).assertTrue();
     });
   });
 }
