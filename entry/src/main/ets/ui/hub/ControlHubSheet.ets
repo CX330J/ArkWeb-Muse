@@ -48,6 +48,15 @@ const PHONE_BREAKPOINT_VP: number = 700;
 /** Segmented tab-switch animation window (120 Hz interpolated). */
 const TAB_SWITCH_ANIM_MS: number = 180;
 
+/** Number of segments in the fixed three-tab Control Hub switcher. */
+const HUB_TAB_COUNT: number = 3;
+
+/**
+ * Total track height (vp). A 36vp track with the 3vp inset renders a crisp
+ * 30vp thumb, so no negative-offset `responseRegion` is needed at all.
+ */
+const HUB_SEGMENT_BAR_HEIGHT: number = 36;
+
 /** Muse home origin prefix (matches MUSE_HOME_URL / AppConfig). */
 const MUSE_HOME_ORIGIN: string = 'https://muse.ai';
 
@@ -74,6 +83,40 @@ export function isFingerprintSelfTestUrl(url: string): boolean {
     return false;
   }
   return normalized.startsWith('resource://rawfile/') || normalized.startsWith('file://');
+}
+
+/** Ordered index of a hub tab inside the segmented switcher. */
+export function hubTabIndex(tab: HubTab): number {
+  if (tab === HubTab.PROXY) {
+    return 1;
+  }
+  if (tab === HubTab.ADVANCED) {
+    return 2;
+  }
+  return 0;
+}
+
+/**
+ * Parent-relative x offset (percent string) for the frame-0 thumb fallback,
+ * used only until `onAreaChange` reports the exact inner-track width in vp.
+ * The index clamps into [0, count - 1] so a stale tab can never push the
+ * thumb outside the track.
+ */
+export function computeSegmentThumbOffsetPercent(index: number, count: number): string {
+  if (count <= 0) {
+    return '0%';
+  }
+  let clamped: number = isFinite(index) ? Math.round(index) : 0;
+  if (clamped < 0) {
+    clamped = 0;
+  }
+  if (clamped > count - 1) {
+    clamped = count - 1;
+  }
+  if (clamped === 0) {
+    return '0%';
+  }
+  return (clamped * 100 / count).toFixed(2) + '%';
 }
 
 /** Small square icon button used in the hub header (30vp visual, 44vp target). */
@@ -144,6 +187,14 @@ export struct ControlHubSheet {
   @State private visitedProxy: boolean = false;
   @State private visitedAdvanced: boolean = false;
 
+  /**
+   * Measured inner width (vp) of the segmented track, reported by
+   * `onAreaChange`. Drives the EXACT vp thumb width/offset so the single
+   * sliding thumb always lands edge-to-edge with zero percentage ambiguity.
+   * 0 until the first measure (frame-0 fallback uses percent strings).
+   */
+  @State private segmentTrackInnerWidthVp: number = 0;
+
   // Quick browser actions.
   onNavCommand: (cmd: WebNavCommand) => void = (cmd: WebNavCommand): void => {
   };
@@ -202,12 +253,46 @@ export struct ControlHubSheet {
     return this.isDark ? '#272D38' : '#FFFFFF';
   }
 
-  /** Subtle elevated-thumb shadow for the active tab in light mode only. */
-  private segmentShadow(active: boolean): ShadowOptions {
-    if (!active || this.isDark) {
+  /** Subtle elevated-thumb shadow in light mode only. */
+  private segmentShadow(): ShadowOptions {
+    if (this.isDark) {
       return { radius: 0, color: '#00000000' };
     }
     return { radius: 6, color: '#14000000', offsetX: 0, offsetY: 2 };
+  }
+
+  /** Exact thumb width: one third of the measured inner track. */
+  private segmentThumbWidth(): Length {
+    if (this.segmentTrackInnerWidthVp > 0) {
+      return this.segmentTrackInnerWidthVp / HUB_TAB_COUNT;
+    }
+    return (100 / HUB_TAB_COUNT).toFixed(4) + '%';
+  }
+
+  /**
+   * Frame-0 fallback anchor (parent-relative percent) until the track reports
+   * its exact width. Once measured, the thumb sits at 0 and the exact vp
+   * offset rides on `translate` instead — both describe the same position, so
+   * the switch is visually seamless.
+   */
+  private segmentThumbPosition(): Position {
+    if (this.segmentTrackInnerWidthVp > 0) {
+      const measured: Position = { x: 0, y: 0 };
+      return measured;
+    }
+    const fallback: Position = {
+      x: computeSegmentThumbOffsetPercent(hubTabIndex(this.currentTab), HUB_TAB_COUNT),
+      y: 0
+    };
+    return fallback;
+  }
+
+  /** Exact vp glide distance: activeIndex * (innerWidth / 3). */
+  private segmentThumbTranslateX(): number {
+    if (this.segmentTrackInnerWidthVp > 0) {
+      return hubTabIndex(this.currentTab) * (this.segmentTrackInnerWidthVp / HUB_TAB_COUNT);
+    }
+    return 0;
   }
 
   /**
@@ -286,6 +371,11 @@ export struct ControlHubSheet {
       .accessibilityText(labelText)
   }
 
+  /**
+   * One fully transparent label cell. It carries NO background, NO shadow,
+   * NO clickEffect and NO responseRegion, so a press can never paint a second
+   * grey/shadowed block next to the sliding thumb.
+   */
   @Builder
   private segmentCell(labelText: string, tab: HubTab) {
     Row() {
@@ -300,22 +390,13 @@ export struct ControlHubSheet {
     .layoutWeight(1)
     .height('100%')
     .justifyContent(FlexAlign.Center)
-    .borderRadius(8)
-    .backgroundColor(tab === this.currentTab ? this.segmentActiveColor() : Color.Transparent)
-    .shadow(this.segmentShadow(tab === this.currentTab))
-    // 26vp visual cell, 36vp vertical touch band (extends into the bar's
-    // 3vp padding, never into a neighbouring segment).
-    .responseRegion({ x: 0, y: -5, width: '100%', height: 36 })
-    // Crisp pressed feedback: the whole cell is the hit target (not just the
-    // label text) and the light click effect lands on touch-down.
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
     .onClick(() => {
       if (tab === this.currentTab) {
         return;
       }
       // The @Link flips synchronously inside animateTo, so the new tab body
-      // and the active segment repaint on the tap frame; the 120 Hz range
-      // only smooths the segment pill/shadow interpolation.
+      // repaints on the tap frame; the 120 Hz range only smooths the ONE
+      // thumb's translate glide (no per-cell background/shadow interpolation).
       animateAt120Hz(this.getUIContext(), TAB_SWITCH_ANIM_MS,
         curves.responsiveSpringMotion(0.3, 0.9), (): void => {
           this.currentTab = tab;
@@ -326,13 +407,47 @@ export struct ControlHubSheet {
 
   @Builder
   private segmentedBar() {
-    Row({ space: 2 }) {
-      this.segmentCell('多开账号', HubTab.ACCOUNTS)
-      this.segmentCell('代理网络', HubTab.PROXY)
-      this.segmentCell('高级代理', HubTab.ADVANCED)
+    Stack({ alignContent: Alignment.Start }) {
+      // Padding-free content box: `position`/`onAreaChange` here are exact
+      // (the 3vp inset lives on the outer track), so the thumb never drifts.
+      Stack({ alignContent: Alignment.Start }) {
+        // Layer 1: the ONE elevated sliding thumb. Its translate is the only
+        // animated property, so two active pills/shadow blocks can never
+        // coexist — not on touch-down, not mid-spring, not ever.
+        Row()
+          .width(this.segmentThumbWidth())
+          .height('100%')
+          .borderRadius(8)
+          .backgroundColor(this.segmentActiveColor())
+          .shadow(this.segmentShadow())
+          .position(this.segmentThumbPosition())
+          .translate({ x: this.segmentThumbTranslateX(), y: 0 })
+          // Decorative: taps must always reach the transparent label cells.
+          .hitTestBehavior(HitTestMode.None)
+
+        // Layer 2: three clean, transparent label cells.
+        Row() {
+          this.segmentCell('多开账号', HubTab.ACCOUNTS)
+          this.segmentCell('代理网络', HubTab.PROXY)
+          this.segmentCell('高级代理', HubTab.ADVANCED)
+        }
+        .width('100%')
+        .height('100%')
+      }
+      .width('100%')
+      .height('100%')
+      .onAreaChange((_oldValue: Area, newValue: Area) => {
+        const rawWidth: Length = newValue.width;
+        if (typeof rawWidth !== 'number' || !isFinite(rawWidth)) {
+          return;
+        }
+        if (rawWidth > 0 && Math.abs(rawWidth - this.segmentTrackInnerWidthVp) > 0.5) {
+          this.segmentTrackInnerWidthVp = rawWidth;
+        }
+      })
     }
     .width('100%')
-    .height(32)
+    .height(HUB_SEGMENT_BAR_HEIGHT)
     .padding(3)
     .borderRadius(10)
     .backgroundColor(this.segmentTrackColor())

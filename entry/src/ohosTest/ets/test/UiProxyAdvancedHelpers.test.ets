@@ -63,7 +63,16 @@ import {
   quickDraftToEditor,
   LandingEditorDraft
 } from '../../../main/ets/ui/advanced/ChainedProxyCard';
-import { shouldShowHomeShortcut } from '../../../main/ets/ui/hub/ControlHubSheet';
+import {
+  computeSegmentThumbOffsetPercent,
+  HubTab,
+  hubTabIndex,
+  shouldShowHomeShortcut
+} from '../../../main/ets/ui/hub/ControlHubSheet';
+import {
+  computeSegmentThumbGeometry,
+  SegmentThumbGeometry
+} from '../../../main/ets/ui/proxy/ProxyUiWidgets';
 import { defaultFilterConfig } from '../../../main/ets/proxy/filter/FilterEngine';
 import {
   landingConfigFromQuick,
@@ -363,6 +372,92 @@ export default function uiProxyAdvancedHelpersTest() {
       expect(shouldShowHomeShortcut('https://MUSE.AI/home')).assertFalse();
       expect(shouldShowHomeShortcut('resource://rawfile/fp_selftest.html')).assertTrue();
       expect(shouldShowHomeShortcut('https://auth.muse.ai/login')).assertTrue();
+    });
+
+    // ------------------------------------------------------------------
+    // Control Hub segmented switcher — single sliding thumb geometry
+    // ------------------------------------------------------------------
+    it('hubTabIndexMapsAllThreeTabs', 0, () => {
+      expect(hubTabIndex(HubTab.ACCOUNTS)).assertEqual(0);
+      expect(hubTabIndex(HubTab.PROXY)).assertEqual(1);
+      expect(hubTabIndex(HubTab.ADVANCED)).assertEqual(2);
+    });
+
+    it('hubThumbOffsetPercentCoversAllThreeSlots', 0, () => {
+      expect(computeSegmentThumbOffsetPercent(0, 3)).assertEqual('0%');
+      expect(computeSegmentThumbOffsetPercent(1, 3)).assertEqual('33.33%');
+      expect(computeSegmentThumbOffsetPercent(2, 3)).assertEqual('66.67%');
+    });
+
+    it('hubThumbOffsetPercentClampsOutOfRangeAndZeroCount', 0, () => {
+      // Negative / too-large / non-finite indices clamp into the track.
+      expect(computeSegmentThumbOffsetPercent(-4, 3)).assertEqual('0%');
+      expect(computeSegmentThumbOffsetPercent(9, 3)).assertEqual('66.67%');
+      expect(computeSegmentThumbOffsetPercent(Number.NaN, 3)).assertEqual('0%');
+      expect(computeSegmentThumbOffsetPercent(1, 0)).assertEqual('0%');
+      expect(computeSegmentThumbOffsetPercent(1, -3)).assertEqual('0%');
+    });
+
+    // ------------------------------------------------------------------
+    // SegmentedBar — computeSegmentThumbGeometry (single sliding thumb)
+    // ------------------------------------------------------------------
+    it('segmentThumbGeometryTwoSegments', 0, () => {
+      const first: SegmentThumbGeometry = computeSegmentThumbGeometry(0, 2, 300);
+      expect(first.valid).assertTrue();
+      expect(first.widthVp).assertEqual(150);
+      expect(first.offsetVp).assertEqual(0);
+
+      const second: SegmentThumbGeometry = computeSegmentThumbGeometry(1, 2, 300);
+      expect(second.valid).assertTrue();
+      expect(second.widthVp).assertEqual(150);
+      expect(second.offsetVp).assertEqual(150);
+      // Edge-to-edge: offset(last) + width === track.
+      expect(second.offsetVp + second.widthVp).assertEqual(300);
+      expect(second.widthVp * 2).assertEqual(300);
+    });
+
+    it('segmentThumbGeometryThreeSegments', 0, () => {
+      const first: SegmentThumbGeometry = computeSegmentThumbGeometry(0, 3, 360);
+      const second: SegmentThumbGeometry = computeSegmentThumbGeometry(1, 3, 360);
+      const third: SegmentThumbGeometry = computeSegmentThumbGeometry(2, 3, 360);
+      expect(first.widthVp).assertEqual(120);
+      expect(first.offsetVp).assertEqual(0);
+      expect(second.widthVp).assertEqual(120);
+      expect(second.offsetVp).assertEqual(120);
+      expect(third.widthVp).assertEqual(120);
+      expect(third.offsetVp).assertEqual(240);
+      // Exact edge-to-edge alignment on the last segment.
+      expect(third.offsetVp + third.widthVp).assertEqual(360);
+      expect(third.widthVp * 3).assertEqual(360);
+    });
+
+    it('segmentThumbGeometryClampsAndFlagsInvalidTracks', 0, () => {
+      // Out-of-range indices clamp to the first / last segment.
+      const under: SegmentThumbGeometry = computeSegmentThumbGeometry(-7, 3, 360);
+      expect(under.valid).assertTrue();
+      expect(under.offsetVp).assertEqual(0);
+      const over: SegmentThumbGeometry = computeSegmentThumbGeometry(99, 3, 360);
+      expect(over.valid).assertTrue();
+      expect(over.offsetVp).assertEqual(240);
+      // Zero / negative / non-finite track width -> invalid fallback.
+      expect(computeSegmentThumbGeometry(1, 3, 0).valid).assertFalse();
+      expect(computeSegmentThumbGeometry(1, 3, -20).valid).assertFalse();
+      expect(computeSegmentThumbGeometry(1, 3, Number.NaN).valid).assertFalse();
+      expect(computeSegmentThumbGeometry(1, 0, 360).valid).assertFalse();
+      expect(computeSegmentThumbGeometry(1, -2, 360).valid).assertFalse();
+    });
+
+    it('segmentThumbGeometryArbitraryCountStaysExact', 0, () => {
+      // 4 options / 200vp track: every slot lines up edge-to-edge.
+      const last: SegmentThumbGeometry = computeSegmentThumbGeometry(3, 4, 200);
+      expect(last.widthVp).assertEqual(50);
+      expect(last.offsetVp).assertEqual(150);
+      expect(last.offsetVp + last.widthVp).assertEqual(200);
+      expect(last.widthVp * 4).assertEqual(200);
+      // Fractional widths never accumulate drift.
+      const odd: SegmentThumbGeometry = computeSegmentThumbGeometry(2, 3, 100);
+      expect(odd.widthVp * 3).assertEqual(100);
+      expect(odd.offsetVp + odd.widthVp).assertEqual(100);
     });
 
     // ------------------------------------------------------------------

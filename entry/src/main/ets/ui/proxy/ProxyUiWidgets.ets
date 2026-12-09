@@ -37,6 +37,59 @@ const SEGMENT_OPTIMISTIC_FALLBACK_MS: number = 500;
 /** 120 Hz interpolation window for the segment selection settle (ms). */
 const SEGMENT_ANIM_MS: number = 140;
 
+/** Track inset around the thumb/labels (vp); also the visual segment gap. */
+const SEGMENT_TRACK_PADDING_VP: number = 3;
+
+/** Never render a segmented track shorter than this (touch ergonomics). */
+const MIN_SEGMENT_BAR_HEIGHT_VP: number = 34;
+
+/**
+ * Exact geometry of the single sliding active thumb inside a segmented track.
+ *
+ * `valid` is false while the track has not reported a measurable inner width
+ * (`trackInnerWidthVp <= 0`) or the option count is empty; callers then fall
+ * back to percentage strings for the frame-0 render.
+ */
+export class SegmentThumbGeometry {
+  readonly widthVp: number;
+  readonly offsetVp: number;
+  readonly valid: boolean;
+
+  constructor(widthVp: number, offsetVp: number, valid: boolean) {
+    this.widthVp = widthVp;
+    this.offsetVp = offsetVp;
+    this.valid = valid;
+  }
+}
+
+/**
+ * Pure thumb geometry: the active segment is exactly `1 / count` of the
+ * track and starts at `activeIndex / count`. Out-of-range indices clamp, so
+ * the thumb can never slide past either edge.
+ *
+ * Edge invariants pinned by unit tests:
+ *   widthVp * count === trackInnerWidthVp
+ *   offsetVp(last) + widthVp === trackInnerWidthVp
+ */
+export function computeSegmentThumbGeometry(activeIndex: number, count: number,
+  trackInnerWidthVp: number): SegmentThumbGeometry {
+  if (count <= 0 || !isFinite(trackInnerWidthVp) || trackInnerWidthVp <= 0) {
+    const invalid: SegmentThumbGeometry = new SegmentThumbGeometry(0, 0, false);
+    return invalid;
+  }
+  let index: number = isFinite(activeIndex) ? Math.round(activeIndex) : 0;
+  if (index < 0) {
+    index = 0;
+  }
+  if (index > count - 1) {
+    index = count - 1;
+  }
+  const widthVp: number = trackInnerWidthVp / count;
+  const geometry: SegmentThumbGeometry =
+    new SegmentThumbGeometry(widthVp, index * widthVp, true);
+  return geometry;
+}
+
 /**
  * Effective touch-band height for a visual height — never below 36vp, so a
  * compact chip/segment keeps its dense look without a sub-36vp hit area.
@@ -133,8 +186,8 @@ export class SegmentOption {
  * primary CTAs, so a segmented bar never competes with `保存配置` /
  * `一键智能筛选` for attention.
  *
- * `barHeight` is the total track height; each segment is `barHeight - 6`
- * (3vp track inset).
+ * `barHeight` is the total track height (floored at 34vp); each label cell
+ * and the sliding thumb are `barHeight - 6` (3vp track inset).
  */
 @Component
 export struct SegmentedBar {
@@ -152,6 +205,13 @@ export struct SegmentedBar {
    * to round-trip a new @Prop value (which used to visibly lag the finger).
    */
   @State private optimisticValue: string = '';
+
+  /**
+   * Measured inner width (vp) of the track, reported by `onAreaChange`.
+   * Drives the EXACT vp thumb width/offset; 0 until the first measure, when
+   * the thumb falls back to percentage strings for the frame-0 render.
+   */
+  @State private segmentTrackInnerWidthVp: number = 0;
 
   /**
    * Fallback timer: if the host rejects (or never echoes) the tap, the
@@ -204,8 +264,15 @@ export struct SegmentedBar {
     }, SEGMENT_OPTIMISTIC_FALLBACK_MS);
   }
 
+  /** Segment visual height: the track height minus the 3vp top/bottom inset. */
   private segmentHeight(): number {
-    return this.barHeight - 6;
+    return this.effectiveBarHeight() - 2 * SEGMENT_TRACK_PADDING_VP;
+  }
+
+  /** Effective track height: never below the crisp 34vp ergonomic floor. */
+  private effectiveBarHeight(): number {
+    return this.barHeight < MIN_SEGMENT_BAR_HEIGHT_VP
+      ? MIN_SEGMENT_BAR_HEIGHT_VP : this.barHeight;
   }
 
   private trackColor(): string {
@@ -221,54 +288,131 @@ export struct SegmentedBar {
   }
 
   /** Soft elevated-thumb shadow for the active pill in light mode only. */
-  private segmentShadow(isActive: boolean): ShadowOptions {
-    if (!isActive || this.darkMode) {
+  private segmentShadow(): ShadowOptions {
+    if (this.darkMode) {
       return { radius: 0, color: '#00000000' };
     }
     return { radius: 4, color: '#14000000', offsetX: 0, offsetY: 1 };
   }
 
+  /** Index of the rendered selection; -1 when no option matches. */
+  private activeIndex(): number {
+    const selected: string = this.effectiveSelected();
+    for (let i = 0; i < this.options.length; i++) {
+      if (this.options[i].value === selected) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /** Exact measured geometry, or the invalid fallback before first measure. */
+  private thumbGeometry(): SegmentThumbGeometry {
+    const index: number = this.activeIndex();
+    return computeSegmentThumbGeometry(index < 0 ? 0 : index, this.options.length,
+      this.segmentTrackInnerWidthVp);
+  }
+
+  /** Thumb width: exact vp once measured, otherwise `100 / count` percent. */
+  private thumbWidth(): Length {
+    const geometry: SegmentThumbGeometry = this.thumbGeometry();
+    if (geometry.valid) {
+      return geometry.widthVp;
+    }
+    if (this.options.length <= 0) {
+      return '0%';
+    }
+    return (100 / this.options.length).toFixed(4) + '%';
+  }
+
+  /**
+   * Frame-0 anchor (parent-relative percent) until the track is measured.
+   * After the first measure the thumb sits at 0 and the exact vp offset rides
+   * on `translate`; both describe the same position, so the handoff is
+   * visually seamless.
+   */
+  private thumbPosition(): Position {
+    if (this.thumbGeometry().valid) {
+      const measured: Position = { x: 0, y: 0 };
+      return measured;
+    }
+    const index: number = this.activeIndex();
+    const count: number = this.options.length;
+    let percent: string = '0%';
+    if (count > 0 && index > 0) {
+      percent = (index * 100 / count).toFixed(2) + '%';
+    }
+    const fallback: Position = { x: percent, y: 0 };
+    return fallback;
+  }
+
+  /** Exact vp glide distance; 0 (invisible) while the percent fallback runs. */
+  private thumbTranslateX(): number {
+    const geometry: SegmentThumbGeometry = this.thumbGeometry();
+    return geometry.valid ? geometry.offsetVp : 0;
+  }
+
   build() {
-    Row({ space: 2 }) {
-      ForEach(this.options, (option: SegmentOption) => {
-        Text(option.label)
-          .fontSize(this.segmentFontSize)
-          .fontWeight(this.effectiveSelected() === option.value ? 600 : 500)
-          .fontColor(this.effectiveSelected() === option.value ? this.activeTextColor()
-            : ProxyUiColors.textSecondary(this.darkMode))
-          .backgroundColor(this.effectiveSelected() === option.value
-            ? this.activeBackground() : Color.Transparent)
+    Stack({ alignContent: Alignment.Start }) {
+      // Padding-free content box: the 3vp inset lives on the outer track, so
+      // `position`/`onAreaChange` here are exact and the thumb never drifts.
+      Stack({ alignContent: Alignment.Start }) {
+        // Layer 1: the ONE elevated sliding thumb. Only its translate
+        // animates, so two pressed/shadowed blocks can never coexist.
+        Row()
+          .width(this.thumbWidth())
+          .height(this.segmentHeight())
           .borderRadius(8)
+          .backgroundColor(this.activeBackground())
           .border({
-            width: this.effectiveSelected() === option.value && this.darkMode ? 0.5 : 0,
+            width: this.darkMode ? 0.5 : 0,
             color: ProxyUiColors.segmentedActiveBorder(this.darkMode)
           })
-          .shadow(this.segmentShadow(this.effectiveSelected() === option.value))
-          .height(this.segmentHeight())
-          .layoutWeight(1)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .textAlign(TextAlign.Center)
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-          // Segment visuals stay `barHeight - 6`; the tap band is >= 36vp.
-          .responseRegion({
-            x: 0,
-            y: touchBandOffsetY(this.segmentHeight()),
-            width: '100%',
-            height: touchBandHeight(this.segmentHeight())
-          })
-          .accessibilityText(option.label
-            + (this.effectiveSelected() === option.value ? '，已选中' : '，未选中'))
-          .onClick(() => this.selectOption(option.value))
-      }, (option: SegmentOption) => option.value
-        + (this.effectiveSelected() === option.value ? '_on' : '_off'))
+          .shadow(this.segmentShadow())
+          .position(this.thumbPosition())
+          .translate({ x: this.thumbTranslateX(), y: 0 })
+          .hitTestBehavior(HitTestMode.None)
+
+        // Layer 2: clean transparent label cells — no per-cell background,
+        // shadow, clickEffect or responseRegion bleed.
+        Row() {
+          ForEach(this.options, (option: SegmentOption) => {
+            Text(option.label)
+              .fontSize(this.segmentFontSize)
+              .fontWeight(this.effectiveSelected() === option.value ? 600 : 500)
+              .fontColor(this.effectiveSelected() === option.value ? this.activeTextColor()
+                : ProxyUiColors.textSecondary(this.darkMode))
+              .height(this.segmentHeight())
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .textAlign(TextAlign.Center)
+              .accessibilityText(option.label
+                + (this.effectiveSelected() === option.value ? '，已选中' : '，未选中'))
+              .onClick(() => this.selectOption(option.value))
+          }, (option: SegmentOption) => option.value
+            + (this.effectiveSelected() === option.value ? '_on' : '_off'))
+        }
+        .width('100%')
+        .height('100%')
+      }
+      .width('100%')
+      .height('100%')
+      .onAreaChange((_oldValue: Area, newValue: Area) => {
+        const rawWidth: Length = newValue.width;
+        if (typeof rawWidth !== 'number' || !isFinite(rawWidth)) {
+          return;
+        }
+        if (rawWidth > 0 && Math.abs(rawWidth - this.segmentTrackInnerWidthVp) > 0.5) {
+          this.segmentTrackInnerWidthVp = rawWidth;
+        }
+      })
     }
     .width('100%')
-    .height(this.barHeight)
-    .padding(3)
+    .height(this.effectiveBarHeight())
+    .padding(SEGMENT_TRACK_PADDING_VP)
     .borderRadius(10)
     .backgroundColor(this.trackColor())
-    .alignItems(VerticalAlign.Center)
   }
 }
 
