@@ -496,9 +496,19 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'try{'
     + 'var OrigDTF=Intl.DateTimeFormat;'
     + 'var locale=CFG.locale||"en-US";'
+    // P2-10: capture the engine's REAL default timezone ONCE at install time.
+    // It is the only trustworthy "the caller passed no timeZone" signal: a
+    // formatter built with an explicit zone resolves to that zone, a bare one
+    // resolves to the host default.
+    + 'var __hostTz="";'
+    + 'try{__hostTz=(OrigDTF.prototype&&OrigDTF.prototype.resolvedOptions)?OrigDTF.prototype.resolvedOptions.call(new OrigDTF()).timeZone:"";}catch(_e){}'
     + 'if(OrigDTF.prototype){'
     + 'var origDTFRO=OrigDTF.prototype.resolvedOptions;'
-    + 'var patchedDTFRO=function resolvedOptions(){var r=origDTFRO?origDTFRO.call(this):{};r.locale=locale;r.timeZone=TZ;return r;};'
+    // Only overwrite the resolved zone when the caller did NOT pass an explicit
+    // timeZone (P2-10). A native formatter resolves to the host default when
+    // no zone was requested; an explicit `{ timeZone: 'America/Chicago' }`
+    // resolves to that zone and MUST survive verbatim.
+    + 'var patchedDTFRO=function resolvedOptions(){var r=origDTFRO?origDTFRO.call(this):{};r.locale=locale;if(r.timeZone===undefined||r.timeZone===__hostTz||r.timeZone===TZ){r.timeZone=TZ;}return r;};'
     + 'markNative(patchedDTFRO);'
     + 'try{Object.defineProperty(OrigDTF.prototype,"resolvedOptions",{value:patchedDTFRO,writable:true,enumerable:false,configurable:true});}'
     + 'catch(_e){OrigDTF.prototype.resolvedOptions=patchedDTFRO;}'
@@ -568,6 +578,35 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'return entry;'
     + '};'
     + '}catch(_e){}'
+    // P2-10: Intl.NumberFormat / RelativeTimeFormat / Collator default locale
+    // parity. A bare `new Intl.NumberFormat()` normally resolves to the host
+    // locale (e.g. en-US on the device); the profile locale must win so a
+    // zh-CN profile does not leak the host default through `.resolvedOptions()`.
+    // Every step is independently guarded so any engine (or Node VM) that
+    // lacks one constructor still installs the others.
+    + 'function patchIntlLocaleDefault(ctorName){'
+    + 'try{'
+    + 'var Orig=Intl[ctorName];'
+    + 'if(typeof Orig!=="function"){return;}'
+    + 'var Patched=function(locales,options){'
+    + 'var l=locales;'
+    + 'if(arguments.length===0||l===undefined||l===null){l=locale;}'
+    + 'else if(Object.prototype.toString.call(l)==="[object Array]"&&l.length===0){l=locale;}'
+    + 'return new Orig(l,options);'
+    + '};'
+    + 'Patched.prototype=Orig.prototype;'
+    + 'try{Object.defineProperty(Patched.prototype,"constructor",{value:Patched,writable:true,configurable:true});}catch(_e){}'
+    // Preserve the static `supportedLocalesOf` (pages feature-detect with it);
+    // it is a pure function of the argument list and needs no spoofing.
+    + 'try{if(Orig.supportedLocalesOf){Patched.supportedLocalesOf=Orig.supportedLocalesOf;}}catch(_e){}'
+    + 'markNative(Patched);'
+    + 'try{Object.defineProperty(Patched,"name",{value:ctorName,enumerable:false});}catch(_e){}'
+    + 'def(Intl,ctorName,Patched);'
+    + '}catch(_e){}'
+    + '}'
+    + 'patchIntlLocaleDefault("NumberFormat");'
+    + 'patchIntlLocaleDefault("RelativeTimeFormat");'
+    + 'patchIntlLocaleDefault("Collator");'
     // 4b. Date virtualization
     // Invalid dates (new Date(NaN)) must behave like the native engine: every
     // local-time getter returns NaN, string methods return "Invalid Date".
@@ -665,14 +704,17 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + '}'
     + 'return fmtFor(l,opt).fmt(this);}catch(_e){return toStrPrefix(t)+usTimeString(t);}};'
     + 'markNative(Date.prototype.toLocaleString);'
+    // P2-11: ECMA-402 native defaults are month/day `numeric` and hour/
+    // minute/second `numeric` (NOT `long` / `2-digit`). `2-digit` would emit
+    // `09:05:07 AM` where V8 emits `9:05:07 AM` — a one-glance parity leak.
     + 'Date.prototype.toLocaleDateString=function(l,o){'
     + 'var t=NativeGetTime.call(this);if(isNaN(t)){return "Invalid Date";}'
-    + 'try{var opt=o?Object.assign({},o):{};opt.year=opt.year||"numeric";opt.month=opt.month||"long";opt.day=opt.day||"numeric";'
+    + 'try{var opt=o?Object.assign({},o):{};opt.year=opt.year||"numeric";opt.month=opt.month||"numeric";opt.day=opt.day||"numeric";'
     + 'return fmtFor(l,opt).fmt(this);}catch(_e){return usDateString(t);}};'
     + 'markNative(Date.prototype.toLocaleDateString);'
     + 'Date.prototype.toLocaleTimeString=function(l,o){'
     + 'var t=NativeGetTime.call(this);if(isNaN(t)){return "Invalid Date";}'
-    + 'try{var opt=o?Object.assign({},o):{};opt.hour=opt.hour||"2-digit";opt.minute=opt.minute||"2-digit";opt.second=opt.second||"2-digit";'
+    + 'try{var opt=o?Object.assign({},o):{};opt.hour=opt.hour||"numeric";opt.minute=opt.minute||"numeric";opt.second=opt.second||"numeric";'
     + 'return fmtFor(l,opt).fmt(this);}catch(_e){return usTimeString(t).split(" ")[0];}};'
     + 'markNative(Date.prototype.toLocaleTimeString);'
 
@@ -685,6 +727,21 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'try{'
     + 'var OrigDate=Date;'
     + 'var ISO_LOCAL_RE=/^(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.(\\d{1,3}))?)?$/;'
+    // P2-9: resolve the DST offset at the CANDIDATE instant, then re-derive
+    // ONCE. A single `off1 = tzOffsetFor(asUtc)` read the offset at the
+    // pre-shift UTC instant, which is wrong by 60 min for any wall-clock time
+    // that lands after a DST transition (the classic 4-hour-off error for a
+    // zone whose standard offset straddles the change). The second pass keeps
+    // the pre-transition `off1` for the non-existent spring-forward hour (the
+    // candidate does not exist, so no "correct" answer exists) and therefore
+    // never oscillates between two offsets.
+    + 'function localToUtcMs(asUtc){'
+    + 'var off1=tzOffsetFor(asUtc);'
+    + 'var cand=asUtc+off1*60000;'
+    + 'var off2=tzOffsetFor(cand);'
+    + 'if(off2!==off1){cand=asUtc+off2*60000;}'
+    + 'return cand;'
+    + '}'
     + 'function isoLocalToUtcMs(str){'
     + 'try{'
     + 'var m=ISO_LOCAL_RE.exec(str);'
@@ -693,8 +750,7 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'var utc=OrigDate.UTC(parseInt(m[1],10),parseInt(m[2],10)-1,parseInt(m[3],10),'
     + 'parseInt(m[4],10),parseInt(m[5],10),m[6]?parseInt(m[6],10):0,ms);'
     + 'if(isNaN(utc)){return null;}'
-    + 'var off=tzOffsetFor(utc);'
-    + 'return utc+off*60000;'
+    + 'return localToUtcMs(utc);'
     + '}catch(_e){return null;}'
     + '}'
     // No per-call arguments array: `new Date()` is on the hottest React
@@ -717,8 +773,7 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'var mms=n>6?Number(arguments[6]):0;'
     + 'var asUtc=OrigDate.UTC(y,mo,dd,hh,mi,ss,mms);'
     + 'if(isNaN(asUtc)){return new OrigDate(NaN);}'
-    + 'var off=tzOffsetFor(asUtc);'
-    + 'return new OrigDate(asUtc+off*60000);'
+    + 'return new OrigDate(localToUtcMs(asUtc));'
     + '}'
     + 'PatchedDate.prototype=OrigDate.prototype;'
     + 'PatchedDate.now=OrigDate.now;'

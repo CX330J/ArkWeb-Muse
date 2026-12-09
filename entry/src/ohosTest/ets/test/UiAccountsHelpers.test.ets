@@ -8,6 +8,10 @@ import { clampFabTop, formatShortPillName, pillRingColor } from '../../../main/e
 import {
   buildMobileUserAgent,
   clampNumberInRange,
+  fingerprintLocaleChipLabel,
+  fingerprintSheetBadge,
+  fingerprintSheetTitle,
+  isChineseFingerprintPersona,
   uaWarningText,
   validateMobileFingerprintDraft
 } from '../../../main/ets/ui/accounts/FingerprintDetailSheet';
@@ -304,6 +308,43 @@ export default function uiAccountsHelpersTest() {
       const ua: string = buildMobileUserAgent('15', 'Pixel 9 Pro', '131.0.6778.81');
       expect(ua.indexOf('Android 15; Pixel 9 Pro') >= 0).assertTrue();
       expect(ua.indexOf('Mobile Safari') >= 0).assertTrue();
+    });
+
+    // ---------- Dynamic sheet title / badge / locale chip (Iteration 34B) ----------
+
+    it('fingerprintSheetTitle_dynamicByPersona', 0, () => {
+      // US persona keeps the "美区" label.
+      expect(fingerprintSheetTitle('en-US', 'America/New_York')).assertEqual('美区移动指纹详情');
+      // zh-CN locale OR a UTC+8 Chinese zone flips to the neutral label.
+      expect(fingerprintSheetTitle('zh-CN', 'America/New_York')).assertEqual('移动指纹详情');
+      expect(fingerprintSheetTitle('zh-TW', 'Asia/Taipei')).assertEqual('移动指纹详情');
+      expect(fingerprintSheetTitle('en-US', 'Asia/Shanghai')).assertEqual('移动指纹详情');
+      expect(fingerprintSheetTitle('en-US', 'Asia/Hong_Kong')).assertEqual('移动指纹详情');
+    });
+
+    it('fingerprintSheetBadge_dropsForcedUsWordingForChinesePersona', 0, () => {
+      expect(fingerprintSheetBadge('en-US', 'America/Los_Angeles'))
+        .assertEqual('强制美区移动端 · 不可切桌面');
+      expect(fingerprintSheetBadge('zh-CN', 'Asia/Shanghai')).assertEqual('移动端指纹 · 不可切桌面');
+      expect(fingerprintSheetBadge('zh-TW', 'America/Chicago')).assertEqual('移动端指纹 · 不可切桌面');
+    });
+
+    it('isChineseFingerprintPersona_zoneAndLocaleAware', 0, () => {
+      expect(isChineseFingerprintPersona('zh-CN', 'America/New_York')).assertTrue();
+      expect(isChineseFingerprintPersona('en-US', 'Asia/Shanghai')).assertTrue();
+      expect(isChineseFingerprintPersona('en-US', 'America/Phoenix')).assertFalse();
+    });
+
+    it('fingerprintLocaleChipLabel_isConciseOneRow', 0, () => {
+      // Concise labels keep all three chips in ONE row at 360–420vp without
+      // clipping 繁體中文; the full tag lives in accessibility text.
+      expect(fingerprintLocaleChipLabel('en-US')).assertEqual('English');
+      expect(fingerprintLocaleChipLabel('zh-CN')).assertEqual('简体中文');
+      expect(fingerprintLocaleChipLabel('zh-TW')).assertEqual('繁體中文');
+      // Unknown tags fall back to the preset display label.
+      expect(fingerprintLocaleChipLabel('fr-FR')).assertEqual('English (en-US)');
+      // No chip label may carry the long "(zh-XX)" suffix.
+      expect(fingerprintLocaleChipLabel('zh-TW').indexOf('(')).assertEqual(-1);
     });
 
     // ---------- Palette ----------

@@ -809,6 +809,104 @@ export default function fingerprintScriptBuilderTest() {
       });
     });
 
+    // ---------- DST + Intl parity (Iteration 34B: audit-2 P2-9/10/11) ----------
+
+    describe('dstAndIntlParity', () => {
+      it('p2_9ResolvesDstOffsetAtCandidateInstant', 0, () => {
+        // P2-9: a single tzOffsetFor(asUtc) read the offset at the PRE-shift
+        // UTC instant, producing the classic 1-hour (4-hour wall) error for
+        // any wall clock after a DST transition. The fix re-derives ONCE at
+        // the candidate instant.
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('function localToUtcMs(asUtc){')).assertLargerOrEqual(0);
+        expect(script.indexOf('var off1=tzOffsetFor(asUtc);')).assertLargerOrEqual(0);
+        expect(script.indexOf('var cand=asUtc+off1*60000;')).assertLargerOrEqual(0);
+        expect(script.indexOf('var off2=tzOffsetFor(cand);')).assertLargerOrEqual(0);
+        // Exactly ONE re-derivation keeps the non-existent spring-forward hour
+        // on the pre-transition off1 (never oscillates).
+        expect(script.indexOf('if(off2!==off1){cand=asUtc+off2*60000;}')).assertLargerOrEqual(0);
+        expect(script.indexOf('return cand;')).assertLargerOrEqual(0);
+        // Both the component constructor and ISO local parse route through it.
+        expect(script.indexOf('return new OrigDate(localToUtcMs(asUtc));')).assertLargerOrEqual(0);
+        expect(script.indexOf('return localToUtcMs(utc);')).assertLargerOrEqual(0);
+        // The old single-pass forms must be gone.
+        expect(script.indexOf('var off=tzOffsetFor(asUtc);')).assertEqual(-1);
+        expect(script.indexOf('return utc+off*60000;')).assertEqual(-1);
+      });
+
+      it('p2_10PreservesExplicitIntlTimeZone', 0, () => {
+        // P2-10: capture the host default zone once and only overwrite the
+        // resolved zone when the caller did not request an explicit one, so
+        // `new Intl.DateTimeFormat('en-US', { timeZone: 'America/Chicago' })`
+        // keeps America/Chicago.
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('var __hostTz="";')).assertLargerOrEqual(0);
+        expect(script.indexOf('__hostTz=(OrigDTF.prototype&&OrigDTF.prototype.resolvedOptions)'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'if(r.timeZone===undefined||r.timeZone===__hostTz||r.timeZone===TZ){r.timeZone=TZ;}'))
+          .assertLargerOrEqual(0);
+        // The unconditional overwrite must be gone.
+        expect(script.indexOf('r.locale=locale;r.timeZone=TZ;')).assertEqual(-1);
+      });
+
+      it('p2_10InjectsDefaultLocaleIntoNumberRelativeAndCollator', 0, () => {
+        // P2-10: a bare `new Intl.NumberFormat()` / RelativeTimeFormat /
+        // Collator must resolve the profile locale, not the host default.
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('function patchIntlLocaleDefault(ctorName){'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('patchIntlLocaleDefault("NumberFormat");')).assertLargerOrEqual(0);
+        expect(script.indexOf('patchIntlLocaleDefault("RelativeTimeFormat");'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('patchIntlLocaleDefault("Collator");')).assertLargerOrEqual(0);
+        // The default only applies when the caller omits the locale.
+        expect(script.indexOf(
+          'if(arguments.length===0||l===undefined||l===null){l=locale;}'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('return new Orig(l,options);')).assertLargerOrEqual(0);
+        // Static supportedLocalesOf is preserved (pages feature-detect with it).
+        expect(script.indexOf('Patched.supportedLocalesOf=Orig.supportedLocalesOf;'))
+          .assertLargerOrEqual(0);
+      });
+
+      it('p2_11ToLocaleDateAndTimeUseNumericDefaults', 0, () => {
+        // P2-11: native ECMA-402 defaults are month/day numeric and hour/
+        // minute/second numeric — NOT 'long' / '2-digit' (which emit a padded
+        // '09:05:07 AM' where V8 emits '9:05:07 AM').
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf(
+          'opt.year=opt.year||"numeric";opt.month=opt.month||"numeric";opt.day=opt.day||"numeric";'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'opt.hour=opt.hour||"numeric";opt.minute=opt.minute||"numeric";opt.second=opt.second||"numeric";'))
+          .assertLargerOrEqual(0);
+        // The old non-parity defaults must be gone.
+        expect(script.indexOf('opt.month=opt.month||"long"')).assertEqual(-1);
+        expect(script.indexOf('opt.hour=opt.hour||"2-digit"')).assertEqual(-1);
+      });
+
+      it('zhCnShanghaiStillEmitsNegativeOffsetAndParityConfig', 0, () => {
+        // zh-CN + Asia/Shanghai (-480) must keep emitting the negative offset,
+        // no-DST flag and Chinese zone names through the new DST path.
+        resetFingerprintScriptCache();
+        const fp: MobileUsFingerprint = makeFingerprint(true);
+        fp.locale = 'zh-CN';
+        fp.languages = ['zh-CN', 'zh', 'en-US', 'en'];
+        fp.timezone = 'Asia/Shanghai';
+        fp.timezoneOffsetMinutes = -480;
+        const script: string = buildFingerprintDocumentStartScript(fp);
+        expect(script.indexOf('\\"timezoneOffsetMinutes\\":-480')).assertLargerOrEqual(0);
+        expect(script.indexOf('\\"observesDst\\":false')).assertLargerOrEqual(0);
+        expect(script.indexOf('"Asia/Shanghai":["China Standard Time","China Standard Time"]'))
+          .assertLargerOrEqual(0);
+        // The DST resolver is emitted for every zone (no-DST zones short-circuit
+        // to TZ_OFF inside tzOffsetFor).
+        expect(script.indexOf('function localToUtcMs(asUtc){')).assertLargerOrEqual(0);
+        resetFingerprintScriptCache();
+      });
+    });
+
     // ---------- Generated-script LRU cache (Iteration 8B) ----------
 
     describe('scriptCache', () => {

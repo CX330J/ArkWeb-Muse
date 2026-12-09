@@ -76,7 +76,7 @@
 <body>
 <div class="wrap">
   <h1>Muse Fingerprint Self-Test</h1>
-  <div class="sub">Live mobile-browser fingerprint signals &middot; US persona check</div>
+  <div class="sub">Live mobile-browser fingerprint signals &middot; mobile-persona check</div>
 
   <div class="card" id="card-ua">
     <h2>User Agent</h2>
@@ -95,7 +95,7 @@
     <div class="row"><span class="k">timeZone (Intl)</span><span class="v" id="v-tz">…</span></div>
     <div class="row"><span class="k">getTimezoneOffset</span><span class="v" id="v-off">…</span></div>
     <div class="row"><span class="k">getHours / getDate</span><span class="v" id="v-hours">…</span></div>
-    <div class="row"><span class="k">Date vs US TZ</span><span class="v" id="v-hourscheck">…</span></div>
+    <div class="row"><span class="k">Date vs TZ</span><span class="v" id="v-hourscheck">…</span></div>
     <div class="row"><span class="k">Intl ctor bypass</span><span class="v" id="v-intlctor">…</span></div>
     <div class="row"><span class="k">Date components</span><span class="v" id="v-dateparts">…</span></div>
     <div class="row"><span class="k">toString()</span><span class="v" id="v-datestr">…</span></div>
@@ -224,6 +224,10 @@
     var probeSummer = new Date("2026-07-01T16:30:00Z");
     var probeWinter = new Date("2026-01-15T16:30:00Z");
     function pad2(n) { return (n < 10 ? "0" : "") + n; }
+    // Expected local hour from the UTC hour plus the REPORTED offset, wrapped
+    // to 0..23. The modulo-24 wrap is REQUIRED: east-of-UTC zones
+    // (Asia/Shanghai = -480) and far-west zones (Honolulu = +600) both cross
+    // midnight, so a raw `utcHour - off/60` would go negative / past 23.
     function expectedHour(d) {
       var off = d.getTimezoneOffset();
       return ((d.getUTCHours() - off / 60) % 24 + 24) % 24;
@@ -234,37 +238,63 @@
       var prefix = pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":";
       return d.toTimeString().indexOf(prefix) === 0;
     }
-    var summerOk = probeSummer.getHours() === expectedHour(probeSummer)
-      && probeSummer.getMinutes() === 30
-      && probeSummer.getDate() === new Date(probeSummer.getTime()
-        - probeSummer.getTimezoneOffset() * 60000).getUTCDate()
-      && timeStringAgrees(probeSummer);
-    var winterOk = probeWinter.getHours() === expectedHour(probeWinter)
-      && probeWinter.getMinutes() === 30
-      && timeStringAgrees(probeWinter);
+    // The wall-clock date must equal the UTC date of the offset-shifted
+    // instant — true for any zone, including UTC+8 (day rolls forward).
+    function probeAgrees(d) {
+      return d.getHours() === expectedHour(d)
+        && d.getMinutes() === 30
+        && d.getDate() === new Date(d.getTime()
+          - d.getTimezoneOffset() * 60000).getUTCDate()
+        && timeStringAgrees(d);
+    }
+    var summerOk = probeAgrees(probeSummer);
+    var winterOk = probeAgrees(probeWinter);
     var offSummer = probeSummer.getTimezoneOffset();
     var offWinter = probeWinter.getTimezoneOffset();
-    var usOffsetOk = offSummer >= 240 && offSummer <= 600
-      && offWinter >= 240 && offWinter <= 600;
+    // Supported profile zones: 7 US zones (240..600 min west of UTC) plus the
+    // 3 Chinese UTC+8 zones (-480). Any other offset is a spoof failure.
+    function supportedOffset(min) {
+      return (min >= 240 && min <= 600) || min === -480;
+    }
+    var offsetOk = supportedOffset(offSummer) && supportedOffset(offWinter);
+    // toString() must print the same GMT offset the getter reports (GMT-0400
+    // in US summer, GMT+0800 for the Chinese zones).
+    function gmtLabel(min) {
+      var sign = min >= 0 ? "-" : "+";
+      var abs = Math.abs(min);
+      var h = Math.floor(abs / 60);
+      var m = abs % 60;
+      return "GMT" + sign + (h < 10 ? "0" : "") + h + (m < 10 ? "0" : "") + m;
+    }
+    var gmtOk = probeSummer.toString().indexOf(gmtLabel(offSummer)) >= 0
+      && probeWinter.toString().indexOf(gmtLabel(offWinter)) >= 0;
     setText("v-hours", "Jul " + probeSummer.getHours() + "h / Jan "
       + probeWinter.getHours() + "h (" + probeSummer.getDate() + "/"
       + probeWinter.getDate() + ", " + offSummer + "/" + offWinter + " min)");
-    var hoursOk = summerOk && winterOk && usOffsetOk;
+    var hoursOk = summerOk && winterOk && offsetOk && gmtOk;
     setText("v-hourscheck", hoursOk
-      ? "PASS (getHours matches US offset)"
+      ? "PASS (getHours matches offset)"
       : "FAIL (getHours disagrees with offset)");
     applyClass("v-hourscheck", hoursOk);
   } catch (e) { setText("v-hourscheck", "error: " + e); }
 
   // ---- native-constructor bypass probes (P0-APP-4 / P1-APP-7) ----
   // `Intl.DateTimeFormat.prototype.constructor` must be the PATCHED formatter:
-  // the native one would resolve the device's real timezone.
+  // the native one would resolve the device's real timezone. The resolved
+  // zone must be one of the 10 supported profile zones AND agree with the
+  // default formatter's zone.
   try {
+    var SUPPORTED_TZ = {
+      "America/New_York": 1, "America/Chicago": 1, "America/Denver": 1,
+      "America/Los_Angeles": 1, "America/Anchorage": 1, "America/Phoenix": 1,
+      "Pacific/Honolulu": 1, "Asia/Shanghai": 1, "Asia/Hong_Kong": 1,
+      "Asia/Taipei": 1
+    };
     var NativeDTF = Intl.DateTimeFormat.prototype.constructor;
     var ctorTz = new NativeDTF().resolvedOptions().timeZone;
     var expectedTz = new Intl.DateTimeFormat().resolvedOptions().timeZone;
-    var ctorOk = ctorTz === expectedTz && ctorTz !== "Asia/Shanghai";
-    setText("v-intlctor", ctorOk ? "PASS (" + ctorTz + ")" : "FAIL (" + ctorTz + ")");
+    var ctorOk = ctorTz === expectedTz && SUPPORTED_TZ[ctorTz] === 1;
+    setText("v-intlctor", ctorOk ? "PASS (" + ctorTz + ")" : "FAIL (" + ctorTz + " vs " + expectedTz + ")");
     applyClass("v-intlctor", ctorOk);
   } catch (e) {
     setText("v-intlctor", "error: " + e);
@@ -284,7 +314,7 @@
     var parseOk = parsed.getHours() === 0 && parsed.getDate() === 1;
     var partsOk = compOk && parseOk;
     setText("v-dateparts", partsOk
-      ? "PASS (components + parse use US TZ)"
+      ? "PASS (components + parse use spoofed TZ)"
       : "FAIL (components " + localMidnight.getHours() + "h / parse "
         + parsed.getHours() + "h)");
     applyClass("v-dateparts", partsOk);

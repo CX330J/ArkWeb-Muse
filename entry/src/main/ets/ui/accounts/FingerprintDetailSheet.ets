@@ -200,6 +200,53 @@ function timezoneUtcLabel(tz: UsTimezoneId): string {
 }
 
 /**
+ * True when the draft persona reads as a Chinese one: a zh-CN / zh-TW locale
+ * OR one of the three UTC+8 Chinese timezones. This drives the dynamic sheet
+ * title + header badge so a Chinese profile is never mislabelled "美区".
+ */
+export function isChineseFingerprintPersona(locale: string, timezone: string): boolean {
+  if (locale === 'zh-CN' || locale === 'zh-TW') {
+    return true;
+  }
+  return timezone === 'Asia/Shanghai' || timezone === 'Asia/Hong_Kong'
+    || timezone === 'Asia/Taipei';
+}
+
+/** Dynamic sheet title: Chinese persona → '移动指纹详情', else US label. */
+export function fingerprintSheetTitle(locale: string, timezone: string): string {
+  if (isChineseFingerprintPersona(locale, timezone)) {
+    return '移动指纹详情';
+  }
+  return '美区移动指纹详情';
+}
+
+/** Dynamic header badge: Chinese persona drops the misleading '强制美区'. */
+export function fingerprintSheetBadge(locale: string, timezone: string): string {
+  if (isChineseFingerprintPersona(locale, timezone)) {
+    return '移动端指纹 · 不可切桌面';
+  }
+  return '强制美区移动端 · 不可切桌面';
+}
+
+/**
+ * Concise one-row chip label for a locale id. The full BCP-47 tag stays in
+ * the chip's accessibility text; the visible label is short enough that all
+ * three chips fit a single 360–420vp row without clipping 繁體中文.
+ */
+export function fingerprintLocaleChipLabel(localeId: string): string {
+  if (localeId === 'en-US') {
+    return 'English';
+  }
+  if (localeId === 'zh-CN') {
+    return '简体中文';
+  }
+  if (localeId === 'zh-TW') {
+    return '繁體中文';
+  }
+  return getFingerprintLocaleInfo(localeId).displayLabel;
+}
+
+/**
  * Validates a mobile fingerprint draft. Pure function: never mutates the
  * input. Enforces mobile invariants (isMobile true, supported locale,
  * supported timezone), range-checks screen/hardware numbers, and warns when
@@ -711,6 +758,21 @@ export struct FingerprintDetailSheet {
   @Builder
   private summaryCard() {
     Column() {
+      // The native bindSheet header (protected Index page) is a fixed
+      // "美区移动指纹详情". When the draft is a Chinese persona we render the
+      // correct title here so the sheet is never left with only the
+      // misleading US wording; for a US persona the native header is already
+      // correct, so the line is omitted to avoid duplicating it verbatim.
+      if (isChineseFingerprintPersona(this.draftLocale, this.draftTimezone)) {
+        Text(fingerprintSheetTitle(this.draftLocale, this.draftTimezone))
+          .fontSize(FONT_BODY_SM)
+          .fontWeight(WEIGHT_BOLD)
+          .fontColor(this.palette().textPrimary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+          .margin({ bottom: SPACE_SM })
+      }
       Row() {
         Text(this.profile.badgeText)
           .fontSize(13)
@@ -749,7 +811,7 @@ export struct FingerprintDetailSheet {
           .fontSize(FONT_LABEL)
           .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textSecondary)
-        Text('强制美区移动端 · 不可切桌面')
+        Text(fingerprintSheetBadge(this.draftLocale, this.draftTimezone))
           .fontSize(FONT_LABEL)
           .fontColor(this.palette().textTertiary)
           .margin({ left: SPACE_SM })
@@ -952,13 +1014,17 @@ export struct FingerprintDetailSheet {
 
       // --- Language / Locale: free selection (drives navigator.language,
       // navigator.languages, Intl defaults and Accept-Language) ---
+      // The three chips use concise labels + compact horizontal padding so
+      // all three fit ONE row at 360–420vp; the full BCP-47 tag stays in the
+      // accessibility text. Scroll is retained as a safety net for very small
+      // screens / large font scale.
       Column() {
         this.fieldLabel('语言 / Locale')
         Scroll() {
           Row({ space: 6 }) {
             ForEach(FINGERPRINT_LOCALE_PRESETS, (localeInfo: FingerprintLocaleInfo) => {
               Row() {
-                Text(localeInfo.displayLabel)
+                Text(fingerprintLocaleChipLabel(localeInfo.id))
                   .fontSize(12)
                   .fontWeight(this.draftLocale === localeInfo.id ? WEIGHT_SEMI : WEIGHT_MEDIUM)
                   // Ink follows the selected fill so the chip stays AA.
@@ -967,7 +1033,7 @@ export struct FingerprintDetailSheet {
                   .maxLines(1)
               }
               .height(32)
-              .padding({ left: 12, right: 12 })
+              .padding({ left: 10, right: 10 })
               .borderRadius(16)
               .backgroundColor(this.draftLocale === localeInfo.id
                 ? this.palette().accentSolid : this.palette().bgElevated)
