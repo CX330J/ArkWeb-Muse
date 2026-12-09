@@ -64,6 +64,10 @@ import {
   StickyTickDecision,
   WarmReserveResult
 } from '../../../main/ets/proxy/chain/StickyHealthController';
+import {
+  FALLBACK_PROBE_URL,
+  PRIMARY_PROBE_URL
+} from '../../../main/ets/proxy/core/ProxyConstants';
 
 // ---------------------------------------------------------------- helpers
 
@@ -2523,6 +2527,110 @@ export default function stickyHealthControllerTest() {
       expect(offline.skipped).assertTrue();
       expect(offline.delayMs).assertEqual(STICKY_PROBE_OFFLINE);
       expect(calls).assertEqual(0);
+    });
+  });
+
+  // ------------------------------------------- iter31b muse edge probe URL
+
+  /**
+   * iter31b contract: every probe path ranks transit nodes on the REAL
+   * `muse.ai` Meta-edge TTFB, with the neutral `generate_204` endpoint kept as
+   * the fail-closed fallback.
+   *
+   * mihomo's `/proxies/<name>/delay` is called WITHOUT `expected=`, so
+   * `expectedStatus` is nil and ANY HTTP response counts as alive (verified
+   * against mihomo v1.19.34 `adapter/adapter.go`: `satisfied = resp != nil &&
+   * (expectedStatus == nil || expectedStatus.Check(...))`, HEAD request, no
+   * redirect following). `https://muse.ai/favicon.ico` answers HEAD 200 with
+   * no redirect, so the reported delay is the true TCP + TLS + HTTP TTFB to
+   * the edge the app browses.
+   */
+  describe('iter31bMuseEdgeProbeUrl', () => {
+    it('pinsMusePrimaryAndGenerate204FallbackContract', 0, () => {
+      // Literal pins: a silent URL regression must fail this test, not just
+      // degrade menu latency.
+      expect(PRIMARY_PROBE_URL).assertEqual('https://muse.ai/favicon.ico');
+      expect(FALLBACK_PROBE_URL).assertEqual('https://www.gstatic.com/generate_204');
+      expect(PRIMARY_PROBE_URL.indexOf('https://muse.ai/') === 0).assertTrue();
+      expect(FALLBACK_PROBE_URL.indexOf('generate_204') > 0).assertTrue();
+      expect(PRIMARY_PROBE_URL === FALLBACK_PROBE_URL).assertFalse();
+      // ProxyManager's default `/delay` URL and the sticky policy MUST agree:
+      // auto-select, preflight and the sticky ranking then all measure the
+      // same real Meta edge.
+      expect(DEFAULT_MOBILE_STICKY_POLICY.primaryUrl).assertEqual(PRIMARY_PROBE_URL);
+      expect(DEFAULT_MOBILE_STICKY_POLICY.secondaryUrl).assertEqual(FALLBACK_PROBE_URL);
+    });
+
+    it('musePrimaryFailureFallsBackToGenerate204', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([nearMeta('n1', 'h1', 'p1')], []);
+      controller.observeActive('n1', PoolTier.NEAR);
+      clock.advance(60);
+      const urls: Array<string> = [];
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        urls.push(url);
+        return url === PRIMARY_PROBE_URL ? STICKY_PROBE_FAIL : 120;
+      });
+      const decision: StickyTickDecision = await controller.tickActiveHealth(probe,
+        switchFnOf(new SwitchRecorder()));
+      expect(decision.action).assertEqual(STICKY_ACTION_KEEP);
+      expect(decision.delayMs).assertEqual(120);
+      expect(urls.length).assertEqual(2);
+      expect(urls[0]).assertEqual('https://muse.ai/favicon.ico');
+      expect(urls[1]).assertEqual('https://www.gstatic.com/generate_204');
+    });
+
+    it('fastBootRanksOnMuseEdgePrimaryUrl', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('jp', 'h1', 'p1'),
+        nearMeta('hk', 'h2', 'p2'),
+        nearMeta('sg', 'h3', 'p3')
+      ], []);
+      const urls: Array<string> = [];
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        urls.push(url);
+        return 150;
+      });
+      const result: InitialPickResult =
+        await controller.selectInitialBestFast(probe, 2, 1, 5, 200, undefined, 3, 2000, 10);
+      expect(result.selected !== null).assertTrue();
+      expect(result.succeeded > 0).assertTrue();
+      expect(urls.length > 0).assertTrue();
+      // The boot race that decides auto-select must measure the real Meta edge.
+      for (const url of urls) {
+        expect(url).assertEqual(PRIMARY_PROBE_URL);
+      }
+    });
+
+    it('museOutageUsesGenerate204NearWaveBeforeFarEmergency', 0, async () => {
+      const clock = new FakeClock(1000000);
+      const controller = controllerAt(clock);
+      controller.setTopology([
+        nearMeta('jp', 'h1', 'p1'),
+        nearMeta('hk', 'h2', 'p2')
+      ], [
+        farMeta('us', 'h4', 'p4')
+      ]);
+      const urls: Array<string> = [];
+      const names: Array<string> = [];
+      const probe = probeFrom((name: string, url: string, timeoutMs: number): number => {
+        urls.push(url);
+        names.push(name);
+        // The Meta edge is unreachable on every near route: the secondary
+        // generate_204 near wave must rescue the boot before any FAR probe.
+        return url === PRIMARY_PROBE_URL ? STICKY_PROBE_FAIL : 140;
+      });
+      const result: InitialPickResult =
+        await controller.selectInitialBestFast(probe, 2, 1, 5, 200, undefined, 2, 3000, 10);
+      expect(result.selected !== null).assertTrue();
+      expect(result.tier === PoolTier.NEAR).assertTrue();
+      expect(urls[0]).assertEqual(PRIMARY_PROBE_URL);
+      expect(urls.indexOf(FALLBACK_PROBE_URL) >= 0).assertTrue();
+      // Fail-closed order: the US emergency backup was never touched.
+      expect(names.indexOf('us')).assertEqual(-1);
     });
   });
 }

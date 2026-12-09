@@ -63,6 +63,8 @@
  *   score            = (median || 2000) + sample + fail + jitter + ewma + host
  */
 
+import { FALLBACK_PROBE_URL, PRIMARY_PROBE_URL } from '../core/ProxyConstants';
+
 /** Two-tier topology. `NEAR` = JP/HK/TW/SG/KR; `FAR` = US/EU/other. */
 export enum PoolTier {
   NEAR = 'near',
@@ -225,7 +227,17 @@ export function resolveLastGoodInPool(lastGood: string, pool: Array<string>): st
  * tests may override individual fields without touching the controller.
  */
 export interface StickyHealthPolicy {
-  /** Dual-URL round-robin probe endpoints. */
+  /**
+   * Dual-URL round-robin probe endpoints.
+   *
+   * `primaryUrl` is the REAL `muse.ai` Meta-edge probe (`favicon.ico`, HEAD
+   * 200, no redirect). mihomo's `/delay` is called without `expected=`, so
+   * ANY HTTP response is alive and the delay is the true TCP + TLS + HTTP
+   * TTFB to the exact edge the app browses — the dominant controllable
+   * variable in Level-2/3 menu latency. `secondaryUrl` is the neutral
+   * `generate_204` fallback used whenever the Meta probe fails, so a muse.ai
+   * edge hiccup never masquerades as a dead transit node.
+   */
   primaryUrl: string;
   secondaryUrl: string;
   /** Rolling sample window (seconds) and hard history cap. */
@@ -306,8 +318,8 @@ export interface StickyHealthPolicy {
 
 /** Default policy = OpenWrt v3.1 mobile adaptation. */
 export const DEFAULT_MOBILE_STICKY_POLICY: StickyHealthPolicy = {
-  primaryUrl: 'https://cp.cloudflare.com/generate_204',
-  secondaryUrl: 'https://www.google.com/generate_204',
+  primaryUrl: PRIMARY_PROBE_URL,
+  secondaryUrl: FALLBACK_PROBE_URL,
   windowSec: 1800,
   historyMax: 40,
   activeFailRounds: 3,

@@ -4,8 +4,30 @@
  * All ports / URLs / timeouts live here so no module hardcodes them.
  */
 
-/** Primary connectivity probe (status 204, no body, CDN-fronted globally). */
-export const PRIMARY_PROBE_URL: string = 'https://cp.cloudflare.com/generate_204';
+/**
+ * Primary connectivity probe: a REAL request to `muse.ai`'s Meta edge.
+ *
+ * `favicon.ico` is a tiny static asset that answers HEAD 200 without a
+ * redirect, so probing it through mihomo's `/proxies/<name>/delay?url=...`
+ * (called WITHOUT `expected=`; any HTTP response then counts as alive)
+ * measures the exact TCP + TLS + HTTP TTFB of the path the app actually
+ * browses. `iter30c_muse_l2_l3_latency_profile.md` proved this TTFB is the
+ * #1 controllable variable in muse.ai Level-2/3 menu latency (350-770 ms
+ * normal, 3.6-5.8 s on badly-peered transit routes), so ranking candidates on
+ * the real Meta edge avoids the slow-peering nodes that Google/Cloudflare
+ * probes cannot see.
+ */
+export const PRIMARY_PROBE_URL: string = 'https://muse.ai/favicon.ico';
+
+/**
+ * Fast neutral fallback probe (`generate_204`, no body, globally CDN-fronted).
+ *
+ * Used whenever the muse.ai primary probe fails (edge hiccup, rate limit,
+ * blocked route). Keeps auto-select and sticky health ranking fail-closed on
+ * an independent endpoint instead of treating a Meta-edge wobble as a dead
+ * transit node.
+ */
+export const FALLBACK_PROBE_URL: string = 'https://www.gstatic.com/generate_204';
 
 /** Per-probe timeout in milliseconds. */
 export const PROBE_TIMEOUT_MS: number = 4000;
