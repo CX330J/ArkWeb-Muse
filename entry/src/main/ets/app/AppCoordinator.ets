@@ -48,6 +48,7 @@ import {
   LandingExitConfig,
   LandingProtocol,
   NodeFilterConfig,
+  PoolReplenishResult,
   ProxyMode,
   ProxyNode,
   ProxyRuntimeState,
@@ -1984,8 +1985,89 @@ export class AppCoordinator {
     this.publish();
     CoreServices.logger.info(TAG, 'batch ping start: ' + names.length.toString() + ' targets');
     const collector: DelayBatchCollector = new DelayBatchCollector(BATCH_PING_CONCURRENCY);
+    let replenishHandled: boolean = false;
+    // iter31g: `batchTesting` stays held across the replenish pass too. The
+    // replenish can hot-reload the kernel for several seconds; releasing the
+    // guard before it finishes would let a second 全部测速 tap overlap it.
     try {
-      await runBoundedBatch<string>(names, BATCH_PING_CONCURRENCY,
+      try {
+        await runBoundedBatch<string>(names, BATCH_PING_CONCURRENCY,
+          async (nodeName: string, index: number): Promise<void> => {
+            let delay: number = -1;
+            try {
+              delay = await this.proxyManager.pingNode(nodeName);
+            } catch (err) {
+              delay = -1;
+            }
+            this.proxyManager.syncDelayFromExternalProbe(nodeName, delay);
+            if (collector.record(nodeName, delay)) {
+              // Update the live caption BEFORE the flush publish so the UI
+              // never renders a stale `(x/60)` progress line.
+              this.batchTestStatusText = '正在测速 (' + collector.completedCount().toString()
+                + '/' + names.length.toString() + ')…';
+              this.flushPingBatch(collector);
+            }
+          });
+        // Final flush of any partial batch (targets not a multiple of 6).
+        if (collector.hasPending()) {
+          this.flushPingBatch(collector);
+        }
+      } finally {
+        const aliveCount: number = this.countAliveNodes(names);
+        this.batchTestStatusText = '最近测速：' + aliveCount.toString() + ' / '
+          + names.length.toString() + ' 可用';
+        this.publish();
+        CoreServices.logger.info(TAG, 'batch ping complete: ' + aliveCount.toString()
+          + '/' + names.length.toString() + ' alive');
+      }
+      // iter31g: a finished pass is the natural point to evict confirmed-dead
+      // chained slots and admit fresh spares. Opportunistic — a replenish
+      // failure must never turn a successful speed-test pass into an error.
+      replenishHandled = await this.replenishChainedPoolAfterBatchPass();
+    } finally {
+      this.batchTesting = false;
+      this.publish();
+    }
+    if (!replenishHandled) {
+      this.toast(this.batchTestStatusText);
+    }
+  }
+
+  /**
+   * iter31g: auto-replenish the 60-slot chained pool after a 全部测速 pass.
+   *
+   * Only runs while the runtime is genuinely RUNNING in CHAINED mode. When the
+   * manager admits replacement chains, the fresh members must not linger as
+   * 未测速 rows: they are probed immediately (same bounded-concurrency engine
+   * as the pass) so their real latencies light up in the node list. Returns
+   * true when a richer toast was already shown (the caller's plain summary
+   * toast is then suppressed).
+   */
+  private async replenishChainedPoolAfterBatchPass(): Promise<boolean> {
+    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING ||
+      this.proxySnapshot.mode !== ProxyMode.CHAINED) {
+      return false;
+    }
+    let rep: PoolReplenishResult | null = null;
+    try {
+      rep = await this.proxyManager.replenishDepletedChainedPool();
+    } catch (err) {
+      return false;
+    }
+    if (rep === null || !rep.replenished || rep.newlyAddedChains.length === 0) {
+      return false;
+    }
+    const result: PoolReplenishResult = rep;
+    // The replacements are live pool members already: refresh FIRST so their
+    // plain rows immediately join `chainedEligibleNames` (pool bar + badges).
+    this.refreshProxyData();
+    this.publish();
+    const added: Array<string> = result.newlyAddedChains;
+    this.batchTestStatusText = '正在测速新补充节点…';
+    this.publish();
+    let aliveNew: number = 0;
+    try {
+      await runBoundedBatch<string>(added, BATCH_PING_CONCURRENCY,
         async (nodeName: string, index: number): Promise<void> => {
           let delay: number = -1;
           try {
@@ -1994,28 +2076,34 @@ export class AppCoordinator {
             delay = -1;
           }
           this.proxyManager.syncDelayFromExternalProbe(nodeName, delay);
-          if (collector.record(nodeName, delay)) {
-            // Update the live caption BEFORE the flush publish so the UI
-            // never renders a stale `(x/60)` progress line.
-            this.batchTestStatusText = '正在测速 (' + collector.completedCount().toString()
-              + '/' + names.length.toString() + ')…';
-            this.flushPingBatch(collector);
+          if (delay > 0) {
+            aliveNew++;
           }
         });
-      // Final flush of any partial batch (targets not a multiple of 6).
-      if (collector.hasPending()) {
-        this.flushPingBatch(collector);
-      }
+    } catch (err) {
+      // Every per-node failure is already folded into a -1 sample; a rejected
+      // batch engine must not bubble out of an opportunistic replenish.
     } finally {
-      const aliveCount: number = this.countAliveNodes(names);
-      this.batchTestStatusText = '最近测速：' + aliveCount.toString() + ' / '
-        + names.length.toString() + ' 可用';
-      this.batchTesting = false;
+      // Mirror the fresh chain samples onto the plain rows before counting the
+      // live pool (every pool member carries a sample from this pass or now).
+      this.refreshProxyData();
+      let aliveAfter: number = this.countAliveNodes(this.chainedEligibleNames);
+      if (this.chainedEligibleNames.length === 0) {
+        aliveAfter = result.aliveBefore + aliveNew;
+      }
+      if (aliveAfter > result.poolSize) {
+        aliveAfter = result.poolSize;
+      }
+      this.batchTestStatusText = '已自动替换 ' + result.replacedCount.toString()
+        + ' 个失效节点，当前可用 ' + aliveAfter.toString() + '/'
+        + result.poolSize.toString();
       this.publish();
-      CoreServices.logger.info(TAG, 'batch ping complete: ' + aliveCount.toString()
-        + '/' + names.length.toString() + ' alive');
+      CoreServices.logger.info(TAG, 'pool replenish after batch: replaced='
+        + result.replacedCount.toString() + ' alive=' + aliveAfter.toString()
+        + '/' + result.poolSize.toString());
     }
     this.toast(this.batchTestStatusText);
+    return true;
   }
 
   /** Merge one batch of probe delays into `nodes` and publish once. */
