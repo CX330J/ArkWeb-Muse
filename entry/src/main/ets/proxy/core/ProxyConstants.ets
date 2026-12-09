@@ -29,8 +29,16 @@ export const PRIMARY_PROBE_URL: string = 'https://muse.ai/favicon.ico';
  */
 export const FALLBACK_PROBE_URL: string = 'https://www.gstatic.com/generate_204';
 
-/** Per-probe timeout in milliseconds. */
-export const PROBE_TIMEOUT_MS: number = 4000;
+/**
+ * Per-probe timeout in milliseconds.
+ *
+ * iter31 cold-start profiling measured concurrent 2-hop chained `/delay`
+ * probes against the Meta edge: a 4000 ms budget reported 0/48 chains alive
+ * (residential dial + TLS + Meta TTFB routinely exceeds 4 s under a burst)
+ * while 6000 ms recovered 38/48. The wider budget is required for accurate
+ * batch speed tests; dead chains still fail closed at the same value.
+ */
+export const PROBE_TIMEOUT_MS: number = 6000;
 
 /** Default local mixed (HTTP + SOCKS5) inbound port of the mihomo core. */
 export const DEFAULT_MIXED_PORT: number = 17890;

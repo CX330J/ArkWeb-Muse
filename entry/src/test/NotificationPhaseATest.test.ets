@@ -43,11 +43,14 @@ import {
 import {
   applyDelaysToNodes,
   BATCH_PING_CONCURRENCY,
+  countPositiveDelays,
   DelayBatchCollector,
+  formatBatchPingSummary,
   NotificationProfileResolution,
   resolveNotificationTargetProfile,
   runBoundedBatch
 } from '../main/ets/app/CoordinatorHelpers';
+import { PROBE_TIMEOUT_MS } from '../main/ets/proxy/core/ProxyConstants';
 import {
   ProxyNode,
   ProxySnapshot,
@@ -871,8 +874,8 @@ export default function notificationPhaseATest() {
       const counter: BatchCounter = new BatchCounter();
       await runBoundedBatch<string>(items, BATCH_PING_CONCURRENCY,
         delayedBatchWorker(counter, -1));
-      // Never more than 6 in flight, and the pool actually saturates it.
-      expect(BATCH_PING_CONCURRENCY).assertEqual(6);
+      // Never more than 4 in flight, and the pool actually saturates it.
+      expect(BATCH_PING_CONCURRENCY).assertEqual(4);
       expect(counter.maxInFlight <= BATCH_PING_CONCURRENCY).assertTrue();
       expect(counter.maxInFlight).assertEqual(BATCH_PING_CONCURRENCY);
       expect(counter.handled).assertEqual(items.length);
@@ -909,6 +912,13 @@ export default function notificationPhaseATest() {
         calls++;
       });
       expect(calls).assertEqual(1);
+    });
+
+    it('batchPingUsesEmpiricalTwoHopBudget', 0, () => {
+      // iter31 cold-start profile: 4-way concurrency + a 6 s per-probe budget
+      // recovered 38/48 concurrent 2-hop chains (4000 ms measured 0/48).
+      expect(PROBE_TIMEOUT_MS).assertEqual(6000);
+      expect(BATCH_PING_CONCURRENCY).assertEqual(4);
     });
 
     // ---------- CoordinatorHelpers: DelayBatchCollector ----------
@@ -967,6 +977,35 @@ export default function notificationPhaseATest() {
       const next: Array<ProxyNode> = applyDelaysToNodes(originals, new Map<string, number>());
       expect(next.length).assertEqual(1);
       expect(next[0] === originals[0]).assertTrue();
+    });
+
+    // ---------- iter34a: chained batch summary counts OUTCOMES ----------
+
+    it('batchSummaryCountsProbeOutcomesNotNodeNames', 0, () => {
+      // CHAINED batch targets are structured `落地出口 | 机场 | 标签` names,
+      // while the rendered rows carry PLAIN names. Re-counting the targets
+      // against the plain rows matched zero nodes and pinned the caption at
+      // `最近测速：0 / 49 可用` even when dozens of chains probed alive.
+      const plainRows: Array<ProxyNode> = [
+        makeProxyNode('V-TW 01', 0, true),
+        makeProxyNode('V-TW 02', 0, true)
+      ];
+      const chainDelays: Map<string, number> = new Map<string, number>();
+      chainDelays.set('203.0.113.7 | example-airport | V-TW 01', 120);
+      chainDelays.set('203.0.113.7 | example-airport | V-TW 02', -1);
+      const merged: Array<ProxyNode> = applyDelaysToNodes(plainRows, chainDelays);
+      // Structured chain names never equal a plain ProxyNode.name: the direct
+      // merge is a documented no-op (refreshProxyData's mirror owns this path).
+      expect(merged[0] === plainRows[0]).assertTrue();
+      expect(merged[1] === plainRows[1]).assertTrue();
+      // The summary is derived from the probe results themselves instead.
+      const probeResults: Array<number> = [120, -1, 0, 88, 45];
+      expect(countPositiveDelays(probeResults)).assertEqual(3);
+      expect(formatBatchPingSummary(3, 5)).assertEqual('最近测速：3 / 5 可用');
+      expect(formatBatchPingSummary(35, 49)).assertEqual('最近测速：35 / 49 可用');
+      // A genuinely dead pass still reports 0 — the fix only removes the
+      // name-mismatch false zero.
+      expect(formatBatchPingSummary(0, 49)).assertEqual('最近测速：0 / 49 可用');
     });
 
     // ---------- CoordinatorHelpers: resolveNotificationTargetProfile ----------

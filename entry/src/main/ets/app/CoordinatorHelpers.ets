@@ -10,6 +10,8 @@
  *     per-item error isolation (one failed item never aborts its siblings);
  *   - DelayBatchCollector: accumulates probe results and reports when a
  *     batch flush is due (every N completions);
+ *   - countPositiveDelays / formatBatchPingSummary: outcome-based batch-ping
+ *     alive counting (chain probe names never match plain node rows);
  *   - applyDelaysToNodes: one-pass immutable merge of probe delays into the
  *     node array (only changed nodes are cloned);
  *   - resolveNotificationTargetProfile: pure click-through resolution
@@ -28,8 +30,14 @@ import {
 } from '../contracts/ProxyContracts';
 import { MuseAccountProfile } from '../contracts/ProfileContracts';
 
-/** Worker-pool width for batch ping (6 concurrent probes). */
-export const BATCH_PING_CONCURRENCY: number = 6;
+/**
+ * Worker-pool width for batch ping.
+ *
+ * iter31 cold-start profiling proved 2-hop residential chains saturate at
+ * 4 concurrent `/delay` probes: wider waves pile Meta-edge rate limiting onto
+ * the same residential transit and turn healthy chains into false timeouts.
+ */
+export const BATCH_PING_CONCURRENCY: number = 4;
 
 /** Shared cursor for the bounded worker pool (ArkTS-safe mutable state). */
 class BatchCursor {
@@ -75,6 +83,35 @@ export async function runBoundedBatch<T>(items: Array<T>, concurrency: number,
     workers.push(runBatchWorker(items, worker, state));
   }
   await Promise.all(workers);
+}
+
+/**
+ * Counts strictly-positive probe outcomes (`-1` timeout / `0` normalized
+ * timeout are dead). The count is derived from the PROBE RESULTS themselves,
+ * never from re-resolving the probed names against the rendered node list.
+ *
+ * This is the iter34a `最近测速：0 / 49 可用` fix: in CHAINED mode the batch
+ * targets are structured chain names (`落地出口 | 机场 | 标签`) while
+ * `this.nodes` holds PLAIN names, so any name-based recount matched ZERO rows
+ * even when dozens of chains probed alive.
+ */
+export function countPositiveDelays(delays: Array<number>): number {
+  let alive: number = 0;
+  for (let i = 0; i < delays.length; i++) {
+    if (delays[i] > 0) {
+      alive++;
+    }
+  }
+  return alive;
+}
+
+/**
+ * User-facing `全部测速` summary line. `aliveCount` must come from
+ * `countPositiveDelays()` (outcomes), not from node-name matching.
+ */
+export function formatBatchPingSummary(aliveCount: number, totalCount: number): string {
+  const alive: number = aliveCount > 0 ? aliveCount : 0;
+  return '最近测速：' + alive.toString() + ' / ' + totalCount.toString() + ' 可用';
 }
 
 /**

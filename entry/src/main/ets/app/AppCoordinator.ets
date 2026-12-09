@@ -166,7 +166,9 @@ import {
   ChainSecretField,
   ChainSecretSavePlan,
   copyProxyNode,
+  countPositiveDelays,
   DelayBatchCollector,
+  formatBatchPingSummary,
   isChainedProbeEligible,
   ManualProxyRequirement,
   normalizeLandingUsername,
@@ -1985,6 +1987,11 @@ export class AppCoordinator {
     this.publish();
     CoreServices.logger.info(TAG, 'batch ping start: ' + names.length.toString() + ' targets');
     const collector: DelayBatchCollector = new DelayBatchCollector(BATCH_PING_CONCURRENCY);
+    // iter34a: the summary MUST be derived from the probe OUTCOMES. In CHAINED
+    // mode `names` are structured chain names while `this.nodes` holds plain
+    // names, so any name-based recount (findNodeByName) matched zero rows and
+    // pinned the caption at `0 / 49 可用` even when dozens probed alive.
+    const probeResults: Array<number> = [];
     let replenishHandled: boolean = false;
     // iter31g: `batchTesting` stays held across the replenish pass too. The
     // replenish can hot-reload the kernel for several seconds; releasing the
@@ -1999,6 +2006,9 @@ export class AppCoordinator {
             } catch (err) {
               delay = -1;
             }
+            // Count the outcome BEFORE any mirroring/publishing work so a
+            // failed sync can never drop a completed probe from the summary.
+            probeResults.push(delay);
             this.proxyManager.syncDelayFromExternalProbe(nodeName, delay);
             if (collector.record(nodeName, delay)) {
               // Update the live caption BEFORE the flush publish so the UI
@@ -2008,14 +2018,19 @@ export class AppCoordinator {
               this.flushPingBatch(collector);
             }
           });
-        // Final flush of any partial batch (targets not a multiple of 6).
+        // Final flush of any partial batch (targets not a multiple of the
+        // worker-pool width).
         if (collector.hasPending()) {
           this.flushPingBatch(collector);
         }
       } finally {
-        const aliveCount: number = this.countAliveNodes(names);
-        this.batchTestStatusText = '最近测速：' + aliveCount.toString() + ' / '
-          + names.length.toString() + ' 可用';
+        // Re-project the manager's measured delays onto the plain rows BEFORE
+        // the summary publish: refreshProxyData() mirrors every chain sample
+        // (positive or timeout) onto its matching ProxyNode.name, so the list
+        // and the caption always agree.
+        this.refreshProxyData();
+        const aliveCount: number = countPositiveDelays(probeResults);
+        this.batchTestStatusText = formatBatchPingSummary(aliveCount, names.length);
         this.publish();
         CoreServices.logger.info(TAG, 'batch ping complete: ' + aliveCount.toString()
           + '/' + names.length.toString() + ' alive');
@@ -2112,7 +2127,13 @@ export class AppCoordinator {
     if (delays.size === 0) {
       return;
     }
+    // STANDARD mode keys are plain node names, so the direct merge paints the
+    // batch immediately. In CHAINED mode the keys are structured chain names
+    // that can never equal a plain ProxyNode.name; refreshProxyData() re-
+    // projects the manager's mirrored measured-delay map (chain sample →
+    // plain row) so those rows light up live as each batch finishes.
     this.nodes = applyDelaysToNodes(this.nodes, delays);
+    this.refreshProxyData();
     this.publish();
   }
 

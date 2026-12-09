@@ -60,6 +60,7 @@ import {
   DEFAULT_CONTROLLER_PORT,
   DEFAULT_MIXED_PORT,
   DEFAULT_CANDIDATE_POOL_SIZE,
+  FALLBACK_PROBE_URL,
   PRIMARY_PROBE_URL,
   PROBE_TIMEOUT_MS
 } from './ProxyConstants';
@@ -2533,6 +2534,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // the plain name first would report a meaningless airport latency.
     let delay: number = -1;
     let measuredName: string = name;
+    let probed: boolean = false;
     const plainInChained: boolean = this.mode === ProxyMode.CHAINED &&
       this.state === ProxyRuntimeState.RUNNING &&
       parseStructuredName(name).role === 'plain';
@@ -2545,14 +2547,24 @@ export class ProxyManagerImpl implements IProxyManager {
       if (parsedChain !== null && parsedChain.role === 'landing' && chainName !== name) {
         delay = await this.probeDelay(chainName);
         measuredName = chainName;
+        probed = true;
       }
     } else {
       delay = await this.probeDelay(name);
+      probed = true;
+    }
+    // iter34a: during a 49-node burst the Meta edge can time out or rate-limit
+    // the PRIMARY probe even when the chain itself is healthy. When the local
+    // controller answered (`delay !== STICKY_PROBE_OFFLINE`) retry ONCE on the
+    // neutral gstatic endpoint before recording a timeout. A controller-offline
+    // result is not a node verdict and must never trigger a retry.
+    if (probed && delay <= 0 && delay !== STICKY_PROBE_OFFLINE) {
+      delay = await this.probeDelay(measuredName, FALLBACK_PROBE_URL, PROBE_TIMEOUT_MS);
     }
     this.recordMeasuredDelay(measuredName, delay);
-    if (measuredName !== name && delay > 0) {
-      // Light up the tapped plain row immediately (getMeasuredDelays mirrors
-      // chain samples onto plain names as well).
+    if (measuredName !== name) {
+      // Mirror the verdict — positive AND timeout — onto the tapped plain row
+      // so it never keeps a stale sample the user did not just measure.
       this.recordMeasuredDelay(name, delay);
     }
     return delay > 0 ? delay : -1;
