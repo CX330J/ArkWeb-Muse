@@ -883,6 +883,51 @@ export function isStrictLandingChainName(raw: string): boolean {
 }
 
 /**
+ * Decision for the pipelined remembered-route fast gate (iter35a).
+ *
+ * A returning cold boot can open the fail-closed ArkWeb gate IMMEDIATELY —
+ * before the ~2.1 s verified 2-hop probe — when ALL of the following hold:
+ *  - ArkWeb is already locked to `127.0.0.1:<mixedPort>` (`webProxyApplied`)
+ *    and the mihomo kernel answered `/version` (`kernelReady`), so no socket
+ *    can ever escape directly while the gate is open;
+ *  - the route a REAL probe verified last session (`lastGoodNode`, already
+ *    resolved against the live pool by `resolveLastGoodInPool`) is still a
+ *    live pool member — a renamed landing prefix is tolerated, a vanished
+ *    route is not;
+ *  - the route is not a builtin target (`DIRECT` / `REJECT` / …);
+ *  - CHAINED mode requires a strict 2-hop landing chain name — NEVER a plain
+ *    1-hop airport name, a transit-only name, `DIRECT` or any builtin. The
+ *    exit group is DIRECT-free by construction, so even a dead remembered
+ *    chain can only fail closed, never leak.
+ *
+ * DIRECT mode never pipelines (there is no proxy leg to verify). The focused
+ * verified race still runs in the background; if EVERY candidate fails it
+ * closes the gate exactly like the synchronous path.
+ */
+export function canUsePipelinedRememberedBoot(mode: ProxyMode,
+  rememberedChain: string, livePool: Array<string>, webProxyApplied: boolean,
+  kernelReady: boolean): boolean {
+  if (!webProxyApplied || !kernelReady) {
+    return false;
+  }
+  if (rememberedChain.length === 0 || livePool.indexOf(rememberedChain) < 0) {
+    return false;
+  }
+  if (isBuiltinProxyName(rememberedChain)) {
+    return false;
+  }
+  if (mode === ProxyMode.DIRECT) {
+    return false;
+  }
+  if (mode === ProxyMode.CHAINED) {
+    // STRICT 2-hop invariant: a plain 1-hop airport name or a transit-only
+    // name must never be trusted by the fast gate.
+    return isStrictLandingChainName(rememberedChain);
+  }
+  return true;
+}
+
+/**
  * Decision for a user-tapped preferred (池外) chain whose post-rebuild probe
  * came back dead/timed-out.
  */
@@ -4031,18 +4076,35 @@ export class ProxyManagerImpl implements IProxyManager {
     // VERIFY the exit BEFORE reporting success. `applyWebProxy` already points
     // ArkWeb at 127.0.0.1:<mixedPort>, so even the failure path below can never
     // leak a direct connection.
+    //
+    // PIPELINED REMEMBERED-ROUTE FAST GATE (iter35a): a returning cold boot
+    // whose persisted last-good route is a still-live strict 2-hop chain can
+    // open the fail-closed gate HERE — before the ~2.1 s verified probe — and
+    // let ArkWeb start its first page load while the SAME probe race runs
+    // concurrently in the background. The two serial 2-hop handshakes
+    // (boot verify + first page load) collapse into one overlapped pipeline.
+    // Every precondition is fail-closed (see canUsePipelinedRememberedBoot);
+    // anything else falls straight into the original synchronous race.
     const verifyStartedAt: number = Date.now();
-    const verified: boolean = await this.verifyAndSelectInitialExit(generation);
-    const verifyMs: number = Date.now() - verifyStartedAt;
+    const fastGate: boolean = await this.tryPipelinedRememberedBoot(generation);
+    let verifyMs: number = Date.now() - verifyStartedAt;
+    let verified: boolean = fastGate;
+    if (!fastGate) {
+      verified = await this.verifyAndSelectInitialExit(generation);
+      verifyMs = Date.now() - verifyStartedAt;
+    }
     // Single-line boot telemetry: phase durations plus the numeric slot-0 and
     // probe-wall markers only (no node names, URLs or secrets), so a slow boot
     // can be diagnosed from one log line and v8 benchmarks prove the head
     // start. `probeWall` exposes the REAL 2-hop dial cost that mihomo's
     // `unified-delay` under-reports (~300 ms reported vs 1.45-2.20 s real).
+    // `fastGate=1` marks a pipelined boot (gate opened on the remembered
+    // route; verification still running in the background).
     this.logInfo('boot timing: config=' + configMs.toString() + 'ms kernel=' +
       kernelMs.toString() + 'ms ready=' + readyMs.toString() + 'ms webProxy=' +
       webProxyMs.toString() + 'ms verify=' + verifyMs.toString() + 'ms probeWall=' +
-      this.lastBootProbeWallMs.toString() + 'ms total=' +
+      this.lastBootProbeWallMs.toString() + 'ms fastGate=' +
+      (fastGate ? '1' : '0') + ' total=' +
       (Date.now() - bootStartedAt).toString() + 'ms slot0=' +
       (this.lastBootSlot0Hit ? '1' : '0'));
     if (generation !== this.lifecycleGeneration) {
@@ -4052,9 +4114,13 @@ export class ProxyManagerImpl implements IProxyManager {
       this.snapshot.verifiedExitReady = true;
       this.snapshot.gateReason = '';
       this.snapshot.lastError = '';
-      // The gate is OPEN: boot waves may have confirmed dead pool slots.
-      // Self-heal them in the background without touching boot latency.
-      this.schedulePostBootPoolReplenish(generation);
+      if (!fastGate) {
+        // The gate is OPEN: boot waves may have confirmed dead pool slots.
+        // Self-heal them in the background without touching boot latency.
+        // (The pipelined path schedules the SAME check from its background
+        // verification once the remembered route is confirmed alive.)
+        this.schedulePostBootPoolReplenish(generation);
+      }
       return { ok: true };
     }
     // Every candidate failed: stay fail-closed (kernel + web proxy still up so
@@ -4165,6 +4231,136 @@ export class ProxyManagerImpl implements IProxyManager {
     // caller keeps `verifiedExitReady = false` and publishes ERROR — the gate
     // never opens, never falls back to direct traffic, never to plain 1-hop.
     return verified;
+  }
+
+  /**
+   * PIPELINED REMEMBERED-ROUTE FAST GATE (iter35a).
+   *
+   * A returning cold boot already proved its route last session, and the
+   * config just written pins ArkWeb to 127.0.0.1:<mixedPort> with a
+   * DIRECT-free exit group (`disableNonProxyUDP=true`, mihomo listening), so
+   * the gate can open the moment `/version` answered and the web-proxy
+   * override resolved — collapsing the two serial 2-hop handshakes (the boot
+   * verification probe + ArkWeb's first page load) into ONE overlapped
+   * pipeline and removing the whole `verify` wait from the critical path.
+   *
+   * FAIL-CLOSED preconditions: DIRECT mode, an empty/vanished remembered
+   * route, a route outside the live pool, a builtin name, or (in CHAINED
+   * mode) a non-strict-2-hop name all fall through to the original
+   * synchronous race. The remembered route is PUT immediately, but the SAME
+   * focused probe race still runs in the background and closes the gate if
+   * every candidate fails.
+   *
+   * Returns true ONLY when the gate was opened and background verification
+   * was started; false means the caller must run `verifyAndSelectInitialExit`.
+   */
+  private async tryPipelinedRememberedBoot(generation: number): Promise<boolean> {
+    // Reuse the plan `prepareStickyRuntime()` just built (zero duplicate
+    // controller reads). A null cache (its build failed) is rebuilt here so
+    // the decision still sees the live pool; either way the cache is kept so
+    // the background race never re-fetches the same group documents.
+    let plan: AutoSelectPlan;
+    if (this.bootPlanCache !== null) {
+      plan = this.bootPlanCache;
+    } else {
+      plan = await this.buildAutoSelectPlan();
+    }
+    this.bootPlanCache = plan;
+    if (generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING) {
+      return false;
+    }
+    if (plan.targetGroup.length === 0) {
+      return false;
+    }
+    const remembered: string = resolveLastGoodInPool(
+      this.stickyHealth.getLastGoodNode(), plan.candidates);
+    // The kernel answered `/version` above and `webProxyPromise` resolved
+    // before this call, so both hard preconditions are true by construction.
+    if (!canUsePipelinedRememberedBoot(this.mode, remembered, plan.candidates,
+      true, true)) {
+      return false;
+    }
+    const exitGroup: string = this.snapshot.activeGroup;
+    const selectionPuts: Array<Promise<ControlResult>> = [
+      this.putSelection(plan.targetGroup, remembered)
+    ];
+    if (plan.targetGroup === GROUP_FALLBACK && exitGroup.length > 0 &&
+      exitGroup !== GROUP_FALLBACK) {
+      // Point the exit group at the fallback pool in the SAME RTT; the
+      // chained config already lists it, so this is only a re-assert.
+      selectionPuts.push(this.putSelection(exitGroup, GROUP_FALLBACK));
+    }
+    const putResults: Array<ControlResult> = await Promise.all(selectionPuts);
+    if (!putResults[0].ok || generation !== this.lifecycleGeneration) {
+      // The remembered selection was rejected (or a newer lifecycle owns the
+      // kernel): never open the gate on an unapplied route.
+      return false;
+    }
+    this.snapshot.activeNode = remembered;
+    this.snapshot.verifiedExitReady = true;
+    this.snapshot.gateReason = '';
+    this.snapshot.lastError = '';
+    this.lastBootSlot0Hit = true;
+    if (this.mode === ProxyMode.CHAINED) {
+      const front: string = resolveTransitNameForChain(remembered);
+      this.snapshot.attribution.activeChainName = remembered;
+      this.snapshot.attribution.activeFrontName = front.length > 0 ? front : remembered;
+    }
+    this.logInfo('pipelined boot: opening gate on remembered route before verification');
+    // Fire-and-forget: the focused probe race re-verifies the remembered
+    // route (and every fallback wave) while ArkWeb already loads its page.
+    this.verifyPipelinedBootInBackground(generation, remembered).catch(
+      (err: Object): void => {
+        this.logWarn('pipelined boot background verification failed: ' + this.errText(err));
+      });
+    return true;
+  }
+
+  /**
+   * Background half of the pipelined fast gate (iter35a).
+   *
+   * `tryPipelinedRememberedBoot()` opened the ArkWeb gate on the persisted
+   * last-good route; this runs the SAME bounded verified race the synchronous
+   * boot would have run, while the first page load is already in flight:
+   *  - success: `runAutoSelectInternal` has already re-selected, persisted
+   *    and published (switching to a VERIFIED replacement when the remembered
+   *    route turned out dead), so the gate stays open and the post-boot
+   *    dead-slot self-heal is scheduled exactly like the synchronous path;
+   *  - failure: FAIL CLOSED — close the gate (`verifiedExitReady = false`),
+   *    publish ERROR with the exact synchronous-path reason and let the kill
+   *    switch stop/blank the web host. Never direct, never a 1-hop chain.
+   */
+  private async verifyPipelinedBootInBackground(generation: number,
+    expectedNode: string): Promise<void> {
+    try {
+      const verified: boolean = await this.verifyAndSelectInitialExit(generation);
+      if (generation !== this.lifecycleGeneration ||
+        this.state !== ProxyRuntimeState.RUNNING) {
+        return;
+      }
+      if (verified) {
+        if (this.snapshot.activeNode !== expectedNode) {
+          this.logInfo('pipelined boot switched dead remembered route to verified replacement');
+        }
+        // The gate is OPEN on a freshly VERIFIED route: self-heal the dead
+        // pool slots the race just confirmed, exactly like the sync path.
+        this.schedulePostBootPoolReplenish(generation);
+        return;
+      }
+      // Every candidate failed (genuine outage / dead exit): fail closed NOW.
+      this.snapshot.verifiedExitReady = false;
+      this.snapshot.gateReason = '代理节点/链式出口测速均不可用，已阻止直连防泄露';
+      this.lastError = this.snapshot.gateReason;
+      this.snapshot.lastError = this.snapshot.gateReason;
+      this.publish(ProxyRuntimeState.ERROR);
+      this.logError('pipelined boot background verification failed; closing gate');
+    } finally {
+      // The fast gate returned while `busy` was still held; once this
+      // background pass has released `autoSelecting`, a deferred pool-change /
+      // automation evaluation can finally drain.
+      this.schedulePendingLifecycleDrain();
+    }
   }
 
   /**

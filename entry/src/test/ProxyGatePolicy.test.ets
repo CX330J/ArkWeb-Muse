@@ -26,6 +26,11 @@
  *  - extractPreseededFallbackChains: chained cold-boot group seeding is
  *    all-or-nothing — strict 2-hop landing chains only, never DIRECT/REJECT,
  *    plain 1-hop names, group references or junk.
+ *  - canUsePipelinedRememberedBoot: the pipelined remembered-route fast gate
+ *    opens the fail-closed ArkWeb gate BEFORE the boot probe when a persisted
+ *    strict 2-hop chain is still a live pool member, then verifies in the
+ *    background and fails closed if every candidate is dead. DIRECT mode,
+ *    plain 1-hop names and builtin targets never qualify.
  *
  * Pure logic only: no Kit API, no device, no network.
  *
@@ -55,6 +60,7 @@ import {
 } from '../main/ets/proxy/core/ProxyRecoveryPolicy';
 import {
   buildNodeLookupIndexes,
+  canUsePipelinedRememberedBoot,
   COLD_BOOT_VERIFY_MAX_RETRIES,
   COLD_BOOT_VERIFY_RETRY_BACKOFF_MS,
   COLD_BOOT_VERIFY_RETRY_BUDGET_MS,
@@ -690,6 +696,81 @@ export default function proxyGatePolicyTest() {
         // Each per-probe budget must still fit inside the whole-race cap.
         expect(boot.probeTimeoutMs < STARTUP_TOTAL_BUDGET_MS).assertTrue();
         expect(manual.probeTimeoutMs < STARTUP_TOTAL_BUDGET_MS).assertTrue();
+      });
+    });
+
+    // ------------------------------------------- pipelined remembered-route fast gate (Iteration 35A)
+
+    describe('pipelinedRememberedBootFastGate', () => {
+      const LANDING_CHAIN: string = 'Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended';
+      const UNNAMED_LANDING_CHAIN: string = '203.0.113.7 | 机场B | 🇭🇰 V-HK 01';
+      const LIVE_POOL: Array<string> = [
+        LANDING_CHAIN,
+        UNNAMED_LANDING_CHAIN,
+        'Webshare | example-airport | 🇭🇰香港01'
+      ];
+
+      it('opensTheGateForARememberedStrictLandingChain', 0, () => {
+        // Every fail-closed precondition met: ArkWeb is locked to the local
+        // mixed port, the kernel answered /version, and the route a REAL probe
+        // verified last session is still a live 2-hop landing chain.
+        expect(canUsePipelinedRememberedBoot(ProxyMode.CHAINED, LANDING_CHAIN, LIVE_POOL,
+          true, true)).assertTrue();
+        // An unnamed landing (the route mints the server IP as its role) is a
+        // strict landing chain too.
+        expect(canUsePipelinedRememberedBoot(ProxyMode.CHAINED, UNNAMED_LANDING_CHAIN,
+          LIVE_POOL, true, true)).assertTrue();
+        // STANDARD mode accepts a plain remembered node as long as it is a
+        // real live pool member (never DIRECT/REJECT).
+        expect(canUsePipelinedRememberedBoot(ProxyMode.STANDARD, '🇺🇸美国Trojan1',
+          ['🇺🇸美国Trojan1'], true, true)).assertTrue();
+      });
+
+      it('requiresTheWebProxyOverrideAndAReadyKernel', 0, () => {
+        // Without the ArkWeb override the gate must never open: it could leak.
+        expect(canUsePipelinedRememberedBoot(ProxyMode.CHAINED, LANDING_CHAIN, LIVE_POOL,
+          false, true)).assertFalse();
+        // A kernel that never answered /version cannot route anything.
+        expect(canUsePipelinedRememberedBoot(ProxyMode.CHAINED, LANDING_CHAIN, LIVE_POOL,
+          true, false)).assertFalse();
+        expect(canUsePipelinedRememberedBoot(ProxyMode.CHAINED, LANDING_CHAIN, LIVE_POOL,
+          false, false)).assertFalse();
+      });
+
+      it('chainedModeRejectsPlainOneHopAndBuiltinNames', 0, () => {
+        // Strict 2-hop invariant: a plain 1-hop airport name, a transit-only
+        // name, DIRECT or any builtin target must NEVER open the fast gate.
+        const mixedPool: Array<string> = [
+          '🇺🇸美国Trojan1',
+          '前置 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended',
+          'DIRECT'
+        ];
+        expect(canUsePipelinedRememberedBoot(ProxyMode.CHAINED, '🇺🇸美国Trojan1',
+          mixedPool, true, true)).assertFalse();
+        expect(canUsePipelinedRememberedBoot(ProxyMode.CHAINED,
+          '前置 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended', mixedPool, true, true)).assertFalse();
+        expect(canUsePipelinedRememberedBoot(ProxyMode.CHAINED, 'DIRECT', mixedPool,
+          true, true)).assertFalse();
+        // Builtin names fail even when someone puts them in the pool.
+        expect(canUsePipelinedRememberedBoot(ProxyMode.CHAINED, 'REJECT', ['REJECT'],
+          true, true)).assertFalse();
+      });
+
+      it('rejectsAnEmptyOrStaleRememberedRoute', 0, () => {
+        // Fresh install: no route has ever been proven.
+        expect(canUsePipelinedRememberedBoot(ProxyMode.CHAINED, '', LIVE_POOL, true, true))
+          .assertFalse();
+        // The remembered route is no longer part of the live pool.
+        expect(canUsePipelinedRememberedBoot(ProxyMode.CHAINED,
+          'Webshare | gone | 🇯🇵 removed', LIVE_POOL, true, true)).assertFalse();
+        expect(canUsePipelinedRememberedBoot(ProxyMode.CHAINED, LANDING_CHAIN, [],
+          true, true)).assertFalse();
+      });
+
+      it('directModeAlwaysFailsClosed', 0, () => {
+        // An intentional DIRECT runtime has no proxy leg to pipeline.
+        expect(canUsePipelinedRememberedBoot(ProxyMode.DIRECT, LANDING_CHAIN, LIVE_POOL,
+          true, true)).assertFalse();
       });
     });
 
