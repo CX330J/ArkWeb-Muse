@@ -18,15 +18,22 @@
 import { describe, it, expect } from '@ohos/hypium';
 import { IPreferencesStore, ISecureVault } from '../main/ets/contracts/CoreContracts';
 import {
+  ProxyGroup,
   ProxyMode,
   ProxyNode,
   ProxyRuntimeState,
+  RegionTier,
   SubscriptionRecord
 } from '../main/ets/contracts/ProxyContracts';
 import {
+  PARSED_CACHE_SCHEMA_VERSION,
+  ParsedSubscriptionCacheEnvelope,
   Subscriptions,
   SubscriptionOpResult,
-  redactUrlSecrets
+  computeSubscriptionYamlFingerprint,
+  redactUrlSecrets,
+  serializeParsedSubscriptionCache,
+  tryDeserializeParsedSubscriptionCache
 } from '../main/ets/proxy/subscription/Subscriptions';
 import { ParsedSubscriptionData } from '../main/ets/proxy/subscription/SubscriptionLoader';
 import {
@@ -157,6 +164,72 @@ function findRecord(records: Array<SubscriptionRecord>, id: string): Subscriptio
 
 function addedId(result: SubscriptionOpResult): string {
   return result.record !== undefined ? result.record.id : '';
+}
+
+/** Raw normalized YAML that the sample parsed data claims to come from. */
+const SAMPLE_YAML: string = 'proxies:\n' +
+  '  - name: "🇺🇸 US 01"\n' +
+  '    type: vless\n' +
+  '    server: us1.alpha.test\n' +
+  '    port: 443\n' +
+  'proxy-groups:\n' +
+  '  - name: "机场A"\n' +
+  '    type: select\n' +
+  '    proxies:\n' +
+  '      - "🇺🇸 US 01"\n' +
+  'rules:\n' +
+  '  - MATCH,机场A\n';
+
+/** Deterministic parsed fixture exercising every optional ProxyNode field. */
+function sampleParsedData(): ParsedSubscriptionData {
+  const usNode: ProxyNode = {
+    name: '🇺🇸 US 01',
+    type: 'vless',
+    server: 'us1.alpha.test',
+    port: 443,
+    lines: [
+      '- name: "🇺🇸 US 01"',
+      '  type: vless',
+      '  server: us1.alpha.test',
+      '  port: 443'
+    ],
+    airport: '机场A',
+    regionCode: 'US',
+    regionLabel: '美国',
+    regionTier: RegionTier.UNITED_STATES,
+    multiplier: 1.5,
+    ispTag: 'ISP-A',
+    isNativeTag: true,
+    delayMs: -1,
+    alive: false
+  };
+  const jpNode: ProxyNode = {
+    name: '🇯🇵 JP 01',
+    type: 'trojan',
+    server: 'jp1.beta.test',
+    port: 8443,
+    lines: ['- name: "🇯🇵 JP 01"', '  type: trojan'],
+    airport: '机场B',
+    regionCode: 'JP',
+    regionLabel: '日本',
+    regionTier: RegionTier.JAPAN,
+    isNativeTag: false,
+    delayMs: 42,
+    alive: true
+  };
+  const group: ProxyGroup = {
+    name: '机场A',
+    type: 'select',
+    members: ['🇺🇸 US 01'],
+    now: '🇺🇸 US 01'
+  };
+  const data: ParsedSubscriptionData = {
+    proxies: [usNode, jpNode],
+    groups: [group],
+    ruleProviders: ['  - name: ads'],
+    rules: ['DOMAIN-SUFFIX,example.test,机场A', 'MATCH,机场A']
+  };
+  return data;
 }
 
 /** Wire a manager + subscriptions over one shared MemoryPrefs. */
@@ -457,6 +530,135 @@ export default function subscriptionModePoolTest() {
       // Re-enabling restores the pool without any network access.
       await fixture.manager.setSubscriptionEnabled(id, true);
       expect(fixture.manager.getLoadedNodes().length).assertEqual(1);
+    });
+  });
+
+  // ------------------------------------------------------------------------
+  // Iter 35B — parsed subscription JSON disk cache (pure helpers, no I/O).
+  // ------------------------------------------------------------------------
+  describe('subscriptionParsedCache', () => {
+
+    it('serializeDeserializeRoundTripsExactParsedData', 0, () => {
+      const data: ParsedSubscriptionData = sampleParsedData();
+      const json: string = serializeParsedSubscriptionCache(SAMPLE_YAML, data);
+      // Envelope is schema-versioned and carries the YAML fingerprint.
+      expect(json.indexOf('"version":' + PARSED_CACHE_SCHEMA_VERSION.toString()) >= 0)
+        .assertTrue();
+      expect(json.indexOf(computeSubscriptionYamlFingerprint(SAMPLE_YAML)) >= 0).assertTrue();
+
+      const restored: ParsedSubscriptionData | null =
+        tryDeserializeParsedSubscriptionCache(json, SAMPLE_YAML);
+      expect(restored !== null).assertTrue();
+      // Proxies: every scalar, the preserved raw block lines and the
+      // optional enrichment fields all survive the JSON round-trip.
+      expect(restored!.proxies.length).assertEqual(2);
+      expect(restored!.proxies[0].name).assertEqual('🇺🇸 US 01');
+      expect(restored!.proxies[0].type).assertEqual('vless');
+      expect(restored!.proxies[0].server).assertEqual('us1.alpha.test');
+      expect(restored!.proxies[0].port).assertEqual(443);
+      expect(restored!.proxies[0].lines.length).assertEqual(4);
+      expect(restored!.proxies[0].lines[1]).assertEqual('  type: vless');
+      expect(restored!.proxies[0].airport).assertEqual('机场A');
+      expect(restored!.proxies[0].regionCode).assertEqual('US');
+      expect(restored!.proxies[0].regionLabel).assertEqual('美国');
+      expect(restored!.proxies[0].regionTier).assertEqual(RegionTier.UNITED_STATES);
+      expect(restored!.proxies[0].isNativeTag).assertTrue();
+      expect(restored!.proxies[0].delayMs).assertEqual(-1);
+      expect(restored!.proxies[0].alive).assertFalse();
+      const multiplier: number | undefined = restored!.proxies[0].multiplier;
+      expect(multiplier !== undefined).assertTrue();
+      expect(multiplier as number).assertEqual(1.5);
+      const ispTag: string | undefined = restored!.proxies[0].ispTag;
+      expect(ispTag !== undefined).assertTrue();
+      expect(ispTag as string).assertEqual('ISP-A');
+      // Absent optionals stay absent (never resurrected as defaults).
+      expect(restored!.proxies[1].multiplier === undefined).assertTrue();
+      expect(restored!.proxies[1].ispTag === undefined).assertTrue();
+      expect(restored!.proxies[1].port).assertEqual(8443);
+      expect(restored!.proxies[1].regionTier).assertEqual(RegionTier.JAPAN);
+      expect(restored!.proxies[1].delayMs).assertEqual(42);
+      expect(restored!.proxies[1].alive).assertTrue();
+      // Groups and rule sections round-trip too.
+      expect(restored!.groups.length).assertEqual(1);
+      expect(restored!.groups[0].name).assertEqual('机场A');
+      expect(restored!.groups[0].type).assertEqual('select');
+      expect(restored!.groups[0].members.length).assertEqual(1);
+      expect(restored!.groups[0].members[0]).assertEqual('🇺🇸 US 01');
+      expect(restored!.groups[0].now).assertEqual('🇺🇸 US 01');
+      expect(restored!.ruleProviders.length).assertEqual(1);
+      expect(restored!.ruleProviders[0]).assertEqual('  - name: ads');
+      expect(restored!.rules.length).assertEqual(2);
+      expect(restored!.rules[1]).assertEqual('MATCH,机场A');
+    });
+
+    it('changedYamlByteInvalidatesCache', 0, () => {
+      const json: string = serializeParsedSubscriptionCache(SAMPLE_YAML, sampleParsedData());
+      expect(tryDeserializeParsedSubscriptionCache(json, SAMPLE_YAML) !== null).assertTrue();
+
+      // A same-length one-byte rewrite must miss (hash, not just length).
+      const mutated: string = SAMPLE_YAML.substring(0, SAMPLE_YAML.length - 1) + 'X';
+      expect(mutated.length).assertEqual(SAMPLE_YAML.length);
+      expect(tryDeserializeParsedSubscriptionCache(json, mutated)).assertNull();
+      // Appending text changes both the length stamp and the hash.
+      expect(tryDeserializeParsedSubscriptionCache(json, SAMPLE_YAML + '\n# changed'))
+        .assertNull();
+
+      // Deterministic for identical input, distinct for a changed one.
+      expect(computeSubscriptionYamlFingerprint(SAMPLE_YAML))
+        .assertEqual(computeSubscriptionYamlFingerprint(SAMPLE_YAML));
+      expect(computeSubscriptionYamlFingerprint(mutated) ===
+        computeSubscriptionYamlFingerprint(SAMPLE_YAML)).assertFalse();
+    });
+
+    it('wrongVersionTruncatedAndCorruptShapesAreRejected', 0, () => {
+      const data: ParsedSubscriptionData = sampleParsedData();
+      const fingerprint: string = computeSubscriptionYamlFingerprint(SAMPLE_YAML);
+      const json: string = serializeParsedSubscriptionCache(SAMPLE_YAML, data);
+
+      // Wrong schema version: never trust a foreign envelope shape.
+      const wrongVersion: ParsedSubscriptionCacheEnvelope = {
+        version: 99,
+        fingerprint: fingerprint,
+        data: data
+      };
+      expect(tryDeserializeParsedSubscriptionCache(JSON.stringify(wrongVersion), SAMPLE_YAML))
+        .assertNull();
+
+      // Truncated JSON (interrupted/corrupt write).
+      expect(tryDeserializeParsedSubscriptionCache(
+        json.substring(0, Math.floor(json.length / 2)), SAMPLE_YAML)).assertNull();
+
+      // Empty proxies array is not a usable parse result.
+      const emptyData: ParsedSubscriptionData = {
+        proxies: [],
+        groups: [],
+        ruleProviders: [],
+        rules: []
+      };
+      const emptyProxies: ParsedSubscriptionCacheEnvelope = {
+        version: PARSED_CACHE_SCHEMA_VERSION,
+        fingerprint: fingerprint,
+        data: emptyData
+      };
+      expect(tryDeserializeParsedSubscriptionCache(JSON.stringify(emptyProxies), SAMPLE_YAML))
+        .assertNull();
+
+      // Missing `proxies` key entirely (raw JSON: typed literals cannot omit).
+      const missingProxies: string = '{"version":' + PARSED_CACHE_SCHEMA_VERSION.toString() +
+        ',"fingerprint":"' + fingerprint +
+        '","data":{"groups":[],"ruleProviders":[],"rules":[]}}';
+      expect(tryDeserializeParsedSubscriptionCache(missingProxies, SAMPLE_YAML)).assertNull();
+
+      // First proxy without a string name / lines array.
+      const noName: string = '{"version":' + PARSED_CACHE_SCHEMA_VERSION.toString() +
+        ',"fingerprint":"' + fingerprint +
+        '","data":{"proxies":[{"type":"ss"}],"groups":[],"ruleProviders":[],"rules":[]}}';
+      expect(tryDeserializeParsedSubscriptionCache(noName, SAMPLE_YAML)).assertNull();
+
+      // Non-object payloads and the empty string are misses, never throws.
+      expect(tryDeserializeParsedSubscriptionCache('', SAMPLE_YAML)).assertNull();
+      expect(tryDeserializeParsedSubscriptionCache('null', SAMPLE_YAML)).assertNull();
+      expect(tryDeserializeParsedSubscriptionCache('[]', SAMPLE_YAML)).assertNull();
     });
   });
 }

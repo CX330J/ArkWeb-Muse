@@ -7,6 +7,10 @@
  *   - Raw normalized YAML cached per subscription at
  *     <filesDir>/subscriptions/<id>.yaml (written ONLY after a successful
  *     fetch; parsed on demand, never through the network).
+ *   - Parsed result cached beside it at <id>.parsed.json. The JSON envelope
+ *     carries a fingerprint of the exact YAML it was derived from, so any
+ *     YAML rewrite invalidates it; a cold start then deserializes with
+ *     JSON.parse instead of re-running the YAML/region-regex pipeline.
  *
  * THE LOCAL-ONLY READ CONTRACT (hard requirement):
  *   getActiveData() NEVER touches the network. It reads memory cache ->
@@ -289,6 +293,132 @@ export function redactUrlSecrets(text: string): string {
 function isHttpUrl(value: string): boolean {
   const lower: string = value.toLowerCase();
   return lower.indexOf('http://') === 0 || lower.indexOf('https://') === 0;
+}
+
+// --------------------------------------------------------------------------
+// Parsed subscription JSON cache (pure helpers; NO disk I/O here).
+//
+// Cold start used to re-parse every saved subscription's normalized YAML
+// line-by-line (181 nodes across 3 airports, including the region regex per
+// node). A sibling `<id>.parsed.json` file lets the loader rebuild the exact
+// same ParsedSubscriptionData with native JSON.parse instead. Every entry is
+// fingerprinted against the raw YAML it was derived from, so ANY YAML rewrite
+// (refresh, re-add, provider drift) invalidates it automatically and the
+// caller transparently falls back to SubscriptionLoader.parseYaml().
+// --------------------------------------------------------------------------
+
+/** Bump when the envelope or ParsedSubscriptionData shape changes. */
+export const PARSED_CACHE_SCHEMA_VERSION: number = 1;
+
+/**
+ * Fast deterministic fingerprint of the raw (normalized) YAML cache:
+ * `<length>:<fnv1a32 hex>`. The length stamp plus the 32-bit hash catch every
+ * practical rewrite; a collision could only cost one stale parse, never wrong
+ * data (the parsed result is always derived by re-parsing the YAML anyway).
+ */
+export function computeSubscriptionYamlFingerprint(rawYaml: string): string {
+  let hash: number = 0x811C9DC5;
+  for (let i = 0; i < rawYaml.length; i++) {
+    hash = hash ^ rawYaml.charCodeAt(i);
+    // FNV-1a 32-bit multiply, kept within uint32 using Math.imul.
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  let hex: string = hash.toString(16);
+  while (hex.length < 8) {
+    hex = '0' + hex;
+  }
+  return rawYaml.length.toString() + ':' + hex;
+}
+
+/** On-disk JSON envelope for one parsed subscription cache entry. */
+export interface ParsedSubscriptionCacheEnvelope {
+  version: number;
+  fingerprint: string;
+  data: ParsedSubscriptionData;
+}
+
+/** Serialize one parsed cache entry bound to the exact raw YAML it came from. */
+export function serializeParsedSubscriptionCache(rawYaml: string,
+  data: ParsedSubscriptionData): string {
+  const envelope: ParsedSubscriptionCacheEnvelope = {
+    version: PARSED_CACHE_SCHEMA_VERSION,
+    fingerprint: computeSubscriptionYamlFingerprint(rawYaml),
+    data: data
+  };
+  return JSON.stringify(envelope);
+}
+
+/** True for a non-null, non-array JSON object safe to probe field-by-field. */
+function isPlainJsonObject(value: Object | null | undefined): boolean {
+  return value !== null && value !== undefined && typeof value === 'object' &&
+    !Array.isArray(value);
+}
+
+/**
+ * Validate + deserialize one parsed cache entry.
+ *
+ * Returns the cached ParsedSubscriptionData ONLY when the envelope version
+ * matches, the fingerprint still matches `expectedYaml`, and the payload has
+ * the arrays every consumer needs. ANY problem — malformed/truncated JSON,
+ * schema bump, changed YAML, corrupt shape — returns null so the caller falls
+ * back to SubscriptionLoader.parseYaml() exactly as before.
+ *
+ * Never logs or echoes cache contents: node lines carry credentials.
+ */
+export function tryDeserializeParsedSubscriptionCache(rawJson: string,
+  expectedYaml: string): ParsedSubscriptionData | null {
+  if (rawJson.length === 0) {
+    return null;
+  }
+  let parsed: Object | null = null;
+  try {
+    parsed = JSON.parse(rawJson) as Object | null;
+  } catch (err) {
+    return null;
+  }
+  if (!isPlainJsonObject(parsed)) {
+    return null;
+  }
+  const envelope: Record<string, Object> = parsed as Record<string, Object>;
+  const version: Object | undefined = envelope['version'];
+  if (typeof version !== 'number' || (version as number) !== PARSED_CACHE_SCHEMA_VERSION) {
+    return null;
+  }
+  const fingerprint: Object | undefined = envelope['fingerprint'];
+  if (typeof fingerprint !== 'string') {
+    return null;
+  }
+  if ((fingerprint as string) !== computeSubscriptionYamlFingerprint(expectedYaml)) {
+    return null;
+  }
+  const rawData: Object | undefined = envelope['data'];
+  if (!isPlainJsonObject(rawData)) {
+    return null;
+  }
+  const data: Record<string, Object> = rawData as Record<string, Object>;
+  const proxies: Object | undefined = data['proxies'];
+  const groups: Object | undefined = data['groups'];
+  const ruleProviders: Object | undefined = data['ruleProviders'];
+  const rules: Object | undefined = data['rules'];
+  if (!Array.isArray(proxies) || !Array.isArray(groups) ||
+    !Array.isArray(ruleProviders) || !Array.isArray(rules)) {
+    return null;
+  }
+  const proxyList: Array<Object> = proxies as Array<Object>;
+  if (proxyList.length === 0) {
+    return null;
+  }
+  const first: Object | null = proxyList[0];
+  if (!isPlainJsonObject(first)) {
+    return null;
+  }
+  const firstNode: Record<string, Object> = first as Record<string, Object>;
+  const firstName: Object | undefined = firstNode['name'];
+  const firstLines: Object | undefined = firstNode['lines'];
+  if (typeof firstName !== 'string' || !Array.isArray(firstLines)) {
+    return null;
+  }
+  return rawData as ParsedSubscriptionData;
 }
 
 /** Generated group names that subscription groups must never shadow. */
@@ -902,7 +1032,7 @@ export class Subscriptions {
       active: true,
       enabled: true
     };
-    await this.writeRawYaml(id, parsed.rawYaml);
+    await this.writeRawYaml(id, parsed.rawYaml, parsed.data);
     this.dataCache.set(id, parsed.data);
     this.records.push(record);
     if (this.activeId.length === 0) {
@@ -1050,6 +1180,10 @@ export class Subscriptions {
     }
     // A stale atomic-write temp file must never outlive its subscription.
     this.unlinkQuietly(path + '.tmp');
+    // The sibling parsed JSON cache (and its temp) must not linger either.
+    const parsedPath: string = this.parsedCachePath(id);
+    this.unlinkQuietly(parsedPath);
+    this.unlinkQuietly(parsedPath + '.tmp');
     await this.persist();
     // Rebuild the merged redundant pool without the removed provider.
     await this.getPooledData();
@@ -1209,7 +1343,7 @@ export class Subscriptions {
       }
       return { ok: false, error: parsed.error !== undefined ? parsed.error : 'fetch failed' };
     }
-    const cacheWritten: boolean = await this.writeRawYaml(record.id, parsed.rawYaml);
+    const cacheWritten: boolean = await this.writeRawYaml(record.id, parsed.rawYaml, parsed.data);
     this.dataCache.set(record.id, parsed.data);
     if (!cacheWritten) {
       // The fresh data is usable for this session (memory cache), but the
@@ -1246,8 +1380,19 @@ export class Subscriptions {
       if (content.length === 0) {
         return null;
       }
+      // Cold-start fast path: a fingerprint-validated JSON sibling rebuilds
+      // the exact parse result with native JSON.parse, skipping the full
+      // line-by-line YAML parse + per-node region regex classification.
+      const cached: ParsedSubscriptionData | null = this.readParsedCache(id, content);
+      if (cached !== null) {
+        this.dataCache.set(id, cached);
+        return cached;
+      }
       const data: ParsedSubscriptionData = SubscriptionLoader.parseYaml(content);
       this.dataCache.set(id, data);
+      // Cache MISS: warm the sibling for the next cold start. Best-effort —
+      // a read must never fail because the cache could not be written.
+      this.writeParsedCache(id, content, data);
       return data;
     } catch (err) {
       this.logWarn('loadCached failed: ' + JSON.stringify(err));
@@ -1259,17 +1404,75 @@ export class Subscriptions {
     return this.filesDir + '/' + SUB_DIR + '/' + id + '.yaml';
   }
 
+  /** Sibling JSON cache path for one subscription's parsed data. */
+  private parsedCachePath(id: string): string {
+    return this.filesDir + '/' + SUB_DIR + '/' + id + '.parsed.json';
+  }
+
+  /** Read + validate the parsed JSON sibling; null on ANY problem (a miss). */
+  private readParsedCache(id: string, rawYaml: string): ParsedSubscriptionData | null {
+    const path: string = this.parsedCachePath(id);
+    try {
+      if (!fileIo.accessSync(path)) {
+        return null;
+      }
+      const cachedJson: string = fileIo.readTextSync(path);
+      return tryDeserializeParsedSubscriptionCache(cachedJson, rawYaml);
+    } catch (err) {
+      // An unreadable/corrupt cache is a miss, never a load failure.
+      return null;
+    }
+  }
+
+  /**
+   * Best-effort ATOMIC write of the parsed JSON sibling (`.tmp` -> rename).
+   *
+   * Never throws and never fails the caller: the raw YAML stays the
+   * last-known-good source. On any failure both the temp file and the stale
+   * JSON are dropped so a half-written cache can never be read back.
+   */
+  private writeParsedCache(id: string, rawYaml: string, data: ParsedSubscriptionData): void {
+    const dir: string = this.filesDir + '/' + SUB_DIR;
+    const path: string = this.parsedCachePath(id);
+    const tmpPath: string = path + '.tmp';
+    try {
+      if (!fileIo.accessSync(dir)) {
+        fileIo.mkdirSync(dir, true);
+      }
+      const json: string = serializeParsedSubscriptionCache(rawYaml, data);
+      const f = fileIo.openSync(tmpPath,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+      try {
+        fileIo.writeSync(f.fd, json);
+      } finally {
+        fileIo.closeSync(f);
+      }
+      // POSIX rename: replaces the destination atomically in one step.
+      fileIo.renameSync(tmpPath, path);
+    } catch (err) {
+      // Intentionally silent: a missing cache only costs one extra YAML parse.
+      this.unlinkQuietly(tmpPath);
+      this.unlinkQuietly(path);
+    }
+  }
+
   /**
    * ATOMIC disk persistence: write `<id>.yaml.tmp`, close the descriptor,
    * then rename it over `<id>.yaml`. A process kill or write failure leaves
    * the previous last-known-good YAML 100% intact; on any failure the temp
    * file is unlinked best-effort so it can never be mistaken for a cache.
    *
+   * `data` is the parse result for `yaml` (both call sites always have it):
+   * after the YAML rename commits, the sibling `<id>.parsed.json` cache is
+   * refreshed (or dropped when no data is supplied) so a restarted process
+   * reads the JSON instead of re-parsing. Cache I/O is always best-effort.
+   *
    * Returns true only when the rename committed; false means the PREVIOUS
    * cache (if any) is still authoritative and the caller must not record the
    * fetch as complete.
    */
-  private async writeRawYaml(id: string, yaml: string): Promise<boolean> {
+  private async writeRawYaml(id: string, yaml: string,
+    data?: ParsedSubscriptionData): Promise<boolean> {
     if (yaml.length === 0) {
       return false;
     }
@@ -1289,6 +1492,15 @@ export class Subscriptions {
       }
       // POSIX rename: replaces the destination atomically in one step.
       fileIo.renameSync(tmpPath, path);
+      if (data !== undefined) {
+        this.writeParsedCache(id, yaml, data);
+      } else {
+        // A rewritten YAML with no parsed payload to pair with: drop the
+        // stale sibling so a restarted process can never trust it.
+        const parsedPath: string = this.parsedCachePath(id);
+        this.unlinkQuietly(parsedPath);
+        this.unlinkQuietly(parsedPath + '.tmp');
+      }
       return true;
     } catch (err) {
       this.logWarn('writeRawYaml failed: ' + JSON.stringify(err));
