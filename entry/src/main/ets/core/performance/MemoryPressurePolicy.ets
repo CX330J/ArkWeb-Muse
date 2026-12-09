@@ -27,12 +27,32 @@
  * `MEMORY_TRIM_COOLDOWN_MS` is suppressed, so a flapping memory-level
  * callback can never thrash the caches. A severity ESCALATION always
  * bypasses the cooldown — freeing more memory is urgent.
+ *
+ * RAM-cache flush guard (Iter 46C): even when the trim plan itself is
+ * admitted (e.g. CRITICAL repeating after the 3 s cooldown while the user
+ * scrolls a media-heavy chat), the destructive RAM-only ArkWeb cache flush
+ * (`removeCache(false)`) is additionally rate-limited to one per
+ * `RAM_CACHE_FLUSH_COOLDOWN_MS` (30 s) while the app is foreground. A
+ * foreground pressure burst therefore keeps purging inactive caches and
+ * trimming BFCache but never re-decodes the visible textures every few
+ * seconds. Hidden / background plans (UI_HIDDEN, BACKGROUND_*) flush
+ * immediately — nothing visible can jank — and a backwards wall clock can
+ * never lock the flush out permanently.
  */
 
 import { AbilityConstant } from '@kit.AbilityKit';
 
 /** Default quiet window between two non-escalating trim passes. */
 export const MEMORY_TRIM_COOLDOWN_MS: number = 3000;
+
+/**
+ * Default quiet window between two foreground RAM-only cache flushes
+ * (`WebviewController.removeCache(false)`). Re-decoding the visible
+ * image/JS textures is the expensive part of a pressure trim, so repeated
+ * CRITICAL callbacks must never flush more than once per this window while
+ * the user is actively scrolling.
+ */
+export const RAM_CACHE_FLUSH_COOLDOWN_MS: number = 30000;
 
 /** Ordered trim severity; a higher value always bypasses the cooldown. */
 export enum MemoryTrimSeverity {
@@ -69,7 +89,9 @@ export interface MemoryTrimPlan {
    * all survive; only the in-memory image/JS cache is dropped. Granted for
    * CRITICAL-class plans only (exactly the plans that already purge inactive
    * web caches) — MODERATE / LOW / UI_HIDDEN / BACKGROUND_MODERATE never
-   * grant it.
+   * grant it. The stateful policy may additionally downgrade it to false
+   * while the foreground RAM-flush cooldown is active; the cheaper purge
+   * flags stay untouched.
    */
   readonly clearRamCache: boolean;
   /** ALWAYS true: the active session's cookies survive every pressure level. */
@@ -167,6 +189,79 @@ export function shouldApplyMemoryTrim(lastAppliedAtMs: number,
 }
 
 /**
+ * True for the hidden / background trim classes. Their work happens while
+ * nothing is visible, so a RAM-cache flush can never cause scroll jank and
+ * must never be delayed by the foreground flush cooldown.
+ */
+export function isBackgroundClassTrim(plan: MemoryTrimPlan): boolean {
+  return plan.level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_UI_HIDDEN
+    || plan.level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_MODERATE
+    || plan.level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW
+    || plan.level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL;
+}
+
+/**
+ * Pure RAM-cache-flush gate — the second, slower cooldown that protects the
+ * live renderer from re-decoding visible textures during a foreground
+ * pressure burst.
+ *
+ *   - plan does not request the flush        → false
+ *   - hidden / background plan               → true  (nothing visible janks)
+ *   - first-ever flush                       → true
+ *   - wall clock moved backwards             → true  (re-stamp from the new
+ *     clock; a clock jump can never lock the flush out permanently)
+ *   - last flush inside `cooldownMs`         → false (suppressed)
+ *   - last flush at/after the window         → true
+ *
+ * Suppression NEVER blocks the cheaper `purgeInactiveWebCaches` /
+ * `trimWebBackForwardCache` work: only the destructive RAM-only flush is
+ * deferred.
+ */
+export function shouldFlushRamCache(lastRamFlushAtMs: number, plan: MemoryTrimPlan,
+  nowMs: number, cooldownMs: number): boolean {
+  if (!plan.clearRamCache) {
+    return false;
+  }
+  if (isBackgroundClassTrim(plan)) {
+    return true;
+  }
+  if (lastRamFlushAtMs < 0) {
+    return true;
+  }
+  if (nowMs < lastRamFlushAtMs) {
+    // The stored stamp is in the future relative to the new clock: it is
+    // meaningless. Admit one flush and let the stateful layer re-stamp from
+    // `nowMs`, so a backwards clock jump can never freeze the flush forever.
+    return true;
+  }
+  const safeCooldown: number = cooldownMs > 0 ? cooldownMs : 0;
+  return nowMs - lastRamFlushAtMs >= safeCooldown;
+}
+
+/**
+ * Copies a plan with the destructive RAM-only flush revoked. Every other
+ * permission (including `purgeInactiveWebCaches` and
+ * `trimWebBackForwardCache`) is preserved, so a suppressed flush never
+ * blocks the cheaper pressure work.
+ */
+export function withoutRamCacheFlush(plan: MemoryTrimPlan): MemoryTrimPlan {
+  const downgraded: MemoryTrimPlan = {
+    level: plan.level,
+    levelName: plan.levelName,
+    severity: plan.severity,
+    trimUiCaches: plan.trimUiCaches,
+    trimFingerprintCache: plan.trimFingerprintCache,
+    trimWebBackForwardCache: plan.trimWebBackForwardCache,
+    purgeInactiveWebCaches: plan.purgeInactiveWebCaches,
+    clearRamCache: false,
+    keepActiveSessionCookies: plan.keepActiveSessionCookies,
+    keepLiveMuseWebView: plan.keepLiveMuseWebView,
+    hasWork: plan.hasWork
+  };
+  return downgraded;
+}
+
+/**
  * Stateful cooldown wrapper around the pure policy. The host calls
  * `evaluate(level, nowMs)` from `onMemoryLevel`; a `null` result means the
  * callback was suppressed (nothing to trim, or still cooling down).
@@ -175,15 +270,27 @@ export function shouldApplyMemoryTrim(lastAppliedAtMs: number,
  */
 export class MemoryPressurePolicy {
   private readonly cooldownMs: number;
+  private readonly ramCacheFlushCooldownMs: number;
   private lastAppliedAtMs: number = -1;
   private lastSeverity: MemoryTrimSeverity = MemoryTrimSeverity.NONE;
   private lastPlan: MemoryTrimPlan | null = null;
+  private lastRamFlushAtMs: number = -1;
 
-  constructor(cooldownMs: number = MEMORY_TRIM_COOLDOWN_MS) {
+  constructor(cooldownMs: number = MEMORY_TRIM_COOLDOWN_MS,
+    ramCacheFlushCooldownMs: number = RAM_CACHE_FLUSH_COOLDOWN_MS) {
     this.cooldownMs = cooldownMs > 0 ? cooldownMs : 0;
+    this.ramCacheFlushCooldownMs =
+      ramCacheFlushCooldownMs > 0 ? ramCacheFlushCooldownMs : 0;
   }
 
-  /** Returns the plan to apply, or null when suppressed by the cooldown. */
+  /**
+   * Returns the plan to apply, or null when suppressed by the trim cooldown.
+   *
+   * A plan admitted by the trim cooldown may still be downgraded: while the
+   * foreground RAM-flush cooldown is active, `clearRamCache` is revoked but
+   * every other permission (inactive-cache purge, BFCache trim, UI trim) is
+   * kept, so the anti-thrash guard never blocks the cheap work.
+   */
   evaluate(level: AbilityConstant.MemoryLevel, nowMs: number): MemoryTrimPlan | null {
     const plan: MemoryTrimPlan = planForMemoryLevel(level);
     if (!shouldApplyMemoryTrim(this.lastAppliedAtMs, this.lastSeverity, plan,
@@ -192,23 +299,46 @@ export class MemoryPressurePolicy {
     }
     this.lastAppliedAtMs = nowMs;
     this.lastSeverity = plan.severity;
-    this.lastPlan = plan;
-    return plan;
+    let applied: MemoryTrimPlan = plan;
+    if (plan.clearRamCache) {
+      if (shouldFlushRamCache(this.lastRamFlushAtMs, plan, nowMs,
+        this.ramCacheFlushCooldownMs)) {
+        this.lastRamFlushAtMs = nowMs;
+      } else {
+        applied = withoutRamCacheFlush(plan);
+      }
+    }
+    this.lastPlan = applied;
+    return applied;
   }
 
-  /** Clears the cooldown history (e.g. after a foreground/background swap). */
+  /**
+   * Clears every cooldown history (trim + RAM flush), e.g. after an explicit
+   * foreground/background swap.
+   */
   reset(): void {
     this.lastAppliedAtMs = -1;
     this.lastSeverity = MemoryTrimSeverity.NONE;
     this.lastPlan = null;
+    this.lastRamFlushAtMs = -1;
   }
 
   getCooldownMs(): number {
     return this.cooldownMs;
   }
 
+  /** Foreground RAM-only cache-flush quiet window (ms). */
+  getRamCacheFlushCooldownMs(): number {
+    return this.ramCacheFlushCooldownMs;
+  }
+
   getLastAppliedAtMs(): number {
     return this.lastAppliedAtMs;
+  }
+
+  /** Timestamp of the last admitted RAM-only flush (-1 = never). */
+  getLastRamFlushAtMs(): number {
+    return this.lastRamFlushAtMs;
   }
 
   /** Name of the last applied plan ('' before the first apply). */

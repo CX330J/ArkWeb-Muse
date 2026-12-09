@@ -24,6 +24,17 @@
  *     for callers that do not track their own arm timestamp; it forwards at
  *     most one `boostFor` per gap and reports whether the request passed.
  *
+ * Iteration 46C additions (monotonic 120 Hz deadline):
+ *   - `boostFor()` no longer shortens an active window. The idle deadline is
+ *     extend-only (`resolveBoostDeadlineMs`): a 600 ms touch sample arriving
+ *     right after a 1600 ms fling release keeps the ORIGINAL deadline, so
+ *     the compositor can never drop to 60 Hz mid-fling. A fresh window only
+ *     starts once the previous deadline has actually expired.
+ *   - Clock / timer / pump seams (`FrameBoostTimerHost`, `DisplaySyncPump`)
+ *     make the whole deadline + teardown lifecycle deterministically
+ *     unit-testable, including zero leaked timers across repeated
+ *     start / stop / dispose cycles.
+ *
  * SDK verification (HarmonyOS 6 / API 26):
  *   - `ExpectedFrameRateRange { min, max, expected }` — global, since 11.
  *   - `AnimateParam.expectedFrameRateRange` — global, since 11.
@@ -111,6 +122,39 @@ export function sanitizeAnimationDurationMs(durationMs: number): number {
 export function sanitizeBoostDurationMs(durationMs: number): number {
   return Math.round(clampDurationMs(durationMs, MIN_BOOST_DURATION_MS,
     MAX_BOOST_DURATION_MS));
+}
+
+/**
+ * Monotonic 120 Hz idle deadline (Iter 46C).
+ *
+ * The deadline is EXTEND-ONLY while the previous window is still alive:
+ * `max(previousDeadlineMs, nowMs + sanitizedDurationMs)`. A short 600 ms
+ * touch sample arriving immediately after a 1600 ms fling release therefore
+ * never shortens the fling window, so the panel cannot drop from 120 Hz to
+ * 60 Hz mid-deceleration. Once the previous deadline has expired (or no
+ * window exists) a fresh `now + duration` window starts.
+ *
+ * A backwards wall clock (`nowMs` before the stored deadline) also keeps the
+ * stored deadline: the window stays at 120 Hz until its own idle timeout
+ * fires instead of being collapsed by the clock jump.
+ */
+export function resolveBoostDeadlineMs(previousDeadlineMs: number, nowMs: number,
+  durationMs: number): number {
+  const requestedDeadlineMs: number = nowMs + sanitizeBoostDurationMs(durationMs);
+  if (previousDeadlineMs > nowMs) {
+    return Math.max(previousDeadlineMs, requestedDeadlineMs);
+  }
+  return requestedDeadlineMs;
+}
+
+/**
+ * Milliseconds left until `deadlineMs`, clamped to one legal boost window
+ * `[MIN_BOOST_DURATION_MS, MAX_BOOST_DURATION_MS]`. The upper clamp bounds a
+ * backwards-clock jump so a stale deadline can never pin 120 Hz for longer
+ * than one maximum burst.
+ */
+export function boostRemainingMs(deadlineMs: number, nowMs: number): number {
+  return sanitizeBoostDurationMs(deadlineMs - nowMs);
 }
 
 /** True when a frame-rate range is finite, ordered and internally consistent. */
@@ -201,6 +245,98 @@ export function animateAt120Hz(uiContext: UIContext, durationMs: number,
 export type DisplaySyncFrameListener = (timestampNanos: number) => void;
 
 /**
+ * Clock + timer seam for the booster's idle window. Production uses
+ * `Date.now` / `setTimeout`; unit tests inject a deterministic fake so timer
+ * arming, clearing and leak-freedom are asserted without real waits.
+ */
+export interface FrameBoostTimerHost {
+  /** Current wall-clock time in ms. */
+  nowMs(): number;
+  /** Schedules `callback` after `delayMs`; returns a cancellation id. */
+  armTimeout(callback: () => void, delayMs: number): number;
+  /** Cancels a timer previously returned by `armTimeout`. */
+  clearTimeout(timerId: number): void;
+}
+
+/** Default timer host backed by the global wall clock + `setTimeout`. */
+class SystemFrameBoostTimerHost implements FrameBoostTimerHost {
+  nowMs(): number {
+    return Date.now();
+  }
+
+  armTimeout(callback: () => void, delayMs: number): number {
+    return setTimeout(callback, delayMs);
+  }
+
+  clearTimeout(timerId: number): void {
+    clearTimeout(timerId);
+  }
+}
+
+const SYSTEM_FRAME_BOOST_TIMER_HOST: FrameBoostTimerHost = new SystemFrameBoostTimerHost();
+
+/**
+ * Minimal display-sync pump surface. The production adapter wraps
+ * `displaySync.DisplaySync`; unit tests inject a fake to drive frames and
+ * assert start/stop teardown without any graphics kit.
+ */
+export interface DisplaySyncPump {
+  setFrameRateRange(range: ExpectedFrameRateRange): void;
+  onFrame(handler: DisplaySyncFrameListener): void;
+  offFrame(handler: DisplaySyncFrameListener): void;
+  start(): void;
+  stop(): void;
+}
+
+/** Creates the pump on first boost; may throw when displaySync is absent. */
+export type DisplaySyncPumpFactory = () => DisplaySyncPump;
+
+/** Production adapter over `@ohos.graphics.displaySync`. */
+class SystemDisplaySyncPump implements DisplaySyncPump {
+  private readonly sync: displaySync.DisplaySync;
+  private handler: DisplaySyncFrameListener | null = null;
+  /** Stable wrapper so `off('frame', ...)` always matches `on(...)`. */
+  private readonly wrappedHandler: (info: displaySync.IntervalInfo) => void =
+    (info: displaySync.IntervalInfo): void => {
+      const current: DisplaySyncFrameListener | null = this.handler;
+      if (current !== null) {
+        current(info.timestamp);
+      }
+    };
+
+  constructor() {
+    this.sync = displaySync.create();
+  }
+
+  setFrameRateRange(range: ExpectedFrameRateRange): void {
+    this.sync.setExpectedFrameRateRange(range);
+  }
+
+  onFrame(handler: DisplaySyncFrameListener): void {
+    this.handler = handler;
+    this.sync.on('frame', this.wrappedHandler);
+  }
+
+  offFrame(handler: DisplaySyncFrameListener): void {
+    if (this.handler === handler) {
+      this.handler = null;
+    }
+    this.sync.off('frame', this.wrappedHandler);
+  }
+
+  start(): void {
+    this.sync.start();
+  }
+
+  stop(): void {
+    this.sync.stop();
+  }
+}
+
+const createSystemDisplaySyncPump: DisplaySyncPumpFactory =
+  (): DisplaySyncPump => new SystemDisplaySyncPump();
+
+/**
  * Lifecycle-safe 120 Hz `displaySync` burst controller.
  *
  * Typical gesture usage:
@@ -214,31 +350,47 @@ export type DisplaySyncFrameListener = (timestampNanos: number) => void;
  *
  * Every `boostFor()` call re-arms the idle timeout, so a continuous gesture
  * keeps the 120 Hz pump alive while a single stray event relaxes after the
- * requested window. `stop()` is idempotent; `dispose()` permanently disables
- * the booster so a late async continuation cannot restart the pump.
+ * requested window. The deadline is monotonic while a window is alive: a
+ * shorter request can never cut an active fling budget short. `stop()` is
+ * idempotent; `dispose()` permanently disables the booster so a late async
+ * continuation cannot restart the pump.
  */
 export class DisplaySync120HzBooster {
-  private instance: displaySync.DisplaySync | null = null;
+  private pump: DisplaySyncPump | null = null;
   private idleTimer: number = -1;
   private running: boolean = false;
   private disposed: boolean = false;
   private frameListener: DisplaySyncFrameListener | null = null;
+  private readonly timerHost: FrameBoostTimerHost;
+  private readonly pumpFactory: DisplaySyncPumpFactory;
+  /** Wall-clock deadline of the current 120 Hz window (0 = none). */
+  private deadlineMs: number = 0;
+  /** False until `boostFor()` arms the first window. */
+  private hasDeadline: boolean = false;
   /** Wall-clock timestamp of the last forwarded `coalescedBoostFor` request. */
   private lastCoalescedArmMs: number = 0;
   /** False until the first `coalescedBoostFor` request passes through. */
   private hasCoalescedArm: boolean = false;
 
-  /** Stable arrow handler so `off('frame', handler)` matches `on(...)`. */
-  private readonly frameHandler: (info: displaySync.IntervalInfo) => void =
-    (info: displaySync.IntervalInfo): void => {
+  /** Stable pump handler so `offFrame(handler)` matches `onFrame(...)`. */
+  private readonly pumpFrameHandler: DisplaySyncFrameListener =
+    (timestampNanos: number): void => {
       const listener: DisplaySyncFrameListener | null = this.frameListener;
       if (!this.disposed && listener !== null) {
-        listener(info.timestamp);
+        listener(timestampNanos);
       }
     };
 
-  constructor(frameListener?: DisplaySyncFrameListener) {
+  /**
+   * The optional seams default to the real wall clock / `setTimeout` and the
+   * real `displaySync` pump, so production call sites stay `new
+   * DisplaySync120HzBooster()` (or with just a frame listener).
+   */
+  constructor(frameListener?: DisplaySyncFrameListener,
+    timerHost?: FrameBoostTimerHost, pumpFactory?: DisplaySyncPumpFactory) {
     this.frameListener = frameListener === undefined ? null : frameListener;
+    this.timerHost = timerHost === undefined ? SYSTEM_FRAME_BOOST_TIMER_HOST : timerHost;
+    this.pumpFactory = pumpFactory === undefined ? createSystemDisplaySyncPump : pumpFactory;
   }
 
   /** True while the 120 Hz pump is started. */
@@ -254,7 +406,12 @@ export class DisplaySync120HzBooster {
   /**
    * Requests a locked 120 Hz burst for `durationMs`, restarting the pump if
    * it had already relaxed. Re-entrant and safe to call on every gesture
-   * event: each call simply extends the idle window.
+   * event.
+   *
+   * The deadline is EXTEND-ONLY while the current window is alive: a shorter
+   * request (a 600 ms touch sample right after a 1600 ms fling release)
+   * keeps the longer deadline instead of cancelling it, so the panel never
+   * drops to 60 Hz mid-fling. A fresh window starts only after idle expiry.
    */
   boostFor(durationMs: number): void {
     if (this.disposed) {
@@ -263,7 +420,14 @@ export class DisplaySync120HzBooster {
     if (!this.ensureRunning()) {
       return;
     }
-    this.armIdleTimer(sanitizeBoostDurationMs(durationMs));
+    const nowMs: number = this.timerHost.nowMs();
+    const previousDeadlineMs: number = this.hasDeadline ? this.deadlineMs : 0;
+    const nextDeadlineMs: number = resolveBoostDeadlineMs(previousDeadlineMs, nowMs,
+      durationMs);
+    this.deadlineMs = nextDeadlineMs;
+    this.hasDeadline = true;
+    // Re-arm exactly to the (possibly unchanged) monotonic deadline.
+    this.armIdleTimer(boostRemainingMs(nextDeadlineMs, nowMs));
   }
 
   /**
@@ -286,7 +450,7 @@ export class DisplaySync120HzBooster {
     if (minRearmGapMs !== undefined) {
       gapMs = (isFinite(minRearmGapMs) && minRearmGapMs > 0) ? minRearmGapMs : 0;
     }
-    const nowMs: number = Date.now();
+    const nowMs: number = this.timerHost.nowMs();
     if (this.hasCoalescedArm) {
       const elapsedMs: number = nowMs - this.lastCoalescedArmMs;
       if (elapsedMs >= 0 && elapsedMs < gapMs) {
@@ -302,19 +466,23 @@ export class DisplaySync120HzBooster {
   /** Stops the pump and relaxes to the compositor's idle frame rate. */
   stop(): void {
     this.clearIdleTimer();
-    const instance: displaySync.DisplaySync | null = this.instance;
-    this.instance = null;
+    // Drop the deadline so the next gesture starts a fresh extend-only
+    // window instead of inheriting a stale one.
+    this.hasDeadline = false;
+    this.deadlineMs = 0;
+    const pump: DisplaySyncPump | null = this.pump;
+    this.pump = null;
     this.running = false;
-    if (instance === null) {
+    if (pump === null) {
       return;
     }
     try {
-      instance.off('frame', this.frameHandler);
+      pump.offFrame(this.pumpFrameHandler);
     } catch (err) {
       // Already detached — nothing to unsubscribe.
     }
     try {
-      instance.stop();
+      pump.stop();
     } catch (err) {
       // Already stopped — idempotent by contract.
     }
@@ -332,16 +500,16 @@ export class DisplaySync120HzBooster {
 
   /** Creates + starts the displaySync pump on first use. */
   private ensureRunning(): boolean {
-    if (this.running && this.instance !== null) {
+    if (this.running && this.pump !== null) {
       return true;
     }
-    let created: displaySync.DisplaySync | null = null;
+    let created: DisplaySyncPump | null = null;
     try {
-      created = displaySync.create();
-      created.setExpectedFrameRateRange(FRAME_RATE_120HZ);
-      created.on('frame', this.frameHandler);
+      created = this.pumpFactory();
+      created.setFrameRateRange(FRAME_RATE_120HZ);
+      created.onFrame(this.pumpFrameHandler);
       created.start();
-      this.instance = created;
+      this.pump = created;
       this.running = true;
       return true;
     } catch (err) {
@@ -349,7 +517,7 @@ export class DisplaySync120HzBooster {
       // frame rate instead of throwing into the gesture handler.
       if (created !== null) {
         try {
-          created.off('frame', this.frameHandler);
+          created.offFrame(this.pumpFrameHandler);
         } catch (offErr) {
           // Not subscribed yet.
         }
@@ -359,7 +527,7 @@ export class DisplaySync120HzBooster {
           // Never started.
         }
       }
-      this.instance = null;
+      this.pump = null;
       this.running = false;
       return false;
     }
@@ -368,7 +536,7 @@ export class DisplaySync120HzBooster {
   /** (Re-)arms the automatic idle timeout that relaxes the pump. */
   private armIdleTimer(durationMs: number): void {
     this.clearIdleTimer();
-    this.idleTimer = setTimeout((): void => {
+    this.idleTimer = this.timerHost.armTimeout((): void => {
       this.idleTimer = -1;
       this.stop();
     }, durationMs);
@@ -376,7 +544,7 @@ export class DisplaySync120HzBooster {
 
   private clearIdleTimer(): void {
     if (this.idleTimer !== -1) {
-      clearTimeout(this.idleTimer);
+      this.timerHost.clearTimeout(this.idleTimer);
       this.idleTimer = -1;
     }
   }
