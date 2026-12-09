@@ -291,6 +291,12 @@ export const COOKIE_RESTORE_REASON_PROFILE_MISMATCH: string = 'profile-mismatch'
 export const COOKIE_RESTORE_REASON_EPOCH_MISMATCH: string = 'epoch-mismatch';
 export const COOKIE_RESTORE_REASON_INVALID_MARKER: string = 'invalid-marker';
 export const COOKIE_RESTORE_REASON_INVALID_INPUT: string = 'invalid-input';
+/**
+ * Iter 44B: the marker says clean, but the LIVE ArkWeb jar holds no Muse
+ * cookies (external wipe / OS cache clear / crash). Always fail CLOSED and
+ * restore from the HUKS vault.
+ */
+export const COOKIE_RESTORE_REASON_JAR_EMPTY_MISMATCH: string = 'jar-empty-mismatch';
 
 /** Serialises a marker to stable JSON. Invalid numbers are written as 0. */
 export function serializeCookieJarMarker(marker: CookieJarStateMarker): string {
@@ -436,6 +442,43 @@ export function shouldSkipRedundantColdCookieRestore(marker: CookieJarStateMarke
   activeProfileId: string, isIncognito: boolean, expectedJarEpoch: number): boolean {
   return evaluateColdCookieRestorePolicy(marker, activeProfileId, isIncognito,
     expectedJarEpoch).shouldSkipRestore;
+}
+
+/**
+ * Iter 44B fail-closed LIVE-JAR sanity check layered on top of the clean-marker
+ * policy.
+ *
+ * A clean marker proves the jar was healthy at the LAST write, but an external
+ * wipe (OS cache clear, another process, a crash, or an out-of-band device
+ * test) can empty the live ArkWeb jar while the marker still reads `clean`.
+ * Skipping the HUKS restore in that state shows Muse's logged-out landing page
+ * and (worse) lets the next switch overwrite the vault.
+ *
+ * This wrapper therefore:
+ *  1. first evaluates the existing policy (unchanged, backward compatible);
+ *  2. if — and only if — that would skip the restore, additionally requires
+ *     that the live jar actually holds Muse cookies whenever the profile is
+ *     known to store `expectedProfileCookieCount > 0` cookies;
+ *  3. otherwise fails CLOSED with `jar-empty-mismatch` so the FULL HUKS vault
+ *     restore runs and the session self-heals.
+ *
+ * A profile that legitimately stores 0 cookies, or an incognito/dirty marker
+ * that already forces a restore, is unaffected.
+ */
+export function evaluateColdCookieRestoreWithLiveJar(marker: CookieJarStateMarker | null,
+  activeProfileId: string, isIncognito: boolean, expectedJarEpoch: number,
+  expectedProfileCookieCount: number, liveJarHasMuseCookies: boolean): CookieRestoreDecision {
+  const base: CookieRestoreDecision = evaluateColdCookieRestorePolicy(marker,
+    activeProfileId, isIncognito, expectedJarEpoch);
+  if (!base.shouldSkipRestore) {
+    return base;
+  }
+  const expected: number = Number.isFinite(expectedProfileCookieCount)
+    && expectedProfileCookieCount > 0 ? Math.floor(expectedProfileCookieCount) : 0;
+  if (expected > 0 && liveJarHasMuseCookies !== true) {
+    return cookieRestoreDecision(false, COOKIE_RESTORE_REASON_JAR_EMPTY_MISMATCH);
+  }
+  return base;
 }
 
 /** One named script's source, measured but never logged. */

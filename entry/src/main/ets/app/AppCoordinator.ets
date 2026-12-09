@@ -148,7 +148,7 @@ import {
   ScriptSourceEntry,
   StartupPhase,
   StartupTimelineTracker,
-  evaluateColdCookieRestorePolicy,
+  evaluateColdCookieRestoreWithLiveJar,
   measureScriptBundleBytes,
   parseCookieJarMarker,
   serializeCookieJarMarker
@@ -934,6 +934,13 @@ export class AppCoordinator {
    * certified clean by a later page end.
    */
   private cookieJarRestoreHealthy: boolean = false;
+  /**
+   * Iter 44B: true once the CURRENT profile's Muse document completed a clean
+   * load in this process — evidence the live jar reflects a loaded session.
+   * Reset on every switch / restore so a capture taken while the outgoing page
+   * never loaded can be recognized as a suspect empty vault overwrite.
+   */
+  private museLoadCompleted: boolean = false;
   /** Per-profile Blankless session epoch (0 = first-ever session). */
   private blanklessSessionEpoch: number = 0;
   /** Monotonic transition tick consumed by MuseWebHost's @Watch. */
@@ -1324,8 +1331,16 @@ export class AppCoordinator {
       const prefs: IPreferencesStore = CoreServices.prefs;
       const marker: CookieJarStateMarker | null = parseCookieJarMarker(
         prefs.getString(COOKIE_JAR_MARKER_JSON, ''));
-      const decision: CookieRestoreDecision = evaluateColdCookieRestorePolicy(marker,
-        this.activeProfile.id, this.activeProfile.isIncognito, this.cookieJarEpoch);
+      // Iter 44B P0: a clean marker is not proof the LIVE jar still holds the
+      // session — an external wipe can empty it while the marker stays clean.
+      // Probe the live jar (< 1 ms) BEFORE honouring `skip`: if the profile is
+      // expected to store cookies but the jar is empty, fail CLOSED and run
+      // the FULL HUKS restore so the session always self-heals.
+      const expectedCookieCount: number = Number.isFinite(this.activeProfile.cookieCount)
+        ? Math.max(0, Math.floor(this.activeProfile.cookieCount)) : 0;
+      const decision: CookieRestoreDecision = evaluateColdCookieRestoreWithLiveJar(marker,
+        this.activeProfile.id, this.activeProfile.isIncognito, this.cookieJarEpoch,
+        expectedCookieCount, this.hasLiveMuseCookiesSafe());
       if (decision.shouldSkipRestore) {
         this.cookieJarCleanCommitted = true;
         this.cookieJarRestoreHealthy = true;
@@ -2135,6 +2150,49 @@ export class AppCoordinator {
   }
 
   /**
+   * Iter 44B: cheap (< 1 ms) live-jar probe. True when the SHARED ArkWeb jar
+   * currently holds at least one cookie for the Muse origin. Cookie VALUES are
+   * never read out or logged — only the string length is observed. A throw
+   * (detached engine / uninitialised stub) fails CLOSED to `false`, so a clean
+   * marker can NEVER skip the HUKS restore while the live jar is unproven.
+   */
+  private hasLiveMuseCookiesSafe(): boolean {
+    try {
+      const raw: string = webview.WebCookieManager.fetchCookieSync('https://muse.ai');
+      return raw.length > 0;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  /**
+   * Iter 44B defense-in-depth: persist the jar marker as `clean:false`
+   * immediately when a wipe begins, WITHOUT bumping the epoch (the switch
+   * transition already bumped it). Best-effort: a persistence failure is
+   * swallowed, and nothing cookie-related is written.
+   */
+  private markCookieJarDirtyNow(reason: string): void {
+    this.cookieJarCleanCommitted = false;
+    this.cookieJarRestoreHealthy = false;
+    if (this.cookieJarEpoch <= 0) {
+      this.cookieJarEpoch = 1;
+      CoreServices.prefs.putNumber(COOKIE_JAR_EPOCH, this.cookieJarEpoch).catch((): void => {
+      });
+    }
+    const marker: CookieJarStateMarker = {
+      ownerProfileId: '',
+      clean: false,
+      jarEpoch: this.cookieJarEpoch,
+      updatedAtMs: Date.now()
+    };
+    CoreServices.prefs.putString(COOKIE_JAR_MARKER_JSON, serializeCookieJarMarker(marker))
+      .catch((): void => {
+      });
+    CoreServices.logger.info(TAG, 'cookieJar dirty reason=' + reason
+      + ' epoch=' + this.cookieJarEpoch.toString());
+  }
+
+  /**
    * Atomic two-phase marker, phase 1: bump the monotonic epoch and persist
    * `clean:false` BEFORE any cookie mutation. A crash at ANY later point
    * leaves a dirty marker, so the next cold start performs the full restore.
@@ -2355,7 +2413,13 @@ export class AppCoordinator {
           return false;
         }
       }
-    }, (script: string): Promise<string> => this.runJs(script));
+    }, (script: string): Promise<string> => this.runJs(script),
+      // Iter 44B: fire the dirty marker the instant the wipe starts (the switch
+      // transition already persisted it; this is defense-in-depth for any
+      // direct sanitize path and a crash between marker write and wipe).
+      (): void => {
+        this.markCookieJarDirtyNow('sanitize');
+      });
   }
 
   async switchProfile(targetId: string): Promise<void> {
@@ -2374,6 +2438,10 @@ export class AppCoordinator {
     this.switching = true;
     try {
       const current: MuseAccountProfile = this.activeProfile;
+      // Iter 44B: snapshot whether the OUTGOING profile's Muse page actually
+      // completed a load, so its capture can be rejected as a suspect empty
+      // vault overwrite when the page never loaded.
+      const outgoingMuseLoaded: boolean = this.museLoadCompleted;
       // Iter 39 atomic transition boundary, BEFORE any cookie mutation:
       // 1) persist `clean:false` + a bumped jar epoch (crash-safe);
       // 2) bump the TARGET's Blankless epoch and clear every cached snapshot
@@ -2385,7 +2453,7 @@ export class AppCoordinator {
       if (!current.isIncognito) {
         const url: string = this.currentUrl.length > 0 ? this.currentUrl : current.lastUrl;
         await isolator.captureActiveProfile(current.id, url,
-          (script: string): Promise<string> => this.runJs(script));
+          (script: string): Promise<string> => this.runJs(script), outgoingMuseLoaded);
       }
       this.setSwitchProgress(SwitchProgressStage.WIPING, '正在清理 Web 沙箱…', targetId);
       // P0-APP-3: a failed wipe ABORTS the switch BEFORE any target session
@@ -2442,6 +2510,8 @@ export class AppCoordinator {
       this.pendingStorageRestoreScript = payload !== null
         ? isolator.buildStorageRestoreScript(payload.storage) : '';
       this.cookieJarRestoreHealthy = true;
+      // The TARGET profile has not loaded a Muse document in this process yet.
+      this.museLoadCompleted = false;
       // Iter 39 phase 2 is deferred to the first clean Muse page end (see
       // maybeCommitCookieJarClean): the localStorage replay must have run
       // before the marker may certify the whole session.
@@ -2494,6 +2564,8 @@ export class AppCoordinator {
     this.switching = true;
     try {
       const current: MuseAccountProfile = this.activeProfile;
+      // Iter 44B: same suspect-capture guard as switchProfile().
+      const outgoingMuseLoaded: boolean = this.museLoadCompleted;
       // Iter 39 transition boundary BEFORE the sandbox wipe: the dirty cookie
       // marker + bumped jar epoch are persisted first (crash-safe).
       await this.beginCookieJarTransition('incognito');
@@ -2501,7 +2573,7 @@ export class AppCoordinator {
       if (!current.isIncognito) {
         const url: string = this.currentUrl.length > 0 ? this.currentUrl : current.lastUrl;
         await isolator.captureActiveProfile(current.id, url,
-          (script: string): Promise<string> => this.runJs(script));
+          (script: string): Promise<string> => this.runJs(script), outgoingMuseLoaded);
       }
       this.setSwitchProgress(SwitchProgressStage.WIPING, '正在清理 Web 沙箱…', 'incognito');
       // P0-APP-3: never open an incognito session on top of a dirty sandbox
@@ -2528,6 +2600,8 @@ export class AppCoordinator {
       this.clearBlanklessOnTransition('incognito');
       const ephemeral: MuseAccountProfile = repo.createEphemeralIncognitoProfile();
       this.activeProfile = ephemeral;
+      // A fresh incognito document has not loaded yet in this process.
+      this.museLoadCompleted = false;
       this.auditState = buildAuditState(ephemeral, this.lastSanitizeClean);
       this.pendingStorageRestoreScript = '';
       this.rebuildDocumentStartScripts();
@@ -2666,6 +2740,8 @@ export class AppCoordinator {
       // The jar was intentionally wiped and its vault removed: an empty,
       // owner-consistent jar is a healthy state, certifiable at page end.
       this.cookieJarRestoreHealthy = true;
+      // The wipe tore the loaded document down; nothing has loaded since.
+      this.museLoadCompleted = false;
       // Nothing may re-seed the wiped session: drop the switch-time storage
       // replay, rebuild the document-start scripts and remount the web host.
       this.pendingStorageRestoreScript = '';
@@ -3868,6 +3944,13 @@ export class AppCoordinator {
     // the web host no longer needs to treat it as owned.
     if (state.isLoading && isMuseOrigin(state.currentUrl)) {
       this.gateOpenNavigationOwned = false;
+    }
+    // Iter 44B: a clean Muse page end proves this profile's session actually
+    // loaded, so a later capture is trustworthy. Guarded by `switching` so a
+    // late event from the OUTGOING host can never certify the INCOMING one.
+    if (!this.switching && !state.isLoading && !state.hasError
+      && isMuseOrigin(state.currentUrl)) {
+      this.museLoadCompleted = true;
     }
     this.clearStorageRestoreAfterFirstMusePageEnd(state);
     // Iter 39: first clean Muse page end certifies the cookie jar (restore +

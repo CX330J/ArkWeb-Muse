@@ -36,6 +36,117 @@ export interface FormattedCookie {
 }
 
 /**
+ * Injectable boundary over the ArkWeb calls that read/mutate the SHARED
+ * application-global cookie jar and web storage.
+ *
+ * Iter 44B P0: the production implementation (`ArkWebSandboxOps`) is the ONLY
+ * place that may reach `@kit.ArkWeb`. Unit tests (including the on-device
+ * `ohosTest` suite) inject an in-memory mock so running the isolation logic
+ * can NEVER clear a real user's cookies, WebStorage, IndexedDB or HTTP-auth
+ * credentials — the exact hazard that wiped the logged-in session in Iter 43.
+ */
+export interface WebSandboxOps {
+  /** Full cookie dump (API 23+), including HttpOnly/Secure/SameSite. */
+  fetchAllCookies(incognito: boolean): Promise<Array<webview.WebHttpCookie>>;
+  /** Restore one cookie from an RFC-compliant Set-Cookie header. */
+  configCookieSync(url: string, header: string, incognito: boolean, includeHttpOnly: boolean): void;
+  /** Force persisted cookies to disk. */
+  saveCookieSync(): void;
+  /** Delete every cookie in the (shared) jar. */
+  clearAllCookiesSync(incognito: boolean): void;
+  /** Delete only session cookies. */
+  clearSessionCookieSync(): void;
+  /** Delete all WebStorage (localStorage + sessionStorage). */
+  deleteAllStorageData(incognito: boolean): void;
+  /** Delete saved HTTP-auth credentials. */
+  deleteHttpAuthCredentials(): void;
+  /** True while any cookie remains (residual check). */
+  existCookie(incognito: boolean): boolean;
+}
+
+/**
+ * Production `WebSandboxOps`: forwards 1:1 to `@kit.ArkWeb`. Never used by
+ * tests; a mock must be injected there so a device test can never wipe the
+ * live app's jar.
+ */
+export class ArkWebSandboxOps implements WebSandboxOps {
+  fetchAllCookies(incognito: boolean): Promise<Array<webview.WebHttpCookie>> {
+    return webview.WebCookieManager.fetchAllCookies(incognito);
+  }
+
+  configCookieSync(url: string, header: string, incognito: boolean, includeHttpOnly: boolean): void {
+    try {
+      webview.WebCookieManager.configCookieSync(url, header, incognito, includeHttpOnly);
+    } catch (err) {
+      // arkts-limited-throw: rethrow a typed Error so the caller's per-cookie
+      // failure accounting still sees a rejected cookie.
+      throw err as Error;
+    }
+  }
+
+  saveCookieSync(): void {
+    webview.WebCookieManager.saveCookieSync();
+  }
+
+  clearAllCookiesSync(incognito: boolean): void {
+    webview.WebCookieManager.clearAllCookiesSync(incognito);
+  }
+
+  clearSessionCookieSync(): void {
+    webview.WebCookieManager.clearSessionCookieSync();
+  }
+
+  deleteAllStorageData(incognito: boolean): void {
+    webview.WebStorage.deleteAllData(incognito);
+  }
+
+  deleteHttpAuthCredentials(): void {
+    webview.WebDataBase.deleteHttpAuthCredentials();
+  }
+
+  existCookie(incognito: boolean): boolean {
+    return webview.WebCookieManager.existCookie(incognito);
+  }
+}
+
+/**
+ * Cookie count at or above which a vault is treated as holding an
+ * authenticated session. Below it a capture may freely rewrite the vault.
+ */
+export const AUTHENTICATED_VAULT_COOKIE_THRESHOLD: number = 20;
+
+/**
+ * Iter 44B P0 vault-overwrite guard (pure, side-effect free).
+ *
+ * A profile switch captures the outgoing live jar into the profile's HUKS
+ * vault. If that outgoing jar was externally wiped or the profile's page was
+ * never loaded, blindly persisting it would overwrite a healthy stored
+ * session (observed: M1 43 cookies -> 19). Preserve the stored vault when:
+ *
+ *  1. it already holds an authenticated session (`storedCookieCount >= 20`);
+ *  2. AND the captured jar is empty (`capturedCookieCount === 0`), or the
+ *     outgoing Muse page never completed a clean load and the capture is
+ *     smaller than what is already stored.
+ *
+ * Explicit user clear / logout / delete never flows through this predicate
+ * (`clearVault` / `deleteProfile` bypass capture), so intentional wipes are
+ * still honoured. Invalid/negative captured counts degrade to 0 (preserve).
+ */
+export function shouldSkipSuspiciousEmptyVaultOverwrite(storedCookieCount: number,
+  capturedCookieCount: number, hasCompletedMuseLoad: boolean): boolean {
+  if (!Number.isFinite(storedCookieCount) || storedCookieCount < AUTHENTICATED_VAULT_COOKIE_THRESHOLD) {
+    return false;
+  }
+  const stored: number = Math.floor(storedCookieCount);
+  const captured: number = Number.isFinite(capturedCookieCount) && capturedCookieCount > 0
+    ? Math.floor(capturedCookieCount) : 0;
+  if (captured === 0) {
+    return true;
+  }
+  return !hasCompletedMuseLoad && captured < stored;
+}
+
+/**
  * Pure helper: converts a captured CookieRecord into the canonical origin
  * URL + RFC-compliant Set-Cookie header pair for configCookieSync.
  *
@@ -449,22 +560,30 @@ export function buildPurgeCompletionPollScript(token: string): string {
 export class SessionIsolator implements ISessionIsolator {
   private repo: IProfileRepository;
   private logger: ILogger;
+  /**
+   * Iter 44B: the ONLY path to ArkWeb cookie/storage APIs. Production uses the
+   * real `ArkWebSandboxOps`; tests inject an in-memory mock so an on-device
+   * test run can never mutate the live user's real jar.
+   */
+  private ops: WebSandboxOps;
 
-  constructor(repo: IProfileRepository, logger: ILogger) {
+  constructor(repo: IProfileRepository, logger: ILogger, ops?: WebSandboxOps) {
     this.repo = repo;
     this.logger = logger;
+    this.ops = ops !== undefined ? ops : new ArkWebSandboxOps();
   }
 
   async captureActiveProfile(
     profileId: string,
     activeUrl: string,
-    runJs: (script: string) => Promise<string>
+    runJs: (script: string) => Promise<string>,
+    hasCompletedMuseLoad: boolean = false
   ): Promise<ProfileVaultPayload> {
     // 1. Full cookie dump (API 23+): includes HttpOnly/Secure/SameSite.
     let cookies: Array<CookieRecord> = [];
     try {
       const rawCookies: Array<webview.WebHttpCookie> =
-        await webview.WebCookieManager.fetchAllCookies(false);
+        await this.ops.fetchAllCookies(false);
       cookies = SessionIsolator.mapWebCookies(rawCookies);
     } catch (err) {
       this.logger.error(TAG, 'fetchAllCookies failed: ' + JSON.stringify(err));
@@ -481,6 +600,25 @@ export class SessionIsolator implements ISessionIsolator {
       snapshot = parseStorageCaptureJson(raw);
     } catch (err) {
       this.logger.warn(TAG, 'storage capture failed: ' + JSON.stringify(err));
+    }
+    // Iter 44B P0 vault-overwrite shield: never replace a healthy stored
+    // session with an empty/aborted capture. The stored payload is loaded
+    // here so the count is authoritative (the index count can lag).
+    let existing: ProfileVaultPayload | null = null;
+    try {
+      existing = await this.repo.loadVault(profileId);
+    } catch (err) {
+      this.logger.warn(TAG, 'vault read failed before capture guard');
+    }
+    const storedCount: number = existing !== null ? existing.cookies.length : 0;
+    if (existing !== null
+      && shouldSkipSuspiciousEmptyVaultOverwrite(storedCount, cookies.length, hasCompletedMuseLoad)) {
+      // Preserve the existing authenticated vault; counts only, never values.
+      this.logger.warn(TAG, 'vault overwrite blocked profile=' + profileId
+        + ' stored=' + storedCount.toString()
+        + ' captured=' + cookies.length.toString()
+        + ' museLoaded=' + (hasCompletedMuseLoad ? '1' : '0'));
+      return existing;
     }
     const payload: ProfileVaultPayload = {
       profileId: profileId,
@@ -527,9 +665,25 @@ export class SessionIsolator implements ISessionIsolator {
    * a completion sentinel that is polled here (80 ms cadence, 2.5 s cap) so
    * the remount that follows cannot abort deletes that are still pending
    * (P1-APP-1). A timeout is logged and the native wipe continues.
+   *
+   * `onBeforeWipe` is an optional Iter 44B hook: the production coordinator
+   * uses it to persist the clean-jar marker as `clean:false` the instant the
+   * wipe begins, so a crash mid-wipe can never leave a "clean" marker over an
+   * emptied jar.
    */
   async sanitizeWebSandbox(clearCacheFn?: () => void | boolean,
-    runJs?: (script: string) => Promise<string>): Promise<boolean> {
+    runJs?: (script: string) => Promise<string>,
+    onBeforeWipe?: () => void): Promise<boolean> {
+    // Iter 44B P0: mark the jar dirty BEFORE touching it. The callback is
+    // best-effort (a persistence throw must not block the wipe) and carries
+    // no cookie data.
+    if (onBeforeWipe !== null && onBeforeWipe !== undefined) {
+      try {
+        onBeforeWipe();
+      } catch (err) {
+        this.logger.warn(TAG, 'pre-wipe dirty callback failed');
+      }
+    }
     if (runJs !== null && runJs !== undefined) {
       const token: string = newPurgeToken();
       try {
@@ -556,10 +710,10 @@ export class SessionIsolator implements ISessionIsolator {
       }
     }
     try {
-      webview.WebCookieManager.clearAllCookiesSync(false);
-      webview.WebCookieManager.clearSessionCookieSync();
-      webview.WebStorage.deleteAllData(false);
-      webview.WebDataBase.deleteHttpAuthCredentials();
+      this.ops.clearAllCookiesSync(false);
+      this.ops.clearSessionCookieSync();
+      this.ops.deleteAllStorageData(false);
+      this.ops.deleteHttpAuthCredentials();
       if (clearCacheFn !== null && clearCacheFn !== undefined) {
         // Fail closed: a cache wipe that reports failure (or throws) must
         // abort the switch. Otherwise cached M1 HTTP responses stay readable
@@ -571,12 +725,12 @@ export class SessionIsolator implements ISessionIsolator {
           return false;
         }
       }
-      webview.WebCookieManager.saveCookieSync();
+      this.ops.saveCookieSync();
     } catch (err) {
       this.logger.error(TAG, 'sanitizeWebSandbox failed: ' + JSON.stringify(err));
       return false;
     }
-    const residual: boolean = webview.WebCookieManager.existCookie(false);
+    const residual: boolean = this.ops.existCookie(false);
     if (residual) {
       this.logger.warn(TAG, 'residual cookies remain after sanitize');
     }
@@ -667,14 +821,14 @@ export class SessionIsolator implements ISessionIsolator {
       try {
         const item: FormattedCookie = formatCookieForRestore(payload.cookies[i]);
         // (url, header, incognito=false, includeHttpOnly=true) — API 14+ overload.
-        webview.WebCookieManager.configCookieSync(item.url, item.header, false, true);
+        this.ops.configCookieSync(item.url, item.header, false, true);
       } catch (err) {
         failures++;
       }
     }
     // ALWAYS persist whatever was accepted, even after per-cookie failures.
     try {
-      webview.WebCookieManager.saveCookieSync();
+      this.ops.saveCookieSync();
     } catch (err) {
       this.logger.error(TAG, 'cookie save failed after restore');
     }

@@ -16,14 +16,19 @@
  * only the import paths differ.
  */
 import { describe, it, expect } from '@ohos/hypium';
+import { webview } from '@kit.ArkWeb';
 import {
+  AUTHENTICATED_VAULT_COOKIE_THRESHOLD,
   buildIndexedDbAndCachePurgeScript,
   buildPurgeCompletionPollScript,
   buildStorageRestoreScript,
-  SessionIsolator
+  SessionIsolator,
+  shouldSkipSuspiciousEmptyVaultOverwrite,
+  WebSandboxOps
 } from '../main/ets/profiles/SessionIsolator';
 import { escapeJsStringLiteral } from '../main/ets/fingerprint/FingerprintScriptBuilder';
 import {
+  CookieRecord,
   IProfileRepository,
   MobileUsFingerprint,
   MuseAccountProfile,
@@ -45,6 +50,11 @@ const BACKSLASH: string = String.fromCodePoint(0x5C);
  * repository, so unused members fail loudly if that contract ever changes.
  */
 class StubProfileRepository implements IProfileRepository {
+  /** Vault returned by loadVault() and mutated by saveVault() in tests. */
+  storedVault: ProfileVaultPayload | null = null;
+  /** Every payload passed to saveVault(), in order. */
+  savedVaults: Array<ProfileVaultPayload> = [];
+
   init(filesDir: string): Promise<void> {
     return Promise.resolve();
   }
@@ -86,11 +96,13 @@ class StubProfileRepository implements IProfileRepository {
   }
 
   saveVault(profileId: string, payload: ProfileVaultPayload): Promise<void> {
+    this.savedVaults.push(payload);
+    this.storedVault = payload;
     return Promise.resolve();
   }
 
   loadVault(profileId: string): Promise<ProfileVaultPayload | null> {
-    return Promise.resolve(null);
+    return Promise.resolve(this.storedVault);
   }
 
   clearVault(profileId: string): Promise<void> {
@@ -111,6 +123,113 @@ class SilentLogger implements ILogger {
 
   error(tag: string, msg: string): void {
   }
+}
+
+/**
+ * Iter 44B P0: in-memory `WebSandboxOps`. Every destructive ArkWeb call the
+ * isolator makes is recorded here instead of touching the live shared jar, so
+ * running this suite on a device can NEVER wipe the user's session.
+ */
+class MockWebSandboxOps implements WebSandboxOps {
+  clearAllCalls: number = 0;
+  clearSessionCalls: number = 0;
+  deleteStorageCalls: number = 0;
+  deleteAuthCalls: number = 0;
+  saveCalls: number = 0;
+  configCalls: number = 0;
+  fetchCalls: number = 0;
+  lastClearIncognito: boolean = true;
+  residualCookie: boolean = false;
+  fetchedCookies: Array<webview.WebHttpCookie> = [];
+
+  fetchAllCookies(incognito: boolean): Promise<Array<webview.WebHttpCookie>> {
+    this.fetchCalls++;
+    return Promise.resolve(this.fetchedCookies);
+  }
+
+  configCookieSync(url: string, header: string, incognito: boolean,
+    includeHttpOnly: boolean): void {
+    this.configCalls++;
+  }
+
+  saveCookieSync(): void {
+    this.saveCalls++;
+  }
+
+  clearAllCookiesSync(incognito: boolean): void {
+    this.clearAllCalls++;
+    this.lastClearIncognito = incognito;
+  }
+
+  clearSessionCookieSync(): void {
+    this.clearSessionCalls++;
+  }
+
+  deleteAllStorageData(incognito: boolean): void {
+    this.deleteStorageCalls++;
+  }
+
+  deleteHttpAuthCredentials(): void {
+    this.deleteAuthCalls++;
+  }
+
+  existCookie(incognito: boolean): boolean {
+    return this.residualCookie;
+  }
+}
+
+/** Records the order of the dirty callback vs. the first destructive wipe. */
+class OrderTrackingOps extends MockWebSandboxOps {
+  events: Array<string> = [];
+
+  clearAllCookiesSync(incognito: boolean): void {
+    this.events.push('clear');
+    super.clearAllCookiesSync(incognito);
+  }
+}
+
+/** Builds one typed CookieRecord (test fixture). */
+function cookieRecord(index: number): CookieRecord {
+  const record: CookieRecord = {
+    name: 'c' + index.toString(),
+    value: 'v' + index.toString(),
+    domain: 'muse.ai',
+    path: '/',
+    expiresDate: '',
+    isSessionCookie: true,
+    isHttpOnly: true,
+    isSecure: true,
+    samesitePolicy: 1
+  };
+  return record;
+}
+
+/** Builds a typed vault payload holding `count` cookies. */
+function vaultWithCookies(count: number): ProfileVaultPayload {
+  const cookies: Array<CookieRecord> = [];
+  for (let i = 0; i < count; i++) {
+    cookies.push(cookieRecord(i));
+  }
+  const storage: StorageSnapshot = {
+    origin: 'https://muse.ai',
+    localStorage: [],
+    sessionStorage: [],
+    capturedAt: 1
+  };
+  const payload: ProfileVaultPayload = {
+    profileId: 'profile-a',
+    cookies: cookies,
+    storage: storage,
+    lastUrl: 'https://muse.ai/',
+    savedAt: 1
+  };
+  return payload;
+}
+
+/** A runJs that returns an empty but well-formed storage snapshot. */
+function emptyStorageRunJs(): (script: string) => Promise<string> {
+  return (script: string): Promise<string> =>
+    Promise.resolve('{"origin":"https://muse.ai","localStorage":[],"sessionStorage":[],"capturedAt":1}');
 }
 
 export default function privacyIsolationTest() {
@@ -181,8 +300,9 @@ export default function privacyIsolationTest() {
      */
     describe('sanitizeWebSandboxRunJsWiring', () => {
       it('runsInjectedPagePurgeScriptAndPollsCompletion', 0, async () => {
+        const ops: MockWebSandboxOps = new MockWebSandboxOps();
         const isolator: SessionIsolator = new SessionIsolator(
-          new StubProfileRepository(), new SilentLogger());
+          new StubProfileRepository(), new SilentLogger(), ops);
         let purgeScript: string = '';
         let pollScript: string = '';
         let purgeCalls: number = 0;
@@ -197,22 +317,26 @@ export default function privacyIsolationTest() {
             // Quoted form mirrors how runJavaScript returns a JS string.
             return Promise.resolve('"done"');
           };
-        try {
-          await isolator.sanitizeWebSandbox((): void => {
-          }, runJs);
-        } catch (err) {
-          // The native ArkWeb cookie APIs are stubs in the local JSVM; the
-          // injected purge contract is the behaviour pinned by this case.
-        }
+        // Iter 44B: the injected mock ops prove the purge contract WITHOUT
+        // touching the real shared jar.
+        const clean: boolean = await isolator.sanitizeWebSandbox((): void => {
+        }, runJs);
+        expect(clean).assertTrue();
         // 1 purge script + at least one completion poll.
         expect(purgeCalls >= 2).assertTrue();
         expect(purgeScript.indexOf('var KEY="__musePurge_')).assertLargerOrEqual(0);
         expect(pollScript.indexOf('window["__musePurge_')).assertLargerOrEqual(0);
+        // Every destructive native call went through the injected mock.
+        expect(ops.clearAllCalls).assertEqual(1);
+        expect(ops.clearSessionCalls).assertEqual(1);
+        expect(ops.deleteStorageCalls).assertEqual(1);
+        expect(ops.deleteAuthCalls).assertEqual(1);
       });
 
       it('continuesGracefullyWhenCompletionPollNeverFinishes', 0, async () => {
+        const ops: MockWebSandboxOps = new MockWebSandboxOps();
         const isolator: SessionIsolator = new SessionIsolator(
-          new StubProfileRepository(), new SilentLogger());
+          new StubProfileRepository(), new SilentLogger(), ops);
         let calls: number = 0;
         const runJs: (script: string) => Promise<string> =
           (script: string): Promise<string> => {
@@ -224,16 +348,13 @@ export default function privacyIsolationTest() {
             return Promise.resolve('pending');
           };
         const startedAt: number = Date.now();
-        try {
-          await isolator.sanitizeWebSandbox((): void => {
-          }, runJs);
-        } catch (err) {
-          // Native cookie APIs are stubs locally.
-        }
+        await isolator.sanitizeWebSandbox((): void => {
+        }, runJs);
         const elapsed: number = Date.now() - startedAt;
         // 2.5 s cap + generous slack; never an infinite wait.
         expect(elapsed < 6000).assertTrue();
         expect(calls >= 2).assertTrue();
+        expect(ops.clearAllCalls).assertEqual(1);
       });
     });
 
@@ -245,54 +366,152 @@ export default function privacyIsolationTest() {
      */
     describe('sanitizeWebSandboxCacheWipeFailClosed', () => {
       it('returnsFalseWhenCacheWipeReportsFailure', 0, async () => {
+        const ops: MockWebSandboxOps = new MockWebSandboxOps();
         const isolator: SessionIsolator = new SessionIsolator(
-          new StubProfileRepository(), new SilentLogger());
-        let result: boolean = true;
+          new StubProfileRepository(), new SilentLogger(), ops);
         let called: boolean = false;
-        try {
-          result = await isolator.sanitizeWebSandbox((): boolean => {
-            called = true;
-            return false;
-          });
-        } catch (err) {
-          // Any native stub throw is itself fail-closed.
-          result = false;
-        }
+        const result: boolean = await isolator.sanitizeWebSandbox((): boolean => {
+          called = true;
+          return false;
+        });
         expect(called).assertTrue();
         expect(result).assertFalse();
       });
 
       it('returnsFalseWhenCacheWipeThrows', 0, async () => {
+        const ops: MockWebSandboxOps = new MockWebSandboxOps();
         const isolator: SessionIsolator = new SessionIsolator(
-          new StubProfileRepository(), new SilentLogger());
-        let result: boolean = true;
-        try {
-          result = await isolator.sanitizeWebSandbox((): boolean => {
-            throw new Error('removeCache failed');
-          });
-        } catch (err) {
-          result = false;
-        }
+          new StubProfileRepository(), new SilentLogger(), ops);
+        const result: boolean = await isolator.sanitizeWebSandbox((): boolean => {
+          throw new Error('removeCache failed');
+        });
         // A throwing cache wipe is caught by the isolator and fails closed.
         expect(result).assertFalse();
       });
 
       it('returnsTrueWhenCacheWipeSucceeds', 0, async () => {
+        const ops: MockWebSandboxOps = new MockWebSandboxOps();
         const isolator: SessionIsolator = new SessionIsolator(
-          new StubProfileRepository(), new SilentLogger());
-        let result: boolean = false;
+          new StubProfileRepository(), new SilentLogger(), ops);
         let called: boolean = false;
-        try {
-          result = await isolator.sanitizeWebSandbox((): boolean => {
-            called = true;
-            return true;
-          });
-        } catch (err) {
-          // Native cookie APIs are stubs locally.
-          result = false;
-        }
+        const result: boolean = await isolator.sanitizeWebSandbox((): boolean => {
+          called = true;
+          return true;
+        });
         expect(called).assertTrue();
         expect(result).assertTrue();
+      });
+    });
+
+    /**
+     * Iter 44B P0: `ohosTest` MUST never clear a real user's cookies or
+     * WebStorage. Every ArkWeb mutation is routed through the injected
+     * `WebSandboxOps`; the local and on-device mirrors use the in-memory mock.
+     */
+    describe('webSandboxOpsIsolation', () => {
+      it('routesEveryWipeThroughInjectedOps', 0, async () => {
+        const ops: MockWebSandboxOps = new MockWebSandboxOps();
+        const isolator: SessionIsolator = new SessionIsolator(
+          new StubProfileRepository(), new SilentLogger(), ops);
+        const clean: boolean = await isolator.sanitizeWebSandbox((): boolean => true);
+        expect(clean).assertTrue();
+        expect(ops.clearAllCalls).assertEqual(1);
+        // Non-incognito shared jar.
+        expect(ops.lastClearIncognito).assertFalse();
+        expect(ops.clearSessionCalls).assertEqual(1);
+        expect(ops.deleteStorageCalls).assertEqual(1);
+        expect(ops.deleteAuthCalls).assertEqual(1);
+        expect(ops.saveCalls).assertEqual(1);
+      });
+
+      it('failsClosedWhenResidualCookiesRemain', 0, async () => {
+        const ops: MockWebSandboxOps = new MockWebSandboxOps();
+        ops.residualCookie = true;
+        const isolator: SessionIsolator = new SessionIsolator(
+          new StubProfileRepository(), new SilentLogger(), ops);
+        const clean: boolean = await isolator.sanitizeWebSandbox((): boolean => true);
+        expect(clean).assertFalse();
+      });
+
+      it('marksJarDirtyBeforeTheFirstWipe', 0, async () => {
+        const ops: OrderTrackingOps = new OrderTrackingOps();
+        const isolator: SessionIsolator = new SessionIsolator(
+          new StubProfileRepository(), new SilentLogger(), ops);
+        await isolator.sanitizeWebSandbox((): boolean => true, undefined,
+          (): void => {
+            ops.events.push('dirty');
+          });
+        expect(ops.events.length >= 2).assertTrue();
+        // The dirty marker is persisted BEFORE the destructive wipe starts.
+        expect(ops.events[0]).assertEqual('dirty');
+        expect(ops.events[1]).assertEqual('clear');
+      });
+    });
+
+    /**
+     * Iter 44B P0 vault-overwrite shield: a capture must never replace a
+     * healthy authenticated vault with an empty / aborted one. Explicit
+     * clear/logout/delete bypass this path (they call clearVault directly).
+     */
+    describe('suspiciousVaultOverwriteGuard', () => {
+      it('predicateBoundaries', 0, () => {
+        // Below the authenticated threshold never blocks (fresh profiles).
+        expect(shouldSkipSuspiciousEmptyVaultOverwrite(
+          AUTHENTICATED_VAULT_COOKIE_THRESHOLD - 1, 0, false)).assertFalse();
+        // Authenticated vault + empty capture always blocks.
+        expect(shouldSkipSuspiciousEmptyVaultOverwrite(
+          AUTHENTICATED_VAULT_COOKIE_THRESHOLD, 0, true)).assertTrue();
+        // Unloaded outgoing page + smaller capture blocks.
+        expect(shouldSkipSuspiciousEmptyVaultOverwrite(40, 10, false)).assertTrue();
+        // A page that completed loading may legitimately shrink the vault.
+        expect(shouldSkipSuspiciousEmptyVaultOverwrite(40, 10, true)).assertFalse();
+        // A larger capture with an unloaded page is not suspicious.
+        expect(shouldSkipSuspiciousEmptyVaultOverwrite(30, 35, false)).assertFalse();
+        // Non-finite / negative captures degrade to empty -> preserve.
+        expect(shouldSkipSuspiciousEmptyVaultOverwrite(40, NaN, false)).assertTrue();
+        expect(shouldSkipSuspiciousEmptyVaultOverwrite(40, -3, false)).assertTrue();
+        // A non-finite stored count is never trusted as authenticated.
+        expect(shouldSkipSuspiciousEmptyVaultOverwrite(NaN, 0, false)).assertFalse();
+      });
+
+      it('capturePreservesVaultWhenLiveJarWasWipedEmpty', 0, async () => {
+        const repo: StubProfileRepository = new StubProfileRepository();
+        repo.storedVault = vaultWithCookies(43);
+        const ops: MockWebSandboxOps = new MockWebSandboxOps();
+        ops.fetchedCookies = [];
+        const isolator: SessionIsolator = new SessionIsolator(
+          repo, new SilentLogger(), ops);
+        const result: ProfileVaultPayload = await isolator.captureActiveProfile(
+          'profile-a', 'https://muse.ai/', emptyStorageRunJs(), false);
+        // The stored 43-cookie session is preserved (not overwritten by 0).
+        expect(result.cookies.length).assertEqual(43);
+        expect(repo.savedVaults.length).assertEqual(0);
+        expect(ops.fetchCalls).assertEqual(1);
+      });
+
+      it('captureStillWritesWhenNoAuthenticatedVaultExists', 0, async () => {
+        const repo: StubProfileRepository = new StubProfileRepository();
+        repo.storedVault = null;
+        const ops: MockWebSandboxOps = new MockWebSandboxOps();
+        const isolator: SessionIsolator = new SessionIsolator(
+          repo, new SilentLogger(), ops);
+        const result: ProfileVaultPayload = await isolator.captureActiveProfile(
+          'profile-a', 'https://muse.ai/', emptyStorageRunJs(), false);
+        expect(result.cookies.length).assertEqual(0);
+        expect(repo.savedVaults.length).assertEqual(1);
+      });
+
+      it('captureAllowsOverwriteWhenOutgoingPageLoadedAndNonEmpty', 0, async () => {
+        const repo: StubProfileRepository = new StubProfileRepository();
+        repo.storedVault = vaultWithCookies(10);
+        const ops: MockWebSandboxOps = new MockWebSandboxOps();
+        const isolator: SessionIsolator = new SessionIsolator(
+          repo, new SilentLogger(), ops);
+        // A below-threshold vault is always rewritten (not "authenticated").
+        const result: ProfileVaultPayload = await isolator.captureActiveProfile(
+          'profile-a', 'https://muse.ai/', emptyStorageRunJs(), true);
+        expect(result.cookies.length).assertEqual(0);
+        expect(repo.savedVaults.length).assertEqual(1);
       });
     });
 

@@ -33,11 +33,13 @@ import {
   COOKIE_RESTORE_REASON_INCOGNITO,
   COOKIE_RESTORE_REASON_INVALID_INPUT,
   COOKIE_RESTORE_REASON_INVALID_MARKER,
+  COOKIE_RESTORE_REASON_JAR_EMPTY_MISMATCH,
   COOKIE_RESTORE_REASON_MISSING_MARKER,
   COOKIE_RESTORE_REASON_PROFILE_MISMATCH,
   CookieJarStateMarker,
   CookieRestoreDecision,
   evaluateColdCookieRestorePolicy,
+  evaluateColdCookieRestoreWithLiveJar,
   formatStartupTimelineLog,
   measureScriptBundleBytes,
   parseCookieJarMarker,
@@ -341,6 +343,49 @@ export default function startupTimingPolicyTest() {
       expect(decision.fullRestoreRequired).assertFalse();
       expect(decision.reason).assertEqual(COOKIE_RESTORE_REASON_CLEAN_MATCH);
       expect(shouldSkipRedundantColdCookieRestore(marker, 'profile-a', false, 7)).assertTrue();
+    });
+
+    /**
+     * Iter 44B: a clean marker is NOT enough — if the profile is known to
+     * store cookies but the live jar is empty (external wipe / OS clear /
+     * crash), the full HUKS restore must run and self-heal the session.
+     */
+    it('liveJarEmpty_failsClosedEvenOnCleanMarker', 0, () => {
+      const marker: CookieJarStateMarker = markerOf('profile-a', true, 7, 1700000010000);
+      const emptyJar: CookieRestoreDecision =
+        evaluateColdCookieRestoreWithLiveJar(marker, 'profile-a', false, 7, 43, false);
+      expect(emptyJar.shouldSkipRestore).assertFalse();
+      expect(emptyJar.fullRestoreRequired).assertTrue();
+      expect(emptyJar.reason).assertEqual(COOKIE_RESTORE_REASON_JAR_EMPTY_MISMATCH);
+
+      // Live jar populated + clean marker -> the fast path still applies.
+      const liveJar: CookieRestoreDecision =
+        evaluateColdCookieRestoreWithLiveJar(marker, 'profile-a', false, 7, 43, true);
+      expect(liveJar.shouldSkipRestore).assertTrue();
+      expect(liveJar.reason).assertEqual(COOKIE_RESTORE_REASON_CLEAN_MATCH);
+
+      // A profile that legitimately stores 0 cookies is never failed closed.
+      const freshProfile: CookieRestoreDecision =
+        evaluateColdCookieRestoreWithLiveJar(marker, 'profile-a', false, 7, 0, false);
+      expect(freshProfile.shouldSkipRestore).assertTrue();
+
+      // A marker that already fails the base policy keeps its original reason.
+      const dirty: CookieJarStateMarker = markerOf('profile-a', false, 7, 1700000010000);
+      const dirtyDecision: CookieRestoreDecision =
+        evaluateColdCookieRestoreWithLiveJar(dirty, 'profile-a', false, 7, 43, false);
+      expect(dirtyDecision.shouldSkipRestore).assertFalse();
+      expect(dirtyDecision.reason).assertEqual(COOKIE_RESTORE_REASON_DIRTY_MARKER);
+
+      // Mismatched owner still reports the profile mismatch, not jar-empty.
+      const wrongOwner: CookieJarStateMarker = markerOf('profile-b', true, 7, 1700000010000);
+      const wrongOwnerDecision: CookieRestoreDecision =
+        evaluateColdCookieRestoreWithLiveJar(wrongOwner, 'profile-a', false, 7, 43, false);
+      expect(wrongOwnerDecision.reason).assertEqual(COOKIE_RESTORE_REASON_PROFILE_MISMATCH);
+
+      // Invalid expected count degrades to 0 (cannot prove an expectation).
+      const unknownCount: CookieRestoreDecision =
+        evaluateColdCookieRestoreWithLiveJar(marker, 'profile-a', false, 7, NaN, false);
+      expect(unknownCount.shouldSkipRestore).assertTrue();
     });
 
     it('dirtyMarker_forcesFullRestore', 0, () => {
