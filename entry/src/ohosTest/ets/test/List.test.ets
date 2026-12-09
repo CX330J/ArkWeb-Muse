@@ -27,6 +27,10 @@ import subscriptionModePoolTest from './SubscriptionModePool.test';
 import fastFailoverPolicyTest from './FastFailoverPolicy.test';
 import compactNetworkCardTest from './CompactNetworkCard.test';
 import iteration10IntegrationTest from './Iteration10Integration.test';
+import proxyAsyncCoreLoadTest from './ProxyAsyncCoreLoad.test';
+import subscriptionsPoolCacheTest from './SubscriptionsPoolCache.test';
+import blanklessLoadingPolicyTest from './BlanklessLoadingPolicy.test';
+import startupTimingPolicyTest from './StartupTimingPolicy.test';
 
 export default function testsuite() {
   abilityTest();
@@ -57,4 +61,8 @@ export default function testsuite() {
   fastFailoverPolicyTest();
   compactNetworkCardTest();
   iteration10IntegrationTest();
+  proxyAsyncCoreLoadTest();
+  subscriptionsPoolCacheTest();
+  blanklessLoadingPolicyTest();
+  startupTimingPolicyTest();
 }

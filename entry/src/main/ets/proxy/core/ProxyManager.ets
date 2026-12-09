@@ -3716,10 +3716,14 @@ export class ProxyManagerImpl implements IProxyManager {
    * ArkUI JS thread with a synchronous dlopen. A preload already in flight
    * from AbilityStage/AppCoordinator is shared, never duplicated.
    *
+   * Public so AppCoordinator.initRuntimeBranch() can await the SAME in-flight
+   * load (its old synchronous ensureCoreLoaded() would have blocked the main
+   * JS thread on the native loader mutex while the worker still held it).
+   *
    * Returns the structured load result, or null when the runtime paths were
    * never wired (the caller then fails closed exactly as before).
    */
-  private async ensureCoreLoadedAsync(): Promise<CoreLoadResult | null> {
+  async ensureCoreLoadedAsync(): Promise<CoreLoadResult | null> {
     if (MihomoCore.isAvailable()) {
       const loaded: CoreLoadResult = { ok: true, path: '', version: '' };
       return loaded;

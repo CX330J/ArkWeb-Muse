@@ -71,7 +71,8 @@ import {
   normalizeMuseRoute,
   queryBlanklessInfoSafe,
   resolveBlanklessCacheCapacity,
-  shouldActivateBlanklessFromInfo
+  shouldActivateBlanklessFromInfo,
+  shouldDeferSpinnerForActivatedBlankless
 } from '../main/ets/web/BlanklessLoadingPolicy';
 
 const M1_PROFILE: string = 'acct-m1-7f3a9c';
@@ -883,6 +884,20 @@ export default function blanklessLoadingPolicyTest() {
       }
       expect(threw).assertFalse();
       expect(typeof cleared === 'boolean').assertTrue();
+    });
+  });
+
+  describe('spinnerDeferral', () => {
+    it('defersSpinnerOnlyForActivatedNonIncognitoGatedBlankless', 0, () => {
+      expect(shouldDeferSpinnerForActivatedBlankless(true, false, true)).assertTrue();
+      expect(shouldDeferSpinnerForActivatedBlankless(false, false, true)).assertFalse();
+      expect(shouldDeferSpinnerForActivatedBlankless(true, true, true)).assertFalse();
+      expect(shouldDeferSpinnerForActivatedBlankless(true, false, false)).assertFalse();
+    });
+
+    it('neverDefersSpinnerWhenEveryInputIsClosed', 0, () => {
+      expect(shouldDeferSpinnerForActivatedBlankless(false, true, false)).assertFalse();
+      expect(shouldDeferSpinnerForActivatedBlankless(false, false, false)).assertFalse();
     });
   });
 }

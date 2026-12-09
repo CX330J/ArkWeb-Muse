@@ -16,7 +16,9 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { CoreServices } from '../core/CoreServices';
 import { appLogger } from '../core/logging/SafeLogger';
 import { WEB_CONNECTION_TIMEOUT_S, WEB_SOCKET_IDLE_TIMEOUT_S } from '../core/constants/AppConfig';
+import { STAGE_STARTED_AT_MS } from '../core/constants/StorageKeys';
 import { MihomoCore } from '../proxy/core/MihomoCore';
+import { CoreLoadResult } from 'libmihomo.so';
 
 const TAG: string = 'ArkWebMuseStage';
 
@@ -66,6 +68,13 @@ let webEngineInitialized: boolean = false;
 
 export default class MyAbilityStage extends AbilityStage {
   onCreate(): void {
+    // Iter 39: publish the real AbilityStage entry timestamp (AppStorage) so
+    // AppCoordinator's monotonic startup timeline measures from this point.
+    try {
+      AppStorage.setOrCreate(STAGE_STARTED_AT_MS, Date.now());
+    } catch (err) {
+      // Non-UI harnesses have no AppStorage; the coordinator falls back.
+    }
     this.initializeCoreServices();
     this.warmUpWebEngine();
     this.applyWebEngineOptimizations();
@@ -88,15 +97,16 @@ export default class MyAbilityStage extends AbilityStage {
   }
 
   /**
-   * Iter 35C cold-start overlap: dlopen the 68 MB `libmihomo_core.so` while
-   * EntryAbility.onCreate + loadContent are still running, instead of paying
-   * the 39–287 ms load inside `AppCoordinator.initRuntimeBranch()`.
+   * Iter 39 cold-start overlap: dlopen the 68 MB `libmihomo_core.so` on a
+   * native libuv worker thread while EntryAbility.onCreate + loadContent are
+   * still running. `MihomoCore.loadAsync()` is single-flight, so the
+   * coordinator / ProxyManager.startCore() join the exact same in-flight
+   * Promise instead of blocking the ArkUI main JS thread with a second
+   * synchronous dlopen.
    *
-   * Fire-and-forget and fully non-fatal: `MihomoCore.load()` is idempotent
-   * (the coordinator's later `ensureCoreLoaded()` reuses the cached result)
-   * and catches every NAPI failure in-band, so a broken/absent kernel simply
-   * leaves the proxy unavailable exactly as before. Only numeric timing is
-   * logged — no paths, no secrets.
+   * Fire-and-forget and fully non-fatal: a missing/broken kernel is reported
+   * in-band (`ok=0`) and simply leaves the proxy unavailable exactly as
+   * before. Only numeric timing is logged — no paths, no secrets.
    */
   private preloadProxyCore(): void {
     if (MihomoCore.isAvailable()) {
@@ -104,13 +114,20 @@ export default class MyAbilityStage extends AbilityStage {
     }
     try {
       const startMs: number = Date.now();
-      const ok: boolean = MihomoCore.load(this.context.bundleCodeDir, this.context.filesDir).ok;
-      appLogger.info(TAG, 'mihomo core pre-loaded in AbilityStage ok=' + ok.toString()
-        + ' in ' + (Date.now() - startMs).toString() + 'ms');
+      MihomoCore.loadAsync(this.context.bundleCodeDir, this.context.filesDir)
+        .then((result: CoreLoadResult): void => {
+          appLogger.info(TAG, 'corePreload ok=' + (result.ok ? '1' : '0')
+            + ' in ' + (Date.now() - startMs).toString() + 'ms');
+        })
+        .catch((err: Object): void => {
+          // loadAsync maps native failures in-band; this only guards an
+          // unexpected harness rejection. Never break launch.
+          appLogger.errorObject(TAG, 'corePreload ok=0 exception', err);
+        });
     } catch (err) {
-      // A failed pre-load must never break launch: the coordinator's
-      // ensureCoreLoaded() retries and reports through the normal gate.
-      appLogger.errorObject(TAG, 'mihomo core pre-load exception', err as Object);
+      // A failed pre-load must never break launch: ProxyManager.startCore()
+      // retries through the same single-flight path and the gate stays closed.
+      appLogger.errorObject(TAG, 'corePreload ok=0 exception', err as Object);
     }
   }
 

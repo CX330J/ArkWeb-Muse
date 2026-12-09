@@ -116,6 +116,18 @@ import {
 import { appLogger } from '../core/logging/SafeLogger';
 import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
 import {
+  BlanklessCommitResult,
+  BlanklessEligibilityInput,
+  BlanklessInfoLike,
+  BlanklessPrepareResult,
+  BlanklessSessionController,
+  clearAllBlanklessCacheSafe,
+  enableBlanklessLoadingSafe,
+  queryBlanklessInfoSafe,
+  shouldDeferSpinnerForActivatedBlankless
+} from './BlanklessLoadingPolicy';
+import { StartupPhase, StartupTimelineTracker } from './StartupTimingPolicy';
+import {
   buildDefaultEnhancementScripts,
   buildDeferredEnhancementScripts
 } from './WebEnhancementScripts';
@@ -450,9 +462,29 @@ export struct MuseWebHost {
   @Prop topInsetVp: number = 0;
   @Prop bottomInsetVp: number = 0;
   /** Dark mode — drives the Web surface color (no white flash on load). */
-  @Prop isDark: boolean = false;
+  @Prop @Watch('onDarkModeChanged') isDark: boolean = false;
   /** In-app host allowlist (defaults to Muse origins). */
   @Prop inAppHosts: Array<string> = DEFAULT_IN_APP_HOSTS;
+
+  // ---- Iter 39: API 26 Blankless perceived-loading (privacy-scoped) ----
+  /** Master switch; false disables every Blankless SDK call for this host. */
+  @Prop blanklessEnabled: boolean = true;
+  /** Per-profile session epoch (0 = first-ever session, ineligible). */
+  @Prop blanklessSessionEpoch: number = 0;
+  /** Fingerprint/locale visual revision hashed into the opaque key. */
+  @Prop blanklessVisualRevision: string = '';
+  /**
+   * Monotonic transition tick from AppCoordinator. Any change cancels an
+   * in-flight enable and drops the pending key immediately (account switch /
+   * incognito / logout / wipe / delete / theme / fingerprint).
+   */
+  @Prop @Watch('onBlanklessTransition') blanklessTransitionTick: number = 0;
+  /**
+   * Shared monotonic startup timeline (plain member, not state). The host
+   * marks LOAD_DISPATCH / PAGE_BEGIN / FCP / OVERLAY_RETIRED / PAGE_END; the
+   * coordinator owns and logs it once per cold start.
+   */
+  startupTimeline: StartupTimelineTracker | null = null;
 
   /**
    * Fail-closed proxy gate. Defaults to `false` (CLOSED) so a caller that
@@ -571,6 +603,15 @@ export struct MuseWebHost {
    */
   private postGatePrewarmTimerId: number = -1;
 
+  /**
+   * Iter 39 Blankless session (generation-guarded get-before-load /
+   * set-after-load). A remount creates a fresh controller, so a stale
+   * generation can never enable a frame for the previous account.
+   */
+  private blanklessSession: BlanklessSessionController = new BlanklessSessionController();
+  /** True once the initial isDark assignment was observed (theme watch). */
+  private themeSeen: boolean = false;
+
   // ---- 120 Hz touch/scroll window (shared DisplaySync booster) ----
   /**
    * Shared lifecycle-safe 120 Hz pump (`FrameRateHelper`). Every touch/scroll
@@ -633,6 +674,8 @@ export struct MuseWebHost {
     this.notifyBridge.isForegroundProvider = (): boolean => {
       return this.isAppForegroundProvider ? this.isAppForegroundProvider() : true;
     };
+    // Iter 39: the initial isDark value is not a theme transition.
+    this.themeSeen = true;
   }
 
   /** Cancel the pending deferred post-gate prewarm timer, if any. */
@@ -719,6 +762,10 @@ export struct MuseWebHost {
     }
     // Kill switch first: a pending deferred prewarm must never survive it.
     this.clearPostGatePrewarmTimer();
+    // Iter 39: a closed gate cancels any pending/in-flight Blankless enable
+    // (generation bump, no cache clear — the kill switch is not a privacy
+    // boundary). The frame may never be painted outside the verified tunnel.
+    this.invalidateBlankless('gate_closed', false);
     this.needsReloadOnGateOpen = true;
     if (!this.firstLoadCompleted) {
       // The initial load never finished: re-issue it when the gate reopens.
@@ -742,6 +789,57 @@ export struct MuseWebHost {
   /** Per-controller back/forward cache sizing (after attach). */
   private applyControllerBfCache(): void {
     configureControllerPerformance(this.controller, BF_CACHE_DEFAULT_SIZE, BF_CACHE_DEFAULT_TTL_SEC);
+  }
+
+  /**
+   * Iter 39 @Watch: a transition tick from AppCoordinator is an account /
+   * incognito / logout / wipe / delete / theme / fingerprint boundary. Bump
+   * the generation so a stale `commitAfterLoad` can never enable the old
+   * frame, and clear the GLOBAL snapshot cache (old pixels must not survive).
+   */
+  onBlanklessTransition(): void {
+    if (this.disposed) {
+      return;
+    }
+    const result = this.blanklessSession.invalidateOnTransition('host_transition',
+      (): void => {
+        clearAllBlanklessCacheSafe();
+      });
+    appLogger.info(TAG, 'blankless tick=' + this.blanklessTransitionTick.toString()
+      + ' gen=' + result.generation.toString()
+      + ' cleared=' + (result.cleared ? '1' : '0'));
+  }
+
+  /**
+   * Iter 39 theme boundary. The Blankless key carries a theme bit, so an old
+   * light/dark frame can never match; the global clear still drops its pixels.
+   * The initial assignment is ignored (themeSeen is set in aboutToAppear).
+   */
+  onDarkModeChanged(): void {
+    if (!this.themeSeen) {
+      this.themeSeen = true;
+      return;
+    }
+    if (this.disposed) {
+      return;
+    }
+    this.invalidateBlankless('theme', true);
+  }
+
+  /**
+   * Cancel the current Blankless generation. `clearCache` is true only at a
+   * privacy/visual boundary; a gate close or plain unmount only needs the
+   * generation bump so a stale commit cannot fire.
+   */
+  private invalidateBlankless(reason: string, clearCache: boolean): void {
+    const generation: number = this.blanklessSession.invalidateOnTransition(reason,
+      (): void => {
+        if (clearCache) {
+          clearAllBlanklessCacheSafe();
+        }
+      }).generation;
+    appLogger.info(TAG, 'blankless invalidate reason=' + reason
+      + ' gen=' + generation.toString());
   }
 
   /**
@@ -799,12 +897,7 @@ export struct MuseWebHost {
     this.firstLoadDone = true;
     this.firstLoadCompleted = false;
     this.markLoadStarted();
-    try {
-      this.controller.loadUrl(target,
-        buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage));
-    } catch (err) {
-      // Defensively swallowed: onControllerAttached guarantees attach order.
-    }
+    this.dispatchBlanklessLoad(target);
   }
 
   /** Issue the deferred first load with the fingerprint Accept-Language. */
@@ -818,11 +911,85 @@ export struct MuseWebHost {
       this.lastRealUrl = this.initialUrl;
     }
     this.markLoadStarted();
+    this.dispatchBlanklessLoad(this.initialUrl);
+  }
+
+  /**
+   * Iter 39: the documented two-phase Blankless contract around ONE load.
+   *
+   *   1. `getBlanklessInfoWithKey(key)` BEFORE `loadUrl` — this both records
+   *      snapshot detection for future loads and reports the LAGGING
+   *      similarity of the historical frame;
+   *   2. `LOAD_DISPATCH` numeric timeline mark + `loadDispatch=<ms>ms` log;
+   *   3. `loadUrl(target, Accept-Language)`;
+   *   4. `setBlanklessLoadingWithKey(key, true)` AFTER `loadUrl` — only when
+   *      the info gate reported SUCCESS with similarity >= 0.35.
+   *
+   * The prepare/commit calls are generation-guarded, so a gate close or a
+   * transition tick between steps 1 and 4 cancels the stale enable. Nothing
+   * here ever logs the opaque key or the target URL.
+   */
+  private dispatchBlanklessLoad(target: string): void {
+    let prepared: BlanklessPrepareResult | null = null;
+    if (this.proxyGateReady) {
+      const input: BlanklessEligibilityInput = {
+        enabledByFeatureFlag: this.blanklessEnabled,
+        isIncognito: this.isIncognito,
+        proxyGateReady: this.proxyGateReady,
+        profileId: this.profileId,
+        sessionEpoch: this.blanklessSessionEpoch,
+        targetUrl: target,
+        isDark: this.isDark,
+        visualRevision: this.blanklessVisualRevision
+      };
+      prepared = this.blanklessSession.prepareBeforeLoad(input,
+        (key: string): BlanklessInfoLike => queryBlanklessInfoSafe(this.controller, key));
+    }
+    const dispatchAtMs: number = Date.now();
+    if (this.startupTimeline !== null) {
+      this.startupTimeline.mark(StartupPhase.LOAD_DISPATCH, dispatchAtMs);
+    }
+    appLogger.info(TAG, 'loadDispatch=' + dispatchAtMs.toString() + 'ms');
     try {
-      this.controller.loadUrl(this.initialUrl,
+      this.controller.loadUrl(target,
         buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage));
     } catch (err) {
       // Defensively swallowed: onControllerAttached guarantees attach order.
+    }
+    if (prepared !== null) {
+      this.commitBlanklessLoad(prepared);
+    }
+  }
+
+  /**
+   * Post-load Blankless phase. When the engine ACTIVATED the transition
+   * frame, ArkWeb is already painting the historical first screen inside the
+   * `<Web>` surface, so the opaque ArkUI spinner is dropped right here (never
+   * in onPageVisible) — otherwise the user would stare at `正在加载…` while a
+   * perfectly good frame sits underneath. Every other outcome keeps
+   * `awaitingFirstContent === true`, preserving the crash-safe FCP /
+   * page-end / error-page retirement policy exactly.
+   */
+  private commitBlanklessLoad(prepared: BlanklessPrepareResult): void {
+    if (!prepared.prepared) {
+      appLogger.info(TAG, 'blankless prep=' + prepared.reason
+        + ' sim=0 commit=none err=0');
+      return;
+    }
+    const commit: BlanklessCommitResult = this.blanklessSession.commitAfterLoad(
+      prepared.generation,
+      (key: string): number => enableBlanklessLoadingSafe(this.controller, key, true));
+    const similarityPercent: number = Math.round(prepared.info.similarity * 100);
+    appLogger.info(TAG, 'blankless prep=' + prepared.reason
+      + ' sim=' + similarityPercent.toString()
+      + ' commit=' + commit.reason
+      + ' err=' + commit.errorCode.toString());
+    if (shouldDeferSpinnerForActivatedBlankless(commit.activated, this.isIncognito,
+      this.proxyGateReady) && this.awaitingFirstContent) {
+      this.awaitingFirstContent = false;
+      if (this.startupTimeline !== null) {
+        this.startupTimeline.mark(StartupPhase.OVERLAY_RETIRED, Date.now());
+      }
     }
   }
 
@@ -1029,6 +1196,9 @@ export struct MuseWebHost {
    */
   aboutToDisappear(): void {
     this.disposed = true;
+    // Iter 39: a detached host's generation must never enable a frame later.
+    this.blanklessSession.invalidateOnTransition('unmount', (): void => {
+    });
     // Always drop the 120 Hz request and its idle timer: a detached host
     // must never keep the panel at 120 Hz while the user reads statically.
     this.frameBooster.dispose();
@@ -1125,8 +1295,11 @@ export struct MuseWebHost {
    * frame preceded both VizCompositorTh SIGSEGVs).
    */
   private retireStartupOverlay(event: StartupOverlayEvent): void {
-    if (retiresStartupOverlay(event)) {
+    if (retiresStartupOverlay(event) && this.awaitingFirstContent) {
       this.awaitingFirstContent = false;
+      if (this.startupTimeline !== null) {
+        this.startupTimeline.mark(StartupPhase.OVERLAY_RETIRED, Date.now());
+      }
     }
   }
 
@@ -1388,6 +1561,9 @@ export struct MuseWebHost {
           })
           .onPageBegin((event: OnPageBeginEvent) => {
             this.perfTracker.markPageBegin();
+            if (this.startupTimeline !== null) {
+              this.startupTimeline.mark(StartupPhase.PAGE_BEGIN, Date.now());
+            }
             this.isLoading = true;
             // Remember only REAL Muse URLs: about:blank (gate kill switch)
             // and resource:// error pages must never become the "home".
@@ -1402,6 +1578,9 @@ export struct MuseWebHost {
           })
           .onPageEnd((event: OnPageEndEvent) => {
             this.perfTracker.markPageEnd();
+            if (this.startupTimeline !== null) {
+              this.startupTimeline.mark(StartupPhase.PAGE_END, Date.now());
+            }
             this.logPerf();
             this.isLoading = false;
             this.retireStartupOverlay(StartupOverlayEvent.PAGE_END);
@@ -1439,6 +1618,9 @@ export struct MuseWebHost {
             // D1: first real paint — retire the startup overlay immediately
             // (onPageEnd is the fallback for pages that never report FCP).
             this.retireStartupOverlay(StartupOverlayEvent.FIRST_CONTENTFUL_PAINT);
+            if (this.startupTimeline !== null) {
+              this.startupTimeline.markFcpRelative(event.firstContentfulPaintMs);
+            }
             this.perfTracker.markFirstContentfulPaint(event.firstContentfulPaintMs);
             this.logPerf();
           })

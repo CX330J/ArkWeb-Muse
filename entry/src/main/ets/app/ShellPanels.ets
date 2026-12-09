@@ -639,7 +639,7 @@ function buildEmptyWebLoadState(): WebLoadState {
 @Component
 export struct MuseWebHostPanel {
   @Prop @Watch('onUiChanged') ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
-  @Prop isDark: boolean = false;
+  @Prop @Watch('onDarkModeChanged') isDark: boolean = false;
   @Prop topInsetVp: number = 0;
   @Prop bottomInsetVp: number = 0;
   @Prop navCommandTick: number = 0;
@@ -675,6 +675,34 @@ export struct MuseWebHostPanel {
   private menuResult: WebContextMenuResult | null = null;
   private downloadDialog: CustomDialogController | null = null;
   private downloadDialogOpen: boolean = false;
+  /** Iter 39: the initial isDark assignment is not a theme transition. */
+  private themeSeen: boolean = false;
+
+  aboutToAppear(): void {
+    this.themeSeen = true;
+  }
+
+  /**
+   * Iter 39 theme boundary: AppStorage IS_DARK_MODE changed. The coordinator
+   * bumps the active profile's Blankless epoch, clears every cached frame and
+   * bumps the transition tick, so the web host cancels any in-flight enable.
+   */
+  private onDarkModeChanged(): void {
+    if (!this.themeSeen) {
+      this.themeSeen = true;
+      return;
+    }
+    // Defer one microtask: the coordinator publishes a fresh snapshot, and
+    // doing that synchronously inside a @Watch during the parent render would
+    // re-enter the state update. The web host already invalidates its own
+    // Blankless generation synchronously in its isDark watch, so privacy is
+    // enforced immediately; only the persisted epoch/tick update is deferred.
+    Promise.resolve().then((): void => {
+      if (this.coordinator !== null) {
+        this.coordinator.noteBlanklessThemeChanged();
+      }
+    });
+  }
 
   private hostContext(): common.UIAbilityContext | null {
     try {
@@ -917,6 +945,16 @@ export struct MuseWebHostPanel {
             ? this.ui.activeProfile.lastUrl : MUSE_HOME_URL,
           documentStartScripts: this.ui.documentStartScripts,
           proxyGateReady: this.ui.proxyGateReady,
+          // Iter 39: Blankless perceived loading, strictly scoped to this
+          // profile's epoch + fingerprint/locale visual revision. The shared
+          // startup timeline lets the host mark dispatch/begin/FCP/page-end.
+          blanklessEnabled: true,
+          blanklessSessionEpoch: this.ui.blanklessSessionEpoch,
+          blanklessVisualRevision: this.ui.activeProfile.fingerprint.fingerprintHash
+            + ':' + this.ui.activeProfile.fingerprint.locale,
+          blanklessTransitionTick: this.ui.blanklessTransitionTick,
+          startupTimeline: this.coordinator !== null
+            ? this.coordinator.getStartupTimeline() : null,
           proxyGateStatusText: this.ui.proxyGateStatusText,
           proxyGateError: this.ui.proxyGateError,
           onRetryProxyGate: (): void => {

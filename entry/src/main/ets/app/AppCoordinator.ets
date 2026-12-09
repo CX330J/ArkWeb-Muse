@@ -33,9 +33,13 @@ import {
 } from '../core/notifications/NotificationModels';
 import { BackgroundKeeper } from '../proxy/core/BackgroundKeeper';
 import {
+  COOKIE_JAR_EPOCH,
+  COOKIE_JAR_MARKER_JSON,
   EDGE_PILL_SIDE,
   EDGE_PILL_Y_RATIO,
-  FILTER_CONFIG_JSON
+  FILTER_CONFIG_JSON,
+  STAGE_STARTED_AT_MS,
+  blanklessSessionEpochKey
 } from '../core/constants/StorageKeys';
 import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../proxy/core/ProxyConstants';
 import { HUKS_PAYLOAD_PREFIX } from '../core/security/HuksVault';
@@ -132,6 +136,23 @@ import {
   buildFingerprintDocumentStartScript,
   resetFingerprintScriptCache
 } from '../fingerprint/FingerprintScriptBuilder';
+import {
+  BLANKLESS_CACHE_CAPACITY_MB,
+  clearAllBlanklessCacheSafe,
+  configureBlanklessCacheCapacitySafe
+} from '../web/BlanklessLoadingPolicy';
+import {
+  CookieJarStateMarker,
+  CookieRestoreDecision,
+  ScriptBundleReport,
+  ScriptSourceEntry,
+  StartupPhase,
+  StartupTimelineTracker,
+  evaluateColdCookieRestorePolicy,
+  measureScriptBundleBytes,
+  parseCookieJarMarker,
+  serializeCookieJarMarker
+} from '../web/StartupTimingPolicy';
 import { buildDefaultEnhancementScripts } from '../web/WebEnhancementScripts';
 import {
   applyWebMemoryTrim,
@@ -292,6 +313,16 @@ export interface AppUiSnapshot {
    * through 127.0.0.1:<mixedPort> or refuse to open a socket while true.
    */
   proxyRequired: boolean;
+  /**
+   * Per-profile Blankless session epoch (0 = first-ever session, ineligible).
+   * Part of every Blankless cache key; bumped on privacy/visual transitions.
+   */
+  blanklessSessionEpoch: number;
+  /**
+   * Monotonic transition tick. A change tells MuseWebHost to invalidate any
+   * in-flight Blankless enable and drop the session's pending key immediately.
+   */
+  blanklessTransitionTick: number;
 }
 
 /** Placeholder profile rendered before the repository finishes loading. */
@@ -520,7 +551,9 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     proxyGateError: '',
     // Fail closed by default: until the live policy says otherwise, native
     // requests must not open a direct socket.
-    proxyRequired: true
+    proxyRequired: true,
+    blanklessSessionEpoch: 0,
+    blanklessTransitionTick: 0
   };
   return snapshot;
 }
@@ -726,6 +759,36 @@ export class AppCoordinator {
   private lastSanitizeClean: boolean = true;
   private switchProgress: ProfileSwitchProgress = buildIdleSwitchProgress();
 
+  /**
+   * Iter 39 atomic clean-jar marker state. `cookieJarEpoch` is the persisted
+   * monotonic epoch; 0 means no clean save has ever completed.
+   */
+  private cookieJarEpoch: number = 0;
+  /**
+   * True only once the CURRENT session is certified clean on disk: either the
+   * cold-start marker matched (skip) or the first clean Muse page end proved
+   * the document-start localStorage replay already ran. A kill before that
+   * page end leaves the persisted marker dirty, so the next cold start does
+   * the full restore instead of trusting a half-restored sandbox.
+   */
+  private cookieJarCleanCommitted: boolean = false;
+  /**
+   * True only when the CURRENT session's vault restore (or an intentional
+   * clear) completed without throwing. A failed HUKS restore must never be
+   * certified clean by a later page end.
+   */
+  private cookieJarRestoreHealthy: boolean = false;
+  /** Per-profile Blankless session epoch (0 = first-ever session). */
+  private blanklessSessionEpoch: number = 0;
+  /** Monotonic transition tick consumed by MuseWebHost's @Watch. */
+  private blanklessTransitionTick: number = 0;
+  /** One monotonic startup timeline per coordinator (shared with the host). */
+  private startupTimeline: StartupTimelineTracker = new StartupTimelineTracker();
+  /** Exact UTF-8 document-start script audit, measured once per cold start. */
+  private scriptByteReport: ScriptBundleReport | null = null;
+  /** True once the one compact startup timeline line was emitted. */
+  private startupLogEmitted: boolean = false;
+
   private proxySnapshot: ProxySnapshot = buildDefaultProxySnapshot();
   private subscriptions: Array<SubscriptionRecord> = [];
   /** Subscription ids currently feeding the chained transit pool. */
@@ -855,6 +918,27 @@ export class AppCoordinator {
     // Iter 35C: each (re)try decides the early boot afresh; a failed attempt's
     // flag must not suppress the retry's post-init startup boot.
     this.earlyStartupTriggered = false;
+    // Iter 39: one fresh monotonic timeline + one script-byte audit per cold
+    // start. The anchor is the real MyAbilityStage.onCreate timestamp when
+    // available (AppStorage), else this moment.
+    let stageAtMs: number = Date.now();
+    try {
+      const stageRaw: number | undefined = AppStorage.get<number>(STAGE_STARTED_AT_MS);
+      if (stageRaw !== undefined) {
+        stageAtMs = stageRaw;
+      }
+    } catch (err) {
+      // Non-UI harness: keep the local anchor.
+    }
+    // Reuse the SAME tracker instance: MuseWebHost holds it as a plain member
+    // (not @Prop), so replacing the object would leave the host marking a
+    // detached timeline. reset() gives a retry a clean slate in place.
+    this.startupTimeline.reset();
+    this.startupTimeline.markLaunch(stageAtMs);
+    this.startupTimeline.mark(StartupPhase.STAGE, stageAtMs);
+    this.startupTimeline.mark(StartupPhase.COORDINATOR_INIT, Date.now());
+    this.scriptByteReport = null;
+    this.startupLogEmitted = false;
     // P1-6: yield one macrotask BEFORE any synchronous cold-start work, so
     // ArkUI paints the initial loading-spinner frame first. The `dlopen` of
     // the 68 MB core and the YAML parsing otherwise block that very first
@@ -885,6 +969,12 @@ export class AppCoordinator {
       const logger: ILogger = CoreServices.logger;
       const prefs: IPreferencesStore = CoreServices.prefs;
       const vault: ISecureVault = CoreServices.vault;
+      // Iter 39: one engine-global Blankless cache budget for this process.
+      // Guarded wrapper: unsupported (801) engines return -1 and simply keep
+      // normal loading; numeric-only log.
+      const blanklessCapacityMb: number =
+        configureBlanklessCacheCapacitySafe(BLANKLESS_CACHE_CAPACITY_MB);
+      logger.info(TAG, 'blankless capacity=' + blanklessCapacityMb.toString() + 'mb');
       this.edgePillSide = prefs.getString(EDGE_PILL_SIDE, 'right') === 'left' ? 'left' : 'right';
       this.edgePillYRatio = this.clampEdgePillYRatio(
         prefs.getNumber(EDGE_PILL_Y_RATIO, 0.24));
@@ -924,6 +1014,7 @@ export class AppCoordinator {
       // starts with the restored profile (never the placeholder).
       this.rebuildDocumentStartScripts();
       this.remountWebHost();
+      this.startupTimeline.mark(StartupPhase.WEB_MOUNT, Date.now());
 
       if (!this.proxySubscribed) {
         this.proxyUnsubscribe = this.proxyManager.subscribe((snap: ProxySnapshot): void => {
@@ -934,7 +1025,9 @@ export class AppCoordinator {
       // Fail-closed decision BEFORE the first publish: the UI must mount with
       // the gate CLOSED (or intentionally DIRECT), never with a half-known
       // runtime that could let ArkWeb connect.
-      this.automationConfig = await this.proxyManager.getAutomationConfig();
+      // Iter 39 dedup: initRuntimeBranch() -> startProxyEarlyIfReady() already
+      // read this exact automation snapshot (and primed the enabled pool), so
+      // the post-Promise.all pass reuses it instead of a second disk load.
       this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
       this.automationState =
         mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
@@ -1009,19 +1102,49 @@ export class AppCoordinator {
     this.repo = repo;
     this.isolator = isolator;
     this.refreshProfiles();
+    // Iter 39: restore this profile's persisted Blankless session epoch.
+    // 0 keeps the first-ever session ineligible until a clean Muse page end.
+    this.blanklessSessionEpoch = this.readBlanklessEpoch(this.activeProfile.id);
     // P2-1 cold start: align the persistent cookie jar + document-start
     // storage replay with the ACTIVE profile. A previous process may have
     // been killed between capture and restore, so the jar cannot be trusted
-    // until the vault session is re-applied. Defensive: a vault/HUKS failure
-    // must never block the boot (the gate still controls network access).
+    // unless the atomic two-phase marker proves it is clean.
+    //
+    // Iter 39 clean-jar fast-path: skip the redundant HUKS restore IFF the
+    // marker is present, clean, owned by this exact profile and carries the
+    // expected positive jar epoch (and this is not incognito). ArkWeb keeps
+    // both cookies and localStorage on disk for the shared profile, and the
+    // sandbox is only wiped behind a `clean:false` marker, so a clean
+    // same-profile restart already has the freshest session on disk. Every
+    // missing/corrupt/mismatched case fails CLOSED to the full restore.
+    this.cookieJarEpoch = this.readCookieJarEpoch();
     if (!this.activeProfile.isIncognito) {
-      try {
-        const payload = await isolator.restoreProfileSession(this.activeProfile.id);
-        this.pendingStorageRestoreScript = payload !== null
-          ? isolator.buildStorageRestoreScript(payload.storage) : '';
-      } catch (err) {
-        CoreServices.logger.warn(TAG,
-          'cold-start session restore failed: ' + this.errText(err));
+      const prefs: IPreferencesStore = CoreServices.prefs;
+      const marker: CookieJarStateMarker | null = parseCookieJarMarker(
+        prefs.getString(COOKIE_JAR_MARKER_JSON, ''));
+      const decision: CookieRestoreDecision = evaluateColdCookieRestorePolicy(marker,
+        this.activeProfile.id, this.activeProfile.isIncognito, this.cookieJarEpoch);
+      if (decision.shouldSkipRestore) {
+        this.cookieJarCleanCommitted = true;
+        this.cookieJarRestoreHealthy = true;
+        CoreServices.logger.info(TAG, 'cookieRestore=skip reason=' + decision.reason);
+      } else {
+        this.cookieJarRestoreHealthy = false;
+        try {
+          const payload = await isolator.restoreProfileSession(this.activeProfile.id);
+          this.pendingStorageRestoreScript = payload !== null
+            ? isolator.buildStorageRestoreScript(payload.storage) : '';
+          this.cookieJarRestoreHealthy = true;
+        } catch (err) {
+          CoreServices.logger.warn(TAG,
+            'cold-start session restore failed: ' + this.errText(err));
+        }
+        // NOT clean yet: the document-start localStorage replay must actually
+        // run on the first Muse document before the marker may certify the
+        // whole session (cookies + localStorage). A kill before that page end
+        // leaves the marker dirty and the next boot restores again.
+        this.cookieJarCleanCommitted = false;
+        CoreServices.logger.info(TAG, 'cookieRestore=full reason=' + decision.reason);
       }
     }
   }
@@ -1057,11 +1180,13 @@ export class AppCoordinator {
       await this.subs.getActiveData();
       this.initSubLoadMs = Date.now() - subStartMs;
     }
-    // Warm the NAPI core here (idempotent; enable()/startCore() reuse the
-    // cached load result). Iter 35C: normally already dlopen'd by
-    // MyAbilityStage, so this is a cheap cache hit.
+    // Warm the NAPI core here. Iter 39: JOIN the AbilityStage's in-flight
+    // `MihomoCore.loadAsync()` single-flight promise instead of a synchronous
+    // `ensureCoreLoaded()` — the worker may still hold the native loader
+    // mutex, so a sync call would block the ArkUI main JS thread for the rest
+    // of the 68 MB dlopen (exactly the stall this pillar removes).
     const coreStartMs: number = Date.now();
-    this.proxyManager.ensureCoreLoaded();
+    await this.proxyManager.ensureCoreLoadedAsync();
     this.initCoreLoadMs = Date.now() - coreStartMs;
     await this.startProxyEarlyIfReady(settings);
   }
@@ -1306,6 +1431,11 @@ export class AppCoordinator {
     // P2-APP-9: the runtime error may embed a subscription URL / secret token;
     // redact it before it reaches the overlay text (and any toast).
     this.proxyGateError = redactSensitiveText(view.errorText);
+    // Iter 39: first verified gate-open of this launch is the FAST_GATE_OPEN
+    // anchor (later re-verifications never overwrite it).
+    if (view.ready && !this.startupTimeline.hasPhase(StartupPhase.FAST_GATE_OPEN)) {
+      this.startupTimeline.mark(StartupPhase.FAST_GATE_OPEN, Date.now());
+    }
     // A cold-start notification tap was held closed-gate; the moment the gate
     // opens this navigates the web host to the exact `muse.ai` target.
     this.flushPendingNotificationUrl();
@@ -1615,6 +1745,29 @@ export class AppCoordinator {
       scripts.push(defaults[i]);
     }
     this.documentStartScripts = scripts;
+    // Iter 39: exact UTF-8 byte audit, measured ONCE per cold start. Labels
+    // and byte counts only; the script bodies never leave this loop.
+    if (this.scriptByteReport === null) {
+      const entries: Array<ScriptSourceEntry> = [];
+      let enhancementIndex: number = 0;
+      for (let i = 0; i < scripts.length; i++) {
+        let label: string = '';
+        if (i === 0) {
+          label = 'FINGERPRINT';
+        } else if (i === 1 && this.pendingStorageRestoreScript.length > 0) {
+          label = 'STORAGE';
+        } else {
+          enhancementIndex++;
+          label = 'ENH_' + enhancementIndex.toString();
+        }
+        const entry: ScriptSourceEntry = {
+          label: label,
+          script: scripts[i].script
+        };
+        entries.push(entry);
+      }
+      this.scriptByteReport = measureScriptBundleBytes(entries);
+    }
   }
 
   /**
@@ -1766,6 +1919,198 @@ export class AppCoordinator {
   }
 
   // --------------------------------------------------------------------------
+  // Iter 39: clean-jar marker, Blankless epochs & startup timeline
+  // --------------------------------------------------------------------------
+
+  /** Persisted cookie-jar epoch (0 = never cleanly persisted). */
+  private readCookieJarEpoch(): number {
+    const raw: number = CoreServices.prefs.getNumber(COOKIE_JAR_EPOCH, 0);
+    if (!Number.isFinite(raw) || raw <= 0) {
+      return 0;
+    }
+    return Math.floor(raw);
+  }
+
+  /**
+   * Atomic two-phase marker, phase 1: bump the monotonic epoch and persist
+   * `clean:false` BEFORE any cookie mutation. A crash at ANY later point
+   * leaves a dirty marker, so the next cold start performs the full restore.
+   */
+  private async beginCookieJarTransition(reason: string): Promise<void> {
+    this.cookieJarEpoch = this.cookieJarEpoch > 0 ? this.cookieJarEpoch + 1 : 1;
+    this.cookieJarCleanCommitted = false;
+    this.cookieJarRestoreHealthy = false;
+    const marker: CookieJarStateMarker = {
+      ownerProfileId: '',
+      clean: false,
+      jarEpoch: this.cookieJarEpoch,
+      updatedAtMs: Date.now()
+    };
+    const prefs: IPreferencesStore = CoreServices.prefs;
+    await prefs.putNumber(COOKIE_JAR_EPOCH, this.cookieJarEpoch);
+    await prefs.putString(COOKIE_JAR_MARKER_JSON, serializeCookieJarMarker(marker));
+    CoreServices.logger.info(TAG, 'cookieJar dirty reason=' + reason
+      + ' epoch=' + this.cookieJarEpoch.toString());
+  }
+
+  /**
+   * Atomic two-phase marker, phase 2: only AFTER a full restore + save
+   * completed cleanly for a non-incognito profile may the jar be declared
+   * clean and owned by that profile at the current epoch.
+   */
+  private async commitCookieJarClean(profileId: string): Promise<void> {
+    if (this.cookieJarEpoch <= 0) {
+      this.cookieJarEpoch = 1;
+    }
+    const marker: CookieJarStateMarker = {
+      ownerProfileId: profileId,
+      clean: true,
+      jarEpoch: this.cookieJarEpoch,
+      updatedAtMs: Date.now()
+    };
+    const prefs: IPreferencesStore = CoreServices.prefs;
+    await prefs.putNumber(COOKIE_JAR_EPOCH, this.cookieJarEpoch);
+    await prefs.putString(COOKIE_JAR_MARKER_JSON, serializeCookieJarMarker(marker));
+  }
+
+  /**
+   * First clean Muse page end certifies the CURRENT session as clean on disk:
+   * cookies were saved by the restore and the document-start localStorage
+   * replay ran on this document. Only then may the cold-start fast-path skip
+   * the next redundant restore. No-op for incognito or when already clean.
+   */
+  private maybeCommitCookieJarClean(state: WebLoadState): void {
+    // A switch/incognito transition owns the jar: a late page event from the
+    // OUTGOING host must never certify the jar clean while it is being wiped.
+    if (this.switching || this.cookieJarCleanCommitted || this.activeProfile.isIncognito) {
+      return;
+    }
+    if (!this.cookieJarRestoreHealthy) {
+      return;
+    }
+    if (state.isLoading || state.hasError || !isMuseOrigin(state.currentUrl)) {
+      return;
+    }
+    if (this.cookieJarEpoch <= 0) {
+      this.cookieJarEpoch = 1;
+    }
+    this.cookieJarCleanCommitted = true;
+    this.commitCookieJarClean(this.activeProfile.id).catch((): void => {
+    });
+  }
+
+  /** Persisted per-profile Blankless epoch (0 = first-ever session). */
+  private readBlanklessEpoch(profileId: string): number {
+    if (profileId.length === 0) {
+      return 0;
+    }
+    const raw: number = CoreServices.prefs.getNumber(
+      blanklessSessionEpochKey(profileId), 0);
+    if (!Number.isFinite(raw) || raw <= 0) {
+      return 0;
+    }
+    return Math.floor(raw);
+  }
+
+  /** Next monotonic epoch for a profile (never 0). */
+  private nextBlanklessEpoch(profileId: string): number {
+    return this.readBlanklessEpoch(profileId) + 1;
+  }
+
+  private async persistBlanklessEpoch(profileId: string, epoch: number): Promise<void> {
+    if (profileId.length === 0) {
+      return;
+    }
+    await CoreServices.prefs.putNumber(blanklessSessionEpochKey(profileId), epoch);
+  }
+
+  private async bumpBlanklessEpoch(profileId: string): Promise<number> {
+    const next: number = this.nextBlanklessEpoch(profileId);
+    await this.persistBlanklessEpoch(profileId, next);
+    return next;
+  }
+
+  /**
+   * Transition boundary for Blankless: bump the tick (host @Watch cancels any
+   * in-flight enable) and clear the GLOBAL snapshot cache so pixels from the
+   * previous account/incognito/theme/visual revision can never survive.
+   */
+  private clearBlanklessOnTransition(reason: string): void {
+    this.blanklessTransitionTick = this.blanklessTransitionTick + 1;
+    const cleared: boolean = clearAllBlanklessCacheSafe();
+    CoreServices.logger.info(TAG, 'blankless transition reason=' + reason
+      + ' epoch=' + this.blanklessSessionEpoch.toString()
+      + ' tick=' + this.blanklessTransitionTick.toString()
+      + ' cleared=' + (cleared ? '1' : '0'));
+  }
+
+  /**
+   * First clean Muse page end for a non-incognito profile lifts the epoch
+   * from 0 (first-ever session, ineligible) to 1. Later page ends never bump
+   * it again — only privacy/visual transitions do.
+   */
+  private maybeAdvanceBlanklessEpoch(state: WebLoadState): void {
+    if (this.switching || this.activeProfile.isIncognito || this.blanklessSessionEpoch > 0) {
+      return;
+    }
+    if (state.isLoading || state.hasError || !isMuseOrigin(state.currentUrl)) {
+      return;
+    }
+    this.blanklessSessionEpoch = 1;
+    this.persistBlanklessEpoch(this.activeProfile.id, 1).catch((): void => {
+    });
+    this.publish();
+  }
+
+  /**
+   * One compact numeric/label-only startup line per cold start: monotonic
+   * timeline deltas plus the exact UTF-8 document-start script byte audit.
+   * Never contains a URL, profile id, node name or script text.
+   */
+  private maybeEmitStartupTimeline(state: WebLoadState): void {
+    if (this.startupLogEmitted) {
+      return;
+    }
+    if (state.isLoading || state.hasError || !isMuseOrigin(state.currentUrl)) {
+      return;
+    }
+    this.startupLogEmitted = true;
+    let suffix: string = '';
+    const report: ScriptBundleReport | null = this.scriptByteReport;
+    if (report !== null) {
+      suffix = ' scriptBytes=' + report.totalBytes.toString();
+      for (let i = 0; i < report.entries.length; i++) {
+        suffix += ' ' + report.entries[i].label + '='
+          + report.entries[i].utf8Bytes.toString();
+      }
+    }
+    CoreServices.logger.info(TAG, this.startupTimeline.formatLog() + suffix);
+  }
+
+  /** Shared monotonic startup timeline (MuseWebHost marks host-side phases). */
+  getStartupTimeline(): StartupTimelineTracker {
+    return this.startupTimeline;
+  }
+
+  /**
+   * App theme changed (light <-> dark): the Blankless key carries a theme bit,
+   * but the old-theme pixels are still cleared globally and the profile epoch
+   * is bumped so no stale frame can ever be selected after the boundary.
+   */
+  noteBlanklessThemeChanged(): void {
+    const profileId: string = this.activeProfile.id;
+    if (profileId.length === 0) {
+      return;
+    }
+    const next: number = this.nextBlanklessEpoch(profileId);
+    this.blanklessSessionEpoch = next;
+    this.persistBlanklessEpoch(profileId, next).catch((): void => {
+    });
+    this.clearBlanklessOnTransition('theme');
+    this.publish();
+  }
+
+  // --------------------------------------------------------------------------
   // account switching & fingerprint editing
   // --------------------------------------------------------------------------
 
@@ -1826,6 +2171,13 @@ export class AppCoordinator {
     this.switching = true;
     try {
       const current: MuseAccountProfile = this.activeProfile;
+      // Iter 39 atomic transition boundary, BEFORE any cookie mutation:
+      // 1) persist `clean:false` + a bumped jar epoch (crash-safe);
+      // 2) bump the TARGET's Blankless epoch and clear every cached snapshot
+      //    so old-account pixels can never be selected after the switch.
+      await this.beginCookieJarTransition('switch');
+      this.blanklessSessionEpoch = await this.bumpBlanklessEpoch(targetId);
+      this.clearBlanklessOnTransition('switch');
       this.setSwitchProgress(SwitchProgressStage.CAPTURING, '正在保存当前账号会话…', targetId);
       if (!current.isIncognito) {
         const url: string = this.currentUrl.length > 0 ? this.currentUrl : current.lastUrl;
@@ -1886,6 +2238,10 @@ export class AppCoordinator {
       const payload = await isolator.restoreProfileSession(targetId);
       this.pendingStorageRestoreScript = payload !== null
         ? isolator.buildStorageRestoreScript(payload.storage) : '';
+      this.cookieJarRestoreHealthy = true;
+      // Iter 39 phase 2 is deferred to the first clean Muse page end (see
+      // maybeCommitCookieJarClean): the localStorage replay must have run
+      // before the marker may certify the whole session.
       this.setSwitchProgress(SwitchProgressStage.REMOUNTING, '正在切换美区指纹并重载…', targetId);
       this.refreshProfiles(true);
       // New account: per-session throttles and the title baseline must not
@@ -1935,6 +2291,9 @@ export class AppCoordinator {
     this.switching = true;
     try {
       const current: MuseAccountProfile = this.activeProfile;
+      // Iter 39 transition boundary BEFORE the sandbox wipe: the dirty cookie
+      // marker + bumped jar epoch are persisted first (crash-safe).
+      await this.beginCookieJarTransition('incognito');
       this.setSwitchProgress(SwitchProgressStage.CAPTURING, '正在保存当前账号会话…', 'incognito');
       if (!current.isIncognito) {
         const url: string = this.currentUrl.length > 0 ? this.currentUrl : current.lastUrl;
@@ -1955,6 +2314,15 @@ export class AppCoordinator {
         return;
       }
       this.permissionCoordinator.resetSessionGrants();
+      // Iter 39 Blankless boundary (only after the wipe actually succeeded):
+      // bump the outgoing profile's epoch so its old frames can never be
+      // selected when the user returns, force the incognito session
+      // ineligible (epoch 0), and clear every cached snapshot globally.
+      if (!current.isIncognito) {
+        await this.bumpBlanklessEpoch(current.id);
+      }
+      this.blanklessSessionEpoch = 0;
+      this.clearBlanklessOnTransition('incognito');
       const ephemeral: MuseAccountProfile = repo.createEphemeralIncognitoProfile();
       this.activeProfile = ephemeral;
       this.auditState = buildAuditState(ephemeral, this.lastSanitizeClean);
@@ -1990,6 +2358,12 @@ export class AppCoordinator {
       if (updated === null) {
         return;
       }
+      // Iter 39: a new visual revision invalidates every cached snapshot.
+      const nextBlanklessEpoch: number = await this.bumpBlanklessEpoch(profileId);
+      if (this.activeProfile.id === profileId) {
+        this.blanklessSessionEpoch = nextBlanklessEpoch;
+      }
+      this.clearBlanklessOnTransition('fingerprint');
       this.refreshProfiles();
       if (this.activeProfile.id === profileId) {
         this.activeProfile = updated;
@@ -2019,6 +2393,12 @@ export class AppCoordinator {
       if (updated === null) {
         return;
       }
+      // Iter 39: a regenerated fingerprint is a new visual revision.
+      const nextBlanklessEpoch: number = await this.bumpBlanklessEpoch(profileId);
+      if (this.activeProfile.id === profileId) {
+        this.blanklessSessionEpoch = nextBlanklessEpoch;
+      }
+      this.clearBlanklessOnTransition('fingerprint');
       this.refreshProfiles();
       if (this.activeProfile.id === profileId) {
         this.activeProfile = updated;
@@ -2055,6 +2435,16 @@ export class AppCoordinator {
     }
     const isActive: boolean = this.activeProfile.id === profileId;
     const isolator: SessionIsolator | null = this.isolator;
+    // Iter 39: clearing the ACTIVE session mutates the live jar — persist the
+    // dirty marker BEFORE the wipe. A non-active clear never touches cookies.
+    if (isActive) {
+      await this.beginCookieJarTransition('clear');
+    }
+    const nextBlanklessEpoch: number = await this.bumpBlanklessEpoch(profileId);
+    if (isActive) {
+      this.blanklessSessionEpoch = nextBlanklessEpoch;
+    }
+    this.clearBlanklessOnTransition('clear');
     // P1-APP-4: clearing the ACTIVE profile's session must also wipe the live
     // Web sandbox — otherwise the cleared cookies/vault would still be live
     // in the running web host. A failed wipe aborts the clear.
@@ -2070,6 +2460,9 @@ export class AppCoordinator {
     }
     await repo.clearVault(profileId);
     if (isActive) {
+      // The jar was intentionally wiped and its vault removed: an empty,
+      // owner-consistent jar is a healthy state, certifiable at page end.
+      this.cookieJarRestoreHealthy = true;
       // Nothing may re-seed the wiped session: drop the switch-time storage
       // replay, rebuild the document-start scripts and remount the web host.
       this.pendingStorageRestoreScript = '';
@@ -2104,6 +2497,14 @@ export class AppCoordinator {
       }
       await this.switchProfile(nextId);
     }
+    // Iter 39: deleting a profile is a privacy boundary too — invalidate its
+    // snapshots. The cookie jar is only touched when the ACTIVE profile is
+    // deleted (switchProfile() already wrote the fail-closed marker there).
+    if (deletingActive) {
+      await this.beginCookieJarTransition('delete');
+    }
+    await this.bumpBlanklessEpoch(profileId);
+    this.clearBlanklessOnTransition('delete');
     const ok: boolean = await repo.deleteProfile(profileId);
     this.refreshProfiles();
     if (ok) {
@@ -3215,6 +3616,8 @@ export class AppCoordinator {
 
   attachController(controller: webview.WebviewController): void {
     this.controller = controller;
+    // Iter 39: monotonic ATTACH anchor for the cold-start timeline.
+    this.startupTimeline.mark(StartupPhase.ATTACH, Date.now());
     // New document: the title baseline restarts with the 1500 ms grace.
     this.titleBaseline = '';
     this.titleBaselineAt = Date.now();
@@ -3264,6 +3667,12 @@ export class AppCoordinator {
       this.gateOpenNavigationOwned = false;
     }
     this.clearStorageRestoreAfterFirstMusePageEnd(state);
+    // Iter 39: first clean Muse page end certifies the cookie jar (restore +
+    // localStorage replay), lifts the Blankless epoch from 0 to 1, and emits
+    // the ONE numeric startup timeline + script-byte audit line.
+    this.maybeCommitCookieJarClean(state);
+    this.maybeAdvanceBlanklessEpoch(state);
+    this.maybeEmitStartupTimeline(state);
     this.maybeScheduleIdlePrefetch(state);
   }
 
@@ -4243,7 +4652,9 @@ export class AppCoordinator {
       proxyGateReady: this.proxyGateReady,
       proxyGateStatusText: this.proxyGateStatusText,
       proxyGateError: this.proxyGateError,
-      proxyRequired: this.proxyRequired
+      proxyRequired: this.proxyRequired,
+      blanklessSessionEpoch: this.blanklessSessionEpoch,
+      blanklessTransitionTick: this.blanklessTransitionTick
     };
     return snap;
   }

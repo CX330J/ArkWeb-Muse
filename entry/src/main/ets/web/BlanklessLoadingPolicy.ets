@@ -515,6 +515,30 @@ export function emptyBlanklessInfo(): BlanklessInfoLike {
 }
 
 /**
+ * Spinner-deferral contract for an ACTIVATED Blankless transition frame.
+ *
+ * `setBlanklessLoadingWithKey(key, true)` returning SUCCESS means ArkWeb
+ * already verified `errCode === SUCCESS && similarity >= 0.35` and is
+ * painting the historical first-screen frame inside the `<Web>` surface. The
+ * opaque ArkUI `正在加载…` overlay (D1 crash guard) sits ABOVE that surface, so
+ * it must be dropped at load-dispatch time or the user keeps staring at the
+ * spinner while a perfectly good frame is already visible underneath.
+ *
+ * Returns true ONLY when ALL THREE hold:
+ *   - the Blankless enable actually activated (`activated === true`);
+ *   - the session is NOT incognito (a snapshot must never be shown there);
+ *   - the fail-closed proxy gate is open (no pre-gate rendering).
+ *
+ * Every other case keeps `awaitingFirstContent === true`, so the exact proven
+ * D1 spinner covers the unpainted surface until FCP / page end / error page —
+ * the crash-safe retirement policy is untouched.
+ */
+export function shouldDeferSpinnerForActivatedBlankless(blanklessActivated: boolean,
+  isIncognito: boolean, proxyGateReady: boolean): boolean {
+  return blanklessActivated && !isIncognito && proxyGateReady;
+}
+
+/**
  * Generation-guarded lifecycle around the documented two-phase SDK contract:
  * `get` before load, `set` after load.
  *

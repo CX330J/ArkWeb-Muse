@@ -70,3 +70,45 @@ export const FILTER_CONFIG_JSON: string = 'prefs.filterConfigJson';
  * mobile-US persona.
  */
 export const US_LOCALE_FORCE_ENABLED: string = 'prefs.usLocaleForceEnabled';
+
+// ==================== Preferences: atomic clean-jar cookie marker (Iter 39) ====================
+
+/**
+ * JSON-serialized `CookieJarStateMarker` (ownerProfileId / clean / jarEpoch /
+ * updatedAtMs). Written `clean:false` BEFORE any cookie mutation and
+ * `clean:true` only after a full vault restore + save completed, so a cold
+ * start can skip the redundant HUKS restore only for a clean same-profile jar.
+ */
+export const COOKIE_JAR_MARKER_JSON: string = 'prefs.cookieJar.markerJson';
+
+/**
+ * Monotonic positive cookie-jar epoch (persisted number, 0 = never cleanly
+ * persisted). Initialized to 1 on the first clean restore and incremented on
+ * every account switch / incognito entry / logout / session wipe / delete.
+ */
+export const COOKIE_JAR_EPOCH: string = 'prefs.cookieJar.epoch';
+
+// ==================== Preferences: Blankless session epoch (Iter 39) ====================
+
+/**
+ * Per-profile Blankless session epoch (persisted number, base key). The full
+ * key is `BLANKLESS_SESSION_EPOCH + '.' + profileId` (see
+ * `blanklessSessionEpochKey`). 0 means "first-ever session" and is
+ * ineligible; it becomes >= 1 after the first clean Muse page end and is
+ * incremented on every privacy/visual transition.
+ */
+export const BLANKLESS_SESSION_EPOCH: string = 'prefs.blankless.sessionEpoch';
+
+/** Builds the per-profile Blankless epoch key (never a raw URL or secret). */
+export function blanklessSessionEpochKey(profileId: string): string {
+  return BLANKLESS_SESSION_EPOCH + '.' + profileId;
+}
+
+// ==================== AppStorage: startup timeline anchor (Iter 39) ====================
+
+/**
+ * `Date.now()` captured at `MyAbilityStage.onCreate()` (AppStorage). The
+ * coordinator seeds its monotonic `StartupTimelineTracker` with this anchor so
+ * `stageTo*` deltas measure from real AbilityStage entry, not module load.
+ */
+export const STAGE_STARTED_AT_MS: string = 'muse_stage_started_at_ms';
