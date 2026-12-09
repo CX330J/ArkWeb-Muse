@@ -57,6 +57,12 @@
  *    (10 sockets ≤ 12 budget, down from 22); the deferred timer is
  *    fail-closed via shouldRunDeferredPostGatePrewarm(proxyGateReady,
  *    currentEpoch, scheduledEpoch) and epoch dedupe still holds.
+ *  - Iteration 33B: ICON_BOOST injects a document-start
+ *    `<style id="__museSvgSafeRaster">svg{filter:opacity(0.999);}</style>`
+ *    (no !important, specificity 0,0,1) so React hydration can never strip
+ *    Skia's safe SVG raster path and the bottom-tab icons never blink. The
+ *    sheet is idempotent, re-ensured on DOMContentLoaded and at the start of
+ *    every nudge pass, and skipped entirely on non-Muse hosts.
  *  - computeFirstScreenPaintMs: valid/zero/reversed/non-finite handling.
  *  - MuseNotifyBridge legacy notify(), structured notifyPayload(),
  *    isEnabled()/isForeground() probes and cancel() forwarding.
@@ -164,6 +170,7 @@ import {
   SVG_NUDGE_SETTLE_DELAY_MS,
   SVG_RESIZE_DEBOUNCE_MS,
   SVG_RESIZE_MIN_DELTA_PX,
+  SVG_SAFE_RASTER_STYLE_ID,
   WEB_NOTIFICATION_BRIDGE_JS,
   WEB_NOTIFICATION_DELTA_BUFFER_CHARS,
   WEB_NOTIFICATION_DOM_PREVIEW_WALK,
@@ -1115,6 +1122,87 @@ export default function webPerformanceTest() {
         expect(ICON_BOOST_JS.includes('if(document.hidden){return;}')).assertTrue();
         expect(ICON_BOOST_JS.includes('if(chunkPrewarmStarted){return;}')).assertTrue();
         expect(ICON_BOOST_JS.includes('(^|\\.)muse\\.ai$')).assertTrue();
+      });
+    });
+
+    // ---------- Iteration 33B: document-start CSS SVG raster shield ----------
+
+    describe('iter33bSvgRasterShield', () => {
+      it('exportsStableStyleIdAndEmbedsIt', 0, () => {
+        expect(SVG_SAFE_RASTER_STYLE_ID).assertEqual('__museSvgSafeRaster');
+        expect(ICON_BOOST_JS.includes(SVG_SAFE_RASTER_STYLE_ID)).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'var SVG_STYLE_ID="' + SVG_SAFE_RASTER_STYLE_ID + '";')).assertTrue();
+      });
+
+      it('injectsTheExactLowSpecificityRuleWithoutImportant', 0, () => {
+        expect(ICON_BOOST_JS.includes('var SVG_RASTER_CSS="svg{filter:opacity(0.999);}";'))
+          .assertTrue();
+        // Specificity (0,0,1) and NO !important: a page-authored class rule
+        // or inline style="filter:…" still overrides the shield.
+        expect(ICON_BOOST_JS.includes('svg{filter:opacity(0.999);}')).assertTrue();
+        const shieldStart: number = ICON_BOOST_JS.indexOf('var SVG_RASTER_CSS=');
+        const shieldEnd: number = ICON_BOOST_JS.indexOf('var ensureSvgRasterStyle=');
+        expect(shieldStart >= 0).assertTrue();
+        expect(shieldEnd > shieldStart).assertTrue();
+        expect(ICON_BOOST_JS.substring(shieldStart, shieldEnd).includes('!important'))
+          .assertFalse();
+      });
+
+      it('runsAtDocumentStartAfterTheMuseHostGuard', 0, () => {
+        // Right after the muse.ai hostname guard (non-Muse documents such as
+        // fp_selftest.html never receive the sheet) and BEFORE the preconnect
+        // hints / repair machinery.
+        const hostGuard: number = ICON_BOOST_JS.indexOf(
+          'if(!/(^|\\.)muse\\.ai$/.test(host))');
+        const ensureDef: number = ICON_BOOST_JS.indexOf('var ensureSvgRasterStyle=');
+        const firstEnsure: number = ICON_BOOST_JS.indexOf('ensureSvgRasterStyle();');
+        const preconnect: number = ICON_BOOST_JS.indexOf('var addPreconnect=');
+        expect(hostGuard >= 0).assertTrue();
+        expect(ensureDef > hostGuard).assertTrue();
+        expect(firstEnsure > ensureDef).assertTrue();
+        expect(preconnect > firstEnsure).assertTrue();
+        // Appended to documentElement (outside Next.js' reconciled <head> /
+        // <body> trees), with document.head as the fallback root.
+        expect(ICON_BOOST_JS.includes(
+          'var root=document.documentElement||document.head;')).assertTrue();
+      });
+
+      it('isIdempotentAndReEnsuredOnDclAndEveryRepairPass', 0, () => {
+        // getElementById guard: repeated document-start / DCL / pass calls
+        // never append a second <style>.
+        expect(ICON_BOOST_JS.includes(
+          'if(document.getElementById&&document.getElementById(SVG_STYLE_ID)){return;}'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('style.id=SVG_STYLE_ID;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('style.textContent=SVG_RASTER_CSS;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('root.appendChild(style);')).assertTrue();
+        // Re-ensured on DOMContentLoaded (hydration may reconcile <head>).
+        expect(ICON_BOOST_JS.includes(
+          'document.addEventListener("DOMContentLoaded",ensureSvgRasterStyle,{once:true});'))
+          .assertTrue();
+        // Re-ensured at the start of EVERY nudge pass (cold load, route,
+        // click, observer, IME resize): a removed node is restored before any
+        // SVG work happens.
+        expect(ICON_BOOST_JS.includes(
+          'var nudgeComplexSvgs=function(force,includeShort){try{' +
+            'ensureSvgRasterStyle();')).assertTrue();
+      });
+
+      it('keepsEveryLegacyRepairPassIntact', 0, () => {
+        // Defense in depth: the 19A inline filter stamping, the 26D/27B
+        // includeShort resize pass and the 31A idle/dirty scheduling stay.
+        expect(ICON_BOOST_JS.includes('st.filter="opacity(0.999)"')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'resizeTimer=setTimeout(function(){resizeTimer=0;runSvgNudge(true,true);},'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(sig.length===0){if(includeShort!==true){continue;}}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var scheduleIdle=function(fn,timeoutMs)')).assertTrue();
+        // The shield is pure DOM: one <style> creation + appendChild, no new
+        // event listener beyond the once-only DOMContentLoaded re-ensure.
+        expect(ICON_BOOST_JS.includes('document.createElement("style")')).assertTrue();
+        expect(ICON_BOOST_JS.includes('document.createElement("link")')).assertTrue();
       });
     });
 

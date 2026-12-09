@@ -640,6 +640,19 @@ export const ICON_BOOST_WINDOW_FLAG: string = '__museIconBoost';
 export const ICON_RETRY_DATASET_KEY: string = '__museRetried';
 /** Delay after the `load` event before the broken-image scan runs (ms). */
 export const ICON_RETRY_SCAN_DELAY_MS: number = 1500;
+/**
+ * `<style>` id of the document-start CSS SVG raster shield (Iteration 33B).
+ *
+ * `svg{filter:opacity(0.999);}` lives in a real stylesheet instead of only
+ * inline `svg.style.filter` attributes: React hydration reconciles inline
+ * `style` attributes (and may replace `<svg>` nodes) on muse.ai, which wiped
+ * the inline filter and made ArkWeb API 26's Skia drop the 6 bottom-tab
+ * icons until the next debounced repair pass — the observed startup
+ * "appear → vanish → reappear" blink. A stylesheet rule cannot be stripped
+ * by hydration. Specificity stays (0,0,1) with NO `!important`, so any
+ * page-authored class rule or inline `style="filter:…"` still wins.
+ */
+export const SVG_SAFE_RASTER_STYLE_ID: string = '__museSvgSafeRaster';
 
 // ---------------------------------------------------------------------------
 // Inline-SVG first-paint repair (Iteration 19A, proven in the 18B lab)
@@ -867,6 +880,20 @@ export const NEXT_CHUNK_PREWARM_STAGGER_MS: number = 150;
  *      self.__next_f inline payloads) with staggered low-priority
  *      same-origin fetches; failures are swallowed and nothing is mutated.
  *
+ *    Iteration 33B adds a document-start CSS raster shield that makes the
+ *    inline-filter repairs unnecessary for hydration churn: right after the
+ *    hostname guard, `<style id="__museSvgSafeRaster">` carrying
+ *    `svg{filter:opacity(0.999);}` (no `!important`, specificity 0,0,1) is
+ *    appended to `document.documentElement` (head fallback) BEFORE first
+ *    paint. React hydration reconciles inline `style` attributes — which
+ *    stripped the 19A inline `svg.style.filter` and made the 6 bottom-tab
+ *    icons vanish until the next pass — but it cannot strip a stylesheet
+ *    rule, so the safe Skia raster path survives SSR → hydration → route
+ *    transitions with zero blink. `ensureSvgRasterStyle()` is idempotent and
+ *    re-runs on DOMContentLoaded and at the start of every nudge pass, so
+ *    even a head reconciliation that removes the node is repaired at once.
+ *    Every 19A/24D/26D/27B/31A pass above stays intact (defense in depth).
+ *
  * The only layout mutation is the synchronous display:none → restore inside
  * one task (no paint occurs in between, so nothing flickers and hit-testing
  * is unchanged after the task). No click is forged and no request is
@@ -880,6 +907,34 @@ const ICON_BOOST_JS_BODY: string =
   'window.' + ICON_BOOST_WINDOW_FLAG + '=true;' +
   'var host=String(location.hostname||"").toLowerCase();' +
   'if(!/(^|\\.)muse\\.ai$/.test(host)){return "skip";}' +
+  // ---- Iteration 33B: document-start CSS SVG raster shield ----
+  // A persistent stylesheet rule (NOT an inline svg.style.filter) keeps
+  // every <svg> on Skia's offscreen image-filter raster path from pixel #0.
+  // React hydration reconciles inline `style` attributes and can replace
+  // <svg> nodes, which stripped the 19A inline filter and made the 6
+  // bottom-tab icons vanish until the next repair pass. A CSS rule cannot
+  // be stripped by hydration. Specificity is the lowest possible (0,0,1)
+  // with NO !important, so page-authored class rules and inline filters
+  // still override it. The <style> is appended to document.documentElement
+  // (outside Next.js' reconciled <head>/<body> trees; a <style> there is
+  // valid HTML5 and applies document-wide in Chromium/Blink); head is the
+  // fallback when documentElement does not exist yet. ensureSvgRasterStyle
+  // is idempotent (getElementById guard) and is re-run on DOMContentLoaded
+  // and at the start of every nudge pass, so an aggressive head
+  // reconciliation that removes the node is repaired immediately.
+  'var SVG_STYLE_ID="' + SVG_SAFE_RASTER_STYLE_ID + '";' +
+  'var SVG_RASTER_CSS="svg{filter:opacity(0.999);}";' +
+  'var ensureSvgRasterStyle=function(){try{' +
+  'if(document.getElementById&&document.getElementById(SVG_STYLE_ID)){return;}' +
+  'var root=document.documentElement||document.head;' +
+  'if(!root){return;}' +
+  'var style=document.createElement("style");' +
+  'style.id=SVG_STYLE_ID;' +
+  'style.textContent=SVG_RASTER_CSS;' +
+  'root.appendChild(style);' +
+  '}catch(e){}};' +
+  'ensureSvgRasterStyle();' +
+  'document.addEventListener("DOMContentLoaded",ensureSvgRasterStyle,{once:true});' +
   'var head=document.head||document.documentElement;' +
   'var origins=["' + FB_STATIC_CDN_ORIGIN + '","' + FB_CONTENT_CDN_ORIGIN + '"];' +
   'var addPreconnect=function(origin){try{' +
@@ -1015,6 +1070,9 @@ const ICON_BOOST_JS_BODY: string =
   'if(st&&!st.filter){st.filter="opacity(0.999)";}' +
   '}catch(e){}};' +
   'var nudgeComplexSvgs=function(force,includeShort){try{' +
+  // Iteration 33B: restore the CSS shield if anything removed it; the
+  // getElementById guard makes this a no-op on the normal path.
+  'ensureSvgRasterStyle();' +
   // Iteration 24D P0-1: a hidden document never pays a forced layout.
   'if(document.hidden){return;}' +
   'if(!document.querySelectorAll){return;}' +
