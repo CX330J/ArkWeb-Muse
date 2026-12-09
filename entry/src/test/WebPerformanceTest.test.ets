@@ -35,6 +35,12 @@
  *    never on taps, scrolls or address-bar micro-jitter. A viewport resize
  *    invalidates Skia's display list without rewriting `<path d>`, so the
  *    signature-gated paths cannot see it.
+ *  - Iteration 27B: the childList observer stamps EVERY nested `<svg>` of
+ *    an inserted subtree (24D stamped only the first, so the composer's
+ *    sibling mic icon next to the `+` never got the persistent filter),
+ *    and the >= 40 px resize pass repairs short-path icons too
+ *    (`includeShort`), so the mic joins the same batched display-list
+ *    reset. Clicks and sig-gated observer passes stay short-path-free.
  *  - computeFirstScreenPaintMs: valid/zero/reversed/non-finite handling.
  *  - MuseNotifyBridge legacy notify(), structured notifyPayload(),
  *    isEnabled()/isForeground() probes and cancel() forwarding.
@@ -766,8 +772,19 @@ export default function webPerformanceTest() {
         expect(ICON_BOOST_JS.includes('var sig=inspectSvgPaths(svg);')).assertTrue();
         // The legacy name stays as an alias for the pinned lifecycle test.
         expect(ICON_BOOST_JS.includes('var svgSignature=inspectSvgPaths;')).assertTrue();
-        // Early-exit nested-svg lookup instead of a full subtree traversal.
+        // Iteration 27B: the O(1) early-exit guard stays, but once a nested
+        // <svg> exists EVERY nested <svg> is stamped synchronously — the
+        // composer's `+` and sibling mic both receive the persistent filter
+        // before the next paint (24D stamped only the first).
         expect(ICON_BOOST_JS.includes('nd.querySelector("svg")')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'var nested=nd.querySelectorAll?nd.querySelectorAll("svg"):' +
+            '(nd.getElementsByTagName?nd.getElementsByTagName("svg"):[]);')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'for(var s=0;s<nested.length;s++){applySvgFilterTo(nested[s],true);}')).assertTrue();
+        // A directly inserted <svg> (React replacing just the icon node) is
+        // stamped too, short paths included.
+        expect(ICON_BOOST_JS.includes('if(tag==="svg"){applySvgFilterTo(nd,true);')).assertTrue();
         // The observer's pass is SIG-GATED, never forced.
         expect(ICON_BOOST_JS.includes(
           'requestAnimationFrame(function(){requestAnimationFrame(function(){runSvgNudge(false);});});'))
@@ -807,7 +824,10 @@ export default function webPerformanceTest() {
         // Iteration 26D: IME open/close resizes the WebView viewport, which
         // invalidates Skia's display list without rewriting any <path d> —
         // neither the signature gate nor the observer can see it. A PASSIVE
-        // resize listener repairs the complex SVGs once, debounced.
+        // resize listener repairs the SVGs once, debounced.
+        // Iteration 27B: the resize pass ALSO includes short-path icons
+        // (composer mic: < 300 chars), which inspectSvgPaths reports as "";
+        // they join the SAME single batched display-list reset.
         expect(ICON_BOOST_JS.includes(
           'window.addEventListener("resize",onViewportResize,{passive:true})')).assertTrue();
         expect(ICON_BOOST_JS.includes(
@@ -822,8 +842,15 @@ export default function webPerformanceTest() {
         // burst of IME slide-in resize events coalesces into that one pass.
         expect(SVG_RESIZE_DEBOUNCE_MS).assertEqual(220);
         expect(ICON_BOOST_JS.includes(
-          'resizeTimer=setTimeout(function(){resizeTimer=0;runSvgNudge(true);},' +
+          'resizeTimer=setTimeout(function(){resizeTimer=0;runSvgNudge(true,true);},' +
             SVG_RESIZE_DEBOUNCE_MS.toString() + ');')).assertTrue();
+        // includeShort is honored ONLY by this forced resize pass: short
+        // SVGs join the batch while the complex-path signature gate still
+        // applies to every sig-gated normal pass.
+        expect(ICON_BOOST_JS.includes(
+          'var nudgeComplexSvgs=function(force,includeShort)')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(sig.length===0){if(includeShort!==true){continue;}}')).assertTrue();
         // The resize path only ever FORCES a pass (the viewport invalidation
         // is invisible to the signature gate); it never adds a sig-gated one.
         const resizeStart: number = ICON_BOOST_JS.indexOf('var lastResizeH=');
@@ -831,8 +858,16 @@ export default function webPerformanceTest() {
         expect(resizeStart >= 0).assertTrue();
         expect(resizeEnd > resizeStart).assertTrue();
         const resizeBlock: string = ICON_BOOST_JS.substring(resizeStart, resizeEnd);
-        expect(resizeBlock.includes('runSvgNudge(true)')).assertTrue();
+        expect(resizeBlock.includes('runSvgNudge(true,true)')).assertTrue();
         expect(resizeBlock.includes('runSvgNudge(false)')).assertFalse();
+        // Clicks never include short SVGs (0 forced reflows on taps).
+        const clickStart: number = ICON_BOOST_JS.indexOf('var scheduleClickNudge');
+        const initialStart: number = ICON_BOOST_JS.indexOf('var armInitialNudge');
+        expect(clickStart >= 0).assertTrue();
+        expect(initialStart > clickStart).assertTrue();
+        const clickBlock: string = ICON_BOOST_JS.substring(clickStart, initialStart);
+        expect(clickBlock.includes('runSvgNudge(false)')).assertTrue();
+        expect(clickBlock.includes('runSvgNudge(true')).assertFalse();
       });
     });
 

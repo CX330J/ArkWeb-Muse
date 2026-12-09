@@ -512,11 +512,15 @@ export const SVG_RESIZE_DEBOUNCE_MS: number = 220;
  *    token streaming never triggers a scan. On a `d` rewrite the observer
  *    walks up to the owning `<svg>`, applies the filter synchronously in
  *    its microtask (before the next paint), then schedules ONE debounced
- *    (+120 ms) SIG-GATED reset. That is sufficient for 100 % of new and
- *    changed SVGs — a brand-new SVG has an empty stored signature and a
- *    rewritten `<path d>` hashes differently — while already-stamped
- *    unchanged icons never force a reflow. No transform, no `will-change`,
- *    no scroll listener.
+ *    (+120 ms) SIG-GATED reset. Inserted subtrees keep the O(1)
+ *    `querySelector("svg")` early-exit guard, but once a nested SVG is
+ *    found EVERY nested `<svg>` is stamped before the next paint
+ *    (Iteration 27B) — sibling icons such as the composer's `+` and mic
+ *    are all covered, not just the first one. That is sufficient for
+ *    100 % of new and changed SVGs — a brand-new SVG has an empty stored
+ *    signature and a rewritten `<path d>` hashes differently — while
+ *    already-stamped unchanged icons never force a reflow. No transform,
+ *    no `will-change`, no scroll listener.
  *
  *    Iteration 26D adds a strictly gated viewport-resize repair: opening or
  *    closing the soft keyboard resizes the WebView viewport, which
@@ -529,6 +533,22 @@ export const SVG_RESIZE_DEBOUNCE_MS: number = 220;
  *    does it schedule ONE SVG_RESIZE_DEBOUNCE_MS (220 ms) debounced
  *    `runSvgNudge(true)` pass. `nudgeComplexSvgs` keeps its own
  *    `document.hidden` guard, so a background resize stays free.
+ *
+ *    Iteration 27B closes the two short-path escapes the 24D/26D passes
+ *    left open (Pura 80 v11: the composer mic capsule dropped on IME open):
+ *    - The childList observer now stamps EVERY nested `<svg>` of an
+ *      inserted subtree. Iteration 24D stamped only the FIRST `<svg>`, so
+ *      the composer's sibling mic icon next to the `+` icon never received
+ *      the persistent filter.
+ *    - The debounced viewport-resize pass repairs EVERY visible `<svg>`,
+ *      including short-path icons like the mic whose `<path d>` is below
+ *      SVG_NUDGE_MIN_PATH_LENGTH (the 26D forced pass was still
+ *      signature-gated by `inspectSvgPaths`, which returns "" for short
+ *      paths). Short SVGs join the SAME single batched
+ *      display:none → offsetHeight → restore reset.
+ *    Both escapes are insertion-only / resize-only: cold-load, route,
+ *    click and observer passes keep the complex-path signature gate, so
+ *    ordinary browsing pays zero extra reflow work.
  *
  * The only layout mutation is the synchronous display:none → restore inside
  * one task (no paint occurs in between, so nothing flickers and hit-testing
@@ -616,12 +636,16 @@ const ICON_BOOST_JS_BODY: string =
   // path-tessellation path that drops long <path> data on first paint.
   // Existing page-owned filters win. Called synchronously from the
   // MutationObserver microtask so the very next paint is already safe.
-  'var applySvgFilterTo=function(svg){try{' +
-  'if(!svg||!hasComplexPath(svg)){return;}' +
+  // Iteration 27B: includeShort=true stamps EVERY inserted sibling icon
+  // (the composer mic's short path included); the complex-path gate stays
+  // for every other caller (attribute rewrites / normal passes).
+  'var applySvgFilterTo=function(svg,includeShort){try{' +
+  'if(!svg){return;}' +
+  'if(includeShort!==true&&!hasComplexPath(svg)){return;}' +
   'var st=svg["style"];' +
   'if(st&&!st.filter){st.filter="opacity(0.999)";}' +
   '}catch(e){}};' +
-  'var nudgeComplexSvgs=function(force){try{' +
+  'var nudgeComplexSvgs=function(force,includeShort){try{' +
   // Iteration 24D P0-1: a hidden document never pays a forced layout.
   'if(document.hidden){return;}' +
   'if(!document.querySelectorAll){return;}' +
@@ -633,9 +657,16 @@ const ICON_BOOST_JS_BODY: string =
   'var svg=svgs[i];' +
   'if(!svg){continue;}' +
   'var sig=inspectSvgPaths(svg);' +
-  'if(sig.length===0){continue;}' +
+  // Iteration 27B: the viewport-resize pass (includeShort=true) also
+  // repairs short-path icons (<300 chars, <rect>/<circle>/<line>) that
+  // inspectSvgPaths reports as "". They carry no signature to compare,
+  // so they simply join the ONE batched display-list reset.
+  'if(sig.length===0){' +
+  'if(includeShort!==true){continue;}' +
+  '}else{' +
   'if(!force&&sig===readSvgSig(svg)){continue;}' +
   'writeSvgSig(svg,sig);' +
+  '}' +
   'var prevDisplay="";' +
   'try{prevDisplay=(svg["style"]&&svg["style"].display)?svg["style"].display:"";}catch(e){}' +
   'batch.push({el:svg,display:prevDisplay});' +
@@ -654,7 +685,8 @@ const ICON_BOOST_JS_BODY: string =
   '}catch(e){}}' +
   'window.' + SVG_NUDGED_WINDOW_KEY + '=svgNudged;' +
   '}catch(e){}};' +
-  'var runSvgNudge=function(force){try{nudgeComplexSvgs(force===true);}catch(e){}};' +
+  'var runSvgNudge=function(force,includeShort){try{' +
+  'nudgeComplexSvgs(force===true,includeShort===true);}catch(e){}};' +
   // Iteration 24D P0-1: generation-gated, fully cancellable timer arrays.
   // clearAll() cancels EVERY pending pass of that kind on the next event;
   // the old code stored only timer #1, so passes 2–5 could never be
@@ -718,7 +750,7 @@ const ICON_BOOST_JS_BODY: string =
   'if(Math.abs(curH-lastResizeH)<' + SVG_RESIZE_MIN_DELTA_PX.toString() + '){return;}' +
   'lastResizeH=curH;' +
   'if(resizeTimer){clearTimeout(resizeTimer);}' +
-  'resizeTimer=setTimeout(function(){resizeTimer=0;runSvgNudge(true);},' +
+  'resizeTimer=setTimeout(function(){resizeTimer=0;runSvgNudge(true,true);},' +
   SVG_RESIZE_DEBOUNCE_MS.toString() + ');' +
   '}catch(e){}};' +
   'try{window.addEventListener("resize",onViewportResize,{passive:true});}catch(e){}' +
@@ -765,16 +797,25 @@ const ICON_BOOST_JS_BODY: string =
   'for(var j=0;j<nodes.length;j++){var nd=nodes[j];' +
   'if(!nd||nd.nodeType!==1){continue;}' +
   'var tag=nd.tagName?String(nd.tagName).toLowerCase():"";' +
-  'if(tag==="svg"){applySvgFilterTo(nd);relevant=true;}' +
+  'if(tag==="svg"){applySvgFilterTo(nd,true);relevant=true;}' +
   'else if(tag==="path"){var owner=nearestSvg(nd);' +
   'if(owner){applySvgFilterTo(owner);}relevant=true;}' +
   'else{' +
-  // Iteration 24D P2-3: early-exit at the FIRST nested <svg> instead of a
-  // full subtree traversal; getElementsByTagName stays only as a fallback
-  // for engines without querySelector.
+  // Iteration 27B: keep the 24D O(1) early-exit guard at the FIRST nested
+  // <svg> (non-icon subtrees still allocate nothing), but once one exists
+  // stamp EVERY nested <svg> — the composer row inserts the `+` icon and
+  // the sibling mic icon together, and the 24D "first only" loop left the
+  // mic without the persistent filter, so its top capsule vanished on the
+  // first post-IME paint. getElementsByTagName stays as the fallback for
+  // engines without querySelector.
   'var first=nd.querySelector?nd.querySelector("svg"):' +
   '(nd.getElementsByTagName?nd.getElementsByTagName("svg")[0]:null);' +
-  'if(first){applySvgFilterTo(first);relevant=true;}' +
+  'if(first){' +
+  'var nested=nd.querySelectorAll?nd.querySelectorAll("svg"):' +
+  '(nd.getElementsByTagName?nd.getElementsByTagName("svg"):[]);' +
+  'for(var s=0;s<nested.length;s++){applySvgFilterTo(nested[s],true);}' +
+  'relevant=true;' +
+  '}' +
   '}' +
   '}' +
   '}' +
