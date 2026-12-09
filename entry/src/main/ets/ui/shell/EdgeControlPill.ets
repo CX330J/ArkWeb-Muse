@@ -230,11 +230,15 @@ export function clampFabTop(candidateTop: number, topInsetVp: number, bottomInse
  *
  * Iteration 24E: the `muse.ai` web page renders a ~56vp bottom tab bar that
  * sits directly above the soft keyboard, so the old 12vp lift parked the pill
- * right on top of the left-most Chat tab icon. 68vp = the 56vp lifted tab bar
- * plus 12vp of visual breathing room, keeping the capsule fully clear of BOTH
- * the keyboard and the tab bar with zero occlusion.
+ * right on top of the left-most Chat tab icon. 68vp cleared the tab bar but
+ * still rested on the far-left lip of the `+ Message` composer above it.
+ *
+ * Iteration 26D: the composer pill is ~64vp tall and sits directly above the
+ * tab bar, so the clearance is 132vp = 56vp tab bar + 64vp composer + 12vp of
+ * visual breathing room. The capsule now glides fully clear of the keyboard,
+ * the tab bar AND the composer, touching neither.
  */
-const IME_KEYBOARD_CLEARANCE_VP: number = 68;
+const IME_KEYBOARD_CLEARANCE_VP: number = 132;
 /**
  * Minimum drop below the top inset even when an extreme IME covers nearly
  * the whole screen: the pill must never ride up under the status bar.
@@ -281,11 +285,11 @@ export function effectiveEdgePillViewportHeightVp(screenHeightVp: number, imeHei
  * With the IME closed the docked top passes through untouched, so the pill
  * glides back to the exact user-docked position. With the IME open the
  * rendered top is capped at `visibleBottom - pillHeightVp`, keeping the
- * capsule at least 68vp clear of the keyboard border — above the ~56vp
- * lifted web bottom tab bar plus 12vp of breathing room (never half-cut and
- * never occluding a tab icon) — while the `topInsetVp + 24` floor keeps it
- * under the status bar even when the keyboard covers nearly the whole
- * screen.
+ * capsule at least 132vp clear of the keyboard border — above the ~56vp
+ * lifted web bottom tab bar, the ~64vp `+ Message` composer and 12vp of
+ * breathing room (never half-cut, never occluding a tab icon or resting on
+ * the composer lip) — while the `topInsetVp + 24` floor keeps it under the
+ * status bar even when the keyboard covers nearly the whole screen.
  */
 function liftTopAboveIme(dockedTopVp: number, screenHeightVp: number, imeHeightVp: number,
   topInsetVp: number, pillHeightVp: number): number {
@@ -311,10 +315,10 @@ function liftTopAboveIme(dockedTopVp: number, screenHeightVp: number, imeHeightV
  *
  * Closed IME (`imeHeightVp <= 0`): returns the EXACT normal drag clamp
  * (clampFabTop) for `yRatio`, so nothing about the docked position changes.
- * Open IME: caps the rendered top so the pill sits fully above the keyboard
- * AND the ~56vp lifted web bottom tab bar (>= 68vp clearance) without ever
- * mutating the ratio itself — closing the keyboard restores the original
- * user-docked y.
+ * Open IME: caps the rendered top so the pill sits fully above the keyboard,
+ * the ~56vp lifted web bottom tab bar AND the ~64vp `+ Message` composer
+ * (>= 132vp clearance) without ever mutating the ratio itself — closing the
+ * keyboard restores the original user-docked y.
  */
 export function clampEdgePillTopForIme(screenHeightVp: number, imeHeightVp: number,
   topInsetVp: number, bottomInsetVp: number, yRatio: number, pillHeightVp: number): number {

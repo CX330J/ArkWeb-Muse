@@ -29,6 +29,12 @@
  *    reflows via generation-gated cancellable timers, a sig-gated
  *    observer pass, a `document.hidden` guard and single-walk path
  *    inspection.
+ *  - Iteration 26D: ICON_BOOST registers a passive `resize` listener that
+ *    runs ONE debounced (220 ms) forced SVG repair only after a viewport
+ *    height delta of >= 40 px (IME open/close or orientation change) —
+ *    never on taps, scrolls or address-bar micro-jitter. A viewport resize
+ *    invalidates Skia's display list without rewriting `<path d>`, so the
+ *    signature-gated paths cannot see it.
  *  - computeFirstScreenPaintMs: valid/zero/reversed/non-finite handling.
  *  - MuseNotifyBridge legacy notify(), structured notifyPayload(),
  *    isEnabled()/isForeground() probes and cancel() forwarding.
@@ -116,6 +122,8 @@ import {
   SVG_NUDGE_LOAD_LATE_MS,
   SVG_NUDGE_ROUTE_DELAY_MS,
   SVG_NUDGE_SETTLE_DELAY_MS,
+  SVG_RESIZE_DEBOUNCE_MS,
+  SVG_RESIZE_MIN_DELTA_PX,
   WEB_PERF_PROBE_DELAY_MS,
   WEB_PERF_PROBE_JS,
   WEB_PERF_WINDOW_FLAG,
@@ -793,6 +801,38 @@ export default function webPerformanceTest() {
           'document.addEventListener("DOMContentLoaded",armInitialNudge,{once:true})')).assertTrue();
         expect(ICON_BOOST_JS.includes(
           'window.addEventListener("load",armSafetyNudge,{once:true})')).assertTrue();
+      });
+
+      it('repairsSvgsOnceOnViewportHeightResizeOnly', 0, () => {
+        // Iteration 26D: IME open/close resizes the WebView viewport, which
+        // invalidates Skia's display list without rewriting any <path d> —
+        // neither the signature gate nor the observer can see it. A PASSIVE
+        // resize listener repairs the complex SVGs once, debounced.
+        expect(ICON_BOOST_JS.includes(
+          'window.addEventListener("resize",onViewportResize,{passive:true})')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'var lastResizeH=window.innerHeight||0;var resizeTimer=0;')).assertTrue();
+        // Strictly gated on a >= 40px height delta: scrolling, tapping and
+        // address-bar micro-jitter never schedule a repair.
+        expect(SVG_RESIZE_MIN_DELTA_PX).assertEqual(40);
+        expect(ICON_BOOST_JS.includes(
+          'if(Math.abs(curH-lastResizeH)<' + SVG_RESIZE_MIN_DELTA_PX.toString() + '){return;}'))
+          .assertTrue();
+        // ONE debounced forced pass (220 ms) after the viewport settles; a
+        // burst of IME slide-in resize events coalesces into that one pass.
+        expect(SVG_RESIZE_DEBOUNCE_MS).assertEqual(220);
+        expect(ICON_BOOST_JS.includes(
+          'resizeTimer=setTimeout(function(){resizeTimer=0;runSvgNudge(true);},' +
+            SVG_RESIZE_DEBOUNCE_MS.toString() + ');')).assertTrue();
+        // The resize path only ever FORCES a pass (the viewport invalidation
+        // is invisible to the signature gate); it never adds a sig-gated one.
+        const resizeStart: number = ICON_BOOST_JS.indexOf('var lastResizeH=');
+        const resizeEnd: number = ICON_BOOST_JS.indexOf('try{window.addEventListener("resize"');
+        expect(resizeStart >= 0).assertTrue();
+        expect(resizeEnd > resizeStart).assertTrue();
+        const resizeBlock: string = ICON_BOOST_JS.substring(resizeStart, resizeEnd);
+        expect(resizeBlock.includes('runSvgNudge(true)')).assertTrue();
+        expect(resizeBlock.includes('runSvgNudge(false)')).assertFalse();
       });
     });
 

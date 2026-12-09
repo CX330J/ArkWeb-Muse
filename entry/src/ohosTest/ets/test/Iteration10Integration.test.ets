@@ -243,7 +243,7 @@ export default function iteration10IntegrationTest() {
     });
 
     // ------------------------------------------------------------------
-    // Edge pill IME clamping (Iterations 22B / 24E)
+    // Edge pill IME clamping (Iterations 22B / 24E / 26D)
     // ------------------------------------------------------------------
     describe('edgePillImeClamping', () => {
       const SCREEN: number = 800;
@@ -252,8 +252,12 @@ export default function iteration10IntegrationTest() {
       const PILL_HEIGHT: number = 42;
       /** Lifted web bottom tab bar height the pill must clear (vp). */
       const TAB_BAR: number = 56;
-      /** Breathing room above the tab bar (vp). */
+      /** `+ Message` composer pill above the tab bar the pill must clear (vp). */
+      const COMPOSER: number = 64;
+      /** Breathing room above the composer (vp). */
       const TAB_BAR_GAP: number = 12;
+      /** Total IME clearance: tab bar + composer + breathing room (vp). */
+      const IME_CLEARANCE: number = TAB_BAR + COMPOSER + TAB_BAR_GAP;
 
       it('effectiveViewportHeightSubtractsOnlyTheOpenIme', 0, () => {
         expect(effectiveEdgePillViewportHeightVp(SCREEN, 0)).assertEqual(800);
@@ -277,16 +281,21 @@ export default function iteration10IntegrationTest() {
           .assertEqual(clampFabTop(0.84 * SCREEN, TOP_INSET, BOTTOM_INSET, SCREEN, PILL_HEIGHT));
       });
 
-      it('openImeLiftsThePillAboveTheKeyboardAnd56vpTabBar', 0, () => {
+      it('openImeLiftsThePillAboveKeyboardTabBarAndComposer', 0, () => {
+        // Iteration 26D: the clearance is 132vp = 56vp tab bar + 64vp
+        // `+ Message` composer + 12vp breathing room, so the capsule clears
+        // the keyboard, the tab bar AND the composer.
+        expect(IME_CLEARANCE).assertEqual(132);
         const ime: number = 300;
         const keyboardTop: number = SCREEN - ime;
         const lifted: number = clampEdgePillTopForIme(SCREEN, ime, TOP_INSET, BOTTOM_INSET,
           0.84, PILL_HEIGHT);
-        // Fully above the keyboard AND the lifted 56vp web bottom tab bar:
-        // bottom <= keyboardTop - (56 + 12).
-        expect(lifted + PILL_HEIGHT <= keyboardTop - 68).assertTrue();
-        expect(lifted + PILL_HEIGHT <= keyboardTop - TAB_BAR - TAB_BAR_GAP).assertTrue();
-        expect(lifted).assertEqual(keyboardTop - 68 - PILL_HEIGHT);
+        // Fully above the keyboard AND the lifted 56vp web bottom tab bar +
+        // 64vp composer: bottom <= keyboardTop - (56 + 64 + 12).
+        expect(lifted + PILL_HEIGHT <= keyboardTop - 132).assertTrue();
+        expect(lifted + PILL_HEIGHT <= keyboardTop - TAB_BAR - COMPOSER - TAB_BAR_GAP)
+          .assertTrue();
+        expect(lifted).assertEqual(keyboardTop - 132 - PILL_HEIGHT);
         // The yRatio is an INPUT only: closing the IME restores the exact
         // original docked y for the very same ratio.
         const restored: number = clampEdgePillTopForIme(SCREEN, 0, TOP_INSET, BOTTOM_INSET,
@@ -296,14 +305,17 @@ export default function iteration10IntegrationTest() {
         expect(restored > lifted).assertTrue();
       });
 
-      it('liftsADockedPillOutOfTheTabBarZone', 0, () => {
+      it('liftsADockedPillOutOfTheTabBarAndComposerZone', 0, () => {
         // Ratio 0.55 = 440vp: above a 300vp keyboard (top 500) yet INSIDE the
-        // lifted tab bar band (444..500). The 12vp lift used to leave the
-        // pill on the Chat tab icon; the 68vp lift must clear both.
+        // lifted tab bar + composer band (368..500). The 12vp lift used to
+        // leave the pill on the Chat tab icon and the 68vp lift parked it on
+        // the `+ Message` composer lip; the 132vp lift must clear both.
         const lifted: number = clampEdgePillTopForIme(SCREEN, 300, TOP_INSET, BOTTOM_INSET,
           0.55, PILL_HEIGHT);
-        expect(lifted).assertEqual(SCREEN - 300 - 68 - PILL_HEIGHT);
-        expect(lifted + PILL_HEIGHT <= SCREEN - 300 - TAB_BAR).assertTrue();
+        expect(lifted).assertEqual(SCREEN - 300 - 132 - PILL_HEIGHT);
+        expect(lifted + PILL_HEIGHT <= SCREEN - 300 - TAB_BAR - COMPOSER).assertTrue();
+        expect(lifted + PILL_HEIGHT <= SCREEN - 300 - TAB_BAR - COMPOSER - TAB_BAR_GAP)
+          .assertTrue();
       });
 
       it('pillAlreadyAboveTheKeyboardDoesNotMove', 0, () => {
@@ -312,9 +324,10 @@ export default function iteration10IntegrationTest() {
           0.10, PILL_HEIGHT);
         expect(clampEdgePillTopForIme(SCREEN, 300, TOP_INSET, BOTTOM_INSET, 0.10, PILL_HEIGHT))
           .assertEqual(docked);
-        // A hairline IME cannot pull a bottom-docked pill either.
+        // ANY positive IME sample reserves the full fixed 132vp clearance
+        // band (tab bar + composer + gap), independent of the keyboard size.
         expect(clampEdgePillTopForIme(SCREEN, 1, TOP_INSET, BOTTOM_INSET, 0.84, PILL_HEIGHT))
-          .assertEqual(clampFabTop(0.84 * SCREEN, TOP_INSET, BOTTOM_INSET, SCREEN, PILL_HEIGHT));
+          .assertEqual(SCREEN - 1 - IME_CLEARANCE - PILL_HEIGHT);
       });
 
       it('extremeImeStillStaysBelowTheTopInset', 0, () => {

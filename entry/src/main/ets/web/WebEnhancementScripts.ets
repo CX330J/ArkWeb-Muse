@@ -27,12 +27,18 @@
  * one sig-gated pass at route +250 ms plus one safety forced pass at
  * +1800 ms, and a single sig-gated pass at click +250 ms (clicks never
  * force a layout). Every route/click timer is cancellable and
- * generation-gated, so a burst of taps cannot accumulate passes. No pass
- * ever runs while `document.hidden` is true, and none runs during
- * scroll/fling. Touch/wheel listeners default to passive on root targets
- * (SCROLL_PERF_JS), and the tap/hover fix is pure injected CSS: zero JS
- * runs on touchstart/touchend, so the tap path never pays a DOM walk, a
- * style recalc or a click-retargeting attribute write.
+ * generation-gated, so a burst of taps cannot accumulate passes. Iteration
+ * 26D adds exactly ONE more pass: a forced repair debounced 220 ms after a
+ * viewport-height change of >= 40 px (IME open/close, orientation), because
+ * a viewport resize invalidates Skia's display list without mutating any
+ * `d` attribute — no other pass would re-record the dropped paths. The
+ * resize listener is passive and a <= 40 px delta (scroll, tap, address-bar
+ * jitter) never schedules anything. No pass ever runs while
+ * `document.hidden` is true, and none runs during scroll/fling. Touch/wheel
+ * listeners default to passive on root targets (SCROLL_PERF_JS), and the
+ * tap/hover fix is pure injected CSS: zero JS runs on
+ * touchstart/touchend, so the tap path never pays a DOM walk, a style
+ * recalc or a click-retargeting attribute write.
  */
 
 import {
@@ -433,6 +439,20 @@ export const SVG_NUDGE_SETTLE_LATE_MS: number = 3000;
 export const SVG_NUDGE_SETTLE_LAST_MS: number = 4500;
 /** Coalescing debounce for the observer-driven display-list reset (ms). */
 export const SVG_NUDGE_OBSERVER_DEBOUNCE_MS: number = 120;
+/**
+ * Minimum viewport-height delta (px) that counts as an IME open/close or an
+ * orientation change (Iteration 26D). Scrolling, tapping and address-bar
+ * micro-jitter never move `window.innerHeight` by this much, so the resize
+ * repair stays completely off the tap/fling path.
+ */
+export const SVG_RESIZE_MIN_DELTA_PX: number = 40;
+/**
+ * Debounce after the last qualifying viewport resize before ONE forced SVG
+ * repair pass runs (ms). The IME slide-in produces a burst of resize events;
+ * this coalesces them into a single display-list reset once the viewport
+ * has settled.
+ */
+export const SVG_RESIZE_DEBOUNCE_MS: number = 220;
 
 /**
  * Passive icon warm-up + broken-icon recovery for Muse pages.
@@ -497,6 +517,18 @@ export const SVG_NUDGE_OBSERVER_DEBOUNCE_MS: number = 120;
  *    rewritten `<path d>` hashes differently — while already-stamped
  *    unchanged icons never force a reflow. No transform, no `will-change`,
  *    no scroll listener.
+ *
+ *    Iteration 26D adds a strictly gated viewport-resize repair: opening or
+ *    closing the soft keyboard resizes the WebView viewport, which
+ *    invalidates Skia's display list for complex SVGs (the composer mic's
+ *    top capsule went missing) WITHOUT mutating any `<path d>` — so neither
+ *    the signature gate nor the observer could see it. A passive `resize`
+ *    listener compares `window.innerHeight` against the last sample and
+ *    only when the delta is >= SVG_RESIZE_MIN_DELTA_PX (40 px: IME
+ *    open/close or orientation — never scroll, tap or address-bar jitter)
+ *    does it schedule ONE SVG_RESIZE_DEBOUNCE_MS (220 ms) debounced
+ *    `runSvgNudge(true)` pass. `nudgeComplexSvgs` keeps its own
+ *    `document.hidden` guard, so a background resize stays free.
  *
  * The only layout mutation is the synchronous display:none → restore inside
  * one task (no paint occurs in between, so nothing flickers and hit-testing
@@ -673,6 +705,23 @@ const ICON_BOOST_JS_BODY: string =
   '}catch(e){}' +
   'try{document.addEventListener("click",scheduleClickNudge,' +
   '{capture:true,passive:true});}catch(e){}' +
+  // Iteration 26D: opening/closing the IME resizes the WebView viewport and
+  // invalidates Skia's display list for complex SVGs WITHOUT rewriting any
+  // <path d> — the signature gate and the observer would never see it. A
+  // passive resize listener repairs once, debounced, ONLY when the height
+  // delta is >= 40px (IME open/close / orientation change): scrolling,
+  // tapping and address-bar micro-jitter never move innerHeight that far.
+  // nudgeComplexSvgs keeps its own document.hidden guard.
+  'var lastResizeH=window.innerHeight||0;var resizeTimer=0;' +
+  'var onViewportResize=function(){try{' +
+  'var curH=window.innerHeight||0;' +
+  'if(Math.abs(curH-lastResizeH)<' + SVG_RESIZE_MIN_DELTA_PX.toString() + '){return;}' +
+  'lastResizeH=curH;' +
+  'if(resizeTimer){clearTimeout(resizeTimer);}' +
+  'resizeTimer=setTimeout(function(){resizeTimer=0;runSvgNudge(true);},' +
+  SVG_RESIZE_DEBOUNCE_MS.toString() + ');' +
+  '}catch(e){}};' +
+  'try{window.addEventListener("resize",onViewportResize,{passive:true});}catch(e){}' +
   // Mutation-driven repair: muse.ai's SPA can rewrite tab-bar path data at
   // ANY time after a route change (observed 2-9 s after the tap), and it
   // can mount new SVG icons at any time. A timer grid alone can miss that
