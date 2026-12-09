@@ -30,6 +30,7 @@ import proxyAsyncCoreLoadTest from './ProxyAsyncCoreLoad.test';
 import subscriptionsPoolCacheTest from './SubscriptionsPoolCache.test';
 import blanklessLoadingPolicyTest from './BlanklessLoadingPolicy.test';
 import startupTimingPolicyTest from './StartupTimingPolicy.test';
+import nodeListModelTest from './NodeListModel.test';
 
 export default function testsuite() {
   contractsSmokeTest();
@@ -63,4 +64,5 @@ export default function testsuite() {
   subscriptionsPoolCacheTest();
   blanklessLoadingPolicyTest();
   startupTimingPolicyTest();
+  nodeListModelTest();
 }
