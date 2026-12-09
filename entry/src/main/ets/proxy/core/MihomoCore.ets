@@ -10,6 +10,10 @@
  * - `load(bundleCodeDir, safeDir)` must be called BEFORE any start: safeDir is
  *   forwarded to the kernel's SAFE_PATHS during Go package init, which runs at
  *   dlopen time; setting it afterwards has no effect.
+ * - `loadAsync(bundleCodeDir, safeDir)` is the non-blocking variant: the same
+ *   load runs on a native worker thread (single-flight, so concurrent callers
+ *   share one in-flight Promise), and it falls back to the synchronous native
+ *   call on a legacy binary / test stub that lacks `loadCoreAsync`.
  * - `start(configPath)` parses config on a worker pool and resolves back on
  *   the JS thread; it is safe to await it from lifecycle code.
  * - `stop()` may be called while a start is still pending (the bridge requests
@@ -32,6 +36,13 @@ import mihomoNative, {
 export class MihomoCore {
   private static loaded: boolean = false;
   private static loadResult: CoreLoadResult | null = null;
+  /**
+   * Single-flight slot: concurrent `loadAsync()` calls share this ONE native
+   * load instead of queueing a second dlopen. Cleared as soon as that exact
+   * attempt settles (identity-guarded so a late settlement can never clear a
+   * newer attempt started after a failure).
+   */
+  private static inFlight: Promise<CoreLoadResult> | null = null;
 
   /** Normalize a subscription payload (YAML / Base64 / URI list) into mihomo YAML. */
   static normalizeSubscription(input: string): string {
@@ -51,6 +62,64 @@ export class MihomoCore {
     let result: CoreLoadResult;
     try {
       result = mihomoNative.loadCore(bundleCodeDir, safeDir);
+    } catch (err) {
+      const failResult: CoreLoadResult = {
+        ok: false,
+        path: '',
+        version: '',
+        error: 'NAPI exception: ' + MihomoCore.errText(err)
+      };
+      result = failResult;
+    }
+    MihomoCore.loaded = result.ok;
+    MihomoCore.loadResult = result;
+    return result;
+  }
+
+  /**
+   * Non-blocking, single-flight dlopen.
+   *
+   * The native `loadCoreAsync` performs setenv/dlopen/dlsym/MihomoVersion on
+   * a libuv worker thread, so the ArkUI main JS thread is never blocked by
+   * the kernel load. Concurrent calls (MyAbilityStage preload, AppCoordinator
+   * wiring, ProxyManager.startCore) all join the SAME in-flight Promise, so
+   * exactly one native load ever runs.
+   *
+   * The returned Promise never rejects: a NAPI failure / missing native
+   * binding is reported in-band through `CoreLoadResult.ok === false`, so
+   * callers fail closed exactly like the synchronous `load()`.
+   */
+  static loadAsync(bundleCodeDir: string, safeDir: string): Promise<CoreLoadResult> {
+    if (MihomoCore.loaded && MihomoCore.loadResult !== null) {
+      return Promise.resolve(MihomoCore.loadResult);
+    }
+    const running: Promise<CoreLoadResult> | null = MihomoCore.inFlight;
+    if (running !== null) {
+      return running;
+    }
+    const attempt: Promise<CoreLoadResult> = MihomoCore.runAsyncLoad(bundleCodeDir, safeDir);
+    MihomoCore.inFlight = attempt;
+    const clearIfCurrent = (): void => {
+      if (MihomoCore.inFlight === attempt) {
+        MihomoCore.inFlight = null;
+      }
+    };
+    attempt.then(clearIfCurrent).catch(clearIfCurrent);
+    return attempt;
+  }
+
+  /** Shared body of loadAsync (fallback + in-band error mapping). */
+  private static async runAsyncLoad(bundleCodeDir: string,
+    safeDir: string): Promise<CoreLoadResult> {
+    let result: CoreLoadResult;
+    try {
+      if (typeof mihomoNative.loadCoreAsync === 'function') {
+        result = await mihomoNative.loadCoreAsync(bundleCodeDir, safeDir);
+      } else {
+        // Legacy binary / local test stub: fall back to the synchronous NAPI
+        // call so behavior is exactly the pre-iter38b one.
+        result = mihomoNative.loadCore(bundleCodeDir, safeDir);
+      }
     } catch (err) {
       const failResult: CoreLoadResult = {
         ok: false,

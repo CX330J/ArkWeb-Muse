@@ -48,7 +48,7 @@ import {
   ProxySnapshot,
   ProxyTraffic
 } from '../../contracts/ProxyContracts';
-import { CoreOpResult, CoreStatusResult } from 'libmihomo.so';
+import { CoreLoadResult, CoreOpResult, CoreStatusResult } from 'libmihomo.so';
 import {
   AutomationDecision,
   NetworkAutoAction,
@@ -241,6 +241,82 @@ interface ChainedSelectionTarget {
   node: string;
 }
 
+/**
+ * Numeric-only sub-phase timings of ONE buildActiveConfig() pass (ms).
+ *
+ * Cold-start `config` used to be a single opaque number (462 ms median). The
+ * split makes the remaining duplication visible in the boot log:
+ *   - inputs: settings snapshot + subscription pool acquisition (a cache hit
+ *     after the generation-validated enabled-pool cache),
+ *   - chain:  the transit/landing chain injection builder (decrypt + YAML),
+ *   - yaml:   ConfigBuilder.buildMihomoConfig(),
+ *   - write:  open -> write -> close -> rename of the active config file.
+ */
+export interface ConfigBuildTiming {
+  inputsMs: number;
+  chainMs: number;
+  yamlMs: number;
+  writeMs: number;
+}
+
+/** All-zero timing for a build that failed before a phase could run. */
+export function emptyConfigBuildTiming(): ConfigBuildTiming {
+  const timing: ConfigBuildTiming = {
+    inputsMs: 0,
+    chainMs: 0,
+    yamlMs: 0,
+    writeMs: 0
+  };
+  return timing;
+}
+
+/**
+ * One numeric-only boot telemetry sample. Rendered by formatBootTiming();
+ * contains milliseconds/flags ONLY — never a node name, URL or secret.
+ */
+export interface BootTimingSample {
+  configMs: number;
+  kernelMs: number;
+  readyMs: number;
+  /** Residual wait on the web-proxy apply after the kernel became ready. */
+  applyJoinMs: number;
+  /** TOTAL applyWebProxy() callback latency (start -> resolved). */
+  applyTotalMs: number;
+  verifyMs: number;
+  probeWallMs: number;
+  fastGate: boolean;
+  totalMs: number;
+  slot0: boolean;
+  cfgInputsMs: number;
+  cfgChainMs: number;
+  cfgYamlMs: number;
+  cfgWriteMs: number;
+  /** Boot-relative timestamp of the fail-closed gate opening (-1 = never). */
+  fastGateOpenMs: number;
+}
+
+/**
+ * Render the single-line `boot timing:` telemetry contract.
+ *
+ * `fastGateOpen` is the boot-relative moment the fail-closed gate opened
+ * (an immediate `fastGateOpen at=…` line is logged at that instant too);
+ * this line is emitted later and must never be used as the gate-release
+ * timestamp. Pure + exported so the exact numeric-only shape is unit-tested.
+ */
+export function formatBootTiming(sample: BootTimingSample): string {
+  return 'boot timing: config=' + sample.configMs.toString() + 'ms kernel=' +
+    sample.kernelMs.toString() + 'ms ready=' + sample.readyMs.toString() +
+    'ms applyTotal=' + sample.applyTotalMs.toString() + 'ms applyJoin=' +
+    sample.applyJoinMs.toString() + 'ms verify=' + sample.verifyMs.toString() +
+    'ms probeWall=' + sample.probeWallMs.toString() + 'ms fastGate=' +
+    (sample.fastGate ? '1' : '0') + ' fastGateOpen=' +
+    sample.fastGateOpenMs.toString() + 'ms cfgInputs=' +
+    sample.cfgInputsMs.toString() + 'ms cfgChain=' + sample.cfgChainMs.toString() +
+    'ms cfgYaml=' + sample.cfgYamlMs.toString() + 'ms cfgWrite=' +
+    sample.cfgWriteMs.toString() + 'ms total=' + sample.totalMs.toString() +
+    'ms slot0=' + (sample.slot0 ? '1' : '0');
+}
+
 /** Result of building + atomically writing the live mihomo config. */
 interface ActiveConfigResult {
   ok: boolean;
@@ -258,6 +334,8 @@ interface ActiveConfigResult {
    * `extractPreseededFallbackChains()`.
    */
   preseededFallbackChains: Array<string>;
+  /** Numeric-only sub-phase breakdown of this build. */
+  timing: ConfigBuildTiming;
 }
 
 /** Optional chain-injection provider wired by Phase 1D/Phase 2 (no import cycle). */
@@ -1725,6 +1803,16 @@ export class ProxyManagerImpl implements IProxyManager {
    * mihomo's optimistic `unified-delay` without logging any node name.
    */
   private lastBootProbeWallMs: number = 0;
+  /**
+   * Boot telemetry (iter38b): monotonic start of the CURRENT startCore() pass
+   * and the boot-relative moment the fail-closed gate first opened (-1 until
+   * then). The immediate `fastGateOpen at=…ms` log line is emitted at that
+   * moment — BEFORE the gate-carrying state publish — because the old
+   * `boot timing` line is logged later and cannot be used as the gate-release
+   * timestamp (historical LoadUrlWithHeaders precedes it by ~1 s).
+   */
+  private bootStartedAtMs: number = 0;
+  private fastGateOpenAtMs: number = -1;
   /**
    * User-tapped transit that must stay inside the chained build even when it
    * is outside the normal 60-slot pool (temporary preferred override).
@@ -3622,6 +3710,26 @@ export class ProxyManagerImpl implements IProxyManager {
     return MihomoCore.load(this.bundleCodeDir, this.filesDir).ok;
   }
 
+  /**
+   * Non-blocking variant used by the boot path: joins the process-wide
+   * single-flight `MihomoCore.loadAsync()` promise instead of blocking the
+   * ArkUI JS thread with a synchronous dlopen. A preload already in flight
+   * from AbilityStage/AppCoordinator is shared, never duplicated.
+   *
+   * Returns the structured load result, or null when the runtime paths were
+   * never wired (the caller then fails closed exactly as before).
+   */
+  private async ensureCoreLoadedAsync(): Promise<CoreLoadResult | null> {
+    if (MihomoCore.isAvailable()) {
+      const loaded: CoreLoadResult = { ok: true, path: '', version: '' };
+      return loaded;
+    }
+    if (this.bundleCodeDir.length === 0 || this.filesDir.length === 0) {
+      return null;
+    }
+    return await MihomoCore.loadAsync(this.bundleCodeDir, this.filesDir);
+  }
+
   // --------------------------------------------------------------------------
   // core lifecycle internals
   // --------------------------------------------------------------------------
@@ -3697,6 +3805,10 @@ export class ProxyManagerImpl implements IProxyManager {
    * silently downgraded to an unchained airport IP.
    */
   private async buildActiveConfig(applyModeFromSettings: boolean): Promise<ActiveConfigResult> {
+    // Numeric-only sub-phase timing (iter38b): the boot log splits `config`
+    // into inputs / chain / yaml / write so the remaining duplicate reads and
+    // the real ConfigBuilder cost are visible without any PII.
+    const timing: ConfigBuildTiming = emptyConfigBuildTiming();
     const fail = (error: string): ActiveConfigResult => {
       const result: ActiveConfigResult = {
         ok: false,
@@ -3706,7 +3818,8 @@ export class ProxyManagerImpl implements IProxyManager {
         mixedPort: DEFAULT_MIXED_PORT,
         controllerPort: DEFAULT_CONTROLLER_PORT,
         signature: '',
-        preseededFallbackChains: []
+        preseededFallbackChains: [],
+        timing: timing
       };
       return result;
     };
@@ -3715,6 +3828,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (settings === null || subs === null) {
       return fail('runtime not wired');
     }
+    const inputsStartedAt: number = Date.now();
     // Iteration 16B cold-boot trim: `enableInternal()` has JUST loaded the
     // complete snapshot and every save*() mutates `getCached()` in place, so
     // re-reading every preference here is pure duplicate I/O. One-shot: the
@@ -3752,6 +3866,7 @@ export class ProxyManagerImpl implements IProxyManager {
     let data: ParsedSubscriptionData | null = null;
     if (this.mode === ProxyMode.CHAINED) {
       data = await subs.getEnabledPooledData();
+      timing.inputsMs = Date.now() - inputsStartedAt;
       const emptyError: string = chainedPoolStartError(subs.getEnabledSubscriptionIds().length);
       if (emptyError.length > 0) {
         // FAIL CLOSED with the exact user-facing Chinese error: never boot a
@@ -3763,11 +3878,13 @@ export class ProxyManagerImpl implements IProxyManager {
       }
     } else {
       data = await subs.getActiveData();
+      timing.inputsMs = Date.now() - inputsStartedAt;
       if (data === null || data.proxies.length === 0) {
         return fail('no local nodes; refresh a subscription first');
       }
     }
     // Phase 1D chain injection (optional): resolve transit/landing YAML.
+    const chainStartedAt: number = Date.now();
     let chain: ChainConfigInjection | null = null;
     if (this.chainInjectionBuilder !== null && this.mode === ProxyMode.CHAINED) {
       try {
@@ -3777,6 +3894,7 @@ export class ProxyManagerImpl implements IProxyManager {
         chain = null;
       }
     }
+    timing.chainMs = Date.now() - chainStartedAt;
     if (this.mode === ProxyMode.CHAINED && !isUsableChainInjection(chain)) {
       // FAIL CLOSED: never downgrade an enabled chained exit to plain 1-hop
       // airport nodes (that would expose the airport IP instead of the US
@@ -3800,12 +3918,15 @@ export class ProxyManagerImpl implements IProxyManager {
       chainInjection: chain !== undefined && chain !== null ? chain : undefined,
       preferUsOrder: true
     };
+    const yamlStartedAt: number = Date.now();
     const yaml: string = ConfigBuilder.buildMihomoConfig(input);
+    timing.yamlMs = Date.now() - yamlStartedAt;
     const configPath: string = this.filesDir + ACTIVE_CONFIG_FILENAME;
     // Atomic replace: write the sibling .tmp file, close it, then rename over
     // the live config. A crash/freeze mid-write can therefore never leave a
     // truncated mihomo_active.yaml that the next start would parse.
     const tmpPath: string = configPath + '.tmp';
+    const writeStartedAt: number = Date.now();
     try {
       const f = fileIo.openSync(tmpPath,
         fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
@@ -3822,8 +3943,10 @@ export class ProxyManagerImpl implements IProxyManager {
       } catch (cleanupErr) {
         // Best effort: the temp file is inert if it cannot be removed.
       }
+      timing.writeMs = Date.now() - writeStartedAt;
       return fail('config write failed: ' + this.errText(err));
     }
+    timing.writeMs = Date.now() - writeStartedAt;
     // CHAINED fast-boot seed (iter32a): the strict landing chains the composer
     // just baked into `自动容灾优选`, validated all-or-nothing. Empty in
     // STANDARD mode or on any non-chain member, so `startCore()` then keeps
@@ -3839,7 +3962,8 @@ export class ProxyManagerImpl implements IProxyManager {
       mixedPort: snap.mixedPort,
       controllerPort: snap.controllerPort,
       signature: computePoolSignature(data.proxies),
-      preseededFallbackChains: preseededFallbackChains
+      preseededFallbackChains: preseededFallbackChains,
+      timing: timing
     };
     return result;
   }
@@ -3886,6 +4010,9 @@ export class ProxyManagerImpl implements IProxyManager {
 
   private async startCore(generation: number): Promise<EnableResult> {
     const bootStartedAt: number = Date.now();
+    // Gate-open telemetry anchor for THIS boot pass (see markFastGateOpen).
+    this.bootStartedAtMs = bootStartedAt;
+    this.fastGateOpenAtMs = -1;
     // A failed start must never leave a plan from an older kernel config
     // behind for the next verified race.
     this.bootPlanCache = null;
@@ -3904,9 +4031,14 @@ export class ProxyManagerImpl implements IProxyManager {
     // the sticky heartbeat fired the timed refresh ~20 s after boot and its
     // kernel restart tore down a perfectly healthy proxy.
     this.lastTimedPoolRefreshAt = Date.now();
-    const load = MihomoCore.load(this.bundleCodeDir, this.filesDir);
-    if (!load.ok) {
-      return this.failEnable('kernel load failed: ' + (load.error !== undefined ? load.error : 'unknown'));
+    // ASYNC SINGLE-FLIGHT LOAD (iter38b): the dlopen runs on a native worker
+    // thread and is shared with any preload already in flight, so boot never
+    // blocks the ArkUI main JS thread and never double-loads the kernel.
+    const load: CoreLoadResult | null = await this.ensureCoreLoadedAsync();
+    if (load === null || !load.ok) {
+      const loadError: string = load !== null && load.error !== undefined
+        ? load.error : 'runtime paths not wired';
+      return this.failEnable('kernel load failed: ' + loadError);
     }
     const configStartedAt: number = Date.now();
     const cfg: ActiveConfigResult = await this.buildActiveConfig(true);
@@ -3933,7 +4065,15 @@ export class ProxyManagerImpl implements IProxyManager {
     // order: ArkWeb is locked to the local mixed port from the very first
     // millisecond of boot. A rejection still stops the kernel and fails
     // closed below with the exact same message.
-    const webProxyPromise: Promise<void> = this.applyWebProxy(cfg.mixedPort);
+    // applyTotal (iter38b): the FULL applyProxyOverride IPC latency, from
+    // call to callback. The join below only measures the residual wait, so
+    // the two numbers must never be conflated.
+    const applyStartedAt: number = Date.now();
+    let applyResolvedAt: number = -1;
+    const webProxyPromise: Promise<void> = this.applyWebProxy(cfg.mixedPort).then(
+      (): void => {
+        applyResolvedAt = Date.now();
+      });
     // The join below owns the error; this no-op catch only prevents an
     // unhandled rejection when the kernel-start path aborts first.
     webProxyPromise.catch((): void => {});
@@ -4033,8 +4173,11 @@ export class ProxyManagerImpl implements IProxyManager {
       return this.failEnable('apply web proxy failed: ' + this.errText(err));
     }
     // Critical-path cost of the web proxy: the time this boot still had to
-    // WAIT for it after the kernel became ready (usually ~0 ms).
+    // WAIT for it after the kernel became ready (usually ~0 ms). applyTotal
+    // above is the full IPC duration; applyJoin below is only this residual.
     const webProxyMs: number = Date.now() - webProxyJoinStartedAt;
+    const applyTotalMs: number = applyResolvedAt >= 0
+      ? applyResolvedAt - applyStartedAt : -1;
     if (generation !== this.lifecycleGeneration) {
       await this.removeWebProxy();
       return { ok: false, error: 'start canceled' };
@@ -4093,24 +4236,44 @@ export class ProxyManagerImpl implements IProxyManager {
       verified = await this.verifyAndSelectInitialExit(generation);
       verifyMs = Date.now() - verifyStartedAt;
     }
-    // Single-line boot telemetry: phase durations plus the numeric slot-0 and
-    // probe-wall markers only (no node names, URLs or secrets), so a slow boot
-    // can be diagnosed from one log line and v8 benchmarks prove the head
-    // start. `probeWall` exposes the REAL 2-hop dial cost that mihomo's
-    // `unified-delay` under-reports (~300 ms reported vs 1.45-2.20 s real).
-    // `fastGate=1` marks a pipelined boot (gate opened on the remembered
-    // route; verification still running in the background).
-    this.logInfo('boot timing: config=' + configMs.toString() + 'ms kernel=' +
-      kernelMs.toString() + 'ms ready=' + readyMs.toString() + 'ms webProxy=' +
-      webProxyMs.toString() + 'ms verify=' + verifyMs.toString() + 'ms probeWall=' +
-      this.lastBootProbeWallMs.toString() + 'ms fastGate=' +
-      (fastGate ? '1' : '0') + ' total=' +
-      (Date.now() - bootStartedAt).toString() + 'ms slot0=' +
-      (this.lastBootSlot0Hit ? '1' : '0'));
+    // Single-line boot telemetry: phase durations, the config sub-phases, the
+    // full applyProxyOverride latency vs its residual join wait, and the
+    // numeric slot-0/probe-wall/gate-open markers only (no node names, URLs
+    // or secrets), so a slow boot can be diagnosed from one log line and v8
+    // benchmarks prove the head start. `probeWall` exposes the REAL 2-hop dial
+    // cost that mihomo's `unified-delay` under-reports (~300 ms reported vs
+    // 1.45-2.20 s real). `fastGate=1` marks a pipelined boot (gate opened on
+    // the remembered route; verification still running in the background).
+    // `fastGateOpen` is the boot-relative gate-release moment; the immediate
+    // `fastGateOpen at=…` line was logged at that instant, BEFORE the
+    // gate-carrying publish — this line is emitted later and must never be
+    // used as the navigation-release timestamp.
+    const bootSample: BootTimingSample = {
+      configMs: configMs,
+      kernelMs: kernelMs,
+      readyMs: readyMs,
+      applyJoinMs: webProxyMs,
+      applyTotalMs: applyTotalMs,
+      verifyMs: verifyMs,
+      probeWallMs: this.lastBootProbeWallMs,
+      fastGate: fastGate,
+      totalMs: Date.now() - bootStartedAt,
+      slot0: this.lastBootSlot0Hit,
+      cfgInputsMs: cfg.timing.inputsMs,
+      cfgChainMs: cfg.timing.chainMs,
+      cfgYamlMs: cfg.timing.yamlMs,
+      cfgWriteMs: cfg.timing.writeMs,
+      fastGateOpenMs: this.fastGateOpenAtMs
+    };
+    this.logInfo(formatBootTiming(bootSample));
     if (generation !== this.lifecycleGeneration) {
       return { ok: false, error: 'start canceled' };
     }
     if (verified) {
+      // Immediate gate-open marker, right BEFORE the fail-closed state
+      // transition the next publish carries to snapshot listeners. Guarded so
+      // a pipelined boot logs only its FIRST (fast-gate) open.
+      this.markFastGateOpen('verified');
       this.snapshot.verifiedExitReady = true;
       this.snapshot.gateReason = '';
       this.snapshot.lastError = '';
@@ -4298,6 +4461,11 @@ export class ProxyManagerImpl implements IProxyManager {
       return false;
     }
     this.snapshot.activeNode = remembered;
+    // Immediate gate-open marker, right BEFORE the fail-closed state
+    // transition that the next publish carries to snapshot listeners. This is
+    // the true navigation-release moment of a pipelined boot; the later
+    // `boot timing` line is not.
+    this.markFastGateOpen('pipelined');
     this.snapshot.verifiedExitReady = true;
     this.snapshot.gateReason = '';
     this.snapshot.lastError = '';
@@ -4315,6 +4483,27 @@ export class ProxyManagerImpl implements IProxyManager {
         this.logWarn('pipelined boot background verification failed: ' + this.errText(err));
       });
     return true;
+  }
+
+  /**
+   * Immediate numeric gate-open marker (iter38b).
+   *
+   * Logged at the exact moment the fail-closed gate flips open — BEFORE the
+   * state publish that carries `verifiedExitReady` to snapshot listeners —
+   * because the `boot timing` line is emitted later and historically trails
+   * the actual navigation dispatch (`LoadUrlWithHeaders`) by ~1 s. First open
+   * per boot cycle wins; later re-verifications never overwrite it.
+   */
+  private markFastGateOpen(source: string): void {
+    if (this.fastGateOpenAtMs >= 0) {
+      return;
+    }
+    this.fastGateOpenAtMs = this.bootStartedAtMs > 0
+      ? Date.now() - this.bootStartedAtMs : 0;
+    // Numeric marker + fixed ASCII source token only — never a node name,
+    // URL or secret.
+    this.logInfo('fastGateOpen at=' + this.fastGateOpenAtMs.toString() +
+      'ms src=' + source);
   }
 
   /**

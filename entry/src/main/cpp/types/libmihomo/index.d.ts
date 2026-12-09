@@ -34,6 +34,12 @@ export interface CoreStatusResult {
 export interface MihomoNativeApi {
   /** dlopen the Go c-shared kernel. safeDir MUST be set before dlopen (SAFE_PATHS). */
   loadCore(bundleCodeDir: string, safeDir: string): CoreLoadResult;
+  /**
+   * Async variant of loadCore(): setenv/dlopen/dlsym/MihomoVersion run on a
+   * libuv worker thread, never on the ArkUI main JS thread. An already-loaded
+   * kernel resolves immediately without re-dlopening.
+   */
+  loadCoreAsync(bundleCodeDir: string, safeDir: string): Promise<CoreLoadResult>;
   /** Parse config and start listening on a worker pool; resolves on the JS thread. */
   coreStart(configPath: string): Promise<CoreOpResult>;
   /** Stop listening. Safe to call while a start is pending (requests cancellation). */

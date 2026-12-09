@@ -93,6 +93,19 @@ export interface BatchRefreshSummary {
   failedNames: Array<string>;
 }
 
+/**
+ * Numeric-only telemetry for the generation-validated enabled-pool cache.
+ * No ids, names, URLs or node data — safe to log if ever surfaced.
+ */
+export interface PoolCacheStats {
+  /** Monotonic pool-data generation (bumped on EVERY mutation). */
+  generation: number;
+  /** How many enabled-pool merges were actually computed. */
+  builds: number;
+  /** How many getEnabledPooledData() calls were served from the cache. */
+  hits: number;
+}
+
 /** Default worker count for refreshAllSubscriptions() (bounded fan-out). */
 export const DEFAULT_REFRESH_CONCURRENCY: number = 3;
 
@@ -708,6 +721,25 @@ export class Subscriptions {
   private enabledPooledNodes: Array<ProxyNode> = [];
   private enabledPooledGroups: Array<ProxyGroup> = [];
   private enabledPooledBuilt: boolean = false;
+  /**
+   * Monotonic generation counter for everything that can change the merged
+   * pool: registry edits, enable toggles, active-id ordering, node data
+   * refreshes and on-disk YAML writes. ANY mutation bumps it, which
+   * immediately invalidates the enabled-pool cache below.
+   */
+  private poolGeneration: number = 0;
+  /**
+   * Generation-validated in-memory cache of the merged ENABLED pool.
+   * A cold start used to rebuild this merge (disk YAML / parsed-JSON reads +
+   * per-node cloning) once in the coordinator's automation priming and AGAIN
+   * inside ProxyManager.buildActiveConfig(); with the cache the second pass
+   * is pure memory. Keyed by `(poolGeneration, sortedEnabledIds)`.
+   */
+  private enabledPoolCache: ParsedSubscriptionData | null = null;
+  private enabledPoolCacheKey: string = '';
+  private enabledPoolCacheValid: boolean = false;
+  private enabledPoolBuildCount: number = 0;
+  private enabledPoolHitCount: number = 0;
   private initialized: boolean = false;
 
   /**
@@ -830,6 +862,9 @@ export class Subscriptions {
   /** Switch the active subscription. */
   async setActive(id: string): Promise<void> {
     this.activeId = id;
+    // Active-first ordering changes the merged pool (and its duplicate-name
+    // disambiguation), so the enabled-pool cache is stale immediately.
+    this.invalidatePoolCache();
     const prefs: IPreferencesStore | null = this.prefs;
     if (prefs !== null) {
       try {
@@ -861,6 +896,7 @@ export class Subscriptions {
     if (!found) {
       return false;
     }
+    this.invalidatePoolCache();
     await this.persist();
     await this.getEnabledPooledData();
     return true;
@@ -910,32 +946,108 @@ export class Subscriptions {
     return this.buildPooledData(true);
   }
 
-  /** Shared pool builder (`enabledOnly` selects the chained-pool view). */
+  /**
+   * Shared pool builder (`enabledOnly` selects the chained-pool view).
+   *
+   * Enabled-pool builds are generation-validated: when neither the pool
+   * generation nor the enabled-id set changed since the last build, the
+   * merged result is served straight from memory (no disk YAML / parsed-JSON
+   * reads, no per-node cloning). Every mutation calls invalidatePoolCache(),
+   * so a stale provider can never survive a toggle/add/remove/refresh.
+   *
+   * Independent per-subscription cache loads run CONCURRENTLY (Promise.all)
+   * and stay in deterministic merge order: Promise.all preserves the input
+   * index order, so the active-first registry ordering is unchanged.
+   */
   private async buildPooledData(enabledOnly: boolean): Promise<ParsedSubscriptionData | null> {
     await this.init();
     const ordered: Array<SubscriptionRecord> = this.orderedRecords();
-    const inputs: Array<PooledSubscriptionInput> = [];
+    const cacheKey: string = enabledOnly ? this.enabledPoolKey() : '';
+    if (enabledOnly && this.enabledPoolCacheValid && this.enabledPoolCacheKey === cacheKey) {
+      this.enabledPoolHitCount++;
+      const cached: ParsedSubscriptionData | null = this.enabledPoolCache;
+      this.assignPoolView(true,
+        cached !== null ? cached.proxies : [],
+        cached !== null ? cached.groups : []);
+      return cached;
+    }
+    const selected: Array<SubscriptionRecord> = [];
     for (let i = 0; i < ordered.length; i++) {
       const record: SubscriptionRecord = ordered[i];
       if (enabledOnly && !isSubscriptionEnabled(record)) {
         continue;
       }
-      const data: ParsedSubscriptionData | null = await this.loadCached(record.id);
+      selected.push(record);
+    }
+    // Independent local cache loads: launch them all, then merge in input
+    // order so the deterministic subscription ordering is preserved.
+    const loads: Array<Promise<ParsedSubscriptionData | null>> = [];
+    for (let i = 0; i < selected.length; i++) {
+      loads.push(this.loadCached(selected[i].id));
+    }
+    const loaded: Array<ParsedSubscriptionData | null> = await Promise.all(loads);
+    const inputs: Array<PooledSubscriptionInput> = [];
+    for (let i = 0; i < selected.length; i++) {
+      const data: ParsedSubscriptionData | null = loaded[i];
       if (data !== null && data.proxies.length > 0) {
         const input: PooledSubscriptionInput = {
-          subscriptionName: record.name,
+          subscriptionName: selected[i].name,
           data: data
         };
         inputs.push(input);
       }
     }
-    if (inputs.length === 0) {
-      this.assignPoolView(enabledOnly, [], []);
-      return null;
+    let merged: ParsedSubscriptionData | null = null;
+    if (inputs.length > 0) {
+      merged = mergeSubscriptionPools(inputs);
     }
-    const merged: ParsedSubscriptionData = mergeSubscriptionPools(inputs);
-    this.assignPoolView(enabledOnly, merged.proxies, merged.groups);
+    if (enabledOnly) {
+      this.enabledPoolBuildCount++;
+      // Cache only when the generation did not move while the loads were in
+      // flight; a concurrent mutation means this result may already be stale.
+      if (this.enabledPoolKey() === cacheKey) {
+        this.enabledPoolCache = merged;
+        this.enabledPoolCacheKey = cacheKey;
+        this.enabledPoolCacheValid = true;
+      }
+    }
+    this.assignPoolView(enabledOnly,
+      merged !== null ? merged.proxies : [],
+      merged !== null ? merged.groups : []);
     return merged;
+  }
+
+  /**
+   * Cache key for the enabled-pool view: monotonic generation + the sorted
+   * set of enabled ids. A registry reorder alone does not change the id set,
+   * but every reorder path bumps the generation anyway.
+   */
+  private enabledPoolKey(): string {
+    const ids: Array<string> = this.getEnabledSubscriptionIds();
+    ids.sort();
+    return this.poolGeneration.toString() + '|' + ids.join(',');
+  }
+
+  /**
+   * Invalidate the enabled-pool cache. Called by EVERY mutation (add /
+   * update / remove / toggleEnabled / refresh / registry or YAML disk write)
+   * so a stale merged view can never be served after the source changed.
+   */
+  private invalidatePoolCache(): void {
+    this.poolGeneration++;
+    this.enabledPoolCache = null;
+    this.enabledPoolCacheKey = '';
+    this.enabledPoolCacheValid = false;
+  }
+
+  /** Numeric-only cache telemetry (unit tests + boot diagnostics). */
+  getPoolCacheStats(): PoolCacheStats {
+    const stats: PoolCacheStats = {
+      generation: this.poolGeneration,
+      builds: this.enabledPoolBuildCount,
+      hits: this.enabledPoolHitCount
+    };
+    return stats;
   }
 
   /** Publish one pool view (all-provider or enabled-only) as the sync cache. */
@@ -1002,6 +1114,8 @@ export class Subscriptions {
       return fetched;
     }
     this.records.push(record);
+    // Registry changed: the merged enabled pool must be recomputed.
+    this.invalidatePoolCache();
     if (this.activeId.length === 0) {
       this.activeId = id;
     }
@@ -1035,6 +1149,8 @@ export class Subscriptions {
     await this.writeRawYaml(id, parsed.rawYaml, parsed.data);
     this.dataCache.set(id, parsed.data);
     this.records.push(record);
+    // New provider + fresh node data: invalidate the merged pool cache.
+    this.invalidatePoolCache();
     if (this.activeId.length === 0) {
       this.activeId = id;
     }
@@ -1159,6 +1275,8 @@ export class Subscriptions {
     this.records = next;
     this.dataCache.delete(id);
     this.encryptedUrls.delete(id);
+    // Registry changed: the merged enabled pool must be recomputed.
+    this.invalidatePoolCache();
     if (this.activeId === id) {
       this.activeId = this.records.length > 0 ? this.records[0].id : '';
       const prefs: IPreferencesStore | null = this.prefs;
@@ -1345,6 +1463,8 @@ export class Subscriptions {
     }
     const cacheWritten: boolean = await this.writeRawYaml(record.id, parsed.rawYaml, parsed.data);
     this.dataCache.set(record.id, parsed.data);
+    // Fresh node data for this provider: immediately invalidate the merge.
+    this.invalidatePoolCache();
     if (!cacheWritten) {
       // The fresh data is usable for this session (memory cache), but the
       // on-disk last-known-good cache is unchanged. Do NOT advance updatedAt:
@@ -1492,6 +1612,9 @@ export class Subscriptions {
       }
       // POSIX rename: replaces the destination atomically in one step.
       fileIo.renameSync(tmpPath, path);
+      // The authoritative on-disk node source changed: any merged view is
+      // stale from this instant.
+      this.invalidatePoolCache();
       if (data !== undefined) {
         this.writeParsedCache(id, yaml, data);
       } else {
@@ -1566,6 +1689,9 @@ export class Subscriptions {
   }
 
   private async persist(): Promise<void> {
+    // Registry persistence is a source mutation boundary: any merged view
+    // built before this write must not be served afterwards.
+    this.invalidatePoolCache();
     const prefs: IPreferencesStore | null = this.prefs;
     if (prefs === null) {
       return;
