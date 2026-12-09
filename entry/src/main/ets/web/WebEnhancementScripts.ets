@@ -9,40 +9,45 @@
  * `runJavaScriptOnDocumentEnd` (Iteration 24D, `buildDeferredEnhancementScripts`)
  * so its ~4 KB never sit on the pre-FCP critical path.
  *
- * SCROLL-PERF AUDIT (Iteration 3, extended in 24D): no snippet below
+ * ICON-BOOST AUDIT (Iteration 40A, live-proven in iter38a): the bottom 6-tab
+ * icon blink is page-owned — Next.js hydration tears the 6 SSR `<svg>` icons
+ * out of the fixed bottom `<nav>` for ~1.3–1.8 s (`navsvg 6 → 0 → 6`, while
+ * `navy/navh` stay fixed). ICON_BOOST therefore runs ZERO SVG repair passes
+ * and performs ZERO writes on page-owned nodes:
+ *  - ONE document-start `<style id="__museSvgSafeRaster">` rule
+ *    (`svg{filter:opacity(0.999);}`, specificity 0,0,1, no `!important`)
+ *    keeps every SVG on Skia's safe offscreen raster path; a direct-childList
+ *    guard on `<head>` / `<html>` re-appends the sheet if hydration removes
+ *    it.
+ *  - ONE non-mutating `#__museNavGlyphHold` overlay may be mounted during a
+ *    <= 20 s cold-start window: when the bottom `<nav>` (`rect.top >
+ *    innerHeight*0.55`, `rect.width > innerWidth*0.65`) shows `>= 5` visible
+ *    (`>= 12 px`) `<svg>` icons, their deep clones plus exact viewport
+ *    rectangles are snapshotted; if hydration collapses the live count to
+ *    `<= 1`, the clones are placed over the empty circles until the live
+ *    icons return (or a 3,500 ms failsafe / `>= 40 px` resize /
+ *    `document.hidden`), then the overlay is removed and the observer
+ *    disconnects permanently.
+ *  - Meta CDN preconnects are deferred to `load + 1000 ms` (iter38a §2.2:
+ *    zero `static` / `scontent` requests are needed for first paint), and
+ *    the regional `scontent-*.fbcdn.net` learner starts in the same pass.
+ *  - Broken `<img>` one-shot retry, offscreen `decoding="async"` and the
+ *    bounded idle Next.js chunk prewarm are unchanged.
+ *
+ * SCROLL-PERF AUDIT (Iteration 3, extended in 24D/40A): no snippet below
  * registers a `scroll` / `mousemove` listener, and no MutationObserver
- * watches `document.body`. The DOM observers are bound directly to
- * `<title>` (subtree, with a non-subtree `<head>` rebind observer and an
- * 800 ms debounce), the inline-SVG repair observer on
- * `document.documentElement` (`attributeFilter: ['d']` + inserted
- * SVG/path elements only; streaming text nodes are rejected with an O(1)
- * `nodeType` check before any DOM query), and the buffered
- * PerformanceObserver pair in the perf probe (paint +
- * largest-contentful-paint), which disconnect inside their single
- * post-load report — they never poll. The inline-SVG repair applies its
- * persistent `filter: opacity(0.999)` synchronously in the observer
- * microtask (before the next paint) and batches display-list resets behind
- * one 120 ms debounce; its scheduled passes are ONLY: one sig-gated pass
- * at DOMContentLoaded +250 ms, one safety forced pass at load +1500 ms,
- * one sig-gated pass at route +250 ms plus one conditional forced pass at
- * +1800 ms (Iteration 31A: skipped when the route produced zero SVG
- * churn), and a single sig-gated pass at click +250 ms (clicks never
- * force a layout). The click, observer and +1800 ms route passes run in a
- * `requestIdleCallback` slice (rAF fallback) and, after cold load, scan
- * only the observer-fed dirty-SVG set instead of the whole document.
- * Every route/click timer is cancellable and generation-gated, so a burst
- * of taps cannot accumulate passes. Iteration
- * 26D adds exactly ONE more pass: a forced repair debounced 220 ms after a
- * viewport-height change of >= 40 px (IME open/close, orientation), because
- * a viewport resize invalidates Skia's display list without mutating any
- * `d` attribute — no other pass would re-record the dropped paths. The
- * resize listener is passive and a <= 40 px delta (scroll, tap, address-bar
- * jitter) never schedules anything. No pass ever runs while
- * `document.hidden` is true, and none runs during scroll/fling. Touch/wheel
- * listeners default to passive on root targets (SCROLL_PERF_JS), and the
- * tap/hover fix is pure injected CSS: zero JS runs on
- * touchstart/touchend, so the tap path never pays a DOM walk, a style
- * recalc or a click-retargeting attribute write.
+ * watches `document.body` or `characterData`. The document-start observers
+ * are exactly: the style-restoration guard (direct `childList` on
+ * `<head>`/`<html>` only, O(1) `getElementById` guard per callback) and the
+ * cold-start nav-glyph observer (`childList` + `subtree` on
+ * `document.documentElement`, active <= 20 s and disconnected on the first
+ * hydration recovery / failsafe / resize / hidden transition). Streaming
+ * text nodes are rejected with one O(1) `nodeType` check before any DOM
+ * query. The perf probe is callback-only and disconnects inside its single
+ * post-load report — it never polls. Touch/wheel listeners default to
+ * passive on root targets (SCROLL_PERF_JS), and the tap/hover fix is pure
+ * injected CSS: zero JS runs on touchstart/touchend, so the tap path never
+ * pays a DOM walk, a style recalc or a click-retargeting attribute write.
  */
 
 import {
@@ -641,18 +646,26 @@ export const ICON_RETRY_DATASET_KEY: string = '__museRetried';
 /** Delay after the `load` event before the broken-image scan runs (ms). */
 export const ICON_RETRY_SCAN_DELAY_MS: number = 1500;
 /**
- * `<style>` id of the document-start CSS SVG raster shield (Iteration 33B).
+ * `<style>` id of the document-start CSS SVG raster shield (Iteration 33B,
+ * the ONLY raster mechanism since Iteration 40A / iter38a Variant B).
  *
- * `svg{filter:opacity(0.999);}` lives in a real stylesheet instead of only
- * inline `svg.style.filter` attributes: React hydration reconciles inline
- * `style` attributes (and may replace `<svg>` nodes) on muse.ai, which wiped
- * the inline filter and made ArkWeb API 26's Skia drop the 6 bottom-tab
- * icons until the next debounced repair pass — the observed startup
- * "appear → vanish → reappear" blink. A stylesheet rule cannot be stripped
- * by hydration. Specificity stays (0,0,1) with NO `!important`, so any
- * page-authored class rule or inline `style="filter:…"` still wins.
+ * `svg{filter:opacity(0.999);}` lives in a real stylesheet instead of inline
+ * `svg.style.filter` attributes: React hydration reconciles inline `style`
+ * attributes (and may replace `<svg>` nodes) on muse.ai, which wiped the
+ * inline filter and made ArkWeb API 26's Skia drop the 6 bottom-tab icons
+ * until the next repair pass — the observed startup "appear → vanish →
+ * reappear" blink. A stylesheet rule cannot be stripped by hydration.
+ * Specificity stays (0,0,1) with NO `!important`, so any page-authored class
+ * rule or inline `style="filter:…"` still wins.
  */
 export const SVG_SAFE_RASTER_STYLE_ID: string = '__museSvgSafeRaster';
+/**
+ * Delay after `load` before the fixed Meta CDN preconnect hints are added
+ * (Iteration 40A). iter38a §2.2 measured ZERO `static` / `scontent` requests
+ * needed for first paint, so warming those sockets before load only steals
+ * connect time from the main document on the 2-hop proxy.
+ */
+export const CDN_PRECONNECT_DELAY_MS: number = 1000;
 
 // ---------------------------------------------------------------------------
 // Inline-SVG first-paint repair (Iteration 19A, proven in the 18B lab)
@@ -663,6 +676,11 @@ export const SVG_SAFE_RASTER_STYLE_ID: string = '__museSvgSafeRaster';
  * 300 catches the microphone capsule, the smiley outer ring, the share arrow
  * AND all five bottom-tab icons (Feed 1910, Ideas 1169, Goals 1923,
  * Library 1472/1306) while staying above trivial ticks/dividers (~200).
+ *
+ * LEGACY PIN (Iteration 40A): production JS no longer reads this value — the
+ * display-list repair pass was retired in favour of the CSS-only shield and
+ * the `#__museNavGlyphHold` continuity layer. The export stays because the
+ * mirrored Hypium suites pin the historical contract.
  */
 export const SVG_NUDGE_MIN_PATH_LENGTH: number = 300;
 /** Dataset key (with expando fallback) storing the per-SVG path signature. */
@@ -675,6 +693,8 @@ export const SVG_NUDGED_WINDOW_KEY: string = '__museSvgNudgedCount';
  * Delay after `DOMContentLoaded` for the cold-load SIG-GATED pass (ms).
  * Untouched icons carry no signature yet, so this pass repairs them
  * without ever forcing a layout for already-stamped icons.
+ *
+ * LEGACY PIN (Iteration 40A): no longer scheduled.
  */
 export const SVG_NUDGE_LOAD_EARLY_MS: number = 250;
 /**
@@ -682,14 +702,16 @@ export const SVG_NUDGE_LOAD_EARLY_MS: number = 250;
  * the ONLY forced pass of the cold-load schedule; hydration mutations
  * after it are repaired by the signature-gated observer instead of a
  * timer grid.
+ *
+ * LEGACY PIN (Iteration 40A): no longer scheduled.
  */
 export const SVG_NUDGE_LOAD_LATE_MS: number = 1500;
 /**
  * Legacy cold-load delay pins (ms). Iteration 24D reduced the cold-load
  * schedule to SVG_NUDGE_LOAD_EARLY_MS (sig-gated) +
- * SVG_NUDGE_LOAD_LATE_MS (safety forced); the remaining values stay
- * exported because the pinned WebLifecycle contract asserts them and they
- * document the lab-proven timing history.
+ * SVG_NUDGE_LOAD_LATE_MS (safety forced); Iteration 40A retired every
+ * scheduled repair pass. The values stay exported because the pinned
+ * contract asserts them and they document the lab-proven timing history.
  */
 export const SVG_NUDGE_LOAD_DELAY_MS: number = 500;
 export const SVG_NUDGE_LOAD_LATEST_MS: number = 3000;
@@ -708,6 +730,8 @@ export const SVG_NUDGE_CLICK_LATE_MS: number = 800;
  * Safety FORCED pass after a route change (ms). muse.ai replaces route
  * content 2–3 s after the tap, so ONE forced pass still guarantees a
  * repair after that re-render's first paint. Clicks never force.
+ *
+ * LEGACY PIN (Iteration 40A): no longer scheduled.
  */
 export const SVG_NUDGE_SETTLE_DELAY_MS: number = 1800;
 /** Legacy settle pass pins (ms); no longer scheduled (Iteration 24D). */
@@ -720,6 +744,10 @@ export const SVG_NUDGE_OBSERVER_DEBOUNCE_MS: number = 120;
  * orientation change (Iteration 26D). Scrolling, tapping and address-bar
  * micro-jitter never move `window.innerHeight` by this much, so the resize
  * repair stays completely off the tap/fling path.
+ *
+ * Iteration 40A reuses the same 40 px gate for the `#__museNavGlyphHold`
+ * safety release: any real viewport change invalidates the saved glyph
+ * rectangles, so the overlay is dropped immediately instead of drifting.
  */
 export const SVG_RESIZE_MIN_DELTA_PX: number = 40;
 /**
@@ -727,6 +755,8 @@ export const SVG_RESIZE_MIN_DELTA_PX: number = 40;
  * repair pass runs (ms). The IME slide-in produces a burst of resize events;
  * this coalesces them into a single display-list reset once the viewport
  * has settled.
+ *
+ * LEGACY PIN (Iteration 40A): no repair pass is scheduled any more.
  */
 export const SVG_RESIZE_DEBOUNCE_MS: number = 220;
 /**
@@ -734,22 +764,28 @@ export const SVG_RESIZE_DEBOUNCE_MS: number = 220;
  * MutationObserver records changed/inserted SVGs so click/observer passes
  * repair only what changed; if a pathological page mutates more than this
  * many SVGs between passes, the next pass falls back to one full scan.
+ *
+ * LEGACY PIN (Iteration 40A): the dirty-set machinery was retired with the
+ * repair passes.
  */
 export const SVG_NUDGE_DIRTY_MAX: number = 128;
 /**
  * `requestIdleCallback` timeout for the non-first-paint repair passes
  * (Iteration 31A P0-1). The callback yields to React's 300–700 ms click /
  * route longtasks but is guaranteed to run within 500 ms.
+ *
+ * Still used by the bounded idle Next.js chunk prewarm.
  */
 export const SVG_NUDGE_IDLE_TIMEOUT_MS: number = 500;
 /**
  * Max unique regional `scontent-*.fbcdn.net` origins learned per document
- * by the passive resource PerformanceObserver (Iteration 31A P0-2).
+ * by the passive resource PerformanceObserver (Iteration 31A P0-2). The
+ * learner now starts inside the deferred `load + 1000 ms` CDN pass.
  */
 export const FB_LEARNED_PRENCONNECT_MAX: number = 4;
 /**
  * Delay after `load` before the one-shot idle Next.js chunk prewarm (ms,
- * Iteration 31A P0-3). Runs after the icon retry and SVG safety passes.
+ * Iteration 31A P0-3). Runs after the icon retry and CDN preconnect pass.
  */
 export const NEXT_CHUNK_PREWARM_DELAY_MS: number = 2500;
 /** Max same-origin `/_next/static/chunks/*.js` URLs warmed per document. */
@@ -757,148 +793,110 @@ export const NEXT_CHUNK_PREWARM_MAX: number = 4;
 /** Stagger between successive chunk warm requests (ms). */
 export const NEXT_CHUNK_PREWARM_STAGGER_MS: number = 150;
 
+// ---------------------------------------------------------------------------
+// Non-mutating bottom-nav glyph continuity layer (Iteration 40A)
+// ---------------------------------------------------------------------------
+
 /**
- * Passive icon warm-up + broken-icon recovery for Muse pages.
+ * Fixed overlay id carrying cloned bottom-nav glyphs across the page-owned
+ * SSR → hydration icon teardown (iter38a: `navsvg 6 → 0 → 6` for ~1.3–1.8 s
+ * while `navy/navh` stay fixed). Mounted ONLY during a cold load.
+ */
+export const NAV_GLYPH_HOLD_OVERLAY_ID: string = '__museNavGlyphHold';
+/**
+ * Strict per-mount failsafe (ms): the overlay is removed and the cold-start
+ * observer disconnects after this many milliseconds even when the live icons
+ * never come back.
+ */
+export const NAV_GLYPH_HOLD_MAX_MS: number = 3500;
+/**
+ * Cold-start arm window (ms from document-start). The observer disconnects
+ * permanently on the first hydration recovery, a qualifying resize, a
+ * backgrounded document or this deadline — normal browsing pays zero.
+ */
+export const NAV_GLYPH_HOLD_ARM_WINDOW_MS: number = 20000;
+/**
+ * Minimum visible bottom-nav `<svg>` icons: at `>= 5` the glyphs are
+ * snapshotted, and at `<= 1` (the page-owned SSR → skeleton collapse) the
+ * snapshot is mounted over the empty circles.
+ */
+export const NAV_GLYPH_HOLD_MIN_ICONS: number = 5;
+/** Minimum `getBoundingClientRect` width/height of a visible glyph (px). */
+export const NAV_GLYPH_MIN_ICON_PX: number = 12;
+
+/**
+ * Passive icon warm-up + broken-icon recovery + non-mutating nav-glyph
+ * continuity for Muse pages (Iteration 40A: iter38a Variant B, live-proven).
  *
- * 1. Injects `<link rel="preconnect" crossorigin>` hints for the two Meta
- *    CDNs behind muse.ai's fixed UI icons/fonts (unless the page already
- *    declared the same preconnect) so the parser can warm sockets while the
- *    document is still streaming.
- * 2. After `load` + ICON_RETRY_SCAN_DELAY_MS, scans `<img>` elements whose
+ * 1. Injects the document-start `<style id="__museSvgSafeRaster">` CSS
+ *    raster shield (`svg{filter:opacity(0.999);}`, specificity 0,0,1, NO
+ *    `!important`). A CSS rule survives React hydration, which reconciles
+ *    inline `style` attributes and may replace `<svg>` nodes. A lightweight
+ *    direct-`childList` guard on `<head>` / `<html>` re-appends the sheet if
+ *    hydration removes the node (the getElementById guard makes the
+ *    callback O(1)). This is the ONLY SVG raster mechanism: iter38a §3.2
+ *    proved that zero inline filters, zero `__museSvgSig` writes and zero
+ *    display-list resets are needed for crisp icons.
+ * 2. Defers the two Meta CDN `<link rel="preconnect">` hints to
+ *    `load + CDN_PRECONNECT_DELAY_MS`. iter38a §2.2 measured ZERO
+ *    `static` / `scontent` requests before first paint, so pre-FCP socket
+ *    warm-up only competes with the main document on the 2-hop proxy. The
+ *    regional `scontent-*.fbcdn.net` PerformanceObserver learner starts in
+ *    the same deferred pass (`buffered:true` recovers every earlier entry).
+ * 3. Adds the non-mutating `#__museNavGlyphHold` continuity layer for the
+ *    page-owned bottom-tab icon teardown (iter38a §3: Next.js hydration
+ *    removes the 6 SSR `<svg>` icons from the fixed bottom `<nav>` for
+ *    ~1.3–1.8 s, painting 6 empty circles before mounting the live icons):
+ *    - Armed once per COLD document for at most
+ *      NAV_GLYPH_HOLD_ARM_WINDOW_MS, and never while `document.hidden`.
+ *    - On any structural childList churn during that window, the script
+ *      looks for a bottom `<nav>` (`rect.top > innerHeight * 0.55 &&
+ *      rect.width > innerWidth * 0.65`, iter38a: `navy=669 navh=81` on a
+ *      1280×800 viewport) containing `>= NAV_GLYPH_HOLD_MIN_ICONS` visible
+ *      `<svg>` icons (each `>= NAV_GLYPH_MIN_ICON_PX` square). Those icons
+ *      are deep-cloned (`cloneNode(true)`), the clones copy the computed
+ *      `color` / `fill` / `stroke` / `opacity` of the originals, every `id`
+ *      and `on*` attribute is stripped from the clone subtree (no duplicate
+ *      ids, no handlers), and their exact viewport `(left, top, width,
+ *      height)` rectangles are stored. The LIVE page nodes are only READ
+ *      (`getBoundingClientRect` / `getComputedStyle` / `cloneNode`).
+ *    - When the live count collapses to `<= 1` (the SSR → skeleton
+ *      teardown), ONE fixed non-interactive overlay (`position:fixed;
+ *      inset:0; pointer-events:none; z-index:2147483646; contain:strict;`,
+ *      `aria-hidden="true"`) is appended to `document.documentElement` and
+ *      the cloned glyphs are placed at their exact saved pixels over the
+ *      empty circles.
+ *    - The overlay is removed and the observer disconnects PERMANENTLY the
+ *      instant the live nav shows `>= 5` visible icons again, after the
+ *      strict NAV_GLYPH_HOLD_MAX_MS failsafe, on a `>= 40 px` viewport
+ *      height change (IME / orientation), or when `document.hidden`
+ *      becomes true. Normal browsing afterwards costs exactly zero.
+ * 4. After `load + ICON_RETRY_SCAN_DELAY_MS`, scans `<img>` elements whose
  *    icon raced the proxy start or hit a transient TLS hiccup
  *    (`complete && naturalWidth === 0`) and reloads each ONE time; the
  *    `__museRetried` dataset flag makes the retry non-repeating, and a
  *    capture-phase `error` listener covers icons mounted later by sub-views
  *    (settings / tab panes) without polling.
- * 3. Marks offscreen images `decoding="async"` (only when the page did not
+ * 5. Marks offscreen images `decoding="async"` (only when the page did not
  *    choose a decoding hint) so decode work never blocks paint.
- * 4. Iteration 19A (empirically proven in the 18B lab, options B1 + B2a):
- *    every inline `<svg>` whose `<path d>` is at least
- *    SVG_NUDGE_MIN_PATH_LENGTH chars is repaired through a TRUE
- *    display-list reset — `display:none` → one forced synchronous layout →
- *    restore the exact previous display value. That destroys and re-records
- *    the SVG paint display list (the retired 16A compositor-only transform
- *    could not). In addition, a persistent `filter: opacity(0.999)` routes
- *    every later raster through Skia's offscreen image-filter path, which
- *    does not drop the long paths; a page-owned inline filter is never
- *    overwritten. Each SVG stores a hash of its path data in
- *    `__museSvgSig`, so a React route change that rewrites the paths
- *    re-triggers the repair.
+ * 6. After `load + NEXT_CHUNK_PREWARM_DELAY_MS`, in an idle slice, warms up
+ *    to NEXT_CHUNK_PREWARM_MAX unique same-origin
+ *    `/_next/static/chunks/*.js` URLs that the page already advertises
+ *    (link prefetch/preload/modulepreload or inline `__NEXT_DATA__` /
+ *    `self.__next_f` payloads) but has NOT loaded yet. Every URL is
+ *    re-validated against `location.origin` plus the strict
+ *    `/_next/static/chunks/<name>.js` path, fetches are staggered
+ *    NEXT_CHUNK_PREWARM_STAGGER_MS apart with `priority:"low"` and
+ *    `credentials:"same-origin"`, failures are swallowed, no DOM state is
+ *    mutated and the pass can run only ONCE per document.
  *
- *    Iteration 24D fluidity rewrite (P0-1 + P2-3) — cold-load safety is
- *    unchanged in effect, but the pass grid is gone:
- *    - Cold load: ONE sig-gated pass at DOMContentLoaded + 250 ms plus ONE
- *      safety forced pass at load + 1500 ms. The Pura 80 hydration LCP
- *      (~6.7 s) and every later icon mutation are covered by the
- *      signature-gated observer, not by timers.
- *    - Route changes: ONE sig-gated pass at +250 ms plus ONE safety forced
- *      pass at +1800 ms (muse.ai replaces route content 2–3 s after the
- *      tap). Previously 5 timers, 3 of them forced full-document reflows.
- *    - Passive clicks: ONE sig-gated pass at +250 ms and ZERO forced
- *      passes. A click no longer pays a full-document
- *      `display:none` → `offsetHeight` reflow.
- *    - Route/click timers live in cancellable arrays (`routeTimers` /
- *      `clickTimers`) and are generation-gated (`routeGen` / `clickGen`),
- *      so EVERY pending timer is cancelled on the next event — previously
- *      only the first timer was stored and passes 2–5 could never be
- *      cancelled, accumulating across rapid taps.
- *    - `nudgeComplexSvgs()` returns immediately while `document.hidden`
- *      (never burn forced layouts in a background document), and the
- *      complexity check + signature hash come from ONE
- *      `inspectSvgPaths()` path walk per SVG instead of two
- *      `querySelectorAll("path")` walks.
- *
- *    A targeted MutationObserver on `document.documentElement` watches ONLY
- *    `d` attribute rewrites and inserted `<svg>`/`<path>` nodes (never
- *    `document.body`, never characterData). Streaming chat tokens are
- *    rejected with an O(1) `nodeType !== 1` check before any DOM query, so
- *    token streaming never triggers a scan. On a `d` rewrite the observer
- *    walks up to the owning `<svg>`, applies the filter synchronously in
- *    its microtask (before the next paint), then schedules ONE debounced
- *    (+120 ms) SIG-GATED reset. Inserted subtrees keep the O(1)
- *    `querySelector("svg")` early-exit guard, but once a nested SVG is
- *    found EVERY nested `<svg>` is stamped before the next paint
- *    (Iteration 27B) — sibling icons such as the composer's `+` and mic
- *    are all covered, not just the first one. That is sufficient for
- *    100 % of new and changed SVGs — a brand-new SVG has an empty stored
- *    signature and a rewritten `<path d>` hashes differently — while
- *    already-stamped unchanged icons never force a reflow. No transform,
- *    no `will-change`, no scroll listener.
- *
- *    Iteration 26D adds a strictly gated viewport-resize repair: opening or
- *    closing the soft keyboard resizes the WebView viewport, which
- *    invalidates Skia's display list for complex SVGs (the composer mic's
- *    top capsule went missing) WITHOUT mutating any `<path d>` — so neither
- *    the signature gate nor the observer could see it. A passive `resize`
- *    listener compares `window.innerHeight` against the last sample and
- *    only when the delta is >= SVG_RESIZE_MIN_DELTA_PX (40 px: IME
- *    open/close or orientation — never scroll, tap or address-bar jitter)
- *    does it schedule ONE SVG_RESIZE_DEBOUNCE_MS (220 ms) debounced
- *    `runSvgNudge(true)` pass. `nudgeComplexSvgs` keeps its own
- *    `document.hidden` guard, so a background resize stays free.
- *
- *    Iteration 27B closes the two short-path escapes the 24D/26D passes
- *    left open (Pura 80 v11: the composer mic capsule dropped on IME open):
- *    - The childList observer now stamps EVERY nested `<svg>` of an
- *      inserted subtree. Iteration 24D stamped only the FIRST `<svg>`, so
- *      the composer's sibling mic icon next to the `+` icon never received
- *      the persistent filter.
- *    - The debounced viewport-resize pass repairs EVERY visible `<svg>`,
- *      including short-path icons like the mic whose `<path d>` is below
- *      SVG_NUDGE_MIN_PATH_LENGTH (the 26D forced pass was still
- *      signature-gated by `inspectSvgPaths`, which returns "" for short
- *      paths). Short SVGs join the SAME single batched
- *      display:none → offsetHeight → restore reset.
- *    Both escapes are insertion-only / resize-only: cold-load, route,
- *    click and observer passes keep the complex-path signature gate, so
- *    ordinary browsing pays zero extra reflow work.
- *
- *    Iteration 31A (iter30c P0-1 / P0-2 / P0-3) keeps every safety pass
- *    above but removes its per-tap cost and longtask collisions:
- *    - The MutationObserver feeds a bounded dirty-SVG list (changed `d`
- *      attributes plus inserted SVG/path owners). Once the forced
- *      cold-load pass closes (`coldLoadDone`), non-forced passes inspect
- *      ONLY that list — a click in a 50-message chat no longer walks every
- *      SVG. Full-document scans remain only for the initial cold load,
- *      forced passes and the includeShort IME-resize pass.
- *    - `routeSawSvgChange` is reset on every route schedule and set by any
- *      observer-visible SVG mutation; the +1800 ms route pass SKIPS the
- *      forced full-document reflow when the route produced zero SVG churn
- *      and runs one dirty/sig-gated pass instead (usually a no-op).
- *    - The click +250 ms, observer +120 ms and route +1800 ms passes run
- *      inside `requestIdleCallback({timeout:500})` (rAF fallback), so SVG
- *      display-list repair yields to React's 300–700 ms click/route
- *      longtasks instead of piling onto the same frame.
- *    - A buffered resource PerformanceObserver learns up to 4 unique
- *      regional `scontent-*.fbcdn.net` origins and injects one validated
- *      preconnect per origin (strict credential-free origin capture), so
- *      an exit drifting from iad6 to iad3/dfw/ord/sjc still gets its media
- *      CDN warm on first sight.
- *    - After load + 2500 ms, one idle pass warms up to 4 unique
- *      same-origin `/_next/static/chunks/*.js` URLs advertised by the page
- *      (prefetch/preload/modulepreload links or __NEXT_DATA__ /
- *      self.__next_f inline payloads) with staggered low-priority
- *      same-origin fetches; failures are swallowed and nothing is mutated.
- *
- *    Iteration 33B adds a document-start CSS raster shield that makes the
- *    inline-filter repairs unnecessary for hydration churn: right after the
- *    hostname guard, `<style id="__museSvgSafeRaster">` carrying
- *    `svg{filter:opacity(0.999);}` (no `!important`, specificity 0,0,1) is
- *    appended to `document.documentElement` (head fallback) BEFORE first
- *    paint. React hydration reconciles inline `style` attributes — which
- *    stripped the 19A inline `svg.style.filter` and made the 6 bottom-tab
- *    icons vanish until the next pass — but it cannot strip a stylesheet
- *    rule, so the safe Skia raster path survives SSR → hydration → route
- *    transitions with zero blink. `ensureSvgRasterStyle()` is idempotent and
- *    re-runs on DOMContentLoaded and at the start of every nudge pass, so
- *    even a head reconciliation that removes the node is repaired at once.
- *    Every 19A/24D/26D/27B/31A pass above stays intact (defense in depth).
- *
- * The only layout mutation is the synchronous display:none → restore inside
- * one task (no paint occurs in between, so nothing flickers and hit-testing
- * is unchanged after the task). No click is forged and no request is
- * duplicated beyond the single retry. The scriptRules list limits injection
- * to the Muse origins and the IIFE re-checks `location.hostname`, so
+ * `window.__museSvgTotal` is refreshed from the cold-load samples and
+ * `window.__museSvgNudgedCount` stays 0 (zero repair passes exist), so
+ * `WEB_PERF_PROBE_JS` keeps logging a clean numeric `[MUSE_PERF]` line.
+ * The script never reads or logs text, labels, URLs or user content — only
+ * geometry and cloned `<svg>` shapes. No request is duplicated beyond the
+ * single broken-image retry. The scriptRules list limits injection to the
+ * Muse origins and the IIFE re-checks `location.hostname`, so
  * `fp_selftest.html` (resource://) and third-party SSO pages never run it.
  */
 const ICON_BOOST_JS_BODY: string =
@@ -907,21 +905,17 @@ const ICON_BOOST_JS_BODY: string =
   'window.' + ICON_BOOST_WINDOW_FLAG + '=true;' +
   'var host=String(location.hostname||"").toLowerCase();' +
   'if(!/(^|\\.)muse\\.ai$/.test(host)){return "skip";}' +
-  // ---- Iteration 33B: document-start CSS SVG raster shield ----
+  // ---- Iteration 40A: CSS-only SVG raster shield (iter38a Variant B) ----
   // A persistent stylesheet rule (NOT an inline svg.style.filter) keeps
   // every <svg> on Skia's offscreen image-filter raster path from pixel #0.
   // React hydration reconciles inline `style` attributes and can replace
-  // <svg> nodes, which stripped the 19A inline filter and made the 6
-  // bottom-tab icons vanish until the next repair pass. A CSS rule cannot
-  // be stripped by hydration. Specificity is the lowest possible (0,0,1)
-  // with NO !important, so page-authored class rules and inline filters
-  // still override it. The <style> is appended to document.documentElement
-  // (outside Next.js' reconciled <head>/<body> trees; a <style> there is
-  // valid HTML5 and applies document-wide in Chromium/Blink); head is the
-  // fallback when documentElement does not exist yet. ensureSvgRasterStyle
-  // is idempotent (getElementById guard) and is re-run on DOMContentLoaded
-  // and at the start of every nudge pass, so an aggressive head
-  // reconciliation that removes the node is repaired immediately.
+  // <svg> nodes; a CSS rule cannot be stripped by hydration. Specificity is
+  // the lowest possible (0,0,1) with NO !important, so page-authored class
+  // rules and inline filters still override it. The <style> is appended to
+  // document.documentElement (outside Next.js' reconciled <head>/<body>
+  // trees; a <style> there is valid HTML5 and applies document-wide in
+  // Chromium/Blink); head is the fallback when documentElement does not
+  // exist yet. ensureSvgRasterStyle is idempotent (getElementById guard).
   'var SVG_STYLE_ID="' + SVG_SAFE_RASTER_STYLE_ID + '";' +
   'var SVG_RASTER_CSS="svg{filter:opacity(0.999);}";' +
   'var ensureSvgRasterStyle=function(){try{' +
@@ -935,9 +929,25 @@ const ICON_BOOST_JS_BODY: string =
   '}catch(e){}};' +
   'ensureSvgRasterStyle();' +
   'document.addEventListener("DOMContentLoaded",ensureSvgRasterStyle,{once:true});' +
-  'var head=document.head||document.documentElement;' +
-  'var origins=["' + FB_STATIC_CDN_ORIGIN + '","' + FB_CONTENT_CDN_ORIGIN + '"];' +
+  // Lightweight restoration guard: direct childList of <head> and <html>
+  // ONLY (no subtree, no attributes, no characterData). Hydration may
+  // reconcile <head> children or replace <head> itself; either churn runs
+  // the O(1) getElementById guard and re-appends the sheet if needed.
+  'var guardStyleRoot=function(root){try{' +
+  'if(!root||typeof MutationObserver!=="function"){return;}' +
+  'var guard=new MutationObserver(function(){try{ensureSvgRasterStyle();}catch(e){}});' +
+  'guard.observe(root,{childList:true});' +
+  '}catch(e){}};' +
+  'guardStyleRoot(document.head);guardStyleRoot(document.documentElement);' +
+  // ---- Iteration 40A: CDN preconnect hints deferred until load + 1000 ms ----
+  // iter38a §2.2 proved ZERO static/scontent requests are needed for first
+  // paint; warming those sockets before FCP only contends with the main
+  // document on the 2-hop proxy. load + CDN_PRECONNECT_DELAY_MS keeps the
+  // later media/emoji fetches warm without touching the critical path.
+  'var CDN_PRECONNECT_DELAY_MS=' + CDN_PRECONNECT_DELAY_MS.toString() + ';' +
+  'var preconnectOrigins=["' + FB_STATIC_CDN_ORIGIN + '","' + FB_CONTENT_CDN_ORIGIN + '"];' +
   'var addPreconnect=function(origin){try{' +
+  'var head=document.head||document.documentElement;' +
   'if(!head){return;}' +
   'var links=document.querySelectorAll(\'link[rel="preconnect"]\');' +
   'for(var i=0;i<links.length;i++){' +
@@ -949,8 +959,7 @@ const ICON_BOOST_JS_BODY: string =
   'try{link.crossOrigin="anonymous";}catch(e){}' +
   'head.appendChild(link);' +
   '}catch(e){}};' +
-  'for(var i=0;i<origins.length;i++){addPreconnect(origins[i]);}' +
-  // ---- Iteration 31A P0-2: session-learned regional media preconnect ----
+  // ---- Iteration 31A P0-2, deferred by 40A: regional media learner ----
   // Muse images/videos are served from per-exit regional hosts (observed:
   // scontent-iad6-1.xx.fbcdn.net, 1,180.5 ms cold TCP+TLS). The fixed list
   // above only covers the generic names, so a passive buffered resource
@@ -958,8 +967,9 @@ const ICON_BOOST_JS_BODY: string =
   // `scontent-*.fbcdn.net` origins and injects ONE preconnect per origin
   // (addPreconnect dedupes). The credential-free origin capture plus the
   // strict /^https:\/\/[a-z0-9.-]+\.fbcdn\.net$/i check reject paths,
-  // queries, ports, userinfo and lookalike suffixes. The observer
-  // disconnects as soon as the cap is reached.
+  // queries, ports, userinfo and lookalike suffixes. The observer starts
+  // inside the deferred pass above (buffered:true recovers earlier entries)
+  // and disconnects as soon as the cap is reached.
   'var FB_ORIGIN_RE=/^https:\\/\\/[a-z0-9.-]+\\.fbcdn\\.net$/i;' +
   'var FB_RESOURCE_RE=/^(https:\\/\\/[a-z0-9.-]+\\.fbcdn\\.net)(?:[\\/?#]|$)/i;' +
   'var learnedOrigins={};var learnedCount=0;var mediaObserver=null;' +
@@ -969,8 +979,6 @@ const ICON_BOOST_JS_BODY: string =
   'if(!match){return;}' +
   'var origin=String(match[1]||"").toLowerCase();' +
   'if(!FB_ORIGIN_RE.test(origin)){return;}' +
-  // static.xx / scontent.xx are already preconnected above; only regional
-  // metro hosts are worth a learned hint.
   'if(origin.indexOf("https://scontent-")!==0){return;}' +
   'if(learnedOrigins[origin]){return;}' +
   'learnedOrigins[origin]=true;learnedCount++;' +
@@ -978,325 +986,161 @@ const ICON_BOOST_JS_BODY: string =
   'if(learnedCount>=' + FB_LEARNED_PRENCONNECT_MAX.toString() + '&&mediaObserver){' +
   'try{mediaObserver.disconnect();}catch(e){}mediaObserver=null;}' +
   '}catch(e){}};' +
-  'try{' +
-  'if(typeof PerformanceObserver==="function"){' +
+  'var armCdnPreconnect=function(){try{' +
+  'for(var i=0;i<preconnectOrigins.length;i++){addPreconnect(preconnectOrigins[i]);}' +
+  'if(typeof PerformanceObserver!=="function"){return;}' +
   'mediaObserver=new PerformanceObserver(function(list){try{' +
   'var entries=list.getEntries();' +
   'for(var i=0;i<entries.length&&learnedCount<' + FB_LEARNED_PRENCONNECT_MAX.toString() + ';i++){' +
   'learnFbOrigin(entries[i].name);}' +
   '}catch(e){}});' +
   'mediaObserver.observe({type:"resource",buffered:true});' +
-  '}' +
-  '}catch(e){mediaObserver=null;}' +
-  // ---- Inline-SVG first-paint repair (Iteration 19A / lab B1 + B2a) ----
-  // ArkWeb API 26's Skia first paint can drop complex inline
-  // <svg><path d="..."> payloads. A compositor-only transform (16A) could
-  // not restore them, so this pass (B1) destroys and re-records the SVG
-  // display list: hide every stale candidate, force ONE synchronous layout,
-  // then restore the exact previous display value. The path hash stored in
-  // __museSvgSig re-arms the repair whenever React rewrites the paths on a
-  // route switch. In addition (B2a), a persistent filter:opacity(0.999)
-  // routes later rasters through Skia's offscreen image-filter path, which
-  // does not drop the long paths; it is applied synchronously from the
-  // MutationObserver microtask (before the next paint), so even the FIRST
-  // paint of a re-rendered tab-bar icon takes the safe raster path.
-  'var svgNudged=0;' +
+  '}catch(e){mediaObserver=null;}};' +
+  'var scheduleCdnPreconnect=function(){try{' +
+  'setTimeout(armCdnPreconnect,CDN_PRECONNECT_DELAY_MS);' +
+  '}catch(e){}};' +
+  'if(document.readyState==="complete"){scheduleCdnPreconnect();}' +
+  'else{window.addEventListener("load",scheduleCdnPreconnect,{once:true});}' +
+  // ---- [MUSE_PERF] counters: svgs = sampled total, nudged stays 0 ----
+  // Iteration 40A: zero repair passes exist, so __museSvgNudgedCount stays
+  // 0 and the probe keeps emitting a clean numeric extended payload.
   'window.' + SVG_TOTAL_WINDOW_KEY + '=0;' +
   'window.' + SVG_NUDGED_WINDOW_KEY + '=0;' +
-  // Iteration 31A P0-1: dirty-set tracking. The observer feeds every
-  // changed/inserted <svg> into a bounded list; after cold load a
-  // non-forced pass repairs ONLY those SVGs (O(changed)) instead of
-  // re-walking every SVG in a long chat. `routeSawSvgChange` records
-  // whether the current route produced any SVG churn at all, so the
-  // +1800 ms route timer can skip its forced full-document reflow.
-  'var dirtySvgs=[];var dirtyOverflow=false;var coldLoadDone=false;' +
-  'var routeSawSvgChange=false;' +
-  'var markSvgDirty=function(svg){try{' +
-  'if(!svg){return;}' +
-  'for(var i=0;i<dirtySvgs.length;i++){if(dirtySvgs[i]===svg){return;}}' +
-  'if(dirtySvgs.length>=' + SVG_NUDGE_DIRTY_MAX.toString() + '){dirtyOverflow=true;return;}' +
-  'dirtySvgs.push(svg);' +
+  // ---- Iteration 40A: non-mutating #__museNavGlyphHold continuity layer ----
+  // The live page DOM is only ever READ (rects / computed style / cloneNode).
+  // No style, display or data-* write ever touches muse.ai's own <svg> or
+  // <nav> nodes.
+  'var HOLD_ID="' + NAV_GLYPH_HOLD_OVERLAY_ID + '";' +
+  'var HMIN=' + NAV_GLYPH_HOLD_MIN_ICONS.toString() + ';' +
+  'var HMAX=' + NAV_GLYPH_HOLD_MAX_MS.toString() + ';' +
+  'var HWIN=' + NAV_GLYPH_HOLD_ARM_WINDOW_MS.toString() + ';' +
+  'var GMIN=' + NAV_GLYPH_MIN_ICON_PX.toString() + ';' +
+  'var armed=false,shots=null,ov=null,mo=null,ft=0,wt=0,rh=0;' +
+  'var release=function(){try{' +
+  'if(ft){clearTimeout(ft);ft=0;}' +
+  'if(wt){clearTimeout(wt);wt=0;}' +
+  'if(mo){try{mo.disconnect();}catch(e){}mo=null;}' +
+  'armed=false;shots=null;' +
+  'if(ov&&ov.parentNode){ov.parentNode.removeChild(ov);}' +
+  'ov=null;' +
   '}catch(e){}};' +
-  'var hasComplexPath=function(svg){try{' +
-  'var paths=svg.querySelectorAll?svg.querySelectorAll("path"):null;' +
-  'if(!paths){return false;}' +
-  'for(var i=0;i<paths.length;i++){' +
-  'var d=paths[i].getAttribute?paths[i].getAttribute("d"):null;' +
-  'if(d&&d.length>=' + SVG_NUDGE_MIN_PATH_LENGTH.toString() + '){return true;}' +
+  'var findIcons=function(){try{' +
+  'var vw=window.innerWidth||0,vh=window.innerHeight||0;' +
+  'if(vw<=0||vh<=0||!document.querySelectorAll){return null;}' +
+  'var navs=document.querySelectorAll("nav"),best=null;' +
+  'for(var n=0;n<navs.length;n++){' +
+  'var nr=navs[n].getBoundingClientRect?navs[n].getBoundingClientRect():null;' +
+  'if(!nr||!(nr.top>vh*0.55&&nr.width>vw*0.65)){continue;}' +
+  'var all=navs[n].querySelectorAll?navs[n].querySelectorAll("svg"):[],icons=[];' +
+  'for(var i=0;i<all.length;i++){' +
+  'var ir=all[i].getBoundingClientRect?all[i].getBoundingClientRect():null;' +
+  'if(ir&&ir.width>=GMIN&&ir.height>=GMIN){icons.push(all[i]);}' +
   '}' +
-  '}catch(e){}return false;};' +
-  // Iteration 24D P2-3: ONE path walk yields both the complexity verdict
-  // and the full signature (the old code ran querySelectorAll("path")
-  // twice per SVG). Returns "" when no path is complex, so callers treat
-  // "" as "not a candidate".
-  'var inspectSvgPaths=function(svg){try{' +
-  'var paths=svg.querySelectorAll?svg.querySelectorAll("path"):null;' +
-  'if(!paths||paths.length===0){return "";}' +
-  'var complex=false;var sig=paths.length+":";' +
-  'for(var i=0;i<paths.length;i++){' +
-  'var d=paths[i].getAttribute?paths[i].getAttribute("d"):"";' +
-  'd=d||"";' +
-  'if(d.length>=' + SVG_NUDGE_MIN_PATH_LENGTH.toString() + '){complex=true;}' +
-  'var h=0;' +
-  'for(var c=0;c<d.length;c++){h=((h<<5)-h+d.charCodeAt(c))|0;}' +
-  'sig+=d.length+"."+h+";";' +
+  'if(icons.length>=HMIN&&(!best||icons.length>best.length)){best=icons;}' +
   '}' +
-  'return complex?sig:"";' +
-  '}catch(e){return "";}};' +
-  // Legacy alias: the pinned WebLifecycle contract asserts the
-  // `svgSignature` token; the single-walk implementation is inspectSvgPaths.
-  'var svgSignature=inspectSvgPaths;' +
-  'var readSvgSig=function(svg){try{' +
-  'if(svg.dataset&&svg.dataset["' + SVG_NUDGE_SIG_KEY + '"]){' +
-  'return svg.dataset["' + SVG_NUDGE_SIG_KEY + '"];}' +
-  '}catch(e){}' +
-  'try{return svg["' + SVG_NUDGE_SIG_KEY + '"]||"";}catch(e){return "";}};' +
-  'var writeSvgSig=function(svg,sig){try{' +
-  'if(svg.dataset){svg.dataset["' + SVG_NUDGE_SIG_KEY + '"]=sig;return;}' +
-  '}catch(e){}' +
-  'try{svg["' + SVG_NUDGE_SIG_KEY + '"]=sig;}catch(e){}};' +
-  // Iter 19A B2a: persistent `filter: opacity(0.999)` makes Skia rasterize
-  // the SVG through the offscreen image-filter path instead of the direct
-  // path-tessellation path that drops long <path> data on first paint.
-  // Existing page-owned filters win. Called synchronously from the
-  // MutationObserver microtask so the very next paint is already safe.
-  // Iteration 27B: includeShort=true stamps EVERY inserted sibling icon
-  // (the composer mic's short path included); the complex-path gate stays
-  // for every other caller (attribute rewrites / normal passes).
-  'var applySvgFilterTo=function(svg,includeShort){try{' +
-  'if(!svg){return;}' +
-  'if(includeShort!==true&&!hasComplexPath(svg)){return;}' +
-  'var st=svg["style"];' +
-  'if(st&&!st.filter){st.filter="opacity(0.999)";}' +
-  '}catch(e){}};' +
-  'var nudgeComplexSvgs=function(force,includeShort){try{' +
-  // Iteration 33B: restore the CSS shield if anything removed it; the
-  // getElementById guard makes this a no-op on the normal path.
-  'ensureSvgRasterStyle();' +
-  // Iteration 24D P0-1: a hidden document never pays a forced layout.
-  'if(document.hidden){return;}' +
-  'if(!document.querySelectorAll){return;}' +
-  // Iteration 31A P0-1: after cold load, non-forced passes scan ONLY the
-  // observer-fed dirty set. A full-document scan survives ONLY for the
-  // initial cold load, a forced pass and the includeShort IME-resize pass;
-  // a full scan also resets the dirty set because every SVG was just
-  // inspected. An empty dirty set makes the pass a true no-op (0 layouts).
-  'var svgs=null;var dirtyPass=false;' +
-  'if(force!==true&&includeShort!==true&&coldLoadDone&&!dirtyOverflow){' +
-  'if(dirtySvgs.length===0){return;}' +
-  'svgs=dirtySvgs;dirtySvgs=[];dirtyPass=true;' +
-  '}else{' +
-  'svgs=document.querySelectorAll("svg");' +
-  'dirtySvgs=[];dirtyOverflow=false;' +
+  'return best;' +
+  '}catch(e){return null;}};' +
+  'var clean=function(n){try{' +
+  'if(n.removeAttribute){' +
+  'try{if(n.id){n.removeAttribute("id");}}catch(e){}' +
+  'var at=n.attributes,drop=[],i;' +
+  'if(at){' +
+  'for(i=0;i<at.length;i++){if(/^on/i.test(String((at[i]&&at[i].name)||""))){drop.push(at[i].name);}}' +
+  'for(i=0;i<drop.length;i++){try{n.removeAttribute(drop[i]);}catch(e){}}' +
   '}' +
-  'if(!svgs){return;}' +
-  'if(!dirtyPass){window.' + SVG_TOTAL_WINDOW_KEY + '=svgs.length;}' +
-  'var batch=[];' +
-  'for(var i=0;i<svgs.length;i++){' +
-  'var svg=svgs[i];' +
-  'if(!svg){continue;}' +
-  // A removed React node cannot paint; skip it before any path walk.
-  'if(svg.isConnected===false){continue;}' +
-  'var sig=inspectSvgPaths(svg);' +
-  // Iteration 27B: the viewport-resize pass (includeShort=true) also
-  // repairs short-path icons (<300 chars, <rect>/<circle>/<line>) that
-  // inspectSvgPaths reports as "". They carry no signature to compare,
-  // so they simply join the ONE batched display-list reset.
-  'if(sig.length===0){' +
-  'if(includeShort!==true){continue;}' +
-  '}else{' +
-  'if(!force&&sig===readSvgSig(svg)){continue;}' +
-  'writeSvgSig(svg,sig);' +
   '}' +
-  'var prevDisplay="";' +
-  'try{prevDisplay=(svg["style"]&&svg["style"].display)?svg["style"].display:"";}catch(e){}' +
-  'batch.push({el:svg,display:prevDisplay});' +
+  'var kids=n.childNodes||[];' +
+  'for(var k=0;k<kids.length;k++){clean(kids[k]);}' +
+  '}catch(e){}};' +
+  'var snap=function(icons){try{' +
+  'var out=[],CP=["color","fill","stroke","opacity"];' +
+  'for(var i=0;i<icons.length;i++){' +
+  'var s=icons[i],r=s.getBoundingClientRect?s.getBoundingClientRect():null;' +
+  'if(!r||r.width<GMIN||r.height<GMIN||!s.cloneNode){continue;}' +
+  'var c=s.cloneNode(true);clean(c);' +
+  'var cs=window.getComputedStyle?window.getComputedStyle(s):null;' +
+  'if(cs&&c.style){for(var p=0;p<CP.length;p++){if(cs[CP[p]]){c.style[CP[p]]=cs[CP[p]];}}}' +
+  'out.push({n:c,l:r.left,t:r.top,w:r.width,h:r.height});' +
   '}' +
-  'if(batch.length===0){return;}' +
-  'for(var j=0;j<batch.length;j++){try{batch[j].el["style"].display="none";}catch(e){}}' +
-  'void document.documentElement.offsetHeight;' +
-  'for(var k=0;k<batch.length;k++){' +
-  'try{batch[k].el["style"].display=batch[k].display;}catch(e){}}' +
-  'for(var k2=0;k2<batch.length;k2++){try{' +
-  'var stf=batch[k2].el["style"];' +
-  'if(stf&&!stf.filter){stf.filter="opacity(0.999)";}' +
-  '}catch(e){}}' +
-  'for(var m=0;m<batch.length;m++){try{' +
-  'if(!batch[m].el.__museSvgDone){batch[m].el.__museSvgDone=1;svgNudged++;}' +
-  '}catch(e){}}' +
-  'window.' + SVG_NUDGED_WINDOW_KEY + '=svgNudged;' +
+  'return out.length>=HMIN?out:null;' +
+  '}catch(e){return null;}};' +
+  'var mount=function(){try{' +
+  'if(ov||document.hidden||!shots||shots.length<HMIN){return;}' +
+  'var root=document.documentElement||document.body;' +
+  'if(!root){return;}' +
+  'var d=document.createElement("div");' +
+  'd.id=HOLD_ID;d.setAttribute("aria-hidden","true");' +
+  'var st=d.style;' +
+  'st.position="fixed";st.inset="0";st.pointerEvents="none";' +
+  'st.zIndex="2147483646";st.contain="strict";' +
+  'for(var i=0;i<shots.length;i++){' +
+  'var sh=shots[i],g=sh.n;' +
+  'if(g&&g.style){' +
+  'g.style.position="absolute";g.style.left=sh.l+"px";g.style.top=sh.t+"px";' +
+  'g.style.width=sh.w+"px";g.style.height=sh.h+"px";g.style.pointerEvents="none";' +
+  '}' +
+  'd.appendChild(g);' +
+  '}' +
+  'root.appendChild(d);ov=d;' +
+  'ft=setTimeout(release,HMAX);' +
   '}catch(e){}};' +
-  'var runSvgNudge=function(force,includeShort){try{' +
-  'nudgeComplexSvgs(force===true,includeShort===true);}catch(e){}};' +
-  // Iteration 24D P0-1: generation-gated, fully cancellable timer arrays.
-  // clearAll() cancels EVERY pending pass of that kind on the next event;
-  // the old code stored only timer #1, so passes 2–5 could never be
-  // cancelled and accumulated across rapid taps.
-  'var routeGen=0;var clickGen=0;' +
-  'var routeTimers=[];var clickTimers=[];' +
-  'var clearAll=function(arr){try{' +
-  'for(var i=0;i<arr.length;i++){clearTimeout(arr[i]);}' +
-  '}catch(e){}arr.length=0;};' +
-  // Iteration 31A P0-1: non-first-paint passes yield to React's 300–700 ms
-  // click/route longtasks. requestIdleCallback runs the repair in the first
-  // idle slice (or after the 500 ms timeout); engines without it fall back
-  // to rAF. First-paint cold-load passes stay direct.
-  'var scheduleIdle=function(fn,timeoutMs){try{' +
-  'if(window.requestIdleCallback){' +
-  'window.requestIdleCallback(fn,{timeout:timeoutMs||' +
-  SVG_NUDGE_IDLE_TIMEOUT_MS.toString() + '});return;}' +
-  '}catch(e){}' +
-  'try{requestAnimationFrame(fn);}catch(e){try{fn();}catch(e2){}}' +
-  '};' +
-  'var scheduleRouteNudge=function(){try{' +
-  'clearAll(routeTimers);' +
-  // Iteration 31A P0-1: a new route starts with zero observed SVG churn.
-  'routeSawSvgChange=false;' +
-  'var gen=++routeGen;' +
-  'routeTimers.push(setTimeout(function(){if(gen!==routeGen){return;}' +
-  'runSvgNudge(false);},' + SVG_NUDGE_ROUTE_DELAY_MS.toString() + '));' +
-  'routeTimers.push(setTimeout(function(){if(gen!==routeGen){return;}' +
-  // Zero SVG churn during the route means the 24D forced full-document
-  // reflow would repair nothing: run one dirty/sig-gated pass instead
-  // (usually a true no-op) and keep the frame for React's route render.
-  'if(!routeSawSvgChange){scheduleIdle(function(){runSvgNudge(false);});return;}' +
-  'scheduleIdle(function(){runSvgNudge(true);});},' +
-  SVG_NUDGE_SETTLE_DELAY_MS.toString() + '));' +
+  'var checkHold=function(){try{' +
+  'if(!armed){return;}' +
+  'if(document.hidden){release();return;}' +
+  'var ic=findIcons(),n=ic?ic.length:0;' +
+  'if(n>=HMIN){' +
+  'var s=snap(ic);if(s){shots=s;}' +
+  'try{window.' + SVG_TOTAL_WINDOW_KEY + '=document.querySelectorAll?' +
+  'document.querySelectorAll("svg").length:n;}catch(e){}' +
+  'if(ov){release();}' +
+  'return;' +
+  '}' +
+  'if(n<=1&&shots&&shots.length>=HMIN){mount();}' +
   '}catch(e){}};' +
-  'var scheduleClickNudge=function(){try{' +
-  'clearAll(clickTimers);' +
-  'var gen=++clickGen;' +
-  'clickTimers.push(setTimeout(function(){if(gen!==clickGen){return;}' +
-  'scheduleIdle(function(){runSvgNudge(false);});},' +
-  SVG_NUDGE_CLICK_DELAY_MS.toString() + '));' +
+  'var prime=function(){try{' +
+  'window.' + SVG_TOTAL_WINDOW_KEY + '=document.querySelectorAll?' +
+  'document.querySelectorAll("svg").length:0;' +
+  'checkHold();' +
   '}catch(e){}};' +
-  // Cold-load schedule: ONE sig-gated pass after DOMContentLoaded and ONE
-  // safety forced pass after load. Later hydration mutations are covered
-  // by the signature-gated observer, not by a timer grid.
-  'var armInitialNudge=function(){try{' +
-  'setTimeout(function(){runSvgNudge(false);},' + SVG_NUDGE_LOAD_EARLY_MS.toString() + ');' +
-  '}catch(e){}};' +
-  'var armSafetyNudge=function(){try{' +
-  // Iteration 31A P0-1: the one forced cold-load pass also closes the
-  // cold-load window — from here on non-forced passes use the dirty set.
-  'setTimeout(function(){runSvgNudge(true);coldLoadDone=true;},' +
-  SVG_NUDGE_LOAD_LATE_MS.toString() + ');' +
-  '}catch(e){}};' +
-  'try{window.addEventListener("popstate",scheduleRouteNudge,{passive:true});}catch(e){}' +
-  'try{' +
-  'var wrapHistory=function(name){try{' +
-  'var original=history[name];' +
-  'if(typeof original!=="function"||original.__museSvgWrapped){return;}' +
-  'var patched=function(){' +
-  'var result=original.apply(this,arguments);' +
-  'scheduleRouteNudge();' +
-  'return result;' +
-  '};' +
-  'try{Object.defineProperty(patched,"__museSvgWrapped",{value:true});}' +
-  'catch(e){patched.__museSvgWrapped=true;}' +
-  'history[name]=patched;' +
-  '}catch(e){}};' +
-  'wrapHistory("pushState");wrapHistory("replaceState");' +
-  '}catch(e){}' +
-  'try{document.addEventListener("click",scheduleClickNudge,' +
-  '{capture:true,passive:true});}catch(e){}' +
-  // Iteration 26D: opening/closing the IME resizes the WebView viewport and
-  // invalidates Skia's display list for complex SVGs WITHOUT rewriting any
-  // <path d> — the signature gate and the observer would never see it. A
-  // passive resize listener repairs once, debounced, ONLY when the height
-  // delta is >= 40px (IME open/close / orientation change): scrolling,
-  // tapping and address-bar micro-jitter never move innerHeight that far.
-  // nudgeComplexSvgs keeps its own document.hidden guard.
-  'var lastResizeH=window.innerHeight||0;var resizeTimer=0;' +
-  'var onViewportResize=function(){try{' +
-  'var curH=window.innerHeight||0;' +
-  'if(Math.abs(curH-lastResizeH)<' + SVG_RESIZE_MIN_DELTA_PX.toString() + '){return;}' +
-  'lastResizeH=curH;' +
-  'if(resizeTimer){clearTimeout(resizeTimer);}' +
-  'resizeTimer=setTimeout(function(){resizeTimer=0;runSvgNudge(true,true);},' +
-  SVG_RESIZE_DEBOUNCE_MS.toString() + ');' +
-  '}catch(e){}};' +
-  'try{window.addEventListener("resize",onViewportResize,{passive:true});}catch(e){}' +
-  // Mutation-driven repair: muse.ai's SPA can rewrite tab-bar path data at
-  // ANY time after a route change (observed 2-9 s after the tap), and it
-  // can mount new SVG icons at any time. A timer grid alone can miss that
-  // window, so a targeted observer watches ONLY `d` attribute changes and
-  // newly inserted SVG/path nodes on document.documentElement (never
-  // body). Streaming chat appends text nodes continuously: those are
-  // rejected with one O(1) nodeType check BEFORE any DOM query, so token
-  // streaming costs zero scans. Our own repair only touches style/expando,
-  // never `d`, so it never re-triggers this observer.
-  //
-  // Iteration 24D: the observer's scheduled pass is SIG-GATED. A brand-new
-  // SVG has an empty stored signature and a rewritten <path d> hashes
-  // differently, so runSvgNudge(false) still repairs 100% of new AND
-  // changed SVGs — while already-stamped unchanged icons never pay a
-  // forced full-document reflow.
   'try{' +
   'if(window.MutationObserver){' +
-  'var observerNudgeTimer=0;' +
-  'var scheduleObserverNudge=function(){try{' +
-  'if(observerNudgeTimer){clearTimeout(observerNudgeTimer);}' +
-  'observerNudgeTimer=setTimeout(function(){observerNudgeTimer=0;' +
-  'scheduleIdle(function(){requestAnimationFrame(function(){requestAnimationFrame(function(){' +
-  'runSvgNudge(false);});});});},' + SVG_NUDGE_OBSERVER_DEBOUNCE_MS.toString() + ');' +
-  '}catch(e){}};' +
-  'var nearestSvg=function(node){try{' +
-  'var n=node;' +
-  'while(n&&n.nodeType===1){' +
-  'var t=n.tagName?String(n.tagName).toLowerCase():"";' +
-  'if(t==="svg"){return n;}' +
-  'n=n.parentNode;' +
+  'mo=new MutationObserver(function(ms){try{' +
+  'if(!armed){return;}' +
+  'var hit=false;' +
+  'for(var i=0;i<ms.length&&!hit;i++){' +
+  'var ad=(ms[i]&&ms[i].addedNodes)||[],rm=(ms[i]&&ms[i].removedNodes)||[],j;' +
+  'for(j=0;j<ad.length;j++){if(ad[j]&&ad[j].nodeType===1){hit=true;break;}}' +
+  'for(j=0;j<rm.length&&!hit;j++){if(rm[j]&&rm[j].nodeType===1){hit=true;break;}}' +
   '}' +
-  '}catch(e){}return null;};' +
-  'var svgObserver=new MutationObserver(function(muts){try{' +
-  'var relevant=false;' +
-  'for(var i=0;i<muts.length;i++){var mu=muts[i];' +
-  'if(mu.type==="attributes"){' +
-  'var host=nearestSvg(mu.target);' +
-  'if(host){applySvgFilterTo(host);markSvgDirty(host);routeSawSvgChange=true;}' +
-  'relevant=true;continue;}' +
-  'var nodes=mu.addedNodes||[];' +
-  'for(var j=0;j<nodes.length;j++){var nd=nodes[j];' +
-  'if(!nd||nd.nodeType!==1){continue;}' +
-  'var tag=nd.tagName?String(nd.tagName).toLowerCase():"";' +
-  'if(tag==="svg"){applySvgFilterTo(nd,true);markSvgDirty(nd);' +
-  'routeSawSvgChange=true;relevant=true;}' +
-  'else if(tag==="path"){var owner=nearestSvg(nd);' +
-  'if(owner){applySvgFilterTo(owner);markSvgDirty(owner);}' +
-  'routeSawSvgChange=true;relevant=true;}' +
-  'else{' +
-  // Iteration 27B: keep the 24D O(1) early-exit guard at the FIRST nested
-  // <svg> (non-icon subtrees still allocate nothing), but once one exists
-  // stamp EVERY nested <svg> — the composer row inserts the `+` icon and
-  // the sibling mic icon together, and the 24D "first only" loop left the
-  // mic without the persistent filter, so its top capsule vanished on the
-  // first post-IME paint. getElementsByTagName stays as the fallback for
-  // engines without querySelector.
-  'var first=nd.querySelector?nd.querySelector("svg"):' +
-  '(nd.getElementsByTagName?nd.getElementsByTagName("svg")[0]:null);' +
-  'if(first){' +
-  'var nested=nd.querySelectorAll?nd.querySelectorAll("svg"):' +
-  '(nd.getElementsByTagName?nd.getElementsByTagName("svg"):[]);' +
-  'for(var s=0;s<nested.length;s++){applySvgFilterTo(nested[s],true);}' +
-  'for(var s2=0;s2<nested.length;s2++){markSvgDirty(nested[s2]);}' +
-  'routeSawSvgChange=true;' +
-  'relevant=true;' +
-  '}' +
-  '}' +
-  '}' +
-  '}' +
-  'if(relevant){scheduleObserverNudge();}' +
+  'if(hit){checkHold();}' +
   '}catch(e){}});' +
-  'svgObserver.observe(document.documentElement||document,{subtree:true,' +
-  'childList:true,attributes:true,attributeFilter:["d"]});' +
+  'mo.observe(document.documentElement||document,{childList:true,subtree:true});' +
   '}' +
+  '}catch(e){mo=null;}' +
+  'try{' +
+  'var onResize=function(){try{' +
+  'if(!armed){return;}' +
+  'var h=window.innerHeight||0;' +
+  'if(Math.abs(h-rh)<' + SVG_RESIZE_MIN_DELTA_PX.toString() + '){return;}' +
+  'rh=h;release();' +
+  '}catch(e){}};' +
+  'window.addEventListener("resize",onResize,{passive:true});' +
+  'document.addEventListener("visibilitychange",function(){try{' +
+  'if(document.hidden&&armed){release();}' +
+  '}catch(e){}});' +
   '}catch(e){}' +
-  'if(document.readyState==="loading"||document.readyState==="interactive"){' +
-  'document.addEventListener("DOMContentLoaded",armInitialNudge,{once:true});' +
-  '}else{armInitialNudge();}' +
-  'if(document.readyState==="complete"){armSafetyNudge();}' +
-  'else{window.addEventListener("load",armSafetyNudge,{once:true});}' +
+  'if(!document.hidden){' +
+  'armed=true;rh=window.innerHeight||0;' +
+  'wt=setTimeout(release,HWIN);' +
+  'if(document.readyState==="loading"){' +
+  // iter38a: layout is ready ~300 ms after DCL (dcl300 sample), so a
+  // second prime guarantees a snapshot even when the SSR icons were
+  // inserted before any layout existed.
+  'document.addEventListener("DOMContentLoaded",function(){try{prime();' +
+  'setTimeout(prime,300);}catch(e){}},{once:true});' +
+  '}else{prime();}' +
+  'window.addEventListener("load",prime,{once:true});' +
+  '}' +
   'var retryImage=function(img){try{' +
   'if(!img||!img.dataset||img.dataset.' + ICON_RETRY_DATASET_KEY + '){return;}' +
   'if(!img.complete||img.naturalWidth!==0){return;}' +
@@ -1339,18 +1183,19 @@ const ICON_BOOST_JS_BODY: string =
   // muse.ai ships route bundles under /_next/static/chunks/*.js; the first
   // Settings/More open paid ~1.1 s for one. After load + 2500 ms, in an
   // idle slice, warm up to NEXT_CHUNK_PREWARM_MAX unique same-origin chunk
-  // URLs that the page already advertises (link prefetch/preload/
-  // modulepreload or inline __NEXT_DATA__ / self.__next_f payloads) but
-  // has NOT loaded yet. Every URL is re-validated against location.origin
-  // plus the strict /_next/static/chunks/<name>.js path, fetches are
-  // staggered NEXT_CHUNK_PREWARM_STAGGER_MS apart with priority:"low" and
-  // credentials:"same-origin", failures are swallowed, no DOM state is
-  // mutated and the pass can run only ONCE per document.
+  // URLs that the page already advertises but has NOT loaded yet.
   'var chunkPrewarmStarted=false;' +
   'var warmChunk=function(url){try{' +
   'var p=fetch(url,{priority:"low",credentials:"same-origin"});' +
   'if(p&&typeof p.catch==="function"){p.catch(function(){});}' +
   '}catch(e){}};' +
+  'var scheduleIdle=function(fn,timeoutMs){try{' +
+  'if(window.requestIdleCallback){' +
+  'window.requestIdleCallback(fn,{timeout:timeoutMs||' +
+  SVG_NUDGE_IDLE_TIMEOUT_MS.toString() + '});return;}' +
+  '}catch(e){}' +
+  'try{requestAnimationFrame(fn);}catch(e){try{fn();}catch(e2){}}' +
+  '};' +
   'var prewarmNextChunks=function(){try{' +
   'if(chunkPrewarmStarted){return;}' +
   'if(document.hidden){return;}' +

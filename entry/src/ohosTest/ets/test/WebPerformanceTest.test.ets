@@ -24,45 +24,19 @@
  *    LoadingProgress teardown that preceded both VizCompositorTh SIGSEGVs).
  *  - [MUSE_PERF] numeric-only in-page probe script + strict sanitizer.
  *  - Iteration 24D: the probe is injected at document-END
- *    (buildDeferredEnhancementScripts), never on the document-start path,
- *    and the ICON_BOOST repair eliminates per-click/observer forced
- *    reflows via generation-gated cancellable timers, a sig-gated
- *    observer pass, a `document.hidden` guard and single-walk path
- *    inspection.
- *  - Iteration 26D: ICON_BOOST registers a passive `resize` listener that
- *    runs ONE debounced (220 ms) forced SVG repair only after a viewport
- *    height delta of >= 40 px (IME open/close or orientation change) —
- *    never on taps, scrolls or address-bar micro-jitter. A viewport resize
- *    invalidates Skia's display list without rewriting `<path d>`, so the
- *    signature-gated paths cannot see it.
- *  - Iteration 27B: the childList observer stamps EVERY nested `<svg>` of
- *    an inserted subtree (24D stamped only the first, so the composer's
- *    sibling mic icon next to the `+` never got the persistent filter),
- *    and the >= 40 px resize pass repairs short-path icons too
- *    (`includeShort`), so the mic joins the same batched display-list
- *    reset. Clicks and sig-gated observer passes stay short-path-free.
- *  - Iteration 31A (iter30c P0-1/P0-2/P0-3): non-first-paint SVG passes
- *    run in a requestIdleCallback slice and scan only the observer-fed
- *    dirty set after cold load; the +1800 ms route pass skips its forced
- *    reflow when the route produced zero SVG churn; the Ashburn iad6
- *    regional CDN joins the POST-GATE-only prewarm; and ICON_BOOST learns
- *    up to 4 regional *.fbcdn.net hosts plus warms up to 4 same-origin
- *    Next.js chunk bundles once per document.
- *  - Iteration 31F: WEB_NOTIFICATION_BRIDGE_JS extracts real message/task/
- *    approval previews (payload text → bounded background stream buffer →
- *    bounded DOM fallback), suppresses bare "Muse" title churn, and tags
- *    title events with source "title" plus the parsed unread count.
- *  - Iteration 32C: the post-gate CDN warm-up is deferred 450 ms behind the
- *    gate-open navigation and the two socket tables are lean HTTP/2-sized
- *    (10 sockets ≤ 12 budget, down from 22); the deferred timer is
- *    fail-closed via shouldRunDeferredPostGatePrewarm(proxyGateReady,
- *    currentEpoch, scheduledEpoch) and epoch dedupe still holds.
- *  - Iteration 33B: ICON_BOOST injects a document-start
- *    `<style id="__museSvgSafeRaster">svg{filter:opacity(0.999);}</style>`
- *    (no !important, specificity 0,0,1) so React hydration can never strip
- *    Skia's safe SVG raster path and the bottom-tab icons never blink. The
- *    sheet is idempotent, re-ensured on DOMContentLoaded and at the start of
- *    every nudge pass, and skipped entirely on non-Muse hosts.
+ *    (buildDeferredEnhancementScripts), never on the document-start path.
+ *  - Iteration 40A (iter38a Variant B): ICON_BOOST is CSS-only — ONE
+ *    document-start `<style id="__museSvgSafeRaster">svg{filter:opacity(0.999);}</style>`
+ *    (no !important, specificity 0,0,1) plus a direct-childList
+ *    `<head>`/`<html>` guard that re-appends it; ZERO inline page-node
+ *    filter/display writes and ZERO display-list resets remain. The
+ *    non-mutating `#__museNavGlyphHold` layer clones the bottom-nav glyphs
+ *    during a <= 20 s cold window and covers the page-owned hydration
+ *    teardown (6 -> 0 -> 6) with a fixed, non-interactive overlay until
+ *    recovery / a 3,500 ms failsafe / a >= 40 px resize / document.hidden.
+ *    Meta CDN preconnects are deferred to load + 1000 ms; the regional
+ *    `scontent-*.fbcdn.net` learner starts in that deferred pass and the
+ *    idle Next.js chunk prewarm is unchanged.
  *  - computeFirstScreenPaintMs: valid/zero/reversed/non-finite handling.
  *  - MuseNotifyBridge legacy notify(), structured notifyPayload(),
  *    isEnabled()/isForeground() probes and cancel() forwarding.
@@ -151,24 +125,22 @@ import {
   shouldRearmFrameBoost
 } from '../../../main/ets/core/performance/FrameRateHelper';
 import {
+  CDN_PRECONNECT_DELAY_MS,
   FB_LEARNED_PRENCONNECT_MAX,
   HOVER_FIX_JS,
   ICON_BOOST_JS,
   ICON_BOOST_WINDOW_FLAG,
   ICON_RETRY_DATASET_KEY,
   ICON_RETRY_SCAN_DELAY_MS,
+  NAV_GLYPH_HOLD_ARM_WINDOW_MS,
+  NAV_GLYPH_HOLD_MAX_MS,
+  NAV_GLYPH_HOLD_MIN_ICONS,
+  NAV_GLYPH_HOLD_OVERLAY_ID,
+  NAV_GLYPH_MIN_ICON_PX,
   NEXT_CHUNK_PREWARM_DELAY_MS,
   NEXT_CHUNK_PREWARM_MAX,
   NEXT_CHUNK_PREWARM_STAGGER_MS,
-  SVG_NUDGE_CLICK_DELAY_MS,
-  SVG_NUDGE_DIRTY_MAX,
   SVG_NUDGE_IDLE_TIMEOUT_MS,
-  SVG_NUDGE_LOAD_EARLY_MS,
-  SVG_NUDGE_LOAD_LATE_MS,
-  SVG_NUDGE_OBSERVER_DEBOUNCE_MS,
-  SVG_NUDGE_ROUTE_DELAY_MS,
-  SVG_NUDGE_SETTLE_DELAY_MS,
-  SVG_RESIZE_DEBOUNCE_MS,
   SVG_RESIZE_MIN_DELTA_PX,
   SVG_SAFE_RASTER_STYLE_ID,
   WEB_NOTIFICATION_BRIDGE_JS,
@@ -841,10 +813,12 @@ export default function webPerformanceTest() {
       });
     });
 
-    // ---------- Icon preconnect + broken-icon single retry (Iteration 12C) ----------
+    // ---------- Icon preconnect + broken-icon single retry (Iteration 12C),
+    // ---------- Variant B zero-write icon path (Iteration 40A) ----------
 
     describe('iconBoostScript', () => {
-      it('preconnectsBothMetaCdnOrigins', 0, () => {
+      it('preconnectsBothMetaCdnOriginsAfterLoad', 0, () => {
+        expect(CDN_PRECONNECT_DELAY_MS).assertEqual(1000);
         expect(ICON_BOOST_JS.includes(FB_STATIC_CDN_ORIGIN)).assertTrue();
         expect(ICON_BOOST_JS.includes(FB_CONTENT_CDN_ORIGIN)).assertTrue();
         expect(ICON_BOOST_JS.includes('rel="preconnect"')).assertTrue();
@@ -852,6 +826,12 @@ export default function webPerformanceTest() {
         // Existing page-level preconnect hints are detected, never duplicated.
         expect(ICON_BOOST_JS.includes('querySelectorAll')).assertTrue();
         expect(ICON_BOOST_JS.includes('appendChild')).assertTrue();
+        // Iteration 40A: iter38a §2.2 measured ZERO static/scontent requests
+        // needed for first paint, so both hints wait for load + 1000 ms.
+        expect(ICON_BOOST_JS.includes(
+          'setTimeout(armCdnPreconnect,CDN_PRECONNECT_DELAY_MS);')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'window.addEventListener("load",scheduleCdnPreconnect,{once:true})')).assertTrue();
       });
 
       it('retriesBrokenImagesExactlyOnce', 0, () => {
@@ -874,11 +854,13 @@ export default function webPerformanceTest() {
       it('hintsAsyncDecodingWithoutLayoutMutation', 0, () => {
         expect(ICON_BOOST_JS.includes('img.decoding="async"')).assertTrue();
         expect(ICON_BOOST_JS.includes('getBoundingClientRect')).assertTrue();
-        // Passive only: no style/layout writes and no synthetic clicks. The
-        // ONE fetch call site is the bounded same-origin Next chunk prewarm
-        // (Iteration 31A P0-3); the icon retry never re-requests anything.
-        expect(ICON_BOOST_JS.includes('.style')).assertFalse();
+        // Passive for page-owned nodes: the ONLY style writes are on the
+        // detached glyph clones / overlay (never svg["style"] or data-*).
+        expect(ICON_BOOST_JS.includes('svg["style"]')).assertFalse();
+        expect(ICON_BOOST_JS.includes('["style"].display')).assertFalse();
         expect(ICON_BOOST_JS.includes('.click(')).assertFalse();
+        // The ONE fetch call site is the bounded same-origin Next chunk
+        // prewarm (Iteration 31A P0-3); the icon retry never re-requests.
         const fetchAt: number = ICON_BOOST_JS.indexOf('fetch(');
         expect(fetchAt >= 0).assertTrue();
         expect(ICON_BOOST_JS.indexOf('fetch(', fetchAt + 1)).assertEqual(-1);
@@ -909,122 +891,42 @@ export default function webPerformanceTest() {
         expect(iconScriptFound).assertTrue();
       });
 
-      it('eliminatesPerClickAndObserverForcedReflows', 0, () => {
-        // Iteration 24D P0-1: generation-gated, fully cancellable timers.
-        expect(ICON_BOOST_JS.includes('var routeGen=0;var clickGen=0;')).assertTrue();
-        expect(ICON_BOOST_JS.includes('var clearAll=function(arr)')).assertTrue();
-        expect(ICON_BOOST_JS.includes('clearAll(routeTimers);')).assertTrue();
-        expect(ICON_BOOST_JS.includes('clearAll(clickTimers);')).assertTrue();
-        // A hidden document never pays a forced layout.
-        expect(ICON_BOOST_JS.includes('if(document.hidden){return;}')).assertTrue();
-        // Single-pass path inspection: complexity + signature in ONE walk.
-        expect(ICON_BOOST_JS.includes('var inspectSvgPaths=function(svg)')).assertTrue();
-        expect(ICON_BOOST_JS.includes('var sig=inspectSvgPaths(svg);')).assertTrue();
-        // The legacy name stays as an alias for the pinned lifecycle test.
-        expect(ICON_BOOST_JS.includes('var svgSignature=inspectSvgPaths;')).assertTrue();
-        // Iteration 27B: the O(1) early-exit guard stays, but once a nested
-        // <svg> exists EVERY nested <svg> is stamped synchronously — the
-        // composer's `+` and sibling mic both receive the persistent filter
-        // before the next paint (24D stamped only the first).
-        expect(ICON_BOOST_JS.includes('nd.querySelector("svg")')).assertTrue();
-        expect(ICON_BOOST_JS.includes(
-          'var nested=nd.querySelectorAll?nd.querySelectorAll("svg"):' +
-            '(nd.getElementsByTagName?nd.getElementsByTagName("svg"):[]);')).assertTrue();
-        expect(ICON_BOOST_JS.includes(
-          'for(var s=0;s<nested.length;s++){applySvgFilterTo(nested[s],true);}')).assertTrue();
-        // A directly inserted <svg> (React replacing just the icon node) is
-        // stamped too, short paths included.
-        expect(ICON_BOOST_JS.includes('if(tag==="svg"){applySvgFilterTo(nd,true);')).assertTrue();
-        // The observer's pass is SIG-GATED, never forced.
-        expect(ICON_BOOST_JS.includes(
-          'requestAnimationFrame(function(){requestAnimationFrame(function(){runSvgNudge(false);});});'))
-          .assertTrue();
-
-        const routeStart: number = ICON_BOOST_JS.indexOf('var scheduleRouteNudge');
-        const clickStart: number = ICON_BOOST_JS.indexOf('var scheduleClickNudge');
-        const initialStart: number = ICON_BOOST_JS.indexOf('var armInitialNudge');
-        expect(routeStart >= 0).assertTrue();
-        expect(clickStart > routeStart).assertTrue();
-        expect(initialStart > clickStart).assertTrue();
-
-        // Route: exactly ONE sig-gated pass + ONE safety forced pass.
-        const routeBlock: string = ICON_BOOST_JS.substring(routeStart, clickStart);
-        expect(routeBlock.includes('runSvgNudge(false)')).assertTrue();
-        expect(routeBlock.includes('runSvgNudge(true)')).assertTrue();
-        expect(routeBlock.includes(',' + SVG_NUDGE_ROUTE_DELAY_MS.toString() + '));')).assertTrue();
-        expect(routeBlock.includes(',' + SVG_NUDGE_SETTLE_DELAY_MS.toString() + '));')).assertTrue();
-
-        // Click: exactly ONE sig-gated pass and ZERO forced passes.
-        const clickBlock: string = ICON_BOOST_JS.substring(clickStart, initialStart);
-        expect(clickBlock.includes('runSvgNudge(false)')).assertTrue();
-        expect(clickBlock.includes('runSvgNudge(true)')).assertFalse();
-        expect(clickBlock.includes(',' + SVG_NUDGE_CLICK_DELAY_MS.toString() + '));')).assertTrue();
-
-        // Cold-load safety: sig-gated at DOMContentLoaded + 250 ms and ONE
-        // forced safety pass at load + 1500 ms.
-        expect(SVG_NUDGE_LOAD_EARLY_MS).assertEqual(250);
-        expect(SVG_NUDGE_LOAD_LATE_MS).assertEqual(1500);
-        expect(ICON_BOOST_JS.includes(
-          'document.addEventListener("DOMContentLoaded",armInitialNudge,{once:true})')).assertTrue();
-        expect(ICON_BOOST_JS.includes(
-          'window.addEventListener("load",armSafetyNudge,{once:true})')).assertTrue();
+      it('retiresEveryForcedReflowRepairPass', 0, () => {
+        // Iteration 40A: the 19A/24D/26D/27B/31A repair grid is gone.
+        expect(ICON_BOOST_JS.includes('runSvgNudge')).assertFalse();
+        expect(ICON_BOOST_JS.includes('nudgeComplexSvgs')).assertFalse();
+        expect(ICON_BOOST_JS.includes('inspectSvgPaths')).assertFalse();
+        expect(ICON_BOOST_JS.includes('applySvgFilterTo')).assertFalse();
+        expect(ICON_BOOST_JS.includes('routeGen')).assertFalse();
+        expect(ICON_BOOST_JS.includes('clickGen')).assertFalse();
+        expect(ICON_BOOST_JS.includes('dirtySvgs')).assertFalse();
+        expect(ICON_BOOST_JS.includes('coldLoadDone')).assertFalse();
+        expect(ICON_BOOST_JS.includes('routeSawSvgChange')).assertFalse();
+        expect(ICON_BOOST_JS.includes('["style"].display="none"')).assertFalse();
+        expect(ICON_BOOST_JS.includes('offsetHeight')).assertFalse();
+        // The perf probe still receives clean numeric counters.
+        expect(ICON_BOOST_JS.includes('window.__museSvgNudgedCount=0;')).assertTrue();
       });
 
-      it('repairsSvgsOnceOnViewportHeightResizeOnly', 0, () => {
-        // Iteration 26D: IME open/close resizes the WebView viewport, which
-        // invalidates Skia's display list without rewriting any <path d> —
-        // neither the signature gate nor the observer can see it. A PASSIVE
-        // resize listener repairs the SVGs once, debounced.
-        // Iteration 27B: the resize pass ALSO includes short-path icons
-        // (composer mic: < 300 chars), which inspectSvgPaths reports as "";
-        // they join the SAME single batched display-list reset.
+      it('releasesHoldOnViewportHeightResizeOnly', 0, () => {
+        // Iteration 26D's >= 40 px IME/orientation gate now releases the
+        // #__museNavGlyphHold overlay instead of forcing a repair pass.
         expect(ICON_BOOST_JS.includes(
-          'window.addEventListener("resize",onViewportResize,{passive:true})')).assertTrue();
-        expect(ICON_BOOST_JS.includes(
-          'var lastResizeH=window.innerHeight||0;var resizeTimer=0;')).assertTrue();
-        // Strictly gated on a >= 40px height delta: scrolling, tapping and
-        // address-bar micro-jitter never schedule a repair.
+          'window.addEventListener("resize",onResize,{passive:true})')).assertTrue();
         expect(SVG_RESIZE_MIN_DELTA_PX).assertEqual(40);
         expect(ICON_BOOST_JS.includes(
-          'if(Math.abs(curH-lastResizeH)<' + SVG_RESIZE_MIN_DELTA_PX.toString() + '){return;}'))
+          'if(Math.abs(h-rh)<' + SVG_RESIZE_MIN_DELTA_PX.toString() + '){return;}'))
           .assertTrue();
-        // ONE debounced forced pass (220 ms) after the viewport settles; a
-        // burst of IME slide-in resize events coalesces into that one pass.
-        expect(SVG_RESIZE_DEBOUNCE_MS).assertEqual(220);
-        expect(ICON_BOOST_JS.includes(
-          'resizeTimer=setTimeout(function(){resizeTimer=0;runSvgNudge(true,true);},' +
-            SVG_RESIZE_DEBOUNCE_MS.toString() + ');')).assertTrue();
-        // includeShort is honored ONLY by this forced resize pass: short
-        // SVGs join the batch while the complex-path signature gate still
-        // applies to every sig-gated normal pass.
-        expect(ICON_BOOST_JS.includes(
-          'var nudgeComplexSvgs=function(force,includeShort)')).assertTrue();
-        expect(ICON_BOOST_JS.includes(
-          'if(sig.length===0){if(includeShort!==true){continue;}}')).assertTrue();
-        // The resize path only ever FORCES a pass (the viewport invalidation
-        // is invisible to the signature gate); it never adds a sig-gated one.
-        const resizeStart: number = ICON_BOOST_JS.indexOf('var lastResizeH=');
-        const resizeEnd: number = ICON_BOOST_JS.indexOf('try{window.addEventListener("resize"');
-        expect(resizeStart >= 0).assertTrue();
-        expect(resizeEnd > resizeStart).assertTrue();
-        const resizeBlock: string = ICON_BOOST_JS.substring(resizeStart, resizeEnd);
-        expect(resizeBlock.includes('runSvgNudge(true,true)')).assertTrue();
-        expect(resizeBlock.includes('runSvgNudge(false)')).assertFalse();
-        // Clicks never include short SVGs (0 forced reflows on taps).
-        const clickStart: number = ICON_BOOST_JS.indexOf('var scheduleClickNudge');
-        const initialStart: number = ICON_BOOST_JS.indexOf('var armInitialNudge');
-        expect(clickStart >= 0).assertTrue();
-        expect(initialStart > clickStart).assertTrue();
-        const clickBlock: string = ICON_BOOST_JS.substring(clickStart, initialStart);
-        expect(clickBlock.includes('runSvgNudge(false)')).assertTrue();
-        expect(clickBlock.includes('runSvgNudge(true')).assertFalse();
+        // A qualifying resize drops the overlay immediately (no reflow).
+        expect(ICON_BOOST_JS.includes('rh=h;release();')).assertTrue();
+        expect(ICON_BOOST_JS.includes('runSvgNudge')).assertFalse();
       });
     });
 
-    // ---------- Iteration 31A P0-1/P0-2/P0-3 in-page speedups ----------
+    // ---------- Iteration 31A P0-1/P0-2/P0-3 in-page speedups (retained) ----------
 
     describe('iter31aIconBoostSpeedups', () => {
-      it('idleSchedulesNonFirstPaintRepairPasses', 0, () => {
+      it('idleSchedulesChunkPrewarmOnly', 0, () => {
         expect(SVG_NUDGE_IDLE_TIMEOUT_MS).assertEqual(500);
         expect(ICON_BOOST_JS.includes('var scheduleIdle=function(fn,timeoutMs)')).assertTrue();
         expect(ICON_BOOST_JS.includes('window.requestIdleCallback')).assertTrue();
@@ -1033,56 +935,27 @@ export default function webPerformanceTest() {
             SVG_NUDGE_IDLE_TIMEOUT_MS.toString() + '});')).assertTrue();
         // rAF fallback for engines without requestIdleCallback.
         expect(ICON_BOOST_JS.includes('requestAnimationFrame(fn)')).assertTrue();
-        // Click +250 ms, observer +120 ms and route +1800 ms go idle; the
-        // cold-load DOMContentLoaded +250 ms / load +1500 ms passes stay
-        // direct so the first paint is still repaired synchronously.
-        expect(ICON_BOOST_JS.includes(
-          'scheduleIdle(function(){runSvgNudge(false);});},' +
-            SVG_NUDGE_CLICK_DELAY_MS.toString() + '));')).assertTrue();
-        expect(ICON_BOOST_JS.includes(
-          'scheduleIdle(function(){requestAnimationFrame(function(){requestAnimationFrame(function(){' +
-            'runSvgNudge(false);});});});},' +
-            SVG_NUDGE_OBSERVER_DEBOUNCE_MS.toString() + ');')).assertTrue();
-        expect(ICON_BOOST_JS.includes(
-          'scheduleIdle(function(){runSvgNudge(true);});},' +
-            SVG_NUDGE_SETTLE_DELAY_MS.toString() + '));')).assertTrue();
+        expect(ICON_BOOST_JS.includes('scheduleIdle(prewarmNextChunks,2000)')).assertTrue();
+        // No SVG repair pass rides the idle scheduler any more.
+        expect(ICON_BOOST_JS.includes('scheduleIdle(function(){runSvgNudge')).assertFalse();
       });
 
-      it('skipsForcedRouteReflowWhenNoSvgChanged', 0, () => {
-        // Declared AND reset on every route schedule; set by ANY
-        // observer-visible SVG insertion or `d` rewrite.
-        expect(ICON_BOOST_JS.split('routeSawSvgChange=false;').length >= 3).assertTrue();
-        expect(ICON_BOOST_JS.includes('routeSawSvgChange=true;')).assertTrue();
-        expect(ICON_BOOST_JS.includes(
-          'if(!routeSawSvgChange){scheduleIdle(function(){runSvgNudge(false);});return;}'))
-          .assertTrue();
-        // The observer feeds the dirty list on `d` rewrites, direct SVG
-        // inserts, path inserts and every nested SVG of an inserted subtree.
-        expect(ICON_BOOST_JS.includes('markSvgDirty(host);')).assertTrue();
-        expect(ICON_BOOST_JS.includes('markSvgDirty(nd);')).assertTrue();
-        expect(ICON_BOOST_JS.includes('markSvgDirty(owner);')).assertTrue();
-        expect(ICON_BOOST_JS.includes('markSvgDirty(nested[s2]);')).assertTrue();
+      it('retiredTheRouteAndClickRepairSchedulers', 0, () => {
+        expect(ICON_BOOST_JS.includes('scheduleRouteNudge')).assertFalse();
+        expect(ICON_BOOST_JS.includes('scheduleClickNudge')).assertFalse();
+        expect(ICON_BOOST_JS.includes('markSvgDirty')).assertFalse();
+        expect(ICON_BOOST_JS.includes('clearAll(routeTimers);')).assertFalse();
+        expect(ICON_BOOST_JS.includes('clearAll(clickTimers);')).assertFalse();
       });
 
-      it('scansOnlyDirtySvgsAfterColdLoad', 0, () => {
-        expect(SVG_NUDGE_DIRTY_MAX).assertEqual(128);
+      it('retiredTheDirtySetColdLoadScanner', 0, () => {
         expect(ICON_BOOST_JS.includes(
-          'var dirtySvgs=[];var dirtyOverflow=false;var coldLoadDone=false;')).assertTrue();
-        expect(ICON_BOOST_JS.includes(
-          'if(dirtySvgs.length>=' + SVG_NUDGE_DIRTY_MAX.toString() +
-            '){dirtyOverflow=true;return;}')).assertTrue();
-        // Dirty pass: only the observer-fed list, no document walk.
-        expect(ICON_BOOST_JS.includes(
-          'if(force!==true&&includeShort!==true&&coldLoadDone&&!dirtyOverflow){')).assertTrue();
-        expect(ICON_BOOST_JS.includes('svgs=dirtySvgs;dirtySvgs=[];dirtyPass=true;')).assertTrue();
-        expect(ICON_BOOST_JS.includes('if(dirtySvgs.length===0){return;}')).assertTrue();
-        // Full scans survive only for cold load / forced / includeShort.
-        expect(ICON_BOOST_JS.includes(
-          'svgs=document.querySelectorAll("svg");dirtySvgs=[];dirtyOverflow=false;')).assertTrue();
-        // The forced cold-load safety pass closes the cold-load window.
-        expect(ICON_BOOST_JS.includes('runSvgNudge(true);coldLoadDone=true;')).assertTrue();
-        // Removed React nodes are skipped before any path walk.
-        expect(ICON_BOOST_JS.includes('if(svg.isConnected===false){continue;}')).assertTrue();
+          'var dirtySvgs=[];var dirtyOverflow=false;var coldLoadDone=false;')).assertFalse();
+        expect(ICON_BOOST_JS.includes('svgs=dirtySvgs;dirtySvgs=[];dirtyPass=true;'))
+          .assertFalse();
+        expect(ICON_BOOST_JS.includes('runSvgNudge(true);coldLoadDone=true;')).assertFalse();
+        // Cold-start sampling publishes the numeric total instead.
+        expect(ICON_BOOST_JS.includes('__museSvgTotal')).assertTrue();
       });
 
       it('learnsRegionalFbcdnHostsWithStrictValidation', 0, () => {
@@ -1098,6 +971,12 @@ export default function webPerformanceTest() {
         expect(ICON_BOOST_JS.includes(
           'if(learnedCount>=' + FB_LEARNED_PRENCONNECT_MAX.toString() + '){return;}')).assertTrue();
         expect(ICON_BOOST_JS.includes('mediaObserver.disconnect()')).assertTrue();
+        // Iteration 40A: the learner is deferred — it starts inside the
+        // armCdnPreconnect pass (load + 1000 ms), never pre-FCP.
+        const armStart: number = ICON_BOOST_JS.indexOf('var armCdnPreconnect=');
+        const observeAt: number = ICON_BOOST_JS.indexOf('observe({type:"resource",buffered:true})');
+        expect(armStart >= 0).assertTrue();
+        expect(observeAt > armStart).assertTrue();
       });
 
       it('boundsIdleNextChunkPrewarm', 0, () => {
@@ -1154,7 +1033,7 @@ export default function webPerformanceTest() {
       it('runsAtDocumentStartAfterTheMuseHostGuard', 0, () => {
         // Right after the muse.ai hostname guard (non-Muse documents such as
         // fp_selftest.html never receive the sheet) and BEFORE the preconnect
-        // hints / repair machinery.
+        // hints / continuity machinery.
         const hostGuard: number = ICON_BOOST_JS.indexOf(
           'if(!/(^|\\.)muse\\.ai$/.test(host))');
         const ensureDef: number = ICON_BOOST_JS.indexOf('var ensureSvgRasterStyle=');
@@ -1170,8 +1049,8 @@ export default function webPerformanceTest() {
           'var root=document.documentElement||document.head;')).assertTrue();
       });
 
-      it('isIdempotentAndReEnsuredOnDclAndEveryRepairPass', 0, () => {
-        // getElementById guard: repeated document-start / DCL / pass calls
+      it('isIdempotentAndGuardedByHeadHtmlChildList', 0, () => {
+        // getElementById guard: repeated document-start / DCL / guard calls
         // never append a second <style>.
         expect(ICON_BOOST_JS.includes(
           'if(document.getElementById&&document.getElementById(SVG_STYLE_ID)){return;}'))
@@ -1183,28 +1062,86 @@ export default function webPerformanceTest() {
         expect(ICON_BOOST_JS.includes(
           'document.addEventListener("DOMContentLoaded",ensureSvgRasterStyle,{once:true});'))
           .assertTrue();
-        // Re-ensured at the start of EVERY nudge pass (cold load, route,
-        // click, observer, IME resize): a removed node is restored before any
-        // SVG work happens.
+        // Iteration 40A: lightweight direct-childList guard on <head>/<html>
+        // re-appends the sheet if hydration removes it (O(1) per callback,
+        // no subtree, no attributes, no characterData).
         expect(ICON_BOOST_JS.includes(
-          'var nudgeComplexSvgs=function(force,includeShort){try{' +
-            'ensureSvgRasterStyle();')).assertTrue();
+          'guardStyleRoot(document.head);guardStyleRoot(document.documentElement);'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('guard.observe(root,{childList:true});')).assertTrue();
+        expect(ICON_BOOST_JS.includes('characterData')).assertFalse();
+      });
+    });
+
+    // ---------- Iteration 40A: zero-blink nav glyph continuity ----------
+
+    describe('iter40aNavGlyphHold', () => {
+      it('exportsTheContinuityContract', 0, () => {
+        expect(NAV_GLYPH_HOLD_OVERLAY_ID).assertEqual('__museNavGlyphHold');
+        expect(NAV_GLYPH_HOLD_MAX_MS).assertEqual(3500);
+        expect(NAV_GLYPH_HOLD_ARM_WINDOW_MS).assertEqual(20000);
+        expect(NAV_GLYPH_HOLD_MIN_ICONS).assertEqual(5);
+        expect(NAV_GLYPH_MIN_ICON_PX).assertEqual(12);
+        expect(CDN_PRECONNECT_DELAY_MS).assertEqual(1000);
+        expect(ICON_BOOST_JS.includes('var HOLD_ID="' + NAV_GLYPH_HOLD_OVERLAY_ID + '";'))
+          .assertTrue();
       });
 
-      it('keepsEveryLegacyRepairPassIntact', 0, () => {
-        // Defense in depth: the 19A inline filter stamping, the 26D/27B
-        // includeShort resize pass and the 31A idle/dirty scheduling stay.
-        expect(ICON_BOOST_JS.includes('st.filter="opacity(0.999)"')).assertTrue();
+      it('mountsOneNonInteractiveOverlayAtSavedPixels', 0, () => {
+        expect(ICON_BOOST_JS.includes('if(n<=1&&shots&&shots.length>=HMIN){mount();}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('d.setAttribute("aria-hidden","true");')).assertTrue();
         expect(ICON_BOOST_JS.includes(
-          'resizeTimer=setTimeout(function(){resizeTimer=0;runSvgNudge(true,true);},'))
+          'st.position="fixed";st.inset="0";st.pointerEvents="none";')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'st.zIndex="2147483646";st.contain="strict";')).assertTrue();
+        expect(ICON_BOOST_JS.includes('g.style.left=sh.l+"px";g.style.top=sh.t+"px";'))
           .assertTrue();
+        expect(ICON_BOOST_JS.includes('g.style.width=sh.w+"px";g.style.height=sh.h+"px";'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('document.documentElement||document.body')).assertTrue();
+      });
+
+      it('clonesOnlySvgsWithIdsAndHandlersStripped', 0, () => {
+        expect(ICON_BOOST_JS.includes('var c=s.cloneNode(true);clean(c);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('n.removeAttribute("id")')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(/^on/i.test(')).assertTrue();
+        expect(ICON_BOOST_JS.includes('CP=["color","fill","stroke","opacity"]')).assertTrue();
+        // The live page is never mutated: no dataset/style writes on svgs.
+        expect(ICON_BOOST_JS.includes('svg.dataset')).assertFalse();
+        expect(ICON_BOOST_JS.includes('svg["style"]')).assertFalse();
+      });
+
+      it('snapshotsAtFiveVisibleIconsAndMountsOnCollapse', 0, () => {
         expect(ICON_BOOST_JS.includes(
-          'if(sig.length===0){if(includeShort!==true){continue;}}')).assertTrue();
-        expect(ICON_BOOST_JS.includes('var scheduleIdle=function(fn,timeoutMs)')).assertTrue();
-        // The shield is pure DOM: one <style> creation + appendChild, no new
-        // event listener beyond the once-only DOMContentLoaded re-ensure.
-        expect(ICON_BOOST_JS.includes('document.createElement("style")')).assertTrue();
-        expect(ICON_BOOST_JS.includes('document.createElement("link")')).assertTrue();
+          'if(icons.length>=HMIN&&(!best||icons.length>best.length))')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(ir&&ir.width>=GMIN&&ir.height>=GMIN)')).assertTrue();
+        expect(ICON_BOOST_JS.includes('nr.top>vh*0.55&&nr.width>vw*0.65')).assertTrue();
+        // Live icons return: drop the overlay and finish the cold window.
+        expect(ICON_BOOST_JS.includes('if(ov){release();}')).assertTrue();
+      });
+
+      it('releasesOnRecoveryFailsafeResizeAndHidden', 0, () => {
+        expect(ICON_BOOST_JS.includes('ft=setTimeout(release,HMAX);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('wt=setTimeout(release,HWIN);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('rh=h;release();')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'document.addEventListener("visibilitychange",function(){try{' +
+            'if(document.hidden&&armed){release();}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(document.hidden){release();return;}')).assertTrue();
+        // Permanent disarm also disconnects the observer.
+        expect(ICON_BOOST_JS.includes('if(mo){try{mo.disconnect();}catch(e){}mo=null;}'))
+          .assertTrue();
+      });
+
+      it('observerIsChildListOnlyAndColdWindowScoped', 0, () => {
+        expect(ICON_BOOST_JS.includes(
+          'mo.observe(document.documentElement||document,{childList:true,subtree:true})'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('nodeType===1')).assertTrue();
+        expect(ICON_BOOST_JS.includes('attributeFilter')).assertFalse();
+        expect(ICON_BOOST_JS.includes('characterData')).assertFalse();
+        expect(ICON_BOOST_JS.includes('observe(document.body')).assertFalse();
+        expect(ICON_BOOST_JS.includes('addEventListener("scroll"')).assertFalse();
       });
     });
 

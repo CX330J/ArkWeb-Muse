@@ -44,14 +44,21 @@ import {
 } from '../main/ets/core/performance/MemoryPressurePolicy';
 import { WEB_SOCKET_IDLE_TIMEOUT_S } from '../main/ets/core/constants/AppConfig';
 import {
+  CDN_PRECONNECT_DELAY_MS,
   HOVER_FIX_JS,
   ICON_BOOST_JS,
+  NAV_GLYPH_HOLD_ARM_WINDOW_MS,
+  NAV_GLYPH_HOLD_MAX_MS,
+  NAV_GLYPH_HOLD_MIN_ICONS,
+  NAV_GLYPH_HOLD_OVERLAY_ID,
+  NAV_GLYPH_MIN_ICON_PX,
   SVG_NUDGE_CLICK_DELAY_MS,
   SVG_NUDGE_CLICK_LATE_MS,
   SVG_NUDGE_LOAD_12S_MS,
   SVG_NUDGE_LOAD_5S_MS,
   SVG_NUDGE_LOAD_8S_MS,
   SVG_NUDGE_LOAD_DELAY_MS,
+  SVG_NUDGE_LOAD_EARLY_MS,
   SVG_NUDGE_LOAD_LATE_MS,
   SVG_NUDGE_LOAD_LATEST_MS,
   SVG_NUDGE_MIN_PATH_LENGTH,
@@ -62,6 +69,8 @@ import {
   SVG_NUDGE_SETTLE_LAST_MS,
   SVG_NUDGE_SETTLE_LATE_MS,
   SVG_NUDGE_SIG_KEY,
+  SVG_RESIZE_MIN_DELTA_PX,
+  SVG_SAFE_RASTER_STYLE_ID,
   WEB_PERF_PROBE_JS
 } from '../main/ets/web/WebEnhancementScripts';
 
@@ -285,71 +294,55 @@ export default function webLifecycleTest() {
       });
     });
 
-    // Iteration 19A: document-start overscroll CSS + the empirically proven
-    // inline-SVG first-paint repair (persistent filter:opacity(0.999) +
-    // signature-deduped display-list reset + streaming-safe `d` observer) +
-    // passive tap telemetry contracts (static script pinning).
-    describe('svgFirstPaintAndTapTelemetry', () => {
+    // Iteration 40A (iter38a Variant B): the generated ICON_BOOST is
+    // CSS-only — one document-start raster shield, zero inline page-node
+    // writes, zero display-list resets — plus the non-mutating
+    // #__museNavGlyphHold continuity layer, CDN preconnects deferred to
+    // load + 1000 ms and the unchanged img/chunk post-load helpers.
+    describe('iconBoostVariantBAndNavGlyphHold', () => {
       it('hoverFixCarriesDocumentStartOverscrollContainment', 0, () => {
         expect(HOVER_FIX_JS.includes('overscroll-behavior-y:contain')).assertTrue();
         expect(HOVER_FIX_JS.includes('html,body{')).assertTrue();
         expect(HOVER_FIX_JS.includes('muse-tap-css')).assertTrue();
       });
 
-      it('iconBoostAppliesPersistentFilterToComplexPaths', 0, () => {
+      it('keepsTheCssOnlyRasterShieldAndDropsInlineFilterWrites', 0, () => {
+        expect(SVG_SAFE_RASTER_STYLE_ID).assertEqual('__museSvgSafeRaster');
+        expect(ICON_BOOST_JS.includes(
+          'var SVG_STYLE_ID="' + SVG_SAFE_RASTER_STYLE_ID + '";')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var SVG_RASTER_CSS="svg{filter:opacity(0.999);}";'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('opacity(0.999)')).assertTrue();
+        // Variant B: ZERO inline page-node filter writes (the 19A
+        // `svg.style.filter` stamping is gone).
+        expect(ICON_BOOST_JS.includes('st.filter="opacity(0.999)"')).assertFalse();
+        expect(ICON_BOOST_JS.includes('["style"].filter')).assertFalse();
+        expect(ICON_BOOST_JS.includes('if(st&&!st.filter)')).assertFalse();
+      });
+
+      it('runsZeroColdDisplayListResetsAndPublishesCleanCounters', 0, () => {
+        // No cold-load/observer/click/route display:none -> offsetHeight
+        // -> restore reflow survives.
+        expect(ICON_BOOST_JS.includes('["style"].display="none"')).assertFalse();
+        expect(ICON_BOOST_JS.includes('offsetHeight')).assertFalse();
+        expect(ICON_BOOST_JS.includes('batch[k].display')).assertFalse();
+        expect(ICON_BOOST_JS.includes('svgSignature')).assertFalse();
+        expect(ICON_BOOST_JS.includes('readSvgSig')).assertFalse();
+        expect(ICON_BOOST_JS.includes('writeSvgSig')).assertFalse();
+        expect(ICON_BOOST_JS.includes('__museSvgSig')).assertFalse();
+        // [MUSE_PERF] payload stays numeric: total sampled, nudged 0.
+        expect(ICON_BOOST_JS.includes('__museSvgTotal')).assertTrue();
+        expect(ICON_BOOST_JS.includes('window.__museSvgNudgedCount=0;')).assertTrue();
+      });
+
+      it('keepsLegacyNudgeConstantsExported', 0, () => {
+        // The 19A/24D/26D/27B/31A timing pins stay exported so the pinned
+        // contract (and any external importer) never breaks.
         expect(SVG_NUDGE_MIN_PATH_LENGTH).assertEqual(300);
         expect(SVG_NUDGE_SIG_KEY).assertEqual('__museSvgSig');
-        expect(ICON_BOOST_JS.includes('opacity(0.999)')).assertTrue();
-        expect(ICON_BOOST_JS.includes('d.length>=300')).assertTrue();
-        expect(ICON_BOOST_JS.includes('__museSvgSig')).assertTrue();
-        // A page-owned inline filter is never overwritten.
-        expect(ICON_BOOST_JS.includes('if(st&&!st.filter)')).assertTrue();
-        expect(ICON_BOOST_JS.includes('if(stf&&!stf.filter)')).assertTrue();
-      });
-
-      it('iconBoostBatchesDisplayListResetAndRestoresExactDisplay', 0, () => {
-        expect(ICON_BOOST_JS.includes('["style"].display="none"')).assertTrue();
-        expect(ICON_BOOST_JS.includes('void document.documentElement.offsetHeight'))
-          .assertTrue();
-        // The exact previous display value is restored (page-owned
-        // display:flex / display:none survive the reset untouched).
-        expect(ICON_BOOST_JS.includes('["style"].display=batch[k].display')).assertTrue();
-        expect(ICON_BOOST_JS.includes('svgSignature')).assertTrue();
-        expect(ICON_BOOST_JS.includes('readSvgSig')).assertTrue();
-        expect(ICON_BOOST_JS.includes('writeSvgSig')).assertTrue();
-        expect(ICON_BOOST_JS.includes('__museSvgTotal')).assertTrue();
-        expect(ICON_BOOST_JS.includes('__museSvgNudgedCount')).assertTrue();
-      });
-
-      it('iconBoostObserverIsStreamingSafe', 0, () => {
-        expect(ICON_BOOST_JS.includes('MutationObserver')).assertTrue();
-        // documentElement only — never document.body.
-        expect(ICON_BOOST_JS.includes('observe(document.documentElement||document'))
-          .assertTrue();
-        expect(ICON_BOOST_JS.includes('attributeFilter:["d"]')).assertTrue();
-        expect(ICON_BOOST_JS.includes('childList:true')).assertTrue();
-        // Streaming text tokens are rejected with an O(1) nodeType check
-        // BEFORE any DOM query.
-        expect(ICON_BOOST_JS.includes('nodeType!==1')).assertTrue();
-        expect(ICON_BOOST_JS.includes('getElementsByTagName("svg")')).assertTrue();
-        expect(ICON_BOOST_JS.includes('characterData')).assertFalse();
-        expect(ICON_BOOST_JS.includes('observe(document.body')).assertFalse();
-        expect(ICON_BOOST_JS.includes('addEventListener("scroll"')).assertFalse();
-      });
-
-      it('iconBoostRetiresTheFailedTransformNudge', 0, () => {
-        expect(ICON_BOOST_JS.includes('scale(1.001)')).assertFalse();
-        expect(ICON_BOOST_JS.includes('will-change')).assertFalse();
-        expect(ICON_BOOST_JS.includes('transform')).assertFalse();
-        expect(ICON_BOOST_JS.includes('svg.dataset.__museSvgNudged')).assertFalse();
-        // Bracket style access keeps the passive-script contract
-        // (WebPerformanceTest bans the literal `.style`).
-        expect(ICON_BOOST_JS.includes('.style')).assertFalse();
-      });
-
-      it('iconBoostSchedulesHydrationRouteAndClickRepairs', 0, () => {
-        expect(SVG_NUDGE_LOAD_DELAY_MS).assertEqual(500);
+        expect(SVG_NUDGE_LOAD_EARLY_MS).assertEqual(250);
         expect(SVG_NUDGE_LOAD_LATE_MS).assertEqual(1500);
+        expect(SVG_NUDGE_LOAD_DELAY_MS).assertEqual(500);
         expect(SVG_NUDGE_LOAD_LATEST_MS).assertEqual(3000);
         expect(SVG_NUDGE_LOAD_5S_MS).assertEqual(5000);
         expect(SVG_NUDGE_LOAD_8S_MS).assertEqual(8000);
@@ -362,11 +355,91 @@ export default function webLifecycleTest() {
         expect(SVG_NUDGE_SETTLE_LATE_MS).assertEqual(3000);
         expect(SVG_NUDGE_SETTLE_LAST_MS).assertEqual(4500);
         expect(SVG_NUDGE_OBSERVER_DEBOUNCE_MS).assertEqual(120);
-        expect(ICON_BOOST_JS.includes('DOMContentLoaded')).assertTrue();
-        expect(ICON_BOOST_JS.includes('pushState')).assertTrue();
-        expect(ICON_BOOST_JS.includes('replaceState')).assertTrue();
-        expect(ICON_BOOST_JS.includes('"popstate"')).assertTrue();
-        expect(ICON_BOOST_JS.includes('addEventListener("click"')).assertTrue();
+      });
+
+      it('holdsBottomNavGlyphsWithTheZeroMutationContract', 0, () => {
+        expect(NAV_GLYPH_HOLD_OVERLAY_ID).assertEqual('__museNavGlyphHold');
+        expect(NAV_GLYPH_HOLD_MAX_MS).assertEqual(3500);
+        expect(NAV_GLYPH_HOLD_ARM_WINDOW_MS).assertEqual(20000);
+        expect(NAV_GLYPH_HOLD_MIN_ICONS).assertEqual(5);
+        expect(NAV_GLYPH_MIN_ICON_PX).assertEqual(12);
+        expect(CDN_PRECONNECT_DELAY_MS).assertEqual(1000);
+        expect(ICON_BOOST_JS.includes('var HOLD_ID="' + NAV_GLYPH_HOLD_OVERLAY_ID + '";'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('var HMIN=' + NAV_GLYPH_HOLD_MIN_ICONS.toString() + ';'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('var HMAX=' + NAV_GLYPH_HOLD_MAX_MS.toString() + ';'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('var HWIN=' +
+          NAV_GLYPH_HOLD_ARM_WINDOW_MS.toString() + ';')).assertTrue();
+        // Overlay contract: fixed viewport layer, non-interactive, hidden
+        // from accessibility, max z-index, strict containment.
+        expect(ICON_BOOST_JS.includes('d.setAttribute("aria-hidden","true");')).assertTrue();
+        expect(ICON_BOOST_JS.includes('st.position="fixed";')).assertTrue();
+        expect(ICON_BOOST_JS.includes('st.inset="0";')).assertTrue();
+        expect(ICON_BOOST_JS.includes('st.pointerEvents="none";')).assertTrue();
+        expect(ICON_BOOST_JS.includes('st.zIndex="2147483646";')).assertTrue();
+        expect(ICON_BOOST_JS.includes('st.contain="strict";')).assertTrue();
+        // Clones are placed at the exact saved viewport rectangles and the
+        // computed ink colors are copied ONTO THE CLONE.
+        expect(ICON_BOOST_JS.includes('s.cloneNode(true)')).assertTrue();
+        expect(ICON_BOOST_JS.includes('CP=["color","fill","stroke","opacity"]'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('g.style.left=sh.l+"px"')).assertTrue();
+        expect(ICON_BOOST_JS.includes('g.style.top=sh.t+"px"')).assertTrue();
+        expect(ICON_BOOST_JS.includes('g.style.width=sh.w+"px"')).assertTrue();
+        expect(ICON_BOOST_JS.includes('g.style.height=sh.h+"px"')).assertTrue();
+        // Bottom-nav geometry (iter38a: navy=669, navh=81) and the >= 40 px
+        // IME/orientation release.
+        expect(ICON_BOOST_JS.includes('nr.top>vh*0.55&&nr.width>vw*0.65')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'Math.abs(h-rh)<' + SVG_RESIZE_MIN_DELTA_PX.toString() + '')).assertTrue();
+        // Strict 3,500 ms failsafe even when the live icons never return.
+        expect(ICON_BOOST_JS.includes('ft=setTimeout(release,HMAX);')).assertTrue();
+        // Zero page-node writes: no dataset/style access on live svgs.
+        expect(ICON_BOOST_JS.includes('svg.dataset')).assertFalse();
+        expect(ICON_BOOST_JS.includes('svg["style"]')).assertFalse();
+        expect(ICON_BOOST_JS.includes('addEventListener("scroll"')).assertFalse();
+      });
+
+      it('observerIsStreamingSafeAndColdWindowOnly', 0, () => {
+        expect(ICON_BOOST_JS.includes('MutationObserver')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'mo.observe(document.documentElement||document,{childList:true,subtree:true})'))
+          .assertTrue();
+        // Streaming text tokens are rejected with an O(1) nodeType check
+        // BEFORE any DOM query; attributes/characterData are never observed.
+        expect(ICON_BOOST_JS.includes('nodeType===1')).assertTrue();
+        expect(ICON_BOOST_JS.includes('attributeFilter')).assertFalse();
+        expect(ICON_BOOST_JS.includes('characterData')).assertFalse();
+        expect(ICON_BOOST_JS.includes('observe(document.body')).assertFalse();
+        // Armed once per cold document, disarmed permanently on recovery,
+        // failsafe, resize or hidden.
+        expect(ICON_BOOST_JS.includes('armed=true;rh=window.innerHeight||0;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('armed=false;shots=null;')).assertTrue();
+        // iter38a: layout lands ~300 ms after DCL, so one re-prime runs there.
+        expect(ICON_BOOST_JS.includes('setTimeout(prime,300);')).assertTrue();
+      });
+
+      it('defersCdnPreconnectUntilAfterLoad', 0, () => {
+        expect(CDN_PRECONNECT_DELAY_MS).assertEqual(1000);
+        expect(ICON_BOOST_JS.includes('addPreconnect(preconnectOrigins[i])')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'setTimeout(armCdnPreconnect,CDN_PRECONNECT_DELAY_MS);')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'window.addEventListener("load",scheduleCdnPreconnect,{once:true})')).assertTrue();
+        // No history/route/click repair machinery remains.
+        expect(ICON_BOOST_JS.includes('pushState')).assertFalse();
+        expect(ICON_BOOST_JS.includes('replaceState')).assertFalse();
+        expect(ICON_BOOST_JS.includes('"popstate"')).assertFalse();
+        expect(ICON_BOOST_JS.includes('addEventListener("click"')).assertFalse();
+      });
+
+      it('retiresTheFailedTransformNudge', 0, () => {
+        expect(ICON_BOOST_JS.includes('scale(1.001)')).assertFalse();
+        expect(ICON_BOOST_JS.includes('will-change')).assertFalse();
+        expect(ICON_BOOST_JS.includes('transform')).assertFalse();
+        expect(ICON_BOOST_JS.includes('svg.dataset.__museSvgNudged')).assertFalse();
       });
 
       it('perfProbeReportsSvgCountsAndPassiveTapLatency', 0, () => {
