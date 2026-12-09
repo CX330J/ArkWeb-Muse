@@ -31,6 +31,12 @@
  *    strict 2-hop chain is still a live pool member, then verifies in the
  *    background and fails closed if every candidate is dead. DIRECT mode,
  *    plain 1-hop names and builtin targets never qualify.
+ *  - resolvePreferredBootChain: an IDLE node tap (P2-18) resolves to a minted
+ *    strict 2-hop landing chain on the next boot and NEVER to a plain 1-hop
+ *    name, so a stored preference cannot weaken the CHAINED invariant.
+ *  - shouldRecordPingSample (P2-14) / shouldRecordStickyFailure (P2-15): a
+ *    transient group-read failure never records a fake timeout, and a fresh
+ *    heartbeat death is recorded as 0 so a stale positive cannot mask it.
  *
  * Pure logic only: no Kit API, no device, no network.
  *
@@ -77,10 +83,19 @@ import {
   resolveChainedSelectionTarget,
   resolveEffectiveProxyMode,
   resolveFrontNodeForCandidate,
+  resolvePreferredBootChain,
+  shouldRecordPingSample,
+  shouldRecordStickyFailure,
   shouldRetryColdBootVerification,
   STARTUP_TOTAL_BUDGET_MS,
   upgradeAutomationActionForChain
 } from '../main/ets/proxy/core/ProxyManager';
+import {
+  STICKY_ACTION_ACTIVE_FAILING,
+  STICKY_ACTION_FAILOVER_EXHAUSTED,
+  STICKY_ACTION_KEEP,
+  STICKY_PROBE_OFFLINE
+} from '../main/ets/proxy/chain/StickyHealthController';
 import { NetworkAutoAction } from '../main/ets/contracts/NetworkAutomationContracts';
 import { isNodeMatchingActive } from '../main/ets/ui/proxy/NodeExplorerView';
 import { formatLandingChainName, formatTransitName } from '../main/ets/proxy/chain/ChainModel';
@@ -533,6 +548,82 @@ export default function proxyGatePolicyTest() {
         expect(resolveChainedSelectionTarget('ghost-node', members, poolNodes)).assertEqual('');
         expect(resolveChainedSelectionTarget('', members, poolNodes)).assertEqual('');
         expect(resolveChainedSelectionTarget('🇺🇸 US 01', [], poolNodes)).assertEqual('');
+      });
+    });
+
+    describe('resolvePreferredBootChain', () => {
+      const poolNodes: Array<ProxyNode> = [
+        makeNode('🇺🇸 US 01', 'us1.alpha.test', 443, '机场A'),
+        makeNode('DE 01', 'de1.alpha.test', 443, '机场A')
+      ];
+
+      it('mapsAPendingPlainTapToItsStrictTwoHopChain', 0, () => {
+        // P2-18: an idle tap persisted the PLAIN node; the next boot resolves
+        // it to the exact strict 2-hop chain minted into the fresh pool.
+        const candidates: Array<string> = [
+          'Webshare | 机场A | 🇺🇸 US 01',
+          'Webshare | 机场A | DE 01'
+        ];
+        expect(resolvePreferredBootChain('🇺🇸 US 01', candidates, poolNodes, 'Webshare'))
+          .assertEqual('Webshare | 机场A | 🇺🇸 US 01');
+        expect(resolvePreferredBootChain('DE 01', candidates, poolNodes, 'Webshare'))
+          .assertEqual('Webshare | 机场A | DE 01');
+      });
+
+      it('acceptsACustomLandingRoleWhenThePoolWasMintedWithIt', 0, () => {
+        const candidates: Array<string> = ['exit | 机场A | DE 01'];
+        expect(resolvePreferredBootChain('DE 01', candidates, poolNodes, 'exit'))
+          .assertEqual('exit | 机场A | DE 01');
+        // Airport drift (re-imported subscription) still resolves by label.
+        expect(resolvePreferredBootChain('DE 01', ['exit | Renamed | DE 01'], poolNodes, 'exit'))
+          .assertEqual('exit | Renamed | DE 01');
+      });
+
+      it('neverReturnsAPlainOneHopNameEvenWhenItIsACandidate', 0, () => {
+        // Fail-closed CHAINED invariant: even a corrupted/stale pool that
+        // literally lists the plain node must never turn the stored
+        // preference into a 1-hop route.
+        const candidates: Array<string> = ['🇺🇸 US 01', 'Webshare | 机场A | DE 01'];
+        expect(resolvePreferredBootChain('🇺🇸 US 01', candidates, poolNodes, 'Webshare'))
+          .assertEqual('');
+      });
+
+      it('returnsEmptyWithoutAPreferenceOrAPool', 0, () => {
+        expect(resolvePreferredBootChain('', ['Webshare | 机场A | 🇺🇸 US 01'],
+          poolNodes, 'Webshare')).assertEqual('');
+        expect(resolvePreferredBootChain('🇺🇸 US 01', [], poolNodes, 'Webshare')).assertEqual('');
+        // The node vanished from the rebuilt pool: no hard failure, the
+        // normal verified race decides the boot.
+        expect(resolvePreferredBootChain('ghost', ['Webshare | 机场A | DE 01'],
+          poolNodes, 'Webshare')).assertEqual('');
+      });
+    });
+
+    describe('probeVerdictRecording', () => {
+      it('pingNeverRecordsATimeoutWhenTheGroupReadFailed', 0, () => {
+        // P2-14: a transient controller read failure means the node was never
+        // probed — no sample may be recorded (a stored 0 = 超时 would mark a
+        // live node dead for pool scoring / replenishment).
+        expect(shouldRecordPingSample(false, false)).assertFalse();
+        // A successful read keeps the legacy verdict: a genuinely absent
+        // member still displays 超时, and a probed row is always recorded.
+        expect(shouldRecordPingSample(false, true)).assertTrue();
+        expect(shouldRecordPingSample(true, true)).assertTrue();
+      });
+
+      it('freshStickyFailureIsRecordedAsZero', 0, () => {
+        // P2-15: a heartbeat-confirmed death (0 / -1) must reach
+        // `measuredDelays` so a stale positive sample can never mask it in
+        // `inspectChainedPoolHealth` / the ChainBuilder champion pin.
+        expect(shouldRecordStickyFailure(STICKY_ACTION_ACTIVE_FAILING, 0)).assertTrue();
+        expect(shouldRecordStickyFailure(STICKY_ACTION_ACTIVE_FAILING, -1)).assertTrue();
+        // Controller-offline is not a node verdict, a positive sample is not
+        // a death, and non-active decisions never touch the delay cache.
+        expect(shouldRecordStickyFailure(STICKY_ACTION_ACTIVE_FAILING,
+          STICKY_PROBE_OFFLINE)).assertFalse();
+        expect(shouldRecordStickyFailure(STICKY_ACTION_ACTIVE_FAILING, 240)).assertFalse();
+        expect(shouldRecordStickyFailure(STICKY_ACTION_KEEP, 0)).assertFalse();
+        expect(shouldRecordStickyFailure(STICKY_ACTION_FAILOVER_EXHAUSTED, 0)).assertFalse();
       });
     });
 

@@ -60,6 +60,14 @@ const KEY_PROXY_ENABLED: string = 'proxy.enabled';
 const KEY_CHAIN_ADVANCED: string = 'proxy.chain_advanced';
 const KEY_NETWORK_AUTOMATION: string = 'proxy.network_automation';
 const KEY_GROUP_SELECTIONS: string = 'proxy.group_selections';
+/**
+ * P2-18: one-shot PLAIN pool node the user tapped while the proxy was IDLE.
+ * The next `buildActiveConfig()` restores it into the manager's
+ * `preferredChainNode`, where the CHAINED chain composer mints it as a REAL
+ * 2-hop landing chain (STANDARD re-probes the plain row directly) — a plain
+ * 1-hop node is NEVER persisted as a chained group member.
+ */
+const KEY_PENDING_PREFERRED_NODE: string = 'proxy.pending_preferred_node';
 const KEY_REFRESH_AFTER_SWITCH: string = 'proxy.refresh_after_switch';
 const KEY_AUTO_SELECT_ON_START: string = 'proxy.auto_select_on_start';
 const KEY_MIXED_PORT: string = 'proxy.mixed_port';
@@ -110,6 +118,11 @@ export interface ProxySettingsSnapshot {
   nodeFilter: NodeFilterConfig;
   automation: NetworkAutomationConfig;
   groupSelections: Array<GroupSelectionEntry>;
+  /**
+   * P2-18: PLAIN pool node the user tapped while the proxy was IDLE.
+   * Consumed once by the next `buildActiveConfig()` / verified boot race.
+   */
+  pendingPreferredNode: string;
   refreshAfterSwitch: boolean;
   autoSelectOnStart: boolean;
   mixedPort: number;
@@ -192,6 +205,7 @@ function defaultSnapshot(): ProxySettingsSnapshot {
     nodeFilter: defaultNodeFilter(),
     automation: createDefaultAutomationConfig(),
     groupSelections: [],
+    pendingPreferredNode: '',
     refreshAfterSwitch: true,
     autoSelectOnStart: true,
     mixedPort: DEFAULT_MIXED_PORT,
@@ -503,6 +517,8 @@ export class ProxySettingsStore {
       snap.nodeFilter = defaultNodeFilter();
       snap.automation = parseAutomation(this.parseJson(prefs.getString(KEY_NETWORK_AUTOMATION, '')));
       snap.groupSelections = this.parseGroupSelections(prefs.getString(KEY_GROUP_SELECTIONS, '[]'));
+      snap.pendingPreferredNode =
+        prefs.getString(KEY_PENDING_PREFERRED_NODE, '');
     } catch (err) {
       // A partial read is never memoized: the next call retries the disk.
       readOk = false;
@@ -575,6 +591,45 @@ export class ProxySettingsStore {
     }
     next.push({ group: group, node: node });
     await this.saveGroupSelections(next);
+  }
+
+  /**
+   * P2-18: persist the plain pool node the user tapped while the proxy was
+   * IDLE. The next `buildActiveConfig()` restores it into the manager's
+   * one-shot `preferredChainNode`: CHAINED mints a REAL 2-hop landing chain
+   * for it (STANDARD re-probes the plain row), so this value is a PLAIN
+   * transit name and is never emitted as a 1-hop route by itself.
+   */
+  async savePendingPreferredNode(nodeName: string): Promise<void> {
+    this.cached.pendingPreferredNode = nodeName;
+    await this.putString(KEY_PENDING_PREFERRED_NODE, nodeName);
+  }
+
+  /** Consume / drop the one-shot idle-tap preference. */
+  async clearPendingPreferredNode(): Promise<void> {
+    this.cached.pendingPreferredNode = '';
+    await this.putString(KEY_PENDING_PREFERRED_NODE, '');
+  }
+
+  /**
+   * Synchronous read of the pending idle-tap preference.
+   *
+   * `wireDependencies()` runs before the first `loadAll()`, yet the very
+   * first config build must already carry the preference (an app relaunch
+   * after an idle tap boots straight into `enable()`). A direct preference
+   * read is cheap and cannot fail the wiring path.
+   */
+  getPendingPreferredNodeSync(): string {
+    const prefs: IPreferencesStore | null = this.prefs;
+    if (prefs === null) {
+      return this.cached.pendingPreferredNode;
+    }
+    try {
+      return prefs.getString(KEY_PENDING_PREFERRED_NODE, '');
+    } catch (err) {
+      this.logWarn('getPendingPreferredNodeSync failed: ' + JSON.stringify(err));
+      return '';
+    }
   }
 
   async saveRefreshAfterSwitch(value: boolean): Promise<void> {

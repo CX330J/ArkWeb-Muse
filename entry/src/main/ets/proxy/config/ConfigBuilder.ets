@@ -806,6 +806,33 @@ function filterRemoteHttpRuleProviders(lines: Array<string>): RuleProviderFilter
  */
 const CHAIN_EXIT_MEMBERS: Array<string> = ['自动容灾优选', '邻近优选池', '远端备用池'];
 
+/**
+ * P2-18: hoist a persisted exit-group selection to the head of `targets`.
+ *
+ * A node row tapped while the proxy was IDLE is persisted under the exit
+ * group; the synthetic exit group is a `select` group and mihomo boots every
+ * `select` group on its FIRST member (`profile.store-selected: false`), so
+ * without this hoist the tap was silently ignored on the next boot. A stale
+ * selection that is not a real target is ignored (fail closed: `targets`
+ * order is untouched).
+ */
+function hoistPersistedSelection(targets: Array<string>, selection: string): Array<string> {
+  if (selection.length === 0 || targets.length === 0) {
+    return targets;
+  }
+  const at: number = targets.indexOf(selection);
+  if (at <= 0) {
+    return targets;
+  }
+  const out: Array<string> = [selection];
+  for (let i = 0; i < targets.length; i++) {
+    if (targets[i] !== selection) {
+      out.push(targets[i]);
+    }
+  }
+  return out;
+}
+
 export class ConfigBuilder {
   /**
    * Build the complete mihomo config YAML.
@@ -948,8 +975,15 @@ export class ConfigBuilder {
         // airport IP instead of the 2-hop landing chain.
         L.push('      - ' + q('REJECT'));
       } else {
-        for (let i = 0; i < allTargets.length; i++) {
-          L.push('      - ' + q(allTargets[i]));
+        // P2-18: honour a node the user tapped while the proxy was IDLE.
+        // The selection is only a plain pool name here (STANDARD mode); the
+        // chained exit is never touched because `chainActive` took the
+        // REJECT branch above.
+        const persisted: string | undefined = input.groupSelections.get(exitGroup);
+        const orderedTargets: Array<string> = hoistPersistedSelection(allTargets,
+          persisted !== undefined ? persisted : '');
+        for (let i = 0; i < orderedTargets.length; i++) {
+          L.push('      - ' + q(orderedTargets[i]));
         }
       }
     }

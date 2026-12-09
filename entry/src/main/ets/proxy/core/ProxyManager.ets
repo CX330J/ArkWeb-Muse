@@ -1640,6 +1640,57 @@ export function resolveChainedSelectionTarget(requestedNode: string,
 }
 
 /**
+ * P2-18: resolve an explicit preferred PLAIN pool node to its minted strict
+ * 2-hop landing chain inside a boot candidate pool.
+ *
+ * Returns `''` when there is no preference or the node cannot be mapped — and
+ * NEVER returns a plain 1-hop / transit-only name (`isStrictLandingChainName`
+ * is the hard guard), so a persisted idle tap can never weaken the fail-closed
+ * CHAINED invariant. The caller re-verifies the chain with a live probe before
+ * it may become the initial selection.
+ */
+export function resolvePreferredBootChain(preferredPlainNode: string,
+  bootCandidates: Array<string>, loadedNodes: Array<ProxyNode>,
+  landingName: string): string {
+  if (preferredPlainNode.length === 0 || bootCandidates.length === 0) {
+    return '';
+  }
+  const chain: string = resolveChainedSelectionTarget(preferredPlainNode,
+    bootCandidates, loadedNodes, landingName);
+  return isStrictLandingChainName(chain) ? chain : '';
+}
+
+/**
+ * P2-14: whether a CHAINED plain-row `pingNode()` may record its delay sample.
+ *
+ * `groupReadOk === false` means the live chain pool could not be READ
+ * (transient controller 500/timeout) and the node was never probed: the `-1`
+ * must NOT be recorded, because `recordMeasuredDelay()` stores it as `0`
+ * (超时) and the pool scoring / replenish path would treat a live node as
+ * confirmed dead. A genuine empty/absent member (`probed === false` with a
+ * successful read) keeps the legacy timeout verdict.
+ */
+export function shouldRecordPingSample(probed: boolean, groupReadOk: boolean): boolean {
+  return probed || groupReadOk;
+}
+
+/**
+ * P2-15: whether a sticky decision is a FRESH heartbeat-confirmed death of the
+ * live route.
+ *
+ * Such a death must be written into `measuredDelays` as `0`: an older positive
+ * sample (boot race / manual auto-select) would otherwise overwrite the sticky
+ * failure in `getMeasuredDelays()` and a confirmed-dead chain could stay
+ * counted alive by `inspectChainedPoolHealth` and pinned as champion by the
+ * next ChainBuilder rebuild. Controller-offline (`-2`) is not a node verdict
+ * and a positive sample is not a death.
+ */
+export function shouldRecordStickyFailure(action: string, delayMs: number): boolean {
+  return action === STICKY_ACTION_ACTIVE_FAILING && delayMs <= 0 &&
+    delayMs !== STICKY_PROBE_OFFLINE;
+}
+
+/**
  * Mirror every measured chain/transit delay onto its matching PLAIN pool node
  * name. `NodeExplorerView` renders `ProxyNode.name`, while background probes
  * and auto-select measure structured chain names, so without this mirror the
@@ -1902,6 +1953,12 @@ export class ProxyManagerImpl implements IProxyManager {
   wireDependencies(prefs: IPreferencesStore, vault: ISecureVault, logger: ILogger | null): void {
     this.logger = logger;
     this.settings = new ProxySettingsStore(prefs, logger);
+    // P2-18: an idle-tap preference persisted by a previous session must be
+    // live BEFORE the first config build. CHAINED mints it as a real 2-hop
+    // landing chain through the chain composer; STANDARD re-probes the plain
+    // row in the verified boot race. It is a one-shot preference, never a
+    // 1-hop fallback for CHAINED.
+    this.preferredChainNode = this.settings.getPendingPreferredNodeSync();
     // Pass the vault so subscription URLs are encrypted at rest (HUKS).
     this.subs = new Subscriptions(prefs, this.filesDir, logger, vault);
     this.stickyPersistencePrefs = prefs;
@@ -2494,6 +2551,49 @@ export class ProxyManagerImpl implements IProxyManager {
             selectedNode = node;
           }
         }
+      } else if (this.state === ProxyRuntimeState.IDLE) {
+        // P2-18: the proxy is OFF. The node explorer deliberately stays
+        // visible while idle (`poolViewMode()` shows the chained pool when a
+        // chain is configured), and the old code persisted the tapped PLAIN
+        // node under the exit group — ConfigBuilder drops a plain member in
+        // CHAINED mode and ignored `groupSelections` for the synthetic
+        // STANDARD exit group, so the tap silently did nothing on the next
+        // boot. Persist the preference in the form the boot can honour.
+        if (this.poolViewMode() === ProxyMode.CHAINED) {
+          const idleNode: string = this.findLoadedNodeName(node);
+          if (idleNode.length === 0) {
+            return this.rejectSelection('节点不在当前订阅池中: ' + node);
+          }
+          // The chain composer reads this pin on the next `buildActiveConfig`
+          // and mints a REAL 2-hop landing chain for it — never a plain 1-hop
+          // member (see `resolvePreferredBootChain` / ChainBuilder).
+          this.preferredChainNode = idleNode;
+          if (this.settings !== null) {
+            await this.settings.savePendingPreferredNode(idleNode);
+            const idleExitGroup: string = group.length > 0 ? group : this.snapshot.activeGroup;
+            if (idleExitGroup === GROUP_PRIMARY || idleExitGroup === STANDARD_EXIT_GROUP) {
+              // The boot exit group must delegate to the chain pool that will
+              // carry the minted preferred chain.
+              await this.settings.saveGroupSelection(idleExitGroup, GROUP_FALLBACK);
+            }
+          }
+          this.lastError = '';
+          this.snapshot.lastError = '';
+          this.logInfo('idle chained tap saved as a pending 2-hop preference; applied on the next enable');
+          return true;
+        }
+        // STANDARD (or idle DIRECT): remember the plain pick both under the
+        // exit group (ConfigBuilder hoists it to the head of the synthetic
+        // select group) and as the one-shot boot preference, so the verified
+        // boot race re-probes it first and keeps it when it answers.
+        selectedGroup = group.length > 0 ? group : STANDARD_EXIT_GROUP;
+        const idleStandardNode: string = this.findLoadedNodeName(node);
+        selectedNode = idleStandardNode.length > 0 ? idleStandardNode : node;
+        this.preferredChainNode = selectedNode;
+        if (this.settings !== null) {
+          // A standard pick supersedes any stale chained idle preference.
+          await this.settings.savePendingPreferredNode(selectedNode);
+        }
       }
       if (this.settings !== null) {
         if (chainedTarget !== null) {
@@ -2541,6 +2641,12 @@ export class ProxyManagerImpl implements IProxyManager {
           : (selectedGroup.length > 0 ? selectedGroup : this.snapshot.activeGroup);
         this.stickyHealth.observeActive(selectedNode, this.tierForName(selectedNode));
         this.persistStickyState(true);
+        // P2-18: a live tap supersedes any pending idle-tap preference — the
+        // applied selection must never be overridden by a stale stored pin on
+        // the next boot.
+        if (this.settings !== null) {
+          await this.settings.clearPendingPreferredNode();
+        }
         // A successful manual tap clears any previous selection error (e.g.
         // the outside-pool notice consumed by the dynamic rebuild).
         this.lastError = '';
@@ -2922,33 +3028,37 @@ export class ProxyManagerImpl implements IProxyManager {
     let delay: number = -1;
     let measuredName: string = name;
     let probed: boolean = false;
+    let groupReadOk: boolean = true;
     const plainInChained: boolean = this.mode === ProxyMode.CHAINED &&
       this.state === ProxyRuntimeState.RUNNING &&
       parseStructuredName(name).role === 'plain';
     if (plainInChained) {
       const fallbackRead: GroupMembersFetchResult =
         await this.fetchGroupMembersDetailed(GROUP_FALLBACK);
-      if (!fallbackRead.ok) {
-        // P2-14: the live group read FAILED (transient controller error). The
-        // node was never probed, so return -1 WITHOUT recording a fake `0`
-        // timeout — a stored 0 would mark a live node dead (超时) and let the
-        // ChainBuilder / replenish demote or evict a healthy pool slot.
-        this.logWarn('pingNode: group read failed; not recording a timeout for ' + name);
-        return -1;
-      }
-      const fallbackMembers: Array<string> = fallbackRead.members;
-      const chainName: string = resolveChainedSelectionTarget(name, fallbackMembers,
-        this.getLoadedNodes(), this.chainLandingName());
-      const parsedChain: StructuredNodeName | null = chainName.length > 0
-        ? parseChainNameParts(chainName) : null;
-      if (parsedChain !== null && parsedChain.role === 'landing' && chainName !== name) {
-        delay = await this.probeDelay(chainName);
-        measuredName = chainName;
-        probed = true;
+      groupReadOk = fallbackRead.ok;
+      if (groupReadOk) {
+        const fallbackMembers: Array<string> = fallbackRead.members;
+        const chainName: string = resolveChainedSelectionTarget(name, fallbackMembers,
+          this.getLoadedNodes(), this.chainLandingName());
+        const parsedChain: StructuredNodeName | null = chainName.length > 0
+          ? parseChainNameParts(chainName) : null;
+        if (parsedChain !== null && parsedChain.role === 'landing' && chainName !== name) {
+          delay = await this.probeDelay(chainName);
+          measuredName = chainName;
+          probed = true;
+        }
       }
     } else {
       delay = await this.probeDelay(name);
       probed = true;
+    }
+    if (!shouldRecordPingSample(probed, groupReadOk)) {
+      // P2-14: the live group read FAILED (transient controller error) and the
+      // node was never probed. Return -1 WITHOUT recording a fake `0` timeout
+      // — a stored 0 would mark a live node dead (超时) and let the
+      // ChainBuilder / replenish demote or evict a healthy pool slot.
+      this.logWarn('pingNode: group read failed; not recording a timeout for ' + name);
+      return -1;
     }
     // iter34a: during a 49-node burst the Meta edge can time out or rate-limit
     // the PRIMARY probe even when the chain itself is healthy. When the local
@@ -4308,6 +4418,11 @@ export class ProxyManagerImpl implements IProxyManager {
       verified = await this.verifyAndSelectInitialExit(generation);
       verifyMs = Date.now() - verifyStartedAt;
     }
+    // P2-18: the pending idle-tap preference is one-shot. The config build
+    // above minted it into this boot's strict 2-hop pool and the verified
+    // race honoured it; clear it so a historical tap can never keep pinning
+    // an extra slot into every future build.
+    await this.consumePendingPreferredNode();
     // Single-line boot telemetry: phase durations, the config sub-phases, the
     // full applyProxyOverride latency vs its residual join wait, and the
     // numeric slot-0/probe-wall/gate-open markers only (no node names, URLs
@@ -4503,6 +4618,16 @@ export class ProxyManagerImpl implements IProxyManager {
     this.bootPlanCache = plan;
     if (generation !== this.lifecycleGeneration ||
       this.state !== ProxyRuntimeState.RUNNING) {
+      return false;
+    }
+    // P2-18: an explicit user preference (an idle node tap or an ERROR-tap
+    // recovery) must be honoured by the VERIFIED race below, never skipped in
+    // favour of the remembered route: the gate may only open on the route the
+    // user actually asked for, after a fresh probe.
+    const pendingPreferred: string = this.mode === ProxyMode.CHAINED
+      ? this.preferredBootChainName(plan)
+      : this.preferredBootPlainNode(plan);
+    if (pendingPreferred.length > 0) {
       return false;
     }
     if (plan.targetGroup.length === 0) {
@@ -5000,6 +5125,71 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
+   * P2-18: the minted strict 2-hop chain for the current one-shot preferred
+   * plain node inside a boot plan's candidate pool ('' when none).
+   *
+   * A preference that is no longer represented in the freshly built pool is
+   * ignored — the boot then proceeds with the normal verified race instead of
+   * failing closed for a vanished node.
+   */
+  private preferredBootChainName(plan: AutoSelectPlan): string {
+    if (this.mode !== ProxyMode.CHAINED || this.preferredChainNode.length === 0) {
+      return '';
+    }
+    return resolvePreferredBootChain(this.preferredChainNode, plan.candidates,
+      this.getLoadedNodes(), this.chainLandingName());
+  }
+
+  /**
+   * P2-18 (STANDARD): the persisted idle-tap plain node inside a boot plan's
+   * candidate pool ('' when none). The match tolerates a YAML-Unicode rename
+   * exactly like `findLoadedNodeName()` does. A tapped node outside the
+   * prioritized probe plan still qualifies when it is a loaded real proxy:
+   * the synthetic exit group lists every real node, so the PUT/re-probe are
+   * both valid and the explicit tap is honoured instead of silently ignored.
+   */
+  private preferredBootPlainNode(plan: AutoSelectPlan): string {
+    if (this.mode !== ProxyMode.STANDARD || this.preferredChainNode.length === 0) {
+      return '';
+    }
+    for (let i = 0; i < plan.candidates.length; i++) {
+      if (plan.candidates[i] === this.preferredChainNode) {
+        return plan.candidates[i];
+      }
+    }
+    const decoded: string = decodeYamlUnicodeEscapes(this.preferredChainNode);
+    for (let i = 0; i < plan.candidates.length; i++) {
+      if (decodeYamlUnicodeEscapes(plan.candidates[i]) === decoded) {
+        return plan.candidates[i];
+      }
+    }
+    return this.findLoadedNodeName(this.preferredChainNode);
+  }
+
+  /**
+   * P2-18: consume the one-shot idle-tap preference after a boot attempt.
+   *
+   * The CHAINED config build already minted the preference into this boot's
+   * strict 2-hop pool (STANDARD re-probed the plain row) and the verified
+   * race honoured it. Clearing it here keeps the P2-09 one-shot contract: a
+   * historical tap can never keep pinning an extra slot into every future
+   * chain build until a mode switch.
+   */
+  private async consumePendingPreferredNode(): Promise<void> {
+    if (this.settings === null) {
+      return;
+    }
+    const pending: string = this.settings.getPendingPreferredNodeSync();
+    if (pending.length === 0) {
+      return;
+    }
+    if (this.preferredChainNode === pending) {
+      this.preferredChainNode = '';
+    }
+    await this.settings.clearPendingPreferredNode();
+  }
+
+  /**
    * Apply the persisted last-good route to the freshly loaded pool.
    *
    * `prepareStickyRuntime` restores the live leaf BEFORE the verified race
@@ -5102,6 +5292,29 @@ export class ProxyManagerImpl implements IProxyManager {
       // Cold start with no live leaf: front-load the route this device proved
       // healthy last session so it is re-verified by the FIRST probe.
       this.observeRememberedRoute(plan);
+      // P2-18: an explicit pending tap (idle node row / ERROR-tap recovery)
+      // must be re-verified on boot and, when it answers, become the initial
+      // selection instead of letting an arbitrary race winner override it.
+      // The probe is bounded (same budget as the race) and only runs while a
+      // preference exists; CHAINED resolves a strict 2-hop landing chain from
+      // the freshly built pool (never a 1-hop name), STANDARD resolves the
+      // plain pool row.
+      let preferredName: string = '';
+      let preferredDelay: number = -1;
+      if (initial) {
+        preferredName = this.mode === ProxyMode.CHAINED
+          ? this.preferredBootChainName(plan)
+          : this.preferredBootPlainNode(plan);
+        if (preferredName.length > 0) {
+          preferredDelay = await this.probeDelay(preferredName, PRIMARY_PROBE_URL,
+            probeTimeoutMs);
+          if (generation !== this.lifecycleGeneration) {
+            return false;
+          }
+          this.stickyHealth.recordProbe(preferredName, preferredDelay);
+          this.recordMeasuredDelay(preferredName, preferredDelay);
+        }
+      }
       // Stage 1: fast verified boot race (single URL, early exit). The full
       // 60-pool keeps exploring in Stage 2 via the sticky heartbeat. Every
       // probe result is mirrored into `measuredDelays` immediately, so the
@@ -5133,15 +5346,34 @@ export class ProxyManagerImpl implements IProxyManager {
         this.recordMeasuredDelay(pick.rows[i].name, pick.rows[i].delayMs);
       }
       if (pick.selected === null || pick.selected.length === 0) {
-        return false;
+        // P2-18: a verified pending preference alone is a valid initial pick
+        // (e.g. the preferred FAR chain answered while every raced NEAR chain
+        // failed). Fall through only when nothing verified at all.
+        if (preferredDelay <= 0) {
+          return false;
+        }
       }
-      const bestName: string = pick.selected;
+      let bestName: string = pick.selected !== null ? pick.selected : '';
       let bestDelay: number = 0;
       for (let i = 0; i < pick.rows.length; i++) {
         if (pick.rows[i].name === bestName) {
           bestDelay = pick.rows[i].delayMs;
           break;
         }
+      }
+      if (preferredDelay > 0) {
+        // The user's explicit pick answered a real probe: it wins over the
+        // race even when another pool member is faster (same semantics as a
+        // live node tap, which PUTs the tapped node directly). Observe it so
+        // the heartbeat / failover accounting is anchored to the route that
+        // is actually selected right now.
+        bestName = preferredName;
+        bestDelay = preferredDelay;
+        this.stickyHealth.observeActive(bestName, this.tierForName(bestName));
+        this.logInfo('auto-select startup honours the pending preferred node');
+      }
+      if (bestName.length === 0) {
+        return false;
       }
       // Selection IPC (iter32a): the fallback selection and the exit-group
       // delegation are independent PUTs, so they run CONCURRENTLY — one RTT
@@ -5780,8 +6012,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // stale positive sample in `measuredDelays` (a boot-race / manual
     // auto-select positive that later died). Record the failure as `0` so
     // `inspectChainedPoolHealth` and the ChainBuilder champion pin see it.
-    if (decision.action === STICKY_ACTION_ACTIVE_FAILING && decision.delayMs <= 0 &&
-      decision.delayMs !== STICKY_PROBE_OFFLINE) {
+    if (shouldRecordStickyFailure(decision.action, decision.delayMs)) {
       const activeName: string = this.snapshot.activeNode;
       if (activeName.length > 0) {
         this.recordMeasuredDelay(activeName, 0);

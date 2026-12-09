@@ -40,7 +40,7 @@
  */
 
 import { describe, it, expect } from '@ohos/hypium';
-import { IPreferencesStore } from '../../../main/ets/contracts/CoreContracts';
+import { IPreferencesStore, ISecureVault } from '../../../main/ets/contracts/CoreContracts';
 import {
   ChainAdvancedConfig,
   LandingExitConfig,
@@ -93,7 +93,8 @@ import {
   isNearRegionLabel,
   parseStructuredName,
   resolveSourceNodeIdentity,
-  SourceNodeIdentity
+  SourceNodeIdentity,
+  StructuredNodeName
 } from '../../../main/ets/proxy/chain/ChainModel';
 import {
   composeFallbackOrder,
@@ -109,10 +110,12 @@ import {
   pickFastestProbe,
   prioritizeAutoSelectNodes,
   probeConcurrently,
+  ProxyManagerImpl,
   shouldReplenishChainedPool,
   trafficAfterProbe
 } from '../../../main/ets/proxy/core/ProxyManager';
 import { PROBE_TIMEOUT_MS as SCREENING_PROBE_TIMEOUT_MS } from '../../../main/ets/proxy/filter/ScreeningPipeline';
+import { DEFAULT_MOBILE_STICKY_POLICY } from '../../../main/ets/proxy/chain/StickyHealthController';
 
 // ---------------------------------------------------------------- fixtures
 
@@ -309,6 +312,51 @@ class CountingPrefs implements IPreferencesStore {
   }
 }
 
+/**
+ * Reversible ISecureVault stub for the idle-tap manager tests: subscriptions
+ * are stored through the vault, but no real subscription URL or secret is
+ * involved (the fixture node is pasted YAML with a reserved `.test` host).
+ */
+class MemoryVault implements ISecureVault {
+  init(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  encryptString(plainText: string): Promise<string> {
+    return Promise.resolve('v1:' + plainText);
+  }
+
+  decryptString(cipherPayload: string): Promise<string> {
+    return Promise.resolve(cipherPayload.startsWith('v1:')
+      ? cipherPayload.substring('v1:'.length) : cipherPayload);
+  }
+
+  encryptBytes(plain: Uint8Array): Promise<Uint8Array> {
+    return Promise.resolve(plain);
+  }
+
+  decryptBytes(cipher: Uint8Array): Promise<Uint8Array> {
+    return Promise.resolve(cipher);
+  }
+}
+
+/** One-node pasted subscription YAML (reserved `.test` host only). */
+function nodeYaml(name: string, server: string): string {
+  return 'proxies:\n' +
+    '  - name: "' + name + '"\n' +
+    '    type: vless\n' +
+    '    server: ' + server + '\n' +
+    '    port: 443\n' +
+    '    uuid: 00000000-0000-4000-8000-000000000000\n' +
+    '    tls: true\n';
+}
+
+/** Read a string preference with a deterministic '' fallback. */
+function prefString(prefs: CountingPrefs, key: string): string {
+  const value: string | undefined = prefs.strings.get(key);
+  return value !== undefined ? value : '';
+}
+
 function chainConfigOf(poolSize: number, maxSlots: number): ChainAdvancedConfig {
   const cfg: ChainAdvancedConfig = {
     enabled: true,
@@ -325,6 +373,27 @@ function chainConfigOf(poolSize: number, maxSlots: number): ChainAdvancedConfig 
     bypassAirportDomains: true
   };
   return cfg;
+}
+
+/**
+ * Wire a manager over `prefs`, add ONE pasted node ("JP 01") and load the
+ * settings snapshot (what `enable()` does before the first config build).
+ * No controller / kernel / network call is ever made by the IDLE tap path.
+ */
+async function managerWithOneNode(prefs: CountingPrefs, chainEnabled: boolean,
+  mode: ProxyMode): Promise<ProxyManagerImpl> {
+  if (chainEnabled) {
+    prefs.strings.set('proxy.chain_advanced', JSON.stringify(chainConfigOf(60, 4)));
+  }
+  prefs.strings.set('proxy.mode', mode);
+  const manager: ProxyManagerImpl = new ProxyManagerImpl(null);
+  manager.wireDependencies(prefs, new MemoryVault(), null);
+  const subs: Subscriptions | null = manager.getSubscriptions();
+  if (subs !== null) {
+    await subs.addSubscriptionFromText(nodeYaml('JP 01', 'jp1.beta.test'), '机场B');
+  }
+  await manager.getAutomationConfig();
+  return manager;
 }
 
 /**
@@ -1282,6 +1351,14 @@ export default function multiSubSmartChainTest() {
       // healthy but slow 2-hop chain (3.6-5.8 s dial + TLS) is not marked dead
       // before it can answer.
       expect(SCREENING_PROBE_TIMEOUT_MS).assertEqual(6000);
+      // P1-13's other half: the sticky heartbeat / promotion budgets must
+      // cover the SAME 2-hop wall clock (the old 4000 ms floor produced false
+      // emergency failovers away from a healthy but slow chain).
+      expect(DEFAULT_MOBILE_STICKY_POLICY.probeMinBudgetMs >= 5500).assertTrue();
+      expect(DEFAULT_MOBILE_STICKY_POLICY.promoteProbeBudgetMs >= 5500).assertTrue();
+      expect(DEFAULT_MOBILE_STICKY_POLICY.probeMaxBudgetMs >= 6000).assertTrue();
+      expect(DEFAULT_MOBILE_STICKY_POLICY.probeMaxBudgetMs >=
+        DEFAULT_MOBILE_STICKY_POLICY.probeMinBudgetMs).assertTrue();
     });
 
     it('scoresAliveBelowUnprobedBelowDead', 0, () => {
@@ -1665,6 +1742,131 @@ export default function multiSubSmartChainTest() {
       // The default auto cooldown (180) wins; the two fields never disagree.
       expect(snap.chainAdvanced.switchCooldownSeconds)
         .assertEqual(snap.autoSwitchCooldownSec);
+    });
+  });
+
+  // ------------------- P2-18: idle node taps apply on the next boot
+
+  describe('idleNodeTapPersistence', () => {
+    it('standardIdleTapPersistsTheExitGroupSelection', 0, async () => {
+      const prefs: CountingPrefs = new CountingPrefs();
+      const manager: ProxyManagerImpl =
+        await managerWithOneNode(prefs, false, ProxyMode.STANDARD);
+      const ok: boolean = await manager.selectNode('Muse · 出口', 'JP 01');
+      expect(ok).assertTrue();
+      const raw: string = prefString(prefs, 'proxy.group_selections');
+      expect(raw.indexOf('"group":"Muse · 出口"') > -1).assertTrue();
+      expect(raw.indexOf('"node":"JP 01"') > -1).assertTrue();
+      // The same one-shot preference also feeds the verified boot race.
+      expect(prefString(prefs, 'proxy.pending_preferred_node')).assertEqual('JP 01');
+    });
+
+    it('standardConfigHoistsThePersistedNodeToTheExitGroupHead', 0, () => {
+      const nodes: Array<ProxyNode> = [
+        makeNode('JP 01', 'jp1.beta.test', 443, '机场B'),
+        makeNode('US 01', 'us1.alpha.test', 443, '机场A')
+      ];
+      const input: BuildConfigInput =
+        makeBuildInput(makeData(nodes, []), ProxyMode.STANDARD, undefined);
+      input.groupSelections.set('Muse · 出口', 'US 01');
+      const yaml: string = ConfigBuilder.buildMihomoConfig(input);
+      // `store-selected: false` boots a select group on its FIRST member: the
+      // persisted idle tap must therefore be hoisted to the head.
+      expect(yaml.indexOf('  - name: "Muse · 出口"\n' +
+        '    type: select\n' +
+        '    proxies:\n' +
+        '      - "US 01"\n' +
+        '      - "JP 01"')).assertLarger(-1);
+      // A stale / unknown selection never reorders the boot default.
+      const stale: BuildConfigInput =
+        makeBuildInput(makeData(nodes, []), ProxyMode.STANDARD, undefined);
+      stale.groupSelections.set('Muse · 出口', 'ghost-node');
+      const staleYaml: string = ConfigBuilder.buildMihomoConfig(stale);
+      expect(staleYaml.indexOf('  - name: "Muse · 出口"\n' +
+        '    type: select\n' +
+        '    proxies:\n' +
+        '      - "JP 01"\n' +
+        '      - "US 01"')).assertLarger(-1);
+    });
+
+    it('chainedIdleTapStoresAPendingTwoHopPreferenceNotAPlainMember', 0, async () => {
+      const prefs: CountingPrefs = new CountingPrefs();
+      const manager: ProxyManagerImpl =
+        await managerWithOneNode(prefs, true, ProxyMode.CHAINED);
+      const ok: boolean = await manager.selectNode('Muse · 链式出口', 'JP 01');
+      expect(ok).assertTrue();
+      // The pinned value is the PLAIN transit. The chain composer mints it as
+      // a REAL 2-hop landing chain on the next config build — the fail-closed
+      // CHAINED invariant is preserved because this is never emitted as a
+      // group member by itself.
+      expect(prefString(prefs, 'proxy.pending_preferred_node')).assertEqual('JP 01');
+      // The chain exit group delegates to the chain pool; the plain node is
+      // never persisted as a chained selection (that was the P2-18 bug).
+      const raw: string = prefString(prefs, 'proxy.group_selections');
+      expect(raw.indexOf('"group":"Muse · 链式出口"')).assertLarger(-1);
+      expect(raw.indexOf('"node":"自动容灾优选"')).assertLarger(-1);
+      expect(raw.indexOf('"node":"JP 01"')).assertEqual(-1);
+      // A fresh manager over the same preferences (process relaunch) restores
+      // the preference BEFORE the first config build.
+      const relaunched: ProxyManagerImpl = new ProxyManagerImpl(null);
+      relaunched.wireDependencies(prefs, new MemoryVault(), null);
+      expect(relaunched.getPreferredChainNode()).assertEqual('JP 01');
+    });
+
+    it('chainedIdleTapRejectsANodeOutsideTheLoadedPool', 0, async () => {
+      const prefs: CountingPrefs = new CountingPrefs();
+      const manager: ProxyManagerImpl =
+        await managerWithOneNode(prefs, true, ProxyMode.CHAINED);
+      const ok: boolean = await manager.selectNode('Muse · 链式出口', 'ghost-node');
+      expect(ok).assertFalse();
+      expect(prefString(prefs, 'proxy.pending_preferred_node')).assertEqual('');
+    });
+
+    it('pendingPreferenceRoundTripsAndClearsThroughSettings', 0, async () => {
+      const prefs: CountingPrefs = new CountingPrefs();
+      const store: ProxySettingsStore = new ProxySettingsStore(prefs, null);
+      await store.savePendingPreferredNode('US 01');
+      expect(store.getCached().pendingPreferredNode).assertEqual('US 01');
+      expect(prefString(prefs, 'proxy.pending_preferred_node')).assertEqual('US 01');
+      // A sibling store (AppCoordinator <-> ProxyManager) sees the value.
+      const sibling: ProxySettingsStore = new ProxySettingsStore(prefs, null);
+      const snap = await sibling.loadAll();
+      expect(snap.pendingPreferredNode).assertEqual('US 01');
+      await sibling.clearPendingPreferredNode();
+      expect(prefString(prefs, 'proxy.pending_preferred_node')).assertEqual('');
+      const after = await sibling.loadAll(true);
+      expect(after.pendingPreferredNode).assertEqual('');
+    });
+
+    it('preferredIdleNodeIsMintedAsARealTwoHopChainNotAOneHopMember', 0, () => {
+      // The persisted idle-tap preference is a PLAIN transit; ChainBuilder
+      // must guarantee it as a strict `<landing> | <airport> | <label>` chain
+      // and NEVER admit the plain 1-hop name into the chained pool.
+      const candidates: Array<ProxyNode> = [
+        makeNode('JP 01', 'jp1.beta.test', 443, '机场B'),
+        makeNode('US 01', 'us1.alpha.test', 443, '机场A')
+      ];
+      const out = buildChainedPool(candidates, chainConfigOf(20, 4), 'secret',
+        new Map<string, number>(), new Set<string>(), '', 'JP 01');
+      expect(out.fallbackMembers.length > 0).assertTrue();
+      const first: StructuredNodeName = parseStructuredName(out.fallbackMembers[0]);
+      expect(first.role).assertEqual('landing');
+      expect(first.label.indexOf('JP 01') > -1).assertTrue();
+      expect(out.fallbackMembers.indexOf('JP 01')).assertEqual(-1);
+      expect(out.validationIssues.length).assertEqual(0);
+    });
+
+    it('freshTimeoutSampleReplacesAStalePositiveMeasurement', 0, () => {
+      // P2-15 regression: a fresh heartbeat-confirmed failure (recorded as 0)
+      // must win over the older positive sample in the UI / pool-health view.
+      const prefs: CountingPrefs = new CountingPrefs();
+      const manager: ProxyManagerImpl = new ProxyManagerImpl(null);
+      manager.wireDependencies(prefs, new MemoryVault(), null);
+      const chainName: string = '落地出口 | 机场A | JP 01';
+      manager.syncDelayFromExternalProbe(chainName, 220);
+      expect(manager.getMeasuredDelays().get(chainName)).assertEqual(220);
+      manager.syncDelayFromExternalProbe(chainName, -1);
+      expect(manager.getMeasuredDelays().get(chainName)).assertEqual(0);
     });
   });
 
