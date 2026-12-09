@@ -415,6 +415,35 @@ const STARTUP_PROBE_TIMEOUT_MS: number = 5500;
  */
 export const PIPELINED_BG_VERIFY_HEADSTART_MS: number = 350;
 /**
+ * Iter 44C: hard wall-clock health bar for the ONE pipelined slot-0 probe (ms).
+ *
+ * Mihomo's `unified-delay` reports only ~300 ms for a healthy 2-hop chain,
+ * while the REAL dial+TLS wall clock is 1.45-2.20 s. A degraded/retrying
+ * chain (the iter43 flaky-route defect: `slot0` returned a plausible ~300 ms
+ * unified delay while real page loads hit `ERR_CONNECTION_CLOSED` /
+ * `NetworkTransactionTimeout` in 5/7 runs) exceeds 3.2 s of wall clock even
+ * though `/delay` still answers with a positive number. The slot-0 fast path
+ * must therefore never trust the reported delay alone.
+ */
+export const PIPELINED_SLOT0_MAX_WALL_MS: number = 3200;
+
+/**
+ * Iter 44C: pure wall-clock health predicate for the pipelined slot-0 probe.
+ *
+ * Healthy requires BOTH a positive `/delay` verdict AND a positive wall-clock
+ * duration no longer than `PIPELINED_SLOT0_MAX_WALL_MS` (inclusive: exactly
+ * 3200 ms is still healthy, 3201 ms is degraded). `delayMs <= 0` covers a
+ * timeout / HTTP failure; `STICKY_PROBE_OFFLINE` (-2) is not a node verdict
+ * and fails this predicate too, but its caller keeps the offline semantics
+ * (no synthetic failure is recorded for it). Non-finite inputs fail closed.
+ */
+export function isPipelinedSlot0Healthy(delayMs: number, probeWallMs: number): boolean {
+  if (!Number.isFinite(delayMs) || !Number.isFinite(probeWallMs)) {
+    return false;
+  }
+  return delayMs > 0 && probeWallMs > 0 && probeWallMs <= PIPELINED_SLOT0_MAX_WALL_MS;
+}
+/**
  * ONE verified NEAR chain is enough to open the fail-closed gate. Waiting for
  * a second success used to add a full slow-probe window to every boot even
  * when the winner answered in ~300 ms.
@@ -3917,6 +3946,16 @@ export class ProxyManagerImpl implements IProxyManager {
       }
     }
     // Phase 1D chain injection (optional): resolve transit/landing YAML.
+    //
+    // Iter 44C audit of the `cfgChain` sub-phase (176-337 ms in v16): the cost
+    // is the injected chain builder's HUKS/TEE decryption of the landing exit
+    // secret plus the pure ChainBuilder YAML composition. Every settings read
+    // inside that callback is already an O(1) memoized `loadAll()` cache hit
+    // (see ProxySettingsStore), and the builder runs exactly ONCE per config
+    // build — there is no redundant non-HUKS work to remove here. Caching the
+    // decrypted injection in memory would extend plaintext-secret lifetime for
+    // a marginal boot gain, so the HUKS path is deliberately left 100 %
+    // intact: decrypt once, use it for this YAML, then let it go.
     const chainStartedAt: number = Date.now();
     let chain: ChainConfigInjection | null = null;
     if (this.chainInjectionBuilder !== null && this.mode === ProxyMode.CHAINED) {
@@ -4556,17 +4595,23 @@ export class ProxyManagerImpl implements IProxyManager {
    *  2. probe ONLY `expectedNode` (the route the gate is already open on) —
    *     ONE probe, never a 4-way burst, so no redundant 2-hop dials run while
    *     the page loads;
-   *  3. fast path (`delay > 0`): the remembered route is healthy — update
-   *     `activeDelayMs`, record the healthy sticky state + `lastGoodNodes`,
-   *     publish WITHOUT the redundant `PUT /proxies/<group>` (avoiding an
-   *     unnecessary connection reset) and schedule the post-boot self-heal;
-   *  4. escalation (probe failed / timed out): demote the dead remembered
-   *     route immediately, then run the SAME bounded verified race the
-   *     synchronous boot would have run. A verified DIFFERENT winner bumps
-   *     `pipelinedSwitchTick` inside `runAutoSelectInternal` (before its
-   *     publish) so the web host can reload a still-stuck initial load over
-   *     the fresh route; if EVERY candidate fails the gate closes fail-closed
-   *     exactly like the synchronous path (never direct, never a 1-hop chain).
+   *  3. fast path (`isPipelinedSlot0Healthy(delay, probeWall)`): the
+   *     remembered route answered with a positive delay inside the
+   *     `PIPELINED_SLOT0_MAX_WALL_MS` wall-clock bar — update `activeDelayMs`,
+   *     record the healthy sticky state + `lastGoodNodes`, publish WITHOUT
+   *     the redundant `PUT /proxies/<group>` (avoiding an unnecessary
+   *     connection reset) and schedule the post-boot self-heal;
+   *  4. escalation (probe failed / timed out / answered slower than the
+   *     wall-clock bar): demote the dead OR flaky-slow remembered route
+   *     immediately (a slow-but-positive `/delay` is recorded as a synthetic
+   *     timeout so it is evicted from `lastGoodNodes[0]` and the NEXT cold
+   *     start picks a genuinely crisp route), then run the SAME bounded
+   *     verified race the synchronous boot would have run. A verified
+   *     DIFFERENT winner bumps `pipelinedSwitchTick` inside
+   *     `runAutoSelectInternal` (before its publish) so the web host can
+   *     reload a still-stuck initial load over the fresh route; if EVERY
+   *     candidate fails the gate closes fail-closed exactly like the
+   *     synchronous path (never direct, never a 1-hop chain).
    *
    * Every step re-checks the lifecycle generation, so a disable / restart /
    * mode switch can never let a stale probe or decision outlive its boot.
@@ -4580,16 +4625,24 @@ export class ProxyManagerImpl implements IProxyManager {
         this.state !== ProxyRuntimeState.RUNNING) {
         return;
       }
-      // 2) ONE gentle slot-0 probe over the already-open route.
+      // 2) ONE gentle slot-0 probe over the already-open route. Iter 44C
+      //    measures BOTH signals: mihomo's reported `/delay` (unified-delay
+      //    under-reports the real 2-hop cost by ~5x) and the REAL wall-clock
+      //    duration of this single probe. A degraded/retrying chain can still
+      //    answer `/delay` with ~300 ms while every real page load dies, so
+      //    the wall clock is the honest health signal.
+      const probeStartedAt: number = Date.now();
       const delay: number = await this.probeDelay(expectedNode, PRIMARY_PROBE_URL,
         STARTUP_PROBE_TIMEOUT_MS);
+      const probeWallMs: number = Date.now() - probeStartedAt;
       if (generation !== this.lifecycleGeneration ||
         this.state !== ProxyRuntimeState.RUNNING) {
         return;
       }
-      if (delay > 0) {
-        // 3) FAST PATH: the remembered route answered. No PUT — the route is
-        //    already selected; re-applying it would only reset connections.
+      if (isPipelinedSlot0Healthy(delay, probeWallMs)) {
+        // 3) FAST PATH: the remembered route answered with a positive delay
+        //    inside the wall-clock health bar. No PUT — the route is already
+        //    selected; re-applying it would only reset connections.
         this.stickyHealth.observeActive(expectedNode, this.tierForName(expectedNode));
         this.stickyHealth.recordProbe(expectedNode, delay);
         this.snapshot.activeNode = expectedNode;
@@ -4605,20 +4658,26 @@ export class ProxyManagerImpl implements IProxyManager {
         this.publish(ProxyRuntimeState.RUNNING);
         this.schedulePostBootPoolReplenish(generation);
         // Numeric-only marker: never a node name, URL or secret.
-        this.logInfo('pipelined bg slot0 ok delay=' + delay.toString() + 'ms');
+        this.logInfo('pipelined bg slot0 ok delay=' + delay.toString() +
+          'ms wall=' + probeWallMs.toString() + 'ms');
         return;
       }
-      // 4) ESCALATION: the remembered slot-0 route failed its live probe.
-      //    Record the failure so it is demoted/evicted from `lastGoodNodes[0]`
-      //    right away (a dead route must never keep a fast-pack slot) and
-      //    mark the expected winner so a DIFFERENT verified pick ticks. A
-      //    controller-offline result (-2) is NOT a node verdict: `recordProbe`
-      //    ignores it and no UI timeout is recorded for it.
-      this.stickyHealth.recordProbe(expectedNode, delay);
+      // 4) ESCALATION: the remembered slot-0 route failed its live probe OR
+      //    answered slower than `PIPELINED_SLOT0_MAX_WALL_MS` (a flaky-slow
+      //    route whose real page loads are already failing). `recordProbe`
+      //    treats a positive delay as a success and would PROMOTE the flaky
+      //    route, so a wall-clock-degraded probe is recorded as a synthetic
+      //    timeout (-1): that is what demotes/evicts it from
+      //    `lastGoodNodes[0]` so the NEXT cold start picks a genuinely crisp
+      //    route. A controller-offline result (-2) is NOT a node verdict:
+      //    `recordProbe` ignores it and no UI timeout is recorded for it.
+      const degradedSlow: boolean = delay > 0;
+      this.stickyHealth.recordProbe(expectedNode, degradedSlow ? -1 : delay);
       if (delay !== STICKY_PROBE_OFFLINE) {
         this.recordMeasuredDelay(expectedNode, -1);
       }
-      this.logInfo('pipelined bg slot0 failed; escalating');
+      this.logInfo('pipelined bg slot0 degraded; escalating delay=' +
+        delay.toString() + 'ms wall=' + probeWallMs.toString() + 'ms');
       this.pipelinedExpectedNode = expectedNode;
       const verified: boolean = await this.verifyAndSelectInitialExit(generation);
       if (generation !== this.lifecycleGeneration ||

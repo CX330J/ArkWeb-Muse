@@ -18,7 +18,13 @@
  *    and the two pure web-host policies it feeds — post-paint secondary
  *    prewarm admission (at most once per gate-open epoch, never while the
  *    gate is closed) and the stuck-initial-load route-switch reload guard —
- *    including every fail-closed / settled-page edge case.
+ *    including every fail-closed / settled-page edge case;
+ *  - Iter 44C: the pipelined slot-0 WALL-CLOCK health contract. A remembered
+ *    route may only keep the fast gate when mihomo's `/delay` answered AND
+ *    the single probe itself finished inside
+ *    `PIPELINED_SLOT0_MAX_WALL_MS` (3200 ms); slow-but-positive "flaky"
+ *    routes (the iter43 `pipelined bg slot0` defect) are demoted instead of
+ *    being trusted again on the next cold boot.
  *
  * No fixture here uses a real subscription URL or credential.
  */
@@ -30,8 +36,10 @@ import {
   BootTimingSample,
   ConfigBuildTiming,
   PIPELINED_BG_VERIFY_HEADSTART_MS,
+  PIPELINED_SLOT0_MAX_WALL_MS,
   emptyConfigBuildTiming,
-  formatBootTiming
+  formatBootTiming,
+  isPipelinedSlot0Healthy
 } from '../../../main/ets/proxy/core/ProxyManager';
 import {
   shouldReloadStuckInitialLoadOnRouteSwitch,
@@ -195,6 +203,57 @@ export default function proxyAsyncCoreLoadTest() {
       expect(shouldRunDeferredPostGatePrewarm(true, 4, 3)).assertFalse();
       expect(shouldRunDeferredPostGatePrewarm(false, 4, 3)).assertFalse();
       expect(shouldRunDeferredPostGatePrewarm(true, 0, 1)).assertFalse();
+    });
+  });
+
+  // ------------------------------------------------ Iter 44C: wall-clock slot-0 demotion
+  describe('pipelinedSlot0WallClockHealth', () => {
+    it('healthyTwoHopChainPassesWithinTheWallClockBar', 0, () => {
+      // Healthy 2-hop chains report a positive `/delay` and really answer in
+      // 1.45-2.20 s of wall clock, far below the 3.2 s bar.
+      expect(isPipelinedSlot0Healthy(300, 1800)).assertTrue();
+      expect(isPipelinedSlot0Healthy(1, 1)).assertTrue();
+      expect(isPipelinedSlot0Healthy(297, 2199)).assertTrue();
+    });
+
+    it('acceptsTheExactWallClockBoundaryInclusive', 0, () => {
+      // The bar is inclusive: exactly 3200 ms is still healthy.
+      expect(PIPELINED_SLOT0_MAX_WALL_MS).assertEqual(3200);
+      expect(Number.isInteger(PIPELINED_SLOT0_MAX_WALL_MS)).assertTrue();
+      expect(isPipelinedSlot0Healthy(300, PIPELINED_SLOT0_MAX_WALL_MS)).assertTrue();
+    });
+
+    it('demotesAFlakySlowProbeOneMillisecondOverTheBar', 0, () => {
+      // The iter43 defect: `/delay` still answers (~300 ms unified delay)
+      // while the REAL probe wall clock exceeds the bar — degraded, never
+      // trusted by the slot-0 fast path again.
+      expect(isPipelinedSlot0Healthy(300, PIPELINED_SLOT0_MAX_WALL_MS + 1)).assertFalse();
+      expect(isPipelinedSlot0Healthy(300, 6000)).assertFalse();
+      expect(isPipelinedSlot0Healthy(5500, 9000)).assertFalse();
+    });
+
+    it('rejectsNonPositiveDelayVerdicts', 0, () => {
+      // Timeout (-1), controller offline (-2) and a zero verdict all mean the
+      // probe produced no positive success — never healthy.
+      expect(isPipelinedSlot0Healthy(0, 1800)).assertFalse();
+      expect(isPipelinedSlot0Healthy(-1, 1800)).assertFalse();
+      expect(isPipelinedSlot0Healthy(-2, 1800)).assertFalse();
+    });
+
+    it('rejectsANonPositiveProbeWallClock', 0, () => {
+      // A missing (0) or impossible negative wall measurement can never
+      // certify health even when `/delay` answered.
+      expect(isPipelinedSlot0Healthy(300, 0)).assertFalse();
+      expect(isPipelinedSlot0Healthy(300, -1)).assertFalse();
+      expect(isPipelinedSlot0Healthy(300, -3200)).assertFalse();
+    });
+
+    it('failsClosedOnNonFiniteInputs', 0, () => {
+      expect(isPipelinedSlot0Healthy(Number.NaN, 1800)).assertFalse();
+      expect(isPipelinedSlot0Healthy(300, Number.NaN)).assertFalse();
+      expect(isPipelinedSlot0Healthy(Number.POSITIVE_INFINITY, 1800)).assertFalse();
+      expect(isPipelinedSlot0Healthy(300, Number.POSITIVE_INFINITY)).assertFalse();
+      expect(isPipelinedSlot0Healthy(300, Number.NEGATIVE_INFINITY)).assertFalse();
     });
   });
 
