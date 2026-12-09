@@ -809,6 +809,42 @@ export default function fingerprintScriptBuilderTest() {
       });
     });
 
+    // ---------- Iteration 49D: no-options toLocale fast path ----------
+
+    describe('iter49dLocaleHotPath', () => {
+      it('sharesOneDefaultOptionsShapePerLocaleMethod', 0, () => {
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        // Module-scope default shapes: the common no-options path allocates
+        // no per-call options object instead of `{}` + 3–6 writes.
+        expect(script.indexOf(
+          'var LOCALE_DT_DEFAULTS={year:"numeric",month:"numeric",day:"numeric",hour:"numeric",minute:"numeric",second:"numeric"};'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'var LOCALE_DATE_DEFAULTS={year:"numeric",month:"numeric",day:"numeric"};'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'var LOCALE_TIME_DEFAULTS={hour:"numeric",minute:"numeric",second:"numeric"};'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'var opt=o&&typeof o==="object"?Object.assign({},o):LOCALE_DT_DEFAULTS;'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'var opt=o?Object.assign({},o):LOCALE_DATE_DEFAULTS;')).assertLargerOrEqual(0);
+        expect(script.indexOf(
+          'var opt=o?Object.assign({},o):LOCALE_TIME_DEFAULTS;')).assertLargerOrEqual(0);
+        // Native component defaults are still applied for a caller object.
+        expect(script.indexOf(
+          'opt.year="numeric";opt.month="numeric";opt.day="numeric";opt.hour="numeric";opt.minute="numeric";opt.second="numeric";'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('if(o){opt.year=opt.year||"numeric";')).assertLargerOrEqual(0);
+        expect(script.indexOf('if(o){opt.hour=opt.hour||"numeric";')).assertLargerOrEqual(0);
+        // No per-call empty-object literal survives on the locale hot path.
+        expect(script.indexOf('?Object.assign({},o):{}')).assertEqual(-1);
+        // Still routed through the bounded formatter LRU (parity untouched).
+        expect(script.indexOf('return fmtFor(l,opt).fmt(this);')).assertLargerOrEqual(0);
+      });
+    });
+
     // ---------- DST + Intl parity (Iteration 34B: audit-2 P2-9/10/11) ----------
 
     describe('dstAndIntlParity', () => {

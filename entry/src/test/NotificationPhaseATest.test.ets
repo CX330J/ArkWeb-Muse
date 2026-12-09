@@ -891,7 +891,7 @@ export default function notificationPhaseATest() {
       const handlerAt: number = WEB_NOTIFICATION_BRIDGE_JS.indexOf('var handleMessage');
       expect(handlerAt).assertLargerOrEqual(0);
       const foregroundInHandlerAt: number =
-        WEB_NOTIFICATION_BRIDGE_JS.indexOf('isForeground()&&document.hidden!==true', handlerAt);
+        WEB_NOTIFICATION_BRIDGE_JS.indexOf('var fg=(!hidden)&&isForeground();', handlerAt);
       expect(foregroundInHandlerAt).assertLargerOrEqual(0);
       expect(deltaAt < foregroundInHandlerAt).assertTrue();
       expect(markerAt < foregroundInHandlerAt).assertTrue();

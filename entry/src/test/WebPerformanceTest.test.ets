@@ -138,11 +138,13 @@ import {
   NAV_GLYPH_HOLD_OVERLAY_ID,
   NAV_GLYPH_MIN_ICON_PX,
   NAV_HOLD_MOUNTS_WINDOW_KEY,
+  NAV_HOLD_NONNAV_COALESCE_MS,
   NAV_HOLD_SHOTS_WINDOW_KEY,
   NAV_SVG_MIN_PATH_LENGTH,
   NEXT_CHUNK_PREWARM_DELAY_MS,
   NEXT_CHUNK_PREWARM_MAX,
   NEXT_CHUNK_PREWARM_STAGGER_MS,
+  SCROLL_PERF_JS,
   SVG_NUDGE_IDLE_TIMEOUT_MS,
   SVG_RESIZE_MIN_DELTA_PX,
   SVG_SAFE_RASTER_STYLE_ID,
@@ -1031,8 +1033,10 @@ export default function webPerformanceTest() {
         expect(ICON_BOOST_JS.includes('__NEXT_DATA__')).assertTrue();
         expect(ICON_BOOST_JS.includes('self.__next_f')).assertTrue();
         // Strict same-origin .js path + low-priority same-origin fetch.
+        // Iteration 49D: nested App Router chunk subpaths are allowed; each
+        // segment stays charset-restricted and `.`/`..` traversal is rejected.
         expect(ICON_BOOST_JS.includes(
-          'var chunkPath=/^\\/_next\\/static\\/chunks\\/[A-Za-z0-9._~-]+\\.js$/;')).assertTrue();
+          'var chunkPath=/^\\/_next\\/static\\/chunks\\/(?:[A-Za-z0-9._~-]+\\/)*[A-Za-z0-9._~-]+\\.js$/;')).assertTrue();
         expect(ICON_BOOST_JS.includes(
           'fetch(url,{priority:"low",credentials:"same-origin"})')).assertTrue();
         expect(ICON_BOOST_JS.includes(
@@ -1269,6 +1273,117 @@ export default function webPerformanceTest() {
         expect(ICON_BOOST_JS.includes('characterData')).assertFalse();
         expect(ICON_BOOST_JS.includes('observe(document.body')).assertFalse();
         expect(ICON_BOOST_JS.includes('addEventListener("scroll"')).assertFalse();
+      });
+    });
+
+    // ---------- Iteration 49D: injected-JS hot-path optimizations ----------
+
+    describe('iter49dHotPathOptimizations', () => {
+      it('foregroundWebSocketFastPathSkipsParseAndCachesSuppression', 0, () => {
+        const handlerAt: number = WEB_NOTIFICATION_BRIDGE_JS.indexOf('var handleMessage');
+        expect(handlerAt).assertLargerOrEqual(0);
+        // ONE visibility snapshot per frame; a visible streaming delta writes
+        // nothing and returns before any parse/extract/DOM work.
+        const hiddenAt: number =
+          WEB_NOTIFICATION_BRIDGE_JS.indexOf('var hidden=document.hidden===true;', handlerAt);
+        const parseAt: number =
+          WEB_NOTIFICATION_BRIDGE_JS.indexOf('JSON.parse(raw)', handlerAt);
+        expect(hiddenAt).assertLargerOrEqual(0);
+        expect(hiddenAt < parseAt).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'if(hidden){bufferDeltaText(raw);}')).assertTrue();
+        // The suppression probe is computed ONCE, before JSON.parse.
+        const fgAt: number =
+          WEB_NOTIFICATION_BRIDGE_JS.indexOf('var fg=(!hidden)&&isForeground();', handlerAt);
+        expect(fgAt).assertLargerOrEqual(0);
+        expect(fgAt < parseAt).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('if(fg){return;}')).assertTrue();
+        // The old double probe is gone: visible+foreground returns before
+        // parse, and a hidden document never crosses the bridge for it.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'isForeground()&&document.hidden!==true')).assertFalse();
+        // Title checks use the same cheap-visibility-first ordering.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'if(document.hidden!==true&&isForeground()){return;}')).assertTrue();
+      });
+
+      it('prewarmNextChunksSupportsNestedAppRouterPaths', 0, () => {
+        // The emitted regex must not reject App Router subpaths.
+        expect(ICON_BOOST_JS.includes(
+          'var chunkPath=/^\\/_next\\/static\\/chunks\\/(?:[A-Za-z0-9._~-]+\\/)*[A-Za-z0-9._~-]+\\.js$/;'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'var chunkTraversal=/(^|\\/)\\.\\.?(\\/|$)/;')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(chunkTraversal.test(path)){return;}')).assertTrue();
+        // Behavioural mirror of the emitted regexes.
+        const chunkPath: RegExp =
+          new RegExp('^/_next/static/chunks/(?:[A-Za-z0-9._~-]+/)*[A-Za-z0-9._~-]+\\.js$');
+        const traversal: RegExp = new RegExp('(^|/)\\.\\.?(/|$)');
+        const accepts: (p: string) => boolean = (p: string): boolean => {
+          return chunkPath.test(p) && !traversal.test(p);
+        };
+        // Classic flat chunk + nested App Router route chunks both match.
+        expect(accepts('/_next/static/chunks/webpack-abc123.js')).assertTrue();
+        expect(accepts('/_next/static/chunks/app/feed/page-abc123.js')).assertTrue();
+        expect(accepts('/_next/static/chunks/pages/settings/page-def.js')).assertTrue();
+        // Traversal / malformed segments are rejected.
+        expect(traversal.test('/_next/static/chunks/../../evil.js')).assertTrue();
+        expect(traversal.test('/_next/static/chunks/a/../evil.js')).assertTrue();
+        expect(accepts('/_next/static/chunks/../evil.js')).assertFalse();
+        expect(accepts('/_next/static/chunks/a/../evil.js')).assertFalse();
+        expect(chunkPath.test('/_next/static/chunks/a//b.js')).assertFalse();
+        expect(chunkPath.test('/_next/static/chunks/app/feed/page.js?x=1')).assertFalse();
+      });
+
+      it('nonNavMutationBatchesCoalesceWithoutDelayingNavCollapse', 0, () => {
+        expect(NAV_HOLD_NONNAV_COALESCE_MS).assertEqual(120);
+        // Cheap nav/svg gate scoped to the added/removed subtree.
+        expect(ICON_BOOST_JS.includes('var navProbe=function(node){try{')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(node.querySelector){return !!node.querySelector("nav,svg");}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var scheduleHoldCheck=function(){try{')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'holdTimer=setTimeout(function(){holdTimer=0;checkHold();},' +
+            NAV_HOLD_NONNAV_COALESCE_MS.toString() + ');')).assertTrue();
+        // Nav/svg churn takes the synchronous path (zero-delay blink cover);
+        // ordinary content churn is coalesced into ONE trailing check.
+        expect(ICON_BOOST_JS.includes(
+          'if(strong){if(holdTimer){clearTimeout(holdTimer);holdTimer=0;}checkHold();}'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('else{scheduleHoldCheck();}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(navProbe(an)){')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(navProbe(rn)){strong=true;')).assertTrue();
+        // The 46A nav scan is still gated on a real bottom nav, and the
+        // overlay-only forced record + laser-scoped nav reset are unchanged.
+        expect(ICON_BOOST_JS.includes('if(nav){try{scanNavSvg(an,nav);}catch(e){}}')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'd.style.display="none";void d.offsetHeight;d.style.display="block";')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'svg.style.display="none";void svg.offsetHeight;svg.style.display="";')).assertTrue();
+        // Disarm clears a pending coalesced check.
+        expect(ICON_BOOST_JS.includes(
+          'if(holdTimer){clearTimeout(holdTimer);holdTimer=0;}')).assertTrue();
+      });
+
+      it('cssAndScrollHelpersStayReflowFree', 0, () => {
+        // HOVER_FIX_JS is pure injected CSS: no layout read, no universal
+        // selector, no click/touch handler near the tap path.
+        expect(HOVER_FIX_JS.includes('*{')).assertFalse();
+        expect(HOVER_FIX_JS.includes('getBoundingClientRect')).assertFalse();
+        expect(HOVER_FIX_JS.includes('getComputedStyle')).assertFalse();
+        expect(HOVER_FIX_JS.includes('touchstart')).assertFalse();
+        expect(HOVER_FIX_JS.includes('touchend')).assertFalse();
+        // SCROLL_PERF patches addEventListener ONCE and never reads layout.
+        expect(SCROLL_PERF_JS.includes('if(proto.__musePassivePatch){return;}')).assertTrue();
+        expect(SCROLL_PERF_JS.includes('passive:true')).assertTrue();
+        expect(SCROLL_PERF_JS.includes(
+          'type==="touchstart"||type==="touchmove"||type==="wheel"')).assertTrue();
+        expect(SCROLL_PERF_JS.includes('passiveTypes')).assertFalse();
+        expect(SCROLL_PERF_JS.includes('getBoundingClientRect')).assertFalse();
+        expect(SCROLL_PERF_JS.includes('getComputedStyle')).assertFalse();
+        expect(SCROLL_PERF_JS.includes('offsetHeight')).assertFalse();
+        expect(SCROLL_PERF_JS.includes('*{')).assertFalse();
       });
     });
 
@@ -1578,7 +1693,7 @@ export default function webPerformanceTest() {
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
           'if(raw.indexOf("delta.text_append")>=0){')).assertTrue();
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
-          'if(document.hidden===true){bufferDeltaText(raw);}')).assertTrue();
+          'if(hidden){bufferDeltaText(raw);}')).assertTrue();
         // Bounded buffers with FIFO eviction and a hard char cap.
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
           'var bufferDeltaText=function(frame)')).assertTrue();

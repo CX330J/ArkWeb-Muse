@@ -695,10 +695,18 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     // `new Intl.DateTimeFormat()` alone defaults to date-only, so passing the
     // bare options through would emit `1/15/2025` where the engine emits
     // `1/15/2025, 12:00:00 PM` (a trivially detectable parity leak).
+    // Iteration 49D hot-path: the no-options call reuses ONE module-scope
+    // default options shape instead of allocating `{}` + 3–6 writes per
+    // formatted timestamp (a streaming chat list re-formats timestamps on
+    // every render). The object is read-only here — fmtFor() only keys it and
+    // PatchedDTF() clones it — so sharing it is unobservable.
+    + 'var LOCALE_DT_DEFAULTS={year:"numeric",month:"numeric",day:"numeric",hour:"numeric",minute:"numeric",second:"numeric"};'
+    + 'var LOCALE_DATE_DEFAULTS={year:"numeric",month:"numeric",day:"numeric"};'
+    + 'var LOCALE_TIME_DEFAULTS={hour:"numeric",minute:"numeric",second:"numeric"};'
     + 'Date.prototype.toLocaleString=function(l,o){'
     + 'var t=NativeGetTime.call(this);if(isNaN(t)){return "Invalid Date";}'
     + 'try{'
-    + 'var opt=o&&typeof o==="object"?Object.assign({},o):{};'
+    + 'var opt=o&&typeof o==="object"?Object.assign({},o):LOCALE_DT_DEFAULTS;'
     + 'if(opt.weekday===undefined&&opt.era===undefined&&opt.year===undefined&&opt.month===undefined&&opt.day===undefined&&opt.dayPeriod===undefined&&opt.hour===undefined&&opt.minute===undefined&&opt.second===undefined&&opt.fractionalSecondDigits===undefined&&opt.timeZoneName===undefined&&opt.dateStyle===undefined&&opt.timeStyle===undefined){'
     + 'opt.year="numeric";opt.month="numeric";opt.day="numeric";opt.hour="numeric";opt.minute="numeric";opt.second="numeric";'
     + '}'
@@ -709,12 +717,12 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     // `09:05:07 AM` where V8 emits `9:05:07 AM` — a one-glance parity leak.
     + 'Date.prototype.toLocaleDateString=function(l,o){'
     + 'var t=NativeGetTime.call(this);if(isNaN(t)){return "Invalid Date";}'
-    + 'try{var opt=o?Object.assign({},o):{};opt.year=opt.year||"numeric";opt.month=opt.month||"numeric";opt.day=opt.day||"numeric";'
+    + 'try{var opt=o?Object.assign({},o):LOCALE_DATE_DEFAULTS;if(o){opt.year=opt.year||"numeric";opt.month=opt.month||"numeric";opt.day=opt.day||"numeric";}'
     + 'return fmtFor(l,opt).fmt(this);}catch(_e){return usDateString(t);}};'
     + 'markNative(Date.prototype.toLocaleDateString);'
     + 'Date.prototype.toLocaleTimeString=function(l,o){'
     + 'var t=NativeGetTime.call(this);if(isNaN(t)){return "Invalid Date";}'
-    + 'try{var opt=o?Object.assign({},o):{};opt.hour=opt.hour||"numeric";opt.minute=opt.minute||"numeric";opt.second=opt.second||"numeric";'
+    + 'try{var opt=o?Object.assign({},o):LOCALE_TIME_DEFAULTS;if(o){opt.hour=opt.hour||"numeric";opt.minute=opt.minute||"numeric";opt.second=opt.second||"numeric";}'
     + 'return fmtFor(l,opt).fmt(this);}catch(_e){return usTimeString(t).split(" ")[0];}};'
     + 'markNative(Date.prototype.toLocaleTimeString);'
 

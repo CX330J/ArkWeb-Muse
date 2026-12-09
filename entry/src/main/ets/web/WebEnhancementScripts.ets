@@ -70,7 +70,13 @@
  * `document.documentElement`, active <= 20 s and disconnected on the first
  * hydration recovery / failsafe / resize / hidden transition). Streaming
  * text nodes are rejected with one O(1) `nodeType` check before any DOM
- * query. The perf probe is callback-only and disconnects inside its single
+ * query. Iteration 49D narrows the observer further: only a mutation whose
+ * added/removed subtree actually contains `<nav>` / `<svg>` runs the
+ * synchronous continuity check (the zero-delay blink cover); every other
+ * content mutation — streaming chat tokens included — coalesces into ONE
+ * trailing check, so no per-token `getBoundingClientRect` /
+ * `getComputedStyle` layout read exists. The perf probe is callback-only and
+ * disconnects inside its single
  * post-load report — it never polls. Touch/wheel listeners default to
  * passive on root targets (SCROLL_PERF_JS), and the tap/hover fix is pure
  * injected CSS: zero JS runs on touchstart/touchend, so the tap path never
@@ -224,6 +230,10 @@ export const WEB_NOTIFICATION_TASK_TITLE_MAX_CHARS: number = 36;
  *    O(1) marker pre-filter → foreground guard) so streaming frames never
  *    reach `JSON.parse` and, on the ~99 % non-actionable frames, never
  *    cross the JS→native IPC bridge for `isForeground()` either.
+ *    Iteration 49D takes ONE visibility snapshot per frame and computes the
+ *    suppression probe once, after the marker gate: a backgrounded document
+ *    never calls `isForeground()` at all, and visible+foreground frames
+ *    return before any parse/extraction work.
  *    Iteration 31F: while `document.hidden === true`, up to
  *    WEB_NOTIFICATION_MAX_ACTIVE_STREAMS streams buffer
  *    WEB_NOTIFICATION_DELTA_BUFFER_CHARS chars of `delta.text_append` text
@@ -461,7 +471,10 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   // unread count or an explicit unread marker is worth a notification.
   'var unread=parseUnreadCount(title);' +
   'if(unread===0&&!hasUnreadMarker(title)){return;}' +
-  'if(isForeground()&&document.hidden!==true){return;}' +
+  // Iteration 49D: cheap document-visibility check FIRST. A hidden page (the
+  // normal background-title path that actually posts) never needs the native
+  // isForeground() probe, so one JS->native IPC is skipped per title event.
+  'if(document.hidden!==true&&isForeground()){return;}' +
   'if(now-lastTagNotifyAt<' + TAG_COOLDOWN_MS.toString() + '){return;}' +
   'if(now-lastSessionNotifyAt<' + SESSION_COOLDOWN_MS.toString() + '){return;}' +
   'lastTagNotifyAt=now;lastSessionNotifyAt=now;' +
@@ -563,19 +576,24 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '}catch(e){}};' +
   'var handleMessage=function(raw){try{' +
   'if(typeof raw!=="string"||raw.length<12||raw.length>65536){return;}' +
+  // Iteration 49D: ONE visibility snapshot per frame. The high-frequency
+  // streaming path stays a single marker scan + return while visible: no
+  // JSON.parse, no recursive extractStreamText, no DOM read, no buffer write.
+  'var hidden=document.hidden===true;' +
   // O(1) pure-JS pre-filter FIRST: reject token deltas and frames without
   // any actionable marker before crossing the JS→native IPC bridge.
-  // Foreground streaming stays EXACTLY as cheap as before: one indexOf and
-  // a return — no JSON.parse, no buffer write, no bridge call.
   'if(raw.indexOf("delta.text_append")>=0){' +
-  'if(document.hidden===true){bufferDeltaText(raw);}' +
+  'if(hidden){bufferDeltaText(raw);}' +
   'return;' +
   '}' +
   'if(raw.indexOf("approval")<0&&raw.indexOf("task.status")<0' +
   '&&raw.indexOf("message.assistant")<0&&raw.indexOf("delta.message_done")<0){return;}' +
-  // Only surviving (actionable) frames pay for the native isForeground()
-  // probe, and none of them are parsed or notified while the chat is visible.
-  'if(isForeground()&&document.hidden!==true){return;}' +
+  // Iteration 49D: ONE cached suppression probe per surviving frame. A
+  // backgrounded document (hidden === true) skips the native isForeground()
+  // IPC entirely, and visible + foreground returns BEFORE JSON.parse, so the
+  // parse and extraction below can never run on a suppressed foreground reply.
+  'var fg=(!hidden)&&isForeground();' +
+  'if(fg){return;}' +
   'var obj=JSON.parse(raw);' +
   'if(!obj||typeof obj!=="object"){return;}' +
   'var eventName=readText(obj.event)||readText(obj.type);' +
@@ -619,7 +637,9 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'title=clampText(threadTitle,TITLE_MAX_CHARS)||"Muse · 新回复";' +
   'body=clampText(replyText,MAX_BODY_CHARS)||"收到一条新回复，点击查看详情";' +
   '}else{return;}' +
-  'if(isForeground()&&document.hidden!==true){return;}' +
+  // Iteration 49D: `fg` was computed once above for this synchronous handler,
+  // so any visible+foreground frame already returned before parsing. No
+  // second native isForeground() probe is needed on this path.
   'var url="";' +
   'try{url=String(location.href||"");}catch(e){url="";}' +
   'var eventId="ws:"+eventName+":"+sessionId+":"+messageId+":"+status;' +
@@ -650,13 +670,19 @@ const SCROLL_PERF_JS_BODY: string =
   '(function(){try{' +
   'if(typeof EventTarget===\'undefined\'){return;}' +
   'var proto=EventTarget.prototype;' +
+  // Idempotent: never stack a second wrapper on the prototype.
   'if(proto.__musePassivePatch){return;}' +
-  'var passiveTypes={touchstart:true,touchmove:true,wheel:true};' +
   'var isRootTarget=function(target){return target===window||target===document' +
   '||target===document.documentElement||target===document.body;};' +
   'var original=proto.addEventListener;' +
+  // Iteration 49D: the cheapest, most common case runs first — an explicit
+  // options object (React/Next attaches with options) exits after ONE null
+  // check. The passive type is matched with three direct comparisons instead
+  // of a plain-object lookup, so a page-inherited key such as
+  // `Object.prototype.constructor` can never be mistaken for a passive type.
   'var patched=function(type,listener,options){try{' +
-  'if(passiveTypes[type]&&(options===undefined||options===null)&&isRootTarget(this)){' +
+  'if((options===undefined||options===null)&&isRootTarget(this)&&' +
+  '(type==="touchstart"||type==="touchmove"||type==="wheel")){' +
   'return original.call(this,type,listener,{passive:true});}}catch(e){}' +
   'return original.call(this,type,listener,options);};' +
   'proto.addEventListener=patched;' +
@@ -868,6 +894,16 @@ export const NAV_SVG_MIN_PATH_LENGTH: number = 80;
  */
 export const NAV_HOLD_SHOTS_WINDOW_KEY: string = '__museNavHoldShots';
 export const NAV_HOLD_MOUNTS_WINDOW_KEY: string = '__museNavHoldMounts';
+/**
+ * Coalescing delay for NON-nav mutation batches during the cold-start window
+ * (Iteration 49D). Live streaming chat replies insert DOM nodes at frame rate;
+ * only a mutation that actually touches `<nav>` / `<svg>` runs the synchronous
+ * continuity check (so a real glyph collapse is still covered with ZERO
+ * delay). Everything else — ordinary content churn — defers to ONE trailing
+ * check after this many ms, so streaming tokens never force per-mutation
+ * `getBoundingClientRect` / `getComputedStyle` layout reads.
+ */
+export const NAV_HOLD_NONNAV_COALESCE_MS: number = 120;
 
 /**
  * Passive icon warm-up + broken-icon recovery + non-mutating nav-glyph
@@ -1088,7 +1124,7 @@ const ICON_BOOST_JS_BODY: string =
   'var HMAX=' + NAV_GLYPH_HOLD_MAX_MS.toString() + ';' +
   'var HWIN=' + NAV_GLYPH_HOLD_ARM_WINDOW_MS.toString() + ';' +
   'var GMIN=' + NAV_GLYPH_MIN_ICON_PX.toString() + ';' +
-  'var armed=false,shots=null,ov=null,mo=null,ft=0,wt=0,rh=0,ovSlots=null;' +
+  'var armed=false,shots=null,ov=null,mo=null,ft=0,wt=0,rh=0,ovSlots=null,holdTimer=0;' +
   // ---- Iteration 46A: 1-frame Skia reset for replaced bottom-nav <svg> ----
   // React hydration can swap the 6 bottom-<nav> <svg> nodes IN PLACE while
   // all 6 stay mounted (`n === 6`), leaving Skia's first paint of the long
@@ -1192,6 +1228,8 @@ const ICON_BOOST_JS_BODY: string =
   'var disarm=function(){try{' +
   'hideOverlay();' +
   'if(wt){clearTimeout(wt);wt=0;}' +
+  // Iteration 49D: drop any pending coalesced non-nav check on disarm.
+  'if(holdTimer){clearTimeout(holdTimer);holdTimer=0;}' +
   'if(mo){try{mo.disconnect();}catch(e){}mo=null;}' +
   'armed=false;shots=null;' +
   'try{window.' + NAV_HOLD_SHOTS_WINDOW_KEY + '=0;}catch(e){}' +
@@ -1461,27 +1499,62 @@ const ICON_BOOST_JS_BODY: string =
   'document.querySelectorAll("svg").length:0;' +
   'checkHold(true);' +
   '}catch(e){}};' +
+  // ---- Iteration 49D: mutation hot-path scoping ----
+  // A streaming chat inserts a DOM node per token. `findIcons()` performs
+  // querySelectorAll + getBoundingClientRect + getComputedStyle on every
+  // bottom-nav <svg>, so it must NOT run synchronously for churn that cannot
+  // touch the nav. navProbe() is the cheap gate: it only walks an added or
+  // removed subtree looking for <nav>/<svg> (one selector walk), and returns
+  // false for ordinary text/paragraph churn.
+  'var navProbe=function(node){try{' +
+  'if(!node||node.nodeType!==1){return false;}' +
+  'var nm=String(node.nodeName||"").toLowerCase();' +
+  'if(nm==="nav"||nm==="svg"){return true;}' +
+  'if(node.querySelector){return !!node.querySelector("nav,svg");}' +
+  '}catch(e){}' +
+  'return false;};' +
+  // Non-nav churn coalesces into ONE trailing continuity check. A real glyph
+  // collapse removes/inserts <nav>/<svg>, which takes the synchronous path,
+  // so this delay can never postpone the zero-delay blink cover.
+  'var scheduleHoldCheck=function(){try{' +
+  'if(holdTimer){return;}' +
+  'holdTimer=setTimeout(function(){holdTimer=0;checkHold();},' +
+  NAV_HOLD_NONNAV_COALESCE_MS.toString() + ');' +
+  '}catch(e){}};' +
   'try{' +
   'if(window.MutationObserver){' +
   'mo=new MutationObserver(function(ms){try{' +
   'if(!armed){return;}' +
-  'var hit=false,nav=null;' +
+  'var hit=false,strong=false,nav=null;' +
   'for(var i=0;i<ms.length;i++){' +
   'var ad=(ms[i]&&ms[i].addedNodes)||[],rm=(ms[i]&&ms[i].removedNodes)||[],j;' +
   'for(j=0;j<ad.length;j++){var an=ad[j];' +
   'if(an&&an.nodeType===1&&an!==ov){' +
   'hit=true;' +
+  // Iteration 49D: only a mutation that actually touches <nav>/<svg> pays
+  // the nav lookup + subtree scan; streaming text churn skips both.
+  'if(navProbe(an)){' +
+  'strong=true;' +
   'if(!nav){nav=bottomNav();}' +
-  // Iteration 46A: only the ADDED subtree is scanned, and only when a
-  // bottom nav exists, so a newly replaced nav <svg> is queued for the
-  // 1-frame reset while ordinary content churn costs one nav lookup per
-  // batch. Never a full-document SVG scan.
+  // Iteration 46A: only the nav-touching ADDED subtree is scanned, and only
+  // when a bottom nav exists, so a newly replaced nav <svg> is queued for
+  // the 1-frame reset. Never a full-document SVG scan.
   'if(nav){try{scanNavSvg(an,nav);}catch(e){}}' +
   '}}' +
-  'for(j=0;j<rm.length;j++){var rn=rm[j];' +
-  'if(rn&&rn.nodeType===1&&rn!==ov){hit=true;}}' +
   '}' +
-  'if(hit){checkHold();}' +
+  'for(j=0;j<rm.length;j++){var rn=rm[j];' +
+  'if(rn&&rn.nodeType===1&&rn!==ov){hit=true;' +
+  // A removed subtree that contained <nav>/<svg> is the hydration teardown:
+  // mark it strong so checkHold() runs immediately (zero-delay glyph hold).
+  'if(navProbe(rn)){strong=true;}}' +
+  '}' +
+  '}' +
+  'if(!hit){return;}' +
+  // Iteration 49D: nav/svg churn runs SYNCHRONOUSLY (zero-delay blink cover);
+  // ordinary content churn is coalesced into ONE trailing check, so streaming
+  // tokens never force getBoundingClientRect/getComputedStyle per mutation.
+  'if(strong){if(holdTimer){clearTimeout(holdTimer);holdTimer=0;}checkHold();}' +
+  'else{scheduleHoldCheck();}' +
   '}catch(e){}});' +
   'mo.observe(document.documentElement||document,{childList:true,subtree:true});' +
   '}' +
@@ -1581,7 +1654,13 @@ const ICON_BOOST_JS_BODY: string =
   'var origin=String(location.origin||"");' +
   'if(!/^https:\\/\\/[a-z0-9.-]+$/i.test(origin)){return;}' +
   'var chunkPrefix=origin+"/_next/static/chunks/";' +
-  'var chunkPath=/^\\/_next\\/static\\/chunks\\/[A-Za-z0-9._~-]+\\.js$/;' +
+  // Iteration 49D: Next.js App Router route bundles live in NESTED
+  // subdirectories (`/_next/static/chunks/app/feed/page-*.js`,
+  // `/_next/static/chunks/pages/...`). Every path SEGMENT stays restricted to
+  // the safe chunk charset, and explicit `.`/`..` traversal segments are
+  // rejected even though `new URL` already normalizes them away.
+  'var chunkPath=/^\\/_next\\/static\\/chunks\\/(?:[A-Za-z0-9._~-]+\\/)*[A-Za-z0-9._~-]+\\.js$/;' +
+  'var chunkTraversal=/(^|\\/)\\.\\.?(\\/|$)/;' +
   'var loaded={};' +
   'try{' +
   'var scripts=document.scripts||[];' +
@@ -1596,7 +1675,10 @@ const ICON_BOOST_JS_BODY: string =
   'var abs="";' +
   'try{abs=new URL(String(raw),location.href).href;}catch(e){return;}' +
   'if(abs.indexOf(chunkPrefix)!==0){return;}' +
-  'if(!chunkPath.test(abs.substring(origin.length))){return;}' +
+  'var path=abs.substring(origin.length);' +
+  // Explicit traversal rejection (defense in depth on top of URL normalize).
+  'if(chunkTraversal.test(path)){return;}' +
+  'if(!chunkPath.test(path)){return;}' +
   'if(loaded[abs]||seen[abs]){return;}' +
   'seen[abs]=true;urls.push(abs);' +
   '}catch(e){}};' +
@@ -1614,7 +1696,7 @@ const ICON_BOOST_JS_BODY: string =
   'var text=el.textContent||"";' +
   'if(text.indexOf("/_next/static/chunks/")<0){continue;}' +
   'if(text.indexOf("__NEXT_DATA__")<0&&text.indexOf("self.__next_f")<0){continue;}' +
-  'var re=/\\/_next\\/static\\/chunks\\/[A-Za-z0-9._~-]+\\.js/g;var match;' +
+  'var re=/\\/_next\\/static\\/chunks\\/(?:[A-Za-z0-9._~-]+\\/)*[A-Za-z0-9._~-]+\\.js/g;var match;' +
   'while((match=re.exec(text))&&urls.length<' + NEXT_CHUNK_PREWARM_MAX.toString() + '){' +
   'consider(match[0]);}' +
   '}' +
