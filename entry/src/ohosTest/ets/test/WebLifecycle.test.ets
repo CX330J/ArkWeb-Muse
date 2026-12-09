@@ -322,11 +322,17 @@ export default function webLifecycleTest() {
         expect(ICON_BOOST_JS.includes('if(st&&!st.filter)')).assertFalse();
       });
 
-      it('runsZeroColdDisplayListResetsAndPublishesCleanCounters', 0, () => {
-        // No cold-load/observer/click/route display:none -> offsetHeight
-        // -> restore reflow survives.
+      it('runsOnePrivateDisplayListRecordAndPublishesCleanCounters', 0, () => {
+        // Iteration 44A: the ONLY display-list reset is the forced record on
+        // our OWN private #__museNavGlyphHold container (d), never a page
+        // node: display:none -> offsetHeight -> block exactly once.
+        expect(ICON_BOOST_JS.includes(
+          'd.style.display="none";void d.offsetHeight;d.style.display="block";'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.indexOf('offsetHeight') ===
+          ICON_BOOST_JS.lastIndexOf('offsetHeight')).assertTrue();
+        // No page-node display resets or style writes survive.
         expect(ICON_BOOST_JS.includes('["style"].display="none"')).assertFalse();
-        expect(ICON_BOOST_JS.includes('offsetHeight')).assertFalse();
         expect(ICON_BOOST_JS.includes('batch[k].display')).assertFalse();
         expect(ICON_BOOST_JS.includes('svgSignature')).assertFalse();
         expect(ICON_BOOST_JS.includes('readSvgSig')).assertFalse();
@@ -403,6 +409,37 @@ export default function webLifecycleTest() {
         // Strict 3,500 ms per-mount failsafe even when the live icons never
         // return; it HIDES the layer without disarming the cold window.
         expect(ICON_BOOST_JS.includes('ft=setTimeout(hideOverlay,HMAX);')).assertTrue();
+        // Iteration 44A: ANY live count below the saved clone count mounts
+        // ONLY the missing slots (partial dropout included).
+        expect(ICON_BOOST_JS.includes(
+          'if(shots&&shots.length>=HMIN&&n<shots.length){mountMissing(ic);}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var mountMissing=function(liveIcons)')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'lim=Math.max(shot.w,shot.h)*0.75')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(!covered){missing.push(shot);sel.push(i);}'))
+          .assertTrue();
+        // Half-faded and display:none icons count as collapsed.
+        expect(ICON_BOOST_JS.includes('cs.display==="none"')).assertTrue();
+        expect(ICON_BOOST_JS.includes('Number(cs.opacity)<0.5')).assertTrue();
+        // Our private clones carry an explicit safe-raster filter and the
+        // overlay forces exactly one display-list record on itself.
+        expect(ICON_BOOST_JS.includes('g.style.filter="opacity(0.999)";')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'd.style.display="none";void d.offsetHeight;d.style.display="block";'))
+          .assertTrue();
+        // Internal SVG ids are prefix-rewritten (never stripped) so masks,
+        // clips, gradients and <use> references survive the clone.
+        expect(ICON_BOOST_JS.includes('var MGHP="__mgh_";')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var prefixIds=function(root,idx)')).assertTrue();
+        expect(ICON_BOOST_JS.includes('nodes[i].setAttribute("id",pre+old);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var rewriteRef=function(el,oldId,pre)')).assertTrue();
+        expect(ICON_BOOST_JS.includes('n.removeAttribute("id")')).assertFalse();
+        // <defs>/<mask>/<clipPath>/<pattern>/<symbol> descendants are never
+        // repainted by the computed-style copy.
+        expect(ICON_BOOST_JS.includes('var DEFTAGS="defs,mask,clippath,pattern,symbol";'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('if(inDefs(ok[k],src)||inDefs(dk[k],dst)){continue;}'))
+          .assertTrue();
         // Iteration 42A live-proof counters (numeric only).
         expect(NAV_HOLD_SHOTS_WINDOW_KEY).assertEqual('__museNavHoldShots');
         expect(NAV_HOLD_MOUNTS_WINDOW_KEY).assertEqual('__museNavHoldMounts');

@@ -904,8 +904,14 @@ export default function webPerformanceTest() {
         expect(ICON_BOOST_JS.includes('dirtySvgs')).assertFalse();
         expect(ICON_BOOST_JS.includes('coldLoadDone')).assertFalse();
         expect(ICON_BOOST_JS.includes('routeSawSvgChange')).assertFalse();
+        // Iteration 44A: no page-node display reset survives; the only
+        // offsetHeight read is the private overlay's single forced record.
         expect(ICON_BOOST_JS.includes('["style"].display="none"')).assertFalse();
-        expect(ICON_BOOST_JS.includes('offsetHeight')).assertFalse();
+        expect(ICON_BOOST_JS.includes(
+          'd.style.display="none";void d.offsetHeight;d.style.display="block";'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.indexOf('offsetHeight') ===
+          ICON_BOOST_JS.lastIndexOf('offsetHeight')).assertTrue();
         // The perf probe still receives clean numeric counters.
         expect(ICON_BOOST_JS.includes('window.__museSvgNudgedCount=0;')).assertTrue();
       });
@@ -1091,7 +1097,17 @@ export default function webPerformanceTest() {
       });
 
       it('mountsOneNonInteractiveOverlayAtSavedPixels', 0, () => {
-        expect(ICON_BOOST_JS.includes('if(n<=1&&shots&&shots.length>=HMIN){mount();}')).assertTrue();
+        // Iteration 44A: ANY live drop below the saved clone count (partial
+        // 6 -> 2 included) mounts only the missing slots.
+        expect(ICON_BOOST_JS.includes(
+          'if(shots&&shots.length>=HMIN&&n<shots.length){mountMissing(ic);}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var mountMissing=function(liveIcons)')).assertTrue();
+        // A saved slot is covered only by a live icon near its center.
+        expect(ICON_BOOST_JS.includes('lim=Math.max(shot.w,shot.h)*0.75')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(Math.sqrt(dx*dx+dy*dy)<=lim){covered=true;}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(!covered){missing.push(shot);sel.push(i);}'))
+          .assertTrue();
         expect(ICON_BOOST_JS.includes('d.setAttribute("aria-hidden","true");')).assertTrue();
         // Iteration 42A: explicit 100vw/100vh, NO `contain: strict`.
         expect(ICON_BOOST_JS.includes(
@@ -1107,21 +1123,48 @@ export default function webPerformanceTest() {
         expect(ICON_BOOST_JS.includes('g.style.width=sh.w+"px";g.style.height=sh.h+"px";'))
           .assertTrue();
         expect(ICON_BOOST_JS.includes('document.documentElement||document.body')).assertTrue();
+        // Iteration 44A: private safe-raster filter on each clone + ONE
+        // forced display-list record on our own container only.
+        expect(ICON_BOOST_JS.includes('g.style.filter="opacity(0.999)";')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'd.style.display="none";void d.offsetHeight;d.style.display="block";'))
+          .assertTrue();
         // Live-proof mount counter (numeric only).
         expect(ICON_BOOST_JS.includes(NAV_HOLD_MOUNTS_WINDOW_KEY + ')||0)+1;'))
           .assertTrue();
       });
 
-      it('clonesOnlySvgsWithIdsAndHandlersStripped', 0, () => {
-        expect(ICON_BOOST_JS.includes('var c=s.cloneNode(true);clean(c);copyPaint(s,c);'))
+      it('clonesSvgsWithPrefixRewrittenIdsAndHandlersStripped', 0, () => {
+        expect(ICON_BOOST_JS.includes(
+          'var c=s.cloneNode(true);clean(c);copyPaint(s,c);prefixIds(c,i);'))
           .assertTrue();
-        expect(ICON_BOOST_JS.includes('n.removeAttribute("id")')).assertTrue();
+        // Iteration 44A: ids are NOT deleted; they are uniquely prefixed and
+        // every url(#id)/href="#id" reference is rewritten to match.
+        expect(ICON_BOOST_JS.includes('n.removeAttribute("id")')).assertFalse();
+        expect(ICON_BOOST_JS.includes('var MGHP="__mgh_";')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var prefixIds=function(root,idx)')).assertTrue();
+        expect(ICON_BOOST_JS.includes('nodes[i].setAttribute("id",pre+old);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var rewriteRef=function(el,oldId,pre)')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          '["clip-path","mask","fill","stroke","filter","style"]')).assertTrue();
+        expect(ICON_BOOST_JS.includes('"url(#"+oldId+")"')).assertTrue();
+        expect(ICON_BOOST_JS.includes('["href","xlink:href"]')).assertTrue();
         expect(ICON_BOOST_JS.includes('if(/^on/i.test(')).assertTrue();
-        // Computed paint is copied onto the svg AND each vector child.
+        // Computed paint is copied onto the svg AND each vector child, but
+        // never onto <defs>/<mask>/<clipPath>/<pattern>/<symbol> descendants.
         expect(ICON_BOOST_JS.includes(
           'VEC="path,circle,rect,line,polyline,polygon"')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'DEFTAGS="defs,mask,clippath,pattern,symbol"')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(inDefs(ok[k],src)||inDefs(dk[k],dst)){continue;}'))
+          .assertTrue();
         expect(ICON_BOOST_JS.includes('dst.style.color=cs.color;')).assertTrue();
         expect(ICON_BOOST_JS.includes('dk[k].style.fill=ocs.fill;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('dk[k].style.fillRule=ocs.fillRule;')).assertTrue();
+        // Computed url(#...) paint is never copied onto the clone (it would
+        // re-introduce the live id after prefixIds rewrote it).
+        expect(ICON_BOOST_JS.includes(
+          'if(ocs.fill&&String(ocs.fill).indexOf("url(")<0)')).assertTrue();
         // The live page is never mutated: no dataset/style writes on svgs.
         expect(ICON_BOOST_JS.includes('svg.dataset')).assertFalse();
         expect(ICON_BOOST_JS.includes('svg["style"]')).assertFalse();
@@ -1132,9 +1175,11 @@ export default function webPerformanceTest() {
           'if(icons.length>=HMIN&&(!best||icons.length>best.length))')).assertTrue();
         expect(ICON_BOOST_JS.includes('if(!ir||ir.width<GMIN||ir.height<GMIN)')).assertTrue();
         expect(ICON_BOOST_JS.includes('nr.top>vh*0.55&&nr.width>vw*0.65')).assertTrue();
-        // CSS-hidden icons count as collapsed.
+        // CSS-hidden and half-faded icons count as collapsed.
         expect(ICON_BOOST_JS.includes(
           'cs.visibility==="hidden"||cs.opacity==="0"')).assertTrue();
+        expect(ICON_BOOST_JS.includes('cs.display==="none"')).assertTrue();
+        expect(ICON_BOOST_JS.includes('Number(cs.opacity)<0.5')).assertTrue();
         // Live icons return: HIDE the overlay IMMEDIATELY (before any
         // snapshot work) but stay armed for the next collapse.
         expect(ICON_BOOST_JS.includes('if(ov){hideOverlay();}')).assertTrue();

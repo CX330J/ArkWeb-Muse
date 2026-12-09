@@ -22,13 +22,22 @@
  *  - ONE non-mutating `#__museNavGlyphHold` overlay may be mounted during a
  *    <= 20 s cold-start window: when the bottom `<nav>` (`rect.top >
  *    innerHeight*0.55`, `rect.width > innerWidth*0.65`) shows `>= 5` visible
- *    (`>= 12 px`, not CSS-hidden) `<svg>` icons, their deep clones plus exact
- *    viewport rectangles are snapshotted; if hydration collapses the live
- *    count to `<= 1`, the clones are placed over the empty circles until the
- *    live icons return (Iteration 42A: HIDE the layer but STAY ARMED, so a
- *    second collapse is still covered) or a 3,500 ms per-mount failsafe
- *    hides the layer. Only the 20 s deadline or `document.hidden`
- *    permanently disarms and disconnects the observer.
+ *    (`>= 12 px`, not CSS-hidden, computed opacity `>= 0.5`) `<svg>` icons,
+ *    their deep clones plus exact viewport rectangles are snapshotted; if
+ *    hydration drops ANY slot (`n < shots.length`, including a PARTIAL
+ *    dropout like 6 → 2), only the clones whose saved center has no live
+ *    full-opacity icon nearby are placed over the empty/faded circles, so
+ *    surviving glyphs are never double-drawn (Iteration 44A). The layer is
+ *    hidden as soon as every live icon is back (Iteration 42A: HIDE the layer
+ *    but STAY ARMED, so a second collapse is still covered) or after a
+ *    3,500 ms per-mount failsafe. Only the 20 s deadline or
+ *    `document.hidden` permanently disarms and disconnects the observer.
+ *    Cloned SVGs keep their internal `<defs>`/`<mask>`/`<clipPath>` ids
+ *    (rewritten to unique `__mgh_<idx>_<id>` names, never stripped) and
+ *    `<defs>`/`<mask>`/`<clipPath>` descendants are never repainted, so
+ *    masked/clipped icons survive the clone. Each clone also carries
+ *    `filter: opacity(0.999)` and the private overlay performs one
+ *    synchronous display-list record on itself (never on live page nodes).
  *  - Meta CDN preconnects are deferred to `load + 1000 ms` (iter38a §2.2:
  *    zero `static` / `scontent` requests are needed for first paint), and
  *    the regional `scontent-*.fbcdn.net` learner starts in the same pass.
@@ -864,23 +873,43 @@ export const NAV_HOLD_MOUNTS_WINDOW_KEY: string = '__museNavHoldMounts';
  *      looks for a bottom `<nav>` (`rect.top > innerHeight * 0.55 &&
  *      rect.width > innerWidth * 0.65`, iter38a: `navy=669 navh=81` on a
  *      1280×800 viewport) containing `>= NAV_GLYPH_HOLD_MIN_ICONS` visible
- *      `<svg>` icons (each `>= NAV_GLYPH_MIN_ICON_PX` square). Those icons
- *      are deep-cloned (`cloneNode(true)`), the clones copy the computed
- *      `color` / `fill` / `stroke` / `opacity` of the originals, every `id`
- *      and `on*` attribute is stripped from the clone subtree (no duplicate
- *      ids, no handlers), and their exact viewport `(left, top, width,
- *      height)` rectangles are stored. The LIVE page nodes are only READ
+ *      `<svg>` icons (each `>= NAV_GLYPH_MIN_ICON_PX` square, computed
+ *      `display` not `none`, `visibility` not `hidden` and computed
+ *      `opacity >= 0.5`). Those icons are deep-cloned (`cloneNode(true)`),
+ *      the clones copy the computed `color` / `fill` / `stroke` /
+ *      `strokeWidth` / `strokeLinecap` / `strokeLinejoin` / `fillRule` /
+ *      `clipRule` / `opacity` of the originals, every `on*` attribute is
+ *      stripped from the clone subtree, and their exact viewport
+ *      `(left, top, width, height)` rectangles are stored. Iteration 44A:
+ *      internal SVG ids are NOT deleted any more — every `id="X"` inside
+ *      clone `idx` is rewritten to `id="__mgh_<idx>_X"` and every matching
+ *      `url(#X)` in `clip-path` / `mask` / `fill` / `stroke` / `filter` /
+ *      `style` plus `#X` in `href` / `xlink:href` is rewritten too, keeping
+ *      the DOM duplicate-id-free while masks/clips/gradients stay intact.
+ *      Paint is never copied onto nodes inside `defs` / `mask` / `clipPath`
+ *      / `pattern` / `symbol`. The LIVE page nodes are only READ
  *      (`getBoundingClientRect` / `getComputedStyle` / `cloneNode`).
- *    - When the live count collapses to `<= 1` (the SSR → skeleton
- *      teardown), ONE fixed non-interactive overlay (`position:fixed;
- *      left:0; top:0; width:100vw; height:100vh; overflow:hidden;
- *      pointer-events:none; z-index:2147483646;`, `aria-hidden="true"`) is
- *      appended to `document.documentElement` and the cloned glyphs are
- *      placed at their exact saved pixels over the empty circles.
+ *    - Iteration 44A: whenever the live count DROPS below the saved clone
+ *      count (`n < shots.length`, including the partial 6 → 2 dropout), the
+ *      missing clones are mounted per slot: a saved clone is placed only
+ *      when no currently-visible full-opacity live icon lies within
+ *      `max(width, height) * 0.75` px of its saved center, so surviving
+ *      glyphs are never double-drawn. ONE fixed non-interactive overlay
+ *      (`position:fixed; left:0; top:0; width:100vw; height:100vh;
+ *      overflow:hidden; pointer-events:none; z-index:2147483646;`,
+ *      `aria-hidden="true"`) is appended to `document.documentElement` and
+ *      the missing cloned glyphs are placed at their exact saved pixels over
+ *      the empty/faded circles. Each private clone carries
+ *      `filter: opacity(0.999)` and the overlay container performs exactly
+ *      ONE synchronous display-list record (`display:none` →
+ *      `offsetHeight` → `display:block`) immediately after it is appended;
+ *      both actions touch ONLY our own overlay subtree.
  *    - Iteration 42A: when the live nav shows `>= 5` visible icons again the
  *      overlay is HIDDEN immediately but the window STAYS ARMED, so a second
  *      hydration collapse inside the cold window is covered too (live-proof
- *      runs 6/7 saw two collapses). Only the NAV_GLYPH_HOLD_ARM_WINDOW_MS
+ *      runs 6/7 saw two collapses). Iteration 44A mounts only the missing
+ *      slots when the count exceeds 1 but is still below the snapshot (e.g.
+ *      5 of 6 live). Only the NAV_GLYPH_HOLD_ARM_WINDOW_MS
  *      deadline or `document.hidden` disarms permanently. A `>= 40 px`
  *      viewport height change (viewport meta / IME / orientation) hides the
  *      layer, drops the stale snapshot, and keeps the window armed so the
@@ -1034,7 +1063,7 @@ const ICON_BOOST_JS_BODY: string =
   'var HMAX=' + NAV_GLYPH_HOLD_MAX_MS.toString() + ';' +
   'var HWIN=' + NAV_GLYPH_HOLD_ARM_WINDOW_MS.toString() + ';' +
   'var GMIN=' + NAV_GLYPH_MIN_ICON_PX.toString() + ';' +
-  'var armed=false,shots=null,ov=null,mo=null,ft=0,wt=0,rh=0;' +
+  'var armed=false,shots=null,ov=null,mo=null,ft=0,wt=0,rh=0,ovSlots=null;' +
   // Iteration 42A: hideOverlay() tears the layer down but KEEPS the cold
   // window armed, so a second hydration collapse is still covered. Only
   // disarm() ends the window (20 s deadline / document.hidden). The first
@@ -1042,7 +1071,7 @@ const ICON_BOOST_JS_BODY: string =
   'var hideOverlay=function(){try{' +
   'if(ft){clearTimeout(ft);ft=0;}' +
   'if(ov&&ov.parentNode){ov.parentNode.removeChild(ov);}' +
-  'ov=null;' +
+  'ov=null;ovSlots=null;' +
   '}catch(e){}};' +
   'var disarm=function(){try{' +
   'hideOverlay();' +
@@ -1054,7 +1083,7 @@ const ICON_BOOST_JS_BODY: string =
   'var findIcons=function(){try{' +
   'var vw=window.innerWidth||0,vh=window.innerHeight||0;' +
   'if(vw<=0||vh<=0||!document.querySelectorAll){return null;}' +
-  'var navs=document.querySelectorAll("nav"),best=null;' +
+  'var navs=document.querySelectorAll("nav"),best=null,vis=null;' +
   'for(var n=0;n<navs.length;n++){' +
   'var nr=navs[n].getBoundingClientRect?navs[n].getBoundingClientRect():null;' +
   'if(!nr||!(nr.top>vh*0.55&&nr.width>vw*0.65)){continue;}' +
@@ -1065,17 +1094,24 @@ const ICON_BOOST_JS_BODY: string =
   'if(!ir||ir.width<GMIN||ir.height<GMIN){continue;}' +
   // Iteration 42A: a CSS-hidden icon counts as collapsed, exactly like a
   // 0x0 display:none rect. getComputedStyle only READS page nodes.
+  // Iteration 44A: a HALF-FADED icon (computed opacity < 0.5, e.g. the
+  // 0.15 hydration fade) also counts as collapsed, and an SVG at
+  // display:none is skipped even when its client rect is non-zero.
   'var cs=window.getComputedStyle?window.getComputedStyle(el):null;' +
-  'if(cs&&(cs.visibility==="hidden"||cs.opacity==="0")){continue;}' +
+  'if(cs&&(cs.display==="none"||cs.visibility==="hidden"||cs.opacity==="0")){continue;}' +
+  'if(cs&&cs.opacity&&Number(cs.opacity)<0.5){continue;}' +
   'icons.push(el);' +
   '}' +
+  // Iteration 44A: remember the best bottom nav even when fewer than HMIN
+  // icons survive, so a PARTIAL dropout (6 -> 2) can still be matched per
+  // saved slot instead of being ignored.
+  'if(!vis||icons.length>vis.length){vis=icons;}' +
   'if(icons.length>=HMIN&&(!best||icons.length>best.length)){best=icons;}' +
   '}' +
-  'return best;' +
+  'return best||vis;' +
   '}catch(e){return null;}};' +
   'var clean=function(n){try{' +
   'if(n.removeAttribute){' +
-  'try{if(n.id){n.removeAttribute("id");}}catch(e){}' +
   'var at=n.attributes,drop=[],i;' +
   'if(at){' +
   'for(i=0;i<at.length;i++){if(/^on/i.test(String((at[i]&&at[i].name)||""))){drop.push(at[i].name);}}' +
@@ -1085,29 +1121,100 @@ const ICON_BOOST_JS_BODY: string =
   'var kids=n.childNodes||[];' +
   'for(var k=0;k<kids.length;k++){clean(kids[k]);}' +
   '}catch(e){}};' +
+  // Iteration 44A: a cloned <svg> may legitimately reference its own
+  // <defs>/<mask>/<clipPath>/<linearGradient> content. Internal ids are
+  // therefore NOT stripped any more: every id inside clone `idx` is
+  // rewritten to `__mgh_<idx>_<id>` and every url(#id) / href="#id"
+  // reference is rewritten to match. The DOM stays duplicate-id-free
+  // while masks, clips and gradients keep working. Handler attributes
+  // are still stripped by clean().
+  'var MGHP="__mgh_";' +
+  'var rewriteRef=function(el,oldId,pre){try{' +
+  'if(!el.getAttribute||!el.setAttribute){return;}' +
+  'var names=["clip-path","mask","fill","stroke","filter","style"];' +
+  'for(var a=0;a<names.length;a++){' +
+  'var v=el.getAttribute(names[a]);' +
+  'if(!v){continue;}' +
+  'v=String(v);' +
+  'if(v.indexOf("#"+oldId)<0){continue;}' +
+  'v=v.split("url(#"+oldId+")").join("url(#"+pre+oldId+")");' +
+  // CSSOM serializes computed url() values with quotes; rewrite both quote
+  // styles too so an inline style copied from getComputedStyle keeps
+  // pointing at the prefixed clone-internal id.
+  'v=v.split("url(\\"#"+oldId+"\\")").join("url(\\"#"+pre+oldId+"\\")");' +
+  'v=v.split("url(\'#"+oldId+"\')").join("url(\'#"+pre+oldId+"\')");' +
+  'if(v!==String(el.getAttribute(names[a]))){el.setAttribute(names[a],v);}' +
+  '}' +
+  'var hs=["href","xlink:href"];' +
+  'for(var h=0;h<hs.length;h++){' +
+  'var hv=el.getAttribute(hs[h]);' +
+  'if(hv&&String(hv)==="#"+oldId){el.setAttribute(hs[h],"#"+pre+oldId);}' +
+  '}' +
+  '}catch(e){}};' +
+  'var prefixIds=function(root,idx){try{' +
+  'var pre=MGHP+idx+"_";' +
+  'var nodes=[],i;' +
+  'if(root.getAttribute&&root.getAttribute("id")){nodes.push(root);}' +
+  'var q=root.querySelectorAll?root.querySelectorAll("[id]"):[];' +
+  'for(i=0;i<q.length;i++){nodes.push(q[i]);}' +
+  'if(!nodes.length){return;}' +
+  'var olds=[];' +
+  'for(i=0;i<nodes.length;i++){' +
+  'var old=String(nodes[i].getAttribute("id")||"");' +
+  'if(!old||olds.indexOf(old)>=0){continue;}' +
+  'olds.push(old);' +
+  'nodes[i].setAttribute("id",pre+old);' +
+  '}' +
+  'var all=[root];' +
+  'var sub=root.querySelectorAll?root.querySelectorAll("*"):[];' +
+  'for(i=0;i<sub.length;i++){all.push(sub[i]);}' +
+  'for(i=0;i<all.length;i++){' +
+  'for(var m=0;m<olds.length;m++){rewriteRef(all[i],olds[m],pre);}' +
+  '}' +
+  '}catch(e){}};' +
   // Iteration 42A: computed paint is copied onto BOTH the cloned <svg> and
   // each matching child vector element. Tailwind `currentColor` and
   // per-path stroke/fill otherwise inherit from the LIVE tree, so a
   // detached clone would render black/transparent.
   'var VEC="path,circle,rect,line,polyline,polygon";' +
+  // Iteration 44A: never copy paint onto <defs>/<mask>/<clipPath>/
+  // <pattern>/<symbol> descendants — a computed black fill copied onto a
+  // <mask> child would erase the masked glyph.
+  'var DEFTAGS="defs,mask,clippath,pattern,symbol";' +
+  'var inDefs=function(n,root){try{' +
+  'var p=n.parentNode;' +
+  'while(p&&p!==root){' +
+  'var nm=String(p.nodeName||"").toLowerCase();' +
+  'if(DEFTAGS.indexOf(nm)>=0){return true;}' +
+  'p=p.parentNode;' +
+  '}' +
+  '}catch(e){}' +
+  'return false;};' +
   'var copyPaint=function(src,dst){try{' +
   'var cs=window.getComputedStyle?window.getComputedStyle(src):null;' +
   'if(!cs){return;}' +
   'if(dst.style){' +
   'if(cs.color){dst.style.color=cs.color;}' +
-  'if(cs.fill){dst.style.fill=cs.fill;}' +
-  'if(cs.stroke){dst.style.stroke=cs.stroke;}' +
+  // Iteration 44A: never copy a computed url(#...) paint reference onto the
+  // clone — it would re-introduce the LIVE id after prefixIds rewrote it.
+  'if(cs.fill&&String(cs.fill).indexOf("url(")<0){dst.style.fill=cs.fill;}' +
+  'if(cs.stroke&&String(cs.stroke).indexOf("url(")<0){dst.style.stroke=cs.stroke;}' +
   'if(cs.strokeWidth){dst.style.strokeWidth=cs.strokeWidth;}' +
   'if(cs.opacity){dst.style.opacity=cs.opacity;}' +
   '}' +
   'var ok=src.querySelectorAll?src.querySelectorAll(VEC):[];' +
   'var dk=dst.querySelectorAll?dst.querySelectorAll(VEC):[];' +
   'for(var k=0;k<ok.length&&k<dk.length;k++){' +
+  'if(inDefs(ok[k],src)||inDefs(dk[k],dst)){continue;}' +
   'var ocs=window.getComputedStyle?window.getComputedStyle(ok[k]):null;' +
   'if(!ocs||!dk[k].style){continue;}' +
-  'if(ocs.fill){dk[k].style.fill=ocs.fill;}' +
-  'if(ocs.stroke){dk[k].style.stroke=ocs.stroke;}' +
+  'if(ocs.fill&&String(ocs.fill).indexOf("url(")<0){dk[k].style.fill=ocs.fill;}' +
+  'if(ocs.stroke&&String(ocs.stroke).indexOf("url(")<0){dk[k].style.stroke=ocs.stroke;}' +
   'if(ocs.strokeWidth){dk[k].style.strokeWidth=ocs.strokeWidth;}' +
+  'if(ocs.strokeLinecap){dk[k].style.strokeLinecap=ocs.strokeLinecap;}' +
+  'if(ocs.strokeLinejoin){dk[k].style.strokeLinejoin=ocs.strokeLinejoin;}' +
+  'if(ocs.fillRule){dk[k].style.fillRule=ocs.fillRule;}' +
+  'if(ocs.clipRule){dk[k].style.clipRule=ocs.clipRule;}' +
   'if(ocs.opacity){dk[k].style.opacity=ocs.opacity;}' +
   '}' +
   '}catch(e){}};' +
@@ -1116,30 +1223,63 @@ const ICON_BOOST_JS_BODY: string =
   'for(var i=0;i<icons.length;i++){' +
   'var s=icons[i],r=s.getBoundingClientRect?s.getBoundingClientRect():null;' +
   'if(!r||r.width<GMIN||r.height<GMIN||!s.cloneNode){continue;}' +
-  'var c=s.cloneNode(true);clean(c);copyPaint(s,c);' +
+  // Paint is copied first so prefixIds() can rewrite any url(#id) reference
+  // the computed-style copy may have serialized into the clone.
+  'var c=s.cloneNode(true);clean(c);copyPaint(s,c);prefixIds(c,i);' +
   'out.push({n:c,l:r.left,t:r.top,w:r.width,h:r.height});' +
   '}' +
   'return out.length>=HMIN?out:null;' +
   '}catch(e){return null;}};' +
-  'var mount=function(){try{' +
-  'if(ov||document.hidden||!shots||shots.length<HMIN){return;}' +
+  // Iteration 44A: per-slot mount. A saved clone is rendered ONLY when no
+  // currently-visible full-opacity live icon lies within max(w,h)*0.75 px
+  // of its saved center, so surviving slots are never double-drawn and a
+  // PARTIAL dropout (e.g. 6 -> 2) mounts exactly the missing glyphs.
+  'var mountMissing=function(liveIcons){try{' +
+  'if(document.hidden||!shots||shots.length<HMIN){return;}' +
   'var root=document.documentElement||document.body;' +
   'if(!root){return;}' +
+  'var liv=liveIcons||[],missing=[],sel=[],i,j;' +
+  'for(i=0;i<shots.length;i++){' +
+  'var shot=shots[i];' +
+  'var cx=shot.l+shot.w/2,cy=shot.t+shot.h/2,lim=Math.max(shot.w,shot.h)*0.75,covered=false;' +
+  'for(j=0;j<liv.length&&!covered;j++){' +
+  'var lr=liv[j].getBoundingClientRect?liv[j].getBoundingClientRect():null;' +
+  'if(!lr){continue;}' +
+  'var dx=(lr.left+lr.width/2)-cx,dy=(lr.top+lr.height/2)-cy;' +
+  'if(Math.sqrt(dx*dx+dy*dy)<=lim){covered=true;}' +
+  '}' +
+  'if(!covered){missing.push(shot);sel.push(i);}' +
+  '}' +
+  'if(!missing.length){if(ov){hideOverlay();}return;}' +
+  // Same missing set already on screen: keep the existing layer untouched.
+  'if(ov&&ovSlots&&ovSlots.length===sel.length){' +
+  'var same=true;' +
+  'for(i=0;i<sel.length;i++){if(ovSlots[i]!==sel[i]){same=false;break;}}' +
+  'if(same){return;}' +
+  '}' +
+  'hideOverlay();' +
   'var d=document.createElement("div");' +
   'd.id=HOLD_ID;d.setAttribute("aria-hidden","true");' +
   'var st=d.style;' +
   'st.position="fixed";st.left="0";st.top="0";' +
   'st.width="100vw";st.height="100vh";' +
   'st.pointerEvents="none";st.zIndex="2147483646";st.overflow="hidden";' +
-  'for(var i=0;i<shots.length;i++){' +
-  'var sh=shots[i],g=sh.n;' +
+  'for(i=0;i<missing.length;i++){' +
+  'var g=missing[i].n,sh=missing[i];' +
   'if(g&&g.style){' +
   'g.style.position="absolute";g.style.left=sh.l+"px";g.style.top=sh.t+"px";' +
   'g.style.width=sh.w+"px";g.style.height=sh.h+"px";g.style.pointerEvents="none";' +
+  // Iteration 44A: our private clones sit on Skia's safe offscreen raster
+  // path explicitly; the page-wide CSS shield only covers live nodes.
+  'g.style.filter="opacity(0.999)";' +
   '}' +
   'd.appendChild(g);' +
   '}' +
-  'root.appendChild(d);ov=d;' +
+  'root.appendChild(d);ov=d;ovSlots=sel;' +
+  // Iteration 44A: force exactly ONE synchronous display-list record on OUR
+  // private overlay only (display:none -> offsetHeight -> block). Live
+  // page nodes are never touched, so page SVGs keep zero forced reads.
+  'd.style.display="none";void d.offsetHeight;d.style.display="block";' +
   'window.' + NAV_HOLD_MOUNTS_WINDOW_KEY + '=(Number(window.' +
   NAV_HOLD_MOUNTS_WINDOW_KEY + ')||0)+1;' +
   'ft=setTimeout(hideOverlay,HMAX);' +
@@ -1151,24 +1291,28 @@ const ICON_BOOST_JS_BODY: string =
   // observer batches snapshot once (only while shots is null) and then
   // reuse the stored clones. A live recovery HIDES the overlay but keeps
   // the window armed, so a later hydration teardown is still covered.
+  // Iteration 44A: ANY live count below the saved clone count (partial
+  // dropout included) routes to mountMissing().
   'var checkHold=function(refresh){try{' +
   'if(!armed){return;}' +
   'if(document.hidden){disarm();return;}' +
   'var ic=findIcons(),n=ic?ic.length:0;' +
   'if(n>=HMIN){' +
-  // Live icons are back: hide an active hold IMMEDIATELY, before any
-  // snapshot work, but stay armed for the next collapse.
-  'if(ov){hideOverlay();}' +
   'if(shots===null||refresh===true){' +
   'var s=snap(ic);' +
   'if(s){shots=s;' +
   'try{window.' + SVG_TOTAL_WINDOW_KEY + '=document.querySelectorAll?' +
   'document.querySelectorAll("svg").length:n;}catch(e){}}' +
   '}' +
+  // A full recovery (n >= shots.length) hides the layer immediately; a
+  // partial one (e.g. 5 of 6 live) mounts only the missing slots.
+  'if(shots&&shots.length>=HMIN&&n<shots.length){mountMissing(ic);}' +
+  'else if(ov){hideOverlay();}' +
   'try{window.' + NAV_HOLD_SHOTS_WINDOW_KEY + '=shots?shots.length:0;}catch(e){}' +
   'return;' +
   '}' +
-  'if(n<=1&&shots&&shots.length>=HMIN){mount();}' +
+  'if(shots&&shots.length>=HMIN&&n<shots.length){mountMissing(ic);}' +
+  'try{window.' + NAV_HOLD_SHOTS_WINDOW_KEY + '=shots?shots.length:0;}catch(e){}' +
   '}catch(e){}};' +
   'var prime=function(){try{' +
   'window.' + SVG_TOTAL_WINDOW_KEY + '=document.querySelectorAll?' +
