@@ -957,6 +957,11 @@ export struct MuseWebHostPanel {
             ? this.coordinator.getStartupTimeline() : null,
           proxyGateStatusText: this.ui.proxyGateStatusText,
           proxyGateError: this.ui.proxyGateError,
+          // Iter 40B: a mid-load pipelined route switch (dead remembered
+          // route → verified replacement) lets a still-stuck initial load
+          // reload immediately instead of waiting out the 15 s timeout.
+          pipelinedSwitchTick: this.ui.proxySnapshot.pipelinedSwitchTick !== undefined
+            ? this.ui.proxySnapshot.pipelinedSwitchTick : 0,
           onRetryProxyGate: (): void => {
             this.coordinator?.retryProxyGate();
           },

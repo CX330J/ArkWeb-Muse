@@ -291,6 +291,22 @@ export interface ProxySnapshot {
   verifiedExitReady?: boolean;
   /** Human-readable reason the gate is still closed (empty when ready). */
   gateReason?: string;
+  /**
+   * Monotonic counter of pipelined-background-verification MID-LOAD route
+   * switches (Iter 40B).
+   *
+   * A pipelined cold boot opens the gate on the remembered slot-0 route while
+   * a gentle background probe re-verifies it. When that probe fails and the
+   * escalated verified race selects a DIFFERENT replacement, this counter
+   * increments — BEFORE the selection publish — so `MuseWebHost` can tear
+   * down an initial page load that is still stuck on the dead route and
+   * immediately reload over the freshly verified replacement, instead of
+   * waiting out ArkWeb's 15 s `NetworkTransactionTimeout`.
+   *
+   * Additive and optional so every existing `ProxySnapshot` builder / fixture
+   * stays source compatible; consumers treat `undefined` as `0`.
+   */
+  pipelinedSwitchTick?: number;
 }
 
 /**

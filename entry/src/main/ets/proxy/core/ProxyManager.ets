@@ -400,6 +400,21 @@ const STARTUP_PROBE_CONCURRENCY: number = 4;
  */
 const STARTUP_PROBE_TIMEOUT_MS: number = 5500;
 /**
+ * Pipelined boot background-verification head start (ms), Iter 40B.
+ *
+ * The remembered slot-0 route opened the fail-closed gate, so ArkWeb is
+ * already dialing its primary `https://muse.ai` document over the SAME 2-hop
+ * exit. Sending the background verification probe at the exact same instant
+ * used to interleave a second cold 2-hop TLS handshake with the page load and
+ * trigger `SSLSocketHandshakeFailed (ERR_CONNECTION_CLOSED)` /
+ * `NetworkTransactionTimeout` storms (live probe report §1.2/§2.2). The
+ * background probe now waits this clean head start, giving the primary
+ * document TLS+HTTP/2 connection 100 % exclusive priority during cold start.
+ * Generation-checked after the wait, so a disable / restart / mode switch
+ * during the window can never fire a stale probe.
+ */
+export const PIPELINED_BG_VERIFY_HEADSTART_MS: number = 350;
+/**
  * ONE verified NEAR chain is enough to open the fail-closed gate. Waiting for
  * a second success used to add a full slow-probe window to every boot even
  * when the winner answered in ~300 ms.
@@ -1813,6 +1828,20 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private bootStartedAtMs: number = 0;
   private fastGateOpenAtMs: number = -1;
+  /**
+   * Iter 40B: monotonic count of pipelined-background-verification MID-LOAD
+   * route switches. Exposed on `ProxySnapshot.pipelinedSwitchTick` so the web
+   * host can tear down an initial load still stuck on a dead remembered route
+   * the moment a verified replacement is selected.
+   */
+  private pipelinedRouteSwitchTick: number = 0;
+  /**
+   * Iter 40B: the remembered slot-0 route the pipelined background pass is
+   * currently re-verifying ('' outside that pass). `runAutoSelectInternal`
+   * bumps `pipelinedRouteSwitchTick` when an ESCALATED verified pick selects
+   * a DIFFERENT node, i.e. the stuck initial load has a healthy replacement.
+   */
+  private pipelinedExpectedNode: string = '';
   /**
    * User-tapped transit that must stay inside the chained build even when it
    * is outside the normal 60-slot pool (temporary preferred override).
@@ -4511,31 +4540,92 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
-   * Background half of the pipelined fast gate (iter35a).
+   * Background half of the pipelined fast gate (iter35a, gentled in Iter 40B).
    *
    * `tryPipelinedRememberedBoot()` opened the ArkWeb gate on the persisted
-   * last-good route; this runs the SAME bounded verified race the synchronous
-   * boot would have run, while the first page load is already in flight:
-   *  - success: `runAutoSelectInternal` has already re-selected, persisted
-   *    and published (switching to a VERIFIED replacement when the remembered
-   *    route turned out dead), so the gate stays open and the post-boot
-   *    dead-slot self-heal is scheduled exactly like the synchronous path;
-   *  - failure: FAIL CLOSED — close the gate (`verifiedExitReady = false`),
-   *    publish ERROR with the exact synchronous-path reason and let the kill
-   *    switch stop/blank the web host. Never direct, never a 1-hop chain.
+   * last-good route and ArkWeb is already dialing its primary `muse.ai`
+   * document over the SAME 2-hop exit. The live probe report (iter38a §1.2 /
+   * §2.2) proved that a simultaneous background probe burst interleaves a
+   * second cold 2-hop TLS handshake with that document load and produces
+   * `ERR_CONNECTION_CLOSED` + `NetworkTransactionTimeout` storms costing
+   * 5.8–6.9 s per cold start. This pass is therefore GENTLE:
+   *
+   *  1. wait `PIPELINED_BG_VERIFY_HEADSTART_MS` so the primary document
+   *     TLS+HTTP/2 connection gets exclusive priority (a disable / restart /
+   *     mode switch during the wait bumps the generation and cancels here);
+   *  2. probe ONLY `expectedNode` (the route the gate is already open on) —
+   *     ONE probe, never a 4-way burst, so no redundant 2-hop dials run while
+   *     the page loads;
+   *  3. fast path (`delay > 0`): the remembered route is healthy — update
+   *     `activeDelayMs`, record the healthy sticky state + `lastGoodNodes`,
+   *     publish WITHOUT the redundant `PUT /proxies/<group>` (avoiding an
+   *     unnecessary connection reset) and schedule the post-boot self-heal;
+   *  4. escalation (probe failed / timed out): demote the dead remembered
+   *     route immediately, then run the SAME bounded verified race the
+   *     synchronous boot would have run. A verified DIFFERENT winner bumps
+   *     `pipelinedSwitchTick` inside `runAutoSelectInternal` (before its
+   *     publish) so the web host can reload a still-stuck initial load over
+   *     the fresh route; if EVERY candidate fails the gate closes fail-closed
+   *     exactly like the synchronous path (never direct, never a 1-hop chain).
+   *
+   * Every step re-checks the lifecycle generation, so a disable / restart /
+   * mode switch can never let a stale probe or decision outlive its boot.
    */
   private async verifyPipelinedBootInBackground(generation: number,
     expectedNode: string): Promise<void> {
     try {
+      // 1) Clean head start for ArkWeb's primary document TLS handshake.
+      await ProxyManagerImpl.sleep(PIPELINED_BG_VERIFY_HEADSTART_MS);
+      if (generation !== this.lifecycleGeneration ||
+        this.state !== ProxyRuntimeState.RUNNING) {
+        return;
+      }
+      // 2) ONE gentle slot-0 probe over the already-open route.
+      const delay: number = await this.probeDelay(expectedNode, PRIMARY_PROBE_URL,
+        STARTUP_PROBE_TIMEOUT_MS);
+      if (generation !== this.lifecycleGeneration ||
+        this.state !== ProxyRuntimeState.RUNNING) {
+        return;
+      }
+      if (delay > 0) {
+        // 3) FAST PATH: the remembered route answered. No PUT — the route is
+        //    already selected; re-applying it would only reset connections.
+        this.stickyHealth.observeActive(expectedNode, this.tierForName(expectedNode));
+        this.stickyHealth.recordProbe(expectedNode, delay);
+        this.snapshot.activeNode = expectedNode;
+        this.snapshot.activeDelayMs = delay;
+        this.snapshot.verifiedExitReady = true;
+        this.snapshot.gateReason = '';
+        this.persistStickyState(true);
+        // The boot plan cache was kept for THIS pass; the fast path never
+        // needs it, so drop it — a later `verifyAndSelectInitialExit` must
+        // rebuild the plan from the then-live groups instead of reusing a
+        // stale boot-time topology.
+        this.bootPlanCache = null;
+        this.publish(ProxyRuntimeState.RUNNING);
+        this.schedulePostBootPoolReplenish(generation);
+        // Numeric-only marker: never a node name, URL or secret.
+        this.logInfo('pipelined bg slot0 ok delay=' + delay.toString() + 'ms');
+        return;
+      }
+      // 4) ESCALATION: the remembered slot-0 route failed its live probe.
+      //    Record the failure so it is demoted/evicted from `lastGoodNodes[0]`
+      //    right away (a dead route must never keep a fast-pack slot) and
+      //    mark the expected winner so a DIFFERENT verified pick ticks. A
+      //    controller-offline result (-2) is NOT a node verdict: `recordProbe`
+      //    ignores it and no UI timeout is recorded for it.
+      this.stickyHealth.recordProbe(expectedNode, delay);
+      if (delay !== STICKY_PROBE_OFFLINE) {
+        this.recordMeasuredDelay(expectedNode, -1);
+      }
+      this.logInfo('pipelined bg slot0 failed; escalating');
+      this.pipelinedExpectedNode = expectedNode;
       const verified: boolean = await this.verifyAndSelectInitialExit(generation);
       if (generation !== this.lifecycleGeneration ||
         this.state !== ProxyRuntimeState.RUNNING) {
         return;
       }
       if (verified) {
-        if (this.snapshot.activeNode !== expectedNode) {
-          this.logInfo('pipelined boot switched dead remembered route to verified replacement');
-        }
         // The gate is OPEN on a freshly VERIFIED route: self-heal the dead
         // pool slots the race just confirmed, exactly like the sync path.
         this.schedulePostBootPoolReplenish(generation);
@@ -4549,11 +4639,27 @@ export class ProxyManagerImpl implements IProxyManager {
       this.publish(ProxyRuntimeState.ERROR);
       this.logError('pipelined boot background verification failed; closing gate');
     } finally {
+      // The pass owns the expected-node marker only while it runs.
+      this.pipelinedExpectedNode = '';
       // The fast gate returned while `busy` was still held; once this
       // background pass has released `autoSelecting`, a deferred pool-change /
       // automation evaluation can finally drain.
       this.schedulePendingLifecycleDrain();
     }
+  }
+
+  /**
+   * Iter 40B: bump the monotonic mid-load route-switch counter carried on
+   * `ProxySnapshot.pipelinedSwitchTick`. Called BEFORE the selection publish
+   * so the snapshot that carries the replacement `activeNode` also carries
+   * the switch signal the web host reloads on.
+   */
+  private bumpPipelinedRouteSwitchTick(): void {
+    this.pipelinedRouteSwitchTick++;
+    this.snapshot.pipelinedSwitchTick = this.pipelinedRouteSwitchTick;
+    // Numeric-only marker: never a node name, URL or secret.
+    this.logInfo('pipelined bg route switched tick=' +
+      this.pipelinedRouteSwitchTick.toString());
   }
 
   /**
@@ -5001,6 +5107,16 @@ export class ProxyManagerImpl implements IProxyManager {
         return false;
       }
       this.snapshot.activeNode = bestName;
+      // Iter 40B: a pipelined boot's ESCALATED race selecting a DIFFERENT
+      // verified replacement means the initial page load is stuck on the dead
+      // remembered route. Bump the tick BEFORE the publish below so the very
+      // snapshot that carries the new `activeNode` also carries the switch
+      // signal the web host reloads on. The sync boot path and manual
+      // auto-select keep `pipelinedExpectedNode === ''` and never tick.
+      if (initial && this.pipelinedExpectedNode.length > 0 &&
+        bestName !== this.pipelinedExpectedNode) {
+        this.bumpPipelinedRouteSwitchTick();
+      }
       this.snapshot.activeDelayMs = bestDelay > 0 ? bestDelay : 0;
       let frontName: string = bestName;
       if (this.mode === ProxyMode.CHAINED) {
@@ -6159,7 +6275,8 @@ export class ProxyManagerImpl implements IProxyManager {
       },
       lastError: '',
       verifiedExitReady: false,
-      gateReason: ''
+      gateReason: '',
+      pipelinedSwitchTick: 0
     };
   }
 

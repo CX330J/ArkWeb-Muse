@@ -408,7 +408,8 @@ function buildDefaultProxySnapshot(): ProxySnapshot {
     attribution: attribution,
     lastError: '',
     verifiedExitReady: false,
-    gateReason: ''
+    gateReason: '',
+    pipelinedSwitchTick: 0
   };
   return snapshot;
 }
@@ -607,7 +608,11 @@ function copyProxySnapshot(source: ProxySnapshot): ProxySnapshot {
     attribution: source.attribution,
     lastError: source.lastError,
     verifiedExitReady: source.verifiedExitReady === true,
-    gateReason: source.gateReason !== undefined ? source.gateReason : ''
+    gateReason: source.gateReason !== undefined ? source.gateReason : '',
+    // Iter 40B: carry the monotonic pipelined route-switch tick through every
+    // copy so the web host's @Watch sees an advancing value (undefined → 0).
+    pipelinedSwitchTick: source.pipelinedSwitchTick !== undefined
+      ? source.pipelinedSwitchTick : 0
   };
   return copy;
 }

@@ -42,11 +42,19 @@
  *   get the cover until FCP; Muse→Muse loads only run the thin top bar.
  * - Iteration 32C: a gate-open navigation (`loadGateTarget()` / the deferred
  *   render recovery / `loadInitialUrl()`) is issued BEFORE any prewarm
- *   socket. The lean post-gate CDN warm-up then runs 450 ms later on a
- *   cancellable timer guarded by `proxyGateReady && gateOpenEpoch === epoch`,
- *   so a gate close / unmount before the delay opens ZERO sockets. The old
- *   synchronous 22-socket `prepareForPageLoad` herd starved `onPageBegin`
- *   by 1.9–5.7 s on every cold start (Iteration 32C profiling).
+ *   socket, and the lean post-gate CDN warm-up runs on a cancellable timer
+ *   guarded by `proxyGateReady && gateOpenEpoch === epoch`, so a gate close /
+ *   unmount before the delay opens ZERO sockets. The old synchronous
+ *   22-socket `prepareForPageLoad` herd starved `onPageBegin` by 1.9–5.7 s
+ *   on every cold start (Iteration 32C profiling).
+ * - Iteration 40B: the warm-up timer is armed ONLY from the first post-paint
+ *   callback (`onFirstContentfulPaint` / `onPageEnd`), never at gate open /
+ *   controller attach. Live waterfall profiling (iter38a §1.2/§2.2) proved
+ *   the old `loadUrl + 450 ms` arming put 10 cold TLS sockets on the same
+ *   2-hop exit while the initial document was still handshaking, producing
+ *   `ERR_CONNECTION_CLOSED` / `NetworkTransactionTimeout` stalls of
+ *   5.8–6.9 s. A pipelined background route-switch tick additionally reloads
+ *   a STILL-STUCK initial load over the verified replacement immediately.
  *
  * Iteration 13C additions (every symbol re-verified in the installed
  * API 26 SDK `.d.ts` before use):
@@ -356,23 +364,83 @@ export function shouldPrefetchMuseUrl(rawUrl: string, proxyGateReady: boolean,
 }
 
 /**
- * Pure fail-closed admission policy for the deferred post-gate prewarm timer
- * (Iteration 32C).
+ * Pure fail-closed admission policy for the deferred post-paint prewarm timer
+ * (Iteration 32C; re-anchored after first paint in Iteration 40B).
  *
- * The host issues the primary navigation FIRST and arms a cancellable
- * `POST_GATE_PREWARM_DEFER_MS` (450 ms) timer for the lean secondary-origin
- * warm-up. When the timer fires it may only run while BOTH invariants still
- * hold:
+ * The host issues the primary navigation FIRST and — only once the initial
+ * document reported its first contentful paint / page end — arms a
+ * cancellable `POST_GATE_PREWARM_DEFER_MS` (450 ms) timer for the lean
+ * secondary-origin warm-up. When the timer fires it may only run while BOTH
+ * invariants still hold:
  *   - the proxy gate is still open (`proxyGateReady`), so no prewarm socket
  *     can ever leave outside the verified tunnel;
  *   - the gate-open epoch is unchanged, so a close → reopen cycle (or a
  *     remount) cancels the previous window's warm-up instead of replaying it.
  * A gate close / unmount before the delay elapses therefore opens ZERO
- * prewarm sockets (100 % fail-closed).
+ * prewarm sockets (100 % fail-closed). Kept exported with identical
+ * behavior — `WebLifecycle.test.ets` / `WebPerformanceTest.test.ets` pin it.
  */
 export function shouldRunDeferredPostGatePrewarm(proxyGateReady: boolean,
   currentEpoch: number, scheduledEpoch: number): boolean {
   return proxyGateReady && currentEpoch === scheduledEpoch;
+}
+
+/**
+ * Pure admission policy for the POST-PAINT secondary-origin prewarm
+ * (Iteration 40B).
+ *
+ * Live waterfall profiling (iter38a §1.2 / §2.2) proved that arming the lean
+ * 10-socket `prewarmPostGateOrigins()` pass at `loadUrl + 450 ms` — while the
+ * initial document was still performing its cold 2-hop TLS handshake —
+ * produced `SSLSocketHandshakeFailed (ERR_CONNECTION_CLOSED)` bursts and
+ * `NetworkTransactionTimeout` stalls of 5.8–6.9 s, even though ZERO
+ * `auth` / `static` / `content` requests are needed for first paint (97–99 %
+ * of resources already come from the HTTP disk cache). The warm-up is
+ * therefore armed ONLY after the first `onFirstContentfulPaint` or
+ * `onPageEnd` — the primary document connection is established by then, so
+ * the secondary-origin sockets no longer compete with it.
+ *
+ * Invariants:
+ *   - the fail-closed gate must still be OPEN (no direct prewarm socket);
+ *   - `currentEpoch` must be a real gate-open epoch (> 0);
+ *   - each gate-open epoch warms AT MOST ONCE (`lastWarmedEpoch`), so FCP
+ *     and `onPageEnd` firing back-to-back never double-warm — while a NEW
+ *     gate-open epoch (close → reopen / remount) re-arms normally.
+ */
+export function shouldSchedulePostPaintPrewarm(proxyGateReady: boolean,
+  currentEpoch: number, lastWarmedEpoch: number): boolean {
+  return proxyGateReady && currentEpoch > 0 && currentEpoch !== lastWarmedEpoch;
+}
+
+/**
+ * Pure fail-closed reload policy for a pipelined mid-load route switch
+ * (Iteration 40B).
+ *
+ * `ProxyManager` opens the fail-closed gate on the remembered slot-0 route
+ * and re-verifies it gently in the background. When that route dies, the
+ * escalated verified race selects a replacement and bumps
+ * `ProxySnapshot.pipelinedSwitchTick`. ArkWeb's initial `loadUrl` is then
+ * still stuck on the dead route and would only surface its error after the
+ * full 15 s `NetworkTransactionTimeout` — this predicate lets the host tear
+ * it down and reload over the freshly verified replacement immediately.
+ *
+ * Reload ONLY while the initial load is genuinely still in flight:
+ *   - the switch tick actually advanced (`next > prev`, never on a stale or
+ *     repeated parent render);
+ *   - the proxy gate is open (the replacement route is verified);
+ *   - the controller is attached (a detached one cannot reload);
+ *   - the FIRST document never completed (`!firstLoadCompleted`) and the
+ *     host is still loading (`isLoading`) — a rendered/settled page must
+ *     NEVER be reloaded out from under the user by a background race.
+ */
+export function shouldReloadStuckInitialLoadOnRouteSwitch(prevSwitchTick: number,
+  nextSwitchTick: number, proxyGateReady: boolean, controllerAttached: boolean,
+  firstLoadCompleted: boolean, isLoading: boolean): boolean {
+  return nextSwitchTick > prevSwitchTick
+    && proxyGateReady
+    && controllerAttached
+    && !firstLoadCompleted
+    && isLoading;
 }
 
 /**
@@ -515,6 +583,17 @@ export struct MuseWebHost {
   @Prop pendingNavCommand: WebNavCommand = WebNavCommand.RELOAD;
   @Prop @Watch('onCommandTick') navCommandTick: number = 0;
 
+  /**
+   * Iter 40B: monotonic pipelined-background route-switch tick
+   * (`ProxySnapshot.pipelinedSwitchTick`). A change means the remembered
+   * slot-0 route died and a VERIFIED replacement is already selected; if the
+   * initial document is still stuck loading on the dead route the host tears
+   * it down and reloads over the replacement instead of waiting out ArkWeb's
+   * 15 s NetworkTransactionTimeout. Declared AFTER every navigation prop so
+   * the ordering-sensitive command sync above is untouched.
+   */
+  @Prop @Watch('onPipelinedSwitchTick') pipelinedSwitchTick: number = 0;
+
   /** Parent callbacks — permissions / file chooser / new window / menu UI. */
   onControllerReady?: (controller: webview.WebviewController) => void;
   onLoadStateChange?: (state: WebLoadState) => void;
@@ -597,11 +676,25 @@ export struct MuseWebHost {
   /** Pending renderer-exit backoff reload timer. */
   private reloadTimerId: number = -1;
   /**
-   * Pending deferred post-gate prewarm timer (Iteration 32C). Cancelled on
-   * unmount and the instant `proxyGateReady` flips false, so the lean CDN
-   * warm-up can never open a socket after the gate closes.
+   * Pending deferred post-paint prewarm timer (Iteration 32C; anchored to
+   * first paint / page end in Iteration 40B). Cancelled on unmount and the
+   * instant `proxyGateReady` flips false, so the lean CDN warm-up can never
+   * open a socket after the gate closes.
    */
   private postGatePrewarmTimerId: number = -1;
+  /**
+   * Iteration 40B: gate-open epoch whose secondary-origin warm-up was already
+   * ARMED. Set at schedule time (not at fire time) so FCP + `onPageEnd` firing
+   * back-to-back arms exactly ONE pass per epoch; a close → reopen / remount
+   * allocates a fresh epoch and re-arms normally.
+   */
+  private postGatePrewarmArmedEpoch: number = -1;
+  /**
+   * Iteration 40B: last observed `pipelinedSwitchTick`. The @Watch compares
+   * against it so only a genuinely ADVANCING tick can trigger the stuck-load
+   * reload (a repeated parent render with an unchanged tick never can).
+   */
+  private lastPipelinedSwitchTick: number = 0;
 
   /**
    * Iter 39 Blankless session (generation-guarded get-before-load /
@@ -650,14 +743,17 @@ export struct MuseWebHost {
     // Preconnect ONLY once the proxy gate is confirmed: a prewarm while the
     // gate is closed would open a direct socket to muse.ai and leak the IP.
     // A mount while the gate is already open is a NEW epoch, so a remount
-    // re-warms; ordinary state publishes never do. Iteration 32C: the warm-up
-    // is DEFERRED behind the primary navigation (onControllerAttached →
-    // loadInitialUrl), never fired synchronously from the mount.
+    // can still warm later; ordinary state publishes never do. Iteration 40B:
+    // the warm-up is anchored to the POST-PAINT callbacks (first FCP /
+    // onPageEnd), never armed here or on gate open — the initial document
+    // must own the freshly verified 2-hop exit exclusively until it paints.
     if (this.proxyGateReady) {
       const epoch: number = beginPostGatePrewarmEpoch();
       this.gateOpenEpoch = epoch;
-      this.schedulePostGatePrewarm(epoch);
     }
+    // A tick already carried over from a previous mount is history, not a
+    // live route switch: seed the watch baseline so it can never reload.
+    this.lastPipelinedSwitchTick = this.pipelinedSwitchTick;
     this.notifyBridge.onNotify = (title: string, body: string, tag: string): void => {
       if (this.onWebNotificationCallback) {
         this.onWebNotificationCallback(title, body, tag);
@@ -687,17 +783,35 @@ export struct MuseWebHost {
   }
 
   /**
-   * Arm the ONE deferred post-gate prewarm pass for `epoch` (Iteration 32C).
+   * Arm the ONE deferred POST-PAINT secondary-origin prewarm pass for the
+   * current gate-open epoch (Iteration 32C timer, re-anchored in 40B).
    *
-   * The primary navigation has already been issued when this is called, so
-   * the main document owns the freshly verified 2-hop chain for
-   * `POST_GATE_PREWARM_DEFER_MS` before any secondary-origin socket opens.
-   * Re-arming replaces the previous timer; the callback re-checks
-   * `shouldRunDeferredPostGatePrewarm` (gate still open + same epoch) and
-   * `disposed`, so a gate close, a newer gate-open window or a host unmount
-   * before the delay elapses opens ZERO prewarm sockets.
+   * Called ONLY from the first `onFirstContentfulPaint` / `onPageEnd` of the
+   * initial document: by then the primary `https://muse.ai` TLS + HTTP/2
+   * connection is established, so the lean 10-socket `prewarmPostGateOrigins`
+   * pass no longer competes with it for the freshly verified 2-hop exit (the
+   * old `loadUrl + 450 ms` arming produced the 5.8–6.9 s
+   * `ERR_CONNECTION_CLOSED` cold-start storm — iter38a §1.2 / §2.2).
+   *
+   * `shouldSchedulePostPaintPrewarm` admits the pass only while the gate is
+   * open and at most ONCE per gate-open epoch (FCP + `onPageEnd` both call
+   * here). The timer callback re-checks `shouldRunDeferredPostGatePrewarm`
+   * (gate still open + same epoch) and `disposed`, so a gate close, a newer
+   * gate-open window or a host unmount before the delay elapses opens ZERO
+   * prewarm sockets.
    */
-  private schedulePostGatePrewarm(epoch: number): void {
+  private schedulePostPaintPrewarm(): void {
+    if (this.disposed) {
+      return;
+    }
+    const epoch: number = this.gateOpenEpoch;
+    if (!shouldSchedulePostPaintPrewarm(this.proxyGateReady, epoch,
+      this.postGatePrewarmArmedEpoch)) {
+      return;
+    }
+    // Armed at schedule time: a second post-paint callback in this same
+    // epoch (FCP then onPageEnd) must not arm a second timer.
+    this.postGatePrewarmArmedEpoch = epoch;
     this.clearPostGatePrewarmTimer();
     this.postGatePrewarmTimerId = setTimeout(() => {
       this.postGatePrewarmTimerId = -1;
@@ -716,13 +830,14 @@ export struct MuseWebHost {
    *
    * Opening the gate (false → true): the primary navigation goes FIRST —
    * `loadGateTarget()` / the deferred render recovery — with ZERO prewarm
-   * sockets competing for the freshly verified proxy exit. Only then is a
-   * fresh gate-open epoch allocated and the LEAN post-gate CDN warm-up armed
-   * on a cancellable `POST_GATE_PREWARM_DEFER_MS` timer (Iteration 32C: the
-   * old synchronous 22-socket `prepareForPageLoad` herd starved the main
-   * document by 1.9–5.7 s on every cold start). The timer callback re-checks
-   * the gate and the epoch, so a gate close / remount before the delay
-   * elapses opens zero sockets.
+   * sockets competing for the freshly verified proxy exit. A fresh gate-open
+   * epoch is allocated, and the LEAN post-gate CDN warm-up is armed only
+   * later, from the first post-paint callback (FCP / `onPageEnd`): Iteration
+   * 40B restricts it to the moment the initial document connection is
+   * already established (the old `loadUrl + 450 ms` arming caused the
+   * 5.8–6.9 s `ERR_CONNECTION_CLOSED` cold-start storm). The timer callback
+   * re-checks the gate and the epoch, so a gate close / remount before the
+   * delay elapses opens zero sockets.
    *
    * Closing the gate (true → false): this is a REAL network kill switch
    * (P0-APP-2). Any pending prewarm timer is cancelled FIRST, then `stop()`
@@ -753,15 +868,19 @@ export struct MuseWebHost {
         }
       }
       // 2) Fresh epoch for THIS gate-open window (dedupe + cancellation).
-      const epoch: number = beginPostGatePrewarmEpoch();
-      this.gateOpenEpoch = epoch;
-      // 3) Lean secondary-origin warm-up 450 ms later, fail-closed guarded.
-      //    A gate close before then cancels it with ZERO sockets opened.
-      this.schedulePostGatePrewarm(epoch);
+      //    3) The lean secondary-origin warm-up is deliberately NOT armed
+      //    here (Iteration 40B): it waits for the first FCP / onPageEnd so
+      //    the initial document owns the freshly verified 2-hop exit with
+      //    100 % priority during its cold TLS+HTTP/2 handshake.
+      this.gateOpenEpoch = beginPostGatePrewarmEpoch();
       return;
     }
     // Kill switch first: a pending deferred prewarm must never survive it.
     this.clearPostGatePrewarmTimer();
+    // A closed gate invalidates this window's arm: the next open allocates a
+    // fresh epoch, and even a same-epoch re-arm (should never happen) is
+    // refused until the gate has really reopened.
+    this.postGatePrewarmArmedEpoch = -1;
     // Iter 39: a closed gate cancels any pending/in-flight Blankless enable
     // (generation bump, no cache clear — the kill switch is not a privacy
     // boundary). The frame may never be painted outside the verified tunnel.
@@ -784,6 +903,36 @@ export struct MuseWebHost {
         // Controller detached — the remount path reloads anyway.
       }
     }
+  }
+
+  /**
+   * Iteration 40B @Watch: the pipelined background verification replaced the
+   * dead remembered route with a verified one (`pipelinedSwitchTick`
+   * advanced). If — and ONLY if — the initial document is still stuck in
+   * flight on the dead route, tear it down and reload over the replacement
+   * immediately instead of waiting out ArkWeb's 15 s
+   * `NetworkTransactionTimeout`. A settled / painted page is never reloaded
+   * (see `shouldReloadStuckInitialLoadOnRouteSwitch`).
+   */
+  onPipelinedSwitchTick(): void {
+    if (this.disposed) {
+      return;
+    }
+    const previousTick: number = this.lastPipelinedSwitchTick;
+    this.lastPipelinedSwitchTick = this.pipelinedSwitchTick;
+    if (!shouldReloadStuckInitialLoadOnRouteSwitch(previousTick, this.pipelinedSwitchTick,
+      this.proxyGateReady, this.controllerAttached, this.firstLoadCompleted, this.isLoading)) {
+      return;
+    }
+    // Numeric-only marker: never a node name, URL or secret.
+    appLogger.info(TAG, 'pipelined route switch reload tick='
+      + this.pipelinedSwitchTick.toString());
+    try {
+      this.controller.stop();
+    } catch (err) {
+      // Controller detached / already idle — the reload below still runs.
+    }
+    this.loadGateTarget();
   }
 
   /** Per-controller back/forward cache sizing (after attach). */
@@ -1467,11 +1616,12 @@ export struct MuseWebHost {
               } else {
                 this.loadInitialUrl();
               }
-              // P2-17: NO synchronous prewarmMuseOrigins() here. The 450 ms
-              // deferred post-gate timer below already warms every origin;
-              // the old immediate call competed with this remount's primary
-              // navigation for the freshly verified proxy exit.
-              this.schedulePostGatePrewarm(this.gateOpenEpoch);
+              // P2-17 / Iteration 40B: NO prewarm of ANY kind here — no
+              // synchronous prewarmMuseOrigins(), no post-gate timer. The
+              // lean secondary-origin warm-up is armed from the first
+              // post-paint callback (FCP / onPageEnd) so the primary document
+              // keeps the freshly verified proxy exit exclusively during
+              // cold start.
             }
             if (this.onControllerReady) {
               this.onControllerReady(this.controller);
@@ -1586,6 +1736,10 @@ export struct MuseWebHost {
             this.retireStartupOverlay(StartupOverlayEvent.PAGE_END);
             this.firstLoadCompleted = true;
             this.recoveryPolicy.onSuccessfulPageEnd();
+            // Iteration 40B: the primary document finished — the one allowed
+            // secondary-origin warm-up of this gate-open epoch may now arm
+            // (at most once; FCP usually already armed it).
+            this.schedulePostPaintPrewarm();
             if (event.url && isMuseOrigin(event.url)) {
               this.lastRealUrl = event.url;
             }
@@ -1623,6 +1777,12 @@ export struct MuseWebHost {
             }
             this.perfTracker.markFirstContentfulPaint(event.firstContentfulPaintMs);
             this.logPerf();
+            // Iteration 40B: first real paint — the primary document's TLS +
+            // HTTP/2 connection is established, so the lean secondary-origin
+            // warm-up may arm (at most once per gate-open epoch). Never
+            // before this point: the old pre-FCP 10-socket burst caused the
+            // ERR_CONNECTION_CLOSED / NetworkTransactionTimeout storm.
+            this.schedulePostPaintPrewarm();
           })
           .onFirstMeaningfulPaint((event: FirstMeaningfulPaint) => {
             const metric: number | undefined = event.firstMeaningfulPaintTime;
