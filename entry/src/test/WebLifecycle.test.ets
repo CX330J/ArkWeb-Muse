@@ -52,6 +52,8 @@ import {
   NAV_GLYPH_HOLD_MIN_ICONS,
   NAV_GLYPH_HOLD_OVERLAY_ID,
   NAV_GLYPH_MIN_ICON_PX,
+  NAV_HYDRATION_HOLD_AFTER_LOAD_MS,
+  NAV_HYDRATION_HOLD_MAX_MS,
   NAV_SVG_MIN_PATH_LENGTH,
   NAV_HOLD_MOUNTS_WINDOW_KEY,
   NAV_HOLD_SHOTS_WINDOW_KEY,
@@ -281,6 +283,42 @@ export default function webLifecycleTest() {
         expect(sanitizeMusePerfLine(
           '[MUSE_PERF] tap=1 maxTap=2 taps=3\n[MUSE_PERF] tap=9 maxTap=9 taps=9'))
           .assertEqual('');
+      });
+
+      it('acceptsHydrationHoldCounters', 0, () => {
+        // Iteration 50: the 8-field line adds the numeric live-proof
+        // counters holds= (#__museNavGlyphHold mounts) and shots= (stored
+        // snapshot size). Both pass the exact-shape sanitizer.
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=42 broken=3 fcp=180 lcp=420 svgs=15 nudged=0 holds=1 shots=6'))
+          .assertEqual('imgs=42 broken=3 fcp=180 lcp=420 svgs=15 nudged=0 holds=1 shots=6');
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=0 broken=0 fcp=-1 lcp=-1 svgs=9 nudged=0 holds=0 shots=0'))
+          .assertEqual('imgs=0 broken=0 fcp=-1 lcp=-1 svgs=9 nudged=0 holds=0 shots=0');
+        // The 6-field extended shape stays valid WITHOUT the hold counters
+        // (backward compatible with any older probe build).
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=1 broken=0 fcp=1 lcp=1 svgs=2 nudged=0'))
+          .assertEqual('imgs=1 broken=0 fcp=1 lcp=1 svgs=2 nudged=0');
+      });
+
+      it('rejectsPartialOrNonNumericHoldPayloads', 0, () => {
+        // One extra field without the full holds=/shots= pair is rejected.
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=1 broken=0 fcp=1 lcp=1 svgs=2 nudged=0 holds=1'))
+          .assertEqual('');
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=1 broken=0 fcp=1 lcp=1 svgs=2 nudged=0 holds=x shots=6'))
+          .assertEqual('');
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=1 broken=0 fcp=1 lcp=1 svgs=2 nudged=0 holds=-1 shots=6'))
+          .assertEqual('');
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=1 broken=0 fcp=1 lcp=1 svgs=2 nudged=0 holds=1 shots=6 ' +
+            'https://muse.ai')).assertEqual('');
+        expect(sanitizeMusePerfLine(
+          '[MUSE_PERF] imgs=1 broken=0 fcp=1 lcp=1 svgs=2 nudged=0 holds=1 shots=6\n'))
+          .assertEqual('imgs=1 broken=0 fcp=1 lcp=1 svgs=2 nudged=0 holds=1 shots=6');
       });
 
       it('keepsExtendedLineUnderThe128CharCap', 0, () => {
@@ -570,6 +608,41 @@ export default function webLifecycleTest() {
         // CSS-hidden icons also count as collapsed.
         expect(ICON_BOOST_JS.includes(
           'cs.visibility==="hidden"||cs.opacity==="0"')).assertTrue();
+      });
+
+      it('addsTheIter50ProactiveHydrationBitmapHold', 0, () => {
+        // Iteration 50 (iter49a §A.2–A.7): the #F3F4F6 pill fade drops only
+        // the long-path nav glyphs while the DOM keeps n = 6 at opacity 1.
+        expect(NAV_HYDRATION_HOLD_AFTER_LOAD_MS).assertEqual(3800);
+        expect(NAV_HYDRATION_HOLD_MAX_MS).assertEqual(7000);
+        expect(ICON_BOOST_JS.includes('var HLOAD=' +
+          NAV_HYDRATION_HOLD_AFTER_LOAD_MS.toString() + ';')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var HCAP=' +
+          NAV_HYDRATION_HOLD_MAX_MS.toString() + ';')).assertTrue();
+        // Only long-path slots are held; every shot carries the tag.
+        expect(ICON_BOOST_JS.includes('out[out.length-1].long=hasLongPath(s);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(shots[i].long===true){sel.push(i);}')).assertTrue();
+        // Pre-decoded bitmap warm before mount.
+        expect(ICON_BOOST_JS.includes('var dp=img.decode();')).assertTrue();
+        expect(ICON_BOOST_JS.includes('dp.catch(function(){});')).assertTrue();
+        // Bounded teardown + instant user-intent cancel.
+        expect(ICON_BOOST_JS.includes('ht=setTimeout(endHydrationHold,HCAP);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('lt=setTimeout(endHydrationHold,HLOAD);')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'document.addEventListener("pointerdown",onNavIntent,{capture:true,passive:true});'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(nav&&withinNav(ev&&ev.target,nav)){endHydrationHold();}')).assertTrue();
+        // In-place re-sync during prime(); mountMissing() still takes over.
+        expect(ICON_BOOST_JS.includes(
+          'else if(hydrationHoldActive&&ovHydration){resyncHydrationHold(ic);}')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(shots&&shots.length>=HMIN&&n<shots.length){mountMissing(ic);}')).assertTrue();
+        // Path-level scanNavSvg() defence; still zero attribute observation.
+        expect(ICON_BOOST_JS.includes(
+          'if(!vp.__museNavSvgFixed&&withinNav(vp,nav)&&hasLongPath(vp)){queueNavSvg(vp);}'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes('attributeFilter')).assertFalse();
       });
 
       it('defersCdnPreconnectUntilAfterLoad', 0, () => {

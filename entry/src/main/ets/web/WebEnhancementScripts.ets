@@ -55,6 +55,31 @@
  *    zero-layout insertion (`rect.width === 0`) gets ONE 80 ms follow-up
  *    re-check, still at most one reset per node. No full-document scan and
  *    no reset ever runs twice on the same node.
+ *  - Iteration 50 closes the LAST residual ghost frames (iter49a §A.2–A.7:
+ *    7/54 with zero navigations). The pill fade is page-owned and the live
+ *    DOM keeps `n = 6` / opacity 1, so the childList observer and
+ *    `checkHold()` are structurally blind to the raster-only loss of the 4
+ *    long-path glyphs. As soon as `snap()` produces a snapshot, every shot
+ *    carries `long: hasLongPath(svg)` and its `<img>` bitmap is explicitly
+ *    pre-decoded (`img.decode()` warm, rejection swallowed), then a
+ *    PROACTIVE `#__museNavGlyphHold` mount covers ONLY the `long === true`
+ *    slots (Feed/Ideas/Goals/Library — never Chat/More) with those textures
+ *    while the live `<svg>` nodes are left completely untouched. Teardown:
+ *    one hard cap at NAV_HYDRATION_HOLD_MAX_MS (7,000 ms from mount) and,
+ *    once `load` fires, NAV_HYDRATION_HOLD_AFTER_LOAD_MS (3,800 ms after
+ *    load — whichever deadline is sooner), plus an INSTANT user-intent
+ *    cancel: a capture-phase passive `pointerdown`/`touchstart` on the
+ *    bottom nav ends the hold before the tap's active-state paints, so a
+ *    tab switch in the first seconds is never masked. `prime()` runs
+ *    re-sync the mounted `<img>` rects IN PLACE (a > 2 px l/t/w/h shift
+ *    updates the style only, keeping the decoded texture mounted) instead
+ *    of re-cloning. While the hold is active, `checkHold()` keeps the layer
+ *    when `n >= shots.length` and lets `mountMissing()` take over cleanly
+ *    on a real `n < shots.length` DOM removal. `scanNavSvg()` also queues
+ *    a newly inserted vector child's enclosing nav `<svg>` (path-level
+ *    hydration replacement), and `navProbe()` treats a vector node under a
+ *    `<nav>` as strong so the observer reaches that scan. Still ZERO
+ *    `attributeFilter` / attribute observation.
  *  - Meta CDN preconnects are deferred to `load + 1000 ms` (iter38a §2.2:
  *    zero `static` / `scontent` requests are needed for first paint), and
  *    the regional `scontent-*.fbcdn.net` learner starts in the same pass.
@@ -904,6 +929,26 @@ export const NAV_HOLD_MOUNTS_WINDOW_KEY: string = '__museNavHoldMounts';
  * `getBoundingClientRect` / `getComputedStyle` layout reads.
  */
 export const NAV_HOLD_NONNAV_COALESCE_MS: number = 120;
+/**
+ * Proactive cold-start hydration bitmap hold, post-`load` lifetime
+ * (Iteration 50, iter49a §A.2–A.7). Iter 49A proved the remaining 7/54 ghost
+ * frames are a page-owned hydration window: between SSR first paint and
+ * message-list mount muse.ai fades a #F3F4F6 pill behind the 6 bottom-nav
+ * buttons and ArkWeb Skia drops the LONG-path icons (Feed, Ideas, Goals,
+ * Library) to blank while the DOM keeps `n = 6` at opacity 1. The
+ * pre-decoded `<img>` data-URL bitmaps are immune to that raster drop, so
+ * they are mounted over ONLY the `long === true` slots as soon as the first
+ * snapshot exists. Once `load` fires (or when it already fired) the hold is
+ * released this many ms later — it covers the full ~1.1–2.5 s pill fade +
+ * message-list mount that follows `load` in the measured cold starts.
+ */
+export const NAV_HYDRATION_HOLD_AFTER_LOAD_MS: number = 3800;
+/**
+ * Hard cap (ms from mount) for the hydration hold even when `load` is slow:
+ * the hold can never outlive this deadline, so a page that never fires
+ * `load` still gets its layer torn down.
+ */
+export const NAV_HYDRATION_HOLD_MAX_MS: number = 7000;
 
 /**
  * Passive icon warm-up + broken-icon recovery + non-mutating nav-glyph
@@ -1125,6 +1170,13 @@ const ICON_BOOST_JS_BODY: string =
   'var HWIN=' + NAV_GLYPH_HOLD_ARM_WINDOW_MS.toString() + ';' +
   'var GMIN=' + NAV_GLYPH_MIN_ICON_PX.toString() + ';' +
   'var armed=false,shots=null,ov=null,mo=null,ft=0,wt=0,rh=0,ovSlots=null,holdTimer=0;' +
+  // Iteration 50: proactive hydration bitmap hold state. HLOAD releases the
+  // layer 3,800 ms after `load`; HCAP bounds it 7,000 ms from mount. The
+  // hold owns `ov`/`ovSlots` only while `ovHydration` is true, so a later
+  // mountMissing() layer is never torn down by the hold's timers.
+  'var HLOAD=' + NAV_HYDRATION_HOLD_AFTER_LOAD_MS.toString() + ';' +
+  'var HCAP=' + NAV_HYDRATION_HOLD_MAX_MS.toString() + ';' +
+  'var hydrationHoldActive=false,hydrationHoldDone=false,ovHydration=false,ht=0,lt=0,hMountedAt=0,hNav=null,hSlots=null,hImgs=null;' +
   // ---- Iteration 46A: 1-frame Skia reset for replaced bottom-nav <svg> ----
   // React hydration can swap the 6 bottom-<nav> <svg> nodes IN PLACE while
   // all 6 stay mounted (`n === 6`), leaving Skia's first paint of the long
@@ -1203,6 +1255,22 @@ const ICON_BOOST_JS_BODY: string =
   'var nm=String(node.nodeName||"").toLowerCase();' +
   // Never walk the whole document from a <html>/<body> replacement.
   'if(nm==="html"||nm==="body"){return;}' +
+  // Iteration 50 defence in depth: React hydration can replace a
+  // <path>/<circle>/<rect>/... child INSIDE an already-mounted bottom-nav
+  // <svg>. The added node is not an <svg> root, so walk up to the nearest
+  // enclosing <svg> inside the nav and queue THAT for the one-shot reset.
+  // `__museNavSvgFixed` keeps the one-reset-per-node guarantee.
+  'if(VEC.indexOf(nm)>=0){' +
+  'var vp=node.parentNode;' +
+  'while(vp&&vp!==nav){' +
+  'if(String(vp.nodeName||"").toLowerCase()==="svg"){' +
+  'if(!vp.__museNavSvgFixed&&withinNav(vp,nav)&&hasLongPath(vp)){queueNavSvg(vp);}' +
+  'break;' +
+  '}' +
+  'vp=vp.parentNode;' +
+  '}' +
+  'return;' +
+  '}' +
   'var list=[];' +
   'if(nm==="svg"){list.push(node);}' +
   'var sub=node.querySelectorAll?node.querySelectorAll("svg"):[];' +
@@ -1223,9 +1291,12 @@ const ICON_BOOST_JS_BODY: string =
   'var hideOverlay=function(){try{' +
   'if(ft){clearTimeout(ft);ft=0;}' +
   'if(ov&&ov.parentNode){ov.parentNode.removeChild(ov);}' +
-  'ov=null;ovSlots=null;' +
+  'ov=null;ovSlots=null;ovHydration=false;' +
   '}catch(e){}};' +
   'var disarm=function(){try{' +
+  // Iteration 50: permanent disarm also ends the hydration hold (timers +
+  // nav-intent listeners) before the generic overlay teardown.
+  'endHydrationHold();' +
   'hideOverlay();' +
   'if(wt){clearTimeout(wt);wt=0;}' +
   // Iteration 49D: drop any pending coalesced non-nav check on disarm.
@@ -1396,6 +1467,16 @@ const ICON_BOOST_JS_BODY: string =
   'img.setAttribute("width",String(sh.w));' +
   'img.setAttribute("height",String(sh.h));' +
   'img.src="data:image/svg+xml;charset=utf-8,"+encodeURIComponent(xml);' +
+  // Iteration 50: warm the GPU image decode NOW (the rejection is swallowed)
+  // so the proactive hydration hold never mounts an undecoded bitmap. A
+  // not-yet-decoded <img> would reproduce exactly the one-frame drop the
+  // hold exists to prevent.
+  'if(typeof img.decode==="function"){' +
+  'try{' +
+  'var dp=img.decode();' +
+  'if(dp&&typeof dp.catch==="function"){dp.catch(function(){});}' +
+  '}catch(e){}' +
+  '}' +
   'return img;' +
   '}catch(e){return null;}};' +
   'for(var i=0;i<icons.length;i++){' +
@@ -1407,6 +1488,10 @@ const ICON_BOOST_JS_BODY: string =
   'var sh={l:r.left,t:r.top,w:r.width,h:r.height};' +
   'var img=bitmap(c,sh);' +
   'out.push({n:img||c,l:sh.l,t:sh.t,w:sh.w,h:sh.h});' +
+  // Iteration 50: tag every shot with its long-path signature. Only tagged
+  // slots (Feed/Ideas/Goals/Library on muse.ai) are eligible for the
+  // proactive hydration hold; Chat/More keep their live rendering.
+  'out[out.length-1].long=hasLongPath(s);' +
   '}' +
   'return out.length>=HMIN?out:null;' +
   '}catch(e){return null;}};' +
@@ -1464,6 +1549,119 @@ const ICON_BOOST_JS_BODY: string =
   NAV_HOLD_MOUNTS_WINDOW_KEY + ')||0)+1;' +
   'ft=setTimeout(hideOverlay,HMAX);' +
   '}catch(e){}};' +
+  // ---- Iteration 50: proactive cold-start hydration bitmap hold ----
+  // Iter 49A (§A.2–A.7) proved the 7/54 residual ghost frames are a
+  // page-owned hydration window: between SSR first paint (f01) and the
+  // message-list mount (f05) muse.ai fades a #F3F4F6 pill behind the 6
+  // bottom-nav buttons and ArkWeb Skia drops the raster of the 4 LONG-path
+  // icons while the DOM keeps n = 6 at opacity 1. findIcons() still returns
+  // 6 visible rects and the childList-only observer never sees in-place
+  // hydration churn, so #__museNavGlyphHold never mounted. These functions
+  // mount the already-shipped PRE-DECODED <img> bitmaps over ONLY the
+  // `long === true` slots for the bounded hydration window, without ever
+  // hiding or mutating the live <svg> nodes.
+  //
+  // Instant user-intent cancel: a capture-phase passive pointerdown
+  // (touchstart fallback) on the bottom nav ends the hold BEFORE the tap's
+  // active-state paints, so tapping Feed/Ideas/Goals/Library during the
+  // first seconds can never be masked by a stale bitmap.
+  'var onNavIntent=function(ev){try{' +
+  'if(!hydrationHoldActive){return;}' +
+  'var nav=hNav||bottomNav();' +
+  'if(nav&&withinNav(ev&&ev.target,nav)){endHydrationHold();}' +
+  '}catch(e){}};' +
+  // Once `load` fires, release HLOAD ms later — unless the HCAP deadline
+  // (mount + 7,000 ms) already fires sooner; then the hard cap stays.
+  'var armLoadTimer=function(){try{' +
+  'if(!hydrationHoldActive){return;}' +
+  'var cap=hMountedAt+HCAP;' +
+  'var deadline=Date.now()+HLOAD;' +
+  'if(deadline>=cap){return;}' +
+  'if(ht){clearTimeout(ht);ht=0;}' +
+  'lt=setTimeout(endHydrationHold,HLOAD);' +
+  '}catch(e){}};' +
+  'var endHydrationHold=function(){try{' +
+  'if(!hydrationHoldActive){hydrationHoldDone=true;return;}' +
+  'hydrationHoldActive=false;hydrationHoldDone=true;' +
+  'if(ht){clearTimeout(ht);ht=0;}' +
+  'if(lt){clearTimeout(lt);lt=0;}' +
+  'try{document.removeEventListener("pointerdown",onNavIntent,true);}catch(e){}' +
+  'try{document.removeEventListener("touchstart",onNavIntent,true);}catch(e){}' +
+  'try{window.removeEventListener("load",armLoadTimer);}catch(e){}' +
+  // Only OUR hydration layer is removed here; a mountMissing() layer that
+  // took over a real DOM removal is left to its own 3,500 ms failsafe.
+  'if(ovHydration&&ov){hideOverlay();}' +
+  '}catch(e){}};' +
+  // In-place rect re-sync used by the one-shot prime() samples while the
+  // hold is mounted: match each held slot to its nearest live icon by
+  // horizontal center proximity and fix a > 2 px l/t/w/h shift by writing
+  // ONLY the <img> style — the pre-decoded GPU texture stays mounted, so
+  // no destroy/remount flicker is possible.
+  'var resyncHydrationHold=function(liveIcons){try{' +
+  'if(!hydrationHoldActive||!ovHydration||!ov||!shots||!hImgs||!liveIcons){return;}' +
+  'for(var i=0;i<hImgs.length;i++){' +
+  'var shot=shots[hSlots[i]],img=hImgs[i];' +
+  'if(!shot||!img||!img.style){continue;}' +
+  'var cx=shot.l+shot.w/2,lim=Math.max(shot.w,shot.h),best=null,bestDx=0;' +
+  'for(var j=0;j<liveIcons.length;j++){' +
+  'var lr=liveIcons[j].getBoundingClientRect?liveIcons[j].getBoundingClientRect():null;' +
+  'if(!lr||lr.width<GMIN||lr.height<GMIN){continue;}' +
+  'var dx=Math.abs(lr.left+lr.width/2-cx);' +
+  'if(dx>lim){continue;}' +
+  'if(best===null||dx<bestDx){best=lr;bestDx=dx;}' +
+  '}' +
+  'if(!best){continue;}' +
+  'if(Math.abs(best.left-shot.l)>2||Math.abs(best.top-shot.t)>2||' +
+  'Math.abs(best.width-shot.w)>2||Math.abs(best.height-shot.h)>2){' +
+  'shot.l=best.left;shot.t=best.top;shot.w=best.width;shot.h=best.height;' +
+  'img.style.left=shot.l+"px";img.style.top=shot.t+"px";' +
+  'img.style.width=shot.w+"px";img.style.height=shot.h+"px";' +
+  '}' +
+  '}' +
+  '}catch(e){}};' +
+  'var mountHydrationHold=function(){try{' +
+  'if(hydrationHoldActive||hydrationHoldDone){return;}' +
+  'if(document.hidden||!shots||shots.length<HMIN){return;}' +
+  'var root=document.documentElement||document.body;' +
+  'if(!root){return;}' +
+  'var sel=[],i;' +
+  // ONLY long-path slots (Feed/Ideas/Goals/Library): never Chat or More.
+  'for(i=0;i<shots.length;i++){if(shots[i].long===true){sel.push(i);}}' +
+  'if(!sel.length){hydrationHoldDone=true;return;}' +
+  'hideOverlay();' +
+  'var d=document.createElement("div");' +
+  'd.id=HOLD_ID;d.setAttribute("aria-hidden","true");' +
+  'var st=d.style;' +
+  'st.position="fixed";st.left="0";st.top="0";' +
+  'st.width="100vw";st.height="100vh";' +
+  'st.pointerEvents="none";st.zIndex="2147483646";st.overflow="hidden";' +
+  'st.background="transparent";' +
+  'var imgs=[];' +
+  'for(i=0;i<sel.length;i++){' +
+  'var shot=shots[sel[i]],g=shot.n;' +
+  'if(g&&g.style){' +
+  'g.style.position="absolute";g.style.left=shot.l+"px";g.style.top=shot.t+"px";' +
+  'g.style.width=shot.w+"px";g.style.height=shot.h+"px";g.style.pointerEvents="none";' +
+  'g.style.filter="opacity(0.999)";' +
+  '}' +
+  'd.appendChild(g);imgs.push(g);' +
+  '}' +
+  'root.appendChild(d);ov=d;ovSlots=sel;ovHydration=true;' +
+  'hSlots=sel;hImgs=imgs;' +
+  // The pre-decoded bitmaps need no forced display-list record: img.decode()
+  // already produced the GPU texture, and the offsetHeight contract stays at
+  // exactly the two owned sites (44A overlay record + 46A nav-svg reset).
+  'window.' + NAV_HOLD_MOUNTS_WINDOW_KEY + '=(Number(window.' +
+  NAV_HOLD_MOUNTS_WINDOW_KEY + ')||0)+1;' +
+  'hydrationHoldActive=true;hMountedAt=Date.now();hNav=bottomNav();' +
+  'if(hNav){' +
+  'document.addEventListener("pointerdown",onNavIntent,{capture:true,passive:true});' +
+  'document.addEventListener("touchstart",onNavIntent,{capture:true,passive:true});' +
+  '}' +
+  'ht=setTimeout(endHydrationHold,HCAP);' +
+  'if(document.readyState==="complete"){armLoadTimer();}' +
+  'else{window.addEventListener("load",armLoadTimer,{once:true});}' +
+  '}catch(e){}};' +
   // Iteration 42A hot-path guard: hydration fires childList records on
   // every React node churn during the cold window, so the >= 5 branch must
   // never re-clone per mutation. `refresh` is true ONLY for the four
@@ -1479,14 +1677,26 @@ const ICON_BOOST_JS_BODY: string =
   'var ic=findIcons(),n=ic?ic.length:0;' +
   'if(n>=HMIN){' +
   'if(shots===null||refresh===true){' +
+  // Iteration 50: while the hydration hold is mounted, a prime() sample
+  // must NOT re-clone or rebuild the layer; the in-place re-sync below
+  // updates the saved rects instead.
+  'if(!(hydrationHoldActive&&ovHydration&&ov)){' +
   'var s=snap(ic);' +
   'if(s){shots=s;' +
   'try{window.' + SVG_TOTAL_WINDOW_KEY + '=document.querySelectorAll?' +
   'document.querySelectorAll("svg").length:n;}catch(e){}}' +
   '}' +
+  '}' +
+  // Iteration 50: mount the proactive bitmap hold as soon as a snapshot
+  // exists (cold start only / visible document only; guarded internally).
+  'if(!hydrationHoldDone&&!hydrationHoldActive){mountHydrationHold();}' +
   // A full recovery (n >= shots.length) hides the layer immediately; a
   // partial one (e.g. 5 of 6 live) mounts only the missing slots.
+  // Iteration 50: a mounted hydration hold is KEPT at n >= shots.length
+  // (only its rects are re-synced); mountMissing() still takes over on a
+  // real DOM removal (n < shots.length).
   'if(shots&&shots.length>=HMIN&&n<shots.length){mountMissing(ic);}' +
+  'else if(hydrationHoldActive&&ovHydration){resyncHydrationHold(ic);}' +
   'else if(ov){hideOverlay();}' +
   'try{window.' + NAV_HOLD_SHOTS_WINDOW_KEY + '=shots?shots.length:0;}catch(e){}' +
   'return;' +
@@ -1510,6 +1720,11 @@ const ICON_BOOST_JS_BODY: string =
   'if(!node||node.nodeType!==1){return false;}' +
   'var nm=String(node.nodeName||"").toLowerCase();' +
   'if(nm==="nav"||nm==="svg"){return true;}' +
+  // Iteration 50: an added vector child under a <nav> is a path-level
+  // hydration replacement; take the strong path so scanNavSvg() can queue
+  // the enclosing <svg> for the one-shot reset. Ordinary content vectors
+  // (message icons etc.) have no <nav> ancestor and stay coalesced.
+  'if(VEC.indexOf(nm)>=0){try{if(node.closest&&node.closest("nav")){return true;}}catch(e){}}' +
   'if(node.querySelector){return !!node.querySelector("nav,svg");}' +
   '}catch(e){}' +
   'return false;};' +
@@ -1831,9 +2046,17 @@ const WEB_PERF_PROBE_JS_BODY: string =
   'svgs=readCount(window.' + SVG_TOTAL_WINDOW_KEY + ');' +
   'nudged=readCount(window.' + SVG_NUDGED_WINDOW_KEY + ');' +
   '}catch(e){}' +
+  // Iteration 50: hydration-hold proof. `holds` counts #__museNavGlyphHold
+  // mounts (>= 1 proves the proactive bitmap hold mounted during this cold
+  // start) and `shots` is the stored snapshot size (6 on muse.ai).
+  'var holds=0;var shots=0;' +
+  'try{' +
+  'holds=readCount(window.' + NAV_HOLD_MOUNTS_WINDOW_KEY + ');' +
+  'shots=readCount(window.' + NAV_HOLD_SHOTS_WINDOW_KEY + ');' +
+  '}catch(e){}' +
   'console.info("' + MUSE_PERF_LOG_PREFIX + 'imgs="+imgs+" broken="+broken+' +
   '" fcp="+Math.round(fcp)+" lcp="+Math.round(lcp)+' +
-  '" svgs="+svgs+" nudged="+nudged);' +
+  '" svgs="+svgs+" nudged="+nudged+" holds="+holds+" shots="+shots);' +
   '}catch(e){}};' +
   // Passive tap-to-next-rAF sampler. No DOM access, no layout read, no
   // idle timer: emission rides the same rAF that measured the sample and

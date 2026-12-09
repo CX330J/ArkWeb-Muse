@@ -137,6 +137,8 @@ import {
   NAV_GLYPH_HOLD_MIN_ICONS,
   NAV_GLYPH_HOLD_OVERLAY_ID,
   NAV_GLYPH_MIN_ICON_PX,
+  NAV_HYDRATION_HOLD_AFTER_LOAD_MS,
+  NAV_HYDRATION_HOLD_MAX_MS,
   NAV_HOLD_MOUNTS_WINDOW_KEY,
   NAV_HOLD_NONNAV_COALESCE_MS,
   NAV_HOLD_SHOTS_WINDOW_KEY,
@@ -1384,6 +1386,154 @@ export default function webPerformanceTest() {
         expect(SCROLL_PERF_JS.includes('getComputedStyle')).assertFalse();
         expect(SCROLL_PERF_JS.includes('offsetHeight')).assertFalse();
         expect(SCROLL_PERF_JS.includes('*{')).assertFalse();
+      });
+    });
+
+    // ---------- Iteration 50: proactive hydration bitmap hold ----------
+    // iter49a §A.2–A.7: the residual 7/54 ghost frames are the page-owned
+    // #F3F4F6 pill fade, which drops Skia's long-path raster while the DOM
+    // keeps n = 6 at opacity 1. The proactive hold mounts the pre-decoded
+    // <img> bitmaps over ONLY the long-path slots for the bounded hydration
+    // window, with instant nav-tap cancel and in-place rect re-sync.
+    describe('iter50HydrationBitmapHold', () => {
+      it('pinsTheHydrationHoldTimebounds', 0, () => {
+        expect(NAV_HYDRATION_HOLD_AFTER_LOAD_MS).assertEqual(3800);
+        expect(NAV_HYDRATION_HOLD_MAX_MS).assertEqual(7000);
+        expect(ICON_BOOST_JS.includes('var HLOAD=' +
+          NAV_HYDRATION_HOLD_AFTER_LOAD_MS.toString() + ';')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var HCAP=' +
+          NAV_HYDRATION_HOLD_MAX_MS.toString() + ';')).assertTrue();
+        // The hard cap is armed at mount; the post-load timer replaces it
+        // only when load + 3,800 ms lands before mount + 7,000 ms.
+        expect(ICON_BOOST_JS.includes('ht=setTimeout(endHydrationHold,HCAP);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('lt=setTimeout(endHydrationHold,HLOAD);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var cap=hMountedAt+HCAP;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var deadline=Date.now()+HLOAD;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(deadline>=cap){return;}')).assertTrue();
+      });
+
+      it('tagsLongPathShotsAndWarmsTheImageDecode', 0, () => {
+        // `snap()` stores the long-path signature on every shot without
+        // touching the previously pinned out.push() line.
+        expect(ICON_BOOST_JS.includes('out[out.length-1].long=hasLongPath(s);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(shots[i].long===true){sel.push(i);}')).assertTrue();
+        // bitmap() warms img.decode() before the layer can ever mount it.
+        expect(ICON_BOOST_JS.includes('if(typeof img.decode==="function")')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var dp=img.decode();')).assertTrue();
+        expect(ICON_BOOST_JS.includes('typeof dp.catch==="function"')).assertTrue();
+        expect(ICON_BOOST_JS.includes('dp.catch(function(){});')).assertTrue();
+      });
+
+      it('mountsOnlyLongSlotsAndRepublishesTheMountCounter', 0, () => {
+        expect(ICON_BOOST_JS.includes('var mountHydrationHold=function(){try{')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(hydrationHoldActive||hydrationHoldDone){return;}')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(document.hidden||!shots||shots.length<HMIN){return;}')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(!sel.length){hydrationHoldDone=true;return;}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('root.appendChild(d);ov=d;ovSlots=sel;ovHydration=true;'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'window.' + NAV_HOLD_MOUNTS_WINDOW_KEY + '=(Number(window.' +
+          NAV_HOLD_MOUNTS_WINDOW_KEY + ')||0)+1;')).assertTrue();
+        // The hold layer is the same non-interactive, max-z overlay contract.
+        expect(ICON_BOOST_JS.includes('st.width="100vw";st.height="100vh";')).assertTrue();
+        expect(ICON_BOOST_JS.includes('st.zIndex="2147483646";')).assertTrue();
+        expect(ICON_BOOST_JS.includes('st.background="transparent";')).assertTrue();
+        expect(ICON_BOOST_JS.includes('g.style.pointerEvents="none";')).assertTrue();
+      });
+
+      it('cancelsInstantlyOnNavPointerdownOrTouchstart', 0, () => {
+        expect(ICON_BOOST_JS.includes('var onNavIntent=function(ev){try{')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'document.addEventListener("pointerdown",onNavIntent,{capture:true,passive:true});'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'document.addEventListener("touchstart",onNavIntent,{capture:true,passive:true});'))
+          .assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(nav&&withinNav(ev&&ev.target,nav)){endHydrationHold();}')).assertTrue();
+        // Both listeners (and the load re-arm hook) are removed on teardown.
+        expect(ICON_BOOST_JS.includes(
+          'document.removeEventListener("pointerdown",onNavIntent,true);')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'document.removeEventListener("touchstart",onNavIntent,true);')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'window.removeEventListener("load",armLoadTimer);')).assertTrue();
+      });
+
+      it('resyncsRectsInPlaceDuringPrimeWithoutRemounting', 0, () => {
+        expect(ICON_BOOST_JS.includes(
+          'var resyncHydrationHold=function(liveIcons){try{')).assertTrue();
+        expect(ICON_BOOST_JS.includes('Math.abs(best.left-shot.l)>2')).assertTrue();
+        expect(ICON_BOOST_JS.includes('Math.abs(best.top-shot.t)>2')).assertTrue();
+        expect(ICON_BOOST_JS.includes('Math.abs(best.width-shot.w)>2')).assertTrue();
+        expect(ICON_BOOST_JS.includes('Math.abs(best.height-shot.h)>2')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'img.style.left=shot.l+"px";img.style.top=shot.t+"px";')).assertTrue();
+        // prime() refresh is skipped while the hold is mounted (no re-clone),
+        // and the recovery branch keeps the layer via the in-place re-sync.
+        expect(ICON_BOOST_JS.includes(
+          'if(!(hydrationHoldActive&&ovHydration&&ov)){')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'else if(hydrationHoldActive&&ovHydration){resyncHydrationHold(ic);}')).assertTrue();
+      });
+
+      it('coexistsWithMountMissingAndTheIter46ARecoveryPath', 0, () => {
+        // The original recovery/failsafe contract is untouched for hold-off
+        // states and mountMissing() still takes over on a real DOM removal.
+        expect(ICON_BOOST_JS.includes('if(ov){hideOverlay();}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('ft=setTimeout(hideOverlay,HMAX);')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(shots&&shots.length>=HMIN&&n<shots.length){mountMissing(ic);}')).assertTrue();
+        // endHydrationHold() removes ONLY its own layer; a mountMissing()
+        // overlay is left to its own failsafe.
+        expect(ICON_BOOST_JS.includes('if(ovHydration&&ov){hideOverlay();}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('ov=null;ovSlots=null;ovHydration=false;')).assertTrue();
+        // Permanent disarm also ends the hydration hold.
+        expect(ICON_BOOST_JS.includes('endHydrationHold();' +
+          'hideOverlay();')).assertTrue();
+      });
+
+      it('addsPathLevelNavSvgRecoveryWithoutAttributeFilters', 0, () => {
+        // scanNavSvg(): an added vector child walks up to the enclosing
+        // bottom-nav <svg> and queues it for the one-shot reset.
+        expect(ICON_BOOST_JS.includes('if(VEC.indexOf(nm)>=0){')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var vp=node.parentNode;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('while(vp&&vp!==nav){')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(!vp.__museNavSvgFixed&&withinNav(vp,nav)&&hasLongPath(vp)){queueNavSvg(vp);}'))
+          .assertTrue();
+        // navProbe(): a vector node with a <nav> ancestor takes the strong
+        // (zero-delay) path so the observer reaches that scan.
+        expect(ICON_BOOST_JS.includes(
+          'if(VEC.indexOf(nm)>=0){try{if(node.closest&&node.closest("nav")){return true;}}catch(e){}}'))
+          .assertTrue();
+        // The zero-attribute-observation performance contract still holds.
+        expect(ICON_BOOST_JS.includes('attributeFilter')).assertFalse();
+        expect(ICON_BOOST_JS.includes('characterData')).assertFalse();
+      });
+
+      it('keepsExactlyTheTwoOwnedOffsetHeightSites', 0, () => {
+        // The hydration hold mounts pre-decoded bitmaps and must NOT add a
+        // third forced display-list record (44A overlay + 46A nav reset only).
+        const first: number = ICON_BOOST_JS.indexOf('offsetHeight');
+        const last: number = ICON_BOOST_JS.lastIndexOf('offsetHeight');
+        expect(first >= 0).assertTrue();
+        expect(last > first).assertTrue();
+        const between: string = ICON_BOOST_JS.substring(first + 11, last);
+        expect(between.includes('offsetHeight')).assertFalse();
+      });
+
+      it('perfProbePublishesHoldsAndShots', 0, () => {
+        expect(WEB_PERF_PROBE_JS.includes('" holds="+holds+" shots="+shots')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes(
+          'holds=readCount(window.' + NAV_HOLD_MOUNTS_WINDOW_KEY + ');')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes(
+          'shots=readCount(window.' + NAV_HOLD_SHOTS_WINDOW_KEY + ');')).assertTrue();
+        expect(WEB_PERF_PROBE_JS.includes(
+          ' svgs="+svgs+" nudged="+nudged')).assertTrue();
       });
     });
 

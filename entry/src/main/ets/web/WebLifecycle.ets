@@ -1291,6 +1291,9 @@ export function formatPerfLog(snapshot: WebPerfSnapshot): string {
  * payload shapes (prefix excluded):
  *   legacy one-shot   `imgs=<n> broken=<n> fcp=<ms> lcp=<ms>`
  *   extended one-shot `... svgs=<n> nudged=<n>`
+ *   hydration hold    `... svgs=<n> nudged=<n> holds=<n> shots=<n>`
+ *                     (Iteration 50: `holds` counts #__museNavGlyphHold
+ *                      mounts, `shots` the stored snapshot size)
  *   tap latency       `tap=<ms> maxTap=<ms> taps=<n>`
  */
 export const MUSE_PERF_LOG_PREFIX: string = '[MUSE_PERF] ';
@@ -1305,6 +1308,10 @@ const MUSE_PERF_LEGACY_BODY_PATTERN: RegExp =
 const MUSE_PERF_SVG_BODY_PATTERN: RegExp =
   new RegExp('^imgs=\\d{1,9} broken=\\d{1,9} fcp=-?\\d{1,9} lcp=-?\\d{1,9}' +
     ' svgs=\\d{1,9} nudged=\\d{1,9}$');
+/** Iteration 50: extended shape carrying the hydration-hold proof counters. */
+const MUSE_PERF_HOLD_BODY_PATTERN: RegExp =
+  new RegExp('^imgs=\\d{1,9} broken=\\d{1,9} fcp=-?\\d{1,9} lcp=-?\\d{1,9}' +
+    ' svgs=\\d{1,9} nudged=\\d{1,9} holds=\\d{1,9} shots=\\d{1,9}$');
 const MUSE_PERF_TAP_BODY_PATTERN: RegExp =
   new RegExp('^tap=\\d{1,6} maxTap=\\d{1,6} taps=\\d{1,9}$');
 
@@ -1315,10 +1322,11 @@ const MUSE_PERF_MAX_LINE_LENGTH: number = 128;
  * Strict numeric-only sanitizer for the in-page `[MUSE_PERF]` probe lines.
  *
  * Returns the canonical numeric payload (prefix stripped) or '' when the
- * console line is anything else. Exactly three shapes are accepted:
+ * console line is anything else. Exactly four shapes are accepted:
  *   1. legacy 4-field `imgs= broken= fcp= lcp=` (100% backward compatible),
  *   2. extended 6-field `... svgs= nudged=` (Iteration 16A),
- *   3. tap latency `tap= maxTap= taps=` (Iteration 16A).
+ *   3. extended 8-field `... svgs= nudged= holds= shots=` (Iteration 50),
+ *   4. tap latency `tap= maxTap= taps=` (Iteration 16A).
  * The exact-shape match means a page can NEVER smuggle a URL, title, prompt,
  * script text or arbitrary token into hilog through this channel; a line
  * with extra fields, reordered fields, non-numeric values, out-of-range
@@ -1343,6 +1351,9 @@ export function sanitizeMusePerfLine(raw: string): string {
     return body;
   }
   if (MUSE_PERF_SVG_BODY_PATTERN.test(body)) {
+    return body;
+  }
+  if (MUSE_PERF_HOLD_BODY_PATTERN.test(body)) {
     return body;
   }
   return MUSE_PERF_TAP_BODY_PATTERN.test(body) ? body : '';
