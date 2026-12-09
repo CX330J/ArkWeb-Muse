@@ -31,8 +31,10 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { IPreferencesStore } from '../../contracts/CoreContracts';
 import {
+  FormattedNotificationContent,
   NotificationKind,
   NotificationPayload,
+  formatNotificationDisplay,
   nextNotificationNonce,
   notificationGroupName,
   notificationHash,
@@ -155,27 +157,29 @@ export class AppNotificationService {
   }
 
   /**
-   * Publishes a structured payload. Returns false when permission is missing
-   * or the publish call fails; never throws into the UI.
+   * Publishes a structured payload. Returns false when permission is missing,
+   * the publish call fails, or the event carries no information at all (bare
+   * brand-only title fallback). Never throws into the UI.
+   *
+   * Long real previews (or multiline text) are published as
+   * NOTIFICATION_CONTENT_LONG_TEXT so the shade renders an expandable,
+   * readable body instead of a truncated single line. PRIVACY: title/body are
+   * display-only — they are never logged and never enter Want.parameters.
    */
   async publishPayload(context: common.UIAbilityContext,
     payload: NotificationPayload): Promise<boolean> {
-    const safeTitle: string = payload.title.trim().length > 0 ? payload.title.trim() : 'Muse';
-    const safeText: string = payload.body.trim().length > 0 ? payload.body.trim() : 'Muse Web';
+    const formatted: FormattedNotificationContent = formatNotificationDisplay(payload);
+    if (formatted.suppress) {
+      // Empty "Muse" title-only noise must never reach the shade.
+      return false;
+    }
     const notificationId: number = notificationIdForPayload(payload);
     try {
       const agent: WantAgent = await this.resolveWantAgent(context, payload, notificationId);
       const request: notificationManager.NotificationRequest = {
         id: notificationId,
         notificationSlotType: this.slotTypeForKind(payload.kind),
-        content: {
-          notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
-          normal: {
-            title: safeTitle,
-            text: safeText,
-            additionalText: 'Muse Web'
-          }
-        },
+        content: this.buildNotificationContent(formatted),
         wantAgent: agent,
         groupName: notificationGroupName(payload.profileId),
         isAlertOnce: true,
@@ -309,6 +313,40 @@ export class AppNotificationService {
       return notificationManager.SlotType.SERVICE_INFORMATION;
     }
     return notificationManager.SlotType.CONTENT_INFORMATION;
+  }
+
+  /**
+   * Maps the formatted projection onto the exact API 26 content shapes.
+   * Long previews use NOTIFICATION_CONTENT_LONG_TEXT (expandable in the
+   * shade); short ones stay a compact BASIC_TEXT row.
+   */
+  private buildNotificationContent(
+    formatted: FormattedNotificationContent): notificationManager.NotificationContent {
+    if (formatted.useLongText) {
+      const longContent: notificationManager.NotificationLongTextContent = {
+        title: formatted.title,
+        text: formatted.text,
+        additionalText: formatted.additionalText,
+        longText: formatted.longText,
+        briefText: formatted.briefText,
+        expandedTitle: formatted.expandedTitle
+      };
+      const longContentWrapper: notificationManager.NotificationContent = {
+        notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_LONG_TEXT,
+        longText: longContent
+      };
+      return longContentWrapper;
+    }
+    const basicContent: notificationManager.NotificationBasicContent = {
+      title: formatted.title,
+      text: formatted.text,
+      additionalText: formatted.additionalText
+    };
+    const basicContentWrapper: notificationManager.NotificationContent = {
+      notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+      normal: basicContent
+    };
+    return basicContentWrapper;
   }
 
   /**

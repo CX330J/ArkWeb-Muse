@@ -922,3 +922,306 @@ export class NotificationThrottle {
     return titleUnreadMarker(before) !== titleUnreadMarker(after);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Display formatting (rich notification content)
+// ---------------------------------------------------------------------------
+
+/** Marker substituted for tokens found inside notification display text. */
+const REDACTED_MARKER: string = '[REDACTED]';
+
+/** Upper bound for unread counts parsed out of a title marker. */
+const MAX_TITLE_UNREAD_COUNT: number = 999;
+
+/** Sanitized title cap (also the expandedTitle cap). */
+const MAX_DISPLAY_TITLE_LEN: number = 64;
+
+/** Sanitized body / longText cap. */
+const MAX_DISPLAY_BODY_LEN: number = 300;
+
+/** Collapsed single-line summary cap. */
+const MAX_DISPLAY_TEXT_LEN: number = 80;
+
+/** Lock-screen / summary briefText cap. */
+const MAX_DISPLAY_BRIEF_LEN: number = 48;
+
+/** Bodies longer than this (or multiline) render as expandable long text. */
+const LONG_TEXT_THRESHOLD: number = 32;
+
+/** Longest profile id that still fits the additionalText badge. */
+const MAX_ADDITIONAL_PROFILE_LEN: number = 12;
+
+/**
+ * Everything the native service needs to publish one rich notification.
+ * `suppress === true` means the event carried no information at all (bare
+ * "Muse" title fallback with empty body and no unread marker) and must not
+ * reach the shade.
+ */
+export interface FormattedNotificationContent {
+  useLongText: boolean;
+  title: string;
+  text: string;
+  longText: string;
+  briefText: string;
+  expandedTitle: string;
+  additionalText: string;
+  suppress: boolean;
+}
+
+function isDisplayWhitespace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0A || code === 0x0D;
+}
+
+function isTokenChar(code: number): boolean {
+  return isAsciiDigit(code) || isAsciiLetter(code) || code === 0x2D || code === 0x5F;
+}
+
+function isNonSpaceChar(code: number): boolean {
+  return !isDisplayWhitespace(code);
+}
+
+/** Case-insensitive ASCII prefix compare (no regex, VM-independent). */
+function matchesAsciiIgnoreCase(value: string, at: number, lower: string): boolean {
+  if (at < 0 || at + lower.length > value.length) {
+    return false;
+  }
+  return value.substring(at, at + lower.length).toLowerCase() === lower;
+}
+
+/**
+ * Replaces CR/LF/tabs/control chars with separators and collapses every
+ * whitespace run to one space, trimming both ends. Keeps the text a single
+ * display line while preserving word boundaries.
+ */
+function normalizeDisplayWhitespace(raw: string): string {
+  let out: string = '';
+  let pendingSpace: boolean = false;
+  for (let i = 0; i < raw.length; i++) {
+    const code: number = raw.charCodeAt(i);
+    if (code < 0x20 || code === 0x7F) {
+      pendingSpace = out.length > 0;
+      continue;
+    }
+    if (code === 0x20) {
+      if (out.length > 0) {
+        pendingSpace = true;
+      }
+      continue;
+    }
+    if (pendingSpace) {
+      out += ' ';
+      pendingSpace = false;
+    }
+    out += raw.charAt(i);
+  }
+  return out;
+}
+
+/**
+ * Redacts obvious credential patterns from already-normalized text:
+ * `mgst_*` tokens, `Bearer <token>` and `access_token=<token>`.
+ */
+function redactDisplaySecrets(value: string): string {
+  let out: string = '';
+  let i: number = 0;
+  while (i < value.length) {
+    if (matchesAsciiIgnoreCase(value, i, 'mgst_')) {
+      let end: number = i + 5;
+      while (end < value.length && isTokenChar(value.charCodeAt(end))) {
+        end++;
+      }
+      if (end > i + 5) {
+        out += REDACTED_MARKER;
+        i = end;
+        continue;
+      }
+    }
+    if (matchesAsciiIgnoreCase(value, i, 'bearer')) {
+      let tokenStart: number = i + 6;
+      while (tokenStart < value.length && isDisplayWhitespace(value.charCodeAt(tokenStart))) {
+        tokenStart++;
+      }
+      if (tokenStart > i + 6) {
+        let end: number = tokenStart;
+        while (end < value.length && isNonSpaceChar(value.charCodeAt(end))) {
+          end++;
+        }
+        if (end > tokenStart) {
+          out += REDACTED_MARKER;
+          i = end;
+          continue;
+        }
+      }
+    }
+    if (matchesAsciiIgnoreCase(value, i, 'access_token=')) {
+      let end: number = i + 13;
+      while (end < value.length && isNonSpaceChar(value.charCodeAt(end))) {
+        end++;
+      }
+      if (end > i + 13) {
+        out += REDACTED_MARKER;
+        i = end;
+        continue;
+      }
+    }
+    out += value.charAt(i);
+    i++;
+  }
+  return out;
+}
+
+/** Clamps to maxLen, appending '…' and never splitting a surrogate pair. */
+function clampDisplayText(value: string, maxLen: number): string {
+  if (maxLen <= 0) {
+    return '';
+  }
+  if (value.length <= maxLen) {
+    return value;
+  }
+  let cut: number = maxLen - 1;
+  if (cut > 0) {
+    const code: number = value.charCodeAt(cut - 1);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      cut--;
+    }
+  }
+  return value.substring(0, cut) + '…';
+}
+
+/**
+ * Sanitizes arbitrary web/task text for the notification shade:
+ * control characters become separators, whitespace collapses, obvious
+ * tokens are redacted and the result is clamped cleanly to maxLen.
+ */
+export function sanitizeNotificationDisplayText(raw: string, maxLen: number): string {
+  const collapsed: string = normalizeDisplayWhitespace(raw);
+  const redacted: string = redactDisplaySecrets(collapsed);
+  return clampDisplayText(redacted, maxLen);
+}
+
+/** True for the bare brand placeholders ("Muse", "Muse Web", any case). */
+function isBrandPlaceholderTitle(title: string): boolean {
+  const lower: string = title.trim().toLowerCase();
+  return lower === 'muse' || lower === 'muse web';
+}
+
+/**
+ * Extracts the unread count carried by a title marker ("(3) Muse" → 3).
+ * Returns 0 for markers without digits ("•", "新消息", "unread").
+ */
+function unreadCountFromTitleMarker(title: string): number {
+  const marker: string = titleUnreadMarker(title);
+  let count: number = 0;
+  for (let i = 0; i < marker.length; i++) {
+    const code: number = marker.charCodeAt(i);
+    if (!isAsciiDigit(code)) {
+      continue;
+    }
+    if (count >= MAX_TITLE_UNREAD_COUNT) {
+      return MAX_TITLE_UNREAD_COUNT;
+    }
+    count = count * 10 + (code - 0x30);
+    if (count > MAX_TITLE_UNREAD_COUNT) {
+      return MAX_TITLE_UNREAD_COUNT;
+    }
+  }
+  return count;
+}
+
+/**
+ * A title-fallback event that carries nothing but the brand: no body, no
+ * unread marker and no unread count. Publishing it would only paint a bare
+ * "Muse" row in the shade (the exact user-reported spam).
+ */
+export function isBrandOnlyEmptyTitle(title: string, body: string, unreadCount: number,
+  source: NotificationSource): boolean {
+  if (source !== 'title') {
+    return false;
+  }
+  if (body.trim().length > 0) {
+    return false;
+  }
+  if (unreadCount > 0) {
+    return false;
+  }
+  return titleUnreadMarker(title).length === 0;
+}
+
+/** Kind-aware title used when the payload only carries the brand. */
+function fallbackDisplayTitle(kind: NotificationKind, unreadCount: number): string {
+  if (kind === 'approval') {
+    return 'Muse · 需要确认';
+  }
+  if (kind === 'task') {
+    return 'Muse · 任务更新';
+  }
+  if (kind === 'chat') {
+    return unreadCount > 1
+      ? 'Muse · ' + unreadCount.toString() + ' 条未读消息'
+      : 'Muse · 新回复';
+  }
+  return 'Muse';
+}
+
+/** Kind-aware body used when the payload has no usable preview text. */
+function fallbackDisplayBody(kind: NotificationKind, unreadCount: number): string {
+  if (unreadCount > 0) {
+    return '收到 ' + unreadCount.toString() + ' 条新消息，点击查看详情';
+  }
+  if (kind === 'approval') {
+    return '有一项操作等待你的确认，点击查看详情';
+  }
+  if (kind === 'task') {
+    return '后台任务状态已更新，点击查看结果';
+  }
+  if (kind === 'chat') {
+    return '收到一条新回复，点击进入会话查看';
+  }
+  return '点击查看最新状态';
+}
+
+/** Short, clean additionalText badge (never the old 'Muse Web' filler). */
+function additionalTextForProfile(profileId: string): string {
+  const trimmed: string = profileId.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_ADDITIONAL_PROFILE_LEN) {
+    return 'Muse';
+  }
+  const clean: string = sanitizeNotificationDisplayText(trimmed, MAX_ADDITIONAL_PROFILE_LEN);
+  return clean.length > 0 ? clean : 'Muse';
+}
+
+/**
+ * Builds the rich display projection for one payload:
+ *  - suppresses brand-only title-fallback noise;
+ *  - upgrades bare "Muse" titles by kind and always provides a useful body;
+ *  - selects NOTIFICATION_CONTENT_LONG_TEXT for real previews / multiline;
+ *  - redacts tokens and control characters before anything is published.
+ */
+export function formatNotificationDisplay(payload: NotificationPayload): FormattedNotificationContent {
+  const cleanTitle: string = sanitizeNotificationDisplayText(payload.title, MAX_DISPLAY_TITLE_LEN);
+  const cleanBody: string = sanitizeNotificationDisplayText(payload.body, MAX_DISPLAY_BODY_LEN);
+  // A title marker ("(3) Muse") is itself an unread signal even when the
+  // payload did not carry an explicit count.
+  const unreadCount: number = payload.unreadCount > 0
+    ? payload.unreadCount
+    : unreadCountFromTitleMarker(payload.title);
+  const title: string = cleanTitle.length === 0 || isBrandPlaceholderTitle(cleanTitle)
+    ? fallbackDisplayTitle(payload.kind, unreadCount)
+    : cleanTitle;
+  const body: string = cleanBody.length > 0
+    ? cleanBody
+    : fallbackDisplayBody(payload.kind, unreadCount);
+  const useLongText: boolean = cleanBody.length > LONG_TEXT_THRESHOLD
+    || payload.body.indexOf('\n') >= 0 || payload.body.indexOf('\r') >= 0;
+  const formatted: FormattedNotificationContent = {
+    useLongText: useLongText,
+    title: title,
+    text: clampDisplayText(body, MAX_DISPLAY_TEXT_LEN),
+    longText: clampDisplayText(body, MAX_DISPLAY_BODY_LEN),
+    briefText: clampDisplayText(body, MAX_DISPLAY_BRIEF_LEN),
+    expandedTitle: clampDisplayText(title, MAX_DISPLAY_TITLE_LEN),
+    additionalText: additionalTextForProfile(payload.profileId),
+    suppress: isBrandOnlyEmptyTitle(payload.title, payload.body, payload.unreadCount, payload.source)
+  };
+  return formatted;
+}

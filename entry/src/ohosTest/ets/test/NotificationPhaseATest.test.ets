@@ -9,22 +9,28 @@
 import { describe, it, expect } from '@ohos/hypium';
 import {
   APP_FOREGROUND_KEY,
+  FormattedNotificationContent,
   MAX_TRACKED_EVENT_IDS,
   NOTIFICATION_ROUTE_KEY,
   NOTIFICATION_THROTTLE_MAX_KEYS,
   NotificationPayload,
   NotificationRoute,
   NotificationThrottle,
+  NotificationKind,
+  NotificationSource,
   PendingNotificationResolution,
   SESSION_COOLDOWN_MS,
   TAG_COOLDOWN_MS,
   TITLE_STARTUP_GRACE_MS,
+  formatNotificationDisplay,
+  isBrandOnlyEmptyTitle,
   notificationGroupName,
   notificationIdForPayload,
   notificationIdForSession,
   parseBridgePayload,
   parseNotificationRoute,
   resolvePendingNotificationUrl,
+  sanitizeNotificationDisplayText,
   sanitizeNotificationTargetUrl,
   sanitizeNotificationUrl,
   serializeNotificationRoute,
@@ -92,6 +98,26 @@ function buildPayloadFixture(): NotificationPayload {
     kind: 'chat',
     silent: false,
     unreadCount: 0,
+    timestamp: 1
+  };
+  return payload;
+}
+
+/** Payload fixture for display-formatting tests (kind/source configurable). */
+function buildDisplayPayload(source: NotificationSource, title: string, body: string,
+  kind: NotificationKind, unreadCount: number, profileId?: string): NotificationPayload {
+  const payload: NotificationPayload = {
+    eventId: 'display-evt',
+    source: source,
+    profileId: profileId !== undefined ? profileId : 'm1',
+    sessionId: 's1',
+    messageId: 'msg-1',
+    title: title,
+    body: body,
+    url: '',
+    kind: kind,
+    silent: false,
+    unreadCount: unreadCount,
     timestamp: 1
   };
   return payload;
@@ -991,6 +1017,134 @@ export default function notificationPhaseATest() {
       expect(pending.targetProfileId).assertEqual('m1');
       expect(pending.shouldSwitch).assertFalse();
       expect(pending.missingTarget).assertFalse();
+    });
+
+    // ---------- display formatting: suppress brand-only spam ----------
+
+    it('displaySuppressesBareBrandTitleOnlyEvent', 0, () => {
+      // The user-reported bug: opening the chat clears the unread marker, the
+      // title fallback fires "Muse" with no body, and the shade showed a bare
+      // "Muse Web" row. That event must never be published.
+      const bare: NotificationPayload = buildDisplayPayload('title', 'Muse', '', 'chat', 0);
+      expect(isBrandOnlyEmptyTitle('Muse', '', 0, 'title')).assertTrue();
+      expect(formatNotificationDisplay(bare).suppress).assertTrue();
+      // Same for the legacy "Muse Web" placeholder title.
+      expect(formatNotificationDisplay(
+        buildDisplayPayload('title', 'Muse Web', '   ', 'chat', 0)).suppress).assertTrue();
+      // Non-title sources are never suppressed (they carry real page events).
+      expect(formatNotificationDisplay(
+        buildDisplayPayload('websocket', 'Muse', '', 'chat', 0)).suppress).assertFalse();
+      expect(isBrandOnlyEmptyTitle('Muse', '', 0, 'websocket')).assertFalse();
+    });
+
+    it('displayKeepsUnreadTitleEventWithInformativeBody', 0, () => {
+      // "(3) Muse" with no body is real unread signal: never suppressed, and
+      // the body must explain the unread count instead of saying "Muse Web".
+      const unread: NotificationPayload = buildDisplayPayload('title', '(3) Muse', '', 'chat', 0);
+      expect(isBrandOnlyEmptyTitle('(3) Muse', '', 0, 'title')).assertFalse();
+      const formatted: FormattedNotificationContent = formatNotificationDisplay(unread);
+      expect(formatted.suppress).assertFalse();
+      expect(formatted.title).assertEqual('(3) Muse');
+      expect(formatted.text).assertEqual('收到 3 条新消息，点击查看详情');
+      expect(formatted.text.indexOf('Muse Web')).assertEqual(-1);
+      // Explicit payload unread counts drive the same fallback.
+      expect(formatNotificationDisplay(
+        buildDisplayPayload('websocket', 'Muse', '', 'chat', 2)).text)
+        .assertEqual('收到 2 条新消息，点击查看详情');
+    });
+
+    // ---------- display formatting: long-text upgrade ----------
+
+    it('displaySelectsLongTextForRichPreview', 0, () => {
+      const longBody: string = '我已经完成了你要求的代码审查，主要发现三处潜在的空指针风险，'
+        + '另外还有两个命名不一致的问题需要确认。详细报告已经生成，点击查看完整内容。';
+      const rich: NotificationPayload =
+        buildDisplayPayload('websocket', 'Muse · 任务已完成', longBody, 'task', 0);
+      const formatted: FormattedNotificationContent = formatNotificationDisplay(rich);
+      expect(formatted.useLongText).assertTrue();
+      expect(formatted.title).assertEqual('Muse · 任务已完成');
+      expect(formatted.longText).assertEqual(longBody);
+      expect(formatted.text.length <= 80).assertTrue();
+      expect(formatted.briefText.length <= 48).assertTrue();
+      expect(formatted.expandedTitle).assertEqual('Muse · 任务已完成');
+      expect(formatted.longText.indexOf('Muse Web')).assertEqual(-1);
+      expect(formatted.briefText.indexOf('Muse Web')).assertEqual(-1);
+      expect(formatted.additionalText.indexOf('Muse Web')).assertEqual(-1);
+      // A short single-line preview stays a compact basic-text row.
+      const short: NotificationPayload =
+        buildDisplayPayload('websocket', 'Muse · 新回复', '好的，马上处理', 'chat', 0);
+      expect(formatNotificationDisplay(short).useLongText).assertFalse();
+      // Multiline content always upgrades even when each line is short.
+      expect(formatNotificationDisplay(
+        buildDisplayPayload('websocket', 'Muse', '第一行\n第二行', 'chat', 0)).useLongText)
+        .assertTrue();
+    });
+
+    // ---------- display formatting: sanitization / redaction ----------
+
+    it('displayRedactsTokensAndControlCharacters', 0, () => {
+      const dirty: string = 'Token mgst_ABC123-def 已过期\r\n请用 Bearer sk-live-42 重新登录\t'
+        + '或访问 access_token=SECRET99 页面';
+      const formatted: FormattedNotificationContent = formatNotificationDisplay(
+        buildDisplayPayload('websocket', 'Muse · 登录提醒', dirty, 'system', 0));
+      expect(formatted.longText.indexOf('mgst_')).assertEqual(-1);
+      expect(formatted.longText.indexOf('sk-live-42')).assertEqual(-1);
+      expect(formatted.longText.indexOf('SECRET99')).assertEqual(-1);
+      expect(formatted.longText.indexOf('[REDACTED]')).assertLargerOrEqual(0);
+      // Control chars become separators; the text stays one display line.
+      expect(formatted.longText.indexOf('\n')).assertEqual(-1);
+      expect(formatted.longText.indexOf('\r')).assertEqual(-1);
+      expect(formatted.longText.indexOf('\t')).assertEqual(-1);
+      // Pure helper honours the cap and marks truncation.
+      const clamped: string = sanitizeNotificationDisplayText('x'.repeat(60), 16);
+      expect(clamped.length).assertEqual(16);
+      expect(clamped.charAt(15)).assertEqual('…');
+      expect(sanitizeNotificationDisplayText('  a \n\n b  ', 100)).assertEqual('a b');
+      expect(sanitizeNotificationDisplayText('', 100)).assertEqual('');
+    });
+
+    // ---------- display formatting: kind-aware fallbacks ----------
+
+    it('displayKindFallbacksAreInformative', 0, () => {
+      const approval: FormattedNotificationContent = formatNotificationDisplay(
+        buildDisplayPayload('websocket', 'Muse', '', 'approval', 0));
+      expect(approval.title).assertEqual('Muse · 需要确认');
+      expect(approval.text).assertEqual('有一项操作等待你的确认，点击查看详情');
+      const task: FormattedNotificationContent = formatNotificationDisplay(
+        buildDisplayPayload('websocket', 'Muse', '', 'task', 0));
+      expect(task.title).assertEqual('Muse · 任务更新');
+      expect(task.text).assertEqual('后台任务状态已更新，点击查看结果');
+      const chat: FormattedNotificationContent = formatNotificationDisplay(
+        buildDisplayPayload('websocket', 'Muse', '', 'chat', 0));
+      expect(chat.title).assertEqual('Muse · 新回复');
+      expect(chat.text).assertEqual('收到一条新回复，点击进入会话查看');
+      const system: FormattedNotificationContent = formatNotificationDisplay(
+        buildDisplayPayload('websocket', 'Muse', '', 'system', 0));
+      expect(system.title).assertEqual('Muse');
+      expect(system.text).assertEqual('点击查看最新状态');
+      // Multiple unread chat messages upgrade the title with the count.
+      expect(formatNotificationDisplay(
+        buildDisplayPayload('websocket', 'Muse', '', 'chat', 4)).title)
+        .assertEqual('Muse · 4 条未读消息');
+      // Every fallback body is real text — never the old placeholder.
+      expect(approval.text.indexOf('Muse Web')).assertEqual(-1);
+      expect(task.text.indexOf('Muse Web')).assertEqual(-1);
+      expect(chat.text.indexOf('Muse Web')).assertEqual(-1);
+      expect(system.text.indexOf('Muse Web')).assertEqual(-1);
+    });
+
+    it('displayAdditionalTextIsCleanProfileBadge', 0, () => {
+      expect(formatNotificationDisplay(
+        buildDisplayPayload('websocket', 'Muse', 'hi', 'chat', 0, 'm1')).additionalText)
+        .assertEqual('m1');
+      // Overlong profile ids fall back to the short brand label, never junk.
+      expect(formatNotificationDisplay(
+        buildDisplayPayload('websocket', 'Muse', 'hi', 'chat', 0,
+          'profile-with-a-very-long-id')).additionalText).assertEqual('Muse');
+      // No profile at all falls back to the short brand label.
+      expect(formatNotificationDisplay(
+        buildDisplayPayload('websocket', 'Muse', 'hi', 'chat', 0, '')).additionalText)
+        .assertEqual('Muse');
     });
   });
 }
