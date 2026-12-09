@@ -40,6 +40,7 @@ import {
   IProxyManager,
   HopAttributionStatus,
   LandingExitConfig,
+  PoolReplenishResult,
   ProxyGroup,
   ProxyMode,
   ProxyNode,
@@ -107,6 +108,7 @@ import {
 import {
   decodeYamlUnicodeEscapes,
   formatLandingChainName,
+  formatTransitName,
   isNearRegionLabel,
   LANDING_ROLE,
   NAME_DELIMITER,
@@ -909,6 +911,73 @@ export function isUsableChainInjection(chain: ChainConfigInjection | null): bool
 }
 
 /**
+ * A 60-slot pool is considered depleted once fewer than this many members are
+ * confirmed alive (80% of the default target), OR 6+ members are confirmed
+ * dead, OR the live pool shrank below its configured target.
+ */
+export const POOL_REPLENISH_HEALTHY_FLOOR: number = 48;
+/** Dead-slot count that always justifies a replenishment pass. */
+export const POOL_REPLENISH_DEAD_TRIGGER: number = 6;
+/**
+ * Minimum gap between automatic chained-pool rebuilds (ms). A rebuild rewrites
+ * the live config and hot-reloads the kernel, so the anti-loop guard must be
+ * generous enough that probe results can actually settle in between.
+ */
+export const POOL_REPLENISH_COOLDOWN_MS: number = 15000;
+/** Max freshly admitted replacement chains probed after one replenish pass. */
+const REPLENISH_PROBE_MAX_CHAINS: number = 12;
+
+/**
+ * Pure decision policy for automatic chained-pool replenishment (iter31d).
+ *
+ * The pool is replenished ONLY when all of the following hold:
+ *  - the runtime is CHAINED (standard/direct pools are never rebuilt here);
+ *  - at least one ELIGIBLE spare node exists outside the live pool that is not
+ *    itself confirmed dead (`unusedSpareCount > 0`);
+ *  - at least one live pool member is confirmed dead (`deadCount > 0`) AND
+ *    (fewer than `min(poolTarget, 48)` members are alive, OR 6+ are dead, OR
+ *    the live pool is smaller than its configured target).
+ *
+ * With 30 alive / 30 dead / 121 spares this returns TRUE, which is exactly the
+ * user-reported "only 30 usable nodes left but nothing refilled" case.
+ */
+export function shouldReplenishChainedPool(mode: ProxyMode, poolTarget: number,
+  currentPoolCount: number, aliveCount: number, deadCount: number,
+  unusedSpareCount: number): boolean {
+  if (mode !== ProxyMode.CHAINED) {
+    return false;
+  }
+  if (!Number.isFinite(poolTarget) || !Number.isFinite(currentPoolCount) ||
+    !Number.isFinite(aliveCount) || !Number.isFinite(deadCount) ||
+    !Number.isFinite(unusedSpareCount)) {
+    return false;
+  }
+  // A fresh node outside the pool is the whole point: without one there is
+  // nothing to replenish WITH, so never churn the kernel for zero gain.
+  if (unusedSpareCount <= 0) {
+    return false;
+  }
+  if (deadCount <= 0) {
+    return false;
+  }
+  const target: number = poolTarget > 0
+    ? Math.round(poolTarget) : DEFAULT_CANDIDATE_POOL_SIZE;
+  const healthyFloor: number = Math.min(target, POOL_REPLENISH_HEALTHY_FLOOR);
+  return aliveCount < healthyFloor || deadCount >= POOL_REPLENISH_DEAD_TRIGGER ||
+    currentPoolCount < target;
+}
+
+/** Live chained-pool health counters consumed by the replenish policy. */
+interface ChainedPoolHealth {
+  /** Live `自动容灾优选` landing-chain members (old pool order preserved). */
+  members: Array<string>;
+  aliveCount: number;
+  deadCount: number;
+  /** Eligible loaded transit nodes outside the pool that are not dead. */
+  unusedSpareCount: number;
+}
+
+/**
  * Keep only live landing-chain members (`落地出口 | ...`, legacy `落地 | ...`)
  * from a group member list. Plain 1-hop subscription names are dropped, so
  * chained auto-select can never probe or select a plain node.
@@ -1261,6 +1330,10 @@ export class ProxyManagerImpl implements IProxyManager {
   private stickyTopologyNames: Set<string> = new Set<string>();
   /** Last live `自动容灾优选` landing-chain members (60-chain pool snapshot). */
   private liveChainMembers: Array<string> = [];
+  /** Single-flight guard for automatic dead-slot pool replenishment. */
+  private replenishingPool: boolean = false;
+  /** Last automatic pool rebuild attempt (anti-loop cooldown anchor). */
+  private lastPoolReplenishAt: number = 0;
   /**
    * Boot-cycle auto-select plan cache: `prepareStickyRuntime()` builds the
    * plan from the fresh live groups, and the verified initial race reuses it
@@ -2175,9 +2248,31 @@ export class ProxyManagerImpl implements IProxyManager {
    * Manual "自动选优": the same fast bounded-concurrent probe engine used at
    * startup. Works in BOTH modes (standard node pool / chained relay pool)
    * and always refreshes activeNode + activeDelayMs + attribution.
+   *
+   * CHAINED DEAD-SLOT REPLENISHMENT (iter31d): after the race, if the live
+   * 60-slot pool still holds confirmed-dead slots while fresh spare nodes sit
+   * outside it, ONE bounded rebuild admits the replacements and probes them so
+   * this same 自动选优 pass can promote a healthy replacement immediately.
    */
   async runAutoSelect(): Promise<boolean> {
-    return this.runAutoSelectInternal(false, this.lifecycleGeneration);
+    const picked: boolean = await this.runAutoSelectInternal(false, this.lifecycleGeneration);
+    let promoted: boolean = false;
+    if (this.mode === ProxyMode.CHAINED && this.state === ProxyRuntimeState.RUNNING) {
+      try {
+        const replenish: PoolReplenishResult = await this.replenishDepletedChainedPool();
+        if (replenish.replenished && replenish.newlyAddedChains.length > 0) {
+          // When the race found nothing usable in the OLD pool, a promoted
+          // replacement IS the verified result of this 自动选优 tap.
+          promoted = await this.probeAndPromoteReplacementChains(
+            replenish.newlyAddedChains, !picked);
+        }
+      } catch (err) {
+        // Replenishment is opportunistic: a failure must never turn a
+        // successful manual auto-select into an error.
+        this.logWarn('auto-select pool replenish failed: ' + this.errText(err));
+      }
+    }
+    return picked || promoted;
   }
 
   async pingNode(name: string): Promise<number> {
@@ -2321,6 +2416,288 @@ export class ProxyManagerImpl implements IProxyManager {
       }
     }
     return out;
+  }
+
+  /**
+   * Automatic dead-slot replenishment for the live chained pool (iter31d).
+   *
+   * The 60-slot pool is composed once per config build. When probes later
+   * confirm slots dead (`delay === 0`) those rows used to stay stuck in the
+   * pool forever while the unused nodes of every enabled airport sat idle.
+   * This pass counts the live pool, applies `shouldReplenishChainedPool`, and
+   * — only when the pool is genuinely depleted AND a fresh spare exists —
+   * rebuilds the config from the latest probe samples (ChainBuilder demotes
+   * dead rows and admits unprobed spares) and hot-reloads the kernel.
+   *
+   * Safety properties:
+   *  - single-flight (`replenishingPool`) + 15 s anti-loop cooldown;
+   *  - zero disconnect: the reload re-asserts the active chain when it is
+   *    still a member, and the ChainBuilder pins a HEALTHY active chain with
+   *    the best pool score so it is never evicted;
+   *  - fail closed: a failed rebuild or a rejected reload keeps the OLD
+   *    verified config live — never a direct route, never plain 1-hop nodes.
+   */
+  async replenishDepletedChainedPool(minHealthyRatio?: number): Promise<PoolReplenishResult> {
+    const empty: PoolReplenishResult = {
+      replenished: false,
+      replacedCount: 0,
+      poolSize: 0,
+      newlyAddedChains: [],
+      aliveBefore: 0
+    };
+    if (this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.CHAINED) {
+      return empty;
+    }
+    if (this.replenishingPool || this.busy || this.autoSelecting) {
+      return empty;
+    }
+    const settings: ProxySettingsStore | null = this.settings;
+    if (settings === null) {
+      return empty;
+    }
+    const configuredTarget: number = settings.getCached().chainAdvanced.fallbackPoolSize;
+    const poolTarget: number = configuredTarget > 0
+      ? configuredTarget : DEFAULT_CANDIDATE_POOL_SIZE;
+    this.replenishingPool = true;
+    const generation: number = this.lifecycleGeneration;
+    try {
+      const health: ChainedPoolHealth | null = await this.inspectChainedPoolHealth();
+      if (health === null) {
+        return empty;
+      }
+      const poolSize: number = health.members.length;
+      const unchanged: PoolReplenishResult = {
+        replenished: false,
+        replacedCount: 0,
+        poolSize: poolSize,
+        newlyAddedChains: [],
+        aliveBefore: health.aliveCount
+      };
+      let depleted: boolean = shouldReplenishChainedPool(this.mode, poolTarget, poolSize,
+        health.aliveCount, health.deadCount, health.unusedSpareCount);
+      // Optional caller floor: a stricter healthy ratio may trigger even when
+      // the built-in 48/60 rule would not (never the other way around).
+      if (!depleted && minHealthyRatio !== undefined && Number.isFinite(minHealthyRatio) &&
+        minHealthyRatio > 0 && health.deadCount > 0 && health.unusedSpareCount > 0) {
+        const ratio: number = Math.min(1, minHealthyRatio);
+        depleted = health.aliveCount < Math.ceil(poolSize * ratio);
+      }
+      if (!depleted) {
+        return unchanged;
+      }
+      // Anti-loop: one automatic rebuild per cooldown window, even when the
+      // reload fails (a broken controller must not be hammered every tick).
+      const now: number = Date.now();
+      if (now - this.lastPoolReplenishAt < POOL_REPLENISH_COOLDOWN_MS) {
+        return unchanged;
+      }
+      this.lastPoolReplenishAt = now;
+      if (generation !== this.lifecycleGeneration ||
+        this.state !== ProxyRuntimeState.RUNNING) {
+        return unchanged;
+      }
+      // Rebuild from the fresh probe samples: the chain builder folds every
+      // delay through scoreTransitForPool, so confirmed-dead slots sink behind
+      // all alive AND unprobed spares and the pool refills up to its target.
+      const cfg: ActiveConfigResult = await this.buildActiveConfig(false);
+      if (!cfg.ok) {
+        this.logWarn('pool replenish: config rebuild failed: ' +
+          (cfg.error !== undefined ? cfg.error : 'unknown'));
+        return unchanged;
+      }
+      if (generation !== this.lifecycleGeneration ||
+        this.state !== ProxyRuntimeState.RUNNING) {
+        return unchanged;
+      }
+      // Zero-disconnect hot reload. The active chain is re-asserted when it is
+      // still a pool member; a rejected reload keeps the OLD verified config
+      // live (fail closed — never a downgrade or a direct route).
+      const reloaded: boolean = await this.hotReloadConfig(cfg.configPath);
+      if (!reloaded) {
+        this.logWarn('pool replenish: hot reload rejected; keeping the verified live pool');
+        return unchanged;
+      }
+      if (generation !== this.lifecycleGeneration ||
+        this.state !== ProxyRuntimeState.RUNNING) {
+        return unchanged;
+      }
+      const newMembers: Array<string> = filterLandingChainCandidates(
+        await this.fetchGroupMembers(GROUP_FALLBACK));
+      const oldPool: Set<string> = new Set<string>();
+      for (let i = 0; i < health.members.length; i++) {
+        oldPool.add(health.members[i]);
+      }
+      const newlyAdded: Array<string> = [];
+      for (let i = 0; i < newMembers.length; i++) {
+        if (!oldPool.has(newMembers[i]) && newlyAdded.indexOf(newMembers[i]) < 0) {
+          newlyAdded.push(newMembers[i]);
+        }
+      }
+      const nextPoolSize: number = newMembers.length > 0 ? newMembers.length : poolSize;
+      if (newMembers.length > 0) {
+        this.liveChainMembers = newMembers.slice();
+        // Let the sticky controller see the replacement members immediately
+        // (topology pruning + proactive promotion use the same candidate set).
+        this.applyStickyTopologyIfChanged(newMembers);
+      }
+      this.publish(ProxyRuntimeState.RUNNING);
+      this.logInfo('pool replenish: ' + health.deadCount.toString() + ' dead slot(s), ' +
+        health.unusedSpareCount.toString() + ' spare(s); admitted ' +
+        newlyAdded.length.toString() + ' new chain(s), pool=' + nextPoolSize.toString());
+      const result: PoolReplenishResult = {
+        replenished: true,
+        replacedCount: newlyAdded.length,
+        poolSize: nextPoolSize,
+        newlyAddedChains: newlyAdded,
+        aliveBefore: health.aliveCount
+      };
+      return result;
+    } catch (err) {
+      this.logWarn('pool replenish failed: ' + this.errText(err));
+      return empty;
+    } finally {
+      this.replenishingPool = false;
+    }
+  }
+
+  /**
+   * Count the live chained pool's health + the eligible spare supply.
+   *
+   * A pool member is "alive" with a positive measured delay, "dead" when its
+   * last probe timed out (`0`), and unprobed otherwise (absent from the map).
+   * Spares are real loaded transit nodes outside the live pool that are NOT
+   * confirmed dead, so a rebuild can always admit one of them.
+   */
+  private async inspectChainedPoolHealth(): Promise<ChainedPoolHealth | null> {
+    const members: Array<string> = filterLandingChainCandidates(
+      await this.fetchGroupMembers(GROUP_FALLBACK));
+    if (members.length === 0) {
+      return null;
+    }
+    const measured: Map<string, number> = this.getMeasuredDelays();
+    const indexes: NodeLookupIndexes = buildNodeLookupIndexes(this.getLoadedNodes());
+    const poolNames: Set<string> = new Set<string>();
+    let aliveCount: number = 0;
+    let deadCount: number = 0;
+    for (let i = 0; i < members.length; i++) {
+      const member: string = members[i];
+      poolNames.add(member);
+      const front: string = resolveTransitNameForChain(member);
+      if (front.length > 0) {
+        poolNames.add(front);
+      }
+      const node: ProxyNode | undefined = resolveFrontNodeForCandidate(member,
+        indexes.byName, indexes.byAirportLabel, indexes.byLabel);
+      if (node !== undefined) {
+        poolNames.add(node.name);
+      }
+      let delay: number | undefined = measured.get(member);
+      if (delay === undefined && front.length > 0) {
+        delay = measured.get(front);
+      }
+      if (delay === undefined && node !== undefined) {
+        delay = measured.get(node.name);
+      }
+      if (delay !== undefined && delay > 0) {
+        aliveCount++;
+      } else if (delay === 0) {
+        deadCount++;
+      }
+    }
+    const loaded: Array<ProxyNode> = this.getLoadedNodes();
+    const landingRole: string = this.chainLandingName();
+    const seen: Set<string> = new Set<string>();
+    let unusedSpareCount: number = 0;
+    for (let i = 0; i < loaded.length; i++) {
+      const node: ProxyNode = loaded[i];
+      if (node.name.length === 0 || seen.has(node.name) || poolNames.has(node.name) ||
+        isBuiltinProxyName(node.name) || isInfoOrJunkNode(node)) {
+        continue;
+      }
+      seen.add(node.name);
+      const airport: string = chainAirportOfNode(node);
+      const label: string = chainLabelOfNode(node);
+      const transitName: string = formatTransitName(airport, label);
+      const chainName: string = formatLandingChainName(airport, label, landingRole);
+      if (poolNames.has(transitName) || poolNames.has(chainName)) {
+        continue;
+      }
+      let delay: number | undefined = measured.get(node.name);
+      if (delay === undefined) {
+        delay = measured.get(transitName);
+      }
+      if (delay === undefined) {
+        delay = measured.get(chainName);
+      }
+      if (delay === 0) {
+        // Confirmed dead: it cannot replenish a dead slot.
+        continue;
+      }
+      unusedSpareCount++;
+    }
+    const health: ChainedPoolHealth = {
+      members: members,
+      aliveCount: aliveCount,
+      deadCount: deadCount,
+      unusedSpareCount: unusedSpareCount
+    };
+    return health;
+  }
+
+  /**
+   * Probe the freshly admitted replacement chains (bounded concurrency) and
+   * promote the fastest healthy one when it beats the current route. This is
+   * what makes a manual 自动选优 immediately USE the replacements instead of
+   * waiting for the next sticky heartbeat.
+   *
+   * `forcePromote` skips the "current route is still faster" shortcut: the
+   * caller's race verified NOTHING in the old pool, so any live replacement is
+   * the best available result for this tap. Returns true only when the live
+   * selection actually switched to a replacement.
+   */
+  private async probeAndPromoteReplacementChains(chains: Array<string>,
+    forcePromote: boolean = false): Promise<boolean> {
+    if (chains.length === 0 || this.state !== ProxyRuntimeState.RUNNING ||
+      this.mode !== ProxyMode.CHAINED) {
+      return false;
+    }
+    // Promotion PUTs into the sticky target group; without one the tap target
+    // is ambiguous (the exit group may not accept a chain member directly).
+    if (this.stickyTargetGroup.length === 0) {
+      return false;
+    }
+    const generation: number = this.lifecycleGeneration;
+    const targets: Array<string> = chains.length > REPLENISH_PROBE_MAX_CHAINS
+      ? chains.slice(0, REPLENISH_PROBE_MAX_CHAINS) : chains;
+    const probeFn = (name: string): Promise<number> =>
+      this.probeDelay(name, PRIMARY_PROBE_URL, MANUAL_PROBE_TIMEOUT_MS);
+    const outcomes: Array<NodeProbeOutcome> =
+      await probeConcurrently(targets, probeFn, MANUAL_PROBE_CONCURRENCY);
+    if (generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING) {
+      return false;
+    }
+    for (let i = 0; i < outcomes.length; i++) {
+      // Persist every sample (failures become `0` = confirmed dead) so the
+      // next replenish pass knows which replacements are real.
+      this.recordMeasuredDelay(outcomes[i].name, outcomes[i].delay);
+    }
+    const best: NodeProbeOutcome | null = pickFastestProbe(outcomes);
+    if (best === null) {
+      return false;
+    }
+    const currentDelay: number = this.snapshot.activeDelayMs;
+    if (!forcePromote && currentDelay > 0 && best.delay >= currentDelay) {
+      // The live route is still the fastest: leave established streams alone.
+      return false;
+    }
+    const switched: boolean = await this.stickySwitch(best.name,
+      this.tierForName(best.name), 'pool-replenish');
+    if (switched) {
+      this.logInfo('pool replenish: promoted replacement chain (' +
+        best.delay.toString() + 'ms)');
+    }
+    return switched;
   }
 
   /**
@@ -2536,7 +2913,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.state !== ProxyRuntimeState.RUNNING) {
       return;
     }
-    if (this.busy || this.autoSelecting) {
+    if (this.busy || this.autoSelecting || this.replenishingPool) {
       this.logInfo('pool changed while busy; live restart deferred to next lifecycle op');
       return;
     }
@@ -3935,7 +4312,8 @@ export class ProxyManagerImpl implements IProxyManager {
     this.stickyTickRunning = true;
     const generation: number = this.lifecycleGeneration;
     try {
-      if (this.state !== ProxyRuntimeState.RUNNING || this.busy || this.autoSelecting) {
+      if (this.state !== ProxyRuntimeState.RUNNING || this.busy || this.autoSelecting ||
+        this.replenishingPool) {
         return;
       }
       // P1-PROXY-4: re-read the LIVE leaf before probing. A manual tap, a
@@ -4224,7 +4602,7 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private maybeStartTimedPoolRefresh(generation: number): void {
     if (this.state !== ProxyRuntimeState.RUNNING || this.timedRefreshRunning ||
-      this.subs === null || this.busy || this.autoSelecting) {
+      this.subs === null || this.busy || this.autoSelecting || this.replenishingPool) {
       return;
     }
     const now: number = Date.now();

@@ -21,6 +21,13 @@
  * Result guarantees (default mobile pool: up to 60 members / 60 distinct
  * (server, port) / every imported airport represented / at most 4 slots on
  * any shared host).
+ *
+ * DEAD-SLOT REPLENISHMENT (iter31d): `healthScore` follows the three-tier
+ * `scoreTransitForPool` contract (alive delay < POOL_SCORE_UNPROBED <
+ * POOL_SCORE_DEAD). Confirmed dead/timed-out rows are excluded from the
+ * near/far passes entirely and only fill the absolute tail once every alive
+ * and unprobed candidate from every enabled airport has been exhausted, so a
+ * depleted 60-slot pool refills itself from the remaining multi-airport nodes.
  */
 
 import { DEFAULT_CANDIDATE_POOL_SIZE, DEFAULT_MAX_SLOTS_PER_HOST } from '../core/ProxyConstants';
@@ -54,6 +61,46 @@ export const DEFAULT_MAX_SLOTS_PER_SHARED_HOST = DEFAULT_MAX_SLOTS_PER_HOST;
 export const DEFAULT_MAX_SLOTS_DEGRADED_HOST = 2;
 /** Max near slots per shared host (then one remote slot). */
 export const MAX_NEAR_PER_SHARED_HOST = 3;
+
+/**
+ * Pool score for a candidate that has NEVER been probed (or whose last sample
+ * was invalid). A fresh spare node ranks BELOW every confirmed-alive node but
+ * strictly ABOVE every confirmed-dead one, so replenishment always prefers an
+ * unknown node from ANY enabled airport over a timed-out slot.
+ */
+export const POOL_SCORE_UNPROBED: number = 20000;
+/**
+ * Pool score for a CONFIRMED dead / timed-out candidate (`delay === 0`).
+ * Worst possible score: such a row is admitted only after every alive and
+ * unprobed candidate across every enabled airport has been exhausted.
+ */
+export const POOL_SCORE_DEAD: number = 100000;
+
+/**
+ * Three-tier pool score for one transit candidate (`FallbackRow.healthScore`):
+ *
+ *  - `delayMs > 0`            -> the real measured latency (confirmed alive);
+ *  - `undefined` / `< 0`      -> {@link POOL_SCORE_UNPROBED} (never probed);
+ *  - `0` (probe timeout/fail) -> {@link POOL_SCORE_DEAD}.
+ *
+ * The composer sorts ascending on `healthScore`, so the resulting priority is
+ * confirmed-alive < unprobed < confirmed-dead. This is what lets a 60-slot
+ * pool evict timed-out slots and refill them from the remaining airports.
+ */
+export function scoreTransitForPool(delayMs: number | undefined): number {
+  if (delayMs === undefined || !Number.isFinite(delayMs) || delayMs < 0) {
+    return POOL_SCORE_UNPROBED;
+  }
+  if (delayMs === 0) {
+    return POOL_SCORE_DEAD;
+  }
+  return delayMs;
+}
+
+/** True when a row carries the confirmed-dead tier (absolute last resort). */
+function isConfirmedDeadRow(row: FallbackRow): boolean {
+  return row.healthScore >= POOL_SCORE_DEAD;
+}
 
 interface ComposerState {
   chosen: Array<FallbackRow>;
@@ -335,14 +382,26 @@ export function composeFallbackOrder(rows: Array<FallbackRow>, poolSize?: number
   const size = poolSize !== undefined && poolSize > 0 ? poolSize : DEFAULT_POOL_SIZE;
   const state = newState();
 
+  // CONFIRMED-DEAD DEMOTION: timed-out rows are held OUT of the normal
+  // near/far passes and only fill the absolute tail once every alive and
+  // unprobed candidate from every enabled airport has been considered. A dead
+  // NEAR slot therefore never occupies a pool seat while a fresh FAR spare
+  // exists (the iter31d "30 dead / 121 spare" case).
+  const liveRows: Array<FallbackRow> =
+    rows.filter((r: FallbackRow): boolean => !isConfirmedDeadRow(r));
+  const deadRows: Array<FallbackRow> =
+    rows.filter((r: FallbackRow): boolean => isConfirmedDeadRow(r));
+
   const hasAnyHealthyNear: boolean =
-    rows.some((r: FallbackRow): boolean => r.isNear && !r.degraded);
+    liveRows.some((r: FallbackRow): boolean => r.isNear && !r.degraded);
 
   // Champion pinning: a healthy NEAR champion always leads. A FAR champion is
   // only pinned when NO healthy NEAR node exists (total near outage), so a
-  // stale US champion can never sit ahead of a healthy HK/JP/SG node.
+  // stale US champion can never sit ahead of a healthy HK/JP/SG node. A
+  // confirmed-dead champion is never pinned: it is exactly the slot
+  // replenishment must be able to evict.
   if (championName !== undefined && championName.length > 0) {
-    for (const r of rows) {
+    for (const r of liveRows) {
       if (r.name === championName) {
         if (!r.degraded && (r.isNear || !hasAnyHealthyNear)) {
           tryAdmit(state, r, maxSlotsFor(r));
@@ -352,11 +411,14 @@ export function composeFallbackOrder(rows: Array<FallbackRow>, poolSize?: number
     }
   }
 
-  // Classify shared vs independent hosts over the FULL row set (O(N)).
+  // Classify shared vs independent hosts over the FULL row set (O(N)) so the
+  // per-host caps keep their exact meaning for dead rows too.
   const sharedHosts: Set<string> = computeSharedHosts(rows);
 
-  const nearRows: Array<FallbackRow> = rows.filter((r: FallbackRow): boolean => r.isNear);
-  const farRows: Array<FallbackRow> = rows.filter((r: FallbackRow): boolean => !r.isNear);
+  const nearRows: Array<FallbackRow> =
+    liveRows.filter((r: FallbackRow): boolean => r.isNear);
+  const farRows: Array<FallbackRow> =
+    liveRows.filter((r: FallbackRow): boolean => !r.isNear);
 
   // NEAR budget: keep the front 80% of the pool (at least size - 12) for
   // diverse NEAR nodes while still reserving tail room for FAR emergency
@@ -367,6 +429,19 @@ export function composeFallbackOrder(rows: Array<FallbackRow>, poolSize?: number
 
   runComposerPasses(state, nearRows, sharedHosts, nearBudget, maxSlotsPerSharedHost);
   runComposerPasses(state, farRows, sharedHosts, size, maxSlotsPerSharedHost);
+
+  // ---- Dead tail (absolute last resort): only reachable when fewer than
+  // `size` alive/unprobed rows were admissible. The same 4-pass host-aware
+  // alternation + shared-host caps apply, near dead rows before far dead
+  // rows, so the tail stays deterministic.
+  if (state.chosen.length < size && deadRows.length > 0) {
+    const deadNear: Array<FallbackRow> =
+      deadRows.filter((r: FallbackRow): boolean => r.isNear);
+    const deadFar: Array<FallbackRow> =
+      deadRows.filter((r: FallbackRow): boolean => !r.isNear);
+    runComposerPasses(state, deadNear, sharedHosts, size, maxSlotsPerSharedHost);
+    runComposerPasses(state, deadFar, sharedHosts, size, maxSlotsPerSharedHost);
+  }
 
   return state.chosen;
 }

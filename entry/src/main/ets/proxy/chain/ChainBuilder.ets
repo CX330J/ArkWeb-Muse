@@ -53,7 +53,12 @@ import {
   resolveSourceNodeIdentity,
   SourceNodeIdentity
 } from './ChainModel';
-import { composeFallbackOrder, FallbackRow } from './FallbackComposer';
+import {
+  composeFallbackOrder,
+  FallbackRow,
+  POOL_SCORE_DEAD,
+  scoreTransitForPool
+} from './FallbackComposer';
 import {
   ISSUE_DANGLING_DIALER_PROXY,
   ISSUE_DEPTH_3,
@@ -526,21 +531,58 @@ function mintedIdentityOf(node: ProxyNode): SourceNodeIdentity {
 }
 
 /**
- * Match `pinnedTransitNode` against a row: exact node name, exact chain
- * name, exact transit name, or a structured `role | airport | label` match.
- * The role is user-configurable, so any structured name (transit or landing)
- * resolves by airport + label.
+ * Match a pinned name against one minted candidate identity: exact node name,
+ * exact chain name, exact transit name, or a structured
+ * `role | airport | label` match. The role is user-configurable, so any
+ * structured name (transit or landing) resolves by airport + label.
  */
-function matchesPinnedTransit(row: CandidateRow, pinned: string): boolean {
-  if (row.node.name === pinned || row.chainName === pinned || row.transitName === pinned) {
+function matchesCandidateIdentity(nodeName: string, chainName: string, transitName: string,
+  airport: string, label: string, pinned: string): boolean {
+  if (nodeName === pinned || chainName === pinned || transitName === pinned) {
     return true;
   }
   const parsedPinned = parseStructuredName(pinned);
   if (parsedPinned.role !== 'plain') {
-    return parsedPinned.airport === row.airport && parsedPinned.label === row.label;
+    return parsedPinned.airport === airport && parsedPinned.label === label;
   }
   // Bare structured label (`US 01`) also identifies the row.
-  return pinned === row.label;
+  return pinned === label;
+}
+
+/** Match `pinnedTransitNode` against a minted row. */
+function matchesPinnedTransit(row: CandidateRow, pinned: string): boolean {
+  return matchesCandidateIdentity(row.node.name, row.chainName, row.transitName,
+    row.airport, row.label, pinned);
+}
+
+/**
+ * Pool score pinned onto the currently HEALTHY active chain: strictly better
+ * than any real measured delay, so a dead-slot replenishment rebuild can
+ * never evict the route the user is actually using.
+ */
+export const ACTIVE_CHAIN_POOL_SCORE: number = -1;
+
+/**
+ * Measured delay for one minted candidate. The CHAIN name is the real 2-hop
+ * route the runtime probes, so it wins; the plain transit name (a separately
+ * probed front hop) and the plain pool-node name are fallbacks. `undefined`
+ * means never probed and maps to the unprobed pool tier.
+ */
+function measuredDelayForCandidate(chainName: string, transitName: string,
+  plainName: string, measuredDelays: Map<string, number> | undefined): number | undefined {
+  if (measuredDelays === undefined) {
+    return undefined;
+  }
+  if (measuredDelays.has(chainName)) {
+    return measuredDelays.get(chainName);
+  }
+  if (measuredDelays.has(transitName)) {
+    return measuredDelays.get(transitName);
+  }
+  if (measuredDelays.has(plainName)) {
+    return measuredDelays.get(plainName);
+  }
+  return undefined;
 }
 
 /**
@@ -557,10 +599,18 @@ function matchesPinnedTransit(row: CandidateRow, pinned: string): boolean {
  *        even when it sits outside the normal `fallbackPoolSize` slice (a
  *        chained-mode tap on one of the ~120 non-pool rows). The emitted
  *        member is always the 2-hop landing chain, never the plain 1-hop node.
+ * @param measuredDelays optional RAW probe samples (chain / transit / plain
+ *        node name -> delay, `0` = confirmed timeout). When supplied it takes
+ *        precedence over `healthScores`; when omitted, `healthScores` is
+ *        treated as the raw sample map (backward compatible). Every value is
+ *        folded through `scoreTransitForPool`, so confirmed-dead slots are
+ *        demoted behind all alive AND unprobed candidates and the composer
+ *        refills the pool from the remaining airports.
  */
 export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: ChainAdvancedConfig,
   decryptedLandingSecret: string, healthScores: Map<string, number>, degradedHosts: Set<string>,
-  championName: string, preferredNodeName: string = ''): ChainBuildOutput {
+  championName: string, preferredNodeName: string = '',
+  measuredDelays?: Map<string, number>): ChainBuildOutput {
   const issues: Array<ChainValidationIssue> = [];
 
   const poolSize = chainConfig.fallbackPoolSize > 0
@@ -596,6 +646,12 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   const landingRole: string = normalizeLandingRoleName(chainConfig.landing.name,
     chainConfig.landing.server);
   const usedRenderedNames: Set<string> = new Set<string>();
+  // Raw delay samples drive the three-tier pool score below. `measuredDelays`
+  // wins when the caller has a dedicated sample map; otherwise the legacy
+  // `healthScores` map (what ProxyManager.getMeasuredDelays() returns today)
+  // is treated as the raw samples.
+  const delaySource: Map<string, number> =
+    measuredDelays !== undefined ? measuredDelays : healthScores;
   // One `name:` line-scan per candidate; the scalar is reused for collision
   // detection here AND cached on the row for validation below.
   const plainNames: Array<string> = [];
@@ -632,7 +688,20 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
     }
     usedRenderedNames.add(transitName);
     usedRenderedNames.add(chainName);
-    const hs = healthScores.has(node.name) ? healthScores.get(node.name)! : Number.MAX_SAFE_INTEGER;
+    // THREE-TIER POOL SCORE (iter31d): confirmed-alive keeps its real delay,
+    // never-probed ranks in the middle, confirmed-dead/timed-out (`0`) sinks
+    // behind every fresh spare so a 60-slot pool can refill itself.
+    const measured: number | undefined = measuredDelayForCandidate(chainName,
+      transitName, node.name, delaySource);
+    let hs: number = scoreTransitForPool(measured);
+    // ACTIVE-ROUTE PIN: the currently HEALTHY active chain keeps the best
+    // possible score, so replenishment never evicts the route in use. A dead
+    // active chain is deliberately NOT pinned (it is the slot to replace).
+    if (measured !== undefined && measured > 0 && measured < POOL_SCORE_DEAD &&
+      championName.length > 0 && matchesCandidateIdentity(node.name, chainName,
+        transitName, airport, label, championName)) {
+      hs = ACTIVE_CHAIN_POOL_SCORE;
+    }
     rows.push({
       node: node,
       transitName: transitName,

@@ -248,6 +248,27 @@ export interface ScreeningProgress {
   message: string;
 }
 
+/**
+ * Outcome of one automatic chained-pool replenishment pass (iter31d).
+ *
+ * A replenishment rebuilds the live config from the latest probe samples so
+ * confirmed-dead slots are evicted and fresh unprobed nodes from the remaining
+ * enabled airports are admitted, then hot-reloads the kernel without dropping
+ * established connections.
+ */
+export interface PoolReplenishResult {
+  /** True when the config was rebuilt AND the kernel accepted the reload. */
+  replenished: boolean;
+  /** Number of chain members added by this pass (= newlyAddedChains.length). */
+  replacedCount: number;
+  /** Live chained-pool member count after the pass. */
+  poolSize: number;
+  /** Chain names present in the new pool but absent from the old pool. */
+  newlyAddedChains: Array<string>;
+  /** Confirmed-alive pool members counted BEFORE the rebuild. */
+  aliveBefore: number;
+}
+
 /** Immutable point-in-time view of the proxy runtime for the UI. */
 export interface ProxySnapshot {
   state: ProxyRuntimeState;
@@ -285,6 +306,15 @@ export interface IProxyManager {
   restartIfRunning(): Promise<boolean>;
   selectNode(group: string, node: string): Promise<boolean>;
   runAutoSelect(): Promise<boolean>;
+  /**
+   * Evict confirmed-dead slots from the live chained pool and refill them from
+   * the remaining unprobed nodes across every enabled airport. No-op outside
+   * CHAINED mode, while another lifecycle op owns the kernel, during the
+   * anti-loop cooldown, or when the pool is healthy. `minHealthyRatio` (0..1)
+   * optionally tightens the healthy-ratio trigger. Never weakens the
+   * fail-closed gate: a failed rebuild/reload keeps the verified live config.
+   */
+  replenishDepletedChainedPool(minHealthyRatio?: number): Promise<PoolReplenishResult>;
   pingNode(name: string): Promise<number>;
   setMode(mode: ProxyMode): Promise<void>;
   /**

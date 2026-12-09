@@ -95,7 +95,13 @@ import {
   resolveSourceNodeIdentity,
   SourceNodeIdentity
 } from '../main/ets/proxy/chain/ChainModel';
-import { composeFallbackOrder, FallbackRow } from '../main/ets/proxy/chain/FallbackComposer';
+import {
+  composeFallbackOrder,
+  FallbackRow,
+  POOL_SCORE_DEAD,
+  POOL_SCORE_UNPROBED,
+  scoreTransitForPool
+} from '../main/ets/proxy/chain/FallbackComposer';
 import { ISSUE_DUPLICATE_NAME, validateChainPool, yamlScalar } from '../main/ets/proxy/chain/ChainValidator';
 import {
   autoSelectRegionRank,
@@ -103,6 +109,7 @@ import {
   pickFastestProbe,
   prioritizeAutoSelectNodes,
   probeConcurrently,
+  shouldReplenishChainedPool,
   trafficAfterProbe
 } from '../main/ets/proxy/core/ProxyManager';
 
@@ -317,6 +324,26 @@ function chainConfigOf(poolSize: number, maxSlots: number): ChainAdvancedConfig 
     bypassAirportDomains: true
   };
   return cfg;
+}
+
+/**
+ * 181 unique-host NEAR nodes spread across 4 airports — the iter31d
+ * "60-slot pool, 30 dead, 121 unused" replenishment fixture. Every node has
+ * its own host, so the shared-host caps never interfere with the assertion
+ * that dead slots are evicted rather than shuffled around.
+ */
+function makeRefillPool(): Array<ProxyNode> {
+  const candidates: Array<ProxyNode> = [];
+  const airports: Array<string> = ['机场A', '机场B', '机场C', '机场D'];
+  const perAirport: Array<number> = [46, 45, 45, 45];
+  for (let a = 0; a < airports.length; a++) {
+    for (let i = 0; i < perAirport[a]; i++) {
+      const name: string = 'JP ' + airports[a] + '-' + i.toString();
+      const server: string = 'r' + a.toString() + '-' + i.toString() + '.refill.test';
+      candidates.push(makeNode(name, server, 443, airports[a]));
+    }
+  }
+  return candidates;
 }
 
 function makeBuildInput(data: ParsedSubscriptionData, mode: ProxyMode,
@@ -1243,6 +1270,95 @@ export default function multiSubSmartChainTest() {
         }
       }
       expect(nearCount).assertEqual(3);
+    });
+  });
+
+  // ------------------- iter31d: dead-slot pool replenishment
+
+  describe('chainedPoolReplenishment', () => {
+    it('scoresAliveBelowUnprobedBelowDead', 0, () => {
+      // Three-tier semantics: real delay < fresh/unprobed < timed-out.
+      expect(scoreTransitForPool(180)).assertEqual(180);
+      expect(scoreTransitForPool(1)).assertEqual(1);
+      expect(scoreTransitForPool(undefined)).assertEqual(POOL_SCORE_UNPROBED);
+      expect(scoreTransitForPool(-1)).assertEqual(POOL_SCORE_UNPROBED);
+      expect(scoreTransitForPool(0)).assertEqual(POOL_SCORE_DEAD);
+      expect(scoreTransitForPool(180) < scoreTransitForPool(undefined)).assertTrue();
+      expect(scoreTransitForPool(undefined) < scoreTransitForPool(0)).assertTrue();
+    });
+
+    it('evictsConfirmedDeadSlotsAndRefillsFromRemainingAirports', 0, () => {
+      const candidates: Array<ProxyNode> = makeRefillPool();
+      expect(candidates.length).assertEqual(181);
+      // Boot pool: 60 slots composed with zero probe samples (all unprobed).
+      const initial: ChainBuildOutput = buildChainedPool(candidates,
+        chainConfigOf(60, 4), 'secret', new Map<string, number>(),
+        new Set<string>(), '');
+      expect(initial.fallbackMembers.length).assertEqual(60);
+      // 30 of the initial 60 slots now probe as timed out (delay === 0).
+      const deadChains: Set<string> = new Set<string>();
+      const measured: Map<string, number> = new Map<string, number>();
+      for (let i = 0; i < 30; i++) {
+        deadChains.add(initial.fallbackMembers[i]);
+        measured.set(initial.fallbackMembers[i], 0);
+      }
+      // Replenishment rebuild: dead slots must be evicted, not merely reordered.
+      const rebuilt: ChainBuildOutput = buildChainedPool(candidates,
+        chainConfigOf(60, 4), 'secret', new Map<string, number>(),
+        new Set<string>(), '', '', measured);
+      expect(rebuilt.fallbackMembers.length).assertEqual(60);
+      let deadAdmitted: number = 0;
+      for (let i = 0; i < rebuilt.fallbackMembers.length; i++) {
+        if (deadChains.has(rebuilt.fallbackMembers[i])) {
+          deadAdmitted++;
+        }
+      }
+      expect(deadAdmitted).assertEqual(0);
+      // The 30 freed seats are refilled by fresh nodes from ALL other airports.
+      const initialSet: Set<string> = new Set<string>();
+      for (let i = 0; i < initial.fallbackMembers.length; i++) {
+        initialSet.add(initial.fallbackMembers[i]);
+      }
+      const freshAirports: Array<string> = [];
+      let freshCount: number = 0;
+      for (let i = 0; i < rebuilt.fallbackMembers.length; i++) {
+        const member: string = rebuilt.fallbackMembers[i];
+        if (initialSet.has(member)) {
+          continue;
+        }
+        freshCount++;
+        freshAirports.push(parseStructuredName(member).airport);
+      }
+      expect(freshCount).assertEqual(30);
+      expect(uniqueCount(freshAirports)).assertEqual(4);
+      // A clean rebuild: no structural validation errors were introduced.
+      expect(rebuilt.validationIssues.length).assertEqual(0);
+    });
+
+    it('triggersOnlyForDepletedChainedPoolsWithSpares', 0, () => {
+      // The user-reported case: 30 alive / 30 dead / 121 unused spares.
+      expect(shouldReplenishChainedPool(ProxyMode.CHAINED, 60, 60, 30, 30, 121))
+        .assertTrue();
+      // No fresh node outside the pool: nothing to replenish with.
+      expect(shouldReplenishChainedPool(ProxyMode.CHAINED, 60, 60, 30, 30, 0))
+        .assertFalse();
+      // Never outside CHAINED mode.
+      expect(shouldReplenishChainedPool(ProxyMode.STANDARD, 60, 60, 30, 30, 121))
+        .assertFalse();
+      expect(shouldReplenishChainedPool(ProxyMode.DIRECT, 60, 60, 30, 30, 121))
+        .assertFalse();
+      // Healthy full pool: zero dead slots means zero rebuild churn.
+      expect(shouldReplenishChainedPool(ProxyMode.CHAINED, 60, 60, 60, 0, 121))
+        .assertFalse();
+      // 6+ dead slots always justify a pass, even at 54/60 alive.
+      expect(shouldReplenishChainedPool(ProxyMode.CHAINED, 60, 60, 54, 6, 121))
+        .assertTrue();
+      // 55 alive / 5 dead / full pool stays below every trigger.
+      expect(shouldReplenishChainedPool(ProxyMode.CHAINED, 60, 60, 55, 5, 121))
+        .assertFalse();
+      // A pool that shrank below its configured target is replenished too.
+      expect(shouldReplenishChainedPool(ProxyMode.CHAINED, 60, 55, 50, 5, 121))
+        .assertTrue();
     });
   });
 
