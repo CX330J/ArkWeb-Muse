@@ -16,6 +16,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { CoreServices } from '../core/CoreServices';
 import { appLogger } from '../core/logging/SafeLogger';
 import { WEB_CONNECTION_TIMEOUT_S, WEB_SOCKET_IDLE_TIMEOUT_S } from '../core/constants/AppConfig';
+import { MihomoCore } from '../proxy/core/MihomoCore';
 
 const TAG: string = 'ArkWebMuseStage';
 
@@ -73,11 +74,43 @@ export default class MyAbilityStage extends AbilityStage {
   /** Starts core services (prefs + HUKS vault); failures are non-fatal. */
   private initializeCoreServices(): void {
     try {
-      CoreServices.init(this.context).catch((err: BusinessError) => {
+      CoreServices.init(this.context).then((): void => {
+        // Iter 35C: only AFTER the async init resolved does the core pre-load
+        // run — the `.then` callback executes on a later microtask, so
+        // AbilityStage.onCreate() and the first frame are never blocked.
+        this.preloadProxyCore();
+      }).catch((err: BusinessError) => {
         appLogger.errorObject(TAG, 'CoreServices.init failed: ' + err.message, err);
       });
     } catch (err) {
       appLogger.errorObject(TAG, 'CoreServices.init exception', err as Object);
+    }
+  }
+
+  /**
+   * Iter 35C cold-start overlap: dlopen the 68 MB `libmihomo_core.so` while
+   * EntryAbility.onCreate + loadContent are still running, instead of paying
+   * the 39–287 ms load inside `AppCoordinator.initRuntimeBranch()`.
+   *
+   * Fire-and-forget and fully non-fatal: `MihomoCore.load()` is idempotent
+   * (the coordinator's later `ensureCoreLoaded()` reuses the cached result)
+   * and catches every NAPI failure in-band, so a broken/absent kernel simply
+   * leaves the proxy unavailable exactly as before. Only numeric timing is
+   * logged — no paths, no secrets.
+   */
+  private preloadProxyCore(): void {
+    if (MihomoCore.isAvailable()) {
+      return;
+    }
+    try {
+      const startMs: number = Date.now();
+      const ok: boolean = MihomoCore.load(this.context.bundleCodeDir, this.context.filesDir).ok;
+      appLogger.info(TAG, 'mihomo core pre-loaded in AbilityStage ok=' + ok.toString()
+        + ' in ' + (Date.now() - startMs).toString() + 'ms');
+    } catch (err) {
+      // A failed pre-load must never break launch: the coordinator's
+      // ensureCoreLoaded() retries and reports through the normal gate.
+      appLogger.errorObject(TAG, 'mihomo core pre-load exception', err as Object);
     }
   }
 

@@ -185,6 +185,8 @@ import {
   buildDeferredEnhancementScripts,
   buildDefaultEnhancementScripts
 } from '../main/ets/web/WebEnhancementScripts';
+import { shouldStartProxyEarlyDuringInit } from '../main/ets/app/AppCoordinator';
+import { ProxyRuntimeState } from '../main/ets/contracts/ProxyContracts';
 
 export default function webPerformanceTest() {
   describe('webPerformance', () => {
@@ -1571,6 +1573,49 @@ export default function webPerformanceTest() {
         expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('console.log')).assertEqual(-1);
         expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('"scroll"')).assertEqual(-1);
         expect(WEB_NOTIFICATION_BRIDGE_JS.split('subtree:true').length - 1).assertEqual(1);
+      });
+    });
+
+    // ---------- Iteration 35C: early proxy boot during cold start ----------
+
+    describe('iter35cEarlyProxyBoot', () => {
+      it('firesOnlyForARequiredManualIdleBoot', 0, () => {
+        // The one allowed combination: a proxy is required, automation does
+        // not own the boot, the user did not choose DIRECT, kernel is IDLE.
+        expect(shouldStartProxyEarlyDuringInit(true, false, false,
+          ProxyRuntimeState.IDLE)).assertTrue();
+      });
+
+      it('neverBootsWhenNoProxyIsRequired', 0, () => {
+        // Intentional DIRECT (dorm router `out world` SSID rule →
+        // DISABLE_PROXY, or the user turned the proxy off): zero kernel work.
+        expect(shouldStartProxyEarlyDuringInit(false, false, false,
+          ProxyRuntimeState.IDLE)).assertFalse();
+      });
+
+      it('defersToTheAutomationOwnedBoot', 0, () => {
+        // ENABLE_STANDARD / ENABLE_CHAINED: the network watcher applies the
+        // mode FIRST and then boots, exactly as before Iter 35C.
+        expect(shouldStartProxyEarlyDuringInit(true, true, false,
+          ProxyRuntimeState.IDLE)).assertFalse();
+      });
+
+      it('manualDirectIntentAlwaysWins', 0, () => {
+        expect(shouldStartProxyEarlyDuringInit(true, false, true,
+          ProxyRuntimeState.IDLE)).assertFalse();
+        expect(shouldStartProxyEarlyDuringInit(false, false, true,
+          ProxyRuntimeState.IDLE)).assertFalse();
+      });
+
+      it('neverDoubleStartsANonIdleRuntime', 0, () => {
+        expect(shouldStartProxyEarlyDuringInit(true, false, false,
+          ProxyRuntimeState.STARTING)).assertFalse();
+        expect(shouldStartProxyEarlyDuringInit(true, false, false,
+          ProxyRuntimeState.RUNNING)).assertFalse();
+        expect(shouldStartProxyEarlyDuringInit(true, false, false,
+          ProxyRuntimeState.STOPPING)).assertFalse();
+        expect(shouldStartProxyEarlyDuringInit(true, false, false,
+          ProxyRuntimeState.ERROR)).assertFalse();
       });
     });
 

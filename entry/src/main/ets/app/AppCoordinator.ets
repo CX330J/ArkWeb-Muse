@@ -536,6 +536,30 @@ export function shouldPollLiveTraffic(disposed: boolean, pageVisible: boolean,
   return !disposed && pageVisible && hubVisible && state === ProxyRuntimeState.RUNNING;
 }
 
+/**
+ * Iter 35C: may `AppCoordinator.initRuntimeBranch()` fire the startup proxy
+ * boot EARLY, overlapping the config build + kernel start + readiness probe
+ * with the remaining cold-start work (HUKS session restore, document-start
+ * script build, web-host remount)?
+ *
+ * Pure so both mirrored unit suites pin the fail-closed truth table:
+ *  - `proxyRequired === false` (an intentional DIRECT runtime, e.g. the dorm
+ *    router `out world` SSID rule → DISABLE_PROXY, or the user turned the
+ *    proxy off) must NEVER boot the kernel;
+ *  - `automationOwnsBoot === true` (the automation engine itself decided
+ *    ENABLE_STANDARD / ENABLE_CHAINED) keeps the existing ordering: the
+ *    network watcher applies the mode FIRST and then boots, after init;
+ *  - an explicit manual DIRECT intent wins over everything;
+ *  - only a genuinely IDLE runtime may be booted — STARTING / RUNNING /
+ *    STOPPING / ERROR are never double-started.
+ */
+export function shouldStartProxyEarlyDuringInit(proxyRequired: boolean,
+  automationOwnsBoot: boolean, manualDirectIntent: boolean,
+  currentState: ProxyRuntimeState): boolean {
+  return proxyRequired && !automationOwnsBoot && !manualDirectIntent &&
+    currentState === ProxyRuntimeState.IDLE;
+}
+
 function copyProxySnapshot(source: ProxySnapshot): ProxySnapshot {
   const copy: ProxySnapshot = {
     state: source.state,
@@ -612,6 +636,11 @@ export class AppCoordinator {
    * listeners would double-publish every state transition).
    */
   private proxySubscribed: boolean = false;
+  /**
+   * Iter 35C: true when `initRuntimeBranch()` already fired the startup
+   * proxy boot, so the post-Promise.all section must not start it again.
+   */
+  private earlyStartupTriggered: boolean = false;
   /** Unsubscribe handle for the manager snapshot listener (see dispose()). */
   private proxyUnsubscribe: (() => void) | null = null;
   private pageVisible: boolean = true;
@@ -823,6 +852,9 @@ export class AppCoordinator {
       return;
     }
     this.initStarted = true;
+    // Iter 35C: each (re)try decides the early boot afresh; a failed attempt's
+    // flag must not suppress the retry's post-init startup boot.
+    this.earlyStartupTriggered = false;
     // P1-6: yield one macrotask BEFORE any synchronous cold-start work, so
     // ArkUI paints the initial loading-spinner frame first. The `dlopen` of
     // the 68 MB core and the YAML parsing otherwise block that very first
@@ -907,6 +939,11 @@ export class AppCoordinator {
       this.automationState =
         mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
       this.evaluateProxyRequirement(settings.getCached(), this.networkEnv);
+      // Iter 35C: an early boot fired from the runtime branch may already have
+      // flipped the runtime to STARTING; its snapshot listeners updated
+      // `proxySnapshot` but NOT the shell projection (the manager listener
+      // only fires on `publish()`, which happens inside the manager's async
+      // lifecycle). Re-project now so the first paint shows the live state.
       this.refreshProxyData();
       // `initialized` FIRST so the gate projection uses the real policy (not
       // the pre-init "initializing" placeholder) on the very first paint.
@@ -918,7 +955,11 @@ export class AppCoordinator {
       // manual saved setting boots enable() directly. Either way the gate only
       // opens after verifiedExitReady === true.
       this.proxyManager.startNetworkWatcher();
-      if (this.proxyRequired && !this.automationBootsProxy && !this.manualDirectIntent &&
+      // Iter 35C: the runtime branch may already have fired the boot early.
+      // Skip the duplicate when it did (enableForStartup is also guarded by
+      // `busy`, but never issuing a second call keeps the logs unambiguous).
+      if (!this.earlyStartupTriggered && this.proxyRequired && !this.automationBootsProxy &&
+        !this.manualDirectIntent &&
         this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
         // audit-1 P2-23: startup acquisition is NOT a user action — it must
         // never record manualOverrideNetworkKey and poison automation.
@@ -990,6 +1031,13 @@ export class AppCoordinator {
    * registry and the 68 MB `libmihomo_core.so` dlopen. Runs concurrently with
    * the HUKS profile restore, so the core load overlaps the vault work
    * instead of blocking the later `startCore()`.
+   *
+   * Iter 35C: once this branch's own prerequisites are ready, the startup
+   * proxy boot is fired HERE (non-blocking) so the ~0.7 s `buildActiveConfig`
+   * + `startCore` + `/version` readiness probe overlap the remaining cold
+   * start (HUKS session restore, document-start script build, web-host
+   * remount). The fail-closed gate is untouched: `initialized` stays false
+   * and `proxyGateReady` only flips after a verified exit.
    */
   private async initRuntimeBranch(context: common.UIAbilityContext,
     settings: ProxySettingsStore, prefs: IPreferencesStore, vault: ISecureVault,
@@ -1010,10 +1058,57 @@ export class AppCoordinator {
       this.initSubLoadMs = Date.now() - subStartMs;
     }
     // Warm the NAPI core here (idempotent; enable()/startCore() reuse the
-    // cached load result).
+    // cached load result). Iter 35C: normally already dlopen'd by
+    // MyAbilityStage, so this is a cheap cache hit.
     const coreStartMs: number = Date.now();
     this.proxyManager.ensureCoreLoaded();
     this.initCoreLoadMs = Date.now() - coreStartMs;
+    await this.startProxyEarlyIfReady(settings);
+  }
+
+  /**
+   * Iter 35C: overlap the startup proxy boot with the rest of cold start.
+   *
+   * Runs after this branch's prerequisites settled (settings loaded, manager
+   * wired, pool primed, core loaded). Publishes the real settings projection
+   * and the fail-closed requirement BEFORE firing, so any snapshot the
+   * manager emits from now on is projected against the true policy. The boot
+   * itself is fire-and-forget; `shouldStartProxyEarlyDuringInit()` keeps the
+   * intentional-DIRECT / automation-owned / non-IDLE cases exactly on the
+   * original post-init path.
+   */
+  private async startProxyEarlyIfReady(settings: ProxySettingsStore): Promise<void> {
+    const snap: ProxySettingsSnapshot = settings.getCached();
+    this.settings = settings;
+    this.chainConfig = snap.chainAdvanced;
+    this.filterConfig = this.loadFilterConfig();
+    this.filterDraft = this.cloneFilterConfig(this.filterConfig);
+    if (!this.proxySubscribed) {
+      this.proxyUnsubscribe = this.proxyManager.subscribe((snapshot: ProxySnapshot): void => {
+        this.handleProxySnapshot(snapshot);
+      });
+      this.proxySubscribed = true;
+    }
+    this.automationConfig = await this.proxyManager.getAutomationConfig();
+    this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
+    this.automationState =
+      mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
+    this.evaluateProxyRequirement(snap, this.networkEnv);
+    if (!shouldStartProxyEarlyDuringInit(this.proxyRequired, this.automationBootsProxy,
+      this.manualDirectIntent, this.proxyManager.getSnapshot().state)) {
+      return;
+    }
+    this.earlyStartupTriggered = true;
+    CoreServices.logger.info(TAG, 'startup proxy boot fired early (overlapping cold-start work)');
+    // audit-1 P2-23: startup acquisition is NOT a user action — it must
+    // never record manualOverrideNetworkKey and poison automation.
+    this.proxyManager.enableForStartup().then((): void => {
+      this.refreshProxyData();
+      this.refreshGateView();
+      this.publish();
+    }).catch((err: Object): void => {
+      CoreServices.logger.warn(TAG, 'startup proxy enable failed: ' + this.errText(err));
+    });
   }
 
   /** Awaits one cold-start branch without rejecting; keeps the first error. */
