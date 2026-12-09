@@ -24,10 +24,14 @@
  * microtask (before the next paint) and batches display-list resets behind
  * one 120 ms debounce; its scheduled passes are ONLY: one sig-gated pass
  * at DOMContentLoaded +250 ms, one safety forced pass at load +1500 ms,
- * one sig-gated pass at route +250 ms plus one safety forced pass at
- * +1800 ms, and a single sig-gated pass at click +250 ms (clicks never
- * force a layout). Every route/click timer is cancellable and
- * generation-gated, so a burst of taps cannot accumulate passes. Iteration
+ * one sig-gated pass at route +250 ms plus one conditional forced pass at
+ * +1800 ms (Iteration 31A: skipped when the route produced zero SVG
+ * churn), and a single sig-gated pass at click +250 ms (clicks never
+ * force a layout). The click, observer and +1800 ms route passes run in a
+ * `requestIdleCallback` slice (rAF fallback) and, after cold load, scan
+ * only the observer-fed dirty-SVG set instead of the whole document.
+ * Every route/click timer is cancellable and generation-gated, so a burst
+ * of taps cannot accumulate passes. Iteration
  * 26D adds exactly ONE more pass: a forced repair debounced 220 ms after a
  * viewport-height change of >= 40 px (IME open/close, orientation), because
  * a viewport resize invalidates Skia's display list without mutating any
@@ -453,6 +457,33 @@ export const SVG_RESIZE_MIN_DELTA_PX: number = 40;
  * has settled.
  */
 export const SVG_RESIZE_DEBOUNCE_MS: number = 220;
+/**
+ * Upper bound on the per-route dirty-SVG list (Iteration 31A P0-1). The
+ * MutationObserver records changed/inserted SVGs so click/observer passes
+ * repair only what changed; if a pathological page mutates more than this
+ * many SVGs between passes, the next pass falls back to one full scan.
+ */
+export const SVG_NUDGE_DIRTY_MAX: number = 128;
+/**
+ * `requestIdleCallback` timeout for the non-first-paint repair passes
+ * (Iteration 31A P0-1). The callback yields to React's 300–700 ms click /
+ * route longtasks but is guaranteed to run within 500 ms.
+ */
+export const SVG_NUDGE_IDLE_TIMEOUT_MS: number = 500;
+/**
+ * Max unique regional `scontent-*.fbcdn.net` origins learned per document
+ * by the passive resource PerformanceObserver (Iteration 31A P0-2).
+ */
+export const FB_LEARNED_PRENCONNECT_MAX: number = 4;
+/**
+ * Delay after `load` before the one-shot idle Next.js chunk prewarm (ms,
+ * Iteration 31A P0-3). Runs after the icon retry and SVG safety passes.
+ */
+export const NEXT_CHUNK_PREWARM_DELAY_MS: number = 2500;
+/** Max same-origin `/_next/static/chunks/*.js` URLs warmed per document. */
+export const NEXT_CHUNK_PREWARM_MAX: number = 4;
+/** Stagger between successive chunk warm requests (ms). */
+export const NEXT_CHUNK_PREWARM_STAGGER_MS: number = 150;
 
 /**
  * Passive icon warm-up + broken-icon recovery for Muse pages.
@@ -550,6 +581,33 @@ export const SVG_RESIZE_DEBOUNCE_MS: number = 220;
  *    click and observer passes keep the complex-path signature gate, so
  *    ordinary browsing pays zero extra reflow work.
  *
+ *    Iteration 31A (iter30c P0-1 / P0-2 / P0-3) keeps every safety pass
+ *    above but removes its per-tap cost and longtask collisions:
+ *    - The MutationObserver feeds a bounded dirty-SVG list (changed `d`
+ *      attributes plus inserted SVG/path owners). Once the forced
+ *      cold-load pass closes (`coldLoadDone`), non-forced passes inspect
+ *      ONLY that list — a click in a 50-message chat no longer walks every
+ *      SVG. Full-document scans remain only for the initial cold load,
+ *      forced passes and the includeShort IME-resize pass.
+ *    - `routeSawSvgChange` is reset on every route schedule and set by any
+ *      observer-visible SVG mutation; the +1800 ms route pass SKIPS the
+ *      forced full-document reflow when the route produced zero SVG churn
+ *      and runs one dirty/sig-gated pass instead (usually a no-op).
+ *    - The click +250 ms, observer +120 ms and route +1800 ms passes run
+ *      inside `requestIdleCallback({timeout:500})` (rAF fallback), so SVG
+ *      display-list repair yields to React's 300–700 ms click/route
+ *      longtasks instead of piling onto the same frame.
+ *    - A buffered resource PerformanceObserver learns up to 4 unique
+ *      regional `scontent-*.fbcdn.net` origins and injects one validated
+ *      preconnect per origin (strict credential-free origin capture), so
+ *      an exit drifting from iad6 to iad3/dfw/ord/sjc still gets its media
+ *      CDN warm on first sight.
+ *    - After load + 2500 ms, one idle pass warms up to 4 unique
+ *      same-origin `/_next/static/chunks/*.js` URLs advertised by the page
+ *      (prefetch/preload/modulepreload links or __NEXT_DATA__ /
+ *      self.__next_f inline payloads) with staggered low-priority
+ *      same-origin fetches; failures are swallowed and nothing is mutated.
+ *
  * The only layout mutation is the synchronous display:none → restore inside
  * one task (no paint occurs in between, so nothing flickers and hit-testing
  * is unchanged after the task). No click is forged and no request is
@@ -578,6 +636,44 @@ const ICON_BOOST_JS_BODY: string =
   'head.appendChild(link);' +
   '}catch(e){}};' +
   'for(var i=0;i<origins.length;i++){addPreconnect(origins[i]);}' +
+  // ---- Iteration 31A P0-2: session-learned regional media preconnect ----
+  // Muse images/videos are served from per-exit regional hosts (observed:
+  // scontent-iad6-1.xx.fbcdn.net, 1,180.5 ms cold TCP+TLS). The fixed list
+  // above only covers the generic names, so a passive buffered resource
+  // PerformanceObserver learns up to FB_LEARNED_PRENCONNECT_MAX unique
+  // `scontent-*.fbcdn.net` origins and injects ONE preconnect per origin
+  // (addPreconnect dedupes). The credential-free origin capture plus the
+  // strict /^https:\/\/[a-z0-9.-]+\.fbcdn\.net$/i check reject paths,
+  // queries, ports, userinfo and lookalike suffixes. The observer
+  // disconnects as soon as the cap is reached.
+  'var FB_ORIGIN_RE=/^https:\\/\\/[a-z0-9.-]+\\.fbcdn\\.net$/i;' +
+  'var FB_RESOURCE_RE=/^(https:\\/\\/[a-z0-9.-]+\\.fbcdn\\.net)(?:[\\/?#]|$)/i;' +
+  'var learnedOrigins={};var learnedCount=0;var mediaObserver=null;' +
+  'var learnFbOrigin=function(rawUrl){try{' +
+  'if(learnedCount>=' + FB_LEARNED_PRENCONNECT_MAX.toString() + '){return;}' +
+  'var match=FB_RESOURCE_RE.exec(String(rawUrl||""));' +
+  'if(!match){return;}' +
+  'var origin=String(match[1]||"").toLowerCase();' +
+  'if(!FB_ORIGIN_RE.test(origin)){return;}' +
+  // static.xx / scontent.xx are already preconnected above; only regional
+  // metro hosts are worth a learned hint.
+  'if(origin.indexOf("https://scontent-")!==0){return;}' +
+  'if(learnedOrigins[origin]){return;}' +
+  'learnedOrigins[origin]=true;learnedCount++;' +
+  'addPreconnect(origin);' +
+  'if(learnedCount>=' + FB_LEARNED_PRENCONNECT_MAX.toString() + '&&mediaObserver){' +
+  'try{mediaObserver.disconnect();}catch(e){}mediaObserver=null;}' +
+  '}catch(e){}};' +
+  'try{' +
+  'if(typeof PerformanceObserver==="function"){' +
+  'mediaObserver=new PerformanceObserver(function(list){try{' +
+  'var entries=list.getEntries();' +
+  'for(var i=0;i<entries.length&&learnedCount<' + FB_LEARNED_PRENCONNECT_MAX.toString() + ';i++){' +
+  'learnFbOrigin(entries[i].name);}' +
+  '}catch(e){}});' +
+  'mediaObserver.observe({type:"resource",buffered:true});' +
+  '}' +
+  '}catch(e){mediaObserver=null;}' +
   // ---- Inline-SVG first-paint repair (Iteration 19A / lab B1 + B2a) ----
   // ArkWeb API 26's Skia first paint can drop complex inline
   // <svg><path d="..."> payloads. A compositor-only transform (16A) could
@@ -593,6 +689,20 @@ const ICON_BOOST_JS_BODY: string =
   'var svgNudged=0;' +
   'window.' + SVG_TOTAL_WINDOW_KEY + '=0;' +
   'window.' + SVG_NUDGED_WINDOW_KEY + '=0;' +
+  // Iteration 31A P0-1: dirty-set tracking. The observer feeds every
+  // changed/inserted <svg> into a bounded list; after cold load a
+  // non-forced pass repairs ONLY those SVGs (O(changed)) instead of
+  // re-walking every SVG in a long chat. `routeSawSvgChange` records
+  // whether the current route produced any SVG churn at all, so the
+  // +1800 ms route timer can skip its forced full-document reflow.
+  'var dirtySvgs=[];var dirtyOverflow=false;var coldLoadDone=false;' +
+  'var routeSawSvgChange=false;' +
+  'var markSvgDirty=function(svg){try{' +
+  'if(!svg){return;}' +
+  'for(var i=0;i<dirtySvgs.length;i++){if(dirtySvgs[i]===svg){return;}}' +
+  'if(dirtySvgs.length>=' + SVG_NUDGE_DIRTY_MAX.toString() + '){dirtyOverflow=true;return;}' +
+  'dirtySvgs.push(svg);' +
+  '}catch(e){}};' +
   'var hasComplexPath=function(svg){try{' +
   'var paths=svg.querySelectorAll?svg.querySelectorAll("path"):null;' +
   'if(!paths){return false;}' +
@@ -649,13 +759,27 @@ const ICON_BOOST_JS_BODY: string =
   // Iteration 24D P0-1: a hidden document never pays a forced layout.
   'if(document.hidden){return;}' +
   'if(!document.querySelectorAll){return;}' +
-  'var svgs=document.querySelectorAll("svg");' +
+  // Iteration 31A P0-1: after cold load, non-forced passes scan ONLY the
+  // observer-fed dirty set. A full-document scan survives ONLY for the
+  // initial cold load, a forced pass and the includeShort IME-resize pass;
+  // a full scan also resets the dirty set because every SVG was just
+  // inspected. An empty dirty set makes the pass a true no-op (0 layouts).
+  'var svgs=null;var dirtyPass=false;' +
+  'if(force!==true&&includeShort!==true&&coldLoadDone&&!dirtyOverflow){' +
+  'if(dirtySvgs.length===0){return;}' +
+  'svgs=dirtySvgs;dirtySvgs=[];dirtyPass=true;' +
+  '}else{' +
+  'svgs=document.querySelectorAll("svg");' +
+  'dirtySvgs=[];dirtyOverflow=false;' +
+  '}' +
   'if(!svgs){return;}' +
-  'window.' + SVG_TOTAL_WINDOW_KEY + '=svgs.length;' +
+  'if(!dirtyPass){window.' + SVG_TOTAL_WINDOW_KEY + '=svgs.length;}' +
   'var batch=[];' +
   'for(var i=0;i<svgs.length;i++){' +
   'var svg=svgs[i];' +
   'if(!svg){continue;}' +
+  // A removed React node cannot paint; skip it before any path walk.
+  'if(svg.isConnected===false){continue;}' +
   'var sig=inspectSvgPaths(svg);' +
   // Iteration 27B: the viewport-resize pass (includeShort=true) also
   // repairs short-path icons (<300 chars, <rect>/<circle>/<line>) that
@@ -696,19 +820,38 @@ const ICON_BOOST_JS_BODY: string =
   'var clearAll=function(arr){try{' +
   'for(var i=0;i<arr.length;i++){clearTimeout(arr[i]);}' +
   '}catch(e){}arr.length=0;};' +
+  // Iteration 31A P0-1: non-first-paint passes yield to React's 300–700 ms
+  // click/route longtasks. requestIdleCallback runs the repair in the first
+  // idle slice (or after the 500 ms timeout); engines without it fall back
+  // to rAF. First-paint cold-load passes stay direct.
+  'var scheduleIdle=function(fn,timeoutMs){try{' +
+  'if(window.requestIdleCallback){' +
+  'window.requestIdleCallback(fn,{timeout:timeoutMs||' +
+  SVG_NUDGE_IDLE_TIMEOUT_MS.toString() + '});return;}' +
+  '}catch(e){}' +
+  'try{requestAnimationFrame(fn);}catch(e){try{fn();}catch(e2){}}' +
+  '};' +
   'var scheduleRouteNudge=function(){try{' +
   'clearAll(routeTimers);' +
+  // Iteration 31A P0-1: a new route starts with zero observed SVG churn.
+  'routeSawSvgChange=false;' +
   'var gen=++routeGen;' +
   'routeTimers.push(setTimeout(function(){if(gen!==routeGen){return;}' +
   'runSvgNudge(false);},' + SVG_NUDGE_ROUTE_DELAY_MS.toString() + '));' +
   'routeTimers.push(setTimeout(function(){if(gen!==routeGen){return;}' +
-  'runSvgNudge(true);},' + SVG_NUDGE_SETTLE_DELAY_MS.toString() + '));' +
+  // Zero SVG churn during the route means the 24D forced full-document
+  // reflow would repair nothing: run one dirty/sig-gated pass instead
+  // (usually a true no-op) and keep the frame for React's route render.
+  'if(!routeSawSvgChange){scheduleIdle(function(){runSvgNudge(false);});return;}' +
+  'scheduleIdle(function(){runSvgNudge(true);});},' +
+  SVG_NUDGE_SETTLE_DELAY_MS.toString() + '));' +
   '}catch(e){}};' +
   'var scheduleClickNudge=function(){try{' +
   'clearAll(clickTimers);' +
   'var gen=++clickGen;' +
   'clickTimers.push(setTimeout(function(){if(gen!==clickGen){return;}' +
-  'runSvgNudge(false);},' + SVG_NUDGE_CLICK_DELAY_MS.toString() + '));' +
+  'scheduleIdle(function(){runSvgNudge(false);});},' +
+  SVG_NUDGE_CLICK_DELAY_MS.toString() + '));' +
   '}catch(e){}};' +
   // Cold-load schedule: ONE sig-gated pass after DOMContentLoaded and ONE
   // safety forced pass after load. Later hydration mutations are covered
@@ -717,7 +860,10 @@ const ICON_BOOST_JS_BODY: string =
   'setTimeout(function(){runSvgNudge(false);},' + SVG_NUDGE_LOAD_EARLY_MS.toString() + ');' +
   '}catch(e){}};' +
   'var armSafetyNudge=function(){try{' +
-  'setTimeout(function(){runSvgNudge(true);},' + SVG_NUDGE_LOAD_LATE_MS.toString() + ');' +
+  // Iteration 31A P0-1: the one forced cold-load pass also closes the
+  // cold-load window — from here on non-forced passes use the dirty set.
+  'setTimeout(function(){runSvgNudge(true);coldLoadDone=true;},' +
+  SVG_NUDGE_LOAD_LATE_MS.toString() + ');' +
   '}catch(e){}};' +
   'try{window.addEventListener("popstate",scheduleRouteNudge,{passive:true});}catch(e){}' +
   'try{' +
@@ -775,8 +921,8 @@ const ICON_BOOST_JS_BODY: string =
   'var scheduleObserverNudge=function(){try{' +
   'if(observerNudgeTimer){clearTimeout(observerNudgeTimer);}' +
   'observerNudgeTimer=setTimeout(function(){observerNudgeTimer=0;' +
-  'requestAnimationFrame(function(){requestAnimationFrame(function(){' +
-  'runSvgNudge(false);});});},' + SVG_NUDGE_OBSERVER_DEBOUNCE_MS.toString() + ');' +
+  'scheduleIdle(function(){requestAnimationFrame(function(){requestAnimationFrame(function(){' +
+  'runSvgNudge(false);});});});},' + SVG_NUDGE_OBSERVER_DEBOUNCE_MS.toString() + ');' +
   '}catch(e){}};' +
   'var nearestSvg=function(node){try{' +
   'var n=node;' +
@@ -791,15 +937,17 @@ const ICON_BOOST_JS_BODY: string =
   'for(var i=0;i<muts.length;i++){var mu=muts[i];' +
   'if(mu.type==="attributes"){' +
   'var host=nearestSvg(mu.target);' +
-  'if(host){applySvgFilterTo(host);}' +
+  'if(host){applySvgFilterTo(host);markSvgDirty(host);routeSawSvgChange=true;}' +
   'relevant=true;continue;}' +
   'var nodes=mu.addedNodes||[];' +
   'for(var j=0;j<nodes.length;j++){var nd=nodes[j];' +
   'if(!nd||nd.nodeType!==1){continue;}' +
   'var tag=nd.tagName?String(nd.tagName).toLowerCase():"";' +
-  'if(tag==="svg"){applySvgFilterTo(nd,true);relevant=true;}' +
+  'if(tag==="svg"){applySvgFilterTo(nd,true);markSvgDirty(nd);' +
+  'routeSawSvgChange=true;relevant=true;}' +
   'else if(tag==="path"){var owner=nearestSvg(nd);' +
-  'if(owner){applySvgFilterTo(owner);}relevant=true;}' +
+  'if(owner){applySvgFilterTo(owner);markSvgDirty(owner);}' +
+  'routeSawSvgChange=true;relevant=true;}' +
   'else{' +
   // Iteration 27B: keep the 24D O(1) early-exit guard at the FIRST nested
   // <svg> (non-icon subtrees still allocate nothing), but once one exists
@@ -814,6 +962,8 @@ const ICON_BOOST_JS_BODY: string =
   'var nested=nd.querySelectorAll?nd.querySelectorAll("svg"):' +
   '(nd.getElementsByTagName?nd.getElementsByTagName("svg"):[]);' +
   'for(var s=0;s<nested.length;s++){applySvgFilterTo(nested[s],true);}' +
+  'for(var s2=0;s2<nested.length;s2++){markSvgDirty(nested[s2]);}' +
+  'routeSawSvgChange=true;' +
   'relevant=true;' +
   '}' +
   '}' +
@@ -868,6 +1018,79 @@ const ICON_BOOST_JS_BODY: string =
   '};' +
   'if(document.readyState==="complete"){afterLoad();}' +
   'else{window.addEventListener("load",afterLoad,{once:true});}' +
+  // ---- Iteration 31A P0-3: bounded idle Next.js chunk prewarm ----
+  // muse.ai ships route bundles under /_next/static/chunks/*.js; the first
+  // Settings/More open paid ~1.1 s for one. After load + 2500 ms, in an
+  // idle slice, warm up to NEXT_CHUNK_PREWARM_MAX unique same-origin chunk
+  // URLs that the page already advertises (link prefetch/preload/
+  // modulepreload or inline __NEXT_DATA__ / self.__next_f payloads) but
+  // has NOT loaded yet. Every URL is re-validated against location.origin
+  // plus the strict /_next/static/chunks/<name>.js path, fetches are
+  // staggered NEXT_CHUNK_PREWARM_STAGGER_MS apart with priority:"low" and
+  // credentials:"same-origin", failures are swallowed, no DOM state is
+  // mutated and the pass can run only ONCE per document.
+  'var chunkPrewarmStarted=false;' +
+  'var warmChunk=function(url){try{' +
+  'var p=fetch(url,{priority:"low",credentials:"same-origin"});' +
+  'if(p&&typeof p.catch==="function"){p.catch(function(){});}' +
+  '}catch(e){}};' +
+  'var prewarmNextChunks=function(){try{' +
+  'if(chunkPrewarmStarted){return;}' +
+  'if(document.hidden){return;}' +
+  'if(!/(^|\\.)muse\\.ai$/.test(String(location.hostname||"").toLowerCase())){return;}' +
+  'if(typeof fetch!=="function"){return;}' +
+  'chunkPrewarmStarted=true;' +
+  'var origin=String(location.origin||"");' +
+  'if(!/^https:\\/\\/[a-z0-9.-]+$/i.test(origin)){return;}' +
+  'var chunkPrefix=origin+"/_next/static/chunks/";' +
+  'var chunkPath=/^\\/_next\\/static\\/chunks\\/[A-Za-z0-9._~-]+\\.js$/;' +
+  'var loaded={};' +
+  'try{' +
+  'var scripts=document.scripts||[];' +
+  'for(var i=0;i<scripts.length;i++){' +
+  'var src=scripts[i]&&scripts[i].src?String(scripts[i].src):"";' +
+  'if(src){loaded[src]=true;}' +
+  '}' +
+  '}catch(e){}' +
+  'var urls=[];var seen={};' +
+  'var consider=function(raw){try{' +
+  'if(!raw||urls.length>=' + NEXT_CHUNK_PREWARM_MAX.toString() + '){return;}' +
+  'var abs="";' +
+  'try{abs=new URL(String(raw),location.href).href;}catch(e){return;}' +
+  'if(abs.indexOf(chunkPrefix)!==0){return;}' +
+  'if(!chunkPath.test(abs.substring(origin.length))){return;}' +
+  'if(loaded[abs]||seen[abs]){return;}' +
+  'seen[abs]=true;urls.push(abs);' +
+  '}catch(e){}};' +
+  'try{' +
+  'var links=document.querySelectorAll(\'link[rel="prefetch"],link[rel="preload"],' +
+  'link[rel="modulepreload"],link[href*="/_next/static/chunks/"]\');' +
+  'for(var l=0;l<links.length&&urls.length<' + NEXT_CHUNK_PREWARM_MAX.toString() + ';l++){' +
+  'consider(links[l].href||links[l].getAttribute("href"));}' +
+  '}catch(e){}' +
+  'try{' +
+  'var allScripts=document.querySelectorAll("script");' +
+  'for(var t=0;t<allScripts.length&&urls.length<' + NEXT_CHUNK_PREWARM_MAX.toString() + ';t++){' +
+  'var el=allScripts[t];' +
+  'if(!el||el.src){continue;}' +
+  'var text=el.textContent||"";' +
+  'if(text.indexOf("/_next/static/chunks/")<0){continue;}' +
+  'if(text.indexOf("__NEXT_DATA__")<0&&text.indexOf("self.__next_f")<0){continue;}' +
+  'var re=/\\/_next\\/static\\/chunks\\/[A-Za-z0-9._~-]+\\.js/g;var match;' +
+  'while((match=re.exec(text))&&urls.length<' + NEXT_CHUNK_PREWARM_MAX.toString() + '){' +
+  'consider(match[0]);}' +
+  '}' +
+  '}catch(e){}' +
+  'var scheduleWarm=function(u,delay){setTimeout(function(){warmChunk(u);},delay);};' +
+  'for(var w=0;w<urls.length;w++){' +
+  'scheduleWarm(urls[w],w*' + NEXT_CHUNK_PREWARM_STAGGER_MS.toString() + ');}' +
+  '}catch(e){}};' +
+  'var armChunkPrewarm=function(){try{' +
+  'setTimeout(function(){scheduleIdle(prewarmNextChunks,2000);},' +
+  NEXT_CHUNK_PREWARM_DELAY_MS.toString() + ');' +
+  '}catch(e){}};' +
+  'if(document.readyState==="complete"){armChunkPrewarm();}' +
+  'else{window.addEventListener("load",armChunkPrewarm,{once:true});}' +
   'return "armed";' +
   '}catch(e){return "error";}})();';
 

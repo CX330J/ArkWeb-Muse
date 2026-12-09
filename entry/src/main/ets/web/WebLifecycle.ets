@@ -488,6 +488,15 @@ export const MUSE_PREWARM_TARGETS: Array<PrewarmTarget> = [
 export const FB_STATIC_CDN_ORIGIN: string = 'https://static.xx.fbcdn.net';
 /** Meta content CDN serving muse.ai's icon/image/avatar payloads. */
 export const FB_CONTENT_CDN_ORIGIN: string = 'https://scontent.xx.fbcdn.net';
+/**
+ * Exact Ashburn (iad6) regional Meta content CDN observed serving the first
+ * reward / video open on the Pura 80 (Iteration 30C): the cold TCP+TLS
+ * connect to this host alone cost 1,180.5 ms. Regional `scontent-*` hosts
+ * are assigned per client exit, so this is the observed US-East member of
+ * the family; the injected session learner in WebEnhancementScripts covers
+ * any later metro drift (iad3 / dfw / ord / sjc).
+ */
+export const FB_REGIONAL_CONTENT_CDN_ORIGIN: string = 'https://scontent-iad6-1.xx.fbcdn.net';
 
 /**
  * Post-gate warm-up set (Iteration 12C, expanded from 8B). Once the proxy
@@ -509,6 +518,33 @@ export const POST_GATE_PREWARM_TARGETS: Array<PrewarmTarget> = [
   { url: FB_STATIC_CDN_ORIGIN, sockets: 6 },
   { url: FB_CONTENT_CDN_ORIGIN, sockets: 4 },
   { url: 'https://auth.muse.ai', sockets: 2 }
+];
+
+/**
+ * Regional content-CDN targets added by Iteration 31A P0-2. Kept in a
+ * separate table so the pinned Iteration 12C five-target contract
+ * (`POST_GATE_PREWARM_TARGETS`) stays byte-identical while the observed
+ * Ashburn host still warms in the SAME post-gate pass. Every entry here is
+ * warmed ONLY through `prewarmPostGateOrigins()`, i.e. strictly after the
+ * fail-closed proxy gate opens — never on a direct socket.
+ */
+export const POST_GATE_REGIONAL_PREWARM_TARGETS: Array<PrewarmTarget> = [
+  { url: FB_REGIONAL_CONTENT_CDN_ORIGIN, sockets: 2 }
+];
+
+/**
+ * Canonical string view of every origin warmed after the proxy gate opens:
+ * the five pinned targets plus the observed regional content CDN. The
+ * pre-gate `MUSE_PREWARM_TARGETS` set stays free of every Meta CDN, so the
+ * regional host can only ever see a socket through the verified proxy exit.
+ */
+export const POST_GATE_PREWARM_ORIGINS: Array<string> = [
+  'https://muse.ai',
+  'https://www.muse.ai',
+  FB_STATIC_CDN_ORIGIN,
+  FB_CONTENT_CDN_ORIGIN,
+  FB_REGIONAL_CONTENT_CDN_ORIGIN,
+  'https://auth.muse.ai'
 ];
 
 /** Monotonic gate-open epoch allocator (module-wide). */
@@ -542,6 +578,13 @@ export function prewarmPostGateOrigins(epoch: number, nowMs: number = Date.now()
   for (let i = 0; i < POST_GATE_PREWARM_TARGETS.length; i++) {
     const target: PrewarmTarget = POST_GATE_PREWARM_TARGETS[i];
     prewarmOrigin(target.url, target.sockets);
+  }
+  // Iteration 31A P0-2: the observed regional media CDN warms in the same
+  // verified-exit pass, so the first reward/video open skips the measured
+  // 1,180.5 ms cold TCP+TLS connect. Still strictly post-gate only.
+  for (let i = 0; i < POST_GATE_REGIONAL_PREWARM_TARGETS.length; i++) {
+    const regionalTarget: PrewarmTarget = POST_GATE_REGIONAL_PREWARM_TARGETS[i];
+    prewarmOrigin(regionalTarget.url, regionalTarget.sockets);
   }
   return true;
 }

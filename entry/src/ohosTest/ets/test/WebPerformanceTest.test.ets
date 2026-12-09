@@ -41,6 +41,13 @@
  *    and the >= 40 px resize pass repairs short-path icons too
  *    (`includeShort`), so the mic joins the same batched display-list
  *    reset. Clicks and sig-gated observer passes stay short-path-free.
+ *  - Iteration 31A (iter30c P0-1/P0-2/P0-3): non-first-paint SVG passes
+ *    run in a requestIdleCallback slice and scan only the observer-fed
+ *    dirty set after cold load; the +1800 ms route pass skips its forced
+ *    reflow when the route produced zero SVG churn; the Ashburn iad6
+ *    regional CDN joins the POST-GATE-only prewarm; and ICON_BOOST learns
+ *    up to 4 regional *.fbcdn.net hosts plus warms up to 4 same-origin
+ *    Next.js chunk bundles once per document.
  *  - computeFirstScreenPaintMs: valid/zero/reversed/non-finite handling.
  *  - MuseNotifyBridge legacy notify(), structured notifyPayload(),
  *    isEnabled()/isForeground() probes and cancel() forwarding.
@@ -64,11 +71,15 @@ import {
   BF_CACHE_MAX_TTL_SEC,
   BfCacheSettings,
   FB_CONTENT_CDN_ORIGIN,
+  FB_REGIONAL_CONTENT_CDN_ORIGIN,
   FB_STATIC_CDN_ORIGIN,
   MUSE_PERF_LOG_PREFIX,
   MUSE_PREWARM_TARGETS,
   NOTIFY_BRIDGE_METHOD_LIST,
   PERF_UNAVAILABLE_MS,
+  POST_GATE_PREWARM_ORIGINS,
+  POST_GATE_PREWARM_TARGETS,
+  POST_GATE_REGIONAL_PREWARM_TARGETS,
   PREWARM_DEBOUNCE_MS,
   PROGRESS_PUBLISH_THRESHOLDS,
   RenderAnrPolicy,
@@ -118,14 +129,21 @@ import {
   shouldRearmFrameBoost
 } from '../../../main/ets/core/performance/FrameRateHelper';
 import {
+  FB_LEARNED_PRENCONNECT_MAX,
   HOVER_FIX_JS,
   ICON_BOOST_JS,
   ICON_BOOST_WINDOW_FLAG,
   ICON_RETRY_DATASET_KEY,
   ICON_RETRY_SCAN_DELAY_MS,
+  NEXT_CHUNK_PREWARM_DELAY_MS,
+  NEXT_CHUNK_PREWARM_MAX,
+  NEXT_CHUNK_PREWARM_STAGGER_MS,
   SVG_NUDGE_CLICK_DELAY_MS,
+  SVG_NUDGE_DIRTY_MAX,
+  SVG_NUDGE_IDLE_TIMEOUT_MS,
   SVG_NUDGE_LOAD_EARLY_MS,
   SVG_NUDGE_LOAD_LATE_MS,
+  SVG_NUDGE_OBSERVER_DEBOUNCE_MS,
   SVG_NUDGE_ROUTE_DELAY_MS,
   SVG_NUDGE_SETTLE_DELAY_MS,
   SVG_RESIZE_DEBOUNCE_MS,
@@ -695,6 +713,37 @@ export default function webPerformanceTest() {
       });
     });
 
+    // ---------- Iteration 31A P0-2: regional CDN post-gate prewarm ----------
+
+    describe('postGateRegionalCdnPrewarm', () => {
+      it('preconnectsObservedAshburnIad6HostPostGateOnly', 0, () => {
+        // iter30c measured 1,180.5 ms cold TCP+TLS to this exact host.
+        expect(FB_REGIONAL_CONTENT_CDN_ORIGIN).assertEqual('https://scontent-iad6-1.xx.fbcdn.net');
+        // The canonical post-gate origin list carries the observed regional
+        // host alongside the two generic Meta CDNs.
+        expect(POST_GATE_PREWARM_ORIGINS.indexOf(FB_REGIONAL_CONTENT_CDN_ORIGIN) >= 0).assertTrue();
+        expect(POST_GATE_PREWARM_ORIGINS.indexOf(FB_STATIC_CDN_ORIGIN) >= 0).assertTrue();
+        expect(POST_GATE_PREWARM_ORIGINS.indexOf(FB_CONTENT_CDN_ORIGIN) >= 0).assertTrue();
+        expect(POST_GATE_PREWARM_ORIGINS.length).assertEqual(6);
+        // The pinned five-target table stays intact; iad6 rides the regional
+        // table warmed by the SAME post-gate pass.
+        expect(POST_GATE_PREWARM_TARGETS.length).assertEqual(5);
+        expect(POST_GATE_REGIONAL_PREWARM_TARGETS.length).assertEqual(1);
+        expect(POST_GATE_REGIONAL_PREWARM_TARGETS[0].url)
+          .assertEqual(FB_REGIONAL_CONTENT_CDN_ORIGIN);
+        expect(POST_GATE_REGIONAL_PREWARM_TARGETS[0].sockets >= 1).assertTrue();
+        expect(POST_GATE_REGIONAL_PREWARM_TARGETS[0].sockets <= 6).assertTrue();
+        // POST-GATE ONLY: the pre-gate warm set never touches a Meta CDN, so
+        // the regional host cannot open a direct (unproxied) socket.
+        for (let i = 0; i < MUSE_PREWARM_TARGETS.length; i++) {
+          expect(MUSE_PREWARM_TARGETS[i].url.includes('fbcdn.net')).assertFalse();
+        }
+        for (let i = 0; i < POST_GATE_PREWARM_ORIGINS.length; i++) {
+          expect(POST_GATE_PREWARM_ORIGINS[i].startsWith('https://')).assertTrue();
+        }
+      });
+    });
+
     // ---------- Icon preconnect + broken-icon single retry (Iteration 12C) ----------
 
     describe('iconBoostScript', () => {
@@ -728,10 +777,14 @@ export default function webPerformanceTest() {
       it('hintsAsyncDecodingWithoutLayoutMutation', 0, () => {
         expect(ICON_BOOST_JS.includes('img.decoding="async"')).assertTrue();
         expect(ICON_BOOST_JS.includes('getBoundingClientRect')).assertTrue();
-        // Passive only: no style/layout writes, no synthetic clicks/requests.
+        // Passive only: no style/layout writes and no synthetic clicks. The
+        // ONE fetch call site is the bounded same-origin Next chunk prewarm
+        // (Iteration 31A P0-3); the icon retry never re-requests anything.
         expect(ICON_BOOST_JS.includes('.style')).assertFalse();
         expect(ICON_BOOST_JS.includes('.click(')).assertFalse();
-        expect(ICON_BOOST_JS.includes('fetch(')).assertFalse();
+        const fetchAt: number = ICON_BOOST_JS.indexOf('fetch(');
+        expect(fetchAt >= 0).assertTrue();
+        expect(ICON_BOOST_JS.indexOf('fetch(', fetchAt + 1)).assertEqual(-1);
         expect(ICON_BOOST_JS.includes('XMLHttpRequest')).assertFalse();
       });
 
@@ -868,6 +921,112 @@ export default function webPerformanceTest() {
         const clickBlock: string = ICON_BOOST_JS.substring(clickStart, initialStart);
         expect(clickBlock.includes('runSvgNudge(false)')).assertTrue();
         expect(clickBlock.includes('runSvgNudge(true')).assertFalse();
+      });
+    });
+
+    // ---------- Iteration 31A P0-1/P0-2/P0-3 in-page speedups ----------
+
+    describe('iter31aIconBoostSpeedups', () => {
+      it('idleSchedulesNonFirstPaintRepairPasses', 0, () => {
+        expect(SVG_NUDGE_IDLE_TIMEOUT_MS).assertEqual(500);
+        expect(ICON_BOOST_JS.includes('var scheduleIdle=function(fn,timeoutMs)')).assertTrue();
+        expect(ICON_BOOST_JS.includes('window.requestIdleCallback')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'window.requestIdleCallback(fn,{timeout:timeoutMs||' +
+            SVG_NUDGE_IDLE_TIMEOUT_MS.toString() + '});')).assertTrue();
+        // rAF fallback for engines without requestIdleCallback.
+        expect(ICON_BOOST_JS.includes('requestAnimationFrame(fn)')).assertTrue();
+        // Click +250 ms, observer +120 ms and route +1800 ms go idle; the
+        // cold-load DOMContentLoaded +250 ms / load +1500 ms passes stay
+        // direct so the first paint is still repaired synchronously.
+        expect(ICON_BOOST_JS.includes(
+          'scheduleIdle(function(){runSvgNudge(false);});},' +
+            SVG_NUDGE_CLICK_DELAY_MS.toString() + '));')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'scheduleIdle(function(){requestAnimationFrame(function(){requestAnimationFrame(function(){' +
+            'runSvgNudge(false);});});});},' +
+            SVG_NUDGE_OBSERVER_DEBOUNCE_MS.toString() + ');')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'scheduleIdle(function(){runSvgNudge(true);});},' +
+            SVG_NUDGE_SETTLE_DELAY_MS.toString() + '));')).assertTrue();
+      });
+
+      it('skipsForcedRouteReflowWhenNoSvgChanged', 0, () => {
+        // Declared AND reset on every route schedule; set by ANY
+        // observer-visible SVG insertion or `d` rewrite.
+        expect(ICON_BOOST_JS.split('routeSawSvgChange=false;').length >= 3).assertTrue();
+        expect(ICON_BOOST_JS.includes('routeSawSvgChange=true;')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(!routeSawSvgChange){scheduleIdle(function(){runSvgNudge(false);});return;}'))
+          .assertTrue();
+        // The observer feeds the dirty list on `d` rewrites, direct SVG
+        // inserts, path inserts and every nested SVG of an inserted subtree.
+        expect(ICON_BOOST_JS.includes('markSvgDirty(host);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('markSvgDirty(nd);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('markSvgDirty(owner);')).assertTrue();
+        expect(ICON_BOOST_JS.includes('markSvgDirty(nested[s2]);')).assertTrue();
+      });
+
+      it('scansOnlyDirtySvgsAfterColdLoad', 0, () => {
+        expect(SVG_NUDGE_DIRTY_MAX).assertEqual(128);
+        expect(ICON_BOOST_JS.includes(
+          'var dirtySvgs=[];var dirtyOverflow=false;var coldLoadDone=false;')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(dirtySvgs.length>=' + SVG_NUDGE_DIRTY_MAX.toString() +
+            '){dirtyOverflow=true;return;}')).assertTrue();
+        // Dirty pass: only the observer-fed list, no document walk.
+        expect(ICON_BOOST_JS.includes(
+          'if(force!==true&&includeShort!==true&&coldLoadDone&&!dirtyOverflow){')).assertTrue();
+        expect(ICON_BOOST_JS.includes('svgs=dirtySvgs;dirtySvgs=[];dirtyPass=true;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(dirtySvgs.length===0){return;}')).assertTrue();
+        // Full scans survive only for cold load / forced / includeShort.
+        expect(ICON_BOOST_JS.includes(
+          'svgs=document.querySelectorAll("svg");dirtySvgs=[];dirtyOverflow=false;')).assertTrue();
+        // The forced cold-load safety pass closes the cold-load window.
+        expect(ICON_BOOST_JS.includes('runSvgNudge(true);coldLoadDone=true;')).assertTrue();
+        // Removed React nodes are skipped before any path walk.
+        expect(ICON_BOOST_JS.includes('if(svg.isConnected===false){continue;}')).assertTrue();
+      });
+
+      it('learnsRegionalFbcdnHostsWithStrictValidation', 0, () => {
+        expect(FB_LEARNED_PRENCONNECT_MAX).assertEqual(4);
+        expect(ICON_BOOST_JS.includes('PerformanceObserver')).assertTrue();
+        expect(ICON_BOOST_JS.includes('observe({type:"resource",buffered:true})')).assertTrue();
+        // The mandated strict origin shape, applied to a credential-free
+        // capture (no path, query, port or userinfo can slip through).
+        expect(ICON_BOOST_JS.includes('/^https:\\/\\/[a-z0-9.-]+\\.fbcdn\\.net$/i')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(origin.indexOf("https://scontent-")!==0){return;}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('addPreconnect(origin);')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'if(learnedCount>=' + FB_LEARNED_PRENCONNECT_MAX.toString() + '){return;}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('mediaObserver.disconnect()')).assertTrue();
+      });
+
+      it('boundsIdleNextChunkPrewarm', 0, () => {
+        expect(NEXT_CHUNK_PREWARM_DELAY_MS).assertEqual(2500);
+        expect(NEXT_CHUNK_PREWARM_MAX).assertEqual(4);
+        expect(NEXT_CHUNK_PREWARM_STAGGER_MS).assertEqual(150);
+        expect(ICON_BOOST_JS.includes('var chunkPrewarmStarted=false;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('/_next/static/chunks/')).assertTrue();
+        expect(ICON_BOOST_JS.includes('document.scripts')).assertTrue();
+        expect(ICON_BOOST_JS.includes('__NEXT_DATA__')).assertTrue();
+        expect(ICON_BOOST_JS.includes('self.__next_f')).assertTrue();
+        // Strict same-origin .js path + low-priority same-origin fetch.
+        expect(ICON_BOOST_JS.includes(
+          'var chunkPath=/^\\/_next\\/static\\/chunks\\/[A-Za-z0-9._~-]+\\.js$/;')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'fetch(url,{priority:"low",credentials:"same-origin"})')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'urls.length>=' + NEXT_CHUNK_PREWARM_MAX.toString())).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'w*' + NEXT_CHUNK_PREWARM_STAGGER_MS.toString())).assertTrue();
+        // ONE idle pass per document; hidden documents never warm; the host
+        // must still be muse.ai.
+        expect(ICON_BOOST_JS.includes('scheduleIdle(prewarmNextChunks,2000)')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(document.hidden){return;}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(chunkPrewarmStarted){return;}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('(^|\\.)muse\\.ai$')).assertTrue();
       });
     });
 
