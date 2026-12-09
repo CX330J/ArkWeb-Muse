@@ -232,6 +232,13 @@ interface ActiveConfigResult {
   controllerPort: number;
   /** Signature of the real candidate pool baked into this config. */
   signature: string;
+  /**
+   * CHAINED fast-boot seed: the exact strict 2-hop landing chains the chain
+   * composer just baked into the `自动容灾优选` group. Empty unless EVERY
+   * minted member is a strict landing chain — see
+   * `extractPreseededFallbackChains()`.
+   */
+  preseededFallbackChains: Array<string>;
 }
 
 /** Optional chain-injection provider wired by Phase 1D/Phase 2 (no import cycle). */
@@ -239,14 +246,16 @@ export type ChainInjectionBuilder = () => Promise<ChainConfigInjection | null>;
 
 const TAG: string = 'ProxyManager';
 /**
- * Readiness probe cadence (ms) and overall cap (ms). Iteration 16B halves the
- * cadence (50 -> 25 ms, tries 60 -> 120 so the 6 s cap is unchanged): a
- * booting controller is usually reachable within a couple of polls, and each
- * saved interval is ~25-75 ms off every cold boot. The cap still bounds a
- * frozen kernel without stretching a healthy boot.
+ * Readiness probe cadence (ms) and overall cap (ms). Iteration 16B halved the
+ * cadence (50 -> 25 ms); iteration 32A tightens it again (25 -> 15 ms, tries
+ * 120 -> 200) so a booting controller is detected on the first poll that
+ * succeeds, shaving another ~10-30 ms off every cold boot. The WALL-CLOCK cap
+ * (READY_PROBE_CAP_MS) is unchanged and still bounds a frozen kernel without
+ * stretching a healthy boot: the first `/version` probe fires immediately and
+ * every retry sleeps one interval, so the deadline check alone decides.
  */
-const READY_PROBE_INTERVAL_MS: number = 25;
-const READY_PROBE_MAX_TRIES: number = 120;
+const READY_PROBE_INTERVAL_MS: number = 15;
+const READY_PROBE_MAX_TRIES: number = 200;
 const READY_PROBE_CAP_MS: number = 6000;
 /** Extra socket-read slack over the mihomo `/delay?timeout=` budget (ms). */
 const PROBE_READ_TIMEOUT_PAD_MS: number = 600;
@@ -268,12 +277,13 @@ const WEB_PROXY_TIMEOUT_MS: number = 8000;
  * scanning all 60 candidates with dual-URL 4 s budgets.
  *
  * Iteration 12B cold-start tuning: concurrency 12 / ONE verified success /
- * 150 ms post-first grace / 1.8 s per-probe budget. Wave 1 front-loads the
- * last-known-good route (persisted across cold starts) plus up to 3
- * proven/fast nodes, then races the rest airport-diverse. A single verified
- * NEAR chain opens the ArkWeb gate the moment its probe returns — normally
- * ~0.3-0.6 s after the kernel is ready — and the optional 1-hop attribution
- * probe runs asynchronously afterwards.
+ * 1.8 s per-probe budget. Iteration 32A tightens the post-first-success grace
+ * from 150 ms to 50 ms. Wave 1 front-loads the last-known-good route
+ * (persisted across cold starts) plus up to 3 proven/fast nodes, then races
+ * the rest airport-diverse. A single verified NEAR chain opens the ArkWeb
+ * gate the moment its probe returns — normally ~0.3-0.6 s after the kernel
+ * is ready — and the optional 1-hop attribution probe runs asynchronously
+ * afterwards.
  */
 const STARTUP_PROBE_CONCURRENCY: number = 12;
 const STARTUP_PROBE_TIMEOUT_MS: number = 1800;
@@ -286,9 +296,11 @@ const STARTUP_TARGET_SUCCESSES: number = 1;
 /**
  * Settle the wave this long after the FIRST verified success, no matter how
  * many siblings are still in flight (a hung airport probe must never hold the
- * boot). 150 ms keeps the gate opening right behind the winning probe.
+ * boot). Iteration 32A tightens 150 -> 50 ms: a single verified NEAR chain is
+ * already sufficient evidence to open the fail-closed gate, so the extra
+ * 100 ms of sibling collection was pure cold-start latency.
  */
-const STARTUP_GRACE_AFTER_FIRST_MS: number = 150;
+const STARTUP_GRACE_AFTER_FIRST_MS: number = 50;
 /** Wave 1 size: 12 at boot keeps the verified gate opening in ~1-2 s. */
 const STARTUP_WAVE_SIZE: number = 12;
 /**
@@ -924,6 +936,14 @@ export const POOL_REPLENISH_DEAD_TRIGGER: number = 6;
  * generous enough that probe results can actually settle in between.
  */
 export const POOL_REPLENISH_COOLDOWN_MS: number = 15000;
+/**
+ * Post-boot self-heal delay (ms). Once a chained cold boot has verified its
+ * exit and opened the ArkWeb gate, ONE background dead-slot check runs after
+ * this grace period — long enough that boot-wave probe stragglers have
+ * settled into `measuredDelays`, short enough that a pool depleted during
+ * boot refills while the user is still on the first page.
+ */
+const POST_BOOT_POOL_REPLENISH_DELAY_MS: number = 2500;
 /** Max freshly admitted replacement chains probed after one replenish pass. */
 const REPLENISH_PROBE_MAX_CHAINS: number = 12;
 
@@ -992,6 +1012,185 @@ export function filterLandingChainCandidates(members: Array<string>): Array<stri
     }
   }
   return out;
+}
+
+/** Decode a YAML scalar quote pair (same rules as ConfigBuilder's `q()`). */
+function unquoteGroupYamlScalar(value: string): string {
+  const v: string = value.trim();
+  if (v.length < 2) {
+    return v;
+  }
+  const first: string = v.charAt(0);
+  const last: string = v.charAt(v.length - 1);
+  if (first === "'" && last === "'") {
+    return v.substring(1, v.length - 1).replace(/''/g, "'");
+  }
+  if (first !== '"' || last !== '"') {
+    return v;
+  }
+  const body: string = v.substring(1, v.length - 1);
+  let out: string = '';
+  let i: number = 0;
+  while (i < body.length) {
+    const ch: string = body.charAt(i);
+    if (ch !== '\\' || i + 1 >= body.length) {
+      out += ch;
+      i++;
+      continue;
+    }
+    const esc: string = body.charAt(i + 1);
+    if (esc === 'n') {
+      out += '\n';
+    } else if (esc === 'r') {
+      out += '\r';
+    } else if (esc === 't') {
+      out += '\t';
+    } else {
+      // Covers `\\`, `\"` and unknown escapes (identity).
+      out += esc;
+    }
+    i += 2;
+  }
+  return out;
+}
+
+/**
+ * Split an inline YAML flow list body (`"a", "b"`) quote-aware.
+ *
+ * Chain names carry commas, `#`, `[`, `]` and quotes, so a naive
+ * `split(',')` would cut a member in half and seed a bogus chain.
+ */
+function splitInlineGroupMembers(body: string): Array<string> {
+  const out: Array<string> = [];
+  let current: string = '';
+  let inDouble: boolean = false;
+  let inSingle: boolean = false;
+  let i: number = 0;
+  while (i < body.length) {
+    const ch: string = body.charAt(i);
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < body.length) {
+        current += ch + body.charAt(i + 1);
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = false;
+      }
+      current += ch;
+      i++;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+      current += ch;
+      i++;
+      continue;
+    }
+    // A quote only OPENS a scalar at the start of a member; an apostrophe or
+    // quote in the middle of a bare name is plain data.
+    if (ch === '"' && current.trim().length === 0) {
+      inDouble = true;
+      current += ch;
+      i++;
+      continue;
+    }
+    if (ch === "'" && current.trim().length === 0) {
+      inSingle = true;
+      current += ch;
+      i++;
+      continue;
+    }
+    if (ch === ',') {
+      const name: string = unquoteGroupYamlScalar(current);
+      if (name.length > 0) {
+        out.push(name);
+      }
+      current = '';
+      i++;
+      continue;
+    }
+    current += ch;
+    i++;
+  }
+  const tail: string = unquoteGroupYamlScalar(current);
+  if (tail.length > 0) {
+    out.push(tail);
+  }
+  return out;
+}
+
+/**
+ * Extract the `自动容灾优选` (GROUP_FALLBACK) member list from the chain
+ * injection's pre-rendered group YAML (iter32a cold-boot fast path).
+ *
+ * The chain composer already minted the exact strict 2-hop landing chains the
+ * kernel will report from `GET /proxies/自动容灾优选`, so a chained cold boot
+ * can seed `prepareStickyRuntime()` / `bootPlanCache` directly from the config
+ * it JUST wrote — skipping 2-3 serial localhost group round-trips before the
+ * first probe. Pure and fail-closed:
+ *  - the block is located by its `- name:` line and the inline
+ *    `proxies: [...]` flow list is split quote-aware;
+ *  - the exit group must actually delegate to GROUP_FALLBACK (otherwise the
+ *    seeded pool would be unreachable and the live walk must decide);
+ *  - a list is returned ONLY when EVERY member is a strict 2-hop landing
+ *    chain (`filterLandingChainCandidates` keeps all of them). DIRECT /
+ *    REJECT / plain 1-hop names / group references / junk invalidate the
+ *    WHOLE seed, and the caller falls back to the live controller walk —
+ *    never to a weaker pool.
+ */
+export function extractPreseededFallbackChains(extraGroupsYaml: Array<string>,
+  exitGroupName: string): Array<string> {
+  const none: Array<string> = [];
+  if (extraGroupsYaml.length === 0 || exitGroupName.length === 0) {
+    return none;
+  }
+  let fallbackMembers: Array<string> | null = null;
+  let exitDelegatesToFallback: boolean = false;
+  let currentName: string = '';
+  for (let i = 0; i < extraGroupsYaml.length; i++) {
+    const entry: string = extraGroupsYaml[i];
+    // ChainBuilder emits a flat array of single lines; legacy/test callers
+    // may pass one multi-line block per entry — normalize both shapes.
+    const lines: Array<string> = entry.indexOf('\n') >= 0 ? entry.split('\n') : [entry];
+    for (let j = 0; j < lines.length; j++) {
+      const line: string = lines[j].trim();
+      if (line.length === 0) {
+        continue;
+      }
+      if (line.startsWith('- name:')) {
+        currentName = unquoteGroupYamlScalar(line.substring('- name:'.length));
+        continue;
+      }
+      if (currentName.length === 0 || !line.startsWith('proxies:')) {
+        continue;
+      }
+      const open: number = line.indexOf('[');
+      const close: number = line.lastIndexOf(']');
+      if (open < 0 || close <= open) {
+        // Block-style / malformed list: no seed (live walk owns it).
+        continue;
+      }
+      const members: Array<string> = splitInlineGroupMembers(
+        line.substring(open + 1, close));
+      if (currentName === GROUP_FALLBACK) {
+        fallbackMembers = members;
+      } else if (currentName === exitGroupName &&
+        members.indexOf(GROUP_FALLBACK) >= 0) {
+        exitDelegatesToFallback = true;
+      }
+    }
+  }
+  if (fallbackMembers === null || !exitDelegatesToFallback) {
+    return none;
+  }
+  const chains: Array<string> = filterLandingChainCandidates(fallbackMembers);
+  if (chains.length === 0 || chains.length !== fallbackMembers.length) {
+    return none;
+  }
+  return chains;
 }
 
 /** Last positive cached delay from a mihomo proxy `history` array. */
@@ -1288,6 +1487,8 @@ export class ProxyManagerImpl implements IProxyManager {
     new StickyHealthController(undefined, DEFAULT_MOBILE_STICKY_POLICY);
   /** Pending heartbeat timeout id (-1 = none scheduled). */
   private stickyTimerId: number = -1;
+  /** Pending one-shot post-boot pool self-heal timer id (-1 = none). */
+  private postBootReplenishTimerId: number = -1;
   /** True while the adaptive heartbeat loop owns scheduling. */
   private stickyHeartbeatActive: boolean = false;
   /** Heartbeat counter driving the slower proactive/promotion cadence. */
@@ -1449,6 +1650,7 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   shutdown(): void {
     this.stopStickyHeartbeat();
+    this.clearPostBootPoolReplenish();
     this.stopNetworkWatcher();
     this.listeners.splice(0, this.listeners.length);
     // P0-2: the shell/page is being torn down; the on-disk config (controller
@@ -1549,6 +1751,8 @@ export class ProxyManagerImpl implements IProxyManager {
     this.busy = true;
     // Stop the sticky heartbeat before tearing the kernel down.
     this.stopStickyHeartbeat();
+    // A pending post-boot self-heal must not outlive the kernel it heals.
+    this.clearPostBootPoolReplenish();
     // Invalidate any in-flight start/auto-select pass before tearing down.
     this.lifecycleGeneration++;
     // Generation-guarded stale `finally` blocks will not clear this; reset it
@@ -3191,7 +3395,8 @@ export class ProxyManagerImpl implements IProxyManager {
         exitGroup: '',
         mixedPort: DEFAULT_MIXED_PORT,
         controllerPort: DEFAULT_CONTROLLER_PORT,
-        signature: ''
+        signature: '',
+        preseededFallbackChains: []
       };
       return result;
     };
@@ -3309,13 +3514,22 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       return fail('config write failed: ' + this.errText(err));
     }
+    // CHAINED fast-boot seed (iter32a): the strict landing chains the composer
+    // just baked into `自动容灾优选`, validated all-or-nothing. Empty in
+    // STANDARD mode or on any non-chain member, so `startCore()` then keeps
+    // the live controller walk.
+    const preseededFallbackChains: Array<string> = chain !== null &&
+      this.mode === ProxyMode.CHAINED
+      ? extractPreseededFallbackChains(chain.extraGroupsYaml, chain.primaryExitGroupName)
+      : [];
     const result: ActiveConfigResult = {
       ok: true,
       configPath: configPath,
       exitGroup: chain !== null ? chain.primaryExitGroupName : 'Muse · 出口',
       mixedPort: snap.mixedPort,
       controllerPort: snap.controllerPort,
-      signature: computePoolSignature(data.proxies)
+      signature: computePoolSignature(data.proxies),
+      preseededFallbackChains: preseededFallbackChains
     };
     return result;
   }
@@ -3341,6 +3555,23 @@ export class ProxyManagerImpl implements IProxyManager {
         clearTimeout(timer);
       }
     }
+  }
+
+  /**
+   * Seed the boot topology map from the config just minted (iter32a): the
+   * exit group delegates to `自动容灾优选`, whose members are the exact strict
+   * landing chains the kernel will report. This lets the verified race start
+   * probing without waiting for the live group walk. Defensive copy: the
+   * caller's array is never mutated.
+   */
+  private static seededLiveGroups(exitGroup: string,
+    chains: Array<string>): LiveGroupMembers {
+    const members: LiveGroupMembers = { byGroup: new Map<string, Array<string>>() };
+    if (exitGroup.length > 0 && exitGroup !== GROUP_FALLBACK) {
+      members.byGroup.set(exitGroup, [GROUP_FALLBACK]);
+    }
+    members.byGroup.set(GROUP_FALLBACK, chains.slice());
+    return members;
   }
 
   private async startCore(generation: number): Promise<EnableResult> {
@@ -3381,6 +3612,18 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.activeGroup = exitGroup;
     this.snapshot.mixedPort = cfg.mixedPort;
     this.snapshot.controllerPort = cfg.controllerPort;
+    // FAIL-CLOSED FIRST (iter32a): point ArkWeb at 127.0.0.1:<mixedPort>
+    // BEFORE the kernel starts. `applyProxyOverride` is browser-process IPC
+    // and does NOT require mihomo to be accepting connections, so it overlaps
+    // the whole YAML parse / kernel start and removes the entire apply
+    // latency from the critical path. This is also STRONGER than the old
+    // order: ArkWeb is locked to the local mixed port from the very first
+    // millisecond of boot. A rejection still stops the kernel and fails
+    // closed below with the exact same message.
+    const webProxyPromise: Promise<void> = this.applyWebProxy(cfg.mixedPort);
+    // The join below owns the error; this no-op catch only prevents an
+    // unhandled rejection when the kernel-start path aborts first.
+    webProxyPromise.catch((): void => {});
     const kernelStartedAt: number = Date.now();
     let started: CoreOpResult = await ProxyManagerImpl.startKernelBounded(configPath);
     if (generation !== this.lifecycleGeneration) {
@@ -3439,34 +3682,50 @@ export class ProxyManagerImpl implements IProxyManager {
     // from here until an exit probe actually succeeds.
     this.snapshot.verifiedExitReady = false;
     this.snapshot.gateReason = '正在验证出口节点…';
-    const webProxyStartedAt: number = Date.now();
-    // Iteration 16B: `applyWebProxy` and `syncLiveActiveSelection` only need
-    // the READY kernel (mixed port / controller port), so they are
-    // independent — run them concurrently to shave another ~20-80 ms off
-    // boot. Error handling is unchanged: a failed web-proxy apply still
-    // stops the kernel and fails closed with the exact same message. The
-    // live walk is best-effort; the no-op catch only prevents an unhandled
-    // rejection when the boot aborts before awaiting it.
-    const webProxyPromise: Promise<void> = this.applyWebProxy(cfg.mixedPort);
-    const liveGroupsPromise: Promise<LiveGroupMembers> =
-      this.syncLiveActiveSelection(exitGroup);
-    liveGroupsPromise.catch((): void => {});
+    // CHAINED fast-boot seed (iter32a): the config we JUST wrote carries the
+    // exact `自动容灾优选` member list and the exit group's `[自动容灾优选]`
+    // delegation, so seed the live topology from it and skip 2-3 serial
+    // localhost `GET /proxies/<group>` round-trips before the first probe.
+    // The seed is all-or-nothing (strict 2-hop landing chains only); STANDARD
+    // mode or an empty seed keeps the live controller walk.
+    const seededGroups: LiveGroupMembers | null =
+      this.mode === ProxyMode.CHAINED && cfg.preseededFallbackChains.length > 0
+        ? ProxyManagerImpl.seededLiveGroups(exitGroup, cfg.preseededFallbackChains)
+        : null;
+    let liveGroupsPromise: Promise<LiveGroupMembers> | null = null;
+    if (seededGroups === null) {
+      const liveWalk: Promise<LiveGroupMembers> = this.syncLiveActiveSelection(exitGroup);
+      liveWalk.catch((): void => {});
+      liveGroupsPromise = liveWalk;
+    }
+    // Join the web-proxy apply (normally finished long ago, while the kernel
+    // was parsing YAML). A rejection keeps the exact fail-closed handling.
+    const webProxyJoinStartedAt: number = Date.now();
     try {
       await webProxyPromise;
     } catch (err) {
       MihomoCore.stop();
       return this.failEnable('apply web proxy failed: ' + this.errText(err));
     }
-    const webProxyMs: number = Date.now() - webProxyStartedAt;
+    // Critical-path cost of the web proxy: the time this boot still had to
+    // WAIT for it after the kernel became ready (usually ~0 ms).
+    const webProxyMs: number = Date.now() - webProxyJoinStartedAt;
     if (generation !== this.lifecycleGeneration) {
       await this.removeWebProxy();
       return { ok: false, error: 'start canceled' };
     }
     // Resolve the LIVE leaf selection from mihomo (group -> now -> ... -> leaf)
     // so snapshot.activeNode / attribution are never empty after a clean boot.
-    // This is what makes 链路检测 probe the real 2-hop chain + 1-hop transit.
-    // The walk also captures group membership for the boot plan below.
-    const liveGroups: LiveGroupMembers = await liveGroupsPromise;
+    // In the preseeded chained path the verified race itself publishes the
+    // authoritative leaf moments later, so the walk is skipped entirely.
+    let liveGroups: LiveGroupMembers;
+    if (seededGroups !== null) {
+      liveGroups = seededGroups;
+    } else if (liveGroupsPromise !== null) {
+      liveGroups = await liveGroupsPromise;
+    } else {
+      liveGroups = { byGroup: new Map<string, Array<string>>() };
+    }
     if (generation !== this.lifecycleGeneration) {
       await this.removeWebProxy();
       return { ok: false, error: 'start canceled' };
@@ -3510,6 +3769,9 @@ export class ProxyManagerImpl implements IProxyManager {
       this.snapshot.verifiedExitReady = true;
       this.snapshot.gateReason = '';
       this.snapshot.lastError = '';
+      // The gate is OPEN: boot waves may have confirmed dead pool slots.
+      // Self-heal them in the background without touching boot latency.
+      this.schedulePostBootPoolReplenish(generation);
       return { ok: true };
     }
     // Every candidate failed: stay fail-closed (kernel + web proxy still up so
@@ -3524,12 +3786,50 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
+   * Post-boot self-heal (iter32a): once the verified chained gate is OPEN,
+   * schedule ONE non-blocking dead-slot check.
+   *
+   * The boot race screens the 60-slot pool and routinely confirms some slots
+   * dead; replenishing them DURING boot would compete with the exit-verification
+   * probes, so it waits POST_BOOT_POOL_REPLENISH_DELAY_MS and then runs the
+   * existing `replenishDepletedChainedPool()` — single-flight, 15 s cooldown,
+   * zero-disconnect hot reload, and a no-op unless the pool is genuinely
+   * depleted. Generation/state-guarded: a disable, restart, mode change or
+   * failed runtime cancels the pending check instead of rebuilding a config
+   * for a kernel that no longer exists.
+   */
+  private schedulePostBootPoolReplenish(generation: number): void {
+    if (this.mode !== ProxyMode.CHAINED) {
+      return;
+    }
+    this.clearPostBootPoolReplenish();
+    this.postBootReplenishTimerId = setTimeout((): void => {
+      this.postBootReplenishTimerId = -1;
+      if (generation !== this.lifecycleGeneration ||
+        this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.CHAINED) {
+        return;
+      }
+      this.replenishDepletedChainedPool().catch((err: Object): void => {
+        this.logWarn('post-boot pool replenish failed: ' + this.errText(err));
+      });
+    }, POST_BOOT_POOL_REPLENISH_DELAY_MS);
+  }
+
+  /** Cancel a pending post-boot self-heal (teardown / a newer boot owns it). */
+  private clearPostBootPoolReplenish(): void {
+    if (this.postBootReplenishTimerId !== -1) {
+      clearTimeout(this.postBootReplenishTimerId);
+      this.postBootReplenishTimerId = -1;
+    }
+  }
+
+  /**
    * Boot-time exit verification: the Stage 1 fast verified boot race
    * (concurrency 12, single primary URL, 1.8 s per-probe budget, early exit
-   * once 2 candidates succeed or the 200 ms post-first-success grace elapses,
-   * all inside an 8 s wall-clock cap). Returns true as soon as a live
-   * node/chain with a positive delay is selected and applied — normally in
-   * ~1-2.5 s.
+   * once ONE candidate succeeds and the 50 ms post-first-success grace
+   * elapses, all inside an 8 s wall-clock cap). Returns true as soon as a
+   * live node/chain with a positive delay is selected and applied — normally
+   * in ~1-2.5 s.
    *
    * `runAutoSelectInternal` owns the candidate screen (near-first with far
    * fallback + fail-closed wave expansion), so a live exit is only reported
@@ -3833,9 +4133,9 @@ export class ProxyManagerImpl implements IProxyManager {
    * `stickyHealth.selectInitialBestFast` races a bounded wave of candidates
    * with a SINGLE primary URL and a tight per-probe budget, then resolves as
    * soon as enough candidates are verified. Boot (`initial === true`) uses
-   * concurrency 12 / ONE verified success / 150 ms grace / 1.8 s budget inside
+   * concurrency 12 / ONE verified success / 50 ms grace / 1.8 s budget inside
    * an 8 s wall-clock cap — a proven node answering in ~300 ms settles the
-   * wave at ~450 ms; the manual `"自动选优"` button uses concurrency 10 /
+   * wave at ~350 ms; the manual `"自动选优"` button uses concurrency 10 /
    * 6 successes / 1.2 s grace so it finishes in ~2-3 s. Stragglers keep
    * probing quietly in the background and feed `measuredDelays`, so the node
    * list lights up without blocking boot.
@@ -3934,14 +4234,24 @@ export class ProxyManagerImpl implements IProxyManager {
           break;
         }
       }
-      const put: ControlResult = await this.putSelection(plan.targetGroup, bestName);
+      // Selection IPC (iter32a): the fallback selection and the exit-group
+      // delegation are independent PUTs, so they run CONCURRENTLY — one RTT
+      // instead of two on the cold-boot critical path. The primary PUT's
+      // `ok` still gates the race; the delegation stays best-effort (a
+      // non-member rejection is harmless).
+      const selectionPuts: Array<Promise<ControlResult>> = [
+        this.putSelection(plan.targetGroup, bestName)
+      ];
+      const delegateExit: boolean = plan.targetGroup === GROUP_FALLBACK &&
+        this.snapshot.activeGroup.length > 0 &&
+        this.snapshot.activeGroup !== GROUP_FALLBACK;
+      if (delegateExit) {
+        selectionPuts.push(this.putSelection(this.snapshot.activeGroup, GROUP_FALLBACK));
+      }
+      const putResults: Array<ControlResult> = await Promise.all(selectionPuts);
+      const put: ControlResult = putResults[0];
       if (!put.ok) {
         return false;
-      }
-      if (plan.targetGroup === GROUP_FALLBACK && this.snapshot.activeGroup.length > 0) {
-        // Make sure the exit group actually routes through the fallback pool
-        // (best effort; a non-member rejection is harmless).
-        await this.putSelection(this.snapshot.activeGroup, GROUP_FALLBACK);
       }
       if (generation !== this.lifecycleGeneration) {
         return false;

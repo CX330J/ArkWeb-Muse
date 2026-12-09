@@ -23,6 +23,9 @@
  *  - shouldRetryColdBootVerification: exactly ONE bounded cold-boot re-probe
  *    after a transient failure (never offline, never twice) — 100%
  *    fail-closed, never direct traffic, never plain 1-hop chains.
+ *  - extractPreseededFallbackChains: chained cold-boot group seeding is
+ *    all-or-nothing — strict 2-hop landing chains only, never DIRECT/REJECT,
+ *    plain 1-hop names, group references or junk.
  *
  * Pure logic only: no Kit API, no device, no network.
  *
@@ -55,6 +58,7 @@ import {
   COLD_BOOT_VERIFY_MAX_RETRIES,
   COLD_BOOT_VERIFY_RETRY_BACKOFF_MS,
   COLD_BOOT_VERIFY_RETRY_BUDGET_MS,
+  extractPreseededFallbackChains,
   FastBootRaceConfig,
   fastBootRaceConfig,
   filterLandingChainCandidates,
@@ -164,6 +168,15 @@ function buildHeaderOnlyMihomoYaml(): string {
     mode: ProxyMode.STANDARD
   };
   return ConfigBuilder.buildMihomoConfig(input);
+}
+
+/** One pre-rendered chain group block (`- name:` + inline `proxies:` list). */
+function groupYaml(name: string, members: Array<string>): string {
+  const quoted: Array<string> = [];
+  for (let i = 0; i < members.length; i++) {
+    quoted.push('"' + members[i] + '"');
+  }
+  return '- name: "' + name + '"\n  type: select\n  proxies: [' + quoted.join(', ') + ']';
 }
 
 function makeGroup(name: string, type: string, members: Array<string>): ProxyGroup {
@@ -602,12 +615,13 @@ export default function proxyGatePolicyTest() {
     describe('fastBootRaceConfig', () => {
       it('bootRaceIsTightEnoughToReachRunningInUnderTwoSeconds', 0, () => {
         const cfg: FastBootRaceConfig = fastBootRaceConfig(true);
-        // Iteration 12B cold-start tuning: concurrency 12, ONE verified NEAR
-        // chain is enough to open the gate, and a 150 ms post-first-success
-        // window settles the wave even while siblings are still probing.
+        // Iteration 12B cold-start tuning, tightened by iteration 32A:
+        // concurrency 12, ONE verified NEAR chain is enough to open the gate,
+        // and a 50 ms post-first-success window settles the wave even while
+        // siblings are still probing.
         expect(cfg.concurrency).assertEqual(12);
         expect(cfg.targetSuccesses).assertEqual(1);
-        expect(cfg.graceAfterFirstMs).assertEqual(150);
+        expect(cfg.graceAfterFirstMs).assertEqual(50);
         // Wave 1 stays small (12) so only a fraction of the 60-pool is on the
         // critical path to a verified RUNNING.
         expect(cfg.firstWaveSize).assertEqual(12);
@@ -664,6 +678,125 @@ export default function proxyGatePolicyTest() {
         // the race must never reintroduce that budget on either path.
         expect(boot.probeTimeoutMs < 4000).assertTrue();
         expect(manual.probeTimeoutMs < 4000).assertTrue();
+      });
+    });
+
+    // ------------------------------------------- chained cold-boot seed (Iteration 32A)
+
+    describe('preseededFallbackChains', () => {
+      const EXIT_GROUP: string = 'Muse · 链式出口';
+      const FALLBACK_GROUP: string = '自动容灾优选';
+
+      it('extractsEveryStrictLandingChainFromTheMintedFallbackGroup', 0, () => {
+        // The exact shape ChainBuilder emits: exit group delegates to the
+        // fallback pool, whose members are all 2-hop landing chains.
+        const yaml: Array<string> = [
+          groupYaml(EXIT_GROUP, [FALLBACK_GROUP, '邻近优选池', '远端备用池']),
+          groupYaml(FALLBACK_GROUP, [
+            'Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended',
+            '203.0.113.7 | example-airport | 🇭🇰 V-HK 01'
+          ])
+        ];
+        const chains: Array<string> = extractPreseededFallbackChains(yaml, EXIT_GROUP);
+        expect(chains.length).assertEqual(2);
+        expect(chains[0]).assertEqual('Webshare | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended');
+        expect(chains[1]).assertEqual('203.0.113.7 | example-airport | 🇭🇰 V-HK 01');
+      });
+
+      it('acceptsTheFlatLineShapeChainBuilderReallyEmits', 0, () => {
+        const flat: Array<string> = [
+          '- name: "' + EXIT_GROUP + '"',
+          '  type: select',
+          '  proxies: ["' + FALLBACK_GROUP + '", "邻近优选池", "远端备用池"]',
+          '- name: "' + FALLBACK_GROUP + '"',
+          '  type: select',
+          '  disable-udp: true',
+          '  proxies: ["Webshare | example-airport | 🇭🇰香港01"]'
+        ];
+        const chains: Array<string> = extractPreseededFallbackChains(flat, EXIT_GROUP);
+        expect(chains.length).assertEqual(1);
+        expect(chains[0]).assertEqual('Webshare | example-airport | 🇭🇰香港01');
+      });
+
+      it('rejectsAnyPlainOneHopMemberAllOrNothing', 0, () => {
+        // ONE plain 1-hop airport name invalidates the WHOLE seed: a partial
+        // seed could probe/select a non-chain member.
+        const yaml: Array<string> = [
+          groupYaml(EXIT_GROUP, [FALLBACK_GROUP]),
+          groupYaml(FALLBACK_GROUP, [
+            'Webshare | example-airport | 🇭🇰香港01',
+            '🇺🇸美国Trojan1'
+          ])
+        ];
+        expect(extractPreseededFallbackChains(yaml, EXIT_GROUP).length).assertEqual(0);
+      });
+
+      it('rejectsDirectRejectAndGroupReferences', 0, () => {
+        const rejectOnly: Array<string> = [
+          groupYaml(EXIT_GROUP, [FALLBACK_GROUP]),
+          groupYaml(FALLBACK_GROUP, ['REJECT'])
+        ];
+        expect(extractPreseededFallbackChains(rejectOnly, EXIT_GROUP).length).assertEqual(0);
+        const withDirect: Array<string> = [
+          groupYaml(EXIT_GROUP, [FALLBACK_GROUP]),
+          groupYaml(FALLBACK_GROUP, ['Webshare | example-airport | 🇭🇰香港01', 'DIRECT'])
+        ];
+        expect(extractPreseededFallbackChains(withDirect, EXIT_GROUP).length).assertEqual(0);
+        const withGroupRef: Array<string> = [
+          groupYaml(EXIT_GROUP, [FALLBACK_GROUP]),
+          groupYaml(FALLBACK_GROUP, ['Webshare | example-airport | 🇭🇰香港01', '邻近优选池'])
+        ];
+        expect(extractPreseededFallbackChains(withGroupRef, EXIT_GROUP).length).assertEqual(0);
+      });
+
+      it('requiresTheExitGroupToDelegateToTheFallbackPool', 0, () => {
+        // No fallback block at all.
+        const missing: Array<string> = [groupYaml(EXIT_GROUP, [FALLBACK_GROUP])];
+        expect(extractPreseededFallbackChains(missing, EXIT_GROUP).length).assertEqual(0);
+        // Fallback block present but unreachable from the exit group.
+        const orphan: Array<string> = [
+          groupYaml(EXIT_GROUP, ['邻近优选池', '远端备用池']),
+          groupYaml(FALLBACK_GROUP, ['Webshare | example-airport | 🇭🇰香港01'])
+        ];
+        expect(extractPreseededFallbackChains(orphan, EXIT_GROUP).length).assertEqual(0);
+        // Wrong exit-group name / empty inputs fail closed too.
+        const valid: Array<string> = [
+          groupYaml(EXIT_GROUP, [FALLBACK_GROUP]),
+          groupYaml(FALLBACK_GROUP, ['Webshare | example-airport | 🇭🇰香港01'])
+        ];
+        expect(extractPreseededFallbackChains(valid, 'Muse · 出口').length).assertEqual(0);
+        expect(extractPreseededFallbackChains([], EXIT_GROUP).length).assertEqual(0);
+        expect(extractPreseededFallbackChains(valid, '').length).assertEqual(0);
+      });
+
+      it('keepsQuoteAwareCommasInsideChainNames', 0, () => {
+        // Airport labels routinely contain commas: a naive split would cut
+        // this chain in half and seed a bogus member.
+        const yaml: Array<string> = [
+          groupYaml(EXIT_GROUP, [FALLBACK_GROUP]),
+          '- name: "' + FALLBACK_GROUP + '"\n  type: select\n  proxies: [' +
+            '"Webshare | 机场A | US, Los Angeles", "Webshare | example-airport | 🇭🇰香港01"]'
+        ];
+        const chains: Array<string> = extractPreseededFallbackChains(yaml, EXIT_GROUP);
+        expect(chains.length).assertEqual(2);
+        expect(chains[0]).assertEqual('Webshare | 机场A | US, Los Angeles');
+        expect(chains[1]).assertEqual('Webshare | example-airport | 🇭🇰香港01');
+      });
+
+      it('fallsBackToTheLiveWalkOnBlockStyleOrMalformedLists', 0, () => {
+        // Block-style member lists are not parsed here: the caller keeps the
+        // live controller walk instead of guessing.
+        const blockStyle: Array<string> = [
+          groupYaml(EXIT_GROUP, [FALLBACK_GROUP]),
+          '- name: "' + FALLBACK_GROUP + '"\n  type: select\n' +
+            '  proxies:\n    - "Webshare | example-airport | 🇭🇰香港01"'
+        ];
+        expect(extractPreseededFallbackChains(blockStyle, EXIT_GROUP).length).assertEqual(0);
+        const noList: Array<string> = [
+          groupYaml(EXIT_GROUP, [FALLBACK_GROUP]),
+          '- name: "' + FALLBACK_GROUP + '"\n  type: select'
+        ];
+        expect(extractPreseededFallbackChains(noList, EXIT_GROUP).length).assertEqual(0);
       });
     });
 
