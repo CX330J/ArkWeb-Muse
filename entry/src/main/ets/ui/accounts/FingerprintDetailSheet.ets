@@ -1,9 +1,11 @@
 /**
  * FingerprintDetailSheet.ets — HarmonyOS 7 mobile-US fingerprint editor.
  *
- * The sheet ALWAYS stays in Mobile US Browser mode (isMobile === true,
- * en-US locale, US timezone) while letting the user edit the fingerprint
- * parameters that are ACTUALLY enforced at runtime:
+ * The sheet ALWAYS stays in Mobile Browser mode (isMobile === true) while
+ * letting the user freely pick the language/locale (en-US / zh-CN / zh-TW)
+ * and any supported timezone (7 US zones + Asia/Shanghai, Asia/Hong_Kong,
+ * Asia/Taipei at UTC+8), alongside the other fingerprint parameters that are
+ * ACTUALLY enforced at runtime:
  *
  *   web/MuseWebHost.ets
  *     - setCustomUserAgent(userAgent)
@@ -36,7 +38,14 @@ import {
   SecChBrandVersion,
   UsTimezoneId
 } from '../../contracts/ProfileContracts';
-import { getUsTimezoneOffsetMinutes } from '../../fingerprint/UsPersonaPresets';
+import {
+  FINGERPRINT_LOCALE_PRESETS,
+  FingerprintLocaleInfo,
+  getFingerprintLocaleInfo,
+  getUsTimezoneInfo,
+  getUsTimezoneOffsetMinutes,
+  isFingerprintLocaleId
+} from '../../fingerprint/UsPersonaPresets';
 import {
   animateAt120Hz,
   DisplaySync120HzBooster,
@@ -132,62 +141,92 @@ const CORES_OPTIONS: Array<number> = [4, 6, 8, 12];
 const MEMORY_OPTIONS: Array<number> = [4, 6, 8, 12];
 const TOUCH_OPTIONS: Array<number> = [5, 10];
 
-/** The closed set of US timezones offered by the chip selector. */
-const US_TIMEZONE_OPTIONS: Array<UsTimezoneId> = [
+/** The closed set of timezones offered by the chip selector (US + China). */
+const TIMEZONE_OPTIONS: Array<UsTimezoneId> = [
   'America/New_York',
   'America/Los_Angeles',
   'America/Chicago',
   'America/Denver',
   'America/Phoenix',
   'America/Anchorage',
-  'Pacific/Honolulu'
+  'Pacific/Honolulu',
+  'Asia/Shanghai',
+  'Asia/Hong_Kong',
+  'Asia/Taipei'
 ];
 
-/** Short city name for a US timezone id ('New York', 'Los Angeles', ...). */
+/** Short Chinese city name for a timezone id ('纽约', '北京/上海', ...). */
 function timezoneCityLabel(tz: UsTimezoneId): string {
-  if (tz === 'Pacific/Honolulu') {
-    return 'Honolulu';
+  if (tz === 'America/New_York') {
+    return '纽约';
   }
-  return tz.replace('America/', '').replace('_', ' ');
+  if (tz === 'America/Los_Angeles') {
+    return '洛杉矶';
+  }
+  if (tz === 'America/Chicago') {
+    return '芝加哥';
+  }
+  if (tz === 'America/Denver') {
+    return '丹佛';
+  }
+  if (tz === 'America/Phoenix') {
+    return '凤凰城';
+  }
+  if (tz === 'America/Anchorage') {
+    return '安克雷奇';
+  }
+  if (tz === 'Pacific/Honolulu') {
+    return '檀香山';
+  }
+  if (tz === 'Asia/Shanghai') {
+    return '北京/上海';
+  }
+  if (tz === 'Asia/Hong_Kong') {
+    return '香港';
+  }
+  return '台北';
 }
 
 /**
  * UTC offset label for a getTimezoneOffset() minute value (positive = west
- * of UTC), e.g. 300 -> 'UTC-5', 600 -> 'UTC-10'. All US zones are whole hours.
+ * of UTC), e.g. 300 -> 'UTC-5', 600 -> 'UTC-10', -480 -> 'UTC+8'.
  */
 function timezoneUtcLabel(tz: UsTimezoneId): string {
   const minutesWest: number = getUsTimezoneOffsetMinutes(tz);
+  if (minutesWest < 0) {
+    return 'UTC+' + Math.floor(-minutesWest / 60).toString();
+  }
   return 'UTC-' + Math.floor(minutesWest / 60).toString();
 }
 
 /**
- * Validates a mobile US fingerprint draft. Pure function: never mutates the
- * input. Enforces mobile-US invariants (isMobile true, en-US locale, US
- * timezone), range-checks screen/hardware numbers, and warns when a custom
- * User-Agent drops the Mobile marker or leaks ArkWeb/OpenHarmony markers.
- * `normalized` always carries clamped numbers, forced US fields and a
- * timezone offset derived from the selected zone id.
+ * Validates a mobile fingerprint draft. Pure function: never mutates the
+ * input. Enforces mobile invariants (isMobile true, supported locale,
+ * supported timezone), range-checks screen/hardware numbers, and warns when
+ * a custom User-Agent drops the Mobile marker or leaks ArkWeb/OpenHarmony
+ * markers. `normalized` always carries clamped numbers, derived language
+ * fields, and a timezone offset derived from the selected zone id.
  */
 export function validateMobileFingerprintDraft(draft: MobileUsFingerprint): MobileDraftValidation {
   const errors: Array<string> = [];
   const warnings: Array<string> = [];
 
-  // --- Hard mobile-US invariants ---
+  // --- Hard mobile invariants ---
   if (draft.isMobile !== true) {
     errors.push('指纹必须保持移动端模式（isMobile = true）');
   }
-  if (draft.locale !== 'en-US') {
-    errors.push('locale 必须为 en-US（美区浏览器模式）');
+  if (!isFingerprintLocaleId(draft.locale)) {
+    errors.push('locale 必须为支持的语言（en-US / zh-CN / zh-TW）');
   }
-  let timezoneIsUs: boolean = false;
-  for (const tz of US_TIMEZONE_OPTIONS) {
+  let timezoneSupported: boolean = false;
+  for (const tz of TIMEZONE_OPTIONS) {
     if (draft.timezone === tz) {
-      timezoneIsUs = true;
+      timezoneSupported = true;
       break;
     }
   }
-  if (!timezoneIsUs) {
-    errors.push('时区必须为美区时区');
+  if (!timezoneSupported) {
+    errors.push('时区必须为支持的时区（美区或中国 UTC+8）');
   }
 
   // --- Screen / hardware ranges ---
@@ -235,7 +274,8 @@ export function validateMobileFingerprintDraft(draft: MobileUsFingerprint): Mobi
     warnings.push('UA 为空，将回退为按机型自动同步');
   }
 
-  // --- Normalized copy: clamped numbers + forced US fields ---
+  // --- Normalized copy: clamped numbers + derived language fields ---
+  const localeInfo: FingerprintLocaleInfo = getFingerprintLocaleInfo(draft.locale);
   const brandsCopy: Array<SecChBrandVersion> = [];
   for (const brand of draft.brands) {
     const brandCopy: SecChBrandVersion = {
@@ -267,12 +307,13 @@ export function validateMobileFingerprintDraft(draft: MobileUsFingerprint): Mobi
     webglVendor: draft.webglVendor,
     webglRenderer: draft.webglRenderer,
     timezone: draft.timezone,
-    // getTimezoneOffset() semantics: positive = west of UTC (NY = +300).
-    // The injected script subtracts this from UTC, so it MUST match the zone.
+    // getTimezoneOffset() semantics: positive = west of UTC (NY = +300,
+    // Beijing = -480). The injected script subtracts this from UTC, so it
+    // MUST match the zone.
     timezoneOffsetMinutes: getUsTimezoneOffsetMinutes(draft.timezone),
-    locale: 'en-US',
-    languages: ['en-US', 'en'],
-    acceptLanguage: 'en-US,en;q=0.9',
+    locale: localeInfo.id,
+    languages: localeInfo.languages,
+    acceptLanguage: localeInfo.acceptLanguage,
     seed: Math.round(clampNumberInRange(draft.seed, 0, 2147483647)),
     fingerprintHash: draft.fingerprintHash,
     canvasNoiseEnabled: draft.canvasNoiseEnabled,
@@ -359,6 +400,7 @@ export struct FingerprintDetailSheet {
   @State private draftWebglVendor: string = '';
   @State private draftWebglRenderer: string = '';
   @State private draftTimezone: UsTimezoneId = 'America/New_York';
+  @State private draftLocale: string = 'en-US';
   @State private draftSeedText: string = '';
   @State private draftCanvasNoise: boolean = true;
   @State private draftWebglNoise: boolean = true;
@@ -430,6 +472,9 @@ export struct FingerprintDetailSheet {
     this.draftWebglVendor = fp.webglVendor;
     this.draftWebglRenderer = fp.webglRenderer;
     this.draftTimezone = fp.timezone;
+    // Legacy/unknown tags fall back to en-US so the chip row always has a
+    // selected option.
+    this.draftLocale = isFingerprintLocaleId(fp.locale) ? fp.locale : 'en-US';
     this.draftSeedText = fp.seed.toString();
     this.draftCanvasNoise = fp.canvasNoiseEnabled;
     this.draftWebglNoise = fp.webglNoiseEnabled;
@@ -509,6 +554,7 @@ export struct FingerprintDetailSheet {
   }
 
   private buildDraft(): MobileUsFingerprint {
+    const localeInfo: FingerprintLocaleInfo = getFingerprintLocaleInfo(this.draftLocale);
     const brands: Array<SecChBrandVersion> = [];
     const chromeBrand: SecChBrandVersion = {
       brand: 'Google Chrome',
@@ -548,9 +594,9 @@ export struct FingerprintDetailSheet {
       // Derived from the zone id so Date.getTimezoneOffset() always matches
       // Intl.DateTimeFormat().resolvedOptions().timeZone.
       timezoneOffsetMinutes: getUsTimezoneOffsetMinutes(this.draftTimezone),
-      locale: 'en-US',
-      languages: ['en-US', 'en'],
-      acceptLanguage: 'en-US,en;q=0.9',
+      locale: localeInfo.id,
+      languages: localeInfo.languages,
+      acceptLanguage: localeInfo.acceptLanguage,
       seed: this.parsePositiveInt(this.draftSeedText, 1),
       fingerprintHash: this.profile.fingerprint.fingerprintHash,
       canvasNoiseEnabled: this.draftCanvasNoise,
@@ -608,7 +654,8 @@ export struct FingerprintDetailSheet {
     const model: string = this.draftDeviceModel.trim() === ''
       ? '未命名机型' : this.draftDeviceModel.trim();
     return model + ' · Android ' + this.draftAndroidVersion + ' · Chrome ' +
-      this.draftChromeMajor.toString() + ' · en-US · ' + timezoneCityLabel(this.draftTimezone);
+      this.draftChromeMajor.toString() + ' · ' + this.draftLocale + ' · ' +
+      timezoneCityLabel(this.draftTimezone);
   }
 
   private hashPreview(): string {
@@ -839,12 +886,12 @@ export struct FingerprintDetailSheet {
       .margin({ top: SECTION_GAP })
       .alignItems(VerticalAlign.Bottom)
 
-      // --- US timezone: horizontal scrollable chip strip (never overflows) ---
+      // --- Timezone: horizontal scrollable chip strip (never overflows) ---
       Column() {
-        this.fieldLabel('美国时区')
+        this.fieldLabel('时区')
         Scroll() {
           Row({ space: 6 }) {
-            ForEach(US_TIMEZONE_OPTIONS, (tz: UsTimezoneId) => {
+            ForEach(TIMEZONE_OPTIONS, (tz: UsTimezoneId) => {
               Row() {
                 Text(timezoneCityLabel(tz) + ' · ' + timezoneUtcLabel(tz))
                   .fontSize(12)
@@ -894,31 +941,78 @@ export struct FingerprintDetailSheet {
       .margin({ top: SECTION_GAP })
 
       // --- Runtime proof: standard offset + Intl zone stay in lockstep ---
-      Text('标准偏移 ' + getUsTimezoneOffsetMinutes(this.draftTimezone).toString() +
-        ' 分钟（夏令时自动切换）· Intl = ' + this.draftTimezone)
+      Text('标准偏移 ' + getUsTimezoneInfo(this.draftTimezone).standardOffsetMinutes.toString() +
+        ' 分钟（' + (getUsTimezoneInfo(this.draftTimezone).observesDst ? '夏令时自动切换' : '无夏令时') +
+        '）· Intl = ' + this.draftTimezone)
         .fontSize(FONT_LABEL)
         .fontColor(this.palette().textTertiary)
         .maxLines(2)
         .width('100%')
         .margin({ top: SPACE_SM })
 
-      // --- Locked locale badge ---
-      Row() {
-        Text('语言 / 地区')
+      // --- Language / Locale: free selection (drives navigator.language,
+      // navigator.languages, Intl defaults and Accept-Language) ---
+      Column() {
+        this.fieldLabel('语言 / Locale')
+        Scroll() {
+          Row({ space: 6 }) {
+            ForEach(FINGERPRINT_LOCALE_PRESETS, (localeInfo: FingerprintLocaleInfo) => {
+              Row() {
+                Text(localeInfo.displayLabel)
+                  .fontSize(12)
+                  .fontWeight(this.draftLocale === localeInfo.id ? WEIGHT_SEMI : WEIGHT_MEDIUM)
+                  // Ink follows the selected fill so the chip stays AA.
+                  .fontColor(this.draftLocale === localeInfo.id
+                    ? readableForegroundOn(this.palette().accentSolid) : this.palette().textSecondary)
+                  .maxLines(1)
+              }
+              .height(32)
+              .padding({ left: 12, right: 12 })
+              .borderRadius(16)
+              .backgroundColor(this.draftLocale === localeInfo.id
+                ? this.palette().accentSolid : this.palette().bgElevated)
+              .border({
+                width: 0.5,
+                color: this.draftLocale === localeInfo.id
+                  ? this.palette().accent : this.palette().border
+              })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+              // Dense 32vp chip keeps its look; the tap band reaches 36vp.
+              .responseRegion({
+                x: 0,
+                y: touchBandOffsetY(32),
+                width: '100%',
+                height: touchBandHeight(32)
+              })
+              .onClick((): void => {
+                animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+                  curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                    this.draftLocale = localeInfo.id;
+                  });
+              })
+              .accessibilityText('语言 ' + localeInfo.displayLabel)
+            }, (localeInfo: FingerprintLocaleInfo) => {
+              return localeInfo.id + (this.draftLocale === localeInfo.id ? '_1' : '_0');
+            })
+          }
+          .padding({ top: 1, bottom: 1 })
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+        .align(Alignment.Start)
+
+        Text('navigator.language = ' + getFingerprintLocaleInfo(this.draftLocale).id +
+          ' · Accept-Language = ' + getFingerprintLocaleInfo(this.draftLocale).acceptLanguage)
           .fontSize(FONT_LABEL)
-          .fontColor(this.palette().textSecondary)
-          .layoutWeight(1)
-        Text('🔒 en-US · en · q=0.9')
-          .fontSize(FONT_LABEL)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(this.palette().textPrimary)
-          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-          .borderRadius(RADIUS_PILL)
-          .backgroundColor(this.palette().bgElevated)
+          .fontColor(this.palette().textTertiary)
+          .maxLines(2)
+          .width('100%')
+          .margin({ top: SPACE_SM })
       }
+      .alignItems(HorizontalAlign.Start)
       .width('100%')
       .margin({ top: SECTION_GAP })
-      .alignItems(VerticalAlign.Center)
     }
     .width('100%')
     .padding(CARD_PADDING)

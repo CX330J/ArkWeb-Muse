@@ -357,6 +357,71 @@ export default function fingerprintScriptBuilderTest() {
       });
     });
 
+    // ---------- Chinese locale + UTC+8 timezone (Iteration 31C) ----------
+
+    describe('chineseLocaleAndTimezone', () => {
+      it('embedsZhCnLocaleAndShanghaiConfigWithNegativeOffset', 0, () => {
+        resetFingerprintScriptCache();
+        const fp: MobileUsFingerprint = makeFingerprint(true);
+        fp.locale = 'zh-CN';
+        fp.languages = ['zh-CN', 'zh', 'en-US', 'en'];
+        fp.acceptLanguage = 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7';
+        fp.timezone = 'Asia/Shanghai';
+        fp.timezoneOffsetMinutes = -480;
+        const script: string = buildFingerprintDocumentStartScript(fp);
+        // UTC+8 must reach the script as a NEGATIVE getTimezoneOffset value,
+        // with DST explicitly disabled for the Chinese zones.
+        expect(script.indexOf('\\"locale\\":\\"zh-CN\\"')).assertLargerOrEqual(0);
+        expect(script.indexOf('\\"timezone\\":\\"Asia/Shanghai\\"')).assertLargerOrEqual(0);
+        expect(script.indexOf('\\"timezoneOffsetMinutes\\":-480')).assertLargerOrEqual(0);
+        expect(script.indexOf('\\"observesDst\\":false')).assertLargerOrEqual(0);
+        expect(script.indexOf('\\"zh-CN\\",\\"zh\\",\\"en-US\\",\\"en\\"'))
+          .assertLargerOrEqual(0);
+        resetFingerprintScriptCache();
+      });
+
+      it('emitsChineseTimezoneNamesAndConfigDrivenNavigatorLanguage', 0, () => {
+        resetFingerprintScriptCache();
+        const fp: MobileUsFingerprint = makeFingerprint(true);
+        fp.locale = 'zh-TW';
+        fp.languages = ['zh-TW', 'zh', 'en-US', 'en'];
+        fp.acceptLanguage = 'zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7';
+        fp.timezone = 'Asia/Taipei';
+        fp.timezoneOffsetMinutes = -480;
+        const script: string = buildFingerprintDocumentStartScript(fp);
+        // Main frame AND iframe navigator both read the profile config.
+        expect(script.indexOf('def(NAV,"language",CFG.locale);')).assertLargerOrEqual(0);
+        expect(script.indexOf('def(nav,"language",CFG.locale);')).assertLargerOrEqual(0);
+        expect(script.indexOf('def(NAV,"languages",Object.freeze(CFG.languages));'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('def(nav,"languages",Object.freeze(CFG.languages));'))
+          .assertLargerOrEqual(0);
+        // No hardcoded en-US navigator language may survive.
+        expect(script.indexOf('def(NAV,"language","en-US")')).assertEqual(-1);
+        expect(script.indexOf('def(nav,"language","en-US")')).assertEqual(-1);
+        // Date.toString() names for the three Chinese zones.
+        expect(script.indexOf('"Asia/Shanghai":["China Standard Time","China Standard Time"]'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('"Asia/Hong_Kong":["Hong Kong Standard Time","Hong Kong Standard Time"]'))
+          .assertLargerOrEqual(0);
+        expect(script.indexOf('"Asia/Taipei":["Taipei Standard Time","Taipei Standard Time"]'))
+          .assertLargerOrEqual(0);
+        resetFingerprintScriptCache();
+      });
+
+      it('enUsNewYorkConfigStaysIntact', 0, () => {
+        resetFingerprintScriptCache();
+        const script: string = buildFingerprintDocumentStartScript(makeFingerprint(true));
+        expect(script.indexOf('\\"locale\\":\\"en-US\\"')).assertLargerOrEqual(0);
+        expect(script.indexOf('\\"timezone\\":\\"America/New_York\\"')).assertLargerOrEqual(0);
+        expect(script.indexOf('\\"timezoneOffsetMinutes\\":300')).assertLargerOrEqual(0);
+        expect(script.indexOf('\\"observesDst\\":true')).assertLargerOrEqual(0);
+        expect(script.indexOf('"America/New_York":["Eastern Standard Time","Eastern Daylight Time"]'))
+          .assertLargerOrEqual(0);
+        resetFingerprintScriptCache();
+      });
+    });
+
     describe('toggles', () => {
       it('webrtcOffRemovesShieldButKeepsIframePropagation', 0, () => {
         const script: string = buildFingerprintDocumentStartScript(makeFingerprint(false));
@@ -715,7 +780,10 @@ export default function fingerprintScriptBuilderTest() {
         // React-reconciliation reads cost a plain property load — no getter
         // closure, no per-access work.
         expect(script.indexOf('def(NAV,"userAgent",CFG.ua);')).assertLargerOrEqual(0);
-        expect(script.indexOf('def(NAV,"languages",Object.freeze(["en-US","en"]));'))
+        // Navigator language comes from the per-profile config (en-US /
+        // zh-CN / zh-TW); no hardcoded tag may survive.
+        expect(script.indexOf('def(NAV,"language",CFG.locale);')).assertLargerOrEqual(0);
+        expect(script.indexOf('def(NAV,"languages",Object.freeze(CFG.languages));'))
           .assertLargerOrEqual(0);
         expect(script.indexOf('def(NAV,"maxTouchPoints",CFG.maxTouchPoints);'))
           .assertLargerOrEqual(0);

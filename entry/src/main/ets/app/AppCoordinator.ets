@@ -663,6 +663,8 @@ export class AppCoordinator {
   /** Edge pill vertical ratio restored on cold launch. */
   private edgePillYRatio: number = 0.24;
   private webMountKey: string = 'boot_' + Date.now().toString();
+  /** Fingerprint locale last pushed to ApplicationContext.setLanguage. */
+  private appliedFingerprintLocale: string = '';
   private profiles: Array<MuseAccountProfile> = [];
   private activeProfile: MuseAccountProfile = buildPlaceholderProfile();
   private documentStartScripts: Array<ScriptItem> = [];
@@ -1361,6 +1363,10 @@ export class AppCoordinator {
   }
 
   private rebuildDocumentStartScripts(): void {
+    // Keep the engine-level application language in lockstep with the active
+    // fingerprint (primary enforcement is the injected script + the explicit
+    // Accept-Language header; this covers anything ArkWeb derives itself).
+    this.syncApplicationLanguage();
     const scripts: Array<ScriptItem> = [];
     const fingerprintScript: ScriptItem = {
       script: buildFingerprintDocumentStartScript(this.activeProfile.fingerprint),
@@ -1379,6 +1385,34 @@ export class AppCoordinator {
       scripts.push(defaults[i]);
     }
     this.documentStartScripts = scripts;
+  }
+
+  /**
+   * Align the ArkWeb engine language with the ACTIVE profile's fingerprint
+   * locale (en-US / zh-CN / zh-TW). The document-start script and the
+   * explicit Accept-Language request header are the primary enforcement;
+   * `ApplicationContext.setLanguage` additionally keeps any engine-derived
+   * sub-resource header / Intl default consistent with the chosen language.
+   *
+   * Runs only when the target locale actually changes (a fingerprint save or
+   * account switch, never on a hot path) and is fully best-effort: a missing
+   * ApplicationContext or a rejected language must never break a switch.
+   */
+  private syncApplicationLanguage(): void {
+    const context: common.UIAbilityContext | null = this.context;
+    if (context === null) {
+      return;
+    }
+    const locale: string = this.activeProfile.fingerprint.locale;
+    if (locale.length === 0 || locale === this.appliedFingerprintLocale) {
+      return;
+    }
+    try {
+      context.getApplicationContext().setLanguage(locale);
+      this.appliedFingerprintLocale = locale;
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'setLanguage failed: ' + this.errText(err));
+    }
   }
 
   /**

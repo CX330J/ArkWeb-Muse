@@ -14,10 +14,13 @@ import {
   UsTimezoneId
 } from '../../../main/ets/contracts/ProfileContracts';
 import {
+  FINGERPRINT_LOCALE_PRESETS,
   PRIMARY_US_TIMEZONES,
   PROFILE_ACCENT_PALETTE,
   US_MOBILE_DEVICE_PRESETS,
-  US_TIMEZONE_OFFSETS
+  US_TIMEZONE_OFFSETS,
+  getFingerprintLocaleInfo,
+  isFingerprintLocaleId
 } from '../../../main/ets/fingerprint/UsPersonaPresets';
 import {
   buildArkWebUserAgentMetadata,
@@ -137,14 +140,46 @@ export default function profilesFingerprintTest() {
       }
     });
 
-    it('timezoneTable_coversAllSevenZones', 0, () => {
-      expect(US_TIMEZONE_OFFSETS.length).assertEqual(7);
+    it('timezoneTable_coversAllTenZonesIncludingUtcPlus8', 0, () => {
+      expect(US_TIMEZONE_OFFSETS.length).assertEqual(10);
+      // The auto-rotation set intentionally stays US-only.
       expect(PRIMARY_US_TIMEZONES.length).assertEqual(5);
       expect(US_TIMEZONE_OFFSETS[0].standardOffsetMinutes).assertEqual(300);
       expect(US_TIMEZONE_OFFSETS[1].standardOffsetMinutes).assertEqual(360);
       expect(US_TIMEZONE_OFFSETS[4].standardOffsetMinutes).assertEqual(480);
       expect(US_TIMEZONE_OFFSETS[6].standardOffsetMinutes).assertEqual(600);
+      // UTC+8 zones use getTimezoneOffset semantics: NEGATIVE minutes, no DST.
+      expect(US_TIMEZONE_OFFSETS[7].id).assertEqual('Asia/Shanghai');
+      expect(US_TIMEZONE_OFFSETS[7].standardOffsetMinutes).assertEqual(-480);
+      expect(US_TIMEZONE_OFFSETS[7].stdName).assertEqual('China Standard Time');
+      expect(US_TIMEZONE_OFFSETS[7].observesDst).assertFalse();
+      expect(US_TIMEZONE_OFFSETS[8].id).assertEqual('Asia/Hong_Kong');
+      expect(US_TIMEZONE_OFFSETS[8].standardOffsetMinutes).assertEqual(-480);
+      expect(US_TIMEZONE_OFFSETS[8].stdName).assertEqual('Hong Kong Standard Time');
+      expect(US_TIMEZONE_OFFSETS[9].id).assertEqual('Asia/Taipei');
+      expect(US_TIMEZONE_OFFSETS[9].standardOffsetMinutes).assertEqual(-480);
+      expect(US_TIMEZONE_OFFSETS[9].stdName).assertEqual('Taipei Standard Time');
       expect(PROFILE_ACCENT_PALETTE.length).assertEqual(8);
+    });
+
+    it('localePresets_coverEnUsZhCnZhTw', 0, () => {
+      // Newly generated profiles stay en-US; zh-CN / zh-TW are opt-in.
+      expect(FINGERPRINT_LOCALE_PRESETS.length).assertEqual(3);
+      const en = getFingerprintLocaleInfo('en-US');
+      expect(en.languages.length).assertEqual(2);
+      expect(en.languages[0]).assertEqual('en-US');
+      expect(en.acceptLanguage).assertEqual('en-US,en;q=0.9');
+      const zhCn = getFingerprintLocaleInfo('zh-CN');
+      expect(zhCn.languages.length).assertEqual(4);
+      expect(zhCn.languages[0]).assertEqual('zh-CN');
+      expect(zhCn.acceptLanguage).assertEqual('zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7');
+      const zhTw = getFingerprintLocaleInfo('zh-TW');
+      expect(zhTw.languages[0]).assertEqual('zh-TW');
+      expect(zhTw.acceptLanguage).assertEqual('zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7');
+      // Unknown tags fall back to en-US instead of breaking generation.
+      expect(getFingerprintLocaleInfo('fr-FR').id).assertEqual('en-US');
+      expect(isFingerprintLocaleId('zh-CN')).assertTrue();
+      expect(isFingerprintLocaleId('ja-JP')).assertFalse();
     });
 
     it('brands_greaseRotationAndChromeOrder', 0, () => {
@@ -204,6 +239,17 @@ export default function profilesFingerprintTest() {
       expect(fp.presetId).assertEqual('galaxy_s25_ultra');
       expect(fp.timezone).assertEqual('America/Phoenix');
       expect(fp.timezoneOffsetMinutes).assertEqual(420);
+    });
+
+    it('generateUnique_preferredChineseTimezoneHonored', 0, () => {
+      const fp = generateUniqueMobileFingerprint([], 'pixel_9', 'Asia/Shanghai');
+      expect(fp.timezone).assertEqual('Asia/Shanghai');
+      // getTimezoneOffset semantics: UTC+8 is -480, never +480.
+      expect(fp.timezoneOffsetMinutes).assertEqual(-480);
+      // Auto-generated profiles still default to en-US.
+      expect(fp.locale).assertEqual('en-US');
+      expect(fp.languages.length).assertEqual(2);
+      expect(fp.acceptLanguage).assertEqual('en-US,en;q=0.9');
     });
 
     it('generateUnique_afterDeletingNewYorkUsesFreeZone', 0, () => {
@@ -275,6 +321,35 @@ export default function profilesFingerprintTest() {
       expect(out.maxTouchPoints >= 5).assertTrue();
       expect(out.chromeMajor).assertEqual(137);
       expect(out.chromeFullVersion).assertEqual('137.0.7151.55');
+    });
+
+    it('normalize_preservesChineseLocaleAndDerivesLanguageFields', 0, () => {
+      const fp = makeFingerprint(0, 424242, 'Asia/Shanghai');
+      fp.locale = 'zh-CN';
+      // Stale language fields must be overwritten from the locale preset.
+      fp.languages = ['en-US', 'en'];
+      fp.acceptLanguage = 'en-US,en;q=0.9';
+      const out = normalizeAndValidateFingerprint(fp, false);
+      expect(out.locale).assertEqual('zh-CN');
+      expect(out.languages.length).assertEqual(4);
+      expect(out.languages[0]).assertEqual('zh-CN');
+      expect(out.acceptLanguage).assertEqual('zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7');
+      expect(out.timezone).assertEqual('Asia/Shanghai');
+      expect(out.timezoneOffsetMinutes).assertEqual(-480);
+      expect(out.fingerprintHash.length).assertEqual(8);
+    });
+
+    it('normalize_healsUnknownLocaleToEnUs', 0, () => {
+      const fp = makeFingerprint(1, 424243, 'America/New_York');
+      fp.locale = 'fr-FR';
+      fp.languages = ['fr-FR', 'fr'];
+      fp.acceptLanguage = 'fr-FR,fr;q=0.9';
+      const out = normalizeAndValidateFingerprint(fp, false);
+      expect(out.locale).assertEqual('en-US');
+      expect(out.languages.length).assertEqual(2);
+      expect(out.languages[0]).assertEqual('en-US');
+      expect(out.acceptLanguage).assertEqual('en-US,en;q=0.9');
+      expect(out.timezoneOffsetMinutes).assertEqual(300);
     });
 
     it('uaMetadata_carriesMobileAndroidModel', 0, () => {
@@ -656,6 +731,20 @@ export default function profilesFingerprintTest() {
       expect(normalized.timezone).assertEqual('America/Chicago');
       expect(normalized.timezoneOffsetMinutes).assertEqual(360);
       expect(normalized.fingerprintHash.length).assertEqual(8);
+    });
+
+    it('backfill_preservesChineseLocaleAndTimezone', 0, () => {
+      // A persisted zh-TW / Asia/Hong_Kong profile must survive a restart:
+      // the legacy backfill reads the stored locale instead of forcing en-US
+      // and derives the matching UTC+8 offset from the zone id.
+      const raw: string = '{"timezone":"Asia/Hong_Kong","locale":"zh-TW","seed":42}';
+      const partial: MobileUsFingerprint = JSON.parse(raw) as MobileUsFingerprint;
+      const filled: MobileUsFingerprint = backfillMobileUsFingerprint(partial);
+      expect(filled.locale).assertEqual('zh-TW');
+      expect(filled.languages[0]).assertEqual('zh-TW');
+      expect(filled.acceptLanguage).assertEqual('zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7');
+      expect(filled.timezone).assertEqual('Asia/Hong_Kong');
+      expect(filled.timezoneOffsetMinutes).assertEqual(-480);
     });
 
     // ---------- persisted lastUrl sanitization (P2-APP-8) ----------

@@ -8,7 +8,8 @@
  *
  * Implemented spoofing surfaces (each gated by its profile toggle):
  *   1.  Seeded mulberry32 PRNG for deterministic per-account noise.
- *   2.  Navigator + userAgentData (mobile Android Chrome, en-US).
+ *   2.  Navigator + userAgentData (mobile Android Chrome; locale/languages
+ *       come from the per-profile config, so en-US / zh-CN / zh-TW all work).
  *   3.  Screen / viewport / DPR consistency.
  *   4.  US timezone + Intl + Date virtualization (DST aware for NY/LA/
  *       Chicago/Denver, none for Phoenix/Honolulu). EVERY local-time getter
@@ -407,8 +408,8 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'def(NAV,"vendorSub","");'
     + 'def(NAV,"product","Gecko");'
     + 'def(NAV,"productSub","20030107");'
-    + 'def(NAV,"language","en-US");'
-    + 'def(NAV,"languages",Object.freeze(["en-US","en"]));'
+    + 'def(NAV,"language",CFG.locale);'
+    + 'def(NAV,"languages",Object.freeze(CFG.languages));'
     + 'def(NAV,"maxTouchPoints",CFG.maxTouchPoints);'
     + 'def(NAV,"hardwareConcurrency",CFG.hardwareConcurrency);'
     + 'def(NAV,"deviceMemory",CFG.deviceMemory);'
@@ -478,7 +479,10 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + '"America/Phoenix":["Mountain Standard Time","Mountain Standard Time"],'
     + '"America/Los_Angeles":["Pacific Standard Time","Pacific Daylight Time"],'
     + '"America/Anchorage":["Alaska Standard Time","Alaska Daylight Time"],'
-    + '"Pacific/Honolulu":["Hawaii-Aleutian Standard Time","Hawaii-Aleutian Standard Time"]'
+    + '"Pacific/Honolulu":["Hawaii-Aleutian Standard Time","Hawaii-Aleutian Standard Time"],'
+    + '"Asia/Shanghai":["China Standard Time","China Standard Time"],'
+    + '"Asia/Hong_Kong":["Hong Kong Standard Time","Hong Kong Standard Time"],'
+    + '"Asia/Taipei":["Taipei Standard Time","Taipei Standard Time"]'
     + '};'
     + 'var TZ_PAIR=TZ_NAMES[TZ]||["Eastern Standard Time","Eastern Daylight Time"];'
     // Pure O(1) name lookup from the offset dateParts already computed.
@@ -1278,8 +1282,8 @@ function buildIframePropagationJs(): string {
     + 'def(nav,"userAgent",CFG.ua);'
     + 'def(nav,"platform","Linux armv8l");'
     + 'def(nav,"vendor","Google Inc.");'
-    + 'def(nav,"language","en-US");'
-    + 'def(nav,"languages",Object.freeze(["en-US","en"]));'
+    + 'def(nav,"language",CFG.locale);'
+    + 'def(nav,"languages",Object.freeze(CFG.languages));'
     + 'def(nav,"maxTouchPoints",CFG.maxTouchPoints);'
     + 'def(nav,"hardwareConcurrency",CFG.hardwareConcurrency);'
     + 'def(nav,"deviceMemory",CFG.deviceMemory);'

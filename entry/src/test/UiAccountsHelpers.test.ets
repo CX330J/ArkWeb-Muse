@@ -171,18 +171,48 @@ export default function uiAccountsHelpersTest() {
       expect(validation.normalized.isMobile).assertTrue();
     });
 
-    it('validate_enforcesUsLocale', 0, () => {
+    it('validate_acceptsSupportedLocalesAndDerivesLanguageFields', 0, () => {
+      // zh-CN / zh-TW are first-class choices now: the draft passes and the
+      // normalized copy re-derives navigator.languages + Accept-Language.
+      const zhDraft: MobileUsFingerprint = makeValidFingerprint();
+      zhDraft.locale = 'zh-CN';
+      zhDraft.timezone = 'Asia/Shanghai';
+      const zhValidation = validateMobileFingerprintDraft(zhDraft);
+      expect(zhValidation.isValid).assertTrue();
+      expect(zhValidation.errors.length).assertEqual(0);
+      expect(zhValidation.normalized.locale).assertEqual('zh-CN');
+      expect(zhValidation.normalized.languages.length).assertEqual(4);
+      expect(zhValidation.normalized.languages[0]).assertEqual('zh-CN');
+      expect(zhValidation.normalized.acceptLanguage)
+        .assertEqual('zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7');
+      expect(zhValidation.normalized.timezone).assertEqual('Asia/Shanghai');
+      expect(zhValidation.normalized.timezoneOffsetMinutes).assertEqual(-480);
+
+      const twDraft: MobileUsFingerprint = makeValidFingerprint();
+      twDraft.locale = 'zh-TW';
+      twDraft.timezone = 'Asia/Taipei';
+      const twValidation = validateMobileFingerprintDraft(twDraft);
+      expect(twValidation.isValid).assertTrue();
+      expect(twValidation.normalized.locale).assertEqual('zh-TW');
+      expect(twValidation.normalized.languages[0]).assertEqual('zh-TW');
+      expect(twValidation.normalized.timezoneOffsetMinutes).assertEqual(-480);
+    });
+
+    it('validate_rejectsUnknownLocaleAndHealsToEnUs', 0, () => {
       const draft: MobileUsFingerprint = makeValidFingerprint();
-      draft.locale = 'zh-CN';
+      draft.locale = 'fr-FR';
       const validation = validateMobileFingerprintDraft(draft);
       expect(validation.isValid).assertFalse();
+      expect(validation.errors.length).assertLarger(0);
+      // The normalized copy heals to en-US with matching language fields.
       expect(validation.normalized.locale).assertEqual('en-US');
+      expect(validation.normalized.acceptLanguage).assertEqual('en-US,en;q=0.9');
     });
 
     it('validate_forcesUsFieldsInNormalizedCopy', 0, () => {
       // The US-timezone guard is exercised through the normalized copy:
       // no matter the draft, normalized always carries a legal US timezone
-      // and the locked en-US locale + Accept-Language.
+      // and the locale-derived en-US Accept-Language.
       const draft: MobileUsFingerprint = makeValidFingerprint();
       draft.timezone = 'America/Chicago';
       const validation = validateMobileFingerprintDraft(draft);

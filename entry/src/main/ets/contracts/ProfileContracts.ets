@@ -10,7 +10,12 @@
  * field verbatim on save.
  */
 
-/** Supported US timezone identifiers (IANA). Closed set on purpose. */
+/**
+ * Supported timezone identifiers (IANA). Closed set on purpose: the seven US
+ * zones remain the auto-rotation default, and the three Chinese zones
+ * (UTC+8) are user-selectable so a Chinese-language profile never mixes a
+ * `zh-CN` locale with a US wall clock.
+ */
 export type UsTimezoneId =
   'America/New_York'
   | 'America/Chicago'
@@ -18,7 +23,13 @@ export type UsTimezoneId =
   | 'America/Los_Angeles'
   | 'America/Phoenix'
   | 'America/Anchorage'
-  | 'Pacific/Honolulu';
+  | 'Pacific/Honolulu'
+  | 'Asia/Shanghai'
+  | 'Asia/Hong_Kong'
+  | 'Asia/Taipei';
+
+/** User-selectable browser language tags (closed set, matches the UI chips). */
+export type FingerprintLocaleId = 'en-US' | 'zh-CN' | 'zh-TW';
 
 /** One entry of the navigator.userAgentData.brands hint list. */
 export interface SecChBrandVersion {

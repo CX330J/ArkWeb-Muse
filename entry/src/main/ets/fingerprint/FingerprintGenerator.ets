@@ -25,6 +25,8 @@ import {
   PROFILE_ACCENT_PALETTE,
   US_MOBILE_DEVICE_PRESETS,
   US_TIMEZONE_OFFSETS,
+  FingerprintLocaleInfo,
+  getFingerprintLocaleInfo,
   getUsDevicePresetById,
   getUsTimezoneOffsetMinutes
 } from './UsPersonaPresets';
@@ -165,7 +167,8 @@ function seedFromModelSuffix(model: string): number {
  *  - picks a primary US timezone NOT yet used by `existing` (rotating
  *    New_York → Los_Angeles → Chicago → Denver → Phoenix);
  *  - generates a unique non-zero 31-bit seed distinct from all existing;
- *  - enforces isMobile=true, en-US locale/languages/accept-language.
+ *  - enforces isMobile=true and derives language fields from the default
+ *    `en-US` locale preset (auto-generated profiles stay 100% en-US).
  */
 export function generateUniqueMobileFingerprint(
   existing: Array<MobileUsFingerprint>,
@@ -257,6 +260,9 @@ export function generateUniqueMobileFingerprint(
     }
   }
 
+  // Auto-generated profiles keep the default en-US identity; users may later
+  // switch locale/timezone freely in the fingerprint editor.
+  const defaultLocale: FingerprintLocaleInfo = getFingerprintLocaleInfo('en-US');
   const fp: MobileUsFingerprint = {
     presetId: chosen.id,
     deviceLabel: chosen.displayName,
@@ -281,9 +287,9 @@ export function generateUniqueMobileFingerprint(
     webglRenderer: chosen.webglRenderer,
     timezone: timezone,
     timezoneOffsetMinutes: getUsTimezoneOffsetMinutes(timezone),
-    locale: 'en-US',
-    languages: ['en-US', 'en'],
-    acceptLanguage: 'en-US,en;q=0.9',
+    locale: defaultLocale.id,
+    languages: defaultLocale.languages,
+    acceptLanguage: defaultLocale.acceptLanguage,
     seed: seed,
     fingerprintHash: '',
     canvasNoiseEnabled: true,
@@ -343,6 +349,8 @@ export function backfillMobileUsFingerprint(raw: MobileUsFingerprint): MobileUsF
   const chromeMajor: number = safeNumber(raw.chromeMajor, 134);
   const timezone: UsTimezoneId = (raw.timezone !== undefined && raw.timezone !== null)
     ? raw.timezone : 'America/New_York';
+  const localeInfo: FingerprintLocaleInfo =
+    getFingerprintLocaleInfo(safeString(raw.locale, 'en-US'));
   const out: MobileUsFingerprint = {
     presetId: safeString(raw.presetId, 'custom'),
     deviceLabel: safeString(raw.deviceLabel, model),
@@ -365,10 +373,12 @@ export function backfillMobileUsFingerprint(raw: MobileUsFingerprint): MobileUsF
     webglVendor: safeString(raw.webglVendor, 'Google Inc. (ARM)'),
     webglRenderer: safeString(raw.webglRenderer, 'ANGLE (ARM, Mali-G715, OpenGL ES 3.2)'),
     timezone: timezone,
-    timezoneOffsetMinutes: safeNumber(raw.timezoneOffsetMinutes, 300),
-    locale: 'en-US',
-    languages: ['en-US', 'en'],
-    acceptLanguage: 'en-US,en;q=0.9',
+    // Reconcile the persisted offset with the zone id so even a legacy entry
+    // that never stored an offset gets the correct (possibly negative) value.
+    timezoneOffsetMinutes: getUsTimezoneOffsetMinutes(timezone),
+    locale: localeInfo.id,
+    languages: localeInfo.languages,
+    acceptLanguage: localeInfo.acceptLanguage,
     seed: safeNumber(raw.seed, 0x6D2B79F5),
     fingerprintHash: safeString(raw.fingerprintHash, ''),
     canvasNoiseEnabled: safeBool(raw.canvasNoiseEnabled, true),
@@ -405,6 +415,11 @@ export function normalizeAndValidateFingerprint(
   if (!knownZone) {
     timezone = 'America/New_York';
   }
+  // Any supported locale survives normalization; a missing/unknown tag
+  // falls back to en-US. languages + acceptLanguage are always re-derived so
+  // the three never disagree (a zh-CN profile never emits en-US headers).
+  const localeInfo: FingerprintLocaleInfo =
+    getFingerprintLocaleInfo(safeString(input.locale, 'en-US'));
 
   let model: string = input.deviceModel.trim();
   if (model.length === 0) {
@@ -464,9 +479,9 @@ export function normalizeAndValidateFingerprint(
     webglRenderer: input.webglRenderer.trim(),
     timezone: timezone,
     timezoneOffsetMinutes: getUsTimezoneOffsetMinutes(timezone),
-    locale: 'en-US',
-    languages: ['en-US', 'en'],
-    acceptLanguage: 'en-US,en;q=0.9',
+    locale: localeInfo.id,
+    languages: localeInfo.languages,
+    acceptLanguage: localeInfo.acceptLanguage,
     seed: input.seed !== 0 ? (input.seed >>> 0) & 0x7FFFFFFF : 0x6D2B79F5,
     fingerprintHash: '',
     canvasNoiseEnabled: input.canvasNoiseEnabled,

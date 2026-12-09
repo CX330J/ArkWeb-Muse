@@ -17,11 +17,12 @@
  */
 
 import {
+  FingerprintLocaleId,
   MobileDevicePreset,
   UsTimezoneId
 } from '../contracts/ProfileContracts';
 
-/** Display metadata for one US timezone. */
+/** Display metadata for one timezone. */
 export interface UsTimezoneInfo {
   id: UsTimezoneId;
   /** IANA identifier (same as `id`, kept for explicit display use). */
@@ -40,7 +41,12 @@ export interface UsTimezoneInfo {
   observesDst: boolean;
 }
 
-/** All 7 supported US timezones with their standard offsets and labels. */
+/**
+ * All 10 supported timezones with their standard offsets and labels.
+ * The first seven are US zones (auto-rotation default); the last three are
+ * the Chinese UTC+8 zones, which never observe DST (offset -480: positive
+ * minutes are west of UTC, so UTC+8 is negative).
+ */
 export const US_TIMEZONE_OFFSETS: Array<UsTimezoneInfo> = [
   {
     id: 'America/New_York',
@@ -111,6 +117,36 @@ export const US_TIMEZONE_OFFSETS: Array<UsTimezoneInfo> = [
     dstName: '',
     displayLabel: '檀香山 (UTC-10, 无夏令时)',
     observesDst: false
+  },
+  {
+    id: 'Asia/Shanghai',
+    iana: 'Asia/Shanghai',
+    standardOffsetMinutes: -480,
+    abbreviation: 'CST',
+    stdName: 'China Standard Time',
+    dstName: '',
+    displayLabel: '北京/上海 (UTC+8)',
+    observesDst: false
+  },
+  {
+    id: 'Asia/Hong_Kong',
+    iana: 'Asia/Hong_Kong',
+    standardOffsetMinutes: -480,
+    abbreviation: 'HKT',
+    stdName: 'Hong Kong Standard Time',
+    dstName: '',
+    displayLabel: '香港 (UTC+8)',
+    observesDst: false
+  },
+  {
+    id: 'Asia/Taipei',
+    iana: 'Asia/Taipei',
+    standardOffsetMinutes: -480,
+    abbreviation: 'CST',
+    stdName: 'Taipei Standard Time',
+    dstName: '',
+    displayLabel: '台北 (UTC+8)',
+    observesDst: false
   }
 ];
 
@@ -122,6 +158,66 @@ export const PRIMARY_US_TIMEZONES: Array<UsTimezoneId> = [
   'America/Denver',
   'America/Phoenix'
 ];
+
+/** Locale metadata driving navigator.language(s) and Accept-Language. */
+export interface FingerprintLocaleInfo {
+  id: FingerprintLocaleId;
+  /** Chinese display label for the UI chip. */
+  displayLabel: string;
+  /** navigator.languages, most preferred first. */
+  languages: Array<string>;
+  /** HTTP Accept-Language header value. */
+  acceptLanguage: string;
+}
+
+/**
+ * The three user-selectable browser languages. `en-US` stays the default for
+ * newly generated profiles; `zh-CN` / `zh-TW` keep language, `Intl`, and
+ * `Accept-Language` internally consistent end to end.
+ */
+export const FINGERPRINT_LOCALE_PRESETS: Array<FingerprintLocaleInfo> = [
+  {
+    id: 'en-US',
+    displayLabel: 'English (en-US)',
+    languages: ['en-US', 'en'],
+    acceptLanguage: 'en-US,en;q=0.9'
+  },
+  {
+    id: 'zh-CN',
+    displayLabel: '简体中文 (zh-CN)',
+    languages: ['zh-CN', 'zh', 'en-US', 'en'],
+    acceptLanguage: 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7'
+  },
+  {
+    id: 'zh-TW',
+    displayLabel: '繁體中文 (zh-TW)',
+    languages: ['zh-TW', 'zh', 'en-US', 'en'],
+    acceptLanguage: 'zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7'
+  }
+];
+
+/** True when `locale` is one of the supported locale preset ids. */
+export function isFingerprintLocaleId(locale: string): boolean {
+  for (let i = 0; i < FINGERPRINT_LOCALE_PRESETS.length; i++) {
+    if (FINGERPRINT_LOCALE_PRESETS[i].id === locale) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Look up locale metadata; falls back to `en-US` for a missing/unknown tag,
+ * so a legacy profile can never break script generation.
+ */
+export function getFingerprintLocaleInfo(locale: string): FingerprintLocaleInfo {
+  for (let i = 0; i < FINGERPRINT_LOCALE_PRESETS.length; i++) {
+    if (FINGERPRINT_LOCALE_PRESETS[i].id === locale) {
+      return FINGERPRINT_LOCALE_PRESETS[i];
+    }
+  }
+  return FINGERPRINT_LOCALE_PRESETS[0];
+}
 
 /** Look up timezone metadata; falls back to New_York on unknown ids. */
 export function getUsTimezoneInfo(id: UsTimezoneId): UsTimezoneInfo {
