@@ -76,10 +76,11 @@ import {
   formatTransitName,
   formatLandingChainName,
   normalizeLandingRoleName,
+  sanitizeChainAirport,
   stripLegacyLandingPrefix,
   isNearRegionLabel
 } from '../../../main/ets/proxy/chain/ChainModel';
-import { ChainPair, ChainValidationIssue } from '../../../main/ets/proxy/chain/ChainModel';
+import { ChainPair, ChainValidationIssue, StructuredNodeName } from '../../../main/ets/proxy/chain/ChainModel';
 import {
   hasDialerProxy,
   passesProtocolGate,
@@ -828,6 +829,35 @@ export default function proxyOpenWrtTest() {
       expect(normalizeLandingRoleName('落地出口', '   ')).assertEqual('链式');
       // The load-bearing delimiter can never split a role into two segments.
       expect(normalizeLandingRoleName('a|b', '1.2.3.4')).assertEqual('a｜b');
+    });
+
+    it('airportSlotIsSanitizedSoTheNameStaysThreeSegment', 0, () => {
+      // P2-16: a provider tag containing the load-bearing ` | ` delimiter must
+      // never split the emitted name into extra segments — otherwise the
+      // reverse `chain -> plain` lookup cannot recover the source node.
+      expect(sanitizeChainAirport('A | B')).assertEqual('A ｜ B');
+      expect(sanitizeChainAirport('机场A')).assertEqual('机场A');
+      // Only `|` is rewritten; surrounding whitespace round-trips verbatim.
+      expect(sanitizeChainAirport(' A ')).assertEqual(' A ');
+
+      // An airport tag with ` | ` used to yield a 4-segment name whose
+      // `parseStructuredName` airport slot was just `A` (label `B | label`).
+      // After sanitization it parses back to the REAL airport + label.
+      const chain: string = formatLandingChainName('A | B', 'US 01', 'Webshare');
+      expect(chain).assertEqual('Webshare | A ｜ B | US 01');
+      const parsed: StructuredNodeName = parseStructuredName(chain);
+      expect(parsed.role).assertEqual('landing');
+      expect(parsed.airport).assertEqual('A ｜ B');
+      expect(parsed.label).assertEqual('US 01');
+
+      // The transit name gets the same treatment.
+      const transit: string = formatTransitName('A | B', 'US 01');
+      expect(transit).assertEqual('前置 | A ｜ B | US 01');
+      expect(parseStructuredName(transit).airport).assertEqual('A ｜ B');
+
+      // A normal airport tag is untouched, so existing exact-key lookups hold.
+      expect(formatLandingChainName('机场A', 'US 01', 'Webshare'))
+        .assertEqual('Webshare | 机场A | US 01');
     });
 
     it('nearRegionLabelDetection', 0, () => {

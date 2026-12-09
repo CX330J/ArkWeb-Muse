@@ -1625,6 +1625,47 @@ export default function multiSubSmartChainTest() {
       expect(prefs.reads).assertEqual(readsBefore);
       expect(coordinatorAgain.chainAdvanced.enabled).assertTrue();
     });
+
+    it('chainSaveNeverResurrectsAStaleCooldownDraft', 0, async () => {
+      // P2-20: the chain editor's 切换冷却 and the auto schedule's cooldown are
+      // the same value under two keys; the auto schedule is the single source
+      // of truth (it always wins at runtime). A stale editor draft must NOT
+      // override the live schedule on save, or the next build/load reverts it.
+      const prefs: CountingPrefs = new CountingPrefs();
+      const store: ProxySettingsStore = new ProxySettingsStore(prefs, null);
+      await store.loadAll();
+      // User tunes the auto schedule to 300 s.
+      await store.saveAutoSchedule(60, 300, true);
+      expect(store.getCached().autoSwitchCooldownSec).assertEqual(300);
+
+      // A chain save carrying a STALE draft (1800 s) is overridden to 300.
+      const draft: ChainAdvancedConfig = chainConfigOf(20, 4);
+      draft.switchCooldownSeconds = 1800;
+      await store.saveChainAdvanced(draft);
+      // The draft object itself is normalized in place (AppCoordinator clone).
+      expect(draft.switchCooldownSeconds).assertEqual(300);
+
+      // Both the cached snapshot and the persisted JSON agree.
+      const snap = await store.loadAll();
+      expect(snap.chainAdvanced.switchCooldownSeconds).assertEqual(300);
+      expect(snap.autoSwitchCooldownSec).assertEqual(300);
+      expect(prefs.numbers.get('proxy.auto_switch_cooldown_sec')).assertEqual(300);
+    });
+
+    it('chainSaveKeepsAutoAndChainCooldownInLockStep', 0, async () => {
+      // No auto schedule was ever tuned: a chain save must still leave the two
+      // representations identical so a later load cannot drift them apart.
+      const prefs: CountingPrefs = new CountingPrefs();
+      const store: ProxySettingsStore = new ProxySettingsStore(prefs, null);
+      await store.loadAll();
+      const draft: ChainAdvancedConfig = chainConfigOf(20, 4);
+      draft.switchCooldownSeconds = 90;
+      await store.saveChainAdvanced(draft);
+      const snap = await store.loadAll();
+      // The default auto cooldown (180) wins; the two fields never disagree.
+      expect(snap.chainAdvanced.switchCooldownSeconds)
+        .assertEqual(snap.autoSwitchCooldownSec);
+    });
   });
 
   // ------------------------- chained landing UDP policy (Iter 17D)

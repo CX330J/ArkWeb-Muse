@@ -263,9 +263,42 @@ export function decodeYamlUnicodeEscapes(raw: string): string {
   return out;
 }
 
+/**
+ * Sanitize the AIRPORT slot of a minted chain/transit name (P2-16).
+ *
+ * ` | ` is the load-bearing delimiter: `parseStructuredName` reads exactly
+ * `role | airport | <rest-of-label>`. A provider tag that itself contains
+ * ` | ` (`A | B`) used to be emitted verbatim, so the reverse parser read
+ * airport `A` and label `B | <label>`; the `airport + NUL + label` lookup in
+ * `buildNodeLookupIndexes` then never matched the loaded node and the label
+ * fallback missed too, so the row silently lost its `链式池` badge / latency
+ * mirror.
+ *
+ * Replacing `|` with the full-width `｜` — the exact rule
+ * `normalizeLandingRoleName` already applies to the landing role — keeps the
+ * name 3-segment parseable, so `parseStructuredName` recovers the REAL label
+ * and `resolveFrontNodeForCandidate`'s label fallback finds the source node.
+ * Only `|` is touched: surrounding whitespace is preserved so an airport tag
+ * that already round-trips byte-for-byte keeps its exact-key match.
+ *
+ * The LABEL is deliberately NOT delimiter-sanitized: real airport labels
+ * carry their own ` | ` qualifier segments
+ * (`<landing> | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`), which the parser
+ * keeps as one remainder.
+ */
+export function sanitizeChainAirport(raw: string): string {
+  let safe: string = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch: string = raw.charAt(i);
+    safe += ch === '|' ? '｜' : ch;
+  }
+  return safe;
+}
+
 /** Format a transit name: `前置 | <airport> | <label>`. */
 export function formatTransitName(airport: string, label: string): string {
-  return TRANSIT_ROLE + NAME_DELIMITER + airport + NAME_DELIMITER + label;
+  return TRANSIT_ROLE + NAME_DELIMITER + sanitizeChainAirport(airport)
+    + NAME_DELIMITER + label;
 }
 
 /**
@@ -338,12 +371,18 @@ export function normalizeLandingRoleName(raw: string, serverIp?: string): string
  * a blank/legacy name resolves to the server IP, so the generated mihomo
  * config never carries the old `落地出口` filler unless the user typed it
  * themselves.
+ *
+ * P2-16: the airport slot is sanitized (`|` -> `｜`) so a provider tag that
+ * contains the load-bearing delimiter can never split the emitted name into
+ * an extra segment — which would make the reverse `chain -> plain` lookup
+ * miss the source node.
  */
 export function formatLandingChainName(airport: string, label: string,
   landingName?: string, serverIp?: string): string {
   const role: string = normalizeLandingRoleName(landingName !== undefined ? landingName : '',
     serverIp);
-  return role + NAME_DELIMITER + airport + NAME_DELIMITER + label;
+  return role + NAME_DELIMITER + sanitizeChainAirport(airport)
+    + NAME_DELIMITER + label;
 }
 
 /**

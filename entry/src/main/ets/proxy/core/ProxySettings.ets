@@ -526,8 +526,27 @@ export class ProxySettingsStore {
     await this.putBoolean(KEY_PROXY_ENABLED, enabled);
   }
 
-  /** Persist chain advanced config. */
+  /**
+   * Persist chain advanced config.
+   *
+   * P2-20: `chainAdvanced.switchCooldownSeconds` (the chain editor's
+   * 切换冷却) and the auto schedule's `autoSwitchCooldownSec` (the
+   * 自动优选巡检 cooldown) are the SAME user-facing switch cooldown persisted
+   * under two keys. `buildActiveConfig` runs `applyChainPolicy(chain)` and then
+   * `applyAutoScheduleValues(auto)`, so the auto value always wins at runtime;
+   * `loadAll` already mirrors auto -> chain. The missing half was the write
+   * path: `saveChainAdvanced` persisted a stale editor draft verbatim, so a
+   * chain save could resurrect an old cooldown that the next build/load then
+   * reverted — the "silently reverts" behaviour.
+   *
+   * Resolution (audit option 1): the auto schedule is the SINGLE source of
+   * truth. The chain field is kept in lock-step with it on every save, so a
+   * stale or mismatched editor draft can never fight the live schedule. The
+   * value is normalized in place so the caller's draft (AppCoordinator passes
+   * a clone) shows exactly what was persisted.
+   */
   async saveChainAdvanced(cfg: ChainAdvancedConfig): Promise<void> {
+    cfg.switchCooldownSeconds = this.cached.autoSwitchCooldownSec;
     this.cached.chainAdvanced = cfg;
     await this.putString(KEY_CHAIN_ADVANCED, JSON.stringify(cfg));
   }

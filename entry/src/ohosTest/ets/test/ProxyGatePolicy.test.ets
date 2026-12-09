@@ -83,6 +83,7 @@ import {
 } from '../../../main/ets/proxy/core/ProxyManager';
 import { NetworkAutoAction } from '../../../main/ets/contracts/NetworkAutomationContracts';
 import { isNodeMatchingActive } from '../../../main/ets/ui/proxy/NodeExplorerView';
+import { formatLandingChainName, formatTransitName } from '../../../main/ets/proxy/chain/ChainModel';
 import {
   BuildConfigInput,
   ChainConfigInjection,
@@ -587,6 +588,29 @@ export default function proxyGatePolicyTest() {
           indexes.byName, indexes.byAirportLabel, indexes.byLabel) === undefined).assertTrue();
         expect(resolveFrontNodeForCandidate('',
           indexes.byName, indexes.byAirportLabel, indexes.byLabel) === undefined).assertTrue();
+      });
+
+      it('resolvesAirportTagsThatContainTheDelimiter', 0, () => {
+        // P2-16: a provider tag `A | B` is emitted sanitized (`A ｜ B`) so the
+        // 3-segment name round-trips. The reverse lookup must then recover the
+        // source node from the emitted chain — before the fix the emitted name
+        // parsed to airport `A` / label `B | label` and matched nothing.
+        const nodes: Array<ProxyNode> = [
+          makeNode('US 01', 'us1.alpha.test', 443, 'A | B')
+        ];
+        const localIndexes: NodeLookupIndexes = buildNodeLookupIndexes(nodes);
+        const chain: string = formatLandingChainName('A | B', 'US 01', 'Webshare');
+        const node: ProxyNode | undefined = resolveFrontNodeForCandidate(chain,
+          localIndexes.byName, localIndexes.byAirportLabel, localIndexes.byLabel);
+        expect(node !== undefined).assertTrue();
+        expect(node!.server).assertEqual('us1.alpha.test');
+        expect(node!.airport).assertEqual('A | B');
+        // The transit form resolves identically.
+        const transit: ProxyNode | undefined = resolveFrontNodeForCandidate(
+          formatTransitName('A | B', 'US 01'),
+          localIndexes.byName, localIndexes.byAirportLabel, localIndexes.byLabel);
+        expect(transit !== undefined).assertTrue();
+        expect(transit!.server).assertEqual('us1.alpha.test');
       });
     });
 
