@@ -36,6 +36,8 @@ import silentPoolAndFreeSelectTest from './SilentPoolAndFreeSelect.test';
 import proxyLifecycleQueueTest from './ProxyLifecycleQueue.test';
 import accountSwitchCrashSafetyTest from './AccountSwitchCrashSafety.test';
 import lastExitModeMemoryTest from './LastExitModeMemory.test';
+import auditPass1SubKernelTest from './AuditPass1SubKernel.test';
+import auditPass1ManagerSwitchTest from './AuditPass1ManagerSwitch.test';
 
 export default function testsuite() {
   contractsSmokeTest();
@@ -75,4 +77,6 @@ export default function testsuite() {
   proxyLifecycleQueueTest();
   accountSwitchCrashSafetyTest();
   lastExitModeMemoryTest();
+  auditPass1SubKernelTest();
+  auditPass1ManagerSwitchTest();
 }

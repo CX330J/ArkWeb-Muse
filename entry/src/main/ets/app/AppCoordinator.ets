@@ -3754,14 +3754,18 @@ export class AppCoordinator {
   /**
    * Add a subscription. Returns '' on success or a concrete error string
    * (also toasted) so the sheet can surface it and reset its submitting state.
-   * The mihomo kernel MUST be loaded before normalizeSubscription runs.
+   * A URL import needs the mihomo kernel loaded before normalizeSubscription
+   * runs; a direct paste (`isRaw`) parses through the pure-TS fallback (see
+   * SubscriptionLoader.normalizeAndParse) and MUST stay importable while the
+   * kernel is unavailable — requiring a dlopen here only blocked saving a
+   * subscription the user already had in hand.
    */
   async addSubscription(name: string, urlOrRaw: string, isRaw: boolean): Promise<string> {
     const subs: Subscriptions | null = this.subs;
     if (subs === null) {
       return '服务未初始化';
     }
-    if (!this.proxyManager.ensureCoreLoaded()) {
+    if (!isRaw && !this.proxyManager.ensureCoreLoaded()) {
       const loadError: string = '内核加载失败';
       this.toast('添加订阅失败：' + loadError);
       return loadError;
