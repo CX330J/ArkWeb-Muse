@@ -37,6 +37,7 @@ import {
 import { appLogger } from '../../core/logging/SafeLogger';
 import {
   ChainAdvancedConfig,
+  HopAttributionResult,
   IProxyManager,
   HopAttributionStatus,
   LandingExitConfig,
@@ -68,9 +69,12 @@ import {
   computePoolSignature,
   formatBatchRefreshSummary,
   isEmergencyFailoverReason,
+  isLifecycleKernelOwned,
   isPortConflictError,
+  resetRouteProjection,
   shouldAutoRecoverKernel,
-  shouldCloseConnectionsOnSwitch
+  shouldCloseConnectionsOnSwitch,
+  shouldDeferPoolChangedNotification
 } from './ProxyRecoveryPolicy';
 import {
   AutoScheduleSnapshot,
@@ -2406,6 +2410,31 @@ export class ProxyManagerImpl implements IProxyManager {
     return this.snapshot;
   }
 
+  /**
+   * Publish a hop-attribution verdict produced OUTSIDE the manager
+   * (`AppCoordinator.runHopAttributionProbe`).
+   *
+   * The coordinator used to keep that result only on its own snapshot copy,
+   * so the very next manager publish (traffic tick / heartbeat / any state
+   * change) overwrote it with the manager's older attribution and the
+   * 链路检测 verdict silently reverted in the UI. Writing it through the
+   * manager makes the manager snapshot the single source of truth again.
+   * Values are copied (never aliased) and non-finite delays are clamped to 0
+   * so a malformed probe result can never poison the projection.
+   */
+  applyExternalAttribution(result: HopAttributionResult): void {
+    const delayOf = (value: number): number => Number.isFinite(value) ? value : 0;
+    this.snapshot.attribution.status = result.status;
+    this.snapshot.attribution.chainDelayMs = delayOf(result.chainDelayMs);
+    this.snapshot.attribution.frontDelayMs = delayOf(result.frontDelayMs);
+    this.snapshot.attribution.overheadMs = delayOf(result.overheadMs);
+    this.snapshot.attribution.activeChainName = result.activeChainName;
+    this.snapshot.attribution.activeFrontName = result.activeFrontName;
+    this.snapshot.attribution.checkedAt = Number.isFinite(result.checkedAt)
+      ? result.checkedAt : Date.now();
+    this.publish(this.state);
+  }
+
   async enable(): Promise<boolean> {
     return this.enableInternal(true);
   }
@@ -2446,8 +2475,11 @@ export class ProxyManagerImpl implements IProxyManager {
    * pending flags stay set until the kernel is genuinely idle.
    */
   private drainPendingLifecycleWork(): void {
-    if (this.busy || this.autoSelecting || this.replenishingPool) {
-      // Still owned: keep the flags and retry from the next lifecycle finally.
+    if (isLifecycleKernelOwned(this.busy, this.autoSelecting, this.replenishingPool,
+      this.timedRefreshRunning, this.silentScreenRunning)) {
+      // Still owned: keep the flags and retry from the next owner's finally.
+      // Every owner (including the auto-select race and the silent timed
+      // refresh) now schedules this drain when it settles.
       return;
     }
     if (this.pendingAutomationEval) {
@@ -3790,6 +3822,9 @@ export class ProxyManagerImpl implements IProxyManager {
       return 0;
     } finally {
       this.silentScreenRunning = false;
+      // The screen is a drain owner too (its probes must not race a restart):
+      // a pending pool change that arrived while it ran is drained now.
+      this.schedulePendingLifecycleDrain();
     }
   }
 
@@ -4500,7 +4535,13 @@ export class ProxyManagerImpl implements IProxyManager {
         return;
       }
       if (this.state === ProxyRuntimeState.RUNNING) {
+        // FAIL-CLOSED DEFERRAL: the kernel is still routing through providers
+        // the user just disabled. Remember the change and drain it from the
+        // owning op's `finally`; without the pending flag the reload was
+        // silently dropped until some unrelated lifecycle op ran.
+        this.pendingPoolChanged = true;
         this.logWarn('chained pool disabled entirely while busy; live kernel reload deferred');
+        this.schedulePendingLifecycleDrain();
       }
       this.publish(this.state);
       return;
@@ -4577,10 +4618,13 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.state !== ProxyRuntimeState.RUNNING) {
       return;
     }
-    if (this.busy || this.autoSelecting || this.replenishingPool) {
+    if (shouldDeferPoolChangedNotification(this.busy, this.autoSelecting,
+      this.replenishingPool, this.timedRefreshRunning)) {
       // P1-11: do NOT silently drop the change. Remember it and drain it once
-      // the lifecycle op releases the kernel, so a disabled provider stops
+      // the owning op releases the kernel, so a disabled provider stops
       // routing immediately instead of waiting for the next manual enable.
+      // The silent timed refresh is an owner too: restarting the kernel while
+      // it is mid-build/mid-hot-reload gives the config two concurrent writers.
       this.pendingPoolChanged = true;
       this.logInfo('pool changed while busy; deferring live restart until the op finishes');
       return;
@@ -5106,6 +5150,15 @@ export class ProxyManagerImpl implements IProxyManager {
     // boot that never reaches the probe race reports probeWall=0.
     this.lastBootSlot0Hit = false;
     this.lastBootProbeWallMs = 0;
+    // FRESH BOOT ROUTE RESET — BEFORE the config build, so EVERY failure path
+    // (missing subscription, empty pool, unusable chain injection, kernel
+    // load/start error) publishes ERROR without a stale activeNode / latency /
+    // attribution from a pool that no longer exists. A restart after a
+    // subscription switch / mode change replaces the whole config; keeping the
+    // old route used to leak a vanished exit into the ERROR snapshot (e.g.
+    // deleting the last subscription while RUNNING). The live walk / seeded
+    // plan / verified race repopulate these fields on every successful boot.
+    resetRouteProjection(this.snapshot);
     if (this.settings === null || this.subs === null) {
       return { ok: false, error: 'runtime not wired' };
     }
@@ -5140,22 +5193,8 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.activeGroup = exitGroup;
     this.snapshot.mixedPort = cfg.mixedPort;
     this.snapshot.controllerPort = cfg.controllerPort;
-    // FRESH BOOT ROUTE RESET: a restart after a subscription switch / mode
-    // change replaces the whole config. The previous kernel's live leaf,
-    // latency and attribution belong to a pool that no longer exists; keeping
-    // them would (a) front-load a vanished node and, worse, (b) publish a stale
-    // activeNode / 0-delay attribution if the verified race below FAILS CLOSED.
-    // The live walk / seeded plan / verified race repopulate these fields
-    // moments later, so clearing them here is safe for every boot path.
-    this.snapshot.activeNode = '';
-    this.snapshot.activeDelayMs = 0;
-    this.snapshot.attribution.status = HopAttributionStatus.UNKNOWN;
-    this.snapshot.attribution.chainDelayMs = 0;
-    this.snapshot.attribution.frontDelayMs = 0;
-    this.snapshot.attribution.overheadMs = 0;
-    this.snapshot.attribution.activeChainName = '';
-    this.snapshot.attribution.activeFrontName = '';
-    this.snapshot.attribution.checkedAt = 0;
+    // (The stale-route reset already ran at the TOP of this method, before the
+    // config build, so a build failure cannot publish a vanished exit.)
     // FAIL-CLOSED FIRST (iter32a): point ArkWeb at 127.0.0.1:<mixedPort>
     // BEFORE the kernel starts. `applyProxyOverride` is browser-process IPC
     // and does NOT require mihomo to be accepting connections, so it overlaps
@@ -6464,6 +6503,11 @@ export class ProxyManagerImpl implements IProxyManager {
       if (generation === this.lifecycleGeneration) {
         this.autoSelecting = false;
       }
+      // A pool change / automation evaluation that arrived while this race
+      // owned the kernel was deferred onto `pendingPoolChanged` /
+      // `pendingAutomationEval`. This `finally` is the last owner to settle,
+      // so drain them now instead of waiting for an unrelated lifecycle op.
+      this.schedulePendingLifecycleDrain();
     }
   }
 
@@ -7250,6 +7294,11 @@ export class ProxyManagerImpl implements IProxyManager {
       return;
     } finally {
       this.timedRefreshRunning = false;
+      // A pool-change notification that arrived during the refresh was
+      // deferred (the refresh owns the config build/hot reload). Drain it now
+      // that the kernel is free, so a disabled/added provider is applied
+      // immediately instead of on some later, unrelated lifecycle op.
+      this.schedulePendingLifecycleDrain();
     }
   }
 

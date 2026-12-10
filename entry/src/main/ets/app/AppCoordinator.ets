@@ -244,6 +244,7 @@ import {
   DelayBatchCollector,
   formatBatchPingSummary,
   formatConfigSavedToast,
+  filterSaveRequiresKernelRestart,
   formatSubscriptionActivatedToast,
   formatSubscriptionRefreshToast,
   isSubscriptionCacheFallback,
@@ -256,6 +257,7 @@ import {
   planChainSecretSave,
   planIdlePrefetchRoutes,
   resolveManualDirectDisable,
+  resolveAdvancedRulesOnLoad,
   resolveManualProxyRequirement,
   resolveNotificationTargetProfile,
   reuseOrRebuildNodeList,
@@ -266,6 +268,7 @@ import {
   stabilizeSubscriptions,
   StableSubscriptionList,
   stringArraysEqual,
+  subscriptionActivationUsesPoolSignatureGuard,
   transitionKeepsProxyRequired,
   ProxyUiPublishSignals
 } from './CoordinatorHelpers';
@@ -2469,8 +2472,11 @@ export class AppCoordinator {
         defaults.enableMultiVerify === true),
       enableScoring: this.readBoolOr(parsed.enableScoring,
         defaults.enableScoring === true),
-      enableAdvancedRules: this.readBoolOr(parsed.enableAdvancedRules,
-        defaults.enableAdvancedRules === true)
+      // TRI-STATE, matching FilterEngine.strictRulesActive(): an ABSENT field
+      // (a config persisted before the toggle existed) keeps the historical
+      // STRICT behavior; only an explicit `false` relaxes it. Fresh installs
+      // still ship `false` because defaultFilterConfig() writes it verbatim.
+      enableAdvancedRules: resolveAdvancedRulesOnLoad(parsed.enableAdvancedRules)
     };
     return config;
   }
@@ -4134,7 +4140,21 @@ export class AppCoordinator {
         this.publish();
         return this.subscriptionTransitionOutcome(proxyTransitionDone(), true);
       }
-      const reload: KernelReloadOutcome = await this.applyKernelConfigChange();
+      // CHAINED builds its config from the ENABLED pool, not the single
+      // active subscription, so an active switch normally changes nothing in
+      // the kernel. Use the signature-guarded pool reload there (zero
+      // disconnect unless the duplicate-name ordering really changed);
+      // STANDARD still needs the full restart, and ERROR/IDLE keep the
+      // existing recovery path.
+      let reload: KernelReloadOutcome;
+      const runtimeNow: ProxySnapshot = this.proxyManager.getSnapshot();
+      if (subscriptionActivationUsesPoolSignatureGuard(runtimeNow.mode, runtimeNow.state)) {
+        await this.proxyManager.notifyPoolChanged();
+        reload = buildKernelReloadOutcome(
+          this.proxyManager.getSnapshot().state !== ProxyRuntimeState.ERROR, false);
+      } else {
+        reload = await this.applyKernelConfigChange();
+      }
       if (reload.busy) {
         return this.subscriptionTransitionOutcome(proxyTransitionBusy(), false);
       }
@@ -4768,9 +4788,12 @@ export class AppCoordinator {
     }
     const result: HopAttributionResult = await attributeChainHealth(chainName, frontName,
       (name: string): Promise<number> => this.proxyManager.pingNode(name));
-    const next: ProxySnapshot = copyProxySnapshot(this.proxySnapshot);
-    next.attribution = result;
-    this.proxySnapshot = next;
+    // Publish through the MANAGER, not just the coordinator copy: the next
+    // manager publish (traffic tick / heartbeat / any state change) replaces
+    // `proxySnapshot` with the manager snapshot, which used to silently revert
+    // this 链路检测 verdict to the stale attribution.
+    this.proxyManager.applyExternalAttribution(result);
+    this.proxySnapshot = this.withActiveSubscription(this.proxyManager.getSnapshot());
     this.publish();
   }
 
@@ -5084,8 +5107,19 @@ export class AppCoordinator {
         return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
       }
       // The committed filter participates in chain building / screening, and
-      // a RUNNING kernel embeds it at config-build time: apply it live.
-      // ERROR/IDLE + proxy still required boots instead of staying stuck.
+      // a RUNNING CHAINED kernel embeds it at config-build time: apply it
+      // live. A STANDARD / DIRECT config never reads the filter, so the old
+      // unconditional restart dropped every live connection for a pure
+      // preference write — persist-only there (zero disconnect). ERROR/IDLE
+      // still fall through to the recovery path below.
+      const runtimeNow: ProxySnapshot = this.proxyManager.getSnapshot();
+      if (runtimeNow.state === ProxyRuntimeState.RUNNING &&
+        !filterSaveRequiresKernelRestart(runtimeNow.mode, runtimeNow.state)) {
+        this.refreshProxyData();
+        this.refreshGateView();
+        this.publish();
+        return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
+      }
       const reload: KernelReloadOutcome = await this.applyKernelConfigChange();
       if (reload.busy) {
         return this.filterTransitionOutcome(proxyTransitionBusy(), false, '');

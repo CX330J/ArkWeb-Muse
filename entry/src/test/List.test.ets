@@ -40,6 +40,7 @@ import auditPass1SubKernelTest from './AuditPass1SubKernel.test';
 import auditPass1ManagerSwitchTest from './AuditPass1ManagerSwitch.test';
 import gitHubUpdateCheckerTest from './GitHubUpdateChecker.test';
 import typographyScaleTest from './TypographyScale.test';
+import connectedProxyAuditTest from './ConnectedProxyAudit.test';
 
 export default function testsuite() {
   contractsSmokeTest();
@@ -83,4 +84,5 @@ export default function testsuite() {
   auditPass1ManagerSwitchTest();
   gitHubUpdateCheckerTest();
   typographyScaleTest();
+  connectedProxyAuditTest();
 }

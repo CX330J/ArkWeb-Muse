@@ -9,6 +9,7 @@
  */
 
 import {
+  HopAttributionStatus,
   ProxyMode,
   ProxyNode,
   ProxyRuntimeState,
@@ -246,6 +247,59 @@ export function shouldRetryEnableAfterFailure(stateAfterFailure: ProxyRuntimeSta
 export function shouldAutoRecoverKernel(state: ProxyRuntimeState, busy: boolean,
   versionProbeOk: boolean, coreRunning: boolean): boolean {
   return state === ProxyRuntimeState.RUNNING && !busy && (!versionProbeOk || !coreRunning);
+}
+
+/**
+ * True when a pool-change notification must be DEFERRED instead of reloading
+ * the kernel out from under its current owner.
+ *
+ * Besides a lifecycle op (`busy`), a manual auto-select race and a dead-slot
+ * replenish, the silent 30-minute timed pool refresh ALSO rewrites the config
+ * and hot-reloads the kernel. A subscription change that lands while that
+ * refresh is mid-build/mid-reload used to restart the kernel concurrently with
+ * it (two writers, one kernel), so it is now deferred and drained from the
+ * refresh's `finally` via `schedulePendingLifecycleDrain()`.
+ */
+export function shouldDeferPoolChangedNotification(busy: boolean, autoSelecting: boolean,
+  replenishingPool: boolean, timedRefreshRunning: boolean): boolean {
+  return busy || autoSelecting || replenishingPool || timedRefreshRunning;
+}
+
+/**
+ * True while ANY manager-owned operation still owns the live kernel/config.
+ *
+ * The deferred-work drain must keep its pending flags while one of these is
+ * running; every owner's `finally` schedules the drain again, so nothing is
+ * lost. The silent screening pass is included because it issues controller
+ * probes against the live pool (a concurrent restart would turn its samples
+ * into controller-offline noise).
+ */
+export function isLifecycleKernelOwned(busy: boolean, autoSelecting: boolean,
+  replenishingPool: boolean, timedRefreshRunning: boolean,
+  silentScreenRunning: boolean): boolean {
+  return busy || autoSelecting || replenishingPool || timedRefreshRunning ||
+    silentScreenRunning;
+}
+
+/**
+ * Clear every route-projection field that belongs to a PREVIOUS kernel/config.
+ *
+ * Called at the START of `startCore()` — before the config build — so a boot
+ * that fails closed (e.g. the last subscription was deleted while RUNNING)
+ * never publishes a stale `activeNode` / latency / attribution from a pool
+ * that no longer exists. The verified race repopulates these fields on every
+ * successful boot.
+ */
+export function resetRouteProjection(snapshot: ProxySnapshot): void {
+  snapshot.activeNode = '';
+  snapshot.activeDelayMs = 0;
+  snapshot.attribution.status = HopAttributionStatus.UNKNOWN;
+  snapshot.attribution.chainDelayMs = 0;
+  snapshot.attribution.frontDelayMs = 0;
+  snapshot.attribution.overheadMs = 0;
+  snapshot.attribution.activeChainName = '';
+  snapshot.attribution.activeFrontName = '';
+  snapshot.attribution.checkedAt = 0;
 }
 
 /**
