@@ -183,17 +183,69 @@ const THEME_REPORT_TEMPLATE: string =
  *
  * The `<style id>` guard makes repeated document-start injections harmless.
  */
-// Muse keeps secondary settings inside the same sheet. Keep that surface
-// opaque when a back header is present, while letting the sheet close normally.
 const SHEET_MOTION_CSS: string =
   '@media (prefers-reduced-motion:no-preference){' +
   '[data-slot="sheet-content"][data-state="open"],[data-slot="sheet-overlay"][data-state="open"]' +
   '{animation-duration:140ms!important;animation-delay:0ms!important}' +
   '[data-slot="sheet-content"][data-state="closed"],[data-slot="sheet-overlay"][data-state="closed"]' +
   '{animation-duration:100ms!important;animation-delay:0ms!important}' +
+  '[data-slot="sheet-content"]:has(nav)' +
+  '{transition-property:transform,translate!important;transition-duration:140ms!important;' +
+  'filter:none!important;will-change:transform}' +
+  '[data-slot="sheet-overlay"]{transition-property:opacity!important}' +
+  '[data-slot="sheet-content"][data-state="open"][data-muse-sheet-replacement],' +
   '[data-slot="sheet-content"][data-state="open"]:has([data-slot="sheet-header"] ' +
   ':is([aria-label="Back" i],[aria-label^="返回"],[title="Back" i]))' +
-  '{opacity:1!important;animation-duration:1ms!important;transition-duration:0s!important}}';
+  '{opacity:1!important;animation:none!important;transition-duration:0s!important}' +
+  '[data-slot="sheet-overlay"][data-state="open"][data-muse-sheet-replacement]' +
+  '{animation:none!important;transition-duration:0s!important}}';
+
+// A whole-sheet replacement such as More → Settings should land in its final
+// position. The incoming sheet keeps this decision until it closes, even after
+// the old sheet finishes its exit. Opening a sheet on top of another keeps its
+// normal entrance. Only direct portal children and their data-state are watched.
+const SHEET_REPLACEMENT_JS: string = [
+  '(function(){',
+  '  if (window.__museSheetReplacementObserved) return;',
+  '  window.__museSheetReplacementObserved = true;',
+  '  const panel = \'[data-slot="sheet-content"]\';',
+  '  const overlay = \'[data-slot="sheet-overlay"]\';',
+  '  const marker = "data-muse-sheet-replacement";',
+  '  const isPortalSlot = node => node.nodeType === 1 && (node.matches(panel) || node.matches(overlay));',
+  '  const isOpen = node => node.getAttribute("data-state") === "open";',
+  '  const start = () => {',
+  '    const body = document.body;',
+  '    if (!body) return;',
+  '    let previous = [];',
+  '    const observeSheets = () => {',
+  '      const slots = Array.from(body.children).filter(isPortalSlot);',
+  '      const open = slots.filter(node => node.matches(panel) && isOpen(node));',
+  '      const departing = previous[previous.length - 1];',
+  '      const arriving = open[open.length - 1];',
+  '      if (departing && arriving && !open.includes(departing) && !previous.includes(arriving)) {',
+  '        arriving.setAttribute(marker, "");',
+  '        const backdrop = arriving.previousElementSibling;',
+  '        if (backdrop && backdrop.matches(overlay) && isOpen(backdrop)) backdrop.setAttribute(marker, "");',
+  '      }',
+  '      previous = open;',
+  '      observer.disconnect();',
+  '      observer.observe(body, { childList: true });',
+  '      for (const slot of slots) {',
+  '        if (!isOpen(slot)) slot.removeAttribute(marker);',
+  '        observer.observe(slot, { attributes: true, attributeFilter: ["data-state"] });',
+  '      }',
+  '    };',
+  '    const observer = new MutationObserver(changes => {',
+  '      if (changes.some(change => change.type === "attributes" ||',
+  '          Array.from(change.addedNodes).some(isPortalSlot) ||',
+  '          Array.from(change.removedNodes).some(isPortalSlot))) observeSheets();',
+  '    });',
+  '    observeSheets();',
+  '  };',
+  '  if (document.body) start();',
+  '  else document.addEventListener("DOMContentLoaded", start, { once: true });',
+  '})();'
+].join('\n');
 
 const HOVER_FIX_JS_BODY: string =
   '(function(){try{' +
@@ -2319,6 +2371,7 @@ export function buildDefaultEnhancementScripts(): Array<ScriptItem> {
   const scripts: Array<ScriptItem> = [];
   scripts.push({ script: THEME_REPORT_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: HOVER_FIX_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
+  scripts.push({ script: SHEET_REPLACEMENT_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: SCROLL_PERF_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: WEB_NOTIFICATION_BRIDGE_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: ICON_BOOST_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
