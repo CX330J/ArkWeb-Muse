@@ -732,12 +732,9 @@ export struct MuseWebHost {
   private themeSeen: boolean = false;
 
   // ---- 120 Hz touch/scroll window (shared DisplaySync booster) ----
-  /**
-   * Shared lifecycle-safe 120 Hz pump (`FrameRateHelper`). Every touch/scroll
-   * sample re-arms its 600 ms idle timeout; the booster relaxes itself as
-   * soon as the gesture stops, so static reading never burns battery.
-   */
+  /** Shared 120 Hz pump for drags and their inertial release. */
   private frameBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
+  private webTouchMoved: boolean = false;
   /** Set once displaySync is unavailable (previewer / engine refusal). */
   private frameBoostUnavailable: boolean = false;
   /** Wall-clock timestamp of the last forwarded boost arm (0 = none yet). */
@@ -773,6 +770,7 @@ export struct MuseWebHost {
       // The previous teardown disposed the 120 Hz pump; a re-appeared host
       // must get a fresh one or every touch would see a dead booster.
       this.frameBooster = new DisplaySync120HzBooster();
+      this.webTouchMoved = false;
       this.frameBoostUnavailable = false;
       this.lastFrameBoostArmMs = 0;
     }
@@ -1442,28 +1440,30 @@ export struct MuseWebHost {
     appLogger.info(TAG, formatPerfLog(snapshot));
   }
 
-  /**
-   * Arm the 120 Hz window from a hot `<Web>` `onTouch` sample.
-   *
-   * `touchKind` is the numeric ArkUI `TouchType` (`event.type`). The pure
-   * `shouldRearmFrameBoost` predicate coalesces Move samples inside the
-   * 250 ms window while Down/Up/Cancel always arm immediately; the booster
-   * then re-arms one idle timeout (no allocation, no @State write) and
-   * relaxes itself once the gesture has been quiet. Up/Cancel get the longer
-   * `FRAME_BOOST_FLING_MS` budget so inertial deceleration stays at 120 Hz.
-   * The engine clamps the request to the panel's real capability (60 Hz
-   * panels simply keep 60), so no device detection is needed.
-   */
+  /** Start the refresh-rate request after movement so taps reach ArkWeb directly. */
   private armFrameRateBoost(touchKind: number): void {
-    if (this.frameBoostUnavailable || this.disposed) {
+    if (touchKind === TouchType.Down) {
+      this.webTouchMoved = false;
       return;
+    }
+    if (this.disposed || this.frameBoostUnavailable) {
+      return;
+    }
+    const released: boolean = isFrameBoostReleaseTouch(touchKind);
+    if (touchKind === TouchType.Move) {
+      this.webTouchMoved = true;
+    } else if (!released || !this.webTouchMoved) {
+      return;
+    }
+    if (released) {
+      this.webTouchMoved = false;
     }
     const nowMs: number = Date.now();
     if (!shouldRearmFrameBoost(touchKind, this.lastFrameBoostArmMs, nowMs)) {
       return;
     }
     this.lastFrameBoostArmMs = nowMs;
-    const budgetMs: number = isFrameBoostReleaseTouch(touchKind)
+    const budgetMs: number = released
       ? FRAME_BOOST_FLING_MS
       : FRAME_BOOST_IDLE_MS;
     this.frameBooster.boostFor(budgetMs);
@@ -2200,10 +2200,8 @@ export struct MuseWebHost {
           // ArkWeb C++→ArkTS bridge on EVERY scroll frame, and each sample
           // used to cancel + recreate the booster's idle setTimeout. The
           // window is derived from touch samples instead:
-          //   Down          → arm immediately (drag start),
-          //   Move          → re-arm only every 250 ms (coalesced; a fast
-          //                   drag drops from ~120 arms/s to ~4),
-          //   Up / Cancel   → arm the 1600 ms inertial-fling budget.
+          // Move samples start and extend the drag budget. Up/Cancel
+          // extend it for inertia when the gesture contained movement.
           // No @State write, no allocation on the hot path; the engine
           // clamps the 120 Hz request to the panel's real capability.
           .onTouch((event: TouchEvent): void => {
