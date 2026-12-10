@@ -311,7 +311,10 @@ export default function gitHubUpdateCheckerTest() {
       expect(shouldAutoCheckUpdate(now - UPDATE_CHECK_COOLDOWN_MS, now)).assertTrue();
       expect(shouldAutoCheckUpdate(now - UPDATE_CHECK_COOLDOWN_MS - 1, now))
         .assertTrue();
-      expect(shouldAutoCheckUpdate(now - 12 * 60 * 60 * 1000, now)).assertTrue();
+      // Once per day: 12 h and 23 h elapsed are still inside the 24 h window.
+      expect(shouldAutoCheckUpdate(now - 12 * 60 * 60 * 1000, now)).assertFalse();
+      expect(shouldAutoCheckUpdate(now - 23 * 60 * 60 * 1000, now)).assertFalse();
+      expect(shouldAutoCheckUpdate(now - 25 * 60 * 60 * 1000, now)).assertTrue();
     });
 
     it('backwardsClockSelfHeals', 0, () => {
@@ -332,7 +335,7 @@ export default function gitHubUpdateCheckerTest() {
       expect(shouldAutoCheckUpdate(now - 500, now, 1000)).assertFalse();
       expect(shouldAutoCheckUpdate(now - 1000, now, 1000)).assertTrue();
       expect(shouldAutoCheckUpdate(now - 1, now, 0)).assertTrue();
-      // Invalid/negative cooldowns fall back to the 6-hour default.
+      // Invalid/negative cooldowns fall back to the 24-hour default.
       expect(shouldAutoCheckUpdate(now - 500, now, Number.NaN)).assertFalse();
       expect(shouldAutoCheckUpdate(now - 500, now, -5)).assertFalse();
       expect(shouldAutoCheckUpdate(now - UPDATE_CHECK_COOLDOWN_MS, now, -5))
@@ -994,7 +997,7 @@ export default function gitHubUpdateCheckerTest() {
         .assertEqual('https://fastly.jsdelivr.net/gh/CX330J/ArkWeb-Muse@main/release.json');
       expect(GITHUB_WEB_LATEST_URL)
         .assertEqual('https://github.com/CX330J/ArkWeb-Muse/releases/latest');
-      expect(UPDATE_CHECK_COOLDOWN_MS).assertEqual(21600000);
+      expect(UPDATE_CHECK_COOLDOWN_MS).assertEqual(86400000);
       expect(UPDATE_CHECK_TIMEOUT_MS).assertEqual(10000);
       expect(typeof fetchLatestGitHubRelease).assertEqual('function');
       expect(typeof parseGitHubReleasesAtom).assertEqual('function');

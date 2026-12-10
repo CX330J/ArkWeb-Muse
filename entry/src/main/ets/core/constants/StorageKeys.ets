@@ -99,7 +99,7 @@ export const UPDATE_DISMISSED_TAG: string = 'prefs.update.dismissedTag';
 
 /**
  * Epoch ms of the last SUCCESSFUL GitHub update check (persisted number,
- * 0 = never). Drives the 6-hour silent auto-check cooldown; a failed check
+ * 0 = never). Drives the 24-hour silent auto-check cooldown; a failed check
  * never advances it, so a transient network error does not suppress retries.
  */
 export const UPDATE_LAST_CHECKED_AT: string = 'prefs.update.lastCheckedAt';

@@ -23,15 +23,30 @@
  *       outbounds);
  *     - an enabled chain resolves to CHAINED from idle DIRECT;
  *     - the standby build can never remain DIRECT.
+ *
+ *  4. AUTOMATIC DIRECT PRE-WARM (iter54):
+ *     - `shouldAutoPrewarmDirectStandby` triggers only with the toggle ON, a
+ *       genuinely IDLE runtime, a non-empty loaded pool and fewer than 12
+ *       confirmed-alive nodes (malformed counters fail closed);
+ *     - `shouldContinueDirectPrewarm` stops exactly at the 12-alive target or
+ *       when the bounded round budget is spent;
+ *     - the 10-node auto-screen trigger floor is preserved and 12 sits inside
+ *       the requested 10–15 usable-node band.
  */
 
 import { describe, it, expect } from '@ohos/hypium';
 import { ProxyMode, ProxyRuntimeState } from '../main/ets/contracts/ProxyContracts';
 import {
+  AUTO_SCREEN_TARGET_ALIVE,
   canProbeInCurrentState,
   CHAINED_NO_ENABLED_SUBSCRIPTIONS_ERROR,
+  DIRECT_PREWARM_BATCH_GAP_MS,
+  DIRECT_PREWARM_MAX_ROUNDS,
+  MIN_ALIVE_AUTO_SCREEN_THRESHOLD,
   resolveEffectiveProxyMode,
+  shouldAutoPrewarmDirectStandby,
   shouldAutoStopStandbyKernel,
+  shouldContinueDirectPrewarm,
   STANDBY_PROBE_IDLE_TIMEOUT_MS
 } from '../main/ets/proxy/core/ProxyManager';
 
@@ -125,6 +140,95 @@ export default function directStandbyProbeTest() {
       // The chained standby build reuses the exact fail-closed reason, never
       // a silent downgrade to direct/1-hop.
       expect(CHAINED_NO_ENABLED_SUBSCRIPTIONS_ERROR.length > 0).assertTrue();
+    });
+
+    it('pinsDirectPrewarmTargetInTenToFifteenBand', 0, () => {
+      // The 10-node trigger floor is PRESERVED (iter51 tests depend on it);
+      // the automatic DIRECT pre-warm stops at the 12-node target instead.
+      expect(MIN_ALIVE_AUTO_SCREEN_THRESHOLD).assertEqual(10);
+      expect(AUTO_SCREEN_TARGET_ALIVE).assertEqual(12);
+      expect(AUTO_SCREEN_TARGET_ALIVE >= 10).assertTrue();
+      expect(AUTO_SCREEN_TARGET_ALIVE <= 15).assertTrue();
+      // Gentle pacing: ≤2 probes every ~1.5 s, bounded rounds.
+      expect(DIRECT_PREWARM_BATCH_GAP_MS).assertEqual(1500);
+      expect(DIRECT_PREWARM_MAX_ROUNDS > 0).assertTrue();
+      expect(DIRECT_PREWARM_MAX_ROUNDS <= 20).assertTrue();
+    });
+
+    it('autoPrewarmTriggersOnlyInIdleDirectBelowTarget', 0, () => {
+      // DIRECT + toggle ON + loaded pool + fewer than 12 alive → trigger.
+      expect(shouldAutoPrewarmDirectStandby(true, ProxyRuntimeState.IDLE, 60, 0))
+        .assertTrue();
+      expect(shouldAutoPrewarmDirectStandby(true, ProxyRuntimeState.IDLE, 60, 1))
+        .assertTrue();
+      expect(shouldAutoPrewarmDirectStandby(true, ProxyRuntimeState.IDLE, 60, 10))
+        .assertTrue();
+      expect(shouldAutoPrewarmDirectStandby(true, ProxyRuntimeState.IDLE, 60, 11))
+        .assertTrue();
+      // 12 is the stop target: at/above it no pre-warm may start.
+      expect(shouldAutoPrewarmDirectStandby(true, ProxyRuntimeState.IDLE, 60, 12))
+        .assertFalse();
+      expect(shouldAutoPrewarmDirectStandby(true, ProxyRuntimeState.IDLE, 60, 15))
+        .assertFalse();
+      // The user toggle OFF disables it.
+      expect(shouldAutoPrewarmDirectStandby(false, ProxyRuntimeState.IDLE, 60, 0))
+        .assertFalse();
+      // A real/transitional runtime owns the kernel: never pre-warm.
+      expect(shouldAutoPrewarmDirectStandby(true, ProxyRuntimeState.RUNNING, 60, 0))
+        .assertFalse();
+      expect(shouldAutoPrewarmDirectStandby(true, ProxyRuntimeState.STARTING, 60, 0))
+        .assertFalse();
+      expect(shouldAutoPrewarmDirectStandby(true, ProxyRuntimeState.STOPPING, 60, 0))
+        .assertFalse();
+      expect(shouldAutoPrewarmDirectStandby(true, ProxyRuntimeState.ERROR, 60, 0))
+        .assertFalse();
+      // An empty loaded pool has nothing to probe.
+      expect(shouldAutoPrewarmDirectStandby(true, ProxyRuntimeState.IDLE, 0, 0))
+        .assertFalse();
+      // Malformed counters fail closed.
+      expect(shouldAutoPrewarmDirectStandby(true, ProxyRuntimeState.IDLE,
+        Number.NaN, 0)).assertFalse();
+      expect(shouldAutoPrewarmDirectStandby(true, ProxyRuntimeState.IDLE,
+        Number.POSITIVE_INFINITY, 0)).assertFalse();
+      expect(shouldAutoPrewarmDirectStandby(true, ProxyRuntimeState.IDLE, 60,
+        Number.NaN)).assertFalse();
+      // An explicit target override is honoured (10–15 band is configurable).
+      expect(shouldAutoPrewarmDirectStandby(true, ProxyRuntimeState.IDLE, 60, 13, 15))
+        .assertTrue();
+      expect(shouldAutoPrewarmDirectStandby(true, ProxyRuntimeState.IDLE, 60, 15, 15))
+        .assertFalse();
+    });
+
+    it('directPrewarmStopsAtTwelveAliveOrRoundBudget', 0, () => {
+      // Continue below 12, stop exactly at 12 / above.
+      expect(shouldContinueDirectPrewarm(0, AUTO_SCREEN_TARGET_ALIVE, 0,
+        DIRECT_PREWARM_MAX_ROUNDS)).assertTrue();
+      expect(shouldContinueDirectPrewarm(11, AUTO_SCREEN_TARGET_ALIVE, 5,
+        DIRECT_PREWARM_MAX_ROUNDS)).assertTrue();
+      expect(shouldContinueDirectPrewarm(12, AUTO_SCREEN_TARGET_ALIVE, 5,
+        DIRECT_PREWARM_MAX_ROUNDS)).assertFalse();
+      expect(shouldContinueDirectPrewarm(13, AUTO_SCREEN_TARGET_ALIVE, 0,
+        DIRECT_PREWARM_MAX_ROUNDS)).assertFalse();
+      // Bounded rounds: the last permitted round stops the loop.
+      expect(shouldContinueDirectPrewarm(0, AUTO_SCREEN_TARGET_ALIVE,
+        DIRECT_PREWARM_MAX_ROUNDS - 1, DIRECT_PREWARM_MAX_ROUNDS)).assertTrue();
+      expect(shouldContinueDirectPrewarm(0, AUTO_SCREEN_TARGET_ALIVE,
+        DIRECT_PREWARM_MAX_ROUNDS, DIRECT_PREWARM_MAX_ROUNDS)).assertFalse();
+      // Malformed samples / negative round counts fail closed.
+      expect(shouldContinueDirectPrewarm(Number.NaN, AUTO_SCREEN_TARGET_ALIVE,
+        0, DIRECT_PREWARM_MAX_ROUNDS)).assertFalse();
+      expect(shouldContinueDirectPrewarm(0, AUTO_SCREEN_TARGET_ALIVE, -1,
+        DIRECT_PREWARM_MAX_ROUNDS)).assertFalse();
+      // A malformed target falls back to the pinned 12.
+      expect(shouldContinueDirectPrewarm(11, Number.NaN, 0,
+        DIRECT_PREWARM_MAX_ROUNDS)).assertTrue();
+      expect(shouldContinueDirectPrewarm(12, Number.NaN, 0,
+        DIRECT_PREWARM_MAX_ROUNDS)).assertFalse();
+      // A malformed round budget falls back to the pinned bound.
+      expect(shouldContinueDirectPrewarm(0, AUTO_SCREEN_TARGET_ALIVE,
+        DIRECT_PREWARM_MAX_ROUNDS, 0)).assertFalse();
+      expect(shouldContinueDirectPrewarm(0, AUTO_SCREEN_TARGET_ALIVE,
+        DIRECT_PREWARM_MAX_ROUNDS - 1, Number.NaN)).assertTrue();
     });
   });
 }
