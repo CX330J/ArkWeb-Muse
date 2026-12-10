@@ -32,6 +32,7 @@ async function test(name, body) {
 }
 function fixture({ hidden = true, foreground = false, nodes = [], identity = '', scriptOverride = script } = {}) {
   const emitted = [], timers = [], reads = { dom: 0, foreground: 0, clones: 0 };
+  const observers = new Map();
   class WS {
     listeners = [];
     addEventListener(name, callback) {
@@ -81,7 +82,9 @@ function fixture({ hidden = true, foreground = false, nodes = [], identity = '',
   };
   const context = vm.createContext({
     window: win, document, location, URL, Uint8Array, TextDecoder, MutationObserver: class {
-      observe() {} disconnect() {}
+      constructor(callback) { this.callback = callback; }
+      observe(target) { this.target = target; observers.set(target, this.callback); }
+      disconnect() { observers.delete(this.target); }
     },
     setTimeout: callback => { timers.push(callback); return timers.length; },
     clearTimeout: () => {}, Promise, Event: class { constructor(type) { this.type = type; } }
@@ -89,7 +92,7 @@ function fixture({ hidden = true, foreground = false, nodes = [], identity = '',
   vm.runInContext(scriptOverride, context);
   const ws = new win.WebSocket('wss://muse.ai/test');
   return {
-    win, ws, emitted, reads, timers, document, location, context,
+    win, ws, emitted, reads, timers, document, location, context, observers,
     setNativeForeground(value) {
       foreground = value;
       win.__museHostForeground = value;
@@ -112,6 +115,27 @@ function payload(overrides = {}) {
 }
 module.exports = { fixture, payload, models, root, message, done, script };
 if (require.main === module) (async () => {
+  await test('a fresh rendered reply produces a background notification without an unread title', () => {
+    const f = fixture({ hidden: false, foreground: true });
+    const makeTurn = (role, id, text) => ({
+      innerText: text, getAttribute: key => key === 'data-message-role' ? role : key === 'data-message-id' ? id : '',
+      closest: () => null, querySelectorAll: () => [], compareDocumentPosition: () => 4
+    });
+    const turns = [makeTurn('user', 'user-1', 'fixture question')];
+    const log = { getAttribute: () => '', isConnected: true,
+      querySelectorAll: selector => selector.includes('data-message-role') ? turns : [],
+      contains: node => turns.includes(node) };
+    f.document.querySelector = selector => selector === '[role="log"]' ? log : null;
+    f.setNativeForeground(false);
+    turns.push(makeTurn('assistant', 'reply-1', 'Actual rendered answer'));
+    f.observers.get(log)();
+    while (f.timers.length) f.timers.shift()();
+    assert.equal(f.emitted.length, 1);
+    assert.equal(f.emitted[0].body, 'Actual rendered answer');
+    assert.equal(f.emitted[0].messageId, 'reply-1');
+    f.setNativeForeground(true);
+    assert.equal(f.observers.has(log), false);
+  });
   await test('unread title uses only an assistant reply added after backgrounding', () => {
     const f = fixture({ hidden: false, foreground: true });
     function turn(role, text) {

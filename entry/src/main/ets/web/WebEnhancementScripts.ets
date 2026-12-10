@@ -131,7 +131,7 @@ import {
   TITLE_STARTUP_GRACE_MS
 } from '../core/notifications/NotificationModels';
 import { FB_CONTENT_CDN_ORIGIN, FB_STATIC_CDN_ORIGIN, MUSE_PERF_LOG_PREFIX } from './WebLifecycle';
-import { WEB_NOTIFICATION_CONTENT_HELPERS, WEB_UNREAD_REPLY_HELPERS } from './WebNotificationContent';
+import { WEB_BACKGROUND_REPLY_OBSERVER, WEB_NOTIFICATION_CONTENT_HELPERS, WEB_UNREAD_REPLY_HELPERS } from './WebNotificationContent';
 
 /** Default script rule list — Muse web origins only. */
 export const DEFAULT_SCRIPT_RULES: Array<string> = ['https://muse.ai', 'https://*.muse.ai'];
@@ -560,6 +560,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var deliver=function(attempt){try{' +
   'if(!contentBackground()||String(location.href)!==href||document.title!==title){return;}' +
   'var preview=freshTitleReply();' +
+  'if(deliveredHref===href&&deliveredBody&&(deliveredAt>=now||(preview===deliveredBody&&now-deliveredAt<3000))){return;}' +
   'if(!preview&&attempt<delays.length){setTimeout(function(){deliver(attempt+1);},delays[attempt]);return;}' +
   'var data={sessionId:titleTag,kind:"chat",unreadCount:unread,agent_name:titleAgentName(title)};' +
   'if(preview){data.url=href;}' +
@@ -614,6 +615,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'document.addEventListener("DOMContentLoaded",installTitleObserver,{once:true});' +
   '}else{installTitleObserver();}' +
   'window.__museScheduleUnreadTitle=function(){scheduleTitleCheck();return 1;};' +
+  WEB_BACKGROUND_REPLY_OBSERVER +
   'var installWebSocketObserver=function(){try{' +
   'var NativeWS=window.WebSocket;' +
   'if(!NativeWS||NativeWS.__museObserved){return;}' +
