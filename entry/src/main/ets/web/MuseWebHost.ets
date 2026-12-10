@@ -159,6 +159,7 @@ import {
   continueResourceRequest,
   formatPerfLog,
   initialStartupLoadState,
+  isControllerCallable,
   isMuseOrigin,
   prewarmMuseOrigins,
   prewarmPostGateOrigins,
@@ -722,6 +723,24 @@ export struct MuseWebHost {
   private lastPrefetchAtMs: number = 0;
 
   aboutToAppear(): void {
+    // Iter 51: a recycled instance may re-appear after a teardown. A
+    // `WebviewController` that was bound to the previous `<Web>` must NEVER
+    // be attached to a new one (ArkWeb crashes on a re-bound controller), so
+    // a re-appearing host gets a brand-new controller; a fresh host already
+    // owns its field-initialized one.
+    const wasDisposed: boolean = this.disposed;
+    this.disposed = false;
+    this.controllerAttached = false;
+    if (wasDisposed) {
+      this.controller = new webview.WebviewController();
+      this.blanklessSession = new BlanklessSessionController();
+      this.themeSeen = false;
+      // The previous teardown disposed the 120 Hz pump; a re-appeared host
+      // must get a fresh one or every touch would see a dead booster.
+      this.frameBooster = new DisplaySync120HzBooster();
+      this.frameBoostUnavailable = false;
+      this.lastFrameBoostArmMs = 0;
+    }
     // D1: a keyed remount (account switch / incognito switch / fingerprint
     // edit) creates a brand-new host with an EMPTY controller. Reset the
     // load state to "loading, 0 %, awaiting first paint" immediately — the
@@ -846,6 +865,11 @@ export struct MuseWebHost {
    * proxy handoff.
    */
   onProxyGateChanged(): void {
+    // Iter 51: a @Watch can fire while the host is being torn down by a keyed
+    // remount; a disposed host owns no controller and must not load.
+    if (this.disposed) {
+      return;
+    }
     if (this.proxyGateReady) {
       // 1) PRIMARY NAVIGATION FIRST: nothing may open a socket ahead of it.
       const shouldLoad: boolean = !this.firstLoadDone || this.needsReloadOnGateOpen;
@@ -854,10 +878,10 @@ export struct MuseWebHost {
         // A renderer recovery was granted while the gate was closed: it owns
         // the reload (same target), so do not issue a second load.
         this.deferredRenderRecovery = false;
-        if (this.controllerAttached) {
+        if (this.canTouchController()) {
           this.performRenderReload();
         }
-      } else if (this.controllerAttached && shouldLoad) {
+      } else if (this.canTouchController() && shouldLoad) {
         // P1-2: a coordinator-issued cold-start navigation (notification
         // deep link) owns the controller. Marking the first load done keeps
         // the host from ever replacing that document with the home page.
@@ -890,7 +914,7 @@ export struct MuseWebHost {
       // The initial load never finished: re-issue it when the gate reopens.
       this.firstLoadDone = false;
     }
-    if (this.controllerAttached) {
+    if (this.canTouchController()) {
       try {
         this.controller.stop();
       } catch (err) {
@@ -927,17 +951,53 @@ export struct MuseWebHost {
     // Numeric-only marker: never a node name, URL or secret.
     appLogger.info(TAG, 'pipelined route switch reload tick='
       + this.pipelinedSwitchTick.toString());
-    try {
-      this.controller.stop();
-    } catch (err) {
-      // Controller detached / already idle — the reload below still runs.
+    if (this.canTouchController()) {
+      try {
+        this.controller.stop();
+      } catch (err) {
+        // Controller detached / already idle — the reload below still runs.
+      }
     }
     this.loadGateTarget();
   }
 
   /** Per-controller back/forward cache sizing (after attach). */
   private applyControllerBfCache(): void {
+    if (!this.canTouchController()) {
+      return;
+    }
     configureControllerPerformance(this.controller, BF_CACHE_DEFAULT_SIZE, BF_CACHE_DEFAULT_TTL_SEC);
+  }
+
+  /**
+   * Iter 51 crash hardening: the ONE gate every `WebviewController` call must
+   * pass. `false` while the host is disposed (keyed remount) or before
+   * `onControllerAttached` — both states make ArkWeb throw the native
+   * `17100001` BusinessError, and a few controller APIs can take the native
+   * WebView bridge down with them.
+   */
+  private canTouchController(): boolean {
+    return isControllerCallable(this.disposed, this.controllerAttached);
+  }
+
+  /**
+   * Guarded `loadUrl` with Accept-Language headers. Returns false (and does
+   * NOTHING) when the controller is detached/disposed, so a late timer,
+   * microtask or engine callback can never issue a load on a dead `<Web>`.
+   * The engine call itself is individually try/caught: a renderer restart
+   * race must never surface as an uncaught exception.
+   */
+  private safeLoadUrl(target: string): boolean {
+    if (target.length === 0 || !this.canTouchController()) {
+      return false;
+    }
+    try {
+      this.controller.loadUrl(target,
+        buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage));
+      return true;
+    } catch (err) {
+      return false;
+    }
   }
 
   /**
@@ -965,11 +1025,11 @@ export struct MuseWebHost {
    * The initial assignment is ignored (themeSeen is set in aboutToAppear).
    */
   onDarkModeChanged(): void {
-    if (!this.themeSeen) {
-      this.themeSeen = true;
+    if (this.disposed) {
       return;
     }
-    if (this.disposed) {
+    if (!this.themeSeen) {
+      this.themeSeen = true;
       return;
     }
     this.invalidateBlankless('theme', true);
@@ -1039,6 +1099,10 @@ export struct MuseWebHost {
 
   /** Loads the gate-open target through the verified proxy. */
   private loadGateTarget(): void {
+    // Iter 51: a @Watch / timer that races the keyed remount must not load.
+    if (this.disposed) {
+      return;
+    }
     const target: string = this.targetUrlAfterGateOpen();
     if (target.length === 0) {
       return;
@@ -1051,7 +1115,7 @@ export struct MuseWebHost {
 
   /** Issue the deferred first load with the fingerprint Accept-Language. */
   private loadInitialUrl(): void {
-    if (this.firstLoadDone || this.initialUrl.length === 0) {
+    if (this.disposed || this.firstLoadDone || this.initialUrl.length === 0) {
       return;
     }
     this.firstLoadDone = true;
@@ -1081,6 +1145,11 @@ export struct MuseWebHost {
    * here ever logs the opaque key or the target URL.
    */
   private dispatchBlanklessLoad(target: string): void {
+    // Iter 51: a stale timer / microtask must never dispatch a load (or a
+    // Blankless `get`) on a controller that is detached or disposed.
+    if (target.length === 0 || !this.canTouchController()) {
+      return;
+    }
     let prepared: BlanklessPrepareResult | null = null;
     if (this.proxyGateReady) {
       const input: BlanklessEligibilityInput = {
@@ -1101,11 +1170,11 @@ export struct MuseWebHost {
       this.startupTimeline.mark(StartupPhase.LOAD_DISPATCH, dispatchAtMs);
     }
     appLogger.info(TAG, 'loadDispatch=' + dispatchAtMs.toString() + 'ms');
-    try {
-      this.controller.loadUrl(target,
-        buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage));
-    } catch (err) {
-      // Defensively swallowed: onControllerAttached guarantees attach order.
+    if (!this.safeLoadUrl(target)) {
+      // Controller died between the guard and the load (renderer restart /
+      // remount race). Drop the prepared key: a `set` without a live load
+      // would throw native errors.
+      return;
     }
     if (prepared !== null) {
       this.commitBlanklessLoad(prepared);
@@ -1125,6 +1194,12 @@ export struct MuseWebHost {
     if (!prepared.prepared) {
       appLogger.info(TAG, 'blankless prep=' + prepared.reason
         + ' sim=0 commit=none err=0');
+      return;
+    }
+    // Iter 51: the `set` phase is paired to a live load on a live controller.
+    // A disposed/detached host must never reach the SDK again.
+    if (!this.canTouchController()) {
+      appLogger.info(TAG, 'blankless prep=' + prepared.reason + ' commit=detached');
       return;
     }
     // The activator forwards `isStart` unchanged: `true` activates a similar
@@ -1149,13 +1224,20 @@ export struct MuseWebHost {
   }
 
   private publishState(hasError: boolean, errorDescription: string): void {
+    // Iter 51: a detached host must never publish into a disposed parent
+    // binding (keyed remount race), and controller reads below are gated.
+    if (this.disposed) {
+      return;
+    }
     let canGoBack: boolean = false;
     let canGoForward: boolean = false;
-    try {
-      canGoBack = this.controller.accessBackward();
-      canGoForward = this.controller.accessForward();
-    } catch (err) {
-      // Controller not attached yet — defaults stand.
+    if (this.canTouchController()) {
+      try {
+        canGoBack = this.controller.accessBackward();
+        canGoForward = this.controller.accessForward();
+      } catch (err) {
+        // Controller not attached yet — defaults stand.
+      }
     }
     const state: WebLoadState = {
       currentUrl: this.currentUrlSafe(), title: this.lastTitle, progress: this.lastProgressSample,
@@ -1168,6 +1250,9 @@ export struct MuseWebHost {
   }
 
   private currentUrlSafe(): string {
+    if (!this.canTouchController()) {
+      return '';
+    }
     try {
       return this.controller.getUrl();
     } catch (err) {
@@ -1183,9 +1268,14 @@ export struct MuseWebHost {
    * command wins.
    */
   onCommandTick(): void {
+    if (this.disposed) {
+      return;
+    }
     const observedTick: number = this.navCommandTick;
     Promise.resolve().then((): void => {
-      if (observedTick !== this.navCommandTick) {
+      // Iter 51: the microtask can outlive a keyed remount. A disposed host
+      // must never execute a navigation on its dead controller.
+      if (this.disposed || observedTick !== this.navCommandTick) {
         return;
       }
       this.executePendingNavCommand();
@@ -1194,6 +1284,9 @@ export struct MuseWebHost {
 
   /** Execute the settled navigation command (post-@Prop-sync). */
   private executePendingNavCommand(): void {
+    if (!this.canTouchController()) {
+      return;
+    }
     try {
       switch (this.pendingNavCommand) {
         case WebNavCommand.RELOAD:
@@ -1229,13 +1322,16 @@ export struct MuseWebHost {
           } else {
             this.markNavigationStarted();
           }
-          this.controller.loadUrl(HOME_URL,
-            buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage));
+          this.safeLoadUrl(HOME_URL);
           break;
         }
         case WebNavCommand.OPEN_FP_TEST:
           this.markLoadStarted();
-          this.controller.loadUrl($rawfile('fp_selftest.html'));
+          try {
+            this.controller.loadUrl($rawfile('fp_selftest.html'));
+          } catch (err) {
+            // Detached between the guard and the call — non-fatal.
+          }
           break;
         default:
           break;
@@ -1303,6 +1399,9 @@ export struct MuseWebHost {
       this.lastPrefetchUrl, this.lastPrefetchAtMs, nowMs)) {
       return;
     }
+    if (!this.canTouchController()) {
+      return;
+    }
     this.lastPrefetchUrl = target;
     this.lastPrefetchAtMs = nowMs;
     try {
@@ -1333,6 +1432,10 @@ export struct MuseWebHost {
       if (!this.anrPolicy.onGraceElapsed()) {
         return;
       }
+      // Iter 51: a detached controller cannot terminate a renderer (17100001).
+      if (!this.canTouchController()) {
+        return;
+      }
       let terminated: boolean = false;
       try {
         terminated = this.controller.terminateRenderProcess();
@@ -1350,7 +1453,11 @@ export struct MuseWebHost {
    * host; the old one must not terminate or reload a detached renderer.
    */
   aboutToDisappear(): void {
+    // Iter 51: order matters. Flip BOTH flags FIRST so any callback that
+    // re-enters during teardown (engine events, pending microtasks) sees a
+    // disposed host and refuses every controller call.
     this.disposed = true;
+    this.controllerAttached = false;
     // Iter 39: a detached host's generation must never enable a frame later.
     this.blanklessSession.invalidateOnTransition('unmount', (): void => {
     });
@@ -1376,15 +1483,15 @@ export struct MuseWebHost {
    * blank or error document (P2-APP-12).
    */
   private performRenderReload(): void {
-    this.markLoadStarted();
-    try {
-      const url: string = this.currentUrlSafe();
-      const target: string = isMuseOrigin(url) ? url : this.targetUrlAfterGateOpen();
-      this.controller.loadUrl(target.length > 0 ? target : HOME_URL,
-        buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage));
-    } catch (err) {
-      // Renderer restart race — next onRenderExited retries.
+    if (!this.canTouchController()) {
+      return;
     }
+    this.markLoadStarted();
+    const url: string = this.currentUrlSafe();
+    const target: string = isMuseOrigin(url) ? url : this.targetUrlAfterGateOpen();
+    // safeLoadUrl is itself try/caught: a renderer restart race is non-fatal
+    // and the next onRenderExited retries.
+    this.safeLoadUrl(target.length > 0 ? target : HOME_URL);
   }
 
   /**
@@ -1400,6 +1507,12 @@ export struct MuseWebHost {
 
   private handleMainFrameError(request: WebResourceRequest, description: string): boolean {
     if (!request.isMainFrame()) {
+      return false;
+    }
+    // Iter 51: the error page load needs a live controller. When it is gone
+    // (remount race) the error is still reported to the parent, but no load
+    // is attempted on a dead <Web>.
+    if (!this.canTouchController()) {
       return false;
     }
     try {
@@ -1585,6 +1698,11 @@ export struct MuseWebHost {
           .allowWindowOpenMethod(true)
           // --- lifecycle wiring ---
           .onControllerAttached(() => {
+            // Iter 51: a late attach event from a host that was already
+            // remounted must never re-enable controller calls or issue a load.
+            if (this.disposed) {
+              return;
+            }
             this.controllerAttached = true;
             // Numeric-only marker (D8): the browser-side truth for the
             // incognito state actually bound to this controller. A stale
@@ -1700,6 +1818,11 @@ export struct MuseWebHost {
             }
           })
           .onProgressChange((event: OnProgressChangeEvent) => {
+            // Iter 51: an engine event that races the keyed remount must not
+            // write @State on a destroyed component.
+            if (this.disposed) {
+              return;
+            }
             // Two independent coalescers, both keyed off the RAW sample:
             // 1. the local 2vp bar @State repaints only on 0/100, a
             //    regression or an >= 8 % step (cuts local ArkUI rebuilds by
@@ -1716,6 +1839,9 @@ export struct MuseWebHost {
             }
           })
           .onPageBegin((event: OnPageBeginEvent) => {
+            if (this.disposed) {
+              return;
+            }
             this.perfTracker.markPageBegin();
             if (this.startupTimeline !== null) {
               this.startupTimeline.mark(StartupPhase.PAGE_BEGIN, Date.now());
@@ -1733,6 +1859,9 @@ export struct MuseWebHost {
             this.publishState(false, '');
           })
           .onPageEnd((event: OnPageEndEvent) => {
+            if (this.disposed) {
+              return;
+            }
             this.perfTracker.markPageEnd();
             if (this.startupTimeline !== null) {
               this.startupTimeline.mark(StartupPhase.PAGE_END, Date.now());
@@ -1763,6 +1892,9 @@ export struct MuseWebHost {
             this.publishState(false, '');
           })
           .onPageVisible(() => {
+            if (this.disposed) {
+              return;
+            }
             // The old page is no longer drawn and the new one is about to be
             // visible: a renderer-crash reload deferred while the page was
             // hidden (RenderRecoveryPolicy.isReloadPending) may proceed now.
@@ -1775,6 +1907,9 @@ export struct MuseWebHost {
             this.recoveryPolicy.onPageVisible(true);
           })
           .onFirstContentfulPaint((event: OnFirstContentfulPaintEvent) => {
+            if (this.disposed) {
+              return;
+            }
             // D1: first real paint — retire the startup overlay immediately
             // (onPageEnd is the fallback for pages that never report FCP).
             this.retireStartupOverlay(StartupOverlayEvent.FIRST_CONTENTFUL_PAINT);
@@ -1814,6 +1949,9 @@ export struct MuseWebHost {
             }
           })
           .onTitleReceive((event: OnTitleReceiveEvent) => {
+            if (this.disposed) {
+              return;
+            }
             this.lastTitle = event.title;
             if (this.onTitleChange) {
               this.onTitleChange(event.title);
@@ -1821,6 +1959,9 @@ export struct MuseWebHost {
             this.publishState(false, '');
           })
           .onErrorReceive((event: OnErrorReceiveEvent) => {
+            if (this.disposed) {
+              return;
+            }
             const code: number = event.error.getErrorCode();
             if (this.isTransientWebError(code)) {
               // ERR_ABORTED / ERR_CACHE_MISS: normal redirect & JS navigation
@@ -1831,6 +1972,9 @@ export struct MuseWebHost {
             this.handleMainFrameError(event.request, description);
           })
           .onHttpErrorReceive((event: OnHttpErrorReceiveEvent) => {
+            if (this.disposed) {
+              return;
+            }
             if (!event.request.isMainFrame()) {
               return;
             }
@@ -1840,6 +1984,9 @@ export struct MuseWebHost {
             }
           })
           .onRenderExited((event: OnRenderExitedEvent) => {
+            if (this.disposed) {
+              return;
+            }
             this.recoveryPolicy.onRenderExited(RenderRecoveryPolicy.reasonFromEnum(event.renderExitReason));
             if (this.recoveryPolicy.shouldReloadNow2()) {
               const delayMs: number = this.recoveryPolicy.getBackoffDelayMs();
@@ -1869,9 +2016,15 @@ export struct MuseWebHost {
             }
           })
           .onRenderProcessNotResponding((data: RenderProcessNotRespondingData) => {
+            if (this.disposed) {
+              return;
+            }
             this.handleRenderNotResponding(data.reason);
           })
           .onRenderProcessResponding(() => {
+            if (this.disposed) {
+              return;
+            }
             // The renderer recovered on its own before the grace timer:
             // cancel the pending termination.
             this.anrPolicy.onResponding();
@@ -1880,7 +2033,17 @@ export struct MuseWebHost {
             if (this.onWindowNewCallback) {
               this.onWindowNewCallback(event.targetUrl, event.isUserTrigger, event.handler);
             } else {
-              event.handler.setWebController(new webview.WebviewController());
+              // Iter 51: a popup request that races teardown must not leak an
+              // uncaught handler error; always release the handler.
+              try {
+                event.handler.setWebController(new webview.WebviewController());
+              } catch (err) {
+                try {
+                  event.handler.setWebController(null);
+                } catch (releaseErr) {
+                  // Handler already gone.
+                }
+              }
             }
           })
           .onShowFileSelector((event: OnShowFileSelectorEvent) => {

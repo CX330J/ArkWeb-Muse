@@ -346,16 +346,39 @@ export function resolveBfCacheSettings(size: number, ttlSec: number): BfCacheSet
 }
 
 /**
+ * Pure ArkWeb controller-call guard (Iter 51 account-switch crash hardening).
+ *
+ * A `webview.WebviewController` may be touched ONLY while its owning host is
+ * alive AND the engine has bound it to a live `<Web>` component. Calling any
+ * controller method before `onControllerAttached`, after `aboutToDisappear`,
+ * or on a controller whose `<Web>` was destroyed by a keyed remount throws the
+ * native BusinessError `17100001` ("The WebviewController must be associated
+ * with a Web component") and, for a few APIs, can tear down the native bridge.
+ *
+ * Every controller call in `MuseWebHost` is therefore gated by this single
+ * predicate. It is pure so the truth table is pinned by unit tests.
+ */
+export function isControllerCallable(disposed: boolean, controllerAttached: boolean): boolean {
+  return disposed !== true && controllerAttached === true;
+}
+
+/**
  * Apply back/forward cache options to the controller safely. Missing
  * back-forward cache support (older engine) throws BusinessError; the
  * helper swallows it — smoothness tuning must never break page load.
  * Defaults: 6 pages / 600 s (API 26 defaults are 1 page / 600 s).
+ *
+ * A `null` controller (no `<Web>` mounted yet / already torn down) is a
+ * no-op: a detached controller would throw `17100001` here.
  */
 export function configureControllerPerformance(
-  controller: webview.WebviewController,
+  controller: webview.WebviewController | null,
   bfCacheSize: number = BF_CACHE_DEFAULT_SIZE,
   bfCacheTtlSec: number = BF_CACHE_DEFAULT_TTL_SEC
 ): void {
+  if (controller === null || controller === undefined) {
+    return;
+  }
   try {
     const settings: BfCacheSettings = resolveBfCacheSettings(bfCacheSize, bfCacheTtlSec);
     const options: webview.BackForwardCacheOptions = new webview.BackForwardCacheOptions();

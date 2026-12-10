@@ -12,6 +12,7 @@
 import { curves } from '@kit.ArkUI';
 import {
   IsolationAuditState,
+  MobileUsFingerprint,
   MuseAccountProfile,
   ProfileSwitchProgress,
   SwitchProgressStage
@@ -37,6 +38,69 @@ import { AccountCard, activePillBackground } from './AccountCard';
 
 /** Inline list-item insertion/removal window (120 Hz interpolated). */
 const LIST_ITEM_ANIM_MS: number = 160;
+
+/**
+ * Duplicate-intent suppression window for account taps (Iter 51).
+ *
+ * The coordinator sets its `switching` lock synchronously, but the UI's
+ * `switchProgress` @Prop only arrives on the NEXT parent render — a fast
+ * double-tap can therefore deliver two intents inside one frame. Two taps on
+ * the SAME account within this window collapse into one; a deliberate tap on
+ * a DIFFERENT account is never suppressed.
+ */
+export const ACCOUNT_INTENT_DEDUPE_MS: number = 700;
+
+/** True while a switch stage owns the account pipeline. */
+export function isSwitchStageActive(stage: SwitchProgressStage): boolean {
+  return stage === SwitchProgressStage.CAPTURING
+    || stage === SwitchProgressStage.WIPING
+    || stage === SwitchProgressStage.RESTORING
+    || stage === SwitchProgressStage.REMOUNTING;
+}
+
+/**
+ * Pure admission policy for one account intent (switch / incognito).
+ *
+ * Refuses when the view is disposed, when a switch is already running, or
+ * when the exact same target was requested again inside the dedupe window.
+ * Invalid/backwards clocks never suppress (the switch-stage guard still
+ * protects the pipeline), so a clock jump cannot eat a legitimate tap.
+ */
+export function shouldAcceptAccountIntent(disposed: boolean, switchActive: boolean,
+  profileId: string, lastProfileId: string, lastIntentAtMs: number, nowMs: number): boolean {
+  if (disposed || switchActive) {
+    return false;
+  }
+  if (profileId === lastProfileId && lastIntentAtMs > 0 && nowMs >= lastIntentAtMs
+    && (nowMs - lastIntentAtMs) < ACCOUNT_INTENT_DEDUPE_MS) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Pure, null-safe ForEach key for one account card. Every painted field
+ * participates so a rename / switch / theme flip repaints exactly the rows
+ * that changed; a partial profile (missing fingerprint or name) degrades to
+ * stable placeholders instead of throwing on a property read.
+ */
+export function accountCardKey(profile: MuseAccountProfile, activeProfileId: string,
+  isDark: boolean): string {
+  if (profile === undefined || profile === null) {
+    // A malformed profile array entry still needs a stable, non-throwing key.
+    return '__missing__' + (isDark ? '_d' : '_l');
+  }
+  const id: string = profile.id !== undefined && profile.id !== null ? profile.id : '';
+  const name: string = profile.name !== undefined && profile.name !== null ? profile.name : '';
+  const fp: MobileUsFingerprint | null =
+    (profile.fingerprint !== undefined && profile.fingerprint !== null) ? profile.fingerprint : null;
+  const hash: string = fp !== null && fp.fingerprintHash !== undefined ? fp.fingerprintHash : '';
+  const cookieCount: number = typeof profile.cookieCount === 'number'
+    && Number.isFinite(profile.cookieCount) ? profile.cookieCount : 0;
+  return id + '_' + name + '_' + hash + '_' + cookieCount.toString()
+    + '_' + (id === activeProfileId ? 'a' : 'i')
+    + '_' + (isDark ? 'd' : 'l');
+}
 
 @Component
 export struct AccountTabView {
@@ -94,6 +158,9 @@ export struct AccountTabView {
   /** 250ms alert-presentation beat owned by showConfirm (P2-12). */
   private confirmTimer: number = -1;
   private disposed: boolean = false;
+  /** Last accepted account intent (dedupe of same-frame duplicate taps). */
+  private lastIntentProfileId: string = '';
+  private lastIntentAtMs: number = 0;
 
   aboutToAppear(): void {
     this.disposed = false;
@@ -107,6 +174,10 @@ export struct AccountTabView {
     this.disposed = true;
     this.scrollBooster.dispose();
     this.clearCreateGuardTimer();
+    // A disposed view must never dispatch a stashed intent.
+    this.createGuardArmed = false;
+    this.lastIntentProfileId = '';
+    this.lastIntentAtMs = 0;
     if (this.renameFocusTimer !== -1) {
       clearTimeout(this.renameFocusTimer);
       this.renameFocusTimer = -1;
@@ -131,7 +202,12 @@ export struct AccountTabView {
    * inside the same frame.
    */
   private handleCreateProfile(): void {
-    if (this.createGuardArmed) {
+    if (this.disposed || this.createGuardArmed) {
+      return;
+    }
+    // A new account is created + switched in one coordinator flow: never
+    // start it on top of a running switch.
+    if (this.isSwitchInProgress()) {
       return;
     }
     this.createGuardArmed = true;
@@ -141,6 +217,23 @@ export struct AccountTabView {
       this.createGuardTimer = -1;
       this.createGuardArmed = false;
     }, 0);
+  }
+
+  /**
+   * One guarded entry point for every account intent (card tap / incognito).
+   * Collapses same-frame duplicate taps and refuses to start a second switch
+   * while one is visibly in progress, so the coordinator is never asked to
+   * run two overlapping capture → wipe → restore pipelines.
+   */
+  private dispatchAccountIntent(profileId: string, action: () => void): void {
+    const nowMs: number = Date.now();
+    if (!shouldAcceptAccountIntent(this.disposed, this.isSwitchInProgress(), profileId,
+      this.lastIntentProfileId, this.lastIntentAtMs, nowMs)) {
+      return;
+    }
+    this.lastIntentProfileId = profileId;
+    this.lastIntentAtMs = nowMs;
+    action();
   }
 
   /**
@@ -174,6 +267,9 @@ export struct AccountTabView {
   /** Confirmation dialog shared by 清空会话 / 删除账号. */
   private showConfirm(title: string, message: string, confirmLabel: string,
     onConfirm: () => void): void {
+    if (this.disposed) {
+      return;
+    }
     const params: AlertDialogParamWithButtons = {
       title: title,
       message: message,
@@ -186,17 +282,30 @@ export struct AccountTabView {
       secondaryButton: {
         value: confirmLabel,
         fontColor: this.palette().danger,
-        action: onConfirm
+        action: (): void => {
+          // Iter 51: the alert can outlive the tab (sheet closed mid-dialog);
+          // a detached view must never fire a host callback.
+          if (!this.disposed) {
+            onConfirm();
+          }
+        }
       }
     };
     // The action sheet is still dismissing when its action callback fires;
     // present the alert on the next beat so the two surfaces never race.
+    if (this.confirmTimer !== -1) {
+      clearTimeout(this.confirmTimer);
+    }
     this.confirmTimer = setTimeout(() => {
       this.confirmTimer = -1;
       if (this.disposed) {
         return;
       }
-      this.getUIContext().showAlertDialog(params);
+      try {
+        this.getUIContext().showAlertDialog(params);
+      } catch (err) {
+        // UIContext torn down (sheet dismissed) — the action is dropped.
+      }
     }, 250);
   }
 
@@ -228,10 +337,7 @@ export struct AccountTabView {
   }
 
   private isSwitchInProgress(): boolean {
-    return this.switchProgress.stage === SwitchProgressStage.CAPTURING
-      || this.switchProgress.stage === SwitchProgressStage.WIPING
-      || this.switchProgress.stage === SwitchProgressStage.RESTORING
-      || this.switchProgress.stage === SwitchProgressStage.REMOUNTING;
+    return isSwitchStageActive(this.switchProgress.stage);
   }
 
   /** True when every isolation guarantee currently holds. */
@@ -246,59 +352,77 @@ export struct AccountTabView {
     // Every field a card paints participates in the key, including the
     // active flag and the theme, so a switch/rename/theme flip repaints the
     // exact rows that changed instead of reusing a stale card.
-    return profile.id + '_' + profile.name + '_' + profile.fingerprint.fingerprintHash
-      + '_' + profile.cookieCount.toString()
-      + '_' + (profile.id === this.activeProfileId ? 'a' : 'i')
-      + '_' + (this.isDark ? 'd' : 'l');
+    return accountCardKey(profile, this.activeProfileId, this.isDark);
   }
 
   private openQuickMenu(profile: MuseAccountProfile): void {
-    this.getUIContext().showActionSheet({
-      title: profile.name,
-      message: '指纹与会话管理',
-      sheets: [
-        {
-          title: '指纹详情与修改',
-          action: (): void => {
-            this.onEditFingerprint(profile.id);
+    if (this.disposed || profile === undefined || profile === null) {
+      return;
+    }
+    try {
+      this.getUIContext().showActionSheet({
+        title: profile.name,
+        message: '指纹与会话管理',
+        sheets: [
+          {
+            title: '指纹详情与修改',
+            action: (): void => {
+              if (!this.disposed) {
+                this.onEditFingerprint(profile.id);
+              }
+            }
+          },
+          {
+            title: '重命名',
+            action: (): void => {
+              if (this.disposed) {
+                return;
+              }
+              animateAt120Hz(this.getUIContext(), LIST_ITEM_ANIM_MS,
+                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                  this.renamingProfileId = profile.id;
+                  this.renameDraftText = profile.name;
+                });
+              this.revealRenameBar();
+            }
+          },
+          {
+            title: '随机新指纹',
+            action: (): void => {
+              if (!this.disposed) {
+                this.onRegenerateFingerprint(profile.id);
+              }
+            }
+          },
+          {
+            title: '清空会话',
+            action: (): void => {
+              if (!this.disposed) {
+                this.confirmClearSession(profile);
+              }
+            }
+          },
+          {
+            title: '删除账号',
+            action: (): void => {
+              if (!this.disposed) {
+                this.confirmDeleteProfile(profile);
+              }
+            }
           }
-        },
-        {
-          title: '重命名',
-          action: (): void => {
-            animateAt120Hz(this.getUIContext(), LIST_ITEM_ANIM_MS,
-              curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-                this.renamingProfileId = profile.id;
-                this.renameDraftText = profile.name;
-              });
-            this.revealRenameBar();
-          }
-        },
-        {
-          title: '随机新指纹',
-          action: (): void => {
-            this.onRegenerateFingerprint(profile.id);
-          }
-        },
-        {
-          title: '清空会话',
-          action: (): void => {
-            this.confirmClearSession(profile);
-          }
-        },
-        {
-          title: '删除账号',
-          action: (): void => {
-            this.confirmDeleteProfile(profile);
-          }
+        ],
+        cancel: (): void => {
         }
-      ],
-      cancel: (): void => {
-      }
-    });
+      });
+    } catch (err) {
+      // UIContext torn down while the sheet was opening — menu dropped.
+    }
   }
 
   private commitRename(): void {
+    if (this.disposed) {
+      return;
+    }
     const profileId: string = this.renamingProfileId;
     const trimmedName: string = this.renameDraftText.trim();
     // Visual state first: the bar closes on the tap frame, then the host
@@ -315,11 +439,20 @@ export struct AccountTabView {
 
   /** Clears the rename bar synchronously (120 Hz settle for dependent UI). */
   private hideRenameBar(): void {
-    animateAt120Hz(this.getUIContext(), LIST_ITEM_ANIM_MS,
-      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.renamingProfileId = '';
-        this.renameDraftText = '';
-      });
+    if (this.disposed) {
+      return;
+    }
+    try {
+      animateAt120Hz(this.getUIContext(), LIST_ITEM_ANIM_MS,
+        curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+          this.renamingProfileId = '';
+          this.renameDraftText = '';
+        });
+    } catch (err) {
+      // UIContext gone: drop the state directly so the bar cannot stick.
+      this.renamingProfileId = '';
+      this.renameDraftText = '';
+    }
   }
 
   /**
@@ -419,6 +552,10 @@ export struct AccountTabView {
           .padding({ left: 0, right: 0 })
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .onClick(() => {
+            // NOT routed through dispatchAccountIntent: creating an account is
+            // deliberately allowed on consecutive taps (the same-frame guard
+            // in handleCreateProfile is enough), and the switch-stage guard
+            // inside it already refuses to create on top of a running switch.
             this.handleCreateProfile();
           })
           .accessibilityText('新建独立美区账号')
@@ -435,7 +572,9 @@ export struct AccountTabView {
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .border({ width: CARD_BORDER, color: this.palette().border })
           .onClick(() => {
-            this.onOpenIncognito();
+            this.dispatchAccountIntent('__incognito__', (): void => {
+              this.onOpenIncognito();
+            });
           })
           .accessibilityText('打开无痕会话')
 
@@ -572,7 +711,9 @@ export struct AccountTabView {
               isActive: profile.id === this.activeProfileId,
               isDark: this.isDark,
               onCardTapped: (): void => {
-                this.onSwitchProfile(profile.id);
+                this.dispatchAccountIntent(profile.id, (): void => {
+                  this.onSwitchProfile(profile.id);
+                });
               },
               onActionTapped: (): void => {
                 this.openQuickMenu(profile);
