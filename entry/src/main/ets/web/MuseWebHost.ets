@@ -660,6 +660,9 @@ export struct MuseWebHost {
   private lastRealUrl: string = '';
   private controllerAttached: boolean = false;
   private lastTitle: string = '';
+  private loadStateUrl: string = '';
+  private loadStateCanGoBack: boolean = false;
+  private loadStateCanGoForward: boolean = false;
   /**
    * Current proxy-gate-open epoch. A fresh epoch is allocated on every
    * false→true transition (and on mount while the gate is already open), so
@@ -760,6 +763,9 @@ export struct MuseWebHost {
     this.deferredRenderRecovery = false;
     this.disposed = false;
     this.controllerAttached = false;
+    this.loadStateUrl = '';
+    this.loadStateCanGoBack = false;
+    this.loadStateCanGoForward = false;
     if (wasDisposed) {
       this.controller = new webview.WebviewController();
       this.blanklessSession = new BlanklessSessionController();
@@ -1306,25 +1312,30 @@ export struct MuseWebHost {
     }
   }
 
-  private publishState(hasError: boolean, errorDescription: string): void {
+  private publishState(hasError: boolean, errorDescription: string, progressOnly: boolean = false): void {
     // Iter 51: a detached host must never publish into a disposed parent
     // binding (keyed remount race), and controller reads below are gated.
     if (this.disposed) {
       return;
     }
-    let canGoBack: boolean = false;
-    let canGoForward: boolean = false;
-    if (this.canTouchController()) {
-      try {
-        canGoBack = this.controller.accessBackward();
-        canGoForward = this.controller.accessForward();
-      } catch (err) {
-        // Controller not attached yet — defaults stand.
+    // Progress updates change only the progress bar. Navigation, title and
+    // command callbacks refresh the URL and both history buttons.
+    if (!progressOnly || this.loadStateUrl.length === 0) {
+      this.loadStateUrl = this.currentUrlSafe();
+      this.loadStateCanGoBack = false;
+      this.loadStateCanGoForward = false;
+      if (this.canTouchController()) {
+        try {
+          this.loadStateCanGoBack = this.controller.accessBackward();
+          this.loadStateCanGoForward = this.controller.accessForward();
+        } catch (err) {
+          // The controller can detach between navigation and this callback.
+        }
       }
     }
     const state: WebLoadState = {
-      currentUrl: this.currentUrlSafe(), title: this.lastTitle, progress: this.lastProgressSample,
-      isLoading: this.isLoading, canGoBack: canGoBack, canGoForward: canGoForward,
+      currentUrl: this.loadStateUrl, title: this.lastTitle, progress: this.lastProgressSample,
+      isLoading: this.isLoading, canGoBack: this.loadStateCanGoBack, canGoForward: this.loadStateCanGoForward,
       hasError: hasError, errorDescription: errorDescription
     };
     if (this.onLoadStateChange) {
@@ -1938,7 +1949,7 @@ export struct MuseWebHost {
               this.lastProgress = event.newProgress;
             }
             if (shouldPublishProgress(previousSample, event.newProgress)) {
-              this.publishState(false, '');
+              this.publishState(false, '', true);
             }
           })
           .onPageBegin((event: OnPageBeginEvent) => {
@@ -2183,11 +2194,6 @@ export struct MuseWebHost {
               return this.onContextMenuShowCallback(event);
             }
             return false;
-          })
-          .onGestureRecognizerJudgeBegin((event: BaseGestureEvent, current: GestureRecognizer,
-            recognizers: Array<GestureRecognizer>) => {
-            // Preserve page scrolling: never steal pan gestures from the web.
-            return GestureJudgeResult.CONTINUE;
           })
           // --- 120 Hz interaction window (zero-IPC, touch-driven) ---
           // `.onScroll` is deliberately NOT wired: OnScrollEvent crosses the
