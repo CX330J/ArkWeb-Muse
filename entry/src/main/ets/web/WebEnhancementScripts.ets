@@ -183,6 +183,18 @@ const THEME_REPORT_TEMPLATE: string =
  *
  * The `<style id>` guard makes repeated document-start injections harmless.
  */
+// Muse keeps secondary settings inside the same sheet. Keep that surface
+// opaque when a back header is present, while letting the sheet close normally.
+const SHEET_MOTION_CSS: string =
+  '@media (prefers-reduced-motion:no-preference){' +
+  '[data-slot="sheet-content"][data-state="open"],[data-slot="sheet-overlay"][data-state="open"]' +
+  '{animation-duration:140ms!important;animation-delay:0ms!important}' +
+  '[data-slot="sheet-content"][data-state="closed"],[data-slot="sheet-overlay"][data-state="closed"]' +
+  '{animation-duration:100ms!important;animation-delay:0ms!important}' +
+  '[data-slot="sheet-content"][data-state="open"]:has([data-slot="sheet-header"] ' +
+  ':is([aria-label="Back" i],[aria-label^="返回"],[title="Back" i]))' +
+  '{opacity:1!important;animation-duration:1ms!important;transition-duration:0s!important}}';
+
 const HOVER_FIX_JS_BODY: string =
   '(function(){try{' +
   'var STYLE_ID=\'muse-tap-css\';' +
@@ -200,7 +212,7 @@ const HOVER_FIX_JS_BODY: string =
   'var head=document.head||document.documentElement;' +
   'if(!head){return;}' +
   'var style=document.createElement(\'style\');style.id=STYLE_ID;' +
-  'style.textContent=CSS;head.appendChild(style);' +
+  'style.textContent=CSS+' + JSON.stringify(SHEET_MOTION_CSS) + ';head.appendChild(style);' +
   '}catch(e){}};' +
   'if(document.head||document.documentElement){inject();}' +
   'else{document.addEventListener(\'DOMContentLoaded\',inject,{once:true});}' +
