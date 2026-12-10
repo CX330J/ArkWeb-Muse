@@ -426,8 +426,11 @@ export class DisplaySync120HzBooster {
       durationMs);
     this.deadlineMs = nextDeadlineMs;
     this.hasDeadline = true;
-    // Re-arm exactly to the (possibly unchanged) monotonic deadline.
-    this.armIdleTimer(boostRemainingMs(nextDeadlineMs, nowMs));
+    // Gestures extend the deadline in place. The existing timer checks it
+    // when due, so move events do not allocate and cancel timers per sample.
+    if (this.idleTimer === -1) {
+      this.armIdleTimer(boostRemainingMs(nextDeadlineMs, nowMs));
+    }
   }
 
   /**
@@ -533,11 +536,16 @@ export class DisplaySync120HzBooster {
     }
   }
 
-  /** (Re-)arms the automatic idle timeout that relaxes the pump. */
+  /** Wake once at the scheduled deadline, then account for any later fling. */
   private armIdleTimer(durationMs: number): void {
-    this.clearIdleTimer();
+    const scheduledDeadline: number = this.deadlineMs;
     this.idleTimer = this.timerHost.armTimeout((): void => {
       this.idleTimer = -1;
+      const now: number = this.timerHost.nowMs();
+      if (this.deadlineMs > scheduledDeadline && this.deadlineMs > now) {
+        this.armIdleTimer(boostRemainingMs(this.deadlineMs, now));
+        return;
+      }
       this.stop();
     }, durationMs);
   }

@@ -1138,16 +1138,20 @@ export default function iteration3PerfUxTest() {
             expect(range.max).assertEqual(120);
           }
         }
-        // 100 ms later a short touch sample arrives: the timer is re-armed
-        // for the REMAINING fling budget, never for the shorter 600 ms.
+        // A shorter touch leaves the existing fling timer alone.
         host.advanceTo(1100);
         booster.boostFor(600);
         expect(host.pendingCount()).assertEqual(1);
-        expect(host.armedDelaysMs[1]).assertEqual(1500);
+        expect(host.armedDelaysMs.length).assertEqual(1);
         // A sample that would outlive the deadline extends it.
         host.advanceTo(2599);
         booster.boostFor(600);
-        expect(host.armedDelaysMs[2]).assertEqual(600);
+        expect(host.armedDelaysMs.length).assertEqual(1);
+        host.advanceTo(2600);
+        host.firePending();
+        expect(booster.isRunning()).assertTrue();
+        expect(host.armedDelaysMs[1]).assertEqual(599);
+        host.advanceTo(3199);
         // Idle expiry tears the pump down and clears the deadline.
         host.firePending();
         expect(booster.isRunning()).assertFalse();
@@ -1159,7 +1163,7 @@ export default function iteration3PerfUxTest() {
         // The next gesture starts a brand-new window and a new pump.
         host.advanceTo(5000);
         booster.boostFor(600);
-        expect(host.armedDelaysMs[3]).assertEqual(600);
+        expect(host.armedDelaysMs[2]).assertEqual(600);
         expect(factory.createdCount).assertEqual(2);
         booster.dispose();
         expect(host.pendingCount()).assertEqual(0);
@@ -1175,8 +1179,8 @@ export default function iteration3PerfUxTest() {
           // One live idle timer at any instant — never an accumulating pile.
           expect(host.pendingCount()).assertEqual(1);
         }
-        // Every re-arm cleared its predecessor: 39 clears for 40 arms.
-        expect(host.clearedTimers).assertEqual(39);
+        expect(host.armedDelaysMs.length).assertEqual(1);
+        expect(host.clearedTimers).assertEqual(0);
         expect(factory.createdCount).assertEqual(1);
         booster.dispose();
         expect(host.pendingCount()).assertEqual(0);
