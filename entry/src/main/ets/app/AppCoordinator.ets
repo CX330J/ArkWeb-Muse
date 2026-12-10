@@ -32,7 +32,8 @@ import {
   parseNotificationRoute,
   resolveNotificationThrottleTag,
   resolvePendingNotificationUrl,
-  sanitizeNotificationTargetUrl
+  sanitizeNotificationTargetUrl,
+  titleUnreadMarker
 } from '../core/notifications/NotificationModels';
 import { BackgroundKeeper } from '../proxy/core/BackgroundKeeper';
 import {
@@ -5714,6 +5715,8 @@ export class AppCoordinator {
         && !this.shouldSuppressWebNotification(payload),
       async (candidate: NotificationPayload): Promise<boolean> => {
         const published: boolean = await this.notificationService.publishPayload(context, candidate);
+        CoreServices.logger.info(TAG, 'notify delivery source=' + candidate.source
+          + ' chars=' + candidate.body.length.toString() + ' ok=' + (published ? '1' : '0'));
         if (published && (!this.isCurrentNotificationScope(scope) || this.isAppForeground())) {
           await this.notificationService.cancelByTag(candidate.profileId, candidate.sessionId);
           return false;
@@ -5788,7 +5791,7 @@ export class AppCoordinator {
     const meaningful: boolean = this.notificationThrottle.isMeaningfulTitleChange(
       this.titleBaseline, title, now - this.titleBaselineAt);
     this.titleBaseline = title;
-    if (!meaningful || this.isAppForeground()) {
+    if (!meaningful || titleUnreadMarker(title).length === 0 || this.isAppForeground()) {
       return;
     }
     const payload: NotificationPayload = {
@@ -5806,7 +5809,28 @@ export class AppCoordinator {
       unreadCount: 0,
       timestamp: now
     };
-    this.queueWebNotification(payload, 'page-title', scope);
+    const fallback = (): void => {
+      if (this.titleBaseline === title && this.isCurrentNotificationScope(scope) && !this.isAppForeground()) {
+        this.queueWebNotification(payload, 'page-title', scope);
+      }
+    };
+    if (this.controller === null) {
+      fallback();
+      return;
+    }
+    // Both title observers see the same unread transition. Let the document
+    // correlate it with the reply before posting a count-only notification.
+    try {
+      this.controller.runJavaScript(
+        'typeof window.__museScheduleUnreadTitle==="function"?window.__museScheduleUnreadTitle():0'
+      ).then((result: string): void => {
+        if (result !== '1') {
+          fallback();
+        }
+      }).catch(fallback);
+    } catch (err) {
+      fallback();
+    }
   }
 
   /**

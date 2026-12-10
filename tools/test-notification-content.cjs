@@ -112,6 +112,42 @@ function payload(overrides = {}) {
 }
 module.exports = { fixture, payload, models, root, message, done, script };
 if (require.main === module) (async () => {
+  await test('unread title uses only an assistant reply added after backgrounding', () => {
+    const f = fixture({ hidden: false, foreground: true });
+    function turn(role, text) {
+      return { innerText: text, getAttribute: () => role, closest: () => null,
+        querySelectorAll: () => [], compareDocumentPosition: () => 4 };
+    }
+    const outgoing = turn('user', 'private draft');
+    const turns = [outgoing];
+    const log = { querySelectorAll: () => turns, contains: node => turns.includes(node) };
+    f.document.querySelector = selector => selector === '[role="log"]' ? log : null;
+    f.setNativeForeground(false);
+    turns.push(turn('assistant', 'Fresh reply'));
+    vm.runInContext('Date.now = () => ' + (Date.now() + 10000), f.context);
+    f.document.title = '(1) 聊天 - 测试助手';
+    f.win.__museScheduleUnreadTitle();
+    while (f.timers.length) f.timers.shift()();
+    assert.equal(f.emitted.length, 1);
+    assert.equal(f.emitted[0].body, 'Fresh reply');
+    assert.equal(f.emitted[0].agentName, '测试助手');
+    assert.equal(f.emitted[0].url, f.location.href);
+  });
+  await test('title count alone never copies a pre-existing reply or an outgoing turn', () => {
+    const f = fixture({ hidden: false, foreground: true });
+    const old = { innerText: 'old reply', getAttribute: () => 'assistant',
+      closest: () => null, querySelectorAll: () => [], compareDocumentPosition: () => 4 };
+    const log = { querySelectorAll: () => [old], contains: node => node === old };
+    f.document.querySelector = selector => selector === '[role="log"]' ? log : null;
+    f.setNativeForeground(false);
+    vm.runInContext('Date.now = () => ' + (Date.now() + 10000), f.context);
+    f.document.title = '(2) Chat - Agent';
+    f.win.__museScheduleUnreadTitle();
+    while (f.timers.length) f.timers.shift()();
+    assert.equal(f.emitted.length, 1);
+    assert.equal(f.emitted[0].body, '');
+    assert.equal(f.emitted[0].url, '');
+  });
   await test('summary and Agent identity, never conversation title', () => {
     const f = fixture();
     f.ws.frame(done('m1', { summary: '回复开头 内容', identity: { name: '小光' }, thread_title: '会议笔记' }));

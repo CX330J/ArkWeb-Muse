@@ -131,7 +131,7 @@ import {
   TITLE_STARTUP_GRACE_MS
 } from '../core/notifications/NotificationModels';
 import { FB_CONTENT_CDN_ORIGIN, FB_STATIC_CDN_ORIGIN, MUSE_PERF_LOG_PREFIX } from './WebLifecycle';
-import { WEB_NOTIFICATION_CONTENT_HELPERS } from './WebNotificationContent';
+import { WEB_NOTIFICATION_CONTENT_HELPERS, WEB_UNREAD_REPLY_HELPERS } from './WebNotificationContent';
 
 /** Default script rule list — Muse web origins only. */
 export const DEFAULT_SCRIPT_RULES: Array<string> = ['https://muse.ai', 'https://*.muse.ai'];
@@ -401,7 +401,8 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   // elements, walking backwards at most DOM_PREVIEW_WALK nodes per selector.
   // The reader refuses to touch the DOM while the page is visible, so
   // foreground browsing pays exactly zero.
-  'var DOM_SELECTORS=["[data-message-author-role=\\"assistant\\"]",' +
+  'var DOM_SELECTORS=["[data-message-role=\\"assistant\\"] [data-hatch-assistant-message-body]",' +
+  '"[data-message-role=\\"assistant\\"]","[data-message-author-role=\\"assistant\\"]",' +
   '"[data-role=\\"assistant\\"]"];' +
   'var DOM_CHROME_SELECTOR="nav,header,footer,textarea,input,button,form,' +
   '[role=\\"navigation\\"],[role=\\"banner\\"],[role=\\"contentinfo\\"]";' +
@@ -446,6 +447,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '}' +
   'return "";' +
   '}catch(e){return "";}};' +
+  WEB_UNREAD_REPLY_HELPERS +
   'var post=function(payload){try{' +
   'if(hasFn("notifyPayload")){try{bridge.notifyPayload(JSON.stringify(payload));return;}catch(e){}}' +
   'if(hasFn("notify")){bridge.notify(safeText(payload.title),safeText(payload.body),safeText(payload.tag));}' +
@@ -554,9 +556,15 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'if(now-lastTagNotifyAt<' + TAG_COOLDOWN_MS.toString() + '){return;}' +
   'if(now-lastSessionNotifyAt<' + SESSION_COOLDOWN_MS.toString() + '){return;}' +
   'lastTagNotifyAt=now;lastSessionNotifyAt=now;' +
-  'var preview="";' +
-  'post(buildPayload(title,preview,titleTag,' +
-  '{source:"title",data:{sessionId:titleTag,kind:"chat",unreadCount:unread}}));' +
+  'var href=String(location.href);var delays=[350,900,1600];' +
+  'var deliver=function(attempt){try{' +
+  'if(!contentBackground()||String(location.href)!==href||document.title!==title){return;}' +
+  'var preview=freshTitleReply();' +
+  'if(!preview&&attempt<delays.length){setTimeout(function(){deliver(attempt+1);},delays[attempt]);return;}' +
+  'var data={sessionId:titleTag,kind:"chat",unreadCount:unread,agent_name:titleAgentName(title)};' +
+  'if(preview){data.url=href;}' +
+  'post(buildPayload(title,preview,titleTag,{source:preview?"dom":"title",data:data}));' +
+  '}catch(e){}};deliver(0);' +
   '}catch(e){}};' +
   'var scheduleTitleCheck=function(){try{' +
   'if(titleTimer){clearTimeout(titleTimer);}' +
@@ -605,6 +613,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'if(document.readyState==="loading"){' +
   'document.addEventListener("DOMContentLoaded",installTitleObserver,{once:true});' +
   '}else{installTitleObserver();}' +
+  'window.__museScheduleUnreadTitle=function(){scheduleTitleCheck();return 1;};' +
   'var installWebSocketObserver=function(){try{' +
   'var NativeWS=window.WebSocket;' +
   'if(!NativeWS||NativeWS.__museObserved){return;}' +
