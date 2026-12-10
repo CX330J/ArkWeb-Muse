@@ -157,7 +157,7 @@ import {
   ChainValidationIssue,
   decodeYamlUnicodeEscapes
 } from '../proxy/chain/ChainModel';
-import { attributeChainHealth } from '../proxy/chain/HopAttribution';
+import { attributeChainHealth, PROBE_OFFLINE } from '../proxy/chain/HopAttribution';
 import {
   applyStaticFiltersNeverEmpty,
   defaultFilterConfig,
@@ -3413,6 +3413,13 @@ export class AppCoordinator {
     } finally {
       this.pingingNodeName = '';
     }
+    if (delay === PROBE_OFFLINE) {
+      // Controller-offline is NOT a node verdict: never paint a fake 超时 row
+      // or persist a 0, and say so honestly instead of 测速超时.
+      this.publish();
+      this.toast('代理控制接口暂时无响应，请稍后重试');
+      return;
+    }
     // Sync back so background rotation + the node list both keep the value.
     this.proxyManager.syncDelayFromExternalProbe(nodeName, delay);
     this.applyNodeDelay(nodeName, delay);
@@ -3450,32 +3457,39 @@ export class AppCoordinator {
       this.toast('请先开启代理再测速');
       return;
     }
-    // P1-APP-2: probe the SAME live targets the runtime uses. In CHAINED mode
-    // these are the real 2-hop `落地出口 | ...` chains (ProxyManager.pingNode
-    // maps the results back onto the plain rows); otherwise the prioritized
-    // 60-candidate pool spread across every airport.
-    const probeTargets: Array<string> = await this.proxyManager.getProbeTargets();
-    const names: Array<string> = probeTargets.length > BATCH_PING_LIMIT
-      ? probeTargets.slice(0, BATCH_PING_LIMIT) : probeTargets;
-    if (names.length === 0) {
-      this.toast('暂无可测速节点');
-      return;
-    }
+    // DOUBLE-TAP GUARD: hold `batchTesting` BEFORE the first await. The old
+    // code only set it after `getProbeTargets()` (a localhost controller read),
+    // so two rapid 全部测速 taps both passed the `if (this.batchTesting)` check
+    // and launched overlapping probe storms.
     this.batchTesting = true;
-    this.batchTestStatusText = '正在测速 (0/' + names.length.toString() + ')…';
+    this.batchTestStatusText = '正在准备测速…';
     this.publish();
-    CoreServices.logger.info(TAG, 'batch ping start: ' + names.length.toString() + ' targets');
-    const collector: DelayBatchCollector = new DelayBatchCollector(BATCH_PING_CONCURRENCY);
-    // iter34a: the summary MUST be derived from the probe OUTCOMES. In CHAINED
-    // mode `names` are structured chain names while `this.nodes` holds plain
-    // names, so any name-based recount (findNodeByName) matched zero rows and
-    // pinned the caption at `0 / 49 可用` even when dozens probed alive.
-    const probeResults: Array<number> = [];
     let replenishHandled: boolean = false;
     // iter31g: `batchTesting` stays held across the replenish pass too. The
     // replenish can hot-reload the kernel for several seconds; releasing the
     // guard before it finishes would let a second 全部测速 tap overlap it.
     try {
+      // P1-APP-2: probe the SAME live targets the runtime uses. In CHAINED mode
+      // these are the real 2-hop `落地出口 | ...` chains (ProxyManager.pingNode
+      // maps the results back onto the plain rows); otherwise the prioritized
+      // 60-candidate pool spread across every airport.
+      const probeTargets: Array<string> = await this.proxyManager.getProbeTargets();
+      const names: Array<string> = probeTargets.length > BATCH_PING_LIMIT
+        ? probeTargets.slice(0, BATCH_PING_LIMIT) : probeTargets;
+      if (names.length === 0) {
+        this.batchTestStatusText = '';
+        this.toast('暂无可测速节点');
+        return;
+      }
+      this.batchTestStatusText = '正在测速 (0/' + names.length.toString() + ')…';
+      this.publish();
+      CoreServices.logger.info(TAG, 'batch ping start: ' + names.length.toString() + ' targets');
+      const collector: DelayBatchCollector = new DelayBatchCollector(BATCH_PING_CONCURRENCY);
+      // iter34a: the summary MUST be derived from the probe OUTCOMES. In CHAINED
+      // mode `names` are structured chain names while `this.nodes` holds plain
+      // names, so any name-based recount (findNodeByName) matched zero rows and
+      // pinned the caption at `0 / 49 可用` even when dozens probed alive.
+      const probeResults: Array<number> = [];
       try {
         await runBoundedBatch<string>(names, BATCH_PING_CONCURRENCY,
           async (nodeName: string, index: number): Promise<void> => {
@@ -3488,6 +3502,11 @@ export class AppCoordinator {
             // Count the outcome BEFORE any mirroring/publishing work so a
             // failed sync can never drop a completed probe from the summary.
             probeResults.push(delay);
+            if (delay === PROBE_OFFLINE) {
+              // Controller-offline is not a node verdict: never record a fake
+              // timeout or paint a 超时 row for a probe that never ran.
+              return;
+            }
             this.proxyManager.syncDelayFromExternalProbe(nodeName, delay);
             if (collector.record(nodeName, delay)) {
               // Update the live caption BEFORE the flush publish so the UI
@@ -3568,6 +3587,10 @@ export class AppCoordinator {
             delay = await this.proxyManager.pingNode(nodeName);
           } catch (err) {
             delay = -1;
+          }
+          if (delay === PROBE_OFFLINE) {
+            // Controller-offline is not a node verdict: skip the sample.
+            return;
           }
           this.proxyManager.syncDelayFromExternalProbe(nodeName, delay);
           if (delay > 0) {

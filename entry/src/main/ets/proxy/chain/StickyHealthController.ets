@@ -2888,6 +2888,11 @@ export class StickyHealthController {
     const candidateStats: NodeHealthStats | null = this.computeStats(verified);
     this.applySwitch(verified, verifiedTier, true);
     const decision: StickyTickDecision = this.baseDecision(STICKY_ACTION_FAILOVER_SWITCHED, delayMs);
+    // `baseDecision` reads `this.active`, which `applySwitch` just moved to the
+    // verified REPLACEMENT. A failover decision is ABOUT the route that failed
+    // (its `delayMs` is that route's failed probe), so report the failed route
+    // as `active`; ProxyManager uses it to zero the dead route's stale sample.
+    decision.active = failedActive;
     decision.failRounds = triggerRounds;
     decision.switched = true;
     decision.switchedTo = verified;
