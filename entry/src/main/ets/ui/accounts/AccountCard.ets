@@ -21,6 +21,10 @@ import {
   SPACE_SM,
   CARD_RADIUS,
   CARD_BORDER,
+  FONT_BODY_SM,
+  FONT_BADGE,
+  FONT_CONTROL,
+  FONT_ICON,
   WEIGHT_MEDIUM,
   WEIGHT_SEMI,
   WEIGHT_BOLD,
@@ -187,7 +191,8 @@ export struct AccountCard {
 
         // Compact 28vp avatar badge circle.
         Text(this.badgeText())
-          .fontSize(12)
+          // Compact control tier: 2-char badge inside a 28vp circle.
+          .fontSize(FONT_CONTROL)
           .fontWeight(WEIGHT_BOLD)
           // Ink follows the badge fill so ANY accent (legacy or new) stays AA.
           .fontColor(readableForegroundOn(this.accentColor()))
@@ -204,7 +209,8 @@ export struct AccountCard {
         Column() {
           Row() {
             Text(this.displayName())
-              .fontSize(15)
+              // Account row primary name → body-sm tier (13fp semibold).
+              .fontSize(FONT_BODY_SM)
               .fontWeight(WEIGHT_SEMI)
               .fontColor(this.palette().textPrimary)
               .maxLines(1)
@@ -213,7 +219,8 @@ export struct AccountCard {
 
             if (this.isIncognitoProfile()) {
               Text('无痕')
-                .fontSize(12)
+                // Tiny tag tier (11fp).
+                .fontSize(FONT_BADGE)
                 .fontWeight(WEIGHT_MEDIUM)
                 .fontColor(this.palette().textSecondary)
                 .maxLines(1)
@@ -230,7 +237,8 @@ export struct AccountCard {
           // One concise metadata line — fingerprint hash & timezone live in
           // the Fingerprint Detail sheet, not on the list card.
           Text(this.metaText())
-            .fontSize(12)
+            // Secondary metadata line → compact control tier (12fp).
+            .fontSize(FONT_CONTROL)
             .fontColor(this.palette().textSecondary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -254,7 +262,8 @@ export struct AccountCard {
       // Compact 28vp quick-menu button (sibling of the clickable body).
       // The visual stays compact; the effective hit target is 44vp.
       Text('⋯')
-        .fontSize(16)
+        // Icon glyph tier (16fp) — a menu glyph, not body text.
+        .fontSize(FONT_ICON)
         .fontWeight(WEIGHT_BOLD)
         .fontColor(this.palette().textSecondary)
         .textAlign(TextAlign.Center)
