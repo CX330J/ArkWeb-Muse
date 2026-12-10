@@ -153,7 +153,15 @@ export function cloneFilterConfig(config: NodeFilterConfig): NodeFilterConfig {
     maxEwmaFail: config.maxEwmaFail,
     dwellSeconds: config.dwellSeconds,
     replacePointDelta: config.replacePointDelta,
-    replaceRatio: config.replaceRatio
+    replaceRatio: config.replaceRatio,
+    // Iter 51 additive toggles must survive every clone; dropping them here
+    // would silently reset auto-screen / multi-verify / scoring / advanced
+    // rules on every panel edit.
+    autoSilentScreen: config.autoSilentScreen,
+    minAliveThreshold: config.minAliveThreshold,
+    enableMultiVerify: config.enableMultiVerify,
+    enableScoring: config.enableScoring,
+    enableAdvancedRules: config.enableAdvancedRules
   };
   return copy;
 }
@@ -294,6 +302,12 @@ export struct SmartFilterPanel {
    */
   private normalizedDraft(): NodeFilterConfig {
     const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+    // Fold the frame-0 toggle mirrors into the emitted snapshot so 一键智能
+    // 筛选 / 保存偏好 use EXACTLY the switches the user sees.
+    next.autoSilentScreen = this.autoSilentScreenOn;
+    next.enableMultiVerify = this.multiVerifyOn;
+    next.enableScoring = this.scoringOn;
+    next.enableAdvancedRules = this.advancedRulesOn;
     const typedMultiplier: number = Number.parseFloat(this.multiplierText);
     if (!isNaN(typedMultiplier) && typedMultiplier >= 0) {
       next.maxMultiplier = typedMultiplier;

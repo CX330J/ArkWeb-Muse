@@ -414,6 +414,11 @@ export struct ProxyTabView {
   onToggleProxy: () => void = () => {};
   onSmartSelect: () => void = () => {};
   onBatchTest: () => void = () => {};
+  /**
+   * Empty-state `立即筛查测速`: the host runs ONE gentle silent pool screen
+   * (not the full 60-target batch).
+   */
+  onRequestAutoScreen: () => void = () => {};
   onRefreshSubscription: () => void = () => {};
   onSelectNode: (nodeName: string) => void = () => {};
   onPingNode: (nodeName: string) => void = () => {};
@@ -939,8 +944,10 @@ export struct ProxyTabView {
               isChainedMode: this.isChainedMode,
               landingDisplayName: this.landingDisplayName,
               batchTesting: this.batchTesting,
-              // Empty-state recovery: one tap re-runs the batch speed test.
-              onRequestAutoScreen: (): void => this.onBatchTest(),
+              // Empty-state recovery: one tap runs the silent pool screen
+              // (the host wires the coordinator; the fallback keeps older
+              // hosts functional through the batch test).
+              onRequestAutoScreen: (): void => this.onRequestAutoScreen(),
               onSelectNode: (nodeName: string) => this.onSelectNode(nodeName),
               onPingNode: (nodeName: string) => this.onPingNode(nodeName)
             })

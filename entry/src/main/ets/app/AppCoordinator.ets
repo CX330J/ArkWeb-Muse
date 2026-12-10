@@ -38,9 +38,23 @@ import {
   EDGE_PILL_SIDE,
   EDGE_PILL_Y_RATIO,
   FILTER_CONFIG_JSON,
+  LAST_PROXY_MODE,
+  LAST_PROXY_NETWORK_KEY,
+  LAST_SESSION_INCOGNITO,
   STAGE_STARTED_AT_MS,
   blanklessSessionEpochKey
 } from '../core/constants/StorageKeys';
+import {
+  LastExitRequirement,
+  LastProxyMode,
+  lastProxyModeForChainEnabled,
+  parseLastProxyMode,
+  parseLastSessionIncognito,
+  resolveLastExitRequirement,
+  serializeLastProxyMode,
+  serializeLastSessionIncognito,
+  shouldAutomationOverrideLastExit
+} from './LastExitMemory';
 import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../proxy/core/ProxyConstants';
 import { HUKS_PAYLOAD_PREFIX } from '../core/security/HuksVault';
 import {
@@ -112,6 +126,7 @@ import {
 } from './ProxyLifecycleQueue';
 import {
   buildNodeLookupIndexes,
+  MIN_ALIVE_AUTO_SCREEN_THRESHOLD,
   NodeLookupIndexes,
   ProxyManagerImpl,
   resolveFrontNodeForCandidate
@@ -144,7 +159,7 @@ import {
 } from '../proxy/chain/ChainModel';
 import { attributeChainHealth } from '../proxy/chain/HopAttribution';
 import {
-  applyStaticFilters,
+  applyStaticFiltersNeverEmpty,
   defaultFilterConfig,
   enrichNodeMetadata,
   StaticFilterReport
@@ -220,7 +235,6 @@ import {
   formatConfigSavedToast,
   formatSubscriptionActivatedToast,
   formatSubscriptionRefreshToast,
-  isChainedProbeEligible,
   isSubscriptionCacheFallback,
   ManualDirectDisableOutcome,
   ManualProxyRequirement,
@@ -1123,6 +1137,13 @@ export class AppCoordinator {
    * OLD config. Comparing against the persisted cache alone is not enough.
    */
   private appliedChainConfigSignature: string = '';
+  /**
+   * Last-exit memory (Iter 51): the mode the user explicitly left in and the
+   * network key it was chosen on. Loaded ONCE from prefs before the first gate
+   * evaluation; missing/unknown keeps the legacy behavior untouched.
+   */
+  private lastExitMode: LastProxyMode = LastProxyMode.UNKNOWN;
+  private lastExitNetworkKey: string = '';
 
   private downloadState: DownloadTaskUiState = buildHiddenDownloadState();
 
@@ -1301,6 +1322,10 @@ export class AppCoordinator {
       const logger: ILogger = CoreServices.logger;
       const prefs: IPreferencesStore = CoreServices.prefs;
       const vault: ISecureVault = CoreServices.vault;
+      // Iter 51: load the last-exit memory BEFORE either cold-start branch can
+      // evaluate the proxy requirement, so the mode/incognito memory restored
+      // below is already in effect for the first fail-closed gate projection.
+      this.loadLastExitMemory(prefs);
       // Iter 39: one engine-global Blankless cache budget for this process.
       // Guarded wrapper: unsupported (801) engines return -1 and simply keep
       // normal loading; numeric-only log.
@@ -1340,6 +1365,9 @@ export class AppCoordinator {
       this.chainConfig = settings.getCached().chainAdvanced;
       this.filterConfig = this.loadFilterConfig();
       this.filterDraft = this.cloneFilterConfig(this.filterConfig);
+      // Iter 51: the persisted autoSilentScreen toggle drives the live manager
+      // from the first boot; the alive floor is clamped 1..60 on load.
+      this.syncSilentScreenPolicy(this.filterConfig);
 
       // Identity + one-shot storage replay are final now: build the scripts
       // and bump the mount key BEFORE the first publish, so <Web> always
@@ -1436,6 +1464,15 @@ export class AppCoordinator {
     // Iter 39: restore this profile's persisted Blankless session epoch.
     // 0 keeps the first-ever session ineligible until a clean Muse page end.
     this.blanklessSessionEpoch = this.readBlanklessEpoch(this.activeProfile.id);
+    // Iter 51 last-exit incognito memory: the user left in an incognito
+    // session, so restore directly into a CLEAN ephemeral incognito profile
+    // (never silently back to a normal account). Only the shared WebView
+    // cookie/storage jar is wiped; every saved normal-account vault (HUKS)
+    // stays untouched.
+    if (parseLastSessionIncognito(
+      CoreServices.prefs.getString(LAST_SESSION_INCOGNITO, ''))) {
+      await this.restoreLastSessionIncognito(repo, isolator);
+    }
     // P2-1 cold start: align the persistent cookie jar + document-start
     // storage replay with the ACTIVE profile. A previous process may have
     // been killed between capture and restore, so the jar cannot be trusted
@@ -1486,6 +1523,48 @@ export class AppCoordinator {
         CoreServices.logger.info(TAG, 'cookieRestore=full reason=' + decision.reason);
       }
     }
+  }
+
+  /**
+   * Iter 51: cold-start restore of a last-exit incognito session.
+   *
+   * Reuses the EXACT wipe contract of openIncognitoSession(): the shared jar
+   * must be certified clean BEFORE the first document loads, otherwise the
+   * previous normal account's cookies would leak into the incognito session.
+   * A failed/uncertifiable wipe fails CLOSED to the persisted normal profile
+   * (and records `'0'`), never to a pretend-incognito shell.
+   */
+  private async restoreLastSessionIncognito(repo: ProfileRepository,
+    isolator: SessionIsolator): Promise<void> {
+    const ephemeral: MuseAccountProfile = repo.createEphemeralIncognitoProfile();
+    this.activeProfile = ephemeral;
+    this.blanklessSessionEpoch = 0;
+    this.pendingStorageRestoreScript = '';
+    this.cookieJarEpoch = this.readCookieJarEpoch();
+    await this.beginCookieJarTransition('incognito-restore');
+    let clean: boolean = false;
+    try {
+      clean = await isolator.sanitizeWebSandbox(undefined, undefined, (): void => {
+        this.markCookieJarDirtyNow('sanitize');
+      });
+    } catch (err) {
+      CoreServices.logger.warn(TAG,
+        'cold-start incognito wipe failed: ' + this.errText(err));
+      clean = false;
+    }
+    this.lastSanitizeClean = clean;
+    this.cookieJarRestoreHealthy = true;
+    this.auditState = buildAuditState(ephemeral, clean);
+    if (clean) {
+      CoreServices.logger.info(TAG, 'lastExit incognito restore clean=1');
+      return;
+    }
+    // Fail closed: an uncertified jar must never be presented as incognito.
+    this.activeProfile = repo.getActiveProfile();
+    this.blanklessSessionEpoch = this.readBlanklessEpoch(this.activeProfile.id);
+    this.auditState = buildAuditState(this.activeProfile, false);
+    await this.persistLastSessionIncognito(false);
+    CoreServices.logger.warn(TAG, 'lastExit incognito fallback=normal (wipe not clean)');
   }
 
   /**
@@ -1547,6 +1626,7 @@ export class AppCoordinator {
     this.chainConfig = snap.chainAdvanced;
     this.filterConfig = this.loadFilterConfig();
     this.filterDraft = this.cloneFilterConfig(this.filterConfig);
+    this.syncSilentScreenPolicy(this.filterConfig);
     if (!this.proxySubscribed) {
       this.proxyUnsubscribe = this.proxyManager.subscribe((snapshot: ProxySnapshot): void => {
         this.handleProxySnapshot(snapshot);
@@ -1768,6 +1848,19 @@ export class AppCoordinator {
     if (this.automationConfig.enabled) {
       const decision = evaluateNetworkPolicy(this.automationConfig,
         this.proxyManager.getCurrentNetwork(), '');
+      // Iter 51 last-exit memory: automation may override the remembered mode
+      // ONLY with an explicit matching Wi-Fi SSID rule on a DIFFERENT network.
+      // On the same network / automation off / a generic default action, the
+      // mode the user last exited in wins (no random STANDARD <-> CHAINED
+      // flipping on every launch).
+      const automationOverridesLastExit: boolean = shouldAutomationOverrideLastExit(
+        this.lastExitMode, true, decision.matched, this.lastExitNetworkKey,
+        this.networkEnv.networkKey);
+      if (!automationOverridesLastExit) {
+        if (this.applyLastExitMode()) {
+          return;
+        }
+      }
       if (decision.action === NetworkAutoAction.ENABLE_CHAINED) {
         this.proxyRequired = true;
         this.targetMode = ProxyMode.CHAINED;
@@ -1788,8 +1881,17 @@ export class AppCoordinator {
         this.targetMode = ProxyMode.DIRECT;
         return;
       }
+      // KEEP: "leave the proxy as the user last left it" — the last-exit
+      // memory is exactly that baseline.
+      if (this.applyLastExitMode()) {
+        return;
+      }
     }
-    // KEEP / automation disabled: the saved manual setting decides. P1-APP-12:
+    // Automation disabled: the last-exit mode always wins when it exists.
+    if (this.applyLastExitMode()) {
+      return;
+    }
+    // KEEP / no memory: the saved manual setting decides. P1-APP-12:
     // an enabled proxy with a legacy DIRECT mode still requires a proxy
     // (healing to STANDARD), and an enabled chain ALWAYS requires CHAINED —
     // the old disableInternal bug must never boot plain 1-hop nodes.
@@ -1801,6 +1903,83 @@ export class AppCoordinator {
     if (!env.online && !settings.enabled) {
       this.proxyRequired = false;
     }
+  }
+
+  // --------------------------------------------------------------------------
+  // last-exit memory (Iter 51) — mode + incognito session persistence
+  // --------------------------------------------------------------------------
+
+  /** Read the persisted mode / network / incognito memory exactly once. */
+  private loadLastExitMemory(prefs: IPreferencesStore): void {
+    this.lastExitMode = parseLastProxyMode(prefs.getString(LAST_PROXY_MODE, ''));
+    this.lastExitNetworkKey = prefs.getString(LAST_PROXY_NETWORK_KEY, '');
+    CoreServices.logger.info(TAG, 'lastExit mode=' + this.lastExitMode.toString()
+      + ' networkKnown=' + (this.lastExitNetworkKey.length > 0 ? '1' : '0'));
+  }
+
+  /**
+   * Project the remembered mode onto the fail-closed gate policy.
+   * Returns false for UNKNOWN so legacy installs keep the old behavior.
+   */
+  private applyLastExitMode(): boolean {
+    const requirement: LastExitRequirement = resolveLastExitRequirement(this.lastExitMode);
+    if (!requirement.recognized) {
+      return false;
+    }
+    if (requirement.targetMode === ProxyMode.DIRECT) {
+      this.manualDirectIntent = true;
+      this.manualDirectNetworkKey = this.networkEnv.networkKey;
+      this.proxyRequired = false;
+      this.targetMode = ProxyMode.DIRECT;
+      return true;
+    }
+    // STANDARD / CHAINED: the user exited with the proxy ON in that exact
+    // mode, so acquisition is required and the projected mode is fixed.
+    this.manualDirectIntent = false;
+    this.manualDirectNetworkKey = '';
+    this.proxyRequired = requirement.required;
+    this.targetMode = requirement.targetMode;
+    return true;
+  }
+
+  /** Persist an explicit user mode choice plus the network it was made on. */
+  private async persistLastProxyMode(rawMode: string): Promise<void> {
+    if (rawMode.length === 0) {
+      return;
+    }
+    this.lastExitMode = parseLastProxyMode(rawMode);
+    this.lastExitNetworkKey = this.networkEnv.networkKey;
+    try {
+      const prefs: IPreferencesStore = CoreServices.prefs;
+      await prefs.putString(LAST_PROXY_MODE, rawMode);
+      await prefs.putString(LAST_PROXY_NETWORK_KEY, this.lastExitNetworkKey);
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'persist last proxy mode failed');
+    }
+  }
+
+  /** Persist the incognito/normal session memory ('1' / '0'). */
+  private async persistLastSessionIncognito(incognito: boolean): Promise<void> {
+    try {
+      await CoreServices.prefs.putString(LAST_SESSION_INCOGNITO,
+        serializeLastSessionIncognito(incognito));
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'persist incognito memory failed');
+    }
+  }
+
+  /** Clamp the silent-screen alive floor into the shipped 1..60 range. */
+  private clampMinAliveThreshold(value: number | undefined): number {
+    if (value === undefined || !Number.isFinite(value)) {
+      return MIN_ALIVE_AUTO_SCREEN_THRESHOLD;
+    }
+    return Math.max(1, Math.min(60, Math.floor(value)));
+  }
+
+  /** Push the filter's silent-screen policy into the live ProxyManager. */
+  private syncSilentScreenPolicy(config: NodeFilterConfig): void {
+    this.proxyManager.setAutoSilentScreenEnabled(config.autoSilentScreen !== false,
+      this.clampMinAliveThreshold(config.minAliveThreshold));
   }
 
   /** Recompute the gate projection from the live snapshot + policy. */
@@ -2044,7 +2223,22 @@ export class AppCoordinator {
       maxEwmaFail: this.readNumberOr(parsed.maxEwmaFail, defaults.maxEwmaFail),
       dwellSeconds: this.readNumberOr(parsed.dwellSeconds, defaults.dwellSeconds),
       replacePointDelta: this.readNumberOr(parsed.replacePointDelta, defaults.replacePointDelta),
-      replaceRatio: this.readNumberOr(parsed.replaceRatio, defaults.replaceRatio)
+      replaceRatio: this.readNumberOr(parsed.replaceRatio, defaults.replaceRatio),
+      // Iter 51 additive toggles. Missing / invalid fields resolve to the
+      // shipped defaults; the alive floor is clamped into 1..60 so a corrupt
+      // persisted value can never starve or storm the silent screen.
+      autoSilentScreen: this.readBoolOr(parsed.autoSilentScreen,
+        defaults.autoSilentScreen !== false),
+      minAliveThreshold: this.clampMinAliveThreshold(
+        this.readNumberOr(parsed.minAliveThreshold,
+          defaults.minAliveThreshold !== undefined
+            ? defaults.minAliveThreshold : MIN_ALIVE_AUTO_SCREEN_THRESHOLD)),
+      enableMultiVerify: this.readBoolOr(parsed.enableMultiVerify,
+        defaults.enableMultiVerify === true),
+      enableScoring: this.readBoolOr(parsed.enableScoring,
+        defaults.enableScoring === true),
+      enableAdvancedRules: this.readBoolOr(parsed.enableAdvancedRules,
+        defaults.enableAdvancedRules === true)
     };
     return config;
   }
@@ -2271,7 +2465,12 @@ export class AppCoordinator {
     for (let i = 0; i < rawNodes.length; i++) {
       candidates.push(enrichNodeMetadata(rawNodes[i], filter));
     }
-    const staticReport: StaticFilterReport = applyStaticFilters(candidates, filter);
+    // Iter 51: never collapse the chain-build input to zero. If the strict /
+    // user-explicit rules reject the whole pool, the relaxed fallback ladder
+    // keeps every non-metadata node so the candidate pool always has something
+    // to compose a 2-hop chain from.
+    const staticReport: StaticFilterReport =
+      applyStaticFiltersNeverEmpty(candidates, filter);
     // A user tap on a node outside the normal 60-slot pool sets a temporary
     // preferred transit. The static filter may have dropped that row, so add
     // it back explicitly; ChainBuilder then guarantees its 2-hop chain.
@@ -2722,6 +2921,9 @@ export class AppCoordinator {
       this.remountWebHost();
       this.setSwitchProgress(SwitchProgressStage.DONE, '账号切换完成', targetId);
       this.toast('已切换到 ' + target.name);
+      // Last-exit memory: the user is now on a NORMAL account, so a cold
+      // start must not silently jump back into incognito.
+      await this.persistLastSessionIncognito(false);
     } catch (err) {
       this.setSwitchProgress(SwitchProgressStage.FAILED,
         '账号切换失败：' + this.errText(err), targetId);
@@ -2804,6 +3006,9 @@ export class AppCoordinator {
       this.remountWebHost();
       this.setSwitchProgress(SwitchProgressStage.DONE, '无痕会话已开启', ephemeral.id);
       this.toast('无痕会话已开启');
+      // Last-exit memory: a cold start restores directly into a CLEAN
+      // incognito session (never silently back to a normal account).
+      await this.persistLastSessionIncognito(true);
     } catch (err) {
       this.setSwitchProgress(SwitchProgressStage.FAILED,
         '无痕会话失败：' + this.errText(err), 'incognito');
@@ -3058,6 +3263,13 @@ export class AppCoordinator {
       if (outcome.busy) {
         return proxyTransitionBusy();
       }
+      // Last-exit memory: the user explicitly turned the proxy ON in this
+      // mode. Persist it (and the network) so the next cold start restores
+      // exactly this mode instead of re-deriving one.
+      const runtimeMode: ProxyMode = this.proxyManager.getSnapshot().mode;
+      const effectiveMode: ProxyMode = runtimeMode === ProxyMode.DIRECT
+        ? this.targetMode : runtimeMode;
+      await this.persistLastProxyMode(serializeLastProxyMode(effectiveMode));
       this.refreshProxyData();
       this.syncProxyRequirementFromRuntime();
       this.refreshGateView();
@@ -3098,6 +3310,8 @@ export class AppCoordinator {
     this.manualDirectIntent = true;
     this.manualDirectNetworkKey = this.networkEnv.networkKey;
     this.proxyRequired = outcome.proxyRequired;
+    // Last-exit memory: an admitted 关闭代理 is an explicit DIRECT exit.
+    await this.persistLastProxyMode(serializeLastProxyMode(ProxyMode.DIRECT));
     this.syncProxyRequirementFromRuntime();
     this.refreshGateView();
     this.syncBackgroundKeeper(this.proxySnapshot.state);
@@ -3187,13 +3401,10 @@ export class AppCoordinator {
       this.toast('请先开启代理再测速');
       return;
     }
-    // P1-APP-2: in CHAINED mode only live-pool members are probeable. A row
-    // outside the pool is refused BEFORE any probe, so a meaningless -1 is
-    // never recorded (and mirrored onto an innocent plain row).
-    if (!isChainedProbeEligible(this.proxySnapshot.mode, this.chainedEligibleNames, nodeName)) {
-      this.toast('该节点不在当前 60 链式候选池中');
-      return;
-    }
+    // Iter 51: EVERY loaded node is freely probeable. ProxyManager.pingNode
+    // hot-admits an out-of-pool row as a real 2-hop chain with a
+    // zero-disconnect config reload, then falls back to the plain 1-hop proxy;
+    // a row outside the 60-slot pool is never refused unprobed.
     this.pingingNodeName = nodeName;
     this.publish();
     let delay: number = -1;
@@ -3207,6 +3418,27 @@ export class AppCoordinator {
     this.applyNodeDelay(nodeName, delay);
     this.publish();
     this.toast(delay > 0 ? nodeName + ' · ' + delay.toString() + 'ms' : '测速超时');
+  }
+
+  /**
+   * Iter 51: user-initiated silent pool screen (NodeExplorer empty-state
+   * `立即筛查测速`). One gentle bounded pass through ProxyManager; the UI
+   * refresh picks up every measured delay and the alive count.
+   */
+  triggerSilentPoolScreenNow(): void {
+    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+      this.toast('请先开启代理再筛查');
+      return;
+    }
+    this.proxyManager.triggerSilentPoolScreenNow().then((probes: number): void => {
+      this.refreshProxyData();
+      this.publish();
+      if (probes > 0) {
+        this.toast('已静默筛查 ' + probes.toString() + ' 个节点');
+      }
+    }).catch((err: Object): void => {
+      CoreServices.logger.warn(TAG, 'manual silent screen failed: ' + this.errText(err));
+    });
   }
 
   async batchPingVisibleNodes(): Promise<void> {
@@ -4006,6 +4238,49 @@ export class AppCoordinator {
     this.publish();
   }
 
+  /**
+   * Iter 51: update ONE optional screening/rules toggle on the draft. The
+   * SmartFilterPanel calls this for multi-verify / scoring / advanced rules;
+   * persistence still happens through saveFilterConfig() (保存偏好), exactly
+   * like every other draft field.
+   */
+  updateFilterToggle(key: string, enabled: boolean): void {
+    const next: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
+    if (key === 'enableMultiVerify') {
+      next.enableMultiVerify = enabled;
+    } else if (key === 'enableScoring') {
+      next.enableScoring = enabled;
+    } else if (key === 'enableAdvancedRules') {
+      next.enableAdvancedRules = enabled;
+    } else {
+      return;
+    }
+    this.filterDraft = next;
+    this.publish();
+  }
+
+  /**
+   * Iter 51: the auto-silent-screen switch is a live runtime policy, not just
+   * a draft field. Apply it to the manager IMMEDIATELY and persist it, so a
+   * toggle takes effect on the very next sticky tick instead of waiting for
+   * 保存偏好. The kernel is untouched (zero disconnect).
+   */
+  async setAutoSilentScreenEnabled(enabled: boolean): Promise<void> {
+    const draft: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
+    draft.autoSilentScreen = enabled;
+    this.filterDraft = draft;
+    const committed: NodeFilterConfig = this.cloneFilterConfig(this.filterConfig);
+    committed.autoSilentScreen = enabled;
+    this.filterConfig = committed;
+    this.syncSilentScreenPolicy(committed);
+    this.publish();
+    try {
+      await CoreServices.prefs.putString(FILTER_CONFIG_JSON, JSON.stringify(committed));
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'persist auto-silent toggle failed');
+    }
+  }
+
   async setChainEnabled(enabled: boolean): Promise<void> {
     const next: ChainAdvancedConfig = this.cloneChainConfig(this.chainConfig);
     next.enabled = enabled;
@@ -4126,6 +4401,10 @@ export class AppCoordinator {
         }
       }
       await settings.saveChainAdvanced(next);
+      // Last-exit memory: 链式代理开关 = an explicit CHAINED/STANDARD choice.
+      // Persisted with the config so a cold start restores it exactly, never
+      // flipping because a landing server happens to be saved.
+      await this.persistLastProxyMode(lastProxyModeForChainEnabled(next.enabled));
       // A newer save may already have projected its own (newer) draft while
       // this one ran: never regress the UI to the older config.
       if (!this.lifecycleQueue.isSupersededInLane(PROXY_LANE_CHAIN, seq)) {
@@ -4241,6 +4520,22 @@ export class AppCoordinator {
   // --------------------------------------------------------------------------
 
   /**
+   * Iter 51: the currently known-alive pool rows (positive measured delay).
+   * Passed to ScreeningPipeline as `previousVetted` so a sweep that finds no
+   * qualified node preserves the existing list instead of wiping it.
+   */
+  private collectPreviouslyVettedNodes(): Array<ProxyNode> {
+    const out: Array<ProxyNode> = [];
+    for (let i = 0; i < this.nodes.length; i++) {
+      const node: ProxyNode = this.nodes[i];
+      if (node.delayMs > 0) {
+        out.push(copyProxyNode(node));
+      }
+    }
+    return out;
+  }
+
+  /**
    * P1-APP-2: map live chain targets onto typed screening candidates.
    * Each candidate keeps its backing pool node's metadata (type / region /
    * airport) while carrying the chain name the kernel actually selects.
@@ -4264,7 +4559,7 @@ export class AppCoordinator {
     return out;
   }
 
-  async startSmartScreening(): Promise<void> {
+  async startSmartScreening(overrideConfig?: NodeFilterConfig): Promise<void> {
     if (this.screeningActive) {
       return;
     }
@@ -4274,6 +4569,17 @@ export class AppCoordinator {
       this.toast('请先开启代理再筛查');
       return;
     }
+    // Iter 51: screen the EXACT draft the user is looking at (including the
+    // multi-verify / scoring / advanced-rules toggles). A zero-arg caller
+    // (older wiring) falls back to the current draft.
+    const effectiveConfig: NodeFilterConfig = this.cloneFilterConfig(
+      overrideConfig !== undefined ? overrideConfig : this.filterDraft);
+    effectiveConfig.autoSilentScreen = effectiveConfig.autoSilentScreen !== false;
+    effectiveConfig.minAliveThreshold =
+      this.clampMinAliveThreshold(effectiveConfig.minAliveThreshold);
+    effectiveConfig.enableMultiVerify = effectiveConfig.enableMultiVerify === true;
+    effectiveConfig.enableScoring = effectiveConfig.enableScoring === true;
+    effectiveConfig.enableAdvancedRules = effectiveConfig.enableAdvancedRules === true;
     this.screeningActive = true;
     this.hasPendingScreeningResult = false;
     this.screeningReport = null;
@@ -4292,7 +4598,7 @@ export class AppCoordinator {
     const token: CancellationToken = new CancellationToken();
     this.screeningToken = token;
     const pipeline: ScreeningPipeline = new ScreeningPipeline(
-      this.filterConfig,
+      effectiveConfig,
       (name: string, url: string, timeoutMs: number): Promise<number> =>
         this.proxyManager.probeDelay(name, url, timeoutMs),
       token,
@@ -4304,7 +4610,9 @@ export class AppCoordinator {
       },
       SCREENING_SLOTS,
       DEFAULT_CONCURRENCY);
-    const previous: Array<ProxyNode> = [];
+    // Iter 51: a full 0-alive sweep must never erase the known-good list.
+    // Hand the pipeline the REAL currently-alive nodes as `previousVetted`.
+    const previous: Array<ProxyNode> = this.collectPreviouslyVettedNodes();
     try {
       // P1-APP-2: CHAINED mode screens the live landing-chain targets (the
       // real 2-hop routes), never the plain 1-hop subscription names.
@@ -4500,6 +4808,10 @@ export class AppCoordinator {
     try {
       await CoreServices.prefs.putString(FILTER_CONFIG_JSON, JSON.stringify(committed));
       this.filterConfig = committed;
+      // The auto-silent toggle takes effect as soon as the save commits; the
+      // screening engine reads the committed config, so no kernel restart is
+      // needed for this field alone.
+      this.syncSilentScreenPolicy(committed);
       if (this.disposed) {
         return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
       }

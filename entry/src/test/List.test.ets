@@ -31,6 +31,11 @@ import subscriptionsPoolCacheTest from './SubscriptionsPoolCache.test';
 import blanklessLoadingPolicyTest from './BlanklessLoadingPolicy.test';
 import startupTimingPolicyTest from './StartupTimingPolicy.test';
 import nodeListModelTest from './NodeListModel.test';
+import screeningAndFilterTogglesTest from './ScreeningAndFilterToggles.test';
+import silentPoolAndFreeSelectTest from './SilentPoolAndFreeSelect.test';
+import proxyLifecycleQueueTest from './ProxyLifecycleQueue.test';
+import accountSwitchCrashSafetyTest from './AccountSwitchCrashSafety.test';
+import lastExitModeMemoryTest from './LastExitModeMemory.test';
 
 export default function testsuite() {
   contractsSmokeTest();
@@ -65,4 +70,9 @@ export default function testsuite() {
   blanklessLoadingPolicyTest();
   startupTimingPolicyTest();
   nodeListModelTest();
+  screeningAndFilterTogglesTest();
+  silentPoolAndFreeSelectTest();
+  proxyLifecycleQueueTest();
+  accountSwitchCrashSafetyTest();
+  lastExitModeMemoryTest();
 }
