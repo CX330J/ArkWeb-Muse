@@ -567,14 +567,52 @@ export struct StatusPill {
 // Toggle row: label + hint on the left, switch on the right
 // ---------------------------------------------------------------------------
 
-/** Toggle row: label/hint column + right-aligned switch. */
+/**
+ * Toggle row: label/hint column + right-aligned switch.
+ *
+ * Interaction hardening (dead-click fixes):
+ *   - The switch renders from a LOCAL mirror (`localOn`) that flips on the tap
+ *     frame, so the visual never waits for the host echo.
+ *   - The old `if (on === this.isOn) return;` guard compared the native event
+ *     against the LAGGING @Prop, which silently swallowed a rapid second tap
+ *     (tap ON, then tap OFF before the host echoed: `false === false` →
+ *     dropped). The mirror comparison only suppresses true programmatic
+ *     echoes.
+ *   - The whole label block is tappable as well, so a long label is a large
+ *     target instead of only the compact 20vp switch.
+ */
 @Component
 export struct ToggleRow {
   @Prop label: string = '';
   @Prop hint: string = '';
-  @Prop isOn: boolean = false;
+  @Prop @Watch('onIsOnPropChanged') isOn: boolean = false;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onToggle: (on: boolean) => void = () => {};
+
+  /** Frame-0 mirror of the switch; host prop changes adopt into it. */
+  @State private localOn: boolean = false;
+
+  aboutToAppear(): void {
+    this.localOn = this.isOn;
+  }
+
+  /** Host echo / rejection arrived → adopt it as the new truth. */
+  private onIsOnPropChanged(): void {
+    this.localOn = this.isOn;
+  }
+
+  /**
+   * Single apply path for both the label tap and the native switch. A
+   * programmatic `isOn` echo lands here with `on === localOn` and is ignored;
+   * a real user flip always differs from the mirror.
+   */
+  private applyToggle(on: boolean): void {
+    if (on === this.localOn) {
+      return;
+    }
+    this.localOn = on;
+    this.onToggle(on);
+  }
 
   build() {
     Row() {
@@ -591,8 +629,12 @@ export struct ToggleRow {
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
+      // The label is the bigger target; it flips the same mirror as the
+      // switch, so no tap can fall into a dead zone.
+      .onClick(() => this.applyToggle(!this.localOn))
+      .accessibilityText(this.label + (this.localOn ? '，当前开启' : '，当前关闭'))
 
-      Toggle({ type: ToggleType.Switch, isOn: this.isOn })
+      Toggle({ type: ToggleType.Switch, isOn: this.localOn })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         // The switch track is compact; the tap band reaches 36vp.
         .responseRegion({
@@ -601,13 +643,10 @@ export struct ToggleRow {
           width: '100%',
           height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
         })
-        .accessibilityText(this.label + (this.isOn ? '，当前开启' : '，当前关闭'))
+        .accessibilityText(this.label + (this.localOn ? '，当前开启' : '，当前关闭'))
         .onChange((on: boolean) => {
           // Programmatic prop echoes must never re-fire the host callback.
-          if (on === this.isOn) {
-            return;
-          }
-          this.onToggle(on);
+          this.applyToggle(on);
         })
     }
     .width('100%')
