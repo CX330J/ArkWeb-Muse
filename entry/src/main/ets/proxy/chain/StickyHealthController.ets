@@ -1199,6 +1199,17 @@ export class StickyHealthController {
   }
 
   /**
+   * Record a CHAIN-ONLY probe sample (silent pool screening / background
+   * candidate probes): the node history + EWMA are updated, but the shared
+   * front-host reputation is left untouched. A 2-hop chain failure is not
+   * proof that the shared airport front is bad — the same attribution
+   * protection the fast-boot race uses.
+   */
+  recordChainProbe(nodeName: string, delayMs: number): void {
+    this.recordProbeWithHostPolicy(nodeName, delayMs, false);
+  }
+
+  /**
    * `recordProbe` with control over the shared front-host EWMA.
    *
    * `penaliseHost === false` is the 1-hop/2-hop attribution protection: the

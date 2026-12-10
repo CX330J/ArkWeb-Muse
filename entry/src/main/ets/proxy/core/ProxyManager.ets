@@ -1639,6 +1639,284 @@ export function resolveChainedSelectionTarget(requestedNode: string,
   return '';
 }
 
+// --------------------------------------------------------------------------
+// silent low-concurrency pool screening (iter51)
+// --------------------------------------------------------------------------
+
+/**
+ * Confirmed-alive floor that triggers the silent background pool screen.
+ *
+ * The runtime must always keep at least this many VERIFIED-alive nodes in the
+ * live pool; below it, `stickyTick()` (and the staggered post-boot warm-up)
+ * run a gentle 204 screening pass until the floor is restored or every
+ * candidate of the cycle has been probed.
+ */
+export const MIN_ALIVE_AUTO_SCREEN_THRESHOLD: number = 10;
+/**
+ * HARD cap on probes issued in parallel by ONE silent screening pass.
+ * Foreground passes use at most 2, background passes exactly 1, so a depleted
+ * pool can never turn into a probe storm that starves the live route.
+ */
+export const SILENT_SCREEN_MAX_CONCURRENCY: number = 2;
+/** Per-probe budget for silent screening (real 2-hop dial + TLS wall clock). */
+const SILENT_SCREEN_PROBE_TIMEOUT_MS: number = PROBE_TIMEOUT_MS;
+/** Minimum gap between two automatic silent screening passes (ms). */
+export const SILENT_SCREEN_MIN_GAP_MS: number = 1500;
+/** Delay before the first staggered post-boot warm-up pass (ms). */
+export const POST_BOOT_SILENT_WARMUP_DELAY_MS: number = 1800;
+/** Gap between staggered post-boot warm-up passes (ms). */
+export const POST_BOOT_SILENT_WARMUP_INTERVAL_MS: number = 2500;
+/** Max staggered post-boot warm-up passes per boot cycle. */
+export const POST_BOOT_SILENT_WARMUP_MAX_PASSES: number = 4;
+/**
+ * Max freshly admitted replacement chains probed in ONE silent pass. The
+ * remaining new members are picked up by the next pass through the normal
+ * unprobed-first ordering, so a 12-chain replenish never stretches one
+ * heartbeat into a minute-long probe round.
+ */
+const SILENT_SCREEN_REPLENISH_PROBE_MAX: number = 4;
+/**
+ * Cooldown before an EXHAUSTED screening cycle may start over (ms). Without
+ * it a pool whose every candidate is confirmed dead would be re-probed on
+ * every heartbeat forever; a manual `triggerSilentPoolScreenNow()` bypasses it.
+ */
+export const SILENT_SCREEN_CYCLE_RESTART_MS: number = 5 * 60 * 1000;
+
+/**
+ * Pure: whether the confirmed-alive count is below the auto-screen floor.
+ * Non-finite inputs fail closed (no screening) so a malformed counter can
+ * never launch a probe pass.
+ */
+export function isSilentScreenBelowThreshold(aliveCount: number,
+  threshold: number = MIN_ALIVE_AUTO_SCREEN_THRESHOLD): boolean {
+  if (!Number.isFinite(aliveCount) || !Number.isFinite(threshold)) {
+    return false;
+  }
+  const floor: number = Math.max(1, Math.floor(threshold));
+  return aliveCount < floor;
+}
+
+/**
+ * Pure: how many probes ONE silent screening pass may issue.
+ * Foreground ≤ `SILENT_SCREEN_MAX_CONCURRENCY` (2), background exactly 1, and
+ * never more than the remaining candidate count.
+ */
+export function silentScreenBatchSize(candidateCount: number, background: boolean,
+  maxConcurrency: number = SILENT_SCREEN_MAX_CONCURRENCY): number {
+  if (!Number.isFinite(candidateCount) || candidateCount <= 0) {
+    return 0;
+  }
+  const requested: number = Number.isFinite(maxConcurrency)
+    ? Math.floor(maxConcurrency) : SILENT_SCREEN_MAX_CONCURRENCY;
+  const cap: number = background
+    ? 1 : Math.max(1, Math.min(SILENT_SCREEN_MAX_CONCURRENCY, requested));
+  return Math.min(Math.floor(candidateCount), cap);
+}
+
+/**
+ * Pure: OFFLINE safety gate for silent screening. A transport handoff
+ * (Wi-Fi <-> cellular, tunnel, airplane mode) makes every probe fail for
+ * reasons unrelated to the nodes, so a pass must never run while either the
+ * device or the sticky controller reports offline — otherwise it would record
+ * false timeouts and quarantine healthy chains.
+ */
+export function shouldSkipSilentScreenForOffline(networkOffline: boolean,
+  stickyOffline: boolean): boolean {
+  return networkOffline || stickyOffline;
+}
+
+/**
+ * Pure: silent screening order — never-probed candidates first (they are the
+ * only ones that can grow the alive count), then confirmed-dead (0), then
+ * already-alive samples last. Candidates probed in the current cycle are
+ * skipped entirely so one cycle never re-probes the same node.
+ */
+export function orderSilentScreenCandidates(candidates: Array<string>,
+  measured: Map<string, number>, exclude: Set<string>): Array<string> {
+  const unprobed: Array<string> = [];
+  const dead: Array<string> = [];
+  const alive: Array<string> = [];
+  const seen: Set<string> = new Set<string>();
+  for (let i = 0; i < candidates.length; i++) {
+    const name: string = candidates[i];
+    if (name.length === 0 || seen.has(name) || exclude.has(name) ||
+      isBuiltinProxyName(name)) {
+      continue;
+    }
+    seen.add(name);
+    const delay: number | undefined = measured.get(name);
+    if (delay === undefined) {
+      unprobed.push(name);
+    } else if (delay > 0) {
+      alive.push(name);
+    } else {
+      dead.push(name);
+    }
+  }
+  return unprobed.concat(dead, alive);
+}
+
+/**
+ * Pure: confirmed-alive members of a live CHAINED pool. A member counts when
+ * its chain name, its 1-hop transit name, or its plain pool-node mirror has a
+ * positive measured delay — the exact resolution used by
+ * `inspectChainedPoolHealth()`.
+ */
+export function countAliveChainMembers(members: Array<string>,
+  measured: Map<string, number>, indexes: NodeLookupIndexes): number {
+  let alive: number = 0;
+  const seen: Set<string> = new Set<string>();
+  for (let i = 0; i < members.length; i++) {
+    const member: string = members[i];
+    if (member.length === 0 || seen.has(member)) {
+      continue;
+    }
+    seen.add(member);
+    const front: string = resolveTransitNameForChain(member);
+    const node: ProxyNode | undefined = resolveFrontNodeForCandidate(member,
+      indexes.byName, indexes.byAirportLabel, indexes.byLabel);
+    let delay: number | undefined = measured.get(member);
+    if (delay === undefined && front.length > 0) {
+      delay = measured.get(front);
+    }
+    if (delay === undefined && node !== undefined) {
+      delay = measured.get(node.name);
+    }
+    if (delay !== undefined && delay > 0) {
+      alive++;
+    }
+  }
+  return alive;
+}
+
+/** Pure: confirmed-alive real nodes of a STANDARD loaded pool (delay > 0). */
+export function countAliveLoadedNodes(nodes: Array<ProxyNode>,
+  measured: Map<string, number>): number {
+  let alive: number = 0;
+  const seen: Set<string> = new Set<string>();
+  for (let i = 0; i < nodes.length; i++) {
+    const node: ProxyNode = nodes[i];
+    if (node.name.length === 0 || seen.has(node.name) ||
+      isBuiltinProxyName(node.name) || isInfoOrJunkNode(node)) {
+      continue;
+    }
+    seen.add(node.name);
+    const delay: number | undefined = measured.get(node.name);
+    if (delay !== undefined && delay > 0) {
+      alive++;
+    }
+  }
+  return alive;
+}
+
+/**
+ * Pure: CHAINED silent-screen top-up decision. A depleted pool is topped up
+ * only when confirmed-dead slots can actually be replaced by a fresh spare;
+ * an unprobed-but-not-dead pool is screened instead (never churned).
+ */
+export function shouldTopUpChainedPoolForSilentScreen(aliveCount: number,
+  threshold: number, unusedSpareCount: number): boolean {
+  if (!Number.isFinite(unusedSpareCount) || unusedSpareCount <= 0) {
+    return false;
+  }
+  return isSilentScreenBelowThreshold(aliveCount, threshold);
+}
+
+/**
+ * Canonical loaded-node name for a requested row (exact match first, then a
+ * YAML-Unicode-decoded match). '' when the name is not in the loaded pool.
+ * Pure so the tap/ping resolution paths share ONE definition.
+ */
+export function resolveLoadedNodeName(requested: string,
+  nodes: Array<ProxyNode>): string {
+  if (requested.length === 0) {
+    return '';
+  }
+  for (let i = 0; i < nodes.length; i++) {
+    if (nodes[i].name === requested) {
+      return nodes[i].name;
+    }
+  }
+  const decoded: string = decodeYamlUnicodeEscapes(requested);
+  for (let i = 0; i < nodes.length; i++) {
+    if (decodeYamlUnicodeEscapes(nodes[i].name) === decoded) {
+      return nodes[i].name;
+    }
+  }
+  return '';
+}
+
+/**
+ * Resolution plan for `pingNode()` on a CHAINED plain row OUTSIDE the live
+ * 60-slot `自动容灾优选` pool. Out-of-pool rows are NEVER refused unprobed:
+ *
+ *  - `chainName` non-empty: a strict 2-hop chain is already live (or was
+ *    admitted earlier in this session) and is probed directly;
+ *  - `needsAdmission === true`: the node is a loaded pool node whose 2-hop
+ *    chain must first be hot-admitted with a zero-disconnect config reload;
+ *  - `plainProbeName` non-empty: the plain 1-hop proxy is emitted verbatim in
+ *    `proxies:` and can be probed cleanly as the fallback (a real sample is
+ *    always better than a refused `-1`).
+ *
+ * A name that is not in the loaded pool at all yields an empty plan; the
+ * caller still probes the raw name once so the controller can answer (or
+ * 404) instead of the manager inventing an unprobed failure.
+ */
+export interface OutOfPoolProbePlan {
+  chainName: string;
+  needsAdmission: boolean;
+  plainProbeName: string;
+}
+
+export function planOutOfPoolProbe(requestedName: string,
+  fallbackMembers: Array<string>, loadedNodes: Array<ProxyNode>,
+  landingName: string, admittedChainName: string = ''): OutOfPoolProbePlan {
+  const none: OutOfPoolProbePlan = {
+    chainName: '',
+    needsAdmission: false,
+    plainProbeName: ''
+  };
+  if (requestedName.length === 0) {
+    return none;
+  }
+  // Canonical plain-row name (tolerates YAML-Unicode renaming) so the 1-hop
+  // fallback probes the EXACT proxy emitted in `proxies:`.
+  const canonical: string = resolveLoadedNodeName(requestedName, loadedNodes);
+  const plainProbe: string = canonical.length > 0 ? canonical : requestedName;
+  // 1. A chain admitted by an earlier ping for this same plain node.
+  if (admittedChainName.length > 0 && isStrictLandingChainName(admittedChainName) &&
+    fallbackMembers.indexOf(admittedChainName) >= 0) {
+    const admitted: OutOfPoolProbePlan = {
+      chainName: admittedChainName,
+      needsAdmission: false,
+      plainProbeName: plainProbe
+    };
+    return admitted;
+  }
+  // 2. The live pool already carries this row's strict 2-hop chain.
+  const resolved: string = resolveChainedSelectionTarget(requestedName, fallbackMembers,
+    loadedNodes, landingName);
+  if (resolved.length > 0 && isStrictLandingChainName(resolved)) {
+    const live: OutOfPoolProbePlan = {
+      chainName: resolved,
+      needsAdmission: false,
+      plainProbeName: plainProbe
+    };
+    return live;
+  }
+  // 3. Outside the pool: a LOADED node can be minted into a 2-hop chain with
+  //    a temporary preferred transit; an unknown name cannot.
+  if (canonical.length === 0) {
+    return none;
+  }
+  const admit: OutOfPoolProbePlan = {
+    chainName: '',
+    needsAdmission: true,
+    plainProbeName: canonical
+  };
+  return admit;
+}
+
 /**
  * P2-18: resolve an explicit preferred PLAIN pool node to its minted strict
  * 2-hop landing chain inside a boot candidate pool.
@@ -1928,6 +2206,34 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private preferredChainNode: string = '';
 
+  // ---- silent low-concurrency pool screening (iter51) ----
+  /** Master switch for automatic silent screening (default ON). */
+  private autoSilentScreenEnabled: boolean = true;
+  /** Confirmed-alive floor that triggers a silent screening pass. */
+  private autoSilentScreenMinAlive: number = MIN_ALIVE_AUTO_SCREEN_THRESHOLD;
+  /** Single-flight guard: one silent screening pass at a time. */
+  private silentScreenRunning: boolean = false;
+  /** Last automatic silent screening pass start (anti-storm anchor). */
+  private lastSilentScreenAt: number = 0;
+  /** Candidates already probed in the CURRENT screening cycle. */
+  private silentScreenCycleProbed: Set<string> = new Set<string>();
+  /** Signature of the candidate pool the current cycle screens. */
+  private silentScreenCycleSignature: string = '';
+  /** When the current cycle exhausted every candidate (0 = not exhausted). */
+  private silentScreenCycleDoneAt: number = 0;
+  /** Pending staggered post-boot warm-up timer id (-1 = none). */
+  private postBootWarmupTimerId: number = -1;
+  /** Post-boot warm-up passes already run this boot cycle. */
+  private postBootWarmupPass: number = 0;
+  /**
+   * Zero-disconnect ping admission: plain out-of-pool node -> the strict 2-hop
+   * chain minted for it by a hot reload. Cleared implicitly: a stale entry is
+   * ignored whenever the chain is no longer a live fallback member.
+   */
+  private probeAdmittedChains: Map<string, string> = new Map<string, string>();
+  /** Single-flight guard for one zero-disconnect probe admission reload. */
+  private probeAdmissionRunning: boolean = false;
+
   constructor(logger: ILogger | null) {
     this.logger = logger;
   }
@@ -2016,6 +2322,7 @@ export class ProxyManagerImpl implements IProxyManager {
   shutdown(): void {
     this.stopStickyHeartbeat();
     this.clearPostBootPoolReplenish();
+    this.clearPostBootSilentWarmup();
     this.stopNetworkWatcher();
     this.listeners.splice(0, this.listeners.length);
     // P0-2: the shell/page is being torn down; the on-disk config (controller
@@ -2195,6 +2502,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.stopStickyHeartbeat();
     // A pending post-boot self-heal must not outlive the kernel it heals.
     this.clearPostBootPoolReplenish();
+    this.clearPostBootSilentWarmup();
     // Invalidate any in-flight start/auto-select pass before tearing down.
     this.lifecycleGeneration++;
     // Generation-guarded stale `finally` blocks will not clear this; reset it
@@ -2257,6 +2565,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.busy = true;
     // The old kernel is about to die: stop probing before the restart.
     this.stopStickyHeartbeat();
+    this.clearPostBootSilentWarmup();
     // Invalidate any in-flight background auto-select from the old kernel.
     this.lifecycleGeneration++;
     // Reset the in-flight marker for the new lifecycle; the stale pass cannot
@@ -2471,8 +2780,9 @@ export class ProxyManagerImpl implements IProxyManager {
             // 2-hop landing chain, NEVER a plain 1-hop node.
             const canonical: string = this.findLoadedNodeName(node);
             if (canonical.length === 0) {
-              // Not loaded at all: keep the concrete resolve error.
-              return false;
+              // Not loaded at all: a concrete, actionable error — never the
+              // vague "不在 60 候选池" refusal for a node the pool does hold.
+              return this.rejectSelection('节点不在当前订阅池中: ' + node);
             }
             this.preferredChainNode = canonical;
             preferredSelection = canonical;
@@ -2523,6 +2833,15 @@ export class ProxyManagerImpl implements IProxyManager {
             // drop it — a historical tap must not keep pinning an extra slot
             // into every future chain build until a mode switch.
             this.preferredChainNode = '';
+          }
+          // Keep the live pool snapshot in sync with the (rebuilt) kernel so
+          // `getLiveAliveNodeCount()` and the silent screen see the chain that
+          // was just admitted/selected. One localhost read, never a rebuild.
+          const liveMembers: Array<string> = filterLandingChainCandidates(
+            await this.fetchGroupMembers(GROUP_FALLBACK));
+          if (liveMembers.length > 0) {
+            this.liveChainMembers = liveMembers.slice();
+            this.applyStickyTopologyIfChanged(liveMembers);
           }
         } else {
           // STANDARD: the remembered activeGroup can be stale after a mode
@@ -2760,6 +3079,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return false;
     }
     this.stopStickyHeartbeat();
+    this.clearPostBootSilentWarmup();
     // Invalidate any in-flight background auto-select from the old kernel.
     this.lifecycleGeneration++;
     this.autoSelecting = false;
@@ -2818,6 +3138,8 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     const fallbackMembers: Array<string> = fallbackRead.members;
     if (fallbackMembers.length === 0) {
+      // A genuinely empty pool (successful read): the live snapshot is stale.
+      this.liveChainMembers = [];
       this.lastError = '链式候选池不可用，无法切换节点';
       this.snapshot.lastError = this.lastError;
       this.logWarn(this.lastError);
@@ -2909,22 +3231,8 @@ export class ProxyManagerImpl implements IProxyManager {
    * then YAML-Unicode-decoded match). '' when the node is not in the pool.
    */
   private findLoadedNodeName(requested: string): string {
-    if (requested.length === 0) {
-      return '';
-    }
-    const nodes: Array<ProxyNode> = this.getLoadedNodes();
-    for (let i = 0; i < nodes.length; i++) {
-      if (nodes[i].name === requested) {
-        return nodes[i].name;
-      }
-    }
-    const decoded: string = decodeYamlUnicodeEscapes(requested);
-    for (let i = 0; i < nodes.length; i++) {
-      if (decodeYamlUnicodeEscapes(nodes[i].name) === decoded) {
-        return nodes[i].name;
-      }
-    }
-    return '';
+    // Shared pure resolver: exact match, then a YAML-Unicode-decoded match.
+    return resolveLoadedNodeName(requested, this.getLoadedNodes());
   }
 
   /**
@@ -2966,9 +3274,15 @@ export class ProxyManagerImpl implements IProxyManager {
    * Rebuild the live chained config so `preferredChainNode` is emitted as a
    * real 2-hop landing chain, then let the caller select it.
    *
-   * The kernel restart is fail-closed: the ArkWeb override stays pointed at
-   * the local mixed port while `verifiedExitReady` is false, exactly like
-   * restartIfRunning(). The caller owns `busy` (selectNode already holds it).
+   * ZERO-DISCONNECT FIRST (iter51): the rebuild is applied with
+   * `PUT /configs?force=false`, which swaps the proxy/group set WITHOUT
+   * touching established sockets, and `hotReloadConfig()` re-asserts the
+   * previously verified leaf afterwards. The old unconditional kernel restart
+   * dropped every live stream just to add one pool slot. A failed build /
+   * rejected reload still falls back to the fail-closed verified restart, so
+   * the runtime never ends up on an unverified route.
+   *
+   * The caller owns `busy` (selectNode already holds it).
    */
   private async rebuildChainedConfigForPreferredNode(): Promise<boolean> {
     if (this.state !== ProxyRuntimeState.RUNNING) {
@@ -2976,7 +3290,43 @@ export class ProxyManagerImpl implements IProxyManager {
       // node from getPreferredChainNode().
       return true;
     }
-    return this.restartLiveConfigForSelection('正在重建链式候选池…');
+    const generation: number = this.lifecycleGeneration;
+    try {
+      const cfg: ActiveConfigResult = await this.buildActiveConfig(false);
+      if (!cfg.ok) {
+        this.logWarn('preferred rebuild: config build failed; falling back to a verified restart');
+        return this.restartLiveConfigForSelection('正在重建链式候选池…');
+      }
+      if (generation !== this.lifecycleGeneration ||
+        this.state !== ProxyRuntimeState.RUNNING) {
+        return false;
+      }
+      // ZERO-DISCONNECT hot reload. The active chain is still a pool member
+      // (ChainBuilder pins a healthy champion), so it is re-asserted by
+      // hotReloadConfig() and no live connection is dropped.
+      const reloaded: boolean = await this.hotReloadConfig(cfg.configPath);
+      if (generation !== this.lifecycleGeneration ||
+        this.state !== ProxyRuntimeState.RUNNING) {
+        return false;
+      }
+      if (!reloaded) {
+        this.logWarn('preferred rebuild: hot reload rejected; falling back to a verified restart');
+        return this.restartLiveConfigForSelection('正在重建链式候选池…');
+      }
+      this.lastPoolSignature = cfg.signature;
+      const members: Array<string> = filterLandingChainCandidates(
+        await this.fetchGroupMembers(GROUP_FALLBACK));
+      if (members.length > 0) {
+        this.liveChainMembers = members.slice();
+        this.applyStickyTopologyIfChanged(members);
+      }
+      this.publish(ProxyRuntimeState.RUNNING);
+      this.logInfo('preferred rebuild: zero-disconnect hot reload applied');
+      return true;
+    } catch (err) {
+      this.logWarn('preferred rebuild failed: ' + this.errText(err));
+      return this.restartLiveConfigForSelection('正在重建链式候选池…');
+    }
   }
 
   /**
@@ -3038,15 +3388,46 @@ export class ProxyManagerImpl implements IProxyManager {
       groupReadOk = fallbackRead.ok;
       if (groupReadOk) {
         const fallbackMembers: Array<string> = fallbackRead.members;
-        const chainName: string = resolveChainedSelectionTarget(name, fallbackMembers,
-          this.getLoadedNodes(), this.chainLandingName());
-        const parsedChain: StructuredNodeName | null = chainName.length > 0
-          ? parseChainNameParts(chainName) : null;
-        if (parsedChain !== null && parsedChain.role === 'landing' && chainName !== name) {
+        if (fallbackMembers.length > 0) {
+          // Keep the live 60-chain snapshot fresh for `getLiveAliveNodeCount`
+          // and the silent screening pass.
+          const liveMembers: Array<string> = filterLandingChainCandidates(fallbackMembers);
+          if (liveMembers.length > 0) {
+            this.liveChainMembers = liveMembers.slice();
+          }
+        }
+        // FREE OUT-OF-POOL PROBE: a plain row outside the 60-slot pool is
+        // NEVER refused unprobed. The plan prefers the REAL 2-hop chain (live
+        // or hot-admitted with a zero-disconnect reload), then falls back to
+        // the plain 1-hop proxy ConfigBuilder emits verbatim in `proxies:`.
+        const admitted: string | undefined = this.probeAdmittedChains.get(name);
+        const plan: OutOfPoolProbePlan = planOutOfPoolProbe(name, fallbackMembers,
+          this.getLoadedNodes(), this.chainLandingName(),
+          admitted !== undefined ? admitted : '');
+        let chainName: string = plan.chainName;
+        if (chainName.length === 0 && plan.needsAdmission) {
+          chainName = await this.admitOutOfPoolChainForProbe(plan.plainProbeName);
+        }
+        if (chainName.length > 0 && isStrictLandingChainName(chainName)) {
           delay = await this.probeDelay(chainName);
           measuredName = chainName;
           probed = true;
+        } else {
+          // Clean 1-hop fallback (or an unknown name the controller will
+          // answer/404): issue a REAL probe so the row is never silently
+          // reported as an unprobed `-1`.
+          const plainProbe: string = plan.plainProbeName.length > 0
+            ? plan.plainProbeName : name;
+          delay = await this.probeDelay(plainProbe);
+          measuredName = plainProbe;
+          probed = true;
         }
+      } else {
+        // The live chain pool could not be READ (transient controller error),
+        // but the plain 1-hop proxy is still emitted verbatim in `proxies:`,
+        // so a REAL probe is still possible — never refuse the row unprobed.
+        delay = await this.probeDelay(name);
+        probed = true;
       }
     } else {
       delay = await this.probeDelay(name);
@@ -3077,9 +3458,407 @@ export class ProxyManagerImpl implements IProxyManager {
     return delay > 0 ? delay : -1;
   }
 
+  /**
+   * Hot-admit a loaded out-of-pool plain node as a REAL 2-hop landing chain
+   * for `pingNode()` — ZERO DISCONNECT.
+   *
+   * The one-shot `preferredChainNode` pin makes `ChainBuilder` mint the node
+   * as a strict `<landing> | <airport> | <label>` chain, then
+   * `hotReloadConfig()` (`PUT /configs?force=false`) swaps the config in
+   * without touching established sockets and re-asserts the live leaf. The
+   * freshly minted chain is resolved and cached so repeated pings of the same
+   * row never reload the kernel twice.
+   *
+   * Fail closed: any build/reload/resolve failure restores the previous pin
+   * and returns '' — the caller then probes the plain 1-hop proxy instead of
+   * reporting an unprobed failure.
+   */
+  private async admitOutOfPoolChainForProbe(canonical: string): Promise<string> {
+    if (canonical.length === 0 || this.state !== ProxyRuntimeState.RUNNING ||
+      this.mode !== ProxyMode.CHAINED) {
+      return '';
+    }
+    // NOTE: the per-session admission cache is validated by
+    // `planOutOfPoolProbe()` against the LIVE fallback members before the
+    // caller ever reaches this method, so a cache hit is only used while the
+    // chain is still a real pool member. Reaching this method therefore means
+    // the chain must be (re)minted.
+    if (this.busy || this.autoSelecting || this.replenishingPool ||
+      this.probeAdmissionRunning || this.silentScreenRunning ||
+      this.isNetworkOffline()) {
+      return '';
+    }
+    this.probeAdmissionRunning = true;
+    this.busy = true;
+    const generation: number = this.lifecycleGeneration;
+    const previousPin: string = this.preferredChainNode;
+    try {
+      this.preferredChainNode = canonical;
+      const cfg: ActiveConfigResult = await this.buildActiveConfig(false);
+      if (!cfg.ok) {
+        if (this.preferredChainNode === canonical) {
+          this.preferredChainNode = previousPin;
+        }
+        return '';
+      }
+      if (generation !== this.lifecycleGeneration ||
+        this.state !== ProxyRuntimeState.RUNNING) {
+        return '';
+      }
+      // ZERO-DISCONNECT: a hot reload keeps every established stream alive.
+      // It also re-asserts the previously verified leaf after the group
+      // rebuild, so the live route is never silently moved to an unverified
+      // index-0 member.
+      const reloaded: boolean = await this.hotReloadConfig(cfg.configPath);
+      if (!reloaded) {
+        if (this.preferredChainNode === canonical) {
+          this.preferredChainNode = previousPin;
+        }
+        return '';
+      }
+      if (generation !== this.lifecycleGeneration ||
+        this.state !== ProxyRuntimeState.RUNNING) {
+        return '';
+      }
+      this.lastPoolSignature = cfg.signature;
+      const members: Array<string> = filterLandingChainCandidates(
+        await this.fetchGroupMembers(GROUP_FALLBACK));
+      if (members.length > 0) {
+        this.liveChainMembers = members.slice();
+        this.applyStickyTopologyIfChanged(members);
+      }
+      const chainName: string = resolveChainedSelectionTarget(canonical, members,
+        this.getLoadedNodes(), this.chainLandingName());
+      if (chainName.length > 0 && isStrictLandingChainName(chainName)) {
+        this.probeAdmittedChains.set(canonical, chainName);
+        // One-shot pin (P2-09 contract): the chain is live in the kernel NOW,
+        // so the pin must not keep displacing a pool slot in every future
+        // build. Repeated pings reuse the cache while the chain stays live.
+        if (this.preferredChainNode === canonical) {
+          this.preferredChainNode = '';
+        }
+        this.publish(ProxyRuntimeState.RUNNING);
+        this.logInfo('ping: admitted out-of-pool node as a 2-hop chain (zero-disconnect)');
+        return chainName;
+      }
+      // The reload did not mint the chain: drop the temporary pin so future
+      // builds are not perturbed by a failed probe admission.
+      if (this.preferredChainNode === canonical) {
+        this.preferredChainNode = previousPin;
+      }
+      return '';
+    } catch (err) {
+      this.logWarn('ping admission failed: ' + this.errText(err));
+      if (this.preferredChainNode === canonical) {
+        this.preferredChainNode = previousPin;
+      }
+      return '';
+    } finally {
+      this.probeAdmissionRunning = false;
+      this.busy = false;
+      this.schedulePendingLifecycleDrain();
+    }
+  }
+
   /** True while a bounded probe-and-select pass owns the kernel. */
   isAutoSelecting(): boolean {
     return this.autoSelecting;
+  }
+
+  // --------------------------------------------------------------------------
+  // silent low-concurrency pool screening (iter51)
+  // --------------------------------------------------------------------------
+
+  /**
+   * Enable/disable the automatic silent pool screen and optionally override
+   * the confirmed-alive floor (`minAliveThreshold`, clamped to >= 1).
+   * Disabling also cancels a pending staggered post-boot warm-up; the running
+   * kernel and the live route are never touched.
+   */
+  setAutoSilentScreenEnabled(enabled: boolean, minAliveThreshold?: number): void {
+    this.autoSilentScreenEnabled = enabled;
+    if (minAliveThreshold !== undefined && Number.isFinite(minAliveThreshold)) {
+      this.autoSilentScreenMinAlive = Math.max(1, Math.floor(minAliveThreshold));
+    }
+    if (!enabled) {
+      this.clearPostBootSilentWarmup();
+    }
+    this.logInfo('silent pool screen ' + (enabled ? 'enabled' : 'disabled') +
+      ' threshold=' + this.autoSilentScreenMinAlive.toString());
+  }
+
+  /** True when automatic silent screening is currently allowed. */
+  isAutoSilentScreenEnabled(): boolean {
+    return this.autoSilentScreenEnabled;
+  }
+
+  /**
+   * Confirmed-alive count of the LIVE pool (positive measured delay only):
+   *  - CHAINED: strict landing-chain members of `自动容灾优选`; 0 while the
+   *    live pool is still unknown (the next screening pass refreshes it);
+   *  - STANDARD: real loaded pool nodes.
+   * Synchronous and side-effect free so the UI and the trigger can call it
+   * from any snapshot publish.
+   */
+  getLiveAliveNodeCount(): number {
+    const measured: Map<string, number> = this.getMeasuredDelays();
+    if (this.mode === ProxyMode.CHAINED) {
+      if (this.liveChainMembers.length === 0) {
+        return 0;
+      }
+      return countAliveChainMembers(this.liveChainMembers, measured,
+        buildNodeLookupIndexes(this.getLoadedNodes()));
+    }
+    return countAliveLoadedNodes(this.getLoadedNodes(), measured);
+  }
+
+  /**
+   * Manual/opportunistic entry point for ONE gentle silent screening pass.
+   * Respects the single-flight guard, the running/offline guards and the
+   * concurrency cap; bypasses the automatic inter-pass cooldown.
+   * Returns the number of probe samples actually recorded (0 = skipped).
+   */
+  async triggerSilentPoolScreenNow(): Promise<number> {
+    return this.maybeRunSilentPoolScreen('manual', true);
+  }
+
+  /**
+   * One silent screening pass. Never probes while the runtime is busy, while
+   * another pass owns the screen, while the device is offline (a transport
+   * handoff would produce false timeouts), or when the confirmed-alive floor
+   * is already met.
+   *
+   * CHAINED: tops the pool up from unused spares when confirmed-dead slots
+   * exist, then probes the newly admitted chains and any unprobed/stale pool
+   * member; STANDARD: probes unprobed/stale loaded nodes. Every result is
+   * mirrored into `measuredDelays` (the node list paints immediately) and into
+   * the sticky reputation (chain-only host policy) so proactive promotion can
+   * use it, and the pass publishes once at the end.
+   */
+  private async maybeRunSilentPoolScreen(source: string,
+    manual: boolean = false): Promise<number> {
+    if (!this.autoSilentScreenEnabled && !manual) {
+      return 0;
+    }
+    if (this.state !== ProxyRuntimeState.RUNNING) {
+      return 0;
+    }
+    if (this.busy || this.autoSelecting || this.replenishingPool ||
+      this.silentScreenRunning || this.probeAdmissionRunning) {
+      return 0;
+    }
+    if (shouldSkipSilentScreenForOffline(this.isNetworkOffline(),
+      this.stickyHealth.isNetworkOffline())) {
+      this.logInfo('silent pool screen skipped: network offline');
+      return 0;
+    }
+    const now: number = Date.now();
+    if (!manual && now - this.lastSilentScreenAt < SILENT_SCREEN_MIN_GAP_MS) {
+      return 0;
+    }
+    if (!manual && this.silentScreenCycleDoneAt > 0 &&
+      now - this.silentScreenCycleDoneAt < SILENT_SCREEN_CYCLE_RESTART_MS) {
+      return 0;
+    }
+    this.silentScreenRunning = true;
+    this.lastSilentScreenAt = now;
+    const generation: number = this.lifecycleGeneration;
+    try {
+      let probes: number = 0;
+      if (this.mode === ProxyMode.CHAINED) {
+        probes = await this.silentScreenChainedPass(generation);
+      } else if (this.mode === ProxyMode.STANDARD) {
+        probes = await this.silentScreenStandardPass(generation);
+      }
+      if (probes > 0) {
+        this.publish(ProxyRuntimeState.RUNNING);
+        this.logInfo('silent pool screen (' + source + '): probed=' +
+          probes.toString() + ' alive=' + this.getLiveAliveNodeCount().toString() +
+          '/' + this.autoSilentScreenMinAlive.toString() + ' fg=' +
+          (this.appForeground ? '1' : '0'));
+      }
+      return probes;
+    } catch (err) {
+      this.logWarn('silent pool screen failed: ' + this.errText(err));
+      return 0;
+    } finally {
+      this.silentScreenRunning = false;
+    }
+  }
+
+  /**
+   * CHAINED silent screening pass: refresh the live chain pool, top it up
+   * when confirmed-dead slots can be replaced, then probe the newest/unprobed
+   * chains at ≤2 concurrency (1 in background).
+   */
+  private async silentScreenChainedPass(generation: number): Promise<number> {
+    const read: GroupMembersFetchResult =
+      await this.fetchGroupMembersDetailed(GROUP_FALLBACK);
+    if (generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING) {
+      return 0;
+    }
+    if (!read.ok) {
+      // Transient controller read failure: retry on the next tick. Never
+      // invent a timeout for a pool that could not be read.
+      return 0;
+    }
+    const members: Array<string> = filterLandingChainCandidates(read.members);
+    if (members.length > 0) {
+      this.liveChainMembers = members.slice();
+      this.applyStickyTopologyIfChanged(members);
+    }
+    this.prepareSilentScreenCycle(members.join('\n'));
+    const belowFloor: boolean = isSilentScreenBelowThreshold(
+      this.getLiveAliveNodeCount(), this.autoSilentScreenMinAlive);
+    // Top up depleted slots FIRST (single-flight + anti-loop cooldown live in
+    // replenishDepletedChainedPool). Two independent triggers converge here:
+    //  - the iter51 alive floor (`alive < 10`), and
+    //  - the existing chained-pool depletion policy (dead slots / shrunken
+    //    pool), so a pool that lost slots is refilled even while >= 10 alive.
+    // Only a pass that actually admitted new chains probes them immediately;
+    // otherwise the unprobed/stale members of the current pool are screened.
+    const health: ChainedPoolHealth | null = await this.inspectChainedPoolHealth();
+    if (generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING) {
+      return 0;
+    }
+    let policyDepleted: boolean = false;
+    if (health !== null && health.unusedSpareCount > 0) {
+      const configuredTarget: number = this.settings !== null
+        ? this.settings.getCached().chainAdvanced.fallbackPoolSize : 0;
+      const poolTarget: number = configuredTarget > 0
+        ? configuredTarget : DEFAULT_CANDIDATE_POOL_SIZE;
+      policyDepleted = shouldReplenishChainedPool(this.mode, poolTarget,
+        members.length, health.aliveCount, health.deadCount, health.unusedSpareCount);
+    }
+    let wantTopUp: boolean = false;
+    if (health !== null) {
+      if (belowFloor) {
+        wantTopUp = shouldTopUpChainedPoolForSilentScreen(health.aliveCount,
+          this.autoSilentScreenMinAlive, health.unusedSpareCount);
+      } else {
+        wantTopUp = policyDepleted && health.unusedSpareCount > 0;
+      }
+    }
+    if (wantTopUp && health !== null) {
+      const replenish: PoolReplenishResult = await this.replenishDepletedChainedPool();
+      if (generation !== this.lifecycleGeneration ||
+        this.state !== ProxyRuntimeState.RUNNING) {
+        return 0;
+      }
+      if (replenish.replenished && replenish.newlyAddedChains.length > 0) {
+        const fresh: Array<string> = replenish.newlyAddedChains.length >
+          SILENT_SCREEN_REPLENISH_PROBE_MAX
+          ? replenish.newlyAddedChains.slice(0, SILENT_SCREEN_REPLENISH_PROBE_MAX)
+          : replenish.newlyAddedChains;
+        return await this.probeSilentCandidates(fresh, generation, true);
+      }
+    }
+    if (!belowFloor) {
+      // The alive floor is met and the pool policy did not need a rebuild.
+      this.resetSilentScreenCycle();
+      return 0;
+    }
+    const ordered: Array<string> = orderSilentScreenCandidates(members,
+      this.getMeasuredDelays(), this.silentScreenCycleProbed);
+    const batch: number = silentScreenBatchSize(ordered.length, !this.appForeground);
+    if (batch === 0) {
+      this.markSilentScreenCycleDone();
+      return 0;
+    }
+    return await this.probeSilentCandidates(ordered.slice(0, batch), generation, true);
+  }
+
+  /**
+   * STANDARD silent screening pass: probe unprobed/stale loaded nodes at ≤2
+   * concurrency (1 in background) until the alive floor is restored or every
+   * candidate of the cycle has been probed.
+   */
+  private async silentScreenStandardPass(generation: number): Promise<number> {
+    const candidates: Array<string> =
+      prioritizeAutoSelectNodes(this.getLoadedNodes(), AUTO_PROBE_MAX_CANDIDATES);
+    if (candidates.length === 0) {
+      return 0;
+    }
+    this.prepareSilentScreenCycle(candidates.join('\n'));
+    if (!isSilentScreenBelowThreshold(this.getLiveAliveNodeCount(),
+      this.autoSilentScreenMinAlive)) {
+      this.resetSilentScreenCycle();
+      return 0;
+    }
+    const ordered: Array<string> = orderSilentScreenCandidates(candidates,
+      this.getMeasuredDelays(), this.silentScreenCycleProbed);
+    const batch: number = silentScreenBatchSize(ordered.length, !this.appForeground);
+    if (batch === 0) {
+      this.markSilentScreenCycleDone();
+      return 0;
+    }
+    return await this.probeSilentCandidates(ordered.slice(0, batch), generation, false);
+  }
+
+  /**
+   * Probe the given candidates with the LOW-TRAFFIC 204 endpoint at the
+   * silent-screen concurrency cap, record every verdict (UI + sticky
+   * reputation), and never record a controller-offline sentinel as a node
+   * failure.
+   */
+  private async probeSilentCandidates(candidates: Array<string>, generation: number,
+    chainProbes: boolean): Promise<number> {
+    if (candidates.length === 0) {
+      return 0;
+    }
+    const concurrency: number = this.appForeground ? SILENT_SCREEN_MAX_CONCURRENCY : 1;
+    const probeFn = (name: string): Promise<number> =>
+      this.probeDelay(name, FALLBACK_PROBE_URL, SILENT_SCREEN_PROBE_TIMEOUT_MS);
+    const outcomes: Array<NodeProbeOutcome> =
+      await probeConcurrently(candidates, probeFn, concurrency);
+    if (generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING) {
+      return 0;
+    }
+    let recorded: number = 0;
+    for (let i = 0; i < outcomes.length; i++) {
+      const nodeName: string = outcomes[i].name;
+      const delay: number = outcomes[i].delay;
+      this.silentScreenCycleProbed.add(nodeName);
+      if (delay === STICKY_PROBE_OFFLINE) {
+        // Controller-offline is not a node verdict: never record a fake
+        // timeout for a probe that never ran.
+        continue;
+      }
+      this.recordMeasuredDelay(nodeName, delay);
+      if (chainProbes) {
+        // Chain-only reputation update: a 2-hop failure must not poison the
+        // shared front-host EWMA of a healthy airport.
+        this.stickyHealth.recordChainProbe(nodeName, delay);
+      } else {
+        this.stickyHealth.recordProbe(nodeName, delay);
+      }
+      recorded++;
+    }
+    return recorded;
+  }
+
+  /** Reset the screening cycle when the candidate pool actually changed. */
+  private prepareSilentScreenCycle(signature: string): void {
+    if (signature !== this.silentScreenCycleSignature) {
+      this.silentScreenCycleSignature = signature;
+      this.silentScreenCycleProbed = new Set<string>();
+      this.silentScreenCycleDoneAt = 0;
+    }
+  }
+
+  /** The alive floor was restored: the next depletion starts a fresh cycle. */
+  private resetSilentScreenCycle(): void {
+    this.silentScreenCycleProbed = new Set<string>();
+    this.silentScreenCycleSignature = '';
+    this.silentScreenCycleDoneAt = 0;
+  }
+
+  /** Every candidate of this cycle was screened: pause before starting over. */
+  private markSilentScreenCycleDone(): void {
+    this.silentScreenCycleDoneAt = Date.now();
   }
 
   /**
@@ -4198,6 +4977,8 @@ export class ProxyManagerImpl implements IProxyManager {
     // A failed start must never leave a plan from an older kernel config
     // behind for the next verified race.
     this.bootPlanCache = null;
+    // A warm-up from a previous boot cycle must never probe the new kernel.
+    this.clearPostBootSilentWarmup();
     // D2-5: no verified pass has run yet in this boot cycle.
     this.lastAutoSelectHadCandidates = false;
     this.lastAutoSelectPlanFetchFailed = false;
@@ -4470,6 +5251,8 @@ export class ProxyManagerImpl implements IProxyManager {
         // (The pipelined path schedules the SAME check from its background
         // verification once the remembered route is confirmed alive.)
         this.schedulePostBootPoolReplenish(generation);
+        // Gentle staggered <10-alive pool warm-up after the gate opened.
+        this.schedulePostBootSilentWarmup(generation);
       }
       return { ok: true };
     }
@@ -4520,6 +5303,66 @@ export class ProxyManagerImpl implements IProxyManager {
       clearTimeout(this.postBootReplenishTimerId);
       this.postBootReplenishTimerId = -1;
     }
+  }
+
+  /**
+   * Gentle STAGGERED post-boot warm-up (iter51).
+   *
+   * The verified boot race opens the ArkWeb gate as soon as ONE route is
+   * proven, which routinely leaves the rest of the pool unprobed. Once the
+   * gate is open and the first page load has its TLS handshake, a few
+   * low-concurrency 204 passes quietly fill the pool latencies (≤2 probes per
+   * pass, 2.5 s apart, at most 4 passes). It stops immediately when the
+   * confirmed-alive floor is restored or the boot cycle ends, so it can never
+   * compete with the live route or turn into a probe storm.
+   */
+  private schedulePostBootSilentWarmup(generation: number): void {
+    if (!this.autoSilentScreenEnabled) {
+      return;
+    }
+    if (this.mode !== ProxyMode.CHAINED && this.mode !== ProxyMode.STANDARD) {
+      return;
+    }
+    this.clearPostBootSilentWarmup();
+    this.postBootWarmupPass = 0;
+    this.armPostBootSilentWarmup(generation, POST_BOOT_SILENT_WARMUP_DELAY_MS);
+  }
+
+  /** Arm the next staggered warm-up pass (generation/state guarded). */
+  private armPostBootSilentWarmup(generation: number, delayMs: number): void {
+    this.postBootWarmupTimerId = setTimeout((): void => {
+      this.postBootWarmupTimerId = -1;
+      if (generation !== this.lifecycleGeneration ||
+        this.state !== ProxyRuntimeState.RUNNING) {
+        return;
+      }
+      this.maybeRunSilentPoolScreen('post-boot').then((probes: number): void => {
+        if (generation !== this.lifecycleGeneration ||
+          this.state !== ProxyRuntimeState.RUNNING) {
+          return;
+        }
+        this.postBootWarmupPass++;
+        if (this.postBootWarmupPass >= POST_BOOT_SILENT_WARMUP_MAX_PASSES) {
+          return;
+        }
+        if (!isSilentScreenBelowThreshold(this.getLiveAliveNodeCount(),
+          this.autoSilentScreenMinAlive)) {
+          return;
+        }
+        this.armPostBootSilentWarmup(generation, POST_BOOT_SILENT_WARMUP_INTERVAL_MS);
+      }).catch((err: Object): void => {
+        this.logWarn('post-boot silent warm-up failed: ' + this.errText(err));
+      });
+    }, delayMs);
+  }
+
+  /** Cancel a pending staggered warm-up (disable / restart / teardown). */
+  private clearPostBootSilentWarmup(): void {
+    if (this.postBootWarmupTimerId !== -1) {
+      clearTimeout(this.postBootWarmupTimerId);
+      this.postBootWarmupTimerId = -1;
+    }
+    this.postBootWarmupPass = 0;
   }
 
   /**
@@ -4782,6 +5625,7 @@ export class ProxyManagerImpl implements IProxyManager {
         this.bootPlanCache = null;
         this.publish(ProxyRuntimeState.RUNNING);
         this.schedulePostBootPoolReplenish(generation);
+        this.schedulePostBootSilentWarmup(generation);
         // Numeric-only marker: never a node name, URL or secret.
         this.logInfo('pipelined bg slot0 ok delay=' + delay.toString() +
           'ms wall=' + probeWallMs.toString() + 'ms');
@@ -4813,6 +5657,7 @@ export class ProxyManagerImpl implements IProxyManager {
         // The gate is OPEN on a freshly VERIFIED route: self-heal the dead
         // pool slots the race just confirmed, exactly like the sync path.
         this.schedulePostBootPoolReplenish(generation);
+        this.schedulePostBootSilentWarmup(generation);
         return;
       }
       // Every candidate failed (genuine outage / dead exit): fail closed NOW.
@@ -5774,7 +6619,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const generation: number = this.lifecycleGeneration;
     try {
       if (this.state !== ProxyRuntimeState.RUNNING || this.busy || this.autoSelecting ||
-        this.replenishingPool) {
+        this.replenishingPool || this.probeAdmissionRunning) {
         return;
       }
       // P1-PROXY-4: re-read the LIVE leaf before probing. A manual tap, a
@@ -5843,6 +6688,19 @@ export class ProxyManagerImpl implements IProxyManager {
         // Light listener notification so the node list picks up fresh latencies.
         if (updated) {
           this.publish(ProxyRuntimeState.RUNNING);
+        }
+      }
+      // SILENT <10-ALIVE SCREEN (iter51): when the confirmed-alive pool drops
+      // below the floor, run a gentle ≤2-concurrency 204 screening pass
+      // (CHAINED tops the pool up first when dead slots can be replaced).
+      // It runs AFTER this tick's active/failover probes (never concurrently)
+      // and is skipped on a switch tick so the fresh route can settle; the
+      // pass's own floor check makes a healthy full pool a no-op.
+      if (!decision.switched && !proactiveSwitched) {
+        await this.maybeRunSilentPoolScreen('sticky-tick');
+        if (generation !== this.lifecycleGeneration ||
+          this.state !== ProxyRuntimeState.RUNNING) {
+          return;
         }
       }
       this.persistStickyState(decision.switched || proactiveSwitched);
