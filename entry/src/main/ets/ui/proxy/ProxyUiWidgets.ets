@@ -665,6 +665,8 @@ export struct ToggleRow {
     .width('100%')
     .padding({ top: 4, bottom: 4 })
     .constraintSize({ minHeight: 40 })
+    // Label block and switch share one optical center line.
+    .alignItems(VerticalAlign.Center)
   }
 }
 
@@ -831,6 +833,8 @@ export struct NumberFieldRow {
     .width('100%')
     .padding({ top: 4, bottom: 4 })
     .constraintSize({ minHeight: 40 })
+    // Label block and numeric input share one optical center line.
+    .alignItems(VerticalAlign.Center)
   }
 }
 
@@ -882,6 +886,7 @@ export struct WeightSliderRow {
           .fontWeight(FontWeight.Medium)
       }
       .width('100%')
+      .alignItems(VerticalAlign.Center)
 
       Slider({
         value: this.dragValue,

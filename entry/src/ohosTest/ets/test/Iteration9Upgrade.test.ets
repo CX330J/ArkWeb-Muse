@@ -6,8 +6,9 @@
  *    the full CN / EN / IATA city alias vocabulary;
  *  - NodeListModel 3-state delay partition (alive / 未测速 / 超时), effective
  *    region fallback, alias search and 仅看可用 hiding both dead states;
- *  - StickyHealthController.applyAutoSchedule: cooldown + proactive gate,
- *    with the emergency 3-round failover still armed;
+ *  - StickyHealthController.applyAutoSchedule: cooldown + strict fixed-IP
+ *    master gate (自动切换 OFF blocks BOTH proactive upgrade and failover
+ *    while the active node keeps being probed);
  *  - ProxyManagerImpl.updateAutoSchedule persistence + clamping (no kernel);
  *  - formatHopAttributionDetail for all four actionable verdicts.
  */
@@ -50,7 +51,9 @@ import {
 import {
   NodeTopologyMeta,
   PoolTier,
+  STICKY_ACTION_ACTIVE_FAILING,
   STICKY_ACTION_FAILOVER_SWITCHED,
+  STICKY_ACTION_KEEP,
   STICKY_ACTION_SKIPPED,
   STICKY_PROBE_FAIL,
   StickyHealthController,
@@ -424,11 +427,12 @@ export default function iteration9UpgradeTest() {
       expect(clampAutoSwitchCooldownSec(9999)).assertEqual(3600);
     });
 
-    it('stickyApplyAutoScheduleGatesProactiveKeepsEmergency', 0, async () => {
+    it('stickyAutoSwitchOffBlocksProactiveAndFailover', 0, async () => {
       const clock = new FakeClock(2000000);
       const controller: StickyHealthController = controllerAt(clock);
       controller.applyAutoSchedule(20, 300, false);
       expect(controller.isProactiveEnabled()).assertFalse();
+      expect(controller.isAutoSwitchEnabled()).assertFalse();
       expect(controller.getSwitchCooldownSec()).assertEqual(300);
       expect(controller.getProactiveCooldownSec()).assertEqual(300);
 
@@ -445,12 +449,33 @@ export default function iteration9UpgradeTest() {
       expect(skipped.action).assertEqual(STICKY_ACTION_SKIPPED);
       expect(recorder.calls.length).assertEqual(0);
 
-      // Emergency dead-node failover is NOT gated by the proactive flag.
+      // The fixed node is STILL probed every heartbeat: live latency/status
+      // keeps updating even though no switch may happen.
+      const healthy: StickyTickDecision =
+        await controller.tickActiveHealth(proactiveProbe, switchFnOf(recorder));
+      expect(healthy.action).assertEqual(STICKY_ACTION_KEEP);
+      expect(healthy.delayMs).assertEqual(100);
+      expect(recorder.calls.length).assertEqual(0);
+
+      // 自动切换 OFF = strict fixed IP: even 3+ consecutive dead rounds NEVER
+      // fail over to another node.
       clock.advance(60);
       const probe = probeFrom((name: string): number =>
         name === 'a' ? STICKY_PROBE_FAIL : 100);
       await controller.tickActiveHealth(probe, switchFnOf(recorder));
       await controller.tickActiveHealth(probe, switchFnOf(recorder));
+      const held: StickyTickDecision =
+        await controller.tickActiveHealth(probe, switchFnOf(recorder));
+      expect(held.action).assertEqual(STICKY_ACTION_ACTIVE_FAILING);
+      expect(held.switched).assertFalse();
+      expect(held.delayMs).assertEqual(STICKY_PROBE_FAIL);
+      expect(controller.getActiveNode()).assertEqual('a');
+      expect(recorder.calls.length).assertEqual(0);
+
+      // Toggling 自动切换 back ON restores the emergency failover path.
+      controller.applyAutoSchedule(20, 300, true);
+      expect(controller.isAutoSwitchEnabled()).assertTrue();
+      clock.advance(60);
       const failover: StickyTickDecision =
         await controller.tickActiveHealth(probe, switchFnOf(recorder));
       expect(failover.action).assertEqual(STICKY_ACTION_FAILOVER_SWITCHED);

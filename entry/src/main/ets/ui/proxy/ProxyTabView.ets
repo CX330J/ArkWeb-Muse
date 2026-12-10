@@ -350,7 +350,8 @@ export function autoSchedulePresetLabel(seconds: number): string {
 
 /**
  * One-line status for the collapsed 自动优选巡检 card.
- * `仅故障切换` when proactive switching is off (emergency failover stays on).
+ * `固定当前节点与 IP` when the 自动切换 switch is OFF: the runtime keeps the
+ * user's chosen route strictly fixed (no proactive upgrade AND no failover).
  */
 function autoScheduleLongLabel(seconds: number): string {
   if (seconds < 60) {
@@ -362,10 +363,17 @@ function autoScheduleLongLabel(seconds: number): string {
 export function autoScheduleStatusText(probeIntervalSec: number, switchCooldownSec: number,
   autoSwitchEnabled: boolean): string {
   if (!autoSwitchEnabled) {
-    return '仅故障切换';
+    return '固定当前节点与 IP';
   }
   return '每 ' + autoScheduleLongLabel(probeIntervalSec) + '测速 · '
     + autoScheduleLongLabel(switchCooldownSec) + '切换冷却';
+}
+
+/** Concise helper caption under the 自动切换 switch (strict fixed-IP copy). */
+export function autoSwitchCaption(autoSwitchEnabled: boolean): string {
+  return autoSwitchEnabled
+    ? '延迟过高或断线时自动优选切换'
+    : '已关闭自动切换，严格固定当前节点与 IP';
 }
 
 @Component
@@ -530,6 +538,8 @@ export struct ProxyTabView {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       .width('100%')
+      // Status pill (dot + label) and the mode badge share one center line.
+      .alignItems(VerticalAlign.Center)
 
       // Active exit node (CHAINED never renders a 直连 fallback). Display-only
       // strip: the CN ROM paints a raw 🇹🇼 pair as a blank gap, so composite
@@ -865,7 +875,7 @@ export struct ProxyTabView {
       if (this.scheduleExpanded) {
         Column({ space: 8 }) {
           ToggleRow({
-            label: '自动择优切换',
+            label: '自动切换',
             isOn: this.autoSwitchEnabled,
             onToggle: (on: boolean) => {
               if (on === this.autoSwitchEnabled) {
@@ -875,6 +885,16 @@ export struct ProxyTabView {
                 this.autoSwitchCooldownSec, on);
             }
           })
+
+          // Reassurance caption: OFF = strict fixed node/IP (no proactive
+          // upgrade, no failover jump); ON = automatic preferred switching.
+          Text(autoSwitchCaption(this.autoSwitchEnabled))
+            // Status description tier (11fp caption).
+            .fontSize(FONT_CAPTION)
+            .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+            .maxLines(2)
+            .width('100%')
+            .accessibilityText(autoSwitchCaption(this.autoSwitchEnabled))
 
           Column({ space: 5 }) {
             Text('自动测速间隔')

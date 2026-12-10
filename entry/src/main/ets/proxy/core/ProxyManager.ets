@@ -6254,6 +6254,27 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
+   * STRICT FIXED IP (`自动切换` OFF): the node a cold start must try to keep.
+   *
+   * Precedence mirrors `bootFrontLoadName`: the probe-verified route of the
+   * previous session first (resolved across a landing-prefix rename), then
+   * the live selected leaf. Only a node that is actually present in the
+   * freshly built pool qualifies — a vanished node is ignored and the normal
+   * verified race runs instead (a dead route can never freeze the boot).
+   * The caller re-probes this name; it is never trusted without a fresh
+   * answer.
+   */
+  private resolveFixedBootNode(plan: AutoSelectPlan): string {
+    const remembered: string = resolveLastGoodInPool(
+      this.stickyHealth.getLastGoodNode(), plan.candidates);
+    if (remembered.length > 0) {
+      return remembered;
+    }
+    const live: string = this.snapshot.activeNode;
+    return live.length > 0 && plan.candidates.indexOf(live) >= 0 ? live : '';
+  }
+
+  /**
    * Fast verified probe-and-select engine (Stage 1 of the two-stage boot).
    *
    * `stickyHealth.selectInitialBestFast` races a bounded wave of candidates
@@ -6341,10 +6362,23 @@ export class ProxyManagerImpl implements IProxyManager {
       // plain pool row.
       let preferredName: string = '';
       let preferredDelay: number = -1;
+      /**
+       * True when the preferred route is the STRICT-FIXED remembered/selected
+       * node (自动切换 OFF), not an explicit pending tap. Only changes the log
+       * line; the verified route wins over the race either way.
+       */
+      let fixedBoot: boolean = false;
       if (initial) {
         preferredName = this.mode === ProxyMode.CHAINED
           ? this.preferredBootChainName(plan)
           : this.preferredBootPlainNode(plan);
+        if (preferredName.length === 0 && !this.autoSwitchEnabled) {
+          // STRICT FIXED IP: with 自动切换 OFF the user's remembered/selected
+          // route must survive a cold start. It is still re-verified with a
+          // fresh probe (never trusted blindly) and only wins when it answers.
+          preferredName = this.resolveFixedBootNode(plan);
+          fixedBoot = preferredName.length > 0;
+        }
         if (preferredName.length > 0) {
           preferredDelay = await this.probeDelay(preferredName, PRIMARY_PROBE_URL,
             probeTimeoutMs);
@@ -6410,7 +6444,9 @@ export class ProxyManagerImpl implements IProxyManager {
         bestName = preferredName;
         bestDelay = preferredDelay;
         this.stickyHealth.observeActive(bestName, this.tierForName(bestName));
-        this.logInfo('auto-select startup honours the pending preferred node');
+        this.logInfo(fixedBoot
+          ? 'auto-select startup keeps the fixed node (自动切换 OFF)'
+          : 'auto-select startup honours the pending preferred node');
       }
       if (bestName.length === 0) {
         return false;

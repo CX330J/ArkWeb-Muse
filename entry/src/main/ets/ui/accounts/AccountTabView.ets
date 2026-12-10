@@ -533,9 +533,16 @@ export struct AccountTabView {
   }
 
   /**
-   * Fixed compact bottom action bar (38vp buttons + safe bottom padding):
-   * ＋ 新建账号 (primary) / 无痕浏览 / 指纹自检. Pinned below the scrolling
-   * list so the primary actions are always within thumb reach.
+   * Fixed bottom action bar: ＋ 新建账号 (primary) / 无痕浏览 / 指纹自检.
+   *
+   * All three buttons share ONE morphology — 40vp height, 10vp radius,
+   * 12fp medium label, icon + text in a centered `Row({ space: 4 })` — inside
+   * a single balanced 3-column equal-width row. 新建账号 carries the primary
+   * accent tint; the other two use the same subtle elevated surface with a
+   * hairline border.
+   *
+   * The 32vp bottom padding keeps the whole bar safely ABOVE the gesture
+   * home indicator ("小白条"), so no button ever overlaps the system pill.
    */
   @Builder
   private bottomActionBar() {
@@ -545,64 +552,109 @@ export struct AccountTabView {
         .strokeWidth(CARD_BORDER)
         .color(this.palette().border)
 
-      Row({ space: SPACE_SM }) {
-        Button('＋ 新建账号')
-          .fontSize(FONT_BODY_SM)
-          .fontWeight(WEIGHT_SEMI)
-          .fontColor('#FFFFFF')
-          // White on the dark-mode accent `#3B82F6` is only ~3.7:1; the
-          // AA-safe `#2563EB` step keeps the label >= 4.5:1 in both modes.
-          .backgroundColor(activePillBackground(this.isDark))
-          .height(38)
-          .borderRadius(RADIUS_MD)
-          .layoutWeight(1)
-          .padding({ left: 0, right: 0 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .onClick(() => {
-            // NOT routed through dispatchAccountIntent: creating an account is
-            // deliberately allowed on consecutive taps (the same-frame guard
-            // in handleCreateProfile is enough), and the switch-stage guard
-            // inside it already refuses to create on top of a running switch.
-            this.handleCreateProfile();
-          })
-          .accessibilityText('新建独立美区账号')
+      Row({ space: 8 }) {
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
+          Row({ space: 4 }) {
+            Text('＋')
+              // Icon glyph rides the same 12fp control tier as the label.
+              .fontSize(FONT_CONTROL)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor('#FFFFFF')
+              .maxLines(1)
+            Text('新建账号')
+              .fontSize(FONT_CONTROL)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor('#FFFFFF')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(VerticalAlign.Center)
+          .justifyContent(FlexAlign.Center)
+        }
+        // White on the dark-mode accent `#3B82F6` is only ~3.7:1; the
+        // AA-safe `#2563EB` step keeps the label >= 4.5:1 in both modes.
+        .backgroundColor(activePillBackground(this.isDark))
+        .height(40)
+        .borderRadius(10)
+        .layoutWeight(1)
+        .padding({ left: 0, right: 0 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .onClick(() => {
+          // NOT routed through dispatchAccountIntent: creating an account is
+          // deliberately allowed on consecutive taps (the same-frame guard
+          // in handleCreateProfile is enough), and the switch-stage guard
+          // inside it already refuses to create on top of a running switch.
+          this.handleCreateProfile();
+        })
+        .accessibilityText('新建独立美区账号')
 
-        Button('无痕浏览')
-          .fontSize(FONT_BODY_SM)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(this.palette().textPrimary)
-          .backgroundColor(this.palette().bgElevated)
-          .height(38)
-          .borderRadius(RADIUS_MD)
-          .layoutWeight(1)
-          .padding({ left: 0, right: 0 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .border({ width: CARD_BORDER, color: this.palette().border })
-          .onClick(() => {
-            this.dispatchAccountIntent('__incognito__', (): void => {
-              this.onOpenIncognito();
-            });
-          })
-          .accessibilityText('打开无痕会话')
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
+          Row({ space: 4 }) {
+            Text('◎')
+              // Icon glyph rides the same 12fp control tier as the label.
+              .fontSize(FONT_CONTROL)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(this.palette().textPrimary)
+              .maxLines(1)
+            Text('无痕浏览')
+              .fontSize(FONT_CONTROL)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(this.palette().textPrimary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(VerticalAlign.Center)
+          .justifyContent(FlexAlign.Center)
+        }
+        .backgroundColor(this.palette().bgElevated)
+        .height(40)
+        .borderRadius(10)
+        .layoutWeight(1)
+        .padding({ left: 0, right: 0 })
+        .border({ width: CARD_BORDER, color: this.palette().border })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .onClick(() => {
+          this.dispatchAccountIntent('__incognito__', (): void => {
+            this.onOpenIncognito();
+          });
+        })
+        .accessibilityText('打开无痕会话')
 
-        Button('指纹自检')
-          .fontSize(FONT_BODY_SM)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(this.palette().textPrimary)
-          .backgroundColor(this.palette().bgElevated)
-          .height(38)
-          .borderRadius(RADIUS_MD)
-          .layoutWeight(1)
-          .padding({ left: 0, right: 0 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .border({ width: CARD_BORDER, color: this.palette().border })
-          .onClick(() => {
-            this.onOpenSelfTest();
-          })
-          .accessibilityText('打开指纹自检页')
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
+          Row({ space: 4 }) {
+            Text('✓')
+              // Icon glyph rides the same 12fp control tier as the label.
+              .fontSize(FONT_CONTROL)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(this.palette().textPrimary)
+              .maxLines(1)
+            Text('指纹自检')
+              .fontSize(FONT_CONTROL)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(this.palette().textPrimary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(VerticalAlign.Center)
+          .justifyContent(FlexAlign.Center)
+        }
+        .backgroundColor(this.palette().bgElevated)
+        .height(40)
+        .borderRadius(10)
+        .layoutWeight(1)
+        .padding({ left: 0, right: 0 })
+        .border({ width: CARD_BORDER, color: this.palette().border })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .onClick(() => {
+          this.onOpenSelfTest();
+        })
+        .accessibilityText('打开指纹自检页')
       }
       .width('100%')
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_SM, bottom: SPACE_MD })
+      // Vertical centering keeps every icon/label pair on one optical line.
+      .alignItems(VerticalAlign.Center)
+      // 32vp bottom clearance: the bar sits fully above the home indicator.
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_SM, bottom: 32 })
     }
     .width('100%')
     .backgroundColor(this.palette().bgPage)

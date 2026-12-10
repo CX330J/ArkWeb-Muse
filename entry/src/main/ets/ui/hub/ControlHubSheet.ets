@@ -531,24 +531,33 @@ export struct ControlHubSheet {
     .accessibilityText('发现新版本 ' + this.updateTagName() + '，点击查看更新内容')
   }
 
+  /**
+   * Live enabled state for one update action. Read INSIDE the @Builder body
+   * (never passed by value) so the 检查/重新检查 pill repaints the moment the
+   * in-flight check settles instead of freezing its first-render opacity.
+   */
+  private updateActionEnabled(action: UpdateAction): boolean {
+    return action === UpdateAction.CHECK ? !this.isUpdateChecking() : true;
+  }
+
   /** Compact pill action; `action` selects the callback (see UpdateAction). */
   @Builder
-  private updateActionButton(labelText: string, primary: boolean, enabled: boolean,
-    action: UpdateAction) {
+  private updateActionButton(labelText: string, primary: boolean, action: UpdateAction) {
     Text(labelText)
       .fontSize(FONT_CONTROL)
       .fontWeight(WEIGHT_SEMI)
       .fontColor(primary ? '#FFFFFF'
-        : (enabled ? this.palette().textPrimary : this.palette().textMuted))
+        : (this.updateActionEnabled(action) ? this.palette().textPrimary
+          : this.palette().textMuted))
       .textAlign(TextAlign.Center)
       .height(34)
       .padding({ left: SPACE_MD, right: SPACE_MD })
       .borderRadius(17)
       .backgroundColor(primary ? this.palette().accentSolid : this.palette().bgElevated)
-      .opacity(enabled ? 1 : 0.45)
+      .opacity(this.updateActionEnabled(action) ? 1 : 0.45)
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => {
-        if (!enabled) {
+        if (!this.updateActionEnabled(action)) {
           return;
         }
         if (action === UpdateAction.CHECK) {
@@ -637,14 +646,12 @@ export struct ControlHubSheet {
 
       Row({ space: SPACE_SM }) {
         if (this.updateState.hasUpdate && this.updateState.release !== null) {
-          this.updateActionButton('前往下载', true, true, UpdateAction.DOWNLOAD)
-          this.updateActionButton('忽略此版本', false, true, UpdateAction.DISMISS)
-          this.updateActionButton('重新检查', false, !this.isUpdateChecking(),
-            UpdateAction.CHECK)
+          this.updateActionButton('前往下载', true, UpdateAction.DOWNLOAD)
+          this.updateActionButton('忽略此版本', false, UpdateAction.DISMISS)
+          this.updateActionButton('重新检查', false, UpdateAction.CHECK)
         } else {
-          this.updateActionButton('检查更新', true, !this.isUpdateChecking(),
-            UpdateAction.CHECK)
-          this.updateActionButton('打开 GitHub', false, true, UpdateAction.OPEN_GITHUB)
+          this.updateActionButton('检查更新', true, UpdateAction.CHECK)
+          this.updateActionButton('打开 GitHub', false, UpdateAction.OPEN_GITHUB)
         }
       }
       .width('100%')
@@ -670,19 +677,28 @@ export struct ControlHubSheet {
     .padding(SPACE_LG)
   }
 
+  /**
+   * Live enabled state for one header nav action. Read INSIDE the @Builder
+   * body so the reload glyph dims/undims as the page starts and stops loading
+   * instead of freezing its first-render state.
+   */
+  private navEnabled(cmd: WebNavCommand): boolean {
+    return cmd === WebNavCommand.RELOAD ? !this.webLoadState.isLoading : true;
+  }
+
   @Builder
-  private navButton(labelText: string, iconText: string, enabled: boolean, cmd: WebNavCommand) {
+  private navButton(labelText: string, iconText: string, cmd: WebNavCommand) {
     Text(iconText)
       // Header glyph tier (icon, not body text).
       .fontSize(FONT_ICON)
       .fontWeight(WEIGHT_MEDIUM)
-      .fontColor(enabled ? this.palette().textPrimary : this.palette().textMuted)
+      .fontColor(this.navEnabled(cmd) ? this.palette().textPrimary : this.palette().textMuted)
       .textAlign(TextAlign.Center)
       .width(HUB_HEADER_BUTTON_VISUAL_VP)
       .height(HUB_HEADER_BUTTON_VISUAL_VP)
       .borderRadius(10)
       .backgroundColor(this.palette().bgElevated)
-      .opacity(enabled ? 1 : 0.45)
+      .opacity(this.navEnabled(cmd) ? 1 : 0.45)
       // Same non-overlapping region as HubIconButton: 44vp tall, 38vp wide.
       .responseRegion({
         x: HUB_HEADER_BUTTON_HIT_X_VP,
@@ -693,7 +709,7 @@ export struct ControlHubSheet {
       // Touch-down feedback lands on the tap frame, before any nav work.
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .onClick(() => {
-        if (enabled) {
+        if (this.navEnabled(cmd)) {
           this.onNavCommand(cmd);
           // D7: 回主页 must also dismiss the Control Hub so the user lands
           // directly on muse.ai instead of staring at the still-open sheet.
@@ -912,9 +928,9 @@ export struct ControlHubSheet {
         // appears while a non-home page (e.g. fp_selftest.html) is loaded.
         Row({ space: HUB_HEADER_BUTTON_GAP_VP }) {
           if (shouldShowHomeShortcut(this.webLoadState.currentUrl)) {
-            this.navButton('回主页', '⌂', true, WebNavCommand.HOME)
+            this.navButton('回主页', '⌂', WebNavCommand.HOME)
           }
-          this.navButton('刷新当前网页', '↻', !this.webLoadState.isLoading, WebNavCommand.RELOAD)
+          this.navButton('刷新当前网页', '↻', WebNavCommand.RELOAD)
           HubIconButton({
             label: '关闭控制中枢',
             iconText: '✕',

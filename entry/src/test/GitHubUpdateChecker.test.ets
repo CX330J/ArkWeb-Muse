@@ -12,7 +12,10 @@
  *    surrogate-pair safety and invalid limits;
  *  - `parseGitHubReleasePayload` full/older/equal releases, draft rejection,
  *    malformed JSON, `.hap` asset preference, URL allowlisting, title and
- *    size fallbacks, and the pinned network constants.
+ *    size fallbacks, and the pinned network constants;
+ *  - `parseGitHubReleasesAtom` (zero-rate-limit fallback): link/id tag
+ *    extraction, HTML-entity + `<br>`/`<li>` note conversion, canonical
+ *    `.hap` URL, empty-feed UP_TO_DATE and non-feed ERROR paths.
  *
  * Pure logic only: no device, no network (the fetcher itself is only pinned
  * as callable — its transport branches are verified on device).
@@ -30,10 +33,12 @@ import {
   fetchLatestGitHubRelease,
   formatReleaseNotesPreview,
   GITHUB_LATEST_RELEASE_API,
+  GITHUB_RELEASES_ATOM_URL,
   GITHUB_RELEASES_PAGE_URL,
   GITHUB_UPDATE_REPO,
   normalizeVersionTag,
   parseGitHubReleasePayload,
+  parseGitHubReleasesAtom,
   shouldAutoCheckUpdate,
   shouldShowUpdateBadge,
   UPDATE_CHECK_COOLDOWN_MS,
@@ -59,6 +64,39 @@ const FULL_RELEASE_JSON: string = '{'
   + '"browser_download_url":"https://github.com/CX330J/ArkWeb-Muse/releases/download/v1.0.1/ArkWeb-Muse-1.0.1.hap",'
   + '"size":12345678}'
   + ']}';
+
+/**
+ * One realistic `releases.atom` feed: a link-tagged first entry with escaped
+ * HTML notes (double-escaped quotes, `<br/>`, `<li>` bullets) plus a second
+ * entry that must be ignored.
+ */
+const FULL_ATOM_FEED: string = '<?xml version="1.0" encoding="UTF-8"?>'
+  + '<feed xmlns="http://www.w3.org/2005/Atom">'
+  + '<id>tag:github.com,2008:https://github.com/CX330J/ArkWeb-Muse/releases</id>'
+  + '<title>Release notes from ArkWeb-Muse</title>'
+  + '<entry>'
+  + '<id>tag:github.com,2008:Repository/999999999/v1.0.3</id>'
+  + '<updated>2026-12-09T10:30:00Z</updated>'
+  + '<link rel="alternate" type="text/html" '
+  + 'href="https://github.com/CX330J/ArkWeb-Muse/releases/tag/v1.0.3"/>'
+  + '<title>Muse &amp; 1.0.3</title>'
+  + '<content type="html">&lt;p&gt;修复 &amp;quot;更新检查&amp;quot;&lt;br/&gt;第二行&lt;/p&gt;'
+  + '&lt;ul&gt;&lt;li&gt;条目 A&lt;/li&gt;&lt;li&gt;条目 B&lt;/li&gt;&lt;/ul&gt;</content>'
+  + '</entry>'
+  + '<entry>'
+  + '<id>tag:github.com,2008:Repository/999999999/v1.0.2</id>'
+  + '<title>Older release</title>'
+  + '</entry>'
+  + '</feed>';
+
+/** Atom feed whose first entry carries NO tag link (id fallback only). */
+function atomFeedWithIdOnly(tag: string): string {
+  return '<feed><entry><id>tag:github.com,2008:Repository/1/' + tag + '</id>'
+    + '<title>Release ' + tag + '</title>'
+    + '<updated>2026-12-01T00:00:00Z</updated>'
+    + '<content type="html">&lt;p&gt;notes&lt;/p&gt;</content>'
+    + '</entry></feed>';
+}
 
 /** Minimal valid release payload for version-ordering tests. */
 function minimalReleaseJson(tag: string): string {
@@ -566,6 +604,96 @@ export default function gitHubUpdateCheckerTest() {
     });
   });
 
+  describe('parseGitHubReleasesAtom', () => {
+    it('parsesFirstEntryFromLinkAndDecodesHtmlNotes', 0, () => {
+      const state: AppUpdateState = parseGitHubReleasesAtom(FULL_ATOM_FEED, '1.0.2');
+      expect(state.status).assertEqual(UpdateCheckStatus.AVAILABLE);
+      expect(state.hasUpdate).assertTrue();
+      expect(state.currentVersion).assertEqual('1.0.2');
+      expect(state.errorMessage).assertEqual('');
+      // Parsing is pure: the fetcher stamps lastCheckedAt afterwards.
+      expect(state.lastCheckedAt).assertEqual(0);
+      expect(state.release === null).assertFalse();
+      if (state.release !== null) {
+        expect(state.release.tagName).assertEqual('v1.0.3');
+        expect(state.release.version).assertEqual('1.0.3');
+        // XML entities in the title are decoded.
+        expect(state.release.title).assertEqual('Muse & 1.0.3');
+        expect(state.release.publishedAt).assertEqual('2026-12-09T10:30:00Z');
+        expect(state.release.htmlUrl).assertEqual(
+          'https://github.com/CX330J/ArkWeb-Muse/releases/tag/v1.0.3');
+        // Canonical unsigned-hap naming convention (the feed lists no assets).
+        expect(state.release.hapAssetName).assertEqual('ArkWeb-Muse-v1.0.3-unsigned.hap');
+        expect(state.release.hapDownloadUrl).assertEqual(
+          'https://github.com/CX330J/ArkWeb-Muse/releases/download/v1.0.3/'
+            + 'ArkWeb-Muse-v1.0.3-unsigned.hap');
+        expect(state.release.hapSizeBytes).assertEqual(0);
+        // `<br/>` / `</p>` / `</li>` -> newlines, `<li>` -> `- `, tags and
+        // double-escaped quotes decoded.
+        expect(state.release.notes)
+          .assertEqual('修复 "更新检查"\n第二行\n- 条目 A\n- 条目 B');
+      }
+    });
+
+    it('fallsBackToEntryIdWhenNoTagLinkExists', 0, () => {
+      const state: AppUpdateState =
+        parseGitHubReleasesAtom(atomFeedWithIdOnly('v2.0.0'), '1.0.0');
+      expect(state.status).assertEqual(UpdateCheckStatus.AVAILABLE);
+      expect(state.release === null).assertFalse();
+      if (state.release !== null) {
+        expect(state.release.tagName).assertEqual('v2.0.0');
+        expect(state.release.version).assertEqual('2.0.0');
+        expect(state.release.htmlUrl).assertEqual(
+          'https://github.com/CX330J/ArkWeb-Muse/releases/tag/v2.0.0');
+      }
+    });
+
+    it('olderOrEqualAtomEntryIsUpToDate', 0, () => {
+      const older: AppUpdateState =
+        parseGitHubReleasesAtom(atomFeedWithIdOnly('v0.9.0'), '1.0.0');
+      expect(older.status).assertEqual(UpdateCheckStatus.UP_TO_DATE);
+      expect(older.hasUpdate).assertFalse();
+      expect(older.release === null).assertFalse();
+
+      const equal: AppUpdateState =
+        parseGitHubReleasesAtom(atomFeedWithIdOnly('v1.0.0'), '1.0.0');
+      expect(equal.status).assertEqual(UpdateCheckStatus.UP_TO_DATE);
+      expect(equal.hasUpdate).assertFalse();
+    });
+
+    it('emptyFeedIsUpToDateWithoutRelease', 0, () => {
+      const state: AppUpdateState = parseGitHubReleasesAtom(
+        '<feed xmlns="http://www.w3.org/2005/Atom"><title>none</title></feed>',
+        '1.0.0');
+      expect(state.status).assertEqual(UpdateCheckStatus.UP_TO_DATE);
+      expect(state.hasUpdate).assertFalse();
+      expect(state.release === null).assertTrue();
+      expect(state.errorMessage).assertEqual('');
+    });
+
+    it('nonFeedAndEmptyBodiesReturnErrorWithoutThrowing', 0, () => {
+      const payloads: Array<string> = [
+        '', '   ', 'not xml at all', '{"tag_name":"v9.9.9"}', '<html><body>403</body></html>'
+      ];
+      for (let i = 0; i < payloads.length; i++) {
+        const state: AppUpdateState =
+          parseGitHubReleasesAtom(payloads[i], '1.0.0');
+        expect(state.status).assertEqual(UpdateCheckStatus.ERROR);
+        expect(state.errorMessage.length > 0).assertTrue();
+        expect(state.hasUpdate).assertFalse();
+        expect(state.release === null).assertTrue();
+      }
+    });
+
+    it('entryWithoutUsableTagFailsSafe', 0, () => {
+      const state: AppUpdateState = parseGitHubReleasesAtom(
+        '<feed><entry><title>no id or tag link</title></entry></feed>', '1.0.0');
+      expect(state.status).assertEqual(UpdateCheckStatus.UP_TO_DATE);
+      expect(state.hasUpdate).assertFalse();
+      expect(state.release === null).assertTrue();
+    });
+  });
+
   describe('updateCheckerConstants', () => {
     it('pinsRepositoryEndpointsAndCadence', 0, () => {
       expect(GITHUB_UPDATE_REPO).assertEqual('CX330J/ArkWeb-Muse');
@@ -573,9 +701,13 @@ export default function gitHubUpdateCheckerTest() {
         .assertEqual('https://api.github.com/repos/CX330J/ArkWeb-Muse/releases/latest');
       expect(GITHUB_RELEASES_PAGE_URL)
         .assertEqual('https://github.com/CX330J/ArkWeb-Muse/releases');
+      // Zero-rate-limit fallback feed served by github.com (not the API).
+      expect(GITHUB_RELEASES_ATOM_URL)
+        .assertEqual('https://github.com/CX330J/ArkWeb-Muse/releases.atom');
       expect(UPDATE_CHECK_COOLDOWN_MS).assertEqual(21600000);
       expect(UPDATE_CHECK_TIMEOUT_MS).assertEqual(10000);
       expect(typeof fetchLatestGitHubRelease).assertEqual('function');
+      expect(typeof parseGitHubReleasesAtom).assertEqual('function');
     });
   });
 }
