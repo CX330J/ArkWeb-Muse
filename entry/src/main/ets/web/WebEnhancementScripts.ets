@@ -1855,16 +1855,14 @@ const ICON_BOOST_JS_BODY: string =
   // touch the nav. navProbe() is the cheap gate: it only walks an added or
   // removed subtree looking for <nav>/<svg> (one selector walk), and returns
   // false for ordinary text/paragraph churn.
-  'var navProbe=function(node){try{' +
+  'var navProbe=function(node,fromNav){try{' +
   'if(!node||node.nodeType!==1){return false;}' +
+  'if(fromNav){return true;}' +
+  'if(node.matches&&node.matches("dialog,[role=dialog]")){return false;}' +
   'var nm=String(node.nodeName||"").toLowerCase();' +
-  'if(nm==="nav"||nm==="svg"){return true;}' +
-  // Iteration 50: an added vector child under a <nav> is a path-level
-  // hydration replacement; take the strong path so scanNavSvg() can queue
-  // the enclosing <svg> for the one-shot reset. Ordinary content vectors
-  // (message icons etc.) have no <nav> ancestor and stay coalesced.
-  'if(VEC.indexOf(nm)>=0){try{if(node.closest&&node.closest("nav")){return true;}}catch(e){}}' +
-  'if(node.querySelector){return !!node.querySelector("nav,svg");}' +
+  'if(nm==="nav"){return true;}' +
+  'if(nm==="svg"||VEC.indexOf(nm)>=0){return false;}' +
+  'if(node.querySelector){return !!node.querySelector("nav");}' +
   '}catch(e){}' +
   'return false;};' +
   // Non-nav churn coalesces into ONE trailing continuity check. A real glyph
@@ -1882,12 +1880,15 @@ const ICON_BOOST_JS_BODY: string =
   'var hit=false,strong=false,nav=null;' +
   'for(var i=0;i<ms.length;i++){' +
   'var ad=(ms[i]&&ms[i].addedNodes)||[],rm=(ms[i]&&ms[i].removedNodes)||[],j;' +
+  'var owner=ms[i]&&ms[i].target;' +
+  'if(owner&&owner.closest&&owner.closest("dialog,[role=dialog]")){continue;}' +
+  'var fromNav=!!(owner&&owner.closest&&owner.closest("nav"));' +
   'for(j=0;j<ad.length;j++){var an=ad[j];' +
   'if(an&&an.nodeType===1&&an!==ov){' +
   'hit=true;' +
   // Iteration 49D: only a mutation that actually touches <nav>/<svg> pays
   // the nav lookup + subtree scan; streaming text churn skips both.
-  'if(navProbe(an)){' +
+  'if(navProbe(an,fromNav)){' +
   'strong=true;' +
   'if(!nav){nav=bottomNav();}' +
   // Iteration 46A: only the nav-touching ADDED subtree is scanned, and only
@@ -1900,7 +1901,7 @@ const ICON_BOOST_JS_BODY: string =
   'if(rn&&rn.nodeType===1&&rn!==ov){hit=true;' +
   // A removed subtree that contained <nav>/<svg> is the hydration teardown:
   // mark it strong so checkHold() runs immediately (zero-delay glyph hold).
-  'if(navProbe(rn)){strong=true;}}' +
+  'if(navProbe(rn,fromNav)){strong=true;}}' +
   '}' +
   '}' +
   'if(!hit){return;}' +

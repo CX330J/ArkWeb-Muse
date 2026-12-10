@@ -1343,9 +1343,10 @@ export default function webPerformanceTest() {
       it('nonNavMutationBatchesCoalesceWithoutDelayingNavCollapse', 0, () => {
         expect(NAV_HOLD_NONNAV_COALESCE_MS).assertEqual(120);
         // Cheap nav/svg gate scoped to the added/removed subtree.
-        expect(ICON_BOOST_JS.includes('var navProbe=function(node){try{')).assertTrue();
+        expect(ICON_BOOST_JS.includes('var navProbe=function(node,fromNav){try{')).assertTrue();
         expect(ICON_BOOST_JS.includes(
-          'if(node.querySelector){return !!node.querySelector("nav,svg");}')).assertTrue();
+          'if(node.querySelector){return !!node.querySelector("nav");}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('owner.closest("dialog,[role=dialog]")')).assertTrue();
         expect(ICON_BOOST_JS.includes('var scheduleHoldCheck=function(){try{')).assertTrue();
         expect(ICON_BOOST_JS.includes(
           'holdTimer=setTimeout(function(){holdTimer=0;checkHold();},' +
@@ -1356,8 +1357,8 @@ export default function webPerformanceTest() {
           'if(strong){if(holdTimer){clearTimeout(holdTimer);holdTimer=0;}checkHold();}'))
           .assertTrue();
         expect(ICON_BOOST_JS.includes('else{scheduleHoldCheck();}')).assertTrue();
-        expect(ICON_BOOST_JS.includes('if(navProbe(an)){')).assertTrue();
-        expect(ICON_BOOST_JS.includes('if(navProbe(rn)){strong=true;')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(navProbe(an,fromNav)){')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(navProbe(rn,fromNav)){strong=true;')).assertTrue();
         // The 46A nav scan is still gated on a real bottom nav, and the
         // overlay-only forced record + laser-scoped nav reset are unchanged.
         expect(ICON_BOOST_JS.includes('if(nav){try{scanNavSvg(an,nav);}catch(e){}}')).assertTrue();
@@ -1553,7 +1554,7 @@ export default function webPerformanceTest() {
         // navProbe(): a vector node with a <nav> ancestor takes the strong
         // (zero-delay) path so the observer reaches that scan.
         expect(ICON_BOOST_JS.includes(
-          'if(VEC.indexOf(nm)>=0){try{if(node.closest&&node.closest("nav")){return true;}}catch(e){}}'))
+          'var fromNav=!!(owner&&owner.closest&&owner.closest("nav"));'))
           .assertTrue();
         // The zero-attribute-observation performance contract still holds.
         expect(ICON_BOOST_JS.includes('attributeFilter')).assertFalse();
@@ -1856,10 +1857,11 @@ export default function webPerformanceTest() {
           'if(unread===0&&!hasUnreadMarker(title)){return;}')).assertTrue();
         // Title events are tagged source:"title" with the parsed unread count.
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
-          '{source:"title",data:{sessionId:titleTag,kind:"chat",unreadCount:unread}}')).assertTrue();
-        // An unread title has no message id: it must not copy an arbitrary
-        // old DOM message into the notification body.
-        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('var preview="";')).assertTrue();
+          'sessionId:titleTag,kind:"chat",unreadCount:unread')).assertTrue();
+        // A title has no message ID. Only a fresh assistant reply in the
+        // same mounted transcript can supply the preview.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('var preview=freshTitleReply();')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('before.log.contains(before.node)')).assertTrue();
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
           'post(buildPayload(title,preview,titleTag,')).assertTrue();
       });
@@ -1945,10 +1947,10 @@ export default function webPerformanceTest() {
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
           'body:clampRaw(body,kind==="chat"?CHAT_PREVIEW_CHARS:MAX_BODY_CHARS)')).assertTrue();
         // The bridge stays passive: no logging, no scroll listener and only
-        // the single <title> subtree observer.
+        // the title and background transcript subtree observers.
         expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('console.log')).assertEqual(-1);
         expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('"scroll"')).assertEqual(-1);
-        expect(WEB_NOTIFICATION_BRIDGE_JS.split('subtree:true').length - 1).assertEqual(1);
+        expect(WEB_NOTIFICATION_BRIDGE_JS.split('subtree:true').length - 1).assertEqual(2);
       });
     });
 

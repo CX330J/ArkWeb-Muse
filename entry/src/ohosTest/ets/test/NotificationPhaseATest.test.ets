@@ -960,7 +960,9 @@ export default function notificationPhaseATest() {
         'observer.observe(target,{subtree:true,childList:true,characterData:true})')).assertEqual(-1);
       expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('var target=document.head||document.documentElement'))
         .assertEqual(-1);
-      expect(countOccurrences(WEB_NOTIFICATION_BRIDGE_JS, 'subtree:true')).assertEqual(1);
+      expect(countOccurrences(WEB_NOTIFICATION_BRIDGE_JS, 'subtree:true')).assertEqual(2);
+      expect(WEB_NOTIFICATION_BRIDGE_JS.includes('domObserver.observe(log,{childList:true,subtree:true,characterData:true})')).assertTrue();
+      expect(WEB_NOTIFICATION_BRIDGE_JS.includes('observe(document.documentElement,{childList:true,subtree:true}')).assertFalse();
       // Rebinding disconnects the previous observers: zero observer leaks.
       expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('titleObserver.disconnect()')).assertLargerOrEqual(0);
       expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('headObserver.disconnect()')).assertLargerOrEqual(0);
