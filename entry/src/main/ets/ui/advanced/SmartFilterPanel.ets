@@ -3,10 +3,19 @@
  *
  * Radical simplification for normal users:
  *   - Card 1 `智能筛选`: one primary action, compact progress, apply button.
- *   - Card 2 `常用偏好`: only three plain-language controls + save.
+ *   - Card 2 `常用偏好`: only plain-language controls + save.
  *   - Card 3: a default-collapsed `高级设置` drawer that folds every
  *     router-grade rule (blocked regions, dedupe, multiplier, ISP,
  *     strict-unknown penalty, scoring weights).
+ *
+ * REACTIVITY CONTRACT (dead-toggle fix):
+ *   ArkUI does NOT observe mutations of a @Prop object's NESTED fields. The
+ *   old panel wrote `this.filterConfig.excludeMetadataNodes = on` and friends,
+ *   so every chip / toggle / slider looked dead until an unrelated host
+ *   snapshot happened to repaint the card. The panel now owns a local
+ *   `@State draftConfig`: every user edit clones the draft immutably, mutates
+ *   the CLONE, reassigns it (plus `draftRev`) and emits a fresh clone to the
+ *   host. The tap therefore repaints on frame 0 even before the host echo.
  *
  * The screening engine, static filter engine and scoring pipeline are
  * untouched; this file only projects the same @Prop / callback contract
@@ -95,6 +104,60 @@ function regionsEqual(a: Array<string>, b: Array<string>): boolean {
   return true;
 }
 
+/** Deep copy of one string array (ArkTS has no object spread). */
+function cloneStringArray(values: Array<string>): Array<string> {
+  const copy: Array<string> = [];
+  for (let i = 0; i < values.length; i++) {
+    copy.push(values[i]);
+  }
+  return copy;
+}
+
+/** Deep copy of the scoring weights (nested @Prop fields are unobservable). */
+export function cloneScoreWeights(weights: ScoreWeights): ScoreWeights {
+  const copy: ScoreWeights = {
+    ai: weights.ai,
+    ipure: weights.ipure,
+    quality: weights.quality,
+    ipcece: weights.ipcece,
+    social: weights.social,
+    streaming: weights.streaming,
+    gaming: weights.gaming,
+    ecommerce: weights.ecommerce,
+    email: weights.email
+  };
+  return copy;
+}
+
+/**
+ * Deep copy of a filter config.
+ *
+ * Every user edit goes through this clone so the panel NEVER mutates a nested
+ * field of the `@Prop filterConfig` (which ArkUI cannot observe) nor of the
+ * previous `draftConfig` object.
+ */
+export function cloneFilterConfig(config: NodeFilterConfig): NodeFilterConfig {
+  const copy: NodeFilterConfig = {
+    excludeMetadataNodes: config.excludeMetadataNodes,
+    allowedProtocols: cloneStringArray(config.allowedProtocols),
+    blockedRegions: cloneStringArray(config.blockedRegions),
+    preferredRegions: cloneStringArray(config.preferredRegions),
+    dedupeMode: config.dedupeMode,
+    maxMultiplier: config.maxMultiplier,
+    ispFilter: config.ispFilter,
+    nativeOnly: config.nativeOnly,
+    requireStrictUnknownNotClean: config.requireStrictUnknownNotClean,
+    weights: cloneScoreWeights(config.weights),
+    minSamples: config.minSamples,
+    minSuccessRate: config.minSuccessRate,
+    maxEwmaFail: config.maxEwmaFail,
+    dwellSeconds: config.dwellSeconds,
+    replacePointDelta: config.replacePointDelta,
+    replaceRatio: config.replaceRatio
+  };
+  return copy;
+}
+
 @Component
 export struct SmartFilterPanel {
   // ---- data ---------------------------------------------------------------
@@ -106,40 +169,101 @@ export struct SmartFilterPanel {
   @Prop topNodes: Array<ScreenedNodeBrief> = [];
   @Prop lastError: string = '';
   @Prop saving: boolean = false;
+  /** True while a chain is live/configured — guidance copy adapts. */
+  @Prop isChainedMode: boolean = false;
+  /**
+   * Freely toggleable screening / rules switches. All optional with safe
+   * defaults so every existing host call site compiles unchanged; the local
+   * @State mirror flips on frame 0 even before a host echo.
+   */
+  @Prop @Watch('onAutoSilentScreenPropChanged') autoSilentScreen: boolean = true;
+  @Prop @Watch('onMultiVerifyPropChanged') enableMultiVerify: boolean = false;
+  @Prop @Watch('onScoringPropChanged') enableScoring: boolean = false;
+  @Prop @Watch('onAdvancedRulesPropChanged') enableAdvancedRules: boolean = false;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   // ---- callbacks ----------------------------------------------------------
-  onStartScreening: () => void = () => {};
+  /**
+   * Optional argument carries the freshly normalized draft, so a host can
+   * screen the EXACT config the user is looking at. Zero-arg callbacks remain
+   * assignable (the parameter is optional).
+   */
+  onStartScreening: (config?: NodeFilterConfig) => void = () => {};
   onCancelScreening: () => void = () => {};
   onApplyResult: () => void = () => {};
   /** One-tap switch straight to a Top-3 winner. */
   onApplyScreenedNode: (nodeName: string) => void = () => {};
   onConfigChange: (config: NodeFilterConfig) => void = () => {};
-  onSave: () => void = () => {};
+  /** Optional argument carries the exact draft being saved. */
+  onSave: (config?: NodeFilterConfig) => void = () => {};
+  onToggleAutoSilentScreen: (enabled: boolean) => void = () => {};
+  onToggleMultiVerify: (enabled: boolean) => void = () => {};
+  onToggleScoring: (enabled: boolean) => void = () => {};
+  onToggleAdvancedRules: (enabled: boolean) => void = () => {};
 
   // ---- local state --------------------------------------------------------
+  /**
+   * Local reactive draft — the ONLY object the panel edits. Reassigning it
+   * (a new identity) is what makes ArkUI repaint every chip / slider / field.
+   */
+  @State private draftConfig: NodeFilterConfig = defaultFilterConfig();
+  /** Bumped on every draft publish so chip ForEach keys always refresh. */
+  @State private draftRev: number = 0;
+  /** Frame-0 mirrors of the optional host toggles. */
+  @State private autoSilentScreenOn: boolean = true;
+  @State private multiVerifyOn: boolean = false;
+  @State private scoringOn: boolean = false;
+  @State private advancedRulesOn: boolean = false;
   @State private expertExpanded: boolean = false;
-  @State multiplierText: string = '';
+  @State private multiplierText: string = '';
 
-  /** True while the 倍率上限 field has focus (external sync paused). */
+  /** True while the 倍率上限 field has focus (external text sync paused). */
   private multiplierEditing: boolean = false;
 
   aboutToAppear(): void {
     this.syncFromConfig(this.filterConfig);
+    this.autoSilentScreenOn = this.autoSilentScreen;
+    this.multiVerifyOn = this.enableMultiVerify;
+    this.scoringOn = this.enableScoring;
+    this.advancedRulesOn = this.enableAdvancedRules;
   }
 
   /**
-   * Host config echo arrived (e.g. another card saved): adopt its multiplier
-   * unless the user is mid-edit in that exact field.
+   * Host config echo arrived (e.g. another card saved): adopt it as the new
+   * draft truth. The numeric field keeps the user's in-progress text while
+   * focused; everything else is safe to adopt.
    */
   private onFilterConfigPropChanged(): void {
-    if (!this.multiplierEditing) {
-      this.syncFromConfig(this.filterConfig);
+    this.syncFromConfig(this.filterConfig);
+  }
+
+  private onAutoSilentScreenPropChanged(): void {
+    this.autoSilentScreenOn = this.autoSilentScreen;
+  }
+
+  private onMultiVerifyPropChanged(): void {
+    this.multiVerifyOn = this.enableMultiVerify;
+  }
+
+  private onScoringPropChanged(): void {
+    this.scoringOn = this.enableScoring;
+  }
+
+  private onAdvancedRulesPropChanged(): void {
+    this.advancedRulesOn = this.enableAdvancedRules;
+    if (!this.advancedRulesOn) {
+      // The numeric field is unmounted with the strict block; a stale
+      // "editing" latch would freeze every later multiplier sync.
+      this.multiplierEditing = false;
     }
   }
 
   private syncFromConfig(config: NodeFilterConfig): void {
-    this.multiplierText = config.maxMultiplier > 0 ? config.maxMultiplier.toString() : '0';
+    this.draftConfig = cloneFilterConfig(config);
+    this.draftRev++;
+    if (!this.multiplierEditing) {
+      this.multiplierText = config.maxMultiplier > 0 ? config.maxMultiplier.toString() : '0';
+    }
   }
 
   /**
@@ -154,75 +278,95 @@ export struct SmartFilterPanel {
     }
   }
 
+  /** Publishes a new draft: repaint first, then emit a fresh clone. */
+  private commitDraft(next: NodeFilterConfig): void {
+    this.draftConfig = next;
+    this.draftRev++;
+    this.onConfigChange(cloneFilterConfig(next));
+  }
+
   /**
-   * Emits the draft config. Legacy defaults are normalized first: the engine
-   * treats an empty ISP string as "no ISP filter" (not the literal `any`) and
-   * `server_port` as the address dedupe key (not `host_port`).
+   * The draft normalized for the engine. Legacy defaults are folded first:
+   * the engine treats an empty ISP string as "no ISP filter" (not the literal
+   * `any`) and `server_port` as the address dedupe key (not `host_port`).
+   * A multiplier typed moments ago is folded in even if its blur commit has
+   * not landed yet.
    */
-  private emitConfig(): void {
-    if (this.filterConfig.ispFilter === 'any') {
-      this.filterConfig.ispFilter = '';
+  private normalizedDraft(): NodeFilterConfig {
+    const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+    const typedMultiplier: number = Number.parseFloat(this.multiplierText);
+    if (!isNaN(typedMultiplier) && typedMultiplier >= 0) {
+      next.maxMultiplier = typedMultiplier;
     }
-    if (this.filterConfig.dedupeMode === 'host_port') {
-      this.filterConfig.dedupeMode = 'server_port';
+    if (next.ispFilter === 'any') {
+      next.ispFilter = '';
     }
-    this.onConfigChange(this.filterConfig);
+    if (next.dedupeMode === 'host_port') {
+      next.dedupeMode = 'server_port';
+    }
+    return next;
+  }
+
+  /** Normalizes + publishes the draft and returns the emitted snapshot. */
+  private emitDraft(): NodeFilterConfig {
+    const next: NodeFilterConfig = this.normalizedDraft();
+    // Snap the visible field to the value that was actually emitted, so an
+    // empty / rejected draft can never linger on screen after save / start.
+    this.multiplierText = next.maxMultiplier > 0 ? next.maxMultiplier.toString() : '0';
+    this.commitDraft(next);
+    return next;
   }
 
   private isIspSelected(value: string): boolean {
     if (value.length === 0) {
-      return this.filterConfig.ispFilter.length === 0 || this.filterConfig.ispFilter === 'any';
+      return this.draftConfig.ispFilter.length === 0 || this.draftConfig.ispFilter === 'any';
     }
-    return this.filterConfig.ispFilter === value;
+    return this.draftConfig.ispFilter === value;
   }
 
   private isDedupeSelected(value: string): boolean {
     if (value === 'name') {
-      return this.filterConfig.dedupeMode === 'name'
-        || this.filterConfig.dedupeMode === 'none';
+      return this.draftConfig.dedupeMode === 'name'
+        || this.draftConfig.dedupeMode === 'none';
     }
     if (value === 'server_port') {
-      return this.filterConfig.dedupeMode === 'server_port'
-        || this.filterConfig.dedupeMode === 'host_port';
+      return this.draftConfig.dedupeMode === 'server_port'
+        || this.draftConfig.dedupeMode === 'host_port';
     }
-    return this.filterConfig.dedupeMode === value;
+    return this.draftConfig.dedupeMode === value;
   }
 
   private toggleBlockedRegion(code: string): void {
-    const regions: Array<string> = this.filterConfig.blockedRegions;
-    const index: number = regions.indexOf(code);
+    const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+    const index: number = next.blockedRegions.indexOf(code);
     if (index >= 0) {
-      regions.splice(index, 1);
+      next.blockedRegions.splice(index, 1);
     } else {
-      regions.push(code);
+      next.blockedRegions.push(code);
     }
     // Visual chip flip first (tap frame), host config echo after.
     animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
       curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.filterConfig.blockedRegions = regions;
+        this.commitDraft(next);
       });
-    this.emitConfig();
   }
 
   private isRegionBlocked(code: string): boolean {
-    return this.filterConfig.blockedRegions.indexOf(code) >= 0;
+    return this.draftConfig.blockedRegions.indexOf(code) >= 0;
   }
 
   private applyPreferredPreset(order: Array<string>): void {
-    const copy: Array<string> = [];
-    for (let i = 0; i < order.length; i++) {
-      copy.push(order[i]);
-    }
+    const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+    next.preferredRegions = cloneStringArray(order);
     animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
       curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.filterConfig.preferredRegions = copy;
+        this.commitDraft(next);
       });
-    this.emitConfig();
   }
 
   /** Normalized share (0-100) of one weight dimension for the slider row. */
   private normalizedShare(weight: number): number {
-    const w: ScoreWeights = this.filterConfig.weights;
+    const w: ScoreWeights = this.draftConfig.weights;
     const total: number = w.ai + w.ipure + w.quality + w.ipcece
       + w.social + w.streaming + w.gaming + w.ecommerce + w.email;
     if (total <= 0 || weight <= 0) {
@@ -232,7 +376,8 @@ export struct SmartFilterPanel {
   }
 
   private setWeight(key: string, value: number): void {
-    const w: ScoreWeights = this.filterConfig.weights;
+    const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+    const w: ScoreWeights = next.weights;
     if (key === 'ai') {
       w.ai = value;
     } else if (key === 'ipure') {
@@ -243,12 +388,11 @@ export struct SmartFilterPanel {
       w.ipcece = value;
     }
     normalizeScoreWeightsSum(w);
-    this.filterConfig.weights = w;
-    this.emitConfig();
+    this.commitDraft(next);
   }
 
   private weightOf(key: string): number {
-    const w: ScoreWeights = this.filterConfig.weights;
+    const w: ScoreWeights = this.draftConfig.weights;
     if (key === 'ai') {
       return w.ai;
     }
@@ -264,6 +408,44 @@ export struct SmartFilterPanel {
     return 0;
   }
 
+  /** Frame-0 toggle handlers: local mirror first, host callback after. */
+  private setAutoSilentScreen(on: boolean): void {
+    if (this.autoSilentScreenOn === on) {
+      return;
+    }
+    this.autoSilentScreenOn = on;
+    this.onToggleAutoSilentScreen(on);
+  }
+
+  private setMultiVerify(on: boolean): void {
+    if (this.multiVerifyOn === on) {
+      return;
+    }
+    this.multiVerifyOn = on;
+    this.onToggleMultiVerify(on);
+  }
+
+  private setScoring(on: boolean): void {
+    if (this.scoringOn === on) {
+      return;
+    }
+    this.scoringOn = on;
+    this.onToggleScoring(on);
+  }
+
+  private setAdvancedRules(on: boolean): void {
+    if (this.advancedRulesOn === on) {
+      return;
+    }
+    this.advancedRulesOn = on;
+    if (!on) {
+      // Unmounting the strict block destroys a focused 倍率上限 field without
+      // a guaranteed blur event; clear the latch so external sync resumes.
+      this.multiplierEditing = false;
+    }
+    this.onToggleAdvancedRules(on);
+  }
+
   @Builder
   runnerCard() {
     Column({ space: 10 }) {
@@ -271,6 +453,16 @@ export struct SmartFilterPanel {
         .fontSize(14)
         .fontWeight(600)
         .fontColor(ProxyUiColors.text(this.darkMode))
+
+      // Mode-specific guidance: a chain screens a landing exit, standard
+      // mode screens a single-hop direct exit.
+      Text(this.isChainedMode
+        ? '链式代理模式：筛选结果作为落地出口加入链式池'
+        : '普通模式：筛选结果作为单跳直连出口')
+        .fontSize(FONT_CAPTION)
+        .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+        .maxLines(2)
+        .width('100%')
 
       PrimaryButton({
         label: this.screeningActive ? '停止筛选' : '一键智能筛选',
@@ -281,12 +473,18 @@ export struct SmartFilterPanel {
             this.onCancelScreening();
           } else {
             // Push the normalized draft first so the pipeline never starts
-            // with a legacy `any` ISP filter.
+            // with a legacy `any` ISP filter, then forward the EXACT snapshot.
             this.flushPendingEdits();
-            this.emitConfig();
-            this.onStartScreening();
+            const config: NodeFilterConfig = this.emitDraft();
+            this.onStartScreening(cloneFilterConfig(config));
           }
         }
+      })
+
+      ToggleRow({
+        label: '后台静默自动筛查（可用 < 10 自动触发）',
+        isOn: this.autoSilentScreenOn,
+        onToggle: (on: boolean) => this.setAutoSilentScreen(on)
       })
 
       Text('已筛 ' + this.progress.completed.toString() + ' / '
@@ -429,10 +627,11 @@ export struct SmartFilterPanel {
 
       ToggleRow({
         label: '过滤无效节点',
-        isOn: this.filterConfig.excludeMetadataNodes,
+        isOn: this.draftConfig.excludeMetadataNodes,
         onToggle: (on: boolean) => {
-          this.filterConfig.excludeMetadataNodes = on;
-          this.emitConfig();
+          const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+          next.excludeMetadataNodes = on;
+          this.commitDraft(next);
         }
       })
 
@@ -443,11 +642,11 @@ export struct SmartFilterPanel {
 
         Row({ space: 8 }) {
           this.prefChip('美区优先',
-            regionsEqual(this.filterConfig.preferredRegions, PREF_US), PREF_US)
+            regionsEqual(this.draftConfig.preferredRegions, PREF_US), PREF_US)
           this.prefChip('亚太优先',
-            regionsEqual(this.filterConfig.preferredRegions, PREF_APAC), PREF_APAC)
+            regionsEqual(this.draftConfig.preferredRegions, PREF_APAC), PREF_APAC)
           this.prefChip('不限',
-            this.filterConfig.preferredRegions.length === 0, PREF_NONE)
+            this.draftConfig.preferredRegions.length === 0, PREF_NONE)
         }
         .width('100%')
       }
@@ -456,11 +655,24 @@ export struct SmartFilterPanel {
 
       ToggleRow({
         label: '仅原生 / 家宽',
-        isOn: this.filterConfig.nativeOnly,
+        isOn: this.draftConfig.nativeOnly,
         onToggle: (on: boolean) => {
-          this.filterConfig.nativeOnly = on;
-          this.emitConfig();
+          const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+          next.nativeOnly = on;
+          this.commitDraft(next);
         }
+      })
+
+      ToggleRow({
+        label: '启用多重复核（更严格）',
+        isOn: this.multiVerifyOn,
+        onToggle: (on: boolean) => this.setMultiVerify(on)
+      })
+
+      ToggleRow({
+        label: '启用综合评分排序',
+        isOn: this.scoringOn,
+        onToggle: (on: boolean) => this.setScoring(on)
       })
 
       // Secondary tinted action: the ONE bold blue CTA in this panel is
@@ -481,8 +693,8 @@ export struct SmartFilterPanel {
         .accessibilityText('保存筛选偏好' + (this.saving ? '，保存中' : ''))
         .onClick(() => {
           this.flushPendingEdits();
-          this.emitConfig();
-          this.onSave();
+          const config: NodeFilterConfig = this.emitDraft();
+          this.onSave(cloneFilterConfig(config));
         })
     }
     .width('100%')
@@ -530,11 +742,12 @@ export struct SmartFilterPanel {
       .accessibilityText('去重方式 ' + label + (this.isDedupeSelected(value) ? '，已选中' : ''))
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => {
+        const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+        next.dedupeMode = value;
         animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
           curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-            this.filterConfig.dedupeMode = value;
+            this.commitDraft(next);
           });
-        this.emitConfig();
       })
   }
 
@@ -546,6 +759,101 @@ export struct SmartFilterPanel {
       normalizedPct: this.normalizedShare(this.weightOf(key)),
       onWeightChange: (value: number) => this.setWeight(key, value)
     })
+  }
+
+  @Builder
+  advancedRulesBlock() {
+    Column({ space: 10 }) {
+      Column({ space: 6 }) {
+        Text('屏蔽地区')
+          .fontSize(13)
+          .fontColor(ProxyUiColors.text(this.darkMode))
+
+        Flex({ wrap: FlexWrap.Wrap }) {
+          ForEach(BLOCKED_REGIONS, (code: string) => {
+            this.regionChip(code)
+          }, (code: string) => code + (this.isRegionBlocked(code) ? '_1' : '_0')
+            + '_' + this.draftRev.toString())
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+
+      Column({ space: 6 }) {
+        Text('去重方式')
+          .fontSize(13)
+          .fontColor(ProxyUiColors.text(this.darkMode))
+
+        Row({ space: 6 }) {
+          ForEach(DEDUPE_CHIPS, (chip: ChipDef) => {
+            this.dedupeChip(chip.label, chip.value)
+          }, (chip: ChipDef) => chip.value
+            + (this.isDedupeSelected(chip.value) ? '_1' : '_0')
+            + '_' + this.draftRev.toString())
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+
+      NumberFieldRow({
+        label: '倍率上限',
+        fieldValue: this.multiplierText,
+        onEditingChange: (editing: boolean) => {
+          this.multiplierEditing = editing;
+        },
+        onFieldChange: (value: string) => {
+          this.multiplierText = value;
+          const parsed: number = Number.parseFloat(value);
+          if (!isNaN(parsed) && parsed >= 0) {
+            const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+            next.maxMultiplier = parsed;
+            this.commitDraft(next);
+          }
+        }
+      })
+
+      Column({ space: 6 }) {
+        Text('运营商')
+          .fontSize(13)
+          .fontColor(ProxyUiColors.text(this.darkMode))
+
+        Flex({ wrap: FlexWrap.Wrap }) {
+          ForEach(ISP_CHIPS, (chip: ChipDef) => {
+            FilterChip({
+              label: chip.label,
+              selected: this.isIspSelected(chip.value),
+              onChipClick: () => {
+                const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+                next.ispFilter = chip.value;
+                animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+                  curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                    this.commitDraft(next);
+                  });
+              }
+            })
+          }, (chip: ChipDef) => chip.value
+            + (this.isIspSelected(chip.value) ? '_1' : '_0')
+            + '_' + this.draftRev.toString())
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+
+      ToggleRow({
+        label: '严格未知扣分',
+        isOn: this.draftConfig.requireStrictUnknownNotClean,
+        onToggle: (on: boolean) => {
+          const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+          next.requireStrictUnknownNotClean = on;
+          this.commitDraft(next);
+        }
+      })
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
   }
 
   @Builder
@@ -566,6 +874,10 @@ export struct SmartFilterPanel {
         animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
           curves.responsiveSpringMotion(0.3, 0.9), (): void => {
             this.expertExpanded = !this.expertExpanded;
+            if (!this.expertExpanded) {
+              // Collapsing unmounts the numeric field — drop the edit latch.
+              this.multiplierEditing = false;
+            }
           });
       })
       .accessibilityText(this.expertExpanded ? '收起高级设置' : '展开高级设置')
@@ -576,87 +888,31 @@ export struct SmartFilterPanel {
             .color(ProxyUiColors.divider(this.darkMode))
             .strokeWidth(0.5)
 
-          Column({ space: 6 }) {
-            Text('屏蔽地区')
-              .fontSize(13)
-              .fontColor(ProxyUiColors.text(this.darkMode))
-
-            Flex({ wrap: FlexWrap.Wrap }) {
-              ForEach(BLOCKED_REGIONS, (code: string) => {
-                this.regionChip(code)
-              }, (code: string) => code + (this.isRegionBlocked(code) ? '_1' : '_0'))
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-
-          Column({ space: 6 }) {
-            Text('去重方式')
-              .fontSize(13)
-              .fontColor(ProxyUiColors.text(this.darkMode))
-
-            Row({ space: 6 }) {
-              ForEach(DEDUPE_CHIPS, (chip: ChipDef) => {
-                this.dedupeChip(chip.label, chip.value)
-              }, (chip: ChipDef) => chip.value
-                + (this.isDedupeSelected(chip.value) ? '_1' : '_0'))
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-
-          NumberFieldRow({
-            label: '倍率上限',
-            fieldValue: this.multiplierText,
-            onEditingChange: (editing: boolean) => {
-              this.multiplierEditing = editing;
-            },
-            onFieldChange: (value: string) => {
-              this.multiplierText = value;
-              const parsed: number = Number.parseFloat(value);
-              if (!isNaN(parsed) && parsed >= 0) {
-                this.filterConfig.maxMultiplier = parsed;
-                this.emitConfig();
-              }
-            }
-          })
-
-          Column({ space: 6 }) {
-            Text('运营商')
-              .fontSize(13)
-              .fontColor(ProxyUiColors.text(this.darkMode))
-
-            Flex({ wrap: FlexWrap.Wrap }) {
-              ForEach(ISP_CHIPS, (chip: ChipDef) => {
-                FilterChip({
-                  label: chip.label,
-                  selected: this.isIspSelected(chip.value),
-                  onChipClick: () => {
-                    animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
-                      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-                        this.filterConfig.ispFilter = chip.value;
-                      });
-                    this.emitConfig();
-                  }
-                })
-              }, (chip: ChipDef) => chip.value
-                + (this.isIspSelected(chip.value) ? '_1' : '_0'))
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-
+          // Master gate for every strict sub-rule below.
           ToggleRow({
-            label: '严格未知扣分',
-            isOn: this.filterConfig.requireStrictUnknownNotClean,
-            onToggle: (on: boolean) => {
-              this.filterConfig.requireStrictUnknownNotClean = on;
-              this.emitConfig();
-            }
+            label: '启用高级筛选规则',
+            isOn: this.advancedRulesOn,
+            onToggle: (on: boolean) => this.setAdvancedRules(on)
           })
+
+          if (this.advancedRulesOn) {
+            this.advancedRulesBlock()
+          } else {
+            // Calm hint instead of a wall of disabled-looking controls.
+            Row({ space: 6 }) {
+              Text('当前关闭，仅执行基础去重与无效节点过滤')
+                .fontSize(FONT_CAPTION)
+                .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+                .maxLines(2)
+                .layoutWeight(1)
+            }
+            .width('100%')
+            .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+            .borderRadius(8)
+            .backgroundColor(ProxyUiColors.field(this.darkMode))
+            .alignItems(VerticalAlign.Center)
+            .accessibilityText('高级筛选规则当前关闭，仅执行基础去重与无效节点过滤')
+          }
 
           Divider()
             .color(ProxyUiColors.divider(this.darkMode))
@@ -667,10 +923,19 @@ export struct SmartFilterPanel {
               .fontSize(13)
               .fontColor(ProxyUiColors.text(this.darkMode))
 
-            this.weightRow('AI', 'ai')
-            this.weightRow('IP纯净度', 'ipure')
-            this.weightRow('线路质量', 'quality')
-            this.weightRow('风险评分', 'ipcece')
+            if (this.scoringOn) {
+              this.weightRow('AI', 'ai')
+              this.weightRow('IP纯净度', 'ipure')
+              this.weightRow('线路质量', 'quality')
+              this.weightRow('风险评分', 'ipcece')
+            } else {
+              Text('启用综合评分排序后可调整评分权重')
+                .fontSize(FONT_CAPTION)
+                .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+                .maxLines(2)
+                .width('100%')
+                .padding({ top: 4, bottom: 4 })
+            }
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)

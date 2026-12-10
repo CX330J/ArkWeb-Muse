@@ -41,6 +41,7 @@ import { CARD_RADIUS, FONT_CAPTION } from '../theme/DesignTokens';
 import { DEFAULT_LANDING_NAME } from '../../proxy/chain/ChainModel';
 import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../../proxy/core/ProxyConstants';
 import { NodeExplorerView, NodePurityEntry } from './NodeExplorerView';
+import { proxyModeSummaryLabel } from './NodeListModel';
 import { NetworkAutomationCard, defaultAutomationState, defaultNetworkEnv } from './NetworkAutomationCard';
 import {
   ErrorBanner,
@@ -526,6 +527,37 @@ export struct ProxyTabView {
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .width('100%')
 
+      // Unmistakable mode line: 普通模式 · 单跳直连节点 vs
+      // 链式代理 · 双跳落地出口. In chained mode the resolved landing exit is
+      // shown right next to it; in standard mode no chained-only copy leaks.
+      Row({ space: 6 }) {
+        Text(proxyModeSummaryLabel(this.isChainedMode))
+          .fontSize(11)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.isChainedMode ? ProxyUiColors.warn(this.darkMode)
+            : ProxyUiColors.primary(this.darkMode))
+          .backgroundColor(this.isChainedMode ? ProxyUiColors.warnSoft(this.darkMode)
+            : ProxyUiColors.primarySoft(this.darkMode))
+          .borderRadius(7)
+          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+          .maxLines(1)
+        if (this.isChainedMode && this.landingDisplayName.length > 0) {
+          Text('落地出口：' + this.landingDisplayName)
+            .fontSize(11)
+            .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        } else {
+          Blank()
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .accessibilityText(proxyModeSummaryLabel(this.isChainedMode)
+        + (this.isChainedMode && this.landingDisplayName.length > 0
+          ? '，落地出口 ' + this.landingDisplayName : ''))
+
       // Latency + traffic counters
       Row({ space: 8 }) {
         Text(heroDelayText(this.snapshot))
@@ -905,6 +937,10 @@ export struct ProxyTabView {
               pingingNodeName: this.pingingNodeName,
               chainedEligibleNames: this.chainedEligibleNames,
               isChainedMode: this.isChainedMode,
+              landingDisplayName: this.landingDisplayName,
+              batchTesting: this.batchTesting,
+              // Empty-state recovery: one tap re-runs the batch speed test.
+              onRequestAutoScreen: (): void => this.onBatchTest(),
               onSelectNode: (nodeName: string) => this.onSelectNode(nodeName),
               onPingNode: (nodeName: string) => this.onPingNode(nodeName)
             })
