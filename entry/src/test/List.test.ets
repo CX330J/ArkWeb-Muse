@@ -41,6 +41,7 @@ import auditPass1ManagerSwitchTest from './AuditPass1ManagerSwitch.test';
 import gitHubUpdateCheckerTest from './GitHubUpdateChecker.test';
 import typographyScaleTest from './TypographyScale.test';
 import connectedProxyAuditTest from './ConnectedProxyAudit.test';
+import directStandbyProbeTest from './DirectStandbyProbe.test';
 
 export default function testsuite() {
   contractsSmokeTest();
@@ -85,4 +86,5 @@ export default function testsuite() {
   gitHubUpdateCheckerTest();
   typographyScaleTest();
   connectedProxyAuditTest();
+  directStandbyProbeTest();
 }
