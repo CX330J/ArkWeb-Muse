@@ -15,7 +15,14 @@
  *    size fallbacks, and the pinned network constants;
  *  - `parseGitHubReleasesAtom` (zero-rate-limit fallback): link/id tag
  *    extraction, HTML-entity + `<br>`/`<li>` note conversion, canonical
- *    `.hap` URL, empty-feed UP_TO_DATE and non-feed ERROR paths.
+ *    `.hap` URL, empty-feed UP_TO_DATE and non-feed ERROR paths;
+ *  - `parseReleaseManifestJson` (Tiers 1–2 CDN manifest): tag/version
+ *    handling, derived-tag fallback, URL allowlisting, `.hap` gating and the
+ *    error/up-to-date fail-safe paths;
+ *  - `parseGitHubWebLatestJson` (Tier 4 web JSON): tag-only payloads, the
+ *    canonical release/`.hap` URL convention and malformed-body handling;
+ *  - the four-tier constants (`GITHUB_MANIFEST_JSDELIVR_URL`,
+ *    `GITHUB_MANIFEST_FASTLY_URL`, `GITHUB_WEB_LATEST_URL`).
  *
  * Pure logic only: no device, no network (the fetcher itself is only pinned
  * as callable — its transport branches are verified on device).
@@ -33,12 +40,17 @@ import {
   fetchLatestGitHubRelease,
   formatReleaseNotesPreview,
   GITHUB_LATEST_RELEASE_API,
+  GITHUB_MANIFEST_FASTLY_URL,
+  GITHUB_MANIFEST_JSDELIVR_URL,
   GITHUB_RELEASES_ATOM_URL,
   GITHUB_RELEASES_PAGE_URL,
   GITHUB_UPDATE_REPO,
+  GITHUB_WEB_LATEST_URL,
   normalizeVersionTag,
   parseGitHubReleasePayload,
   parseGitHubReleasesAtom,
+  parseGitHubWebLatestJson,
+  parseReleaseManifestJson,
   shouldAutoCheckUpdate,
   shouldShowUpdateBadge,
   UPDATE_CHECK_COOLDOWN_MS,
@@ -109,6 +121,34 @@ function releaseWithAssetsJson(tag: string, assetsJson: string): string {
   return '{"tag_name":"' + tag + '",'
     + '"html_url":"https://github.com/CX330J/ArkWeb-Muse/releases/tag/' + tag + '",'
     + '"assets":' + assetsJson + '}';
+}
+
+/** One full repo-root `release.json` manifest payload (Tiers 1–2). */
+const FULL_MANIFEST_JSON: string = '{'
+  + '"tagName":"v1.0.1",'
+  + '"version":"1.0.1",'
+  + '"title":"ArkWeb-Muse v1.0.1",'
+  + '"notes":"【新增】\\n- 更新提示\\n\\n【修复】\\n- 修复问题",'
+  + '"publishedAt":"2026-12-10T00:00:00Z",'
+  + '"htmlUrl":"https://github.com/CX330J/ArkWeb-Muse/releases/tag/v1.0.1",'
+  + '"hapAssetName":"ArkWeb-Muse-v1.0.1-unsigned.hap",'
+  + '"hapDownloadUrl":"https://github.com/CX330J/ArkWeb-Muse/releases/download/v1.0.1/'
+  + 'ArkWeb-Muse-v1.0.1-unsigned.hap",'
+  + '"hapSizeBytes":59708923'
+  + '}';
+
+/** Realistic slim GitHub web-frontend JSON (`releases/latest` + JSON). */
+const WEB_LATEST_JSON: string = '{'
+  + '"id":475527016,'
+  + '"tag_name":"v1.0.1",'
+  + '"update_url":"/CX330J/ArkWeb-Muse/releases/tag/v1.0.1",'
+  + '"update_authenticity_token":"redacted",'
+  + '"edit_url":"/CX330J/ArkWeb-Muse/releases/edit/v1.0.1"'
+  + '}';
+
+/** Minimal manifest fixture (tag + version only) for ordering/fail-safe tests. */
+function minimalManifestJson(tag: string, version: string): string {
+  return '{"tagName":"' + tag + '","version":"' + version + '"}';
 }
 
 /** Typed release fixture for badge-state tests. */
@@ -694,6 +734,249 @@ export default function gitHubUpdateCheckerTest() {
     });
   });
 
+  describe('parseReleaseManifestJson', () => {
+    it('parsesFullManifestIntoAvailableState', 0, () => {
+      const state: AppUpdateState = parseReleaseManifestJson(FULL_MANIFEST_JSON, '1.0.0');
+      expect(state.status).assertEqual(UpdateCheckStatus.AVAILABLE);
+      expect(state.hasUpdate).assertTrue();
+      expect(state.currentVersion).assertEqual('1.0.0');
+      expect(state.errorMessage).assertEqual('');
+      // Parsing is pure: the fetcher stamps lastCheckedAt afterwards.
+      expect(state.lastCheckedAt).assertEqual(0);
+      expect(state.release === null).assertFalse();
+      if (state.release !== null) {
+        expect(state.release.tagName).assertEqual('v1.0.1');
+        expect(state.release.version).assertEqual('1.0.1');
+        expect(state.release.title).assertEqual('ArkWeb-Muse v1.0.1');
+        expect(state.release.notes).assertEqual('【新增】\n- 更新提示\n\n【修复】\n- 修复问题');
+        expect(state.release.publishedAt).assertEqual('2026-12-10T00:00:00Z');
+        expect(state.release.htmlUrl)
+          .assertEqual('https://github.com/CX330J/ArkWeb-Muse/releases/tag/v1.0.1');
+        expect(state.release.hapAssetName).assertEqual('ArkWeb-Muse-v1.0.1-unsigned.hap');
+        expect(state.release.hapDownloadUrl).assertEqual(
+          'https://github.com/CX330J/ArkWeb-Muse/releases/download/v1.0.1/'
+            + 'ArkWeb-Muse-v1.0.1-unsigned.hap');
+        expect(state.release.hapSizeBytes).assertEqual(59708923);
+      }
+    });
+
+    it('olderOrEqualManifestIsUpToDate', 0, () => {
+      const older: AppUpdateState =
+        parseReleaseManifestJson(minimalManifestJson('v0.9.0', '0.9.0'), '1.0.0');
+      expect(older.status).assertEqual(UpdateCheckStatus.UP_TO_DATE);
+      expect(older.hasUpdate).assertFalse();
+      expect(older.release === null).assertFalse();
+      if (older.release !== null) {
+        expect(older.release.version).assertEqual('0.9.0');
+      }
+
+      const equal: AppUpdateState =
+        parseReleaseManifestJson(minimalManifestJson('v1.0.0', '1.0.0'), '1.0.0');
+      expect(equal.status).assertEqual(UpdateCheckStatus.UP_TO_DATE);
+      expect(equal.hasUpdate).assertFalse();
+    });
+
+    it('derivesTagFromVersionWhenTagMissing', 0, () => {
+      const state: AppUpdateState =
+        parseReleaseManifestJson('{"version":"v2.1.0"}', '1.0.0');
+      expect(state.status).assertEqual(UpdateCheckStatus.AVAILABLE);
+      expect(state.release === null).assertFalse();
+      if (state.release !== null) {
+        expect(state.release.tagName).assertEqual('v2.1.0');
+        expect(state.release.version).assertEqual('2.1.0');
+        // Title falls back to the derived tag.
+        expect(state.release.title).assertEqual('v2.1.0');
+      }
+    });
+
+    it('prefersExplicitVersionOverTag', 0, () => {
+      const state: AppUpdateState = parseReleaseManifestJson(
+        '{"tagName":"v9.9.9","version":"1.0.5"}', '1.0.0');
+      expect(state.hasUpdate).assertTrue();
+      if (state.release !== null) {
+        expect(state.release.tagName).assertEqual('v9.9.9');
+        expect(state.release.version).assertEqual('1.0.5');
+      }
+    });
+
+    it('missingTagAndVersionFailsSafe', 0, () => {
+      const state: AppUpdateState =
+        parseReleaseManifestJson('{"title":"nothing"}', '1.0.0');
+      expect(state.status).assertEqual(UpdateCheckStatus.UP_TO_DATE);
+      expect(state.hasUpdate).assertFalse();
+      expect(state.release === null).assertTrue();
+
+      const blank: AppUpdateState =
+        parseReleaseManifestJson('{"tagName":"   ","version":"  "}', '1.0.0');
+      expect(blank.status).assertEqual(UpdateCheckStatus.UP_TO_DATE);
+      expect(blank.release === null).assertTrue();
+    });
+
+    it('malformedJsonReturnsErrorWithoutThrowing', 0, () => {
+      const payloads: Array<string> = [
+        '', '   ', '{not json', 'null', '[]', '42', '"release"', 'true'
+      ];
+      for (let i = 0; i < payloads.length; i++) {
+        const state: AppUpdateState =
+          parseReleaseManifestJson(payloads[i], '1.0.0');
+        expect(state.status).assertEqual(UpdateCheckStatus.ERROR);
+        expect(state.errorMessage.length > 0).assertTrue();
+        expect(state.hasUpdate).assertFalse();
+        expect(state.release === null).assertTrue();
+      }
+    });
+
+    it('allowlistsReleaseAndAssetUrls', 0, () => {
+      const unsafe: AppUpdateState = parseReleaseManifestJson(
+        '{"tagName":"v1.1.0",'
+          + '"htmlUrl":"https://evil.example/x",'
+          + '"hapAssetName":"x.hap",'
+          + '"hapDownloadUrl":"https://evil.example/x.hap",'
+          + '"hapSizeBytes":99}', '1.0.0');
+      expect(unsafe.release === null).assertFalse();
+      if (unsafe.release !== null) {
+        // Release page falls back to the known-good releases page.
+        expect(unsafe.release.htmlUrl).assertEqual(GITHUB_RELEASES_PAGE_URL);
+        // An unsafe asset URL is discarded entirely (name + size too).
+        expect(unsafe.release.hapDownloadUrl).assertEqual('');
+        expect(unsafe.release.hapAssetName).assertEqual('');
+        expect(unsafe.release.hapSizeBytes).assertEqual(0);
+      }
+
+      const insecure: AppUpdateState = parseReleaseManifestJson(
+        '{"tagName":"v1.1.0",'
+          + '"hapDownloadUrl":"http://github.com/a/a.hap"}', '1.0.0');
+      if (insecure.release !== null) {
+        expect(insecure.release.hapDownloadUrl).assertEqual('');
+      }
+
+      const lookalike: AppUpdateState = parseReleaseManifestJson(
+        '{"tagName":"v1.1.0",'
+          + '"htmlUrl":"https://github.com.evil.com/a"}', '1.0.0');
+      if (lookalike.release !== null) {
+        expect(lookalike.release.htmlUrl).assertEqual(GITHUB_RELEASES_PAGE_URL);
+      }
+    });
+
+    it('sanitizesHapSize', 0, () => {
+      const negative: AppUpdateState = parseReleaseManifestJson(
+        '{"tagName":"v1.1.0",'
+          + '"hapDownloadUrl":"https://github.com/a/a.hap","hapSizeBytes":-5}', '1.0.0');
+      if (negative.release !== null) {
+        expect(negative.release.hapSizeBytes).assertEqual(0);
+      }
+
+      const fractional: AppUpdateState = parseReleaseManifestJson(
+        '{"tagName":"v1.1.0",'
+          + '"hapDownloadUrl":"https://github.com/a/a.hap","hapSizeBytes":12.9}', '1.0.0');
+      if (fractional.release !== null) {
+        expect(fractional.release.hapSizeBytes).assertEqual(12);
+      }
+
+      const missing: AppUpdateState = parseReleaseManifestJson(
+        '{"tagName":"v1.1.0",'
+          + '"hapDownloadUrl":"https://github.com/a/a.hap"}', '1.0.0');
+      if (missing.release !== null) {
+        expect(missing.release.hapSizeBytes).assertEqual(0);
+      }
+    });
+
+    it('toleratesMissingOptionalFields', 0, () => {
+      const state: AppUpdateState =
+        parseReleaseManifestJson(minimalManifestJson('v1.1.0', '1.1.0'), '1.0.0');
+      expect(state.release === null).assertFalse();
+      if (state.release !== null) {
+        expect(state.release.notes).assertEqual('');
+        expect(state.release.publishedAt).assertEqual('');
+        expect(state.release.htmlUrl).assertEqual(GITHUB_RELEASES_PAGE_URL);
+        expect(state.release.hapAssetName).assertEqual('');
+        expect(state.release.hapDownloadUrl).assertEqual('');
+        expect(state.release.hapSizeBytes).assertEqual(0);
+      }
+    });
+  });
+
+  describe('parseGitHubWebLatestJson', () => {
+    it('parsesTagOnlyPayloadWithCanonicalUrls', 0, () => {
+      const state: AppUpdateState = parseGitHubWebLatestJson(WEB_LATEST_JSON, '1.0.0');
+      expect(state.status).assertEqual(UpdateCheckStatus.AVAILABLE);
+      expect(state.hasUpdate).assertTrue();
+      expect(state.currentVersion).assertEqual('1.0.0');
+      expect(state.errorMessage).assertEqual('');
+      // Parsing is pure: the fetcher stamps lastCheckedAt afterwards.
+      expect(state.lastCheckedAt).assertEqual(0);
+      expect(state.release === null).assertFalse();
+      if (state.release !== null) {
+        expect(state.release.tagName).assertEqual('v1.0.1');
+        expect(state.release.version).assertEqual('1.0.1');
+        expect(state.release.title).assertEqual('v1.0.1');
+        expect(state.release.notes).assertEqual('');
+        expect(state.release.publishedAt).assertEqual('');
+        expect(state.release.htmlUrl).assertEqual(
+          'https://github.com/CX330J/ArkWeb-Muse/releases/tag/v1.0.1');
+        expect(state.release.hapAssetName).assertEqual(
+          'ArkWeb-Muse-v1.0.1-unsigned.hap');
+        expect(state.release.hapDownloadUrl).assertEqual(
+          'https://github.com/CX330J/ArkWeb-Muse/releases/download/v1.0.1/'
+            + 'ArkWeb-Muse-v1.0.1-unsigned.hap');
+        expect(state.release.hapSizeBytes).assertEqual(0);
+      }
+    });
+
+    it('olderOrEqualWebTagIsUpToDate', 0, () => {
+      const older: AppUpdateState =
+        parseGitHubWebLatestJson('{"tag_name":"v0.9.0"}', '1.0.0');
+      expect(older.status).assertEqual(UpdateCheckStatus.UP_TO_DATE);
+      expect(older.hasUpdate).assertFalse();
+      expect(older.release === null).assertFalse();
+
+      const equal: AppUpdateState =
+        parseGitHubWebLatestJson('{"tag_name":"v1.0.0"}', '1.0.0');
+      expect(equal.status).assertEqual(UpdateCheckStatus.UP_TO_DATE);
+      expect(equal.hasUpdate).assertFalse();
+    });
+
+    it('usesNameAndBodyWhenPresent', 0, () => {
+      const state: AppUpdateState = parseGitHubWebLatestJson(
+        '{"tag_name":"v1.2.0","name":"Muse 1.2.0","body":"notes here",'
+          + '"published_at":"2026-12-10T00:00:00Z"}', '1.0.0');
+      if (state.release !== null) {
+        expect(state.release.title).assertEqual('Muse 1.2.0');
+        expect(state.release.notes).assertEqual('notes here');
+        expect(state.release.publishedAt).assertEqual('2026-12-10T00:00:00Z');
+      }
+    });
+
+    it('missingTagFailsSafe', 0, () => {
+      const state: AppUpdateState = parseGitHubWebLatestJson(
+        '{"update_url":"/CX330J/ArkWeb-Muse/releases/tag/v1.0.0"}', '1.0.0');
+      expect(state.status).assertEqual(UpdateCheckStatus.UP_TO_DATE);
+      expect(state.hasUpdate).assertFalse();
+      expect(state.release === null).assertTrue();
+
+      const mistyped: AppUpdateState =
+        parseGitHubWebLatestJson('{"tag_name":123}', '1.0.0');
+      expect(mistyped.status).assertEqual(UpdateCheckStatus.UP_TO_DATE);
+      expect(mistyped.release === null).assertTrue();
+    });
+
+    it('malformedJsonReturnsErrorWithoutThrowing', 0, () => {
+      const payloads: Array<string> = [
+        '', '   ', '{not json', 'null', '[]', '42', '"x"', 'true',
+        // An HTML login/rate-limit page is not JSON.
+        '<html><body>429</body></html>'
+      ];
+      for (let i = 0; i < payloads.length; i++) {
+        const state: AppUpdateState =
+          parseGitHubWebLatestJson(payloads[i], '1.0.0');
+        expect(state.status).assertEqual(UpdateCheckStatus.ERROR);
+        expect(state.errorMessage.length > 0).assertTrue();
+        expect(state.hasUpdate).assertFalse();
+        expect(state.release === null).assertTrue();
+      }
+    });
+  });
+
   describe('updateCheckerConstants', () => {
     it('pinsRepositoryEndpointsAndCadence', 0, () => {
       expect(GITHUB_UPDATE_REPO).assertEqual('CX330J/ArkWeb-Muse');
@@ -704,10 +987,35 @@ export default function gitHubUpdateCheckerTest() {
       // Zero-rate-limit fallback feed served by github.com (not the API).
       expect(GITHUB_RELEASES_ATOM_URL)
         .assertEqual('https://github.com/CX330J/ArkWeb-Muse/releases.atom');
+      // Four-tier chain: two CDN manifest edges + the web-frontend JSON tier.
+      expect(GITHUB_MANIFEST_JSDELIVR_URL)
+        .assertEqual('https://cdn.jsdelivr.net/gh/CX330J/ArkWeb-Muse@main/release.json');
+      expect(GITHUB_MANIFEST_FASTLY_URL)
+        .assertEqual('https://fastly.jsdelivr.net/gh/CX330J/ArkWeb-Muse@main/release.json');
+      expect(GITHUB_WEB_LATEST_URL)
+        .assertEqual('https://github.com/CX330J/ArkWeb-Muse/releases/latest');
       expect(UPDATE_CHECK_COOLDOWN_MS).assertEqual(21600000);
       expect(UPDATE_CHECK_TIMEOUT_MS).assertEqual(10000);
       expect(typeof fetchLatestGitHubRelease).assertEqual('function');
       expect(typeof parseGitHubReleasesAtom).assertEqual('function');
+      expect(typeof parseReleaseManifestJson).assertEqual('function');
+      expect(typeof parseGitHubWebLatestJson).assertEqual('function');
+    });
+
+    it('ordersEveryTierAsDistinctHttpsUrl', 0, () => {
+      const urls: Array<string> = [
+        GITHUB_MANIFEST_JSDELIVR_URL,
+        GITHUB_MANIFEST_FASTLY_URL,
+        GITHUB_RELEASES_ATOM_URL,
+        GITHUB_WEB_LATEST_URL,
+        GITHUB_LATEST_RELEASE_API
+      ];
+      for (let i = 0; i < urls.length; i++) {
+        expect(urls[i].startsWith('https://')).assertTrue();
+        for (let j = i + 1; j < urls.length; j++) {
+          expect(urls[i] === urls[j]).assertFalse();
+        }
+      }
     });
   });
 }
