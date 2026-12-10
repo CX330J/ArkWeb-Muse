@@ -165,17 +165,17 @@ export function normalizeProfileIndex(parsed: ProfileIndexFile): ProfileIndexFil
   const existingFps: Array<MobileUsFingerprint> = [];
   const rawEntries: Array<ProfileIndexEntry> = parsed.profiles;
   for (let i = 0; i < rawEntries.length; i++) {
-    const e: ProfileIndexEntry = rawEntries[i];
-    if (e === null || e === undefined) {
+    const rawEntry: ProfileIndexEntry = rawEntries[i];
+    if (rawEntry === null || rawEntry === undefined) {
       continue;
     }
-    const id: string = entryString(e.id, '');
+    const id: string = entryString(rawEntry.id, '');
     if (id.length === 0 || seenIds.has(id)) {
       continue;
     }
     seenIds.add(id);
     const rawFp: MobileUsFingerprint | null =
-      (e.fingerprint !== undefined && e.fingerprint !== null) ? e.fingerprint : null;
+      (rawEntry.fingerprint !== undefined && rawEntry.fingerprint !== null) ? rawEntry.fingerprint : null;
     let fp: MobileUsFingerprint;
     if (rawFp === null) {
       // Missing fingerprint object (very old build): generate a fresh one.
@@ -186,15 +186,15 @@ export function normalizeProfileIndex(parsed: ProfileIndexFile): ProfileIndexFil
     existingFps.push(fp);
     const entry: ProfileIndexEntry = {
       id: id,
-      name: entryString(e.name, buildProfileName(i + 1)),
-      badgeText: entryString(e.badgeText, buildBadgeText(i + 1)),
-      accentColor: entryString(e.accentColor, accentColorForSlot(i)),
-      createdAt: entryNumber(e.createdAt, Date.now()),
-      lastUsedAt: entryNumber(e.lastUsedAt, Date.now()),
-      cookieCount: Math.max(0, entryNumber(e.cookieCount, 0)),
-      lastUrl: sanitizePersistedLastUrl(entryString(e.lastUrl, '')),
+      name: entryString(rawEntry.name, buildProfileName(i + 1)),
+      badgeText: entryString(rawEntry.badgeText, buildBadgeText(i + 1)),
+      accentColor: entryString(rawEntry.accentColor, accentColorForSlot(i)),
+      createdAt: entryNumber(rawEntry.createdAt, Date.now()),
+      lastUsedAt: entryNumber(rawEntry.lastUsedAt, Date.now()),
+      cookieCount: Math.max(0, entryNumber(rawEntry.cookieCount, 0)),
+      lastUrl: sanitizePersistedLastUrl(entryString(rawEntry.lastUrl, '')),
       fingerprint: fp,
-      isIncognito: e.isIncognito === true
+      isIncognito: rawEntry.isIncognito === true
     };
     entries.push(entry);
   }

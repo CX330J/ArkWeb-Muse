@@ -131,6 +131,7 @@ import {
   TITLE_STARTUP_GRACE_MS
 } from '../core/notifications/NotificationModels';
 import { FB_CONTENT_CDN_ORIGIN, FB_STATIC_CDN_ORIGIN, MUSE_PERF_LOG_PREFIX } from './WebLifecycle';
+import { WEB_NOTIFICATION_CONTENT_HELPERS } from './WebNotificationContent';
 
 /** Default script rule list — Muse web origins only. */
 export const DEFAULT_SCRIPT_RULES: Array<string> = ['https://muse.ai', 'https://*.muse.ai'];
@@ -323,6 +324,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var t=safeText(v).replace(/^\\s+|\\s+$/g,"");' +
   'if(max>0&&t.length>max){t=t.slice(0,max);}' +
   'return t;}catch(e){return "";}};' +
+  WEB_NOTIFICATION_CONTENT_HELPERS +
   'var TEXT_FIELDS=["text","content","body","message","summary","description",' +
   '"prompt","preview","title","name","task_title","action","tool_name","reason","error",' +
   '"delta","text_append"];' +
@@ -400,7 +402,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   // The reader refuses to touch the DOM while the page is visible, so
   // foreground browsing pays exactly zero.
   'var DOM_SELECTORS=["[data-message-author-role=\\"assistant\\"]",' +
-  '"[data-role=\\"assistant\\"]","[role=\\"listitem\\"]","article","main p"];' +
+  '"[data-role=\\"assistant\\"]"];' +
   'var DOM_CHROME_SELECTOR="nav,header,footer,textarea,input,button,form,' +
   '[role=\\"navigation\\"],[role=\\"banner\\"],[role=\\"contentinfo\\"]";' +
   'var isTimestampLike=function(t){try{' +
@@ -422,8 +424,11 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'if(text.length===0||isTimestampLike(text)){return "";}' +
   'return text;' +
   '}catch(e){return "";}};' +
-  'var extractLatestDomPreview=function(){try{' +
-  'if(document.hidden!==true){return "";}' +
+  // A DOM preview must belong to the requested message. Broad article/main
+  // fallbacks could expose an old reply or the user's own input.
+  'var extractLatestDomPreview=function(messageId){try{' +
+  'if(!messageId){return "";}' +
+  'if(!contentBackground()){return "";}' +
   'if(!document.querySelectorAll){return "";}' +
   'for(var s=0;s<DOM_SELECTORS.length;s++){' +
   'var nodes=document.querySelectorAll(DOM_SELECTORS[s]);' +
@@ -431,6 +436,10 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var last=nodes.length-1;var stop=last-DOM_PREVIEW_WALK+1;' +
   'if(stop<0){stop=0;}' +
   'for(var i=last;i>=stop;i--){' +
+  'var el=nodes[i];var owner=el.closest?el.closest("[data-message-id]"):null;' +
+  'var id=el.getAttribute?el.getAttribute("data-message-id"):"";' +
+  'if(!id&&owner){id=owner.getAttribute("data-message-id");}' +
+  'if(id!==messageId){continue;}' +
   'var text=readDomNodeText(nodes[i]);' +
   'if(text.length>0){return text;}' +
   '}' +
@@ -444,9 +453,9 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var buildPayload=function(title,body,tag,options){' +
   'var opts=options||{};' +
   'var data=(opts.data&&typeof opts.data==="object")?opts.data:{};' +
-  'var sessionId=safeText(tag||data.sessionId||data.session_id);' +
+  'var sessionId=safeText(data.sessionId||data.session_id||data.thread_id||tag);' +
   'var messageId=safeText(data.messageId||data.message_id);' +
-  'var url=safeText(data.url);' +
+  'var url=notificationTargetUrl(data.url,sessionId);' +
   'var kind=safeText(data.kind);' +
   'if(kind!=="chat"&&kind!=="task"&&kind!=="approval"&&kind!=="system"){kind="chat";}' +
   // Iteration 31F: title-fallback events carry source:"title" so the native
@@ -460,7 +469,9 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var now=Date.now();' +
   'return{eventId:"web:"+sessionId+":"+messageId+":"+now.toString(36)+":"+eventSeq,' +
   'source:source,profileId:"",sessionId:sessionId,messageId:messageId,' +
-  'title:safeText(title||"Muse"),body:clampRaw(body,MAX_BODY_CHARS),url:url,kind:kind,' +
+  'agentName:kind==="chat"?resolveAgentName(data):"",' +
+  'contentStage:body?"final":"pending",' +
+  'title:safeText(title||"Muse"),body:clampRaw(body,kind==="chat"?CHAT_PREVIEW_CHARS:MAX_BODY_CHARS),url:url,kind:kind,' +
   'silent:opts.silent===true,unreadCount:unread,timestamp:now,tag:safeText(tag)};' +
   '};' +
   'var MuseNotification=function(title,options){' +
@@ -470,17 +481,19 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'this.body=safeText(opts.body);' +
   // Iteration 31F: an empty body (the "Muse" stub case) falls back to the
   // bounded background DOM preview; foreground pages never pay a DOM read.
-  'if(this.body.length===0){this.body=extractLatestDomPreview();}' +
+  'if(this.body.length===0){this.body=extractChatText(data0,safeText(data0.message_id||data0.messageId));}' +
+  'if(this.body.length===0){this.body=extractLatestDomPreview(safeText(data0.message_id||data0.messageId));}' +
   'this.tag=safeText(opts.tag);' +
   // Same session key buildPayload() uses: tag || data.sessionId. The native
   // side hashes the PUBLISHED sessionId, so close() must cancel that exact
   // id even when `tag` is empty (P2-APP-22).
-  'this.__museSessionId=safeText(opts.tag||data0.sessionId||data0.session_id);' +
+  'this.__museSessionId=safeText(data0.sessionId||data0.session_id||data0.thread_id||opts.tag);' +
   'this.data=opts.data;' +
   'this.silent=opts.silent===true;' +
   'this.onclick=(typeof opts.onclick==="function")?opts.onclick:null;' +
   'this.onclose=null;this.onerror=null;this.__museClosed=false;' +
-  'post(buildPayload(this.title,this.body,this.tag,opts));' +
+  'var notificationPayload=buildPayload(this.title,this.body,this.tag,opts);' +
+  'post(notificationPayload);retryPreview(notificationPayload);' +
   '};' +
   'MuseNotification.prototype.close=function(){' +
   'this.__museClosed=true;' +
@@ -500,6 +513,27 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'try{Object.defineProperty(window,"Notification",{' +
   'configurable:true,writable:true,value:MuseNotification});}' +
   'catch(e){window.Notification=MuseNotification;}' +
+  // Retry only explicit message ids, bounded to four pending notifications.
+  // This handles a native Notification arriving just before React commits
+  // that same reply, without polling or observing the whole document.
+  'var pendingPreviews=[];' +
+  'var retryPreview=function(payload){try{' +
+  'if(payload.kind!=="chat"||!payload.messageId||pendingPreviews.length>=4){return;}' +
+  'if(payload.body&&payload.agentName){return;}' +
+  'var item={payload:payload,href:String(location.href||""),attempt:0};' +
+  'pendingPreviews.push(item);' +
+  'var remove=function(){var index=pendingPreviews.indexOf(item);if(index>=0){pendingPreviews.splice(index,1);}};' +
+  'var retry=function(){try{' +
+  'if(String(location.href||"")!==item.href||(!document.hidden&&isForeground())){remove();return;}' +
+  'var beforeBody=payload.body;var beforeName=payload.agentName;' +
+  'if(!payload.body){payload.body=extractLatestDomPreview(payload.messageId);}' +
+  'payload.agentName=resolveAgentName({})||payload.agentName;' +
+  'if(payload.body!==beforeBody||payload.agentName!==beforeName){' +
+  'var update=Object.assign({},payload);update.silent=true;post(update);}' +
+  'item.attempt++;if(item.attempt>=4||(payload.body&&payload.agentName)){remove();return;}' +
+  'setTimeout(retry,1000);' +
+  '}catch(e){remove();}};setTimeout(retry,250);' +
+  '}catch(e){}};' +
   'var titleTag="page-title";' +
   'var lastTitle="";var graceUntil=0;var titleTimer=0;' +
   'var lastTagNotifyAt=0;var lastSessionNotifyAt=0;' +
@@ -520,7 +554,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'if(now-lastTagNotifyAt<' + TAG_COOLDOWN_MS.toString() + '){return;}' +
   'if(now-lastSessionNotifyAt<' + SESSION_COOLDOWN_MS.toString() + '){return;}' +
   'lastTagNotifyAt=now;lastSessionNotifyAt=now;' +
-  'var preview=extractLatestDomPreview();' +
+  'var preview="";' +
   'post(buildPayload(title,preview,titleTag,' +
   '{source:"title",data:{sessionId:titleTag,kind:"chat",unreadCount:unread}}));' +
   '}catch(e){}};' +
@@ -601,10 +635,13 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var payload=(obj.payload&&typeof obj.payload==="object")?obj.payload:obj;' +
   'var text=extractStreamText(payload);' +
   'if(text.length===0){return;}' +
-  'var key=readId(payload.session_id)||readId(payload.sessionId)' +
+  'var streamSession=readId(payload.session_id)||readId(payload.sessionId)' +
   '||readId(obj.session_id)||readId(obj.sessionId)' +
-  '||readId(payload.message_id)||readId(payload.messageId)' +
-  '||readId(obj.message_id)||readId(obj.messageId)||"default";' +
+  '||readId(payload.thread_id)||"";' +
+  'var streamMessage=readId(payload.message_id)||readId(payload.messageId)' +
+  '||readId(obj.message_id)||readId(obj.messageId);' +
+  'if(!streamMessage){return;}' +
+  'var key=JSON.stringify([streamSession,streamMessage]);' +
   'if(streamBuffers[key]===undefined){' +
   'if(streamKeys.length>=MAX_ACTIVE_STREAMS){' +
   'var oldest=streamKeys.shift();' +
@@ -625,7 +662,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   // O(1) pure-JS pre-filter FIRST: reject token deltas and frames without
   // any actionable marker before crossing the JS→native IPC bridge.
   'if(raw.indexOf("delta.text_append")>=0){' +
-  'if(hidden){bufferDeltaText(raw);}' +
+  'if(contentBackground()){bufferDeltaText(raw);}' +
   'return;' +
   '}' +
   'if(raw.indexOf("approval")<0&&raw.indexOf("task.status")<0' +
@@ -640,11 +677,12 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'if(!obj||typeof obj!=="object"){return;}' +
   'var eventName=readText(obj.event)||readText(obj.type);' +
   'if(eventName==="delta.text_append"){return;}' +
-  'var payload=(obj.payload&&typeof obj.payload==="object")?obj.payload:{};' +
+  'var payload=(obj.payload&&typeof obj.payload==="object")?obj.payload:obj;' +
   'var sessionId=readId(payload.session_id)||readId(payload.sessionId)' +
-  '||readId(payload.conversation_id)||readId(obj.session_id)||readId(obj.sessionId);' +
+  '||readId(payload.thread_id)||readId(payload.conversation_id)||readId(obj.session_id)||readId(obj.sessionId);' +
   'var messageId=readId(payload.message_id)||readId(payload.messageId)' +
-  '||readId(obj.message_id)||readId(obj.messageId);' +
+  '||readId(obj.message_id)||readId(obj.messageId)' +
+  '||readId(payload.message&&payload.message.id);' +
   'var status=readText(payload.status)||readText(obj.status);' +
   'var kind="";var title="";var body="";' +
   'if(eventName==="approval_request"||eventName==="approval.request"){' +
@@ -669,25 +707,30 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'body=clampText(taskDetail,MAX_BODY_CHARS)||statusLabel;' +
   '}else if(eventName==="message.assistant"||eventName==="delta.message_done"){' +
   'kind="chat";' +
-  'var threadTitle=extractText(payload.thread_title)' +
-  '||extractText(payload.conversation_title)||extractText(payload.title);' +
-  'var replyText=extractText(payload)||extractText(obj);' +
-  'if(replyText.length>0&&replyText===threadTitle){replyText="";}' +
-  'var buffered=takeStreamBuffer(sessionId||messageId||"default");' +
-  'if(replyText.length===0){replyText=buffered;}' +
-  'if(replyText.length===0){replyText=extractLatestDomPreview();}' +
-  'title=clampText(threadTitle,TITLE_MAX_CHARS)||"Muse · 新回复";' +
-  'body=clampText(replyText,MAX_BODY_CHARS)||"收到一条新回复，点击查看详情";' +
+  'var bufferKey=JSON.stringify([sessionId,messageId]);' +
+  'var buffered=takeStreamBuffer(bufferKey);' +
+  'if(eventName==="delta.message_done"&&status&&status!=="completed"){return;}' +
+  'var replyText=extractChatText(payload,messageId);' +
+  'var finalContent=payload.transcript||payload.transcript_json||payload.transcriptJson' +
+  '||payload.override_source||payload.overrideSource;' +
+  'if(replyText.length===0&&!finalContent){replyText=buffered;}' +
+  'if(replyText.length===0&&!finalContent){replyText=extractLatestDomPreview(messageId);}' +
+  'var isReplacement=payload.override_source==="static_response"||payload.overrideSource==="static_response";' +
+  'if(finalContent&&!replyText&&!isReplacement){return;}' +
+  'title=resolveAgentName(payload)||"Muse";' +
+  'body=clampText(replyText,CHAT_PREVIEW_CHARS);' +
   '}else{return;}' +
   // Iteration 49D: `fg` was computed once above for this synchronous handler,
   // so any visible+foreground frame already returned before parsing. No
   // second native isForeground() probe is needed on this path.
   'var url="";' +
-  'try{url=String(location.href||"");}catch(e){url="";}' +
+  'try{url=notificationTargetUrl(payload.url||payload.chat_url,sessionId);}catch(e){url="";}' +
   'var eventId="ws:"+eventName+":"+sessionId+":"+messageId+":"+status;' +
-  'post({eventId:eventId,source:"websocket",profileId:"",sessionId:sessionId,' +
+  'var notificationPayload={eventId:eventId,source:"websocket",profileId:"",sessionId:sessionId,' +
   'messageId:messageId,title:title,body:body,url:url,kind:kind,silent:false,' +
-  'unreadCount:0,timestamp:Date.now()});' +
+  'agentName:kind==="chat"?resolveAgentName(payload):"",' +
+  'contentStage:kind==="chat"?(isReplacement?"replacement":(eventName==="delta.message_done"?"final":"preview")):"final",' +
+  'unreadCount:0,timestamp:Date.now()};post(notificationPayload);retryPreview(notificationPayload);' +
   '}catch(e){}};' +
   'var Wrapped=new Proxy(NativeWS,{' +
   'construct:function(target,args){' +

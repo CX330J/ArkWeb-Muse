@@ -122,6 +122,12 @@ import {
   shouldRearmFrameBoost
 } from '../core/performance/FrameRateHelper';
 import { appLogger } from '../core/logging/SafeLogger';
+import {
+  APP_FOREGROUND_KEY,
+  NotificationHostScope,
+  NOTIFY_PAYLOAD_SENTINEL
+} from '../core/notifications/NotificationModels';
+import { buildNotificationForegroundScript } from './WebNotificationContent';
 import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
 import {
   BlanklessCommitResult,
@@ -193,7 +199,7 @@ const ERROR_PAGE_RAWFILE: string = 'web_error.html';
  * P1-2 / audit-2: exported so AppCoordinator (iter34e) can import the exact
  * shared constant instead of re-declaring the literal and silently drifting.
  */
-export const NOTIFY_PAYLOAD_SENTINEL: string = '__payload__';
+export { NOTIFY_PAYLOAD_SENTINEL };
 /** Stable permission JSON — built once, reused across every re-render. */
 const NOTIFY_BRIDGE_PERMISSION: string = buildNotifyBridgePermission();
 
@@ -519,6 +525,10 @@ export class MuseNotifyBridge {
 export struct MuseWebHost {
   /** Account profile id backing this web view (isolation bookkeeping). */
   @Prop profileId: string = '';
+  @Prop hostMountKey: string = '';
+  @StorageProp(APP_FOREGROUND_KEY) @Watch('onNativeForegroundChanged')
+  private nativeForeground: boolean = true;
+  private notificationScope: NotificationHostScope = new NotificationHostScope('', '');
   /** Incognito mode for the underlying ArkWeb profile. */
   @Prop isIncognito: boolean = false;
   /** Mobile-US fingerprint driving UA / Client Hints / Accept-Language. */
@@ -602,14 +612,15 @@ export struct MuseWebHost {
   onPermissionRequestCallback?: (event: OnPermissionRequestEvent) => void;
   onWindowNewCallback?: (targetUrl: string, isUserTrigger: boolean, handler: ControllerHandler) => void;
   onContextMenuShowCallback?: (event: OnContextMenuShowEvent) => boolean;
-  onTitleChange?: (title: string) => void;
+  onTitleChange?: (title: string, scope: NotificationHostScope) => void;
   /** Web `window.Notification` events forwarded through the JS bridge. */
-  onWebNotificationCallback?: (title: string, body: string, tag: string) => void;
+  onWebNotificationCallback?: (title: string, body: string, tag: string,
+    scope: NotificationHostScope) => void;
   /** Optional bridge capability probes (Worker 2 / AppCoordinator wiring). */
   isNotificationEnabledProvider?: () => boolean;
   isAppForegroundProvider?: () => boolean;
   /** Optional cancel/withdraw sink for `museNotifyBridge.cancel(tag)`. */
-  onWebNotificationCancel?: (tag: string) => void;
+  onWebNotificationCancel?: (tag: string, scope: NotificationHostScope) => void;
 
   /**
    * Optional cold-start navigation authority (P1-2 / audit-2).
@@ -773,24 +784,42 @@ export struct MuseWebHost {
     // A tick already carried over from a previous mount is history, not a
     // live route switch: seed the watch baseline so it can never reload.
     this.lastPipelinedSwitchTick = this.pipelinedSwitchTick;
+    const scope: NotificationHostScope = new NotificationHostScope(this.profileId, this.hostMountKey);
+    this.notificationScope = scope;
     this.notifyBridge.onNotify = (title: string, body: string, tag: string): void => {
-      if (this.onWebNotificationCallback) {
-        this.onWebNotificationCallback(title, body, tag);
+      if (!this.disposed && this.onWebNotificationCallback) {
+        this.onWebNotificationCallback(title, body, tag, scope);
       }
     };
     this.notifyBridge.onCancel = (tag: string): void => {
-      if (this.onWebNotificationCancel) {
-        this.onWebNotificationCancel(tag);
+      if (!this.disposed && this.onWebNotificationCancel) {
+        this.onWebNotificationCancel(tag, scope);
       }
     };
     this.notifyBridge.isEnabledProvider = (): boolean => {
-      return this.isNotificationEnabledProvider ? this.isNotificationEnabledProvider() : true;
+      return !this.disposed && (this.isNotificationEnabledProvider ? this.isNotificationEnabledProvider() : true);
     };
     this.notifyBridge.isForegroundProvider = (): boolean => {
-      return this.isAppForegroundProvider ? this.isAppForegroundProvider() : true;
+      return this.disposed || (this.isAppForegroundProvider ? this.isAppForegroundProvider() : true);
     };
     // Iter 39: the initial isDark value is not a theme transition.
     this.themeSeen = true;
+  }
+
+  private onNativeForegroundChanged(): void {
+    this.syncNotificationForeground();
+  }
+
+  private syncNotificationForeground(): void {
+    if (!this.canTouchController()) {
+      return;
+    }
+    this.controller.runJavaScript(buildNotificationForegroundScript(this.nativeForeground))
+      .catch((): void => {
+        if (!this.disposed) {
+          appLogger.warn(TAG, 'notification lifecycle state delivery failed');
+        }
+      });
   }
 
   /** Cancel the pending deferred post-gate prewarm timer, if any. */
@@ -1458,6 +1487,10 @@ export struct MuseWebHost {
     // disposed host and refuses every controller call.
     this.disposed = true;
     this.controllerAttached = false;
+    this.notifyBridge.onNotify = (title: string, body: string, tag: string): void => {};
+    this.notifyBridge.onCancel = (tag: string): void => {};
+    this.notifyBridge.isEnabledProvider = (): boolean => false;
+    this.notifyBridge.isForegroundProvider = (): boolean => true;
     // Iter 39: a detached host's generation must never enable a frame later.
     this.blanklessSession.invalidateOnTransition('unmount', (): void => {
     });
@@ -1704,6 +1737,7 @@ export struct MuseWebHost {
               return;
             }
             this.controllerAttached = true;
+            this.syncNotificationForeground();
             // Numeric-only marker (D8): the browser-side truth for the
             // incognito state actually bound to this controller. A stale
             // renderer-side `isIncognito:1` after leaving incognito is then
@@ -1863,6 +1897,7 @@ export struct MuseWebHost {
               return;
             }
             this.perfTracker.markPageEnd();
+            this.syncNotificationForeground();
             if (this.startupTimeline !== null) {
               this.startupTimeline.mark(StartupPhase.PAGE_END, Date.now());
             }
@@ -1954,7 +1989,7 @@ export struct MuseWebHost {
             }
             this.lastTitle = event.title;
             if (this.onTitleChange) {
-              this.onTitleChange(event.title);
+              this.onTitleChange(event.title, this.notificationScope);
             }
             this.publishState(false, '');
           })

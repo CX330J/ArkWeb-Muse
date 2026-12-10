@@ -740,6 +740,12 @@ export class SessionIsolator implements ISessionIsolator {
    * the single shared jar. A re-entrant call fails closed instead.
    */
   private sanitizeInFlight: boolean = false;
+  private restoreHealthy: boolean = false;
+
+  /** Partial/decryption failures must never certify a crash-safe clean jar. */
+  isLastRestoreHealthy(): boolean {
+    return this.restoreHealthy;
+  }
 
   constructor(repo: IProfileRepository, logger: ILogger, ops?: WebSandboxOps) {
     this.repo = repo;
@@ -751,7 +757,8 @@ export class SessionIsolator implements ISessionIsolator {
     profileId: string,
     activeUrl: string,
     runJs: (script: string) => Promise<string>,
-    hasCompletedMuseLoad: boolean = false
+    hasCompletedMuseLoad: boolean = false,
+    requireDurable: boolean = false
   ): Promise<ProfileVaultPayload> {
     // 1. Full cookie dump (API 23+): includes HttpOnly/Secure/SameSite.
     let cookies: Array<CookieRecord> = [];
@@ -761,6 +768,9 @@ export class SessionIsolator implements ISessionIsolator {
       cookies = SessionIsolator.mapWebCookies(rawCookies);
     } catch (err) {
       this.logger.error(TAG, 'fetchAllCookies failed: ' + JSON.stringify(err));
+      if (requireDurable) {
+        throw new Error('读取当前账号会话失败，已保留当前账号，请重试');
+      }
     }
     // 2. Storage snapshot via injected JS (graceful on blank/error pages).
     let snapshot: StorageSnapshot = {
@@ -774,6 +784,12 @@ export class SessionIsolator implements ISessionIsolator {
       snapshot = parseStorageCaptureJson(raw);
     } catch (err) {
       this.logger.warn(TAG, 'storage capture failed: ' + JSON.stringify(err));
+      if (requireDurable) {
+        throw new Error('读取网页存储失败，已保留当前账号，请重试');
+      }
+    }
+    if (requireDurable && hasCompletedMuseLoad && !isAllowedMuseHost(snapshot.origin)) {
+      throw new Error('当前网页会话尚未可靠保存，已保留当前账号，请重试');
     }
     // Iter 44B P0 vault-overwrite shield: never replace a healthy stored
     // session with an empty/aborted capture. The stored payload is loaded
@@ -803,13 +819,15 @@ export class SessionIsolator implements ISessionIsolator {
       lastUrl: activeUrl,
       savedAt: Date.now()
     };
-    // Iter 51: persisting the vault is best-effort at the CAPTURE boundary.
-    // A HUKS / disk failure here must never abort an account switch with an
-    // uncaught rejection — the sandbox wipe that follows is still correct.
+    // Background capture may be best effort. A destructive switch requests
+    // durability and must stop BEFORE the caller wipes the shared sandbox.
     try {
       await this.repo.saveVault(profileId, payload);
     } catch (err) {
       this.logger.error(TAG, 'saveVault failed during capture: ' + JSON.stringify(err));
+      if (requireDurable) {
+        throw new Error('当前账号会话保存失败，已保留当前账号，请重试');
+      }
     }
     this.logger.info(TAG, 'captured profile ' + profileId
       + ' cookies=' + cookies.length.toString()
@@ -1042,6 +1060,7 @@ export class SessionIsolator implements ISessionIsolator {
   }
 
   async restoreProfileSession(profileId: string): Promise<ProfileVaultPayload | null> {
+    this.restoreHealthy = false;
     let loaded: ProfileVaultPayload | null = null;
     try {
       loaded = await this.repo.loadVault(profileId);
@@ -1053,6 +1072,7 @@ export class SessionIsolator implements ISessionIsolator {
     }
     const payload: ProfileVaultPayload | null = sanitizeVaultPayload(loaded, profileId);
     if (payload === null) {
+      this.restoreHealthy = loaded === null;
       this.logger.info(TAG, 'no vault for profile ' + profileId + ' (fresh session)');
       return null;
     }
@@ -1076,8 +1096,10 @@ export class SessionIsolator implements ISessionIsolator {
       }
     }
     // ALWAYS persist whatever was accepted, even after per-cookie failures.
+    let persisted: boolean = false;
     try {
       this.ops.saveCookieSync();
+      persisted = true;
     } catch (err) {
       this.logger.error(TAG, 'cookie save failed after restore');
     }
@@ -1088,6 +1110,7 @@ export class SessionIsolator implements ISessionIsolator {
     }
     this.logger.info(TAG, 'restored profile ' + profileId
       + ' cookies=' + payload.cookies.length.toString());
+    this.restoreHealthy = persisted && failures === 0 && skipped === 0;
     return payload;
   }
 

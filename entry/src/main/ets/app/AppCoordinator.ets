@@ -21,10 +21,13 @@ import { AppNotificationService } from '../core/notifications/AppNotificationSer
 import {
   APP_FOREGROUND_KEY,
   NotificationPayload,
+  NotificationDeliveryQueue,
+  NotificationHostScope,
   NotificationRoute,
   NotificationThrottle,
   PendingNotificationResolution,
   formatNotificationDisplay,
+  isCurrentNotificationHost,
   parseBridgePayload,
   parseNotificationRoute,
   resolveNotificationThrottleTag,
@@ -1081,8 +1084,10 @@ export class AppCoordinator {
   private static memoryLevelSink: ((level: AbilityConstant.MemoryLevel) => void) | null = null;
 
   private readonly notificationThrottle: NotificationThrottle = new NotificationThrottle();
-  /** True once notifications are confirmed enabled (stops re-checking). */
-  private permissionConfirmed: boolean = false;
+  private readonly notificationDelivery: NotificationDeliveryQueue =
+    new NotificationDeliveryQueue(this.notificationThrottle);
+  /** Serialize foreground permission refreshes without caching system settings forever. */
+  private permissionCheckInFlight: boolean = false;
   private titleBaseline: string = '';
   private titleBaselineAt: number = 0;
 
@@ -1607,7 +1612,7 @@ export class AppCoordinator {
           const payload = await isolator.restoreProfileSession(this.activeProfile.id);
           this.pendingStorageRestoreScript = payload !== null
             ? isolator.buildStorageRestoreScript(payload.storage) : '';
-          this.cookieJarRestoreHealthy = true;
+          this.cookieJarRestoreHealthy = isolator.isLastRestoreHealthy();
         } catch (err) {
           CoreServices.logger.warn(TAG,
             'cold-start session restore failed: ' + this.errText(err));
@@ -2890,9 +2895,8 @@ export class AppCoordinator {
       jarEpoch: this.cookieJarEpoch,
       updatedAtMs: Date.now()
     };
-    const prefs: IPreferencesStore = CoreServices.prefs;
-    await prefs.putNumber(COOKIE_JAR_EPOCH, this.cookieJarEpoch);
-    await prefs.putString(COOKIE_JAR_MARKER_JSON, serializeCookieJarMarker(marker));
+    await CoreServices.prefs.putNumberDurable(COOKIE_JAR_EPOCH, this.cookieJarEpoch);
+    await CoreServices.prefs.putStringDurable(COOKIE_JAR_MARKER_JSON, serializeCookieJarMarker(marker));
     CoreServices.logger.info(TAG, 'cookieJar dirty reason=' + reason
       + ' epoch=' + this.cookieJarEpoch.toString());
   }
@@ -2912,9 +2916,8 @@ export class AppCoordinator {
       jarEpoch: this.cookieJarEpoch,
       updatedAtMs: Date.now()
     };
-    const prefs: IPreferencesStore = CoreServices.prefs;
-    await prefs.putNumber(COOKIE_JAR_EPOCH, this.cookieJarEpoch);
-    await prefs.putString(COOKIE_JAR_MARKER_JSON, serializeCookieJarMarker(marker));
+    await CoreServices.prefs.putNumberDurable(COOKIE_JAR_EPOCH, this.cookieJarEpoch);
+    await CoreServices.prefs.putStringDurable(COOKIE_JAR_MARKER_JSON, serializeCookieJarMarker(marker));
   }
 
   /**
@@ -2940,6 +2943,8 @@ export class AppCoordinator {
     }
     this.cookieJarCleanCommitted = true;
     this.commitCookieJarClean(this.activeProfile.id).catch((): void => {
+      this.cookieJarCleanCommitted = false;
+      CoreServices.logger.warn(TAG, 'cookie jar clean marker was not persisted');
     });
   }
 
@@ -3136,7 +3141,7 @@ export class AppCoordinator {
       if (!current.isIncognito) {
         const url: string = this.currentUrl.length > 0 ? this.currentUrl : current.lastUrl;
         await isolator.captureActiveProfile(current.id, url,
-          (script: string): Promise<string> => this.runJs(script), outgoingMuseLoaded);
+          (script: string): Promise<string> => this.runJs(script), outgoingMuseLoaded, true);
       }
       this.setSwitchProgress(SwitchProgressStage.WIPING, '正在清理 Web 沙箱…', targetId);
       // P0-APP-3: a failed wipe ABORTS the switch BEFORE any target session
@@ -3192,7 +3197,7 @@ export class AppCoordinator {
       const payload = await isolator.restoreProfileSession(targetId);
       this.pendingStorageRestoreScript = payload !== null
         ? isolator.buildStorageRestoreScript(payload.storage) : '';
-      this.cookieJarRestoreHealthy = true;
+      this.cookieJarRestoreHealthy = isolator.isLastRestoreHealthy();
       // The TARGET profile has not loaded a Muse document in this process yet.
       this.museLoadCompleted = false;
       // Iter 39 phase 2 is deferred to the first clean Muse page end (see
@@ -3259,7 +3264,7 @@ export class AppCoordinator {
       if (!current.isIncognito) {
         const url: string = this.currentUrl.length > 0 ? this.currentUrl : current.lastUrl;
         await isolator.captureActiveProfile(current.id, url,
-          (script: string): Promise<string> => this.runJs(script), outgoingMuseLoaded);
+          (script: string): Promise<string> => this.runJs(script), outgoingMuseLoaded, true);
       }
       this.setSwitchProgress(SwitchProgressStage.WIPING, '正在清理 Web 沙箱…', 'incognito');
       // P0-APP-3: never open an incognito session on top of a dirty sandbox
@@ -5625,7 +5630,7 @@ export class AppCoordinator {
    * "UI not ready" failure stays retryable on the next foreground.
    */
   ensureNotificationPermissionOnFirstShow(): void {
-    if (this.permissionConfirmed) {
+    if (this.permissionCheckInFlight) {
       return;
     }
     const context: common.UIAbilityContext | null = this.context;
@@ -5636,13 +5641,12 @@ export class AppCoordinator {
     // The service owns the "asked once" persistence: a denial is never
     // re-prompted, while a transient "UI not ready" failure stays retryable
     // on the next onPageShow().
+    this.permissionCheckInFlight = true;
     this.notificationService.ensurePermissionOnce(context, CoreServices.prefs)
-      .then((enabled: boolean): void => {
-        if (enabled) {
-          this.permissionConfirmed = true;
-        }
-      })
       .catch((): void => {
+        CoreServices.logger.warn(TAG, 'notification permission refresh failed');
+      }).finally((): void => {
+        this.permissionCheckInFlight = false;
       });
   }
 
@@ -5670,18 +5674,43 @@ export class AppCoordinator {
   }
 
   /** `window.Notification.close()` → withdraw the matching native entry. */
-  handleWebNotificationCancel(tag: string): void {
-    if (this.context === null) {
+  handleWebNotificationCancel(tag: string, scope?: NotificationHostScope): void {
+    if (this.context === null || !this.isCurrentNotificationScope(scope)) {
       return;
     }
     this.notificationService.cancelByTag(this.activeProfile.id, tag).catch((): void => {
     });
   }
 
+  private isCurrentNotificationScope(scope: NotificationHostScope | undefined): boolean {
+    return isCurrentNotificationHost(scope, this.activeProfile.id, this.webMountKey,
+      this.switching, this.disposed);
+  }
+
+  private queueWebNotification(payload: NotificationPayload, tag: string,
+    scope: NotificationHostScope | undefined): void {
+    const context: common.UIAbilityContext | null = this.context;
+    if (context === null || !this.isCurrentNotificationScope(scope)) {
+      return;
+    }
+    this.notificationDelivery.deliver(tag, payload,
+      (): boolean => this.isCurrentNotificationScope(scope)
+        && !this.shouldSuppressWebNotification(payload),
+      async (candidate: NotificationPayload): Promise<boolean> => {
+        const published: boolean = await this.notificationService.publishPayload(context, candidate);
+        if (published && (!this.isCurrentNotificationScope(scope) || this.isAppForeground())) {
+          await this.notificationService.cancelByTag(candidate.profileId, candidate.sessionId);
+          return false;
+        }
+        return published;
+      }).catch((): void => {
+        CoreServices.logger.warn(TAG, 'notification delivery failed');
+      });
+  }
+
   /**
-   * A foreground user already sees the live page, so same-account events are
-   * not worth a system notification. Events from another profile (stale page
-   * or push bridge) still notify.
+   * Only the current native-owned host reaches this point. Suppress its
+   * notifications while the user is already viewing the app.
    */
   private shouldSuppressWebNotification(payload: NotificationPayload): boolean {
     if (!this.isAppForeground()) {
@@ -5696,9 +5725,11 @@ export class AppCoordinator {
    * forwards either a structured JSON payload (upgraded shim) or the legacy
    * (title, body, tag) triple; both are normalized by parseBridgePayload.
    */
-  handleWebNotification(titleOrJson: string, body: string, tag: string): void {
+  handleWebNotification(titleOrJson: string, body: string, tag: string,
+    scope?: NotificationHostScope): void {
     const context: common.UIAbilityContext | null = this.context;
-    if (context === null) {
+    if (context === null || !this.isCurrentNotificationScope(scope)
+      || titleOrJson.length > 65536 || body.length > 65536) {
       return;
     }
     const payload: NotificationPayload =
@@ -5715,16 +5746,11 @@ export class AppCoordinator {
     if (formatNotificationDisplay(payload).suppress) {
       return;
     }
-    const now: number = Date.now();
     // P1-1 (audit-2): throttle on the REAL tag. The structured-payload
     // transport marker ('__payload__') is not a tag — using it as the key put
     // every structured event of every session into one shared cooldown.
     const throttleTag: string = resolveNotificationThrottleTag(payload, tag);
-    if (!this.notificationThrottle.allow(throttleTag, payload.sessionId, payload.eventId, now)) {
-      return;
-    }
-    this.notificationService.publishPayload(context, payload).catch((): void => {
-    });
+    this.queueWebNotification(payload, throttleTag, scope);
   }
 
   /**
@@ -5732,9 +5758,9 @@ export class AppCoordinator {
    * (badge appeared / count changed / cleared); plain page navigation and
    * the first 1500 ms after load are ignored.
    */
-  handleTitleChange(title: string): void {
+  handleTitleChange(title: string, scope?: NotificationHostScope): void {
     const context: common.UIAbilityContext | null = this.context;
-    if (context === null) {
+    if (context === null || !this.isCurrentNotificationScope(scope)) {
       return;
     }
     const now: number = Date.now();
@@ -5764,12 +5790,7 @@ export class AppCoordinator {
       unreadCount: 0,
       timestamp: now
     };
-    if (!this.notificationThrottle.allow('page-title', 'title:' + this.activeProfile.id,
-      payload.eventId, now)) {
-      return;
-    }
-    this.notificationService.publishPayload(context, payload).catch((): void => {
-    });
+    this.queueWebNotification(payload, 'page-title', scope);
   }
 
   /**
@@ -5799,6 +5820,7 @@ export class AppCoordinator {
       this.profiles, this.activeProfile.id, route.profileId);
     if (resolution.missingTarget) {
       this.toast('目标账号已不存在，已保留当前账号');
+      return;
     }
     if (resolution.shouldSwitch) {
       // The current controller belongs to the OLD profile and is about to be
@@ -5811,14 +5833,15 @@ export class AppCoordinator {
       if (this.activeProfile.id !== resolution.targetProfileId) {
         // Switch failed (busy / deleted): never leave a stale route pending.
         this.pendingNotificationUrl = '';
-        if (route.url.length > 0) {
-          this.applyPendingNotificationUrl(route.url);
-        }
+        this.toast('目标账号切换未完成，已保留当前页面');
+        return;
       }
     } else if (route.url.length > 0) {
       // Gate-aware: load now on a warm start, or hold until the proxy gate
       // opens so a cold-start tap is never dropped by onLoadIntercept.
       this.applyPendingNotificationUrl(route.url);
+    } else if (route.sessionId.length > 0) {
+      this.toast('通知未提供会话地址，请在 Muse 会话列表查看');
     }
     const context: common.UIAbilityContext | null = this.context;
     if (context !== null) {

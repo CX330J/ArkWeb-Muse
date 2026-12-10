@@ -30,6 +30,7 @@ import { common, wantAgent, WantAgent, Want } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { IPreferencesStore } from '../../contracts/CoreContracts';
+import { appLogger } from '../logging/SafeLogger';
 import {
   FormattedNotificationContent,
   NotificationKind,
@@ -178,17 +179,25 @@ export class AppNotificationService {
       const agent: WantAgent = await this.resolveWantAgent(context, payload, notificationId);
       const request: notificationManager.NotificationRequest = {
         id: notificationId,
-        notificationSlotType: this.slotTypeForKind(payload.kind),
+        notificationSlotType: payload.silent
+          ? notificationManager.SlotType.CONTENT_INFORMATION : this.slotTypeForKind(payload.kind),
         content: this.buildNotificationContent(formatted),
         wantAgent: agent,
         groupName: notificationGroupName(payload.profileId),
         isAlertOnce: true,
-        // The system accumulates badgeNumber per publish; unread events show
-        // their count, every other event still raises the badge by one.
-        badgeNumber: payload.unreadCount > 0 ? payload.unreadCount : 1,
-        appMessageId: payload.eventId
+        // publish() adds a delta; content updates add zero. Server-provided
+        // absolute unread counts are applied separately after publication.
+        badgeNumber: payload.isUpdate === true || payload.unreadCount > 0 ? 0 : 1,
+        appMessageId: payload.publicationId !== undefined ? payload.publicationId : payload.eventId
       };
       await notificationManager.publish(request);
+      if (payload.isUpdate !== true && payload.unreadCount > 0) {
+        try {
+          await notificationManager.setBadgeNumber(payload.unreadCount);
+        } catch (err) {
+          appLogger.warn('Notifications', 'badge update failed code=' + this.errCode(err).toString());
+        }
+      }
       this.trackId(payload.profileId, notificationId);
       // Map BOTH the published session key (sessionId, else kind) and the raw
       // sessionId (possibly empty) so any close() variant resolves the exact
@@ -198,7 +207,7 @@ export class AppNotificationService {
       this.sessionIds.set(this.sessionKey(payload.profileId, payload.sessionId), notificationId);
       return true;
     } catch (err) {
-      // Missing permission / publish rejection: never propagate to the UI.
+      appLogger.warn('Notifications', 'publish failed code=' + this.errCode(err).toString());
       return false;
     }
   }

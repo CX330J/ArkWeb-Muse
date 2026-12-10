@@ -17,6 +17,8 @@ import {
   NotificationPayload,
   NotificationRoute,
   NotificationThrottle,
+  NotificationDeliveryQueue,
+  NotificationHostScope,
   NotificationKind,
   NotificationSource,
   PendingNotificationResolution,
@@ -24,6 +26,7 @@ import {
   TAG_COOLDOWN_MS,
   TITLE_STARTUP_GRACE_MS,
   formatNotificationDisplay,
+  isCurrentNotificationHost,
   isBrandOnlyEmptyTitle,
   notificationGroupName,
   notificationIdForPayload,
@@ -37,11 +40,11 @@ import {
   sanitizeNotificationUrl,
   serializeNotificationRoute,
   titleUnreadMarker
-} from '../../../main/ets/core/notifications/NotificationModels';
+} from '../main/ets/core/notifications/NotificationModels';
 import {
   buildDefaultEnhancementScripts,
   WEB_NOTIFICATION_BRIDGE_JS
-} from '../../../main/ets/web/WebEnhancementScripts';
+} from '../main/ets/web/WebEnhancementScripts';
 import {
   applyDelaysToNodes,
   BATCH_PING_CONCURRENCY,
@@ -51,15 +54,15 @@ import {
   NotificationProfileResolution,
   resolveNotificationTargetProfile,
   runBoundedBatch
-} from '../../../main/ets/app/CoordinatorHelpers';
-import { PROBE_TIMEOUT_MS } from '../../../main/ets/proxy/core/ProxyConstants';
+} from '../main/ets/app/CoordinatorHelpers';
+import { PROBE_TIMEOUT_MS } from '../main/ets/proxy/core/ProxyConstants';
 import {
   ProxyNode,
   ProxySnapshot,
   RegionTier
-} from '../../../main/ets/contracts/ProxyContracts';
-import { ProxyManagerImpl } from '../../../main/ets/proxy/core/ProxyManager';
-import { MuseAccountProfile, MobileUsFingerprint } from '../../../main/ets/contracts/ProfileContracts';
+} from '../main/ets/contracts/ProxyContracts';
+import { ProxyManagerImpl } from '../main/ets/proxy/core/ProxyManager';
+import { MuseAccountProfile, MobileUsFingerprint } from '../main/ets/contracts/ProfileContracts';
 
 /** Structured payload emitted by the upgraded JS shim. */
 const STRUCTURED_JSON: string = '{"eventId":"evt-1","source":"websocket","profileId":"m1",'
@@ -252,6 +255,49 @@ function delayedBatchWorker(counter: BatchCounter, failAt: number): (item: strin
 
 export default function notificationPhaseATest() {
   describe('notificationPhaseA', () => {
+
+    it('nativeScopeRejectsOldAccountsMountsAndDisposedHosts', 0, () => {
+      const scope: NotificationHostScope = new NotificationHostScope('m1', 'mount1');
+      expect(isCurrentNotificationHost(scope, 'm1', 'mount1', false, false)).assertTrue();
+      expect(isCurrentNotificationHost(scope, 'm2', 'mount1', false, false)).assertFalse();
+      expect(isCurrentNotificationHost(scope, 'm1', 'mount2', false, false)).assertFalse();
+      expect(isCurrentNotificationHost(scope, 'm1', 'mount1', true, false)).assertFalse();
+      expect(isCurrentNotificationHost(scope, 'm1', 'mount1', false, true)).assertFalse();
+      expect(isCurrentNotificationHost(undefined, 'm1', 'mount1', false, false)).assertFalse();
+    });
+
+    it('finalAndSafetyReplacementOverridePreviewWithoutReverting', 0, () => {
+      const gate: NotificationThrottle = new NotificationThrottle();
+      const preview: NotificationPayload = buildPayloadFixture();
+      preview.body = '初始预览';
+      preview.contentStage = 'preview';
+      expect(gate.allowPayload('', preview, 1)).assertTrue();
+      const final: NotificationPayload = buildPayloadFixture();
+      final.body = '完整回复';
+      final.contentStage = 'final';
+      expect(gate.allowPayload('', final, 60000)).assertTrue();
+      expect(final.isUpdate === true).assertTrue();
+      const replacement: NotificationPayload = buildPayloadFixture();
+      replacement.body = '最终替换';
+      replacement.contentStage = 'replacement';
+      expect(gate.allowPayload('', replacement, 60001)).assertTrue();
+      expect(gate.allowPayload('', preview, 60002)).assertFalse();
+    });
+
+    it('failedPublishDoesNotConsumeDedupOpportunity', 0, async () => {
+      const queue: NotificationDeliveryQueue = new NotificationDeliveryQueue(new NotificationThrottle());
+      let attempts: number = 0;
+      const publish: (payload: NotificationPayload) => Promise<boolean> =
+        async (payload: NotificationPayload): Promise<boolean> => {
+          attempts++;
+          return attempts > 1;
+        };
+      const first: boolean = await queue.deliver('', buildPayloadFixture(), (): boolean => true, publish);
+      const second: boolean = await queue.deliver('', buildPayloadFixture(), (): boolean => true, publish);
+      expect(first).assertFalse();
+      expect(second).assertTrue();
+      expect(attempts).assertEqual(2);
+    });
 
     // ---------- storage keys ----------
 

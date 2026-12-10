@@ -1,0 +1,235 @@
+/* Execute the actual injected JavaScript and native pure models with fixtures.
+ * No network, account data, or notification bodies are logged.
+ * Usage: node tools/test-notification-content.cjs [path/to/typescript.js]
+ */
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const Module = require('node:module');
+const ts = require(process.argv[2] ||
+  path.join(process.env.DEVECO_HOME || 'D:/DevEco Studio',
+    'tools/ohpm/node_modules/typescript/lib/typescript.js'));
+require.extensions['.ets'] = (module, filename) => {
+  const result = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+  });
+  module._compile(result.outputText, filename);
+};
+const originalLoad = Module._load;
+Module._load = function (name, parent, isMain) {
+  if (name === '@kit.ArkWeb') return { webview: {} };
+  return originalLoad.call(this, name, parent, isMain);
+};
+const root = path.resolve(__dirname, '../entry/src/main/ets');
+const { WEB_NOTIFICATION_BRIDGE_JS: script } = require(path.join(root, 'web/WebEnhancementScripts.ets'));
+const models = require(path.join(root, 'core/notifications/NotificationModels.ets'));
+let passed = 0;
+async function test(name, body) {
+  await body();
+  passed++;
+  console.log('PASS ' + name);
+}
+function fixture({ hidden = true, foreground = false, nodes = [], identity = '', scriptOverride = script } = {}) {
+  const emitted = [], timers = [], reads = { dom: 0, foreground: 0, clones: 0 };
+  class WS {
+    listeners = [];
+    addEventListener(name, callback) {
+      this.listeners.push(callback);
+      this.onmessage = event => this.listeners.slice().forEach(listener => listener(event));
+    }
+    removeEventListener(name, callback) { this.listeners = this.listeners.filter(listener => listener !== callback); }
+    frame(data) { this.onmessage({ data: typeof data === 'object' ? JSON.stringify(data) : data }); }
+  }
+  const location = { hostname: 'muse.ai', href: 'https://muse.ai/chat/s1', origin: 'https://muse.ai' };
+  const document = {
+    hidden, title: 'Muse', readyState: 'complete', head: {},
+    querySelector: () => null,
+    querySelectorAll: () => { reads.dom++; return nodes; },
+    addEventListener() {}
+  };
+  const win = {
+    events: {},
+    addEventListener(name, callback) {
+      (this.events[name] ||= []).push(callback);
+    },
+    dispatchEvent(event) {
+      for (const callback of this.events[event.type] || []) callback(event);
+    },
+    WebSocket: WS,
+    fetch: () => Promise.resolve({
+      ok: true, body: {}, headers: { get: () => null },
+      clone() {
+        reads.clones++;
+        let done = false;
+        return { body: { getReader: () => ({
+          read: () => {
+            if (done) return Promise.resolve({ done: true });
+            done = true;
+            return Promise.resolve({
+              done: false, value: new TextEncoder().encode(JSON.stringify({ name: identity }))
+            });
+          },
+          cancel: () => Promise.resolve()
+        }) } };
+      }
+    }),
+    museNotifyBridge: {
+      notifyPayload: raw => emitted.push(JSON.parse(raw)), isEnabled: () => true,
+      isForeground: () => { reads.foreground++; return foreground; }
+    }
+  };
+  const context = vm.createContext({
+    window: win, document, location, URL, Uint8Array, TextDecoder, MutationObserver: class {
+      observe() {} disconnect() {}
+    },
+    setTimeout: callback => { timers.push(callback); return timers.length; },
+    clearTimeout: () => {}, Promise, Event: class { constructor(type) { this.type = type; } }
+  });
+  vm.runInContext(scriptOverride, context);
+  const ws = new win.WebSocket('wss://muse.ai/test');
+  return {
+    win, ws, emitted, reads, timers, document, location, context,
+    setNativeForeground(value) {
+      foreground = value;
+      win.__museHostForeground = value;
+      win.dispatchEvent({ type: 'muse-host-visibility' });
+    }
+  };
+}
+const message = (id, content) => ({ id, role: 'assistant', content: [{ type: 'text', text: content }] });
+const done = (id, extra = {}) => ({
+  event: 'delta.message_done', payload: {
+    session_id: 's1', message_id: id, status: 'completed', ...extra
+  }
+});
+function payload(overrides = {}) {
+  return {
+    eventId: 'e1', source: 'websocket', profileId: 'p1', sessionId: 's1',
+    messageId: 'm1', title: 'Muse', body: '', url: '', kind: 'chat',
+    silent: false, unreadCount: 0, timestamp: 1, ...overrides
+  };
+}
+module.exports = { fixture, payload, models, root, message, done, script };
+if (require.main === module) (async () => {
+  await test('summary and Agent identity, never conversation title', () => {
+    const f = fixture();
+    f.ws.frame(done('m1', { summary: '回复开头 内容', identity: { name: '小光' }, thread_title: '会议笔记' }));
+    assert.equal(f.emitted[0].agentName, '小光');
+    assert.equal(f.emitted[0].title, '小光');
+    assert.equal(f.emitted[0].body, '回复开头 内容');
+  });
+  await test('transcript takes final assistant and excludes tool/thinking/user', () => {
+    const f = fixture();
+    f.ws.frame(done('turn1', { transcript: { messages: [
+      { role: 'user', content: '不要显示用户输入' },
+      message('a', '旧消息'),
+      { role: 'assistant', id: 'b', content: [
+        { type: 'thinking', text: '私有推理' }, { type: 'tool_call', text: '私有工具' },
+        { type: 'text', text: '最后一条回复' }
+      ] }
+    ] } }));
+    assert.equal(f.emitted[0].body, '最后一条回复');
+  });
+  await test('JSON transcript and 200 character prefix', () => {
+    const f = fixture();
+    f.ws.frame(done('m1', { transcript_json: JSON.stringify({ messages: [message('m1', '字'.repeat(400))] }) }));
+    assert.equal(f.emitted[0].body, '字'.repeat(200));
+  });
+  await test('static replacement ignores summary and buffered pre-redaction content', () => {
+    const f = fixture();
+    f.ws.frame({ event: 'delta.text_append', payload: { session_id: 's1', message_id: 'm1', text_append: '原正文' } });
+    f.ws.frame(done('m1', {
+      summary: '原摘要', override_source: 'static_response',
+      transcript: { messages: [message('m1', '最终安全回复')] }
+    }));
+    assert.equal(f.emitted[0].body, '最终安全回复');
+    f.ws.frame(done('m2', { override_source: 'static_response', summary: '不得显示' }));
+    assert.equal(f.emitted.length, 2);
+    assert.equal(f.emitted[1].body, '');
+    assert.equal(f.emitted[1].contentStage, 'replacement');
+  });
+  await test('interleaved messages in same session keep separate delta buffers', () => {
+    const f = fixture();
+    for (const [id, text] of [['m1', 'Hel'], ['m2', '另一条'], ['m1', 'lo world']]) {
+      f.ws.frame({ event: 'delta.text_append', payload: { session_id: 's1', message_id: id, text_append: text } });
+    }
+    f.ws.frame(done('m2')); f.ws.frame(done('m1'));
+    assert.deepEqual(f.emitted.map(p => p.body), ['另一条', 'Hello world']);
+  });
+  await test('cancelled completion emits no reply', () => {
+    const f = fixture();
+    f.ws.frame(done('m1', { status: 'cancelled', summary: '取消内容' }));
+    assert.equal(f.emitted.length, 0);
+  });
+  await test('foreground and binary frames do no content/DOM work', () => {
+    const f = fixture({ hidden: false, foreground: true });
+    f.ws.frame(done('m1', { summary: '前台回复' }));
+    f.ws.frame({ event: 'delta.text_append', payload: { text_append: 'x' } });
+    f.ws.onmessage({ data: new Uint8Array([1, 2, 3]) });
+    assert.equal(f.emitted.length, 0); assert.equal(f.reads.dom, 0);
+    assert.equal(f.reads.foreground, 2); // One startup sample and one terminal-frame sample.
+  });
+  await test('identity fetch passively captures name without consuming original response', async () => {
+    const f = fixture({ identity: '设置中的名字' });
+    await f.win.fetch('/api/identity');
+    await new Promise(resolve => setImmediate(resolve));
+    new f.win.Notification('Muse', { body: '新的回复', data: { sessionId: 's1', messageId: 'm1' } });
+    assert.equal(f.emitted[0].agentName, '设置中的名字');
+    assert.equal(f.reads.clones, 1);
+    await f.win.fetch('/api/chat/history');
+    await f.win.fetch('https://other.example/identity');
+    assert.equal(f.reads.clones, 1);
+  });
+  await test('DOM preview requires exact message ID and assistant role', () => {
+    const node = {
+      innerText: '旧消息', getAttribute: () => 'old', closest: () => null
+    };
+    const f = fixture({ nodes: [node] });
+    new f.win.Notification('Agent', { data: { messageId: 'new', sessionId: 's1' } });
+    assert.equal(f.emitted[0].body, '');
+    node.getAttribute = () => 'new'; node.innerText = '本条回复';
+    f.timers.shift()();
+    assert.equal(f.emitted[1].body, '本条回复');
+    assert.equal(f.emitted[1].silent, true);
+    assert.equal(f.emitted[1].eventId, f.emitted[0].eventId);
+  });
+  await test('DOM retry cancels when route changes', () => {
+    const f = fixture();
+    new f.win.Notification('Agent', { data: { messageId: 'm1' } });
+    f.location.href = 'https://muse.ai/chat/s2';
+    f.timers.shift()();
+    assert.equal(f.emitted.length, 1); assert.equal(f.timers.length, 0);
+  });
+  await test('native projection preserves Agent name including Muse', () => {
+    for (const name of ['小光', 'Muse']) {
+      const p = models.parseBridgePayload(JSON.stringify(payload({ agentName: name, body: '消息开头' })), '', '', 'p1');
+      const formatted = models.formatNotificationDisplay(p);
+      assert.equal(formatted.title, name); assert.equal(formatted.text, '消息开头');
+    }
+  });
+  await test('same-message preview bypasses cooldown once and cannot downgrade', () => {
+    const gate = new models.NotificationThrottle();
+    assert.equal(gate.allowPayload('', payload(), 1000), true);
+    const rich = payload({ body: '具体正文', agentName: '小光' });
+    assert.equal(gate.allowPayload('', rich, 1250), true);
+    assert.equal(rich.silent, true);
+    assert.equal(gate.allowPayload('', payload({ body: '具体正文', agentName: '小光' }), 1500), false);
+    assert.equal(gate.allowPayload('', payload({ eventId: 'e2', messageId: 'm2', body: '其他回复' }), 1600), false);
+    assert.equal(gate.allowPayload('', payload({ eventId: 'e3' }), 6500), false);
+    assert.equal(gate.allowPayload('', payload({ eventId: 'e2', messageId: 'm2', body: '其他回复' }), 6600), true);
+  });
+  await test('identity-only upgrade preserves existing body and isolates accounts', () => {
+    const gate = new models.NotificationThrottle();
+    assert.equal(gate.allowPayload('', payload({ body: '具体正文' }), 1000), true);
+    const named = payload({ agentName: '小光' });
+    assert.equal(gate.allowPayload('', named, 1250), true);
+    assert.equal(named.body, '具体正文');
+    assert.equal(gate.allowPayload('', payload({ profileId: 'p2', agentName: '其他账号' }), 1500), true);
+    gate.reset();
+    assert.equal(gate.allowPayload('', payload(), 1600), true);
+  });
+  console.log('Notification content: ' + passed + ' tests passed.');
+})().catch(error => {
+  console.error(error.stack); process.exitCode = 1;
+});

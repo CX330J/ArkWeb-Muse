@@ -49,6 +49,36 @@ export class PreferencesStore implements IPreferencesStore {
     return this.store !== null;
   }
 
+  /** Critical state transitions must observe write/flush failures. */
+  async putStringDurable(key: string, value: string): Promise<void> {
+    const store: preferences.Preferences = this.requireReadyStore();
+    try {
+      store.putSync(key, value);
+      await store.flush();
+    } catch (err) {
+      appLogger.error(TAG, 'durable string write failed; key=' + key);
+      throw new Error('关键状态保存失败，已中止操作，请重试');
+    }
+  }
+
+  async putNumberDurable(key: string, value: number): Promise<void> {
+    const store: preferences.Preferences = this.requireReadyStore();
+    try {
+      store.putSync(key, value);
+      await store.flush();
+    } catch (err) {
+      appLogger.error(TAG, 'durable number write failed; key=' + key);
+      throw new Error('关键状态保存失败，已中止操作，请重试');
+    }
+  }
+
+  private requireReadyStore(): preferences.Preferences {
+    if (this.store === null) {
+      throw new Error('存储尚未就绪，已中止操作，请重试');
+    }
+    return this.store;
+  }
+
   getString(key: string, fallback: string): string {
     const store: preferences.Preferences | null = this.store;
     if (store === null) {

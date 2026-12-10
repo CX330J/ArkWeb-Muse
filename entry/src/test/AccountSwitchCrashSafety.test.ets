@@ -440,6 +440,7 @@ export default function accountSwitchCrashSafetyTest() {
           expect(payload.cookies.length).assertEqual(5);
         }
         expect(ops.configCalls).assertEqual(5);
+        expect(isolator.isLastRestoreHealthy()).assertFalse();
       });
 
       it('restoreProfileSession_skipsMalformedCookies', 0, async () => {
@@ -465,6 +466,22 @@ export default function accountSwitchCrashSafetyTest() {
           'p1', 'https://muse.ai/', healthyRunJs());
         expect(payload.profileId).assertEqual('p1');
         expect(repo.savedVaults.length).assertEqual(0);
+      });
+
+      it('durableCaptureStopsBeforeWipeWhenSaveFails', 0, async () => {
+        const repo: StubRepo = new StubRepo();
+        repo.saveThrows = true;
+        const isolator: SessionIsolator = new SessionIsolator(repo, new SilentLogger(), new MockOps());
+        let wiped: boolean = false;
+        let rejected: boolean = false;
+        try {
+          await isolator.captureActiveProfile('p1', 'https://muse.ai/', healthyRunJs(), true, true);
+          wiped = true;
+        } catch (err) {
+          rejected = true;
+        }
+        expect(rejected).assertTrue();
+        expect(wiped).assertFalse();
       });
 
       it('captureActiveProfile_survivesThrowingRunJs', 0, async () => {

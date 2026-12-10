@@ -18,6 +18,24 @@ export type NotificationKind = 'chat' | 'task' | 'approval' | 'system';
 
 /** Where the event was observed. */
 export type NotificationSource = 'web-notification' | 'websocket' | 'dom' | 'title' | 'local-task';
+export type NotificationContentStage = 'pending' | 'preview' | 'final' | 'replacement';
+
+/** Native-owned identity; never reconstructed from page JSON. */
+export class NotificationHostScope {
+  profileId: string;
+  mountKey: string;
+
+  constructor(profileId: string, mountKey: string) {
+    this.profileId = profileId;
+    this.mountKey = mountKey;
+  }
+}
+
+export function isCurrentNotificationHost(scope: NotificationHostScope | undefined,
+  profileId: string, mountKey: string, switching: boolean, disposed: boolean): boolean {
+  return scope !== undefined && !switching && !disposed && scope.profileId === profileId
+    && scope.mountKey.length > 0 && scope.mountKey === mountKey;
+}
 
 /** One normalized notification event, independent of its source. */
 export interface NotificationPayload {
@@ -28,6 +46,12 @@ export interface NotificationPayload {
   messageId: string;
   title: string;
   body: string;
+  /** Agent identity name, independent of the conversation/page title. */
+  agentName?: string;
+  contentStage?: NotificationContentStage;
+  /** Native-only publication metadata. Page-provided values are ignored. */
+  isUpdate?: boolean;
+  publicationId?: string;
   url: string;
   kind: NotificationKind;
   silent: boolean;
@@ -100,6 +124,8 @@ export const TITLE_STARTUP_GRACE_MS: number = 1500;
 
 /** eventId dedup ring size (last N ids). */
 export const MAX_TRACKED_EVENT_IDS: number = 64;
+/** Official Android chat notification prefix limit. Buffer sizes may be larger. */
+export const CHAT_NOTIFICATION_PREVIEW_CHARS: number = 200;
 
 /**
  * Hard cap on the per-tag / per-session cooldown maps.
@@ -607,6 +633,8 @@ interface BridgePayloadJson {
   messageId?: string;
   title?: string;
   body?: string;
+  agentName?: string;
+  contentStage?: string;
   url?: string;
   kind?: string;
   silent?: boolean;
@@ -626,6 +654,23 @@ function normalizeKind(raw: string): NotificationKind {
     return 'system';
   }
   return 'chat';
+}
+
+function normalizeContentStage(raw: string): NotificationContentStage {
+  if (raw === 'final' || raw === 'replacement' || raw === 'pending') {
+    return raw;
+  }
+  return 'preview';
+}
+
+function notificationContentRank(stage: NotificationContentStage | undefined): number {
+  if (stage === 'replacement') {
+    return 3;
+  }
+  if (stage === 'final') {
+    return 2;
+  }
+  return stage === 'pending' ? 0 : 1;
 }
 
 function normalizeSource(raw: string): NotificationSource {
@@ -685,6 +730,8 @@ export function parseBridgePayload(rawOrTitle: string, fallbackBody: string,
           messageId: readStringOr(parsed.messageId, ''),
           title: parsedTitle.length > 0 ? parsedTitle : 'Muse',
           body: readStringOr(parsed.body, ''),
+          agentName: readStringOr(parsed.agentName, ''),
+          contentStage: normalizeContentStage(readStringOr(parsed.contentStage, '')),
           url: url,
           kind: normalizeKind(readStringOr(parsed.kind, '')),
           silent: parsed.silent === true,
@@ -881,10 +928,103 @@ function boundCooldownMap(map: Map<string, number>, nowMs: number, windowMs: num
  *  - per-tag / per-session maps bounded to NOTIFICATION_THROTTLE_MAX_KEYS.
  * Timestamps are supplied by the caller so tests are deterministic.
  */
+class NotificationPreviewRecord {
+  body: string = '';
+  agentName: string = '';
+  stage: NotificationContentStage = 'pending';
+  at: number = 0;
+}
+
 export class NotificationThrottle {
   private readonly tagLastAt: Map<string, number> = new Map<string, number>();
   private readonly sessionLastAt: Map<string, number> = new Map<string, number>();
   private readonly eventIds: Array<string> = [];
+  private readonly previews: Map<string, NotificationPreviewRecord> =
+    new Map<string, NotificationPreviewRecord>();
+
+  /** Pure decision with respect to gate state. Commit only AFTER publication. */
+  preparePayload(tag: string, payload: NotificationPayload, nowMs: number): boolean {
+    const key: string = JSON.stringify([payload.profileId, payload.sessionId, payload.messageId]);
+    const body: string = sanitizeNotificationDisplayText(payload.body, MAX_DISPLAY_BODY_LEN);
+    const agentName: string = sanitizeNotificationDisplayText(
+      payload.agentName !== undefined ? payload.agentName : '', MAX_DISPLAY_TITLE_LEN);
+    const previous: NotificationPreviewRecord | undefined = this.previews.get(key);
+    const stage: NotificationContentStage = payload.contentStage !== undefined
+      ? payload.contentStage : (body.length > 0 ? 'preview' : 'pending');
+    payload.contentStage = stage;
+    payload.isUpdate = false;
+    if (payload.kind === 'chat' && payload.messageId.length > 0 && previous !== undefined) {
+      const rank: number = notificationContentRank(stage);
+      const previousRank: number = notificationContentRank(previous.stage);
+      const advance: boolean = rank > previousRank && (body.length > 0 || rank === 3);
+      const fillBody: boolean = rank >= previousRank && previous.body.length === 0 && body.length > 0;
+      const fillName: boolean = previous.agentName.length === 0 && agentName.length > 0;
+      if (!advance && !fillBody && !fillName) {
+        return false;
+      }
+      if (!advance && !fillBody) {
+        payload.body = previous.body;
+      }
+      if (previous.agentName.length > 0 || agentName.length === 0) {
+        payload.agentName = previous.agentName;
+      }
+      if (rank < previousRank) {
+        payload.contentStage = previous.stage;
+      }
+      payload.isUpdate = true;
+      payload.silent = true;
+    } else {
+      const eventKey: string = JSON.stringify([payload.profileId, payload.eventId]);
+      if (payload.eventId.length > 0 && this.eventIds.indexOf(eventKey) >= 0) {
+        return false;
+      }
+      const tagKey: string = tag.length > 0 ? JSON.stringify([payload.profileId, tag]) : '';
+      const sessionKey: string = payload.sessionId.length > 0
+        ? JSON.stringify([payload.profileId, payload.sessionId]) : '';
+      const tagAt: number | undefined = this.tagLastAt.get(tagKey);
+      const sessionAt: number | undefined = this.sessionLastAt.get(sessionKey);
+      if ((tagAt !== undefined && nowMs - tagAt < TAG_COOLDOWN_MS)
+        || (sessionAt !== undefined && nowMs - sessionAt < SESSION_COOLDOWN_MS)) {
+        return false;
+      }
+    }
+    payload.publicationId = payload.eventId + ':' + payload.contentStage
+      + ':' + (payload.body.length > 0 ? 'body' : 'empty')
+      + ':' + (payload.agentName !== undefined && payload.agentName.length > 0 ? 'named' : 'unnamed');
+    return true;
+  }
+
+  /** Caller serializes prepare → publish → commit; failures leave gate retryable. */
+  commitPayload(tag: string, payload: NotificationPayload, nowMs: number): void {
+    if (payload.isUpdate !== true) {
+      this.allow(tag.length > 0 ? JSON.stringify([payload.profileId, tag]) : '',
+        payload.sessionId.length > 0 ? JSON.stringify([payload.profileId, payload.sessionId]) : '',
+        payload.eventId.length > 0 ? JSON.stringify([payload.profileId, payload.eventId]) : '', nowMs);
+    }
+    if (payload.kind === 'chat' && payload.messageId.length > 0) {
+      const key: string = JSON.stringify([payload.profileId, payload.sessionId, payload.messageId]);
+      const record: NotificationPreviewRecord = new NotificationPreviewRecord();
+      record.body = sanitizeNotificationDisplayText(payload.body, MAX_DISPLAY_BODY_LEN);
+      record.agentName = sanitizeNotificationDisplayText(
+        payload.agentName !== undefined ? payload.agentName : '', MAX_DISPLAY_TITLE_LEN);
+      record.stage = payload.contentStage !== undefined ? payload.contentStage : 'preview';
+      record.at = nowMs;
+      this.previews.set(key, record);
+      if (this.previews.size > MAX_TRACKED_EVENT_IDS) {
+        const keys: Array<string> = Array.from(this.previews.keys());
+        this.previews.delete(keys[0]);
+      }
+    }
+  }
+
+  /** Synchronous convenience for pure consumers/tests. */
+  allowPayload(tag: string, payload: NotificationPayload, nowMs: number): boolean {
+    if (!this.preparePayload(tag, payload, nowMs)) {
+      return false;
+    }
+    this.commitPayload(tag, payload, nowMs);
+    return true;
+  }
 
   /** True when the event may be published; records it for dedup. */
   allow(tag: string, sessionId: string, eventId: string, nowMs: number): boolean {
@@ -942,6 +1082,7 @@ export class NotificationThrottle {
     this.tagLastAt.clear();
     this.sessionLastAt.clear();
     this.eventIds.splice(0, this.eventIds.length);
+    this.previews.clear();
   }
 
   /**
@@ -962,6 +1103,39 @@ export class NotificationThrottle {
       return false;
     }
     return titleUnreadMarker(before) !== titleUnreadMarker(after);
+  }
+}
+
+/** One owner for asynchronous prepare/publish/commit, with bounded backlog. */
+export class NotificationDeliveryQueue {
+  private tail: Promise<void> = Promise.resolve();
+  private pending: number = 0;
+  private readonly throttle: NotificationThrottle;
+
+  constructor(throttle: NotificationThrottle) {
+    this.throttle = throttle;
+  }
+
+  deliver(tag: string, payload: NotificationPayload, isCurrent: () => boolean,
+    publish: (payload: NotificationPayload) => Promise<boolean>): Promise<boolean> {
+    if (this.pending >= MAX_TRACKED_EVENT_IDS) {
+      return Promise.resolve(false);
+    }
+    this.pending++;
+    const run: Promise<boolean> = this.tail.then(async (): Promise<boolean> => {
+      if (!isCurrent() || formatNotificationDisplay(payload).suppress
+        || !this.throttle.preparePayload(tag, payload, Date.now())) {
+        return false;
+      }
+      const published: boolean = await publish(payload);
+      if (published && isCurrent()) {
+        this.throttle.commitPayload(tag, payload, Date.now());
+        return true;
+      }
+      return false;
+    }).catch((): boolean => false);
+    this.tail = run.then((): void => { this.pending--; });
+    return run;
   }
 }
 
@@ -1241,13 +1415,16 @@ function additionalTextForProfile(profileId: string): string {
  */
 export function formatNotificationDisplay(payload: NotificationPayload): FormattedNotificationContent {
   const cleanTitle: string = sanitizeNotificationDisplayText(payload.title, MAX_DISPLAY_TITLE_LEN);
+  const agentName: string = payload.kind === 'chat' && payload.agentName !== undefined
+    ? sanitizeNotificationDisplayText(payload.agentName, MAX_DISPLAY_TITLE_LEN) : '';
   const cleanBody: string = sanitizeNotificationDisplayText(payload.body, MAX_DISPLAY_BODY_LEN);
   // A title marker ("(3) Muse") is itself an unread signal even when the
   // payload did not carry an explicit count.
   const unreadCount: number = payload.unreadCount > 0
     ? payload.unreadCount
     : unreadCountFromTitleMarker(payload.title);
-  const title: string = cleanTitle.length === 0 || isBrandPlaceholderTitle(cleanTitle)
+  const title: string = agentName.length > 0 ? agentName
+    : cleanTitle.length === 0 || isBrandPlaceholderTitle(cleanTitle)
     ? fallbackDisplayTitle(payload.kind, unreadCount)
     : cleanTitle;
   const body: string = cleanBody.length > 0

@@ -38,6 +38,7 @@ import { WebOAuthSheet } from '../web/WebOAuthSheet';
 import { DownloadConfirmDialog } from '../web/WebDownloadService';
 import { handleShowFileSelector } from '../web/WebFileChooser';
 import { MuseWebHost } from '../web/MuseWebHost';
+import { NotificationHostScope } from '../core/notifications/NotificationModels';
 import { MUSE_HOME_URL } from '../core/constants/AppConfig';
 import { AppCoordinator, AppUiSnapshot, buildDefaultAppUiSnapshot } from './AppCoordinator';
 import { isOAuthPopupTarget } from './CoordinatorHelpers';
@@ -982,6 +983,7 @@ export struct MuseWebHostPanel {
       ForEach([this.ui.webMountKey], (mountKey: string) => {
         MuseWebHost({
           profileId: this.ui.activeProfile.id,
+          hostMountKey: mountKey,
           isIncognito: this.ui.activeProfile.isIncognito,
           isDark: this.isDark,
           fingerprint: this.ui.activeProfile.fingerprint,
@@ -1036,11 +1038,12 @@ export struct MuseWebHostPanel {
             handler: ControllerHandler): void => this.handleWindowNew(targetUrl, isUserTrigger, handler),
           onContextMenuShowCallback: (event: OnContextMenuShowEvent): boolean =>
             this.handleContextMenu(event),
-          onTitleChange: (title: string): void => {
-            this.coordinator?.handleTitleChange(title);
+          onTitleChange: (title: string, scope: NotificationHostScope): void => {
+            this.coordinator?.handleTitleChange(title, scope);
           },
-          onWebNotificationCallback: (title: string, body: string, tag: string): void => {
-            this.coordinator?.handleWebNotification(title, body, tag);
+          onWebNotificationCallback: (title: string, body: string, tag: string,
+            scope: NotificationHostScope): void => {
+            this.coordinator?.handleWebNotification(title, body, tag, scope);
           },
           // Live bridge capability probes + cancel sink: the page shim reports
           // the REAL native permission/foreground state and can withdraw a
@@ -1049,8 +1052,8 @@ export struct MuseWebHostPanel {
             this.coordinator !== null ? this.coordinator.isNotificationEnabled() : true,
           isAppForegroundProvider: (): boolean =>
             this.coordinator !== null ? this.coordinator.isAppForegroundForBridge() : true,
-          onWebNotificationCancel: (tag: string): void => {
-            this.coordinator?.handleWebNotificationCancel(tag);
+          onWebNotificationCancel: (tag: string, scope: NotificationHostScope): void => {
+            this.coordinator?.handleWebNotificationCancel(tag, scope);
           }
         })
       }, (mountKey: string) => mountKey)

@@ -100,7 +100,7 @@ import {
   shouldShowStartupLoading,
   initialStartupLoadState,
   WebStartupLoadState
-} from '../../../main/ets/web/WebLifecycle';
+} from '../main/ets/web/WebLifecycle';
 import {
   FRAME_BOOST_IDLE_MS,
   MuseNotifyBridge,
@@ -111,8 +111,8 @@ import {
   retiresStartupOverlay,
   shouldRunDeferredPostGatePrewarm,
   shouldUpdateProgressBar
-} from '../../../main/ets/web/MuseWebHost';
-import { APP_KEYBOARD_AVOID_MODE } from '../../../main/ets/entryability/EntryAbility';
+} from '../main/ets/web/MuseWebHost';
+import { APP_KEYBOARD_AVOID_MODE } from '../main/ets/entryability/EntryAbility';
 import {
   DisplaySync120HzBooster,
   FRAME_BOOST_FLING_MS,
@@ -123,7 +123,7 @@ import {
   TOUCH_KIND_UP,
   isFrameBoostReleaseTouch,
   shouldRearmFrameBoost
-} from '../../../main/ets/core/performance/FrameRateHelper';
+} from '../main/ets/core/performance/FrameRateHelper';
 import {
   CDN_PRECONNECT_DELAY_MS,
   FB_LEARNED_PRENCONNECT_MAX,
@@ -163,9 +163,9 @@ import {
   WEB_PERF_WINDOW_FLAG,
   buildDeferredEnhancementScripts,
   buildDefaultEnhancementScripts
-} from '../../../main/ets/web/WebEnhancementScripts';
-import { shouldStartProxyEarlyDuringInit } from '../../../main/ets/app/AppCoordinator';
-import { ProxyRuntimeState } from '../../../main/ets/contracts/ProxyContracts';
+} from '../main/ets/web/WebEnhancementScripts';
+import { shouldStartProxyEarlyDuringInit } from '../main/ets/app/AppCoordinator';
+import { ProxyRuntimeState } from '../main/ets/contracts/ProxyContracts';
 
 export default function webPerformanceTest() {
   describe('webPerformance', () => {
@@ -1293,7 +1293,9 @@ export default function webPerformanceTest() {
         expect(hiddenAt).assertLargerOrEqual(0);
         expect(hiddenAt < parseAt).assertTrue();
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
-          'if(hidden){bufferDeltaText(raw);}')).assertTrue();
+          'if(contentBackground()){bufferDeltaText(raw);}')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'return document.hidden===true||hostForeground===false;')).assertTrue();
         // The suppression probe is computed ONCE, before JSON.parse.
         const fgAt: number =
           WEB_NOTIFICATION_BRIDGE_JS.indexOf('var fg=(!hidden)&&isForeground();', handlerAt);
@@ -1855,9 +1857,9 @@ export default function webPerformanceTest() {
         // Title events are tagged source:"title" with the parsed unread count.
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
           '{source:"title",data:{sessionId:titleTag,kind:"chat",unreadCount:unread}}')).assertTrue();
-        // The bounded background DOM preview supplies the body.
-        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
-          'var preview=extractLatestDomPreview();')).assertTrue();
+        // An unread title has no message id: it must not copy an arbitrary
+        // old DOM message into the notification body.
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('var preview="";')).assertTrue();
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
           'post(buildPayload(title,preview,titleTag,')).assertTrue();
       });
@@ -1865,14 +1867,15 @@ export default function webPerformanceTest() {
       it('readsBoundedDomPreviewOnlyWhenBackgrounded', 0, () => {
         expect(WEB_NOTIFICATION_DOM_PREVIEW_WALK).assertEqual(12);
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
-          'var extractLatestDomPreview=function()')).assertTrue();
+          'var extractLatestDomPreview=function(messageId)')).assertTrue();
         // NEVER during foreground browsing: the reader itself refuses.
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
-          'if(document.hidden!==true){return "";}')).assertTrue();
-        // Standard assistant/article selectors, walked backwards and bounded.
+          'if(!contentBackground()){return "";}')).assertTrue();
+        // Explicit assistant identity only, walked backwards and bounded.
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
           '[data-message-author-role=\\"assistant\\"]')).assertTrue();
-        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('"article","main p"')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('"article","main p"')).assertFalse();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('if(id!==messageId){continue;}')).assertTrue();
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
           'var last=nodes.length-1;var stop=last-DOM_PREVIEW_WALK+1;')).assertTrue();
         // UI chrome and pure timestamps are skipped.
@@ -1886,7 +1889,7 @@ export default function webPerformanceTest() {
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
           'if(raw.indexOf("delta.text_append")>=0){')).assertTrue();
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
-          'if(hidden){bufferDeltaText(raw);}')).assertTrue();
+          'if(contentBackground()){bufferDeltaText(raw);}')).assertTrue();
         // Bounded buffers with FIFO eviction and a hard char cap.
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
           'var bufferDeltaText=function(frame)')).assertTrue();
@@ -1898,21 +1901,22 @@ export default function webPerformanceTest() {
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes('streamBuffers[key]=merged;')).assertTrue();
         // The terminal frame consumes and clears the buffer.
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
-          'var buffered=takeStreamBuffer(sessionId||messageId||"default");')).assertTrue();
+          'var buffered=takeStreamBuffer(bufferKey);')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
+          'var bufferKey=JSON.stringify([sessionId,messageId]);')).assertTrue();
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
           'var takeStreamBuffer=function(key)')).assertTrue();
       });
 
       it('messageEventsPreferPayloadThenStreamThenDom', 0, () => {
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
-          'var replyText=extractText(payload)||extractText(obj);')).assertTrue();
+          'var replyText=extractChatText(payload,messageId);')).assertTrue();
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
-          'if(replyText.length===0){replyText=buffered;}')).assertTrue();
+          'if(replyText.length===0&&!finalContent){replyText=buffered;}')).assertTrue();
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
-          'if(replyText.length===0){replyText=extractLatestDomPreview();}')).assertTrue();
-        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('"Muse · 新回复"')).assertTrue();
-        expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
-          '"收到一条新回复，点击查看详情"')).assertTrue();
+          'if(replyText.length===0&&!finalContent){replyText=extractLatestDomPreview(messageId);}')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('title=resolveAgentName(payload)||"Muse";')).assertTrue();
+        expect(WEB_NOTIFICATION_BRIDGE_JS.includes('isReplacement?"replacement"')).assertTrue();
         // The legacy generic stub is gone.
         expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('"Muse 有新回复"')).assertEqual(-1);
         expect(WEB_NOTIFICATION_TITLE_MAX_CHARS).assertEqual(48);
@@ -1937,9 +1941,9 @@ export default function webPerformanceTest() {
       it('notificationShimFillsEmptyBodyAndClampsLongText', 0, () => {
         expect(WEB_NOTIFICATION_MAX_BODY_CHARS).assertEqual(300);
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
-          'if(this.body.length===0){this.body=extractLatestDomPreview();}')).assertTrue();
+          'extractLatestDomPreview(safeText(data0.message_id||data0.messageId))')).assertTrue();
         expect(WEB_NOTIFICATION_BRIDGE_JS.includes(
-          'body:clampRaw(body,MAX_BODY_CHARS)')).assertTrue();
+          'body:clampRaw(body,kind==="chat"?CHAT_PREVIEW_CHARS:MAX_BODY_CHARS)')).assertTrue();
         // The bridge stays passive: no logging, no scroll listener and only
         // the single <title> subtree observer.
         expect(WEB_NOTIFICATION_BRIDGE_JS.indexOf('console.log')).assertEqual(-1);

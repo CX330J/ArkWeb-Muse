@@ -52,8 +52,8 @@ export interface DownloadSuggestedNamePayload {
 /** cacheDir subdirectory for in-flight downloads. */
 const DOWNLOAD_SUBDIR: string = 'web_download';
 
-/** Emitter ids (one pair per coordinator instance, seeded from a counter). */
-let nextEmitterBaseId: number = 77000;
+/** Unique cache names prevent a new transfer overwriting a pending save. */
+let nextDownloadSequence: number = 1;
 
 /**
  * Pure filename sanitizer + path builder (B2).
@@ -430,11 +430,12 @@ const DOWNLOAD_STATE_FAILED: number = 3;
 export class WebDownloadCoordinator {
   private readonly controller: webview.WebviewController | null = null;
   private readonly delegate: webview.WebDownloadDelegate = new webview.WebDownloadDelegate();
-  private readonly emitterBaseId: number;
   private readonly cacheDir: string;
 
   private currentItem: webview.WebDownloadItem | null = null;
   private currentTempPath: string = '';
+  private currentSuggestedName: string = '';
+  private readonly activeSavePaths: Set<string> = new Set<string>();
   private percent: number = 0;
   private callbacksBound: boolean = false;
   private attached: boolean = false;
@@ -442,8 +443,6 @@ export class WebDownloadCoordinator {
   constructor(controller: webview.WebviewController, cacheDir: string) {
     this.controller = controller;
     this.cacheDir = cacheDir;
-    this.emitterBaseId = nextEmitterBaseId;
-    nextEmitterBaseId += 2;
   }
 
   /** Bind the download delegate to this controller (idempotent). */
@@ -465,11 +464,11 @@ export class WebDownloadCoordinator {
 
   /** Unbind: cancel any in-flight download, drop listeners and references. */
   detach(): void {
+    this.attached = false;
     this.cancelQuietly();
     this.currentItem = null;
     this.currentTempPath = '';
     this.percent = 0;
-    this.attached = false;
   }
 
   /** True while a download is awaiting user confirmation or transferring. */
@@ -479,6 +478,14 @@ export class WebDownloadCoordinator {
 
   private bindDelegateCallbacks(): void {
     this.delegate.onBeforeDownload((item: webview.WebDownloadItem) => {
+      if (!this.attached) {
+        try {
+          item.cancel();
+        } catch (err) {
+          CoreServices.logger.warn(TAG, 'cancel detached download failed');
+        }
+        return;
+      }
       try {
         // P2-19: a new download supersedes any previous session. Cancel the
         // stale item and drop its temp file BEFORE it can replace this
@@ -499,7 +506,9 @@ export class WebDownloadCoordinator {
         const cacheDir: string = this.resolveCacheDir();
         ensureDownloadDir(cacheDir);
         const safeName: string = sanitizeDownloadFileName(suggested);
-        this.currentTempPath = buildSafeDownloadPath(cacheDir, suggested);
+        this.currentSuggestedName = safeName;
+        this.currentTempPath = buildSafeDownloadPath(cacheDir, Date.now().toString()
+          + '_' + (nextDownloadSequence++).toString() + '_' + safeName);
         // P2-20: publish the SANITIZED suggested name before the transfer
         // starts so the dialog can render the real file name immediately.
         this.postDownloadName(safeName);
@@ -514,7 +523,7 @@ export class WebDownloadCoordinator {
     this.delegate.onDownloadUpdated((item: webview.WebDownloadItem) => {
       // P2-19: stale-item events from a superseded/cancelled transfer must
       // never advance the CURRENT session's progress bar.
-      if (this.currentItem !== null && item !== this.currentItem) {
+      if (!this.attached || this.currentItem === null || item !== this.currentItem) {
         return;
       }
       try {
@@ -530,7 +539,7 @@ export class WebDownloadCoordinator {
     this.delegate.onDownloadFailed((item: webview.WebDownloadItem) => {
       // P2-19: a stale failure (e.g. the item replaced above was cancelled)
       // must not tear down the live session or flash 下载失败 for it.
-      if (this.currentItem !== null && item !== this.currentItem) {
+      if (!this.attached || this.currentItem === null || item !== this.currentItem) {
         return;
       }
       try {
@@ -543,7 +552,7 @@ export class WebDownloadCoordinator {
     this.delegate.onDownloadFinish((item: webview.WebDownloadItem) => {
       // P2-19: a stale finish (previous session) must not mark the current
       // transfer as completed.
-      if (this.currentItem !== null && item !== this.currentItem) {
+      if (!this.attached || this.currentItem === null || item !== this.currentItem) {
         return;
       }
       this.postState(DOWNLOAD_STATE_SUCCESS);
@@ -553,6 +562,7 @@ export class WebDownloadCoordinator {
   private clearSession(): void {
     this.currentItem = null;
     this.currentTempPath = '';
+    this.currentSuggestedName = '';
     this.percent = 0;
   }
 
@@ -577,16 +587,19 @@ export class WebDownloadCoordinator {
    */
   async saveCompletedFile(context: common.UIAbilityContext): Promise<void> {
     const tempPath: string = this.currentTempPath;
-    if (tempPath.length === 0) {
+    const savedItem: webview.WebDownloadItem | null = this.currentItem;
+    if (!this.attached || tempPath.length === 0 || this.activeSavePaths.has(tempPath)) {
       return;
     }
+    this.activeSavePaths.add(tempPath);
     try {
-      const rawName: string = extractFileName(tempPath);
+      const rawName: string = this.currentSuggestedName.length > 0
+        ? this.currentSuggestedName : extractFileName(tempPath);
       const saveOptions = new picker.DocumentSaveOptions();
       saveOptions.newFileNames = [rawName];
       const picker2 = new picker.DocumentViewPicker(context);
       const uris: Array<string> = await picker2.save(saveOptions);
-      if (uris.length === 0 || uris[0].length === 0) {
+      if (!this.attached || uris.length === 0 || uris[0].length === 0) {
         return; // user cancelled the save picker — normal, not an error
       }
       await streamCopyFile(tempPath, uris[0]);
@@ -594,7 +607,10 @@ export class WebDownloadCoordinator {
       CoreServices.logger.error(TAG, 'saveCompletedFile failed: ' + describeCatchError(err));
     } finally {
       deleteQuietly(tempPath);
-      this.clearSession();
+      this.activeSavePaths.delete(tempPath);
+      if (this.currentItem === savedItem && this.currentTempPath === tempPath) {
+        this.clearSession();
+      }
     }
   }
 
@@ -613,12 +629,15 @@ export class WebDownloadCoordinator {
   }
 
   private deleteTempQuietly(): void {
-    if (this.currentTempPath.length > 0) {
+    if (this.currentTempPath.length > 0 && !this.activeSavePaths.has(this.currentTempPath)) {
       deleteQuietly(this.currentTempPath);
     }
   }
 
   private postProgress(percent: number): void {
+    if (!this.attached) {
+      return;
+    }
     try {
       emitter.emit<number>(DOWNLOAD_PROGRESS_EVENT_ID, { data: percent });
     } catch (err) {
@@ -628,6 +647,9 @@ export class WebDownloadCoordinator {
 
   /** P2-20: publish the sanitized suggested file name of a new download. */
   private postDownloadName(value: string): void {
+    if (!this.attached) {
+      return;
+    }
     try {
       const payload: DownloadSuggestedNamePayload = { value: value };
       emitter.emit<DownloadSuggestedNamePayload>(DOWNLOAD_NAME_EVENT, { data: payload });
@@ -637,6 +659,9 @@ export class WebDownloadCoordinator {
   }
 
   private postState(state: number): void {
+    if (!this.attached) {
+      return;
+    }
     try {
       emitter.emit<number>(DOWNLOAD_STATE_EVENT_ID, { data: state });
     } catch (err) {
