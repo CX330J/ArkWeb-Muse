@@ -1292,12 +1292,16 @@ export class AppCoordinator {
    * and publishes immediately, so the sheet never renders a stale state.
    */
   setHubVisible(visible: boolean): void {
-    const wasVisible: boolean = this.hubVisible;
+    if (this.hubVisible === visible) {
+      return;
+    }
     this.hubVisible = visible;
-    // P1-1: closing the hub stops the 5 s `/connections` poll on the same tap
-    // frame; opening it (re)starts the poll before the catch-up tick below.
     this.syncTrafficRefresh(this.proxySnapshot.state);
-    if (!visible || wasVisible) {
+  }
+
+  /** Populate the detailed node lists once the hub has a visible surface. */
+  onHubSurfaceAppeared(): void {
+    if (this.disposed || !this.hubVisible) {
       return;
     }
     this.refreshProxyData();

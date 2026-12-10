@@ -9,7 +9,7 @@
  */
 import { curves } from '@kit.ArkUI';
 import { MobileUsFingerprint, MuseAccountProfile, SecChBrandVersion } from '../../contracts/ProfileContracts';
-import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
+import { FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 import {
   HopAttributionResult,
   HopAttributionStatus,
@@ -770,13 +770,7 @@ export struct ControlHubSheet {
       if (tab === this.currentTab) {
         return;
       }
-      // The @Link flips synchronously inside animateTo, so the new tab body
-      // repaints on the tap frame; the 120 Hz range only smooths the ONE
-      // thumb's translate glide (no per-cell background/shadow interpolation).
-      animateAt120Hz(this.getUIContext(), TAB_SWITCH_ANIM_MS,
-        curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-          this.currentTab = tab;
-        });
+      this.currentTab = tab;
     })
     .accessibilityText('切换到' + labelText)
   }
@@ -798,6 +792,10 @@ export struct ControlHubSheet {
           .shadow(this.segmentShadow())
           .position(this.segmentThumbPosition())
           .translate({ x: this.segmentThumbTranslateX(), y: 0 })
+          .animation({
+            duration: TAB_SWITCH_ANIM_MS, curve: curves.responsiveSpringMotion(0.3, 0.9),
+            expectedFrameRateRange: FRAME_RATE_120HZ
+          })
           // Decorative: taps must always reach the transparent label cells.
           .hitTestBehavior(HitTestMode.None)
 

@@ -429,6 +429,7 @@ struct Index {
 
       if (this.hubVisible && this.screenWidthVp >= PHONE_BREAKPOINT_VP) {
         Column() { this.hubModalBuilder() }
+          .onAppear((): void => { this.coordinator.onHubSurfaceAppeared(); })
           .width(TABLET_HUB_WIDTH_VP)
           .height('100%')
           .backgroundColor(this.palette().bgPage)
@@ -466,6 +467,7 @@ struct Index {
         Stack() {}
           .width(1).height(1).opacity(0)
           .bindSheet($$this.hubVisible, this.hubModalBuilder, {
+            onAppear: (): void => { this.coordinator.onHubSurfaceAppeared(); },
             // Half-screen first, swipe up to full-screen. CONTINUOUS keeps
             // the tab content height stable while the detent changes, so the
             // half→full transition has no snap jump and the bottom buttons
