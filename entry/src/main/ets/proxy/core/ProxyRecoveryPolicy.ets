@@ -163,6 +163,79 @@ export function isPortConflictError(message: string): boolean {
 }
 
 /**
+ * Rapid stop() -> start() hardening (MihomoCore): a kernel start issued within
+ * this window after a stop waits for the OS to release the mixed/controller
+ * sockets instead of racing the dying listener into EADDRINUSE.
+ */
+export const KERNEL_STOP_START_GRACE_MS: number = 120;
+
+/** One clean retry delay for a start that lost the port to a dying kernel. */
+export const KERNEL_START_RETRY_DELAY_MS: number = 200;
+
+/**
+ * True when a failed kernel start deserves exactly ONE clean retry.
+ * Only transient port-bind conflicts qualify (the previous kernel may still be
+ * releasing the socket); config / credential / load failures must surface
+ * immediately instead of doubling the boot latency.
+ */
+export function shouldRetryKernelStart(error: string, retriesSoFar: number): boolean {
+  if (retriesSoFar >= 1) {
+    return false;
+  }
+  return isPortConflictError(error);
+}
+
+/**
+ * ERROR/IDLE self-healing decision for a config apply (chain save, filter
+ * save, subscription switch) or an explicit enable:
+ *  - a RUNNING runtime only needs a restart to pick the new config up;
+ *  - an ERROR or IDLE runtime must be actively booted when the effective
+ *    policy still demands a proxy — skipping the restart because
+ *    `state !== RUNNING` is exactly what used to leave the proxy stuck in
+ *    `代理启动失败`;
+ *  - an intentional DIRECT (manual off / policy off) is never overridden.
+ */
+export function shouldRecoverRuntimeOnDemand(state: ProxyRuntimeState,
+  proxyRequired: boolean, manualDirectIntent: boolean): boolean {
+  if (!proxyRequired || manualDirectIntent) {
+    return false;
+  }
+  return state === ProxyRuntimeState.ERROR || state === ProxyRuntimeState.IDLE;
+}
+
+/** Lifecycle call a config apply must issue after persisting its payload. */
+export enum ConfigApplyAction {
+  /** Runtime is transitional / intentionally off: persist only. */
+  NONE = 'none',
+  /** Runtime is RUNNING: reload it so the new config takes effect. */
+  RESTART = 'restart',
+  /** Runtime is ERROR/IDLE but a proxy is still required: boot it. */
+  ENABLE = 'enable'
+}
+
+/** Resolve the post-persist lifecycle call for a config apply. */
+export function resolveConfigApplyAction(state: ProxyRuntimeState,
+  proxyRequired: boolean, manualDirectIntent: boolean): ConfigApplyAction {
+  if (state === ProxyRuntimeState.RUNNING) {
+    return ConfigApplyAction.RESTART;
+  }
+  if (shouldRecoverRuntimeOnDemand(state, proxyRequired, manualDirectIntent)) {
+    return ConfigApplyAction.ENABLE;
+  }
+  return ConfigApplyAction.NONE;
+}
+
+/**
+ * After an explicit enable() failed, retry the boot exactly when the runtime
+ * landed in ERROR. A fail-closed refusal that leaves the runtime IDLE (zero
+ * enabled subscriptions, unwired settings) is deterministic and must not be
+ * retried; a STARTING/STOPPING runtime belongs to another owner.
+ */
+export function shouldRetryEnableAfterFailure(stateAfterFailure: ProxyRuntimeState): boolean {
+  return stateAfterFailure === ProxyRuntimeState.ERROR;
+}
+
+/**
  * Foreground liveness decision: recover ONLY when the runtime claims RUNNING,
  * no lifecycle op owns the kernel, and either the controller `/version` probe
  * failed or the native kernel reports it is not running.
