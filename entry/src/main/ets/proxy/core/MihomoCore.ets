@@ -37,10 +37,23 @@ import {
   shouldRetryKernelStart
 } from './ProxyRecoveryPolicy';
 
+/**
+ * TEST-ONLY seam: the local unit-test JSVM resolves `libmihomo.so` to
+ * `undefined`, so a real start/stop race cannot be scripted through the NAPI
+ * bridge. When set, `start()` and the stop paths call these hooks instead of
+ * the native module. Production code NEVER assigns this field.
+ */
+export interface MihomoCoreTestHooks {
+  start: (configPath: string) => Promise<CoreOpResult>;
+  stop: () => void;
+}
+
 /** Proxy kernel singleton facade. */
 export class MihomoCore {
   private static loaded: boolean = false;
   private static loadResult: CoreLoadResult | null = null;
+  /** Test-only native seam (see {@link MihomoCoreTestHooks}); null in prod. */
+  static testHooks: MihomoCoreTestHooks | null = null;
   /**
    * Single-flight slot: concurrent `loadAsync()` calls share this ONE native
    * load instead of queueing a second dlopen. Cleared as soon as that exact
@@ -195,8 +208,9 @@ export class MihomoCore {
       if (result.ok && stopEpoch !== MihomoCore.stopEpoch) {
         // An external stop landed while the native start was running and the
         // kernel still came up: tear it back down instead of reporting a
-        // zombie success to a caller that already moved on.
-        MihomoCore.stop();
+        // zombie success to a caller that already moved on. This cleanup is
+        // OURS — it must not bump the external stop epoch (see cleanupStop).
+        MihomoCore.cleanupStop();
         return MihomoCore.canceledResult();
       }
       let retries: number = 0;
@@ -208,16 +222,17 @@ export class MihomoCore {
         retries++;
         // Clean teardown before the retry: the half-started kernel (or the
         // previous instance) must release the mixed/controller ports. This
-        // stop is OURS, so re-capture the epoch before continuing.
-        MihomoCore.stop();
-        stopEpoch = MihomoCore.stopEpoch;
+        // stop belongs to THIS start, so it deliberately does not advance the
+        // external stop epoch: a newer start queued after the last real
+        // stop() must still be allowed to boot once this one drains.
+        MihomoCore.cleanupStop();
         await MihomoCore.sleep(KERNEL_START_RETRY_DELAY_MS);
         if (stopEpoch !== MihomoCore.stopEpoch) {
           return MihomoCore.canceledResult();
         }
         result = await MihomoCore.invokeStart(configPath);
         if (result.ok && stopEpoch !== MihomoCore.stopEpoch) {
-          MihomoCore.stop();
+          MihomoCore.cleanupStop();
           return MihomoCore.canceledResult();
         }
       }
@@ -233,6 +248,39 @@ export class MihomoCore {
     // throwing stop must prevent a subsequent zombie boot.
     MihomoCore.stopEpoch++;
     MihomoCore.lastStopAtMs = Date.now();
+    return MihomoCore.invokeStop();
+  }
+
+  /**
+   * Cleanup stop OWNED by an in-flight `start()` (port-conflict retry or
+   * zombie teardown). It refreshes the socket-release grace exactly like a
+   * public stop, but does NOT bump the external stop epoch: this is not a
+   * caller cancellation, so a newer start that was queued after the last real
+   * `stop()` must still boot. Bumping the epoch here used to cancel that
+   * newer start (`start canceled by stop`), which made the first retry after
+   * a timed-out boot fail deterministically.
+   */
+  private static cleanupStop(): CoreOpResult {
+    MihomoCore.lastStopAtMs = Date.now();
+    return MihomoCore.invokeStop();
+  }
+
+  /** One native stop call with in-band error mapping (never throws). */
+  private static invokeStop(): CoreOpResult {
+    const hooks: MihomoCoreTestHooks | null = MihomoCore.testHooks;
+    if (hooks !== null) {
+      try {
+        hooks.stop();
+        const okResult: CoreOpResult = { ok: true };
+        return okResult;
+      } catch (err) {
+        const hookFail: CoreOpResult = {
+          ok: false,
+          error: 'NAPI exception: ' + MihomoCore.errText(err)
+        };
+        return hookFail;
+      }
+    }
     try {
       return mihomoNative.coreStop();
     } catch (err) {
@@ -246,6 +294,18 @@ export class MihomoCore {
 
   /** One native start call with in-band error mapping (never throws). */
   private static async invokeStart(configPath: string): Promise<CoreOpResult> {
+    const hooks: MihomoCoreTestHooks | null = MihomoCore.testHooks;
+    if (hooks !== null) {
+      try {
+        return await hooks.start(configPath);
+      } catch (err) {
+        const hookFail: CoreOpResult = {
+          ok: false,
+          error: 'NAPI exception: ' + MihomoCore.errText(err)
+        };
+        return hookFail;
+      }
+    }
     try {
       return await mihomoNative.coreStart(configPath);
     } catch (err) {
