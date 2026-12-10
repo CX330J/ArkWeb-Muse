@@ -1,0 +1,11 @@
+{
+  "tagName": "v1.0.0",
+  "version": "1.0.0",
+  "title": "ArkWeb-Muse v1.0.0",
+  "notes": "【新增】\n- 控制中心新增 GitHub 版本更新提示与更新日志查看\n- 代理池可用节点低于 10 个时自动静默低流量筛查补池\n\n【修复】\n- 修复智能筛选地区偏好按钮无响应与快速切换代理竞态\n- 修复切换账号偶发崩溃与退出模式未记忆问题\n\n【优化】\n- 统一胶囊与控制中心全局字号规范，区分普通与链式模式界面\n- 关闭自动切换即严格固定当前节点与 IP",
+  "publishedAt": "2026-12-10T00:00:00Z",
+  "htmlUrl": "https://github.com/CX330J/ArkWeb-Muse/releases/tag/v1.0.0",
+  "hapAssetName": "ArkWeb-Muse-v1.0.0-unsigned.hap",
+  "hapDownloadUrl": "https://github.com/CX330J/ArkWeb-Muse/releases/download/v1.0.0/ArkWeb-Muse-v1.0.0-unsigned.hap",
+  "hapSizeBytes": 59708923
+}
