@@ -918,6 +918,20 @@ export const SELECTION_BUSY_WAIT_MS: number = 2500;
 export const SELECTION_BUSY_POLL_MS: number = 150;
 
 /**
+ * Pure: must a manual node tap wait/refuse before it may own the kernel?
+ *
+ * Beyond a lifecycle op (`busy`) and a manual auto-select race
+ * (`autoSelecting`), a BACKGROUND pool maintenance pass (dead-slot replenish /
+ * silent 30-minute subscription refresh) also rewrites the kernel config and
+ * re-asserts the previous leaf AFTER its hot reload — so a tap racing it could
+ * be silently reverted. Both sets of owners are disqualifying.
+ */
+export function shouldWaitForSelectionIdle(busy: boolean, autoSelecting: boolean,
+  maintenanceRunning: boolean): boolean {
+  return busy || autoSelecting || maintenanceRunning;
+}
+
+/**
  * A tapped 池外 node that times out during the chained rebuild must NEVER
  * strand the runtime in ERROR: the one-shot preference is dropped and the
  * last VERIFIED 2-hop chain stays live. Exported so the UI/tests share the
@@ -1953,6 +1967,22 @@ export function shouldRecordPingSample(probed: boolean, groupReadOk: boolean): b
 }
 
 /**
+ * Pure: map one raw probe result to the `pingNode()` public verdict.
+ *
+ * - a positive delay is the verdict itself;
+ * - the controller-offline sentinel (`-2`) is PROPAGATED unchanged, because it
+ *   is not a node verdict: callers that re-record the public value must not
+ *   turn "the local controller never answered" into a stored `0` timeout;
+ * - every other non-positive result (timeout / HTTP failure / `0`) is `-1`.
+ */
+export function resolvePingVerdict(rawDelayMs: number): number {
+  if (rawDelayMs === STICKY_PROBE_OFFLINE) {
+    return STICKY_PROBE_OFFLINE;
+  }
+  return rawDelayMs > 0 ? rawDelayMs : -1;
+}
+
+/**
  * P2-15: whether a sticky decision is a FRESH heartbeat-confirmed death of the
  * live route.
  *
@@ -1966,6 +1996,44 @@ export function shouldRecordPingSample(probed: boolean, groupReadOk: boolean): b
 export function shouldRecordStickyFailure(action: string, delayMs: number): boolean {
   return action === STICKY_ACTION_ACTIVE_FAILING && delayMs <= 0 &&
     delayMs !== STICKY_PROBE_OFFLINE;
+}
+
+/**
+ * Pure: must the PREVIOUSLY live route be written into `measuredDelays` as `0`
+ * when an EMERGENCY failover decision settles?
+ *
+ * `shouldRecordStickyFailure()` only covers `STICKY_ACTION_ACTIVE_FAILING`; the
+ * threshold-reaching round returns a FAILOVER_* decision instead, and the
+ * switched branch returns early. With a 1-round fail threshold that leaves a
+ * stale positive sample masking the confirmed death. Only an emergency
+ * failover (not a proactive/promotion decision, whose delay is positive) may
+ * record a death, and controller-offline (`-2`) is never a node verdict.
+ */
+export function shouldRecordDeadRouteOnFailover(isEmergencyFailover: boolean,
+  delayMs: number): boolean {
+  if (!isEmergencyFailover) {
+    return false;
+  }
+  return delayMs <= 0 && delayMs !== STICKY_PROBE_OFFLINE;
+}
+
+/**
+ * Pure: the active latency to publish after a switch.
+ *
+ * `Decision.delayMs` is the measured delay of the decision's SUBJECT: for a
+ * proactive/promotion switch that is the NEW candidate (positive). For an
+ * emergency failover it is the OLD route's failed delay (`<= 0`), while
+ * `stickySwitch()` has ALREADY probed the new route and set a fresh
+ * `activeDelayMs`. Adopting the non-positive value would reset the hero / node
+ * list to 未测速 right after the failover proved the new route, so a
+ * non-positive decision delay keeps the snapshot's existing measurement.
+ */
+export function resolveSwitchedActiveDelayMs(snapshotDelayMs: number,
+  decisionDelayMs: number): number {
+  if (decisionDelayMs > 0) {
+    return decisionDelayMs;
+  }
+  return snapshotDelayMs > 0 ? snapshotDelayMs : 0;
 }
 
 /**
@@ -2516,22 +2584,29 @@ export class ProxyManagerImpl implements IProxyManager {
       if (isManual) {
         this.recordManualOverride();
       }
-      // Fail-closed teardown: the exit is no longer verified, and the web
-      // proxy override is removed explicitly so the intentional DIRECT state
-      // is honest.
+      // Fail-closed teardown: the exit is no longer verified.
       this.snapshot.verifiedExitReady = false;
       this.snapshot.gateReason = '';
-      await this.removeWebProxy();
+      // FAIL-CLOSED ORDER: stop the kernel BEFORE removing the ArkWeb proxy
+      // override. The old order removed the override first, so a FAILED stop
+      // left ArkWeb pointed directly at the network while the runtime still
+      // held a non-DIRECT mode (and the coordinator re-armed proxyRequired) —
+      // a fail-open hole. While the override is still applied every socket
+      // stays pinned to 127.0.0.1:<mixedPort>; only a CONFIRMED stop may open
+      // the intentional DIRECT path.
       const stopped = MihomoCore.stop();
       if (!stopped.ok) {
-        // The kernel may still be running; restore the enabled flag so the
-        // next launch reattaches instead of assuming a clean stop.
+        // The kernel may still be running: restore the enabled flag so the
+        // next launch reattaches instead of assuming a clean stop, and KEEP
+        // the override (the runtime stays fail-closed in ERROR).
         if (this.settings !== null) {
           await this.settings.saveEnabled(true);
         }
         this.fail('kernel stop failed');
         return;
       }
+      // Kernel is confirmed down: now the override may be removed.
+      await this.removeWebProxy();
       // Live UI mode only: STOPPING the proxy must NEVER overwrite the
       // user's persisted mode. The old `saveMode(DIRECT)` here made the next
       // 开启代理 boot plain 1-hop airport nodes instead of the chained exit.
@@ -2612,6 +2687,18 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   isBusy(): boolean {
     return this.busy || this.autoSelecting;
+  }
+
+  /**
+   * True while a BACKGROUND pool mutator owns the live config: a dead-slot
+   * replenish (build + `PUT /configs?force=false`) or the silent 30-minute
+   * subscription refresh. Both rewrite the kernel config and re-assert the
+   * previous leaf, so a manual select / auto-select racing one could have its
+   * `PUT /proxies/<group>` silently reverted. They do not set `busy` (they run
+   * from the heartbeat), so manual entry points treat this as busy too.
+   */
+  isPoolMaintenanceRunning(): boolean {
+    return this.replenishingPool || this.timedRefreshRunning;
   }
 
   /**
@@ -2709,9 +2796,15 @@ export class ProxyManagerImpl implements IProxyManager {
     // P1-10: a manual 自动选优 race (`autoSelecting`) also owns the route — a
     // tap that proceeded would be overwritten by the race's own PUT, so treat
     // it as busy too and refuse with the busy reason if it never clears.
-    if (this.busy || this.autoSelecting) {
+    // A BACKGROUND pool maintenance pass (`isPoolMaintenanceRunning()`: a
+    // replenish / 30-minute silent refresh building + hot-reloading the config)
+    // re-asserts the previous leaf after its reload, so a tap racing it could
+    // be silently reverted — wait it out or refuse; never overwrite mid-reload.
+    if (shouldWaitForSelectionIdle(this.busy, this.autoSelecting,
+      this.isPoolMaintenanceRunning())) {
       const cleared: boolean = await this.waitForSelectionIdle();
-      if (!cleared || this.busy || this.autoSelecting) {
+      if (!cleared || shouldWaitForSelectionIdle(this.busy, this.autoSelecting,
+        this.isPoolMaintenanceRunning())) {
         return this.rejectSelection(SELECTION_BUSY_ERROR);
       }
     }
@@ -3207,7 +3300,8 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private async waitForSelectionIdle(): Promise<boolean> {
     const deadline: number = Date.now() + SELECTION_BUSY_WAIT_MS;
-    while (this.busy || this.autoSelecting) {
+    while (shouldWaitForSelectionIdle(this.busy, this.autoSelecting,
+      this.isPoolMaintenanceRunning())) {
       const remaining: number = deadline - Date.now();
       if (remaining <= 0) {
         return false;
@@ -3361,9 +3455,15 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   async pingNode(name: string): Promise<number> {
-    // Public contract: `> 0` delay, `-1` on any failure. The sticky probe
-    // distinguishes controller-offline (-2) internally, but pingNode keeps
-    // the legacy `<= 0` failure signal for callers/UI.
+    // Public contract: `> 0` delay, `<= 0` on failure. `-1` is a genuine node
+    // verdict (timeout / dead); `-2` (STICKY_PROBE_OFFLINE) is the
+    // controller-offline sentinel and is NOT a node verdict. It is propagated
+    // instead of collapsed to `-1`, because callers that record the returned
+    // value (AppCoordinator 测/测速 -> syncDelayFromExternalProbe) would
+    // otherwise store a fake `0` timeout for a probe that never ran and mark a
+    // healthy node dead (and hop attribution would misreport OFFLINE as a
+    // FRONT_FAIL). Both sentinels still satisfy the legacy `<= 0` failure
+    // signal, so the UI toasts behave exactly as before.
     //
     // P0-APP-5: never probe a mihomo builtin (DIRECT/REJECT/…): the
     // controller would resolve it to a real outbound or 404.
@@ -3435,11 +3535,13 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     if (!shouldRecordPingSample(probed, groupReadOk)) {
       // P2-14: the live group read FAILED (transient controller error) and the
-      // node was never probed. Return -1 WITHOUT recording a fake `0` timeout
-      // — a stored 0 would mark a live node dead (超时) and let the
-      // ChainBuilder / replenish demote or evict a healthy pool slot.
+      // node was never probed. Return the controller-offline sentinel (still
+      // `<= 0`) WITHOUT recording a fake `0` timeout — a stored 0 would mark a
+      // live node dead (超时) and let the ChainBuilder / replenish demote or
+      // evict a healthy pool slot. `-2` also keeps callers that re-record the
+      // public result from turning this non-verdict into a timeout.
       this.logWarn('pingNode: group read failed; not recording a timeout for ' + name);
-      return -1;
+      return STICKY_PROBE_OFFLINE;
     }
     // iter34a: during a 49-node burst the Meta edge can time out or rate-limit
     // the PRIMARY probe even when the chain itself is healthy. When the local
@@ -3453,9 +3555,13 @@ export class ProxyManagerImpl implements IProxyManager {
     if (measuredName !== name) {
       // Mirror the verdict — positive AND timeout — onto the tapped plain row
       // so it never keeps a stale sample the user did not just measure.
+      // (`recordMeasuredDelay` ignores the -2 offline sentinel.)
       this.recordMeasuredDelay(name, delay);
     }
-    return delay > 0 ? delay : -1;
+    // Controller-offline is not a node verdict: hand the sentinel to the caller
+    // so hop attribution can report OFFLINE and the UI never paints/persists a
+    // fake 超时 for a probe that never reached the kernel.
+    return resolvePingVerdict(delay);
   }
 
   /**
@@ -3484,8 +3590,8 @@ export class ProxyManagerImpl implements IProxyManager {
     // chain is still a real pool member. Reaching this method therefore means
     // the chain must be (re)minted.
     if (this.busy || this.autoSelecting || this.replenishingPool ||
-      this.probeAdmissionRunning || this.silentScreenRunning ||
-      this.isNetworkOffline()) {
+      this.timedRefreshRunning || this.probeAdmissionRunning ||
+      this.silentScreenRunning || this.isNetworkOffline()) {
       return '';
     }
     this.probeAdmissionRunning = true;
@@ -3644,7 +3750,8 @@ export class ProxyManagerImpl implements IProxyManager {
       return 0;
     }
     if (this.busy || this.autoSelecting || this.replenishingPool ||
-      this.silentScreenRunning || this.probeAdmissionRunning) {
+      this.timedRefreshRunning || this.silentScreenRunning ||
+      this.probeAdmissionRunning) {
       return 0;
     }
     if (shouldSkipSilentScreenForOffline(this.isNetworkOffline(),
@@ -3987,7 +4094,8 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.CHAINED) {
       return empty;
     }
-    if (this.replenishingPool || this.busy || this.autoSelecting) {
+    if (this.replenishingPool || this.busy || this.autoSelecting ||
+      this.timedRefreshRunning) {
       return empty;
     }
     const settings: ProxySettingsStore | null = this.settings;
@@ -4035,6 +4143,13 @@ export class ProxyManagerImpl implements IProxyManager {
         this.state !== ProxyRuntimeState.RUNNING) {
         return unchanged;
       }
+      // A manual select / auto-select may have grabbed the kernel while this
+      // background pass was inspecting the pool. Never rewrite the config out
+      // from under it: the reload below would re-assert the OLD leaf and
+      // silently revert the user's pending selection.
+      if (this.busy || this.autoSelecting || this.probeAdmissionRunning) {
+        return unchanged;
+      }
       // Rebuild from the fresh probe samples: the chain builder folds every
       // delay through scoreTransitForPool, so confirmed-dead slots sink behind
       // all alive AND unprobed spares and the pool refills up to its target.
@@ -4046,6 +4161,11 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       if (generation !== this.lifecycleGeneration ||
         this.state !== ProxyRuntimeState.RUNNING) {
+        return unchanged;
+      }
+      // Re-check AFTER the (awaited) build: a tap that arrived mid-build must
+      // win; abort before the hot reload rather than re-asserting the old leaf.
+      if (this.busy || this.autoSelecting || this.probeAdmissionRunning) {
         return unchanged;
       }
       // Zero-disconnect hot reload. The active chain is re-asserted when it is
@@ -5020,6 +5140,22 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.activeGroup = exitGroup;
     this.snapshot.mixedPort = cfg.mixedPort;
     this.snapshot.controllerPort = cfg.controllerPort;
+    // FRESH BOOT ROUTE RESET: a restart after a subscription switch / mode
+    // change replaces the whole config. The previous kernel's live leaf,
+    // latency and attribution belong to a pool that no longer exists; keeping
+    // them would (a) front-load a vanished node and, worse, (b) publish a stale
+    // activeNode / 0-delay attribution if the verified race below FAILS CLOSED.
+    // The live walk / seeded plan / verified race repopulate these fields
+    // moments later, so clearing them here is safe for every boot path.
+    this.snapshot.activeNode = '';
+    this.snapshot.activeDelayMs = 0;
+    this.snapshot.attribution.status = HopAttributionStatus.UNKNOWN;
+    this.snapshot.attribution.chainDelayMs = 0;
+    this.snapshot.attribution.frontDelayMs = 0;
+    this.snapshot.attribution.overheadMs = 0;
+    this.snapshot.attribution.activeChainName = '';
+    this.snapshot.attribution.activeFrontName = '';
+    this.snapshot.attribution.checkedAt = 0;
     // FAIL-CLOSED FIRST (iter32a): point ArkWeb at 127.0.0.1:<mixedPort>
     // BEFORE the kernel starts. `applyProxyOverride` is browser-process IPC
     // and does NOT require mihomo to be accepting connections, so it overlaps
@@ -5258,6 +5394,13 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     // Every candidate failed: stay fail-closed (kernel + web proxy still up so
     // nothing escapes directly), but report ERROR so the gate shows an error.
+    // The heartbeat was armed by prepareStickyRuntime() for this boot; stop it
+    // so an ERROR runtime never leaves a timer cycling forever (stickyTick()
+    // short-circuits on state !== RUNNING, so it could never recover anyway —
+    // the next enable/restart re-arms it).
+    this.stopStickyHeartbeat();
+    this.clearPostBootSilentWarmup();
+    this.clearPostBootPoolReplenish();
     this.snapshot.verifiedExitReady = false;
     this.snapshot.gateReason = '代理节点/链式出口测速均不可用，已阻止直连防泄露';
     this.lastError = this.snapshot.gateReason;
@@ -5661,6 +5804,12 @@ export class ProxyManagerImpl implements IProxyManager {
         return;
       }
       // Every candidate failed (genuine outage / dead exit): fail closed NOW.
+      // Stop the heartbeat armed by prepareStickyRuntime(): the runtime drops
+      // to ERROR, where stickyTick() short-circuits, so a live timer would
+      // only spin forever until the next enable/restart re-arms it.
+      this.stopStickyHeartbeat();
+      this.clearPostBootSilentWarmup();
+      this.clearPostBootPoolReplenish();
       this.snapshot.verifiedExitReady = false;
       this.snapshot.gateReason = '代理节点/链式出口测速均不可用，已阻止直连防泄露';
       this.lastError = this.snapshot.gateReason;
@@ -6100,6 +6249,13 @@ export class ProxyManagerImpl implements IProxyManager {
       return false;
     }
     if (generation !== this.lifecycleGeneration) {
+      return false;
+    }
+    if (!initial && this.isPoolMaintenanceRunning()) {
+      // Manual 自动选优 must not race a background pool rebuild + hot reload:
+      // the reload re-asserts the previous leaf (silently reverting this race's
+      // PUT) and the probe plan may be built from a pool being swapped. The
+      // boot path (initial) is already serialized by `busy` and never waits.
       return false;
     }
     if (this.autoSelecting) {
@@ -6826,11 +6982,55 @@ export class ProxyManagerImpl implements IProxyManager {
     return ids;
   }
 
+  /**
+   * Clear the transient "no verified replacement" banner once the live route
+   * is healthy or has switched. Deliberately scoped to
+   * FAILOVER_EXHAUSTED_ERROR so other, intentional notices (e.g. the dead-tap
+   * OUT_OF_POOL_TIMEOUT_ERROR) are never silently dropped.
+   */
+  private clearFailoverExhaustedError(): void {
+    if (this.lastError === FAILOVER_EXHAUSTED_ERROR) {
+      this.lastError = '';
+      this.snapshot.lastError = '';
+    }
+  }
+
   /** Project a sticky decision onto the live ProxySnapshot. */
   private applyStickyDecision(decision: StickyTickDecision): void {
+    // P2-15 (emergency path): a heartbeat-confirmed DEATH of the previously
+    // live route must be written as `0` even when the decision is a FAILOVER_*
+    // one. The `switched` branch below returns early, and with a 1-round fail
+    // threshold (`consecutiveFailThreshold === 1`) the ACTIVE_FAILING rounds
+    // that normally record the 0 never happen — so without this a stale
+    // positive `measuredDelays` sample would keep the dead chain counted alive
+    // by `inspectChainedPoolHealth` / the ChainBuilder champion pin.
+    if (shouldRecordDeadRouteOnFailover(decision.isEmergencyFailover, decision.delayMs) &&
+      decision.active.length > 0) {
+      this.recordMeasuredDelay(decision.active, 0);
+    }
     if (decision.switched && decision.switchedTo.length > 0) {
-      this.updateActiveSnapshot(decision.switchedTo, decision.delayMs);
-      // A switch was just verified: report a healthy chain/front pair.
+      // The failover decision carries the FAILED route's delay (<= 0) while
+      // stickySwitch() has ALREADY probed the NEW route and set a fresh
+      // activeDelayMs. Only overwrite the latency when this decision carries a
+      // real positive measurement; otherwise a successful emergency failover
+      // would reset the hero/node list to 未测速 right after it proved the new
+      // route. Node + attribution names always follow the switch.
+      const adoptedDelay: number =
+        resolveSwitchedActiveDelayMs(this.snapshot.activeDelayMs, decision.delayMs);
+      if (adoptedDelay > 0) {
+        this.updateActiveSnapshot(decision.switchedTo, adoptedDelay);
+      } else {
+        this.snapshot.activeNode = decision.switchedTo;
+        if (this.mode === ProxyMode.CHAINED) {
+          const front: string = resolveTransitNameForChain(decision.switchedTo);
+          this.snapshot.attribution.activeChainName = decision.switchedTo;
+          this.snapshot.attribution.activeFrontName =
+            front.length > 0 ? front : decision.switchedTo;
+        }
+      }
+      // A switch was just verified: report a healthy chain/front pair and drop
+      // a previous failover-exhausted banner (the live route recovered).
+      this.clearFailoverExhaustedError();
       if (this.mode === ProxyMode.CHAINED) {
         this.snapshot.attribution.status = HopAttributionStatus.OK;
         this.snapshot.attribution.checkedAt = Date.now();
@@ -6859,6 +7059,10 @@ export class ProxyManagerImpl implements IProxyManager {
       decision.action === STICKY_ACTION_ACTIVE_FAILING;
     if (activeAction && decision.delayMs > 0) {
       this.snapshot.activeDelayMs = decision.delayMs;
+      // The live route answered: a stale "no verified replacement" banner is
+      // no longer true. Scoped so deliberate notices (e.g. a dead-tap
+      // OUT_OF_POOL notice) are never silently dropped.
+      this.clearFailoverExhaustedError();
       if (this.mode === ProxyMode.CHAINED) {
         this.snapshot.attribution.chainDelayMs = decision.delayMs;
         this.snapshot.attribution.status = HopAttributionStatus.OK;
@@ -7000,6 +7204,15 @@ export class ProxyManagerImpl implements IProxyManager {
         this.logInfo('timed pool refresh: provider data refreshed, candidate pool unchanged (no reload)');
         return;
       }
+      // The (possibly long) provider fetch overlapped a manual lifecycle op:
+      // never rebuild/reload under it. A manual select is waiting on
+      // `isPoolMaintenanceRunning()`; a busy/auto-selecting op already owns the
+      // kernel, so this background pass defers to the next timed window.
+      if (this.busy || this.autoSelecting || this.replenishingPool ||
+        this.probeAdmissionRunning) {
+        this.logInfo('timed pool refresh: kernel busy; deferring the reload');
+        return;
+      }
       // Real pool change: rebuild + atomically rewrite the config so the hot
       // reload actually sees the new nodes (startCore() is not re-run here).
       const cfg: ActiveConfigResult = await this.buildActiveConfig(false);
@@ -7009,6 +7222,13 @@ export class ProxyManagerImpl implements IProxyManager {
         return;
       }
       if (generation !== this.lifecycleGeneration) {
+        return;
+      }
+      // Re-check AFTER the awaited build: a manual op that arrived mid-build
+      // must win — abort before the reload re-asserts the old leaf over it.
+      if (this.busy || this.autoSelecting || this.replenishingPool ||
+        this.probeAdmissionRunning) {
+        this.logInfo('timed pool refresh: kernel became busy during rebuild; deferring the reload');
         return;
       }
       // Apply without dropping live connections.
