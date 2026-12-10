@@ -30,7 +30,13 @@ import {
   ScoreWeights
 } from '../../contracts/ProxyContracts';
 import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
-import { FONT_CAPTION } from '../theme/DesignTokens';
+import {
+  FONT_BODY_SM,
+  FONT_CAPTION,
+  FONT_CONTROL,
+  FONT_SECTION,
+  WEIGHT_SEMI
+} from '../theme/DesignTokens';
 import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 import {
   formatDelayText,
@@ -464,8 +470,9 @@ export struct SmartFilterPanel {
   runnerCard() {
     Column({ space: 10 }) {
       Text('智能筛选')
-        .fontSize(14)
-        .fontWeight(600)
+        // Card title tier (14fp semibold).
+        .fontSize(FONT_SECTION)
+        .fontWeight(WEIGHT_SEMI)
         .fontColor(ProxyUiColors.text(this.darkMode))
 
       // Mode-specific guidance: a chain screens a landing exit, standard
@@ -504,7 +511,8 @@ export struct SmartFilterPanel {
       Text('已筛 ' + this.progress.completed.toString() + ' / '
         + this.progress.total.toString() + ' · 合格 '
         + this.progress.qualifiedCount.toString())
-        .fontSize(11)
+        // Live progress line tier (11fp caption).
+        .fontSize(FONT_CAPTION)
         .fontColor(ProxyUiColors.textSecondary(this.darkMode))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -536,7 +544,8 @@ export struct SmartFilterPanel {
       if (this.topNodes.length > 0) {
         Column({ space: 6 }) {
           Text('筛选胜出节点（Top 3）')
-            .fontSize(12)
+            // Sub-section header tier (12fp control).
+            .fontSize(FONT_CONTROL)
             .fontWeight(FontWeight.Medium)
             .fontColor(ProxyUiColors.text(this.darkMode))
             .width('100%')
@@ -548,7 +557,8 @@ export struct SmartFilterPanel {
                 // gap, so the visible copy drops it; the callback below still
                 // receives the RAW node name.
                 Text(stripInvisibleTwFlag(node.name))
-                  .fontSize(12)
+                  // Winner node name tier (12fp control).
+                  .fontSize(FONT_CONTROL)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(ProxyUiColors.text(this.darkMode))
                   .maxLines(1)
@@ -567,7 +577,8 @@ export struct SmartFilterPanel {
               .alignItems(HorizontalAlign.Start)
 
               Button('切到此节点')
-                .fontSize(11)
+                // Compact inline action tier (12fp control).
+                .fontSize(FONT_CONTROL)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(ProxyUiColors.primary(this.darkMode))
                 .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
@@ -596,7 +607,8 @@ export struct SmartFilterPanel {
 
       if (this.hasPendingResult) {
         Button('应用筛选结果')
-          .fontSize(13)
+          // Secondary full-width button tier (13fp body-sm).
+          .fontSize(FONT_BODY_SM)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.primary(this.darkMode))
           .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
@@ -615,7 +627,8 @@ export struct SmartFilterPanel {
   @Builder
   prefChip(label: string, selected: boolean, order: Array<string>) {
     Text(label)
-      .fontSize(12)
+      // Preference chip tier (12fp control).
+      .fontSize(FONT_CONTROL)
       .fontWeight(selected ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(selected ? '#FFFFFF' : ProxyUiColors.chipRestText(this.darkMode))
       .backgroundColor(selected ? ProxyUiColors.chipSelected(this.darkMode)
@@ -635,8 +648,9 @@ export struct SmartFilterPanel {
   preferenceCard() {
     Column({ space: 10 }) {
       Text('常用偏好')
-        .fontSize(14)
-        .fontWeight(600)
+        // Card title tier (14fp semibold).
+        .fontSize(FONT_SECTION)
+        .fontWeight(WEIGHT_SEMI)
         .fontColor(ProxyUiColors.text(this.darkMode))
 
       ToggleRow({
@@ -651,7 +665,8 @@ export struct SmartFilterPanel {
 
       Column({ space: 6 }) {
         Text('地区偏好')
-          .fontSize(13)
+          // Form field label tier (13fp body-sm).
+          .fontSize(FONT_BODY_SM)
           .fontColor(ProxyUiColors.text(this.darkMode))
 
         Row({ space: 8 }) {
@@ -692,7 +707,8 @@ export struct SmartFilterPanel {
       // Secondary tinted action: the ONE bold blue CTA in this panel is
       // `一键智能筛选` above, so saving preferences must not compete.
       Button(this.saving ? '保存中…' : '保存偏好')
-        .fontSize(13)
+        // Secondary full-width button tier (13fp body-sm).
+        .fontSize(FONT_BODY_SM)
         .fontWeight(FontWeight.Medium)
         .fontColor(this.saving ? ProxyUiColors.textSecondary(this.darkMode)
           : ProxyUiColors.primary(this.darkMode))
@@ -718,7 +734,8 @@ export struct SmartFilterPanel {
   @Builder
   regionChip(code: string) {
     Text(code)
-      .fontSize(11)
+      // Region chip tier (12fp control).
+      .fontSize(FONT_CONTROL)
       .fontWeight(this.isRegionBlocked(code) ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.isRegionBlocked(code) ? '#FFFFFF'
         : ProxyUiColors.chipRestText(this.darkMode))
@@ -740,7 +757,8 @@ export struct SmartFilterPanel {
   @Builder
   dedupeChip(label: string, value: string) {
     Text(label)
-      .fontSize(12)
+      // Dedupe chip tier (12fp control).
+      .fontSize(FONT_CONTROL)
       .fontWeight(this.isDedupeSelected(value)
         ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.isDedupeSelected(value) ? '#FFFFFF'
@@ -780,7 +798,8 @@ export struct SmartFilterPanel {
     Column({ space: 10 }) {
       Column({ space: 6 }) {
         Text('屏蔽地区')
-          .fontSize(13)
+          // Form field label tier (13fp body-sm).
+          .fontSize(FONT_BODY_SM)
           .fontColor(ProxyUiColors.text(this.darkMode))
 
         Flex({ wrap: FlexWrap.Wrap }) {
@@ -796,7 +815,8 @@ export struct SmartFilterPanel {
 
       Column({ space: 6 }) {
         Text('去重方式')
-          .fontSize(13)
+          // Form field label tier (13fp body-sm).
+          .fontSize(FONT_BODY_SM)
           .fontColor(ProxyUiColors.text(this.darkMode))
 
         Row({ space: 6 }) {
@@ -830,7 +850,8 @@ export struct SmartFilterPanel {
 
       Column({ space: 6 }) {
         Text('运营商')
-          .fontSize(13)
+          // Form field label tier (13fp body-sm).
+          .fontSize(FONT_BODY_SM)
           .fontColor(ProxyUiColors.text(this.darkMode))
 
         Flex({ wrap: FlexWrap.Wrap }) {
@@ -875,7 +896,8 @@ export struct SmartFilterPanel {
     Column({ space: 10 }) {
       Row() {
         Text(this.expertExpanded ? '高级设置 ▴' : '高级设置 ▾')
-          .fontSize(12)
+          // Compact inline action tier (12fp control).
+          .fontSize(FONT_CONTROL)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.primary(this.darkMode))
         Blank()
@@ -934,7 +956,8 @@ export struct SmartFilterPanel {
 
           Column({ space: 2 }) {
             Text('评分权重')
-              .fontSize(13)
+              // Form field label tier (13fp body-sm).
+              .fontSize(FONT_BODY_SM)
               .fontColor(ProxyUiColors.text(this.darkMode))
 
             if (this.scoringOn) {

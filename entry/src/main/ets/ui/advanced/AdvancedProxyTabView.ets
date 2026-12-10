@@ -24,7 +24,7 @@ import {
   isProxyUiDark,
   ScreenedNodeBrief
 } from '../proxy/ProxyUiModels';
-import { FONT_CAPTION } from '../theme/DesignTokens';
+import { FONT_BADGE, FONT_BODY_SM, FONT_CAPTION, WEIGHT_SEMI } from '../theme/DesignTokens';
 import { SegmentedBar, SegmentOption } from '../proxy/ProxyUiWidgets';
 import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
 import { DisplaySync120HzBooster } from '../../core/performance/FrameRateHelper';
@@ -150,8 +150,9 @@ export struct AdvancedProxyTabView {
       // Unmistakable STANDARD vs CHAINED banner above the sub-segments.
       Row({ space: 8 }) {
         Text(this.effectiveChainedMode() ? '当前：链式代理模式' : '当前：普通模式')
-          .fontSize(12)
-          .fontWeight(600)
+          // Mode banner chip tier (11fp badge).
+          .fontSize(FONT_BADGE)
+          .fontWeight(WEIGHT_SEMI)
           .fontColor(this.effectiveChainedMode() ? ProxyUiColors.warn(this.darkMode)
             : ProxyUiColors.primary(this.darkMode))
           .backgroundColor(this.effectiveChainedMode() ? ProxyUiColors.warnSoft(this.darkMode)
@@ -177,7 +178,8 @@ export struct AdvancedProxyTabView {
           options: SUB_TAB_SEGMENTS,
           selectedValue: this.subTab === AdvancedSubTab.CHAINED ? 'chained' : 'filter',
           barHeight: 36,
-          segmentFontSize: 13,
+          // Segmented tab-bar label tier (13fp body-sm).
+          segmentFontSize: FONT_BODY_SM,
           // Navigation-level bar: the shared elevated neutral style keeps it
           // from clashing with the blue action buttons below.
           onSelect: (value: string) => {

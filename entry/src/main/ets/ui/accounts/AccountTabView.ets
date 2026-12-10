@@ -29,6 +29,8 @@ import {
   CARD_RADIUS,
   CARD_BORDER,
   FONT_BODY_SM,
+  FONT_CAPTION,
+  FONT_CONTROL,
   WEIGHT_MEDIUM,
   WEIGHT_SEMI,
   WEIGHT_BOLD,
@@ -465,12 +467,14 @@ export struct AccountTabView {
   private statusStrip() {
     Row() {
       Text(this.isolationHealthy() ? '✓' : '!')
-        .fontSize(12)
+        // Status glyph tier (12fp) — compact control size.
+        .fontSize(FONT_CONTROL)
         .fontWeight(WEIGHT_BOLD)
         .fontColor(this.isolationHealthy() ? this.palette().success : this.palette().warning)
 
       Text('独立会话 · 美区移动指纹 · 防泄漏')
-        .fontSize(12)
+        // Status description tier (11fp caption).
+        .fontSize(FONT_CAPTION)
         .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.palette().textSecondary)
         .maxLines(1)
@@ -479,7 +483,8 @@ export struct AccountTabView {
         .margin({ left: SPACE_SM })
 
       Text('自检 ›')
-        .fontSize(12)
+        // Compact inline action tier (12fp).
+        .fontSize(FONT_CONTROL)
         .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.linkAccent())
         .maxLines(1)
@@ -506,9 +511,11 @@ export struct AccountTabView {
   private switchBanner() {
     Row() {
       Text('⏳')
-        .fontSize(12)
+        // Status glyph tier (12fp).
+        .fontSize(FONT_CONTROL)
       Text(this.switchProgress.message)
-        .fontSize(12)
+        // Live progress line tier (11fp caption).
+        .fontSize(FONT_CAPTION)
         .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.linkAccent())
         .maxLines(1)

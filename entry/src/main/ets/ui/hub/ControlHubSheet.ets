@@ -27,7 +27,10 @@ import {
   SPACE_LG,
   RADIUS_LG,
   FONT_BODY_SM,
-  FONT_BODY,
+  FONT_CAPTION,
+  FONT_CONTROL,
+  FONT_ICON,
+  FONT_TITLE,
   WEIGHT_MEDIUM,
   WEIGHT_SEMI,
   WEIGHT_BOLD,
@@ -139,7 +142,7 @@ export function computeSegmentThumbOffsetPercent(index: number, count: number): 
 struct HubIconButton {
   @Prop label: string = '';
   @Prop iconText: string = '';
-  @Prop glyphSize: number = 16;
+  @Prop glyphSize: number = FONT_ICON;
   @Prop isDark: boolean = false;
   onTapped: () => void = (): void => {
   };
@@ -367,7 +370,8 @@ export struct ControlHubSheet {
   @Builder
   private navButton(labelText: string, iconText: string, enabled: boolean, cmd: WebNavCommand) {
     Text(iconText)
-      .fontSize(15)
+      // Header glyph tier (icon, not body text).
+      .fontSize(FONT_ICON)
       .fontWeight(WEIGHT_MEDIUM)
       .fontColor(enabled ? this.palette().textPrimary : this.palette().textMuted)
       .textAlign(TextAlign.Center)
@@ -407,6 +411,7 @@ export struct ControlHubSheet {
   private segmentCell(labelText: string, tab: HubTab) {
     Row() {
       Text(labelText)
+        // Segmented tab-bar label tier (13fp body-sm).
         .fontSize(FONT_BODY_SM)
         .fontWeight(tab === this.currentTab ? WEIGHT_SEMI : WEIGHT_MEDIUM)
         .fontColor(tab === this.currentTab ? this.palette().textPrimary : this.palette().textSecondary)
@@ -541,7 +546,8 @@ export struct ControlHubSheet {
         // Active account avatar + name.
         Row() {
           Text(this.activeProfile.badgeText)
-            .fontSize(12)
+            // Compact control tier: a 2-char badge inside a 30vp circle.
+            .fontSize(FONT_CONTROL)
             .fontWeight(WEIGHT_BOLD)
             // Ink follows the badge fill so ANY accent stays AA.
             .fontColor(readableForegroundOn(this.activeProfile.accentColor))
@@ -553,9 +559,10 @@ export struct ControlHubSheet {
             .accessibilityText('当前账号 ' + this.activeProfile.name)
 
           Text(this.activeProfile.name)
-            .fontSize(FONT_BODY)
-            .fontWeight(WEIGHT_BOLD)
-            .lineHeight(19)
+            // Hub header title tier (16fp semibold).
+            .fontSize(FONT_TITLE)
+            .fontWeight(WEIGHT_SEMI)
+            .lineHeight(20)
             .fontColor(this.palette().textPrimary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -576,7 +583,7 @@ export struct ControlHubSheet {
           HubIconButton({
             label: '关闭控制中枢',
             iconText: '✕',
-            glyphSize: 15,
+            glyphSize: FONT_ICON,
             isDark: this.isDark,
             onTapped: (): void => {
               this.onClose();
@@ -600,7 +607,8 @@ export struct ControlHubSheet {
             .accessibilityText('代理状态 ' + this.proxyStatusText())
 
           Text(this.proxyStatusText())
-            .fontSize(12)
+            // Status description tier (11fp caption).
+            .fontSize(FONT_CAPTION)
             .fontWeight(WEIGHT_MEDIUM)
             .fontColor(this.palette().textPrimary)
             .maxLines(1)
