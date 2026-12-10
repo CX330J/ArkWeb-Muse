@@ -2,7 +2,7 @@
   "app": {
     "bundleName": "com.muse.arkweb",
     "vendor": "muse",
-    "versionCode": 1000007,
+    "versionCode": 1000009,
     "versionName": "1.0.0",
     "icon": "$media:layered_image",
     "label": "$string:app_name",

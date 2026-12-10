@@ -257,6 +257,28 @@ function buildChainedMihomoYaml(groups: Array<ProxyGroup>): string {
 export default function proxyGatePolicyTest() {
   describe('proxyGatePolicy', () => {
     describe('computeProxyGateView', () => {
+      it('pendingHandoffBlocksIntentionalDirect', 0, () => {
+        const snapshot: ProxySnapshot = snapshotOf(ProxyRuntimeState.IDLE, ProxyMode.DIRECT, false, '');
+        snapshot.networkTransitionPending = true;
+        expect(computeProxyGateView(true, false, snapshot, ProxyMode.DIRECT).ready).assertFalse();
+      });
+      it('pendingHandoffRejectsPreviouslyVerifiedRoute', 0, () => {
+        const snapshot: ProxySnapshot = snapshotOf(ProxyRuntimeState.RUNNING, ProxyMode.CHAINED, true, '');
+        snapshot.networkTransitionPending = true;
+        expect(computeProxyGateView(true, true, snapshot, ProxyMode.CHAINED).ready).assertFalse();
+      });
+      it('failedHandoffKeepsErrorVisibleAndTransportClosed', 0, () => {
+        const snapshot: ProxySnapshot = snapshotOf(ProxyRuntimeState.ERROR, ProxyMode.CHAINED, false, '验证失败');
+        snapshot.networkTransitionPending = true;
+        const view: ProxyGateView = computeProxyGateView(true, true, snapshot, ProxyMode.CHAINED);
+        expect(view.ready).assertFalse();
+        expect(view.errorText).assertEqual('验证失败');
+      });
+      it('settledHandoffRestoresVerifiedGate', 0, () => {
+        const snapshot: ProxySnapshot = snapshotOf(ProxyRuntimeState.RUNNING, ProxyMode.CHAINED, true, '');
+        snapshot.networkTransitionPending = false;
+        expect(computeProxyGateView(true, true, snapshot, ProxyMode.CHAINED).ready).assertTrue();
+      });
       it('closedBeforeInitialization', 0, () => {
         const view: ProxyGateView = computeProxyGateView(false, true,
           snapshotOf(ProxyRuntimeState.IDLE, ProxyMode.CHAINED, false, ''), ProxyMode.CHAINED);

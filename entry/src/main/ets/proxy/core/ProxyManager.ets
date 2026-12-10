@@ -25,7 +25,6 @@
  *    DISABLE_PROXY / ENABLE_STANDARD / ENABLE_CHAINED seamlessly.
  */
 
-import { webview } from '@kit.ArkWeb';
 import { fileIo } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
@@ -57,6 +56,7 @@ import {
   NetworkEnvironmentSnapshot
 } from '../../contracts/NetworkAutomationContracts';
 import { MihomoCore } from './MihomoCore';
+import { WebEgressGate } from './WebEgressGate';
 import {
   DEFAULT_CONTROLLER_PORT,
   DEFAULT_MIXED_PORT,
@@ -370,8 +370,6 @@ const KERNEL_RECOVERY_RETRY_MS: number = 300;
 const KERNEL_START_TIMEOUT_MS: number = 20000;
 /** Port-conflict retry: socket release grace before the single kernel restart (ms). */
 const PORT_CONFLICT_RETRY_MS: number = 250;
-/** ArkWeb proxy override IPC timeout (ms). */
-const WEB_PROXY_TIMEOUT_MS: number = 8000;
 /**
  * Fast verified boot race sizing. Stage 1 probes a single primary URL in
  * bounded waves so a working airport reaches RUNNING in ~1-2.5 s instead of
@@ -2253,6 +2251,10 @@ export class ProxyManagerImpl implements IProxyManager {
   private autoSelecting: boolean = false;
   /** Network automation: last decision + manual override protection. */
   private lastDecision: AutomationDecision | null = null;
+  private networkHandoffEpoch: number = 0;
+  private verifiedNetworkEpoch: number = -1;
+  private networkObservationSettled: boolean = true;
+  private networkEvaluationTail: Promise<void> = Promise.resolve();
   private manualOverrideNetworkKey: string = '';
   private watcherStarted: boolean = false;
 
@@ -2471,6 +2473,8 @@ export class ProxyManagerImpl implements IProxyManager {
     this.settings = null;
     this.subs = null;
     this.logInfo('init: filesDir=' + filesDir + ' bundleCodeDir=' + bundleCodeDir);
+    this.snapshot.approvedDirectNetworkId = NetworkWatcher.currentNetId();
+    await WebEgressGate.initialize();
   }
 
   /**
@@ -2517,6 +2521,15 @@ export class ProxyManagerImpl implements IProxyManager {
       this.handleNetworkChange(env).catch((err: Object) => {
         this.logWarn('network change handling failed: ' + this.errText(err));
       });
+    }, (): void => {
+      // Cut transport before debounce, policy I/O or any ArkUI render.
+      WebEgressGate.beginHandoff();
+      this.networkHandoffEpoch++;
+      this.networkObservationSettled = false;
+      this.pendingAutomationEval = true;
+      this.snapshot.networkTransitionPending = true;
+      this.snapshot.verifiedExitReady = false;
+      this.publish(this.state);
     });
     // Manual override protection keys off the CURRENT network; seed it.
     NetworkWatcher.refreshNow();
@@ -2636,11 +2649,11 @@ export class ProxyManagerImpl implements IProxyManager {
       // refresh) now schedules this drain when it settles.
       return;
     }
-    if (this.pendingAutomationEval) {
+    if (this.pendingAutomationEval && this.networkObservationSettled) {
       this.pendingAutomationEval = false;
       const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
       this.logInfo('draining deferred automation evaluation key=' + env.networkKey);
-      this.evaluateAndApply(env).then((): void => {
+      this.handleNetworkChange(env).then((): void => {
         // A pool change may also be pending; drain it after automation.
         this.schedulePendingLifecycleDrain();
       }).catch((err: Object): void => {
@@ -5259,12 +5272,11 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   async applyAutomationNow(): Promise<AutomationDecision> {
     const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
-    NetworkWatcher.refreshNow();
     if (this.manualOverrideNetworkKey.length > 0 &&
       this.manualOverrideNetworkKey === env.networkKey) {
       this.manualOverrideNetworkKey = '';
     }
-    return this.evaluateAndApply(env);
+    return this.queueNetworkEvaluation();
   }
 
   // --------------------------------------------------------------------------
@@ -5733,6 +5745,7 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private async startCore(generation: number): Promise<EnableResult> {
+    const networkEpochAtStart: number = this.networkHandoffEpoch;
     const bootStartedAt: number = Date.now();
     // Gate-open telemetry anchor for THIS boot pass (see markFastGateOpen).
     this.bootStartedAtMs = bootStartedAt;
@@ -6017,6 +6030,9 @@ export class ProxyManagerImpl implements IProxyManager {
       // a pipelined boot logs only its FIRST (fast-gate) open.
       this.markFastGateOpen('verified');
       this.snapshot.verifiedExitReady = true;
+      if (networkEpochAtStart === this.networkHandoffEpoch) {
+        this.verifiedNetworkEpoch = networkEpochAtStart;
+      }
       this.snapshot.gateReason = '';
       this.snapshot.lastError = '';
       if (!fastGate) {
@@ -6229,6 +6245,11 @@ export class ProxyManagerImpl implements IProxyManager {
    * was started; false means the caller must run `verifyAndSelectInitialExit`.
    */
   private async tryPipelinedRememberedBoot(generation: number): Promise<boolean> {
+    // A route remembered on Wi-Fi is not proof of a usable cellular exit.
+    // Network handoffs require the foreground verified race before release.
+    if (this.snapshot.networkTransitionPending === true) {
+      return false;
+    }
     // Reuse the plan `prepareStickyRuntime()` just built (zero duplicate
     // controller reads). A null cache (its build failed) is rebuilt here so
     // the decision still sees the live pool; either way the cache is kept so
@@ -8049,6 +8070,30 @@ export class ProxyManagerImpl implements IProxyManager {
   // --------------------------------------------------------------------------
 
   private async handleNetworkChange(env: NetworkEnvironmentSnapshot): Promise<void> {
+    this.networkObservationSettled = true;
+    await this.queueNetworkEvaluation();
+  }
+
+  /** Serialize policy applications; every queued evaluation re-reads the OS. */
+  private queueNetworkEvaluation(): Promise<AutomationDecision> {
+    const task: Promise<AutomationDecision> = this.networkEvaluationTail.then(
+      (): Promise<AutomationDecision> => this.runNetworkEvaluation());
+    this.networkEvaluationTail = task.then((): void => {
+    }).catch((): void => {
+      this.logWarn('network policy evaluation failed; transport remains blocked');
+    });
+    return task;
+  }
+
+  private async runNetworkEvaluation(): Promise<AutomationDecision> {
+    const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+    const networkId: number = NetworkWatcher.currentNetId();
+    const epoch: number = this.networkHandoffEpoch;
+    if (this.snapshot.networkTransitionPending === true && !this.networkObservationSettled) {
+      const config: NetworkAutomationConfig = await this.getAutomationConfig();
+      return evaluateNetworkPolicy(config, env, this.manualOverrideNetworkKey);
+    }
+    this.pendingAutomationEval = false;
     // Leaving the old network clears any manual override held on it.
     if (this.manualOverrideNetworkKey.length > 0 &&
       this.manualOverrideNetworkKey !== env.networkKey) {
@@ -8059,7 +8104,61 @@ export class ProxyManagerImpl implements IProxyManager {
     // Without this, the first probes after a handoff routinely fail while
     // routes settle and would accumulate towards a false quarantine.
     this.stickyHealth.onNetworkChanged(env.online);
-    await this.evaluateAndApply(env);
+    const decision: AutomationDecision = await this.evaluateAndApply(env);
+    if (this.snapshot.networkTransitionPending === true) {
+      this.logInfo('handoff policy epoch=' + epoch.toString() + ' bearer=' + env.transport
+        + ' action=' + decision.action);
+    }
+    if (this.snapshot.networkTransitionPending !== true) {
+      if (env.online && networkId > 0 && networkId === NetworkWatcher.currentNetId()) {
+        this.snapshot.approvedDirectNetworkId = networkId;
+        this.publish(this.state);
+      }
+      return decision;
+    }
+    if (epoch !== this.networkHandoffEpoch || !env.online || !this.networkObservationSettled ||
+      networkId <= 0 || networkId !== NetworkWatcher.currentNetId()) {
+      return decision;
+    }
+    if (this.busy) {
+      this.pendingAutomationEval = true;
+      return decision;
+    }
+    // A RUNNING kernel on a new bearer is not a verified new exit. Re-probe
+    // it while the native ingress stays blocked; a startup just completed by
+    // this evaluation already performed its own exit verification.
+    if (this.state === ProxyRuntimeState.RUNNING &&
+      (this.snapshot.verifiedExitReady !== true || this.verifiedNetworkEpoch !== epoch)) {
+      this.busy = true;
+      const generation: number = this.lifecycleGeneration;
+      let verified: boolean = false;
+      try {
+        verified = await this.verifyAndSelectInitialExit(generation);
+      } finally {
+        this.busy = false;
+        this.schedulePendingLifecycleDrain();
+      }
+      if (epoch !== this.networkHandoffEpoch || generation !== this.lifecycleGeneration ||
+        !this.networkObservationSettled) {
+        return decision;
+      }
+      if (!verified) {
+        this.fail('新网络的代理出口验证失败，已保持阻断');
+        return decision;
+      }
+      this.snapshot.verifiedExitReady = true;
+      this.verifiedNetworkEpoch = epoch;
+    }
+    if (this.state === ProxyRuntimeState.ERROR || this.state === ProxyRuntimeState.STARTING ||
+      this.state === ProxyRuntimeState.STOPPING) {
+      return decision;
+    }
+    this.snapshot.networkTransitionPending = false;
+    this.snapshot.approvedDirectNetworkId = networkId;
+    this.logInfo('handoff approved epoch=' + epoch.toString()
+      + ' verified=' + (this.snapshot.verifiedExitReady === true ? '1' : '0'));
+    this.publish(this.state);
+    return decision;
   }
 
   private async evaluateAndApply(env: NetworkEnvironmentSnapshot): Promise<AutomationDecision> {
@@ -8089,7 +8188,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // AUTOMATION provenance: never record a manual override here. The internal
     // variants keep this action from poisoning `manualOverrideNetworkKey`.
     if (action === NetworkAutoAction.DISABLE_PROXY) {
-      if (this.state === ProxyRuntimeState.RUNNING) {
+      if (this.state === ProxyRuntimeState.RUNNING || this.state === ProxyRuntimeState.ERROR) {
         await this.disableInternal(false);
       }
     } else if (action === NetworkAutoAction.ENABLE_STANDARD) {
@@ -8178,39 +8277,18 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private applyWebProxy(mixedPort: number): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
-      const timer: number = setTimeout(() => reject(new Error('apply web proxy timeout')),
-        WEB_PROXY_TIMEOUT_MS);
-      try {
-        const cfg = new webview.ProxyConfig();
-        cfg.clearImplicitRules();
-        cfg.insertProxyRule('http://127.0.0.1:' + mixedPort.toString());
-        cfg.insertProxyRule('socks://127.0.0.1:' + mixedPort.toString());
-        webview.ProxyController.applyProxyOverride(cfg, () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      } catch (err) {
-        clearTimeout(timer);
-        reject(new Error(this.errText(err)));
-      }
-    });
+    if (mixedPort <= 0 || mixedPort > 65535) {
+      return Promise.reject(new Error('invalid mixed proxy port'));
+    }
+    // The verified route is released by AppCoordinator, never by a half-
+    // finished kernel start. ArkWeb's ingress address stays constant.
+    return WebEgressGate.initialize();
   }
 
   private removeWebProxy(): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
-      const timer: number = setTimeout(() => reject(new Error('remove web proxy timeout')),
-        WEB_PROXY_TIMEOUT_MS);
-      try {
-        webview.ProxyController.removeProxyOverride(() => {
-          clearTimeout(timer);
-          resolve();
-        });
-      } catch (err) {
-        clearTimeout(timer);
-        reject(new Error(this.errText(err)));
-      }
-    });
+    // Intentional DIRECT still traverses the cancellable native ingress.
+    // Never removeProxyOverride during a handoff or kernel failure.
+    return WebEgressGate.initialize();
   }
 
   // --------------------------------------------------------------------------

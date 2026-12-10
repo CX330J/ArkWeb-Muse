@@ -111,6 +111,8 @@
  * toggled here.
  */
 import { webview } from '@kit.ArkWeb';
+import { WebEgressGate } from '../proxy/core/WebEgressGate';
+import { HandoffNavigation } from './HandoffNavigation';
 import { common } from '@kit.AbilityKit';
 import { MobileUsFingerprint, SecChBrandVersion } from '../contracts/ProfileContracts';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
@@ -450,6 +452,12 @@ export function shouldReloadStuckInitialLoadOnRouteSwitch(prevSwitchTick: number
     && isLoading;
 }
 
+/** Retain DOM only when native transport owns and can terminate every socket. */
+export function shouldPreserveDocumentAcrossHandoff(hasVisibleDocument: boolean,
+  protectedIngress: boolean): boolean {
+  return hasVisibleDocument && protectedIngress;
+}
+
 /**
  * First-screen-paint duration in whole milliseconds, or `-1` when the
  * sample is unusable.
@@ -641,8 +649,11 @@ export struct MuseWebHost {
   private firstLoadDone: boolean = false;
   /** True once the FIRST document finished loading (onPageEnd). */
   private firstLoadCompleted: boolean = false;
+  private navigation: HandoffNavigation = new HandoffNavigation();
+  private pendingHandoffHome: boolean = false;
   /** Gate closed after a load: the page must be reloaded when it reopens. */
   private needsReloadOnGateOpen: boolean = false;
+  @State private retainedNetworkDocument: boolean = false;
   /** A renderer-crash reload was granted but deferred by a closed gate. */
   private deferredRenderRecovery: boolean = false;
   /** Last REAL Muse URL seen — never about:blank / web_error.html. */
@@ -740,6 +751,13 @@ export struct MuseWebHost {
     // a re-appearing host gets a brand-new controller; a fresh host already
     // owns its field-initialized one.
     const wasDisposed: boolean = this.disposed;
+    this.navigation.clear();
+    this.pendingHandoffHome = false;
+    this.retainedNetworkDocument = false;
+    this.firstLoadDone = false;
+    this.firstLoadCompleted = false;
+    this.needsReloadOnGateOpen = false;
+    this.deferredRenderRecovery = false;
     this.disposed = false;
     this.controllerAttached = false;
     if (wasDisposed) {
@@ -887,11 +905,9 @@ export struct MuseWebHost {
    * re-checks the gate and the epoch, so a gate close / remount before the
    * delay elapses opens zero sockets.
    *
-   * Closing the gate (true → false): this is a REAL network kill switch
-   * (P0-APP-2). Any pending prewarm timer is cancelled FIRST, then `stop()`
-   * halts the navigation and about:blank destroys every live WebSocket /
-   * EventSource / JS reconnect timer so no direct socket can survive the
-   * proxy handoff.
+   * Closing a protected, loaded page preserves its DOM: the native ingress
+   * has already shut down transport. Cold/unprotected documents retain the
+   * destructive stop/about:blank fallback.
    */
   onProxyGateChanged(): void {
     // Iter 51: a @Watch can fire while the host is being torn down by a keyed
@@ -900,6 +916,17 @@ export struct MuseWebHost {
       return;
     }
     if (this.proxyGateReady) {
+      const homeRequested: boolean = this.pendingHandoffHome;
+      this.pendingHandoffHome = false;
+      if (this.retainedNetworkDocument && this.canTouchController()) {
+        try {
+          this.controller.setNetworkAvailable(true);
+          appLogger.info(TAG, 'handoff resumed without reload');
+        } catch (err) {
+          appLogger.warn(TAG, 'could not publish restored web network state');
+        }
+      }
+      this.retainedNetworkDocument = false;
       // 1) PRIMARY NAVIGATION FIRST: nothing may open a socket ahead of it.
       const shouldLoad: boolean = !this.firstLoadDone || this.needsReloadOnGateOpen;
       this.needsReloadOnGateOpen = false;
@@ -910,12 +937,14 @@ export struct MuseWebHost {
         if (this.canTouchController()) {
           this.performRenderReload();
         }
-      } else if (this.canTouchController() && shouldLoad) {
+      } else if (this.canTouchController() && (shouldLoad || homeRequested)) {
         // P1-2: a coordinator-issued cold-start navigation (notification
         // deep link) owns the controller. Marking the first load done keeps
         // the host from ever replacing that document with the home page.
         if (this.onGateOpenLoadRequested !== undefined && this.onGateOpenLoadRequested()) {
           this.firstLoadDone = true;
+        } else if (homeRequested) {
+          this.navigateHome();
         } else {
           this.loadGateTarget();
         }
@@ -938,7 +967,23 @@ export struct MuseWebHost {
     // (generation bump, no cache clear — the kill switch is not a privacy
     // boundary). The frame may never be painted outside the verified tunnel.
     this.invalidateBlankless('gate_closed', false);
-    this.needsReloadOnGateOpen = true;
+    const retain: boolean = shouldPreserveDocumentAcrossHandoff(this.navigation.hasContent,
+      WebEgressGate.isProtected());
+    this.retainedNetworkDocument = retain;
+    this.needsReloadOnGateOpen = !retain;
+    if (retain) {
+      appLogger.info(TAG, 'handoff document retained');
+      if (!WebEgressGate.isWaitingForRoute() && this.canTouchController()) {
+        try {
+          // Online/offline events help the site's own reconnect logic. The
+          // native ingress, not this JS-facing flag, enforces the barrier.
+          this.controller.setNetworkAvailable(false);
+        } catch (err) {
+          appLogger.warn(TAG, 'could not publish suspended web network state');
+        }
+      }
+      return;
+    }
     if (!this.firstLoadCompleted) {
       // The initial load never finished: re-issue it when the gate reopens.
       this.firstLoadDone = false;
@@ -948,6 +993,11 @@ export struct MuseWebHost {
         this.controller.stop();
       } catch (err) {
         // Controller detached or already idle — nothing to halt.
+      }
+      if (WebEgressGate.isProtected()) {
+        // The native cut already terminated the incomplete navigation.
+        // An about:blank commit here can arrive after the replacement load.
+        return;
       }
       try {
         // Kill-switch: unload the document so live sockets and JS timers die.
@@ -973,7 +1023,7 @@ export struct MuseWebHost {
     }
     const previousTick: number = this.lastPipelinedSwitchTick;
     this.lastPipelinedSwitchTick = this.pipelinedSwitchTick;
-    if (!shouldReloadStuckInitialLoadOnRouteSwitch(previousTick, this.pipelinedSwitchTick,
+    if (this.navigation.hasContent || !shouldReloadStuckInitialLoadOnRouteSwitch(previousTick, this.pipelinedSwitchTick,
       this.proxyGateReady, this.controllerAttached, this.firstLoadCompleted, this.isLoading)) {
       return;
     }
@@ -1021,6 +1071,8 @@ export struct MuseWebHost {
       return false;
     }
     try {
+      this.navigation.request(target, WebEgressGate.generation());
+      appLogger.info(TAG, 'host dispatch epoch=' + WebEgressGate.generation().toString());
       this.controller.loadUrl(target,
         buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage));
       return true;
@@ -1103,6 +1155,8 @@ export struct MuseWebHost {
    * the old document is already gone.
    */
   private markLoadStarted(): void {
+    this.retainedNetworkDocument = false;
+    this.navigation.clear();
     const startup: WebStartupLoadState = initialStartupLoadState();
     this.markNavigationStarted();
     this.awaitingFirstContent = startup.awaitingFirstContent;
@@ -1337,21 +1391,11 @@ export struct MuseWebHost {
           }
           break;
         case WebNavCommand.HOME: {
-          if (!this.proxyGateReady) {
-            break;
+          if (WebEgressGate.isWaitingForRoute()) {
+            this.pendingHandoffHome = true;
+          } else if (this.proxyGateReady && WebEgressGate.isOpen()) {
+            this.navigateHome();
           }
-          // Iteration 25B (M5): re-arm the full-screen overlay only when the
-          // outgoing surface is NOT a live Muse page (self-test / local error
-          // page / external page → home). A Muse→Muse home load keeps the
-          // composed page on screen and only runs the thin top progress bar,
-          // so ordinary browsing never flashes an overlay. Retirement stays
-          // on the crash-free FCP / onPageEnd / error-page policy.
-          if (shouldArmTransitionOverlay(this.currentUrlSafe(), HOME_URL)) {
-            this.markLoadStarted();
-          } else {
-            this.markNavigationStarted();
-          }
-          this.safeLoadUrl(HOME_URL);
           break;
         }
         case WebNavCommand.OPEN_FP_TEST:
@@ -1369,6 +1413,16 @@ export struct MuseWebHost {
     } catch (err) {
       // accessStep / navigation before attach — swallowed by design.
     }
+  }
+
+  private navigateHome(): void {
+    this.firstLoadDone = true;
+    if (shouldArmTransitionOverlay(this.currentUrlSafe(), HOME_URL)) {
+      this.markLoadStarted();
+    } else {
+      this.markNavigationStarted();
+    }
+    this.safeLoadUrl(HOME_URL);
   }
 
   /** Log one numeric-only perf line (never contains URLs or page text). */
@@ -1538,8 +1592,16 @@ export struct MuseWebHost {
     return code === -3 || code === -400;
   }
 
-  private handleMainFrameError(request: WebResourceRequest, description: string): boolean {
+  private handleMainFrameError(request: WebResourceRequest, description: string, code: number): boolean {
     if (!request.isMainFrame()) {
+      return false;
+    }
+    const epoch: number = WebEgressGate.generation();
+    const active: boolean = this.proxyGateReady && WebEgressGate.isOpen() &&
+      this.navigation.acceptsError(request.getRequestUrl(), epoch);
+    appLogger.info(TAG, 'host error epoch=' + epoch.toString() + ' code=' + code.toString()
+      + ' current=' + (active ? '1' : '0'));
+    if (!active) {
       return false;
     }
     // Iter 51: the error page load needs a live controller. When it is gone
@@ -1549,6 +1611,7 @@ export struct MuseWebHost {
       return false;
     }
     try {
+      this.navigation.clear();
       this.controller.loadUrl($rawfile(ERROR_PAGE_RAWFILE));
       // The local error page is real content: retire the startup overlay so
       // the user sees the failure UI instead of a spinner (D1).
@@ -1819,6 +1882,10 @@ export struct MuseWebHost {
               // Only non-web schemes are dispatched or blocked here.
               const decision: SchemeDecision =
                 evaluateWebViewLoadIntercept(requestUrl);
+              if (decision.action === SchemeActionKind.ALLOW_IN_WEB && event.data.isMainFrame() &&
+                (requestUrl.startsWith('https://') || requestUrl.startsWith('http://'))) {
+                this.navigation.request(requestUrl, WebEgressGate.generation());
+              }
               return this.handleSchemeDecision(decision, event.data);
             } catch (err) {
               // P2-16: fail CLOSED. An introspection failure must never turn
@@ -1833,7 +1900,9 @@ export struct MuseWebHost {
             // This callback fires for EVERY subresource (icons, JS chunks,
             // images, fonts), so the open-gate path performs no URL read, no
             // parsing and no allocation at all.
-            if (this.proxyGateReady) {
+            if (this.proxyGateReady || WebEgressGate.isWaitingForRoute()) {
+              // During a handoff new sockets can only wait at the protected
+              // loopback ingress. A synthetic 403 would reach the application.
               return continueResourceRequest();
             }
             // SUBRESOURCE KILL SWITCH (P0-APP-2): onLoadIntercept only sees
@@ -1876,6 +1945,13 @@ export struct MuseWebHost {
             if (this.disposed) {
               return;
             }
+            if (event.url === 'about:blank' || !this.proxyGateReady || !WebEgressGate.isOpen()) {
+              return;
+            }
+            if (!this.navigation.matches(event.url) && event.url === this.currentUrlSafe()) {
+              this.navigation.request(event.url, WebEgressGate.generation());
+            }
+            appLogger.info(TAG, 'host begin epoch=' + WebEgressGate.generation().toString());
             this.perfTracker.markPageBegin();
             if (this.startupTimeline !== null) {
               this.startupTimeline.mark(StartupPhase.PAGE_BEGIN, Date.now());
@@ -1893,9 +1969,13 @@ export struct MuseWebHost {
             this.publishState(false, '');
           })
           .onPageEnd((event: OnPageEndEvent) => {
-            if (this.disposed) {
+            if (this.disposed || event.url === 'about:blank' ||
+              (event.url.startsWith('http') && !this.navigation.matches(event.url))) {
               return;
             }
+            this.navigation.present(event.url);
+            appLogger.info(TAG, 'host end epoch=' + WebEgressGate.generation().toString()
+              + ' visible=' + (this.navigation.hasContent ? '1' : '0'));
             this.perfTracker.markPageEnd();
             this.syncNotificationForeground();
             if (this.startupTimeline !== null) {
@@ -1926,7 +2006,7 @@ export struct MuseWebHost {
             }
             this.publishState(false, '');
           })
-          .onPageVisible(() => {
+          .onPageVisible((event: OnPageVisibleEvent) => {
             if (this.disposed) {
               return;
             }
@@ -1939,6 +2019,7 @@ export struct MuseWebHost {
             // after OnPageBegin — the exact timing of both VizCompositorTh
             // SIGSEGVs. FCP / onPageEnd / the error page retire it again, as
             // in crash-free v6.
+            this.navigation.present(event.url);
             this.recoveryPolicy.onPageVisible(true);
           })
           .onFirstContentfulPaint((event: OnFirstContentfulPaintEvent) => {
@@ -1947,6 +2028,9 @@ export struct MuseWebHost {
             }
             // D1: first real paint — retire the startup overlay immediately
             // (onPageEnd is the fallback for pages that never report FCP).
+            this.navigation.present(this.currentUrlSafe());
+            appLogger.info(TAG, 'host paint epoch=' + WebEgressGate.generation().toString()
+              + ' visible=' + (this.navigation.hasContent ? '1' : '0'));
             this.retireStartupOverlay(StartupOverlayEvent.FIRST_CONTENTFUL_PAINT);
             if (this.startupTimeline !== null) {
               this.startupTimeline.markFcpRelative(event.firstContentfulPaintMs);
@@ -2004,7 +2088,7 @@ export struct MuseWebHost {
               return;
             }
             const description: string = event.error.getErrorInfo();
-            this.handleMainFrameError(event.request, description);
+            this.handleMainFrameError(event.request, description, code);
           })
           .onHttpErrorReceive((event: OnHttpErrorReceiveEvent) => {
             if (this.disposed) {
@@ -2015,7 +2099,7 @@ export struct MuseWebHost {
             }
             const code: number = event.response.getResponseCode();
             if (code >= 500) {
-              this.handleMainFrameError(event.request, 'HTTP ' + code);
+              this.handleMainFrameError(event.request, 'HTTP ' + code, code);
             }
           })
           .onRenderExited((event: OnRenderExitedEvent) => {
@@ -2158,10 +2242,17 @@ export struct MuseWebHost {
         .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
       }
 
-      // ---- Fail-closed proxy gate overlay (native HarmonyOS 7 surface) ----
-      // Covers the whole web area below the status-bar spacer while the proxy
-      // is not confirmed, so no page can render and no request can leak.
-      if (!this.proxyGateReady) {
+      if (!this.proxyGateReady && this.retainedNetworkDocument &&
+        WebEgressGate.isWaitingForRoute() && this.proxyGateError.length === 0) {
+        Text('正在切换网络…')
+          .fontSize(13)
+          .fontColor(getPalette(this.isDark).textPrimary)
+          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+          .backgroundColor(getPalette(this.isDark).bgCard)
+          .borderRadius(16)
+          .margin({ top: this.topInsetVp + 8, left: 12 })
+          .hitTestBehavior(HitTestMode.None)
+      } else if (!this.proxyGateReady) {
         Column({ space: 12 }) {
           if (this.proxyGateError.length === 0) {
             LoadingProgress()

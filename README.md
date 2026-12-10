@@ -108,6 +108,14 @@ certificates, signing material, or real proxy credentials/subscription URLs
 - 解除节点列表 60 候选池限制，全部节点均可自由测速与切换
 ```
 
+## 网络切换与页面保留
+
+ArkWeb 的 HTTP(S) 请求经过应用内的本地回环代理。切网时，入口立即关闭旧连接。切换后新建的连接最多在本机等待 12 秒，出口获准后才开始解析和转发。已经显示内容的聊天页保留原文档，未完成首屏绘制的页面可以在新出口重新加载。
+
+直连 socket 和 DNS 通过 NetConnection NDK 绑定到已批准的网络 ID。链式模式把请求交给已验证的本地代理。出口验证失败时关闭等待中的连接。
+
+`node tools/test-network-handoff.cjs` 验证网络事件、策略队列和主文档错误归属。`tools/native-gate-test/` 的回环集成测试覆盖旧隧道关闭、新连接等待、验证后转发和失败取消。
+
 ## Roadmap
 
 - **Phase 0** (this commit): clean API 26 baseline, native core bundled, locked contracts, build verified.

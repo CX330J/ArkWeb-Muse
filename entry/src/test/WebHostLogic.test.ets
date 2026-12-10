@@ -50,6 +50,7 @@ import {
   shouldArmTransitionOverlay,
   shouldKeepFrameBoost,
   shouldPrefetchMuseUrl,
+  shouldPreserveDocumentAcrossHandoff,
   shouldRunDeferredPostGatePrewarm
 } from '../main/ets/web/MuseWebHost';
 import { filterGrantableWebResources } from '../main/ets/web/WebPermissions';
@@ -63,6 +64,16 @@ import {
 
 export default function webHostLogicTest() {
   describe('webHostLogic', () => {
+    it('loadedProtectedPageSurvivesHandoff', 0, () => {
+      expect(shouldPreserveDocumentAcrossHandoff(true, true)).assertTrue();
+    });
+    it('unprotectedPageStillUsesDestructiveSafetyFallback', 0, () => {
+      expect(shouldPreserveDocumentAcrossHandoff(true, false)).assertFalse();
+    });
+    it('incompleteDocumentRemainsEligibleForSingleInitialRetry', 0, () => {
+      expect(shouldPreserveDocumentAcrossHandoff(false, true)).assertFalse();
+      expect(shouldPreserveDocumentAcrossHandoff(false, false)).assertFalse();
+    });
     describe('RenderRecoveryPolicy', () => {
       it('crashCapIsFive', 0, () => {
         expect(MAX_CRASH_RELOADS).assertEqual(5);

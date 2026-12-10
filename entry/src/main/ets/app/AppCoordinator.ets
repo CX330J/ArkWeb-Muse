@@ -111,6 +111,7 @@ import {
 import { DownloadTaskUiState, WebLoadState } from '../contracts/WebContracts';
 import { ProfileRepository } from '../profiles/ProfileRepository';
 import { SessionIsolator } from '../profiles/SessionIsolator';
+import { WebEgressGate } from '../proxy/core/WebEgressGate';
 import {
   computePoolSignature,
   computeProxyGateView,
@@ -828,6 +829,9 @@ function copyProxySnapshot(source: ProxySnapshot): ProxySnapshot {
     lastError: source.lastError,
     verifiedExitReady: source.verifiedExitReady === true,
     gateReason: source.gateReason !== undefined ? source.gateReason : '',
+    networkTransitionPending: source.networkTransitionPending === true,
+    approvedDirectNetworkId: source.approvedDirectNetworkId !== undefined
+      ? source.approvedDirectNetworkId : 0,
     // Iter 40B: carry the monotonic pipelined route-switch tick through every
     // copy so the web host's @Watch sees an advancing value (undefined → 0).
     pipelinedSwitchTick: source.pipelinedSwitchTick !== undefined
@@ -2276,6 +2280,18 @@ export class AppCoordinator {
   private refreshGateView(): void {
     const view: ProxyGateView = computeProxyGateView(this.initialized, this.proxyRequired,
       this.proxySnapshot, this.targetMode);
+    if (view.ready) {
+      if (!WebEgressGate.open(this.proxyRequired, this.proxySnapshot.mixedPort,
+        this.proxySnapshot.approvedDirectNetworkId !== undefined
+          ? this.proxySnapshot.approvedDirectNetworkId : 0)) {
+        view.ready = false;
+        view.statusText = '网络保护入口尚未就绪';
+        view.errorText = '已保持阻断，请重试连接';
+      }
+    } else if (this.proxySnapshot.networkTransitionPending !== true ||
+      this.proxySnapshot.state === ProxyRuntimeState.ERROR || !WebEgressGate.isWaitingForRoute()) {
+      WebEgressGate.block();
+    }
     this.proxyGateReady = view.ready;
     this.proxyGateStatusText = view.statusText;
     // P2-APP-9: the runtime error may embed a subscription URL / secret token;
