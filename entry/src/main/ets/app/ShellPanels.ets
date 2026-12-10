@@ -376,6 +376,18 @@ export struct ControlHubModalHost {
       isDark: this.isDark,
       currentTab: this.currentTab,
       surfaceWidthVp: this.surfaceWidthVp,
+      // GitHub Release update checker: the hub renders the version chip,
+      // inline banner and expanded card from this live state.
+      updateState: this.ui.updateState,
+      onCheckAppUpdate: (): void => {
+        this.coordinator?.checkForAppUpdate(true);
+      },
+      onDismissAppUpdate: (tagName: string): void => {
+        this.coordinator?.dismissAppUpdate(tagName);
+      },
+      onOpenUpdateUrl: (url: string): void => {
+        this.coordinator?.openAppUpdateUrl(url);
+      },
       onNavCommand: (command: WebNavCommand): void => {
         this.onNavCommand(command);
       },

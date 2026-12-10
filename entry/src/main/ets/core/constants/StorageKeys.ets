@@ -88,6 +88,22 @@ export const LAST_PROXY_NETWORK_KEY: string = 'prefs.lastProxyNetworkKey';
  */
 export const LAST_SESSION_INCOGNITO: string = 'prefs.lastSessionIncognito';
 
+// ==================== Preferences: GitHub app update ====================
+
+/**
+ * Tag of the GitHub release the user dismissed (`v1.0.1`; persisted string,
+ * '' = none). Suppresses the badge for that exact tag only — checks keep
+ * running, so a later release still surfaces normally.
+ */
+export const UPDATE_DISMISSED_TAG: string = 'prefs.update.dismissedTag';
+
+/**
+ * Epoch ms of the last SUCCESSFUL GitHub update check (persisted number,
+ * 0 = never). Drives the 6-hour silent auto-check cooldown; a failed check
+ * never advances it, so a transient network error does not suppress retries.
+ */
+export const UPDATE_LAST_CHECKED_AT: string = 'prefs.update.lastCheckedAt';
+
 // ==================== Preferences: locale & behavior ====================
 
 /**

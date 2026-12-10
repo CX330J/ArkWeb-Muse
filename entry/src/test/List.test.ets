@@ -38,6 +38,8 @@ import accountSwitchCrashSafetyTest from './AccountSwitchCrashSafety.test';
 import lastExitModeMemoryTest from './LastExitModeMemory.test';
 import auditPass1SubKernelTest from './AuditPass1SubKernel.test';
 import auditPass1ManagerSwitchTest from './AuditPass1ManagerSwitch.test';
+import gitHubUpdateCheckerTest from './GitHubUpdateChecker.test';
+import typographyScaleTest from './TypographyScale.test';
 
 export default function testsuite() {
   contractsSmokeTest();
@@ -79,4 +81,6 @@ export default function testsuite() {
   lastExitModeMemoryTest();
   auditPass1SubKernelTest();
   auditPass1ManagerSwitchTest();
+  gitHubUpdateCheckerTest();
+  typographyScaleTest();
 }

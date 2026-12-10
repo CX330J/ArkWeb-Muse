@@ -12,7 +12,7 @@
  * bare promptAction — toasts go through UIContext.getPromptAction().
  */
 
-import { AbilityConstant, common } from '@kit.AbilityKit';
+import { AbilityConstant, bundleManager, common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { emitter } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
@@ -42,8 +42,19 @@ import {
   LAST_PROXY_NETWORK_KEY,
   LAST_SESSION_INCOGNITO,
   STAGE_STARTED_AT_MS,
+  UPDATE_DISMISSED_TAG,
+  UPDATE_LAST_CHECKED_AT,
   blanklessSessionEpochKey
 } from '../core/constants/StorageKeys';
+import {
+  AppUpdateState,
+  buildDefaultAppUpdateState,
+  UpdateCheckStatus
+} from '../contracts/UpdateContracts';
+import {
+  fetchLatestGitHubRelease,
+  shouldAutoCheckUpdate
+} from '../core/update/GitHubUpdateChecker';
 import {
   LastExitRequirement,
   LastProxyMode,
@@ -325,6 +336,20 @@ const IDLE_PREFETCH_SPACING_MS: number = 650;
  */
 export const ENABLE_IDLE_TAB_PREFETCH_PAGE: boolean = false;
 
+/**
+ * Local version used until `bundleManager` reports the real installed
+ * `versionName` (and in non-device harnesses where the API is unavailable).
+ * Matches `AppScope/app.json5`.
+ */
+const DEFAULT_APP_VERSION: string = '1.0.0';
+
+/**
+ * Delay before the one silent GitHub update check after bootstrap (ms).
+ * Long enough that it never competes with the first paint, the HUKS restore
+ * or the startup proxy acquisition.
+ */
+const UPDATE_SILENT_CHECK_DELAY_MS: number = 5000;
+
 /** One immutable UI snapshot pushed to the Index shell. */
 export interface AppUiSnapshot {
   initialized: boolean;
@@ -398,6 +423,12 @@ export interface AppUiSnapshot {
    * in-flight Blankless enable and drop the session's pending key immediately.
    */
   blanklessTransitionTick: number;
+  /**
+   * GitHub Release update-checker state: current/latest version, lifecycle
+   * status, the parsed release (if any) and the dismissed tag. Never null;
+   * idle with `currentVersion` seeded from the installed `versionName`.
+   */
+  updateState: AppUpdateState;
 }
 
 /** Placeholder profile rendered before the repository finishes loading. */
@@ -629,7 +660,8 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     // requests must not open a direct socket.
     proxyRequired: true,
     blanklessSessionEpoch: 0,
-    blanklessTransitionTick: 0
+    blanklessTransitionTick: 0,
+    updateState: buildDefaultAppUpdateState(DEFAULT_APP_VERSION)
   };
   return snapshot;
 }
@@ -1174,6 +1206,17 @@ export class AppCoordinator {
   /** Network key the manual DIRECT intent was recorded on ('' = none). */
   private manualDirectNetworkKey: string = '';
 
+  /** Published GitHub update state (also carried in AppUiSnapshot). */
+  private updateState: AppUpdateState = buildDefaultAppUpdateState(DEFAULT_APP_VERSION);
+  /** Tag the user dismissed; suppresses the badge, never the check itself. */
+  private updateDismissedTag: string = '';
+  /** Epoch ms of the last successful check (persisted across sessions). */
+  private updateLastCheckedAt: number = 0;
+  /** Single-flight guard: at most one GitHub request may be in flight. */
+  private updateChecking: boolean = false;
+  /** One-shot silent update-check timer (-1 = disarmed). */
+  private updateCheckTimerId: number = -1;
+
   private snapshot: AppUiSnapshot = buildDefaultAppUiSnapshot();
   private listeners: Array<(snap: AppUiSnapshot) => void> = [];
 
@@ -1326,6 +1369,15 @@ export class AppCoordinator {
       // evaluate the proxy requirement, so the mode/incognito memory restored
       // below is already in effect for the first fail-closed gate projection.
       this.loadLastExitMemory(prefs);
+      // GitHub update checker: restore dismissal/cooldown memory and seed the
+      // state with the REAL installed version. `readInstalledVersionName()`
+      // falls back to 1.0.0 when bundleManager is unavailable (non-device
+      // harness), so the state is always valid.
+      this.updateDismissedTag = prefs.getString(UPDATE_DISMISSED_TAG, '');
+      this.updateLastCheckedAt = prefs.getNumber(UPDATE_LAST_CHECKED_AT, 0);
+      this.updateState = buildDefaultAppUpdateState(this.readInstalledVersionName());
+      this.updateState.dismissedTag = this.updateDismissedTag;
+      this.updateState.lastCheckedAt = this.updateLastCheckedAt;
       // Iter 39: one engine-global Blankless cache budget for this process.
       // Guarded wrapper: unsupported (801) engines return -1 and simply keep
       // normal loading; numeric-only log.
@@ -1406,6 +1458,9 @@ export class AppCoordinator {
       this.initGate.complete();
       this.refreshGateView();
       this.publish();
+      // Non-blocking silent update check (cooldown-gated, 5 s after boot) so
+      // the first paint and the startup proxy acquisition are never delayed.
+      this.scheduleSilentUpdateCheck();
       // Boot the required proxy/chain now: the network watcher's initial
       // refreshNow() evaluates + applies automation (verified exit), while a
       // manual saved setting boots enable() directly. Either way the gate only
@@ -1966,6 +2021,183 @@ export class AppCoordinator {
     } catch (err) {
       CoreServices.logger.warn(TAG, 'persist incognito memory failed');
     }
+  }
+
+  // --------------------------------------------------------------------------
+  // GitHub app update (GitHub Release update checker)
+  // --------------------------------------------------------------------------
+
+  /** Latest update-checker state (also published inside AppUiSnapshot). */
+  getUpdateState(): AppUpdateState {
+    return this.updateState;
+  }
+
+  /** True while one GitHub request is in flight (UI disables 检查更新). */
+  isUpdateChecking(): boolean {
+    return this.updateChecking;
+  }
+
+  /**
+   * Installed `versionName` read synchronously from bundleManager. Wrapped in
+   * try/catch because the API is unavailable in non-device harnesses and a
+   * malformed bundle must never abort the whole bootstrap.
+   */
+  private readInstalledVersionName(): string {
+    try {
+      const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      const versionName: string = info.versionName;
+      return versionName.length > 0 ? versionName : DEFAULT_APP_VERSION;
+    } catch (err) {
+      return DEFAULT_APP_VERSION;
+    }
+  }
+
+  /**
+   * Arm the one-shot silent check. Fully non-blocking: the timer fires 5 s
+   * after bootstrap, only while the persisted 6-hour cooldown allows it, and
+   * a disposed coordinator is a no-op.
+   */
+  private scheduleSilentUpdateCheck(): void {
+    this.clearUpdateCheckTimer();
+    if (!shouldAutoCheckUpdate(this.updateLastCheckedAt, Date.now())) {
+      return;
+    }
+    this.updateCheckTimerId = setTimeout((): void => {
+      this.updateCheckTimerId = -1;
+      if (this.disposed || this.updateChecking) {
+        return;
+      }
+      this.checkForAppUpdate(false);
+    }, UPDATE_SILENT_CHECK_DELAY_MS);
+  }
+
+  private clearUpdateCheckTimer(): void {
+    if (this.updateCheckTimerId !== -1) {
+      clearTimeout(this.updateCheckTimerId);
+      this.updateCheckTimerId = -1;
+    }
+  }
+
+  /**
+   * Check GitHub Releases for a newer build.
+   *
+   * Single-flight: a second tap joins the in-flight check (manual taps get a
+   * short toast). The active mihomo mixed port is used when the proxy is
+   * RUNNING, otherwise the request goes direct. A manual check always reports
+   * the outcome via toast; the silent startup check stays quiet.
+   */
+  checkForAppUpdate(manual: boolean): void {
+    if (!this.initialized) {
+      return;
+    }
+    if (this.updateChecking) {
+      if (manual) {
+        this.toast('正在检查更新，请稍候');
+      }
+      return;
+    }
+    this.updateChecking = true;
+    const currentVersion: string = this.updateState.currentVersion.length > 0
+      ? this.updateState.currentVersion : DEFAULT_APP_VERSION;
+    // Immediate visible feedback: the hub swaps the button into its checking
+    // state on the tap frame instead of after the network round-trip.
+    this.updateState.status = UpdateCheckStatus.CHECKING;
+    this.updateState.errorMessage = '';
+    this.publish();
+    const proxyPort: number = this.proxySnapshot.state === ProxyRuntimeState.RUNNING
+      ? this.proxySnapshot.mixedPort : 0;
+    fetchLatestGitHubRelease(currentVersion, proxyPort)
+      .then((result: AppUpdateState): void => {
+        this.updateChecking = false;
+        this.applyUpdateResult(result, manual);
+      })
+      .catch((): void => {
+        // fetchLatestGitHubRelease is designed never to reject; this is a
+        // belt-and-braces path that still leaves the UI in a terminal state.
+        this.updateChecking = false;
+        const failed: AppUpdateState = buildDefaultAppUpdateState(currentVersion);
+        failed.status = UpdateCheckStatus.ERROR;
+        failed.errorMessage = '网络连接失败，请检查网络后重试';
+        this.applyUpdateResult(failed, manual);
+      });
+  }
+
+  /** Merge one fetched result into the published state + persistence. */
+  private applyUpdateResult(result: AppUpdateState, manual: boolean): void {
+    result.dismissedTag = this.updateDismissedTag;
+    if (result.currentVersion.length === 0) {
+      result.currentVersion = this.updateState.currentVersion;
+    }
+    const success: boolean = result.status === UpdateCheckStatus.AVAILABLE
+      || result.status === UpdateCheckStatus.UP_TO_DATE;
+    if (success) {
+      // The fetcher stamps a successful exchange; a defensive local stamp
+      // keeps a 200-with-ERROR body from advancing the cooldown.
+      if (result.lastCheckedAt <= 0) {
+        result.lastCheckedAt = Date.now();
+      }
+      this.updateLastCheckedAt = result.lastCheckedAt;
+      CoreServices.prefs.putNumber(UPDATE_LAST_CHECKED_AT, this.updateLastCheckedAt)
+        .catch((): void => {
+          CoreServices.logger.warn(TAG, 'persist update lastCheckedAt failed');
+        });
+    } else {
+      // A failed check must not suppress the next silent retry.
+      result.lastCheckedAt = this.updateLastCheckedAt;
+    }
+    this.updateState = result;
+    this.publish();
+    if (!manual) {
+      return;
+    }
+    if (result.status === UpdateCheckStatus.AVAILABLE && result.release !== null) {
+      this.toast('发现新版本 ' + result.release.tagName);
+    } else if (result.status === UpdateCheckStatus.UP_TO_DATE) {
+      this.toast('当前已是最新版本');
+    } else {
+      this.toast(result.errorMessage.length > 0
+        ? result.errorMessage : '检查更新失败，请稍后重试');
+    }
+  }
+
+  /** Persist "ignore this release": hides the badge for that exact tag. */
+  dismissAppUpdate(tagName: string): void {
+    const tag: string = tagName.trim();
+    if (tag.length === 0 || !this.initialized) {
+      return;
+    }
+    this.updateDismissedTag = tag;
+    this.updateState.dismissedTag = tag;
+    this.publish();
+    CoreServices.prefs.putString(UPDATE_DISMISSED_TAG, tag).catch((): void => {
+      CoreServices.logger.warn(TAG, 'persist update dismissal failed');
+    });
+    this.toast('已忽略 ' + tag + ' 的更新提醒');
+  }
+
+  /**
+   * Open a GitHub release/download page in the system browser.
+   *
+   * Allowlist only: `https://github.com/` and
+   * `https://objects.githubusercontent.com/` targets may leave the app.
+   * Anything else (http, lookalike hosts, foreign schemes) is refused.
+   */
+  openAppUpdateUrl(url: string): void {
+    const target: string = url.trim();
+    if (!target.startsWith('https://github.com/')
+      && !target.startsWith('https://objects.githubusercontent.com/')) {
+      this.toast('更新链接无效，已阻止打开');
+      return;
+    }
+    const abilityContext: common.UIAbilityContext | null = this.context;
+    if (abilityContext === null) {
+      this.toast('暂时无法打开链接，请稍后重试');
+      return;
+    }
+    abilityContext.openLink(target).catch((): void => {
+      this.toast('打开链接失败，请稍后重试');
+    });
   }
 
   /** Clamp the silent-screen alive floor into the shipped 1..60 range. */
@@ -5899,6 +6131,8 @@ export class AppCoordinator {
    */
   dispose(): void {
     this.disposed = true;
+    // A silent update check must never fire after teardown.
+    this.clearUpdateCheckTimer();
     // Memory pressure must never reach a dead coordinator.
     this.clearBfCacheRelax();
     // P2-6 / Iter 16D: no idle prefetch timer may outlive the coordinator.
@@ -6003,7 +6237,8 @@ export class AppCoordinator {
       proxyGateError: this.proxyGateError,
       proxyRequired: this.proxyRequired,
       blanklessSessionEpoch: this.blanklessSessionEpoch,
-      blanklessTransitionTick: this.blanklessTransitionTick
+      blanklessTransitionTick: this.blanklessTransitionTick,
+      updateState: this.updateState
     };
     return snap;
   }

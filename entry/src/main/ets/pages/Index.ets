@@ -19,6 +19,7 @@ import {
 } from '../core/constants/StorageKeys';
 import { appLogger } from '../core/logging/SafeLogger';
 import { NOTIFICATION_ROUTE_KEY } from '../core/notifications/NotificationModels';
+import { shouldShowUpdateBadge } from '../core/update/GitHubUpdateChecker';
 import { MuseAccountProfile } from '../contracts/ProfileContracts';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
 import { fingerprintSheetTitle } from '../ui/accounts/FingerprintDetailSheet';
@@ -444,6 +445,8 @@ struct Index {
           isIncognito: this.ui.activeProfile.isIncognito,
           proxyState: this.ui.proxySnapshot.state,
           proxyMode: this.ui.proxySnapshot.mode,
+          // Crisp 8vp accent dot whenever a non-dismissed release is waiting.
+          hasAppUpdate: shouldShowUpdateBadge(this.ui.updateState),
           isDark: this.isDark,
           topInsetVp: this.topInsetVp,
           bottomInsetVp: this.bottomInsetVp,

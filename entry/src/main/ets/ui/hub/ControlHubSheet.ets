@@ -19,16 +19,31 @@ import {
   ProxyTraffic
 } from '../../contracts/ProxyContracts';
 import { WebLoadState, WebNavCommand } from '../../contracts/WebContracts';
+import {
+  AppUpdateReleaseInfo,
+  AppUpdateState,
+  buildDefaultAppUpdateState,
+  UpdateCheckStatus
+} from '../../contracts/UpdateContracts';
+import {
+  formatReleaseNotesPreview,
+  GITHUB_RELEASES_PAGE_URL,
+  shouldShowUpdateBadge
+} from '../../core/update/GitHubUpdateChecker';
 import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
   Palette,
   SPACE_XS,
   SPACE_SM,
+  SPACE_MD,
   SPACE_LG,
   RADIUS_LG,
+  CARD_RADIUS,
+  CARD_BORDER,
   FONT_BODY_SM,
   FONT_CAPTION,
   FONT_CONTROL,
+  FONT_SECTION,
   FONT_ICON,
   FONT_TITLE,
   WEIGHT_MEDIUM,
@@ -43,6 +58,18 @@ export enum HubTab {
   ACCOUNTS = 0,
   PROXY = 1,
   ADVANCED = 2
+}
+
+/**
+ * Inline update-card action ids. A numeric enum keeps every `@Builder`
+ * parameter primitive (ArkUI builders cannot take a function-typed arg), so
+ * the ONE button builder can dispatch to the right callback.
+ */
+enum UpdateAction {
+  CHECK = 0,
+  DISMISS = 1,
+  DOWNLOAD = 2,
+  OPEN_GITHUB = 3
 }
 
 /** Width threshold (vp) below which the hub renders as a bottom sheet. */
@@ -201,6 +228,23 @@ export struct ControlHubSheet {
   @Prop surfaceWidthVp: number = 400;
 
   /**
+   * GitHub Release update-checker state. The IDLE default keeps every existing
+   * caller/test compiling unchanged; ShellPanels passes the live projection.
+   */
+  @Prop updateState: AppUpdateState = buildDefaultAppUpdateState('1.0.0');
+  /** Manual 检查更新 / 重新检查 tap. */
+  onCheckAppUpdate: () => void = (): void => {
+  };
+  /** 忽略此版本 tap — persists the dismissed tag upstream. */
+  onDismissAppUpdate: (tagName: string) => void = (tagName: string): void => {
+  };
+  /** 前往下载 / 打开 GitHub tap — opens an allowlisted URL upstream. */
+  onOpenUpdateUrl: (url: string) => void = (url: string): void => {
+  };
+  /** Local inline-card visibility; the header version chip toggles it. */
+  @State private updateDrawerOpen: boolean = false;
+
+  /**
    * P2-7 lazy first-visit tab mount. A tab body is built only when it is
    * first shown, so opening the hub on Accounts never pays for the 40-row
    * proxy list / chained + smart-filter trees on frame 0. Once visited, the
@@ -354,6 +398,265 @@ export struct ControlHubSheet {
       return '链式 · ' + delayText;
     }
     return '普通 · ' + delayText;
+  }
+
+  // --------------------------------------------------------------------------
+  // GitHub update helpers (header chip + inline banner + expanded card)
+  // --------------------------------------------------------------------------
+
+  /** Header chip text: accent `新版本 <tag>` or the calm `v<version>`. */
+  private updateChipText(): string {
+    if (shouldShowUpdateBadge(this.updateState)) {
+      return '新版本 ' + this.updateTagName();
+    }
+    return 'v' + this.updateState.currentVersion;
+  }
+
+  /** Latest release tag ('' before any release has been parsed). */
+  private updateTagName(): string {
+    const release: AppUpdateReleaseInfo | null = this.updateState.release;
+    return release !== null ? release.tagName : '';
+  }
+
+  private isUpdateChecking(): boolean {
+    return this.updateState.status === UpdateCheckStatus.CHECKING;
+  }
+
+  /** Soft accent fill behind the update chip/banner (AA-safe in both modes). */
+  private updateAccentSurface(): string {
+    return this.isDark ? '#1B2A44' : '#EAF1FF';
+  }
+
+  /** Accent ink that stays >= 4.5:1 on `updateAccentSurface()`. */
+  private updateAccentInk(): string {
+    return this.isDark ? '#93C5FD' : this.palette().accent;
+  }
+
+  /** Card title: the release when actionable, otherwise the version banner. */
+  private updateTitleText(): string {
+    if (this.updateState.hasUpdate && this.updateState.release !== null) {
+      return '发现新版本 ' + this.updateTagName();
+    }
+    return '版本更新 · 当前 v' + this.updateState.currentVersion;
+  }
+
+  /** Honest one-line status for idle / checking / up-to-date / error. */
+  private updateStatusText(): string {
+    if (this.updateState.status === UpdateCheckStatus.CHECKING) {
+      return '正在检查 GitHub 更新…';
+    }
+    if (this.updateState.status === UpdateCheckStatus.ERROR) {
+      return this.updateState.errorMessage.length > 0
+        ? this.updateState.errorMessage : '检查更新失败，请稍后重试';
+    }
+    if (this.updateState.status === UpdateCheckStatus.UP_TO_DATE) {
+      return '已是最新版本';
+    }
+    if (this.updateState.status === UpdateCheckStatus.AVAILABLE) {
+      return '发现可下载的新版本';
+    }
+    return '尚未检查更新';
+  }
+
+  /** `当前 v1.0.0 → 最新 v1.0.1 · 2026-12-01` or the status line. */
+  private updateSubtitleText(): string {
+    const release: AppUpdateReleaseInfo | null = this.updateState.release;
+    if (this.updateState.hasUpdate && release !== null) {
+      const base: string = '当前 v' + this.updateState.currentVersion
+        + ' → 最新 ' + release.tagName;
+      const date: string = this.updateReleaseDateText(release);
+      return date.length > 0 ? base + ' · ' + date : base;
+    }
+    return this.updateStatusText();
+  }
+
+  /** Release date (YYYY-MM-DD) from the ISO timestamp; '' when absent. */
+  private updateReleaseDateText(release: AppUpdateReleaseInfo): string {
+    const raw: string = release.publishedAt.trim();
+    return raw.length >= 10 ? raw.substring(0, 10) : raw;
+  }
+
+  /** Release title shown above the notes preview. */
+  private updateNotesTitle(): string {
+    const release: AppUpdateReleaseInfo | null = this.updateState.release;
+    return release !== null ? release.title : '';
+  }
+
+  /** Sanitized release-notes preview; explicit empty-state text when blank. */
+  private updateNotesPreview(): string {
+    const release: AppUpdateReleaseInfo | null = this.updateState.release;
+    if (release === null) {
+      return '暂无更新说明';
+    }
+    const preview: string = formatReleaseNotesPreview(release.notes, 600);
+    return preview.length > 0 ? preview : '暂无更新说明';
+  }
+
+  /** Release page first, `.hap` asset as fallback ('' when neither exists). */
+  private updateDownloadTarget(): string {
+    const release: AppUpdateReleaseInfo | null = this.updateState.release;
+    if (release === null) {
+      return '';
+    }
+    return release.htmlUrl.length > 0 ? release.htmlUrl : release.hapDownloadUrl;
+  }
+
+  /** One crisp collapsed row: `发现新版本 vX · 查看更新内容 ›`. */
+  @Builder
+  private updateBanner() {
+    Row() {
+      Circle()
+        .width(6)
+        .height(6)
+        .fill(this.updateAccentInk())
+      Text('发现新版本 ' + this.updateTagName() + ' · 查看更新内容 ›')
+        .fontSize(FONT_CAPTION)
+        .fontWeight(WEIGHT_SEMI)
+        .fontColor(this.updateAccentInk())
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+        .margin({ left: SPACE_SM })
+    }
+    .width('100%')
+    .height(30)
+    .padding({ left: SPACE_MD, right: SPACE_MD })
+    .borderRadius(10)
+    .backgroundColor(this.updateAccentSurface())
+    .alignItems(VerticalAlign.Center)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+    .onClick(() => {
+      this.updateDrawerOpen = true;
+    })
+    .accessibilityText('发现新版本 ' + this.updateTagName() + '，点击查看更新内容')
+  }
+
+  /** Compact pill action; `action` selects the callback (see UpdateAction). */
+  @Builder
+  private updateActionButton(labelText: string, primary: boolean, enabled: boolean,
+    action: UpdateAction) {
+    Text(labelText)
+      .fontSize(FONT_CONTROL)
+      .fontWeight(WEIGHT_SEMI)
+      .fontColor(primary ? '#FFFFFF'
+        : (enabled ? this.palette().textPrimary : this.palette().textMuted))
+      .textAlign(TextAlign.Center)
+      .height(34)
+      .padding({ left: SPACE_MD, right: SPACE_MD })
+      .borderRadius(17)
+      .backgroundColor(primary ? this.palette().accentSolid : this.palette().bgElevated)
+      .opacity(enabled ? 1 : 0.45)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+      .onClick(() => {
+        if (!enabled) {
+          return;
+        }
+        if (action === UpdateAction.CHECK) {
+          this.onCheckAppUpdate();
+        } else if (action === UpdateAction.DISMISS) {
+          this.onDismissAppUpdate(this.updateTagName());
+          this.updateDrawerOpen = false;
+        } else if (action === UpdateAction.DOWNLOAD) {
+          this.onOpenUpdateUrl(this.updateDownloadTarget());
+        } else if (action === UpdateAction.OPEN_GITHUB) {
+          this.onOpenUpdateUrl(GITHUB_RELEASES_PAGE_URL);
+        }
+      })
+      .accessibilityText(labelText)
+  }
+
+  /** Expanded update card: title, version delta, notes and actions. */
+  @Builder
+  private updateCard() {
+    Column() {
+      Row() {
+        Text(this.updateTitleText())
+          .fontSize(FONT_SECTION)
+          .fontWeight(WEIGHT_SEMI)
+          .fontColor(this.palette().textPrimary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        Text('收起')
+          .fontSize(FONT_CAPTION)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.palette().textTertiary)
+          .padding({ left: SPACE_SM, right: SPACE_XS, top: 2, bottom: 2 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .onClick(() => {
+            this.updateDrawerOpen = false;
+          })
+          .accessibilityText('收起更新面板')
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Text(this.updateSubtitleText())
+        .fontSize(FONT_CAPTION)
+        .fontColor(this.palette().textTertiary)
+        .maxLines(2)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .margin({ top: 2 })
+
+      // Recessed notes box: capped height + its own scroll for long bodies.
+      Column() {
+        Text('更新内容')
+          .fontSize(FONT_CAPTION)
+          .fontWeight(WEIGHT_SEMI)
+          .fontColor(this.palette().textSecondary)
+        Scroll() {
+          Column() {
+            if (this.updateState.release !== null) {
+              Text(this.updateNotesTitle())
+                .fontSize(FONT_CONTROL)
+                .fontWeight(WEIGHT_SEMI)
+                .fontColor(this.palette().textPrimary)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .margin({ bottom: 4 })
+            }
+            Text(this.updateNotesPreview())
+              .fontSize(FONT_CONTROL)
+              .fontColor(this.palette().textSecondary)
+              .lineHeight(18)
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+        }
+        .width('100%')
+        .constraintSize({ maxHeight: 132 })
+        .scrollBar(BarState.Off)
+        .margin({ top: 4 })
+      }
+      .width('100%')
+      .padding(SPACE_SM)
+      .borderRadius(10)
+      .backgroundColor(this.palette().bgElevated)
+      .alignItems(HorizontalAlign.Start)
+      .margin({ top: SPACE_SM })
+
+      Row({ space: SPACE_SM }) {
+        if (this.updateState.hasUpdate && this.updateState.release !== null) {
+          this.updateActionButton('前往下载', true, true, UpdateAction.DOWNLOAD)
+          this.updateActionButton('忽略此版本', false, true, UpdateAction.DISMISS)
+          this.updateActionButton('重新检查', false, !this.isUpdateChecking(),
+            UpdateAction.CHECK)
+        } else {
+          this.updateActionButton('检查更新', true, !this.isUpdateChecking(),
+            UpdateAction.CHECK)
+          this.updateActionButton('打开 GitHub', false, true, UpdateAction.OPEN_GITHUB)
+        }
+      }
+      .width('100%')
+      .margin({ top: SPACE_MD })
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .padding(SPACE_MD)
+    .borderRadius(CARD_RADIUS)
+    .backgroundColor(this.palette().bgCard)
+    .border({ width: CARD_BORDER, color: this.palette().border })
+    .alignItems(HorizontalAlign.Start)
   }
 
   @Builder
@@ -572,6 +875,38 @@ export struct ControlHubSheet {
         .alignItems(VerticalAlign.Center)
         .layoutWeight(1)
 
+        // Compact version chip: accent-tinted `新版本 <tag>` while a
+        // non-dismissed release is waiting, else a calm `v<version>`. Tapping
+        // opens the inline update card so 检查更新 is always reachable.
+        Row({ space: 4 }) {
+          if (shouldShowUpdateBadge(this.updateState)) {
+            Circle()
+              .width(5)
+              .height(5)
+              .fill(this.updateAccentInk())
+          }
+          Text(this.updateChipText())
+            .fontSize(FONT_CAPTION)
+            .fontWeight(WEIGHT_SEMI)
+            .fontColor(shouldShowUpdateBadge(this.updateState)
+              ? this.updateAccentInk() : this.palette().textTertiary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .height(24)
+        .padding({ left: SPACE_SM, right: SPACE_SM })
+        .borderRadius(12)
+        .backgroundColor(shouldShowUpdateBadge(this.updateState)
+          ? this.updateAccentSurface() : this.palette().bgElevated)
+        .margin({ right: SPACE_XS })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+        .onClick(() => {
+          this.updateDrawerOpen = !this.updateDrawerOpen;
+        })
+        .accessibilityText(shouldShowUpdateBadge(this.updateState)
+          ? '有新版本 ' + this.updateTagName() + '，查看更新'
+          : '当前版本 ' + this.updateState.currentVersion + '，检查更新')
+
         // Genuinely useful actions only: system edge-swipe already handles
         // back, so the old greyed-out ‹ / › pair is gone. A ⌂ shortcut
         // appears while a non-home page (e.g. fp_selftest.html) is loaded.
@@ -597,7 +932,22 @@ export struct ControlHubSheet {
       .padding({ left: SPACE_LG, right: SPACE_LG, top: 6, bottom: 4 })
       .alignItems(VerticalAlign.Center)
 
-      // ===== 2. Inset live proxy bar (soft card, no harsh full-width band) =====
+      // ===== 2. App update: full card when open, one-line banner otherwise =====
+      if (this.updateDrawerOpen) {
+        Column() {
+          this.updateCard()
+        }
+        .width('100%')
+        .padding({ left: SPACE_LG, right: SPACE_LG, top: 2, bottom: 6 })
+      } else if (shouldShowUpdateBadge(this.updateState)) {
+        Column() {
+          this.updateBanner()
+        }
+        .width('100%')
+        .padding({ left: SPACE_LG, right: SPACE_LG, top: 2, bottom: 6 })
+      }
+
+      // ===== 3. Inset live proxy bar (soft card, no harsh full-width band) =====
       Column() {
         Row() {
           Circle()
@@ -648,14 +998,14 @@ export struct ControlHubSheet {
       .width('100%')
       .padding({ left: SPACE_LG, right: SPACE_LG, top: 0, bottom: 4 })
 
-      // ===== 3. Segmented tab switcher =====
+      // ===== 4. Segmented tab switcher =====
       Column() {
         this.segmentedBar()
       }
       .width('100%')
       .padding({ left: SPACE_LG, right: SPACE_LG, top: 2, bottom: 2 })
 
-      // ===== 4. Tab body =====
+      // ===== 5. Tab body =====
       // NO outer Scroll here on purpose: every tab body owns exactly ONE
       // scroll container (AccountTabView → List, ProxyTabView → List,
       // AdvancedProxyTabView → Scroll). Wrapping them in a second Scroll used
