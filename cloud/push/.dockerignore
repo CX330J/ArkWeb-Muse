@@ -1,0 +1,12 @@
+*
+!Dockerfile.receiver
+!requirements.txt
+!package.py
+!index.py
+!huawei.py
+!storage.py
+!schema.sql
+!sdk_api.py
+!sdk_receiver.py
+!sdk_store.py
+!sdk_schema.sql

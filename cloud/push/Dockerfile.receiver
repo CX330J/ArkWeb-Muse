@@ -1,0 +1,10 @@
+FROM python:3.12-slim
+WORKDIR /app
+ENV PYTHONUNBUFFERED=1
+COPY requirements.txt ./
+RUN python -m pip install --no-cache-dir -r requirements.txt
+COPY package.py ./
+RUN python -c "from pathlib import Path; from package import add_sdk; add_sdk(Path('/app'))"
+COPY index.py huawei.py storage.py schema.sql sdk_api.py sdk_receiver.py sdk_store.py sdk_schema.sql ./
+USER 65532:65532
+ENTRYPOINT ["python", "sdk_receiver.py"]
