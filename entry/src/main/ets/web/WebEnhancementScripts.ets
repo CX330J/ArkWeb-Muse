@@ -189,21 +189,26 @@ const SHEET_MOTION_CSS: string =
   '{animation-duration:140ms!important;animation-delay:0ms!important}' +
   '[data-slot="sheet-content"][data-state="closed"],[data-slot="sheet-overlay"][data-state="closed"]' +
   '{animation-duration:100ms!important;animation-delay:0ms!important}' +
-  '[data-slot="sheet-content"]:has(nav)' +
+  'body > [data-slot="sheet-content"]:has(> nav)' +
   '{transition-property:transform,translate!important;transition-duration:140ms!important;' +
   'filter:none!important;will-change:transform}' +
+  // Start partway into the site's slide so the first rendered frame already shows the sidebar.
+  'body > [data-slot="sheet-content"][data-state="open"]:has(> nav)' +
+  '{animation-duration:120ms!important;animation-delay:-24ms!important}' +
   '[data-slot="sheet-overlay"]{transition-property:opacity!important}' +
   '[data-slot="sheet-content"][data-state="open"][data-muse-sheet-replacement],' +
   '[data-slot="sheet-content"][data-state="open"]:has([data-slot="sheet-header"] ' +
   ':is([aria-label="Back" i],[aria-label^="返回"],[title="Back" i]))' +
   '{opacity:1!important;animation:none!important;transition-duration:0s!important}' +
   '[data-slot="sheet-overlay"][data-state="open"][data-muse-sheet-replacement]' +
-  '{animation:none!important;transition-duration:0s!important}}';
+  '{animation:none!important;transition-duration:0s!important}' +
+  // Keep the exit animation name so the site's presence handler still unmounts the old sheet.
+  'body > [data-state="closed"][data-muse-sheet-retiring]' +
+  '{opacity:0!important;animation-duration:1ms!important;transition:none!important}}';
 
 // A whole-sheet replacement such as More → Settings should land in its final
-// position. The incoming sheet keeps this decision until it closes, even after
-// the old sheet finishes its exit. Opening a sheet on top of another keeps its
-// normal entrance. Only direct portal children and their data-state are watched.
+// position. A still-mounted closing sheet can be replaced across DOM commits.
+// Keep the incoming marker until it closes and let stacked sheets enter normally.
 const SHEET_REPLACEMENT_JS: string = [
   '(function(){',
   '  if (window.__museSheetReplacementObserved) return;',
@@ -211,27 +216,38 @@ const SHEET_REPLACEMENT_JS: string = [
   '  const panel = \'[data-slot="sheet-content"]\';',
   '  const overlay = \'[data-slot="sheet-overlay"]\';',
   '  const marker = "data-muse-sheet-replacement";',
+  '  const retiring = "data-muse-sheet-retiring";',
   '  const isPortalSlot = node => node.nodeType === 1 && (node.matches(panel) || node.matches(overlay));',
   '  const isOpen = node => node.getAttribute("data-state") === "open";',
   '  const start = () => {',
   '    const body = document.body;',
   '    if (!body) return;',
   '    let previous = [];',
+  '    let exiting = null;',
+  '    const markPair = (sheet, attribute, state) => {',
+  '      if (sheet.parentNode !== body || sheet.getAttribute("data-state") !== state) return;',
+  '      sheet.setAttribute(attribute, "");',
+  '      const backdrop = sheet.previousElementSibling;',
+  '      if (backdrop && backdrop.matches(overlay) && backdrop.getAttribute("data-state") === state) {',
+  '        backdrop.setAttribute(attribute, "");',
+  '      }',
+  '    };',
   '    const observeSheets = () => {',
   '      const slots = Array.from(body.children).filter(isPortalSlot);',
   '      const open = slots.filter(node => node.matches(panel) && isOpen(node));',
   '      const departing = previous[previous.length - 1];',
   '      const arriving = open[open.length - 1];',
-  '      if (departing && arriving && !open.includes(departing) && !previous.includes(arriving)) {',
-  '        arriving.setAttribute(marker, "");',
-  '        const backdrop = arriving.previousElementSibling;',
-  '        if (backdrop && backdrop.matches(overlay) && isOpen(backdrop)) backdrop.setAttribute(marker, "");',
+  '      for (const slot of slots) slot.removeAttribute(isOpen(slot) ? retiring : marker);',
+  '      if (departing && !open.includes(departing)) exiting = departing;',
+  '      if (arriving && exiting && arriving !== exiting && !previous.includes(arriving)) {',
+  '        markPair(arriving, marker, "open");',
+  '        markPair(exiting, retiring, "closed");',
   '      }',
+  '      if (arriving || (exiting && !slots.includes(exiting))) exiting = null;',
   '      previous = open;',
   '      observer.disconnect();',
   '      observer.observe(body, { childList: true });',
   '      for (const slot of slots) {',
-  '        if (!isOpen(slot)) slot.removeAttribute(marker);',
   '        observer.observe(slot, { attributes: true, attributeFilter: ["data-state"] });',
   '      }',
   '    };',
@@ -2145,6 +2161,7 @@ export const WEB_PERF_WINDOW_FLAG: string = '__musePerfProbe';
  * when `broken` is counted.
  */
 export const WEB_PERF_PROBE_DELAY_MS: number = 2500;
+const WEB_TAP_REPORT_INTERVAL_MS: number = 3000;
 
 /**
  * Passive `[MUSE_PERF]` telemetry for automated Pura 80 benchmarks.
@@ -2174,8 +2191,8 @@ export const WEB_PERF_PROBE_DELAY_MS: number = 2500;
  * `click` fallback on engines without PointerEvent) records
  * `performance.now()` and one rAF later publishes the rounded delta into a
  * tiny rolling summary. At most once per 3000 ms — and only after a tap —
- * it logs `[MUSE_PERF] tap=<lastMs> maxTap=<maxMs> taps=<count>`. Zero DOM
- * reads/writes, zero layout reads and no timer while the page is idle.
+ * it logs `[MUSE_PERF] tap=<lastMs> maxTap=<maxMs> taps=<count>` from an
+ * idle callback so console IPC stays out of the measured frame.
  *
  * ZERO URLs, page text, prompts, DOM mutation or network requests: the
  * script only reads counts/timings and calls `console.info`. The host side
@@ -2262,27 +2279,27 @@ const WEB_PERF_PROBE_JS_BODY: string =
   '" fcp="+Math.round(fcp)+" lcp="+Math.round(lcp)+' +
   '" svgs="+svgs+" nudged="+nudged+" holds="+holds+" shots="+shots);' +
   '}catch(e){}};' +
-  // Passive tap-to-next-rAF sampler. No DOM access, no layout read, no
-  // idle timer: emission rides the same rAF that measured the sample and
-  // is rate-limited to one line per 3000 ms.
-  'var tapCount=0;var tapLast=0;var tapMax=0;var tapReportAt=0;' +
+  'var tapCount=0;var tapLast=0;var tapMax=0;var tapReportAt=-Infinity;var tapReportPending=false;' +
+  'var tapInterval=' + WEB_TAP_REPORT_INTERVAL_MS.toString() + ';' +
+  'var clock=function(){return performance.now?performance.now():Date.now();};' +
   'var reportTap=function(){try{' +
-  'if(tapCount<=0){return;}' +
-  'var now=Date.now();' +
-  'if(tapReportAt>0&&(now-tapReportAt)<3000){return;}' +
-  'tapReportAt=now;' +
+  'tapReportPending=false;tapReportAt=clock();' +
   'console.info("' + MUSE_PERF_LOG_PREFIX + 'tap="+tapLast+' +
   '" maxTap="+tapMax+" taps="+tapCount);' +
   '}catch(e){}};' +
   'var sampleTap=function(){try{' +
-  'var t0=performance.now?performance.now():Date.now();' +
+  'var t0=clock();' +
   'requestAnimationFrame(function(){try{' +
-  'var now=performance.now?performance.now():Date.now();' +
+  'var now=clock();' +
   'var dt=Math.round(now-t0);' +
   'if(!isFinite(dt)||dt<0){dt=0;}' +
   'tapCount++;tapLast=dt;' +
   'if(dt>tapMax){tapMax=dt;}' +
-  'reportTap();' +
+  'if(tapReportPending||now-tapReportAt<tapInterval){return;}' +
+  'tapReportPending=true;' +
+  'if(typeof window.requestIdleCallback==="function"){' +
+  'window.requestIdleCallback(reportTap,{timeout:tapInterval});' +
+  '}else{setTimeout(reportTap,0);}' +
   '}catch(e){}});' +
   '}catch(e){}};' +
   'try{' +
