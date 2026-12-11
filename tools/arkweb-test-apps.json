@@ -1,0 +1,7 @@
+{
+  "apps": [
+    { "id": "muse", "repo": "..", "bundle": "com.muse.arkweb", "ability": "EntryAbility", "window": "arkweb0" },
+    { "id": "chatgpt", "repo": "../../ArkWeb-ChatGPT", "bundle": "com.bowen.chatgpt", "ability": "EntryAbility", "window": "chatgpt0" },
+    { "id": "gemini", "repo": "../../ArkWeb-Gemini", "bundle": "com.arkweb.gemini", "ability": "EntryAbility", "window": "gemini0" }
+  ]
+}

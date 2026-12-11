@@ -1,0 +1,385 @@
+/* Serial HarmonyOS workload. Structured reports retain operational metrics, never chat text.
+ * Failure screenshots can contain visible page content and stay in the chosen local output.
+ * node tools/arkweb-stress.cjs --device 127.0.0.1:5555 --minutes 30 --output <directory>
+ * --apps muse,chatgpt,gemini --rounds 1 --reference-minutes 0 --resume <directory>
+ * --trace-every 5 captures one short interaction trace every five cycles.
+ */
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const readline = require('node:readline');
+const { spawnSync, execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const execute = promisify(execFile);
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const option = (args, name, fallback) => args.includes('--' + name) ? args[args.indexOf('--' + name) + 1] : fallback;
+const percentile = (values, proportion) => values.length ? values.slice().sort((a, b) => a - b)[Math.min(values.length - 1, Math.ceil(values.length * proportion) - 1)] : null;
+const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const numericValues = values => values.filter(value => typeof value === 'number' && Number.isFinite(value));
+const errorCode = error => String(error.code || error.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 60);
+
+function configuration(args) {
+  const config = {
+    device: option(args, 'device', ''), minutes: Number(option(args, 'minutes', '30')),
+    referenceMinutes: Number(option(args, 'reference-minutes', option(args, 'baseline-minutes', '0'))),
+    rounds: Number(option(args, 'rounds', '1')), traceEvery: Number(option(args, 'trace-every', '5')),
+    apps: option(args, 'apps', 'muse,chatgpt,gemini').split(',')
+  };
+  if (!config.device) throw Error('--device is required; choose the target explicitly');
+  if (![config.minutes, config.referenceMinutes, config.rounds, config.traceEvery].every(Number.isFinite) ||
+      config.minutes <= 0 || config.referenceMinutes < 0 || !Number.isInteger(config.rounds) || config.rounds < 1 ||
+      !Number.isInteger(config.traceEvery) || config.traceEvery < 1) throw Error('Invalid test budget');
+  if (!config.apps.length || new Set(config.apps).size !== config.apps.length || config.apps.some(id => !/^[a-z0-9-]+$/.test(id))) throw Error('Invalid or repeated application');
+  return config;
+}
+
+function validateResume(state, config, manifestHash) {
+  if (state.schema !== 2) throw Error('Unsupported checkpoint schema; use a new output directory');
+  for (const key of ['device', 'minutes', 'referenceMinutes', 'rounds', 'traceEvery']) {
+    if (state[key] !== config[key]) throw Error('Resume parameter changed: ' + key);
+  }
+  if (JSON.stringify(state.apps) !== JSON.stringify(config.apps) || state.manifestHash !== manifestHash) throw Error('Resume workload changed');
+}
+
+async function parseFrameTrace(filename, pid, range = {}) {
+  // One app process only. Never combine app and renderer submissions into display FPS.
+  const stamps = [];
+  const targetPid = String(pid);
+  if (!/^\d+$/.test(targetPid)) throw Error('Invalid frame process id');
+  const lines = readline.createInterface({ input: fs.createReadStream(filename), crlfDelay: Infinity });
+  for await (const line of lines) {
+    if (!line.includes('B|' + targetPid + '|') || !line.includes('H:NativeWindowFlushBuffer')) continue;
+    const match = line.match(/\s(\d+\.\d+):\s+(?:tracing_mark_write|print):/);
+    if (!match) continue;
+    const stamp = Number(match[1]);
+    if (Number.isFinite(range.start) && stamp < range.start) continue;
+    if (Number.isFinite(range.end) && stamp > range.end) continue;
+    stamps.push(stamp * 1000);
+  }
+  const unique = [...new Set(stamps)].sort((a, b) => a - b);
+  const intervals = unique.slice(1).map((value, index) => value - unique[index]);
+  return {
+    source: 'main app process NativeWindowFlushBuffer submissions during scripted motion; not display FPS',
+    pid: targetPid, frames: unique.length, available: unique.length >= 2,
+    fps: unique.length > 1 ? (unique.length - 1) * 1000 / (unique.at(-1) - unique[0]) : null,
+    frameIntervalP50Ms: percentile(intervals, 0.5), frameIntervalP95Ms: percentile(intervals, 0.95),
+    frameIntervalP99Ms: percentile(intervals, 0.99), longestIntervalMs: intervals.length ? Math.max(...intervals) : null,
+    over33Ms: intervals.length ? intervals.filter(value => value > 33.34).length : null,
+    over66Ms: intervals.length ? intervals.filter(value => value > 66.67).length : null, intervalsMs: intervals
+  };
+}
+
+function summarize(samples) {
+  const intervals = samples.flatMap(sample => sample.frames?.intervalsMs || []);
+  const fps = numericValues(samples.map(sample => sample.frames?.fps));
+  const rss = numericValues(samples.map(sample => sample.rssKb));
+  const renderCounts = numericValues(samples.map(sample => sample.renderExits));
+  return {
+    samples: samples.length, frameSamples: intervals.length, frameTraceSamples: samples.filter(sample => sample.frames?.available).length,
+    medianAppBufferFps: percentile(fps, 0.5), p95FrameIntervalMs: percentile(intervals, 0.95),
+    p99FrameIntervalMs: percentile(intervals, 0.99), longestFrameIntervalMs: intervals.length ? Math.max(...intervals) : null,
+    over33MsRate: intervals.length ? intervals.filter(value => value > 33.34).length / intervals.length : null,
+    peakRssKb: rss.length ? Math.max(...rss) : null,
+    capsuleProxyAttempts: samples.filter(sample => typeof sample.capsuleProxyScenario === 'boolean').length,
+    capsuleProxyPasses: samples.filter(sample => sample.capsuleProxyScenario === true).length,
+    backgroundRoundTrips: samples.filter(sample => sample.backgroundForegroundScenario === true).length,
+    unexpectedRestarts: samples.filter(sample => sample.unexpectedRestart === true).length,
+    renderExits: samples.length && renderCounts.length === samples.length ? renderCounts.reduce((sum, value) => sum + value, 0) : null,
+    rendererAttribution: 'unavailable; no reliable app-to-renderer process mapping configured'
+  };
+}
+
+function boundsCenter(node) {
+  const bounds = String(node?.bounds || '').match(/-?\d+/g)?.map(Number);
+  if (!bounds || bounds.length !== 4 || bounds[2] <= bounds[0] || bounds[3] <= bounds[1] || bounds[2] < 0 || bounds[3] < 0) return null;
+  return [Math.max(0, Math.round((bounds[0] + bounds[2]) / 2)), Math.max(0, Math.round((bounds[1] + bounds[3]) / 2))];
+}
+const nodeLabel = node => [node.description, node.text, node.accessibilityText].filter(Boolean).join(' ');
+function findCapsule(nodes) {
+  const usable = nodes.filter(node => node.visible !== 'false' && node.enabled !== 'false' && boundsCenter(node));
+  return usable.find(node => /控制悬浮条/.test(nodeLabel(node))) ||
+    usable.find(node => /当前账号徽标|打开控制中枢|打开控制中心/.test(nodeLabel(node)));
+}
+
+function writeReports(output, state) {
+  const rows = state.results.map(result => ({ app: result.app, phase: result.phase, round: result.round, status: result.status,
+    elapsedSeconds: Math.round(result.elapsedMs / 1000), overshootSeconds: Math.max(0, Math.round((result.elapsedMs - result.budgetMs) / 1000)),
+    failures: result.failures.length, ...(result.summary || summarize(result.samples)) }));
+  const columns = [...new Set(rows.flatMap(row => Object.keys(row)))];
+  const csvCell = value => {
+    const text = String(value ?? '');
+    return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+  };
+  fs.writeFileSync(path.join(output, 'summary.csv'), columns.join(',') + '\n' + rows.map(row => columns.map(key => csvCell(row[key])).join(',')).join('\n'));
+  const displayColumns = ['app', 'phase', 'round', 'status', 'elapsedSeconds', 'failures', 'samples', 'frameSamples', 'medianAppBufferFps', 'p95FrameIntervalMs', 'over33MsRate', 'peakRssKb', 'unexpectedRestarts', 'renderExits'];
+  const table = '<div class=table-wrap><table><thead><tr>' + displayColumns.map(key => '<th>' + escapeHtml(key) + '</th>').join('') + '</tr></thead><tbody>' + rows.map(row => '<tr>' + displayColumns.map(key => '<td>' + escapeHtml(row[key] ?? 'unavailable') + '</td>').join('') + '</tr>').join('') + '</tbody></table></div>';
+  // Hierarchy: completion and failures first; numerical evidence second; metric scope third.
+  // Uses a restrained system font, neutral surfaces and a readable 68ch text measure.
+  fs.writeFileSync(path.join(output, 'report.html'), '<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>ArkWeb stability</title><style>body{font:16px/1.5 system-ui;margin:0;padding:24px;color:#18212b;background:#f5f6f7}main{max-width:1440px;margin:auto}p{max-width:68ch}h1{font-size:28px;margin:0 0 16px}.table-wrap{overflow:auto;background:white;border-radius:8px}table{border-collapse:collapse;white-space:nowrap;font-size:14px}td,th{padding:12px 16px;border-bottom:1px solid #d7dce1;text-align:left}th{font-weight:600}</style><main><h1>ArkWeb stability</h1><p>Status: ' + escapeHtml(state.finishedAt ? 'completed' : 'in progress') + '. Failed or unavailable scenarios remain recorded in checkpoint.json and events.jsonl.</p>' + table + '<p>reference is an optional short run of the same installed build, not a historical performance baseline. Frame intervals count main app buffer submissions during scripted motion, not display or renderer FPS. Missing metrics are unavailable. Renderer exits require reliable per-app attribution and are unavailable in this runner. Intentional cold starts are recorded separately from unexpected process changes. A local HAP checksum identifies the local artifact; it does not prove that exact bytes are installed.</p></main></html>');
+  return rows;
+}
+
+async function main(args, dependencies = {}) {
+  const config = configuration(args);
+  const now = dependencies.now || Date.now;
+  const pause = dependencies.wait || wait;
+  const executeCommand = dependencies.execute || execute;
+  const signal = dependencies.signal || { aborted: false };
+  const manifestFile = path.resolve(option(args, 'manifest', path.join(__dirname, 'arkweb-test-apps.json')));
+  const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+  const apps = config.apps.map(id => manifest.apps.find(app => app.id === id));
+  if (apps.some(app => !app)) throw Error('Unknown application');
+  const manifestHash = crypto.createHash('sha256').update(JSON.stringify(apps)).digest('hex');
+  const resume = option(args, 'resume', '');
+  const output = path.resolve(resume || option(args, 'output', path.join(__dirname, '../artifacts/stress', new Date().toISOString().replace(/[:.]/g, '-'))));
+  fs.mkdirSync(output, { recursive: true });
+  const checkpoint = path.join(output, 'checkpoint.json');
+  if (resume && !fs.existsSync(checkpoint)) throw Error('Resume checkpoint does not exist');
+  if (!resume && fs.existsSync(checkpoint)) throw Error('Output already contains a checkpoint; use --resume or a new directory');
+  const state = resume ? JSON.parse(fs.readFileSync(checkpoint, 'utf8')) : {
+    schema: 2, startedAt: new Date(now()).toISOString(), ...config, manifestHash, environment: {}, results: [], events: []
+  };
+  validateResume(state, config, manifestHash);
+  const event = (app, type, details = {}) => {
+    const entry = { at: new Date(now()).toISOString(), app: app?.id || 'environment', type, ...details };
+    state.events.push(entry);
+    fs.appendFileSync(path.join(output, 'events.jsonl'), JSON.stringify(entry) + '\n');
+  };
+  const save = () => {
+    fs.writeFileSync(checkpoint + '.tmp', JSON.stringify(state, null, 2));
+    fs.renameSync(checkpoint + '.tmp', checkpoint);
+    writeReports(output, state);
+  };
+  const hdc = async (command, options = {}) => {
+    const result = await executeCommand('hdc', ['-t', config.device, ...command], { windowsHide: true, timeout: 30000, maxBuffer: 12 * 1024 * 1024, encoding: 'utf8', ...options });
+    if (/\[Fail\]|error: failed|Error opening file|inaccessible or not found|command not found|Permission denied|No such file or directory/i.test(result.stdout)) {
+      throw Object.assign(Error('HDC command failed'), { code: 'HDC_COMMAND_FAILED' });
+    }
+    return result.stdout;
+  };
+  const shell = command => hdc(['shell', command]);
+  // HDC reparses Windows path backslashes. Relative filenames plus cwd avoid it.
+  const receive = async (remote, filename) => {
+    if (path.basename(filename) !== filename || !/^[a-zA-Z0-9_.-]+$/.test(filename)) throw Error('Unsafe artifact filename');
+    await hdc(['file', 'recv', remote, filename], { cwd: output });
+    return path.join(output, filename);
+  };
+  const input = (...values) => shell('uitest uiInput ' + values.join(' '));
+  const pidFor = async bundle => {
+    const candidates = (await shell('pidof ' + bundle)).trim().split(/\s+/);
+    return candidates.find(value => /^\d+$/.test(value)) || '';
+  };
+  const artifacts = async (app, suffix) => {
+    const filename = app.id + '-' + suffix + '.png';
+    await shell('uitest screenCap -p /data/local/tmp/arkweb-stress.png');
+    await receive('/data/local/tmp/arkweb-stress.png', filename);
+    return filename;
+  };
+  const layoutNodes = async bundle => {
+    await shell('uitest dumpLayout -b ' + bundle + ' -p /data/local/tmp/arkweb-stress-layout.json');
+    const raw = await shell('cat /data/local/tmp/arkweb-stress-layout.json');
+    const all = [];
+    const walk = node => {
+      if (node && typeof node === 'object') {
+        if (node.attributes) all.push(node.attributes);
+        for (const value of Object.values(node)) if (typeof value === 'object') walk(value);
+      }
+    };
+    walk(JSON.parse(raw));
+    return all;
+  };
+  const clickNode = async node => {
+    const center = boundsCenter(node);
+    if (!center) return false;
+    await input('click', ...center);
+    return true;
+  };
+  const capsuleCycle = async app => {
+    let nodes = await layoutNodes(app.bundle);
+    let capsule = findCapsule(nodes);
+    if (!capsule || !await clickNode(capsule)) { event(app, 'scenario-unavailable', { scenario: 'capsule-selector' }); return false; }
+    await pause(600);
+    nodes = await layoutNodes(app.bundle);
+    let proxy = nodes.find(node => node.text === '代理网络');
+    if (!proxy) {
+      // Expanded capsule changes position and width; rediscover it before tap two.
+      capsule = findCapsule(nodes);
+      if (!capsule || !await clickNode(capsule)) { event(app, 'scenario-unavailable', { scenario: 'capsule-second-tap' }); return false; }
+      await pause(700);
+      nodes = await layoutNodes(app.bundle);
+      proxy = nodes.find(node => node.text === '代理网络');
+    }
+    let success = false;
+    if (proxy && await clickNode(proxy)) {
+      await pause(400);
+      const panel = await layoutNodes(app.bundle);
+      success = panel.some(node => /代理网络|代理开关|代理状态/.test(nodeLabel(node)));
+    }
+    event(app, success ? 'scenario-complete' : 'scenario-unavailable', { scenario: 'capsule-proxy-panel' });
+    await input('keyEvent', 'Back');
+    return success;
+  };
+  const optional = async (label, command) => {
+    try { return await shell(command); } catch (error) { event(null, 'metric-unavailable', { metric: label, code: errorCode(error) }); return ''; }
+  };
+  state.environment.cpu = (await optional('cpu', 'uname -m')).trim() || null;
+  state.environment.system = (await optional('system', 'param get const.ohos.fullname')).trim() || null;
+  state.environment.refreshRate = (await optional('refresh-rate', 'hidumper -s RenderService -a fpsCount')).match(/Refresh Rate:\d+/g) || null;
+  const originalFaults = new Set((await optional('faultlog-list', 'ls /data/log/faultlog/faultlogger')).trim().split(/\r?\n/));
+  save();
+  for (let round = 1; round <= config.rounds; round++) for (const app of apps) {
+    if (!/^[A-Za-z0-9_.]+$/.test(app.bundle) || !/^[A-Za-z0-9_.]+$/.test(app.ability)) throw Error('Unsafe manifest app identity');
+    const repo = path.resolve(path.dirname(manifestFile), app.repo);
+    const git = (...command) => spawnSync('git', command, { cwd: repo, windowsHide: true, encoding: 'utf8' }).stdout?.trim() || '';
+    const localHap = path.join(repo, 'entry/build/default/outputs/default/entry-default-signed.hap');
+    const localBuild = { commit: git('rev-parse', 'HEAD'), localDiffHash: crypto.createHash('sha256').update(git('diff', 'HEAD')).digest('hex'),
+      localHapSha256: fs.existsSync(localHap) ? crypto.createHash('sha256').update(fs.readFileSync(localHap)).digest('hex') : null,
+      installedHapBytesVerified: false };
+    for (const [phase, budget] of [['reference', config.referenceMinutes], ['acceptance', config.minutes]]) {
+      if (signal.aborted) { state.finishedAt = null; save(); return state; }
+      if (budget === 0) continue;
+      let result = state.results.find(item => item.app === app.id && item.round === round && item.phase === phase);
+      if (result?.complete) continue;
+      const newResult = !result;
+      if (!result) {
+        result = { app: app.id, bundle: app.bundle, round, phase, build: localBuild, samples: [], failures: [], elapsedMs: 0, budgetMs: budget * 60000, complete: false, status: 'running' };
+        state.results.push(result);
+      }
+      event(app, 'phase-start', { round, phase, minutes: budget });
+      console.log(JSON.stringify({ event: 'phase-start', app: app.id, phase, round, minutes: budget }));
+      let sessionStart = null;
+      const alreadyElapsed = result.elapsedMs;
+      try {
+        const packageInfo = await shell('bm dump -n ' + app.bundle);
+        const versionCode = Number([...packageInfo.matchAll(/"versionCode"\s*:\s*(\d+)/g)].map(match => match[1]).find(value => Number(value) > 0)) || null;
+        if (!versionCode) throw Object.assign(Error('Application not installed'), { code: 'APP_NOT_INSTALLED' });
+        if (!newResult && (result.build.versionCode !== versionCode || result.build.localHapSha256 !== localBuild.localHapSha256)) throw Object.assign(Error('Installed or local build changed'), { code: 'BUILD_CHANGED' });
+        result.build.versionCode = versionCode;
+        if (!localBuild.localHapSha256) event(app, 'local-artifact-unavailable');
+        event(app, 'intentional-cold-start');
+        await shell('aa force-stop ' + app.bundle);
+        const launchStart = now();
+        const started = await shell('aa start -b ' + app.bundle + ' -a ' + app.ability);
+        if (/error:|fail(?:ed|ure)/i.test(started)) throw Object.assign(Error('Ability launch rejected'), { code: 'LAUNCH_REJECTED' });
+        await pause(6000);
+        let previousPid = await pidFor(app.bundle);
+        if (!previousPid) throw Object.assign(Error('Launch process missing'), { code: 'LAUNCH_PROCESS_MISSING' });
+        result.startToProcessObservedMs = now() - launchStart;
+        const windows = await optional('window-list', 'hidumper -s WindowManagerService -a -a');
+        const windowLine = windows.split(/\r?\n/).find(line => line.trim().split(/\s+/)[2] === previousPid);
+        const windowName = windowLine?.trim().split(/\s+/)[0] || app.window;
+        sessionStart = now();
+        let cycle = result.samples.length;
+        while (!signal.aborted && alreadyElapsed + now() - sessionStart < result.budgetMs) {
+          const remaining = result.budgetMs - alreadyElapsed - now() + sessionStart;
+          if (remaining < 5000 && cycle > 0) { await pause(remaining); break; }
+          const sample = { cycle: ++cycle, at: new Date(now()).toISOString(), pid: '', renderExits: null };
+          try {
+            sample.pid = await pidFor(app.bundle);
+            if (!sample.pid || sample.pid !== previousPid) {
+              if (previousPid) {
+                sample.unexpectedRestart = true;
+                result.failures.push('unexpected-process-exit-or-restart');
+                event(app, 'unexpected-process-change');
+              }
+              try { sample.screenshot = await artifacts(app, phase + '-' + cycle); } catch (error) { event(app, 'artifact-unavailable', { code: errorCode(error) }); }
+              await shell('aa start -b ' + app.bundle + ' -a ' + app.ability);
+              await pause(4000);
+              sample.pid = await pidFor(app.bundle);
+              if (!sample.pid) throw Object.assign(Error('Process recovery failed'), { code: 'PROCESS_RECOVERY_FAILED' });
+            }
+            const memory = await optional('rss', 'cat /proc/' + sample.pid + '/status');
+            sample.rssKb = Number(memory.match(/VmRSS:\s*(\d+)/)?.[1]) || null;
+            const useTrace = cycle % config.traceEvery === 1 || config.traceEvery === 1;
+            let tracing = false;
+            try {
+              if (useTrace) {
+                const begin = await shell('hitrace --trace_begin -b 8192 graphic ace app');
+                tracing = /OpenRecording done/.test(begin);
+                if (!tracing) event(app, 'metric-unavailable', { metric: 'trace-start', cycle });
+              }
+              const motionStart = Number((await shell('cat /proc/uptime')).split(' ')[0]);
+              const width = app.width || 1256, height = app.height || 2760;
+              await input('swipe', Math.round(width * .7), Math.round(height * .7), Math.round(width * .7), Math.round(height * .3), 900);
+              await input('swipe', Math.round(width * .7), Math.round(height * .3), Math.round(width * .7), Math.round(height * .7), 900);
+              sample.motionRange = { start: motionStart, end: Number((await shell('cat /proc/uptime')).split(' ')[0]) };
+            } finally {
+              if (tracing) {
+                await shell('hitrace --trace_finish -o /data/local/tmp/arkweb-stress.trace');
+                const trace = await receive('/data/local/tmp/arkweb-stress.trace', app.id + '-' + phase + '-' + cycle + '.trace');
+                sample.frames = await parseFrameTrace(trace, sample.pid, sample.motionRange);
+                if (!args.includes('--keep-traces')) fs.unlinkSync(trace);
+                if (!sample.frames.available) event(app, 'metric-unavailable', { metric: 'app-buffer-frames', cycle });
+              }
+            }
+            if (cycle % 3 === 0) sample.capsuleProxyScenario = await capsuleCycle(app);
+            if (cycle % 4 === 0) {
+              await input('keyEvent', 'Home'); await pause(2000);
+              await shell('aa start -b ' + app.bundle + ' -a ' + app.ability); await pause(1500);
+              sample.backgroundForegroundScenario = true;
+              event(app, 'scenario-complete', { scenario: 'background-foreground' });
+            }
+            const hitch = windowName && /^[A-Za-z0-9_.-]+$/.test(windowName)
+              ? await optional('window-hitches', 'hidumper -s RenderService -a "' + windowName + ' hitchs"') : '';
+            const hitchCounts = [...hitch.matchAll(/more than ([\d.]+) ms\s+(\d+)/g)];
+            sample.hitches = hitchCounts.length ? Object.fromEntries(hitchCounts.map(match => [match[1], Number(match[2])])) : null;
+            const faults = (await optional('faultlog-list', 'ls /data/log/faultlog/faultlogger')).trim().split(/\r?\n/)
+              .filter(name => name.includes(app.bundle) && /^[A-Za-z0-9_.-]+$/.test(name) && !originalFaults.has(name));
+            for (const fault of faults) if (!result.failures.includes(fault)) {
+              result.failures.push(fault); event(app, 'new-fault', { fault });
+              try { sample.screenshot = await artifacts(app, phase + '-' + cycle + '-fault'); } catch (error) { event(app, 'artifact-unavailable', { code: errorCode(error) }); }
+              const raw = await optional('fault-header', 'head -40 /data/log/faultlog/faultlogger/' + fault);
+              fs.appendFileSync(path.join(output, 'faults.txt'), raw.split(/\r?\n/).filter(line => /^(Timestamp|Module name|VersionCode|Reason|Pid|Foreground|Process life time):/.test(line)).join('\n') + '\n');
+            }
+            const finalPid = await pidFor(app.bundle);
+            sample.observedEndPid = finalPid;
+            if (finalPid !== sample.pid) {
+              sample.unexpectedRestart = true; result.failures.push('unexpected-process-change-during-cycle'); event(app, 'unexpected-process-change');
+              try { sample.screenshot = await artifacts(app, phase + '-' + cycle + '-process'); } catch (error) { event(app, 'artifact-unavailable', { code: errorCode(error) }); }
+            }
+          } catch (error) {
+            sample.error = errorCode(error); result.failures.push('cycle-' + cycle + '-' + sample.error);
+            event(app, 'cycle-failed', { cycle, code: sample.error });
+            try { sample.screenshot = await artifacts(app, phase + '-' + cycle + '-error'); } catch (artifactError) { event(app, 'artifact-unavailable', { code: errorCode(artifactError) }); }
+          }
+          previousPid = sample.observedEndPid ?? sample.pid; result.samples.push(sample);
+          result.elapsedMs = alreadyElapsed + now() - sessionStart; result.summary = summarize(result.samples); save();
+          console.log(JSON.stringify({ event: 'cycle', app: app.id, phase, cycle, elapsedSeconds: Math.round(result.elapsedMs / 1000), failures: result.failures.length }));
+          await pause(Math.min(5000, Math.max(0, result.budgetMs - result.elapsedMs)));
+        }
+        result.elapsedMs = alreadyElapsed + now() - sessionStart;
+        if (signal.aborted && result.elapsedMs < result.budgetMs) {
+          result.status = 'interrupted'; result.complete = false; result.summary = summarize(result.samples);
+          state.finishedAt = null; event(app, 'phase-interrupted', { round, phase }); save(); return state;
+        }
+        const summary = summarize(result.samples);
+        result.status = result.failures.length ? 'completed-with-failures' :
+          (!summary.frameTraceSamples || !summary.capsuleProxyPasses || summary.capsuleProxyPasses < summary.capsuleProxyAttempts ? 'completed-with-gaps' : 'completed');
+      } catch (error) {
+        const code = errorCode(error); result.failures.push(code); result.status = 'failed';
+        if (sessionStart !== null) result.elapsedMs = alreadyElapsed + now() - sessionStart;
+        event(app, 'phase-failed', { round, phase, code });
+        try { result.screenshot = await artifacts(app, phase + '-failure'); } catch (artifactError) { event(app, 'artifact-unavailable', { code: errorCode(artifactError) }); }
+      }
+      result.complete = true; result.summary = summarize(result.samples);
+      event(app, 'phase-complete', { round, phase, status: result.status, failures: result.failures.length }); save();
+    }
+  }
+  state.finishedAt = new Date(now()).toISOString(); save();
+  const rows = writeReports(output, state);
+  console.log(JSON.stringify({ event: 'complete', output, failures: rows.reduce((sum, row) => sum + row.failures, 0) }));
+  return state;
+}
+
+module.exports = { parseFrameTrace, summarize, configuration, validateResume, boundsCenter, findCapsule, writeReports, main };
+if (require.main === module) {
+  const controller = new AbortController();
+  const interrupt = () => controller.abort();
+  process.on('SIGINT', interrupt); process.on('SIGTERM', interrupt);
+  main(process.argv.slice(2), { signal: controller.signal }).then(state => {
+    if (controller.signal.aborted) process.exitCode = 130;
+    else if (state.results.some(result => result.failures.length)) process.exitCode = 1;
+  }).catch(error => { console.error(error.message); process.exitCode = 1; }).finally(() => {
+    process.off('SIGINT', interrupt); process.off('SIGTERM', interrupt);
+  });
+}

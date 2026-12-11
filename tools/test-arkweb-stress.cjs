@@ -1,0 +1,136 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { parseFrameTrace, summarize, configuration, validateResume, boundsCenter, findCapsule, writeReports, main } = require('./arkweb-stress.cjs');
+const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'arkweb-stress-test-'));
+let tests = 0;
+async function test(name, run) { await run(); tests++; console.log('PASS ' + name); }
+function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
+  return ' render-12 ( ' + pid + ') [000] .... ' + stamp.toFixed(6) + ': tracing_mark_write: B|' + pid + '|' + name;
+}
+(async () => {
+  await test('trace selects one main process and motion range without counting VSync or renderers', async () => {
+    const file = path.join(directory, 'trace.txt');
+    fs.writeFileSync(file, [traceLine(1, '42'), traceLine(2, '42'), traceLine(2, '42'), traceLine(2.016, '42'), traceLine(2.066, '42'),
+      traceLine(2.008, '142'), traceLine(2.03, '777'), traceLine(2.04, '42', 'H:OnVSync'), traceLine(4, '42')].join('\n'));
+    const result = await parseFrameTrace(file, '42', { start: 2, end: 3 });
+    assert.equal(result.frames, 3);
+    assert.deepEqual(result.intervalsMs, [16, 50]);
+    assert.ok(Math.abs(result.fps - 30.30303) < .001);
+    assert.equal(result.over33Ms, 1);
+    assert.equal(result.over66Ms, 0);
+    assert.match(result.source, /not display FPS/);
+    await assert.rejects(parseFrameTrace(file, ''), /Invalid frame/);
+  });
+  await test('missing frame, RSS and renderer measurements remain unavailable', async () => {
+    const file = path.join(directory, 'empty.trace'); fs.writeFileSync(file, '');
+    const frames = await parseFrameTrace(file, '42');
+    assert.equal(frames.available, false); assert.equal(frames.fps, null); assert.equal(frames.over33Ms, null);
+    const summary = summarize([{ frames, rssKb: null, renderExits: null }]);
+    assert.equal(summary.medianAppBufferFps, null); assert.equal(summary.peakRssKb, null); assert.equal(summary.renderExits, null);
+    assert.equal(summarize([]).renderExits, null);
+    const complete = summarize([{ frames: { fps: 60, intervalsMs: [16, 50], available: true }, rssKb: 100, renderExits: 0, unexpectedRestart: true },
+      { frames: { fps: 30, intervalsMs: [66], available: true }, rssKb: 120, renderExits: 1 }]);
+    assert.equal(complete.unexpectedRestarts, 1); assert.equal(complete.renderExits, 1); assert.equal(complete.peakRssKb, 120);
+    assert.equal(complete.over33MsRate, 2 / 3);
+  });
+  await test('capsule selector uses current accessiblity labels and ignores offscreen or disabled nodes', () => {
+    const collapsed = { description: '控制悬浮条，当前 M2，直连，点击展开', bounds: '[1120,1400][1240,1530]' };
+    const expanded = { text: '控制悬浮条已展开，当前 M2，再次点击打开控制中枢', bounds: '[720,1400][1240,1530]' };
+    assert.equal(findCapsule([{ text: 'Muse', bounds: '[0,0][0,0]' }, collapsed]), collapsed);
+    assert.equal(findCapsule([expanded]), expanded);
+    assert.equal(findCapsule([{ ...collapsed, visible: 'false' }]), undefined);
+    assert.equal(findCapsule([{ ...collapsed, enabled: 'false' }]), undefined);
+    assert.deepEqual(boundsCenter(expanded), [980, 1465]);
+    assert.equal(boundsCenter({ bounds: '[0,0][0,0]' }), null);
+  });
+  await test('configuration rejects invalid budgets and resume preserves the exact workload', () => {
+    const config = configuration(['--device', 'test', '--apps', 'gemini,muse', '--reference-minutes', '1']);
+    assert.deepEqual(config.apps, ['gemini', 'muse']); assert.equal(config.referenceMinutes, 1);
+    assert.equal(configuration(['--device', 'test']).referenceMinutes, 0);
+    for (const args of [[], ['--device', 'test', '--minutes', 'Infinity'], ['--device', 'test', '--rounds', '1.5'],
+      ['--device', 'test', '--trace-every', '0'], ['--device', 'test', '--apps', 'muse,muse']]) assert.throws(() => configuration(args));
+    const state = { schema: 2, ...config, manifestHash: 'hash' }; validateResume(state, config, 'hash');
+    assert.throws(() => validateResume(state, { ...config, traceEvery: 2 }, 'hash'), /Resume parameter/);
+    assert.throws(() => validateResume(state, { ...config, apps: ['muse', 'gemini'] }, 'hash'), /workload changed/);
+    assert.throws(() => validateResume({ ...state, schema: 1 }, config, 'hash'), /schema/);
+  });
+  await test('mocked serial run continues after missing app and launch failure, tracks recovery and relative HDC transfers', async () => {
+    const output = path.join(directory, 'run');
+    const manifest = path.join(directory, 'apps.json');
+    fs.writeFileSync(manifest, JSON.stringify({ apps: [
+      { id: 'missing', bundle: 'test.missing', ability: 'EntryAbility', repo: '.', window: 'a' },
+      { id: 'healthy', bundle: 'test.healthy', ability: 'EntryAbility', repo: '.', window: 'b' },
+      { id: 'rejected', bundle: 'test.rejected', ability: 'EntryAbility', repo: '.', window: 'c' }
+    ] }));
+    let clock = 1000000, pidReads = 0, layoutReads = 0; const calls = [];
+    const mock = async (program, args, options) => {
+      calls.push({ program, args, options }); clock += 200;
+      if (args[2] === 'file') {
+        assert.equal(args[3], 'recv'); assert.equal(path.basename(args[5]), args[5]); assert.equal(options.cwd, output);
+        fs.writeFileSync(path.join(options.cwd, args[5]), args[5].endsWith('.trace') ?
+          [traceLine((clock - 1100) / 1000, '201'), traceLine((clock - 1084) / 1000, '201')].join('\n') : 'fixture');
+        return { stdout: 'FileTransfer finish' };
+      }
+      const command = args[3];
+      if (command.startsWith('bm dump')) return { stdout: command.includes('missing') ? 'error: bundle not found' : '{"versionCode":123}' };
+      if (command.startsWith('aa start') && command.includes('rejected')) return { stdout: 'error: start ability rejected' };
+      if (command.startsWith('pidof')) return { stdout: (++pidReads === 1 ? '200' : '201') };
+      if (command === 'uname -m') return { stdout: 'x86_64' };
+      if (command.startsWith('cat /proc/') && command.endsWith('/status')) return { stdout: 'VmRSS: 4242 kB' };
+      if (command === 'cat /proc/uptime') return { stdout: clock / 1000 + ' 0' };
+      if (command.startsWith('hitrace --trace_begin')) return { stdout: 'OpenRecording done' };
+      if (command.startsWith('cat /data/local/tmp/arkweb-stress-layout')) {
+        layoutReads++;
+        const nodes = layoutReads % 4 === 1 ? [{ description: '控制悬浮条，当前 M2，点击展开', bounds: '[1100,1400][1240,1530]' }] :
+          layoutReads % 4 === 2 ? [{ description: '控制悬浮条已展开，再次点击打开控制中枢', bounds: '[720,1400][1240,1530]' }] :
+          [{ text: '代理网络', bounds: '[400,500][600,600]' }, { text: '代理状态 直连', bounds: '[100,100][400,200]' }];
+        return { stdout: JSON.stringify({ children: nodes.map(attributes => ({ attributes })) }) };
+      }
+      return { stdout: 'OK' };
+    };
+    const args = ['--device', 'fake', '--minutes', '1', '--apps', 'missing,healthy,rejected', '--manifest', manifest, '--output', output];
+    const state = await main(args, { execute: mock, now: () => clock, wait: async ms => { clock += ms; } });
+    assert.equal(state.results.length, 3);
+    assert.equal(state.results[0].status, 'failed'); assert.equal(state.results[0].failures[0], 'APP_NOT_INSTALLED');
+    assert.equal(state.results[1].status, 'completed-with-failures'); assert.equal(state.results[1].summary.unexpectedRestarts, 1);
+    assert.ok(state.results[1].elapsedMs >= 60000);
+    assert.ok(state.results[1].elapsedMs < 75000);
+    assert.equal(state.results[1].summary.renderExits, null);
+    assert.equal(state.results[2].status, 'failed'); assert.equal(state.results[2].failures[0], 'LAUNCH_REJECTED');
+    assert.equal(state.events.filter(event => event.type === 'intentional-cold-start').length, 2);
+    assert.ok(state.events.some(event => event.type === 'scenario-complete' && event.scenario === 'capsule-proxy-panel'));
+    const clicks = calls.filter(call => call.args[3]?.startsWith('uitest uiInput click')).map(call => call.args[3]);
+    assert.ok(clicks.includes('uitest uiInput click 1170 1465')); assert.ok(clicks.includes('uitest uiInput click 980 1465'));
+    assert.ok(fs.existsSync(path.join(output, 'summary.csv'))); assert.ok(fs.existsSync(path.join(output, 'report.html')));
+    assert.ok(fs.existsSync(path.join(output, state.results[0].screenshot)));
+    const resumeArgs = [...args.filter((value, index) => args[index - 1] !== '--output' && value !== '--output'), '--resume', output];
+    const resumed = await main(resumeArgs, { execute: mock, now: () => clock, wait: async ms => { clock += ms; } });
+    assert.equal(resumed.results.length, 3);
+    assert.equal(resumed.events.filter(event => event.type === 'intentional-cold-start').length, 2, 'completed phases must not rerun');
+    await assert.rejects(main(args, { execute: mock }), /already contains a checkpoint/);
+    const partial = JSON.parse(fs.readFileSync(path.join(output, 'checkpoint.json'), 'utf8'));
+    const work = partial.results[1];
+    work.complete = false; work.status = 'running'; work.elapsedMs = 30000;
+    work.samples = work.samples.slice(0, 3); work.failures = []; partial.finishedAt = null;
+    fs.writeFileSync(path.join(output, 'checkpoint.json'), JSON.stringify(partial));
+    const signal = { aborted: false };
+    const interrupted = await main(resumeArgs, { execute: mock, now: () => clock, signal,
+      wait: async ms => { clock += ms; if (ms === 5000) signal.aborted = true; } });
+    assert.equal(interrupted.results[1].complete, false); assert.equal(interrupted.results[1].status, 'interrupted');
+    assert.equal(interrupted.finishedAt, null);
+    assert.ok(interrupted.results[1].elapsedMs > 30000 && interrupted.results[1].elapsedMs < 60000);
+    const finished = await main(resumeArgs, { execute: mock, now: () => clock, wait: async ms => { clock += ms; } });
+    assert.equal(finished.results[1].complete, true);
+    assert.ok(finished.results[1].elapsedMs >= 60000 && finished.results[1].elapsedMs < 75000);
+    assert.equal(finished.results[1].samples.filter(sample => sample.cycle === 4).length, 1, 'resume must continue the sample sequence');
+  });
+  await test('report displays metric bounds and escapes values', () => {
+    const state = { results: [{ app: '<example>', phase: 'reference', round: 1, status: 'completed', elapsedMs: 1000, budgetMs: 1000, samples: [], failures: [] }] };
+    writeReports(directory, state); const html = fs.readFileSync(path.join(directory, 'report.html'), 'utf8');
+    assert.ok(html.includes('&lt;example&gt;')); assert.ok(html.includes('not a historical performance baseline'));
+    assert.ok(html.includes('not display or renderer FPS')); assert.ok(html.includes('unavailable'));
+  });
+  console.log('ArkWeb stress: ' + tests + ' tests passed; no device commands executed.');
+})().catch(error => { console.error(error.stack); process.exitCode = 1; }).finally(() => fs.rmSync(directory, { recursive: true, force: true }));
