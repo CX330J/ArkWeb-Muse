@@ -187,6 +187,9 @@ const THEME_REPORT_TEMPLATE: string =
  */
 const SHEET_MOTION_CSS: string =
   '@media (prefers-reduced-motion:no-preference){' +
+  // Keep text, colors and filters out of the site's broad 500 ms transition.
+  '[data-slot="sheet-content"]{transition-property:transform,translate!important;' +
+  'transition-duration:140ms!important}' +
   '[data-slot="sheet-content"][data-state="open"],[data-slot="sheet-overlay"][data-state="open"]' +
   '{animation-duration:140ms!important;animation-delay:0ms!important}' +
   '[data-slot="sheet-content"][data-state="closed"],[data-slot="sheet-overlay"][data-state="closed"]' +
@@ -207,6 +210,26 @@ const SHEET_MOTION_CSS: string =
   // Keep the exit animation name so the site's presence handler still unmounts the old sheet.
   'body > [data-state="closed"][data-muse-sheet-retiring]' +
   '{opacity:0!important;animation-duration:1ms!important;transition:none!important}}';
+
+/** Keep the native update callback and promises; skip mobile chat snapshots
+ * that overlap live text during ArkWeb composition. */
+export const CHAT_ROUTE_TRANSITION_JS: string = [
+  '(function(){',
+  'if(window.__museChatTransitionInstalled||typeof document.startViewTransition!=="function"){return;}',
+  'window.__museChatTransitionInstalled=true;',
+  'var original=document.startViewTransition;',
+  'document.startViewTransition=function(){',
+  'var kind=document.documentElement.getAttribute("data-hatch-view-transition");',
+  'var transition=Reflect.apply(original,this,arguments);',
+  'if(kind==="hatch-mobile-push"||kind==="hatch-mobile-pop"){',
+  'transition.skipTransition();',
+  // Skipping rejects ready; updateCallbackDone and finished remain native.
+  'transition.ready.catch(function(){});',
+  '}',
+  'return transition;',
+  '};',
+  '})();'
+].join('\n');
 
 // A whole-sheet replacement such as More → Settings should land in its final
 // position. A still-mounted closing sheet can be replaced across DOM commits.
@@ -2438,6 +2461,7 @@ export function buildDefaultEnhancementScripts(): Array<ScriptItem> {
   scripts.push({ script: THEME_REPORT_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: HOVER_FIX_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: SHEET_REPLACEMENT_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
+  scripts.push({ script: CHAT_ROUTE_TRANSITION_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: SCROLL_PERF_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: WEB_NOTIFICATION_BRIDGE_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: NOTIFICATION_KEYBOARD_INTENT_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
