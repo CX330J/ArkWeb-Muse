@@ -1614,7 +1614,10 @@ export struct MuseWebHost {
    * host; the old one must not terminate or reload a detached renderer.
    */
   aboutToDisappear(): void {
-    // Iter 51: order matters. Flip BOTH flags FIRST so any callback that
+    // Dispatch document-owned receiver cleanup while the old controller is live.
+    // Background visibility changes keep the receiver alive and never use this path.
+    this.disposeSideReceivers();
+    // Iter 51: order matters. Flip BOTH flags before other teardown so any callback that
     // re-enters during teardown (engine events, pending microtasks) sees a
     // disposed host and refuses every controller call.
     this.disposed = true;
@@ -1641,6 +1644,19 @@ export struct MuseWebHost {
     }
     // Iteration 32C: a detached host must never open prewarm sockets.
     this.clearPostGatePrewarmTimer();
+  }
+
+  private disposeSideReceivers(): void {
+    if (!this.canTouchController()) { return; }
+    try {
+      this.controller.runJavaScript(
+        'if(typeof window.__museDisposeSideReceivers==="function"){window.__museDisposeSideReceivers();}')
+        .catch((): void => {
+          appLogger.warn(TAG, 'side receiver teardown request failed');
+        });
+    } catch (err) {
+      appLogger.warn(TAG, 'side receiver teardown controller unavailable');
+    }
   }
 
   /**

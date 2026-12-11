@@ -5910,6 +5910,8 @@ export class AppCoordinator {
         this.conversationReplies.awaiting(payload.profileId).length.toString());
       return;
     }
+    // Protocol completion ends the turn even when foreground/receipt display is suppressed.
+    this.conversationReplies.replyCompleted(payload);
     if (payload.cloudReceipt) {
       if (this.shouldSuppressWebNotification(payload)) { this.acknowledgeLocalReply(payload); }
       return;

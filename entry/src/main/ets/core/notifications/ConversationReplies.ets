@@ -1,6 +1,7 @@
 import { NotificationPayload, sanitizeNotificationTargetUrl } from './NotificationModels';
 
 const MAX_PENDING_REPLIES: number = 64;
+const MAX_COMPLETED_IDENTITIES: number = MAX_PENDING_REPLIES * 2;
 const PENDING_REPLY_TTL_MS: number = 24 * 60 * 60 * 1000;
 
 /** A navigation event only marks the conversation actually on screen as read. */
@@ -29,8 +30,10 @@ export interface PendingConversationTurn {
 export class ConversationReplies {
   private readonly submissions: Map<string, PendingConversationTurn> = new Map<string, PendingConversationTurn>();
   private readonly pending: Map<string, NotificationPayload> = new Map<string, NotificationPayload>();
+  private readonly completedIdentities: Map<string, number> = new Map<string, number>();
 
   submitted(profileId: string, sessionId: string, requestId: string, nowMs: number): void {
+    this.prune(nowMs);
     if (sessionId.length === 0) { return; }
     const turn: PendingConversationTurn = { profileId: profileId, sessionId: sessionId,
       requestId: requestId, sentAt: nowMs };
@@ -41,10 +44,11 @@ export class ConversationReplies {
     }
   }
 
-  awaiting(profileId: string): Array<PendingConversationTurn> {
+  awaiting(profileId: string, nowMs: number = Date.now()): Array<PendingConversationTurn> {
+    this.prune(nowMs);
     const turns: Array<PendingConversationTurn> = [];
     this.submissions.forEach((turn: PendingConversationTurn): void => {
-      if (turn.profileId === profileId && Date.now() - turn.sentAt < PENDING_REPLY_TTL_MS) { turns.push(turn); }
+      if (turn.profileId === profileId) { turns.push(turn); }
     });
     return turns;
   }
@@ -53,16 +57,38 @@ export class ConversationReplies {
     return JSON.stringify([payload.profileId, payload.sessionId, payload.messageId || payload.eventId]);
   }
 
-  remember(payload: NotificationPayload, nowMs: number = Date.now()): void {
+  /** Finish a turn independently of whether its notification will be displayed. */
+  replyCompleted(payload: NotificationPayload, nowMs: number = Date.now()): void {
     this.prune(nowMs);
-    if (payload.replyComplete === true) {
-      const awaiting: Array<PendingConversationTurn> = this.awaiting(payload.profileId);
-      const matched: PendingConversationTurn | undefined = awaiting.find((turn: PendingConversationTurn): boolean =>
-        turn.sessionId === payload.sessionId);
-      if (matched !== undefined) {
-        this.submissions.delete(JSON.stringify([matched.profileId, matched.sessionId, matched.requestId]));
-      }
+    if (payload.replyComplete !== true || payload.kind !== 'chat' || payload.sessionId.length === 0) { return; }
+    const identities: Array<string> = [];
+    if (payload.messageId.length > 0) {
+      identities.push(JSON.stringify([payload.profileId, payload.sessionId, 'message', payload.messageId]));
     }
+    if (payload.eventId.length > 0) {
+      identities.push(JSON.stringify([payload.profileId, payload.sessionId, 'event', payload.eventId]));
+    }
+    if (identities.length === 0) { return; }
+    const duplicate: boolean = identities.some((identity: string): boolean => this.completedIdentities.has(identity));
+    for (const identity of identities) {
+      this.completedIdentities.delete(identity);
+      this.completedIdentities.set(identity, nowMs);
+    }
+    while (this.completedIdentities.size > MAX_COMPLETED_IDENTITIES) {
+      const keys: Array<string> = Array.from(this.completedIdentities.keys());
+      this.completedIdentities.delete(keys[0]);
+    }
+    if (duplicate) { return; }
+    const awaiting: Array<PendingConversationTurn> = this.awaiting(payload.profileId, nowMs);
+    const matched: PendingConversationTurn | undefined = awaiting.find((turn: PendingConversationTurn): boolean =>
+      turn.sessionId === payload.sessionId);
+    if (matched !== undefined) {
+      this.submissions.delete(JSON.stringify([matched.profileId, matched.sessionId, matched.requestId]));
+    }
+  }
+
+  remember(payload: NotificationPayload, nowMs: number = Date.now()): void {
+    this.replyCompleted(payload, nowMs);
     const key: string = this.key(payload);
     const previous: NotificationPayload | undefined = this.pending.get(key);
     if (previous !== undefined && (previous.contentStage === 'replacement' ||
@@ -100,14 +126,26 @@ export class ConversationReplies {
     return viewed;
   }
 
-  clear(): void { this.pending.clear(); this.submissions.clear(); }
+  clear(): void { this.pending.clear(); this.submissions.clear(); this.completedIdentities.clear(); }
 
   private prune(nowMs: number): void {
     const expired: Array<string> = [];
     this.pending.forEach((payload: NotificationPayload, key: string): void => {
       const ageMs: number = nowMs - payload.timestamp;
-      if (ageMs < 0 || ageMs >= PENDING_REPLY_TTL_MS) { expired.push(key); }
+      if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs >= PENDING_REPLY_TTL_MS) { expired.push(key); }
     });
     for (const key of expired) { this.pending.delete(key); }
+    const expiredTurns: Array<string> = [];
+    this.submissions.forEach((turn: PendingConversationTurn, key: string): void => {
+      const ageMs: number = nowMs - turn.sentAt;
+      if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs >= PENDING_REPLY_TTL_MS) { expiredTurns.push(key); }
+    });
+    for (const key of expiredTurns) { this.submissions.delete(key); }
+    const expiredCompletions: Array<string> = [];
+    this.completedIdentities.forEach((completedAt: number, key: string): void => {
+      const ageMs: number = nowMs - completedAt;
+      if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs >= PENDING_REPLY_TTL_MS) { expiredCompletions.push(key); }
+    });
+    for (const key of expiredCompletions) { this.completedIdentities.delete(key); }
   }
 }
