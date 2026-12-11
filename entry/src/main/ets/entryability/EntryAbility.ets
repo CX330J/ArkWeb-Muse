@@ -19,10 +19,12 @@ import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want 
 import { display, KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { i18n } from '@kit.LocalizationKit';
+import { pushService } from '@kit.PushKit';
 import { CoreServices } from '../core/CoreServices';
 import { AppCoordinator } from '../app/AppCoordinator';
 import { appLogger } from '../core/logging/SafeLogger';
 import { isAllowedMuseHost } from '../core/constants/AppConfig';
+import { cloudPushSupported, getCloudPushDeliveryId } from '../core/notifications/CloudPushService';
 import {
   INSET_TOP_VP,
   INSET_BOTTOM_VP,
@@ -172,9 +174,21 @@ export default class EntryAbility extends UIAbility {
   private bottomInsetMeasured: boolean = false;
   /** True once loadContent succeeded — window APIs are safe to re-apply. */
   private contentLoaded: boolean = false;
+  private pushTokenSubscribed: boolean = false;
+  private readonly onPushTokenChanged: Callback<string> = (_token: string): void => {
+    AppCoordinator.acquireShared().refreshCloudPush(true);
+  };
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     const hasNotification: boolean = this.registerNotificationWant(want);
+    if (cloudPushSupported()) {
+      try {
+        pushService.on('tokenUpdate', this, this.onPushTokenChanged);
+        this.pushTokenSubscribed = true;
+      } catch (err) {
+        appLogger.warn(TAG, 'Push Kit token callback unavailable');
+      }
+    }
     // Iter 42B: bootstrap the PROCESS-SHARED AppCoordinator HERE, before
     // onWindowStageCreate() even runs. CoreServices (prefs + HUKS vault),
     // ProfileRepository.init(), settings, the core load and the startup proxy
@@ -319,6 +333,7 @@ export default class EntryAbility extends UIAbility {
   onForeground(): void {
     // Publish app-level foreground state for notification suppression.
     AppStorage.setOrCreate(APP_FOREGROUND_KEY, true);
+    AppCoordinator.acquireShared().onPageShow();
     // Coming back from background: the system may have re-shown the bottom
     // navigation indicator, so re-apply the adaptive system-bar chrome.
     this.reapplyWindowChrome();
@@ -328,6 +343,7 @@ export default class EntryAbility extends UIAbility {
     // The process may still be alive with the WebSocket running; the page
     // uses this flag to decide whether a new event deserves a notification.
     AppStorage.setOrCreate(APP_FOREGROUND_KEY, false);
+    AppCoordinator.acquireShared().onPageHide();
   }
 
   /**
@@ -352,6 +368,13 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    if (this.pushTokenSubscribed) {
+      try {
+        pushService.off('tokenUpdate', this.onPushTokenChanged);
+      } catch (err) {
+        appLogger.warn(TAG, 'Push Kit token callback cleanup failed');
+      }
+    }
     // Iter 42B: the REAL ability exit tears down the process-shared
     // coordinator (proxy manager listeners, traffic timer, emitter handlers,
     // background keeper) and resets the singleton, so a recreated ability
@@ -406,6 +429,11 @@ export default class EntryAbility extends UIAbility {
    * for account switching.
    */
   private registerNotificationWant(want: Want): boolean {
+    const cloudDelivery: string = getCloudPushDeliveryId(want.uri ?? '');
+    if (cloudDelivery.length > 0) {
+      AppCoordinator.acquireShared().queueCloudDelivery(cloudDelivery);
+      return true;
+    }
     const route: string = this.extractNotificationRoute(want);
     if (route.length === 0) {
       return false;

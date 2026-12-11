@@ -131,6 +131,7 @@ import {
   NOTIFY_PAYLOAD_SENTINEL
 } from '../core/notifications/NotificationModels';
 import { buildNotificationForegroundScript } from './WebNotificationContent';
+import { BLUR_NOTIFICATION_EDITOR_JS } from './WebNotificationKeyboard';
 import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
 import {
   BlanklessCommitResult,
@@ -504,6 +505,8 @@ export class MuseNotifyBridge {
   /** Parent-provided capability probes; defaults preserve legacy behavior. */
   isEnabledProvider: () => boolean = (): boolean => true;
   isForegroundProvider: () => boolean = (): boolean => true;
+  onNotificationInputIntent: () => void = (): void => {};
+  notificationKeyboardDeferred: () => boolean = (): boolean => false;
 
   notify(title: string, body: string, tag: string): void {
     this.onNotify(title, body, tag);
@@ -522,6 +525,14 @@ export class MuseNotifyBridge {
   /** Whether the host app is currently in the foreground. */
   isForeground(): boolean {
     return this.isForegroundProvider();
+  }
+
+  allowNotificationKeyboard(): void {
+    this.onNotificationInputIntent();
+  }
+
+  isNotificationKeyboardDeferred(): boolean {
+    return this.notificationKeyboardDeferred();
   }
 
   /** Cancel/withdraw a tagged notification. */
@@ -616,7 +627,7 @@ export struct MuseWebHost {
 
   /** Parent callbacks — permissions / file chooser / new window / menu UI. */
   onControllerReady?: (controller: webview.WebviewController, navigate: (url: string) => boolean,
-    resumeInitialLoad: () => void) => void;
+    resumeInitialLoad: () => void, deferNotificationKeyboard: () => void) => void;
   onLoadStateChange?: (state: WebLoadState) => void;
   onShowFileSelectorCallback?: (event: OnShowFileSelectorEvent) => boolean;
   onPermissionRequestCallback?: (event: OnPermissionRequestEvent) => void;
@@ -664,6 +675,7 @@ export struct MuseWebHost {
    */
   private gateOpenEpoch: number = 0;
   private readonly notifyBridge: MuseNotifyBridge = new MuseNotifyBridge();
+  private notificationKeyboardDeferred: boolean = false;
   /**
    * Coalesced progress-bar value (the only per-sample @State write left):
    * repaints at 0/100, on regressions and on >= 8 % steps, see
@@ -1211,6 +1223,32 @@ export struct MuseWebHost {
     }
   }
 
+  private deferNotificationKeyboard(): void {
+    this.notificationKeyboardDeferred = true;
+    this.blurNotificationEditor();
+  }
+
+  private blurNotificationEditor(): void {
+    if (this.notificationKeyboardDeferred && this.canTouchController() && isMuseOrigin(this.currentUrlSafe())) {
+      try {
+        this.controller.runJavaScript(BLUR_NOTIFICATION_EDITOR_JS).catch((): void => {
+          appLogger.debug(TAG, 'notice editor focus was already replaced');
+        });
+      } catch (err) {
+        appLogger.debug(TAG, 'notice editor focus was already replaced');
+      }
+    }
+  }
+
+  private interceptNotificationKeyboard(): WebKeyboardOptions {
+    const defer: boolean = this.notificationKeyboardDeferred && isMuseOrigin(this.navigation.requestedUrl());
+    if (defer) {
+      // Let the renderer return from its synchronous input-method callback before blurring.
+      Promise.resolve().then((): void => { this.blurNotificationEditor(); });
+    }
+    return { useSystemKeyboard: !defer };
+  }
+
   private navigateNotificationTarget(target: string): boolean {
     if (!this.proxyGateReady || !WebEgressGate.isOpen() || !this.canTouchController()) {
       return false;
@@ -1339,7 +1377,7 @@ export struct MuseWebHost {
     }
   }
 
-  private publishState(hasError: boolean, errorDescription: string, progressOnly: boolean = false): void {
+  private publishState(hasError: boolean, errorDescription: string, progressOnly: boolean = false, routeUrl: string = ''): void {
     // Iter 51: a detached host must never publish into a disposed parent
     // binding (keyed remount race), and controller reads below are gated.
     if (this.disposed) {
@@ -1348,7 +1386,7 @@ export struct MuseWebHost {
     // Progress updates change only the progress bar. Navigation, title and
     // command callbacks refresh the URL and both history buttons.
     if (!progressOnly || this.loadStateUrl.length === 0) {
-      this.loadStateUrl = this.currentUrlSafe();
+      this.loadStateUrl = routeUrl.length > 0 ? routeUrl : this.currentUrlSafe();
       this.loadStateCanGoBack = false;
       this.loadStateCanGoForward = false;
       if (this.canTouchController()) {
@@ -1585,6 +1623,8 @@ export struct MuseWebHost {
     this.notifyBridge.onCancel = (tag: string): void => {};
     this.notifyBridge.isEnabledProvider = (): boolean => false;
     this.notifyBridge.isForegroundProvider = (): boolean => true;
+    this.notifyBridge.onNotificationInputIntent = (): void => {};
+    this.notifyBridge.notificationKeyboardDeferred = (): boolean => false;
     // Iter 39: a detached host's generation must never enable a frame later.
     this.blanklessSession.invalidateOnTransition('unmount', (): void => {
     });
@@ -1829,6 +1869,7 @@ export struct MuseWebHost {
           // that resize, double-avoiding the IME and making the composer jump
           // when the keyboard popped up.
           .keyboardAvoidMode(WEB_KEYBOARD_AVOID_MODE)
+          .onInterceptKeyboardAttach((): WebKeyboardOptions => this.interceptNotificationKeyboard())
           // --- multi window ---
           .multiWindowAccess(true)
           .allowWindowOpenMethod(true)
@@ -1840,6 +1881,15 @@ export struct MuseWebHost {
               return;
             }
             this.controllerAttached = true;
+            this.notifyBridge.onNotificationInputIntent = (): void => { this.notificationKeyboardDeferred = false; };
+            this.notifyBridge.notificationKeyboardDeferred = (): boolean => this.notificationKeyboardDeferred;
+            try {
+              // A foreground transition can precede the notification Want.
+              this.controller.setSoftKeyboardBehaviorMode(
+                webview.WebSoftKeyboardBehaviorMode.DISABLE_AUTO_KEYBOARD_ON_ACTIVE);
+            } catch (err) {
+              appLogger.warn(TAG, 'Web keyboard resume policy unavailable');
+            }
             this.syncNotificationForeground();
             // Numeric-only marker (D8): the browser-side truth for the
             // incognito state actually bound to this controller. A stale
@@ -1882,7 +1932,8 @@ export struct MuseWebHost {
             }
             this.onControllerReady?.(this.controller,
               (target: string): boolean => this.navigateNotificationTarget(target),
-              (): void => { this.resumeInitialLoad(); });
+              (): void => { this.resumeInitialLoad(); },
+              (): void => { this.deferNotificationKeyboard(); });
           })
           .onConsole((event: OnConsoleEvent): boolean => {
             // [MUSE_PERF] is the in-page, numeric-only post-load probe
@@ -2003,6 +2054,11 @@ export struct MuseWebHost {
             this.lastProgress = 0;
             this.lastProgressSample = 0;
             this.publishState(false, '');
+          })
+          .onRefreshAccessedHistory((event: OnRefreshAccessedHistoryEvent): void => {
+            if (this.disposed || !event || !isMuseOrigin(event.url)) { return; }
+            this.lastRealUrl = event.url;
+            this.publishState(false, '', false, event.url);
           })
           .onPageEnd((event: OnPageEndEvent) => {
             if (this.disposed || event.url === 'about:blank' ||

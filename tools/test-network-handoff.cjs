@@ -252,6 +252,26 @@ function cellular() {
     assert.equal(manager.snapshot.networkTransitionPending, false);
     manager.stopNetworkWatcher();
   });
+  await test('failed startup never commits enabled=true; success commits after verified start', async () => {
+    for (const ok of [false, true]) {
+      const manager = new ProxyManagerImpl(log);
+      const writes = [];
+      manager.settings = {
+        getCached: () => ({ chainAdvanced: { enabled: false } }),
+        loadAll: async () => ({ mode: ProxyMode.STANDARD, chainAdvanced: { enabled: false } }),
+        saveEnabled: async value => writes.push(value)
+      };
+      manager.subs = {};
+      manager.startCore = async () => {
+        assert.deepEqual(writes, []);
+        return { ok };
+      };
+      manager.schedulePendingLifecycleDrain = () => {};
+      const result = await manager.enableForStartup();
+      assert.equal(result, ok);
+      assert.deepEqual(writes, [ok]);
+    }
+  });
   console.log('Network handoff: ' + count + ' behavior tests passed.');
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => {
   NetworkWatcher.stop();

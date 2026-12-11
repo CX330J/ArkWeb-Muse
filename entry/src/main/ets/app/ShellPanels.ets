@@ -22,6 +22,8 @@ import { normalizeLandingRoleName } from '../proxy/chain/ChainModel';
 import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
 import { US_MOBILE_DEVICE_PRESETS } from '../fingerprint/UsPersonaPresets';
 import { AccountTabView } from '../ui/accounts/AccountTabView';
+import { CloudPushPanel } from '../ui/accounts/CloudPushPanel';
+import { HuaweiAccountRow } from '../ui/accounts/HuaweiAccountRow';
 import { FingerprintDetailSheet } from '../ui/accounts/FingerprintDetailSheet';
 import { AdvancedProxyTabView } from '../ui/advanced/AdvancedProxyTabView';
 import { ControlHubSheet, HubTab } from '../ui/hub/ControlHubSheet';
@@ -39,7 +41,7 @@ import { DownloadConfirmDialog } from '../web/WebDownloadService';
 import { handleShowFileSelector } from '../web/WebFileChooser';
 import { MuseWebHost } from '../web/MuseWebHost';
 import { NotificationHostScope } from '../core/notifications/NotificationModels';
-import { MUSE_HOME_URL } from '../core/constants/AppConfig';
+import { CLOUD_SERVICES_ENABLED, MUSE_HOME_URL } from '../core/constants/AppConfig';
 import { AppCoordinator, AppUiSnapshot, buildDefaultAppUiSnapshot } from './AppCoordinator';
 import { isOAuthPopupTarget } from './CoordinatorHelpers';
 
@@ -55,11 +57,29 @@ export struct AccountTabHost {
   };
   onCloseHub: () => void = (): void => {
   };
+  onOpenSdkTokenPage: () => void = (): void => {};
+
+  @Builder
+  private renderCloudPushPanel() {
+    if (CLOUD_SERVICES_ENABLED && !this.ui.activeProfile.isIncognito) {
+      Column({ space: 8 }) {
+        HuaweiAccountRow({ isDark: this.isDark })
+        CloudPushPanel({
+          profileId: this.ui.activeProfile.id,
+          isDark: this.isDark,
+          coordinator: this.coordinator,
+          onOpenSdkTokenPage: (): void => { this.onOpenSdkTokenPage(); }
+        })
+      }
+      .width('100%')
+    }
+  }
 
   build() {
     AccountTabView({
       profiles: this.ui.profiles,
       activeProfileId: this.ui.activeProfile.id,
+      cloudPushPanel: (): void => { this.renderCloudPushPanel(); },
       auditState: this.ui.auditState,
       switchProgress: this.ui.switchProgress,
       isDark: this.isDark,
@@ -308,6 +328,7 @@ export struct ControlHubModalHost {
   };
   onManageSubscriptions: () => void = (): void => {
   };
+  onOpenSdkTokenPage: () => void = (): void => {};
 
   @State private ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
   private unsub: (() => void) | null = null;
@@ -342,7 +363,8 @@ export struct ControlHubModalHost {
       },
       onCloseHub: (): void => {
         this.onClose();
-      }
+      },
+      onOpenSdkTokenPage: (): void => { this.onOpenSdkTokenPage(); }
     })
   }
 
@@ -572,6 +594,7 @@ export struct OAuthSheetHost {
   @Prop isIncognito: boolean = false;
   @Prop isDark: boolean = false;
   @Prop popupUrl: string = '';
+  @Prop stayInApp: boolean = false;
   /** True for plain links: the sheet loads popupUrl itself on attach. */
   @Prop loadUrlOnAttach: boolean = false;
   /** Fingerprint + WebRTC-shield scripts so OAuth never sees the real device. */
@@ -589,6 +612,7 @@ export struct OAuthSheetHost {
     WebOAuthSheet({
       popupController: this.popupController,
       popupUrl: this.popupUrl,
+      stayInApp: this.stayInApp,
       loadUrlOnAttach: this.loadUrlOnAttach,
       accountUserAgent: this.fingerprint.userAgent,
       userAgentMetadata: buildArkWebUserAgentMetadata(this.fingerprint),
@@ -1021,8 +1045,8 @@ export struct MuseWebHostPanel {
           navCommandTick: this.navCommandTick,
           pendingNavCommand: this.pendingNavCommand,
           onControllerReady: (controller: webview.WebviewController, navigate: (url: string) => boolean,
-            resumeInitialLoad: () => void): void => {
-            this.coordinator?.attachController(controller, mountKey, navigate, resumeInitialLoad);
+            resumeInitialLoad: () => void, deferNotificationKeyboard: () => void): void => {
+            this.coordinator?.attachController(controller, mountKey, navigate, resumeInitialLoad, deferNotificationKeyboard);
           },
           onLoadStateChange: (state: WebLoadState): void => {
             this.onLoadStateChange(state);

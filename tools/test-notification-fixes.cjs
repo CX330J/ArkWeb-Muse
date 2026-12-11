@@ -84,10 +84,10 @@ Module._load = function (name, parent, main) {
     f.ws.frame(done('m2', { session_id: 's2', summary: 'fixture' }));
     assert.equal(f.emitted[0].url, 'https://muse.ai/chat/s2');
   });
-  await test('unknown route shape stays empty instead of inventing a target', () => {
+  await test('a reply received outside chat opens the canonical side-chat route', () => {
     const f = fixture(); f.location.href = 'https://muse.ai/library';
     f.ws.frame(done('m2', { session_id: 's2', summary: 'fixture' }));
-    assert.equal(f.emitted[0].url, '');
+    assert.equal(f.emitted[0].url, 'https://muse.ai/thread/s2');
   });
   await test('explicit invalid navigation target is dropped', () => {
     const f = fixture();

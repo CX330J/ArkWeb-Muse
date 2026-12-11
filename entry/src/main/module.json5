@@ -13,6 +13,12 @@
     "deliveryWithInstall": true,
     "installationFree": false,
     "pages": "$profile:main_pages",
+    "metadata": [
+      {
+        "name": "client_id",
+        "value": "6917624150739330829"
+      }
+    ],
     "requestPermissions": [
       {
         "name": "ohos.permission.INTERNET"
@@ -85,6 +91,18 @@
               {
                 "scheme": "https",
                 "host": "*.muse.ai"
+              }
+            ]
+          },
+          {
+            "actions": [
+              "ohos.want.action.viewData"
+            ],
+            "uris": [
+              {
+                "scheme": "musearkweb",
+                "host": "push",
+                "pathStartWith": "/"
               }
             ]
           }

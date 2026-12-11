@@ -12,12 +12,16 @@
  * bare promptAction — toasts go through UIContext.getPromptAction().
  */
 
+import { applyPendingCapsuleRestore } from '../core/backup/CapsuleBackupService';
 import { AbilityConstant, bundleManager, common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { emitter } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import { CoreServices } from '../core/CoreServices';
 import { AppNotificationService } from '../core/notifications/AppNotificationService';
+import { CloudPushService, CloudPushView, OpenCloudPushLink } from '../core/notifications/CloudPushService';
+import { PushHandledReply, claimableReplyForPayload, handledReplyForPayload, publishClaimedReply,
+  PUSH_PRESENCE_INTERVAL_MS } from '../core/notifications/PushPresenceModels';
 import {
   APP_FOREGROUND_KEY,
   NotificationPayload,
@@ -29,10 +33,12 @@ import {
   isCurrentNotificationHost,
   parseBridgePayload,
   parseNotificationRoute,
+  serializeNotificationRoute,
   resolveNotificationThrottleTag,
   sanitizeNotificationTargetUrl,
   titleUnreadMarker
 } from '../core/notifications/NotificationModels';
+import { ConversationReplies, isViewingReplySession, notificationSessionFromUrl } from '../core/notifications/ConversationReplies';
 import { BackgroundKeeper } from '../proxy/core/BackgroundKeeper';
 import {
   COOKIE_JAR_EPOCH,
@@ -43,6 +49,7 @@ import {
   LAST_PROXY_MODE,
   LAST_PROXY_NETWORK_KEY,
   LAST_SESSION_INCOGNITO,
+  NOTIFICATION_OPEN_TICK,
   STAGE_STARTED_AT_MS,
   UPDATE_DISMISSED_TAG,
   UPDATE_LAST_CHECKED_AT,
@@ -283,6 +290,9 @@ import {
 } from './CoordinatorHelpers';
 
 const TAG: string = 'AppCoordinator';
+const PUSH_RECEIVER_PROBE_TIMEOUT_MS: number = 4000;
+const CLOUD_LINK_MAX_ATTEMPTS: number = 3;
+const CLOUD_LINK_RETRY_DELAY_MS: number = 3000;
 /** Download UI emitter ids (owned by WebDownloadService; string constants). */
 const DOWNLOAD_PROGRESS_EVENT: string = 'webDownloadProgress';
 const DOWNLOAD_STATE_EVENT: string = 'webDownloadState';
@@ -922,6 +932,7 @@ interface NotificationNavigationHost {
   mountKey: string;
   navigate: (url: string) => boolean;
   resumeInitialLoad: () => void;
+  deferNotificationKeyboard: () => void;
 }
 
 export class AppCoordinator {
@@ -1000,6 +1011,10 @@ export class AppCoordinator {
     new ProxyLifecycleQueue((): boolean => this.proxyManager.isBusy());
   private readonly permissionCoordinator: WebPermissionCoordinator = new WebPermissionCoordinator();
   private readonly notificationService: AppNotificationService = new AppNotificationService();
+  private readonly cloudPush: CloudPushService = new CloudPushService();
+  private pushPresenceTimerId: number = -1;
+  private pushPresenceProbeInFlight: boolean = false;
+  private pushReceiverWebReady: boolean = false;
   private downloadCoordinator: WebDownloadCoordinator | null = null;
   private controller: webview.WebviewController | null = null;
 
@@ -1046,6 +1061,10 @@ export class AppCoordinator {
   private pendingRouteUrl: string = '';
   private pendingGateUrl: string = '';
   private pendingNotificationRoute: NotificationRoute | null = null;
+  private pendingCloudDeliveryId: string = '';
+  private resolvingCloudDelivery: boolean = false;
+  private cloudLinkRetryTimerId: number = -1;
+  private cloudLinkRetryCount: number = 0;
   private switchingForNotification: boolean = false;
   private notificationNavigationHost: NotificationNavigationHost | null = null;
   private downloadEventsBound: boolean = false;
@@ -1080,6 +1099,9 @@ export class AppCoordinator {
   /** Process-wide sink; EntryAbility forwards every onMemoryLevel here. */
   private static memoryLevelSink: ((level: AbilityConstant.MemoryLevel) => void) | null = null;
 
+  private readonly conversationReplies: ConversationReplies = new ConversationReplies();
+  private notificationRetryTimer: number = -1;
+  private notificationRetryAttempt: number = 0;
   private readonly notificationThrottle: NotificationThrottle = new NotificationThrottle();
   private readonly notificationDelivery: NotificationDeliveryQueue =
     new NotificationDeliveryQueue(this.notificationThrottle);
@@ -1403,6 +1425,8 @@ export class AppCoordinator {
     try {
       const initStartMs: number = Date.now();
       await CoreServices.init(context);
+      await applyPendingCapsuleRestore(context);
+      this.cloudPush.configure(context);
       const coreDoneMs: number = Date.now();
       const logger: ILogger = CoreServices.logger;
       const prefs: IPreferencesStore = CoreServices.prefs;
@@ -1546,6 +1570,7 @@ export class AppCoordinator {
       this.publish();
     }
     this.resumeWebNavigation();
+    this.refreshCloudPush(true);
   }
 
   /**
@@ -1962,6 +1987,12 @@ export class AppCoordinator {
       // On the same network / automation off / a generic default action, the
       // mode the user last exited in wins (no random STANDARD <-> CHAINED
       // flipping on every launch).
+      if (decision.matched && decision.action === NetworkAutoAction.DISABLE_PROXY &&
+        !settings.chainAdvanced.enabled && this.subscriptions.length === 0) {
+        this.proxyRequired = false;
+        this.targetMode = ProxyMode.DIRECT;
+        return;
+      }
       const automationOverridesLastExit: boolean = shouldAutomationOverrideLastExit(
         this.lastExitMode, true, decision.matched, this.lastExitNetworkKey,
         this.networkEnv.networkKey);
@@ -2300,7 +2331,11 @@ export class AppCoordinator {
   }
 
   hasReservedWebNavigation(): boolean {
-    return this.pendingNotificationRoute !== null || this.pendingGateUrl.length > 0;
+    return this.hasPendingNotificationOpen() || this.pendingGateUrl.length > 0;
+  }
+
+  hasPendingNotificationOpen(): boolean {
+    return this.pendingNotificationRoute !== null || this.pendingCloudDeliveryId.length > 0;
   }
 
   /** The active host calls this after it attaches or observes an open network gate. */
@@ -2310,6 +2345,15 @@ export class AppCoordinator {
     }
     if (this.pendingNotificationRoute !== null) {
       this.advanceNotificationRoute(this.pendingNotificationRoute);
+      return;
+    }
+    if (this.pendingCloudDeliveryId.length > 0) {
+      if (!this.resolvingCloudDelivery && this.cloudLinkRetryTimerId === -1 &&
+        this.cloudLinkRetryCount < CLOUD_LINK_MAX_ATTEMPTS) {
+        this.resolveCloudDelivery(this.pendingCloudDeliveryId).catch((): void => {
+          CoreServices.logger.warn(TAG, 'cloud notification resolution failed');
+        });
+      }
       return;
     }
     const host: NotificationNavigationHost | null = this.getLiveNotificationHost();
@@ -2606,6 +2650,10 @@ export class AppCoordinator {
    * auditable.
    */
   private remountWebHost(): void {
+    this.pushReceiverWebReady = false;
+    this.cloudPush.setLocalReceiver('', false).catch((): void => {
+      CoreServices.logger.warn(TAG, 'local push presence release deferred');
+    });
     // Iter 16D: a remount is a NEW web session — cancel any pending idle
     // prefetch timer and allow exactly one fresh post-load pass per mount.
     this.clearIdlePrefetch();
@@ -3119,6 +3167,7 @@ export class AppCoordinator {
     this.switching = true;
     try {
       const current: MuseAccountProfile = this.activeProfile;
+      await this.cloudPush.parkProfile(current.id);
       // Iter 44B: snapshot whether the OUTGOING profile's Muse page actually
       // completed a load, so its capture can be rejected as a suspect empty
       // vault overwrite when the page never loaded.
@@ -3218,6 +3267,7 @@ export class AppCoordinator {
       this.switching = false;
       this.publish();
       this.resumeWebNavigation();
+      this.refreshCloudPush();
     }
   }
 
@@ -3245,6 +3295,7 @@ export class AppCoordinator {
     this.switching = true;
     try {
       const current: MuseAccountProfile = this.activeProfile;
+      await this.cloudPush.parkProfile(current.id);
       // Iter 44B: same suspect-capture guard as switchProfile().
       const outgoingMuseLoaded: boolean = this.museLoadCompleted;
       // Iter 39 transition boundary BEFORE the sandbox wipe: the dirty cookie
@@ -3299,6 +3350,7 @@ export class AppCoordinator {
       this.switching = false;
       this.publish();
       this.resumeWebNavigation();
+      this.refreshCloudPush();
     }
   }
 
@@ -3392,6 +3444,9 @@ export class AppCoordinator {
     if (repo === null) {
       return;
     }
+    if (!await this.revokeCloudPushForSession(profileId)) {
+      return;
+    }
     const isActive: boolean = this.activeProfile.id === profileId;
     const isolator: SessionIsolator | null = this.isolator;
     // Iter 39: clearing the ACTIVE session mutates the live jar — persist the
@@ -3442,6 +3497,9 @@ export class AppCoordinator {
     }
     if (this.profiles.length <= 1) {
       this.toast('至少保留一个账号');
+      return;
+    }
+    if (!await this.revokeCloudPushForSession(profileId)) {
       return;
     }
     const deletingActive: boolean = this.activeProfile.id === profileId;
@@ -3553,7 +3611,9 @@ export class AppCoordinator {
       const runtimeMode: ProxyMode = this.proxyManager.getSnapshot().mode;
       const effectiveMode: ProxyMode = runtimeMode === ProxyMode.DIRECT
         ? this.targetMode : runtimeMode;
-      await this.persistLastProxyMode(serializeLastProxyMode(effectiveMode));
+      if (outcome.ok) {
+        await this.persistLastProxyMode(serializeLastProxyMode(effectiveMode));
+      }
       this.refreshProxyData();
       this.syncProxyRequirementFromRuntime();
       this.refreshGateView();
@@ -5429,14 +5489,17 @@ export class AppCoordinator {
   // --------------------------------------------------------------------------
 
   attachController(controller: webview.WebviewController, mountKey: string,
-    navigate: (url: string) => boolean, resumeInitialLoad: () => void): void {
+    navigate: (url: string) => boolean, resumeInitialLoad: () => void, deferNotificationKeyboard: () => void): void {
     if (this.disposed || mountKey !== this.webMountKey) {
       return;
     }
     const host: NotificationNavigationHost = { mountKey: mountKey, navigate: navigate,
-      resumeInitialLoad: resumeInitialLoad };
+      resumeInitialLoad: resumeInitialLoad, deferNotificationKeyboard: deferNotificationKeyboard };
     this.notificationNavigationHost = host;
     this.controller = controller;
+    if (this.hasPendingNotificationOpen()) {
+      host.deferNotificationKeyboard();
+    }
     // Iter 39: monotonic ATTACH anchor for the cold-start timeline.
     this.startupTimeline.mark(StartupPhase.ATTACH, Date.now());
     // New document: the title baseline restarts with the 1500 ms grace.
@@ -5476,6 +5539,17 @@ export class AppCoordinator {
 
   noteWebLoadState(state: WebLoadState): void {
     this.currentUrl = state.currentUrl;
+    if (this.isAppForeground() && !state.isLoading) { this.markVisibleConversationRead(); }
+    const receiverReady: boolean = !state.isLoading && !state.hasError && isMuseOrigin(state.currentUrl);
+    if (receiverReady !== this.pushReceiverWebReady) {
+      this.pushReceiverWebReady = receiverReady;
+      this.pollLocalPushReceiver();
+    }
+    if (receiverReady && !this.switching && !this.activeProfile.isIncognito) {
+      this.cloudPush.trackConversation(this.activeProfile.id, state.currentUrl).catch((): void => {
+        CoreServices.logger.warn(TAG, 'cloud conversation route update deferred');
+      });
+    }
     // Iter 44B: a clean Muse page end proves this profile's session actually
     // loaded, so a later capture is trustworthy. Guarded by `switching` so a
     // late event from the OUTGOING host can never certify the INCOMING one.
@@ -5608,6 +5682,67 @@ export class AppCoordinator {
   // notifications (Phase A)
   // --------------------------------------------------------------------------
 
+  /** Check the actual renderer/socket in background too; process liveness alone is insufficient. */
+  private pollLocalPushReceiver(): void {
+    if (this.disposed || this.pushPresenceProbeInFlight || !this.cloudPush.isConfigured()) { return; }
+    if (this.pushPresenceTimerId === -1) {
+      this.pushPresenceTimerId = setInterval((): void => { this.pollLocalPushReceiver(); },
+        PUSH_PRESENCE_INTERVAL_MS);
+    }
+    this.pushPresenceProbeInFlight = true;
+    this.updateLocalPushReceiver().catch((): void => {
+      CoreServices.logger.warn(TAG, 'local push presence update deferred');
+    }).finally((): void => { this.pushPresenceProbeInFlight = false; });
+  }
+
+  private async updateLocalPushReceiver(): Promise<void> {
+    const profileId: string = this.activeProfile.id;
+    const mountKey: string = this.webMountKey;
+    const controller: webview.WebviewController | null = this.controller;
+    if (this.initialized && !this.switching && !this.activeProfile.isIncognito) {
+      await this.cloudPush.refreshStatus(profileId);
+    }
+    if (this.disposed || this.activeProfile.id !== profileId || this.webMountKey !== mountKey) { return; }
+    if (!this.initialized || this.switching || this.activeProfile.isIncognito ||
+      !this.proxyGateReady || !this.pushReceiverWebReady || this.getLiveNotificationHost() === null ||
+      controller === null || !this.notificationService.isPermissionEnabled()) {
+      await this.cloudPush.setLocalReceiver('', false);
+      return;
+    }
+    let deadlineId: number = -1;
+    let result: string = '0';
+    try {
+      const deadline: Promise<string> = new Promise<string>((resolve): void => {
+        deadlineId = setTimeout((): void => { resolve('0'); }, PUSH_RECEIVER_PROBE_TIMEOUT_MS);
+      });
+      result = await Promise.race([controller.runJavaScript(
+        'typeof window.__musePushReceiverReady==="function"?window.__musePushReceiverReady():0'), deadline]);
+    } catch (err) {
+      result = '0';
+    } finally {
+      if (deadlineId !== -1) { clearTimeout(deadlineId); }
+    }
+    if (this.disposed || this.switching || this.activeProfile.id !== profileId ||
+      this.webMountKey !== mountKey || this.controller !== controller) { return; }
+    await this.cloudPush.setLocalReceiver(profileId, result === '1' && this.pushReceiverWebReady && this.proxyGateReady);
+    await this.cloudPush.trackConversation(profileId, this.currentUrl);
+  }
+
+  private acknowledgeLocalReply(payload: NotificationPayload): void {
+    const handled: PushHandledReply | null = handledReplyForPayload(payload);
+    if (handled === null) { return; }
+    this.cloudPush.acknowledgeReply(payload.profileId, handled).catch((): void => {
+      // Kept in the bounded receipt queue and retried by the next presence tick.
+      CoreServices.logger.warn(TAG, 'local reply receipt queued for retry');
+    });
+    if (payload.url.length > 0) {
+      this.cloudPush.trackConversation(payload.profileId, payload.url, payload.sessionId).catch((): void => {
+        CoreServices.logger.warn(TAG, 'cloud conversation route update deferred');
+      });
+    }
+    this.pollLocalPushReceiver();
+  }
+
   /**
    * Deferred notification permission UX. Called from Index.onPageShow();
    * the service persists that the user answered so we never nag, while a
@@ -5681,12 +5816,34 @@ export class AppCoordinator {
       (): boolean => this.isCurrentNotificationScope(scope)
         && !this.shouldSuppressWebNotification(payload),
       async (candidate: NotificationPayload): Promise<boolean> => {
-        const published: boolean = await this.notificationService.publishPayload(context, candidate);
+        const claimable: PushHandledReply | null = claimableReplyForPayload(candidate);
+        if (candidate.kind === 'chat' && claimable === null &&
+          !await this.cloudPush.shouldPublishUnidentifiedReply(candidate.profileId)) {
+          // A title or a legacy tag cannot identify the cloud reply to reserve/acknowledge.
+          return false;
+        }
+        const publish = (): Promise<boolean> => this.notificationService.publishPayload(context, candidate);
+        const current = (): boolean => {
+          if (!this.isCurrentNotificationScope(scope)) { return false; }
+          if (this.shouldSuppressWebNotification(candidate)) {
+            this.acknowledgeLocalReply(candidate);
+            return false;
+          }
+          return true;
+        };
+        const published: boolean = claimable === null ? (current() ? await publish() : false) : await publishClaimedReply(
+          (): Promise<boolean> => this.cloudPush.claimLocalReply(candidate.profileId, claimable), current, publish,
+          (): Promise<void> => this.cloudPush.releaseLocalReply(candidate.profileId, claimable));
         CoreServices.logger.info(TAG, 'notify delivery source=' + candidate.source
           + ' chars=' + candidate.body.length.toString() + ' ok=' + (published ? '1' : '0'));
-        if (published && (!this.isCurrentNotificationScope(scope) || this.isAppForeground())) {
+        if (published && (!this.isCurrentNotificationScope(scope) || this.shouldSuppressWebNotification(candidate))) {
           await this.notificationService.cancelByTag(candidate.profileId, candidate.sessionId);
+          if (this.isCurrentNotificationScope(scope)) { this.acknowledgeLocalReply(candidate); }
           return false;
+        }
+        if (published) {
+          this.conversationReplies.complete(candidate);
+          this.acknowledgeLocalReply(candidate);
         }
         return published;
       }).catch((): void => {
@@ -5699,10 +5856,33 @@ export class AppCoordinator {
    * notifications while the user is already viewing the app.
    */
   private shouldSuppressWebNotification(payload: NotificationPayload): boolean {
-    if (!this.isAppForeground()) {
-      return false;
+    return this.isAppForeground() && payload.profileId === this.activeProfile.id &&
+      (payload.kind !== 'chat' || isViewingReplySession(this.currentUrl, payload.sessionId));
+  }
+
+  private flushPendingReplies(): void {
+    if (this.disposed || this.switching || this.isAppForeground()) { return; }
+    const scope: NotificationHostScope = new NotificationHostScope(this.activeProfile.id, this.webMountKey);
+    const replies: Array<NotificationPayload> = this.conversationReplies.forProfile(this.activeProfile.id);
+    for (const reply of replies) { this.queueWebNotification(reply, resolveNotificationThrottleTag(reply, ''), scope); }
+    if (replies.length > 0 && this.notificationRetryTimer < 0 && this.notificationRetryAttempt < 3) {
+      const delays: Array<number> = [1500, 6000, 15000];
+      this.notificationRetryTimer = setTimeout((): void => {
+        this.notificationRetryTimer = -1;
+        this.flushPendingReplies();
+      }, delays[this.notificationRetryAttempt++]);
     }
-    return payload.profileId.length === 0 || payload.profileId === this.activeProfile.id;
+  }
+
+  private markVisibleConversationRead(): void {
+    const viewed: Array<NotificationPayload> = this.conversationReplies.viewed(this.activeProfile.id, this.currentUrl);
+    for (const reply of viewed) { this.acknowledgeLocalReply(reply); }
+    const sessionId: string = notificationSessionFromUrl(this.currentUrl);
+    if (sessionId.length > 0) {
+      this.notificationService.cancelByTag(this.activeProfile.id, sessionId).catch((): void => {
+        CoreServices.logger.warn(TAG, 'visible conversation notification cleanup deferred');
+      });
+    }
   }
 
   /**
@@ -5724,7 +5904,18 @@ export class AppCoordinator {
     // suppress the foreground notification or misroute it to another account's
     // group/badge, so the live active profile is authoritative.
     payload.profileId = this.activeProfile.id;
+    if (payload.replyPending) {
+      this.conversationReplies.submitted(payload.profileId, payload.sessionId, payload.eventId, Date.now());
+      CoreServices.logger.info(TAG, 'reply lifecycle submitted pending=' +
+        this.conversationReplies.awaiting(payload.profileId).length.toString());
+      return;
+    }
+    if (payload.cloudReceipt) {
+      if (this.shouldSuppressWebNotification(payload)) { this.acknowledgeLocalReply(payload); }
+      return;
+    }
     if (this.shouldSuppressWebNotification(payload)) {
+      this.acknowledgeLocalReply(payload);
       return;
     }
     // P1-1 (audit-2): brand-only title noise is dropped BEFORE the throttle so
@@ -5735,8 +5926,10 @@ export class AppCoordinator {
     // P1-1 (audit-2): throttle on the REAL tag. The structured-payload
     // transport marker ('__payload__') is not a tag — using it as the key put
     // every structured event of every session into one shared cooldown.
-    const throttleTag: string = resolveNotificationThrottleTag(payload, tag);
-    this.queueWebNotification(payload, throttleTag, scope);
+    this.conversationReplies.remember(payload);
+    if (this.isAppForeground()) { return; }
+    this.notificationRetryAttempt = 0;
+    this.flushPendingReplies();
   }
 
   /**
@@ -5801,11 +5994,13 @@ export class AppCoordinator {
   }
 
   /** Register the tap before the shell can issue its default first load. */
-  queueNotificationRoute(routeJson: string): void {
+  queueNotificationRoute(routeJson: string, fromCloud: boolean = false): void {
     const route: NotificationRoute | null = parseNotificationRoute(routeJson);
     if (route === null) {
       return;
     }
+    this.pendingCloudDeliveryId = '';
+    this.clearCloudLinkRetry();
     const pending: NotificationRoute | null = this.pendingNotificationRoute;
     if (pending !== null && pending.profileId === route.profileId &&
       pending.sessionId === route.sessionId && pending.url === route.url) {
@@ -5815,7 +6010,157 @@ export class AppCoordinator {
     this.pendingRouteUrl = '';
     this.pendingGateUrl = '';
     this.pendingNotificationRoute = route;
+    if (!fromCloud) {
+      this.prepareNotificationPresentation();
+    }
     this.resumeWebNavigation();
+  }
+
+  queueCloudDelivery(deliveryId: string): void {
+    if (this.pendingCloudDeliveryId === deliveryId) {
+      if (!this.resolvingCloudDelivery && this.cloudLinkRetryCount >= CLOUD_LINK_MAX_ATTEMPTS) {
+        this.clearCloudLinkRetry();
+        this.resumeWebNavigation();
+      }
+      return;
+    }
+    this.pendingNotificationRoute = null;
+    this.pendingUrl = '';
+    this.pendingRouteUrl = '';
+    this.pendingGateUrl = '';
+    this.pendingCloudDeliveryId = deliveryId;
+    this.clearCloudLinkRetry();
+    this.prepareNotificationPresentation();
+    this.resumeWebNavigation();
+  }
+
+  private prepareNotificationPresentation(): void {
+    this.getLiveNotificationHost()?.deferNotificationKeyboard();
+    const tick: number = AppStorage.get<number>(NOTIFICATION_OPEN_TICK) ?? 0;
+    AppStorage.setOrCreate(NOTIFICATION_OPEN_TICK, tick + 1);
+  }
+
+  private clearCloudLinkRetry(): void {
+    if (this.cloudLinkRetryTimerId !== -1) {
+      clearTimeout(this.cloudLinkRetryTimerId);
+      this.cloudLinkRetryTimerId = -1;
+    }
+    this.cloudLinkRetryCount = 0;
+  }
+
+  private async resolveCloudDelivery(deliveryId: string): Promise<void> {
+    this.resolvingCloudDelivery = true;
+    let link: OpenCloudPushLink | null = null;
+    let failed: boolean = false;
+    try {
+      const activeId: string = this.activeProfile.id;
+      const candidates: Array<string> = [activeId];
+      this.profiles.forEach((profile: MuseAccountProfile): void => {
+        if (profile.id !== activeId && !profile.isIncognito) {
+          candidates.push(profile.id);
+        }
+      });
+      link = await this.cloudPush.openLink(deliveryId, candidates);
+    } catch (err) {
+      failed = true;
+      CoreServices.logger.warn(TAG, 'could not open cloud notification link');
+    } finally {
+      this.resolvingCloudDelivery = false;
+    }
+    if (this.disposed || this.pendingCloudDeliveryId !== deliveryId) {
+      this.resumeWebNavigation();
+      return;
+    }
+    if (failed) {
+      // Keep the intended conversation across a cold-start network/proxy outage.
+      // After three short retries, the next foreground starts another attempt.
+      this.cloudLinkRetryCount++;
+      if (this.cloudLinkRetryCount < CLOUD_LINK_MAX_ATTEMPTS) {
+        this.cloudLinkRetryTimerId = setTimeout((): void => {
+          this.cloudLinkRetryTimerId = -1;
+          this.resumeWebNavigation();
+        }, CLOUD_LINK_RETRY_DELAY_MS);
+      } else {
+        this.toast('连接恢复后将打开这条推送，返回应用可重试');
+        this.getLiveNotificationHost()?.resumeInitialLoad();
+      }
+      return;
+    }
+    this.pendingCloudDeliveryId = '';
+    this.clearCloudLinkRetry();
+    if (link !== null && !link.test) {
+      const route: NotificationRoute = { profileId: link.profileId, sessionId: link.sessionId,
+        url: link.url, notificationId: 0, action: 'open' };
+      this.queueNotificationRoute(serializeNotificationRoute(route), true);
+    } else {
+      this.toast(link !== null ? '已收到华为测试通知' : '推送链接暂不可用或已失效');
+      this.getLiveNotificationHost()?.resumeInitialLoad();
+      this.refreshCloudPush();
+    }
+  }
+
+  cloudPushView(profileId: string): Promise<CloudPushView> {
+    return this.cloudPush.view(profileId);
+  }
+
+  refreshCloudPushStatus(profileId: string): Promise<CloudPushView> {
+    return this.cloudPush.refreshStatus(profileId);
+  }
+
+  async enableCloudPush(profileId: string, code: string, preview: boolean): Promise<void> {
+    const context: common.UIAbilityContext | null = this.context;
+    if (context === null || this.switching || this.activeProfile.id !== profileId || this.activeProfile.isIncognito) {
+      throw new Error('请在当前普通账号中开通后台推送');
+    }
+    await this.cloudPush.enable(context, profileId, code, preview);
+    this.pollLocalPushReceiver();
+  }
+
+  async disableCloudPush(profileId: string): Promise<void> {
+    await this.cloudPush.disable(profileId);
+  }
+
+  async saveCloudPushMuseSdkToken(profileId: string, token: string): Promise<void> {
+    if (!this.initialized || this.switching || this.activeProfile.id !== profileId || this.activeProfile.isIncognito) {
+      throw new Error('请在当前 Muse 账号保存令牌');
+    }
+    await this.cloudPush.saveMuseSdkToken(profileId, token);
+  }
+
+  async clearCloudPushMuseSdkToken(profileId: string): Promise<void> {
+    if (!this.initialized || this.switching || this.activeProfile.id !== profileId || this.activeProfile.isIncognito) {
+      throw new Error('请在当前 Muse 账号移除令牌');
+    }
+    await this.cloudPush.clearMuseSdkToken(profileId);
+  }
+
+  async openCloudPushAuthorization(profileId: string): Promise<void> {
+    const state: CloudPushView = await this.cloudPush.view(profileId);
+    const context: common.UIAbilityContext | null = this.context;
+    if (context !== null && state.authorizationUrl.length > 0 && profileId === this.activeProfile.id) {
+      await context.openLink(state.authorizationUrl);
+    }
+  }
+
+  refreshCloudPush(refreshToken: boolean = false): void {
+    if (!this.initialized || !this.cloudPush.isConfigured() || this.hasPendingNotificationOpen() ||
+      this.switching || this.activeProfile.isIncognito) {
+      return;
+    }
+    this.cloudPush.restoreProfile(this.activeProfile.id, refreshToken).catch((): void => {
+      CoreServices.logger.warn(TAG, 'cloud push registration refresh deferred');
+    }).finally((): void => { this.pollLocalPushReceiver(); });
+  }
+
+  private async revokeCloudPushForSession(profileId: string): Promise<boolean> {
+    try {
+      await this.cloudPush.disable(profileId, true);
+      await this.cloudPush.clearMuseSdkToken(profileId);
+      return true;
+    } catch (err) {
+      this.toast('暂时无法撤销此账号的远程推送，请连接网络后重试');
+      return false;
+    }
   }
 
   private advanceNotificationRoute(route: NotificationRoute): void {
@@ -5844,11 +6189,12 @@ export class AppCoordinator {
       }
       this.releaseNotificationRoute(route, false);
     }
+    this.refreshCloudPush();
     const context: common.UIAbilityContext | null = this.context;
     if (context !== null) {
-      this.notificationService.clearProfileNotifications(resolution.targetProfileId)
+      this.notificationService.cancelByTag(resolution.targetProfileId, route.sessionId)
         .catch((): void => {
-          CoreServices.logger.warn(TAG, 'could not clear opened profile notifications');
+          CoreServices.logger.warn(TAG, 'could not clear opened conversation notification');
         });
     }
   }
@@ -6309,6 +6655,12 @@ export class AppCoordinator {
 
   onPageShow(): void {
     this.pageVisible = true;
+    if (this.pendingCloudDeliveryId.length > 0 && this.cloudLinkRetryCount >= CLOUD_LINK_MAX_ATTEMPTS) {
+      this.clearCloudLinkRetry();
+      this.resumeWebNavigation();
+    }
+    this.refreshCloudPush(true);
+    this.pollLocalPushReceiver();
     // Foreground cadence: 20 s sticky heartbeat (snappy failover).
     this.proxyManager.setAppForeground(true);
     this.refreshProxyData();
@@ -6318,14 +6670,8 @@ export class AppCoordinator {
     // A DATA_TRANSFER task acquired in onPageHide() is only still legitimate
     // for a running proxy or an in-flight download.
     this.releaseKeeperIfIdle();
-    // The user is looking at the app again: drop this profile's shade
-    // entries and reset the badge.
-    const context: common.UIAbilityContext | null = this.context;
-    if (context !== null) {
-      this.notificationService.clearProfileNotifications(this.activeProfile.id)
-        .catch((): void => {
-        });
-    }
+    // Opening the main chat does not read a side chat.
+    this.markVisibleConversationRead();
     this.publish();
     // Foreground self-heal: revive a kernel frozen by an overnight background
     // freeze, then let the 30-minute-throttled updater refresh stale
@@ -6367,6 +6713,9 @@ export class AppCoordinator {
 
   onPageHide(): void {
     this.pageVisible = false;
+    this.notificationRetryAttempt = 0;
+    this.flushPendingReplies();
+    this.pollLocalPushReceiver();
     // Iter 54: a backgrounded app stops the DIRECT standby pre-warm at once
     // (no probe traffic while hidden; the 60 s standby idle timer then tears
     // the probe-only kernel down).
@@ -6471,7 +6820,18 @@ export class AppCoordinator {
    * that keep publishing into a dead coordinator.
    */
   dispose(): void {
+    if (this.notificationRetryTimer >= 0) { clearTimeout(this.notificationRetryTimer); }
+    this.notificationRetryTimer = -1;
+    this.conversationReplies.clear();
     this.disposed = true;
+    this.clearCloudLinkRetry();
+    if (this.pushPresenceTimerId !== -1) {
+      clearInterval(this.pushPresenceTimerId);
+      this.pushPresenceTimerId = -1;
+    }
+    this.cloudPush.setLocalReceiver('', false).catch((): void => {
+      CoreServices.logger.warn(TAG, 'local push presence release deferred');
+    });
     // A silent update check must never fire after teardown.
     this.clearUpdateCheckTimer();
     // No DIRECT standby pre-warm may outlive the coordinator either.
@@ -6603,6 +6963,7 @@ export class AppCoordinator {
       gateReady: this.proxyGateReady,
       gateStatusText: this.proxyGateStatusText,
       gateError: this.proxyGateError,
+      screeningPhase: this.screeningProgress.phase,
       proxyRequired: this.proxyRequired,
       autoSelecting: this.autoSelecting,
       batchTesting: this.batchTesting,
@@ -6621,6 +6982,7 @@ export class AppCoordinator {
       gateReady: snap.proxyGateReady,
       gateStatusText: snap.proxyGateStatusText,
       gateError: snap.proxyGateError,
+      screeningPhase: snap.screeningProgress.phase,
       proxyRequired: snap.proxyRequired,
       autoSelecting: snap.autoSelecting,
       batchTesting: snap.batchTesting,

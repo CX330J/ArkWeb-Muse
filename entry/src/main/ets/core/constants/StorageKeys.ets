@@ -31,6 +31,9 @@ export const SCREEN_HEIGHT_VP: string = 'core.screen.heightVp';
  */
 export const IME_HEIGHT_VP: string = 'muse_ime_height_vp';
 
+/** A notification is opening a conversation over any visible shell panel. */
+export const NOTIFICATION_OPEN_TICK: string = 'muse_notification_open_tick';
+
 // ==================== Preferences: edge pill docking ====================
 //
 // Persisted through PreferencesStore (NOT AppStorage) by AppCoordinator, so

@@ -10,6 +10,10 @@ const HTTPS_PREFIX: string = 'https://';
 
 /** Primary home page loaded by the web host. */
 export const MUSE_HOME_URL: string = 'https://muse.ai';
+export const MUSE_SDK_TOKENS_URL: string = 'https://gadgets.muse.ai/settings/sdk-tokens';
+
+/** Huawei account and remote push are paused for the current client release. */
+export const CLOUD_SERVICES_ENABLED: boolean = false;
 
 /** hilog service domain for the whole app ('MU' = 0x4D55). */
 export const APP_LOG_DOMAIN: number = 0x4D55;

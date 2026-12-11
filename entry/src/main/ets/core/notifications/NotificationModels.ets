@@ -49,6 +49,11 @@ export interface NotificationPayload {
   /** Agent identity name, independent of the conversation/page title. */
   agentName?: string;
   contentStage?: NotificationContentStage;
+  /** Protocol completion observed while visible; a receipt, never a shade notification. */
+  replyPending?: boolean;
+  cloudReceipt?: boolean;
+  /** The protocol says the reply is ready, independently of preview display rank. */
+  replyComplete?: boolean;
   /** Native-only publication metadata. Page-provided values are ignored. */
   isUpdate?: boolean;
   publicationId?: string;
@@ -276,6 +281,7 @@ const SAFE_TARGET_QUERY_KEYS: Array<string> = [
   'session', 'session_id',
   'conversation', 'conversation_id',
   'chat', 'chat_id',
+  'sessionid', 'threadid', 'conversationid', 'chatid',
   'task', 'task_id',
   'message', 'message_id',
   'muse_profile', 'muse_session', 'muse_task'
@@ -517,9 +523,22 @@ function readOptionalNonce(value: number | undefined): number | undefined {
  * muse.ai URL therefore produce different JSON, so EntryAbility.onNewWant's
  * "previous route !== new route" guard can never swallow the second tap.
  */
+/** Repair older notifications that attached the main page to a side-chat id. */
+export function notificationConversationTarget(rawUrl: string, sessionId: string): string {
+  const safe: string = sanitizeNotificationTargetUrl(rawUrl);
+  if (safe.length === 0 || sessionId === 'page-title' || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) {
+    return safe;
+  }
+  const root: RegExpMatchArray | null = safe.match(/^(https:\/\/[^/?#]+)\/(?:chat\/?|thread\/?)?(?:[?#].*)?$/);
+  if (root !== null && !/[?&](?:session_id|thread_id|conversation_id|chat_id|session|thread|conversation|chat)=/.test(safe)) {
+    return root[1] + '/thread/' + encodeURIComponent(sessionId);
+  }
+  return safe.replace(/(\/(?:chats?|threads?)\/)[^/?#]+/, '$1' + encodeURIComponent(sessionId));
+}
+
 export function serializeNotificationRoute(route: NotificationRoute): string {
   // Safe routing ids/query/hash survive; tokens and fragments never do.
-  const safeUrl: string = sanitizeNotificationTargetUrl(route.url);
+  const safeUrl: string = notificationConversationTarget(route.url, route.sessionId);
   const nonce: number = route.nonce !== undefined && route.nonce > 0
     ? Math.floor(route.nonce)
     : nextNotificationNonce();
@@ -560,7 +579,7 @@ export function parseNotificationRoute(raw: string): NotificationRoute | null {
   if (decodedUrl.length > 0 && !isAllowedMuseHost(decodedUrl)) {
     return null;
   }
-  const rawUrl: string = sanitizeNotificationTargetUrl(decodedUrl);
+  const rawUrl: string = notificationConversationTarget(decodedUrl, sessionId);
   if (profileId.length === 0 && sessionId.length === 0 && rawUrl.length === 0) {
     return null;
   }
@@ -648,6 +667,9 @@ interface BridgePayloadJson {
   body?: string;
   agentName?: string;
   contentStage?: string;
+  replyPending?: boolean;
+  cloudReceipt?: boolean;
+  replyComplete?: boolean;
   url?: string;
   kind?: string;
   silent?: boolean;
@@ -745,6 +767,9 @@ export function parseBridgePayload(rawOrTitle: string, fallbackBody: string,
           body: readStringOr(parsed.body, ''),
           agentName: readStringOr(parsed.agentName, ''),
           contentStage: normalizeContentStage(readStringOr(parsed.contentStage, '')),
+          cloudReceipt: parsed.cloudReceipt === true && parsed.source === 'websocket',
+          replyComplete: parsed.replyComplete,
+          replyPending: parsed.replyPending === true && parsed.source === 'dom',
           url: url,
           kind: normalizeKind(readStringOr(parsed.kind, '')),
           silent: parsed.silent === true,

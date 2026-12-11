@@ -222,12 +222,16 @@ if (require.main === module) (async () => {
     f.ws.frame(done('m1', { status: 'cancelled', summary: '取消内容' }));
     assert.equal(f.emitted.length, 0);
   });
-  await test('foreground and binary frames do no content/DOM work', () => {
+  await test('foreground completion sends ids-only receipt and binary/delta frames do no content/DOM work', () => {
     const f = fixture({ hidden: false, foreground: true });
     f.ws.frame(done('m1', { summary: '前台回复' }));
     f.ws.frame({ event: 'delta.text_append', payload: { text_append: 'x' } });
     f.ws.onmessage({ data: new Uint8Array([1, 2, 3]) });
-    assert.equal(f.emitted.length, 0); assert.equal(f.reads.dom, 0);
+    assert.equal(f.emitted.length, 1); assert.equal(f.reads.dom, 0);
+    assert.equal(f.emitted[0].cloudReceipt, true);
+    assert.equal(f.emitted[0].messageId, 'm1');
+    assert.equal(f.emitted[0].sessionId, 's1');
+    assert.equal(f.emitted[0].body, undefined);
     assert.equal(f.reads.foreground, 2); // One startup sample and one terminal-frame sample.
   });
   await test('identity fetch passively captures name without consuming original response', async () => {

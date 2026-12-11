@@ -107,6 +107,7 @@ export struct WebOAuthSheet {
   popupController: webview.WebviewController = new webview.WebviewController();
   /** Popup target URL (informational; the controller is already loading). */
   @Prop popupUrl: string = '';
+  @Prop stayInApp: boolean = false;
   /** Optional display title from the host. */
   @Prop popupTitle: string = '';
   /**
@@ -284,6 +285,9 @@ export struct WebOAuthSheet {
     }
     if (decision.action === SchemeActionKind.ALLOW_IN_WEB) {
       return false;
+    }
+    if (this.stayInApp) {
+      return true;
     }
     const context: common.UIAbilityContext | null = this.resolveHostContext();
     if (context === null) {
@@ -476,7 +480,7 @@ export struct WebOAuthSheet {
           .fontColor(this.themeText())
           .backgroundColor(this.themeButtonBg())
           .borderRadius(20)
-          .accessibilityText(A11Y_CLOSE)
+          .accessibilityText(this.stayInApp ? '关闭 Muse 令牌页' : A11Y_CLOSE)
           .onClick(() => {
             this.onRequestClose();
           })
@@ -670,7 +674,7 @@ export struct WebOAuthSheet {
             // target in this sheet's web so the initiating page is released.
             event.handler.setWebController(null);
             const target: string = event.targetUrl;
-            if (this.proxyGateReady && target.length > 0) {
+            if (this.proxyGateReady && target.length > 0 && (!this.stayInApp || !this.handleLoadIntercept(target))) {
               try {
                 this.popupController.loadUrl(target);
               } catch (err) {

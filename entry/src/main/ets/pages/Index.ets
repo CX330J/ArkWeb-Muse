@@ -1,21 +1,26 @@
+import { ScreeningPhase, ProxyRuntimeState as CapsuleProxyState } from '../contracts/ProxyContracts';
 /**
  * Index — Phase 3 application shell: keyed web host, right-edge pill,
  * responsive Control Hub (phone sheet / tablet panel) and modal sheets.
  * All services/state live in AppCoordinator; this page projects the pushed
  * AppUiSnapshot and forwards user intents.
  */
+import { CAPSULE_SETTINGS_OPEN_KEY } from '../ui/hub/CapsuleBackupPanel';
 import { common } from '@kit.AbilityKit';
+import { webview } from '@kit.ArkWeb';
 import { AppCoordinator, AppUiSnapshot, buildDefaultAppUiSnapshot } from '../app/AppCoordinator';
 import { shouldShowInitRecovery } from '../app/CoordinatorHelpers';
 import {
   ControlHubModalHost,
   FingerprintSheetHost,
   MuseWebHostPanel,
+  OAuthSheetHost,
   SubscriptionSheetHost
 } from '../app/ShellPanels';
+import { MUSE_SDK_TOKENS_URL } from '../core/constants/AppConfig';
 import {
   DEEP_LINK_URL, IME_HEIGHT_VP, INSET_BOTTOM_VP, INSET_TOP_VP, IS_DARK_MODE,
-  SCREEN_HEIGHT_VP, SCREEN_WIDTH_VP
+  NOTIFICATION_OPEN_TICK, SCREEN_HEIGHT_VP, SCREEN_WIDTH_VP
 } from '../core/constants/StorageKeys';
 import { appLogger } from '../core/logging/SafeLogger';
 import { shouldShowUpdateBadge } from '../core/update/GitHubUpdateChecker';
@@ -64,6 +69,8 @@ struct Index {
   @StorageProp(IME_HEIGHT_VP) private imeHeightVp: number = 0;
   @StorageProp(DEEP_LINK_URL) @Watch('onDeepLinkChanged') private deepLinkUrl: string = '';
 
+  @StorageProp(NOTIFICATION_OPEN_TICK) @Watch('onNotificationOpen') private notificationOpenTick: number = 0;
+
   @State @Watch('onUiChanged') private ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
   @State private webLoadState: WebLoadState = emptyWebLoadState();
   /** Pushed to the coordinator so hub-closed traffic ticks skip publishes. */
@@ -72,6 +79,7 @@ struct Index {
   @State private fpVisible: boolean = false;
   @State private fpProfileId: string = '';
   @State private subVisible: boolean = false;
+  @State private sdkTokensVisible: boolean = false;
   @State private overlayOpen: boolean = false;
   @State private closeOverlayTick: number = 0;
   @State private navTick: number = 0;
@@ -85,6 +93,7 @@ struct Index {
    */
   private readonly coordinator: AppCoordinator = AppCoordinator.acquireShared();
   private unsubscribe: (() => void) | null = null;
+  private sdkTokenController: webview.WebviewController = new webview.WebviewController();
   /**
    * Last web mount key seen in the pushed snapshot. When it changes the keyed
    * <Web> is remounted for a different account/fingerprint, so every overlay
@@ -140,11 +149,22 @@ struct Index {
 
   onPageHide(): void { this.coordinator.onPageHide(); }
 
+  private dismissCapsuleSettings(): boolean {
+    if (!this.hubVisible || this.hubTab !== HubTab.ACCOUNTS ||
+      AppStorage.get<boolean>(CAPSULE_SETTINGS_OPEN_KEY) !== true) {
+      return false;
+    }
+    AppStorage.setOrCreate(CAPSULE_SETTINGS_OPEN_KEY, false);
+    return true;
+  }
+
   onBackPress(): boolean {
+    if (this.sdkTokensVisible) { this.sdkTokensVisible = false; return true; }
     if (this.fpVisible) { this.fpVisible = false; return true; }
     if (this.subVisible) { this.subVisible = false; return true; }
     // P2-UI-12: close the TOPMOST modal first. The hub sheet/panel sits above
     // the web host's overlay, so it must win over an overlay tick.
+    if (this.dismissCapsuleSettings()) { return true; }
     if (this.hubVisible) { this.hubVisible = false; return true; }
     if (this.overlayOpen) {
       this.closeOverlayTick = this.closeOverlayTick + 1;
@@ -164,6 +184,21 @@ struct Index {
     this.coordinator.setHubVisible(this.hubVisible);
   }
 
+  private onNotificationOpen(): void {
+    this.sdkTokensVisible = false;
+    this.hubVisible = false;
+    this.fpVisible = false;
+    this.subVisible = false;
+    if (this.overlayOpen) {
+      this.closeOverlayTick++;
+    }
+    try {
+      this.getUIContext().getFocusController().clearFocus();
+    } catch (err) {
+      appLogger.warn(TAG, 'notification focus already released');
+    }
+  }
+
   private onDeepLinkChanged(): void {
     if (this.deepLinkUrl.length > 0) {
       this.coordinator.loadUrl(this.deepLinkUrl);
@@ -181,6 +216,7 @@ struct Index {
   private onUiChanged(): void {
     if (this.ui.webMountKey !== this.lastWebMountKey) {
       this.lastWebMountKey = this.ui.webMountKey;
+      this.sdkTokensVisible = false;
       this.closeOverlayTick = this.closeOverlayTick + 1;
       this.overlayOpen = false;
     }
@@ -301,6 +337,12 @@ struct Index {
       currentTab: $hubTab,
       onNavCommand: (command: WebNavCommand): void => { this.sendNav(command); },
       onClose: (): void => { this.hubVisible = false; },
+      onOpenSdkTokenPage: (): void => {
+        if (!this.sdkTokensVisible && !this.ui.activeProfile.isIncognito) {
+          this.sdkTokenController = new webview.WebviewController();
+          this.sdkTokensVisible = true;
+        }
+      },
       onEditFingerprint: (profileId: string): void => {
         this.fpProfileId = profileId;
         this.fpVisible = true;
@@ -346,6 +388,22 @@ struct Index {
     SubscriptionSheetHost({
       coordinator: this.coordinator,
       onClose: (): void => { this.subVisible = false; }
+    })
+  }
+
+  @Builder
+  private sdkTokenSheetBuilder() {
+    OAuthSheetHost({
+      fingerprint: this.ui.activeProfile.fingerprint,
+      isDark: this.isDark,
+      popupUrl: MUSE_SDK_TOKENS_URL,
+      stayInApp: true,
+      loadUrlOnAttach: true,
+      popupController: this.sdkTokenController,
+      acceptLanguage: this.ui.activeProfile.fingerprint.acceptLanguage,
+      documentStartScripts: this.ui.documentStartScripts,
+      proxyGateReady: this.ui.proxyGateReady,
+      onClose: (): void => { this.sdkTokensVisible = false; }
     })
   }
 
@@ -423,6 +481,13 @@ struct Index {
           isIncognito: this.ui.activeProfile.isIncognito,
           proxyState: this.ui.proxySnapshot.state,
           proxyMode: this.ui.proxySnapshot.mode,
+          operationText: this.ui.autoSelecting ? '正在选优' :
+            this.ui.batchTesting ? '正在测速' :
+            (this.ui.screeningProgress.phase === ScreeningPhase.NETWORK ||
+              this.ui.screeningProgress.phase === ScreeningPhase.SCREEN ||
+              this.ui.screeningProgress.phase === ScreeningPhase.PLANNING ||
+              this.ui.screeningProgress.phase === ScreeningPhase.VERIFY) ? '正在筛查' :
+            this.ui.proxySnapshot.state === CapsuleProxyState.STARTING ? '正在连接' : '',
           // Crisp 8vp accent dot whenever a non-dismissed release is waiting.
           hasAppUpdate: shouldShowUpdateBadge(this.ui.updateState),
           isDark: this.isDark,
@@ -444,6 +509,11 @@ struct Index {
         Stack() {}
           .width(1).height(1).opacity(0)
           .bindSheet($$this.hubVisible, this.hubModalBuilder, {
+              onWillDismiss: (action: DismissSheetAction): void => {
+                if (action.reason !== DismissReason.PRESS_BACK || !this.dismissCapsuleSettings()) {
+                  action.dismiss();
+                }
+              },
             onAppear: (): void => { this.coordinator.onHubSurfaceAppeared(); },
             // Half-screen first, swipe up to full-screen. CONTINUOUS keeps
             // the tab content height stable while the detent changes, so the
@@ -494,6 +564,18 @@ struct Index {
           showClose: false,
           backgroundColor: this.palette().bgPage,
           onDisappear: (): void => { this.subVisible = false; }
+        })
+
+      Stack() {}
+        .width(1).height(1).opacity(0)
+        .bindSheet($$this.sdkTokensVisible, this.sdkTokenSheetBuilder, {
+          detents: [SheetSize.LARGE, SheetSize.MEDIUM],
+          preferType: SheetType.BOTTOM,
+          scrollSizeMode: ScrollSizeMode.CONTINUOUS,
+          dragBar: true,
+          showClose: false,
+          backgroundColor: this.palette().bgPage,
+          onDisappear: (): void => { this.sdkTokensVisible = false; }
         })
     }
     .width('100%')

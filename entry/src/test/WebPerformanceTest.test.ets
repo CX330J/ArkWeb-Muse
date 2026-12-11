@@ -1803,13 +1803,25 @@ export default function webPerformanceTest() {
         expect(cancelledTag).assertEqual('chat-9');
       });
 
+      it('notificationKeyboardBridgeTracksInputIntent', 0, () => {
+        const bridge: MuseNotifyBridge = new MuseNotifyBridge();
+        let deferred: boolean = true;
+        bridge.notificationKeyboardDeferred = (): boolean => deferred;
+        bridge.onNotificationInputIntent = (): void => { deferred = false; };
+        expect(bridge.isNotificationKeyboardDeferred()).assertTrue();
+        bridge.allowNotificationKeyboard();
+        expect(bridge.isNotificationKeyboardDeferred()).assertFalse();
+      });
+
       it('methodListMatchesBridgeSurface', 0, () => {
-        expect(NOTIFY_BRIDGE_METHOD_LIST.length).assertEqual(5);
+        expect(NOTIFY_BRIDGE_METHOD_LIST.length).assertEqual(7);
         expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('notify') >= 0).assertTrue();
         expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('notifyPayload') >= 0).assertTrue();
         expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('isEnabled') >= 0).assertTrue();
         expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('isForeground') >= 0).assertTrue();
         expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('cancel') >= 0).assertTrue();
+        expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('allowNotificationKeyboard') >= 0).assertTrue();
+        expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('isNotificationKeyboardDeferred') >= 0).assertTrue();
       });
     });
 

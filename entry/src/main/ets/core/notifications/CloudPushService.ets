@@ -1,0 +1,674 @@
+import { common } from '@kit.AbilityKit';
+import { util } from '@kit.ArkTS';
+import { http } from '@kit.NetworkKit';
+import { notificationManager } from '@kit.NotificationKit';
+import { pushCommon, pushService } from '@kit.PushKit';
+import { CoreServices } from '../CoreServices';
+import { CLOUD_SERVICES_ENABLED } from '../constants/AppConfig';
+import { sanitizeNotificationTargetUrl } from './NotificationModels';
+import { PushConversationRoute, PushHandledReply, PushLocalClaimUpdate, PushPresenceUpdate,
+  PUSH_LOCAL_CLAIM_TTL_SECONDS, PUSH_PRESENCE_TTL_SECONDS,
+  pushConversationRoute } from './PushPresenceModels';
+
+const INSTALLATION_KEY: string = 'cloud_push_installation';
+const SYSTEM_BINDING_KEY: string = 'cloud_push_system_binding';
+const SDK_TOKEN_KEY_PREFIX: string = 'cloud_push_sdk_token_';
+const SDK_TOKEN_PATTERN: RegExp = /^mgst_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
+const ID_PATTERN: RegExp = /^[0-9a-f]{32}$/;
+const CODE_PATTERN: RegExp = /^[A-Za-z0-9_-]{32}$/;
+const CREDENTIAL_PATTERN: RegExp = /^[A-Za-z0-9_-]{43}$/;
+const ENDPOINT_PATTERN: RegExp = /^https:\/\/[a-z0-9][a-z0-9.-]+\.[a-z0-9]+(?::[0-9]{1,5})?(?:\/[A-Za-z0-9_-]+)*$/;
+const MAX_PENDING_RECEIPTS: number = 64;
+const LOCAL_CLAIM_MINIMUM_WINDOW_MS: number = 5000;
+
+interface CloudPushConfig {
+  endpoint?: string;
+  authorizationUrl?: string;
+  consoleTrial?: boolean;
+}
+
+interface CloudPushStoredBinding {
+  credential: string;
+  pushProfileId: string;
+  preview: boolean;
+  state: string;
+  scope: string;
+  replyEnabled: boolean;
+  sdkConfigured?: boolean;
+  sdkState?: string;
+  sdkLastSeen?: number;
+  sdkReady?: boolean;
+}
+
+interface CloudPushGatewayReply {
+  credential?: string;
+  pushProfileId?: string;
+  state?: string;
+  scope?: string;
+  replyEnabled?: boolean;
+  test?: boolean;
+  url?: string;
+  sessionId?: string;
+  sdkConfigured?: boolean;
+  sdkState?: string;
+  sdkLastSeen?: number;
+  sdkReady?: boolean;
+  localAllowed?: boolean;
+  leaseExpiresAt?: number;
+  leaseRemainingSeconds?: number;
+}
+
+interface CloudPushClaim {
+  code: string;
+  installationId: string;
+}
+
+interface CloudPushBindingUpdate {
+  enabled: boolean;
+  token: string;
+  previewEnabled: boolean;
+}
+
+export interface CloudPushView {
+  supported: boolean;
+  configured: boolean;
+  authorizationUrl: string;
+  consoleTrial: boolean;
+  sdkTokenSaved: boolean;
+  registered: boolean;
+  state: string;
+  scope: string;
+  preview: boolean;
+  replyEnabled: boolean;
+  sdkConfigured: boolean;
+  sdkState: string;
+  sdkLastSeen: number;
+  sdkReady: boolean;
+}
+
+export interface OpenCloudPushLink {
+  profileId: string;
+  sessionId: string;
+  url: string;
+  test: boolean;
+}
+
+class CloudPushHttpError extends Error {
+  status: number;
+
+  constructor(status: number) {
+    super('后台推送服务请求失败');
+    this.status = status;
+  }
+}
+
+class PendingPushReceipt {
+  profileId: string;
+  handled: PushHandledReply;
+
+  constructor(profileId: string, handled: PushHandledReply) {
+    this.profileId = profileId;
+    this.handled = handled;
+  }
+}
+
+export function getCloudPushDeliveryId(uri: string): string {
+  if (!CLOUD_SERVICES_ENABLED) { return ''; }
+  const match: RegExpMatchArray | null = uri.match(/^musearkweb:\/\/push\/([0-9a-f]{32})$/);
+  return match === null ? '' : match[1];
+}
+
+export function cloudPushSupported(): boolean {
+  return CLOUD_SERVICES_ENABLED && canIUse('SystemCapability.Push.PushService');
+}
+
+export function emptyCloudPushView(): CloudPushView {
+  const view: CloudPushView = {
+    supported: false, configured: false, authorizationUrl: '', consoleTrial: false, sdkTokenSaved: false,
+    registered: false, state: 'off', scope: '', preview: false, replyEnabled: false,
+    sdkConfigured: false, sdkState: '', sdkLastSeen: 0, sdkReady: false
+  };
+  return view;
+}
+
+export class CloudPushService {
+  private endpoint: string = '';
+  private authorizationUrl: string = '';
+  private consoleTrial: boolean = false;
+  private installedProfile: string = '';
+  private systemProfileId: string = '';
+  private pending: Promise<void> = Promise.resolve();
+  private refreshQueued: boolean = false;
+  private presenceProfile: string = '';
+  private readonly processLeaseId: string = util.generateRandomUUID(true).replace(/-/g, '');
+  private receiverReady: boolean = false;
+  private receipts: Array<PendingPushReceipt> = [];
+  private lastTrackedRoute: string = '';
+
+  configure(context: common.UIAbilityContext): void {
+    if (!CLOUD_SERVICES_ENABLED) { return; }
+    this.installedProfile = CoreServices.prefs.getString(SYSTEM_BINDING_KEY, '');
+    try {
+      const bytes: Uint8Array = context.resourceManager.getRawFileContentSync('remote_push.json');
+      const config: CloudPushConfig = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(bytes));
+      if (typeof config.endpoint === 'string' && ENDPOINT_PATTERN.test(config.endpoint)) {
+        this.endpoint = config.endpoint;
+        if (typeof config.authorizationUrl === 'string' &&
+          config.authorizationUrl.startsWith(this.endpoint + '/')) {
+          this.authorizationUrl = config.authorizationUrl;
+        }
+      }
+      this.consoleTrial = config.consoleTrial === true;
+    } catch (err) {
+      CoreServices.logger.warn('CloudPush', 'remote push configuration unavailable');
+    }
+  }
+
+  isConfigured(): boolean {
+    return CLOUD_SERVICES_ENABLED && this.endpoint.length > 0 && cloudPushSupported();
+  }
+
+  private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    const result: Promise<T> = this.pending.then(operation);
+    this.pending = result.then((): void => {}, (): void => {});
+    return result;
+  }
+
+  async view(profileId: string): Promise<CloudPushView> {
+    const result: CloudPushView = emptyCloudPushView();
+    if (!CLOUD_SERVICES_ENABLED) { return result; }
+    result.supported = cloudPushSupported();
+    result.configured = this.isConfigured();
+    result.authorizationUrl = this.authorizationUrl;
+    result.consoleTrial = this.consoleTrial;
+    result.sdkTokenSaved = profileId.length > 0 &&
+      CoreServices.prefs.getString(SDK_TOKEN_KEY_PREFIX + profileId, '').length > 0;
+    if (!result.supported || profileId.length === 0) {
+      return result;
+    }
+    const binding: CloudPushStoredBinding | null = await this.read(profileId);
+    if (binding !== null) {
+      result.registered = true;
+      result.preview = binding.preview;
+      result.state = binding.state;
+      result.scope = binding.scope;
+      result.replyEnabled = binding.replyEnabled;
+      result.sdkConfigured = binding.sdkConfigured === true;
+      result.sdkState = binding.sdkState ?? '';
+      result.sdkLastSeen = binding.sdkLastSeen ?? 0;
+      result.sdkReady = binding.sdkReady === true;
+    }
+    return result;
+  }
+
+  async refreshStatus(profileId: string): Promise<CloudPushView> {
+    if (!this.isConfigured()) { return this.view(profileId); }
+    await this.serialize(async (): Promise<void> => {
+      const binding: CloudPushStoredBinding | null = await this.read(profileId);
+      if (binding === null || binding.state === 'off') { return; }
+      try {
+        const status: CloudPushGatewayReply = await this.request('/v1/push-bindings/' + await this.installationId(),
+          http.RequestMethod.GET, binding.credential);
+        this.applyStatus(binding, status);
+      } catch (err) {
+        binding.sdkReady = false;
+      }
+      await this.write(profileId, binding);
+    });
+    return this.view(profileId);
+  }
+
+  async shouldPublishUnidentifiedReply(profileId: string): Promise<boolean> {
+    if (!this.isConfigured()) { return true; }
+    const binding: CloudPushStoredBinding | null = await this.read(profileId);
+    if (binding === null || binding.state !== 'active' || binding.scope !== 'account') { return true; }
+    try {
+      const status: CloudPushGatewayReply = await this.request('/v1/push-bindings/' + await this.installationId(),
+        http.RequestMethod.GET, binding.credential);
+      return status.replyEnabled !== true;
+    } catch (err) {
+      CoreServices.logger.warn('CloudPush', 'reply source status unavailable; cloud delivery retained');
+      return false;
+    }
+  }
+
+  /** A renewable lease delays cloud delivery while the actual web receiver responds. */
+  async setLocalReceiver(profileId: string, ready: boolean): Promise<void> {
+    if (!this.isConfigured()) { return; }
+    await this.serialize(async (): Promise<void> => {
+      this.receiverReady = ready;
+      if (this.presenceProfile.length > 0 && (!ready || this.presenceProfile !== profileId)) {
+        await this.releasePresence();
+      }
+      if (ready && profileId.length > 0 && this.installedProfile === profileId) {
+        const binding: CloudPushStoredBinding | null = await this.read(profileId);
+        if (binding !== null && binding.replyEnabled && binding.state === 'active') {
+          if (this.presenceProfile !== profileId) {
+            this.presenceProfile = profileId;
+          }
+          const update: PushPresenceUpdate = { leaseId: this.processLeaseId,
+            ttlSeconds: PUSH_PRESENCE_TTL_SECONDS };
+          await this.request('/v1/push-bindings/' + await this.installationId() + '/presence',
+            http.RequestMethod.POST, binding.credential, JSON.stringify(update));
+        }
+      }
+      await this.flushReceipts();
+    });
+  }
+
+  private async releasePresence(): Promise<void> {
+    const profileId: string = this.presenceProfile;
+    if (profileId.length === 0) { return; }
+    const binding: CloudPushStoredBinding | null = await this.read(profileId);
+    try {
+      if (binding !== null) {
+        const update: PushPresenceUpdate = { leaseId: this.processLeaseId, ttlSeconds: 0 };
+        await this.request('/v1/push-bindings/' + await this.installationId() + '/presence',
+          http.RequestMethod.POST, binding.credential, JSON.stringify(update));
+      }
+    } finally {
+      // A failed best-effort release must not retain ownership of a switched account.
+      this.presenceProfile = '';
+    }
+  }
+
+  /** Queue only an actual protocol completion successfully handled by this installation. */
+  async acknowledgeReply(profileId: string, handled: PushHandledReply): Promise<void> {
+    if (!this.isConfigured()) { return; }
+    await this.serialize(async (): Promise<void> => {
+      const duplicate: boolean = this.receipts.some((item: PendingPushReceipt): boolean =>
+        item.profileId === profileId && item.handled.conversationId === handled.conversationId &&
+        item.handled.replyId === handled.replyId);
+      if (!duplicate) {
+        if (this.receipts.length >= MAX_PENDING_RECEIPTS) { this.receipts.shift(); }
+        this.receipts.push(new PendingPushReceipt(profileId, handled));
+      }
+      await this.flushReceipts();
+    });
+  }
+
+  private async flushReceipts(): Promise<void> {
+    while (this.receipts.length > 0) {
+      const item: PendingPushReceipt = this.receipts[0];
+      const binding: CloudPushStoredBinding | null = await this.read(item.profileId);
+      if (binding === null || binding.state !== 'active' || binding.scope !== 'account') {
+        this.receipts.shift();
+        continue;
+      }
+      const local: boolean = this.receiverReady && this.presenceProfile === item.profileId;
+      const update: PushPresenceUpdate = {
+        leaseId: this.processLeaseId,
+        ttlSeconds: local ? PUSH_PRESENCE_TTL_SECONDS : 0, handled: item.handled
+      };
+      await this.request('/v1/push-bindings/' + await this.installationId() + '/presence',
+        http.RequestMethod.POST, binding.credential, JSON.stringify(update));
+      this.receipts.shift();
+    }
+  }
+
+  async trackConversation(profileId: string, url: string, sessionId: string = ''): Promise<void> {
+    if (!this.isConfigured()) { return; }
+    const route: PushConversationRoute | null = pushConversationRoute(url, sessionId);
+    if (route === null) { return; }
+    await this.serialize(async (): Promise<void> => {
+      const fingerprint: string = profileId + ':' + route.conversationId + ':' + route.url;
+      if (fingerprint === this.lastTrackedRoute) { return; }
+      const binding: CloudPushStoredBinding | null = await this.read(profileId);
+      if (binding === null || binding.state === 'off') { return; }
+      await this.request('/v1/push-bindings/' + await this.installationId() + '/conversations',
+        http.RequestMethod.POST, binding.credential, JSON.stringify(route));
+      this.lastTrackedRoute = fingerprint;
+    });
+  }
+
+  /** Reserve publication before crossing into NotificationKit, excluding a cloud send already started. */
+  async claimLocalReply(profileId: string, handled: PushHandledReply): Promise<boolean> {
+    if (!this.isConfigured()) { return true; }
+    const binding: CloudPushStoredBinding | null = await this.read(profileId);
+    if (binding === null || binding.state !== 'active' || binding.scope !== 'account') { return true; }
+    const update: PushLocalClaimUpdate = { leaseId: this.processLeaseId,
+      conversationId: handled.conversationId, replyId: handled.replyId, ttlSeconds: PUSH_LOCAL_CLAIM_TTL_SECONDS };
+    const startedAt: number = Date.now();
+    try {
+      const status: CloudPushGatewayReply = await this.request('/v1/push-bindings/' + await this.installationId() + '/local-claims',
+        http.RequestMethod.POST, binding.credential, JSON.stringify(update));
+      const remainingSeconds: number = status.leaseRemainingSeconds ?? 0;
+      return status.localAllowed === true && Number.isFinite(remainingSeconds) &&
+        remainingSeconds * 1000 - (Date.now() - startedAt) >= LOCAL_CLAIM_MINIMUM_WINDOW_MS;
+    } catch (err) {
+      // The cloud outbox remains authoritative when reservation cannot be confirmed.
+      CoreServices.logger.warn('CloudPush', 'local publication reservation unavailable; cloud delivery retained');
+      return false;
+    }
+  }
+
+  async releaseLocalReply(profileId: string, handled: PushHandledReply): Promise<void> {
+    if (!this.isConfigured()) { return; }
+    const binding: CloudPushStoredBinding | null = await this.read(profileId);
+    if (binding === null || binding.state !== 'active' || binding.scope !== 'account') { return; }
+    const update: PushLocalClaimUpdate = { leaseId: this.processLeaseId,
+      conversationId: handled.conversationId, replyId: handled.replyId, ttlSeconds: 0 };
+    try {
+      await this.request('/v1/push-bindings/' + await this.installationId() + '/local-claims',
+        http.RequestMethod.POST, binding.credential, JSON.stringify(update));
+    } catch (err) {
+      CoreServices.logger.warn('CloudPush', 'local publication reservation will expire');
+    }
+  }
+
+  async saveMuseSdkToken(profileId: string, raw: string): Promise<void> {
+    if (!CLOUD_SERVICES_ENABLED) { return; }
+    const token: string = raw.trim();
+    if (!SDK_TOKEN_PATTERN.test(token)) {
+      throw new Error('Muse SDK 令牌格式无效');
+    }
+    await this.serialize(async (): Promise<void> => {
+      const sealed: string = await CoreServices.vault.encryptString(token);
+      await CoreServices.prefs.putStringDurable(SDK_TOKEN_KEY_PREFIX + profileId, sealed);
+    });
+  }
+
+  async clearMuseSdkToken(profileId: string): Promise<void> {
+    if (!CLOUD_SERVICES_ENABLED) { return; }
+    await this.serialize(async (): Promise<void> => {
+      await CoreServices.prefs.putStringDurable(SDK_TOKEN_KEY_PREFIX + profileId, '');
+    });
+  }
+
+  private async requirePermission(context: common.UIAbilityContext): Promise<void> {
+    if (!await notificationManager.isNotificationEnabled()) {
+      await notificationManager.requestEnableNotification(context);
+    }
+    if (!await notificationManager.isNotificationEnabled()) {
+      throw new Error('请在系统设置中允许通知');
+    }
+  }
+
+  private key(profileId: string): string {
+    return 'cloud_push_' + profileId;
+  }
+
+  private async read(profileId: string): Promise<CloudPushStoredBinding | null> {
+    const encrypted: string = CoreServices.prefs.getString(this.key(profileId), '');
+    if (encrypted.length === 0) {
+      return null;
+    }
+    const binding: CloudPushStoredBinding = JSON.parse(await CoreServices.vault.decryptString(encrypted));
+    if (!CREDENTIAL_PATTERN.test(binding.credential) || !ID_PATTERN.test(binding.pushProfileId)) {
+      throw new Error('后台推送绑定已损坏');
+    }
+    return binding;
+  }
+
+  private async write(profileId: string, binding: CloudPushStoredBinding): Promise<void> {
+    const encrypted: string = await CoreServices.vault.encryptString(JSON.stringify(binding));
+    await CoreServices.prefs.putStringDurable(this.key(profileId), encrypted);
+  }
+
+  private async installationId(): Promise<string> {
+    const current: string = CoreServices.prefs.getString(INSTALLATION_KEY, '');
+    if (ID_PATTERN.test(current)) {
+      return current;
+    }
+    const created: string = util.generateRandomUUID(true).replace(/-/g, '');
+    await CoreServices.prefs.putStringDurable(INSTALLATION_KEY, created);
+    return created;
+  }
+
+  private async request(path: string, method: http.RequestMethod, credential: string,
+    body: string = ''): Promise<CloudPushGatewayReply> {
+    if (!CLOUD_SERVICES_ENABLED || this.endpoint.length === 0) {
+      throw new Error('后台推送服务尚未配置');
+    }
+    const client: http.HttpRequest = http.createHttp();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (credential.length > 0) {
+      headers['Authorization'] = 'Bearer ' + credential;
+    }
+    const options: http.HttpRequestOptions = {
+      method: method, header: headers, connectTimeout: 4000, readTimeout: 6500,
+      expectDataType: http.HttpDataType.STRING
+    };
+    if (body.length > 0) {
+      options.extraData = body;
+    }
+    try {
+      const result: http.HttpResponse = await client.request(this.endpoint + path, options);
+      if (result.responseCode < 200 || result.responseCode >= 300) {
+        throw new CloudPushHttpError(result.responseCode);
+      }
+      if (typeof result.result !== 'string') {
+        throw new Error('后台推送服务返回格式有误');
+      }
+      const data: CloudPushGatewayReply = JSON.parse(result.result);
+      return data;
+    } finally {
+      client.destroy();
+    }
+  }
+
+  private applyStatus(binding: CloudPushStoredBinding, status: CloudPushGatewayReply): void {
+    binding.state = status.state === 'active' || status.state === 'testing' ? status.state : 'off';
+    binding.scope = status.scope === 'account' || status.scope === 'test' ? status.scope : '';
+    binding.replyEnabled = binding.state === 'active' && binding.scope === 'account' && status.replyEnabled === true;
+    binding.sdkConfigured = status.sdkConfigured === true;
+    binding.sdkState = status.sdkState ?? '';
+    binding.sdkLastSeen = typeof status.sdkLastSeen === 'number' && Number.isFinite(status.sdkLastSeen)
+      ? status.sdkLastSeen : 0;
+    binding.sdkReady = status.sdkReady === true;
+  }
+
+  private async bindSystem(profileId: string, binding: CloudPushStoredBinding): Promise<void> {
+    if (!CLOUD_SERVICES_ENABLED) { return; }
+    if (this.installedProfile === profileId && this.systemProfileId === binding.pushProfileId) {
+      return;
+    }
+    if (this.installedProfile.length > 0 && this.installedProfile !== profileId) {
+      await this.parkInstalledProfile();
+    }
+    // Record intent before the SDK call so an interrupted bind can still be revoked after restart.
+    await CoreServices.prefs.putStringDurable(SYSTEM_BINDING_KEY, profileId);
+    this.installedProfile = profileId;
+    try {
+      await pushService.bindAppProfileId(pushCommon.AppProfileType.PROFILE_TYPE_APPLICATION_ACCOUNT,
+        binding.pushProfileId);
+      this.systemProfileId = binding.pushProfileId;
+    } catch (err) {
+      try {
+        await this.parkInstalledProfile();
+      } catch (rollbackError) {
+        // Retain the durable intent when the SDK cannot confirm that it is unbound.
+        CoreServices.logger.warn('CloudPush', 'system binding rollback must be retried');
+      }
+      throw new Error('华为推送绑定未完成');
+    }
+  }
+
+  private async parkInstalledProfile(): Promise<void> {
+    if (!CLOUD_SERVICES_ENABLED) { return; }
+    const profileId: string = this.installedProfile;
+    if (profileId.length === 0) {
+      return;
+    }
+    this.receiverReady = false;
+    try {
+      await this.releasePresence();
+    } catch (err) {
+      // Unbinding still proceeds; the server lease expires even if release is offline.
+      CoreServices.logger.warn('CloudPush', 'local presence release deferred');
+    }
+    const binding: CloudPushStoredBinding | null = await this.read(profileId);
+    if (binding === null) {
+      throw new Error('后台推送绑定异常，请重新打开应用');
+    }
+    await pushService.unbindAppProfileId(binding.pushProfileId);
+    this.installedProfile = '';
+    this.systemProfileId = '';
+    this.lastTrackedRoute = '';
+    await CoreServices.prefs.putStringDurable(SYSTEM_BINDING_KEY, '');
+  }
+
+  async parkProfile(profileId: string): Promise<void> {
+    if (!this.isConfigured()) {
+      return;
+    }
+    await this.serialize(async (): Promise<void> => {
+      if (this.installedProfile === profileId) {
+        await this.parkInstalledProfile();
+      }
+    });
+  }
+
+  async enable(context: common.UIAbilityContext, profileId: string, code: string, preview: boolean): Promise<void> {
+    if (!this.isConfigured()) {
+      throw new Error('后台推送暂不可用');
+    }
+    await this.serialize(async (): Promise<void> => {
+      await this.requirePermission(context);
+      const installation: string = await this.installationId();
+      let binding: CloudPushStoredBinding | null = await this.read(profileId);
+      if (binding === null) {
+        if (!CODE_PATTERN.test(code)) {
+          throw new Error('请输入有效的一次性绑定码');
+        }
+        const claim: CloudPushClaim = { code: code, installationId: installation };
+        const granted: CloudPushGatewayReply = await this.request('/v1/push-pairings/claim', http.RequestMethod.POST,
+          '', JSON.stringify(claim));
+        const credential: string = granted.credential ?? '';
+        const pushProfileId: string = granted.pushProfileId ?? '';
+        if (!CREDENTIAL_PATTERN.test(credential) || !ID_PATTERN.test(pushProfileId)) {
+          throw new Error('后台推送绑定返回无效');
+        }
+        binding = { credential: credential, pushProfileId: pushProfileId, preview: preview,
+          state: 'off', scope: '', replyEnabled: false };
+        await this.write(profileId, binding);
+      }
+      binding.preview = preview;
+      const path: string = '/v1/push-bindings/' + installation;
+      await this.bindSystem(profileId, binding);
+      await this.registerToken(profileId, binding, path);
+      if (binding.state === 'testing') {
+        await this.request(path + '/test', http.RequestMethod.POST, binding.credential, '{}');
+      }
+    });
+  }
+
+  private async registerToken(profileId: string, binding: CloudPushStoredBinding, path: string): Promise<void> {
+    if (!CLOUD_SERVICES_ENABLED) { return; }
+    const token: string = await pushService.getToken();
+    const update: CloudPushBindingUpdate = { enabled: true, token: token, previewEnabled: binding.preview };
+    const status: CloudPushGatewayReply = await this.request(path, http.RequestMethod.PUT,
+      binding.credential, JSON.stringify(update));
+    this.applyStatus(binding, status);
+    await this.write(profileId, binding);
+  }
+
+  async restoreProfile(profileId: string, refreshToken: boolean = false): Promise<void> {
+    if (!this.isConfigured() || profileId.length === 0 || this.refreshQueued) {
+      return;
+    }
+    this.refreshQueued = true;
+    try {
+      await this.serialize(async (): Promise<void> => {
+        const binding: CloudPushStoredBinding | null = await this.read(profileId);
+        if (binding === null || binding.state === 'off' || !await notificationManager.isNotificationEnabled()) {
+          if (this.installedProfile === profileId) {
+            await this.parkInstalledProfile();
+          }
+          return;
+        }
+        const bound: boolean =
+          this.installedProfile === profileId && this.systemProfileId === binding.pushProfileId;
+        if (!bound) {
+          await this.bindSystem(profileId, binding);
+        }
+        if (refreshToken || !bound) {
+          try {
+            await this.registerToken(profileId, binding, '/v1/push-bindings/' + await this.installationId());
+          } catch (err) {
+            if (err instanceof CloudPushHttpError && err.status === 401) {
+              await this.parkInstalledProfile();
+              await CoreServices.prefs.putStringDurable(this.key(profileId), '');
+            }
+            throw new Error('后台推送登记未更新');
+          }
+        }
+      });
+    } finally {
+      this.refreshQueued = false;
+    }
+  }
+
+  async disable(profileId: string, discard: boolean = false): Promise<void> {
+    if (!this.isConfigured()) {
+      return;
+    }
+    await this.serialize(async (): Promise<void> => {
+      const binding: CloudPushStoredBinding | null = await this.read(profileId);
+      if (binding === null) {
+        return;
+      }
+      if (this.installedProfile === profileId) {
+        await this.parkInstalledProfile();
+      }
+      binding.state = 'off';
+      binding.replyEnabled = false;
+      await this.write(profileId, binding);
+      const path: string = '/v1/push-bindings/' + await this.installationId();
+      const update: CloudPushBindingUpdate = { enabled: false, token: '', previewEnabled: false };
+      try {
+        if (discard) {
+          await this.request(path, http.RequestMethod.DELETE, binding.credential);
+        } else {
+          await this.request(path, http.RequestMethod.PUT, binding.credential, JSON.stringify(update));
+        }
+      } catch (err) {
+        if (!(err instanceof CloudPushHttpError && err.status === 401)) {
+          throw new Error('后台推送撤销尚未确认');
+        }
+        // The binding credential was already revoked, including after a lost DELETE response.
+        await CoreServices.prefs.putStringDurable(this.key(profileId), '');
+        return;
+      }
+      if (discard) {
+        await CoreServices.prefs.putStringDurable(this.key(profileId), '');
+      }
+    });
+  }
+
+  async openLink(deliveryId: string, profileIds: Array<string>): Promise<OpenCloudPushLink | null> {
+    if (!this.isConfigured() || !ID_PATTERN.test(deliveryId)) {
+      return null;
+    }
+    return this.serialize((): Promise<OpenCloudPushLink | null> => this.resolveLink(deliveryId, profileIds));
+  }
+
+  private async resolveLink(deliveryId: string, profileIds: Array<string>): Promise<OpenCloudPushLink | null> {
+    for (const profileId of profileIds) {
+      const binding: CloudPushStoredBinding | null = await this.read(profileId);
+      if (binding === null || binding.state === 'off') {
+        continue;
+      }
+      try {
+        const data: CloudPushGatewayReply = await this.request('/v1/push-links/' + deliveryId + '/open',
+          http.RequestMethod.POST, binding.credential, '{}');
+        const test: boolean = data.test === true;
+        const url: string = sanitizeNotificationTargetUrl(data.url ?? '');
+        const sessionId: string = data.sessionId ?? '';
+        if (!test && url.length === 0) {
+          return null;
+        }
+        this.applyStatus(binding, data);
+        await this.write(profileId, binding);
+        const route: OpenCloudPushLink = { profileId: profileId, sessionId: sessionId, url: url, test: test };
+        return route;
+      } catch (err) {
+        if (err instanceof CloudPushHttpError && (err.status === 404 || err.status === 401)) {
+          continue;
+        }
+        throw new Error('暂时无法查询这条推送');
+      }
+    }
+    return null;
+  }
+}

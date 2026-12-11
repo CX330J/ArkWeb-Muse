@@ -51,3 +51,7 @@ Thumbs.db
 # ===== IDE artifacts =====
 .idea/
 .clang-tidy
+
+# Local implementation workspaces and deployable bundles
+.codex-work/
+cloud/push/dist/

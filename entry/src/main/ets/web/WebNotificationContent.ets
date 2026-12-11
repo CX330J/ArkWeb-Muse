@@ -101,6 +101,9 @@ export const WEB_BACKGROUND_REPLY_OBSERVER: string = [
   "    var previous=log&&log.querySelectorAll('[data-message-role=\"assistant\"][data-message-id]');",
   "    var before=previous&&previous.length?idOf(previous[previous.length-1]):\"\";",
   "    var salt=String(crypto.getRandomValues(new Uint32Array(1))[0]);",
+  "    var route=new URL(location.href),match=route.pathname.match(/\\/(?:chats?|threads?)\\/([^/]+)/);",
+  "    var session=log&&log.getAttribute(\"data-session-id\")||(match?decodeURIComponent(match[1]):\"\");",
+  "    if(session){post({eventId:\"send:\"+salt,source:\"dom\",sessionId:session,messageId:\"\",kind:\"chat\",replyPending:true,url:String(location.href),timestamp:Date.now()});}",
   "    var digest=await fingerprintText(salt+' '+editor.value);",
   "    sessionStorage.setItem(pendingKey,JSON.stringify({salt:salt,digest:digest,before:before,at:Date.now()}));",
   "    setTimeout(function(){recentIntent();},120100);",
@@ -201,11 +204,10 @@ export const WEB_NOTIFICATION_CONTENT_HELPERS: string =
   'if(document.hidden!==true){hostForeground=isForeground();}});' +
   'var notificationTargetUrl=function(explicit,sessionId){try{' +
   'var supplied=typeof explicit==="string"?explicit:"";' +
-  'if(supplied){var target=new URL(supplied,location.href);' +
-  'return target.protocol==="https:"&&/(^|\\.)muse\\.ai$/.test(target.hostname)' +
-  '&&!target.username&&!target.password?target.href:"";}' +
-  'if(!sessionId||sessionId==="page-title"||sessionId.length>128||/[\\s\\/\\\\]/.test(sessionId)){return "";}' +
-  'var current=new URL(location.href);' +
+  'var current=new URL(supplied||location.href,location.href);' +
+  'if(current.protocol!=="https:"||!/(^|\\.)muse\\.ai$/.test(current.hostname)' +
+  '||current.username||current.password){return "";}' +
+  'if(!sessionId||sessionId==="page-title"||sessionId.length>128||/[\\s\\/\\\\]/.test(sessionId)){return supplied?current.href:"";}' +
   'var route=/(\\/(?:chat|chats|thread|threads)\\/)[^/]+/;' +
   'if(route.test(current.pathname)){' +
   'current.pathname=current.pathname.replace(route,function(all,prefix){return prefix+encodeURIComponent(sessionId);});' +
@@ -213,8 +215,19 @@ export const WEB_NOTIFICATION_CONTENT_HELPERS: string =
   'var keys=["session_id","thread_id","conversation_id","chat_id","session","thread","conversation","chat"];' +
   'for(var i=0;i<keys.length;i++){if(current.searchParams.has(keys[i])){' +
   'current.searchParams.set(keys[i],sessionId);return current.href;}}' +
-  'return "";' +
+  // Muse opens side chats at /thread/:sessionId, including when the main chat is /.
+  'current.pathname="/thread/"+encodeURIComponent(sessionId);' +
+  'current.search="";current.hash="";return current.href;' +
   '}catch(e){return "";}};' +
+  'var viewingSession=function(session){try{' +
+  'if(!session){return false;}var log=document.querySelector&&document.querySelector("[role=log]");' +
+  'var current=log&&log.getAttribute("data-session-id");' +
+  'if(current){return current===session;}var route=new URL(location.href);' +
+  'var match=route.pathname.match(/\\/(?:chats?|threads?)\\/([^/]+)/);' +
+  'if(match){return decodeURIComponent(match[1])===session;}' +
+  'var keys=["session_id","thread_id","conversation_id","chat_id","session","thread","conversation","chat"];' +
+  'for(var i=0;i<keys.length;i++){if(route.searchParams.has(keys[i])){return route.searchParams.get(keys[i])===session;}}' +
+  'return false;}catch(e){return false;}};' +
   'var cachedAgentName="";' +
   'var rememberIdentity=function(value){try{' +
   'if(!value||typeof value!=="object"||typeof value.name!=="string"){return;}' +

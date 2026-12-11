@@ -131,6 +131,7 @@ import {
   TITLE_STARTUP_GRACE_MS
 } from '../core/notifications/NotificationModels';
 import { FB_CONTENT_CDN_ORIGIN, FB_STATIC_CDN_ORIGIN, MUSE_PERF_LOG_PREFIX } from './WebLifecycle';
+import { NOTIFICATION_KEYBOARD_INTENT_JS } from './WebNotificationKeyboard';
 import { WEB_BACKGROUND_REPLY_OBSERVER, WEB_NOTIFICATION_CONTENT_HELPERS, WEB_UNREAD_REPLY_HELPERS } from './WebNotificationContent';
 
 /** Default script rule list — Muse web origins only. */
@@ -355,8 +356,8 @@ export const WEB_NOTIFICATION_TASK_TITLE_MAX_CHARS: number = 36;
  *    cross the JS→native IPC bridge for `isForeground()` either.
  *    Iteration 49D takes ONE visibility snapshot per frame and computes the
  *    suppression probe once, after the marker gate: a backgrounded document
- *    never calls `isForeground()` at all, and visible+foreground frames
- *    return before any parse/extraction work.
+ *    never calls `isForeground()` at all. Foreground completion frames parse
+ *    routing ids for cloud receipts; text extraction and DOM work stay off.
  *    Iteration 31F: while `document.hidden === true`, up to
  *    WEB_NOTIFICATION_MAX_ACTIVE_STREAMS streams buffer
  *    WEB_NOTIFICATION_DELTA_BUFFER_CHARS chars of `delta.text_append` text
@@ -364,8 +365,8 @@ export const WEB_NOTIFICATION_TASK_TITLE_MAX_CHARS: number = 36;
  *    assembled reply (payload text → stream buffer → bounded DOM preview →
  *    neutral fallback). Task events carry the real task name/summary and
  *    approval events the real tool/description instead of fixed stubs. No
- *    message text, prompt or token is ever logged; nothing is parsed,
- *    buffered or forwarded while the page is visible.
+ *    message text, prompt or token is ever logged. Foreground receipts carry
+ *    completion ids; reply text is neither extracted nor forwarded.
  */
 const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '(function(){try{' +
@@ -699,8 +700,20 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var installWebSocketObserver=function(){try{' +
   'var NativeWS=window.WebSocket;' +
   'if(!NativeWS||NativeWS.__museObserved){return;}' +
+  // Retain only sockets that actually carry the chat protocol. Native polls
+  // the live renderer; a dead/suspended renderer cannot extend its lease.
+  'var chatSockets=[];var binarySeen=false;var nativeParse=JSON.parse;' +
+  'window.__musePushReceiverReady=function(){try{' +
+  'for(var i=chatSockets.length-1;i>=0;i--){if(chatSockets[i].readyState!==1){chatSockets.splice(i,1);}}' +
+  'return chatSockets.length>0?1:0;}catch(e){return 0;}};' +
   'var readId=function(v){return(typeof v==="string"||typeof v==="number")?String(v):"";};' +
   'var readText=function(v){return typeof v==="string"?v:"";};' +
+  'var replyComplete=function(name,value,status){' +
+  'var role=readText(value.role)||readText(value.message&&value.message.role);' +
+  'if((role&&role!=="assistant")||value.error||value.cancelled===true||value.canceled===true' +
+  '||value.display_text_ready===false||value.displayTextReady===false){return false;}' +
+  'if(status&&status!=="completed"){return false;}' +
+  'return name==="message.assistant"||(name==="delta.message_done"&&status==="completed");};' +
   'var terminal=function(status){return status==="completed"||status==="failed"' +
   '||status==="errored"||status==="cancelled"||status==="canceled";};' +
   // Iteration 31F: bounded background-only stream buffer. While the page is
@@ -718,8 +731,8 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '}' +
   'return text;' +
   '}catch(e){return "";}};' +
-  'var bufferDeltaText=function(frame){try{' +
-  'var obj=JSON.parse(frame);' +
+  'var bufferDeltaText=function(frame,parsed){try{' +
+  'var obj=parsed||nativeParse(frame);' +
   'if(!obj||typeof obj!=="object"){return;}' +
   'var eventName=readText(obj.event)||readText(obj.type);' +
   'if(eventName!=="delta.text_append"){return;}' +
@@ -744,27 +757,43 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'if(merged.length>DELTA_BUFFER_CHARS){merged=merged.slice(0,DELTA_BUFFER_CHARS);}' +
   'streamBuffers[key]=merged;' +
   '}catch(e){}};' +
-  'var handleMessage=function(raw){try{' +
-  'if(typeof raw!=="string"||raw.length<12||raw.length>65536){return;}' +
+  'var handleMessage=function(raw,socket,parsed){try{' +
+  'if(typeof raw!=="string"||raw.length<12||(!parsed&&raw.length>65536)){return;}' +
   // Iteration 49D: ONE visibility snapshot per frame. The high-frequency
   // streaming path stays a single marker scan + return while visible: no
   // JSON.parse, no recursive extractStreamText, no DOM read, no buffer write.
   'var hidden=document.hidden===true;' +
+  'var chatFrame=raw.indexOf("delta.text_append")>=0||raw.indexOf("message.assistant")>=0||raw.indexOf("delta.message_done")>=0;' +
+  'if(chatFrame&&socket&&chatSockets.indexOf(socket)<0){chatSockets.push(socket);if(chatSockets.length>8){chatSockets.shift();}}' +
   // O(1) pure-JS pre-filter FIRST: reject token deltas and frames without
   // any actionable marker before crossing the JS→native IPC bridge.
   'if(raw.indexOf("delta.text_append")>=0){' +
-  'if(contentBackground()){bufferDeltaText(raw);}' +
+  'bufferDeltaText(raw,parsed);' +
   'return;' +
   '}' +
   'if(raw.indexOf("approval")<0&&raw.indexOf("task.status")<0' +
   '&&raw.indexOf("message.assistant")<0&&raw.indexOf("delta.message_done")<0){return;}' +
   // Iteration 49D: ONE cached suppression probe per surviving frame. A
   // backgrounded document (hidden === true) skips the native isForeground()
-  // IPC entirely, and visible + foreground returns BEFORE JSON.parse, so the
-  // parse and extraction below can never run on a suppressed foreground reply.
+  // IPC entirely. Foreground completions take the ids-only receipt path;
+  // background preview extraction stays below it.
   'var fg=(!hidden)&&isForeground();' +
-  'if(fg){return;}' +
-  'var obj=JSON.parse(raw);' +
+  // Foreground completion receipts carry ids only. Deltas retain their
+  // fast return above, and no response text or DOM extraction runs here.
+  'if(fg){' +
+  'if(!chatFrame||!hasFn("notifyPayload")){return;}' +
+  'var receipt=parsed||nativeParse(raw);if(!receipt||typeof receipt!=="object"){return;}' +
+  'var receiptEvent=readText(receipt.event)||readText(receipt.type);' +
+  'if(receiptEvent!=="delta.message_done"&&receiptEvent!=="message.assistant"){return;}' +
+  'var receiptPayload=(receipt.payload&&typeof receipt.payload==="object")?receipt.payload:receipt;' +
+  'var receiptSession=readId(receiptPayload.session_id)||readId(receiptPayload.sessionId)||readId(receipt.session_id)||readId(receipt.sessionId);' +
+  'var receiptMessage=readId(receiptPayload.message_id)||readId(receiptPayload.messageId)||readId(receipt.message_id)||readId(receipt.messageId)||readId(receiptPayload.message&&receiptPayload.message.id);' +
+  'var receiptStatus=readText(receiptPayload.status)||readText(receipt.status);' +
+  'if(!receiptSession||!receiptMessage||!replyComplete(receiptEvent,receiptPayload,receiptStatus)){return;}' +
+  'if(viewingSession(receiptSession)){bridge.notifyPayload(JSON.stringify({eventId:"ws:"+receiptEvent+":"+receiptSession+":"+receiptMessage+":"+receiptStatus,' +
+  'source:"websocket",sessionId:receiptSession,messageId:receiptMessage,kind:"chat",contentStage:"final",cloudReceipt:true,replyComplete:true}));takeStreamBuffer(JSON.stringify([receiptSession,receiptMessage]));return;}' +
+  '}' +
+  'var obj=parsed||nativeParse(raw);' +
   'if(!obj||typeof obj!=="object"){return;}' +
   'var eventName=readText(obj.event)||readText(obj.type);' +
   'if(eventName==="delta.text_append"){return;}' +
@@ -812,21 +841,38 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'body=clampText(replyText,CHAT_PREVIEW_CHARS);' +
   '}else{return;}' +
   // Iteration 49D: `fg` was computed once above for this synchronous handler,
-  // so any visible+foreground frame already returned before parsing. No
+  // so any visible+foreground frame already returned via its receipt. No
   // second native isForeground() probe is needed on this path.
   'var url="";' +
   'try{url=notificationTargetUrl(payload.url||payload.chat_url,sessionId);}catch(e){url="";}' +
   'var eventId="ws:"+eventName+":"+sessionId+":"+messageId+":"+status;' +
   'var notificationPayload={eventId:eventId,source:"websocket",profileId:"",sessionId:sessionId,' +
   'messageId:messageId,title:title,body:body,url:url,kind:kind,silent:false,' +
+  'replyComplete:kind==="chat"?replyComplete(eventName,payload,status):false,' +
   'agentName:kind==="chat"?resolveAgentName(payload):"",' +
   'contentStage:kind==="chat"?(isReplacement?"replacement":(eventName==="delta.message_done"?"final":"preview")):"final",' +
   'unreadCount:0,timestamp:Date.now()};post(notificationPayload);retryPreview(notificationPayload);' +
   '}catch(e){}};' +
+  // Muse Noise frames are binary. Observe only protocol records after the
+  // page has decrypted and parsed them; preserve parser results, revivers and
+  // exceptions and never parse a frame twice or inspect encrypted bytes.
+  'var observingDecoded=false;' +
+  'JSON.parse=function(){' +
+  'var value=nativeParse.apply(this,arguments);' +
+  'try{if(binarySeen&&!observingDecoded&&value&&typeof value==="object"' +
+  '&&!Array.isArray(value)&&value.type==="event"&&typeof value.event==="string"' +
+  '&&value.payload&&typeof value.payload==="object"&&!Array.isArray(value.payload)' +
+  '&&typeof value.seq==="number"&&typeof value.ts_ms==="number"){' +
+  'var name=value.event;' +
+  'if(name==="delta.text_append"||name==="delta.message_done"||name==="message.assistant"' +
+  '||name==="task.status"||name==="approval_request"||name==="approval.request"){' +
+  'try{observingDecoded=true;handleMessage(arguments[0],null,value);}' +
+  'catch(e){}finally{observingDecoded=false;}}}}catch(e){}return value;};' +
   'var Wrapped=new Proxy(NativeWS,{' +
   'construct:function(target,args){' +
   'var ws=new target(...args);' +
-  'try{ws.addEventListener("message",function(ev){handleMessage(ev&&ev.data);});}catch(e){}' +
+  'try{ws.addEventListener("message",function(ev){var data=ev&&ev.data;' +
+  'if(data&&typeof data!=="string"){binarySeen=true;return;}handleMessage(data,ws);});}catch(e){}' +
   'return ws;' +
   '}' +
   '});' +
@@ -2391,6 +2437,7 @@ export function buildDefaultEnhancementScripts(): Array<ScriptItem> {
   scripts.push({ script: SHEET_REPLACEMENT_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: SCROLL_PERF_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: WEB_NOTIFICATION_BRIDGE_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
+  scripts.push({ script: NOTIFICATION_KEYBOARD_INTENT_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: ICON_BOOST_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   return scripts;
 }
