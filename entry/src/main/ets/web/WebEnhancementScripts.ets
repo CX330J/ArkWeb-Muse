@@ -209,7 +209,11 @@ const SHEET_MOTION_CSS: string =
   '{animation:none!important;transition-duration:0s!important}' +
   // Keep the exit animation name so the site's presence handler still unmounts the old sheet.
   'body > [data-state="closed"][data-muse-sheet-retiring]' +
-  '{opacity:0!important;animation-duration:1ms!important;transition:none!important}}';
+  '{opacity:0!important;animation-duration:1ms!important;transition:none!important}}' +
+  // Settings route panes keep the departing page mounted for 300 ms; shorten
+  // only those nested panes so old labels cannot slide over the new page.
+  '[data-slot="sheet-content"] .w-full.transition-transform.duration-300' +
+  '{transition-duration:1ms!important;transition-delay:0ms!important}';
 
 /** Keep the native update callback and promises; skip mobile chat snapshots
  * that overlap live text during ArkWeb composition. */
