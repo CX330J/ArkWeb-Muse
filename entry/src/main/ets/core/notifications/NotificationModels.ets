@@ -11,7 +11,7 @@
  * be exercised by the local Hypium JSVM without NotificationKit stubs.
  */
 
-import { isAllowedMuseHost } from '../constants/AppConfig';
+import { isAllowedMuseHost, MUSE_HOME_URL } from '../constants/AppConfig';
 
 /** Notification category — drives the HarmonyOS SlotType in the service. */
 export type NotificationKind = 'chat' | 'task' | 'approval' | 'system';
@@ -526,8 +526,15 @@ function readOptionalNonce(value: number | undefined): number | undefined {
 /** Repair older notifications that attached the main page to a side-chat id. */
 export function notificationConversationTarget(rawUrl: string, sessionId: string): string {
   const safe: string = sanitizeNotificationTargetUrl(rawUrl);
-  if (safe.length === 0 || sessionId === 'page-title' || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) {
+  if (sessionId === 'page-title' || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) {
     return safe;
+  }
+  if (safe.length === 0) {
+    // Older shade entries may have a session id but no URL. Repair only a
+    // genuinely empty URL; a supplied but unsafe target must remain rejected.
+    return rawUrl.trim().length === 0
+      ? MUSE_HOME_URL + '/thread/' + encodeURIComponent(sessionId)
+      : '';
   }
   const root: RegExpMatchArray | null = safe.match(/^(https:\/\/[^/?#]+)\/(?:chat\/?|thread\/?)?(?:[?#].*)?$/);
   if (root !== null && !/[?&](?:session_id|thread_id|conversation_id|chat_id|session|thread|conversation|chat)=/.test(safe)) {

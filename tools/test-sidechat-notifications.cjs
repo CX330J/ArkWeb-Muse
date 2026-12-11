@@ -43,8 +43,16 @@ const { ConversationReplies, isViewingReplySession } = require(path.join(root, '
       assert.equal(isViewingReplySession(route.url, 'side'), true);
     }
   }
-  assert.equal(models.notificationConversationTarget('https://untrusted.example/', 'side'), '');
+  assert.equal(models.notificationConversationTarget('', 'side'), 'https://muse.ai/thread/side',
+    'a legacy notification with a session id but no URL receives its canonical side-chat route');
+  assert.equal(models.notificationConversationTarget('https://untrusted.example/', 'side'), '',
+    'an unsafe supplied URL is never replaced with a trusted fallback');
   assert.equal(models.notificationConversationTarget('https://muse.ai/', '../bad'), 'https://muse.ai/');
+  const addresslessRoute = models.parseNotificationRoute(JSON.stringify({
+    profileId: 'p1', sessionId: 'side', url: '', action: 'open'
+  }));
+  assert.equal(addresslessRoute.url, 'https://muse.ai/thread/side',
+    'the exact WantAgent payload shape repairs the route before navigation');
   assert.equal(isViewingReplySession('https://muse.ai/chat/main', 'side'), false);
   assert.equal(isViewingReplySession('https://muse.ai/chat/side', 'side'), true);
   assert.equal(isViewingReplySession('https://untrusted.example/chat/side', 'side'), false);
