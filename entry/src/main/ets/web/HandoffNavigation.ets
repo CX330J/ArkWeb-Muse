@@ -13,12 +13,17 @@ export class HandoffNavigation {
   }
 
   request(url: string, epoch: number): void {
-    this.target = this.documentUrl(url);
+    this.target = url;
     this.epoch = epoch;
   }
 
+  requestedUrl(): string {
+    return this.target;
+  }
+
   matches(url: string): boolean {
-    return this.target.length > 0 && this.documentUrl(url) === this.target;
+    const targetDocument: string = this.documentUrl(this.target);
+    return targetDocument.length > 0 && this.documentUrl(url) === targetDocument;
   }
 
   present(url: string): void {

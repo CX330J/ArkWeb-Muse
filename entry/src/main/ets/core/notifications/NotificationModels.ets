@@ -586,6 +586,19 @@ export interface PendingNotificationResolution {
   remainingPendingUrl: string;
 }
 
+/** A notification can use a displayed document or join an in-flight load in the same host. */
+export function canReuseNotificationTarget(target: string, current: string, inFlight: string,
+  hasContent: boolean, loading: boolean): boolean {
+  const destination: string = sanitizeNotificationTargetUrl(target);
+  if (destination.length === 0) {
+    return false;
+  }
+  if (loading) {
+    return sanitizeNotificationTargetUrl(inFlight) === destination;
+  }
+  return hasContent && sanitizeNotificationTargetUrl(current) === destination;
+}
+
 /**
  * Pure gate-aware deferred jump helper.
  *

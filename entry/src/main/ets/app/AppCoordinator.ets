@@ -25,13 +25,11 @@ import {
   NotificationHostScope,
   NotificationRoute,
   NotificationThrottle,
-  PendingNotificationResolution,
   formatNotificationDisplay,
   isCurrentNotificationHost,
   parseBridgePayload,
   parseNotificationRoute,
   resolveNotificationThrottleTag,
-  resolvePendingNotificationUrl,
   sanitizeNotificationTargetUrl,
   titleUnreadMarker
 } from '../core/notifications/NotificationModels';
@@ -920,6 +918,12 @@ function buildKernelReloadOutcome(restarted: boolean,
  * idempotent init() and subscribes for snapshots. EntryAbility.onDestroy()
  * disposes it via disposeShared().
  */
+interface NotificationNavigationHost {
+  mountKey: string;
+  navigate: (url: string) => boolean;
+  resumeInitialLoad: () => void;
+}
+
 export class AppCoordinator {
   /**
    * Iter 42B: ONE coordinator per process. `EntryAbility.onCreate()` preloads
@@ -1040,22 +1044,10 @@ export class AppCoordinator {
   private pendingUrl: string = '';
   /** Route URL waiting for the post-switch web-host remount. */
   private pendingRouteUrl: string = '';
-  /**
-   * Sanitized notification target held while the proxy gate is closed. A
-   * cold-start tap can arrive long before the residential proxy is verified;
-   * loading it then would be aborted by MuseWebHost's onLoadIntercept and the
-   * target lost. Released the instant `proxyGateReady` flips true.
-   */
-  private pendingNotificationUrl: string = '';
-  /** Notification tap that arrived before init() / during a profile switch. */
-  private pendingNotificationRouteJson: string = '';
-  /**
-   * P1-2: true while the navigation currently in flight was issued by the
-   * notification flush. MuseWebHost's own gate-open reload (`loadGateTarget`)
-   * must not also fire in that window — two competing loads lose the target.
-   * Cleared as soon as a real Muse page begins loading.
-   */
-  private gateOpenNavigationOwned: boolean = false;
+  private pendingGateUrl: string = '';
+  private pendingNotificationRoute: NotificationRoute | null = null;
+  private switchingForNotification: boolean = false;
+  private notificationNavigationHost: NotificationNavigationHost | null = null;
   private downloadEventsBound: boolean = false;
   private downloadCompleted: boolean = false;
   /** Exact `emitter.on` callback references so dispose() can unregister them. */
@@ -1553,10 +1545,7 @@ export class AppCoordinator {
       this.initPromise = null;
       this.publish();
     }
-    // A notification tapped during cold start is replayed only now that the
-    // profile repository and controller wiring exist.
-    this.replayPendingNotificationRoute().catch((): void => {
-    });
+    this.resumeWebNavigation();
   }
 
   /**
@@ -2307,48 +2296,32 @@ export class AppCoordinator {
     if (view.ready && !this.startupTimeline.hasPhase(StartupPhase.FAST_GATE_OPEN)) {
       this.startupTimeline.mark(StartupPhase.FAST_GATE_OPEN, Date.now());
     }
-    // A cold-start notification tap was held closed-gate; the moment the gate
-    // opens this navigates the web host to the exact `muse.ai` target.
-    this.flushPendingNotificationUrl();
+    this.resumeWebNavigation();
   }
 
-  /**
-   * Gate-aware notification navigation: load the target immediately when the
-   * proxy gate is open, otherwise hold the sanitized URL until it opens.
-   */
-  private applyPendingNotificationUrl(url: string): void {
-    this.pendingNotificationUrl = url;
-    this.flushPendingNotificationUrl();
+  hasReservedWebNavigation(): boolean {
+    return this.pendingNotificationRoute !== null || this.pendingGateUrl.length > 0;
   }
 
-  /**
-   * Release the held notification URL if (and only if) the gate is now open.
-   * Unsafe targets are dropped outright by resolvePendingNotificationUrl so a
-   * held value can never spin in a retry loop. No-op when nothing is held.
-   */
-  private flushPendingNotificationUrl(): void {
-    if (this.pendingNotificationUrl.length === 0) {
+  /** The active host calls this after it attaches or observes an open network gate. */
+  resumeWebNavigation(): void {
+    if (!this.initialized || this.disposed || this.switching || this.switchingForNotification) {
       return;
     }
-    const resolution: PendingNotificationResolution =
-      resolvePendingNotificationUrl(this.pendingNotificationUrl, this.proxyGateReady);
-    this.pendingNotificationUrl = resolution.remainingPendingUrl;
-    if (resolution.navigateUrl.length > 0) {
-      // P1-2: the flush owns this navigation. Mark it BEFORE issuing loadUrl
-      // so a concurrent host-side gate-open reload can never race it.
-      this.gateOpenNavigationOwned = true;
-      this.loadUrl(resolution.navigateUrl);
+    if (this.pendingNotificationRoute !== null) {
+      this.advanceNotificationRoute(this.pendingNotificationRoute);
+      return;
+    }
+    const host: NotificationNavigationHost | null = this.getLiveNotificationHost();
+    if (host !== null && this.proxyGateReady && this.pendingGateUrl.length > 0 &&
+      host.navigate(this.pendingGateUrl)) {
+      this.pendingGateUrl = '';
     }
   }
 
-  /**
-   * P1-2: true while the navigation in flight was issued by the notification
-   * flush (see `flushPendingNotificationUrl`). The web host consults this so
-   * its own gate-open reload does not issue a second, competing navigation
-   * that would lose the notification target.
-   */
-  ownsGateOpenNavigation(): boolean {
-    return this.gateOpenNavigationOwned;
+  private getLiveNotificationHost(): NotificationNavigationHost | null {
+    const host: NotificationNavigationHost | null = this.notificationNavigationHost;
+    return host !== null && host.mountKey === this.webMountKey ? host : null;
   }
 
   /** Gate overlay "重试连接": re-run automation or enable the manual proxy. */
@@ -2639,8 +2612,7 @@ export class AppCoordinator {
     this.idlePrefetchDone = false;
     this.idlePrefetchRoutes = [];
     this.idlePrefetchIndex = 0;
-    // P1-2: the controller that owned the gate-open navigation is gone.
-    this.gateOpenNavigationOwned = false;
+    this.notificationNavigationHost = null;
     this.webMountKey = this.buildMountKey();
   }
 
@@ -3245,11 +3217,8 @@ export class AppCoordinator {
     } finally {
       this.switching = false;
       this.publish();
+      this.resumeWebNavigation();
     }
-    // A notification tap that arrived mid-remount was stashed (never dropped):
-    // replay it now that the switch lock is released.
-    this.replayPendingNotificationRoute().catch((): void => {
-    });
   }
 
   async createProfile(): Promise<void> {
@@ -3329,10 +3298,8 @@ export class AppCoordinator {
     } finally {
       this.switching = false;
       this.publish();
+      this.resumeWebNavigation();
     }
-    // Same rule as switchProfile(): a tap stashed mid-remount is replayed.
-    this.replayPendingNotificationRoute().catch((): void => {
-    });
   }
 
   async saveEditedFingerprint(profileId: string, updatedFp: MobileUsFingerprint): Promise<void> {
@@ -5461,7 +5428,14 @@ export class AppCoordinator {
   // web host integration
   // --------------------------------------------------------------------------
 
-  attachController(controller: webview.WebviewController): void {
+  attachController(controller: webview.WebviewController, mountKey: string,
+    navigate: (url: string) => boolean, resumeInitialLoad: () => void): void {
+    if (this.disposed || mountKey !== this.webMountKey) {
+      return;
+    }
+    const host: NotificationNavigationHost = { mountKey: mountKey, navigate: navigate,
+      resumeInitialLoad: resumeInitialLoad };
+    this.notificationNavigationHost = host;
     this.controller = controller;
     // Iter 39: monotonic ATTACH anchor for the cold-start timeline.
     this.startupTimeline.mark(StartupPhase.ATTACH, Date.now());
@@ -5482,13 +5456,8 @@ export class AppCoordinator {
       this.downloadCoordinator = coordinator;
       this.subscribeDownloadEvents();
     }
-    // A notification tapped while a profile switch was remounting wins over
-    // the generic pending navigation: it is the user's explicit intent. The
-    // gate may still be closed, in which case flush() keeps holding it.
-    if (this.pendingNotificationUrl.length > 0) {
-      this.pendingRouteUrl = '';
-      this.pendingUrl = '';
-      this.flushPendingNotificationUrl();
+    if (this.hasReservedWebNavigation()) {
+      this.resumeWebNavigation();
       return;
     }
     if (this.pendingRouteUrl.length > 0) {
@@ -5507,12 +5476,6 @@ export class AppCoordinator {
 
   noteWebLoadState(state: WebLoadState): void {
     this.currentUrl = state.currentUrl;
-    // P1-2: a real http(s) Muse document has begun loading — the notification
-    // flush's navigation (if any) is now in flight on the live controller, so
-    // the web host no longer needs to treat it as owned.
-    if (state.isLoading && isMuseOrigin(state.currentUrl)) {
-      this.gateOpenNavigationOwned = false;
-    }
     // Iter 44B: a clean Muse page end proves this profile's session actually
     // loaded, so a later capture is trustworthy. Guarded by `switching` so a
     // late event from the OUTGOING host can never certify the INCOMING one.
@@ -5837,75 +5800,81 @@ export class AppCoordinator {
     }
   }
 
-  /**
-   * Notification click-through: switch to the target profile (if needed),
-   * load the session URL once the remounted web host is ready, and clear the
-   * profile's notifications/badge.
-   */
-  async handleNotificationRoute(routeJson: string): Promise<void> {
-    if (!this.initialized) {
-      // Cold-start race: EntryAbility writes the route before init() has
-      // finished. Stash the LATEST tap and replay it at the end of init().
-      this.pendingNotificationRouteJson = routeJson;
-      return;
-    }
+  /** Register the tap before the shell can issue its default first load. */
+  queueNotificationRoute(routeJson: string): void {
     const route: NotificationRoute | null = parseNotificationRoute(routeJson);
     if (route === null) {
       return;
     }
-    if (this.switching) {
-      // A remount is already in flight: the live controller belongs to the
-      // OLD profile and is about to be torn down, so any navigation here
-      // would be lost. Stash the tap; the switch finally-block replays it.
-      this.pendingNotificationRouteJson = routeJson;
+    const pending: NotificationRoute | null = this.pendingNotificationRoute;
+    if (pending !== null && pending.profileId === route.profileId &&
+      pending.sessionId === route.sessionId && pending.url === route.url) {
       return;
     }
+    this.pendingUrl = '';
+    this.pendingRouteUrl = '';
+    this.pendingGateUrl = '';
+    this.pendingNotificationRoute = route;
+    this.resumeWebNavigation();
+  }
+
+  private advanceNotificationRoute(route: NotificationRoute): void {
     const resolution: NotificationProfileResolution = resolveNotificationTargetProfile(
       this.profiles, this.activeProfile.id, route.profileId);
     if (resolution.missingTarget) {
       this.toast('目标账号已不存在，已保留当前账号');
+      this.releaseNotificationRoute(route, true);
       return;
     }
     if (resolution.shouldSwitch) {
-      // The current controller belongs to the OLD profile and is about to be
-      // replaced by the remount; defer the URL until attachController(). It is
-      // stored as a notification target so it is also held if the proxy gate
-      // re-closes mid-switch (a closed gate would abort the load).
-      this.pendingRouteUrl = '';
-      this.pendingNotificationUrl = route.url;
-      await this.switchProfile(resolution.targetProfileId);
-      if (this.activeProfile.id !== resolution.targetProfileId) {
-        // Switch failed (busy / deleted): never leave a stale route pending.
-        this.pendingNotificationUrl = '';
-        this.toast('目标账号切换未完成，已保留当前页面');
+      this.switchForNotification(route, resolution.targetProfileId).catch((): void => {
+        CoreServices.logger.warn(TAG, 'notification profile switch failed');
+      });
+      return;
+    }
+    if (route.url.length === 0) {
+      if (route.sessionId.length > 0) {
+        this.toast('通知未提供会话地址，请在 Muse 会话列表查看');
+      }
+      this.releaseNotificationRoute(route, true);
+    } else {
+      const host: NotificationNavigationHost | null = this.getLiveNotificationHost();
+      if (!this.proxyGateReady || host === null || !host.navigate(route.url)) {
         return;
       }
-    } else if (route.url.length > 0) {
-      // Gate-aware: load now on a warm start, or hold until the proxy gate
-      // opens so a cold-start tap is never dropped by onLoadIntercept.
-      this.applyPendingNotificationUrl(route.url);
-    } else if (route.sessionId.length > 0) {
-      this.toast('通知未提供会话地址，请在 Muse 会话列表查看');
+      this.releaseNotificationRoute(route, false);
     }
     const context: common.UIAbilityContext | null = this.context;
     if (context !== null) {
-      this.notificationService.clearProfileNotifications(this.activeProfile.id)
+      this.notificationService.clearProfileNotifications(resolution.targetProfileId)
         .catch((): void => {
+          CoreServices.logger.warn(TAG, 'could not clear opened profile notifications');
         });
     }
   }
 
-  /**
-   * Replays a notification tap that arrived before init() finished. Runs
-   * after profiles/controller are ready so the switch + navigation are real.
-   */
-  private async replayPendingNotificationRoute(): Promise<void> {
-    const routeJson: string = this.pendingNotificationRouteJson;
-    if (routeJson.length === 0) {
+  private releaseNotificationRoute(route: NotificationRoute, resumeInitialLoad: boolean): void {
+    if (this.pendingNotificationRoute !== route) {
       return;
     }
-    this.pendingNotificationRouteJson = '';
-    await this.handleNotificationRoute(routeJson);
+    this.pendingNotificationRoute = null;
+    if (resumeInitialLoad) {
+      this.getLiveNotificationHost()?.resumeInitialLoad();
+    }
+  }
+
+  private async switchForNotification(route: NotificationRoute, profileId: string): Promise<void> {
+    this.switchingForNotification = true;
+    try {
+      await this.switchProfile(profileId);
+    } finally {
+      this.switchingForNotification = false;
+      if (this.pendingNotificationRoute === route && this.activeProfile.id !== profileId) {
+        this.toast('目标账号切换未完成，已保留当前页面');
+        this.releaseNotificationRoute(route, true);
+      }
+      this.resumeWebNavigation();
+    }
   }
 
   handlePermissionRequest(event: OnPermissionRequestEvent): void {
@@ -5944,7 +5913,7 @@ export class AppCoordinator {
     if (!this.proxyGateReady && (url.startsWith('https://') || url.startsWith('http://'))) {
       const safeTarget: string = sanitizeNotificationTargetUrl(url);
       if (safeTarget.length > 0) {
-        this.pendingNotificationUrl = safeTarget;
+        this.pendingGateUrl = safeTarget;
         return;
       }
     }

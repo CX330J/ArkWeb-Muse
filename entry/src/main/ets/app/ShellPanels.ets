@@ -1011,10 +1011,8 @@ export struct MuseWebHostPanel {
           onRetryProxyGate: (): void => {
             this.coordinator?.retryProxyGate();
           },
-          // audit-2 P1-2: while the notification flush owns the navigation in
-          // flight, the host must NOT issue a second competing gate-open load.
-          onGateOpenLoadRequested: (): boolean =>
-            this.coordinator !== null ? this.coordinator.ownsGateOpenNavigation() : false,
+          hasReservedNavigation: (): boolean => this.coordinator?.hasReservedWebNavigation() === true,
+          onNavigationReady: (): void => { this.coordinator?.resumeWebNavigation(); },
           onOpenProxySettings: (): void => {
             this.onOpenProxySettings();
           },
@@ -1022,8 +1020,9 @@ export struct MuseWebHostPanel {
           bottomInsetVp: this.bottomInsetVp,
           navCommandTick: this.navCommandTick,
           pendingNavCommand: this.pendingNavCommand,
-          onControllerReady: (controller: webview.WebviewController): void => {
-            this.coordinator?.attachController(controller);
+          onControllerReady: (controller: webview.WebviewController, navigate: (url: string) => boolean,
+            resumeInitialLoad: () => void): void => {
+            this.coordinator?.attachController(controller, mountKey, navigate, resumeInitialLoad);
           },
           onLoadStateChange: (state: WebLoadState): void => {
             this.onLoadStateChange(state);

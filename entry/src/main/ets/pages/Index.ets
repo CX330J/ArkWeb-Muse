@@ -18,7 +18,6 @@ import {
   SCREEN_HEIGHT_VP, SCREEN_WIDTH_VP
 } from '../core/constants/StorageKeys';
 import { appLogger } from '../core/logging/SafeLogger';
-import { NOTIFICATION_ROUTE_KEY } from '../core/notifications/NotificationModels';
 import { shouldShowUpdateBadge } from '../core/update/GitHubUpdateChecker';
 import { MuseAccountProfile } from '../contracts/ProfileContracts';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
@@ -38,7 +37,7 @@ import {
 } from '../ui/theme/DesignTokens';
 import { describeCatchError } from '../web/WebErrorText';
 
-/** hilog tag for shell bootstrap / notification routing failures. */
+/** hilog tag for shell bootstrap failures. */
 const TAG: string = 'Index';
 /** Width threshold (vp) below which the hub renders as a bottom sheet. */
 const PHONE_BREAKPOINT_VP: number = 700;
@@ -64,8 +63,6 @@ struct Index {
   /** Live soft keyboard height (vp, 0 = closed) — lifts the floating pill. */
   @StorageProp(IME_HEIGHT_VP) private imeHeightVp: number = 0;
   @StorageProp(DEEP_LINK_URL) @Watch('onDeepLinkChanged') private deepLinkUrl: string = '';
-  /** Pending notification click-through written by EntryAbility. */
-  @StorageProp(NOTIFICATION_ROUTE_KEY) @Watch('onNotificationRouteChanged') private notificationRouteJson: string = '';
 
   @State @Watch('onUiChanged') private ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
   @State private webLoadState: WebLoadState = emptyWebLoadState();
@@ -174,13 +171,7 @@ struct Index {
     }
   }
 
-  private onNotificationRouteChanged(): void { this.tryRouteNotification(); }
-
   /**
-   * Cold-start notification taps are written to AppStorage before this page
-   * exists, so the @StorageProp watch may not fire. Retry whenever a fresh
-   * snapshot arrives until the coordinator is initialized.
-   *
    * Every pushed snapshot also runs here: a changed `webMountKey` means the
    * keyed web host is being remounted for a different account/fingerprint, so
    * bump the close-overlay tick and clear the local overlay flag to tear down
@@ -188,25 +179,11 @@ struct Index {
    * (audit-2 P1-6).
    */
   private onUiChanged(): void {
-    this.tryRouteNotification();
     if (this.ui.webMountKey !== this.lastWebMountKey) {
       this.lastWebMountKey = this.ui.webMountKey;
       this.closeOverlayTick = this.closeOverlayTick + 1;
       this.overlayOpen = false;
     }
-  }
-
-  private tryRouteNotification(): void {
-    if (this.notificationRouteJson.length === 0 || !this.ui.initialized) {
-      return;
-    }
-    const routeJson: string = this.notificationRouteJson;
-    // Consume first so a failed route can never loop forever.
-    AppStorage.setOrCreate(NOTIFICATION_ROUTE_KEY, '');
-    this.coordinator.handleNotificationRoute(routeJson).catch((err: Error): void => {
-      // Redacted catch summary — route payloads may carry account URLs.
-      appLogger.warn(TAG, 'notification route failed: ' + describeCatchError(err));
-    });
   }
 
   private sendNav(command: WebNavCommand): void {

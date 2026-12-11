@@ -126,6 +126,7 @@ import {
 import { appLogger } from '../core/logging/SafeLogger';
 import {
   APP_FOREGROUND_KEY,
+  canReuseNotificationTarget,
   NotificationHostScope,
   NOTIFY_PAYLOAD_SENTINEL
 } from '../core/notifications/NotificationModels';
@@ -614,7 +615,8 @@ export struct MuseWebHost {
   @Prop @Watch('onPipelinedSwitchTick') pipelinedSwitchTick: number = 0;
 
   /** Parent callbacks — permissions / file chooser / new window / menu UI. */
-  onControllerReady?: (controller: webview.WebviewController) => void;
+  onControllerReady?: (controller: webview.WebviewController, navigate: (url: string) => boolean,
+    resumeInitialLoad: () => void) => void;
   onLoadStateChange?: (state: WebLoadState) => void;
   onShowFileSelectorCallback?: (event: OnShowFileSelectorEvent) => boolean;
   onPermissionRequestCallback?: (event: OnPermissionRequestEvent) => void;
@@ -630,17 +632,8 @@ export struct MuseWebHost {
   /** Optional cancel/withdraw sink for `museNotifyBridge.cancel(tag)`. */
   onWebNotificationCancel?: (tag: string, scope: NotificationHostScope) => void;
 
-  /**
-   * Optional cold-start navigation authority (P1-2 / audit-2).
-   *
-   * The coordinator may navigate the shared controller to a notification
-   * deep link BEFORE the proxy gate opens. When this hook returns true the
-   * coordinator already issued that navigation, so the host must NOT
-   * overwrite it with `loadGateTarget()` / `loadInitialUrl()`; it only marks
-   * the first load as done. Returning false (or leaving the hook undefined)
-   * preserves the exact pre-existing behavior for every other caller.
-   */
-  onGateOpenLoadRequested?: () => boolean;
+  hasReservedNavigation?: () => boolean;
+  onNavigationReady?: () => void;
 
   private controller: webview.WebviewController = new webview.WebviewController();
   private recoveryPolicy: RenderRecoveryPolicy = new RenderRecoveryPolicy();
@@ -920,8 +913,6 @@ export struct MuseWebHost {
       return;
     }
     if (this.proxyGateReady) {
-      const homeRequested: boolean = this.pendingHandoffHome;
-      this.pendingHandoffHome = false;
       if (this.retainedNetworkDocument && this.canTouchController()) {
         try {
           this.controller.setNetworkAvailable(true);
@@ -932,22 +923,21 @@ export struct MuseWebHost {
       }
       this.retainedNetworkDocument = false;
       // 1) PRIMARY NAVIGATION FIRST: nothing may open a socket ahead of it.
+      this.onNavigationReady?.();
+      const reserved: boolean = this.hasReservedNavigation?.() === true;
+      const homeRequested: boolean = this.pendingHandoffHome;
+      this.pendingHandoffHome = false;
       const shouldLoad: boolean = !this.firstLoadDone || this.needsReloadOnGateOpen;
       this.needsReloadOnGateOpen = false;
-      if (this.deferredRenderRecovery) {
+      if (!reserved && this.deferredRenderRecovery) {
         // A renderer recovery was granted while the gate was closed: it owns
         // the reload (same target), so do not issue a second load.
         this.deferredRenderRecovery = false;
         if (this.canTouchController()) {
           this.performRenderReload();
         }
-      } else if (this.canTouchController() && (shouldLoad || homeRequested)) {
-        // P1-2: a coordinator-issued cold-start navigation (notification
-        // deep link) owns the controller. Marking the first load done keeps
-        // the host from ever replacing that document with the home page.
-        if (this.onGateOpenLoadRequested !== undefined && this.onGateOpenLoadRequested()) {
-          this.firstLoadDone = true;
-        } else if (homeRequested) {
+      } else if (!reserved && this.canTouchController() && (shouldLoad || homeRequested)) {
+        if (homeRequested) {
           this.navigateHome();
         } else {
           this.loadGateTarget();
@@ -1207,11 +1197,49 @@ export struct MuseWebHost {
     }
     this.firstLoadDone = true;
     this.firstLoadCompleted = false;
+    this.needsReloadOnGateOpen = false;
     if (isMuseOrigin(this.initialUrl)) {
       this.lastRealUrl = this.initialUrl;
     }
     this.markLoadStarted();
     this.dispatchBlanklessLoad(this.initialUrl);
+  }
+
+  private resumeInitialLoad(): void {
+    if (this.proxyGateReady && this.canTouchController() && this.hasReservedNavigation?.() !== true) {
+      this.loadInitialUrl();
+    }
+  }
+
+  private navigateNotificationTarget(target: string): boolean {
+    if (!this.proxyGateReady || !WebEgressGate.isOpen() || !this.canTouchController()) {
+      return false;
+    }
+    const rendererReady: boolean = !this.deferredRenderRecovery && this.reloadTimerId < 0;
+    if (rendererReady && canReuseNotificationTarget(target, this.currentUrlSafe(), this.navigation.requestedUrl(),
+      this.navigation.hasContent, this.isLoading)) {
+      appLogger.info(TAG, 'notification navigation reused existing target');
+      return true;
+    }
+    const firstLoad: boolean = !this.firstLoadDone;
+    if (firstLoad) {
+      this.markLoadStarted();
+    }
+    const started: boolean = firstLoad ? this.dispatchBlanklessLoad(target) : this.safeLoadUrl(target);
+    if (!started) {
+      return false;
+    }
+    this.firstLoadDone = true;
+    this.isLoading = true;
+    this.needsReloadOnGateOpen = false;
+    this.deferredRenderRecovery = false;
+    this.pendingHandoffHome = false;
+    if (this.reloadTimerId >= 0) {
+      clearTimeout(this.reloadTimerId);
+      this.reloadTimerId = -1;
+    }
+    appLogger.info(TAG, 'notification navigation dispatched target');
+    return true;
   }
 
   /**
@@ -1231,11 +1259,11 @@ export struct MuseWebHost {
    * transition tick between steps 1 and 4 cancels the stale enable. Nothing
    * here ever logs the opaque key or the target URL.
    */
-  private dispatchBlanklessLoad(target: string): void {
+  private dispatchBlanklessLoad(target: string): boolean {
     // Iter 51: a stale timer / microtask must never dispatch a load (or a
     // Blankless `get`) on a controller that is detached or disposed.
     if (target.length === 0 || !this.canTouchController()) {
-      return;
+      return false;
     }
     let prepared: BlanklessPrepareResult | null = null;
     if (this.proxyGateReady) {
@@ -1261,11 +1289,12 @@ export struct MuseWebHost {
       // Controller died between the guard and the load (renderer restart /
       // remount race). Drop the prepared key: a `set` without a live load
       // would throw native errors.
-      return;
+      return false;
     }
     if (prepared !== null) {
       this.commitBlanklessLoad(prepared);
     }
+    return true;
   }
 
   /**
@@ -1843,11 +1872,7 @@ export struct MuseWebHost {
               // the epoch guard still dedupes an already-warmed window.
               // P1-2: a coordinator-issued cold-start navigation wins over
               // the configured initial URL (notification deep link).
-              if (this.onGateOpenLoadRequested !== undefined && this.onGateOpenLoadRequested()) {
-                this.firstLoadDone = true;
-              } else {
-                this.loadInitialUrl();
-              }
+              this.resumeInitialLoad();
               // P2-17 / Iteration 40B: NO prewarm of ANY kind here — no
               // synchronous prewarmMuseOrigins(), no post-gate timer. The
               // lean secondary-origin warm-up is armed from the first
@@ -1855,9 +1880,9 @@ export struct MuseWebHost {
               // keeps the freshly verified proxy exit exclusively during
               // cold start.
             }
-            if (this.onControllerReady) {
-              this.onControllerReady(this.controller);
-            }
+            this.onControllerReady?.(this.controller,
+              (target: string): boolean => this.navigateNotificationTarget(target),
+              (): void => { this.resumeInitialLoad(); });
           })
           .onConsole((event: OnConsoleEvent): boolean => {
             // [MUSE_PERF] is the in-page, numeric-only post-load probe

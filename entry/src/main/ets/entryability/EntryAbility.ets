@@ -36,7 +36,6 @@ import {
 } from '../core/constants/StorageKeys';
 import {
   APP_FOREGROUND_KEY,
-  NOTIFICATION_ROUTE_KEY,
   NotificationRoute,
   serializeNotificationRoute
 } from '../core/notifications/NotificationModels';
@@ -175,6 +174,7 @@ export default class EntryAbility extends UIAbility {
   private contentLoaded: boolean = false;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    const hasNotification: boolean = this.registerNotificationWant(want);
     // Iter 42B: bootstrap the PROCESS-SHARED AppCoordinator HERE, before
     // onWindowStageCreate() even runs. CoreServices (prefs + HUKS vault),
     // ProfileRepository.init(), settings, the core load and the startup proxy
@@ -215,17 +215,10 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate(IME_HEIGHT_VP, 0);
 
     // Cold-start deep link: validate want.uri before anything else.
-    const coldStartUrl: string = this.extractAllowedDeepLink(want);
+    const coldStartUrl: string = hasNotification ? '' : this.extractAllowedDeepLink(want);
     AppStorage.setOrCreate(DEEP_LINK_URL, coldStartUrl);
     if (coldStartUrl.length > 0) {
       appLogger.info(TAG, 'cold start deep link accepted');
-    }
-
-    // Cold-start notification tap: stash the routing record for Index.
-    const coldStartRoute: string = this.extractNotificationRoute(want);
-    if (coldStartRoute.length > 0) {
-      AppStorage.setOrCreate(NOTIFICATION_ROUTE_KEY, coldStartRoute);
-      appLogger.info(TAG, 'cold start notification route accepted');
     }
 
     // Align the app language with the mobile-US persona (default on).
@@ -234,6 +227,9 @@ export default class EntryAbility extends UIAbility {
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    if (this.registerNotificationWant(want)) {
+      return;
+    }
     // Warm-start deep link: republish only when the URL changed.
     const deepLinkUrl: string = this.extractAllowedDeepLink(want);
     if (deepLinkUrl.length > 0) {
@@ -242,15 +238,6 @@ export default class EntryAbility extends UIAbility {
         AppStorage.setOrCreate(DEEP_LINK_URL, deepLinkUrl);
         appLogger.info(TAG, 'warm start deep link accepted');
       }
-    }
-    // Warm-start notification tap: Index consumes and clears this key.
-    const routeJson: string = this.extractNotificationRoute(want);
-    if (routeJson.length > 0) {
-      const previousRoute: string | undefined = AppStorage.get<string>(NOTIFICATION_ROUTE_KEY);
-      if (previousRoute !== routeJson) {
-        AppStorage.setOrCreate(NOTIFICATION_ROUTE_KEY, routeJson);
-      }
-      appLogger.info(TAG, 'warm start notification route accepted');
     }
     appLogger.info(TAG, 'ability onNewWant');
   }
@@ -418,6 +405,15 @@ export default class EntryAbility extends UIAbility {
    * deep link). Unsafe URLs are dropped; the route itself is still usable
    * for account switching.
    */
+  private registerNotificationWant(want: Want): boolean {
+    const route: string = this.extractNotificationRoute(want);
+    if (route.length === 0) {
+      return false;
+    }
+    AppCoordinator.acquireShared().queueNotificationRoute(route);
+    return true;
+  }
+
   private extractNotificationRoute(want: Want): string {
     const parameters: Record<string, Object> | undefined = want.parameters;
     if (parameters === undefined || parameters === null) {

@@ -50,6 +50,15 @@ Module._load = function (name, parent, main) {
   return previousLoad.call(this, name, parent, main);
 };
 (async () => {
+  await test('a healthy same-chat document or pending same-chat load is reused', () => {
+    const chat = 'https://muse.ai/chat/fixture';
+    const other = 'https://muse.ai/chat/other';
+    assert.equal(models.canReuseNotificationTarget(chat, chat, '', true, false), true);
+    assert.equal(models.canReuseNotificationTarget(chat, other, chat, false, true), true);
+    assert.equal(models.canReuseNotificationTarget(chat, chat, other, true, true), false);
+    assert.equal(models.canReuseNotificationTarget(chat, chat, '', false, false), false);
+    assert.equal(models.canReuseNotificationTarget(chat, other, '', true, false), false);
+  });
   await test('native background with document visible keeps reply prefix', () => {
     const f = fixture({ hidden: false, foreground: false });
     f.ws.frame({ event: 'delta.text_append',
