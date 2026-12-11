@@ -22,6 +22,8 @@ const scripts = require('../entry/src/main/ets/web/WebEnhancementScripts.ets');
 const sheetScript = scripts.buildDefaultEnhancementScripts()
   .find(entry => entry.script.includes('__museSheetReplacementObserved')).script;
 assert.ok(scripts.HOVER_FIX_JS.includes('.w-full.transition-transform.duration-300{transition-duration:1ms!important;transition-delay:0ms!important}'));
+assert.ok(scripts.HOVER_FIX_JS.includes('.translate-x-full,'));
+assert.ok(scripts.HOVER_FIX_JS.includes('.-translate-x-full{visibility:hidden!important}'));
 const replacement = 'data-muse-sheet-replacement';
 const retiring = 'data-muse-sheet-retiring';
 

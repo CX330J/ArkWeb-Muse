@@ -213,7 +213,13 @@ const SHEET_MOTION_CSS: string =
   // Settings route panes keep the departing page mounted for 300 ms; shorten
   // only those nested panes so old labels cannot slide over the new page.
   '[data-slot="sheet-content"] .w-full.transition-transform.duration-300' +
-  '{transition-duration:1ms!important;transition-delay:0ms!important}';
+  '{transition-duration:1ms!important;transition-delay:0ms!important}' +
+  // The departing pane can outlive its route while the parent sheet remains
+  // visible. Hide both off-screen directions to prevent stale text painting
+  // over the newly active settings page.
+  '[data-slot="sheet-content"] .w-full.transition-transform.duration-300.translate-x-full,' +
+  '[data-slot="sheet-content"] .w-full.transition-transform.duration-300.-translate-x-full' +
+  '{visibility:hidden!important}';
 
 /** Keep the native update callback and promises; skip mobile chat snapshots
  * that overlap live text during ArkWeb composition. */
