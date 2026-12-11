@@ -98,7 +98,12 @@ const nodeLabel = node => [node.description, node.text, node.accessibilityText].
 function findCapsule(nodes) {
   const usable = nodes.filter(node => node.visible !== 'false' && node.enabled !== 'false' && boundsCenter(node));
   return usable.find(node => /控制悬浮条/.test(nodeLabel(node))) ||
-    usable.find(node => /当前账号徽标|打开控制中枢|打开控制中心/.test(nodeLabel(node)));
+    usable.find(node => /当前账号徽标|打开控制中枢|打开控制中心/.test(nodeLabel(node))) ||
+    // Some simulator accessibility trees expose only the visible account
+    // glyph (for example M2) and omit the parent row description. The glyph
+    // is still the same hit target, so use it as a final bounded fallback
+    // instead of marking the proxy scenario unavailable.
+    usable.find(node => /^M[0-9]+$/.test(String(node.text || '').trim()));
 }
 
 function writeReports(output, state) {
@@ -298,16 +303,19 @@ async function main(args, dependencies = {}) {
                 tracing = /OpenRecording done/.test(begin);
                 if (!tracing) event(app, 'metric-unavailable', { metric: 'trace-start', cycle });
               }
-              const motionStart = Number((await shell('cat /proc/uptime')).split(' ')[0]);
               const width = app.width || 1256, height = app.height || 2760;
               await input('swipe', Math.round(width * .7), Math.round(height * .7), Math.round(width * .7), Math.round(height * .3), 900);
               await input('swipe', Math.round(width * .7), Math.round(height * .3), Math.round(width * .7), Math.round(height * .7), 900);
-              sample.motionRange = { start: motionStart, end: Number((await shell('cat /proc/uptime')).split(' ')[0]) };
+              // Each cycle owns a fresh hitrace recording, so the trace file
+              // already bounds the motion sample. HarmonyOS simulator images
+              // deny /proc/uptime to application shells; relying on it made
+              // every otherwise-valid cycle fail with HDC_COMMAND_FAILED.
+              sample.motionRange = { start: null, end: null };
             } finally {
               if (tracing) {
                 await shell('hitrace --trace_finish -o /data/local/tmp/arkweb-stress.trace');
                 const trace = await receive('/data/local/tmp/arkweb-stress.trace', app.id + '-' + phase + '-' + cycle + '.trace');
-                sample.frames = await parseFrameTrace(trace, sample.pid, sample.motionRange);
+                sample.frames = await parseFrameTrace(trace, sample.pid);
                 if (!args.includes('--keep-traces')) fs.unlinkSync(trace);
                 if (!sample.frames.available) event(app, 'metric-unavailable', { metric: 'app-buffer-frames', cycle });
               }

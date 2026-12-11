@@ -40,6 +40,8 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     const expanded = { text: '控制悬浮条已展开，当前 M2，再次点击打开控制中枢', bounds: '[720,1400][1240,1530]' };
     assert.equal(findCapsule([{ text: 'Muse', bounds: '[0,0][0,0]' }, collapsed]), collapsed);
     assert.equal(findCapsule([expanded]), expanded);
+    const simulatorGlyph = { text: 'M2', bounds: '[1154,1467][1245,1558]' };
+    assert.equal(findCapsule([simulatorGlyph]), simulatorGlyph);
     assert.equal(findCapsule([{ ...collapsed, visible: 'false' }]), undefined);
     assert.equal(findCapsule([{ ...collapsed, enabled: 'false' }]), undefined);
     assert.deepEqual(boundsCenter(expanded), [980, 1465]);
