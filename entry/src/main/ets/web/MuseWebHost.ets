@@ -1887,7 +1887,9 @@ export struct MuseWebHost {
             permission: NOTIFY_BRIDGE_PERMISSION
           })
           .optimizeParserBudget(true)
-          .bypassVsyncCondition(WebBypassVsyncCondition.SCROLLBY_FROM_ZERO_OFFSET)
+          // Keep the engine's default VSync scheduling. API 26 emulator
+          // crashes resolve to OnSetBypassVsyncCondition during frame-sink
+          // replacement, so do not send this optional compositor override.
           .enableFollowSystemFontWeight(true)
           // 2in1-conditional attribute: applied via modifier (phone/tablet only).
           .attributeModifier(FULLSCREEN_VIDEO_OVERLAY)

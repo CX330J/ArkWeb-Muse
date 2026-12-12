@@ -27,7 +27,7 @@
  * so second-level popups load in-place instead of stalling).
  *
  * Performance parity with MuseWebHost (verified API 26 web.d.ts): async
- * render mode, HTTP cache reuse, parser-budget optimization, vsync bypass
+ * render mode, HTTP cache reuse, parser-budget optimization, default VSync
  * for scroll-from-zero, contained overscroll, hidden scrollbars, immersive
  * keyboard, media proxy, meta-viewport parsing, per-controller BFCache
  * (4 pages / 5 min), Accept-Language on the deferred load and the same
@@ -536,7 +536,7 @@ export struct WebOAuthSheet {
           // 2in1-conditional attribute: applied via modifier (phone/tablet only).
           .attributeModifier(META_VIEWPORT)
           .optimizeParserBudget(true)
-          .bypassVsyncCondition(WebBypassVsyncCondition.SCROLLBY_FROM_ZERO_OFFSET)
+          // Match the main host's default compositor scheduling.
           .overScrollMode(OverScrollMode.NEVER)
           .horizontalScrollBarAccess(false)
           .verticalScrollBarAccess(false)
