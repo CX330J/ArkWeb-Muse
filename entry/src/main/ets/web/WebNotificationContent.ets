@@ -11,6 +11,7 @@ import { CHAT_NOTIFICATION_PREVIEW_CHARS } from '../core/notifications/Notificat
 export const WEB_UNREAD_REPLY_HELPERS: string = [
   "var replyBaseline=null;",
   "var replyBackground=false;",
+  "var titleProtocolReply=null;",
   "var chatLog=function(){return document.querySelector('[role=\"log\"]');};",
   "var replyCursor=function(log){",
   "  if(!log){return null;}",
@@ -43,7 +44,7 @@ export const WEB_UNREAD_REPLY_HELPERS: string = [
   "var trackReplyVisibility=function(){",
   "  var background=contentBackground();",
   "  if(background&&!replyBackground){replyBaseline=snapshotReply();}",
-  "  if(!background){replyBaseline=null;}",
+  "  if(!background){replyBaseline=null;titleProtocolReply=null;}",
   "  replyBackground=background;",
   "};",
   "window.addEventListener(\"muse-host-visibility\",trackReplyVisibility);",

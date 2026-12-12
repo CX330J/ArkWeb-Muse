@@ -280,6 +280,51 @@ if (require.main === module) (async () => {
       assert.equal(other.isUpdate, false);
     }
   });
+  await test('count-only title correlates a completed protocol reply when its DOM is unavailable', () => {
+    for (const main of [false, true]) {
+      const f = fixture({ hidden: false, foreground: true });
+      if (main) f.location.href = 'https://muse.ai/';
+      const session = main ? 'actual-main' : 's1';
+      f.setNativeForeground(false);
+      f.ws.frame(done('completed-reply', { session_id: session,
+        ...(main ? { is_thread: false, chat_context: { originating_channel: 'main' } } : {}),
+        text: 'Actual reply' }));
+      vm.runInContext('Date.now = () => ' + (Date.now() + 10000), f.context);
+      f.document.title = '(1) Muse';
+      f.win.__museScheduleUnreadTitle();
+      while (f.timers.length) f.timers.shift()();
+      assert.equal(f.emitted.length, 2);
+      const fallback = f.emitted[1];
+      assert.equal(fallback.sessionId, session);
+      assert.equal(fallback.messageId, 'completed-reply');
+      assert.equal(fallback.body, '', 'unavailable DOM never copies historical text');
+      assert.equal(fallback.mainConversation === true, main);
+      const gate = new models.NotificationThrottle();
+      const first = models.parseBridgePayload(JSON.stringify(f.emitted[0]), '', '', 'p1');
+      const second = models.parseBridgePayload(JSON.stringify(fallback), '', '', 'p1');
+      assert.equal(models.notificationIdForPayload(first), models.notificationIdForPayload(second));
+      assert.equal(gate.allowPayload('', first, 1000), true);
+      assert.equal(gate.allowPayload('', second, 11000), false, 'an empty title cannot replace a final body');
+    }
+  });
+  await test('protocol title correlation expires when the viewed page or foreground changes', () => {
+    for (const boundary of ['foreground', 'route', 'other-session']) {
+      const f = fixture({ hidden: false, foreground: true });
+      f.setNativeForeground(false);
+      f.ws.frame(done('completed-reply', { session_id: boundary === 'other-session' ? 'other' : 's1',
+        text: 'Actual reply' }));
+      if (boundary === 'foreground') { f.setNativeForeground(true); f.setNativeForeground(false); }
+      if (boundary === 'route') f.location.href = 'https://muse.ai/library';
+      vm.runInContext('Date.now = () => ' + (Date.now() + 10000), f.context);
+      f.document.title = '(1) Muse';
+      f.win.__museScheduleUnreadTitle();
+      while (f.timers.length) f.timers.shift()();
+      const title = f.emitted.at(-1);
+      assert.equal(title.sessionId, 'page-title', boundary);
+      assert.equal(title.messageId, '', boundary);
+      assert.equal(title.body, '', boundary);
+    }
+  });
   await test('summary and Agent identity, never conversation title', () => {
     const f = fixture();
     f.ws.frame(done('m1', { summary: '回复开头 内容', identity: { name: '小光' }, thread_title: '会议笔记' }));

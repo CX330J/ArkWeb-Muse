@@ -692,9 +692,15 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   // protocol event. Keep that identity so a later title updates one entry.
   'if(preview){data.url=href;var turn=replyCursor(chatLog());var session=currentReplySession();' +
   'if(turn&&turn.assistant&&session&&idOf(turn.node)){data.sessionId=session;data.messageId=idOf(turn.node);}}' +
-  'var titlePayload=buildPayload(title,preview,titleTag,{source:preview?"dom":"title",data:data});' +
-  'if(preview){titlePayload.contentStage="preview";}' +
+  // A delayed count-only title can still belong to the completed protocol
+  // reply when the background DOM has not mounted. Retain ids, never text.
+  'var protocol=titleProtocolReply&&titleProtocolReply.href===href?titleProtocolReply:null;' +
+  'if(!preview&&protocol){data.sessionId=protocol.sessionId;data.messageId=protocol.messageId;data.url=href;}' +
+  'titleProtocolReply=null;' +
+  'var titlePayload=buildPayload(title,preview,titleTag,{source:preview||protocol?"dom":"title",data:data});' +
+  'if(preview||protocol){titlePayload.contentStage=preview?"preview":"pending";}' +
   'if(preview&&mainChatPage()&&mainReplySession&&data.sessionId===mainReplySession){titlePayload.mainConversation=true;titlePayload.url=new URL("/",href).href;}' +
+  'if(!preview&&protocol&&protocol.mainConversation){titlePayload.mainConversation=true;titlePayload.url=new URL("/",href).href;}' +
   'post(titlePayload);' +
   '}catch(e){}};deliver(0);' +
   '}catch(e){}};' +
@@ -890,6 +896,9 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var url="";' +
   'try{url=mainProtocolReply(payload)?new URL("/",location.href).href:notificationTargetUrl(payload.url||payload.chat_url,sessionId);}catch(e){url="";}' +
   'var eventId="ws:"+eventName+":"+sessionId+":"+messageId+":"+status;' +
+  'if(kind==="chat"&&sessionId&&messageId&&replyComplete(eventName,payload,status)' +
+  '&&contentBackground()&&viewingSession(sessionId,mainProtocolReply(payload))){' +
+  'titleProtocolReply={href:String(location.href),sessionId:sessionId,messageId:messageId,mainConversation:mainProtocolReply(payload)};}' +
   'var notificationPayload={eventId:eventId,source:"websocket",profileId:"",sessionId:sessionId,' +
   'messageId:messageId,mainConversation:kind==="chat"&&mainProtocolReply(payload),title:title,body:body,url:url,kind:kind,silent:false,' +
   'replyComplete:kind==="chat"?replyComplete(eventName,payload,status):false,' +
