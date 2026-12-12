@@ -184,7 +184,10 @@ export class AppNotificationService {
         content: this.buildNotificationContent(formatted),
         wantAgent: agent,
         groupName: notificationGroupName(payload.profileId),
-        isAlertOnce: true,
+        // The stable session ID replaces one shade entry for every reply.
+        // Fresh messages retain the slot's alerts, while body/name updates
+        // only enrich that entry without alerting again.
+        isAlertOnce: payload.silent || payload.isUpdate === true,
         // publish() adds a delta; content updates add zero. Server-provided
         // absolute unread counts are applied separately after publication.
         badgeNumber: payload.isUpdate === true || payload.unreadCount > 0 ? 0 : 1,

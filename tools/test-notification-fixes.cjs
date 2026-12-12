@@ -222,6 +222,31 @@ Module._load = function (name, parent, main) {
     assert.deepEqual(badges, [3]);
     assert.equal(requests.at(-1).notificationSlotType, notifications.SlotType.CONTENT_INFORMATION);
   });
+  await test('five fresh replies re-alert on the same session ID while enrichment stays silent', async () => {
+    const service = new AppNotificationService();
+    const gate = new models.NotificationThrottle();
+    const start = requests.length;
+    for (let round = 0; round < 5; round++) {
+      const fresh = payload({ eventId: 'reply:' + round, messageId: 'message:' + round,
+        body: 'reply ' + round, contentStage: 'final', silent: false, unreadCount: 0 });
+      assert.equal(gate.allowPayload('', fresh, 10000 + round * 6000), true);
+      assert.equal(await service.publishPayload(context, fresh), true);
+      const enriched = payload({ ...fresh, eventId: 'enriched:' + round, agentName: 'Named agent' });
+      assert.equal(gate.allowPayload('', enriched, 10001 + round * 6000), true);
+      assert.equal(enriched.isUpdate, true);
+      assert.equal(enriched.silent, true);
+      assert.equal(await service.publishPayload(context, enriched), true);
+    }
+    const sent = requests.slice(start);
+    assert.equal(new Set(sent.map(request => request.id)).size, 1, 'one shade entry per conversation');
+    for (let index = 0; index < sent.length; index++) {
+      const enrichment = index % 2 === 1;
+      assert.equal(sent[index].isAlertOnce, enrichment, 'fresh replies must retain configured alert behavior');
+      assert.equal(sent[index].notificationSlotType, enrichment
+        ? notifications.SlotType.CONTENT_INFORMATION : notifications.SlotType.SOCIAL_COMMUNICATION);
+      assert.equal(sent[index].badgeNumber, enrichment ? 0 : 1);
+    }
+  });
   await test('native publish failure is observable to delivery queue', async () => {
     const service = new AppNotificationService(); publishFails = true;
     assert.equal(await service.publishPayload(context, payload()), false);
