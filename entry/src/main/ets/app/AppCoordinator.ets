@@ -1114,6 +1114,7 @@ export class AppCoordinator {
   private permissionCheckInFlight: boolean = false;
   private titleBaseline: string = '';
   private titleBaselineAt: number = 0;
+  private notificationReadGeneration: number = 0;
 
   /** Edge pill docking restored on cold launch (`left` | `right`). */
   private edgePillSide: string = 'right';
@@ -5562,9 +5563,13 @@ export class AppCoordinator {
   }
 
   noteWebLoadState(state: WebLoadState): void {
+    const previousUrl: string = this.currentUrl;
+    const wasReady: boolean = this.pushReceiverWebReady;
     this.currentUrl = state.currentUrl;
-    if (this.isAppForeground() && !state.isLoading) { this.markVisibleConversationRead(); }
     const receiverReady: boolean = !state.isLoading && !state.hasError && isMuseOrigin(state.currentUrl);
+    if (receiverReady && this.isAppForeground() && (!wasReady || previousUrl !== state.currentUrl)) {
+      this.markVisibleConversationRead();
+    }
     if (receiverReady !== this.pushReceiverWebReady) {
       this.pushReceiverWebReady = receiverReady;
       this.pollLocalPushReceiver();
@@ -5901,6 +5906,7 @@ export class AppCoordinator {
   }
 
   private markVisibleConversationRead(): void {
+    const generation: number = ++this.notificationReadGeneration;
     const viewed: Array<NotificationPayload> = this.conversationReplies.viewed(this.activeProfile.id, this.currentUrl);
     for (const reply of viewed) { this.acknowledgeLocalReply(reply); }
     const sessionId: string = notificationSessionFromUrl(this.currentUrl);
@@ -5914,6 +5920,7 @@ export class AppCoordinator {
     const mountKey: string = this.webMountKey;
     this.notificationService.cancelVisibleConversation(profileId, currentUrl,
       (): boolean => !this.disposed && !this.switching && this.isAppForeground()
+        && this.notificationReadGeneration === generation
         && this.activeProfile.id === profileId && this.webMountKey === mountKey
         && this.currentUrl === currentUrl).catch((): void => {
           CoreServices.logger.warn(TAG, 'visible notification metadata cleanup deferred');
@@ -6787,6 +6794,7 @@ export class AppCoordinator {
   onPageHide(): void {
     if (this.disposed) { return; }
     this.pageVisible = false;
+    this.notificationReadGeneration++;
     this.notificationRetryAttempt = 0;
     this.flushPendingReplies();
     this.pollLocalPushReceiver();
