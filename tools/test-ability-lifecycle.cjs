@@ -1,0 +1,261 @@
+// Exercise production lifecycle methods; only OS/native/service I/O is replaced.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const Module = require('node:module');
+const ts = require('D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
+const harnessFile = path.join(__dirname, 'test-network-handoff.cjs');
+const harness = new Module(harnessFile, module);
+harness.filename = harnessFile;
+harness.paths = module.paths;
+harness._compile(fs.readFileSync(harnessFile, 'utf8').split('(async () => {')[0] +
+  '\nmodule.exports = { ProxyManagerImpl, ProxyMode, ProxyRuntimeState, timers, ticks };', harnessFile);
+const { ProxyManagerImpl, ProxyMode, ProxyRuntimeState, timers, ticks } = harness.exports;
+const root = path.resolve(__dirname, '../entry/src/main/ets');
+const log = { info() {}, debug() {}, warn() {}, error() {} };
+const { MihomoCore } = require(path.join(root, 'proxy/core/MihomoCore.ets'));
+const { WebEgressGate } = require(path.join(root, 'proxy/core/WebEgressGate.ets'));
+const { createDefaultAutomationConfig } = require(path.join(root, 'proxy/core/NetworkAutoRuleEngine.ets'));
+const { NetworkAutoAction } = require(path.join(root, 'contracts/NetworkAutomationContracts.ets'));
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+let starts = 0, stops = 0, beginTransfer;
+const load = Module._load;
+Module._load = function (name, parent, main) {
+  if (name === '@kit.AbilityKit') return { wantAgent: {
+    OperationType: { START_ABILITY: 1 }, WantAgentFlags: { UPDATE_PRESENT_FLAG: 1 },
+    getWantAgent: async () => ({})
+  } };
+  if (name === '@kit.BackgroundTasksKit') return { backgroundTaskManager: {
+    BackgroundMode: { DATA_TRANSFER: 1 }, on() {},
+    startBackgroundRunning: async () => { starts++; if (beginTransfer) await beginTransfer.promise; },
+    stopBackgroundRunning: async () => { stops++; }, getAllContinuousTasks: async () => []
+  } };
+  return load.call(this, name, parent, main);
+};
+global.setInterval = (callback, delay) => { const id = Date.now() + timers.size; timers.set(id, { callback, delay }); return id; };
+global.clearInterval = id => timers.delete(id);
+const { BackgroundKeeper } = require(path.join(root, 'proxy/core/BackgroundKeeper.ets'));
+const source = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8');
+const ast = ts.createSourceFile('Coordinator.ts', source, ts.ScriptTarget.Latest, true);
+const declaration = ast.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'AppCoordinator');
+const names = ['runInit', 'initRuntimeBranch', 'startProxyEarlyIfReady', 'initProfileBranch',
+  'dispose', 'syncBackgroundKeeper', 'syncDownloadKeeper', 'releaseKeeperIfIdle', 'onPageShow', 'onPageHide'];
+const methods = names.map(name => {
+  const found = declaration.members.find(member => member.name?.getText(ast) === name);
+  assert.ok(found, name + ' exists');
+  return found.getText(ast);
+});
+const sandbox = { module: { exports: {} }, Promise, Date, Map, TAG: 'fixture',
+  CoreServices: { logger: log }, BackgroundKeeper, ProxyRuntimeState, AppStorage: { get() {} },
+  STAGE_STARTED_AT_MS: 'stage', resolveStartupAnchorMs: () => 0,
+  StartupPhase: {}, redactSensitiveText: String, emitter: { off() {} },
+  clearTimeout, clearInterval };
+const compiled = ts.transpileModule('class AppCoordinator {' + methods.join('\n') +
+  '} module.exports = AppCoordinator;', { compilerOptions: { target: ts.ScriptTarget.ES2021,
+    module: ts.ModuleKind.CommonJS } });
+vm.runInNewContext(compiled.outputText, sandbox);
+const Coordinator = sandbox.module.exports;
+function coordinator() {
+  const value = new Coordinator();
+  Object.assign(value, { disposed: false, context: { filesDir: '/fixture', bundleCodeDir: '/fixture',
+    abilityInfo: { name: 'EntryAbility', bundleName: 'fixture.app' } },
+    pageVisible: true, initialized: false, proxySnapshot: { state: ProxyRuntimeState.RUNNING },
+    pendingCloudDeliveryId: '',
+    downloadState: {}, notificationRetryTimer: -1, pushPresenceTimerId: -1,
+    conversationReplies: new Map(), cloudPush: { setLocalReceiver: async () => {} },
+    proxyUnsubscribe: null, lifecycleQueue: { dispose() {} }, listeners: [],
+    downloadProgressListener: null, downloadStateListener: null, downloadNameListener: null,
+    downloadCoordinator: null,
+    startupTimeline: { reset() {}, markLaunch() {}, mark() {} },
+    proxyManager: { shutdown() {} } });
+  for (const name of ['clearCloudLinkRetry', 'clearUpdateCheckTimer', 'cancelDirectPrewarm',
+    'clearBfCacheRelax', 'clearIdlePrefetch', 'stopTrafficRefresh', 'handleMemoryLevel']) value[name] = () => {};
+  return value;
+}
+let checks = 0;
+async function test(name, run) { await run(); checks++; console.log('PASS ' + name); }
+(async () => {
+  for (const boundary of ['core', 'restore']) await test('init cannot revive after ' + boundary, async () => {
+    const gate = deferred(), value = coordinator(); let configured = 0;
+    sandbox.CoreServices.init = () => boundary === 'core' ? gate.promise : Promise.resolve();
+    sandbox.applyPendingCapsuleRestore = () => gate.promise;
+    value.cloudPush.configure = () => { configured++; };
+    const pending = value.runInit(value.context, 0);
+    await ticks(); value.dispose(); gate.resolve(); await pending;
+    assert.equal(value.initialized, false);
+    assert.equal(configured, 0, 'disposed init must not configure cloud service');
+  });
+  await test('rejected stale init does not publish or rearm retry', async () => {
+    const gate = deferred(), value = coordinator();
+    sandbox.CoreServices.init = () => gate.promise;
+    value.publish = () => assert.fail('stale rejection published');
+    const pending = value.runInit(value.context, 0);
+    value.dispose(); gate.reject(Error('fixture late failure')); await pending;
+  });
+  await test('parallel bootstrap settlement cannot reattach a destroyed coordinator', async () => {
+    const value = coordinator(), gate = deferred(); let branches = 0, projected = 0;
+    sandbox.CoreServices.init = async () => {};
+    sandbox.CoreServices.prefs = { getString: (key, fallback) => fallback, getNumber: (key, fallback) => fallback };
+    sandbox.applyPendingCapsuleRestore = async () => {};
+    sandbox.buildDefaultAppUpdateState = () => ({});
+    sandbox.configureBlanklessCacheCapacitySafe = () => 0;
+    sandbox.ProfileRepository = class {}; sandbox.SessionIsolator = class {};
+    sandbox.ProxySettingsStore = class {}; sandbox.ColdStartBranchOutcome = class { error = null; };
+    for (const name of ['UPDATE_DISMISSED_TAG', 'UPDATE_LAST_CHECKED_AT', 'EDGE_PILL_SIDE',
+      'EDGE_PILL_Y_RATIO', 'BLANKLESS_CACHE_CAPACITY_MB']) sandbox[name] = name;
+    Coordinator.settleColdStartBranch = async branch => { await branch; };
+    value.cloudPush.configure = () => {}; value.loadLastExitMemory = () => {};
+    value.readInstalledVersionName = () => '1.0.0'; value.clampEdgePillYRatio = ratio => ratio;
+    value.initProfileBranch = async () => { branches++; await gate.promise; };
+    value.initRuntimeBranch = async () => { branches++; await gate.promise; };
+    value.rebuildDocumentStartScripts = () => { projected++; };
+    const pending = value.runInit(value.context, 0); await ticks();
+    assert.equal(branches, 2); value.dispose(); gate.resolve(); await pending;
+    assert.equal(value.settings, undefined); assert.equal(projected, 0);
+    assert.equal(value.initialized, false);
+  });
+  for (const boundary of ['settings', 'manager', 'subscriptions', 'provider', 'core']) {
+    await test('runtime bootstrap stops at disposed ' + boundary + ' boundary', async () => {
+      const value = coordinator(), gate = deferred(), reached = [];
+      const step = name => { reached.push(name); return name === boundary ? gate.promise : Promise.resolve(); };
+      const subscriptions = { init: () => step('subscriptions'), getActiveData: () => step('provider') };
+      value.proxyManager = { init: () => step('manager'), shutdown() {}, wireDependencies() {},
+        setChainInjectionBuilder() {}, getSubscriptions: () => subscriptions,
+        ensureCoreLoadedAsync: () => step('core') };
+      value.startProxyEarlyIfReady = () => assert.fail('disposed runtime boot enabled proxy');
+      const pending = value.initRuntimeBranch(value.context, { loadAll: () => step('settings') }, {}, {}, log);
+      await ticks(); assert.equal(reached.at(-1), boundary);
+      value.dispose(); gate.resolve(); await pending;
+      assert.equal(reached.at(-1), boundary, 'no later initialization I/O');
+    });
+  }
+  await test('active runtime bootstrap still finishes', async () => {
+    const value = coordinator(); let enabled = 0;
+    value.proxyManager = { init: async () => {}, wireDependencies() {}, setChainInjectionBuilder() {},
+      getSubscriptions: () => ({ init: async () => {}, getActiveData: async () => {} }),
+      ensureCoreLoadedAsync: async () => {} };
+    value.startProxyEarlyIfReady = async () => { enabled++; };
+    await value.initRuntimeBranch(value.context, { loadAll: async () => {} }, {}, {}, log);
+    assert.equal(enabled, 1);
+  });
+  await test('profile restore cannot mutate disposed identity', async () => {
+    const value = coordinator(), gate = deferred();
+    value.refreshProfiles = () => assert.fail('dead identity refreshed');
+    const pending = value.initProfileBranch(value.context, { init: () => gate.promise }, {});
+    value.dispose(); gate.resolve(); await pending; assert.equal(value.repo, undefined);
+  });
+  await test('early startup cannot enqueue after automation settings settle', async () => {
+    const value = coordinator(), gate = deferred(); let unsubscribed = 0;
+    value.cloneFilterConfig = x => x; value.loadFilterConfig = () => ({});
+    value.syncSilentScreenPolicy = () => {};
+    value.enqueueStartupEnable = () => assert.fail('dead coordinator enqueued startup');
+    value.proxyManager = { subscribe: () => () => { unsubscribed++; },
+      getAutomationConfig: () => gate.promise, shutdown() {} };
+    const pending = value.startProxyEarlyIfReady({ getCached: () => ({}) });
+    value.dispose(); gate.resolve({}); await pending;
+    assert.equal(unsubscribed, 1); assert.equal(value.proxySubscribed, false);
+  });
+  await test('final destruction releases RUNNING keeper behind pending acquire', async () => {
+    const value = coordinator(); beginTransfer = deferred();
+    const acquired = BackgroundKeeper.acquire(value.context); await ticks();
+    assert.equal(starts, 1); value.dispose(); value.dispose();
+    assert.equal(stops, 0, 'release waits for the pending system acquire');
+    beginTransfer.resolve(); await acquired; await BackgroundKeeper.pending;
+    assert.equal(stops, 1); assert.equal(BackgroundKeeper.isActive(), false);
+    assert.equal(BackgroundKeeper.renewTimer, 0); beginTransfer = null;
+    value.onPageHide(); value.onPageShow(); value.syncBackgroundKeeper(ProxyRuntimeState.RUNNING);
+    value.syncDownloadKeeper(true); await ticks(); assert.equal(starts, 1);
+  });
+  await test('normal background and foreground retain a RUNNING tunnel', async () => {
+    const value = coordinator(), visibility = []; value.initialized = false;
+    value.proxyManager = { setAppForeground: foreground => visibility.push(foreground) };
+    for (const name of ['flushPendingReplies', 'pollLocalPushReceiver', 'refreshCloudPush',
+      'refreshProxyData', 'refreshGateView', 'syncTrafficRefresh', 'markVisibleConversationRead',
+      'publish', 'healKernelOnForeground', 'maybeAutoUpdateSubscriptions']) value[name] = () => {};
+    value.onPageHide(); await BackgroundKeeper.pending; const releasedBefore = stops;
+    assert.equal(BackgroundKeeper.isActive(), true);
+    value.onPageShow(); await ticks(); assert.deepEqual(visibility, [false, true]);
+    assert.equal(stops, releasedBefore); assert.equal(BackgroundKeeper.isActive(), true);
+    await BackgroundKeeper.release(value.context);
+  });
+  const ordering = []; let nativeStops = 0;
+  const originalBlock = WebEgressGate.block;
+  WebEgressGate.block = () => { ordering.push('block'); originalBlock(); };
+  MihomoCore.testHooks = { start: async () => ({ ok: true }), stop() { nativeStops++; ordering.push('stop'); } };
+  function manager() {
+    const value = new ProxyManagerImpl(log);
+    value.persistValidatedPool = () => {}; value.stopStandbyProbeKernel = () => {};
+    value.stopNetworkWatcher = () => {};
+    return value;
+  }
+  await test('shutdown blocks first, invalidates work, and is terminal/idempotent', async () => {
+    const value = manager(); let drained = 0;
+    value.pendingAutomationEval = true; value.pendingPoolChanged = true;
+    value.handleNetworkChange = async () => { drained++; };
+    value.notifyPoolChanged = async () => { drained++; };
+    const generation = value.lifecycleGeneration, stopped = nativeStops;
+    value.shutdown(); assert.deepEqual(ordering.slice(-2), ['block', 'stop']);
+    value.shutdown(); assert.equal(nativeStops, stopped + 1);
+    assert.equal(value.lifecycleGeneration, generation + 1);
+    value.pendingAutomationEval = true; value.pendingPoolChanged = true;
+    value.drainPendingLifecycleWork(); await ticks(); assert.equal(drained, 0);
+    await value.init({}, '/late', '/late'); value.startNetworkWatcher();
+    value.startStickyHeartbeat(); value.subscribe(() => {});
+    assert.equal(value.poolTasksStopped, true); assert.equal(value.watcherStarted, false);
+    assert.equal(value.stickyHeartbeatActive, false); assert.equal(value.listeners.length, 0);
+    assert.equal(await value.enableForStartup(), false);
+  });
+  for (const boundary of ['settings', 'native-load', 'start', 'save']) {
+    await test('shutdown cancels enable across ' + boundary, async () => {
+      const value = manager(), gate = deferred(), writes = [], published = [];
+      value.mode = ProxyMode.STANDARD;
+      const snap = { mode: ProxyMode.STANDARD, chainAdvanced: { enabled: false } };
+      value.settings = { loadAll: () => boundary === 'settings' ? gate.promise : Promise.resolve(snap),
+        getCached: () => snap,
+        saveEnabled: async enabled => { writes.push(enabled); if (boundary === 'save') await gate.promise; } };
+      value.subs = {}; value.publish = state => published.push(state);
+      if (boundary === 'native-load') {
+        value.ensureCoreLoadedAsync = () => gate.promise;
+        value.buildActiveConfig = () => assert.fail('dead boot generated config');
+      } else value.startCore = () => boundary === 'start' ? gate.promise : Promise.resolve({ ok: true });
+      const pending = value.enableForStartup(); await ticks(); value.shutdown();
+      gate.resolve(boundary === 'settings' ? snap : { ok: true });
+      assert.equal(await pending, false); await ticks();
+      assert.equal(published.includes(ProxyRuntimeState.RUNNING), false);
+      assert.deepEqual(writes, boundary === 'save' ? [true] : [], 'stale boot must not rewrite saved enabled intent');
+    });
+  }
+  await test('queued automation cannot revive a discarded manager', async () => {
+    const value = manager(), gate = deferred(), config = createDefaultAutomationConfig();
+    config.enabled = true; config.defaultWifiAction = NetworkAutoAction.ENABLE_STANDARD; config.ssidRules = [];
+    value.getAutomationConfig = () => gate.promise;
+    value.setModeInternal = () => assert.fail('dead automation changed mode');
+    const pending = value.applyAutomationNow(); await ticks(); value.shutdown(); gate.resolve(config);
+    await pending;
+  });
+  await test('late disable cannot stop a recreated Ability kernel', async () => {
+    const value = manager(), gate = deferred(); value.state = ProxyRuntimeState.RUNNING;
+    value.settings = { saveEnabled: () => gate.promise };
+    const pending = value.disable(); value.shutdown(); const stopped = nativeStops;
+    gate.resolve(); await pending; assert.equal(nativeStops, stopped);
+    await value.disable(); assert.equal(await value.restartIfRunning(), false);
+    assert.equal(await value.ensureStandbyProbeKernelReady(), false);
+    assert.equal(await value.setModeInternal(ProxyMode.CHAINED, false), false);
+    assert.equal(nativeStops, stopped);
+  });
+  await test('late restart cannot publish RUNNING after destruction', async () => {
+    const value = manager(), gate = deferred(), published = [];
+    value.state = ProxyRuntimeState.RUNNING; value.publish = state => published.push(state);
+    value.startCore = () => gate.promise;
+    const pending = value.restartIfRunning(); value.shutdown(); gate.resolve({ ok: true });
+    assert.equal(await pending, false);
+    assert.equal(published.includes(ProxyRuntimeState.RUNNING), false);
+  });
+  WebEgressGate.block = originalBlock; MihomoCore.testHooks = null;
+  console.log('PASS ' + checks + ' ability teardown and initialization race checks');
+})().catch(error => { console.error(error); process.exitCode = 1; });

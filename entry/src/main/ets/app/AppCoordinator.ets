@@ -1425,7 +1425,9 @@ export class AppCoordinator {
     try {
       const initStartMs: number = Date.now();
       await CoreServices.init(context);
+      if (this.disposed) { return; }
       await applyPendingCapsuleRestore(context);
+      if (this.disposed) { return; }
       this.cloudPush.configure(context);
       const coreDoneMs: number = Date.now();
       const logger: ILogger = CoreServices.logger;
@@ -1472,6 +1474,7 @@ export class AppCoordinator {
           this.initRuntimeBranch(context, settings, prefs, vault, logger), outcome)
       ];
       await Promise.all(branches);
+      if (this.disposed) { return; }
       const parallelDoneMs: number = Date.now();
       // Surface the first failure as a retryable init error (P1-APP-14) only
       // AFTER the sibling branch settled, so a retry can never overlap it.
@@ -1557,6 +1560,7 @@ export class AppCoordinator {
         + 'ms parallel=' + (parallelDoneMs - parallelStartMs).toString()
         + 'ms total=' + totalMs.toString() + 'ms');
     } catch (err) {
+      if (this.disposed) { return; }
       // P1-APP-14: keep the coordinator retryable. `initialized` stays false,
       // the single-flight gate is released and the failed promise dropped so
       // the gate overlay's 重试 can re-run init() from scratch instead of
@@ -1583,6 +1587,7 @@ export class AppCoordinator {
   private async initProfileBranch(context: common.UIAbilityContext,
     repo: ProfileRepository, isolator: SessionIsolator): Promise<void> {
     await repo.init(context.filesDir);
+    if (this.disposed) { return; }
     this.repo = repo;
     this.isolator = isolator;
     this.refreshProfiles();
@@ -1597,6 +1602,7 @@ export class AppCoordinator {
     if (parseLastSessionIncognito(
       CoreServices.prefs.getString(LAST_SESSION_INCOGNITO, ''))) {
       await this.restoreLastSessionIncognito(repo, isolator);
+      if (this.disposed) { return; }
     }
     // P2-1 cold start: align the persistent cookie jar + document-start
     // storage replay with the ACTIVE profile. A previous process may have
@@ -1633,10 +1639,12 @@ export class AppCoordinator {
         this.cookieJarRestoreHealthy = false;
         try {
           const payload = await isolator.restoreProfileSession(this.activeProfile.id);
+          if (this.disposed) { return; }
           this.pendingStorageRestoreScript = payload !== null
             ? isolator.buildStorageRestoreScript(payload.storage) : '';
           this.cookieJarRestoreHealthy = isolator.isLastRestoreHealthy();
         } catch (err) {
+          if (this.disposed) { return; }
           CoreServices.logger.warn(TAG,
             'cold-start session restore failed: ' + this.errText(err));
         }
@@ -1667,6 +1675,7 @@ export class AppCoordinator {
     this.pendingStorageRestoreScript = '';
     this.cookieJarEpoch = this.readCookieJarEpoch();
     await this.beginCookieJarTransition('incognito-restore');
+    if (this.disposed) { return; }
     let clean: boolean = false;
     try {
       clean = await isolator.sanitizeWebSandbox(undefined, undefined, (): void => {
@@ -1677,6 +1686,7 @@ export class AppCoordinator {
         'cold-start incognito wipe failed: ' + this.errText(err));
       clean = false;
     }
+    if (this.disposed) { return; }
     this.lastSanitizeClean = clean;
     this.cookieJarRestoreHealthy = true;
     this.auditState = buildAuditState(ephemeral, clean);
@@ -1709,18 +1719,22 @@ export class AppCoordinator {
     settings: ProxySettingsStore, prefs: IPreferencesStore, vault: ISecureVault,
     logger: ILogger): Promise<void> {
     await settings.loadAll();
+    if (this.disposed) { return; }
     await this.proxyManager.init(context, context.filesDir, context.bundleCodeDir);
+    if (this.disposed) { return; }
     this.proxyManager.wireDependencies(prefs, vault, logger);
     this.proxyManager.setChainInjectionBuilder((): Promise<ChainConfigInjection | null> =>
       this.buildChainInjection());
     this.subs = this.proxyManager.getSubscriptions();
     if (this.subs !== null) {
       await this.subs.init();
+      if (this.disposed) { return; }
       // P1-6: the provider read and the core dlopen are the two long poles of
       // this branch; time them separately so the `init timing:` line shows
       // which one dominates a slow cold start.
       const subStartMs: number = Date.now();
       await this.subs.getActiveData();
+      if (this.disposed) { return; }
       this.initSubLoadMs = Date.now() - subStartMs;
     }
     // Warm the NAPI core here. Iter 39: JOIN the AbilityStage's in-flight
@@ -1730,6 +1744,7 @@ export class AppCoordinator {
     // of the 68 MB dlopen (exactly the stall this pillar removes).
     const coreStartMs: number = Date.now();
     await this.proxyManager.ensureCoreLoadedAsync();
+    if (this.disposed) { return; }
     this.initCoreLoadMs = Date.now() - coreStartMs;
     await this.startProxyEarlyIfReady(settings);
   }
@@ -1746,6 +1761,7 @@ export class AppCoordinator {
    * original post-init path.
    */
   private async startProxyEarlyIfReady(settings: ProxySettingsStore): Promise<void> {
+    if (this.disposed) { return; }
     const snap: ProxySettingsSnapshot = settings.getCached();
     this.settings = settings;
     this.chainConfig = snap.chainAdvanced;
@@ -1759,6 +1775,7 @@ export class AppCoordinator {
       this.proxySubscribed = true;
     }
     this.automationConfig = await this.proxyManager.getAutomationConfig();
+    if (this.disposed) { return; }
     this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
     this.automationState =
       mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
@@ -1789,6 +1806,7 @@ export class AppCoordinator {
       return proxyTransitionDone();
     }
     const outcome: EnableTransitionOutcome = await this.enableKernelWithRecovery(false);
+    if (this.disposed) { return proxyTransitionDone(); }
     if (outcome.busy) {
       return proxyTransitionBusy();
     }
@@ -1878,6 +1896,7 @@ export class AppCoordinator {
    * foreground. Backgrounding itself is handled by onPageHide().
    */
   private syncBackgroundKeeper(state: ProxyRuntimeState): void {
+    if (this.disposed) { return; }
     const context: common.UIAbilityContext | null = this.context;
     if (context === null) {
       return;
@@ -6388,6 +6407,7 @@ export class AppCoordinator {
    * acquire when it starts while backgrounded, release once it finishes.
    */
   private syncDownloadKeeper(downloading: boolean): void {
+    if (this.disposed) { return; }
     const context: common.UIAbilityContext | null = this.context;
     if (context === null) {
       return;
@@ -6656,6 +6676,7 @@ export class AppCoordinator {
   }
 
   onPageShow(): void {
+    if (this.disposed) { return; }
     this.pageVisible = true;
     if (this.pendingCloudDeliveryId.length > 0 && this.cloudLinkRetryCount >= CLOUD_LINK_MAX_ATTEMPTS) {
       this.clearCloudLinkRetry();
@@ -6714,6 +6735,7 @@ export class AppCoordinator {
   }
 
   onPageHide(): void {
+    if (this.disposed) { return; }
     this.pageVisible = false;
     this.notificationRetryAttempt = 0;
     this.flushPendingReplies();
@@ -6822,6 +6844,7 @@ export class AppCoordinator {
    * that keep publishing into a dead coordinator.
    */
   dispose(): void {
+    if (this.disposed) { return; }
     if (this.notificationRetryTimer >= 0) { clearTimeout(this.notificationRetryTimer); }
     this.notificationRetryTimer = -1;
     this.conversationReplies.clear();
@@ -6858,16 +6881,14 @@ export class AppCoordinator {
     // Reject every queued transition before the manager is torn down, so no
     // stale intent can fire a lifecycle call against a discarded manager.
     this.lifecycleQueue.dispose();
-    // P2-APP-19 / Iter 20A: release the global NetworkWatcher callback AND
-    // stop the sticky heartbeat timer plus any manager listeners. A page
-    // rebuild must never leave a dead coordinator reacting to network
-    // changes, nor a zombie heartbeat probing under a discarded manager.
+    // Final Ability destruction owns manager shutdown. A page rebuild only
+    // detaches its UI listener and leaves the shared live tunnel intact.
     this.proxyManager.shutdown();
-    // Release the DATA_TRANSFER continuous task only when nothing needs the
-    // tunnel kept alive. A RUNNING proxy keeps the keeper so its local
-    // listener survives backgrounding; explicit disable() still releases it.
+    // shutdown() has stopped the tunnel; the unsubscribed snapshot can still
+    // say RUNNING. Always queue release behind an in-flight acquire so this
+    // dead Ability cannot keep renewing a DATA_TRANSFER task.
     const context: common.UIAbilityContext | null = this.context;
-    if (context !== null && this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+    if (context !== null) {
       BackgroundKeeper.release(context).catch((): void => {
       });
     }
