@@ -31,6 +31,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { IPreferencesStore } from '../../contracts/CoreContracts';
 import { appLogger } from '../logging/SafeLogger';
+import { isViewingReplySession } from './ConversationReplies';
 import {
   FormattedNotificationContent,
   NotificationKind,
@@ -341,6 +342,45 @@ export class AppNotificationService {
       this.sessionIds.set(key, ids);
     }
     if (ids.indexOf(id) < 0) { ids.push(id); }
+  }
+
+  /** System-owned routing survives process recreation and keeps offscreen chats unread. */
+  async cancelVisibleConversation(profileId: string, currentUrl: string,
+    current: () => boolean): Promise<void> {
+    const safeUrl: string = sanitizeNotificationTargetUrl(currentUrl);
+    if (safeUrl.length === 0 || !current()) { return; }
+    try {
+      const active: Array<notificationManager.NotificationRequest> =
+        await notificationManager.getActiveNotifications();
+      if (!current()) { return; }
+      for (const request of active) {
+        if (!current()) { return; }
+        const id: number | undefined = request.id;
+        if (id === undefined) { continue; }
+        try {
+          const route: notificationManager.NotificationParameters =
+            await notificationManager.getNotificationParameters(id, request.label);
+          if (!current()) { return; }
+          const parameters: Record<string, Object> | undefined = route.wantParameters;
+          if (parameters === undefined) { continue; }
+          const profile: Object | undefined = parameters['muse.profileId'];
+          const session: Object | undefined = parameters['muse.sessionId'];
+          const main: Object | undefined = parameters['muse.mainConversation'];
+          if (profile === undefined || profile.toString() !== profileId || session === undefined) { continue; }
+          const sessionId: string = session.toString();
+          const isMain: boolean = main !== undefined && main.toString() === 'true';
+          const summaryAtMain: boolean = sessionId === 'page-title'
+            && isViewingReplySession(safeUrl, sessionId, true);
+          if (summaryAtMain || isViewingReplySession(safeUrl, sessionId, isMain)) {
+            await notificationManager.cancel(id, request.label);
+          }
+        } catch (err) {
+          // A dismissed notification or an older platform may have no routing metadata.
+        }
+      }
+    } catch (err) {
+      appLogger.warn('Notifications', 'visible notification query deferred');
+    }
   }
 
   // --------------------------------------------------------------------------

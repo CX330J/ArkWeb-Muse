@@ -10,6 +10,8 @@ async function test(name, body) { await body(); count++; console.log('PASS ' + n
 const logger = { debug() {}, info() {}, warn() {}, error() {}, errorObject() {} };
 let flushFails = false, putFails = false, publishFails = false;
 const requests = [], badges = [], deletions = [], downloadEvents = [], wantRequests = [], cancellations = [];
+let activeNotifications = [], parameterReads = [], activeReadFails = false;
+const activeParameters = new Map();
 let pickerResolve;
 const delegate = class {
   onBeforeDownload(fn) { this.before = fn; }
@@ -22,7 +24,17 @@ const notifications = {
   ContentType: { NOTIFICATION_CONTENT_BASIC_TEXT: 1, NOTIFICATION_CONTENT_LONG_TEXT: 2 },
   publish: async request => { if (publishFails) throw { code: 1600001 }; requests.push(request); },
   setBadgeNumber: async count => { badges.push(count); },
-  cancel: async id => { cancellations.push(id); }, cancelGroup: async () => {}
+  cancel: async id => { cancellations.push(id); }, cancelGroup: async () => {},
+  getActiveNotifications: async () => {
+    if (activeReadFails) throw { code: 1600003 };
+    return activeNotifications;
+  },
+  getNotificationParameters: async id => {
+    parameterReads.push(id);
+    const value = activeParameters.get(id);
+    if (value instanceof Error) throw value;
+    return value || {};
+  }
 };
 const previousLoad = Module._load;
 Module._load = function (name, parent, main) {
@@ -215,6 +227,42 @@ Module._load = function (name, parent, main) {
   });
   const { AppNotificationService } = require(path.join(root, 'core/notifications/AppNotificationService.ets'));
   const context = { abilityInfo: { name: 'EntryAbility', bundleName: 'fixture' } };
+  await test('returning to main clears its published reply after process recreation and keeps side replies', async () => {
+    const service = new AppNotificationService();
+    activeNotifications = [11, 12, 13, 14].map(id => ({ id }));
+    activeParameters.set(11, { wantParameters: { 'muse.profileId': 'p1',
+      'muse.sessionId': 'main-session', 'muse.mainConversation': true } });
+    activeParameters.set(12, { wantParameters: { 'muse.profileId': 'p1',
+      'muse.sessionId': 'side-session', 'muse.mainConversation': false } });
+    activeParameters.set(13, { wantParameters: { 'muse.profileId': 'p2',
+      'muse.sessionId': 'other-main', 'muse.mainConversation': true } });
+    activeParameters.set(14, { wantParameters: { 'muse.profileId': 'p1',
+      'muse.sessionId': 'page-title', 'muse.mainConversation': false } });
+    let start = cancellations.length;
+    await service.cancelVisibleConversation('p1', 'https://muse.ai/', () => true);
+    assert.deepEqual(cancellations.slice(start).sort(), [11, 14]);
+    start = cancellations.length;
+    await service.cancelVisibleConversation('p1', 'https://muse.ai/thread/side-session', () => true);
+    assert.deepEqual(cancellations.slice(start), [12]);
+    activeNotifications = []; activeParameters.clear();
+  });
+  await test('visible notification cleanup stops when native foreground scope changes', async () => {
+    const service = new AppNotificationService();
+    activeNotifications = [{ id: 21 }, { id: 22 }];
+    activeParameters.set(21, { wantParameters: { 'muse.profileId': 'p1',
+      'muse.sessionId': 'main-session', 'muse.mainConversation': true } });
+    activeParameters.set(22, new Error('parameters unavailable'));
+    const start = cancellations.length;
+    let checks = 0;
+    await service.cancelVisibleConversation('p1', 'https://muse.ai/', () => ++checks < 3);
+    assert.equal(cancellations.length, start, 'an async query cannot clear after Home or account switch');
+    await service.cancelVisibleConversation('p1', 'https://untrusted.example/', () => true);
+    assert.equal(cancellations.length, start);
+    activeReadFails = true;
+    await service.cancelVisibleConversation('p1', 'https://muse.ai/', () => true);
+    activeReadFails = false;
+    activeNotifications = []; activeParameters.clear();
+  });
   await test('task status cannot overwrite a chat reply from the same session', async () => {
     const service = new AppNotificationService();
     const chat = payload({ body: 'Current reply', mainConversation: true, url: 'https://muse.ai/' });

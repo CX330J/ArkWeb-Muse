@@ -5909,6 +5909,15 @@ export class AppCoordinator {
         CoreServices.logger.warn(TAG, 'visible conversation notification cleanup deferred');
       });
     }
+    const profileId: string = this.activeProfile.id;
+    const currentUrl: string = this.currentUrl;
+    const mountKey: string = this.webMountKey;
+    this.notificationService.cancelVisibleConversation(profileId, currentUrl,
+      (): boolean => !this.disposed && !this.switching && this.isAppForeground()
+        && this.activeProfile.id === profileId && this.webMountKey === mountKey
+        && this.currentUrl === currentUrl).catch((): void => {
+          CoreServices.logger.warn(TAG, 'visible notification metadata cleanup deferred');
+        });
   }
 
   /**
