@@ -84,6 +84,32 @@ test('clock rollback prunes completion identities and pending notifications toge
   submit(inbox, 'fresh'); inbox.replyCompleted(reply(), now);
   assert.deepEqual(ids(inbox), []);
 });
+test('read identities isolate profiles and conversations and remain bounded and expiring', () => {
+  const inbox = new ConversationReplies();
+  inbox.markRead(reply(), now);
+  assert.equal(inbox.wasRead(reply(), now + 1000), true);
+  assert.equal(inbox.wasRead(reply({ eventId: 'other-channel', contentStage: 'replacement' }), now + 1000), true);
+  assert.equal(inbox.wasRead(reply({ profileId: 'p2' }), now + 1000), false);
+  assert.equal(inbox.wasRead(reply({ sessionId: 's2' }), now + 1000), false);
+  assert.equal(inbox.wasRead(reply({ messageId: 'm2' }), now + 1000), false);
+  inbox.markRead(reply({ messageId: '' }), now);
+  assert.equal(inbox.wasRead(reply({ messageId: '' }), now), false);
+  assert.equal(inbox.wasRead(reply(), now + day), false);
+  inbox.markRead(reply(), now + 100);
+  assert.equal(inbox.wasRead(reply(), now), false, 'clock rollback does not retain future records');
+  for (let n = 0; n < 600; n++) inbox.markRead(reply({ messageId: 'm' + n }), now);
+  assert.equal(inbox.readReplies.size, 512);
+  assert.equal(inbox.wasRead(reply({ messageId: 'm0' }), now), false);
+  assert.equal(inbox.wasRead(reply({ messageId: 'm599' }), now), true);
+  inbox.clear(); assert.equal(inbox.readReplies.size, 0);
+});
+test('viewing a queued reply retains its read identity when the user later leaves', () => {
+  const inbox = new ConversationReplies(); inbox.remember(reply(), now);
+  assert.equal(inbox.viewed('p1', 'https://muse.ai/thread/s1').length, 1);
+  assert.equal(inbox.forProfile('p1').length, 0);
+  assert.equal(inbox.wasRead(reply()), true);
+  assert.equal(inbox.wasRead(reply({ sessionId: 'other' })), false);
+});
 
 // Compile the exact production method, stubbing only its external service boundaries.
 const source = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8');
@@ -190,6 +216,18 @@ test('main protocol identity distinguishes home from offscreen side conversation
   assert.equal(queued.length, 2);
   value.conversationReplies.remember(reply({ mainConversation: true, messageId: 'pending-main' }));
   assert.equal(value.conversationReplies.viewed('p1', 'https://muse.ai/').length, 1);
+});
+test('a completed reply read in the foreground cannot reappear after Home as a replay', () => {
+  const { value, queued } = deliveryCoordinator();
+  let foreground = true;
+  value.isAppForeground = () => foreground;
+  value.currentUrl = 'https://muse.ai/thread/s1';
+  value.handleWebNotification(JSON.stringify(reply({ cloudReceipt: true })), '', '', {});
+  foreground = false;
+  value.handleWebNotification(JSON.stringify(reply()), '', '', {});
+  assert.equal(queued.length, 0, 'the same read message must not become a delayed notification');
+  value.handleWebNotification(JSON.stringify(reply({ eventId: 'new', messageId: 'new' })), '', '', {});
+  assert.equal(queued.length, 1, 'a genuinely new reply remains deliverable');
 });
 test('a failed offscreen publication retries while the application stays foreground', () => {
   const { value, queued } = deliveryCoordinator();

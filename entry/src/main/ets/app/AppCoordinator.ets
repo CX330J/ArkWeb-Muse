@@ -5888,9 +5888,9 @@ export class AppCoordinator {
    * chat notifications while the user is viewing that conversation.
    */
   private shouldSuppressWebNotification(payload: NotificationPayload): boolean {
-    return this.isAppForeground() && payload.profileId === this.activeProfile.id &&
+    return this.conversationReplies.wasRead(payload) || (this.isAppForeground() && payload.profileId === this.activeProfile.id &&
       (payload.kind !== 'chat' || isViewingReplySession(this.currentUrl, payload.sessionId,
-        payload.mainConversation === true));
+        payload.mainConversation === true)));
   }
 
   private flushPendingReplies(): void {
@@ -5961,10 +5961,14 @@ export class AppCoordinator {
     // Protocol completion ends the turn even when foreground/receipt display is suppressed.
     this.conversationReplies.replyCompleted(payload);
     if (payload.cloudReceipt) {
-      if (this.shouldSuppressWebNotification(payload)) { this.acknowledgeLocalReply(payload); }
+      if (this.shouldSuppressWebNotification(payload)) {
+        this.conversationReplies.markRead(payload);
+        this.acknowledgeLocalReply(payload);
+      }
       return;
     }
     if (this.shouldSuppressWebNotification(payload)) {
+      this.conversationReplies.markRead(payload);
       this.acknowledgeLocalReply(payload);
       return;
     }

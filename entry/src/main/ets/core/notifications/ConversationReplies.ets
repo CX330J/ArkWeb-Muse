@@ -2,6 +2,7 @@ import { NotificationPayload, sanitizeNotificationTargetUrl } from './Notificati
 
 const MAX_PENDING_REPLIES: number = 64;
 const MAX_COMPLETED_IDENTITIES: number = MAX_PENDING_REPLIES * 2;
+const MAX_READ_REPLIES: number = 512;
 const PENDING_REPLY_TTL_MS: number = 24 * 60 * 60 * 1000;
 
 /** A navigation event only marks the conversation actually on screen as read. */
@@ -36,6 +37,7 @@ export class ConversationReplies {
   private readonly submissions: Map<string, PendingConversationTurn> = new Map<string, PendingConversationTurn>();
   private readonly pending: Map<string, NotificationPayload> = new Map<string, NotificationPayload>();
   private readonly completedIdentities: Map<string, number> = new Map<string, number>();
+  private readonly readReplies: Map<string, number> = new Map<string, number>();
 
   submitted(profileId: string, sessionId: string, requestId: string, nowMs: number): void {
     this.prune(nowMs);
@@ -60,6 +62,26 @@ export class ConversationReplies {
 
   private key(payload: NotificationPayload): string {
     return JSON.stringify([payload.profileId, payload.sessionId, payload.messageId || payload.eventId]);
+  }
+
+  /** A read reply keeps its message identity across foreground and route changes. */
+  markRead(payload: NotificationPayload, nowMs: number = Date.now()): void {
+    this.prune(nowMs);
+    if (payload.kind !== 'chat' || payload.sessionId.length === 0 || payload.messageId.length === 0) { return; }
+    const key: string = JSON.stringify([payload.profileId, payload.sessionId, payload.messageId]);
+    this.readReplies.delete(key);
+    this.readReplies.set(key, nowMs);
+    while (this.readReplies.size > MAX_READ_REPLIES) {
+      const keys: Array<string> = Array.from(this.readReplies.keys());
+      this.readReplies.delete(keys[0]);
+    }
+    this.pending.delete(this.key(payload));
+  }
+
+  wasRead(payload: NotificationPayload, nowMs: number = Date.now()): boolean {
+    this.prune(nowMs);
+    return payload.kind === 'chat' && payload.messageId.length > 0 && this.readReplies.has(
+      JSON.stringify([payload.profileId, payload.sessionId, payload.messageId]));
   }
 
   /** Finish a turn independently of whether its notification will be displayed. */
@@ -124,6 +146,7 @@ export class ConversationReplies {
     const viewed: Array<NotificationPayload> = [];
     for (const payload of replies) {
       if (isViewingReplySession(currentUrl, payload.sessionId, payload.mainConversation === true)) {
+        this.markRead(payload);
         this.complete(payload);
         viewed.push(payload);
       }
@@ -131,7 +154,7 @@ export class ConversationReplies {
     return viewed;
   }
 
-  clear(): void { this.pending.clear(); this.submissions.clear(); this.completedIdentities.clear(); }
+  clear(): void { this.pending.clear(); this.submissions.clear(); this.completedIdentities.clear(); this.readReplies.clear(); }
 
   private prune(nowMs: number): void {
     const expired: Array<string> = [];
@@ -152,5 +175,11 @@ export class ConversationReplies {
       if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs >= PENDING_REPLY_TTL_MS) { expiredCompletions.push(key); }
     });
     for (const key of expiredCompletions) { this.completedIdentities.delete(key); }
+    const expiredRead: Array<string> = [];
+    this.readReplies.forEach((readAt: number, key: string): void => {
+      const ageMs: number = nowMs - readAt;
+      if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs >= PENDING_REPLY_TTL_MS) { expiredRead.push(key); }
+    });
+    for (const key of expiredRead) { this.readReplies.delete(key); }
   }
 }
