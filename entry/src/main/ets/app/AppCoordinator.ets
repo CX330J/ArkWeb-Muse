@@ -5567,12 +5567,15 @@ export class AppCoordinator {
     const wasReady: boolean = this.pushReceiverWebReady;
     this.currentUrl = state.currentUrl;
     const receiverReady: boolean = !state.isLoading && !state.hasError && isMuseOrigin(state.currentUrl);
-    if (receiverReady && this.isAppForeground() && (!wasReady || previousUrl !== state.currentUrl)) {
-      this.markVisibleConversationRead();
+    if (!receiverReady && wasReady) {
+      this.notificationReadGeneration++;
     }
     if (receiverReady !== this.pushReceiverWebReady) {
       this.pushReceiverWebReady = receiverReady;
       this.pollLocalPushReceiver();
+    }
+    if (receiverReady && this.isAppForeground() && (!wasReady || previousUrl !== state.currentUrl)) {
+      this.markVisibleConversationRead();
     }
     if (receiverReady && !this.switching && !this.activeProfile.isIncognito) {
       this.cloudPush.trackConversation(this.activeProfile.id, state.currentUrl).catch((): void => {
@@ -5907,6 +5910,8 @@ export class AppCoordinator {
 
   private markVisibleConversationRead(): void {
     const generation: number = ++this.notificationReadGeneration;
+    if (this.disposed || this.switching || !this.isAppForeground()
+      || !this.pushReceiverWebReady || !isMuseOrigin(this.currentUrl)) { return; }
     const viewed: Array<NotificationPayload> = this.conversationReplies.viewed(this.activeProfile.id, this.currentUrl);
     for (const reply of viewed) { this.acknowledgeLocalReply(reply); }
     const sessionId: string = notificationSessionFromUrl(this.currentUrl);
@@ -5920,6 +5925,7 @@ export class AppCoordinator {
     const mountKey: string = this.webMountKey;
     this.notificationService.cancelVisibleConversation(profileId, currentUrl,
       (): boolean => !this.disposed && !this.switching && this.isAppForeground()
+        && this.pushReceiverWebReady
         && this.notificationReadGeneration === generation
         && this.activeProfile.id === profileId && this.webMountKey === mountKey
         && this.currentUrl === currentUrl).catch((): void => {

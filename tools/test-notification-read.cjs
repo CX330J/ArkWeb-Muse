@@ -97,4 +97,27 @@ test('a newer read pass and route or account replacement invalidate earlier clea
   value.markVisibleConversationRead(); value.activeProfile.id = 'p2';
   assert.equal(queries[2].current(), false);
 });
+test('foreground entry cannot clear an unread conversation before its page is ready', () => {
+  for (const patch of [{ pushReceiverWebReady: false }, { switching: true },
+    { disposed: true }, { pageVisible: false }, { currentUrl: 'https://other.example/' }]) {
+    const { value, queries, cancellations } = fixture();
+    let viewed = 0;
+    value.conversationReplies.viewed = () => { viewed++; return []; };
+    Object.assign(value, patch);
+    value.markVisibleConversationRead();
+    assert.equal(viewed, 0, JSON.stringify(patch));
+    assert.equal(queries.length, 0);
+    assert.equal(cancellations.length, 0);
+  }
+});
+test('a system cleanup pending when navigation starts becomes invalid immediately', () => {
+  const { value, queries } = fixture();
+  value.markVisibleConversationRead();
+  const old = queries[0].current;
+  value.noteWebLoadState(state({ isLoading: true }));
+  assert.equal(old(), false);
+  value.noteWebLoadState(state());
+  assert.equal(queries.length, 2);
+  assert.equal(queries[1].current(), true);
+});
 console.log('Notification read cleanup: ' + passed + ' tests passed.');
