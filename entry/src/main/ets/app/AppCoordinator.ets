@@ -6032,6 +6032,7 @@ export class AppCoordinator {
       pending.sessionId === route.sessionId && pending.url === route.url) {
       return;
     }
+    this.clearNotificationRouteRetry();
     this.pendingUrl = '';
     this.pendingRouteUrl = '';
     this.pendingGateUrl = '';
@@ -6050,6 +6051,7 @@ export class AppCoordinator {
       }
       return;
     }
+    this.clearNotificationRouteRetry();
     this.pendingNotificationRoute = null;
     this.pendingUrl = '';
     this.pendingRouteUrl = '';
@@ -6887,6 +6889,7 @@ export class AppCoordinator {
     this.notificationRetryTimer = -1;
     this.conversationReplies.clear();
     this.disposed = true;
+    this.clearNotificationRouteRetry();
     this.clearCloudLinkRetry();
     if (this.pushPresenceTimerId !== -1) {
       clearInterval(this.pushPresenceTimerId);

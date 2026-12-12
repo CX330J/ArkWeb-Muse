@@ -44,7 +44,9 @@ const source = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8'
 const ast = ts.createSourceFile('Coordinator.ts', source, ts.ScriptTarget.Latest, true);
 const declaration = ast.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'AppCoordinator');
 const names = ['runInit', 'initRuntimeBranch', 'startProxyEarlyIfReady', 'initProfileBranch',
-  'dispose', 'syncBackgroundKeeper', 'syncDownloadKeeper', 'releaseKeeperIfIdle', 'onPageShow', 'onPageHide'];
+  'dispose', 'syncBackgroundKeeper', 'syncDownloadKeeper', 'releaseKeeperIfIdle', 'onPageShow', 'onPageHide',
+  'queueNotificationRoute', 'queueCloudDelivery', 'releaseNotificationRoute',
+  'scheduleNotificationRouteRetry', 'clearNotificationRouteRetry'];
 const methods = names.map(name => {
   const found = declaration.members.find(member => member.name?.getText(ast) === name);
   assert.ok(found, name + ' exists');
@@ -53,6 +55,8 @@ const methods = names.map(name => {
 const sandbox = { module: { exports: {} }, Promise, Date, Map, TAG: 'fixture',
   CoreServices: { logger: log }, BackgroundKeeper, ProxyRuntimeState, AppStorage: { get() {} },
   STAGE_STARTED_AT_MS: 'stage', resolveStartupAnchorMs: () => 0,
+  parseNotificationRoute: require(path.join(root, 'core/notifications/NotificationModels.ets')).parseNotificationRoute,
+  NOTIFICATION_ROUTE_RETRY_DELAYS_MS: [16, 64, 128, 256, 512, 1000], setTimeout,
   StartupPhase: {}, redactSensitiveText: String, emitter: { off() {} },
   clearTimeout, clearInterval };
 const compiled = ts.transpileModule('class AppCoordinator {' + methods.join('\n') +
@@ -67,6 +71,7 @@ function coordinator() {
     pageVisible: true, initialized: false, proxySnapshot: { state: ProxyRuntimeState.RUNNING },
     pendingCloudDeliveryId: '',
     downloadState: {}, notificationRetryTimer: -1, pushPresenceTimerId: -1,
+    notificationRouteRetryTimerId: -1, notificationRouteRetryAttempt: 0, pendingNotificationRoute: null,
     conversationReplies: new Map(), cloudPush: { setLocalReceiver: async () => {} },
     proxyUnsubscribe: null, lifecycleQueue: { dispose() {} }, listeners: [],
     downloadProgressListener: null, downloadStateListener: null, downloadNameListener: null,
@@ -80,6 +85,77 @@ function coordinator() {
 let checks = 0;
 async function test(name, run) { await run(); checks++; console.log('PASS ' + name); }
 (async () => {
+  const route = session => ({ profileId: 'p1', sessionId: session,
+    url: 'https://muse.ai/thread/' + session, notificationId: 1, action: 'open' });
+  await test('route replacement gets a fresh retry ladder and cancels the earlier timer', () => {
+    timers.clear();
+    const value = coordinator(); let resumed = 0;
+    value.prepareNotificationPresentation = () => {};
+    value.resumeWebNavigation = () => { resumed++; };
+    value.queueNotificationRoute(JSON.stringify(route('first')));
+    const first = value.pendingNotificationRoute;
+    value.scheduleNotificationRouteRetry(first);
+    const oldTimer = value.notificationRouteRetryTimerId;
+    value.notificationRouteRetryAttempt = sandbox.NOTIFICATION_ROUTE_RETRY_DELAYS_MS.length;
+    value.queueNotificationRoute(JSON.stringify(route('second')));
+    assert.equal(timers.has(oldTimer), false);
+    assert.equal(value.notificationRouteRetryAttempt, 0);
+    value.scheduleNotificationRouteRetry(value.pendingNotificationRoute);
+    const activeTimer = value.notificationRouteRetryTimerId;
+    assert.equal(timers.get(activeTimer).delay, 16);
+    const stale = { ...first };
+    value.scheduleNotificationRouteRetry(stale);
+    assert.equal(value.notificationRouteRetryTimerId, activeTimer);
+    assert.equal(resumed, 2);
+    value.dispose();
+    assert.equal(timers.has(activeTimer), false);
+  });
+  await test('duplicate taps retain the active bounded retry budget', () => {
+    timers.clear();
+    const value = coordinator(); value.prepareNotificationPresentation = () => {};
+    value.resumeWebNavigation = () => {};
+    value.queueNotificationRoute(JSON.stringify(route('same')));
+    value.scheduleNotificationRouteRetry(value.pendingNotificationRoute);
+    const id = value.notificationRouteRetryTimerId;
+    for (let n = 0; n < 5; n++) value.queueNotificationRoute(JSON.stringify(route('same')));
+    assert.equal(value.notificationRouteRetryTimerId, id);
+    assert.equal(value.notificationRouteRetryAttempt, 1);
+    value.dispose();
+  });
+  await test('cloud-route replacement and disposal release notification route timers', () => {
+    for (const boundary of ['cloud', 'dispose']) {
+      timers.clear(); const value = coordinator(); let resumed = 0;
+      value.prepareNotificationPresentation = () => {};
+      value.resumeWebNavigation = () => { resumed++; };
+      value.pendingNotificationRoute = route('side');
+      value.scheduleNotificationRouteRetry(value.pendingNotificationRoute);
+      const id = value.notificationRouteRetryTimerId;
+      const lateCallback = timers.get(id).callback;
+      if (boundary === 'cloud') value.queueCloudDelivery('cloud-id');
+      else value.dispose();
+      assert.equal(timers.has(id), false, boundary + ' must cancel the timer');
+      assert.equal(value.notificationRouteRetryAttempt, 0);
+      const before = resumed; lateCallback();
+      assert.equal(resumed, before, 'a stale callback cannot navigate');
+      value.dispose();
+    }
+  });
+  await test('route retries remain bounded and successful release cancels the timer', () => {
+    timers.clear(); const value = coordinator(); let resumed = 0;
+    value.pendingNotificationRoute = route('side');
+    value.resumeWebNavigation = () => { resumed++; value.scheduleNotificationRouteRetry(value.pendingNotificationRoute); };
+    value.scheduleNotificationRouteRetry(value.pendingNotificationRoute);
+    for (const delay of sandbox.NOTIFICATION_ROUTE_RETRY_DELAYS_MS) {
+      const id = value.notificationRouteRetryTimerId, timer = timers.get(id);
+      assert.equal(timer.delay, delay); timers.delete(id); timer.callback();
+    }
+    assert.equal(resumed, 6); assert.equal(timers.size, 0);
+    value.clearNotificationRouteRetry();
+    value.scheduleNotificationRouteRetry(value.pendingNotificationRoute);
+    value.releaseNotificationRoute(value.pendingNotificationRoute, false);
+    assert.equal(timers.size, 0); assert.equal(value.pendingNotificationRoute, null);
+    value.dispose();
+  });
   for (const boundary of ['core', 'restore']) await test('init cannot revive after ' + boundary, async () => {
     const gate = deferred(), value = coordinator(); let configured = 0;
     sandbox.CoreServices.init = () => boundary === 'core' ? gate.promise : Promise.resolve();
