@@ -6,8 +6,12 @@ export const WEB_SHEET_BACK_JS: string = [
   '});',
   'var sheet=sheets[sheets.length-1];',
   'if(!sheet){return false;}',
-  'var back=sheet.querySelector(\'[data-slot="sheet-header"] :is([aria-label="Back" i],[aria-label^="返回"],[title="Back" i])\');',
-  'if(back&&!back.disabled&&back.getClientRects().length&&getComputedStyle(back).visibility==="visible"){',
+  // A departing settings pane retains its header while hidden. Pick the
+  // active header's Back instead of letting the stale first match close the sheet.
+  'var back=Array.from(sheet.querySelectorAll(\'[data-slot="sheet-header"] :is([aria-label="Back" i],[aria-label^="返回"],[title="Back" i])\')).find(function(node){',
+  'return !node.disabled&&node.getClientRects().length&&getComputedStyle(node).visibility==="visible";',
+  '});',
+  'if(back){',
   'back.click();',
   '}else{',
   'document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",code:"Escape",keyCode:27,which:27,bubbles:true,cancelable:true}));',
