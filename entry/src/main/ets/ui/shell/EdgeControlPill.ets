@@ -951,6 +951,9 @@ export struct EdgeControlPill {
     .position(this.dockPosition())
     .markAnchor(this.dockAnchor())
     .translate({ x: this.dragDxVp, y: 0 })
+    // Immediate press feedback confirms the tap before the expand animation
+    // settles, reducing perceived input latency on the floating control.
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     // 1st tap expands; 2nd tap opens the Control Hub.
     .onClick(() => {
       this.handleTap();
