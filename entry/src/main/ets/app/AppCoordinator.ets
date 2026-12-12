@@ -83,6 +83,7 @@ import {
   ISecureVault,
   IPreferencesStore
 } from '../contracts/CoreContracts';
+
 import {
   ChainAdvancedConfig,
   HopAttributionResult,
@@ -290,6 +291,8 @@ import {
 } from './CoordinatorHelpers';
 
 const TAG: string = 'AppCoordinator';
+/** Short retry ladder for a notification tap racing WebView remount/attach. */
+const NOTIFICATION_ROUTE_RETRY_DELAYS_MS: Array<number> = [16, 64, 128, 256, 512, 1000];
 const PUSH_RECEIVER_PROBE_TIMEOUT_MS: number = 4000;
 const CLOUD_LINK_MAX_ATTEMPTS: number = 3;
 const CLOUD_LINK_RETRY_DELAY_MS: number = 3000;
@@ -1102,6 +1105,8 @@ export class AppCoordinator {
   private readonly conversationReplies: ConversationReplies = new ConversationReplies();
   private notificationRetryTimer: number = -1;
   private notificationRetryAttempt: number = 0;
+  private notificationRouteRetryTimerId: number = -1;
+  private notificationRouteRetryAttempt: number = 0;
   private readonly notificationThrottle: NotificationThrottle = new NotificationThrottle();
   private readonly notificationDelivery: NotificationDeliveryQueue =
     new NotificationDeliveryQueue(this.notificationThrottle);
@@ -6199,6 +6204,7 @@ export class AppCoordinator {
       return;
     }
     if (route.url.length === 0) {
+      this.clearNotificationRouteRetry();
       if (route.sessionId.length > 0) {
         this.toast('通知未提供会话地址，请在 Muse 会话列表查看');
       }
@@ -6206,8 +6212,10 @@ export class AppCoordinator {
     } else {
       const host: NotificationNavigationHost | null = this.getLiveNotificationHost();
       if (!this.proxyGateReady || host === null || !host.navigate(route.url)) {
+        this.scheduleNotificationRouteRetry(route);
         return;
       }
+      this.clearNotificationRouteRetry();
       this.releaseNotificationRoute(route, false);
     }
     this.refreshCloudPush();
@@ -6224,10 +6232,40 @@ export class AppCoordinator {
     if (this.pendingNotificationRoute !== route) {
       return;
     }
+    this.clearNotificationRouteRetry();
     this.pendingNotificationRoute = null;
     if (resumeInitialLoad) {
       this.getLiveNotificationHost()?.resumeInitialLoad();
     }
+  }
+
+  /**
+   * A notification tap can arrive between a keyed WebView remount and its
+   * controller attach callback. Keep the route pending and retry briefly so a
+   * consumed system tap cannot strand the user on the previous conversation.
+   */
+  private scheduleNotificationRouteRetry(route: NotificationRoute): void {
+    if (this.disposed || this.pendingNotificationRoute !== route ||
+      this.notificationRouteRetryTimerId >= 0 ||
+      this.notificationRouteRetryAttempt >= NOTIFICATION_ROUTE_RETRY_DELAYS_MS.length) {
+      return;
+    }
+    const delayMs: number = NOTIFICATION_ROUTE_RETRY_DELAYS_MS[this.notificationRouteRetryAttempt++];
+    this.notificationRouteRetryTimerId = setTimeout((): void => {
+      this.notificationRouteRetryTimerId = -1;
+      if (this.disposed || this.pendingNotificationRoute !== route) {
+        return;
+      }
+      this.resumeWebNavigation();
+    }, delayMs);
+  }
+
+  private clearNotificationRouteRetry(): void {
+    if (this.notificationRouteRetryTimerId >= 0) {
+      clearTimeout(this.notificationRouteRetryTimerId);
+      this.notificationRouteRetryTimerId = -1;
+    }
+    this.notificationRouteRetryAttempt = 0;
   }
 
   private async switchForNotification(route: NotificationRoute, profileId: string): Promise<void> {
