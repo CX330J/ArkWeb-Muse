@@ -5854,7 +5854,6 @@ export class AppCoordinator {
           // A title or a legacy tag cannot identify the cloud reply to reserve/acknowledge.
           return false;
         }
-        const publish = (): Promise<boolean> => this.notificationService.publishPayload(context, candidate);
         const current = (): boolean => {
           if (!this.isCurrentNotificationScope(scope)) { return false; }
           if (this.shouldSuppressWebNotification(candidate)) {
@@ -5863,6 +5862,7 @@ export class AppCoordinator {
           }
           return true;
         };
+        const publish = (): Promise<boolean> => this.notificationService.publishPayload(context, candidate, current);
         const published: boolean = claimable === null ? (current() ? await publish() : false) : await publishClaimedReply(
           (): Promise<boolean> => this.cloudPush.claimLocalReply(candidate.profileId, claimable), current, publish,
           (): Promise<void> => this.cloudPush.releaseLocalReply(candidate.profileId, claimable));

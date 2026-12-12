@@ -68,6 +68,7 @@ export class AppNotificationService {
    */
   private permissionEnabled: boolean = true;
   private nextRollingId: number = ROLLING_ID_START;
+  private mutationTail: Promise<void> = Promise.resolve();
   private readonly trackedIds: Map<string, Array<number>> = new Map<string, Array<number>>();
   /**
    * Published notification ids per (profileId, session-or-kind) key.
@@ -76,6 +77,26 @@ export class AppNotificationService {
    * derived from the kind fallback (P2-APP-22).
    */
   private readonly sessionIds: Map<string, Array<number>> = new Map<string, Array<number>>();
+
+  /** Badge writes and notification mutations share the same completion order. */
+  private serializeMutation<T>(operation: () => Promise<T>): Promise<T> {
+    const result: Promise<T> = this.mutationTail.then(operation);
+    this.mutationTail = result.then((): void => {}, (): void => {});
+    return result;
+  }
+
+  /** Other conversations and accounts keep their unread badge. */
+  private async clearBadgeWhenEmpty(current: () => boolean): Promise<void> {
+    if (!current()) { return; }
+    try {
+      const count: number = await notificationManager.getActiveNotificationCount();
+      if (count === 0 && current()) {
+        await notificationManager.setBadgeNumber(0);
+      }
+    } catch (err) {
+      appLogger.warn('Notifications', 'empty badge cleanup deferred');
+    }
+  }
 
   /** Synchronous snapshot for `MuseNotifyBridge.isEnabled()`. */
   isPermissionEnabled(): boolean {
@@ -168,8 +189,14 @@ export class AppNotificationService {
    * readable body instead of a truncated single line. PRIVACY: title/body are
    * display-only — they are never logged and never enter Want.parameters.
    */
-  async publishPayload(context: common.UIAbilityContext,
-    payload: NotificationPayload): Promise<boolean> {
+  publishPayload(context: common.UIAbilityContext,
+    payload: NotificationPayload, current: () => boolean = (): boolean => true): Promise<boolean> {
+    return this.serializeMutation<boolean>((): Promise<boolean> => this.publishPayloadNow(context, payload, current));
+  }
+
+  private async publishPayloadNow(context: common.UIAbilityContext,
+    payload: NotificationPayload, current: () => boolean): Promise<boolean> {
+    if (!current()) { return false; }
     const formatted: FormattedNotificationContent = formatNotificationDisplay(payload);
     if (formatted.suppress) {
       // Empty "Muse" title-only noise must never reach the shade.
@@ -178,6 +205,7 @@ export class AppNotificationService {
     const notificationId: number = notificationIdForPayload(payload);
     try {
       const agent: WantAgent = await this.resolveWantAgent(context, payload, notificationId);
+      if (!current()) { return false; }
       const request: notificationManager.NotificationRequest = {
         id: notificationId,
         notificationSlotType: payload.silent
@@ -255,7 +283,11 @@ export class AppNotificationService {
    * the `muse:default` group, not the active profile's group. They must be
    * cleared here as well or they survive every return to the foreground.
    */
-  async clearProfileNotifications(profileId: string): Promise<void> {
+  clearProfileNotifications(profileId: string): Promise<void> {
+    return this.serializeMutation<void>((): Promise<void> => this.clearProfileNotificationsNow(profileId));
+  }
+
+  private async clearProfileNotificationsNow(profileId: string): Promise<void> {
     try {
       await notificationManager.cancelGroup(notificationGroupName(profileId));
     } catch (err) {
@@ -271,11 +303,7 @@ export class AppNotificationService {
     await this.cancelTrackedIds('');
     this.dropSessionKeys(profileId + ':');
     this.dropSessionKeys(':');
-    try {
-      await notificationManager.setBadgeNumber(0);
-    } catch (err) {
-      // Badge API unavailable — nothing else to do.
-    }
+    await this.clearBadgeWhenEmpty((): boolean => true);
   }
 
   /** Cancels and forgets every tracked id of one profile bucket. */
@@ -308,7 +336,11 @@ export class AppNotificationService {
   }
 
   /** Cancels the notification a tag maps to (Web Notification close()). */
-  async cancelByTag(profileId: string, tag: string): Promise<void> {
+  cancelByTag(profileId: string, tag: string): Promise<void> {
+    return this.serializeMutation<void>((): Promise<void> => this.cancelByTagNow(profileId, tag));
+  }
+
+  private async cancelByTagNow(profileId: string, tag: string): Promise<void> {
     const key: string = this.sessionKey(profileId, tag);
     const mapped: Array<number> | undefined = this.sessionIds.get(key);
     const targets: Array<number> = mapped !== undefined
@@ -333,6 +365,7 @@ export class AppNotificationService {
         if (index >= 0) { ids.splice(index, 1); }
       }
     }
+    await this.clearBadgeWhenEmpty((): boolean => true);
   }
 
   private trackSessionId(key: string, id: number): void {
@@ -345,7 +378,13 @@ export class AppNotificationService {
   }
 
   /** System-owned routing survives process recreation and keeps offscreen chats unread. */
-  async cancelVisibleConversation(profileId: string, currentUrl: string,
+  cancelVisibleConversation(profileId: string, currentUrl: string,
+    current: () => boolean): Promise<void> {
+    return this.serializeMutation<void>((): Promise<void> =>
+      this.cancelVisibleConversationNow(profileId, currentUrl, current));
+  }
+
+  private async cancelVisibleConversationNow(profileId: string, currentUrl: string,
     current: () => boolean): Promise<void> {
     const safeUrl: string = sanitizeNotificationTargetUrl(currentUrl);
     if (safeUrl.length === 0 || !current()) { return; }
@@ -378,6 +417,7 @@ export class AppNotificationService {
           // A dismissed notification or an older platform may have no routing metadata.
         }
       }
+      await this.clearBadgeWhenEmpty(current);
     } catch (err) {
       appLogger.warn('Notifications', 'visible notification query deferred');
     }

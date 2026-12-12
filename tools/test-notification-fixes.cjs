@@ -29,6 +29,10 @@ const notifications = {
     if (activeReadFails) throw { code: 1600003 };
     return activeNotifications;
   },
+  getActiveNotificationCount: async () => {
+    if (activeReadFails) throw { code: 1600003 };
+    return activeNotifications.length;
+  },
   getNotificationParameters: async id => {
     parameterReads.push(id);
     const value = activeParameters.get(id);
@@ -331,10 +335,11 @@ Module._load = function (name, parent, main) {
   });
   await test('notification content updates do not increment badge; absolute counts stay absolute', async () => {
     const service = new AppNotificationService();
+    const beforeBadges = badges.length;
     await service.publishPayload(context, payload({ body: 'fixture', unreadCount: 3 }));
     await service.publishPayload(context, payload({ body: 'final', isUpdate: true, silent: true }));
     assert.deepEqual(requests.slice(-2).map(request => request.badgeNumber), [0, 0]);
-    assert.deepEqual(badges, [3]);
+    assert.deepEqual(badges.slice(beforeBadges), [3]);
     assert.equal(requests.at(-1).notificationSlotType, notifications.SlotType.CONTENT_INFORMATION);
   });
   await test('five fresh replies re-alert on the same session ID while enrichment stays silent', async () => {
