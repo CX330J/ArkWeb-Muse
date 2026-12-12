@@ -9,7 +9,7 @@ let count = 0;
 async function test(name, body) { await body(); count++; console.log('PASS ' + name); }
 const logger = { debug() {}, info() {}, warn() {}, error() {}, errorObject() {} };
 let flushFails = false, putFails = false, publishFails = false;
-const requests = [], badges = [], deletions = [], downloadEvents = [], wantRequests = [];
+const requests = [], badges = [], deletions = [], downloadEvents = [], wantRequests = [], cancellations = [];
 let pickerResolve;
 const delegate = class {
   onBeforeDownload(fn) { this.before = fn; }
@@ -22,7 +22,7 @@ const notifications = {
   ContentType: { NOTIFICATION_CONTENT_BASIC_TEXT: 1, NOTIFICATION_CONTENT_LONG_TEXT: 2 },
   publish: async request => { if (publishFails) throw { code: 1600001 }; requests.push(request); },
   setBadgeNumber: async count => { badges.push(count); },
-  cancel: async () => {}, cancelGroup: async () => {}
+  cancel: async id => { cancellations.push(id); }, cancelGroup: async () => {}
 };
 const previousLoad = Module._load;
 Module._load = function (name, parent, main) {
@@ -215,6 +215,48 @@ Module._load = function (name, parent, main) {
   });
   const { AppNotificationService } = require(path.join(root, 'core/notifications/AppNotificationService.ets'));
   const context = { abilityInfo: { name: 'EntryAbility', bundleName: 'fixture' } };
+  await test('task status cannot overwrite a chat reply from the same session', async () => {
+    const service = new AppNotificationService();
+    const chat = payload({ body: 'Current reply', mainConversation: true, url: 'https://muse.ai/' });
+    const task = payload({ kind: 'task', eventId: 'task:completed', body: 'Task completed' });
+    const start = requests.length, agents = wantRequests.length;
+    await service.publishPayload(context, chat);
+    await service.publishPayload(context, task);
+    await service.publishPayload(context, payload({ ...task, eventId: 'task:updated' }));
+    const sent = requests.slice(start);
+    assert.notEqual(sent[0].id, sent[1].id, 'independent notification categories need independent IDs');
+    assert.equal(sent[1].id, sent[2].id, 'task updates keep their stable ID');
+    assert.equal(sent[0].id, models.notificationIdForSession(chat.profileId, chat.sessionId));
+    assert.notEqual(wantRequests[agents].requestCode, wantRequests[agents + 1].requestCode,
+      'a later task must not replace the chat WantAgent');
+    const cancelled = cancellations.length;
+    await service.cancelByTag(chat.profileId, chat.sessionId);
+    assert.deepEqual(new Set(cancellations.slice(cancelled)), new Set([sent[0].id, sent[1].id]));
+    assert.equal(service.sessionIds.size, 0, 'cancellation removes every alias of the published IDs');
+  });
+  await test('category cancellation retains unrelated sessions and accounts', async () => {
+    const service = new AppNotificationService();
+    const start = requests.length;
+    for (const patch of [{ kind: 'task', sessionId: '' }, { kind: 'system', sessionId: '' },
+      { kind: 'approval', sessionId: 'other' }, { kind: 'task', profileId: 'p2' }]) {
+      assert.equal(await service.publishPayload(context, payload({ body: 'fixture', ...patch })), true);
+    }
+    const sent = requests.slice(start);
+    assert.equal(new Set(sent.map(request => request.id)).size, 4);
+    let cancelled = cancellations.length;
+    await service.cancelByTag('p1', 'task');
+    assert.deepEqual(cancellations.slice(cancelled), [sent[0].id]);
+    cancelled = cancellations.length;
+    await service.cancelByTag('p1', '');
+    assert.deepEqual(cancellations.slice(cancelled), [sent[1].id]);
+    cancelled = cancellations.length;
+    await service.cancelByTag('p2', 's1');
+    assert.deepEqual(cancellations.slice(cancelled), [sent[3].id]);
+    cancelled = cancellations.length;
+    await service.cancelByTag('p1', 'other');
+    assert.deepEqual(cancellations.slice(cancelled), [sent[2].id]);
+    assert.equal(service.sessionIds.size, 0);
+  });
   await test('native WantAgent and Ability round-trip preserve the main chat route', async () => {
     const service = new AppNotificationService();
     await service.publishPayload(context, payload({ mainConversation: true,

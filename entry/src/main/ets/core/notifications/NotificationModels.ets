@@ -174,8 +174,11 @@ export function notificationIdForSession(profileId: string, sessionIdOrKind: str
   return notificationHash(profileId + ':' + sessionIdOrKind);
 }
 
-/** Stable notification id for a payload (session wins over kind). */
+/** Keep legacy chat IDs stable and isolate other categories in the same session. */
 export function notificationIdForPayload(payload: NotificationPayload): number {
+  if (payload.kind !== 'chat') {
+    return notificationHash(JSON.stringify([payload.profileId, payload.kind, payload.sessionId]));
+  }
   const suffix: string = payload.sessionId.length > 0 ? payload.sessionId : payload.kind;
   return notificationIdForSession(payload.profileId, suffix);
 }

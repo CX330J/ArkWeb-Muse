@@ -69,12 +69,12 @@ export class AppNotificationService {
   private nextRollingId: number = ROLLING_ID_START;
   private readonly trackedIds: Map<string, Array<number>> = new Map<string, Array<number>>();
   /**
-   * Published notification id per (profileId, session-or-kind) key.
+   * Published notification ids per (profileId, session-or-kind) key.
    * `cancelByTag()` consults this map first so a close() carrying the
    * sessionId cancels the exact published id even when the payload's id was
    * derived from the kind fallback (P2-APP-22).
    */
-  private readonly sessionIds: Map<string, number> = new Map<string, number>();
+  private readonly sessionIds: Map<string, Array<number>> = new Map<string, Array<number>>();
 
   /** Synchronous snapshot for `MuseNotifyBridge.isEnabled()`. */
   isPermissionEnabled(): boolean {
@@ -206,8 +206,8 @@ export class AppNotificationService {
       // sessionId (possibly empty) so any close() variant resolves the exact
       // published id instead of hashing a different suffix.
       const suffix: string = payload.sessionId.length > 0 ? payload.sessionId : payload.kind;
-      this.sessionIds.set(this.sessionKey(payload.profileId, suffix), notificationId);
-      this.sessionIds.set(this.sessionKey(payload.profileId, payload.sessionId), notificationId);
+      this.trackSessionId(this.sessionKey(payload.profileId, suffix), notificationId);
+      this.trackSessionId(this.sessionKey(payload.profileId, payload.sessionId), notificationId);
       return true;
     } catch (err) {
       appLogger.warn('Notifications', 'publish failed code=' + this.errCode(err).toString());
@@ -296,7 +296,7 @@ export class AppNotificationService {
   /** Drops every published-id mapping whose key starts with `prefix`. */
   private dropSessionKeys(prefix: string): void {
     const staleKeys: Array<string> = [];
-    this.sessionIds.forEach((value: number, key: string): void => {
+    this.sessionIds.forEach((value: Array<number>, key: string): void => {
       if (key.startsWith(prefix)) {
         staleKeys.push(key);
       }
@@ -309,21 +309,38 @@ export class AppNotificationService {
   /** Cancels the notification a tag maps to (Web Notification close()). */
   async cancelByTag(profileId: string, tag: string): Promise<void> {
     const key: string = this.sessionKey(profileId, tag);
-    const mapped: number | undefined = this.sessionIds.get(key);
-    const id: number = mapped !== undefined ? mapped : notificationIdForSession(profileId, tag);
-    try {
-      await notificationManager.cancel(id);
-    } catch (err) {
-      // Already dismissed / no such notification.
-    }
-    this.sessionIds.delete(key);
-    const ids: Array<number> | undefined = this.trackedIds.get(profileId);
-    if (ids !== undefined) {
-      const index: number = ids.indexOf(id);
-      if (index >= 0) {
-        ids.splice(index, 1);
+    const mapped: Array<number> | undefined = this.sessionIds.get(key);
+    const targets: Array<number> = mapped !== undefined
+      ? mapped.slice() : [notificationIdForSession(profileId, tag)];
+    for (const id of targets) {
+      try {
+        await notificationManager.cancel(id);
+      } catch (err) {
+        // Already dismissed / no such notification.
+      }
+      const emptyKeys: Array<string> = [];
+      this.sessionIds.forEach((published: Array<number>, alias: string): void => {
+        if (!alias.startsWith(profileId + ':')) { return; }
+        const index: number = published.indexOf(id);
+        if (index >= 0) { published.splice(index, 1); }
+        if (published.length === 0) { emptyKeys.push(alias); }
+      });
+      for (const alias of emptyKeys) { this.sessionIds.delete(alias); }
+      const ids: Array<number> | undefined = this.trackedIds.get(profileId);
+      if (ids !== undefined) {
+        const index: number = ids.indexOf(id);
+        if (index >= 0) { ids.splice(index, 1); }
       }
     }
+  }
+
+  private trackSessionId(key: string, id: number): void {
+    let ids: Array<number> | undefined = this.sessionIds.get(key);
+    if (ids === undefined) {
+      ids = [];
+      this.sessionIds.set(key, ids);
+    }
+    if (ids.indexOf(id) < 0) { ids.push(id); }
   }
 
   // --------------------------------------------------------------------------
@@ -401,7 +418,8 @@ export class AppNotificationService {
     // Never trust the caller: re-validate the target and keep only safe
     // routing ids/hash (OAuth codes, tokens and userinfo are stripped).
     const safeUrl: string = sanitizeNotificationTargetUrl(payload.url);
-    const key: string = payload.profileId + '|' + payload.sessionId + '|' + safeUrl;
+    const key: string = payload.profileId + '|' + payload.sessionId + '|' + safeUrl
+      + '|' + notificationId.toString();
     const parameters: Record<string, Object> = {
       'muse.profileId': payload.profileId,
       'muse.sessionId': payload.sessionId,
