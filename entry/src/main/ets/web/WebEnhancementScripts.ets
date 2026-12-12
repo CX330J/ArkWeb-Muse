@@ -512,8 +512,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var hasUnreadMarker=function(title){try{' +
   'var t=safeText(title);' +
   'if(t.length===0){return false;}' +
-  'if(t.indexOf("\\u2022")>=0||t.indexOf("\\u25cf")>=0||t.indexOf("\\u00b7")>=0' +
-  '||t.indexOf("*")>=0){return true;}' +
+  'if(/^[\\s]*[\\u2022\\u25cf\\u00b7*]/.test(t)){return true;}' +
   'var lower=t.toLowerCase();' +
   'return lower.indexOf("unread")>=0||t.indexOf("新消息")>=0' +
   '||lower.indexOf("new message")>=0;' +
@@ -664,12 +663,17 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var now=Date.now();' +
   'var title=safeText(document.title).replace(/^\\s+|\\s+$/g,"");' +
   'if(title.length===0||title===lastTitle){return;}' +
+  'var beforeTitle=lastTitle;' +
   'lastTitle=title;' +
   'if(now<graceUntil){return;}' +
   // Iteration 31F: bare "Muse" / page navigation churn never posts. Only an
   // unread count or an explicit unread marker is worth a notification.
   'var unread=parseUnreadCount(title);' +
   'if(unread===0&&!hasUnreadMarker(title)){return;}' +
+  // Reading an older unread reply or renaming its chat is not a new reply.
+  'var previousUnread=parseUnreadCount(beforeTitle);' +
+  'if(unread>0&&previousUnread>0&&unread<=previousUnread){return;}' +
+  'if(unread===0&&(previousUnread>0||hasUnreadMarker(beforeTitle))){return;}' +
   // Iteration 49D: cheap document-visibility check FIRST. A hidden page (the
   // normal background-title path that actually posts) never needs the native
   // isForeground() probe, so one JS->native IPC is skipped per title event.

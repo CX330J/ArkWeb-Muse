@@ -1153,8 +1153,8 @@ export class NotificationThrottle {
    * Title fallback filter:
    *  - ignore changes inside the 1500 ms startup grace;
    *  - ignore empty / identical titles;
-   *  - only report changes to an unread marker ("(1) Muse", "• 新消息",
-   *    count changes, marker cleared). Plain page-to-page navigation
+   *  - only report a new unread marker, an increasing count or a cleared marker.
+   *    Reading existing unread replies never announces a new one. Page navigation
    *    ("Muse" → "Chats") is ignored as noise.
    */
   isMeaningfulTitleChange(prev: string, next: string, sincePageLoadMs: number): boolean {
@@ -1166,7 +1166,11 @@ export class NotificationThrottle {
     if (after.length === 0 || before === after) {
       return false;
     }
-    return titleUnreadMarker(before) !== titleUnreadMarker(after);
+    if (titleUnreadMarker(before) === titleUnreadMarker(after)) { return false; }
+    const beforeCount: number = unreadCountFromTitleMarker(before);
+    const afterCount: number = unreadCountFromTitleMarker(after);
+    if (beforeCount > 0 && afterCount > 0) { return afterCount > beforeCount; }
+    return true;
   }
 }
 

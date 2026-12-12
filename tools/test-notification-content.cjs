@@ -192,6 +192,45 @@ if (require.main === module) (async () => {
     assert.equal(f.emitted[0].body, '');
     assert.equal(f.emitted[0].url, '');
   });
+  await test('title fallback alerts only on a new unread marker or an increasing count', () => {
+    const f = fixture({ hidden: false, foreground: true });
+    f.setNativeForeground(false);
+    let now = Date.now() + 10000;
+    const change = title => {
+      vm.runInContext('Date.now = () => ' + now, f.context);
+      f.document.title = title;
+      f.win.__museScheduleUnreadTitle();
+      while (f.timers.length) f.timers.shift()();
+      now += 10000;
+    };
+    change('(3) Chat - Agent');
+    assert.equal(f.emitted.length, 1);
+    change('(2) Chat - Agent');
+    change('(2) Chat - Renamed Agent');
+    assert.equal(f.emitted.length, 1, 'reading or renaming a chat cannot announce an old unread reply');
+    change('(4) Chat - Renamed Agent');
+    assert.equal(f.emitted.length, 2, 'a later unread increase still alerts');
+    change('Chat - Renamed Agent');
+    change('(1) Chat - Renamed Agent');
+    assert.equal(f.emitted.length, 3, 'clearing the marker rearms the next unread reply');
+    const native = new models.NotificationThrottle();
+    assert.equal(native.isMeaningfulTitleChange('(3) Muse', '(2) Muse', 10000), false);
+    assert.equal(native.isMeaningfulTitleChange('(2) Muse', '(4) Muse', 10000), true);
+    assert.equal(native.isMeaningfulTitleChange('Muse', '(1) Muse', 10000), true);
+  });
+  await test('ordinary title separators never become unread notifications', () => {
+    const f = fixture({ hidden: false, foreground: true });
+    f.setNativeForeground(false);
+    let now = Date.now() + 10000;
+    for (const title of ['Chat · Agent', 'Chat - Agent * note', 'Chat - Another Agent']) {
+      vm.runInContext('Date.now = () => ' + now, f.context);
+      f.document.title = title;
+      f.win.__museScheduleUnreadTitle();
+      while (f.timers.length) f.timers.shift()();
+      now += 10000;
+    }
+    assert.equal(f.emitted.length, 0, 'navigation titles carry no new unread signal');
+  });
   await test('a delayed unread title keeps the exact rendered reply identity across delivery channels', () => {
     for (const main of [false, true]) {
       const f = fixture({ hidden: false, foreground: true });
