@@ -101,6 +101,8 @@ struct Index {
    * menu) must be torn down before it can leak across profiles.
    */
   private lastWebMountKey: string = '';
+  /** Plain field: web sheet changes need no ArkUI layout/state publication. */
+  private webSheetOpen: boolean = false;
 
   aboutToAppear(): void {
     setProxyUiDark(this.isDark);
@@ -170,6 +172,10 @@ struct Index {
       this.closeOverlayTick = this.closeOverlayTick + 1;
       return true;
     }
+    if (this.webSheetOpen) {
+      this.sendNav(WebNavCommand.BACK_WEB_SHEET);
+      return true;
+    }
     if (this.webLoadState.canGoBack) {
       this.sendNav(WebNavCommand.BACK);
       return true;
@@ -219,6 +225,7 @@ struct Index {
       this.sdkTokensVisible = false;
       this.closeOverlayTick = this.closeOverlayTick + 1;
       this.overlayOpen = false;
+      this.webSheetOpen = false;
     }
   }
 
@@ -305,6 +312,7 @@ struct Index {
           closeOverlayTick: this.closeOverlayTick,
           coordinator: this.coordinator,
           onLoadStateChange: (state: WebLoadState): void => { this.webLoadState = state; },
+          onWebSheetChange: (open: boolean): void => { this.webSheetOpen = open; },
           onOverlayChange: (open: boolean): void => { this.overlayOpen = open; },
           // Gate overlay "代理设置" jumps straight to the Control Hub PROXY tab.
           onOpenProxySettings: (): void => {

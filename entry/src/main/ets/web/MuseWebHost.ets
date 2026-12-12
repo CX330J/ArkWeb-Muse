@@ -131,6 +131,7 @@ import {
   NOTIFY_PAYLOAD_SENTINEL
 } from '../core/notifications/NotificationModels';
 import { buildNotificationForegroundScript } from './WebNotificationContent';
+import { WEB_SHEET_BACK_JS } from './WebSheetNavigation';
 import { BLUR_NOTIFICATION_EDITOR_JS } from './WebNotificationKeyboard';
 import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
 import {
@@ -507,6 +508,11 @@ export class MuseNotifyBridge {
   isForegroundProvider: () => boolean = (): boolean => true;
   onNotificationInputIntent: () => void = (): void => {};
   notificationKeyboardDeferred: () => boolean = (): boolean => false;
+  onSheetChange: (open: boolean) => void = (open: boolean): void => {};
+
+  setSheetOpen(open: boolean): void {
+    this.onSheetChange(open === true);
+  }
 
   notify(title: string, body: string, tag: string): void {
     this.onNotify(title, body, tag);
@@ -629,6 +635,7 @@ export struct MuseWebHost {
   onControllerReady?: (controller: webview.WebviewController, navigate: (url: string) => boolean,
     resumeInitialLoad: () => void, deferNotificationKeyboard: () => void) => void;
   onLoadStateChange?: (state: WebLoadState) => void;
+  onWebSheetChange?: (open: boolean) => void;
   onShowFileSelectorCallback?: (event: OnShowFileSelectorEvent) => boolean;
   onPermissionRequestCallback?: (event: OnPermissionRequestEvent) => void;
   onWindowNewCallback?: (targetUrl: string, isUserTrigger: boolean, handler: ControllerHandler) => void;
@@ -768,6 +775,7 @@ export struct MuseWebHost {
     this.loadStateUrl = '';
     this.loadStateCanGoBack = false;
     this.loadStateCanGoForward = false;
+    this.onWebSheetChange?.(false);
     if (wasDisposed) {
       this.controller = new webview.WebviewController();
       this.blanklessSession = new BlanklessSessionController();
@@ -821,6 +829,11 @@ export struct MuseWebHost {
     this.notifyBridge.onCancel = (tag: string): void => {
       if (!this.disposed && this.onWebNotificationCancel) {
         this.onWebNotificationCancel(tag, scope);
+      }
+    };
+    this.notifyBridge.onSheetChange = (open: boolean): void => {
+      if (!this.disposed && isMuseOrigin(this.currentUrlSafe())) {
+        this.onWebSheetChange?.(open);
       }
     };
     this.notifyBridge.isEnabledProvider = (): boolean => {
@@ -1461,6 +1474,13 @@ export struct MuseWebHost {
             this.controller.backward();
           }
           break;
+        case WebNavCommand.BACK_WEB_SHEET:
+          if (isMuseOrigin(this.currentUrlSafe())) {
+            this.controller.runJavaScript(WEB_SHEET_BACK_JS).catch((): void => {
+              appLogger.warn(TAG, 'web sheet back unavailable');
+            });
+          }
+          break;
         case WebNavCommand.FORWARD:
           if (this.controller.accessStep(1)) {
             this.controller.forward();
@@ -1624,6 +1644,7 @@ export struct MuseWebHost {
     this.controllerAttached = false;
     this.notifyBridge.onNotify = (title: string, body: string, tag: string): void => {};
     this.notifyBridge.onCancel = (tag: string): void => {};
+    this.notifyBridge.onSheetChange = (open: boolean): void => {};
     this.notifyBridge.isEnabledProvider = (): boolean => false;
     this.notifyBridge.isForegroundProvider = (): boolean => true;
     this.notifyBridge.onNotificationInputIntent = (): void => {};
@@ -2048,6 +2069,7 @@ export struct MuseWebHost {
             if (this.disposed) {
               return;
             }
+            this.onWebSheetChange?.(false);
             if (event.url === 'about:blank' || !this.proxyGateReady || !WebEgressGate.isOpen()) {
               return;
             }

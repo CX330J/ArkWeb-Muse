@@ -21,6 +21,8 @@ export interface WebLoadState {
 export enum WebNavCommand {
   RELOAD = 'reload',
   BACK = 'back',
+  /** Consume system back inside the topmost web sheet before browser history. */
+  BACK_WEB_SHEET = 'back_web_sheet',
   FORWARD = 'forward',
   HOME = 'home',
   /** Open the fingerprint self-test page in a new tab/window. */

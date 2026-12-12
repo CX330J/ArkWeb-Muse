@@ -1100,7 +1100,7 @@ export function resolveIncognitoMode(isIncognito: boolean): boolean {
 /** Methods exposed on `window.museNotifyBridge` (must match the class). */
 export const NOTIFY_BRIDGE_METHOD_LIST: Array<string> = [
   'notify', 'notifyPayload', 'isEnabled', 'isForeground', 'cancel',
-  'allowNotificationKeyboard', 'isNotificationKeyboardDeferred'
+  'allowNotificationKeyboard', 'isNotificationKeyboardDeferred', 'setSheetOpen'
 ];
 
 /**

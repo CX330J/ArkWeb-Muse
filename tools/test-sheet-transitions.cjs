@@ -31,13 +31,17 @@ function mountFixture() {
   const body = { children: [] };
   const observed = new Map();
   const changes = [];
+  const sheetStates = [];
   let callback;
   class FakeMutationObserver {
     constructor(handle) { callback = handle; }
     observe(node, options) { observed.set(node, options); }
     disconnect() { observed.clear(); }
   }
-  vm.runInNewContext(sheetScript, { window: {}, document: { body }, MutationObserver: FakeMutationObserver });
+  vm.runInNewContext(sheetScript, {
+    window: { museNotifyBridge: { setSheetOpen: open => sheetStates.push(open) } },
+    document: { body }, MutationObserver: FakeMutationObserver
+  });
 
   function slot(name, initialState) {
     const attributes = new Map([['data-state', initialState]]);
@@ -70,7 +74,9 @@ function mountFixture() {
     }
     changes.push({ type: 'childList', addedNodes: [], removedNodes: pair });
   }
-  return { mount, state, detach, flush: () => { if (changes.length) callback(changes.splice(0)); } };
+  return { mount, state, detach, sheetStates,
+    contentChange: () => callback([{ type: 'childList', addedNodes: [{ nodeType: 3 }], removedNodes: [] }]),
+    flush: () => { if (changes.length) callback(changes.splice(0)); } };
 }
 
 function expectMarker(pair, name, present) {
@@ -162,4 +168,39 @@ for (const useIdle of [true, false]) {
   raf.shift()();
   assert.equal(deferred.length, 1);
   console.log('PASS tap logging skips the render frame with ' + (useIdle ? 'idle' : 'timer') + ' scheduling');
+}
+
+{
+  const fixture = mountFixture();
+  assert.deepEqual(fixture.sheetStates, [false]);
+  const first = fixture.mount(); fixture.flush();
+  for (let i = 0; i < 1000; i++) fixture.contentChange();
+  assert.deepEqual(fixture.sheetStates, [false, true], 'streaming content never publishes native state');
+  const stacked = fixture.mount(); fixture.flush();
+  fixture.state(stacked, 'closed'); fixture.flush();
+  assert.deepEqual(fixture.sheetStates, [false, true], 'a remaining sheet still owns back');
+  fixture.state(first, 'closed'); fixture.flush();
+  fixture.detach(first); fixture.detach(stacked); fixture.flush();
+  assert.deepEqual(fixture.sheetStates, [false, true, false], 'one bridge call per visibility change');
+  console.log('PASS native sheet state is coalesced across stacking, dismissal and 1000 token mutations');
+}
+
+const { WEB_SHEET_BACK_JS } = require('../entry/src/main/ets/web/WebSheetNavigation.ets');
+for (const scenario of ['nested', 'root', 'stacked', 'closed', 'disabled-back', 'hidden-back']) {
+  let backClicks = 0, escapes = 0;
+  const back = { disabled: scenario === 'disabled-back',
+    getClientRects: () => scenario === 'hidden-back' ? [] : [{}], click: () => { backClicks++; } };
+  const sheet = { matches: () => scenario !== 'closed',
+    querySelector: () => scenario === 'root' ? null : back };
+  const lower = { matches: () => true, querySelector() { throw Error('lower sheet must not receive back'); } };
+  const document = { body: { children: scenario === 'stacked' ? [lower, sheet] : [sheet] },
+    dispatchEvent: event => { assert.equal(event.key, 'Escape'); assert(event.bubbles); escapes++; } };
+  const result = vm.runInNewContext(WEB_SHEET_BACK_JS, { document,
+    getComputedStyle: () => ({ visibility: 'visible' }), KeyboardEvent: class {
+      constructor(type, options) { Object.assign(this, { type }, options); }
+    } });
+  assert.equal(result, scenario !== 'closed');
+  assert.equal(backClicks, scenario === 'nested' || scenario === 'stacked' ? 1 : 0);
+  assert.equal(escapes, ['root', 'disabled-back', 'hidden-back'].includes(scenario) ? 1 : 0);
+  console.log('PASS system back: ' + scenario);
 }

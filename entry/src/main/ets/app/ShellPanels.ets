@@ -717,6 +717,7 @@ export struct MuseWebHostPanel {
   coordinator: AppCoordinator | null = null;
   onLoadStateChange: (state: WebLoadState) => void = (state: WebLoadState): void => {
   };
+  onWebSheetChange: (open: boolean) => void = (open: boolean): void => {};
   onOverlayChange: (open: boolean) => void = (open: boolean): void => {
   };
   /** Gate overlay "代理设置": opens the Control Hub on its PROXY tab. */
@@ -1051,6 +1052,11 @@ export struct MuseWebHostPanel {
           onLoadStateChange: (state: WebLoadState): void => {
             this.onLoadStateChange(state);
             this.coordinator?.noteWebLoadState(state);
+          },
+          onWebSheetChange: (open: boolean): void => {
+            if (mountKey === this.ui.webMountKey) {
+              this.onWebSheetChange(open);
+            }
           },
           onShowFileSelectorCallback: (event: OnShowFileSelectorEvent): boolean =>
             this.handleFileSelector(event),

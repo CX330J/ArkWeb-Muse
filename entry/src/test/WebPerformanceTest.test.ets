@@ -1814,7 +1814,7 @@ export default function webPerformanceTest() {
       });
 
       it('methodListMatchesBridgeSurface', 0, () => {
-        expect(NOTIFY_BRIDGE_METHOD_LIST.length).assertEqual(7);
+        expect(NOTIFY_BRIDGE_METHOD_LIST.length).assertEqual(8);
         expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('notify') >= 0).assertTrue();
         expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('notifyPayload') >= 0).assertTrue();
         expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('isEnabled') >= 0).assertTrue();
@@ -1822,6 +1822,7 @@ export default function webPerformanceTest() {
         expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('cancel') >= 0).assertTrue();
         expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('allowNotificationKeyboard') >= 0).assertTrue();
         expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('isNotificationKeyboardDeferred') >= 0).assertTrue();
+        expect(NOTIFY_BRIDGE_METHOD_LIST.indexOf('setSheetOpen') >= 0).assertTrue();
       });
     });
 
