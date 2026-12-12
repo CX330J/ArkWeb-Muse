@@ -684,8 +684,14 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'if(deliveredHref===href&&deliveredBody&&(deliveredAt>=now||(preview===deliveredBody&&now-deliveredAt<3000))){return;}' +
   'if(!preview&&attempt<delays.length){setTimeout(function(){deliver(attempt+1);},delays[attempt]);return;}' +
   'var data={sessionId:titleTag,kind:"chat",unreadCount:unread,agent_name:titleAgentName(title)};' +
-  'if(preview){data.url=href;}' +
-  'post(buildPayload(title,preview,titleTag,{source:preview?"dom":"title",data:data}));' +
+  // A fresh rendered reply has the same session/message identity as its
+  // protocol event. Keep that identity so a later title updates one entry.
+  'if(preview){data.url=href;var turn=replyCursor(chatLog());var session=currentReplySession();' +
+  'if(turn&&turn.assistant&&session&&idOf(turn.node)){data.sessionId=session;data.messageId=idOf(turn.node);}}' +
+  'var titlePayload=buildPayload(title,preview,titleTag,{source:preview?"dom":"title",data:data});' +
+  'if(preview){titlePayload.contentStage="preview";}' +
+  'if(preview&&mainChatPage()&&mainReplySession&&data.sessionId===mainReplySession){titlePayload.mainConversation=true;titlePayload.url=new URL("/",href).href;}' +
+  'post(titlePayload);' +
   '}catch(e){}};deliver(0);' +
   '}catch(e){}};' +
   'var scheduleTitleCheck=function(){try{' +

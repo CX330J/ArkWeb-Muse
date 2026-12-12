@@ -192,6 +192,55 @@ if (require.main === module) (async () => {
     assert.equal(f.emitted[0].body, '');
     assert.equal(f.emitted[0].url, '');
   });
+  await test('a delayed unread title keeps the exact rendered reply identity across delivery channels', () => {
+    for (const main of [false, true]) {
+      const f = fixture({ hidden: false, foreground: true });
+      if (main) f.location.href = 'https://muse.ai/';
+      const session = main ? 'actual-main' : 's1';
+      const protocol = main ? { session_id: session, is_thread: false,
+        chat_context: { originating_channel: 'main' } } : { session_id: session };
+      const turn = (role, id, text) => ({ innerText: text,
+        getAttribute: key => key === 'data-message-role' ? role : key === 'data-message-id' ? id : '',
+        closest: () => null, querySelectorAll: () => [], compareDocumentPosition: () => 4 });
+      const turns = [turn('user', 'question', 'fixture question')];
+      const log = { getAttribute: () => '', isConnected: true,
+        querySelectorAll: () => turns, contains: node => turns.includes(node) };
+      f.document.querySelector = selector => selector === '[role="log"]' ? log : null;
+      f.ws.frame(done('baseline', protocol));
+      f.setNativeForeground(false);
+      turns.push(turn('assistant', 'new-reply', 'Fresh answer'));
+      f.ws.frame(done('new-reply', { ...protocol, text: 'Fresh answer' }));
+      while (f.timers.length) f.timers.shift()();
+      vm.runInContext('Date.now = () => ' + (Date.now() + 10000), f.context);
+      f.document.title = '(1) Chat - Agent';
+      f.win.__museScheduleUnreadTitle();
+      while (f.timers.length) f.timers.shift()();
+      const replies = f.emitted.filter(p => p.body === 'Fresh answer');
+      assert.ok(replies.length >= 2, 'exercise protocol and title delivery');
+      for (const reply of replies) {
+        assert.equal(reply.sessionId, session);
+        assert.equal(reply.messageId, 'new-reply');
+        assert.equal(reply.mainConversation === true, main);
+      }
+      const ids = replies.map(p => models.notificationIdForPayload(
+        models.parseBridgePayload(JSON.stringify(p), '', '', 'p1')));
+      assert.equal(new Set(ids).size, 1, 'all channels update the same system entry');
+      const titled = replies.find(p => p.source === 'dom' && p.unreadCount === 1);
+      assert.equal(titled.contentStage, 'preview', 'title preview must allow a protocol final upgrade');
+      const gate = new models.NotificationThrottle();
+      for (const [index, reply] of replies.entries()) {
+        const normalized = models.parseBridgePayload(JSON.stringify(reply), '', '', 'p1');
+        if (gate.allowPayload('', normalized, 1000 + index * 6000) && index > 0) {
+          assert.equal(normalized.isUpdate, true, 'a repeated channel must never add a fresh alert');
+        }
+      }
+      f.ws.frame(done('other-reply', { session_id: 'other-side', is_thread: true,
+        chat_context: { originating_channel: 'thread' }, text: 'Independent reply' }));
+      const other = models.parseBridgePayload(JSON.stringify(f.emitted.at(-1)), '', '', 'p1');
+      assert.equal(gate.allowPayload('', other, 40000), true, 'another conversation remains deliverable');
+      assert.equal(other.isUpdate, false);
+    }
+  });
   await test('summary and Agent identity, never conversation title', () => {
     const f = fixture();
     f.ws.frame(done('m1', { summary: '回复开头 内容', identity: { name: '小光' }, thread_title: '会议笔记' }));
