@@ -103,7 +103,7 @@ function findCapsule(nodes) {
     // glyph (for example M2) and omit the parent row description. The glyph
     // is still the same hit target, so use it as a final bounded fallback
     // instead of marking the proxy scenario unavailable.
-    usable.find(node => /^M[0-9]+$/.test(String(node.text || '').trim()));
+    usable.find(node => /^[A-Z][0-9]+$/.test(String(node.text || '').trim()));
 }
 
 function writeReports(output, state) {
