@@ -115,6 +115,26 @@ function payload(overrides = {}) {
 }
 module.exports = { fixture, payload, models, root, message, done, script };
 if (require.main === module) (async () => {
+  await test('gateway sub-agent task lifecycle never becomes a second reply notification', () => {
+    for (const foreground of [true, false]) {
+      const f = fixture({ hidden: !foreground, foreground });
+      for (const status of ['running', 'completed', 'failed', 'cancelled']) {
+        f.ws.frame({ event: 'task.status', payload: { session_id: 's1',
+          task_id: 'internal-task', agent_id: 'internal-agent', status,
+          title: 'Internal worker', summary: 'Internal lifecycle detail' } });
+      }
+      assert.equal(f.emitted.length, 0, 'task.status belongs to gateway sub-agent state');
+      if (!foreground) {
+        f.ws.frame(done('reply', { text: 'The actual reply' }));
+        assert.equal(f.emitted.length, 1);
+        assert.equal(f.emitted[0].body, 'The actual reply');
+      }
+    }
+    const explicit = fixture();
+    new explicit.win.Notification('Scheduled task', { body: 'User-facing task result',
+      data: { kind: 'task', sessionId: 's1' } });
+    assert.equal(explicit.emitted.length, 1, 'explicit page notifications remain available');
+  });
   await test('a fresh rendered reply produces a background notification without an unread title', () => {
     const f = fixture({ hidden: false, foreground: true });
     const makeTurn = (role, id, text) => ({

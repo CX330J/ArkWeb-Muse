@@ -389,7 +389,7 @@ export const WEB_NOTIFICATION_TASK_TITLE_MAX_CHARS: number = 36;
  *    rebinds the title observer when a `<title>` is added/replaced.
  *  - A read-only `window.WebSocket` Proxy observes `message` events and
  *    reports terminal/alert metadata (`message.assistant`,
- *    `delta.message_done`, terminal `task.status`, `approval_request`).
+ *    `delta.message_done`, `approval_request`).
  *    The message handler runs a zero-allocation fast path (size guard →
  *    O(1) marker pre-filter → foreground guard) so streaming frames never
  *    reach `JSON.parse` and, on the ~99 % non-actionable frames, never
@@ -754,8 +754,6 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '||value.display_text_ready===false||value.displayTextReady===false){return false;}' +
   'if(status&&status!=="completed"){return false;}' +
   'return name==="message.assistant"||(name==="delta.message_done"&&status==="completed");};' +
-  'var terminal=function(status){return status==="completed"||status==="failed"' +
-  '||status==="errored"||status==="cancelled"||status==="canceled";};' +
   // Iteration 31F: bounded background-only stream buffer. While the page is
   // hidden, delta.text_append text is accumulated per session/message (max
   // MAX_ACTIVE_STREAMS streams, DELTA_BUFFER_CHARS chars each); the terminal
@@ -857,16 +855,10 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'title=clampText(approvalTitle,TITLE_MAX_CHARS)||"Muse · 待确认";' +
   'body=clampText(approvalDetail,MAX_BODY_CHARS)||"有操作需要你的确认";' +
   '}else if(eventName==="task.status"){' +
-  'if(!terminal(status)){return;}' +
-  'kind="task";' +
-  'var taskName=extractText(payload.title)||extractText(payload.task_title)' +
-  '||extractText(payload.name);' +
-  'var taskDetail=extractText(payload.summary)||extractText(payload.result)' +
-  '||extractText(payload.message)||extractText(payload.error);' +
-  'var statusLabel=status==="completed"?"任务已完成":' +
-  '((status==="failed"||status==="errored")?"任务失败":"任务已取消");' +
-  'title=taskName?("Muse 任务 · "+taskName.slice(0,TASK_TITLE_MAX_CHARS)):"Muse 任务";' +
-  'body=clampText(taskDetail,MAX_BODY_CHARS)||statusLabel;' +
+  // JarvisProtocol.parseTaskStatus maps this event to SubAgentTaskStatus.
+  // HatchChatNotificationManager accepts MessageDone/MessageAssistant only.
+  // Explicit page Notification requests still handle user-facing task results.
+  'return;' +
   '}else if(eventName==="message.assistant"||eventName==="delta.message_done"){' +
   'kind="chat";' +
   'var bufferKey=JSON.stringify([sessionId,messageId]);' +
