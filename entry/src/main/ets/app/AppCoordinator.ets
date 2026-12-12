@@ -5877,7 +5877,7 @@ export class AppCoordinator {
 
   /**
    * Only the current native-owned host reaches this point. Suppress its
-   * notifications while the user is already viewing the app.
+   * chat notifications while the user is viewing that conversation.
    */
   private shouldSuppressWebNotification(payload: NotificationPayload): boolean {
     return this.isAppForeground() && payload.profileId === this.activeProfile.id &&
@@ -5885,9 +5885,10 @@ export class AppCoordinator {
   }
 
   private flushPendingReplies(): void {
-    if (this.disposed || this.switching || this.isAppForeground()) { return; }
+    if (this.disposed || this.switching) { return; }
     const scope: NotificationHostScope = new NotificationHostScope(this.activeProfile.id, this.webMountKey);
-    const replies: Array<NotificationPayload> = this.conversationReplies.forProfile(this.activeProfile.id);
+    const replies: Array<NotificationPayload> = this.conversationReplies.forProfile(this.activeProfile.id)
+      .filter((reply: NotificationPayload): boolean => !this.shouldSuppressWebNotification(reply));
     for (const reply of replies) { this.queueWebNotification(reply, resolveNotificationThrottleTag(reply, ''), scope); }
     if (replies.length > 0 && this.notificationRetryTimer < 0 && this.notificationRetryAttempt < 3) {
       const delays: Array<number> = [1500, 6000, 15000];
@@ -5953,7 +5954,6 @@ export class AppCoordinator {
     // transport marker ('__payload__') is not a tag — using it as the key put
     // every structured event of every session into one shared cooldown.
     this.conversationReplies.remember(payload);
-    if (this.isAppForeground()) { return; }
     this.notificationRetryAttempt = 0;
     this.flushPendingReplies();
   }

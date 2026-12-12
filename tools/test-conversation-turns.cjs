@@ -88,16 +88,25 @@ test('clock rollback prunes completion identities and pending notifications toge
 // Compile the exact production method, stubbing only its external service boundaries.
 const source = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8');
 const ast = ts.createSourceFile('AppCoordinator.ts', source, ts.ScriptTarget.Latest, true);
-let handle;
+const methods = [];
 for (const statement of ast.statements) {
   if (!ts.isClassDeclaration(statement)) continue;
-  handle ||= statement.members.find(member => member.name?.getText(ast) === 'handleWebNotification');
+  for (const name of ['handleWebNotification', 'flushPendingReplies', 'shouldSuppressWebNotification']) {
+    const method = statement.members.find(member => member.name?.getText(ast) === name);
+    if (method) methods.push(method.getText(ast));
+  }
 }
-assert.ok(handle, 'the coordinator method must exist');
-const compiled = ts.transpileModule('class Harness {' + handle.getText(ast) +
+assert.equal(methods.length, 3, 'the production notification methods must exist');
+const compiled = ts.transpileModule('class Harness {' + methods.join('\n') +
   '} module.exports = Harness;', { compilerOptions: { target: ts.ScriptTarget.ES2021,
     module: ts.ModuleKind.CommonJS } }).outputText;
+const timers = new Map();
+let nextTimer = 1;
 const sandbox = { module: { exports: {} }, parseBridgePayload: models.parseBridgePayload,
+  NotificationHostScope: models.NotificationHostScope,
+  resolveNotificationThrottleTag: models.resolveNotificationThrottleTag,
+  isViewingReplySession: require(path.join(root, 'core/notifications/ConversationReplies.ets')).isViewingReplySession,
+  setTimeout: (callback, delay) => { const id = nextTimer++; timers.set(id, { callback, delay }); return id; },
   formatNotificationDisplay: payload => ({ suppress: payload.body === 'suppress-fixture' }),
   CoreServices: { logger: { info() {} } }, TAG: 'test' };
 vm.runInNewContext(compiled, sandbox);
@@ -133,5 +142,75 @@ test('ordinary coordinator remember shares completion dedup and preview does not
   value.handleWebNotification(JSON.stringify(reply()), '', '', {});
   assert.deepEqual(ids(inbox, 'p1', Date.now()), ['r2']);
   assert.equal(inbox.forProfile('p1').length, 1);
+});
+function deliveryCoordinator(foreground = true) {
+  timers.clear();
+  const value = new Harness();
+  const queued = [];
+  Object.assign(value, { context: {}, activeProfile: { id: 'p1' }, webMountKey: 'host-1',
+    currentUrl: 'https://muse.ai/chat/main', disposed: false, switching: false,
+    notificationRetryTimer: -1, notificationRetryAttempt: 0,
+    conversationReplies: new ConversationReplies(), isCurrentNotificationScope: () => true,
+    isAppForeground: () => foreground, acknowledgeLocalReply() {},
+    queueWebNotification(candidate, tag, scope) {
+      queued.push({ candidate, tag, scope });
+      if (!value.failPublish) value.conversationReplies.complete(candidate);
+    } });
+  return { value, queued };
+}
+test('five foreground side completions publish immediately while main stays visible', () => {
+  const { value, queued } = deliveryCoordinator();
+  for (let n = 0; n < 5; n++) {
+    value.handleWebNotification(JSON.stringify(reply({ eventId: 'side:' + n,
+      messageId: 'side:' + n })), '', '__payload__', {});
+    assert.equal(queued.length, n + 1, 'an offscreen reply must not wait for Home');
+  }
+  assert.equal(value.conversationReplies.forProfile('p1').length, 0);
+  assert.equal(queued[0].scope.profileId, 'p1');
+  assert.equal(queued[0].scope.mountKey, 'host-1');
+});
+test('five visible-chat replies remain suppressed and background replies publish immediately', () => {
+  for (const foreground of [true, false]) {
+    const { value, queued } = deliveryCoordinator(foreground);
+    value.currentUrl = 'https://muse.ai/chat/s1';
+    for (let n = 0; n < 5; n++) value.handleWebNotification(JSON.stringify(reply({
+      eventId: 'round:' + n, messageId: 'round:' + n })), '', '__payload__', {});
+    assert.equal(queued.length, foreground ? 0 : 5);
+    assert.equal(value.conversationReplies.forProfile('p1').length, 0);
+  }
+});
+test('a failed offscreen publication retries while the application stays foreground', () => {
+  const { value, queued } = deliveryCoordinator();
+  value.failPublish = true;
+  value.handleWebNotification(JSON.stringify(reply()), '', '__payload__', {});
+  assert.equal(queued.length, 1);
+  assert.equal(timers.size, 1);
+  const [id, timer] = [...timers][0]; timers.delete(id);
+  assert.equal(timer.delay, 1500);
+  value.failPublish = false; timer.callback();
+  assert.equal(queued.length, 2);
+  assert.equal(value.conversationReplies.forProfile('p1').length, 0);
+});
+test('retry skips a conversation opened since failure and only queues eligible replies', () => {
+  const { value, queued } = deliveryCoordinator();
+  value.failPublish = true;
+  value.handleWebNotification(JSON.stringify(reply()), '', '__payload__', {});
+  value.currentUrl = 'https://muse.ai/chat/s1';
+  const [id, timer] = [...timers][0]; timers.delete(id); timer.callback();
+  assert.equal(queued.length, 1, 'viewing a chat must stop its pending alert');
+  assert.equal(timers.size, 0, 'suppressed entries must not keep retry timers alive');
+  value.conversationReplies.remember(reply({ sessionId: 'other', messageId: 'other' }));
+  value.failPublish = false; value.flushPendingReplies();
+  assert.deepEqual(queued.map(item => item.candidate.sessionId), ['s1', 'other']);
+});
+test('pending delivery remains isolated from other profiles, switches and disposal', () => {
+  for (const state of ['disposed', 'switching', 'other-profile']) {
+    const { value, queued } = deliveryCoordinator();
+    value.conversationReplies.remember(reply({ profileId: state === 'other-profile' ? 'p2' : 'p1' }));
+    if (state !== 'other-profile') value[state] = true;
+    value.flushPendingReplies();
+    assert.equal(queued.length, 0);
+    assert.equal(timers.size, 0);
+  }
 });
 console.log('Conversation turns: ' + passed + ' tests passed.');
