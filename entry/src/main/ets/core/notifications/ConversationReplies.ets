@@ -15,7 +15,12 @@ export function notificationSessionFromUrl(value: string): string {
   try { return decodeURIComponent(match[1]); } catch (err) { return ''; }
 }
 
-export function isViewingReplySession(currentUrl: string, sessionId: string): boolean {
+export function isViewingReplySession(currentUrl: string, sessionId: string,
+  mainConversation: boolean = false): boolean {
+  if (mainConversation && sessionId.length > 0) {
+    const safe: string = sanitizeNotificationTargetUrl(currentUrl);
+    return /^https:\/\/[^/?#]+\/(?:chat\/?)?$/.test(safe);
+  }
   return sessionId.length > 0 && sessionId === notificationSessionFromUrl(currentUrl);
 }
 
@@ -118,7 +123,7 @@ export class ConversationReplies {
     const replies: Array<NotificationPayload> = this.forProfile(profileId);
     const viewed: Array<NotificationPayload> = [];
     for (const payload of replies) {
-      if (isViewingReplySession(currentUrl, payload.sessionId)) {
+      if (isViewingReplySession(currentUrl, payload.sessionId, payload.mainConversation === true)) {
         this.complete(payload);
         viewed.push(payload);
       }

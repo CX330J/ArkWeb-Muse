@@ -2,13 +2,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const Module = require('node:module');
+const vm = require('node:vm');
 const ts = require(process.argv[2] || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
 const { fixture, payload, models, done, root } = require('./test-notification-content.cjs');
 let count = 0;
 async function test(name, body) { await body(); count++; console.log('PASS ' + name); }
 const logger = { debug() {}, info() {}, warn() {}, error() {}, errorObject() {} };
 let flushFails = false, putFails = false, publishFails = false;
-const requests = [], badges = [], deletions = [], downloadEvents = [];
+const requests = [], badges = [], deletions = [], downloadEvents = [], wantRequests = [];
 let pickerResolve;
 const delegate = class {
   onBeforeDownload(fn) { this.before = fn; }
@@ -33,7 +34,7 @@ Module._load = function (name, parent, main) {
   }) } };
   if (name === '@kit.NotificationKit') return { notificationManager: notifications };
   if (name === '@kit.AbilityKit') return {
-    wantAgent: { getWantAgent: async () => ({}), OperationType: { START_ABILITY: 1 },
+    wantAgent: { getWantAgent: async info => { wantRequests.push(info); return {}; }, OperationType: { START_ABILITY: 1 },
       WantAgentFlags: { UPDATE_PRESENT_FLAG: 1 } }
   };
   if (name === '@kit.BasicServicesKit') return {
@@ -214,6 +215,30 @@ Module._load = function (name, parent, main) {
   });
   const { AppNotificationService } = require(path.join(root, 'core/notifications/AppNotificationService.ets'));
   const context = { abilityInfo: { name: 'EntryAbility', bundleName: 'fixture' } };
+  await test('native WantAgent and Ability round-trip preserve the main chat route', async () => {
+    const service = new AppNotificationService();
+    await service.publishPayload(context, payload({ mainConversation: true,
+      body: 'Main reply', url: 'https://muse.ai/' }));
+    const want = wantRequests.at(-1).wants[0];
+    assert.equal(want.parameters['muse.mainConversation'], true);
+    const source = fs.readFileSync(path.join(root, 'entryability/EntryAbility.ets'), 'utf8');
+    const ast = ts.createSourceFile('Ability.ts', source, ts.ScriptTarget.Latest, true);
+    const ability = ast.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'EntryAbility');
+    const names = ['extractNotificationRoute', 'readWantString', 'readWantNumber'];
+    const methods = names.map(name => ability.members.find(member => member.name?.getText(ast) === name).getText(ast));
+    const bounded = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'parseBoundedWantNumber');
+    const sandbox = { module: { exports: {} }, Number, serializeNotificationRoute: models.serializeNotificationRoute,
+      isAllowedMuseHost: url => /^https:\/\/muse\.ai(?:\/|$)/.test(url),
+      MAX_WANT_NUMBER: 2147483647, MAX_WANT_NONCE: Number.MAX_SAFE_INTEGER };
+    vm.runInNewContext(ts.transpileModule(bounded.getText(ast).replace(/^export /, '') +
+      '\nclass Harness {' + methods.join('\n') + '} module.exports = Harness;', {
+      compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+    }).outputText, sandbox);
+    const route = models.parseNotificationRoute(new sandbox.module.exports().extractNotificationRoute(want));
+    assert.equal(route.url, 'https://muse.ai/');
+    assert.equal(route.mainConversation, true);
+    assert.equal(route.sessionId, 's1');
+  });
   await test('notification content updates do not increment badge; absolute counts stay absolute', async () => {
     const service = new AppNotificationService();
     await service.publishPayload(context, payload({ body: 'fixture', unreadCount: 3 }));

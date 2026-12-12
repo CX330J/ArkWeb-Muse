@@ -44,6 +44,8 @@ export interface NotificationPayload {
   profileId: string;
   sessionId: string;
   messageId: string;
+  /** Protocol identified the persistent main chat, whose page is the site root. */
+  mainConversation?: boolean;
   title: string;
   body: string;
   /** Agent identity name, independent of the conversation/page title. */
@@ -99,6 +101,7 @@ export function resolveNotificationThrottleTag(payload: NotificationPayload,
 export interface NotificationRoute {
   profileId: string;
   sessionId: string;
+  mainConversation?: boolean;
   url: string;
   notificationId: number;
   action: string;
@@ -185,6 +188,7 @@ export function notificationIdForPayload(payload: NotificationPayload): number {
 interface NotificationRouteRecord {
   profileId: string;
   sessionId: string;
+  mainConversation?: boolean;
   url: string;
   notificationId: number;
   action: string;
@@ -195,6 +199,7 @@ interface NotificationRouteRecord {
 interface NotificationRouteJson {
   profileId?: string;
   sessionId?: string;
+  mainConversation?: boolean;
   url?: string;
   notificationId?: number;
   action?: string;
@@ -524,8 +529,14 @@ function readOptionalNonce(value: number | undefined): number | undefined {
  * "previous route !== new route" guard can never swallow the second tap.
  */
 /** Repair older notifications that attached the main page to a side-chat id. */
-export function notificationConversationTarget(rawUrl: string, sessionId: string): string {
+export function notificationConversationTarget(rawUrl: string, sessionId: string,
+  mainConversation: boolean = false): string {
   const safe: string = sanitizeNotificationTargetUrl(rawUrl);
+  if (mainConversation) {
+    if (safe.length === 0) { return rawUrl.trim().length === 0 ? MUSE_HOME_URL + '/' : ''; }
+    const origin: RegExpMatchArray | null = safe.match(/^(https:\/\/[^/?#]+)/);
+    return origin === null ? '' : origin[1] + '/';
+  }
   if (sessionId === 'page-title' || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) {
     return safe;
   }
@@ -545,13 +556,14 @@ export function notificationConversationTarget(rawUrl: string, sessionId: string
 
 export function serializeNotificationRoute(route: NotificationRoute): string {
   // Safe routing ids/query/hash survive; tokens and fragments never do.
-  const safeUrl: string = notificationConversationTarget(route.url, route.sessionId);
+  const safeUrl: string = notificationConversationTarget(route.url, route.sessionId, route.mainConversation === true);
   const nonce: number = route.nonce !== undefined && route.nonce > 0
     ? Math.floor(route.nonce)
     : nextNotificationNonce();
   const record: NotificationRouteRecord = {
     profileId: route.profileId,
     sessionId: route.sessionId,
+    mainConversation: route.mainConversation === true,
     url: safeUrl,
     notificationId: route.notificationId,
     action: route.action,
@@ -586,13 +598,14 @@ export function parseNotificationRoute(raw: string): NotificationRoute | null {
   if (decodedUrl.length > 0 && !isAllowedMuseHost(decodedUrl)) {
     return null;
   }
-  const rawUrl: string = notificationConversationTarget(decodedUrl, sessionId);
+  const rawUrl: string = notificationConversationTarget(decodedUrl, sessionId, parsed.mainConversation === true);
   if (profileId.length === 0 && sessionId.length === 0 && rawUrl.length === 0) {
     return null;
   }
   const route: NotificationRoute = {
     profileId: profileId,
     sessionId: sessionId,
+    mainConversation: parsed.mainConversation === true,
     url: rawUrl,
     notificationId: readOptionalId(parsed.notificationId),
     action: readOptionalString(parsed.action)
@@ -670,6 +683,7 @@ interface BridgePayloadJson {
   profileId?: string;
   sessionId?: string;
   messageId?: string;
+  mainConversation?: boolean;
   title?: string;
   body?: string;
   agentName?: string;
@@ -770,6 +784,8 @@ export function parseBridgePayload(rawOrTitle: string, fallbackBody: string,
           profileId: parsedProfile.length > 0 ? parsedProfile : profileId,
           sessionId: readStringOr(parsed.sessionId, ''),
           messageId: readStringOr(parsed.messageId, ''),
+          mainConversation: parsed.mainConversation === true &&
+            (parsed.source === 'websocket' || parsed.source === 'dom'),
           title: parsedTitle.length > 0 ? parsedTitle : 'Muse',
           body: readStringOr(parsed.body, ''),
           agentName: readStringOr(parsed.agentName, ''),

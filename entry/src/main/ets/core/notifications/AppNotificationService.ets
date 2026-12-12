@@ -405,6 +405,7 @@ export class AppNotificationService {
     const parameters: Record<string, Object> = {
       'muse.profileId': payload.profileId,
       'muse.sessionId': payload.sessionId,
+      'muse.mainConversation': payload.mainConversation === true,
       'muse.url': safeUrl,
       'muse.notificationId': notificationId,
       'muse.action': 'open',

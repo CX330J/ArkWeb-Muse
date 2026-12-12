@@ -826,12 +826,13 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var receiptEvent=readText(receipt.event)||readText(receipt.type);' +
   'if(receiptEvent!=="delta.message_done"&&receiptEvent!=="message.assistant"){return;}' +
   'var receiptPayload=(receipt.payload&&typeof receipt.payload==="object")?receipt.payload:receipt;' +
+  'rememberMainSession(receiptPayload);' +
   'var receiptSession=readId(receiptPayload.session_id)||readId(receiptPayload.sessionId)||readId(receipt.session_id)||readId(receipt.sessionId);' +
   'var receiptMessage=readId(receiptPayload.message_id)||readId(receiptPayload.messageId)||readId(receipt.message_id)||readId(receipt.messageId)||readId(receiptPayload.message&&receiptPayload.message.id);' +
   'var receiptStatus=readText(receiptPayload.status)||readText(receipt.status);' +
   'if(!receiptSession||!receiptMessage||!replyComplete(receiptEvent,receiptPayload,receiptStatus)){return;}' +
-  'if(viewingSession(receiptSession)){bridge.notifyPayload(JSON.stringify({eventId:"ws:"+receiptEvent+":"+receiptSession+":"+receiptMessage+":"+receiptStatus,' +
-  'source:"websocket",sessionId:receiptSession,messageId:receiptMessage,kind:"chat",contentStage:"final",cloudReceipt:true,replyComplete:true}));takeStreamBuffer(JSON.stringify([receiptSession,receiptMessage]));return;}' +
+  'if(viewingSession(receiptSession,mainProtocolReply(receiptPayload))){bridge.notifyPayload(JSON.stringify({eventId:"ws:"+receiptEvent+":"+receiptSession+":"+receiptMessage+":"+receiptStatus,' +
+  'source:"websocket",sessionId:receiptSession,messageId:receiptMessage,mainConversation:mainProtocolReply(receiptPayload),kind:"chat",contentStage:"final",cloudReceipt:true,replyComplete:true}));takeStreamBuffer(JSON.stringify([receiptSession,receiptMessage]));return;}' +
   '}' +
   'var obj=parsed||nativeParse(raw);' +
   'if(!obj||typeof obj!=="object"){return;}' +
@@ -844,6 +845,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '||readId(obj.message_id)||readId(obj.messageId)' +
   '||readId(payload.message&&payload.message.id);' +
   'var status=readText(payload.status)||readText(obj.status);' +
+  'rememberMainSession(payload);' +
   'var kind="";var title="";var body="";' +
   'if(eventName==="approval_request"||eventName==="approval.request"){' +
   'kind="approval";' +
@@ -884,10 +886,10 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   // so any visible+foreground frame already returned via its receipt. No
   // second native isForeground() probe is needed on this path.
   'var url="";' +
-  'try{url=notificationTargetUrl(payload.url||payload.chat_url,sessionId);}catch(e){url="";}' +
+  'try{url=mainProtocolReply(payload)?new URL("/",location.href).href:notificationTargetUrl(payload.url||payload.chat_url,sessionId);}catch(e){url="";}' +
   'var eventId="ws:"+eventName+":"+sessionId+":"+messageId+":"+status;' +
   'var notificationPayload={eventId:eventId,source:"websocket",profileId:"",sessionId:sessionId,' +
-  'messageId:messageId,title:title,body:body,url:url,kind:kind,silent:false,' +
+  'messageId:messageId,mainConversation:kind==="chat"&&mainProtocolReply(payload),title:title,body:body,url:url,kind:kind,silent:false,' +
   'replyComplete:kind==="chat"?replyComplete(eventName,payload,status):false,' +
   'agentName:kind==="chat"?resolveAgentName(payload):"",' +
   'contentStage:kind==="chat"?(isReplacement?"replacement":(eventName==="delta.message_done"?"final":"preview")):"final",' +
@@ -905,6 +907,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '&&value.payload&&typeof value.payload==="object"&&!Array.isArray(value.payload)' +
   '&&typeof value.seq==="number"&&typeof value.ts_ms==="number"){' +
   'var name=value.event;' +
+  'rememberMainSession(value.payload);' +
   'if(name==="delta.text_append"||name==="delta.message_done"||name==="message.assistant"' +
   '||name==="task.status"||name==="approval_request"||name==="approval.request"){' +
   'if(sideReceiver&&!sideReceiver.accept(value)){return value;}' +

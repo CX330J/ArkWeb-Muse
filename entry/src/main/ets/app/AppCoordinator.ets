@@ -5881,7 +5881,8 @@ export class AppCoordinator {
    */
   private shouldSuppressWebNotification(payload: NotificationPayload): boolean {
     return this.isAppForeground() && payload.profileId === this.activeProfile.id &&
-      (payload.kind !== 'chat' || isViewingReplySession(this.currentUrl, payload.sessionId));
+      (payload.kind !== 'chat' || isViewingReplySession(this.currentUrl, payload.sessionId,
+        payload.mainConversation === true));
   }
 
   private flushPendingReplies(): void {

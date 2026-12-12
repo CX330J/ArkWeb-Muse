@@ -457,6 +457,7 @@ export default class EntryAbility extends UIAbility {
     const route: NotificationRoute = {
       profileId: profileId,
       sessionId: sessionId,
+      mainConversation: this.readWantString(parameters, 'muse.mainConversation') === 'true',
       url: url,
       notificationId: this.readWantNumber(parameters, 'muse.notificationId', MAX_WANT_NUMBER),
       action: this.readWantString(parameters, 'muse.action')

@@ -179,6 +179,66 @@ if (require.main === module) (async () => {
     assert.equal(f.emitted[0].title, '小光');
     assert.equal(f.emitted[0].body, '回复开头 内容');
   });
+  await test('main protocol identity suppresses visible home replies without a DOM session attribute', () => {
+    const f = fixture({ hidden: false, foreground: true }); f.location.href = 'https://muse.ai/';
+    f.ws.frame(done('main-visible', { session_id: 'actual-main-id', is_thread: false,
+      chat_context: { originating_channel: 'main' }, summary: 'Main reply' }));
+    assert.equal(f.emitted.length, 1);
+    assert.equal(f.emitted[0].cloudReceipt, true);
+    assert.equal(f.emitted[0].mainConversation, true);
+    assert.equal(f.emitted[0].sessionId, 'actual-main-id');
+    assert.equal(f.emitted[0].body, undefined);
+  });
+  await test('main replies received on Home background or another page target home with their real session', () => {
+    for (const href of ['https://muse.ai/', 'https://muse.ai/thread/side', 'https://muse.ai/library']) {
+      const f = fixture({ hidden: true, foreground: false }); f.location.href = href;
+      f.ws.frame(done('main-bg', { session_id: 'actual-main-id', is_thread: false,
+        chat_context: { originating_channel: 'main' }, summary: 'Main reply' }));
+      assert.equal(f.emitted[0].url, 'https://muse.ai/');
+      assert.equal(f.emitted[0].mainConversation, true);
+      const normalized = models.parseBridgePayload(JSON.stringify(f.emitted[0]), '', '', 'p1');
+      assert.equal(normalized.mainConversation, true);
+      const route = models.parseNotificationRoute(models.serializeNotificationRoute({
+        profileId: 'p1', sessionId: normalized.sessionId, mainConversation: true,
+        url: normalized.url, notificationId: 1, action: 'open'
+      }));
+      assert.equal(route.url, 'https://muse.ai/');
+      assert.equal(route.sessionId, 'actual-main-id');
+      assert.equal(route.mainConversation, true);
+    }
+  });
+  await test('side protocol and unrelated paths cannot inherit main-chat visibility or routing', () => {
+    const f = fixture({ hidden: false, foreground: true }); f.location.href = 'https://muse.ai/';
+    f.ws.frame(done('side-visible', { session_id: 'side', is_thread: true,
+      chat_context: { originating_channel: 'thread' }, summary: 'Side reply' }));
+    assert.notEqual(f.emitted[0].cloudReceipt, true);
+    assert.equal(f.emitted[0].url, 'https://muse.ai/thread/side');
+    f.location.href = 'https://muse.ai/library';
+    f.ws.frame(done('main-offscreen', { session_id: 'actual-main-id', is_thread: false,
+      chat_context: { originating_channel: 'main' }, summary: 'Main reply' }));
+    assert.notEqual(f.emitted[1].cloudReceipt, true);
+    assert.equal(f.emitted[1].url, 'https://muse.ai/');
+    assert.equal(models.notificationConversationTarget('https://evil.example/', 'main', true), '');
+  });
+  await test('rendered main reply shares protocol session identity after backgrounding', () => {
+    const f = fixture({ hidden: false, foreground: true }); f.location.href = 'https://muse.ai/';
+    f.ws.frame(done('baseline', { session_id: 'actual-main-id', is_thread: false,
+      chat_context: { originating_channel: 'main' } }));
+    const turn = (role, id, text) => ({ innerText: text,
+      getAttribute: key => key === 'data-message-role' ? role : key === 'data-message-id' ? id : '',
+      closest: () => null, querySelectorAll: () => [], compareDocumentPosition: () => 4 });
+    const turns = [turn('user', 'user', 'question')];
+    const log = { getAttribute: () => '', isConnected: true,
+      querySelectorAll: selector => selector.includes('data-message-role') ? turns : [],
+      contains: node => turns.includes(node) };
+    f.document.querySelector = selector => selector === '[role="log"]' ? log : null;
+    f.setNativeForeground(false); turns.push(turn('assistant', 'new-main', 'New main reply'));
+    f.observers.get(log)(); while (f.timers.length) f.timers.shift()();
+    const rendered = f.emitted.find(p => p.source === 'dom');
+    assert.equal(rendered.sessionId, 'actual-main-id');
+    assert.equal(rendered.mainConversation, true);
+    assert.equal(rendered.url, 'https://muse.ai/');
+  });
   await test('transcript takes final assistant and excludes tool/thinking/user', () => {
     const f = fixture();
     f.ws.frame(done('turn1', { transcript: { messages: [

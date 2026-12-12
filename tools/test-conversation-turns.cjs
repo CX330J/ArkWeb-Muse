@@ -179,6 +179,18 @@ test('five visible-chat replies remain suppressed and background replies publish
     assert.equal(value.conversationReplies.forProfile('p1').length, 0);
   }
 });
+test('main protocol identity distinguishes home from offscreen side conversations', () => {
+  const { value, queued } = deliveryCoordinator(); value.currentUrl = 'https://muse.ai/';
+  value.handleWebNotification(JSON.stringify(reply({ mainConversation: true })), '', '', {});
+  assert.equal(queued.length, 0);
+  value.handleWebNotification(JSON.stringify(reply({ sessionId: 'side' })), '', '', {});
+  assert.equal(queued.length, 1);
+  value.currentUrl = 'https://muse.ai/thread/side';
+  value.handleWebNotification(JSON.stringify(reply({ mainConversation: true, messageId: 'main-offscreen' })), '', '', {});
+  assert.equal(queued.length, 2);
+  value.conversationReplies.remember(reply({ mainConversation: true, messageId: 'pending-main' }));
+  assert.equal(value.conversationReplies.viewed('p1', 'https://muse.ai/').length, 1);
+});
 test('a failed offscreen publication retries while the application stays foreground', () => {
   const { value, queued } = deliveryCoordinator();
   value.failPublish = true;

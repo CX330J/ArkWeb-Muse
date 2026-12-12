@@ -70,7 +70,7 @@ export const WEB_UNREAD_REPLY_HELPERS: string = [
 export const WEB_BACKGROUND_REPLY_OBSERVER: string = [
   "var pendingKey=\"__museNotifyPendingTurn\";",
   "var lastSendEditor=null,lastSendValue=\"\",lastSendAt=0,lastSendTimer=0,registeredSubmissions=[],submissionTimer=0,submissionAttempts=0;",
-  "var currentReplySession=function(){try{var log=chatLog(),session=log&&log.getAttribute(\"data-session-id\");if(session){return session;}var route=new URL(location.href),match=route.pathname.match(/\\/(?:chats?|threads?)\\/([^/]+)/);if(match){return decodeURIComponent(match[1]);}var keys=[\"session_id\",\"thread_id\",\"conversation_id\",\"chat_id\",\"session\",\"thread\",\"conversation\",\"chat\"];for(var i=0;i<keys.length;i++){var value=route.searchParams.get(keys[i]);if(value){return value;}}return \"\";}catch(e){return \"\";}};",
+  "var currentReplySession=function(){try{var log=chatLog(),session=log&&log.getAttribute(\"data-session-id\");if(session){return session;}var route=new URL(location.href),match=route.pathname.match(/\\/(?:chats?|threads?)\\/([^/]+)/);if(match){return decodeURIComponent(match[1]);}var keys=[\"session_id\",\"thread_id\",\"conversation_id\",\"chat_id\",\"session\",\"thread\",\"conversation\",\"chat\"];for(var i=0;i<keys.length;i++){var value=route.searchParams.get(keys[i]);if(value){return value;}}return mainChatPage()?mainReplySession:\"\";}catch(e){return \"\";}};",
   "var registerSubmission=function(session,intent){if(!session||!intent){return;}var key=JSON.stringify([session,intent.salt]);if(registeredSubmissions.indexOf(key)>=0){return;}registeredSubmissions.push(key);if(registeredSubmissions.length>16){registeredSubmissions.shift();}var request=\"send:\"+intent.salt;post({eventId:request,source:\"dom\",sessionId:session,messageId:\"\",kind:\"chat\",replyPending:true,url:String(location.href),timestamp:intent.at});if(typeof window.__museArmSideReceiver===\"function\"){window.__museArmSideReceiver(session,request,intent.at);}};",
   "var domObserver=null, mountObserver=null, replyTimer=0, replyDeadline=0;",
   "var mountTimer=0,mountAttempts=0;",
@@ -141,9 +141,10 @@ export const WEB_BACKGROUND_REPLY_OBSERVER: string = [
   "    if(!contentBackground()||String(location.href)!==href||chatLog()!==log||!log.contains(turn.node)){return;}",
   "    var route=new URL(href);",
   "    var match=route.pathname.match(/\\/(?:chats?|threads?)\\/([^/]+)\\/?$/);",
-  "    var session=log.getAttribute(\"data-session-id\")||(match?match[1]:\"page-title\");",
+  "    var session=currentReplySession()||(match?match[1]:\"page-title\");",
   "    var name=titleAgentName(document.title||\"\");",
   "    var payload=buildPayload(name||\"Muse\",body,session,{source:\"dom\",data:{kind:\"chat\",sessionId:session,messageId:id,url:href,agent_name:name}});",
+  "    if(mainChatPage()&&mainReplySession&&session===mainReplySession){payload.mainConversation=true;payload.url=new URL(\"/\",href).href;}",
   "    payload.contentStage=deliveredId===id?\"final\":\"preview\";",
   "    post(payload);",
   "    deliveredId=id;deliveredBody=body;deliveredHref=href;deliveredAt=Date.now();",
@@ -225,7 +226,12 @@ export const WEB_NOTIFICATION_CONTENT_HELPERS: string =
   'current.pathname="/thread/"+encodeURIComponent(sessionId);' +
   'current.search="";current.hash="";return current.href;' +
   '}catch(e){return "";}};' +
-  'var viewingSession=function(session){try{' +
+  'var mainReplySession="";' +
+  'var mainChatPage=function(){try{var u=new URL(location.href);return /^\\/(?:chat\\/?)?$/.test(u.pathname)&&!u.search&&!u.hash;}catch(e){return false;}};' +
+  'var mainProtocolReply=function(payload){var context=payload&&payload.chat_context;return !!payload&&payload.is_thread===false&&!!context&&context.originating_channel==="main";};' +
+  'var rememberMainSession=function(payload){if(mainProtocolReply(payload)&&typeof payload.session_id==="string"&&/^[A-Za-z0-9_-]{1,128}$/.test(payload.session_id)){mainReplySession=payload.session_id;}};' +
+  'var viewingSession=function(session,main){try{' +
+  'if(main&&mainChatPage()){return true;}' +
   'if(!session){return false;}var log=document.querySelector&&document.querySelector("[role=log]");' +
   'var current=log&&log.getAttribute("data-session-id");' +
   'if(current){return current===session;}var route=new URL(location.href);' +
