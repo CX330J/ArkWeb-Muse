@@ -76,8 +76,19 @@ export default class MyAbilityStage extends AbilityStage {
       // Non-UI harnesses have no AppStorage; the coordinator falls back.
     }
     this.initializeCoreServices();
+    this.disableAutomaticPreconnect();
     this.warmUpWebEngine();
     this.applyWebEngineOptimizations();
+  }
+
+  /** Engine startup can preconnect, so close this path before initialization. */
+  private disableAutomaticPreconnect(): void {
+    try {
+      webview.WebviewController.setAutoPreconnect(false);
+      appLogger.info(TAG, 'auto preconnect disabled before engine initialization');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setAutoPreconnect exception', err);
+    }
   }
 
   /** Starts core services (prefs + HUKS vault); failures are non-fatal. */
@@ -216,12 +227,7 @@ export default class MyAbilityStage extends AbilityStage {
     // ProxyController.applyProxyOverride runs — which leaks the user's real
     // IP to the origin. Preconnecting is instead triggered deliberately by
     // MuseWebHost/web lifecycle only after the proxy gate is confirmed ready.
-    try {
-      webview.WebviewController.setAutoPreconnect(false);
-      appLogger.info(TAG, 'auto preconnect disabled (proxy-gate safety)');
-    } catch (err) {
-      appLogger.errorObject(TAG, 'setAutoPreconnect exception', err as Object);
-    }
+    // disableAutomaticPreconnect applies the setting before warmUpWebEngine.
 
     // Socket connection timeout (seconds).
     try {
