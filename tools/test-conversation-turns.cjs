@@ -111,6 +111,41 @@ test('viewing a queued reply retains its read identity when the user later leave
   assert.equal(inbox.wasRead(reply({ sessionId: 'other' })), false);
 });
 
+test('reading a successfully published reply keeps its identity after pending delivery is removed', () => {
+  const inbox = new ConversationReplies(), delivered = reply();
+  inbox.remember(delivered, now);
+  inbox.complete(delivered, now);
+  assert.equal(inbox.forProfile('p1', now).length, 0);
+  inbox.viewed('p1', 'https://muse.ai/thread/s1');
+  assert.equal(inbox.wasRead(reply({ eventId: 'late-dom', source: 'dom' })), true,
+    'published replies must remain identifiable when their conversation becomes visible');
+  assert.equal(inbox.wasRead(reply({ messageId: 'fresh' })), false);
+});
+
+test('delivered identity tracking is bounded, contains no reply body and keeps other chats unread', () => {
+  const inbox = new ConversationReplies(), main = reply({ sessionId: 'main', mainConversation: true });
+  inbox.remember(main); inbox.complete(main);
+  const side = reply({ messageId: 'side', sessionId: 'side' });
+  inbox.remember(side); inbox.complete(side);
+  inbox.viewed('p2', 'https://muse.ai/');
+  assert.equal(inbox.wasRead(main), false);
+  inbox.viewed('p1', 'https://muse.ai/');
+  assert.equal(inbox.wasRead(main), true);
+  assert.equal(inbox.wasRead(side), false);
+  inbox.viewed('p1', 'https://muse.ai/thread/side');
+  assert.equal(inbox.wasRead(side), true);
+  for (let n = 0; n < 600; n++) inbox.complete(reply({ messageId: 'delivery-' + n }), now);
+  assert.equal(inbox.deliveredReplies.size, 512);
+  assert.equal([...inbox.deliveredReplies.values()].some(item => 'body' in item || 'title' in item), false);
+  inbox.forProfile('p1', now + day);
+  assert.equal(inbox.deliveredReplies.size, 0);
+  inbox.complete(reply(), now + 100);
+  inbox.forProfile('p1', now);
+  assert.equal(inbox.deliveredReplies.size, 0);
+  inbox.complete(reply()); inbox.clear();
+  assert.equal(inbox.deliveredReplies.size, 0);
+});
+
 // Compile the exact production method, stubbing only its external service boundaries.
 const source = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8');
 const ast = ts.createSourceFile('AppCoordinator.ts', source, ts.ScriptTarget.Latest, true);

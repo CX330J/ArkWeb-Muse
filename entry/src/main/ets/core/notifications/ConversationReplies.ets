@@ -32,12 +32,22 @@ export interface PendingConversationTurn {
   sentAt: number;
 }
 
+interface DeliveredConversationReply {
+  profileId: string;
+  sessionId: string;
+  messageId: string;
+  mainConversation: boolean;
+  deliveredAt: number;
+}
+
 /** Native-owned backlog survives SPA route changes without retaining page objects. */
 export class ConversationReplies {
   private readonly submissions: Map<string, PendingConversationTurn> = new Map<string, PendingConversationTurn>();
   private readonly pending: Map<string, NotificationPayload> = new Map<string, NotificationPayload>();
   private readonly completedIdentities: Map<string, number> = new Map<string, number>();
   private readonly readReplies: Map<string, number> = new Map<string, number>();
+  private readonly deliveredReplies: Map<string, DeliveredConversationReply> =
+    new Map<string, DeliveredConversationReply>();
 
   submitted(profileId: string, sessionId: string, requestId: string, nowMs: number): void {
     this.prune(nowMs);
@@ -69,13 +79,18 @@ export class ConversationReplies {
     this.prune(nowMs);
     if (payload.kind !== 'chat' || payload.sessionId.length === 0 || payload.messageId.length === 0) { return; }
     const key: string = JSON.stringify([payload.profileId, payload.sessionId, payload.messageId]);
+    this.markReadKey(key, nowMs);
+    this.pending.delete(this.key(payload));
+  }
+
+  private markReadKey(key: string, nowMs: number): void {
+    this.deliveredReplies.delete(key);
     this.readReplies.delete(key);
     this.readReplies.set(key, nowMs);
     while (this.readReplies.size > MAX_READ_REPLIES) {
       const keys: Array<string> = Array.from(this.readReplies.keys());
       this.readReplies.delete(keys[0]);
     }
-    this.pending.delete(this.key(payload));
   }
 
   wasRead(payload: NotificationPayload, nowMs: number = Date.now()): boolean {
@@ -136,7 +151,22 @@ export class ConversationReplies {
     return replies;
   }
 
-  complete(payload: NotificationPayload): void {
+  complete(payload: NotificationPayload, nowMs: number = Date.now()): void {
+    // Publication removes retry content, while ids remain available for a later read.
+    if (payload.kind === 'chat' && payload.sessionId.length > 0 && payload.messageId.length > 0 &&
+      !this.wasRead(payload, nowMs)) {
+      const identity: DeliveredConversationReply = {
+        profileId: payload.profileId, sessionId: payload.sessionId, messageId: payload.messageId,
+        mainConversation: payload.mainConversation === true, deliveredAt: nowMs
+      };
+      const key: string = this.key(payload);
+      this.deliveredReplies.delete(key);
+      this.deliveredReplies.set(key, identity);
+      while (this.deliveredReplies.size > MAX_READ_REPLIES) {
+        const keys: Array<string> = Array.from(this.deliveredReplies.keys());
+        this.deliveredReplies.delete(keys[0]);
+      }
+    }
     // An older publish finishing late must not discard a newer final body.
     if (this.pending.get(this.key(payload)) === payload) { this.pending.delete(this.key(payload)); }
   }
@@ -151,10 +181,20 @@ export class ConversationReplies {
         viewed.push(payload);
       }
     }
+    const nowMs: number = Date.now();
+    this.deliveredReplies.forEach((identity: DeliveredConversationReply, key: string): void => {
+      if (identity.profileId === profileId &&
+        isViewingReplySession(currentUrl, identity.sessionId, identity.mainConversation)) {
+        this.markReadKey(key, nowMs);
+      }
+    });
     return viewed;
   }
 
-  clear(): void { this.pending.clear(); this.submissions.clear(); this.completedIdentities.clear(); this.readReplies.clear(); }
+  clear(): void {
+    this.pending.clear(); this.submissions.clear(); this.completedIdentities.clear();
+    this.readReplies.clear(); this.deliveredReplies.clear();
+  }
 
   private prune(nowMs: number): void {
     const expired: Array<string> = [];
@@ -181,5 +221,11 @@ export class ConversationReplies {
       if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs >= PENDING_REPLY_TTL_MS) { expiredRead.push(key); }
     });
     for (const key of expiredRead) { this.readReplies.delete(key); }
+    const expiredDelivered: Array<string> = [];
+    this.deliveredReplies.forEach((identity: DeliveredConversationReply, key: string): void => {
+      const ageMs: number = nowMs - identity.deliveredAt;
+      if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs >= PENDING_REPLY_TTL_MS) { expiredDelivered.push(key); }
+    });
+    for (const key of expiredDelivered) { this.deliveredReplies.delete(key); }
   }
 }
