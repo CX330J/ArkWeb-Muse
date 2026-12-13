@@ -349,6 +349,7 @@ export class ProxyLifecycleQueue {
     let retries: number = 0;
     while (true) {
       await this.waitForManagerIdle();
+      if (this.disposed) { return proxyTransitionSuperseded(); }
       // Re-check AFTER the idle wait: a newer same-lane intent may have
       // arrived while this one was waiting. Skipping here is what makes a
       // rapid ON→OFF→ON burst collapse to ONE kernel call (latest-wins).
