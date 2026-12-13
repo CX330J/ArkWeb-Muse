@@ -204,10 +204,15 @@ async function test(name, run) { await run(); checks++; console.log('PASS ' + na
         setChainInjectionBuilder() {}, getSubscriptions: () => subscriptions,
         ensureCoreLoadedAsync: () => step('core') };
       value.startProxyEarlyIfReady = () => assert.fail('disposed runtime boot enabled proxy');
-      const pending = value.initRuntimeBranch(value.context, { loadAll: () => step('settings') }, {}, {}, log);
-      await ticks(); assert.equal(reached.at(-1), boundary);
+      const pending = value.initRuntimeBranch(value.context, { loadAll: () => step('settings'),
+        getCached: () => ({ chainAdvanced: { enabled: false } }) }, {}, {}, log);
+      await ticks();
+      const atDispose = reached.slice();
+      assert.ok(atDispose.includes(boundary));
+      if (boundary === 'settings' || boundary === 'manager') assert.deepEqual(atDispose, ['settings', 'manager']);
+      if (boundary === 'subscriptions') assert.deepEqual(atDispose, ['settings', 'manager', 'core', 'subscriptions']);
       value.dispose(); gate.resolve(); await pending;
-      assert.equal(reached.at(-1), boundary, 'no later initialization I/O');
+      assert.deepEqual(reached, atDispose, 'no later initialization I/O');
     });
   }
   await test('active runtime bootstrap still finishes', async () => {
@@ -216,7 +221,7 @@ async function test(name, run) { await run(); checks++; console.log('PASS ' + na
       getSubscriptions: () => ({ init: async () => {}, getActiveData: async () => {} }),
       ensureCoreLoadedAsync: async () => {} };
     value.startProxyEarlyIfReady = async () => { enabled++; };
-    await value.initRuntimeBranch(value.context, { loadAll: async () => {} }, {}, {}, log);
+    await value.initRuntimeBranch(value.context, { loadAll: async () => {}, getCached: () => ({ chainAdvanced: { enabled: false } }) }, {}, {}, log);
     assert.equal(enabled, 1);
   });
   await test('profile restore cannot mutate disposed identity', async () => {

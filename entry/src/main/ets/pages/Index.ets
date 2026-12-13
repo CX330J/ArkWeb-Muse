@@ -1,3 +1,4 @@
+import { StartupLoadingView } from '../ui/shell/StartupLoadingView';
 import { ScreeningPhase, ProxyRuntimeState as CapsuleProxyState } from '../contracts/ProxyContracts';
 /**
  * Index — Phase 3 application shell: keyed web host, right-edge pill,
@@ -462,12 +463,7 @@ struct Index {
         .alignItems(HorizontalAlign.Center)
         .backgroundColor(this.palette().bgPage)
       } else {
-        Column() {
-          LoadingProgress().width(32).height(32).color(this.isDark ? '#3B82F6' : '#0A59F7')
-        }
-        .width('100%').height('100%')
-        .justifyContent(FlexAlign.Center)
-        .backgroundColor(this.palette().bgPage)
+        StartupLoadingView({ dark: this.isDark, connecting: true })
       }
 
       if (this.hubVisible && this.screenWidthVp >= PHONE_BREAKPOINT_VP) {

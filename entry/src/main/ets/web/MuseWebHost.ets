@@ -110,6 +110,7 @@
  * documented default (NESTED_SCROLL) is already active, so neither is
  * toggled here.
  */
+import { StartupLoadingView } from '../ui/shell/StartupLoadingView';
 import { webview } from '@kit.ArkWeb';
 import { WebEgressGate } from '../proxy/core/WebEgressGate';
 import { HandoffNavigation } from './HandoffNavigation';
@@ -657,6 +658,8 @@ export struct MuseWebHost {
   private recoveryPolicy: RenderRecoveryPolicy = new RenderRecoveryPolicy();
   private anrPolicy: RenderAnrPolicy = new RenderAnrPolicy();
   private perfTracker: WebPerfTracker = new WebPerfTracker();
+  @State private dispatchFailed: boolean = false;
+  private retriedInitialGet: boolean = false;
   private firstLoadDone: boolean = false;
   /** True once the FIRST document finished loading (onPageEnd). */
   private firstLoadCompleted: boolean = false;
@@ -1043,7 +1046,7 @@ export struct MuseWebHost {
     const previousTick: number = this.lastPipelinedSwitchTick;
     this.lastPipelinedSwitchTick = this.pipelinedSwitchTick;
     if (this.navigation.hasContent || !shouldReloadStuckInitialLoadOnRouteSwitch(previousTick, this.pipelinedSwitchTick,
-      this.proxyGateReady, this.controllerAttached, this.firstLoadCompleted, this.isLoading)) {
+      this.proxyGateReady, this.controllerAttached, this.firstLoadCompleted, this.isLoading || !this.firstLoadDone)) {
       return;
     }
     // Numeric-only marker: never a node name, URL or secret.
@@ -1090,12 +1093,18 @@ export struct MuseWebHost {
       return false;
     }
     try {
+      this.dispatchFailed = false;
       this.navigation.request(target, WebEgressGate.generation());
       appLogger.info(TAG, 'host dispatch epoch=' + WebEgressGate.generation().toString());
       this.controller.loadUrl(target,
         buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage));
       return true;
     } catch (err) {
+      this.navigation.clear();
+      this.firstLoadDone = false;
+      this.firstLoadCompleted = false;
+      this.dispatchFailed = true;
+      this.isLoading = false;
       return false;
     }
   }
@@ -1467,7 +1476,10 @@ export struct MuseWebHost {
           if (!this.proxyGateReady) {
             break;
           }
-          this.controller.refresh();
+          if (this.dispatchFailed || this.currentUrlSafe().indexOf(ERROR_PAGE_RAWFILE) >= 0) {
+            this.retriedInitialGet = false;
+            this.loadGateTarget();
+          } else { this.controller.refresh(); }
           break;
         case WebNavCommand.BACK:
           if (this.controller.accessStep(-1)) {
@@ -1715,7 +1727,7 @@ export struct MuseWebHost {
     }
     const epoch: number = WebEgressGate.generation();
     const active: boolean = this.proxyGateReady && WebEgressGate.isOpen() &&
-      this.navigation.acceptsError(request.getRequestUrl(), epoch);
+      this.navigation.acceptsError(request.getRequestUrl(), epoch, request);
     appLogger.info(TAG, 'host error epoch=' + epoch.toString() + ' code=' + code.toString()
       + ' current=' + (active ? '1' : '0'));
     if (!active) {
@@ -1728,7 +1740,24 @@ export struct MuseWebHost {
       return false;
     }
     try {
+      if ((code === -100 || code === -101 || code === -21 || code === -118) &&
+        !this.retriedInitialGet && !this.firstLoadCompleted && !this.navigation.hasContent && this.navigation.canReplay() &&
+        request.getRequestMethod().toUpperCase() === 'GET' && isMuseOrigin(request.getRequestUrl())) {
+        this.retriedInitialGet = true;
+        const target: string = request.getRequestUrl();
+        const revision: number = this.navigation.revision();
+        setTimeout((): void => {
+          if (!this.canTouchController() || !this.proxyGateReady || !WebEgressGate.isOpen() ||
+            this.navigation.revision() !== revision || !this.navigation.acceptsError(target, epoch)) { return; }
+          this.markLoadStarted();
+          this.dispatchBlanklessLoad(target);
+        }, 180);
+        return true;
+      }
       this.navigation.clear();
+      this.firstLoadDone = false;
+      this.firstLoadCompleted = false;
+      this.isLoading = false;
       this.controller.loadUrl($rawfile(ERROR_PAGE_RAWFILE));
       // The local error page is real content: retire the startup overlay so
       // the user sees the failure UI instead of a spinner (D1).
@@ -2010,7 +2039,7 @@ export struct MuseWebHost {
                 evaluateWebViewLoadIntercept(requestUrl);
               if (decision.action === SchemeActionKind.ALLOW_IN_WEB && event.data.isMainFrame() &&
                 (requestUrl.startsWith('https://') || requestUrl.startsWith('http://'))) {
-                this.navigation.request(requestUrl, WebEgressGate.generation());
+                this.navigation.request(requestUrl, WebEgressGate.generation(), event.data);
               }
               return this.handleSchemeDecision(decision, event.data);
             } catch (err) {
@@ -2078,6 +2107,7 @@ export struct MuseWebHost {
             if (!this.navigation.matches(event.url) && event.url === this.currentUrlSafe()) {
               this.navigation.request(event.url, WebEgressGate.generation());
             }
+            this.navigation.begin(event.url, WebEgressGate.generation());
             appLogger.info(TAG, 'host begin epoch=' + WebEgressGate.generation().toString());
             this.perfTracker.markPageBegin();
             if (this.startupTimeline !== null) {
@@ -2105,7 +2135,13 @@ export struct MuseWebHost {
               (event.url.startsWith('http') && !this.navigation.matches(event.url))) {
               return;
             }
+            if (event.url.indexOf(ERROR_PAGE_RAWFILE) >= 0 && !event.url.startsWith('http')) {
+              this.isLoading = false;
+              this.retireStartupOverlay(StartupOverlayEvent.ERROR_PAGE);
+              return;
+            }
             this.navigation.present(event.url);
+            if (event.url.startsWith('http') && !this.navigation.hasContent) { return; }
             appLogger.info(TAG, 'host end epoch=' + WebEgressGate.generation().toString()
               + ' visible=' + (this.navigation.hasContent ? '1' : '0'));
             this.perfTracker.markPageEnd();
@@ -2348,23 +2384,9 @@ export struct MuseWebHost {
       // until the new document paints, cover the web surface with a light
       // theme-aware spinner so the user never sees a dead white screen.
       // Hidden while the fail-closed gate overlay owns the surface.
-      if (this.showStartupLoading()) {
-        Column({ space: 10 }) {
-          LoadingProgress()
-            .width(44)
-            .height(44)
-            .color(getPalette(this.isDark).accent)
-          Text('正在加载…')
-            .fontSize(14)
-            .fontColor(this.isDark ? '#B7C0CE' : '#5B6472')
-            .textAlign(TextAlign.Center)
-        }
-        .width('100%')
-        .height('100%')
-        .padding({ top: this.topInsetVp, left: 24, right: 24 })
-        .justifyContent(FlexAlign.Center)
-        .alignItems(HorizontalAlign.Center)
-        .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
+      if (this.proxyGateReady && (this.dispatchFailed || this.showStartupLoading())) {
+        StartupLoadingView({ dark: this.isDark, topInset: this.topInsetVp, failed: this.dispatchFailed,
+          onRetry: (): void => { this.loadGateTarget(); } })
       }
 
       if (!this.proxyGateReady && this.retainedNetworkDocument &&
@@ -2380,31 +2402,8 @@ export struct MuseWebHost {
       } else if (!this.proxyGateReady) {
         Column({ space: 12 }) {
           if (this.proxyGateError.length === 0) {
-            LoadingProgress()
-              .width(56)
-              .height(56)
-              .color(getPalette(this.isDark).accent)
-            Text(this.proxyGateStatusText)
-              .fontSize(16)
-              .fontWeight(500)
-              .fontColor(this.isDark ? '#E5E5E5' : '#182431')
-              .textAlign(TextAlign.Center)
-            Text('代理就绪前已拦截直连，防止真实 IP 泄露')
-              .fontSize(13)
-              .fontColor(this.isDark ? '#8A8A8A' : '#6B7280')
-              .textAlign(TextAlign.Center)
-            Button('代理设置')
-              .height(36)
-              .fontSize(14)
-              .fontColor(this.isDark ? '#9DB8FF' : '#2A54C7')
-              .backgroundColor(this.isDark ? '#1F2A44' : '#EEF3FF')
-              .borderRadius(18)
-              .accessibilityText('打开代理设置')
-              .onClick(() => {
-                if (this.onOpenProxySettings) {
-                  this.onOpenProxySettings();
-                }
-              })
+            StartupLoadingView({ dark: this.isDark, connecting: true,
+              onSettings: (): void => { this.onOpenProxySettings?.(); } })
           } else {
             Row({ space: 6 }) {
               Text('⚠')
