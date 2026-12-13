@@ -3,6 +3,7 @@ import { NotificationPayload, sanitizeNotificationTargetUrl } from './Notificati
 const MAX_PENDING_REPLIES: number = 64;
 const MAX_COMPLETED_IDENTITIES: number = MAX_PENDING_REPLIES * 2;
 const MAX_READ_REPLIES: number = 512;
+const MAX_COMPLETED_SUBMISSIONS: number = 512;
 const PENDING_REPLY_TTL_MS: number = 24 * 60 * 60 * 1000;
 
 /** A navigation event only marks the conversation actually on screen as read. */
@@ -45,6 +46,7 @@ export class ConversationReplies {
   private readonly submissions: Map<string, PendingConversationTurn> = new Map<string, PendingConversationTurn>();
   private readonly pending: Map<string, NotificationPayload> = new Map<string, NotificationPayload>();
   private readonly completedIdentities: Map<string, number> = new Map<string, number>();
+  private readonly completedSubmissions: Map<string, number> = new Map<string, number>();
   private readonly readReplies: Map<string, number> = new Map<string, number>();
   private readonly deliveredReplies: Map<string, DeliveredConversationReply> =
     new Map<string, DeliveredConversationReply>();
@@ -52,9 +54,11 @@ export class ConversationReplies {
   submitted(profileId: string, sessionId: string, requestId: string, nowMs: number): void {
     this.prune(nowMs);
     if (sessionId.length === 0) { return; }
+    const key: string = JSON.stringify([profileId, sessionId, requestId]);
+    if (this.submissions.has(key) || this.completedSubmissions.has(key)) { return; }
     const turn: PendingConversationTurn = { profileId: profileId, sessionId: sessionId,
       requestId: requestId, sentAt: nowMs };
-    this.submissions.set(JSON.stringify([profileId, sessionId, requestId]), turn);
+    this.submissions.set(key, turn);
     if (this.submissions.size > MAX_PENDING_REPLIES) {
       const keys: Array<string> = Array.from(this.submissions.keys());
       this.submissions.delete(keys[0]);
@@ -125,7 +129,13 @@ export class ConversationReplies {
     const matched: PendingConversationTurn | undefined = awaiting.find((turn: PendingConversationTurn): boolean =>
       turn.sessionId === payload.sessionId);
     if (matched !== undefined) {
-      this.submissions.delete(JSON.stringify([matched.profileId, matched.sessionId, matched.requestId]));
+      const key: string = JSON.stringify([matched.profileId, matched.sessionId, matched.requestId]);
+      this.submissions.delete(key);
+      this.completedSubmissions.set(key, nowMs);
+      while (this.completedSubmissions.size > MAX_COMPLETED_SUBMISSIONS) {
+        const keys: Array<string> = Array.from(this.completedSubmissions.keys());
+        this.completedSubmissions.delete(keys[0]);
+      }
     }
   }
 
@@ -193,6 +203,7 @@ export class ConversationReplies {
 
   clear(): void {
     this.pending.clear(); this.submissions.clear(); this.completedIdentities.clear();
+    this.completedSubmissions.clear();
     this.readReplies.clear(); this.deliveredReplies.clear();
   }
 
@@ -215,6 +226,12 @@ export class ConversationReplies {
       if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs >= PENDING_REPLY_TTL_MS) { expiredCompletions.push(key); }
     });
     for (const key of expiredCompletions) { this.completedIdentities.delete(key); }
+    const expiredSubmissions: Array<string> = [];
+    this.completedSubmissions.forEach((completedAt: number, key: string): void => {
+      const ageMs: number = nowMs - completedAt;
+      if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs >= PENDING_REPLY_TTL_MS) { expiredSubmissions.push(key); }
+    });
+    for (const key of expiredSubmissions) { this.completedSubmissions.delete(key); }
     const expiredRead: Array<string> = [];
     this.readReplies.forEach((readAt: number, key: string): void => {
       const ageMs: number = nowMs - readAt;

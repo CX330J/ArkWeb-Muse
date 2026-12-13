@@ -43,6 +43,47 @@ test('a replay after a later submission cannot consume the next round', () => {
   inbox.replyCompleted(reply({ messageId: 'm2', eventId: 'done:m2' }), now);
   assert.deepEqual(ids(inbox), []);
 });
+test('a completed send registration replay cannot occupy the next reply turn', () => {
+  const inbox = new ConversationReplies();
+  submit(inbox, 'r1'); inbox.replyCompleted(reply(), now + 1000);
+  submit(inbox, 'r1', 'p1', 's1', now + 30000);
+  assert.deepEqual(ids(inbox, 'p1', now + 30000), [],
+    'reopening a document must not register its completed send again');
+  submit(inbox, 'r2', 'p1', 's1', now + 40000);
+  inbox.replyCompleted(reply({ messageId: 'm2', eventId: 'done:m2' }), now + 41000);
+  assert.deepEqual(ids(inbox, 'p1', now + 41000), [], 'the new reply must finish the new turn');
+});
+test('submission registration is idempotent before completion without extending its age', () => {
+  const inbox = new ConversationReplies();
+  submit(inbox, 'r1'); submit(inbox, 'r1', 'p1', 's1', now + 1000);
+  const turns = inbox.awaiting('p1', now + 1000);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].sentAt, now);
+});
+test('completed submissions isolate accounts and chats with bounded expiry and reset', () => {
+  const inbox = new ConversationReplies();
+  submit(inbox, 'r1'); inbox.replyCompleted(reply(), now);
+  submit(inbox, 'r1', 'p2'); submit(inbox, 'r1', 'p1', 's2');
+  assert.deepEqual(ids(inbox, 'p2'), ['r1']);
+  assert.deepEqual(inbox.awaiting('p1', now).map(turn => turn.sessionId), ['s2']);
+  inbox.clear();
+  for (let n = 0; n < 600; n++) {
+    submit(inbox, 'r' + n);
+    inbox.replyCompleted(reply({ messageId: 'm' + n, eventId: 'done:' + n }), now);
+  }
+  assert.equal(inbox.completedSubmissions.size, 512);
+  submit(inbox, 'r599'); assert.deepEqual(ids(inbox), []);
+  submit(inbox, 'r0'); assert.deepEqual(ids(inbox), ['r0']);
+  inbox.awaiting('p1', now + day);
+  assert.equal(inbox.completedSubmissions.size, 0);
+  submit(inbox, 'fresh', 'p1', 's1', now + day);
+  inbox.replyCompleted(reply({ messageId: 'fresh', eventId: 'fresh' }), now + day);
+  inbox.awaiting('p1', now);
+  assert.equal(inbox.completedSubmissions.size, 0, 'clock rollback prunes future completions');
+  submit(inbox, 'reset'); inbox.replyCompleted(reply(), now); inbox.clear();
+  assert.equal(inbox.completedSubmissions.size, 0);
+  submit(inbox, 'reset'); assert.deepEqual(ids(inbox), ['reset']);
+});
 test('completion identities are isolated by profile and session', () => {
   const inbox = new ConversationReplies();
   submit(inbox, 'a'); submit(inbox, 'b', 'p2'); submit(inbox, 'c', 'p1', 's2');
