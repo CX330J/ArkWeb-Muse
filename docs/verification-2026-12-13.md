@@ -125,9 +125,25 @@
 
 20 份打开后的布局再次独立检查，均包含实际聊天输入框、聊天记录区域和本轮回复，主副聊天路由符合预期。80 张横幅采样逐轮汇总检查，每轮至少一张显示对应回复的系统横幅。20 张已读后的桌面截图中，Muse 图标均未见残留角标。主进程 PID 保持 20823，没有新增故障记录，网页调试 socket 未开放。
 
-证据为 notification53-rounds.json、notification53-final.json、notification53-route-audit.json、两份 notification53-banner-audit 汇总图和 notification53-badge-audit.png，保存在上述私有诊断目录。脚本展开通知栏后的采集时间包含固定等待，不能用作精确的通知到达延迟。
+证据为 notification53-rounds.json、notification53-final.json、notification53-route-audit.json、两份 notification53-banner-audit 汇总图和 notification53-correct-muse-icon-0.png，保存在上述私有诊断目录。脚本展开通知栏后的采集时间包含固定等待，不能用作精确的通知到达延迟。
 
 前台持续阅读后回桌面、副聊天未读保留与进程重启后的检查正在串行执行。本节只接受已完成的 20 轮，不将后续场景或历史考勤通知判定为全部通过。
+
+## 2000053 前台、未读保留和重启追加检查
+
+追加的 12 轮已完成，分别为主聊天和副聊天前台阅读各 3 轮、副聊天未读保留 3 轮，以及未读通知发布后重启进程 3 轮。
+
+- 前台持续阅读时通知栏保持为空，回桌面等待 35 秒后没有出现相同回复的延迟通知。
+- 副聊天回复后只返回主聊天，未读副聊天通知仍保留。点击进入对应副聊天后即时清除，回桌面等待 35 秒后未重放。
+- 未读副聊天通知发布后强制停止进程，再启动进入主聊天，原通知仍保留。点击后进入对应副聊天，阅读清除后回桌面等待 90 秒，未重放。
+
+三次重启后的 PID 分别为 8520、11261、13993，每轮后半程保持对应 PID，没有新增故障。重启就绪布局均为主聊天，没有先打开副聊天再返回主聊天的测试干扰。结束时未发现网页调试 socket。
+
+12 轮实际聊天布局均独立核对了输入框、聊天记录和本轮正文。包含前面 20 轮在内的 64 份即时及延迟清除布局重新核验，均显示“没有通知”，没有额外计数或旧轮次回复。
+
+本轮复核发现，早先角标汇总图裁到了桌面上方另一款 MuseHarmony 所在行，不能用于判断本应用角标。现已从原始全屏截图重新裁取实际 Muse Web 图标，复查 2000052 的 20 张和 2000053 的全部 32 张已读后桌面截图，均未见残留角标。新的汇总图为 notification52-correct-muse-icon.png、notification53-correct-muse-icon-0.png 和 notification53-correct-muse-icon-1.png。原错误裁图不再作为角标证据。
+
+追加证据包括 notification53-foreground.json、notification53-unread.json、notification53-restart.json、notification53-soak.jsonl、notification53-soak-route-audit.json、notification53-restart-page-audit.json 和 notification53-cleanup-audit.json。故障目录最终复查没有本轮新增记录。这些有限轮次覆盖已发送测试回复，尚不能证明历史考勤通知、跨进程身份遗忘和全部标题回退场景均已解决。
 
 ## 构建指纹
 
@@ -147,7 +163,7 @@
 
 ## 后续验收
 
-- 2000053 四类通知各五轮已完成，继续前台阅读后回桌面、其他聊天未读通知保留和进程重启检查，持续观察旧消息重放和 pending 发送登记。
+- 2000053 四类通知 20 轮及前台阅读、未读保留、重启追加 12 轮已完成，继续观察历史旧消息重放和 pending 发送登记。
 - 继续检查尚无协议身份可关联的标题回退，以及历史旧消息发布。当前修复没有证明一小时前的历史通知重放问题全部解决。
 - 设置多级页面逐帧跳转、点按延迟、高负载文本与媒体滚动、网络恢复和长期内存检查仍未完成。
 - Gemini 存在相同引擎 Build ID、线程及 PC 的历史故障，已同步移除 VSync 特殊设置并构建，安装后的重复启动回归另行记录。
