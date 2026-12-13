@@ -4455,9 +4455,13 @@ export class ProxyManagerImpl implements IProxyManager {
     if (!manual && now - this.lastSilentScreenAt < SILENT_SCREEN_MIN_GAP_MS) {
       return 0;
     }
-    if (!manual && this.silentScreenCycleDoneAt > 0 &&
-      now - this.silentScreenCycleDoneAt < SILENT_SCREEN_CYCLE_RESTART_MS) {
-      return 0;
+    if (this.silentScreenCycleDoneAt > 0) {
+      // Direct pre-warm also bypasses the inter-batch gap, but only an
+      // explicit tap may override the cooldown of an exhausted pool.
+      if (source !== 'manual' && now - this.silentScreenCycleDoneAt < SILENT_SCREEN_CYCLE_RESTART_MS) {
+        return 0;
+      }
+      this.resetSilentScreenCycle();
     }
     this.silentScreenRunning = true;
     this.lastSilentScreenAt = now;
@@ -4628,12 +4632,12 @@ export class ProxyManagerImpl implements IProxyManager {
     for (let i = 0; i < outcomes.length; i++) {
       const nodeName: string = outcomes[i].name;
       const delay: number = outcomes[i].delay;
-      this.silentScreenCycleProbed.add(nodeName);
       if (delay === STICKY_PROBE_OFFLINE) {
         // Controller-offline is not a node verdict: never record a fake
         // timeout for a probe that never ran.
         continue;
       }
+      this.silentScreenCycleProbed.add(nodeName);
       this.recordMeasuredDelay(nodeName, delay);
       if (chainProbes) {
         // Chain-only reputation update: a 2-hop failure must not poison the
@@ -5085,14 +5089,18 @@ export class ProxyManagerImpl implements IProxyManager {
   /** Record one measured delay (chain names also seed their transit name). */
   private recordMeasuredDelay(nodeName: string, delayMs: number): void {
     if (this.poolTasksStopped || nodeName.length === 0 || delayMs === STICKY_PROBE_OFFLINE) { return; }
-    this.restoredPoolNames.delete(nodeName);
     const cacheEligible: boolean = this.effectiveProbeMode() !== ProxyMode.CHAINED || isStrictLandingChainName(nodeName);
     // A plain 1-hop fallback and a UI mirror never replace a verified 2-hop sample.
     if (!cacheEligible) { return; }
+    this.restoredPoolNames.delete(nodeName);
+    const indexes: NodeLookupIndexes = buildNodeLookupIndexes(this.getLoadedNodes());
+    const node: ProxyNode | undefined = resolveFrontNodeForCandidate(nodeName,
+      indexes.byName, indexes.byAirportLabel, indexes.byLabel);
+    // A restored plain alias must never mask a newer chain failure or RTT.
+    if (node !== undefined && node.name !== nodeName && this.restoredPoolNames.delete(node.name)) {
+      this.measuredDelays.delete(node.name);
+    }
     if (delayMs > 0) {
-      const indexes: NodeLookupIndexes = buildNodeLookupIndexes(this.getLoadedNodes());
-      const node: ProxyNode | undefined = resolveFrontNodeForCandidate(nodeName,
-        indexes.byName, indexes.byAirportLabel, indexes.byLabel);
       if (node !== undefined) {
         this.validatedPool.record(node, nodeName, delayMs, this.getCurrentNetwork().networkKey,
           this.effectiveProbeMode().toString(), this.poolTopologyFingerprint(), Date.now());
@@ -5301,6 +5309,13 @@ export class ProxyManagerImpl implements IProxyManager {
     if (snap.chainAdvanced.enabled && this.subs !== null &&
       this.state !== ProxyRuntimeState.RUNNING) {
       await this.subs.getEnabledPooledData();
+    }
+    // Idle Wi-Fi may never start a kernel. Restore matching history before
+    // the first list projection and before deciding whether to pre-warm.
+    if (this.state === ProxyRuntimeState.IDLE && !this.busy && !this.standbyProbeActive &&
+      !this.poolTasksStopped && this.standbyProbeStartPromise === null) {
+      const nodes: Array<ProxyNode> = this.getLoadedNodes();
+      if (nodes.length > 0) { this.restoreValidatedPool(nodes, this.poolViewMode()); }
     }
     return snap.automation;
   }
@@ -5713,7 +5728,7 @@ export class ProxyManagerImpl implements IProxyManager {
         return fail('no local nodes; refresh a subscription first');
       }
     }
-    this.restoreValidatedPool(data.proxies);
+    this.restoreValidatedPool(data.proxies, this.mode);
     // Phase 1D chain injection (optional): resolve transit/landing YAML.
     //
     // Iter 44C audit of the `cfgChain` sub-phase (176-337 ms in v16): the cost
@@ -8142,13 +8157,14 @@ export class ProxyManagerImpl implements IProxyManager {
       this.effectiveProbeMode().toString() + '|' + this.poolTopologyFingerprint();
   }
 
-  private restoreValidatedPool(nodes: Array<ProxyNode>): void {
+  private restoreValidatedPool(nodes: Array<ProxyNode>, targetMode: ProxyMode = this.mode): void {
     const network: string = this.getCurrentNetwork().networkKey;
-    const mode: string = this.mode.toString();
+    const mode: string = targetMode.toString();
     const topology: string = this.poolTopologyFingerprint();
     const context: string = network + '|' + mode + '|' + topology + '|' + computePoolSignature(nodes);
     if (this.poolRestoreContext.length > 0 && this.poolRestoreContext !== context) {
       this.measuredDelays.clear();
+      this.resetSilentScreenCycle();
     }
     this.poolRestoreContext = context;
     this.restoredPoolNames.forEach((name: string): void => { this.measuredDelays.delete(name); });
@@ -8161,7 +8177,8 @@ export class ProxyManagerImpl implements IProxyManager {
       }
     });
     this.measuredDelaysVersion++;
-    this.logInfo('pool cache restored candidates=' + restored.size.toString());
+    const restoredCount: number = countAliveLoadedNodes(nodes, restored);
+    this.logInfo('pool cache restored candidates=' + restoredCount.toString());
   }
 
   private scheduleValidatedPoolSave(): void {
