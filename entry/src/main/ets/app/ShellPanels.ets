@@ -5,7 +5,7 @@
  */
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
-import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
+import { DownloadTaskUiState, WebLoadState, WebNavCommand } from '../contracts/WebContracts';
 import {
   MobileUsFingerprint,
   MuseAccountProfile
@@ -919,29 +919,27 @@ export struct MuseWebHostPanel {
   }
 
   private openDownloadDialog(): void {
-    const controller: CustomDialogController = new CustomDialogController({
+    this.downloadDialog = new CustomDialogController({
       builder: DownloadConfirmDialog({
-        fileName: this.ui.downloadState.fileName,
-        onStartRequested: (): boolean => {
-          return this.coordinator !== null && this.coordinator.confirmDownloadDialog();
-        },
-        onCancelRequested: (): void => {
-          this.coordinator?.resolveDownloadDialog();
+        readState: (): DownloadTaskUiState | null => this.coordinator?.getDownloadState() ?? null,
+        onResolve: (save: boolean): void => {
+          if (!this.downloadDialogOpen) { return; }
           this.closeDownloadDialog();
+          this.coordinator?.resolveDownloadDialog(save);
         }
       }),
       autoCancel: false,
       customStyle: true
     });
-    this.downloadDialog = controller;
     this.downloadDialogOpen = true;
-    controller.open();
+    this.downloadDialog.open();
   }
 
   private closeDownloadDialog(): void {
     this.downloadDialogOpen = false;
     if (this.downloadDialog !== null) {
       this.downloadDialog.close();
+      this.downloadDialog = null;
     }
   }
 

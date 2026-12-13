@@ -35,19 +35,8 @@ const TAG: string = 'WebDownloadService';
 /** Streaming copy chunk size (64 KB) — B9: never buffer whole files. */
 const COPY_CHUNK_SIZE: number = 64 * 1024;
 
-/**
- * P2-20 / audit-2: emitted whenever a NEW download is accepted, carrying the
- * SANITIZED suggested file name (`{ value: string }`). The host dialog can
- * therefore show a real name instead of a blank/placeholder label before the
- * first progress tick. String event ids are the fully-typed generic API on
- * API 26, matching the existing progress/state events.
- */
+/** The coordinator and dialog both consume a plain, sanitized string. */
 export const DOWNLOAD_NAME_EVENT: string = 'webDownloadName';
-
-/** Payload carried by {@link DOWNLOAD_NAME_EVENT}. */
-export interface DownloadSuggestedNamePayload {
-  value: string;
-}
 
 /** cacheDir subdirectory for in-flight downloads. */
 const DOWNLOAD_SUBDIR: string = 'web_download';
@@ -238,11 +227,8 @@ export struct DownloadConfirmDialog {
   @State errorText: string = '';
   @State fileName: string = '';
   dialogController: CustomDialogController;
-  /** Called when the user taps 保存: coordinator starts the download. */
-  onStartRequested: () => boolean = (): boolean => false;
-  /** Called on 取消下载 (both states). */
-  onCancelRequested: () => void = (): void => {
-  };
+  readState: () => DownloadTaskUiState | null = (): DownloadTaskUiState | null => null;
+  onResolve: (save: boolean) => void = (save: boolean): void => {};
 
   // B4: keep the exact listener references passed to emitter.on.
   private progressListener: Callback<emitter.GenericEventData<number>> | null = null;
@@ -251,6 +237,15 @@ export struct DownloadConfirmDialog {
   aboutToAppear(): void {
     // Reset on open (B3): a fresh dialog never inherits a previous download.
     this.resetLocalState();
+    // A small file can finish before ArkUI mounts the dialog.
+    const snapshot = this.readState();
+    if (snapshot !== null) {
+      this.fileName = snapshot.fileName;
+      this.percent = snapshot.percent;
+      this.completed = snapshot.completed;
+      this.isDownloading = snapshot.isDownloading;
+      this.errorText = snapshot.errorText;
+    }
     const progressListener: Callback<emitter.GenericEventData<number>> =
       (eventData: emitter.GenericEventData<number>): void => {
         const value: number = eventData?.data ?? 0;
@@ -267,6 +262,10 @@ export struct DownloadConfirmDialog {
         const value: number = eventData?.data ?? 0;
         if (value === DOWNLOAD_STATE_DOWNLOADING) {
           this.isDownloading = true;
+          this.completed = false;
+          this.errorText = '';
+          this.percent = 0;
+          this.fileName = this.readState()?.fileName ?? this.fileName;
         } else if (value === DOWNLOAD_STATE_SUCCESS) {
           this.isDownloading = false;
           this.completed = true;
@@ -310,25 +309,8 @@ export struct DownloadConfirmDialog {
   }
 
   private handleCancel(): void {
-    this.onCancelRequested();
-    this.dialogController.close();
-  }
-
-  private handleSave(): void {
-    if (this.isDownloading) {
-      return; // anti double-tap
-    }
-    const started: boolean = this.onStartRequested();
-    if (started) {
-      this.isDownloading = true;
-      this.percent = 0;
-      this.completed = false;
-      this.errorText = '';
-    } else {
-      this.isDownloading = false;
-      this.errorText = '无法开始下载';
-      this.dialogController.close();
-    }
+    // Only the host owns and closes the CustomDialogController.
+    this.onResolve(false);
   }
 
   build() {
@@ -344,13 +326,14 @@ export struct DownloadConfirmDialog {
             .margin({ top: 4 })
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Button('保存')
-            .width(148)
-            .height(40)
-            .margin({ top: 16 })
-            .onClick(() => {
-              this.onSaveCompleted();
-            })
+          Row({ space: 12 }) {
+            Button('取消下载')
+              .width(132).height(40)
+              .onClick(() => { this.handleCancel(); })
+            Button('保存')
+              .width(132).height(40)
+              .onClick(() => { this.onResolve(true); })
+          }.margin({ top: 16 })
         } else if (this.isDownloading) {
           Text('下载中 ' + this.percent + '%')
             .fontSize(16)
@@ -367,36 +350,11 @@ export struct DownloadConfirmDialog {
               this.handleCancel();
             })
         } else {
-          Text('是否保存该文件？')
+          Text(this.errorText || '正在准备下载')
             .fontSize(16)
-            .fontWeight(FontWeight.Medium)
-          Text(this.fileName)
-            .fontSize(12)
-            .opacity(0.7)
-            .margin({ top: 4 })
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text('文件将先保存到应用缓存，再由您选择位置')
-            .fontSize(12)
-            .opacity(0.55)
-            .margin({ top: 4 })
-          Row({ space: 12 }) {
-            Button('取消下载')
-              .width(132)
-              .height(40)
-              .backgroundColor('#1A182431')
-              .onClick(() => {
-                this.handleCancel();
-              })
-            Button('保存')
-              .width(132)
-              .height(40)
-              .backgroundColor('#007DFF')
-              .onClick(() => {
-                this.handleSave();
-              })
-          }
-          .margin({ top: 16 })
+          Button('关闭')
+            .margin({ top: 16 })
+            .onClick(() => { this.handleCancel(); })
         }
       }
       .padding(20)
@@ -409,10 +367,6 @@ export struct DownloadConfirmDialog {
     .alignItems(HorizontalAlign.Center)
   }
 
-  /** Save the completed temp file through the system save picker. */
-  private async onSaveCompleted(): Promise<void> {
-    this.onCancelRequested(); // closes dialog; coordinator performs the save
-  }
 }
 
 /** Emitter ids (string form is the fully-typed generic API on API 26). */
@@ -433,6 +387,7 @@ export class WebDownloadCoordinator {
   private readonly cacheDir: string;
 
   private currentItem: webview.WebDownloadItem | null = null;
+  private currentGuid: string = '';
   private currentTempPath: string = '';
   private currentSuggestedName: string = '';
   private readonly activeSavePaths: Set<string> = new Set<string>();
@@ -467,6 +422,7 @@ export class WebDownloadCoordinator {
     this.attached = false;
     this.cancelQuietly();
     this.currentItem = null;
+    this.currentGuid = '';
     this.currentTempPath = '';
     this.percent = 0;
   }
@@ -474,6 +430,19 @@ export class WebDownloadCoordinator {
   /** True while a download is awaiting user confirmation or transferring. */
   hasActiveDownload(): boolean {
     return this.currentItem !== null;
+  }
+
+  private readGuid(item: webview.WebDownloadItem): string {
+    try {
+      return item.getGuid() ?? '';
+    } catch (err) {
+      return '';
+    }
+  }
+
+  private matchesCurrent(item: webview.WebDownloadItem): boolean {
+    return this.attached && this.currentItem !== null && (item === this.currentItem ||
+      (this.currentGuid.length > 0 && this.currentGuid === this.readGuid(item)));
   }
 
   private bindDelegateCallbacks(): void {
@@ -501,6 +470,7 @@ export class WebDownloadCoordinator {
           this.deleteTempQuietly();
         }
         this.currentItem = item;
+        this.currentGuid = this.readGuid(item);
         this.percent = 0;
         const suggested: string = this.safeSuggestedName(item);
         const cacheDir: string = this.resolveCacheDir();
@@ -513,8 +483,8 @@ export class WebDownloadCoordinator {
         // starts so the dialog can render the real file name immediately.
         this.postDownloadName(safeName);
         // Start immediately into the cache dir; the save picker runs on finish.
-        item.start(this.currentTempPath);
         this.postState(DOWNLOAD_STATE_DOWNLOADING);
+        item.start(this.currentTempPath);
       } catch (err) {
         CoreServices.logger.error(TAG, 'onBeforeDownload failed: ' + describeCatchError(err));
         this.postState(DOWNLOAD_STATE_FAILED);
@@ -523,7 +493,7 @@ export class WebDownloadCoordinator {
     this.delegate.onDownloadUpdated((item: webview.WebDownloadItem) => {
       // P2-19: stale-item events from a superseded/cancelled transfer must
       // never advance the CURRENT session's progress bar.
-      if (!this.attached || this.currentItem === null || item !== this.currentItem) {
+      if (!this.matchesCurrent(item)) {
         return;
       }
       try {
@@ -539,7 +509,7 @@ export class WebDownloadCoordinator {
     this.delegate.onDownloadFailed((item: webview.WebDownloadItem) => {
       // P2-19: a stale failure (e.g. the item replaced above was cancelled)
       // must not tear down the live session or flash 下载失败 for it.
-      if (!this.attached || this.currentItem === null || item !== this.currentItem) {
+      if (!this.matchesCurrent(item)) {
         return;
       }
       try {
@@ -552,7 +522,7 @@ export class WebDownloadCoordinator {
     this.delegate.onDownloadFinish((item: webview.WebDownloadItem) => {
       // P2-19: a stale finish (previous session) must not mark the current
       // transfer as completed.
-      if (!this.attached || this.currentItem === null || item !== this.currentItem) {
+      if (!this.matchesCurrent(item)) {
         return;
       }
       this.postState(DOWNLOAD_STATE_SUCCESS);
@@ -561,6 +531,7 @@ export class WebDownloadCoordinator {
 
   private clearSession(): void {
     this.currentItem = null;
+    this.currentGuid = '';
     this.currentTempPath = '';
     this.currentSuggestedName = '';
     this.percent = 0;
@@ -651,8 +622,7 @@ export class WebDownloadCoordinator {
       return;
     }
     try {
-      const payload: DownloadSuggestedNamePayload = { value: value };
-      emitter.emit<DownloadSuggestedNamePayload>(DOWNLOAD_NAME_EVENT, { data: payload });
+      emitter.emit<string>(DOWNLOAD_NAME_EVENT, { data: value });
     } catch (err) {
       CoreServices.logger.warn(TAG, 'emit name failed: ' + describeCatchError(err));
     }

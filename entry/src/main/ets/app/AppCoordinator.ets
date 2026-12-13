@@ -6423,6 +6423,7 @@ export class AppCoordinator {
         if (value === DOWNLOAD_STATE_DOWNLOADING) {
           next.visible = true;
           next.isDownloading = true;
+          next.percent = 0;
           next.completed = false;
           next.errorText = '';
           this.downloadCompleted = false;
@@ -6457,7 +6458,7 @@ export class AppCoordinator {
     const nameListener: Callback<emitter.GenericEventData<string>> =
       (eventData: emitter.GenericEventData<string>): void => {
         const raw: string | undefined = eventData.data;
-        if (raw === undefined || raw.length === 0) {
+        if (typeof raw !== 'string' || raw.length === 0) {
           return;
         }
         const next: DownloadTaskUiState = copyDownloadState(this.downloadState);
@@ -6505,26 +6506,26 @@ export class AppCoordinator {
     });
   }
 
-  /** Dialog 保存 tap: true while the coordinator still owns the transfer. */
-  confirmDownloadDialog(): boolean {
-    const coordinator: WebDownloadCoordinator | null = this.downloadCoordinator;
-    return coordinator !== null && coordinator.hasActiveDownload();
+  getDownloadState(): DownloadTaskUiState {
+    return copyDownloadState(this.downloadState);
   }
 
-  /** Dialog close: save the finished file or cancel the in-flight transfer. */
-  async resolveDownloadDialog(): Promise<void> {
-    const coordinator: WebDownloadCoordinator | null = this.downloadCoordinator;
-    const context: common.UIAbilityContext | null = this.context;
+  async resolveDownloadDialog(save: boolean): Promise<void> {
+    const coordinator = this.downloadCoordinator;
+    const context = this.context;
+    const completed = this.downloadCompleted;
+    // Hide before awaiting the picker so an old save cannot dismiss a newer transfer.
+    this.downloadCompleted = false;
+    this.downloadState = buildHiddenDownloadState();
+    this.syncDownloadKeeper(false);
+    this.publish();
     if (coordinator !== null) {
-      if (this.downloadCompleted && context !== null) {
+      if (save && completed && context !== null) {
         await coordinator.saveCompletedFile(context);
       } else {
         coordinator.cancelQuietly();
       }
     }
-    this.downloadCompleted = false;
-    this.downloadState = buildHiddenDownloadState();
-    this.publish();
   }
 
   /** Clamp the persisted pill ratio into the safe `0.10..0.84` band. */
