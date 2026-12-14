@@ -23,6 +23,11 @@
  *   - `coalescedBoostFor(ms, minRearmGapMs?)` is the booster-level variant
  *     for callers that do not track their own arm timestamp; it forwards at
  *     most one `boostFor` per gap and reports whether the request passed.
+ *   - `hasFrameBoostDragStarted(startX, startY, x, y)` gates the gesture in
+ *     the web host: Down only records the start point, and the pump is armed
+ *     only after a real drag crosses `FRAME_BOOST_START_DISTANCE_VP` (8 vp).
+ *     Ordinary light taps therefore never start `displaySync` or arm an idle
+ *     timer; Up/Cancel only extend an active drag into the inertial fling.
  *
  * Iteration 46C additions (monotonic 120 Hz deadline):
  *   - `boostFor()` no longer shortens an active window. The idle deadline is
@@ -82,6 +87,13 @@ export const TOUCH_KIND_DOWN: number = 0;
 export const TOUCH_KIND_UP: number = 1;
 export const TOUCH_KIND_MOVE: number = 2;
 export const TOUCH_KIND_CANCEL: number = 3;
+
+/**
+ * Drag-start threshold (vp) before a touch sequence may arm the 120 Hz pump.
+ * Ordinary taps and sub-threshold jitter never create the `displaySync` pump
+ * or its idle timer, so a light tap costs zero frame-rate work.
+ */
+export const FRAME_BOOST_START_DISTANCE_VP: number = 8;
 
 /**
  * Fast-drag coalescing window (ms): Move samples arriving inside this gap
@@ -196,6 +208,25 @@ export function isValidFrameRateRange(range: ExpectedFrameRateRange): boolean {
 /** True for the touch kinds that end a gesture and start the inertial fling. */
 export function isFrameBoostReleaseTouch(touchKind: number): boolean {
   return touchKind === TOUCH_KIND_UP || touchKind === TOUCH_KIND_CANCEL;
+}
+
+/**
+ * True once a touch drag moved at least `FRAME_BOOST_START_DISTANCE_VP` from
+ * its Down point. A negative start coordinate means "no Down recorded yet";
+ * non-finite samples never start the pump. Sub-threshold movement and ordinary
+ * taps therefore create no `displaySync` pump and no idle timer.
+ */
+export function hasFrameBoostDragStarted(startXvp: number, startYvp: number,
+  currentXvp: number, currentYvp: number): boolean {
+  if (!isFinite(startXvp) || !isFinite(startYvp) ||
+    !isFinite(currentXvp) || !isFinite(currentYvp)) {
+    return false;
+  }
+  if (startXvp < 0 || startYvp < 0) {
+    return false;
+  }
+  return Math.abs(currentXvp - startXvp) >= FRAME_BOOST_START_DISTANCE_VP ||
+    Math.abs(currentYvp - startYvp) >= FRAME_BOOST_START_DISTANCE_VP;
 }
 
 /**

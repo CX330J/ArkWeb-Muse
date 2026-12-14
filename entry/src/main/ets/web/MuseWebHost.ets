@@ -62,21 +62,25 @@
  *   (webview.d.ts since 10) that only runs after the proxy gate is open.
  * - `onInterceptRequest` fast path: gate open → immediate pass-through with
  *   zero URL parsing; gate closed → unchanged fail-closed 403 kill switch.
- * - Hot-callback audit: `onTouch` only refreshes one plain timestamp
- *   (no @State, no allocation); `onProgressChange` updates the local 2vp bar
- *   state but parent publishes stay coalesced at 0/25/50/75/100; the paint
- *   callbacks fire once per load, not per frame.
+ * - Hot-callback audit: `onTouch` records only Down coordinates / drag state,
+ *   and one plain timestamp when a real drag arms the pump (no @State, no
+ *   allocation); `onProgressChange` updates the local 2vp bar state but parent
+ *   publishes stay coalesced at 0/25/50/75/100; the paint callbacks fire once
+ *   per load, not per frame.
  *
  * Iteration 16C additions (zero-IPC 120 Hz scroll):
  * - `.onScroll` is GONE: `OnScrollEvent` crosses the ArkWeb C++→ArkTS bridge
  *   on every scroll frame, and each sample cancelled + recreated the
  *   booster's idle `setTimeout`. The 120 Hz window is now derived purely
- *   from `.onTouch`: Down / Up / Cancel arm immediately (fling budget
- *   `FRAME_BOOST_FLING_MS` = 1600 ms on release), Move re-arms only after
+ *   from `.onTouch`: Down only records the start point; a Move crossing
+ *   `FRAME_BOOST_START_DISTANCE_VP` (8 vp) arms the drag window; Up / Cancel
+ *   extend an ACTIVE drag with the inertial-fling budget
+ *   `FRAME_BOOST_FLING_MS` = 1600 ms, while Move re-arms only after
  *   `FRAME_BOOST_REARM_COALESCE_MS` (250 ms), which cuts timer churn during
  *   fast drags by >95 % while keeping the whole drag + inertial fling at
- *   120 Hz. The admission policy is the pure, unit-tested
- *   `shouldRearmFrameBoost()`.
+ *   120 Hz. Ordinary light taps (< 8 vp) never create a `displaySync` pump or
+ *   idle timer. The admission policy is the pure, unit-tested
+ *   `hasFrameBoostDragStarted()` / `shouldRearmFrameBoost()`.
  * - `.onPageVisible` feeds `RenderRecoveryPolicy.onPageVisible(true)` so a
  *   renderer-crash reload deferred while the page was hidden replays as soon
  *   as the new page is about to be drawn. It deliberately does NOT retire
@@ -108,7 +112,8 @@
  * so it is intentionally omitted. `enableHapticFeedback` exists but defaults
  * to true and is not a rendering lever; `enableScrollDirectionalLock`'s
  * documented default (NESTED_SCROLL) is already active, so neither is
- * toggled here.
+ * toggled here. `.enableDrag(false)` (API 26) disables the ArkUI built-in
+ * drag recognizer so it never competes with web pan/scroll/tap gestures.
  */
 import { StartupLoadingView } from '../ui/shell/StartupLoadingView';
 import { webview } from '@kit.ArkWeb';
@@ -125,6 +130,9 @@ import { getPalette } from '../ui/theme/DesignTokens';
 import {
   DisplaySync120HzBooster,
   FRAME_BOOST_FLING_MS,
+  TOUCH_KIND_DOWN,
+  TOUCH_KIND_MOVE,
+  hasFrameBoostDragStarted,
   isFrameBoostReleaseTouch,
   shouldRearmFrameBoost
 } from '../core/performance/FrameRateHelper';
@@ -751,11 +759,19 @@ export struct MuseWebHost {
   // ---- 120 Hz touch/scroll window (shared DisplaySync booster) ----
   /** Shared 120 Hz pump for drags and their inertial release. */
   private frameBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
-  private webTouchMoved: boolean = false;
   /** Set once displaySync is unavailable (previewer / engine refusal). */
   private frameBoostUnavailable: boolean = false;
   /** Wall-clock timestamp of the last forwarded boost arm (0 = none yet). */
   private lastFrameBoostArmMs: number = 0;
+  /**
+   * Touch-drag gating: Down only records the start coordinates; a Move
+   * crossing 8 vp sets `frameBoostGestureActive` and arms the 120 Hz window.
+   * Light taps never create the pump/timer.
+   */
+  private frameBoostGestureActive: boolean = false;
+  private lastTouchDownXvp: number = -1;
+  private lastTouchDownYvp: number = -1;
+  private frameBoostSurfaceVisible: boolean = true;
 
   // ---- bounded prefetch bookkeeping ----
   private lastPrefetchUrl: string = '';
@@ -797,9 +813,11 @@ export struct MuseWebHost {
       // The previous teardown disposed the 120 Hz pump; a re-appeared host
       // must get a fresh one or every touch would see a dead booster.
       this.frameBooster = new DisplaySync120HzBooster();
-      this.webTouchMoved = false;
       this.frameBoostUnavailable = false;
       this.lastFrameBoostArmMs = 0;
+      this.frameBoostGestureActive = false;
+      this.lastTouchDownXvp = -1;
+      this.lastTouchDownYvp = -1;
     }
     // D1: a keyed remount (account switch / incognito switch / fingerprint
     // edit) creates a brand-new host with an EMPTY controller. Reset the
@@ -866,17 +884,28 @@ export struct MuseWebHost {
     this.themeSeen = true;
   }
 
+  private stopFrameRateBoost(): void {
+    this.frameBooster.stop();
+    this.lastFrameBoostArmMs = 0;
+    this.frameBoostGestureActive = false;
+    this.lastTouchDownXvp = -1;
+    this.lastTouchDownYvp = -1;
+  }
+
   private onNativeForegroundChanged(): void {
     if (!this.nativeForeground) {
       // A fling boost must never keep the 120 Hz pump alive while the app is
       // in the background; the next foreground gesture starts a fresh window.
-      this.webTouchMoved = false;
-      this.lastFrameBoostArmMs = 0;
-      if (this.frameBooster.isRunning()) {
-        this.frameBooster.stop();
-      }
+      this.stopFrameRateBoost();
     }
     this.syncNotificationForeground();
+  }
+
+  private onWebSurfaceVisibilityChanged(_isExpanding: boolean, currentRatio: number): void {
+    this.frameBoostSurfaceVisible = currentRatio > 0;
+    if (!this.frameBoostSurfaceVisible) {
+      this.stopFrameRateBoost();
+    }
   }
 
   private syncNotificationForeground(): void {
@@ -1581,36 +1610,83 @@ export struct MuseWebHost {
     appLogger.info(TAG, formatPerfLog(snapshot));
   }
 
-  /** Start the refresh-rate request after movement so taps reach ArkWeb directly. */
+  /**
+   * Arm the 120 Hz window from a hot `<Web>` `onTouch` sample.
+   *
+   * Only called after `onWebTouch()` admitted the sample: a real drag has
+   * crossed the 8 vp start threshold (or an active drag is releasing into
+   * the inertial fling). `touchKind` is the numeric ArkUI `TouchType`
+   * (`event.type`); `shouldRearmFrameBoost` coalesces Move samples inside the
+   * 250 ms window, and the booster re-arms one idle timeout (no allocation,
+   * no @State write) and relaxes itself once the gesture has been quiet.
+   * Up/Cancel get the longer `FRAME_BOOST_FLING_MS` budget so inertial
+   * deceleration stays at 120 Hz. The engine clamps the request to the
+   * panel's real capability (60 Hz panels simply keep 60), so no device
+   * detection is needed.
+   */
   private armFrameRateBoost(touchKind: number): void {
-    if (touchKind === TouchType.Down) {
-      this.webTouchMoved = false;
+    if (this.frameBoostUnavailable || this.disposed || !this.nativeForeground ||
+      !this.frameBoostSurfaceVisible) {
       return;
-    }
-    if (this.disposed || this.frameBoostUnavailable) {
-      return;
-    }
-    const released: boolean = isFrameBoostReleaseTouch(touchKind);
-    if (touchKind === TouchType.Move) {
-      this.webTouchMoved = true;
-    } else if (!released || !this.webTouchMoved) {
-      return;
-    }
-    if (released) {
-      this.webTouchMoved = false;
     }
     const nowMs: number = Date.now();
     if (!shouldRearmFrameBoost(touchKind, this.lastFrameBoostArmMs, nowMs)) {
       return;
     }
     this.lastFrameBoostArmMs = nowMs;
-    const budgetMs: number = released
+    const budgetMs: number = isFrameBoostReleaseTouch(touchKind)
       ? FRAME_BOOST_FLING_MS
       : FRAME_BOOST_IDLE_MS;
     this.frameBooster.boostFor(budgetMs);
     if (!this.frameBooster.isRunning()) {
       // Previewer or an engine without DisplaySync: never retry per move.
       this.frameBoostUnavailable = true;
+    }
+  }
+
+  /**
+   * `<Web>` touch sampling: record the Down point and arm the 120 Hz window
+   * only for a real drag.
+   *
+   * - Down records `touches[0]` in vp and never touches the pump, so an
+   *   ordinary tap allocates nothing and creates no `displaySync` frame
+   *   source or idle timer.
+   * - Move arms once the finger travels >= 8 vp from the Down point; later
+   *   Move samples go through the existing 250 ms coalescing predicate.
+   * - Up / Cancel arm the 1600 ms inertial-fling budget only when a drag was
+   *   actually active, so a light tap never starts the pump on release.
+   */
+  private onWebTouch(event: TouchEvent): void {
+    const kind: number = event.type;
+    if (kind === TOUCH_KIND_DOWN) {
+      this.frameBoostGestureActive = false;
+      this.lastTouchDownXvp = -1;
+      this.lastTouchDownYvp = -1;
+      if (event.touches.length > 0) {
+        const t: TouchObject = event.touches[0];
+        // TouchObject.x/y are already vp coordinates relative to the component.
+        this.lastTouchDownXvp = t.x;
+        this.lastTouchDownYvp = t.y;
+      }
+      return;
+    }
+    if (kind === TOUCH_KIND_MOVE) {
+      if (!this.frameBoostGestureActive) {
+        if (event.touches.length === 0 || this.lastTouchDownXvp < 0 || this.lastTouchDownYvp < 0) {
+          return;
+        }
+        const t: TouchObject = event.touches[0];
+        if (!hasFrameBoostDragStarted(this.lastTouchDownXvp, this.lastTouchDownYvp, t.x, t.y)) {
+          return;
+        }
+        this.frameBoostGestureActive = true;
+      }
+      this.armFrameRateBoost(kind);
+      return;
+    }
+    if (isFrameBoostReleaseTouch(kind) && this.frameBoostGestureActive) {
+      this.frameBoostGestureActive = false;
+      this.armFrameRateBoost(kind);
     }
   }
 
@@ -1708,6 +1784,7 @@ export struct MuseWebHost {
     });
     // Always drop the 120 Hz request and its idle timer: a detached host
     // must never keep the panel at 120 Hz while the user reads statically.
+    this.stopFrameRateBoost();
     this.frameBooster.dispose();
     if (this.anrTimerId >= 0) {
       clearTimeout(this.anrTimerId);
@@ -1916,10 +1993,16 @@ export struct MuseWebHost {
           // P2-20: strict mixed content — an HTTPS page must never load a
           // cleartext HTTP subresource that a MITM could tamper with.
           .mixedMode(MixedMode.None)
-          .zoomAccess(false)
+          // Tap-latency audit: leave zoomAccess at the SDK default (true) so
+          // pinch-zoom stays available; TOUCH_RESPONSE_CSS removes the
+          // double-tap wait on controls without disabling the Web-level zoom
+          // recognizer for the whole page.
           // Smooth pinch-zoom composition (API 9+): pinch gestures are
           // animated by the compositor instead of reflowing on the UI thread.
           .pinchSmooth(true)
+          // Disable ArkUI's built-in drag recognizer so it never competes
+          // with the web page's own pan/scroll/tap gestures (API 26).
+          .enableDrag(false)
           .geolocationAccess(false)
           // Parse the page's <meta name="viewport"> even when a UA ever lacks
           // the Mobile token: the mobile layout is used immediately instead
@@ -2406,12 +2489,19 @@ export struct MuseWebHost {
           // ArkWeb C++→ArkTS bridge on EVERY scroll frame, and each sample
           // used to cancel + recreate the booster's idle setTimeout. The
           // window is derived from touch samples instead:
-          // Move samples start and extend the drag budget. Up/Cancel
-          // extend it for inertia when the gesture contained movement.
+          //   Down          → record start point only (no pump on light tap),
+          //   Move          → arm once the finger moves >= 8 vp, then re-arm
+          //                   only every 250 ms (a fast drag drops from
+          //                   ~120 arms/s to ~4),
+          //   Up / Cancel   → extend an ACTIVE drag with the 1600 ms
+          //                   inertial-fling budget.
           // No @State write, no allocation on the hot path; the engine
           // clamps the 120 Hz request to the panel's real capability.
           .onTouch((event: TouchEvent): void => {
-            this.armFrameRateBoost(event.type);
+            this.onWebTouch(event);
+          })
+          .onVisibleAreaChange([0.0], (isExpanding: boolean, currentRatio: number): void => {
+            this.onWebSurfaceVisibilityChanged(isExpanding, currentRatio);
           })
       }
       .width('100%')

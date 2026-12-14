@@ -157,7 +157,8 @@ const THEME_REPORT_TEMPLATE: string =
   'report();}catch(e){}})();';
 
 /**
- * Instant-tap CSS (Iteration 12D, blueprint findings #10).
+ * Instant-tap CSS (Iteration 12D, blueprint findings #10; broadened for
+ * tap-latency parity).
  *
  * The previous revision ran an O(DOM depth) `matches(':hover')` walk on EVERY
  * `touchend` and set `pointer-events: none` on the tap chain for 120 ms —
@@ -168,13 +169,19 @@ const THEME_REPORT_TEMPLATE: string =
  *  - `touch-action: manipulation` on interactive elements removes the
  *    browser's double-tap-to-zoom 300 ms delay (0 ms instant tap) without
  *    disabling page-owned pan/pinch gestures (`*` is deliberately NOT used,
- *    so canvas/gesture surfaces keep their own `touch-action`).
+ *    so canvas/gesture surfaces keep their own `touch-action`; images and
+ *    video are also excluded so pinch-zoom stays available).
  *  - `-webkit-tap-highlight-color: transparent` removes the native tap
  *    highlight overlay.
  *  - Inside `@media (hover: none)` the hover transitions on those elements
  *    are zeroed, so a post-tap sticky `:hover` state snaps instead of
- *    animating. This is strictly CSS-only: NO `pointer-events: none`, no
- *    attribute mutation, no listener and no layout write on the click chain.
+ *    animating. The hover list deliberately omits `[tabindex]` so a focusable
+ *    sheet container (`data-slot="sheet-content"`) never gets its
+ *    SHEET_MOTION_CSS transition duration overridden while hovered. This is
+ *    strictly CSS-only: NO `pointer-events: none`, no attribute mutation, no
+ *    listener and no layout write on the click chain — reply/review
+ *    notification controls (buttons, textareas, contenteditable editors)
+ *    keep their pointerdown behavior untouched.
  *  - Iteration 16A/20C folds the `html,body{overscroll-behavior-y:contain}`
  *    containment into this document-start sheet, so vertical overscroll
  *    never chains into HarmonyOS edge gestures from frame 0 — with no
@@ -313,24 +320,53 @@ const SHEET_REPLACEMENT_JS: string = [
   '})();'
 ].join('\n');
 
+const TOUCH_RESPONSE_CONTROL_SELECTOR: string =
+  'a,button,[role="button"],[role="menuitem"],[role="menuitemradio"],' +
+  '[role="menuitemcheckbox"],[role="option"],[role="tab"],[role="switch"],' +
+  '[role="checkbox"],[role="radio"],[role="combobox"],[aria-haspopup],' +
+  '[data-radix-collection-item],[tabindex],' +
+  'input,textarea,select,summary,label,[contenteditable="true"]';
+
+/**
+ * Coarse-pointer hover neutralizer. Mirrors the interactive control list
+ * WITHOUT `[tabindex]`: a focusable sheet container must keep its
+ * SHEET_MOTION_CSS transition duration while hovered by a touch tap.
+ */
+const TOUCH_RESPONSE_HOVER_SELECTOR: string =
+  'a:hover,button:hover,[role="button"]:hover,[role="menuitem"]:hover,' +
+  '[role="menuitemradio"]:hover,[role="menuitemcheckbox"]:hover,' +
+  '[role="option"]:hover,[role="tab"]:hover,[role="switch"]:hover,' +
+  '[role="checkbox"]:hover,[role="radio"]:hover,[role="combobox"]:hover,' +
+  '[aria-haspopup]:hover,[data-radix-collection-item]:hover,' +
+  'input:hover,textarea:hover,select:hover,summary:hover,label:hover,' +
+  '[contenteditable="true"]:hover';
+
+/**
+ * Touch-response CSS exported so the policy is unit-testable without a live
+ * page. Every interactive control gets `manipulation` (zero double-tap wait)
+ * while page pan/pinch, sheet motion and reply/review notification flows stay
+ * untouched.
+ */
+export const TOUCH_RESPONSE_CSS: string =
+  'html,body{overscroll-behavior-y:contain;-webkit-tap-highlight-color:transparent}' +
+  TOUCH_RESPONSE_CONTROL_SELECTOR + '{' +
+  'touch-action:manipulation;-webkit-tap-highlight-color:transparent}' +
+  '@media (hover:none){' +
+  TOUCH_RESPONSE_HOVER_SELECTOR + '{' +
+  'transition-duration:0s!important;transition-delay:0s!important}' +
+  '}' +
+  '@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}';
+
 const HOVER_FIX_JS_BODY: string =
   '(function(){try{' +
   'var STYLE_ID=\'muse-tap-css\';' +
   'if(document.getElementById(STYLE_ID)){return;}' +
-  'var CSS=\'html,body{overscroll-behavior-y:contain;' +
-  '-webkit-tap-highlight-color:transparent}\' +' +
-  '\'a,button,[role="button"],input,textarea,select,summary,[tabindex]\' +' +
-  '\'{touch-action:manipulation;-webkit-tap-highlight-color:transparent}\' +' +
-  '\'@media (hover:none){\' +' +
-  '\'a:hover,button:hover,[role="button"]:hover,input:hover,textarea:hover,\' +' +
-  '\'select:hover,summary:hover,[tabindex]:hover{\' +' +
-  '\'transition-duration:0s!important;transition-delay:0s!important}\' +' +
-  '\'}\';' +
+  'var CSS=' + JSON.stringify(TOUCH_RESPONSE_CSS + SHEET_MOTION_CSS) + ';' +
   'var inject=function(){try{' +
   'var head=document.head||document.documentElement;' +
   'if(!head){return;}' +
   'var style=document.createElement(\'style\');style.id=STYLE_ID;' +
-  'style.textContent=CSS+' + JSON.stringify(SHEET_MOTION_CSS) + ';head.appendChild(style);' +
+  'style.textContent=CSS;head.appendChild(style);' +
   '}catch(e){}};' +
   'if(document.head||document.documentElement){inject();}' +
   'else{document.addEventListener(\'DOMContentLoaded\',inject,{once:true});}' +
@@ -2500,10 +2536,10 @@ export const THEME_REPORT_JS: string = buildThemeReportJs(THEME_BRIDGE_NAME);
 
 /**
  * Instant-tap / sticky-hover CSS: `touch-action: manipulation` plus a
- * transparent tap highlight on interactive elements, with the hover
+ * transparent tap highlight on interactive controls, with the hover
  * transition neutralized under `@media (hover: none)`. Pure CSS — no
  * touchend listener and no `pointer-events: none` anywhere near the click
- * chain (see HOVER_FIX_JS_BODY).
+ * chain (see HOVER_FIX_JS_BODY / TOUCH_RESPONSE_CSS).
  */
 export const HOVER_FIX_JS: string = HOVER_FIX_JS_BODY;
 
