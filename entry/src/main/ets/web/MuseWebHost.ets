@@ -2399,6 +2399,13 @@ export struct MuseWebHost {
           .borderRadius(16)
           .margin({ top: this.topInsetVp + 8, left: 12 })
           .hitTestBehavior(HitTestMode.None)
+      } else if (!this.proxyGateReady && this.retainedNetworkDocument && this.proxyGateError.length > 0) {
+        Button('网络暂停 · 重试')
+          .height(36).fontSize(13).fontColor(getPalette(this.isDark).textPrimary)
+          .backgroundColor(getPalette(this.isDark).bgCard)
+          .margin({ top: this.topInsetVp + 8, left: 12 })
+          .accessibilityText(this.proxyGateError + '，点击重试')
+          .onClick((): void => { this.onRetryProxyGate?.(); })
       } else if (!this.proxyGateReady) {
         Column({ space: 12 }) {
           if (this.proxyGateError.length === 0) {
