@@ -122,7 +122,11 @@ export struct CapsuleBackupPanel {
 
   private toast(message: string): void {
     if (this.visible) {
-      this.getUIContext().getPromptAction().showToast({ message: message });
+      try {
+        this.getUIContext().getPromptAction().showToast({ message: message });
+      } catch (err) {
+        CoreServices.logger.warn('CapsuleBackup', 'toast failed');
+      }
     }
   }
 
@@ -130,18 +134,23 @@ export struct CapsuleBackupPanel {
     if (!this.visible) {
       return;
     }
-    const choice = await this.getUIContext().getPromptAction().showDialog({
-      title: '导入代理备份',
-      message: '恢复备份中的代理设置和 ' + backup.subscriptions.length + ' 条订阅。应用会重新启动。',
-      buttons: [
-        { text: '取消', color: this.palette().textSecondary },
-        { text: '导入', color: this.palette().accent }
-      ]
-    });
-    if (choice.index === 1 && this.visible) {
-      if (!await scheduleCapsuleRestore(context, backup)) {
-        this.toast('备份将在下次打开应用时生效。');
+    try {
+      const choice = await this.getUIContext().getPromptAction().showDialog({
+        title: '导入代理备份',
+        message: '恢复备份中的代理设置和 ' + backup.subscriptions.length + ' 条订阅。应用会重新启动。',
+        buttons: [
+          { text: '取消', color: this.palette().textSecondary },
+          { text: '导入', color: this.palette().accent }
+        ]
+      });
+      if (choice.index === 1 && this.visible) {
+        if (!await scheduleCapsuleRestore(context, backup)) {
+          this.toast('备份将在下次打开应用时生效。');
+        }
       }
+    } catch (err) {
+      CoreServices.logger.warn('CapsuleBackup', 'restore confirmation did not complete');
+      this.toast('未能打开导入确认，请重试。');
     }
   }
 

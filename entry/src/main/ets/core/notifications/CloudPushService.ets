@@ -376,11 +376,18 @@ export class CloudPushService {
   }
 
   private async requirePermission(context: common.UIAbilityContext): Promise<void> {
-    if (!await notificationManager.isNotificationEnabled()) {
-      await notificationManager.requestEnableNotification(context);
-    }
-    if (!await notificationManager.isNotificationEnabled()) {
-      throw new Error('请在系统设置中允许通知');
+    try {
+      if (!await notificationManager.isNotificationEnabled()) {
+        await notificationManager.requestEnableNotification(context);
+      }
+      if (!await notificationManager.isNotificationEnabled()) {
+        throw new Error('请在系统设置中允许通知');
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message === '请在系统设置中允许通知') {
+        throw err;
+      }
+      throw new Error('通知权限请求失败');
     }
   }
 
@@ -442,6 +449,11 @@ export class CloudPushService {
       }
       const data: CloudPushGatewayReply = JSON.parse(result.result);
       return data;
+    } catch (err) {
+      if (err instanceof CloudPushHttpError) {
+        throw err;
+      }
+      throw new Error('后台推送服务请求失败');
     } finally {
       client.destroy();
     }
@@ -501,7 +513,11 @@ export class CloudPushService {
     if (binding === null) {
       throw new Error('后台推送绑定异常，请重新打开应用');
     }
-    await pushService.unbindAppProfileId(binding.pushProfileId);
+    try {
+      await pushService.unbindAppProfileId(binding.pushProfileId);
+    } catch (err) {
+      throw new Error('华为推送解绑未完成');
+    }
     this.installedProfile = '';
     this.systemProfileId = '';
     this.lastTrackedRoute = '';
@@ -555,7 +571,12 @@ export class CloudPushService {
 
   private async registerToken(profileId: string, binding: CloudPushStoredBinding, path: string): Promise<void> {
     if (!CLOUD_SERVICES_ENABLED) { return; }
-    const token: string = await pushService.getToken();
+    let token: string;
+    try {
+      token = await pushService.getToken();
+    } catch (err) {
+      throw new Error('华为推送令牌获取失败');
+    }
     const update: CloudPushBindingUpdate = { enabled: true, token: token, previewEnabled: binding.preview };
     const status: CloudPushGatewayReply = await this.request(path, http.RequestMethod.PUT,
       binding.credential, JSON.stringify(update));

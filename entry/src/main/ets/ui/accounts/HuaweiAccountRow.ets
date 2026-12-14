@@ -72,7 +72,11 @@ export struct HuaweiAccountRow {
       this.authorized = false;
       CoreServices.logger.info('HuaweiAccount', 'authorization result code=' + code.toString());
       if (this.visible && code !== 1001502012) {
-        this.getUIContext().getPromptAction().showToast({ message: this.authorizationErrorMessage(code) });
+        try {
+          this.getUIContext().getPromptAction().showToast({ message: this.authorizationErrorMessage(code) });
+        } catch (toastError) {
+          CoreServices.logger.warn('HuaweiAccount', 'authorization error toast failed');
+        }
       }
     } finally {
       this.busy = false;
