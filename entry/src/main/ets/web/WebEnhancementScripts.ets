@@ -2063,7 +2063,7 @@ const ICON_BOOST_JS_BODY: string =
   'for(var i=0;i<ms.length;i++){' +
   'var ad=(ms[i]&&ms[i].addedNodes)||[],rm=(ms[i]&&ms[i].removedNodes)||[],j;' +
   'var owner=ms[i]&&ms[i].target;' +
-  'if(owner&&owner.closest&&owner.closest("dialog,[role=dialog]")){continue;}' +
+  'if(owner&&(owner.isContentEditable||owner.tagName==="TEXTAREA"||owner.tagName==="INPUT"||(owner.closest&&owner.closest("dialog,[role=dialog]")))){continue;}' +
   'var fromNav=!!(owner&&owner.closest&&owner.closest("nav"));' +
   'for(j=0;j<ad.length;j++){var an=ad[j];' +
   'if(an&&an.nodeType===1&&an!==ov){' +
