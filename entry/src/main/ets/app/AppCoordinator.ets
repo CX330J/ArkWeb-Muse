@@ -123,11 +123,13 @@ import { ProfileRepository } from '../profiles/ProfileRepository';
 import { SessionIsolator } from '../profiles/SessionIsolator';
 import { WebEgressGate } from '../proxy/core/WebEgressGate';
 import {
+  ClosedGateTransportAction,
   computePoolSignature,
   computeProxyGateView,
   ConfigApplyAction,
   formatBatchRefreshSummary,
   ProxyGateView,
+  resolveClosedGateTransportAction,
   resolveConfigApplyAction,
   shouldRetryEnableAfterFailure
 } from '../proxy/core/ProxyRecoveryPolicy';
@@ -2354,7 +2356,19 @@ export class AppCoordinator {
         view.errorText = '已保持阻断，请重试连接';
       }
     } else if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING || !WebEgressGate.isWaitingForRoute()) {
-      WebEgressGate.block();
+      // A live handoff (Wi-Fi -> 5G bearer switch) or an automation boot that
+      // follows an intentional DIRECT must stay PAUSED, never hard-blocked:
+      // block() clears `isWaitingForRoute()`, which used to push the host into
+      // the full-screen `正在连接代理…` mask and `setNetworkAvailable(false)` on
+      // an already-loaded page. beginHandoff() keeps the fail-closed barrier
+      // armed (zero IP leak) while preserving the loaded document.
+      if (resolveClosedGateTransportAction(this.proxySnapshot) === ClosedGateTransportAction.HANDOFF) {
+        if (!WebEgressGate.isWaitingForRoute()) {
+          WebEgressGate.beginHandoff();
+        }
+      } else {
+        WebEgressGate.block();
+      }
     }
     this.proxyGateReady = view.ready;
     this.proxyGateStatusText = view.statusText;

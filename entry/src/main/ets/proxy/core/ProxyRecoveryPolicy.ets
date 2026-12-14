@@ -89,6 +89,39 @@ export function computeProxyGateView(initialized: boolean, proxyRequired: boolea
 }
 
 /**
+ * Transport action for a CLOSED fail-closed gate.
+ *
+ * A live network handoff (or a boot that is still STARTING) must NOT hard-block
+ * the native ingress: `beginHandoff()` pauses NEW sockets behind the local
+ * loopback barrier while keeping the route barrier armed, so an already-loaded
+ * document survives the bearer switch and ArkWeb never shows the full-screen
+ * `正在连接代理…` mask. Every other closed state (ERROR without a transition,
+ * an intentional IDLE runtime that still requires a proxy, …) keeps the
+ * destructive `block()` that wipes the route and kills pending sockets.
+ */
+export enum ClosedGateTransportAction {
+  /** Pause sockets, keep the barrier armed, retain the loaded document. */
+  HANDOFF = 'handoff',
+  /** Hard block: invalidate the route and terminate pending sockets. */
+  BLOCK = 'block'
+}
+
+/**
+ * Resolve the transport action for a gate that is NOT ready.
+ *
+ * `networkTransitionPending` is the authoritative live-handoff flag (set by
+ * `beginNetworkChange()` BEFORE the snapshot publish). `STARTING` covers the
+ * automation enable that follows an intentional DIRECT network: the runtime is
+ * booting a fresh exit, so the gate must stay paused rather than hard-block.
+ */
+export function resolveClosedGateTransportAction(snapshot: ProxySnapshot): ClosedGateTransportAction {
+  if (snapshot.networkTransitionPending === true || snapshot.state === ProxyRuntimeState.STARTING) {
+    return ClosedGateTransportAction.HANDOFF;
+  }
+  return ClosedGateTransportAction.BLOCK;
+}
+
+/**
  * True ONLY for an emergency dead-node failover. Proactive latency upgrades,
  * fast upgrades, far->near promotions, auto-select and manual node switches
  * must keep live connections alive (`无感切换`), so they return false.

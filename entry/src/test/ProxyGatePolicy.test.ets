@@ -762,25 +762,26 @@ export default function proxyGatePolicyTest() {
         // Iteration 32A empirical profiling (Pura 80 API26, 5 cold-start
         // runs): mihomo's `unified-delay` reports ~270-370 ms for a 2-hop
         // landing chain, but the REAL dial + TLS wall-clock is 1.45-2.20 s.
-        // Boot therefore races a 4-way wave (1-to-1 with the persisted Top-4
-        // fast pack) with a 5.5 s per-probe budget.
-        expect(cfg.concurrency).assertEqual(4);
+        // The handoff-tuned boot races a 6-way wave with a 3.5 s per-probe
+        // budget: still ~1.3 s above the measured wall-clock, but ~2 s faster
+        // than the old 5.5 s budget on a failed wave.
+        expect(cfg.concurrency).assertEqual(6);
         expect(cfg.targetSuccesses).assertEqual(1);
         expect(cfg.graceAfterFirstMs).assertEqual(50);
-        // Wave 1 = the 4 highest-priority diverse/remembered chains; a failed
-        // wave immediately expands to the next 4.
-        expect(cfg.firstWaveSize).assertEqual(4);
-        // 5500 ms sits well above the measured 1.45-2.20 s 2-hop dial so a
+        // Wave 1 = the 6 highest-priority diverse/remembered chains; a failed
+        // wave immediately expands to the next 6.
+        expect(cfg.firstWaveSize).assertEqual(6);
+        // 3500 ms sits well above the measured 1.45-2.20 s 2-hop dial so a
         // healthy chain never 504s right before it answers (the old 1800 ms
         // budget produced 0/48 Wave-1 successes on Pura 80).
-        expect(cfg.probeTimeoutMs).assertEqual(5500);
+        expect(cfg.probeTimeoutMs).assertEqual(3500);
         expect(cfg.probeTimeoutMs > 2200).assertTrue();
       });
 
       it('hardTotalBootBudgetCapsTheWorstCaseAtTenSeconds', 0, () => {
         // The whole race (every wave, the secondary-URL pass and the FAR
         // fallback) shares one hard wall-clock deadline. 10 s allows 1-2 full
-        // 4-way waves (each 2-hop probe may legitimately take ~2 s) while a
+        // 6-way waves (each 2-hop probe may legitimately take ~2 s) while a
         // total outage still fails closed in <= 10-11 s instead of stacking
         // aborted waves into a >1 minute boot.
         expect(STARTUP_TOTAL_BUDGET_MS).assertEqual(10000);
@@ -812,8 +813,8 @@ export default function proxyGatePolicyTest() {
         expect(cfg.probeTimeoutMs).assertEqual(4500);
         // Top-24 diverse wave across every airport, not the whole 60-pool.
         expect(cfg.firstWaveSize).assertEqual(24);
-        // The manual pass is WIDER than the tight boot wave (10 vs 4 parallel
-        // probes, 24 vs 4 candidates) with a higher success target and a
+        // The manual pass is WIDER than the tight boot wave (10 vs 6 parallel
+        // probes, 24 vs 6 candidates) with a higher success target and a
         // longer settle window so its verdict is stable.
         expect(cfg.concurrency > fastBootRaceConfig(true).concurrency).assertTrue();
         expect(cfg.firstWaveSize > fastBootRaceConfig(true).firstWaveSize).assertTrue();
@@ -828,7 +829,7 @@ export default function proxyGatePolicyTest() {
         // 1.45-2.20 s even though `unified-delay` reports ~300 ms. The old
         // 1800 ms budget produced 0/48 Wave-1 successes, so BOTH paths must
         // keep budgets above the measured wall-clock.
-        expect(boot.probeTimeoutMs >= 5500).assertTrue();
+        expect(boot.probeTimeoutMs >= 3500).assertTrue();
         expect(manual.probeTimeoutMs >= 4500).assertTrue();
         // Each per-probe budget must still fit inside the whole-race cap.
         expect(boot.probeTimeoutMs < STARTUP_TOTAL_BUDGET_MS).assertTrue();

@@ -12,7 +12,7 @@ require.extensions['.ets'] = (module, filename) => {
 };
 const callbacks = {};
 const timers = new Map();
-let timerSeq = 0, nativeBlocks = 0, applied = 0, lastNativeRoute = -1, lastDirectNetwork = 0;
+let timerSeq = 0, nativeBlocks = 0, hardBlocks = 0, applied = 0, lastNativeRoute = -1, lastDirectNetwork = 0;
 let environment = { netId: 1, bearer: 1, ssid: 'fixture-wifi' };
 const originalTimeout = global.setTimeout;
 const originalClear = global.clearTimeout;
@@ -21,7 +21,14 @@ global.clearTimeout = id => timers.delete(id);
 const log = { info() {}, debug() {}, warn() {}, error() {}, fatal() {} };
 const native = {
   webEgressPort: () => 31999,
-  webEgressBlock: () => { nativeBlocks++; lastNativeRoute = -1; },
+  // `handoff === true` is the PAUSED path (beginHandoff): new sockets wait at
+  // the local ingress while existing ones are left to fail naturally. Only a
+  // no-arg/false call is the destructive hard block that wipes the route.
+  webEgressBlock: (handoff) => {
+    nativeBlocks++;
+    if (handoff !== true) { hardBlocks++; }
+    lastNativeRoute = -1;
+  },
   webEgressRoute: (port, networkId) => {
     lastNativeRoute = port;
     lastDirectNetwork = networkId;
@@ -139,6 +146,68 @@ function cellular() {
     assert.equal(lastNativeRoute, -1);
     assert.equal(WebEgressGate.open(false, 0, Number.NaN), false);
     assert.equal(lastNativeRoute, -1);
+  });
+  await test('live Wi-Fi IDLE -> cellular STARTING handoff stays paused and never hard-blocks', () => {
+    const { resolveClosedGateTransportAction, ClosedGateTransportAction } =
+      require(path.join(root, 'proxy/core/ProxyRecoveryPolicy.ets'));
+    const applyClosedGateProjection = snapshot => {
+      // Mirrors AppCoordinator.refreshGateView()'s closed-gate branch.
+      if (resolveClosedGateTransportAction(snapshot) === ClosedGateTransportAction.HANDOFF) {
+        if (!WebEgressGate.isWaitingForRoute()) { WebEgressGate.beginHandoff(); }
+      } else {
+        WebEgressGate.block();
+      }
+    };
+    // A STARTING boot (manual enable / automation) also stays paused, and the
+    // live-transition flag wins even when the runtime already reports ERROR.
+    assert.equal(resolveClosedGateTransportAction(
+      { state: ProxyRuntimeState.STARTING, networkTransitionPending: false }),
+      ClosedGateTransportAction.HANDOFF);
+    assert.equal(resolveClosedGateTransportAction(
+      { state: ProxyRuntimeState.ERROR, networkTransitionPending: true }),
+      ClosedGateTransportAction.HANDOFF);
+    // A verified proxy route is open on Wi-Fi before the switch.
+    assert.equal(WebEgressGate.open(true, 31999, 0, 'route:fixture'), true);
+    const hardBefore = hardBlocks;
+    // Raw netLost/netAvailable already armed the handoff; the runtime was
+    // intentionally IDLE on Wi-Fi (e.g. the home-router DIRECT rule).
+    applyClosedGateProjection({ state: ProxyRuntimeState.IDLE, networkTransitionPending: true });
+    assert.equal(WebEgressGate.isWaitingForRoute(), true, 'handoff must keep the barrier paused, not block()');
+    assert.equal(hardBlocks, hardBefore, 'a live handoff must not wipe the route');
+    // Automation boots the chained runtime on the new bearer: STARTING.
+    applyClosedGateProjection({ state: ProxyRuntimeState.STARTING, networkTransitionPending: true });
+    assert.equal(WebEgressGate.isWaitingForRoute(), true);
+    assert.equal(hardBlocks, hardBefore);
+    // The verified exit reopens the SAME paused route: zero hard blocks.
+    assert.equal(WebEgressGate.open(true, 31999, 0, 'route:fixture'), true);
+    assert.equal(WebEgressGate.isWaitingForRoute(), false);
+    assert.equal(hardBlocks, hardBefore);
+    // A terminal ERROR outside a transition still hard-blocks (fail closed).
+    applyClosedGateProjection({ state: ProxyRuntimeState.ERROR, networkTransitionPending: false });
+    assert.equal(hardBlocks, hardBefore + 1);
+    assert.equal(WebEgressGate.isWaitingForRoute(), false);
+    // A non-transition IDLE that still requires the proxy also hard-blocks.
+    applyClosedGateProjection({ state: ProxyRuntimeState.IDLE, networkTransitionPending: false });
+    assert.equal(hardBlocks, hardBefore + 2);
+  });
+  await test('already-loaded document is retained with zero reload on gate reopen', () => {
+    const { shouldPreserveDocumentAcrossHandoff, shouldReloadOnGateReopen } =
+      require(path.join(root, 'web/HandoffGatePolicy.ets'));
+    // A painted document behind the protected native ingress is retained.
+    const retain = shouldPreserveDocumentAcrossHandoff(true, true);
+    assert.equal(retain, true);
+    const needsReloadOnGateOpen = !retain;
+    assert.equal(needsReloadOnGateOpen, false);
+    // Reopen NEVER reloads a retained document, even if firstLoadDone was
+    // reset by a remount/aborted navigation during the handoff.
+    assert.equal(shouldReloadOnGateReopen(retain, false, needsReloadOnGateOpen), false);
+    assert.equal(shouldReloadOnGateReopen(retain, true, needsReloadOnGateOpen), false);
+    // Cold / unprotected documents keep the original reload semantics.
+    assert.equal(shouldPreserveDocumentAcrossHandoff(true, false), false);
+    assert.equal(shouldPreserveDocumentAcrossHandoff(false, true), false);
+    assert.equal(shouldReloadOnGateReopen(false, false, false), true);
+    assert.equal(shouldReloadOnGateReopen(false, true, false), false);
+    assert.equal(shouldReloadOnGateReopen(false, true, true), true);
   });
   await test('raw bearer event blocks before any debounce timer', () => {
     const events = [];

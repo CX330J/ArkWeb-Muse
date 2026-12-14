@@ -358,10 +358,12 @@ const TAG: string = 'ProxyManager';
  * Readiness probe cadence (ms) and overall cap (ms). Iteration 16B halved the
  * cadence (50 -> 25 ms); iteration 32A tightens it again (25 -> 15 ms, tries
  * 120 -> 200) so a booting controller is detected on the first poll that
- * succeeds, shaving another ~10-30 ms off every cold boot. The WALL-CLOCK cap
- * (READY_PROBE_CAP_MS) is unchanged and still bounds a frozen kernel without
- * stretching a healthy boot: the first `/version` probe fires immediately and
- * every retry sleeps one interval, so the deadline check alone decides.
+ * succeeds, shaving another ~10-30 ms off every cold boot. The handoff-speed
+ * target of 25 ms is therefore ALREADY exceeded — 15 ms is the shipped value
+ * and must never be relaxed back to 25. The WALL-CLOCK cap (READY_PROBE_CAP_MS)
+ * is unchanged and still bounds a frozen kernel without stretching a healthy
+ * boot: the first `/version` probe fires immediately and every retry sleeps
+ * one interval, so the deadline check alone decides.
  */
 const READY_PROBE_INTERVAL_MS: number = 15;
 const READY_PROBE_MAX_TRIES: number = 200;
@@ -391,24 +393,28 @@ const PORT_CONFLICT_RETRY_MS: number = 250;
  * successes — every probe 504'd just before its healthy chain answered —
  * burned the whole budget and forced every cold boot onto the single retry
  * (1/5 failed closed into a persistent `代理不可用`). Concurrency 4 / 5500 ms
- * restores 38/48 (79%+) Wave-1 success and cuts `verify` from 7.7-9.2 s to
- * ~1.5-2.5 s.
+ * restored 38/48 (79%+) Wave-1 success.
  *
- * Wave 1 races the 4 highest-priority diverse/remembered chains (1-to-1 with
- * the persisted Top-4 fast pack); if all 4 fail, Wave 2 immediately races the
- * next 4 diverse chains. ONE verified success plus the 50 ms grace opens the
- * ArkWeb gate the moment the first chain answers, and the optional 1-hop
- * attribution probe runs asynchronously afterwards.
+ * Handoff tuning: concurrency 6 / 3500 ms keeps the per-probe budget well
+ * above the measured 1.45-2.20 s 2-hop wall-clock (a ~1.3 s margin) while a
+ * wave finishes ~2 s sooner than the old 5.5 s budget, so a Wi-Fi -> cellular
+ * switch reaches a verified exit in ~1.5-2.5 s. Wave 1 races the 6
+ * highest-priority diverse/remembered chains; if all 6 fail, Wave 2
+ * immediately races the next 6 diverse chains. ONE verified success plus the
+ * 50 ms grace opens the ArkWeb gate the moment the first chain answers, and
+ * the optional 1-hop attribution probe runs asynchronously afterwards.
  */
-const STARTUP_PROBE_CONCURRENCY: number = 4;
+const STARTUP_PROBE_CONCURRENCY: number = 6;
 /**
  * Per-probe wall-clock budget (ms). MUST stay well above the measured
  * 1.45-2.20 s 2-hop dial + TLS wall-clock: `unified-delay` under-reports the
  * real cost by ~5x, and a budget near the reported ~300 ms (or the old
- * 1800 ms) 504s healthy chains right as they are about to answer. Do NOT
- * regress this to 1800 ms without new device evidence.
+ * 1800 ms) 504s healthy chains right as they are about to answer. 3500 ms
+ * keeps a ~1.3 s margin over the measured maximum while cutting ~2 s off a
+ * failed wave compared with the old 5500 ms budget. Do NOT regress this to
+ * 1800 ms without new device evidence.
  */
-const STARTUP_PROBE_TIMEOUT_MS: number = 5500;
+const STARTUP_PROBE_TIMEOUT_MS: number = 3500;
 /**
  * Pipelined boot background-verification head start (ms), Iter 40B.
  *
@@ -436,6 +442,19 @@ export const PIPELINED_BG_VERIFY_HEADSTART_MS: number = 350;
  * must therefore never trust the reported delay alone.
  */
 export const PIPELINED_SLOT0_MAX_WALL_MS: number = 3200;
+
+/**
+ * Tight per-probe budget for the PIPELINED REMEMBERED-ROUTE verification (ms).
+ *
+ * A remembered exit that survived the bearer switch answers in ~300-600 ms;
+ * a stale remembered node on a NEW cellular bearer must fail fast instead of
+ * burning the full race budget serially. 2200 ms still covers the measured
+ * 1.45-2.20 s 2-hop dial + TLS wall-clock, and it stays under
+ * `PIPELINED_SLOT0_MAX_WALL_MS`, so a healthy remembered route still passes
+ * `isPipelinedSlot0Healthy` while a dead one hands over to the parallel
+ * Wave-1 race ~3.3 s sooner than the old 5500 ms budget.
+ */
+export const PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS: number = 2200;
 
 /**
  * Iter 44C: pure wall-clock health predicate for the pipelined slot-0 probe.
@@ -468,15 +487,15 @@ const STARTUP_TARGET_SUCCESSES: number = 1;
  */
 const STARTUP_GRACE_AFTER_FIRST_MS: number = 50;
 /**
- * Wave 1 size: 4 boot candidates — the persisted Top-4 fast pack / remembered
- * route first, then the most diverse proven nodes. A failed wave immediately
- * expands to the next 4, so coverage stays complete without 12-way 2-hop dial
- * contention.
+ * Wave 1 size: 6 boot candidates — the persisted fast pack / remembered route
+ * first, then the most diverse proven nodes. A failed wave immediately
+ * expands to the next 6, so coverage stays complete without 12-way 2-hop dial
+ * contention (12-way measured 0/48 Wave-1 successes on Pura 80).
  */
-const STARTUP_WAVE_SIZE: number = 4;
+const STARTUP_WAVE_SIZE: number = 6;
 /**
  * HARD wall-clock cap for the entire verified boot race (all waves, the
- * secondary-URL pass and the FAR fallback). 10 s allows 1-2 full 4-way waves
+ * secondary-URL pass and the FAR fallback). 10 s allows 1-2 full 6-way waves
  * (each 2-hop probe may legitimately take ~2 s of wall-clock) before the
  * fail-closed cap, instead of stacking 4-5 aborted waves inside 8 s.
  */
@@ -566,8 +585,9 @@ export const COLD_BOOT_VERIFY_RETRY_BACKOFF_MS: number = 250;
 /**
  * Wall-clock cap for the single retry race (ms). The retry must fit a FULL
  * 2-hop probe: measured 1.45-2.20 s dial + TLS wall-clock while
- * `unified-delay` under-reports it as ~300 ms, so 5500 ms matches the boot
- * probe budget. Backoff + retry adds at most 5750 ms (250 + 5500) past the
+ * `unified-delay` under-reports it as ~300 ms, so 5500 ms comfortably bounds
+ * the handoff-tuned 3500 ms per-probe budget plus the local controller
+ * round-trips. Backoff + retry adds at most 5750 ms (250 + 5500) past the
  * normal fast-boot budget, while a healthy boot still succeeds on attempt #1
  * with 0 ms added overhead.
  */
@@ -6367,7 +6387,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /**
    * Boot-time exit verification: the Stage 1 fast verified boot race
-   * (concurrency 4, single primary URL, 5.5 s per-probe budget — a healthy
+   * (concurrency 6, single primary URL, 3.5 s per-probe budget — a healthy
    * 2-hop chain takes 1.45-2.20 s of real dial + TLS wall-clock even though
    * `unified-delay` reports ~300 ms — early exit once ONE candidate succeeds
    * and the 50 ms post-first-success grace elapses, all inside a 10 s
@@ -6391,11 +6411,15 @@ export class ProxyManagerImpl implements IProxyManager {
   private async verifyAndSelectInitialExit(generation: number): Promise<boolean> {
     // Defaults come from `fastBootRaceConfig(true)` (the same pure contract
     // pinned by ProxyGatePolicy.test.ets).
+    // A handoff with a remembered route probes it with the TIGHT budget: a
+    // route that survived the bearer switch answers quickly, while a stale
+    // one fails fast into the parallel Wave-1 race (no serial 3.5-5.5 s wait).
     if (this.snapshot.networkTransitionPending && this.snapshot.activeNode.length > 0) {
       const group: string = this.stickyTargetGroup.length > 0 ? this.stickyTargetGroup : this.snapshot.activeGroup;
       const epoch: number = this.networkHandoffEpoch;
       const id: number = NetworkWatcher.currentNetId();
-      const delay: number = await this.writeRoute(group, this.snapshot.activeNode, generation, epoch, id);
+      const delay: number = await this.writeRoute(group, this.snapshot.activeNode, generation, epoch, id,
+        PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS);
       if (!this.routeCurrent(generation, epoch, id)) { return false; }
       if (delay > 0) {
         this.snapshot.activeDelayMs = delay;
@@ -6442,6 +6466,10 @@ export class ProxyManagerImpl implements IProxyManager {
    * Select and freshly probe the remembered route before opening the gate.
    * Cached history orders this attempt; it never certifies a live route. A
    * missing, user-overridden or failed route falls through to the full race.
+   * The probe uses the TIGHT `PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS` budget:
+   * a route that survived the bearer switch answers in ~300-600 ms, while a
+   * stale remembered node on the new cellular bearer fails fast and hands
+   * over to the parallel Wave-1 race instead of burning ~5.5 s serially.
    * After release a gentle background check protects the initial page load.
    */
   private async tryPipelinedRememberedBoot(generation: number): Promise<boolean> {
@@ -6491,7 +6519,8 @@ export class ProxyManagerImpl implements IProxyManager {
     const epoch: number = this.networkHandoffEpoch;
     const netId: number = NetworkWatcher.currentNetId();
     const started: number = Date.now();
-    const delay: number = await this.selectVerifiedRoute(plan.targetGroup, remembered, generation, epoch, netId);
+    const delay: number = await this.selectVerifiedRoute(plan.targetGroup, remembered, generation, epoch, netId,
+      PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS);
     const wallMs: number = Date.now() - started;
     this.lastBootProbeWallMs += Math.max(0, wallMs);
     if (!this.routeCurrent(generation, epoch, netId) || !this.networkObservationSettled ||
@@ -6536,17 +6565,21 @@ export class ProxyManagerImpl implements IProxyManager {
 
   // Exercise the same local HTTP proxy as the web ingress. A fresh connection
   // avoids accidentally reusing a previous selection's pooled TLS connection.
-  private async probeWebRoute(): Promise<number> {
+  // `probeTimeoutMs` lets the pipelined remembered-route path use its tight
+  // budget while the verified race keeps the wider boot budget.
+  private async probeWebRoute(probeTimeoutMs: number = STARTUP_PROBE_TIMEOUT_MS): Promise<number> {
     const port: number = this.snapshot.mixedPort;
     if (port <= 0 || port > 65535) { return -1; }
+    const timeoutMs: number = Number.isFinite(probeTimeoutMs) && probeTimeoutMs > 0
+      ? probeTimeoutMs : STARTUP_PROBE_TIMEOUT_MS;
     const request = http.createHttp();
     const started: number = Date.now();
     try {
       const proxy: connection.HttpProxy = { host: '127.0.0.1', port: port, exclusionList: [] };
       const response = await request.request(PRIMARY_PROBE_URL, {
         method: http.RequestMethod.HEAD, usingProxy: proxy, usingCache: false,
-        header: { 'Connection': 'close' }, connectTimeout: STARTUP_PROBE_TIMEOUT_MS,
-        readTimeout: STARTUP_PROBE_TIMEOUT_MS
+        header: { 'Connection': 'close' }, connectTimeout: timeoutMs,
+        readTimeout: timeoutMs
       });
       const code: number = response.responseCode;
       return code >= 200 && code < 500 && code !== 407 && code !== 408 && code !== 429
@@ -6567,21 +6600,21 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private async writeRoute(group: string, leaf: string, generation: number, epoch: number,
-    id: number): Promise<number> {
+    id: number, probeTimeoutMs: number = STARTUP_PROBE_TIMEOUT_MS): Promise<number> {
     if (!this.routeCurrent(generation, epoch, id) || !group || !leaf || !this.snapshot.activeGroup) { return -1; }
     const writes: Array<Promise<ControlResult>> = [this.putSelection(group, leaf)];
     if (group !== this.snapshot.activeGroup) { writes.push(this.putSelection(this.snapshot.activeGroup, group)); }
     const results: Array<ControlResult> = await Promise.all(writes);
     if (results.some((v: ControlResult): boolean => !v.ok) || !this.routeCurrent(generation, epoch, id) ||
       !await this.readRoute(group, leaf) || !this.routeCurrent(generation, epoch, id)) { return -1; }
-    const delay: number = await this.probeWebRoute();
+    const delay: number = await this.probeWebRoute(probeTimeoutMs);
     if (delay <= 0 || !this.routeCurrent(generation, epoch, id) || !await this.readRoute(group, leaf) ||
       !this.routeCurrent(generation, epoch, id)) { return -1; }
     return delay;
   }
 
   private async selectVerifiedRoute(group: string, leaf: string, generation: number,
-    epoch: number, id: number): Promise<number> {
+    epoch: number, id: number, probeTimeoutMs: number = STARTUP_PROBE_TIMEOUT_MS): Promise<number> {
     if (this.routeWriting || !this.routeCurrent(generation, epoch, id)) { return -1; }
     const old: string = this.snapshot.activeNode;
     const approved: boolean = this.snapshot.verifiedExitReady === true;
@@ -6593,7 +6626,7 @@ export class ProxyManagerImpl implements IProxyManager {
         this.snapshot.verifiedExitReady = false;
         this.publish(ProxyRuntimeState.RUNNING);
       }
-      const measured: number = await this.writeRoute(group, leaf, generation, epoch, id);
+      const measured: number = await this.writeRoute(group, leaf, generation, epoch, id, probeTimeoutMs);
       if (!this.routeCurrent(generation, epoch, id)) { this.reconcileNetwork(); return -1; }
       if (measured > 0) {
         if (approved) { this.snapshot.verifiedExitReady = true; }
@@ -6602,7 +6635,8 @@ export class ProxyManagerImpl implements IProxyManager {
       if (approved) {
         const oldGroup: string = this.mode === ProxyMode.CHAINED && this.stickyTargetGroup.length > 0
           ? this.stickyTargetGroup : this.snapshot.activeGroup;
-        const restored: number = old.length > 0 ? await this.writeRoute(oldGroup, old, generation, epoch, id) : -1;
+        const restored: number = old.length > 0
+          ? await this.writeRoute(oldGroup, old, generation, epoch, id, probeTimeoutMs) : -1;
         if (!this.routeCurrent(generation, epoch, id)) { this.reconcileNetwork(); return -1; }
         if (restored > 0) {
           this.snapshot.activeDelayMs = restored;
@@ -7039,8 +7073,8 @@ export class ProxyManagerImpl implements IProxyManager {
    * `stickyHealth.selectInitialBestFast` races a bounded wave of candidates
    * with a SINGLE primary URL and a per-probe budget that covers REAL 2-hop
    * wall-clock, then resolves as soon as enough candidates are verified.
-   * Boot (`initial === true`) uses concurrency 4 / ONE verified success /
-   * 50 ms grace / 5.5 s per-probe budget inside a 10 s wall-clock cap — a
+   * Boot (`initial === true`) uses concurrency 6 / ONE verified success /
+   * 50 ms grace / 3.5 s per-probe budget inside a 10 s wall-clock cap — a
    * healthy chain answers in 1.45-2.20 s of dial + TLS wall-clock
    * (`unified-delay` reports only ~300 ms), so the gate opens ~50 ms after
    * the first real answer; the manual `"自动选优"` button uses concurrency 10 /

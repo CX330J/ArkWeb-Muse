@@ -114,6 +114,10 @@ import { StartupLoadingView } from '../ui/shell/StartupLoadingView';
 import { webview } from '@kit.ArkWeb';
 import { WebEgressGate } from '../proxy/core/WebEgressGate';
 import { HandoffNavigation } from './HandoffNavigation';
+import {
+  shouldPreserveDocumentAcrossHandoff,
+  shouldReloadOnGateReopen
+} from './HandoffGatePolicy';
 import { common } from '@kit.AbilityKit';
 import { MobileUsFingerprint, SecChBrandVersion } from '../contracts/ProfileContracts';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
@@ -206,6 +210,10 @@ const ERROR_PAGE_RAWFILE: string = 'web_error.html';
  * shared constant instead of re-declaring the literal and silently drifting.
  */
 export { NOTIFY_PAYLOAD_SENTINEL };
+// Keep the historical export surface: WebHostLogic tests import the handoff
+// predicate from this module, while its implementation stays Kit-free for the
+// Node handoff test (web/HandoffGatePolicy.ets).
+export { shouldPreserveDocumentAcrossHandoff };
 /** Stable permission JSON — built once, reused across every re-render. */
 const NOTIFY_BRIDGE_PERMISSION: string = buildNotifyBridgePermission();
 
@@ -454,12 +462,6 @@ export function shouldReloadStuckInitialLoadOnRouteSwitch(prevSwitchTick: number
     && controllerAttached
     && !firstLoadCompleted
     && isLoading;
-}
-
-/** Retain DOM only when native transport owns and can terminate every socket. */
-export function shouldPreserveDocumentAcrossHandoff(hasVisibleDocument: boolean,
-  protectedIngress: boolean): boolean {
-  return hasVisibleDocument && protectedIngress;
 }
 
 /**
@@ -941,7 +943,11 @@ export struct MuseWebHost {
       return;
     }
     if (this.proxyGateReady) {
-      if (this.retainedNetworkDocument && this.canTouchController()) {
+      // A document retained across the handoff resumes in place: never issue
+      // loadGateTarget() / reload() / refresh() for it. Capture the flag
+      // BEFORE the retained marker is cleared for the next transition.
+      const retained: boolean = this.retainedNetworkDocument;
+      if (retained && this.canTouchController()) {
         try {
           this.controller.setNetworkAvailable(true);
           appLogger.info(TAG, 'handoff resumed without reload');
@@ -955,7 +961,8 @@ export struct MuseWebHost {
       const reserved: boolean = this.hasReservedNavigation?.() === true;
       const homeRequested: boolean = this.pendingHandoffHome;
       this.pendingHandoffHome = false;
-      const shouldLoad: boolean = !this.firstLoadDone || this.needsReloadOnGateOpen;
+      const shouldLoad: boolean = shouldReloadOnGateReopen(retained, this.firstLoadDone,
+        this.needsReloadOnGateOpen);
       this.needsReloadOnGateOpen = false;
       if (!reserved && this.deferredRenderRecovery) {
         // A renderer recovery was granted while the gate was closed: it owns
@@ -989,8 +996,8 @@ export struct MuseWebHost {
     // (generation bump, no cache clear — the kill switch is not a privacy
     // boundary). The frame may never be painted outside the verified tunnel.
     this.invalidateBlankless('gate_closed', false);
-    const retain: boolean = shouldPreserveDocumentAcrossHandoff(this.navigation.hasContent,
-      WebEgressGate.isProtected());
+    const retain: boolean = shouldPreserveDocumentAcrossHandoff(
+      this.navigation.hasContent || this.firstLoadCompleted, WebEgressGate.isProtected());
     this.retainedNetworkDocument = retain;
     this.needsReloadOnGateOpen = !retain;
     if (retain) {
@@ -2389,23 +2396,22 @@ export struct MuseWebHost {
           onRetry: (): void => { this.loadGateTarget(); } })
       }
 
-      if (!this.proxyGateReady && this.retainedNetworkDocument &&
-        WebEgressGate.isWaitingForRoute() && this.proxyGateError.length === 0) {
-        Text('正在切换网络…')
-          .fontSize(13)
-          .fontColor(getPalette(this.isDark).textPrimary)
-          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-          .backgroundColor(getPalette(this.isDark).bgCard)
-          .borderRadius(16)
-          .margin({ top: this.topInsetVp + 8, left: 12 })
-          .hitTestBehavior(HitTestMode.None)
-      } else if (!this.proxyGateReady && this.retainedNetworkDocument && this.proxyGateError.length > 0) {
-        Button('网络暂停 · 重试')
-          .height(36).fontSize(13).fontColor(getPalette(this.isDark).textPrimary)
-          .backgroundColor(getPalette(this.isDark).bgCard)
-          .margin({ top: this.topInsetVp + 8, left: 12 })
-          .accessibilityText(this.proxyGateError + '，点击重试')
-          .onClick((): void => { this.onRetryProxyGate?.(); })
+      // Handoff retention (Wi-Fi <-> cellular): a loaded document stays
+      // completely visible and unobscured. The full-screen opaque
+      // StartupLoadingView({ connecting: true }) mask must NEVER render in
+      // this state — no full-screen mask at all. The only retained-mode
+      // affordance is the compact retry button when the gate carries an
+      // error. This deliberately no longer consults isWaitingForRoute():
+      // the coordinator now keeps a live handoff PAUSED (never hard-blocked).
+      if (!this.proxyGateReady && this.retainedNetworkDocument) {
+        if (this.proxyGateError.length > 0) {
+          Button('网络暂停 · 重试')
+            .height(36).fontSize(13).fontColor(getPalette(this.isDark).textPrimary)
+            .backgroundColor(getPalette(this.isDark).bgCard)
+            .margin({ top: this.topInsetVp + 8, left: 12 })
+            .accessibilityText(this.proxyGateError + '，点击重试')
+            .onClick((): void => { this.onRetryProxyGate?.(); })
+        }
       } else if (!this.proxyGateReady) {
         Column({ space: 12 }) {
           if (this.proxyGateError.length === 0) {

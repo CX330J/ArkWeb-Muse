@@ -876,6 +876,9 @@ export struct AccountTabView {
         CapsuleBackupPanel({
           isDark: this.isDark,
           additionalSettings: (): void => { this.cloudPushPanel(); },
+          // Exit path: one @StorageLink boolean write only. The panel's
+          // aboutToDisappear does no disk I/O, so the first frame of the
+          // 160 ms END-edge slide is never blocked (no frozen-then-vanish).
           onBack: (): void => { this.generalSettingsOpen = false; }
         })
         .transition(capsuleSettingsTransition())
