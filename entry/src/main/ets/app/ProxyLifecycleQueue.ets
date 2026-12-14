@@ -126,7 +126,18 @@ function transitionErrorText(err: Object | null | undefined): string {
   if (err instanceof Error) {
     return err.message;
   }
-  return JSON.stringify(err);
+  if (err === null || err === undefined) {
+    return 'unknown transition error';
+  }
+  // A native/Kit callback may throw a cyclic object. Error formatting is on
+  // the queue's settlement path, so it must never throw and strand callers.
+  try {
+    const serialized: string = JSON.stringify(err);
+    return serialized !== undefined && serialized.length > 0
+      ? serialized : 'unknown transition error';
+  } catch (serializeErr) {
+    return 'unserializable transition error';
+  }
 }
 
 function alwaysIdle(): boolean {
@@ -349,7 +360,9 @@ export class ProxyLifecycleQueue {
     let retries: number = 0;
     while (true) {
       await this.waitForManagerIdle();
-      if (this.disposed) { return proxyTransitionSuperseded(); }
+      if (this.disposed) {
+        return proxyTransitionSuperseded();
+      }
       // Re-check AFTER the idle wait: a newer same-lane intent may have
       // arrived while this one was waiting. Skipping here is what makes a
       // rapid ON→OFF→ON burst collapse to ONE kernel call (latest-wins).
