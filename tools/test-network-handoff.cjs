@@ -57,7 +57,7 @@ const kit = {
   '@kit.NetworkKit': { connection, http: { RequestMethod: { GET: 'GET' } } },
   '@kit.ConnectivityKit': { wifiManager: {
     getLinkedInfoSync: () => ({ ssid: environment.ssid }),
-    on() {}, off() {}
+    on(name, callback) { callbacks[name] = callback; }, off() {}
   } },
   '@kit.PerformanceAnalysisKit': { hilog: log },
   '@kit.CoreFileKit': { fileIo: { OpenMode: {} } },
@@ -251,6 +251,43 @@ function cellular() {
     NetworkWatcher.stop();
     flush();
     assert.equal(policies, 0);
+  });
+  await test('queued stale callbacks cannot steal the current timer or rearm after restart', () => {
+    let published = 0;
+    NetworkWatcher.start(() => published++);
+    const oldWifi = callbacks.wifiConnectionChange;
+    cellular();
+    const oldTimer = [...timers.values()][0];
+    callbacks.netCapabilitiesChange({});
+    oldTimer.callback();
+    assert.equal(published, 0);
+    NetworkWatcher.stop();
+    assert.equal(timers.size, 0);
+    NetworkWatcher.start(() => published++);
+    oldWifi(0);
+    oldTimer.callback();
+    assert.equal(timers.size, 0);
+    assert.equal(published, 0);
+  });
+  await test('manual refresh consumes SSID retry and coalesces reentrant refresh', () => {
+    let published = 0;
+    NetworkWatcher.start(() => { if (++published === 1) NetworkWatcher.refreshNow(); });
+    environment.ssid = '';
+    callbacks.netAvailable({});
+    flush();
+    const retry = [...timers.values()][0];
+    assert.equal(retry.delay, 600);
+    NetworkWatcher.refreshNow();
+    environment.ssid = 'fixture-new';
+    retry.callback();
+    assert.equal(published, 1);
+    assert.equal(timers.size, 0);
+  });
+  await test('stopping inside the raw barrier prevents stale scheduling', () => {
+    NetworkWatcher.start(() => assert.fail('stale publish'), () => NetworkWatcher.stop());
+    cellular();
+    NetworkWatcher.refreshNow();
+    assert.equal(timers.size, 0);
   });
   await test('manager native cut precedes snapshot publication', async () => {
     const manager = await managerFixture();
