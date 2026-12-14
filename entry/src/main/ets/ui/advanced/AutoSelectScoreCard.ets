@@ -157,9 +157,9 @@ export struct AutoSelectScoreCard {
         }
         .width('100%')
       } else {
-        Text('延迟 ' + normalizeAutoSelectScoreWeights(this.weights).latency.toString()
-          + ' · 成功率 ' + normalizeAutoSelectScoreWeights(this.weights).success.toString()
-          + ' · 抖动 ' + normalizeAutoSelectScoreWeights(this.weights).jitter.toString())
+        Text('延迟 ' + this.adoptedWeights.latency.toString()
+          + ' · 成功率 ' + this.adoptedWeights.success.toString()
+          + ' · 抖动 ' + this.adoptedWeights.jitter.toString())
           .fontSize(FONT_CAPTION)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .maxLines(1)

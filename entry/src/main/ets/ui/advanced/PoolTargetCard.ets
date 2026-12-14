@@ -18,13 +18,20 @@ export struct PoolTargetCard {
   onSave: (count: number) => void = () => {};
   @State private draftCount: number = 10;
   @State private expanded: boolean = false;
+  private normalizedTarget: number = 10;
 
   aboutToAppear(): void {
     this.syncTarget();
   }
 
   private syncTarget(): void {
-    this.draftCount = normalizePoolTargetCount(this.targetCount);
+    const next: number = normalizePoolTargetCount(this.targetCount);
+    if (this.normalizedTarget !== next) {
+      this.normalizedTarget = next;
+    }
+    if (this.draftCount !== next) {
+      this.draftCount = next;
+    }
   }
 
   private updateCount(value: string): void {
@@ -41,7 +48,7 @@ export struct PoolTargetCard {
           .fontSize(FONT_SECTION)
           .fontWeight(WEIGHT_SEMI)
           .fontColor(ProxyUiColors.text(this.darkMode))
-        Text('目标 ' + normalizePoolTargetCount(this.targetCount).toString() + ' 个')
+        Text('目标 ' + this.normalizedTarget.toString() + ' 个')
           .fontSize(FONT_CAPTION)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .layoutWeight(1)

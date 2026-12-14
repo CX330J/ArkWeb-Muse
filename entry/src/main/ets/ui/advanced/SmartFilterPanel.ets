@@ -233,19 +233,27 @@ export struct SmartFilterPanel {
   }
 
   private onAutoSilentScreenPropChanged(): void {
-    this.autoSilentScreenOn = this.autoSilentScreen;
+    if (this.autoSilentScreenOn !== this.autoSilentScreen) {
+      this.autoSilentScreenOn = this.autoSilentScreen;
+    }
   }
 
   private onMultiVerifyPropChanged(): void {
-    this.multiVerifyOn = this.enableMultiVerify;
+    if (this.multiVerifyOn !== this.enableMultiVerify) {
+      this.multiVerifyOn = this.enableMultiVerify;
+    }
   }
 
   private onScoringPropChanged(): void {
-    this.scoringOn = this.enableScoring;
+    if (this.scoringOn !== this.enableScoring) {
+      this.scoringOn = this.enableScoring;
+    }
   }
 
   private onAdvancedRulesPropChanged(): void {
-    this.advancedRulesOn = this.enableAdvancedRules;
+    if (this.advancedRulesOn !== this.enableAdvancedRules) {
+      this.advancedRulesOn = this.enableAdvancedRules;
+    }
   }
 
   private syncFromConfig(config: NodeFilterConfig): void {
