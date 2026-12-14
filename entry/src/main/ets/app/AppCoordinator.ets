@@ -2135,8 +2135,12 @@ export class AppCoordinator {
     this.lastExitNetworkKey = this.networkEnv.networkKey;
     try {
       const prefs: IPreferencesStore = CoreServices.prefs;
-      await prefs.putString(LAST_PROXY_MODE, rawMode);
-      await prefs.putString(LAST_PROXY_NETWORK_KEY, this.lastExitNetworkKey);
+      // Both keys are independent non-durable mirrors; issuing them in the
+      // same tick lets PreferencesStore coalesce them into one disk flush.
+      await Promise.all([
+        prefs.putString(LAST_PROXY_MODE, rawMode),
+        prefs.putString(LAST_PROXY_NETWORK_KEY, this.lastExitNetworkKey)
+      ]);
     } catch (err) {
       CoreServices.logger.warn(TAG, 'persist last proxy mode failed');
     }
@@ -6666,8 +6670,11 @@ export class AppCoordinator {
     this.edgePillSide = side === 'left' ? 'left' : 'right';
     this.edgePillYRatio = this.clampEdgePillYRatio(yRatio);
     try {
-      await CoreServices.prefs.putString(EDGE_PILL_SIDE, this.edgePillSide);
-      await CoreServices.prefs.putNumber(EDGE_PILL_Y_RATIO, this.edgePillYRatio);
+      // Same-tick burst: both capsule keys ride one coalesced preferences flush.
+      await Promise.all([
+        CoreServices.prefs.putString(EDGE_PILL_SIDE, this.edgePillSide),
+        CoreServices.prefs.putNumber(EDGE_PILL_Y_RATIO, this.edgePillYRatio)
+      ]);
     } catch (err) {
       CoreServices.logger.warn(TAG, 'persistEdgePillPosition failed');
     }
@@ -7111,6 +7118,24 @@ export class AppCoordinator {
       this.downloadCoordinator = null;
     }
     this.listeners.splice(0, this.listeners.length);
+    // Drop large retained payloads so a still-referenced coordinator (closing
+    // page or late async callback) cannot pin profiles/scripts/nodes.
+    this.profiles = [];
+    this.documentStartScripts = [];
+    this.pendingStorageRestoreScript = '';
+    this.scriptByteReport = null;
+    this.subscriptions = [];
+    this.enabledSubscriptionIds = [];
+    this.nodes = [];
+    this.lastLoadedNodesRef = null;
+    this.lastMeasuredDelays = null;
+    this.purityEntries = [];
+    this.screeningTopNodes = [];
+    this.screeningReport = null;
+    this.chainedEligibleNames = [];
+    this.pendingNotificationRoute = null;
+    this.pendingCloudDeliveryId = '';
+    this.notificationNavigationHost = null;
   }
 
   // --------------------------------------------------------------------------

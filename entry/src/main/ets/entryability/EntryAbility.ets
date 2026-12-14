@@ -280,7 +280,9 @@ export default class EntryAbility extends UIAbility {
         return;
       }
       appLogger.info(TAG, 'loadContent ok');
-      if (windowClass === null) {
+      // A stage destroyed or replaced before the async callback settles must
+      // never re-apply chrome or republish metrics for a dead window.
+      if (windowClass === null || this.mainWindow !== windowClass) {
         return;
       }
       this.contentLoaded = true;
@@ -364,6 +366,10 @@ export default class EntryAbility extends UIAbility {
     this.detachWindowListeners();
     this.mainWindow = null;
     this.contentLoaded = false;
+    // A destroyed stage cannot keep a stale keyboard height alive across a
+    // restore; the next stage starts from the closed-keyboard baseline.
+    this.publishedImeHeightVp = 0;
+    AppStorage.setOrCreate(IME_HEIGHT_VP, 0);
     appLogger.info(TAG, 'ability onWindowStageDestroy');
   }
 
@@ -374,7 +380,13 @@ export default class EntryAbility extends UIAbility {
       } catch (err) {
         appLogger.warn(TAG, 'Push Kit token callback cleanup failed');
       }
+      this.pushTokenSubscribed = false;
     }
+    // Defensive teardown: onWindowStageDestroy normally runs first, but an
+    // ability destroyed without it must not retain window listeners/window.
+    this.detachWindowListeners();
+    this.mainWindow = null;
+    this.contentLoaded = false;
     // Iter 42B: the REAL ability exit tears down the process-shared
     // coordinator (proxy manager listeners, traffic timer, emitter handlers,
     // background keeper) and resets the singleton, so a recreated ability

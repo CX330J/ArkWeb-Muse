@@ -653,10 +653,14 @@ export class ProxySettingsStore {
     this.cached.autoSwitchCooldownSec = cooldown;
     this.cached.autoSwitchEnabled = autoSwitchEnabled;
     this.cached.chainAdvanced.switchCooldownSeconds = cooldown;
-    await this.putNumber(KEY_AUTO_PROBE_INTERVAL_SEC, probe);
-    await this.putNumber(KEY_AUTO_SWITCH_COOLDOWN_SEC, cooldown);
-    await this.putBoolean(KEY_AUTO_SWITCH_ENABLED, autoSwitchEnabled);
-    await this.putString(KEY_CHAIN_ADVANCED, JSON.stringify(this.cached.chainAdvanced));
+    // All four keys are non-durable mirrors; one same-tick burst lets the
+    // preferences facade coalesce them into a single disk flush.
+    await Promise.all([
+      this.putNumber(KEY_AUTO_PROBE_INTERVAL_SEC, probe),
+      this.putNumber(KEY_AUTO_SWITCH_COOLDOWN_SEC, cooldown),
+      this.putBoolean(KEY_AUTO_SWITCH_ENABLED, autoSwitchEnabled),
+      this.putString(KEY_CHAIN_ADVANCED, JSON.stringify(this.cached.chainAdvanced))
+    ]);
   }
 
   /** Current auto schedule (in-memory mirror, never null). */
@@ -670,14 +674,16 @@ export class ProxySettingsStore {
   }
 
   async savePorts(mixedPort: number, controllerPort: number): Promise<void> {
+    const writes: Array<Promise<void>> = [];
     if (mixedPort > 0) {
       this.cached.mixedPort = mixedPort;
-      await this.putNumber(KEY_MIXED_PORT, mixedPort);
+      writes.push(this.putNumber(KEY_MIXED_PORT, mixedPort));
     }
     if (controllerPort > 0) {
       this.cached.controllerPort = controllerPort;
-      await this.putNumber(KEY_CONTROLLER_PORT, controllerPort);
+      writes.push(this.putNumber(KEY_CONTROLLER_PORT, controllerPort));
     }
+    await Promise.all(writes);
   }
 
   // --------------------------------------------------------------------------
