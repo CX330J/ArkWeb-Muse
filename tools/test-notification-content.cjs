@@ -22,7 +22,10 @@ Module._load = function (name, parent, isMain) {
   return originalLoad.call(this, name, parent, isMain);
 };
 const root = path.resolve(__dirname, '../entry/src/main/ets');
-const { WEB_NOTIFICATION_BRIDGE_JS: script } = require(path.join(root, 'web/WebEnhancementScripts.ets'));
+const {
+  WEB_NOTIFICATION_BRIDGE_JS: script,
+  WEB_NOTIFICATION_BRIDGE_ERROR_LIMIT: bridgeErrorLimit
+} = require(path.join(root, 'web/WebEnhancementScripts.ets'));
 const models = require(path.join(root, 'core/notifications/NotificationModels.ets'));
 let passed = 0;
 async function test(name, body) {
@@ -505,6 +508,51 @@ if (require.main === module) (async () => {
     assert.equal(gate.allowPayload('', payload({ profileId: 'p2', agentName: '其他账号' }), 1500), true);
     gate.reset();
     assert.equal(gate.allowPayload('', payload(), 1600), true);
+  });
+  await test('bridge delivery failures increment a bounded numeric counter without content', () => {
+    const ok = fixture();
+    new ok.win.Notification('Muse', { body: 'ok' });
+    assert.equal(ok.emitted.length, 1);
+    assert.equal(ok.win.__museNotifyBridgeErrors, undefined);
+
+    const f = fixture();
+    let payloadAttempts = 0;
+    let legacyAttempts = 0;
+    f.win.museNotifyBridge.notifyPayload = () => {
+      payloadAttempts++;
+      throw new Error('native bridge rejected');
+    };
+    f.win.museNotifyBridge.notify = () => {
+      legacyAttempts++;
+      throw new Error('legacy bridge rejected');
+    };
+    new f.win.Notification('Private title', { body: 'Private body' });
+    assert.equal(payloadAttempts, 1);
+    assert.equal(legacyAttempts, 1);
+    assert.equal(f.win.__museNotifyBridgeErrors, 2);
+    assert.equal(typeof f.win.__museNotifyBridgeErrors, 'number');
+    assert.equal(bridgeErrorLimit, 1000);
+    for (let i = 0; i < 700; i++) {
+      new f.win.Notification('Private title', { body: 'Private body' });
+    }
+    assert.equal(f.win.__museNotifyBridgeErrors, bridgeErrorLimit);
+    assert.equal(typeof f.win.__museNotifyBridgeErrors, 'number');
+
+    // Legacy fallback succeeds after notifyPayload fails: one caught error.
+    const legacy = fixture();
+    legacy.win.museNotifyBridge.notifyPayload = () => {
+      throw new Error('native bridge rejected');
+    };
+    const legacyEmitted = [];
+    legacy.win.museNotifyBridge.notify = (title, body, tag) => {
+      legacyEmitted.push({ title, body, tag });
+    };
+    new legacy.win.Notification('Fallback title', { body: 'Fallback body' });
+    assert.equal(legacy.win.__museNotifyBridgeErrors, 1);
+    assert.equal(legacyEmitted.length, 1);
+    assert.equal(legacyEmitted[0].body, 'Fallback body');
+    // The counter is strictly numeric and never contains page content.
+    assert.equal(typeof legacy.win.__museNotifyBridgeErrors, 'number');
   });
   console.log('Notification content: ' + passed + ' tests passed.');
 })().catch(error => {

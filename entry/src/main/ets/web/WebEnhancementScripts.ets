@@ -348,6 +348,11 @@ export const WEB_NOTIFICATION_DOM_PREVIEW_WALK: number = 12;
 export const WEB_NOTIFICATION_TITLE_MAX_CHARS: number = 48;
 /** Max chars of a task name embedded in a notification title. */
 export const WEB_NOTIFICATION_TASK_TITLE_MAX_CHARS: number = 36;
+/**
+ * Upper bound of the in-page `window.__museNotifyBridgeErrors` counter.
+ * Only a bounded number is kept; notification content/PII is never logged.
+ */
+export const WEB_NOTIFICATION_BRIDGE_ERROR_LIMIT: number = 1000;
 
 /**
  * `window.Notification` → native HarmonyOS notification bridge.
@@ -430,6 +435,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var DOM_PREVIEW_WALK=' + WEB_NOTIFICATION_DOM_PREVIEW_WALK.toString() + ';' +
   'var TITLE_MAX_CHARS=' + WEB_NOTIFICATION_TITLE_MAX_CHARS.toString() + ';' +
   'var TASK_TITLE_MAX_CHARS=' + WEB_NOTIFICATION_TASK_TITLE_MAX_CHARS.toString() + ';' +
+  'var MAX_BRIDGE_ERRORS=' + WEB_NOTIFICATION_BRIDGE_ERROR_LIMIT.toString() + ';' +
   // Readable text only: strings are whitespace-collapsed and clamped; arrays
   // of content blocks ([{type:"text",text:"..."}]) are joined; nested objects
   // are probed in a fixed priority order. Numbers/booleans are never treated
@@ -568,10 +574,18 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'return "";' +
   '}catch(e){return "";}};' +
   WEB_UNREAD_REPLY_HELPERS +
-  'var post=function(payload){try{' +
-  'if(hasFn("notifyPayload")){try{bridge.notifyPayload(JSON.stringify(payload));return;}catch(e){}}' +
-  'if(hasFn("notify")){bridge.notify(safeText(payload.title),safeText(payload.body),safeText(payload.tag));}' +
+  // Bounded numeric bridge-error counter: failures are observable without
+  // ever logging notification titles/bodies or any other page content.
+  'var recordBridgeError=function(){try{' +
+  'var count=Number(window.__museNotifyBridgeErrors);' +
+  'if(!isFinite(count)||count<0){count=0;}' +
+  'count=Math.floor(count)+1;' +
+  'window.__museNotifyBridgeErrors=count>MAX_BRIDGE_ERRORS?MAX_BRIDGE_ERRORS:count;' +
   '}catch(e){}};' +
+  'var post=function(payload){try{' +
+  'if(hasFn("notifyPayload")){try{bridge.notifyPayload(JSON.stringify(payload));return;}catch(e){recordBridgeError();}}' +
+  'if(hasFn("notify")){try{bridge.notify(safeText(payload.title),safeText(payload.body),safeText(payload.tag));}catch(e){recordBridgeError();}}' +
+  '}catch(e){recordBridgeError();}};' +
   'var inferWebNotificationKind=function(rawKind,data,title,tag){' +
   'if(rawKind==="chat"||rawKind==="task"||rawKind==="approval"||rawKind==="system"){return rawKind;}' +
   'if(rawKind==="review"||rawKind==="permission"){return "approval";}' +
