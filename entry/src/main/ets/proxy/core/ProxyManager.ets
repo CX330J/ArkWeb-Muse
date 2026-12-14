@@ -7639,6 +7639,16 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
+   * Releases rebuildable in-memory proxy caches under system memory pressure.
+   * Persisted settings, cookies, the live kernel and the active route are
+   * untouched; only diagnostic log history and latency ranking samples shrink.
+   */
+  trimMemoryCaches(): void {
+    ProxyDiagnostics.trimForMemoryPressure();
+    this.validatedPool.trimForMemoryPressure();
+  }
+
+  /**
    * Foreground/background cadence hook. Preserve a pending earlier deadline
    * and maintenance progress so repeated app switching cannot starve checks.
    * The next completed check adopts the current foreground/background cadence.

@@ -6998,6 +6998,9 @@ export class AppCoordinator {
       return;
     }
     appLogger.info(TAG, 'memory trim ' + plan.levelName);
+    if (plan.trimUiCaches) {
+      this.proxyManager.trimMemoryCaches();
+    }
     if (plan.trimFingerprintCache) {
       // Rebuildable LRU of document-start scripts — profiles and UA untouched.
       resetFingerprintScriptCache();

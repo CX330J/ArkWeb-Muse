@@ -192,11 +192,34 @@ struct Index {
     this.coordinator.setHubVisible(this.hubVisible);
   }
 
+  private sameWebLoadState(a: WebLoadState, b: WebLoadState): boolean {
+    return a.currentUrl === b.currentUrl && a.title === b.title &&
+      a.progress === b.progress && a.isLoading === b.isLoading &&
+      a.canGoBack === b.canGoBack && a.canGoForward === b.canGoForward &&
+      a.hasError === b.hasError && a.errorDescription === b.errorDescription;
+  }
+
+  /** Skips no-op web-state publications so Index/ControlHub avoid redraws. */
+  private applyWebLoadState(next: WebLoadState): void {
+    if (this.sameWebLoadState(this.webLoadState, next)) {
+      return;
+    }
+    this.webLoadState = next;
+  }
+
   private onNotificationOpen(): void {
-    this.sdkTokensVisible = false;
-    this.hubVisible = false;
-    this.fpVisible = false;
-    this.subVisible = false;
+    if (this.sdkTokensVisible) {
+      this.sdkTokensVisible = false;
+    }
+    if (this.hubVisible) {
+      this.hubVisible = false;
+    }
+    if (this.fpVisible) {
+      this.fpVisible = false;
+    }
+    if (this.subVisible) {
+      this.subVisible = false;
+    }
     if (this.overlayOpen) {
       this.closeOverlayTick++;
     }
@@ -224,9 +247,13 @@ struct Index {
   private onUiChanged(): void {
     if (this.ui.webMountKey !== this.lastWebMountKey) {
       this.lastWebMountKey = this.ui.webMountKey;
-      this.sdkTokensVisible = false;
+      if (this.sdkTokensVisible) {
+        this.sdkTokensVisible = false;
+      }
       this.closeOverlayTick = this.closeOverlayTick + 1;
-      this.overlayOpen = false;
+      if (this.overlayOpen) {
+        this.overlayOpen = false;
+      }
       this.webSheetOpen = false;
     }
   }
@@ -288,12 +315,12 @@ struct Index {
   }
 
   @Builder
-  private webHostBuilder() {
+  private webHostBuilder(selfTestBar: boolean) {
     Column() {
       // Shown ONLY over `resource://rawfile/fp_selftest.html`. The bar
       // consumes the status-bar inset itself, so the host below receives
       // topInsetVp 0 and never draws a second spacer.
-      if (this.selfTestBarVisible()) {
+      if (selfTestBar) {
         if (this.topInsetVp > 0) {
           Row()
             .width('100%')
@@ -307,13 +334,13 @@ struct Index {
         MuseWebHostPanel({
           ui: this.ui,
           isDark: this.isDark,
-          topInsetVp: this.selfTestBarVisible() ? 0 : this.topInsetVp,
+          topInsetVp: selfTestBar ? 0 : this.topInsetVp,
           bottomInsetVp: this.bottomInsetVp,
           navCommandTick: this.navTick,
           pendingNavCommand: this.pendingNav,
           closeOverlayTick: this.closeOverlayTick,
           coordinator: this.coordinator,
-          onLoadStateChange: (state: WebLoadState): void => { this.webLoadState = state; },
+          onLoadStateChange: (state: WebLoadState): void => { this.applyWebLoadState(state); },
           onWebSheetChange: (open: boolean): void => { this.webSheetOpen = open; },
           onOverlayChange: (open: boolean): void => { this.overlayOpen = open; },
           // Gate overlay "代理设置" jumps straight to the Control Hub PROXY tab.
@@ -420,7 +447,7 @@ struct Index {
   build() {
     Stack({ alignContent: Alignment.TopEnd }) {
       if (this.ui.initialized) {
-        this.webHostBuilder()
+        this.webHostBuilder(this.selfTestBarVisible())
       } else if (shouldShowInitRecovery(this.ui.initialized, this.ui.proxyGateError)) {
         // P1-APP-14: a failed bootstrap (HUKS / storage / kernel) must never
         // leave an endless spinner. Show the concrete redacted error and a
