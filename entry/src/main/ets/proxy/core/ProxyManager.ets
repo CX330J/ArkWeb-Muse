@@ -3434,6 +3434,10 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     this.busy = true;
     this.selectionRevision++;
+    if (this.lastError === SELECTION_BUSY_ERROR) {
+      this.lastError = '';
+      this.snapshot.lastError = '';
+    }
     const selectionEpoch: number = this.networkHandoffEpoch;
     const selectionId: number = NetworkWatcher.currentNetId();
     let selectionGeneration: number = this.lifecycleGeneration;
@@ -7206,6 +7210,8 @@ export class ProxyManagerImpl implements IProxyManager {
       // The fail-closed ArkWeb gate opens the moment the VERIFIED 2-hop chain
       // is selected. Cold boot must not wait for the optional 1-hop
       // attribution probe (up to probeTimeoutMs), so it runs afterwards.
+      this.lastError = '';
+      this.snapshot.lastError = '';
       this.publish(ProxyRuntimeState.RUNNING, true);
       this.persistStickyState(true);
       if (this.mode === ProxyMode.CHAINED) {
@@ -7243,6 +7249,11 @@ export class ProxyManagerImpl implements IProxyManager {
       // fail-closed ERROR right after startup).
       if (generation === this.lifecycleGeneration) {
         this.autoSelecting = false;
+        if (this.lastError === SELECTION_BUSY_ERROR) {
+          this.lastError = '';
+          this.snapshot.lastError = '';
+          this.publish(this.state);
+        }
       }
       // A pool change / automation evaluation that arrived while this race
       // owned the kernel was deferred onto `pendingPoolChanged` /
@@ -7749,7 +7760,8 @@ export class ProxyManagerImpl implements IProxyManager {
    * OUT_OF_POOL_TIMEOUT_ERROR) are never silently dropped.
    */
   private clearFailoverExhaustedError(): void {
-    if (this.lastError === FAILOVER_EXHAUSTED_ERROR) {
+    if (this.lastError === FAILOVER_EXHAUSTED_ERROR ||
+      this.lastError === SELECTION_BUSY_ERROR) {
       this.lastError = '';
       this.snapshot.lastError = '';
     }
