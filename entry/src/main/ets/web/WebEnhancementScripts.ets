@@ -728,7 +728,8 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '}catch(e){}};deliver(0);' +
   '}catch(e){}};' +
   'var scheduleTitleCheck=function(){try{' +
-  'if(titleTimer){clearTimeout(titleTimer);}' +
+  // Observe the latest title once per window without timer churn or starvation.
+  'if(titleTimer){return;}' +
   'titleTimer=setTimeout(function(){titleTimer=0;checkTitle();},800);' +
   '}catch(e){}};' +
   'var titleObserver=null;var headObserver=null;' +

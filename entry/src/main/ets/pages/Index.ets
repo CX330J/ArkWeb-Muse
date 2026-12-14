@@ -133,6 +133,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.coordinator.setHubVisible(false);
     if (this.unsubscribe !== null) {
       this.unsubscribe();
       this.unsubscribe = null;

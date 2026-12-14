@@ -230,6 +230,12 @@ export class NetworkWatcher {
     // A manual refresh publishes immediately; a pending SSID stabilization
     // retry would only duplicate that, so drop it.
     NetworkWatcher.cancelSsidRetry();
+    if (NetworkWatcher.debounceTimer !== 0) {
+      clearTimeout(NetworkWatcher.debounceTimer);
+      NetworkWatcher.debounceTimer = 0;
+    }
+    NetworkWatcher.pendingGeneration++;
+    NetworkWatcher.burstAt = 0;
     NetworkWatcher.evaluateAndNotify(true);
   }
 
