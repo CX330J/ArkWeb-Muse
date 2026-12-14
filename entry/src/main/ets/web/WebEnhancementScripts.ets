@@ -143,6 +143,8 @@ export const THEME_BRIDGE_NAME: string = 'museThemeBridge';
 
 const THEME_REPORT_TEMPLATE: string =
   '(function(){try{var BRIDGE=\'__MUSE_BRIDGE__\';' +
+  'if(window.__museThemeReportInstalled){return;}' +
+  'window.__museThemeReportInstalled=true;' +
   'var media=window.matchMedia(\'(prefers-color-scheme: dark)\');' +
   'var readBg=function(){try{var el=document.body||document.documentElement;' +
   'if(!el){return \'\';}var bg=window.getComputedStyle(el).backgroundColor;' +
@@ -365,6 +367,7 @@ const HOVER_FIX_JS_BODY: string =
   'var inject=function(){try{' +
   'var head=document.head||document.documentElement;' +
   'if(!head){return;}' +
+  'if(document.getElementById&&document.getElementById(STYLE_ID)){return;}' +
   'var style=document.createElement(\'style\');style.id=STYLE_ID;' +
   'style.textContent=CSS;head.appendChild(style);' +
   '}catch(e){}};' +
@@ -464,6 +467,8 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'if(!/(^|\\.)muse\\.ai$/.test(host)){return;}' +
   'var bridge=window.museNotifyBridge;' +
   'if(!bridge){return;}' +
+  'if(window.__museNotifyBridgeInstalled){return;}' +
+  'window.__museNotifyBridgeInstalled=true;' +
   'var hasFn=function(name){try{return typeof bridge[name]==="function";}catch(e){return false;}};' +
   'var safeText=function(v){return(v===undefined||v===null)?"":String(v);};' +
   'var isEnabled=function(){try{return hasFn("isEnabled")?bridge.isEnabled()===true:true;}catch(e){return true;}};' +
@@ -802,6 +807,8 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'if(headObserver){try{headObserver.disconnect();}catch(e){}headObserver=null;}' +
   'observedHead=head;' +
   'headObserver=new MutationObserver(function(records){try{' +
+  'var head=document.head||document.documentElement;' +
+  'if(head!==observedHead){bindTitleObserver();bindHeadObserver();scheduleTitleCheck();return;}' +
   'var relevant=false;records=records||[];' +
   'for(var i=0;i<records.length&&!relevant;i++){' +
   'var rec=records[i];' +
@@ -810,6 +817,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'bindTitleObserver();bindHeadObserver();scheduleTitleCheck();' +
   '}catch(e){}});' +
   'headObserver.observe(head,{childList:true});' +
+  'if(document.documentElement&&document.documentElement!==head){headObserver.observe(document.documentElement,{childList:true});}' +
   '}catch(e){}};' +
   'var installTitleObserver=function(){try{' +
   'lastTitle=safeText(document.title).replace(/^\\s+|\\s+$/g,"");' +
@@ -1568,6 +1576,8 @@ const ICON_BOOST_JS_BODY: string =
   '}catch(e){return false;}};' +
   'var resetNavSvg=function(svg){try{' +
   'if(!svg||!svg.style||svg.__museNavSvgReset){return false;}' +
+  // A queued node may have been detached by SPA navigation before the rAF.
+  'if(svg.isConnected===false){return true;}' +
   'if(!navSvgReady(svg)){return false;}' +
   'svg.__museNavSvgReset=1;' +
   // ONE synchronous display-list record on the freshly replaced page node.
@@ -1594,7 +1604,7 @@ const ICON_BOOST_JS_BODY: string =
   'nraf=requestAnimationFrame(flushNavQueue);' +
   '}catch(e){try{flushNavQueue();}catch(e2){}}};' +
   'var queueNavSvg=function(svg){try{' +
-  'if(!svg||!svg.style||svg.__museNavSvgFixed){return;}' +
+  'if(!svg||!svg.style||svg.__museNavSvgFixed||svg.isConnected===false){return;}' +
   'svg.__museNavSvgFixed=1;' +
   'if(nq.indexOf(svg)>=0){return;}' +
   'nq.push(svg);' +
@@ -1641,7 +1651,7 @@ const ICON_BOOST_JS_BODY: string =
   'var hideOverlay=function(){try{' +
   'if(ft){clearTimeout(ft);ft=0;}' +
   'if(ov&&ov.parentNode){ov.parentNode.removeChild(ov);}' +
-  'ov=null;ovSlots=null;ovHydration=false;' +
+  'ov=null;ovSlots=null;ovHydration=false;hImgs=null;hRects=null;hSlots=null;hNav=null;' +
   '}catch(e){}};' +
   'var disarm=function(){try{' +
   // Iteration 50: permanent disarm also ends the hydration hold (timers +
@@ -1652,7 +1662,7 @@ const ICON_BOOST_JS_BODY: string =
   // Iteration 49D: drop any pending coalesced non-nav check on disarm.
   'if(holdTimer){clearTimeout(holdTimer);holdTimer=0;}' +
   'if(mo){try{mo.disconnect();}catch(e){}mo=null;}' +
-  'armed=false;shots=null;' +
+  'armed=false;shots=null;nq=[];' +
   'try{window.' + NAV_HOLD_SHOTS_WINDOW_KEY + '=0;}catch(e){}' +
   '}catch(e){}};' +
   'var findIcons=function(){try{' +
