@@ -540,13 +540,6 @@ export struct EdgeControlPill {
   /** Live horizontal drag offset from the docked edge (vp). */
   @State private dragDxVp: number = 0;
   @State private dragging: boolean = false;
-  /**
-   * Docked handle width used by the horizontal center / edge-snap math (vp).
-   * The capsule's own width animates between the handle and the summary row,
-   * so a live measure would poison the drag distance — the handle width is
-   * the stable reference in both states.
-   */
-  @State private pillWidthVp: number = PILL_WIDTH_VP;
   /** False = 34vp ringed-badge handle, true = content-hugging summary pill. */
   @State private expanded: boolean = false;
 
@@ -867,7 +860,7 @@ export struct EdgeControlPill {
           .height(PILL_SUBTITLE_DOT_VP)
           .fill(pillRingColor(this.proxyState, this.proxyMode,
             this.verifiedExitReady, this.networkTransitionPending))
-        Text(pillModeSubtitle(this.proxyMode))
+        Text(this.currentModeSubtitle())
           .fontSize(FONT_CAPTION)
           .lineHeight(14)
           .fontColor(this.palette().textSecondary)
@@ -981,10 +974,10 @@ export struct EdgeControlPill {
     .accessibilityText(this.expanded
       ? '控制悬浮条已展开，当前 ' +
         formatPillLabel(this.activeProfileBadge, this.activeProfileName, this.isIncognito) +
-        '，' + pillModeSubtitle(this.proxyMode) + '，再次点击打开控制中枢'
+        '，' + this.currentModeSubtitle() + '，再次点击打开控制中枢'
       : '控制悬浮条，当前 ' +
         formatPillLabel(this.activeProfileBadge, this.activeProfileName, this.isIncognito) +
-        '，' + pillModeSubtitle(this.proxyMode) + '，点击展开')
+        '，' + this.currentModeSubtitle() + '，点击展开')
     .gesture(
       PanGesture({ direction: PanDirection.All, distance: PILL_PAN_DISTANCE_VP })
         .onActionStart((event: GestureEvent) => {
@@ -994,7 +987,6 @@ export struct EdgeControlPill {
           this.dragging = true;
           // The drag math always uses the 34vp handle width, so the snap
           // distance is identical whether the capsule is open or closed.
-          this.pillWidthVp = PILL_WIDTH_VP;
           // Start from the VISIBLE top. While the IME lift is active the
           // rendered pill sits above `fabTopVp`; rebasing keeps the capsule
           // glued to the finger with zero dead zone and zero animation lag.
@@ -1013,7 +1005,7 @@ export struct EdgeControlPill {
             ? Math.max(0, Math.min(travel, event.offsetX)) : Math.min(0, Math.max(-travel, event.offsetX));
         })
         .onActionEnd((event: GestureEvent) => {
-          const width: number = this.pillWidthVp > 0 ? this.pillWidthVp : PILL_WIDTH_VP;
+          const width: number = PILL_WIDTH_VP;
           const baseCenterX: number = this.dragStartSide === PILL_SIDE_LEFT
             ? width / 2 : this.screenWidthVp - width / 2;
           const nextSide: string = snapPillSide(baseCenterX + event.offsetX, this.screenWidthVp);

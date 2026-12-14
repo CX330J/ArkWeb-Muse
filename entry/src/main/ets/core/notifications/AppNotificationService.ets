@@ -57,6 +57,10 @@ const MAX_NOTIFICATION_ID: number = 2147483647;
 const ERROR_NOTIFICATION_DISABLED: number = 1600004;
 /** System error: a notification dialog box is already displayed. */
 const ERROR_DIALOG_ALREADY_SHOWN: number = 1600013;
+/** Hard cap on tracked notification ids kept per profile bucket. */
+const MAX_TRACKED_IDS_PER_PROFILE: number = 256;
+/** Hard cap on session-id alias keys kept for close()/tag cancellation. */
+const MAX_TRACKED_SESSION_KEYS: number = 256;
 
 export class AppNotificationService {
   /** In-memory guard so a denial is never re-prompted this session. */
@@ -363,6 +367,7 @@ export class AppNotificationService {
       if (ids !== undefined) {
         const index: number = ids.indexOf(id);
         if (index >= 0) { ids.splice(index, 1); }
+        if (ids.length === 0) { this.trackedIds.delete(profileId); }
       }
     }
     await this.clearBadgeWhenEmpty((): boolean => true);
@@ -371,10 +376,32 @@ export class AppNotificationService {
   private trackSessionId(key: string, id: number): void {
     let ids: Array<number> | undefined = this.sessionIds.get(key);
     if (ids === undefined) {
+      if (this.sessionIds.size >= MAX_TRACKED_SESSION_KEYS) {
+        this.evictOldestSessionKey();
+      }
       ids = [];
       this.sessionIds.set(key, ids);
     }
-    if (ids.indexOf(id) < 0) { ids.push(id); }
+    if (ids.indexOf(id) >= 0) {
+      return;
+    }
+    if (ids.length >= MAX_TRACKED_IDS_PER_PROFILE) {
+      ids.shift();
+    }
+    ids.push(id);
+  }
+
+  /** Drops the oldest session alias key once the map reaches its cap. */
+  private evictOldestSessionKey(): void {
+    let oldestKey: string = '';
+    this.sessionIds.forEach((value: Array<number>, key: string): void => {
+      if (oldestKey.length === 0) {
+        oldestKey = key;
+      }
+    });
+    if (oldestKey.length > 0) {
+      this.sessionIds.delete(oldestKey);
+    }
   }
 
   /** System-owned routing survives process recreation and keeps offscreen chats unread. */
@@ -549,9 +576,13 @@ export class AppNotificationService {
       ids = [];
       this.trackedIds.set(profileId, ids);
     }
-    if (ids.indexOf(id) < 0) {
-      ids.push(id);
+    if (ids.indexOf(id) >= 0) {
+      return;
     }
+    if (ids.length >= MAX_TRACKED_IDS_PER_PROFILE) {
+      ids.shift();
+    }
+    ids.push(id);
   }
 
   private errCode(err: Object | null | undefined): number {

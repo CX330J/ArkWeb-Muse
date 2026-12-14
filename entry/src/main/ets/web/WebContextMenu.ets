@@ -301,7 +301,7 @@ export struct WebContextMenuView {
   /** When true, an unavailable proxy refuses the save (fail closed). */
   @Prop proxyRequired: boolean = false;
   /** Menu rows built once per input change instead of twice per build(). */
-  private cachedItems: Array<ContextMenuItem> = [];
+  @State private cachedItems: Array<ContextMenuItem> = [];
   /** Live result handle from OnContextMenuShowEvent.result. */
   menuResult: WebContextMenuResult | null = null;
   /** Host callbacks (navigation + toasts). */
@@ -339,11 +339,13 @@ export struct WebContextMenuView {
 
   /** Close exactly once per interaction — never leave ArkWeb frozen. */
   private closeMenu(): void {
-    if (this.menuResult === null) {
+    const result: WebContextMenuResult | null = this.menuResult;
+    if (result === null) {
       return;
     }
+    this.menuResult = null;
     try {
-      this.menuResult.closeContextMenu();
+      result.closeContextMenu();
     } catch (err) {
       appLogger.warn(TAG, 'closeContextMenu failed: ' + describeCatchError(err));
     }

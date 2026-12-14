@@ -235,6 +235,9 @@ export struct DownloadConfirmDialog {
   private stateListener: Callback<emitter.GenericEventData<number>> | null = null;
 
   aboutToAppear(): void {
+    // Idempotent registration: never stack duplicate listeners if the same
+    // dialog instance re-appears without a matching disappear.
+    this.detachListeners();
     // Reset on open (B3): a fresh dialog never inherits a previous download.
     this.resetLocalState();
     // A small file can finish before ArkUI mounts the dialog.
@@ -287,6 +290,11 @@ export struct DownloadConfirmDialog {
 
   aboutToDisappear(): void {
     // B4: unregister with the SAME references (not fresh arrow functions).
+    this.detachListeners();
+    this.resetLocalState();
+  }
+
+  private detachListeners(): void {
     if (this.progressListener !== null) {
       emitter.off<number>(DOWNLOAD_PROGRESS_EVENT_ID, this.progressListener);
       this.progressListener = null;
@@ -295,7 +303,6 @@ export struct DownloadConfirmDialog {
       emitter.off<number>(DOWNLOAD_STATE_EVENT_ID, this.stateListener);
       this.stateListener = null;
     }
-    this.resetLocalState();
   }
 
   private resetLocalState(): void {
@@ -487,6 +494,8 @@ export class WebDownloadCoordinator {
         item.start(this.currentTempPath);
       } catch (err) {
         CoreServices.logger.error(TAG, 'onBeforeDownload failed: ' + describeCatchError(err));
+        this.deleteTempQuietly();
+        this.clearSession();
         this.postState(DOWNLOAD_STATE_FAILED);
       }
     });
