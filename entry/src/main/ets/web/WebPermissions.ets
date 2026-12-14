@@ -92,6 +92,105 @@ export function normalizeOriginKey(origin: string): string {
   return key;
 }
 
+const TRUSTED_PERMISSION_SCHEME_PREFIX: string = 'https://';
+const TRUSTED_PERMISSION_HOST: string = 'muse.ai';
+
+/** Strict DNS-label validation for a lowercased Muse host. */
+function isValidTrustedPermissionHost(host: string): boolean {
+  if (host.length === 0 || host.length > 253) {
+    return false;
+  }
+  const labels: Array<string> = host.split('.');
+  if (labels.length < 2) {
+    return false;
+  }
+  for (const label of labels) {
+    if (label.length === 0 || label.length > 63) {
+      return false;
+    }
+    for (let i = 0; i < label.length; i++) {
+      const code: number = label.charCodeAt(i);
+      const isLower: boolean = code >= 97 && code <= 122;
+      const isDigit: boolean = code >= 48 && code <= 57;
+      const isHyphen: boolean = code === 45;
+      if (!isLower && !isDigit && !isHyphen) {
+        return false;
+      }
+    }
+    if (label.startsWith('-') || label.endsWith('-')) {
+      return false;
+    }
+  }
+  return host === TRUSTED_PERMISSION_HOST || host.endsWith('.' + TRUSTED_PERMISSION_HOST);
+}
+
+/** Valid TCP port (1..65535) in decimal digits. */
+function isValidPermissionPort(port: string): boolean {
+  if (port.length === 0 || port.length > 5) {
+    return false;
+  }
+  let value: number = 0;
+  for (let i = 0; i < port.length; i++) {
+    const code: number = port.charCodeAt(i);
+    if (code < 48 || code > 57) {
+      return false;
+    }
+    value = value * 10 + (code - 48);
+  }
+  return value >= 1 && value <= 65535;
+}
+
+/**
+ * Strictly validates a web permission origin and returns its canonical
+ * allowlist key, or '' when the value is not a bare HTTPS Muse origin.
+ *
+ * Fail-closed: rejects non-HTTPS schemes, third-party/lookalike hosts, paths,
+ * queries, fragments, userinfo, backslashes, whitespace/control characters,
+ * malformed hosts and invalid ports. Only `https://muse.ai` and its valid
+ * subdomains (optionally with an explicit numeric port) survive.
+ */
+export function normalizeTrustedPermissionOrigin(origin: string): string {
+  const key: string = normalizeOriginKey(origin);
+  if (!key.startsWith(TRUSTED_PERMISSION_SCHEME_PREFIX)) {
+    return '';
+  }
+  const authority: string = key.substring(TRUSTED_PERMISSION_SCHEME_PREFIX.length);
+  if (authority.length === 0) {
+    return '';
+  }
+  for (let i = 0; i < authority.length; i++) {
+    const code: number = authority.charCodeAt(i);
+    if (code <= 32 || code === 127) {
+      return '';
+    }
+  }
+  if (authority.indexOf('/') >= 0 || authority.indexOf('?') >= 0 || authority.indexOf('#') >= 0 ||
+    authority.indexOf('@') >= 0 || authority.indexOf('\\') >= 0) {
+    return '';
+  }
+  let host: string = authority;
+  const colon: number = authority.indexOf(':');
+  if (colon >= 0) {
+    if (authority.indexOf(':', colon + 1) >= 0) {
+      return '';
+    }
+    const port: string = authority.substring(colon + 1);
+    if (!isValidPermissionPort(port)) {
+      return '';
+    }
+    host = authority.substring(0, colon);
+  }
+  if (!isValidTrustedPermissionHost(host)) {
+    return '';
+  }
+  return key;
+}
+
+/** True only for a bare HTTPS origin under muse.ai. */
+export function isTrustedPermissionOrigin(origin: string): boolean {
+  return normalizeTrustedPermissionOrigin(origin).length > 0;
+}
+
 /** Human-readable label for the consent dialog message. */
 function describeWebPermissions(perms: Array<Permissions>): string {
   const hasCamera: boolean = perms.includes(PERM_CAMERA);
@@ -142,21 +241,26 @@ export class WebPermissionCoordinator {
 
   /** Whether `permission` was previously approved for `origin` this session. */
   isOriginGranted(origin: string, permission: string): boolean {
-    const key: string = normalizeOriginKey(origin);
-    if (key.length === 0) {
-      return false;
-    }
-    const perms: Set<string> | undefined = this.grantedOrigins.get(key);
+    const perms: Set<string> | undefined = this.trustedGrantSet(origin);
     if (perms === undefined) {
       return false;
     }
     return perms.has(permission);
   }
 
-  /** Records an explicit user approval for exactly one origin. */
+  /** Records an explicit user approval for exactly one trusted origin. */
   grantForOrigin(origin: string, permissions: Array<Permissions>): void {
-    const key: string = normalizeOriginKey(origin);
+    const key: string = normalizeTrustedPermissionOrigin(origin);
     if (key.length === 0 || permissions.length === 0) {
+      return;
+    }
+    const allowed: Array<Permissions> = [];
+    for (const perm of permissions) {
+      if (perm === PERM_CAMERA || perm === PERM_MICROPHONE) {
+        allowed.push(perm);
+      }
+    }
+    if (allowed.length === 0) {
       return;
     }
     let perms: Set<string> | undefined = this.grantedOrigins.get(key);
@@ -164,7 +268,7 @@ export class WebPermissionCoordinator {
       perms = new Set<string>();
       this.grantedOrigins.set(key, perms);
     }
-    for (const perm of permissions) {
+    for (const perm of allowed) {
       perms.add(perm);
     }
   }
@@ -188,14 +292,14 @@ export class WebPermissionCoordinator {
     uiContext: UIContext): Promise<void> {
     try {
       const resources: Array<string> = event.request.getAccessibleResource();
-      const origin: string = event.request.getOrigin();
+      const origin: string = normalizeTrustedPermissionOrigin(event.request.getOrigin());
       // P1-5: NEVER grant the raw accessible-resource list. Only the two
       // capture resources this coordinator gates may ride on a grant; a
       // mixed request carrying e.g. TYPE_PROTECTED_MEDIA_ID is reduced to
       // its capture subset (or denied when nothing grantable remains).
       const grantable: Array<string> = filterGrantableWebResources(resources);
-      const wanted: Array<Permissions> = mapWebResourcesToOhosPermissions(resources);
-      if (wanted.length === 0 || grantable.length === 0) {
+      const wanted: Array<Permissions> = mapWebResourcesToOhosPermissions(grantable);
+      if (origin.length === 0 || wanted.length === 0 || grantable.length === 0) {
         WebPermissionCoordinator.denyQuietly(event);
         return;
       }
@@ -257,12 +361,17 @@ export class WebPermissionCoordinator {
     }
   }
 
-  private hasAll(origin: string, wanted: Array<Permissions>): boolean {
-    const key: string = normalizeOriginKey(origin);
+  /** Trusted-origin grant set for `origin`, or undefined when untrusted/ungranted. */
+  private trustedGrantSet(origin: string): Set<string> | undefined {
+    const key: string = normalizeTrustedPermissionOrigin(origin);
     if (key.length === 0) {
-      return false;
+      return undefined;
     }
-    const perms: Set<string> | undefined = this.grantedOrigins.get(key);
+    return this.grantedOrigins.get(key);
+  }
+
+  private hasAll(origin: string, wanted: Array<Permissions>): boolean {
+    const perms: Set<string> | undefined = this.trustedGrantSet(origin);
     if (perms === undefined) {
       return false;
     }

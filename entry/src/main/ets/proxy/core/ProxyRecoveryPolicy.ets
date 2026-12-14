@@ -351,11 +351,11 @@ export function resetRouteProjection(snapshot: ProxySnapshot): void {
  * A zero/negative total counts as failure (nothing was refreshed).
  */
 export function formatBatchRefreshSummary(succeeded: number, total: number): string {
-  if (total > 0 && succeeded >= total) {
+  if (!(total > 0) || !(succeeded > 0)) {
+    return '订阅刷新失败';
+  }
+  if (succeeded >= total) {
     return '已刷新全部 ' + total.toString() + ' 个订阅';
   }
-  if (succeeded > 0 && total > 0) {
-    return '已刷新 ' + succeeded.toString() + '/' + total.toString() + ' 个订阅';
-  }
-  return '订阅刷新失败';
+  return '已刷新 ' + succeeded.toString() + '/' + total.toString() + ' 个订阅';
 }

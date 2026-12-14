@@ -62,8 +62,12 @@ const ACTION_VIEW_DATA: string = 'ohos.want.action.viewData';
 /** Canonical browsable entity (UIAbilityContext.d.ts:258). */
 const ENTITY_BROWSABLE: string = 'entity.system.browsable';
 
-/** Schemes that may load inside the <Web> component. */
-const WEB_SCHEMES: Array<string> = ['http:', 'https:', 'resource:', 'about:', 'blob:', 'data:'];
+/**
+ * Schemes that may load inside the <Web> component. `javascript:`, `file:`
+ * and `data:` are deliberately absent: top-level navigations to them are
+ * refused by both routers below.
+ */
+const WEB_SCHEMES: Array<string> = ['http:', 'https:', 'resource:', 'about:', 'blob:'];
 
 /** System app schemes. */
 const MAILTO: string = 'mailto:';
@@ -153,8 +157,8 @@ function cleanTarget(raw: string): string {
  * Rules:
  * - http/https on an in-app host (or subdomain) → ALLOW_IN_WEB
  * - http/https elsewhere → OPEN_EXTERNAL_WANT (system browser handles it)
- * - resource:/about:blank/blob:/data: → ALLOW_IN_WEB
- * - javascript: (and any other unknown scheme) → BLOCK_UNSAFE
+ * - resource:/about:blank/blob: → ALLOW_IN_WEB
+ * - javascript:, file:, data: (and any other unknown scheme) → BLOCK_UNSAFE
  * - mailto: → OPEN_EXTERNAL_WANT, tel: → DIAL_PHONE, sms: → OPEN_EXTERNAL_WANT
  */
 export function evaluateUrlNavigation(rawUrl: string, inAppHosts: Array<string>): SchemeDecision {
@@ -199,21 +203,13 @@ export function evaluateUrlNavigation(rawUrl: string, inAppHosts: Array<string>)
     return smsDecision;
   }
 
-  // Unsafe / unknown schemes are blocked outright (javascript:, vbscript:, ...).
+  // Unsafe / unknown schemes are blocked outright (javascript:, file:, data:,
+  // vbscript:, ...).
   if (scheme.length === 0 || WEB_SCHEMES.indexOf(scheme) < 0) {
     const blocked: SchemeDecision = {
       action: SchemeActionKind.BLOCK_UNSAFE, url: trimmed, target: '', reason: 'scheme-blocked'
     };
     return blocked;
-  }
-
-  // data: URLs are renderable inside the web view but must never be handed
-  // to the system as top-level external links.
-  if (scheme === 'data:') {
-    const dataDecision: SchemeDecision = {
-      action: SchemeActionKind.ALLOW_IN_WEB, url: trimmed, target: '', reason: 'data-inline'
-    };
-    return dataDecision;
   }
 
   // about: / blob: / resource: stay in the web view.
@@ -257,10 +253,10 @@ export function evaluateUrlNavigation(rawUrl: string, inAppHosts: Array<string>)
  * observed blank screen with `ERR_ABORTED (-3)`.
  *
  * Rules:
- * - http/https/resource/about/blob/data → ALLOW_IN_WEB (never abort)
+ * - http/https/resource/about/blob → ALLOW_IN_WEB (never abort)
  * - mailto/sms → OPEN_EXTERNAL_WANT, tel → DIAL_PHONE
  * - known third-party app schemes (weixin:, alipays:, ...) → OPEN_EXTERNAL_WANT
- * - javascript:/vbscript:/anything else → BLOCK_UNSAFE
+ * - javascript:/file:/data:/vbscript:/anything else → BLOCK_UNSAFE
  */
 export function evaluateWebViewLoadIntercept(rawUrl: string): SchemeDecision {
   const trimmed: string = rawUrl.trim();
@@ -327,6 +323,20 @@ export function evaluateWebViewLoadIntercept(rawUrl: string): SchemeDecision {
 }
 
 /**
+ * Defensive allowlist for URLs handed to `startAbility`: only web links,
+ * mailto/sms and the known third-party app schemes may leave the app. Any
+ * `javascript:`, `file:`, `data:` or unknown scheme is refused even if a
+ * caller hands dispatchExternalScheme a hand-built decision.
+ */
+export function isAllowedExternalDispatchUrl(rawUrl: string): boolean {
+  const scheme: string = extractScheme(rawUrl);
+  if (scheme === 'http:' || scheme === 'https:' || scheme === MAILTO || scheme === SMS) {
+    return true;
+  }
+  return EXTERNAL_APP_SCHEMES.indexOf(scheme) >= 0;
+}
+
+/**
  * Dispatch a non-web decision to the system (`call.makeCall` for tel:,
  * implicit-view startAbility for external URLs / mailto / sms). Returns
  * true when the hand-off was accepted. Never throws — dispatch failures
@@ -340,6 +350,9 @@ export async function dispatchExternalScheme(
     return await dialPhoneNumber(context, decision);
   }
   if (decision.action === SchemeActionKind.OPEN_EXTERNAL_WANT) {
+    if (!isAllowedExternalDispatchUrl(decision.url)) {
+      return false;
+    }
     try {
       const want: Want = new Want();
       want.action = ACTION_VIEW_DATA;

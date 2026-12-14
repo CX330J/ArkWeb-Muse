@@ -222,13 +222,13 @@ export default function webHostLogicTest() {
         expect(decision.action).assertEqual(SchemeActionKind.BLOCK_UNSAFE);
       });
 
-      it('aboutBlankAndDataAllowedInWeb', 0, () => {
+      it('aboutBlankAllowedAndDataBlockedInWeb', 0, () => {
         const about: SchemeDecision =
           evaluateUrlNavigation('about:blank', DEFAULT_IN_APP_HOSTS);
         expect(about.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
         const data: SchemeDecision =
           evaluateUrlNavigation('data:text/html,hello', DEFAULT_IN_APP_HOSTS);
-        expect(data.action).assertEqual(SchemeActionKind.ALLOW_IN_WEB);
+        expect(data.action).assertEqual(SchemeActionKind.BLOCK_UNSAFE);
       });
 
       it('blobAndResourceAllowedInWeb', 0, () => {

@@ -674,7 +674,10 @@ export struct WebOAuthSheet {
             // target in this sheet's web so the initiating page is released.
             event.handler.setWebController(null);
             const target: string = event.targetUrl;
-            if (this.proxyGateReady && target.length > 0 && (!this.stayInApp || !this.handleLoadIntercept(target))) {
+            const decision: SchemeDecision = evaluateWebViewLoadIntercept(target);
+            if (this.proxyGateReady && target.length > 0 &&
+              decision.action !== SchemeActionKind.BLOCK_UNSAFE &&
+              (!this.stayInApp || !this.handleLoadIntercept(target))) {
               try {
                 this.popupController.loadUrl(target);
               } catch (err) {

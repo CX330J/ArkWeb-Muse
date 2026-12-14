@@ -727,9 +727,10 @@ const PROXY_GATE_INTERNAL_SCHEMES: Array<string> = [
  * (case-insensitive, trimmed) must be aborted so ArkWeb cannot open a
  * socket outside the proxy tunnel and leak the real IP. Local/internal
  * schemes (`resource://`, `about:`, `data:`, `blob:`, `file://` rawfile)
- * never touch the network and stay allowed — this is what keeps
- * `$rawfile('fp_selftest.html')`, `about:blank` and inline data pages
- * working while the gate is closed.
+ * never touch the network and stay allowed here — this is what keeps
+ * `$rawfile('fp_selftest.html')`, `about:blank` and inline data subresources
+ * working while the gate is closed. Top-level `data:` / `file:`
+ * navigations are still refused afterwards by `evaluateWebViewLoadIntercept`.
  *
  * Non-web schemes (tel:/mailto:/javascript:/...) return false here and are
  * classified afterwards by `evaluateWebViewLoadIntercept`
@@ -813,10 +814,40 @@ function isDigitsOnly(value: string): boolean {
   return true;
 }
 
+/** Strict DNS-label validation for a lowercased host under muse.ai. */
+function isValidMuseHost(host: string): boolean {
+  if (host.length === 0 || host.length > 253) {
+    return false;
+  }
+  if (host !== 'muse.ai' && !host.endsWith('.muse.ai')) {
+    return false;
+  }
+  const labels: Array<string> = host.split('.');
+  for (const label of labels) {
+    if (label.length === 0 || label.length > 63) {
+      return false;
+    }
+    for (let i = 0; i < label.length; i++) {
+      const code: number = label.charCodeAt(i);
+      const isLower: boolean = code >= 97 && code <= 122;
+      const isDigit: boolean = code >= 48 && code <= 57;
+      const isHyphen: boolean = code === 45;
+      if (!isLower && !isDigit && !isHyphen) {
+        return false;
+      }
+    }
+    if (label.startsWith('-') || label.endsWith('-')) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * True for `https://muse.ai` and any HTTPS subdomain (www/app/auth/...).
  * Rejects plain HTTP, lookalike domains (muse.ai.evil.com, notmuse.ai),
- * embedded userinfo, malformed ports and every non-web scheme.
+ * embedded userinfo, malformed ports, malformed hosts and every non-web
+ * scheme.
  */
 export function isMuseOrigin(rawUrl: string): boolean {
   const trimmed: string = rawUrl.trim().toLowerCase();
@@ -848,7 +879,7 @@ export function isMuseOrigin(rawUrl: string): boolean {
     }
     authority = authority.substring(0, portColon);
   }
-  return authority === 'muse.ai' || authority.endsWith('.muse.ai');
+  return isValidMuseHost(authority);
 }
 
 /** Idempotency marker for the injected scroll-smoothness style element. */

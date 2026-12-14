@@ -514,7 +514,6 @@ export class ProxySettingsStore {
       snap.autoSwitchEnabled = prefs.getBoolean(KEY_AUTO_SWITCH_ENABLED, true);
       // Keep the two cooldown representations coherent even on first load.
       snap.chainAdvanced.switchCooldownSeconds = snap.autoSwitchCooldownSec;
-      snap.nodeFilter = defaultNodeFilter();
       snap.automation = parseAutomation(this.parseJson(prefs.getString(KEY_NETWORK_AUTOMATION, '')));
       snap.groupSelections = this.parseGroupSelections(prefs.getString(KEY_GROUP_SELECTIONS, '[]'));
       snap.pendingPreferredNode =
@@ -576,8 +575,7 @@ export class ProxySettingsStore {
   /** Persist group selections. */
   async saveGroupSelections(selections: Array<GroupSelectionEntry>): Promise<void> {
     this.cached.groupSelections = selections;
-    const arr: Array<GroupSelectionEntry> = selections;
-    await this.putString(KEY_GROUP_SELECTIONS, JSON.stringify(arr));
+    await this.putString(KEY_GROUP_SELECTIONS, JSON.stringify(selections));
   }
 
   /** Record one group selection (upsert by group name). */

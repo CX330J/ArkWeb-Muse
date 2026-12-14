@@ -836,25 +836,31 @@ export struct MuseWebHost {
     const scope: NotificationHostScope = new NotificationHostScope(this.profileId, this.hostMountKey);
     this.notificationScope = scope;
     this.notifyBridge.onNotify = (title: string, body: string, tag: string): void => {
-      if (!this.disposed && this.onWebNotificationCallback) {
+      if (this.isTrustedBridgePage() && this.onWebNotificationCallback) {
         this.onWebNotificationCallback(title, body, tag, scope);
       }
     };
     this.notifyBridge.onCancel = (tag: string): void => {
-      if (!this.disposed && this.onWebNotificationCancel) {
+      if (this.isTrustedBridgePage() && this.onWebNotificationCancel) {
         this.onWebNotificationCancel(tag, scope);
       }
     };
     this.notifyBridge.onSheetChange = (open: boolean): void => {
-      if (!this.disposed && isMuseOrigin(this.currentUrlSafe())) {
+      if (this.isTrustedBridgePage()) {
         this.onWebSheetChange?.(open);
       }
     };
     this.notifyBridge.isEnabledProvider = (): boolean => {
-      return !this.disposed && (this.isNotificationEnabledProvider ? this.isNotificationEnabledProvider() : true);
+      if (!this.isTrustedBridgePage()) {
+        return false;
+      }
+      return this.isNotificationEnabledProvider ? this.isNotificationEnabledProvider() : true;
     };
     this.notifyBridge.isForegroundProvider = (): boolean => {
-      return this.disposed || (this.isAppForegroundProvider ? this.isAppForegroundProvider() : true);
+      if (!this.isTrustedBridgePage()) {
+        return false;
+      }
+      return this.isAppForegroundProvider ? this.isAppForegroundProvider() : true;
     };
     // Iter 39: the initial isDark value is not a theme transition.
     this.themeSeen = true;
@@ -1104,6 +1110,17 @@ export struct MuseWebHost {
    */
   private canTouchController(): boolean {
     return isControllerCallable(this.disposed, this.controllerAttached);
+  }
+
+  /**
+   * Defensive bridge gate. The ArkWeb `javaScriptProxy.permission` JSON is
+   * the primary origin restriction, but every native bridge callback also
+   * verifies that the live document is still an HTTPS Muse origin before
+   * touching notification or sheet state. Fails closed when disposed,
+   * detached, or showing about:blank / an error page / a third-party origin.
+   */
+  private isTrustedBridgePage(): boolean {
+    return !this.disposed && isMuseOrigin(this.currentUrlSafe());
   }
 
   /**
@@ -1683,7 +1700,7 @@ export struct MuseWebHost {
     this.notifyBridge.onCancel = (tag: string): void => {};
     this.notifyBridge.onSheetChange = (open: boolean): void => {};
     this.notifyBridge.isEnabledProvider = (): boolean => false;
-    this.notifyBridge.isForegroundProvider = (): boolean => true;
+    this.notifyBridge.isForegroundProvider = (): boolean => false;
     this.notifyBridge.onNotificationInputIntent = (): void => {};
     this.notifyBridge.notificationKeyboardDeferred = (): boolean => false;
     // Iter 39: a detached host's generation must never enable a frame later.
@@ -1974,8 +1991,14 @@ export struct MuseWebHost {
               return;
             }
             this.controllerAttached = true;
-            this.notifyBridge.onNotificationInputIntent = (): void => { this.notificationKeyboardDeferred = false; };
-            this.notifyBridge.notificationKeyboardDeferred = (): boolean => this.notificationKeyboardDeferred;
+            this.notifyBridge.onNotificationInputIntent = (): void => {
+              if (this.isTrustedBridgePage()) {
+                this.notificationKeyboardDeferred = false;
+              }
+            };
+            this.notifyBridge.notificationKeyboardDeferred = (): boolean => {
+              return this.isTrustedBridgePage() && this.notificationKeyboardDeferred;
+            };
             try {
               // A foreground transition can precede the notification Want.
               this.controller.setSoftKeyboardBehaviorMode(
@@ -2052,8 +2075,9 @@ export struct MuseWebHost {
               // FAIL-CLOSED PROXY GATE (checked FIRST, before any routing):
               // while the proxy is not confirmed, abort every http(s)
               // navigation so ArkWeb can never open a direct socket outside
-              // the proxy tunnel. Local resource:/about:/data:/blob: pages
-              // still load so the fingerprint self-test keeps working.
+              // the proxy tunnel. Local resource:/about:/blob: pages still
+              // load so the fingerprint self-test keeps working; top-level
+              // data: navigations are refused by evaluateWebViewLoadIntercept.
               if (shouldBlockUrlForProxyGate(requestUrl, this.proxyGateReady)) {
                 return true;
               }
