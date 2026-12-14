@@ -38,6 +38,7 @@ function host(attached = true) {
   instance.frameBooster = { dispose() {} };
   instance.anrTimerId = -1; instance.reloadTimerId = -1;
   instance.clearPostGatePrewarmTimer = () => {};
+  instance.stopFrameRateBoost = () => { instance.boostStopped = true; };
   return instance;
 }
 (async () => {
