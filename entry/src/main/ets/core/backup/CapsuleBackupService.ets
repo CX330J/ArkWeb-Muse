@@ -38,13 +38,27 @@ function decode(bytes: Uint8Array): string {
 
 function getStore(context: common.Context): preferences.Preferences {
   const options: preferences.Options = { name: PREFS_FILE_NAME };
-  return preferences.getPreferencesSync(context, options);
+  try {
+    return preferences.getPreferencesSync(context, options);
+  } catch (err) {
+    throw new Error('无法打开备份设置存储');
+  }
 }
 
 async function readText(path: string, maxBytes: number = MAX_CAPSULE_BYTES): Promise<string> {
-  const file: fileIo.File = await fileIo.open(path, fileIo.OpenMode.READ_ONLY);
+  let file: fileIo.File;
   try {
-    const stats: fileIo.Stat = await fileIo.stat(file.fd);
+    file = await fileIo.open(path, fileIo.OpenMode.READ_ONLY);
+  } catch (err) {
+    throw new Error('无法打开所选备份或订阅文件');
+  }
+  try {
+    let stats: fileIo.Stat;
+    try {
+      stats = await fileIo.stat(file.fd);
+    } catch (err) {
+      throw new Error('无法读取备份或订阅文件信息');
+    }
     if (stats.size < 1 || stats.size > maxBytes) {
       throw new Error('备份或订阅文件为空，或超过 64 MB');
     }
@@ -56,7 +70,12 @@ async function readText(path: string, maxBytes: number = MAX_CAPSULE_BYTES): Pro
     try {
       let offset: number = 0;
       while (offset < stats.size) {
-        const length: number = await fileIo.read(file.fd, chunk, { length: Math.min(chunkSize, stats.size - offset) });
+        let length: number;
+        try {
+          length = await fileIo.read(file.fd, chunk, { length: Math.min(chunkSize, stats.size - offset) });
+        } catch (err) {
+          throw new Error('读取备份或订阅文件失败');
+        }
         if (length <= 0) {
           throw new Error('文件读取未完成，请重新选择');
         }
@@ -69,7 +88,11 @@ async function readText(path: string, maxBytes: number = MAX_CAPSULE_BYTES): Pro
       chunkBytes.fill(0);
     }
   } finally {
-    await fileIo.close(file);
+    try {
+      await fileIo.close(file);
+    } catch (err) {
+      CoreServices.logger.warn('CapsuleBackup', 'read file close failed');
+    }
   }
 }
 
@@ -81,23 +104,41 @@ async function writeText(path: string, value: string, sync: boolean): Promise<vo
   const chunk: Uint8Array = new Uint8Array(Math.min(bytes.byteLength, FILE_CHUNK_BYTES));
   try {
     const mode: number = fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC | (sync ? fileIo.OpenMode.CREATE : 0);
-    const file: fileIo.File = await fileIo.open(path, mode);
+    let file: fileIo.File;
+    try {
+      file = await fileIo.open(path, mode);
+    } catch (err) {
+      throw new Error('无法创建备份文件');
+    }
     try {
       let offset: number = 0;
       while (offset < bytes.byteLength) {
         const length: number = Math.min(chunk.byteLength, bytes.byteLength - offset);
         chunk.set(bytes.subarray(offset, offset + length));
-        const written: number = await fileIo.write(file.fd, chunk.buffer, { length: length });
+        let written: number;
+        try {
+          written = await fileIo.write(file.fd, chunk.buffer, { length: length });
+        } catch (err) {
+          throw new Error('写入备份文件失败');
+        }
         if (written <= 0) {
           throw new Error('文件写入未完成');
         }
         offset += written;
       }
       if (sync) {
-        await fileIo.fsync(file.fd);
+        try {
+          await fileIo.fsync(file.fd);
+        } catch (err) {
+          throw new Error('同步备份文件失败');
+        }
       }
     } finally {
-      await fileIo.close(file);
+      try {
+        await fileIo.close(file);
+      } catch (err) {
+        CoreServices.logger.warn('CapsuleBackup', 'write file close failed');
+      }
     }
   } finally {
     bytes.fill(0);
@@ -110,7 +151,11 @@ async function writeAtomic(path: string, value: string): Promise<void> {
   let committed: boolean = false;
   try {
     await writeText(temporary, value, true);
-    await fileIo.rename(temporary, path);
+    try {
+      await fileIo.rename(temporary, path);
+    } catch (err) {
+      throw new Error('无法提交备份恢复文件');
+    }
     committed = true;
   } finally {
     if (!committed) {
@@ -125,15 +170,40 @@ async function writeAtomic(path: string, value: string): Promise<void> {
   }
 }
 
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    return await fileIo.access(path);
+  } catch (err) {
+    throw new Error('无法检查备份文件');
+  }
+}
+
+async function removeFile(path: string): Promise<void> {
+  try {
+    await fileIo.unlink(path);
+  } catch (err) {
+    throw new Error('无法清理旧备份文件');
+  }
+}
+
 async function deriveKey(password: string, salt: Uint8Array): Promise<cryptoFramework.SymKey> {
   const bytes: Uint8Array = encode(password);
   const params: cryptoFramework.PBKDF2Spec = {
     algName: 'PBKDF2', password: bytes, salt: salt, iterations: KDF_ROUNDS, keySize: 32
   };
   try {
-    const key: cryptoFramework.DataBlob = await cryptoFramework.createKdf('PBKDF2|SHA256').generateSecret(params);
+    let key: cryptoFramework.DataBlob;
     try {
-      return await cryptoFramework.createSymKeyGenerator('AES256').convertKey(key);
+      key = await cryptoFramework.createKdf('PBKDF2|SHA256').generateSecret(params);
+    } catch (err) {
+      throw new Error('无法派生备份加密密钥');
+    }
+    try {
+      try {
+        return await cryptoFramework.createSymKeyGenerator('AES256').convertKey(key);
+      } catch (err) {
+        throw new Error('无法初始化备份加密密钥');
+      }
     } finally {
       key.data.fill(0);
     }
@@ -167,8 +237,24 @@ export async function decryptCapsuleSnapshot(raw: string, password: string): Pro
     throw invalidCapsule();
   }
   const split: number = contents.byteLength - TAG_BYTES;
-  const key: cryptoFramework.SymKey = await deriveKey(password, salt);
-  const cipher: cryptoFramework.Cipher = cryptoFramework.createCipher('AES256|GCM|NoPadding');
+  let key: cryptoFramework.SymKey;
+  try {
+    key = await deriveKey(password, salt);
+  } catch (err) {
+    salt.fill(0);
+    iv.fill(0);
+    contents.fill(0);
+    throw new Error('无法派生备份解密密钥');
+  }
+  let cipher: cryptoFramework.Cipher;
+  try {
+    cipher = cryptoFramework.createCipher('AES256|GCM|NoPadding');
+  } catch (err) {
+    salt.fill(0);
+    iv.fill(0);
+    contents.fill(0);
+    throw new Error('当前设备无法解密此备份');
+  }
   let clear: cryptoFramework.DataBlob;
   try {
     await cipher.init(cryptoFramework.CryptoMode.DECRYPT_MODE, key, gcmParams(iv, contents.subarray(split)));
@@ -220,20 +306,29 @@ async function capture(context: common.Context): Promise<CapsuleSnapshot> {
   }
   const prefs: preferences.Preferences = getStore(context);
   const settings: Array<CapsuleSetting> = [];
-  for (const field of CAPSULE_FIELDS) {
-    let value: CapsuleValue = null;
-    if (prefs.hasSync(field.key)) {
-      const saved: preferences.ValueType = prefs.getSync(field.key, '');
-      if (typeof saved === 'string' || typeof saved === 'number' || typeof saved === 'boolean') {
-        value = saved;
-      } else {
-        throw invalidCapsule();
+  let registryJson: preferences.ValueType;
+  let active: preferences.ValueType;
+  try {
+    for (const field of CAPSULE_FIELDS) {
+      let value: CapsuleValue = null;
+      if (prefs.hasSync(field.key)) {
+        const saved: preferences.ValueType = prefs.getSync(field.key, '');
+        if (typeof saved === 'string' || typeof saved === 'number' || typeof saved === 'boolean') {
+          value = saved;
+        } else {
+          throw invalidCapsule();
+        }
       }
+      settings.push({ id: field.id, value: value });
     }
-    settings.push({ id: field.id, value: value });
+    registryJson = prefs.getSync(KEY_REGISTRY, '[]');
+    active = prefs.getSync(KEY_ACTIVE_ID, '');
+  } catch (err) {
+    if (err instanceof Error && err.message === '备份格式无效或版本暂不支持') {
+      throw err;
+    }
+    throw new Error('无法读取备份设置');
   }
-  const registryJson: preferences.ValueType = prefs.getSync(KEY_REGISTRY, '[]');
-  const active: preferences.ValueType = prefs.getSync(KEY_ACTIVE_ID, '');
   if (typeof registryJson !== 'string' || typeof active !== 'string') {
     throw invalidCapsule();
   }
@@ -261,7 +356,14 @@ async function capture(context: common.Context): Promise<CapsuleSnapshot> {
       throw new Error('备份超过 64 MB');
     }
     const file: string = context.filesDir + '/' + SUB_DIR + '/' + record.id + '.yaml';
-    const yaml: string | null = await fileIo.access(file) ? await readText(file, remainingBytes) : null;
+    let yaml: string | null = null;
+    try {
+      if (await fileExists(file)) {
+        yaml = await readText(file, remainingBytes);
+      }
+    } catch (err) {
+      throw new Error('无法读取本地订阅配置');
+    }
     if (yaml !== null) {
       remainingBytes -= capsuleTextByteLength(yaml);
     }
@@ -344,14 +446,18 @@ export async function scheduleCapsuleRestore(context: common.Context, snapshot: 
 
 export async function applyPendingCapsuleRestore(context: common.Context): Promise<void> {
   const journal: string = context.filesDir + PENDING_RESTORE;
-  if (!await fileIo.access(journal)) {
+  if (!await fileExists(journal)) {
     return;
   }
   const archived: CapsuleSnapshot = JSON.parse(await readText(journal));
   const snapshot: CapsuleSnapshot = readCapsuleSnapshot(archived, true);
   const dir: string = context.filesDir + '/' + SUB_DIR;
-  if (snapshot.subscriptions.length > 0 && !await fileIo.access(dir)) {
-    await fileIo.mkdir(dir);
+  if (snapshot.subscriptions.length > 0 && !await fileExists(dir)) {
+    try {
+      await fileIo.mkdir(dir);
+    } catch (err) {
+      throw new Error('无法创建订阅配置目录');
+    }
   }
   const registry: Array<CapsuleSubscription> = [];
   for (const copy of snapshot.subscriptions) {
@@ -360,26 +466,30 @@ export async function applyPendingCapsuleRestore(context: common.Context): Promi
     const parsed: string = base + '.parsed.json';
     if (copy.yaml !== null) {
       await writeAtomic(yaml, copy.yaml);
-    } else if (await fileIo.access(yaml)) {
-      await fileIo.unlink(yaml);
+    } else if (await fileExists(yaml)) {
+      await removeFile(yaml);
     }
-    if (await fileIo.access(parsed)) {
-      await fileIo.unlink(parsed);
+    if (await fileExists(parsed)) {
+      await removeFile(parsed);
     }
     registry.push(copy.record);
   }
   const prefs: preferences.Preferences = getStore(context);
-  for (const field of CAPSULE_FIELDS) {
-    const setting: CapsuleSetting | undefined =
-      snapshot.settings.find((item: CapsuleSetting): boolean => item.id === field.id);
-    if (setting && setting.value !== null) {
-      prefs.putSync(field.key, setting.value);
-    } else {
-      prefs.deleteSync(field.key);
+  try {
+    for (const field of CAPSULE_FIELDS) {
+      const setting: CapsuleSetting | undefined =
+        snapshot.settings.find((item: CapsuleSetting): boolean => item.id === field.id);
+      if (setting && setting.value !== null) {
+        prefs.putSync(field.key, setting.value);
+      } else {
+        prefs.deleteSync(field.key);
+      }
     }
+    prefs.putSync(KEY_REGISTRY, JSON.stringify(registry));
+    prefs.putSync(KEY_ACTIVE_ID, snapshot.activeSubscription);
+    await prefs.flush();
+  } catch (err) {
+    throw new Error('无法保存已恢复的代理设置');
   }
-  prefs.putSync(KEY_REGISTRY, JSON.stringify(registry));
-  prefs.putSync(KEY_ACTIVE_ID, snapshot.activeSubscription);
-  await prefs.flush();
-  await fileIo.unlink(journal);
+  await removeFile(journal);
 }
