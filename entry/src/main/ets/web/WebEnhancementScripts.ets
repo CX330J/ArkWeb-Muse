@@ -293,9 +293,18 @@ const SHEET_REPLACEMENT_JS: string = [
   '      }',
   '    };',
   '    const observer = new MutationObserver(changes => {',
-  '      if (changes.some(change => change.type === "attributes" ||',
-  '          Array.from(change.addedNodes).some(isPortalSlot) ||',
-  '          Array.from(change.removedNodes).some(isPortalSlot))) observeSheets();',
+  '      for (let i = 0; i < changes.length; i++) {',
+  '        const change = changes[i];',
+  '        if (change.type === "attributes") { observeSheets(); return; }',
+  '        const added = change.addedNodes;',
+  '        for (let j = 0; j < added.length; j++) {',
+  '          if (isPortalSlot(added[j])) { observeSheets(); return; }',
+  '        }',
+  '        const removed = change.removedNodes;',
+  '        for (let j = 0; j < removed.length; j++) {',
+  '          if (isPortalSlot(removed[j])) { observeSheets(); return; }',
+  '        }',
+  '      }',
   '    });',
   '    observeSheets();',
   '  };',
@@ -783,6 +792,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   // Retain only sockets that actually carry the chat protocol. Native polls
   // the live renderer; a dead/suspended renderer cannot extend its lease.
   'var chatSockets=[];var binarySeen=false;var nativeParse=JSON.parse;' +
+  'var noteChatSocket=function(s){if(s&&chatSockets.indexOf(s)<0){chatSockets.push(s);if(chatSockets.length>8){chatSockets.shift();}}};' +
   'window.__musePushReceiverReady=function(){try{' +
   'for(var i=chatSockets.length-1;i>=0;i--){if(chatSockets[i].readyState!==1){chatSockets.splice(i,1);}}' +
   'return chatSockets.length>0?1:0;}catch(e){return 0;}};' +
@@ -851,25 +861,24 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '}catch(e){}};' +
   'var handleMessage=function(raw,socket,parsed){try{' +
   'if(typeof raw!=="string"||raw.length<12||(!parsed&&raw.length>65536)){return;}' +
-  // Iteration 49D: ONE visibility snapshot per frame. The high-frequency
-  // streaming path stays a single marker scan + return while visible: no
-  // JSON.parse, no recursive extractStreamText, no DOM read, no buffer write.
-  'var hidden=document.hidden===true;' +
-  'var chatFrame=raw.indexOf("delta.text_append")>=0||raw.indexOf("message.assistant")>=0||raw.indexOf("delta.message_done")>=0;' +
-  'if(chatFrame&&socket&&chatSockets.indexOf(socket)<0){chatSockets.push(socket);if(chatSockets.length>8){chatSockets.shift();}}' +
-  // O(1) pure-JS pre-filter FIRST: reject token deltas and frames without
-  // any actionable marker before crossing the JS→native IPC bridge.
+  // O(1) pure-JS pre-filter FIRST: token deltas take ONE marker scan and
+  // return before the visibility snapshot, other marker scans, native IPC
+  // or JSON.parse.
   'if(raw.indexOf("delta.text_append")>=0){' +
+  'noteChatSocket(socket);' +
   'bufferDeltaText(raw,parsed);' +
   'return;' +
   '}' +
+  'var chatFrame=raw.indexOf("message.assistant")>=0||raw.indexOf("delta.message_done")>=0;' +
+  'if(chatFrame){noteChatSocket(socket);}' +
   'if(raw.indexOf("approval")<0&&raw.indexOf("review")<0&&raw.indexOf("permission")<0' +
   '&&raw.indexOf("task.status")<0&&raw.indexOf("message.assistant")<0&&raw.indexOf("delta.message_done")<0){return;}' +
-  // Iteration 49D: ONE cached suppression probe per surviving frame. A
-  // backgrounded document (hidden === true) skips the native isForeground()
-  // IPC entirely. Foreground completions take the ids-only receipt path;
-  // other-session approval/review events stay deliverable; background preview
-  // extraction stays below.
+  // Iteration 49D: ONE visibility snapshot + ONE cached suppression probe per
+  // surviving frame. A backgrounded document (hidden === true) skips the
+  // native isForeground() IPC entirely. Foreground completions take the
+  // ids-only receipt path; other-session approval/review events stay
+  // deliverable; background preview extraction stays below.
+  'var hidden=document.hidden===true;' +
   'var fg=(!hidden)&&isForeground();' +
   'var parsedObj=parsed||null;' +
   // Foreground completion receipts carry ids only. Deltas retain their
@@ -898,7 +907,6 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var obj=parsedObj||nativeParse(raw);' +
   'if(!obj||typeof obj!=="object"){return;}' +
   'var eventName=readText(obj.event)||readText(obj.type);' +
-  'if(eventName==="delta.text_append"){return;}' +
   'var payload=(obj.payload&&typeof obj.payload==="object")?obj.payload:obj;' +
   'var sessionId=readId(payload.session_id)||readId(payload.sessionId)' +
   '||readId(payload.thread_id)||readId(payload.conversation_id)||readId(obj.session_id)||readId(obj.sessionId);' +
@@ -2113,6 +2121,12 @@ const ICON_BOOST_JS_BODY: string =
   'var hit=false,strong=false,nav=null;' +
   'for(var i=0;i<ms.length;i++){' +
   'var ad=(ms[i]&&ms[i].addedNodes)||[],rm=(ms[i]&&ms[i].removedNodes)||[],j;' +
+  // Streaming text churn usually adds/removes only text nodes: skip the
+  // ancestor closest() walks entirely when no element node changed.
+  'var hasEl=false;' +
+  'for(j=0;j<ad.length;j++){var a0=ad[j];if(a0&&a0.nodeType===1&&a0!==ov){hasEl=true;break;}}' +
+  'if(!hasEl){for(j=0;j<rm.length;j++){var r0=rm[j];if(r0&&r0.nodeType===1&&r0!==ov){hasEl=true;break;}}}' +
+  'if(!hasEl){continue;}' +
   'var owner=ms[i]&&ms[i].target;' +
   'if(owner&&(owner.isContentEditable||owner.tagName==="TEXTAREA"||owner.tagName==="INPUT"||(owner.closest&&owner.closest("dialog,[role=dialog]")))){continue;}' +
   'var fromNav=!!(owner&&owner.closest&&owner.closest("nav"));' +

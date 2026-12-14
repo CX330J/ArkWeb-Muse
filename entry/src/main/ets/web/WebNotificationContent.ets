@@ -247,7 +247,11 @@ export const WEB_NOTIFICATION_CONTENT_HELPERS: string =
   'cachedAgentName=clampText(value.name,TITLE_MAX_CHARS);' +
   '}catch(e){}};' +
   'var identityUrl=function(value){try{' +
-  'var u=new URL(typeof value==="string"?value:value.url,location.href);' +
+  'var raw=typeof value==="string"?value:(value&&typeof value.url==="string"?value.url:"");' +
+  // Cheap substring gate: the pathname regex requires the literal segment,
+  // so ordinary fetch/XHR calls skip URL construction entirely.
+  'if(raw.indexOf("identity")<0){return false;}' +
+  'var u=new URL(raw,location.href);' +
   'return u.origin===location.origin&&/(^|\\/)identity\\/?$/.test(u.pathname);' +
   '}catch(e){return false;}};' +
   'var installIdentityObserver=function(){try{' +

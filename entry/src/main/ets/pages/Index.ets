@@ -74,6 +74,12 @@ struct Index {
 
   @State @Watch('onUiChanged') private ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
   @State private webLoadState: WebLoadState = emptyWebLoadState();
+  /**
+   * Latest host state as a plain field. While the hub is closed only the
+   * self-test URL drives an Index rebuild, so progress/title/history churn
+   * stays out of the page's @State graph (Back still reads the latest here).
+   */
+  private latestWebLoadState: WebLoadState = emptyWebLoadState();
   /** Pushed to the coordinator so hub-closed traffic ticks skip publishes. */
   @State @Watch('onHubVisibleChanged') private hubVisible: boolean = false;
   @State private hubTab: HubTab = HubTab.ACCOUNTS;
@@ -178,7 +184,7 @@ struct Index {
       this.sendNav(WebNavCommand.BACK_WEB_SHEET);
       return true;
     }
-    if (this.webLoadState.canGoBack) {
+    if (this.latestWebLoadState.canGoBack) {
       this.sendNav(WebNavCommand.BACK);
       return true;
     }
@@ -190,6 +196,9 @@ struct Index {
   /** Hub opened → coordinator refreshes + publishes the latest projection. */
   private onHubVisibleChanged(): void {
     this.coordinator.setHubVisible(this.hubVisible);
+    if (this.hubVisible && !this.sameWebLoadState(this.webLoadState, this.latestWebLoadState)) {
+      this.webLoadState = this.latestWebLoadState;
+    }
   }
 
   private sameWebLoadState(a: WebLoadState, b: WebLoadState): boolean {
@@ -201,6 +210,16 @@ struct Index {
 
   /** Skips no-op web-state publications so Index/ControlHub avoid redraws. */
   private applyWebLoadState(next: WebLoadState): void {
+    if (this.sameWebLoadState(this.latestWebLoadState, next)) {
+      return;
+    }
+    const wasSelfTest: boolean = isFingerprintSelfTestUrl(this.latestWebLoadState.currentUrl);
+    this.latestWebLoadState = next;
+    // Hub closed: only a self-test bar visibility flip needs an Index rebuild;
+    // progress/title/history updates stay in the plain snapshot until opened.
+    if (!this.hubVisible && isFingerprintSelfTestUrl(next.currentUrl) === wasSelfTest) {
+      return;
+    }
     if (this.sameWebLoadState(this.webLoadState, next)) {
       return;
     }

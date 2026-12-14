@@ -760,6 +760,15 @@ export struct MuseWebHost {
   // ---- bounded prefetch bookkeeping ----
   private lastPrefetchUrl: string = '';
   private lastPrefetchAtMs: number = 0;
+  /**
+   * Cached enhancement script sets: `build()` re-runs on every local state
+   * change (progress bar, loading overlay), so rebuilding the nine ScriptItem
+   * wrappers and rule slices per render is pure allocation churn.
+   */
+  private readonly defaultEnhancementScripts: Array<ScriptItem> =
+    buildDefaultEnhancementScripts();
+  private readonly deferredEnhancementScripts: Array<ScriptItem> =
+    buildDeferredEnhancementScripts();
 
   aboutToAppear(): void {
     // Iter 51: a recycled instance may re-appear after a teardown. A
@@ -852,6 +861,15 @@ export struct MuseWebHost {
   }
 
   private onNativeForegroundChanged(): void {
+    if (!this.nativeForeground) {
+      // A fling boost must never keep the 120 Hz pump alive while the app is
+      // in the background; the next foreground gesture starts a fresh window.
+      this.webTouchMoved = false;
+      this.lastFrameBoostArmMs = 0;
+      if (this.frameBooster.isRunning()) {
+        this.frameBooster.stop();
+      }
+    }
     this.syncNotificationForeground();
   }
 
@@ -1904,13 +1922,13 @@ export struct MuseWebHost {
           .overScrollMode(OverScrollMode.NEVER)
           .runJavaScriptOnDocumentStart(this.documentStartScripts.length > 0
             ? this.documentStartScripts
-            : buildDefaultEnhancementScripts())
+            : this.defaultEnhancementScripts)
           // Iteration 24D (iter23b §2.1): the one-shot [MUSE_PERF] probe is
           // non-FCP telemetry, so it is injected after the document has
           // been parsed instead of on the critical pre-FCP path. Its
           // buffered PerformanceObservers still recover every earlier
           // paint/LCP entry, and it stays on the Muse-only script rules.
-          .runJavaScriptOnDocumentEnd(buildDeferredEnhancementScripts())
+          .runJavaScriptOnDocumentEnd(this.deferredEnhancementScripts)
           // window.Notification shim target (WEB_NOTIFICATION_BRIDGE_JS).
           // The permission JSON restricts every method to Muse HTTPS hosts;
           // notifyPayload() carries structured JSON with the legacy callback
