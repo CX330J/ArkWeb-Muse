@@ -5327,7 +5327,30 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   getLastAutomationDecision(): AutomationDecision | null {
-    return this.lastDecision;
+    const decision: AutomationDecision | null = this.lastDecision;
+    if (decision === null) {
+      return null;
+    }
+    const live: AutomationDecision = {
+      matched: decision.matched,
+      ruleLabel: decision.ruleLabel,
+      action: decision.action,
+      suppressedByManualOverride: decision.suppressedByManualOverride,
+      networkKey: decision.networkKey
+    };
+    // `recordManualOverride()` runs on the manual enable/disable/mode tap and
+    // only the NEXT policy evaluation rewrites `lastDecision`. Overlay the
+    // live key here so the card can immediately explain that the current
+    // network's rule is paused (and that 立即执行一次 restores it).
+    if (this.manualOverrideNetworkKey.length > 0) {
+      try {
+        const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+        live.suppressedByManualOverride = this.manualOverrideNetworkKey === env.networkKey;
+      } catch (err) {
+        // Keep the stored verdict when the environment cannot be read.
+      }
+    }
+    return live;
   }
 
   async getAutomationConfig(): Promise<NetworkAutomationConfig> {

@@ -4694,7 +4694,8 @@ export class AppCoordinator {
       ethernetAction: state.ethernetAction,
       offlineAction: state.offlineAction,
       ssidRules: rules,
-      lastDecisionText: state.lastDecisionText
+      lastDecisionText: state.lastDecisionText,
+      suppressedByManualOverride: state.suppressedByManualOverride === true
     };
     return copy;
   }

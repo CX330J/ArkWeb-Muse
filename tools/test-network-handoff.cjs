@@ -690,6 +690,96 @@ function cellular() {
       Object.assign(io, oldIo);
     }
   });
+  await test('dramatic latency drop fast-tracks at 60s; small gaps and fixed mode never switch', async () => {
+    const { StickyHealthController, PoolTier } = require(path.join(root, 'proxy/chain/StickyHealthController.ets'));
+    const topology = [
+      { name: 'Active-Node', frontName: 'Active-Node', frontHost: 'h-active', provider: 'p-active', tier: PoolTier.NEAR },
+      { name: 'Fast-Node', frontName: 'Fast-Node', frontHost: 'h-fast', provider: 'p-fast', tier: PoolTier.NEAR }
+    ];
+    const build = (startSec) => {
+      const clock = { now: startSec };
+      const ctrl = new StickyHealthController(() => clock.now);
+      ctrl.setTopology(topology, []);
+      ctrl.observeActive('Active-Node', PoolTier.NEAR);
+      return { ctrl, clock };
+    };
+    const record = (clock, ctrl, activeMs, candidateMs) => {
+      for (let i = 0; i < 6; i++) {
+        clock.now = clock.now + (i === 0 ? 1 : 10);
+        ctrl.recordProbe('Active-Node', activeMs);
+        ctrl.recordProbe('Fast-Node', candidateMs);
+      }
+    };
+
+    // 1) 700ms active vs a clean 240ms candidate: 59s is deferred, 60s switches.
+    const dramatic = build(5000);
+    record(dramatic.clock, dramatic.ctrl, 700, 240);
+    dramatic.clock.now = 5059; // 59s after observeActive
+    const early = await dramatic.ctrl.evaluateProactiveOrPromote(async () => 240, async () => true);
+    assert.equal(early.switched, false);
+    assert.equal(early.action, 'proactive-deferred');
+    assert.ok(early.detail.includes('fast-track=1'), 'deferred decision must name the fast-track gate');
+    dramatic.clock.now = 5060; // 60s: shortened dramatic cooldown reached
+    let switchCalls = 0;
+    const fast = await dramatic.ctrl.evaluateProactiveOrPromote(async () => 240,
+      async () => { switchCalls++; return true; });
+    assert.equal(switchCalls, 1, 'dramatic upgrade must reach the verified switch callback');
+    assert.equal(fast.switched, true);
+    assert.equal(fast.switchedTo, 'Fast-Node');
+    assert.equal(fast.action, 'proactive-switched');
+
+    // 2) 320ms vs 280ms (40ms < 60ms/20% gates) must NOT switch, even past the full cooldown.
+    const small = build(6000);
+    record(small.clock, small.ctrl, 320, 280);
+    small.clock.now = 6200;
+    let smallSwitchCalls = 0;
+    const smallDecision = await small.ctrl.evaluateProactiveOrPromote(async () => 280,
+      async () => { smallSwitchCalls++; return true; });
+    assert.equal(smallSwitchCalls, 0);
+    assert.equal(smallDecision.switched, false);
+    assert.equal(smallDecision.action, 'no-candidate');
+
+    // 3) Strict fixed mode (autoSwitchEnabled === false) never switches, even on a dramatic drop.
+    const fixed = build(7000);
+    record(fixed.clock, fixed.ctrl, 700, 240);
+    fixed.ctrl.applyAutoSchedule(60, 180, false);
+    fixed.clock.now = 7600;
+    let fixedSwitchCalls = 0;
+    const fixedDecision = await fixed.ctrl.evaluateProactiveOrPromote(async () => 240,
+      async () => { fixedSwitchCalls++; return true; });
+    assert.equal(fixedSwitchCalls, 0);
+    assert.equal(fixedDecision.switched, false);
+    assert.equal(fixedDecision.action, 'skipped');
+  });
+  await test('manual override suppression is surfaced on the automation card state', () => {
+    const { mapAutomationConfig, formatDecisionText } = require(path.join(root, 'app/ProxyAutomationMapper.ets'));
+    const config = {
+      enabled: true,
+      respectManualOverrideUntilNetworkChanges: true,
+      cellularAction: 'enable_standard',
+      defaultWifiAction: 'keep',
+      ethernetAction: 'keep',
+      offlineAction: 'disable_proxy',
+      ssidRules: []
+    };
+    const suppressed = {
+      matched: false,
+      ruleLabel: '',
+      action: 'keep',
+      suppressedByManualOverride: true,
+      networkKey: 'wifi:Home'
+    };
+    const state = mapAutomationConfig(config, suppressed);
+    assert.equal(state.suppressedByManualOverride, true);
+    assert.equal(state.lastDecisionText, '已手动覆盖 · 点「立即执行一次」恢复规则');
+    assert.equal(formatDecisionText({
+      matched: true,
+      ruleLabel: 'Home',
+      action: 'disable_proxy',
+      suppressedByManualOverride: false,
+      networkKey: 'wifi:Home'
+    }), '匹配 Home → 关闭代理（直连）');
+  });
   console.log('Network handoff: ' + count + ' behavior tests passed.');
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => {
   NetworkWatcher.stop();

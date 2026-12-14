@@ -67,6 +67,13 @@ export interface UiNetworkAutomationState {
   offlineAction: UiNetworkAutoAction;
   ssidRules: Array<UiWifiSsidRule>;
   lastDecisionText: string;
+  /**
+   * True while a manual proxy enable/disable/mode switch holds on the current
+   * network: the rule engine's verdict is suppressed until the network
+   * changes or the user taps `立即执行一次`. Optional so existing hosts and
+   * fixtures compile unchanged; missing/false both render the normal pill.
+   */
+  suppressedByManualOverride?: boolean;
 }
 
 /** One smart-screening winner shown inside the 智能筛选 card (Top 3). */

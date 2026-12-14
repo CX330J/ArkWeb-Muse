@@ -157,7 +157,9 @@ export function formatDecisionText(decision: AutomationDecision | null): string 
     return '尚未评估当前网络';
   }
   if (decision.suppressedByManualOverride) {
-    return '手动操作优先，自动化在本网络暂停';
+    // Actionable, not just descriptive: the expanded card hosts the
+    // `立即执行一次` button that re-applies the rule and clears the override.
+    return '已手动覆盖 · 点「立即执行一次」恢复规则';
   }
   if (decision.matched && decision.ruleLabel.length > 0) {
     return '匹配 ' + decision.ruleLabel + ' → ' + decisionActionLabel(decision.action);
@@ -189,7 +191,8 @@ export function mapAutomationConfig(config: NetworkAutomationConfig,
     ethernetAction: mapActionToUi(config.ethernetAction),
     offlineAction: mapActionToUi(config.offlineAction),
     ssidRules: rules,
-    lastDecisionText: formatDecisionText(decision)
+    lastDecisionText: formatDecisionText(decision),
+    suppressedByManualOverride: decision !== null && decision.suppressedByManualOverride
   };
   return state;
 }

@@ -3,9 +3,9 @@
  * for Tab 2.
  *
  * Collapsed: ONE ~40vp horizontal row — `网络切换` title, a live pill
- * (`Wi-Fi → 链式` / `蜂窝 → 链式` / `已关闭`), the guarded master toggle and a
- * `规则 ▾` chevron. No second header row, no wasted vertical margin.
- * Expanded: base transport rules (cellular / Wi-Fi / offline), each
+ * (`Wi-Fi → 链式` / `蜂窝 → 链式` / `已关闭` / `已手动覆盖`), the guarded
+ * master toggle and a `规则 ▾` chevron. No second header row, no wasted
+ * vertical margin. Expanded: base transport rules (cellular / Wi-Fi / offline), each
  * with a compact single-row 4-option segmented bar (保持 / 直连 / 标准 / 链式);
  * Wi-Fi rules with one-tap "+ 添加当前 Wi-Fi" (exact match → 关闭代理), a
  * compact custom-rule form and a 1-line rule list; bottom manual-override
@@ -154,6 +154,16 @@ export struct NetworkAutomationCard {
     return this.currentEnv.transport === 'wifi' && this.currentEnv.ssid.length > 0;
   }
 
+  /**
+   * True while a manual proxy action (enable / disable / mode switch) on this
+   * network suppresses the rule engine's verdict. The header pill and the
+   * expanded status line both spell this out so a paused rule never looks
+   * like a bug; 立即执行一次 clears the override and re-applies the rule.
+   */
+  private isManualOverrideSuppressed(): boolean {
+    return this.state.enabled && this.state.suppressedByManualOverride === true;
+  }
+
   /** Short transport word for the one-row collapsed pill. */
   private compactTransportLabel(): string {
     if (this.currentEnv.transport === 'wifi') {
@@ -188,13 +198,32 @@ export struct NetworkAutomationCard {
   /**
    * Collapsed summary, e.g. `Wi-Fi → 链式`, `蜂窝 → 链式` or `已关闭`.
    * Automation OFF wins over every env/action detail: nothing will switch.
+   * A live manual override replaces the action summary with `已手动覆盖`,
+   * because the rule's own target is intentionally NOT being applied.
    */
   private compactPillText(): string {
     if (!this.state.enabled) {
       return '已关闭';
     }
+    if (this.isManualOverrideSuppressed()) {
+      return '已手动覆盖';
+    }
     const action: UiNetworkAutoAction = resolveNetworkAction(this.state, this.currentEnv);
     return this.compactTransportLabel() + ' → ' + this.compactActionLabel(action);
+  }
+
+  /** AA-safe warn ink for the manual-override pill (`warn` on `warnSoft`). */
+  private overridePillInkColor(): string {
+    return ProxyUiColors.warn(this.darkMode);
+  }
+
+  /** Pill surface: warn while overridden, success when live, neutral otherwise. */
+  private pillSurfaceColor(): string {
+    if (this.isManualOverrideSuppressed()) {
+      return ProxyUiColors.warnSoft(this.darkMode);
+    }
+    return this.state.enabled && this.currentEnv.online
+      ? ProxyUiColors.successSoft(this.darkMode) : ProxyUiColors.chipRest(this.darkMode);
   }
 
   private beginAddRule(): void {
@@ -498,13 +527,13 @@ export struct NetworkAutomationCard {
         Text(this.compactPillText())
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.state.enabled
-            ? (this.currentEnv.online ? this.pillInkColor()
-              : ProxyUiColors.textSecondary(this.darkMode))
-            : ProxyUiColors.textTertiary(this.darkMode))
-          .backgroundColor(this.state.enabled && this.currentEnv.online
-            ? ProxyUiColors.successSoft(this.darkMode)
-            : ProxyUiColors.chipRest(this.darkMode))
+          .fontColor(this.isManualOverrideSuppressed()
+            ? this.overridePillInkColor()
+            : (this.state.enabled
+              ? (this.currentEnv.online ? this.pillInkColor()
+                : ProxyUiColors.textSecondary(this.darkMode))
+              : ProxyUiColors.textTertiary(this.darkMode)))
+          .backgroundColor(this.pillSurfaceColor())
           .borderRadius(8)
           .padding({ left: 7, right: 7, top: 2, bottom: 2 })
           .maxLines(1)
@@ -562,10 +591,14 @@ export struct NetworkAutomationCard {
       if (this.expanded) {
         Column({ space: 8 }) {
           // Last engine decision — one calm caption line, hidden when empty.
+          // Manual-override suppression is highlighted in warn ink because it
+          // is the direct answer to "why did my Wi-Fi rule not apply?".
           if (this.state.lastDecisionText.length > 0) {
             Text(this.state.lastDecisionText)
               .fontSize(FONT_CAPTION)
-              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+              .fontColor(this.isManualOverrideSuppressed()
+                ? ProxyUiColors.warn(this.darkMode)
+                : ProxyUiColors.textTertiary(this.darkMode))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .width('100%')
@@ -784,7 +817,8 @@ export function defaultAutomationState(): UiNetworkAutomationState {
     ethernetAction: 'keep',
     offlineAction: 'disable_proxy',
     ssidRules: [],
-    lastDecisionText: ''
+    lastDecisionText: '',
+    suppressedByManualOverride: false
   };
   return state;
 }
