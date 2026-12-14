@@ -1,0 +1,1502 @@
+/*
+ * audit_lib.cjs — Shared HDC / privacy / telemetry helpers for the
+ * HarmonyOS real-device ArkWeb audit suite.
+ *
+ * Safety rules baked in:
+ *   - The emulator target 127.0.0.1:5555 is ALWAYS rejected.
+ *   - No private Web text, node names, URLs, IPs or credentials are serialized.
+ *     ArkUI Web subtrees are reduced to structural geometry/counts only.
+ *   - Telemetry fields that the device does not expose are the string
+ *     "unavailable", never fabricated numbers.
+ *
+ * This module is side-effect free on require; it may be exercised by the
+ * orchestrator's --dry-run without touching a device.
+ */
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+
+const execFileAsync = promisify(execFile);
+
+const DEFAULT_TARGET = '4VF0225729025337';
+const FORBIDDEN_TARGETS = Object.freeze(['127.0.0.1:5555']);
+const OUTPUT_ROOT = 'C:\\Users\\jxy\\.gemini\\antigravity\\brain\\6277c6ca-2a1e-4be6-8bc3-664eb3d4f2e9\\scratch\\device-audit-output';
+const REPO_ROOT = 'F:\\xiangmu\\ArkWeb-Muse';
+
+const APPS = Object.freeze({
+  muse: Object.freeze({ id: 'muse', bundle: 'com.muse.arkweb', ability: 'EntryAbility', windowHint: 'arkweb0', label: 'Muse' }),
+  chatgpt: Object.freeze({ id: 'chatgpt', bundle: 'com.bowen.chatgpt', ability: 'EntryAbility', windowHint: 'chatgpt0', label: 'ChatGPT' }),
+  gemini: Object.freeze({ id: 'gemini', bundle: 'com.arkweb.gemini', ability: 'EntryAbility', windowHint: 'gemini0', label: 'Gemini' })
+});
+const APP_ORDER = Object.freeze(['muse', 'chatgpt', 'gemini']);
+
+const UNAVAILABLE = 'unavailable';
+
+class AuditError extends Error {
+  constructor(code, message, details) {
+    super(message);
+    this.name = 'AuditError';
+    this.code = code;
+    if (details !== undefined) {
+      this.details = details;
+    }
+  }
+}
+
+function wait(ms) {
+  return new Promise(resolve => setTimeout(resolve, Math.max(0, ms)));
+}
+
+function option(args, name, fallback) {
+  const key = '--' + name;
+  const index = args.indexOf(key);
+  if (index < 0) {
+    return fallback;
+  }
+  return args[index + 1] !== undefined ? args[index + 1] : fallback;
+}
+
+function hasFlag(args, name) {
+  return args.includes('--' + name);
+}
+
+function percentile(values, proportion) {
+  if (!Array.isArray(values) || values.length === 0) {
+    return null;
+  }
+  const sorted = values.slice().sort((a, b) => a - b);
+  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * proportion) - 1));
+  return sorted[index];
+}
+
+function numericValues(values) {
+  return values.filter(value => typeof value === 'number' && Number.isFinite(value));
+}
+
+function median(values) {
+  return percentile(values, 0.5);
+}
+
+/* ------------------------------------------------------------------ */
+/* Target safety                                                       */
+/* ------------------------------------------------------------------ */
+
+function assertSafeTarget(target) {
+  const raw = String(target === undefined || target === null ? '' : target).trim();
+  if (!raw) {
+    throw new AuditError('TARGET_REQUIRED', 'A target device id is required (--target <id>)');
+  }
+  const normalized = raw.toLowerCase();
+  if (FORBIDDEN_TARGETS.includes(normalized)) {
+    throw new AuditError('FORBIDDEN_TARGET', 'Refusing to touch the emulator target ' + raw);
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9.:\-_]*$/.test(raw)) {
+    throw new AuditError('INVALID_TARGET', 'Target id contains unsupported characters');
+  }
+  return raw;
+}
+
+function resolveTarget(args) {
+  return assertSafeTarget(option(args, 'target', DEFAULT_TARGET));
+}
+
+function resolveOutputRoot(args) {
+  const root = path.resolve(option(args, 'output', OUTPUT_ROOT));
+  const repo = path.resolve(REPO_ROOT);
+  if (root === repo || root.startsWith(repo + path.sep)) {
+    throw new AuditError('OUTPUT_INSIDE_REPO', 'Runtime outputs must stay outside the Git repository');
+  }
+  fs.mkdirSync(root, { recursive: true });
+  return root;
+}
+
+function ensureDir(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function writeJsonAtomic(file, value) {
+  const temporary = file + '.tmp';
+  fs.writeFileSync(temporary, JSON.stringify(value, null, 2), 'utf8');
+  fs.renameSync(temporary, file);
+  return file;
+}
+
+function writeTextAtomic(file, text) {
+  const temporary = file + '.tmp';
+  fs.writeFileSync(temporary, text, 'utf8');
+  fs.renameSync(temporary, file);
+  return file;
+}
+
+/* ------------------------------------------------------------------ */
+/* Privacy sanitization                                                */
+/* ------------------------------------------------------------------ */
+
+const PRIVACY_PATTERNS = Object.freeze([
+  { name: 'url', regex: /\b(?:https?|wss?|ftp|file|resource|vless|vmess|ss|trojan):\/\/[^\s"'<>]+/gi },
+  { name: 'ipv4', regex: /\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g },
+  // Full 5-8 group IPv6, or a compressed form with a mandatory `::`.
+  // This deliberately does not match clock times such as 12:34:56.
+  { name: 'ipv6', regex: /\b(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}\b|\b(?:[0-9a-f]{1,4}:){1,6}:(?:[0-9a-f]{1,4})?\b/gi },
+  { name: 'email', regex: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g },
+  { name: 'bearer-token', regex: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi },
+  { name: 'credential-assignment', regex: /\b(?:password|passwd|token|api[_-]?key|secret|uuid)\s*[:=]\s*[^\s,;]+/gi },
+  { name: 'phone', regex: /\b1[3-9]\d{9}\b/g },
+  { name: 'hostname', regex: /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|cn|net|org|io|ai|dev|app|me|xyz|top|info|cc|tv|co|uk|jp|hk|tw|sg|us|de)\b/gi },
+  { name: 'long-hex-secret', regex: /\b[0-9a-f]{32,}\b/gi }
+]);
+
+const FORBIDDEN_KEYS = Object.freeze([
+  'text', 'description', 'accessibilityText', 'originalText', 'url', 'urls', 'uri',
+  'host', 'ip', 'server', 'username', 'password', 'token', 'uuid', 'credential',
+  'credentials', 'cookie', 'cookies', 'ssid', 'nodeName', 'profileName',
+  'accountName', 'email', 'phone', 'secret'
+]);
+
+function sanitizeText(value) {
+  let text = String(value === undefined || value === null ? '' : value);
+  if (!text) {
+    return text;
+  }
+  // Order matters: schemes first, then addresses, then secrets/hostnames.
+  text = text.replace(PRIVACY_PATTERNS[0].regex, '<url>');
+  text = text.replace(PRIVACY_PATTERNS[1].regex, '<ip>');
+  text = text.replace(PRIVACY_PATTERNS[2].regex, '<ip>');
+  text = text.replace(PRIVACY_PATTERNS[3].regex, '<email>');
+  text = text.replace(PRIVACY_PATTERNS[4].regex, 'Bearer <secret>');
+  text = text.replace(PRIVACY_PATTERNS[5].regex, match => match.replace(/\s*[:=]\s*[^\s,;]+$/, '=<secret>'));
+  text = text.replace(PRIVACY_PATTERNS[6].regex, '<phone>');
+  text = text.replace(PRIVACY_PATTERNS[7].regex, '<host>');
+  text = text.replace(PRIVACY_PATTERNS[8].regex, '<secret>');
+  return text;
+}
+
+function sanitizeDeep(value, keyHint) {
+  if (value === null || value === undefined) {
+    return value;
+  }
+  if (typeof value === 'string') {
+    return sanitizeText(value);
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => sanitizeDeep(item, keyHint));
+  }
+  if (typeof value === 'object') {
+    const output = {};
+    for (const key of Object.keys(value)) {
+      if (FORBIDDEN_KEYS.includes(key)) {
+        output[key] = '<redacted>';
+      } else {
+        output[key] = sanitizeDeep(value[key], key);
+      }
+    }
+    return output;
+  }
+  return value;
+}
+
+function findPrivacyViolations(text) {
+  const haystack = String(text === undefined || text === null ? '' : text);
+  const findings = [];
+  for (const pattern of PRIVACY_PATTERNS) {
+    pattern.regex.lastIndex = 0;
+    if (pattern.regex.test(haystack)) {
+      findings.push(pattern.name);
+    }
+  }
+  return findings;
+}
+
+function assertSanitized(value, label) {
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  const findings = findPrivacyViolations(text);
+  if (findings.length > 0) {
+    throw new AuditError('PRIVACY_VIOLATION', 'Unsanitized ' + (label || 'payload') + ': ' + findings.join(','), {
+      patterns: findings
+    });
+  }
+  return value;
+}
+
+/* ------------------------------------------------------------------ */
+/* Safe label whitelist                                                */
+/* ------------------------------------------------------------------ */
+
+const SAFE_LABELS_EXACT = Object.freeze(new Set([
+  // Shell / hub chrome
+  '控制中枢分区切换', '多开账号', '代理网络', '高级代理',
+  '关闭控制中枢', '当前账号徽标', '新建独立美区账号', '打开无痕会话', '打开通用设置',
+  '打开指纹自检', '暂无账号',
+  // Native general settings
+  '通用设置', '返回多开账号', 'Muse SDK 令牌', '已保存', 'Muse 账号授权',
+  '后台推送', '显示回复预览',
+  // Proxy main card
+  '代理主控卡片', '开启代理', '关闭代理', '自动选优', '选优中', '测速', '测速中',
+  '订阅', '刷新', '直连', '普通代理', '链式代理', '链式出口', '链式待启',
+  '普通 · Clash', '未选择链式出口', '未选择节点', '已连接', '运行中', '已停止',
+  '未连接', '连接中', '验证中', '切换中', '待验证', '未测速',
+  '正在测速或切换中', '无法确认代理配置', '正在测速…', '正在自动选优…',
+  // Network automation
+  '网络切换', '规则 ▾', '收起 ▴', '展开 ▾', '已手动覆盖', '手动操作优先',
+  '蜂窝网络', 'Wi-Fi', '离线', 'Wi-Fi 规则', '+ 自定义规则', '暂无 Wi-Fi 规则',
+  // Auto schedule / diagnostics
+  '自动优选巡检', '自动切换', '自动测速间隔', '切换冷却时间',
+  '本地诊断日志', '暂无记录', '查看 ▾', '仅本地记录脱敏事件与耗时，不含节点/地址/聊天',
+  '复制', '已复制', '清空', '暂无代理诊断事件',
+  // Node explorer
+  '节点列表', '仅看可用', '搜索节点', '清空搜索', '显示全部节点',
+  '按延迟排序', '当前', '当前出口', '评分',
+  // Advanced proxy
+  '智能筛选', '链式出口设置卡片', '落地代理设置卡片', '自动优选', '指定节点',
+  '修改落地代理配置', '收起落地代理编辑', '保存并启用链式出口', '保存链式代理配置',
+  '链路检测', '高级设置 ▾', '高级设置 ▴', '严格协议门控', '跳过证书验证',
+  '拒绝海外 QUIC', '机场域名直连', '容灾池大小', '连续故障阈值',
+  // Generic safe chrome
+  '设置', 'Settings', '偏好设置', '通用', '账户', '账号', '外观', '显示', '通知',
+  '隐私', '安全', '关于', 'General', 'Account', 'Appearance', 'Notifications',
+  'Privacy', 'About', '返回', 'Back', '关闭', 'Close', '完成', 'Done', '保存',
+  'Save', '取消', 'Cancel', '编辑', '展开', '收起',
+  // Destructive labels are only ever detected, never tapped.
+  '退出登录', '删除账号', '清空数据', '重置', '清空会话', '删除'
+]));
+
+const SAFE_LABEL_PATTERNS = Object.freeze([
+  /^控制悬浮条/,
+  /^当前账号徽标/,
+  /^隔离防护状态，/,
+  /^切换进度 /,
+  /^代理主控卡片/,
+  /^代理状态 /,
+  /^代理开关，/,
+  /^订阅栏，/,
+  /^网络切换状态 /,
+  /^网络自动切换总开关/,
+  /^(展开|收起)网络自动切换(规则|设置)$/,
+  /^自动优选巡检，/,
+  /^\d+ 条记录$/,
+  /^节点列表 · \d+$/,
+  /^(展开|收起)节点列表，共\d+个节点$/,
+  /^地区筛选 /,
+  /^展开更多节点，已显示 /,
+  /^展开更多超时节点，已显示 /,
+  /^后台推送 /,
+  /^高级设置 [▴▾]$/,
+  /^链式出口总开关/,
+  /^落地代理设置卡片$/,
+  /^链式出口设置卡片$/,
+  /^Muse SDK 令牌$/
+]);
+
+const GLOBAL_CHROME_LABELS = Object.freeze(new Set([
+  '控制中枢分区切换', '多开账号', '代理网络', '高级代理', '关闭控制中枢',
+  '设置', 'Settings', '返回', 'Back', '关闭', 'Close', '完成', 'Done',
+  '保存', 'Save', '取消', 'Cancel'
+]));
+
+const DESTRUCTIVE_LABELS = Object.freeze([
+  '退出登录', '删除账号', '清空数据', '重置', '清空会话', '删除'
+]);
+
+const PROXY_STATUS_TOKENS = Object.freeze([
+  '已连接', '运行中', '已停止', '未连接', '连接中', '验证中', '切换中', '直连',
+  '普通代理', '链式代理', '链式出口', '链式待启', '普通 · Clash', '未选择链式出口',
+  '未选择节点', '正在测速或切换中', '无法确认代理配置', '正在测速…', '正在自动选优…',
+  '待验证', '未测速'
+]);
+
+/**
+ * Dynamic chrome strings can embed subscription names, Wi-Fi SSIDs, landing
+ * hostnames or account labels. Collapse them to a fixed vocabulary; only
+ * known status tokens survive.
+ */
+function canonicalSafeLabel(text) {
+  const value = String(text || '');
+  if (/^控制悬浮条/.test(value)) return '控制悬浮条';
+  if (/^当前账号徽标/.test(value)) return '当前账号徽标';
+  if (/^隔离防护状态，/.test(value)) return '隔离防护状态';
+  if (/^代理开关，/.test(value)) return '代理开关';
+  if (/^订阅栏，/.test(value)) return '订阅栏';
+  if (/^网络切换状态 /.test(value)) return '网络切换状态';
+  if (/^网络自动切换总开关/.test(value)) {
+    return '网络自动切换总开关' + (/当前开启/.test(value) ? ' 开启' : (/当前关闭/.test(value) ? ' 关闭' : ''));
+  }
+  if (/^自动优选巡检，/.test(value)) return '自动优选巡检';
+  if (/^后台推送 /.test(value)) return '后台推送';
+  if (/^代理主控卡片/.test(value)) {
+    const tokens = [];
+    const status = PROXY_STATUS_TOKENS.find(token => new RegExp('状态[^，]*' + token).test(value));
+    if (status) tokens.push('状态' + status);
+    if (/模式[^，]*链式/.test(value)) tokens.push('模式链式');
+    else if (/模式[^，]*普通/.test(value)) tokens.push('模式普通');
+    else if (/模式[^，]*直连/.test(value)) tokens.push('模式直连');
+    return tokens.length > 0 ? '代理主控卡片 ' + tokens.join(' ') : '代理主控卡片';
+  }
+  if (/^代理状态 /.test(value)) {
+    const statuses = PROXY_STATUS_TOKENS.filter(token => value.indexOf(token) >= 0);
+    return statuses.length > 0 ? '代理状态 ' + statuses.join(' ') : '代理状态';
+  }
+  if (/^节点列表 · \d+$/.test(value)) return '节点列表';
+  return null;
+}
+
+function safeLabel(value) {
+  const text = String(value === undefined || value === null ? '' : value).trim();
+  if (!text || text.length > 120 || /[\r\n]/.test(text)) {
+    return null;
+  }
+  const canonical = canonicalSafeLabel(text);
+  if (canonical) {
+    return canonical;
+  }
+  const sanitized = sanitizeText(text);
+  if (sanitized !== text) {
+    return null;
+  }
+  if (SAFE_LABELS_EXACT.has(text)) {
+    return text;
+  }
+  for (const pattern of SAFE_LABEL_PATTERNS) {
+    if (pattern.test(text)) {
+      return text;
+    }
+  }
+  return null;
+}
+
+/* ------------------------------------------------------------------ */
+/* HDC client                                                          */
+/* ------------------------------------------------------------------ */
+
+function createHdc(target, dependencies) {
+  const safeTarget = assertSafeTarget(target);
+  const execute = (dependencies && dependencies.execute) || execFileAsync;
+
+  async function run(args, options) {
+    const settings = Object.assign({
+      windowsHide: true,
+      timeout: 30000,
+      maxBuffer: 64 * 1024 * 1024,
+      encoding: 'utf8'
+    }, options || {});
+    try {
+      const result = await execute('hdc', ['-t', safeTarget].concat(args), settings);
+      return {
+        stdout: result.stdout || '',
+        stderr: result.stderr || '',
+        exitCode: 0,
+        failed: false
+      };
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        throw new AuditError('HDC_NOT_FOUND', 'hdc executable was not found on PATH');
+      }
+      const stdout = error && typeof error.stdout === 'string' ? error.stdout : '';
+      const stderr = error && typeof error.stderr === 'string' ? error.stderr : '';
+      return {
+        stdout,
+        stderr,
+        exitCode: typeof error.code === 'number' ? error.code : 1,
+        failed: true,
+        timedOut: Boolean(error && error.killed)
+      };
+    }
+  }
+
+  async function shell(command, options) {
+    const settings = Object.assign({ timeout: 30000 }, options || {});
+    const result = await run(['shell', command], settings);
+    const text = (result.stdout || '') + (result.stderr ? '\n' + result.stderr : '');
+    if (result.timedOut) {
+      throw new AuditError('HDC_TIMEOUT', 'Device shell command timed out');
+    }
+    if (!settings.allowFailure) {
+      if (result.failed || /\[Fail\]|error: failed to start ability|error: failed|Error opening file|inaccessible or not found|command not found|Permission denied|No such file or directory/i.test(text)) {
+        throw new AuditError('HDC_SHELL_FAILED', 'Device shell command failed: ' + sanitizeText(text.split(/\r?\n/)[0] || 'unknown'));
+      }
+    }
+    return text;
+  }
+
+  async function tryShell(command, options) {
+    try {
+      const text = await shell(command, Object.assign({ allowFailure: true }, options || {}));
+      const failed = /\[Fail\]|^error:|error: failed|Permission denied|No such file or directory|command not found/i.test(text);
+      return { ok: !failed, text: text, errorCode: failed ? 'SHELL_REPORTED_FAILURE' : null };
+    } catch (error) {
+      return { ok: false, text: '', errorCode: error && error.code ? error.code : 'SHELL_ERROR' };
+    }
+  }
+
+  async function receive(remote, localFile, options) {
+    if (path.basename(localFile) !== localFile && !path.isAbsolute(localFile)) {
+      throw new AuditError('UNSAFE_LOCAL_PATH', 'Local artifact path must be absolute');
+    }
+    const fileName = path.basename(localFile);
+    if (!/^[A-Za-z0-9_.-]+$/.test(fileName)) {
+      throw new AuditError('UNSAFE_LOCAL_FILE', 'Unsafe local artifact filename');
+    }
+    ensureDir(path.dirname(localFile));
+    const result = await run(['file', 'recv', remote, fileName], Object.assign({
+      cwd: path.dirname(localFile),
+      timeout: 180000
+    }, options || {}));
+    const text = (result.stdout || '') + (result.stderr ? '\n' + result.stderr : '');
+    if (result.failed || /\[Fail\]|error: failed|No such file or directory/i.test(text)) {
+      throw new AuditError('HDC_RECV_FAILED', 'Failed to receive device file');
+    }
+    if (!fs.existsSync(localFile)) {
+      throw new AuditError('HDC_RECV_MISSING', 'Received file is missing locally');
+    }
+    return localFile;
+  }
+
+  return { target: safeTarget, run, shell, tryShell, receive };
+}
+
+/* ------------------------------------------------------------------ */
+/* Device info / launch / stay-awake                                   */
+/* ------------------------------------------------------------------ */
+
+function parseOsVersion(fullName) {
+  const match = String(fullName || '').match(/OpenHarmony-(\d+)\.(\d+)\.(\d+)\.(\d+)/i);
+  if (!match) {
+    return { osName: String(fullName || '').trim().split('-')[0] || 'unknown', osMajor: UNAVAILABLE, osMinor: UNAVAILABLE, osPatch: UNAVAILABLE, buildNumber: UNAVAILABLE };
+  }
+  return {
+    osName: 'OpenHarmony',
+    osMajor: Number(match[1]),
+    osMinor: Number(match[2]),
+    osPatch: Number(match[3]),
+    buildNumber: Number(match[4])
+  };
+}
+
+async function getDeviceInfo(hdc, options) {
+  const info = { target: hdc.target, capturedAt: new Date().toISOString() };
+  const full = await hdc.tryShell('param get const.ohos.fullname');
+  info.os = full.ok ? parseOsVersion(full.text.trim()) : { osName: UNAVAILABLE };
+  const arch = await hdc.tryShell('uname -m');
+  info.arch = arch.ok && arch.text.trim() ? arch.text.trim() : UNAVAILABLE;
+  const model = await hdc.tryShell('param get const.product.model');
+  info.model = model.ok && model.text.trim() ? sanitizeText(model.text.trim()) : UNAVAILABLE;
+  info.screen = options && options.screen ? options.screen : await getDisplaySize(hdc);
+  return info;
+}
+
+async function getDisplaySize(hdc) {
+  const layout = await safeDumpLayout(hdc, null);
+  if (!layout || !layout.root) {
+    return { width: UNAVAILABLE, height: UNAVAILABLE };
+  }
+  const bounds = boundsOf(layout.root.attributes || {});
+  if (!bounds) {
+    return { width: UNAVAILABLE, height: UNAVAILABLE };
+  }
+  return { width: bounds[2] - bounds[0], height: bounds[3] - bounds[1] };
+}
+
+async function withStayAwake(target, fn, options) {
+  const settings = options || {};
+  const hdc = settings.hdc || createHdc(target);
+  const power = settings.power || { setmode602: false, wakeup: false, restored600: false, errors: [] };
+  try {
+    const setMode = await hdc.tryShell('power-shell setmode 602');
+    power.setmode602 = setMode.ok;
+    if (!setMode.ok) {
+      power.errors.push({ step: 'setmode602', errorCode: setMode.errorCode });
+    }
+    const wake = await hdc.tryShell('power-shell wakeup');
+    power.wakeup = wake.ok;
+    if (!wake.ok) {
+      power.errors.push({ step: 'wakeup', errorCode: wake.errorCode });
+    }
+    const result = await fn({ hdc: hdc, power: power });
+    return { result: result, power: power };
+  } finally {
+    const restore = await hdc.tryShell('power-shell setmode 600');
+    power.restored600 = restore.ok;
+    if (!restore.ok) {
+      power.errors.push({ step: 'restore600', errorCode: restore.errorCode });
+    }
+  }
+}
+
+function parseLockError(text) {
+  const source = String(text || '');
+  if (/10106102/.test(source) || /screen is locked/i.test(source)) {
+    return { status: 'blocked_screen_locked', errorCode: 10106102 };
+  }
+  return null;
+}
+
+async function startApp(hdc, bundle, ability) {
+  const text = await hdc.shell('aa start -b ' + bundle + ' -a ' + ability, { allowFailure: true });
+  const locked = parseLockError(text);
+  if (locked) {
+    return { ok: false, status: locked.status, errorCode: locked.errorCode };
+  }
+  if (/error:|failed/i.test(text)) {
+    const codeMatch = String(text).match(/Error Code:\s*(\d+)/);
+    return {
+      ok: false,
+      status: 'launch_failed',
+      errorCode: codeMatch ? Number(codeMatch[1]) : null
+    };
+  }
+  return { ok: true, status: 'launched' };
+}
+
+async function pidFor(hdc, bundle) {
+  const text = await hdc.tryShell('pidof ' + bundle);
+  if (!text.ok) {
+    return '';
+  }
+  const candidates = text.text.trim().split(/\s+/);
+  return candidates.find(value => /^\d+$/.test(value)) || '';
+}
+
+async function waitForPid(hdc, bundle, timeoutMs) {
+  const deadline = Date.now() + (timeoutMs || 10000);
+  while (Date.now() < deadline) {
+    const pid = await pidFor(hdc, bundle);
+    if (pid) {
+      return pid;
+    }
+    await wait(500);
+  }
+  return '';
+}
+
+async function detectLockState(hdc) {
+  const dump = await hdc.tryShell('hidumper -s WindowManagerService -a -a', { timeout: 30000 });
+  if (!dump.ok) {
+    return { locked: 'unknown', evidence: 'window-dump-unavailable' };
+  }
+  const lines = dump.text.split(/\r?\n/);
+  const focusLine = lines.find(line => /^Focus window:\s*\d+/.test(line.trim()));
+  const focusId = focusLine ? Number(focusLine.trim().replace(/^Focus window:\s*/, '').trim()) : null;
+  for (const line of lines) {
+    const match = line.trim().match(/^(SCBScreenLock\d*)\s+(\d+)\s+(\d+)\s+(\d+)\s+/);
+    if (match && Number(match[4]) === focusId) {
+      return { locked: true, evidence: 'screen-lock-window-focused' };
+    }
+  }
+  return { locked: false, evidence: focusId === null ? 'focus-window-unknown' : 'screen-lock-window-not-focused' };
+}
+
+/* ------------------------------------------------------------------ */
+/* Memory telemetry                                                    */
+/* ------------------------------------------------------------------ */
+
+function parseProcStatus(text) {
+  const source = String(text || '');
+  const number = pattern => {
+    const match = source.match(pattern);
+    return match ? Number(match[1]) : null;
+  };
+  return {
+    rssKb: number(/VmRSS:\s*(\d+)\s*kB/),
+    hwmKb: number(/VmHWM:\s*(\d+)\s*kB/),
+    vmSwapKb: number(/VmSwap:\s*(\d+)\s*kB/),
+    threads: number(/Threads:\s*(\d+)/)
+  };
+}
+
+function parseHidumperMem(text) {
+  const source = String(text || '');
+  // The summary row begins with "Total" and contains ten kB columns.
+  const match = source.match(/^\s*Total\s+(\d+(?:\s+\d+){9})\s*$/m);
+  if (!match) {
+    return null;
+  }
+  const columns = match[1].trim().split(/\s+/).map(Number);
+  return {
+    pssTotalKb: columns[0],
+    sharedCleanKb: columns[1],
+    sharedDirtyKb: columns[2],
+    privateCleanKb: columns[3],
+    privateDirtyKb: columns[4],
+    swapTotalKb: columns[5]
+  };
+}
+
+async function sampleMemory(targetOrHdc, pid) {
+  const hdc = typeof targetOrHdc === 'string' ? createHdc(targetOrHdc) : targetOrHdc;
+  const numericPid = String(pid === undefined || pid === null ? '' : pid).trim();
+  const result = {
+    pid: /^\d+$/.test(numericPid) ? Number(numericPid) : UNAVAILABLE,
+    sampledAt: new Date().toISOString(),
+    rssKb: UNAVAILABLE,
+    hwmKb: UNAVAILABLE,
+    vmSwapKb: UNAVAILABLE,
+    threads: UNAVAILABLE,
+    pssTotalKb: UNAVAILABLE,
+    source: 'hidumper --mem <pid> and /proc/<pid>/status'
+  };
+  if (!/^\d+$/.test(numericPid)) {
+    result.reason = 'invalid-pid';
+    return result;
+  }
+  const status = await hdc.tryShell('cat /proc/' + numericPid + '/status');
+  if (status.ok) {
+    const parsed = parseProcStatus(status.text);
+    if (parsed.rssKb !== null) result.rssKb = parsed.rssKb;
+    if (parsed.hwmKb !== null) result.hwmKb = parsed.hwmKb;
+    if (parsed.vmSwapKb !== null) result.vmSwapKb = parsed.vmSwapKb;
+    if (parsed.threads !== null) result.threads = parsed.threads;
+  }
+  const memory = await hdc.tryShell('hidumper --mem ' + numericPid, { timeout: 30000 });
+  if (memory.ok) {
+    const parsed = parseHidumperMem(memory.text);
+    if (parsed) {
+      result.pssTotalKb = parsed.pssTotalKb;
+      result.pssDetailKb = {
+        sharedCleanKb: parsed.sharedCleanKb,
+        sharedDirtyKb: parsed.sharedDirtyKb,
+        privateCleanKb: parsed.privateCleanKb,
+        privateDirtyKb: parsed.privateDirtyKb,
+        swapTotalKb: parsed.swapTotalKb
+      };
+    }
+  }
+  if (result.rssKb === UNAVAILABLE && result.pssTotalKb === UNAVAILABLE) {
+    result.reason = 'process-metrics-unavailable';
+  }
+  return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* Frame telemetry                                                     */
+/* ------------------------------------------------------------------ */
+
+function parseHitchCounters(text) {
+  const source = String(text || '');
+  const counters = {};
+  const regex = /more than\s+([\d.]+)\s*ms\s+(\d+)/gi;
+  let match = regex.exec(source);
+  while (match) {
+    const threshold = String(match[1]);
+    if (threshold === '16.67' || threshold === '16.7') counters.over16_67Ms = Number(match[2]);
+    else if (threshold === '33') counters.over33Ms = Number(match[2]);
+    else if (threshold === '66') counters.over66Ms = Number(match[2]);
+    else counters['over' + threshold.replace('.', '_') + 'Ms'] = Number(match[2]);
+    match = regex.exec(source);
+  }
+  return Object.keys(counters).length > 0 ? counters : null;
+}
+
+function parseDisplayFpsCounts(text) {
+  const source = String(text || '');
+  const rates = [];
+  const regex = /Refresh Rate:\s*(\d+)\s*,\s*Count:\s*(\d+)/gi;
+  let match = regex.exec(source);
+  while (match) {
+    rates.push({ refreshHz: Number(match[1]), count: Number(match[2]) });
+    match = regex.exec(source);
+  }
+  return rates.length > 0 ? rates : null;
+}
+
+function computeDisplayCompositionFps(previous, current, elapsedMs) {
+  if (!previous || !current || !Array.isArray(previous.rates) || !Array.isArray(current.rates) || !(elapsedMs > 0)) {
+    return UNAVAILABLE;
+  }
+  const previousByRate = new Map(previous.rates.map(item => [item.refreshHz, item.count]));
+  let delta = 0;
+  for (const item of current.rates) {
+    const before = previousByRate.get(item.refreshHz);
+    if (typeof before === 'number' && item.count >= before) {
+      delta += item.count - before;
+    }
+  }
+  return Math.round((delta * 1000 / elapsedMs) * 100) / 100;
+}
+
+async function findWindowName(hdc, pid, windowHint) {
+  const dump = await hdc.tryShell('hidumper -s WindowManagerService -a -a', { timeout: 30000 });
+  if (!dump.ok) {
+    return UNAVAILABLE;
+  }
+  const targetPid = String(pid);
+  const candidates = [];
+  for (const line of dump.text.split(/\r?\n/)) {
+    const fields = line.trim().split(/\s+/);
+    if (fields.length < 5) continue;
+    const name = fields[0];
+    const pidField = fields[2];
+    if (pidField !== targetPid) continue;
+    if (!/^[A-Za-z0-9_.-]+$/.test(name)) continue;
+    if (name.startsWith('SCB') || name.startsWith('__')) continue;
+    candidates.push(name);
+  }
+  if (candidates.length === 0) {
+    return UNAVAILABLE;
+  }
+  if (windowHint && candidates.includes(windowHint)) {
+    return windowHint;
+  }
+  return candidates[0];
+}
+
+async function sampleFrameMetrics(targetOrHdc, bundle, options) {
+  const hdc = typeof targetOrHdc === 'string' ? createHdc(targetOrHdc) : targetOrHdc;
+  const settings = options || {};
+  const pid = settings.pid || await pidFor(hdc, bundle);
+  const windowName = settings.windowName || await findWindowName(hdc, pid, settings.windowHint);
+  const result = {
+    sampledAt: new Date().toISOString(),
+    source: 'RenderService per-window hitch counters + system display refresh distribution; not app renderer FPS',
+    pid: pid ? Number(pid) : UNAVAILABLE,
+    windowName: windowName,
+    hitchCounts: UNAVAILABLE,
+    perWindowFps: UNAVAILABLE,
+    displayRefreshDistribution: UNAVAILABLE,
+    displayCompositionFps: UNAVAILABLE,
+    mainProcessBufferCommit: UNAVAILABLE,
+    rendererFps: UNAVAILABLE,
+    rendererAttribution: 'unavailable; no reliable app-to-renderer process mapping'
+  };
+  if (windowName !== UNAVAILABLE && /^[A-Za-z0-9_.-]+$/.test(windowName)) {
+    const hitch = await hdc.tryShell('hidumper -s RenderService -a "hitchs ' + windowName + '"');
+    if (hitch.ok) {
+      const counters = parseHitchCounters(hitch.text);
+      if (counters) result.hitchCounts = counters;
+    }
+    const fps = await hdc.tryShell('hidumper -s RenderService -a "fps ' + windowName + '"');
+    if (fps.ok) {
+      const numbers = [];
+      const regex = /(?:fps|FPS)\s*[:=]?\s*([\d.]+)/g;
+      let match = regex.exec(fps.text);
+      while (match) {
+        const value = Number(match[1]);
+        if (Number.isFinite(value) && value >= 0 && value <= 240) numbers.push(value);
+        match = regex.exec(fps.text);
+      }
+      if (numbers.length > 0) {
+        result.perWindowFps = { samples: numbers, median: median(numbers), max: Math.max(...numbers) };
+      }
+    }
+  }
+  const counts = await hdc.tryShell('hidumper -s RenderService -a fpsCount');
+  if (counts.ok) {
+    const rates = parseDisplayFpsCounts(counts.text);
+    if (rates) {
+      result.displayRefreshDistribution = rates;
+      if (settings.previousDisplayCounts && settings.previousDisplayAtMs) {
+        const elapsed = Date.now() - settings.previousDisplayAtMs;
+        result.displayCompositionFps = computeDisplayCompositionFps(settings.previousDisplayCounts, { rates: rates }, elapsed);
+      }
+    }
+  }
+  if (settings.traceSummary) {
+    result.mainProcessBufferCommit = settings.traceSummary;
+  }
+  return result;
+}
+
+function parseTraceTimestamp(line) {
+  const match = line.match(/\s(\d+\.\d+):\s+(?:tracing_mark_write|print):/);
+  return match ? Number(match[1]) : null;
+}
+
+function summarizeIntervals(stampsMs, sourceDescription) {
+  const unique = [...new Set(stampsMs)].sort((a, b) => a - b);
+  const intervals = unique.slice(1).map((value, index) => value - unique[index]);
+  if (unique.length < 2 || intervals.length === 0) {
+    return {
+      available: false,
+      source: sourceDescription,
+      frames: unique.length,
+      medianFps: UNAVAILABLE,
+      p95FrameMs: UNAVAILABLE,
+      p99FrameMs: UNAVAILABLE,
+      maxFrameMs: UNAVAILABLE,
+      longFrameCountOver50ms: UNAVAILABLE,
+      droppedFrames: UNAVAILABLE
+    };
+  }
+  const start = unique[0];
+  const end = unique[unique.length - 1];
+  // One-second buckets give a genuine median FPS rather than a single average.
+  const buckets = new Map();
+  for (const stamp of unique) {
+    const bucket = Math.floor((stamp - start) / 1000);
+    buckets.set(bucket, (buckets.get(bucket) || 0) + 1);
+  }
+  const fullBucketCount = Math.max(0, Math.floor((end - start) / 1000) - 1);
+  const bucketFps = [];
+  for (const [bucket, count] of buckets.entries()) {
+    if (bucket === 0 && fullBucketCount > 0) continue;
+    if (bucket >= fullBucketCount + 1) continue;
+    bucketFps.push(count);
+  }
+  return {
+    available: true,
+    source: sourceDescription,
+    frames: unique.length,
+    durationMs: Math.round(end - start),
+    medianFps: bucketFps.length > 0 ? median(bucketFps) : Math.round((unique.length - 1) * 1000 / Math.max(1, end - start) * 100) / 100,
+    overallFps: Math.round((unique.length - 1) * 1000 / Math.max(1, end - start) * 100) / 100,
+    p95FrameMs: Math.round(percentile(intervals, 0.95) * 100) / 100,
+    p99FrameMs: Math.round(percentile(intervals, 0.99) * 100) / 100,
+    maxFrameMs: Math.round(Math.max(...intervals) * 100) / 100,
+    longFrameCountOver50ms: intervals.filter(value => value > 50).length,
+    longFrameCountOver33ms: intervals.filter(value => value > 33.34).length,
+    droppedFrames: UNAVAILABLE,
+    droppedFramesReason: 'no reliable display-vsync-to-app-buffer mapping'
+  };
+}
+
+function parseFrameTraceText(text, pid, sourceDescription) {
+  const targetPid = String(pid);
+  if (!/^\d+$/.test(targetPid)) {
+    return summarizeIntervals([], sourceDescription || 'hitrace NativeWindowFlushBuffer');
+  }
+  const stamps = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    if (!line.includes('B|' + targetPid + '|') || !line.includes('H:NativeWindowFlushBuffer')) continue;
+    const stamp = parseTraceTimestamp(line);
+    if (stamp !== null) stamps.push(stamp * 1000);
+  }
+  return summarizeIntervals(stamps, sourceDescription || 'main app process NativeWindowFlushBuffer submissions during scripted motion; not display FPS');
+}
+
+function parseFrameTraceFile(file, pid) {
+  const text = fs.readFileSync(file, 'utf8');
+  return parseFrameTraceText(text, pid, 'main app process NativeWindowFlushBuffer submissions during scripted motion; not display FPS');
+}
+
+/* ------------------------------------------------------------------ */
+/* Fault logs                                                          */
+/* ------------------------------------------------------------------ */
+
+const FAULT_TYPES = ['cppcrash', 'jscrash', 'sysfreeze', 'appfreeze', 'fdsan', 'hisysevent', 'processfreeze'];
+
+function parseFaultList(text) {
+  const entries = [];
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const name = raw.trim();
+    if (!/^[a-z]+-[A-Za-z0-9_.]+-\d{5,}-\d{8,}\.log$/i.test(name)) continue;
+    const type = FAULT_TYPES.find(item => name.startsWith(item + '-'));
+    if (!type) continue;
+    const bundle = Object.keys(APPS).map(key => APPS[key].bundle).find(item => name.includes(item)) || null;
+    entries.push({ name: name, type: type, bundle: bundle || 'other' });
+  }
+  return entries;
+}
+
+async function snapshotFaultlogs(targetOrHdc) {
+  const hdc = typeof targetOrHdc === 'string' ? createHdc(targetOrHdc) : targetOrHdc;
+  const result = {
+    capturedAt: new Date().toISOString(),
+    supported: false,
+    source: 'hidumper -s 1201 -a "-p Faultlogger -LogSuffixWithMs"',
+    directPathAccess: 'unknown',
+    totalEntries: UNAVAILABLE,
+    entries: []
+  };
+  // Try the literal faultlog directory first; many retail builds deny the
+  // shell user, in which case the Hiview faultlogger plugin is the fallback.
+  const direct = await hdc.tryShell('ls /data/log/faultlog/faultlogger');
+  if (direct.ok && direct.text.trim()) {
+    result.directPathAccess = 'available';
+    const names = direct.text.split(/\r?\n/).map(line => line.trim()).filter(name => /^[A-Za-z0-9_.-]+\.log$/.test(name));
+    const entries = parseFaultList(names.join('\n'));
+    result.supported = true;
+    result.totalEntries = names.length;
+    result.entries = entries.filter(entry => entry.bundle !== 'other');
+    return result;
+  }
+  result.directPathAccess = direct.ok ? 'empty' : 'permission-denied';
+  const dump = await hdc.tryShell('hidumper -s 1201 -a "-p Faultlogger -LogSuffixWithMs"', { timeout: 30000 });
+  if (!dump.ok) {
+    result.reason = 'faultlogger-unavailable';
+    return result;
+  }
+  const entries = parseFaultList(dump.text);
+  const allNames = String(dump.text || '').split(/\r?\n/).filter(line => /\.log\s*$/.test(line.trim()));
+  result.supported = entries.length > 0 || allNames.length > 0;
+  result.totalEntries = allNames.length;
+  result.entries = entries.filter(entry => entry.bundle !== 'other');
+  return result;
+}
+
+function newFaultlogs(before, after, bundle) {
+  const known = new Set(((before && before.entries) || []).map(entry => entry.name));
+  return ((after && after.entries) || []).filter(entry => entry.bundle === bundle && !known.has(entry.name));
+}
+
+/* ------------------------------------------------------------------ */
+/* ArkUI layout dump / structural extraction                           */
+/* ------------------------------------------------------------------ */
+
+function boundsOf(attributes) {
+  const raw = String((attributes && attributes.bounds) || '');
+  const match = raw.match(/\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]/);
+  if (!match) return null;
+  const values = match.slice(1).map(Number);
+  if (values[2] <= values[0] || values[3] <= values[1]) return null;
+  return values;
+}
+
+function centerOf(attributes) {
+  const bounds = boundsOf(attributes);
+  if (!bounds) return null;
+  return [Math.round((bounds[0] + bounds[2]) / 2), Math.round((bounds[1] + bounds[3]) / 2)];
+}
+
+function isVisible(attributes) {
+  return String((attributes && attributes.visible) || '') !== 'false' &&
+    String((attributes && attributes.enabled) || '') !== 'false';
+}
+
+function textOf(attributes) {
+  const values = [];
+  for (const key of ['text', 'accessibilityText', 'description', 'originalText']) {
+    const value = String((attributes && attributes[key]) || '').trim();
+    if (value && !values.includes(value)) values.push(value);
+  }
+  return values;
+}
+
+async function safeDumpLayout(hdc, bundle) {
+  const remote = '/data/local/tmp/muse-audit-layout.json';
+  const command = bundle && /^[A-Za-z0-9_.]+$/.test(bundle)
+    ? 'uitest dumpLayout -b ' + bundle + ' -p ' + remote
+    : 'uitest dumpLayout -p ' + remote;
+  const dump = await hdc.tryShell(command, { timeout: 45000 });
+  if (!dump.ok) {
+    return { root: null, errorCode: 'DUMP_LAYOUT_FAILED' };
+  }
+  const raw = await hdc.tryShell('cat ' + remote, { timeout: 30000 });
+  await hdc.tryShell('rm -f ' + remote);
+  if (!raw.ok || !raw.text.trim()) {
+    return { root: null, errorCode: 'DUMP_LAYOUT_EMPTY' };
+  }
+  try {
+    return { root: JSON.parse(raw.text), errorCode: null };
+  } catch (error) {
+    return { root: null, errorCode: 'DUMP_LAYOUT_PARSE_FAILED' };
+  }
+}
+
+function walkLayout(root) {
+  const entries = [];
+  function visit(node, depth, inWeb, webRootIndex) {
+    if (!node || typeof node !== 'object') return;
+    const attributes = node.attributes || {};
+    const type = String(attributes.type || '');
+    const isWebRoot = !inWeb && (type.toLowerCase() === 'web' || type.toLowerCase() === 'webview');
+    const entry = {
+      node: node,
+      attributes: attributes,
+      depth: depth,
+      inWeb: inWeb || isWebRoot,
+      isWebRoot: isWebRoot
+    };
+    entries.push(entry);
+    const nextWebRoot = isWebRoot ? entries.length - 1 : webRootIndex;
+    for (const child of node.children || []) {
+      visit(child, depth + 1, entry.inWeb, nextWebRoot);
+    }
+  }
+  visit(root, 0, false, -1);
+  return entries;
+}
+
+function webSubtreeStats(node) {
+  let nodes = 0;
+  let clickable = 0;
+  let textNodes = 0;
+  let scrollable = 0;
+  function visit(current) {
+    if (!current || typeof current !== 'object') return;
+    nodes += 1;
+    const attributes = current.attributes || {};
+    if (String(attributes.clickable || '') === 'true') clickable += 1;
+    if (textOf(attributes).length > 0) textNodes += 1;
+    if (String(attributes.scrollable || '') === 'true') scrollable += 1;
+    for (const child of current.children || []) visit(child);
+  }
+  visit(node);
+  return {
+    bounds: boundsOf(node.attributes || {}),
+    nodeCount: nodes,
+    clickableCount: clickable,
+    textNodeCount: textNodes,
+    scrollableCount: scrollable
+  };
+}
+
+function summarizeLayout(root, options) {
+  const settings = options || {};
+  const entries = walkLayout(root);
+  const webSubtrees = [];
+  const nativeEntries = [];
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index];
+    if (entry.isWebRoot) {
+      webSubtrees.push(webSubtreeStats(entry.node));
+    } else if (!entry.inWeb) {
+      nativeEntries.push(entry);
+    }
+  }
+  const safeLabels = [];
+  const seenLabels = new Set();
+  for (const entry of nativeEntries) {
+    if (!isVisible(entry.attributes)) continue;
+    if (!boundsOf(entry.attributes)) continue;
+    for (const candidate of textOf(entry.attributes)) {
+      const safe = safeLabel(candidate);
+      if (!safe) continue;
+      const key = safe + '|' + JSON.stringify(boundsOf(entry.attributes)) + '|' + String(entry.attributes.type || '');
+      if (seenLabels.has(key)) continue;
+      seenLabels.add(key);
+      safeLabels.push({
+        label: safe,
+        type: String(entry.attributes.type || ''),
+        bounds: boundsOf(entry.attributes),
+        clickable: String(entry.attributes.clickable || '') === 'true'
+      });
+    }
+  }
+  const rootBounds = boundsOf((root && root.attributes) || {}) || [0, 0, 0, 0];
+  const geometry = nativeEntries
+    .filter(entry => boundsOf(entry.attributes))
+    .map(entry => [String(entry.attributes.type || ''), boundsOf(entry.attributes), String(entry.attributes.clickable || '')])
+    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  const digestSource = JSON.stringify({
+    root: rootBounds,
+    native: geometry,
+    web: webSubtrees.map(item => [item.bounds, item.nodeCount, item.clickableCount, item.textNodeCount, item.scrollableCount])
+  });
+  return {
+    capturedAt: new Date().toISOString(),
+    bundle: settings.bundle || null,
+    nodeCount: entries.length,
+    nativeNodeCount: nativeEntries.length,
+    webViewCount: webSubtrees.length,
+    webSubtrees: webSubtrees,
+    native: {
+      nodeCount: nativeEntries.length,
+      clickableCount: nativeEntries.filter(entry => String(entry.attributes.clickable || '') === 'true').length,
+      safeLabels: safeLabels
+    },
+    screen: { width: rootBounds[2] - rootBounds[0], height: rootBounds[3] - rootBounds[1] },
+    geometryDigest: crypto.createHash('sha256').update(digestSource).digest('hex').slice(0, 16)
+  };
+}
+
+function layoutContainsLabel(summary, label) {
+  return ((summary && summary.native && summary.native.safeLabels) || []).some(item => item.label === label);
+}
+
+function countLabelsMatching(summary, predicate) {
+  return ((summary && summary.native && summary.native.safeLabels) || []).filter(item => predicate(item.label)).length;
+}
+
+function detectLayoutOverlap(before, after) {
+  if (!before || !after) {
+    return { value: UNAVAILABLE, reason: 'layout-unavailable' };
+  }
+  const hasWebOnly = before.webViewCount > 0 && after.webViewCount > 0 &&
+    before.nativeNodeCount <= 8 && after.nativeNodeCount <= 8;
+  if (hasWebOnly) {
+    return {
+      value: UNAVAILABLE,
+      reason: 'arkui-exposes-one-web-surface; web DOM pane overlap cannot be proven from layout dump',
+      evidence: 'web-single-surface'
+    };
+  }
+  const height = (before.screen && before.screen.height) || 0;
+  const beforeLabels = (before.native.safeLabels || []).filter(item => {
+    if (GLOBAL_CHROME_LABELS.has(item.label)) return false;
+    if (!height) return true;
+    const mid = (item.bounds[1] + item.bounds[3]) / 2;
+    return mid > height * 0.08 && mid < height * 0.95;
+  });
+  if (beforeLabels.length === 0) {
+    return { value: UNAVAILABLE, reason: 'no-whitelisted-content-labels' };
+  }
+  const afterKeys = new Set((after.native.safeLabels || []).map(item => item.label + '|' + item.bounds.join(',')));
+  const survivors = beforeLabels.filter(item => afterKeys.has(item.label + '|' + item.bounds.join(',')));
+  const ratio = survivors.length / beforeLabels.length;
+  return {
+    value: survivors.length >= 3 && ratio >= 0.35,
+    survivorCount: survivors.length,
+    beforeContentLabelCount: beforeLabels.length,
+    survivorRatio: Math.round(ratio * 1000) / 1000,
+    evidence: 'whitelisted-native-content-labels-still-visible-after-settle'
+  };
+}
+
+function countBoundsJumps(first, second) {
+  if (!first || !second) {
+    return { count: UNAVAILABLE, reason: 'layout-unavailable' };
+  }
+  const key = item => item.label + '|' + item.type;
+  const firstMap = new Map((first.native.safeLabels || []).map(item => [key(item), item.bounds]));
+  let count = 0;
+  const details = [];
+  for (const item of second.native.safeLabels || []) {
+    const prior = firstMap.get(key(item));
+    if (!prior) continue;
+    const dx = Math.abs(item.bounds[0] - prior[0]);
+    const dy = Math.abs(item.bounds[1] - prior[1]);
+    const dw = Math.abs((item.bounds[2] - item.bounds[0]) - (prior[2] - prior[0]));
+    const dh = Math.abs((item.bounds[3] - item.bounds[1]) - (prior[3] - prior[1]));
+    if (dx > 16 || dy > 16 || dw > 16 || dh > 16) {
+      count += 1;
+      if (details.length < 12) details.push({ label: item.label, dx: dx, dy: dy, dw: dw, dh: dh });
+    }
+  }
+  return { count: count, details: details };
+}
+
+function findNodes(rootOrSummary, predicate) {
+  if (rootOrSummary && rootOrSummary.native && rootOrSummary.webViewCount !== undefined) {
+    throw new AuditError('RAW_LAYOUT_REQUIRED', 'findNodes needs the raw layout root, not a summary');
+  }
+  const entries = walkLayout(rootOrSummary);
+  return entries.filter(entry => {
+    if (!isVisible(entry.attributes)) return false;
+    if (!boundsOf(entry.attributes)) return false;
+    return predicate(entry);
+  });
+}
+
+function findNodeByText(root, matcher) {
+  const test = typeof matcher === 'function' ? matcher : value => matcher instanceof RegExp ? matcher.test(value) : value === matcher;
+  const entries = findNodes(root, entry => textOf(entry.attributes).some(test));
+  // Prefer the smallest visible box: the text leaf keeps the tap inside a row.
+  entries.sort((a, b) => {
+    const areaA = (boundsOf(a.attributes)[2] - boundsOf(a.attributes)[0]) * (boundsOf(a.attributes)[3] - boundsOf(a.attributes)[1]);
+    const areaB = (boundsOf(b.attributes)[2] - boundsOf(b.attributes)[0]) * (boundsOf(b.attributes)[3] - boundsOf(b.attributes)[1]);
+    return areaA - areaB;
+  });
+  return entries.length > 0 ? entries[0] : null;
+}
+
+function findAllNodesByText(root, matcher) {
+  const test = typeof matcher === 'function' ? matcher : value => matcher instanceof RegExp ? matcher.test(value) : value === matcher;
+  return findNodes(root, entry => textOf(entry.attributes).some(test));
+}
+
+/** Find the floating capsule. Some builds expose only the badge glyph. */
+function findCapsuleNode(root) {
+  const nativeEntries = findNodes(root, entry => !entry.inWeb);
+  const sorted = nativeEntries.slice().sort((a, b) => {
+    const areaA = (boundsOf(a.attributes)[2] - boundsOf(a.attributes)[0]) * (boundsOf(a.attributes)[3] - boundsOf(a.attributes)[1]);
+    const areaB = (boundsOf(b.attributes)[2] - boundsOf(b.attributes)[0]) * (boundsOf(b.attributes)[3] - boundsOf(b.attributes)[1]);
+    return areaA - areaB;
+  });
+  return sorted.find(entry => textOf(entry.attributes).some(value => /控制悬浮条|当前账号徽标|打开控制中枢|打开控制中心/.test(value))) ||
+    sorted.find(entry => textOf(entry.attributes).some(value => /^[A-Z][0-9]{1,3}$/.test(value.trim()))) ||
+    null;
+}
+
+/**
+ * Expanded pills auto-collapse quickly. Tap the collapsed capsule, then tap
+ * the same screen point again after 320 ms — the expanded pill still covers
+ * that point — to open the Control Hub without a slow intermediate dump.
+ */
+async function doubleTapCapsule(hdc, capsule) {
+  const center = centerOf(capsule.attributes || {});
+  if (!center) return { ok: false, reason: 'no-bounds' };
+  const tapAt = Date.now();
+  await clickNode(hdc, capsule);
+  await wait(320);
+  await hdc.shell('uitest uiInput click ' + center[0] + ' ' + center[1]);
+  return { ok: true, center: center, tapAt: tapAt };
+}
+
+/** Find a chevron/action leaf on the same visual row as an anchor label. */
+function findRowAction(root, anchorMatcher, actionMatcher, rowTolerancePx) {
+  const anchor = findNodeByText(root, anchorMatcher);
+  if (!anchor) return null;
+  const anchorCenter = centerOf(anchor.attributes);
+  if (!anchorCenter) return null;
+  const tolerance = rowTolerancePx || 120;
+  const candidates = findAllNodesByText(root, actionMatcher).filter(entry => {
+    const center = centerOf(entry.attributes);
+    return center && Math.abs(center[1] - anchorCenter[1]) <= tolerance;
+  });
+  candidates.sort((a, b) => {
+    const areaA = (boundsOf(a.attributes)[2] - boundsOf(a.attributes)[0]) * (boundsOf(a.attributes)[3] - boundsOf(a.attributes)[1]);
+    const areaB = (boundsOf(b.attributes)[2] - boundsOf(b.attributes)[0]) * (boundsOf(b.attributes)[3] - boundsOf(b.attributes)[1]);
+    return areaA - areaB;
+  });
+  return candidates.length > 0 ? candidates[0] : null;
+}
+
+async function clickNode(hdc, entry) {
+  const center = centerOf(entry.attributes || {});
+  if (!center) return false;
+  await hdc.shell('uitest uiInput click ' + center[0] + ' ' + center[1]);
+  return true;
+}
+
+async function inputKey(hdc, key) {
+  await hdc.shell('uitest uiInput keyEvent ' + key);
+}
+
+async function swipe(hdc, fromX, fromY, toX, toY, velocity) {
+  const speed = velocity || 1200;
+  await hdc.shell('uitest uiInput swipe ' + Math.round(fromX) + ' ' + Math.round(fromY) + ' ' +
+    Math.round(toX) + ' ' + Math.round(toY) + ' ' + Math.round(speed));
+}
+
+async function fling(hdc, fromX, fromY, toX, toY, velocity, stepLength) {
+  const speed = velocity || 3000;
+  const step = stepLength || 120;
+  await hdc.shell('uitest uiInput fling ' + Math.round(fromX) + ' ' + Math.round(fromY) + ' ' +
+    Math.round(toX) + ' ' + Math.round(toY) + ' ' + Math.round(speed) + ' ' + Math.round(step));
+}
+
+async function captureSnapshot(hdc, remoteName, localFile) {
+  const remote = '/data/local/tmp/' + remoteName;
+  const shot = await hdc.tryShell('snapshot_display -f ' + remote, { timeout: 30000 });
+  if (!shot.ok) {
+    return { ok: false, errorCode: 'SNAPSHOT_DISPLAY_FAILED' };
+  }
+  try {
+    await hdc.receive(remote, localFile, { timeout: 60000 });
+    return { ok: true, file: localFile };
+  } catch (error) {
+    return { ok: false, errorCode: error && error.code ? error.code : 'SNAPSHOT_RECV_FAILED' };
+  } finally {
+    await hdc.tryShell('rm -f ' + remote);
+  }
+}
+
+const IMAGE_ANALYZER = [
+  'import json, sys',
+  'try:',
+  '    from PIL import Image',
+  'except Exception:',
+  '    print(json.dumps({"available": False, "reason": "pillow-unavailable"}))',
+  '    sys.exit(0)',
+  'frames = []',
+  'previous = None',
+  'for file_path in sys.argv[1:]:',
+  '    try:',
+  '        image = Image.open(file_path).convert("L")',
+  '        width, height = image.size',
+  '        image = image.resize((max(1, width // 12), max(1, height // 12)))',
+  '        pixels = list(image.getdata())',
+  '        count = len(pixels)',
+  '        mean = sum(pixels) / count',
+  '        variance = sum((value - mean) * (value - mean) for value in pixels) / count',
+  '        near_white = sum(1 for value in pixels if value >= 245) / count',
+  '        near_black = sum(1 for value in pixels if value <= 10) / count',
+  '        item = {"width": width, "height": height, "meanLuma": round(mean, 2), "lumaStd": round(variance ** 0.5, 2), "nearWhiteRatio": round(near_white, 4), "nearBlackRatio": round(near_black, 4)}',
+  '        if previous is not None:',
+  '            item["diffFromPrev"] = round(sum(abs(a - b) for a, b in zip(pixels, previous)) / count, 2)',
+  '        previous = pixels',
+  '        frames.append(item)',
+  '    except Exception as error:',
+  '        frames.append({"error": type(error).__name__})',
+  'print(json.dumps({"available": True, "frames": frames}))'
+].join('\n');
+
+async function analyzeImages(files) {
+  if (!Array.isArray(files) || files.length === 0) {
+    return { available: false, reason: 'no-frames' };
+  }
+  try {
+    const result = await execFileAsync('python', ['-I', '-c', IMAGE_ANALYZER].concat(files), {
+      windowsHide: true,
+      timeout: 60000,
+      maxBuffer: 16 * 1024 * 1024,
+      encoding: 'utf8'
+    });
+    const parsed = JSON.parse(String(result.stdout || '{}').trim());
+    if (!parsed.available) {
+      return { available: false, reason: parsed.reason || 'image-analyzer-unavailable' };
+    }
+    return parsed;
+  } catch (error) {
+    return { available: false, reason: error && error.code === 'ENOENT' ? 'python-unavailable' : 'image-analysis-failed' };
+  }
+}
+
+function evaluateTransitionFrames(frames, analysis) {
+  const output = {
+    available: Boolean(analysis && analysis.available),
+    frameCount: frames.length,
+    blankOrWhiteFlashFrames: UNAVAILABLE,
+    blankFrames: [],
+    visualSettleMs: UNAVAILABLE,
+    frameSamples: []
+  };
+  if (!analysis || !analysis.available) {
+    output.reason = (analysis && analysis.reason) || 'image-analysis-unavailable';
+    return output;
+  }
+  let blankCount = 0;
+  const pixels = analysis.frames || [];
+  for (let index = 0; index < frames.length; index += 1) {
+    const stats = pixels[index] || {};
+    const isWhite = typeof stats.nearWhiteRatio === 'number' && stats.nearWhiteRatio >= 0.97 && stats.lumaStd < 10;
+    const isBlack = typeof stats.nearBlackRatio === 'number' && stats.nearBlackRatio >= 0.98 && stats.lumaStd < 8;
+    if (isWhite || isBlack) {
+      blankCount += 1;
+      output.blankFrames.push({ index: index, atMs: frames[index].atMs, kind: isWhite ? 'white' : 'black' });
+    }
+    output.frameSamples.push({
+      index: index,
+      atMs: frames[index].atMs,
+      meanLuma: typeof stats.meanLuma === 'number' ? stats.meanLuma : UNAVAILABLE,
+      lumaStd: typeof stats.lumaStd === 'number' ? stats.lumaStd : UNAVAILABLE,
+      nearWhiteRatio: typeof stats.nearWhiteRatio === 'number' ? stats.nearWhiteRatio : UNAVAILABLE,
+      nearBlackRatio: typeof stats.nearBlackRatio === 'number' ? stats.nearBlackRatio : UNAVAILABLE,
+      diffFromPrev: typeof stats.diffFromPrev === 'number' ? stats.diffFromPrev : UNAVAILABLE
+    });
+  }
+  output.blankOrWhiteFlashFrames = blankCount;
+  let lastChangeIndex = 0;
+  for (let index = 1; index < frames.length; index += 1) {
+    const stats = pixels[index] || {};
+    const diff = typeof stats.diffFromPrev === 'number' ? stats.diffFromPrev : null;
+    if (diff !== null && diff > 1.8) {
+      lastChangeIndex = index;
+    }
+  }
+  // Settled at the frame where the last observable visual change occurred,
+  // provided every later sampled frame stayed below the change threshold.
+  let settledAfterChange = lastChangeIndex < frames.length - 1;
+  for (let index = lastChangeIndex + 1; index < frames.length; index += 1) {
+    const stats = pixels[index] || {};
+    if (typeof stats.diffFromPrev === 'number' && stats.diffFromPrev > 1.8) {
+      settledAfterChange = false;
+      break;
+    }
+  }
+  output.visualSettleMs = settledAfterChange && lastChangeIndex > 0 ? frames[lastChangeIndex].atMs : UNAVAILABLE;
+  output.visualChangeFrameCount = lastChangeIndex;
+  return output;
+}
+
+function deleteFilesQuietly(files) {
+  for (const file of files || []) {
+    try { fs.unlinkSync(file); } catch (error) { /* ignore */ }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Transition capture                                                  */
+/* ------------------------------------------------------------------ */
+
+async function captureVisualTransition(hdc, options) {
+  const settings = options || {};
+  const targetTimes = settings.sampleTimesMs || [120, 340, 700, 1300];
+  const tmpDir = ensureDir(settings.tmpDir);
+  const frameRecords = [];
+  const files = [];
+  for (let index = 0; index < targetTimes.length; index += 1) {
+    const at = targetTimes[index];
+    const elapsed = Date.now() - settings.tapAtMs;
+    if (elapsed < at) {
+      await wait(at - elapsed);
+    }
+    const file = path.join(tmpDir, 'frame-' + String(index).padStart(3, '0') + '.jpeg');
+    const captured = await captureSnapshot(hdc, 'muse-audit-frame-' + index + '.jpeg', file);
+    if (captured.ok) {
+      files.push(file);
+      frameRecords.push({ file: file, atMs: Date.now() - settings.tapAtMs });
+    }
+  }
+  const analysis = await analyzeImages(files);
+  const evaluated = evaluateTransitionFrames(frameRecords, analysis);
+  if (!settings.keepFrames) {
+    deleteFilesQuietly(files);
+  }
+  return evaluated;
+}
+
+module.exports = {
+  DEFAULT_TARGET,
+  FORBIDDEN_TARGETS,
+  OUTPUT_ROOT,
+  REPO_ROOT,
+  APPS,
+  APP_ORDER,
+  UNAVAILABLE,
+  AuditError,
+  wait,
+  option,
+  hasFlag,
+  percentile,
+  median,
+  numericValues,
+  assertSafeTarget,
+  resolveTarget,
+  resolveOutputRoot,
+  ensureDir,
+  writeJsonAtomic,
+  writeTextAtomic,
+  sanitizeText,
+  sanitizeDeep,
+  findPrivacyViolations,
+  assertSanitized,
+  safeLabel,
+  DESTRUCTIVE_LABELS,
+  GLOBAL_CHROME_LABELS,
+  createHdc,
+  parseOsVersion,
+  getDeviceInfo,
+  getDisplaySize,
+  withStayAwake,
+  parseLockError,
+  startApp,
+  pidFor,
+  waitForPid,
+  detectLockState,
+  parseProcStatus,
+  parseHidumperMem,
+  sampleMemory,
+  parseHitchCounters,
+  parseDisplayFpsCounts,
+  computeDisplayCompositionFps,
+  findWindowName,
+  sampleFrameMetrics,
+  parseFrameTraceText,
+  parseFrameTraceFile,
+  summarizeIntervals,
+  snapshotFaultlogs,
+  newFaultlogs,
+  boundsOf,
+  centerOf,
+  isVisible,
+  textOf,
+  safeDumpLayout,
+  walkLayout,
+  summarizeLayout,
+  layoutContainsLabel,
+  countLabelsMatching,
+  detectLayoutOverlap,
+  countBoundsJumps,
+  findNodes,
+  findNodeByText,
+  findAllNodesByText,
+  findCapsuleNode,
+  doubleTapCapsule,
+  findRowAction,
+  clickNode,
+  inputKey,
+  swipe,
+  fling,
+  captureSnapshot,
+  analyzeImages,
+  evaluateTransitionFrames,
+  deleteFilesQuietly,
+  captureVisualTransition
+};
