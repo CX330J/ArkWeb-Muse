@@ -75,6 +75,9 @@ export class ConversationReplies {
   }
 
   private key(payload: NotificationPayload): string {
+    if (payload.kind !== 'chat') {
+      return JSON.stringify([payload.profileId, payload.kind, payload.sessionId, payload.messageId || payload.eventId]);
+    }
     return JSON.stringify([payload.profileId, payload.sessionId, payload.messageId || payload.eventId]);
   }
 

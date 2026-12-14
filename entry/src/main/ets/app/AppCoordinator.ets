@@ -5968,12 +5968,24 @@ export class AppCoordinator {
 
   /**
    * Only the current native-owned host reaches this point. Suppress its
-   * chat notifications while the user is viewing that conversation.
+   * chat/approval notifications while the user is viewing that conversation.
    */
   private shouldSuppressWebNotification(payload: NotificationPayload): boolean {
-    return this.conversationReplies.wasRead(payload) || (this.isAppForeground() && payload.profileId === this.activeProfile.id &&
-      (payload.kind !== 'chat' || isViewingReplySession(this.currentUrl, payload.sessionId,
-        payload.mainConversation === true)));
+    if (this.conversationReplies.wasRead(payload)) {
+      return true;
+    }
+    if (!this.isAppForeground() || payload.profileId !== this.activeProfile.id) {
+      return false;
+    }
+    if (payload.kind === 'chat') {
+      return isViewingReplySession(this.currentUrl, payload.sessionId,
+        payload.mainConversation === true);
+    }
+    if (payload.kind === 'approval' && payload.sessionId.length > 0) {
+      return isViewingReplySession(this.currentUrl, payload.sessionId,
+        payload.mainConversation === true);
+    }
+    return true;
   }
 
   private flushPendingReplies(): void {

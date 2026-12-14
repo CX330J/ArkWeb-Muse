@@ -291,6 +291,7 @@ const SAFE_TARGET_QUERY_KEYS: Array<string> = [
   'chat', 'chat_id',
   'sessionid', 'threadid', 'conversationid', 'chatid',
   'task', 'task_id',
+  'approval', 'approval_id', 'review', 'review_id',
   'message', 'message_id',
   'muse_profile', 'muse_session', 'muse_task'
 ];
@@ -706,7 +707,7 @@ function normalizeKind(raw: string): NotificationKind {
   if (raw === 'task') {
     return 'task';
   }
-  if (raw === 'approval') {
+  if (raw === 'approval' || raw === 'review' || raw === 'permission') {
     return 'approval';
   }
   if (raw === 'system') {

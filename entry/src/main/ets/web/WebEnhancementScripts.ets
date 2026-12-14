@@ -572,14 +572,23 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'if(hasFn("notifyPayload")){try{bridge.notifyPayload(JSON.stringify(payload));return;}catch(e){}}' +
   'if(hasFn("notify")){bridge.notify(safeText(payload.title),safeText(payload.body),safeText(payload.tag));}' +
   '}catch(e){}};' +
+  'var inferWebNotificationKind=function(rawKind,data,title,tag){' +
+  'if(rawKind==="chat"||rawKind==="task"||rawKind==="approval"||rawKind==="system"){return rawKind;}' +
+  'if(rawKind==="review"||rawKind==="permission"){return "approval";}' +
+  'var meta=(safeText(data.type)+" "+safeText(data.event)+" "+safeText(data.category)+" "+safeText(tag)).toLowerCase();' +
+  'if(meta.indexOf("approval")>=0||meta.indexOf("review")>=0||meta.indexOf("permission")>=0){return "approval";}' +
+  'var titleText=safeText(title);var titleLower=titleText.toLowerCase();' +
+  'if(titleText.indexOf("审核")>=0||titleText.indexOf("审批")>=0||titleText.indexOf("待确认")>=0' +
+  '||titleLower.indexOf("approval")>=0||titleLower.indexOf("needs review")>=0' +
+  '||titleLower.indexOf("review required")>=0||titleLower.indexOf("pending review")>=0){return "approval";}' +
+  'return "chat";};' +
   'var buildPayload=function(title,body,tag,options){' +
   'var opts=options||{};' +
   'var data=(opts.data&&typeof opts.data==="object")?opts.data:{};' +
   'var sessionId=safeText(data.sessionId||data.session_id||data.thread_id||tag);' +
-  'var messageId=safeText(data.messageId||data.message_id);' +
+  'var messageId=safeText(data.messageId||data.message_id||data.reviewId||data.review_id||data.approvalId||data.approval_id);' +
   'var url=notificationTargetUrl(data.url,sessionId);' +
-  'var kind=safeText(data.kind);' +
-  'if(kind!=="chat"&&kind!=="task"&&kind!=="approval"&&kind!=="system"){kind="chat";}' +
+  'var kind=inferWebNotificationKind(safeText(data.kind),data,title,tag);' +
   // Iteration 31F: title-fallback events carry source:"title" so the native
   // brand-only empty-title guard can distinguish them from page notifications.
   'var source=safeText(opts.source);' +
@@ -764,6 +773,20 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'return chatSockets.length>0?1:0;}catch(e){return 0;}};' +
   'var readId=function(v){return(typeof v==="string"||typeof v==="number")?String(v):"";};' +
   'var readText=function(v){return typeof v==="string"?v:"";};' +
+  'var isApprovalEvent=function(n){' +
+  'if(!n||typeof n!=="string"){return false;}' +
+  'var l=n.toLowerCase();' +
+  'if(l.indexOf("resolved")>=0||l.indexOf("completed")>=0||l.indexOf("approved")>=0' +
+  '||l.indexOf("rejected")>=0||l.indexOf("denied")>=0||l.indexOf("cancel")>=0' +
+  '||l.indexOf("dismiss")>=0||l.indexOf("expired")>=0){return false;}' +
+  'return l==="approval_request"||l==="approval.request"||l==="approval.created"' +
+  '||l==="approval.pending"||l==="approval_pending"||l==="tool_approval"||l==="tool.approval"' +
+  '||l==="review_request"||l==="review.request"||l==="review.pending"||l==="review_pending"' +
+  '||l==="review.required"||l==="review.created"||l==="permission_request"||l==="permission.request"' +
+  '||l.indexOf("approval_request")>=0||l.indexOf("approval.request")>=0' +
+  '||l.indexOf("review_request")>=0||l.indexOf("review.request")>=0' +
+  '||l.indexOf("review_required")>=0||l.indexOf("review.required")>=0' +
+  '||l.indexOf("permission_request")>=0||l.indexOf("permission.request")>=0;};' +
   'var replyComplete=function(name,value,status){' +
   'var role=readText(value.role)||readText(value.message&&value.message.role);' +
   'if((role&&role!=="assistant")||value.error||value.cancelled===true||value.canceled===true' +
@@ -825,30 +848,39 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'bufferDeltaText(raw,parsed);' +
   'return;' +
   '}' +
-  'if(raw.indexOf("approval")<0&&raw.indexOf("task.status")<0' +
-  '&&raw.indexOf("message.assistant")<0&&raw.indexOf("delta.message_done")<0){return;}' +
+  'if(raw.indexOf("approval")<0&&raw.indexOf("review")<0&&raw.indexOf("permission")<0' +
+  '&&raw.indexOf("task.status")<0&&raw.indexOf("message.assistant")<0&&raw.indexOf("delta.message_done")<0){return;}' +
   // Iteration 49D: ONE cached suppression probe per surviving frame. A
   // backgrounded document (hidden === true) skips the native isForeground()
   // IPC entirely. Foreground completions take the ids-only receipt path;
-  // background preview extraction stays below it.
+  // other-session approval/review events stay deliverable; background preview
+  // extraction stays below.
   'var fg=(!hidden)&&isForeground();' +
+  'var parsedObj=parsed||null;' +
   // Foreground completion receipts carry ids only. Deltas retain their
   // fast return above, and no response text or DOM extraction runs here.
   'if(fg){' +
-  'if(!chatFrame||!hasFn("notifyPayload")){return;}' +
-  'var receipt=parsed||nativeParse(raw);if(!receipt||typeof receipt!=="object"){return;}' +
-  'var receiptEvent=readText(receipt.event)||readText(receipt.type);' +
+  'if(!hasFn("notifyPayload")){return;}' +
+  'parsedObj=parsedObj||nativeParse(raw);if(!parsedObj||typeof parsedObj!=="object"){return;}' +
+  'var receiptEvent=readText(parsedObj.event)||readText(parsedObj.type);' +
+  'if(chatFrame){' +
   'if(receiptEvent!=="delta.message_done"&&receiptEvent!=="message.assistant"){return;}' +
-  'var receiptPayload=(receipt.payload&&typeof receipt.payload==="object")?receipt.payload:receipt;' +
+  'var receiptPayload=(parsedObj.payload&&typeof parsedObj.payload==="object")?parsedObj.payload:parsedObj;' +
   'rememberMainSession(receiptPayload);' +
-  'var receiptSession=readId(receiptPayload.session_id)||readId(receiptPayload.sessionId)||readId(receipt.session_id)||readId(receipt.sessionId);' +
-  'var receiptMessage=readId(receiptPayload.message_id)||readId(receiptPayload.messageId)||readId(receipt.message_id)||readId(receipt.messageId)||readId(receiptPayload.message&&receiptPayload.message.id);' +
-  'var receiptStatus=readText(receiptPayload.status)||readText(receipt.status);' +
+  'var receiptSession=readId(receiptPayload.session_id)||readId(receiptPayload.sessionId)||readId(parsedObj.session_id)||readId(parsedObj.sessionId);' +
+  'var receiptMessage=readId(receiptPayload.message_id)||readId(receiptPayload.messageId)||readId(parsedObj.message_id)||readId(parsedObj.messageId)||readId(receiptPayload.message&&receiptPayload.message.id);' +
+  'var receiptStatus=readText(receiptPayload.status)||readText(parsedObj.status);' +
   'if(!receiptSession||!receiptMessage||!replyComplete(receiptEvent,receiptPayload,receiptStatus)){return;}' +
   'if(viewingSession(receiptSession,mainProtocolReply(receiptPayload))){bridge.notifyPayload(JSON.stringify({eventId:"ws:"+receiptEvent+":"+receiptSession+":"+receiptMessage+":"+receiptStatus,' +
   'source:"websocket",sessionId:receiptSession,messageId:receiptMessage,mainConversation:mainProtocolReply(receiptPayload),kind:"chat",contentStage:"final",cloudReceipt:true,replyComplete:true}));takeStreamBuffer(JSON.stringify([receiptSession,receiptMessage]));return;}' +
+  '}else{' +
+  'if(!isApprovalEvent(receiptEvent)){return;}' +
+  'var fgApprovalPayload=(parsedObj.payload&&typeof parsedObj.payload==="object")?parsedObj.payload:parsedObj;' +
+  'var fgApprovalSession=readId(fgApprovalPayload.session_id)||readId(fgApprovalPayload.sessionId)||readId(fgApprovalPayload.thread_id)||readId(fgApprovalPayload.conversation_id)||readId(parsedObj.session_id)||readId(parsedObj.sessionId);' +
+  'if(!fgApprovalSession||viewingSession(fgApprovalSession,mainProtocolReply(fgApprovalPayload))){return;}' +
   '}' +
-  'var obj=parsed||nativeParse(raw);' +
+  '}' +
+  'var obj=parsedObj||nativeParse(raw);' +
   'if(!obj||typeof obj!=="object"){return;}' +
   'var eventName=readText(obj.event)||readText(obj.type);' +
   'if(eventName==="delta.text_append"){return;}' +
@@ -857,19 +889,23 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '||readId(payload.thread_id)||readId(payload.conversation_id)||readId(obj.session_id)||readId(obj.sessionId);' +
   'var messageId=readId(payload.message_id)||readId(payload.messageId)' +
   '||readId(obj.message_id)||readId(obj.messageId)' +
-  '||readId(payload.message&&payload.message.id);' +
+  '||readId(payload.message&&payload.message.id)' +
+  '||readId(payload.review_id)||readId(payload.reviewId)' +
+  '||readId(payload.approval_id)||readId(payload.approvalId)' +
+  '||readId(payload.request_id)||readId(payload.requestId);' +
   'var status=readText(payload.status)||readText(obj.status);' +
   'rememberMainSession(payload);' +
   'var kind="";var title="";var body="";' +
-  'if(eventName==="approval_request"||eventName==="approval.request"){' +
+  'if(isApprovalEvent(eventName)){' +
   'kind="approval";' +
-  'var approvalTitle=extractText(payload.title);' +
-  'var approvalDetail=extractText(payload)||extractText(payload.tool_name)' +
-  '||extractText(payload.description)||extractText(payload.prompt)' +
-  '||extractText(payload.action);' +
+  'var isReview=eventName.toLowerCase().indexOf("review")>=0;' +
+  'var approvalTitle=extractText(payload.title)||extractText(payload.review_title)||extractText(payload.subject);' +
+  'var approvalDetail=extractText(payload.summary)||extractText(payload.description)' +
+  '||extractText(payload.reason)||extractText(payload.prompt)||extractText(payload.tool_name)' +
+  '||extractText(payload.action)||extractText(payload);' +
   'if(approvalDetail===approvalTitle){approvalDetail="";}' +
-  'title=clampText(approvalTitle,TITLE_MAX_CHARS)||"Muse · 待确认";' +
-  'body=clampText(approvalDetail,MAX_BODY_CHARS)||"有操作需要你的确认";' +
+  'title=clampText(approvalTitle,TITLE_MAX_CHARS)||(isReview?"Muse · 待审核":"Muse · 待确认");' +
+  'body=clampText(approvalDetail,MAX_BODY_CHARS)||(isReview?"有内容或操作等待你的审核":"有操作需要你的确认");' +
   '}else if(eventName==="task.status"){' +
   // JarvisProtocol.parseTaskStatus maps this event to SubAgentTaskStatus.
   // HatchChatNotificationManager accepts MessageDone/MessageAssistant only.
@@ -920,7 +956,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var name=value.event;' +
   'rememberMainSession(value.payload);' +
   'if(name==="delta.text_append"||name==="delta.message_done"||name==="message.assistant"' +
-  '||name==="task.status"||name==="approval_request"||name==="approval.request"){' +
+  '||name==="task.status"||isApprovalEvent(name)){' +
   'if(sideReceiver&&!sideReceiver.accept(value)){return value;}' +
   'try{observingDecoded=true;handleMessage(arguments[0],null,value);}' +
   'catch(e){}finally{observingDecoded=false;}}}}catch(e){}return value;};' +
