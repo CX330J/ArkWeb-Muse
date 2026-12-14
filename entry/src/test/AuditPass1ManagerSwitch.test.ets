@@ -39,6 +39,7 @@ import {
   resolveSwitchedActiveDelayMs,
   shouldRecordDeadRouteOnFailover,
   shouldRecordStickyFailure,
+  shouldCommitAutoSelection,
   shouldWaitForSelectionIdle
 } from '../main/ets/proxy/core/ProxyManager';
 import {
@@ -153,15 +154,21 @@ export default function auditPass1ManagerSwitchTest() {
         expect(shouldWaitForSelectionIdle(true, false, false)).assertTrue();
       });
 
-      it('manualAutoSelectRaceWaits', 0, () => {
-        expect(shouldWaitForSelectionIdle(false, true, false)).assertTrue();
+      it('manualTapSupersedesAutoSelectPreparation', 0, () => {
+        expect(shouldWaitForSelectionIdle(false, true, false)).assertFalse();
       });
 
-      it('backgroundPoolMaintenanceWaits', 0, () => {
-        // NEW: replenish / silent timed refresh rewrite the config and
-        // re-assert the old leaf after a hot reload.
-        expect(shouldWaitForSelectionIdle(false, false, true)).assertTrue();
+      it('manualTapSupersedesBackgroundPoolPreparation', 0, () => {
+        // Candidate builds are discarded by the selection revision guard.
+        // Only a lifecycle owner holds the kernel across a long operation.
+        expect(shouldWaitForSelectionIdle(false, false, true)).assertFalse();
         expect(shouldWaitForSelectionIdle(true, true, true)).assertTrue();
+      });
+
+      it('manualTapInvalidatesPendingAutoSelectResult', 0, () => {
+        expect(shouldCommitAutoSelection(false, 4, 4)).assertTrue();
+        expect(shouldCommitAutoSelection(false, 4, 5)).assertFalse();
+        expect(shouldCommitAutoSelection(true, 4, 5)).assertTrue();
       });
 
       it('freshManagerReportsNoMaintenance', 0, () => {
