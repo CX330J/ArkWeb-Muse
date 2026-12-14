@@ -27,6 +27,7 @@
 
 import { ValidatedPoolCache, poolFingerprint } from './ValidatedPoolCache';
 import { normalizePoolTargetCount } from './PoolTargetPolicy';
+import { ProxyDiagnostics, classifyControlRoute } from './ProxyDiagnostics';
 import { fileIo } from '@kit.CoreFileKit';
 import { connection, http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
@@ -922,6 +923,8 @@ export function chainedPoolStartError(enabledSubscriptionCount: number): string 
  * (heartbeat probe, quick ping, batch test) still owns the kernel.
  */
 export const SELECTION_BUSY_ERROR: string = '正在测速或切换中，请稍候再试';
+/** Cooldown after a failed hot reload before background callers retry (ms). */
+export const HOT_RELOAD_FAILURE_COOLDOWN_MS: number = 180000;
 /** Manual node selection waits for an active control write (ms). */
 export const SELECTION_BUSY_WAIT_MS: number = 10000;
 /** Busy-flag poll cadence during that wait (ms). */
@@ -2272,6 +2275,8 @@ export class ProxyManagerImpl implements IProxyManager {
   private autoSelecting: boolean = false;
   /** Monotonic intent token: a user tap invalidates uncommitted auto-picks. */
   private manualSelectionRevision: number = 0;
+  /** Suppresses speculative background hot reloads right after a reload failure. */
+  private hotReloadCooldownUntil: number = 0;
   /** Network automation: last decision + manual override protection. */
   private lastDecision: AutomationDecision | null = null;
   private networkHandoffEpoch: number = 0;
@@ -2498,6 +2503,7 @@ export class ProxyManagerImpl implements IProxyManager {
   async init(context: Object, filesDir: string, bundleCodeDir: string): Promise<void> {
     if (this.poolTasksStopped) { return; }
     this.filesDir = filesDir;
+    ProxyDiagnostics.configure(filesDir);
     removeActiveConfigFile(filesDir + ACTIVE_CONFIG_FILENAME + '.candidate');
     this.bundleCodeDir = bundleCodeDir;
     // Phase 2 passes concrete implementations; this branch compiles against
@@ -3932,6 +3938,8 @@ export class ProxyManagerImpl implements IProxyManager {
   private rejectSelection(message: string): boolean {
     this.lastError = message;
     this.snapshot.lastError = message;
+    ProxyDiagnostics.record('manual_select_fail', false, 0, 0,
+      message === SELECTION_BUSY_ERROR ? 'busy' : 'rejected');
     this.logWarn(message);
     this.publish(this.state);
     return false;
@@ -4246,7 +4254,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // It also re-asserts the previously verified leaf after the group
       // rebuild, so the live route is never silently moved to an unverified
       // index-0 member.
-      const reloaded: boolean = await this.hotReloadConfig(cfg);
+      const reloaded: boolean = await this.hotReloadConfig(cfg, true);
       if (!reloaded) {
         if (this.preferredChainNode === canonical) {
           this.preferredChainNode = previousPin;
@@ -4903,7 +4911,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // Zero-disconnect hot reload. The active chain is re-asserted when it is
       // still a pool member; a rejected reload keeps the OLD verified config
       // live (fail closed — never a downgrade or a direct route).
-      const reloaded: boolean = await this.hotReloadConfig(cfg);
+      const reloaded: boolean = await this.hotReloadConfig(cfg, true);
       if (!reloaded) {
         this.logWarn('pool replenish: candidate not committed');
         return unchanged;
@@ -7212,6 +7220,8 @@ export class ProxyManagerImpl implements IProxyManager {
       // attribution probe (up to probeTimeoutMs), so it runs afterwards.
       this.lastError = '';
       this.snapshot.lastError = '';
+      ProxyDiagnostics.record('auto_select_ok', true, 0, bestDelay > 0 ? bestDelay : 0,
+        initial ? 'boot' : 'manual');
       this.publish(ProxyRuntimeState.RUNNING, true);
       this.persistStickyState(true);
       if (this.mode === ProxyMode.CHAINED) {
@@ -8007,7 +8017,7 @@ export class ProxyManagerImpl implements IProxyManager {
         return;
       }
       // Apply without dropping live connections.
-      const reloaded: boolean = await this.hotReloadConfig(cfg);
+      const reloaded: boolean = await this.hotReloadConfig(cfg, true);
       if (generation !== this.lifecycleGeneration) {
         return;
       }
@@ -8040,7 +8050,12 @@ export class ProxyManagerImpl implements IProxyManager {
     return result.ok;
   }
 
-  private async hotReloadConfig(cfg: ActiveConfigResult): Promise<boolean> {
+  private async hotReloadConfig(cfg: ActiveConfigResult, background: boolean = false): Promise<boolean> {
+    const startedAt: number = Date.now();
+    if (background && startedAt < this.hotReloadCooldownUntil) {
+      ProxyDiagnostics.record('hot_reload_cooldown_skip', true, 0, 0, 'cooldown');
+      return false;
+    }
     const generation: number = this.lifecycleGeneration;
     const epoch: number = this.networkHandoffEpoch;
     const id: number = NetworkWatcher.currentNetId();
@@ -8056,6 +8071,7 @@ export class ProxyManagerImpl implements IProxyManager {
       cfg.mixedPort !== this.snapshot.mixedPort || cfg.candidateRevision !== this.selectionRevision) { return false; }
     this.routeWriting = true;
     this.selectionRevision++;
+    ProxyDiagnostics.record('hot_reload_start', true, 0, 0, background ? 'bg' : 'fg');
     let submitted: boolean = false;
     let committed: boolean = false;
     try {
@@ -8093,7 +8109,10 @@ export class ProxyManagerImpl implements IProxyManager {
       this.updateActiveSnapshot(leaf, proof);
       this.stickyHealth.observeActive(leaf, this.tierForName(leaf));
       this.snapshot.verifiedExitReady = true;
+      this.hotReloadCooldownUntil = 0;
       if (leaf !== old) { this.bumpPipelinedRouteSwitchTick(); }
+      ProxyDiagnostics.record('hot_reload_ok', true, 0, Date.now() - startedAt,
+        background ? 'bg' : 'fg');
       this.publish(ProxyRuntimeState.RUNNING, true);
       return true;
     } catch (err) {
@@ -8104,6 +8123,7 @@ export class ProxyManagerImpl implements IProxyManager {
         // A timeout does not tell us which file the kernel is using. Reapply the
         // last committed file and prove its complete route before resuming.
         if (submitted && !committed && generation === this.lifecycleGeneration && !this.poolTasksStopped) {
+          this.hotReloadCooldownUntil = Date.now() + HOT_RELOAD_FAILURE_COOLDOWN_MS;
           // A controller timeout is ambiguous. Keep ingress closed until both
           // the committed file and the original exit have been confirmed.
           let restored: boolean = false;
@@ -8119,6 +8139,7 @@ export class ProxyManagerImpl implements IProxyManager {
             if (generation !== this.lifecycleGeneration || this.poolTasksStopped) { break; }
             if (!restored) {
               if (attempt === 2 || !this.routeCurrent(generation, epoch, id)) {
+                ProxyDiagnostics.record('hot_reload_fail', false, attempt + 1, Date.now() - startedAt, 'rollback_put');
                 this.fail('无法确认代理配置，请重试');
                 break;
               }
@@ -8130,10 +8151,14 @@ export class ProxyManagerImpl implements IProxyManager {
             if (proof > 0) {
               this.snapshot.verifiedExitReady = true;
               this.updateActiveSnapshot(old, proof);
+              ProxyDiagnostics.record('hot_reload_rollback_ok', true, attempt + 1, Date.now() - startedAt, 'restored');
               this.publish(ProxyRuntimeState.RUNNING);
               break;
             }
-            if (attempt === 2) { this.fail('原代理出口复验失败，请重试'); }
+            if (attempt === 2) {
+              ProxyDiagnostics.record('hot_reload_fail', false, attempt + 1, Date.now() - startedAt, 'rollback_proof');
+              this.fail('原代理出口复验失败，请重试');
+            }
           }
         }
       } catch (err) {
@@ -8307,6 +8332,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.pendingAutomationEval = true;
     this.snapshot.networkTransitionPending = true;
     this.snapshot.verifiedExitReady = false;
+    ProxyDiagnostics.record('handoff_start', true, this.networkHandoffEpoch, 0, settled ? 'settled' : 'raw');
     this.publish(this.state);
   }
 
@@ -8507,6 +8533,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return { ok: false, body: '', error: 'proxy runtime disposed' };
     }
     const request = http.createHttp();
+    const startedAt: number = Date.now();
     try {
       const port: number = this.snapshot.controllerPort > 0
         ? this.snapshot.controllerPort : DEFAULT_CONTROLLER_PORT;
@@ -8532,6 +8559,10 @@ export class ProxyManagerImpl implements IProxyManager {
       });
       const text: string = typeof response.result === 'string' ? response.result : '';
       const ok: boolean = response.responseCode >= 200 && response.responseCode < 300;
+      if (!ok && !probe) {
+        ProxyDiagnostics.record('control_fail', false, response.responseCode,
+          Date.now() - startedAt, classifyControlRoute(path));
+      }
       return {
         ok: ok,
         body: text,
@@ -8539,6 +8570,10 @@ export class ProxyManagerImpl implements IProxyManager {
           response.responseCode.toString() + ')'
       };
     } catch (err) {
+      if (!probe) {
+        ProxyDiagnostics.record('control_fail', false, -1,
+          Date.now() - startedAt, classifyControlRoute(path) + ':unreachable');
+      }
       return { ok: false, body: '', error: 'cannot reach proxy controller' };
     } finally {
       request.destroy();
