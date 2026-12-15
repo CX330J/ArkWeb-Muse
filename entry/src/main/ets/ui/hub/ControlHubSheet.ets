@@ -303,7 +303,7 @@ export struct ControlHubSheet {
    * tab stays mounted under `Visibility.None`, so scroll state and unsaved
    * drafts survive every later switch.
    */
-  @State private visitedAccounts: boolean = true;
+  @State private visitedAccounts: boolean = false;
   @State private visitedProxy: boolean = false;
   @State private visitedAdvanced: boolean = false;
 

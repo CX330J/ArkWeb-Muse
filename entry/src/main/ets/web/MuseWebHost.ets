@@ -1883,6 +1883,9 @@ export struct MuseWebHost {
   }
 
   private handleMainFrameError(request: WebResourceRequest, description: string, code: number): boolean {
+    if (this.disposed) {
+      return false;
+    }
     if (!request.isMainFrame()) {
       return false;
     }

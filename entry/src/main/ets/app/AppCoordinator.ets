@@ -562,6 +562,8 @@ function buildDefaultProxySnapshot(): ProxySnapshot {
     lastError: '',
     verifiedExitReady: false,
     gateReason: '',
+    networkTransitionPending: false,
+    approvedDirectNetworkId: 0,
     pipelinedSwitchTick: 0
   };
   return snapshot;
@@ -831,28 +833,74 @@ export class BootstrapInitGate {
   }
 }
 
-function copyProxySnapshot(source: ProxySnapshot): ProxySnapshot {
+// Manager records can change in place. Keep published values detached and
+// reuse each unchanged branch, including attribution on traffic-only ticks.
+function stabilizeTraffic(previous: ProxyTraffic, source: ProxyTraffic): ProxyTraffic {
+  if (previous.uploadBytes === source.uploadBytes && previous.downloadBytes === source.downloadBytes &&
+    previous.activeConnections === source.activeConnections) {
+    return previous;
+  }
+  return {
+    uploadBytes: source.uploadBytes,
+    downloadBytes: source.downloadBytes,
+    activeConnections: source.activeConnections
+  };
+}
+
+function stabilizeAttribution(previous: HopAttributionResult, source: HopAttributionResult): HopAttributionResult {
+  if (previous.status === source.status && previous.chainDelayMs === source.chainDelayMs &&
+    previous.frontDelayMs === source.frontDelayMs && previous.overheadMs === source.overheadMs &&
+    previous.activeChainName === source.activeChainName && previous.activeFrontName === source.activeFrontName &&
+    previous.checkedAt === source.checkedAt) {
+    return previous;
+  }
+  return {
+    status: source.status,
+    chainDelayMs: source.chainDelayMs,
+    frontDelayMs: source.frontDelayMs,
+    overheadMs: source.overheadMs,
+    activeChainName: source.activeChainName,
+    activeFrontName: source.activeFrontName,
+    checkedAt: source.checkedAt
+  };
+}
+
+function copyProxySnapshot(previous: ProxySnapshot, source: ProxySnapshot,
+  activeSubscriptionId: string, traffic: ProxyTraffic = source.traffic): ProxySnapshot {
+  const nextTraffic: ProxyTraffic = stabilizeTraffic(previous.traffic, traffic);
+  const attribution: HopAttributionResult = stabilizeAttribution(previous.attribution, source.attribution);
+  const verifiedExitReady: boolean = source.verifiedExitReady === true;
+  const gateReason: string = source.gateReason ?? '';
+  const networkTransitionPending: boolean = source.networkTransitionPending === true;
+  const approvedDirectNetworkId: number = source.approvedDirectNetworkId ?? 0;
+  const pipelinedSwitchTick: number = source.pipelinedSwitchTick ?? 0;
+  if (previous.state === source.state && previous.mode === source.mode &&
+    previous.activeSubscriptionId === activeSubscriptionId && previous.activeGroup === source.activeGroup &&
+    previous.activeNode === source.activeNode && previous.activeDelayMs === source.activeDelayMs &&
+    previous.mixedPort === source.mixedPort && previous.controllerPort === source.controllerPort &&
+    previous.traffic === nextTraffic && previous.attribution === attribution &&
+    previous.lastError === source.lastError && previous.verifiedExitReady === verifiedExitReady &&
+    previous.gateReason === gateReason && previous.networkTransitionPending === networkTransitionPending &&
+    previous.approvedDirectNetworkId === approvedDirectNetworkId && previous.pipelinedSwitchTick === pipelinedSwitchTick) {
+    return previous;
+  }
   const copy: ProxySnapshot = {
     state: source.state,
     mode: source.mode,
-    activeSubscriptionId: source.activeSubscriptionId,
+    activeSubscriptionId: activeSubscriptionId,
     activeGroup: source.activeGroup,
     activeNode: source.activeNode,
     activeDelayMs: source.activeDelayMs,
     mixedPort: source.mixedPort,
     controllerPort: source.controllerPort,
-    traffic: source.traffic,
-    attribution: source.attribution,
+    traffic: nextTraffic,
+    attribution: attribution,
     lastError: source.lastError,
-    verifiedExitReady: source.verifiedExitReady === true,
-    gateReason: source.gateReason !== undefined ? source.gateReason : '',
-    networkTransitionPending: source.networkTransitionPending === true,
-    approvedDirectNetworkId: source.approvedDirectNetworkId !== undefined
-      ? source.approvedDirectNetworkId : 0,
-    // Iter 40B: carry the monotonic pipelined route-switch tick through every
-    // copy so the web host's @Watch sees an advancing value (undefined → 0).
-    pipelinedSwitchTick: source.pipelinedSwitchTick !== undefined
-      ? source.pipelinedSwitchTick : 0
+    verifiedExitReady: verifiedExitReady,
+    gateReason: gateReason,
+    networkTransitionPending: networkTransitionPending,
+    approvedDirectNetworkId: approvedDirectNetworkId,
+    pipelinedSwitchTick: pipelinedSwitchTick
   };
   return copy;
 }
@@ -1933,11 +1981,8 @@ export class AppCoordinator {
   }
 
   private withActiveSubscription(snap: ProxySnapshot): ProxySnapshot {
-    const copy: ProxySnapshot = copyProxySnapshot(snap);
-    if (this.subs !== null) {
-      copy.activeSubscriptionId = this.subs.getActiveId();
-    }
-    return copy;
+    const activeId: string = this.subs !== null ? this.subs.getActiveId() : snap.activeSubscriptionId;
+    return copyProxySnapshot(this.proxySnapshot, snap, activeId);
   }
 
   /**
@@ -6791,14 +6836,11 @@ export class AppCoordinator {
             this.proxySnapshot.state)) {
           return;
         }
-        const current: ProxyTraffic = this.proxySnapshot.traffic;
-        if (current.uploadBytes === traffic.uploadBytes
-          && current.downloadBytes === traffic.downloadBytes
-          && current.activeConnections === traffic.activeConnections) {
+        const current: ProxySnapshot = this.proxySnapshot;
+        const next: ProxySnapshot = copyProxySnapshot(current, current, current.activeSubscriptionId, traffic);
+        if (next === current) {
           return;
         }
-        const next: ProxySnapshot = copyProxySnapshot(this.proxySnapshot);
-        next.traffic = traffic;
         this.proxySnapshot = next;
         this.publish();
       })
@@ -7285,6 +7327,9 @@ export class AppCoordinator {
   }
 
   private publish(): void {
+    if (this.disposed) {
+      return;
+    }
     const snap: AppUiSnapshot = this.buildSnapshot();
     this.snapshot = snap;
     for (let i = 0; i < this.listeners.length; i++) {

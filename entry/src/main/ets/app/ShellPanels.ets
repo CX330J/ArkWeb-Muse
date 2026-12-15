@@ -315,8 +315,8 @@ export struct AdvancedTabHost {
  * undefined) — every tab rendered empty defaults (暂无账号 / 离线) and every
  * button was dead. This host owns the live @State snapshot and passes the
  * tab slots as ARROW WRAPPERS, which preserve the lexical `this` of this
- * component; the 3 tabs therefore always see a defined coordinator and a
- * live AppUiSnapshot.
+ * component. The header and the visible tab follow every publish. Hidden
+ * tabs retain their last inputs until the shared tab selection changes.
  */
 @Component
 export struct ControlHubModalHost {
@@ -325,7 +325,7 @@ export struct ControlHubModalHost {
   @Prop surfaceWidthVp: number = 400;
   @Prop webLoadState: WebLoadState = buildEmptyWebLoadState();
   /** Two-way bound active tab (shared with the page). */
-  @Link currentTab: HubTab;
+  @Link @Watch('syncVisibleTab') currentTab: HubTab;
 
   onNavCommand: (cmd: WebNavCommand) => void = (cmd: WebNavCommand): void => {
   };
@@ -338,13 +338,28 @@ export struct ControlHubModalHost {
   onOpenSdkTokenPage: () => void = (): void => {};
 
   @State private ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
+  @State private accountsUi: AppUiSnapshot = this.ui;
+  @State private proxyUi: AppUiSnapshot = this.ui;
+  @State private advancedUi: AppUiSnapshot = this.ui;
   private unsub: (() => void) | null = null;
+
+  // A switch from either the page or the sheet must not wait for another tick.
+  private syncVisibleTab(): void {
+    if (this.currentTab === HubTab.ACCOUNTS) {
+      this.accountsUi = this.ui;
+    } else if (this.currentTab === HubTab.PROXY) {
+      this.proxyUi = this.ui;
+    } else if (this.currentTab === HubTab.ADVANCED) {
+      this.advancedUi = this.ui;
+    }
+  }
 
   aboutToAppear(): void {
     const coordinator: AppCoordinator | null = this.coordinator;
     if (coordinator !== null) {
       this.unsub = coordinator.subscribe((snap: AppUiSnapshot): void => {
         this.ui = snap;
+        this.syncVisibleTab();
       });
     }
   }
@@ -359,7 +374,7 @@ export struct ControlHubModalHost {
   @Builder
   private renderAccountsTab() {
     AccountTabHost({
-      ui: this.ui,
+      ui: this.accountsUi,
       isDark: this.isDark,
       coordinator: this.coordinator,
       onEditFingerprint: (profileId: string): void => {
@@ -378,7 +393,7 @@ export struct ControlHubModalHost {
   @Builder
   private renderProxyTab() {
     ProxyTabHost({
-      ui: this.ui,
+      ui: this.proxyUi,
       isDark: this.isDark,
       coordinator: this.coordinator,
       onManageSubscriptions: (): void => {
@@ -390,7 +405,7 @@ export struct ControlHubModalHost {
   @Builder
   private renderAdvancedTab() {
     AdvancedTabHost({
-      ui: this.ui,
+      ui: this.advancedUi,
       isDark: this.isDark,
       coordinator: this.coordinator
     })

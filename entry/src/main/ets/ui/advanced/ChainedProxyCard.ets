@@ -704,12 +704,24 @@ export struct ChainedProxyCard {
     return this.config.landing.server + ':' + this.config.landing.port.toString();
   }
 
-  private toggleLandingEditor(): void {
-    // Visual flip on the tap frame inside the 120 Hz animator.
-    animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
+  private animateGuarded(durationMs: number, action: () => void): void {
+    if (this.disposed) {
+      return;
+    }
+    const epoch: number = this.lifecycleEpoch;
+    animateAt120Hz(this.getUIContext(), durationMs,
       curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.landingExpanded = !this.landingExpanded;
+        if (this.disposed || epoch !== this.lifecycleEpoch) {
+          return;
+        }
+        action();
       });
+  }
+
+  private toggleLandingEditor(): void {
+    this.animateGuarded(DRAWER_ANIM_MS, (): void => {
+      this.landingExpanded = !this.landingExpanded;
+    });
   }
 
   private setTransitMode(mode: TransitSelectionMode): void {
@@ -1197,10 +1209,9 @@ export struct ChainedProxyCard {
       .alignItems(VerticalAlign.Center)
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => {
-        animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
-          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-            this.advancedExpanded = !this.advancedExpanded;
-          });
+        this.animateGuarded(DRAWER_ANIM_MS, (): void => {
+          this.advancedExpanded = !this.advancedExpanded;
+        });
       })
       .accessibilityText(this.advancedExpanded ? '收起高级设置' : '展开高级设置')
 
