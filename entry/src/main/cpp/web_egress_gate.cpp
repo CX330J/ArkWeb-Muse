@@ -21,6 +21,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -42,6 +43,7 @@ constexpr int IO_SLICE_MS = 1000;
 constexpr int CONNECT_TIMEOUT_MS = 10000;
 constexpr int HANDOFF_WAIT_MS = 12000;
 constexpr int SEND_TIMEOUT_MS = 30000;
+constexpr int ACCEPT_BACKOFF_MS = 50;
 #ifndef MUSE_WEB_EGRESS_IDLE_TIMEOUT_MS
 // Keep quiet streams alive while bounding black-holed tunnel resources.
 #define MUSE_WEB_EGRESS_IDLE_TIMEOUT_MS 300000
@@ -59,6 +61,7 @@ struct Gate {
     std::mutex mutex;
     int listener = -1;
     int port = 0;
+    bool watchdogStarted = false;
     Route route;
     bool waitingForRoute = false;
     int pausedProxyPort = -1;
@@ -392,6 +395,24 @@ std::string Lower(std::string text)
     return text;
 }
 
+bool HasHeaderToken(std::string_view value, std::string_view token)
+{
+    while (!value.empty()) {
+        const size_t comma = value.find(',');
+        const std::string_view item = value.substr(0, comma);
+        const size_t start = item.find_first_not_of(" \t");
+        if (start != std::string_view::npos &&
+            item.substr(start, item.find_last_not_of(" \t") - start + 1) == token) {
+            return true;
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        value.remove_prefix(comma + 1);
+    }
+    return false;
+}
+
 bool DirectRequest(const std::string &request, size_t headerEnd, std::string &host,
     int &port, bool &tunnel, std::string &forward)
 {
@@ -409,12 +430,14 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
     if (tunnel) {
         return ParseAuthority(target, 443, host, port);
     }
-    if (target.compare(0, 7, "http://") != 0) {
+    const bool wsTarget = target.compare(0, 5, "ws://") == 0;
+    if (!wsTarget && target.compare(0, 7, "http://") != 0) {
         return false;
     }
-    const size_t pathStart = target.find_first_of("/?", 7);
-    const std::string authority = target.substr(7,
-        pathStart == std::string::npos ? std::string::npos : pathStart - 7);
+    const size_t authorityStart = wsTarget ? 5 : 7;
+    const size_t pathStart = target.find_first_of("/?", authorityStart);
+    const std::string authority = target.substr(authorityStart,
+        pathStart == std::string::npos ? std::string::npos : pathStart - authorityStart);
     if (!ParseAuthority(authority, 80, host, port)) {
         return false;
     }
@@ -423,6 +446,8 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
         resource = "/" + resource;
     }
     forward = method + " " + resource + " HTTP/1.1\r\n";
+    bool connectionUpgrade = false;
+    bool websocketUpgrade = false;
     size_t start = lineEnd + 2;
     while (start < headerEnd - 2) {
         const size_t end = request.find("\r\n", start);
@@ -435,13 +460,23 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
             return false;
         }
         const std::string name = Lower(line.substr(0, colon));
-        if (name != "connection" && name != "proxy-connection" && name != "proxy-authorization") {
+        if (name == "connection") {
+            connectionUpgrade |= HasHeaderToken(Lower(line.substr(colon + 1)), "upgrade");
+        } else if (name == "upgrade") {
+            websocketUpgrade |= HasHeaderToken(Lower(line.substr(colon + 1)), "websocket");
+        } else if (name != "proxy-connection" && name != "proxy-authorization") {
             forward += line + "\r\n";
         }
         start = end + 2;
     }
-    // One destination per plain HTTP connection; prevent cross-host reuse.
-    forward += "Connection: close\r\n\r\n";
+    if (method == "GET" && connectionUpgrade && websocketUpgrade) {
+        forward += "Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+    } else if (wsTarget) {
+        return false;
+    } else {
+        // One destination per plain HTTP connection; prevent cross-host reuse.
+        forward += "Connection: close\r\n\r\n";
+    }
     forward += request.substr(headerEnd);
     return true;
 }
@@ -450,13 +485,14 @@ void Relay(int client, int upstream, const Route &route)
 {
     char buffer[16384];
     bool observedReply = false;
+    const int sockets[2] = {client, upstream};
+    pollfd pending[2] = {{client, POLLIN, 0}, {upstream, POLLIN, 0}};
     int64_t idleDeadline = NowMs() + RELAY_IDLE_TIMEOUT_MS;
-    while (Current(route)) {
+    while ((pending[0].fd >= 0 || pending[1].fd >= 0) && Current(route)) {
         const int64_t remaining = idleDeadline - NowMs();
         if (remaining <= 0) {
             return;
         }
-        pollfd pending[2] = {{client, POLLIN, 0}, {upstream, POLLIN, 0}};
         const int timeout = static_cast<int>(remaining < INT_MAX ? remaining : INT_MAX);
         const int count = poll(pending, 2, timeout);
         if (count < 0 && errno != EINTR) {
@@ -466,24 +502,38 @@ void Relay(int client, int upstream, const Route &route)
             return;
         }
         for (size_t i = 0; i < 2 && count > 0; i++) {
-            if ((pending[i].revents & POLLIN) != 0) {
-                const ssize_t read = recv(pending[i].fd, buffer, sizeof(buffer), 0);
-                if (read < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-                    continue;
-                }
-                if (read <= 0) {
-                    return;
-                }
-                idleDeadline = NowMs() + RELAY_IDLE_TIMEOUT_MS;
-                if (!SendAll(pending[1 - i].fd, buffer, static_cast<size_t>(read), route)) {
-                    return;
-                }
-                if (i == 1 && !observedReply) {
-                    observedReply = true;
-                    TraceIo(route, IoStage::RECEIVED, 0);
-                }
-            } else if ((pending[i].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            const short events = pending[i].revents;
+            if ((events & (POLLERR | POLLNVAL)) != 0) {
                 return;
+            }
+            if ((events & (POLLIN | POLLHUP)) == 0) {
+                continue;
+            }
+            // POLLHUP may accompany more than one buffer of queued data.
+            const ssize_t bytes = recv(pending[i].fd, buffer, sizeof(buffer), 0);
+            const bool wouldBlock = bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+            if ((bytes < 0 && errno == EINTR) || (wouldBlock && !(events & POLLHUP))) {
+                continue;
+            }
+            const int peer = sockets[1 - i];
+            if (bytes == 0 || (wouldBlock && (events & POLLHUP))) {
+                // A negative fd suppresses even a sticky HUP. Keep the original
+                // socket available as the destination of the reverse stream.
+                pending[i].fd = -1;
+                Gate &gate = State();
+                std::unique_lock<std::mutex> lock(gate.mutex);
+                if (!AwaitRoute(gate, lock, route) || shutdown(peer, SHUT_WR) < 0) {
+                    return;
+                }
+                continue;
+            }
+            if (bytes < 0 || !SendAll(peer, buffer, static_cast<size_t>(bytes), route)) {
+                return;
+            }
+            idleDeadline = NowMs() + RELAY_IDLE_TIMEOUT_MS;
+            if (i == 1 && !observedReply) {
+                observedReply = true;
+                TraceIo(route, IoStage::RECEIVED, 0);
             }
         }
     }
@@ -550,56 +600,94 @@ void *RelayThreadMain(void *argument)
     return nullptr;
 }
 
-bool StartRelayThread(int client, const Route &route)
+bool StartDetached(void *(*entry)(void *), void *argument, size_t stackBytes = 0)
 {
-    RelayJob *job = new (std::nothrow) RelayJob{client, route};
-    if (job == nullptr) {
-        return false;
-    }
     pthread_attr_t attributes;
     if (pthread_attr_init(&attributes) != 0) {
-        delete job;
         return false;
     }
     bool started = false;
-    if (pthread_attr_setstacksize(&attributes, RelayThreadStackBytes()) == 0 &&
+    if ((stackBytes == 0 || pthread_attr_setstacksize(&attributes, stackBytes) == 0) &&
         pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED) == 0) {
         pthread_t thread;
-        if (pthread_create(&thread, &attributes, RelayThreadMain, job) == 0) {
-            started = true;
-        }
+        started = pthread_create(&thread, &attributes, entry, argument) == 0;
     }
     pthread_attr_destroy(&attributes);
-    if (!started) {
-        delete job;
-    }
     return started;
 }
 
-void AcceptLoop(int listener)
+bool StartRelayThread(int client, const Route &route)
 {
+    RelayJob *job = new (std::nothrow) RelayJob{client, route};
+    if (job == nullptr || !StartDetached(RelayThreadMain, job, RelayThreadStackBytes())) {
+        delete job;
+        return false;
+    }
+    return true;
+}
+
+void BlockLocked(Gate &gate);
+
+void *AcceptLoop(void *)
+{
+    Gate &gate = State();
+    int listener;
+    {
+        // Ensure holds this lock until it has published the new listener.
+        std::lock_guard<std::mutex> lock(gate.mutex);
+        listener = gate.listener;
+    }
+    bool invalid = false;
     while (true) {
         pollfd pending{listener, POLLIN, 0};
-        if (poll(&pending, 1, -1) <= 0) {
+        const int polled = poll(&pending, 1, -1);
+        if (polled < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == ENOMEM || errno == EAGAIN) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(ACCEPT_BACKOFF_MS));
+                continue;
+            }
+            break;
+        }
+        if (polled == 0) {
             continue;
         }
-        Gate &gate = State();
+        if ((pending.revents & (POLLERR | POLLNVAL | POLLHUP)) != 0) {
+            invalid = (pending.revents & POLLNVAL) != 0;
+            break;
+        }
+        if ((pending.revents & POLLIN) == 0) {
+            break;
+        }
         Route route;
         int client = -1;
         bool accepted = false;
+        int acceptError = 0;
         {
             std::lock_guard<std::mutex> lock(gate.mutex);
             client = accept(listener, nullptr, nullptr);
             if (client < 0) {
-                continue;
-            }
-            if ((gate.route.upstreamPort >= 0 || gate.waitingForRoute) && gate.clients < MAX_CLIENTS &&
+                acceptError = errno;
+            } else if ((gate.route.upstreamPort >= 0 || gate.waitingForRoute) && gate.clients < MAX_CLIENTS &&
                 ConfigureSocket(client)) {
                 route = gate.route;
                 gate.sockets.insert(client);
                 gate.clients++;
                 accepted = true;
             }
+        }
+        if (client < 0) {
+            if (acceptError == EBADF || acceptError == ENOTSOCK || acceptError == EINVAL) {
+                invalid = acceptError != EINVAL;
+                break;
+            }
+            if (acceptError == EMFILE || acceptError == ENFILE || acceptError == ENOBUFS || acceptError == ENOMEM) {
+                // Leave the barrier lock available while the process is resource-starved.
+                std::this_thread::sleep_for(std::chrono::milliseconds(ACCEPT_BACKOFF_MS));
+            }
+            continue;
         }
         if (!accepted) {
             close(client);
@@ -611,6 +699,17 @@ void AcceptLoop(int listener)
             gate.clients--;
         }
     }
+    // Only the poller retires a published listener. A later Ensure starts blocked.
+    std::lock_guard<std::mutex> lock(gate.mutex);
+    if (gate.listener == listener) {
+        gate.listener = -1;
+        gate.port = 0;
+        BlockLocked(gate);
+        if (!invalid) {
+            close(listener);
+        }
+    }
+    return nullptr;
 }
 
 void BlockLocked(Gate &gate)
@@ -637,7 +736,8 @@ void BlockLocked(Gate &gate)
         close(pending);
     }
 }
-void PauseWatchdog()
+
+void *PauseWatchdog(void *)
 {
     Gate &gate = State();
     std::unique_lock<std::mutex> lock(gate.mutex);
@@ -703,10 +803,12 @@ int EnsureWebEgressGate()
         close(fd);
         return 0;
     }
-    try {
-        std::thread(AcceptLoop, fd).detach();
-        std::thread(PauseWatchdog).detach();
-    } catch (...) {
+    // The process-wide watchdog can survive an accept-thread creation failure.
+    // Start the poller last, with detached state set atomically at creation.
+    if (!gate.watchdogStarted) {
+        gate.watchdogStarted = StartDetached(PauseWatchdog, nullptr);
+    }
+    if (!gate.watchdogStarted || !StartDetached(AcceptLoop, nullptr)) {
         close(fd);
         return 0;
     }

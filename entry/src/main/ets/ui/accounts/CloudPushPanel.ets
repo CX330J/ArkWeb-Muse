@@ -1,8 +1,19 @@
+import { curves } from '@kit.ArkUI';
 import { AppCoordinator } from '../../app/AppCoordinator';
 import { CloudPushView, emptyCloudPushView } from '../../core/notifications/CloudPushService';
+import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 import { FONT_BODY_SM, FONT_CAPTION, FONT_CONTROL, Palette, RADIUS_MD, SPACE_MD, SPACE_SM, WEIGHT_MEDIUM, getPalette } from '../theme/DesignTokens';
 
-// Primary action is push setup. The SDK token link is secondary and uses the existing card, spacing and text tokens.
+// The settings page is unmounted on back. Keep only display snapshots across visits.
+const profileCache: Map<string, CloudPushView> = new Map<string, CloudPushView>();
+const CACHE_LIMIT: number = 64;
+const LOAD_ERROR: string = '暂时无法读取后台推送状态';
+const DRAWER_MS: number = 180;
+const DRAWER_CURVE: ICurve = curves.cubicBezierCurve(0.2, 0.85, 0.25, 1);
+const DRAWER_FADE: TransitionEffect = TransitionEffect.opacity(0).animation({
+  duration: DRAWER_MS, curve: DRAWER_CURVE, expectedFrameRateRange: FRAME_RATE_120HZ
+});
+
 @Component
 export struct CloudPushPanel {
   @Prop @Watch('onProfileChanged') profileId: string = '';
@@ -12,52 +23,112 @@ export struct CloudPushPanel {
 
   @State private viewState: CloudPushView = emptyCloudPushView();
   @State private expanded: boolean = false;
+  @State private statusLoaded: boolean = false;
+  @State private loading: boolean = false;
   @State private preview: boolean = false;
   @State private code: string = '';
   @State private sdkTokenDraft: string = '';
   @State private status: string = '';
   @State private busy: boolean = false;
   private visible: boolean = false;
+  private reloadToken: number = 0;
+  private profileEpoch: number = 0;
 
   aboutToAppear(): void {
     this.visible = true;
-    this.reload();
+    this.onProfileChanged();
   }
 
   aboutToDisappear(): void {
     this.visible = false;
+    this.profileEpoch++;
+    this.reloadToken++;
     this.code = '';
     this.sdkTokenDraft = '';
   }
 
   private onProfileChanged(): void {
+    this.profileEpoch++;
+    this.reloadToken++;
+    this.busy = false;
+    this.loading = false;
     this.status = '';
     this.code = '';
     this.sdkTokenDraft = '';
-    this.preview = false;
-    this.viewState = emptyCloudPushView();
+    const cached: CloudPushView | undefined = profileCache.get(this.profileId);
+    this.viewState = cached === undefined ? emptyCloudPushView() : cached;
+    this.preview = this.viewState.preview;
+    this.statusLoaded = cached !== undefined;
     this.reload();
   }
 
-  private reload(syncPreview: boolean = true): void {
+  private isCurrentReload(profile: string, token: number): boolean {
+    return this.visible && profile === this.profileId && token === this.reloadToken;
+  }
+
+  private isCurrentProfile(epoch: number): boolean {
+    return this.visible && epoch === this.profileEpoch;
+  }
+
+  private async reload(syncPreview: boolean = true): Promise<void> {
+    if (!this.visible) { return; }
     const profile: string = this.profileId;
-    this.coordinator?.refreshCloudPushStatus(profile).then((state: CloudPushView): void => {
-      if (this.visible && profile === this.profileId) {
+    const initialPreview: boolean = this.preview;
+    const token: number = ++this.reloadToken;
+    const coordinator: AppCoordinator | null = this.coordinator;
+    this.loading = true;
+    try {
+      if (coordinator === null) { return; }
+      const state: CloudPushView = await coordinator.refreshCloudPushStatus(profile);
+      if (!this.isCurrentReload(profile, token)) { return; }
+      if (profile.length > 0) {
+        profileCache.delete(profile);
+        if (profileCache.size >= CACHE_LIMIT) {
+          profileCache.delete(Array.from(profileCache.keys())[0]);
+        }
+        profileCache.set(profile, state);
+      }
+      const apply: () => void = (): void => {
         this.viewState = state;
-        if (syncPreview) {
+        // A cached panel is interactive while its refresh is in flight.
+        if (!this.statusLoaded || (syncPreview && this.preview === initialPreview)) {
           this.preview = state.preview;
         }
+        if (this.status === LOAD_ERROR) { this.status = ''; }
+        this.statusLoaded = true;
+      };
+      if (this.expanded) {
+        animateAt120Hz(this.getUIContext(), DRAWER_MS, DRAWER_CURVE, apply);
+      } else {
+        apply();
       }
-    }).catch((): void => {
-      if (this.visible && profile === this.profileId) {
-        this.status = '暂时无法读取后台推送状态';
+    } catch (err) {
+      if (this.isCurrentReload(profile, token) && this.statusLoaded) {
+        this.status = LOAD_ERROR;
       }
+    } finally {
+      if (this.isCurrentReload(profile, token)) {
+        this.loading = false;
+      }
+    }
+  }
+
+  private togglePanel(): void {
+    if (!this.visible) { return; }
+    animateAt120Hz(this.getUIContext(), DRAWER_MS, DRAWER_CURVE, (): void => {
+      this.expanded = !this.expanded;
     });
+    if (!this.expanded) {
+      this.sdkTokenDraft = '';
+    } else if (!this.loading && !this.busy) {
+      this.reload();
+    }
   }
 
   private palette(): Palette { return getPalette(this.isDark); }
 
   private stateLabel(): string {
+    if (!this.statusLoaded) { return this.loading ? '读取中…' : '状态暂不可用'; }
     if (!this.viewState.supported) { return '真机上开通'; }
     if (!this.viewState.configured) { return this.viewState.consoleTrial ? '设备联调' : '待开放'; }
     if (this.viewState.state === 'testing') { return '等待测试通知'; }
@@ -73,24 +144,23 @@ export struct CloudPushPanel {
 
   private async run(action: () => Promise<void>, message: string, error: string,
     syncPreview: boolean = true): Promise<void> {
-    if (this.busy) {
+    if (this.busy || !this.visible) {
       return;
     }
+    const epoch: number = this.profileEpoch;
+    this.reloadToken++;
+    this.loading = false;
     this.busy = true;
-    const profile: string = this.profileId;
+    let result: string = message;
     try {
       await action();
-      if (this.visible && profile === this.profileId) {
-        this.status = message;
-      }
     } catch (err) {
-      if (this.visible && profile === this.profileId) {
-        this.status = error;
-      }
-    } finally {
-      this.busy = false;
-      this.reload(syncPreview);
+      result = error;
     }
+    if (!this.isCurrentProfile(epoch)) { return; }
+    this.status = result;
+    this.busy = false;
+    this.reload(syncPreview);
   }
 
   private activate(): void {
@@ -98,11 +168,12 @@ export struct CloudPushPanel {
     if (coordinator === null) { return; }
     const profile: string = this.profileId;
     const code: string = this.code.trim();
+    const epoch: number = this.profileEpoch;
     const preview: boolean = this.preview;
     const message: string = this.viewState.state === 'active' ? '预览设置已保存' : '返回桌面，点击华为测试通知完成验证';
     this.run(async (): Promise<void> => {
       await coordinator.enableCloudPush(profile, code, preview);
-      if (this.profileId === profile) {
+      if (this.isCurrentProfile(epoch)) {
         this.code = '';
       }
     }, message, '开通未完成，请检查绑定码、通知权限和网络后重试');
@@ -121,9 +192,10 @@ export struct CloudPushPanel {
     if (coordinator === null) { return; }
     const profile: string = this.profileId;
     const token: string = this.sdkTokenDraft;
+    const epoch: number = this.profileEpoch;
     this.run(async (): Promise<void> => {
       await coordinator.saveCloudPushMuseSdkToken(profile, token);
-      if (this.profileId === profile) {
+      if (this.isCurrentProfile(epoch)) {
         this.sdkTokenDraft = '';
       }
     }, 'Muse SDK 令牌已加密保存', '保存失败，请核对完整的 Muse SDK 令牌后重试', false);
@@ -239,6 +311,69 @@ export struct CloudPushPanel {
     .backgroundColor(this.palette().bgElevated)
   }
 
+  @Builder
+  private pushDetails() {
+    Column({ space: SPACE_SM }) {
+      Text('后台运行时由本机通知；应用退出后由云端接收回复并推送，点击可回到对应聊天。')
+        .fontSize(FONT_CAPTION)
+        .fontColor(this.palette().textSecondary)
+      if (this.viewState.registered) {
+        Row() {
+          Text(this.viewState.sdkReady ? 'Muse 云端接收已连接' :
+            (this.viewState.sdkConfigured ? 'Muse 云端接收正在连接' : 'Muse 云端接收等待配对'))
+            .fontSize(FONT_CAPTION)
+            .fontColor(this.palette().textSecondary)
+            .layoutWeight(1)
+          Button('刷新状态')
+            .fontSize(FONT_CAPTION)
+            .backgroundColor(this.palette().bgCard)
+            .fontColor(this.palette().textPrimary)
+            .enabled(!this.busy)
+            .onClick(() => { this.reload(false); })
+        }
+        .width('100%')
+      }
+      this.authorizationCard()
+      if (this.viewState.supported && this.viewState.configured) {
+        Row() {
+          Text('显示回复预览')
+            .fontSize(FONT_BODY_SM)
+            .fontColor(this.palette().textPrimary)
+            .layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.preview })
+            .enabled(!this.busy)
+            .onChange((enabled: boolean) => { this.preview = enabled; })
+        }
+        .width('100%')
+        Button(this.viewState.state === 'active' ? '保存设置' :
+          (this.viewState.state === 'testing' ? '重发测试通知' : '开通并测试'))
+          .width('100%')
+          .enabled(!this.busy && (this.viewState.registered || this.code.trim().length === 32))
+          .onClick(() => { this.activate(); })
+        if (this.viewState.registered) {
+          Button('关闭后台推送')
+            .width('100%')
+            .backgroundColor(this.palette().bgCard)
+            .fontColor(this.palette().textPrimary)
+            .enabled(!this.busy)
+            .onClick(() => { this.deactivate(); })
+        }
+      } else {
+        Text(this.viewState.supported ? '后台推送暂未开放。' : '请在支持华为 Push Kit 的手机上开通。')
+          .fontSize(FONT_CAPTION)
+          .fontColor(this.palette().textSecondary)
+      }
+      this.sdkTokenCard()
+      if (this.status.length > 0) {
+        Text(this.status).fontSize(FONT_CAPTION).fontColor(this.palette().textSecondary)
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .padding({ left: SPACE_MD, right: SPACE_MD, bottom: SPACE_MD })
+    .transition(DRAWER_FADE)
+  }
+
   build() {
     Column({ space: SPACE_SM }) {
       Row() {
@@ -260,76 +395,32 @@ export struct CloudPushPanel {
       .height(52)
       .padding({ left: SPACE_MD, right: SPACE_MD })
       .accessibilityText('后台推送 ' + this.stateLabel())
-      .onClick(() => {
-        this.expanded = !this.expanded;
-        if (this.expanded) { this.reload(); }
-        else { this.sdkTokenDraft = ''; }
-      })
+      .onClick(() => { this.togglePanel(); })
 
       if (this.expanded) {
-        Column({ space: SPACE_SM }) {
-        Text('后台运行时由本机通知；应用退出后由云端接收回复并推送，点击可回到对应聊天。')
-          .fontSize(FONT_CAPTION)
-          .fontColor(this.palette().textSecondary)
-        if (this.viewState.registered) {
-          Row() {
-            Text(this.viewState.sdkReady ? 'Muse 云端接收已连接' :
-              (this.viewState.sdkConfigured ? 'Muse 云端接收正在连接' : 'Muse 云端接收等待配对'))
+        if (this.statusLoaded) {
+          this.pushDetails()
+        } else {
+          Row({ space: SPACE_SM }) {
+            Text(this.loading ? '正在读取后台推送状态…' : LOAD_ERROR)
               .fontSize(FONT_CAPTION)
               .fontColor(this.palette().textSecondary)
               .layoutWeight(1)
-            Button('刷新状态')
-              .fontSize(FONT_CAPTION)
-              .backgroundColor(this.palette().bgCard)
-              .fontColor(this.palette().textPrimary)
-              .enabled(!this.busy)
-              .onClick(() => { this.reload(false); })
+            if (!this.loading) {
+              Button('重试').onClick(() => { this.reload(); })
+            }
           }
           .width('100%')
+          .height(64)
+          .padding({ left: SPACE_MD, right: SPACE_MD, bottom: SPACE_MD })
+          .transition(DRAWER_FADE)
         }
-        this.authorizationCard()
-        if (this.viewState.supported && this.viewState.configured) {
-          Row() {
-            Text('显示回复预览')
-              .fontSize(FONT_BODY_SM)
-              .fontColor(this.palette().textPrimary)
-              .layoutWeight(1)
-            Toggle({ type: ToggleType.Switch, isOn: this.preview })
-              .enabled(!this.busy)
-              .onChange((enabled: boolean) => { this.preview = enabled; })
-          }
-          .width('100%')
-          Button(this.viewState.state === 'active' ? '保存设置' :
-            (this.viewState.state === 'testing' ? '重发测试通知' : '开通并测试'))
-            .width('100%')
-            .enabled(!this.busy && (this.viewState.registered || this.code.trim().length === 32))
-            .onClick(() => { this.activate(); })
-          if (this.viewState.registered) {
-            Button('关闭后台推送')
-              .width('100%')
-              .backgroundColor(this.palette().bgCard)
-              .fontColor(this.palette().textPrimary)
-              .enabled(!this.busy)
-              .onClick(() => { this.deactivate(); })
-          }
-        } else {
-          Text(this.viewState.supported ? '后台推送暂未开放。' : '请在支持华为 Push Kit 的手机上开通。')
-            .fontSize(FONT_CAPTION)
-            .fontColor(this.palette().textSecondary)
-        }
-        this.sdkTokenCard()
-        if (this.status.length > 0) {
-          Text(this.status).fontSize(FONT_CAPTION).fontColor(this.palette().textSecondary)
-        }
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
-        .padding({ left: SPACE_MD, right: SPACE_MD, bottom: SPACE_MD })
       }
     }
     .alignItems(HorizontalAlign.Start)
     .width('100%')
     .borderRadius(RADIUS_MD)
     .backgroundColor(this.palette().bgCard)
+    .clip(true)
   }
 }

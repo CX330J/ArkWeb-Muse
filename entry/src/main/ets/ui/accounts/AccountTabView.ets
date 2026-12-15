@@ -37,7 +37,7 @@ import {
   WEIGHT_BOLD,
   getPalette
 } from '../theme/DesignTokens';
-import { CAPSULE_SETTINGS_OPEN_KEY, CapsuleBackupPanel, capsuleSettingsTransition } from '../hub/CapsuleBackupPanel';
+import { CAPSULE_SETTINGS_OPEN_KEY, CAPSULE_SETTINGS_TRANSITION, CapsuleBackupPanel } from '../hub/CapsuleBackupPanel';
 import { AccountCard } from './AccountCard';
 
 /** Inline list-item insertion/removal window (120 Hz interpolated). */
@@ -118,6 +118,8 @@ export struct AccountTabView {
   /** Currently active profile id. */
   @Prop activeProfileId: string = '';
   @StorageLink(CAPSULE_SETTINGS_OPEN_KEY) private generalSettingsOpen: boolean = false;
+  /** The panel remains on screen after button or system back clears the storage link. */
+  @State private settingsLayerActive: boolean = false;
   /** Live isolation audit snapshot. */
   @Prop auditState: IsolationAuditState = defaultAuditState();
   /** Live profile-switch progress (visible during switching stages). */
@@ -189,6 +191,7 @@ export struct AccountTabView {
 
   aboutToAppear(): void {
     this.disposed = false;
+    this.settingsLayerActive = false;
     if (this.renamingProfileId !== '') {
       this.renamingProfileId = '';
     }
@@ -742,7 +745,7 @@ export struct AccountTabView {
         .borderRadius(19)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
-          if (!this.disposed && !this.generalSettingsOpen) {
+          if (!this.disposed && !this.generalSettingsOpen && !this.settingsLayerActive) {
             this.generalSettingsOpen = true;
           }
         })
@@ -934,8 +937,8 @@ export struct AccountTabView {
       }
       .width('100%')
       .height('100%')
-      .accessibilityLevel(this.generalSettingsOpen ? 'no-hide-descendants' : 'auto')
-      .hitTestBehavior(this.generalSettingsOpen ? HitTestMode.None : HitTestMode.Default)
+      .accessibilityLevel(this.generalSettingsOpen || this.settingsLayerActive ? 'no-hide-descendants' : 'auto')
+      .hitTestBehavior(this.generalSettingsOpen || this.settingsLayerActive ? HitTestMode.None : HitTestMode.Default)
       if (this.generalSettingsOpen) {
         CapsuleBackupPanel({
           isDark: this.isDark,
@@ -947,7 +950,12 @@ export struct AccountTabView {
             if (this.generalSettingsOpen) { this.generalSettingsOpen = false; }
           }
         })
-        .transition(capsuleSettingsTransition())
+        .onAppear((): void => { this.settingsLayerActive = true; })
+        .transition(CAPSULE_SETTINGS_TRANSITION, (transitionIn: boolean): void => {
+          if (!transitionIn && !this.disposed && !this.generalSettingsOpen) {
+            this.settingsLayerActive = false;
+          }
+        })
       }
     }
     .width('100%')

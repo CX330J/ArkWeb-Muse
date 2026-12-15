@@ -5,17 +5,70 @@
 #include <fcntl.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include <atomic>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <string>
 #include <thread>
 #include <vector>
+
+// Optional WSL fault injection: -DMUSE_TEST_LISTENER_FAULTS
+// -Wl,--wrap=pthread_create,--wrap=poll,--wrap=accept. No hooks in the app.
+#ifdef MUSE_TEST_LISTENER_FAULTS
+namespace {
+std::atomic<int> failStartAt{0};
+std::atomic<int> threadStarts{0};
+std::atomic<int> listenerFault{0};
+std::atomic<int> resourceFaults{0};
+thread_local bool isListener = false;
+}
+
+extern "C" int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+extern "C" int __wrap_pthread_create(pthread_t *id, const pthread_attr_t *attr,
+    void *(*entry)(void *), void *arg)
+{
+    if (failStartAt > 0 && --failStartAt == 0) {
+        return EAGAIN;
+    }
+    ++threadStarts;
+    return __real_pthread_create(id, attr, entry, arg);
+}
+
+extern "C" int __real_poll(pollfd *, nfds_t, int);
+extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout)
+{
+    const int result = __real_poll(fds, count, timeout);
+    if (count == 1 && timeout == -1 && result > 0) {
+        isListener = true;
+        const int fault = listenerFault.exchange(0);
+        if (fault == POLLNVAL) {
+            close(fds[0].fd);
+        }
+        if (fault != 0) {
+            fds[0].revents = static_cast<short>(fault);
+        }
+    }
+    return result;
+}
+
+extern "C" int __real_accept(int, sockaddr *, socklen_t *);
+extern "C" int __wrap_accept(int fd, sockaddr *addr, socklen_t *length)
+{
+    if (isListener && resourceFaults > 0) {
+        const int errors[] = {EMFILE, ENFILE, ENOBUFS};
+        errno = errors[--resourceFaults];
+        return -1;
+    }
+    return __real_accept(fd, addr, length);
+}
+#endif
 
 namespace {
 void Require(bool condition, const char *name)
@@ -27,12 +80,17 @@ void Require(bool condition, const char *name)
     std::cout << "PASS " << name << std::endl;
 }
 
-int Dial(int port)
+void SetTimeouts(int fd)
 {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
     timeval timeout{2, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+}
+
+int Dial(int port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    SetTimeouts(fd);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -88,6 +146,42 @@ bool ReceiveExact(int fd, char *data, size_t length)
     return true;
 }
 
+bool ReceiveMatches(int fd, const std::string &expected)
+{
+    std::string actual(expected.size(), '\0');
+    return ReceiveExact(fd, actual.data(), actual.size()) && actual == expected;
+}
+
+bool AtEof(int fd)
+{
+    char byte;
+    return recv(fd, &byte, 1, 0) == 0;
+}
+
+int Listen(int &port)
+{
+    const int listener = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof(addr);
+    Require(bind(listener, reinterpret_cast<sockaddr *>(&addr), size) == 0 &&
+        listen(listener, 32) == 0 &&
+        getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &size) == 0,
+        "fixture listener");
+    port = ntohs(addr.sin_port);
+    return listener;
+}
+
+int AcceptPeer(int listener)
+{
+    pollfd pending{listener, POLLIN, 0};
+    const int peer = poll(&pending, 1, 2000) > 0 ? accept(listener, nullptr, nullptr) : -1;
+    Require(peer >= 0, "origin received a connection");
+    SetTimeouts(peer);
+    return peer;
+}
+
 struct FixtureServer {
     int port = 0;
     std::atomic<int> accepted{0};
@@ -96,16 +190,7 @@ struct FixtureServer {
     // Lives until test process exits, like the production gate owner.
     explicit FixtureServer(bool proxy, bool resetAfterHandshake = false)
     {
-        const int listener = socket(AF_INET, SOCK_STREAM, 0);
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        socklen_t size = sizeof(addr);
-        Require(bind(listener, reinterpret_cast<sockaddr *>(&addr), size) == 0 &&
-            listen(listener, 32) == 0 &&
-            getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &size) == 0,
-            "fixture listener");
-        port = ntohs(addr.sin_port);
+        const int listener = Listen(port);
         std::thread([this, listener, proxy, resetAfterHandshake]() {
             while (true) {
                 const int client = accept(listener, nullptr, nullptr);
@@ -168,10 +253,135 @@ int Tunnel(int gate, const std::string &authority)
     }
     return client;
 }
+
+void TestHalfClose(int gate)
+{
+    int port;
+    const int listener = Listen(port);
+    const std::string authority = "127.0.0.1:" + std::to_string(port);
+    const std::string request(65539, 'q');
+    const std::string response(131079, 'r');
+    int client = Tunnel(gate, authority);
+    int origin = AcceptPeer(listener);
+    Require(SendAll(client, request.data(), request.size()) && shutdown(client, SHUT_WR) == 0 &&
+        ReceiveMatches(origin, request) && AtEof(origin), "client FIN follows all queued request bytes");
+    // A server may only start its reply after it has consumed the entire request.
+    Require(SendAll(origin, response.data(), response.size()) && shutdown(origin, SHUT_WR) == 0 &&
+        ReceiveMatches(client, response) && AtEof(client), "client FIN preserves the complete delayed reply");
+    close(client);
+    close(origin);
+
+    client = Tunnel(gate, authority);
+    origin = AcceptPeer(listener);
+    Require(Send(origin, "ready") && shutdown(origin, SHUT_WR) == 0 &&
+        ReceiveMatches(client, "ready") && AtEof(client), "upstream FIN reaches client");
+    Require(SendAll(client, request.data(), request.size()) && shutdown(client, SHUT_WR) == 0 &&
+        ReceiveMatches(origin, request) && AtEof(origin), "upstream FIN preserves the reverse stream");
+    close(client);
+    close(origin);
+
+    client = Tunnel(gate, authority);
+    origin = AcceptPeer(listener);
+    Require(shutdown(client, SHUT_WR) == 0 && AtEof(origin), "stage a half-closed stream");
+    muse::BlockWebEgressGate();
+    Send(origin, "blocked");
+    Require(AtEof(client), "barrier terminates a half-closed stream without forwarding more bytes");
+    close(client);
+    close(origin);
+    close(listener);
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct after half-close barrier");
+}
+
+void TestDirectHeaders(int gate)
+{
+    int port;
+    const int listener = Listen(port);
+    const std::string authority = "127.0.0.1:" + std::to_string(port);
+    const std::string host = "Host: " + authority + "\r\n";
+    const std::string proxyHeaders = "Proxy-Connection: keep-alive\r\nProxy-Authorization: test-only\r\n";
+    const std::string wsHeaders = "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat\r\n";
+    const std::string upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+    for (const char *scheme : {"http://", "ws://"}) {
+        const int client = Dial(gate);
+        Require(Send(client, std::string("GET ") + scheme + authority + "/stream?x=1 HTTP/1.1\r\n" +
+            host + proxyHeaders + "Connection: keep-alive\r\ncOnNeCtIoN: keep-alive,\tuPgRaDe \r\n"
+            "UPGRADE: WebSocket\r\nUpgrade: websocket\r\n" + wsHeaders + "\r\n"),
+            "submit direct WebSocket handshake");
+        const int origin = AcceptPeer(listener);
+        Require(ReceiveMatches(origin, "GET /stream?x=1 HTTP/1.1\r\n" + host + wsHeaders + upgrade),
+            "direct mode preserves a single WebSocket upgrade without proxy headers");
+        const std::string reply = "HTTP/1.1 101 Switching Protocols\r\n" + upgrade;
+        Require(Send(origin, reply) && ReceiveMatches(client, reply) &&
+            Send(client, "client-data") && ReceiveMatches(origin, "client-data") &&
+            Send(origin, "server-data") && ReceiveMatches(client, "server-data"),
+            "101 switches to a bidirectional stream");
+        close(client);
+        close(origin);
+    }
+    for (const char *headers : {"Connection: keep-alive\r\n",
+        "Connection: no-upgrade\r\nUpgrade: websocket\r\n",
+        "Connection: Upgrade\r\nUpgrade: websocket-other\r\n"}) {
+        const int client = Dial(gate);
+        Require(Send(client, "GET http://" + authority + "?q HTTP/1.1\r\n" + host + proxyHeaders +
+            headers + "Content-Length: 4\r\n\r\nbody"), "submit ordinary direct HTTP");
+        const int origin = AcceptPeer(listener);
+        Require(ReceiveMatches(origin, "GET /?q HTTP/1.1\r\n" + host +
+            "Content-Length: 4\r\nConnection: close\r\n\r\nbody"),
+            "ordinary HTTP keeps body, forces close and rejects partial upgrade tokens");
+        close(client);
+        close(origin);
+    }
+    const int invalid = Dial(gate);
+    pollfd pending{listener, POLLIN, 0};
+    Require(Send(invalid, "GET ws://" + authority + "/ HTTP/1.1\r\n" + host + "\r\n") &&
+        AtEof(invalid) && poll(&pending, 1, 0) == 0, "ws target without upgrade never dials the origin");
+    close(invalid);
+    close(listener);
+}
+
+#ifdef MUSE_TEST_LISTENER_FAULTS
+void TestListenerFaults()
+{
+    failStartAt = 1;
+    Require(muse::EnsureWebEgressGate() == 0 && threadStarts == 0, "watchdog failure starts no poller");
+    failStartAt = 2;
+    Require(muse::EnsureWebEgressGate() == 0 && threadStarts == 1, "poller startup failure leaves only watchdog");
+    int gate = muse::EnsureWebEgressGate();
+    Require(gate > 0 && threadStarts == 2, "retry reuses watchdog and starts one poller");
+    int port;
+    const int listener = Listen(port);
+    const std::string authority = "127.0.0.1:" + std::to_string(port);
+    for (int fault : {POLLERR, POLLNVAL}) {
+        Require(muse::OpenWebEgressGate(0, 1), "open direct for injected listener fault");
+        resourceFaults = 3;
+        const auto start = std::chrono::steady_clock::now();
+        const int client = Tunnel(gate, authority);
+        Require(client >= 0 && resourceFaults == 0 &&
+            std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(120),
+            "EMFILE, ENFILE and ENOBUFS back off before accepting the queued request");
+        const int origin = AcceptPeer(listener);
+        listenerFault = fault;
+        const int trigger = Dial(gate);
+        Require(AtEof(client) && AtEof(origin) && listenerFault == 0,
+            "fatal listener poll event terminates active streams");
+        if (trigger >= 0) {
+            close(trigger);
+        }
+        close(client);
+        close(origin);
+        gate = muse::EnsureWebEgressGate();
+        Require(gate > 0 && Tunnel(gate, authority) < 0, "replacement listener starts blocked");
+    }
+    close(listener);
+}
+#endif
 }
 
 int main()
 {
+#ifdef MUSE_TEST_LISTENER_FAULTS
+    TestListenerFaults();
+#endif
     const int optionProbe = socket(AF_INET, SOCK_STREAM, 0);
     Require(optionProbe >= 0 && muse::testing::ConfigureGateSocketForTest(optionProbe),
         "shared gate socket configuration succeeds");
@@ -193,6 +403,8 @@ int main()
     Require(Tunnel(gate, authority) < 0 && echo->accepted == 0, "starts blocked");
     Require(!muse::OpenWebEgressGate(0, 0), "unknown direct network fails closed");
     Require(muse::OpenWebEgressGate(0, 1), "open intentional direct");
+    TestHalfClose(gate);
+    TestDirectHeaders(gate);
     int constrained[2] = {-1, -1};
     Require(socketpair(AF_UNIX, SOCK_STREAM, 0, constrained) == 0,
         "create constrained send-loop test sockets");

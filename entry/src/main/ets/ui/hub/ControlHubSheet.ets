@@ -81,6 +81,12 @@ const PHONE_BREAKPOINT_VP: number = 700;
 
 /** Segmented tab-switch animation window (120 Hz interpolated). */
 const TAB_SWITCH_ANIM_MS: number = 180;
+const SEGMENT_THUMB_ANIMATION: AnimateParam = {
+  duration: TAB_SWITCH_ANIM_MS,
+  curve: curves.responsiveSpringMotion(0.3, 0.9),
+  expectedFrameRateRange: FRAME_RATE_120HZ
+};
+const SEGMENT_THUMB_SNAP: AnimateParam = { duration: 0, curve: Curve.Linear };
 
 /** Number of segments in the fixed three-tab Control Hub switcher. */
 const HUB_TAB_COUNT: number = 3;
@@ -308,6 +314,8 @@ export struct ControlHubSheet {
    * 0 until the first measure (frame-0 fallback uses percent strings).
    */
   @State private segmentTrackInnerWidthVp: number = 0;
+  /** Width must be measured before enabling the thumb spring. */
+  @State private measuredReady: boolean = false;
 
   // Quick browser actions.
   onNavCommand: (cmd: WebNavCommand) => void = (cmd: WebNavCommand): void => {
@@ -336,6 +344,8 @@ export struct ControlHubSheet {
 
   /** @Watch: the first visit to a tab mounts its body; it then stays mounted. */
   onCurrentTabChanged(): void {
+    // Arm only on a tab change AFTER measurement. The percent-to-vp swap must snap.
+    this.measuredReady = this.segmentTrackInnerWidthVp > 0;
     this.markTabVisited(this.currentTab);
   }
 
@@ -854,10 +864,7 @@ export struct ControlHubSheet {
           .shadow(this.segmentShadow())
           .position(this.segmentThumbPosition())
           .translate({ x: this.segmentThumbTranslateX(), y: 0 })
-          .animation({
-            duration: TAB_SWITCH_ANIM_MS, curve: curves.responsiveSpringMotion(0.3, 0.9),
-            expectedFrameRateRange: FRAME_RATE_120HZ
-          })
+          .animation(this.measuredReady ? SEGMENT_THUMB_ANIMATION : SEGMENT_THUMB_SNAP)
           // Decorative: taps must always reach the transparent label cells.
           .hitTestBehavior(HitTestMode.None)
 
@@ -878,6 +885,7 @@ export struct ControlHubSheet {
           return;
         }
         if (rawWidth > 0 && Math.abs(rawWidth - this.segmentTrackInnerWidthVp) > 0.5) {
+          this.measuredReady = false;
           this.segmentTrackInnerWidthVp = rawWidth;
         }
       })

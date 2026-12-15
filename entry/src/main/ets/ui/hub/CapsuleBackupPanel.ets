@@ -22,25 +22,19 @@ export const CAPSULE_SETTINGS_OPEN_KEY: string = 'ui.capsule.generalSettingsOpen
 /** 120 Hz interpolation window for the 本地诊断日志 drawer. */
 const DRAWER_ANIM_MS: number = 180;
 
-export function capsuleSettingsTransition(): TransitionEffect {
-  // Full-width opaque 120 Hz horizontal slide. The old `translate({ x: 12 })`
-  // moved only 12 vp over 150 ms while fully opaque, which read as a frozen
-  // frame followed by an abrupt vanish ("退出的时候会先卡一下"). Sliding the
-  // whole panel off the END edge gives the exit a real first-frame motion
-  // with nothing blocking on the teardown frame.
-  return TransitionEffect.asymmetric(
-    TransitionEffect.move(TransitionEdge.END).animation({
-      duration: 200,
-      curve: curves.cubicBezierCurve(0.2, 0.85, 0.25, 1),
-      expectedFrameRateRange: FRAME_RATE_120HZ
-    }),
-    TransitionEffect.move(TransitionEdge.END).animation({
-      duration: 160,
-      curve: curves.cubicBezierCurve(0.35, 0, 0.7, 1),
-      expectedFrameRateRange: FRAME_RATE_120HZ
-    })
-  );
-}
+/** Reuse the same opaque, full-width slide across account list refreshes. */
+export const CAPSULE_SETTINGS_TRANSITION: TransitionEffect = TransitionEffect.asymmetric(
+  TransitionEffect.move(TransitionEdge.END).animation({
+    duration: 200,
+    curve: curves.cubicBezierCurve(0.2, 0.85, 0.25, 1),
+    expectedFrameRateRange: FRAME_RATE_120HZ
+  }),
+  TransitionEffect.move(TransitionEdge.END).animation({
+    duration: 160,
+    curve: curves.cubicBezierCurve(0.35, 0, 0.7, 1),
+    expectedFrameRateRange: FRAME_RATE_120HZ
+  })
+);
 
 @Component
 export struct CapsuleBackupPanel {
