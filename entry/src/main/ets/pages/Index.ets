@@ -20,7 +20,7 @@ import {
 } from '../app/ShellPanels';
 import { MUSE_SDK_TOKENS_URL } from '../core/constants/AppConfig';
 import {
-  DEEP_LINK_URL, IME_HEIGHT_VP, INSET_BOTTOM_VP, INSET_TOP_VP, IS_DARK_MODE,
+  DEEP_LINK_URL, INSET_BOTTOM_VP, INSET_TOP_VP, IS_DARK_MODE,
   NOTIFICATION_OPEN_TICK, SCREEN_HEIGHT_VP, SCREEN_WIDTH_VP
 } from '../core/constants/StorageKeys';
 import { appLogger } from '../core/logging/SafeLogger';
@@ -66,8 +66,6 @@ struct Index {
   @StorageProp(INSET_BOTTOM_VP) private bottomInsetVp: number = 0;
   @StorageProp(SCREEN_WIDTH_VP) private screenWidthVp: number = 400;
   @StorageProp(SCREEN_HEIGHT_VP) private screenHeightVp: number = 800;
-  /** Live soft keyboard height (vp, 0 = closed) — lifts the floating pill. */
-  @StorageProp(IME_HEIGHT_VP) private imeHeightVp: number = 0;
   @StorageProp(DEEP_LINK_URL) @Watch('onDeepLinkChanged') private deepLinkUrl: string = '';
 
   @StorageProp(NOTIFICATION_OPEN_TICK) @Watch('onNotificationOpen') private notificationOpenTick: number = 0;
@@ -554,7 +552,6 @@ struct Index {
           bottomInsetVp: this.bottomInsetVp,
           screenHeightVp: this.screenHeightVp,
           screenWidthVp: this.screenWidthVp,
-          imeHeightVp: this.imeHeightVp,
           initialSide: this.ui.edgePillSide,
           initialYRatio: this.ui.edgePillYRatio,
           onPositionCommitted: (side: string, yRatio: number): void => {

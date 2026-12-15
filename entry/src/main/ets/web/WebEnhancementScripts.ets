@@ -1527,7 +1527,7 @@ const ICON_BOOST_JS_BODY: string =
   'var HMAX=' + NAV_GLYPH_HOLD_MAX_MS.toString() + ';' +
   'var HWIN=' + NAV_GLYPH_HOLD_ARM_WINDOW_MS.toString() + ';' +
   'var GMIN=' + NAV_GLYPH_MIN_ICON_PX.toString() + ';' +
-  'var armed=false,shots=null,ov=null,mo=null,ft=0,wt=0,rh=0,ovSlots=null,holdTimer=0;' +
+  'var armed=false,shots=null,ov=null,mo=null,ft=0,wt=0,rh=0,ovSlots=null,holdTimer=0,heavyPaused=false,pauseTimer=0;' +
   // Iteration 50: proactive hydration bitmap hold state. HLOAD releases the
   // layer 4,500 ms after `load`; HCAP bounds it 10,000 ms from mount. The
   // hold owns `ov`/`ovSlots` only while `ovHydration` is true, so a later
@@ -1587,7 +1587,7 @@ const ICON_BOOST_JS_BODY: string =
   'var laterReset=function(node){try{' +
   'setTimeout(function(){try{resetNavSvg(node);}catch(e){}},80);' +
   '}catch(e){}};' +
-  'var flushNavQueue=function(){try{' +
+  'var flushNavQueue=function(){try{if(heavyPaused){nraf=0;return;}' +
   'nraf=0;' +
   'var q=nq;nq=[];' +
   'for(var i=0;i<q.length;i++){' +
@@ -2081,7 +2081,8 @@ const ICON_BOOST_JS_BODY: string =
   // the window armed, so a later hydration teardown is still covered.
   // Iteration 44A: ANY live count below the saved clone count (partial
   // dropout included) routes to mountMissing().
-  'var checkHold=function(refresh){try{' +
+  'var pauseHeavy=function(){try{heavyPaused=true;if(pauseTimer){clearTimeout(pauseTimer);}pauseTimer=setTimeout(function(){try{pauseTimer=0;heavyPaused=false;if(nq.length){scheduleNavReset();}if(armed){checkHold(false);}}catch(e){}},220);}catch(e){}};' +
+  'var checkHold=function(refresh){try{if(heavyPaused){return;}' +
   'if(!armed){return;}' +
   'if(document.hidden){disarm();return;}' +
   'var ic=findIcons(),n=ic?ic.length:0;' +
@@ -2162,7 +2163,7 @@ const ICON_BOOST_JS_BODY: string =
   '}catch(e){}};' +
   'try{' +
   'if(window.MutationObserver){' +
-  'mo=new MutationObserver(function(ms){try{' +
+  'mo=new MutationObserver(function(ms){try{if(heavyPaused){return;}' +
   'if(!armed){return;}' +
   'var hit=false,strong=false,nav=null;' +
   'for(var i=0;i<ms.length;i++){' +
@@ -2208,7 +2209,7 @@ const ICON_BOOST_JS_BODY: string =
   '}' +
   '}catch(e){mo=null;}' +
   'try{' +
-  'var onResize=function(){try{' +
+  'var onResize=function(){try{pauseHeavy();' +
   'if(!armed){return;}' +
   'var h=window.innerHeight||0;' +
   'if(Math.abs(h-rh)<' + SVG_RESIZE_MIN_DELTA_PX.toString() + '){return;}' +
@@ -2219,6 +2220,8 @@ const ICON_BOOST_JS_BODY: string =
   'try{window.' + NAV_HOLD_SHOTS_WINDOW_KEY + '=0;}catch(e){}' +
   '}catch(e){}};' +
   'window.addEventListener("resize",onResize,{passive:true});' +
+  'window.addEventListener("focusin",pauseHeavy,{capture:true,passive:true});' +
+  'if(window.visualViewport){window.visualViewport.addEventListener("resize",pauseHeavy,{passive:true});}' +
   'document.addEventListener("visibilitychange",function(){try{' +
   'if(document.hidden&&armed){disarm();}' +
   '}catch(e){}});' +

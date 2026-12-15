@@ -24,6 +24,24 @@ import { describeCatchError } from './WebErrorText';
 
 const TAG: string = 'WebFileChooser';
 
+let activePickerCount: number = 0;
+let pickerReturnGuardUntilMs: number = 0;
+
+export function isFilePickerActive(): boolean {
+  return activePickerCount > 0 || Date.now() < pickerReturnGuardUntilMs;
+}
+
+function beginFilePicker(): void {
+  activePickerCount++;
+}
+
+function endFilePicker(): void {
+  if (activePickerCount > 0) {
+    activePickerCount--;
+  }
+  pickerReturnGuardUntilMs = Date.now() + 2000;
+}
+
 /** Max files one upload may pick (chat attachments; matches reference UX). */
 const MAX_SELECT_COUNT: number = 9;
 
@@ -125,6 +143,7 @@ export function handleShowFileSelector(event: OnShowFileSelectorEvent, context: 
   if (!event) {
     return false;
   }
+  beginFilePicker();
   let acceptTypes: Array<string> = [];
   let isCapture: boolean = false;
   try {
@@ -159,6 +178,7 @@ function abortFileSelection(event: OnShowFileSelectorEvent): void {
   } catch (err) {
     appLogger.warn(TAG, 'handleFileList([]) failed: ' + describeCatchError(err));
   }
+  endFilePicker();
 }
 
 /** Fill one handleFileList, guarding both re-entry and throw paths. */
@@ -172,7 +192,9 @@ function deliverFileList(event: OnShowFileSelectorEvent, uris: Array<string>): v
   }
   if (!done) {
     abortFileSelection(event);
+    return;
   }
+  endFilePicker();
 }
 
 /** capture → system camera via cameraPicker.pick (no CAMERA permission needed). */

@@ -27,7 +27,8 @@
  * intrusive while still communicating proxy health at a glance.
  */
 import { curves } from '@kit.ArkUI';
-import { FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+import { DisplaySync120HzBooster, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+import { IME_HEIGHT_VP } from '../../core/constants/StorageKeys';
 import { ProxyMode, ProxyRuntimeState } from '../../contracts/ProxyContracts';
 import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
@@ -514,7 +515,8 @@ export struct EdgeControlPill {
    * keyboard glides the rendered pill above it (and back) at 120Hz without
    * ever touching the docked top or the persisted yRatio.
    */
-  @Prop @Watch('onImeHeightChanged') imeHeightVp: number = 0;
+  /** Subscribe locally: IME frames must not rebuild the root Index/WebView. */
+  @StorageProp(IME_HEIGHT_VP) @Watch('onImeHeightChanged') imeHeightVp: number = 0;
   /** Persisted dock side from the last cold start (`left` | `right`). */
   @Prop @Watch('onInitialPositionChanged') initialSide: string = PILL_SIDE_RIGHT;
   /** Persisted vertical ratio from the last cold start (0.10..0.84). */
@@ -550,6 +552,7 @@ export struct EdgeControlPill {
   private autoCollapseTimer: number = -1;
   private lifecycleEpoch: number = 0;
   private disposed: boolean = false;
+  private imeFrameBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
 
   aboutToAppear(): void {
     this.disposed = false;
@@ -561,6 +564,7 @@ export struct EdgeControlPill {
     this.clearAutoCollapse();
     this.disposed = true;
     this.lifecycleEpoch += 1;
+    this.imeFrameBooster.dispose();
   }
 
   /** Restore the persisted dock side + vertical ratio (cold launch). */
@@ -623,6 +627,8 @@ export struct EdgeControlPill {
    * and the persisted yRatio are never touched here.
    */
   private onImeHeightChanged(): void {
+    // Keep the compositor at 120 Hz for the short 0 <-> open transition.
+    this.imeFrameBooster.boostFor(420);
     const epoch: number = this.lifecycleEpoch;
     this.getUIContext().animateTo({
       duration: PILL_ANIM_MS,

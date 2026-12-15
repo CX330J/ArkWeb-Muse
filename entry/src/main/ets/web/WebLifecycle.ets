@@ -161,7 +161,7 @@ export class RenderRecoveryPolicy {
  * when an input event or a navigation commit already timed out, so a short
  * additional wait lets transient jank recover on its own.
  */
-export const ANR_GRACE_PERIOD_MS: number = 3000;
+export const ANR_GRACE_PERIOD_MS: number = 15000;
 /** Minimum gap between two renderer recoveries (anti-thrash). */
 export const ANR_RECOVERY_COOLDOWN_MS: number = 30000;
 /** Sliding window for the recovery cap. */

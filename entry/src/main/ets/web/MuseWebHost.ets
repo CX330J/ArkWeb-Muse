@@ -144,6 +144,7 @@ import {
   NOTIFY_PAYLOAD_SENTINEL
 } from '../core/notifications/NotificationModels';
 import { buildNotificationForegroundScript } from './WebNotificationContent';
+import { isFilePickerActive } from './WebFileChooser';
 import { WEB_SHEET_BACK_JS } from './WebSheetNavigation';
 import { BLUR_NOTIFICATION_EDITOR_JS } from './WebNotificationKeyboard';
 import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
@@ -917,6 +918,15 @@ export struct MuseWebHost {
   private syncNotificationForeground(): void {
     if (!this.canTouchController()) {
       return;
+    }
+    if (this.nativeForeground && isFilePickerActive()) {
+      // System pickers may mark the WebView inactive while its compositor is
+      // still the live surface. Re-activate it without remounting on return.
+      try {
+        this.controller.onActive();
+      } catch (err) {
+        appLogger.warn(TAG, 'picker compositor reactivation unavailable');
+      }
     }
     this.controller.runJavaScript(buildNotificationForegroundScript(this.nativeForeground))
       .catch((): void => {
@@ -1746,6 +1756,9 @@ export struct MuseWebHost {
    * stuck, which is what re-arms the grace timer after a blocked attempt.
    */
   private handleRenderNotResponding(reason: number): void {
+    if (!this.nativeForeground || isFilePickerActive()) {
+      return;
+    }
     if (!this.anrPolicy.onNotResponding(reason)) {
       return;
     }
@@ -1757,6 +1770,12 @@ export struct MuseWebHost {
     this.anrTimerId = setTimeout(() => {
       this.anrTimerId = -1;
       if (this.disposed) {
+        return;
+      }
+      // Hidden pages and system-picker hops keep the renderer alive; do not
+      // terminate it or turn a transient compositor pause into a reload.
+      if (!this.nativeForeground || isFilePickerActive()) {
+        this.anrPolicy.onResponding();
         return;
       }
       if (!this.anrPolicy.onGraceElapsed()) {
@@ -2444,6 +2463,10 @@ export struct MuseWebHost {
             if (this.disposed) {
               return;
             }
+            if (!this.nativeForeground || isFilePickerActive()) {
+              this.deferredRenderRecovery = true;
+              return;
+            }
             this.recoveryPolicy.onRenderExited(RenderRecoveryPolicy.reasonFromEnum(event.renderExitReason));
             if (this.recoveryPolicy.shouldReloadNow2()) {
               const delayMs: number = this.recoveryPolicy.getBackoffDelayMs();
@@ -2458,6 +2481,10 @@ export struct MuseWebHost {
               this.reloadTimerId = setTimeout(() => {
                 this.reloadTimerId = -1;
                 if (this.disposed) {
+                  return;
+                }
+                if (!this.nativeForeground || isFilePickerActive()) {
+                  this.deferredRenderRecovery = true;
                   return;
                 }
                 // Gate may have closed during the backoff delay: never reload
