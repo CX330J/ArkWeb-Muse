@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -51,6 +52,10 @@ constexpr int ACCEPT_BACKOFF_MS = 50;
 #endif
 constexpr int RELAY_IDLE_TIMEOUT_MS = MUSE_WEB_EGRESS_IDLE_TIMEOUT_MS;
 static_assert(RELAY_IDLE_TIMEOUT_MS > 0, "relay idle timeout must be positive");
+
+#ifndef MUSE_OHOS_NETWORK_BINDING
+std::atomic<int> testDefaultNetwork{1};
+#endif
 
 struct Route {
     uint64_t epoch = 0;
@@ -132,7 +137,7 @@ bool Current(const Route &route, int64_t deadline = INT64_MAX)
     return AwaitRoute(gate, lock, route, deadline);
 }
 
-enum class IoStage : unsigned { DNS, BIND, CONNECT, RECEIVED, HEADER };
+enum class IoStage : unsigned { DNS, BIND, CONNECT, RECEIVED, HEADER, NETWORK_CHANGED };
 
 // At most one numeric sample per stage per route. Never log a destination.
 void TraceIo(const Route &route, IoStage stage, int code)
@@ -210,11 +215,47 @@ bool Wait(int fd, short events, const Route &route, int64_t deadline)
     return false;
 }
 
-bool SendAll(int fd, const char *bytes, size_t length, const Route &route)
+void BlockLocked(Gate &gate);
+
+// The system can switch its default route before ArkTS receives netLost.
+// Check from the relay thread, never under the gate lock or on the UI thread.
+// DNS and sockets remain pinned to the approved handle even if the OS changes
+// the default between this check and the following system call.
+bool AllowOutbound(const Route &route)
+{
+    if (route.upstreamPort != 0) {
+        return route.upstreamPort > 0;
+    }
+#ifdef MUSE_OHOS_NETWORK_BINDING
+    NetConn_NetHandle current{};
+    const bool approved = OH_NetConn_GetDefaultNet(&current) == 0 &&
+        current.netId > 0 && current.netId == route.directNetworkId;
+#else
+    const int network = testDefaultNetwork.load();
+    const bool approved = network > 0 && network == route.directNetworkId;
+#endif
+    if (approved) {
+        return true;
+    }
+    TraceIo(route, IoStage::NETWORK_CHANGED, ENETDOWN);
+    Gate &gate = State();
+    std::lock_guard<std::mutex> lock(gate.mutex);
+    if (CurrentLocked(gate, route) && gate.route.upstreamPort == 0 &&
+        gate.route.directNetworkId == route.directNetworkId) {
+        // A late check for an old route must never cut a newly verified one.
+        BlockLocked(gate);
+    }
+    return false;
+}
+
+bool SendAll(int fd, const char *bytes, size_t length, const Route &route, bool outbound = true)
 {
     const int64_t deadline = NowMs() + SEND_TIMEOUT_MS;
     size_t sent = 0;
     while (sent < length) {
+        if (outbound && !AllowOutbound(route)) {
+            return false;
+        }
         ssize_t count;
         {
             Gate &gate = State();
@@ -266,6 +307,10 @@ int DialAddresses(const addrinfo *addresses, const Route &route)
             }
         }
 #endif
+        if (!AllowOutbound(route)) {
+            close(fd);
+            return -1;
+        }
         int result = -1;
         int error = 0;
         {
@@ -298,7 +343,7 @@ int DialAddresses(const addrinfo *addresses, const Route &route)
 
 int Connect(const std::string &host, int port, const Route &route)
 {
-    if (!Current(route)) {
+    if (!Current(route) || !AllowOutbound(route)) {
         return -1;
     }
     // Stack-owned literals bypass both resolvers and still use the same
@@ -572,7 +617,7 @@ void Relay(int client, int upstream, const Route &route)
                 }
                 continue;
             }
-            if (bytes < 0 || !SendAll(peer, buffer, static_cast<size_t>(bytes), route)) {
+            if (bytes < 0 || !SendAll(peer, buffer, static_cast<size_t>(bytes), route, i == 0)) {
                 return;
             }
             idleDeadline = NowMs() + RELAY_IDLE_TIMEOUT_MS;
@@ -611,7 +656,7 @@ void Serve(int client, Route route)
             upstream = Connect(host, port, route);
             if (upstream >= 0 && tunnel) {
                 const std::string established = "HTTP/1.1 200 Connection Established\r\n\r\n";
-                if (!SendAll(client, established.data(), established.size(), route)) {
+                if (!SendAll(client, established.data(), established.size(), route, false)) {
                     CloseSocket(upstream);
                     upstream = -1;
                 }
@@ -668,8 +713,6 @@ bool StartRelayThread(int client, const Route &route)
     }
     return true;
 }
-
-void BlockLocked(Gate &gate);
 
 void *AcceptLoop(void *)
 {
@@ -813,6 +856,11 @@ bool testing::WaitReadableForTest(int fd, int timeoutMs)
     const Route route = gate.route;
     lock.unlock();
     return Wait(fd, POLLIN, route, NowMs() + timeoutMs);
+}
+
+void testing::SetDefaultNetworkForTest(int network)
+{
+    testDefaultNetwork = network;
 }
 
 bool testing::SendAllForTest(int fd, const char *bytes, size_t length)

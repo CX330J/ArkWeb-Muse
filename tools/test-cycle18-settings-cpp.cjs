@@ -273,7 +273,9 @@ test('settings placement, rendering and native route ownership stay guarded', ()
   const cpp = read('cpp/web_egress_gate.cpp');
   const relay = section(cpp, 'void Relay(', 'void Serve(');
   assert.match(relay, /AwaitRoute\(gate, lock, route\) \|\| shutdown\(peer, SHUT_WR\)/);
-  assert.match(relay, /SendAll\(peer, buffer,[^]*?route\)/);
+  assert.match(relay, /SendAll\(peer, buffer,[^]*?route, i == 0\)/);
+  assert.match(cpp, /if \(outbound && !AllowOutbound\(route\)\)[^]*?AwaitRoute\(gate, lock, route\)[^]*?send\(fd,/);
+  assert.match(cpp, /OH_NetConn_GetDefaultNet\(&current\) == 0[^]*?current\.netId == route\.directNetworkId/);
   const startup = section(cpp, 'int EnsureWebEgressGate()', 'void BlockWebEgressGate(');
   assert.match(startup, /StartDetached\(PauseWatchdog[^]*?StartDetached\(AcceptLoop[^]*?gate\.listener = fd/);
   assert.doesNotMatch(startup, /\.detach\(/);

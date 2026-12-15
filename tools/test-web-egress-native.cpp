@@ -30,7 +30,7 @@ extern "C" int getaddrinfo(const char *host, const char *service, const addrinfo
 {
     ++resolverCalls;
     const std::string name(host);
-    if (name != "fixture.test" && name != "stale.test") {
+    if (name != "fixture.test" && name != "stale.test" && name != "move.test") {
         return EAI_NONAME;
     }
     const auto resolve = reinterpret_cast<decltype(&getaddrinfo)>(dlsym(RTLD_NEXT, "getaddrinfo"));
@@ -38,6 +38,9 @@ extern "C" int getaddrinfo(const char *host, const char *service, const addrinfo
         return EAI_FAIL;
     }
     const int result = resolve("127.0.0.1", service, hints, out);
+    if (name == "move.test") {
+        muse::testing::SetDefaultNetworkForTest(2);
+    }
     if (name == "stale.test") {
         muse::BlockWebEgressGate();
     }
@@ -222,6 +225,7 @@ int AcceptPeer(int listener)
 struct FixtureServer {
     int port = 0;
     std::atomic<int> accepted{0};
+    std::atomic<size_t> payloadBytes{0};
     std::atomic<bool> releaseReset{false};
     std::atomic<bool> resetIssued{false};
     // Lives until test process exits, like the production gate owner.
@@ -266,6 +270,7 @@ struct FixtureServer {
                     }
                     while (true) {
                         const std::string part = Read(client);
+                        payloadBytes += part.size();
                         if (part.empty() || !Send(client, part)) {
                             break;
                         }
@@ -327,8 +332,17 @@ void TestAddresses(int gate)
     pollfd pending{listener, POLLIN, 0};
     Require(Tunnel(gate, "stale.test:" + std::to_string(port)) < 0 && resolverCalls == before + 2 &&
         poll(&pending, 1, 100) == 0, "route change during DNS prevents a stale dial");
-    close(listener);
     Require(muse::OpenWebEgressGate(0, 1), "restore direct after stale DNS");
+    muse::testing::SetDefaultNetworkForTest(0);
+    Require(Tunnel(gate, "fixture.test:" + std::to_string(port)) < 0 && resolverCalls == before + 2,
+        "unknown default blocked before DNS");
+    muse::testing::SetDefaultNetworkForTest(1);
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct for resolver race");
+    Require(Tunnel(gate, "move.test:" + std::to_string(port)) < 0 && resolverCalls == before + 3 &&
+        poll(&pending, 1, 100) == 0, "changed default during DNS prevents connect");
+    muse::testing::SetDefaultNetworkForTest(1);
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct after resolver race");
+    close(listener);
 }
 
 void TestWaitDeadline()
@@ -501,6 +515,33 @@ int main()
     Require(Tunnel(gate, authority) < 0 && echo->accepted == 0, "starts blocked");
     Require(!muse::OpenWebEgressGate(0, 0), "unknown direct network fails closed");
     Require(muse::OpenWebEgressGate(0, 1), "open intentional direct");
+    // Simulate an OS route change before delivery of any ArkTS callback.
+    const int direct = Tunnel(gate, authority);
+    Require(direct >= 0 && Send(direct, "before") && Read(direct) == "before",
+        "direct fixture established on the prior network");
+    const int acceptedBefore = echo->accepted.load();
+    const size_t bytesBefore = echo->payloadBytes.load();
+    muse::testing::SetDefaultNetworkForTest(2);
+    Send(direct, "forbidden");
+    Require(Read(direct).empty(), "changed default closes an existing direct uplink");
+    close(direct);
+    Require(echo->payloadBytes.load() == bytesBefore, "no outbound payload reaches the stale upstream");
+    Require(Tunnel(gate, authority) < 0 && echo->accepted.load() == acceptedBefore,
+        "stale direct epoch cannot dial a literal");
+    Require(muse::OpenWebEgressGate(0, 1), "inject delayed approval for the obsolete direct route");
+    Require(Tunnel(gate, authority) < 0 && echo->accepted.load() == acceptedBefore,
+        "delayed ArkTS approval cannot bypass the native network check");
+    muse::testing::SetDefaultNetworkForTest(0);
+    Require(muse::OpenWebEgressGate(0, 1) && Tunnel(gate, authority) < 0 &&
+        echo->accepted.load() == acceptedBefore, "unknown default rejects direct dials");
+    Require(muse::OpenWebEgressGate(proxy->port, 0), "verified proxy remains local during native network checks");
+    const int verifiedProxy = Tunnel(gate, authority);
+    Require(verifiedProxy >= 0 && Send(verifiedProxy, "proxy") && Read(verifiedProxy) == "proxy" &&
+        echo->accepted.load() == acceptedBefore, "native network rejection cannot fall back from proxy to direct");
+    close(verifiedProxy);
+    muse::testing::SetDefaultNetworkForTest(1);
+    muse::BlockWebEgressGate();
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct after native network checks");
     TestAddresses(gate);
     TestWaitDeadline();
     TestHalfClose(gate);
@@ -640,6 +681,11 @@ int main()
     const int resetResult = poll(&resetPoll, 1, 5000);
     char resetByte = 0;
     const ssize_t resetRead = resetResult > 0 ? recv(resetClient, &resetByte, sizeof(resetByte), 0) : -1;
+    const int resetError = resetRead < 0 ? errno : 0;
+    if (resetRead != 0 || resetResult <= 0 || !resetProxy->resetIssued.load()) {
+        std::cout << "reset probe: issued=" << resetProxy->resetIssued.load() << " poll=" << resetResult
+                  << " events=" << resetPoll.revents << " read=" << resetRead << " errno=" << resetError << std::endl;
+    }
     Require(resetProxy->resetIssued.load() && resetResult > 0 && resetRead == 0,
         "upstream peer reset is observed as a closed relay client socket");
     close(resetClient);
