@@ -1,4 +1,5 @@
 import { PillFadeCard } from './PillFadeCard';
+import { ListenerPortCard } from './ListenerPortCard';
 import { DropdownIndicator } from '../proxy/ProxyUiWidgets';
 import { curves } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
@@ -512,6 +513,7 @@ export struct CapsuleBackupPanel {
           if (this.legacyArchive.length > 0) {
             this.legacyUnlock()
           }
+          ListenerPortCard({ isDark: this.isDark })
           this.additionalSettings()
           // Relocated from the proxy tab: local-only sanitized proxy events.
           this.diagnosticsCard()
