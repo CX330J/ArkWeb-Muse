@@ -2,7 +2,9 @@
 #include "web_egress_gate.h"
 #include "web_egress_gate_test.h"
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
@@ -19,6 +21,29 @@
 #include <thread>
 #include <vector>
 
+namespace {
+std::atomic<int> resolverCalls{0};
+}
+
+// Interpose only in this test executable. Never contact an external resolver.
+extern "C" int getaddrinfo(const char *host, const char *service, const addrinfo *hints, addrinfo **out)
+{
+    ++resolverCalls;
+    const std::string name(host);
+    if (name != "fixture.test" && name != "stale.test") {
+        return EAI_NONAME;
+    }
+    const auto resolve = reinterpret_cast<decltype(&getaddrinfo)>(dlsym(RTLD_NEXT, "getaddrinfo"));
+    if (!resolve) {
+        return EAI_FAIL;
+    }
+    const int result = resolve("127.0.0.1", service, hints, out);
+    if (name == "stale.test") {
+        muse::BlockWebEgressGate();
+    }
+    return result;
+}
+
 // Optional WSL fault injection: -DMUSE_TEST_LISTENER_FAULTS
 // -Wl,--wrap=pthread_create,--wrap=poll,--wrap=accept. No hooks in the app.
 #ifdef MUSE_TEST_LISTENER_FAULTS
@@ -28,6 +53,8 @@ std::atomic<int> threadStarts{0};
 std::atomic<int> listenerFault{0};
 std::atomic<int> resourceFaults{0};
 thread_local bool isListener = false;
+thread_local bool interruptWait = false;
+thread_local int retryTimeout = -1;
 }
 
 extern "C" int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
@@ -44,6 +71,16 @@ extern "C" int __wrap_pthread_create(pthread_t *id, const pthread_attr_t *attr,
 extern "C" int __real_poll(pollfd *, nfds_t, int);
 extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout)
 {
+    if (interruptWait) {
+        interruptWait = false;
+        usleep(25000);
+        retryTimeout = 0;
+        errno = EINTR;
+        return -1;
+    }
+    if (retryTimeout == 0) {
+        retryTimeout = timeout;
+    }
     const int result = __real_poll(fds, count, timeout);
     if (count == 1 && timeout == -1 && result > 0) {
         isListener = true;
@@ -254,6 +291,67 @@ int Tunnel(int gate, const std::string &authority)
     return client;
 }
 
+void TestAddresses(int gate)
+{
+    const int before = resolverCalls;
+    for (int family : {AF_INET, AF_INET6}) {
+        const int listener = socket(family, SOCK_STREAM, 0);
+        sockaddr_in v4{};
+        v4.sin_family = AF_INET;
+        v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1);
+        sockaddr_in6 v6{};
+        v6.sin6_family = AF_INET6;
+        v6.sin6_addr = in6addr_loopback;
+        const bool ipv6 = family == AF_INET6;
+        sockaddr *address = ipv6 ? reinterpret_cast<sockaddr *>(&v6) : reinterpret_cast<sockaddr *>(&v4);
+        socklen_t length = ipv6 ? sizeof(v6) : sizeof(v4);
+        Require(listener >= 0 && bind(listener, address, length) == 0 && listen(listener, 1) == 0 &&
+            getsockname(listener, address, &length) == 0, "numeric loopback fixture");
+        const int port = ntohs(ipv6 ? v6.sin6_port : v4.sin_port);
+        const int client = Tunnel(gate, (ipv6 ? "[::1]:" : "127.0.0.2:") + std::to_string(port));
+        const int origin = AcceptPeer(listener);
+        Require(client >= 0 && Send(client, "literal") && ReceiveMatches(origin, "literal") &&
+            resolverCalls == before, ipv6 ? "IPv6 literal bypasses DNS" : "IPv4 literal bypasses DNS");
+        close(client);
+        close(origin);
+        close(listener);
+    }
+
+    int port;
+    const int listener = Listen(port);
+    const int client = Tunnel(gate, "fixture.test:" + std::to_string(port));
+    const int origin = AcceptPeer(listener);
+    Require(client >= 0 && resolverCalls == before + 1, "hostname uses the resolver");
+    close(client);
+    close(origin);
+    pollfd pending{listener, POLLIN, 0};
+    Require(Tunnel(gate, "stale.test:" + std::to_string(port)) < 0 && resolverCalls == before + 2 &&
+        poll(&pending, 1, 100) == 0, "route change during DNS prevents a stale dial");
+    close(listener);
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct after stale DNS");
+}
+
+void TestWaitDeadline()
+{
+    int pair[2];
+    Require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "deadline test sockets");
+#ifdef MUSE_TEST_LISTENER_FAULTS
+    interruptWait = true;
+#endif
+    const auto began = std::chrono::steady_clock::now();
+    const bool ready = muse::testing::WaitReadableForTest(pair[0], 100);
+    const auto elapsed = std::chrono::steady_clock::now() - began;
+    Require(!ready && elapsed >= std::chrono::milliseconds(90) && elapsed < std::chrono::milliseconds(500),
+        "Wait limits poll to the remaining sub-second deadline");
+#ifdef MUSE_TEST_LISTENER_FAULTS
+    Require(!interruptWait && retryTimeout > 0 && retryTimeout <= 80, "EINTR recomputes the remaining deadline");
+#endif
+    Require(Send(pair[1], "x") && !muse::testing::WaitReadableForTest(pair[0], 0) &&
+        muse::testing::WaitReadableForTest(pair[0], 100), "expired deadline and readable descriptor");
+    close(pair[0]);
+    close(pair[1]);
+}
+
 void TestHalfClose(int gate)
 {
     int port;
@@ -403,6 +501,8 @@ int main()
     Require(Tunnel(gate, authority) < 0 && echo->accepted == 0, "starts blocked");
     Require(!muse::OpenWebEgressGate(0, 0), "unknown direct network fails closed");
     Require(muse::OpenWebEgressGate(0, 1), "open intentional direct");
+    TestAddresses(gate);
+    TestWaitDeadline();
     TestHalfClose(gate);
     TestDirectHeaders(gate);
     int constrained[2] = {-1, -1};
@@ -465,15 +565,27 @@ int main()
     Require(poll(&held, 1, 100) == 0 && echo->accepted == oldOriginCount,
         "pending handoff neither fails the browser request nor dials an origin");
     const int oldProxyCount = proxy->accepted;
+    const int beforeProxyDns = resolverCalls;
     Require(muse::OpenWebEgressGate(proxy->port, 0), "release held request on verified proxy");
     Require(Read(waiting).find("200 Connection Established") != std::string::npos &&
         proxy->accepted == oldProxyCount + 1 && echo->accepted == oldOriginCount,
         "held CONNECT uses only the replacement route");
+    Require(resolverCalls == beforeProxyDns, "127.0.0.1 proxy upstream bypasses DNS");
     muse::BlockWebEgressGate(true);
     Require(Send(waiting, "hold"), "queue data on a protected tunnel");
     Require(poll(&held, 1, 100) == 0, "no forwarding while revalidation is pending");
+#ifdef MUSE_TEST_LISTENER_FAULTS
+    // Cross the original 12 s deadline, with margin on both sides of the
+    // renewed deadline. This also exercises workers asleep before the refresh.
+    Require(poll(&held, 1, 6000) == 0, "original pause keeps the proxy tunnel alive");
+#endif
+    muse::BlockWebEgressGate(true);
+    Require(poll(&held, 1, 100) == 0, "second handoff keeps the protected tunnel paused");
+#ifdef MUSE_TEST_LISTENER_FAULTS
+    Require(poll(&held, 1, 6100) == 0, "refreshed pause survives the original resume deadline");
+#endif
     Require(muse::OpenWebEgressGate(proxy->port, 0) && Read(waiting) == "hold" &&
-        proxy->accepted == oldProxyCount + 1, "same approved proxy resumes original tunnel");
+        proxy->accepted == oldProxyCount + 1, "same approved proxy resumes original tunnel after two pauses");
     muse::BlockWebEgressGate(true);
     Require(muse::OpenWebEgressGate(0, 1) && Read(waiting).empty(), "a direct route cannot inherit a proxy stream");
     close(waiting);

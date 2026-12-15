@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -102,26 +103,33 @@ bool CurrentLocked(const Gate &gate, const Route &route)
     return gate.route.epoch == route.epoch && gate.route.upstreamPort >= 0;
 }
 
-// No sends while approval is pending. Only an already proxied route can wait.
-bool AwaitRoute(Gate &gate, std::unique_lock<std::mutex> &lock, const Route &route)
+// A repeated proxy handoff can extend the pause while a worker is asleep.
+void WaitForRoute(Gate &gate, std::unique_lock<std::mutex> &lock, const Route &route, int64_t deadline)
 {
-    if (route.upstreamPort > 0 && gate.waitingForRoute && gate.route.epoch == route.epoch &&
-        gate.pausedProxyPort == route.upstreamPort) {
-        const int64_t remaining = gate.resumeBy - NowMs();
-        if (remaining <= 0 || !gate.routeChanged.wait_for(lock, std::chrono::milliseconds(remaining), [&] {
-            return !gate.waitingForRoute || gate.route.epoch != route.epoch;
-        })) {
-            return false;
+    while (gate.waitingForRoute && gate.route.epoch == route.epoch) {
+        const int64_t until = gate.pausedProxyPort > 0 ? std::min(deadline, gate.resumeBy) : deadline;
+        const int64_t remaining = until - NowMs();
+        if (remaining <= 0) {
+            break;
         }
+        gate.routeChanged.wait_for(lock, std::chrono::milliseconds(remaining));
+    }
+}
+
+// No sends while approval is pending. Only an already proxied route can wait.
+bool AwaitRoute(Gate &gate, std::unique_lock<std::mutex> &lock, const Route &route, int64_t deadline = INT64_MAX)
+{
+    if (route.upstreamPort > 0 && gate.pausedProxyPort == route.upstreamPort) {
+        WaitForRoute(gate, lock, route, deadline);
     }
     return CurrentLocked(gate, route) && gate.route.upstreamPort == route.upstreamPort;
 }
 
-bool Current(const Route &route)
+bool Current(const Route &route, int64_t deadline = INT64_MAX)
 {
     Gate &gate = State();
     std::unique_lock<std::mutex> lock(gate.mutex);
-    return AwaitRoute(gate, lock, route);
+    return AwaitRoute(gate, lock, route, deadline);
 }
 
 enum class IoStage : unsigned { DNS, BIND, CONNECT, RECEIVED, HEADER };
@@ -176,10 +184,18 @@ void CloseSocket(int fd)
 
 bool Wait(int fd, short events, const Route &route, int64_t deadline)
 {
-    while (Current(route) && NowMs() < deadline) {
+    while (Current(route, deadline)) {
+        const int64_t remaining = deadline - NowMs();
+        if (remaining <= 0) {
+            return false;
+        }
         pollfd pending{fd, events, 0};
-        const int result = poll(&pending, 1, IO_SLICE_MS);
-        if (result < 0 && errno != EINTR) {
+        const int timeout = static_cast<int>(std::min<int64_t>(remaining, IO_SLICE_MS));
+        const int result = poll(&pending, 1, timeout);
+        if (result < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             return false;
         }
         if (result > 0) {
@@ -223,39 +239,11 @@ bool SendAll(int fd, const char *bytes, size_t length, const Route &route)
     return true;
 }
 
-int Connect(const std::string &host, int port, const Route &route)
+int DialAddresses(const addrinfo *addresses, const Route &route)
 {
-    if (!Current(route)) {
-        return -1;
-    }
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_NUMERICSERV;
-    addrinfo *addresses = nullptr;
-    const std::string service = std::to_string(port);
-    int resolved = -1;
-#ifdef MUSE_OHOS_NETWORK_BINDING
-    if (route.upstreamPort == 0) {
-        std::vector<char> hostText(host.begin(), host.end());
-        std::vector<char> serviceText(service.begin(), service.end());
-        hostText.push_back('\0');
-        serviceText.push_back('\0');
-        resolved = OH_NetConn_GetAddrInfo(hostText.data(), serviceText.data(), &hints,
-            &addresses, route.directNetworkId);
-    } else {
-        resolved = getaddrinfo(host.c_str(), service.c_str(), &hints, &addresses);
-    }
-#else
-    resolved = getaddrinfo(host.c_str(), service.c_str(), &hints, &addresses);
-#endif
-    if (resolved != 0) {
-        TraceIo(route, IoStage::DNS, resolved);
-        return -1;
-    }
     int connected = -1;
     const int64_t deadline = NowMs() + CONNECT_TIMEOUT_MS;
-    for (addrinfo *address = addresses; address != nullptr && Current(route) &&
+    for (const addrinfo *address = addresses; address != nullptr && Current(route, deadline) &&
         NowMs() < deadline; address = address->ai_next) {
         const int fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
         if (fd < 0) {
@@ -305,6 +293,63 @@ int Connect(const std::string &host, int port, const Route &route)
         TraceIo(route, IoStage::CONNECT, error == EINPROGRESS ? ETIMEDOUT : error);
         CloseSocket(fd);
     }
+    return connected;
+}
+
+int Connect(const std::string &host, int port, const Route &route)
+{
+    if (!Current(route)) {
+        return -1;
+    }
+    // Stack-owned literals bypass both resolvers and still use the same
+    // network binding, epoch barrier and socket configuration as DNS results.
+    addrinfo literal{};
+    literal.ai_socktype = SOCK_STREAM;
+    sockaddr_in v4{};
+    sockaddr_in6 v6{};
+    if (inet_pton(AF_INET, host.c_str(), &v4.sin_addr) == 1) {
+        v4.sin_family = AF_INET;
+        v4.sin_port = htons(port);
+        literal.ai_family = AF_INET;
+        literal.ai_addr = reinterpret_cast<sockaddr *>(&v4);
+        literal.ai_addrlen = sizeof(v4);
+        return DialAddresses(&literal, route);
+    }
+    if (inet_pton(AF_INET6, host.c_str(), &v6.sin6_addr) == 1) {
+        v6.sin6_family = AF_INET6;
+        v6.sin6_port = htons(port);
+        literal.ai_family = AF_INET6;
+        literal.ai_addr = reinterpret_cast<sockaddr *>(&v6);
+        literal.ai_addrlen = sizeof(v6);
+        return DialAddresses(&literal, route);
+    }
+
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICSERV;
+    addrinfo *addresses = nullptr;
+    const std::string service = std::to_string(port);
+    int resolved = -1;
+#ifdef MUSE_OHOS_NETWORK_BINDING
+    if (route.upstreamPort == 0) {
+        std::vector<char> hostText(host.begin(), host.end());
+        std::vector<char> serviceText(service.begin(), service.end());
+        hostText.push_back('\0');
+        serviceText.push_back('\0');
+        resolved = OH_NetConn_GetAddrInfo(hostText.data(), serviceText.data(), &hints,
+            &addresses, route.directNetworkId);
+    } else {
+        resolved = getaddrinfo(host.c_str(), service.c_str(), &hints, &addresses);
+    }
+#else
+    resolved = getaddrinfo(host.c_str(), service.c_str(), &hints, &addresses);
+#endif
+    if (resolved != 0) {
+        TraceIo(route, IoStage::DNS, resolved);
+        return -1;
+    }
+    const int connected = Current(route) ? DialAddresses(addresses, route) : -1;
 #ifdef MUSE_OHOS_NETWORK_BINDING
     if (route.upstreamPort == 0) {
         OH_NetConn_FreeDnsResult(addresses);
@@ -547,9 +592,7 @@ void Serve(int client, Route route)
     if (route.upstreamPort < 0) {
         Gate &gate = State();
         std::unique_lock<std::mutex> lock(gate.mutex);
-        gate.routeChanged.wait_for(lock, std::chrono::milliseconds(HANDOFF_WAIT_MS), [&] {
-            return !gate.waitingForRoute || gate.route.epoch != route.epoch;
-        });
+        WaitForRoute(gate, lock, route, gate.pausedProxyPort > 0 ? INT64_MAX : NowMs() + HANDOFF_WAIT_MS);
         if (CurrentLocked(gate, route)) {
             route = gate.route;
         }
@@ -763,6 +806,15 @@ bool testing::ConfigureGateSocketForTest(int fd)
     return ConfigureSocket(fd);
 }
 
+bool testing::WaitReadableForTest(int fd, int timeoutMs)
+{
+    Gate &gate = State();
+    std::unique_lock<std::mutex> lock(gate.mutex);
+    const Route route = gate.route;
+    lock.unlock();
+    return Wait(fd, POLLIN, route, NowMs() + timeoutMs);
+}
+
 bool testing::SendAllForTest(int fd, const char *bytes, size_t length)
 {
     Gate &gate = State();
@@ -821,8 +873,10 @@ void BlockWebEgressGate(bool handoff)
 {
     Gate &gate = State();
     std::lock_guard<std::mutex> lock(gate.mutex);
-    if (handoff && gate.route.upstreamPort > 0) {
-        gate.pausedProxyPort = gate.route.upstreamPort;
+    if (handoff && (gate.route.upstreamPort > 0 || gate.pausedProxyPort > 0)) {
+        if (gate.route.upstreamPort > 0) {
+            gate.pausedProxyPort = gate.route.upstreamPort;
+        }
         gate.resumeBy = NowMs() + HANDOFF_WAIT_MS;
         gate.route.upstreamPort = -1;
         gate.waitingForRoute = true;

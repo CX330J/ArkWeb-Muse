@@ -8,6 +8,7 @@ namespace testing {
 // Native integration-test seam for the socket configuration shared by every
 // accepted client and dialed upstream socket.
 bool ConfigureGateSocketForTest(int fd);
+bool WaitReadableForTest(int fd, int timeoutMs);
 // Exercise the production send loop against constrained test sockets.
 bool SendAllForTest(int fd, const char *bytes, size_t length);
 }
