@@ -1,3 +1,4 @@
+import listenerPortsTest from './ListenerPorts.test';
 import { describe, it, expect } from '@ohos/hypium';
 import abilityTest from './Ability.test';
 import contractsSmokeTest from './ContractsSmoke.test';
@@ -35,6 +36,7 @@ import startupTimingPolicyTest from './StartupTimingPolicy.test';
 import nodeListModelTest from './NodeListModel.test';
 
 export default function testsuite() {
+  listenerPortsTest();
   abilityTest();
   contractsSmokeTest();
   coreSecurityTest();
