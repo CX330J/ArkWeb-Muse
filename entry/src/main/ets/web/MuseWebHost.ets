@@ -96,12 +96,6 @@
  *   0/25/50/75/100 boundary contract is unchanged.
  *
  * Iteration 14A corrections:
- * - `keyboardAvoidMode(WebKeyboardAvoidMode.RETURN_TO_UICONTEXT)` (web.d.ts
- *   since 22) replaces RESIZE_CONTENT. ArkWeb now does NO component-level IME
- *   avoidance and follows the UIContext mode; EntryAbility sets
- *   KeyboardAvoidMode.RESIZE, so the page is resized exactly ONCE.
- *   RESIZE_CONTENT additionally shrank the layout viewport on top of the
- *   UIContext resize, double-avoiding the IME and making the composer jump.
  * - The local `displaySync` pump is replaced by the shared
  *   `DisplaySync120HzBooster` from `core/performance/FrameRateHelper.ets`,
  *   so the 120 Hz range literal lives in exactly one place and the booster
@@ -240,19 +234,12 @@ export const PREFETCH_MIN_INTERVAL_MS: number = 500;
 export const PROGRESS_BAR_MIN_STEP: number = 8;
 
 /**
- * ArkWeb IME avoidance mode (Iteration 18B Experiment C).
- *
- * RETURN_TO_UICONTEXT (web.d.ts since 22) makes ArkWeb perform NO
- * component-level avoidance: it follows the UIContext mode instead, which
- * EntryAbility sets to `KeyboardAvoidMode.RESIZE`. The IME is therefore
- * avoided exactly ONCE. RESIZE_CONTENT / RESIZE_VISUAL would shrink the
- * layout viewport on top of that UIContext resize — double avoidance, the
- * composer jump this constant exists to prevent.
- *
- * Exported so the mirrored unit tests pin the single-avoidance contract.
+ * With KeyboardAvoidMode.NONE in EntryAbility, ArkWeb adjusts both the layout
+ * and visual viewports to keep the composer above the IME without resizing
+ * the ArkUI root or its Web surface.
  */
 export const WEB_KEYBOARD_AVOID_MODE: WebKeyboardAvoidMode =
-  WebKeyboardAvoidMode.RETURN_TO_UICONTEXT;
+  WebKeyboardAvoidMode.RESIZE_CONTENT;
 
 /**
  * Events evaluated by `retiresStartupOverlay()` for the D1 startup overlay.
@@ -2101,13 +2088,6 @@ export struct MuseWebHost {
           .keyboardAppearance(this.isDark
             ? WebKeyboardAppearanceMode.DARK_IMMERSIVE
             : WebKeyboardAppearanceMode.LIGHT_IMMERSIVE)
-          // IME lift for the muse.ai bottom chat composer. RETURN_TO_UICONTEXT
-          // (web.d.ts since 22) makes ArkWeb do NO component-level avoidance
-          // and follow the UIContext mode instead; EntryAbility sets
-          // KeyboardAvoidMode.RESIZE, so the page is resized exactly ONCE.
-          // RESIZE_CONTENT additionally shrank the layout viewport on top of
-          // that resize, double-avoiding the IME and making the composer jump
-          // when the keyboard popped up.
           .keyboardAvoidMode(WEB_KEYBOARD_AVOID_MODE)
           .onInterceptKeyboardAttach((): WebKeyboardOptions => this.interceptNotificationKeyboard())
           // --- multi window ---

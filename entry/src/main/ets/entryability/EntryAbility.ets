@@ -5,8 +5,7 @@
  * - Kick off CoreServices.init as early as possible.
  * - Publish safe-area insets / window size (vp) and dark-mode state into
  *   AppStorage BEFORE first frame, and keep them updated via listeners.
- * - Pragmatic window chrome: RESIZE keyboard avoidance (single avoidance
- *   paired with ArkWeb's RETURN_TO_UICONTEXT), hidden window decor,
+ * - Stable root layout during IME transitions, hidden window decor,
  *   edge-to-edge layout with a VISIBLE adaptive status bar (the camera
  *   punch-hole row hosts it) and a HIDDEN bottom gesture bar (小白条).
  * - Validate muse.ai deep links (cold start + onNewWant) into AppStorage.
@@ -106,21 +105,11 @@ export function shouldPublishBottomInsetVp(vp: number, measured: boolean): boole
 }
 
 /**
- * UIContext IME avoidance mode (Iteration 18B Experiment C, device-proven on
- * Pura 80 API26).
- *
- * RESIZE shrinks the window layout by the IME height: the full-screen page
- * keeps its top edge below the status bar and the bottom `+ Message` composer
- * stays fully above the keyboard. The previous OFFSET lifted the whole page
- * up instead — chat text overlapped the status-bar clock while the bottom
- * half of the composer pill was STILL clipped behind the keyboard toolbar.
- *
- * `MuseWebHost` keeps `WebKeyboardAvoidMode.RETURN_TO_UICONTEXT`, so ArkWeb
- * performs no component-level avoidance and follows this UIContext resize:
- * the IME is avoided exactly ONCE (no double avoidance, no composer jump).
- * Exported so the mirrored unit tests can pin the single-avoidance contract.
+ * Keep the root layout and Web surface at their full size during IME changes.
+ * MuseWebHost resizes the web viewports. Native sheets keep their own policy
+ * and EdgeControlPill follows IME_HEIGHT_VP independently.
  */
-export const APP_KEYBOARD_AVOID_MODE: KeyboardAvoidMode = KeyboardAvoidMode.RESIZE;
+export const APP_KEYBOARD_AVOID_MODE: KeyboardAvoidMode = KeyboardAvoidMode.NONE;
 
 /**
  * Resolves the IME height (px) carried by an `avoidAreaChange` sample.
@@ -733,9 +722,7 @@ export default class EntryAbility extends UIAbility {
     const sizeCb: (size: window.Size) => void = (size: window.Size): void => {
       this.writeSize(size.width, size.height);
     };
-    // Soft keyboard height in px (0 when it closes). With KeyboardAvoidMode
-    // RESIZE the page layout shrinks but the floating edge pill must glide
-    // above the keyboard on its own, so the shell needs this value.
+    // The floating pill still needs the keyboard height in vp when the root stays fixed.
     const keyboardCb: (heightPx: number) => void = (heightPx: number): void => {
       this.writeImeHeight(heightPx);
     };
@@ -950,18 +937,10 @@ export default class EntryAbility extends UIAbility {
     this.applySystemBarProperties(windowClass, isDark);
   }
 
-  /**
-   * Iteration 18B Experiment C: RESIZE (not OFFSET) shrinks the window layout
-   * by the IME height, so the page keeps its top edge pinned below the status
-   * bar while the bottom composer and tab bar rise cleanly above the
-   * keyboard. ArkWeb itself does no avoidance
-   * (`WebKeyboardAvoidMode.RETURN_TO_UICONTEXT` in MuseWebHost), so this is
-   * the ONE and only IME avoidance applied.
-   */
   private applyKeyboardAvoidMode(windowClass: window.Window): void {
     try {
       windowClass.getUIContext().setKeyboardAvoidMode(APP_KEYBOARD_AVOID_MODE);
-      appLogger.info(TAG, 'keyboard avoid mode = RESIZE');
+      appLogger.info(TAG, 'keyboard avoid mode = NONE');
     } catch (err) {
       appLogger.errorObject(TAG, 'setKeyboardAvoidMode exception', err as Object);
     }
