@@ -380,6 +380,11 @@ const KERNEL_RECOVERY_RETRY_MS: number = 300;
  * fails closed so the next enable/restart can retry.
  */
 const KERNEL_START_TIMEOUT_MS: number = 20000;
+// The timer already requested teardown. Neither boot path should await a
+// second stop on the same potentially stalled worker pool.
+const KERNEL_START_TIMEOUT_RESULT: CoreOpResult = {
+  ok: false, error: 'kernel start timed out after ' + KERNEL_START_TIMEOUT_MS.toString() + 'ms'
+};
 /** Port-conflict retry: socket release grace before the single kernel restart (ms). */
 const PORT_CONFLICT_RETRY_MS: number = 250;
 /**
@@ -2841,7 +2846,8 @@ export class ProxyManagerImpl implements IProxyManager {
         this.logWarn('enable: failed to persist disabled state: ' + this.errText(saveError));
       }
       if (generation !== this.lifecycleGeneration) { return false; }
-      this.cleanupAfterFailure();
+      await this.cleanupAfterFailure();
+      if (generation !== this.lifecycleGeneration) { return false; }
       return this.failBool(this.errText(err));
     } finally {
       this.busy = false;
@@ -2903,7 +2909,8 @@ export class ProxyManagerImpl implements IProxyManager {
       // a fail-open hole. While the override is still applied every socket
       // stays pinned to 127.0.0.1:<mixedPort>; only a CONFIRMED stop may open
       // the intentional DIRECT path.
-      const stopped = MihomoCore.stop();
+      const stopped: CoreOpResult = await MihomoCore.stopAsync();
+      if (generation !== this.lifecycleGeneration) { return; }
       if (!stopped.ok) {
         // The kernel may still be running: restore the enabled flag so the
         // next launch reattaches instead of assuming a clean stop, and KEEP
@@ -2943,7 +2950,8 @@ export class ProxyManagerImpl implements IProxyManager {
       if (generation !== this.lifecycleGeneration) { return; }
       // Mid-stop exceptions can leave the kernel alive: stop again so the
       // "stopped" report is trustworthy.
-      MihomoCore.stop();
+      await MihomoCore.stopAsync();
+      if (generation !== this.lifecycleGeneration) { return; }
       // Best-effort cleanup on the same teardown path: the kernel was asked
       // to stop, so the on-disk config must not outlive the disable.
       removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
@@ -2985,7 +2993,8 @@ export class ProxyManagerImpl implements IProxyManager {
     let ok: boolean = false;
     try {
       // NEVER removeWebProxy() before the stop: that would open a direct hole.
-      const stopped = MihomoCore.stop();
+      const stopped: CoreOpResult = await MihomoCore.stopAsync();
+      if (generation !== this.lifecycleGeneration) { return false; }
       if (!stopped.ok) {
         this.fail('cannot stop previous kernel instance');
         return false;
@@ -3002,7 +3011,8 @@ export class ProxyManagerImpl implements IProxyManager {
       return ok;
     } catch (err) {
       if (generation !== this.lifecycleGeneration) { return false; }
-      this.cleanupAfterFailure();
+      await this.cleanupAfterFailure();
+      if (generation !== this.lifecycleGeneration) { return false; }
       this.fail(this.errText(err));
       return false;
     } finally {
@@ -3050,9 +3060,8 @@ export class ProxyManagerImpl implements IProxyManager {
     return this.standbyProbeActive ? this.standbyProbeMode : this.mode;
   }
 
-  /** Cheap native liveness read for the standby kernel. */
-  private isKernelRunning(): boolean {
-    const status: CoreStatusResult = MihomoCore.status();
+  private async isKernelRunning(): Promise<boolean> {
+    const status: CoreStatusResult = await MihomoCore.statusAsync();
     return status.ok && status.running === 1;
   }
 
@@ -3086,7 +3095,13 @@ export class ProxyManagerImpl implements IProxyManager {
       return false;
     }
     if (this.standbyProbeActive) {
-      if (this.isKernelRunning()) {
+      const generation: number = this.standbyProbeGeneration;
+      const running: boolean = await this.isKernelRunning();
+      if (this.standbyStartStale(generation)) {
+        // Another probe may already be rebuilding the dead kernel.
+        return this.standbyProbeStartPromise !== null ? this.standbyProbeStartPromise : false;
+      }
+      if (running) {
         this.noteStandbyProbeActivity();
         return true;
       }
@@ -3183,9 +3198,17 @@ export class ProxyManagerImpl implements IProxyManager {
       // P0-1 parity: `MihomoCore.start` returns 0 WITHOUT applying the config
       // when a stale kernel is still marked running (a failed stop earlier).
       // Stop it first so the freshly built probe config is the one that boots.
-      if (this.isKernelRunning()) {
-        this.logInfo('standby probe: stopping stale idle kernel before boot');
-        MihomoCore.stop();
+      const status: CoreStatusResult = await MihomoCore.statusAsync();
+      if (this.standbyStartStale(generation)) { return false; }
+      if (!status.ok || status.running !== 0) {
+        this.logInfo('standby probe: confirming previous kernel stopped before boot');
+        const stopped: CoreOpResult = await MihomoCore.stopAsync();
+        if (this.standbyStartStale(generation)) { return false; }
+        if (!stopped.ok) {
+          this.logWarn('standby probe: cannot stop previous kernel instance');
+          this.restoreStandbyPorts();
+          return false;
+        }
       }
       // NEVER applyWebProxy(): the kernel listens on 127.0.0.1 but ArkWeb is
       // deliberately left untouched, so every page request stays direct.
@@ -3198,7 +3221,10 @@ export class ProxyManagerImpl implements IProxyManager {
         this.logWarn('standby probe kernel: start failed: ' +
           (started.lastError !== undefined ? started.lastError
             : (started.error !== undefined ? started.error : 'unknown')));
-        MihomoCore.stop();
+        if (started !== KERNEL_START_TIMEOUT_RESULT) {
+          await MihomoCore.stopAsync();
+          if (this.standbyStartStale(generation)) { return false; }
+        }
         this.restoreStandbyPorts();
         return false;
       }
@@ -3220,10 +3246,12 @@ export class ProxyManagerImpl implements IProxyManager {
           break;
         }
         await ProxyManagerImpl.sleep(READY_PROBE_INTERVAL_MS);
+        if (this.standbyStartStale(generation)) { return false; }
       }
       if (!ready) {
         this.logWarn('standby probe kernel: controller not ready');
-        MihomoCore.stop();
+        await MihomoCore.stopAsync();
+        if (this.standbyStartStale(generation)) { return false; }
         this.restoreStandbyPorts();
         return false;
       }
@@ -3263,7 +3291,8 @@ export class ProxyManagerImpl implements IProxyManager {
         if (modeDirty) {
           this.mode = prevMode;
         }
-        MihomoCore.stop();
+        await MihomoCore.stopAsync();
+        if (this.standbyStartStale(generation)) { return false; }
         this.standbyProbeActive = false;
         this.restoreStandbyPorts();
       }
@@ -3381,6 +3410,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.state !== ProxyRuntimeState.RUNNING || this.busy) {
       return true;
     }
+    const generation: number = this.lifecycleGeneration;
     const probe: ControlResult = await this.control('/version', http.RequestMethod.GET, '', true);
     if (probe.ok) {
       return true;
@@ -3389,8 +3419,8 @@ export class ProxyManagerImpl implements IProxyManager {
     // local socket: give it one short grace and re-probe exactly once.
     await ProxyManagerImpl.sleep(KERNEL_RECOVERY_RETRY_MS);
     const retry: ControlResult = await this.control('/version', http.RequestMethod.GET, '', true);
-    const status = MihomoCore.status();
-    const coreRunning: boolean = status.ok && status.running === 1;
+    const coreRunning: boolean = await this.isKernelRunning();
+    if (generation !== this.lifecycleGeneration || this.poolTasksStopped) { return true; }
     if (!shouldAutoRecoverKernel(this.state, this.busy, retry.ok, coreRunning)) {
       // Either the kernel answered on the retry (healthy again) or a
       // lifecycle op took over while we probed: never fight it.
@@ -3816,7 +3846,8 @@ export class ProxyManagerImpl implements IProxyManager {
     const generation: number = this.lifecycleGeneration;
     try {
       // NEVER removeWebProxy() before the stop: keep every socket fail-closed.
-      const stopped = MihomoCore.stop();
+      const stopped: CoreOpResult = await MihomoCore.stopAsync();
+      if (generation !== this.lifecycleGeneration) { return false; }
       if (!stopped.ok) {
         this.fail('cannot stop previous kernel instance');
         return false;
@@ -3831,7 +3862,8 @@ export class ProxyManagerImpl implements IProxyManager {
       return true;
     } catch (err) {
       if (generation !== this.lifecycleGeneration) { return false; }
-      this.cleanupAfterFailure();
+      await this.cleanupAfterFailure();
+      if (generation !== this.lifecycleGeneration) { return false; }
       this.fail(this.errText(err));
       return false;
     }
@@ -5916,7 +5948,18 @@ export class ProxyManagerImpl implements IProxyManager {
     const timeoutPromise: Promise<CoreOpResult> = new Promise<CoreOpResult>(
       (resolve: (value: CoreOpResult) => void): void => {
         timer = setTimeout((): void => {
-          resolve({ ok: false, error: 'kernel start timed out after 20000ms' });
+          resolve(KERNEL_START_TIMEOUT_RESULT);
+          const canceled: CoreOpResult = MihomoCore.cancelStart();
+          // Native stop reserves cleanup at submission. Never extend the deadline
+          // waiting for that worker, or stop a replacement from a late callback.
+          MihomoCore.stopAsync().then((stopped: CoreOpResult): void => {
+            if (!stopped.ok) {
+              appLogger.warn(TAG, 'kernel stop failed after start timeout');
+            }
+          });
+          if (!canceled.ok) {
+            appLogger.warn(TAG, 'native start cancellation failed after timeout');
+          }
         }, KERNEL_START_TIMEOUT_MS);
       });
     try {
@@ -6044,10 +6087,14 @@ export class ProxyManagerImpl implements IProxyManager {
     // (new subscriptions / edited chain) would be silently ignored and the old
     // pool would keep routing. Stop the stale kernel first so the new YAML is
     // always applied. The caller already owns generation/busy.
-    const staleStatus: CoreStatusResult = MihomoCore.status();
-    if (staleStatus.ok && staleStatus.running === 1) {
-      this.logInfo('startCore: stopping stale live kernel before applying the rebuilt config');
-      MihomoCore.stop();
+    const status: CoreStatusResult = await MihomoCore.statusAsync();
+    if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
+    // A failed status read cannot prove the previous config is gone.
+    if (!status.ok || status.running !== 0) {
+      this.logInfo('startCore: confirming previous kernel stopped before applying the rebuilt config');
+      const stopped: CoreOpResult = await MihomoCore.stopAsync();
+      if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
+      if (!stopped.ok) { return this.failEnable('cannot stop previous kernel instance'); }
     }
     let started: CoreOpResult = await ProxyManagerImpl.startKernelBounded(configPath);
     if (generation !== this.lifecycleGeneration) {
@@ -6061,7 +6108,8 @@ export class ProxyManagerImpl implements IProxyManager {
         // mixed/controller port: stop, give the OS a beat to release the
         // socket, then retry ONCE cleanly before reporting failure.
         this.logWarn('kernel start hit a port conflict; retrying once: ' + firstError);
-        MihomoCore.stop();
+        await MihomoCore.stopAsync();
+        if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
         await ProxyManagerImpl.sleep(PORT_CONFLICT_RETRY_MS);
         if (generation !== this.lifecycleGeneration) {
           return { ok: false, error: 'start canceled' };
@@ -6072,7 +6120,10 @@ export class ProxyManagerImpl implements IProxyManager {
         }
       }
       if (!started.ok) {
-        MihomoCore.stop();
+        if (started !== KERNEL_START_TIMEOUT_RESULT) {
+          await MihomoCore.stopAsync();
+          if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
+        }
         return this.failEnable('kernel start failed: ' +
           (started.lastError !== undefined ? started.lastError
             : (started.error !== undefined ? started.error : 'unknown')));
@@ -6096,9 +6147,11 @@ export class ProxyManagerImpl implements IProxyManager {
         break;
       }
       await ProxyManagerImpl.sleep(READY_PROBE_INTERVAL_MS);
+      if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
     }
     if (!ready) {
-      MihomoCore.stop();
+      await MihomoCore.stopAsync();
+      if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
       return this.failEnable('controller not ready; retry');
     }
     const readyMs: number = Date.now() - readyStartedAt;
@@ -6128,7 +6181,9 @@ export class ProxyManagerImpl implements IProxyManager {
     try {
       await webProxyPromise;
     } catch (err) {
-      MihomoCore.stop();
+      if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
+      await MihomoCore.stopAsync();
+      if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
       return this.failEnable('apply web proxy failed: ' + this.errText(err));
     }
     // Critical-path cost of the web proxy: the time this boot still had to
@@ -7419,7 +7474,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.publish(ProxyRuntimeState.RUNNING);
   }
 
-  private cleanupAfterFailure(): void {
+  private async cleanupAfterFailure(): Promise<void> {
     this.stopStickyHeartbeat();
     this.snapshot.verifiedExitReady = false;
     this.snapshot.gateReason = '';
@@ -7437,7 +7492,7 @@ export class ProxyManagerImpl implements IProxyManager {
     } else {
       this.logWarn('cleanupAfterFailure: keeping ArkWeb proxy override pointed at the dead local port (fail-closed)');
     }
-    MihomoCore.stop();
+    await MihomoCore.stopAsync();
   }
 
   // --------------------------------------------------------------------------
