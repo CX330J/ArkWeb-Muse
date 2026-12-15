@@ -528,7 +528,9 @@ export struct EdgeControlPill {
   onOpenHub: () => void = () => {
   };
 
-  @State private fabTopVp: number = 120;
+  // Docked top is bookkeeping only; displayTopVp is the rendered state.
+  // Keeping this off the reactive graph avoids a redraw for every drag sample.
+  private fabTopVp: number = 120;
   /**
    * Rendered pill top (vp): equal to `fabTopVp` normally, and lifted above
    * the open soft keyboard while `imeHeightVp > 0`. Purely derived — the
@@ -546,21 +548,35 @@ export struct EdgeControlPill {
   private dragStartTopVp: number = 120;
   private dragStartSide: string = PILL_SIDE_RIGHT;
   private autoCollapseTimer: number = -1;
+  private lifecycleEpoch: number = 0;
+  private disposed: boolean = false;
 
   aboutToAppear(): void {
+    this.disposed = false;
+    this.lifecycleEpoch += 1;
     this.restorePersistedPosition();
   }
 
   aboutToDisappear(): void {
     this.clearAutoCollapse();
+    this.disposed = true;
+    this.lifecycleEpoch += 1;
   }
 
   /** Restore the persisted dock side + vertical ratio (cold launch). */
   private restorePersistedPosition(): void {
-    this.dockSide = this.initialSide === PILL_SIDE_LEFT ? PILL_SIDE_LEFT : PILL_SIDE_RIGHT;
-    this.dragDxVp = 0;
+    const nextSide: string = this.initialSide === PILL_SIDE_LEFT ? PILL_SIDE_LEFT : PILL_SIDE_RIGHT;
+    if (this.dockSide !== nextSide) {
+      this.dockSide = nextSide;
+    }
+    if (this.dragDxVp !== 0) {
+      this.dragDxVp = 0;
+    }
     this.fabTopVp = this.clampTop(this.ratioToTop(this.initialYRatio));
-    this.displayTopVp = this.renderedTop(this.fabTopVp);
+    const nextDisplayTop: number = this.renderedTop(this.fabTopVp);
+    if (this.displayTopVp !== nextDisplayTop) {
+      this.displayTopVp = nextDisplayTop;
+    }
   }
 
   /** Absolute pill top (vp) for a vertical ratio. */
@@ -592,8 +608,13 @@ export struct EdgeControlPill {
    */
   private reclampForBounds(): void {
     this.fabTopVp = this.clampTop(this.fabTopVp);
-    this.displayTopVp = this.renderedTop(this.fabTopVp);
-    this.dragDxVp = 0;
+    const nextDisplayTop: number = this.renderedTop(this.fabTopVp);
+    if (this.displayTopVp !== nextDisplayTop) {
+      this.displayTopVp = nextDisplayTop;
+    }
+    if (this.dragDxVp !== 0) {
+      this.dragDxVp = 0;
+    }
   }
 
   /**
@@ -602,12 +623,19 @@ export struct EdgeControlPill {
    * and the persisted yRatio are never touched here.
    */
   private onImeHeightChanged(): void {
+    const epoch: number = this.lifecycleEpoch;
     this.getUIContext().animateTo({
       duration: PILL_ANIM_MS,
       curve: Curve.EaseOut,
       expectedFrameRateRange: FRAME_RATE_120HZ
     }, () => {
-      this.displayTopVp = this.renderedTop(this.fabTopVp);
+      if (this.disposed || epoch !== this.lifecycleEpoch) {
+        return;
+      }
+      const nextDisplayTop: number = this.renderedTop(this.fabTopVp);
+      if (this.displayTopVp !== nextDisplayTop) {
+        this.displayTopVp = nextDisplayTop;
+      }
     });
   }
 
@@ -716,14 +744,23 @@ export struct EdgeControlPill {
   /** Starts the 3500ms auto-collapse window after the 1st tap. */
   private scheduleAutoCollapse(): void {
     this.clearAutoCollapse();
+    const epoch: number = this.lifecycleEpoch;
     this.autoCollapseTimer = setTimeout(() => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) {
+        return;
+      }
       this.autoCollapseTimer = -1;
       this.getUIContext().animateTo({
         duration: PILL_ANIM_MS,
         curve: curves.responsiveSpringMotion(0.28, 0.90),
         expectedFrameRateRange: FRAME_RATE_120HZ
       }, () => {
-        this.expanded = false;
+        if (this.disposed || epoch !== this.lifecycleEpoch) {
+          return;
+        }
+        if (this.expanded) {
+          this.expanded = false;
+        }
       });
     }, AUTO_COLLAPSE_MS);
   }
@@ -737,6 +774,7 @@ export struct EdgeControlPill {
    * the very next frame instead of waiting for the pill animation to finish.
    */
   private handleTap(): void {
+    const epoch: number = this.lifecycleEpoch;
     if (this.expanded) {
       this.clearAutoCollapse();
       this.onOpenHub();
@@ -745,7 +783,12 @@ export struct EdgeControlPill {
         curve: curves.responsiveSpringMotion(0.28, 0.90),
         expectedFrameRateRange: FRAME_RATE_120HZ
       }, () => {
-        this.expanded = false;
+        if (this.disposed || epoch !== this.lifecycleEpoch) {
+          return;
+        }
+        if (this.expanded) {
+          this.expanded = false;
+        }
       });
       return;
     }
@@ -754,7 +797,12 @@ export struct EdgeControlPill {
       curve: curves.responsiveSpringMotion(0.28, 0.90),
       expectedFrameRateRange: FRAME_RATE_120HZ
     }, () => {
-      this.expanded = true;
+      if (this.disposed || epoch !== this.lifecycleEpoch) {
+        return;
+      }
+      if (!this.expanded) {
+        this.expanded = true;
+      }
     });
     this.scheduleAutoCollapse();
   }
@@ -984,7 +1032,9 @@ export struct EdgeControlPill {
           // A drag is user intent: cancel the pending auto-collapse so the
           // capsule never shrinks out from under the finger mid-drag.
           this.clearAutoCollapse();
-          this.dragging = true;
+          if (!this.dragging) {
+            this.dragging = true;
+          }
           // The drag math always uses the 34vp handle width, so the snap
           // distance is identical whether the capsule is open or closed.
           // Start from the VISIBLE top. While the IME lift is active the
@@ -993,16 +1043,24 @@ export struct EdgeControlPill {
           this.fabTopVp = this.displayTopVp;
           this.dragStartTopVp = this.fabTopVp;
           this.dragStartSide = this.dockSide;
-          this.dragDxVp = 0;
+          if (this.dragDxVp !== 0) {
+            this.dragDxVp = 0;
+          }
         })
         .onActionUpdate((event: GestureEvent) => {
           this.fabTopVp = this.clampTop(this.dragStartTopVp + event.offsetY);
           // Direct state write (no animateTo) keeps dragging immediate; the
           // IME cap still prevents the capsule from entering the keyboard.
-          this.displayTopVp = this.renderedTop(this.fabTopVp);
+          const nextDisplayTop: number = this.renderedTop(this.fabTopVp);
+          if (this.displayTopVp !== nextDisplayTop) {
+            this.displayTopVp = nextDisplayTop;
+          }
           const travel: number = Math.max(0, this.screenWidthVp - this.capsuleWidthVp());
-          this.dragDxVp = this.dragStartSide === PILL_SIDE_LEFT
+          const nextDragDx: number = this.dragStartSide === PILL_SIDE_LEFT
             ? Math.max(0, Math.min(travel, event.offsetX)) : Math.min(0, Math.max(-travel, event.offsetX));
+          if (this.dragDxVp !== nextDragDx) {
+            this.dragDxVp = nextDragDx;
+          }
         })
         .onActionEnd((event: GestureEvent) => {
           const width: number = PILL_WIDTH_VP;
@@ -1015,25 +1073,44 @@ export struct EdgeControlPill {
           const height: number = this.screenHeightVp > 0 ? this.screenHeightVp : 800;
           const yRatio: number = clampPillYRatio(nextTop / height);
           // Mirror smoothly into the chosen edge; persisted on commit.
+          const epoch: number = this.lifecycleEpoch;
           this.getUIContext().animateTo({
             curve: curves.responsiveSpringMotion(),
             expectedFrameRateRange: FRAME_RATE_120HZ
           }, () => {
-            this.dockSide = nextSide;
-            this.dragging = false;
-            this.dragDxVp = 0;
+            if (this.disposed || epoch !== this.lifecycleEpoch) {
+              return;
+            }
+            if (this.dockSide !== nextSide) {
+              this.dockSide = nextSide;
+            }
+            if (this.dragging) {
+              this.dragging = false;
+            }
+            if (this.dragDxVp !== 0) {
+              this.dragDxVp = 0;
+            }
             this.fabTopVp = nextTop;
-            this.displayTopVp = nextTop;
+            if (this.displayTopVp !== nextTop) {
+              this.displayTopVp = nextTop;
+            }
           });
           if (this.expanded) { this.scheduleAutoCollapse(); }
           this.onPositionCommitted(nextSide, yRatio);
         })
         .onActionCancel(() => {
           if (!this.dragging) { return; }
-          this.dragging = false;
-          this.dragDxVp = 0;
+          if (this.dragging) {
+            this.dragging = false;
+          }
+          if (this.dragDxVp !== 0) {
+            this.dragDxVp = 0;
+          }
           this.fabTopVp = this.clampTop(this.dragStartTopVp);
-          this.displayTopVp = this.renderedTop(this.fabTopVp);
+          const nextDisplayTop: number = this.renderedTop(this.fabTopVp);
+          if (this.displayTopVp !== nextDisplayTop) {
+            this.displayTopVp = nextDisplayTop;
+          }
           if (this.expanded) { this.scheduleAutoCollapse(); }
         })
     )

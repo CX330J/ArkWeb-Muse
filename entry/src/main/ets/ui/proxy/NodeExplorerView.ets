@@ -310,6 +310,51 @@ export function sliceVisibleWindow(all: Array<ProxyNode>, count: number): Array<
   return all.slice(0, count);
 }
 
+/** Compare only row fields consumed by the visible row builders. */
+function visibleNodeEqual(a: ProxyNode, b: ProxyNode): boolean {
+  return a.name === b.name && a.delayMs === b.delayMs && a.alive === b.alive
+    && a.regionCode === b.regionCode && a.regionLabel === b.regionLabel
+    && a.regionTier === b.regionTier && a.isNativeTag === b.isNativeTag
+    && a.type === b.type && a.server === b.server && a.port === b.port
+    && a.airport === b.airport && a.multiplier === b.multiplier && a.ispTag === b.ispTag;
+}
+
+function visibleWindowEqual(a: Array<ProxyNode>, b: Array<ProxyNode>): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (!visibleNodeEqual(a[i], b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Detach render/filter inputs from host objects that may be mutated in place. */
+function snapshotNode(node: ProxyNode): ProxyNode {
+  const snapshot: ProxyNode = {
+    name: node.name, type: node.type, server: node.server, port: node.port,
+    lines: [], airport: node.airport, regionCode: node.regionCode,
+    regionLabel: node.regionLabel, regionTier: node.regionTier,
+    multiplier: node.multiplier, ispTag: node.ispTag,
+    isNativeTag: node.isNativeTag, delayMs: node.delayMs, alive: node.alive
+  };
+  return snapshot;
+}
+
+function purityEntriesEqual(a: Array<NodePurityEntry>, b: Array<NodePurityEntry>): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].nodeName !== b[i].nodeName || a[i].compositeScore !== b[i].compositeScore) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Typed placeholder returned by getData for an empty data source. */
 function emptyProxyNode(): ProxyNode {
   const node: ProxyNode = {
@@ -408,7 +453,7 @@ export struct NodeExplorerView {
    * `isChainedMode` is true, eligible rows get a `链式池` badge and the rest
    * a subtle `池外` marker. Optional — existing hosts compile unchanged.
    */
-  @Prop chainedEligibleNames: Array<string> = [];
+  @Prop @Watch('onChainedEligibleChanged') chainedEligibleNames: Array<string> = [];
   @Prop isChainedMode: boolean = false;
   /**
    * Resolved landing exit name (chained mode only). Shown beside the mode
@@ -472,16 +517,24 @@ export struct NodeExplorerView {
 
   /** O(1) purity lookup for row chips, rebuilt alongside the row snapshot. */
   private purityByName: Map<string, number> = new Map<string, number>();
-  /** Last purityEntries array the lookup was built from (identity reuse). */
-  private purityEntriesSource: Array<NodePurityEntry> | null = null;
   /** O(1) chained-pool membership for row keys / badges. */
   private chainedEligibleSet: Set<string> = new Set<string>();
   private chainedEligibleSource: Array<string> | null = null;
   private searchDebounceTimer: number = -1;
   /** True while a coalesced rebuild is already queued for this microtask. */
   private rebuildScheduled: boolean = false;
+  private rebuildResetWindow: boolean = false;
   /** True after unmount — queued microtasks / timers must not mutate state. */
   private disposed: boolean = false;
+  private lifecycleEpoch: number = 0;
+  /** Detached input snapshots detect in-place delay / purity updates too. */
+  private lastNodesSource: Array<ProxyNode> | null = null;
+  private lastActiveNodeName: string = '';
+  private lastPuritySource: Array<NodePurityEntry> | null = null;
+  private lastCountryKey: string = '';
+  private lastSearch: string = '';
+  private lastAvailableOnly: boolean = false;
+  private hasRebuildSnapshot: boolean = false;
   /**
    * Bounded effective-region memo for the bucket tally. Keys are
    * `name + NUL + server` (deterministic), so entries are only dropped for
@@ -495,13 +548,28 @@ export struct NodeExplorerView {
   private activeSegmentsSource: string = '';
 
   aboutToAppear(): void {
+    this.disposed = false;
+    this.lifecycleEpoch += 1;
     this.rebuildDataSource(true);
   }
 
   aboutToDisappear(): void {
     this.disposed = true;
+    this.lifecycleEpoch += 1;
+    this.rebuildScheduled = false;
+    this.rebuildResetWindow = false;
     this.clearSearchDebounce();
     this.clearPendingActiveTimer();
+    this.purityByName.clear();
+    this.chainedEligibleSet.clear();
+    this.regionMemo.clear();
+    this.primaryRowsAll = [];
+    this.activeSegments = [];
+    this.activeSegmentsSource = '';
+    this.lastNodesSource = null;
+    this.lastPuritySource = null;
+    this.chainedEligibleSource = null;
+    this.hasRebuildSnapshot = false;
   }
 
   private clearSearchDebounce(): void {
@@ -513,15 +581,23 @@ export struct NodeExplorerView {
 
   private scheduleSearchDebounce(value: string): void {
     this.clearSearchDebounce();
+    const epoch: number = this.lifecycleEpoch;
     this.searchDebounceTimer = setTimeout(() => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) {
+        return;
+      }
       this.searchDebounceTimer = -1;
+      if (this.debouncedSearch === value) {
+        return;
+      }
       this.debouncedSearch = value;
     }, SEARCH_DEBOUNCE_MS);
   }
 
   /** Filter/search/sort changed → rebuild and restart from the first page. */
   private onFilterChanged(): void {
-    this.rebuildDataSource(true);
+    this.rebuildResetWindow = true;
+    this.scheduleDataRebuild();
   }
 
   /**
@@ -539,12 +615,15 @@ export struct NodeExplorerView {
       return;
     }
     this.rebuildScheduled = true;
+    const epoch: number = this.lifecycleEpoch;
     Promise.resolve().then((): void => {
-      this.rebuildScheduled = false;
-      if (this.disposed) {
+      if (this.disposed || epoch !== this.lifecycleEpoch) {
         return;
       }
-      this.rebuildDataSource(false);
+      this.rebuildScheduled = false;
+      const resetWindow: boolean = this.rebuildResetWindow;
+      this.rebuildResetWindow = false;
+      this.rebuildDataSource(resetWindow);
     });
   }
 
@@ -554,30 +633,61 @@ export struct NodeExplorerView {
    * or preserves the paginated window.
    */
   private rebuildDataSource(resetWindow: boolean): void {
+    const sameNodes: boolean = this.lastNodesSource !== null
+      && visibleWindowEqual(this.lastNodesSource, this.nodes);
+    const samePurity: boolean = this.lastPuritySource !== null
+      && purityEntriesEqual(this.lastPuritySource, this.purityEntries);
+    const sameInputs: boolean = this.hasRebuildSnapshot
+      && sameNodes
+      && this.lastActiveNodeName === this.activeNodeName
+      && samePurity
+      && this.lastCountryKey === this.countryKey
+      && this.lastSearch === this.debouncedSearch
+      && this.lastAvailableOnly === this.availableOnly;
+    if (!resetWindow && sameInputs) {
+      return;
+    }
+    if (!sameNodes) {
+      this.lastNodesSource = this.nodes.map((node: ProxyNode): ProxyNode => snapshotNode(node));
+    }
+    this.lastActiveNodeName = this.activeNodeName;
+    if (!samePurity) {
+      this.lastPuritySource = this.purityEntries.map((entry: NodePurityEntry): NodePurityEntry => {
+        const snapshot: NodePurityEntry = { nodeName: entry.nodeName, compositeScore: entry.compositeScore };
+        return snapshot;
+      });
+      this.purityByName = buildPurityScoreMap(this.purityEntries);
+    }
+    this.lastCountryKey = this.countryKey;
+    this.lastSearch = this.debouncedSearch;
+    this.lastAvailableOnly = this.availableOnly;
+    this.hasRebuildSnapshot = true;
     // Host echo lands first: retire an optimistic selection it has confirmed.
     this.reconcilePendingActive();
     // Cache the active-name split once for this rebuild so isRowActive (up to
     // 6 calls per row) never re-splits the composite `|` label.
     this.refreshActiveSegments();
     this.refreshRegionMemoForPool();
-    // Build the purity lookup ONCE per purity snapshot and reuse it for both
-    // the sort and the row chips across filter/search rebuilds.
-    if (this.purityEntriesSource !== this.purityEntries) {
-      this.purityEntriesSource = this.purityEntries;
-      this.purityByName = buildPurityScoreMap(this.purityEntries);
-    }
     this.ensureChainedEligibleSet();
-    const rows: Array<ProxyNode> = filterAndSortNodes(this.nodes, this.purityEntries,
+    const rows: Array<ProxyNode> = filterAndSortNodes(this.lastNodesSource === null ? [] : this.lastNodesSource, this.purityEntries,
       this.countryKey, this.debouncedSearch, this.availableOnly, NodeSortMode.DELAY,
       this.activeNodeName, NODE_LIST_MAX_COUNT, this.purityByName);
     const partition: NodeRowPartition = partitionNodeRows(rows, this.availableOnly);
     this.primaryRowsAll = partition.primaryRows;
-    this.timedOutRows = partition.timedOutRows;
-    this.resultCount = partition.primaryRows.length;
+    if (!visibleWindowEqual(this.timedOutRows, partition.timedOutRows)) {
+      this.timedOutRows = partition.timedOutRows;
+    }
+    if (this.resultCount !== partition.primaryRows.length) {
+      this.resultCount = partition.primaryRows.length;
+    }
     this.rebuildBuckets();
     if (resetWindow) {
-      this.visibleCount = NODE_PAGE_INITIAL;
-      this.timedOutVisibleCount = NODE_PAGE_INITIAL;
+      if (this.visibleCount !== NODE_PAGE_INITIAL) {
+        this.visibleCount = NODE_PAGE_INITIAL;
+      }
+      if (this.timedOutVisibleCount !== NODE_PAGE_INITIAL) {
+        this.timedOutVisibleCount = NODE_PAGE_INITIAL;
+      }
     } else {
       if (this.visibleCount > partition.primaryRows.length) {
         // Keep at least one page so a later data arrival still renders rows.
@@ -587,15 +697,20 @@ export struct NodeExplorerView {
         this.timedOutVisibleCount = Math.max(NODE_PAGE_INITIAL, partition.timedOutRows.length);
       }
     }
-    // ALWAYS assign fresh arrays: this is what makes the filter change
-    // observable to ArkUI even when the row count is unchanged.
+    // Publish only changed windows, including equal-length filter replacements.
     this.publishVisibleWindows();
   }
 
   /** Re-slices both paginated windows into their @State arrays. */
   private publishVisibleWindows(): void {
-    this.visibleRows = sliceVisibleWindow(this.primaryRowsAll, this.visibleCount);
-    this.visibleTimedOutRows = sliceVisibleWindow(this.timedOutRows, this.timedOutVisibleCount);
+    const nextRows: Array<ProxyNode> = sliceVisibleWindow(this.primaryRowsAll, this.visibleCount);
+    const nextTimedOut: Array<ProxyNode> = sliceVisibleWindow(this.timedOutRows, this.timedOutVisibleCount);
+    if (!visibleWindowEqual(this.visibleRows, nextRows)) {
+      this.visibleRows = nextRows;
+    }
+    if (!visibleWindowEqual(this.visibleTimedOutRows, nextTimedOut)) {
+      this.visibleTimedOutRows = nextTimedOut;
+    }
   }
 
   /** Safe lookup for a tally that is always seeded but typed optional. */
@@ -654,16 +769,28 @@ export struct NodeExplorerView {
   /** Grows the rendered window by NODE_PAGE_STEP rows (capped at resultCount). */
   private expandVisibleRows(): void {
     const next: number = this.visibleCount + NODE_PAGE_STEP;
-    this.visibleCount = next > this.resultCount ? this.resultCount : next;
-    this.visibleRows = sliceVisibleWindow(this.primaryRowsAll, this.visibleCount);
+    const nextCount: number = next > this.resultCount ? this.resultCount : next;
+    if (this.visibleCount !== nextCount) {
+      this.visibleCount = nextCount;
+    }
+    const nextRows: Array<ProxyNode> = sliceVisibleWindow(this.primaryRowsAll, this.visibleCount);
+    if (!visibleWindowEqual(this.visibleRows, nextRows)) {
+      this.visibleRows = nextRows;
+    }
   }
 
   /** Grows the expanded timed-out drawer window (bounded like the main list). */
   private expandTimedOutRows(): void {
     const next: number = this.timedOutVisibleCount + NODE_PAGE_STEP;
-    this.timedOutVisibleCount = next > this.timedOutRows.length
+    const nextCount: number = next > this.timedOutRows.length
       ? this.timedOutRows.length : next;
-    this.visibleTimedOutRows = sliceVisibleWindow(this.timedOutRows, this.timedOutVisibleCount);
+    if (this.timedOutVisibleCount !== nextCount) {
+      this.timedOutVisibleCount = nextCount;
+    }
+    const nextRows: Array<ProxyNode> = sliceVisibleWindow(this.timedOutRows, this.timedOutVisibleCount);
+    if (!visibleWindowEqual(this.visibleTimedOutRows, nextRows)) {
+      this.visibleTimedOutRows = nextRows;
+    }
   }
 
   /** Purity chip value for a node, or -1 when no snapshot exists. */
@@ -736,11 +863,19 @@ export struct NodeExplorerView {
   private selectNode(nodeName: string): void {
     const trimmed: string = nodeName.trim();
     if (!this.isRowActive(trimmed)) {
-      this.pendingActiveName = trimmed;
+      if (this.pendingActiveName !== trimmed) {
+        this.pendingActiveName = trimmed;
+      }
       this.clearPendingActiveTimer();
+      const epoch: number = this.lifecycleEpoch;
       this.pendingActiveTimer = setTimeout((): void => {
+        if (this.disposed || epoch !== this.lifecycleEpoch) {
+          return;
+        }
         this.pendingActiveTimer = -1;
-        this.pendingActiveName = '';
+        if (this.pendingActiveName.length > 0) {
+          this.pendingActiveName = '';
+        }
       }, OPTIMISTIC_ACTIVE_TIMEOUT_MS);
     }
     this.onSelectNode(nodeName);
@@ -774,6 +909,13 @@ export struct NodeExplorerView {
   }
 
   /** Refreshes the O(1) pool-membership Set when the host array changes. */
+  private onChainedEligibleChanged(): void {
+    this.chainedEligibleSource = null;
+    if (!this.disposed) {
+      this.ensureChainedEligibleSet();
+    }
+  }
+
   private ensureChainedEligibleSet(): void {
     if (this.chainedEligibleSource === this.chainedEligibleNames) {
       return;
@@ -877,8 +1019,12 @@ export struct NodeExplorerView {
    */
   private showAllNodes(): void {
     this.clearSearchDebounce();
+    const epoch: number = this.lifecycleEpoch;
     animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
       curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        if (this.disposed || epoch !== this.lifecycleEpoch) {
+          return;
+        }
         if (this.searchText.length > 0) {
           this.searchText = '';
         }
@@ -1234,7 +1380,9 @@ export struct NodeExplorerView {
           .borderRadius(10)
           .accessibilityText('搜索节点')
           .onChange((value: string) => {
-            this.searchText = value;
+            if (this.searchText !== value) {
+              this.searchText = value;
+            }
             this.scheduleSearchDebounce(value);
           })
         if (this.searchText.length > 0) {
@@ -1304,10 +1452,10 @@ export struct NodeExplorerView {
 
           ForEach(this.visibleRows, (node: ProxyNode) => {
             this.nodeRow(node, this.rowVisualFor(node))
+          // Plain @Builder parameters are snapshots: retain visual key inputs
+          // so changed rows repaint, without rebuilding unchanged neighbours.
           }, (node: ProxyNode) => buildNodeRowKey(node.name, node.delayMs, node.alive,
             this.isRowActive(node.name), this.pingingNodeName === node.name,
-            // Purity chip value participates in the key so a fresh purity
-            // snapshot repaints the row immediately.
             this.purityFor(node.name), this.poolMarkFor(node.name)))
 
           if (this.visibleCount < this.resultCount) {

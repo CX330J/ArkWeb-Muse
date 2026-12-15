@@ -354,8 +354,11 @@ export struct ChainedProxyCard {
 
   /** True after unmount — async microtasks must not mutate state. */
   private disposed: boolean = false;
+  private lifecycleEpoch: number = 0;
 
   aboutToAppear(): void {
+    this.disposed = false;
+    this.lifecycleEpoch += 1;
     this.syncFromConfig(this.config);
     this.landingExpanded = this.chainEnabled && !this.hasLandingEndpoint();
     this.wasSaving = this.saving;
@@ -363,6 +366,7 @@ export struct ChainedProxyCard {
 
   aboutToDisappear(): void {
     this.disposed = true;
+    this.lifecycleEpoch += 1;
     this.clearProbingTimer();
   }
 
@@ -394,11 +398,17 @@ export struct ChainedProxyCard {
   }
 
   onChainEnabledChanged(): void {
-    this.preparingChain = false;
+    if (this.preparingChain) {
+      this.preparingChain = false;
+    }
     if (!this.chainEnabled) {
-      this.landingExpanded = false;
+      if (this.landingExpanded) {
+        this.landingExpanded = false;
+      }
     } else if (!this.saveRequested) {
-      this.landingExpanded = true;
+      if (!this.landingExpanded) {
+        this.landingExpanded = true;
+      }
     }
   }
 
@@ -407,14 +417,20 @@ export struct ChainedProxyCard {
       return;
     }
     if (!on) {
-      this.landingExpanded = false;
+      if (this.landingExpanded) {
+        this.landingExpanded = false;
+      }
       if (this.preparingChain) {
         this.preparingChain = false;
         return;
       }
     } else if (!this.hasLandingEndpoint()) {
-      this.preparingChain = true;
-      this.landingExpanded = true;
+      if (!this.preparingChain) {
+        this.preparingChain = true;
+      }
+      if (!this.landingExpanded) {
+        this.landingExpanded = true;
+      }
       return;
     }
     this.onChainToggle(on);
@@ -442,8 +458,9 @@ export struct ChainedProxyCard {
     if (!finished) {
       return;
     }
+    const epoch: number = this.lifecycleEpoch;
     Promise.resolve().then((): void => {
-      if (this.disposed) {
+      if (this.disposed || epoch !== this.lifecycleEpoch) {
         return;
       }
       const requested: boolean = this.saveRequested;
@@ -454,10 +471,16 @@ export struct ChainedProxyCard {
         // draft from UI state and re-hydrate from the saved config so it can
         // never linger on screen or be silently re-encrypted as a VLESS UUID
         // after a later protocol switch.
-        this.editSecret = '';
-        this.landingUserEdited = false;
+        if (this.editSecret.length > 0) {
+          this.editSecret = '';
+        }
+        if (this.landingUserEdited) {
+          this.landingUserEdited = false;
+        }
         this.syncFromConfig(this.config);
-        this.landingExpanded = false;
+        if (this.landingExpanded) {
+          this.landingExpanded = false;
+        }
       }
     });
   }
@@ -469,14 +492,24 @@ export struct ChainedProxyCard {
    */
   private runAttributionProbe(): void {
     if (!this.proxyRunning) {
-      this.probing = false;
+      if (this.probing) {
+        this.probing = false;
+      }
       return;
     }
-    this.probing = true;
+    if (!this.probing) {
+      this.probing = true;
+    }
     this.clearProbingTimer();
+    const epoch: number = this.lifecycleEpoch;
     this.probingTimer = setTimeout(() => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) {
+        return;
+      }
       this.probingTimer = -1;
-      this.probing = false;
+      if (this.probing) {
+        this.probing = false;
+      }
     }, PROBING_TIMEOUT_MS);
     this.onRunAttributionProbe();
   }
@@ -485,30 +518,52 @@ export struct ChainedProxyCard {
   private syncFromConfig(config: ChainAdvancedConfig): void {
     // A legacy auto-generated `落地出口 <ip>` name is not a user choice: show
     // it as blank so the field reads as "use the server IP".
-    this.editName = stripLegacyLandingPrefix(config.landing.name);
-    this.editProtocol = config.landing.protocol;
-    this.editServer = config.landing.server;
-    this.editPortText = config.landing.port.toString();
+    const nextName: string = stripLegacyLandingPrefix(config.landing.name);
+    const nextPortText: string = config.landing.port.toString();
+    if (this.editName !== nextName) {
+      this.editName = nextName;
+    }
+    if (this.editProtocol !== config.landing.protocol) {
+      this.editProtocol = config.landing.protocol;
+    }
+    if (this.editServer !== config.landing.server) {
+      this.editServer = config.landing.server;
+    }
+    if (this.editPortText !== nextPortText) {
+      this.editPortText = nextPortText;
+    }
     // A quick import (or any user edit) owns the credential fields. A stale
     // async prop publish after 解析 must NEVER blank the parsed username or
     // the typed secret — that silent drop produced HTTP 503 on every hop.
     if (!this.landingUserEdited || this.editUsername.length === 0) {
-      this.editUsername = config.landing.username;
+      if (this.editUsername !== config.landing.username) {
+        this.editUsername = config.landing.username;
+      }
     }
-    this.editSni = config.landing.sni;
-    this.editSkipCertVerify = config.landing.skipCertVerify;
+    if (this.editSni !== config.landing.sni) {
+      this.editSni = config.landing.sni;
+    }
+    if (this.editSkipCertVerify !== config.landing.skipCertVerify) {
+      this.editSkipCertVerify = config.landing.skipCertVerify;
+    }
     if (!this.landingUserEdited) {
       // The encrypted secret is never decrypted into the editor; editing it
       // requires re-entry (masked input starts empty). A pending plaintext
       // draft is preserved.
-      this.editSecret = '';
+      if (this.editSecret.length > 0) {
+        this.editSecret = '';
+      }
     }
   }
 
   /** Marks the landing editor as user-owned and drops stale import hints. */
   private noteLandingEdit(): void {
-    this.landingUserEdited = true;
-    this.quickImportMessage = '';
+    if (!this.landingUserEdited) {
+      this.landingUserEdited = true;
+    }
+    if (this.quickImportMessage.length > 0) {
+      this.quickImportMessage = '';
+    }
   }
 
   /** Builds a config patch from current editor state and emits it. */
@@ -579,17 +634,21 @@ export struct ChainedProxyCard {
   /** Applies a quick-import draft to the editor fields (1:1, never partial). */
   private applyQuickDraft(draft: QuickLandingDraft): void {
     const editor: LandingEditorDraft = quickDraftToEditor(draft);
-    this.editName = editor.name;
-    this.editProtocol = editor.protocol;
-    this.editServer = editor.server;
-    this.editPortText = editor.portText;
-    this.editUsername = editor.username;
-    this.editSecret = editor.secret;
-    this.editSni = editor.sni;
+    if (this.editName !== editor.name) this.editName = editor.name;
+    if (this.editProtocol !== editor.protocol) this.editProtocol = editor.protocol;
+    if (this.editServer !== editor.server) this.editServer = editor.server;
+    if (this.editPortText !== editor.portText) this.editPortText = editor.portText;
+    if (this.editUsername !== editor.username) this.editUsername = editor.username;
+    if (this.editSecret !== editor.secret) this.editSecret = editor.secret;
+    if (this.editSni !== editor.sni) this.editSni = editor.sni;
     // From this instant the editor owns the credential fields: a stale async
     // config echo must not re-sync and blank them.
-    this.landingUserEdited = true;
-    this.quickImportMessage = '';
+    if (!this.landingUserEdited) {
+      this.landingUserEdited = true;
+    }
+    if (this.quickImportMessage.length > 0) {
+      this.quickImportMessage = '';
+    }
   }
 
   private runQuickImport(): void {
@@ -598,13 +657,21 @@ export struct ChainedProxyCard {
       draft = parseExtendedLanding(this.quickImportText);
     }
     if (draft === null) {
-      this.quickImportOk = false;
-      this.quickImportMessage = '无法解析';
+      if (this.quickImportOk) {
+        this.quickImportOk = false;
+      }
+      if (this.quickImportMessage !== '无法解析') {
+        this.quickImportMessage = '无法解析';
+      }
       return;
     }
     if (!quickDraftIsComplete(draft)) {
-      this.quickImportOk = false;
-      this.quickImportMessage = '缺少服务器或端口';
+      if (this.quickImportOk) {
+        this.quickImportOk = false;
+      }
+      if (this.quickImportMessage !== '缺少服务器或端口') {
+        this.quickImportMessage = '缺少服务器或端口';
+      }
       return;
     }
     this.applyQuickDraft(draft);
@@ -612,11 +679,18 @@ export struct ChainedProxyCard {
     // the coordinator's config, so without this emit the freshly imported
     // server would be lost and the stale empty landing would be persisted.
     this.emitConfig();
-    this.quickImportOk = true;
+    if (!this.quickImportOk) {
+      this.quickImportOk = true;
+    }
     // Spell out the parsed username so a dropped credential is visible
     // immediately instead of surfacing as a 503 on the first chain hop.
-    this.quickImportMessage = quickImportSuccessMessage(draft);
-    this.quickImportText = '';
+    const successMessage: string = quickImportSuccessMessage(draft);
+    if (this.quickImportMessage !== successMessage) {
+      this.quickImportMessage = successMessage;
+    }
+    if (this.quickImportText.length > 0) {
+      this.quickImportText = '';
+    }
   }
 
   /** Secret state of the persisted landing (0 none / 1 draft / 2 encrypted). */
@@ -780,8 +854,12 @@ export struct ChainedProxyCard {
           .borderRadius(10)
           .accessibilityText('粘贴代理链接')
           .onChange((value: string) => {
-            this.quickImportText = value;
-            this.quickImportMessage = '';
+            if (this.quickImportText !== value) {
+              this.quickImportText = value;
+            }
+            if (this.quickImportMessage.length > 0) {
+              this.quickImportMessage = '';
+            }
           })
         Button('解析')
           // Compact inline action tier (12fp control).
@@ -826,7 +904,7 @@ export struct ChainedProxyCard {
         .accessibilityText('落地代理名称')
         .onChange((value: string) => {
           this.noteLandingEdit();
-          this.editName = value;
+          if (this.editName !== value) this.editName = value;
         })
 
       SegmentedBar({
@@ -836,7 +914,8 @@ export struct ChainedProxyCard {
         segmentFontSize: FONT_CONTROL,
         onSelect: (value: string) => {
           this.noteLandingEdit();
-          this.editProtocol = toLandingProtocol(value);
+          const nextProtocol: LandingProtocol = toLandingProtocol(value);
+          if (this.editProtocol !== nextProtocol) this.editProtocol = nextProtocol;
         }
       })
 
@@ -849,7 +928,7 @@ export struct ChainedProxyCard {
         .accessibilityText('落地代理服务器')
         .onChange((value: string) => {
           this.noteLandingEdit();
-          this.editServer = value;
+          if (this.editServer !== value) this.editServer = value;
         })
 
       TextInput({ placeholder: '端口', text: this.editPortText })
@@ -862,7 +941,7 @@ export struct ChainedProxyCard {
         .accessibilityText('落地代理端口')
         .onChange((value: string) => {
           this.noteLandingEdit();
-          this.editPortText = value;
+          if (this.editPortText !== value) this.editPortText = value;
         })
 
       if (protocolHasUsername(this.editProtocol)) {
@@ -876,7 +955,7 @@ export struct ChainedProxyCard {
           .accessibilityText('落地代理用户名')
           .onChange((value: string) => {
             this.noteLandingEdit();
-            this.editUsername = value;
+            if (this.editUsername !== value) this.editUsername = value;
           })
       }
 
@@ -890,7 +969,7 @@ export struct ChainedProxyCard {
         .accessibilityText('落地代理密码或 UUID')
         .onChange((value: string) => {
           this.noteLandingEdit();
-          this.editSecret = value;
+          if (this.editSecret !== value) this.editSecret = value;
         })
 
       if (protocolHasSni(this.editProtocol)) {
@@ -904,7 +983,7 @@ export struct ChainedProxyCard {
           .accessibilityText('落地代理 SNI')
           .onChange((value: string) => {
             this.noteLandingEdit();
-            this.editSni = value;
+            if (this.editSni !== value) this.editSni = value;
           })
       }
     }
@@ -996,7 +1075,9 @@ export struct ChainedProxyCard {
             .borderRadius(9)
             .accessibilityText('搜索中转节点')
             .onChange((value: string) => {
-              this.transitSearchText = value;
+              if (this.transitSearchText !== value) {
+                this.transitSearchText = value;
+              }
             })
 
           Scroll() {
@@ -1006,6 +1087,9 @@ export struct ChainedProxyCard {
                   label: node.name,
                   selected: this.config.pinnedTransitNode === node.name,
                   onChipClick: () => {
+                    if (this.config.pinnedTransitNode === node.name) {
+                      return;
+                    }
                     this.config.pinnedTransitNode = node.name;
                     this.emitConfig();
                   }
