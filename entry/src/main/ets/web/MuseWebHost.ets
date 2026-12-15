@@ -2506,6 +2506,10 @@ export struct MuseWebHost {
             this.handleRenderNotResponding(data.reason);
           })
           .onRenderProcessResponding(() => {
+            if (this.anrTimerId >= 0) {
+              clearTimeout(this.anrTimerId);
+              this.anrTimerId = -1;
+            }
             if (this.disposed) {
               return;
             }

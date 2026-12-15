@@ -1022,6 +1022,7 @@ export class AppCoordinator {
   private readonly cloudPush: CloudPushService = new CloudPushService();
   private pushPresenceTimerId: number = -1;
   private pushPresenceProbeInFlight: boolean = false;
+  private pushPresenceRevision: number = 0;
   private pushReceiverWebReady: boolean = false;
   private downloadCoordinator: WebDownloadCoordinator | null = null;
   private controller: webview.WebviewController | null = null;
@@ -5822,29 +5823,51 @@ export class AppCoordinator {
   // notifications (Phase A)
   // --------------------------------------------------------------------------
 
-  /** Check the actual renderer/socket in background too; process liveness alone is insufficient. */
+  private stopLocalPushPresence(): void {
+    this.pushPresenceRevision++;
+    this.pushPresenceProbeInFlight = false;
+    if (this.pushPresenceTimerId !== -1) {
+      clearInterval(this.pushPresenceTimerId);
+      this.pushPresenceTimerId = -1;
+    }
+  }
+
+  /** Keep probing the actual background renderer only for an enabled binding. */
   private pollLocalPushReceiver(): void {
-    if (this.disposed || this.pushPresenceProbeInFlight || !this.cloudPush.isConfigured()) { return; }
+    // Check configuration BEFORE single-flight: it may change during an await.
+    if (this.disposed || !this.cloudPush.isConfigured() || this.activeProfile.isIncognito) {
+      this.stopLocalPushPresence();
+      return;
+    }
+    if (this.pushPresenceProbeInFlight || !this.initialized || this.switching) { return; }
+    const revision: number = this.pushPresenceRevision;
+    this.pushPresenceProbeInFlight = true;
+    this.updateLocalPushReceiver().catch((): void => {
+      CoreServices.logger.warn(TAG, 'local push presence update deferred');
+    }).finally((): void => {
+      if (revision === this.pushPresenceRevision) { this.pushPresenceProbeInFlight = false; }
+    });
+  }
+
+  private async updateLocalPushReceiver(): Promise<void> {
+    const revision: number = this.pushPresenceRevision;
+    const profileId: string = this.activeProfile.id;
+    const mountKey: string = this.webMountKey;
+    const controller: webview.WebviewController | null = this.controller;
+    const state: CloudPushView = await this.cloudPush.refreshStatus(profileId);
+    if (this.disposed || this.pushPresenceRevision !== revision || this.activeProfile.id !== profileId ||
+      this.switching) { return; }
+    if (!this.cloudPush.isConfigured() || !state.configured || !state.registered || state.state === 'off') {
+      this.stopLocalPushPresence();
+      await this.cloudPush.setLocalReceiver('', false);
+      return;
+    }
     if (this.pushPresenceTimerId === -1) {
       this.pushPresenceTimerId = setInterval((): void => { this.pollLocalPushReceiver(); },
         PUSH_PRESENCE_INTERVAL_MS);
     }
-    this.pushPresenceProbeInFlight = true;
-    this.updateLocalPushReceiver().catch((): void => {
-      CoreServices.logger.warn(TAG, 'local push presence update deferred');
-    }).finally((): void => { this.pushPresenceProbeInFlight = false; });
-  }
-
-  private async updateLocalPushReceiver(): Promise<void> {
-    const profileId: string = this.activeProfile.id;
-    const mountKey: string = this.webMountKey;
-    const controller: webview.WebviewController | null = this.controller;
-    if (this.initialized && !this.switching && !this.activeProfile.isIncognito) {
-      await this.cloudPush.refreshStatus(profileId);
-    }
-    if (this.disposed || this.activeProfile.id !== profileId || this.webMountKey !== mountKey) { return; }
-    if (!this.initialized || this.switching || this.activeProfile.isIncognito ||
-      !this.proxyGateReady || !this.pushReceiverWebReady || this.getLiveNotificationHost() === null ||
+    if (this.webMountKey !== mountKey || this.controller !== controller) { return; }
+    if (!this.proxyGateReady || !this.pushReceiverWebReady || this.getLiveNotificationHost() === null ||
       controller === null || !this.notificationService.isPermissionEnabled()) {
       await this.cloudPush.setLocalReceiver('', false);
       return;
@@ -5862,9 +5885,12 @@ export class AppCoordinator {
     } finally {
       if (deadlineId !== -1) { clearTimeout(deadlineId); }
     }
-    if (this.disposed || this.switching || this.activeProfile.id !== profileId ||
+    if (this.disposed || this.pushPresenceRevision !== revision || this.switching || this.activeProfile.id !== profileId ||
       this.webMountKey !== mountKey || this.controller !== controller) { return; }
+    if (!this.cloudPush.isConfigured()) { this.stopLocalPushPresence(); return; }
     await this.cloudPush.setLocalReceiver(profileId, result === '1' && this.pushReceiverWebReady && this.proxyGateReady);
+    if (this.disposed || this.pushPresenceRevision !== revision || this.switching ||
+      this.activeProfile.id !== profileId || this.webMountKey !== mountKey) { return; }
     await this.cloudPush.trackConversation(profileId, this.currentUrl);
   }
 
@@ -6278,8 +6304,14 @@ export class AppCoordinator {
     return this.cloudPush.view(profileId);
   }
 
-  refreshCloudPushStatus(profileId: string): Promise<CloudPushView> {
-    return this.cloudPush.refreshStatus(profileId);
+  async refreshCloudPushStatus(profileId: string): Promise<CloudPushView> {
+    const revision: number = this.pushPresenceRevision;
+    const state: CloudPushView = await this.cloudPush.refreshStatus(profileId);
+    if (this.activeProfile.id === profileId && this.pushPresenceRevision === revision &&
+      (!state.configured || !state.registered || state.state === 'off')) {
+      this.stopLocalPushPresence();
+    }
+    return state;
   }
 
   async enableCloudPush(profileId: string, code: string, preview: boolean): Promise<void> {
@@ -6288,11 +6320,20 @@ export class AppCoordinator {
       throw new Error('请在当前普通账号中开通后台推送');
     }
     await this.cloudPush.enable(context, profileId, code, preview);
+    if (this.activeProfile.id === profileId) { this.stopLocalPushPresence(); }
     this.pollLocalPushReceiver();
   }
 
   async disableCloudPush(profileId: string): Promise<void> {
-    await this.cloudPush.disable(profileId);
+    if (this.activeProfile.id === profileId) { this.stopLocalPushPresence(); }
+    try {
+      await this.cloudPush.disable(profileId);
+    } catch (err) {
+      // disable may have persisted 'off' before a network failure; recheck it.
+      if (this.activeProfile.id === profileId) { this.pollLocalPushReceiver(); }
+      if (err instanceof Error) { throw err; }
+      throw new Error('后台推送撤销尚未确认');
+    }
   }
 
   async saveCloudPushMuseSdkToken(profileId: string, token: string): Promise<void> {
@@ -6318,8 +6359,11 @@ export class AppCoordinator {
   }
 
   refreshCloudPush(refreshToken: boolean = false): void {
-    if (!this.initialized || !this.cloudPush.isConfigured() || this.hasPendingNotificationOpen() ||
-      this.switching || this.activeProfile.isIncognito) {
+    if (!this.cloudPush.isConfigured() || this.activeProfile.isIncognito) {
+      this.stopLocalPushPresence();
+      return;
+    }
+    if (!this.initialized || this.hasPendingNotificationOpen() || this.switching) {
       return;
     }
     this.cloudPush.restoreProfile(this.activeProfile.id, refreshToken).catch((): void => {
@@ -6328,11 +6372,13 @@ export class AppCoordinator {
   }
 
   private async revokeCloudPushForSession(profileId: string): Promise<boolean> {
+    if (this.activeProfile.id === profileId) { this.stopLocalPushPresence(); }
     try {
       await this.cloudPush.disable(profileId, true);
       await this.cloudPush.clearMuseSdkToken(profileId);
       return true;
     } catch (err) {
+      if (this.activeProfile.id === profileId) { this.pollLocalPushReceiver(); }
       this.toast('暂时无法撤销此账号的远程推送，请连接网络后重试');
       return false;
     }

@@ -113,11 +113,9 @@
  * hydration recovery / failsafe / resize / hidden transition). Streaming
  * text nodes are rejected with one O(1) `nodeType` check before any DOM
  * query. Iteration 49D narrows the observer further: only a mutation whose
- * added/removed subtree actually contains `<nav>` / `<svg>` runs the
- * synchronous continuity check (the zero-delay blink cover); every other
- * content mutation — streaming chat tokens included — coalesces into ONE
- * trailing check, so no per-token `getBoundingClientRect` /
- * `getComputedStyle` layout read exists. The perf probe is callback-only and
+ * target or changed subtree touches `<nav>` runs the synchronous continuity
+ * check. Stylesheet changes coalesce into a trailing check. Ordinary chat
+ * mutations schedule no layout reads. The perf probe is callback-only and
  * disconnects inside its single
  * post-load report — it never polls. Touch/wheel listeners default to
  * passive on root targets (SCROLL_PERF_JS), and the tap/hover fix is pure
@@ -443,15 +441,13 @@ export const WEB_NOTIFICATION_BRIDGE_ERROR_LIMIT: number = 1000;
  *  - A read-only `window.WebSocket` Proxy observes `message` events and
  *    reports terminal/alert metadata (`message.assistant`,
  *    `delta.message_done`, `approval_request`).
- *    The message handler runs a zero-allocation fast path (size guard →
- *    O(1) marker pre-filter → foreground guard) so streaming frames never
- *    reach `JSON.parse` and, on the ~99 % non-actionable frames, never
- *    cross the JS→native IPC bridge for `isForeground()` either.
+ *    Streaming deltas reuse the page's parse when available. A bounded
+ *    backlog covers unparsed frames without per-token native IPC or timers.
  *    Iteration 49D takes ONE visibility snapshot per frame and computes the
  *    suppression probe once, after the marker gate: a backgrounded document
  *    never calls `isForeground()` at all. Foreground completion frames parse
  *    routing ids for cloud receipts; text extraction and DOM work stay off.
- *    Iteration 31F: while `document.hidden === true`, up to
+ *    Across foreground/background and conversation switches, up to
  *    WEB_NOTIFICATION_MAX_ACTIVE_STREAMS streams buffer
  *    WEB_NOTIFICATION_DELTA_BUFFER_CHARS chars of `delta.text_append` text
  *    keyed by session/message, and the terminal frame emits that real
@@ -835,7 +831,7 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'if(!NativeWS||NativeWS.__museObserved){return;}' +
   // Retain only sockets that actually carry the chat protocol. Native polls
   // the live renderer; a dead/suspended renderer cannot extend its lease.
-  'var chatSockets=[];var binarySeen=false;var nativeParse=JSON.parse;' +
+  'var chatSockets=[];var binaryPending=0,binaryDeadline=0;var nativeParse=JSON.parse;' +
   'var noteChatSocket=function(s){if(s&&chatSockets.indexOf(s)<0){chatSockets.push(s);if(chatSockets.length>8){chatSockets.shift();}}};' +
   'window.__musePushReceiverReady=function(){try{' +
   'for(var i=chatSockets.length-1;i>=0;i--){if(chatSockets[i].readyState!==1){chatSockets.splice(i,1);}}' +
@@ -862,11 +858,10 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   '||value.display_text_ready===false||value.displayTextReady===false){return false;}' +
   'if(status&&status!=="completed"){return false;}' +
   'return name==="message.assistant"||(name==="delta.message_done"&&status==="completed");};' +
-  // Iteration 31F: bounded background-only stream buffer. While the page is
-  // hidden, delta.text_append text is accumulated per session/message (max
-  // MAX_ACTIVE_STREAMS streams, DELTA_BUFFER_CHARS chars each); the terminal
-  // frame consumes and clears it. The oldest stream is evicted FIFO.
-  'var streamBuffers={};var streamKeys=[];' +
+  // Keep a bounded prefix even in foreground: a conversation/visibility
+  // change can precede a textless completion. Reuse the page's parsed deltas
+  // below instead of synchronously parsing every foreground token twice.
+  'var streamBuffers={};var streamKeys=[],lastSession,lastMessage,lastKey;' +
   'var takeStreamBuffer=function(key){try{' +
   'var text=streamBuffers[key]||"";' +
   'if(streamBuffers[key]!==undefined){' +
@@ -883,38 +878,54 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'var eventName=readText(obj.event)||readText(obj.type);' +
   'if(eventName!=="delta.text_append"){return;}' +
   'var payload=(obj.payload&&typeof obj.payload==="object")?obj.payload:obj;' +
-  'var text=extractStreamText(payload);' +
-  'if(text.length===0){return;}' +
   'var streamSession=readId(payload.session_id)||readId(payload.sessionId)' +
   '||readId(obj.session_id)||readId(obj.sessionId)' +
   '||readId(payload.thread_id)||"";' +
   'var streamMessage=readId(payload.message_id)||readId(payload.messageId)' +
   '||readId(obj.message_id)||readId(obj.messageId);' +
   'if(!streamMessage){return;}' +
-  'var key=JSON.stringify([streamSession,streamMessage]);' +
+  'if(streamSession!==lastSession||streamMessage!==lastMessage){' +
+  'lastSession=streamSession;lastMessage=streamMessage;lastKey=JSON.stringify([streamSession,streamMessage]);}' +
+  'var key=lastKey,prefix=streamBuffers[key]||"";if(prefix.length>=DELTA_BUFFER_CHARS){return;}' +
+  'var text=extractStreamText(payload);if(!text){return;}' +
   'if(streamBuffers[key]===undefined){' +
   'if(streamKeys.length>=MAX_ACTIVE_STREAMS){' +
   'var oldest=streamKeys.shift();' +
   'if(oldest!==undefined){delete streamBuffers[oldest];}' +
   '}' +
-  'streamKeys.push(key);streamBuffers[key]="";' +
+  'streamKeys.push(key);' +
   '}' +
-  'var merged=streamBuffers[key]+text;' +
+  'var merged=prefix+text;' +
   'if(merged.length>DELTA_BUFFER_CHARS){merged=merged.slice(0,DELTA_BUFFER_CHARS);}' +
   'streamBuffers[key]=merged;' +
   '}catch(e){}};' +
+  // Keep references only. Flush in wire order before a decoded delta, a
+  // completion, or eviction. Equal consecutive tokens remain separate frames.
+  'var pendingDeltas=[],pendingChars=0;' +
+  'var flushDeltas=function(count,parsed){while(count>0){' +
+  'var raw=pendingDeltas.shift();pendingChars-=raw.length;count--;' +
+  'bufferDeltaText(raw,count===0?parsed:null);}};' +
+  'var queueDelta=function(raw){' +
+  'while(pendingDeltas.length>=32||pendingChars+raw.length>131072){flushDeltas(1,null);}' +
+  'pendingDeltas.push(raw);pendingChars+=raw.length;};' +
+  // A binary message can be decoded after a text message on another socket.
+  // Exclude observed text from Noise detection until its page parse arrives.
+  'var plainFrames=[],plainChars=0;' +
+  'var hasBinary=function(){if(binaryPending&&Date.now()>binaryDeadline){binaryPending=0;}' +
+  'if(!binaryPending&&plainFrames.length){plainFrames.length=0;plainChars=0;}return binaryPending>0;};' +
+  'var rememberPlain=function(raw){while(plainFrames.length>=32||plainChars+raw.length>131072){' +
+  'plainChars-=plainFrames.shift().length;}plainFrames.push(raw);plainChars+=raw.length;};' +
   'var handleMessage=function(raw,socket,parsed){try{' +
   'if(typeof raw!=="string"||raw.length<12||(!parsed&&raw.length>65536)){return;}' +
-  // O(1) pure-JS pre-filter FIRST: token deltas take ONE marker scan and
-  // return before the visibility snapshot, other marker scans, native IPC
-  // or JSON.parse.
+  'if(!parsed&&hasBinary()){rememberPlain(raw);}' +
+  // One marker scan before visibility, other marker scans and native IPC.
   'if(raw.indexOf("delta.text_append")>=0){' +
   'noteChatSocket(socket);' +
-  'bufferDeltaText(raw,parsed);' +
+  'if(parsed){flushDeltas(pendingDeltas.length,null);bufferDeltaText(raw,parsed);}else{queueDelta(raw);}' +
   'return;' +
   '}' +
   'var chatFrame=raw.indexOf("message.assistant")>=0||raw.indexOf("delta.message_done")>=0;' +
-  'if(chatFrame){noteChatSocket(socket);}' +
+  'if(chatFrame){noteChatSocket(socket);flushDeltas(pendingDeltas.length,null);}' +
   'if(raw.indexOf("approval")<0&&raw.indexOf("review")<0&&raw.indexOf("permission")<0' +
   '&&raw.indexOf("task.status")<0&&raw.indexOf("message.assistant")<0&&raw.indexOf("delta.message_done")<0){return;}' +
   // Iteration 49D: ONE visibility snapshot + ONE cached suppression probe per
@@ -1016,10 +1027,16 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   WEB_SIDE_REPLY_RECEIVER +
   'JSON.parse=function(){' +
   'var value=nativeParse.apply(this,arguments);' +
-  'try{if(binarySeen&&!observingDecoded&&value&&typeof value==="object"' +
+  'try{var raw=arguments[0],at=pendingDeltas.length?pendingDeltas.indexOf(raw):-1;' +
+  'if(at>=0){flushDeltas(at+1,typeof arguments[1]==="function"?null:value);}' +
+  'if(!hasBinary()){return value;}' +
+  'var plain=plainFrames.indexOf(raw);' +
+  'if(plain>=0){plainFrames.splice(plain,1);plainChars-=raw.length;return value;}' +
+  'if(at<0&&!observingDecoded&&value&&typeof value==="object"' +
   '&&!Array.isArray(value)&&value.type==="event"&&typeof value.event==="string"' +
   '&&value.payload&&typeof value.payload==="object"&&!Array.isArray(value.payload)' +
   '&&typeof value.seq==="number"&&typeof value.ts_ms==="number"){' +
+  'binaryPending--;' +
   'var name=value.event;' +
   'rememberMainSession(value.payload);' +
   'if(name==="delta.text_append"||name==="delta.message_done"||name==="message.assistant"' +
@@ -1031,7 +1048,8 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'construct:function(target,args){' +
   'var ws=new target(...args);' +
   'try{ws.addEventListener("message",function(ev){var data=ev&&ev.data;' +
-  'if(data&&typeof data!=="string"){binarySeen=true;return;}handleMessage(data,ws);});}catch(e){}' +
+  'if(data&&typeof data!=="string"){hasBinary();binaryPending++;binaryDeadline=Date.now()+30000;return;}' +
+  'handleMessage(data,ws);});}catch(e){}' +
   'return ws;' +
   '}' +
   '});' +
@@ -1276,13 +1294,8 @@ export const NAV_SVG_MIN_PATH_LENGTH: number = 80;
 export const NAV_HOLD_SHOTS_WINDOW_KEY: string = '__museNavHoldShots';
 export const NAV_HOLD_MOUNTS_WINDOW_KEY: string = '__museNavHoldMounts';
 /**
- * Coalescing delay for NON-nav mutation batches during the cold-start window
- * (Iteration 49D). Live streaming chat replies insert DOM nodes at frame rate;
- * only a mutation that actually touches `<nav>` / `<svg>` runs the synchronous
- * continuity check (so a real glyph collapse is still covered with ZERO
- * delay). Everything else — ordinary content churn — defers to ONE trailing
- * check after this many ms, so streaming tokens never force per-mutation
- * `getBoundingClientRect` / `getComputedStyle` layout reads.
+ * Delay for coalescing stylesheet changes during cold start. Nav mutations
+ * still run synchronously. Chat content changes do not schedule a check.
  */
 export const NAV_HOLD_NONNAV_COALESCE_MS: number = 120;
 /**
@@ -2153,9 +2166,8 @@ const ICON_BOOST_JS_BODY: string =
   'if(node.querySelector){return !!node.querySelector("nav");}' +
   '}catch(e){}' +
   'return false;};' +
-  // Non-nav churn coalesces into ONE trailing continuity check. A real glyph
-  // collapse removes/inserts <nav>/<svg>, which takes the synchronous path,
-  // so this delay can never postpone the zero-delay blink cover.
+  // Stylesheet changes can affect nav geometry without changing nav nodes.
+  // Coalesce those only; ordinary chat DOM churn never schedules layout.
   'var scheduleHoldCheck=function(){try{' +
   'if(holdTimer){return;}' +
   'holdTimer=setTimeout(function(){holdTimer=0;checkHold();},' +
@@ -2179,11 +2191,11 @@ const ICON_BOOST_JS_BODY: string =
   'var fromNav=!!(owner&&owner.closest&&owner.closest("nav"));' +
   'for(j=0;j<ad.length;j++){var an=ad[j];' +
   'if(an&&an.nodeType===1&&an!==ov){' +
-  'hit=true;' +
+  'if(an.matches&&an.matches("style,link[rel=stylesheet]")){hit=true;}' +
   // Iteration 49D: only a mutation that actually touches <nav>/<svg> pays
   // the nav lookup + subtree scan; streaming text churn skips both.
   'if(navProbe(an,fromNav)){' +
-  'strong=true;' +
+  'hit=true;strong=true;' +
   'if(!nav){nav=bottomNav();}' +
   // Iteration 46A: only the nav-touching ADDED subtree is scanned, and only
   // when a bottom nav exists, so a newly replaced nav <svg> is queued for
@@ -2192,16 +2204,16 @@ const ICON_BOOST_JS_BODY: string =
   '}}' +
   '}' +
   'for(j=0;j<rm.length;j++){var rn=rm[j];' +
-  'if(rn&&rn.nodeType===1&&rn!==ov){hit=true;' +
+  'if(rn&&rn.nodeType===1&&rn!==ov){' +
+  'if(rn.matches&&rn.matches("style,link[rel=stylesheet]")){hit=true;}' +
   // A removed subtree that contained <nav>/<svg> is the hydration teardown:
   // mark it strong so checkHold() runs immediately (zero-delay glyph hold).
-  'if(navProbe(rn,fromNav)){strong=true;}}' +
+  'if(navProbe(rn,fromNav)){strong=true;hit=true;}}' +
   '}' +
   '}' +
   'if(!hit){return;}' +
   // Iteration 49D: nav/svg churn runs SYNCHRONOUSLY (zero-delay blink cover);
-  // ordinary content churn is coalesced into ONE trailing check, so streaming
-  // tokens never force getBoundingClientRect/getComputedStyle per mutation.
+  // stylesheet churn is coalesced; unrelated content never reaches this point.
   'if(strong){if(holdTimer){clearTimeout(holdTimer);holdTimer=0;}checkHold();}' +
   'else{scheduleHoldCheck();}' +
   '}catch(e){}});' +
@@ -2259,15 +2271,17 @@ const ICON_BOOST_JS_BODY: string =
   'var hintDecoding=function(){try{' +
   'var imgs=document.querySelectorAll("img");' +
   'var vw=window.innerWidth||0;var vh=window.innerHeight||0;' +
+  'var offscreen=[];' +
   'for(var j=0;j<imgs.length;j++){' +
   'var img=imgs[j];' +
   'try{' +
   'if(!img||img.getAttribute("decoding")){continue;}' +
   'var rect=img.getBoundingClientRect?img.getBoundingClientRect():null;' +
   'if(!rect){continue;}' +
-  'if(rect.bottom<0||rect.top>vh||rect.right<0||rect.left>vw){img.decoding="async";}' +
+  'if(rect.bottom<0||rect.top>vh||rect.right<0||rect.left>vw){offscreen.push(img);}' +
   '}catch(e){}' +
   '}' +
+  'for(var k=0;k<offscreen.length;k++){try{img=offscreen[k];img.decoding="async";}catch(e){}}' +
   '}catch(e){}};' +
   'var scanBroken=function(){try{' +
   'var imgs=document.querySelectorAll("img");' +

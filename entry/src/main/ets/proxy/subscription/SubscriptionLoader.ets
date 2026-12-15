@@ -56,6 +56,40 @@ export const MAX_SUBSCRIPTION_BODY_BYTES: number = 8 * 1024 * 1024;
 /** Hard cap on the number of proxy-providers a subscription may declare. */
 export const MAX_PROXY_PROVIDERS: number = 16;
 
+/** Parser ceilings prevent hostile YAML from creating unbounded model arrays. */
+export const MAX_PARSED_PROXY_NODES: number = 5000;
+export const MAX_PARSED_PROXY_GROUPS: number = 1000;
+
+function utf8ByteLength(value: string): number {
+  if (value.length > MAX_SUBSCRIPTION_BODY_BYTES) { return MAX_SUBSCRIPTION_BODY_BYTES + 1; }
+  let bytes: number = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code: number = value.charCodeAt(i);
+    if (code < 0x80) {
+      bytes++;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < value.length &&
+      value.charCodeAt(i + 1) >= 0xDC00 && value.charCodeAt(i + 1) <= 0xDFFF) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+    if (bytes > MAX_SUBSCRIPTION_BODY_BYTES) {
+      return bytes;
+    }
+  }
+  return bytes;
+}
+
+// UTF-8 needs at most three bytes per UTF-16 code unit. Normal small
+// subscriptions can skip a full byte-count scan at each public entry point.
+function exceedsSubscriptionLimit(value: string): boolean {
+  return value.length > Math.floor(MAX_SUBSCRIPTION_BODY_BYTES / 3) &&
+    utf8ByteLength(value) > MAX_SUBSCRIPTION_BODY_BYTES;
+}
+
 /** Host component of an http(s) URL ('' when unparseable). */
 function hostOfHttpUrl(url: string): string {
   const marker: string = '://';
@@ -1064,7 +1098,8 @@ function hasTopLevelProxiesKeyInLines(lines: Array<string>): boolean {
 function buildYamlFromUriListLines(lines: Array<string>): string {
   const out: Array<string> = ['proxies:'];
   let nodeCount: number = 0;
-  for (let i = 0; i < lines.length; i++) {
+  let yamlBytes: number = 8;
+  for (let i = 0; i < lines.length && nodeCount < MAX_PARSED_PROXY_NODES; i++) {
     const line: string = lines[i].trim();
     if (line.length === 0 || line.startsWith('#')) {
       continue;
@@ -1100,6 +1135,8 @@ function buildYamlFromUriListLines(lines: Array<string>): string {
       continue;
     }
     for (let k = 0; k < block.length; k++) {
+      yamlBytes += utf8ByteLength(block[k]) + 1;
+      if (yamlBytes > MAX_SUBSCRIPTION_BODY_BYTES) { return ''; }
       out.push(block[k]);
     }
     nodeCount++;
@@ -1109,6 +1146,9 @@ function buildYamlFromUriListLines(lines: Array<string>): string {
 
 /** Recursive dispatcher backing `normalizeSubscriptionFallback`. */
 function normalizeFallbackText(text: string, depth: number): FallbackNormalizationResult {
+  if (exceedsSubscriptionLimit(text)) {
+    return { ok: false, yaml: '', error: 'subscription body exceeds the 8 MB limit' };
+  }
   let body: string = text;
   // Strip a UTF-8 BOM that airports sometimes prepend.
   if (body.length > 0 && body.charCodeAt(0) === 0xFEFF) {
@@ -1135,6 +1175,10 @@ function normalizeFallbackText(text: string, depth: number): FallbackNormalizati
       const ok: FallbackNormalizationResult = { ok: true, yaml: synthesized, error: '' };
       return ok;
     }
+    const oversized: FallbackNormalizationResult = {
+      ok: false, yaml: '', error: 'URI subscription normalization exceeds the 8 MB limit'
+    };
+    return oversized;
   }
   if (depth < 2) {
     // Only attempt Base64 when the body carries no YAML / URI structure: a
@@ -1172,12 +1216,12 @@ export function normalizeSubscriptionFallback(body: string): FallbackNormalizati
  */
 export function parseSubscriptionTextFallback(text: string): SubscriptionParseResult {
   const failed: SubscriptionParseResult = emptyResult();
-  if (text.trim().length === 0) {
-    failed.error = 'subscription body is empty';
+  if (exceedsSubscriptionLimit(text)) {
+    failed.error = 'subscription body exceeds the 8 MB limit';
     return failed;
   }
-  if (text.length > MAX_SUBSCRIPTION_BODY_BYTES) {
-    failed.error = 'subscription body exceeds the 8 MB limit';
+  if (text.trim().length === 0) {
+    failed.error = 'subscription body is empty';
     return failed;
   }
   const normalized: FallbackNormalizationResult = normalizeSubscriptionFallback(text);
@@ -1394,7 +1438,7 @@ function indentOf(line: string): number {
 }
 
 /** Split a YAML list segment ("- ..." items) into blocks of raw lines. */
-function splitYamlList(lines: Array<string>): Array<Array<string>> {
+function splitYamlList(lines: Array<string>, maxItems: number): Array<Array<string>> {
   const blocks: Array<Array<string>> = [];
   let cur: Array<string> = [];
   let itemIndent: number = -1;
@@ -1411,6 +1455,7 @@ function splitYamlList(lines: Array<string>): Array<Array<string>> {
       }
       if (cur.length > 0) {
         blocks.push(cur);
+        if (blocks.length >= maxItems) { return blocks; }
       }
       cur = [line];
     } else if (cur.length > 0) {
@@ -1500,6 +1545,7 @@ async function httpGetText(url: string, intervalOut: IntervalBox): Promise<strin
       connectTimeout: 15000,
       readTimeout: 20000,
       expectDataType: http.HttpDataType.STRING,
+      maxLimit: MAX_SUBSCRIPTION_BODY_BYTES,
       usingProxy: false
     });
     if (resp.responseCode !== 200) {
@@ -1570,7 +1616,7 @@ export class SubscriptionLoader {
       failed.error = 'subscription body is empty';
       return failed;
     }
-    if (body.length > MAX_SUBSCRIPTION_BODY_BYTES) {
+    if (exceedsSubscriptionLimit(body)) {
       failed.error = 'subscription body exceeds the 8 MB limit';
       return failed;
     }
@@ -1586,6 +1632,10 @@ export class SubscriptionLoader {
    */
   static async parsePasted(text: string): Promise<SubscriptionParseResult> {
     const failed: SubscriptionParseResult = emptyResult();
+    if (exceedsSubscriptionLimit(text)) {
+      failed.error = 'subscription body exceeds the 8 MB limit';
+      return failed;
+    }
     if (text.trim().length === 0) {
       failed.error = 'pasted content is empty';
       return failed;
@@ -1598,7 +1648,7 @@ export class SubscriptionLoader {
     const failed: SubscriptionParseResult = emptyResult();
     // Hard body cap applies to BOTH the network fetch and direct paste paths,
     // before any parsing / decoding work can allocate on a hostile payload.
-    if (body.length > MAX_SUBSCRIPTION_BODY_BYTES) {
+    if (exceedsSubscriptionLimit(body)) {
       failed.error = 'subscription body exceeds the 8 MB limit';
       return failed;
     }
@@ -1618,6 +1668,7 @@ export class SubscriptionLoader {
           failed.error = 'subscription declares more than 16 proxy-providers';
           return failed;
         }
+        let providerBytes: number = 0;
         for (let i = 0; i < normalized.providers.length; i++) {
           const provider: ProviderRequest = normalized.providers[i];
           if (!isAllowedProviderUrl(provider.url)) {
@@ -1634,8 +1685,14 @@ export class SubscriptionLoader {
               (err instanceof Error ? err.message : JSON.stringify(err));
             return failed;
           }
-          if (providerBody.length > MAX_SUBSCRIPTION_BODY_BYTES) {
+          const currentBytes: number = utf8ByteLength(providerBody);
+          if (currentBytes > MAX_SUBSCRIPTION_BODY_BYTES) {
             failed.error = 'proxy-provider body exceeds the 8 MB limit';
+            return failed;
+          }
+          providerBytes += currentBytes;
+          if (providerBytes > MAX_SUBSCRIPTION_BODY_BYTES * 2) {
+            failed.error = 'proxy-provider bodies exceed the 16 MB aggregate limit';
             return failed;
           }
           input.providers.push({
@@ -1677,6 +1734,10 @@ export class SubscriptionLoader {
         : fallbackError;
       return failed;
     }
+    if (exceedsSubscriptionLimit(yamlText)) {
+      failed.error = 'normalized subscription exceeds the 8 MB limit';
+      return failed;
+    }
     const parsed: ParsedSubscriptionData = SubscriptionLoader.parseYaml(yamlText);
     if (parsed.proxies.length === 0) {
       failed.error = 'no nodes parsed from subscription';
@@ -1692,6 +1753,7 @@ export class SubscriptionLoader {
 
   /** Parse final mihomo YAML into the strict ParsedSubscriptionData model. */
   static parseYaml(yaml: string): ParsedSubscriptionData {
+    if (exceedsSubscriptionLimit(yaml)) { return emptyData(); }
     // P1-6: split the (200–500 KB) subscription YAML exactly ONCE and feed
     // the SAME line array to every section parser — previously each of the
     // four public parsers re-split the whole body on every cold start.
@@ -1706,12 +1768,13 @@ export class SubscriptionLoader {
 
   /** Parse the `proxies:` section into strict ProxyNode models. */
   static parseProxies(yaml: string): Array<ProxyNode> {
+    if (exceedsSubscriptionLimit(yaml)) { return []; }
     return SubscriptionLoader.parseProxiesFromLines(yaml.split('\n'));
   }
 
   private static parseProxiesFromLines(lines: Array<string>): Array<ProxyNode> {
     const seg: Array<string> = sliceTopLevel(lines, 'proxies');
-    const blocks: Array<Array<string>> = splitYamlList(seg);
+    const blocks: Array<Array<string>> = splitYamlList(seg, MAX_PARSED_PROXY_NODES);
     const nodes: Array<ProxyNode> = [];
     for (let i = 0; i < blocks.length; i++) {
       // Inline flow mappings (`- {name: A, type: ss, ...}`) are canonicalized
@@ -1801,18 +1864,20 @@ export class SubscriptionLoader {
 
   /** Parse the `proxy-groups:` section into strict ProxyGroup models. */
   static parseGroups(yaml: string): Array<ProxyGroup> {
+    if (exceedsSubscriptionLimit(yaml)) { return []; }
     return SubscriptionLoader.parseGroupsFromLines(yaml.split('\n'));
   }
 
   private static parseGroupsFromLines(lines: Array<string>): Array<ProxyGroup> {
     const seg: Array<string> = sliceTopLevel(lines, 'proxy-groups');
-    const blocks: Array<Array<string>> = splitYamlList(seg);
+    const blocks: Array<Array<string>> = splitYamlList(seg, MAX_PARSED_PROXY_GROUPS);
     const groups: Array<ProxyGroup> = [];
     for (let i = 0; i < blocks.length; i++) {
       const norm: Array<string> = normalizeBlock(blocks[i]);
       let name: string = fieldOf(norm[0], 'name');
       let type: string = fieldOf(norm[0], 'type');
       const proxies: Array<string> = [];
+      const seenProxies: Set<string> = new Set<string>();
       let proxiesKeyIndent: number = -1;
       let baseIndent: number = -1;
       for (let k = 0; k < norm.length; k++) {
@@ -1837,8 +1902,9 @@ export class SubscriptionLoader {
                 }
                 if (ind === baseIndent) {
                   const v: string = yamlScalar(t.substring(2).trim());
-                  if (v.length > 0 && !isBlockedGroupMember(v)) {
+                  if (v.length > 0 && !isBlockedGroupMember(v) && !seenProxies.has(v)) {
                     proxies.push(v);
+                    seenProxies.add(v);
                   }
                 }
               }
@@ -1872,8 +1938,9 @@ export class SubscriptionLoader {
               for (let e = 0; e < entries.length; e++) {
                 const member: string = yamlScalar(entries[e].trim());
                 if (member.length > 0 && !isBlockedGroupMember(member) &&
-                  proxies.indexOf(member) < 0) {
+                  !seenProxies.has(member)) {
                   proxies.push(member);
+                  seenProxies.add(member);
                 }
               }
               continue;
@@ -1902,6 +1969,7 @@ export class SubscriptionLoader {
    * provider definitions to reach the kernel verbatim.
    */
   static parseRuleProviders(yaml: string): Array<string> {
+    if (exceedsSubscriptionLimit(yaml)) { return []; }
     return SubscriptionLoader.parseRuleProvidersFromLines(yaml.split('\n'));
   }
 
@@ -1938,6 +2006,7 @@ export class SubscriptionLoader {
 
   /** Parse the `rules:` section into raw rule strings. */
   static parseRules(yaml: string): Array<string> {
+    if (exceedsSubscriptionLimit(yaml)) { return []; }
     return SubscriptionLoader.parseRulesFromLines(yaml.split('\n'));
   }
 
