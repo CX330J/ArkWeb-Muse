@@ -23,6 +23,7 @@ function fixture(foreground = true, failRounds = 0) {
   timers.clear();
   const manager = new ProxyManagerImpl(log);
   manager.appForeground = foreground;
+  manager.state = 'running';
   manager.autoProbeIntervalSec = 60;
   manager.persistValidatedPool = () => {};
   manager.stickyHealth.getActiveFailRounds = () => failRounds;
@@ -110,6 +111,41 @@ try {
     assert.equal(m.stickyHeartbeatDueAt, 0);
     assert.equal(timers.size, 0);
     m.setAppForeground(false);
+    assert.equal(timers.size, 0);
+  });
+  test('disposed or stale heartbeat work cannot launch a timed pool refresh', () => {
+    const m = fixture();
+    m.stopStickyHeartbeat();
+    m.state = 'running';
+    m.subs = {};
+    let refreshes = 0;
+    m.silentTimedPoolRefresh = () => { refreshes++; return Promise.resolve(); };
+
+    m.poolTasksStopped = true;
+    m.maybeStartTimedPoolRefresh(m.lifecycleGeneration);
+    assert.equal(refreshes, 0, 'disposed manager must not start provider refresh');
+
+    m.poolTasksStopped = false;
+    m.maybeStartTimedPoolRefresh(m.lifecycleGeneration - 1);
+    assert.equal(refreshes, 0, 'stale lifecycle generation must not start provider refresh');
+
+    now += 40 * 60 * 1000;
+    m.maybeStartTimedPoolRefresh(m.lifecycleGeneration);
+    assert.equal(refreshes, 1, 'current running manager may refresh when due');
+  });
+  test('stopped or disposed heartbeat does not re-arm after a cycle', () => {
+    const m = fixture();
+    m.stopStickyHeartbeat();
+    m.state = 'idle';
+    m.stickyHeartbeatActive = true;
+    m.rescheduleStickyHeartbeat();
+    assert.equal(m.stickyTimerId, -1, 'idle runtime must not re-arm a probe timer');
+    assert.equal(timers.size, 0);
+
+    m.state = 'running';
+    m.poolTasksStopped = true;
+    m.rescheduleStickyHeartbeat();
+    assert.equal(m.stickyTimerId, -1, 'disposed manager must not re-arm a probe timer');
     assert.equal(timers.size, 0);
   });
   console.log('RESULT passed=' + passed);

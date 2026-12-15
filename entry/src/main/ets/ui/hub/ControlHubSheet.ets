@@ -341,11 +341,17 @@ export struct ControlHubSheet {
 
   private markTabVisited(tab: HubTab): void {
     if (tab === HubTab.ACCOUNTS) {
-      this.visitedAccounts = true;
+      if (!this.visitedAccounts) {
+        this.visitedAccounts = true;
+      }
     } else if (tab === HubTab.PROXY) {
-      this.visitedProxy = true;
+      if (!this.visitedProxy) {
+        this.visitedProxy = true;
+      }
     } else {
-      this.visitedAdvanced = true;
+      if (!this.visitedAdvanced) {
+        this.visitedAdvanced = true;
+      }
     }
   }
 

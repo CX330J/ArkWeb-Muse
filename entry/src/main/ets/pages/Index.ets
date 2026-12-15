@@ -269,8 +269,8 @@ struct Index {
       if (this.sdkTokensVisible) {
         this.sdkTokensVisible = false;
       }
-      this.closeOverlayTick = this.closeOverlayTick + 1;
       if (this.overlayOpen) {
+        this.closeOverlayTick = this.closeOverlayTick + 1;
         this.overlayOpen = false;
       }
       this.webSheetOpen = false;

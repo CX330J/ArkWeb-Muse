@@ -4492,7 +4492,7 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private async maybeRunSilentPoolScreen(source: string,
     manual: boolean = false, targetAlive?: number): Promise<number> {
-    if (!this.autoSilentScreenEnabled && !manual) {
+    if (this.poolTasksStopped || (!this.autoSilentScreenEnabled && !manual)) {
       return 0;
     }
     const target: number = this.resolveSilentScreenTarget(targetAlive);
@@ -6347,7 +6347,8 @@ export class ProxyManagerImpl implements IProxyManager {
    * headroom for the missing nodes, and stops at the alive floor or exhaustion.
    */
   private schedulePostBootSilentWarmup(generation: number): void {
-    if (!this.autoSilentScreenEnabled) {
+    if (this.poolTasksStopped || generation !== this.lifecycleGeneration ||
+      !this.autoSilentScreenEnabled) {
       return;
     }
     if (this.mode !== ProxyMode.CHAINED && this.mode !== ProxyMode.STANDARD) {
@@ -6366,9 +6367,13 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Arm the next staggered warm-up pass (generation/state guarded). */
   private armPostBootSilentWarmup(generation: number, delayMs: number): void {
+    if (this.poolTasksStopped || generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING) {
+      return;
+    }
     this.postBootWarmupTimerId = setTimeout((): void => {
       this.postBootWarmupTimerId = -1;
-      if (generation !== this.lifecycleGeneration ||
+      if (this.poolTasksStopped || generation !== this.lifecycleGeneration ||
         this.state !== ProxyRuntimeState.RUNNING) {
         return;
       }
@@ -7578,6 +7583,9 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Arm (or re-arm) the single pending heartbeat timeout. */
   private scheduleStickyHeartbeat(delayMs: number): void {
+    if (this.poolTasksStopped) {
+      return;
+    }
     if (this.stickyTimerId !== -1) {
       clearTimeout(this.stickyTimerId);
       this.stickyTimerId = -1;
@@ -7608,7 +7616,8 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Pure scheduling seam (unit-tested via computeStickyRescheduleDelayMs). */
   private rescheduleStickyHeartbeat(): void {
-    if (!this.stickyHeartbeatActive) {
+    if (!this.stickyHeartbeatActive || this.poolTasksStopped ||
+      this.state !== ProxyRuntimeState.RUNNING) {
       return;
     }
     const streak: number = this.stickyHealth.getActiveFailRounds();
@@ -8043,7 +8052,8 @@ export class ProxyManagerImpl implements IProxyManager {
    * heartbeat never awaits network fetches or a kernel reload.
    */
   private maybeStartTimedPoolRefresh(generation: number): void {
-    if (this.state !== ProxyRuntimeState.RUNNING || this.timedRefreshRunning ||
+    if (this.poolTasksStopped || generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING || this.timedRefreshRunning ||
       this.subs === null || this.busy || this.autoSelecting || this.replenishingPool) {
       return;
     }
@@ -8068,6 +8078,10 @@ export class ProxyManagerImpl implements IProxyManager {
    *                  config stays on disk and is picked up on the next start.
    */
   private async silentTimedPoolRefresh(generation: number): Promise<void> {
+    if (this.poolTasksStopped || generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING) {
+      return;
+    }
     const subs: Subscriptions | null = this.subs;
     if (subs === null) {
       return;
