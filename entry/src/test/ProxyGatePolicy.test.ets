@@ -287,10 +287,13 @@ export default function proxyGatePolicyTest() {
         expect(view.errorText).assertEqual('');
       });
 
-      it('intentionalDirectOpensEvenBeforeVerification', 0, () => {
-        // Dorm router `out world` SSID rule -> DISABLE_PROXY: no proxy needed.
-        const view: ProxyGateView = computeProxyGateView(true, false,
-          snapshotOf(ProxyRuntimeState.IDLE, ProxyMode.DIRECT, false, ''), ProxyMode.DIRECT);
+      it('intentionalDirectWaitsForNetworkAuthorization', 0, () => {
+        const snapshot: ProxySnapshot = snapshotOf(ProxyRuntimeState.IDLE, ProxyMode.DIRECT, false, '');
+        expect(computeProxyGateView(true, false, snapshot, ProxyMode.DIRECT).ready).assertFalse();
+        snapshot.approvedDirectNetworkId = 0;
+        expect(computeProxyGateView(true, false, snapshot, ProxyMode.DIRECT).ready).assertFalse();
+        snapshot.approvedDirectNetworkId = 7;
+        const view: ProxyGateView = computeProxyGateView(true, false, snapshot, ProxyMode.DIRECT);
         expect(view.ready).assertTrue();
         expect(view.statusText).assertEqual('');
         expect(view.errorText).assertEqual('');

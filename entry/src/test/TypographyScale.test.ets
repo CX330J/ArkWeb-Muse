@@ -1,69 +1,30 @@
-/**
- * TypographyScale.test.ets — pins the canonical six-tier typography scale that
- * the Control Capsule (EdgeControlPill), the Control Hub sheet and all three
- * hub tabs share.
- *
- * Why this exists: the capsule and the hub used to mix ad-hoc 11/12/13/14/15
- * font sizes on sibling cards, so two elements at the same visual hierarchy
- * level could render at different sizes. `DesignTokens.ets` now exposes ONE
- * strictly ordered scale; this suite guards the invariants so a future edit
- * cannot silently reintroduce an off-scale step.
- *
- * Covered:
- *   - the six canonical values (11/12/13/14/15/16)
- *   - strict ascending order + uniqueness (no two tiers collide)
- *   - the `FONT_LABEL` / `FONT_BADGE` aliases stay in lockstep
- *   - `isCanonicalFontSize` / `fontTierIndex` accept exactly the scale and
- *     reject ad-hoc micro-fonts (10 / 10.5 / 12.5 …)
- *   - the icon glyph tier is a positive integer that is NOT body text
- *   - the preserved legacy values (FONT_CAPTION 11 / FONT_BODY_SM 13 /
- *     FONT_BODY 15) so no pre-existing test or layout assumption breaks
- */
+/** Canonical text roles shared by the capsule, sheet and tabs. */
 import { describe, it, expect } from '@ohos/hypium';
 import {
-  FONT_BADGE,
-  FONT_BODY,
-  FONT_BODY_SM,
-  FONT_CAPTION,
-  FONT_CONTROL,
-  FONT_ICON,
-  FONT_LABEL,
-  FONT_SECTION,
-  FONT_TITLE,
-  TYPOGRAPHY_SCALE,
-  fontTierIndex,
-  isCanonicalFontSize
+  BADGE, CAPTION, BODY, TITLE_ROW, TITLE_SECTION, TITLE_SHEET,
+  BUTTON_PRIMARY, BUTTON_COMPACT, SEGMENT_LABEL, FONT_BODY, FONT_ICON,
+  TYPOGRAPHY_SCALE, fontTierIndex, isCanonicalFontSize
 } from '../main/ets/ui/theme/DesignTokens';
 
 export default function typographyScaleTest() {
   describe('typographyScale', () => {
-    // ------------------------------------------------------------------
-    // Canonical values
-    // ------------------------------------------------------------------
     it('exposesTheSixCanonicalSteps', 0, () => {
-      expect(FONT_CAPTION).assertEqual(11);
-      expect(FONT_CONTROL).assertEqual(12);
-      expect(FONT_BODY_SM).assertEqual(13);
-      expect(FONT_SECTION).assertEqual(14);
-      expect(FONT_BODY).assertEqual(15);
-      expect(FONT_TITLE).assertEqual(16);
+      expect(BADGE).assertEqual(11);
+      expect(CAPTION).assertEqual(12);
+      expect(BODY).assertEqual(13);
+      expect(TITLE_ROW).assertEqual(14);
+      expect(TITLE_SECTION).assertEqual(15);
+      expect(TITLE_SHEET).assertEqual(18);
     });
 
-    it('preservesTheLegacyTokenValues', 0, () => {
-      // Existing layouts/tests pin these three exact values.
-      expect(FONT_CAPTION).assertEqual(11);
-      expect(FONT_BODY_SM).assertEqual(13);
-      expect(FONT_BODY).assertEqual(15);
+    it('preservesTheShellAndControlRoles', 0, () => {
+      expect(FONT_BODY).assertEqual(TITLE_SECTION);
+      expect(BUTTON_COMPACT).assertEqual(CAPTION);
+      expect(SEGMENT_LABEL).assertEqual(BODY);
+      expect(BUTTON_PRIMARY).assertEqual(TITLE_ROW);
+      expect(isCanonicalFontSize(FONT_ICON)).assertFalse();
     });
 
-    it('aliasesStayInLockstep', 0, () => {
-      expect(FONT_LABEL).assertEqual(FONT_BODY_SM);
-      expect(FONT_BADGE).assertEqual(FONT_CAPTION);
-    });
-
-    // ------------------------------------------------------------------
-    // Ordering / uniqueness
-    // ------------------------------------------------------------------
     it('scaleIsStrictlyAscending', 0, () => {
       expect(TYPOGRAPHY_SCALE.length).assertEqual(6);
       for (let i = 1; i < TYPOGRAPHY_SCALE.length; i++) {
@@ -80,12 +41,12 @@ export default function typographyScaleTest() {
     });
 
     it('scaleMatchesTheExportedTokens', 0, () => {
-      expect(TYPOGRAPHY_SCALE[0]).assertEqual(FONT_CAPTION);
-      expect(TYPOGRAPHY_SCALE[1]).assertEqual(FONT_CONTROL);
-      expect(TYPOGRAPHY_SCALE[2]).assertEqual(FONT_BODY_SM);
-      expect(TYPOGRAPHY_SCALE[3]).assertEqual(FONT_SECTION);
-      expect(TYPOGRAPHY_SCALE[4]).assertEqual(FONT_BODY);
-      expect(TYPOGRAPHY_SCALE[5]).assertEqual(FONT_TITLE);
+      expect(TYPOGRAPHY_SCALE[0]).assertEqual(BADGE);
+      expect(TYPOGRAPHY_SCALE[1]).assertEqual(CAPTION);
+      expect(TYPOGRAPHY_SCALE[2]).assertEqual(BODY);
+      expect(TYPOGRAPHY_SCALE[3]).assertEqual(TITLE_ROW);
+      expect(TYPOGRAPHY_SCALE[4]).assertEqual(TITLE_SECTION);
+      expect(TYPOGRAPHY_SCALE[5]).assertEqual(TITLE_SHEET);
     });
 
     // ------------------------------------------------------------------
@@ -112,12 +73,12 @@ export default function typographyScaleTest() {
     // Tier index
     // ------------------------------------------------------------------
     it('fontTierIndexMapsSmallestToZero', 0, () => {
-      expect(fontTierIndex(FONT_CAPTION)).assertEqual(0);
-      expect(fontTierIndex(FONT_CONTROL)).assertEqual(1);
-      expect(fontTierIndex(FONT_BODY_SM)).assertEqual(2);
-      expect(fontTierIndex(FONT_SECTION)).assertEqual(3);
-      expect(fontTierIndex(FONT_BODY)).assertEqual(4);
-      expect(fontTierIndex(FONT_TITLE)).assertEqual(5);
+      expect(fontTierIndex(BADGE)).assertEqual(0);
+      expect(fontTierIndex(CAPTION)).assertEqual(1);
+      expect(fontTierIndex(BODY)).assertEqual(2);
+      expect(fontTierIndex(TITLE_ROW)).assertEqual(3);
+      expect(fontTierIndex(TITLE_SECTION)).assertEqual(4);
+      expect(fontTierIndex(TITLE_SHEET)).assertEqual(5);
     });
 
     it('fontTierIndexIsMonotonic', 0, () => {
@@ -144,8 +105,8 @@ export default function typographyScaleTest() {
       expect(Math.floor(FONT_ICON)).assertEqual(FONT_ICON);
       // A glyph is not body copy, but it must stay within the display range
       // so it can never be an unreadable micro-glyph.
-      expect(FONT_ICON >= FONT_SECTION).assertTrue();
-      expect(FONT_ICON <= FONT_TITLE).assertTrue();
+      expect(FONT_ICON >= TITLE_ROW).assertTrue();
+      expect(FONT_ICON <= TITLE_SHEET).assertTrue();
     });
 
     // ------------------------------------------------------------------

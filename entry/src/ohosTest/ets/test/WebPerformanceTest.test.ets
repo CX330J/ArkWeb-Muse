@@ -17,8 +17,8 @@
  *  - Local progress-bar repaint coalescing: 0/100, regressions and >= 8 %
  *    steps only, with the parent publish boundaries untouched.
  *  - IME single-avoidance contract (Iteration 18B Exp. C): the ability sets
- *    KeyboardAvoidMode.RESIZE and ArkWeb follows the UIContext
- *    (RETURN_TO_UICONTEXT) instead of resizing its own viewport again.
+ *    KeyboardAvoidMode.NONE and ArkWeb resizes the content and visual
+ *    viewports using RESIZE_CONTENT, with no second system resize.
  *  - Startup-overlay retirement (Iteration 18B Exp. A): only FCP, page end
  *    and the local error page may hide it — never onPageVisible (the
  *    LoadingProgress teardown that preceded both VizCompositorTh SIGSEGVs).
@@ -100,7 +100,7 @@ import {
   shouldShowStartupLoading,
   initialStartupLoadState,
   WebStartupLoadState
-} from '../main/ets/web/WebLifecycle';
+} from '../../../main/ets/web/WebLifecycle';
 import {
   FRAME_BOOST_IDLE_MS,
   MuseNotifyBridge,
@@ -111,8 +111,8 @@ import {
   retiresStartupOverlay,
   shouldRunDeferredPostGatePrewarm,
   shouldUpdateProgressBar
-} from '../main/ets/web/MuseWebHost';
-import { APP_KEYBOARD_AVOID_MODE } from '../main/ets/entryability/EntryAbility';
+} from '../../../main/ets/web/MuseWebHost';
+import { APP_KEYBOARD_AVOID_MODE } from '../../../main/ets/entryability/EntryAbility';
 import {
   DisplaySync120HzBooster,
   FRAME_BOOST_FLING_MS,
@@ -123,7 +123,7 @@ import {
   TOUCH_KIND_UP,
   isFrameBoostReleaseTouch,
   shouldRearmFrameBoost
-} from '../main/ets/core/performance/FrameRateHelper';
+} from '../../../main/ets/core/performance/FrameRateHelper';
 import {
   CDN_PRECONNECT_DELAY_MS,
   FB_LEARNED_PRENCONNECT_MAX,
@@ -163,9 +163,9 @@ import {
   WEB_PERF_WINDOW_FLAG,
   buildDeferredEnhancementScripts,
   buildDefaultEnhancementScripts
-} from '../main/ets/web/WebEnhancementScripts';
-import { shouldStartProxyEarlyDuringInit } from '../main/ets/app/AppCoordinator';
-import { ProxyRuntimeState } from '../main/ets/contracts/ProxyContracts';
+} from '../../../main/ets/web/WebEnhancementScripts';
+import { shouldStartProxyEarlyDuringInit } from '../../../main/ets/app/AppCoordinator';
+import { ProxyRuntimeState } from '../../../main/ets/contracts/ProxyContracts';
 
 export default function webPerformanceTest() {
   describe('webPerformance', () => {
@@ -603,24 +603,15 @@ export default function webPerformanceTest() {
     // ---------- IME single-avoidance contract (Iteration 18B, Exp. C) ----------
 
     describe('imeSingleAvoidance', () => {
-      it('pinsResizePlusReturnToUIContext', 0, () => {
-        // EntryAbility must set the UIContext mode to RESIZE, not OFFSET:
-        // RESIZE keeps the page top below the status bar and lifts the bottom
-        // composer above the keyboard; OFFSET pushed chat text under the
-        // status-bar clock while the `+ Message` pill was still clipped.
-        expect(APP_KEYBOARD_AVOID_MODE).assertEqual(KeyboardAvoidMode.RESIZE);
-        expect(KeyboardAvoidMode.OFFSET).assertEqual(0);
-        expect(KeyboardAvoidMode.RESIZE).assertEqual(1);
-        // ArkWeb must do NO component-level avoidance and follow that single
-        // UIContext resize instead.
-        expect(WEB_KEYBOARD_AVOID_MODE).assertEqual(WebKeyboardAvoidMode.RETURN_TO_UICONTEXT);
-        expect(WebKeyboardAvoidMode.RETURN_TO_UICONTEXT).assertEqual(3);
+      it('pinsContentResizeToArkWeb', 0, () => {
+        expect(APP_KEYBOARD_AVOID_MODE).assertEqual(KeyboardAvoidMode.NONE);
+        expect(WEB_KEYBOARD_AVOID_MODE).assertEqual(WebKeyboardAvoidMode.RESIZE_CONTENT);
       });
 
-      it('neverDoubleAvoidsWithComponentLevelResize', 0, () => {
-        // RESIZE_CONTENT / RESIZE_VISUAL shrink the layout viewport on top of
-        // the UIContext RESIZE (double avoidance → composer jump).
-        expect(WEB_KEYBOARD_AVOID_MODE === WebKeyboardAvoidMode.RESIZE_CONTENT).assertFalse();
+      it('neverAppliesASecondKeyboardOffset', 0, () => {
+        expect(APP_KEYBOARD_AVOID_MODE === KeyboardAvoidMode.RESIZE).assertFalse();
+        expect(APP_KEYBOARD_AVOID_MODE === KeyboardAvoidMode.OFFSET).assertFalse();
+        expect(WEB_KEYBOARD_AVOID_MODE === WebKeyboardAvoidMode.RETURN_TO_UICONTEXT).assertFalse();
         expect(WEB_KEYBOARD_AVOID_MODE === WebKeyboardAvoidMode.RESIZE_VISUAL).assertFalse();
         expect(WEB_KEYBOARD_AVOID_MODE === WebKeyboardAvoidMode.OVERLAYS_CONTENT).assertFalse();
       });

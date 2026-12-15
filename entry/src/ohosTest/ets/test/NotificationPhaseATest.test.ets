@@ -40,11 +40,11 @@ import {
   sanitizeNotificationUrl,
   serializeNotificationRoute,
   titleUnreadMarker
-} from '../main/ets/core/notifications/NotificationModels';
+} from '../../../main/ets/core/notifications/NotificationModels';
 import {
   buildDefaultEnhancementScripts,
   WEB_NOTIFICATION_BRIDGE_JS
-} from '../main/ets/web/WebEnhancementScripts';
+} from '../../../main/ets/web/WebEnhancementScripts';
 import {
   applyDelaysToNodes,
   BATCH_PING_CONCURRENCY,
@@ -54,15 +54,15 @@ import {
   NotificationProfileResolution,
   resolveNotificationTargetProfile,
   runBoundedBatch
-} from '../main/ets/app/CoordinatorHelpers';
-import { PROBE_TIMEOUT_MS } from '../main/ets/proxy/core/ProxyConstants';
+} from '../../../main/ets/app/CoordinatorHelpers';
+import { PROBE_TIMEOUT_MS } from '../../../main/ets/proxy/core/ProxyConstants';
 import {
   ProxyNode,
   ProxySnapshot,
   RegionTier
-} from '../main/ets/contracts/ProxyContracts';
-import { ProxyManagerImpl } from '../main/ets/proxy/core/ProxyManager';
-import { MuseAccountProfile, MobileUsFingerprint } from '../main/ets/contracts/ProfileContracts';
+} from '../../../main/ets/contracts/ProxyContracts';
+import { ProxyManagerImpl } from '../../../main/ets/proxy/core/ProxyManager';
+import { MuseAccountProfile, MobileUsFingerprint } from '../../../main/ets/contracts/ProfileContracts';
 
 /** Structured payload emitted by the upgraded JS shim. */
 const STRUCTURED_JSON: string = '{"eventId":"evt-1","source":"websocket","profileId":"m1",'

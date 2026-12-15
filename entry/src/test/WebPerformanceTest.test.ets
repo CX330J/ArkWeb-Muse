@@ -17,8 +17,8 @@
  *  - Local progress-bar repaint coalescing: 0/100, regressions and >= 8 %
  *    steps only, with the parent publish boundaries untouched.
  *  - IME single-avoidance contract (Iteration 18B Exp. C): the ability sets
- *    KeyboardAvoidMode.RESIZE and ArkWeb follows the UIContext
- *    (RETURN_TO_UICONTEXT) instead of resizing its own viewport again.
+ *    KeyboardAvoidMode.NONE and ArkWeb resizes the content and visual
+ *    viewports using RESIZE_CONTENT, with no second system resize.
  *  - Startup-overlay retirement (Iteration 18B Exp. A): only FCP, page end
  *    and the local error page may hide it — never onPageVisible (the
  *    LoadingProgress teardown that preceded both VizCompositorTh SIGSEGVs).
@@ -603,24 +603,15 @@ export default function webPerformanceTest() {
     // ---------- IME single-avoidance contract (Iteration 18B, Exp. C) ----------
 
     describe('imeSingleAvoidance', () => {
-      it('pinsResizePlusReturnToUIContext', 0, () => {
-        // EntryAbility must set the UIContext mode to RESIZE, not OFFSET:
-        // RESIZE keeps the page top below the status bar and lifts the bottom
-        // composer above the keyboard; OFFSET pushed chat text under the
-        // status-bar clock while the `+ Message` pill was still clipped.
-        expect(APP_KEYBOARD_AVOID_MODE).assertEqual(KeyboardAvoidMode.RESIZE);
-        expect(KeyboardAvoidMode.OFFSET).assertEqual(0);
-        expect(KeyboardAvoidMode.RESIZE).assertEqual(1);
-        // ArkWeb must do NO component-level avoidance and follow that single
-        // UIContext resize instead.
-        expect(WEB_KEYBOARD_AVOID_MODE).assertEqual(WebKeyboardAvoidMode.RETURN_TO_UICONTEXT);
-        expect(WebKeyboardAvoidMode.RETURN_TO_UICONTEXT).assertEqual(3);
+      it('pinsContentResizeToArkWeb', 0, () => {
+        expect(APP_KEYBOARD_AVOID_MODE).assertEqual(KeyboardAvoidMode.NONE);
+        expect(WEB_KEYBOARD_AVOID_MODE).assertEqual(WebKeyboardAvoidMode.RESIZE_CONTENT);
       });
 
-      it('neverDoubleAvoidsWithComponentLevelResize', 0, () => {
-        // RESIZE_CONTENT / RESIZE_VISUAL shrink the layout viewport on top of
-        // the UIContext RESIZE (double avoidance → composer jump).
-        expect(WEB_KEYBOARD_AVOID_MODE === WebKeyboardAvoidMode.RESIZE_CONTENT).assertFalse();
+      it('neverAppliesASecondKeyboardOffset', 0, () => {
+        expect(APP_KEYBOARD_AVOID_MODE === KeyboardAvoidMode.RESIZE).assertFalse();
+        expect(APP_KEYBOARD_AVOID_MODE === KeyboardAvoidMode.OFFSET).assertFalse();
+        expect(WEB_KEYBOARD_AVOID_MODE === WebKeyboardAvoidMode.RETURN_TO_UICONTEXT).assertFalse();
         expect(WEB_KEYBOARD_AVOID_MODE === WebKeyboardAvoidMode.RESIZE_VISUAL).assertFalse();
         expect(WEB_KEYBOARD_AVOID_MODE === WebKeyboardAvoidMode.OVERLAYS_CONTENT).assertFalse();
       });

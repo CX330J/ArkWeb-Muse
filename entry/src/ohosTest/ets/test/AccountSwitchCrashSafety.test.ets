@@ -35,17 +35,17 @@ import {
   sanitizeVaultPayload,
   WebSandboxOps,
   FormattedCookie
-} from '../main/ets/profiles/SessionIsolator';
+} from '../../../main/ets/profiles/SessionIsolator';
 import {
   isControllerCallable
-} from '../main/ets/web/WebLifecycle';
+} from '../../../main/ets/web/WebLifecycle';
 import {
   ACCOUNT_INTENT_DEDUPE_MS,
   accountCardKey,
   isSwitchStageActive,
   shouldAcceptAccountIntent
-} from '../main/ets/ui/accounts/AccountTabView';
-import { accountMetaText, isHexColor } from '../main/ets/ui/accounts/AccountCard';
+} from '../../../main/ets/ui/accounts/AccountTabView';
+import { accountMetaText, isHexColor } from '../../../main/ets/ui/accounts/AccountCard';
 import {
   CookieRecord,
   IProfileRepository,
@@ -57,8 +57,8 @@ import {
   StorageSnapshot,
   SwitchProgressStage,
   UsTimezoneId
-} from '../main/ets/contracts/ProfileContracts';
-import { ILogger } from '../main/ets/contracts/CoreContracts';
+} from '../../../main/ets/contracts/ProfileContracts';
+import { ILogger } from '../../../main/ets/contracts/CoreContracts';
 
 // ---------------------------------------------------------------------------
 // Fixtures
