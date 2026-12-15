@@ -53,7 +53,10 @@ const methods = names.map(name => {
   return found.getText(ast);
 });
 const sandbox = { module: { exports: {} }, Promise, Date, Map, TAG: 'fixture',
-  CoreServices: { logger: log }, BackgroundKeeper, ProxyRuntimeState, AppStorage: { get() {} },
+  CoreServices: { logger: log }, BackgroundKeeper, ProxyRuntimeState, AppStorage: {
+    get() {},
+    setOrCreate(key, value) { assert.equal(key, 'PILL_FADE_KEY'); assert.equal(typeof value, 'string'); }
+  },
   STAGE_STARTED_AT_MS: 'stage', resolveStartupAnchorMs: () => 0,
   parseNotificationRoute: require(path.join(root, 'core/notifications/NotificationModels.ets')).parseNotificationRoute,
   NOTIFICATION_ROUTE_RETRY_DELAYS_MS: [16, 64, 128, 256, 512, 1000], setTimeout,
@@ -183,7 +186,7 @@ async function test(name, run) { await run(); checks++; console.log('PASS ' + na
     sandbox.ProfileRepository = class {}; sandbox.SessionIsolator = class {};
     sandbox.ProxySettingsStore = class {}; sandbox.ColdStartBranchOutcome = class { error = null; };
     for (const name of ['UPDATE_DISMISSED_TAG', 'UPDATE_LAST_CHECKED_AT', 'EDGE_PILL_SIDE',
-      'EDGE_PILL_Y_RATIO', 'BLANKLESS_CACHE_CAPACITY_MB']) sandbox[name] = name;
+      'EDGE_PILL_Y_RATIO', 'PILL_FADE_KEY', 'BLANKLESS_CACHE_CAPACITY_MB']) sandbox[name] = name;
     Coordinator.settleColdStartBranch = async branch => { await branch; };
     value.cloudPush.configure = () => {}; value.loadLastExitMemory = () => {};
     value.readInstalledVersionName = () => '1.0.0'; value.clampEdgePillYRatio = ratio => ratio;

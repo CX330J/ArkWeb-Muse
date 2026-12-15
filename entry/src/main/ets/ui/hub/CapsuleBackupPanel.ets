@@ -1,3 +1,4 @@
+import { PillFadeCard } from './PillFadeCard';
 import { DropdownIndicator } from '../proxy/ProxyUiWidgets';
 import { curves } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
@@ -506,6 +507,7 @@ export struct CapsuleBackupPanel {
 
       Scroll() {
         Column({ space: CARD_GAP }) {
+          PillFadeCard({ isDark: this.isDark })
           this.backupRow()
           if (this.legacyArchive.length > 0) {
             this.legacyUnlock()

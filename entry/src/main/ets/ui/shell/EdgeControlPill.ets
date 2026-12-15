@@ -27,6 +27,9 @@
  * intrusive while still communicating proxy health at a glance.
  */
 import { curves } from '@kit.ArkUI';
+import {
+  PILL_FADE_KEY, PillFadeOptions, pillFadeOptions, readPillFade, pillOpacityFor
+} from '../../core/storage/PillFadeSettings';
 import { DisplaySync120HzBooster, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 import { IME_HEIGHT_VP } from '../../core/constants/StorageKeys';
 import { ProxyMode, ProxyRuntimeState } from '../../contracts/ProxyContracts';
@@ -541,13 +544,19 @@ export struct EdgeControlPill {
   @State private dockSide: string = PILL_SIDE_RIGHT;
   /** Live horizontal drag offset from the docked edge (vp). */
   @State private dragDxVp: number = 0;
-  @State private dragging: boolean = false;
+  @State @Watch('syncPillFade') private dragging: boolean = false;
   /** False = 34vp ringed-badge handle, true = content-hugging summary pill. */
-  @State private expanded: boolean = false;
+  @State @Watch('syncPillFade') private expanded: boolean = false;
 
   private dragStartTopVp: number = 120;
   private dragStartSide: string = PILL_SIDE_RIGHT;
   private autoCollapseTimer: number = -1;
+  @StorageProp(PILL_FADE_KEY) @Watch('onPillFadeChanged') private fadeRaw: string = '';
+  @State private pillOpacity: number = 1;
+  private fadeOptions: PillFadeOptions = pillFadeOptions();
+  private touching: boolean = false;
+  private fadeTimer: number = -1;
+  private fadeRevision: number = 0;
   private lifecycleEpoch: number = 0;
   private disposed: boolean = false;
   private imeFrameBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
@@ -556,9 +565,12 @@ export struct EdgeControlPill {
     this.disposed = false;
     this.lifecycleEpoch += 1;
     this.restorePersistedPosition();
+    this.touching = false;
+    this.onPillFadeChanged();
   }
 
   aboutToDisappear(): void {
+    this.cancelPillFade();
     this.clearAutoCollapse();
     this.disposed = true;
     this.lifecycleEpoch += 1;
@@ -736,6 +748,54 @@ export struct EdgeControlPill {
       return this.palette().bgElevated;
     }
     return this.palette().bgCard;
+  }
+
+  private cancelPillFade(): void {
+    this.fadeRevision++;
+    if (this.fadeTimer !== -1) {
+      clearTimeout(this.fadeTimer);
+      this.fadeTimer = -1;
+    }
+  }
+
+  private onPillFadeChanged(): void {
+    if (this.disposed) { return; }
+    this.fadeOptions = readPillFade(this.fadeRaw);
+    this.syncPillFade();
+  }
+
+  private onPillTouch(event: TouchEvent): void {
+    if (this.disposed || event.type === TouchType.Move) { return; }
+    // Up may still carry the released point. Do not keep the handle awake for other screen touches.
+    const down: boolean = event.type === TouchType.Down;
+    if (this.touching !== down) {
+      this.touching = down;
+      this.syncPillFade();
+    }
+  }
+
+  private syncPillFade(): void {
+    this.cancelPillFade();
+    if (this.disposed) { return; }
+    const active: boolean = this.touching || this.dragging || this.expanded;
+    const fade: PillFadeOptions = this.fadeOptions;
+    const next: number = pillOpacityFor(fade, active, false);
+    if (next !== this.pillOpacity) { this.pillOpacity = next; }
+    if (active || !fade.enabled || fade.idle === fade.docked) { return; }
+    const epoch: number = this.lifecycleEpoch;
+    const revision: number = this.fadeRevision;
+    this.fadeTimer = setTimeout((): void => {
+      if (this.disposed || epoch !== this.lifecycleEpoch || revision !== this.fadeRevision) { return; }
+      this.fadeTimer = -1;
+      if (this.touching || this.dragging || this.expanded) { return; }
+      const idle: number = pillOpacityFor(fade, false, true);
+      this.getUIContext().animateTo({
+        duration: PILL_ANIM_MS, curve: Curve.EaseOut, expectedFrameRateRange: FRAME_RATE_120HZ
+      }, (): void => {
+        if (this.disposed || epoch !== this.lifecycleEpoch || revision !== this.fadeRevision) { return; }
+        if (this.pillOpacity !== idle) { this.pillOpacity = idle; }
+      });
+    }, fade.seconds * 1000);
   }
 
   private clearAutoCollapse(): void {
@@ -1014,6 +1074,8 @@ export struct EdgeControlPill {
     .position(this.dockPosition())
     .markAnchor(this.dockAnchor())
     .translate({ x: this.dragDxVp, y: 0 })
+    .opacity(this.pillOpacity)
+    .onTouch((event: TouchEvent) => { this.onPillTouch(event); })
     // Immediate press feedback confirms the tap before the expand animation
     // settles, reducing perceived input latency on the floating control.
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
