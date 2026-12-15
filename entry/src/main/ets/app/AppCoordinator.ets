@@ -5065,8 +5065,11 @@ export class AppCoordinator {
    * the kernel through the serialized lifecycle queue.
    */
   async saveChainConfig(config: ChainAdvancedConfig, newPlainSecret: string): Promise<void> {
-    const settings: ProxySettingsStore | null = this.settings;
-    if (settings === null) {
+    if (this.disposed) { return; }
+    if (this.settings === null) {
+      this.chainError = '保存失败：链式配置存储尚未就绪，请重试';
+      this.toast(this.chainError);
+      this.publish();
       return;
     }
     const next: ChainAdvancedConfig = this.cloneChainConfig(config);
@@ -5117,12 +5120,19 @@ export class AppCoordinator {
   }
 
   /** One serialized chain-config persist + mode-switch + kernel-apply pass. */
-  private async runChainConfigTransition(next: ChainAdvancedConfig,
+  private async runChainConfigTransition(draft: ChainAdvancedConfig,
     newPlainSecret: string, seq: number): Promise<ChainConfigTransitionOutcome> {
     const settings: ProxySettingsStore | null = this.settings;
-    if (settings === null || this.disposed) {
+    if (this.disposed) {
       return { result: proxyTransitionDone(), notice: '' };
     }
+    if (settings === null) {
+      const message: string = '保存失败：链式配置存储尚未就绪，请重试';
+      return { result: proxyTransitionFailed(message), notice: message };
+    }
+    // Encrypt a private copy. A failed flush or a later edit must leave
+    // the visible, retryable draft intact.
+    const next: ChainAdvancedConfig = this.cloneChainConfig(draft);
     // Capture the kernel baseline BEFORE persisting: a manager-internal boot
     // that reaches RUNNING during the disk write must not retroactively make
     // this save look like a no-op (that would leave the old config live).
@@ -5164,7 +5174,9 @@ export class AppCoordinator {
       return { result: proxyTransitionFailed(message), notice: message };
     }
     if (this.chainSaveObsolete(seq)) { return { result: proxyTransitionDone(), notice: '' }; }
-    this.chainConfig = next;
+    if (this.chainConfig === draft) {
+      this.chainConfig = this.cloneChainConfig(next);
+    }
     try {
       return await this.applySavedChain(next, seq, JSON.stringify(next) === appliedSignatureBefore);
     } catch (err) {

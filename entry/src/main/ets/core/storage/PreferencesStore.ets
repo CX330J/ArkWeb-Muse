@@ -3,10 +3,10 @@
  *
  * Implements `IPreferencesStore` from the locked Phase 0 contracts using
  * `@kit.ArkData` preferences (`getPreferencesSync`, API 26 signature
- * verified). Every write updates the in-memory instance synchronously and
- * flushes to disk asynchronously (fire-and-forget, failures logged).
+ * verified). Durable edits expose the previous value until disk acknowledges
+ * the write. Ordinary preference edits retain the shared flush pump.
  *
- * Before `init(context)` completes, every accessor is a safe no-op that
+ * Before `init(context)` completes, non-durable access is a safe no-op that
  * logs a warning and returns the caller's fallback — it must never crash.
  */
 import { preferences } from '@kit.ArkData';
@@ -20,6 +20,11 @@ const TAG: string = 'PrefsStore';
 
 /** Preferences file name (appears as `arkweb_muse_prefs` under app data). */
 export const PREFS_FILE_NAME: string = 'arkweb_muse_prefs';
+
+interface DurableStringWrite {
+  previous: string | null;
+  flushed: Promise<number>;
+}
 
 /**
  * Key-value persistent store facade over the preferences module.
@@ -37,6 +42,7 @@ export class PreferencesStore implements IPreferencesStore {
    */
   private flushInFlight: Promise<number> | null = null;
   private writeRevision: number = 0;
+  private readonly durableWrites: Map<string, DurableStringWrite> = new Map();
 
   /**
    * Idempotent async init. Accepts the broad `common.Context` contract type
@@ -73,13 +79,38 @@ export class PreferencesStore implements IPreferencesStore {
 
   /** Critical state transitions must observe write/flush failures. */
   async putStringDurable(key: string, value: string): Promise<void> {
-    const store: preferences.Preferences = this.requireReadyStore();
+    const store: preferences.Preferences | null = this.store;
+    if (store === null) { throw new Error('存储尚未就绪，已中止操作，请重试'); }
+    let pending: DurableStringWrite | undefined = this.durableWrites.get(key);
+    while (pending !== undefined) {
+      await pending.flushed;
+      pending = this.durableWrites.get(key);
+    }
     try {
+      // ArkData returns the fallback when its type differs from the stored
+      // value. Keep an explicitly saved empty string distinct from a miss.
+      const prior: preferences.ValueType | undefined = store.getSync?.(key, '');
+      const previous: string | null = typeof prior === 'string' &&
+        (prior.length > 0 || store.hasSync?.(key) === true) ? prior : null;
       store.putSync(key, value);
-      await this.flushDurable();
+      const write: DurableStringWrite = { previous: previous, flushed: this.scheduleFlush() };
+      const revision: number = this.writeRevision;
+      this.durableWrites.set(key, write);
+      if ((await write.flushed) < revision) {
+        // ArkData retains failed writes in memory. A later unrelated flush
+        // must not silently commit the rejected draft.
+        if (previous === null) {
+          store.deleteSync(key);
+        } else {
+          store.putSync(key, previous);
+        }
+        throw new Error('Preferences flush failed');
+      }
     } catch (err) {
       appLogger.error(TAG, 'durable string write failed; key=' + key);
       throw new Error('关键状态保存失败，已中止操作，请重试');
+    } finally {
+      this.durableWrites.delete(key);
     }
   }
 
@@ -102,6 +133,10 @@ export class PreferencesStore implements IPreferencesStore {
   }
 
   getString(key: string, fallback: string): string {
+    const pending: DurableStringWrite | undefined = this.durableWrites.get(key);
+    if (pending !== undefined) {
+      return pending.previous !== null ? pending.previous : fallback;
+    }
     const store: preferences.Preferences | null = this.store;
     if (store === null) {
       this.warnNotReady('getString', key);
