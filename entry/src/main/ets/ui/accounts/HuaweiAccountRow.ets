@@ -4,9 +4,10 @@ import { CoreServices } from '../../core/CoreServices';
 import {
   authorizeHuaweiAccount, hasHuaweiAuthorizationHistory, supportsHuaweiAccount
 } from '../../core/notifications/HuaweiAccountService';
+import { ProxyUiColors } from '../proxy/ProxyUiModels';
 import {
-  FONT_BODY_SM, FONT_CAPTION, FONT_CONTROL, Palette, RADIUS_MD, SPACE_MD, SPACE_SM,
-  WEIGHT_MEDIUM, getPalette
+  BUTTON_COMPACT, BUTTON_COMPACT_HEIGHT, BUTTON_COMPACT_RADIUS, CARD_BORDER, CARD_PADDING,
+  CARD_RADIUS, COMPACT_INSETS, FONT_ICON, Palette, SPACE_SM, TITLE_ROW, WEIGHT_MEDIUM, getPalette
 } from '../theme/DesignTokens';
 
 @Component
@@ -87,16 +88,25 @@ export struct HuaweiAccountRow {
     Button({ type: ButtonType.Normal, stateEffect: true }) {
       Row({ space: SPACE_SM }) {
         Text('华为帐号')
-          .fontSize(FONT_BODY_SM)
+          .fontSize(TITLE_ROW)
           .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textPrimary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
         Text(this.actionLabel())
-          .fontSize(FONT_CONTROL)
-          .fontColor(this.supported && !this.authorized ? this.palette().accent : this.palette().textSecondary)
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.supported && !this.authorized ? ProxyUiColors.primary(this.isDark) : this.palette().textSecondary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .textAlign(TextAlign.Center)
         if (!this.authorized) {
           SymbolGlyph($r('sys.symbol.chevron_right'))
-            .fontSize(FONT_CAPTION)
+            .fontSize(FONT_ICON)
             .fontColor([this.palette().textTertiary])
         }
       }
@@ -104,9 +114,10 @@ export struct HuaweiAccountRow {
     }
     .width('100%')
     .height(52)
-    .padding({ left: SPACE_MD, right: SPACE_MD })
+    .padding({ left: CARD_PADDING, right: CARD_PADDING })
     .backgroundColor(this.palette().bgCard)
-    .borderRadius(RADIUS_MD)
+    .border({ width: CARD_BORDER, color: this.palette().border })
+    .borderRadius(CARD_RADIUS)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     .enabled(this.supported && !this.busy)
     .accessibilityText('华为帐号 ' + this.actionLabel())

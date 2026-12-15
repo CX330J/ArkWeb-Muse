@@ -2,7 +2,7 @@
  * NetworkAutomationCard.ets — Wi-Fi SSID & cellular network automation card
  * for Tab 2.
  *
- * Collapsed: ONE ~40vp horizontal row — `网络切换` title, a live pill
+ * Collapsed: one horizontal row — `网络切换` title, a live pill
  * (`Wi-Fi → 链式` / `蜂窝 → 链式` / `已关闭` / `已手动覆盖`), the guarded
  * master toggle and a `规则 ▾` chevron. No second header row, no wasted
  * vertical margin. Expanded: base transport rules (cellular / Wi-Fi / offline), each
@@ -36,7 +36,35 @@ import {
   touchBandHeight,
   touchBandOffsetY
 } from './ProxyUiWidgets';
-import { FONT_CAPTION } from '../theme/DesignTokens';
+import {
+  SPACE_XS,
+  SPACE_MD,
+  CARD_RADIUS,
+  CARD_BORDER,
+  CARD_PADDING,
+  CONTROL_RADIUS,
+  FIELD_HEIGHT,
+  FIELD_PLACEHOLDER,
+  SEGMENT_BAR_HEIGHT,
+  SEGMENT_LABEL,
+  TITLE_SECTION,
+  TITLE_ROW,
+  BODY,
+  BUTTON_PRIMARY,
+  BUTTON_COMPACT,
+  CAPTION,
+  BADGE,
+  FONT_ICON,
+  BUTTON_PRIMARY_HEIGHT,
+  BUTTON_PRIMARY_RADIUS,
+  BUTTON_COMPACT_HEIGHT,
+  BUTTON_COMPACT_RADIUS,
+  PRIMARY_INSETS,
+  COMPACT_INSETS,
+  WEIGHT_REGULAR,
+  WEIGHT_MEDIUM,
+  WEIGHT_SEMI
+} from '../theme/DesignTokens';
 import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 
 /** The four automation actions as compact single-row segments. */
@@ -444,8 +472,8 @@ export struct NetworkAutomationCard {
   ssidRuleRow(rule: UiWifiSsidRule) {
     Row({ space: 6 }) {
       Text(rule.pattern)
-        .fontSize(13)
-        .fontWeight(FontWeight.Medium)
+        .fontSize(TITLE_ROW)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(rule.enabled ? ProxyUiColors.text(this.darkMode)
           : ProxyUiColors.textTertiary(this.darkMode))
         .maxLines(1)
@@ -453,18 +481,17 @@ export struct NetworkAutomationCard {
         .layoutWeight(1)
         .accessibilityText('编辑规则 ' + rule.pattern)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-        // The 13fp label is compact; its tap band reaches 36vp.
         .responseRegion({
           x: 0,
-          y: touchBandOffsetY(18),
+          y: touchBandOffsetY(20),
           width: '100%',
-          height: touchBandHeight(18)
+          height: touchBandHeight(20)
         })
         .onClick(() => this.beginEditRule(rule))
 
       Text(this.compactActionLabel(rule.action))
-        .fontSize(11)
-        .fontWeight(FontWeight.Medium)
+        .fontSize(BADGE)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.actionColorFor(rule.action, this.darkMode))
         .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
         .borderRadius(8)
@@ -491,20 +518,21 @@ export struct NetworkAutomationCard {
         })
 
       Text('✕')
-        .fontSize(13)
+        .fontSize(FONT_ICON)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(ProxyUiColors.danger(this.darkMode))
-        .width(28)
-        .height(28)
+        .width(BUTTON_COMPACT_HEIGHT)
+        .height(BUTTON_COMPACT_HEIGHT)
         .textAlign(TextAlign.Center)
-        .responseRegion({ x: -8, y: -6, width: 44, height: 40 })
+        .responseRegion({ x: -6, y: -4, width: 44, height: 40 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .accessibilityText('删除规则 ' + rule.pattern)
         .onClick(() => this.confirmDeleteRule(rule))
     }
     .width('100%')
-    .height(40)
-    .padding({ left: 10, right: 4 })
-    .borderRadius(10)
+    .height(FIELD_HEIGHT)
+    .padding({ left: SPACE_MD, right: SPACE_XS })
+    .borderRadius(CONTROL_RADIUS)
     .backgroundColor(ProxyUiColors.field(this.darkMode))
     .alignItems(VerticalAlign.Center)
   }
@@ -513,16 +541,20 @@ export struct NetworkAutomationCard {
   ruleForm() {
     Column({ space: 8 }) {
       Text(this.editingRuleId.length > 0 ? '编辑 Wi-Fi 规则' : '新建 Wi-Fi 规则')
-        .fontSize(12)
-        .fontWeight(FontWeight.Medium)
+        .fontSize(TITLE_SECTION)
+        .fontWeight(WEIGHT_SEMI)
         .fontColor(ProxyUiColors.text(this.darkMode))
 
       TextInput({ placeholder: 'Wi-Fi 名称或通配符', text: this.formPattern })
-        .fontSize(13)
-        .height(38)
+        .fontSize(BODY)
+        .fontWeight(WEIGHT_REGULAR)
         .backgroundColor(ProxyUiColors.bg(this.darkMode))
         .fontColor(ProxyUiColors.text(this.darkMode))
-        .borderRadius(10)
+        .borderRadius(CONTROL_RADIUS)
+        .height(FIELD_HEIGHT)
+        .padding({ left: SPACE_MD, right: SPACE_MD })
+        .placeholderFont(FIELD_PLACEHOLDER)
+        .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
         .accessibilityText('Wi-Fi 名称或通配符')
         .onChange((value: string) => {
           if (this.formPattern !== value) {
@@ -531,13 +563,14 @@ export struct NetworkAutomationCard {
         })
 
       Text('匹配方式')
-        .fontSize(11)
+        .fontSize(TITLE_ROW)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(ProxyUiColors.textSecondary(this.darkMode))
       SegmentedBar({
         options: MATCH_SEGMENTS,
         selectedValue: this.formMatchMode,
-        barHeight: 34,
-        segmentFontSize: 12,
+        barHeight: SEGMENT_BAR_HEIGHT,
+        segmentFontSize: SEGMENT_LABEL,
         onSelect: (value: string) => {
           const nextMode: UiSsidMatchMode = toMatchMode(value);
           if (this.formMatchMode !== nextMode) {
@@ -547,13 +580,14 @@ export struct NetworkAutomationCard {
       })
 
       Text('命中后执行')
-        .fontSize(11)
+        .fontSize(TITLE_ROW)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(ProxyUiColors.textSecondary(this.darkMode))
       SegmentedBar({
         options: ACTION_SEGMENTS,
         selectedValue: this.formAction,
-        barHeight: 34,
-        segmentFontSize: 12,
+        barHeight: SEGMENT_BAR_HEIGHT,
+        segmentFontSize: SEGMENT_LABEL,
         onSelect: (value: string) => {
           const nextAction: UiNetworkAutoAction = toAutoAction(value);
           if (this.formAction !== nextAction) {
@@ -563,11 +597,15 @@ export struct NetworkAutomationCard {
       })
 
       TextInput({ placeholder: '备注（可选）', text: this.formNote })
-        .fontSize(13)
-        .height(36)
+        .fontSize(BODY)
+        .fontWeight(WEIGHT_REGULAR)
         .backgroundColor(ProxyUiColors.bg(this.darkMode))
         .fontColor(ProxyUiColors.text(this.darkMode))
-        .borderRadius(10)
+        .borderRadius(CONTROL_RADIUS)
+        .height(FIELD_HEIGHT)
+        .padding({ left: SPACE_MD, right: SPACE_MD })
+        .placeholderFont(FIELD_PLACEHOLDER)
+        .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
         .accessibilityText('规则备注')
         .onChange((value: string) => {
           if (this.formNote !== value) {
@@ -577,28 +615,34 @@ export struct NetworkAutomationCard {
 
       if (this.formError.length > 0) {
         Text(this.formError)
-          .fontSize(11)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.danger(this.darkMode))
       }
 
       Row({ space: 8 }) {
-        Button('取消')
-          .fontSize(12)
+        Button('取消', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_PRIMARY)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
-          .borderRadius(8)
-          .height(36)
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .layoutWeight(1)
           .accessibilityText('取消编辑 Wi-Fi 规则')
           .onClick(() => this.closeForm())
-        Button(this.editingRuleId.length > 0 ? '保存修改' : '保存规则')
-          .fontSize(12)
-          .fontWeight(FontWeight.Medium)
+        Button(this.editingRuleId.length > 0 ? '保存修改' : '保存规则', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_PRIMARY)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(readableForegroundOn(ProxyUiColors.chipSelected(this.darkMode)))
           .backgroundColor(ProxyUiColors.chipSelected(this.darkMode))
-          .borderRadius(8)
-          .height(36)
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .layoutWeight(2)
           .accessibilityText(this.editingRuleId.length > 0 ? '保存修改的 Wi-Fi 规则' : '保存新 Wi-Fi 规则')
@@ -607,8 +651,8 @@ export struct NetworkAutomationCard {
       .width('100%')
     }
     .width('100%')
-    .padding(10)
-    .borderRadius(10)
+    .padding(CARD_PADDING)
+    .borderRadius(CONTROL_RADIUS)
     .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
     .transition(TransitionEffect.OPACITY.animation({
       duration: FORM_ANIM_MS,
@@ -623,34 +667,33 @@ export struct NetworkAutomationCard {
       // title · live pill · master toggle · 规则 ▾ / 收起 ▴
       Row({ space: 8 }) {
         Text('网络切换')
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
+          .fontSize(TITLE_SECTION)
+          .fontWeight(WEIGHT_SEMI)
           .fontColor(ProxyUiColors.text(this.darkMode))
           .maxLines(1)
 
-        Text(this.compactPillText())
-          .fontSize(11)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.isManualOverrideSuppressed()
-            ? this.overridePillInkColor()
-            : (this.state.enabled
-              ? (this.currentEnv.online ? this.pillInkColor()
-                : ProxyUiColors.textSecondary(this.darkMode))
-              : ProxyUiColors.textTertiary(this.darkMode)))
-          .backgroundColor(this.pillSurfaceColor())
-          .borderRadius(8)
-          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          // A long SSID never starves the toggle / chevron of room.
-          .constraintSize({ maxWidth: '46%' })
-          .accessibilityText('网络切换状态 ' + this.compactPillText())
-
-        Blank()
+        // Let long SSIDs yield space to the switch and rules action.
+        Row() {
+          Text(this.compactPillText())
+            .fontSize(BADGE)
+            .fontWeight(WEIGHT_MEDIUM)
+            .fontColor(this.isManualOverrideSuppressed()
+              ? this.overridePillInkColor()
+              : (this.state.enabled
+                ? (this.currentEnv.online ? this.pillInkColor()
+                  : ProxyUiColors.textSecondary(this.darkMode))
+                : ProxyUiColors.textTertiary(this.darkMode)))
+            .backgroundColor(this.pillSurfaceColor())
+            .borderRadius(8)
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .accessibilityText('网络切换状态 ' + this.compactPillText())
+        }
+        .layoutWeight(1)
 
         Toggle({ type: ToggleType.Switch, isOn: this.state.enabled })
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-          // The header row stays ~40vp; the switch tap band reaches 36vp.
           .responseRegion({
             x: 0,
             y: touchBandOffsetY(TOGGLE_VISUAL_HEIGHT),
@@ -667,18 +710,22 @@ export struct NetworkAutomationCard {
           })
 
         Text(this.expanded ? '收起 ▴' : '规则 ▾')
-          .fontSize(12)
-          .fontWeight(FontWeight.Medium)
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.primary(this.darkMode))
           .maxLines(1)
-          .padding({ left: 6, right: 2, top: 4, bottom: 4 })
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .textAlign(TextAlign.Center)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           // The chevron visual is compact; its tap band reaches 36vp.
           .responseRegion({
             x: 0,
-            y: touchBandOffsetY(25),
+            y: touchBandOffsetY(BUTTON_COMPACT_HEIGHT),
             width: '100%',
-            height: touchBandHeight(25)
+            height: touchBandHeight(BUTTON_COMPACT_HEIGHT)
           })
           .onClick(() => {
             const epoch: number = this.lifecycleEpoch;
@@ -694,7 +741,7 @@ export struct NetworkAutomationCard {
           .accessibilityText(this.expanded ? '收起网络自动切换设置' : '展开网络自动切换规则')
       }
       .width('100%')
-      .constraintSize({ minHeight: 24 })
+      .constraintSize({ minHeight: BUTTON_COMPACT_HEIGHT })
       .alignItems(VerticalAlign.Center)
 
       if (this.expanded) {
@@ -704,7 +751,8 @@ export struct NetworkAutomationCard {
           // is the direct answer to "why did my Wi-Fi rule not apply?".
           if (this.state.lastDecisionText.length > 0) {
             Text(this.state.lastDecisionText)
-              .fontSize(FONT_CAPTION)
+              .fontSize(CAPTION)
+              .fontWeight(WEIGHT_REGULAR)
               .fontColor(this.isManualOverrideSuppressed()
                 ? ProxyUiColors.warn(this.darkMode)
                 : ProxyUiColors.textTertiary(this.darkMode))
@@ -716,13 +764,13 @@ export struct NetworkAutomationCard {
 
           Divider()
             .color(ProxyUiColors.divider(this.darkMode))
-            .strokeWidth(0.5)
+            .strokeWidth(CARD_BORDER)
 
           // ---- Base transport rules (inline for direct state reactivity) ----
           Row({ space: 8 }) {
             Text('蜂窝网络')
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
+              .fontSize(TITLE_ROW)
+              .fontWeight(WEIGHT_MEDIUM)
               .fontColor(ProxyUiColors.textSecondary(this.darkMode))
               .width(70)
               .maxLines(1)
@@ -731,8 +779,8 @@ export struct NetworkAutomationCard {
               SegmentedBar({
                 options: ACTION_SEGMENTS,
                 selectedValue: this.state.cellularAction,
-                barHeight: 34,
-                segmentFontSize: 12,
+                barHeight: SEGMENT_BAR_HEIGHT,
+                segmentFontSize: SEGMENT_LABEL,
                 onSelect: (value: string) => {
                   this.onBaseActionChange('cellular', toAutoAction(value));
                 }
@@ -746,12 +794,12 @@ export struct NetworkAutomationCard {
 
           Divider()
             .color(ProxyUiColors.divider(this.darkMode))
-            .strokeWidth(0.5)
+            .strokeWidth(CARD_BORDER)
 
           Row({ space: 8 }) {
             Text('Wi-Fi')
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
+              .fontSize(TITLE_ROW)
+              .fontWeight(WEIGHT_MEDIUM)
               .fontColor(ProxyUiColors.textSecondary(this.darkMode))
               .width(70)
               .maxLines(1)
@@ -760,8 +808,8 @@ export struct NetworkAutomationCard {
               SegmentedBar({
                 options: ACTION_SEGMENTS,
                 selectedValue: this.state.defaultWifiAction,
-                barHeight: 34,
-                segmentFontSize: 12,
+                barHeight: SEGMENT_BAR_HEIGHT,
+                segmentFontSize: SEGMENT_LABEL,
                 onSelect: (value: string) => {
                   this.onBaseActionChange('wifi', toAutoAction(value));
                 }
@@ -775,12 +823,12 @@ export struct NetworkAutomationCard {
 
           Divider()
             .color(ProxyUiColors.divider(this.darkMode))
-            .strokeWidth(0.5)
+            .strokeWidth(CARD_BORDER)
 
           Row({ space: 8 }) {
             Text('离线')
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
+              .fontSize(TITLE_ROW)
+              .fontWeight(WEIGHT_MEDIUM)
               .fontColor(ProxyUiColors.textSecondary(this.darkMode))
               .width(70)
               .maxLines(1)
@@ -789,8 +837,8 @@ export struct NetworkAutomationCard {
               SegmentedBar({
                 options: ACTION_SEGMENTS,
                 selectedValue: this.state.offlineAction,
-                barHeight: 34,
-                segmentFontSize: 12,
+                barHeight: SEGMENT_BAR_HEIGHT,
+                segmentFontSize: SEGMENT_LABEL,
                 onSelect: (value: string) => {
                   this.onBaseActionChange('offline', toAutoAction(value));
                 }
@@ -804,59 +852,69 @@ export struct NetworkAutomationCard {
 
           Divider()
             .color(ProxyUiColors.divider(this.darkMode))
-            .strokeWidth(0.5)
+            .strokeWidth(CARD_BORDER)
 
           // ---- Wi-Fi rules -------------------------------------------------
           Row({ space: 8 }) {
             Text('Wi-Fi 规则')
-              .fontSize(13)
-              .fontWeight(600)
+              .fontSize(TITLE_SECTION)
+              .fontWeight(WEIGHT_SEMI)
               .fontColor(ProxyUiColors.text(this.darkMode))
               .layoutWeight(1)
             if (this.isOnWifi()) {
               Text('+ 自定义规则')
-                .fontSize(11)
+                .fontSize(BUTTON_COMPACT)
+                .fontWeight(WEIGHT_MEDIUM)
                 .fontColor(ProxyUiColors.primary(this.darkMode))
-                .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+                .height(BUTTON_COMPACT_HEIGHT)
+                .borderRadius(BUTTON_COMPACT_RADIUS)
+                .padding(COMPACT_INSETS)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .textAlign(TextAlign.Center)
                 .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-                // Compact caption link; its tap band reaches 36vp.
                 .responseRegion({
                   x: 0,
-                  y: touchBandOffsetY(23),
+                  y: touchBandOffsetY(BUTTON_COMPACT_HEIGHT),
                   width: '100%',
-                  height: touchBandHeight(23)
+                  height: touchBandHeight(BUTTON_COMPACT_HEIGHT)
                 })
                 .onClick(() => this.beginAddRule())
                 .accessibilityText('自定义 Wi-Fi 规则')
             }
             Text(this.state.ssidRules.length.toString() + ' 条')
-              .fontSize(11)
+              .fontSize(CAPTION)
+              .fontWeight(WEIGHT_REGULAR)
               .fontColor(ProxyUiColors.textTertiary(this.darkMode))
           }
           .width('100%')
 
           // 1-tap shortcut when currently on Wi-Fi
           if (this.isOnWifi()) {
-            Button('+ 添加当前 Wi-Fi')
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
+            Button('+ 添加当前 Wi-Fi', { type: ButtonType.Normal })
+              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+              .fontSize(BUTTON_PRIMARY)
+              .fontWeight(WEIGHT_MEDIUM)
               .fontColor(ProxyUiColors.primary(this.darkMode))
               .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-              .borderRadius(8)
-              .height(36)
               .width('100%')
+              .height(BUTTON_PRIMARY_HEIGHT)
+              .borderRadius(BUTTON_PRIMARY_RADIUS)
+              .padding(PRIMARY_INSETS)
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .accessibilityText('添加当前 Wi-Fi 为直连规则')
               .onClick(() => this.addCurrentWifiRule())
           } else {
-            Button('+ 新建 Wi-Fi 规则')
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
+            Button('+ 新建 Wi-Fi 规则', { type: ButtonType.Normal })
+              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+              .fontSize(BUTTON_PRIMARY)
+              .fontWeight(WEIGHT_MEDIUM)
               .fontColor(ProxyUiColors.primary(this.darkMode))
               .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-              .borderRadius(8)
-              .height(36)
               .width('100%')
+              .height(BUTTON_PRIMARY_HEIGHT)
+              .borderRadius(BUTTON_PRIMARY_RADIUS)
+              .padding(PRIMARY_INSETS)
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .accessibilityText('新建 Wi-Fi 规则')
               .onClick(() => this.beginAddRule())
@@ -872,7 +930,8 @@ export struct NetworkAutomationCard {
             .width('100%')
           } else {
             Text('暂无 Wi-Fi 规则')
-              .fontSize(11)
+              .fontSize(CAPTION)
+              .fontWeight(WEIGHT_REGULAR)
               .fontColor(ProxyUiColors.textTertiary(this.darkMode))
           }
 
@@ -883,7 +942,7 @@ export struct NetworkAutomationCard {
 
           Divider()
             .color(ProxyUiColors.divider(this.darkMode))
-            .strokeWidth(0.5)
+            .strokeWidth(CARD_BORDER)
 
           // ---- Bottom controls ---------------------------------------------
           ToggleRow({
@@ -909,9 +968,10 @@ export struct NetworkAutomationCard {
       }
     }
     .width('100%')
-    .padding({ left: 12, right: 10, top: 8, bottom: 8 })
-    .borderRadius(14)
+    .padding(CARD_PADDING)
     .backgroundColor(ProxyUiColors.card(this.darkMode))
+    .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+    .borderRadius(CARD_RADIUS)
     .alignItems(HorizontalAlign.Start)
   }
 }

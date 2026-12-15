@@ -2,7 +2,14 @@ import { curves } from '@kit.ArkUI';
 import { AppCoordinator } from '../../app/AppCoordinator';
 import { CloudPushView, emptyCloudPushView } from '../../core/notifications/CloudPushService';
 import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
-import { FONT_BODY_SM, FONT_CAPTION, FONT_CONTROL, Palette, RADIUS_MD, SPACE_MD, SPACE_SM, WEIGHT_MEDIUM, getPalette } from '../theme/DesignTokens';
+import { ProxyUiColors } from '../proxy/ProxyUiModels';
+import {
+  BADGE, BODY, BUTTON_COMPACT, BUTTON_COMPACT_HEIGHT, BUTTON_COMPACT_RADIUS,
+  BUTTON_PRIMARY, BUTTON_PRIMARY_HEIGHT, BUTTON_PRIMARY_RADIUS, CAPTION,
+  CARD_BORDER, CARD_GAP, CARD_PADDING, CARD_RADIUS, COMPACT_INSETS, CONTROL_RADIUS,
+  FIELD_HEIGHT, FIELD_PLACEHOLDER, FONT_ICON, Palette, PRIMARY_INSETS, SPACE_MD, SPACE_SM,
+  TITLE_ROW, TITLE_SECTION, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMI, getPalette
+} from '../theme/DesignTokens';
 
 // The settings page is unmounted on back. Keep only display snapshots across visits.
 const profileCache: Map<string, CloudPushView> = new Map<string, CloudPushView>();
@@ -214,39 +221,70 @@ export struct CloudPushPanel {
     Column({ space: SPACE_SM }) {
       Row() {
         Text('Muse SDK 令牌')
-          .fontSize(FONT_BODY_SM)
+          .fontSize(TITLE_ROW)
           .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textPrimary)
           .layoutWeight(1)
         if (this.viewState.sdkTokenSaved) {
           Text('已保存')
-            .fontSize(FONT_CAPTION)
+            .fontSize(BADGE)
+            .fontWeight(WEIGHT_MEDIUM)
             .fontColor(this.palette().textSecondary)
         }
       }
       .width('100%')
       Text('官网令牌用于 Muse Gadget 配对。本机加密保存；云端接收需要已配对的设备凭据。')
-        .fontSize(FONT_CAPTION)
+        .fontSize(CAPTION)
+        .fontWeight(WEIGHT_REGULAR)
         .fontColor(this.palette().textSecondary)
-      Button('打开 Muse 官方令牌页')
+      Button('打开 Muse 官方令牌页', { type: ButtonType.Normal })
+        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+        .fontSize(BUTTON_PRIMARY)
+        .fontWeight(WEIGHT_MEDIUM)
+        .height(BUTTON_PRIMARY_HEIGHT)
+        .borderRadius(BUTTON_PRIMARY_RADIUS)
+        .padding(PRIMARY_INSETS)
         .width('100%')
         .backgroundColor(this.palette().bgCard)
-        .fontColor(this.palette().textPrimary)
+        .fontColor(ProxyUiColors.primary(this.isDark))
         .enabled(!this.busy)
         .onClick(() => { this.onOpenSdkTokenPage(); })
       TextInput({ text: this.sdkTokenDraft, placeholder: '粘贴 Muse SDK 令牌' })
+        .fontSize(BODY)
+        .fontWeight(WEIGHT_REGULAR)
+        .placeholderFont(FIELD_PLACEHOLDER)
+        .placeholderColor(this.palette().textMuted)
+        .fontColor(this.palette().textPrimary)
+        .backgroundColor(this.palette().bgCard)
+        .height(FIELD_HEIGHT)
+        .borderRadius(CONTROL_RADIUS)
+        .padding({ left: SPACE_MD, right: SPACE_MD })
         .type(InputType.Password)
         .enableAutoFill(false)
         .maxLength(128)
         .width('100%')
         .onChange((value: string): void => { this.sdkTokenDraft = value; })
       Row({ space: SPACE_SM }) {
-        Button('保存令牌')
+        Button('保存令牌', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_PRIMARY)
+          .fontWeight(WEIGHT_MEDIUM)
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
+          .backgroundColor(this.palette().accentSolid)
+          .fontColor('#FFFFFF')
           .layoutWeight(1)
           .enabled(!this.busy && this.sdkTokenDraft.trim().length > 0)
           .onClick(() => { this.saveSdkToken(); })
         if (this.viewState.sdkTokenSaved) {
-          Button('移除令牌')
+          Button('移除令牌', { type: ButtonType.Normal })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontSize(BUTTON_PRIMARY)
+            .fontWeight(WEIGHT_MEDIUM)
+            .height(BUTTON_PRIMARY_HEIGHT)
+            .borderRadius(BUTTON_PRIMARY_RADIUS)
+            .padding(PRIMARY_INSETS)
             .layoutWeight(1)
             .enabled(!this.busy)
             .backgroundColor(this.palette().bgCard)
@@ -258,8 +296,8 @@ export struct CloudPushPanel {
     }
     .alignItems(HorizontalAlign.Start)
     .width('100%')
-    .padding(SPACE_MD)
-    .borderRadius(RADIUS_MD)
+    .padding(CARD_PADDING)
+    .borderRadius(CONTROL_RADIUS)
     .backgroundColor(this.palette().bgElevated)
   }
 
@@ -268,18 +306,28 @@ export struct CloudPushPanel {
     Column({ space: SPACE_SM }) {
       Row() {
         Text('Muse 账号授权')
-          .fontSize(FONT_BODY_SM)
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textPrimary)
           .layoutWeight(1)
         Text(this.viewState.scope === 'account' ? '已授权' :
           (this.viewState.scope === 'test' ? '设备联调' : '待授权'))
-          .fontSize(FONT_CAPTION)
+          .fontSize(BADGE)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textSecondary)
       }
       .width('100%')
       if (!this.viewState.registered) {
         if (this.viewState.authorizationUrl.length > 0 && this.viewState.supported) {
-          Button('授权当前 Muse 账号')
+          Button('授权当前 Muse 账号', { type: ButtonType.Normal })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontSize(BUTTON_PRIMARY)
+            .fontWeight(WEIGHT_MEDIUM)
+            .height(BUTTON_PRIMARY_HEIGHT)
+            .borderRadius(BUTTON_PRIMARY_RADIUS)
+            .padding(PRIMARY_INSETS)
+            .backgroundColor(this.palette().accentSolid)
+            .fontColor('#FFFFFF')
             .width('100%')
             .enabled(!this.busy)
             .onClick(() => {
@@ -292,10 +340,20 @@ export struct CloudPushPanel {
             })
         }
         Text('使用云端生成的绑定码登记本机。允许系统通知后，点开测试通知完成绑定。')
-          .fontSize(FONT_CAPTION)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(this.palette().textSecondary)
         if (this.viewState.supported && this.viewState.configured) {
           TextInput({ text: this.code, placeholder: '粘贴授权后的一次性绑定码' })
+            .fontSize(BODY)
+            .fontWeight(WEIGHT_REGULAR)
+            .placeholderFont(FIELD_PLACEHOLDER)
+            .placeholderColor(this.palette().textMuted)
+            .fontColor(this.palette().textPrimary)
+            .backgroundColor(this.palette().bgCard)
+            .height(FIELD_HEIGHT)
+            .borderRadius(CONTROL_RADIUS)
+            .padding({ left: SPACE_MD, right: SPACE_MD })
             .type(InputType.Password)
             .enableAutoFill(false)
             .maxLength(32)
@@ -306,28 +364,36 @@ export struct CloudPushPanel {
     }
     .alignItems(HorizontalAlign.Start)
     .width('100%')
-    .padding(SPACE_MD)
-    .borderRadius(RADIUS_MD)
+    .padding(CARD_PADDING)
+    .borderRadius(CONTROL_RADIUS)
     .backgroundColor(this.palette().bgElevated)
   }
 
   @Builder
   private pushDetails() {
-    Column({ space: SPACE_SM }) {
+    Column({ space: CARD_GAP }) {
       Text('后台运行时由本机通知；应用退出后由云端接收回复并推送，点击可回到对应聊天。')
-        .fontSize(FONT_CAPTION)
+        .fontSize(CAPTION)
+        .fontWeight(WEIGHT_REGULAR)
         .fontColor(this.palette().textSecondary)
       if (this.viewState.registered) {
         Row() {
           Text(this.viewState.sdkReady ? 'Muse 云端接收已连接' :
             (this.viewState.sdkConfigured ? 'Muse 云端接收正在连接' : 'Muse 云端接收等待配对'))
-            .fontSize(FONT_CAPTION)
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(this.palette().textSecondary)
             .layoutWeight(1)
-          Button('刷新状态')
-            .fontSize(FONT_CAPTION)
-            .backgroundColor(this.palette().bgCard)
-            .fontColor(this.palette().textPrimary)
+          Button('刷新状态', { type: ButtonType.Normal })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontSize(BUTTON_COMPACT)
+            .fontWeight(WEIGHT_MEDIUM)
+            .height(BUTTON_COMPACT_HEIGHT)
+            .borderRadius(BUTTON_COMPACT_RADIUS)
+            .padding(COMPACT_INSETS)
+            .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
+            .backgroundColor(this.palette().bgElevated)
+            .fontColor(ProxyUiColors.primary(this.isDark))
             .enabled(!this.busy)
             .onClick(() => { this.reload(false); })
         }
@@ -337,7 +403,8 @@ export struct CloudPushPanel {
       if (this.viewState.supported && this.viewState.configured) {
         Row() {
           Text('显示回复预览')
-            .fontSize(FONT_BODY_SM)
+            .fontSize(TITLE_ROW)
+            .fontWeight(WEIGHT_MEDIUM)
             .fontColor(this.palette().textPrimary)
             .layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.preview })
@@ -346,31 +413,49 @@ export struct CloudPushPanel {
         }
         .width('100%')
         Button(this.viewState.state === 'active' ? '保存设置' :
-          (this.viewState.state === 'testing' ? '重发测试通知' : '开通并测试'))
+          (this.viewState.state === 'testing' ? '重发测试通知' : '开通并测试'), { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_PRIMARY)
+          .fontWeight(WEIGHT_MEDIUM)
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
+          .backgroundColor(this.palette().accentSolid)
+          .fontColor('#FFFFFF')
           .width('100%')
           .enabled(!this.busy && (this.viewState.registered || this.code.trim().length === 32))
           .onClick(() => { this.activate(); })
         if (this.viewState.registered) {
-          Button('关闭后台推送')
+          Button('关闭后台推送', { type: ButtonType.Normal })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontSize(BUTTON_PRIMARY)
+            .fontWeight(WEIGHT_MEDIUM)
+            .height(BUTTON_PRIMARY_HEIGHT)
+            .borderRadius(BUTTON_PRIMARY_RADIUS)
+            .padding(PRIMARY_INSETS)
             .width('100%')
-            .backgroundColor(this.palette().bgCard)
-            .fontColor(this.palette().textPrimary)
+            .backgroundColor(this.palette().bgElevated)
+            .fontColor(this.palette().danger)
             .enabled(!this.busy)
             .onClick(() => { this.deactivate(); })
         }
       } else {
         Text(this.viewState.supported ? '后台推送暂未开放。' : '请在支持华为 Push Kit 的手机上开通。')
-          .fontSize(FONT_CAPTION)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(this.palette().textSecondary)
       }
       this.sdkTokenCard()
       if (this.status.length > 0) {
-        Text(this.status).fontSize(FONT_CAPTION).fontColor(this.palette().textSecondary)
+        Text(this.status)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
+          .fontColor(this.palette().textSecondary)
       }
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
-    .padding({ left: SPACE_MD, right: SPACE_MD, bottom: SPACE_MD })
+    .padding({ left: CARD_PADDING, right: CARD_PADDING, bottom: CARD_PADDING })
     .transition(DRAWER_FADE)
   }
 
@@ -378,22 +463,23 @@ export struct CloudPushPanel {
     Column({ space: SPACE_SM }) {
       Row() {
         Text('后台推送')
-          .fontSize(FONT_BODY_SM)
-          .fontWeight(WEIGHT_MEDIUM)
+          .fontSize(TITLE_SECTION)
+          .fontWeight(WEIGHT_SEMI)
           .fontColor(this.palette().textPrimary)
           .layoutWeight(1)
         Text(this.stateLabel())
-          .fontSize(FONT_CONTROL)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(this.palette().textSecondary)
         SymbolGlyph($r('sys.symbol.chevron_right'))
-          .fontSize(FONT_CAPTION)
+          .fontSize(FONT_ICON)
           .fontColor([this.palette().textTertiary])
           .rotate({ angle: this.expanded ? 90 : 0 })
           .margin({ left: SPACE_SM })
       }
       .width('100%')
       .height(52)
-      .padding({ left: SPACE_MD, right: SPACE_MD })
+      .padding({ left: CARD_PADDING, right: CARD_PADDING })
       .accessibilityText('后台推送 ' + this.stateLabel())
       .onClick(() => { this.togglePanel(); })
 
@@ -403,23 +489,35 @@ export struct CloudPushPanel {
         } else {
           Row({ space: SPACE_SM }) {
             Text(this.loading ? '正在读取后台推送状态…' : LOAD_ERROR)
-              .fontSize(FONT_CAPTION)
+              .fontSize(CAPTION)
+              .fontWeight(WEIGHT_REGULAR)
               .fontColor(this.palette().textSecondary)
               .layoutWeight(1)
             if (!this.loading) {
-              Button('重试').onClick(() => { this.reload(); })
+              Button('重试', { type: ButtonType.Normal })
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                .fontSize(BUTTON_COMPACT)
+                .fontWeight(WEIGHT_MEDIUM)
+                .height(BUTTON_COMPACT_HEIGHT)
+                .borderRadius(BUTTON_COMPACT_RADIUS)
+                .padding(COMPACT_INSETS)
+                .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
+                .backgroundColor(this.palette().bgElevated)
+                .fontColor(ProxyUiColors.primary(this.isDark))
+                .onClick(() => { this.reload(); })
             }
           }
           .width('100%')
           .height(64)
-          .padding({ left: SPACE_MD, right: SPACE_MD, bottom: SPACE_MD })
+          .padding({ left: CARD_PADDING, right: CARD_PADDING, bottom: CARD_PADDING })
           .transition(DRAWER_FADE)
         }
       }
     }
     .alignItems(HorizontalAlign.Start)
     .width('100%')
-    .borderRadius(RADIUS_MD)
+    .border({ width: CARD_BORDER, color: this.palette().border })
+    .borderRadius(CARD_RADIUS)
     .backgroundColor(this.palette().bgCard)
     .clip(true)
   }

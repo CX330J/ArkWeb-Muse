@@ -20,22 +20,32 @@ import {
 import { animateAt120Hz, DisplaySync120HzBooster, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 import {
   Palette,
+  getPalette,
   SPACE_SM,
   SPACE_MD,
   SPACE_LG,
-  RADIUS_SM,
-  RADIUS_MD,
-  RADIUS_PILL,
   CARD_RADIUS,
   CARD_BORDER,
-  FONT_BODY_SM,
-  FONT_CAPTION,
-  FONT_CONTROL,
-  FONT_SECTION,
+  CARD_PADDING,
+  CARD_GAP,
+  CONTROL_RADIUS,
+  FIELD_HEIGHT,
+  FIELD_PLACEHOLDER,
+  TITLE_SECTION,
+  BODY,
+  BUTTON_PRIMARY,
+  BUTTON_COMPACT,
+  CAPTION,
+  FONT_ICON,
+  BUTTON_PRIMARY_HEIGHT,
+  BUTTON_PRIMARY_RADIUS,
+  BUTTON_COMPACT_HEIGHT,
+  BUTTON_COMPACT_RADIUS,
+  PRIMARY_INSETS,
+  COMPACT_INSETS,
+  WEIGHT_REGULAR,
   WEIGHT_MEDIUM,
-  WEIGHT_SEMI,
-  WEIGHT_BOLD,
-  getPalette
+  WEIGHT_SEMI
 } from '../theme/DesignTokens';
 import { CAPSULE_SETTINGS_OPEN_KEY, CAPSULE_SETTINGS_TRANSITION, CapsuleBackupPanel } from '../hub/CapsuleBackupPanel';
 import { AccountCard } from './AccountCard';
@@ -549,7 +559,7 @@ export struct AccountTabView {
   }
 
   /**
-   * Slim isolation status strip (30vp) — replaces the old multi-row shield
+   * Slim isolation status strip — replaces the old multi-row shield
    * card that ate half of the half-screen sheet. It stays a secondary
    * 指纹自检 shortcut; the fixed bottom bar keeps the primary actions
    * within thumb reach.
@@ -558,15 +568,13 @@ export struct AccountTabView {
   private statusStrip() {
     Row() {
       Text(this.isolationHealthy() ? '✓' : '!')
-        // Status glyph tier (12fp) — compact control size.
-        .fontSize(FONT_CONTROL)
-        .fontWeight(WEIGHT_BOLD)
+        .fontSize(FONT_ICON)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.isolationHealthy() ? this.palette().success : this.palette().warning)
 
       Text('独立会话 · 美区移动指纹 · 防泄漏')
-        // Status description tier (11fp caption).
-        .fontSize(FONT_CAPTION)
-        .fontWeight(WEIGHT_MEDIUM)
+        .fontSize(CAPTION)
+        .fontWeight(WEIGHT_REGULAR)
         .fontColor(this.palette().textSecondary)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -574,21 +582,24 @@ export struct AccountTabView {
         .margin({ left: SPACE_SM })
 
       Text('自检 ›')
-        // Compact inline action tier (12fp).
-        .fontSize(FONT_CONTROL)
+        .fontSize(BUTTON_COMPACT)
         .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.linkAccent())
         .maxLines(1)
         .margin({ left: SPACE_SM })
+        .height(BUTTON_COMPACT_HEIGHT)
+        .borderRadius(BUTTON_COMPACT_RADIUS)
+        .padding(COMPACT_INSETS)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .textAlign(TextAlign.Center)
     }
     .width('100%')
-    .height(30)
+    .height(BUTTON_COMPACT_HEIGHT)
     .padding({ left: SPACE_MD, right: SPACE_MD })
-    .borderRadius(RADIUS_PILL)
+    .borderRadius(CONTROL_RADIUS)
     .backgroundColor(this.palette().bgElevated)
     .alignItems(VerticalAlign.Center)
-    // 30vp visual, 44vp touch band (7vp above/below).
-    .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+    .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
     // Touch-down feedback precedes the self-test page navigation.
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     .onClick(() => {
@@ -602,12 +613,11 @@ export struct AccountTabView {
   private switchBanner() {
     Row() {
       Text('⏳')
-        // Status glyph tier (12fp).
-        .fontSize(FONT_CONTROL)
-      Text(this.switchProgress.message)
-        // Live progress line tier (11fp caption).
-        .fontSize(FONT_CAPTION)
+        .fontSize(FONT_ICON)
         .fontWeight(WEIGHT_MEDIUM)
+      Text(this.switchProgress.message)
+        .fontSize(CAPTION)
+        .fontWeight(WEIGHT_REGULAR)
         .fontColor(this.linkAccent())
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -615,9 +625,9 @@ export struct AccountTabView {
         .layoutWeight(1)
     }
     .width('100%')
-    .height(30)
+    .height(BUTTON_COMPACT_HEIGHT)
     .padding({ left: SPACE_MD, right: SPACE_MD })
-    .borderRadius(RADIUS_SM)
+    .borderRadius(CONTROL_RADIUS)
     .backgroundColor(this.palette().bgElevated)
     .alignItems(VerticalAlign.Center)
     .accessibilityText('切换进度 ' + this.switchProgress.message)
@@ -626,20 +636,7 @@ export struct AccountTabView {
   /**
    * Fixed bottom action bar: 新建账号 (primary) / 无痕浏览 / 通用设置.
    *
-   * All three buttons are `ButtonType.Capsule` sharing ONE HarmonyOS 7
-   * capsule morphology — full-pill 19vp radius on a 38vp height, 12fp
-   * medium label, official `sys.symbol.*` vector icon + text inside a
-   * strictly centered `Row({ space: 5 })`. 新建账号 carries the tonal
-   * accent pill (primarySoft fill + accent ink + accent hairline); the
-   * other two use the elevated card surface with a neutral hairline
-   * border.
-   *
-   * API 26 bug guard: `.border()` WITHOUT `radius` after `.borderRadius()`
-   * silently resets the shape to sharp corners. Every pill therefore puts
-   * `radius: 19` on `.border()` itself AND re-asserts `.borderRadius(19)`
-   * after `.border()` + `.clip(true)`, so fill, hairline and press ripple
-   * all render as one smooth pill.
-   *
+   * Repeat the radius after the hairline border to keep press feedback clipped.
    * The 32vp bottom padding keeps the whole bar safely ABOVE the gesture
    * home indicator ("小白条"), so no pill ever overlaps the system bar.
    */
@@ -652,13 +649,13 @@ export struct AccountTabView {
         .color(this.palette().border)
 
       Row({ space: 8 }) {
-        Button({ type: ButtonType.Capsule, stateEffect: true }) {
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
           Row({ space: 5 }) {
             SymbolGlyph($r('sys.symbol.person_badge_plus'))
-              .fontSize(FONT_SECTION)
+              .fontSize(BUTTON_COMPACT)
               .fontColor([this.pillAccentInk()])
             Text('新建账号')
-              .fontSize(FONT_CONTROL)
+              .fontSize(BUTTON_COMPACT)
               .fontWeight(WEIGHT_MEDIUM)
               .fontColor(this.pillAccentInk())
               .maxLines(1)
@@ -668,15 +665,13 @@ export struct AccountTabView {
           .justifyContent(FlexAlign.Center)
         }
         .backgroundColor(this.pillAccentSurface())
-        .height(38)
         .layoutWeight(1)
-        .padding({ left: 0, right: 0 })
-        // API 26: a border WITHOUT radius resets borderRadius to sharp
-        // corners, so the radius must ride on `.border` itself and the
-        // final `.borderRadius` must come after `.border` + `.clip`.
-        .border({ width: CARD_BORDER, color: this.pillAccentBorder(), radius: 19 })
+        .border({ width: CARD_BORDER, color: this.pillAccentBorder(), radius: BUTTON_COMPACT_RADIUS })
         .clip(true)
-        .borderRadius(19)
+        .height(BUTTON_COMPACT_HEIGHT)
+        .borderRadius(BUTTON_COMPACT_RADIUS)
+        .padding(COMPACT_INSETS)
+        .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
           // NOT routed through dispatchAccountIntent: creating an account is
@@ -687,13 +682,13 @@ export struct AccountTabView {
         })
         .accessibilityText('新建独立美区账号')
 
-        Button({ type: ButtonType.Capsule, stateEffect: true }) {
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
           Row({ space: 5 }) {
             SymbolGlyph($r('sys.symbol.eye_slash'))
-              .fontSize(FONT_SECTION)
+              .fontSize(BUTTON_COMPACT)
               .fontColor([this.palette().textPrimary])
             Text('无痕浏览')
-              .fontSize(FONT_CONTROL)
+              .fontSize(BUTTON_COMPACT)
               .fontWeight(WEIGHT_MEDIUM)
               .fontColor(this.palette().textPrimary)
               .maxLines(1)
@@ -703,14 +698,15 @@ export struct AccountTabView {
           .justifyContent(FlexAlign.Center)
         }
         .backgroundColor(this.palette().bgElevated)
-        .height(38)
         .layoutWeight(1)
-        .padding({ left: 0, right: 0 })
         // Same API 26 rule as 新建账号: radius on `.border` + final
         // `.borderRadius` AFTER `.border`/`.clip`, else corners go sharp.
-        .border({ width: CARD_BORDER, color: this.palette().border, radius: 19 })
+        .border({ width: CARD_BORDER, color: this.palette().border, radius: BUTTON_COMPACT_RADIUS })
         .clip(true)
-        .borderRadius(19)
+        .height(BUTTON_COMPACT_HEIGHT)
+        .borderRadius(BUTTON_COMPACT_RADIUS)
+        .padding(COMPACT_INSETS)
+        .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
           this.dispatchAccountIntent('__incognito__', (): void => {
@@ -719,13 +715,13 @@ export struct AccountTabView {
         })
         .accessibilityText('打开无痕会话')
 
-        Button({ type: ButtonType.Capsule, stateEffect: true }) {
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
           Row({ space: 5 }) {
             SymbolGlyph($r('sys.symbol.gearshape'))
-              .fontSize(FONT_SECTION)
+              .fontSize(BUTTON_COMPACT)
               .fontColor([this.palette().textPrimary])
             Text('通用设置')
-              .fontSize(FONT_CONTROL)
+              .fontSize(BUTTON_COMPACT)
               .fontWeight(WEIGHT_MEDIUM)
               .fontColor(this.palette().textPrimary)
               .maxLines(1)
@@ -735,14 +731,15 @@ export struct AccountTabView {
           .justifyContent(FlexAlign.Center)
         }
         .backgroundColor(this.palette().bgElevated)
-        .height(38)
         .layoutWeight(1)
-        .padding({ left: 0, right: 0 })
         // Same API 26 rule as 新建账号: radius on `.border` + final
         // `.borderRadius` AFTER `.border`/`.clip`, else corners go sharp.
-        .border({ width: CARD_BORDER, color: this.palette().border, radius: 19 })
+        .border({ width: CARD_BORDER, color: this.palette().border, radius: BUTTON_COMPACT_RADIUS })
         .clip(true)
-        .borderRadius(19)
+        .height(BUTTON_COMPACT_HEIGHT)
+        .borderRadius(BUTTON_COMPACT_RADIUS)
+        .padding(COMPACT_INSETS)
+        .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
           if (!this.disposed && !this.generalSettingsOpen && !this.settingsLayerActive) {
@@ -765,20 +762,23 @@ export struct AccountTabView {
   private renameBar() {
     Column() {
       Text('重命名账号')
-        .fontSize(FONT_BODY_SM)
+        .fontSize(TITLE_SECTION)
         .fontWeight(WEIGHT_SEMI)
         .fontColor(this.palette().textPrimary)
 
       TextInput({ text: this.renameDraftText, placeholder: '输入新名称' })
         .id('accountRenameInput')
-        .fontSize(FONT_BODY_SM)
+        .fontSize(BODY)
+        .fontWeight(WEIGHT_REGULAR)
         .fontColor(this.palette().textPrimary)
+        .placeholderFont(FIELD_PLACEHOLDER)
         .placeholderColor(this.palette().textMuted)
         .backgroundColor(this.palette().bgElevated)
-        .borderRadius(RADIUS_SM)
-        .height(36)
+        .borderRadius(CONTROL_RADIUS)
         .maxLength(24)
         .margin({ top: SPACE_SM })
+        .height(FIELD_HEIGHT)
+        .padding({ left: SPACE_MD, right: SPACE_MD })
         .onChange((value: string) => {
           if (this.renameDraftText !== value) {
             this.renameDraftText = value;
@@ -790,31 +790,33 @@ export struct AccountTabView {
         .accessibilityText('重命名输入框')
 
       Row() {
-        Button('取消')
-          .fontSize(FONT_BODY_SM)
+        Button('取消', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_PRIMARY)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textSecondary)
           .backgroundColor(this.palette().bgElevated)
-          .height(40)
-          .borderRadius(RADIUS_MD)
           .layoutWeight(1)
-          .padding({ left: 0, right: 0 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
           .onClick(() => {
             this.cancelRename();
           })
           .accessibilityText('取消重命名')
 
-        Button('保存')
-          .fontSize(FONT_BODY_SM)
+        Button('保存', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_PRIMARY)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor('#FFFFFF')
           // White ink needs the solid (AA-safe) accent, not the link accent.
           .backgroundColor(this.palette().accentSolid)
-          .height(40)
-          .borderRadius(RADIUS_MD)
           .layoutWeight(1)
-          .padding({ left: 0, right: 0 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .margin({ left: SPACE_SM })
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
           .onClick(() => {
             this.commitRename();
           })
@@ -823,17 +825,17 @@ export struct AccountTabView {
       .margin({ top: SPACE_SM })
     }
     .width('100%')
-    .padding(SPACE_MD)
-    .borderRadius(CARD_RADIUS)
+    .padding(CARD_PADDING)
     .backgroundColor(this.palette().bgCard)
     .border({ width: CARD_BORDER, color: this.palette().accent })
+    .borderRadius(CARD_RADIUS)
     .alignItems(HorizontalAlign.Start)
   }
 
   @Builder
   private accountList() {
     Column() {
-      List({ space: 8, scroller: this.listScroller }) {
+      List({ space: CARD_GAP, scroller: this.listScroller }) {
         // --- Slim isolation status strip (carries the 自检 entry) ---
         ListItem() {
           this.statusStrip()
@@ -891,7 +893,8 @@ export struct AccountTabView {
         if (this.profiles.length === 0) {
           ListItem() {
             Text('暂无账号')
-              .fontSize(FONT_BODY_SM)
+              .fontSize(BODY)
+              .fontWeight(WEIGHT_REGULAR)
               .fontColor(this.palette().textTertiary)
               .width('100%')
               .textAlign(TextAlign.Center)
