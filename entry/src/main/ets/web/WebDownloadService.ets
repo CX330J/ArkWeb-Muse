@@ -125,15 +125,13 @@ export async function streamCopyFile(srcPath: string, dstUri: string): Promise<v
     // written with an explicit `length` instead of slicing a fresh ArrayBuffer
     // per read, so large downloads create zero per-chunk garbage.
     const buffer: ArrayBuffer = new ArrayBuffer(COPY_CHUNK_SIZE);
-    let finished: boolean = false;
-    while (!finished) {
+    while (true) {
       const readLen: number = await fileIo.read(srcFd, buffer);
-      if (readLen <= 0) {
+      if (readLen === 0) {
         break;
       }
-      await fileIo.write(dstFd, buffer, { length: readLen });
-      if (readLen < COPY_CHUNK_SIZE) {
-        finished = true;
+      if (readLen < 0 || (await fileIo.write(dstFd, buffer, { length: readLen })) !== readLen) {
+        throw new Error('Incomplete download copy');
       }
     }
   } catch (err) {
@@ -152,7 +150,7 @@ export async function streamCopyFile(srcPath: string, dstUri: string): Promise<v
       try {
         await fileIo.close(dstFile);
       } catch (err) {
-        CoreServices.logger.warn(TAG, 'close dst failed: ' + describeCatchError(err));
+        throw new Error('Failed to close download destination');
       }
     }
   }
@@ -397,6 +395,7 @@ export class WebDownloadCoordinator {
   private currentGuid: string = '';
   private currentTempPath: string = '';
   private currentSuggestedName: string = '';
+  private completed: boolean = false;
   private readonly activeSavePaths: Set<string> = new Set<string>();
   /** Defensive cap for overlapping save-picker operations in long sessions. */
   private static readonly MAX_ACTIVE_SAVES: number = 8;
@@ -479,6 +478,7 @@ export class WebDownloadCoordinator {
           this.deleteTempQuietly();
         }
         this.currentItem = item;
+        this.completed = false;
         this.currentGuid = this.readGuid(item);
         this.percent = 0;
         const suggested: string = this.safeSuggestedName(item);
@@ -504,7 +504,7 @@ export class WebDownloadCoordinator {
     this.delegate.onDownloadUpdated((item: webview.WebDownloadItem) => {
       // P2-19: stale-item events from a superseded/cancelled transfer must
       // never advance the CURRENT session's progress bar.
-      if (!this.matchesCurrent(item)) {
+      if (this.completed || !this.matchesCurrent(item)) {
         return;
       }
       try {
@@ -520,7 +520,7 @@ export class WebDownloadCoordinator {
     this.delegate.onDownloadFailed((item: webview.WebDownloadItem) => {
       // P2-19: a stale failure (e.g. the item replaced above was cancelled)
       // must not tear down the live session or flash 下载失败 for it.
-      if (!this.matchesCurrent(item)) {
+      if (this.completed || !this.matchesCurrent(item)) {
         return;
       }
       try {
@@ -533,14 +533,16 @@ export class WebDownloadCoordinator {
     this.delegate.onDownloadFinish((item: webview.WebDownloadItem) => {
       // P2-19: a stale finish (previous session) must not mark the current
       // transfer as completed.
-      if (!this.matchesCurrent(item)) {
+      if (this.completed || !this.matchesCurrent(item)) {
         return;
       }
+      this.completed = true;
       this.postState(DOWNLOAD_STATE_SUCCESS);
     });
   }
 
   private clearSession(): void {
+    this.completed = false;
     this.currentItem = null;
     this.currentGuid = '';
     this.currentTempPath = '';
@@ -563,17 +565,24 @@ export class WebDownloadCoordinator {
     return this.cacheDir;
   }
 
-  /**
-   * Save the finished temp file via DocumentViewPicker.save() then stream-copy
-   * it (64 KB chunks) to the SAF uri and clean the temp file up.
-   */
+  // The host clears its dialog snapshot before opening the picker.
+  private offerSaveAgain(): void {
+    this.postDownloadName(this.currentSuggestedName);
+    this.postState(DOWNLOAD_STATE_SUCCESS);
+  }
+
+  /** Keep the completed session available until saved or explicitly discarded. */
   async saveCompletedFile(context: common.UIAbilityContext): Promise<void> {
     const tempPath: string = this.currentTempPath;
     const savedItem: webview.WebDownloadItem | null = this.currentItem;
-    if (!this.attached || tempPath.length === 0 || this.activeSavePaths.has(tempPath) ||
-      this.activeSavePaths.size >= WebDownloadCoordinator.MAX_ACTIVE_SAVES) {
+    if (!this.attached || tempPath.length === 0 || this.activeSavePaths.has(tempPath)) {
       return;
     }
+    if (this.activeSavePaths.size >= WebDownloadCoordinator.MAX_ACTIVE_SAVES) {
+      this.offerSaveAgain();
+      return;
+    }
+    let saved: boolean = false;
     this.activeSavePaths.add(tempPath);
     try {
       const rawName: string = this.currentSuggestedName.length > 0
@@ -582,17 +591,23 @@ export class WebDownloadCoordinator {
       saveOptions.newFileNames = [rawName];
       const picker2 = new picker.DocumentViewPicker(context);
       const uris: Array<string> = await picker2.save(saveOptions);
-      if (!this.attached || uris.length === 0 || uris[0].length === 0) {
-        return; // user cancelled the save picker — normal, not an error
+      if (!this.attached || this.currentItem !== savedItem || this.currentTempPath !== tempPath ||
+        uris.length === 0 || uris[0].length === 0) {
+        return;
       }
       await streamCopyFile(tempPath, uris[0]);
+      saved = true;
     } catch (err) {
       CoreServices.logger.error(TAG, 'saveCompletedFile failed: ' + describeCatchError(err));
     } finally {
-      deleteQuietly(tempPath);
       this.activeSavePaths.delete(tempPath);
-      if (this.currentItem === savedItem && this.currentTempPath === tempPath) {
-        this.clearSession();
+      const current: boolean = this.attached && this.currentItem === savedItem && this.currentTempPath === tempPath;
+      if (saved || !current) {
+        // Active saves defer dismissal/replacement cleanup until all file handles close.
+        deleteQuietly(tempPath);
+        if (current) { this.clearSession(); }
+      } else {
+        this.offerSaveAgain();
       }
     }
   }

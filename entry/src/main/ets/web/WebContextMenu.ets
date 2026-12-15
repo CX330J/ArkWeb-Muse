@@ -31,6 +31,7 @@ import { appLogger } from '../core/logging/SafeLogger';
 import { describeCatchError } from './WebErrorText';
 
 const TAG: string = 'WebContextMenu';
+const MAX_IMAGE_BYTES: number = 20 * 1024 * 1024;
 
 /** What kind of long-press target the menu should serve. */
 export enum ContextMenuKind {
@@ -199,6 +200,7 @@ export async function saveNetworkImageToGallery(imageUrl: string, context: commo
       connectTimeout: 60000,
       readTimeout: 60000,
       expectDataType: http.HttpDataType.ARRAY_BUFFER,
+      maxLimit: MAX_IMAGE_BYTES,
       usingProxy: proxySetting
     });
     if (response.responseCode !== http.ResponseCode.OK) {
@@ -206,8 +208,8 @@ export async function saveNetworkImageToGallery(imageUrl: string, context: commo
       return false;
     }
     const imageData: ArrayBuffer = response.result as ArrayBuffer;
-    if (!imageData || imageData.byteLength === 0) {
-      appLogger.error(TAG, 'empty image body');
+    if (!imageData || imageData.byteLength === 0 || imageData.byteLength > MAX_IMAGE_BYTES) {
+      appLogger.error(TAG, 'invalid image body size');
       return false;
     }
     // Re-encode through PixelMap → JPEG: gallery assets need a concrete format.

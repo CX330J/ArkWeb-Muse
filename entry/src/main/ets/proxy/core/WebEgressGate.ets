@@ -4,6 +4,7 @@
  * closing existing CONNECT/WebSocket/SSE traffic during a network handoff.
  */
 import { webview } from '@kit.ArkWeb';
+import { BusinessError } from '@kit.BasicServicesKit';
 import mihomoNative from 'libmihomo.so';
 import { appLogger } from '../../core/logging/SafeLogger';
 
@@ -42,48 +43,61 @@ export class WebEgressGate {
     }
     const attempt: Promise<void> = WebEgressGate.applyIngress();
     WebEgressGate.initializing = attempt;
-    attempt.then((): void => {
+    const release = (): void => {
       WebEgressGate.initializing = null;
-    }).catch((): void => {
-      WebEgressGate.initializing = null;
-    });
+    };
+    attempt.then(release, release);
     return attempt;
   }
 
   private static applyIngress(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
+      WebEgressGate.ingressApplied = false;
       try {
         const port: number = mihomoNative.webEgressPort();
-        if (port <= 0) {
+        if (!Number.isInteger(port) || port <= 0 || port > 65535) {
           reject(new Error('本地网络保护入口启动失败'));
           return;
         }
         WebEgressGate.port = port;
-        mihomoNative.webEgressBlock();
+        WebEgressGate.block();
         const config: webview.ProxyConfig = new webview.ProxyConfig();
         config.clearImplicitRules();
         // One HTTP proxy also tunnels HTTPS with CONNECT. Never install
         // DIRECT fallback or bypass rules, including localhost defaults.
         config.insertProxyRule('http://127.0.0.1:' + port.toString());
-        let expired: boolean = false;
+        let settled: boolean = false;
+        const fail = (message: string): void => {
+          if (settled) { return; }
+          settled = true;
+          WebEgressGate.ingressApplied = false;
+          reject(new Error(message));
+          try {
+            WebEgressGate.block();
+          } catch (err) {
+            appLogger.error('WebEgressGate', 'native block failed');
+          }
+        };
         const timer: number = setTimeout((): void => {
-          expired = true;
-          WebEgressGate.block();
-          reject(new Error('本地网络保护入口配置超时'));
+          fail('本地网络保护入口配置超时');
         }, 5000);
         try {
-          webview.ProxyController.applyProxyOverride(config, (): void => {
+          // The SDK also supports a no-argument success notification.
+          webview.ProxyController.applyProxyOverride(config, (error?: BusinessError): void => {
+            if (settled) { return; }
             clearTimeout(timer);
-            if (expired) {
+            if (error !== undefined && error !== null) {
+              fail('本地网络保护入口配置失败');
               return;
             }
+            settled = true;
             WebEgressGate.ingressApplied = true;
             appLogger.info('WebEgressGate', 'ingress ready=1');
             resolve();
           });
         } catch (err) {
           clearTimeout(timer);
-          reject(new Error('本地网络保护入口配置失败'));
+          fail('本地网络保护入口配置失败');
         }
       } catch (err) {
         reject(new Error('本地网络保护模块不可用'));

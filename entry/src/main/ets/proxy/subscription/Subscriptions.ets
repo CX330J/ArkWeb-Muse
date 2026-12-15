@@ -582,15 +582,6 @@ function cloneNodeForPool(node: ProxyNode, newName: string, airport: string): Pr
   return pooled;
 }
 
-function findGroup(groups: Array<ProxyGroup>, name: string): ProxyGroup | null {
-  for (let i = 0; i < groups.length; i++) {
-    if (groups[i].name === name) {
-      return groups[i];
-    }
-  }
-  return null;
-}
-
 /**
  * mihomo builtin outbound names. A merged node or group carrying one of
  * these names would shadow / resolve to the builtin (DIRECT = real-IP leak),
@@ -617,6 +608,45 @@ function isBuiltinGroupTarget(name: string): boolean {
   return upper === 'REJECT' || upper === 'REJECT-DROP';
 }
 
+/** Propagate empty groups through reverse references once per edge, in any input order. */
+function prunePooledGroups(groups: Array<ProxyGroup>, members: Map<string, Set<string>>,
+  nodes: Set<string>): Array<ProxyGroup> {
+  const parents: Map<string, Array<string>> = new Map();
+  const empty: Array<string> = [];
+  members.forEach((targets: Set<string>, name: string): void => {
+    targets.forEach((target: string): void => {
+      if (nodes.has(target) || isBuiltinGroupTarget(target)) { return; }
+      if (!members.has(target)) {
+        targets.delete(target);
+        return;
+      }
+      const refs: Array<string> = parents.get(target) ?? [];
+      refs.push(name);
+      parents.set(target, refs);
+    });
+    if (targets.size === 0) { empty.push(name); }
+  });
+  for (let i = 0; i < empty.length; i++) {
+    const removed: string = empty[i];
+    const refs: Array<string> = parents.get(removed) ?? [];
+    for (const parent of refs) {
+      const targets: Set<string> | undefined = members.get(parent);
+      if (targets !== undefined && targets.delete(removed) && targets.size === 0) {
+        empty.push(parent);
+      }
+    }
+  }
+  const kept: Array<ProxyGroup> = [];
+  for (const group of groups) {
+    const targets: Set<string> | undefined = members.get(group.name);
+    if (targets !== undefined && targets.size > 0) {
+      group.members = Array.from(targets);
+      kept.push(group);
+    }
+  }
+  return kept;
+}
+
 /**
  * Merge ALL saved subscriptions into ONE ParsedSubscriptionData (pure):
  * - every node's `airport` becomes its subscription name (unless the node
@@ -639,11 +669,15 @@ export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): 
   const proxies: Array<ProxyNode> = [];
   const groups: Array<ProxyGroup> = [];
   const usedNames: Set<string> = new Set<string>();
+  const nextBySubscription: Map<string, Map<string, number>> = new Map();
+  const groupMembers: Map<string, Set<string>> = new Map();
   for (let s = 0; s < inputs.length; s++) {
     const input: PooledSubscriptionInput = inputs[s];
     const trimmedName: string = input.subscriptionName.trim();
     const subName: string = trimmedName.length > 0
       ? trimmedName : '订阅' + (s + 1).toString();
+    const nextSuffix: Map<string, number> = nextBySubscription.get(subName) ?? new Map<string, number>();
+    nextBySubscription.set(subName, nextSuffix);
     const renames: Map<string, string> = new Map<string, string>();
     for (let i = 0; i < input.data.proxies.length; i++) {
       const node: ProxyNode = input.data.proxies[i];
@@ -668,13 +702,13 @@ export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): 
       }
       let name: string = decodedName;
       if (usedNames.has(name)) {
-        let candidate: string = '[' + subName + '] ' + decodedName;
-        let suffix: number = 2;
-        while (usedNames.has(candidate)) {
-          candidate = '[' + subName + ' #' + suffix.toString() + '] ' + decodedName;
+        let suffix: number = nextSuffix.get(decodedName) ?? 1;
+        do {
+          const tag: string = suffix === 1 ? subName : subName + ' #' + suffix.toString();
+          name = '[' + tag + '] ' + decodedName;
           suffix++;
-        }
-        name = candidate;
+        } while (usedNames.has(name));
+        nextSuffix.set(decodedName, suffix);
       }
       // Group members reference the ORIGINAL scalar, so every rename (escape
       // normalization or duplicate disambiguation) is recorded.
@@ -689,9 +723,10 @@ export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): 
       if (RESERVED_GROUP_NAMES.indexOf(src.name) >= 0 || isReservedBuiltinName(src.name)) {
         continue;
       }
-      let target: ProxyGroup;
-      const existing: ProxyGroup | null = findGroup(groups, src.name);
-      if (existing === null) {
+      let members: Set<string> | undefined = groupMembers.get(src.name);
+      if (members === undefined) {
+        members = new Set<string>();
+        groupMembers.set(src.name, members);
         const created: ProxyGroup = {
           name: src.name,
           type: src.type,
@@ -699,59 +734,18 @@ export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): 
           now: ''
         };
         groups.push(created);
-        target = created;
-      } else {
-        target = existing;
       }
       for (let m = 0; m < src.members.length; m++) {
         const rawMember: string = src.members[m];
         const renamed: string | undefined = renames.get(rawMember);
         const member: string = renamed !== undefined ? renamed : rawMember;
-        if (member.length > 0 && target.members.indexOf(member) < 0) {
-          target.members.push(member);
-        }
-      }
-    }
-  }
-  // Drop references to names that do not exist in the merged config, then
-  // drop groups that became empty (mihomo rejects an empty proxies list).
-  const nodeNames: Set<string> = new Set<string>();
-  for (let i = 0; i < proxies.length; i++) {
-    if (!isReservedBuiltinName(proxies[i].name)) {
-      nodeNames.add(proxies[i].name);
-    }
-  }
-  const groupNames: Set<string> = new Set<string>();
-  for (let i = 0; i < groups.length; i++) {
-    groupNames.add(groups[i].name);
-  }
-  let changed: boolean = true;
-  let guard: number = 0;
-  while (changed && guard < 4) {
-    changed = false;
-    guard++;
-    for (let i = groups.length - 1; i >= 0; i--) {
-      const g: ProxyGroup = groups[i];
-      const kept: Array<string> = [];
-      for (let m = 0; m < g.members.length; m++) {
-        const member: string = g.members[m];
-        if (nodeNames.has(member) || groupNames.has(member) || isBuiltinGroupTarget(member)) {
-          kept.push(member);
-        } else {
-          changed = true;
-        }
-      }
-      g.members = kept;
-      if (g.members.length === 0) {
-        groups.splice(i, 1);
-        groupNames.delete(g.name);
-        changed = true;
+        if (member.length > 0) { members.add(member); }
       }
     }
   }
   const merged: ParsedSubscriptionData = {
     proxies: proxies,
-    groups: groups,
+    groups: prunePooledGroups(groups, groupMembers, usedNames),
     ruleProviders: [],
     rules: []
   };

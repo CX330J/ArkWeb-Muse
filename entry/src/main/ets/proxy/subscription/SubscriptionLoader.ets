@@ -107,37 +107,49 @@ function hostOfHttpUrl(url: string): string {
     }
   }
   let authority: string = rest.substring(0, end);
+  // Some HTTP parsers treat a backslash before userinfo as a path separator.
+  if (/[\\\x00-\x20\x7f]/.test(authority)) { return ''; }
   const at: number = authority.lastIndexOf('@');
   if (at >= 0) {
     authority = authority.substring(at + 1);
   }
-  if (authority.startsWith('[')) {
-    const close: number = authority.indexOf(']');
-    return close > 0 ? authority.substring(1, close).toLowerCase() : '';
+  const bracketed: boolean = authority.startsWith('[');
+  const close: number = bracketed ? authority.indexOf(']') : -1;
+  if (bracketed && close < 2) { return ''; }
+  const endHost: number = bracketed ? close + 1 : authority.indexOf(':');
+  if (endHost >= 0 && endHost < authority.length) {
+    const suffix: string = authority.substring(endHost);
+    if (!/^:\d+$/.test(suffix) || Number(suffix.substring(1)) > 65535) { return ''; }
   }
-  const colon: number = authority.lastIndexOf(':');
-  return (colon >= 0 ? authority.substring(0, colon) : authority).toLowerCase();
+  if (bracketed) {
+    const literal: string = authority.substring(1, close);
+    return literal.includes(':') ? literal : '';
+  }
+  const host: string = endHost < 0 ? authority : authority.substring(0, endHost);
+  const decoded: string = decodeUriText(host).normalize('NFKC').toLowerCase();
+  if (/[\s\x00-\x1f\x7f%:@/\\?#\[\]]/.test(decoded)) { return ''; }
+  return decoded.replace(/[\u3002\uff61]/g, '.').replace(/\.+$/, '');
 }
 
-/** True for loopback / RFC1918 / link-local IPv4 literals. */
-function isPrivateIpv4Host(host: string): boolean {
+/** Strict decimal octets, shared with the IPv6 dotted tail. */
+function parseIpv4Literal(host: string): Array<number> | null {
   const parts: Array<string> = host.split('.');
   if (parts.length !== 4) {
-    return false;
+    return null;
   }
   const octets: Array<number> = [];
   for (let i = 0; i < parts.length; i++) {
-    if (parts[i].length === 0 || parts[i].length > 3) {
-      return false;
+    if (!/^(0|[1-9]\d{0,2})$/.test(parts[i])) {
+      return null;
     }
-    const value: number = parseInt(parts[i], 10);
-    if (isNaN(value) || value < 0 || value > 255) {
-      return false;
-    }
+    const value: number = Number(parts[i]);
+    if (value > 255) { return null; }
     octets.push(value);
   }
-  const a: number = octets[0];
-  const b: number = octets[1];
+  return octets;
+}
+
+function isPrivateIpv4Prefix(a: number, b: number): boolean {
   if (a === 0 || a === 10 || a === 127) {
     return true;
   }
@@ -153,32 +165,41 @@ function isPrivateIpv4Host(host: string): boolean {
   return false;
 }
 
-/**
- * Non-canonical numeric host forms that an OS resolver may still treat as an
- * IPv4 literal: `2130706433` (integer), `0x7f000001` (hex), `127.1` /
- * `0177.0.0.1` (short / octal dotted forms). They would slip past a strict
- * dotted-quad private-range check and reach loopback/LAN services, so any
- * such host is rejected outright.
- */
-function isAmbiguousNumericHost(host: string): boolean {
-  if (/^[0-9.]+$/.test(host)) {
-    const parts: Array<string> = host.split('.');
-    if (parts.length !== 4) {
-      return true;
-    }
-    for (let i = 0; i < parts.length; i++) {
-      const part: string = parts[i];
-      if (part.length === 0) {
-        return true;
-      }
-      // A leading zero turns `0177` into octal 127 on some resolvers.
-      if (part.length > 1 && part.charAt(0) === '0') {
-        return true;
-      }
-    }
-    return false;
+/** Expand one optional :: and convert a dotted tail before checking prefixes. */
+function isAllowedProviderIpv6(host: string): boolean {
+  if (host.length > 45) { return false; }
+  let literal: string = host;
+  if (host.includes('.')) {
+    const start: number = host.lastIndexOf(':') + 1;
+    const bytes: Array<number> | null = parseIpv4Literal(host.substring(start));
+    if (bytes === null) { return false; }
+    literal = host.substring(0, start) + (bytes[0] * 256 + bytes[1]).toString(16) + ':' +
+      (bytes[2] * 256 + bytes[3]).toString(16);
   }
-  return /^0x[0-9a-f]+$/.test(host);
+  const sides: Array<string> = literal.split('::');
+  if (sides.length > 2) { return false; }
+  const parts: Array<string> = sides[0].length > 0 ? sides[0].split(':') : [];
+  if (sides.length === 2) {
+    const tail: Array<string> = sides[1].length > 0 ? sides[1].split(':') : [];
+    if (parts.length + tail.length >= 8) { return false; }
+    while (parts.length + tail.length < 8) { parts.push('0'); }
+    for (const part of tail) { parts.push(part); }
+  }
+  if (parts.length !== 8) { return false; }
+  const words: Array<number> = [];
+  for (const part of parts) {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) { return false; }
+    words.push(parseInt(part, 16));
+  }
+  // fc00::/7 and fe80::/10, including all link-local first-word variants.
+  if ((words[0] & 0xfe00) === 0xfc00 || (words[0] & 0xffc0) === 0xfe80) { return false; }
+  for (let i = 0; i < 5; i++) {
+    if (words[i] !== 0) { return true; }
+  }
+  // ::/96 includes unspecified and loopback. For mapped addresses use the
+  // same policy as the plain IPv4 form, regardless of the tail spelling.
+  if (words[5] === 0) { return false; }
+  return words[5] !== 0xffff || !isPrivateIpv4Prefix(words[6] >> 8, words[6] & 255);
 }
 
 /**
@@ -188,7 +209,7 @@ function isAmbiguousNumericHost(host: string): boolean {
  * `::1` / RFC1918 / link-local hosts are rejected so a malicious
  * subscription cannot make the device probe its own LAN or local services.
  * Non-canonical numeric hosts (integer / hex / short / octal IPv4) and
- * unspecified / IPv4-mapped IPv6 literals are rejected too.
+ * private IPv4-mapped IPv6 literals are rejected too.
  */
 export function isAllowedProviderUrl(raw: string): boolean {
   const url: string = raw.trim().toLowerCase();
@@ -199,24 +220,16 @@ export function isAllowedProviderUrl(raw: string): boolean {
   if (host.length === 0) {
     return false;
   }
-  if (host === 'localhost' || host === '::1' || host === '0.0.0.0') {
+  if (host === 'localhost' || host.endsWith('.localhost')) {
     return false;
   }
-  if (isPrivateIpv4Host(host) || isAmbiguousNumericHost(host)) {
-    return false;
+  if (host.includes(':')) { return isAllowedProviderIpv6(host); }
+  // Reject ambiguous numeric forms (integer, hex, octal and short IPv4).
+  if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/.test(host)) {
+    const bytes: Array<number> | null = parseIpv4Literal(host);
+    return bytes !== null && !isPrivateIpv4Prefix(bytes[0], bytes[1]);
   }
-  // `::`-prefixed literals cover unspecified and IPv4-mapped loopback
-  // (`::ffff:127.0.0.1`), not just the explicit `::1` above.
-  if (host.startsWith('::')) {
-    return false;
-  }
-  // IPv6 unique-local / link-local literals (only for colon-bearing hosts —
-  // a public hostname like `fcbarcelona.example.com` must stay allowed).
-  if (host.indexOf(':') >= 0 &&
-    (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80'))) {
-    return false;
-  }
-  return true;
+  return !host.startsWith('.') && !host.includes('..');
 }
 
 /** Parsed subscription content used by ConfigBuilder. */

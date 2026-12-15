@@ -178,6 +178,31 @@ export class ScreeningPipeline {
       ? fallbackProbeUrl : PROBE_URL;
   }
 
+  /** A thrown or rejected probe counts as one failed sample, just like a timeout. */
+  private async sampleDelay(nodeName: string, url: string): Promise<number> {
+    try {
+      return await this.probeDelay(nodeName, url, PROBE_TIMEOUT_MS);
+    } catch (err) {
+      return -1;
+    }
+  }
+
+  private async sampleMuse(nodeName: string): Promise<boolean> {
+    try {
+      return this.probeMuse !== undefined ? await this.probeMuse(nodeName) : false;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  private async samplePurity(nodeName: string): Promise<NodePuritySnapshot | null> {
+    try {
+      return this.fetchPurity !== undefined ? await this.fetchPurity(nodeName) : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
   /**
    * Network-phase probe with ONE retry on a transient timeout.
    *
@@ -187,11 +212,11 @@ export class ScreeningPipeline {
    * real delay in ms.
    */
   private async probeWithFallback(nodeName: string): Promise<number> {
-    const primary: number = await this.probeDelay(nodeName, PROBE_URL, PROBE_TIMEOUT_MS);
-    if (primary !== -1) {
+    const primary: number = await this.sampleDelay(nodeName, PROBE_URL);
+    if (primary !== -1 || this.isCancelled()) {
       return primary;
     }
-    return this.probeDelay(nodeName, this.fallbackProbeUrl, PROBE_TIMEOUT_MS);
+    return this.sampleDelay(nodeName, this.fallbackProbeUrl);
   }
 
   isCancelled(): boolean {
@@ -284,13 +309,14 @@ export class ScreeningPipeline {
       if (multiVerify) {
         // 3-sample verification (source: candidate verification 3 probes).
         for (let sample = 0; sample < 3; sample++) {
-          const d = await this.probeDelay(node.name, PROBE_URL, PROBE_TIMEOUT_MS);
+          if (this.isCancelled()) { return this.cancelledReport(); }
+          const d = await this.sampleDelay(node.name, PROBE_URL);
           if (d >= 0) {
             oks++;
             totalMs += d;
           }
         }
-      } else if (node.delayMs > 0) {
+      } else if (node.delayMs >= 0) {
         // Fast path: the NETWORK phase success IS the qualification sample.
         oks = 1;
         totalMs = node.delayMs;
@@ -304,26 +330,11 @@ export class ScreeningPipeline {
       node.delayMs = Math.round(avgDelay);
       const reliability: number = multiVerify ? oks / 3.0 : 1.0;
 
-      let museReachable = false;
-      let purity: NodePuritySnapshot | null = null;
-      // Start the independent Muse + purity I/O together; the shortlist
-      // verification previously awaited them serially per node.
-      const museTask: Promise<boolean> | null =
-        this.probeMuse !== undefined ? this.probeMuse(node.name) : null;
-      const purityTask: Promise<NodePuritySnapshot | null> | null =
-        this.fetchPurity !== undefined ? this.fetchPurity(node.name) : null;
-      if (museTask !== null && purityTask !== null) {
-        // Observe the second task's rejection when the first await throws so
-        // it cannot surface as an unhandled rejection; a successful flow
-        // still re-observes it through the await below.
-        purityTask.catch((): void => {});
-      }
-      if (museTask !== null) {
-        museReachable = await museTask;
-      }
-      if (purityTask !== null) {
-        purity = await purityTask;
-      }
+      // Start both optional samples together, with independent failure defaults.
+      const museTask: Promise<boolean> = this.sampleMuse(node.name);
+      const purityTask: Promise<NodePuritySnapshot | null> = this.samplePurity(node.name);
+      const museReachable: boolean = await museTask;
+      const purity: NodePuritySnapshot | null = await purityTask;
 
       const ipurePurity = purity !== null && purity.ipure !== undefined ? purity.ipure.purity : 0;
       const ipcecePurity = purity !== null && purity.ipcece !== undefined ? purity.ipcece.purity : 0;

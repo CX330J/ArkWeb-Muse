@@ -16,7 +16,7 @@
  *       (getFullYear/getMonth/getDate/getDay/getHours/...) is virtualized and
  *       NaN-safe, so getHours() can never reveal the device wall clock.
  *   5.  Canvas 2D + OffscreenCanvas deterministic ±1 LSB noise, bounded to
- *       a 64×64 probe window so per-call cost is constant.
+ *       a 64×64 probe window on readback or an export copy.
  *   6.  WebGL / WebGL2 vendor+renderer spoofing + readPixels noise.
  *   7.  AudioBuffer / AnalyserNode deterministic noise.
  *   8.  ClientRects deterministic sub-pixel noise (±0.0001 px). The
@@ -825,46 +825,44 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
 function buildCanvasNoiseJs(): string {
   return ''
     + 'try{'
-    + 'function perturbCanvas(ctx,w,h){'
-    + 'try{'
-    + 'var img=ctx.getImageData(0,0,mmin(w,64),mmin(h,64));'
+    + 'function perturbImage(img,sx,sy,w,h){'
     + 'var d=img.data;'
-    + 'for(var y=0;y<img.height;y++){for(var x=0;x<img.width;x++){'
+    + 'for(var y=0;y<h;y++){for(var x=0;x<w;x++){'
     + 'var i=(y*img.width+x)*4;'
-    + 'for(var c=0;c<3;c++){var n=noiseFor(SEED,x,y,i+c);if(d[i+c]!==0&&d[i+c]!==255){d[i+c]=mmax(0,mmin(255,d[i+c]+n));}}'
-    + '}}'
-    + 'ctx.putImageData(img,0,0);'
-    + '}catch(_e){}}'
-    + 'var origToDataURL=HTMLCanvasElement.prototype.toDataURL;'
-    + 'HTMLCanvasElement.prototype.toDataURL=function(){'
-    + 'try{perturbCanvas(this.getContext("2d"),this.width,this.height);}catch(_e){}'
-    + 'return origToDataURL.apply(this,arguments);};'
-    + 'markNative(HTMLCanvasElement.prototype.toDataURL);'
-    + 'var origToBlob=HTMLCanvasElement.prototype.toBlob;'
-    + 'HTMLCanvasElement.prototype.toBlob=function(cb,type,q){'
-    + 'try{perturbCanvas(this.getContext("2d"),this.width,this.height);}catch(_e){}'
-    + 'return origToBlob.call(this,cb,type,q);};'
-    + 'markNative(HTMLCanvasElement.prototype.toBlob);'
+    + 'for(var c=0;c<3;c++){var n=noiseFor(SEED,sx+x,sy+y,i+c);if(d[i+c]!==0&&d[i+c]!==255){d[i+c]=mmax(0,mmin(255,d[i+c]+n));}}'
+    + '}}}'
+    + 'if(typeof CanvasRenderingContext2D!=="undefined"){'
     + 'var origGetImageData=CanvasRenderingContext2D.prototype.getImageData;'
     + 'CanvasRenderingContext2D.prototype.getImageData=function(sx,sy,sw,sh){'
     + 'var img=origGetImageData.apply(this,arguments);'
     // Bounded probe window: per-call cost stays at most 64x64x3 noise
     // values even when an app reads a full-screen canvas every frame.
-    + 'try{var d=img.data;var w=Math.min(img.width,64);var h=Math.min(img.height,64);'
-    + 'for(var y=0;y<h;y++){for(var x=0;x<w;x++){'
-    + 'var i=(y*img.width+x)*4;'
-    + 'for(var c=0;c<3;c++){var n=noiseFor(SEED,sx+x,sy+y,i+c);if(d[i+c]!==0&&d[i+c]!==255){d[i+c]=mmax(0,mmin(255,d[i+c]+n));}}'
-    + '}}'
+    + 'try{var w=Math.min(img.width,64);var h=Math.min(img.height,64);'
+    + 'perturbImage(img,sx,sy,w,h);'
     + '}catch(_e){}'
     + 'return img;};'
-    + 'markNative(CanvasRenderingContext2D.prototype.getImageData);'
-    + 'if(typeof OffscreenCanvas!=="undefined"&&OffscreenCanvas.prototype&&OffscreenCanvas.prototype.convertToBlob){'
-    + 'var origConvert=OffscreenCanvas.prototype.convertToBlob;'
-    + 'OffscreenCanvas.prototype.convertToBlob=function(){'
-    + 'try{perturbCanvas(this.getContext("2d"),this.width,this.height);}catch(_e){}'
-    + 'return origConvert.apply(this,arguments);};'
-    + 'markNative(OffscreenCanvas.prototype.convertToBlob);'
+    + 'var noisyRead=markNative(CanvasRenderingContext2D.prototype.getImageData);}'
+    // Never acquire a context on the source. Use the original read and encoder
+    // on the copy to avoid double noise and recursive exports.
+    + 'function exportCopy(src,offscreen){'
+    + 'try{var w=src.width,h=src.height;if(!w||!h){return src;}'
+    + 'var copy=offscreen?new OffscreenCanvas(w,h):(src.ownerDocument||document).createElement("canvas");'
+    + 'if(!copy||copy===src){return src;}'
+    + 'if(!offscreen){copy.width=w;copy.height=h;}'
+    + 'var ctx=copy.getContext("2d");if(!ctx){return src;}'
+    + 'ctx.drawImage(src,0,0);'
+    + 'var read=ctx.getImageData===noisyRead?origGetImageData:ctx.getImageData;'
+    + 'var img=read.call(ctx,0,0,mmin(w,64),mmin(h,64));'
+    + 'perturbImage(img,0,0,img.width,img.height);ctx.putImageData(img,0,0);return copy;'
+    + '}catch(_e){return src;}}'
+    + 'function wrapExport(proto,key,offscreen){'
+    + 'var encode=proto[key];if(typeof encode!=="function"){return;}'
+    + 'proto[key]=markNative(function(){return encode.apply(exportCopy(this,offscreen),arguments);});}'
+    + 'if(typeof HTMLCanvasElement!=="undefined"){'
+    + 'wrapExport(HTMLCanvasElement.prototype,"toDataURL",false);'
+    + 'wrapExport(HTMLCanvasElement.prototype,"toBlob",false);'
     + '}'
+    + 'if(typeof OffscreenCanvas!=="undefined"){wrapExport(OffscreenCanvas.prototype,"convertToBlob",true);}'
     + '}catch(_e){}';
 }
 
@@ -886,9 +884,9 @@ function buildWebGLJs(): string {
     + 'proto.readPixels=function(x,y,w,h,fmt,type,pixels){'
     + 'var r=origReadPixels.apply(this,arguments);'
     + 'try{'
-    + 'if(pixels&&pixels.length){'
-    + 'var cnt=mmin(pixels.length,256);'
-    + 'for(var i=0;i<cnt;i++){var n=noiseFor(SEED,x+i,y,i);if(pixels[i]!==0&&pixels[i]!==255){pixels[i]=mmax(0,mmin(255,pixels[i]+n));}}'
+    + 'if(w>0&&h>0&&(pixels instanceof Uint8Array||pixels instanceof Uint8ClampedArray)){'
+    + 'var offset=arguments[7]>>>0,cnt=mmin(pixels.length-offset,256);'
+    + 'for(var i=0;i<cnt;i++){var j=offset+i,n=noiseFor(SEED,x+i,y,i);if(pixels[j]!==0&&pixels[j]!==255){pixels[j]=mmax(0,mmin(255,pixels[j]+n));}}'
     + '}'
     + '}catch(_e){}'
     + 'return r;};'

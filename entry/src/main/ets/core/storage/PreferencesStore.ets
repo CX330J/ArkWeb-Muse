@@ -32,17 +32,11 @@ export class PreferencesStore implements IPreferencesStore {
    */
   private readonly initGate: RetryableInit = new RetryableInit();
   /**
-   * Single-flight flush pump for the non-durable writers. Synchronous bursts
-   * of putString/putNumber/putBoolean/remove coalesce into ONE disk flush
-   * (the first request defers one microtask so same-tick siblings join it),
-   * and a write that lands while a flush is in flight marks the loop dirty so
-   * one follow-up flush covers it. This prevents overlapping native flush
-   * calls and cuts cold-start / settings-save disk I/O without changing the
-   * awaited contract (every non-durable put still resolves after its write
-   * has been flushed, or after the flush failure has been logged).
+   * All writers share one pump. Its result identifies the last successful
+   * snapshot so a later failed flush cannot invalidate an earlier durable write.
    */
-  private flushInFlight: Promise<void> | null = null;
-  private flushDirty: boolean = false;
+  private flushInFlight: Promise<number> | null = null;
+  private writeRevision: number = 0;
 
   /**
    * Idempotent async init. Accepts the broad `common.Context` contract type
@@ -82,7 +76,7 @@ export class PreferencesStore implements IPreferencesStore {
     const store: preferences.Preferences = this.requireReadyStore();
     try {
       store.putSync(key, value);
-      await this.flushDurable(store);
+      await this.flushDurable();
     } catch (err) {
       appLogger.error(TAG, 'durable string write failed; key=' + key);
       throw new Error('关键状态保存失败，已中止操作，请重试');
@@ -93,7 +87,7 @@ export class PreferencesStore implements IPreferencesStore {
     const store: preferences.Preferences = this.requireReadyStore();
     try {
       store.putSync(key, value);
-      await this.flushDurable(store);
+      await this.flushDurable();
     } catch (err) {
       appLogger.error(TAG, 'durable number write failed; key=' + key);
       throw new Error('关键状态保存失败，已中止操作，请重试');
@@ -209,60 +203,40 @@ export class PreferencesStore implements IPreferencesStore {
     await this.scheduleFlush();
   }
 
-  /**
-   * Queue a non-durable flush. The first caller owns the pump; concurrent
-   * callers join the same promise and mark it dirty so their write is
-   * covered by the next pass. Failures are logged, never thrown.
-   */
-  private scheduleFlush(): Promise<void> {
-    if (this.flushInFlight !== null) {
-      this.flushDirty = true;
-      return this.flushInFlight;
+  private scheduleFlush(): Promise<number> {
+    this.writeRevision++;
+    if (this.flushInFlight === null) {
+      this.flushInFlight = this.drainFlush();
     }
-    const loop: Promise<void> = this.drainFlush();
-    this.flushInFlight = loop;
-    return loop;
+    return this.flushInFlight;
   }
 
-  /** Serialized flush pump: coalesces a microtask burst and dirty follow-ups. */
-  private async drainFlush(): Promise<void> {
+  private async drainFlush(): Promise<number> {
     // Defer one microtask so synchronous putX bursts join the same flush.
     await Promise.resolve();
+    let persisted: number = 0;
     try {
-      while (true) {
-        this.flushDirty = false;
-        const store: preferences.Preferences | null = this.store;
-        if (store === null) {
-          return;
-        }
+      let snapshot: number;
+      do {
+        snapshot = this.writeRevision;
         try {
-          await store.flush();
+          await this.requireReadyStore().flush();
+          persisted = snapshot;
         } catch (err) {
           appLogger.errorObject(TAG, 'flush failed', err as Object);
         }
-        if (!this.flushDirty) {
-          return;
-        }
-      }
+      } while (snapshot !== this.writeRevision);
+      return persisted;
     } finally {
+      // Retire synchronously with the last revision check so no writer joins a settled pump.
       this.flushInFlight = null;
     }
   }
 
-  /**
-   * Durable write flush: wait out any in-flight coalesced pump first so two
-   * native flushes never overlap, then flush directly so the caller observes
-   * the failure (putStringDurable / putNumberDurable abort on rejection).
-   */
-  private async flushDurable(store: preferences.Preferences): Promise<void> {
-    const pending: Promise<void> | null = this.flushInFlight;
-    if (pending !== null) {
-      await pending;
-    }
-    try {
-      await store.flush();
-    } catch (err) {
-      // Propagate as a rejection; the durable caller maps it to the abort error.
+  private async flushDurable(): Promise<void> {
+    const pending: Promise<number> = this.scheduleFlush();
+    const required: number = this.writeRevision;
+    if ((await pending) < required) {
       throw new Error('flush failed');
     }
   }
