@@ -63,15 +63,14 @@ export function computeProxyGateView(initialized: boolean, proxyRequired: boolea
     return switching;
   }
   if (!proxyRequired && snapshot.state === ProxyRuntimeState.IDLE) {
-    if (snapshot.approvedDirectNetworkId === 0) {
+    const id: number | undefined = snapshot.approvedDirectNetworkId;
+    if (id === undefined || !Number.isInteger(id) || id <= 0) {
       return { ready: false, statusText: snapshot.lastError || '等待确认当前网络…', errorText: '' };
     }
-    const direct: ProxyGateView = { ready: true, statusText: '', errorText: '' };
-    return direct;
+    return { ready: true, statusText: '', errorText: '' };
   }
   if (proxyRequired && snapshot.state === ProxyRuntimeState.RUNNING && snapshot.verifiedExitReady === true) {
-    const ready: ProxyGateView = { ready: true, statusText: '', errorText: '' };
-    return ready;
+    return { ready: true, statusText: '', errorText: '' };
   }
   if (snapshot.state === ProxyRuntimeState.ERROR) {
     const failed: ProxyGateView = {
