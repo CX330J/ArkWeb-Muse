@@ -1,3 +1,5 @@
+import portableProfilesTest from './PortableProfiles.test';
+import portableCapsuleTest from './PortableCapsule.test';
 import listenerPortsTest from './ListenerPorts.test';
 import { describe, it, expect } from '@ohos/hypium';
 import abilityTest from './Ability.test';
@@ -37,6 +39,8 @@ import nodeListModelTest from './NodeListModel.test';
 
 export default function testsuite() {
   listenerPortsTest();
+  portableCapsuleTest();
+  portableProfilesTest();
   abilityTest();
   contractsSmokeTest();
   coreSecurityTest();
