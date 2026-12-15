@@ -126,6 +126,11 @@ export const BLANKLESS_KEY_PREFIX: string = 'muse_bl_v1:';
  */
 export const BLANKLESS_MAX_ROUTE_LENGTH: number = 512;
 
+/** Reject oversized input before scanning or allocating route substrings. */
+const BLANKLESS_MAX_RAW_URL_LENGTH: number = 4096;
+/** Largest exactly representable integer epoch (2^53 - 1). */
+const BLANKLESS_MAX_SESSION_EPOCH: number = Number.MAX_SAFE_INTEGER;
+
 /** SDK maximum key length in characters (WV:4901-4902, 4928-4930). */
 export const BLANKLESS_SDK_MAX_KEY_LENGTH: number = 2048;
 
@@ -284,14 +289,23 @@ export function fnv1a32Hex(input: string): string {
 
 /** True for muse.ai and any subdomain, and nothing else. */
 function isMuseHostName(host: string): boolean {
-  if (host === MUSE_HOST) {
-    return true;
-  }
-  const suffix: string = '.' + MUSE_HOST;
-  if (host.length <= suffix.length) {
+  if (host.length === 0 || host.length > 253 ||
+    (host !== MUSE_HOST && !host.endsWith('.' + MUSE_HOST))) {
     return false;
   }
-  return host.endsWith(suffix);
+  const labels: Array<string> = host.split('.');
+  for (const label of labels) {
+    if (label.length === 0 || label.length > 63 || label.startsWith('-') || label.endsWith('-')) {
+      return false;
+    }
+    for (let i = 0; i < label.length; i++) {
+      const code: number = label.charCodeAt(i);
+      if (!((code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code === 45)) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 /**
@@ -358,7 +372,11 @@ function compactMusePath(path: string): string {
  * unsafe path characters and dot segments all return '' (fail closed).
  * Idempotent: normalize(normalize(x)) === normalize(x).
  */
-export function normalizeMuseRoute(rawUrl: string): string {
+export function normalizeMuseRoute(rawUrl: string | null | undefined): string {
+  if (rawUrl === null || rawUrl === undefined || typeof rawUrl !== 'string' ||
+    rawUrl.length > BLANKLESS_MAX_RAW_URL_LENGTH) {
+    return '';
+  }
   const raw: string = rawUrl.trim();
   if (raw.length === 0) {
     return '';
@@ -437,11 +455,14 @@ export function normalizeMuseRoute(rawUrl: string): string {
  */
 export function buildBlanklessKey(profileId: string, sessionEpoch: number,
   normalizedRoute: string, isDark: boolean, visualRevision: string): string {
+  if (typeof profileId !== 'string' || typeof visualRevision !== 'string' ||
+    typeof isDark !== 'boolean') { return ''; }
   const profile: string = profileId.trim();
   if (profile.length === 0) {
     return '';
   }
-  if (!Number.isFinite(sessionEpoch) || !Number.isInteger(sessionEpoch) || sessionEpoch <= 0) {
+  if (!Number.isFinite(sessionEpoch) || !Number.isInteger(sessionEpoch) || sessionEpoch <= 0 ||
+    sessionEpoch > BLANKLESS_MAX_SESSION_EPOCH) {
     return '';
   }
   const route: string = normalizeMuseRoute(normalizedRoute);
@@ -472,19 +493,19 @@ export function buildBlanklessKey(profileId: string, sessionEpoch: number,
  */
 export function evaluateBlanklessEligibility(
   input: BlanklessEligibilityInput): BlanklessEligibilityResult {
-  if (!input.enabledByFeatureFlag) {
+  if (input === null || input === undefined || input.enabledByFeatureFlag !== true) {
     const disabled: BlanklessEligibilityResult = {
       allowed: false, key: '', reason: BLANKLESS_REASON_DISABLED
     };
     return disabled;
   }
-  if (input.isIncognito) {
+  if (input.isIncognito !== false) {
     const incognito: BlanklessEligibilityResult = {
       allowed: false, key: '', reason: BLANKLESS_REASON_INCOGNITO
     };
     return incognito;
   }
-  if (!input.proxyGateReady) {
+  if (input.proxyGateReady !== true) {
     const gateClosed: BlanklessEligibilityResult = {
       allowed: false, key: '', reason: BLANKLESS_REASON_GATE_CLOSED
     };
@@ -512,13 +533,29 @@ export function evaluateBlanklessEligibility(
  * detection for future loads), `set(key, true)` is deliberately skipped.
  */
 export function shouldActivateBlanklessFromInfo(info: BlanklessInfoLike): boolean {
+  if (info === null || typeof info !== 'object') {
+    return false;
+  }
   if (info.errCode !== BLANKLESS_ERR_SUCCESS) {
     return false;
   }
   if (!Number.isFinite(info.similarity)) {
     return false;
   }
-  return info.similarity >= BLANKLESS_MIN_SIMILARITY;
+  return info.similarity >= BLANKLESS_MIN_SIMILARITY && info.similarity <= 1;
+}
+
+/** Copy only finite numeric fields from an SDK/provider result. */
+export function sanitizeBlanklessInfo(value: BlanklessInfoLike | null): BlanklessInfoLike {
+  if (value === null || typeof value !== 'object') {
+    return emptyBlanklessInfo();
+  }
+  const errCode: number = Number.isSafeInteger(value.errCode) ? value.errCode : BLANKLESS_ERR_UNKNOWN;
+  const similarity: number = Number.isFinite(value.similarity) && value.similarity >= 0 &&
+    value.similarity <= 1 ? value.similarity : 0;
+  const loadingTime: number = Number.isFinite(value.loadingTime) && value.loadingTime >= 0 &&
+    value.loadingTime <= Number.MAX_SAFE_INTEGER ? Math.round(value.loadingTime) : 0;
+  return { errCode: errCode, similarity: similarity, loadingTime: loadingTime };
 }
 
 /** Neutral info value: never SUCCESS, so it can never activate anything. */
@@ -552,7 +589,7 @@ export function emptyBlanklessInfo(): BlanklessInfoLike {
  */
 export function shouldDeferSpinnerForActivatedBlankless(blanklessActivated: boolean,
   isIncognito: boolean, proxyGateReady: boolean): boolean {
-  return blanklessActivated && !isIncognito && proxyGateReady;
+  return blanklessActivated === true && isIncognito === false && proxyGateReady === true;
 }
 
 /**
@@ -624,6 +661,7 @@ export class BlanklessSessionController {
     this.pendingInfoSucceeded = false;
     this.activeKey = '';
     this.activeGeneration = 0;
+    const generation: number = this.generation;
     const decision: BlanklessEligibilityResult = evaluateBlanklessEligibility(input);
     if (!decision.allowed) {
       const blocked: BlanklessPrepareResult = {
@@ -638,12 +676,18 @@ export class BlanklessSessionController {
     }
     let info: BlanklessInfoLike = emptyBlanklessInfo();
     try {
-      info = infoProvider(decision.key);
+      // Providers are external/native boundaries; malformed values must be
+      // reduced to the neutral result instead of escaping into ArkUI code.
+      info = sanitizeBlanklessInfo(infoProvider(decision.key));
     } catch (err) {
       // Unbound controller / unsupported engine: keep snapshots disabled.
       info = emptyBlanklessInfo();
     }
     const activate: boolean = shouldActivateBlanklessFromInfo(info);
+    if (generation !== this.generation) {
+      return { prepared: false, generation: generation, key: '',
+        reason: BLANKLESS_REASON_STALE_GENERATION, activateOnCommit: false, info: emptyBlanklessInfo() };
+    }
     this.pendingKey = decision.key;
     this.pendingGeneration = this.generation;
     this.pendingActivate = activate;
@@ -732,6 +776,11 @@ export class BlanklessSessionController {
       errorCode = activator(key, shouldActivate);
     } catch (err) {
       errorCode = BLANKLESS_ERR_UNKNOWN;
+    }
+    if (!Number.isSafeInteger(errorCode)) { errorCode = BLANKLESS_ERR_UNKNOWN; }
+    if (expectedGeneration !== this.generation) {
+      return { committed: false, activated: false, key: '', errorCode: BLANKLESS_ERR_UNKNOWN,
+        reason: BLANKLESS_REASON_STALE_GENERATION };
     }
     if (!shouldActivate) {
       // `set(key, false)` was issued; interpolation stays OFF (`activated`
@@ -850,7 +899,7 @@ export function configureBlanklessCacheCapacitySafe(
 @SuppressWarnings({ rules: [SuppressWarningsType.SYSCAP] })
 export function queryBlanklessInfoSafe(controller: webview.WebviewController | null,
   key: string): BlanklessInfoLike {
-  if (controller === null || key.length === 0 || key.length > BLANKLESS_SDK_MAX_KEY_LENGTH) {
+  if ((controller === null || controller === undefined) || typeof key !== 'string' || key.length === 0 || key.length > BLANKLESS_SDK_MAX_KEY_LENGTH) {
     return emptyBlanklessInfo();
   }
   try {
@@ -860,7 +909,7 @@ export function queryBlanklessInfoSafe(controller: webview.WebviewController | n
       similarity: info.similarity,
       loadingTime: info.loadingTime
     };
-    return copy;
+    return sanitizeBlanklessInfo(copy);
   } catch (err) {
     return emptyBlanklessInfo();
   }
@@ -875,17 +924,18 @@ export function queryBlanklessInfoSafe(controller: webview.WebviewController | n
 @SuppressWarnings({ rules: [SuppressWarningsType.SYSCAP] })
 export function enableBlanklessLoadingSafe(controller: webview.WebviewController | null,
   key: string, isStart: boolean = true): number {
-  if (controller === null) {
+  if ((controller === null || controller === undefined)) {
     return BLANKLESS_ERR_CONTROLLER_NOT_INITED;
   }
-  if (key.length === 0 || key.length > BLANKLESS_SDK_MAX_KEY_LENGTH) {
+  if (typeof key !== 'string' || key.length === 0 || key.length > BLANKLESS_SDK_MAX_KEY_LENGTH) {
     return BLANKLESS_ERR_INVALID_PARAM;
   }
   try {
+    if (typeof isStart !== 'boolean') { return BLANKLESS_ERR_INVALID_PARAM; }
     const code: number = controller.setBlanklessLoadingWithKey(key, isStart);
     // Defensive: a stub/unsupported engine must map to ERR_UNKNOWN rather
     // than a non-numeric value that could never equal SUCCESS anyway.
-    return Number.isFinite(code) ? code : BLANKLESS_ERR_UNKNOWN;
+    return Number.isSafeInteger(code) ? code : BLANKLESS_ERR_UNKNOWN;
   } catch (err) {
     return BLANKLESS_ERR_UNKNOWN;
   }

@@ -429,15 +429,17 @@ export struct FingerprintDetailSheet {
 
   // --- Draft fields (initialized from the profile) ---
   @State private draftPresetId: string = '';
-  @State private draftDeviceLabel: string = '';
+  /** Not rendered directly — persists into the saved fingerprint. */
+  private draftDeviceLabel: string = '';
   @State private draftDeviceModel: string = '';
   @State private draftAndroidVersion: string = '';
-  /** Preserved verbatim on save; not exposed (no runtime effect). */
-  @State private draftBuildId: string = '';
+  /** Preserved verbatim on save; not rendered (no runtime effect). */
+  private draftBuildId: string = '';
   @State private draftChromeMajor: number = 131;
   @State private draftChromeFullVersion: string = '';
   @State private draftUserAgent: string = '';
-  @State private draftPlatformVersion: string = '';
+  /** Not rendered directly — persists into the saved fingerprint. */
+  private draftPlatformVersion: string = '';
   @State private draftScreenWidthText: string = '';
   @State private draftScreenHeightText: string = '';
   @State private draftDprText: string = '';
@@ -463,6 +465,9 @@ export struct FingerprintDetailSheet {
 
   /** Profile id whose fingerprint is currently loaded into the draft. */
   private syncedProfileId: string = '';
+  /** True after unmount — pending dialog actions must not fire host callbacks. */
+  private disposed: boolean = false;
+  private lifecycleEpoch: number = 0;
 
   /**
    * Holds the vsync pump at 120 Hz while the sheet scrolls; the idle timeout
@@ -474,7 +479,46 @@ export struct FingerprintDetailSheet {
     return getPalette(this.isDark);
   }
 
+  /**
+   * Runs one draft mutation inside a 120 Hz animation. Refuses after unmount
+   * and re-checks disposal inside the callback so an in-flight animation can
+   * never write @State on a detached sheet.
+   */
+  private animateState(durationMs: number, update: () => void): void {
+    if (this.disposed) {
+      return;
+    }
+    const epoch: number = this.lifecycleEpoch;
+    animateAt120Hz(this.getUIContext(), durationMs,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        if (!this.disposed && epoch === this.lifecycleEpoch) {
+          update();
+        }
+      });
+  }
+
+  /** Structural equality for the validation error list. */
+  private sameErrors(next: Array<string>): boolean {
+    if (this.saveErrors.length !== next.length) {
+      return false;
+    }
+    for (let i = 0; i < next.length; i++) {
+      if (this.saveErrors[i] !== next[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Writes saveErrors only when the visible list actually changed. */
+  private setSaveErrors(next: Array<string>): void {
+    if (!this.sameErrors(next)) {
+      this.saveErrors = next;
+    }
+  }
+
   aboutToAppear(): void {
+    this.disposed = false;
     // A reused/re-appeared instance gets a fresh pump after teardown.
     if (this.scrollBooster.isDisposed()) {
       this.scrollBooster = new DisplaySync120HzBooster();
@@ -483,6 +527,8 @@ export struct FingerprintDetailSheet {
   }
 
   aboutToDisappear(): void {
+    this.disposed = true;
+    this.lifecycleEpoch++;
     this.scrollBooster.dispose();
   }
 
@@ -492,7 +538,7 @@ export struct FingerprintDetailSheet {
    * of the same profile never clobber in-progress edits.
    */
   syncFromProfile(): void {
-    if (this.profile.id === this.syncedProfileId) {
+    if (this.disposed || this.profile.id === this.syncedProfileId) {
       return;
     }
     this.loadDraftFromProfile();
@@ -500,40 +546,97 @@ export struct FingerprintDetailSheet {
 
   /** Loads every draft field from the bound profile. */
   private loadDraftFromProfile(): void {
+    this.lifecycleEpoch++;
     const fp: MobileUsFingerprint = this.profile.fingerprint;
-    this.draftPresetId = fp.presetId;
+    if (this.draftPresetId !== fp.presetId) {
+      this.draftPresetId = fp.presetId;
+    }
     this.draftDeviceLabel = fp.deviceLabel;
-    this.draftDeviceModel = fp.deviceModel;
-    this.draftAndroidVersion = fp.androidVersion;
+    if (this.draftDeviceModel !== fp.deviceModel) {
+      this.draftDeviceModel = fp.deviceModel;
+    }
+    if (this.draftAndroidVersion !== fp.androidVersion) {
+      this.draftAndroidVersion = fp.androidVersion;
+    }
     this.draftBuildId = fp.buildId;
-    this.draftChromeMajor = fp.chromeMajor;
-    this.draftChromeFullVersion = fp.chromeFullVersion;
-    this.draftUserAgent = fp.userAgent;
+    if (this.draftChromeMajor !== fp.chromeMajor) {
+      this.draftChromeMajor = fp.chromeMajor;
+    }
+    if (this.draftChromeFullVersion !== fp.chromeFullVersion) {
+      this.draftChromeFullVersion = fp.chromeFullVersion;
+    }
+    if (this.draftUserAgent !== fp.userAgent) {
+      this.draftUserAgent = fp.userAgent;
+    }
     this.draftPlatformVersion = fp.platformVersion;
-    this.draftScreenWidthText = fp.screenWidth.toString();
-    this.draftScreenHeightText = fp.screenHeight.toString();
-    this.draftDprText = fp.devicePixelRatio.toString();
-    this.draftHardwareConcurrency = fp.hardwareConcurrency;
-    this.draftDeviceMemory = fp.deviceMemory;
-    this.draftMaxTouchPoints = fp.maxTouchPoints;
-    this.draftWebglVendor = fp.webglVendor;
-    this.draftWebglRenderer = fp.webglRenderer;
-    this.draftTimezone = fp.timezone;
+    const widthText: string = fp.screenWidth.toString();
+    if (this.draftScreenWidthText !== widthText) {
+      this.draftScreenWidthText = widthText;
+    }
+    const heightText: string = fp.screenHeight.toString();
+    if (this.draftScreenHeightText !== heightText) {
+      this.draftScreenHeightText = heightText;
+    }
+    const dprText: string = fp.devicePixelRatio.toString();
+    if (this.draftDprText !== dprText) {
+      this.draftDprText = dprText;
+    }
+    if (this.draftHardwareConcurrency !== fp.hardwareConcurrency) {
+      this.draftHardwareConcurrency = fp.hardwareConcurrency;
+    }
+    if (this.draftDeviceMemory !== fp.deviceMemory) {
+      this.draftDeviceMemory = fp.deviceMemory;
+    }
+    if (this.draftMaxTouchPoints !== fp.maxTouchPoints) {
+      this.draftMaxTouchPoints = fp.maxTouchPoints;
+    }
+    if (this.draftWebglVendor !== fp.webglVendor) {
+      this.draftWebglVendor = fp.webglVendor;
+    }
+    if (this.draftWebglRenderer !== fp.webglRenderer) {
+      this.draftWebglRenderer = fp.webglRenderer;
+    }
+    if (this.draftTimezone !== fp.timezone) {
+      this.draftTimezone = fp.timezone;
+    }
     // Legacy/unknown tags fall back to en-US so the chip row always has a
     // selected option.
-    this.draftLocale = isFingerprintLocaleId(fp.locale) ? fp.locale : 'en-US';
-    this.draftSeedText = fp.seed.toString();
-    this.draftCanvasNoise = fp.canvasNoiseEnabled;
-    this.draftWebglNoise = fp.webglNoiseEnabled;
-    this.draftAudioNoise = fp.audioNoiseEnabled;
-    this.draftClientRectsNoise = fp.clientRectsNoiseEnabled;
-    this.draftWebrtcProtection = fp.webrtcProtectionEnabled;
-    this.draftHideWebView = fp.hideWebViewArtifacts;
+    const nextLocale: string = isFingerprintLocaleId(fp.locale) ? fp.locale : 'en-US';
+    if (this.draftLocale !== nextLocale) {
+      this.draftLocale = nextLocale;
+    }
+    const seedText: string = fp.seed.toString();
+    if (this.draftSeedText !== seedText) {
+      this.draftSeedText = seedText;
+    }
+    if (this.draftCanvasNoise !== fp.canvasNoiseEnabled) {
+      this.draftCanvasNoise = fp.canvasNoiseEnabled;
+    }
+    if (this.draftWebglNoise !== fp.webglNoiseEnabled) {
+      this.draftWebglNoise = fp.webglNoiseEnabled;
+    }
+    if (this.draftAudioNoise !== fp.audioNoiseEnabled) {
+      this.draftAudioNoise = fp.audioNoiseEnabled;
+    }
+    if (this.draftClientRectsNoise !== fp.clientRectsNoiseEnabled) {
+      this.draftClientRectsNoise = fp.clientRectsNoiseEnabled;
+    }
+    if (this.draftWebrtcProtection !== fp.webrtcProtectionEnabled) {
+      this.draftWebrtcProtection = fp.webrtcProtectionEnabled;
+    }
+    if (this.draftHideWebView !== fp.hideWebViewArtifacts) {
+      this.draftHideWebView = fp.hideWebViewArtifacts;
+    }
     // A stored UA identical to the device-derived one means auto-sync was on.
     const derivedUa: string = buildMobileUserAgent(fp.androidVersion, fp.deviceModel,
       fp.chromeFullVersion);
-    this.autoSyncUa = fp.userAgent.trim() === '' || fp.userAgent === derivedUa;
-    this.saveErrors = [];
+    const nextAutoSync: boolean = fp.userAgent.trim() === '' || fp.userAgent === derivedUa;
+    if (this.autoSyncUa !== nextAutoSync) {
+      this.autoSyncUa = nextAutoSync;
+    }
+    if (this.saveErrors.length > 0) {
+      this.saveErrors = [];
+    }
     this.syncedProfileId = this.profile.id;
   }
 
@@ -548,31 +651,69 @@ export struct FingerprintDetailSheet {
   }
 
   private applyPreset(preset: MobileDevicePreset): void {
-    this.draftPresetId = preset.id;
+    if (this.disposed) {
+      return;
+    }
+    if (this.draftPresetId !== preset.id) {
+      this.draftPresetId = preset.id;
+    }
     this.draftDeviceLabel = preset.displayName + ' (US)';
-    this.draftDeviceModel = preset.deviceModel;
-    this.draftAndroidVersion = preset.androidVersion;
+    if (this.draftDeviceModel !== preset.deviceModel) {
+      this.draftDeviceModel = preset.deviceModel;
+    }
+    if (this.draftAndroidVersion !== preset.androidVersion) {
+      this.draftAndroidVersion = preset.androidVersion;
+    }
     this.draftBuildId = preset.buildId;
-    this.draftChromeMajor = preset.chromeMajor;
-    this.draftChromeFullVersion = preset.chromeFullVersion;
+    if (this.draftChromeMajor !== preset.chromeMajor) {
+      this.draftChromeMajor = preset.chromeMajor;
+    }
+    if (this.draftChromeFullVersion !== preset.chromeFullVersion) {
+      this.draftChromeFullVersion = preset.chromeFullVersion;
+    }
     this.draftPlatformVersion = preset.androidVersion + '.0.0';
-    this.draftScreenWidthText = preset.screenWidth.toString();
-    this.draftScreenHeightText = preset.screenHeight.toString();
-    this.draftDprText = preset.devicePixelRatio.toString();
-    this.draftHardwareConcurrency = preset.hardwareConcurrency;
-    this.draftDeviceMemory = preset.deviceMemory;
-    this.draftMaxTouchPoints = preset.maxTouchPoints;
-    this.draftWebglVendor = preset.webglVendor;
-    this.draftWebglRenderer = preset.webglRenderer;
+    const widthText: string = preset.screenWidth.toString();
+    if (this.draftScreenWidthText !== widthText) {
+      this.draftScreenWidthText = widthText;
+    }
+    const heightText: string = preset.screenHeight.toString();
+    if (this.draftScreenHeightText !== heightText) {
+      this.draftScreenHeightText = heightText;
+    }
+    const dprText: string = preset.devicePixelRatio.toString();
+    if (this.draftDprText !== dprText) {
+      this.draftDprText = dprText;
+    }
+    if (this.draftHardwareConcurrency !== preset.hardwareConcurrency) {
+      this.draftHardwareConcurrency = preset.hardwareConcurrency;
+    }
+    if (this.draftDeviceMemory !== preset.deviceMemory) {
+      this.draftDeviceMemory = preset.deviceMemory;
+    }
+    if (this.draftMaxTouchPoints !== preset.maxTouchPoints) {
+      this.draftMaxTouchPoints = preset.maxTouchPoints;
+    }
+    if (this.draftWebglVendor !== preset.webglVendor) {
+      this.draftWebglVendor = preset.webglVendor;
+    }
+    if (this.draftWebglRenderer !== preset.webglRenderer) {
+      this.draftWebglRenderer = preset.webglRenderer;
+    }
     if (this.autoSyncUa) {
-      this.draftUserAgent = buildMobileUserAgent(preset.androidVersion, preset.deviceModel,
+      const nextUa: string = buildMobileUserAgent(preset.androidVersion, preset.deviceModel,
         preset.chromeFullVersion);
+      if (this.draftUserAgent !== nextUa) {
+        this.draftUserAgent = nextUa;
+      }
     }
   }
 
   private syncUaFromDeviceFields(): void {
     if (this.autoSyncUa) {
-      this.draftUserAgent = this.autoUaPreview();
+      const nextUa: string = this.autoUaPreview();
+      if (this.draftUserAgent !== nextUa) {
+        this.draftUserAgent = nextUa;
+      }
     }
   }
 
@@ -594,8 +735,10 @@ export struct FingerprintDetailSheet {
 
   /** Mirrors chromeMajor from the typed full version so hints never drift. */
   private syncChromeMajorFromFullVersion(fullVersion: string): void {
-    const majorParsed: number = Math.round(Number(fullVersion.split('.')[0]));
-    if (isFinite(majorParsed) && majorParsed > 0) {
+    const dot: number = fullVersion.indexOf('.');
+    const head: string = dot >= 0 ? fullVersion.substring(0, dot) : fullVersion;
+    const majorParsed: number = Math.round(Number(head));
+    if (isFinite(majorParsed) && majorParsed > 0 && this.draftChromeMajor !== majorParsed) {
       this.draftChromeMajor = majorParsed;
     }
   }
@@ -657,9 +800,12 @@ export struct FingerprintDetailSheet {
   }
 
   private trySave(): void {
+    if (this.disposed) {
+      return;
+    }
     const draft: MobileUsFingerprint = this.buildDraft();
     const validation: MobileDraftValidation = validateMobileFingerprintDraft(draft);
-    this.saveErrors = validation.errors;
+    this.setSaveErrors(validation.errors);
     if (!validation.isValid) {
       return;
     }
@@ -667,8 +813,14 @@ export struct FingerprintDetailSheet {
   }
 
   private randomizeSeed(): void {
+    if (this.disposed) {
+      return;
+    }
     const nextSeed: number = Math.floor(Math.random() * 2147483000) + 1;
-    this.draftSeedText = nextSeed.toString();
+    const nextSeedText: string = nextSeed.toString();
+    if (this.draftSeedText !== nextSeedText) {
+      this.draftSeedText = nextSeedText;
+    }
   }
 
   /**
@@ -676,6 +828,10 @@ export struct FingerprintDetailSheet {
    * never silently replace a carefully tuned fingerprint.
    */
   private confirmRandomize(): void {
+    if (this.disposed) {
+      return;
+    }
+    const epoch: number = this.lifecycleEpoch;
     const params: AlertDialogParamWithButtons = {
       title: '随机换机',
       message: '将随机生成一套全新的美区设备指纹，当前未保存的修改会丢失。',
@@ -689,11 +845,17 @@ export struct FingerprintDetailSheet {
         value: '随机换机',
         fontColor: PRIMARY_ACTION_BLUE,
         action: (): void => {
-          this.onRandomize();
+          if (!this.disposed && epoch === this.lifecycleEpoch) {
+            this.onRandomize();
+          }
         }
       }
     };
-    this.getUIContext().showAlertDialog(params);
+    try {
+      this.getUIContext().showAlertDialog(params);
+    } catch (err) {
+      // UIContext torn down (sheet dismissed) — the action is dropped.
+    }
   }
 
   /** Live one-line model summary for the header card. */
@@ -857,10 +1019,9 @@ export struct FingerprintDetailSheet {
               height: touchBandHeight(32)
             })
             .onClick((): void => {
-              animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
-                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-                  this.applyPreset(preset);
-                });
+              this.animateState(CHIP_ANIM_MS, (): void => {
+                this.applyPreset(preset);
+              });
             })
             .accessibilityText('机型预设 ' + preset.displayName)
           }, (preset: MobileDevicePreset) => {
@@ -900,8 +1061,13 @@ export struct FingerprintDetailSheet {
             .border({ width: 0.5, color: this.palette().border })
             .height(FIELD_HEIGHT)
             .onChange((value: string): void => {
+              if (this.draftDeviceModel === value) {
+                return;
+              }
               // Manual edit → the draft no longer matches the preset chip.
-              this.draftPresetId = '';
+              if (this.draftPresetId !== '') {
+                this.draftPresetId = '';
+              }
               this.draftDeviceModel = value;
               this.draftDeviceLabel = value.trim() === '' ? '' : value.trim() + ' (US)';
               this.syncUaFromDeviceFields();
@@ -922,7 +1088,12 @@ export struct FingerprintDetailSheet {
             .border({ width: 0.5, color: this.palette().border })
             .height(FIELD_HEIGHT)
             .onChange((value: string): void => {
-              this.draftPresetId = '';
+              if (this.draftAndroidVersion === value) {
+                return;
+              }
+              if (this.draftPresetId !== '') {
+                this.draftPresetId = '';
+              }
               this.draftAndroidVersion = value;
               this.draftPlatformVersion = value + '.0.0';
               this.syncUaFromDeviceFields();
@@ -969,10 +1140,11 @@ export struct FingerprintDetailSheet {
                 height: touchBandHeight(32)
               })
               .onClick((): void => {
-                animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
-                  curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                this.animateState(CHIP_ANIM_MS, (): void => {
+                  if (this.draftTimezone !== tz) {
                     this.draftTimezone = tz;
-                  });
+                  }
+                });
               })
               .accessibilityText('时区 ' + timezoneCityLabel(tz))
             }, (tz: UsTimezoneId) => {
@@ -1039,10 +1211,11 @@ export struct FingerprintDetailSheet {
                 height: touchBandHeight(32)
               })
               .onClick((): void => {
-                animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
-                  curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                this.animateState(CHIP_ANIM_MS, (): void => {
+                  if (this.draftLocale !== localeInfo.id) {
                     this.draftLocale = localeInfo.id;
-                  });
+                  }
+                });
               })
               .accessibilityText('语言 ' + localeInfo.displayLabel)
             }, (localeInfo: FingerprintLocaleInfo) => {
@@ -1111,10 +1284,11 @@ export struct FingerprintDetailSheet {
               height: touchBandHeight(SEGMENT_HEIGHT)
             })
             .onClick((): void => {
-              animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
-                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+              this.animateState(CHIP_ANIM_MS, (): void => {
+                if (this.draftHardwareConcurrency !== option) {
                   this.draftHardwareConcurrency = option;
-                });
+                }
+              });
             })
             .accessibilityText('CPU 核心 ' + option.toString())
           }, (option: number) => {
@@ -1158,10 +1332,11 @@ export struct FingerprintDetailSheet {
               height: touchBandHeight(SEGMENT_HEIGHT)
             })
             .onClick((): void => {
-              animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
-                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+              this.animateState(CHIP_ANIM_MS, (): void => {
+                if (this.draftDeviceMemory !== option) {
                   this.draftDeviceMemory = option;
-                });
+                }
+              });
             })
             .accessibilityText('设备内存 ' + option.toString() + ' GB')
           }, (option: number) => {
@@ -1205,10 +1380,11 @@ export struct FingerprintDetailSheet {
               height: touchBandHeight(SEGMENT_HEIGHT)
             })
             .onClick((): void => {
-              animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
-                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+              this.animateState(CHIP_ANIM_MS, (): void => {
+                if (this.draftMaxTouchPoints !== option) {
                   this.draftMaxTouchPoints = option;
-                });
+                }
+              });
             })
             .accessibilityText('最大触点数 ' + option.toString())
           }, (option: number) => {
@@ -1243,7 +1419,9 @@ export struct FingerprintDetailSheet {
             height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
           })
           .onChange((value: boolean): void => {
-            this.draftCanvasNoise = value;
+            if (this.draftCanvasNoise !== value) {
+              this.draftCanvasNoise = value;
+            }
           })
           .accessibilityText('Canvas 2D 噪声')
       }
@@ -1269,7 +1447,9 @@ export struct FingerprintDetailSheet {
             height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
           })
           .onChange((value: boolean): void => {
-            this.draftWebglNoise = value;
+            if (this.draftWebglNoise !== value) {
+              this.draftWebglNoise = value;
+            }
           })
           .accessibilityText('WebGL 噪声')
       }
@@ -1295,7 +1475,9 @@ export struct FingerprintDetailSheet {
             height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
           })
           .onChange((value: boolean): void => {
-            this.draftAudioNoise = value;
+            if (this.draftAudioNoise !== value) {
+              this.draftAudioNoise = value;
+            }
           })
           .accessibilityText('AudioContext 噪声')
       }
@@ -1321,7 +1503,9 @@ export struct FingerprintDetailSheet {
             height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
           })
           .onChange((value: boolean): void => {
-            this.draftClientRectsNoise = value;
+            if (this.draftClientRectsNoise !== value) {
+              this.draftClientRectsNoise = value;
+            }
           })
           .accessibilityText('ClientRects 噪声')
       }
@@ -1347,7 +1531,9 @@ export struct FingerprintDetailSheet {
             height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
           })
           .onChange((value: boolean): void => {
-            this.draftWebrtcProtection = value;
+            if (this.draftWebrtcProtection !== value) {
+              this.draftWebrtcProtection = value;
+            }
           })
           .accessibilityText('WebRTC 防真实 IP 泄漏')
       }
@@ -1373,7 +1559,9 @@ export struct FingerprintDetailSheet {
             height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
           })
           .onChange((value: boolean): void => {
-            this.draftHideWebView = value;
+            if (this.draftHideWebView !== value) {
+              this.draftHideWebView = value;
+            }
           })
           .accessibilityText('隐藏 WebView 特征')
       }
@@ -1412,10 +1600,9 @@ export struct FingerprintDetailSheet {
       .alignItems(VerticalAlign.Center)
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
       .onClick((): void => {
-        animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
-          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-            this.advancedExpanded = !this.advancedExpanded;
-          });
+        this.animateState(DRAWER_ANIM_MS, (): void => {
+          this.advancedExpanded = !this.advancedExpanded;
+        });
       })
       .accessibilityText(this.advancedExpanded ? '收起高级参数' : '展开高级参数')
 
@@ -1437,7 +1624,9 @@ export struct FingerprintDetailSheet {
                 .height(FIELD_HEIGHT)
                 .type(InputType.Number)
                 .onChange((value: string): void => {
-                  this.draftScreenWidthText = value;
+                  if (this.draftScreenWidthText !== value) {
+                    this.draftScreenWidthText = value;
+                  }
                 })
                 .accessibilityText('屏幕宽度')
             }
@@ -1454,7 +1643,9 @@ export struct FingerprintDetailSheet {
                 .height(FIELD_HEIGHT)
                 .type(InputType.Number)
                 .onChange((value: string): void => {
-                  this.draftScreenHeightText = value;
+                  if (this.draftScreenHeightText !== value) {
+                    this.draftScreenHeightText = value;
+                  }
                 })
                 .accessibilityText('屏幕高度')
             }
@@ -1471,7 +1662,9 @@ export struct FingerprintDetailSheet {
                 .height(FIELD_HEIGHT)
                 .type(InputType.NUMBER_DECIMAL)
                 .onChange((value: string): void => {
-                  this.draftDprText = value;
+                  if (this.draftDprText !== value) {
+                    this.draftDprText = value;
+                  }
                 })
                 .accessibilityText('设备像素比')
             }
@@ -1497,7 +1690,12 @@ export struct FingerprintDetailSheet {
             .border({ width: 0.5, color: this.palette().border })
             .height(FIELD_HEIGHT)
             .onChange((value: string): void => {
-              this.draftPresetId = '';
+              if (this.draftChromeFullVersion === value) {
+                return;
+              }
+              if (this.draftPresetId !== '') {
+                this.draftPresetId = '';
+              }
               this.draftChromeFullVersion = value;
               this.syncChromeMajorFromFullVersion(value);
               this.syncUaFromDeviceFields();
@@ -1525,7 +1723,9 @@ export struct FingerprintDetailSheet {
             .border({ width: 0.5, color: this.palette().border })
             .height(FIELD_HEIGHT)
             .onChange((value: string): void => {
-              this.draftWebglVendor = value;
+              if (this.draftWebglVendor !== value) {
+                this.draftWebglVendor = value;
+              }
             })
             .accessibilityText('WebGL Vendor')
         }
@@ -1545,7 +1745,9 @@ export struct FingerprintDetailSheet {
             .border({ width: 0.5, color: this.palette().border })
             .height(FIELD_HEIGHT)
             .onChange((value: string): void => {
-              this.draftWebglRenderer = value;
+              if (this.draftWebglRenderer !== value) {
+                this.draftWebglRenderer = value;
+              }
             })
             .accessibilityText('WebGL Renderer')
         }
@@ -1571,9 +1773,14 @@ export struct FingerprintDetailSheet {
               height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
             })
             .onChange((value: boolean): void => {
-              this.autoSyncUa = value;
+              if (this.autoSyncUa !== value) {
+                this.autoSyncUa = value;
+              }
               if (value) {
-                this.draftUserAgent = this.autoUaPreview();
+                const nextUa: string = this.autoUaPreview();
+                if (this.draftUserAgent !== nextUa) {
+                  this.draftUserAgent = nextUa;
+                }
               }
             })
             .accessibilityText('自动按机型同步 UA')
@@ -1606,7 +1813,9 @@ export struct FingerprintDetailSheet {
               .border({ width: 0.5, color: this.palette().border })
               .height(88)
               .onChange((value: string): void => {
-                this.draftUserAgent = value;
+                if (this.draftUserAgent !== value) {
+                  this.draftUserAgent = value;
+                }
               })
               .accessibilityText('自定义 User-Agent')
           }
@@ -1647,7 +1856,9 @@ export struct FingerprintDetailSheet {
               .type(InputType.Number)
               .layoutWeight(1)
               .onChange((value: string): void => {
-                this.draftSeedText = value;
+                if (this.draftSeedText !== value) {
+                  this.draftSeedText = value;
+                }
               })
               .accessibilityText('噪声种子')
             Button('换种子')

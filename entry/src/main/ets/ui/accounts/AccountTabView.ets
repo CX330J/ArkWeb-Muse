@@ -168,12 +168,33 @@ export struct AccountTabView {
   /** 250ms alert-presentation beat owned by showConfirm (P2-12). */
   private confirmTimer: number = -1;
   private disposed: boolean = false;
+  private lifecycleEpoch: number = 0;
   /** Last accepted account intent (dedupe of same-frame duplicate taps). */
   private lastIntentProfileId: string = '';
   private lastIntentAtMs: number = 0;
 
+  private animationEpoch: number = 0;
+
+  private animateState(durationMs: number, update: () => void): void {
+    if (this.disposed) { return; }
+    const epoch: number = this.lifecycleEpoch;
+    const animation: number = ++this.animationEpoch;
+    animateAt120Hz(this.getUIContext(), durationMs,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        if (!this.disposed && epoch === this.lifecycleEpoch && animation === this.animationEpoch) {
+          update();
+        }
+      });
+  }
+
   aboutToAppear(): void {
     this.disposed = false;
+    if (this.renamingProfileId !== '') {
+      this.renamingProfileId = '';
+    }
+    if (this.renameDraftText !== '') {
+      this.renameDraftText = '';
+    }
     // A reused/re-appeared instance gets a fresh pump after teardown.
     if (this.scrollBooster.isDisposed()) {
       this.scrollBooster = new DisplaySync120HzBooster();
@@ -182,7 +203,10 @@ export struct AccountTabView {
 
   aboutToDisappear(): void {
     this.disposed = true;
-    this.generalSettingsOpen = false;
+    this.lifecycleEpoch++;
+    if (this.generalSettingsOpen) {
+      this.generalSettingsOpen = false;
+    }
     this.scrollBooster.dispose();
     this.clearCreateGuardTimer();
     // A disposed view must never dispatch a stashed intent.
@@ -222,12 +246,18 @@ export struct AccountTabView {
       return;
     }
     this.createGuardArmed = true;
-    this.onCreateProfile();
     this.clearCreateGuardTimer();
-    this.createGuardTimer = setTimeout(() => {
+    const epoch: number = this.lifecycleEpoch;
+    const timer: number = setTimeout(() => {
+      if (this.disposed || epoch !== this.lifecycleEpoch || this.createGuardTimer !== timer) { return; }
       this.createGuardTimer = -1;
+      if (this.disposed) {
+        return;
+      }
       this.createGuardArmed = false;
     }, 0);
+    this.createGuardTimer = timer;
+    this.onCreateProfile();
   }
 
   /**
@@ -252,10 +282,15 @@ export struct AccountTabView {
    * ListItem near the top, so a scrolled-down list used to hide it.
    */
   private revealRenameBar(): void {
+    if (this.disposed) {
+      return;
+    }
     if (this.renameFocusTimer !== -1) {
       clearTimeout(this.renameFocusTimer);
     }
-    this.renameFocusTimer = setTimeout(() => {
+    const epoch: number = this.lifecycleEpoch;
+    const timer: number = setTimeout(() => {
+      if (this.disposed || epoch !== this.lifecycleEpoch || this.renameFocusTimer !== timer) { return; }
       this.renameFocusTimer = -1;
       if (this.disposed) {
         return;
@@ -273,12 +308,14 @@ export struct AccountTabView {
         // Focus is best-effort; the input remains tappable.
       }
     }, 120);
+    this.renameFocusTimer = timer;
   }
 
   /** Confirmation dialog shared by 清空会话 / 删除账号. */
   private showConfirm(title: string, message: string, confirmLabel: string,
     onConfirm: () => void): void {
-    if (this.disposed) {
+    const epoch: number = this.lifecycleEpoch;
+    if (this.disposed || epoch !== this.lifecycleEpoch) {
       return;
     }
     const params: AlertDialogParamWithButtons = {
@@ -296,7 +333,7 @@ export struct AccountTabView {
         action: (): void => {
           // Iter 51: the alert can outlive the tab (sheet closed mid-dialog);
           // a detached view must never fire a host callback.
-          if (!this.disposed) {
+          if (!this.disposed && epoch === this.lifecycleEpoch) {
             onConfirm();
           }
         }
@@ -307,9 +344,10 @@ export struct AccountTabView {
     if (this.confirmTimer !== -1) {
       clearTimeout(this.confirmTimer);
     }
-    this.confirmTimer = setTimeout(() => {
+    const timer: number = setTimeout(() => {
+      if (this.disposed || epoch !== this.lifecycleEpoch || this.confirmTimer !== timer) { return; }
       this.confirmTimer = -1;
-      if (this.disposed) {
+      if (this.disposed || epoch !== this.lifecycleEpoch) {
         return;
       }
       try {
@@ -318,6 +356,7 @@ export struct AccountTabView {
         // UIContext torn down (sheet dismissed) — the action is dropped.
       }
     }, 250);
+    this.confirmTimer = timer;
   }
 
   private confirmClearSession(profile: MuseAccountProfile): void {
@@ -386,6 +425,7 @@ export struct AccountTabView {
   }
 
   private openQuickMenu(profile: MuseAccountProfile): void {
+    const epoch: number = this.lifecycleEpoch;
     if (this.disposed || profile === undefined || profile === null) {
       return;
     }
@@ -397,7 +437,7 @@ export struct AccountTabView {
           {
             title: '指纹详情与修改',
             action: (): void => {
-              if (!this.disposed) {
+              if (!this.disposed && epoch === this.lifecycleEpoch) {
                 this.onEditFingerprint(profile.id);
               }
             }
@@ -405,13 +445,19 @@ export struct AccountTabView {
           {
             title: '重命名',
             action: (): void => {
-              if (this.disposed) {
+              if (this.disposed || epoch !== this.lifecycleEpoch) {
                 return;
               }
-              animateAt120Hz(this.getUIContext(), LIST_ITEM_ANIM_MS,
-                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-                  this.renamingProfileId = profile.id;
-                  this.renameDraftText = profile.name;
+              this.animateState(LIST_ITEM_ANIM_MS, (): void => {
+                  if (this.disposed || epoch !== this.lifecycleEpoch) {
+                    return;
+                  }
+                  if (this.renamingProfileId !== profile.id) {
+                    this.renamingProfileId = profile.id;
+                  }
+                  if (this.renameDraftText !== profile.name) {
+                    this.renameDraftText = profile.name;
+                  }
                 });
               this.revealRenameBar();
             }
@@ -419,7 +465,7 @@ export struct AccountTabView {
           {
             title: '随机新指纹',
             action: (): void => {
-              if (!this.disposed) {
+              if (!this.disposed && epoch === this.lifecycleEpoch) {
                 this.onRegenerateFingerprint(profile.id);
               }
             }
@@ -427,7 +473,7 @@ export struct AccountTabView {
           {
             title: '清空会话',
             action: (): void => {
-              if (!this.disposed) {
+              if (!this.disposed && epoch === this.lifecycleEpoch) {
                 this.confirmClearSession(profile);
               }
             }
@@ -435,7 +481,7 @@ export struct AccountTabView {
           {
             title: '删除账号',
             action: (): void => {
-              if (!this.disposed) {
+              if (!this.disposed && epoch === this.lifecycleEpoch) {
                 this.confirmDeleteProfile(profile);
               }
             }
@@ -469,19 +515,33 @@ export struct AccountTabView {
 
   /** Clears the rename bar synchronously (120 Hz settle for dependent UI). */
   private hideRenameBar(): void {
+    if (this.renameFocusTimer !== -1) {
+      clearTimeout(this.renameFocusTimer);
+      this.renameFocusTimer = -1;
+    }
     if (this.disposed) {
       return;
     }
     try {
-      animateAt120Hz(this.getUIContext(), LIST_ITEM_ANIM_MS,
-        curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-          this.renamingProfileId = '';
-          this.renameDraftText = '';
+      this.animateState(LIST_ITEM_ANIM_MS, (): void => {
+          if (this.disposed) {
+            return;
+          }
+          if (this.renamingProfileId !== '') {
+            this.renamingProfileId = '';
+          }
+          if (this.renameDraftText !== '') {
+            this.renameDraftText = '';
+          }
         });
     } catch (err) {
       // UIContext gone: drop the state directly so the bar cannot stick.
-      this.renamingProfileId = '';
-      this.renameDraftText = '';
+      if (this.renamingProfileId !== '') {
+        this.renamingProfileId = '';
+      }
+      if (this.renameDraftText !== '') {
+        this.renameDraftText = '';
+      }
     }
   }
 
@@ -682,7 +742,9 @@ export struct AccountTabView {
         .borderRadius(19)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
-          this.generalSettingsOpen = true;
+          if (!this.disposed && !this.generalSettingsOpen) {
+            this.generalSettingsOpen = true;
+          }
         })
         .accessibilityText('打开通用设置')
       }
@@ -715,7 +777,9 @@ export struct AccountTabView {
         .maxLength(24)
         .margin({ top: SPACE_SM })
         .onChange((value: string) => {
-          this.renameDraftText = value;
+          if (this.renameDraftText !== value) {
+            this.renameDraftText = value;
+          }
         })
         .onSubmit(() => {
           this.commitRename();
@@ -879,7 +943,9 @@ export struct AccountTabView {
           // Exit path: one @StorageLink boolean write only. The panel's
           // aboutToDisappear does no disk I/O, so the first frame of the
           // 160 ms END-edge slide is never blocked (no frozen-then-vanish).
-          onBack: (): void => { this.generalSettingsOpen = false; }
+          onBack: (): void => {
+            if (this.generalSettingsOpen) { this.generalSettingsOpen = false; }
+          }
         })
         .transition(capsuleSettingsTransition())
       }

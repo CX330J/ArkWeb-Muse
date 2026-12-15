@@ -172,9 +172,20 @@ export struct SubscriptionSheet {
   private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
   /** True after unmount — async continuations must not mutate state. */
   private disposed: boolean = false;
+  private lifecycleEpoch: number = 0;
+  private refreshEpoch: number = 0;
+  private optimisticEpoch: number = 0;
+  private poolEpoch: number = 0;
 
   aboutToAppear(): void {
     this.disposed = false;
+    if (this.submitting) { this.submitting = false; }
+    if (this.refreshingId !== '') { this.refreshingId = ''; }
+    if (this.optimisticActiveId !== '') { this.optimisticActiveId = ''; }
+    if (this.poolSelectionLocal) { this.poolSelectionLocal = false; }
+    if (this.poolEnabledIds.length > 0) { this.poolEnabledIds = []; }
+    this.refreshStartCount = -1;
+    this.refreshStartUpdatedAt = -1;
     // A reused/re-appeared instance gets a fresh pump after teardown.
     if (this.scrollBooster.isDisposed()) {
       this.scrollBooster = new DisplaySync120HzBooster();
@@ -183,6 +194,7 @@ export struct SubscriptionSheet {
 
   aboutToDisappear(): void {
     this.disposed = true;
+    this.lifecycleEpoch++;
     this.scrollBooster.dispose();
     this.clearRefreshTimer();
     this.clearOptimisticTimer();
@@ -197,8 +209,14 @@ export struct SubscriptionSheet {
 
   /** Host 普通 selection echoed: the optimistic copy has done its job. */
   private onActiveSubscriptionChanged(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.optimisticEpoch++;
     this.clearOptimisticTimer();
-    this.optimisticActiveId = '';
+    if (this.optimisticActiveId !== '') {
+      this.optimisticActiveId = '';
+    }
   }
 
   private clearRefreshTimer(): void {
@@ -209,11 +227,17 @@ export struct SubscriptionSheet {
   }
 
   private finishRefresh(): void {
+    const epoch: number = this.lifecycleEpoch;
+    const operation: number = ++this.refreshEpoch;
     this.clearRefreshTimer();
-    animateAt120Hz(this.getUIContext(), PILL_ANIM_MS,
-      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.refreshingId = '';
-      });
+    if (!this.disposed) {
+      animateAt120Hz(this.getUIContext(), PILL_ANIM_MS,
+        curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+          if (!this.disposed && epoch === this.lifecycleEpoch && operation === this.refreshEpoch && this.refreshingId !== '') {
+            this.refreshingId = '';
+          }
+        });
+    }
     this.refreshStartCount = -1;
     this.refreshStartUpdatedAt = -1;
   }
@@ -225,7 +249,7 @@ export struct SubscriptionSheet {
    * that used to keep the spinner alive until the 6 s safety timeout.
    */
   private onSubscriptionsChanged(): void {
-    if (this.refreshingId.length === 0) {
+    if (this.disposed || this.refreshingId.length === 0) {
       return;
     }
     for (let i = 0; i < this.subscriptions.length; i++) {
@@ -242,25 +266,39 @@ export struct SubscriptionSheet {
   }
 
   private beginRefresh(record: SubscriptionRecord): void {
+    if (this.disposed) {
+      return;
+    }
+    const epoch: number = this.lifecycleEpoch;
+    const operation: number = ++this.refreshEpoch;
     this.refreshStartCount = record.nodeCount;
     this.refreshStartUpdatedAt = record.updatedAt;
     // Paint the spinner on the tap frame, then start the host refresh.
     animateAt120Hz(this.getUIContext(), PILL_ANIM_MS,
       curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.refreshingId = record.id;
+        if (!this.disposed && epoch === this.lifecycleEpoch && operation === this.refreshEpoch && this.refreshingId !== record.id) {
+          this.refreshingId = record.id;
+        }
       });
-    this.onRefreshSubscription(record.id);
     this.clearRefreshTimer();
     // The host gives no completion callback; nodeCount @Watch normally clears
     // the spinner, and this safety window covers a no-op refresh.
-    this.refreshTimer = setTimeout(() => {
+    const timer: number = setTimeout(() => {
+      if (this.disposed || epoch !== this.lifecycleEpoch || operation !== this.refreshEpoch || this.refreshTimer !== timer) { return; }
       this.refreshTimer = -1;
-      this.refreshingId = '';
+      this.refreshEpoch++;
+      if (this.refreshingId !== '') {
+        this.refreshingId = '';
+      }
     }, REFRESH_SPINNER_TIMEOUT_MS);
+    this.refreshTimer = timer;
+    this.onRefreshSubscription(record.id);
   }
 
   /** Confirms before deleting a subscription (name shown in the dialog). */
   private confirmDelete(record: SubscriptionRecord): void {
+    if (this.disposed) { return; }
+    const epoch: number = this.lifecycleEpoch;
     const params: AlertDialogParamWithButtons = {
       title: '删除订阅',
       message: '确定删除「' + record.name + '」？该订阅的节点将一并移除。',
@@ -274,18 +312,27 @@ export struct SubscriptionSheet {
         value: '删除',
         fontColor: ProxyUiColors.danger(this.darkMode),
         action: (): void => {
-          this.onDeleteSubscription(record.id);
+          if (!this.disposed && epoch === this.lifecycleEpoch) {
+            this.onDeleteSubscription(record.id);
+          }
         }
       }
     };
     this.getUIContext().showAlertDialog(params);
   }
 
+  private setErrorText(text: string): void {
+    if (this.errorText !== text) {
+      this.errorText = text;
+    }
+  }
+
   private async validateAndSubmit(): Promise<void> {
+    if (this.disposed || this.submitting) { return; }
+    const epoch: number = this.lifecycleEpoch;
     const name: string = this.inputName.trim();
-    this.errorText = '';
     if (name.length === 0) {
-      this.errorText = '请先填写订阅名称';
+      this.setErrorText('请先填写订阅名称');
       return;
     }
     let url: string = '';
@@ -293,43 +340,51 @@ export struct SubscriptionSheet {
     if (this.addSource === AddSourceKind.URL) {
       url = this.inputUrl.trim();
       if (url.length === 0) {
-        this.errorText = '请粘贴订阅链接';
+        this.setErrorText('请粘贴订阅链接');
         return;
       }
       const lowerUrl: string = url.toLowerCase();
       if (!isAcceptableSubscriptionUrl(lowerUrl)) {
-        this.errorText = '订阅链接必须以 http:// 或 https:// 开头';
+        this.setErrorText('订阅链接必须以 http:// 或 https:// 开头');
         return;
       }
     } else {
       payload = this.inputPaste.trim();
       if (payload.length === 0) {
-        this.errorText = '请粘贴 YAML 配置或节点 URI';
+        this.setErrorText('请粘贴 YAML 配置或节点 URI');
         return;
       }
     }
-    this.submitting = true;
-    this.errorText = '';
+    if (!this.submitting) {
+      this.submitting = true;
+    }
+    this.setErrorText('');
     try {
       const err: string = await this.onAddSubscription(name, url, payload);
-      if (this.disposed) {
+      if (this.disposed || epoch !== this.lifecycleEpoch) {
         return;
       }
       if (err.length > 0) {
-        this.errorText = sanitizeSubscriptionErrorText(err);
+        this.setErrorText(sanitizeSubscriptionErrorText(err));
       } else {
-        this.inputName = '';
-        this.inputUrl = '';
-        this.inputPaste = '';
+        if (this.inputName !== '') {
+          this.inputName = '';
+        }
+        if (this.inputUrl !== '') {
+          this.inputUrl = '';
+        }
+        if (this.inputPaste !== '') {
+          this.inputPaste = '';
+        }
       }
     } catch (e) {
-      if (!this.disposed) {
+      if (!this.disposed && epoch === this.lifecycleEpoch) {
         // Code/message only — never JSON.stringify (it can embed the URL).
-        this.errorText = sanitizeSubscriptionErrorText(
-          e instanceof Error ? e.message : '添加订阅失败');
+        this.setErrorText(sanitizeSubscriptionErrorText(
+          e instanceof Error ? e.message : '添加订阅失败'));
       }
     } finally {
-      if (!this.disposed) {
+      if (!this.disposed && epoch === this.lifecycleEpoch && this.submitting) {
         this.submitting = false;
       }
     }
@@ -346,8 +401,16 @@ export struct SubscriptionSheet {
    * `请至少启用 1 个订阅`.
    */
   private onEnabledIdsChanged(): void {
-    this.poolSelectionLocal = false;
-    this.poolEnabledIds = [];
+    if (this.disposed) {
+      return;
+    }
+    this.poolEpoch++;
+    if (this.poolSelectionLocal) {
+      this.poolSelectionLocal = false;
+    }
+    if (this.poolEnabledIds.length > 0) {
+      this.poolEnabledIds = [];
+    }
   }
 
   /**
@@ -427,24 +490,46 @@ export struct SubscriptionSheet {
    * host that rejects/ignores the switch.
    */
   private activateStandard(record: SubscriptionRecord): void {
-    if (this.isStandardActive(record.id)) {
+    if (this.disposed || this.isStandardActive(record.id)) {
       return;
     }
+    const epoch: number = this.lifecycleEpoch;
+    const operation: number = ++this.optimisticEpoch;
     animateAt120Hz(this.getUIContext(), PILL_ANIM_MS,
       curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.optimisticActiveId = record.id;
+        if (!this.disposed && epoch === this.lifecycleEpoch && operation === this.optimisticEpoch && this.optimisticActiveId !== record.id) {
+          this.optimisticActiveId = record.id;
+        }
       });
     this.clearOptimisticTimer();
-    this.optimisticTimer = setTimeout(() => {
+    const timer: number = setTimeout(() => {
+      if (this.disposed || epoch !== this.lifecycleEpoch || operation !== this.optimisticEpoch || this.optimisticTimer !== timer) { return; }
       this.optimisticTimer = -1;
-      this.optimisticActiveId = '';
+      this.optimisticEpoch++;
+      if (this.optimisticActiveId !== '') {
+        this.optimisticActiveId = '';
+      }
     }, STANDARD_OPTIMISTIC_TIMEOUT_MS);
+    this.optimisticTimer = timer;
     this.onActivateSubscription(record.id);
+  }
+
+  /** Equality check for the optimistic chained-pool id list. */
+  private sameEnabledIds(candidate: Array<string>): boolean {
+    if (this.poolEnabledIds.length !== candidate.length) {
+      return false;
+    }
+    for (let i = 0; i < candidate.length; i++) {
+      if (this.poolEnabledIds[i] !== candidate[i]) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /** Toggle guard: programmatic snapshot echoes must never re-fire the host. */
   private onPoolToggle(record: SubscriptionRecord, isOn: boolean): void {
-    if (isOn === this.isPoolEnabled(record.id)) {
+    if (this.disposed || isOn === this.isPoolEnabled(record.id)) {
       return;
     }
     // Materialize the CURRENT visual state first (authoritative host list,
@@ -459,10 +544,19 @@ export struct SubscriptionSheet {
       }
     }
     // Visual flip first (tap frame), host notification after.
+    const epoch: number = this.lifecycleEpoch;
+    const operation: number = ++this.poolEpoch;
     animateAt120Hz(this.getUIContext(), PILL_ANIM_MS,
       curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.poolEnabledIds = next;
-        this.poolSelectionLocal = true;
+        if (this.disposed || epoch !== this.lifecycleEpoch || operation !== this.poolEpoch) {
+          return;
+        }
+        if (!this.sameEnabledIds(next)) {
+          this.poolEnabledIds = next;
+        }
+        if (!this.poolSelectionLocal) {
+          this.poolSelectionLocal = true;
+        }
       });
     this.onToggleSubscriptionEnabled(record.id, isOn);
   }
@@ -796,9 +890,12 @@ export struct SubscriptionSheet {
               barHeight: 34,
               segmentFontSize: 12,
               onSelect: (value: string) => {
-                this.addSource = value === AddSourceKind.PASTE
+                const nextSource: AddSourceKind = value === AddSourceKind.PASTE
                   ? AddSourceKind.PASTE : AddSourceKind.URL;
-                this.errorText = '';
+                if (this.addSource !== nextSource) {
+                  this.addSource = nextSource;
+                }
+                this.setErrorText('');
               }
             })
 
@@ -812,7 +909,9 @@ export struct SubscriptionSheet {
               .padding({ left: 12, right: 12 })
               .accessibilityText('订阅名称输入框')
               .onChange((value: string) => {
-                this.inputName = value;
+                if (this.inputName !== value) {
+                  this.inputName = value;
+                }
               })
 
             if (this.addSource === AddSourceKind.URL) {
@@ -826,7 +925,9 @@ export struct SubscriptionSheet {
                 .padding({ left: 12, right: 12 })
                 .accessibilityText('订阅链接输入框')
                 .onChange((value: string) => {
-                  this.inputUrl = value;
+                  if (this.inputUrl !== value) {
+                    this.inputUrl = value;
+                  }
                 })
             } else {
               TextArea({ placeholder: '粘贴 Clash YAML / Base64 / 节点 URI', text: this.inputPaste })
@@ -839,7 +940,9 @@ export struct SubscriptionSheet {
                 .padding({ left: 12, right: 12, top: 8 })
                 .accessibilityText('订阅配置粘贴框')
                 .onChange((value: string) => {
-                  this.inputPaste = value;
+                  if (this.inputPaste !== value) {
+                    this.inputPaste = value;
+                  }
                 })
             }
 

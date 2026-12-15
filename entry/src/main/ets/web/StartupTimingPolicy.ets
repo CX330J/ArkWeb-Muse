@@ -99,7 +99,7 @@ export interface StartupTimelineSummary {
 
 /** Sanitises an absolute monotonic timestamp; invalid/negative -> -1. */
 function sanitizeTimestampMsValue(value: number): number {
-  if (!Number.isFinite(value) || value < 0) {
+  if (!Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) {
     return STARTUP_UNAVAILABLE_MS;
   }
   return Math.round(value);
@@ -136,6 +136,10 @@ export class StartupTimelineTracker {
    * negative timestamp; a later mark for the same phase overwrites the old one.
    */
   mark(phase: StartupPhase, nowMs: number): boolean {
+    if (!Number.isInteger(phase) || phase < StartupPhase.STAGE ||
+      phase > StartupPhase.INTERACTIVE) {
+      return false;
+    }
     const at: number = sanitizeTimestampMsValue(nowMs);
     if (at < 0) {
       return false;
@@ -151,7 +155,8 @@ export class StartupTimelineTracker {
    */
   markFcpRelative(fcpRelativeMs: number): boolean {
     const begin: number | undefined = this.marks.get(StartupPhase.PAGE_BEGIN);
-    if (begin === undefined || !Number.isFinite(fcpRelativeMs) || fcpRelativeMs < 0) {
+    if (begin === undefined || !Number.isFinite(fcpRelativeMs) || fcpRelativeMs < 0 ||
+      fcpRelativeMs > Number.MAX_SAFE_INTEGER || begin > Number.MAX_SAFE_INTEGER - fcpRelativeMs) {
       return false;
     }
     return this.mark(StartupPhase.FCP, begin + Math.round(fcpRelativeMs));
@@ -235,7 +240,8 @@ export class StartupTimelineTracker {
 
 /** Formats one millisecond value: digits plus `ms`, or `-1ms` when unknown. */
 function formatMs(value: number): string {
-  return value.toString() + 'ms';
+  const safe: number = sanitizeTimestampMsValue(value);
+  return safe.toString() + 'ms';
 }
 
 /**
@@ -258,7 +264,8 @@ export function formatStartupTimelineLog(summary: StartupTimelineSummary): strin
     ' fcpToOverlay=' + formatMs(summary.fcpToOverlayRetiredMs) +
     ' launchToInteractive=' + formatMs(summary.launchToInteractiveMs) +
     ' dispatchToInteractive=' + formatMs(summary.loadDispatchToInteractiveMs) +
-    ' missing=' + summary.missingPhaseCount.toString();
+    ' missing=' + (Number.isInteger(summary.missingPhaseCount) && summary.missingPhaseCount >= 0 &&
+      summary.missingPhaseCount <= STARTUP_PHASE_ORDER.length ? summary.missingPhaseCount : -1).toString();
 }
 
 /** Persisted cookie-jar ownership/cleanliness marker. */
@@ -300,13 +307,16 @@ export const COOKIE_RESTORE_REASON_JAR_EMPTY_MISMATCH: string = 'jar-empty-misma
 
 /** Serialises a marker to stable JSON. Invalid numbers are written as 0. */
 export function serializeCookieJarMarker(marker: CookieJarStateMarker): string {
-  const epoch: number = Number.isFinite(marker.jarEpoch) && marker.jarEpoch >= 0
+  if (marker === null || marker === undefined) { return ''; }
+  const epoch: number = Number.isFinite(marker.jarEpoch) && marker.jarEpoch >= 0 &&
+    marker.jarEpoch <= Number.MAX_SAFE_INTEGER
     ? Math.round(marker.jarEpoch) : 0;
-  const updated: number = Number.isFinite(marker.updatedAtMs) && marker.updatedAtMs >= 0
+  const updated: number = Number.isFinite(marker.updatedAtMs) && marker.updatedAtMs >= 0 &&
+    marker.updatedAtMs <= Number.MAX_SAFE_INTEGER
     ? Math.round(marker.updatedAtMs) : 0;
   const persisted: CookieJarStateMarker = {
-    ownerProfileId: marker.ownerProfileId,
-    clean: marker.clean === true,
+    ownerProfileId: typeof marker.ownerProfileId === 'string' ? marker.ownerProfileId : '',
+    clean: marker.clean === true && Number.isSafeInteger(marker.jarEpoch) && marker.jarEpoch > 0,
     jarEpoch: epoch,
     updatedAtMs: updated
   };
@@ -323,6 +333,7 @@ function isPlainJsonObject(value: Object | null): boolean {
  * null result must be treated as "full restore required" by the caller.
  */
 export function parseCookieJarMarker(json: string): CookieJarStateMarker | null {
+  if (typeof json !== 'string' || json.length > 4096) { return null; }
   const text: string = json.trim();
   if (text.length === 0) {
     return null;
@@ -351,10 +362,11 @@ export function parseCookieJarMarker(json: string): CookieJarStateMarker | null 
   const clean: boolean = cleanRaw as boolean;
   const epoch: number = epochRaw as number;
   const updated: number = updatedRaw as number;
-  if (!Number.isFinite(epoch) || !Number.isInteger(epoch) || epoch < 0) {
+  if (!Number.isFinite(epoch) || !Number.isInteger(epoch) || epoch < 0 ||
+    epoch > Number.MAX_SAFE_INTEGER) {
     return null;
   }
-  if (!Number.isFinite(updated) || updated < 0) {
+  if (!Number.isFinite(updated) || updated < 0 || updated > Number.MAX_SAFE_INTEGER) {
     return null;
   }
   const marker: CookieJarStateMarker = {
@@ -385,10 +397,11 @@ function isWellFormedMarker(marker: CookieJarStateMarker): boolean {
     return false;
   }
   if (!Number.isFinite(marker.jarEpoch) || !Number.isInteger(marker.jarEpoch) ||
-    marker.jarEpoch < 0) {
+    marker.jarEpoch < 0 || marker.jarEpoch > Number.MAX_SAFE_INTEGER) {
     return false;
   }
-  if (!Number.isFinite(marker.updatedAtMs) || marker.updatedAtMs < 0) {
+  if (!Number.isFinite(marker.updatedAtMs) || marker.updatedAtMs < 0 ||
+    marker.updatedAtMs > Number.MAX_SAFE_INTEGER) {
     return false;
   }
   return true;
@@ -408,10 +421,14 @@ function isWellFormedMarker(marker: CookieJarStateMarker): boolean {
  */
 export function evaluateColdCookieRestorePolicy(marker: CookieJarStateMarker | null,
   activeProfileId: string, isIncognito: boolean, expectedJarEpoch: number): CookieRestoreDecision {
+  if (typeof isIncognito !== 'boolean' || typeof activeProfileId !== 'string' ||
+    !Number.isSafeInteger(expectedJarEpoch) || expectedJarEpoch <= 0) {
+    return cookieRestoreDecision(false, COOKIE_RESTORE_REASON_INVALID_INPUT);
+  }
   if (isIncognito) {
     return cookieRestoreDecision(false, COOKIE_RESTORE_REASON_INCOGNITO);
   }
-  if (marker === null) {
+  if (marker === null || marker === undefined) {
     return cookieRestoreDecision(false, COOKIE_RESTORE_REASON_MISSING_MARKER);
   }
   if (!isWellFormedMarker(marker)) {
@@ -473,6 +490,10 @@ export function evaluateColdCookieRestoreWithLiveJar(marker: CookieJarStateMarke
   if (!base.shouldSkipRestore) {
     return base;
   }
+  if (!Number.isSafeInteger(expectedProfileCookieCount) || expectedProfileCookieCount < 0 ||
+    typeof liveJarHasMuseCookies !== 'boolean') {
+    return cookieRestoreDecision(false, COOKIE_RESTORE_REASON_INVALID_INPUT);
+  }
   const expected: number = Number.isFinite(expectedProfileCookieCount)
     && expectedProfileCookieCount > 0 ? Math.floor(expectedProfileCookieCount) : 0;
   if (expected > 0 && liveJarHasMuseCookies !== true) {
@@ -509,6 +530,7 @@ export interface ScriptBundleReport {
  * (the same thing a standards-compliant UTF-8 encoder emits).
  */
 export function utf8ByteLength(text: string): number {
+  if (typeof text !== 'string') { return 0; }
   let bytes: number = 0;
   let index: number = 0;
   while (index < text.length) {
