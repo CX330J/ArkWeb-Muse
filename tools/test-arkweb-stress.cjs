@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { parseFrameTrace, summarize, configuration, validateResume, boundsCenter, findCapsule, writeReports, main } = require('./arkweb-stress.cjs');
+const { publishCheckpoint, parseFrameTrace, summarize, configuration, validateResume, boundsCenter, findCapsule, writeReports, main } = require('./arkweb-stress.cjs');
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'arkweb-stress-test-'));
 let tests = 0;
 async function test(name, run) { await run(); tests++; console.log('PASS ' + name); }
@@ -58,6 +58,33 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     assert.throws(() => validateResume(state, { ...config, apps: ['muse', 'gemini'] }, 'hash'), /workload changed/);
     assert.throws(() => validateResume({ ...state, schema: 1 }, config, 'hash'), /schema/);
   });
+  await test('brief sharing locks retry without losing the prior checkpoint, persistent errors surface', async () => {
+    const file = path.join(directory, 'sharing.json');
+    const read = () => JSON.parse(fs.readFileSync(file, 'utf8')).cycle;
+    await publishCheckpoint(file, {cycle: 1});
+    const waits = [];
+    const pause = async ms => { assert.equal(read(), 1); waits.push(ms); };
+    const fail = code => Object.assign(Error('synthetic file error'), {code});
+    let n = 0;
+    await publishCheckpoint(file, {cycle: 2}, (temp, target) => {
+      assert.equal(read(), 1);
+      if (++n < 4) throw fail(['EPERM','EBUSY','EACCES'][n-1]);
+      fs.renameSync(temp, target);
+    }, pause);
+    assert.equal(read(), 2);
+    assert.deepEqual(waits,[15,40,90]);
+    for (const reason of ['EPERM','ENOSPC']) {
+      let attempts = 0, delay = 0;
+      await assert.rejects(publishCheckpoint(file, {cycle: 3}, () => {
+        attempts++; throw fail(reason);
+      }, async ms => { delay += ms; }), {code:reason});
+      assert.equal(attempts, reason === 'EPERM' ? 5 : 1);
+      assert.equal(delay, reason === 'EPERM' ? 325 : 0);
+      assert.equal(read(), 2);
+    }
+    await publishCheckpoint(file, {cycle: 4});
+    assert.equal(read(), 4);
+  });
   await test('mocked serial run continues after missing app and launch failure, tracks recovery and relative HDC transfers', async () => {
     const output = path.join(directory, 'run');
     const manifest = path.join(directory, 'apps.json');
@@ -96,7 +123,7 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     const state = await main(args, { execute: mock, now: () => clock, wait: async ms => { clock += ms; } });
     assert.equal(state.results.length, 3);
     assert.equal(state.results[0].status, 'failed'); assert.equal(state.results[0].failures[0], 'APP_NOT_INSTALLED');
-    assert.equal(state.results[1].status, 'completed-with-failures'); assert.equal(state.results[1].summary.unexpectedRestarts, 1);
+    assert.equal(state.results[1].status, 'completed-with-failures', JSON.stringify(state.results[1].failures)); assert.equal(state.results[1].summary.unexpectedRestarts, 1);
     assert.ok(state.results[1].elapsedMs >= 60000);
     assert.ok(state.results[1].elapsedMs < 75000);
     assert.equal(state.results[1].summary.renderExits, null);

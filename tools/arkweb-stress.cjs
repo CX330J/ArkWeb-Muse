@@ -18,6 +18,24 @@ const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp
 const numericValues = values => values.filter(value => typeof value === 'number' && Number.isFinite(value));
 const errorCode = error => String(error.code || error.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 60);
 
+// Windows indexers and report readers can briefly hold an open handle
+// across the atomic rename. Retain the previous checkpoint on every error.
+async function publishCheckpoint(file, state, rename = fs.renameSync, sleep = wait) {
+  const temp = file + '.tmp';
+  const serialized = JSON.stringify(state, null, 2);
+  const delays = [15, 40, 90, 180];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.writeFileSync(temp, serialized);
+      rename(temp, file);
+      return;
+    } catch (error) {
+      if (attempt >= delays.length || !['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error;
+      await sleep(delays[attempt]);
+    }
+  }
+}
+
 function configuration(args) {
   const config = {
     device: option(args, 'device', ''), minutes: Number(option(args, 'minutes', '30')),
@@ -150,9 +168,8 @@ async function main(args, dependencies = {}) {
     state.events.push(entry);
     fs.appendFileSync(path.join(output, 'events.jsonl'), JSON.stringify(entry) + '\n');
   };
-  const save = () => {
-    fs.writeFileSync(checkpoint + '.tmp', JSON.stringify(state, null, 2));
-    fs.renameSync(checkpoint + '.tmp', checkpoint);
+  const save = async () => {
+    await publishCheckpoint(checkpoint, state);
     writeReports(output, state);
   };
   const hdc = async (command, options = {}) => {
@@ -231,7 +248,7 @@ async function main(args, dependencies = {}) {
   state.environment.system = (await optional('system', 'param get const.ohos.fullname')).trim() || null;
   state.environment.refreshRate = (await optional('refresh-rate', 'hidumper -s RenderService -a fpsCount')).match(/Refresh Rate:\d+/g) || null;
   const originalFaults = new Set((await optional('faultlog-list', 'ls /data/log/faultlog/faultlogger')).trim().split(/\r?\n/));
-  save();
+  await save();
   for (let round = 1; round <= config.rounds; round++) for (const app of apps) {
     if (!/^[A-Za-z0-9_.]+$/.test(app.bundle) || !/^[A-Za-z0-9_.]+$/.test(app.ability)) throw Error('Unsafe manifest app identity');
     const repo = path.resolve(path.dirname(manifestFile), app.repo);
@@ -241,7 +258,7 @@ async function main(args, dependencies = {}) {
       localHapSha256: fs.existsSync(localHap) ? crypto.createHash('sha256').update(fs.readFileSync(localHap)).digest('hex') : null,
       installedHapBytesVerified: false };
     for (const [phase, budget] of [['reference', config.referenceMinutes], ['acceptance', config.minutes]]) {
-      if (signal.aborted) { state.finishedAt = null; save(); return state; }
+      if (signal.aborted) { state.finishedAt = null; await save(); return state; }
       if (budget === 0) continue;
       let result = state.results.find(item => item.app === app.id && item.round === round && item.phase === phase);
       if (result?.complete) continue;
@@ -351,14 +368,14 @@ async function main(args, dependencies = {}) {
             try { sample.screenshot = await artifacts(app, phase + '-' + cycle + '-error'); } catch (artifactError) { event(app, 'artifact-unavailable', { code: errorCode(artifactError) }); }
           }
           previousPid = sample.observedEndPid ?? sample.pid; result.samples.push(sample);
-          result.elapsedMs = alreadyElapsed + now() - sessionStart; result.summary = summarize(result.samples); save();
+          result.elapsedMs = alreadyElapsed + now() - sessionStart; result.summary = summarize(result.samples); await save();
           console.log(JSON.stringify({ event: 'cycle', app: app.id, phase, cycle, elapsedSeconds: Math.round(result.elapsedMs / 1000), failures: result.failures.length }));
           await pause(Math.min(5000, Math.max(0, result.budgetMs - result.elapsedMs)));
         }
         result.elapsedMs = alreadyElapsed + now() - sessionStart;
         if (signal.aborted && result.elapsedMs < result.budgetMs) {
           result.status = 'interrupted'; result.complete = false; result.summary = summarize(result.samples);
-          state.finishedAt = null; event(app, 'phase-interrupted', { round, phase }); save(); return state;
+          state.finishedAt = null; event(app, 'phase-interrupted', { round, phase }); await save(); return state;
         }
         const summary = summarize(result.samples);
         result.status = result.failures.length ? 'completed-with-failures' :
@@ -367,19 +384,20 @@ async function main(args, dependencies = {}) {
         const code = errorCode(error); result.failures.push(code); result.status = 'failed';
         if (sessionStart !== null) result.elapsedMs = alreadyElapsed + now() - sessionStart;
         event(app, 'phase-failed', { round, phase, code });
+        console.log(JSON.stringify({ event: 'phase-failed', app: app.id, round, phase, code }));
         try { result.screenshot = await artifacts(app, phase + '-failure'); } catch (artifactError) { event(app, 'artifact-unavailable', { code: errorCode(artifactError) }); }
       }
       result.complete = true; result.summary = summarize(result.samples);
-      event(app, 'phase-complete', { round, phase, status: result.status, failures: result.failures.length }); save();
+      event(app, 'phase-complete', { round, phase, status: result.status, failures: result.failures.length }); await save();
     }
   }
-  state.finishedAt = new Date(now()).toISOString(); save();
+  state.finishedAt = new Date(now()).toISOString(); await save();
   const rows = writeReports(output, state);
   console.log(JSON.stringify({ event: 'complete', output, failures: rows.reduce((sum, row) => sum + row.failures, 0) }));
   return state;
 }
 
-module.exports = { parseFrameTrace, summarize, configuration, validateResume, boundsCenter, findCapsule, writeReports, main };
+module.exports = { publishCheckpoint, parseFrameTrace, summarize, configuration, validateResume, boundsCenter, findCapsule, writeReports, main };
 if (require.main === module) {
   const controller = new AbortController();
   const interrupt = () => controller.abort();
