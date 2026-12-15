@@ -75,6 +75,7 @@ import {
 } from './ProxyConstants';
 import {
   computeEffectiveConfigDigest,
+  computeLoadedPolicyDigest,
   computePoolSignature,
   formatBatchRefreshSummary,
   isEmergencyFailoverReason,
@@ -5480,19 +5481,31 @@ export class ProxyManagerImpl implements IProxyManager {
     return snap.automation;
   }
 
+  hasAppliedNodePool(): boolean {
+    return this.lastPoolSignature.length > 0 && computePoolSignature(this.getLoadedNodes()) === this.lastPoolSignature;
+  }
+
+  getLoadedConfigDigest(signature: string = computePoolSignature(this.getLoadedNodes())): string {
+    const mode: ProxyMode = this.poolViewMode();
+    const data: ParsedSubscriptionData | null = mode === ProxyMode.STANDARD && this.subs !== null
+      ? this.subs.getActiveLoadedData() : null;
+    return computeLoadedPolicyDigest(mode, signature, data);
+  }
+
   /** Explicit pool edits must also take effect if the controller rejects hot reload. */
-  async notifyPoolChanged(): Promise<void> {
-    if (this.poolTasksStopped) { return; }
+  async notifyPoolChanged(): Promise<boolean> {
+    if (this.poolTasksStopped) { return false; }
     this.downloadedPoolVersion++;
     if (this.state === ProxyRuntimeState.IDLE) {
       if (this.standbyProbeActive || this.standbyProbeStartPromise !== null) {
         this.stopStandbyProbeKernel();
       }
-      return;
+      return true;
     }
     this.pendingPoolChanged = true;
-    if (this.isKernelLifecycleBusy()) { return; }
+    if (this.isKernelLifecycleBusy()) { return false; }
     await this.applyPendingPoolChange();
+    return this.appliedPoolVersion === this.downloadedPoolVersion && this.snapshot.verifiedExitReady === true;
   }
 
   private poolChangeDue(): boolean {
@@ -5535,6 +5548,7 @@ export class ProxyManagerImpl implements IProxyManager {
         return;
       }
     }
+    let policyOnly: boolean = false;
     this.poolApplyRunning = true;
     try {
       const cfg: ActiveConfigResult = await this.buildActiveConfig(false, true);
@@ -5543,6 +5557,8 @@ export class ProxyManagerImpl implements IProxyManager {
         this.recordAppliedConfig(cfg);
         return;
       }
+      policyOnly = cfg.ok && this.mode === ProxyMode.STANDARD && cfg.signature.length > 0 &&
+        cfg.signature === this.lastPoolSignature;
       if (cfg.ok && await this.hotReloadConfig(cfg, !explicit)) { return; }
     } catch (err) {
       this.logWarn('pool config update failed: ' + this.errText(err));
@@ -5551,9 +5567,12 @@ export class ProxyManagerImpl implements IProxyManager {
       this.schedulePendingLifecycleDrain();
     }
     if (!current()) { return; }
-    if (explicit) {
+    if (explicit && !policyOnly) {
       await this.restartIfRunning();
     } else {
+      // A rejected policy-only PUT restored the verified route. Keep the
+      // download pending without repeatedly interrupting that route.
+      this.pendingPoolChanged = false;
       // Keep the verified route. A later heartbeat can retry without another download.
       this.poolRetryAfter = Date.now() + HOT_RELOAD_FAILURE_COOLDOWN_MS;
     }

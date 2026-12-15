@@ -124,7 +124,6 @@ import { SessionIsolator } from '../profiles/SessionIsolator';
 import { WebEgressGate } from '../proxy/core/WebEgressGate';
 import {
   ClosedGateTransportAction,
-  computePoolSignature,
   computeProxyGateView,
   ConfigApplyAction,
   formatBatchRefreshSummary,
@@ -4559,18 +4558,15 @@ export class AppCoordinator {
         this.publish();
         return this.subscriptionTransitionOutcome(proxyTransitionDone(), true);
       }
-      // CHAINED builds its config from the ENABLED pool, not the single
-      // active subscription, so an active switch normally changes nothing in
-      // the kernel. Use the signature-guarded pool reload there (zero
-      // disconnect unless the duplicate-name ordering really changed);
-      // STANDARD still needs the full restart, and ERROR/IDLE keep the
-      // existing recovery path.
+      // STANDARD can also keep a verified route when only its policy
+      // changed. A different node inventory retains the full recovery path.
       let reload: KernelReloadOutcome;
       const runtimeNow: ProxySnapshot = this.proxyManager.getSnapshot();
-      if (subscriptionActivationUsesPoolSignatureGuard(runtimeNow.mode, runtimeNow.state)) {
-        await this.proxyManager.notifyPoolChanged();
-        reload = buildKernelReloadOutcome(
-          this.proxyManager.getSnapshot().state !== ProxyRuntimeState.ERROR, false);
+      if (subscriptionActivationUsesPoolSignatureGuard(runtimeNow.mode, runtimeNow.state) ||
+        (runtimeNow.state === ProxyRuntimeState.RUNNING && runtimeNow.mode === ProxyMode.STANDARD &&
+          this.proxyManager.hasAppliedNodePool())) {
+        const applied: boolean = await this.proxyManager.notifyPoolChanged();
+        reload = buildKernelReloadOutcome(applied, false);
       } else {
         reload = await this.applyKernelConfigChange();
       }
@@ -6917,10 +6913,7 @@ export class AppCoordinator {
         if (this.disposed) {
           return proxyTransitionDone();
         }
-        if (this.proxyManager.isBusy()) {
-          return proxyTransitionBusy();
-        }
-        restarted = await this.proxyManager.restartIfRunning();
+        restarted = await this.proxyManager.notifyPoolChanged();
         this.refreshProxyData();
         this.publish();
         return proxyTransitionDone();
@@ -6943,7 +6936,7 @@ export class AppCoordinator {
       (): boolean => this.isKernelBusy(),
       (): Promise<boolean> => this.reloadKernelAfterSubscriptionUpdate(),
       {
-        computeSignature: (): string => computePoolSignature(this.proxyManager.getLoadedNodes()),
+        computeSignature: (): string => this.proxyManager.getLoadedConfigDigest(),
         onPoolReload: (): Promise<boolean> => this.reloadKernelAfterSubscriptionUpdate()
       })
       .then((outcome: UpdateOutcome | null): void => {

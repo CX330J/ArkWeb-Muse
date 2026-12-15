@@ -16,6 +16,7 @@ import {
   ProxySnapshot
 } from '../../contracts/ProxyContracts';
 import { poolFingerprint } from './ValidatedPoolCache';
+import { ParsedSubscriptionData } from '../subscription/SubscriptionLoader';
 
 /**
  * UI projection of the fail-closed proxy gate.
@@ -187,6 +188,21 @@ export function computePoolSignature(nodes: Array<ProxyNode>): string {
   }
   rows.sort();
   return rows.join('\n');
+}
+
+/** STANDARD embeds ordered subscription policy. Live selections and probe
+ * samples are runtime observations and must not cause a config reload. */
+export function computeLoadedPolicyDigest(mode: ProxyMode, poolSignature: string,
+  data: ParsedSubscriptionData | null): string {
+  if (mode !== ProxyMode.STANDARD || data === null) {
+    return mode + '|' + poolSignature;
+  }
+  const policy: Array<string> = [];
+  for (const group of data.groups) {
+    policy.push(JSON.stringify([group.name, group.type].concat(group.members)));
+  }
+  policy.push(JSON.stringify(data.rules), JSON.stringify(data.ruleProviders));
+  return mode + '|' + hashNodeLines(policy) + '|' + poolSignature;
 }
 
 /** Hash the emitted STANDARD config after filtering, group resolution and rule rewriting. */
