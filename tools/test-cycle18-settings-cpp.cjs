@@ -48,6 +48,7 @@ function panelFixture() {
   const view = section(read('ets/core/notifications/CloudPushService.ets'),
     'export function emptyCloudPushView', 'export class CloudPushService');
   const { CloudPushPanel, emptyCloudPushView } = compile(view +
+    section(ui('theme/DesignTokens'), 'export const DROPDOWN_ANIM_MS', 'export function dropdownAnimation') +
     section(cloud, 'const profileCache', '@Builder') + '}', {
     animateAt120Hz(context, duration, curve, update) {
       animations.push(duration);
@@ -93,7 +94,9 @@ test('cold open stays neutral through failure and retry, then animates details a
   assert.equal(panel.expanded, false);
   assert.deepEqual(animations, [180, 180, 180]);
   assert.match(cloud, /if \(this\.statusLoaded\)\s*\{\s*this\.pushDetails\(\)\s*}\s*else\s*\{[^]*?\.height\(64\)/);
-  assert.match(cloud, /\.rotate\(\{ angle: this\.expanded \? 90 : 0 \}\)/);
+  assert.match(cloud, /DropdownIndicator\(\{ open: this\.expanded/);
+  assert.match(ui('proxy/ProxyUiWidgets'), /\.rotate\(\{ angle: dropdownChevronAngle\(this\.open\) \}\)/);
+  assert.match(ui('theme/DesignTokens'), /return open \? 180 : 0;/);
 });
 
 test('newest request owns loading, label, error and cached result across remounts', async () => {

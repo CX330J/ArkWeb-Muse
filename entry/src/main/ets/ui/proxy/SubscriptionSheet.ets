@@ -41,6 +41,7 @@ import {
   isSubscriptionEnabledInPool
 } from './SubscriptionSheetLogic';
 import {
+  DROPDOWN_ANIM_MS, dropdownCurve, dropdownExpandTransition,
   SPACE_SM,
   SPACE_MD,
   SPACE_LG,
@@ -924,7 +925,12 @@ export struct SubscriptionSheet {
                 const nextSource: AddSourceKind = value === AddSourceKind.PASTE
                   ? AddSourceKind.PASTE : AddSourceKind.URL;
                 if (this.addSource !== nextSource) {
-                  this.addSource = nextSource;
+                  if (this.disposed) { return; }
+                  const epoch: number = this.lifecycleEpoch;
+                  animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS, dropdownCurve(), (): void => {
+                    if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
+                    this.addSource = nextSource;
+                  });
                 }
                 this.setErrorText('');
               }
@@ -960,6 +966,8 @@ export struct SubscriptionSheet {
                 .padding({ left: SPACE_MD, right: SPACE_MD })
                 .placeholderFont(FIELD_PLACEHOLDER)
                 .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
+                .clip(true)
+                .transition(dropdownExpandTransition())
                 .accessibilityText('订阅链接输入框')
                 .onChange((value: string) => {
                   if (this.inputUrl !== value) {
@@ -978,6 +986,8 @@ export struct SubscriptionSheet {
                 .padding({ left: 12, right: 12, top: 8 })
                 .placeholderFont(FIELD_PLACEHOLDER)
                 .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
+                .clip(true)
+                .transition(dropdownExpandTransition())
                 .accessibilityText('订阅配置粘贴框')
                 .onChange((value: string) => {
                   if (this.inputPaste !== value) {

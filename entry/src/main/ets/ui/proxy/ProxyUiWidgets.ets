@@ -18,6 +18,9 @@ import {
   readableForegroundOn
 } from './ProxyUiModels';
 import {
+  dropdownAnimation,
+  dropdownChevronAngle,
+  SPACE_XS,
   SPACE_MD,
   CARD_BORDER,
   CARD_PADDING,
@@ -43,6 +46,34 @@ import {
   WEIGHT_MEDIUM,
   WEIGHT_SEMI
 } from '../theme/DesignTokens';
+
+/** Keep the glyph mounted across both states so a rapid reversal rotates in place. */
+@Component
+export struct DropdownIndicator {
+  @Prop open: boolean = false;
+  @Prop label: string = '';
+  @Prop ink: string = '';
+
+  build() {
+    Row({ space: SPACE_XS }) {
+      if (this.label.length > 0) {
+        Text(this.label)
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.ink)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      SymbolGlyph($r('sys.symbol.chevron_down'))
+        .fontSize(BUTTON_COMPACT)
+        .fontColor([this.ink])
+        .rotate({ angle: dropdownChevronAngle(this.open) })
+        .animation(dropdownAnimation())
+        .accessibilityLevel('no')
+    }
+    .alignItems(VerticalAlign.Center)
+  }
+}
 
 /** Minimum touch target per HarmonyOS UX guidance. */
 export const MIN_TOUCH_VP: number = 44;
@@ -209,7 +240,7 @@ export class SegmentOption {
  * hairline outline inside the recessed `#11141A` dark track) with primary ink
  * — solid brand blue is reserved for
  * primary CTAs, so a segmented bar never competes with `保存配置` /
- * `一键智能筛选` for attention.
+ * `筛选` for attention.
  *
  * `barHeight` is the total track height (floored at 34vp); each label cell
  * and the sliding thumb are `barHeight - 6` (3vp track inset).

@@ -1,3 +1,4 @@
+import { DropdownIndicator } from '../proxy/ProxyUiWidgets';
 import { curves } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
@@ -14,6 +15,7 @@ import {
 } from '../../proxy/core/ProxyDiagnostics';
 import { ProxyUiColors } from '../proxy/ProxyUiModels';
 import {
+  DROPDOWN_ANIM_MS, dropdownCurve, dropdownExpandTransition,
   Palette,
   getPalette,
   SPACE_SM,
@@ -49,9 +51,6 @@ import {
 
 export const CAPSULE_SETTINGS_OPEN_KEY: string = 'ui.capsule.generalSettingsOpen';
 
-/** 120 Hz interpolation window for the 本地诊断日志 drawer. */
-const DRAWER_ANIM_MS: number = 180;
-
 /** Reuse the same opaque, full-width slide across account list refreshes. */
 export const CAPSULE_SETTINGS_TRANSITION: TransitionEffect = TransitionEffect.asymmetric(
   TransitionEffect.move(TransitionEdge.END).animation({
@@ -80,20 +79,23 @@ export struct CapsuleBackupPanel {
   @State private diagLines: Array<string> = [];
   @State private diagCount: number = 0;
   @State private diagCopied: boolean = false;
-  private visible: boolean = false;
+  private disposed: boolean = true;
+  private lifecycleEpoch: number = 0;
 
   @Builder
   private emptySettings() {}
 
   aboutToAppear(): void {
-    this.visible = true;
+    this.disposed = false;
+    this.busy = false;
     // The store was configured + loaded during coordinator bootstrap, so this
     // is an in-memory read on the enter frame (no disk I/O on the animation).
     this.diagCount = ProxyDiagnostics.count();
   }
 
   aboutToDisappear(): void {
-    this.visible = false;
+    this.disposed = true;
+    this.lifecycleEpoch++;
     this.clearLegacy();
     // Deliberately no extra state writes here: the panel instance is being
     // torn down, and the exit transition's first frame must stay free of
@@ -117,6 +119,8 @@ export struct CapsuleBackupPanel {
   }
 
   private copyDiagnostics(): void {
+    if (this.disposed) { return; }
+    const epoch: number = this.lifecycleEpoch;
     const text: string = ProxyDiagnostics.exportText(80);
     if (text.length === 0) {
       return;
@@ -124,9 +128,9 @@ export struct CapsuleBackupPanel {
     try {
       const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
       pasteboard.getSystemPasteboard().setData(data).then((): void => {
-        this.diagCopied = true;
+        if (!this.disposed && epoch === this.lifecycleEpoch) { this.diagCopied = true; }
       }).catch((): void => {
-        this.diagCopied = false;
+        if (!this.disposed && epoch === this.lifecycleEpoch) { this.diagCopied = false; }
       });
     } catch (err) {
       this.diagCopied = false;
@@ -145,7 +149,7 @@ export struct CapsuleBackupPanel {
   }
 
   private toast(message: string): void {
-    if (this.visible) {
+    if (!this.disposed) {
       try {
         this.getUIContext().getPromptAction().showToast({ message: message });
       } catch (err) {
@@ -155,9 +159,10 @@ export struct CapsuleBackupPanel {
   }
 
   private async confirmRestore(context: common.Context, backup: CapsuleSnapshot): Promise<void> {
-    if (!this.visible) {
+    if (this.disposed) {
       return;
     }
+    const epoch: number = this.lifecycleEpoch;
     try {
       const choice = await this.getUIContext().getPromptAction().showDialog({
         title: '导入代理备份',
@@ -167,18 +172,21 @@ export struct CapsuleBackupPanel {
           { text: '导入', color: ProxyUiColors.primary(this.isDark) }
         ]
       });
-      if (choice.index === 1 && this.visible) {
-        if (!await scheduleCapsuleRestore(context, backup)) {
+      if (choice.index === 1 && !this.disposed && epoch === this.lifecycleEpoch) {
+        if (!await scheduleCapsuleRestore(context, backup) && epoch === this.lifecycleEpoch) {
           this.toast('备份将在下次打开应用时生效。');
         }
       }
     } catch (err) {
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
       CoreServices.logger.warn('CapsuleBackup', 'restore confirmation did not complete');
       this.toast('未能打开导入确认，请重试。');
     }
   }
 
   private async pickBackup(exporting: boolean): Promise<void> {
+    if (this.disposed) { return; }
+    const epoch: number = this.lifecycleEpoch;
     const context: common.Context | undefined = this.getUIContext().getHostContext();
     if (!context || this.busy) {
       return;
@@ -187,12 +195,12 @@ export struct CapsuleBackupPanel {
     this.busy = true;
     try {
       if (exporting) {
-        if (await exportCapsule(context)) {
+        if (await exportCapsule(context) && epoch === this.lifecycleEpoch) {
           this.toast('备份已保存。文件含代理凭据，请妥善保管。');
         }
       } else {
         const file: CapsuleImportFile | null = await openCapsule(context);
-        if (this.visible && file !== null) {
+        if (!this.disposed && epoch === this.lifecycleEpoch && file !== null) {
           if (file.snapshot === null) {
             this.legacyArchive = file.encryptedArchive;
           } else {
@@ -201,14 +209,17 @@ export struct CapsuleBackupPanel {
         }
       }
     } catch (err) {
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
       CoreServices.logger.warn('CapsuleBackup', exporting ? 'export did not complete' : 'import did not complete');
       this.toast(exporting ? '未能导出备份，请检查存储位置。' : '未能导入备份，请检查文件后重试。');
     } finally {
-      this.busy = false;
+      if (!this.disposed && epoch === this.lifecycleEpoch) { this.busy = false; }
     }
   }
 
   private async unlockLegacy(): Promise<void> {
+    if (this.disposed) { return; }
+    const epoch: number = this.lifecycleEpoch;
     const context: common.Context | undefined = this.getUIContext().getHostContext();
     if (!context || this.busy || this.legacyPassword.length === 0 || this.legacyArchive.length === 0) {
       return;
@@ -218,12 +229,14 @@ export struct CapsuleBackupPanel {
     this.legacyPassword = '';
     try {
       const backup: CapsuleSnapshot = await decryptCapsuleSnapshot(this.legacyArchive, password);
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
       this.clearLegacy();
       await this.confirmRestore(context, backup);
     } catch (err) {
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
       this.toast('无法恢复旧版备份，请核对密码和文件。');
     } finally {
-      this.busy = false;
+      if (!this.disposed && epoch === this.lifecycleEpoch) { this.busy = false; }
     }
   }
 
@@ -319,6 +332,8 @@ export struct CapsuleBackupPanel {
     .backgroundColor(this.palette().bgCard)
     .border({ width: CARD_BORDER, color: this.palette().border })
     .borderRadius(CARD_RADIUS)
+    .clip(true)
+    .transition(dropdownExpandTransition())
   }
 
   /**
@@ -342,16 +357,13 @@ export struct CapsuleBackupPanel {
           .textAlign(TextAlign.End)
           .layoutWeight(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.diagExpanded ? '收起 ▴' : '查看 ▾')
-          .fontSize(BUTTON_COMPACT)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(ProxyUiColors.primary(this.isDark))
+        DropdownIndicator({
+          open: this.diagExpanded, label: this.diagExpanded ? '收起' : '查看',
+          ink: ProxyUiColors.primary(this.isDark)
+        })
           .height(BUTTON_COMPACT_HEIGHT)
           .borderRadius(BUTTON_COMPACT_RADIUS)
           .padding(COMPACT_INSETS)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .textAlign(TextAlign.Center)
       }
       .width('100%')
       .height(36)
@@ -359,20 +371,15 @@ export struct CapsuleBackupPanel {
       // Same touch-down feedback + 120 Hz spring as 自动优选巡检.
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => {
-        if (this.diagExpanded) {
-          animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
-            curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-              this.diagExpanded = false;
-            });
-          return;
-        }
-        // Load the sanitized entries BEFORE the drawer paints open.
-        this.refreshDiagnostics();
-        animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
-          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-            this.diagExpanded = true;
-          });
+        if (this.disposed) { return; }
+        const epoch: number = this.lifecycleEpoch;
+        if (!this.diagExpanded) { this.refreshDiagnostics(); }
+        animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS, dropdownCurve(), (): void => {
+          if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
+          this.diagExpanded = !this.diagExpanded;
+        });
       })
+      .accessibilityText(this.diagExpanded ? '收起本地诊断日志' : '查看本地诊断日志')
 
       if (this.diagExpanded) {
         Column({ space: 6 }) {
@@ -458,12 +465,8 @@ export struct CapsuleBackupPanel {
         .width('100%')
         .padding({ top: SPACE_SM })
         .alignItems(HorizontalAlign.Start)
-        // Identical 120 Hz opacity transition to the proxy tab drawers.
-        .transition(TransitionEffect.OPACITY.animation({
-          duration: DRAWER_ANIM_MS,
-          curve: curves.responsiveSpringMotion(0.3, 0.9),
-          expectedFrameRateRange: FRAME_RATE_120HZ
-        }))
+        .clip(true)
+        .transition(dropdownExpandTransition())
       }
     }
     .width('100%')
@@ -471,6 +474,7 @@ export struct CapsuleBackupPanel {
     .backgroundColor(this.palette().bgCard)
     .border({ width: CARD_BORDER, color: this.palette().border })
     .borderRadius(CARD_RADIUS)
+    .clip(true)
   }
 
   build() {

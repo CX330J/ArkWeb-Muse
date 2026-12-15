@@ -144,6 +144,7 @@ import {
   PROXY_LANE_SUBSCRIPTION_ACTIVE,
   PROXY_LANE_SUBSCRIPTION_ENABLED,
   PROXY_LANE_TOGGLE,
+  ProxyBusyPolicy,
   ProxyLifecycleQueue,
   ProxyTransitionCompletion,
   ProxyTransitionOutcome,
@@ -265,15 +266,16 @@ import {
   countPositiveDelays,
   DelayBatchCollector,
   formatBatchPingSummary,
+  formatChainApplyFailure,
   formatConfigSavedToast,
   filterSaveRequiresKernelRestart,
   formatSubscriptionActivatedToast,
   formatSubscriptionRefreshToast,
+  hasImportedNodes,
   isSubscriptionCacheFallback,
   ManualDirectDisableOutcome,
   ManualProxyRequirement,
   mapPurityNamesToPlain,
-  modeSwitchApplied,
   normalizeLandingUsername,
   NotificationProfileResolution,
   planChainSecretSave,
@@ -331,6 +333,8 @@ const BF_CACHE_RELAX_DELAY_MS: number = 60000;
  * hit the same transient port state and surface 代理启动失败.
  */
 const PROXY_ENABLE_RECOVERY_RETRY_MS: number = 250;
+const CHAIN_APPLY_WAIT_MS: number = 2400;
+const CHAIN_APPLY_POLL_MS: number = 80;
 /**
  * Iter 16D idle prefetch: wait this long after the first completed Muse page
  * end before warming the fixed tab routes, so the warm-up never competes with
@@ -947,10 +951,8 @@ interface KernelReloadOutcome {
 /** Result of one chain-config persist + apply transition. */
 interface ChainConfigTransitionOutcome {
   result: ProxyTransitionResult;
-  modeApplied: boolean;
-  restarted: boolean;
-  /** Redacted failure text for the sheet/toast (empty on success). */
-  error: string;
+  /** Post-persist feedback, including missing subscriptions or live apply failures. */
+  notice: string;
 }
 
 /** Result of one filter-config persist + apply transition. */
@@ -5092,43 +5094,23 @@ export class AppCoordinator {
     this.chainSaving = true;
     this.chainError = '';
     this.publish();
-    let modeApplied: boolean = true;
-    let restarted: boolean = true;
-    let applyError: string = '';
+    let notice: string = '';
     const completion: ProxyTransitionCompletion = await this.lifecycleQueue.enqueue(
       PROXY_LANE_CHAIN, 'chain-config',
       async (seq: number): Promise<ProxyTransitionResult> => {
         const outcome: ChainConfigTransitionOutcome =
           await this.runChainConfigTransition(next, newPlainSecret, seq);
-        modeApplied = outcome.modeApplied;
-        restarted = outcome.restarted;
-        applyError = outcome.error;
+        notice = outcome.notice;
         return outcome.result;
-      });
-    const dropped: boolean =
-      completion.result.outcome === ProxyTransitionOutcome.SUPERSEDED;
-    const stale: boolean =
-      this.lifecycleQueue.isSupersededInLane(PROXY_LANE_CHAIN, completion.seq);
-    if (requestSeq === this.chainSaveRequestSeq) {
-      this.chainSaving = false;
-    }
-    if (!dropped) {
-      if (completion.result.outcome === ProxyTransitionOutcome.BUSY) {
-        // The config IS persisted; only the live reload was refused. Suppress
-        // the partial toast when a newer save already owns the final state.
-        if (!stale) {
-          this.toast(formatConfigSavedToast('链式配置', false, false));
-        }
-      } else if (completion.result.outcome === ProxyTransitionOutcome.FAILED) {
-        if (!stale) {
-          this.chainError = applyError.length > 0 ? applyError : '保存失败，请重试';
-          this.toast(this.chainError);
-        }
-      } else if (modeApplied && restarted) {
-        // A persisted success is never misleading, even when superseded.
-        this.toast(formatConfigSavedToast('链式配置', true, true));
-      } else if (!stale) {
-        this.toast(formatConfigSavedToast('链式配置', modeApplied, restarted));
+      }, ProxyBusyPolicy.EXECUTOR_WAITS);
+    if (this.disposed || requestSeq !== this.chainSaveRequestSeq) { return; }
+    this.chainSaving = false;
+    if (completion.result.outcome !== ProxyTransitionOutcome.SUPERSEDED) {
+      if (completion.result.outcome === ProxyTransitionOutcome.FAILED) {
+        this.chainError = notice.length > 0 ? notice : '保存失败，请重试';
+        this.toast(this.chainError);
+      } else {
+        this.toast(notice.length > 0 ? notice : '链式配置已保存');
       }
     }
     this.publish();
@@ -5139,7 +5121,7 @@ export class AppCoordinator {
     newPlainSecret: string, seq: number): Promise<ChainConfigTransitionOutcome> {
     const settings: ProxySettingsStore | null = this.settings;
     if (settings === null || this.disposed) {
-      return this.chainTransitionOutcome(proxyTransitionDone(), true, true, '');
+      return { result: proxyTransitionDone(), notice: '' };
     }
     // Capture the kernel baseline BEFORE persisting: a manager-internal boot
     // that reaches RUNNING during the disk write must not retroactively make
@@ -5177,91 +5159,81 @@ export class AppCoordinator {
       // Persisted with the config so a cold start restores it exactly, never
       // flipping because a landing server happens to be saved.
       await this.persistLastProxyMode(lastProxyModeForChainEnabled(next.enabled));
-      // A newer save may already have projected its own (newer) draft while
-      // this one ran: never regress the UI to the older config.
-      if (!this.lifecycleQueue.isSupersededInLane(PROXY_LANE_CHAIN, seq)) {
-        this.chainConfig = next;
-      }
-      if (this.disposed) {
-        return this.chainTransitionOutcome(proxyTransitionDone(), true, true, '');
-      }
-      if (this.proxyManager.isBusy()) {
-        return this.chainTransitionOutcome(proxyTransitionBusy(), false, false, '');
-      }
-      // A newer save is already queued: it persists and applies the final
-      // config, so restarting for this stale one would only drop connections.
-      if (this.lifecycleQueue.isSupersededInLane(PROXY_LANE_CHAIN, seq) &&
-        this.lifecycleQueue.hasPendingForLane(PROXY_LANE_CHAIN)) {
-        this.refreshProxyData();
-        this.publish();
-        return this.chainTransitionOutcome(proxyTransitionDone(), true, true, '');
-      }
-      // P2-APP-3: compare against the config the RUNNING kernel actually
-      // embeds (not the just-persisted cache), so a BUSY retry still reloads
-      // and saving the same draft twice never drops live connections.
-      const unchanged: boolean = JSON.stringify(next) === appliedSignatureBefore;
-      const stateBefore: ProxyRuntimeState = this.proxyManager.getSnapshot().state;
-      const wasRunning: boolean = stateBefore === ProxyRuntimeState.RUNNING;
-      const previousMode: ProxyMode = this.proxySnapshot.mode;
-      const nextMode: ProxyMode = next.enabled ? ProxyMode.CHAINED : ProxyMode.STANDARD;
-      // P2-21: the facade's setMode() is void and SILENTLY refuses while
-      // another lifecycle op owns the kernel (it also reverts an internal
-      // restart failure). Inspect the post-call runtime state so both a
-      // refused switch and a failed restart are reported honestly.
-      await this.proxyManager.setMode(nextMode);
-      const stateAfterMode: ProxyRuntimeState = this.proxyManager.getSnapshot().state;
-      let modeApplied: boolean = modeSwitchApplied(previousMode, nextMode, false,
-        wasRunning, stateAfterMode);
-      let restarted: boolean = true;
-      if (stateAfterMode === ProxyRuntimeState.RUNNING) {
-        if (previousMode === nextMode && !unchanged) {
-          restarted = await this.proxyManager.restartIfRunning();
-        }
-        // A mode change already restarted inside setMode(); its success is
-        // exactly `stateAfterMode === RUNNING`.
-        if (!restarted && this.proxyRequired && !this.manualDirectIntent) {
-          const recovery: EnableTransitionOutcome = await this.enableKernelWithRecovery(false);
-          if (recovery.busy) {
-            return this.chainTransitionOutcome(proxyTransitionBusy(), modeApplied, false, '');
-          }
-          restarted = recovery.ok;
-        }
-      } else {
-        // ERROR / IDLE: actively recover instead of leaving the runtime dead
-        // because `state !== RUNNING` (the old 内核未重启 wedge).
-        const reload: KernelReloadOutcome = await this.applyKernelConfigChange();
-        if (reload.busy) {
-          return this.chainTransitionOutcome(proxyTransitionBusy(), modeApplied, false, '');
-        }
-        restarted = reload.restarted;
-        // setMode() REVERTS a failed mode switch, so report the mode that is
-        // actually live after the recovery attempt (never a false success).
-        modeApplied = modeApplied &&
-          this.proxyManager.getSnapshot().mode === nextMode;
-      }
-      this.refreshProxyData();
-      this.refreshGateView();
-      this.publish();
-      return this.chainTransitionOutcome(
-        restarted ? proxyTransitionDone() : proxyTransitionFailed(''),
-        modeApplied, restarted, '');
     } catch (err) {
-      const message: string = '保存失败：' + this.errText(err);
-      this.refreshProxyData();
-      this.publish();
-      return this.chainTransitionOutcome(proxyTransitionFailed(message), false, false, message);
+      const message: string = '保存失败：' + redactSensitiveText(this.errText(err));
+      return { result: proxyTransitionFailed(message), notice: message };
+    }
+    if (this.chainSaveObsolete(seq)) { return { result: proxyTransitionDone(), notice: '' }; }
+    this.chainConfig = next;
+    try {
+      return await this.applySavedChain(next, seq, JSON.stringify(next) === appliedSignatureBefore);
+    } catch (err) {
+      return this.chainApplyFailure(this.errText(err));
+    } finally {
+      if (!this.disposed) {
+        this.refreshProxyData();
+        this.refreshGateView();
+      }
     }
   }
 
-  private chainTransitionOutcome(result: ProxyTransitionResult, modeApplied: boolean,
-    restarted: boolean, error: string): ChainConfigTransitionOutcome {
-    const outcome: ChainConfigTransitionOutcome = {
-      result: result,
-      modeApplied: modeApplied,
-      restarted: restarted,
-      error: error
-    };
-    return outcome;
+  private chainSaveObsolete(seq: number): boolean {
+    return this.disposed || this.lifecycleQueue.isSupersededInLane(PROXY_LANE_CHAIN, seq);
+  }
+
+  private chainApplyFailure(fallback: string): ChainConfigTransitionOutcome {
+    const reason: string = this.proxyManager.getSnapshot().lastError.trim() || fallback;
+    const message: string = formatChainApplyFailure(redactSensitiveText(redactUrlSecrets(reason)));
+    return { result: proxyTransitionFailed(message), notice: message };
+  }
+
+  private async applySavedChain(next: ChainAdvancedConfig, seq: number,
+    unchanged: boolean): Promise<ChainConfigTransitionOutcome> {
+    const nextMode: ProxyMode = next.enabled ? ProxyMode.CHAINED : ProxyMode.STANDARD;
+    const deadline: number = Date.now() + CHAIN_APPLY_WAIT_MS;
+    // Wait only for the live apply. Retrying persistence would encrypt the same secret twice.
+    while (!this.chainSaveObsolete(seq)) {
+      const before: ProxySnapshot = this.proxyManager.getSnapshot();
+      const previousMode: ProxyMode = before.mode;
+      if (before.state === ProxyRuntimeState.IDLE || before.state === ProxyRuntimeState.ERROR) {
+        const records: Array<SubscriptionRecord> = this.subs === null ? this.subscriptions : this.subs.list();
+        if (!hasImportedNodes(this.proxyManager.getLoadedNodes().length, records)) {
+          return { result: proxyTransitionDone(), notice: '链式配置已保存，请先添加订阅节点' };
+        }
+        // setMode records a manual network override. Leave intentional DIRECT and Wi-Fi rules alone.
+        if (!this.proxyRequired || this.manualDirectIntent) {
+          return { result: proxyTransitionDone(), notice: '' };
+        }
+      }
+      if (!this.proxyManager.isBusy() && before.state !== ProxyRuntimeState.STARTING &&
+        before.state !== ProxyRuntimeState.STOPPING) {
+        await this.proxyManager.setMode(nextMode);
+        if (this.chainSaveObsolete(seq)) { break; }
+        const after: ProxySnapshot = this.proxyManager.getSnapshot();
+        const switchError: string = after.lastError;
+        // A live mode change already restarted in setMode. A same-mode edit still needs a reload.
+        if (after.state === ProxyRuntimeState.RUNNING && (previousMode !== nextMode || unchanged)) {
+          if (after.mode === nextMode) { break; }
+          if (!this.proxyManager.isBusy()) { return this.chainApplyFailure(switchError); }
+        } else {
+          const reload: KernelReloadOutcome = await this.applyKernelConfigChange();
+          if (this.chainSaveObsolete(seq)) { break; }
+          if (!reload.busy) {
+            const live: ProxySnapshot = this.proxyManager.getSnapshot();
+            const applied: boolean = live.state === ProxyRuntimeState.RUNNING
+              ? live.mode === nextMode : (!this.proxyRequired || this.manualDirectIntent);
+            if (reload.restarted && applied) { break; }
+            return this.chainApplyFailure(switchError);
+          }
+        }
+      }
+      const remaining: number = deadline - Date.now();
+      if (remaining <= 0) {
+        return { result: proxyTransitionBusy(), notice: '链式配置已保存，代理正忙，请稍后重试' };
+      }
+      await this.pauseProxyTransition(Math.min(remaining, CHAIN_APPLY_POLL_MS));
+    }
+    return { result: proxyTransitionDone(), notice: '' };
   }
 
   async runHopAttributionProbe(): Promise<void> {

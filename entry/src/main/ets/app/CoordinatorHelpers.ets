@@ -386,6 +386,18 @@ export function formatConfigSavedToast(label: string, modeApplied: boolean,
   return label + '已保存，但内核切换/重启未完成（请稍后重试）';
 }
 
+/** The loaded view may temporarily be empty or exclude disabled providers. */
+export function hasImportedNodes(loadedCount: number, records: Array<SubscriptionRecord>): boolean {
+  return loadedCount > 0 || records.some((record: SubscriptionRecord): boolean => record.nodeCount > 0);
+}
+
+/** Keep the first diagnostic line. The caller redacts before truncating. */
+export function formatChainApplyFailure(redactedReason: string): string {
+  const line: string = redactedReason.trim().split(/[\r\n]/)[0].trim();
+  const reason: string = line.length > 80 ? line.substring(0, 80) + '…' : line;
+  return '链式配置已保存，' + (reason.length > 0 ? '内核应用失败：' + reason : '内核未能应用新配置，请重试');
+}
+
 /** P2-21: honest subscription-activation toast (the switch itself persisted). */
 export function formatSubscriptionActivatedToast(restarted: boolean): string {
   return restarted ? '已切换当前订阅'

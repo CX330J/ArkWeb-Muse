@@ -51,17 +51,9 @@
 
 import { displaySync } from '@kit.ArkGraphics2D';
 import { UIContext } from '@kit.ArkUI';
+import { FRAME_RATE_120HZ } from './FrameRateTokens';
 
-/**
- * Locked 120 Hz request: render at 120 fps, never below 60 fps, never above
- * 120 fps. This is the canonical range for every explicit ArkUI animation in
- * the app.
- */
-export const FRAME_RATE_120HZ: ExpectedFrameRateRange = {
-  expected: 120,
-  min: 60,
-  max: 120
-};
+export { FRAME_RATE_120HZ };
 
 /** Lower bound for `animateAt120Hz` durations (0 = apply immediately). */
 export const MIN_ANIMATION_DURATION_MS: number = 0;
@@ -272,7 +264,7 @@ export function shouldRearmFrameBoost(touchKind: number, lastArmMs: number,
  * left in a stale state.
  */
 export function animateAt120Hz(uiContext: UIContext, durationMs: number,
-  curve: ICurve, update: () => void): void {
+  curve: Curve | ICurve, update: () => void): void {
   const safeDuration: number = sanitizeAnimationDurationMs(durationMs);
   if (safeDuration <= 0) {
     update();

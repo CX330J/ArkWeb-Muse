@@ -197,7 +197,7 @@ async function runOneApp(app, context) {
               ? lib.findRowAction(state.root, rowAnchor, clickMatcher)
               : lib.findNodeByText(state.root, clickMatcher || matcher);
             const afterText = afterAction ? lib.textOf(afterAction.attributes || {}).join(' ') : '';
-            collapsed = /(规则 ▾|调整 ▾|查看 ▾|展开 ▾)/.test(afterText) ||
+            collapsed = /(?:^|\s)(?:规则|调整|查看|展开)(?: ▾)?(?:\s|$)/.test(afterText) ||
               textValueSet(state.root).size < expandedValues.size;
           }
         }
@@ -226,15 +226,15 @@ async function runOneApp(app, context) {
       // ---- 代理网络 tab ----
       const proxyTab = await visitTab('代理网络');
       if (proxyTab) {
-        await exerciseControl('network-switch', /^网络切换$/, /收起网络自动切换设置|蜂窝网络/, /^(规则 ▾|收起 ▴)$/, /^网络切换$/);
+        await exerciseControl('network-switch', /^网络切换$/, /收起网络自动切换设置|蜂窝网络/, /^(规则(?: ▾)?|收起(?: ▴)?)$/, /^网络切换$/);
         const networkValues = [...textValueSet(state.root)].join('\n');
         record.networkSwitch = {
           manualOverrideHintPresent: /手动操作优先|已手动覆盖/.test(networkValues),
           manualOverridePolicy: 'detected-only'
         };
-        await exerciseControl('auto-schedule', /^自动优选巡检$/, /自动切换|自动测速间隔/, /^(调整 ▾|收起 ▴)$/, /^自动优选巡检$/);
+        await exerciseControl('auto-schedule', /^自动优选巡检$/, /自动切换|自动测速间隔/, /^(调整(?: ▾)?|收起(?: ▴)?)$/, /^自动优选巡检$/);
         const diagBefore = textValueSet(state.root);
-        const diag = await exerciseControl('diagnostics', /^本地诊断日志$/, /仅本地记录脱敏事件与耗时|暂无代理诊断事件/, /^(查看 ▾|收起 ▴)$/, /^本地诊断日志$/);
+        const diag = await exerciseControl('diagnostics', /^本地诊断日志$/, /仅本地记录脱敏事件与耗时|暂无代理诊断事件/, /^(查看(?: ▾)?|收起(?: ▴)?)$/, /^本地诊断日志$/);
         if (diag) {
           const newValues = [...diag.expandedValues].filter(value => !diagBefore.has(value));
           record.diagnostics = {
@@ -247,15 +247,15 @@ async function runOneApp(app, context) {
         const nodeLocated = await ensureVisible(hdc, screen, state, /^节点列表/, 10);
         if (nodeLocated.node) {
           state = nodeLocated.state;
-          let action = lib.findRowAction(state.root, /^节点列表/, /^(展开 ▾|收起 ▴)$/) || nodeLocated.node;
+          let action = lib.findRowAction(state.root, /^节点列表/, /^(展开(?: ▾)?|收起(?: ▴)?)$/) || nodeLocated.node;
           const actionText = lib.textOf(action.attributes || {}).join(' ');
           if (/收起|▴/.test(actionText)) {
             // Normalize a previously expanded drawer before measuring expansion.
             await tapAndSettle(action);
-            action = lib.findRowAction(state.root, /^节点列表/, /^(展开 ▾|收起 ▴)$/) || action;
+            action = lib.findRowAction(state.root, /^节点列表/, /^(展开(?: ▾)?|收起(?: ▴)?)$/) || action;
           }
           const expand = await tapAndSettle(action);
-          const actionAfterExpand = lib.findRowAction(state.root, /^节点列表/, /^(展开 ▾|收起 ▴)$/);
+          const actionAfterExpand = lib.findRowAction(state.root, /^节点列表/, /^(展开(?: ▾)?|收起(?: ▴)?)$/);
           const expandedAtTap = /收起|▴/.test(lib.textOf((actionAfterExpand || action).attributes || {}).join(' ')) ||
             lib.countLabelsMatching(state.summary, label => /搜索节点|仅看可用|地区筛选/.test(label)) > 0;
           const valuesAtExpand = [...textValueSet(state.root)];
@@ -311,7 +311,7 @@ async function runOneApp(app, context) {
           await tapAndSettle(filterSegment);
           smartFilterOpened = true;
         }
-        const advancedLocated = await ensureVisible(hdc, screen, state, /可用节点目标数|自动选优评分权重|一键智能筛选|高级设置/, 6);
+        const advancedLocated = await ensureVisible(hdc, screen, state, /可用节点目标数|自动选优评分权重|^(?:开始智能筛选|筛选|停止筛选|停止|一键智能筛选)$|高级设置/, 6);
         if (advancedLocated.node) {
           state = advancedLocated.state;
         }
@@ -322,7 +322,7 @@ async function runOneApp(app, context) {
         record.advanced = {
           segmentsPresent: segments,
           smartFilterOpened: smartFilterOpened,
-          smartFilterControlsPresent: ['一键智能筛选', '筛选偏好'].filter(label => values.has(label)),
+          smartFilterControlsPresent: ['筛选', '开始智能筛选', '停止', '停止筛选', '一键智能筛选', '筛选偏好'].filter(label => values.has(label)),
           cardsPresent: cards,
           poolTargetPresent: [...values].some(value => value.indexOf('可用节点目标数') >= 0),
           advancedToggleCount: advancedToggleCount

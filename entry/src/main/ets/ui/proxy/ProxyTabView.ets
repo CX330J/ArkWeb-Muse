@@ -12,7 +12,7 @@
  * of ProxySnapshot + subscription list + automation state with callbacks.
  */
 
-import { curves } from '@kit.ArkUI';
+import { SELECTION_BUSY_ERROR } from '../../proxy/core/ProxyManager';
 import {
   ProxyMode,
   ProxyRuntimeState,
@@ -41,6 +41,7 @@ import {
   UiWifiSsidRule
 } from './ProxyUiModels';
 import {
+  DROPDOWN_ANIM_MS, dropdownCurve, dropdownExpandTransition,
   SPACE_XS,
   SPACE_SM,
   SPACE_MD,
@@ -70,6 +71,7 @@ import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../../proxy/core/Pr
 import { NodeExplorerView, NodePurityEntry } from './NodeExplorerView';
 import { NetworkAutomationCard, defaultAutomationState, defaultNetworkEnv } from './NetworkAutomationCard';
 import {
+  DropdownIndicator,
   ErrorBanner,
   GhostButton,
   StatusPill,
@@ -80,13 +82,9 @@ import {
   DisplaySync120HzBooster,
   FRAME_BOOST_SCROLL_COALESCE_MS,
   FRAME_BOOST_SCROLL_MS,
-  FRAME_RATE_120HZ,
   shouldAllowScrollBoost
 } from '../../core/performance/FrameRateHelper';
 import { APP_FOREGROUND_KEY } from '../../core/notifications/NotificationModels';
-
-/** 120 Hz interpolation window for the 自动优选巡检 drawer. */
-const DRAWER_ANIM_MS: number = 180;
 
 /**
  * Human label for a proxy mode. CHAINED must always read `链式出口` — the
@@ -478,7 +476,11 @@ export struct ProxyTabView {
   /** Latest visible-area ratio reported by onVisibleAreaChange (0 = hidden). */
   private scrollVisibleRatio: number = 1;
 
+  private disposed: boolean = false;
+  private lifecycleEpoch: number = 0;
+
   aboutToAppear(): void {
+    this.disposed = false;
     // A reused/re-appeared instance gets a fresh pump after teardown.
     if (this.scrollBooster.isDisposed()) {
       this.scrollBooster = new DisplaySync120HzBooster();
@@ -488,6 +490,17 @@ export struct ProxyTabView {
 
   aboutToDisappear(): void {
     this.scrollBooster.dispose();
+    this.disposed = true;
+    this.lifecycleEpoch++;
+  }
+
+  private animateDropdown(update: () => void): void {
+    if (this.disposed) { return; }
+    const epoch: number = this.lifecycleEpoch;
+    animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS, dropdownCurve(), (): void => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
+      update();
+    });
   }
 
   /** Backgrounding must drop the 120 Hz request immediately. */
@@ -579,7 +592,7 @@ export struct ProxyTabView {
       : ProxyUiColors.neutralText(dark);
     const busy: boolean = this.autoSelecting || this.batchTesting;
     const showErrorBanner: boolean = snapshot.lastError.length > 0 &&
-      !(busy && snapshot.lastError === '正在测速或切换中，请稍候再试');
+      !(busy && snapshot.lastError === SELECTION_BUSY_ERROR);
     const model: HeroCardModel = {
       showStatusPill: !idleDirect,
       statusText: statusText,
@@ -947,16 +960,13 @@ export struct ProxyTabView {
           .textAlign(TextAlign.End)
           .layoutWeight(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.scheduleExpanded ? '收起 ▴' : '调整 ▾')
-          .fontSize(BUTTON_COMPACT)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(ProxyUiColors.primary(this.darkMode))
-          .maxLines(1)
+        DropdownIndicator({
+          open: this.scheduleExpanded, label: this.scheduleExpanded ? '收起' : '调整',
+          ink: ProxyUiColors.primary(this.darkMode)
+        })
           .height(BUTTON_COMPACT_HEIGHT)
           .borderRadius(BUTTON_COMPACT_RADIUS)
           .padding(COMPACT_INSETS)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .textAlign(TextAlign.Center)
       }
       .width('100%')
       .constraintSize({ minHeight: BUTTON_COMPACT_HEIGHT })
@@ -965,10 +975,9 @@ export struct ProxyTabView {
       // tap frame inside the 120 Hz animator.
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => {
-        animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
-          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-            this.scheduleExpanded = !this.scheduleExpanded;
-          });
+        this.animateDropdown((): void => {
+          this.scheduleExpanded = !this.scheduleExpanded;
+        });
       })
       .accessibilityText('自动优选巡检，' + model.statusText
         + (this.scheduleExpanded ? '，已展开' : '，点按调整'))
@@ -1034,11 +1043,8 @@ export struct ProxyTabView {
         .width('100%')
         .padding({ top: SPACE_SM })
         .alignItems(HorizontalAlign.Start)
-        .transition(TransitionEffect.OPACITY.animation({
-          duration: DRAWER_ANIM_MS,
-          curve: curves.responsiveSpringMotion(0.3, 0.9),
-          expectedFrameRateRange: FRAME_RATE_120HZ
-        }))
+        .clip(true)
+        .transition(dropdownExpandTransition())
       }
     }
     .width('100%')
@@ -1046,6 +1052,7 @@ export struct ProxyTabView {
     .backgroundColor(ProxyUiColors.card(this.darkMode))
     .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
     .borderRadius(CARD_RADIUS)
+    .clip(true)
   }
 
   build() {

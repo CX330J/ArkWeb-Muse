@@ -199,7 +199,7 @@ test('P2-6: both drawer callbacks reject disposed and remounted frames and still
     ${blocks(card, 'aboutToAppear', 'aboutToDisappear', 'clearProbingTimer', 'animateGuarded', 'toggleLandingEditor')}
     toggleAdvanced = ${click};
   }`, {
-    DRAWER_ANIM_MS: 180, curves: { responsiveSpringMotion: () => 'spring' },
+    DROPDOWN_ANIM_MS: 180, dropdownCurve: () => 'bezier',
     animateAt120Hz(context, duration, curve, action) { frames.push(action); }
   });
   assert.match(card, /\.onClick\(\(\) => this\.toggleLandingEditor\(\)\)/);

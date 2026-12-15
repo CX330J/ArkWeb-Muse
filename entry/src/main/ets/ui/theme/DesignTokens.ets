@@ -7,6 +7,7 @@
  * sibling workers can import them without pulling in components.
  */
 import { ProxyRuntimeState } from '../../contracts/ProxyContracts';
+import { FRAME_RATE_120HZ } from '../../core/performance/FrameRateTokens';
 
 /** Complete light/dark palette for all Muse shell surfaces. */
 export interface Palette {
@@ -107,6 +108,33 @@ export const CARD_GAP: number = 10;
 export const CONTROL_RADIUS: number = 10;
 export const FIELD_HEIGHT: number = 40;
 export const SEGMENT_BAR_HEIGHT: number = 38;
+
+/** The header, sibling layout and entering content move on the same clock. */
+export const DROPDOWN_ANIM_MS: number = 180;
+export const DROPDOWN_SLIDE_Y_VP: number = 8;
+
+export function dropdownCurve(): Curve {
+  return Curve.EaseOut;
+}
+
+export function dropdownAnimation(): AnimateParam {
+  return {
+    duration: DROPDOWN_ANIM_MS,
+    curve: dropdownCurve(),
+    expectedFrameRateRange: FRAME_RATE_120HZ
+  };
+}
+
+/** Enter from above and reverse on collapse. Effects are mutable, so build one per subtree. */
+export function dropdownExpandTransition(): TransitionEffect {
+  return TransitionEffect.translate({ y: -DROPDOWN_SLIDE_Y_VP })
+    .combine(TransitionEffect.opacity(0))
+    .animation(dropdownAnimation());
+}
+
+export function dropdownChevronAngle(open: boolean): number {
+  return open ? 180 : 0;
+}
 
 /** Capsule typography (fp). Keep button roles independent of prose and headings. */
 export const TITLE_SHEET: number = 18;

@@ -4,7 +4,7 @@
  *
  * Collapsed: one horizontal row — `网络切换` title, a live pill
  * (`Wi-Fi → 链式` / `蜂窝 → 链式` / `已关闭` / `已手动覆盖`), the guarded
- * master toggle and a `规则 ▾` chevron. No second header row, no wasted
+ * master toggle and a `规则` chevron. No second header row, no wasted
  * vertical margin. Expanded: base transport rules (cellular / Wi-Fi / offline), each
  * with a compact single-row 4-option segmented bar (保持 / 直连 / 标准 / 链式);
  * Wi-Fi rules with one-tap "+ 添加当前 Wi-Fi" (exact match → 关闭代理), a
@@ -14,7 +14,6 @@
  * Deliberately subtitle-free: crisp titles and live status values only.
  */
 
-import { curves } from '@kit.ArkUI';
 import {
   PROXY_UI_DARK_KEY,
   UiNetworkAutomationState,
@@ -28,6 +27,7 @@ import {
   readableForegroundOn
 } from './ProxyUiModels';
 import {
+  DropdownIndicator,
   SegmentedBar,
   SegmentOption,
   ToggleRow,
@@ -37,6 +37,7 @@ import {
   touchBandOffsetY
 } from './ProxyUiWidgets';
 import {
+  DROPDOWN_ANIM_MS, dropdownCurve, dropdownExpandTransition,
   SPACE_XS,
   SPACE_MD,
   CARD_RADIUS,
@@ -65,7 +66,7 @@ import {
   WEIGHT_MEDIUM,
   WEIGHT_SEMI
 } from '../theme/DesignTokens';
-import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
 
 /** The four automation actions as compact single-row segments. */
 const ACTION_SEGMENTS: Array<SegmentOption> = [
@@ -82,10 +83,6 @@ const MATCH_SEGMENTS: Array<SegmentOption> = [
   new SegmentOption('contains', '包含'),
   new SegmentOption('wildcard', '通配符')
 ];
-
-/** 120 Hz interpolation windows for the drawer and the inline form. */
-const DRAWER_ANIM_MS: number = 180;
-const FORM_ANIM_MS: number = 160;
 
 /** Crisp, everyday action labels for chips and badges. */
 function autoActionLabel(action: UiNetworkAutoAction): string {
@@ -166,7 +163,7 @@ export struct NetworkAutomationCard {
     const epoch: number = this.lifecycleEpoch;
     const animation: number = ++this.animationEpoch;
     animateAt120Hz(this.getUIContext(), durationMs,
-      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+      dropdownCurve(), (): void => {
         if (!this.disposed && epoch === this.lifecycleEpoch && animation === this.animationEpoch) {
           update();
         }
@@ -304,7 +301,7 @@ export struct NetworkAutomationCard {
     if (this.formError !== '') {
       this.formError = '';
     }
-    this.animateState(FORM_ANIM_MS, (): void => {
+    this.animateState(DROPDOWN_ANIM_MS, (): void => {
         if (this.disposed) {
           return;
         }
@@ -339,7 +336,7 @@ export struct NetworkAutomationCard {
     if (this.formError !== '') {
       this.formError = '';
     }
-    this.animateState(FORM_ANIM_MS, (): void => {
+    this.animateState(DROPDOWN_ANIM_MS, (): void => {
         if (this.disposed) {
           return;
         }
@@ -386,7 +383,7 @@ export struct NetworkAutomationCard {
     if (this.disposed) {
       return;
     }
-    this.animateState(FORM_ANIM_MS, (): void => {
+    this.animateState(DROPDOWN_ANIM_MS, (): void => {
         if (this.disposed) {
           return;
         }
@@ -654,17 +651,14 @@ export struct NetworkAutomationCard {
     .padding(CARD_PADDING)
     .borderRadius(CONTROL_RADIUS)
     .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-    .transition(TransitionEffect.OPACITY.animation({
-      duration: FORM_ANIM_MS,
-      curve: curves.responsiveSpringMotion(0.3, 0.9),
-      expectedFrameRateRange: FRAME_RATE_120HZ
-    }))
+    .clip(true)
+    .transition(dropdownExpandTransition())
   }
 
   build() {
     Column() {
       // ---- Collapsed header: ONE sleek horizontal row ----------------------
-      // title · live pill · master toggle · 规则 ▾ / 收起 ▴
+      // title · live pill · master toggle · 规则 / 收起
       Row({ space: 8 }) {
         Text('网络切换')
           .fontSize(TITLE_SECTION)
@@ -709,16 +703,13 @@ export struct NetworkAutomationCard {
             this.onMasterToggle(on);
           })
 
-        Text(this.expanded ? '收起 ▴' : '规则 ▾')
-          .fontSize(BUTTON_COMPACT)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(ProxyUiColors.primary(this.darkMode))
-          .maxLines(1)
+        DropdownIndicator({
+          open: this.expanded, label: this.expanded ? '收起' : '规则',
+          ink: ProxyUiColors.primary(this.darkMode)
+        })
           .height(BUTTON_COMPACT_HEIGHT)
           .borderRadius(BUTTON_COMPACT_RADIUS)
           .padding(COMPACT_INSETS)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .textAlign(TextAlign.Center)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           // The chevron visual is compact; its tap band reaches 36vp.
           .responseRegion({
@@ -728,15 +719,9 @@ export struct NetworkAutomationCard {
             height: touchBandHeight(BUTTON_COMPACT_HEIGHT)
           })
           .onClick(() => {
-            const epoch: number = this.lifecycleEpoch;
-            if (this.disposed || epoch !== this.lifecycleEpoch) {
-              return;
-            }
-            this.animateState(DRAWER_ANIM_MS, (): void => {
-                if (!this.disposed && epoch === this.lifecycleEpoch) {
-                  this.expanded = !this.expanded;
-                }
-              });
+            this.animateState(DROPDOWN_ANIM_MS, (): void => {
+              this.expanded = !this.expanded;
+            });
           })
           .accessibilityText(this.expanded ? '收起网络自动切换设置' : '展开网络自动切换规则')
       }
@@ -960,11 +945,8 @@ export struct NetworkAutomationCard {
         .width('100%')
         .padding({ top: 8 })
         .alignItems(HorizontalAlign.Start)
-        .transition(TransitionEffect.OPACITY.animation({
-          duration: DRAWER_ANIM_MS,
-          curve: curves.responsiveSpringMotion(0.3, 0.9),
-          expectedFrameRateRange: FRAME_RATE_120HZ
-        }))
+        .clip(true)
+        .transition(dropdownExpandTransition())
       }
     }
     .width('100%')
@@ -972,6 +954,7 @@ export struct NetworkAutomationCard {
     .backgroundColor(ProxyUiColors.card(this.darkMode))
     .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
     .borderRadius(CARD_RADIUS)
+    .clip(true)
     .alignItems(HorizontalAlign.Start)
   }
 }

@@ -35,6 +35,12 @@ export const PROXY_LANE_RECOVERY: string = 'recovery';
 export const PROXY_LANE_HEAL: string = 'foreground-heal';
 export const PROXY_LANE_STARTUP: string = 'startup';
 
+/** Saves that wait after persistence must never replay a vault or disk write. */
+export enum ProxyBusyPolicy {
+  QUEUE_RETRY = 'queue-retry',
+  EXECUTOR_WAITS = 'executor-waits'
+}
+
 /** How one transition settled. */
 export enum ProxyTransitionOutcome {
   /** The executor ran to completion (business failure is reported in-band). */
@@ -150,15 +156,17 @@ class QueuedProxyTransition {
   readonly lane: string;
   readonly label: string;
   readonly executor: ProxyTransitionExecutor;
+  readonly busyPolicy: ProxyBusyPolicy;
   readonly resolve: (completion: ProxyTransitionCompletion) => void;
 
   constructor(seq: number, lane: string, label: string,
-    executor: ProxyTransitionExecutor,
+    executor: ProxyTransitionExecutor, busyPolicy: ProxyBusyPolicy,
     resolve: (completion: ProxyTransitionCompletion) => void) {
     this.seq = seq;
     this.lane = lane;
     this.label = label;
     this.executor = executor;
+    this.busyPolicy = busyPolicy;
     this.resolve = resolve;
   }
 }
@@ -199,7 +207,8 @@ export class ProxyLifecycleQueue {
    * same-lane intent, or the queue is disposed. Never rejects.
    */
   enqueue(lane: string, label: string,
-    executor: ProxyTransitionExecutor): Promise<ProxyTransitionCompletion> {
+    executor: ProxyTransitionExecutor,
+    busyPolicy: ProxyBusyPolicy = ProxyBusyPolicy.QUEUE_RETRY): Promise<ProxyTransitionCompletion> {
     const seq: number = ++this.seqCounter;
     this.latestSeq = seq;
     this.latestSeqByLane.set(lane, seq);
@@ -216,7 +225,7 @@ export class ProxyLifecycleQueue {
       return promise;
     }
     const entry: QueuedProxyTransition =
-      new QueuedProxyTransition(seq, lane, label, executor, resolveFn);
+      new QueuedProxyTransition(seq, lane, label, executor, busyPolicy, resolveFn);
     // Latest-wins inside the lane: drop the older PENDING intent(s) and let
     // their callers settle immediately as superseded.
     for (let i = this.pending.length - 1; i >= 0; i--) {
@@ -359,7 +368,12 @@ export class ProxyLifecycleQueue {
     entry: QueuedProxyTransition): Promise<ProxyTransitionResult> {
     let retries: number = 0;
     while (true) {
-      await this.waitForManagerIdle();
+      if (entry.busyPolicy === ProxyBusyPolicy.EXECUTOR_WAITS) {
+        // Preserve same-tick coalescing without adding a second idle budget.
+        await Promise.resolve();
+      } else {
+        await this.waitForManagerIdle();
+      }
       if (this.disposed) {
         return proxyTransitionSuperseded();
       }
@@ -376,7 +390,7 @@ export class ProxyLifecycleQueue {
       } catch (err) {
         result = proxyTransitionFailed(transitionErrorText(err));
       }
-      if (result.outcome !== ProxyTransitionOutcome.BUSY) {
+      if (result.outcome !== ProxyTransitionOutcome.BUSY || entry.busyPolicy === ProxyBusyPolicy.EXECUTOR_WAITS) {
         return result;
       }
       if (retries >= this.maxBusyRetries || this.disposed ||

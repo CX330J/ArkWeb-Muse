@@ -22,7 +22,6 @@
  * flow through the same @Prop / callback contract.
  */
 
-import { curves } from '@kit.ArkUI';
 import {
   ChainAdvancedConfig,
   HopAttributionResult,
@@ -44,6 +43,7 @@ import {
   QuickLandingDraft
 } from '../proxy/ProxyUiModels';
 import {
+  DropdownIndicator,
   FilterChip,
   SegmentedBar,
   SegmentOption,
@@ -54,6 +54,7 @@ import {
 import { HUKS_PAYLOAD_PREFIX } from '../../core/security/HuksVault';
 import { stripLegacyLandingPrefix } from '../../proxy/chain/ChainModel';
 import {
+  DROPDOWN_ANIM_MS, dropdownCurve, dropdownExpandTransition,
   SPACE_SM,
   SPACE_MD,
   RADIUS_SM,
@@ -82,13 +83,10 @@ import {
   WEIGHT_MEDIUM,
   WEIGHT_SEMI
 } from '../theme/DesignTokens';
-import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
 
 /** Local probe feedback auto-clears after this window (ms). */
 const PROBING_TIMEOUT_MS: number = 8000;
-
-/** 120 Hz interpolation window for the landing editor / expert drawer. */
-const DRAWER_ANIM_MS: number = 180;
 
 /** Hard cap on rendered transit candidates (search narrows the rest). */
 const TRANSIT_PICKER_LIMIT: number = 80;
@@ -418,40 +416,27 @@ export struct ChainedProxyCard {
   }
 
   onChainEnabledChanged(): void {
-    if (this.preparingChain) {
-      this.preparingChain = false;
-    }
-    if (!this.chainEnabled) {
-      if (this.landingExpanded) {
-        this.landingExpanded = false;
+    this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
+      if (this.preparingChain) { this.preparingChain = false; }
+      if (!this.chainEnabled || !this.saveRequested) {
+        this.landingExpanded = this.chainEnabled;
       }
-    } else if (!this.saveRequested) {
-      if (!this.landingExpanded) {
-        this.landingExpanded = true;
-      }
-    }
+    });
   }
 
   private toggleChain(on: boolean): void {
-    if (on === (this.chainEnabled || this.preparingChain)) {
+    if (this.disposed || on === (this.chainEnabled || this.preparingChain)) {
       return;
     }
-    if (!on) {
-      if (this.landingExpanded) {
-        this.landingExpanded = false;
-      }
-      if (this.preparingChain) {
-        this.preparingChain = false;
-        return;
-      }
-    } else if (!this.hasLandingEndpoint()) {
-      if (!this.preparingChain) {
-        this.preparingChain = true;
-      }
-      if (!this.landingExpanded) {
-        this.landingExpanded = true;
-      }
+    if ((!on && this.preparingChain) || (on && !this.hasLandingEndpoint())) {
+      this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
+        this.preparingChain = on;
+        this.landingExpanded = on;
+      });
       return;
+    }
+    if (!on && this.landingExpanded) {
+      this.animateGuarded(DROPDOWN_ANIM_MS, (): void => { this.landingExpanded = false; });
     }
     this.onChainToggle(on);
   }
@@ -499,7 +484,9 @@ export struct ChainedProxyCard {
         }
         this.syncFromConfig(this.config);
         if (this.landingExpanded) {
-          this.landingExpanded = false;
+          this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
+            this.landingExpanded = false;
+          });
         }
       }
     });
@@ -730,7 +717,7 @@ export struct ChainedProxyCard {
     }
     const epoch: number = this.lifecycleEpoch;
     animateAt120Hz(this.getUIContext(), durationMs,
-      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+      dropdownCurve(), (): void => {
         if (this.disposed || epoch !== this.lifecycleEpoch) {
           return;
         }
@@ -739,15 +726,17 @@ export struct ChainedProxyCard {
   }
 
   private toggleLandingEditor(): void {
-    this.animateGuarded(DRAWER_ANIM_MS, (): void => {
+    this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
       this.landingExpanded = !this.landingExpanded;
     });
   }
 
   private setTransitMode(mode: TransitSelectionMode): void {
     if (this.config.transitMode !== mode) {
-      this.config.transitMode = mode;
-      this.emitConfig();
+      this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
+        this.config.transitMode = mode;
+        this.emitConfig();
+      });
     }
   }
 
@@ -808,7 +797,7 @@ export struct ChainedProxyCard {
 
   /**
    * Compact one-line landing summary: protocol badge + `server:port` +
-   * encryption tag on the left, 修改 ▾ / 收起 ▴ on the right.
+   * encryption tag on the left, 修改 / 收起 on the right.
    */
   @Builder
   landingSummaryRow() {
@@ -853,16 +842,13 @@ export struct ChainedProxyCard {
           .accessibilityText('密钥待保存加密')
       }
 
-      Text(this.landingExpanded ? '收起 ▴' : '修改 ▾')
-        .fontSize(BUTTON_COMPACT)
-        .fontWeight(WEIGHT_MEDIUM)
-        .fontColor(ProxyUiColors.primary(this.darkMode))
+      DropdownIndicator({
+        open: this.landingExpanded, label: this.landingExpanded ? '收起' : '修改',
+        ink: ProxyUiColors.primary(this.darkMode)
+      })
         .height(BUTTON_COMPACT_HEIGHT)
         .borderRadius(BUTTON_COMPACT_RADIUS)
         .padding(COMPACT_INSETS)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .textAlign(TextAlign.Center)
         .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .onClick(() => this.toggleLandingEditor())
@@ -1048,11 +1034,8 @@ export struct ChainedProxyCard {
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
-    .transition(TransitionEffect.OPACITY.animation({
-      duration: DRAWER_ANIM_MS,
-      curve: curves.responsiveSpringMotion(0.3, 0.9),
-      expectedFrameRateRange: FRAME_RATE_120HZ
-    }))
+    .clip(true)
+    .transition(dropdownExpandTransition())
   }
 
   /** Landing section inside card 1: summary header + inline editor. */
@@ -1092,6 +1075,7 @@ export struct ChainedProxyCard {
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
+    .clip(true)
   }
 
   /** Card 2: transit selection + probe pill + actions + advanced drawer. */
@@ -1116,62 +1100,68 @@ export struct ChainedProxyCard {
       })
 
       if (this.config.transitMode === TransitSelectionMode.SINGLE_NODE) {
-        if (this.transitCandidates.length === 0) {
-          Text('暂无可用节点')
-            .fontSize(CAPTION)
-            .fontWeight(WEIGHT_REGULAR)
-            .fontColor(ProxyUiColors.textTertiary(this.darkMode))
-            .width('100%')
-        } else {
-          TextInput({ placeholder: '搜索中转节点…', text: this.transitSearchText })
-            .fontSize(BODY)
-            .fontWeight(WEIGHT_REGULAR)
-            .backgroundColor(ProxyUiColors.field(this.darkMode))
-            .fontColor(ProxyUiColors.text(this.darkMode))
-            .borderRadius(CONTROL_RADIUS)
-            .height(FIELD_HEIGHT)
-            .padding({ left: SPACE_MD, right: SPACE_MD })
-            .placeholderFont(FIELD_PLACEHOLDER)
-            .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
-            .accessibilityText('搜索中转节点')
-            .onChange((value: string) => {
-              if (this.transitSearchText !== value) {
-                this.transitSearchText = value;
-              }
-            })
-
-          Scroll() {
-            Row({ space: 6 }) {
-              ForEach(this.visibleTransitCandidates(), (node: ProxyNode) => {
-                FilterChip({
-                  label: node.name,
-                  selected: this.config.pinnedTransitNode === node.name,
-                  onChipClick: () => {
-                    if (this.config.pinnedTransitNode === node.name) {
-                      return;
-                    }
-                    this.config.pinnedTransitNode = node.name;
-                    this.emitConfig();
-                  }
-                })
-              }, (node: ProxyNode) => node.name
-                + (this.config.pinnedTransitNode === node.name ? '_p' : '_i'))
-            }
-          }
-          .scrollable(ScrollDirection.Horizontal)
-          .scrollBar(BarState.Off)
-          .width('100%')
-
-          if (this.transitPickerCaption().length > 0) {
-            Text(this.transitPickerCaption())
+        Column({ space: CARD_GAP }) {
+          if (this.transitCandidates.length === 0) {
+            Text('暂无可用节点')
               .fontSize(CAPTION)
               .fontWeight(WEIGHT_REGULAR)
               .fontColor(ProxyUiColors.textTertiary(this.darkMode))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
               .width('100%')
+          } else {
+            TextInput({ placeholder: '搜索中转节点…', text: this.transitSearchText })
+              .fontSize(BODY)
+              .fontWeight(WEIGHT_REGULAR)
+              .backgroundColor(ProxyUiColors.field(this.darkMode))
+              .fontColor(ProxyUiColors.text(this.darkMode))
+              .borderRadius(CONTROL_RADIUS)
+              .height(FIELD_HEIGHT)
+              .padding({ left: SPACE_MD, right: SPACE_MD })
+              .placeholderFont(FIELD_PLACEHOLDER)
+              .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
+              .accessibilityText('搜索中转节点')
+              .onChange((value: string) => {
+                if (this.transitSearchText !== value) {
+                  this.transitSearchText = value;
+                }
+              })
+
+            Scroll() {
+              Row({ space: 6 }) {
+                ForEach(this.visibleTransitCandidates(), (node: ProxyNode) => {
+                  FilterChip({
+                    label: node.name,
+                    selected: this.config.pinnedTransitNode === node.name,
+                    onChipClick: () => {
+                      if (this.config.pinnedTransitNode === node.name) {
+                        return;
+                      }
+                      this.config.pinnedTransitNode = node.name;
+                      this.emitConfig();
+                    }
+                  })
+                }, (node: ProxyNode) => node.name
+                  + (this.config.pinnedTransitNode === node.name ? '_p' : '_i'))
+              }
+            }
+            .scrollable(ScrollDirection.Horizontal)
+            .scrollBar(BarState.Off)
+            .width('100%')
+
+            if (this.transitPickerCaption().length > 0) {
+              Text(this.transitPickerCaption())
+                .fontSize(CAPTION)
+                .fontWeight(WEIGHT_REGULAR)
+                .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+            }
           }
         }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .clip(true)
+        .transition(dropdownExpandTransition())
       }
 
       if (this.hasAttributionResult()) {
@@ -1244,16 +1234,13 @@ export struct ChainedProxyCard {
         .strokeWidth(CARD_BORDER)
 
       Row() {
-        Text(this.advancedExpanded ? '高级设置 ▴' : '高级设置 ▾')
-          .fontSize(BUTTON_COMPACT)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(ProxyUiColors.primary(this.darkMode))
+        DropdownIndicator({
+          open: this.advancedExpanded, label: '高级设置',
+          ink: ProxyUiColors.primary(this.darkMode)
+        })
           .height(BUTTON_COMPACT_HEIGHT)
           .borderRadius(BUTTON_COMPACT_RADIUS)
           .padding(COMPACT_INSETS)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .textAlign(TextAlign.Center)
         Blank()
       }
       .width('100%')
@@ -1261,7 +1248,7 @@ export struct ChainedProxyCard {
       .alignItems(VerticalAlign.Center)
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => {
-        this.animateGuarded(DRAWER_ANIM_MS, (): void => {
+        this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
           this.advancedExpanded = !this.advancedExpanded;
         });
       })
@@ -1334,11 +1321,8 @@ export struct ChainedProxyCard {
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
-        .transition(TransitionEffect.OPACITY.animation({
-          duration: DRAWER_ANIM_MS,
-          curve: curves.responsiveSpringMotion(0.3, 0.9),
-          expectedFrameRateRange: FRAME_RATE_120HZ
-        }))
+        .clip(true)
+        .transition(dropdownExpandTransition())
       }
     }
     .width('100%')
@@ -1346,6 +1330,8 @@ export struct ChainedProxyCard {
     .backgroundColor(ProxyUiColors.card(this.darkMode))
     .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
     .borderRadius(CARD_RADIUS)
+    .clip(true)
+    .transition(dropdownExpandTransition())
     .alignItems(HorizontalAlign.Start)
   }
 
@@ -1404,6 +1390,8 @@ export struct ChainedProxyCard {
         .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
         .borderRadius(CARD_RADIUS)
         .alignItems(HorizontalAlign.Start)
+        .clip(true)
+        .transition(dropdownExpandTransition())
         .accessibilityText('落地代理设置卡片')
       }
 

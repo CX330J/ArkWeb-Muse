@@ -40,6 +40,7 @@
  *     frame, then yields to the host echo (2s safety revert).
  */
 
+import { DropdownIndicator } from './ProxyUiWidgets';
 import { curves } from '@kit.ArkUI';
 import {
   ProxyNode,
@@ -66,6 +67,7 @@ import {
   partitionNodeRows
 } from './NodeListModel';
 import {
+  DROPDOWN_ANIM_MS, dropdownCurve, dropdownExpandTransition,
   SPACE_MD,
   RADIUS_SM,
   CARD_BORDER,
@@ -86,7 +88,7 @@ import {
   WEIGHT_MEDIUM,
   WEIGHT_SEMI
 } from '../theme/DesignTokens';
-import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
 /** Flat purity entry the host passes down (Map is not @Prop-friendly). */
 export interface NodePurityEntry {
   nodeName: string;
@@ -154,9 +156,8 @@ const SEARCH_DEBOUNCE_MS: number = 100;
 /** Safety window before an un-echoed optimistic selection is retired (ms). */
 const OPTIMISTIC_ACTIVE_TIMEOUT_MS: number = 2000;
 
-/** 120 Hz interpolation windows for chips and the timed-out drawer. */
+/** 120 Hz interpolation window for chip selection. */
 const CHIP_ANIM_MS: number = 140;
-const DRAWER_ANIM_MS: number = 180;
 
 /**
  * Builds the O(1) purity lookup once per rebuild. Duplicate node names keep
@@ -585,6 +586,15 @@ export struct NodeExplorerView {
     this.hasRebuildSnapshot = false;
   }
 
+  private animateDropdown(update: () => void): void {
+    if (this.disposed) { return; }
+    const epoch: number = this.lifecycleEpoch;
+    animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS, dropdownCurve(), (): void => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
+      update();
+    });
+  }
+
   private clearSearchDebounce(): void {
     if (this.searchDebounceTimer !== -1) {
       clearTimeout(this.searchDebounceTimer);
@@ -998,8 +1008,11 @@ export struct NodeExplorerView {
         if (bucket.key === this.countryKey) {
           return;
         }
+        if (this.disposed) { return; }
+        const epoch: number = this.lifecycleEpoch;
         animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
           curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+            if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
             this.countryKey = bucket.key;
           });
       })
@@ -1321,16 +1334,13 @@ export struct NodeExplorerView {
           .textAlign(TextAlign.End)
           .layoutWeight(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.expanded ? '收起 ▴' : '展开 ▾')
-          .fontSize(BUTTON_COMPACT)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(ProxyUiColors.primary(this.darkMode))
-          .maxLines(1)
+        DropdownIndicator({
+          open: this.expanded, label: this.expanded ? '收起' : '展开',
+          ink: ProxyUiColors.primary(this.darkMode)
+        })
           .height(BUTTON_COMPACT_HEIGHT)
           .borderRadius(BUTTON_COMPACT_RADIUS)
           .padding(COMPACT_INSETS)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .textAlign(TextAlign.Center)
       }
       .width('100%')
       .constraintSize({ minHeight: 36 })
@@ -1340,16 +1350,16 @@ export struct NodeExplorerView {
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .accessibilityText((this.expanded ? '收起' : '展开') + '节点列表，共' + this.nodes.length.toString() + '个节点')
       .onClick(() => {
-        animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
-          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-            this.expanded = !this.expanded;
-          });
+        this.animateDropdown((): void => {
+          this.expanded = !this.expanded;
+        });
       })
       if (this.expanded) {
         this.explorerContent()
       }
     }
     .width('100%')
+    .clip(true)
   }
 
   @Builder
@@ -1391,8 +1401,11 @@ export struct NodeExplorerView {
             .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
             .onClick(() => {
+              if (this.disposed) { return; }
+              const epoch: number = this.lifecycleEpoch;
               animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
                 curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                  if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
                   this.availableOnly = !this.availableOnly;
                 });
             })
@@ -1404,8 +1417,11 @@ export struct NodeExplorerView {
             .onChange((on: boolean) => {
               // Echo guard: a snapshot re-render may deliver the same value back.
               if (on !== this.availableOnly) {
+                if (this.disposed) { return; }
+                const epoch: number = this.lifecycleEpoch;
                 animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
                   curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                    if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
                     this.availableOnly = on;
                   });
               }
@@ -1530,7 +1546,7 @@ export struct NodeExplorerView {
               .borderRadius(BUTTON_COMPACT_RADIUS)
               .padding(COMPACT_INSETS)
               .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
-              .onClick(() => this.expandVisibleRows())
+              .onClick(() => this.animateDropdown((): void => this.expandVisibleRows()))
               .accessibilityText('展开更多节点，已显示 ' + this.visibleCount.toString()
                 + ' 个，共 ' + this.resultCount.toString() + ' 个')
           }
@@ -1540,14 +1556,15 @@ export struct NodeExplorerView {
           if (!this.availableOnly && this.timedOutRows.length > 0) {
             Row({ space: 6 }) {
               Text(this.showTimedOut
-                ? '收起超时节点 ▴'
-                : '已收起 ' + this.timedOutRows.length.toString() + ' 个超时节点 ▾')
+                ? '收起超时节点'
+                : '已收起 ' + this.timedOutRows.length.toString() + ' 个超时节点')
                 .fontSize(TITLE_ROW)
                 .fontWeight(WEIGHT_MEDIUM)
                 .fontColor(ProxyUiColors.textSecondary(this.darkMode))
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .layoutWeight(1)
+              DropdownIndicator({ open: this.showTimedOut, ink: ProxyUiColors.textSecondary(this.darkMode) })
             }
             .width('100%')
             .height(36)
@@ -1557,10 +1574,9 @@ export struct NodeExplorerView {
             .alignItems(VerticalAlign.Center)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
             .onClick(() => {
-              animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
-                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-                  this.showTimedOut = !this.showTimedOut;
-                });
+              this.animateDropdown((): void => {
+                this.showTimedOut = !this.showTimedOut;
+              });
             })
             .accessibilityText(this.showTimedOut
               ? '收起超时节点' : '展开 ' + this.timedOutRows.length.toString() + ' 个超时节点')
@@ -1589,18 +1605,15 @@ export struct NodeExplorerView {
                     .borderRadius(BUTTON_COMPACT_RADIUS)
                     .padding(COMPACT_INSETS)
                     .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
-                    .onClick(() => this.expandTimedOutRows())
+                    .onClick(() => this.animateDropdown((): void => this.expandTimedOutRows()))
                     .accessibilityText('展开更多超时节点，已显示 '
                       + this.timedOutVisibleCount.toString() + ' 个，共 '
                       + this.timedOutRows.length.toString() + ' 个')
                 }
               }
               .width('100%')
-              .transition(TransitionEffect.OPACITY.animation({
-                duration: DRAWER_ANIM_MS,
-                curve: curves.responsiveSpringMotion(0.3, 0.9),
-                expectedFrameRateRange: FRAME_RATE_120HZ
-              }))
+              .clip(true)
+              .transition(dropdownExpandTransition())
             }
           }
         }
@@ -1611,11 +1624,8 @@ export struct NodeExplorerView {
     .padding({ top: 2 })
     .alignItems(HorizontalAlign.Start)
     // Identical 120 Hz opacity transition to NetworkAutomationCard / 自动优选巡检.
-    .transition(TransitionEffect.OPACITY.animation({
-      duration: DRAWER_ANIM_MS,
-      curve: curves.responsiveSpringMotion(0.3, 0.9),
-      expectedFrameRateRange: FRAME_RATE_120HZ
-    }))
+    .clip(true)
+    .transition(dropdownExpandTransition())
   }
 }
 

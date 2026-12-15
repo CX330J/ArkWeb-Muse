@@ -7,9 +7,10 @@
  * @BuilderParam slots so this file has ZERO compile coupling to the proxy/
  * advanced tab implementations (Worker 8) — it never imports them.
  */
+import { DropdownIndicator } from '../proxy/ProxyUiWidgets';
 import { curves } from '@kit.ArkUI';
 import { MobileUsFingerprint, MuseAccountProfile, SecChBrandVersion } from '../../contracts/ProfileContracts';
-import { FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 import {
   HopAttributionResult,
   HopAttributionStatus,
@@ -36,6 +37,7 @@ import {
   readableForegroundOn
 } from '../proxy/ProxyUiModels';
 import {
+  DROPDOWN_ANIM_MS, dropdownCurve, dropdownExpandTransition,
   Palette,
   getPalette,
   SPACE_XS,
@@ -340,10 +342,28 @@ export struct ControlHubSheet {
   @BuilderParam proxyTabBuilder: () => void = this.emptySlot;
   @BuilderParam advancedTabBuilder: () => void = this.emptySlot;
 
+  private disposed: boolean = false;
+  private lifecycleEpoch: number = 0;
+
   aboutToAppear(): void {
+    this.disposed = false;
     // Cold open: only the initially selected tab is built now; the other two
     // mount lazily on their first visit (P2-7).
     this.markTabVisited(this.currentTab);
+  }
+
+  aboutToDisappear(): void {
+    this.disposed = true;
+    this.lifecycleEpoch++;
+  }
+
+  private animateDropdown(update: () => void): void {
+    if (this.disposed) { return; }
+    const epoch: number = this.lifecycleEpoch;
+    animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS, dropdownCurve(), (): void => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
+      update();
+    });
   }
 
   /** @Watch: the first visit to a tab mounts its body; it then stays mounted. */
@@ -601,7 +621,7 @@ export struct ControlHubSheet {
     return release.htmlUrl.length > 0 ? release.htmlUrl : release.hapDownloadUrl;
   }
 
-  /** One crisp collapsed row: `发现新版本 vX · 查看更新内容 ›`. */
+  /** One crisp collapsed row: `发现新版本 vX · 查看更新内容`. */
   @Builder
   private updateBanner(tagName: string, ink: string, surface: string) {
     Row() {
@@ -609,7 +629,7 @@ export struct ControlHubSheet {
         .width(6)
         .height(6)
         .fill(ink)
-      Text('发现新版本 ' + tagName + ' · 查看更新内容 ›')
+      Text('发现新版本 ' + tagName + ' · 查看更新内容')
         .fontSize(BUTTON_COMPACT)
         .fontWeight(WEIGHT_MEDIUM)
         .fontColor(ink)
@@ -617,6 +637,7 @@ export struct ControlHubSheet {
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
         .margin({ left: SPACE_SM })
+      DropdownIndicator({ open: this.updateDrawerOpen, ink: ink })
     }
     .width('100%')
     .height(BUTTON_COMPACT_HEIGHT)
@@ -626,7 +647,7 @@ export struct ControlHubSheet {
     .alignItems(VerticalAlign.Center)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     .onClick(() => {
-      this.updateDrawerOpen = true;
+      this.animateDropdown((): void => { this.updateDrawerOpen = true; });
     })
     .accessibilityText('发现新版本 ' + tagName + '，点击查看更新内容')
   }
@@ -668,7 +689,7 @@ export struct ControlHubSheet {
           this.onCheckAppUpdate();
         } else if (action === UpdateAction.DISMISS) {
           this.onDismissAppUpdate(this.updateTagName());
-          this.updateDrawerOpen = false;
+          this.animateDropdown((): void => { this.updateDrawerOpen = false; });
         } else if (action === UpdateAction.DOWNLOAD) {
           this.onOpenUpdateUrl(this.updateDownloadTarget());
         } else if (action === UpdateAction.OPEN_GITHUB) {
@@ -703,7 +724,7 @@ export struct ControlHubSheet {
           .textAlign(TextAlign.Center)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
-            this.updateDrawerOpen = false;
+            this.animateDropdown((): void => { this.updateDrawerOpen = false; });
           })
           .accessibilityText('收起更新面板')
       }
@@ -1011,6 +1032,8 @@ export struct ControlHubSheet {
               ? this.updateAccentInk() : this.palette().textTertiary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+          DropdownIndicator({ open: this.updateDrawerOpen, ink: this.palette().textTertiary })
         }
         .height(24)
         .constraintSize({ maxWidth: '28%' })
@@ -1021,7 +1044,7 @@ export struct ControlHubSheet {
         .margin({ right: SPACE_XS })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .onClick(() => {
-          this.updateDrawerOpen = !this.updateDrawerOpen;
+          this.animateDropdown((): void => { this.updateDrawerOpen = !this.updateDrawerOpen; });
         })
         .accessibilityText(shouldShowUpdateBadge(this.updateState)
           ? '有新版本 ' + this.updateTagName() + '，查看更新'
@@ -1059,6 +1082,8 @@ export struct ControlHubSheet {
         }
         .width('100%')
         .padding({ left: SPACE_LG, right: SPACE_LG, top: 2, bottom: 6 })
+        .clip(true)
+        .transition(dropdownExpandTransition())
       } else if (shouldShowUpdateBadge(this.updateState)) {
         Column() {
           this.updateBanner(this.updateTagName(), this.updateAccentInk(),

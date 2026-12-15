@@ -39,6 +39,8 @@ import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
 import { normalizePoolTargetCount } from '../../proxy/core/PoolTargetPolicy';
 import { normalizeAutoSelectScoreWeights } from '../../proxy/core/AutoSelectScorePolicy';
 import {
+  dropdownExpandTransition,
+  SPACE_SM,
   CARD_RADIUS,
   CARD_BORDER,
   CARD_PADDING,
@@ -65,11 +67,12 @@ import {
   PROXY_UI_DARK_KEY,
   ProxyUiColors,
   isProxyUiDark,
+  readableForegroundOn,
   screeningPercent,
   ScreenedNodeBrief,
   stripInvisibleTwFlag
 } from '../proxy/ProxyUiModels';
-import { ToggleRow, PrimaryButton, ErrorBanner } from '../proxy/ProxyUiWidgets';
+import { ToggleRow, ErrorBanner } from '../proxy/ProxyUiWidgets';
 
 /** Preferred-region presets (plain-language, no region jargon). */
 const PREF_US: Array<string> = ['US', 'JP', 'SG'];
@@ -229,13 +232,21 @@ export struct SmartFilterPanel {
   @State private multiVerifyOn: boolean = false;
   @State private scoringOn: boolean = false;
   @State private advancedRulesOn: boolean = false;
+  private disposed: boolean = false;
+  private lifecycleEpoch: number = 0;
 
   aboutToAppear(): void {
+    this.disposed = false;
     this.syncFromConfig(this.filterConfig);
     this.autoSilentScreenOn = this.autoSilentScreen;
     this.multiVerifyOn = this.enableMultiVerify;
     this.scoringOn = this.enableScoring;
     this.advancedRulesOn = this.enableAdvancedRules;
+  }
+
+  aboutToDisappear(): void {
+    this.disposed = true;
+    this.lifecycleEpoch++;
   }
 
   /**
@@ -289,8 +300,7 @@ export struct SmartFilterPanel {
    */
   private normalizedDraft(): NodeFilterConfig {
     const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
-    // Fold the frame-0 toggle mirrors into the emitted snapshot so 一键智能
-    // 筛选 / 保存偏好 use EXACTLY the switches the host supplied.
+    // Screening and saving preferences both use the switches supplied by the host.
     next.autoSilentScreen = this.autoSilentScreenOn;
     next.enableMultiVerify = this.multiVerifyOn;
     next.enableScoring = this.scoringOn;
@@ -317,10 +327,13 @@ export struct SmartFilterPanel {
   }
 
   private applyPreferredPreset(order: Array<string>): void {
+    if (this.disposed) { return; }
+    const epoch: number = this.lifecycleEpoch;
     const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
     next.preferredRegions = cloneStringArray(order);
     animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
       curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
         this.commitDraft(next);
       });
   }
@@ -334,13 +347,44 @@ export struct SmartFilterPanel {
     this.onToggleAutoSilentScreen(on);
   }
 
+  private toggleScreening(): void {
+    if (this.disposed) { return; }
+    if (this.screeningActive) {
+      this.onCancelScreening();
+      return;
+    }
+    const config: NodeFilterConfig = this.emitDraft();
+    this.onStartScreening(cloneFilterConfig(config));
+  }
+
   @Builder
   runnerCard() {
     Column({ space: CARD_GAP }) {
-      Text('智能筛选')
-        .fontSize(TITLE_SECTION)
-        .fontWeight(WEIGHT_SEMI)
-        .fontColor(ProxyUiColors.text(this.darkMode))
+      Row({ space: SPACE_SM }) {
+        Text('智能筛选')
+          .fontSize(TITLE_SECTION)
+          .fontWeight(WEIGHT_SEMI)
+          .fontColor(ProxyUiColors.text(this.darkMode))
+          .layoutWeight(1)
+        Button(this.screeningActive ? '停止' : '筛选', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.screeningActive ? readableForegroundOn(ProxyUiColors.danger(this.darkMode))
+            : ProxyUiColors.chipSelectedText(this.darkMode))
+          .backgroundColor(this.screeningActive ? ProxyUiColors.danger(this.darkMode)
+            : ProxyUiColors.chipSelected(this.darkMode))
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .constraintSize({ minWidth: 56 })
+          .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .accessibilityText(this.screeningActive ? '停止筛选' : '开始智能筛选')
+          .onClick(() => this.toggleScreening())
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
 
       // Mode-specific guidance: a chain screens a landing exit, standard
       // mode screens a single-hop direct exit.
@@ -352,22 +396,6 @@ export struct SmartFilterPanel {
         .fontColor(ProxyUiColors.textTertiary(this.darkMode))
         .maxLines(2)
         .width('100%')
-
-      PrimaryButton({
-        label: this.screeningActive ? '停止筛选' : '一键智能筛选',
-        // 停止筛选 is destructive: danger tint instead of the primary blue.
-        danger: this.screeningActive,
-        onButtonClick: () => {
-          if (this.screeningActive) {
-            this.onCancelScreening();
-          } else {
-            // Push the normalized draft first so the pipeline never starts
-            // with a legacy `any` ISP filter, then forward the EXACT snapshot.
-            const config: NodeFilterConfig = this.emitDraft();
-            this.onStartScreening(cloneFilterConfig(config));
-          }
-        }
-      })
 
       ToggleRow({
         label: '后台自动补池（可用不足 ' +
@@ -469,6 +497,8 @@ export struct SmartFilterPanel {
         .borderRadius(CONTROL_RADIUS)
         .backgroundColor(ProxyUiColors.field(this.darkMode))
         .alignItems(HorizontalAlign.Start)
+        .clip(true)
+        .transition(dropdownExpandTransition())
       }
 
       if (this.hasPendingResult) {
@@ -485,6 +515,8 @@ export struct SmartFilterPanel {
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .accessibilityText('应用筛选结果')
           .onClick(() => this.onApplyResult())
+          .clip(true)
+          .transition(dropdownExpandTransition())
       }
     }
     .width('100%')
@@ -570,8 +602,6 @@ export struct SmartFilterPanel {
         }
       })
 
-      // Secondary tinted action: the ONE bold blue CTA in this panel is
-      // `一键智能筛选` above, so saving preferences must not compete.
       Button(this.saving ? '保存中…' : '保存偏好', { type: ButtonType.Normal })
         .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
         .fontSize(BUTTON_PRIMARY)

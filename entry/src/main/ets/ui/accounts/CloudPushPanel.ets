@@ -1,13 +1,14 @@
-import { curves } from '@kit.ArkUI';
+import { DropdownIndicator } from '../proxy/ProxyUiWidgets';
 import { AppCoordinator } from '../../app/AppCoordinator';
 import { CloudPushView, emptyCloudPushView } from '../../core/notifications/CloudPushService';
-import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
 import { ProxyUiColors } from '../proxy/ProxyUiModels';
 import {
+  DROPDOWN_ANIM_MS, dropdownCurve, dropdownExpandTransition,
   BADGE, BODY, BUTTON_COMPACT, BUTTON_COMPACT_HEIGHT, BUTTON_COMPACT_RADIUS,
   BUTTON_PRIMARY, BUTTON_PRIMARY_HEIGHT, BUTTON_PRIMARY_RADIUS, CAPTION,
   CARD_BORDER, CARD_GAP, CARD_PADDING, CARD_RADIUS, COMPACT_INSETS, CONTROL_RADIUS,
-  FIELD_HEIGHT, FIELD_PLACEHOLDER, FONT_ICON, Palette, PRIMARY_INSETS, SPACE_MD, SPACE_SM,
+  FIELD_HEIGHT, FIELD_PLACEHOLDER, Palette, PRIMARY_INSETS, SPACE_MD, SPACE_SM,
   TITLE_ROW, TITLE_SECTION, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMI, getPalette
 } from '../theme/DesignTokens';
 
@@ -15,11 +16,6 @@ import {
 const profileCache: Map<string, CloudPushView> = new Map<string, CloudPushView>();
 const CACHE_LIMIT: number = 64;
 const LOAD_ERROR: string = '暂时无法读取后台推送状态';
-const DRAWER_MS: number = 180;
-const DRAWER_CURVE: ICurve = curves.cubicBezierCurve(0.2, 0.85, 0.25, 1);
-const DRAWER_FADE: TransitionEffect = TransitionEffect.opacity(0).animation({
-  duration: DRAWER_MS, curve: DRAWER_CURVE, expectedFrameRateRange: FRAME_RATE_120HZ
-});
 
 @Component
 export struct CloudPushPanel {
@@ -37,25 +33,25 @@ export struct CloudPushPanel {
   @State private sdkTokenDraft: string = '';
   @State private status: string = '';
   @State private busy: boolean = false;
-  private visible: boolean = false;
+  private disposed: boolean = true;
   private reloadToken: number = 0;
-  private profileEpoch: number = 0;
+  private lifecycleEpoch: number = 0;
 
   aboutToAppear(): void {
-    this.visible = true;
+    this.disposed = false;
     this.onProfileChanged();
   }
 
   aboutToDisappear(): void {
-    this.visible = false;
-    this.profileEpoch++;
+    this.disposed = true;
+    this.lifecycleEpoch++;
     this.reloadToken++;
     this.code = '';
     this.sdkTokenDraft = '';
   }
 
   private onProfileChanged(): void {
-    this.profileEpoch++;
+    this.lifecycleEpoch++;
     this.reloadToken++;
     this.busy = false;
     this.loading = false;
@@ -70,15 +66,15 @@ export struct CloudPushPanel {
   }
 
   private isCurrentReload(profile: string, token: number): boolean {
-    return this.visible && profile === this.profileId && token === this.reloadToken;
+    return !this.disposed && profile === this.profileId && token === this.reloadToken;
   }
 
   private isCurrentProfile(epoch: number): boolean {
-    return this.visible && epoch === this.profileEpoch;
+    return !this.disposed && epoch === this.lifecycleEpoch;
   }
 
   private async reload(syncPreview: boolean = true): Promise<void> {
-    if (!this.visible) { return; }
+    if (this.disposed) { return; }
     const profile: string = this.profileId;
     const initialPreview: boolean = this.preview;
     const token: number = ++this.reloadToken;
@@ -96,6 +92,7 @@ export struct CloudPushPanel {
         profileCache.set(profile, state);
       }
       const apply: () => void = (): void => {
+        if (!this.isCurrentReload(profile, token)) { return; }
         this.viewState = state;
         // A cached panel is interactive while its refresh is in flight.
         if (!this.statusLoaded || (syncPreview && this.preview === initialPreview)) {
@@ -105,7 +102,7 @@ export struct CloudPushPanel {
         this.statusLoaded = true;
       };
       if (this.expanded) {
-        animateAt120Hz(this.getUIContext(), DRAWER_MS, DRAWER_CURVE, apply);
+        animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS, dropdownCurve(), apply);
       } else {
         apply();
       }
@@ -121,15 +118,17 @@ export struct CloudPushPanel {
   }
 
   private togglePanel(): void {
-    if (!this.visible) { return; }
-    animateAt120Hz(this.getUIContext(), DRAWER_MS, DRAWER_CURVE, (): void => {
+    if (this.disposed) { return; }
+    const epoch: number = this.lifecycleEpoch;
+    animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS, dropdownCurve(), (): void => {
+      if (!this.isCurrentProfile(epoch)) { return; }
       this.expanded = !this.expanded;
+      if (!this.expanded) {
+        this.sdkTokenDraft = '';
+      } else if (!this.loading && !this.busy) {
+        this.reload();
+      }
     });
-    if (!this.expanded) {
-      this.sdkTokenDraft = '';
-    } else if (!this.loading && !this.busy) {
-      this.reload();
-    }
   }
 
   private palette(): Palette { return getPalette(this.isDark); }
@@ -151,10 +150,10 @@ export struct CloudPushPanel {
 
   private async run(action: () => Promise<void>, message: string, error: string,
     syncPreview: boolean = true): Promise<void> {
-    if (this.busy || !this.visible) {
+    if (this.busy || this.disposed) {
       return;
     }
-    const epoch: number = this.profileEpoch;
+    const epoch: number = this.lifecycleEpoch;
     this.reloadToken++;
     this.loading = false;
     this.busy = true;
@@ -175,7 +174,7 @@ export struct CloudPushPanel {
     if (coordinator === null) { return; }
     const profile: string = this.profileId;
     const code: string = this.code.trim();
-    const epoch: number = this.profileEpoch;
+    const epoch: number = this.lifecycleEpoch;
     const preview: boolean = this.preview;
     const message: string = this.viewState.state === 'active' ? '预览设置已保存' : '返回桌面，点击华为测试通知完成验证';
     this.run(async (): Promise<void> => {
@@ -199,7 +198,7 @@ export struct CloudPushPanel {
     if (coordinator === null) { return; }
     const profile: string = this.profileId;
     const token: string = this.sdkTokenDraft;
-    const epoch: number = this.profileEpoch;
+    const epoch: number = this.lifecycleEpoch;
     this.run(async (): Promise<void> => {
       await coordinator.saveCloudPushMuseSdkToken(profile, token);
       if (this.isCurrentProfile(epoch)) {
@@ -456,7 +455,8 @@ export struct CloudPushPanel {
     .width('100%')
     .alignItems(HorizontalAlign.Start)
     .padding({ left: CARD_PADDING, right: CARD_PADDING, bottom: CARD_PADDING })
-    .transition(DRAWER_FADE)
+    .clip(true)
+    .transition(dropdownExpandTransition())
   }
 
   build() {
@@ -471,10 +471,7 @@ export struct CloudPushPanel {
           .fontSize(CAPTION)
           .fontWeight(WEIGHT_REGULAR)
           .fontColor(this.palette().textSecondary)
-        SymbolGlyph($r('sys.symbol.chevron_right'))
-          .fontSize(FONT_ICON)
-          .fontColor([this.palette().textTertiary])
-          .rotate({ angle: this.expanded ? 90 : 0 })
+        DropdownIndicator({ open: this.expanded, ink: this.palette().textTertiary })
           .margin({ left: SPACE_SM })
       }
       .width('100%')
@@ -510,7 +507,8 @@ export struct CloudPushPanel {
           .width('100%')
           .height(64)
           .padding({ left: CARD_PADDING, right: CARD_PADDING, bottom: CARD_PADDING })
-          .transition(DRAWER_FADE)
+          .clip(true)
+          .transition(dropdownExpandTransition())
         }
       }
     }

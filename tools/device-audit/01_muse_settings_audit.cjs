@@ -27,7 +27,7 @@ const SETTINGS_CHILD_LABELS = [
 const CONTROL_HEADERS = [
   { id: 'network-switch', label: '网络切换', expandedPattern: /收起网络自动切换设置|蜂窝网络|Wi-Fi 规则/, collapsedPattern: /展开网络自动切换规则/ },
   { id: 'auto-schedule', label: '自动优选巡检', expandedPattern: /自动切换|自动测速间隔|切换冷却时间/, collapsedPattern: /点按调整/ },
-  { id: 'diagnostics', label: '本地诊断日志', expandedPattern: /仅本地记录脱敏事件与耗时|暂无代理诊断事件/, collapsedPattern: /查看 ▾/ },
+  { id: 'diagnostics', label: '本地诊断日志', expandedPattern: /仅本地记录脱敏事件与耗时|暂无代理诊断事件/, collapsedPattern: /^查看(?: ▾)?$/ },
   { id: 'node-list', label: '节点列表', expandedPattern: /搜索节点|仅看可用|地区筛选/, collapsedPattern: /^展开节点列表，共\d+个节点$/ }
 ];
 
@@ -490,9 +490,9 @@ async function run(context) {
           result.controls.push({ id: header.id, label: header.label, status: 'header-not-found' });
           continue;
         }
-        const actionMatcher = header.id === 'network-switch' ? /^(规则 ▾|收起 ▴)$/
-          : header.id === 'auto-schedule' ? /^(调整 ▾|收起 ▴)$/
-            : header.id === 'diagnostics' ? /^(查看 ▾|收起 ▴)$/ : /^(展开 ▾|收起 ▴)$/;
+        const actionMatcher = header.id === 'network-switch' ? /^(规则(?: ▾)?|收起(?: ▴)?)$/
+          : header.id === 'auto-schedule' ? /^(调整(?: ▾)?|收起(?: ▴)?)$/
+            : header.id === 'diagnostics' ? /^(查看(?: ▾)?|收起(?: ▴)?)$/ : /^(展开(?: ▾)?|收起(?: ▴)?)$/;
         const initialAction = lib.findRowAction(last.root, anchorMatcher, actionMatcher);
         if (initialAction && /收起|▴/.test(lib.textOf(initialAction.attributes).join(' '))) {
           // Normalize a drawer left expanded by a previous audit pass.
@@ -514,16 +514,16 @@ async function run(context) {
           (expandedSummary.nativeNodeCount > (located.state.summary ? located.state.summary.nativeNodeCount : 0) + 2);
         let collapse = null;
         if (header.id === 'node-list') {
-          collapse = lib.findRowAction(last.root, /^节点列表/, /^(展开 ▾|收起 ▴)$/) ||
+          collapse = lib.findRowAction(last.root, /^节点列表/, /^(展开(?: ▾)?|收起(?: ▴)?)$/) ||
             lib.findNodeByText(last.root, /^收起节点列表，共\d+个节点$/);
         } else if (header.id === 'network-switch') {
-          collapse = lib.findRowAction(last.root, /^网络切换$/, /^(规则 ▾|收起 ▴)$/) ||
+          collapse = lib.findRowAction(last.root, /^网络切换$/, /^(规则(?: ▾)?|收起(?: ▴)?)$/) ||
             lib.findNodeByText(last.root, /收起网络自动切换设置/);
         } else if (header.id === 'auto-schedule') {
-          collapse = lib.findRowAction(last.root, /^自动优选巡检$/, /^(调整 ▾|收起 ▴)$/) ||
+          collapse = lib.findRowAction(last.root, /^自动优选巡检$/, /^(调整(?: ▾)?|收起(?: ▴)?)$/) ||
             lib.findNodeByText(last.root, /^自动优选巡检$/);
         } else if (header.id === 'diagnostics') {
-          collapse = lib.findRowAction(last.root, /^本地诊断日志$/, /^(查看 ▾|收起 ▴)$/) ||
+          collapse = lib.findRowAction(last.root, /^本地诊断日志$/, /^(查看(?: ▾)?|收起(?: ▴)?)$/) ||
             lib.findNodeByText(last.root, /^本地诊断日志$/);
         } else {
           collapse = lib.findNodeByText(last.root, new RegExp('^' + header.label + '$'));

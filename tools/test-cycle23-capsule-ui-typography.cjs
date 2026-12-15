@@ -194,7 +194,7 @@ assert.match(button(chain, "'保存并启用链式出口'").attrs, /\.onClick\(\
 assert.match(sources.get(chain), /private animateGuarded\([\s\S]*?animateAt120Hz\([\s\S]*?this\.disposed \|\| epoch !== this\.lifecycleEpoch/);
 for (const drawer of ['landingExpanded', 'advancedExpanded']) {
   assert.match(sources.get(chain),
-    new RegExp(`this\\.animateGuarded\\(DRAWER_ANIM_MS, [^{]+\\{\\s*this\\.${drawer} = !this\\.${drawer};`), drawer);
+    new RegExp(`this\\.animateGuarded\\(DROPDOWN_ANIM_MS, [^{]+\\{\\s*this\\.${drawer} = !this\\.${drawer};`), drawer);
 }
 assert.equal(button(chain, "'解析'").role, 'BUTTON_COMPACT');
 const proxy = 'proxy/ProxyTabView';
@@ -242,8 +242,8 @@ const panel = sources.get(cloud);
 assert.match(panel, /Text\('后台推送'\)\s*\.fontSize\(TITLE_SECTION\)/);
 assert.match(panel, /profileCache\.get\(this\.profileId\)/);
 assert.match(panel, /profileCache\.set\(profile, state\)/);
-assert.match(panel, /if \(this\.statusLoaded\) \{\s*this\.pushDetails\(\)\s*} else \{\s*Row[\s\S]*?\.height\(64\)[\s\S]*?\.transition\(DRAWER_FADE\)/);
-assert.match(panel, /private togglePanel\(\)[\s\S]*?animateAt120Hz\(this\.getUIContext\(\), DRAWER_MS, DRAWER_CURVE/);
+assert.match(panel, /if \(this\.statusLoaded\) \{\s*this\.pushDetails\(\)\s*} else \{\s*Row[\s\S]*?\.height\(64\)[\s\S]*?\.transition\(dropdownExpandTransition\(\)\)/);
+assert.match(panel, /private togglePanel\(\)[\s\S]*?animateAt120Hz\(this\.getUIContext\(\), DROPDOWN_ANIM_MS, dropdownCurve\(\)/);
 assert.equal((panel.match(/\.type\(InputType\.Password\)\s*\.enableAutoFill\(false\)/g) || []).length, 2);
 for (const label of ['保存令牌', '移除令牌', '授权当前 Muse 账号', '打开 Muse 官方令牌页', '开通并测试', '关闭后台推送']) {
   assert.equal(button(cloud, `'${label}'`).role, 'BUTTON_PRIMARY', label);
