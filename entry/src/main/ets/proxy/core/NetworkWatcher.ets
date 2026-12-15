@@ -86,7 +86,9 @@ export class NetworkWatcher {
   private static netConnection: connection.NetConnection | null = null;
   private static wifiRegistered: boolean = false;
   private static listener: NetworkEnvironmentListener | null = null;
+  private static lastWifiKey: string = '';
   private static pendingTimer: number = -1;
+  private static confirmingWifiId: number = 0;
   private static wifiSettleTimer: number = -1;
   /** Last environment handed to listeners; used for change detection. */
   private static lastEnv: NetworkEnvironmentSnapshot | null = null;
@@ -111,6 +113,8 @@ export class NetworkWatcher {
     NetworkWatcher.started = true;
     const registration: number = ++NetworkWatcher.registration;
     NetworkWatcher.lastEnv = NetworkWatcher.queryCurrentEnvironment();
+    NetworkWatcher.lastWifiKey = NetworkWatcher.lastEnv.transport === NetworkTransportType.WIFI
+      ? NetworkWatcher.lastEnv.networkKey : '';
     NetworkWatcher.lastNetId = NetworkWatcher.currentNetId();
     try {
       const net: connection.NetConnection = connection.createNetConnection();
@@ -188,6 +192,7 @@ export class NetworkWatcher {
     NetworkWatcher.transitionPending = false;
     NetworkWatcher.lastNetId = 0;
     NetworkWatcher.lastEnv = null;
+    NetworkWatcher.lastWifiKey = '';
     const net: connection.NetConnection | null = NetworkWatcher.netConnection;
     NetworkWatcher.netConnection = null;
     if (net !== null) {
@@ -237,6 +242,11 @@ export class NetworkWatcher {
    */
   static refreshNow(): void {
     if (!NetworkWatcher.started || NetworkWatcher.evaluating) { return; }
+    // A foreground refresh must not skip the identity check on a new handle.
+    if (NetworkWatcher.reusedWifiHandle(NetworkWatcher.queryCurrentEnvironment()) > 0) {
+      NetworkWatcher.handleSystemEvent();
+      return;
+    }
     NetworkWatcher.cancelPending();
     NetworkWatcher.evaluateAndNotify(true, false);
   }
@@ -251,6 +261,14 @@ export class NetworkWatcher {
     } catch (err) {
       return 0;
     }
+  }
+
+  /** Wi-Fi metadata can still describe the previous network after netAvailable. */
+  private static reusedWifiHandle(env: NetworkEnvironmentSnapshot): number {
+    if (env.transport !== NetworkTransportType.WIFI || isUnknownWifiSsid(env.ssid) ||
+      env.networkKey !== NetworkWatcher.lastWifiKey) { return 0; }
+    const id: number = NetworkWatcher.currentNetId();
+    return id > 0 && id !== NetworkWatcher.lastNetId ? id : 0;
   }
 
   private static handleSystemEvent(forceBarrier: boolean = false, wifiEvent: boolean = false,
@@ -272,6 +290,21 @@ export class NetworkWatcher {
     }
     // The synchronous barrier can stop, restart or force-refresh the watcher.
     if (!NetworkWatcher.started || generation !== NetworkWatcher.pendingGeneration) { return; }
+    const replacement: number = NetworkWatcher.reusedWifiHandle(env);
+    if (replacement > 0) {
+      // One deadline per handle. Duplicate metadata neither shortens nor
+      // extends it. A different handle must undergo its own confirmation.
+      if (replacement !== NetworkWatcher.confirmingWifiId || NetworkWatcher.pendingTimer < 0) {
+        NetworkWatcher.cancelPending();
+        NetworkWatcher.confirmingWifiId = replacement;
+        NetworkWatcher.burstAt = Date.now();
+        NetworkWatcher.armTimer(WIFI_SETTLE_RECHECK_MS, true);
+      }
+      return;
+    }
+    if (NetworkWatcher.confirmingWifiId > 0) {
+      NetworkWatcher.cancelPending();
+    }
     if (recheck) {
       // An outstanding debounce/retry already reads the live environment.
       if (changed && NetworkWatcher.pendingTimer < 0) { NetworkWatcher.scheduleFire(env.online); }
@@ -329,11 +362,18 @@ export class NetworkWatcher {
       NetworkWatcher.pendingTimer = -1;
       NetworkWatcher.retryPending = false;
       NetworkWatcher.burstAt = 0;
+      const confirming: number = NetworkWatcher.confirmingWifiId;
+      NetworkWatcher.confirmingWifiId = 0;
+      if (confirming > 0 && confirming !== NetworkWatcher.currentNetId()) {
+        NetworkWatcher.handleSystemEvent();
+        return;
+      }
       NetworkWatcher.evaluateAndNotify(false, retry);
     }, delay);
   }
 
   private static cancelPending(): void {
+    NetworkWatcher.confirmingWifiId = 0;
     NetworkWatcher.pendingGeneration++;
     if (NetworkWatcher.pendingTimer >= 0) { clearTimeout(NetworkWatcher.pendingTimer); }
     NetworkWatcher.pendingTimer = -1;
@@ -370,6 +410,9 @@ export class NetworkWatcher {
       return;
     }
     NetworkWatcher.lastEnv = env;
+    if (env.transport === NetworkTransportType.WIFI && !isUnknownWifiSsid(env.ssid)) {
+      NetworkWatcher.lastWifiKey = env.networkKey;
+    }
     NetworkWatcher.lastNetId = NetworkWatcher.currentNetId();
     NetworkWatcher.transitionPending = false;
     const listener: NetworkEnvironmentListener | null = NetworkWatcher.listener;
