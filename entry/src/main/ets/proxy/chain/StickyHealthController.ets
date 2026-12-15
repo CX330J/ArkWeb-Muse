@@ -11,13 +11,11 @@
  *   * Proactive (latency) switching is seamless: a verified, proven candidate
  *     that is meaningfully faster than a degraded active (>= 60 ms and
  *     >= 20%), OR dramatically faster than a healthy active (>= 80 ms and
- *     >= 25%), is adopted without dropping connections. A candidate that
- *     beats the active by >= 150 ms AND >= 40% of the active composite score
- *     is a "dramatic upgrade": its cooldown is shortened to
- *     `min(proactiveCooldownSec, 60 s)` (never below `emergencyMinGapSec`), so
- *     a 700 ms active can be replaced by a clean 240 ms node in about a
- *     minute instead of waiting the full 180-300 s. Anti-thrash comes from
- *     the cooldown + verification gates, not from a frozen route.
+ *     >= 25%), is adopted without dropping connections. A truly dramatic
+ *     upgrade (>= 150 ms AND >= 40% composite advantage) may skip the full
+ *     180-300 s proactive cooldown after an accelerated ~60 s gate.
+ *     Anti-thrash comes from the cooldown + verification gates, not from a
+ *     frozen route.
  *   * Every switch starts a cooldown; the node we left is temporarily
  *     abandoned and, after an emergency failure switch, quarantined.
  *   * `isEmergencyFailover` distinguishes a 3-consecutive-round dead-node
@@ -160,16 +158,16 @@ export const FAILOVER_MAX_CANDIDATES: number = 8;
 export const FAILOVER_MAX_WALL_MS: number = 10000;
 
 /**
- * Dramatic-upgrade fast track. When a verified, proven candidate beats the
- * active node's composite score by at least this many milliseconds AND at
- * least this fraction of the active score, the proactive cooldown is
- * shortened to `min(proactiveCooldownSec, DRAMATIC_UPGRADE_MAX_COOLDOWN_SEC)`,
- * never below `emergencyMinGapSec`. The multi-probe `verifyCandidate()` gate
- * still runs, so one lucky spike can never trigger the switch.
+ * Dramatic-upgrade cooldown acceleration. When a healthy candidate beats the
+ * active route by >= 150 ms AND >= 40% of the active composite score, waiting
+ * the full 180-300 s proactive cooldown would strand the user on a vastly
+ * slower route, so the switch gate shrinks to at most 60 s (never below the
+ * emergency minimum gap, so anti-thrash spacing stays intact).
  */
 export const DRAMATIC_UPGRADE_MIN_ADVANTAGE_MS: number = 150;
 export const DRAMATIC_UPGRADE_MIN_ADVANTAGE_RATIO: number = 0.40;
 export const DRAMATIC_UPGRADE_MAX_COOLDOWN_SEC: number = 60;
+const DRAMATIC_UPGRADE_MAX_GATE_SEC: number = DRAMATIC_UPGRADE_MAX_COOLDOWN_SEC;
 
 /**
  * Fast verified boot race sizing. Wave 1 is deliberately small (12) so a
@@ -242,15 +240,11 @@ const NAME_DELIMITER = ' | ';
  * `落地出口 | example-airport | 🇭🇰 V-HK 01` -> `203.0.113.7 | example-airport | 🇭🇰 V-HK 01`.
  */
 function chainNameSuffix(name: string): string {
-  const parts: Array<string> = name.split(NAME_DELIMITER);
-  if (parts.length < 2) {
+  const delimiterIndex: number = name.indexOf(NAME_DELIMITER);
+  if (delimiterIndex < 0) {
     return '';
   }
-  const tail: Array<string> = [];
-  for (let i = 1; i < parts.length; i++) {
-    tail.push(parts[i]);
-  }
-  return tail.join(NAME_DELIMITER).trim();
+  return name.substring(delimiterIndex + NAME_DELIMITER.length).trim();
 }
 
 /**
@@ -444,6 +438,14 @@ export const DEFAULT_MOBILE_STICKY_POLICY: StickyHealthPolicy = {
   initialProbeBudgetMs: 4000,
   initialConcurrency: 4
 };
+
+/** Hard aggregate bound in addition to the per-node rolling sample cap. */
+const MAX_HISTORY_NODES: number = STICKY_MAX_NODE_RECORDS;
+const MAX_HISTORY_SAMPLES_PER_NODE: number = 256;
+/** Bound on the shared front-host reputation map. */
+const MAX_HOST_STATE_ENTRIES: number = STICKY_MAX_HOST_RECORDS;
+/** Bound on any persisted key (node / host name) accepted from storage. */
+const MAX_STATE_KEY_LENGTH: number = 512;
 
 /** Topology metadata for one chain node. */
 export interface NodeTopologyMeta {
@@ -857,6 +859,64 @@ export class StickyHealthController {
     this.lastSwitchAt = this.now();
   }
 
+  /** Retain only the active route's bounded samples, topology, and live route. */
+  trimProbeHistory(): void {
+    const activeName: string | null = this.active;
+    const activeRows: Array<StickySample> | undefined = activeName !== null
+      ? this.history.get(activeName) : undefined;
+    this.history.clear();
+    if (activeName !== null && activeRows !== undefined) {
+      const start: number = Math.max(activeRows.length - this.historySampleLimit(), 0);
+      this.history.set(activeName, activeRows.slice(start));
+    }
+    this.nodeState.clear();
+    this.hostState.clear();
+    this.abandoned.clear();
+    this.quarantine.clear();
+    this.backoffUntil.clear();
+    this.lastGoodNodes = activeName !== null && this.lastGoodNodes.indexOf(activeName) >= 0
+      ? [activeName] : [];
+    this.syncLastGoodNode();
+    this.resetTransientTracking();
+    this.delayRevision++;
+  }
+
+  /**
+   * Deterministic full reset (dispose / profile switch): drops topology,
+   * observed route, histories, reputations, cooldowns and transient probe
+   * cursors so no stale reference survives across sessions.
+   */
+  reset(): void {
+    this.topology = new Map<string, NodeTopologyMeta>();
+    this.nearPool = [];
+    this.farPool = [];
+    this.history.clear();
+    this.nodeState.clear();
+    this.hostState.clear();
+    this.abandoned.clear();
+    this.quarantine.clear();
+    this.backoffUntil.clear();
+    this.active = null;
+    this.activeTier = null;
+    this.lastGoodNodes = [];
+    this.lastGoodNode = '';
+    this.networkOffline = false;
+    this.resetTransientTracking();
+    this.delayRevision++;
+  }
+
+  /** Clear transient failure/cooldown/probe state without touching history. */
+  private resetTransientTracking(): void {
+    this.activeFailRounds = 0;
+    this.probePhase = 0;
+    this.warmReserveCursor = 0;
+    this.warmExplorerCursor = 0;
+    this.warmSlotCount = 0;
+    this.stage = 'near-only';
+    this.nearRecoveredAt = 0;
+    this.lastSwitchAt = this.now();
+  }
+
   // --------------------------------------------------------------------------
   // topology / active observation
   // --------------------------------------------------------------------------
@@ -894,11 +954,19 @@ export class StickyHealthController {
     this.pruneMapToKnown(this.abandoned, known);
     this.pruneMapToKnown(this.quarantine, known);
     this.pruneMapToKnown(this.backoffUntil, known);
-    // Host reputation is keyed by shared front host, not node name: prune it
-    // against the hosts present in the NEW topology so airports that left the
-    // subscription cannot accumulate hostState entries forever.
-    this.pruneMapToKnown(this.hostState, this.topologyHosts());
-    this.pruneNodeRecords(this.now());
+    // Host reputations follow the live topology too: a removed subscription
+    // must not leave its front hosts in memory or poison a later re-add.
+    const knownHosts: Set<string> = new Set<string>();
+    this.topology.forEach((meta: NodeTopologyMeta): void => {
+      if (meta.frontHost.length > 0 && meta.frontHost !== 'unknown') {
+        knownHosts.add(meta.frontHost);
+      }
+    });
+    this.pruneMapToKnown(this.hostState, knownHosts);
+    const nowSec: number = this.now();
+    this.pruneTimestampMap(this.abandoned, nowSec, this.policy.abandonCooldownSec);
+    this.pruneTimestampMap(this.quarantine, nowSec, this.policy.quarantineSec);
+    this.pruneExpiredBackoff(nowSec);
   }
 
   private registerPool(nodes: Array<NodeTopologyMeta>, tier: PoolTier, target: Array<string>): void {
@@ -931,155 +999,71 @@ export class StickyHealthController {
     }
   }
 
-  /** Hosts currently registered in the topology (excludes the unknown bucket). */
-  private topologyHosts(): Set<string> {
-    const hosts: Set<string> = new Set<string>();
-    this.topology.forEach((meta: NodeTopologyMeta): void => {
-      if (meta.frontHost.length > 0 && meta.frontHost !== 'unknown') {
-        hosts.add(meta.frontHost);
+  /**
+   * Ensure `map` has room for `key`: when full, evict the oldest entry that
+   * is not `protectKey` (the active route). Every per-node map is capped so
+   * multi-day sessions cannot grow without bound.
+   */
+  private reserveMapSlot<T>(map: Map<string, T>, key: string, cap: number,
+    protectKey: string = ''): boolean {
+    if (map.has(key)) {
+      return true;
+    }
+    if (cap <= 0) {
+      return false;
+    }
+    if (map.size < cap) {
+      return true;
+    }
+    let evicted: boolean = false;
+    for (const existing of map.keys()) {
+      if (protectKey.length === 0 || existing !== protectKey) {
+        map.delete(existing);
+        evicted = true;
+        break;
       }
-    });
-    return hosts;
+    }
+    if (!evicted) {
+      return key === protectKey;
+    }
+    return map.size < cap;
   }
 
-  /** Delete one-shot timers (backoff / abandon / quarantine) that already expired. */
-  private pruneExpiredState(nowSec: number): void {
-    const expiredBackoff: Array<string> = [];
-    this.backoffUntil.forEach((until: number, name: string): void => {
-      if (until <= nowSec) {
-        expiredBackoff.push(name);
+  /** Drop timestamp entries that are expired or future-dated (corrupt clock). */
+  private pruneTimestampMap(map: Map<string, number>, nowSec: number,
+    windowSec: number): void {
+    if (!Number.isFinite(windowSec) || windowSec < 0) {
+      return;
+    }
+    const stale: Array<string> = [];
+    map.forEach((stamp: number, name: string): void => {
+      if (!Number.isFinite(stamp) || stamp > nowSec || nowSec - stamp >= windowSec) {
+        stale.push(name);
       }
     });
-    for (const name of expiredBackoff) {
+    for (const name of stale) {
+      map.delete(name);
+    }
+  }
+
+  /** Drop expired / future-corrupt timers and backoff deadlines. */
+  private pruneNodeRecords(nowSec: number): void {
+    this.pruneTimestampMap(this.abandoned, nowSec, this.policy.abandonCooldownSec);
+    this.pruneTimestampMap(this.quarantine, nowSec, this.policy.quarantineSec);
+    this.pruneExpiredBackoff(nowSec);
+  }
+
+  /** Drop backoff entries whose deadline has already passed. */
+  private pruneExpiredBackoff(nowSec: number): void {
+    const stale: Array<string> = [];
+    this.backoffUntil.forEach((until: number, name: string): void => {
+      if (!Number.isFinite(until) || until <= nowSec) {
+        stale.push(name);
+      }
+    });
+    for (const name of stale) {
       this.backoffUntil.delete(name);
     }
-    const expiredAbandoned: Array<string> = [];
-    this.abandoned.forEach((stamp: number, name: string): void => {
-      if (nowSec - stamp >= this.policy.abandonCooldownSec) {
-        expiredAbandoned.push(name);
-      }
-    });
-    for (const name of expiredAbandoned) {
-      this.abandoned.delete(name);
-    }
-    const expiredQuarantine: Array<string> = [];
-    this.quarantine.forEach((stamp: number, name: string): void => {
-      if (nowSec - stamp >= this.policy.quarantineSec) {
-        expiredQuarantine.push(name);
-      }
-    });
-    for (const name of expiredQuarantine) {
-      this.quarantine.delete(name);
-    }
-  }
-
-  /** Last observed activity for deterministic oldest-first eviction. */
-  private nodeRecency(nodeName: string): number {
-    const rows: Array<StickySample> | undefined = this.history.get(nodeName);
-    if (rows !== undefined && rows.length > 0) {
-      return rows[rows.length - 1].at;
-    }
-    const node: StickyNodeState | undefined = this.nodeState.get(nodeName);
-    if (node !== undefined) {
-      return node.lastFailureAt;
-    }
-    const abandonedAt: number | undefined = this.abandoned.get(nodeName);
-    if (abandonedAt !== undefined) {
-      return abandonedAt;
-    }
-    const quarantineAt: number | undefined = this.quarantine.get(nodeName);
-    if (quarantineAt !== undefined) {
-      return quarantineAt;
-    }
-    const until: number | undefined = this.backoffUntil.get(nodeName);
-    if (until !== undefined) {
-      return until;
-    }
-    return 0;
-  }
-
-  /**
-   * Enforce a hard entry cap on one node-keyed map. Entries that are no longer
-   * in the topology are evicted first; within a bucket the oldest activity
-   * goes first and the name breaks ties so the result is deterministic.
-   */
-  private enforceNodeCap<T>(map: Map<string, T>, cap: number): void {
-    if (map.size <= cap) {
-      return;
-    }
-    const keys: Array<string> = [];
-    map.forEach((value: T, key: string): void => {
-      keys.push(key);
-    });
-    keys.sort((a: string, b: string): number => {
-      const knownA: number = this.topology.has(a) ? 1 : 0;
-      const knownB: number = this.topology.has(b) ? 1 : 0;
-      if (knownA !== knownB) {
-        return knownA - knownB;
-      }
-      const recencyA: number = this.nodeRecency(a);
-      const recencyB: number = this.nodeRecency(b);
-      if (recencyA !== recencyB) {
-        return recencyA - recencyB;
-      }
-      if (a === b) {
-        return 0;
-      }
-      return a < b ? -1 : 1;
-    });
-    const excess: number = map.size - cap;
-    for (let i = 0; i < excess; i++) {
-      map.delete(keys[i]);
-    }
-  }
-
-  private hostRecency(state: StickyHostState): number {
-    return Math.max(state.lastProbeAt, state.lastFailureAt, state.lastOkAt);
-  }
-
-  /** Same deterministic cap for shared front-host reputation records. */
-  private enforceHostCap(): void {
-    if (this.hostState.size <= STICKY_MAX_HOST_RECORDS) {
-      return;
-    }
-    const knownHosts: Set<string> = this.topologyHosts();
-    const keys: Array<string> = [];
-    this.hostState.forEach((value: StickyHostState, host: string): void => {
-      keys.push(host);
-    });
-    keys.sort((a: string, b: string): number => {
-      const knownA: number = knownHosts.has(a) ? 1 : 0;
-      const knownB: number = knownHosts.has(b) ? 1 : 0;
-      if (knownA !== knownB) {
-        return knownA - knownB;
-      }
-      const stateA: StickyHostState | undefined = this.hostState.get(a);
-      const stateB: StickyHostState | undefined = this.hostState.get(b);
-      const recencyA: number = stateA !== undefined ? this.hostRecency(stateA) : 0;
-      const recencyB: number = stateB !== undefined ? this.hostRecency(stateB) : 0;
-      if (recencyA !== recencyB) {
-        return recencyA - recencyB;
-      }
-      if (a === b) {
-        return 0;
-      }
-      return a < b ? -1 : 1;
-    });
-    const excess: number = this.hostState.size - STICKY_MAX_HOST_RECORDS;
-    for (let i = 0; i < excess; i++) {
-      this.hostState.delete(keys[i]);
-    }
-  }
-
-  /** Drop expired timers and enforce every hard record cap. */
-  private pruneNodeRecords(nowSec: number): void {
-    this.pruneExpiredState(nowSec);
-    this.enforceNodeCap(this.history, STICKY_MAX_NODE_RECORDS);
-    this.enforceNodeCap(this.nodeState, STICKY_MAX_NODE_RECORDS);
-    this.enforceNodeCap(this.abandoned, STICKY_MAX_NODE_RECORDS);
-    this.enforceNodeCap(this.quarantine, STICKY_MAX_NODE_RECORDS);
-    this.enforceNodeCap(this.backoffUntil, STICKY_MAX_NODE_RECORDS);
-    this.enforceHostCap();
   }
 
   /**
@@ -1099,6 +1083,12 @@ export class StickyHealthController {
     if (changed) {
       this.lastSwitchAt = this.now();
       this.activeFailRounds = 0;
+    }
+    if (!this.history.has(nodeName) && this.history.size >= MAX_HISTORY_NODES) {
+      const oldestName: string | undefined = this.history.keys().next().value;
+      if (oldestName !== undefined && oldestName !== nodeName) {
+        this.history.delete(oldestName);
+      }
     }
   }
 
@@ -1295,7 +1285,7 @@ export class StickyHealthController {
         nearProven++;
         sampled.push(stats);
       }
-      if (this.viable(name, 2)) {
+      if (this.viableStats(stats, 2)) {
         confirmedNear++;
       }
     }
@@ -1339,19 +1329,35 @@ export class StickyHealthController {
 
   /** Exact composite stats / score for one node, or null with no samples. */
   computeStats(nodeName: string): NodeHealthStats | null {
-    const rows: Array<StickySample> = this.recent(nodeName);
-    if (rows.length === 0) {
+    const allRows: Array<StickySample> | undefined = this.history.get(nodeName);
+    if (allRows === undefined || allRows.length === 0) {
       return null;
     }
+    const cutoff: number = this.now() - this.policy.windowSec;
     const delays: Array<number> = [];
-    for (const row of rows) {
+    let total: number = 0;
+    let firstAt: number = 0;
+    let lastAt: number = 0;
+    let lastDelay: number | null = null;
+    for (const row of allRows) {
+      if (row.at < cutoff) {
+        continue;
+      }
+      if (total === 0) {
+        firstAt = row.at;
+      }
+      lastAt = row.at;
+      lastDelay = row.delayMs;
+      total++;
       if (row.delayMs !== null) {
         delays.push(row.delayMs);
       }
     }
+    if (total === 0) {
+      return null;
+    }
     delays.sort((a: number, b: number): number => a - b);
 
-    const total: number = rows.length;
     const ok: number = delays.length;
     const median: number | null = this.percentile(delays, 0.5);
     const p90: number | null = this.percentile(delays, 0.90);
@@ -1378,7 +1384,6 @@ export class StickyHealthController {
     const ewmaPenalty: number = ewma * this.policy.ewmaPenaltyMs * this.scoreWeights.nodeFailure / 100;
     const hostPenalty: number = hostEwma * this.policy.hostEwmaPenaltyMs * this.scoreWeights.hostFailure / 100;
 
-    const lastRow: StickySample = rows[rows.length - 1];
     const score: number = (median !== null ? median : this.policy.defaultScoreMedianMs) *
       this.scoreWeights.latency / 100 +
       jitterPenalty + failPenalty + samplePenalty + ewmaPenalty + hostPenalty;
@@ -1393,10 +1398,10 @@ export class StickyHealthController {
       p90: p90,
       maxDelay: ok > 0 ? delays[ok - 1] : null,
       jitter: jitter,
-      firstAt: rows[0].at,
-      lastAt: lastRow.at,
-      spanSec: lastRow.at - rows[0].at,
-      lastDelay: lastRow.delayMs,
+      firstAt: firstAt,
+      lastAt: lastAt,
+      spanSec: Math.max(lastAt - firstAt, 0),
+      lastDelay: lastDelay,
       ewmaFail: ewma,
       failStreak: failStreak,
       samplePenalty: samplePenalty,
@@ -1459,8 +1464,11 @@ export class StickyHealthController {
       delayMs: success ? delayMs : null
     };
     rows.push(sample);
-    const start: number = Math.max(rows.length - this.policy.historyMax, 0);
-    this.history.set(nodeName, rows.slice(start));
+    const start: number = Math.max(rows.length - this.historySampleLimit(), 0);
+    if (this.reserveMapSlot(this.history, nodeName, MAX_HISTORY_NODES,
+      this.active !== null ? this.active : '')) {
+      this.history.set(nodeName, rows.slice(start));
+    }
 
     this.updateNodeReputation(nodeName, success, atSec);
     // Remember the ACTIVE route for the NEXT cold start. A standby /
@@ -1482,6 +1490,10 @@ export class StickyHealthController {
   }
 
   private updateNodeReputation(nodeName: string, success: boolean, atSec: number): void {
+    if (!this.reserveMapSlot(this.nodeState, nodeName, MAX_HISTORY_NODES,
+      this.active !== null ? this.active : '')) {
+      return;
+    }
     let state: StickyNodeState | undefined = this.nodeState.get(nodeName);
     if (state === undefined) {
       state = { ewmaFail: 0, failStreak: 0, lastFailureAt: 0 };
@@ -1497,7 +1509,11 @@ export class StickyHealthController {
       state.failStreak = state.failStreak + 1;
       state.ewmaFail = Math.min(state.ewmaFail * 0.82 + 0.18, 1.0);
       state.lastFailureAt = atSec;
-      this.backoffUntil.set(nodeName, atSec + this.backoffSecondsFor(state.failStreak));
+      this.reserveMapSlot(this.backoffUntil, nodeName, MAX_HISTORY_NODES,
+        this.active !== null ? this.active : '');
+      if (this.backoffUntil.has(nodeName) || this.backoffUntil.size < MAX_HISTORY_NODES) {
+        this.backoffUntil.set(nodeName, atSec + this.backoffSecondsFor(state.failStreak));
+      }
     }
     this.nodeState.set(nodeName, state);
   }
@@ -1522,6 +1538,9 @@ export class StickyHealthController {
       state.failStreak = state.failStreak + 1;
       state.ewmaFail = Math.min(state.ewmaFail * 0.75 + 0.25, 1.0);
       state.lastFailureAt = atSec;
+    }
+    if (!this.reserveMapSlot(this.hostState, host, MAX_HOST_STATE_ENTRIES)) {
+      return;
     }
     this.hostState.set(host, state);
   }
@@ -1618,16 +1637,18 @@ export class StickyHealthController {
    */
   orderedCandidates(tier: PoolTier, excludeNode: string): Array<string> {
     const pool: Array<string> = this.poolFor(tier);
-    const all: Array<string> = [];
-    for (const name of pool) {
-      if (name !== excludeNode) {
-        all.push(name);
-      }
-    }
+    const statsByName: Map<string, NodeHealthStats> = new Map<string, NodeHealthStats>();
     const strict: Array<string> = [];
     const relaxed: Array<string> = [];
-    for (const name of all) {
-      if (this.candidateOk(name)) {
+    for (const name of pool) {
+      if (name === excludeNode) {
+        continue;
+      }
+      const stats: NodeHealthStats | null = this.computeStats(name);
+      if (stats !== null) {
+        statsByName.set(name, stats);
+      }
+      if (this.candidateOk(name, stats)) {
         strict.push(name);
       } else {
         relaxed.push(name);
@@ -1635,8 +1656,8 @@ export class StickyHealthController {
     }
     const currentHost: string = this.hostFor(excludeNode);
     const currentProvider: string = this.providerFor(excludeNode);
-    strict.sort((a: string, b: string): number => this.compareCandidates(a, b, currentHost, currentProvider));
-    relaxed.sort((a: string, b: string): number => this.compareCandidates(a, b, currentHost, currentProvider));
+    strict.sort((a: string, b: string): number => this.compareCandidates(a, b, currentHost, currentProvider, statsByName));
+    relaxed.sort((a: string, b: string): number => this.compareCandidates(a, b, currentHost, currentProvider, statsByName));
     const ordered: Array<string> = [];
     for (const name of strict) {
       ordered.push(name);
@@ -1647,9 +1668,12 @@ export class StickyHealthController {
     return ordered;
   }
 
-  private compareCandidates(a: string, b: string, currentHost: string, currentProvider: string): number {
-    const sa: NodeHealthStats | null = this.computeStats(a);
-    const sb: NodeHealthStats | null = this.computeStats(b);
+  private compareCandidates(a: string, b: string, currentHost: string, currentProvider: string,
+    statsByName: Map<string, NodeHealthStats>): number {
+    const saValue: NodeHealthStats | undefined = statsByName.get(a);
+    const sbValue: NodeHealthStats | undefined = statsByName.get(b);
+    const sa: NodeHealthStats | null = saValue !== undefined ? saValue : null;
+    const sb: NodeHealthStats | null = sbValue !== undefined ? sbValue : null;
     const provenA: number = sa !== null && sa.samples >= this.policy.candidateMinSamples &&
       sa.successRate >= this.policy.candidateMinSuccess ? 0 : 1;
     const provenB: number = sb !== null && sb.samples >= this.policy.candidateMinSamples &&
@@ -1684,17 +1708,22 @@ export class StickyHealthController {
   }
 
   private ranked(tier: PoolTier, minimum: number): Array<string> {
+    const statsByName: Map<string, NodeHealthStats> = new Map<string, NodeHealthStats>();
     const out: Array<string> = [];
     for (const name of this.poolFor(tier)) {
-      if (this.viable(name, minimum)) {
+      const stats: NodeHealthStats | null = this.computeStats(name);
+      if (this.viableStats(stats, minimum)) {
         out.push(name);
+        if (stats !== null) {
+          statsByName.set(name, stats);
+        }
       }
     }
     out.sort((a: string, b: string): number => {
-      const sa: NodeHealthStats | null = this.computeStats(a);
-      const sb: NodeHealthStats | null = this.computeStats(b);
-      const scoreA: number = sa !== null ? sa.score : Number.MAX_SAFE_INTEGER;
-      const scoreB: number = sb !== null ? sb.score : Number.MAX_SAFE_INTEGER;
+      const sa: NodeHealthStats | undefined = statsByName.get(a);
+      const sb: NodeHealthStats | undefined = statsByName.get(b);
+      const scoreA: number = sa !== undefined ? sa.score : Number.MAX_SAFE_INTEGER;
+      const scoreB: number = sb !== undefined ? sb.score : Number.MAX_SAFE_INTEGER;
       if (scoreA !== scoreB) {
         return scoreA < scoreB ? -1 : 1;
       }
@@ -1706,8 +1735,7 @@ export class StickyHealthController {
     return out;
   }
 
-  private viable(name: string, minimum: number): boolean {
-    const stats: NodeHealthStats | null = this.computeStats(name);
+  private viableStats(stats: NodeHealthStats | null, minimum: number): boolean {
     if (stats === null) {
       return false;
     }
@@ -1726,14 +1754,13 @@ export class StickyHealthController {
     return true;
   }
 
-  private candidateOk(name: string): boolean {
+  private candidateOk(name: string, stats: NodeHealthStats | null): boolean {
     if (!this.topology.has(name)) {
       return false;
     }
     if (this.candidateBlocked(name)) {
       return false;
     }
-    const stats: NodeHealthStats | null = this.computeStats(name);
     if (stats === null) {
       return true;
     }
@@ -1753,7 +1780,7 @@ export class StickyHealthController {
     if (this.isQuarantined(name)) {
       return true;
     }
-    if (this.isAbandoned(name)) {
+    if (this.abandonedNow(name)) {
       return true;
     }
     const state: StickyNodeState | undefined = this.nodeState.get(name);
@@ -2193,11 +2220,15 @@ export class StickyHealthController {
     const out: Array<string> = [];
     const proven: Array<string> = [];
     const scores: Map<string, number> = new Map<string, number>();
+    const statsByName: Map<string, NodeHealthStats> = new Map<string, NodeHealthStats>();
     for (const name of pool) {
       if (taken.has(name) || this.candidateBlocked(name)) {
         continue;
       }
       const stats: NodeHealthStats | null = this.computeStats(name);
+      if (stats !== null) {
+        statsByName.set(name, stats);
+      }
       if (stats !== null && stats.samples >= this.policy.candidateMinSamples &&
         stats.successRate >= this.policy.candidateMinSuccess && stats.lastDelay !== null) {
         proven.push(name);
@@ -2231,7 +2262,8 @@ export class StickyHealthController {
       if (taken.has(name) || this.candidateBlocked(name)) {
         continue;
       }
-      const stats: NodeHealthStats | null = this.computeStats(name);
+      const cached: NodeHealthStats | undefined = statsByName.get(name);
+      const stats: NodeHealthStats | null = cached !== undefined ? cached : this.computeStats(name);
       const lastDelay: number | null = stats !== null ? stats.lastDelay : null;
       if (lastDelay !== null && lastDelay > 0) {
         measured.push(name);
@@ -2871,7 +2903,7 @@ export class StickyHealthController {
     // instead of collapsing onto one airport's servers.
     const warmHosts: Map<string, number> = new Map<string, number>();
     for (const name of pool) {
-      if (name === this.active || exclude.has(name) || this.recent(name).length === 0) {
+      if (name === this.active || exclude.has(name) || !this.hasRecentSample(name)) {
         continue;
       }
       const warmHost: string = this.hostFor(name);
@@ -3135,11 +3167,12 @@ export class StickyHealthController {
    *  2. healthy active: a proven candidate with >= 2 samples, success
    *     >= 0.85 and a >= 80 ms AND >= 25% advantage (fast upgrade).
    *
-   * DRAMATIC FAST TRACK: whenever a non-promotion candidate beats the active
-   * composite score by >= 150 ms AND >= 40%, the gate above is shortened to
-   * `max(emergencyMinGapSec, min(proactiveCooldownSec, 60 s))`. The candidate
-   * is still multi-probe verified before the switch, so the fast track can
-   * only accelerate a PROVEN lower-latency route, never a lucky spike.
+   * A DRAMATIC upgrade (>= 150 ms AND >= 40% composite advantage) is allowed
+   * after `min(proactiveCooldownSec, 60)` seconds — floored at
+   * `emergencyMinGapSec` — instead of waiting the full 180-300 s cooldown, so
+   * a vastly faster clean candidate is adopted promptly without allowing
+   * ping-pong (the previous route is still abandoned for
+   * `abandonCooldownSec`).
    *
    * A FAR -> NEAR promotion is evaluated FIRST whenever the active tier is
    * FAR, and only waits for `emergencyMinGapSec` (never the full proactive
@@ -3176,6 +3209,7 @@ export class StickyHealthController {
     let candidateTier: PoolTier | null = null;
     let reason: string = '';
     let promotion: boolean = false;
+    let dramaticUpgrade: boolean = false;
 
     if (this.activeTier === PoolTier.FAR) {
       candidate = this.findPromotionCandidate();
@@ -3199,6 +3233,12 @@ export class StickyHealthController {
         reason = 'significantly faster proven candidate';
       }
     }
+    if (candidate.length > 0 && !promotion) {
+      // Dramatic upgrade: the accelerated gate applies to ANY verified
+      // proactive candidate (degraded or healthy active) that beats the
+      // current route by >= 150 ms AND >= 40% composite score.
+      dramaticUpgrade = this.isDramaticUpgrade(activeName, candidate);
+    }
 
     if (candidate.length === 0 || candidateTier === null) {
       const none: StickyTickDecision = this.baseDecision(STICKY_ACTION_NO_CANDIDATE, STICKY_PROBE_FAIL);
@@ -3206,24 +3246,10 @@ export class StickyHealthController {
       return none;
     }
 
-    // Dramatic-upgrade fast track: a clean candidate that beats the current
-    // active by >= 150 ms AND >= 40% composite score advantage only waits the
-    // shortened cooldown (60 s, never below emergencyMinGapSec). The score is
-    // read BEFORE `verifyCandidate()` adds its confirmation samples, so the
-    // decision to fast-track reflects the evidence that selected it.
-    const gateActiveStats: NodeHealthStats | null = this.computeStats(activeName);
-    const gateCandidateStats: NodeHealthStats | null = this.computeStats(candidate);
-    let dramaticUpgrade: boolean = false;
-    if (!promotion && gateActiveStats !== null && gateCandidateStats !== null) {
-      const gateAdvantage: number = gateActiveStats.score - gateCandidateStats.score;
-      dramaticUpgrade = gateAdvantage >= DRAMATIC_UPGRADE_MIN_ADVANTAGE_MS &&
-        gateAdvantage >= gateActiveStats.score * DRAMATIC_UPGRADE_MIN_ADVANTAGE_RATIO;
-    }
-
     if (!this.promotionSwitchAllowed(promotion, dramaticUpgrade)) {
       const deferred: StickyTickDecision = this.baseDecision(STICKY_ACTION_PROACTIVE_DEFERRED, STICKY_PROBE_FAIL);
       const elapsed: number = this.now() - this.lastSwitchAt;
-      const gateSec: number = this.proactiveGateSec(promotion, dramaticUpgrade);
+      const gateSec: number = this.proactiveSwitchGateSec(promotion, dramaticUpgrade);
       deferred.reason = reason;
       deferred.detail = 'switch deferred: cooldown remaining=' +
         Math.max(gateSec - elapsed, 0).toString() + 's'
@@ -3385,7 +3411,7 @@ export class StickyHealthController {
   /**
    * Healthy-active fast-upgrade path: even a healthy active is upgraded
    * seamlessly when a proven candidate is dramatically faster
-   * (>= 80 ms AND >= 25% composite advantage, >= 2 proven samples).
+   * (>= 80 ms AND >= 25% composite advantage).
    */
   private findFastUpgradeCandidate(): string {
     if (this.activeTier === null) {
@@ -3450,33 +3476,56 @@ export class StickyHealthController {
   }
 
   /**
+   * True when `candidateName` beats `activeName` by at least
+   * `DRAMATIC_UPGRADE_MIN_ADVANTAGE_MS` of composite score AND at least
+   * `DRAMATIC_UPGRADE_MIN_ADVANTAGE_RATIO` of the active score. Both operands
+   * come from the same `computeStats` scoring model, so "ms" here is the
+   * composite score delta (latency plus penalties).
+   */
+  private isDramaticUpgrade(activeName: string, candidateName: string): boolean {
+    const current: NodeHealthStats | null = this.computeStats(activeName);
+    const candidate: NodeHealthStats | null = this.computeStats(candidateName);
+    if (current === null || candidate === null || current.score <= 0) {
+      return false;
+    }
+    const advantage: number = current.score - candidate.score;
+    if (advantage < DRAMATIC_UPGRADE_MIN_ADVANTAGE_MS) {
+      return false;
+    }
+    return advantage >= current.score * DRAMATIC_UPGRADE_MIN_ADVANTAGE_RATIO;
+  }
+
+  /**
+   * Effective wait before a promotion / proactive pass.
+   *
+   * A FAR -> NEAR promotion only waits for the (much shorter) emergency gap.
+   * A non-promotion DRAMATIC upgrade waits at most 60 s, floored at
+   * `emergencyMinGapSec` so two quick switches can never ping-pong.
+   */
+  private proactiveSwitchGateSec(promotion: boolean, dramatic: boolean): number {
+    if (promotion && this.activeTier === PoolTier.FAR) {
+      return this.policy.emergencyMinGapSec;
+    }
+    if (dramatic) {
+      return Math.max(this.policy.emergencyMinGapSec,
+        Math.min(this.policy.proactiveCooldownSec, DRAMATIC_UPGRADE_MAX_GATE_SEC));
+    }
+    return this.policy.proactiveCooldownSec;
+  }
+
+  /**
    * Switch gate for a promotion / proactive pass.
    *
    * A FAR -> NEAR promotion is the phone's escape from a US transit node and
    * is the highest-value recovery action, so it only waits for the (much
    * shorter) emergency gap instead of the full 180 s proactive cooldown.
    * Without this the phone stayed stuck on a US transit for up to 30 minutes
-   * after HK/JP/SG recovered.
-   *
-   * A dramatic upgrade (>= 150 ms AND >= 40% composite advantage) shortens
-   * the proactive cooldown to at most 60 s, floored at `emergencyMinGapSec`
-   * so two rapid switches can never stack into ping-pong.
+   * after HK/JP/SG recovered. A dramatic non-promotion upgrade uses the
+   * accelerated 60 s gate described in `proactiveSwitchGateSec`.
    */
-  private promotionSwitchAllowed(promotion: boolean, dramaticUpgrade: boolean): boolean {
+  private promotionSwitchAllowed(promotion: boolean, dramatic: boolean): boolean {
     const elapsed: number = this.now() - this.lastSwitchAt;
-    return elapsed >= this.proactiveGateSec(promotion, dramaticUpgrade);
-  }
-
-  /** Effective cooldown for a promotion / proactive / dramatic upgrade pass. */
-  private proactiveGateSec(promotion: boolean, dramaticUpgrade: boolean): number {
-    if (promotion && this.activeTier === PoolTier.FAR) {
-      return this.policy.emergencyMinGapSec;
-    }
-    if (dramaticUpgrade) {
-      return Math.max(this.policy.emergencyMinGapSec,
-        Math.min(this.policy.proactiveCooldownSec, DRAMATIC_UPGRADE_MAX_COOLDOWN_SEC));
-    }
-    return this.policy.proactiveCooldownSec;
+    return elapsed >= this.proactiveSwitchGateSec(promotion, dramatic);
   }
 
   private applySwitch(nodeName: string, tier: PoolTier, emergency: boolean): void {
@@ -3486,9 +3535,14 @@ export class StickyHealthController {
     this.activeTier = tier;
     this.lastSwitchAt = atSec;
     this.activeFailRounds = 0;
+    this.pruneTimestampMap(this.abandoned, atSec, this.policy.abandonCooldownSec);
+    this.pruneTimestampMap(this.quarantine, atSec, this.policy.quarantineSec);
+    this.pruneExpiredBackoff(atSec);
     if (previous !== null && previous.length > 0 && previous !== nodeName) {
-      this.abandoned.set(previous, atSec);
-      if (emergency) {
+      if (this.reserveMapSlot(this.abandoned, previous, MAX_HISTORY_NODES, nodeName)) {
+        this.abandoned.set(previous, atSec);
+      }
+      if (emergency && this.reserveMapSlot(this.quarantine, previous, MAX_HISTORY_NODES, nodeName)) {
         this.quarantine.set(previous, atSec);
       }
       // The previous route just failed over (and may be quarantined): it must
@@ -3498,7 +3552,6 @@ export class StickyHealthController {
     // Every `applySwitch` caller verified the new route with live probes
     // first, so it is a fresh proof of health: front of the fast pack.
     this.promoteLastGood(nodeName);
-    this.pruneNodeRecords(atSec);
   }
 
   // --------------------------------------------------------------------------
@@ -3512,7 +3565,6 @@ export class StickyHealthController {
    */
   exportStateJson(): string {
     const nowSec: number = this.now();
-    this.pruneNodeRecords(nowSec);
     const nodes: Array<StickyPersistedNodeState> = [];
     // Only nodes with a non-trivial failure reputation are persisted. The
     // filter is independent of `active`, so export -> import -> export is
@@ -3583,7 +3635,7 @@ export class StickyHealthController {
     windowSec: number): Array<StickyPersistedTimestamp> {
     const names: Array<string> = [];
     map.forEach((stamp: number, name: string): void => {
-      if (nowSec - stamp < windowSec) {
+      if (Number.isFinite(stamp) && stamp <= nowSec && nowSec - stamp < windowSec) {
         names.push(name);
       }
     });
@@ -3612,10 +3664,12 @@ export class StickyHealthController {
       return;
     }
 
+    const nowSec: number = this.now();
     this.nodeState.clear();
     this.hostState.clear();
     this.abandoned.clear();
     this.quarantine.clear();
+    this.backoffUntil.clear();
     // A restored last-good pack only primes the next boot race; it is never
     // trusted as an active selection until a probe verifies it again. Legacy
     // blobs carry only the single `lastGoodNode`: restore it as a 1-entry
@@ -3624,7 +3678,7 @@ export class StickyHealthController {
     if (this.lastGoodNodes.length === 0 && parsed.lastGoodNode !== undefined &&
       typeof parsed.lastGoodNode === 'string') {
       const legacy: string = parsed.lastGoodNode.trim();
-      if (legacy.length > 0) {
+      if (legacy.length > 0 && legacy.length <= MAX_STATE_KEY_LENGTH) {
         this.lastGoodNodes.push(legacy);
       }
     }
@@ -3637,10 +3691,11 @@ export class StickyHealthController {
         continue;
       }
       const name: string | undefined = entry.name;
-      if (name === undefined || typeof name !== 'string' || name.length === 0) {
+      if (name === undefined || typeof name !== 'string' || name.length === 0 ||
+        name.length > MAX_STATE_KEY_LENGTH) {
         continue;
       }
-      if (!this.nodeState.has(name) && this.nodeState.size >= STICKY_MAX_NODE_RECORDS) {
+      if (!this.reserveMapSlot(this.nodeState, name, MAX_HISTORY_NODES)) {
         continue;
       }
       const state: StickyNodeState = {
@@ -3658,10 +3713,11 @@ export class StickyHealthController {
         continue;
       }
       const host: string | undefined = entry.host;
-      if (host === undefined || typeof host !== 'string' || host.length === 0) {
+      if (host === undefined || typeof host !== 'string' || host.length === 0 ||
+        host.length > MAX_STATE_KEY_LENGTH) {
         continue;
       }
-      if (!this.hostState.has(host) && this.hostState.size >= STICKY_MAX_HOST_RECORDS) {
+      if (!this.reserveMapSlot(this.hostState, host, MAX_HOST_STATE_ENTRIES)) {
         continue;
       }
       const state: StickyHostState = {
@@ -3674,17 +3730,15 @@ export class StickyHealthController {
       this.hostState.set(host, state);
     }
 
-    this.importTimestamps(parsed.abandoned, this.abandoned);
-    this.importTimestamps(parsed.quarantine, this.quarantine);
+    this.importTimestamps(parsed.abandoned, this.abandoned, nowSec, this.policy.abandonCooldownSec);
+    this.importTimestamps(parsed.quarantine, this.quarantine, nowSec, this.policy.quarantineSec);
 
-    const nowSec: number = this.now();
     const savedSwitch: number = this.safeTimestamp(parsed.lastSwitchAt);
     this.lastSwitchAt = savedSwitch >= 1 && savedSwitch <= nowSec ? savedSwitch : nowSec;
-    this.pruneNodeRecords(nowSec);
   }
 
   private importTimestamps(entries: Array<StickyPersistedTimestamp> | undefined,
-    target: Map<string, number>): void {
+    target: Map<string, number>, nowSec: number, windowSec: number): void {
     if (entries === undefined || !Array.isArray(entries)) {
       return;
     }
@@ -3693,14 +3747,15 @@ export class StickyHealthController {
         continue;
       }
       const name: string | undefined = entry.name;
-      if (name === undefined || typeof name !== 'string' || name.length === 0) {
+      if (name === undefined || typeof name !== 'string' || name.length === 0 ||
+        name.length > MAX_STATE_KEY_LENGTH) {
         continue;
       }
       const at: number = this.safeTimestamp(entry.at);
-      if (at <= 0) {
+      if (at <= 0 || at > nowSec || nowSec - at >= windowSec) {
         continue;
       }
-      if (!target.has(name) && target.size >= STICKY_MAX_NODE_RECORDS) {
+      if (!this.reserveMapSlot(target, name, MAX_HISTORY_NODES)) {
         continue;
       }
       target.set(name, at);
@@ -3722,7 +3777,7 @@ export class StickyHealthController {
         continue;
       }
       const name: string = raw.trim();
-      if (name.length === 0 || out.indexOf(name) >= 0) {
+      if (name.length === 0 || name.length > MAX_STATE_KEY_LENGTH || out.indexOf(name) >= 0) {
         continue;
       }
       out.push(name);
@@ -3791,8 +3846,7 @@ export class StickyHealthController {
   }
 
   isAbandoned(nodeName: string): boolean {
-    const stamp: number | undefined = this.abandoned.get(nodeName);
-    return stamp !== undefined && this.now() - stamp < this.policy.abandonCooldownSec;
+    return this.abandonedNow(nodeName);
   }
 
   // --------------------------------------------------------------------------
@@ -3820,6 +3874,11 @@ export class StickyHealthController {
       }
     }
     return out;
+  }
+
+  private historySampleLimit(): number {
+    if (!Number.isFinite(this.policy.historyMax)) { return 0; }
+    return Math.min(MAX_HISTORY_SAMPLES_PER_NODE, Math.max(0, Math.trunc(this.policy.historyMax)));
   }
 
   private lastProbeAt(nodeName: string): number {
@@ -3863,11 +3922,36 @@ export class StickyHealthController {
     if (meta !== undefined && meta.provider.length > 0) {
       return meta.provider;
     }
-    const parts: Array<string> = nodeName.split(NAME_DELIMITER);
-    if (parts.length >= 2 && parts[1].length > 0) {
-      return parts[1];
+    const first: number = nodeName.indexOf(NAME_DELIMITER);
+    if (first >= 0) {
+      const start: number = first + NAME_DELIMITER.length;
+      const next: number = nodeName.indexOf(NAME_DELIMITER, start);
+      const provider: string = next >= 0 ? nodeName.substring(start, next) : nodeName.substring(start);
+      if (provider.length > 0) {
+        return provider;
+      }
     }
     return 'unknown';
+  }
+
+  /** True when the node has at least one sample inside the rolling window. */
+  private hasRecentSample(nodeName: string): boolean {
+    const rows: Array<StickySample> | undefined = this.history.get(nodeName);
+    if (rows === undefined || rows.length === 0) {
+      return false;
+    }
+    const cutoff: number = this.now() - this.policy.windowSec;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].at >= cutoff) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private abandonedNow(nodeName: string): boolean {
+    const stamp: number | undefined = this.abandoned.get(nodeName);
+    return stamp !== undefined && this.now() - stamp < this.policy.abandonCooldownSec;
   }
 
   private baseDecision(action: string, delayMs: number): StickyTickDecision {
