@@ -74,6 +74,7 @@ import {
   PROBE_TIMEOUT_MS
 } from './ProxyConstants';
 import {
+  computeEffectiveConfigDigest,
   computePoolSignature,
   formatBatchRefreshSummary,
   isEmergencyFailoverReason,
@@ -81,8 +82,7 @@ import {
   isPortConflictError,
   resetRouteProjection,
   shouldAutoRecoverKernel,
-  shouldCloseConnectionsOnSwitch,
-  shouldDeferPoolChangedNotification
+  shouldCloseConnectionsOnSwitch
 } from './ProxyRecoveryPolicy';
 import {
   AutoScheduleSnapshot,
@@ -96,10 +96,10 @@ import {
 import { NetworkWatcher } from './NetworkWatcher';
 import {
   createDefaultAutomationConfig,
-  evaluateNetworkPolicy
+  evaluateNetworkPolicy,
+  UNKNOWN_WIFI_HOLD_LABEL
 } from './NetworkAutoRuleEngine';
-import { Subscriptions } from '../subscription/Subscriptions';
-import { BatchRefreshSummary } from '../subscription/Subscriptions';
+import { BatchRefreshSummary, Subscriptions, TimedRefreshControl } from '../subscription/Subscriptions';
 import { ParsedSubscriptionData } from '../subscription/SubscriptionLoader';
 import {
   AUTO_GROUP,
@@ -341,6 +341,8 @@ interface ActiveConfigResult {
   controllerPort: number;
   /** Signature of the real candidate pool baked into this config. */
   signature: string;
+  effectiveDigest: string;
+  poolVersion: number;
   /**
    * CHAINED fast-boot seed: the exact strict 2-hop landing chains the chain
    * composer just baked into the `自动容灾优选` group. Empty unless EVERY
@@ -2287,6 +2289,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private pendingNetworkEvaluation: Promise<AutomationDecision> | null = null;
   private trafficRequest: Promise<ProxyTraffic> | null = null;
   private manualOverrideNetworkKey: string = '';
+  private manualOverrideNetworkId: number = 0;
   private watcherStarted: boolean = false;
 
   // ---- sticky health (OpenWrt v3.1 mobile port) ----
@@ -2342,8 +2345,15 @@ export class ProxyManagerImpl implements IProxyManager {
   private lastTimedPoolRefreshAt: number = 0;
   /** Signature of the pool last written into the live kernel config. */
   private lastPoolSignature: string = '';
+  private appliedConfigDigest: string = '';
+  private downloadedPoolVersion: number = 0;
+  private appliedPoolVersion: number = 0;
+  private poolApplyRunning: boolean = false;
+  private poolRetryAfter: number = 0;
+  private foregroundCatchupPending: boolean = false;
   /** Single-flight guard for the silent timed pool refresh. */
   private timedRefreshRunning: boolean = false;
+  private timedRefreshStarted: Set<string> = new Set<string>();
   /** Re-entrancy guard: one sticky heartbeat at a time (P1-PROXY-5). */
   private stickyTickRunning: boolean = false;
   /** Candidate names currently registered with the sticky controller. */
@@ -2458,6 +2468,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private silentScreenCycleDoneAt: number = 0;
   /** Pending staggered post-boot warm-up timer id (-1 = none). */
   private postBootWarmupTimerId: number = -1;
+  private warmupGeneration: number = 0;
   /** Post-boot warm-up passes already run this boot cycle. */
   private postBootWarmupPass: number = 0;
   private postBootWarmupPassLimit: number = POST_BOOT_SILENT_WARMUP_MAX_PASSES;
@@ -2492,6 +2503,7 @@ export class ProxyManagerImpl implements IProxyManager {
   /** Snapshot ports captured before standby so teardown restores them. */
   private standbyPrevMixedPort: number = DEFAULT_MIXED_PORT;
   private standbyPrevControllerPort: number = DEFAULT_CONTROLLER_PORT;
+  private standbyBuildPreviousMode: ProxyMode | null = null;
 
   constructor(logger: ILogger | null) {
     this.logger = logger;
@@ -2608,6 +2620,8 @@ export class ProxyManagerImpl implements IProxyManager {
     this.poolTasksStopped = true;
     this.autoSelecting = false;
     this.pendingPoolChanged = false;
+    this.timedRefreshStarted.clear();
+    this.foregroundCatchupPending = false;
     this.clearNetworkTransition();
     this.snapshot.verifiedExitReady = false;
     const stopped: CoreOpResult = MihomoCore.stop();
@@ -2701,10 +2715,11 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /** One owner predicate for every operation that can race the live kernel. */
-  private isKernelLifecycleBusy(): boolean {
-    return this.routeWriting || isLifecycleKernelOwned(this.busy, this.autoSelecting,
-      this.replenishingPool, this.timedRefreshRunning, this.silentScreenRunning,
-      this.probeAdmissionRunning);
+  private isKernelLifecycleBusy(ownsPoolApply: boolean = false): boolean {
+    return this.routeWriting || (this.poolApplyRunning && !ownsPoolApply) ||
+      isLifecycleKernelOwned(this.busy, this.autoSelecting,
+        this.replenishingPool, this.timedRefreshRunning, this.silentScreenRunning,
+        this.probeAdmissionRunning);
   }
 
   /**
@@ -2744,12 +2759,24 @@ export class ProxyManagerImpl implements IProxyManager {
       });
       return;
     }
-    if (this.pendingPoolChanged) {
-      this.pendingPoolChanged = false;
-      this.logInfo('draining deferred pool-change notification');
-      this.notifyPoolChanged().catch((err: Object): void => {
+    if (this.stickyTickRunning || this.snapshot.networkTransitionPending ||
+      this.state !== ProxyRuntimeState.RUNNING) { return; }
+    // Complete any interrupted batch before applying its partial results.
+    if (this.foregroundCatchupPending && this.appForeground && !this.pendingPoolChanged &&
+      this.subs !== null && Date.now() - this.lastTimedPoolRefreshAt >= TIMED_POOL_REFRESH_MS) {
+      this.maybeStartTimedPoolRefresh(this.lifecycleGeneration);
+      return;
+    }
+    if (this.poolChangeDue()) {
+      this.applyPendingPoolChange().catch((err: Object): void => {
         this.logWarn('deferred pool-change notification failed: ' + this.errText(err));
       });
+      return;
+    }
+    if (this.foregroundCatchupPending && this.appForeground) {
+      this.foregroundCatchupPending = false;
+      this.schedulePostBootPoolReplenish(this.lifecycleGeneration);
+      this.schedulePostBootSilentWarmup(this.lifecycleGeneration);
     }
   }
 
@@ -2941,6 +2968,7 @@ export class ProxyManagerImpl implements IProxyManager {
         this.clearNetworkTransition();
         if (isManual && env.online && networkId > 0) {
           this.manualOverrideNetworkKey = env.networkKey;
+          this.manualOverrideNetworkId = networkId;
           this.approvedNetworkKey = env.networkKey;
           this.snapshot.approvedDirectNetworkId = networkId;
         }
@@ -2964,7 +2992,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   async restartIfRunning(): Promise<boolean> {
     if (this.poolTasksStopped) { return false; }
-    if (this.busy) {
+    if (this.isKernelLifecycleBusy()) {
       return false;
     }
     if (this.state !== ProxyRuntimeState.RUNNING) {
@@ -3039,7 +3067,7 @@ export class ProxyManagerImpl implements IProxyManager {
    * from the heartbeat), so manual entry points treat this as busy too.
    */
   isPoolMaintenanceRunning(): boolean {
-    return this.replenishingPool || this.timedRefreshRunning;
+    return this.replenishingPool || this.timedRefreshRunning || this.poolApplyRunning;
   }
 
   // --------------------------------------------------------------------------
@@ -3087,11 +3115,11 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     // A lifecycle transition (STARTING/STOPPING/ERROR) owns the kernel and
     // its ports: never shadow it with a probe kernel.
-    if (this.state !== ProxyRuntimeState.IDLE) {
+    if (!this.appForeground || this.state !== ProxyRuntimeState.IDLE) {
       return false;
     }
-    if (this.busy || this.autoSelecting || this.replenishingPool ||
-      this.timedRefreshRunning) {
+    if (this.busy || this.autoSelecting || this.isPoolMaintenanceRunning() || this.routeWriting ||
+      this.probeAdmissionRunning) {
       return false;
     }
     if (this.standbyProbeActive) {
@@ -3142,14 +3170,13 @@ export class ProxyManagerImpl implements IProxyManager {
     if (settings === null || this.subs === null) {
       return false;
     }
-    if (this.busy || this.state !== ProxyRuntimeState.IDLE) {
+    if (!this.appForeground || this.busy || this.state !== ProxyRuntimeState.IDLE) {
       return false;
     }
     const generation: number = ++this.standbyProbeGeneration;
     const prevMode: ProxyMode = this.mode;
-    const prevMixedPort: number = this.snapshot.mixedPort;
-    const prevControllerPort: number = this.snapshot.controllerPort;
-    let modeDirty: boolean = false;
+    this.standbyPrevMixedPort = this.snapshot.mixedPort;
+    this.standbyPrevControllerPort = this.snapshot.controllerPort;
     try {
       const load: CoreLoadResult | null = await this.ensureCoreLoadedAsync();
       if (this.standbyStartStale(generation)) {
@@ -3167,17 +3194,17 @@ export class ProxyManagerImpl implements IProxyManager {
       const targetMode: ProxyMode = resolveEffectiveProxyMode(snap.mode,
         snap.chainAdvanced.enabled, false, prevMode);
       let cfg: ActiveConfigResult | null = null;
+      this.standbyBuildPreviousMode = prevMode;
       this.mode = targetMode;
-      modeDirty = true;
       try {
-        cfg = await this.buildActiveConfig(false);
+        cfg = await this.buildActiveConfig(false, false, generation);
       } finally {
         // Only restore OUR temporary mode. A lifecycle op that preempted this
         // boot owns the runtime mode now — never clobber it back to DIRECT.
         if (generation === this.standbyProbeGeneration) {
           this.mode = prevMode;
+          this.standbyBuildPreviousMode = null;
         }
-        modeDirty = false;
       }
       if (this.standbyStartStale(generation)) {
         // A lifecycle op / teardown now owns the kernel and snapshot: it also
@@ -3190,8 +3217,6 @@ export class ProxyManagerImpl implements IProxyManager {
         this.logWarn('standby probe kernel: config build failed: ' + reason);
         return false;
       }
-      this.standbyPrevMixedPort = prevMixedPort;
-      this.standbyPrevControllerPort = prevControllerPort;
       this.snapshot.mixedPort = cfg.mixedPort;
       this.snapshot.controllerPort = cfg.controllerPort;
       this.standbyProbeMode = targetMode;
@@ -3288,9 +3313,6 @@ export class ProxyManagerImpl implements IProxyManager {
       // it, that op owns the kernel, the ports and the runtime mode now.
       if (generation === this.standbyProbeGeneration &&
         this.state === ProxyRuntimeState.IDLE && !this.busy) {
-        if (modeDirty) {
-          this.mode = prevMode;
-        }
         await MihomoCore.stopAsync();
         if (this.standbyStartStale(generation)) { return false; }
         this.standbyProbeActive = false;
@@ -3302,7 +3324,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** True once a teardown / lifecycle op invalidated this standby boot. */
   private standbyStartStale(generation: number): boolean {
-    return generation !== this.standbyProbeGeneration ||
+    return !this.appForeground || generation !== this.standbyProbeGeneration ||
       this.state !== ProxyRuntimeState.IDLE || this.busy;
   }
 
@@ -3326,6 +3348,10 @@ export class ProxyManagerImpl implements IProxyManager {
     this.standbyProbeActive = false;
     this.standbyProbeMode = ProxyMode.DIRECT;
     this.standbyLastProbeAt = 0;
+    if (this.standbyBuildPreviousMode !== null) {
+      if (this.state === ProxyRuntimeState.IDLE) { this.mode = this.standbyBuildPreviousMode; }
+      this.standbyBuildPreviousMode = null;
+    }
     if (this.state === ProxyRuntimeState.RUNNING) {
       // A real tunnel owns the kernel and the live chain pool: leave both.
       return;
@@ -3435,7 +3461,7 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     // restartIfRunning() refuses while another lifecycle op owns the kernel
     // (e.g. the subscription auto-update reload): never tear that one down.
-    if (this.busy) {
+    if (this.isKernelLifecycleBusy()) {
       return true;
     }
     // Serialize the failure cleanup: no new lifecycle op may start between
@@ -4093,7 +4119,6 @@ export class ProxyManagerImpl implements IProxyManager {
         this.logWarn('preferred rebuild: hot reload rejected; falling back to a verified restart');
         return this.restartLiveConfigForSelection('正在重建链式候选池…');
       }
-      this.lastPoolSignature = cfg.signature;
       const members: Array<string> = filterLandingChainCandidates(
         await this.fetchGroupMembers(GROUP_FALLBACK));
       if (members.length > 0) {
@@ -4298,9 +4323,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // caller ever reaches this method, so a cache hit is only used while the
     // chain is still a real pool member. Reaching this method therefore means
     // the chain must be (re)minted.
-    if (this.busy || this.autoSelecting || this.replenishingPool ||
-      this.timedRefreshRunning || this.probeAdmissionRunning ||
-      this.silentScreenRunning || this.isNetworkOffline()) {
+    if (this.isKernelLifecycleBusy() || this.isNetworkOffline()) {
       return '';
     }
     this.probeAdmissionRunning = true;
@@ -4335,7 +4358,6 @@ export class ProxyManagerImpl implements IProxyManager {
         this.state !== ProxyRuntimeState.RUNNING) {
         return '';
       }
-      this.lastPoolSignature = cfg.signature;
       const members: Array<string> = filterLandingChainCandidates(
         await this.fetchGroupMembers(GROUP_FALLBACK));
       if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING) { return ''; }
@@ -4406,7 +4428,7 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     if (!enabled) {
       this.clearPostBootSilentWarmup();
-    } else if ((!wasEnabled || previousTarget !== this.autoSilentScreenMinAlive) &&
+    } else if (this.appForeground && (!wasEnabled || previousTarget !== this.autoSilentScreenMinAlive) &&
       this.state === ProxyRuntimeState.RUNNING) {
       this.schedulePostBootSilentWarmup(this.lifecycleGeneration);
     }
@@ -4479,7 +4501,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /**
    * ONE automatic DIRECT (直连) pre-warm batch: at most two low-traffic 204
-   * probes (one while backgrounded), chasing `targetAlive` confirmed-alive
+   * probes, chasing `targetAlive` confirmed-alive
    * nodes. The caller paces the batches (AppCoordinator: ≤2 nodes every
    * ~1.5 s, bounded rounds) and refreshes the UI after each one.
    *
@@ -4541,7 +4563,7 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private async maybeRunSilentPoolScreen(source: string,
     manual: boolean = false, targetAlive?: number): Promise<number> {
-    if (this.poolTasksStopped || (!this.autoSilentScreenEnabled && !manual)) {
+    if (!this.appForeground || this.poolTasksStopped || (!this.autoSilentScreenEnabled && !manual)) {
       return 0;
     }
     const target: number = this.resolveSilentScreenTarget(targetAlive);
@@ -4550,9 +4572,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (!canProbeInCurrentState(this.state, this.standbyProbeActive)) {
       return 0;
     }
-    if (this.busy || this.autoSelecting || this.replenishingPool ||
-      this.timedRefreshRunning || this.silentScreenRunning ||
-      this.probeAdmissionRunning) {
+    if (this.isKernelLifecycleBusy()) {
       return 0;
     }
     if (shouldSkipSilentScreenForOffline(this.isNetworkOffline(),
@@ -4606,7 +4626,7 @@ export class ProxyManagerImpl implements IProxyManager {
   /**
    * CHAINED silent screening pass: refresh the live chain pool, top it up
    * when confirmed-dead slots can be replaced, then probe the newest/unprobed
-   * chains at ≤2 concurrency (1 in background).
+   * chains at ≤2 concurrency while visible.
    */
   private async silentScreenChainedPass(generation: number,
     targetAlive?: number): Promise<number> {
@@ -4691,7 +4711,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /**
    * STANDARD silent screening pass: probe unprobed/stale loaded nodes at ≤2
-   * concurrency (1 in background) until the alive floor is restored or every
+   * concurrency until the alive floor is restored or every
    * candidate of the cycle has been probed.
    */
   private async silentScreenStandardPass(generation: number,
@@ -4729,7 +4749,7 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     const context: string = this.poolProbeContext();
     const revision: number = this.selectionRevision;
-    const current = (): boolean => generation === this.lifecycleGeneration && !this.poolTasksStopped &&
+    const current = (): boolean => this.appForeground && generation === this.lifecycleGeneration && !this.poolTasksStopped &&
       context === this.poolProbeContext() && revision === this.selectionRevision &&
       canProbeInCurrentState(this.state, this.standbyProbeActive) && !this.autoSelecting && !this.routeWriting;
     const targets: Array<string> = candidates.filter((name: string): boolean => name !== this.snapshot.activeNode);
@@ -4886,11 +4906,12 @@ export class ProxyManagerImpl implements IProxyManager {
       newlyAddedChains: [],
       aliveBefore: 0
     };
-    if (this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.CHAINED) {
+    if (!this.appForeground || this.poolTasksStopped || this.snapshot.networkTransitionPending ||
+      this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.CHAINED) {
       return empty;
     }
-    if (this.replenishingPool || this.busy || this.autoSelecting ||
-      this.timedRefreshRunning) {
+    if (this.isPoolMaintenanceRunning() || this.busy || this.autoSelecting ||
+      this.routeWriting || this.probeAdmissionRunning) {
       return empty;
     }
     const settings: ProxySettingsStore | null = this.settings;
@@ -4904,8 +4925,9 @@ export class ProxyManagerImpl implements IProxyManager {
     const generation: number = this.lifecycleGeneration;
     const tap: number = this.manualSelectionRevision;
     const epoch: number = this.networkHandoffEpoch;
-    const current = (): boolean => generation === this.lifecycleGeneration && tap === this.manualSelectionRevision &&
-      epoch === this.networkHandoffEpoch && this.state === ProxyRuntimeState.RUNNING && !this.poolTasksStopped;
+    const current = (): boolean => this.appForeground && generation === this.lifecycleGeneration &&
+      tap === this.manualSelectionRevision && epoch === this.networkHandoffEpoch &&
+      this.state === ProxyRuntimeState.RUNNING && !this.poolTasksStopped;
     try {
       const health: ChainedPoolHealth | null = await this.inspectChainedPoolHealth();
       if (!current() || health === null) {
@@ -5305,21 +5327,8 @@ export class ProxyManagerImpl implements IProxyManager {
       // FAIL CLOSED: never keep routing through providers the user disabled.
       this.lastError = emptyError;
       this.snapshot.lastError = emptyError;
-      if (this.state === ProxyRuntimeState.RUNNING && !this.busy && !this.autoSelecting) {
-        // startCore() rebuilds the pool and refuses to boot chained with zero
-        // enabled providers; restartIfRunning() stops the old kernel first, so
-        // no connection can keep escaping through the now-disabled airports.
-        await this.restartIfRunning();
-        return;
-      }
       if (this.state === ProxyRuntimeState.RUNNING) {
-        // FAIL-CLOSED DEFERRAL: the kernel is still routing through providers
-        // the user just disabled. Remember the change and drain it from the
-        // owning op's `finally`; without the pending flag the reload was
-        // silently dropped until some unrelated lifecycle op ran.
-        this.pendingPoolChanged = true;
-        this.logWarn('chained pool disabled entirely while busy; live kernel reload deferred');
-        this.schedulePendingLifecycleDrain();
+        await this.notifyPoolChanged();
       }
       this.publish(this.state);
       return;
@@ -5379,7 +5388,8 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.manualOverrideNetworkKey.length > 0) {
       try {
         const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
-        live.suppressedByManualOverride = this.manualOverrideNetworkKey === env.networkKey;
+        live.suppressedByManualOverride = this.manualOverrideNetworkKey === env.networkKey &&
+          this.manualOverrideNetworkId === NetworkWatcher.currentNetId();
       } catch (err) {
         // Keep the stored verdict when the environment cannot be read.
       }
@@ -5415,51 +5425,82 @@ export class ProxyManagerImpl implements IProxyManager {
     return snap.automation;
   }
 
-  /**
-   * Subscription pool changed (provider added / deleted / refreshed).
-   *
-   * The live mihomo config embeds the pooled proxy list at start time, so a
-   * pool edit is invisible to the kernel until it reloads. When the proxy is
-   * RUNNING and idle, restart cleanly so the new airports join the pool (and
-   * the sticky topology) immediately; otherwise the change is simply picked
-   * up by the next enable()/restart.
-   */
+  /** Explicit pool edits must also take effect if the controller rejects hot reload. */
   async notifyPoolChanged(): Promise<void> {
-    if (this.state !== ProxyRuntimeState.RUNNING) {
-      // A standby PROBE kernel embeds the OLD pool. Drop it so the next probe
-      // trigger rebuilds from the fresh subscriptions instead of measuring
-      // rows that no longer exist.
-      if (this.standbyProbeActive) {
+    if (this.poolTasksStopped) { return; }
+    this.downloadedPoolVersion++;
+    if (this.state === ProxyRuntimeState.IDLE) {
+      if (this.standbyProbeActive || this.standbyProbeStartPromise !== null) {
         this.stopStandbyProbeKernel();
       }
       return;
     }
-    if (shouldDeferPoolChangedNotification(this.busy, this.autoSelecting,
-      this.replenishingPool, this.timedRefreshRunning)) {
-      // P1-11: do NOT silently drop the change. Remember it and drain it once
-      // the owning op releases the kernel, so a disabled provider stops
-      // routing immediately instead of waiting for the next manual enable.
-      // The silent timed refresh is an owner too: restarting the kernel while
-      // it is mid-build/mid-hot-reload gives the config two concurrent writers.
-      this.pendingPoolChanged = true;
-      this.logInfo('pool changed while busy; deferring live restart until the op finishes');
-      return;
+    this.pendingPoolChanged = true;
+    if (this.isKernelLifecycleBusy()) { return; }
+    await this.applyPendingPoolChange();
+  }
+
+  private poolChangeDue(): boolean {
+    return this.pendingPoolChanged || (this.appForeground && this.hotReloadSupported &&
+      this.downloadedPoolVersion > this.appliedPoolVersion && Date.now() >= this.poolRetryAfter);
+  }
+
+  private recordAppliedConfig(cfg: ActiveConfigResult): void {
+    this.lastPoolSignature = cfg.signature;
+    this.appliedConfigDigest = cfg.effectiveDigest;
+    this.appliedPoolVersion = cfg.poolVersion;
+    this.poolRetryAfter = 0;
+    if (cfg.poolVersion === this.downloadedPoolVersion) { this.pendingPoolChanged = false; }
+  }
+
+  /** Rebuild from the newest local data only after selection and network policy settle. */
+  private async applyPendingPoolChange(): Promise<void> {
+    if (this.poolTasksStopped || this.stickyTickRunning || this.state !== ProxyRuntimeState.RUNNING ||
+      this.snapshot.networkTransitionPending || this.isKernelLifecycleBusy() || !this.poolChangeDue()) { return; }
+    const version: number = this.downloadedPoolVersion;
+    const explicit: boolean = this.pendingPoolChanged;
+    const generation: number = this.lifecycleGeneration;
+    const epoch: number = this.networkHandoffEpoch;
+    const tap: number = this.manualSelectionRevision;
+    const current = (): boolean => version === this.downloadedPoolVersion && generation === this.lifecycleGeneration &&
+      epoch === this.networkHandoffEpoch && tap === this.manualSelectionRevision &&
+      this.state === ProxyRuntimeState.RUNNING && !this.poolTasksStopped && !this.snapshot.networkTransitionPending &&
+      (explicit || this.appForeground) && !this.isKernelLifecycleBusy(true);
+    if (this.mode === ProxyMode.CHAINED) {
+      const nodes: Array<ProxyNode> = this.getLoadedNodes();
+      if (nodes.length > 0 && computePoolSignature(nodes) === this.lastPoolSignature) {
+        this.appliedPoolVersion = version;
+        this.pendingPoolChanged = false;
+        if (this.foregroundCatchupPending) { this.schedulePendingLifecycleDrain(); }
+        return;
+      }
+      // Explicit provider removal must rebuild the whole chained topology, even for an empty pool.
+      if (explicit) {
+        await this.restartIfRunning();
+        return;
+      }
     }
-    this.pendingPoolChanged = false;
-    // P2-PROXY-13 / P2-APP-5: a zero-diff notification (provider metadata
-    // touched, identical candidate pool) must NOT restart a healthy kernel.
-    const signature: string = computePoolSignature(this.getLoadedNodes());
-    if (signature === this.lastPoolSignature) {
-      this.logInfo('pool changed notification ignored: candidate pool unchanged');
-      return;
+    this.poolApplyRunning = true;
+    try {
+      const cfg: ActiveConfigResult = await this.buildActiveConfig(false, true);
+      if (!current()) { return; }
+      if (cfg.ok && cfg.effectiveDigest === this.appliedConfigDigest) {
+        this.recordAppliedConfig(cfg);
+        return;
+      }
+      if (cfg.ok && await this.hotReloadConfig(cfg, !explicit)) { return; }
+    } catch (err) {
+      this.logWarn('pool config update failed: ' + this.errText(err));
+    } finally {
+      this.poolApplyRunning = false;
+      this.schedulePendingLifecycleDrain();
     }
-    this.logInfo('subscription pool changed; restarting live kernel to refresh the proxy pool');
-    const restarted: boolean = await this.restartIfRunning();
-    // Only claim the new signature when the kernel actually took it. A
-    // failed restart leaves the OLD config live, so the next notification
-    // must still see a difference and retry.
-    if (restarted) {
-      this.lastPoolSignature = signature;
+    if (!current()) { return; }
+    if (explicit) {
+      await this.restartIfRunning();
+    } else {
+      // Keep the verified route. A later heartbeat can retry without another download.
+      this.poolRetryAfter = Date.now() + HOT_RELOAD_FAILURE_COOLDOWN_MS;
     }
   }
 
@@ -5759,9 +5800,13 @@ export class ProxyManagerImpl implements IProxyManager {
    * (`failClosedChained`): a user who requested chained routing must never be
    * silently downgraded to an unchained airport IP.
    */
-  private async buildActiveConfig(applyModeFromSettings: boolean, candidate: boolean = false): Promise<ActiveConfigResult> {
+  private async buildActiveConfig(applyModeFromSettings: boolean, candidate: boolean = false,
+    standbyGeneration: number = -1): Promise<ActiveConfigResult> {
     const candidateRevision: number = this.selectionRevision;
     const buildGeneration: number = this.lifecycleGeneration;
+    const poolVersion: number = this.downloadedPoolVersion;
+    const canceled = (): boolean => this.poolTasksStopped || buildGeneration !== this.lifecycleGeneration ||
+      (standbyGeneration >= 0 && this.standbyStartStale(standbyGeneration));
     // Numeric-only sub-phase timing (iter38b): the boot log splits `config`
     // into inputs / chain / yaml / write so the remaining duplicate reads and
     // the real ConfigBuilder cost are visible without any PII.
@@ -5775,6 +5820,8 @@ export class ProxyManagerImpl implements IProxyManager {
         mixedPort: DEFAULT_MIXED_PORT,
         controllerPort: DEFAULT_CONTROLLER_PORT,
         signature: '',
+        effectiveDigest: '',
+        poolVersion: poolVersion,
         preseededFallbackChains: [],
         timing: timing
       };
@@ -5797,6 +5844,7 @@ export class ProxyManagerImpl implements IProxyManager {
     } else {
       snap = await settings.loadAll();
     }
+    if (canceled()) { return fail('config build canceled'); }
     // P1-UI-20: the user's chain policy (fail threshold / switch cooldown)
     // must actually reach the sticky controller on every config build.
     const effectiveMode: ProxyMode = resolveEffectiveProxyMode(snap.mode, snap.chainAdvanced.enabled,
@@ -5808,7 +5856,7 @@ export class ProxyManagerImpl implements IProxyManager {
       this.mode = effectiveMode;
       if (snap.chainAdvanced.enabled && snap.mode !== ProxyMode.CHAINED) {
         await settings.saveMode(ProxyMode.CHAINED);
-        if (this.poolTasksStopped || buildGeneration !== this.lifecycleGeneration) { return fail('config build canceled'); }
+        if (canceled()) { return fail('config build canceled'); }
       }
     }
     let data: ParsedSubscriptionData | null = null;
@@ -5831,7 +5879,7 @@ export class ProxyManagerImpl implements IProxyManager {
         return fail('no local nodes; refresh a subscription first');
       }
     }
-    if (this.poolTasksStopped || buildGeneration !== this.lifecycleGeneration) { return fail('config build canceled'); }
+    if (canceled()) { return fail('config build canceled'); }
     if (!candidate) { this.restoreValidatedPool(data.proxies, this.mode); }
     // Phase 1D chain injection (optional): resolve transit/landing YAML.
     //
@@ -5855,6 +5903,7 @@ export class ProxyManagerImpl implements IProxyManager {
       }
     }
     timing.chainMs = Date.now() - chainStartedAt;
+    if (canceled()) { return fail('config build canceled'); }
     if (this.mode === ProxyMode.CHAINED && !isUsableChainInjection(chain)) {
       // FAIL CLOSED: never downgrade an enabled chained exit to plain 1-hop
       // airport nodes (that would expose the airport IP instead of the US
@@ -5881,7 +5930,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const yamlStartedAt: number = Date.now();
     const yaml: string = ConfigBuilder.buildMihomoConfig(input);
     timing.yamlMs = Date.now() - yamlStartedAt;
-    if (this.poolTasksStopped || buildGeneration !== this.lifecycleGeneration) { return fail('config build canceled'); }
+    if (canceled()) { return fail('config build canceled'); }
     const configPath: string = this.filesDir + ACTIVE_CONFIG_FILENAME;
     // Atomic replace: write the sibling .tmp file, close it, then rename over
     // the live config. A crash/freeze mid-write can therefore never leave a
@@ -5918,13 +5967,16 @@ export class ProxyManagerImpl implements IProxyManager {
       this.mode === ProxyMode.CHAINED
       ? extractPreseededFallbackChains(chain.extraGroupsYaml, chain.primaryExitGroupName)
       : [];
+    const signature: string = computePoolSignature(data.proxies);
     const result: ActiveConfigResult = {
       ok: true,
       configPath: configPath,
       exitGroup: chain !== null ? chain.primaryExitGroupName : 'Muse · 出口',
       mixedPort: snap.mixedPort,
       controllerPort: snap.controllerPort,
-      signature: computePoolSignature(data.proxies),
+      signature: signature,
+      effectiveDigest: this.mode === ProxyMode.STANDARD ? computeEffectiveConfigDigest(yaml) : signature,
+      poolVersion: poolVersion,
       preseededFallbackChains: preseededFallbackChains,
       timing: timing
     };
@@ -6028,6 +6080,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // the sticky heartbeat fired the timed refresh ~20 s after boot and its
     // kernel restart tore down a perfectly healthy proxy.
     this.lastTimedPoolRefreshAt = Date.now();
+    this.timedRefreshStarted.clear();
     // ASYNC SINGLE-FLIGHT LOAD (iter38b): the dlopen runs on a native worker
     // thread and is shared with any preload already in flight, so boot never
     // blocks the ArkUI main JS thread and never double-loads the kernel.
@@ -6051,7 +6104,6 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     const configPath: string = cfg.configPath;
     const exitGroup: string = cfg.exitGroup;
-    this.lastPoolSignature = cfg.signature;
     this.snapshot.state = ProxyRuntimeState.STARTING;
     this.snapshot.mode = this.mode;
     this.snapshot.activeGroup = exitGroup;
@@ -6292,6 +6344,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return { ok: false, error: 'start canceled' };
     }
     if (verified) {
+      this.recordAppliedConfig(cfg);
       // Immediate gate-open marker, right BEFORE the fail-closed state
       // transition the next publish carries to snapshot listeners. Guarded so
       // a pipelined boot logs only its FIRST (fast-gate) open.
@@ -6308,7 +6361,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (this.snapshot.networkTransitionPending === true) { this.pendingAutomationEval = true; }
       this.snapshot.gateReason = '';
       this.clearSelectionErrors();
-      if (!fastGate) {
+      if (!fastGate && this.appForeground) {
         // The gate is OPEN: boot waves may have confirmed dead pool slots.
         // Self-heal them in the background without touching boot latency.
         // (The pipelined path schedules the SAME check from its background
@@ -6348,13 +6401,13 @@ export class ProxyManagerImpl implements IProxyManager {
    * for a kernel that no longer exists.
    */
   private schedulePostBootPoolReplenish(generation: number): void {
-    if (this.mode !== ProxyMode.CHAINED) {
+    if (!this.appForeground || this.mode !== ProxyMode.CHAINED) {
       return;
     }
     this.clearPostBootPoolReplenish();
     this.postBootReplenishTimerId = setTimeout((): void => {
       this.postBootReplenishTimerId = -1;
-      if (generation !== this.lifecycleGeneration ||
+      if (!this.appForeground || generation !== this.lifecycleGeneration ||
         this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.CHAINED) {
         return;
       }
@@ -6379,7 +6432,7 @@ export class ProxyManagerImpl implements IProxyManager {
    * proven, which routinely leaves the rest of the pool unprobed. Once the
    * gate is open and the first page load has its TLS handshake, a few
    * low-concurrency 204 passes fill missing pool measurements (≤2 probes per
-   * pass, one in background, 2.5 s apart). The bounded budget includes retry
+   * pass, 2.5 s apart). The bounded budget includes retry
    * headroom for the missing nodes, and stops at the alive floor or exhaustion.
    */
   private schedulePostBootSilentWarmup(generation: number): void {
@@ -6407,14 +6460,16 @@ export class ProxyManagerImpl implements IProxyManager {
       this.state !== ProxyRuntimeState.RUNNING) {
       return;
     }
+    const warmup: number = this.warmupGeneration;
     this.postBootWarmupTimerId = setTimeout((): void => {
+      if (warmup !== this.warmupGeneration) { return; }
       this.postBootWarmupTimerId = -1;
       if (this.poolTasksStopped || generation !== this.lifecycleGeneration ||
         this.state !== ProxyRuntimeState.RUNNING) {
         return;
       }
       this.maybeRunSilentPoolScreen('post-boot').then((probes: number): void => {
-        if (!this.autoSilentScreenEnabled || generation !== this.lifecycleGeneration ||
+        if (warmup !== this.warmupGeneration || !this.autoSilentScreenEnabled || generation !== this.lifecycleGeneration ||
           this.state !== ProxyRuntimeState.RUNNING) {
           return;
         }
@@ -6436,6 +6491,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Cancel a pending staggered warm-up (disable / restart / teardown). */
   private clearPostBootSilentWarmup(): void {
+    this.warmupGeneration++;
     if (this.postBootWarmupTimerId !== -1) {
       clearTimeout(this.postBootWarmupTimerId);
       this.postBootWarmupTimerId = -1;
@@ -6615,8 +6671,10 @@ export class ProxyManagerImpl implements IProxyManager {
     this.lastBootSlot0Hit = selected === remembered;
     this.bootPlanCache = null;
     this.persistStickyState(true);
-    this.schedulePostBootPoolReplenish(generation);
-    this.schedulePostBootSilentWarmup(generation);
+    if (this.appForeground) {
+      this.schedulePostBootPoolReplenish(generation);
+      this.schedulePostBootSilentWarmup(generation);
+    }
     return true;
   }
 
@@ -7740,7 +7798,19 @@ export class ProxyManagerImpl implements IProxyManager {
       return;
     }
     this.appForeground = foreground;
-    if (!foreground) { this.persistValidatedPool(); }
+    if (!foreground) {
+      this.foregroundCatchupPending = false;
+      this.clearPostBootPoolReplenish();
+      this.clearPostBootSilentWarmup();
+      if (this.state === ProxyRuntimeState.IDLE &&
+        (this.standbyProbeActive || this.standbyProbeStartPromise !== null)) {
+        this.stopStandbyProbeKernel();
+      }
+      this.persistValidatedPool();
+    } else if (!this.poolTasksStopped && this.state === ProxyRuntimeState.RUNNING) {
+      this.foregroundCatchupPending = true;
+      this.schedulePendingLifecycleDrain();
+    }
     if (!this.stickyHeartbeatActive) {
       return;
     }
@@ -7765,8 +7835,7 @@ export class ProxyManagerImpl implements IProxyManager {
    * attributed to the exit/transit hop and never poisons the shared front-host
    * EWMA of a healthy airport.
    *
-   * Healthy ticks advance at most eight reserve candidates per minute,
-   * at concurrency four. Background ticks probe one reserve candidate.
+   * Healthy foreground ticks also maintain the reserve pool.
    * Manual operations preempt remaining queued probes.
    */
   private async stickyTick(): Promise<void> {
@@ -7818,7 +7887,7 @@ export class ProxyManagerImpl implements IProxyManager {
         proactiveSwitched = await this.patrolLatency(liveLeaf, probeFn, unchanged);
         if (!current() || (!proactiveSwitched && !unchanged())) { return; }
       }
-      if (healthy && !decision.switched && !proactiveSwitched) {
+      if (this.appForeground && healthy && !decision.switched && !proactiveSwitched) {
         await this.maintainValidatedPool(generation);
         if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING) { return; }
       }
@@ -7828,7 +7897,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // It runs AFTER this tick's active/failover probes (never concurrently)
       // and is skipped on a switch tick so the fresh route can settle; the
       // pass's own floor check makes a healthy full pool a no-op.
-      if (!decision.switched && !proactiveSwitched) {
+      if (this.appForeground && !decision.switched && !proactiveSwitched) {
         await this.maybeRunSilentPoolScreen('sticky-tick');
         if (generation !== this.lifecycleGeneration ||
           this.state !== ProxyRuntimeState.RUNNING) {
@@ -7838,11 +7907,11 @@ export class ProxyManagerImpl implements IProxyManager {
       this.persistStickyState(decision.switched || proactiveSwitched);
     } finally {
       this.stickyTickRunning = false;
-      // P2-PROXY-18: the timed pool refresh is attempted on EVERY tick —
-      // including failing/exhausted ones — so a long outage cannot postpone
-      // the 30-minute provider refresh indefinitely. Its own single-flight
-      // guard + due check keep it a no-op otherwise.
-      this.maybeStartTimedPoolRefresh(generation);
+      if (this.foregroundCatchupPending || this.poolChangeDue()) {
+        this.schedulePendingLifecycleDrain();
+      } else if (this.appForeground) {
+        this.maybeStartTimedPoolRefresh(generation);
+      }
     }
   }
 
@@ -8203,110 +8272,46 @@ export class ProxyManagerImpl implements IProxyManager {
    * heartbeat never awaits network fetches or a kernel reload.
    */
   private maybeStartTimedPoolRefresh(generation: number): void {
-    if (this.poolTasksStopped || generation !== this.lifecycleGeneration ||
-      this.state !== ProxyRuntimeState.RUNNING || this.timedRefreshRunning ||
-      this.subs === null || this.busy || this.autoSelecting || this.replenishingPool) {
-      return;
-    }
+    if (!this.appForeground || this.poolTasksStopped || generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING || this.subs === null || this.snapshot.networkTransitionPending ||
+      this.isKernelLifecycleBusy()) { return; }
     const now: number = Date.now();
-    if (now - this.lastTimedPoolRefreshAt < TIMED_POOL_REFRESH_MS) {
-      return;
-    }
+    if (now - this.lastTimedPoolRefreshAt < TIMED_POOL_REFRESH_MS) { return; }
     this.lastTimedPoolRefreshAt = now;
     this.silentTimedPoolRefresh(generation).catch((err: Object): void => {
       this.logWarn('silent pool refresh failed: ' + this.errText(err));
     });
   }
 
-  /**
-   * Silent low-load refresh of every due subscription, followed by a
-   * signature comparison of the real candidate pool:
-   *  - unchanged  -> ZERO reload (no disconnect, no kernel churn);
-   *  - changed    -> Mihomo hot-reload (`PUT /configs?force=false`) so live
-   *                  connections survive;
-   *  - hot reload rejected -> ZERO restart: a healthy running kernel is never
-   *                  torn down for a background pool refresh. The rebuilt
-   *                  config stays on disk and is picked up on the next start.
-   */
+  /** A completed download survives a tap or handoff. Only a verified commit consumes it. */
   private async silentTimedPoolRefresh(generation: number): Promise<void> {
-    if (this.poolTasksStopped || generation !== this.lifecycleGeneration ||
-      this.state !== ProxyRuntimeState.RUNNING) {
-      return;
-    }
     const subs: Subscriptions | null = this.subs;
-    if (subs === null) {
-      return;
-    }
+    if (!this.appForeground || this.poolTasksStopped || generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING || subs === null || this.snapshot.networkTransitionPending ||
+      this.isKernelLifecycleBusy()) { return; }
     this.timedRefreshRunning = true;
-    const tap: number = this.manualSelectionRevision;
-    const epoch: number = this.networkHandoffEpoch;
-    const current = (): boolean => generation === this.lifecycleGeneration && tap === this.manualSelectionRevision &&
-      epoch === this.networkHandoffEpoch && this.state === ProxyRuntimeState.RUNNING && !this.poolTasksStopped;
+    let paused: boolean = false;
+    const timed: TimedRefreshControl = {
+      started: this.timedRefreshStarted,
+      canFetch: (): boolean => {
+        if (this.poolTasksStopped || generation !== this.lifecycleGeneration) { return false; }
+        if (!this.appForeground) { paused = true; }
+        return !paused;
+      }
+    };
     try {
-      const signatureBefore: string = this.lastPoolSignature.length > 0
-        ? this.lastPoolSignature
-        : computePoolSignature(this.getLoadedNodes());
-      const summary: BatchRefreshSummary =
-        await subs.refreshAllSubscriptions(TIMED_REFRESH_CONCURRENCY);
-      if (summary.succeeded <= 0) {
-        return;
+      const summary: BatchRefreshSummary = await subs.refreshAllSubscriptions(TIMED_REFRESH_CONCURRENCY, timed);
+      if (summary.succeeded > 0 && !this.poolTasksStopped) {
+        this.downloadedPoolVersion++;
+        this.poolRetryAfter = 0;
       }
-      if (!current()) {
-        return;
-      }
-      const nodes: Array<ProxyNode> = this.getLoadedNodes();
-      const signatureAfter: string = computePoolSignature(nodes);
-      if (signatureAfter === signatureBefore) {
-        this.logInfo('timed pool refresh: provider data refreshed, candidate pool unchanged (no reload)');
-        return;
-      }
-      // A tap supersedes the preparation phase, including a slow provider fetch.
-      if (this.busy || this.autoSelecting || this.replenishingPool ||
-        this.probeAdmissionRunning) {
-        this.logInfo('timed pool refresh: kernel busy; deferring the reload');
-        return;
-      }
-      // Real pool change: rebuild + atomically rewrite the config so the hot
-      // reload actually sees the new nodes (startCore() is not re-run here).
-      const cfg: ActiveConfigResult = await this.buildActiveConfig(false, true);
-      if (!cfg.ok) {
-        this.logWarn('timed pool refresh: config rebuild failed: ' +
-          (cfg.error !== undefined ? cfg.error : 'unknown'));
-        return;
-      }
-      if (!current()) {
-        return;
-      }
-      // Re-check AFTER the awaited build: a manual op that arrived mid-build
-      // must win — abort before the reload re-asserts the old leaf over it.
-      if (this.busy || this.autoSelecting || this.replenishingPool ||
-        this.probeAdmissionRunning) {
-        this.logInfo('timed pool refresh: kernel became busy during rebuild; deferring the reload');
-        return;
-      }
-      // Apply without dropping live connections.
-      const reloaded: boolean = await this.hotReloadConfig(cfg, true);
-      if (!current()) {
-        return;
-      }
-      if (reloaded) {
-        this.lastPoolSignature = cfg.signature;
-        this.logInfo('timed pool refresh: candidate pool changed; kernel hot-reloaded');
-        return;
-      }
-      // Hot reload rejected: NEVER restart a healthy, running kernel for a
-      // background pool refresh. Restarting here caused a 20 s-after-startup
-      // teardown of a perfectly good proxy (Defect A). The rebuilt config is
-      // already written to disk and will be used on the next start; the live
-      // kernel keeps serving existing and new connections (zero disconnect).
-      this.logInfo('timed pool refresh: candidate not committed');
-      return;
     } finally {
+      if (paused && generation === this.lifecycleGeneration && !this.poolTasksStopped) {
+        this.lastTimedPoolRefreshAt = 0;
+      } else {
+        this.timedRefreshStarted.clear();
+      }
       this.timedRefreshRunning = false;
-      // A pool-change notification that arrived during the refresh was
-      // deferred (the refresh owns the config build/hot reload). Drain it now
-      // that the kernel is free, so a disabled/added provider is applied
-      // immediately instead of on some later, unrelated lifecycle op.
       this.schedulePendingLifecycleDrain();
     }
   }
@@ -8395,7 +8400,10 @@ export class ProxyManagerImpl implements IProxyManager {
       this.applyChainPolicy(snap.chainAdvanced);
       this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec, snap.autoSwitchEnabled);
       this.restoreValidatedPool(nodes, this.mode);
-      this.lastPoolSignature = cfg.signature;
+      if (this.mode === ProxyMode.STANDARD && cfg.signature !== this.lastPoolSignature) {
+        this.applyStickyTopology(this.standardProbePool());
+      }
+      this.recordAppliedConfig(cfg);
       if (leaf !== old) { this.recordMeasuredDelay(leaf, leafDelay); }
       this.updateActiveSnapshot(leaf, leafDelay);
       this.stickyHealth.observeActive(leaf, this.tierForName(leaf));
@@ -8554,11 +8562,10 @@ export class ProxyManagerImpl implements IProxyManager {
 
   private async maintainValidatedPool(generation: number): Promise<void> {
     const now: number = Date.now();
-    const gap: number = Math.max(this.appForeground ? 60000 : 90000,
-      this.autoProbeIntervalSec * 1000);
-    if (this.poolTasksStopped || generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING ||
-      this.busy || this.autoSelecting || this.replenishingPool || this.silentScreenRunning || this.probeAdmissionRunning ||
-      this.timedRefreshRunning || now - this.poolMaintenanceAt < gap) { return; }
+    const gap: number = Math.max(60000, this.autoProbeIntervalSec * 1000);
+    if (!this.appForeground || this.poolTasksStopped || generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING || this.snapshot.networkTransitionPending ||
+      this.isKernelLifecycleBusy() || now - this.poolMaintenanceAt < gap) { return; }
     this.poolMaintenanceAt = now;
     if (this.manualPoolAdmissionPending && this.mode === ProxyMode.CHAINED) {
       const admissionRevision: number = this.manualPoolAdmissionRevision;
@@ -8567,11 +8574,11 @@ export class ProxyManagerImpl implements IProxyManager {
         this.manualPoolAdmissionPending = false;
       }
     }
-    if (this.poolTasksStopped || generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING ||
-      this.autoSelecting || this.busy || this.probeAdmissionRunning) { return; }
+    if (!this.appForeground || this.poolTasksStopped || generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING || this.isKernelLifecycleBusy()) { return; }
     const probeContext: string = this.poolProbeContext();
     const selection: number = this.selectionRevision;
-    const current = (): boolean => !this.poolTasksStopped && probeContext === this.poolProbeContext() &&
+    const current = (): boolean => this.appForeground && !this.poolTasksStopped && probeContext === this.poolProbeContext() &&
       selection === this.selectionRevision && this.state === ProxyRuntimeState.RUNNING &&
       !this.autoSelecting && !this.selectionLocked() && !this.probeAdmissionRunning;
     const plan: AutoSelectPlan = await this.buildAutoSelectPlan(undefined, current);
@@ -8579,7 +8586,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const reserve: Array<string> = plan.candidates.filter((name: string): boolean => name !== this.snapshot.activeNode);
     const batch: Array<string> = [];
     const fgBatch: number = Math.min(4, WARM_RESERVE_BATCH_SIZE);
-    const count: number = Math.min(this.appForeground ? fgBatch : 1, reserve.length);
+    const count: number = Math.min(fgBatch, reserve.length);
     for (let i = 0; i < count; i++) {
       batch.push(reserve[(this.poolMaintenanceCursor + i) % reserve.length]);
     }
@@ -8590,7 +8597,7 @@ export class ProxyManagerImpl implements IProxyManager {
           return Promise.resolve(STICKY_PROBE_OFFLINE);
         }
         return this.probeDelay(name, FALLBACK_PROBE_URL, STARTUP_PROBE_TIMEOUT_MS, false);
-      }, this.appForeground ? 2 : 1);
+      }, 2);
     if (!current()) { return; }
     for (const outcome of outcomes) {
       this.recordMeasuredDelay(outcome.name, outcome.delay);
@@ -8735,9 +8742,9 @@ export class ProxyManagerImpl implements IProxyManager {
       return evaluateNetworkPolicy(config, env, this.manualOverrideNetworkKey);
     }
     this.pendingAutomationEval = false;
-    // Leaving the old network clears any manual override held on it.
+    // Two unidentified Wi-Fi networks share the same placeholder key.
     if (this.manualOverrideNetworkKey.length > 0 &&
-      this.manualOverrideNetworkKey !== env.networkKey) {
+      (this.manualOverrideNetworkKey !== env.networkKey || this.manualOverrideNetworkId !== networkId)) {
       this.manualOverrideNetworkKey = '';
     }
     // Transport handoff (Wi-Fi <-> 5G, offline): reset the consecutive
@@ -8747,6 +8754,19 @@ export class ProxyManagerImpl implements IProxyManager {
     this.stickyHealth.onNetworkChanged(env.online);
     const decision: AutomationDecision = await this.evaluateAndApply(env, epoch, networkId);
     if (!this.sameNetwork(epoch, networkId, env.networkKey)) { return decision; }
+    if (this.state === ProxyRuntimeState.IDLE && decision.action === NetworkAutoAction.KEEP &&
+      decision.ruleLabel === UNKNOWN_WIFI_HOLD_LABEL && !decision.suppressedByManualOverride) {
+      // KEEP may retain a verified tunnel, but cannot grant DIRECT on an unidentified bearer.
+      this.blockEgress();
+      this.clearNetworkTransition();
+      this.approvedNetworkKey = '';
+      this.snapshot.approvedDirectNetworkId = 0;
+      this.snapshot.verifiedExitReady = false;
+      this.lastError = UNKNOWN_WIFI_HOLD_LABEL;
+      this.snapshot.lastError = this.lastError;
+      this.publish(this.state);
+      return decision;
+    }
     if (this.state === ProxyRuntimeState.ERROR) {
       if (this.snapshot.networkTransitionPending === true) {
         this.fail(this.snapshot.lastError || this.lastError || '网络切换后的代理启动失败，已保持阻断');
@@ -8759,9 +8779,7 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     if (this.snapshot.networkTransitionPending !== true) {
       if (env.online && networkId > 0 && networkId === NetworkWatcher.currentNetId()) {
-        this.approvedNetworkKey = env.networkKey;
-        this.snapshot.approvedDirectNetworkId = networkId;
-        this.publish(this.state);
+        this.approveNetwork(networkId, env.networkKey);
       }
       return decision;
     }
@@ -8804,13 +8822,19 @@ export class ProxyManagerImpl implements IProxyManager {
       this.fail(this.snapshot.lastError || '网络切换后的代理操作未完成，请重试');
       return decision;
     }
-    this.snapshot.networkTransitionPending = false;
-    this.approvedNetworkKey = env.networkKey;
-    this.snapshot.approvedDirectNetworkId = networkId;
+    this.approveNetwork(networkId, env.networkKey);
     this.logInfo('handoff approved epoch=' + epoch.toString()
       + ' verified=' + (this.snapshot.verifiedExitReady === true ? '1' : '0'));
-    this.publish(this.state);
     return decision;
+  }
+
+  private approveNetwork(networkId: number, key: string): void {
+    this.snapshot.networkTransitionPending = false;
+    this.approvedNetworkKey = key;
+    this.snapshot.approvedDirectNetworkId = networkId;
+    if (this.lastError === UNKNOWN_WIFI_HOLD_LABEL) { this.clearSelectionErrors(); }
+    this.publish(this.state);
+    this.schedulePendingLifecycleDrain();
   }
 
   private async evaluateAndApply(env: NetworkEnvironmentSnapshot, epoch: number, networkId: number): Promise<AutomationDecision> {
@@ -8871,6 +8895,7 @@ export class ProxyManagerImpl implements IProxyManager {
     try {
       const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
       this.manualOverrideNetworkKey = env.networkKey;
+      this.manualOverrideNetworkId = NetworkWatcher.currentNetId();
     } catch (err) {
       this.manualOverrideNetworkKey = '';
     }

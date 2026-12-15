@@ -752,9 +752,16 @@ export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): 
   return merged;
 }
 
+/** One timed batch can span several foreground sessions. Manual refreshes are independent. */
+export interface TimedRefreshControl {
+  canFetch: () => boolean;
+  started: Set<string>;
+}
+
 /** Shared cursor for the bounded batch-refresh worker pool. */
 class BatchRefreshState {
   cursor: number = 0;
+  generations: Array<number> = [];
 }
 
 export class Subscriptions {
@@ -768,6 +775,8 @@ export class Subscriptions {
   private encryptedUrls: Map<string, string> = new Map();
   /** id -> parsed data memory cache (populated by local reads and fetches). */
   private dataCache: Map<string, ParsedSubscriptionData> = new Map();
+  private requestSequence: number = 0;
+  private requestGenerations: Map<string, number> = new Map();
   /** Merged view over ALL saved subscriptions (redundant pool). */
   private pooledNodes: Array<ProxyNode> = [];
   private pooledGroups: Array<ProxyGroup> = [];
@@ -1207,8 +1216,13 @@ export class Subscriptions {
       this.encryptedUrls.set(id, urlEncrypted);
     }
     // Fetch first: a registration without data is useless to the user.
-    const fetched: SubscriptionOpResult = await this.fetchInto(record);
+    const generation: number = this.beginRequest(id);
+    const fetched: SubscriptionOpResult = await this.fetchInto(record, generation);
+    if (this.requestGenerations.get(id) !== generation) {
+      return { ok: false, error: 'subscription request superseded' };
+    }
     if (!fetched.ok) {
+      this.requestGenerations.delete(id);
       this.encryptedUrls.delete(id);
       return fetched;
     }
@@ -1296,15 +1310,18 @@ export class Subscriptions {
    * redundant pool is rebuilt exactly ONCE at the end, and only when at
    * least one fetch actually succeeded.
    */
-  async refreshAllSubscriptions(concurrency?: number): Promise<BatchRefreshSummary> {
+  async refreshAllSubscriptions(concurrency?: number, timed?: TimedRefreshControl): Promise<BatchRefreshSummary> {
     await this.init();
+    if (timed !== undefined && !timed.canFetch()) {
+      return { total: 0, succeeded: 0, failed: 0, failedNames: [] };
+    }
     const targets: Array<SubscriptionRecord> = [];
     for (let i = 0; i < this.records.length; i++) {
       const record: SubscriptionRecord = this.records[i];
       // Pasted entries and unrecoverable redacted-only records have no
       // fetchable source; counting them would guarantee a failed batch every
       // round (and a misleading 订阅刷新失败 toast).
-      if (this.hasRefreshableSource(record.id)) {
+      if ((timed === undefined || !timed.started.has(record.id)) && this.hasRefreshableSource(record.id)) {
         targets.push(record);
       }
     }
@@ -1325,9 +1342,13 @@ export class Subscriptions {
       results.push(null);
     }
     const state: BatchRefreshState = new BatchRefreshState();
+    // Claim queued slots now so an older batch cannot supersede a later manual refresh.
+    for (const target of targets) {
+      state.generations.push(this.beginRequest(target.id));
+    }
     const workers: Array<Promise<void>> = [];
     for (let w = 0; w < workerCount; w++) {
-      workers.push(this.refreshBatchWorker(targets, results, state));
+      workers.push(this.refreshBatchWorker(targets, results, state, timed));
     }
     await Promise.all(workers);
     const outcomes: Array<SubscriptionOpResult> = [];
@@ -1347,16 +1368,16 @@ export class Subscriptions {
 
   /** Worker body: claim the next index, refresh it, record the result. */
   private async refreshBatchWorker(targets: Array<SubscriptionRecord>,
-    results: Array<SubscriptionOpResult | null>, state: BatchRefreshState): Promise<void> {
+    results: Array<SubscriptionOpResult | null>, state: BatchRefreshState, timed?: TimedRefreshControl): Promise<void> {
     while (true) {
       const index: number = state.cursor;
-      if (index >= targets.length) {
+      if (index >= targets.length || (timed !== undefined && !timed.canFetch())) {
         return;
       }
       state.cursor = index + 1;
       let result: SubscriptionOpResult;
       try {
-        result = await this.fetchInto(targets[index]);
+        result = await this.fetchInto(targets[index], state.generations[index], timed);
       } catch (err) {
         // Last-resort isolation: fetchInto is defensive, but one provider
         // must never be able to reject the whole batch.
@@ -1369,6 +1390,7 @@ export class Subscriptions {
   /** Remove a subscription: registry entry, disk cache, memory cache. */
   async remove(id: string): Promise<void> {
     await this.init();
+    this.requestGenerations.delete(id);
     const next: Array<SubscriptionRecord> = [];
     for (let i = 0; i < this.records.length; i++) {
       if (this.records[i].id !== id) {
@@ -1542,17 +1564,32 @@ export class Subscriptions {
     return record.url;
   }
 
-  /** Fetch + cache one record; updates record metadata in place on success. */
-  private async fetchInto(record: SubscriptionRecord): Promise<SubscriptionOpResult> {
+  private beginRequest(id: string): number {
+    const generation: number = ++this.requestSequence;
+    this.requestGenerations.set(id, generation);
+    return generation;
+  }
+
+  /** Each id has one current writer, including while URL decryption is pending. */
+  private async fetchInto(record: SubscriptionRecord, reserved?: number,
+    timed?: TimedRefreshControl): Promise<SubscriptionOpResult> {
+    const generation: number = reserved ?? this.beginRequest(record.id);
+    const current = (): boolean => this.requestGenerations.get(record.id) === generation;
+    const stale: SubscriptionOpResult = { ok: false, error: 'subscription request superseded' };
+    if (!current()) { return stale; }
     const sourceUrl: string = await this.resolveRecordUrl(record);
+    if (!current() || (timed !== undefined && !timed.canFetch())) { return stale; }
     if (sourceUrl.length === 0) {
       // Pasted subscriptions have no source URL; nothing to refresh.
       return { ok: false, error: 'subscription has no source url (pasted content)' };
     }
+    if (timed !== undefined) { timed.started.add(record.id); }
     const parsed: SubscriptionParseResult = await SubscriptionLoader.fetchAndParse(sourceUrl);
+    if (!current()) { return stale; }
     if (!parsed.ok) {
       // Network/parse failure: fall back to whatever cache still exists.
       const cached: ParsedSubscriptionData | null = await this.loadCached(record.id);
+      if (!current()) { return stale; }
       if (cached !== null && cached.proxies.length > 0) {
         return {
           ok: true,
@@ -1565,6 +1602,7 @@ export class Subscriptions {
       return { ok: false, error: parsed.error !== undefined ? parsed.error : 'fetch failed' };
     }
     const cacheWritten: boolean = await this.writeRawYaml(record.id, parsed.rawYaml, parsed.data);
+    if (!current()) { return stale; }
     this.dataCache.set(record.id, parsed.data);
     // Fresh node data for this provider: immediately invalidate the merge.
     this.invalidatePoolCache();

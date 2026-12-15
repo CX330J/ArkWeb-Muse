@@ -226,9 +226,22 @@ export class LatencyHealthController extends StickyHealthController {
         if (i < far.length) { diverse.push(far[i]); }
       }
       const ordered: Array<string> = orderByLatencyHint(diverse, this.getLatestDelays());
-      const healthy: Array<string> = ordered.filter((name: string): boolean => this.eligible(name));
-      const reserve: Array<string> = ordered.filter((name: string): boolean => !this.eligible(name));
+      const healthy: Array<string> = [];
+      const reserve: Array<string> = [];
+      for (const name of ordered) {
+        if (this.eligible(name)) { healthy.push(name); }
+        else { reserve.push(name); }
+      }
       this.shortlist = healthy.concat(reserve).slice(0, FAILOVER_MAX_CANDIDATES);
+      // Latency hints from one region must not consume the entire live probe budget.
+      if (healthy.length > FAILOVER_MAX_CANDIDATES) {
+        const firstNear: boolean = near.indexOf(healthy[0]) >= 0;
+        const other: string | undefined = healthy.find((name: string): boolean =>
+          (near.indexOf(name) >= 0) !== firstNear);
+        if (other !== undefined && this.shortlist.indexOf(other) < 0) {
+          this.shortlist[FAILOVER_MAX_CANDIDATES - 1] = other;
+        }
+      }
     }
     const pool: Array<string> = tier === PoolTier.NEAR ? near : far;
     return this.shortlist.filter((name: string): boolean => pool.indexOf(name) >= 0);
@@ -257,6 +270,9 @@ export class LatencyHealthController extends StickyHealthController {
       const rows: Array<RouteSample> = await compareProbeWindow(names, FAILOVER_MAX_CANDIDATES,
         budgetMs, graceMs, '', verify, current);
       const passed: Array<RouteSample> = rows.filter((row: RouteSample): boolean => validLatency(row.delay));
+      for (const row of passed) {
+        row.score = this.computeStats(row.name)?.score ?? Number.MAX_SAFE_INTEGER;
+      }
       passed.sort((a: RouteSample, b: RouteSample): number => compareRoutes(a, b, ''));
       return passed;
     } finally {

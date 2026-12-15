@@ -42,6 +42,9 @@ const contracts = compile(read('contracts/ProxyContracts'));
 const { ProxyMode: Mode, ProxyRuntimeState: State, LandingProtocol } = contracts;
 const pure = name => compile(read(name), {
   require(module) {
+    if (module.endsWith('/ValidatedPoolCache')) {
+      return pure('proxy/core/ValidatedPoolCache');
+    }
     assert.ok(module.endsWith('/ProxyContracts'), module);
     return contracts;
   }

@@ -15,6 +15,7 @@ import {
   ProxyRuntimeState,
   ProxySnapshot
 } from '../../contracts/ProxyContracts';
+import { poolFingerprint } from './ValidatedPoolCache';
 
 /**
  * UI projection of the fail-closed proxy gate.
@@ -61,6 +62,9 @@ export function computeProxyGateView(initialized: boolean, proxyRequired: boolea
     return switching;
   }
   if (!proxyRequired && snapshot.state === ProxyRuntimeState.IDLE) {
+    if (snapshot.approvedDirectNetworkId === 0) {
+      return { ready: false, statusText: snapshot.lastError || '等待确认当前网络…', errorText: '' };
+    }
     const direct: ProxyGateView = { ready: true, statusText: '', errorText: '' };
     return direct;
   }
@@ -171,8 +175,7 @@ function hashNodeLines(lines: Array<string>): string {
 /**
  * Deterministic signature of the real candidate pool
  * (`name|server|port|type|linesHash`).
- * A timed silent refresh compares this before touching the kernel: an
- * identical node list means ZERO reload (and therefore zero disconnect).
+ * Node history and chained pools are independent of STANDARD routing rules.
  * The line hash makes rotated passwords/UUIDs/SNIs trigger the reload.
  */
 export function computePoolSignature(nodes: Array<ProxyNode>): string {
@@ -184,6 +187,11 @@ export function computePoolSignature(nodes: Array<ProxyNode>): string {
   }
   rows.sort();
   return rows.join('\n');
+}
+
+/** Hash the emitted STANDARD config after filtering, group resolution and rule rewriting. */
+export function computeEffectiveConfigDigest(yaml: string): string {
+  return poolFingerprint(yaml);
 }
 
 /**
