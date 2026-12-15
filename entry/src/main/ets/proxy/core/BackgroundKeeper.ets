@@ -62,7 +62,7 @@ export class BackgroundKeeper {
   /** A cancel callback observed before our task id was resolved. */
   private static acquireCancelPending: boolean = false;
   private static acquireCancelId: number = 0;
-  /** Invalidates an acquire that races a system cancellation callback. */
+  /** Invalidates pending acquisition and renewal results when ownership changes. */
   private static stateEpoch: number = 0;
   /** Serializes acquire/release: both await system calls; interleaving would
    *  double-request or miss renewals. */
@@ -88,7 +88,7 @@ export class BackgroundKeeper {
       // the callback pending and attribute it after the authoritative lookup;
       // otherwise an unrelated task cancellation would abort our acquire.
       if (BackgroundKeeper.acquiring && BackgroundKeeper.continuousTaskId === 0) {
-        if (BackgroundKeeper.acquireStarted) {
+        if (BackgroundKeeper.acquireStarted || BackgroundKeeper.active) {
           BackgroundKeeper.acquireCancelPending = true;
           BackgroundKeeper.acquireCancelId = info.id;
         }
@@ -126,6 +126,7 @@ export class BackgroundKeeper {
   }
 
   private static async acquireInner(ctx: common.UIAbilityContext): Promise<KeepResult> {
+    BackgroundKeeper.stateEpoch++;
     const acquireEpoch: number = BackgroundKeeper.stateEpoch;
     BackgroundKeeper.acquiring = true;
     BackgroundKeeper.acquireStarted = false;
@@ -159,6 +160,7 @@ export class BackgroundKeeper {
         await BackgroundKeeper.findSystemTask(ctx);
       if (BackgroundKeeper.acquireCancelPending
         && (task === null || task.continuousTaskId === BackgroundKeeper.acquireCancelId)) {
+        BackgroundKeeper.stateEpoch++;
         BackgroundKeeper.active = false;
         BackgroundKeeper.continuousTaskId = 0;
         BackgroundKeeper.stopRenew();
@@ -177,7 +179,6 @@ export class BackgroundKeeper {
       appLogger.info('BackgroundKeeper', 'continuous task started');
       return { ok: true };
     } catch (err) {
-      BackgroundKeeper.acquireStarted = false;
       // Missing permission / missing backgroundModes / system policy refusal
       // all land here. Non-fatal: background keep-alive is best-effort.
       const text: string = BackgroundKeeper.errText(err);
@@ -186,6 +187,10 @@ export class BackgroundKeeper {
       // "task exists", so treat it as acquired — authoritative check below.
       const existing: backgroundTaskManager.ContinuousTaskInfo | null =
         await BackgroundKeeper.findSystemTask(ctx);
+      if (BackgroundKeeper.acquireCancelPending &&
+        (existing === null || existing.continuousTaskId === BackgroundKeeper.acquireCancelId)) {
+        BackgroundKeeper.stateEpoch++;
+      }
       if (acquireEpoch !== BackgroundKeeper.stateEpoch) {
         return { ok: false, error: 'continuous task canceled by system' };
       }
@@ -256,6 +261,7 @@ export class BackgroundKeeper {
   }
 
   private static async releaseInner(ctx: common.UIAbilityContext): Promise<KeepResult> {
+    BackgroundKeeper.stateEpoch++;
     if (!BackgroundKeeper.active) {
       BackgroundKeeper.stopRenew();
       return { ok: true };
@@ -291,13 +297,17 @@ export class BackgroundKeeper {
         return;
       }
       // The string form of the mode (module.json5 backgroundModes entry).
+      const epoch: number = BackgroundKeeper.stateEpoch;
       backgroundTaskManager.updateBackgroundRunning(ctx, [DATA_TRANSFER_MODE])
         .catch((err: Object) => {
+          if (!BackgroundKeeper.active || epoch !== BackgroundKeeper.stateEpoch) { return; }
           const text: string = BackgroundKeeper.errText(err);
           appLogger.warn('BackgroundKeeper', 'renew failed ' + text);
           BackgroundKeeper.findSystemTask(ctx).then((task:
             backgroundTaskManager.ContinuousTaskInfo | null) => {
+            if (!BackgroundKeeper.active || epoch !== BackgroundKeeper.stateEpoch) { return; }
             if (task === null) {
+              BackgroundKeeper.stateEpoch++;
               BackgroundKeeper.active = false;
               BackgroundKeeper.continuousTaskId = 0;
               BackgroundKeeper.stopRenew();
