@@ -1,0 +1,61 @@
+'use strict';
+
+// Replay the real emitter listeners, page lifecycle and keeper arbitration.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const ts = require(process.env.TYPESCRIPT_MODULE ||
+  'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
+const root = path.resolve(__dirname, '../entry/src/main/ets');
+const source = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8').replace(/\r/g, '');
+const constants = source.match(/^const DOWNLOAD_\w+:[^;]+;/gm);
+const methods = ['onPageHide', 'subscribeDownloadEvents', 'syncBackgroundKeeper',
+  'syncDownloadKeeper', 'releaseKeeperIfIdle'].map(name =>
+  source.match(new RegExp('^  (?:private )?' + name + '\\([\\s\\S]*?^  }', 'm'))[0]);
+const js = ts.transpileModule(constants.join('\n') + '\nclass Coordinator {\n' + methods.join('\n') + '\n}',
+  { compilerOptions: { target: ts.ScriptTarget.ES2021 } }).outputText;
+const noop = () => {};
+const events = new Map();
+const keeper = { active: false, starts: 0, stops: 0,
+  async acquire() { this.active = true; this.starts++; },
+  async release() { this.active = false; this.stops++; } };
+const State = { IDLE: 'idle', RUNNING: 'running', ERROR: 'error', STARTING: 'starting' };
+const bindings = { emitter: { on: (name, fn) => events.set(name, fn) }, ProxyRuntimeState: State,
+  BackgroundKeeper: keeper, copyDownloadState: value => ({ ...value }), CoreServices: { logger: { warn: noop } } };
+const Coordinator = new Function(...Object.keys(bindings), js + '\nreturn Coordinator;')(...Object.values(bindings));
+const c = Object.assign(new Coordinator(), {
+  context: {}, pageVisible: true, disposed: false, notificationReadGeneration: 0,
+  proxyManager: { setAppForeground: noop }, proxySnapshot: { state: State.IDLE, networkTransitionPending: false },
+  downloadState: { visible: false, isDownloading: false }, cancelDirectPrewarm: noop, stopTrafficRefresh: noop,
+  flushPendingReplies: noop, pollLocalPushReceiver: noop, publish: noop
+});
+c.subscribeDownloadEvents();
+const send = data => events.get('webDownloadState')({ data });
+for (const end of [2, 3, 0]) {
+  c.pageVisible = true;
+  send(1);
+  c.onPageHide();
+  assert.equal(keeper.active, true);
+  send(end);
+  assert.equal(c.downloadState.visible, end !== 0);
+  assert.equal(keeper.active, false);
+  const starts = keeper.starts;
+  c.onPageHide();
+  assert.equal(keeper.starts, starts, 'a result dialog cannot start a transfer task');
+}
+c.syncBackgroundKeeper(c.proxySnapshot.state = State.RUNNING);
+send(1); send(2);
+assert.equal(keeper.active, true, 'the proxy still needs its task');
+c.syncBackgroundKeeper(c.proxySnapshot.state = State.ERROR);
+assert.equal(keeper.active, false);
+send(1);
+c.syncBackgroundKeeper(c.proxySnapshot.state = State.IDLE);
+assert.equal(keeper.active, true, 'closing the proxy cannot interrupt an actual download');
+send(3);
+assert.equal(keeper.active, false);
+const starts = keeper.starts;
+c.disposed = true;
+send(1);
+assert.equal(keeper.starts, starts);
+assert.equal(c.downloadState.isDownloading, false);
+console.log('PASS download success, failure, cancellation, hidden proxy stop, error and teardown');

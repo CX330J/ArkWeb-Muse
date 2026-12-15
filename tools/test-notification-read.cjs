@@ -27,6 +27,8 @@ function fixture() {
     currentUrl: 'https://muse.ai/', webMountKey: 'mount1', pageVisible: true,
     pushReceiverWebReady: true, disposed: false, switching: false,
     notificationReadGeneration: 0, notificationRetryAttempt: 0, context: null,
+    proxySnapshot: { state: 'idle' },
+    syncBackgroundKeeper(state) { assert.equal(state, this.proxySnapshot.state); },
     isAppForeground() { return this.pageVisible; },
     conversationReplies: { viewed: () => [] }, acknowledgeLocalReply() {},
     cloudPush: { trackConversation: async () => {} },

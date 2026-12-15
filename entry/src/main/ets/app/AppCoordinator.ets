@@ -1959,25 +1959,26 @@ export class AppCoordinator {
     }
   }
 
-  /**
-   * Keep the DATA_TRANSFER continuous task in sync with the proxy runtime:
-   * acquire while running (mihomo's 127.0.0.1 listener must survive
-   * backgrounding); release when the user turns the proxy off in the
-   * foreground. Backgrounding itself is handled by onPageHide().
-   */
-  private syncBackgroundKeeper(state: ProxyRuntimeState): void {
-    if (this.disposed) { return; }
+  /** Only a running tunnel or an actual download owns the transfer task. */
+  private syncBackgroundKeeper(state: ProxyRuntimeState, releaseOnly: boolean = false): void {
+    if (this.disposed) {
+      return;
+    }
     const context: common.UIAbilityContext | null = this.context;
     if (context === null) {
       return;
     }
-    if (state === ProxyRuntimeState.RUNNING) {
+    if (state === ProxyRuntimeState.RUNNING || this.downloadState.isDownloading) {
+      if (releaseOnly) { return; }
       BackgroundKeeper.acquire(context).catch((): void => {
+        CoreServices.logger.warn(TAG, 'background transfer acquisition failed');
       });
       return;
     }
-    if (state === ProxyRuntimeState.IDLE && this.pageVisible) {
+    if (releaseOnly || !this.pageVisible || state === ProxyRuntimeState.IDLE ||
+      (state === ProxyRuntimeState.ERROR && !this.proxySnapshot.networkTransitionPending)) {
       BackgroundKeeper.release(context).catch((): void => {
+        CoreServices.logger.warn(TAG, 'background transfer release failed');
       });
     }
   }
@@ -6603,6 +6604,7 @@ export class AppCoordinator {
     this.downloadEventsBound = true;
     const progressListener: Callback<emitter.GenericEventData<number>> =
       (eventData: emitter.GenericEventData<number>): void => {
+        if (this.disposed) { return; }
         const raw: number | undefined = eventData.data;
         if (raw === undefined) {
           return;
@@ -6623,6 +6625,7 @@ export class AppCoordinator {
     this.downloadProgressListener = progressListener;
     const stateListener: Callback<emitter.GenericEventData<number>> =
       (eventData: emitter.GenericEventData<number>): void => {
+        if (this.disposed) { return; }
         const raw: number | undefined = eventData.data;
         if (raw === undefined) {
           return;
@@ -6666,6 +6669,7 @@ export class AppCoordinator {
     // this the confirmation dialog always showed an empty file name.
     const nameListener: Callback<emitter.GenericEventData<string>> =
       (eventData: emitter.GenericEventData<string>): void => {
+        if (this.disposed) { return; }
         const raw: string | undefined = eventData.data;
         if (typeof raw !== 'string' || raw.length === 0) {
           return;
@@ -6684,35 +6688,16 @@ export class AppCoordinator {
    * acquire when it starts while backgrounded, release once it finishes.
    */
   private syncDownloadKeeper(downloading: boolean): void {
-    if (this.disposed) { return; }
-    const context: common.UIAbilityContext | null = this.context;
-    if (context === null) {
-      return;
+    if (!downloading) {
+      this.releaseKeeperIfIdle();
+    } else if (!this.pageVisible) {
+      this.syncBackgroundKeeper(this.proxySnapshot.state);
     }
-    if (downloading) {
-      if (!this.pageVisible) {
-        BackgroundKeeper.acquire(context).catch((): void => {
-        });
-      }
-      return;
-    }
-    this.releaseKeeperIfIdle();
   }
 
   /** Release the keeper when neither the proxy nor a download needs it. */
   private releaseKeeperIfIdle(): void {
-    const context: common.UIAbilityContext | null = this.context;
-    if (context === null) {
-      return;
-    }
-    if (this.proxySnapshot.state === ProxyRuntimeState.RUNNING) {
-      return;
-    }
-    if (this.downloadState.isDownloading) {
-      return;
-    }
-    BackgroundKeeper.release(context).catch((): void => {
-    });
+    this.syncBackgroundKeeper(this.proxySnapshot.state, true);
   }
 
   getDownloadState(): DownloadTaskUiState {
@@ -7033,18 +7018,7 @@ export class AppCoordinator {
     this.proxyManager.setAppForeground(false);
     // A hidden page has no visible counters: stop polling the controller.
     this.stopTrafficRefresh();
-    // DATA_TRANSFER is ONLY for real transfers: a RUNNING proxy tunnel or an
-    // active file download. Idle chat pages must NOT hold a continuous task
-    // (the system treats that as misuse and may suspend/cancel it).
-    const context: common.UIAbilityContext | null = this.context;
-    if (context === null) {
-      return;
-    }
-    if (this.proxySnapshot.state === ProxyRuntimeState.RUNNING
-      || this.downloadState.visible) {
-      BackgroundKeeper.acquire(context).catch((): void => {
-      });
-    }
+    this.syncBackgroundKeeper(this.proxySnapshot.state);
   }
 
   // --------------------------------------------------------------------------
