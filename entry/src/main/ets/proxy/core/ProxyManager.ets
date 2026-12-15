@@ -89,6 +89,8 @@ import {
 import {
   AutoScheduleSnapshot,
   clampAutoProbeIntervalSec,
+  clampAutoGainMs,
+  DEFAULT_AUTO_GAIN_MS,
   clampAutoSwitchCooldownSec,
   DEFAULT_AUTO_PROBE_INTERVAL_SEC,
   DEFAULT_AUTO_SWITCH_COOLDOWN_SEC,
@@ -2337,10 +2339,11 @@ export class ProxyManagerImpl implements IProxyManager {
   private cachedMirroredNodesRef: Array<ProxyNode> | null = null;
   /** Foreground drives the heartbeat cadence (configured FG / >=90 s BG). */
   private appForeground: boolean = true;
-  /** User-tunable auto schedule (persisted; defaults 60 s / 180 s / on). */
+  /** Persisted foreground interval, cooldown, switch and minimum improvement. */
   private autoProbeIntervalSec: number = DEFAULT_AUTO_PROBE_INTERVAL_SEC;
   private autoSwitchCooldownSec: number = DEFAULT_AUTO_SWITCH_COOLDOWN_SEC;
   private autoSwitchEnabled: boolean = true;
+  private autoSwitchGainMs: number = DEFAULT_AUTO_GAIN_MS;
   /** Last silent timed pool refresh (30 min cadence). */
   private lastTimedPoolRefreshAt: number = 0;
   /** Signature of the pool last written into the live kernel config. */
@@ -5486,7 +5489,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // init() reads this before the first UI publish: adopt the persisted auto
     // schedule immediately so 自动优选巡检 never shows stale defaults.
     this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec,
-      snap.autoSwitchEnabled);
+      snap.autoSwitchEnabled, snap.autoSwitchGainMs);
     // Idle chained boot: prime the enabled-only pool BEFORE the first UI
     // paint, so getLoadedNodes() already shows exactly the airports the next
     // 开启代理 will use. A running kernel built this cache in startCore().
@@ -5882,7 +5885,9 @@ export class ProxyManagerImpl implements IProxyManager {
    * touches the kernel. Callers decide whether to reschedule the heartbeat.
    */
   private applyAutoScheduleValues(probeIntervalSec: number, switchCooldownSec: number,
-    autoSwitchEnabled: boolean): void {
+    autoSwitchEnabled: boolean, minGainMs: number = this.autoSwitchGainMs): void {
+    this.autoSwitchGainMs = clampAutoGainMs(minGainMs);
+    this.stickyHealth.setUpgradeThreshold(this.autoSwitchGainMs);
     this.autoProbeIntervalSec = clampAutoProbeIntervalSec(probeIntervalSec);
     this.autoSwitchCooldownSec = clampAutoSwitchCooldownSec(switchCooldownSec);
     this.autoSwitchEnabled = autoSwitchEnabled;
@@ -5895,7 +5900,8 @@ export class ProxyManagerImpl implements IProxyManager {
     const schedule: AutoScheduleSnapshot = {
       probeIntervalSec: this.autoProbeIntervalSec,
       switchCooldownSec: this.autoSwitchCooldownSec,
-      autoSwitchEnabled: this.autoSwitchEnabled
+      autoSwitchEnabled: this.autoSwitchEnabled,
+      minGainMs: this.autoSwitchGainMs
     };
     return schedule;
   }
@@ -5906,18 +5912,21 @@ export class ProxyManagerImpl implements IProxyManager {
    * Zero-disconnect guarantee: the running kernel is never restarted and no
    * connections are flushed. Only the foreground heartbeat timer is re-armed
    * (stop + start) so a new probe interval takes effect immediately; the
-   * emergency 3-round dead-node failover remains armed even when proactive
-   * switching is muted.
+   * fixed-node switch suppresses automatic route changes.
    */
   async updateAutoSchedule(probeIntervalSec: number, switchCooldownSec: number,
-    autoSwitchEnabled: boolean): Promise<void> {
-    this.applyAutoScheduleValues(probeIntervalSec, switchCooldownSec, autoSwitchEnabled);
+    autoSwitchEnabled: boolean, minGainMs: number = this.autoSwitchGainMs): Promise<void> {
     const settings: ProxySettingsStore | null = this.settings;
-    if (settings !== null) {
-      await settings.saveAutoSchedule(this.autoProbeIntervalSec, this.autoSwitchCooldownSec,
-        this.autoSwitchEnabled);
-    }
-    if (this.state === ProxyRuntimeState.RUNNING) {
+    if (!settings) { throw new Error('自动切换尚未就绪'); }
+    const probe: number = clampAutoProbeIntervalSec(probeIntervalSec);
+    const cooldown: number = clampAutoSwitchCooldownSec(switchCooldownSec);
+    const gain: number = clampAutoGainMs(minGainMs);
+    const generation: number = this.lifecycleGeneration;
+    await settings.saveAutoSchedule(probe, cooldown, autoSwitchEnabled, gain);
+    if (settings !== this.settings) { return; }
+    const cadenceChanged: boolean = this.autoProbeIntervalSec !== probe;
+    this.applyAutoScheduleValues(probe, cooldown, autoSwitchEnabled, gain);
+    if (generation === this.lifecycleGeneration && cadenceChanged && this.state === ProxyRuntimeState.RUNNING) {
       this.stopStickyHeartbeat();
       this.startStickyHeartbeat();
     }
@@ -5984,7 +5993,8 @@ export class ProxyManagerImpl implements IProxyManager {
     if (candidate && effectiveMode !== this.mode) { return fail('mode change requires restart'); }
     if (!candidate) {
       this.applyChainPolicy(snap.chainAdvanced);
-      this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec, snap.autoSwitchEnabled);
+      this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec,
+        snap.autoSwitchEnabled, snap.autoSwitchGainMs);
       this.mode = effectiveMode;
       if (snap.chainAdvanced.enabled && snap.mode !== ProxyMode.CHAINED) {
         await settings.saveMode(ProxyMode.CHAINED);
@@ -8551,7 +8561,8 @@ export class ProxyManagerImpl implements IProxyManager {
       committed = true;
       this.configRevision++;
       this.applyChainPolicy(snap.chainAdvanced);
-      this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec, snap.autoSwitchEnabled);
+      this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec,
+        snap.autoSwitchEnabled, snap.autoSwitchGainMs);
       this.restoreValidatedPool(nodes, this.mode);
       if (this.mode === ProxyMode.STANDARD && cfg.signature !== this.lastPoolSignature) {
         this.applyStickyTopology(this.standardProbePool());

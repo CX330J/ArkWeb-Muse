@@ -12,6 +12,9 @@
  * of ProxySnapshot + subscription list + automation state with callbacks.
  */
 
+import {
+  DEFAULT_AUTO_PROBE_INTERVAL_SEC, DEFAULT_AUTO_SWITCH_COOLDOWN_SEC, DEFAULT_AUTO_GAIN_MS
+} from '../../proxy/core/ProxySettings';
 import { SELECTION_BUSY_ERROR } from '../../proxy/core/ProxyManager';
 import {
   ProxyMode,
@@ -285,6 +288,7 @@ export function defaultSnapshot(): ProxySnapshot {
 
 /** Preset probe intervals (seconds) matching the chip row. */
 const PROBE_INTERVAL_PRESETS: Array<number> = [20, 60, 180, 300, 600];
+const SWITCH_GAIN_PRESETS: Array<number> = [10, 20, 30, 50, 80];
 /** Preset switch cooldowns (seconds) matching the chip row. */
 const SWITCH_COOLDOWN_PRESETS: Array<number> = [60, 180, 300, 900, 1800];
 
@@ -405,14 +409,16 @@ export struct ProxyTabView {
    */
   @Prop landingDisplayName: string = '';
   /** Persisted auto-probe / auto-switch schedule (live-tunable). */
-  @Prop autoProbeIntervalSec: number = 60;
-  @Prop autoSwitchCooldownSec: number = 180;
+  @Prop autoProbeIntervalSec: number = DEFAULT_AUTO_PROBE_INTERVAL_SEC;
+  @Prop autoSwitchCooldownSec: number = DEFAULT_AUTO_SWITCH_COOLDOWN_SEC;
+  @Prop autoSwitchGainMs: number = DEFAULT_AUTO_GAIN_MS;
+  @Prop autoScheduleSaving: boolean = false;
   @Prop autoSwitchEnabled: boolean = true;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   // ---- callbacks ----------------------------------------------------------
   onAutoScheduleChange: (probeIntervalSec: number, switchCooldownSec: number,
-    autoSwitchEnabled: boolean) => void = () => {};
+    autoSwitchEnabled: boolean, minGainMs: number) => void = () => {};
   onToggleProxy: () => void = () => {};
   onSmartSelect: () => void = () => {};
   onBatchTest: () => void = () => {};
@@ -880,7 +886,7 @@ export struct ProxyTabView {
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .onClick(() => {
         this.onAutoScheduleChange(seconds, this.autoSwitchCooldownSec,
-          this.autoSwitchEnabled);
+          this.autoSwitchEnabled, this.autoSwitchGainMs);
       })
       .accessibilityText('自动测速间隔 ' + label
         + (this.autoProbeIntervalSec === seconds ? '，已选中' : ''))
@@ -906,7 +912,7 @@ export struct ProxyTabView {
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .onClick(() => {
         this.onAutoScheduleChange(this.autoProbeIntervalSec, seconds,
-          this.autoSwitchEnabled);
+          this.autoSwitchEnabled, this.autoSwitchGainMs);
       })
       .accessibilityText('切换冷却时间 ' + label
         + (this.autoSwitchCooldownSec === seconds ? '，已选中' : ''))
@@ -921,9 +927,35 @@ export struct ProxyTabView {
     return model;
   }
 
+  @Builder
+  gainPresetChip(gain: number) {
+    Text(gain.toString())
+      .fontSize(BUTTON_COMPACT)
+      .fontWeight(WEIGHT_MEDIUM)
+      .fontColor(this.autoSwitchGainMs === gain ? '#FFFFFF'
+        : ProxyUiColors.chipRestText(this.darkMode))
+      .backgroundColor(this.autoSwitchGainMs === gain
+        ? ProxyUiColors.chipSelected(this.darkMode) : ProxyUiColors.chipRest(this.darkMode))
+      .textAlign(TextAlign.Center)
+      .layoutWeight(1)
+      .maxLines(1)
+      .height(BUTTON_COMPACT_HEIGHT)
+      .borderRadius(BUTTON_COMPACT_RADIUS)
+      .padding(COMPACT_INSETS)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+      .onClick(() => {
+        this.onAutoScheduleChange(this.autoProbeIntervalSec, this.autoSwitchCooldownSec,
+          this.autoSwitchEnabled, gain);
+      })
+      .accessibilityText('至少快 ' + gain + ' 毫秒时切换'
+        + (this.autoSwitchGainMs === gain ? '，已选中' : ''))
+  }
+
   /**
    * 自动切换 — one collapsed status line; expands into the proactive
-   * switch toggle + two preset chip rows. Every tap applies LIVE (heartbeat
+   * switch toggle and three preset chip rows. Every tap applies LIVE (heartbeat
    * re-arm only, zero kernel restart / zero disconnect).
    */
   @Builder
@@ -935,7 +967,7 @@ export struct ProxyTabView {
           .fontWeight(WEIGHT_SEMI)
           .fontColor(ProxyUiColors.text(this.darkMode))
           .maxLines(1)
-        Text(this.autoSwitchEnabled ? '每 ' + autoScheduleLongLabel(this.autoProbeIntervalSec) : '固定节点')
+        Text(this.autoSwitchEnabled ? '≥ ' + this.autoSwitchGainMs + ' ms' : '固定节点')
           .fontSize(CAPTION)
           .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
@@ -944,10 +976,11 @@ export struct ProxyTabView {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Toggle({ type: ToggleType.Switch, isOn: this.autoSwitchEnabled })
           .selectedColor(ProxyUiColors.primary(this.darkMode))
+          .enabled(!this.autoScheduleSaving)
           .accessibilityText('自动选优切换')
           .onChange((on: boolean) => {
             if (this.disposed || on === this.autoSwitchEnabled) { return; }
-            this.onAutoScheduleChange(this.autoProbeIntervalSec, this.autoSwitchCooldownSec, on);
+            this.onAutoScheduleChange(this.autoProbeIntervalSec, this.autoSwitchCooldownSec, on, this.autoSwitchGainMs);
           })
         DropdownIndicator({ open: this.scheduleExpanded, label: this.scheduleExpanded ? '收起' : '调整',
           ink: ProxyUiColors.primary(this.darkMode) })
@@ -966,6 +999,22 @@ export struct ProxyTabView {
 
       if (this.scheduleExpanded) {
         Column({ space: SPACE_SM }) {
+          Column({ space: 5 }) {
+            Text('延迟至少降低（毫秒）')
+              .fontSize(TITLE_ROW)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+              .width('100%')
+            Row({ space: SPACE_XS }) {
+              ForEach(SWITCH_GAIN_PRESETS, (gain: number) => {
+                this.gainPresetChip(gain)
+              }, (gain: number) => 'g_' + gain.toString() + (this.autoSwitchGainMs === gain ? '_on' : '_off'))
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+
           Column({ space: 5 }) {
             Text('自动测速间隔')
               .fontSize(TITLE_ROW)
@@ -1002,6 +1051,7 @@ export struct ProxyTabView {
         }
         .width('100%')
         .padding({ top: SPACE_SM })
+        .enabled(!this.autoScheduleSaving)
         .alignItems(HorizontalAlign.Start)
         .clip(true)
         .transition(dropdownExpandTransition())
