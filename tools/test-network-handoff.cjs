@@ -323,7 +323,7 @@ function cellular() {
     flush();
     await manager.networkEvaluationTail;
     assert.equal(manager.state, ProxyRuntimeState.ERROR);
-    assert.equal(manager.snapshot.networkTransitionPending, true);
+    assert.equal(manager.snapshot.networkTransitionPending, false);
     assert.equal(lastNativeRoute, -1);
     manager.stopNetworkWatcher();
   });

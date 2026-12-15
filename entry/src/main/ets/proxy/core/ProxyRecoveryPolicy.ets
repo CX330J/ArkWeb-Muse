@@ -35,9 +35,7 @@ export interface ProxyGateView {
  * Rules:
  *  - before the coordinator finished loading settings the gate is CLOSED with
  *    an initialization message (never a silent direct connection);
- *  - intentional DIRECT (`proxyRequired === false`, e.g. the dorm router
- *    `out world` SSID rule maps to DISABLE_PROXY, or the user turned the proxy
- *    off) opens the gate immediately;
+ *  - intentional DIRECT opens only after the kernel is confirmed IDLE;
  *  - otherwise the gate opens ONLY for a RUNNING runtime whose exit was
  *    verified reachable (`verifiedExitReady === true`);
  *  - ERROR surfaces `lastError` (with a leak-prevention fallback);
@@ -62,11 +60,11 @@ export function computeProxyGateView(initialized: boolean, proxyRequired: boolea
     };
     return switching;
   }
-  if (!proxyRequired) {
+  if (!proxyRequired && snapshot.state === ProxyRuntimeState.IDLE) {
     const direct: ProxyGateView = { ready: true, statusText: '', errorText: '' };
     return direct;
   }
-  if (snapshot.state === ProxyRuntimeState.RUNNING && snapshot.verifiedExitReady === true) {
+  if (proxyRequired && snapshot.state === ProxyRuntimeState.RUNNING && snapshot.verifiedExitReady === true) {
     const ready: ProxyGateView = { ready: true, statusText: '', errorText: '' };
     return ready;
   }
@@ -317,9 +315,9 @@ export function shouldDeferPoolChangedNotification(busy: boolean, autoSelecting:
  */
 export function isLifecycleKernelOwned(busy: boolean, autoSelecting: boolean,
   replenishingPool: boolean, timedRefreshRunning: boolean,
-  silentScreenRunning: boolean): boolean {
+  silentScreenRunning: boolean, probeAdmissionRunning: boolean = false): boolean {
   return busy || autoSelecting || replenishingPool || timedRefreshRunning ||
-    silentScreenRunning;
+    silentScreenRunning || probeAdmissionRunning;
 }
 
 /**

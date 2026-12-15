@@ -2597,11 +2597,14 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   stopNetworkWatcher(): void {
-    if (!this.watcherStarted) {
-      return;
+    if (this.watcherStarted) {
+      this.watcherStarted = false;
+      NetworkWatcher.stop();
     }
-    this.watcherStarted = false;
-    NetworkWatcher.stop();
+    if (this.snapshot.networkTransitionPending === true) {
+      this.networkHandoffEpoch++;
+      this.fail('网络监听已停止，无法完成出口验证，请重试');
+    }
   }
 
   /**
@@ -2618,7 +2621,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.poolTasksStopped) { return; }
     // Close the egress barrier first. A failed or still-running native stop
     // must never leave ArkWeb with a direct route during disposal.
-    WebEgressGate.block();
+    this.blockEgress();
     // Invalidate every in-flight lifecycle/probe pass before clearing its
     // timers.  `shutdown()` is called from coordinator disposal while an
     // auto-select or network handoff may still be awaiting controller I/O.
@@ -2630,10 +2633,11 @@ export class ProxyManagerImpl implements IProxyManager {
     this.poolTasksStopped = true;
     this.autoSelecting = false;
     this.pendingPoolChanged = false;
-    this.pendingAutomationEval = false;
+    this.clearNetworkTransition();
+    this.snapshot.verifiedExitReady = false;
     const stopped: CoreOpResult = MihomoCore.stop();
     if (!stopped.ok) {
-      this.logWarn('shutdown: mihomo stop failed; egress remains blocked');
+      this.fail('shutdown: mihomo stop failed; egress remains blocked');
     }
     this.persistValidatedPool();
     // Clear standby bookkeeping/timers as well; the live kernel is already
@@ -2720,6 +2724,13 @@ export class ProxyManagerImpl implements IProxyManager {
     });
   }
 
+  /** One owner predicate for every operation that can race the live kernel. */
+  private isKernelLifecycleBusy(): boolean {
+    return this.routeWriting || isLifecycleKernelOwned(this.busy, this.autoSelecting,
+      this.replenishingPool, this.timedRefreshRunning, this.silentScreenRunning,
+      this.probeAdmissionRunning);
+  }
+
   /**
    * P1-11: apply a subscription pool change / network-automation decision
    * that arrived while another lifecycle op owned the kernel.
@@ -2739,8 +2750,7 @@ export class ProxyManagerImpl implements IProxyManager {
       this.pendingAutomationEval = false;
       return;
     }
-    if (this.routeWriting || isLifecycleKernelOwned(this.busy, this.autoSelecting, this.replenishingPool,
-      this.timedRefreshRunning, this.silentScreenRunning)) {
+    if (this.isKernelLifecycleBusy()) {
       // Still owned: keep the flags and retry from the next owner's finally.
       // Every owner (including the auto-select race and the silent timed
       // refresh) now schedules this drain when it settles.
@@ -2777,7 +2787,7 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private async enableInternal(isManual: boolean): Promise<boolean> {
     if (this.poolTasksStopped) { return false; }
-    if (this.busy) {
+    if (this.isKernelLifecycleBusy()) {
       // P1-11: an automation ENABLE that lands while a lifecycle op owns the
       // kernel must not be lost — re-evaluate once `busy` clears.
       if (!isManual) {
@@ -2845,11 +2855,18 @@ export class ProxyManagerImpl implements IProxyManager {
         // heartbeat, which keeps probing on its own cadence.
         return true;
       }
+      if (this.state !== ProxyRuntimeState.ERROR) {
+        this.fail(result.error || '代理启动失败，请重试');
+      }
       await this.settings.saveEnabled(false);
       return false;
     } catch (err) {
       if (generation !== this.lifecycleGeneration) { return false; }
-      await this.settings.saveEnabled(false);
+      try {
+        await this.settings.saveEnabled(false);
+      } catch (saveError) {
+        this.logWarn('enable: failed to persist disabled state: ' + this.errText(saveError));
+      }
       if (generation !== this.lifecycleGeneration) { return false; }
       this.cleanupAfterFailure();
       return this.failBool(this.errText(err));
@@ -2866,7 +2883,7 @@ export class ProxyManagerImpl implements IProxyManager {
   /** Disable with explicit manual/automation provenance (see enableInternal). */
   private async disableInternal(isManual: boolean): Promise<void> {
     if (this.poolTasksStopped) { return; }
-    if (this.busy) {
+    if (isManual ? this.busy : this.isKernelLifecycleBusy()) {
       // P1-11: an automation DISABLE that lands while a lifecycle op owns the
       // kernel must not be lost — re-evaluate once `busy` clears.
       if (!isManual) {
@@ -2875,6 +2892,11 @@ export class ProxyManagerImpl implements IProxyManager {
       this.logWarn('disable rejected: busy');
       return;
     }
+    // A confirmed stop may only authorize DIRECT on the network that
+    // requested it. A later handoff owns its own policy evaluation.
+    const epoch: number = this.networkHandoffEpoch;
+    const networkId: number = NetworkWatcher.currentNetId();
+    const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
     // A standby PROBE kernel is disposable: stop it so a disable can never
     // leave a probe-only mihomo process behind (a real RUNNING tunnel is left
     // for the fail-closed teardown below).
@@ -2896,9 +2918,6 @@ export class ProxyManagerImpl implements IProxyManager {
       if (this.settings !== null) {
         await this.settings.saveEnabled(false);
         if (generation !== this.lifecycleGeneration) { return; }
-      }
-      if (isManual) {
-        this.recordManualOverride();
       }
       // Fail-closed teardown: the exit is no longer verified.
       this.snapshot.verifiedExitReady = false;
@@ -2936,6 +2955,15 @@ export class ProxyManagerImpl implements IProxyManager {
       // Only a confirmed teardown supersedes errors from the previous route.
       this.lastError = '';
       this.snapshot.lastError = '';
+      WebEgressGate.block();
+      if (this.sameNetwork(epoch, networkId, env.networkKey)) {
+        this.clearNetworkTransition();
+        if (isManual && env.online && networkId > 0) {
+          this.manualOverrideNetworkKey = env.networkKey;
+          this.approvedNetworkKey = env.networkKey;
+          this.snapshot.approvedDirectNetworkId = networkId;
+        }
+      }
       this.publish(ProxyRuntimeState.IDLE, true);
     } catch (err) {
       if (generation !== this.lifecycleGeneration) { return; }
@@ -3009,12 +3037,12 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
-   * True while a lifecycle op (enable/disable/restart/select) or a background
-   * auto-select owns the kernel. Foreground helpers use this to skip work
+   * True while a lifecycle op or background probe owns the kernel.
+   * Foreground helpers use this to skip work
    * instead of interleaving with an in-flight transition.
    */
   isBusy(): boolean {
-    return this.busy || this.autoSelecting;
+    return this.isKernelLifecycleBusy();
   }
 
   /**
@@ -3800,7 +3828,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // No verified 2-hop chain to keep: fail closed (never 1-hop, never direct).
     this.snapshot.verifiedExitReady = decision.verifiedExitReady;
     this.snapshot.gateReason = decision.lastError;
-    this.publish(ProxyRuntimeState.ERROR);
+    this.fail(decision.lastError);
     this.logWarn(decision.lastError + ' (no verified fallback: ' + preferred + ')');
     return false;
   }
@@ -5211,7 +5239,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.mode === mode) {
       return true;
     }
-    if (this.busy) {
+    if (this.isKernelLifecycleBusy()) {
       // P1-11: an automation mode change that lands while a lifecycle op owns
       // the kernel must not be lost — re-evaluate once `busy` clears.
       if (!isManual) {
@@ -5999,7 +6027,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // plan / verified race repopulate these fields on every successful boot.
     resetRouteProjection(this.snapshot);
     if (this.settings === null || this.subs === null) {
-      return { ok: false, error: 'runtime not wired' };
+      return this.failEnable('runtime not wired');
     }
     // A fresh start just rebuilt the pool from disk, so the 30-minute silent
     // refresh clock starts NOW. Without this reset (0 -> now-last > 30 min)
@@ -6262,11 +6290,16 @@ export class ProxyManagerImpl implements IProxyManager {
       // transition the next publish carries to snapshot listeners. Guarded so
       // a pipelined boot logs only its FIRST (fast-gate) open.
       this.snapshot.verifiedExitReady = this.sameNetwork(networkEpochAtStart, bootNetId, bootKey) &&
-          this.networkObservationSettled && bootNetId > 0;
-        if (this.snapshot.verifiedExitReady) {
-          this.verifiedNetworkEpoch = networkEpochAtStart;
+        this.networkObservationSettled && bootNetId > 0;
+      if (this.snapshot.verifiedExitReady) {
+        this.verifiedNetworkEpoch = networkEpochAtStart;
+        if (!this.snapshot.networkTransitionPending) {
+          // A manual recovery after ERROR restores foreground change detection.
+          this.approvedNetworkKey = bootKey;
+          this.snapshot.approvedDirectNetworkId = bootNetId;
         }
-        if (this.snapshot.networkTransitionPending === true) { this.pendingAutomationEval = true; }
+      }
+      if (this.snapshot.networkTransitionPending === true) { this.pendingAutomationEval = true; }
       this.snapshot.gateReason = '';
       this.snapshot.lastError = '';
       if (!fastGate) {
@@ -6291,10 +6324,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.clearPostBootPoolReplenish();
     this.snapshot.verifiedExitReady = false;
     this.snapshot.gateReason = '代理节点/链式出口测速均不可用，已阻止直连防泄露';
-    this.lastError = this.snapshot.gateReason;
-    this.snapshot.lastError = this.snapshot.gateReason;
-    this.publish(ProxyRuntimeState.ERROR);
-    this.logError(this.snapshot.gateReason);
+    this.fail(this.snapshot.gateReason);
     return { ok: false, error: this.snapshot.gateReason };
   }
 
@@ -7942,10 +7972,8 @@ export class ProxyManagerImpl implements IProxyManager {
       this.logWarn('sticky ' + decision.action + ': ' + decision.detail);
       if (decision.action === STICKY_ACTION_FAILOVER_EXHAUSTED) {
         // Surface the actionable failure: no verified replacement exists.
-        this.lastError = FAILOVER_EXHAUSTED_ERROR;
-        this.snapshot.lastError = FAILOVER_EXHAUSTED_ERROR;
         this.snapshot.verifiedExitReady = false;
-        this.publish(ProxyRuntimeState.ERROR);
+        this.fail(FAILOVER_EXHAUSTED_ERROR);
         return;
       }
       this.publish(ProxyRuntimeState.RUNNING);
@@ -8468,14 +8496,27 @@ export class ProxyManagerImpl implements IProxyManager {
 
   private approvedNetworkKey: string = '';
 
+  private clearNetworkTransition(): void {
+    this.snapshot.networkTransitionPending = false;
+    this.pendingAutomationEval = false;
+    this.networkObservationSettled = true;
+  }
+
   private beginNetworkChange(settled: boolean): void {
     if (this.poolTasksStopped) { return; }
-    WebEgressGate.beginHandoff();
-    this.networkHandoffEpoch++;
+    const pending: boolean = this.snapshot.networkTransitionPending === true;
+    if (!pending || !WebEgressGate.isWaitingForRoute()) {
+      WebEgressGate.beginHandoff();
+    }
+    // Reuse the transport pause, but invalidate proofs from a previously
+    // settled observation even if the OS reuses its network ID and SSID.
+    if (!pending || this.networkObservationSettled) { this.networkHandoffEpoch++; }
     this.networkObservationSettled = settled;
     this.pendingAutomationEval = true;
     this.snapshot.networkTransitionPending = true;
     this.snapshot.verifiedExitReady = false;
+    this.snapshot.approvedDirectNetworkId = undefined;
+    if (pending) { return; }
     ProxyDiagnostics.record('handoff_start', true, this.networkHandoffEpoch, 0, settled ? 'settled' : 'raw');
     this.publish(this.state);
   }
@@ -8495,8 +8536,12 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.poolTasksStopped || epoch !== this.networkHandoffEpoch) { return false; }
     const now: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
     if (id === NetworkWatcher.currentNetId() && key === now.networkKey) { return true; }
-    this.beginNetworkChange(false);
-    if (this.watcherStarted) { NetworkWatcher.refreshNow(); }
+    this.beginNetworkChange(!this.watcherStarted);
+    if (this.watcherStarted) {
+      NetworkWatcher.refreshNow();
+    } else {
+      this.schedulePendingLifecycleDrain();
+    }
     return false;
   }
 
@@ -8529,10 +8574,25 @@ export class ProxyManagerImpl implements IProxyManager {
     const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
     const networkId: number = NetworkWatcher.currentNetId();
     const epoch: number = this.networkHandoffEpoch;
+    try {
+      return await this.runNetworkEvaluationCore(env, networkId, epoch);
+    } catch (err) {
+      const message: string = this.errText(err);
+      if (this.snapshot.networkTransitionPending === true && this.sameNetwork(epoch, networkId, env.networkKey)) {
+        this.fail(message);
+      }
+      throw new Error(message);
+    }
+  }
+
+  private async runNetworkEvaluationCore(env: NetworkEnvironmentSnapshot, networkId: number,
+    epoch: number): Promise<AutomationDecision> {
     if (this.poolTasksStopped) {
       return evaluateNetworkPolicy(createDefaultAutomationConfig(), env, this.manualOverrideNetworkKey);
     }
-    if (this.snapshot.networkTransitionPending === true && !this.networkObservationSettled) {
+    if ((this.snapshot.networkTransitionPending === true && !this.networkObservationSettled) ||
+      this.isKernelLifecycleBusy()) {
+      this.pendingAutomationEval = true;
       const config: NetworkAutomationConfig = await this.getAutomationConfig();
       return evaluateNetworkPolicy(config, env, this.manualOverrideNetworkKey);
     }
@@ -8549,6 +8609,12 @@ export class ProxyManagerImpl implements IProxyManager {
     this.stickyHealth.onNetworkChanged(env.online);
     const decision: AutomationDecision = await this.evaluateAndApply(env, epoch, networkId);
     if (!this.sameNetwork(epoch, networkId, env.networkKey)) { return decision; }
+    if (this.state === ProxyRuntimeState.ERROR) {
+      if (this.snapshot.networkTransitionPending === true) {
+        this.fail(this.snapshot.lastError || this.lastError || '网络切换后的代理启动失败，已保持阻断');
+      }
+      return decision;
+    }
     if (this.snapshot.networkTransitionPending === true) {
       this.logInfo('handoff policy epoch=' + epoch.toString() + ' bearer=' + env.transport
         + ' action=' + decision.action);
@@ -8565,7 +8631,7 @@ export class ProxyManagerImpl implements IProxyManager {
       networkId <= 0 || networkId !== NetworkWatcher.currentNetId()) {
       return decision;
     }
-    if (this.busy || this.routeWriting || this.autoSelecting || this.replenishingPool || this.timedRefreshRunning) {
+    if (this.isKernelLifecycleBusy()) {
       this.pendingAutomationEval = true;
       return decision;
     }
@@ -8584,7 +8650,8 @@ export class ProxyManagerImpl implements IProxyManager {
         this.schedulePendingLifecycleDrain();
       }
       if (generation !== this.lifecycleGeneration || !this.sameNetwork(epoch, networkId, env.networkKey) ||
-        !this.networkObservationSettled) {
+        !this.networkObservationSettled || !this.snapshot.networkTransitionPending ||
+        this.state !== ProxyRuntimeState.RUNNING) {
         return decision;
       }
       if (!verified) {
@@ -8594,8 +8661,9 @@ export class ProxyManagerImpl implements IProxyManager {
       this.snapshot.verifiedExitReady = true;
       this.verifiedNetworkEpoch = epoch;
     }
-    if (this.state === ProxyRuntimeState.ERROR || this.state === ProxyRuntimeState.STARTING ||
-      this.state === ProxyRuntimeState.STOPPING) {
+    if (this.state === ProxyRuntimeState.STARTING || this.state === ProxyRuntimeState.STOPPING) {
+      // A real startup/stop owner would have deferred this pass above.
+      this.fail(this.snapshot.lastError || '网络切换后的代理操作未完成，请重试');
       return decision;
     }
     this.snapshot.networkTransitionPending = false;
@@ -8776,7 +8844,19 @@ export class ProxyManagerImpl implements IProxyManager {
     }
   }
 
+  private blockEgress(): void {
+    try {
+      WebEgressGate.block();
+    } catch (err) {
+      this.logWarn('failed to block egress: ' + this.errText(err));
+    }
+  }
+
   private fail(message: string): void {
+    this.blockEgress();
+    this.clearNetworkTransition();
+    this.snapshot.verifiedExitReady = false;
+    this.verifiedNetworkEpoch = -1;
     this.lastError = message;
     this.snapshot.lastError = message;
     this.publish(ProxyRuntimeState.ERROR);

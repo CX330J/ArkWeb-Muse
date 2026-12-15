@@ -32,8 +32,9 @@
  * retry is scheduled (SSID_RETRY_MS) before `wifi:<unknown>` is published, so
  * dorm Wi-Fi (`out world`) is identified before automation runs.
  *
- * Debounce and SSID stabilization share one timer. A cancelled callback may
- * already be queued, so only its owning generation can consume the slot.
+ * Debounce and the unknown-SSID retry share one timer. An independent,
+ * one-shot read also catches an old but apparently valid SSID after a link
+ * event, without extending either pending deadline.
  */
 
 import { connection } from '@kit.NetworkKit';
@@ -71,6 +72,9 @@ const OFFLINE_DEBOUNCE_MS: number = 1200;
 /** Delay before retrying an unreadable Wi-Fi SSID (once per transition). */
 const SSID_RETRY_MS: number = 600;
 
+/** One bounded re-read after Wi-Fi events, when link metadata may still be stale. */
+const WIFI_SETTLE_RECHECK_MS: number = 500;
+
 interface BearerProbe {
   transport: NetworkTransportType;
   ssid: string;
@@ -83,6 +87,7 @@ export class NetworkWatcher {
   private static wifiRegistered: boolean = false;
   private static listener: NetworkEnvironmentListener | null = null;
   private static pendingTimer: number = -1;
+  private static wifiSettleTimer: number = -1;
   /** Last environment handed to listeners; used for change detection. */
   private static lastEnv: NetworkEnvironmentSnapshot | null = null;
   /** Serialized monotonic counter so late timers cannot fire stale snapshots. */
@@ -177,6 +182,7 @@ export class NetworkWatcher {
     NetworkWatcher.started = false;
     NetworkWatcher.evaluating = false;
     NetworkWatcher.cancelPending();
+    NetworkWatcher.cancelWifiSettleRecheck();
     NetworkWatcher.listener = null;
     NetworkWatcher.transitionListener = null;
     NetworkWatcher.transitionPending = false;
@@ -247,7 +253,8 @@ export class NetworkWatcher {
     }
   }
 
-  private static handleSystemEvent(forceBarrier: boolean = false): void {
+  private static handleSystemEvent(forceBarrier: boolean = false, wifiEvent: boolean = false,
+    recheck: boolean = false): void {
     const generation: number = NetworkWatcher.pendingGeneration;
     const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
     const previous: NetworkEnvironmentSnapshot | null = NetworkWatcher.lastEnv;
@@ -265,9 +272,18 @@ export class NetworkWatcher {
     }
     // The synchronous barrier can stop, restart or force-refresh the watcher.
     if (!NetworkWatcher.started || generation !== NetworkWatcher.pendingGeneration) { return; }
-    if (NetworkWatcher.retryPending && env.transport === NetworkTransportType.WIFI &&
-      isUnknownWifiSsid(env.ssid)) { return; }
-    NetworkWatcher.scheduleFire(env.online);
+    if (recheck) {
+      // An outstanding debounce/retry already reads the live environment.
+      if (changed && NetworkWatcher.pendingTimer < 0) { NetworkWatcher.scheduleFire(env.online); }
+      return;
+    }
+    if (!NetworkWatcher.retryPending || env.transport !== NetworkTransportType.WIFI ||
+      !isUnknownWifiSsid(env.ssid)) {
+      NetworkWatcher.scheduleFire(env.online);
+    }
+    if (wifiEvent || env.transport === NetworkTransportType.WIFI) {
+      NetworkWatcher.scheduleWifiSettleRecheck();
+    }
   }
 
   /**
@@ -323,6 +339,24 @@ export class NetworkWatcher {
     NetworkWatcher.pendingTimer = -1;
     NetworkWatcher.retryPending = false;
     NetworkWatcher.burstAt = 0;
+  }
+
+  /** Re-read once after Wi-Fi callbacks, including when the first read is stale. */
+  private static scheduleWifiSettleRecheck(): void {
+    const registration: number = NetworkWatcher.registration;
+    if (NetworkWatcher.wifiSettleTimer >= 0) { clearTimeout(NetworkWatcher.wifiSettleTimer); }
+    const timer: number = setTimeout((): void => {
+      if (registration !== NetworkWatcher.registration || !NetworkWatcher.started ||
+        timer !== NetworkWatcher.wifiSettleTimer) { return; }
+      NetworkWatcher.wifiSettleTimer = -1;
+      NetworkWatcher.handleSystemEvent(false, false, true);
+    }, WIFI_SETTLE_RECHECK_MS);
+    NetworkWatcher.wifiSettleTimer = timer;
+  }
+
+  private static cancelWifiSettleRecheck(): void {
+    if (NetworkWatcher.wifiSettleTimer >= 0) { clearTimeout(NetworkWatcher.wifiSettleTimer); }
+    NetworkWatcher.wifiSettleTimer = -1;
   }
 
   /** Emit the snapshot to the listener when it represents a real change. */
@@ -479,7 +513,9 @@ export class NetworkWatcher {
         // 0 = disconnected, 1 = connected; both can flip the SSID.
         if (registration !== NetworkWatcher.registration) { return; }
         const previous: NetworkEnvironmentSnapshot | null = NetworkWatcher.lastEnv;
-        NetworkWatcher.handleSystemEvent(status === 0 && (previous === null || previous.transport === NetworkTransportType.WIFI));
+        const forceBarrier: boolean = status === 0 &&
+          (previous === null || previous.transport === NetworkTransportType.WIFI);
+        NetworkWatcher.handleSystemEvent(forceBarrier, true);
       });
       NetworkWatcher.wifiRegistered = true;
     } catch (err) {

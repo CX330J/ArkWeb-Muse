@@ -123,6 +123,12 @@ export class WebEgressGate {
   }
 
   static beginHandoff(): void {
+    // A second raw network event can arrive while the same handoff is already
+    // paused. Keep the original paused route/streams; a repeated native block
+    // can otherwise turn the pause into a destructive close.
+    if (WebEgressGate.waiting) {
+      return;
+    }
     WebEgressGate.epoch++;
     WebEgressGate.pausedKey = WebEgressGate.routeKey;
     WebEgressGate.waiting = WebEgressGate.ingressApplied;
