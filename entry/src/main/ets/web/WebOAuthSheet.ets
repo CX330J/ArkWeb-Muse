@@ -196,6 +196,37 @@ export struct WebOAuthSheet {
     return this.isDark ? '#262626' : '#F1F3F5';
   }
 
+  // Keep high-frequency Web callbacks from writing the same render state.
+  private setProgress(next: number): void {
+    if (this.progress !== next) {
+      this.progress = next;
+    }
+  }
+
+  private setLoadError(next: string): void {
+    if (this.loadError !== next) {
+      this.loadError = next;
+    }
+  }
+
+  private setPageTitle(next: string): void {
+    if (this.pageTitle !== next) {
+      this.pageTitle = next;
+    }
+  }
+
+  private setCurrentUrl(next: string): void {
+    if (this.currentUrl !== next) {
+      this.currentUrl = next;
+    }
+  }
+
+  private setCanGoBack(next: boolean): void {
+    if (this.canGoBack !== next) {
+      this.canGoBack = next;
+    }
+  }
+
   aboutToDisappear(): void {
     this.disposed = true;
     // Always drop the 120 Hz request and its idle timer: a detached sheet
@@ -324,7 +355,7 @@ export struct WebOAuthSheet {
     if (this.popupUrl.length === 0) {
       return;
     }
-    this.loadError = '';
+    this.setLoadError('');
     this.deferredLoadPending = false;
     try {
       this.popupController.stop();
@@ -338,7 +369,7 @@ export struct WebOAuthSheet {
       this.popupController.loadUrl(this.popupUrl, headers);
     } catch (err) {
       appLogger.error(TAG, 'loadUrl failed: ' + describeCatchError(err));
-      this.loadError = '登录页面加载失败';
+      this.setLoadError('登录页面加载失败');
     }
   }
 
@@ -352,7 +383,7 @@ export struct WebOAuthSheet {
    */
   onProxyGateChanged(): void {
     if (this.proxyGateReady) {
-      this.loadError = '';
+      this.setLoadError('');
       if (this.deferredLoadPending && this.popupUrl.length > 0) {
         this.applyIdentity();
         // P2-13: replay the deferred load ONLY for opener-released http(s)
@@ -383,7 +414,7 @@ export struct WebOAuthSheet {
 
   /** Retry button: clear the error and reload through the verified proxy. */
   private retryLoad(): void {
-    this.loadError = '';
+    this.setLoadError('');
     if (!this.proxyGateReady) {
       return;
     }
@@ -402,7 +433,7 @@ export struct WebOAuthSheet {
   }
 
   private reload(): void {
-    this.loadError = '';
+    this.setLoadError('');
     try {
       this.popupController.refresh();
     } catch (err) {
@@ -412,9 +443,9 @@ export struct WebOAuthSheet {
 
   private syncBackState(): void {
     try {
-      this.canGoBack = this.popupController.accessStep(-1);
+      this.setCanGoBack(this.popupController.accessStep(-1));
     } catch (err) {
-      this.canGoBack = false;
+      this.setCanGoBack(false);
     }
   }
 
@@ -578,7 +609,9 @@ export struct WebOAuthSheet {
           })
           .onTitleReceive((event: OnTitleReceiveEvent) => {
             if (event && event.title.length > 0) {
-              this.pageTitle = event.title;
+              if (!this.disposed) {
+                this.setPageTitle(event.title);
+              }
             }
           })
           .onProgressChange((event: OnProgressChangeEvent) => {
@@ -586,19 +619,22 @@ export struct WebOAuthSheet {
             // repaint the 2vp bar only on 0/100, a regression or an >= 8 %
             // step (same coalescer as the main host) so a login redirect
             // stops triggering redundant full-sheet rebuilds.
-            if (shouldUpdateProgressBar(this.progress, event.newProgress)) {
-              this.progress = event.newProgress;
+            if (!this.disposed && shouldUpdateProgressBar(this.progress, event.newProgress)) {
+              this.setProgress(event.newProgress);
             }
           })
           .onPageBegin((event: OnPageBeginEvent) => {
-            this.pageTitle = '';
+            if (this.disposed) {
+              return;
+            }
+            this.setPageTitle('');
             // A new navigation supersedes any previous error overlay.
-            this.loadError = '';
+            this.setLoadError('');
             // Reset the 2vp bar so a new popup navigation never starts at
             // the previous page's 100 %.
-            this.progress = 0;
+            this.setProgress(0);
             if (event && event.url && event.url.length > 0) {
-              this.currentUrl = event.url;
+              this.setCurrentUrl(event.url);
             }
           })
           .onPageEnd(() => {
@@ -646,7 +682,9 @@ export struct WebOAuthSheet {
               if (code === -3 || code === -400) {
                 return;
               }
-              this.loadError = '网络错误 (' + code.toString() + ')';
+              if (!this.disposed) {
+                this.setLoadError('网络错误 (' + code.toString() + ')');
+              }
             } catch (err) {
               // Introspection failure — keep the current overlay state.
             }
@@ -658,7 +696,9 @@ export struct WebOAuthSheet {
               }
               const code: number = event.response.getResponseCode();
               if (code >= 400) {
-                this.loadError = 'HTTP ' + code.toString();
+                if (!this.disposed) {
+                  this.setLoadError('HTTP ' + code.toString());
+                }
               }
             } catch (err) {
               // Introspection failure — keep the current overlay state.

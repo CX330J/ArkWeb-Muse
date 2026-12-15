@@ -726,6 +726,8 @@ export struct MuseWebHost {
   private anrTimerId: number = -1;
   /** Pending renderer-exit backoff reload timer. */
   private reloadTimerId: number = -1;
+  /** Pending first-GET retry timer (kept separate from renderer backoff). */
+  private initialRetryTimerId: number = -1;
   /**
    * Pending deferred post-paint prewarm timer (Iteration 32C; anchored to
    * first paint / page end in Iteration 40B). Cancelled on unmount and the
@@ -902,8 +904,12 @@ export struct MuseWebHost {
   }
 
   private onWebSurfaceVisibilityChanged(_isExpanding: boolean, currentRatio: number): void {
-    this.frameBoostSurfaceVisible = currentRatio > 0;
-    if (!this.frameBoostSurfaceVisible) {
+    const visible: boolean = currentRatio > 0;
+    if (this.frameBoostSurfaceVisible === visible) {
+      return;
+    }
+    this.frameBoostSurfaceVisible = visible;
+    if (!visible) {
       this.stopFrameRateBoost();
     }
   }
@@ -925,6 +931,13 @@ export struct MuseWebHost {
     if (this.postGatePrewarmTimerId >= 0) {
       clearTimeout(this.postGatePrewarmTimerId);
       this.postGatePrewarmTimerId = -1;
+    }
+  }
+
+  private clearInitialRetryTimer(): void {
+    if (this.initialRetryTimerId >= 0) {
+      clearTimeout(this.initialRetryTimerId);
+      this.initialRetryTimerId = -1;
     }
   }
 
@@ -1369,6 +1382,7 @@ export struct MuseWebHost {
       clearTimeout(this.reloadTimerId);
       this.reloadTimerId = -1;
     }
+    this.clearInitialRetryTimer();
     appLogger.info(TAG, 'notification navigation dispatched target');
     return true;
   }
@@ -1735,6 +1749,11 @@ export struct MuseWebHost {
     if (!this.anrPolicy.onNotResponding(reason)) {
       return;
     }
+    // Repeated ANR callbacks must maintain one grace timer, not accumulate a
+    // queue of renderer-termination attempts.
+    if (this.anrTimerId >= 0) {
+      clearTimeout(this.anrTimerId);
+    }
     this.anrTimerId = setTimeout(() => {
       this.anrTimerId = -1;
       if (this.disposed) {
@@ -1793,6 +1812,10 @@ export struct MuseWebHost {
     if (this.reloadTimerId >= 0) {
       clearTimeout(this.reloadTimerId);
       this.reloadTimerId = -1;
+    }
+    if (this.initialRetryTimerId >= 0) {
+      clearTimeout(this.initialRetryTimerId);
+      this.initialRetryTimerId = -1;
     }
     // Iteration 32C: a detached host must never open prewarm sockets.
     this.clearPostGatePrewarmTimer();
@@ -1865,7 +1888,9 @@ export struct MuseWebHost {
         this.retriedInitialGet = true;
         const target: string = request.getRequestUrl();
         const revision: number = this.navigation.revision();
-        setTimeout((): void => {
+        this.clearInitialRetryTimer();
+        this.initialRetryTimerId = setTimeout((): void => {
+          this.initialRetryTimerId = -1;
           if (!this.canTouchController() || !this.proxyGateReady || !WebEgressGate.isOpen() ||
             this.navigation.revision() !== revision || !this.navigation.acceptsError(target, epoch)) { return; }
           this.markLoadStarted();
@@ -2073,6 +2098,7 @@ export struct MuseWebHost {
             if (this.disposed) {
               return;
             }
+            this.clearInitialRetryTimer();
             this.controllerAttached = true;
             this.notifyBridge.onNotificationInputIntent = (): void => {
               if (this.isTrustedBridgePage()) {
@@ -2232,6 +2258,7 @@ export struct MuseWebHost {
             if (this.disposed) {
               return;
             }
+            this.clearInitialRetryTimer();
             this.onWebSheetChange?.(false);
             if (event.url === 'about:blank' || !this.proxyGateReady || !WebEgressGate.isOpen()) {
               return;
@@ -2245,7 +2272,9 @@ export struct MuseWebHost {
             if (this.startupTimeline !== null) {
               this.startupTimeline.mark(StartupPhase.PAGE_BEGIN, Date.now());
             }
-            this.isLoading = true;
+            if (!this.isLoading) {
+              this.isLoading = true;
+            }
             // Remember only REAL Muse URLs: about:blank (gate kill switch)
             // and resource:// error pages must never become the "home".
             if (event.url && isMuseOrigin(event.url)) {
@@ -2253,7 +2282,9 @@ export struct MuseWebHost {
             }
             // Reset the bar for the new navigation (previous page may have
             // ended at 100 and the bar must not start stale).
-            this.lastProgress = 0;
+            if (this.lastProgress !== 0) {
+              this.lastProgress = 0;
+            }
             this.lastProgressSample = 0;
             this.publishState(false, '');
           })
@@ -2268,7 +2299,9 @@ export struct MuseWebHost {
               return;
             }
             if (event.url.indexOf(ERROR_PAGE_RAWFILE) >= 0 && !event.url.startsWith('http')) {
-              this.isLoading = false;
+              if (this.isLoading) {
+                this.isLoading = false;
+              }
               this.retireStartupOverlay(StartupOverlayEvent.ERROR_PAGE);
               return;
             }
@@ -2282,7 +2315,9 @@ export struct MuseWebHost {
               this.startupTimeline.mark(StartupPhase.PAGE_END, Date.now());
             }
             this.logPerf();
-            this.isLoading = false;
+            if (this.isLoading) {
+              this.isLoading = false;
+            }
             this.retireStartupOverlay(StartupOverlayEvent.PAGE_END);
             this.firstLoadCompleted = true;
             this.recoveryPolicy.onSuccessfulPageEnd();
@@ -2369,6 +2404,9 @@ export struct MuseWebHost {
           })
           .onTitleReceive((event: OnTitleReceiveEvent) => {
             if (this.disposed) {
+              return;
+            }
+            if (this.lastTitle === event.title) {
               return;
             }
             this.lastTitle = event.title;

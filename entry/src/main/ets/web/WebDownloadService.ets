@@ -398,6 +398,8 @@ export class WebDownloadCoordinator {
   private currentTempPath: string = '';
   private currentSuggestedName: string = '';
   private readonly activeSavePaths: Set<string> = new Set<string>();
+  /** Defensive cap for overlapping save-picker operations in long sessions. */
+  private static readonly MAX_ACTIVE_SAVES: number = 8;
   private percent: number = 0;
   private callbacksBound: boolean = false;
   private attached: boolean = false;
@@ -568,7 +570,8 @@ export class WebDownloadCoordinator {
   async saveCompletedFile(context: common.UIAbilityContext): Promise<void> {
     const tempPath: string = this.currentTempPath;
     const savedItem: webview.WebDownloadItem | null = this.currentItem;
-    if (!this.attached || tempPath.length === 0 || this.activeSavePaths.has(tempPath)) {
+    if (!this.attached || tempPath.length === 0 || this.activeSavePaths.has(tempPath) ||
+      this.activeSavePaths.size >= WebDownloadCoordinator.MAX_ACTIVE_SAVES) {
       return;
     }
     this.activeSavePaths.add(tempPath);
