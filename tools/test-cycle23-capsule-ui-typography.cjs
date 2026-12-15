@@ -168,7 +168,8 @@ for (const [page, source] of sources) {
     }
     only('height', `${role}_HEIGHT`);
     only('borderRadius', `${role}_RADIUS`);
-    only('padding', role === 'BUTTON_PRIMARY' ? 'PRIMARY_INSETS' : 'COMPACT_INSETS');
+    const heroAction = page === 'proxy/ProxyTabView' && /Text\((?:this\.)?model\.(toggleLabel|autoSelectLabel|batchLabel)\)/.test(text);
+    only('padding', heroAction ? 'HERO_ACTION_INSETS' : role === 'BUTTON_PRIMARY' ? 'PRIMARY_INSETS' : 'COMPACT_INSETS');
     buttons.push({ page, role, text, attrs });
   }
 }
@@ -206,7 +207,7 @@ assert.match(sources.get(proxy), /Row\(\{ space: SPACE_XS \}\) \{\s*Button\(\{ t
 assert.match(sources.get(proxy), /toggleInk: running \? readableForegroundOn\(ProxyUiColors\.danger\(dark\)\)/);
 for (const label of ['autoSelectLabel', 'batchLabel']) {
   const action = button(proxy, `Text(model.${label})`);
-  assert.equal(action.role, 'BUTTON_COMPACT');
+  assert.equal(action.role, 'BUTTON_PRIMARY');
   assert.match(action.text, /\.fontColor\(ProxyUiColors\.primary\(this\.darkMode\)\)/);
   assert.match(action.attrs, /\.backgroundColor\(ProxyUiColors\.primarySoft\(this\.darkMode\)\)/);
 }
@@ -291,11 +292,15 @@ for (const width of [360, 390, 420]) {
   assert.ok(paired >= '保存配置'.length * tokens.BUTTON_PRIMARY * 1.2, `chain at ${width}`);
   const hero = ['toggleLabel', 'autoSelectLabel', 'batchLabel'].map(key => button(proxy, `Text(model.${key})`));
   const shares = hero.map(b => Number(b.attrs.match(/\.layoutWeight\((\d+)\)/)[1]));
+  assert.deepEqual(shares, [1,1,1]);
   const sum = shares.reduce((a, b) => a + b);
   hero.forEach(({ role }, i) => {
-    const available = (inner - 2 * tokens.SPACE_XS) * shares[i] / sum - 2 * tokens[`${role}_PADDING`];
-    const glyphs = ['关闭代理', '自动选优', '测速中'][i].length + 1;
-    assert.ok(available >= glyphs * tokens[role] * 1.2 + 3, `hero button ${i} at ${width}`);
+    const available = (inner - 2 * tokens.SPACE_XS) * shares[i] / sum - 2 * tokens.SPACE_XS;
+    const glyphs = ['关闭代理', '立即选优', '测速中'][i].length + 1;
+    assert.equal(role, 'BUTTON_PRIMARY');
+    assert.match(hero[i].text, /\.minFontSize\(BADGE\)/);
+    assert.match(hero[i].attrs, /\.height\(BUTTON_PRIMARY_HEIGHT\)/);
+    assert.ok(available >= (glyphs - 1) * tokens.BADGE * 1.2 + tokens[role] + 3, `hero button ${i} at ${width}`);
   });
 }
 console.log(`Cycle 23 passed across ${sources.size} components, ${labels} labels/fields, ${fields} inputs and ${buttons.length} text buttons.`);
