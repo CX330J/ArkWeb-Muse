@@ -199,14 +199,14 @@ for (const drawer of ['landingExpanded', 'advancedExpanded']) {
 }
 assert.equal(button(chain, "'解析'").role, 'BUTTON_COMPACT');
 const proxy = 'proxy/ProxyTabView';
-const power = button(proxy, 'Text(model.toggleLabel)');
+const power = button(proxy, 'Text(this.model.toggleLabel)');
 assert.equal(power.role, 'BUTTON_PRIMARY');
-assert.match(power.text, /Text\(model\.toggleLabel\)[\s\S]*?\.fontColor\(model\.toggleInk\)/);
-assert.match(power.attrs, /\.backgroundColor\(model\.running\s*\? ProxyUiColors\.danger\(this\.darkMode\)/);
+assert.match(power.text, /Text\(this\.model\.toggleLabel\)[\s\S]*?\.fontColor\(this\.model\.toggleInk\)/);
+assert.match(power.attrs, /\.backgroundColor\(this\.model\.running\s*\? ProxyUiColors\.danger\(this\.darkMode\)/);
 assert.match(sources.get(proxy), /Row\(\{ space: SPACE_XS \}\) \{\s*Button\(\{ type: ButtonType.Normal/);
 assert.match(sources.get(proxy), /toggleInk: running \? readableForegroundOn\(ProxyUiColors\.danger\(dark\)\)/);
 for (const label of ['autoSelectLabel', 'batchLabel']) {
-  const action = button(proxy, `Text(model.${label})`);
+  const action = button(proxy, `Text(this.model.${label})`);
   assert.equal(action.role, 'BUTTON_PRIMARY');
   assert.match(action.text, /\.fontColor\(ProxyUiColors\.primary\(this\.darkMode\)\)/);
   assert.match(action.attrs, /\.backgroundColor\(ProxyUiColors\.primarySoft\(this\.darkMode\)\)/);
@@ -225,7 +225,7 @@ assert.match(sources.get('hub/CapsuleBackupPanel'), /Text\('通用设置'\)[\s\S
 assert.match(sources.get('hub/CapsuleBackupPanel'), /Text\('本地诊断日志'\)/);
 assert.match(sources.get('accounts/AccountTabView'), /if \(this\.generalSettingsOpen\) \{\s*CapsuleBackupPanel\(/);
 assert.match(sources.get('shell/EdgeControlPill'), /this\.disposed \|\| epoch !== this\.lifecycleEpoch/);
-assert.match(sources.get(proxy), /this\.heroCard\(this\.heroCardModel\(\)\)/);
+assert.match(sources.get(proxy), /ProxyHeroCard\(\{\s*model: this\.heroCardModel\(\)/);
 assert.match(sources.get('proxy/NodeExplorerView'), /this\.nodeRow\(node, this\.rowVisualFor\(node\)\)/);
 
 const hub = sources.get('hub/ControlHubSheet');
@@ -290,7 +290,7 @@ for (const width of [360, 390, 420]) {
   const inner = width - 2 * (tokens.SPACE_LG + tokens.CARD_PADDING + tokens.CARD_BORDER);
   const paired = (inner - tokens.SPACE_SM) / 2 - 2 * tokens.BUTTON_PRIMARY_PADDING;
   assert.ok(paired >= '保存配置'.length * tokens.BUTTON_PRIMARY * 1.2, `chain at ${width}`);
-  const hero = ['toggleLabel', 'autoSelectLabel', 'batchLabel'].map(key => button(proxy, `Text(model.${key})`));
+  const hero = ['toggleLabel', 'autoSelectLabel', 'batchLabel'].map(key => button(proxy, `Text(this.model.${key})`));
   const shares = hero.map(b => Number(b.attrs.match(/\.layoutWeight\((\d+)\)/)[1]));
   assert.deepEqual(shares, [1,1,1]);
   const sum = shares.reduce((a, b) => a + b);
