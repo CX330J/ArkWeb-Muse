@@ -99,6 +99,8 @@ for (const [page, source] of sources) {
       // The header keeps its full-width hit area. Each drawer branch owns its insets.
       assert.match(source, /\.height\(52\)\s*\.padding\(\{ left: CARD_PADDING, right: CARD_PADDING \}\)/);
       assert.equal([...source.matchAll(/\.padding\(\{ left: CARD_PADDING, right: CARD_PADDING, bottom: CARD_PADDING \}\)/g)].length, 2);
+    } else if (page === 'proxy/SubscriptionSheet' && card.includes('left: SPACE_SM, right: SPACE_SM, top: CARD_PADDING')) {
+      assert.match(card, /\.padding\(\{ left: SPACE_SM, right: SPACE_SM, top: CARD_PADDING, bottom: CARD_PADDING \}\)/);
     } else {
       assert.match(card, /\.padding\((?:CARD_PADDING|\{ left: CARD_PADDING, right: CARD_PADDING \})\)/, `${page} card padding`);
     }

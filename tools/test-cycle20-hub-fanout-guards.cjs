@@ -108,7 +108,7 @@ test('P1-5: only the header and the selected slot follow traffic and ordinary pu
   const traffic = { ...c.proxySnapshot.traffic };
   Object.assign(c, {
     hubVisible: true, isAppForeground: () => true, trafficRefreshTimerId: -1, trafficRefreshGeneration: 0,
-    proxyManager: { refreshTraffic: async () => traffic }, syncTrafficRefresh() {},
+    proxyManager: { refreshTraffic: async () => traffic, manualProbeResumeText: () => '' }, syncTrafficRefresh() {},
     chainConfig: { enabled: false }, activeProfile: { id: 'a' }, updateState: {}
   });
   c.proxySnapshot = c.withActiveSubscription({ ...c.proxySnapshot, state: 1 });
@@ -232,6 +232,7 @@ test('P2-6: both drawer callbacks reject disposed and remounted frames and still
 
 test('P2-7: disposal prevents snapshot construction and any access to a late web request', () => {
   const c = new Coordinator();
+  c.proxyManager = { manualProbeResumeText: () => '' };
   c.publish();
   const last = c.snapshot;
   let calls = 0;

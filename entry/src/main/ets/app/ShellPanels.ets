@@ -1,3 +1,4 @@
+import { systemToastOptions } from '../ui/shell/SystemToast';
 /**
  * ShellPanels.ets — thin host components that bind the Phase 2 tab views and
  * modal sheets to AppCoordinator. Keeps pages/Index.ets under its 280-line
@@ -139,6 +140,7 @@ export struct ProxyTabHost {
       activeSubscriptionNodeCount: this.ui.activeSubNodeCount,
       batchTesting: this.ui.batchTesting,
       batchTestStatusText: this.ui.batchTestStatusText,
+      batchResumeText: this.ui.batchResumeText,
       autoSelecting: this.ui.autoSelecting,
       pingingNodeName: this.ui.pingingNodeName,
       nodes: this.ui.nodes,
@@ -834,7 +836,7 @@ export struct MuseWebHostPanel {
 
   private toast(message: string): void {
     try {
-      this.getUIContext().getPromptAction().showToast({ message: message, duration: 2000 });
+      this.getUIContext().getPromptAction().showToast(systemToastOptions(message, 2000));
     } catch (err) {
       // Best-effort feedback only.
     }

@@ -1,3 +1,4 @@
+import { systemToastOptions } from '../ui/shell/SystemToast';
 /**
  * AppCoordinator.ets — Phase 3 shell state & service coordinator.
  *
@@ -435,6 +436,7 @@ export interface AppUiSnapshot {
   batchTesting: boolean;
   /** Live batch-test progress (`正在测速 (12/60)…`) or last summary. */
   batchTestStatusText: string;
+  batchResumeText: string;
   automationState: UiNetworkAutomationState;
   networkEnv: UiNetworkEnv;
   chainConfig: ChainAdvancedConfig;
@@ -698,6 +700,7 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     purityEntries: [],
     batchTesting: false,
     batchTestStatusText: '',
+    batchResumeText: '',
     automationState: mapAutomationConfig(createDefaultAutomationConfig(), null),
     networkEnv: buildOfflineEnv(),
     chainConfig: buildDefaultChainConfig(),
@@ -2988,7 +2991,8 @@ export class AppCoordinator {
     const healthScores: Map<string, number> = this.proxyManager.getMeasuredDelays();
     const degradedHosts: Set<string> = new Set<string>();
     const output: ChainBuildOutput = buildChainedPool(staticReport.kept, chain, secret,
-      healthScores, degradedHosts, this.proxySnapshot.activeNode, preferredNodeName);
+      healthScores, degradedHosts, this.proxySnapshot.activeNode, preferredNodeName,
+      undefined, this.proxyManager.historicalProbeCosts(ProxyMode.CHAINED));
     // P0-PROXY-2: structural chain errors fail closed (ProxyManager must never
     // boot a partially valid chain pool).
     const fatalErrors: Array<string> = [];
@@ -4082,6 +4086,7 @@ export class AppCoordinator {
    * confirmed alive.
    */
   private shouldStartDirectPrewarm(): boolean {
+    if (this.batchTesting) { return false; }
     const chain: ChainAdvancedConfig | undefined = this.settings?.getCached().chainAdvanced;
     const fixed: boolean = !!chain?.enabled && chain.transitMode === TransitSelectionMode.SINGLE_NODE;
     return shouldAutoPrewarmDirectStandby(
@@ -4099,6 +4104,7 @@ export class AppCoordinator {
    * enable / mode change after scheduling simply makes it a no-op.
    */
   private scheduleDirectPrewarm(delayMs: number): void {
+    if (this.batchTesting) { return; }
     if (this.disposed || !this.initialized || !this.pageVisible || this.screeningActive) {
       return;
     }
@@ -4246,6 +4252,7 @@ export class AppCoordinator {
       return;
     }
     this.batchTesting = true;
+    this.cancelDirectPrewarm();
     this.batchStopRequested = false;
     this.batchTestStatusText = '正在准备测速…';
     // Only this pass owns these catalogue and delay GETs. The standby boot
@@ -4276,29 +4283,30 @@ export class AppCoordinator {
       if (!admitted || stopped()) { return; }
       const plan: ManualProbeScan = await this.proxyManager.prepareManualProbeScan(stopped, pending);
       const names: Array<string> = plan.targets;
-      let finished: number = 0;
+      const previous: number = names.length - plan.remaining.length;
+      let finished: number = previous;
       let unavailable: number = 0;
       let alive: number = 0;
       let lastUpdate: number = 0;
       const collector: DelayBatchCollector = new DelayBatchCollector(BATCH_PING_CONCURRENCY);
       try {
-        if (!plan.current()) { this.batchTestStatusText = '测速已停止'; return; }
+        if (!plan.current()) { this.batchTestStatusText = plan.stopReason(); return; }
         if (names.length === 0) {
           this.batchTestStatusText = '暂无可测速节点';
           this.toast(this.batchTestStatusText);
           return;
         }
-        this.batchTestStatusText = '正在测速 (0/' + names.length.toString() + ')…';
+        this.batchTestStatusText = '正在测速 (' + previous.toString() + '/' + names.length.toString() + ')…';
         this.publish();
-        await runBoundedBatch<string>(names, BATCH_PING_CONCURRENCY,
+        await runBoundedBatch<string>(plan.remaining, BATCH_PING_CONCURRENCY,
           async (name: string, _index: number): Promise<void> => {
             if (!plan.current()) { return; }
             let delay: number = PROBE_OFFLINE;
             try { delay = await plan.measure(name); } catch (_) { delay = PROBE_OFFLINE; }
             if (!plan.current()) { return; }
-            finished++;
             if (delay === PROBE_OFFLINE) { unavailable++; }
             else {
+              finished++;
               if (delay > 0) { alive++; }
               collector.record(name, delay);
             }
@@ -4311,19 +4319,28 @@ export class AppCoordinator {
             }
           });
         if (!plan.current()) {
-          this.batchTestStatusText = this.batchStopRequested ? '测速已停止' : '网络或节点已变化，测速已结束';
+          const reason: string = stopped() ? '测速已停止' : plan.stopReason();
+          this.batchTestStatusText = stopped() && finished === 0 ? reason :
+            reason + '，已测 ' + finished.toString() + '/' + names.length.toString();
           if (!this.disposed) { this.toast(this.batchTestStatusText); }
           return;
         }
         if (collector.hasPending()) { this.flushPingBatch(collector); }
-        this.batchTestStatusText = unavailable === finished ? '控制接口暂不可用，请稍后重试' :
-          formatBatchPingSummary(alive, finished - unavailable) +
-            (unavailable > 0 ? ' · 未完成 ' + unavailable.toString() : '');
+        if (unavailable > 0) {
+          this.batchTestStatusText = finished === 0 ? '控制接口暂不可用，请稍后重试' :
+            '已测 ' + finished.toString() + '/' + names.length.toString() + ' · 未完成 ' + unavailable.toString();
+        } else if (previous > 0) {
+          // Keep historical coverage separate from this network's fresh sample count.
+          this.batchTestStatusText = '累计已测 ' + finished.toString() + '/' + names.length.toString() +
+            (finished > previous ? ' · 本次可用 ' + alive.toString() + '/' + (finished - previous).toString() : '');
+        } else {
+          this.batchTestStatusText = formatBatchPingSummary(alive, finished);
+        }
       } finally {
         plan.finish();
       }
       if (stopped()) { return; }
-      const replenished: boolean = unavailable === 0 && alive > 0 &&
+      const replenished: boolean = previous === 0 && unavailable === 0 && alive > 0 &&
         await this.replenishChainedPoolAfterBatchPass(names);
       if (!replenished && !stopped()) { this.toast(this.batchTestStatusText); }
     } catch (_) {
@@ -4333,12 +4350,18 @@ export class AppCoordinator {
       }
     } finally {
       this.cancelBatchScan = null;
-      if (this.batchStopRequested) { this.batchTestStatusText = '测速已停止'; }
+      if (this.batchStopRequested) {
+        const resume: string = this.proxyManager.manualProbeResumeText();
+        this.batchTestStatusText = '测速已停止' + (resume ? '，' + resume : '');
+      }
       this.batchTesting = false;
       this.batchStopRequested = false;
       if (!this.disposed) {
         this.refreshProxyData();
         this.publish();
+        if (this.pageVisible && this.shouldStartDirectPrewarm()) {
+          this.scheduleDirectPrewarm(DIRECT_PREWARM_BATCH_GAP_MS);
+        }
       }
     }
   }
@@ -7531,6 +7554,7 @@ export class AppCoordinator {
       purityEntries: this.purityEntries,
       batchTesting: this.batchTesting,
       batchTestStatusText: this.batchTestStatusText,
+      batchResumeText: this.batchTesting ? '' : this.proxyManager.manualProbeResumeText(),
       automationState: this.automationDraft ?? this.automationState,
       networkEnv: this.networkEnv,
       chainConfig: this.chainConfig,
@@ -7630,7 +7654,7 @@ export class AppCoordinator {
       return;
     }
     try {
-      uiContext.getPromptAction().showToast({ message: message, duration: 2000 });
+      uiContext.getPromptAction().showToast(systemToastOptions(message, 2000));
     } catch (err) {
       // Toasts are best-effort; never let them break a state transition.
     }

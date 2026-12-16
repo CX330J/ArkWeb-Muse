@@ -53,6 +53,11 @@ assert.equal(v.heroCardModel().idleSummary,'');
 v.batchTesting=false;v.batchTestStatusText='测速已停止';
 assert.equal(v.heroCardModel().idleSummary,v.batchTestStatusText);
 assert.equal(v.heroCardModel().batchLabel,'测速');
+v.nodes=[{name:'sample'}];v.batchResumeText='已测 175/202';v.batchTestStatusText='';
+assert.equal(v.heroCardModel().batchLabel,'继续测速');
+assert.equal(v.heroCardModel().batchAccessibility,'继续测速，已测 175/202');
+assert.equal(v.heroCardModel().idleSummary,'已测 175/202');
+v.nodes=[];v.batchResumeText='';
 v.batchTesting=false;v.snapshot.state=state.IDLE;check(false,false);
 assert.match(view,/if \(this\.subscriptions\.length > 0\) \{\s*GhostButton\(\{\s*label: this\.subscriptions\.length > 1 \? '全部刷新' : '刷新'/);
 assert.match(list,/if \(this\.nodes\.length > 0\) \{\s*Button\('显示全部节点'/);
@@ -71,3 +76,24 @@ assert.match(filter,/if \(this\.hasPendingResult && this\.topNodes\.length === 0
 assert.match(filter,/原生 \/ 家宽标签/);
 assert.match(view,/Text\('巡检间隔'\)/);
 console.log('PASS 9 action states, cached-empty transitions, recovery actions, one target and no duplicate first-result action');
+
+// Exercise one mounted header across state updates. Capturing the first
+// isOn value in a builder makes the reverse tap look like a duplicate.
+const hub=read('ui/hub/ControlHubSheet');
+const change=hub.match(/\.onChange\(\(isOn: boolean\) => \{([\s\S]*?)\n\s*\}\)/);
+assert.ok(change,'native proxy switch handler');
+const js=ts.transpileModule('function change(isOn: boolean){'+change[1]+'}',{compilerOptions:{target:ts.ScriptTarget.ES2021}}).outputText;
+const toggle=Function('ProxyRuntimeState','isRunning',js+';return change;')(state,false);
+const actions=[];
+const mounted={proxySnapshot:{state:state.IDLE},onToggleProxy:on=>actions.push(on)};
+for (const [next,on] of [[state.IDLE,false],[state.IDLE,true],[state.STARTING,true],[state.STARTING,false],
+  [state.RUNNING,true],[state.RUNNING,false],[state.STOPPING,false],[state.STOPPING,true],
+  [state.IDLE,false],[state.IDLE,true]]){
+  mounted.proxySnapshot={state:next};toggle.call(mounted,on);
+}
+assert.deepEqual(actions,[true,false,true]);
+assert.match(hub,/isOn: this\.proxySnapshot\.state === ProxyRuntimeState\.RUNNING/);
+assert.match(hub,/Text\(this\.proxyStatusText\(\)\)/);
+assert.match(hub,/\.enabled\(this\.proxySnapshot\.state !== ProxyRuntimeState\.STARTING\s*&& this\.proxySnapshot\.state !== ProxyRuntimeState\.STOPPING\)/);
+assert.doesNotMatch(hub,/this\.proxyBar\(this\.|this\.updateBanner\(this\./);
+console.log('PASS an open control hub accepts both toggle directions and ignores stale transition callbacks');
