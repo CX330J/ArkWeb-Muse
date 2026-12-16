@@ -50,6 +50,7 @@ export interface NotificationPayload {
   body: string;
   /** Agent identity name, independent of the conversation/page title. */
   agentName?: string;
+  conversationTitle?: string;
   contentStage?: NotificationContentStage;
   /** Protocol completion observed while visible; a receipt, never a shade notification. */
   replyPending?: boolean;
@@ -691,6 +692,7 @@ interface BridgePayloadJson {
   title?: string;
   body?: string;
   agentName?: string;
+  conversationTitle?: string;
   contentStage?: string;
   replyPending?: boolean;
   cloudReceipt?: boolean;
@@ -793,6 +795,7 @@ export function parseBridgePayload(rawOrTitle: string, fallbackBody: string,
           title: parsedTitle.length > 0 ? parsedTitle : 'Muse',
           body: readStringOr(parsed.body, ''),
           agentName: readStringOr(parsed.agentName, ''),
+          conversationTitle: typeof parsed.conversationTitle === 'string' ? parsed.conversationTitle : '',
           contentStage: normalizeContentStage(readStringOr(parsed.contentStage, '')),
           cloudReceipt: parsed.cloudReceipt === true && parsed.source === 'websocket',
           replyComplete: parsed.replyComplete,
@@ -996,6 +999,7 @@ function boundCooldownMap(map: Map<string, number>, nowMs: number, windowMs: num
 class NotificationPreviewRecord {
   body: string = '';
   agentName: string = '';
+  conversationTitle: string = '';
   stage: NotificationContentStage = 'pending';
   at: number = 0;
 }
@@ -1024,9 +1028,11 @@ export class NotificationThrottle {
       const advance: boolean = rank > previousRank && (body.length > 0 || rank === 3);
       const fillBody: boolean = rank >= previousRank && previous.body.length === 0 && body.length > 0;
       const fillName: boolean = previous.agentName.length === 0 && agentName.length > 0;
-      if (!advance && !fillBody && !fillName) {
+      const fillTopic = !previous.conversationTitle && !!payload.conversationTitle;
+      if (!advance && !fillBody && !fillName && !fillTopic) {
         return false;
       }
+      if (!payload.conversationTitle) { payload.conversationTitle = previous.conversationTitle; }
       if (!advance && !fillBody) {
         payload.body = previous.body;
       }
@@ -1055,7 +1061,8 @@ export class NotificationThrottle {
     }
     payload.publicationId = payload.eventId + ':' + payload.contentStage
       + ':' + (payload.body.length > 0 ? 'body' : 'empty')
-      + ':' + (payload.agentName !== undefined && payload.agentName.length > 0 ? 'named' : 'unnamed');
+      + ':' + (payload.agentName !== undefined && payload.agentName.length > 0 ? 'named' : 'unnamed')
+      + (payload.conversationTitle ? ':topic' : '');
     return true;
   }
 
@@ -1070,6 +1077,7 @@ export class NotificationThrottle {
       const key: string = JSON.stringify([payload.profileId, payload.sessionId, payload.messageId]);
       const record: NotificationPreviewRecord = new NotificationPreviewRecord();
       record.body = sanitizeNotificationDisplayText(payload.body, MAX_DISPLAY_BODY_LEN);
+      record.conversationTitle = sanitizeNotificationDisplayText(payload.conversationTitle || '', MAX_DISPLAY_TITLE_LEN);
       record.agentName = sanitizeNotificationDisplayText(
         payload.agentName !== undefined ? payload.agentName : '', MAX_DISPLAY_TITLE_LEN);
       record.stage = payload.contentStage !== undefined ? payload.contentStage : 'preview';
@@ -1492,7 +1500,9 @@ export function formatNotificationDisplay(payload: NotificationPayload): Formatt
   const unreadCount: number = payload.unreadCount > 0
     ? payload.unreadCount
     : unreadCountFromTitleMarker(payload.title);
-  const title: string = agentName.length > 0 ? agentName
+  const topic: string = payload.kind === 'chat'
+    ? sanitizeNotificationDisplayText(payload.conversationTitle || '', 48) : '';
+  const title: string = topic.length > 0 ? topic : agentName.length > 0 ? agentName
     : cleanTitle.length === 0 || isBrandPlaceholderTitle(cleanTitle)
     ? fallbackDisplayTitle(payload.kind, unreadCount)
     : cleanTitle;

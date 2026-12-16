@@ -211,6 +211,14 @@ export const WEB_BACKGROUND_REPLY_OBSERVER: string = [
   "  }catch(e){}",
   "};",
   "window.addEventListener(\"muse-host-visibility\",watchBackgroundReply);",
+  "window.__museCheckLocalReply=function(){",
+  "  if(isForeground()){return 3;}",
+  "  if(!contentBackground()){window.__museHostForeground=false;window.dispatchEvent(new Event('muse-host-visibility'));}",
+  "  var log=chatLog(),turn=replyCursor(log);",
+  "  var mask=10+(document.hidden?1:0)+(log?2:0)+(turn?4:0)+(turn&&turn.assistant?8:0)+(turn&&idOf(turn.node)?16:0)+(turn&&renderedReply(turn)?32:0)+(recentIntent()?64:0)+(deliveredId?128:0);",
+  "  if(turn&&turn.assistant){publishRenderedReply();}",
+  "  return mask;",
+  "};",
   "document.addEventListener(\"visibilitychange\",watchBackgroundReply);",
   "if(document.readyState===\"loading\"){document.addEventListener(\"DOMContentLoaded\",watchBackgroundReply,{once:true});}",
   "else{watchBackgroundReply();}"
@@ -262,6 +270,38 @@ export const WEB_NOTIFICATION_CONTENT_HELPERS: string =
   'for(var i=0;i<keys.length;i++){if(route.searchParams.has(keys[i])){return route.searchParams.get(keys[i])===session;}}' +
   'return false;}catch(e){return false;}};' +
   'var cachedAgentName="";' +
+  "var topicBySession=new Map(),primaryTopic=\"\",primaryKey=\"\";" +
+  "var topicText=function(v){return typeof v===\"string\"?clampText(v,48):\"\";};" +
+  "var validTopicKey=function(v){return typeof v===\"string\"&&/^[A-Za-z0-9_~.-]{1,128}$/.test(v);};" +
+  "var rememberTopic=function(row,fromList){" +
+  " if(!row||typeof row!==\"object\"||row.archived){return;}" +
+  " var id=row.session_id||row.sessionId||row.thread_id||\"\";" +
+  " var root=row.is_primary===true||row.isPrimary===true||(row.is_primary!==false&&row.is_thread===false&&fromList);" +
+  " var title=topicText(row.session_title||row.thread_title||row.conversation_title||(fromList?row.title:\"\"));" +
+  " if(!title||(!root&&!validTopicKey(id))){return;}" +
+  " if(root){primaryTopic=title;primaryKey=id;if(id){mainReplySession=id;}}" +
+  " if(validTopicKey(id)){topicBySession.delete(id);topicBySession.set(id,title);if(topicBySession.size>128){topicBySession.delete(topicBySession.keys().next().value);}}" +
+  "};" +
+  "var rememberTopics=function(v){try{" +
+  " if(!v||typeof v!==\"object\"||Array.isArray(v)){return;}" +
+  " var list=v.sessions||(v.payload&&v.payload.sessions)||(v.result&&v.result.sessions)||(v.data&&v.data.sessions);" +
+  " if(Array.isArray(list)){for(var j=0;j<list.length&&j<256;j++){var item=list[j];if(item&&(typeof item.is_primary===\"boolean\"||typeof item.is_thread===\"boolean\"||item.session_id)){rememberTopic(item,true);}}}" +
+  " var p=v.payload||v;if(p.session&&typeof p.session===\"object\"){rememberTopic(p.session,true);}" +
+  " if(p.session_id&&(p.session_title||p.thread_title||p.conversation_title)){rememberTopic(p,false);}" +
+  " if(v.event===\"session.updated\"||v.event===\"session.created\"||v.event===\"session.renamed\"){rememberTopic(p,true);}" +
+  "}catch(ignore){}};" +
+  "var replyTopic=function(p){try{" +
+  " var id=p.sessionId||\"\",main=p.mainConversation===true||id===\"main\"||!!(id&&(id===mainReplySession||id===primaryKey));" +
+  " if(validTopicKey(id)&&topicBySession.has(id)){return topicBySession.get(id);}" +
+  " if(main&&primaryTopic&&(!primaryKey||!id||id===\"main\"||id===primaryKey)){return primaryTopic;}" +
+  " if(!viewingSession(id,main)){return \"\";}" +
+  " var log=document.querySelector(\"[role=log]\"),name=log&&log.getAttribute(\"data-session-title\");" +
+  " if(!name){var t=document.querySelector(\"[data-session-title],[data-hatch-chat-title],[data-testid=thread-title],[data-testid=conversation-title],main header h1,header [role=heading]\");if(t){name=t.getAttribute(\"data-session-title\")||t.textContent;}}" +
+  " name=topicText(name);" +
+  " if(!name&&!main){name=topicText(String(document.title||\"\").replace(/^\\s*[(（]\\d+[)）]\\s*/,\"\").replace(/\\s*[-–—|·]\\s*Muse$/i,\"\"));}" +
+  " if(!name||name===cachedAgentName||/^(?:Muse(?: Web)?|chat|聊天|主页|新聊天|new chat)$/i.test(name)){return \"\";}" +
+  " return name;" +
+  "}catch(ignore){return \"\";}};" +
   'var rememberIdentity=function(value){try{' +
   'if(!value||typeof value!=="object"||typeof value.name!=="string"){return;}' +
   'cachedAgentName=clampText(value.name,TITLE_MAX_CHARS);' +

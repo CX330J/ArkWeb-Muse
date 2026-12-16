@@ -21,6 +21,10 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { emitter } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import { CoreServices } from '../core/CoreServices';
+import { PERSONAL_PUSH_MODE } from '../core/constants/AppConfig';
+import { PERSONAL_PROFILE, PERSONAL_TARGET } from '../core/notifications/PersonalRoute';
+import { cloudOwnsChat } from '../core/notifications/MuseTimer';
+import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { normalizePoolTargetCount } from '../proxy/core/PoolTargetPolicy';
 import { hasAutoSelectScoreWeight, normalizeAutoSelectScoreWeights } from '../proxy/core/AutoSelectScorePolicy';
 import { AutoSelectScoreWeights } from '../contracts/ProxyContracts';
@@ -1173,6 +1177,11 @@ export class AppCoordinator {
   private readonly conversationReplies: ConversationReplies = new ConversationReplies();
   private notificationRetryTimer: number = -1;
   private notificationRetryAttempt: number = 0;
+  private localReplyEpoch: number = 0;
+  private localReplyTask: number = -1;
+  private localReplyTick: number = -1;
+  private localReplyLimit: number = -1;
+  private lastLocalSubmission: number = 0;
   private notificationRouteRetryTimerId: number = -1;
   private notificationRouteRetryAttempt: number = 0;
   private readonly notificationThrottle: NotificationThrottle = new NotificationThrottle();
@@ -6148,6 +6157,7 @@ export class AppCoordinator {
   }
 
   private acknowledgeLocalReply(payload: NotificationPayload): void {
+    if (PERSONAL_PUSH_MODE) { return; }
     const handled: PushHandledReply | null = handledReplyForPayload(payload);
     if (handled === null) { return; }
     this.cloudPush.acknowledgeReply(payload.profileId, handled).catch((): void => {
@@ -6225,8 +6235,62 @@ export class AppCoordinator {
       this.switching, this.disposed);
   }
 
+  private finishLocalReply(): void {
+    this.localReplyEpoch++;
+    if (this.localReplyTick >= 0) { clearTimeout(this.localReplyTick); }
+    if (this.localReplyLimit >= 0) { clearTimeout(this.localReplyLimit); }
+    this.localReplyTick = -1;
+    this.localReplyLimit = -1;
+    const id = this.localReplyTask;
+    this.localReplyTask = -1;
+    if (id >= 0) {
+      try { backgroundTaskManager.cancelSuspendDelay(id); } catch (e) {}
+    }
+  }
+
+  // Give only a freshly submitted reply a bounded chance to finish in the live WebView.
+  // No network request, session export or interval survives this pending turn.
+  private waitForLocalReply(): void {
+    const profile = this.activeProfile.id;
+    const host = this.controller;
+    if (!PERSONAL_PUSH_MODE || this.localReplyLimit >= 0 || this.isAppForeground() ||
+      this.disposed || this.switching || this.activeProfile.isIncognito || !host ||
+      cloudOwnsChat(profile) || Date.now() - this.lastLocalSubmission > 120000 ||
+      !isMuseOrigin(this.currentUrl) || this.conversationReplies.awaiting(profile).length === 0) { return; }
+    const epoch = ++this.localReplyEpoch;
+    const mount = this.webMountKey;
+    const stop = (): void => { if (epoch === this.localReplyEpoch) { this.finishLocalReply(); } };
+    try {
+      this.localReplyTask = backgroundTaskManager.requestSuspendDelay('等待本次 Muse 回复并显示本地通知', stop).requestId;
+    } catch (err) { this.localReplyTask = -1; }
+    this.localReplyLimit = setTimeout(stop, 30000);
+    CoreServices.logger.info(TAG, 'local wait granted=' + (this.localReplyTask >= 0 ? '1' : '0'));
+    let count: number = 0;
+    const check = (): void => {
+      if (epoch !== this.localReplyEpoch) { return; }
+      if (this.disposed || this.switching || this.isAppForeground() || this.controller !== host ||
+        mount !== this.webMountKey || this.activeProfile.id !== profile || cloudOwnsChat(profile) ||
+        !isMuseOrigin(this.currentUrl) || !this.conversationReplies.awaiting(profile).length) { stop(); return; }
+      const script = '(function(){try{if(location.protocol!=="https:"||!/(^|[.])muse[.]ai$/.test(location.hostname)){return 0;}' +
+        'if(typeof window.__museCheckLocalReply!=="function"){return 1;}' +
+        'return window.__museCheckLocalReply();}catch(e){return 2;}})()';
+      host.runJavaScript(script).then((raw: string): void => {
+        if (epoch !== this.localReplyEpoch) { return; }
+        if (count < 4 || count % 4 === 0) {
+          CoreServices.logger.info(TAG, 'local probe state=' + (/^[0-9]{1,4}$/.test(raw) ? raw : 'invalid'));
+        }
+      }).catch((): void => {}).finally((): void => {
+        if (epoch !== this.localReplyEpoch) { return; }
+        count++;
+        this.localReplyTick = setTimeout(check, count < 5 ? 850 : 2200);
+      });
+    };
+    this.localReplyTick = setTimeout(check, 180);
+  }
+
   private queueWebNotification(payload: NotificationPayload, tag: string,
     scope: NotificationHostScope | undefined): void {
+    if (PERSONAL_PUSH_MODE && payload.kind === 'chat' && cloudOwnsChat(payload.profileId)) { return; }
     const context: common.UIAbilityContext | null = this.context;
     if (context === null || !this.isCurrentNotificationScope(scope)) {
       return;
@@ -6235,8 +6299,8 @@ export class AppCoordinator {
       (): boolean => this.isCurrentNotificationScope(scope)
         && !this.shouldSuppressWebNotification(payload),
       async (candidate: NotificationPayload): Promise<boolean> => {
-        const claimable: PushHandledReply | null = claimableReplyForPayload(candidate);
-        if (candidate.kind === 'chat' && claimable === null &&
+        const claimable: PushHandledReply | null = PERSONAL_PUSH_MODE ? null : claimableReplyForPayload(candidate);
+        if (!PERSONAL_PUSH_MODE && candidate.kind === 'chat' && claimable === null &&
           !await this.cloudPush.shouldPublishUnidentifiedReply(candidate.profileId)) {
           // A title or a legacy tag cannot identify the cloud reply to reserve/acknowledge.
           return false;
@@ -6262,6 +6326,11 @@ export class AppCoordinator {
         }
         if (published) {
           this.conversationReplies.complete(candidate);
+          if (candidate.kind === 'chat' && candidate.profileId === this.activeProfile.id &&
+            this.localReplyLimit >= 0 && (candidate.replyComplete || candidate.source === 'dom')) {
+            this.lastLocalSubmission = 0;
+            this.finishLocalReply();
+          }
           this.acknowledgeLocalReply(candidate);
         }
         return published;
@@ -6275,6 +6344,8 @@ export class AppCoordinator {
    * chat/approval notifications while the user is viewing that conversation.
    */
   private shouldSuppressWebNotification(payload: NotificationPayload): boolean {
+    // Also check at publication time in case the switch changed while a reply was queued.
+    if (PERSONAL_PUSH_MODE && payload.kind === 'chat' && cloudOwnsChat(payload.profileId)) { return true; }
     if (this.conversationReplies.wasRead(payload)) {
       return true;
     }
@@ -6352,12 +6423,20 @@ export class AppCoordinator {
     // group/badge, so the live active profile is authoritative.
     payload.profileId = this.activeProfile.id;
     if (payload.replyPending) {
+      this.lastLocalSubmission = Date.now();
       this.conversationReplies.submitted(payload.profileId, payload.sessionId, payload.eventId, Date.now());
+      if (!this.isAppForeground()) { this.waitForLocalReply(); }
       CoreServices.logger.info(TAG, 'reply lifecycle submitted pending=' +
         this.conversationReplies.awaiting(payload.profileId).length.toString());
       return;
     }
     // Protocol completion ends the turn even when foreground/receipt display is suppressed.
+    if (payload.kind === 'chat' && PERSONAL_PUSH_MODE) {
+      CoreServices.logger.info(TAG, 'local event fg=' + (this.isAppForeground() ? '1' : '0') +
+        ' topic=' + (payload.conversationTitle ? '1' : '0') +
+        ' cloud=' + (cloudOwnsChat(payload.profileId) ? '1' : '0') + ' receipt=' + (payload.cloudReceipt ? '1' : '0') +
+        ' body=' + (payload.body.length > 0 ? '1' : '0') + ' seen=' + (this.shouldSuppressWebNotification(payload) ? '1' : '0'));
+    }
     this.conversationReplies.replyCompleted(payload);
     if (payload.cloudReceipt) {
       if (this.shouldSuppressWebNotification(payload)) {
@@ -6625,6 +6704,10 @@ export class AppCoordinator {
   }
 
   private async revokeCloudPushForSession(profileId: string): Promise<boolean> {
+    if (PERSONAL_PUSH_MODE && profileId === CoreServices.prefs.getString(PERSONAL_PROFILE, '')) {
+      this.toast('请先在绑定账号的通用设置中关闭云端推送并解除绑定');
+      return false;
+    }
     if (this.activeProfile.id === profileId) { this.stopLocalPushPresence(); }
     try {
       await this.cloudPush.disable(profileId, true);
@@ -6638,6 +6721,15 @@ export class AppCoordinator {
   }
 
   private advanceNotificationRoute(route: NotificationRoute): void {
+    if (PERSONAL_PUSH_MODE && route.profileId === PERSONAL_TARGET) {
+      const bound = CoreServices.prefs.getString(PERSONAL_PROFILE, '');
+      if (bound.length === 0) {
+        this.toast('请先在通用设置中登记本机');
+        this.releaseNotificationRoute(route, true);
+        return;
+      }
+      route.profileId = bound;
+    }
     const resolution: NotificationProfileResolution = resolveNotificationTargetProfile(
       this.profiles, this.activeProfile.id, route.profileId);
     if (resolution.missingTarget) {
@@ -7151,6 +7243,7 @@ export class AppCoordinator {
 
   onPageShow(): void {
     if (this.disposed) { return; }
+    this.finishLocalReply();
     const repeated: boolean = this.pageVisible && this.lastNetworkResumeAt > 0 && Date.now() - this.lastNetworkResumeAt < 500;
     this.pageVisible = true;
     if (this.initialized) { this.proxyManager.reconcileNetwork(); }
@@ -7220,6 +7313,7 @@ export class AppCoordinator {
     if (this.disposed) { return; }
     this.pageVisible = false;
     this.cancelBatchScan?.();
+    this.waitForLocalReply();
     this.notificationReadGeneration++;
     this.notificationRetryAttempt = 0;
     this.flushPendingReplies();
@@ -7320,6 +7414,7 @@ export class AppCoordinator {
    * that keep publishing into a dead coordinator.
    */
   dispose(): void {
+    this.finishLocalReply();
     if (this.disposed) { return; }
     if (this.notificationRetryTimer >= 0) { clearTimeout(this.notificationRetryTimer); }
     this.notificationRetryTimer = -1;

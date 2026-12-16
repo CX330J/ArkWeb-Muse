@@ -72,7 +72,22 @@
               "entity.system.home"
             ],
             "actions": [
-              "action.system.home"
+              "ohos.want.action.home"
+            ]
+          },
+          {
+            "actions": [
+              "action.ohos.push.listener"
+            ]
+          },
+          {
+            "actions": [""],
+            "uris": [
+              {
+                "scheme": "musearkweb",
+                "host": "conversation",
+                "pathStartWith": "/v1/"
+              }
             ]
           },
           {

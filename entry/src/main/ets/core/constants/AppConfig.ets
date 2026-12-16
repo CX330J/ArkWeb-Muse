@@ -12,8 +12,9 @@ const HTTPS_PREFIX: string = 'https://';
 export const MUSE_HOME_URL: string = 'https://muse.ai';
 export const MUSE_SDK_TOKENS_URL: string = 'https://gadgets.muse.ai/settings/sdk-tokens';
 
-/** Huawei account and remote push are paused for the current client release. */
-export const CLOUD_SERVICES_ENABLED: boolean = false;
+/** This private build enrolls one phone without a public gateway. */
+export const CLOUD_SERVICES_ENABLED: boolean = true;
+export const PERSONAL_PUSH_MODE: boolean = true;
 
 /** hilog service domain for the whole app ('MU' = 0x4D55). */
 export const APP_LOG_DOMAIN: number = 0x4D55;

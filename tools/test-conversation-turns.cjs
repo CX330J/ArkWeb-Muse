@@ -204,7 +204,7 @@ const compiled = ts.transpileModule('class Harness {' + methods.join('\n') +
     module: ts.ModuleKind.CommonJS } }).outputText;
 const timers = new Map();
 let nextTimer = 1;
-const sandbox = { module: { exports: {} }, parseBridgePayload: models.parseBridgePayload,
+const sandbox = { module: { exports: {} }, PERSONAL_PUSH_MODE: false, parseBridgePayload: models.parseBridgePayload,
   NotificationHostScope: models.NotificationHostScope,
   resolveNotificationThrottleTag: models.resolveNotificationThrottleTag,
   isViewingReplySession: require(path.join(root, 'core/notifications/ConversationReplies.ets')).isViewingReplySession,

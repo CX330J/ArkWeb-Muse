@@ -27,7 +27,7 @@ const c = Object.assign(new Coordinator(), {
   context: {}, pageVisible: true, disposed: false, notificationReadGeneration: 0,
   proxyManager: { setAppForeground: noop }, proxySnapshot: { state: State.IDLE, networkTransitionPending: false },
   downloadState: { visible: false, isDownloading: false }, cancelDirectPrewarm: noop, stopTrafficRefresh: noop,
-  flushPendingReplies: noop, pollLocalPushReceiver: noop, publish: noop
+  waitForLocalReply: noop, flushPendingReplies: noop, pollLocalPushReceiver: noop, publish: noop
 });
 c.subscribeDownloadEvents();
 const send = data => events.get('webDownloadState')({ data });

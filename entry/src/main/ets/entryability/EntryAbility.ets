@@ -19,6 +19,9 @@ import { display, KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { i18n } from '@kit.LocalizationKit';
 import { pushService } from '@kit.PushKit';
+import { onPersonalForeground, refreshPersonalPush } from '../core/notifications/PersonalPush';
+import { isPersonalTap, openPersonalTap } from '../core/notifications/PersonalRoute';
+import { PERSONAL_PUSH_MODE } from '../core/constants/AppConfig';
 import { CoreServices } from '../core/CoreServices';
 import { AppCoordinator } from '../app/AppCoordinator';
 import { appLogger } from '../core/logging/SafeLogger';
@@ -169,11 +172,15 @@ export default class EntryAbility extends UIAbility {
   private contentLoaded: boolean = false;
   private pushTokenSubscribed: boolean = false;
   private readonly onPushTokenChanged: Callback<string> = (_token: string): void => {
+    if (PERSONAL_PUSH_MODE) {
+      refreshPersonalPush(this.context, false, _token);
+      return;
+    }
     AppCoordinator.acquireShared().refreshCloudPush(true);
   };
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    const hasNotification: boolean = this.registerNotificationWant(want);
+    const hasNotification: boolean = this.registerNotificationWant(want, true);
     if (cloudPushSupported()) {
       try {
         pushService.on('tokenUpdate', this, this.onPushTokenChanged);
@@ -328,6 +335,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    if (PERSONAL_PUSH_MODE) { onPersonalForeground(this.context); }
     if (this.mainWindow !== null && this.publishedImeHeightVp > 0) {
       // The IME may have disappeared while this window had no focus.
       this.reconcileImeHeight(this.mainWindow, false);
@@ -439,7 +447,13 @@ export default class EntryAbility extends UIAbility {
    * deep link). Unsafe URLs are dropped; the route itself is still usable
    * for account switching.
    */
-  private registerNotificationWant(want: Want): boolean {
+  private registerNotificationWant(want: Want, cold: boolean = false): boolean {
+    if (PERSONAL_PUSH_MODE && isPersonalTap(want.uri ?? '')) {
+      openPersonalTap(this.context, want.uri ?? '', cold, (route: string): void => {
+        AppCoordinator.acquireShared().queueNotificationRoute(route);
+      });
+      return true;
+    }
     const cloudDelivery: string = getCloudPushDeliveryId(want.uri ?? '');
     if (cloudDelivery.length > 0) {
       AppCoordinator.acquireShared().queueCloudDelivery(cloudDelivery);

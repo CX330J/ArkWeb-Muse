@@ -44,7 +44,7 @@ const source = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8'
 const ast = ts.createSourceFile('Coordinator.ts', source, ts.ScriptTarget.Latest, true);
 const declaration = ast.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'AppCoordinator');
 const names = ['runInit', 'initRuntimeBranch', 'startProxyEarlyIfReady', 'initProfileBranch',
-  'dispose', 'syncBackgroundKeeper', 'syncDownloadKeeper', 'releaseKeeperIfIdle', 'onPageShow', 'onPageHide',
+  'finishLocalReply', 'waitForLocalReply', 'dispose', 'syncBackgroundKeeper', 'syncDownloadKeeper', 'releaseKeeperIfIdle', 'onPageShow', 'onPageHide',
   'queueNotificationRoute', 'queueCloudDelivery', 'releaseNotificationRoute',
   'scheduleNotificationRouteRetry', 'clearNotificationRouteRetry'];
 const methods = names.map(name => {
@@ -52,7 +52,7 @@ const methods = names.map(name => {
   assert.ok(found, name + ' exists');
   return found.getText(ast);
 });
-const sandbox = { module: { exports: {} }, Promise, Date, Map, TAG: 'fixture',
+const sandbox = { module: { exports: {} }, PERSONAL_PUSH_MODE: false, Promise, Date, Map, TAG: 'fixture',
   CoreServices: { logger: log }, BackgroundKeeper, ProxyRuntimeState, AppStorage: {
     get() {},
     setOrCreate(key, value) { assert.equal(key, 'PILL_FADE_KEY'); assert.equal(typeof value, 'string'); }
@@ -69,7 +69,7 @@ vm.runInNewContext(compiled.outputText, sandbox);
 const Coordinator = sandbox.module.exports;
 function coordinator() {
   const value = new Coordinator();
-  Object.assign(value, { disposed: false, context: { filesDir: '/fixture', bundleCodeDir: '/fixture',
+  Object.assign(value, { activeProfile: { id: 'p1' }, disposed: false, context: { filesDir: '/fixture', bundleCodeDir: '/fixture',
     abilityInfo: { name: 'EntryAbility', bundleName: 'fixture.app' } },
     pageVisible: true, initialized: false, proxySnapshot: { state: ProxyRuntimeState.RUNNING },
     pendingCloudDeliveryId: '',
