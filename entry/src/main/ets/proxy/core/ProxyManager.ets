@@ -486,6 +486,10 @@ export const PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS: number = 2200;
 // On a bearer change the first real web proof owns the link. A still-pending
 // proof gets a bounded parallel reserve, never a second concurrent group write.
 const HANDOFF_RESERVE_DELAY_MS: number = 250;
+// Several apps can be listening to the same bearer. Keep a full proof in
+// each but let the visible one have priority over speculative measurements.
+const HIDDEN_HANDOFF_RESERVE_DELAY_MS: number = 1000;
+const HIDDEN_HANDOFF_PROBES: number = 2;
 const HANDOFF_RANKING_RECHECK_MS: number = 5000;
 
 /**
@@ -2298,6 +2302,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private cachedMirroredNodesRef: Array<ProxyNode> | null = null;
   /** Foreground drives the heartbeat cadence (configured FG / >=90 s BG). */
   private appForeground: boolean = true;
+  private expediteHandoff: (() => void) | null = null;
   /** Persisted foreground interval, cooldown, switch and minimum improvement. */
   private autoProbeIntervalSec: number = DEFAULT_AUTO_PROBE_INTERVAL_SEC;
   private autoSwitchCooldownSec: number = DEFAULT_AUTO_SWITCH_COOLDOWN_SEC;
@@ -6897,6 +6902,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (order.length === 0) { return false; }
     const primary: string = order[0];
     const reserve: Array<string> = order.slice(1);
+    const sampled: Array<string> = [primary];
     const started: number = Date.now();
     const deadline: HandoffProofDeadline = new HandoffProofDeadline(started,
       PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS, PIPELINED_SLOT0_MAX_WALL_MS);
@@ -6911,10 +6917,15 @@ export class ProxyManagerImpl implements IProxyManager {
     let comparison: Promise<Array<RouteSample>> | null = null;
     const startReserve = (): Promise<Array<RouteSample>> => {
       if (comparison === null) {
-        comparison = compareProbeWindow(reserve, STARTUP_PROBE_CONCURRENCY - 1,
-          STARTUP_PROBE_TIMEOUT_MS, PIPELINED_BG_VERIFY_HEADSTART_MS, '',
-          (name: string, remaining: number): Promise<number> =>
-            this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, reservesInFlight), current,
+        const group: Array<string> = this.appForeground ? reserve : reserve.slice(0, HIDDEN_HANDOFF_PROBES);
+        const elapsed: number = Math.max(0, Date.now() - started);
+        const budget: number = Math.min(STARTUP_PROBE_TIMEOUT_MS,
+          HANDOFF_RESERVE_DELAY_MS + STARTUP_PROBE_TIMEOUT_MS - elapsed);
+        comparison = compareProbeWindow(group, group.length, budget, PIPELINED_BG_VERIFY_HEADSTART_MS, '',
+          (name: string, remaining: number): Promise<number> => {
+            sampled.push(name);
+            return this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, reservesInFlight);
+          }, current,
           started + PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS)
           .then((rows: Array<RouteSample>): Array<RouteSample> => {
             releaseReserves();
@@ -6932,11 +6943,16 @@ export class ProxyManagerImpl implements IProxyManager {
       return comparison;
     };
     let timer: number = -1;
+    const launch = (): void => {
+      if (timer === -1) { return; }
+      clearTimeout(timer);
+      timer = -1;
+      if (this.expediteHandoff === launch) { this.expediteHandoff = null; }
+      if (current()) { startReserve(); }
+    };
     if (reserve.length > 0) {
-      timer = setTimeout((): void => {
-        timer = -1;
-        if (current()) { startReserve(); }
-      }, HANDOFF_RESERVE_DELAY_MS);
+      if (!this.appForeground) { this.expediteHandoff = launch; }
+      timer = setTimeout(launch, this.appForeground ? HANDOFF_RESERVE_DELAY_MS : HIDDEN_HANDOFF_RESERVE_DELAY_MS);
     }
     let primaryMs: number = 0;
     let selected: string = primary;
@@ -6957,7 +6973,7 @@ export class ProxyManagerImpl implements IProxyManager {
           // These candidates already consumed the primary endpoint budget.
           // A different endpoint can still rescue them, or an untried route
           // may win. Do not restart the same first wave on the same bearer.
-          plan.exhaustedHandoff = { epoch: epoch, networkId: netId, startedAt: started, names: order };
+          plan.exhaustedHandoff = { epoch: epoch, networkId: netId, startedAt: started, names: sampled };
         }
         if (best === null || reserve.indexOf(best.name) < 0) { return false; }
         selected = best.name;
@@ -6981,8 +6997,10 @@ export class ProxyManagerImpl implements IProxyManager {
       this.lastBootSlot0Hit = selected === primary;
       this.bootPlanCache = null;
       this.persistStickyState(true);
-      this.schedulePostBootPoolReplenish(generation);
-      this.schedulePostBootSilentWarmup(generation);
+      if (this.appForeground) {
+        this.schedulePostBootPoolReplenish(generation);
+        this.schedulePostBootSilentWarmup(generation);
+      }
       // Reuse the existing heartbeat to collect comparable RTTs after the page
       // resumes. Never put the web handshake time into the selection history.
       if (this.stickyHeartbeatActive && this.appForeground && this.stickyTimerId !== -1 &&
@@ -6993,6 +7011,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return true;
     } finally {
       closed = true;
+      if (this.expediteHandoff === launch) { this.expediteHandoff = null; }
       releaseReserves();
       deadline.finish();
       if (timer !== -1) { clearTimeout(timer); }
@@ -7001,7 +7020,8 @@ export class ProxyManagerImpl implements IProxyManager {
       this.logInfo('handoff proof primary=' + primaryMs.toString() + 'ms total=' + elapsed.toString() +
         'ms remembered=' + (primary === remembered ? '1' : '0') + ' reserve=' +
         (selected === primary ? '0' : '1') + ' ok=' + (success ? '1' : '0') +
-        ' reserveReady=' + readyMs.toString() + 'ms expired=' + (deadline.expired ? '1' : '0'));
+        ' reserveReady=' + readyMs.toString() + 'ms expired=' + (deadline.expired ? '1' : '0') +
+        ' reserves=' + (sampled.length - 1).toString() + ' visible=' + (this.appForeground ? '1' : '0'));
     }
   }
 
@@ -7741,7 +7761,9 @@ export class ProxyManagerImpl implements IProxyManager {
           }
           const probe = (name: string, remaining: number): Promise<number> =>
             this.probeDelay(name, url, Math.min(probeTimeoutMs, remaining), false);
-          const rows: Array<RouteSample> = await compareProbeWindow(targets, concurrency, end - Date.now(),
+          const workers: number = initial && this.snapshot.networkTransitionPending && !this.appForeground
+            ? Math.min(concurrency, HIDDEN_HANDOFF_PROBES) : concurrency;
+          const rows: Array<RouteSample> = await compareProbeWindow(targets, workers, end - Date.now(),
             initial ? Math.max(graceAfterFirstMs, PIPELINED_BG_VERIFY_HEADSTART_MS) : graceAfterFirstMs,
             incumbent, probe, current);
           if (!current()) { return false; }
@@ -8151,6 +8173,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return;
     }
     this.appForeground = foreground;
+    if (foreground) { this.expediteHandoff?.(); }
     if (!foreground) {
       this.foregroundCatchupPending = false;
       this.clearPostBootPoolReplenish();
