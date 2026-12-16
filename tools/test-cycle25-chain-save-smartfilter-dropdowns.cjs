@@ -257,18 +257,23 @@ test('the compact runner starts from a detached normalized draft and stops witho
   const header = section(runner, '      Row(', '\n      }\n');
   assert.match(header, /Text\('智能筛选'\)\s*\.fontSize\(TITLE_SECTION\)\s*\.fontWeight\(WEIGHT_SEMI\)[^]*?\.layoutWeight\(1\)/);
   const button = header.slice(header.indexOf('Button('));
-  assert.match(button, /^Button\(this\.screeningActive \? '停止' : '筛选', \{ type: ButtonType.Normal \}\)/);
-  for (const attr of ['fontSize(BUTTON_COMPACT)', 'fontWeight(WEIGHT_MEDIUM)', 'height(BUTTON_COMPACT_HEIGHT)',
-    'borderRadius(BUTTON_COMPACT_RADIUS)', 'padding(COMPACT_INSETS)', 'ProxyUiColors.danger(this.darkMode)',
+  assert.match(button, /^Button\(this\.screeningActive \? '停止筛选' : '开始筛选', \{ type: ButtonType.Normal \}\)/);
+  for (const attr of ['fontSize(BUTTON_PRIMARY)', 'fontWeight(WEIGHT_MEDIUM)', 'height(BUTTON_PRIMARY_HEIGHT)',
+    'borderRadius(BUTTON_PRIMARY_RADIUS)', 'padding(PRIMARY_INSETS)', 'ProxyUiColors.danger(this.darkMode)',
     'ProxyUiColors.chipSelected(this.darkMode)', 'readableForegroundOn(', 'onClick(() => this.toggleScreening())']) {
     assert.ok(button.includes(attr), attr);
   }
   assert.doesNotMatch(button, /\.width\('100%'\)|\.layoutWeight/);
   assert.doesNotMatch(runner, /一键智能筛选|PrimaryButton\(/);
-  assert.match(runner, /后台自动补池[^]*?Progress\([\s\S]*?Top 3[^]*?this\.onApplyScreenedNode\(node\.name\)[^]*?应用筛选结果[^]*?this\.onApplyResult\(\)/);
+  assert.match(runner, /Progress\([\s\S]*?Top 3[^]*?this\.onApplyScreenedNode\(node\.name\)[^]*?应用筛选结果[^]*?this\.onApplyResult\(\)/);
+  const poolCard = ui('advanced/PoolTargetCard');
+  assert.doesNotMatch(runner, /后台自动补池/);
+  assert.match(poolCard, /后台自动补池[\s\S]*?pending: this\.saving[\s\S]*?this\.onToggleAutoSilentScreen\(on\)/);
+  assert.match(smart, /if \(this\.preferencesExpanded\)[\s\S]*?过滤无效节点[\s\S]*?仅原生[\s\S]*?多次验证[\s\S]*?保存偏好/);
+  assert.match(smart, /this\.disposed \|\| epoch !== this\.lifecycleEpoch[\s\S]*?this\.preferencesExpanded = !this\.preferencesExpanded/);
   const { Panel } = compile(`${section(smart, 'function cloneStringArray', '@Component')}
     export class Panel {
-      ${methods(smart, 'toggleScreening', 'emitDraft', 'normalizedDraft', 'commitDraft', 'setAutoSilentScreen')}
+      ${methods(smart, 'toggleScreening', 'emitDraft', 'normalizedDraft', 'commitDraft')}
     }`, pure('proxy/core/AutoSelectScorePolicy'));
   const events = [];
   const panel = Object.assign(new Panel(), {
@@ -278,15 +283,14 @@ test('the compact runner starts from a detached normalized draft and stops witho
     onConfigChange(draft) { events.push('draft'); draft.preferredRegions.length = 0; },
     onStartScreening(draft) { events.push('start'); assert.deepEqual(draft.preferredRegions, ['US']);
       assert.equal(draft.ispFilter, ''); assert.equal(draft.dedupeMode, 'server_port'); assert.ok(draft.autoSilentScreen); },
-    onCancelScreening() { events.push('stop'); }, onToggleAutoSilentScreen(on) { events.push(on); }
+    onCancelScreening() { events.push('stop'); }
   });
   panel.toggleScreening();
   panel.screeningActive = true;
   panel.toggleScreening();
-  panel.setAutoSilentScreen(false);
   panel.disposed = true;
   panel.toggleScreening();
-  assert.deepEqual(events, ['draft', 'start', 'stop', false]);
+  assert.deepEqual(events, ['draft', 'start', 'stop']);
 });
 
 const theme = compile(ui('theme/DesignTokens'), {
@@ -318,7 +322,7 @@ test('every disclosure is wired to its own state and every inline reveal is clip
     'proxy/NetworkAutomationCard': [['expanded'], 2],
     'proxy/NodeExplorerView': [['expanded', 'showTimedOut'], 2],
     'advanced/ChainedProxyCard': [['landingExpanded', 'advancedExpanded'], 5],
-    'advanced/SmartFilterPanel': [[], 2],
+    'advanced/SmartFilterPanel': [['preferencesExpanded'], 4],
     'advanced/AutoSelectScoreCard': [['expanded'], 1],
     'advanced/PoolTargetCard': [['expanded'], 1],
     'accounts/AccountTabView': [[], 2],
@@ -356,7 +360,7 @@ test('hub actions remain connected across tabs, standalone sheets, settings and 
     'advanced/AdvancedProxyTabView': 'onChainConfigChange onChainSave onChainToggle onStartScreening onCancelScreening onApplyResult onApplyScreenedNode onFilterSave onToggleAutoSilentScreen onAutoSelectWeightsSave onPoolTargetSave onRunAttributionProbe',
     'advanced/ChainedProxyCard': 'onChainToggle runQuickImport onConfigChange onSave onRunAttributionProbe',
     'advanced/AutoSelectScoreCard': 'onSave latencyPreferredAutoSelectScoreWeights defaultAutoSelectScoreWeights',
-    'advanced/PoolTargetCard': 'onSave normalizePoolTargetCount',
+    'advanced/PoolTargetCard': 'onSave normalizePoolTargetCount onToggleAutoSilentScreen',
     'accounts/AccountTabView': 'onSwitchProfile onCreateProfile onRenameProfile onDeleteProfile onClearSession onOpenIncognito onEditFingerprint onRegenerateFingerprint onOpenSelfTest',
     'accounts/FingerprintDetailSheet': 'onRandomize onOpenSelfTest onSave',
     'accounts/CloudPushPanel': 'enableCloudPush disableCloudPush refreshCloudPushStatus openCloudPushAuthorization onOpenSdkTokenPage saveCloudPushMuseSdkToken clearCloudPushMuseSdkToken',
