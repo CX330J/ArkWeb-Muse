@@ -2230,7 +2230,9 @@ export class ProxyManagerImpl implements IProxyManager {
   private trafficRequest: Promise<ProxyTraffic> | null = null;
   private manualOverrideNetworkKey: string = '';
   private manualOverrideNetworkId: number = 0;
+  private manualOverrideObservation: number = -1;
   private watcherStarted: boolean = false;
+  private watcherGeneration: number = 0;
 
   // ---- sticky health (OpenWrt v3.1 mobile port) ----
   /** Dual-URL probing, 3-round anti-flap, cooldown/quarantine, diversity. */
@@ -2532,12 +2534,20 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   stopNetworkWatcher(): void {
+    // A manual stop can release the UI barrier before a queued watcher
+    // evaluation starts. Neither that callback nor an older proof may reopen.
+    if (this.watcherStarted || this.snapshot.networkTransitionPending || this.pendingNetworkEvaluation !== null) {
+      this.watcherGeneration++;
+      this.networkHandoffEpoch++;
+      this.pendingNetworkEvaluation = null;
+      this.pendingAutomationEval = false;
+      this.networkObservationSettled = true;
+    }
     if (this.watcherStarted) {
       this.watcherStarted = false;
       NetworkWatcher.stop();
     }
     if (this.snapshot.networkTransitionPending === true) {
-      this.networkHandoffEpoch++;
       this.fail('网络监听已停止，无法完成出口验证，请重试');
     }
   }
@@ -2896,6 +2906,8 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.approvedDirectNetworkId = undefined;
     this.approvedNetworkKey = '';
     const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+    const stopObservation: number = NetworkWatcher.observeIdentity(networkId, env.networkKey);
+    if (this.watcherStarted) { NetworkWatcher.deferReusedWifi(env); }
     // A standby PROBE kernel is disposable: stop it so a disable can never
     // leave a probe-only mihomo process behind (a real RUNNING tunnel is left
     // for the fail-closed teardown below).
@@ -2958,12 +2970,20 @@ export class ProxyManagerImpl implements IProxyManager {
       this.snapshot.lastError = '';
       WebEgressGate.block();
       if (this.sameNetwork(epoch, networkId, env.networkKey)) {
+        // Stopping the kernel releases its UI transition, but cannot turn a
+        // raw observation into a settled identity. The watcher owns the retry.
+        const waiting: boolean = this.watcherStarted && !this.networkObservationSettled;
         this.clearNetworkTransition();
-        if (isManual && env.online && networkId > 0) {
+        if (waiting) { this.networkObservationSettled = false; }
+        if (isManual && env.online && networkId > 0 &&
+          stopObservation === NetworkWatcher.observeIdentity(networkId, env.networkKey)) {
           this.manualOverrideNetworkKey = env.networkKey;
           this.manualOverrideNetworkId = networkId;
-          this.approvedNetworkKey = env.networkKey;
-          this.snapshot.approvedDirectNetworkId = networkId;
+          this.manualOverrideObservation = stopObservation;
+          if (!waiting) {
+            this.approvedNetworkKey = env.networkKey;
+            this.snapshot.approvedDirectNetworkId = networkId;
+          }
         }
       }
       this.publish(ProxyRuntimeState.IDLE, true);
@@ -5445,7 +5465,8 @@ export class ProxyManagerImpl implements IProxyManager {
 
   hasCurrentManualOverride(key: string): boolean {
     return key.length > 0 && key === this.manualOverrideNetworkKey && this.manualOverrideNetworkId > 0 &&
-      this.manualOverrideNetworkId === NetworkWatcher.currentNetId();
+      this.manualOverrideNetworkId === NetworkWatcher.currentNetId() &&
+      this.manualOverrideObservation === NetworkWatcher.observeIdentity(this.manualOverrideNetworkId, key);
   }
 
   getLastAutomationDecision(): AutomationDecision | null {
@@ -5470,8 +5491,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.manualOverrideNetworkKey.length > 0) {
       try {
         const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
-        live.suppressedByManualOverride = this.manualOverrideNetworkKey === env.networkKey &&
-          this.manualOverrideNetworkId === NetworkWatcher.currentNetId();
+        live.suppressedByManualOverride = this.hasCurrentManualOverride(env.networkKey);
       } catch (err) {
         // Keep the stored verdict when the environment cannot be read.
       }
@@ -8834,11 +8854,15 @@ export class ProxyManagerImpl implements IProxyManager {
 
   // Foreground may be the first indication of a change while the process was suspended.
   reconcileNetwork(): void {
-    if (this.poolTasksStopped || this.snapshot.networkTransitionPending === true) { return; }
+    if (this.poolTasksStopped) { return; }
+    const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+    const currentId: number = NetworkWatcher.currentNetId();
+    NetworkWatcher.observeIdentity(currentId, env.networkKey);
+    if (this.watcherStarted && NetworkWatcher.reconcileWifi(env)) { return; }
+    if (this.snapshot.networkTransitionPending === true) { return; }
     const id: number | undefined = this.snapshot.approvedDirectNetworkId;
     if (id === undefined) { return; }
-    if (id !== NetworkWatcher.currentNetId() || (this.approvedNetworkKey.length > 0 &&
-      this.approvedNetworkKey !== NetworkWatcher.queryCurrentEnvironment().networkKey)) {
+    if (id !== currentId || (this.approvedNetworkKey.length > 0 && this.approvedNetworkKey !== env.networkKey)) {
       this.beginNetworkChange(true);
     }
   }
@@ -8846,6 +8870,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private sameNetwork(epoch: number, id: number, key: string): boolean {
     if (this.poolTasksStopped || epoch !== this.networkHandoffEpoch) { return false; }
     const now: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+    if (this.watcherStarted && NetworkWatcher.deferReusedWifi(now)) { return false; }
     if (id === NetworkWatcher.currentNetId() && key === now.networkKey) { return true; }
     this.beginNetworkChange(!this.watcherStarted);
     if (this.watcherStarted) {
@@ -8866,8 +8891,13 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.pendingNetworkEvaluation !== null) {
       return this.pendingNetworkEvaluation;
     }
+    const watcher: number = this.watcherGeneration;
     const task: Promise<AutomationDecision> = this.networkEvaluationTail.then(
       (): Promise<AutomationDecision> => {
+        if (watcher !== this.watcherGeneration) {
+          return Promise.resolve(evaluateNetworkPolicy(createDefaultAutomationConfig(),
+            NetworkWatcher.queryCurrentEnvironment(), ''));
+        }
         this.pendingNetworkEvaluation = null;
         return this.runNetworkEvaluation();
       });
@@ -8899,15 +8929,14 @@ export class ProxyManagerImpl implements IProxyManager {
   private async runNetworkEvaluationCore(env: NetworkEnvironmentSnapshot, networkId: number,
     epoch: number): Promise<AutomationDecision> {
     const revision: number = this.automationRevision;
-    if (this.automationSaving) {
+    if (this.automationSaving || (this.watcherStarted && NetworkWatcher.deferReusedWifi(env))) {
       this.pendingAutomationEval = true;
       return evaluateNetworkPolicy(createDefaultAutomationConfig(), env, '');
     }
     if (this.poolTasksStopped) {
       return evaluateNetworkPolicy(createDefaultAutomationConfig(), env, this.manualOverrideNetworkKey);
     }
-    if ((this.snapshot.networkTransitionPending === true && !this.networkObservationSettled) ||
-      this.isKernelLifecycleBusy()) {
+    if (!this.networkObservationSettled || this.isKernelLifecycleBusy()) {
       this.pendingAutomationEval = true;
       const config: NetworkAutomationConfig = await this.getAutomationConfig();
       return evaluateNetworkPolicy(config, env, this.hasCurrentManualOverride(env.networkKey) ? env.networkKey : '');
@@ -8915,7 +8944,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.pendingAutomationEval = false;
     // Two unidentified Wi-Fi networks share the same placeholder key.
     if (this.manualOverrideNetworkKey.length > 0 &&
-      (this.manualOverrideNetworkKey !== env.networkKey || this.manualOverrideNetworkId !== networkId)) {
+      !this.hasCurrentManualOverride(env.networkKey)) {
       this.manualOverrideNetworkKey = '';
       this.manualOverrideNetworkId = 0;
     }
@@ -9086,6 +9115,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (id > 0 && env.online && id === NetworkWatcher.currentNetId()) {
       this.manualOverrideNetworkKey = env.networkKey;
       this.manualOverrideNetworkId = id;
+      this.manualOverrideObservation = NetworkWatcher.observeIdentity(id, env.networkKey);
     } else {
       this.manualOverrideNetworkKey = '';
       this.manualOverrideNetworkId = 0;
