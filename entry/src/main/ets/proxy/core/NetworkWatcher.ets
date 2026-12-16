@@ -91,6 +91,9 @@ export class NetworkWatcher {
   private static confirmingWifiId: number = 0;
   /** A full anonymous retry on this same handle already paid the settling delay. */
   private static settledAnonymousId: number = 0;
+  /** The last name is suspect even if the OS retained its default handle. */
+  private static recheckingWifiId: number = 0;
+  private static hasDirectApproval: (() => boolean) | null = null;
   private static wifiSettleTimer: number = -1;
   /** Last environment handed to listeners; used for change detection. */
   private static lastEnv: NetworkEnvironmentSnapshot | null = null;
@@ -109,7 +112,9 @@ export class NetworkWatcher {
   private static burstAt: number = 0;
 
   /** Start listening; idempotent, re-invocations only swap the listener. */
-  static start(listener: NetworkEnvironmentListener, onTransition?: () => void): void {
+  static start(listener: NetworkEnvironmentListener, onTransition?: () => void,
+    hasDirectApproval?: () => boolean): void {
+    NetworkWatcher.hasDirectApproval = hasDirectApproval ?? null;
     NetworkWatcher.listener = listener;
     NetworkWatcher.transitionListener = onTransition !== undefined ? onTransition : null;
     if (NetworkWatcher.started) {
@@ -193,6 +198,8 @@ export class NetworkWatcher {
     NetworkWatcher.cancelPending();
     NetworkWatcher.cancelWifiSettleRecheck();
     NetworkWatcher.listener = null;
+    NetworkWatcher.hasDirectApproval = null;
+    NetworkWatcher.recheckingWifiId = 0;
     NetworkWatcher.transitionListener = null;
     NetworkWatcher.transitionPending = false;
     NetworkWatcher.lastNetId = 0;
@@ -272,7 +279,11 @@ export class NetworkWatcher {
    * must expire on B even when the handle of A is immediately reused. */
   static observeIdentity(id: number, key: string): number {
     if (id !== NetworkWatcher.observedId || key !== NetworkWatcher.observedKey) {
-      if (id !== NetworkWatcher.observedId) { NetworkWatcher.settledAnonymousId = 0; }
+      if (id !== NetworkWatcher.observedId) {
+        NetworkWatcher.settledAnonymousId = 0;
+        // A rapid A-B-A can already have armed a fresh check for the returning A.
+        if (NetworkWatcher.recheckingWifiId !== id) { NetworkWatcher.recheckingWifiId = 0; }
+      }
       NetworkWatcher.observedId = id;
       NetworkWatcher.observedKey = key;
       NetworkWatcher.observation++;
@@ -309,12 +320,16 @@ export class NetworkWatcher {
     if (id <= 0 || id === confirmedId) { return false; }
     const confirming: boolean = id === NetworkWatcher.confirmingWifiId && NetworkWatcher.pendingTimer >= 0;
     if (isUnknownWifiSsid(env.ssid)) { return confirming; }
-    if (env.networkKey !== NetworkWatcher.lastWifiKey ||
-      (id === NetworkWatcher.lastNetId &&
-        (NetworkWatcher.lastEnv?.networkKey === env.networkKey || NetworkWatcher.settledAnonymousId === id))) {
+    if (env.networkKey !== NetworkWatcher.lastWifiKey) { return false; }
+    if (confirming) { return true; }
+    if (id === NetworkWatcher.recheckingWifiId) {
+      // Forced reads and the independent recheck share the pending debounce.
+      // Once its 80 ms read fires, the old name needs a full confirmation.
+      if (NetworkWatcher.pendingTimer >= 0) { return true; }
+    } else if (id === NetworkWatcher.lastNetId &&
+      (NetworkWatcher.lastEnv?.networkKey === env.networkKey || NetworkWatcher.settledAnonymousId === id)) {
       return false;
     }
-    if (confirming) { return true; }
     const registration: number = NetworkWatcher.registration;
     const generation: number = NetworkWatcher.pendingGeneration;
     NetworkWatcher.suspendIfChanged(env, true);
@@ -339,10 +354,23 @@ export class NetworkWatcher {
     recheck: boolean = false): void {
     const generation: number = NetworkWatcher.pendingGeneration;
     const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
-    const changed: boolean = NetworkWatcher.suspendIfChanged(env, forceBarrier);
+    const id: number = NetworkWatcher.currentNetId();
+    const previous: NetworkEnvironmentSnapshot | null = NetworkWatcher.lastEnv;
+    // A connection signal can precede the SSID update. Hold an approved
+    // direct route, but leave an unchanged verified proxy stream alone.
+    const direct: (() => boolean) | null = NetworkWatcher.hasDirectApproval;
+    const sameHandle: boolean = id > 0 && id === NetworkWatcher.lastNetId &&
+      env.transport === NetworkTransportType.WIFI && previous !== null &&
+      previous.transport === NetworkTransportType.WIFI && !isUnknownWifiSsid(previous.ssid);
+    const returning: boolean = NetworkWatcher.transitionPending && id !== NetworkWatcher.observedId;
+    const suspect: boolean = sameHandle && (returning || env.networkKey !== previous?.networkKey ||
+      (wifiEvent && direct !== null && direct()));
+    const firstCheck: boolean = suspect && NetworkWatcher.recheckingWifiId !== id;
+    if (firstCheck) { NetworkWatcher.recheckingWifiId = id; }
+    const changed: boolean = NetworkWatcher.suspendIfChanged(env, forceBarrier || suspect);
     // The synchronous barrier can stop, restart or force-refresh the watcher.
     if (!NetworkWatcher.started || generation !== NetworkWatcher.pendingGeneration) { return; }
-    if (NetworkWatcher.deferReusedWifi(env)) { return; }
+    if (!firstCheck && NetworkWatcher.deferReusedWifi(env)) { return; }
     if (NetworkWatcher.confirmingWifiId > 0) {
       NetworkWatcher.cancelPending();
     }
@@ -450,6 +478,7 @@ export class NetworkWatcher {
 
   /** Emit the snapshot to the listener when it represents a real change. */
   private static publish(env: NetworkEnvironmentSnapshot, forced: boolean): void {
+    NetworkWatcher.recheckingWifiId = 0;
     const prev: NetworkEnvironmentSnapshot | null = NetworkWatcher.lastEnv;
     if (!forced && !NetworkWatcher.transitionPending && prev !== null &&
       prev.networkKey === env.networkKey && prev.online === env.online &&
@@ -461,6 +490,7 @@ export class NetworkWatcher {
     NetworkWatcher.lastEnv = env;
     if (env.transport === NetworkTransportType.WIFI && !isUnknownWifiSsid(env.ssid)) {
       NetworkWatcher.lastWifiKey = env.networkKey;
+      NetworkWatcher.settledAnonymousId = 0;
     }
     NetworkWatcher.lastNetId = NetworkWatcher.currentNetId();
     NetworkWatcher.transitionPending = false;

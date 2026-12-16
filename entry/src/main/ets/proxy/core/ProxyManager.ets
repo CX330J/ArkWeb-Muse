@@ -2528,6 +2528,8 @@ export class ProxyManagerImpl implements IProxyManager {
     }, (): void => {
       // Cut transport before debounce, policy I/O or any ArkUI render.
       this.beginNetworkChange(false);
+    }, (): boolean => {
+      return this.state === ProxyRuntimeState.IDLE && (this.snapshot.approvedDirectNetworkId ?? 0) > 0;
     });
     // Manual override protection keys off the CURRENT network; seed it.
     NetworkWatcher.refreshNow();

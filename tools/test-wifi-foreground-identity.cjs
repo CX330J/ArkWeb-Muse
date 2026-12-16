@@ -287,6 +287,127 @@ process.on('beforeExit', () => {
     } finally { MihomoCore.stopAsync = stop; }
     console.log('PASS a stopped watcher cannot resurrect a queued direct approval after manual teardown');
   }
+  {
+    const m = await start();
+    const at = now;
+    callbacks.wifiConnectionChange(1);
+    assert.equal(gate.isOpen(), false);
+    for (let i = 0; i < 11; i++) {
+      await advance(m, 50);
+      await resume(m);
+      watcher.refreshNow();
+      callbacks.netCapabilitiesChange({ netHandle: { netId: 1 } });
+    }
+    assert.deepEqual(direct(), [], 'a forced read cannot interrupt the same-handle Wi-Fi retry');
+    await advance(m, 29);
+    assert.deepEqual(direct(), []);
+    await advance(m, 1);
+    assert.deepEqual(direct(), [[at + 580, 0, 1]], 'the same handle keeps its 80 + 500 ms schedule');
+    assert.equal(timers.size, 0);
+    m.stopNetworkWatcher();
+    console.log('PASS forced reads and callback storms preserve the one-shot same-handle Wi-Fi recheck');
+  }
+  {
+    const m = await start();
+    net.ssid = '';
+    callbacks.netCapabilitiesChange({ netHandle: { netId: 1 } });
+    await advance(m, 55);
+    net.ssid = 'home';
+    await advance(m, 25);
+    await resume(m);
+    assert.deepEqual(direct(), [], 'same-handle anonymous-to-old SSID must not grant at 80 ms');
+    await advance(m, 300);
+    net.ssid = 'different';
+    await advance(m, 880);
+    assert.deepEqual(direct(), []);
+    assert.equal(m.state, State.RUNNING);
+    m.stopNetworkWatcher();
+    console.log('PASS an anonymous same-handle callback cannot restore a stale name at 80 ms');
+  }
+  {
+    const m = await start();
+    net.ssid = '';
+    callbacks.netAvailable({ netId: 1 });
+    await advance(m, 680);
+    assert.deepEqual(direct(), []);
+    assert.equal(m.snapshot.networkTransitionPending, false);
+    net.ssid = 'home';
+    const at = now;
+    callbacks.wifiConnectionChange(1);
+    await advance(m, 80);
+    assert.deepEqual(direct(), [[at + 80, 0, 1]], 'a completed anonymous retry can recover without another slow wait');
+    opened.length = 0;
+    net.ssid = '';
+    callbacks.netAvailable({ netId: 1 });
+    await advance(m, 55);
+    net.ssid = 'home';
+    await resume(m);
+    watcher.refreshNow();
+    await advance(m, 524);
+    assert.deepEqual(direct(), [], 'a previous anonymous retry is not a permanent fast pass');
+    await advance(m, 1);
+    assert.deepEqual(direct().map(row => row[2]), [1]);
+    m.stopNetworkWatcher();
+    console.log('PASS full anonymous retry permits a fast recovery only until the next identity change');
+  }
+  {
+    const m = await start();
+    callbacks.wifiConnectionChange(1);
+    await advance(m, 90);
+    Object.assign(net, { netId: 2, bearer: 2, ssid: '' });
+    const at = now;
+    callbacks.netAvailable({ netId: 2 });
+    await advance(m, 80);
+    assert.equal(m.state, State.RUNNING);
+    assert.ok(opened.some(([t, port]) => t <= at + 80 && port === 7891));
+    await advance(m, 900);
+    assert.deepEqual(direct(), []);
+    assert.equal(enables, 1);
+    assert.equal(timers.size, 0);
+    m.stopNetworkWatcher();
+    console.log('PASS cellular preempts same-handle confirmation without stale direct approvals');
+  }
+  for (const firstName of ['', 'home']) {
+    const m = await start();
+    Object.assign(net, { netId: 2, ssid: '' });
+    callbacks.netAvailable({ netId: 2 });
+    Object.assign(net, { netId: 1, ssid: firstName });
+    callbacks.netCapabilitiesChange({ netHandle: { netId: 1 } });
+    await advance(m, 55);
+    net.ssid = 'home';
+    await advance(m, 25);
+    await resume(m);
+    assert.deepEqual(direct(), [], 'a returned handle cannot renew the prior approval at 80 ms');
+    await advance(m, 300);
+    net.ssid = 'different';
+    await advance(m, 880);
+    assert.deepEqual(direct(), []);
+    assert.equal(m.state, State.RUNNING);
+    m.stopNetworkWatcher();
+  }
+  console.log('PASS rapid A-B-A callbacks retain the returning handle check for anonymous and stale names');
+  {
+    const m = await start();
+    net.ssid = 'different';
+    callbacks.netAvailable({ netId: 1 });
+    await advance(m, 80);
+    assert.equal(m.state, State.RUNNING);
+    assert.equal(gate.isOpen(), true);
+    const before = gate.generation();
+    for (let i = 0; i < 15; i++) {
+      callbacks.wifiConnectionChange(1);
+      callbacks.netCapabilitiesChange({ netHandle: { netId: 1 } });
+      await advance(m, 25);
+    }
+    await advance(m, 850);
+    assert.equal(gate.generation(), before);
+    assert.equal(enables, 1);
+    assert.equal(gate.isOpen(), true);
+    assert.deepEqual(direct(), []);
+    assert.equal(timers.size, 0);
+    m.stopNetworkWatcher();
+    console.log('PASS duplicate same-handle Wi-Fi signals leave a verified active proxy route open');
+  }
   watcher.stop();
   finished = true;
 })().catch(error => { console.error(error.stack); process.exitCode = 1; });
