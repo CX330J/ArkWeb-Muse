@@ -1,4 +1,5 @@
 import { StartupLoadingView } from '../ui/shell/StartupLoadingView';
+import { NetworkHandoffToast } from '../ui/shell/NetworkHandoffToast';
 import { ProxyMode, ScreeningPhase, ProxyRuntimeState as CapsuleProxyState } from '../contracts/ProxyContracts';
 /**
  * Index — Phase 3 application shell: keyed web host, right-edge pill,
@@ -106,6 +107,7 @@ struct Index {
    * menu) must be torn down before it can leak across profiles.
    */
   private lastWebMountKey: string = '';
+  private handoffToast: NetworkHandoffToast = new NetworkHandoffToast();
   /** Plain field: web sheet changes need no ArkUI layout/state publication. */
   private webSheetOpen: boolean = false;
 
@@ -118,6 +120,8 @@ struct Index {
     // `initialized === true`), so no state is ever missed.
     this.coordinator.bindUiContext(uiContext);
     this.unsubscribe = this.coordinator.subscribe((snap: AppUiSnapshot): void => {
+      this.handoffToast.update(uiContext, snap.proxyGateReady,
+        snap.proxySnapshot.networkTransitionPending === true, snap.proxyGateError.length > 0);
       this.ui = snap;
     });
     const host = uiContext.getHostContext();
@@ -137,6 +141,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.handoffToast.dispose();
     this.coordinator.setHubVisible(false);
     if (this.unsubscribe !== null) {
       this.unsubscribe();
@@ -149,13 +154,17 @@ struct Index {
   }
 
   onPageShow(): void {
+    this.handoffToast.setVisible(true);
     this.coordinator.onPageShow();
     // Deferred permission UX: the system dialog is only legal after the UI
     // has loaded, so the first page show is the earliest safe point.
     this.coordinator.ensureNotificationPermissionOnFirstShow();
   }
 
-  onPageHide(): void { this.coordinator.onPageHide(); }
+  onPageHide(): void {
+    this.handoffToast.setVisible(false);
+    this.coordinator.onPageHide();
+  }
 
   private dismissCapsuleSettings(): boolean {
     if (!this.hubVisible || this.hubTab !== HubTab.ACCOUNTS ||
