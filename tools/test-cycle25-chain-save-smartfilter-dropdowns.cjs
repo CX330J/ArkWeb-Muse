@@ -58,7 +58,7 @@ const { Coordinator } = compile(`
   ${section(app, 'const PROXY_ENABLE_RECOVERY_RETRY_MS', '/**')}
   ${methods(app, 'buildEnableOutcome', 'buildKernelReloadOutcome')}
   export class Coordinator {
-    ${methods(app, 'saveChainConfig', 'cloneChainConfig', 'runChainConfigTransition', 'chainSaveObsolete',
+    ${methods(app, 'saveChainConfig', 'cloneChainConfig', 'fixedTransitIssue', 'runChainConfigTransition', 'chainSaveObsolete',
       'applySavedChain', 'chainApplyFailure', 'applyKernelConfigChange', 'enableKernelWithRecovery', 'errText')}
   }`, {
   ...contracts, ...queue, ...helpers, ...pure('app/LastExitMemory'), ...pure('proxy/core/ProxyRecoveryPolicy'),
@@ -77,7 +77,7 @@ function fixture({ state = State.IDLE, mode = Mode.DIRECT, required = true, manu
   const config = { enabled: true, landing: { enabled: true, server: 'example.invalid', port: 443,
     username: ' user ', protocol: LandingProtocol.HTTP, passwordEncrypted: '', uuidOrSecretEncrypted: '' } };
   const manager = {
-    isBusy: () => elapsed < busyUntil, getSnapshot: () => live, getLoadedNodes: () => Array(nodes),
+    invalidateStandbyChain() {}, isBusy: () => elapsed < busyUntil, getSnapshot: () => live, getLoadedNodes: () => Array(nodes),
     async setMode(target) {
       assert.equal(this.isBusy(), false);
       calls.push('mode');
@@ -93,7 +93,7 @@ function fixture({ state = State.IDLE, mode = Mode.DIRECT, required = true, manu
   Object.assign(c, {
     proxyManager: manager, lifecycleQueue: new queue.ProxyLifecycleQueue(() => manager.isBusy()),
     proxyRequired: required, manualDirectIntent: manual, chainSaveRequestSeq: 0, disposed: false,
-    subs: { list: () => records }, settings: { async saveChainAdvanced(value) { saved.push(value); } },
+    subs: { list: () => records }, settings: { getCached: () => ({ chainAdvanced: {} }), async saveChainAdvanced(value) { saved.push(value); } },
     cancelDirectPrewarm() {}, persistLastProxyMode() {}, refreshProxyData() {}, refreshGateView() {}, publish() {},
     toast(message) { messages.push(message); }, async pauseProxyTransition(ms) { elapsed += ms; }
   });
