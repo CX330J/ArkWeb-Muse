@@ -28,9 +28,11 @@ for (const source of [index, read('app/ShellPanels')]) {
 const modes = [];
 const heights = [];
 const listeners = new Map();
+let overlap = 0;
 const ui = { setKeyboardAvoidMode: mode => modes.push(mode), px2vp: px => px / 2 };
 const win = {
   getUIContext: () => ui,
+  getWindowAvoidArea: () => ({ bottomRect: { height: overlap } }),
   on: (event, callback) => listeners.set(event, callback),
   off(event, callback) {
     assert.equal(listeners.get(event), callback);
@@ -43,6 +45,7 @@ const modules = {
   '../core/constants/StorageKeys': { IME_HEIGHT_VP: 'imeVp' },
   '../core/logging/SafeLogger': { appLogger: { info() {}, errorObject(tag, message, err) { throw err; } } }
 };
+modules['../app/AppCoordinator'] = { AppCoordinator: { acquireShared: () => ({ onPageShow() {} }) } };
 const abilityModule = {};
 const { outputText } = ts.transpileModule(entry, {
   compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
@@ -62,7 +65,46 @@ for (const height of [600, 720]) {
 }
 listeners.get('keyboardHeightChange')(0);
 assert.deepEqual(heights, [['imeVp', 300], ['imeVp', 360], ['imeVp', 0]]);
+listeners.get('keyboardHeightChange')(700);
+listeners.get('keyboardDidHide')({});
+assert.deepEqual(heights.at(-1), ['imeVp', 0], 'hide completion repairs a lost zero height callback');
+const length = heights.length;
+const staleKeyboard = listeners.get('keyboardHeightChange');
+const staleHide = listeners.get('keyboardDidHide');
+const staleAvoid = listeners.get('avoidAreaChange');
+staleKeyboard(700);
+staleAvoid({ type: 1, area: { bottomRect: { height: 720 } } });
+assert.equal(heights.length, length, 'late positive samples cannot lift a closed keyboard again');
+overlap = 640;
+staleKeyboard(640);
+staleHide({});
+assert.deepEqual(heights.at(-1), ['imeVp', 320], 'a late hide does not clear a reopened keyboard');
+const replacement = new Map();
+const next = {
+  ...win, on: (type, cb) => replacement.set(type, cb),
+  off(type, cb) { assert.equal(replacement.get(type), cb); replacement.delete(type); }
+};
+ability.publishWindowMetrics = ability.publishAvoidAreaInsets = ability.applyWindowChrome = () => {};
+overlap = 0;
+ability.onWindowStageRestore({ getMainWindowSync: () => next });
+assert.equal(listeners.size, 0, 'all four listeners detached from original window');
+assert.equal(replacement.size, 4);
+assert.deepEqual(modes, [4, 4], 'restored window keeps NONE');
+assert.deepEqual(heights.at(-1), ['imeVp', 0]);
+overlap = 800;
+staleKeyboard(800);
+staleHide({});
+staleAvoid({ type: 1, area: { bottomRect: { height: 800 } } });
+assert.deepEqual(heights.at(-1), ['imeVp', 0], 'callbacks queued on the old stage are ignored');
+replacement.get('keyboardHeightChange')(800);
+assert.deepEqual(heights.at(-1), ['imeVp', 400]);
+overlap = 0;
+ability.reapplyWindowChrome = () => {};
+ability.onForeground();
+assert.deepEqual(heights.filter(([key]) => key === 'imeVp').at(-1), ['imeVp', 0],
+  'foreground reconciles a hide while unfocused');
 ability.detachWindowListeners();
+assert.equal(replacement.size, 0);
 assert.equal(listeners.size, 0);
 assert.match(read('ui/shell/EdgeControlPill'), /@StorageProp\(IME_HEIGHT_VP\)\s*@Watch\('onImeHeightChanged'\)/);
 assert.doesNotMatch(index, /@Storage(?:Prop|Link)\(IME_HEIGHT_VP\)/);

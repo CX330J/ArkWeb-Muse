@@ -140,6 +140,10 @@ export function resolveImeHeightFromAvoidArea(type: number, typeKeyboardValue: n
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | null = null;
+  // A restored stage can replace mainWindow before we unsubscribe the old one.
+  private listenerWindow: window.Window | null = null;
+  private onKeyboardHiddenCallback: ((info: window.KeyboardInfo) => void) | null = null;
+  private imeHiddenAtMs: number = -1;
   // Named callback members: window.off() only unregisters when handed the
   // same function reference, so re-entry does not accumulate listeners.
   private onAvoidAreaChangeCallback: ((data: window.AvoidAreaOptions) => void) | null = null;
@@ -317,11 +321,17 @@ export default class EntryAbility extends UIAbility {
       this.publishAvoidAreaInsets(windowClass);
       this.subscribeWindowListeners(windowClass);
       this.applyWindowChrome(windowClass);
+      this.applyKeyboardAvoidMode(windowClass);
+      this.reconcileImeHeight(windowClass, false);
     }
     appLogger.info(TAG, 'ability onWindowStageRestore');
   }
 
   onForeground(): void {
+    if (this.mainWindow !== null && this.publishedImeHeightVp > 0) {
+      // The IME may have disappeared while this window had no focus.
+      this.reconcileImeHeight(this.mainWindow, false);
+    }
     // Publish app-level foreground state for notification suppression.
     AppStorage.setOrCreate(APP_FOREGROUND_KEY, true);
     AppCoordinator.acquireShared().onPageShow();
@@ -689,12 +699,44 @@ export default class EntryAbility extends UIAbility {
 
   // ==================== Window listeners ====================
 
+  private readImeOverlap(windowClass: window.Window): number | null {
+    try {
+      const px: number = windowClass.getWindowAvoidArea(window.AvoidAreaType.TYPE_KEYBOARD).bottomRect.height;
+      return Number.isFinite(px) && px >= 0 ? px : null;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  private reconcileImeHeight(windowClass: window.Window, didHide: boolean): void {
+    const overlap: number | null = this.readImeOverlap(windowClass);
+    // A delayed hide event must not clear a keyboard that has already reopened.
+    if (overlap === null && !didHide) { return; }
+    this.imeHiddenAtMs = (overlap ?? 0) === 0 ? Date.now() : -1;
+    this.writeImeHeight(overlap ?? 0);
+  }
+
+  private acceptImeHeight(windowClass: window.Window, heightPx: number): void {
+    if (heightPx > 0 && this.imeHiddenAtMs >= 0) {
+      // Confirm the first positive sample after hide. A late candidate-panel
+      // callback can otherwise strand both the pill and the page above the IME.
+      // A new keyboard can publish its height before getWindowAvoidArea catches
+      // up, so this extra read only guards the tail of the closing animation.
+      if (Date.now() - this.imeHiddenAtMs < 350 && this.readImeOverlap(windowClass) === 0) { return; }
+      this.imeHiddenAtMs = -1;
+    }
+    this.writeImeHeight(heightPx);
+  }
+
   private subscribeWindowListeners(windowClass: window.Window): void {
     // Detach first so repeated entry never accumulates listeners.
     this.detachWindowListeners();
+    this.listenerWindow = windowClass;
+    this.imeHiddenAtMs = -1;
 
     const avoidAreaCb: (data: window.AvoidAreaOptions) => void =
       (data: window.AvoidAreaOptions): void => {
+        if (this.listenerWindow !== windowClass) { return; }
         if (data.type === window.AvoidAreaType.TYPE_SYSTEM
           || data.type === window.AvoidAreaType.TYPE_CUTOUT) {
           // Recompute instead of trusting one rect: the top inset must be
@@ -715,16 +757,19 @@ export default class EntryAbility extends UIAbility {
           const imeHeightPx: number | null = resolveImeHeightFromAvoidArea(
             data.type, window.AvoidAreaType.TYPE_KEYBOARD, data.area.bottomRect.height);
           if (imeHeightPx !== null) {
-            this.writeImeHeight(imeHeightPx);
+            this.acceptImeHeight(windowClass, imeHeightPx);
           }
         }
       };
     const sizeCb: (size: window.Size) => void = (size: window.Size): void => {
-      this.writeSize(size.width, size.height);
+      if (this.listenerWindow === windowClass) { this.writeSize(size.width, size.height); }
     };
     // The floating pill still needs the keyboard height in vp when the root stays fixed.
     const keyboardCb: (heightPx: number) => void = (heightPx: number): void => {
-      this.writeImeHeight(heightPx);
+      if (this.listenerWindow === windowClass) { this.acceptImeHeight(windowClass, heightPx); }
+    };
+    const hiddenCb: (info: window.KeyboardInfo) => void = (_info: window.KeyboardInfo): void => {
+      if (this.listenerWindow === windowClass) { this.reconcileImeHeight(windowClass, true); }
     };
 
     try {
@@ -745,10 +790,20 @@ export default class EntryAbility extends UIAbility {
     } catch (err) {
       appLogger.errorObject(TAG, 'keyboardHeightChange subscribe exception', err as Object);
     }
+    try {
+      windowClass.on('keyboardDidHide', hiddenCb);
+      this.onKeyboardHiddenCallback = hiddenCb;
+    } catch (_err) {
+      // Height and avoid-area events still work on devices without this event.
+      appLogger.warn(TAG, 'Keyboard hide completion unavailable');
+    }
   }
 
   private detachWindowListeners(): void {
-    const windowClass: window.Window | null = this.mainWindow;
+    const windowClass: window.Window | null = this.listenerWindow;
+    const hiddenCb: ((info: window.KeyboardInfo) => void) | null = this.onKeyboardHiddenCallback;
+    this.listenerWindow = null;
+    this.onKeyboardHiddenCallback = null;
     const avoidAreaCb: ((data: window.AvoidAreaOptions) => void) | null =
       this.onAvoidAreaChangeCallback;
     const sizeCb: ((size: window.Size) => void) | null = this.onWindowSizeChangeCallback;
@@ -778,6 +833,13 @@ export default class EntryAbility extends UIAbility {
         windowClass.off('keyboardHeightChange', keyboardCb);
       } catch (err) {
         appLogger.errorObject(TAG, 'keyboardHeightChange unsubscribe exception', err as Object);
+      }
+    }
+    if (hiddenCb !== null) {
+      try {
+        windowClass.off('keyboardDidHide', hiddenCb);
+      } catch (_err) {
+        appLogger.warn(TAG, 'Keyboard hide listener cleanup unavailable');
       }
     }
   }

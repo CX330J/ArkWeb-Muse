@@ -92,7 +92,7 @@ test('MuseWebHost disables ArkUI drag recognizer and keeps pinch-zoom default', 
   assert.match(host,
     /private armFrameRateBoost\(touchKind: number\): void \{\s*if \(this\.frameBoostUnavailable \|\| this\.disposed \|\| !this\.nativeForeground \|\|\s*!this\.frameBoostSurfaceVisible\) \{/);
   assert.match(host,
-    /private onNativeForegroundChanged\(\): void \{\s*if \(!this\.nativeForeground\) \{[\s\S]*?this\.stopFrameRateBoost\(\);\s*\}\s*this\.syncNotificationForeground\(\);\s*\}/);
+    /private onNativeForegroundChanged\(\): void \{\s*if \(!this\.nativeForeground\) \{[\s\S]*?this\.stopFrameRateBoost\(\);\s*\}\s*this\.webIme\?\.setForeground\(this\.nativeForeground\);\s*this\.syncNotificationForeground\(\);\s*\}/);
   assert.match(host,
     /aboutToDisappear\(\): void \{[\s\S]*?this\.stopFrameRateBoost\(\);\s*this\.frameBooster\.dispose\(\);/);
 });

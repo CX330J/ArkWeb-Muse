@@ -141,6 +141,8 @@ import { buildNotificationForegroundScript } from './WebNotificationContent';
 import { isFilePickerActive } from './WebFileChooser';
 import { WEB_SHEET_BACK_JS } from './WebSheetNavigation';
 import { BLUR_NOTIFICATION_EDITOR_JS } from './WebNotificationKeyboard';
+import { IME_HEIGHT_VP } from '../core/constants/StorageKeys';
+import { restoreImeViewport, WebImeRecovery } from './WebImeRecovery';
 import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
 import {
   BlanklessCommitResult,
@@ -553,6 +555,9 @@ export struct MuseWebHost {
   @Prop hostMountKey: string = '';
   @StorageProp(APP_FOREGROUND_KEY) @Watch('onNativeForegroundChanged')
   private nativeForeground: boolean = true;
+  @StorageProp(IME_HEIGHT_VP) @Watch('onWebImeHeightChanged')
+  private webImeHeightVp: number = 0;
+  private webIme: WebImeRecovery | null = null;
   private notificationScope: NotificationHostScope = new NotificationHostScope('', '');
   /** Incognito mode for the underlying ArkWeb profile. */
   @Prop isIncognito: boolean = false;
@@ -888,6 +893,7 @@ export struct MuseWebHost {
       // in the background; the next foreground gesture starts a fresh window.
       this.stopFrameRateBoost();
     }
+    this.webIme?.setForeground(this.nativeForeground);
     this.syncNotificationForeground();
   }
 
@@ -1348,8 +1354,26 @@ export struct MuseWebHost {
     if (defer) {
       // Let the renderer return from its synchronous input-method callback before blurring.
       Promise.resolve().then((): void => { this.blurNotificationEditor(); });
+    } else if (!this.disposed && isMuseOrigin(this.navigation.requestedUrl())) {
+      // Keep the synchronous ArkWeb input callback free of controller calls.
+      if (this.webIme === null) {
+        this.webIme = new WebImeRecovery((height: number): void => this.restoreWebViewport(height));
+      }
+      this.webIme.attach(this.webImeHeightVp, this.nativeForeground);
     }
     return { useSystemKeyboard: !defer };
+  }
+
+  private onWebImeHeightChanged(): void {
+    this.webIme?.heightChanged(this.webImeHeightVp);
+  }
+
+  private restoreWebViewport(imeVp: number): void {
+    if (this.webImeHeightVp !== 0 || !this.nativeForeground || !this.canTouchController() ||
+      !this.isTrustedBridgePage() || this.notificationKeyboardDeferred) {
+      return;
+    }
+    restoreImeViewport(this.controller, imeVp);
   }
 
   private navigateNotificationTarget(target: string): boolean {
@@ -1791,6 +1815,8 @@ export struct MuseWebHost {
   aboutToDisappear(): void {
     // Dispatch document-owned receiver cleanup while the old controller is live.
     // Background visibility changes keep the receiver alive and never use this path.
+    this.webIme?.reset();
+    this.webIme = null;
     this.disposeSideReceivers();
     // Iter 51: order matters. Flip BOTH flags before other teardown so any callback that
     // re-enters during teardown (engine events, pending microtasks) sees a
@@ -2257,6 +2283,7 @@ export struct MuseWebHost {
             }
           })
           .onPageBegin((event: OnPageBeginEvent) => {
+            this.webIme?.reset();
             if (this.disposed) {
               return;
             }
@@ -2443,6 +2470,7 @@ export struct MuseWebHost {
             }
           })
           .onRenderExited((event: OnRenderExitedEvent) => {
+            this.webIme?.reset();
             if (this.disposed) {
               return;
             }

@@ -7,6 +7,16 @@
       "tablet",
       "2in1"
     ],
+    "pages": "$profile:viewport_pages",
+    "abilities": [
+      {
+        "name": "ViewportTestAbility",
+        "srcEntry": "./ets/viewport/ViewportTestAbility.ets",
+        "startWindowIcon": "$media:layered_image",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": true
+      }
+    ],
     "deliveryWithInstall": true,
     "installationFree": false
   }
