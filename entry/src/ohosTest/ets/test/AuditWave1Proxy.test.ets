@@ -181,8 +181,7 @@ function makeBuildInput(data: ParsedSubscriptionData, mode: ProxyMode,
     parsed: data,
     groupSelections: new Map<string, string>(),
     mode: mode,
-    chainInjection: chain,
-    preferUsOrder: true
+    chainInjection: chain
   };
   return input;
 }

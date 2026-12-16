@@ -182,8 +182,7 @@ function makeBuildInput(data: ParsedSubscriptionData, mode: ProxyMode,
     parsed: data,
     groupSelections: selections,
     mode: mode,
-    chainInjection: chain,
-    preferUsOrder: true
+    chainInjection: chain
   };
   return input;
 }

@@ -13,14 +13,13 @@
  *       alive floor is restored.
  *
  *  2. FREE OUT-OF-POOL PING / SELECT (`pingNode` / `selectNode`):
- *     - `planOutOfPoolProbe` NEVER yields an unprobed refusal for a loaded
- *       node: live chain -> hot-admit -> plain 1-hop fallback;
+ *     - a loaded node must resolve to a complete active or passive path.
  *     - `resolveLoadedNodeName` (exact + YAML-Unicode-decoded);
  *     - `resolveChainedSelectionTarget` resolves a loaded out-of-pool row to a
  *       strict 2-hop chain, never a plain 1-hop name;
  *     - `resolveDeadPreferredTap` keeps the fail-closed gate semantics;
  *     - `shouldReplenishChainedPool` policy stays pinned;
- *     - `shouldRecordPingSample` never records a transient group-read failure.
+ *     - `resolvePingVerdict` never records a transient group-read failure.
  *
  *  3. STICKY COORDINATION:
  *     - `recordChainProbe` updates the node reputation WITHOUT poisoning the
@@ -41,9 +40,7 @@ import {
   MIN_ALIVE_AUTO_SCREEN_THRESHOLD,
   NodeLookupIndexes,
   orderSilentScreenCandidates,
-  OutOfPoolProbePlan,
   OUT_OF_POOL_TIMEOUT_ERROR,
-  planOutOfPoolProbe,
   POOL_REPLENISH_COOLDOWN_MS,
   POST_BOOT_SILENT_WARMUP_DELAY_MS,
   POST_BOOT_SILENT_WARMUP_INTERVAL_MS,
@@ -52,7 +49,7 @@ import {
   resolveDeadPreferredTap,
   resolveLoadedNodeName,
   resolvePreferredBootChain,
-  shouldRecordPingSample,
+  resolvePingVerdict,
   shouldReplenishChainedPool,
   shouldSkipSilentScreenForOffline,
   shouldTopUpChainedPoolForSilentScreen,
@@ -320,56 +317,31 @@ export default function silentPoolAndFreeSelectTest() {
       const label: string = '日本 01';
       const chain: string = chainNameOf(label);
       const loaded: Array<ProxyNode> = [makeNode(label)];
-      const plan: OutOfPoolProbePlan = planOutOfPoolProbe(label, [chain], loaded, LANDING_ROLE);
-      expect(plan.chainName).assertEqual(chain);
-      expect(plan.needsAdmission).assertFalse();
-      expect(isStrictLandingChainName(plan.chainName)).assertTrue();
+      expect(resolveChainedSelectionTarget(label, [chain], loaded, LANDING_ROLE)).assertEqual(chain);
+      expect(isStrictLandingChainName(chain)).assertTrue();
     });
 
-    it('hotAdmitsALoadedOutOfPoolRowInsteadOfRefusingIt', 0, () => {
+    it('resolvesEligibleReservesWithoutAPlainFallback', 0, () => {
       const label: string = '日本 09';
       const loaded: Array<ProxyNode> = [makeNode(label)];
-      // The live pool holds a DIFFERENT chain, so this row is outside it.
-      const fallback: Array<string> = [chainNameOf('日本 01')];
-      const plan: OutOfPoolProbePlan = planOutOfPoolProbe(label, fallback, loaded, LANDING_ROLE);
-      expect(plan.chainName).assertEqual('');
-      expect(plan.needsAdmission).assertTrue();
-      // The plain 1-hop proxy is emitted verbatim in `proxies:` and is the
-      // clean zero-disconnect fallback if the hot-admit is unavailable.
-      expect(plan.plainProbeName).assertEqual(label);
+      const reserve: string = chainNameOf(label);
+      const active: Array<string> = [chainNameOf('日本 01')];
+      expect(resolveChainedSelectionTarget(label, active, loaded, LANDING_ROLE)).assertEqual('');
+      expect(resolveChainedSelectionTarget(label, [reserve], loaded, LANDING_ROLE)).assertEqual(reserve);
+      expect(isStrictLandingChainName(transitNameOf(label))).assertFalse();
     });
 
-    it('reusesAnAlreadyAdmittedChain', 0, () => {
+    it('rejectsStaleAndUnknownPathsAfterARefresh', 0, () => {
       const label: string = '日本 09';
+      const loaded: Array<ProxyNode> = [makeNode(label)];
       const chain: string = chainNameOf(label);
-      const loaded: Array<ProxyNode> = [makeNode(label)];
-      const plan: OutOfPoolProbePlan = planOutOfPoolProbe(label, [chain], loaded,
-        LANDING_ROLE, chain);
-      expect(plan.chainName).assertEqual(chain);
-      expect(plan.needsAdmission).assertFalse();
-      // A stale admission cache entry (chain no longer live) is ignored.
-      const stale: OutOfPoolProbePlan = planOutOfPoolProbe(label,
-        [chainNameOf('日本 01')], loaded, LANDING_ROLE, chain);
-      expect(stale.chainName).assertEqual('');
-      expect(stale.needsAdmission).assertTrue();
-    });
-
-    it('probesUnknownNamesInsteadOfInventingAFailure', 0, () => {
-      const plan: OutOfPoolProbePlan = planOutOfPoolProbe('未知节点',
-        [chainNameOf('日本 01')], [makeNode('日本 01')], LANDING_ROLE);
-      // No chain can be minted and no plain proxy is known: the caller still
-      // issues a REAL probe (the controller answers or 404s), never a refusal.
-      expect(plan.chainName).assertEqual('');
-      expect(plan.needsAdmission).assertFalse();
-      expect(plan.plainProbeName).assertEqual('');
+      expect(resolveChainedSelectionTarget(label, [], loaded, LANDING_ROLE)).assertEqual('');
+      expect(resolveChainedSelectionTarget('未知节点', [chain], loaded, LANDING_ROLE)).assertEqual('');
     });
 
     it('resolvesAStructuredTapAlreadyInThePoolToItself', 0, () => {
       const chain: string = chainNameOf('日本 01');
-      const plan: OutOfPoolProbePlan = planOutOfPoolProbe(chain, [chain],
-        [makeNode('日本 01')], LANDING_ROLE);
-      expect(plan.chainName).assertEqual(chain);
-      expect(plan.needsAdmission).assertFalse();
+      expect(resolveChainedSelectionTarget(chain, [chain], [], LANDING_ROLE)).assertEqual(chain);
     });
   });
 
@@ -460,13 +432,9 @@ export default function silentPoolAndFreeSelectTest() {
     });
 
     it('neverRecordsATimeoutForAnUnreadableGroup', 0, () => {
-      // P2-14: a transient controller read failure must not fake a timeout.
-      expect(shouldRecordPingSample(false, false)).assertFalse();
-      // A real probe always records (positive or timeout).
-      expect(shouldRecordPingSample(true, true)).assertTrue();
-      expect(shouldRecordPingSample(true, false)).assertTrue();
-      // A successful read with no chain resolved keeps the legacy verdict.
-      expect(shouldRecordPingSample(false, true)).assertTrue();
+      expect(resolvePingVerdict(STICKY_PROBE_OFFLINE)).assertEqual(STICKY_PROBE_OFFLINE);
+      expect(resolvePingVerdict(0)).assertEqual(-1);
+      expect(resolvePingVerdict(55)).assertEqual(55);
     });
   });
 

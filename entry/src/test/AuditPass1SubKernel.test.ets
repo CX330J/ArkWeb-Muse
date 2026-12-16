@@ -553,9 +553,10 @@ export default function auditPass1SubKernelTest() {
           '- name: "Muse · 链式出口"\n  type: select\n  proxies: ["自动容灾优选"]']);
       const yaml: string = ConfigBuilder.buildMihomoConfig(
         buildInput([], [], ProxyMode.CHAINED, injection));
-      // Zero plain pool nodes: a url-test group with no members is a fatal
-      // mihomo config error, so it must not be emitted at all.
-      expect(yaml.indexOf('"' + AUTO_GROUP + '"')).assertEqual(-1);
+      // The alias must be nonempty even with no plain subscription nodes.
+      expect(yaml.indexOf('- name: "' + AUTO_GROUP + '"\n    type: select\n    proxies:\n      - "Muse · 链式出口"'))
+        .assertLarger(0);
+      expect(yaml.indexOf('    type: url-test')).assertEqual(-1);
       // The composer's groups still define the chained exit.
       expect(yaml.indexOf('- name: "Muse · 链式出口"')).assertLarger(0);
       expect(yaml.indexOf('- name: "自动容灾优选"')).assertLarger(0);

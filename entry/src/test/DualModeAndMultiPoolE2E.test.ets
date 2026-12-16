@@ -280,8 +280,7 @@ function buildInputOf(parsed: ParsedSubscriptionData,
     parsed: parsed,
     groupSelections: selections,
     mode: chain !== undefined ? ProxyMode.CHAINED : ProxyMode.STANDARD,
-    chainInjection: chain,
-    preferUsOrder: true
+    chainInjection: chain
   };
   return input;
 }
@@ -1024,8 +1023,8 @@ export default function dualModeAndMultiPoolE2ETest() {
           'proxies: ["' + GROUP_FALLBACK + '", "' + GROUP_NEAR + '", "' + GROUP_REMOTE + '"]');
         expect(exitLine.indexOf('Muse · 自动选择')).assertEqual(-1);
         expect(exitLine.indexOf('DIRECT')).assertEqual(-1);
-        // The fast plain-node auto-select group still exists for standard
-        // traffic, but is NEVER a member of the chained exit.
+        // The legacy auto-select alias exists for saved references and
+        // delegates to the chain, never the reverse.
         expect(yaml.indexOf('- name: "Muse · 自动选择"')).assertLarger(-1);
         expect(yaml.indexOf('MATCH,Muse · 链式出口"')).assertLarger(-1);
       });

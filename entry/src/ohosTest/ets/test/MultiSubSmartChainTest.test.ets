@@ -427,8 +427,7 @@ function makeBuildInput(data: ParsedSubscriptionData, mode: ProxyMode,
     parsed: data,
     groupSelections: selections,
     mode: mode,
-    chainInjection: chain,
-    preferUsOrder: true
+    chainInjection: chain
   };
   return input;
 }
@@ -1078,7 +1077,7 @@ export default function multiSubSmartChainTest() {
       // The auto-select group is still emitted exactly once.
       expect(countGroupDefinitions(yaml, 'Muse · 自动选择')).assertEqual(1);
       // Composer pool wiring survives: the exit group routes through the
-      // fallback pool, and the fast auto-select path is spliced in.
+      // fallback pool and excludes the compatibility alias.
       const exitProxies: string = groupProxiesLineOf(yaml, 'Muse · 链式出口');
       expect(exitProxies.indexOf('自动容灾优选') > 0).assertTrue();
       // P1-PROXY-8: the plain 1-hop url-test group is NEVER a chained-exit

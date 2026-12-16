@@ -34,7 +34,7 @@
  *  - resolvePreferredBootChain: an IDLE node tap (P2-18) resolves to a minted
  *    strict 2-hop landing chain on the next boot and NEVER to a plain 1-hop
  *    name, so a stored preference cannot weaken the CHAINED invariant.
- *  - shouldRecordPingSample (P2-14) / shouldRecordStickyFailure (P2-15): a
+ *  - resolvePingVerdict (P2-14) / shouldRecordStickyFailure (P2-15): a
  *    transient group-read failure never records a fake timeout, and a fresh
  *    heartbeat death is recorded as 0 so a stale positive cannot mask it.
  *
@@ -84,7 +84,7 @@ import {
   resolveEffectiveProxyMode,
   resolveFrontNodeForCandidate,
   resolvePreferredBootChain,
-  shouldRecordPingSample,
+  resolvePingVerdict,
   shouldRecordStickyFailure,
   shouldRetryColdBootVerification,
   STARTUP_TOTAL_BUDGET_MS,
@@ -214,7 +214,7 @@ function makeGroup(name: string, type: string, members: Array<string>): ProxyGro
 
 /**
  * Minimal CHAINED fixture (a hand-rendered 2-hop injection) so the generated
- * group blocks — including the `Muse · 自动选择` url-test group — are emitted.
+ * group blocks — including the passive auto-select alias — are emitted.
  */
 function buildChainedMihomoYaml(groups: Array<ProxyGroup>): string {
   const proxies: Array<ProxyNode> = [
@@ -521,10 +521,14 @@ export default function proxyGatePolicyTest() {
           .assertEqual('Webshare | airport | US 09');
       });
 
-      it('fallsBackToTheChainLabelWhenTheAirportTagDrifted', 0, () => {
+      it('rejectsSameLabelFromADifferentKnownProvider', 0, () => {
         const members: Array<string> = ['Webshare | 机场Renamed | 🇺🇸 US 01'];
-        expect(resolveChainedSelectionTarget('🇺🇸 US 01', members, poolNodes))
+        expect(resolveChainedSelectionTarget('🇺🇸 US 01', members, poolNodes)).assertEqual('');
+        // With no provider identity, only an unambiguous label may resolve.
+        expect(resolveChainedSelectionTarget('🇺🇸 US 01', members, []))
           .assertEqual('Webshare | 机场Renamed | 🇺🇸 US 01');
+        members.push('Webshare | 机场B | 🇺🇸 US 01');
+        expect(resolveChainedSelectionTarget('🇺🇸 US 01', members, [])).assertEqual('');
       });
 
       it('resolvesStructuredTransitNames', 0, () => {
@@ -559,10 +563,10 @@ export default function proxyGatePolicyTest() {
         expect(resolveChainedSelectionTarget('US | 01',
           ['Webshare | 机场A | US | 01'], nodes))
           .assertEqual('Webshare | 机场A | US | 01');
-        // Airport drift: the tolerant label fallback still matches.
+        // A delimiter must not defeat the provider identity check.
         expect(resolveChainedSelectionTarget('US | 01',
           ['Webshare | Renamed | US | 01'], nodes))
-          .assertEqual('Webshare | Renamed | US | 01');
+          .assertEqual('');
       });
 
       it('rejectsNodesOutsideTheLiveChainPool', 0, () => {
@@ -599,9 +603,9 @@ export default function proxyGatePolicyTest() {
         const candidates: Array<string> = ['exit | 机场A | DE 01'];
         expect(resolvePreferredBootChain('DE 01', candidates, poolNodes, 'exit'))
           .assertEqual('exit | 机场A | DE 01');
-        // Airport drift (re-imported subscription) still resolves by label.
+        // A custom landing role does not allow cross-provider selection.
         expect(resolvePreferredBootChain('DE 01', ['exit | Renamed | DE 01'], poolNodes, 'exit'))
-          .assertEqual('exit | Renamed | DE 01');
+          .assertEqual('');
       });
 
       it('neverReturnsAPlainOneHopNameEvenWhenItIsACandidate', 0, () => {
@@ -626,14 +630,10 @@ export default function proxyGatePolicyTest() {
 
     describe('probeVerdictRecording', () => {
       it('pingNeverRecordsATimeoutWhenTheGroupReadFailed', 0, () => {
-        // P2-14: a transient controller read failure means the node was never
-        // probed — no sample may be recorded (a stored 0 = 超时 would mark a
-        // live node dead for pool scoring / replenishment).
-        expect(shouldRecordPingSample(false, false)).assertFalse();
-        // A successful read keeps the legacy verdict: a genuinely absent
-        // member still displays 超时, and a probed row is always recorded.
-        expect(shouldRecordPingSample(false, true)).assertTrue();
-        expect(shouldRecordPingSample(true, true)).assertTrue();
+        // Unavailable control transport must stay distinct from a proven timeout.
+        expect(resolvePingVerdict(STICKY_PROBE_OFFLINE)).assertEqual(STICKY_PROBE_OFFLINE);
+        expect(resolvePingVerdict(0)).assertEqual(-1);
+        expect(resolvePingVerdict(83)).assertEqual(83);
       });
 
       it('freshStickyFailureIsRecordedAsZero', 0, () => {
@@ -1205,16 +1205,14 @@ export default function proxyGatePolicyTest() {
     });
 
     describe('coldBootProbeStormSuppression', () => {
-      it('marksTheChainedAutoSelectGroupLazy', 0, () => {
+      it('routesThePassiveCompatibilityAliasOnlyToTheChain', 0, () => {
         const yaml: string = buildChainedMihomoYaml([]);
-        // `Muse · 自动选择` races ALL plain airport nodes. Without `lazy`,
-        // mihomo probes every one of them the moment the kernel starts,
-        // starving the real exit-verification race on cold boot.
-        expect(yaml.indexOf('- name: "Muse · 自动选择"\n    type: url-test\n    lazy: true'))
+        expect(yaml.indexOf('- name: "Muse · 自动选择"\n    type: select\n    proxies:\n      - "Muse · 链式出口"'))
           .assertLarger(0);
+        expect(yaml.indexOf('    type: url-test')).assertEqual(-1);
       });
 
-      it('marksSubscriptionProbeGroupsLazyButNeverSelectGroups', 0, () => {
+      it('keepsChainedSubscriptionGroupsPassive', 0, () => {
         const groups: Array<ProxyGroup> = [
           makeGroup('Airport Auto', 'url-test', ['US 01', 'JP 01']),
           makeGroup('Airport Failover', 'fallback', ['US 01', 'JP 01']),
@@ -1222,16 +1220,17 @@ export default function proxyGatePolicyTest() {
           makeGroup('Airport Manual', 'select', ['US 01', 'JP 01'])
         ];
         const yaml: string = buildChainedMihomoYaml(groups);
-        expect(yaml.indexOf('- name: "Airport Auto"\n    type: url-test\n    lazy: true'))
+        expect(yaml.indexOf('- name: "Airport Auto"\n    type: select'))
           .assertLarger(0);
-        expect(yaml.indexOf('- name: "Airport Failover"\n    type: fallback\n    lazy: true'))
+        expect(yaml.indexOf('- name: "Airport Failover"\n    type: select'))
           .assertLarger(0);
-        expect(yaml.indexOf('- name: "Airport Balance"\n    type: load-balance\n    lazy: true'))
+        expect(yaml.indexOf('- name: "Airport Balance"\n    type: select'))
           .assertLarger(0);
         // A select group has no probe loop: it stays byte-identical.
         expect(yaml.indexOf('- name: "Airport Manual"\n    type: select\n    lazy: true'))
           .assertEqual(-1);
-        // Member lists still follow the (optional) lazy line on the grid.
+        expect(yaml.indexOf('    lazy: true')).assertEqual(-1);
+        // Imported group membership remains available.
         expect(yaml.indexOf('    proxies:\n      - "US 01"\n      - "JP 01"')).assertLarger(0);
       });
     });
