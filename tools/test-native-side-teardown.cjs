@@ -15,6 +15,7 @@ function extract(name) {
   return source.slice(start, end + 4);
 }
 const code = 'class Host {' + extract('aboutToDisappear():') +
+  extract('private resetInitialRetryState():') + extract('private clearInitialRetryTimer():') +
   extract('private disposeSideReceivers():') + extract('private canTouchController():') +
   '} globalThis.Host=Host;';
 const result = ts.transpileModule(code, {
@@ -44,6 +45,10 @@ function host(attached = true) {
 (async () => {
   let calls = 0, cleanups = 0;
   const live = host();
+  live.initialRetryTimerId = 9;
+  live.pendingInitialRetryTarget = 'https://muse.ai/';
+  live.pendingInitialRetryRevision = 7;
+  live.pendingInitialRetryEpoch = 3;
   live.controller = { runJavaScript(script) {
     assert.equal(live.disposed, false); assert.equal(live.controllerAttached, true);
     calls++;
@@ -52,6 +57,10 @@ function host(attached = true) {
   } };
   live.aboutToDisappear();
   assert(live.disposed); assert(!live.controllerAttached); assert.equal(cleanups, 1);
+  assert.equal(live.initialRetryTimerId, -1);
+  assert.equal(live.pendingInitialRetryTarget, '');
+  assert.equal(live.pendingInitialRetryRevision, -1);
+  assert.equal(live.pendingInitialRetryEpoch, -1);
   live.aboutToDisappear(); assert.equal(calls, 1);
   console.log('PASS teardown dispatch precedes detach; repeated disappearance is idempotent');
 

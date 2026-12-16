@@ -250,7 +250,8 @@ test('P2-7: disposal prevents snapshot construction and any access to a late web
   const events = [];
   Object.assign(view, {
     proxyGateReady: true, canTouchController: () => true,
-    navigation: { acceptsError: () => true, clear() {} },
+    navigation: { acceptsError: () => true, revision: () => 1, failDocument() {} },
+    resetInitialRetryState() {},
     controller: { loadUrl: url => events.push(url) }, retireStartupOverlay() {},
     publishState: (error, description) => events.push([error, description])
   });

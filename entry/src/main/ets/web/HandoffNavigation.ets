@@ -14,9 +14,11 @@ export class HandoffNavigation {
   private previous: string = '';
   private pendingBegin: boolean = false;
   private presented: boolean = false;
+  private failed: boolean = false;
+  private recoveryPending: boolean = false;
   private serial: number = 0;
   private refs: WeakMap<Object, number> = new WeakMap<Object, number>();
-  private method: string = 'GET';
+  private method: string = '';
   hasContent: boolean = false;
 
   private documentUrl(url: string): string {
@@ -77,7 +79,7 @@ export class HandoffNavigation {
     return tail.startsWith('/') ? schemePrefix + authority + tail : schemePrefix + authority + '/' + tail;
   }
 
-  request(url: string, epoch: number, request?: WebResourceRequest): void {
+  request(url: string, epoch: number, request?: WebResourceRequest, hostGet: boolean = false): void {
     const normalized: string = this.documentUrl(url);
     if (!isValidHandoffEpoch(epoch) || epoch < this.epoch || normalized.length === 0) { return; }
     if (request !== undefined && (request === null || typeof request !== 'object')) { return; }
@@ -86,12 +88,17 @@ export class HandoffNavigation {
       if (seen !== undefined && seen !== this.serial) { return; }
     }
     const sameDocument: boolean = normalized === this.normalizedTarget;
-    if (!sameDocument || this.epoch !== epoch || this.presented) {
+    // A delayed interception must not revive the failed attempt. Explicit
+    // host loads own a new revision even when the URL is unchanged.
+    if (this.failed && sameDocument && !hostGet) { return; }
+    if (!sameDocument || this.epoch !== epoch || this.presented || this.failed || hostGet) {
       this.serial++;
       this.pendingBegin = (this.pendingBegin && sameDocument) ||
         (this.previous.length > 0 && this.previous === normalized);
       this.presented = false;
-      this.method = 'GET';
+      this.failed = false;
+      this.recoveryPending = false;
+      this.method = hostGet ? 'GET' : '';
     }
     this.previous = '';
     this.normalizedTarget = normalized;
@@ -112,23 +119,46 @@ export class HandoffNavigation {
     return target.length > 0 && this.documentUrl(url) === target;
   }
 
-  begin(url: string, epoch: number): void {
-    if (!isValidHandoffEpoch(epoch)) { return; }
-    if (this.matches(url) && this.epoch === epoch) { this.pendingBegin = false; }
+  begin(url: string, epoch: number): boolean {
+    if (this.failed || !isValidHandoffEpoch(epoch) || !this.matches(url) || this.epoch !== epoch) { return false; }
+    this.pendingBegin = false;
+    return true;
   }
 
-  present(url: string): void {
-    if (this.matches(url) && !this.pendingBegin) {
-      this.hasContent = true;
-      this.presented = true;
-    }
+  failedDocument(): boolean { return this.failed; }
+
+  // Preserve the URL for a manual retry, but only a known, safe GET can
+  // move from a pending timer to a replacement route. Errors are terminal
+  // for this revision even if ArkWeb subsequently reports End or FCP.
+  failDocument(safeGet: boolean, pending: boolean, request?: WebResourceRequest): void {
+    if (request !== undefined) { this.refs.set(request, this.serial); }
+    this.failed = true;
+    this.hasContent = false;
+    if (!safeGet) { this.method = ''; }
+    this.recoveryPending = pending && this.canReplay();
+  }
+
+  awaitingRecovery(): boolean { return this.failed && this.recoveryPending; }
+
+  ownsRetry(url: string, epoch: number, revision: number): boolean {
+    return this.awaitingRecovery() && this.serial === revision && this.epoch === epoch && this.matches(url);
+  }
+
+  present(url: string, epoch: number = this.epoch): boolean {
+    if (this.failed || this.pendingBegin || this.epoch !== epoch || !this.matches(url)) { return false; }
+    this.hasContent = true;
+    this.presented = true;
+    return true;
   }
 
   acceptsError(url: string, epoch: number, request?: WebResourceRequest): boolean {
     if (!isValidHandoffEpoch(epoch) ||
       (request !== undefined && (request === null || typeof request !== 'object'))) { return false; }
     const serial: number | undefined = request === undefined ? undefined : this.refs.get(request);
-    return (serial === undefined || serial === this.serial) && !this.presented && !this.pendingBegin &&
+    // Before the next Begin, only an intercepted request for this revision
+    // proves that a second same-URL failure belongs to the replacement.
+    return !this.failed && (serial === undefined || serial === this.serial) && !this.presented &&
+      (!this.pendingBegin || serial === this.serial) &&
       this.epoch === epoch && this.matches(url);
   }
 
@@ -141,6 +171,8 @@ export class HandoffNavigation {
     this.hasContent = false;
     this.presented = false;
     this.pendingBegin = false;
-    this.method = 'GET';
+    this.failed = false;
+    this.recoveryPending = false;
+    this.method = '';
   }
 }

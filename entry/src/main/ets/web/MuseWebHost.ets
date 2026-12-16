@@ -207,6 +207,7 @@ const META_VIEWPORT: MetaViewportModifier = new MetaViewportModifier();
 const TAG: string = 'MuseWebHost';
 const DEFAULT_IN_APP_HOSTS: Array<string> = ['muse.ai', 'www.muse.ai', 'app.muse.ai', 'auth.muse.ai'];
 const HOME_URL: string = 'https://muse.ai';
+const INITIAL_GET_RETRY_DELAY_MS: number = 180;
 const ERROR_PAGE_RAWFILE: string = 'web_error.html';
 /**
  * Sentinel tag used by notifyPayload() so the host can parse JSON.
@@ -721,6 +722,9 @@ export struct MuseWebHost {
   private reloadTimerId: number = -1;
   /** Pending first-GET retry timer (kept separate from renderer backoff). */
   private initialRetryTimerId: number = -1;
+  private pendingInitialRetryTarget: string = '';
+  private pendingInitialRetryEpoch: number = -1;
+  private pendingInitialRetryRevision: number = -1;
   /**
    * Pending deferred post-paint prewarm timer (Iteration 32C; anchored to
    * first paint / page end in Iteration 40B). Cancelled on unmount and the
@@ -788,6 +792,7 @@ export struct MuseWebHost {
     // a re-appearing host gets a brand-new controller; a fresh host already
     // owns its field-initialized one.
     const wasDisposed: boolean = this.disposed;
+    this.retriedInitialGet = false;
     this.navigation.clear();
     this.pendingHandoffHome = false;
     this.retainedNetworkDocument = false;
@@ -892,6 +897,9 @@ export struct MuseWebHost {
       // A fling boost must never keep the 120 Hz pump alive while the app is
       // in the background; the next foreground gesture starts a fresh window.
       this.stopFrameRateBoost();
+      this.clearInitialRetryTimer();
+    } else {
+      this.resumeInitialRetry();
     }
     this.webIme?.setForeground(this.nativeForeground);
     this.syncNotificationForeground();
@@ -905,6 +913,9 @@ export struct MuseWebHost {
     this.frameBoostSurfaceVisible = visible;
     if (!visible) {
       this.stopFrameRateBoost();
+      this.clearInitialRetryTimer();
+    } else {
+      this.resumeInitialRetry();
     }
   }
 
@@ -942,6 +953,45 @@ export struct MuseWebHost {
       clearTimeout(this.initialRetryTimerId);
       this.initialRetryTimerId = -1;
     }
+  }
+
+  private resetInitialRetryState(): void {
+    this.clearInitialRetryTimer();
+    this.pendingInitialRetryTarget = '';
+    this.pendingInitialRetryEpoch = -1;
+    this.pendingInitialRetryRevision = -1;
+  }
+
+  private armInitialRetry(target: string, epoch: number, revision: number): void {
+    this.resetInitialRetryState();
+    this.pendingInitialRetryTarget = target;
+    this.pendingInitialRetryEpoch = epoch;
+    this.pendingInitialRetryRevision = revision;
+    this.resumeInitialRetry();
+  }
+
+  private resumeInitialRetry(): void {
+    if (this.disposed || !this.nativeForeground || !this.frameBoostSurfaceVisible ||
+      this.initialRetryTimerId >= 0 || this.pendingInitialRetryTarget.length === 0) { return; }
+    const target: string = this.pendingInitialRetryTarget;
+    const epoch: number = this.pendingInitialRetryEpoch;
+    const revision: number = this.pendingInitialRetryRevision;
+    if (!this.navigation.ownsRetry(target, epoch, revision)) {
+      this.resetInitialRetryState();
+      return;
+    }
+    const timer: number = setTimeout((): void => {
+      if (this.initialRetryTimerId !== timer || this.disposed) { return; }
+      this.initialRetryTimerId = -1;
+      if (!this.nativeForeground || !this.frameBoostSurfaceVisible) { return; }
+      this.resetInitialRetryState();
+      if (!this.canTouchController() || !this.proxyGateReady || !WebEgressGate.isOpen() ||
+        WebEgressGate.generation() !== epoch || !this.navigation.ownsRetry(target, epoch, revision)) { return; }
+      appLogger.info(TAG, 'host retry epoch=' + epoch.toString());
+      this.markLoadStarted();
+      this.dispatchBlanklessLoad(target);
+    }, INITIAL_GET_RETRY_DELAY_MS);
+    this.initialRetryTimerId = timer;
   }
 
   /**
@@ -1040,7 +1090,8 @@ export struct MuseWebHost {
         if (this.canTouchController()) {
           this.performRenderReload();
         }
-      } else if (!reserved && this.canTouchController() && (shouldLoad || homeRequested)) {
+      } else if (!reserved && this.canTouchController() && (shouldLoad || homeRequested) &&
+        (homeRequested || !this.navigation.failedDocument() || this.navigation.awaitingRecovery())) {
         if (homeRequested) {
           this.navigateHome();
         } else {
@@ -1055,7 +1106,8 @@ export struct MuseWebHost {
       this.gateOpenEpoch = beginPostGatePrewarmEpoch();
       return;
     }
-    // Kill switch first: a pending deferred prewarm must never survive it.
+    // The newly verified route takes ownership from any pending GET timer.
+    this.resetInitialRetryState();
     this.clearPostGatePrewarmTimer();
     // A closed gate invalidates this window's arm: the next open allocates a
     // fresh epoch, and even a same-epoch re-arm (should never happen) is
@@ -1081,6 +1133,11 @@ export struct MuseWebHost {
         }
       }
       return;
+    }
+    if (!this.navigation.failedDocument() && this.navigation.requestedUrl().length > 0) {
+      const safeGet: boolean = this.navigation.canReplay() && this.isRetryableDocument(this.navigation.requestedUrl());
+      this.navigation.failDocument(safeGet, safeGet);
+      if (!safeGet) { this.dispatchFailed = true; }
     }
     if (!this.firstLoadCompleted) {
       // The initial load never finished: re-issue it when the gate reopens.
@@ -1121,6 +1178,7 @@ export struct MuseWebHost {
     }
     const previousTick: number = this.lastPipelinedSwitchTick;
     this.lastPipelinedSwitchTick = this.pipelinedSwitchTick;
+    if (this.navigation.failedDocument() && !this.navigation.awaitingRecovery()) { return; }
     if (this.navigation.hasContent || !shouldReloadStuckInitialLoadOnRouteSwitch(previousTick, this.pipelinedSwitchTick,
       this.proxyGateReady, this.controllerAttached, this.firstLoadCompleted, this.isLoading || !this.firstLoadDone)) {
       return;
@@ -1181,7 +1239,7 @@ export struct MuseWebHost {
     }
     try {
       this.dispatchFailed = false;
-      this.navigation.request(target, WebEgressGate.generation());
+      this.navigation.request(target, WebEgressGate.generation(), undefined, true);
       appLogger.info(TAG, 'host dispatch epoch=' + WebEgressGate.generation().toString());
       this.controller.loadUrl(target,
         buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage));
@@ -1271,6 +1329,7 @@ export struct MuseWebHost {
    */
   private markLoadStarted(): void {
     this.retainedNetworkDocument = false;
+    this.resetInitialRetryState();
     this.navigation.clear();
     const startup: WebStartupLoadState = initialStartupLoadState();
     this.markNavigationStarted();
@@ -1283,6 +1342,9 @@ export struct MuseWebHost {
    * local error page (loading those as "home" would brick the session).
    */
   private targetUrlAfterGateOpen(): string {
+    if (this.navigation.failedDocument()) {
+      return this.navigation.canReplay() ? this.navigation.requestedUrl() : HOME_URL;
+    }
     if (this.lastRealUrl.length > 0 && isMuseOrigin(this.lastRealUrl)) {
       return this.lastRealUrl;
     }
@@ -1403,7 +1465,7 @@ export struct MuseWebHost {
       clearTimeout(this.reloadTimerId);
       this.reloadTimerId = -1;
     }
-    this.clearInitialRetryTimer();
+    this.resetInitialRetryState();
     appLogger.info(TAG, 'notification navigation dispatched target');
     return true;
   }
@@ -1579,10 +1641,11 @@ export struct MuseWebHost {
         case WebNavCommand.RELOAD:
           // Gate closed: never refresh an external page (it would issue a
           // direct request outside the proxy tunnel).
-          if (!this.proxyGateReady) {
+          if (!this.proxyGateReady || !WebEgressGate.isOpen()) {
             break;
           }
-          if (this.dispatchFailed || this.currentUrlSafe().indexOf(ERROR_PAGE_RAWFILE) >= 0) {
+          if (this.navigation.failedDocument() || this.dispatchFailed ||
+            this.currentUrlSafe().indexOf(ERROR_PAGE_RAWFILE) >= 0) {
             this.retriedInitialGet = false;
             this.loadGateTarget();
           } else { this.controller.refresh(); }
@@ -1845,10 +1908,7 @@ export struct MuseWebHost {
       clearTimeout(this.reloadTimerId);
       this.reloadTimerId = -1;
     }
-    if (this.initialRetryTimerId >= 0) {
-      clearTimeout(this.initialRetryTimerId);
-      this.initialRetryTimerId = -1;
-    }
+    this.resetInitialRetryState();
     // Iteration 32C: a detached host must never open prewarm sockets.
     this.clearPostGatePrewarmTimer();
   }
@@ -1873,12 +1933,13 @@ export struct MuseWebHost {
    * blank or error document (P2-APP-12).
    */
   private performRenderReload(): void {
-    if (!this.canTouchController()) {
+    if (!this.canTouchController() || (this.navigation.failedDocument() && !this.navigation.awaitingRecovery())) {
       return;
     }
-    this.markLoadStarted();
     const url: string = this.currentUrlSafe();
-    const target: string = isMuseOrigin(url) ? url : this.targetUrlAfterGateOpen();
+    const target: string = !this.navigation.failedDocument() && this.isRetryableDocument(url)
+      ? url : this.targetUrlAfterGateOpen();
+    this.markLoadStarted();
     // safeLoadUrl is itself try/caught: a renderer restart race is non-fatal
     // and the next onRenderExited retries.
     this.safeLoadUrl(target.length > 0 ? target : HOME_URL);
@@ -1895,57 +1956,48 @@ export struct MuseWebHost {
     return code === -3 || code === -400;
   }
 
+  private isRetryableDocument(target: string): boolean {
+    // Asset origins, user submissions and one-time login exchanges are not
+    // navigation targets that can be safely reconstructed by loadUrl.
+    return /^https:\/\/(www\.)?muse\.ai(:443)?([/?#]|$)/i.test(target) &&
+      !/\/(auth|oauth|oauth2|callback|logout|signin|signout|login)([/?#]|$)|[?&#](code|token|access_token|id_token|refresh_token|ticket|assertion)=/i.test(target);
+  }
+
   private handleMainFrameError(request: WebResourceRequest, description: string, code: number): boolean {
-    if (this.disposed) {
-      return false;
-    }
-    if (!request.isMainFrame()) {
-      return false;
-    }
+    if (this.disposed) { return false; }
+    if (!request.isMainFrame() || !this.canTouchController()) { return false; }
     const epoch: number = WebEgressGate.generation();
+    const target: string = request.getRequestUrl();
     const active: boolean = this.proxyGateReady && WebEgressGate.isOpen() &&
-      this.navigation.acceptsError(request.getRequestUrl(), epoch, request);
+      this.navigation.acceptsError(target, epoch, request);
     appLogger.info(TAG, 'host error epoch=' + epoch.toString() + ' code=' + code.toString()
       + ' current=' + (active ? '1' : '0'));
-    if (!active) {
-      return false;
-    }
-    // Iter 51: the error page load needs a live controller. When it is gone
-    // (remount race) the error is still reported to the parent, but no load
-    // is attempted on a dead <Web>.
-    if (!this.canTouchController()) {
-      return false;
-    }
-    try {
-      if ((code === -100 || code === -101 || code === -21 || code === -118) &&
-        !this.retriedInitialGet && !this.firstLoadCompleted && !this.navigation.hasContent && this.navigation.canReplay() &&
-        request.getRequestMethod().toUpperCase() === 'GET' && isMuseOrigin(request.getRequestUrl())) {
-        this.retriedInitialGet = true;
-        const target: string = request.getRequestUrl();
-        const revision: number = this.navigation.revision();
-        this.clearInitialRetryTimer();
-        this.initialRetryTimerId = setTimeout((): void => {
-          this.initialRetryTimerId = -1;
-          if (!this.canTouchController() || !this.proxyGateReady || !WebEgressGate.isOpen() ||
-            this.navigation.revision() !== revision || !this.navigation.acceptsError(target, epoch)) { return; }
-          this.markLoadStarted();
-          this.dispatchBlanklessLoad(target);
-        }, 180);
-        return true;
-      }
-      this.navigation.clear();
-      this.firstLoadDone = false;
-      this.firstLoadCompleted = false;
-      this.isLoading = false;
-      this.controller.loadUrl($rawfile(ERROR_PAGE_RAWFILE));
-      // The local error page is real content: retire the startup overlay so
-      // the user sees the failure UI instead of a spinner (D1).
-      this.retireStartupOverlay(StartupOverlayEvent.ERROR_PAGE);
-      this.publishState(true, description);
+    if (!active) { return false; }
+    let method: string = '';
+    try { method = request.getRequestMethod().toUpperCase(); } catch (_err) {}
+    const safeGet: boolean = method === 'GET' && this.navigation.canReplay() && this.isRetryableDocument(target);
+    const transient: boolean = code === -100 || code === -101 || code === -21 || code === -118 || code === -324;
+    const retry: boolean = safeGet && transient && !this.retriedInitialGet && !this.firstLoadCompleted &&
+      !this.navigation.hasContent;
+    const revision: number = this.navigation.revision();
+    this.navigation.failDocument(safeGet, retry, request);
+    if (retry) {
+      this.retriedInitialGet = true;
+      this.armInitialRetry(target, epoch, revision);
       return true;
-    } catch (err) {
-      return false;
     }
+    this.resetInitialRetryState();
+    this.firstLoadDone = false;
+    this.firstLoadCompleted = false;
+    this.isLoading = false;
+    try {
+      this.controller.loadUrl($rawfile(ERROR_PAGE_RAWFILE));
+      this.retireStartupOverlay(StartupOverlayEvent.ERROR_PAGE);
+    } catch (_err) {
+      this.dispatchFailed = true;
+    }
+    this.publishState(true, description);
+    return true;
   }
 
   private handleSchemeDecision(decision: SchemeDecision, request: WebResourceRequest): boolean {
@@ -2287,7 +2339,6 @@ export struct MuseWebHost {
             if (this.disposed) {
               return;
             }
-            this.clearInitialRetryTimer();
             this.onWebSheetChange?.(false);
             if (event.url === 'about:blank' || !this.proxyGateReady || !WebEgressGate.isOpen()) {
               return;
@@ -2295,7 +2346,9 @@ export struct MuseWebHost {
             if (!this.navigation.matches(event.url) && event.url === this.currentUrlSafe()) {
               this.navigation.request(event.url, WebEgressGate.generation());
             }
-            this.navigation.begin(event.url, WebEgressGate.generation());
+            if (event.url.startsWith('http') && !this.navigation.begin(event.url, WebEgressGate.generation())) { return; }
+            if (this.navigation.failedDocument()) { return; }
+            this.resetInitialRetryState();
             appLogger.info(TAG, 'host begin epoch=' + WebEgressGate.generation().toString());
             this.perfTracker.markPageBegin();
             if (this.startupTimeline !== null) {
@@ -2334,8 +2387,9 @@ export struct MuseWebHost {
               this.retireStartupOverlay(StartupOverlayEvent.ERROR_PAGE);
               return;
             }
-            this.navigation.present(event.url);
-            if (event.url.startsWith('http') && !this.navigation.hasContent) { return; }
+            if (this.navigation.failedDocument()) { return; }
+            if (event.url.startsWith('http') && (!this.proxyGateReady || !WebEgressGate.isOpen() ||
+              !this.navigation.present(event.url, WebEgressGate.generation()))) { return; }
             appLogger.info(TAG, 'host end epoch=' + WebEgressGate.generation().toString()
               + ' visible=' + (this.navigation.hasContent ? '1' : '0'));
             this.perfTracker.markPageEnd();
@@ -2350,6 +2404,7 @@ export struct MuseWebHost {
             this.retireStartupOverlay(StartupOverlayEvent.PAGE_END);
             this.firstLoadCompleted = true;
             this.recoveryPolicy.onSuccessfulPageEnd();
+            this.resetInitialRetryState();
             // Iteration 40B: the primary document finished — the one allowed
             // secondary-origin warm-up of this gate-open epoch may now arm
             // (at most once; FCP usually already armed it).
@@ -2383,7 +2438,9 @@ export struct MuseWebHost {
             // after OnPageBegin — the exact timing of both VizCompositorTh
             // SIGSEGVs. FCP / onPageEnd / the error page retire it again, as
             // in crash-free v6.
-            this.navigation.present(event.url);
+            // Visibility can precede a main resource error. Wait for an
+            // actual paint or a successful End to retain this document.
+            if (this.navigation.failedDocument()) { return; }
             this.recoveryPolicy.onPageVisible(true);
           })
           .onFirstContentfulPaint((event: OnFirstContentfulPaintEvent) => {
@@ -2392,7 +2449,9 @@ export struct MuseWebHost {
             }
             // D1: first real paint — retire the startup overlay immediately
             // (onPageEnd is the fallback for pages that never report FCP).
-            this.navigation.present(this.currentUrlSafe());
+            if (this.navigation.failedDocument()) { return; }
+            if (this.navigation.requestedUrl().length > 0 && (!this.proxyGateReady || !WebEgressGate.isOpen() ||
+              !this.navigation.present(this.currentUrlSafe(), WebEgressGate.generation()))) { return; }
             appLogger.info(TAG, 'host paint epoch=' + WebEgressGate.generation().toString()
               + ' visible=' + (this.navigation.hasContent ? '1' : '0'));
             this.retireStartupOverlay(StartupOverlayEvent.FIRST_CONTENTFUL_PAINT);

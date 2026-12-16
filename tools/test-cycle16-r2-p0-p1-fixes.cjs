@@ -368,7 +368,7 @@ test('handoff accepts HTTP(S) queries with and without a path, preserves ports a
   for (const prefix of ['http://muse.ai:8080', 'https://muse.ai:443', 'https://muse.ai']) {
     for (const tail of ['?a=1&b=%2F', '/chat?x=a:b', '/?next=https://example.org/']) {
       const nav = new HandoffNavigation(), url = prefix + tail;
-      nav.request(url, 4);
+      nav.request(url, 4, undefined, true);
       assert.equal(nav.requestedUrl(), url);
       assert.equal(nav.canReplay(), true);
       assert.equal(nav.matches(prefix + (tail.startsWith('?') ? '/' : '') + tail + '#fragment'), true);
