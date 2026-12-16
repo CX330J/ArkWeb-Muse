@@ -3,6 +3,7 @@
  * modal sheets to AppCoordinator. Keeps pages/Index.ets under its 280-line
  * budget while still wiring every callback explicitly.
  */
+import { IME_HEIGHT_VP } from '../core/constants/StorageKeys';
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { DownloadTaskUiState, WebLoadState, WebNavCommand } from '../contracts/WebContracts';
@@ -323,6 +324,9 @@ export struct AdvancedTabHost {
  */
 @Component
 export struct ControlHubModalHost {
+  // Keep IME updates off the page root while the hub is closed.
+  @StorageProp(IME_HEIGHT_VP) @Watch('reportHubKeyboard') private keyboardSample: number = 0;
+  onHubKeyboard: (height: number) => void = (): void => {};
   coordinator: AppCoordinator | null = null;
   @Prop isDark: boolean = false;
   @Prop surfaceWidthVp: number = 400;
@@ -345,6 +349,12 @@ export struct ControlHubModalHost {
   @State private proxyUi: AppUiSnapshot = this.ui;
   @State private advancedUi: AppUiSnapshot = this.ui;
   private unsub: (() => void) | null = null;
+  private reportingKeyboard: boolean = false;
+
+  private reportHubKeyboard(): void {
+    if (!this.reportingKeyboard || !Number.isFinite(this.keyboardSample)) { return; }
+    this.onHubKeyboard(Math.max(0, this.keyboardSample));
+  }
 
   // A switch from either the page or the sheet must not wait for another tick.
   private syncVisibleTab(): void {
@@ -358,6 +368,8 @@ export struct ControlHubModalHost {
   }
 
   aboutToAppear(): void {
+    this.reportingKeyboard = true;
+    this.reportHubKeyboard();
     const coordinator: AppCoordinator | null = this.coordinator;
     if (coordinator !== null) {
       this.unsub = coordinator.subscribe((snap: AppUiSnapshot): void => {
@@ -368,6 +380,7 @@ export struct ControlHubModalHost {
   }
 
   aboutToDisappear(): void {
+    this.reportingKeyboard = false;
     if (this.unsub !== null) {
       this.unsub();
       this.unsub = null;

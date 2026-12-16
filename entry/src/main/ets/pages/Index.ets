@@ -80,6 +80,9 @@ struct Index {
    */
   private latestWebLoadState: WebLoadState = emptyWebLoadState();
   /** Pushed to the coordinator so hub-closed traffic ticks skip publishes. */
+  // Only the mounted native hub reports its keyboard. Web typing never subscribes the root.
+  @State private hubKeyboardHeight: number = 0;
+  private restingHubSize: SheetSize = SheetSize.MEDIUM;
   @State @Watch('onHubVisibleChanged') private hubVisible: boolean = false;
   @State private hubTab: HubTab = HubTab.ACCOUNTS;
   @State private fpVisible: boolean = false;
@@ -200,8 +203,31 @@ struct Index {
 
   private onDarkModeChanged(): void { setProxyUiDark(this.isDark); }
 
+  private hubSheetSize(): SheetSize {
+    if (!this.hubVisible) { return SheetSize.MEDIUM; }
+    return this.hubKeyboardHeight > 0 && !this.fpVisible && !this.subVisible && !this.sdkTokensVisible ? SheetSize.LARGE : this.restingHubSize;
+  }
+
+  private rememberHubSize(heightPx: number): void {
+    if (!this.hubVisible || this.hubKeyboardHeight > 0 || !Number.isFinite(heightPx) || heightPx <= 0) { return; }
+    // The detent callback is in physical pixels. Screen height is already in vp.
+    try {
+      const heightVp: number = this.getUIContext().px2vp(heightPx);
+      this.restingHubSize = heightVp >= this.screenHeightVp * 0.8 ? SheetSize.LARGE : SheetSize.MEDIUM;
+    } catch (_) { /* Keep the last user-selected size during teardown. */ }
+  }
+
+  private hubKeyboardInset(): number {
+    if (!this.hubVisible || this.fpVisible || this.subVisible || this.sdkTokensVisible || !Number.isFinite(this.hubKeyboardHeight)) { return 0; }
+    return Math.max(0, Math.min(this.hubKeyboardHeight, this.screenHeightVp - 240));
+  }
+
   /** Hub opened → coordinator refreshes + publishes the latest projection. */
   private onHubVisibleChanged(): void {
+    if (!this.hubVisible) {
+      this.restingHubSize = SheetSize.MEDIUM;
+      if (this.hubKeyboardHeight !== 0) { this.hubKeyboardHeight = 0; }
+    }
     this.coordinator.setHubVisible(this.hubVisible);
     if (this.hubVisible && !this.sameWebLoadState(this.webLoadState, this.latestWebLoadState)) {
       this.webLoadState = this.latestWebLoadState;
@@ -392,6 +418,9 @@ struct Index {
   @Builder
   private hubModalBuilder() {
     ControlHubModalHost({
+      onHubKeyboard: (height: number): void => {
+        if (this.hubVisible && this.hubKeyboardHeight !== height) { this.hubKeyboardHeight = height; }
+      },
       coordinator: this.coordinator,
       isDark: this.isDark,
       surfaceWidthVp: this.screenWidthVp < PHONE_BREAKPOINT_VP
@@ -412,6 +441,8 @@ struct Index {
       },
       onManageSubscriptions: (): void => { this.subVisible = true; }
     })
+    .height('100%')
+    .padding({ bottom: this.hubKeyboardInset() })
   }
 
   /** Profile targeted by the fingerprint sheet (mirrors FingerprintSheetHost). */
@@ -585,6 +616,8 @@ struct Index {
             // half→full transition has no snap jump and the bottom buttons
             // never flicker.
             detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+            detentSelection: this.hubSheetSize(),
+            onDetentsDidChange: (heightPx: number): void => { this.rememberHubSize(heightPx); },
             preferType: SheetType.BOTTOM,
             scrollSizeMode: ScrollSizeMode.CONTINUOUS,
             dragBar: true,
