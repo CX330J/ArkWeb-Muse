@@ -175,7 +175,7 @@ export default function connectedProxyAuditTest() {
   });
 
   describe('externalHopAttribution', () => {
-    it('writesThroughToTheManagerSnapshot', 0, () => {
+    it('rejectsAttributionWithoutVerifiedProbe', 0, () => {
       const manager: ProxyManagerImpl = new ProxyManagerImpl(null);
       const result: HopAttributionResult = {
         status: HopAttributionStatus.EXIT_OR_TRANSIT_FAIL,
@@ -186,23 +186,24 @@ export default function connectedProxyAuditTest() {
         activeFrontName: '前置 | 机场A | JP 01',
         checkedAt: 987654
       };
-      manager.applyExternalAttribution(result);
+      const probe = manager.beginHopAttributionProbe();
+      manager.applyExternalAttribution(result, probe);
       const snap: ProxySnapshot = manager.getSnapshot();
-      expect(snap.attribution.status).assertEqual(HopAttributionStatus.EXIT_OR_TRANSIT_FAIL);
+      expect(snap.attribution.status).assertEqual(HopAttributionStatus.UNKNOWN);
       expect(snap.attribution.chainDelayMs).assertEqual(0);
-      expect(snap.attribution.frontDelayMs).assertEqual(210);
-      expect(snap.attribution.activeChainName).assertEqual('203.0.113.7 | 机场A | JP 01');
-      expect(snap.attribution.activeFrontName).assertEqual('前置 | 机场A | JP 01');
-      expect(snap.attribution.checkedAt).assertEqual(987654);
-      // Defensive copy: mutating the caller's object cannot rewrite the
-      // published snapshot.
+      expect(snap.attribution.frontDelayMs).assertEqual(0);
+      expect(snap.attribution.overheadMs).assertEqual(0);
+      expect(snap.attribution.activeChainName).assertEqual('');
+      expect(snap.attribution.activeFrontName).assertEqual('');
+      expect(snap.attribution.checkedAt).assertEqual(0);
+      // A caller mutation cannot affect the untouched manager snapshot.
       result.frontDelayMs = 999;
       result.activeChainName = 'mutated';
-      expect(snap.attribution.frontDelayMs).assertEqual(210);
-      expect(snap.attribution.activeChainName).assertEqual('203.0.113.7 | 机场A | JP 01');
+      expect(snap.attribution.frontDelayMs).assertEqual(0);
+      expect(snap.attribution.activeChainName).assertEqual('');
     });
 
-    it('clampsMalformedDelaysInsteadOfPoisoningTheProjection', 0, () => {
+    it('rejectsMalformedAttributionWithoutVerifiedProbe', 0, () => {
       const manager: ProxyManagerImpl = new ProxyManagerImpl(null);
       const malformed: HopAttributionResult = {
         status: HopAttributionStatus.TRANSIENT,
@@ -213,13 +214,16 @@ export default function connectedProxyAuditTest() {
         activeFrontName: '',
         checkedAt: Number.NaN
       };
-      manager.applyExternalAttribution(malformed);
+      const probe = manager.beginHopAttributionProbe();
+      manager.applyExternalAttribution(malformed, probe);
       const snap: ProxySnapshot = manager.getSnapshot();
+      expect(snap.attribution.status).assertEqual(HopAttributionStatus.UNKNOWN);
       expect(snap.attribution.chainDelayMs).assertEqual(0);
       expect(snap.attribution.frontDelayMs).assertEqual(0);
       expect(snap.attribution.overheadMs).assertEqual(0);
-      expect(Number.isFinite(snap.attribution.checkedAt)).assertTrue();
-      expect(snap.attribution.checkedAt > 0).assertTrue();
+      expect(snap.attribution.activeChainName).assertEqual('');
+      expect(snap.attribution.activeFrontName).assertEqual('');
+      expect(snap.attribution.checkedAt).assertEqual(0);
     });
   });
 }
