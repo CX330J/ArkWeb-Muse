@@ -27,6 +27,39 @@ const coordFile = ['GeminiCoordinator','AppCoordinator'].map(name=>path.join(roo
 const source = fs.readFileSync(coordFile,'utf8');
 const ast = ts.createSourceFile(coordFile, source, ts.ScriptTarget.Latest, true);
 const members=ast.statements.filter(ts.isClassDeclaration).flatMap(d=>[...d.members]);
+const appClass=ast.statements.find(s=>ts.isClassDeclaration(s)&&s.name?.text==='AppCoordinator');
+assert.ok(appClass,'AppCoordinator class');
+const appMembers=[...appClass.members];
+const appMethod=name=>appMembers.find(m=>m.name?.getText(ast)===name);
+const manualSelect=appMethod('selectNode')?.getText(ast)||'';
+const screeningStart=appMethod('startSmartScreening')?.getText(ast)||'';
+const screeningCancel=appMethod('cancelSmartScreening')?.getText(ast)||'';
+const cancelOwned=appMethod('cancelScreeningProbes')?.getText(ast)||'';
+assert.ok(manualSelect.indexOf('this.cancelBatchScan?.()')>=0);
+assert.ok(manualSelect.indexOf('this.cancelBatchScan?.()')<manualSelect.indexOf('this.proxyManager.selectNode'));
+assert.ok(manualSelect.indexOf('this.cancelSmartScreening()')<manualSelect.indexOf('this.proxyManager.selectNode'));
+assert.ok(manualSelect.indexOf('this.cancelDirectPrewarm()')<manualSelect.indexOf('this.proxyManager.selectNode'));
+assert.match(screeningStart,/const pendingProbes: Set<\(\) => void> = new Set/);
+assert.match(screeningStart,/probeDelay\(name, url, timeoutMs, false, pendingProbes\)/);
+assert.ok(screeningCancel.indexOf('this.cancelScreeningProbes()')>screeningCancel.indexOf('this.screeningToken.cancel()'));
+assert.match(cancelOwned,/this\.screeningProbeCancels\.forEach/);
+assert.match(cancelOwned,/this\.screeningProbeCancels\.clear\(\)/);
+const cancelTranspiled=ts.transpileModule('class ScreeningOwner {\n'+cancelOwned+'\n}', {
+  compilerOptions:{target:ts.ScriptTarget.ES2021,module:ts.ModuleKind.CommonJS}
+}).outputText;
+const ScreeningOwner=Function(cancelTranspiled+'\nreturn ScreeningOwner;')();
+const cancelOwner=new ScreeningOwner();
+const cancelled=[];
+cancelOwner.screeningProbeCancels=new Set([
+  ()=>cancelled.push('screen-1'),
+  ()=>cancelled.push('screen-2')
+]);
+cancelOwner.cancelScreeningProbes();
+assert.deepEqual(cancelled,['screen-1','screen-2']);
+assert.equal(cancelOwner.screeningProbeCancels.size,0);
+cancelOwner.cancelScreeningProbes();
+assert.deepEqual(cancelled,['screen-1','screen-2'],'cancellation is idempotent');
+console.log('PASS manual selection preempts owned batch, screening and prewarm probes before route selection');
 const methods = ['batchPingVisibleNodes','flushPingBatch','ensureProbeAdmission'].map(name=>{
   const method=members.find(m=>m.name?.getText(ast)===name);
   assert.ok(method,name);
