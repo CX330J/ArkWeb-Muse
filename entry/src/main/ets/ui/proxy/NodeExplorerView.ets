@@ -56,8 +56,8 @@ import {
   buildNodeRowKey,
   buildNodeRowVisualFor,
   compareNodeNames,
-  computeBucketCountsSinglePass,
   effectiveRegionCode,
+  filterNodesAndCountBuckets,
   isNodeMatchingActive,
   NODE_REGION_MEMO_CAP,
   NodeRowPartition,
@@ -289,21 +289,26 @@ export function filterAndSortNodes(
   activeNodeName: string = '',
   maxCount: number = NODE_LIST_MAX_COUNT,
   prebuiltPurityByName?: Map<string, number>,
-  regionMemo?: Map<string, string>
+  regionMemo?: Map<string, string>,
+  bucketCountsOut?: Map<string, number>
 ): Array<ProxyNode> {
   const purityByName: Map<string, number> = prebuiltPurityByName === undefined
     ? buildPurityScoreMap(purityEntries) : prebuiltPurityByName;
-  const result: Array<ProxyNode> = [];
-  const normalizedSearch: string = searchText.trim().toLowerCase();
-  for (let i = 0; i < nodes.length; i++) {
-    const node: ProxyNode = nodes[i];
-    // Shared predicate: effective region code (never ''), alias-aware search
-    // (LAX / 东京 / 狮城), and 3-state availability (only delayMs > 0).
-    if (!nodeMatchesListFilterNormalized(node, countryKey, normalizedSearch,
-      availableOnly, regionMemo)) {
-      continue;
+  let result: Array<ProxyNode> = [];
+  if (bucketCountsOut === undefined) {
+    const normalizedSearch: string = searchText.trim().toLowerCase();
+    for (let i = 0; i < nodes.length; i++) {
+      const node: ProxyNode = nodes[i];
+      // Shared predicate: effective region code (never ''), alias-aware search
+      // (LAX / 东京 / 狮城), and 3-state availability (only delayMs > 0).
+      if (nodeMatchesListFilterNormalized(node, countryKey, normalizedSearch,
+        availableOnly, regionMemo)) {
+        result.push(node);
+      }
     }
-    result.push(node);
+  } else {
+    result = filterNodesAndCountBuckets(nodes, countryKey, searchText, availableOnly,
+      bucketCountsOut, regionMemo);
   }
   applyNodeSort(result, sortMode, purityByName, activeNodeName);
   if (maxCount >= 0 && result.length > maxCount) {
@@ -553,6 +558,8 @@ export struct NodeExplorerView {
 
   /** O(1) purity lookup for row chips, rebuilt alongside the row snapshot. */
   private purityByName: Map<string, number> = new Map<string, number>();
+  /** Reused per-rebuild output for the combined row filter / pill tally scan. */
+  private bucketCounts: Map<string, number> = new Map<string, number>();
   /** O(1) chained-pool membership for row keys / badges. */
   private chainedEligibleSet: Set<string> = new Set<string>();
   private chainedEligibleSource: Array<string> | null = null;
@@ -597,6 +604,7 @@ export struct NodeExplorerView {
     this.clearSearchDebounce();
     this.clearPendingActiveTimer();
     this.purityByName.clear();
+    this.bucketCounts.clear();
     this.chainedEligibleSet.clear();
     this.regionMemo.clear();
     this.primaryRowsAll = [];
@@ -716,7 +724,8 @@ export struct NodeExplorerView {
     this.ensureChainedEligibleSet();
     const rows: Array<ProxyNode> = filterAndSortNodes(this.lastNodesSource === null ? [] : this.lastNodesSource, this.purityEntries,
       this.countryKey, this.debouncedSearch, this.availableOnly, NodeSortMode.DELAY,
-      this.activeNodeName, NODE_LIST_MAX_COUNT, this.purityByName, this.regionMemo);
+      this.activeNodeName, NODE_LIST_MAX_COUNT, this.purityByName, this.regionMemo,
+      this.bucketCounts);
     const partition: NodeRowPartition = partitionNodeRows(rows, this.availableOnly);
     this.primaryRowsAll = partition.primaryRows;
     if (!visibleWindowEqual(this.timedOutRows, partition.timedOutRows)) {
@@ -725,7 +734,7 @@ export struct NodeExplorerView {
     if (this.resultCount !== partition.primaryRows.length) {
       this.resultCount = partition.primaryRows.length;
     }
-    this.rebuildBuckets();
+    this.rebuildBuckets(this.bucketCounts);
     if (resetWindow) {
       if (this.visibleCount !== NODE_PAGE_INITIAL) {
         this.visibleCount = NODE_PAGE_INITIAL;
@@ -770,9 +779,7 @@ export struct NodeExplorerView {
    * (so every pill shows what tapping it would yield). 英国 / 德国 appear only
    * when > 0.
    */
-  private rebuildBuckets(): void {
-    const counts: Map<string, number> = computeBucketCountsSinglePass(
-      this.nodes, this.debouncedSearch, this.availableOnly, this.regionMemo);
+  private rebuildBuckets(counts: Map<string, number>): void {
     const buckets: Array<CountryBucket> = [];
     buckets.push(new CountryBucket('all', '全部', '', this.bucketCount(counts, 'all')));
     buckets.push(new CountryBucket('HK', '香港', 'HK', this.bucketCount(counts, 'HK')));

@@ -30,6 +30,7 @@ import {
   computeBucketCountsSinglePass,
   countNodesForBucket,
   effectiveRegionCode,
+  filterNodesAndCountBuckets,
   NodeRowPartition,
   nodeMatchesListFilter,
   nodeMatchesListFilterNormalized,
@@ -261,7 +262,10 @@ function bucketScanNodes(): Array<ProxyNode> {
     makeNode('V韩国 01', '', 150),
     makeNode('V英国 01', '', -1),
     makeNode('V德国 01', '', 180),
-    makeNode('神秘节点', '', 60)
+    makeNode('神秘节点', '', 60),
+    makeNode('raw lowercase US', 'us', 250),
+    makeNode('raw GB', 'GB', 65),
+    makeNode('raw unknown code', 'ZZ', 55)
   ];
   return nodes;
 }
@@ -344,6 +348,9 @@ export default function iteration9UpgradeTest() {
     it('effectiveRegionCodeNeverEmpty', 0, () => {
       expect(effectiveRegionCode(makeNode('V-HK 01', '', 100))).assertEqual('HK');
       expect(effectiveRegionCode(makeNode('神秘节点', '', 100)).length > 0).assertTrue();
+      expect(effectiveRegionCode(makeNode('raw lowercase us', 'us', 100))).assertEqual('US');
+      expect(effectiveRegionCode(makeNode('raw GB', 'GB', 100))).assertEqual('GB');
+      expect(effectiveRegionCode(makeNode('raw unknown code', 'ZZ', 100))).assertEqual('ZZ');
     });
 
     it('partitionsThreeDelayStates', 0, () => {
@@ -643,6 +650,83 @@ export default function iteration9UpgradeTest() {
             expect(bucketCountOf(counts, buckets[b])).assertEqual(expected);
           }
         }
+      }
+    });
+
+    it('fusedFilterMatchesLegacyRowsAndBucketTallies', 0, () => {
+      const nodes: Array<ProxyNode> = bucketScanNodes();
+      nodes.push(makeNode('raw lower-case region', 'us', 250));
+      const countryKeys: Array<string> = [
+        'all', 'HK', 'TW', 'JP', 'SG', 'KR', 'US', 'GB', 'DE', 'other', 'XX'
+      ];
+      const searches: Array<string> = ['', ' 美国 ', '东京', 'usa', '英国'];
+      const bucketCounts: Map<string, number> = new Map<string, number>();
+      const purityByName: Map<string, number> = new Map<string, number>();
+      const regionMemo: Map<string, string> = new Map<string, string>();
+
+      for (let c = 0; c < countryKeys.length; c++) {
+        for (let s = 0; s < searches.length; s++) {
+          for (let a = 0; a < 2; a++) {
+            const countryKey: string = countryKeys[c];
+            const searchText: string = searches[s];
+            const availableOnly: boolean = a === 1;
+            const expectedInputRows: Array<ProxyNode> = [];
+            for (let n = 0; n < nodes.length; n++) {
+              if (nodeMatchesListFilter(nodes[n], countryKey, searchText, availableOnly,
+                regionMemo)) {
+                expectedInputRows.push(nodes[n]);
+              }
+            }
+            bucketCounts.set('stale', 99);
+            const directRows: Array<ProxyNode> = filterNodesAndCountBuckets(nodes, countryKey,
+              searchText, availableOnly, bucketCounts, regionMemo);
+            expect(directRows.length).assertEqual(expectedInputRows.length);
+            for (let i = 0; i < expectedInputRows.length; i++) {
+              expect(directRows[i].name).assertEqual(expectedInputRows[i].name);
+            }
+
+            const baseline: Array<ProxyNode> = filterAndSortNodes(nodes, [], countryKey,
+              searchText, availableOnly, NodeSortMode.DELAY, '', -1, purityByName, regionMemo);
+            const fused: Array<ProxyNode> = filterAndSortNodes(nodes, [], countryKey,
+              searchText, availableOnly, NodeSortMode.DELAY, '', -1, purityByName,
+              regionMemo, bucketCounts);
+
+            expect(fused.length).assertEqual(baseline.length);
+            for (let i = 0; i < baseline.length; i++) {
+              expect(fused[i].name).assertEqual(baseline[i].name);
+            }
+            expect(bucketCountOf(bucketCounts, 'stale')).assertEqual(-1);
+
+            const bucketKeys: Array<string> = [
+              'all', 'HK', 'TW', 'JP', 'SG', 'US', 'GB', 'DE', 'KR', 'other'
+            ];
+            for (let b = 0; b < bucketKeys.length; b++) {
+              expect(bucketCountOf(bucketCounts, bucketKeys[b]))
+                .assertEqual(countNodesForBucket(nodes, bucketKeys[b], searchText,
+                  availableOnly, regionMemo));
+            }
+          }
+        }
+      }
+    });
+
+    it('fusedBucketTalliesMatchFixedRegionExpectations', 0, () => {
+      const nodes: Array<ProxyNode> = bucketScanNodes();
+      const keys: Array<string> = [
+        'all', 'HK', 'TW', 'JP', 'SG', 'US', 'GB', 'DE', 'KR', 'other'
+      ];
+      const expectedAll: Array<number> = [13, 1, 1, 1, 1, 3, 2, 1, 1, 2];
+      const expectedAvailable: Array<number> = [9, 1, 1, 0, 0, 2, 1, 1, 1, 2];
+      const counts: Map<string, number> = new Map<string, number>();
+
+      filterNodesAndCountBuckets(nodes, 'all', '', false, counts);
+      for (let i = 0; i < keys.length; i++) {
+        expect(bucketCountOf(counts, keys[i])).assertEqual(expectedAll[i]);
+      }
+
+      filterNodesAndCountBuckets(nodes, 'all', '', true, counts);
+      for (let i = 0; i < keys.length; i++) {
+        expect(bucketCountOf(counts, keys[i])).assertEqual(expectedAvailable[i]);
       }
     });
 

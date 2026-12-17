@@ -278,6 +278,49 @@ export function computeBucketCountsSinglePass(nodes: Array<ProxyNode>, searchTex
 }
 
 /**
+ * Filter rows for the selected region while tallying every region pill in the
+ * same node-pool scan. Counts intentionally ignore `countryKey`, so each pill
+ * previews the rows that would appear if selected. The caller owns and may
+ * reuse `bucketCounts` to avoid allocating a new map on every rebuild.
+ */
+export function filterNodesAndCountBuckets(nodes: Array<ProxyNode>, countryKey: string,
+  searchText: string, availableOnly: boolean, bucketCounts: Map<string, number>,
+  regionMemo?: Map<string, string>): Array<ProxyNode> {
+  bucketCounts.clear();
+  for (let i = 0; i < NODE_BUCKET_KEYS.length; i++) {
+    bucketCounts.set(NODE_BUCKET_KEYS[i], 0);
+  }
+  const rows: Array<ProxyNode> = [];
+  const search: string = searchText.trim().toLowerCase();
+  for (let i = 0; i < nodes.length; i++) {
+    const node: ProxyNode = nodes[i];
+    if (availableOnly && node.delayMs <= 0) {
+      continue;
+    }
+    const code: string = effectiveRegionCodeWithMemo(node, regionMemo);
+    if (search.length > 0 && searchHaystackForCode(node, code).indexOf(search) < 0) {
+      continue;
+    }
+    incrementBucketCount(bucketCounts, 'all');
+    const isDedicatedRegion: boolean = OTHER_EXCLUDED_CODES.indexOf(code) >= 0;
+    if (isDedicatedRegion) {
+      incrementBucketCount(bucketCounts, code);
+    } else {
+      incrementBucketCount(bucketCounts, 'other');
+    }
+    if (countryKey === 'other') {
+      if (isDedicatedRegion) {
+        continue;
+      }
+    } else if (countryKey !== 'all' && code !== countryKey) {
+      continue;
+    }
+    rows.push(node);
+  }
+  return rows;
+}
+
+/**
  * Deterministic codepoint ordering for row names. Replaces
  * `String.localeCompare`, which runs a full ICU collation per comparison
  * (~1,800 calls per rebuild on a 250-row pool). The old ordering was

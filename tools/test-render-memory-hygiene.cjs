@@ -3,6 +3,7 @@
  * Covers:
  *   - NodeListModel pure row-visual snapshot (badge/flag/subtag/active/pool);
  *   - effectiveRegionCode's bounded memo reuse;
+ *   - fused node filtering against the legacy row predicate and bucket scans;
  *   - ProxyDiagnostics in-memory trim bounds (pressure eviction + clear);
  *   - ValidatedPoolCache JSON size guard, sample cap, pressure trim, clear;
  *   - MemoryPressurePolicy retains only the last level name and resets it.
@@ -62,6 +63,9 @@ const {
   buildNodeRowVisual,
   buildNodeRowVisualFor,
   effectiveRegionCode,
+  filterNodesAndCountBuckets,
+  countNodesForBucket,
+  NODE_BUCKET_KEYS,
   nodeBadgePrefix,
   nodeMatchesListFilter,
   nodeMatchesListFilterNormalized
@@ -158,6 +162,67 @@ try {
     const raw = effectiveRegionCode(makeNode('raw', 'US', 100), memo);
     assert.equal(raw, 'US');
     assert.equal(memo.size, 1);
+  });
+
+  test('fused node filtering matches legacy rows and per-bucket tallies', () => {
+    const nodes = [
+      makeNode('V美国 01', '', 120),
+      makeNode('V日本 01', '', 0),
+      makeNode('V-HK 01', '', -1),
+      makeNode('V-TW 01', '', 200),
+      makeNode('V新加坡 01', '', 80),
+      makeNode('V韩国 01', '', 150),
+      makeNode('V英国 01', '', 110),
+      makeNode('V德国 01', '', 180),
+      makeNode('mystery node', 'us', 250),
+      makeNode('raw GB', 'GB', 65),
+      makeNode('raw unknown code', 'ZZ', 55)
+    ];
+    const countryKeys = ['all', 'HK', 'TW', 'JP', 'SG', 'KR', 'US', 'GB', 'DE', 'other', 'XX'];
+    const bucketKeys = ['all', 'HK', 'TW', 'JP', 'SG', 'US', 'GB', 'DE', 'KR', 'other'];
+    const searches = ['', ' 美国 ', '东京', 'usa', '英国'];
+    const counts = new Map();
+    const regionMemo = new Map();
+
+    for (const countryKey of countryKeys) {
+      for (const searchText of searches) {
+        for (const availableOnly of [false, true]) {
+          counts.set('stale', 99);
+          const actualRows = filterNodesAndCountBuckets(nodes, countryKey, searchText,
+            availableOnly, counts, regionMemo);
+          const expectedRows = nodes.filter((node) =>
+            nodeMatchesListFilter(node, countryKey, searchText, availableOnly));
+          assert.deepEqual(actualRows.map((node) => node.name),
+            expectedRows.map((node) => node.name));
+          assert.equal(counts.has('stale'), false, 'reused map must clear stale buckets');
+          for (const bucketKey of bucketKeys) {
+            assert.equal(counts.get(bucketKey), countNodesForBucket(nodes, bucketKey,
+              searchText, availableOnly, regionMemo), 'bucket ' + bucketKey + ' tally');
+          }
+        }
+      }
+    }
+  });
+
+  test('fused bucket counts match fixed raw-region expectations', () => {
+    const nodes = [
+      makeNode('V美国 01', '', 120), makeNode('V美国 02', '', 0),
+      makeNode('V日本 01', '', -1), makeNode('V-HK 01', '', 90),
+      makeNode('V-TW 01', '', 200), makeNode('V新加坡 01', '', 0),
+      makeNode('V韩国 01', '', 150), makeNode('V英国 01', '', -1),
+      makeNode('V德国 01', '', 180), makeNode('神秘节点', '', 60),
+      makeNode('raw lowercase us', 'us', 250), makeNode('raw GB', 'GB', 65),
+      makeNode('raw unknown code', 'ZZ', 55)
+    ];
+    const expectedAll = [13, 1, 1, 1, 1, 3, 2, 1, 1, 2];
+    const expectedAvailable = [9, 1, 1, 0, 0, 2, 1, 1, 1, 2];
+    const counts = new Map();
+
+    filterNodesAndCountBuckets(nodes, 'all', '', false, counts);
+    NODE_BUCKET_KEYS.forEach((key, index) => assert.equal(counts.get(key), expectedAll[index]));
+    filterNodesAndCountBuckets(nodes, 'all', '', true, counts);
+    NODE_BUCKET_KEYS.forEach((key, index) =>
+      assert.equal(counts.get(key), expectedAvailable[index]));
   });
 
   test('node filter preserves results and reuses region classification', () => {
