@@ -58,7 +58,7 @@ const route=compile('core/notifications/PersonalRoute',['conversationRoute'],{
   for(const v of ['|m|side','|s|main','|s|../out','|s|','|x|a'])assert.equal(route.conversationRoute(now+v,now),'');
   assert.equal(route.conversationRoute(now+'|m|',now+604801),'');
   const coordinator=read('app/AppCoordinator');
-  assert.match(coordinator,/this\.pageVisible = false;\s*this\.cancelBatchScan\?\.\(\);\s*this\.waitForLocalReply\(\);/);
+  assert.match(coordinator,/this\.pageVisible = false;\s*this\.cancelBatchScan\?\.\(\);\s*this\.cancelSmartScreening\?\.\(true\);\s*this\.waitForLocalReply\(\);/);
   assert.match(coordinator,/this\.localReplyLimit = setTimeout\(stop, 30000\)/);
   assert.ok((coordinator.match(/cloudOwnsChat\(payload\.profileId\)/g)||[]).length>=2);
   assert.match(read('entryability/EntryAbility'),/openPersonalTap\([\s\S]*?queueNotificationRoute\(route\)/);

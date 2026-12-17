@@ -22,7 +22,8 @@ const source = ts.createSourceFile('coordinator.ts', read('app/AppCoordinator'),
 const helpers = ts.createSourceFile('helpers.ts', read('app/CoordinatorHelpers'), ts.ScriptTarget.Latest, true);
 const cls = source.statements.find(s => s.name?.text === 'AppCoordinator');
 const methods = ['startSmartScreening', 'clearScreeningReport', 'collectPreviouslyVettedNodes', 'buildChainedScreeningInputs',
-  'applyScreeningResult', 'cancelSmartScreening', 'updateFilterConfigDraft', 'updateFilterToggle', 'saveFilterConfig'];
+  'applyScreeningResult', 'cancelSmartScreening', 'cancelScreeningProbes', 'updateFilterConfigDraft',
+  'updateFilterToggle', 'saveFilterConfig'];
 const body = methods.map(n => cls.members.find(s => s.name?.text === n).getText(source)).join('\n');
 const pure = ['copyProxyNode', 'mapPurityNamesToPlain'].map(n =>
   helpers.statements.find(s => s.name?.text === n).getText(helpers).replace('export ', '')).join('\n');
@@ -58,8 +59,10 @@ function fixture(chained = true) {
     return name.includes('Japan') ? 101 : 105;
   };
   m.selectNode = async (group, name) => { writes.push(name); return true; };
-  Object.assign(c, { proxyManager: m, proxySnapshot: m.snapshot, disposed: false, filterSaving: false,
-    screeningActive: false, nodes: raw, filterDraft: defaultFilterConfig(), applyingScreeningResult: false,
+  Object.assign(c, { proxyManager: m, proxySnapshot: m.snapshot, disposed: false, pageVisible: true,
+    filterSaving: false, screeningActive: false, screeningGeneration: 0, screeningDraining: false,
+    screeningPrewarmSuppressed: false, filterError: '', nodes: raw, filterDraft: defaultFilterConfig(),
+    applyingScreeningResult: false,
     cloneFilterConfig: structuredClone, clampMinAliveThreshold: x => x ?? 10, cancelDirectPrewarm() {},
     scheduleDirectPrewarm() {}, publish() {}, refreshProxyData() {}, ensureProbeAdmission: async () => true,
     publishScreeningNotification(n) { notices.push(n); }, toast(s) { messages.push(s); }
@@ -129,9 +132,12 @@ function fixture(chained = true) {
   const pending = boot.c.startSmartScreening();
   assert.equal(boot.c.screeningActive, true);
   boot.c.cancelSmartScreening();
-  assert.equal(boot.c.screeningActive, false);
+  assert.equal(boot.c.screeningActive, true, 'cancel retains screening ownership while admission is unresolved');
+  assert.equal(boot.c.screeningDraining, true, 'cancel marks the screening run as draining');
   admission.resolve(true);
   await pending;
+  assert.equal(boot.c.screeningActive, false, 'screening clears only after the run settles');
+  assert.equal(boot.c.screeningDraining, false, 'draining clears after the run settles');
   assert.equal(boot.probes.length, 0);
   const live = fixture();
   live.m.snapshot.mode = ProxyMode.CHAINED;

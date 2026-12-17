@@ -37,7 +37,9 @@ const screeningCancel=appMethod('cancelSmartScreening')?.getText(ast)||'';
 const cancelOwned=appMethod('cancelScreeningProbes')?.getText(ast)||'';
 assert.ok(manualSelect.indexOf('this.cancelBatchScan?.()')>=0);
 assert.ok(manualSelect.indexOf('this.cancelBatchScan?.()')<manualSelect.indexOf('this.proxyManager.selectNode'));
-assert.ok(manualSelect.indexOf('this.cancelSmartScreening()')<manualSelect.indexOf('this.proxyManager.selectNode'));
+assert.ok(manualSelect.indexOf('this.cancelSmartScreening(true)')>=0,
+  'manual selection suppresses post-cancellation prewarm');
+assert.ok(manualSelect.indexOf('this.cancelSmartScreening(true)')<manualSelect.indexOf('this.proxyManager.selectNode'));
 assert.ok(manualSelect.indexOf('this.cancelDirectPrewarm()')<manualSelect.indexOf('this.proxyManager.selectNode'));
 assert.match(screeningStart,/const pendingProbes: Set<\(\) => void> = new Set/);
 assert.match(screeningStart,/probeDelay\(name, url, timeoutMs, false, pendingProbes\)/);
