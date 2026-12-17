@@ -32,6 +32,7 @@ import {
   effectiveRegionCode,
   NodeRowPartition,
   nodeMatchesListFilter,
+  nodeMatchesListFilterNormalized,
   partitionNodeRows
 } from '../../../main/ets/ui/proxy/NodeListModel';
 import {
@@ -663,6 +664,26 @@ export default function iteration9UpgradeTest() {
         expect(bucketCountOf(warm, buckets[b]))
           .assertEqual(countNodesForBucket(nodes, buckets[b], '', false));
       }
+    });
+
+    it('normalizedSearchKeepsFilterResultsAndReusesRegionMemo', 0, () => {
+      const nodes: Array<ProxyNode> = bucketScanNodes();
+      const memo: Map<string, string> = new Map<string, string>();
+      const rawSearch: string = '  东京  ';
+      const normalizedSearch: string = rawSearch.trim().toLowerCase();
+      for (let i = 0; i < nodes.length; i++) {
+        const legacy: boolean = nodeMatchesListFilter(nodes[i], 'all', rawSearch, false, memo);
+        const normalized: boolean = nodeMatchesListFilterNormalized(nodes[i], 'all',
+          normalizedSearch, false, memo);
+        expect(normalized).assertEqual(legacy);
+      }
+      // The shared memo remains bounded and stable across the two equivalent scans.
+      const memoSize: number = memo.size;
+      expect(memoSize > 0).assertTrue();
+      for (let i = 0; i < nodes.length; i++) {
+        nodeMatchesListFilterNormalized(nodes[i], 'all', normalizedSearch, false, memo);
+      }
+      expect(memo.size).assertEqual(memoSize);
     });
 
     it('rowKeyIgnoresFiltersAndTracksRowVisuals', 0, () => {

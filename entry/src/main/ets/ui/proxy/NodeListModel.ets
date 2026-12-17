@@ -186,14 +186,21 @@ export function nodeSearchHaystack(node: ProxyNode): string {
 
 /** True when the node survives the region + availability + search filter. */
 export function nodeMatchesListFilter(node: ProxyNode, countryKey: string,
-  searchText: string, availableOnly: boolean): boolean {
+  searchText: string, availableOnly: boolean, regionMemo?: Map<string, string>): boolean {
+  return nodeMatchesListFilterNormalized(node, countryKey, searchText.trim().toLowerCase(),
+    availableOnly, regionMemo);
+}
+
+/** Shared predicate for callers that normalize once before scanning a pool. */
+export function nodeMatchesListFilterNormalized(node: ProxyNode, countryKey: string,
+  normalizedSearch: string, availableOnly: boolean, regionMemo?: Map<string, string>): boolean {
   // 3-state semantics: only a real measured delay (> 0) is 可用. Never-tested
   // (< 0) and timed-out (=== 0) rows are both hidden by 仅看可用.
   if (availableOnly && node.delayMs <= 0) {
     return false;
   }
   if (countryKey !== 'all') {
-    const code: string = effectiveRegionCode(node);
+    const code: string = effectiveRegionCodeWithMemo(node, regionMemo);
     if (countryKey === 'other') {
       if (OTHER_EXCLUDED_CODES.indexOf(code) >= 0) {
         return false;
@@ -202,9 +209,9 @@ export function nodeMatchesListFilter(node: ProxyNode, countryKey: string,
       return false;
     }
   }
-  const search: string = searchText.trim().toLowerCase();
-  if (search.length > 0) {
-    if (nodeSearchHaystack(node).indexOf(search) < 0) {
+  if (normalizedSearch.length > 0) {
+    const code: string = effectiveRegionCodeWithMemo(node, regionMemo);
+    if (searchHaystackForCode(node, code).indexOf(normalizedSearch) < 0) {
       return false;
     }
   }
@@ -213,10 +220,12 @@ export function nodeMatchesListFilter(node: ProxyNode, countryKey: string,
 
 /** Live count for one region bucket under the current search/availability. */
 export function countNodesForBucket(nodes: Array<ProxyNode>, bucketKey: string,
-  searchText: string, availableOnly: boolean): number {
+  searchText: string, availableOnly: boolean, regionMemo?: Map<string, string>): number {
   let count: number = 0;
+  const normalizedSearch: string = searchText.trim().toLowerCase();
   for (let i = 0; i < nodes.length; i++) {
-    if (nodeMatchesListFilter(nodes[i], bucketKey, searchText, availableOnly)) {
+    if (nodeMatchesListFilterNormalized(nodes[i], bucketKey, normalizedSearch,
+      availableOnly, regionMemo)) {
       count++;
     }
   }

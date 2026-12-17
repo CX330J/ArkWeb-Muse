@@ -63,7 +63,7 @@ import {
   NodeRowPartition,
   NodeRowVisual,
   nodeMatchesActiveKeys,
-  nodeMatchesListFilter,
+  nodeMatchesListFilterNormalized,
   partitionNodeRows
 } from './NodeListModel';
 import {
@@ -288,16 +288,19 @@ export function filterAndSortNodes(
   sortMode: NodeSortMode = NodeSortMode.DELAY,
   activeNodeName: string = '',
   maxCount: number = NODE_LIST_MAX_COUNT,
-  prebuiltPurityByName?: Map<string, number>
+  prebuiltPurityByName?: Map<string, number>,
+  regionMemo?: Map<string, string>
 ): Array<ProxyNode> {
   const purityByName: Map<string, number> = prebuiltPurityByName === undefined
     ? buildPurityScoreMap(purityEntries) : prebuiltPurityByName;
   const result: Array<ProxyNode> = [];
+  const normalizedSearch: string = searchText.trim().toLowerCase();
   for (let i = 0; i < nodes.length; i++) {
     const node: ProxyNode = nodes[i];
     // Shared predicate: effective region code (never ''), alias-aware search
     // (LAX / 东京 / 狮城), and 3-state availability (only delayMs > 0).
-    if (!nodeMatchesListFilter(node, countryKey, searchText, availableOnly)) {
+    if (!nodeMatchesListFilterNormalized(node, countryKey, normalizedSearch,
+      availableOnly, regionMemo)) {
       continue;
     }
     result.push(node);
@@ -713,7 +716,7 @@ export struct NodeExplorerView {
     this.ensureChainedEligibleSet();
     const rows: Array<ProxyNode> = filterAndSortNodes(this.lastNodesSource === null ? [] : this.lastNodesSource, this.purityEntries,
       this.countryKey, this.debouncedSearch, this.availableOnly, NodeSortMode.DELAY,
-      this.activeNodeName, NODE_LIST_MAX_COUNT, this.purityByName);
+      this.activeNodeName, NODE_LIST_MAX_COUNT, this.purityByName, this.regionMemo);
     const partition: NodeRowPartition = partitionNodeRows(rows, this.availableOnly);
     this.primaryRowsAll = partition.primaryRows;
     if (!visibleWindowEqual(this.timedOutRows, partition.timedOutRows)) {

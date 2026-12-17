@@ -62,7 +62,9 @@ const {
   buildNodeRowVisual,
   buildNodeRowVisualFor,
   effectiveRegionCode,
-  nodeBadgePrefix
+  nodeBadgePrefix,
+  nodeMatchesListFilter,
+  nodeMatchesListFilterNormalized
 } = require(path.join(root, 'ui/proxy/NodeListModel.ets'));
 const {
   ProxyDiagnostics,
@@ -156,6 +158,63 @@ try {
     const raw = effectiveRegionCode(makeNode('raw', 'US', 100), memo);
     assert.equal(raw, 'US');
     assert.equal(memo.size, 1);
+  });
+
+  test('node filter preserves results and reuses region classification', () => {
+    const nodes = [];
+    for (let i = 0; i < 228; i++) {
+      const name = i % 2 === 0 ? '东京节点 ' + i : '未知节点 ' + i;
+      const node = makeNode(name, '', 100 + i);
+      node.server = 'node-' + i + '.example.test';
+      nodes.push(node);
+    }
+
+    const query = '  东京  ';
+    const normalizedQuery = query.trim().toLowerCase();
+    const memo = new Map();
+    const legacyMatches = nodes.map((node) =>
+      nodeMatchesListFilter(node, 'all', query, false));
+    const optimizedMatches = nodes.map((node) =>
+      nodeMatchesListFilterNormalized(node, 'all', normalizedQuery, false, memo));
+    assert.deepEqual(optimizedMatches, legacyMatches,
+      'pre-normalized filtering must return identical row membership');
+    assert.equal(memo.size, 228, 'each empty-region node is classified once');
+
+    const scan = (optimized) => {
+      let matches = 0;
+      for (let pass = 0; pass < 200; pass++) {
+        for (let i = 0; i < nodes.length; i++) {
+          const included = optimized
+            ? nodeMatchesListFilterNormalized(nodes[i], 'all', normalizedQuery, false, memo)
+            : nodeMatchesListFilter(nodes[i], 'all', query, false);
+          if (included) matches++;
+        }
+      }
+      return matches;
+    };
+
+    // Warm both paths, then compare medians. This is a host-side model
+    // benchmark, so it reports timing without asserting a device-frame target.
+    assert.equal(scan(false), scan(true));
+    const baselineMs = [];
+    const optimizedMs = [];
+    for (let sample = 0; sample < 3; sample++) {
+      let started = performance.now();
+      const baselineCount = scan(false);
+      baselineMs.push(performance.now() - started);
+      started = performance.now();
+      const optimizedCount = scan(true);
+      optimizedMs.push(performance.now() - started);
+      assert.equal(optimizedCount, baselineCount);
+    }
+    baselineMs.sort((a, b) => a - b);
+    optimizedMs.sort((a, b) => a - b);
+    const baselineMedian = baselineMs[1];
+    const optimizedMedian = optimizedMs[1];
+    assert.equal(memo.size, 228, 'repeated filtering must not grow the memo');
+    console.log('Node filter host median: baseline=' + baselineMedian.toFixed(2) +
+      'ms optimized=' + optimizedMedian.toFixed(2) + 'ms ratio=' +
+      (baselineMedian / Math.max(optimizedMedian, 0.01)).toFixed(2) + 'x');
   });
 
   test('ProxyDiagnostics pressure trim keeps newest bounded entries', () => {
