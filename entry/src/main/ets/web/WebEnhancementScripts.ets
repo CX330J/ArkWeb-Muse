@@ -1403,16 +1403,18 @@ export const NAV_HYDRATION_HOLD_MAX_MS: number = 10000;
  *    (settings / tab panes) without polling.
  * 5. Marks offscreen images `decoding="async"` (only when the page did not
  *    choose a decoding hint) so decode work never blocks paint.
- * 6. After `load + NEXT_CHUNK_PREWARM_DELAY_MS`, in an idle slice, warms up
- *    to NEXT_CHUNK_PREWARM_MAX unique same-origin
+ * 6. After `load + NEXT_CHUNK_PREWARM_DELAY_MS`, in a foreground idle slice,
+ *    warms up to NEXT_CHUNK_PREWARM_MAX unique same-origin
  *    `/_next/static/chunks/*.js` URLs that the page already advertises
  *    (link prefetch/preload/modulepreload or inline `__NEXT_DATA__` /
  *    `self.__next_f` payloads) but has NOT loaded yet. Every URL is
  *    re-validated against `location.origin` plus the strict
- *    `/_next/static/chunks/<name>.js` path, fetches are staggered
+ *    `/_next/static/chunks/<name>.js` path. Requests are dispatched in order,
  *    NEXT_CHUNK_PREWARM_STAGGER_MS apart with `priority:"low"` and
- *    `credentials:"same-origin"`, failures are swallowed, no DOM state is
- *    mutated and the pass can run only ONCE per document.
+ *    `credentials:"same-origin"`. A visibility change cancels the pending
+ *    timer while retaining the remaining URLs, then resumes the queue when
+ *    visible. Failures are swallowed, no DOM state is mutated and URL
+ *    discovery runs at most once per document.
  *
  * `window.__museSvgTotal` is refreshed from the cold-load samples and
  * `window.__museSvgNudgedCount` stays 0 (zero repair passes exist), so
@@ -2299,9 +2301,10 @@ const ICON_BOOST_JS_BODY: string =
   // ---- Iteration 31A P0-3: bounded idle Next.js chunk prewarm ----
   // muse.ai ships route bundles under /_next/static/chunks/*.js; the first
   // Settings/More open paid ~1.1 s for one. After load + 2500 ms, in an
-  // idle slice, warm up to NEXT_CHUNK_PREWARM_MAX unique same-origin chunk
+  // foreground idle slice, warm up to NEXT_CHUNK_PREWARM_MAX unique same-origin chunk
   // URLs that the page already advertises but has NOT loaded yet.
-  'var chunkPrewarmStarted=false;' +
+  'var chunkPrewarmStarted=false;var chunkPrewarmReady=false;' +
+  'var chunkWarmUrls=[];var chunkWarmIndex=0;var chunkWarmTimer=-1;' +
   'var warmChunk=function(url){try{' +
   'var p=fetch(url,{priority:"low",credentials:"same-origin"});' +
   'if(p&&typeof p.catch==="function"){p.catch(function(){});}' +
@@ -2313,12 +2316,20 @@ const ICON_BOOST_JS_BODY: string =
   '}catch(e){}' +
   'try{requestAnimationFrame(fn);}catch(e){try{fn();}catch(e2){}}' +
   '};' +
+  'var scheduleNextWarm=function(delay){try{' +
+  'if(document.hidden||chunkWarmTimer!==-1||chunkWarmIndex>=chunkWarmUrls.length){return;}' +
+  'chunkWarmTimer=setTimeout(function(){' +
+  'chunkWarmTimer=-1;' +
+  'if(document.hidden||chunkWarmIndex>=chunkWarmUrls.length){return;}' +
+  'var nextUrl=chunkWarmUrls[chunkWarmIndex++];warmChunk(nextUrl);' +
+  'scheduleNextWarm(' + NEXT_CHUNK_PREWARM_STAGGER_MS.toString() + ');' +
+  '},delay);' +
+  '}catch(e){chunkWarmTimer=-1;}};' +
   'var prewarmNextChunks=function(){try{' +
   'if(chunkPrewarmStarted){return;}' +
   'if(document.hidden){return;}' +
   'if(!/(^|\\.)muse\\.ai$/.test(String(location.hostname||"").toLowerCase())){return;}' +
   'if(typeof fetch!=="function"){return;}' +
-  'chunkPrewarmStarted=true;' +
   'var origin=String(location.origin||"");' +
   'if(!/^https:\\/\\/[a-z0-9.-]+$/i.test(origin)){return;}' +
   'var chunkPrefix=origin+"/_next/static/chunks/";' +
@@ -2369,14 +2380,20 @@ const ICON_BOOST_JS_BODY: string =
   'consider(match[0]);}' +
   '}' +
   '}catch(e){}' +
-  'var scheduleWarm=function(u,delay){setTimeout(function(){warmChunk(u);},delay);};' +
-  'for(var w=0;w<urls.length;w++){' +
-  'scheduleWarm(urls[w],w*' + NEXT_CHUNK_PREWARM_STAGGER_MS.toString() + ');}' +
+  'chunkWarmUrls=urls;' +
+  'chunkPrewarmStarted=true;' +
+  'scheduleNextWarm(0);' +
   '}catch(e){}};' +
   'var armChunkPrewarm=function(){try{' +
-  'setTimeout(function(){scheduleIdle(prewarmNextChunks,2000);},' +
+  'setTimeout(function(){chunkPrewarmReady=true;' +
+  'if(!document.hidden){scheduleIdle(prewarmNextChunks,2000);}},' +
   NEXT_CHUNK_PREWARM_DELAY_MS.toString() + ');' +
   '}catch(e){}};' +
+  'try{document.addEventListener("visibilitychange",function(){try{' +
+  'if(document.hidden){if(chunkWarmTimer!==-1){clearTimeout(chunkWarmTimer);chunkWarmTimer=-1;}return;}' +
+  'if(chunkPrewarmStarted){scheduleNextWarm(0);return;}' +
+  'if(chunkPrewarmReady){scheduleIdle(prewarmNextChunks,2000);}' +
+  '}catch(e){};});}catch(e){}' +
   'if(document.readyState==="complete"){armChunkPrewarm();}' +
   'else{window.addEventListener("load",armChunkPrewarm,{once:true});}' +
   'return "armed";' +

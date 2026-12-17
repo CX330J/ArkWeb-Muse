@@ -11,6 +11,7 @@ const ts = require(process.argv[2] || path.join(process.env.DEVECO_HOME || 'D:/D
   'tools/ohpm/node_modules/typescript/lib/typescript.js'));
 const source = name => fs.readFileSync(path.join(root, name), 'utf8');
 const { ICON_BOOST_JS, ICON_RETRY_SCAN_DELAY_MS, NAV_HOLD_NONNAV_COALESCE_MS,
+  NEXT_CHUNK_PREWARM_DELAY_MS, NEXT_CHUNK_PREWARM_STAGGER_MS,
   WEB_NOTIFICATION_DELTA_BUFFER_CHARS, WEB_NOTIFICATION_MAX_ACTIVE_STREAMS } =
   require(path.join(root, 'web/WebEnhancementScripts.ets'));
 const cases = [];
@@ -128,30 +129,108 @@ test('P1 revivers, parser exceptions and bounded active-stream eviction retain e
   assert.equal(g.emitted[1].body, 'v' + WEB_NOTIFICATION_MAX_ACTIVE_STREAMS);
 });
 
-function iconFixture(images = []) {
-  const timers = new Map(), observers = [], events = [];
-  let layoutReads = 0, next = 1;
+function iconFixture(images = [], options = {}) {
+  const timers = new Map(), observers = [], events = [], idleCallbacks = [], fetches = [];
+  const documentListeners = new Map();
+  const chunkLinks = (options.chunkUrls || []).map(href => ({ href, getAttribute: () => href }));
+  const chunkScripts = options.scripts || [];
+  let layoutReads = 0, next = 1, now = 0;
   const node = (name, extra = {}) => ({ nodeType: 1, nodeName: name.toUpperCase(), tagName: name.toUpperCase(),
     matches: () => false, closest: () => null, querySelector: () => null, querySelectorAll: () => [], ...extra });
   const nav = node('nav', { getBoundingClientRect: () => { layoutReads++; return { top: 700, width: 390 }; } });
-  const document = { readyState: 'complete', hidden: false, documentElement: node('html'), head: {},
-    addEventListener() {}, getElementById: () => ({}),
-    querySelectorAll: selector => selector === 'nav' ? [nav] : selector === 'img' ? images : [] };
+  const document = { readyState: 'complete', hidden: options.hidden || false, documentElement: node('html'), head: {},
+    scripts: chunkScripts, images,
+    addEventListener(name, callback) {
+      const list = documentListeners.get(name) || [];
+      list.push(callback); documentListeners.set(name, list);
+    },
+    getElementById: () => ({}),
+    querySelectorAll: selector => selector === 'nav' ? [nav] : selector === 'img' ? images :
+      selector.indexOf('link[') === 0 ? chunkLinks : selector === 'script' ? chunkScripts : [] };
   class Observer {
     constructor(callback) { this.callback = callback; }
     observe(target, options) { observers.push({ callback: this.callback, target, options }); }
     disconnect() {}
   }
-  const sandbox = { document, location: { hostname: 'muse.ai', origin: 'https://muse.ai', href: 'https://muse.ai/' },
-    window: { innerWidth: 390, innerHeight: 800, addEventListener() {}, MutationObserver: Observer },
-    MutationObserver: Observer, setTimeout: (callback, delay) => {
-      const id = next++; timers.set(id, { callback, delay }); return id;
-    }, clearTimeout: id => timers.delete(id), getComputedStyle: () => ({ opacity: '1' }) };
+  const sandbox = { document, location: { hostname: 'muse.ai', origin: options.origin || 'https://muse.ai', href: (options.origin || 'https://muse.ai') + '/' },
+    window: { innerWidth: 390, innerHeight: 800, addEventListener() {}, MutationObserver: Observer,
+      requestIdleCallback: callback => { idleCallbacks.push(callback); } },
+    MutationObserver: Observer, URL, fetch: (url, init) => { fetches.push({ url, init }); return Promise.resolve({}); },
+    setTimeout: (callback, delay) => {
+      const id = next++, wait = Math.max(0, Number(delay) || 0);
+      timers.set(id, { callback, delay: wait, due: now + wait }); return id;
+    },
+    clearTimeout: id => timers.delete(id), getComputedStyle: () => ({ opacity: '1' }),
+    requestAnimationFrame: callback => { idleCallbacks.push(callback); return next++; } };
   vm.runInNewContext(ICON_BOOST_JS, sandbox);
   const observer = observers.find(item => item.options.subtree && item.options.childList);
   assert.ok(observer, 'real nav childList observer is installed');
-  return { timers, observer: observer.callback, node, nav, events, reads: () => layoutReads };
+  function advance(ms) {
+    const target = now + ms;
+    for (let runs = 0; runs < 10000; runs++) {
+      let selectedId = -1, selected = null;
+      for (const [id, timer] of timers) {
+        if (timer.due <= target && (!selected || timer.due < selected.due ||
+          (timer.due === selected.due && id < selectedId))) { selectedId = id; selected = timer; }
+      }
+      if (!selected) { now = target; return; }
+      timers.delete(selectedId); now = selected.due; selected.callback();
+    }
+    throw new Error('fake timer runaway');
+  }
+  function setHidden(hidden) {
+    document.hidden = hidden;
+    for (const callback of documentListeners.get('visibilitychange') || []) callback();
+  }
+  return { timers, observer: observer.callback, node, nav, events, reads: () => layoutReads,
+    fetches, advance, setHidden, idleCallbacks };
 }
+
+test('P2 Next.js chunk prewarm defers hidden pages and resumes discovery when foregrounded', () => {
+  const urls = Array.from({ length: 4 }, (_, i) => 'https://muse.ai/_next/static/chunks/app/route-' + i + '.js');
+  const f = iconFixture([], { hidden: true, chunkUrls: urls });
+  f.advance(NEXT_CHUNK_PREWARM_DELAY_MS);
+  assert.equal(f.fetches.length, 0, 'hidden page does not begin chunk requests');
+  f.setHidden(false);
+  assert.equal(f.idleCallbacks.length, 1, 'foreground transition resumes idle discovery');
+  f.idleCallbacks.shift()();
+  f.advance(0);
+  assert.deepEqual(f.fetches.map(item => item.url), [urls[0]]);
+  f.advance((urls.length - 1) * NEXT_CHUNK_PREWARM_STAGGER_MS);
+  assert.deepEqual(f.fetches.map(item => item.url), urls);
+});
+
+test('P2 Next.js chunk prewarm pauses queued requests in background and resumes remaining URLs once', () => {
+  const urls = Array.from({ length: 4 }, (_, i) => 'https://muse.ai/_next/static/chunks/pages/route-' + i + '.js');
+  const f = iconFixture([], { chunkUrls: urls });
+  f.advance(NEXT_CHUNK_PREWARM_DELAY_MS);
+  assert.equal(f.idleCallbacks.length, 1);
+  f.idleCallbacks.shift()();
+  f.advance(0);
+  assert.deepEqual(f.fetches.map(item => item.url), [urls[0]]);
+  const stalePending = [...f.timers.values()].find(timer => timer.delay === NEXT_CHUNK_PREWARM_STAGGER_MS);
+  assert.ok(stalePending, 'one staggered request is waiting before backgrounding');
+  f.setHidden(true);
+  stalePending.callback();
+  assert.deepEqual(f.fetches.map(item => item.url), [urls[0]], 'a delayed callback rechecks visibility before fetch');
+  f.advance((urls.length - 1) * NEXT_CHUNK_PREWARM_STAGGER_MS);
+  assert.deepEqual(f.fetches.map(item => item.url), [urls[0]], 'pending background timers are canceled');
+  f.setHidden(false);
+  f.advance((urls.length - 1) * NEXT_CHUNK_PREWARM_STAGGER_MS);
+  assert.deepEqual(f.fetches.map(item => item.url), urls, 'every undispatched URL resumes once in order');
+  assert.ok(f.fetches.every(item => item.init.priority === 'low' && item.init.credentials === 'same-origin'));
+});
+
+test('P2 Next.js chunk prewarm can retry after an invalid origin is rejected', () => {
+  const urls = ['https://muse.ai/_next/static/chunks/app/retry.js'];
+  const f = iconFixture([], { origin: 'resource://invalid', chunkUrls: urls });
+  f.advance(NEXT_CHUNK_PREWARM_DELAY_MS);
+  assert.equal(f.idleCallbacks.length, 1);
+  f.idleCallbacks.shift()();
+  assert.equal(f.fetches.length, 0);
+  f.setHidden(false);
+  assert.equal(f.idleCallbacks.length, 1, 'a later foreground pass remains available');
+});
 
 test('P2 cold-start ordinary paragraph, SVG and streaming text churn performs zero extra layout reads', () => {
   const f = iconFixture();
