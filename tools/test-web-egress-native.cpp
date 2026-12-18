@@ -65,6 +65,9 @@ std::atomic<int> failStartAt{0};
 std::atomic<int> threadStarts{0};
 std::atomic<int> listenerFault{0};
 std::atomic<int> resourceFaults{0};
+std::atomic<bool> pauseNextListenerAccept{false};
+std::atomic<bool> listenerAcceptPaused{false};
+std::atomic<bool> resumeListenerAccept{false};
 thread_local bool isListener = false;
 thread_local bool interruptWait = false;
 thread_local int retryTimeout = -1;
@@ -111,6 +114,12 @@ extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout)
 extern "C" int __real_accept(int, sockaddr *, socklen_t *);
 extern "C" int __wrap_accept(int fd, sockaddr *addr, socklen_t *length)
 {
+    if (isListener && pauseNextListenerAccept.exchange(false)) {
+        listenerAcceptPaused = true;
+        while (!resumeListenerAccept.load()) {
+            usleep(1000);
+        }
+    }
     if (isListener && resourceFaults > 0) {
         const int errors[] = {EMFILE, ENFILE, ENOBUFS};
         errno = errors[--resourceFaults];
@@ -603,6 +612,52 @@ void TestWaitDeadline()
     close(pair[1]);
 }
 
+#ifdef MUSE_TEST_LISTENER_FAULTS
+void TestAcceptAcrossImmediateReopen(int gate, const std::string &authority)
+{
+    pauseNextListenerAccept = true;
+    const int pending = Dial(gate);
+    Require(pending >= 0, "stage listener request before route publication");
+    for (int i = 0; i < 2000 && !listenerAcceptPaused.load(); i++) {
+        usleep(1000);
+    }
+    Require(listenerAcceptPaused.load(), "pause listener accept at the route barrier");
+
+    std::atomic<bool> routePublished{false};
+    std::thread publisher([&] {
+        muse::BlockWebEgressGate();
+        routePublished = muse::OpenWebEgressGate(0, 1);
+    });
+    for (int i = 0; i < 100 && !routePublished.load(); i++) {
+        usleep(1000);
+    }
+
+    int reopened = -1;
+    const bool publicationWonAccept = routePublished.load();
+    if (publicationWonAccept) {
+        reopened = Dial(gate);
+        Require(reopened >= 0 && Send(reopened,
+            "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n\r\n"),
+            "dial immediately after reopen while listener accept is paused");
+    }
+
+    resumeListenerAccept = true;
+    publisher.join();
+    Require(routePublished.load(), "route publisher completes after listener acceptance");
+    close(pending);
+    if (!publicationWonAccept) {
+        reopened = Dial(gate);
+        Require(reopened >= 0 && Send(reopened,
+            "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n\r\n"),
+            "dial immediately after route publication");
+    }
+    Require(reopened >= 0 && Read(reopened).find("200 Connection Established") != std::string::npos &&
+        Send(reopened, "accept-after-open") && Read(reopened) == "accept-after-open",
+        "listener accepts a post-open tunnel on the published route");
+    close(reopened);
+}
+#endif
+
 void TestHalfClose(int gate)
 {
     int port;
@@ -781,6 +836,18 @@ int main()
     Require(Tunnel(gate, authority) < 0 && echo->accepted == 0, "starts blocked");
     Require(!muse::OpenWebEgressGate(0, 0), "unknown direct network fails closed");
     Require(muse::OpenWebEgressGate(0, 1), "open intentional direct");
+#ifdef MUSE_TEST_LISTENER_FAULTS
+    TestAcceptAcrossImmediateReopen(gate, authority);
+#endif
+    for (int cycle = 0; cycle < 24; cycle++) {
+        muse::BlockWebEgressGate();
+        Require(muse::OpenWebEgressGate(0, 1), "immediate reopen publishes the next route");
+        const int reopened = Tunnel(gate, authority);
+        const std::string payload = "post-open-" + std::to_string(cycle);
+        Require(reopened >= 0 && Send(reopened, payload) && Read(reopened) == payload,
+            "immediate post-open tunnel survives repeated route publication");
+        close(reopened);
+    }
     muse::BlockWebEgressGate();
     Require(muse::testing::DirectNetworkIdIsClearForTest(),
         "blocking clears the stale direct-network identity");

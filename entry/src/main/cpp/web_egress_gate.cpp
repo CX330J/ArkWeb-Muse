@@ -150,7 +150,8 @@ bool Current(const Route &route, int64_t deadline = INT64_MAX)
 }
 
 enum class IoStage : unsigned {
-    DNS, BIND, CONNECT, RECEIVED, HEADER, NETWORK_CHANGED, MULTI_DIAL_MS, SLOW_DNS_MS, CLIENT_LIMIT
+    DNS, BIND, CONNECT, RECEIVED, HEADER, NETWORK_CHANGED, MULTI_DIAL_MS, SLOW_DNS_MS, CLIENT_LIMIT,
+    CLIENT_CONFIG
 };
 
 // At most one numeric sample per stage per route. Never log a destination.
@@ -1011,24 +1012,20 @@ void *AcceptLoop(void *)
             break;
         }
         Route route;
-        uint64_t observedEpoch;
+        int client;
+        bool reserved = false;
+        int acceptError = 0;
         {
             std::lock_guard<std::mutex> lock(gate.mutex);
-            observedEpoch = gate.route.epoch;
-        }
-        const int client = accept(listener, nullptr, nullptr);
-        bool accepted = false;
-        int acceptError = 0;
-        if (client < 0) {
-            acceptError = errno;
-        } else if (ConfigureSocket(client)) {
-            std::lock_guard<std::mutex> lock(gate.mutex);
-            if (gate.route.epoch == observedEpoch &&
-                (gate.route.upstreamPort >= 0 || gate.waitingForRoute) && gate.clients < MAX_CLIENTS) {
+            client = accept(listener, nullptr, nullptr);
+            if (client < 0) {
+                acceptError = errno;
+            } else if ((gate.route.upstreamPort >= 0 || gate.waitingForRoute) &&
+                gate.clients < MAX_CLIENTS) {
                 route = gate.route;
                 gate.sockets.insert(client);
                 gate.clients++;
-                accepted = true;
+                reserved = true;
             } else if (gate.clients >= MAX_CLIENTS) {
                 route = gate.route;
                 acceptError = EUSERS;
@@ -1045,11 +1042,22 @@ void *AcceptLoop(void *)
             }
             continue;
         }
-        if (!accepted) {
+        if (!reserved) {
             close(client);
             if (acceptError == EUSERS) {
                 TraceIo(route, IoStage::CLIENT_LIMIT, static_cast<int>(MAX_CLIENTS));
             }
+            continue;
+        }
+        if (!ConfigureSocket(client)) {
+            const int configureError = errno == 0 ? EIO : errno;
+            {
+                std::lock_guard<std::mutex> lock(gate.mutex);
+                gate.sockets.erase(client);
+                gate.clients--;
+            }
+            close(client);
+            TraceIo(route, IoStage::CLIENT_CONFIG, configureError);
             continue;
         }
         if (!StartRelayThread(client, route)) {
