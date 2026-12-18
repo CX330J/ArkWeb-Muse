@@ -265,6 +265,16 @@ async function test(name, body) {
     await flush();
   });
 
+  await test('failed port-conflict cleanup fails closed without retrying start', async native => {
+    const calls = [];
+    native.coreStart = async () => { calls.push('start'); return { ok: false, error: 'address already in use' }; };
+    native.coreStopAsync = async () => { calls.push('stop'); return { ok: false, error: 'stop failed' }; };
+    const result = await core.start('occupied');
+    assert.equal(result.ok, false);
+    assert.match(result.error, /cleanup failed/);
+    assert.deepEqual(calls, ['start', 'stop']);
+  });
+
   await test('async stop/status take precedence, map failures and support sync-only bridges', async native => {
     const sync = { ok: true, running: 0 }, asyncStatus = { ok: true, running: 1 };
     native.coreStatus = () => sync;

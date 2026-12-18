@@ -260,9 +260,12 @@ export class MihomoCore {
       retries++;
       // This cleanup belongs to the retry. Keep queued starts in the same epoch.
       MihomoCore.lastStopAtMs = Date.now();
-      await MihomoCore.awaitStopForRetry();
+      const stopped: CoreOpResult = await MihomoCore.awaitStopForRetry();
       if (stopEpoch !== MihomoCore.stopEpoch) {
         break;
+      }
+      if (!stopped.ok) {
+        return { ok: false, error: 'port-conflict cleanup failed: ' + MihomoCore.resultError(stopped) };
       }
       const backoffMs: number = retries === 1 ? 250 : 500;
       await MihomoCore.sleep(Math.max(KERNEL_START_RETRY_DELAY_MS, backoffMs));
@@ -333,14 +336,17 @@ export class MihomoCore {
   }
 
   /** Wait for native teardown before retrying a bind-conflicted start. */
-  private static async awaitStopForRetry(): Promise<void> {
+  private static async awaitStopForRetry(): Promise<CoreOpResult> {
     const stop: Promise<CoreOpResult> = MihomoCore.invokeStopAsync();
     let timer: number = 0;
-    const timeout: Promise<void> = new Promise<void>((resolve: () => void): void => {
-      timer = setTimeout((): void => { resolve(); }, 2000);
+    const timeout: Promise<CoreOpResult> = new Promise<CoreOpResult>((resolve: (value: CoreOpResult) => void): void => {
+      timer = setTimeout((): void => {
+        resolve({ ok: false, error: 'port-conflict cleanup timed out' });
+      }, 2000);
     });
-    await Promise.race([stop.then((): void => {
+    return await Promise.race([stop.then((result: CoreOpResult): CoreOpResult => {
       if (timer !== 0) { clearTimeout(timer); }
+      return result;
     }), timeout]);
   }
 
