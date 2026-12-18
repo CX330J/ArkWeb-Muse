@@ -166,6 +166,7 @@ try {
   await ready;
   assert.equal(ProxyDiagnostics.count(), 2);
   await ProxyDiagnostics.flush();
+  files.set('/early-clear' + PROXY_DIAG_FILENAME, history);
   const cleared = ProxyDiagnostics.configure('/early-clear');
   ProxyDiagnostics.clear();
   ProxyDiagnostics.record('handoff_ok', true);
