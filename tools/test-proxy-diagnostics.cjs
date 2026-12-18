@@ -4,6 +4,14 @@ const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
 const ts = require(process.argv[2] || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
+const pendingTimers = new Map();
+let timerId = 0;
+global.setTimeout = (callback, delay) => {
+  const id = ++timerId;
+  pendingTimers.set(id, { callback, delay });
+  return id;
+};
+global.clearTimeout = id => pendingTimers.delete(id);
 
 require.extensions['.ets'] = (m, f) => {
   m._compile(ts.transpileModule(fs.readFileSync(f, 'utf8'), {
@@ -12,6 +20,7 @@ require.extensions['.ets'] = (m, f) => {
 };
 
 let failWrite = false;
+let writeCount = 0;
 const files = new Map();
 const fakeFileIo = {
   OpenMode: { CREATE: 1, READ_WRITE: 2, TRUNC: 4 },
@@ -20,6 +29,7 @@ const fakeFileIo = {
     return { fd: filePath };
   },
   writeSync(fd, data) {
+    writeCount++;
     files.set(fd, String(data));
   },
   closeSync() {},
@@ -46,6 +56,17 @@ const {
   classifyControlRoute,
   sanitizeDiagDetail
 } = require(path.resolve(__dirname, '../entry/src/main/ets/proxy/core/ProxyDiagnostics.ets'));
+
+const managerSource = fs.readFileSync(path.resolve(__dirname,
+  '../entry/src/main/ets/proxy/core/ProxyManager.ets'), 'utf8');
+const shutdownStart = managerSource.indexOf('shutdown(): void {');
+const shutdownEnd = managerSource.indexOf('// IProxyManager surface', shutdownStart);
+assert.ok(shutdownStart >= 0 && shutdownEnd > shutdownStart, 'manager shutdown is present');
+const shutdownBody = managerSource.slice(shutdownStart, shutdownEnd);
+assert.ok(shutdownBody.indexOf('ProxyDiagnostics.flush()') >= 0,
+  'manager shutdown explicitly flushes diagnostics');
+assert.ok(shutdownBody.indexOf('ProxyDiagnostics.flush()') < shutdownBody.indexOf('MihomoCore.stop()'),
+  'diagnostics flush precedes native teardown');
 
 try {
   // 1. Privacy & sanitization
@@ -90,14 +111,47 @@ try {
   // 4. Storage failure resilience
   failWrite = true;
   assert.doesNotThrow(() => ProxyDiagnostics.record('handoff_start', true, 1, 0, 'raw'));
+  const failedWriteTimer = pendingTimers.values().next().value;
+  assert.ok(failedWriteTimer, 'record schedules a bounded persistence attempt');
+  pendingTimers.clear();
+  assert.doesNotThrow(() => failedWriteTimer.callback(), 'a failed deferred disk write stays isolated');
   failWrite = false;
 
-  // 5. Clear
+  // 5. A burst updates memory immediately and persists once when read back.
+  ProxyDiagnostics.clear();
+  writeCount = 0;
+  for (let i = 0; i < 100; i++) {
+    ProxyDiagnostics.record('control_fail', false, 500, i + 1, 'proxies');
+  }
+  assert.equal(writeCount, 0, 'recording a burst must not synchronously rewrite the journal');
+  assert.equal(pendingTimers.size, 1, 'one fixed timer owns the entire burst');
+  assert.equal(ProxyDiagnostics.count(), 100);
+  assert.equal(writeCount, 1, 'a read flushes the latest bounded snapshot once');
+  assert.equal(pendingTimers.size, 0, 'flush releases its timer');
+  ProxyDiagnostics.configure('');
+  ProxyDiagnostics.configure(dir);
+  assert.equal(ProxyDiagnostics.count(), 100, 'the persisted burst reloads all 100 entries');
+  assert.ok((files.get(dir + PROXY_DIAG_FILENAME) || '').length <= PROXY_DIAG_MAX_BYTES);
+
+  // 6. Explicit shutdown flush cancels the debounce and persists immediately.
+  ProxyDiagnostics.record('handoff_fail', false, 1, 20, 'rollback');
+  assert.equal(pendingTimers.size, 1, 'a new record is deferred before shutdown');
+  ProxyDiagnostics.flush();
+  assert.equal(writeCount, 2, 'explicit flush drains the deferred write synchronously');
+  assert.equal(pendingTimers.size, 0, 'explicit flush cancels the pending debounce timer');
+  ProxyDiagnostics.configure('');
+  ProxyDiagnostics.configure(dir);
+  assert.equal(ProxyDiagnostics.count(), 101, 'the explicit flush is present after a simulated restart');
+
+  // 7. Clear cancels a pending write and removes the journal.
+  ProxyDiagnostics.record('handoff_start', true);
+  assert.equal(pendingTimers.size, 1);
   ProxyDiagnostics.clear();
   assert.equal(ProxyDiagnostics.count(), 0);
+  assert.equal(pendingTimers.size, 0, 'clear cancels the pending write');
   assert.equal(files.has(dir + PROXY_DIAG_FILENAME), false);
 
-  console.log('Proxy diagnostics: 5 behavior tests passed.');
+  console.log('Proxy diagnostics: 7 behavior tests passed.');
 } finally {
   Module._load = origLoad;
 }

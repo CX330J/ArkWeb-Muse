@@ -7,7 +7,8 @@
  *  - Never records node names, server addresses, IPs, URLs, credentials,
  *    subscription links, file paths or user chat content.
  *  - Stored locally inside the app's private `filesDir` with strict entry and
- *    byte caps; never uploaded and never runs background timers.
+ *    byte caps; never uploaded. Writes use one coalesced 200 ms one-shot timer,
+ *    with pending data explicitly flushed on shutdown.
  */
 
 import { fileIo } from '@kit.CoreFileKit';
@@ -17,6 +18,8 @@ export const PROXY_DIAG_MAX_ENTRIES: number = 200;
 export const PROXY_DIAG_MAX_BYTES: number = 32768;
 /** In-memory retention after a system memory-pressure trim. */
 export const PROXY_DIAG_MEMORY_TRIM_ENTRIES: number = 50;
+/** Coalesce bursts of controller failures into one bounded synchronous write. */
+const PROXY_DIAG_PERSIST_DELAY_MS: number = 200;
 
 /** Whitelisted event identifiers (anything else is rejected to `'unknown'`). */
 const ALLOWED_EVENTS: Set<string> = new Set<string>([
@@ -145,12 +148,14 @@ class ProxyDiagnosticsStore {
   private filePath: string = '';
   private entries: Array<ProxyDiagEntry> = [];
   private loaded: boolean = false;
+  private persistTimer: number = -1;
 
   configure(filesDir: string): void {
     const nextPath: string = filesDir.length > 0 ? filesDir + PROXY_DIAG_FILENAME : '';
     if (nextPath === this.filePath && this.loaded) {
       return;
     }
+    this.flushPendingPersist();
     this.filePath = nextPath;
     this.entries = [];
     this.loaded = false;
@@ -172,11 +177,17 @@ class ProxyDiagnosticsStore {
     if (this.entries.length > PROXY_DIAG_MAX_ENTRIES) {
       this.entries.splice(0, this.entries.length - PROXY_DIAG_MAX_ENTRIES);
     }
-    this.persistToDisk();
+    this.schedulePersist();
+  }
+
+  /** Cancel the coalescing timer and synchronously drain any pending journal write. */
+  flush(): void {
+    this.flushPendingPersist();
   }
 
   /** Newest entries first. */
   list(limit: number = 40): Array<ProxyDiagEntry> {
+    this.flushPendingPersist();
     if (!this.loaded && this.filePath.length > 0) {
       this.loadFromDisk();
     }
@@ -189,6 +200,7 @@ class ProxyDiagnosticsStore {
   }
 
   count(): number {
+    this.flushPendingPersist();
     if (!this.loaded && this.filePath.length > 0) {
       this.loadFromDisk();
     }
@@ -205,6 +217,7 @@ class ProxyDiagnosticsStore {
   }
 
   clear(): void {
+    this.cancelPendingPersist();
     this.entries = [];
     this.loaded = true;
     if (this.filePath.length === 0) {
@@ -309,6 +322,32 @@ class ProxyDiagnosticsStore {
     } catch (err) {
       // Never allow diagnostics persistence failures to affect proxy runtime.
     }
+  }
+
+  private schedulePersist(): void {
+    if (this.filePath.length === 0 || this.persistTimer !== -1) {
+      return;
+    }
+    this.persistTimer = setTimeout((): void => {
+      this.persistTimer = -1;
+      this.persistToDisk();
+    }, PROXY_DIAG_PERSIST_DELAY_MS);
+  }
+
+  private cancelPendingPersist(): void {
+    if (this.persistTimer === -1) {
+      return;
+    }
+    clearTimeout(this.persistTimer);
+    this.persistTimer = -1;
+  }
+
+  private flushPendingPersist(): void {
+    if (this.persistTimer === -1) {
+      return;
+    }
+    this.cancelPendingPersist();
+    this.persistToDisk();
   }
 
   private serializeRange(startIdx: number): string {

@@ -14,10 +14,7 @@ export class WebEgressGate {
   private static initializing: Promise<void> | null = null;
   private static lastOpenedPort: number = -1;
   private static waiting: boolean = false;
-  private static cutDirect: boolean = false;
   private static epoch: number = 0;
-  private static routeKey: string = '';
-  private static pausedKey: string = '';
 
   static generation(): number {
     return WebEgressGate.epoch;
@@ -111,9 +108,6 @@ export class WebEgressGate {
     if (WebEgressGate.isOpen() || WebEgressGate.waiting) {
       WebEgressGate.epoch++;
     }
-    WebEgressGate.routeKey = '';
-    WebEgressGate.pausedKey = '';
-    WebEgressGate.cutDirect = false;
     WebEgressGate.waiting = false;
     if (WebEgressGate.port > 0) {
       mihomoNative.webEgressBlock();
@@ -132,8 +126,6 @@ export class WebEgressGate {
       return;
     }
     WebEgressGate.epoch++;
-    WebEgressGate.pausedKey = WebEgressGate.routeKey;
-    WebEgressGate.cutDirect = WebEgressGate.lastOpenedPort === 0;
     WebEgressGate.waiting = WebEgressGate.ingressApplied;
     WebEgressGate.lastOpenedPort = -1;
     if (WebEgressGate.port > 0) {
@@ -159,17 +151,14 @@ export class WebEgressGate {
       WebEgressGate.block();
       return false;
     }
-    // A DIRECT cut already shut down every old socket. Only new, unsent
-    // requests are waiting. A paused proxy, in contrast, can retain live
-    // tunnels and may resume them only for the identical verified route.
-    const canResume: boolean = proxyRequired && key.length > 0 &&
-      (WebEgressGate.cutDirect || key === WebEgressGate.pausedKey);
+    // Keep the authorization check in ArkTS, but let native compare the
+    // upstream port and handoff deadline before retaining existing tunnels.
+    // Route keys change during a verified node switch even when the local
+    // mixed port is unchanged; hard-blocking here would drop every live stream.
+    const canResume: boolean = proxyRequired && key.length > 0;
     if (WebEgressGate.waiting && !canResume) {
       mihomoNative.webEgressBlock();
     }
-    WebEgressGate.pausedKey = '';
-    WebEgressGate.cutDirect = false;
-    WebEgressGate.routeKey = proxyRequired ? key : '';
     const opened: boolean = mihomoNative.webEgressRoute(port, directNetworkId);
     WebEgressGate.waiting = false;
     if (!opened) {

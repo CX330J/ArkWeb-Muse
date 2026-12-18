@@ -65,7 +65,7 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
   console.log('PASS direct cut followed by one verified proxy release, four queued requests delivered once');
   for (const [proxy, key, expected] of [
     [true, 'verified-cellular', ['pause', 'proxy']],
-    [true, 'changed-route', ['pause', 'block', 'proxy']],
+    [true, 'changed-route', ['pause', 'proxy']],
     [true, '', ['pause', 'block', 'proxy']],
     [false, '', ['pause', 'block', 'direct']]
   ]) {
@@ -73,7 +73,7 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
     assert.equal(gate.open(proxy, 17890, 74, key), true);
     assert.deepEqual(events, expected);
   }
-  console.log('PASS retaining a verified proxy still requires the exact key, never transfer a stream to DIRECT');
+  console.log('PASS a changed verified route key reuses the same proxy ingress; missing identity and DIRECT still hard-block');
   for (const kind of ['invalid', 'empty', 'denied', 'stopped', 'direct']) {
     gate.open(false, 0, 31);
     const before = forwarded;
@@ -96,7 +96,7 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
   events.length = 0;
   gate.beginHandoff(); enqueue();
   assert.equal(gate.open(true, 17890, 0, 'new-epoch'), true);
-  assert.deepEqual(events, ['pause', 'block', 'proxy'], 'a canceled DIRECT cut must not survive into a later pause');
+  assert.deepEqual(events, ['pause', 'proxy'], 'a prior hard stop already retired every old socket');
   assert.equal(gate.isWaitingForRoute(), false);
   console.log('PASS a hard stop clears the previous handoff identity');
   complete = true;

@@ -2599,6 +2599,9 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   shutdown(): void {
     if (this.poolTasksStopped) { return; }
+    // Persist the final coalesced diagnostic burst before teardown can stop
+    // the ability or discard the shared manager.
+    ProxyDiagnostics.flush();
     // Close the egress barrier first. A failed or still-running native stop
     // must never leave ArkWeb with a direct route during disposal.
     this.blockEgress();
@@ -6908,13 +6911,22 @@ export class ProxyManagerImpl implements IProxyManager {
     const started: number = Date.now();
     // Verify the remembered route while comparing controller delays in parallel.
     // Only a second verified write can replace that route before the gate opens.
+    // Comparison probes are registered with the same cancellation set as other
+    // network probes so a failed primary does not leave stale controller work
+    // running until its full timeout.
     let comparing: boolean = true;
+    const comparisonPending: Set<() => void> = new Set<() => void>();
+    const cancelComparison = (): void => {
+      comparisonPending.forEach((cancel: () => void): void => { cancel(); });
+      comparisonPending.clear();
+    };
     const current = (): boolean => comparing && this.routeCurrent(generation, epoch, netId) &&
       this.networkObservationSettled;
     const names: Array<string> = this.autoSwitchEnabled ? this.raceOrder(plan.candidates, remembered, true) : [remembered];
     const comparison: Promise<Array<RouteSample>> = compareProbeWindow(names, STARTUP_PROBE_CONCURRENCY,
       PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS, PIPELINED_BG_VERIFY_HEADSTART_MS, remembered,
-      (name: string, remaining: number): Promise<number> => this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false), current);
+      (name: string, remaining: number): Promise<number> =>
+        this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, comparisonPending), current);
     const delay: number = await this.selectVerifiedRoute(plan.targetGroup, remembered, generation, epoch, netId,
       PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS);
     const wallMs: number = Date.now() - started;
@@ -6923,10 +6935,14 @@ export class ProxyManagerImpl implements IProxyManager {
       !isPipelinedSlot0Healthy(delay, wallMs)) {
       // A controller failure or a slow selection does not identify a bad node.
       comparing = false;
+      cancelComparison();
       return false;
     }
     const rows: Array<RouteSample> = await comparison;
-    if (!current()) { return false; }
+    cancelComparison();
+    if (!current()) {
+      return false;
+    }
     const compared: boolean = rows.some((row: RouteSample): boolean => row.name === remembered &&
       validLatency(row.delay));
     const best: RouteSample | null = compared ? this.bestLiveSample(rows, remembered) : null;
@@ -7148,7 +7164,7 @@ export class ProxyManagerImpl implements IProxyManager {
       }), deadline);
       if (response === null) { return -1; }
       const code: number = response.responseCode;
-      return code >= 200 && code < 500 && code !== 407 && code !== 408 && code !== 429
+      return code >= 200 && code < 300
         ? Math.max(1, Date.now() - started) : -1;
     } catch (err) {
       return -1;
@@ -7157,11 +7173,14 @@ export class ProxyManagerImpl implements IProxyManager {
     }
   }
 
-  private async readRoute(group: string, leaf: string): Promise<boolean> {
+  private async readRoute(group: string, leaf: string,
+    deadline?: HandoffProofDeadline): Promise<boolean> {
     const exit: string = this.snapshot.activeGroup;
     if (exit.length === 0 || group.length === 0 || leaf.length === 0) { return false; }
-    if (exit === group) { return (await this.fetchGroupNow(group)) === leaf; }
-    const selected: Array<string> = await Promise.all([this.fetchGroupNow(exit), this.fetchGroupNow(group)]);
+    if (exit === group) { return (await this.fetchGroupNow(group, deadline)) === leaf; }
+    const selected: Array<string> = await Promise.all([
+      this.fetchGroupNow(exit, deadline), this.fetchGroupNow(group, deadline)
+    ]);
     return selected[0] === group && selected[1] === leaf;
   }
 
@@ -7169,13 +7188,16 @@ export class ProxyManagerImpl implements IProxyManager {
     id: number, probeTimeoutMs: number = STARTUP_PROBE_TIMEOUT_MS,
     deadline?: HandoffProofDeadline): Promise<number> {
     if (!this.routeCurrent(generation, epoch, id) || !group || !leaf || !this.snapshot.activeGroup) { return -1; }
-    const writes: Array<Promise<ControlResult>> = [this.putSelection(group, leaf)];
-    if (group !== this.snapshot.activeGroup) { writes.push(this.putSelection(this.snapshot.activeGroup, group)); }
+    const writes: Array<Promise<ControlResult>> = [this.putSelection(group, leaf, deadline)];
+    if (group !== this.snapshot.activeGroup) {
+      writes.push(this.putSelection(this.snapshot.activeGroup, group, deadline));
+    }
     const results: Array<ControlResult> = await Promise.all(writes);
     if (results.some((v: ControlResult): boolean => !v.ok) || !this.routeCurrent(generation, epoch, id) ||
-      !await this.readRoute(group, leaf) || !this.routeCurrent(generation, epoch, id)) { return -1; }
+      !await this.readRoute(group, leaf, deadline) || !this.routeCurrent(generation, epoch, id)) { return -1; }
     const delay: number = await this.probeWebRoute(probeTimeoutMs, deadline);
-    if (delay <= 0 || !this.routeCurrent(generation, epoch, id) || !await this.readRoute(group, leaf) ||
+    if (delay <= 0 || !this.routeCurrent(generation, epoch, id) ||
+      !await this.readRoute(group, leaf, deadline) ||
       !this.routeCurrent(generation, epoch, id)) { return -1; }
     return delay;
   }
@@ -7208,7 +7230,7 @@ export class ProxyManagerImpl implements IProxyManager {
         const oldGroup: string = this.mode === ProxyMode.CHAINED && this.stickyTargetGroup.length > 0
           ? this.stickyTargetGroup : this.snapshot.activeGroup;
         const restored: number = old.length > 0
-          ? await this.writeRoute(oldGroup, old, generation, epoch, id, probeTimeoutMs) : -1;
+          ? await this.writeRoute(oldGroup, old, generation, epoch, id, probeTimeoutMs, deadline) : -1;
         if (!this.routeCurrent(generation, epoch, id)) { this.reconcileNetwork(); return -1; }
         if (restored > 0) {
           // The HTTP proof is not a controller delay sample.
@@ -8986,12 +9008,14 @@ export class ProxyManagerImpl implements IProxyManager {
     }
   }
 
-  private async fetchGroupNow(group: string): Promise<string> {
+  private async fetchGroupNow(group: string,
+    deadline?: HandoffProofDeadline): Promise<string> {
     if (group.length === 0) {
       return '';
     }
     const result: ControlResult = await this.control(
-      '/proxies/' + encodeURIComponent(group), http.RequestMethod.GET);
+      '/proxies/' + encodeURIComponent(group), http.RequestMethod.GET,
+      '', false, undefined, undefined, deadline);
     if (!result.ok) {
       return '';
     }
@@ -9158,7 +9182,7 @@ export class ProxyManagerImpl implements IProxyManager {
       const release = (task: () => void): boolean => {
         if (!this.pendingNetworkProbes.delete(task)) { return false; }
         pending?.delete(task);
-        deadline?.finish();
+        deadline?.detach(task);
         return true;
       };
       const cancel = (): void => {
@@ -9533,9 +9557,14 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private async control(path: string, method: http.RequestMethod = http.RequestMethod.GET,
     body: string = '', probe: boolean = false,
-    readTimeoutMs?: number, pending?: Set<() => void>): Promise<ControlResult> {
+    readTimeoutMs?: number, pending?: Set<() => void>,
+    deadline?: HandoffProofDeadline): Promise<ControlResult> {
     if (this.poolTasksStopped) {
       return { ok: false, body: '', error: 'proxy runtime disposed' };
+    }
+    const deadlineRemaining: number = deadline !== undefined ? deadline.remainingMs() : -1;
+    if (deadline !== undefined && deadlineRemaining <= 0) {
+      return { ok: false, body: '', error: 'handoff proof deadline expired', statusCode: -1 };
     }
     const request = http.createHttp();
     const startedAt: number = Date.now();
@@ -9548,6 +9577,9 @@ export class ProxyManagerImpl implements IProxyManager {
       if (readTimeoutMs !== undefined && readTimeoutMs > 0) {
         readTimeout = Math.min(10000, Math.floor(readTimeoutMs));
       }
+      if (deadline !== undefined) {
+        readTimeout = Math.min(readTimeout, Math.max(1, Math.floor(deadlineRemaining)));
+      }
       const readiness: boolean = probe && method === http.RequestMethod.GET && path === '/version' &&
         readTimeoutMs !== undefined && readTimeoutMs > 0;
       const operation: Promise<http.HttpResponse> = request.request(
@@ -9558,7 +9590,10 @@ export class ProxyManagerImpl implements IProxyManager {
           'Content-Type': 'application/json'
         },
         extraData: body,
-        connectTimeout: readiness ? Math.min(700, readTimeout) : 700,
+        connectTimeout: deadline !== undefined
+          ? Math.min(readiness ? Math.min(700, readTimeout) : 700,
+            Math.max(1, Math.floor(deadlineRemaining)))
+          : readiness ? Math.min(700, readTimeout) : 700,
         readTimeout: readTimeout,
         expectDataType: http.HttpDataType.STRING,
         usingCache: false,
@@ -9572,8 +9607,13 @@ export class ProxyManagerImpl implements IProxyManager {
         path.startsWith('/proxies/');
       const limit: HandoffProofDeadline | undefined = readiness
         ? new HandoffProofDeadline(startedAt, readTimeout, readTimeout) : undefined;
-      const response: http.HttpResponse | null = (delayProbe || readiness || scanRead)
-        ? await this.waitForNetworkProbe(operation, limit, scanRead ? pending : undefined) : await operation;
+      let response: http.HttpResponse | null;
+      if (deadline !== undefined) {
+        response = await this.waitForControllerRequest(operation, deadline);
+      } else {
+        response = (delayProbe || readiness || scanRead)
+          ? await this.waitForNetworkProbe(operation, limit, scanRead ? pending : undefined) : await operation;
+      }
       if (response === null) {
         return { ok: false, body: '', error: 'cannot reach proxy controller', statusCode: -1 };
       }
@@ -9601,10 +9641,44 @@ export class ProxyManagerImpl implements IProxyManager {
     }
   }
 
-  private async putSelection(group: string, name: string): Promise<ControlResult> {
+  private waitForControllerRequest(operation: Promise<http.HttpResponse>,
+    deadline: HandoffProofDeadline): Promise<http.HttpResponse | null> {
+    return new Promise<http.HttpResponse | null>((resolve, reject): void => {
+      if (deadline.remainingMs() <= 0) {
+        // `control()` destroys the request after this returns. Some HTTP
+        // implementations reject the in-flight operation from destroy().
+        // Consume that late rejection even though this deadline is already
+        // expired and no response observer will be attached below.
+        operation.catch((): void => {});
+        resolve(null);
+        return;
+      }
+      let settled: boolean = false;
+      const cancel = (): void => {
+        if (settled) { return; }
+        settled = true;
+        resolve(null);
+      };
+      deadline.attach(cancel);
+      operation.then((response: http.HttpResponse): void => {
+        if (settled) { return; }
+        settled = true;
+        deadline.detach(cancel);
+        resolve(response);
+      }, (err: Error): void => {
+        if (settled) { return; }
+        settled = true;
+        deadline.detach(cancel);
+        reject(err);
+      });
+    });
+  }
+
+  private async putSelection(group: string, name: string,
+    deadline?: HandoffProofDeadline): Promise<ControlResult> {
     const payload: SelectionBody = { name: name };
     return this.control('/proxies/' + encodeURIComponent(group),
-      http.RequestMethod.PUT, JSON.stringify(payload));
+      http.RequestMethod.PUT, JSON.stringify(payload), false, undefined, undefined, deadline);
   }
 
   private applyWebProxy(mixedPort: number): Promise<void> {
