@@ -341,6 +341,28 @@ function isIpv6Literal(value: string): boolean {
   return true;
 }
 
+function isUnsafeBypassIp(value: string): boolean {
+  if (isIpv4Literal(value)) {
+    const octets: Array<string> = value.split('.');
+    const first: number = Number(octets[0]);
+    const second: number = Number(octets[1]);
+    return first === 0 || first === 10 || first === 127 || first >= 224 ||
+      (first === 169 && second === 254) ||
+      (first === 172 && second >= 16 && second <= 31) ||
+      (first === 192 && second === 168);
+  }
+  const lower: string = value.toLowerCase();
+  if (!isIpv6Literal(lower)) { return false; }
+  if (lower === '::' || lower === '::1' ||
+    lower.indexOf('::ffff:') === 0 || lower.indexOf('0:0:0:0:0:ffff:') === 0) {
+    return true;
+  }
+  const firstPart: string = lower.split(':')[0];
+  const firstGroup: number = firstPart.length > 0 ? parseInt(firstPart, 16) : 0;
+  return firstGroup === 0 || (firstGroup >= 0xFC00 && firstGroup <= 0xFDFF) ||
+    (firstGroup >= 0xFE80 && firstGroup <= 0xFEBF);
+}
+
 /** RFC-1123 hostname: 2+ labels, each 1..63 chars of [a-z0-9-], no edge '-'. */
 function isValidHostname(value: string): boolean {
   if (value.length === 0 || value.length > 253) {
@@ -391,6 +413,9 @@ export function isValidBypassHost(host: string): boolean {
   }
   if (!isIpv4Literal(normalized) && !isIpv6Literal(normalized) &&
     !isValidHostname(normalized)) {
+    return false;
+  }
+  if ((isIpv4Literal(normalized) || isIpv6Literal(normalized)) && isUnsafeBypassIp(normalized)) {
     return false;
   }
   for (let i = 0; i < PROTECTED_BYPASS_DOMAINS.length; i++) {

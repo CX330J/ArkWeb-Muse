@@ -829,12 +829,20 @@ function buildSsProxy(uri: string): Array<string> {
     lines.push('  plugin: ' + q(pluginName === 'simple-obfs' ? 'obfs-local' : pluginName));
     lines.push('  plugin-opts:');
     const options: Array<string> = semicolon >= 0 ? pluginRaw.substring(semicolon + 1).split(';') : [];
+    const seenOptionKeys: Set<string> = new Set<string>();
     for (let i = 0; i < options.length; i++) {
       const eq: number = options[i].indexOf('=');
-      if (eq <= 0) { continue; }
+      if (eq <= 0) { return []; }
       const key: string = options[i].substring(0, eq).trim();
       const value: string = options[i].substring(eq + 1).trim();
-      if (key.length > 0 && value.length > 0) { lines.push('    ' + key + ': ' + q(value)); }
+      if (!/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(key) || value.length === 0 ||
+        /[\r\n\u0085\u2028\u2029]/.test(key) || /[\r\n\u0085\u2028\u2029]/.test(value)) {
+        return [];
+      }
+      const normalizedKey: string = key.toLowerCase();
+      if (seenOptionKeys.has(normalizedKey)) { return []; }
+      seenOptionKeys.add(normalizedKey);
+      lines.push('    ' + key + ': ' + q(value));
     }
   }
   lines.push('  udp: true');
@@ -862,21 +870,31 @@ function buildVmessProxy(uri: string): Array<string> {
   if (json === null || json === undefined) {
     return lines;
   }
+  const stringFields: Array<string | undefined> = [json.v, json.ps, json.add, json.id, json.net,
+    json.host, json.path, json.tls, json.scy, json.sni, json.alpn, json.type, json.serviceName,
+    json.pbk, json.sid, json.fp, json.spx];
+  for (let i = 0; i < stringFields.length; i++) {
+    if (stringFields[i] !== undefined && typeof stringFields[i] !== 'string') { return []; }
+  }
+  const portText: string = json.port !== undefined ? json.port.toString() : '';
+  const port: number = /^[0-9]+$/.test(portText) ? Number(portText) : 0;
+  if (!Number.isFinite(port) || !Number.isInteger(port) || port < 1 || port > 65535) { return []; }
+  const aidText: string = json.aid !== undefined ? json.aid.toString() : '0';
+  const aid: number = /^[0-9]+$/.test(aidText) ? Number(aidText) : -1;
+  if (!Number.isFinite(aid) || !Number.isInteger(aid) || aid < 0 || aid > 65535) { return []; }
   const server: string = json.add !== undefined ? json.add.trim() : '';
-  const port: number = json.port !== undefined ? parseInt(json.port.toString(), 10) : 0;
   const uuid: string = json.id !== undefined ? json.id.trim() : '';
   if (!isRoutableNode(server, port) || uuid.length === 0) {
     return lines;
   }
   const name: string = json.ps !== undefined && json.ps.trim().length > 0
     ? json.ps.trim() : server + ':' + port.toString();
-  const aid: number = json.aid !== undefined ? parseInt(json.aid.toString(), 10) : 0;
   lines.push('- name: ' + q(name));
   lines.push('  type: vmess');
   lines.push('  server: ' + q(server));
   lines.push('  port: ' + port.toString());
   lines.push('  uuid: ' + q(uuid));
-  lines.push('  alterId: ' + (isNaN(aid) ? '0' : aid.toString()));
+  lines.push('  alterId: ' + aid.toString());
   lines.push('  cipher: ' + q(json.scy !== undefined && json.scy.length > 0
     ? json.scy : 'auto'));
   lines.push('  udp: true');
@@ -1898,9 +1916,16 @@ export class SubscriptionLoader {
     input.providers = [];
     input.body = '';
     if (yamlText.length === 0) {
-      const fallback: SubscriptionParseResult = body.length < SUBSCRIPTION_PARSE_OFFLOAD_CHARS
-        ? parseSubscriptionTextFallback(body)
-        : await (await import('./ProxyParserTask')).parseLargeFallback(body);
+      let fallback: SubscriptionParseResult;
+      try {
+        fallback = body.length < SUBSCRIPTION_PARSE_OFFLOAD_CHARS
+          ? parseSubscriptionTextFallback(body)
+          : await (await import('./ProxyParserTask')).parseLargeFallback(body);
+      } catch (err) {
+        failed.error = 'pure-TS fallback failed: ' +
+          (err instanceof Error ? err.message : 'invalid subscription data');
+        return failed;
+      }
       if (fallback.ok) {
         return fallback;
       }

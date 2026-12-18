@@ -122,6 +122,7 @@ export function upgradeAllowed(active: number, candidate: number, elapsed: numbe
   const gain: number = active - candidate;
   const policy = DEFAULT_MOBILE_STICKY_POLICY;
   if (!autoSwitchGainEligible(active, candidate, minGainMs)) { return false; }
+  if (promotion) { return elapsed >= policy.emergencyMinGapSec; }
   return elapsed >= Math.max(AUTO_SWITCH_MIN_DWELL_SEC, policy.emergencyMinGapSec, cooldown);
 }
 

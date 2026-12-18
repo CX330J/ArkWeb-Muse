@@ -4877,7 +4877,8 @@ export class ProxyManagerImpl implements IProxyManager {
       url: FALLBACK_PROBE_URL, probeTimeoutMs: SILENT_SCREEN_PROBE_TIMEOUT_MS,
       current: current,
       probe: (name: string, url: string, budget: number, pending: Set<() => void>): Promise<number> =>
-        current() ? this.probeDelay(name, url, budget, false, pending) : Promise.resolve(STICKY_PROBE_OFFLINE)
+        current() ? this.probeDelay(name, url, budget, false, pending, ProbePriority.RESERVE) :
+          Promise.resolve(STICKY_PROBE_OFFLINE)
     };
     const outcomes: Array<ScheduledProbeResult> = await this.probeScheduler.runRound(targets, options);
     if (!current()) { return 0; }
@@ -5111,12 +5112,14 @@ export class ProxyManagerImpl implements IProxyManager {
       const candidateBudget: number = chained ? 4500 : 3500;
       const candidateEnd: number = Date.now() + candidateBudget;
       let delay: number = await this.probeDelay(name, PRIMARY_PROBE_URL,
-        Math.min(MANUAL_BATCH_PRIMARY_TIMEOUT_MS, candidateBudget - MANUAL_BATCH_FALLBACK_TIMEOUT_MS), false, owned);
+        Math.min(MANUAL_BATCH_PRIMARY_TIMEOUT_MS, candidateBudget - MANUAL_BATCH_FALLBACK_TIMEOUT_MS), false,
+        owned, ProbePriority.MANUAL_BATCH);
       if (!current()) { return STICKY_PROBE_OFFLINE; }
       if (delay !== STICKY_PROBE_OFFLINE && !validLatency(delay)) {
         const fallbackBudget: number = Math.min(MANUAL_BATCH_FALLBACK_TIMEOUT_MS, candidateEnd - Date.now());
         if (fallbackBudget > 0) {
-          delay = await this.probeDelay(name, FALLBACK_PROBE_URL, fallbackBudget, false, owned);
+          delay = await this.probeDelay(name, FALLBACK_PROBE_URL, fallbackBudget, false, owned,
+            ProbePriority.MANUAL_BATCH);
         }
       }
       if (!current() || delay === STICKY_PROBE_OFFLINE) { return STICKY_PROBE_OFFLINE; }
@@ -5943,11 +5946,11 @@ export class ProxyManagerImpl implements IProxyManager {
   // --------------------------------------------------------------------------
 
   async probeDelay(nodeName: string, url?: string, timeoutMs?: number, cacheResult: boolean = true,
-    pending?: Set<() => void>): Promise<number> {
+    pending?: Set<() => void>, priority: ProbePriority = ProbePriority.ACTIVE): Promise<number> {
     const probeUrl: string = url !== undefined && url.length > 0 ? url : PRIMARY_PROBE_URL;
     const generation: number = this.lifecycleGeneration;
     const epoch: number = this.networkHandoffEpoch;
-    const key: string = this.probeScheduler.probeKey(nodeName, probeUrl, epoch);
+    const key: string = this.probeScheduler.probeKey(nodeName, probeUrl, epoch, priority);
     return this.probeScheduler.run(key, generation, epoch,
       (expectedGeneration: number, expectedEpoch: number): boolean =>
         expectedGeneration === this.lifecycleGeneration && expectedEpoch === this.networkHandoffEpoch,
@@ -7197,7 +7200,8 @@ export class ProxyManagerImpl implements IProxyManager {
         comparison = compareProbeWindow(group, group.length, budget, PIPELINED_BG_VERIFY_HEADSTART_MS, '',
           (name: string, remaining: number): Promise<number> => {
             sampled.push(name);
-            return this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, reservesInFlight);
+            return this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, reservesInFlight,
+              ProbePriority.RESERVE);
           }, current,
           started + PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS)
           .then((rows: Array<RouteSample>): Array<RouteSample> => {
@@ -7968,7 +7972,7 @@ export class ProxyManagerImpl implements IProxyManager {
       deadlineAt: end, chained: this.mode === ProxyMode.CHAINED, priority: ProbePriority.AUTO_SELECT,
       url: url, probeTimeoutMs: this.mode === ProxyMode.CHAINED ? 2400 : 1200, current: current,
       probe: (name: string, endpoint: string, budget: number, pending: Set<() => void>): Promise<number> =>
-        this.probeDelay(name, endpoint, budget, false, pending),
+        this.probeDelay(name, endpoint, budget, false, pending, ProbePriority.AUTO_SELECT),
       publish: (rows: Array<ScheduledProbeResult>): void => {
         if (!current()) { return; }
         for (const row of rows) {
@@ -8522,13 +8526,26 @@ export class ProxyManagerImpl implements IProxyManager {
    * as soon as the active recovers).
    */
   private runStickyHeartbeatCycle(): Promise<void> {
+    if (!this.stickyHeartbeatActive) { return Promise.resolve(); }
+    if (this.shouldStopStickyHeartbeat()) {
+      this.stopStickyHeartbeat();
+      return Promise.resolve();
+    }
     const generation: number = this.stickyHeartbeatGeneration;
     return this.stickyTick().then((): void => {
-      if (generation === this.stickyHeartbeatGeneration) { this.rescheduleStickyHeartbeat(); }
+      if (generation !== this.stickyHeartbeatGeneration) { return; }
+      if (this.shouldStopStickyHeartbeat()) { this.stopStickyHeartbeat(); return; }
+      this.rescheduleStickyHeartbeat();
     }).catch((err: Object): void => {
       this.logWarn('sticky heartbeat failed: ' + this.errText(err));
-      if (generation === this.stickyHeartbeatGeneration) { this.rescheduleStickyHeartbeat(); }
+      if (generation !== this.stickyHeartbeatGeneration) { return; }
+      if (this.shouldStopStickyHeartbeat()) { this.stopStickyHeartbeat(); return; }
+      this.rescheduleStickyHeartbeat();
     });
+  }
+
+  private shouldStopStickyHeartbeat(): boolean {
+    return this.poolTasksStopped || this.state !== ProxyRuntimeState.RUNNING;
   }
 
   /** Pure scheduling seam (unit-tested via computeStickyRescheduleDelayMs). */
@@ -8605,6 +8622,10 @@ export class ProxyManagerImpl implements IProxyManager {
     if (!this.stickyHeartbeatActive) {
       return;
     }
+    // Keep an existing timeout intact while the runtime is stopped. It will
+    // terminate the heartbeat itself if it fires; foregrounding must not
+    // consume that timeout without running a cycle.
+    if (foreground && this.shouldStopStickyHeartbeat()) { return; }
     if (foreground && !this.stickyTickRunning && !this.heartbeatScheduler.isRunning()) {
       this.scheduleStickyHeartbeat(0);
       return;
@@ -10072,6 +10093,7 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private fail(message: string): void {
+    this.stopStickyHeartbeat();
     this.blockEgress();
     this.clearNetworkTransition();
     this.snapshot.verifiedExitReady = false;

@@ -3502,6 +3502,7 @@ export class StickyHealthController {
 
   /** Every healthy path respects the configured cooldown and minimum dwell. */
   private proactiveSwitchGateSec(promotion: boolean, dramatic: boolean): number {
+    if (promotion) { return this.policy.emergencyMinGapSec; }
     return Math.max(60, this.policy.emergencyMinGapSec, this.policy.proactiveCooldownSec);
   }
 

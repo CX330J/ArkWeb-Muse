@@ -1396,25 +1396,23 @@ export class ConfigBuilder {
 
     // ---------- rules ----------
     L.push('rules:');
-    // 1. RFC1918 / LAN direct (no geo DB needed). These MUST stay above the
-    //    UDP kill switch so local/LAN UDP keeps working. They also sit ABOVE
-    //    the airport bypass rules (defense in depth: a bogus bypass can never
-    //    override loopback/LAN handling).
-    L.push('  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve');
-    L.push('  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve');
-    L.push('  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve');
-    L.push('  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve');
-    L.push('  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve');
+    // WebView traffic must never use mihomo's outbound DIRECT path to reach
+    // device-local services or private networks. The local controller and
+    // mixed-port listener are ingress endpoints and do not match these rules.
+    L.push('  - IP-CIDR,127.0.0.0/8,REJECT,no-resolve');
+    L.push('  - IP-CIDR,192.168.0.0/16,REJECT,no-resolve');
+    L.push('  - IP-CIDR,10.0.0.0/8,REJECT,no-resolve');
+    L.push('  - IP-CIDR,172.16.0.0/12,REJECT,no-resolve');
+    L.push('  - IP-CIDR,169.254.0.0/16,REJECT,no-resolve');
     // 2. Explicit Muse pinning BEFORE any airport/subscription rule: no stale
     //    airport rule (DIRECT, REJECT or a dead group) can hijack the target
     //    site, and the pin outranks the airport bypass block below.
     L.push('  - ' + q('DOMAIN-SUFFIX,' + MUSE_DOMAIN + ',' + exitGroup));
     L.push('  - ' + q('DOMAIN,' + MUSE_DOMAIN + ',' + exitGroup));
-    // 3. Airport bypass: transit/landing endpoints must never loop back
-    //    through the proxy itself. Emitted ONLY as an exact `DOMAIN,<host>`
-    //    (a DOMAIN-SUFFIX rule for `ai`/`com` would hand protected target
-    //    domains a real-IP route). IP literals keep their CIDR form. The
-    //    whole block is skipped when the user disabled airport bypasses.
+    // 3. Do not route subscription-controlled airport hostnames directly.
+    //    DNS answers can change after validation and could target local/LAN
+    //    services or bypass the configured exit. Literal public IP endpoints
+    //    remain eligible for a pinned no-resolve rule.
     const bypassEnabled: boolean = chain !== undefined &&
       chain.bypassAirportDomains !== false;
     if (chainActive && chain !== undefined && bypassEnabled) {
@@ -1430,13 +1428,11 @@ export class ConfigBuilder {
           } else {
             L.push('  - IP-CIDR,' + domain + '/32,DIRECT,no-resolve');
           }
-        } else {
-          L.push('  - DOMAIN,' + domain + ',DIRECT');
         }
       }
     }
-    // 4. UDP / WebRTC STUN / QUIC leak kill rules, AFTER the LAN bypasses so
-    //    zero non-LAN UDP (STUN 3478, TURN 5349, Google STUN 19302, QUIC 443)
+    // 4. UDP / WebRTC STUN / QUIC leak kill rules, after private-network
+    //    rejections so zero non-local UDP (STUN 3478, TURN 5349, Google STUN 19302, QUIC 443)
     //    can ever escape outside the TCP proxy. rejectOverseasQuic defaults
     //    to TRUE and applies to standard mode as well.
     const wantQuicReject: boolean = chain !== undefined ? chain.rejectOverseasQuic : true;

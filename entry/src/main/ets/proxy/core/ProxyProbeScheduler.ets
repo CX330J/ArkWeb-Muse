@@ -50,8 +50,10 @@ export class ProxyProbeScheduler {
   private oneHopConcurrency: number = 8;
   private activeRoundKey: string = '';
 
-  probeKey(node: string, url: string, networkEpoch: number): string {
-    return node + '\u0000' + url + '\u0000' + networkEpoch.toString();
+  probeKey(node: string, url: string, networkEpoch: number,
+    priority: ProbePriority = ProbePriority.ACTIVE): string {
+    return node + '\u0000' + url + '\u0000' + networkEpoch.toString() +
+      '\u0000' + priority.toString();
   }
 
   run(key: string, generation: number, networkEpoch: number,

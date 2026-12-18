@@ -680,6 +680,10 @@ test('ChainBuilder preserves landing shapes, UDP kill and airport bypass safety'
   assert.deepEqual(noBypass.airportBypassDomains, []);
   assert.equal(isValidBypassHost('com'), false);
   assert.equal(isValidBypassHost('sub.good.example.com'), true);
+  for (const host of ['127.0.0.1', '10.0.0.1', '172.16.0.1', '192.168.1.2',
+    '169.254.1.1', '::1', 'fc00::1', 'fd12::1', 'fe80::1', '::ffff:127.0.0.1']) {
+    assert.equal(isValidBypassHost(host), false, host + ' must not become an airport bypass');
+  }
 });
 
 // ---------------------------------------------------------------------------
