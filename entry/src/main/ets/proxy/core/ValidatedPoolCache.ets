@@ -2,6 +2,8 @@ import { ProxyNode } from '../../contracts/ProxyContracts';
 
 export const VALIDATED_POOL_TTL_MS: number = 24 * 60 * 60 * 1000;
 const MAX_SAMPLES: number = 256;
+/** In-memory latency-sample retention after a memory-pressure trim. */
+export const VALIDATED_POOL_MEMORY_SAMPLE_CAP: number = 64;
 const MAX_MEMBERS: number = 60;
 const MAX_FIELD_LENGTH: number = 512;
 const MAX_IMPORT_CHARS: number = 1048576;
@@ -122,6 +124,17 @@ export class ValidatedPoolCache {
   clear(): void {
     this.samples = [];
     this.members = [];
+  }
+
+  /** Keep the existing memory-pressure hook while bounding retained history. */
+  trimForMemoryPressure(maxSamples: number = VALIDATED_POOL_MEMORY_SAMPLE_CAP): void {
+    let safeMax: number = VALIDATED_POOL_MEMORY_SAMPLE_CAP;
+    if (Number.isFinite(maxSamples) && maxSamples > 0) {
+      safeMax = Math.min(Math.floor(maxSamples), MAX_SAMPLES);
+    }
+    if (this.samples.length > safeMax) {
+      this.samples = this.samples.slice(-safeMax);
+    }
   }
 
   private sampleFits(sample: PoolSample): boolean {
