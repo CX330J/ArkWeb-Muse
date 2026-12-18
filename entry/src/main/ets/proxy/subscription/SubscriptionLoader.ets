@@ -950,8 +950,10 @@ function buildVlessProxy(uri: string): Array<string> {
     const spx: string = queryValue(query, 'spx');
     if (spx.length > 0) { lines.push('  spider-x: ' + q(spx)); }
   }
-  if (!appendTransportOpts(lines, network, queryValue(query, 'path'),
-    queryValue(query, 'host'), queryValue(query, 'serviceName')) { return []; }
+  const transportPath: string = queryValue(query, 'path');
+  const transportHost: string = queryValue(query, 'host');
+  const serviceName: string = queryValue(query, 'serviceName');
+  if (!appendTransportOpts(lines, network, transportPath, transportHost, serviceName)) { return []; }
   const flow: string = queryValue(query, 'flow');
   if (flow.length > 0) {
     lines.push('  flow: ' + q(flow));
