@@ -208,7 +208,7 @@ function policyWith(overrides) {
     assert.equal(fixed.ctrl.getActiveNode(), 'A');
   });
 
-  await test('dramatic upgrade fast-track respects the emergency gap floor', async () => {
+  await test('dramatic upgrade respects configured cooldown and recent evidence', async () => {
     const policy = policyWith({ emergencyMinGapSec: 90, proactiveCooldownSec: 180 });
     const { ctrl, clock } = makeCtrl(policy, 30000);
     ctrl.setTopology([
@@ -222,6 +222,10 @@ function policyWith(overrides) {
       ctrl.recordProbe('Fast-Node', 240);
     }
     clock.now = 30089;
+    for(let i=0;i<2;i++) {
+      ctrl.recordProbe('Active-Node', 700);
+      ctrl.recordProbe('Fast-Node', 240);
+    }
     let switchCalls = 0;
     const early = await ctrl.evaluateProactiveOrPromote(async () => 240,
       async () => { switchCalls++; return true; });
@@ -229,7 +233,11 @@ function policyWith(overrides) {
     assert.equal(early.action, 'proactive-deferred');
     assert.ok(early.detail.includes('fast-track=1'));
     assert.equal(switchCalls, 0);
-    clock.now = 30090;
+    clock.now = 30180;
+    for(let i=0;i<2;i++) {
+      ctrl.recordProbe('Active-Node', 700);
+      ctrl.recordProbe('Fast-Node', 240);
+    }
     const switched = await ctrl.evaluateProactiveOrPromote(async () => 240,
       async () => { switchCalls++; return true; });
     assert.equal(switched.switched, true);

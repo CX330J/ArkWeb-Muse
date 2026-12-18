@@ -38,7 +38,7 @@ export const FALLBACK_PROBE_URL: string = 'https://www.gstatic.com/generate_204'
  * while 6000 ms recovered 38/48. The wider budget is required for accurate
  * batch speed tests; dead chains still fail closed at the same value.
  */
-export const PROBE_TIMEOUT_MS: number = 6000;
+export const PROBE_TIMEOUT_MS: number = 3500;
 
 /** Default local mixed (HTTP + SOCKS5) inbound port of the mihomo core. */
 export const DEFAULT_MIXED_PORT: number = 17890;

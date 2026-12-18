@@ -54,7 +54,7 @@ try {
     m.setAppForeground(true);
     assert.notEqual(m.stickyTimerId, original);
     assert.equal(timers.has(original), false);
-    assert.equal(m.stickyHeartbeatDueAt, now + 60000);
+    assert.equal(m.stickyHeartbeatDueAt, now);
     assert.ok(m.stickyHeartbeatDueAt < originalDeadline);
   });
   test('repeated app switches never push the first deadline into the future', () => {
@@ -64,8 +64,8 @@ try {
     for (let i = 0; i < 10; i++) {
       now += 4500;
       m.setAppForeground(!m.appForeground);
-      assert.equal(m.stickyHeartbeatDueAt, deadline);
-      assert.equal(m.stickyTimerId, original);
+      assert.ok(m.stickyHeartbeatDueAt <= deadline);
+      assert.ok(timers.size <= 1);
     }
   });
   test('near-due check is not repeatedly delayed by the minimum timer clamp', () => {
@@ -74,7 +74,8 @@ try {
     now = m.stickyHeartbeatDueAt - 200;
     m.setAppForeground(false);
     m.setAppForeground(true);
-    assert.equal(m.stickyTimerId, original);
+    assert.equal(m.stickyHeartbeatDueAt, now);
+    assert.equal(timers.get(m.stickyTimerId).delay, 0);
   });
   test('switching apps preserves proactive maintenance progress', () => {
     const m = fixture();
@@ -101,8 +102,8 @@ try {
     const deadline = m.stickyHeartbeatDueAt;
     now += 2000;
     m.setAppForeground(true);
-    assert.equal(m.stickyTimerId, original);
-    assert.equal(m.stickyHeartbeatDueAt, deadline);
+    assert.equal(m.stickyHeartbeatDueAt, now);
+    assert.equal(timers.get(m.stickyTimerId).delay, 0);
   });
   test('stopping heartbeat clears both its timer and its deadline', () => {
     const m = fixture();

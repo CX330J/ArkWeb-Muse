@@ -60,7 +60,7 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('st
     const batch = m.runDirectPrewarmBatch(10).then(n => { result = n; });
     await flush();
     assert.equal(m.silentScreenRunning, true);
-    assert.equal(requests.length, 6);
+    assert.equal(requests.length, 7);
     assert.ok(requests.every(r => r.kind === 'delay'));
     Object.assign(environment, { netId: 2, bearer: 2, ssid: '' });
     m.beginNetworkChange(false);
@@ -71,14 +71,14 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('st
     assert.equal(m.snapshot.networkTransitionPending, true);
     assert.equal(m.snapshot.verifiedExitReady, false);
     assert.equal(gate.isOpen(), false);
-    assert.equal(requests.length, 6, 'no new node after cancellation');
+    assert.equal(requests.length, 7, 'no new node after cancellation');
     assert.ok(requests.every(r => r.destroys === 1));
     requests.forEach((r, i) => i % 2 ? r.ok(response) : r.fail(Error('late callback')));
     await batch; await flush();
     assert.equal(m.measuredDelays.size, 0);
     assert.equal(m.silentScreenCycleProbed.size, 0);
     assert.equal(m.pendingNetworkProbes.size, 0);
-    console.log('PASS six stalled prewarm requests release before any timer or HTTP completion');
+    console.log('PASS seven stalled prewarm requests release before any timer or HTTP completion');
   }
   {
     const m = create(); m.state = m.snapshot.state = State.RUNNING;

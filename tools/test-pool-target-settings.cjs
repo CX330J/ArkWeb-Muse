@@ -213,7 +213,7 @@ async function test(name, body) {
     assert.match(value.filterError,/未保存/);
   });
   await test('real manager excludes the active route and caps probes by deficit and foreground', async () => {
-    for (const [target, foreground, expected] of [[1,true,1],[3,true,3],[30,true,6],[30,false,1]]) {
+    for (const [target, foreground, expected] of [[1,true,1],[3,true,3],[30,true,8],[30,false,1]]) {
       const m = new ProxyManagerImpl(log);
       m.state = ProxyRuntimeState.RUNNING; m.mode = ProxyMode.STANDARD;
       m.snapshot.activeNode = 'first'; m.appForeground = foreground;
@@ -385,7 +385,7 @@ async function test(name, body) {
       assert.equal(await m.runDirectPrewarmBatch(), 0);
       assert.equal(f.boots, action === 'noSpare' ? 0 : 1);
       assert.equal(f.probes.length, 3);
-      assert.ok(m.directRefillRetryMs() > 290000);
+      assert.ok(m.directRefillRetryMs() > 29000 && m.directRefillRetryMs() <= 30100);
       assert.equal(await m.runDirectPrewarmBatch(), 0);
       assert.equal(f.boots, action === 'noSpare' ? 0 : 1);
     }
@@ -402,7 +402,7 @@ async function test(name, body) {
   await test('standby retry defers unavailable cores and skips an empty subscription or pinned mode', () => {
     const {m, chain, raw} = makeStandby();
     m.stopStandbyProbeKernel();
-    assert.equal(m.directRefillRetryMs(), 300000);
+    assert.equal(m.directRefillRetryMs(), 30000);
     chain.transitMode = 'single_node';
     assert.equal(m.directRefillRetryMs(), 0);
     chain.transitMode = 'auto_fallback_pool';
