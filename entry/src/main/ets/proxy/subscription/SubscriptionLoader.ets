@@ -3,7 +3,7 @@
  *
  * Pipeline (mirrors the vetted ArkWeb-ChatGPT implementation, generalized):
  *  1. HTTP GET the subscription (User-Agent: clash-verge/v2.0.0,
- *     usingProxy: false — never route subscription fetches through ourselves).
+ *     routed through the validated process-owned egress barrier).
  *  2. Hand the raw body to MihomoCore.normalizeSubscriptionAsync, which accepts
  *     YAML, Base64 and V2Ray URI lists and returns mihomo YAML. Its response
  *     may list `proxy-providers` URLs that must be fetched separately —
@@ -1545,8 +1545,40 @@ function isSectionKeyLine(trimmed: string, key: string): boolean {
   return next === ' ' || next === '\t';
 }
 
+/** Large inputs leave the UI thread; small inputs retain the allocation-light path. */
+export const SUBSCRIPTION_PARSE_OFFLOAD_CHARS: number = 64 * 1024;
+
+export function parseSubscriptionYaml(yaml: string): ParsedSubscriptionData {
+  return SubscriptionLoader.parseYaml(yaml);
+}
+
+export async function parseSubscriptionYamlAsync(yaml: string): Promise<ParsedSubscriptionData> {
+  if (yaml.length < SUBSCRIPTION_PARSE_OFFLOAD_CHARS) { return parseSubscriptionYaml(yaml); }
+  return (await import('./ProxyParserTask')).parseLargeYaml(yaml);
+}
+
+// The native ingress routes protected and explicitly authorized DIRECT modes.
+// Subscription and provider requests must never bypass the barrier.
+interface SubscriptionIngress {
+  webEgressPort(): number;
+}
+
+async function subscriptionProxy(): Promise<http.HttpProxy> {
+  const gate = await import('../core/WebEgressGate');
+  const native: SubscriptionIngress = (await import('libmihomo.so')).default;
+  if (!gate.WebEgressGate.isProtected() || !gate.WebEgressGate.isOpen() || gate.WebEgressGate.isWaitingForRoute()) {
+    throw new Error('subscription egress unavailable');
+  }
+  const port: number = native.webEgressPort();
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    throw new Error('subscription egress unavailable');
+  }
+  return { host: '127.0.0.1', port: port, exclusionList: [] };
+}
+
 /** Fetch a URL as text with subscription-friendly headers. */
 async function httpGetText(url: string, intervalOut: IntervalBox): Promise<string> {
+  const proxy: http.HttpProxy = await subscriptionProxy();
   const req = http.createHttp();
   try {
     const resp = await req.request(url, {
@@ -1559,7 +1591,7 @@ async function httpGetText(url: string, intervalOut: IntervalBox): Promise<strin
       readTimeout: 20000,
       expectDataType: http.HttpDataType.STRING,
       maxLimit: MAX_SUBSCRIPTION_BODY_BYTES,
-      usingProxy: false
+      usingProxy: proxy
     });
     if (resp.responseCode !== 200) {
       throw new Error('HTTP ' + resp.responseCode.toString());
@@ -1744,7 +1776,9 @@ export class SubscriptionLoader {
     input.providers = [];
     input.body = '';
     if (yamlText.length === 0) {
-      const fallback: SubscriptionParseResult = parseSubscriptionTextFallback(body);
+      const fallback: SubscriptionParseResult = body.length < SUBSCRIPTION_PARSE_OFFLOAD_CHARS
+        ? parseSubscriptionTextFallback(body)
+        : await (await import('./ProxyParserTask')).parseLargeFallback(body);
       if (fallback.ok) {
         return fallback;
       }
@@ -1758,7 +1792,7 @@ export class SubscriptionLoader {
       failed.error = 'normalized subscription exceeds the 8 MB limit';
       return failed;
     }
-    const parsed: ParsedSubscriptionData = SubscriptionLoader.parseYaml(yamlText);
+    const parsed: ParsedSubscriptionData = await parseSubscriptionYamlAsync(yamlText);
     if (parsed.proxies.length === 0) {
       failed.error = 'no nodes parsed from subscription';
       return failed;

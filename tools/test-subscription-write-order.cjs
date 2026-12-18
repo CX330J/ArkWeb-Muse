@@ -23,6 +23,12 @@ Object.assign(kit['@kit.CoreFileKit'].fileIo, {
   renameSync(from, to) { disk.set(to, disk.get(from)); disk.delete(from); },
   unlinkSync: key => disk.delete(key)
 });
+for (const operation of ['access', 'mkdir', 'open', 'write', 'close', 'readText', 'rename', 'unlink']) {
+  kit['@kit.CoreFileKit'].fileIo[operation] = async (...args) =>
+    kit['@kit.CoreFileKit'].fileIo[operation + 'Sync'](...args);
+}
+kit['@kit.CoreFileKit'].fileIo.fsync = async () => {};
+
 
 const cases = [];
 const test = (name, run) => cases.push({ name, run });

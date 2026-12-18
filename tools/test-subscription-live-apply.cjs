@@ -37,6 +37,12 @@ Object.assign(kit['@kit.CoreFileKit'].fileIo, {
   readTextSync: name => disk.get(name), unlinkSync: name => disk.delete(name),
   renameSync(from, to) { assert.ok(disk.has(from)); disk.set(to, disk.get(from)); disk.delete(from); }
 });
+for (const operation of ['access', 'mkdir', 'open', 'write', 'close', 'readText', 'rename', 'unlink']) {
+  kit['@kit.CoreFileKit'].fileIo[operation] = async (...args) =>
+    kit['@kit.CoreFileKit'].fileIo[operation + 'Sync'](...args);
+}
+kit['@kit.CoreFileKit'].fileIo.fsync = async () => {};
+
 
 function coordinator(m) {
   const source = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8').replace(/\r/g, '');
