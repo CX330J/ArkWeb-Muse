@@ -14,6 +14,24 @@
 import { webview } from '@kit.ArkWeb';
 import { MemoryTrimPlan } from '../core/performance/MemoryPressurePolicy';
 
+export const CONTINUITY_SNAPSHOT_TTL_MS: number = 60000;
+export const CONTINUITY_CAPTURE_TIMEOUT_MS: number = 1200;
+export const CONTINUITY_MAX_PIXELS: number = 4000000;
+
+export interface ContinuitySnapshotScope {
+  profileId: string;
+  routeEpoch: number;
+  capturedAtMs: number;
+}
+
+export function canUseContinuitySnapshot(scope: ContinuitySnapshotScope, profileId: string,
+  routeEpoch: number, nowMs: number, isIncognito: boolean): boolean {
+  const age: number = nowMs - scope.capturedAtMs;
+  return !isIncognito && profileId.length > 0 && scope.profileId === profileId &&
+    scope.routeEpoch === routeEpoch && Number.isFinite(age) && age >= 0 &&
+    age <= CONTINUITY_SNAPSHOT_TTL_MS;
+}
+
 /** Why the renderer process exited (mirrors web.d.ts RenderExitReason). */
 export type RenderExitReasonKind = 'crash' | 'killed' | 'oom' | 'other';
 

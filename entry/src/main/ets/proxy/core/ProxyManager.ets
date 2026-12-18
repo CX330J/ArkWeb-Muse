@@ -165,6 +165,94 @@ import {
   StickyTickDecision
 } from '../chain/StickyHealthController';
 
+/** Numeric-only phase marks. -1 means unobserved, never a fabricated zero. */
+export class ProxyLatencyTelemetry {
+  private static resumeAt: number = -1;
+  private static networkAt: number = -1;
+  private static gateAt: number = -1;
+  private static gateEpoch: number = -1;
+  private static presented: boolean = false;
+  private static resumeToGateMs: number = -1;
+  private static coreLoadMs: number = -1;
+  private static kernelStartMs: number = -1;
+  private static hotReloadMs: number = -1;
+  private static netChangeToGateOpenMs: number = -1;
+  private static gateOpenToPresentMs: number = -1;
+
+  private static elapsed(start: number): number {
+    const value: number = Date.now() - start;
+    return start >= 0 && Number.isFinite(value) && value >= 0 ? Math.round(value) : -1;
+  }
+
+  static resume(): void {
+    ProxyLatencyTelemetry.resumeAt = Date.now();
+    ProxyLatencyTelemetry.resumeToGateMs = -1;
+    ProxyLatencyTelemetry.gateAt = -1;
+    ProxyLatencyTelemetry.gateOpenToPresentMs = -1;
+  }
+
+  static networkChange(): void {
+    ProxyLatencyTelemetry.networkAt = Date.now();
+    ProxyLatencyTelemetry.netChangeToGateOpenMs = -1;
+    ProxyLatencyTelemetry.gateAt = -1;
+  }
+
+  static coreLoaded(start: number): void {
+    ProxyLatencyTelemetry.coreLoadMs = ProxyLatencyTelemetry.elapsed(start);
+    ProxyLatencyTelemetry.emit();
+  }
+
+  static kernelStarted(start: number): void {
+    ProxyLatencyTelemetry.kernelStartMs = ProxyLatencyTelemetry.elapsed(start);
+    ProxyLatencyTelemetry.emit();
+  }
+
+  static hotReloaded(start: number): void {
+    ProxyLatencyTelemetry.hotReloadMs = ProxyLatencyTelemetry.elapsed(start);
+    ProxyLatencyTelemetry.emit();
+  }
+
+  static gate(ready: boolean): void {
+    if (!ready) {
+      ProxyLatencyTelemetry.gateAt = -1;
+      return;
+    }
+    const epoch: number = WebEgressGate.generation();
+    if (ProxyLatencyTelemetry.gateAt >= 0 && ProxyLatencyTelemetry.gateEpoch === epoch) { return; }
+    ProxyLatencyTelemetry.gateAt = Date.now();
+    ProxyLatencyTelemetry.gateEpoch = epoch;
+    ProxyLatencyTelemetry.presented = false;
+    ProxyLatencyTelemetry.gateOpenToPresentMs = -1;
+    if (ProxyLatencyTelemetry.resumeAt >= 0) {
+      ProxyLatencyTelemetry.resumeToGateMs = ProxyLatencyTelemetry.elapsed(ProxyLatencyTelemetry.resumeAt);
+      ProxyLatencyTelemetry.resumeAt = -1;
+    }
+    if (ProxyLatencyTelemetry.networkAt >= 0) {
+      ProxyLatencyTelemetry.netChangeToGateOpenMs = ProxyLatencyTelemetry.elapsed(ProxyLatencyTelemetry.networkAt);
+      ProxyLatencyTelemetry.networkAt = -1;
+    }
+    ProxyLatencyTelemetry.emit();
+  }
+
+  /** Native ArkUI post-frame idle proxy; validate actual Present with device tracing. */
+  static present(epoch: number): void {
+    if (ProxyLatencyTelemetry.presented || epoch !== ProxyLatencyTelemetry.gateEpoch ||
+      ProxyLatencyTelemetry.gateAt < 0 || !WebEgressGate.isOpen()) { return; }
+    ProxyLatencyTelemetry.presented = true;
+    ProxyLatencyTelemetry.gateOpenToPresentMs = ProxyLatencyTelemetry.elapsed(ProxyLatencyTelemetry.gateAt);
+    ProxyLatencyTelemetry.emit();
+  }
+
+  private static emit(): void {
+    appLogger.info('ProxyLatency', 'resumeToGateMs=' + ProxyLatencyTelemetry.resumeToGateMs.toString() +
+      ' coreLoadMs=' + ProxyLatencyTelemetry.coreLoadMs.toString() +
+      ' kernelStartMs=' + ProxyLatencyTelemetry.kernelStartMs.toString() +
+      ' hotReloadMs=' + ProxyLatencyTelemetry.hotReloadMs.toString() +
+      ' netChangeToGateOpenMs=' + ProxyLatencyTelemetry.netChangeToGateOpenMs.toString() +
+      ' gateOpenToPresentMs=' + ProxyLatencyTelemetry.gateOpenToPresentMs.toString());
+  }
+}
+
 // Re-exported so callers that already depend on the manager module (e.g. the
 // multi-subscription refresh glue) can reuse the pure toast formatter.
 export { formatBatchRefreshSummary };
@@ -5971,14 +6059,20 @@ export class ProxyManagerImpl implements IProxyManager {
    * never wired (the caller then fails closed exactly as before).
    */
   async ensureCoreLoadedAsync(): Promise<CoreLoadResult | null> {
+    const startedAt: number = Date.now();
     if (MihomoCore.isAvailable()) {
       const loaded: CoreLoadResult = { ok: true, path: '', version: '' };
+      ProxyLatencyTelemetry.coreLoaded(startedAt);
       return loaded;
     }
     if (this.bundleCodeDir.length === 0 || this.filesDir.length === 0) {
       return null;
     }
-    return await MihomoCore.loadAsync(this.bundleCodeDir, this.filesDir);
+    try {
+      return await MihomoCore.loadAsync(this.bundleCodeDir, this.filesDir);
+    } finally {
+      ProxyLatencyTelemetry.coreLoaded(startedAt);
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -6452,6 +6546,7 @@ export class ProxyManagerImpl implements IProxyManager {
       }
     }
     const kernelMs: number = Date.now() - kernelStartedAt;
+    ProxyLatencyTelemetry.kernelStarted(kernelStartedAt);
     // Bounded readiness probe: count + total-time double bound.
     const readyStartedAt: number = Date.now();
     const ready: boolean = await this.waitForControllerReady((): boolean =>
@@ -8322,6 +8417,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return;
     }
     this.appForeground = foreground;
+    if (foreground) { ProxyLatencyTelemetry.resume(); }
     if (foreground) { this.expediteHandoff?.(); }
     if (!foreground) {
       this.foregroundCatchupPending = false;
@@ -9004,6 +9100,7 @@ export class ProxyManagerImpl implements IProxyManager {
         this.routeWriting = false;
         this.reconcileNetwork();
         this.schedulePendingLifecycleDrain();
+        ProxyLatencyTelemetry.hotReloaded(startedAt);
       }
     }
   }
@@ -9210,6 +9307,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private beginNetworkChange(settled: boolean): void {
     if (this.poolTasksStopped) { return; }
     const pending: boolean = this.snapshot.networkTransitionPending === true;
+    if (!pending) { ProxyLatencyTelemetry.networkChange(); }
     if (!pending || !WebEgressGate.isWaitingForRoute()) {
       WebEgressGate.beginHandoff();
     }
@@ -9716,6 +9814,10 @@ export class ProxyManagerImpl implements IProxyManager {
     if (changed) {
       // reserved for route-change semantics in later phases
     }
+  }
+
+  recordGateState(ready: boolean): void {
+    ProxyLatencyTelemetry.gate(ready);
   }
 
   private blockEgress(): void {

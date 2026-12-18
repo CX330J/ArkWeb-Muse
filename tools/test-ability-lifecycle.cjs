@@ -44,6 +44,7 @@ const source = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8'
 const ast = ts.createSourceFile('Coordinator.ts', source, ts.ScriptTarget.Latest, true);
 const declaration = ast.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'AppCoordinator');
 const names = ['runInit', 'initRuntimeBranch', 'startProxyEarlyIfReady', 'initProfileBranch',
+  'cancelBackgroundTail', 'checkBackgroundTailCompletion',
   'finishLocalReply', 'waitForLocalReply', 'dispose', 'syncBackgroundKeeper', 'syncDownloadKeeper', 'releaseKeeperIfIdle', 'onPageShow', 'onPageHide',
   'queueNotificationRoute', 'queueCloudDelivery', 'releaseNotificationRoute',
   'scheduleNotificationRouteRetry', 'clearNotificationRouteRetry'];
@@ -55,7 +56,10 @@ const methods = names.map(name => {
 const sandbox = { module: { exports: {} }, PERSONAL_PUSH_MODE: false, Promise, Date, Map, TAG: 'fixture',
   CoreServices: { logger: log }, BackgroundKeeper, ProxyRuntimeState, AppStorage: {
     get() {},
-    setOrCreate(key, value) { assert.equal(key, 'PILL_FADE_KEY'); assert.equal(typeof value, 'string'); }
+    setOrCreate(key, value) {
+      assert.ok(['PILL_FADE_KEY', 'highRefreshRequests'].includes(key));
+      assert.equal(typeof value, 'string');
+    }
   },
   STAGE_STARTED_AT_MS: 'stage', resolveStartupAnchorMs: () => 0,
   parseNotificationRoute: require(path.join(root, 'core/notifications/NotificationModels.ets')).parseNotificationRoute,
@@ -72,6 +76,7 @@ function coordinator() {
   Object.assign(value, { activeProfile: { id: 'p1' }, disposed: false, context: { filesDir: '/fixture', bundleCodeDir: '/fixture',
     abilityInfo: { name: 'EntryAbility', bundleName: 'fixture.app' } },
     pageVisible: true, initialized: false, proxySnapshot: { state: ProxyRuntimeState.RUNNING },
+    backgroundTailComplete: null, backgroundTailTimer: -1,
     pendingCloudDeliveryId: '',
     downloadState: {}, notificationRetryTimer: -1, pushPresenceTimerId: -1,
     notificationRouteRetryTimerId: -1, notificationRouteRetryAttempt: 0, pendingNotificationRoute: null,
@@ -185,6 +190,8 @@ async function test(name, run) { await run(); checks++; console.log('PASS ' + na
     sandbox.applyPendingCapsuleRestore = async () => {};
     sandbox.buildDefaultAppUpdateState = () => ({});
     sandbox.configureBlanklessCacheCapacitySafe = () => 0;
+    sandbox.HIGH_REFRESH_REQUESTS_KEY = 'highRefreshRequests';
+    sandbox.setHighRefreshRequests = mode => assert.equal(mode, 'adaptive');
     sandbox.ProfileRepository = class {}; sandbox.SessionIsolator = class {};
     sandbox.ProxySettingsStore = class {}; sandbox.ColdStartBranchOutcome = class { error = null; };
     for (const name of ['UPDATE_DISMISSED_TAG', 'UPDATE_LAST_CHECKED_AT', 'EDGE_PILL_SIDE',
@@ -257,16 +264,17 @@ async function test(name, run) { await run(); checks++; console.log('PASS ' + na
     value.onPageHide(); value.onPageShow(); value.syncBackgroundKeeper(ProxyRuntimeState.RUNNING);
     value.syncDownloadKeeper(true); await ticks(); assert.equal(starts, 1);
   });
-  await test('normal background and foreground retain a RUNNING tunnel', async () => {
+  await test('normal lifecycle is idempotent and an idle RUNNING tunnel owns no transfer task', async () => {
     const value = coordinator(), visibility = []; value.initialized = false;
     value.proxyManager = { setAppForeground: foreground => visibility.push(foreground) };
     for (const name of ['flushPendingReplies', 'pollLocalPushReceiver', 'refreshCloudPush',
       'refreshProxyData', 'refreshGateView', 'syncTrafficRefresh', 'markVisibleConversationRead',
       'publish', 'healKernelOnForeground', 'maybeAutoUpdateSubscriptions']) value[name] = () => {};
-    value.onPageHide(); await BackgroundKeeper.pending; const releasedBefore = stops;
-    assert.equal(BackgroundKeeper.isActive(), true);
-    value.onPageShow(); await ticks(); assert.deepEqual(visibility, [false, true]);
-    assert.equal(stops, releasedBefore); assert.equal(BackgroundKeeper.isActive(), true);
+    const acquiredBefore = starts;
+    value.onPageHide(); value.onPageHide(); await BackgroundKeeper.pending;
+    assert.equal(BackgroundKeeper.isActive(), false);
+    value.onPageShow(); value.onPageShow(); await ticks(); assert.deepEqual(visibility, [false, true]);
+    assert.equal(starts, acquiredBefore); assert.equal(BackgroundKeeper.isActive(), false);
     await BackgroundKeeper.release(value.context);
   });
   const ordering = []; let nativeStops = 0;

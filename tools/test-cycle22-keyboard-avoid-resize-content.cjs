@@ -45,7 +45,7 @@ const modules = {
   '../core/constants/StorageKeys': { IME_HEIGHT_VP: 'imeVp' },
   '../core/logging/SafeLogger': { appLogger: { info() {}, errorObject(tag, message, err) { throw err; } } }
 };
-modules['../app/AppCoordinator'] = { AppCoordinator: { acquireShared: () => ({ onPageShow() {} }) } };
+modules['../app/AppCoordinator'] = { AppCoordinator: { acquireShared: () => ({ onAbilityForeground() {} }) } };
 const abilityModule = {};
 const { outputText } = ts.transpileModule(entry, {
   compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }

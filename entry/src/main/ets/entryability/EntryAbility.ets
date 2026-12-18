@@ -19,6 +19,7 @@ import { display, KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { i18n } from '@kit.LocalizationKit';
 import { pushService } from '@kit.PushKit';
+import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { onPersonalForeground, refreshPersonalPush } from '../core/notifications/PersonalPush';
 import { isPersonalTap, openPersonalTap } from '../core/notifications/PersonalRoute';
 import { PERSONAL_PUSH_MODE } from '../core/constants/AppConfig';
@@ -143,6 +144,15 @@ export function resolveImeHeightFromAvoidArea(type: number, typeKeyboardValue: n
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | null = null;
+  private chromeIsDark: boolean = false;
+  private chromeWindow: window.Window | null = null;
+  private chromeSurfaceReady: boolean = false;
+  private systemBarEpoch: number = 0;
+  private systemBarUpdate: Promise<void> = Promise.resolve();
+  private abilityVisible: boolean = true;
+  private transientEpoch: number = 0;
+  private transientRequestId: number = -1;
+  private transientTimer: number = -1;
   // A restored stage can replace mainWindow before we unsubscribe the old one.
   private listenerWindow: window.Window | null = null;
   private onKeyboardHiddenCallback: ((info: window.KeyboardInfo) => void) | null = null;
@@ -299,18 +309,21 @@ export default class EntryAbility extends UIAbility {
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {
-    // Only COLOR_MODE_DARK counts as dark (Configuration defaults to light).
-    const isDark: boolean = newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    const darkMode: ConfigurationConstant.ColorMode = ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    const lightMode: ConfigurationConstant.ColorMode = ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT;
+    if (newConfig.colorMode !== darkMode && newConfig.colorMode !== lightMode) {
+      return;
+    }
+    const isDark: boolean = newConfig.colorMode === darkMode;
+    this.chromeIsDark = isDark;
     const previous: boolean | undefined = AppStorage.get<boolean>(IS_DARK_MODE);
     if (previous !== isDark) {
       AppStorage.setOrCreate(IS_DARK_MODE, isDark);
       appLogger.info(TAG, 'dark mode updated: ' + (isDark ? 'dark' : 'light'));
     }
-    // Always re-sync the window surface + system-bar chrome on configuration
-    // changes: the status bar content color must flip immediately in dark
-    // mode, and rotation / desktop mode can restore hidden system bars.
+    // Use the explicit incoming mode. context.config may still contain the
+    // previous mode while this callback is being delivered.
     this.applyDarkModeChrome(isDark);
-    this.reapplyWindowChrome();
   }
 
   onWindowStageRestore(windowStage: window.WindowStage): void {
@@ -335,24 +348,82 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    this.abilityVisible = true;
+    this.cancelBackgroundTailDelay();
     if (PERSONAL_PUSH_MODE) { onPersonalForeground(this.context); }
     if (this.mainWindow !== null && this.publishedImeHeightVp > 0) {
       // The IME may have disappeared while this window had no focus.
       this.reconcileImeHeight(this.mainWindow, false);
     }
-    // Publish app-level foreground state for notification suppression.
+    const coordinator: AppCoordinator = AppCoordinator.acquireShared();
+    coordinator.onAbilityForeground();
     AppStorage.setOrCreate(APP_FOREGROUND_KEY, true);
-    AppCoordinator.acquireShared().onPageShow();
-    // Coming back from background: the system may have re-shown the bottom
-    // navigation indicator, so re-apply the adaptive system-bar chrome.
-    this.reapplyWindowChrome();
+    this.reapplyForegroundStatusBar();
   }
 
   onBackground(): void {
+    if (!this.abilityVisible) { return; }
     // The process may still be alive with the WebSocket running; the page
     // uses this flag to decide whether a new event deserves a notification.
+    const coordinator: AppCoordinator = AppCoordinator.acquireShared();
+    this.abilityVisible = false;
+    coordinator.onAbilityBackground();
     AppStorage.setOrCreate(APP_FOREGROUND_KEY, false);
-    AppCoordinator.acquireShared().onPageHide();
+    this.requestBackgroundTailDelay(coordinator).catch((): void => {
+      appLogger.warn(TAG, 'transient tail unavailable');
+    });
+  }
+
+  private cancelBackgroundTailDelay(): void {
+    this.transientEpoch++;
+    if (this.transientTimer >= 0) { clearTimeout(this.transientTimer); }
+    this.transientTimer = -1;
+    const id: number = this.transientRequestId;
+    this.transientRequestId = -1;
+    if (id >= 0) {
+      try { backgroundTaskManager.cancelSuspendDelay(id); } catch (err) {
+        appLogger.warn(TAG, 'transient task cancellation unavailable');
+      }
+    }
+  }
+
+  /** Only this Ability background transition may request a bounded tail lease. */
+  private async requestBackgroundTailDelay(coordinator: AppCoordinator): Promise<void> {
+    this.cancelBackgroundTailDelay();
+    const epoch: number = this.transientEpoch;
+    if (!coordinator.hasPendingBackgroundTail()) { return; }
+    const stop = (): void => {
+      if (epoch !== this.transientEpoch) { return; }
+      this.cancelBackgroundTailDelay();
+      coordinator.cancelBackgroundTail();
+    };
+    try {
+      const info: backgroundTaskManager.TransientTaskInfo =
+        await backgroundTaskManager.getTransientTaskInfo();
+      if (epoch !== this.transientEpoch || this.abilityVisible ||
+        !coordinator.hasPendingBackgroundTail()) { return; }
+      if (!Number.isFinite(info.remainingQuota) || info.remainingQuota <= 0 ||
+        info.transientTasks.length > 0) { return; }
+      const grant: backgroundTaskManager.DelaySuspendInfo =
+        backgroundTaskManager.requestSuspendDelay('完成本次回复或用户操作尾部', stop);
+      if (epoch !== this.transientEpoch || this.abilityVisible) {
+        try { backgroundTaskManager.cancelSuspendDelay(grant.requestId); } catch (err) {
+          appLogger.warn(TAG, 'transient task cancellation unavailable');
+        }
+        return;
+      }
+      this.transientRequestId = grant.requestId;
+      const remaining: number = await backgroundTaskManager.getRemainingDelayTime(grant.requestId);
+      if (epoch !== this.transientEpoch) { return; }
+      const budget: number = Math.min(30000, remaining, grant.actualDelayTime, info.remainingQuota);
+      if (this.abilityVisible || !Number.isFinite(budget) || budget <= 0 ||
+        !coordinator.hasPendingBackgroundTail()) { stop(); return; }
+      this.transientTimer = setTimeout(stop, budget);
+      coordinator.startBackgroundTail(stop);
+    } catch (err) {
+      stop();
+      appLogger.info(TAG, 'transient tail granted=0');
+    }
   }
 
   /**
@@ -366,6 +437,9 @@ export default class EntryAbility extends UIAbility {
    * this is a safe no-op.
    */
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    const snapshotTickKey: string = 'muse_continuity_snapshot_evict_tick';
+    const previousTick: number | undefined = AppStorage.get<number>(snapshotTickKey);
+    AppStorage.setOrCreate(snapshotTickKey, (previousTick === undefined ? 0 : previousTick) + 1);
     AppCoordinator.dispatchMemoryLevel(level);
   }
 
@@ -381,6 +455,8 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    this.abilityVisible = false;
+    this.cancelBackgroundTailDelay();
     if (this.pushTokenSubscribed) {
       try {
         pushService.off('tokenUpdate', this.onPushTokenChanged);
@@ -544,6 +620,7 @@ export default class EntryAbility extends UIAbility {
 
   private publishDarkMode(): void {
     const isDark: boolean = this.resolveIsDarkMode();
+    this.chromeIsDark = isDark;
     const previous: boolean | undefined = AppStorage.get<boolean>(IS_DARK_MODE);
     if (previous !== isDark) {
       AppStorage.setOrCreate(IS_DARK_MODE, isDark);
@@ -871,7 +948,9 @@ export default class EntryAbility extends UIAbility {
    * method after setting `contentLoaded`, so both still apply before the
    * first visible frame.
    */
-  private applyWindowChrome(windowClass: window.Window): void {
+  private applyWindowChrome(windowClass: window.Window, isDark: boolean = this.chromeIsDark): void {
+    this.chromeWindow = windowClass;
+    this.chromeSurfaceReady = this.contentLoaded;
     try {
       windowClass.setWindowLayoutFullScreen(true)
         .catch((err: BusinessError) => {
@@ -883,19 +962,18 @@ export default class EntryAbility extends UIAbility {
     // Adaptive immersive: keep the status bar (it hosts the punch-hole row)
     // and hide only the bottom gesture indicator (小白条).
     this.applySystemBars(windowClass);
-    this.applySystemBarProperties(windowClass, this.resolveIsDarkMode());
+    this.applySystemBarProperties(windowClass, isDark);
     if (!this.contentLoaded) {
       return;
     }
-    this.applyWindowSurfaceChrome(windowClass);
+    this.applyWindowSurfaceChrome(windowClass, isDark);
   }
 
   /**
    * Window-surface-only chrome. Valid strictly AFTER `loadContent` completes;
    * every call is wrapped so a rejected window API can never crash startup.
    */
-  private applyWindowSurfaceChrome(windowClass: window.Window): void {
-    const isDark: boolean = this.resolveIsDarkMode();
+  private applyWindowSurfaceChrome(windowClass: window.Window, isDark: boolean): void {
     // WindowManager background API is optional per SysCap; guard it so the
     // static analyzer knows the call is device-gated (try/catch stays).
     if (canIUse('SystemCapability.WindowManager.WindowManager.Core')) {
@@ -967,31 +1045,39 @@ export default class EntryAbility extends UIAbility {
   }
 
   /** Re-applies the full window chrome once the window is fully alive. */
-  private reapplyWindowChrome(): void {
+  private reapplyForegroundStatusBar(): void {
     const windowClass: window.Window | null = this.mainWindow;
     if (windowClass === null || !this.contentLoaded) {
       return;
     }
-    this.applyWindowChrome(windowClass);
+    if (this.chromeWindow !== windowClass || !this.chromeSurfaceReady) {
+      this.applyWindowChrome(windowClass, this.chromeIsDark);
+      return;
+    }
+    this.applySystemBarProperties(windowClass, this.chromeIsDark);
   }
 
   /** Transparent system bars with content color following the theme. */
   private applySystemBarProperties(windowClass: window.Window, isDark: boolean): void {
     // Inlined 2in1 guard: setWindowSystemBarProperties is unsupported there.
     if (deviceInfo.deviceType !== '2in1') {
-      try {
+      const epoch: number = ++this.systemBarEpoch;
+      const update: Promise<void> = this.systemBarUpdate.then(async (): Promise<void> => {
+        if (epoch !== this.systemBarEpoch || this.mainWindow !== windowClass) {
+          return;
+        }
         const barProperties: window.SystemBarProperties = {
           statusBarColor: '#00000000',
           navigationBarColor: '#00000000',
           statusBarContentColor: isDark ? '#FFFFFF' : '#000000'
         };
-        windowClass.setWindowSystemBarProperties(barProperties)
-          .catch((err: BusinessError) => {
-            appLogger.errorObject(TAG, 'setWindowSystemBarProperties failed: ' + err.message, err);
-          });
-      } catch (err) {
-        appLogger.errorObject(TAG, 'setWindowSystemBarProperties exception', err as Object);
-      }
+        await windowClass.setWindowSystemBarProperties(barProperties);
+      });
+      this.systemBarUpdate = update.catch((err: BusinessError): void => {
+        if (epoch === this.systemBarEpoch) {
+          appLogger.errorObject(TAG, 'setWindowSystemBarProperties failed: ' + err.message, err);
+        }
+      });
     }
   }
 
@@ -1001,6 +1087,7 @@ export default class EntryAbility extends UIAbility {
     if (windowClass === null) {
       return;
     }
+    this.chromeIsDark = isDark;
     // The window surface does not exist before loadContent completes; skip
     // the background call (1300002) and only sync the system-bar ink.
     if (this.contentLoaded && canIUse('SystemCapability.WindowManager.WindowManager.Core')) {

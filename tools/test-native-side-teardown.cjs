@@ -39,6 +39,7 @@ function host(attached = true) {
   instance.frameBooster = { dispose() {} };
   instance.anrTimerId = -1; instance.reloadTimerId = -1;
   instance.clearPostGatePrewarmTimer = () => {};
+  instance.clearContinuitySnapshot = () => { instance.snapshotCleared = true; };
   instance.stopFrameRateBoost = () => { instance.boostStopped = true; };
   return instance;
 }
@@ -57,6 +58,7 @@ function host(attached = true) {
   } };
   live.aboutToDisappear();
   assert(live.disposed); assert(!live.controllerAttached); assert.equal(cleanups, 1);
+  assert.equal(live.snapshotCleared, true, 'teardown also evicts the in-memory continuity frame');
   assert.equal(live.initialRetryTimerId, -1);
   assert.equal(live.pendingInitialRetryTarget, '');
   assert.equal(live.pendingInitialRetryRevision, -1);

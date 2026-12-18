@@ -58,7 +58,10 @@ const route=compile('core/notifications/PersonalRoute',['conversationRoute'],{
   for(const v of ['|m|side','|s|main','|s|../out','|s|','|x|a'])assert.equal(route.conversationRoute(now+v,now),'');
   assert.equal(route.conversationRoute(now+'|m|',now+604801),'');
   const coordinator=read('app/AppCoordinator');
-  assert.match(coordinator,/this\.pageVisible = false;\s*this\.cancelBatchScan\?\.\(\);\s*this\.cancelSmartScreening\?\.\(true\);\s*if \(this\.updateCheckTimerId !== -1\) \{\s*this\.updateCheckDeferredForForeground = true;\s*this\.updateCheckDeferredDelayMs = this\.updateCheckTimerDelayMs;\s*\}\s*this\.clearUpdateCheckTimer\(\);\s*this\.waitForLocalReply\(\);\s*this\.notificationReadGeneration\+\+;\s*this\.notificationRetryAttempt = 0;\s*this\.flushPendingReplies\(\);\s*this\.stopLocalPushPresence\(\);/);
+  assert.match(coordinator,/this\.pageVisible = false;\s*this\.cancelBatchScan\?\.\(\);\s*this\.cancelSmartScreening\?\.\(true\);\s*if \(this\.updateCheckTimerId !== -1\) \{\s*this\.updateCheckDeferredForForeground = true;\s*this\.updateCheckDeferredDelayMs = this\.updateCheckTimerDelayMs;\s*\}\s*this\.clearUpdateCheckTimer\(\);\s*this\.notificationReadGeneration\+\+;\s*this\.notificationRetryAttempt = 0;\s*this\.flushPendingReplies\(\);\s*this\.stopLocalPushPresence\(\);/);
+  assert.match(coordinator,/startBackgroundTail\(onComplete:[\s\S]*?this\.waitForLocalReply\(\)/);
+  assert.doesNotMatch(coordinator,/backgroundTaskManager\.requestSuspendDelay/);
+  assert.match(read('entryability/EntryAbility'),/getTransientTaskInfo\(\)[\s\S]*?requestSuspendDelay\(/);
   assert.match(coordinator,/this\.localReplyLimit = setTimeout\(stop, 30000\)/);
   assert.ok((coordinator.match(/cloudOwnsChat\(payload\.profileId\)/g)||[]).length>=2);
   assert.match(read('entryability/EntryAbility'),/openPersonalTap\([\s\S]*?queueNotificationRoute\(route\)/);

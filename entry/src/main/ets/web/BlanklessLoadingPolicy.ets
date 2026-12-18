@@ -885,7 +885,8 @@ export function configureBlanklessCacheCapacitySafe(
     const effective: number = webview.WebviewController.setBlanklessLoadingCacheCapacity(resolved);
     // Defensive: unsupported/stub engines may return a non-number; report -1
     // instead of leaking an unusable value into the caller.
-    return Number.isFinite(effective) ? effective : -1;
+    return Number.isFinite(effective) && effective >= 0 &&
+      effective <= BLANKLESS_CACHE_CAPACITY_MAX_MB ? effective : -1;
   } catch (err) {
     return -1;
   }

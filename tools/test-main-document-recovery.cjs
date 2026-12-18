@@ -80,7 +80,10 @@ function fixture(verb = 'GET', url = HOME_URL) {
     markNavigationStarted: noop, dispatchBlanklessLoad(target) { this.safeLoadUrl(target); },
     retireStartupOverlay() { this.awaitingFirstContent = false; }, setLastProgress: noop, logPerf: noop,
     publishState: noop, syncWebViewActive: noop, schedulePostPaintPrewarm: noop, clearPostGatePrewarmTimer: noop,
-    invalidateBlankless: noop, syncNotificationForeground: noop, stopFrameRateBoost: noop
+    invalidateBlankless: noop, syncNotificationForeground: noop, stopFrameRateBoost: noop,
+    trackContinuityRoute: noop, syncWebActivity: noop, cancelContinuityCapture: noop,
+    scheduleGatePresentationMark: noop, resumeDeferredRenderRecovery: noop,
+    retireContinuityRecoveryAfterPaint: noop
   });
   ctx.prewarmMuseOrigins = noop;
   ctx.isMuseOrigin = value => { try { return new URL(value).hostname === 'muse.ai'; } catch { return false; } };

@@ -2,10 +2,10 @@
  * FrameRateHelper.ets — SDK-26 verified 120 Hz frame-rate primitives.
  *
  * Two building blocks, both deliberately small:
- *   1. `FRAME_RATE_120HZ` + `animateAt120Hz()` — every explicit ArkUI
- *      animation requests the locked `{ expected: 120, min: 60, max: 120 }`
- *      range, so sheets / drawers / tab switches render on the 120 Hz vsync
- *      pipeline on 120 Hz panels and degrade cleanly on 60 Hz panels.
+ *   1. `FRAME_RATE_120HZ` + `animateAt120Hz()` — adaptive mode requests
+ *      `{ expected: 120, min: 60, max: 120 }` for ArkUI animations.
+ *      The system clamps requests to device/power limits; system-default
+ *      mode leaves cadence to the system and does not start a frame pump.
  *   2. `DisplaySync120HzBooster` — a lifecycle-safe `displaySync` burst
  *      controller for continuous scroll / drag gestures. `boostFor(ms)`
  *      starts a 120 Hz frame pump and re-arms its idle timeout on every
@@ -54,6 +54,26 @@ import { UIContext } from '@kit.ArkUI';
 import { FRAME_RATE_120HZ } from './FrameRateTokens';
 
 export { FRAME_RATE_120HZ };
+
+export type HighRefreshRequests = 'adaptive' | 'system-default';
+export const HIGH_REFRESH_REQUESTS_KEY: string = 'highRefreshRequests';
+let highRefreshRequests: HighRefreshRequests = 'adaptive';
+const activeRefreshBoosters: Set<DisplaySync120HzBooster> = new Set<DisplaySync120HzBooster>();
+
+export function setHighRefreshRequests(mode: HighRefreshRequests): void {
+  highRefreshRequests = mode === 'system-default' ? 'system-default' : 'adaptive';
+  // expected=0 uses the app/system cadence for consumers of the shared token.
+  FRAME_RATE_120HZ.min = highRefreshRequests === 'adaptive' ? 60 : 0;
+  FRAME_RATE_120HZ.max = highRefreshRequests === 'adaptive' ? 120 : 0;
+  FRAME_RATE_120HZ.expected = highRefreshRequests === 'adaptive' ? 120 : 0;
+  if (highRefreshRequests === 'system-default') {
+    activeRefreshBoosters.forEach((booster: DisplaySync120HzBooster): void => { booster.stop(); });
+  }
+}
+
+export function getHighRefreshRequests(): HighRefreshRequests {
+  return highRefreshRequests;
+}
 
 /** Lower bound for `animateAt120Hz` durations (0 = apply immediately). */
 export const MIN_ANIMATION_DURATION_MS: number = 0;
@@ -272,11 +292,14 @@ export function animateAt120Hz(uiContext: UIContext, durationMs: number,
   }
   let applied: boolean = false;
   try {
-    uiContext.animateTo({
+    const options: AnimateParam = {
       duration: safeDuration,
-      curve: curve,
-      expectedFrameRateRange: FRAME_RATE_120HZ
-    }, (): void => {
+      curve: curve
+    };
+    if (highRefreshRequests === 'adaptive') {
+      options.expectedFrameRateRange = FRAME_RATE_120HZ;
+    }
+    uiContext.animateTo(options, (): void => {
       applied = true;
       update();
     });
@@ -463,7 +486,7 @@ export class DisplaySync120HzBooster {
    * drops to 60 Hz mid-fling. A fresh window starts only after idle expiry.
    */
   boostFor(durationMs: number): void {
-    if (this.disposed) {
+    if (this.disposed || highRefreshRequests !== 'adaptive') {
       return;
     }
     if (!this.ensureRunning()) {
@@ -495,7 +518,7 @@ export class DisplaySync120HzBooster {
    * for touch Down / Up / Cancel, which must always arm immediately.
    */
   coalescedBoostFor(durationMs: number, minRearmGapMs?: number): boolean {
-    if (this.disposed) {
+    if (this.disposed || highRefreshRequests !== 'adaptive') {
       return false;
     }
     let gapMs: number = FRAME_BOOST_REARM_COALESCE_MS;
@@ -517,6 +540,7 @@ export class DisplaySync120HzBooster {
 
   /** Stops frame callbacks but keeps the pump reusable until permanent teardown. */
   stop(): void {
+    activeRefreshBoosters.delete(this);
     this.clearIdleTimer();
     // Drop the deadline so the next gesture starts a fresh extend-only
     // window instead of inheriting a stale one.
@@ -569,6 +593,7 @@ export class DisplaySync120HzBooster {
       activePump.start();
       this.pump = activePump;
       this.running = true;
+      activeRefreshBoosters.add(this);
       return true;
     } catch (err) {
       // displaySync unavailable / rejected the range: stay on the default

@@ -111,6 +111,9 @@
  */
 import { StartupLoadingView } from '../ui/shell/StartupLoadingView';
 import { webview } from '@kit.ArkWeb';
+import { image } from '@kit.ImageKit';
+import { FrameCallback } from '@kit.ArkUI';
+import { ProxyLatencyTelemetry } from '../proxy/core/ProxyManager';
 import { WebEgressGate } from '../proxy/core/WebEgressGate';
 import { HandoffNavigation } from './HandoffNavigation';
 import {
@@ -130,6 +133,7 @@ import {
   isFrameBoostReleaseTouch,
   shouldRearmFrameBoost
 } from '../core/performance/FrameRateHelper';
+import { HIGH_REFRESH_REQUESTS_KEY, setHighRefreshRequests } from '../core/performance/FrameRateHelper';
 import { appLogger } from '../core/logging/SafeLogger';
 import {
   APP_FOREGROUND_KEY,
@@ -153,6 +157,7 @@ import {
   clearAllBlanklessCacheSafe,
   enableBlanklessLoadingSafe,
   queryBlanklessInfoSafe,
+  normalizeMuseRoute,
   shouldDeferSpinnerForActivatedBlankless
 } from './BlanklessLoadingPolicy';
 import { StartupPhase, StartupTimelineTracker } from './StartupTimingPolicy';
@@ -162,6 +167,10 @@ import {
 } from './WebEnhancementScripts';
 import {
   ANR_GRACE_PERIOD_MS,
+  CONTINUITY_CAPTURE_TIMEOUT_MS,
+  CONTINUITY_MAX_PIXELS,
+  ContinuitySnapshotScope,
+  canUseContinuitySnapshot,
   BF_CACHE_DEFAULT_SIZE,
   BF_CACHE_DEFAULT_TTL_SEC,
   MUSE_PERF_LOG_PREFIX,
@@ -205,6 +214,49 @@ const FULLSCREEN_VIDEO_OVERLAY: FullscreenVideoOverlayModifier = new FullscreenV
 const META_VIEWPORT: MetaViewportModifier = new MetaViewportModifier();
 
 const TAG: string = 'MuseWebHost';
+let continuityHostSequence: number = 0;
+
+class ContinuityFrameCallback extends FrameCallback {
+  private delivered: boolean = false;
+  private readonly task: () => void;
+  constructor(task: () => void) {
+    super();
+    this.task = task;
+  }
+  onIdle(_timeLeftInNano: number): void {
+    if (this.delivered) { return; }
+    this.delivered = true;
+    this.task();
+  }
+}
+export const MUSE_BACKGROUND_WEB_MODE_KEY: string = 'muse_background_web_lifecycle_mode';
+export const MUSE_BACKGROUND_WEB_MODE_ACTIVE: string = 'active-retained';
+export const MUSE_BACKGROUND_WEB_MODE_INACTIVE: string = 'inactive';
+// Only silent, looping autoplay decoration on the public landing page.
+// Never pause conversation media, audio, controlled players or user playback.
+export const MUSE_HERO_VIDEO_HIBERNATION_JS: string =
+  '(function(){if(location.protocol!=="https:"||!/^((www|app)[.])?muse[.]ai$/.test(location.hostname)' +
+  '||location.pathname!=="/"||window.__museHeroHibernate){return;}window.__museHeroHibernate=1;' +
+  'var held=new WeakSet();var seen=new WeakSet();' +
+  'function eligible(v){return location.pathname==="/"&&v.muted&&v.loop&&v.autoplay&&!v.controls;}' +
+  'function sync(v,visible){if(!eligible(v)){return;}' +
+  'if(document.hidden||!visible){if(!v.paused){held.add(v);v.pause();}}' +
+  'else if(held.has(v)){held.delete(v);var playRequest=v.play();if(playRequest&&playRequest.catch){' +
+  'playRequest.catch(function(){window.__museHeroResumeFailures=(window.__museHeroResumeFailures||0)+1;});}}}' +
+  'var observer=typeof IntersectionObserver==="function"?new IntersectionObserver(function(entries){' +
+  'entries.forEach(function(e){sync(e.target,e.isIntersecting);});}):null;' +
+  'function scan(){document.querySelectorAll("video[autoplay][loop]").forEach(function(v){' +
+  'if(!eligible(v)){return;}if(!seen.has(v)){seen.add(v);if(observer){observer.observe(v);}}' +
+  'var r=v.getBoundingClientRect();sync(v,r.bottom>0&&r.top<innerHeight);});}' +
+  'document.addEventListener("visibilitychange",scan,{passive:true});' +
+  'document.addEventListener("play",scan,{capture:true,passive:true});scan();})()';
+
+function buildHostDeferredEnhancementScripts(): Array<ScriptItem> {
+  const scripts: Array<ScriptItem> = buildDeferredEnhancementScripts();
+  scripts.push({ script: MUSE_HERO_VIDEO_HIBERNATION_JS,
+    scriptRules: ['https://muse.ai', 'https://www.muse.ai', 'https://app.muse.ai'] });
+  return scripts;
+}
 const DEFAULT_IN_APP_HOSTS: Array<string> = ['muse.ai', 'www.muse.ai', 'app.muse.ai', 'auth.muse.ai'];
 const HOME_URL: string = 'https://muse.ai';
 const INITIAL_GET_RETRY_DELAY_MS: number = 180;
@@ -552,16 +604,22 @@ export class MuseNotifyBridge {
 @Component
 export struct MuseWebHost {
   /** Account profile id backing this web view (isolation bookkeeping). */
-  @Prop profileId: string = '';
+  @Prop @Watch('clearContinuitySnapshot') profileId: string = '';
   @Prop hostMountKey: string = '';
   @StorageProp(APP_FOREGROUND_KEY) @Watch('onNativeForegroundChanged')
   private nativeForeground: boolean = true;
+  @StorageProp(MUSE_BACKGROUND_WEB_MODE_KEY) @Watch('onBackgroundWebModeChanged')
+  private backgroundWebMode: string = MUSE_BACKGROUND_WEB_MODE_ACTIVE;
+  @StorageProp(HIGH_REFRESH_REQUESTS_KEY) @Watch('onHighRefreshRequestsChanged')
+  private highRefreshRequests: string = 'adaptive';
+  @StorageProp('muse_continuity_snapshot_evict_tick') @Watch('clearContinuitySnapshot')
+  private snapshotEvictionTick: number = 0;
   @StorageProp(IME_HEIGHT_VP) @Watch('onWebImeHeightChanged')
   private webImeHeightVp: number = 0;
   private webIme: WebImeRecovery | null = null;
   private notificationScope: NotificationHostScope = new NotificationHostScope('', '');
   /** Incognito mode for the underlying ArkWeb profile. */
-  @Prop isIncognito: boolean = false;
+  @Prop @Watch('clearContinuitySnapshot') isIncognito: boolean = false;
   /** Mobile-US fingerprint driving UA / Client Hints / Accept-Language. */
   @Prop fingerprint: MobileUsFingerprint = defaultFingerprint();
   /** First URL to load (deferred until controller attach, see below). */
@@ -674,9 +732,23 @@ export struct MuseWebHost {
   @State private retainedNetworkDocument: boolean = false;
   /** A renderer-crash reload was granted but deferred by a closed gate. */
   private deferredRenderRecovery: boolean = false;
+  private renderRecoveryNotBeforeMs: number = 0;
   /** Last REAL Muse URL seen — never about:blank / web_error.html. */
   private lastRealUrl: string = '';
   private controllerAttached: boolean = false;
+  private webMarkedInactive: boolean = false;
+  private notificationForegroundPending: boolean = true;
+  private readonly continuityComponentId: string = 'muse-continuity-' + (++continuityHostSequence).toString();
+  @State private continuityFrame: image.PixelMap | undefined = undefined;
+  @State private continuityRecovering: boolean = false;
+  private continuityRecoveryPainted: boolean = false;
+  private continuityScope: ContinuitySnapshotScope = { profileId: '', routeEpoch: -1, capturedAtMs: 0 };
+  private continuityRoute: string = '';
+  private continuityRouteIdentity: string = '';
+  private continuityRouteEpoch: number = 0;
+  private continuityCaptureEpoch: number = 0;
+  private continuityCapturePending: boolean = false;
+  private continuityCaptureTimer: number = -1;
   private lastTitle: string = '';
   private loadStateUrl: string = '';
   private loadStateCanGoBack: boolean = false;
@@ -783,7 +855,7 @@ export struct MuseWebHost {
   private readonly defaultEnhancementScripts: Array<ScriptItem> =
     buildDefaultEnhancementScripts();
   private readonly deferredEnhancementScripts: Array<ScriptItem> =
-    buildDeferredEnhancementScripts();
+    buildHostDeferredEnhancementScripts();
 
   aboutToAppear(): void {
     // Iter 51: a recycled instance may re-appear after a teardown. A
@@ -800,6 +872,8 @@ export struct MuseWebHost {
     this.firstLoadCompleted = false;
     this.needsReloadOnGateOpen = false;
     this.deferredRenderRecovery = false;
+    this.continuityRecovering = false;
+    this.continuityRecoveryPainted = false;
     this.disposed = false;
     this.controllerAttached = false;
     this.loadStateUrl = '';
@@ -853,6 +927,10 @@ export struct MuseWebHost {
     this.lastPipelinedSwitchTick = this.pipelinedSwitchTick;
     const scope: NotificationHostScope = new NotificationHostScope(this.profileId, this.hostMountKey);
     this.notificationScope = scope;
+    this.onHighRefreshRequestsChanged();
+    this.trackContinuityRoute(this.initialUrl);
+    appLogger.info(TAG, 'background web mode=' +
+      (this.backgroundWebMode === MUSE_BACKGROUND_WEB_MODE_INACTIVE ? 'inactive' : 'active-retained'));
     this.notifyBridge.onNotify = (title: string, body: string, tag: string): void => {
       if (this.isTrustedBridgePage() && this.onWebNotificationCallback) {
         this.onWebNotificationCallback(title, body, tag, scope);
@@ -897,12 +975,204 @@ export struct MuseWebHost {
       // A fling boost must never keep the 120 Hz pump alive while the app is
       // in the background; the next foreground gesture starts a fresh window.
       this.stopFrameRateBoost();
+      this.cancelContinuityCapture();
       this.clearInitialRetryTimer();
+      if (this.reloadTimerId >= 0) { clearTimeout(this.reloadTimerId); this.reloadTimerId = -1; }
     } else {
       this.resumeInitialRetry();
     }
     this.webIme?.setForeground(this.nativeForeground);
+    // EntryAbility publishes foreground only AFTER the coordinator has
+    // synchronously reconciled the gate. Do not await network proof to draw.
+    this.syncWebActivity();
     this.syncNotificationForeground();
+    this.resumeDeferredRenderRecovery();
+    if (this.continuityRecoveryPainted) { this.retireContinuityRecoveryAfterPaint(); }
+    if (this.nativeForeground) { this.scheduleGatePresentationMark(); }
+  }
+
+  private onHighRefreshRequestsChanged(): void {
+    setHighRefreshRequests(this.highRefreshRequests === 'system-default' ? 'system-default' : 'adaptive');
+  }
+
+  private releaseContinuityFrame(frame: image.PixelMap): void {
+    try {
+      frame.release().catch((): void => { appLogger.warn(TAG, 'continuity release unavailable'); });
+    } catch (err) {
+      appLogger.warn(TAG, 'continuity release unavailable');
+    }
+  }
+
+  private cancelContinuityCapture(): void {
+    this.continuityCaptureEpoch++;
+    this.continuityCapturePending = false;
+    if (this.continuityCaptureTimer >= 0) { clearTimeout(this.continuityCaptureTimer); }
+    this.continuityCaptureTimer = -1;
+  }
+
+  private clearContinuitySnapshot(): void {
+    this.cancelContinuityCapture();
+    const frame: image.PixelMap | undefined = this.continuityFrame;
+    this.continuityFrame = undefined;
+    this.continuityScope = { profileId: '', routeEpoch: -1, capturedAtMs: 0 };
+    if (frame !== undefined) { this.releaseContinuityFrame(frame); }
+  }
+
+  private trackContinuityRoute(rawUrl: string): void {
+    const route: string = normalizeMuseRoute(rawUrl);
+    if (route === this.continuityRoute && rawUrl === this.continuityRouteIdentity && route.length > 0) { return; }
+    this.continuityRoute = route;
+    this.continuityRouteIdentity = route.length > 0 ? rawUrl : '';
+    this.continuityRouteEpoch++;
+    this.continuityRecoveryPainted = false;
+    this.clearContinuitySnapshot();
+  }
+
+  private showContinuityRecovery(): void {
+    this.cancelContinuityCapture();
+    this.continuityRecoveryPainted = false;
+    if (this.continuityFrame !== undefined &&
+      !canUseContinuitySnapshot(this.continuityScope, this.profileId,
+        this.continuityRouteEpoch, Date.now(), this.isIncognito)) {
+      this.clearContinuitySnapshot();
+    }
+    this.continuityRecovering = true;
+  }
+
+  private retireContinuityRecoveryAfterPaint(): void {
+    if (!this.continuityRecovering || this.disposed ||
+      !this.proxyGateReady || !this.navigation.hasContent || this.navigation.failedDocument()) { return; }
+    this.continuityRecoveryPainted = true;
+    if (!this.nativeForeground || !this.frameBoostSurfaceVisible) { return; }
+    const captureEpoch: number = this.continuityCaptureEpoch;
+    const routeEpoch: number = this.continuityRouteEpoch;
+    const profile: string = this.profileId;
+    try {
+      this.getUIContext().postFrameCallback(new ContinuityFrameCallback((): void => {
+        if (captureEpoch !== this.continuityCaptureEpoch || this.disposed || !this.nativeForeground ||
+          !this.proxyGateReady || !this.frameBoostSurfaceVisible || profile !== this.profileId ||
+          routeEpoch !== this.continuityRouteEpoch || this.navigation.failedDocument()) { return; }
+        // FCP/End can uncover a live frame even on engines that omit FMP.
+        // Only the FMP path below may capture a replacement PixelMap.
+        this.continuityRecovering = false;
+      }));
+    } catch (err) {
+      appLogger.info(TAG, 'continuity recovery frame callback unavailable');
+    }
+  }
+
+  private scheduleGatePresentationMark(): void {
+    if (this.disposed || !this.nativeForeground || !this.proxyGateReady ||
+      !this.navigation.hasContent) { return; }
+    const generation: number = WebEgressGate.generation();
+    try {
+      this.getUIContext().postFrameCallback(new ContinuityFrameCallback((): void => {
+        if (!this.disposed && this.nativeForeground && this.proxyGateReady &&
+          generation === WebEgressGate.generation()) {
+          // ArkUI post-frame idle is a presentation boundary proxy, not an RS Present trace.
+          ProxyLatencyTelemetry.present(generation);
+        }
+      }));
+    } catch (err) {
+      appLogger.info(TAG, 'continuity frame callback unavailable');
+    }
+  }
+
+  private captureContinuityAfterMeaningfulPaint(): void {
+    if (this.disposed || !this.nativeForeground || this.continuityCapturePending ||
+      !this.proxyGateReady || !this.navigation.hasContent || this.navigation.failedDocument()) { return; }
+    const routeEpoch: number = this.continuityRouteEpoch;
+    const profile: string = this.profileId;
+    const captureEpoch: number = ++this.continuityCaptureEpoch;
+    try {
+      this.getUIContext().postFrameCallback(new ContinuityFrameCallback((): void => {
+        if (captureEpoch !== this.continuityCaptureEpoch || this.disposed ||
+          !this.nativeForeground || profile !== this.profileId || routeEpoch !== this.continuityRouteEpoch) { return; }
+        // The recovery image intercepts input only until the new meaningful frame.
+        this.continuityRecovering = false;
+        this.clearContinuitySnapshot();
+        if (this.isIncognito || !this.frameBoostSurfaceVisible || this.continuityRoute.length === 0 ||
+          /\/(logout|signout|login|signin)(\/|$)/i.test(this.continuityRoute) ||
+          this.continuityRoute.startsWith('https://auth.muse.ai/')) { return; }
+        const requestEpoch: number = this.continuityCaptureEpoch;
+        this.continuityCapturePending = true;
+        this.continuityCaptureTimer = setTimeout((): void => {
+          this.continuityCaptureTimer = -1;
+          if (requestEpoch === this.continuityCaptureEpoch) {
+            this.continuityCaptureEpoch++;
+            this.continuityCapturePending = false;
+          }
+        }, CONTINUITY_CAPTURE_TIMEOUT_MS);
+        this.getUIContext().getComponentSnapshot().get(this.continuityComponentId, { scale: 0.5 })
+          .then((frame: image.PixelMap): void => {
+            if (requestEpoch !== this.continuityCaptureEpoch || this.disposed ||
+              !this.nativeForeground || this.isIncognito || profile !== this.profileId ||
+              routeEpoch !== this.continuityRouteEpoch) {
+              this.releaseContinuityFrame(frame);
+              return;
+            }
+            this.continuityCapturePending = false;
+            clearTimeout(this.continuityCaptureTimer);
+            this.continuityCaptureTimer = -1;
+            let usable: boolean = false;
+            try {
+              const info: image.ImageInfo = frame.getImageInfoSync();
+              const pixels: number = info.size.width * info.size.height;
+              usable = Number.isFinite(pixels) && pixels > 0 && pixels <= CONTINUITY_MAX_PIXELS;
+            } catch (err) {
+              appLogger.info(TAG, 'continuity image metadata unavailable');
+            }
+            if (!usable) {
+              this.releaseContinuityFrame(frame);
+              return;
+            }
+            this.continuityScope = { profileId: profile, routeEpoch: routeEpoch, capturedAtMs: Date.now() };
+            this.continuityFrame = frame;
+          }).catch((): void => {
+            if (requestEpoch === this.continuityCaptureEpoch) {
+              this.continuityCapturePending = false;
+              clearTimeout(this.continuityCaptureTimer);
+              this.continuityCaptureTimer = -1;
+            }
+            appLogger.info(TAG, 'continuity capture unavailable');
+          });
+      }));
+    } catch (err) {
+      appLogger.info(TAG, 'continuity capture unavailable');
+    }
+  }
+
+  private onBackgroundWebModeChanged(): void {
+    this.syncWebActivity();
+    appLogger.info(TAG, 'background web mode=' +
+      (this.backgroundWebMode === MUSE_BACKGROUND_WEB_MODE_INACTIVE ? 'inactive' : 'active-retained'));
+  }
+
+  private syncWebActivity(): void {
+    if (!this.canTouchController()) {
+      return;
+    }
+    const keepActive: boolean = !this.nativeForeground &&
+      this.backgroundWebMode !== MUSE_BACKGROUND_WEB_MODE_INACTIVE;
+    if (!this.nativeForeground && !keepActive && !this.webMarkedInactive && !isFilePickerActive()) {
+      try {
+        this.controller.onInactive();
+        this.webMarkedInactive = true;
+        appLogger.info(TAG, 'web lifecycle inactive mode=inactive');
+      } catch (err) {
+        appLogger.warn(TAG, 'web lifecycle inactive unavailable');
+      }
+      return;
+    }
+    if ((this.nativeForeground || keepActive) && this.webMarkedInactive) {
+      try {
+        this.controller.onActive();
+        this.webMarkedInactive = false;
+        appLogger.info(TAG, 'web lifecycle active mode=inactive');
+      } catch (err) {
+        appLogger.warn(TAG, 'web lifecycle active unavailable');
+      }
+    }
   }
 
   private onWebSurfaceVisibilityChanged(_isExpanding: boolean, currentRatio: number): void {
@@ -916,25 +1186,37 @@ export struct MuseWebHost {
       this.clearInitialRetryTimer();
     } else {
       this.resumeInitialRetry();
+      this.resumeDeferredRenderRecovery();
+      if (this.continuityRecoveryPainted) { this.retireContinuityRecoveryAfterPaint(); }
     }
   }
 
   private syncNotificationForeground(): void {
+    if (!this.nativeForeground) {
+      this.notificationForegroundPending = true;
+      return;
+    }
     if (!this.canTouchController()) {
       return;
     }
-    if (this.nativeForeground && isFilePickerActive()) {
+    if (this.webMarkedInactive || isFilePickerActive()) {
       // System pickers may mark the WebView inactive while its compositor is
       // still the live surface. Re-activate it without remounting on return.
       try {
         this.controller.onActive();
+        this.webMarkedInactive = false;
       } catch (err) {
         appLogger.warn(TAG, 'picker compositor reactivation unavailable');
       }
     }
-    this.controller.runJavaScript(buildNotificationForegroundScript(this.nativeForeground))
+    if (!this.notificationForegroundPending) {
+      return;
+    }
+    this.notificationForegroundPending = false;
+    this.controller.runJavaScript(buildNotificationForegroundScript(true))
       .catch((): void => {
         if (!this.disposed) {
+          this.notificationForegroundPending = true;
           appLogger.warn(TAG, 'notification lifecycle state delivery failed');
         }
       });
@@ -1086,10 +1368,7 @@ export struct MuseWebHost {
       if (!reserved && this.deferredRenderRecovery) {
         // A renderer recovery was granted while the gate was closed: it owns
         // the reload (same target), so do not issue a second load.
-        this.deferredRenderRecovery = false;
-        if (this.canTouchController()) {
-          this.performRenderReload();
-        }
+        this.resumeDeferredRenderRecovery();
       } else if (!reserved && this.canTouchController() && (shouldLoad || homeRequested) &&
         (homeRequested || !this.navigation.failedDocument() || this.navigation.awaitingRecovery())) {
         if (homeRequested) {
@@ -1104,6 +1383,7 @@ export struct MuseWebHost {
       //    the initial document owns the freshly verified 2-hop exit with
       //    100 % priority during its cold TLS+HTTP/2 handshake.
       this.gateOpenEpoch = beginPostGatePrewarmEpoch();
+      this.scheduleGatePresentationMark();
       return;
     }
     // The newly verified route takes ownership from any pending GET timer.
@@ -1261,6 +1541,7 @@ export struct MuseWebHost {
    * frame, and clear the GLOBAL snapshot cache (old pixels must not survive).
    */
   onBlanklessTransition(): void {
+    this.clearContinuitySnapshot();
     if (this.disposed) {
       return;
     }
@@ -1286,6 +1567,7 @@ export struct MuseWebHost {
       this.themeSeen = true;
       return;
     }
+    this.clearContinuitySnapshot();
     this.invalidateBlankless('theme', true);
   }
 
@@ -1727,6 +2009,9 @@ export struct MuseWebHost {
       !this.frameBoostSurfaceVisible) {
       return;
     }
+    if (this.highRefreshRequests === 'system-default') {
+      return;
+    }
     const nowMs: number = Date.now();
     if (!shouldRearmFrameBoost(touchKind, this.lastFrameBoostArmMs, nowMs)) {
       return;
@@ -1876,6 +2161,7 @@ export struct MuseWebHost {
    * host; the old one must not terminate or reload a detached renderer.
    */
   aboutToDisappear(): void {
+    this.clearContinuitySnapshot();
     // Dispatch document-owned receiver cleanup while the old controller is live.
     // Background visibility changes keep the receiver alive and never use this path.
     this.webIme?.reset();
@@ -1943,6 +2229,21 @@ export struct MuseWebHost {
     // safeLoadUrl is itself try/caught: a renderer restart race is non-fatal
     // and the next onRenderExited retries.
     this.safeLoadUrl(target.length > 0 ? target : HOME_URL);
+  }
+
+  private resumeDeferredRenderRecovery(): void {
+    if (!this.deferredRenderRecovery || this.disposed || !this.nativeForeground ||
+      !this.frameBoostSurfaceVisible || isFilePickerActive() || !this.proxyGateReady ||
+      !WebEgressGate.isOpen() || !this.canTouchController() || this.reloadTimerId >= 0) { return; }
+    const delayMs: number = Math.max(0, this.renderRecoveryNotBeforeMs - Date.now());
+    this.reloadTimerId = setTimeout((): void => {
+      this.reloadTimerId = -1;
+      if (this.disposed || !this.nativeForeground || !this.frameBoostSurfaceVisible ||
+        isFilePickerActive() || !this.proxyGateReady || !WebEgressGate.isOpen() ||
+        !this.canTouchController()) { return; }
+      this.deferredRenderRecovery = false;
+      this.performRenderReload();
+    }, delayMs);
   }
 
   /**
@@ -2180,6 +2481,7 @@ export struct MuseWebHost {
             }
             this.clearInitialRetryTimer();
             this.controllerAttached = true;
+            this.syncWebActivity();
             this.notifyBridge.onNotificationInputIntent = (): void => {
               if (this.isTrustedBridgePage()) {
                 this.notificationKeyboardDeferred = false;
@@ -2277,6 +2579,7 @@ export struct MuseWebHost {
                 evaluateWebViewLoadIntercept(requestUrl);
               if (decision.action === SchemeActionKind.ALLOW_IN_WEB && event.data.isMainFrame() &&
                 (requestUrl.startsWith('https://') || requestUrl.startsWith('http://'))) {
+                this.trackContinuityRoute(requestUrl);
                 this.navigation.request(requestUrl, WebEgressGate.generation(), event.data);
               }
               return this.handleSchemeDecision(decision, event.data);
@@ -2348,6 +2651,7 @@ export struct MuseWebHost {
             }
             if (event.url.startsWith('http') && !this.navigation.begin(event.url, WebEgressGate.generation())) { return; }
             if (this.navigation.failedDocument()) { return; }
+            this.trackContinuityRoute(event.url);
             this.resetInitialRetryState();
             appLogger.info(TAG, 'host begin epoch=' + WebEgressGate.generation().toString());
             this.perfTracker.markPageBegin();
@@ -2372,6 +2676,7 @@ export struct MuseWebHost {
           })
           .onRefreshAccessedHistory((event: OnRefreshAccessedHistoryEvent): void => {
             if (this.disposed || !event || !isMuseOrigin(event.url)) { return; }
+            this.trackContinuityRoute(event.url);
             this.lastRealUrl = event.url;
             this.publishState(false, '', false, event.url);
           })
@@ -2403,6 +2708,7 @@ export struct MuseWebHost {
             }
             this.retireStartupOverlay(StartupOverlayEvent.PAGE_END);
             this.firstLoadCompleted = true;
+            this.retireContinuityRecoveryAfterPaint();
             this.recoveryPolicy.onSuccessfulPageEnd();
             this.resetInitialRetryState();
             // Iteration 40B: the primary document finished — the one allowed
@@ -2455,6 +2761,7 @@ export struct MuseWebHost {
             appLogger.info(TAG, 'host paint epoch=' + WebEgressGate.generation().toString()
               + ' visible=' + (this.navigation.hasContent ? '1' : '0'));
             this.retireStartupOverlay(StartupOverlayEvent.FIRST_CONTENTFUL_PAINT);
+            this.retireContinuityRecoveryAfterPaint();
             if (this.startupTimeline !== null) {
               this.startupTimeline.markFcpRelative(event.firstContentfulPaintMs);
             }
@@ -2468,9 +2775,12 @@ export struct MuseWebHost {
             this.schedulePostPaintPrewarm();
           })
           .onFirstMeaningfulPaint((event: FirstMeaningfulPaint) => {
+            if (this.disposed || this.navigation.failedDocument()) { return; }
             const metric: number | undefined = event.firstMeaningfulPaintTime;
             this.perfTracker.markFirstMeaningfulPaint(metric === undefined ? -1 : metric);
             this.logPerf();
+            this.scheduleGatePresentationMark();
+            this.captureContinuityAfterMeaningfulPaint();
           })
           .onLargestContentfulPaint((event: LargestContentfulPaint) => {
             const metric: number = resolveLargestContentfulPaintMs(
@@ -2533,40 +2843,18 @@ export struct MuseWebHost {
             if (this.disposed) {
               return;
             }
-            if (!this.nativeForeground || isFilePickerActive()) {
-              this.deferredRenderRecovery = true;
-              return;
+            this.showContinuityRecovery();
+            this.deferredRenderRecovery = false;
+            if (this.reloadTimerId >= 0) {
+              clearTimeout(this.reloadTimerId);
+              this.reloadTimerId = -1;
             }
             this.recoveryPolicy.onRenderExited(RenderRecoveryPolicy.reasonFromEnum(event.renderExitReason));
             if (this.recoveryPolicy.shouldReloadNow2()) {
-              const delayMs: number = this.recoveryPolicy.getBackoffDelayMs();
+              this.renderRecoveryNotBeforeMs = Date.now() + this.recoveryPolicy.getBackoffDelayMs();
               this.recoveryPolicy.consumeReload();
-              // P2-18: rapid repeated renderer exits must never stack backoff
-              // timers. Replacing the pending timer guarantees exactly ONE
-              // performRenderReload() per granted recovery.
-              if (this.reloadTimerId >= 0) {
-                clearTimeout(this.reloadTimerId);
-                this.reloadTimerId = -1;
-              }
-              this.reloadTimerId = setTimeout(() => {
-                this.reloadTimerId = -1;
-                if (this.disposed) {
-                  return;
-                }
-                if (!this.nativeForeground || isFilePickerActive()) {
-                  this.deferredRenderRecovery = true;
-                  return;
-                }
-                // Gate may have closed during the backoff delay: never reload
-                // an external URL outside the proxy tunnel. The granted
-                // recovery is NOT lost — it replays when the gate reopens
-                // (P2-APP-12).
-                if (!this.proxyGateReady) {
-                  this.deferredRenderRecovery = true;
-                  return;
-                }
-                this.performRenderReload();
-              }, delayMs);
+              this.deferredRenderRecovery = true;
+              this.resumeDeferredRenderRecovery();
             }
           })
           .onRenderProcessNotResponding((data: RenderProcessNotRespondingData) => {
@@ -2646,6 +2934,28 @@ export struct MuseWebHost {
       .width('100%')
       .height('100%')
       .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
+      .id(this.continuityComponentId)
+
+      if (this.continuityRecovering) {
+        Stack() {
+          if (this.continuityFrame !== undefined) {
+            Image(this.continuityFrame).width('100%').height('100%').objectFit(ImageFit.Fill)
+          } else {
+            Text('正在恢复页面…').fontSize(14).fontColor(getPalette(this.isDark).textPrimary)
+          }
+          Button('重试恢复')
+            .height(32).fontSize(13)
+            .position({ right: 12, top: this.topInsetVp + 8 })
+            .onClick((): void => {
+              if (this.proxyGateReady) { this.loadGateTarget(); } else { this.onRetryProxyGate?.(); }
+            })
+        }
+        .width('100%').height('100%')
+        .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
+        .hitTestBehavior(HitTestMode.Block)
+        .accessibilityText('页面恢复中，暂不可交互')
+        .accessibilityGroup(true)
+      }
 
       // Thin top progress bar (2vp) while loading — below the status bar.
       if (this.isLoading && this.lastProgress < 100) {
@@ -2662,7 +2972,8 @@ export struct MuseWebHost {
       // until the new document paints, cover the web surface with a light
       // theme-aware spinner so the user never sees a dead white screen.
       // Hidden while the fail-closed gate overlay owns the surface.
-      if (this.proxyGateReady && (this.dispatchFailed || this.showStartupLoading())) {
+      if (this.proxyGateReady && !this.continuityRecovering &&
+        (this.dispatchFailed || this.showStartupLoading())) {
         StartupLoadingView({ dark: this.isDark, topInset: this.topInsetVp, failed: this.dispatchFailed,
           onRetry: (): void => { this.loadGateTarget(); } })
       }
@@ -2671,19 +2982,16 @@ export struct MuseWebHost {
       // completely visible and unobscured. The full-screen opaque
       // StartupLoadingView({ connecting: true }) mask must NEVER render in
       // this state — no full-screen mask at all. The only retained-mode
-      // affordance is the compact retry button when the gate carries an
-      // error. This deliberately no longer consults isWaitingForRoute():
+      // affordance is a compact retry button. This does not consult isWaitingForRoute():
       // the coordinator now keeps a live handoff PAUSED (never hard-blocked).
       if (!this.proxyGateReady && this.retainedNetworkDocument) {
-        if (this.proxyGateError.length > 0) {
           Button('网络暂停 · 重试')
             .height(36).fontSize(13).fontColor(getPalette(this.isDark).textPrimary)
             .backgroundColor(getPalette(this.isDark).bgCard)
             .margin({ top: this.topInsetVp + 8, left: 12 })
-            .accessibilityText(this.proxyGateError + '，点击重试')
+            .accessibilityText('网络暂停，点击重试')
             .onClick((): void => { this.onRetryProxyGate?.(); })
-        }
-      } else if (!this.proxyGateReady) {
+      } else if (!this.proxyGateReady && !this.continuityRecovering) {
         Column({ space: 12 }) {
           if (this.proxyGateError.length === 0) {
             StartupLoadingView({ dark: this.isDark, connecting: true,

@@ -10,7 +10,7 @@
  * missing API on an emulator/older device build must never prevent app
  * launch — the engine simply runs with its defaults.
  */
-import { AbilityStage } from '@kit.AbilityKit';
+import { AbilityConstant, AbilityStage } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { CoreServices } from '../core/CoreServices';
@@ -67,6 +67,12 @@ export function resolveBfCacheFeatureConfig(): BfCacheFeatureConfig {
 let webEngineInitialized: boolean = false;
 
 export default class MyAbilityStage extends AbilityStage {
+  onMemoryLevel(_level: AbilityConstant.MemoryLevel): void {
+    const key: string = 'muse_continuity_snapshot_evict_tick';
+    const tick: number | undefined = AppStorage.get<number>(key);
+    AppStorage.setOrCreate(key, (tick === undefined ? 0 : tick) + 1);
+  }
+
   onCreate(): void {
     // Iter 39: publish the real AbilityStage entry timestamp (AppStorage) so
     // AppCoordinator's monotonic startup timeline measures from this point.

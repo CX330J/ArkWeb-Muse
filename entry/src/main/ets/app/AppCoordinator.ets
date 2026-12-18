@@ -25,7 +25,6 @@ import { CoreServices } from '../core/CoreServices';
 import { PERSONAL_PUSH_MODE } from '../core/constants/AppConfig';
 import { PERSONAL_PROFILE, PERSONAL_TARGET } from '../core/notifications/PersonalRoute';
 import { cloudOwnsChat } from '../core/notifications/MuseTimer';
-import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { normalizePoolTargetCount } from '../proxy/core/PoolTargetPolicy';
 import { hasAutoSelectScoreWeight, normalizeAutoSelectScoreWeights } from '../proxy/core/AutoSelectScorePolicy';
 import { AutoSelectScoreWeights } from '../contracts/ProxyContracts';
@@ -227,6 +226,7 @@ import {
   clearAllBlanklessCacheSafe,
   configureBlanklessCacheCapacitySafe
 } from '../web/BlanklessLoadingPolicy';
+import { HIGH_REFRESH_REQUESTS_KEY, setHighRefreshRequests } from '../core/performance/FrameRateHelper';
 import {
   CookieJarStateMarker,
   CookieRestoreDecision,
@@ -1127,6 +1127,8 @@ export class AppCoordinator {
   /** Unsubscribe handle for the manager snapshot listener (see dispose()). */
   private proxyUnsubscribe: (() => void) | null = null;
   private pageVisible: boolean = true;
+  /** Ability lifecycle is authoritative; the page callback is UI-only. */
+  private foregroundLifecycleStarted: boolean = false;
   /**
    * Control Hub visibility (pushed by Index.ets). While false the user is
    * browsing muse.ai in ArkWeb: traffic-only ticks keep updating the internal
@@ -1185,7 +1187,8 @@ export class AppCoordinator {
   private notificationRetryTimer: number = -1;
   private notificationRetryAttempt: number = 0;
   private localReplyEpoch: number = 0;
-  private localReplyTask: number = -1;
+  private backgroundTailComplete: (() => void) | null = null;
+  private backgroundTailTimer: number = -1;
   private localReplyTick: number = -1;
   private localReplyLimit: number = -1;
   private lastLocalSubmission: number = 0;
@@ -1568,6 +1571,10 @@ export class AppCoordinator {
       const blanklessCapacityMb: number =
         configureBlanklessCacheCapacitySafe(BLANKLESS_CACHE_CAPACITY_MB);
       logger.info(TAG, 'blankless capacity=' + blanklessCapacityMb.toString() + 'mb');
+      const refreshRequests: string = prefs.getString(HIGH_REFRESH_REQUESTS_KEY, 'adaptive');
+      setHighRefreshRequests(refreshRequests === 'system-default' ? 'system-default' : 'adaptive');
+      AppStorage.setOrCreate(HIGH_REFRESH_REQUESTS_KEY,
+        refreshRequests === 'system-default' ? 'system-default' : 'adaptive');
       this.edgePillSide = prefs.getString(EDGE_PILL_SIDE, 'right') === 'left' ? 'left' : 'right';
       this.edgePillYRatio = this.clampEdgePillYRatio(
         prefs.getNumber(EDGE_PILL_Y_RATIO, 0.24));
@@ -2022,7 +2029,7 @@ export class AppCoordinator {
     }
   }
 
-  /** Only a running tunnel or an actual download owns the transfer task. */
+  /** DATA_TRANSFER is reserved for a real, backgrounded user download. */
   private syncBackgroundKeeper(state: ProxyRuntimeState, releaseOnly: boolean = false): void {
     if (this.disposed) {
       return;
@@ -2031,19 +2038,15 @@ export class AppCoordinator {
     if (context === null) {
       return;
     }
-    if (state === ProxyRuntimeState.RUNNING || this.downloadState.isDownloading) {
-      if (releaseOnly) { return; }
+    if (!releaseOnly && !this.pageVisible && this.downloadState.isDownloading) {
       BackgroundKeeper.acquire(context).catch((): void => {
         CoreServices.logger.warn(TAG, 'background transfer acquisition failed');
       });
       return;
     }
-    if (releaseOnly || !this.pageVisible || state === ProxyRuntimeState.IDLE ||
-      (state === ProxyRuntimeState.ERROR && !this.proxySnapshot.networkTransitionPending)) {
-      BackgroundKeeper.release(context).catch((): void => {
-        CoreServices.logger.warn(TAG, 'background transfer release failed');
-      });
-    }
+    BackgroundKeeper.release(context).catch((): void => {
+      CoreServices.logger.warn(TAG, 'background transfer release failed');
+    });
   }
 
   private withActiveSubscription(snap: ProxySnapshot): ProxySnapshot {
@@ -2542,6 +2545,7 @@ export class AppCoordinator {
       }
     }
     this.proxyGateReady = view.ready;
+    this.proxyManager.recordGateState?.(view.ready);
     this.proxyGateStatusText = view.statusText;
     // P2-APP-9: the runtime error may embed a subscription URL / secret token;
     // redact it before it reaches the overlay text (and any toast).
@@ -3158,6 +3162,10 @@ export class AppCoordinator {
    * leaves a dirty marker, so the next cold start performs the full restore.
    */
   private async beginCookieJarTransition(reason: string): Promise<void> {
+    this.cancelBackgroundTail();
+    const snapshotTick: number | undefined = AppStorage.get<number>('muse_continuity_snapshot_evict_tick');
+    AppStorage.setOrCreate('muse_continuity_snapshot_evict_tick',
+      (snapshotTick === undefined ? 0 : snapshotTick) + 1);
     this.cookieJarEpoch = this.cookieJarEpoch > 0 ? this.cookieJarEpoch + 1 : 1;
     this.cookieJarCleanCommitted = false;
     this.cookieJarRestoreHealthy = false;
@@ -6367,6 +6375,7 @@ export class AppCoordinator {
     if (!this.pageVisible) {
       return false;
     }
+    if (this.foregroundLifecycleStarted) { return true; }
     const stored: boolean | undefined = AppStorage.get<boolean>(APP_FOREGROUND_KEY);
     // Before EntryAbility.onForeground publishes, trust page visibility.
     return stored === undefined ? true : stored;
@@ -6405,11 +6414,65 @@ export class AppCoordinator {
     if (this.localReplyLimit >= 0) { clearTimeout(this.localReplyLimit); }
     this.localReplyTick = -1;
     this.localReplyLimit = -1;
-    const id = this.localReplyTask;
-    this.localReplyTask = -1;
-    if (id >= 0) {
-      try { backgroundTaskManager.cancelSuspendDelay(id); } catch (e) {}
+    this.checkBackgroundTailCompletion();
+  }
+
+  /** UIAbility is the sole lifecycle owner; page callbacks only update UI. */
+  onAbilityForeground(): void {
+    if (this.disposed || (this.foregroundLifecycleStarted && this.pageVisible)) {
+      return;
     }
+    this.onPageShow();
+  }
+
+  /** Start only the bounded local-reply tail before the Ability hides. */
+  onAbilityBackground(): void {
+    if (this.disposed || (this.foregroundLifecycleStarted && !this.pageVisible)) {
+      return;
+    }
+    this.onPageHide();
+  }
+
+  private hasPendingLocalReply(): boolean {
+    return PERSONAL_PUSH_MODE && !this.disposed && !this.switching &&
+      !this.activeProfile.isIncognito && this.controller !== null &&
+      !cloudOwnsChat(this.activeProfile.id) && Date.now() - this.lastLocalSubmission <= 120000 &&
+      isMuseOrigin(this.currentUrl) &&
+      this.conversationReplies.awaiting(this.activeProfile.id).length > 0;
+  }
+
+  hasPendingBackgroundTail(): boolean {
+    return !this.disposed && !this.switching && !this.isAppForeground() &&
+      (this.hasPendingLocalReply() || this.filterSaving || this.chainSaving ||
+        this.autoScheduleSaving || this.automationDraft !== null || !this.lifecycleQueue.isIdle() ||
+        (this.proxySnapshot.networkTransitionPending === true && this.proxyManager.isBusy()));
+  }
+
+  startBackgroundTail(onComplete: () => void): void {
+    this.backgroundTailComplete = onComplete;
+    if (!this.hasPendingBackgroundTail()) { this.cancelBackgroundTail(); return; }
+    this.waitForLocalReply();
+    this.checkBackgroundTailCompletion();
+  }
+
+  private checkBackgroundTailCompletion(): void {
+    if (this.backgroundTailComplete === null) { return; }
+    if (this.backgroundTailTimer >= 0) { clearTimeout(this.backgroundTailTimer); }
+    this.backgroundTailTimer = -1;
+    if (!this.hasPendingBackgroundTail()) { this.cancelBackgroundTail(); return; }
+    this.backgroundTailTimer = setTimeout((): void => {
+      this.backgroundTailTimer = -1;
+      this.checkBackgroundTailCompletion();
+    }, 200);
+  }
+
+  cancelBackgroundTail(): void {
+    const complete: (() => void) | null = this.backgroundTailComplete;
+    this.backgroundTailComplete = null;
+    if (this.backgroundTailTimer >= 0) { clearTimeout(this.backgroundTailTimer); }
+    this.backgroundTailTimer = -1;
+    this.finishLocalReply();
+    complete?.();
   }
 
   // Give only a freshly submitted reply a bounded chance to finish in the live WebView.
@@ -6417,18 +6480,17 @@ export class AppCoordinator {
   private waitForLocalReply(): void {
     const profile = this.activeProfile.id;
     const host = this.controller;
-    if (!PERSONAL_PUSH_MODE || this.localReplyLimit >= 0 || this.isAppForeground() ||
-      this.disposed || this.switching || this.activeProfile.isIncognito || !host ||
-      cloudOwnsChat(profile) || Date.now() - this.lastLocalSubmission > 120000 ||
-      !isMuseOrigin(this.currentUrl) || this.conversationReplies.awaiting(profile).length === 0) { return; }
+    if (this.localReplyLimit >= 0 || this.isAppForeground() || !host ||
+      !this.hasPendingLocalReply()) { return; }
     const epoch = ++this.localReplyEpoch;
     const mount = this.webMountKey;
     const stop = (): void => { if (epoch === this.localReplyEpoch) { this.finishLocalReply(); } };
-    try {
-      this.localReplyTask = backgroundTaskManager.requestSuspendDelay('等待本次 Muse 回复并显示本地通知', stop).requestId;
-    } catch (err) { this.localReplyTask = -1; }
     this.localReplyLimit = setTimeout(stop, 30000);
-    CoreServices.logger.info(TAG, 'local wait granted=' + (this.localReplyTask >= 0 ? '1' : '0'));
+    this.pollLocalReply(epoch, profile, host, mount, stop);
+  }
+
+  private pollLocalReply(epoch: number, profile: string, host: webview.WebviewController,
+    mount: string, stop: () => void): void {
     let count: number = 0;
     const check = (): void => {
       if (epoch !== this.localReplyEpoch) { return; }
@@ -6589,7 +6651,6 @@ export class AppCoordinator {
     if (payload.replyPending) {
       this.lastLocalSubmission = Date.now();
       this.conversationReplies.submitted(payload.profileId, payload.sessionId, payload.eventId, Date.now());
-      if (!this.isAppForeground()) { this.waitForLocalReply(); }
       CoreServices.logger.info(TAG, 'reply lifecycle submitted pending=' +
         this.conversationReplies.awaiting(payload.profileId).length.toString());
       return;
@@ -7149,7 +7210,7 @@ export class AppCoordinator {
   }
 
   /**
-   * A real file transfer is the only non-proxy reason to hold DATA_TRANSFER:
+   * A real file transfer is the only reason to hold DATA_TRANSFER:
    * acquire when it starts while backgrounded, release once it finishes.
    */
   private syncDownloadKeeper(downloading: boolean): void {
@@ -7160,7 +7221,7 @@ export class AppCoordinator {
     }
   }
 
-  /** Release the keeper when neither the proxy nor a download needs it. */
+  /** Release the keeper after transfer completion or foreground return. */
   private releaseKeeperIfIdle(): void {
     this.syncBackgroundKeeper(this.proxySnapshot.state, true);
   }
@@ -7407,7 +7468,9 @@ export class AppCoordinator {
 
   onPageShow(): void {
     if (this.disposed) { return; }
-    this.finishLocalReply();
+    if (this.foregroundLifecycleStarted && this.pageVisible) { return; }
+    this.foregroundLifecycleStarted = true;
+    this.cancelBackgroundTail();
     const repeated: boolean = this.pageVisible && this.lastNetworkResumeAt > 0 && Date.now() - this.lastNetworkResumeAt < 500;
     this.pageVisible = true;
     if (this.initialized) { this.proxyManager.reconcileNetwork(); }
@@ -7425,8 +7488,7 @@ export class AppCoordinator {
     this.rearmDeferredSilentUpdateCheck();
     // Resume the 5 s live traffic poll only while the kernel is running.
     this.syncTrafficRefresh(this.proxySnapshot.state);
-    // A DATA_TRANSFER task acquired in onPageHide() is only still legitimate
-    // for a running proxy or an in-flight download.
+    // A foreground Ability no longer owns a background download lease.
     this.releaseKeeperIfIdle();
     // Opening the main chat does not read a side chat.
     this.markVisibleConversationRead();
@@ -7477,6 +7539,8 @@ export class AppCoordinator {
 
   onPageHide(): void {
     if (this.disposed) { return; }
+    if (this.foregroundLifecycleStarted && !this.pageVisible) { return; }
+    this.foregroundLifecycleStarted = true;
     this.pageVisible = false;
     this.cancelBatchScan?.();
     this.cancelSmartScreening?.(true);
@@ -7485,7 +7549,6 @@ export class AppCoordinator {
       this.updateCheckDeferredDelayMs = this.updateCheckTimerDelayMs;
     }
     this.clearUpdateCheckTimer();
-    this.waitForLocalReply();
     this.notificationReadGeneration++;
     this.notificationRetryAttempt = 0;
     this.flushPendingReplies();
@@ -7586,7 +7649,7 @@ export class AppCoordinator {
    * that keep publishing into a dead coordinator.
    */
   dispose(): void {
-    this.finishLocalReply();
+    this.cancelBackgroundTail();
     if (this.disposed) { return; }
     if (this.notificationRetryTimer >= 0) { clearTimeout(this.notificationRetryTimer); }
     this.notificationRetryTimer = -1;

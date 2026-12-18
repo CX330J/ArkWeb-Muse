@@ -158,7 +158,6 @@ struct Index {
 
   onPageShow(): void {
     this.handoffToast.setVisible(true);
-    this.coordinator.onPageShow();
     // Deferred permission UX: the system dialog is only legal after the UI
     // has loaded, so the first page show is the earliest safe point.
     this.coordinator.ensureNotificationPermissionOnFirstShow();
@@ -166,7 +165,6 @@ struct Index {
 
   onPageHide(): void {
     this.handoffToast.setVisible(false);
-    this.coordinator.onPageHide();
   }
 
   private dismissCapsuleSettings(): boolean {

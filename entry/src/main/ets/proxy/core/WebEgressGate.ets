@@ -109,12 +109,13 @@ export class WebEgressGate {
       WebEgressGate.epoch++;
     }
     WebEgressGate.waiting = false;
-    if (WebEgressGate.port > 0) {
-      mihomoNative.webEgressBlock();
-      if (WebEgressGate.lastOpenedPort >= 0) {
-        appLogger.info('WebEgressGate', 'transport blocked');
-        WebEgressGate.lastOpenedPort = -1;
-      }
+    // Native may already own sockets even if ArkTS has not learned its port.
+    // Always close it; clear the local projection even when native throws.
+    const wasOpen: boolean = WebEgressGate.lastOpenedPort >= 0;
+    WebEgressGate.lastOpenedPort = -1;
+    mihomoNative.webEgressBlock();
+    if (wasOpen) {
+      appLogger.info('WebEgressGate', 'transport blocked');
     }
   }
 

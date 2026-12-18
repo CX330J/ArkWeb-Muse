@@ -1,25 +1,22 @@
 /**
  * BackgroundKeeper.ets — DATA_TRANSFER continuous (long-running) task keeper.
  *
- * Problem it solves: after the app goes to background the system may freeze
- * the process and tear down the local kernel's 127.0.0.1 listener; coming
- * back to foreground then shows "connected but no traffic". A DATA_TRANSFER
- * continuous task keeps CPU quota and the listener alive while backgrounded.
+ * Gives an actual user download a sanctioned, best-effort background task.
+ * The OS may still revoke the task or terminate the process under pressure.
  *
  * SCOPE (Phase A notification hardening): this keeper is ONLY legitimate for
- *   - a RUNNING app-scoped proxy tunnel (real network data transfer), or
- *   - an in-flight file download.
- * It must NEVER be acquired for idle chat pages just to keep WebSocket
- * notifications alive: DATA_TRANSFER requires real transfer progress and the
- * system cancels tasks that misuse it. AppCoordinator enforces this rule.
+ *   - an in-flight, user-visible file download while the Ability is hidden.
+ * It must NEVER be acquired for an idle proxy tunnel or chat page just to
+ * retain a process or keep WebSocket notifications alive. AppCoordinator
+ * arbitrates this based on the actual download state.
  *
  * Required engineering config (both present in module.json5, verified):
  *  - ohos.permission.KEEP_BACKGROUND_RUNNING in requestPermissions
  *  - abilities[].backgroundModes: ["dataTransfer"]
  *
- * DATA_TRANSFER progress constraint (API 26 SDK note): a DATA_TRANSFER task
- * that is not updated for over 10 minutes is canceled by the system. This
- * keeper renews via updateBackgroundRunning every 4 minutes as a heartbeat.
+ * DATA_TRANSFER progress constraint (API 26 SDK note): the task is best
+ * effort and is held only while a real user-visible download is active.
+ * Renewal does not claim that an idle proxy tunnel is transfer progress.
  *
  * API surface verified against the API 26 SDK d.ts:
  *  - startBackgroundRunning(context, bgMode: BackgroundMode, wantAgent): Promise<void>
@@ -42,7 +39,7 @@ export interface KeepResult {
 }
 
 const REQUEST_CODE: number = 0x2001;
-/** Renewal interval: system revokes after 10min without update; 4min is safe. */
+/** Mode maintenance interval while the coordinator still owns a real transfer. */
 const RENEW_INTERVAL_MS: number = 4 * 60 * 1000;
 /** backgroundModes string used by module.json5 and updateBackgroundRunning. */
 const DATA_TRANSFER_MODE: string = 'dataTransfer';
@@ -283,7 +280,8 @@ export class BackgroundKeeper {
   }
 
   /**
-   * Periodic renewal so DATA_TRANSFER is not revoked for "no progress".
+   * Periodic mode maintenance while a genuine transfer remains active.
+   * This API does not report bytes or substitute for real transfer progress.
    * On update failure, ask the system whether OUR task still exists:
    *  - gone  -> clear active, wait for the next acquire;
    *  - alive -> keep renewing (avoids "task exists but we think it doesn't",

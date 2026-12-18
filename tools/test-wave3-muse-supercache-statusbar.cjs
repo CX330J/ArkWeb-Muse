@@ -1,0 +1,509 @@
+'use strict';
+
+// Execute shipped methods with deterministic OS, compositor, native and clock boundaries.
+// These checks do not claim handset Present cadence, Web snapshot support or background residence.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const ts = require(process.env.TYPESCRIPT_MODULE ||
+  'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
+const root = path.resolve(__dirname, '../entry/src/main/ets');
+const read = file => fs.readFileSync(path.join(root, file + '.ets'), 'utf8');
+const abilitySource = read('entryability/EntryAbility');
+const hostSource = read('web/MuseWebHost');
+const coordinatorSource = read('app/AppCoordinator');
+const noop = () => {};
+const logger = { info: noop, warn: noop, error: noop, errorObject: noop };
+const ticks = async () => { for (let index = 0; index < 16; index++) await Promise.resolve(); };
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+function method(source, name) {
+  const match = source.match(new RegExp('^  (?:private )?(?:async )?' + name + '\\(', 'm'));
+  assert.ok(match, name + ' exists');
+  const ast = ts.createSourceFile('Fixture.ts', 'class Fixture {\n' + source.slice(match.index),
+    ts.ScriptTarget.Latest, true);
+  return ast.statements[0].members[0].getText(ast);
+}
+function compile(text, bindings = {}) {
+  const sandbox = { exports: {}, console, setTimeout, clearTimeout, ...bindings };
+  vm.runInNewContext(ts.transpileModule(text, { compilerOptions: {
+    target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS
+  } }).outputText, sandbox);
+  return sandbox;
+}
+function harness(source, names, bindings) {
+  return compile('class Fixture {\n' + names.map(name => method(source, name)).join('\n') +
+    '\n} exports.Fixture=Fixture;', bindings).exports.Fixture;
+}
+function timerHost() {
+  let sequence = 0;
+  const timers = new Map();
+  return { timers, setTimeout(callback, delay) {
+    timers.set(++sequence, { callback, delay }); return sequence;
+  }, clearTimeout(id) { timers.delete(id); } };
+}
+let passed = 0;
+async function test(name, body) {
+  await body(); passed++; console.log('PASS ' + name);
+}
+
+const lifecycle = compile(read('web/WebLifecycle'), {
+  require: () => ({ webview: {} })
+}).exports;
+const blanklessSdk = { setBlanklessLoadingCacheCapacity: value => value };
+const blankless = compile(read('web/BlanklessLoadingPolicy'), {
+  require: name => name === '@kit.ArkWeb' ? { webview: { WebviewController: blanklessSdk } } : {},
+  SuppressWarnings: () => noop, SuppressWarningsType: { SYSCAP: 0 }
+}).exports;
+
+function abilityFixture() {
+  const time = timerHost(), storage = new Map(), events = [], requests = [], canceled = [];
+  const quota = { remainingQuota: 20000, transientTasks: [] };
+  const api = { getTransientTaskInfo: async () => quota,
+    requestSuspendDelay(reason, callback) {
+      requests.push({ reason, callback }); return { requestId: requests.length, actualDelayTime: 10000 };
+    },
+    getRemainingDelayTime: async () => 8000,
+    cancelSuspendDelay: id => canceled.push(id) };
+  const coordinator = { pending: true,
+    onAbilityForeground() { events.push('coordinator-foreground'); },
+    onAbilityBackground() { events.push('coordinator-background'); },
+    hasPendingBackgroundTail() { return this.pending; },
+    startBackgroundTail(complete) { events.push('tail-start'); this.complete = complete; },
+    cancelBackgroundTail() { events.push('tail-cancel'); } };
+  const Fixture = harness(abilitySource, ['onConfigurationUpdate', 'applyDarkModeChrome',
+    'applySystemBarProperties', 'reapplyForegroundStatusBar', 'onForeground', 'onBackground',
+    'cancelBackgroundTailDelay', 'requestBackgroundTailDelay'], {
+    ...time, TAG: 'fixture', appLogger: logger,
+    ConfigurationConstant: { ColorMode: { COLOR_MODE_DARK: 0, COLOR_MODE_LIGHT: 1 } },
+    IS_DARK_MODE: 'dark', APP_FOREGROUND_KEY: 'foreground', PERSONAL_PUSH_MODE: false,
+    canIUse: () => true, deviceInfo: { deviceType: 'phone' },
+    AppCoordinator: { acquireShared: () => coordinator },
+    AppStorage: { get: key => storage.get(key),
+      setOrCreate(key, value) { events.push('storage-' + key + '-' + value); storage.set(key, value); } },
+    backgroundTaskManager: api
+  });
+  const value = Object.assign(new Fixture(), { mainWindow: null, contentLoaded: true,
+    chromeIsDark: false, chromeSurfaceReady: true, systemBarEpoch: 0, systemBarUpdate: Promise.resolve(),
+    abilityVisible: true, transientEpoch: 0, transientRequestId: -1, transientTimer: -1,
+    context: { config: { colorMode: 0 } }, publishedImeHeightVp: 0 });
+  return { value, storage, events, api, requests, canceled, quota, coordinator, ...time };
+}
+
+function hostFixture() {
+  const time = timerHost(), frames = [], captures = [], activity = [], scripts = [];
+  const Fixture = harness(hostSource, ['releaseContinuityFrame', 'cancelContinuityCapture',
+    'clearContinuitySnapshot', 'trackContinuityRoute', 'showContinuityRecovery',
+    'retireContinuityRecoveryAfterPaint',
+    'captureContinuityAfterMeaningfulPaint', 'syncWebActivity', 'syncNotificationForeground'], {
+    ...lifecycle, ...time, normalizeMuseRoute: blankless.normalizeMuseRoute,
+    TAG: 'fixture', appLogger: logger,
+    MUSE_BACKGROUND_WEB_MODE_INACTIVE: 'inactive', isFilePickerActive: () => false,
+    buildNotificationForegroundScript: value => 'foreground=' + value,
+    ContinuityFrameCallback: class { constructor(task) { this.task = task; } }
+  });
+  const value = Object.assign(new Fixture(), {
+    disposed: false, nativeForeground: true, proxyGateReady: true, frameBoostSurfaceVisible: true,
+    profileId: 'p1', isIncognito: false, continuityRoute: '', continuityRouteIdentity: '',
+    continuityRouteEpoch: 0, continuityCaptureEpoch: 0, continuityCapturePending: false,
+    continuityCaptureTimer: -1, continuityComponentId: 'fixture-web', continuityFrame: undefined,
+    continuityScope: { profileId: '', routeEpoch: -1, capturedAtMs: 0 }, continuityRecovering: false,
+    continuityRecoveryPainted: false,
+    webMarkedInactive: false, backgroundWebMode: 'active-retained', notificationForegroundPending: true,
+    navigation: { hasContent: true, failedDocument: () => false }, canTouchController: () => true,
+    controller: { onActive() { activity.push('active'); }, onInactive() { activity.push('inactive'); },
+      runJavaScript(script) { scripts.push(script); return Promise.resolve(''); } },
+    getUIContext: () => ({ postFrameCallback(callback) { frames.push(callback.task); },
+      getComponentSnapshot: () => ({ get(id, options) {
+        assert.equal(id, 'fixture-web'); assert.equal(options.scale, 0.5);
+        const pending = deferred(); captures.push(pending); return pending.promise;
+      } }) })
+  });
+  value.trackContinuityRoute('https://muse.ai/thread/a');
+  return { value, activity, scripts, frames, captures, ...time,
+    frame() { assert.ok(frames.length > 0); frames.shift()(); } };
+}
+function pixelMap(width = 500, height = 1000) {
+  return { releases: 0, getImageInfoSync: () => ({ size: { width, height } }),
+    async release() { this.releases++; } };
+}
+
+function recoveryFixture() {
+  const time = timerHost();
+  let now = 1000, gateOpen = true, picker = false, reloads = 0;
+  const start = hostSource.indexOf('.onRenderExited(');
+  const end = hostSource.indexOf('.onRenderProcessNotResponding(', start);
+  assert.ok(start > 0 && end > start);
+  const ast = ts.createSourceFile('Exit.ts', 'host' + hostSource.slice(start, end),
+    ts.ScriptTarget.Latest, true);
+  const callback = ast.statements[0].expression.arguments[0].getText(ast);
+  const Fixture = compile('class Fixture {\nonRenderExit = ' + callback + ';\n' +
+    ['resumeDeferredRenderRecovery', 'onNativeForegroundChanged', 'onWebSurfaceVisibilityChanged']
+      .map(name => method(hostSource, name)).join('\n') + '\n} exports.Fixture=Fixture;', {
+    ...time, Date: { now: () => now }, RenderRecoveryPolicy: lifecycle.RenderRecoveryPolicy,
+    WebEgressGate: { isOpen: () => gateOpen }, isFilePickerActive: () => picker
+  }).exports.Fixture;
+  const value = Object.assign(new Fixture(), {
+    disposed: false, nativeForeground: false, frameBoostSurfaceVisible: true, proxyGateReady: true,
+    reloadTimerId: -1, deferredRenderRecovery: false, renderRecoveryNotBeforeMs: 0,
+    recoveryPolicy: new lifecycle.RenderRecoveryPolicy(), canTouchController: () => true,
+    showContinuityRecovery: noop, performRenderReload() { reloads++; },
+    stopFrameRateBoost: noop, cancelContinuityCapture: noop, clearInitialRetryTimer: noop,
+    resumeInitialRetry: noop, syncWebActivity: noop, syncNotificationForeground: noop,
+    scheduleGatePresentationMark: noop
+  });
+  return { value, ...time, get reloads() { return reloads; },
+    gate(open) { gateOpen = open; }, picker(active) { picker = active; },
+    fire() {
+      assert.equal(time.timers.size, 1);
+      const [id, timer] = [...time.timers][0]; time.timers.delete(id);
+      now += timer.delay; timer.callback();
+    } };
+}
+
+(async () => {
+  await test('configuration ink follows the incoming mode while context.config is stale', async () => {
+    const f = abilityFixture(), inks = [], surfaces = [], first = deferred();
+    let running = 0, peak = 0;
+    const win = { setWindowBackgroundColor: color => surfaces.push(color),
+      async setWindowSystemBarProperties(properties) {
+        peak = Math.max(peak, ++running); inks.push(properties.statusBarContentColor);
+        if (inks.length === 1) await first.promise;
+        running--;
+      } };
+    f.value.mainWindow = win;
+    f.value.onConfigurationUpdate({ colorMode: 0 }); await ticks();
+    f.value.onConfigurationUpdate({ colorMode: 0 });
+    f.value.onConfigurationUpdate({ colorMode: 1 });
+    f.value.onConfigurationUpdate({ colorMode: -1, fontSizeScale: 1.2 });
+    f.value.onConfigurationUpdate({ screenDensity: 480 });
+    assert.deepEqual(inks, ['#FFFFFF']);
+    first.resolve(); await f.value.systemBarUpdate;
+    assert.deepEqual(inks, ['#FFFFFF', '#000000']);
+    assert.equal(peak, 1, 'system bar promises never overlap');
+    assert.equal(f.storage.get('dark'), false);
+    assert.equal(surfaces.at(-1), '#FFFFFF');
+  });
+  await test('rejected chrome updates do not poison the queue or target a replaced window', async () => {
+    const f = abilityFixture(); let calls = 0;
+    const win = { setWindowBackgroundColor: noop,
+      setWindowSystemBarProperties() { calls++; return Promise.reject(Error('fixture')); } };
+    f.value.mainWindow = win;
+    f.value.onConfigurationUpdate({ colorMode: 0 }); await f.value.systemBarUpdate;
+    f.value.onConfigurationUpdate({ colorMode: 1 }); await f.value.systemBarUpdate;
+    assert.equal(calls, 2);
+    f.value.applySystemBarProperties(win, false); f.value.mainWindow = {};
+    await f.value.systemBarUpdate; assert.equal(calls, 2);
+  });
+  await test('ordinary foreground only reapplies ink and reconciles before publishing visibility', async () => {
+    const f = abilityFixture(); let inks = 0;
+    const win = { setWindowSystemBarProperties: async () => { inks++; } };
+    f.value.mainWindow = f.value.chromeWindow = win;
+    f.value.applyWindowChrome = () => assert.fail('redundant fullscreen/decor/enable IPC');
+    f.value.onForeground(); await f.value.systemBarUpdate;
+    assert.equal(inks, 1);
+    assert.ok(f.events.indexOf('coordinator-foreground') < f.events.indexOf('storage-foreground-true'));
+    const index = read('pages/Index');
+    assert.doesNotMatch(index, /this\.coordinator\.onPage(?:Show|Hide)\(\)/);
+  });
+  for (const denied of ['no-tail', 'quota', 'existing']) {
+    await test('transient task refuses ' + denied + ' before requesting suspend delay', async () => {
+      const f = abilityFixture();
+      if (denied === 'no-tail') f.coordinator.pending = false;
+      if (denied === 'quota') f.quota.remainingQuota = 0;
+      if (denied === 'existing') f.quota.transientTasks = [{ requestId: 99 }];
+      f.value.onBackground(); await ticks(); assert.equal(f.requests.length, 0);
+    });
+  }
+  await test('background tail uses the smallest grant and cancels once on completion', async () => {
+    const f = abilityFixture(); f.value.onBackground(); await ticks();
+    assert.equal(f.requests.length, 1);
+    assert.equal([...f.timers.values()][0].delay, 8000);
+    assert.ok(f.events.indexOf('coordinator-background') < f.events.indexOf('tail-start'));
+    f.value.onBackground(); await ticks(); assert.equal(f.requests.length, 1, 'duplicate hide cannot extend quota');
+    f.coordinator.complete(); f.coordinator.complete();
+    assert.deepEqual(f.canceled, [1]); assert.equal(f.timers.size, 0);
+  });
+  await test('foreground invalidates quota queries and promptly cancels a granted pending-time query', async () => {
+    for (const boundary of ['quota', 'remaining']) {
+      const f = abilityFixture(), pending = deferred();
+      if (boundary === 'quota') f.api.getTransientTaskInfo = () => pending.promise;
+      else f.api.getRemainingDelayTime = () => pending.promise;
+      f.value.onBackground(); await ticks(); f.value.onForeground();
+      pending.resolve(boundary === 'quota' ? f.quota : 5000); await ticks();
+      assert.equal(f.requests.length, boundary === 'quota' ? 0 : 1);
+      assert.deepEqual(f.canceled, boundary === 'quota' ? [] : [1]);
+      assert.equal(f.events.includes('tail-start'), false);
+    }
+  });
+  await test('timeout and denied remaining time cancel without renewing or starting work', async () => {
+    const f = abilityFixture(); f.value.onBackground(); await ticks();
+    f.requests[0].callback(); f.requests[0].callback();
+    assert.deepEqual(f.canceled, [1]); assert.equal(f.timers.size, 0);
+    const denied = abilityFixture(); denied.api.getRemainingDelayTime = async () => 0;
+    denied.value.onBackground(); await ticks(); assert.deepEqual(denied.canceled, [1]);
+    assert.equal(denied.events.includes('tail-start'), false);
+  });
+  await test('tail eligibility follows accepted draft flushes and handoff work, then releases on completion', () => {
+    const time = timerHost(); let complete = 0, queueIdle = true, busy = false;
+    const Fixture = harness(coordinatorSource, ['hasPendingBackgroundTail', 'startBackgroundTail',
+      'checkBackgroundTailCompletion', 'cancelBackgroundTail'], time);
+    const value = Object.assign(new Fixture(), {
+      disposed: false, switching: false, filterSaving: false, chainSaving: false,
+      autoScheduleSaving: false, automationDraft: null, backgroundTailComplete: null,
+      backgroundTailTimer: -1, isAppForeground: () => false, hasPendingLocalReply: () => false,
+      lifecycleQueue: { isIdle: () => queueIdle }, proxySnapshot: { networkTransitionPending: false },
+      proxyManager: { isBusy: () => busy }, waitForLocalReply: noop, finishLocalReply: noop
+    });
+    assert.equal(value.hasPendingBackgroundTail(), false, 'an idle running proxy is insufficient');
+    for (const field of ['filterSaving', 'chainSaving', 'autoScheduleSaving', 'automationDraft']) {
+      value[field] = field === 'automationDraft' ? {} : true;
+      assert.equal(value.hasPendingBackgroundTail(), true, field);
+      value[field] = field === 'automationDraft' ? null : false;
+    }
+    queueIdle = false; assert.equal(value.hasPendingBackgroundTail(), true); queueIdle = true;
+    value.proxySnapshot.networkTransitionPending = true;
+    assert.equal(value.hasPendingBackgroundTail(), false, 'an idle handoff cannot request time');
+    busy = true; assert.equal(value.hasPendingBackgroundTail(), true); busy = false;
+    value.filterSaving = true; value.startBackgroundTail(() => complete++);
+    assert.equal(time.timers.size, 1);
+    value.filterSaving = false;
+    const [id, timer] = [...time.timers][0]; time.timers.delete(id); timer.callback();
+    assert.equal(complete, 1); assert.equal(time.timers.size, 0);
+    value.cancelBackgroundTail(); assert.equal(complete, 1);
+  });
+  await test('background notification state is deferred; both A/B paths are tracked and idempotent', async () => {
+    const f = hostFixture(); f.value.nativeForeground = false;
+    f.value.syncWebActivity(); f.value.syncNotificationForeground(); assert.equal(f.scripts.length, 0);
+    assert.deepEqual(f.activity, [], 'default preserves the active-retained baseline');
+    f.value.backgroundWebMode = 'unknown'; f.value.syncWebActivity();
+    assert.deepEqual(f.activity, [], 'unknown A/B values preserve the baseline');
+    f.value.backgroundWebMode = 'inactive';
+    f.value.syncWebActivity(); f.value.syncWebActivity(); assert.deepEqual(f.activity, ['inactive']);
+    f.value.nativeForeground = true;
+    f.value.syncWebActivity(); f.value.syncWebActivity();
+    f.value.syncNotificationForeground(); f.value.syncNotificationForeground(); await ticks();
+    assert.deepEqual(f.activity, ['inactive', 'active']);
+    assert.deepEqual(f.scripts, ['foreground=true']);
+  });
+  await test('hidden renderer exit resumes on foreground even when the gate never changes', () => {
+    const f = recoveryFixture();
+    f.value.onRenderExit({ renderExitReason: 2 });
+    assert.equal(f.timers.size, 0); assert.equal(f.value.deferredRenderRecovery, true);
+    f.value.nativeForeground = true; f.value.onNativeForegroundChanged();
+    f.value.onNativeForegroundChanged(); assert.equal(f.timers.size, 1);
+    f.fire(); assert.equal(f.reloads, 1); assert.equal(f.value.deferredRenderRecovery, false);
+    f.value.onNativeForegroundChanged(); assert.equal(f.timers.size, 0);
+  });
+  await test('renderer recovery rechecks gate, picker and visibility and never reloads in background', () => {
+    const f = recoveryFixture(); f.value.nativeForeground = true;
+    f.value.onRenderExit({ renderExitReason: 2 });
+    f.gate(false); f.fire(); assert.equal(f.reloads, 0);
+    assert.equal(f.value.deferredRenderRecovery, true);
+    f.gate(true); f.picker(true); f.value.resumeDeferredRenderRecovery();
+    assert.equal(f.timers.size, 0);
+    f.picker(false); f.value.frameBoostSurfaceVisible = false;
+    f.value.resumeDeferredRenderRecovery(); assert.equal(f.timers.size, 0);
+    f.value.onWebSurfaceVisibilityChanged(true, 0.5); assert.equal(f.timers.size, 1);
+    f.value.nativeForeground = false; f.value.onNativeForegroundChanged();
+    assert.equal(f.timers.size, 0); assert.equal(f.reloads, 0);
+    f.value.nativeForeground = true; f.value.onNativeForegroundChanged(); f.fire();
+    assert.equal(f.reloads, 1);
+  });
+  await test('repeated renderer exits replace pending work and stop at the existing crash cap', () => {
+    const f = recoveryFixture(); f.value.nativeForeground = true;
+    for (let index = 0; index < lifecycle.MAX_CRASH_RELOADS; index++) {
+      f.value.onRenderExit({ renderExitReason: 2 });
+      assert.equal(f.timers.size, 1);
+    }
+    f.value.onRenderExit({ renderExitReason: 2 });
+    assert.equal(f.timers.size, 0); assert.equal(f.value.deferredRenderRecovery, false);
+    f.value.onNativeForegroundChanged(); assert.equal(f.timers.size, 0);
+    assert.equal(f.reloads, 0);
+  });
+  await test('foreground post-FMP captures once and retains only bounded in-memory pixels', async () => {
+    const f = hostFixture(), frame = pixelMap();
+    f.value.captureContinuityAfterMeaningfulPaint();
+    assert.equal(f.captures.length, 0, 'capture waits for the native frame boundary');
+    f.frame(); f.captures[0].resolve(frame); await ticks();
+    assert.equal(f.value.continuityFrame, frame); assert.equal(f.timers.size, 0);
+    f.value.showContinuityRecovery(); assert.equal(f.value.continuityRecovering, true);
+    assert.equal(f.value.continuityFrame, frame);
+    f.value.captureContinuityAfterMeaningfulPaint();
+    assert.equal(f.value.continuityRecovering, true, 'FMP callback alone does not uncover an unpresented frame');
+    f.frame(); assert.equal(f.value.continuityRecovering, false); assert.equal(frame.releases, 1);
+    f.captures[1].resolve(pixelMap()); await ticks(); f.value.clearContinuitySnapshot();
+  });
+  await test('memory pressure leaves a neutral recovery cover and FCP/End can retire it without capturing', () => {
+    const f = hostFixture(), old = pixelMap();
+    f.value.continuityFrame = old;
+    f.value.continuityScope = { profileId: 'p1', routeEpoch: f.value.continuityRouteEpoch,
+      capturedAtMs: Date.now() };
+    f.value.showContinuityRecovery(); f.value.clearContinuitySnapshot();
+    assert.equal(old.releases, 1); assert.equal(f.value.continuityFrame, undefined);
+    assert.equal(f.value.continuityRecovering, true, 'eviction cannot expose a dead Web surface');
+    f.value.retireContinuityRecoveryAfterPaint();
+    assert.equal(f.value.continuityRecovering, true);
+    f.frame(); assert.equal(f.value.continuityRecovering, false); assert.equal(f.captures.length, 0);
+  });
+  await test('a recovery painted while hidden waits for a foreground frame and rejects route races', () => {
+    const f = hostFixture(); f.value.showContinuityRecovery(); f.value.nativeForeground = false;
+    f.value.retireContinuityRecoveryAfterPaint();
+    assert.equal(f.value.continuityRecoveryPainted, true); assert.equal(f.frames.length, 0);
+    f.value.nativeForeground = true; f.value.retireContinuityRecoveryAfterPaint();
+    f.value.trackContinuityRoute('https://muse.ai/thread/b'); f.frame();
+    assert.equal(f.value.continuityRecovering, true, 'another route cannot uncover the old frame');
+    assert.equal(f.value.continuityRecoveryPainted, false);
+    f.value.retireContinuityRecoveryAfterPaint(); f.frame();
+    assert.equal(f.value.continuityRecovering, false); assert.equal(f.captures.length, 0);
+    assert.match(method(hostSource, 'onNativeForegroundChanged'),
+      /if \(this\.continuityRecoveryPainted\) \{ this\.retireContinuityRecoveryAfterPaint\(\); \}/);
+  });
+  for (const boundary of ['profile', 'route', 'incognito', 'memory', 'timeout', 'renderer-exit']) {
+    await test('late snapshot is disposed across ' + boundary, async () => {
+      const f = hostFixture(), frame = pixelMap();
+      f.value.captureContinuityAfterMeaningfulPaint(); f.frame();
+      if (boundary === 'profile') { f.value.profileId = 'p2'; f.value.clearContinuitySnapshot(); }
+      if (boundary === 'route') f.value.trackContinuityRoute('https://muse.ai/thread/b');
+      if (boundary === 'incognito') { f.value.isIncognito = true; f.value.clearContinuitySnapshot(); }
+      if (boundary === 'memory') f.value.clearContinuitySnapshot();
+      if (boundary === 'timeout') [...f.timers.values()][0].callback();
+      if (boundary === 'renderer-exit') f.value.showContinuityRecovery();
+      f.captures[0].resolve(frame); await ticks();
+      assert.equal(frame.releases, 1); assert.equal(f.value.continuityFrame, undefined);
+      f.value.clearContinuitySnapshot();
+    });
+  }
+  await test('incognito recovers its neutral overlay without taking a snapshot', () => {
+    const f = hostFixture(); f.value.isIncognito = true; f.value.showContinuityRecovery();
+    f.value.captureContinuityAfterMeaningfulPaint(); f.frame();
+    assert.equal(f.value.continuityRecovering, false); assert.equal(f.captures.length, 0);
+  });
+  await test('oversized snapshots, expired scopes and changed query routes cannot reuse old pixels', async () => {
+    const f = hostFixture(), big = pixelMap(10000, 10000);
+    f.value.captureContinuityAfterMeaningfulPaint(); f.frame(); f.captures[0].resolve(big); await ticks();
+    assert.equal(big.releases, 1); assert.equal(f.value.continuityFrame, undefined);
+    const old = pixelMap(); f.value.continuityFrame = old;
+    f.value.continuityScope = { profileId: 'p1', routeEpoch: f.value.continuityRouteEpoch,
+      capturedAtMs: Date.now() - lifecycle.CONTINUITY_SNAPSHOT_TTL_MS - 1 };
+    f.value.showContinuityRecovery(); assert.equal(old.releases, 1);
+    const epoch = f.value.continuityRouteEpoch;
+    f.value.trackContinuityRoute('https://muse.ai/thread/a?view=other');
+    assert.equal(f.value.continuityRouteEpoch, epoch + 1);
+  });
+  await test('Blankless capacity is invoked in bootstrap and unsafe keys fail closed', () => {
+    assert.match(coordinatorSource, /configureBlanklessCacheCapacitySafe\(BLANKLESS_CACHE_CAPACITY_MB\)/);
+    for (const route of ['http://muse.ai/', 'https://muse.ai@evil.test/', 'https://muse.ai:443/',
+      'https://evil.test/', 'https://muse.ai/a/../b', 'https://muse.ai/%2e%2e/b']) {
+      assert.equal(blankless.normalizeMuseRoute(route), '', route);
+    }
+    assert.equal(blankless.normalizeMuseRoute('https://muse.ai/thread/a?secret=x#private'),
+      'https://muse.ai/thread/a');
+    assert.equal(blankless.configureBlanklessCacheCapacitySafe(24), 24);
+    blanklessSdk.setBlanklessLoadingCacheCapacity = () => 101;
+    assert.equal(blankless.configureBlanklessCacheCapacitySafe(24), -1);
+    blanklessSdk.setBlanklessLoadingCacheCapacity = () => { throw Error('801'); };
+    assert.equal(blankless.configureBlanklessCacheCapacitySafe(24), -1);
+  });
+  await test('native block runs even without a learned port and keeps the JS projection closed on throw', () => {
+    let blocks = 0;
+    const api = compile(read('proxy/core/WebEgressGate'), { require: name =>
+      name === 'libmihomo.so' ? { default: { webEgressBlock() { blocks++; throw Error('fixture'); } } } :
+        name.includes('SafeLogger') ? { appLogger: logger } : {} }).exports.WebEgressGate;
+    api.port = 0; api.lastOpenedPort = 1234; api.waiting = true;
+    assert.throws(() => api.block()); assert.equal(blocks, 1);
+    assert.equal(api.isOpen(), false); assert.equal(api.isWaitingForRoute(), false);
+  });
+  await test('system-default stops existing pumps, skips animation hints and allows adaptive reentry', () => {
+    const frame = compile(read('core/performance/FrameRateHelper'), { require: name =>
+      name.endsWith('FrameRateTokens') ? { FRAME_RATE_120HZ: { min: 60, max: 120, expected: 120 } } : {} }).exports;
+    const time = timerHost(); let starts = 0, stops = 0;
+    const pump = { setFrameRateRange: noop, onFrame: noop, offFrame: noop,
+      start() { starts++; }, stop() { stops++; } };
+    const booster = new frame.DisplaySync120HzBooster(undefined,
+      { ...time, nowMs: () => 1000, armTimeout: time.setTimeout }, () => pump);
+    booster.boostFor(600); assert.equal(starts, 1);
+    frame.setHighRefreshRequests('system-default');
+    assert.equal(booster.isRunning(), false); assert.equal(time.timers.size, 0);
+    booster.boostFor(600); assert.equal(starts, 1);
+    let options, updates = 0;
+    frame.animateAt120Hz({ animateTo(value, update) { options = value; update(); } },
+      200, {}, () => updates++);
+    assert.equal(options.expectedFrameRateRange, undefined); assert.equal(updates, 1);
+    assert.equal(frame.FRAME_RATE_120HZ.expected, 0);
+    frame.setHighRefreshRequests('adaptive'); booster.boostFor(600);
+    assert.equal(starts, 2); assert.ok(stops >= 1); booster.dispose();
+    assert.equal(time.timers.size, 0);
+  });
+  await test('system-default gestures cannot poison the host capability flag before adaptive reentry', () => {
+    let boosts = 0;
+    const Fixture = harness(hostSource, ['armFrameRateBoost'], {
+      Date: { now: () => 1000 }, shouldRearmFrameBoost: () => true,
+      isFrameBoostReleaseTouch: () => false, FRAME_BOOST_IDLE_MS: 600
+    });
+    const host = Object.assign(new Fixture(), {
+      frameBoostUnavailable: false, disposed: false, nativeForeground: true,
+      frameBoostSurfaceVisible: true, highRefreshRequests: 'system-default',
+      frameBooster: { boostFor() { boosts++; }, isRunning: () => false }
+    });
+    host.armFrameRateBoost(2);
+    assert.equal(boosts, 0); assert.equal(host.frameBoostUnavailable, false);
+    host.highRefreshRequests = 'adaptive'; host.frameBooster.isRunning = () => true;
+    host.armFrameRateBoost(2);
+    assert.equal(boosts, 1); assert.equal(host.frameBoostUnavailable, false);
+  });
+  await test('retained handoff cannot select an opaque startup mask and recovery blocks stale input', () => {
+    const start = hostSource.indexOf('if (!this.proxyGateReady && this.retainedNetworkDocument) {');
+    const end = hostSource.indexOf('} else if', start);
+    assert.ok(start > 0 && end > start);
+    assert.doesNotMatch(hostSource.slice(start, end), /StartupLoadingView/);
+    assert.match(hostSource.slice(start, end), /Button\('网络暂停 · 重试'\)/);
+    assert.match(hostSource, /continuityRecovering\)[\s\S]*?HitTestMode\.Block/);
+    assert.match(hostSource, /@StorageProp\('muse_continuity_snapshot_evict_tick'\).*clearContinuitySnapshot/);
+    assert.match(coordinatorSource, /beginCookieJarTransition[\s\S]*?muse_continuity_snapshot_evict_tick/);
+    assert.doesNotMatch(hostSource, /(?:packToFile|ImagePacker|writeFile|writeSync)\s*\(/);
+  });
+  await test('all six proxy phase fields contain only finite numeric observations', () => {
+    const source = read('proxy/core/ProxyManager');
+    const ast = ts.createSourceFile('Manager.ts', source, ts.ScriptTarget.Latest, true);
+    const declaration = ast.statements.find(node => ts.isClassDeclaration(node) &&
+      node.name.text === 'ProxyLatencyTelemetry');
+    const lines = []; let now = 1000, open = true, epoch = 2;
+    const api = compile(declaration.getText(ast), { Date: { now: () => now },
+      appLogger: { info(tag, line) { lines.push(line); } },
+      WebEgressGate: { generation: () => epoch, isOpen: () => open } }).exports.ProxyLatencyTelemetry;
+    api.resume(); api.networkChange(); now += 20;
+    api.coreLoaded(1000); api.kernelStarted(1005); api.hotReloaded(1010); api.gate(true);
+    now += 16; api.present(epoch); const count = lines.length; api.present(epoch);
+    assert.equal(lines.length, count, 'presentation observation is single-shot per gate epoch');
+    assert.match(lines.at(-1), /^resumeToGateMs=20 coreLoadMs=20 kernelStartMs=15 hotReloadMs=10 netChangeToGateOpenMs=20 gateOpenToPresentMs=16$/);
+    for (const line of lines) assert.match(line, /^(?:[A-Za-z]+Ms=-?\d+ ?){6}$/);
+    api.gate(false); now += 10; api.present(++epoch); assert.equal(lines.length, count);
+  });
+  await test('Hero hibernation is landing-page-only, passive and excludes conversation media', () => {
+    const ast = ts.createSourceFile('Host.ts', hostSource, ts.ScriptTarget.Latest, true);
+    const declaration = ast.statements.find(node => ts.isVariableStatement(node) &&
+      node.declarationList.declarations[0].name.getText(ast) === 'MUSE_HERO_VIDEO_HIBERNATION_JS');
+    const script = compile(declaration.getText(ast)).exports.MUSE_HERO_VIDEO_HIBERNATION_JS;
+    let queries = 0, pauses = 0, resumes = 0, visibleCallback;
+    const video = { muted: true, autoplay: true, loop: true, controls: false, paused: false,
+      getBoundingClientRect: () => ({ top: -100, bottom: -1 }),
+      pause() { pauses++; this.paused = true; }, play() { resumes++; this.paused = false; return Promise.resolve(); } };
+    const page = { window: {}, location: { protocol: 'https:', hostname: 'muse.ai', pathname: '/' },
+      innerHeight: 1000, document: { hidden: false,
+        querySelectorAll() { queries++; return [video]; },
+        addEventListener(name, callback) { if (name === 'visibilitychange') visibleCallback = callback; } } };
+    vm.runInNewContext(script, page); assert.equal(pauses, 1);
+    video.getBoundingClientRect = () => ({ top: 0, bottom: 500 });
+    visibleCallback(); assert.equal(resumes, 1);
+    page.location.pathname = '/thread/a'; visibleCallback(); assert.equal(pauses, 1);
+    const signedIn = { ...page, window: {}, document: { ...page.document, querySelectorAll() { assert.fail('chat scanned'); } } };
+    vm.runInNewContext(script, signedIn);
+    assert.ok(queries >= 1);
+  });
+  console.log('PASS ' + passed + ' Wave 3 architecture and race checks');
+})().catch(error => { console.error(error); process.exitCode = 1; });

@@ -46,8 +46,9 @@ for (const end of [2, 3, 0]) {
   assert.equal(keeper.starts, starts, 'a result dialog cannot start a transfer task');
 }
 c.syncBackgroundKeeper(c.proxySnapshot.state = State.RUNNING);
+assert.equal(keeper.active, false, 'an idle proxy never acquires DATA_TRANSFER');
 send(1); send(2);
-assert.equal(keeper.active, true, 'the proxy still needs its task');
+assert.equal(keeper.active, false, 'a running proxy cannot retain a completed transfer task');
 c.syncBackgroundKeeper(c.proxySnapshot.state = State.ERROR);
 assert.equal(keeper.active, false);
 send(1);
@@ -55,9 +56,15 @@ c.syncBackgroundKeeper(c.proxySnapshot.state = State.IDLE);
 assert.equal(keeper.active, true, 'closing the proxy cannot interrupt an actual download');
 send(3);
 assert.equal(keeper.active, false);
+send(1);
+assert.equal(keeper.active, true);
+c.pageVisible = true;
+c.releaseKeeperIfIdle();
+assert.equal(keeper.active, false, 'foreground return immediately releases DATA_TRANSFER');
 const starts = keeper.starts;
+c.downloadState.isDownloading = false;
 c.disposed = true;
 send(1);
 assert.equal(keeper.starts, starts);
 assert.equal(c.downloadState.isDownloading, false);
-console.log('PASS download success, failure, cancellation, hidden proxy stop, error and teardown');
+console.log('PASS real hidden downloads only; success, failure, cancel, foreground, idle proxy and teardown');
