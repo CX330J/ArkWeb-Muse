@@ -15,25 +15,29 @@ const files = new Map();
 let failIndex=false, failSync=false, shortWrite=false, rejectVault=false, failRead=false;
 const fileIo = {
   OpenMode:{READ_WRITE:1, CREATE:2, TRUNC:4},
-  accessSync:p=>files.has(p), mkdirSync:p=>files.set(p,null), readTextSync:p=>{
+  access:p=>files.has(p), mkdir:p=>files.set(p,null), readText:p=>{
     if (failRead && p.endsWith('/vault.enc')) throw Error('read error');
     return files.get(p);
   },
-  openSync:p=>({fd:p}), closeSync(){}, fsyncSync(p) {
+  open:p=>({fd:p}), close(){}, fsync(p) {
     if (failSync && p.endsWith('/vault.enc.tmp')) throw Error('flush error');
   },
-  writeSync(p,text) {
+  write(p,text) {
     const actual = shortWrite && p.endsWith('/vault.enc.tmp') ? text.slice(0,8) : text;
     files.set(p,actual);
     return Buffer.byteLength(actual);
   },
-  renameSync(from,to) {
+  rename(from,to) {
     if (failIndex && to.endsWith(omni?'/services.json':'/index.json')) throw Error('index error');
     files.set(to,files.get(from));files.delete(from);
   },
-  unlinkSync:p=>files.delete(p), listFileSync:dir=>[...files.keys()].filter(k=>k.startsWith(dir+'/'))
-    .map(k=>k.slice(dir.length+1)), rmdirSync:p=>files.delete(p), statSync:()=>({isDirectory:()=>false})
+  unlink:p=>files.delete(p), listFile:dir=>[...files.keys()].filter(k=>k.startsWith(dir+'/'))
+    .map(k=>k.slice(dir.length+1)), rmdir:p=>files.delete(p), stat:()=>({isDirectory:()=>false})
 };
+for (const name of Object.keys(fileIo).filter(name => name !== 'OpenMode')) {
+  const operation = fileIo[name];
+  fileIo[name] = async (...args) => { await Promise.resolve(); return operation(...args); };
+}
 const previous=Module._load;
 Module._load=function(id,parent,isMain) {
   if(id==='@kit.CoreFileKit')return {fileIo};
@@ -152,5 +156,23 @@ function state() {return [...files].sort((a,b)=>a[0].localeCompare(b[0]));}
   files.delete(activePath);
   await assert.rejects(db.exportPortableProfiles([selected.id]));
   files.set(activePath,saved);
+  // A delayed encrypt must not let clear/delete overtake a complete transaction.
+  const first = db.getActiveProfile();
+  await Promise.all([db.saveVault(first.id, profile(first.id).session), db.clearVault(first.id)]);
+  assert.equal(await db.loadVaultStrict(first.id), null);
+  const created = await Promise.all(Array.from({length: 8}, (_, i) => db.createProfile('parallel-' + i)));
+  assert.equal(new Set(created.map(row => row.badgeText)).size, 8);
+  assert.equal(JSON.parse(files.get(db.indexPath)).profiles.length, db.listProfiles().length);
+  // Rejection releases the queue and never replaces the previous ciphertext.
+  rejectVault = true;
+  const rejected = db.saveVault(first.id, profile(first.id).session);
+  const queued = db.updateProfileMeta(first.id, 'after-failure', '');
+  await assert.rejects(rejected);
+  rejectVault = false;
+  assert.equal((await queued).name, 'after-failure');
+  const doomed = created[0];
+  await Promise.all([db.saveVault(doomed.id, profile(doomed.id).session), db.deleteProfile(doomed.id)]);
+  assert.equal(db.getProfileById(doomed.id), null);
+  assert(!files.has(db.vaultPath(doomed.id)));
   console.log('PASS '+app+' scoped export, inactive same-name merge, restart, duplicate, journal recovery and four rollback faults');
 })().catch(err=>{console.error(err.stack);process.exitCode=1;});
