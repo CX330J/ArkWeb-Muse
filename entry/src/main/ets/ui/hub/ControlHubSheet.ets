@@ -819,7 +819,7 @@ export struct ControlHubSheet {
    * instead of freezing its first-render state.
    */
   private navEnabled(cmd: WebNavCommand): boolean {
-    return cmd === WebNavCommand.RELOAD ? !this.webLoadState.isLoading : true;
+    return true;
   }
 
   @Builder

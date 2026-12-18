@@ -192,6 +192,9 @@ struct Index {
       this.sendNav(WebNavCommand.BACK_WEB_SHEET);
       return true;
     }
+    if (this.selfTestBarVisible() && this.latestWebLoadState.isLoading) {
+      return true;
+    }
     if (this.latestWebLoadState.canGoBack) {
       this.sendNav(WebNavCommand.BACK);
       return true;
@@ -365,12 +368,12 @@ struct Index {
   }
 
   @Builder
-  private webHostBuilder(selfTestBar: boolean) {
+  private webHostBuilder() {
     Column() {
       // Shown ONLY over `resource://rawfile/fp_selftest.html`. The bar
       // consumes the status-bar inset itself, so the host below receives
       // topInsetVp 0 and never draws a second spacer.
-      if (selfTestBar) {
+      if (this.selfTestBarVisible()) {
         if (this.topInsetVp > 0) {
           Row()
             .width('100%')
@@ -384,7 +387,7 @@ struct Index {
         MuseWebHostPanel({
           ui: this.ui,
           isDark: this.isDark,
-          topInsetVp: selfTestBar ? 0 : this.topInsetVp,
+          topInsetVp: this.selfTestBarVisible() ? 0 : this.topInsetVp,
           bottomInsetVp: this.bottomInsetVp,
           navCommandTick: this.navTick,
           pendingNavCommand: this.pendingNav,
@@ -502,7 +505,7 @@ struct Index {
   build() {
     Stack({ alignContent: Alignment.TopEnd }) {
       if (this.ui.initialized) {
-        this.webHostBuilder(this.selfTestBarVisible())
+        this.webHostBuilder()
       } else if (shouldShowInitRecovery(this.ui.initialized, this.ui.proxyGateError)) {
         // P1-APP-14: a failed bootstrap (HUKS / storage / kernel) must never
         // leave an endless spinner. Show the concrete redacted error and a
@@ -560,7 +563,7 @@ struct Index {
 
       // Never float the pill over the dimmed sheet backdrop, and never flash
       // its placeholder before init resolves (P2-UI-12).
-      if (this.ui.initialized && !this.hubVisible) {
+      if (this.ui.initialized && !this.hubVisible && !this.selfTestBarVisible()) {
         EdgeControlPill({
           activeProfileBadge: this.ui.activeProfile.badgeText,
           activeProfileName: this.ui.activeProfile.name,

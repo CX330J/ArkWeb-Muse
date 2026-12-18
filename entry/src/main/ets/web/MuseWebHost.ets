@@ -219,6 +219,12 @@ const META_VIEWPORT: MetaViewportModifier = new MetaViewportModifier();
 const TAG: string = 'MuseWebHost';
 let continuityHostSequence: number = 0;
 
+function isFingerprintSelfTestUrl(url: string): boolean {
+  const normalized: string = url.trim().toLowerCase();
+  return normalized.indexOf('fp_selftest.html') >= 0 &&
+    (normalized.startsWith('resource://rawfile/') || normalized.startsWith('file://'));
+}
+
 class ContinuityFrameCallback extends FrameCallback {
   private delivered: boolean = false;
   private readonly task: () => void;
@@ -1010,6 +1016,11 @@ export struct MuseWebHost {
       if (this.reloadTimerId >= 0) { clearTimeout(this.reloadTimerId); this.reloadTimerId = -1; }
     } else {
       this.resumeInitialRetry();
+      if (this.proxyGateReady && WebEgressGate.isOpen() && this.canTouchController() &&
+        this.navigation.failedDocument() && this.navigation.awaitingRecovery() && !this.dispatchFailed &&
+        this.hasReservedNavigation?.() !== true) {
+        this.loadGateTarget();
+      }
     }
     this.webIme?.setForeground(this.nativeForeground);
     // EntryAbility publishes foreground only AFTER the coordinator has
@@ -1989,6 +2000,9 @@ export struct MuseWebHost {
           break;
         case WebNavCommand.BACK:
           if (this.controller.accessStep(-1)) {
+            if (isFingerprintSelfTestUrl(this.currentUrlSafe())) {
+              this.markLoadStarted();
+            }
             this.controller.backward();
           }
           break;
@@ -2425,6 +2439,10 @@ export struct MuseWebHost {
     return shouldShowStartupLoading(state, this.proxyGateReady);
   }
 
+  private logNavigationGuard(reason: string): void {
+    appLogger.info(TAG, 'guard=' + reason + ' epoch=' + WebEgressGate.generation().toString());
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       Column() {
@@ -2436,6 +2454,15 @@ export struct MuseWebHost {
             .width('100%')
             .height(this.topInsetVp)
             .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
+        }
+
+        if (!this.proxyGateReady && this.retainedNetworkDocument) {
+          Button('网络暂停 · 重试')
+            .height(36).fontSize(13).fontColor(getPalette(this.isDark).textPrimary)
+            .backgroundColor(getPalette(this.isDark).bgCard)
+            .margin({ bottom: 8, left: 12 })
+            .accessibilityText('网络暂停，点击重试')
+            .onClick((): void => { this.onRetryProxyGate?.(); })
         }
 
         Web({
@@ -2753,6 +2780,9 @@ export struct MuseWebHost {
           .onPageEnd((event: OnPageEndEvent) => {
             if (this.disposed || event.url === 'about:blank' ||
               (event.url.startsWith('http') && !this.navigation.matches(event.url))) {
+              if (event.url.startsWith('http') && !this.navigation.matches(event.url)) {
+                this.logNavigationGuard('url');
+              }
               return;
             }
             if (event.url.indexOf(ERROR_PAGE_RAWFILE) >= 0 && !event.url.startsWith('http')) {
@@ -2763,9 +2793,17 @@ export struct MuseWebHost {
               this.retireStartupOverlay(StartupOverlayEvent.ERROR_PAGE);
               return;
             }
-            if (this.navigation.failedDocument()) { return; }
-            if (event.url.startsWith('http') && (!this.proxyGateReady || !WebEgressGate.isOpen() ||
-              !this.navigation.present(event.url, WebEgressGate.generation()))) { return; }
+            if (this.navigation.failedDocument()) { this.logNavigationGuard('failed'); return; }
+            if (event.url.startsWith('http')) {
+              if (!this.proxyGateReady || !WebEgressGate.isOpen()) {
+                this.logNavigationGuard('gate');
+                return;
+              }
+              if (!this.navigation.presentForCurrentGate(event.url, WebEgressGate.generation(), true)) {
+                this.logNavigationGuard('present');
+                return;
+              }
+            }
             appLogger.info(TAG, 'host end epoch=' + WebEgressGate.generation().toString()
               + ' visible=' + (this.navigation.hasContent ? '1' : '0'));
             this.perfTracker.markPageEnd();
@@ -2826,9 +2864,17 @@ export struct MuseWebHost {
             }
             // D1: first real paint — retire the startup overlay immediately
             // (onPageEnd is the fallback for pages that never report FCP).
-            if (this.navigation.failedDocument()) { return; }
-            if (this.navigation.requestedUrl().length > 0 && (!this.proxyGateReady || !WebEgressGate.isOpen() ||
-              !this.navigation.present(this.currentUrlSafe(), WebEgressGate.generation()))) { return; }
+            if (this.navigation.failedDocument()) { this.logNavigationGuard('failed'); return; }
+            if (this.navigation.requestedUrl().length > 0) {
+              if (!this.proxyGateReady || !WebEgressGate.isOpen()) {
+                this.logNavigationGuard('gate');
+                return;
+              }
+              if (!this.navigation.presentForCurrentGate(this.currentUrlSafe(), WebEgressGate.generation(), true)) {
+                this.logNavigationGuard('present');
+                return;
+              }
+            }
             appLogger.info(TAG, 'host paint epoch=' + WebEgressGate.generation().toString()
               + ' visible=' + (this.navigation.hasContent ? '1' : '0'));
             this.retireStartupOverlay(StartupOverlayEvent.FIRST_CONTENTFUL_PAINT);
@@ -2846,7 +2892,18 @@ export struct MuseWebHost {
             this.schedulePostPaintPrewarm();
           })
           .onFirstMeaningfulPaint((event: FirstMeaningfulPaint) => {
-            if (this.disposed || this.navigation.failedDocument()) { return; }
+            if (this.disposed) { return; }
+            if (this.navigation.failedDocument()) { this.logNavigationGuard('failed'); return; }
+            if (this.navigation.requestedUrl().length > 0) {
+              if (!this.proxyGateReady || !WebEgressGate.isOpen()) {
+                this.logNavigationGuard('gate');
+                return;
+              }
+              if (!this.navigation.presentForCurrentGate(this.currentUrlSafe(), WebEgressGate.generation(), true)) {
+                this.logNavigationGuard('present');
+                return;
+              }
+            }
             const metric: number | undefined = event.firstMeaningfulPaintTime;
             this.perfTracker.markFirstMeaningfulPaint(metric === undefined ? -1 : metric);
             this.logPerf();
@@ -3053,14 +3110,7 @@ export struct MuseWebHost {
       // this state — no full-screen mask at all. The only retained-mode
       // affordance is a compact retry button. This does not consult isWaitingForRoute():
       // the coordinator now keeps a live handoff PAUSED (never hard-blocked).
-      if (!this.proxyGateReady && this.retainedNetworkDocument) {
-          Button('网络暂停 · 重试')
-            .height(36).fontSize(13).fontColor(getPalette(this.isDark).textPrimary)
-            .backgroundColor(getPalette(this.isDark).bgCard)
-            .margin({ top: this.topInsetVp + 8, left: 12 })
-            .accessibilityText('网络暂停，点击重试')
-            .onClick((): void => { this.onRetryProxyGate?.(); })
-      } else if (!this.proxyGateReady && !this.continuityRecovering) {
+      if (!this.proxyGateReady && !this.retainedNetworkDocument && !this.continuityRecovering) {
         Column({ space: 12 }) {
           if (this.proxyGateError.length === 0) {
             StartupLoadingView({ dark: this.isDark, connecting: true,

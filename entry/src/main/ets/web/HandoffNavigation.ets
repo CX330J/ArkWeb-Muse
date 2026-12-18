@@ -151,6 +151,22 @@ export class HandoffNavigation {
     return true;
   }
 
+  /**
+   * Accept a paint/end callback for the current target after a gate epoch
+   * advanced or a same-document request left pendingBegin latched.
+   */
+  presentForCurrentGate(url: string, epoch: number, gateOpen: boolean): boolean {
+    if (this.present(url, epoch)) { return true; }
+    if (!gateOpen || this.failed || !this.matches(url) || !isValidHandoffEpoch(epoch)) {
+      return false;
+    }
+    this.pendingBegin = false;
+    this.epoch = epoch;
+    this.hasContent = true;
+    this.presented = true;
+    return true;
+  }
+
   acceptsError(url: string, epoch: number, request?: WebResourceRequest): boolean {
     if (!isValidHandoffEpoch(epoch) ||
       (request !== undefined && (request === null || typeof request !== 'object'))) { return false; }

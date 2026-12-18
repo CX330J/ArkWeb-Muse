@@ -1258,6 +1258,8 @@ export class AppCoordinator {
   private startupTimeline: StartupTimelineTracker = new StartupTimelineTracker();
   /** Exact UTF-8 document-start script audit, measured once per cold start. */
   private scriptByteReport: ScriptBundleReport | null = null;
+  /** Invalidates a deferred script audit across remount/dispose boundaries. */
+  private scriptByteAuditGeneration: number = 0;
   /** True once the one compact startup timeline line was emitted. */
   private startupLogEmitted: boolean = false;
 
@@ -1523,6 +1525,7 @@ export class AppCoordinator {
     this.startupTimeline.markLaunch(anchorMs);
     this.startupTimeline.mark(StartupPhase.STAGE, anchorMs);
     this.startupTimeline.mark(StartupPhase.COORDINATOR_INIT, Date.now());
+    this.scriptByteAuditGeneration++;
     this.scriptByteReport = null;
     this.startupLogEmitted = false;
     // Iter 42B: NO `setTimeout(0)` yield here. The bootstrap now starts in
@@ -2949,7 +2952,17 @@ export class AppCoordinator {
         };
         entries.push(entry);
       }
-      this.scriptByteReport = measureScriptBundleBytes(entries);
+      const auditGeneration: number = this.scriptByteAuditGeneration;
+      setTimeout((): void => {
+        if (this.disposed || auditGeneration !== this.scriptByteAuditGeneration ||
+          this.scriptByteReport !== null) {
+          return;
+        }
+        const report: ScriptBundleReport = measureScriptBundleBytes(entries);
+        this.scriptByteReport = report;
+        CoreServices.logger.info(TAG, 'startupTimeline=' + this.startupTimeline.formatLog() +
+          ' scriptBytes=' + report.totalBytes.toString());
+      }, 0);
     }
   }
 
@@ -7783,6 +7796,7 @@ export class AppCoordinator {
     this.profiles = [];
     this.documentStartScripts = [];
     this.pendingStorageRestoreScript = '';
+    this.scriptByteAuditGeneration++;
     this.scriptByteReport = null;
     this.subscriptions = [];
     this.enabledSubscriptionIds = [];

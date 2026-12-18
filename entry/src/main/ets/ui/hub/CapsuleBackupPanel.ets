@@ -225,7 +225,8 @@ export struct CapsuleBackupPanel {
 
   private accountLabel(account: BackupAccountOption): string {
     const service: string = account.service === 'chatgpt' ? 'ChatGPT' : account.service === 'muse' ? 'Muse' : 'Gemini';
-    return service + ' · ' + account.name;
+    const prefix: string = service + ' · ';
+    return account.name.startsWith(prefix) ? account.name : prefix + account.name;
   }
 
   private async confirmRestore(context: common.Context, backup: CapsuleContents): Promise<void> {
