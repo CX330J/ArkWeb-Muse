@@ -9,6 +9,11 @@ include_directories(${NATIVERENDER_ROOT_PATH}
 # ArkTS imports this bridge as libmihomo.so.
 add_library(mihomo SHARED napi_init.cpp web_egress_gate.cpp)
 target_compile_definitions(mihomo PRIVATE MUSE_OHOS_NETWORK_BINDING=1)
+set_target_properties(mihomo PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+target_link_options(mihomo PRIVATE
+    "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/mihomo_exports.map")
 
 # Link against the OHOS runtime libraries.
 target_link_libraries(mihomo PUBLIC

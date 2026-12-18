@@ -1,0 +1,8 @@
+{
+  global:
+    RegisterMihomoModule;
+    _init;
+    _fini;
+  local:
+    *;
+};
