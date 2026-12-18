@@ -1,6 +1,8 @@
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
-import { http } from '@kit.NetworkKit';
+import { connection, http } from '@kit.NetworkKit';
+import mihomoNative from 'libmihomo.so';
+import { WebEgressGate } from '../../proxy/core/WebEgressGate';
 import { notificationManager } from '@kit.NotificationKit';
 import { pushCommon, pushService } from '@kit.PushKit';
 import { CoreServices } from '../CoreServices';
@@ -9,6 +11,20 @@ import { sanitizeNotificationTargetUrl } from './NotificationModels';
 import { PushConversationRoute, PushHandledReply, PushLocalClaimUpdate, PushPresenceUpdate,
   PUSH_LOCAL_CLAIM_TTL_SECONDS, PUSH_PRESENCE_TTL_SECONDS,
   pushConversationRoute } from './PushPresenceModels';
+
+// Native HTTP must enter the same barrier as ArkWeb, including intentional DIRECT.
+// The ingress has no bypass list and native route invalidation closes live sockets.
+function notificationProxy(): connection.HttpProxy {
+  if (!WebEgressGate.isProtected() || !WebEgressGate.isOpen() || WebEgressGate.isWaitingForRoute()) {
+    throw new Error('network-gate');
+  }
+  const port: number = mihomoNative.webEgressPort();
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    throw new Error('network-gate');
+  }
+  const proxy: connection.HttpProxy = { host: '127.0.0.1', port: port, exclusionList: [] };
+  return proxy;
+}
 
 const INSTALLATION_KEY: string = 'cloud_push_installation';
 const SYSTEM_BINDING_KEY: string = 'cloud_push_system_binding';
@@ -427,6 +443,8 @@ export class CloudPushService {
     if (!CLOUD_SERVICES_ENABLED || this.endpoint.length === 0) {
       throw new Error('后台推送服务尚未配置');
     }
+    const proxy: connection.HttpProxy = notificationProxy();
+    const generation: number = WebEgressGate.generation();
     const client: http.HttpRequest = http.createHttp();
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (credential.length > 0) {
@@ -435,7 +453,9 @@ export class CloudPushService {
     const options: http.HttpRequestOptions = {
       method: method, header: headers, connectTimeout: 4000, readTimeout: 6500,
       expectDataType: http.HttpDataType.STRING,
-      usingProxy: false,
+      usingProxy: proxy,
+      maxRedirects: 0,
+      maxLimit: 65536,
       usingCache: false,
       reuseConnections: false
     };
@@ -443,7 +463,10 @@ export class CloudPushService {
       options.extraData = body;
     }
     try {
+      notificationProxy();
       const result: http.HttpResponse = await client.request(this.endpoint + path, options);
+      notificationProxy();
+      if (generation !== WebEgressGate.generation()) { throw new Error('network-gate'); }
       if (result.responseCode < 200 || result.responseCode >= 300) {
         throw new CloudPushHttpError(result.responseCode);
       }

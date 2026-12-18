@@ -7,6 +7,7 @@ const ts = require(process.argv[2] || 'D:/DevEco Studio/tools/ohpm/node_modules/
 require.extensions['.ets'] = (module, filename) => module._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
   compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
 }).outputText, filename);
+let gateOpen = true, gateProtected = true, gateWaiting = false, gatePort = 16789, gateGeneration = 0;
 const prefs = new Map();
 const requests = [];
 let failReceipt = false, nextId = 1, localAllowed = true, failClaim = false, leaseRemainingSeconds = 15,
@@ -19,6 +20,11 @@ Module._load = function (name, parent, main) {
   if (name === '../constants/AppConfig') return {
     ...originalLoad.call(this, name, parent, main), CLOUD_SERVICES_ENABLED: true
   };
+  if (name === 'libmihomo.so') return { default: { webEgressPort: () => gatePort } };
+  if (name === '../../proxy/core/WebEgressGate') return { WebEgressGate: {
+    isOpen: () => gateOpen, isProtected: () => gateProtected, isWaitingForRoute: () => gateWaiting,
+    generation: () => gateGeneration
+  } };
   if (name === '@kit.AbilityKit') return {};
   if (name === '@kit.ArkTS') return { util: { generateRandomUUID: () => (nextId++).toString(16).padStart(32, '0'),
     TextDecoder: { create: () => ({ decodeToString: bytes => Buffer.from(bytes).toString() }) } } };
@@ -124,6 +130,17 @@ const payload = overrides => ({ eventId: 'ws:delta.message_done:s1:m1:completed'
   const service = new CloudPushService();
   service.configure({ resourceManager: { getRawFileContentSync: () => Buffer.from(JSON.stringify({ endpoint: 'https://push.example.test' })) } });
   await service.enable({}, 'p1', 'x'.repeat(32), false);
+  await test('cloud HTTP fails closed before creating any request for blocked or invalid ingress', async () => {
+    for (const state of [{ gateOpen: false }, { gateProtected: false }, { gateWaiting: true },
+      { gatePort: 0 }, { gatePort: 65536 }, { gatePort: NaN }]) {
+      gateOpen = state.gateOpen ?? true; gateProtected = state.gateProtected ?? true;
+      gateWaiting = state.gateWaiting ?? false; gatePort = state.gatePort ?? 16789;
+      const before = requests.length;
+      await assert.rejects(service.request('/test', 'POST', 'fixture'));
+      assert.equal(requests.length, before);
+    }
+    gateOpen = gateProtected = true; gateWaiting = false; gatePort = 16789;
+  });
   await test('heartbeat renews one lease and receipt failures retry without losing completion', async () => {
     await service.setLocalReceiver('p1', true);
     await service.setLocalReceiver('p1', true);
@@ -132,7 +149,7 @@ const payload = overrides => ({ eventId: 'ws:delta.message_done:s1:m1:completed'
     assert.equal(heartbeats[0].body.ttlSeconds, 90);
     assert.equal(heartbeats[0].body.leaseId, heartbeats[1].body.leaseId);
     assert.equal(heartbeats[0].authorization, 'Bearer ' + credential);
-    assert.equal(heartbeats[0].usingProxy, false);
+    assert.deepEqual(heartbeats[0].usingProxy, { host: '127.0.0.1', port: gatePort, exclusionList: [] });
     assert.equal(heartbeats[0].usingCache, false);
     assert.equal(heartbeats[0].reuseConnections, false);
     failReceipt = true;

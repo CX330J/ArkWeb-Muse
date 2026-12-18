@@ -20,12 +20,12 @@ const REDACTED: string = '<REDACTED>';
  * URL-safe alphabet. Guarded by the preceding `?[a-z_]*=` so ordinary words
  * are never eaten.
  */
-const TOKEN_PATTERN: RegExp = /[?&][a-z_]+=(?:mgst_)?[A-Za-z0-9_-]{16,}/g;
+const TOKEN_PATTERN: RegExp = /[?&#][a-z_-]+=(?:mgst_)?[A-Za-z0-9_-]{16,}/g;
 
 /**
  * Bearer authorization tokens: "Bearer <token>".
  */
-const BEARER_PATTERN: RegExp = /[Bb]earer\s+[A-Za-z0-9._~+/=-]{8,}/g;
+const BEARER_PATTERN: RegExp = /bearer\s+[A-Za-z0-9._~+/=-]+/gi;
 
 /**
  * Marker for URL query values. Lowercase on purpose: this rule is scoped to
@@ -45,7 +45,7 @@ const QUERY_REDACTED: string = '<redacted>';
  * to itself.
  */
 const URL_QUERY_SECRET_PATTERN: RegExp =
-  /([?&](?:access_?token|refresh_?token|id_?token|api_?key|authorization|password|passwd|session_?id|sessionid|signature|session|credential|ticket|secret|token|pwd|pass|auth|sig|code|key)[^=&#\s]*=)([^&#\s"'()\[\]{}]+)/gi;
+  /([?&#](?:access_?token|refresh_?token|id_?token|api_?key|authorization|password|passwd|session_?id|sessionid|signature|session|credential|ticket|secret|token|pwd|pass|auth|sig|code|key)[^=&#\s]*=)([^&#\s"'()\[\]{}]+)/gi;
 
 /**
  * Password-style key/value pairs in query strings, bodies and JSON:
@@ -59,7 +59,7 @@ const PASSWORD_PATTERN: RegExp =
  * THE LINE. Stopping at `;` would leave every cookie after the first one
  * (`Cookie: a=1; b=2` → `b=2`) in cleartext (P2-APP-10).
  */
-const COOKIE_PATTERN: RegExp = /((?:set-)?cookie\s*:\s*)(?:[^\r\n]{1,2048})/gi;
+const COOKIE_PATTERN: RegExp = /((?:set-)?cookie\s*:\s*)(?:[^\r\n]+)/gi;
 
 /**
  * HTTP Basic authorization credentials: "Authorization: Basic <base64>".
@@ -85,6 +85,27 @@ const BASIC_AUTH_URL_PATTERN: RegExp = /(https?):\/\/([^\s/:@?#[\]]+):([^\s/:@?#
  */
 const MGST_PATTERN: RegExp = /mgst_[A-Za-z0-9_-]{8,}/g;
 
+// Keyed fields include JSON, headers and short credentials, not only URL queries.
+const SENSITIVE_FIELD_PATTERN: RegExp =
+  /((?:["']?)(?:access[-_]?token|refresh[-_]?token|id[-_]?token|api[-_]?key|token|secret|password|passwd|pwd|cookie|set-cookie|session[-_]?id|session|credential|client[-_]?secret|signature|email|phone|mobile|address|user[-_]?id|account[-_]?id)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}&]+)/gi;
+const COOKIE_ASSIGNMENT_PATTERN: RegExp = /((?:^|[\s{,])(?:set-)?cookie\s*=\s*)[^\r\n]+/gi;
+const PHONE_PATTERN: RegExp = /(^|[^0-9])(?:\+?86[- ]?)?1[3-9][0-9]{9}(?![0-9])/g;
+const SIGNED_AUTHORIZATION_PATTERN: RegExp = /(authorization\s*:\s*(?!basic\b|bearer\b)[A-Za-z][A-Za-z0-9_-]*\s+)[^\r\n]+/gi;
+const EMAIL_PATTERN: RegExp = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
+const BARE_SECRET_PATTERN: RegExp = /\b(?:sk-|sess-)[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
+
+function redactUrlParameter(match: string, separator: string, key: string, value: string): string {
+  try {
+    const decoded: string = decodeURIComponent(key).toLowerCase();
+    if (/token|secret|pass|pwd|auth|session|credential|ticket|signature|^(?:sig|key|code|email|phone|mobile|address|user[-_]?id|account[-_]?id)$/.test(decoded)) {
+      return separator + key + '=' + QUERY_REDACTED;
+    }
+  } catch (err) {
+    return separator + '<REDACTED>';
+  }
+  return match;
+}
+
 /** Characters that end a URL span inside free-form log text. */
 function isUrlEndChar(c: string): boolean {
   if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
@@ -99,7 +120,9 @@ function isUrlEndChar(c: string): boolean {
 
 /** Redact runs of >= 16 alphanumerics (path/signed-image tokens). */
 function redactLongPathTokens(path: string): string {
-  return path.replace(/[A-Za-z0-9]{16,}/g, REDACTED);
+  return path.replace(/\/(?:sub|subscription|token|invite|reset|chat|chats|conversation|conversations|sessions)\/[^/?#\s]+/gi,
+    '/<REDACTED>')
+    .replace(/[A-Za-z0-9_-]{16,}/g, REDACTED);
 }
 
 /**
@@ -144,7 +167,8 @@ function redactUrlPathTokens(text: string): string {
       }
       pathStart++;
     }
-    out += span.substring(0, pathStart) + redactLongPathTokens(span.substring(pathStart));
+    out += span.substring(0, pathStart) + redactLongPathTokens(
+      span.substring(pathStart).replace(/([?&#])([^=?&#]+)=([^&#]*)/g, redactUrlParameter));
     cursor = end;
   }
   return out;
@@ -178,6 +202,9 @@ export function redactSensitiveText(input: string): string {
   let out: string = input;
   out = redactUrlPathTokens(out);
   out = out.replace(BASIC_AUTH_URL_PATTERN, '$1://<REDACTED>@');
+  out = out.replace(/(https?:\/\/)[^/\s@]+@/gi, '$1<REDACTED>@');
+  out = out.replace(/(["']authorization["']\s*:\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/gi, '$1' + REDACTED);
+  out = out.replace(SIGNED_AUTHORIZATION_PATTERN, '$1' + REDACTED);
   out = out.replace(BEARER_PATTERN, 'Bearer ' + REDACTED);
   out = out.replace(AUTHORIZATION_BASIC_PATTERN, '$1' + REDACTED);
   out = out.replace(PASSWORD_PATTERN, '$1' + REDACTED);
@@ -186,6 +213,11 @@ export function redactSensitiveText(input: string): string {
   out = out.replace(URL_QUERY_SECRET_PATTERN, '$1' + QUERY_REDACTED);
   out = out.replace(MGST_PATTERN, 'mgst_' + REDACTED);
   out = out.replace(TOKEN_PATTERN, redactTokenMatch);
+  out = out.replace(COOKIE_ASSIGNMENT_PATTERN, '$1' + REDACTED);
+  out = out.replace(SENSITIVE_FIELD_PATTERN, '$1' + REDACTED);
+  out = out.replace(PHONE_PATTERN, '$1' + REDACTED);
+  out = out.replace(EMAIL_PATTERN, REDACTED);
+  out = out.replace(BARE_SECRET_PATTERN, REDACTED);
   return out;
 }
 

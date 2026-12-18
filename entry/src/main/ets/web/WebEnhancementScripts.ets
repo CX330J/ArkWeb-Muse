@@ -113,11 +113,11 @@
  * hydration recovery / failsafe / resize / hidden transition). Streaming
  * text nodes are rejected with one O(1) `nodeType` check before any DOM
  * query. Iteration 49D narrows the observer further: only a mutation whose
- * target or changed subtree touches `<nav>` runs the synchronous continuity
+ * target or changed subtree touches `<nav>` queues a coalesced frame
  * check. Stylesheet changes coalesce into a trailing check. Ordinary chat
  * mutations schedule no layout reads. The perf probe is callback-only and
  * disconnects inside its single
- * post-load report — it never polls. Touch/wheel listeners default to
+ * post-load report — it never polls. Only scroll listeners default to
  * passive on root targets (SCROLL_PERF_JS), and the tap/hover fix is pure
  * injected CSS: zero JS runs on touchstart/touchend, so the tap path never
  * pays a DOM walk, a style recalc or a click-retargeting attribute write.
@@ -132,6 +132,39 @@ import { FB_CONTENT_CDN_ORIGIN, FB_STATIC_CDN_ORIGIN, MUSE_PERF_LOG_PREFIX } fro
 import { NOTIFICATION_KEYBOARD_INTENT_JS } from './WebNotificationKeyboard';
 import { WEB_SIDE_REPLY_RECEIVER } from './WebNotificationReceivers';
 import { WEB_BACKGROUND_REPLY_OBSERVER, WEB_NOTIFICATION_CONTENT_HELPERS, WEB_UNREAD_REPLY_HELPERS } from './WebNotificationContent';
+
+/** Scope DOM tasks to the document, suspending them across BFCache visits. */
+function withDomLifetime(script: string, key: string): string {
+  const owned: string = script
+    .replace(/((?:window|document)(?:\.visualViewport)?)\.addEventListener\(/g, 'listen($1,')
+    .replace(/window\.requestIdleCallback/g, 'requestIdleCallback');
+  return [
+    '(function(){',
+    'var g=globalThis,w=window,d=document,key="__museLifetime_' + key + '";',
+    'if(w[key])return;w[key]=true;',
+    'var stopped=false,suspended=false,seq=0,tasks=new Map(),observers=new Set(),listeners=[];',
+    'function arm(job){var run=function(t){tasks.delete(job.token);if(!stopped&&!suspended)job.fn(t);};if(job.kind===1&&g.requestAnimationFrame)job.id=g.requestAnimationFrame(run);else if(job.kind===2&&w.requestIdleCallback)job.id=w.requestIdleCallback(run,{timeout:job.ms});else job.id=g.setTimeout(run,job.ms);}',
+    'function task(fn,ms,kind){if(stopped)return 0;var job={token:++seq,fn:fn,ms:ms||0,kind:kind,id:0};tasks.set(job.token,job);if(!suspended)arm(job);return job.token;}',
+    'function cancel(job){if(job.kind===1&&g.cancelAnimationFrame)g.cancelAnimationFrame(job.id);else if(job.kind===2&&w.cancelIdleCallback)w.cancelIdleCallback(job.id);else g.clearTimeout(job.id);}',
+    'function setTimeout(fn,ms){return task(fn,ms,0);}function clearTimeout(id){var job=tasks.get(id);if(job){cancel(job);tasks.delete(id);}}',
+    'function requestAnimationFrame(fn){return task(fn,16,1);}function cancelAnimationFrame(id){clearTimeout(id);}',
+    'function requestIdleCallback(fn,opts){return task(fn,opts&&opts.timeout||16,2);}',
+    'function listen(target,type,fn,opts){if(stopped||!target||!target.addEventListener)return;if(type==="pagehide"){var original=fn;fn=function(event){if(!event||!event.persisted)original(event);};}target.addEventListener(type,fn,opts);listeners.push([target,type,fn,opts]);}',
+    'function ownedObserver(Native){if(!Native)return undefined;return function(fn){var o=new Native(function(a,b){if(!stopped&&!suspended)fn(a,b);}),seen=new Map(),observe=o.observe,disconnect=o.disconnect,unobserve=o.unobserve;',
+    'var record={o:o,seen:seen,observe:observe,disconnect:disconnect};o.observe=function(target,opts){seen.set(target,opts);observers.add(record);if(!suspended)observe.call(o,target,opts);};o.disconnect=function(){seen.clear();observers.delete(record);disconnect.call(o);};if(unobserve)o.unobserve=function(target){seen.delete(target);unobserve.call(o,target);};return o;};}',
+    'var MutationObserver=ownedObserver(g.MutationObserver),PerformanceObserver=ownedObserver(g.PerformanceObserver),IntersectionObserver=ownedObserver(g.IntersectionObserver);',
+    'function cleanup(event){if(stopped)return;suspended=true;tasks.forEach(cancel);observers.forEach(function(r){r.disconnect.call(r.o);});if(event&&event.persisted)return;',
+    // Run inner teardown hooks before dropping their captured DOM references.
+    'listeners.slice().forEach(function(v){if(v[1]==="pagehide")try{v[2](event);}catch(e){}});stopped=true;',
+    'listeners.forEach(function(v){if(v[0].removeEventListener)v[0].removeEventListener(v[1],v[2],v[3]);});tasks.forEach(cancel);tasks.clear();observers.clear();listeners=[];',
+    'if(w.removeEventListener){w.removeEventListener("pagehide",cleanup);w.removeEventListener("pageshow",restore);}',
+    '}',
+    'function restore(event){if(stopped||!suspended||!event.persisted)return;suspended=false;observers.forEach(function(r){r.seen.forEach(function(opts,target){r.observe.call(r.o,target,opts);});});tasks.forEach(arm);}',
+    'w.addEventListener("pagehide",cleanup);w.addEventListener("pageshow",restore);',
+    owned,
+    '})();'
+  ].join('\n');
+}
 
 /** Default script rule list — Muse web origins only. */
 export const DEFAULT_SCRIPT_RULES: Array<string> = ['https://muse.ai', 'https://*.muse.ai'];
@@ -1079,12 +1112,11 @@ const SCROLL_PERF_JS_BODY: string =
   'var original=proto.addEventListener;' +
   // Iteration 49D: the cheapest, most common case runs first — an explicit
   // options object (React/Next attaches with options) exits after ONE null
-  // check. The passive type is matched with three direct comparisons instead
-  // of a plain-object lookup, so a page-inherited key such as
-  // `Object.prototype.constructor` can never be mistaken for a passive type.
+  // check. Only non-cancelable scroll events may default to passive.
+  // Touch and wheel listeners retain preventDefault for sheet scroll locks.
   'var patched=function(type,listener,options){try{' +
   'if((options===undefined||options===null)&&isRootTarget(this)&&' +
-  '(type==="touchstart"||type==="touchmove"||type==="wheel")){' +
+  'type==="scroll"){' +
   'return original.call(this,type,listener,{passive:true});}}catch(e){}' +
   'return original.call(this,type,listener,options);};' +
   'proto.addEventListener=patched;' +
@@ -2180,7 +2212,8 @@ const ICON_BOOST_JS_BODY: string =
   '}catch(e){}};' +
   'try{' +
   'if(window.MutationObserver){' +
-  'mo=new MutationObserver(function(ms){try{if(heavyPaused){return;}' +
+  'var navMutations=[],navMutationFrame=0;' +
+  'var processNavMutations=function(ms){try{if(heavyPaused){return;}' +
   'if(!armed){return;}' +
   'var hit=false,strong=false,nav=null;' +
   'for(var i=0;i<ms.length;i++){' +
@@ -2212,16 +2245,24 @@ const ICON_BOOST_JS_BODY: string =
   'if(rn&&rn.nodeType===1&&rn!==ov){' +
   'if(rn.matches&&rn.matches("style,link[rel=stylesheet]")){hit=true;}' +
   // A removed subtree that contained <nav>/<svg> is the hydration teardown:
-  // mark it strong so checkHold() runs immediately (zero-delay glyph hold).
+  // mark it strong for the next coalesced frame.
   'if(navProbe(rn,fromNav)){strong=true;hit=true;}}' +
   '}' +
   '}' +
   'if(!hit){return;}' +
-  // Iteration 49D: nav/svg churn runs SYNCHRONOUSLY (zero-delay blink cover);
-  // stylesheet churn is coalesced; unrelated content never reaches this point.
+  // This batch runs in a coalesced frame; MutationObserver never reads layout.
   'if(strong){if(holdTimer){clearTimeout(holdTimer);holdTimer=0;}checkHold();}' +
   'else{scheduleHoldCheck();}' +
-  '}catch(e){}});' +
+  '}catch(e){}};' +
+  'mo=new MutationObserver(function(ms){if(!armed||heavyPaused){return;}' +
+  'for(var m=0;m<ms.length&&navMutations.length<96;m++){' +
+  'var rec=ms[m],changed=[].slice.call(rec.addedNodes||[]).concat([].slice.call(rec.removedNodes||[])),hit=false,fromNav=false;' +
+  'for(var c=0;c<changed.length;c++){var node=changed[c];if(!node||node.nodeType!==1){continue;}' +
+  'if(!fromNav){fromNav=!!(rec.target&&rec.target.closest&&rec.target.closest("nav"));}' +
+  'if(navProbe(node,fromNav)||(node.matches&&node.matches("style,link[rel=stylesheet]"))){hit=true;break;}}' +
+  'if(hit){navMutations.push(rec);}}if(!navMutations.length){return;}' +
+  'if(navMutationFrame){return;}navMutationFrame=requestAnimationFrame(function(){' +
+  'navMutationFrame=0;var batch=navMutations;navMutations=[];processNavMutations(batch);});});' +
   'mo.observe(document.documentElement||document,{childList:true,subtree:true});' +
   '}' +
   '}catch(e){mo=null;}' +
@@ -2275,18 +2316,9 @@ const ICON_BOOST_JS_BODY: string =
   'try{document.addEventListener("error",onResourceError,true);}catch(e){}' +
   'var hintDecoding=function(){try{' +
   'var imgs=document.querySelectorAll("img");' +
-  'var vw=window.innerWidth||0;var vh=window.innerHeight||0;' +
-  'var offscreen=[];' +
   'for(var j=0;j<imgs.length;j++){' +
-  'var img=imgs[j];' +
-  'try{' +
-  'if(!img||img.getAttribute("decoding")){continue;}' +
-  'var rect=img.getBoundingClientRect?img.getBoundingClientRect():null;' +
-  'if(!rect){continue;}' +
-  'if(rect.bottom<0||rect.top>vh||rect.right<0||rect.left>vw){offscreen.push(img);}' +
-  '}catch(e){}' +
+  'var img=imgs[j];if(img&&!img.getAttribute("decoding")){img.decoding="async";}' +
   '}' +
-  'for(var k=0;k<offscreen.length;k++){try{img=offscreen[k];img.decoding="async";}catch(e){}}' +
   '}catch(e){}};' +
   'var scanBroken=function(){try{' +
   'var imgs=document.querySelectorAll("img");' +
@@ -2396,8 +2428,30 @@ const ICON_BOOST_JS_BODY: string =
   '}catch(e){};});}catch(e){}' +
   'if(document.readyState==="complete"){armChunkPrewarm();}' +
   'else{window.addEventListener("load",armChunkPrewarm,{once:true});}' +
+  'window.addEventListener("pagehide",function(){disarm();endHydrationHold();nq=[];navMutations=[];shots=null;if(mediaObserver){mediaObserver.disconnect();mediaObserver=null;}},{once:true});' +
   'return "armed";' +
   '}catch(e){return "error";}})();';
+
+/** Only silent, automatic offscreen videos are eligible; live/user media stay untouched. */
+export const OFFSCREEN_MEDIA_PAUSER_JS: string = withDomLifetime([
+  '(function(){try{',
+  'if(!/(^|\\.)muse\\.ai$/.test(String(location.hostname||"").toLowerCase()))return;',
+  'if(!window.IntersectionObserver||!window.MutationObserver)return;',
+  'var tracked=new Set(),paused=new Set(),visible=new WeakSet(),userMedia=new WeakSet(),io=null,mo=null;',
+  'var protectedSelector="[aria-busy=true],[data-is-streaming=true],[data-streaming=true],[data-status=streaming],[data-message-status=streaming]";',
+  'function protectedMedia(v){return !!(v.srcObject||v.duration===Infinity||v.controls||!v.muted||(!v.autoplay&&!v.loop)||userMedia.has(v)||v.closest(protectedSelector)||document.pictureInPictureElement===v||document.fullscreenElement===v||document.activeElement===v);}',
+  'function resume(v){if(!paused.delete(v))return;if(v.isConnected===false)return;try{var p=v.play();if(p&&p.catch)p.catch(function(){});}catch(e){}}',
+  'function consider(v){if(v.isConnected===false){paused.delete(v);tracked.delete(v);io.unobserve(v);return;}if(visible.has(v)||protectedMedia(v)){resume(v);return;}if(!v.paused&&!v.ended){paused.add(v);v.pause();}}',
+  'function add(root){if(!root||root.nodeType!==1)return;var nodes=[];if(root.tagName==="VIDEO")nodes.push(root);var children=root.querySelectorAll?root.querySelectorAll("video"):[];for(var i=0;i<children.length&&nodes.length<128;i++)nodes.push(children[i]);for(var j=0;j<nodes.length&&tracked.size<128;j++){var v=nodes[j];if(!tracked.has(v)){tracked.add(v);visible.add(v);io.observe(v);}}}',
+  'io=new IntersectionObserver(function(entries){for(var i=0;i<entries.length;i++){var e=entries[i];if(e.isIntersecting)visible.add(e.target);else visible.delete(e.target);consider(e.target);}},{rootMargin:"240px",threshold:0});',
+  'mo=new MutationObserver(function(records){for(var v of tracked)if(v.isConnected===false){paused.delete(v);tracked.delete(v);io.unobserve(v);}for(var i=0;i<records.length;i++){var r=records[i];if(r.type==="attributes"){for(var v of tracked)if(paused.has(v)&&protectedMedia(v))resume(v);}else for(var j=0;j<r.addedNodes.length;j++)add(r.addedNodes[j]);}});',
+  'function start(){add(document.documentElement);mo.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["aria-busy","data-is-streaming","data-streaming","data-status","data-message-status"]});}',
+  'document.addEventListener("pointerdown",function(e){var v=e.target&&e.target.closest?e.target.closest("video"):null;if(v){userMedia.add(v);resume(v);}},{capture:true,passive:true});',
+  'document.addEventListener("play",function(e){if(tracked.has(e.target))consider(e.target);},true);',
+  'window.addEventListener("pagehide",function(){for(var v of paused)resume(v);tracked.clear();io.disconnect();mo.disconnect();},{once:true});',
+  'if(document.documentElement)start();else document.addEventListener("DOMContentLoaded",start,{once:true});',
+  '}catch(e){}})();'
+].join('\n'), 'media');
 
 // ---------------------------------------------------------------------------
 // One-shot numeric-only post-load performance probe (Iteration 15A)
@@ -2591,9 +2645,9 @@ export const THEME_REPORT_JS: string = buildThemeReportJs(THEME_BRIDGE_NAME);
 export const HOVER_FIX_JS: string = HOVER_FIX_JS_BODY;
 
 /**
- * Passive touch/wheel smoothness helper. Only defaults root-target
- * (window/document/html/body) listeners to passive when the caller omitted
- * the options object — mirrors Chromium's own passive-by-default scope, so
+ * Passive non-cancelable scroll helper; touch/wheel keep their original options. Only defaults root-target
+ * (window/document/html/body) scroll listeners to passive when the caller
+ * omitted the options object; cancelable touch/wheel listeners remain intact, so
  * SPA chats and virtual lists attaching to their own containers keep their
  * default non-passive behavior.
  */
@@ -2604,14 +2658,14 @@ export const SCROLL_PERF_JS: string = SCROLL_PERF_JS_BODY;
  * only; see ICON_BOOST_JS_BODY). Idempotent per document via
  * `window.__museIconBoost`, so repeated injections are harmless.
  */
-export const ICON_BOOST_JS: string = ICON_BOOST_JS_BODY;
+export const ICON_BOOST_JS: string = withDomLifetime(ICON_BOOST_JS_BODY, 'icons');
 
 /**
  * Passive one-shot `[MUSE_PERF]` numeric telemetry probe (Muse origins only;
  * see WEB_PERF_PROBE_JS_BODY). Idempotent per document via
  * `window.__musePerfProbe`.
  */
-export const WEB_PERF_PROBE_JS: string = WEB_PERF_PROBE_JS_BODY;
+export const WEB_PERF_PROBE_JS: string = withDomLifetime(WEB_PERF_PROBE_JS_BODY, 'perf');
 
 /**
  * Native notification bridge shim for `window.Notification`.
@@ -2621,7 +2675,7 @@ export const WEB_PERF_PROBE_JS: string = WEB_PERF_PROBE_JS_BODY;
  * `window.Notification` untouched. The IIFE additionally re-checks
  * `location.hostname` as defense in depth.
  */
-export const WEB_NOTIFICATION_BRIDGE_JS: string = WEB_NOTIFICATION_BRIDGE_JS_BODY;
+export const WEB_NOTIFICATION_BRIDGE_JS: string = withDomLifetime(WEB_NOTIFICATION_BRIDGE_JS_BODY, 'notifications');
 
 /**
  * ScriptItem shape (component/web.d.ts WEB:3550): { script, scriptRules,
@@ -2656,6 +2710,7 @@ export function buildDefaultEnhancementScripts(): Array<ScriptItem> {
  */
 export function buildDeferredEnhancementScripts(): Array<ScriptItem> {
   const scripts: Array<ScriptItem> = [];
+  scripts.push({ script: OFFSCREEN_MEDIA_PAUSER_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: WEB_PERF_PROBE_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   return scripts;
 }

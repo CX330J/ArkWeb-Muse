@@ -472,7 +472,7 @@ function permissionUiContext(choice, dialogs) {
 
     const sheet = fs.readFileSync(path.join(root, 'web/WebOAuthSheet.ets'), 'utf8');
     assert.match(sheet,
-      /evaluateWebViewLoadIntercept\(target\)[\s\S]*?decision\.action !== SchemeActionKind\.BLOCK_UNSAFE[\s\S]*?popupController\.loadUrl\(target\)/);
+      /evaluateWebViewLoadIntercept\(target\)[\s\S]*?this\.popupNetworkReady\(\) && this\.recentUserGesture\(\) &&\s*decision\.action === SchemeActionKind\.ALLOW_IN_WEB &&\s*extractWebUrlHost\(target\)\.length > 0[\s\S]*?popupController\.loadUrl\(target, buildAcceptLanguageHeaders\(this\.acceptLanguage\)\)/);
   });
 
   console.log('OK ' + count + ' security-boundary tests passed');

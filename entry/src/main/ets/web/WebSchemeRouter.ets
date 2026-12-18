@@ -104,27 +104,29 @@ function extractScheme(rawUrl: string): string {
   return trimmed.substring(0, colon + 1).toLowerCase();
 }
 
-/** Lowercased hostname of an http(s) URL, without port and userinfo. */
-function extractHost(rawUrl: string): string {
+/** Strict HTTP(S) authority parser shared by routing and OAuth origin display. */
+export function extractWebUrlHost(rawUrl: string): string {
+  if (/[\x00-\x1f\x7f]/.test(rawUrl)) { return ''; }
   const trimmed: string = rawUrl.trim();
-  const schemeEnd: number = trimmed.indexOf('://');
-  if (schemeEnd < 0) {
+  // Reject browser normalization ambiguities before parsing the authority.
+  if (/[\\\x00-\x20\x7f]/.test(trimmed) || /%0[0-9a-f]|%1[0-9a-f]|%7f|%5c/i.test(trimmed)) {
     return '';
   }
-  let rest: string = trimmed.substring(schemeEnd + 3);
-  const pathSlash: number = rest.indexOf('/');
-  if (pathSlash >= 0) {
-    rest = rest.substring(0, pathSlash);
+  const match: RegExpExecArray | null = /^https?:\/\/([^/?#]+)(?:[/?#]|$)/i.exec(trimmed);
+  if (match === null) { return ''; }
+  const authority: string = match[1];
+  if (authority.indexOf('@') >= 0 || authority.indexOf('%') >= 0) { return ''; }
+  const parts: Array<string> = authority.split(':');
+  if (parts.length > 2) { return ''; }
+  if (parts.length === 2 && (!/^[0-9]{1,5}$/.test(parts[1]) ||
+    Number(parts[1]) < 1 || Number(parts[1]) > 65535)) { return ''; }
+  const host: string = parts[0].toLowerCase();
+  if (host.length === 0 || host.length > 253) { return ''; }
+  const labels: Array<string> = host.split('.');
+  for (let i: number = 0; i < labels.length; i++) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(labels[i])) { return ''; }
   }
-  const at: number = rest.lastIndexOf('@');
-  if (at >= 0) {
-    rest = rest.substring(at + 1);
-  }
-  const colon: number = rest.indexOf(':');
-  if (colon >= 0) {
-    rest = rest.substring(0, colon);
-  }
-  return rest.toLowerCase();
+  return host;
 }
 
 /** Whether `host` equals `pattern` or is a subdomain of it. */
@@ -173,6 +175,12 @@ export function evaluateUrlNavigation(rawUrl: string, inAppHosts: Array<string>)
   }
 
   const scheme: string = extractScheme(trimmed);
+  if ((scheme === 'http:' || scheme === 'https:') && extractWebUrlHost(rawUrl).length === 0) {
+    const invalid: SchemeDecision = {
+      action: SchemeActionKind.BLOCK_UNSAFE, url: '', target: '', reason: 'invalid-web-url'
+    };
+    return invalid;
+  }
 
   // System app schemes first — clean dispatch to chooser / dialer / messaging.
   if (scheme === MAILTO) {
@@ -221,7 +229,7 @@ export function evaluateUrlNavigation(rawUrl: string, inAppHosts: Array<string>)
   }
 
   // http(s): route by host.
-  const host: string = extractHost(trimmed);
+  const host: string = extractWebUrlHost(trimmed);
   for (let i = 0; i < hosts.length; i++) {
     if (hostMatches(host, hosts[i])) {
       // App-Linking recursion guard: hosts listed here always resolve
@@ -268,6 +276,12 @@ export function evaluateWebViewLoadIntercept(rawUrl: string): SchemeDecision {
   }
 
   const scheme: string = extractScheme(trimmed);
+  if ((scheme === 'http:' || scheme === 'https:') && extractWebUrlHost(rawUrl).length === 0) {
+    const invalid: SchemeDecision = {
+      action: SchemeActionKind.BLOCK_UNSAFE, url: '', target: '', reason: 'invalid-web-url'
+    };
+    return invalid;
+  }
 
   if (scheme === MAILTO) {
     const mailtoDecision: SchemeDecision = {
@@ -330,7 +344,11 @@ export function evaluateWebViewLoadIntercept(rawUrl: string): SchemeDecision {
  */
 export function isAllowedExternalDispatchUrl(rawUrl: string): boolean {
   const scheme: string = extractScheme(rawUrl);
-  if (scheme === 'http:' || scheme === 'https:' || scheme === MAILTO || scheme === SMS) {
+  if (scheme === 'http:' || scheme === 'https:') {
+    return extractWebUrlHost(rawUrl).length > 0;
+  }
+  if (/[\\\x00-\x1f\x7f]/.test(rawUrl)) { return false; }
+  if (scheme === MAILTO || scheme === SMS) {
     return true;
   }
   return EXTERNAL_APP_SCHEMES.indexOf(scheme) >= 0;

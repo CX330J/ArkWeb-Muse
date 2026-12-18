@@ -1,6 +1,8 @@
 import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
-import { http } from '@kit.NetworkKit';
+import { connection, http } from '@kit.NetworkKit';
+import mihomoNative from 'libmihomo.so';
+import { WebEgressGate } from '../../proxy/core/WebEgressGate';
 import { asset } from '@kit.AssetStoreKit';
 import { pushService } from '@kit.PushKit';
 import { notificationManager } from '@kit.NotificationKit';
@@ -8,6 +10,20 @@ import { cryptoFramework as crypto } from '@kit.CryptoArchitectureKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { CoreServices } from '../CoreServices';
 import { PERSONAL_PROFILE, PERSONAL_SINCE } from './PersonalRoute';
+
+// Native HTTP must enter the same barrier as ArkWeb, including intentional DIRECT.
+// The ingress has no bypass list and native route invalidation closes live sockets.
+function notificationProxy(): connection.HttpProxy {
+  if (!WebEgressGate.isProtected() || !WebEgressGate.isOpen() || WebEgressGate.isWaitingForRoute()) {
+    throw new Error('network-gate');
+  }
+  const port: number = mihomoNative.webEgressPort();
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    throw new Error('network-gate');
+  }
+  const proxy: connection.HttpProxy = { host: '127.0.0.1', port: port, exclusionList: [] };
+  return proxy;
+}
 
 const HOST: string = 'functiongraph.ap-southeast-1.myhuaweicloud.com';
 const SIGNED: string = 'content-type;host;x-sdk-date';
@@ -234,12 +250,17 @@ async function invoke(g: Grant, operation: string, revision: string = ''): Promi
     'Content-Type':'application/json','X-Sdk-Date':stamp,
     'Authorization':ALG + ' Access=' + g.ak + ', SignedHeaders=' + SIGNED + ', Signature=' + signature
   };
+  const proxy: connection.HttpProxy = notificationProxy();
+  const generation: number = WebEgressGate.generation();
   const h = http.createHttp();
   try {
     const options: http.HttpRequestOptions = { method:http.RequestMethod.POST,header:headers,extraData:data,
       connectTimeout:6000,readTimeout:30000,usingCache:false,maxLimit:16384,maxRedirects:0,
-      expectDataType:http.HttpDataType.STRING,usingProxy:false,reuseConnections:false };
+      expectDataType:http.HttpDataType.STRING,usingProxy:proxy,reuseConnections:false };
+    notificationProxy();
     const res = await h.request('https://' + HOST + path,options);
+    notificationProxy();
+    if (generation !== WebEgressGate.generation()) { throw new Error('network-gate'); }
     if (res.responseCode!==200 || typeof res.result!=='string') { throw new Error('http'); }
     const report = JSON.parse(res.result) as TimerReport;
     if (!report || report.state!=='confirmed' || typeof report.enabled!=='boolean' ||

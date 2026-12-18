@@ -57,12 +57,14 @@ import {
 import {
   dispatchExternalScheme,
   evaluateWebViewLoadIntercept,
+  extractWebUrlHost,
   SchemeActionKind,
   SchemeDecision
 } from './WebSchemeRouter';
 
 import { FullscreenVideoOverlayModifier, MetaViewportModifier } from './WebAttributeModifiers';
 import { describeCatchError } from './WebErrorText';
+import { WebEgressGate } from '../proxy/core/WebEgressGate';
 
 // One shared, device-gated instance (see WebAttributeModifiers).
 const FULLSCREEN_VIDEO_OVERLAY: FullscreenVideoOverlayModifier = new FullscreenVideoOverlayModifier();
@@ -93,8 +95,7 @@ export function shouldLoadPopupOnAttach(loadUrlOnAttach: boolean, popupUrl: stri
   if (!loadUrlOnAttach) {
     return false;
   }
-  const target: string = popupUrl.trim().toLowerCase();
-  return target.startsWith('http://') || target.startsWith('https://');
+  return extractWebUrlHost(popupUrl).length > 0;
 }
 
 @Component
@@ -167,6 +168,17 @@ export struct WebOAuthSheet {
   private deferredLoadPending: boolean = false;
   /** Set once the sheet leaves the tree; a disposed booster never re-arms. */
   private disposed: boolean = false;
+  private lastUserGestureMs: number = 0;
+
+  private popupNetworkReady(): boolean {
+    return !this.disposed && this.proxyGateReady && WebEgressGate.isProtected() &&
+      WebEgressGate.isOpen() && !WebEgressGate.isWaitingForRoute();
+  }
+
+  private recentUserGesture(): boolean {
+    const elapsed: number = Date.now() - this.lastUserGestureMs;
+    return this.lastUserGestureMs > 0 && elapsed >= 0 && elapsed <= 1000;
+  }
 
   // ---- 120 Hz touch window (same policy as MuseWebHost) ----
   /**
@@ -270,22 +282,10 @@ export struct WebOAuthSheet {
 
   /** Compact display host, e.g. https://accounts.google.com/o/oauth2 → accounts.google.com. */
   private displayHost(): string {
-    if (this.pageTitle.length > 0) {
-      return this.pageTitle;
-    }
-    if (this.popupTitle.length > 0) {
-      return this.popupTitle;
-    }
-    // Prefer the latest in-sheet navigation over the original popup URL.
+    // Page titles and URL userinfo are controlled by the remote document.
     const raw: string = this.currentUrl.length > 0 ? this.currentUrl : this.popupUrl;
-    if (raw.length === 0) {
-      return '登录';
-    }
-    const schemeEnd: number = raw.indexOf('://');
-    const afterScheme: string = schemeEnd >= 0 ? raw.substring(schemeEnd + 3) : raw;
-    const slashEnd: number = afterScheme.indexOf('/');
-    const host: string = slashEnd >= 0 ? afterScheme.substring(0, slashEnd) : afterScheme;
-    return host.length === 0 ? '登录' : host;
+    const host: string = extractWebUrlHost(raw);
+    return host.length > 0 ? host : '登录';
   }
 
   private resolveHostContext(): common.UIAbilityContext | null {
@@ -303,11 +303,11 @@ export struct WebOAuthSheet {
    * handed to the system; javascript: and unknown schemes are refused.
    * Returns true to abort the navigation.
    */
-  private handleLoadIntercept(requestUrl: string): boolean {
+  private handleLoadIntercept(requestUrl: string, mainFrame: boolean = false): boolean {
     // FAIL-CLOSED PROXY GATE (checked FIRST): abort every http(s) navigation
     // while the proxy is not confirmed, so an OAuth popup can never open a
     // direct socket outside the tunnel and leak the real IP.
-    if (shouldBlockUrlForProxyGate(requestUrl, this.proxyGateReady)) {
+    if (shouldBlockUrlForProxyGate(requestUrl, this.popupNetworkReady())) {
       return true;
     }
     const decision: SchemeDecision = evaluateWebViewLoadIntercept(requestUrl);
@@ -317,13 +317,14 @@ export struct WebOAuthSheet {
     if (decision.action === SchemeActionKind.ALLOW_IN_WEB) {
       return false;
     }
-    if (this.stayInApp) {
+    if (this.stayInApp || this.isIncognito || !this.popupNetworkReady() || !mainFrame || !this.recentUserGesture()) {
       return true;
     }
     const context: common.UIAbilityContext | null = this.resolveHostContext();
     if (context === null) {
       return true;
     }
+    this.lastUserGestureMs = 0;
     dispatchExternalScheme(context, decision);
     return true;
   }
@@ -352,7 +353,8 @@ export struct WebOAuthSheet {
    * requested with the spoofed identity and the document-start scripts.
    */
   private loadPopupUrl(): void {
-    if (this.popupUrl.length === 0) {
+    if (!this.attached || !this.popupNetworkReady() ||
+      !shouldLoadPopupOnAttach(true, this.popupUrl)) {
       return;
     }
     this.setLoadError('');
@@ -382,7 +384,7 @@ export struct WebOAuthSheet {
    * talking directly to the network (P1-APP-11, same policy as MuseWebHost).
    */
   onProxyGateChanged(): void {
-    if (this.proxyGateReady) {
+    if (this.popupNetworkReady()) {
       this.setLoadError('');
       if (this.deferredLoadPending && this.popupUrl.length > 0) {
         this.applyIdentity();
@@ -415,7 +417,7 @@ export struct WebOAuthSheet {
   /** Retry button: clear the error and reload through the verified proxy. */
   private retryLoad(): void {
     this.setLoadError('');
-    if (!this.proxyGateReady) {
+    if (!this.popupNetworkReady()) {
       return;
     }
     this.applyIdentity();
@@ -423,6 +425,7 @@ export struct WebOAuthSheet {
   }
 
   private goBack(): void {
+    if (!this.popupNetworkReady()) { return; }
     try {
       if (this.popupController.accessStep(-1)) {
         this.popupController.backward();
@@ -433,6 +436,7 @@ export struct WebOAuthSheet {
   }
 
   private reload(): void {
+    if (!this.popupNetworkReady()) { return; }
     this.setLoadError('');
     try {
       this.popupController.refresh();
@@ -563,7 +567,7 @@ export struct WebOAuthSheet {
             ? this.documentStartScripts
             : [])
           // --- caching / rendering / smoothness (verified API 26 web.d.ts) ---
-          .cacheMode(CacheMode.Default)
+          .cacheMode(this.isIncognito ? CacheMode.None : CacheMode.Default)
           // 2in1-conditional attribute: applied via modifier (phone/tablet only).
           .attributeModifier(META_VIEWPORT)
           .optimizeParserBudget(true)
@@ -587,7 +591,8 @@ export struct WebOAuthSheet {
             // Per-controller back/forward cache sizing (4 pages / 5 min):
             // back from an SSO redirect is instant instead of a reload.
             configureControllerPerformance(
-              this.popupController, POPUP_BF_CACHE_SIZE, POPUP_BF_CACHE_TTL_SEC);
+              this.popupController, this.isIncognito ? 0 : POPUP_BF_CACHE_SIZE,
+              this.isIncognito ? 0 : POPUP_BF_CACHE_TTL_SEC);
             // P2-13: explicit load ONLY for opener-released plain http(s)
             // links (`loadUrlOnAttach === true`). A true OAuth popup keeps
             // the opener (`window.open('', name)` + form submit /
@@ -596,7 +601,7 @@ export struct WebOAuthSheet {
             // the gate is closed the load is deferred to
             // onProxyGateChanged() and re-checked there.
             if (this.popupUrl.length > 0) {
-              if (!this.proxyGateReady) {
+              if (!this.popupNetworkReady()) {
                 this.deferredLoadPending = true;
               } else if (shouldLoadPopupOnAttach(this.loadUrlOnAttach, this.popupUrl)) {
                 this.loadPopupUrl();
@@ -647,7 +652,7 @@ export struct WebOAuthSheet {
               // Never abort http(s): redirects through SSO / CDN hosts must
               // render in-sheet. tel:/mailto:/app schemes hand off; only
               // javascript: and unknown schemes are swallowed.
-              return this.handleLoadIntercept(event.data.getRequestUrl());
+              return this.handleLoadIntercept(event.data.getRequestUrl(), event.data.isMainFrame());
             } catch (err) {
               // P2-16: fail CLOSED. An introspection failure must never turn
               // into an allowed navigation (a direct-IP leak vector).
@@ -659,17 +664,13 @@ export struct WebOAuthSheet {
             // Subresource kill switch: OAuth popup fetch/XHR/script requests
             // must not reach the network while the gate is closed.
             try {
-              if (!this.proxyGateReady) {
-                const requestUrl: string = event.request.getRequestUrl();
-                if (shouldBlockUrlForProxyGate(requestUrl, false)) {
-                  return buildProxyGateBlockedResponse();
-                }
+              const requestUrl: string = event.request.getRequestUrl();
+              if (shouldBlockUrlForProxyGate(requestUrl, this.popupNetworkReady())) {
+                return buildProxyGateBlockedResponse();
               }
               return continueResourceRequest();
             } catch (err) {
-              return this.proxyGateReady
-                ? continueResourceRequest()
-                : buildProxyGateBlockedResponse();
+              return buildProxyGateBlockedResponse();
             }
           })
           .onErrorReceive((event: OnErrorReceiveEvent) => {
@@ -715,11 +716,12 @@ export struct WebOAuthSheet {
             event.handler.setWebController(null);
             const target: string = event.targetUrl;
             const decision: SchemeDecision = evaluateWebViewLoadIntercept(target);
-            if (this.proxyGateReady && target.length > 0 &&
-              decision.action !== SchemeActionKind.BLOCK_UNSAFE &&
-              (!this.stayInApp || !this.handleLoadIntercept(target))) {
+            if (this.popupNetworkReady() && this.recentUserGesture() &&
+              decision.action === SchemeActionKind.ALLOW_IN_WEB &&
+              extractWebUrlHost(target).length > 0) {
+              this.lastUserGestureMs = 0;
               try {
-                this.popupController.loadUrl(target);
+                this.popupController.loadUrl(target, buildAcceptLanguageHeaders(this.acceptLanguage));
               } catch (err) {
                 appLogger.error(TAG, 'loadUrl(2nd popup) failed: ' + describeCatchError(err));
               }
@@ -741,13 +743,16 @@ export struct WebOAuthSheet {
           // `.onScroll` is deliberately NOT wired (per-frame ArkWeb→ArkTS
           // IPC); the window is derived from coalesced touch samples instead.
           .onTouch((event: TouchEvent): void => {
+            if (event.type === TouchType.Down || event.type === TouchType.Up) {
+              this.lastUserGestureMs = Date.now();
+            }
             this.armFrameRateBoost(event.type);
           })
 
         // ---- Fail-closed overlay (gate closed / load failed) ----
-        if (!this.proxyGateReady || this.loadError.length > 0) {
+        if (!this.popupNetworkReady() || this.loadError.length > 0) {
           Column({ space: 10 }) {
-            if (!this.proxyGateReady) {
+            if (!this.popupNetworkReady()) {
               LoadingProgress()
                 .width(48)
                 .height(48)
