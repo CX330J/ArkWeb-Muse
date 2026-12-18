@@ -22,7 +22,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { emitter } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import { CoreServices } from '../core/CoreServices';
-import { PERSONAL_PUSH_MODE } from '../core/constants/AppConfig';
+import { extractStrictMuseHttpsUrl, PERSONAL_PUSH_MODE } from '../core/constants/AppConfig';
 import { PERSONAL_PROFILE, PERSONAL_TARGET } from '../core/notifications/PersonalRoute';
 import { cloudOwnsChat } from '../core/notifications/MuseTimer';
 import { normalizePoolTargetCount } from '../proxy/core/PoolTargetPolicy';
@@ -2593,8 +2593,11 @@ export class AppCoordinator {
       }
       return;
     }
+    // Revalidate persisted/deferred state at the moment it crosses into a host.
+    this.pendingGateUrl = extractStrictMuseHttpsUrl(this.pendingGateUrl);
     const host: NotificationNavigationHost | null = this.getLiveNotificationHost();
-    if (host !== null && this.proxyGateReady && this.pendingGateUrl.length > 0 &&
+    if (host !== null && this.proxyGateReady && WebEgressGate.isOpen() &&
+      !WebEgressGate.isWaitingForRoute() && this.pendingGateUrl.length > 0 &&
       host.navigate(this.pendingGateUrl)) {
       this.pendingGateUrl = '';
     }
@@ -7112,39 +7115,43 @@ export class AppCoordinator {
   }
 
   loadUrl(url: string): void {
-    if (url.length === 0) {
+    // Validate before storing anything, including URLs queued during a switch.
+    // attachController replays through this same boundary, never a raw load.
+    const target: string = extractStrictMuseHttpsUrl(url);
+    if (target.length === 0) {
       return;
     }
     // P2-APP-20: during a profile switch the live controller belongs to the
     // OLD profile and is about to be destroyed/remounted. Stash the URL; the
     // post-switch attachController() replays it on the NEW controller.
     if (this.switching) {
-      this.pendingRouteUrl = url;
+      this.pendingRouteUrl = target;
       return;
     }
     // P1-2 (audit-2): while the proxy gate is CLOSED, an http(s) load would be
     // aborted by MuseWebHost's onLoadIntercept and the target lost. Hold the
     // sanitized Muse URL as a notification target instead, released the
-    // instant the gate opens. Non-Muse / non-http URLs (about:blank, error
-    // pages) always pass through — they open no socket.
-    if (!this.proxyGateReady && (url.startsWith('https://') || url.startsWith('http://'))) {
-      const safeTarget: string = sanitizeNotificationTargetUrl(url);
-      if (safeTarget.length > 0) {
-        this.pendingGateUrl = safeTarget;
+    // instant the live gate opens. Rejected URLs must never fall through to
+    // the controller or pendingUrl, even when the ready snapshot is stale.
+    if (!this.proxyGateReady || !WebEgressGate.isOpen() || WebEgressGate.isWaitingForRoute()) {
+      const safeTarget: string = sanitizeNotificationTargetUrl(target);
+      if (safeTarget.length === 0) {
         return;
       }
+      this.pendingGateUrl = safeTarget;
+      return;
     }
     const controller: webview.WebviewController | null = this.controller;
     if (controller === null) {
       // Deep link / context-menu navigation before attach: replay on attach.
-      this.pendingUrl = url;
+      this.pendingUrl = target;
       return;
     }
     try {
       const headers: Array<Header> = [
         { headerKey: 'Accept-Language', headerValue: this.activeProfile.fingerprint.acceptLanguage }
       ];
-      controller.loadUrl(url, headers);
+      controller.loadUrl(target, headers);
     } catch (err) {
       CoreServices.logger.warn(TAG, 'loadUrl failed: ' + this.errText(err));
     }

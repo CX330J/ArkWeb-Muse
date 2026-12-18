@@ -129,6 +129,7 @@ import {
   DisplaySync120HzBooster,
   FRAME_BOOST_FLING_MS,
   TOUCH_KIND_DOWN,
+  TOUCH_KIND_UP,
   TOUCH_KIND_MOVE,
   hasFrameBoostDragStarted,
   isFrameBoostReleaseTouch,
@@ -136,6 +137,7 @@ import {
 } from '../core/performance/FrameRateHelper';
 import { HIGH_REFRESH_REQUESTS_KEY, setHighRefreshRequests } from '../core/performance/FrameRateHelper';
 import { appLogger } from '../core/logging/SafeLogger';
+import { extractStrictMuseHttpsUrl } from '../core/constants/AppConfig';
 import {
   APP_FOREGROUND_KEY,
   canReuseNotificationTarget,
@@ -741,6 +743,7 @@ export struct MuseWebHost {
   onNavigationReady?: () => void;
 
   private controller: webview.WebviewController = new webview.WebviewController();
+  private lastUserGestureMs: number = 0;
   private recoveryPolicy: RenderRecoveryPolicy = new RenderRecoveryPolicy();
   private anrPolicy: RenderAnrPolicy = new RenderAnrPolicy();
   private perfTracker: WebPerfTracker = new WebPerfTracker();
@@ -1562,14 +1565,15 @@ export struct MuseWebHost {
    * race must never surface as an uncaught exception.
    */
   private safeLoadUrl(target: string): boolean {
-    if (target.length === 0 || !this.canTouchController()) {
+    const canonicalUrl: string = extractStrictMuseHttpsUrl(target);
+    if (canonicalUrl.length === 0 || !this.canTouchController()) {
       return false;
     }
     try {
       this.dispatchFailed = false;
-      this.navigation.request(target, WebEgressGate.generation(), undefined, true);
+      this.navigation.request(canonicalUrl, WebEgressGate.generation(), undefined, true);
       appLogger.info(TAG, 'host dispatch epoch=' + WebEgressGate.generation().toString());
-      this.controller.loadUrl(target,
+      this.controller.loadUrl(canonicalUrl,
         buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage));
       return true;
     } catch (err) {
@@ -1770,11 +1774,13 @@ export struct MuseWebHost {
   }
 
   private navigateNotificationTarget(target: string): boolean {
-    if (!this.proxyGateReady || !WebEgressGate.isOpen() || !this.canTouchController()) {
+    const canonicalUrl: string = extractStrictMuseHttpsUrl(target);
+    if (canonicalUrl.length === 0 || !this.proxyGateReady || !WebEgressGate.isOpen() ||
+      WebEgressGate.isWaitingForRoute() || !this.canTouchController()) {
       return false;
     }
     const rendererReady: boolean = !this.deferredRenderRecovery && this.reloadTimerId < 0;
-    if (rendererReady && canReuseNotificationTarget(target, this.currentUrlSafe(), this.navigation.requestedUrl(),
+    if (rendererReady && canReuseNotificationTarget(canonicalUrl, this.currentUrlSafe(), this.navigation.requestedUrl(),
       this.navigation.hasContent, this.isLoading)) {
       appLogger.info(TAG, 'notification navigation reused existing target');
       return true;
@@ -1783,7 +1789,7 @@ export struct MuseWebHost {
     if (firstLoad) {
       this.markLoadStarted();
     }
-    const started: boolean = firstLoad ? this.dispatchBlanklessLoad(target) : this.safeLoadUrl(target);
+    const started: boolean = firstLoad ? this.dispatchBlanklessLoad(canonicalUrl) : this.safeLoadUrl(canonicalUrl);
     if (!started) {
       return false;
     }
@@ -2090,6 +2096,9 @@ export struct MuseWebHost {
    */
   private onWebTouch(event: TouchEvent): void {
     const kind: number = event.type;
+    if (kind === TOUCH_KIND_DOWN || kind === TOUCH_KIND_UP) {
+      this.lastUserGestureMs = Date.now();
+    }
     if (kind === TOUCH_KIND_DOWN) {
       this.frameBoostGestureActive = false;
       this.lastTouchDownXvp = -1;
@@ -2353,6 +2362,11 @@ export struct MuseWebHost {
     return true;
   }
 
+  private recentUserGesture(): boolean {
+    const elapsed: number = Date.now() - this.lastUserGestureMs;
+    return this.lastUserGestureMs > 0 && elapsed >= 0 && elapsed <= 1000;
+  }
+
   private handleSchemeDecision(decision: SchemeDecision, request: WebResourceRequest): boolean {
     if (decision.action === SchemeActionKind.BLOCK_UNSAFE) {
       return true; // swallow javascript: & friends
@@ -2360,11 +2374,15 @@ export struct MuseWebHost {
     if (decision.action === SchemeActionKind.ALLOW_IN_WEB) {
       return false; // let ArkWeb proceed
     }
+    if (!request.isMainFrame() || !this.recentUserGesture()) {
+      return true;
+    }
     // OPEN_EXTERNAL_WANT / DIAL_PHONE need a UIAbility context.
     const context: common.UIAbilityContext | undefined = this.resolveContext();
     if (context === undefined) {
       return true; // no context — refuse silently rather than leak out
     }
+    this.lastUserGestureMs = 0;
     dispatchExternalScheme(context, decision);
     return true;
   }
@@ -2621,7 +2639,7 @@ export struct MuseWebHost {
               // the proxy tunnel. Local resource:/about:/blob: pages still
               // load so the fingerprint self-test keeps working; top-level
               // data: navigations are refused by evaluateWebViewLoadIntercept.
-              if (shouldBlockUrlForProxyGate(requestUrl, this.proxyGateReady)) {
+              if (shouldBlockUrlForProxyGate(requestUrl, this.proxyGateReady && WebEgressGate.isOpen())) {
                 return true;
               }
               // NEVER abort http(s) once the gate is open: server redirects
@@ -2648,7 +2666,7 @@ export struct MuseWebHost {
             // This callback fires for EVERY subresource (icons, JS chunks,
             // images, fonts), so the open-gate path performs no URL read, no
             // parsing and no allocation at all.
-            if (this.proxyGateReady || WebEgressGate.isWaitingForRoute()) {
+            if ((this.proxyGateReady && WebEgressGate.isOpen()) || WebEgressGate.isWaitingForRoute()) {
               // During a handoff new sockets can only wait at the protected
               // loopback ingress. A synthetic 403 would reach the application.
               return continueResourceRequest();

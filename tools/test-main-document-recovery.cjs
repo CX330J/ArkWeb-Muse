@@ -18,6 +18,7 @@ function library(name) {
 }
 const nav = library('web/HandoffNavigation');
 const policy = library('web/HandoffGatePolicy');
+const config = library('core/constants/AppConfig');
 const HOME_URL = 'https://muse.ai';
 function method(name) {
   const offset = Math.max(host.indexOf('\n  private ' + name + '('), host.indexOf('\n  ' + name + '('));
@@ -56,7 +57,7 @@ function fixture(verb = 'GET', url = HOME_URL) {
   let now = 0, seq = 0, epoch = 3, open = true, current = url;
   const timers = new Map(), loads = [], network = [];
   const ctx = {
-    ...nav, ...policy, HOME_URL, TAG: 'test', ERROR_PAGE_RAWFILE: errorPage, $rawfile: name => 'resource://rawfile/' + name,
+    ...nav, ...policy, ...config, HOME_URL, TAG: 'test', ERROR_PAGE_RAWFILE: errorPage, $rawfile: name => 'resource://rawfile/' + name,
     INITIAL_GET_RETRY_DELAY_MS: delay, StartupOverlayEvent: {}, WebNavCommand: { RELOAD: 'reload' },
     WebEgressGate: { isOpen: () => open, generation: () => epoch, isProtected: () => true, isWaitingForRoute: () => false },
     appLogger: { info: noop, warn: noop }, beginPostGatePrewarmEpoch: () => 1,

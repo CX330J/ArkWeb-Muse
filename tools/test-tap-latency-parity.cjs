@@ -109,10 +109,10 @@ test('onWebTouch arms the 120Hz pump only after a real drag and keeps taps gestu
     hostMethod(host, 'onWebTouch', 'private ') + '\n}', {
     compilerOptions: { target: ts.ScriptTarget.ES2021 }
   }).outputText;
-  const TouchHarness = new Function('TOUCH_KIND_DOWN', 'TOUCH_KIND_MOVE',
+  const TouchHarness = new Function('TOUCH_KIND_DOWN', 'TOUCH_KIND_UP', 'TOUCH_KIND_MOVE',
     'isFrameBoostReleaseTouch', 'hasFrameBoostDragStarted',
     touchSource + '\nreturn Harness;')(
-    frameRate.TOUCH_KIND_DOWN, frameRate.TOUCH_KIND_MOVE,
+    frameRate.TOUCH_KIND_DOWN, frameRate.TOUCH_KIND_UP, frameRate.TOUCH_KIND_MOVE,
     frameRate.isFrameBoostReleaseTouch, frameRate.hasFrameBoostDragStarted);
   const page = new TouchHarness();
   page.frameBoostGestureActive = false;

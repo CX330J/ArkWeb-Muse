@@ -26,7 +26,7 @@ import { PERSONAL_PUSH_MODE } from '../core/constants/AppConfig';
 import { CoreServices } from '../core/CoreServices';
 import { AppCoordinator } from '../app/AppCoordinator';
 import { appLogger } from '../core/logging/SafeLogger';
-import { isAllowedMuseHost } from '../core/constants/AppConfig';
+import { extractStrictMuseHttpsUrl } from '../core/constants/AppConfig';
 import { cloudPushSupported, getCloudPushDeliveryId } from '../core/notifications/CloudPushService';
 import {
   INSET_TOP_VP,
@@ -548,7 +548,7 @@ export default class EntryAbility extends UIAbility {
   // ==================== Deep links ====================
 
   /**
-   * Returns want.uri when it is an https URL on an allowed muse.ai host,
+   * Returns a canonical HTTPS URL on an allowed muse.ai host,
    * otherwise '' (never throws, never logs the raw URL).
    */
   private extractAllowedDeepLink(want: Want): string {
@@ -556,11 +556,12 @@ export default class EntryAbility extends UIAbility {
     if (uri === undefined || uri.length === 0) {
       return '';
     }
-    if (!isAllowedMuseHost(uri)) {
+    const canonicalUrl: string = extractStrictMuseHttpsUrl(uri);
+    if (canonicalUrl.length === 0) {
       appLogger.warn(TAG, 'deep link rejected (host not allowed)');
       return '';
     }
-    return uri;
+    return canonicalUrl;
   }
 
   /**
@@ -600,7 +601,7 @@ export default class EntryAbility extends UIAbility {
     const profileId: string = this.readWantString(parameters, 'muse.profileId');
     const sessionId: string = this.readWantString(parameters, 'muse.sessionId');
     const rawUrl: string = this.readWantString(parameters, 'muse.url');
-    const url: string = rawUrl.length > 0 && isAllowedMuseHost(rawUrl) ? rawUrl : '';
+    const url: string = extractStrictMuseHttpsUrl(rawUrl);
     if (profileId.length === 0 && sessionId.length === 0 && url.length === 0) {
       return '';
     }

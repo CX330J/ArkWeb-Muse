@@ -32,47 +32,56 @@ export const WEB_CONNECTION_TIMEOUT_S: number = 15;
 export const WEB_SOCKET_IDLE_TIMEOUT_S: number = 90;
 
 /**
- * Validates a URL (typically `want.uri`) for the muse.ai deep-link surface.
- *
- * Accepts only `https:` URLs whose host is exactly `muse.ai` or any
- * `*.muse.ai` subdomain. Pure string parsing — no URL class dependency, so
- * a malformed or hostile input can never throw out of this function.
- *
- * Returns true only for https + allowed host.
+ * Parse an unambiguous canonical HTTPS authority before ArkWeb sees it.
+ * Only the literal lowercase scheme and an absent or exact :443 port are
+ * accepted. Host case is normalized; credentials, IP literals and encoded
+ * authority delimiters are never accepted. This pure helper cannot throw.
  */
-export function isAllowedMuseHost(url: string): boolean {
-  if (url.length === 0 || url.length <= HTTPS_PREFIX.length ||
-    /[\x00-\x20\x7f\\]/.test(url) || /%(?:0[0-9a-f]|1[0-9a-f]|5c|7f)/i.test(url)) {
-    return false;
-  }
-  if (!url.toLowerCase().startsWith(HTTPS_PREFIX)) {
-    return false;
+export function extractStrictHttpsHostname(url: string): string {
+  if (typeof url !== 'string' || !url.startsWith(HTTPS_PREFIX) ||
+    /[\s\x00-\x20\x7f\\]/.test(url) || /%(?:0[0-9a-f]|1[0-9a-f]|5c|7f)/i.test(url)) {
+    return '';
   }
   const rest: string = url.substring(HTTPS_PREFIX.length);
   const endIndex: number = rest.search(/[/?#]/);
   const authority: string = endIndex >= 0 ? rest.substring(0, endIndex) : rest;
   if (authority.length === 0 || /[@\[\]%]/.test(authority)) {
-    return false;
+    return '';
   }
   const colonIndex: number = authority.indexOf(':');
   let host: string = authority;
   if (colonIndex >= 0) {
-    if (authority.indexOf(':', colonIndex + 1) >= 0) { return false; }
+    if (authority.substring(colonIndex + 1) !== '443') { return ''; }
     host = authority.substring(0, colonIndex);
-    const portText: string = authority.substring(colonIndex + 1);
-    if (!/^[0-9]{1,5}$/.test(portText)) { return false; }
-    const port: number = Number(portText);
-    if (port < 1 || port > 65535) { return false; }
   }
   const normalized: string = host.toLowerCase();
-  if (normalized.length === 0 || normalized.length > 253 || normalized.endsWith('.')) { return false; }
+  if (normalized.length === 0 || normalized.length > 253 || normalized.endsWith('.')) { return ''; }
   const labels: Array<string> = normalized.split('.');
   for (const label of labels) {
     if (label.length === 0 || label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) {
-      return false;
+      return '';
     }
   }
-  if (normalized === MUSE_BASE_HOST) { return true; }
+  return normalized;
+}
+
+/** Return a validated Muse HTTPS URL with lowercase host and no default port. */
+export function extractStrictMuseHttpsUrl(url: string): string {
+  const host: string = extractStrictHttpsHostname(url);
   const suffix: string = '.' + MUSE_BASE_HOST;
-  return normalized.length > suffix.length && normalized.endsWith(suffix);
+  if (host !== MUSE_BASE_HOST && !(host.length > suffix.length && host.endsWith(suffix))) {
+    return '';
+  }
+  const rest: string = url.substring(HTTPS_PREFIX.length);
+  const endIndex: number = rest.search(/[/?#]/);
+  let tail: string = endIndex >= 0 ? rest.substring(endIndex) : '';
+  if (tail.startsWith('?') || tail.startsWith('#')) {
+    tail = '/' + tail;
+  }
+  return HTTPS_PREFIX + host + tail;
+}
+
+/** Strict HTTPS Muse allowlist shared by every native navigation boundary. */
+export function isAllowedMuseHost(url: string): boolean {
+  return extractStrictMuseHttpsUrl(url).length > 0;
 }

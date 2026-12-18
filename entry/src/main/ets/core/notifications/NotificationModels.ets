@@ -11,7 +11,7 @@
  * be exercised by the local Hypium JSVM without NotificationKit stubs.
  */
 
-import { isAllowedMuseHost, MUSE_HOME_URL } from '../constants/AppConfig';
+import { extractStrictMuseHttpsUrl, MUSE_HOME_URL } from '../constants/AppConfig';
 
 /** Notification category — drives the HarmonyOS SlotType in the service. */
 export type NotificationKind = 'chat' | 'task' | 'approval' | 'system';
@@ -238,8 +238,8 @@ export function nextNotificationNonce(): number {
  * Query strings and fragments are REMOVED: OAuth callbacks
  * (`?code=...&state=...`), share tokens (`#access_token=...`) and other
  * sensitive parameters otherwise persist inside the WantAgent parameters and
- * AppStorage long after the notification is gone. Userinfo and port are also
- * dropped so the stored value is a clean muse origin + path.
+ * AppStorage long after the notification is gone. Userinfo and non-default
+ * ports are rejected; the default port is removed.
  *
  * Kept for callers that must never persist any query/fragment at all.
  * Jump targets that need path + safe query + safe hash fidelity use
@@ -249,11 +249,11 @@ export function nextNotificationNonce(): number {
  * so a hostile input can never throw.
  */
 export function sanitizeNotificationUrl(rawUrl: string): string {
-  const trimmed: string = rawUrl.trim();
-  if (trimmed.length === 0 || !isAllowedMuseHost(trimmed)) {
+  const canonical: string = extractStrictMuseHttpsUrl(rawUrl);
+  if (canonical.length === 0) {
     return '';
   }
-  const rest: string = trimmed.substring('https://'.length);
+  const rest: string = canonical.substring('https://'.length);
   let cut: number = rest.length;
   const queryIndex: number = rest.indexOf('?');
   if (queryIndex >= 0 && queryIndex < cut) {
@@ -265,23 +265,15 @@ export function sanitizeNotificationUrl(rawUrl: string): string {
   }
   const withoutSensitiveTail: string = rest.substring(0, cut);
   const slashIndex: number = withoutSensitiveTail.indexOf('/');
-  let authority: string = slashIndex >= 0
+  const authority: string = slashIndex >= 0
     ? withoutSensitiveTail.substring(0, slashIndex)
     : withoutSensitiveTail;
   const path: string = slashIndex >= 0 ? withoutSensitiveTail.substring(slashIndex) : '/';
-  const atIndex: number = authority.lastIndexOf('@');
-  if (atIndex >= 0) {
-    authority = authority.substring(atIndex + 1);
-  }
-  const colonIndex: number = authority.indexOf(':');
-  if (colonIndex >= 0) {
-    authority = authority.substring(0, colonIndex);
-  }
   const host: string = authority.toLowerCase();
   if (host.length === 0) {
     return '';
   }
-  return 'https://' + host + path;
+  return extractStrictMuseHttpsUrl('https://' + host + path);
 }
 
 /** Query keys that carry only in-app routing identifiers (never secrets). */
@@ -307,18 +299,18 @@ function isAsciiLetter(code: number): boolean {
   return (code >= 0x41 && code <= 0x5A) || (code >= 0x61 && code <= 0x7A);
 }
 
-/** Raw C0 / DEL control characters poison a URL (CR/LF header injection). */
+/** Controls and backslashes can change the browser's interpretation of a URL. */
 function hasControlCharacters(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
     const code: number = value.charCodeAt(i);
-    if (code < 0x20 || code === 0x7F) {
+    if (code < 0x20 || code === 0x7F || code === 0x5C) {
       return true;
     }
   }
   return false;
 }
 
-/** Percent-encoded C0 / DEL bytes (`%0d`, `%0a`, `%00`, …) are just as bad. */
+/** Encoded controls and backslashes are rejected before any reconstruction. */
 function hasEncodedControlCharacters(value: string): boolean {
   for (let i = 0; i + 2 < value.length; i++) {
     if (value.charAt(i) !== '%') {
@@ -330,7 +322,7 @@ function hasEncodedControlCharacters(value: string): boolean {
       continue;
     }
     const decoded: number = high * 16 + low;
-    if (decoded < 0x20 || decoded === 0x7F) {
+    if (decoded < 0x20 || decoded === 0x7F || decoded === 0x5C) {
       return true;
     }
   }
@@ -441,16 +433,12 @@ function sanitizeTargetQuery(rawQuery: string): string {
  * hostile input can never throw.
  */
 export function sanitizeNotificationTargetUrl(rawUrl: string): string {
-  const trimmed: string = rawUrl.trim();
-  if (trimmed.length === 0 || hasControlCharacters(trimmed)
-    || hasEncodedControlCharacters(trimmed)) {
+  const canonical: string = extractStrictMuseHttpsUrl(rawUrl);
+  if (canonical.length === 0 || hasControlCharacters(rawUrl)
+    || hasEncodedControlCharacters(rawUrl)) {
     return '';
   }
-  // Scheme + host allowlist (also rejects muse.ai.evil.com suffix tricks).
-  if (!isAllowedMuseHost(trimmed)) {
-    return '';
-  }
-  const rest: string = trimmed.substring(HTTPS_PREFIX.length);
+  const rest: string = canonical.substring(HTTPS_PREFIX.length);
   let authorityEnd: number = rest.length;
   const slashIndex: number = rest.indexOf('/');
   if (slashIndex >= 0 && slashIndex < authorityEnd) {
@@ -510,7 +498,7 @@ export function sanitizeNotificationTargetUrl(rawUrl: string): string {
       hashFragment = rawFragment;
     }
   }
-  return HTTPS_PREFIX + host + path + query + hashFragment;
+  return extractStrictMuseHttpsUrl(HTTPS_PREFIX + host + path + query + hashFragment);
 }
 
 function readOptionalId(value: number | undefined): number {
@@ -599,11 +587,13 @@ export function parseNotificationRoute(raw: string): NotificationRoute | null {
   const profileId: string = readOptionalString(parsed.profileId);
   const sessionId: string = readOptionalString(parsed.sessionId);
   const decodedUrl: string = readOptionalString(parsed.url);
+  const canonicalUrl: string = extractStrictMuseHttpsUrl(decodedUrl);
   // A non-empty but unsafe URL poisons the route: never navigate off-muse.
-  if (decodedUrl.length > 0 && !isAllowedMuseHost(decodedUrl)) {
+  if (decodedUrl.length > 0 && canonicalUrl.length === 0) {
     return null;
   }
-  const rawUrl: string = notificationConversationTarget(decodedUrl, sessionId, parsed.mainConversation === true);
+  const rawUrl: string = extractStrictMuseHttpsUrl(
+    notificationConversationTarget(canonicalUrl, sessionId, parsed.mainConversation === true));
   if (profileId.length === 0 && sessionId.length === 0 && rawUrl.length === 0) {
     return null;
   }
