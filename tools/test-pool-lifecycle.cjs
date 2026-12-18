@@ -109,7 +109,7 @@ function fixture() {
     manager.stopStandbyProbeKernel = () => {}; manager.stopStickyHeartbeat = () => {};
     manager.clearPostBootPoolReplenish = () => {}; manager.clearPostBootSilentWarmup = () => {};
     manager.stopNetworkWatcher = () => {};
-    manager.shutdown();
+    await manager.shutdown();
     assert.equal(manager.poolPersistTimer, -1);
     const size = timers.size; manager.scheduleValidatedPoolSave(); assert.equal(timers.size, size);
     manager.recordMeasuredDelay(chainName, 50); assert.equal(manager.measuredDelays.size, 0);

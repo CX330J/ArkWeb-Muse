@@ -186,7 +186,7 @@ test('stop, confirmed disable, failed disable and shutdown release the transitio
     assert.equal(manager.snapshot.networkTransitionPending, true);
     MihomoCore.stop = () => ({ ok: !operation.startsWith('failed') });
     if (operation === 'stop') manager.stopNetworkWatcher();
-    else if (operation.endsWith('shutdown')) manager.shutdown();
+    else if (operation.endsWith('shutdown')) await manager.shutdown();
     else await manager.disable();
     assert.equal(manager.snapshot.networkTransitionPending, false, operation);
     assert.equal(manager.pendingAutomationEval, false);

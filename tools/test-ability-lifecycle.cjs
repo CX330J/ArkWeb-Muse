@@ -293,8 +293,8 @@ async function test(name, run) { await run(); checks++; console.log('PASS ' + na
     value.handleNetworkChange = async () => { drained++; };
     value.notifyPoolChanged = async () => { drained++; };
     const generation = value.lifecycleGeneration, stopped = nativeStops;
-    value.shutdown(); assert.deepEqual(ordering.slice(-2), ['block', 'stop']);
-    value.shutdown(); assert.equal(nativeStops, stopped + 1);
+    await value.shutdown(); assert.deepEqual(ordering.slice(-2), ['block', 'stop']);
+    await value.shutdown(); assert.equal(nativeStops, stopped + 1);
     assert.equal(value.lifecycleGeneration, generation + 1);
     value.pendingAutomationEval = true; value.pendingPoolChanged = true;
     value.drainPendingLifecycleWork(); await ticks(); assert.equal(drained, 0);
@@ -317,7 +317,7 @@ async function test(name, run) { await run(); checks++; console.log('PASS ' + na
         value.ensureCoreLoadedAsync = () => gate.promise;
         value.buildActiveConfig = () => assert.fail('dead boot generated config');
       } else value.startCore = () => boundary === 'start' ? gate.promise : Promise.resolve({ ok: true });
-      const pending = value.enableForStartup(); await ticks(); value.shutdown();
+      const pending = value.enableForStartup(); await ticks(); await value.shutdown();
       gate.resolve(boundary === 'settings' ? snap : { ok: true });
       assert.equal(await pending, false); await ticks();
       assert.equal(published.includes(ProxyRuntimeState.RUNNING), false);
@@ -329,13 +329,13 @@ async function test(name, run) { await run(); checks++; console.log('PASS ' + na
     config.enabled = true; config.defaultWifiAction = NetworkAutoAction.ENABLE_STANDARD; config.ssidRules = [];
     value.getAutomationConfig = () => gate.promise;
     value.setModeInternal = () => assert.fail('dead automation changed mode');
-    const pending = value.applyAutomationNow(); await ticks(); value.shutdown(); gate.resolve(config);
+    const pending = value.applyAutomationNow(); await ticks(); await value.shutdown(); gate.resolve(config);
     await pending;
   });
   await test('late disable cannot stop a recreated Ability kernel', async () => {
     const value = manager(), gate = deferred(); value.state = ProxyRuntimeState.RUNNING;
     value.settings = { saveEnabled: () => gate.promise };
-    const pending = value.disable(); value.shutdown(); const stopped = nativeStops;
+    const pending = value.disable(); await value.shutdown(); const stopped = nativeStops;
     gate.resolve(); await pending; assert.equal(nativeStops, stopped);
     await value.disable(); assert.equal(await value.restartIfRunning(), false);
     assert.equal(await value.ensureStandbyProbeKernelReady(), false);
@@ -346,7 +346,7 @@ async function test(name, run) { await run(); checks++; console.log('PASS ' + na
     const value = manager(), gate = deferred(), published = [];
     value.state = ProxyRuntimeState.RUNNING; value.publish = state => published.push(state);
     value.startCore = () => gate.promise;
-    const pending = value.restartIfRunning(); value.shutdown(); gate.resolve({ ok: true });
+    const pending = value.restartIfRunning(); await value.shutdown(); gate.resolve({ ok: true });
     assert.equal(await pending, false);
     assert.equal(published.includes(ProxyRuntimeState.RUNNING), false);
   });
