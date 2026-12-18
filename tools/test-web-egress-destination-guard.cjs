@@ -1,0 +1,37 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const root = path.resolve(__dirname, '..');
+const cpp = fs.readFileSync(path.join(root, 'entry/src/main/cpp/web_egress_gate.cpp'), 'utf8');
+const nativeTest = fs.readFileSync(path.join(__dirname, 'test-web-egress-native.cpp'), 'utf8');
+const allowOutbound = cpp.slice(cpp.indexOf('bool AllowOutbound('), cpp.indexOf('bool SendAll('));
+const serve = cpp.slice(cpp.indexOf('void Serve('), cpp.indexOf('struct RelayJob'));
+
+assert.match(cpp, /RELAY_THREAD_STACK_BYTES = 512 \* 1024/);
+assert.match(allowOutbound, /CurrentLocked\(gate, route\).*gate\.route\.upstreamPort == route\.upstreamPort/);
+assert.match(allowOutbound, /gate\.waitingForRoute[\s\S]*gate\.pausedProxyPort == route\.upstreamPort/);
+assert.match(allowOutbound, /gate\.route\.directNetworkId != route\.directNetworkId/);
+assert.match(serve, /DirectRequest\(request, headerEnd, host, port, tunnel, forward, forbidden\)/);
+assert.match(serve, /HTTP\/1\.1 403 Forbidden/);
+assert.ok(serve.indexOf('DirectRequest(') < serve.indexOf('Connect("127.0.0.1", route.upstreamPort'),
+  'destination validation precedes proxy forwarding');
+
+for (const host of ['localhost', 'LOCALHOST.', 'a.localhost', '127.0.0.1', '127.1', '0x7f.0.0.1',
+  '0177.0.0.1', '2130706433', '10.1.2.3', '100.64.0.1', '100.127.255.254', '172.31.1.1', '0.1.2.3', '192.0.0.1',
+  '192.168.1.1', '198.18.0.1', '198.19.255.254', '169.254.1.1', '224.0.0.1', '240.0.0.1', '[::]', '[::1]',
+  '[fc00::1]', '[fe80::1]', '[ff02::1]', '[::ffff:127.0.0.1]', '[::ffff:7f00:1]',
+  '[0:0:0:0:0:ffff:c0a8:0101]']) {
+  assert.ok(nativeTest.includes(`"${host}"`), `native 403 corpus includes ${host}`);
+}
+for (const host of ['example.com', '8.8.8.8', '192.0.1.1', '[2001:4860:4860::8888]']) {
+  assert.ok(nativeTest.includes(`"${host}"`), `native public corpus includes ${host}`);
+}
+assert.match(nativeTest, /stale direct epoch cannot dial a literal/);
+assert.match(nativeTest, /second handoff keeps the protected tunnel paused/);
+assert.match(nativeTest, /forbidden destination receives 403 before forwarding to mihomo/);
+assert.match(nativeTest, /IPv6 zone identifiers fail closed/);
+
+console.log('PASS native destination guard, 512 KiB stack, locked route-state checks and regression corpus');

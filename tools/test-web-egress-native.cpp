@@ -189,6 +189,17 @@ bool SendAll(int fd, const char *data, size_t length)
     return true;
 }
 
+std::string GateResponse(int gate, const std::string &authority)
+{
+    const int client = Dial(gate);
+    if (client < 0) return {};
+    const std::string request = "GET http://" + authority + "/ HTTP/1.1\r\nHost: " + authority + "\r\nConnection: close\r\n\r\n";
+    Send(client, request);
+    const std::string response = Read(client);
+    close(client);
+    return response;
+}
+
 bool ReceiveExact(int fd, char *data, size_t length)
 {
     size_t received = 0;
@@ -344,11 +355,9 @@ void TestAddresses(int gate)
             getsockname(listener, address, &length) == 0, "numeric loopback fixture");
         const int port = ntohs(ipv6 ? v6.sin6_port : v4.sin_port);
         const int client = Tunnel(gate, (ipv6 ? "[::1]:" : "127.0.0.2:") + std::to_string(port));
-        const int origin = AcceptPeer(listener);
-        Require(client >= 0 && Send(client, "literal") && ReceiveMatches(origin, "literal") &&
-            resolverCalls == before, ipv6 ? "IPv6 literal bypasses DNS" : "IPv4 literal bypasses DNS");
-        close(client);
-        close(origin);
+        pollfd pending{listener, POLLIN, 0};
+        Require(client < 0 && poll(&pending, 1, 100) == 0 && resolverCalls == before,
+            ipv6 ? "IPv6 loopback destination is rejected before dialing" : "IPv4 loopback destination is rejected before dialing");
         close(listener);
     }
 
@@ -662,7 +671,7 @@ void TestHalfClose(int gate)
 {
     int port;
     const int listener = Listen(port);
-    const std::string authority = "127.0.0.1:" + std::to_string(port);
+    const std::string authority = "fixture.test:" + std::to_string(port);
     const std::string request(65539, 'q');
     const std::string response(131079, 'r');
     int client = Tunnel(gate, authority);
@@ -700,7 +709,7 @@ void TestDirectHeaders(int gate)
 {
     int port;
     const int listener = Listen(port);
-    const std::string authority = "127.0.0.1:" + std::to_string(port);
+    const std::string authority = "fixture.test:" + std::to_string(port);
     const std::string host = "Host: " + authority + "\r\n";
     const std::string proxyHeaders = "Proxy-Connection: keep-alive\r\nProxy-Authorization: test-only\r\n";
     const std::string wsHeaders = "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat\r\n";
@@ -783,7 +792,7 @@ void TestListenerFaults()
     Require(gate > 0 && threadStarts == 2, "retry reuses watchdog and starts one poller");
     int port;
     const int listener = Listen(port);
-    const std::string authority = "127.0.0.1:" + std::to_string(port);
+    const std::string authority = "fixture.test:" + std::to_string(port);
     for (int fault : {POLLERR, POLLNVAL}) {
         Require(muse::OpenWebEgressGate(0, 1), "open direct for injected listener fault");
         resourceFaults = 3;
@@ -832,10 +841,35 @@ int main()
     FixtureServer *proxy = new FixtureServer(true);
     const int gate = muse::EnsureWebEgressGate();
     Require(gate > 0, "gate starts on loopback");
-    const std::string authority = "127.0.0.1:" + std::to_string(echo->port);
+    const std::string authority = "fixture.test:" + std::to_string(echo->port);
     Require(Tunnel(gate, authority) < 0 && echo->accepted == 0, "starts blocked");
     Require(!muse::OpenWebEgressGate(0, 0), "unknown direct network fails closed");
     Require(muse::OpenWebEgressGate(0, 1), "open intentional direct");
+    for (const std::string &host : {"localhost", "LOCALHOST.", "a.localhost", "127.0.0.1", "127.1",
+        "0x7f.0.0.1", "0177.0.0.1", "2130706433", "10.1.2.3", "100.64.0.1", "172.31.1.1",
+        "0.1.2.3", "100.127.255.254", "169.254.1.1", "192.0.0.1", "192.168.1.1",
+        "198.18.0.1", "198.19.255.254", "224.0.0.1", "240.0.0.1",
+        "[::]", "[::1]", "[fc00::1]", "[fe80::1]", "[ff02::1]", "[::ffff:127.0.0.1]",
+        "[::ffff:7f00:1]", "[0:0:0:0:0:ffff:c0a8:0101]"}) {
+        const std::string response = GateResponse(gate, host);
+        Require(response.find("HTTP/1.1 403 Forbidden") == 0, "private literal destination receives 403");
+    }
+    Require(GateResponse(gate, "example.com").find("HTTP/1.1 403 Forbidden") != 0,
+        "public DNS destination is not rejected by the private-address filter");
+    Require(GateResponse(gate, "8.8.8.8").find("HTTP/1.1 403 Forbidden") != 0,
+        "public IPv4 destination is not rejected by the private-address filter");
+    Require(GateResponse(gate, "192.0.1.1").find("HTTP/1.1 403 Forbidden") != 0,
+        "192.0.0.0/24 rule does not expand into neighboring public addresses");
+    Require(GateResponse(gate, "[2001:4860:4860::8888]").find("HTTP/1.1 403 Forbidden") != 0,
+        "public IPv6 destination is not rejected by the private-address filter");
+    Require(GateResponse(gate, "[fe80::1%25eth0]").empty(), "IPv6 zone identifiers fail closed");
+    Require(muse::OpenWebEgressGate(proxy->port, 0), "open verified proxy for destination validation");
+    const int proxyAcceptedBefore = proxy->accepted.load();
+    Require(GateResponse(gate, "127.0.0.1").find("HTTP/1.1 403 Forbidden") == 0 &&
+        proxy->accepted.load() == proxyAcceptedBefore,
+        "forbidden destination receives 403 before forwarding to mihomo");
+    muse::BlockWebEgressGate();
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct route after proxy destination validation");
 #ifdef MUSE_TEST_LISTENER_FAULTS
     TestAcceptAcrossImmediateReopen(gate, authority);
 #endif
@@ -883,7 +917,7 @@ int main()
     Require(muse::OpenWebEgressGate(0, 1), "restore direct after native network checks");
     int pushPort;
     const int pushListener = Listen(pushPort);
-    const int inbound = Tunnel(gate, "127.0.0.1:" + std::to_string(pushPort));
+    const int inbound = Tunnel(gate, "fixture.test:" + std::to_string(pushPort));
     const int pushPeer = AcceptPeer(pushListener);
     Require(inbound >= 0, "direct inbound fixture establishes");
     muse::testing::SetDefaultNetworkForTest(2);
