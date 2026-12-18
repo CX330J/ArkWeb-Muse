@@ -24,22 +24,19 @@ let writeCount = 0;
 const files = new Map();
 const fakeFileIo = {
   OpenMode: { CREATE: 1, READ_WRITE: 2, TRUNC: 4 },
-  openSync(filePath) {
+  async open(filePath) {
     if (failWrite) throw new Error('disk full');
     return { fd: filePath };
   },
-  writeSync(fd, data) {
-    writeCount++;
-    files.set(fd, String(data));
-  },
-  closeSync() {},
-  readTextSync(filePath) {
+  async write(fd, data) { writeCount++; files.set(fd, String(data)); return data.length; },
+  async close() {}, async fsync() {},
+  async readText(filePath) {
     if (!files.has(filePath)) throw new Error('ENOENT');
     return files.get(filePath);
   },
-  unlinkSync(filePath) {
-    files.delete(filePath);
-  }
+  async unlink(filePath) { files.delete(filePath); },
+  async rename(from, to) { files.set(to, files.get(from)); files.delete(from); }
+
 };
 
 const origLoad = Module._load;
@@ -68,6 +65,7 @@ assert.ok(shutdownBody.indexOf('ProxyDiagnostics.flush()') >= 0,
 assert.ok(shutdownBody.indexOf('ProxyDiagnostics.flush()') < shutdownBody.indexOf('MihomoCore.stop()'),
   'diagnostics flush precedes native teardown');
 
+(async () => {
 try {
   // 1. Privacy & sanitization
   assert.equal(classifyControlRoute('/proxies/%E9%A6%99%E6%B8%AF01/delay?url=https://x'), 'delay');
@@ -80,7 +78,7 @@ try {
 
   // 2. Persistence & reload
   const dir = path.join(os.tmpdir(), 'diag-sim');
-  ProxyDiagnostics.configure(dir);
+  await ProxyDiagnostics.configure(dir);
   ProxyDiagnostics.clear();
   ProxyDiagnostics.record('hot_reload_start', true, 0, 12, 'bg');
   ProxyDiagnostics.record('hot_reload_fail', false, 3, 450, 'rollback_put');
@@ -92,9 +90,10 @@ try {
   assert.equal(rows[1].event, 'hot_reload_fail');
   assert.equal(rows[1].code, 3);
 
+  await ProxyDiagnostics.flush();
   // Reload from disk after simulated restart
-  ProxyDiagnostics.configure('');
-  ProxyDiagnostics.configure(dir);
+  await ProxyDiagnostics.configure('');
+  await ProxyDiagnostics.configure(dir);
   assert.equal(ProxyDiagnostics.count(), 3);
   const text = ProxyDiagnostics.exportText(10);
   assert.ok(text.includes('hot_reload_fail code=3 450ms (rollback_put)'));
@@ -105,6 +104,7 @@ try {
     ProxyDiagnostics.record('control_fail', false, 500, 100 + i, 'configs');
   }
   assert.ok(ProxyDiagnostics.count() <= PROXY_DIAG_MAX_ENTRIES);
+  await ProxyDiagnostics.flush();
   const stored = files.get(dir + PROXY_DIAG_FILENAME) || '';
   assert.ok(stored.length <= PROXY_DIAG_MAX_BYTES);
 
@@ -115,10 +115,12 @@ try {
   assert.ok(failedWriteTimer, 'record schedules a bounded persistence attempt');
   pendingTimers.clear();
   assert.doesNotThrow(() => failedWriteTimer.callback(), 'a failed deferred disk write stays isolated');
+  await ProxyDiagnostics.flush();
   failWrite = false;
 
-  // 5. A burst updates memory immediately and persists once when read back.
+  // 5. UI reads never cause persistence; an explicit async flush coalesces the burst.
   ProxyDiagnostics.clear();
+  await ProxyDiagnostics.flush();
   writeCount = 0;
   for (let i = 0; i < 100; i++) {
     ProxyDiagnostics.record('control_fail', false, 500, i + 1, 'proxies');
@@ -126,21 +128,24 @@ try {
   assert.equal(writeCount, 0, 'recording a burst must not synchronously rewrite the journal');
   assert.equal(pendingTimers.size, 1, 'one fixed timer owns the entire burst');
   assert.equal(ProxyDiagnostics.count(), 100);
-  assert.equal(writeCount, 1, 'a read flushes the latest bounded snapshot once');
+  ProxyDiagnostics.list(); ProxyDiagnostics.exportText();
+  assert.equal(writeCount, 0, 'UI reads perform no disk I/O');
+  await ProxyDiagnostics.flush();
+  assert.equal(writeCount, 1, 'one async flush persists the bounded snapshot');
   assert.equal(pendingTimers.size, 0, 'flush releases its timer');
-  ProxyDiagnostics.configure('');
-  ProxyDiagnostics.configure(dir);
+  await ProxyDiagnostics.configure('');
+  await ProxyDiagnostics.configure(dir);
   assert.equal(ProxyDiagnostics.count(), 100, 'the persisted burst reloads all 100 entries');
   assert.ok((files.get(dir + PROXY_DIAG_FILENAME) || '').length <= PROXY_DIAG_MAX_BYTES);
 
   // 6. Explicit shutdown flush cancels the debounce and persists immediately.
   ProxyDiagnostics.record('handoff_fail', false, 1, 20, 'rollback');
   assert.equal(pendingTimers.size, 1, 'a new record is deferred before shutdown');
-  ProxyDiagnostics.flush();
-  assert.equal(writeCount, 2, 'explicit flush drains the deferred write synchronously');
+  await ProxyDiagnostics.flush();
+  assert.equal(writeCount, 2, 'explicit flush drains the deferred write asynchronously');
   assert.equal(pendingTimers.size, 0, 'explicit flush cancels the pending debounce timer');
-  ProxyDiagnostics.configure('');
-  ProxyDiagnostics.configure(dir);
+  await ProxyDiagnostics.configure('');
+  await ProxyDiagnostics.configure(dir);
   assert.equal(ProxyDiagnostics.count(), 101, 'the explicit flush is present after a simulated restart');
 
   // 7. Clear cancels a pending write and removes the journal.
@@ -148,10 +153,34 @@ try {
   assert.equal(pendingTimers.size, 1);
   ProxyDiagnostics.clear();
   assert.equal(ProxyDiagnostics.count(), 0);
-  assert.equal(pendingTimers.size, 0, 'clear cancels the pending write');
+  assert.equal(pendingTimers.size, 1, 'clear coalesces behind pending persistence');
+  await ProxyDiagnostics.flush();
+  assert.equal(pendingTimers.size, 0);
   assert.equal(files.has(dir + PROXY_DIAG_FILENAME), false);
 
-  console.log('Proxy diagnostics: 7 behavior tests passed.');
+  // Hydration merges early records; a clear invalidates the pending historical read.
+  const history = JSON.stringify({ts: 1, event: 'enable_ok', ok: true, code: 0, durationMs: 0, detail: 'old'});
+  files.set('/early' + PROXY_DIAG_FILENAME, history);
+  const ready = ProxyDiagnostics.configure('/early');
+  ProxyDiagnostics.record('handoff_start', true);
+  await ready;
+  assert.equal(ProxyDiagnostics.count(), 2);
+  await ProxyDiagnostics.flush();
+  const cleared = ProxyDiagnostics.configure('/early-clear');
+  ProxyDiagnostics.clear();
+  ProxyDiagnostics.record('handoff_ok', true);
+  await cleared;
+  assert.equal(ProxyDiagnostics.count(), 1);
+  // Reconfigure before hydration resolves: the old session still persists both generations.
+  files.set('/switch' + PROXY_DIAG_FILENAME, history);
+  const switching = ProxyDiagnostics.configure('/switch');
+  ProxyDiagnostics.record('disable_ok', true);
+  const switched = ProxyDiagnostics.configure('/next');
+  await Promise.all([switching, switched, ProxyDiagnostics.flush()]);
+  assert.equal(files.get('/switch' + PROXY_DIAG_FILENAME).split('\n').length, 2);
+  console.log('Proxy diagnostics: privacy, bounds, coalescing, hydration, clear and path-switch races passed.');
 } finally {
   Module._load = origLoad;
 }
+
+})().catch(error => { console.error(error.stack); process.exitCode = 1; });

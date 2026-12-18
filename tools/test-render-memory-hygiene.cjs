@@ -29,16 +29,16 @@ require.extensions['.ets'] = (m, f) => {
 const files = new Map();
 const fakeFileIo = {
   OpenMode: { CREATE: 1, READ_WRITE: 2, TRUNC: 4 },
-  openSync(filePath) {
-    return { fd: filePath };
-  },
-  writeSync(fd, data) { files.set(fd, String(data)); },
-  closeSync() {},
-  readTextSync(filePath) {
+  async open(filePath) { return { fd: filePath }; },
+  async write(fd, data) { files.set(fd, String(data)); return data.length; },
+  async close() {}, async fsync() {},
+  async readText(filePath) {
     if (!files.has(filePath)) throw new Error('ENOENT');
     return files.get(filePath);
   },
-  unlinkSync(filePath) { files.delete(filePath); }
+  async unlink(filePath) { files.delete(filePath); },
+  async rename(from, to) { files.set(to, files.get(from)); files.delete(from); }
+
 };
 
 const MemoryLevel = {
@@ -85,8 +85,8 @@ const {
 } = require(path.join(root, 'core/performance/MemoryPressurePolicy.ets'));
 
 let passed = 0;
-function test(name, body) {
-  body();
+async function test(name, body) {
+  await body();
   passed++;
   console.log('PASS ' + name);
 }
@@ -110,8 +110,9 @@ function makeNode(name, regionCode, delayMs) {
   };
 }
 
+(async () => {
 try {
-  test('nodeBadgePrefix and row visual derive all labels once', () => {
+  await test('nodeBadgePrefix and row visual derive all labels once', () => {
     assert.equal(nodeBadgePrefix('🇯🇵AWS日本09'), '');
     assert.equal(nodeBadgePrefix('plain node name'), '');
 
@@ -149,7 +150,7 @@ try {
     assert.equal(viaRegion.badge.text, '🇯🇵');
   });
 
-  test('effectiveRegionCode reuses the bounded memo map', () => {
+  await test('effectiveRegionCode reuses the bounded memo map', () => {
     const memo = new Map();
     const node = makeNode('东京节点 01', '', 100);
     const first = effectiveRegionCode(node, memo);
@@ -164,7 +165,7 @@ try {
     assert.equal(memo.size, 1);
   });
 
-  test('fused node filtering matches legacy rows and per-bucket tallies', () => {
+  await test('fused node filtering matches legacy rows and per-bucket tallies', () => {
     const nodes = [
       makeNode('V美国 01', '', 120),
       makeNode('V日本 01', '', 0),
@@ -204,7 +205,7 @@ try {
     }
   });
 
-  test('fused bucket counts match fixed raw-region expectations', () => {
+  await test('fused bucket counts match fixed raw-region expectations', () => {
     const nodes = [
       makeNode('V美国 01', '', 120), makeNode('V美国 02', '', 0),
       makeNode('V日本 01', '', -1), makeNode('V-HK 01', '', 90),
@@ -225,7 +226,7 @@ try {
       assert.equal(counts.get(key), expectedAvailable[index]));
   });
 
-  test('node filter preserves results and reuses region classification', () => {
+  await test('node filter preserves results and reuses region classification', () => {
     const nodes = [];
     for (let i = 0; i < 228; i++) {
       const name = i % 2 === 0 ? '东京节点 ' + i : '未知节点 ' + i;
@@ -282,9 +283,9 @@ try {
       (baselineMedian / Math.max(optimizedMedian, 0.01)).toFixed(2) + 'x');
   });
 
-  test('ProxyDiagnostics pressure trim keeps newest bounded entries', () => {
+  await test('ProxyDiagnostics pressure trim keeps newest bounded entries', async () => {
     const dir = path.join(os.tmpdir(), 'render-memory-diag');
-    ProxyDiagnostics.configure(dir);
+    await ProxyDiagnostics.configure(dir);
     ProxyDiagnostics.clear();
     for (let i = 0; i < 120; i++) {
       ProxyDiagnostics.record('control_fail', false, 500, i + 1, 'configs');
@@ -304,6 +305,7 @@ try {
     ProxyDiagnostics.trimForMemoryPressure(0);
     assert.equal(ProxyDiagnostics.count(), 10, 'invalid max keeps the tighter window');
     // Disk journal still respects its own strict byte cap after trimming.
+    await ProxyDiagnostics.flush();
     const stored = files.get(dir + PROXY_DIAG_FILENAME) || '';
     assert.ok(stored.length > 0);
 
@@ -311,7 +313,7 @@ try {
     assert.equal(ProxyDiagnostics.count(), 0);
   });
 
-  test('ValidatedPoolCache bounds parse size, sample count, pressure trim and clear', () => {
+  await test('ValidatedPoolCache bounds parse size, sample count, pressure trim and clear', () => {
     const cache = new ValidatedPoolCache();
     const node = makeNode('cache-node', 'JP', 100);
     for (let i = 0; i < 300; i++) {
@@ -341,7 +343,7 @@ try {
     assert.equal(JSON.parse(cache.exportJson()).members.length, 0);
   });
 
-  test('MemoryPressurePolicy stores only the last level name and resets it', () => {
+  await test('MemoryPressurePolicy stores only the last level name and resets it', () => {
     const policy = new MemoryPressurePolicy(1000);
     assert.equal(policy.getLastLevelName(), '');
     const plan = policy.evaluate(MemoryLevel.MEMORY_LEVEL_LOW, 100);
@@ -356,3 +358,5 @@ try {
 } finally {
   Module._load = origLoad;
 }
+
+})().catch(error => { console.error(error.stack); process.exitCode = 1; });

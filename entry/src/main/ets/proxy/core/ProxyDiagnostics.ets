@@ -18,7 +18,7 @@ export const PROXY_DIAG_MAX_ENTRIES: number = 200;
 export const PROXY_DIAG_MAX_BYTES: number = 32768;
 /** In-memory retention after a system memory-pressure trim. */
 export const PROXY_DIAG_MEMORY_TRIM_ENTRIES: number = 50;
-/** Coalesce bursts of controller failures into one bounded synchronous write. */
+/** Coalesce bursts of controller failures into one bounded asynchronous write. */
 const PROXY_DIAG_PERSIST_DELAY_MS: number = 200;
 
 /** Whitelisted event identifiers (anything else is rejected to `'unknown'`). */
@@ -144,218 +144,165 @@ export function formatDiagEntryLine(entry: ProxyDiagEntry): string {
   return line;
 }
 
-class ProxyDiagnosticsStore {
-  private filePath: string = '';
-  private entries: Array<ProxyDiagEntry> = [];
-  private loaded: boolean = false;
-  private persistTimer: number = -1;
+// Each path owns its hydration and records, including writes queued during reconfiguration.
+class DiagnosticsSession {
+  path: string;
+  entries: Array<ProxyDiagEntry> = [];
+  bytes: number = 0;
+  revision: number = 0;
+  memoryLimit: number = PROXY_DIAG_MAX_ENTRIES;
+  hydration: Promise<void> = Promise.resolve();
 
-  configure(filesDir: string): void {
-    const nextPath: string = filesDir.length > 0 ? filesDir + PROXY_DIAG_FILENAME : '';
-    if (nextPath === this.filePath && this.loaded) {
-      return;
+  constructor(path: string) { this.path = path; }
+
+  append(entry: ProxyDiagEntry): void {
+    this.entries.push(entry);
+    // Sanitized fields are ASCII, so serialized length equals UTF-8 bytes.
+    this.bytes += JSON.stringify(entry).length + 1;
+    this.trim();
+  }
+
+  trim(): void {
+    while (this.entries.length > 0 &&
+      (this.entries.length > this.memoryLimit || this.bytes > PROXY_DIAG_MAX_BYTES)) {
+      this.bytes -= JSON.stringify(this.entries[0]).length + 1;
+      this.entries.shift();
     }
-    this.flushPendingPersist();
-    this.filePath = nextPath;
-    this.entries = [];
-    this.loaded = false;
-    this.loadFromDisk();
+  }
+}
+
+class ProxyDiagnosticsStore {
+  private session: DiagnosticsSession = new DiagnosticsSession('');
+  private persistTimer: number = -1;
+  private writes: Promise<void> = Promise.resolve();
+
+  configure(filesDir: string): Promise<void> {
+    const path: string = filesDir.length > 0 ? filesDir + PROXY_DIAG_FILENAME : '';
+    if (path === this.session.path) { return this.session.hydration; }
+    this.flush();
+    const early: Array<ProxyDiagEntry> = this.session.path.length === 0 ? this.session.entries : [];
+    const session: DiagnosticsSession = new DiagnosticsSession(path);
+    for (const entry of early) { session.append(entry); }
+    this.session = session;
+    // Capture the preceding queue before a flush can append a hydration-dependent write.
+    session.hydration = this.loadFromDisk(session, this.writes);
+    if (early.length > 0) { this.schedulePersist(); }
+    return session.hydration;
   }
 
   record(event: string, ok: boolean, code: number = 0, durationMs: number = 0,
     detail: string = ''): void {
-    const safeEvent: string = ALLOWED_EVENTS.has(event) ? event : 'unknown';
     const entry: ProxyDiagEntry = {
-      ts: Date.now(),
-      event: safeEvent,
-      ok: ok,
+      ts: Date.now(), event: ALLOWED_EVENTS.has(event) ? event : 'unknown', ok: ok,
       code: Number.isFinite(code) ? Math.trunc(code) : 0,
       durationMs: Number.isFinite(durationMs) && durationMs > 0 ? Math.round(durationMs) : 0,
       detail: sanitizeDiagDetail(detail)
     };
-    this.entries.push(entry);
-    if (this.entries.length > PROXY_DIAG_MAX_ENTRIES) {
-      this.entries.splice(0, this.entries.length - PROXY_DIAG_MAX_ENTRIES);
-    }
+    this.session.append(entry);
     this.schedulePersist();
   }
 
-  /** Cancel the coalescing timer and synchronously drain any pending journal write. */
-  flush(): void {
-    this.flushPendingPersist();
+  /** Queue a durable drain; existing void shutdown callers may fire and forget safely. */
+  flush(): Promise<void> {
+    if (this.persistTimer === -1) { return this.writes; }
+    clearTimeout(this.persistTimer);
+    this.persistTimer = -1;
+    const session: DiagnosticsSession = this.session;
+    this.writes = this.writes.then(async (): Promise<void> => {
+      await session.hydration;
+      await this.persistToDisk(session);
+    });
+    return this.writes;
   }
 
-  /** Newest entries first. */
+  /** Newest entries first. UI reads only touch the bounded in-memory ring. */
   list(limit: number = 40): Array<ProxyDiagEntry> {
-    this.flushPendingPersist();
-    if (!this.loaded && this.filePath.length > 0) {
-      this.loadFromDisk();
-    }
-    const maxCount: number = limit > 0 ? Math.min(limit, this.entries.length) : this.entries.length;
+    const entries: Array<ProxyDiagEntry> = this.session.entries;
+    const maxCount: number = limit > 0 ? Math.min(limit, entries.length) : entries.length;
     const out: Array<ProxyDiagEntry> = [];
-    for (let i = this.entries.length - 1; i >= 0 && out.length < maxCount; i--) {
-      out.push(this.entries[i]);
+    for (let i = entries.length - 1; i >= 0 && out.length < maxCount; i--) {
+      const row: ProxyDiagEntry = entries[i];
+      out.push({ ts: row.ts, event: row.event, ok: row.ok, code: row.code,
+        durationMs: row.durationMs, detail: row.detail });
     }
     return out;
   }
 
-  count(): number {
-    this.flushPendingPersist();
-    if (!this.loaded && this.filePath.length > 0) {
-      this.loadFromDisk();
-    }
-    return this.entries.length;
-  }
+  count(): number { return this.session.entries.length; }
 
   exportText(limit: number = 80): string {
-    const rows: Array<ProxyDiagEntry> = this.list(limit);
-    const lines: Array<string> = [];
-    for (let i = 0; i < rows.length; i++) {
-      lines.push(formatDiagEntryLine(rows[i]));
-    }
-    return lines.join('\n');
+    return this.list(limit).map((row: ProxyDiagEntry): string => formatDiagEntryLine(row)).join('\n');
   }
 
   clear(): void {
-    this.cancelPendingPersist();
-    this.entries = [];
-    this.loaded = true;
-    if (this.filePath.length === 0) {
-      return;
-    }
-    try {
-      fileIo.unlinkSync(this.filePath);
-    } catch (err) {
-      // Missing file or transient I/O error: best effort.
-    }
+    this.session.revision++;
+    this.session.entries = [];
+    this.session.bytes = 0;
+    this.schedulePersist();
   }
 
-  /**
-   * Evicts the oldest in-memory entries under system memory pressure. The
-   * on-disk journal keeps its own strict byte cap; this only bounds the live
-   * array while the app is under pressure.
-   */
   trimForMemoryPressure(maxEntries: number = PROXY_DIAG_MEMORY_TRIM_ENTRIES): void {
-    if (!this.loaded && this.filePath.length > 0) {
-      this.loadFromDisk();
-    }
-    let safeMax: number = PROXY_DIAG_MEMORY_TRIM_ENTRIES;
-    if (Number.isFinite(maxEntries) && maxEntries > 0) {
-      safeMax = Math.min(Math.floor(maxEntries), PROXY_DIAG_MAX_ENTRIES);
-    }
-    if (this.entries.length > safeMax) {
-      this.entries.splice(0, this.entries.length - safeMax);
-    }
+    this.session.memoryLimit = Number.isFinite(maxEntries) && maxEntries > 0
+      ? Math.min(Math.floor(maxEntries), PROXY_DIAG_MAX_ENTRIES) : PROXY_DIAG_MEMORY_TRIM_ENTRIES;
+    this.session.trim();
   }
 
-  private loadFromDisk(): void {
-    this.loaded = true;
-    if (this.filePath.length === 0) {
-      return;
-    }
+  private async loadFromDisk(session: DiagnosticsSession, preceding: Promise<void>): Promise<void> {
+    const revision: number = session.revision;
+    if (session.path.length === 0) { return; }
     try {
-      const text: string = fileIo.readTextSync(this.filePath);
-      if (text.length === 0) {
-        return;
-      }
-      const lines: Array<string> = text.split('\n');
-      const parsed: Array<ProxyDiagEntry> = [];
-      for (let i = 0; i < lines.length; i++) {
-        const line: string = lines[i].trim();
-        if (line.length === 0) {
-          continue;
-        }
+      await preceding;
+      const text: string = await fileIo.readText(session.path, { length: PROXY_DIAG_MAX_BYTES + 1 });
+      if (session.revision !== revision || text.length > PROXY_DIAG_MAX_BYTES) { return; }
+      const early: Array<ProxyDiagEntry> = session.entries;
+      session.entries = [];
+      session.bytes = 0;
+      for (const line of text.split('\n')) {
         try {
-          const obj: RawDiagEntry = JSON.parse(line) as RawDiagEntry;
-          const ev: string = typeof obj.event === 'string' ? obj.event : '';
-          if (!ALLOWED_EVENTS.has(ev) && ev !== 'unknown') {
-            continue;
-          }
-          const tsVal: number = typeof obj.ts === 'number' ? obj.ts : 0;
-          const okVal: boolean = obj.ok === true;
-          const codeVal: number = typeof obj.code === 'number' ? obj.code : 0;
-          const durVal: number = typeof obj.durationMs === 'number' ? obj.durationMs : 0;
-          const detVal: string = typeof obj.detail === 'string'
-            ? sanitizeDiagDetail(obj.detail) : '';
-          parsed.push({
-            ts: tsVal,
-            event: ev,
-            ok: okVal,
-            code: codeVal,
-            durationMs: durVal,
-            detail: detVal
-          });
-        } catch (parseErr) {
-          // Skip malformed line.
-        }
+          const row: RawDiagEntry = JSON.parse(line) as RawDiagEntry;
+          if (!row || typeof row.event !== 'string' ||
+            (!ALLOWED_EVENTS.has(row.event) && row.event !== 'unknown')) { continue; }
+          const entry: ProxyDiagEntry = {
+            ts: typeof row.ts === 'number' && Number.isFinite(row.ts) ? row.ts : 0,
+            event: row.event, ok: row.ok === true,
+            code: typeof row.code === 'number' && Number.isFinite(row.code) ? Math.trunc(row.code) : 0,
+            durationMs: typeof row.durationMs === 'number' && Number.isFinite(row.durationMs)
+              ? Math.max(0, Math.round(row.durationMs)) : 0,
+            detail: typeof row.detail === 'string' ? sanitizeDiagDetail(row.detail) : ''
+          };
+          session.append(entry);
+        } catch (_) { /* skip malformed rows */ }
       }
-      if (parsed.length > PROXY_DIAG_MAX_ENTRIES) {
-        parsed.splice(0, parsed.length - PROXY_DIAG_MAX_ENTRIES);
-      }
-      this.entries = parsed;
-    } catch (err) {
-      // File absent on first run or unreadable: keep empty store.
-    }
-  }
-
-  private persistToDisk(): void {
-    if (this.filePath.length === 0) {
-      return;
-    }
-    try {
-      let startIdx: number = 0;
-      let payload: string = this.serializeRange(startIdx);
-      while (payload.length > PROXY_DIAG_MAX_BYTES && startIdx < this.entries.length - 1) {
-        startIdx += Math.max(1, Math.floor((this.entries.length - startIdx) / 4));
-        payload = this.serializeRange(startIdx);
-      }
-      if (startIdx > 0) {
-        this.entries.splice(0, startIdx);
-      }
-      const f = fileIo.openSync(this.filePath,
-        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
-      try {
-        fileIo.writeSync(f.fd, payload);
-      } finally {
-        fileIo.closeSync(f);
-      }
-    } catch (err) {
-      // Never allow diagnostics persistence failures to affect proxy runtime.
-    }
+      for (const row of early) { session.append(row); }
+    } catch (_) { /* preserve records captured before hydration on first run/read failure */ }
   }
 
   private schedulePersist(): void {
-    if (this.filePath.length === 0 || this.persistTimer !== -1) {
-      return;
-    }
-    this.persistTimer = setTimeout((): void => {
-      this.persistTimer = -1;
-      this.persistToDisk();
-    }, PROXY_DIAG_PERSIST_DELAY_MS);
+    if (this.session.path.length === 0 || this.persistTimer !== -1) { return; }
+    this.persistTimer = setTimeout((): void => { this.flush(); }, PROXY_DIAG_PERSIST_DELAY_MS);
   }
 
-  private cancelPendingPersist(): void {
-    if (this.persistTimer === -1) {
-      return;
+  private async persistToDisk(session: DiagnosticsSession): Promise<void> {
+    const path: string = session.path;
+    const temp: string = path + '.tmp';
+    try {
+      if (session.entries.length === 0) {
+        await fileIo.unlink(path);
+        return;
+      }
+      const payload: string = session.entries.map((row: ProxyDiagEntry): string => JSON.stringify(row)).join('\n');
+      const file: fileIo.File = await fileIo.open(temp,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+      try {
+        if (await fileIo.write(file.fd, payload) !== payload.length) { throw new Error('Short write'); }
+        await fileIo.fsync(file.fd);
+      } finally {
+        await fileIo.close(file);
+      }
+      await fileIo.rename(temp, path);
+    } catch (_) {
+      try { await fileIo.unlink(temp); } catch (_) { /* diagnostics never interrupts runtime */ }
     }
-    clearTimeout(this.persistTimer);
-    this.persistTimer = -1;
-  }
-
-  private flushPendingPersist(): void {
-    if (this.persistTimer === -1) {
-      return;
-    }
-    this.cancelPendingPersist();
-    this.persistToDisk();
-  }
-
-  private serializeRange(startIdx: number): string {
-    const lines: Array<string> = [];
-    for (let i = startIdx; i < this.entries.length; i++) {
-      lines.push(JSON.stringify(this.entries[i]));
-    }
-    return lines.join('\n');
   }
 }
 
