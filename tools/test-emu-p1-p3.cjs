@@ -50,9 +50,11 @@ assert.ok((muse.match(/presentForCurrentGate\(/g) || []).length >= 3,
   'page end, FCP and FMP use current-gate presentation');
 assert.match(muse, /guard=' \+ reason \+ ' epoch=/);
 for (const reason of ['url', 'failed', 'gate', 'present']) {
-  assert.match(muse, new RegExp("logNavigationGuard\\('" + reason + "'\\)"));
+  assert.match(muse, new RegExp("logNavigationGuard\\?\\.\\('" + reason + "'\\)"));
 }
-assert.match(muse, /navigation\.failedDocument\(\).*navigation\.awaitingRecovery\(\).*!this\.dispatchFailed/);
+assert.match(muse, /this\.navigation\?\.failedDocument\(\) === true/);
+assert.match(muse, /this\.navigation\?\.awaitingRecovery\(\) === true/);
+assert.match(muse, /!this\.dispatchFailed && this\.hasReservedNavigation\?\.\(\) !== true/);
 assert.match(muse, /case WebNavCommand\.BACK:[\s\S]*isFingerprintSelfTestUrl\(this\.currentUrlSafe\(\)\)[\s\S]*markLoadStarted\(\)/);
 assert.match(index, /private webHostBuilder\(\)/);
 assert.doesNotMatch(index, /webHostBuilder\(selfTestBar:/);

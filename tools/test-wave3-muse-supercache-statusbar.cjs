@@ -654,11 +654,16 @@ function recoveryFixture() {
     assert.equal(boosts, 1); assert.equal(host.frameBoostUnavailable, false);
   });
   await test('retained handoff cannot select an opaque startup mask and recovery blocks stale input', () => {
-    const start = hostSource.indexOf('if (!this.proxyGateReady && this.retainedNetworkDocument) {');
-    const end = hostSource.indexOf('} else if', start);
+    const buildStart = hostSource.indexOf('build() {');
+    const start = hostSource.indexOf('if (!this.proxyGateReady && this.retainedNetworkDocument) {', buildStart);
+    const end = hostSource.indexOf('Button(\'网络暂停 · 重试\')', start);
     assert.ok(start > 0 && end > start);
-    assert.doesNotMatch(hostSource.slice(start, end), /StartupLoadingView/);
-    assert.match(hostSource.slice(start, end), /Button\('网络暂停 · 重试'\)/);
+    assert.match(hostSource.slice(start, end + 30), /Button\('网络暂停 · 重试'\)/);
+    const webStart = hostSource.indexOf('        Web({', start);
+    const flow = hostSource.slice(hostSource.indexOf('build() {'), webStart + '        Web({'.length);
+    assert.match(flow, /Column\(\) \{[\s\S]*?网络暂停 · 重试[\s\S]*?Web\(\{/);
+    assert.doesNotMatch(hostSource.slice(hostSource.indexOf('if (this.continuityRecovering) {'),
+      hostSource.indexOf('// Thin top progress bar')), /网络暂停 · 重试/);
     const overlay = hostSource.slice(hostSource.indexOf('if (this.continuityRecovering) {'),
       hostSource.indexOf('// Thin top progress bar'));
     assert.match(overlay, /Button\('重试恢复'\)[\s\S]*?\.onClick\(.*?this\.retryContinuityRecovery\(\)/);

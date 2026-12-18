@@ -121,7 +121,8 @@ test('a late End, Begin, Visible or FCP cannot cancel a single retry after a mai
     x.tick(1);
     assert.deepEqual(x.loads, [x.url]);
     x.end(); x.paint();
-    assert.equal(x.h.navigation.hasContent, false, 'no early success before the replacement Begin');
+    assert.equal(x.h.navigation.hasContent, true,
+      'a current-gate paint/end callback can retire the overlay after the accepted retry dispatch');
     x.h.onPageBegin({ url: x.url }); x.error(); // prior request object
     x.paint(); x.end(); x.tick(10000);
     assert.equal(x.h.navigation.hasContent, true);

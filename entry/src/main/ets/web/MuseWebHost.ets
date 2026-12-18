@@ -1016,17 +1016,18 @@ export struct MuseWebHost {
       if (this.reloadTimerId >= 0) { clearTimeout(this.reloadTimerId); this.reloadTimerId = -1; }
     } else {
       this.resumeInitialRetry();
-      if (this.proxyGateReady && WebEgressGate.isOpen() && this.canTouchController() &&
-        this.navigation.failedDocument() && this.navigation.awaitingRecovery() && !this.dispatchFailed &&
-        this.hasReservedNavigation?.() !== true) {
-        this.loadGateTarget();
-      }
     }
     this.webIme?.setForeground(this.nativeForeground);
     // EntryAbility publishes foreground only AFTER the coordinator has
     // synchronously reconciled the gate. Do not await network proof to draw.
     this.syncWebActivity();
     this.syncNotificationForeground();
+    if (this.nativeForeground && this.proxyGateReady && WebEgressGate.isOpen() && this.canTouchController() &&
+      this.navigation !== undefined &&
+      this.navigation?.failedDocument() === true && this.navigation?.awaitingRecovery() === true &&
+      !this.dispatchFailed && this.hasReservedNavigation?.() !== true) {
+      this.loadGateTarget();
+    }
     this.resumeDeferredRenderRecovery();
     if (this.continuityRecoveryPainted) { this.retireContinuityRecoveryAfterPaint(); }
     if (this.nativeForeground) { this.scheduleGatePresentationMark(); }
@@ -2781,7 +2782,7 @@ export struct MuseWebHost {
             if (this.disposed || event.url === 'about:blank' ||
               (event.url.startsWith('http') && !this.navigation.matches(event.url))) {
               if (event.url.startsWith('http') && !this.navigation.matches(event.url)) {
-                this.logNavigationGuard('url');
+                this.logNavigationGuard?.('url');
               }
               return;
             }
@@ -2793,14 +2794,14 @@ export struct MuseWebHost {
               this.retireStartupOverlay(StartupOverlayEvent.ERROR_PAGE);
               return;
             }
-            if (this.navigation.failedDocument()) { this.logNavigationGuard('failed'); return; }
+            if (this.navigation.failedDocument()) { this.logNavigationGuard?.('failed'); return; }
             if (event.url.startsWith('http')) {
               if (!this.proxyGateReady || !WebEgressGate.isOpen()) {
-                this.logNavigationGuard('gate');
+                this.logNavigationGuard?.('gate');
                 return;
               }
               if (!this.navigation.presentForCurrentGate(event.url, WebEgressGate.generation(), true)) {
-                this.logNavigationGuard('present');
+                this.logNavigationGuard?.('present');
                 return;
               }
             }
@@ -2864,14 +2865,14 @@ export struct MuseWebHost {
             }
             // D1: first real paint — retire the startup overlay immediately
             // (onPageEnd is the fallback for pages that never report FCP).
-            if (this.navigation.failedDocument()) { this.logNavigationGuard('failed'); return; }
+            if (this.navigation.failedDocument()) { this.logNavigationGuard?.('failed'); return; }
             if (this.navigation.requestedUrl().length > 0) {
               if (!this.proxyGateReady || !WebEgressGate.isOpen()) {
-                this.logNavigationGuard('gate');
+                this.logNavigationGuard?.('gate');
                 return;
               }
               if (!this.navigation.presentForCurrentGate(this.currentUrlSafe(), WebEgressGate.generation(), true)) {
-                this.logNavigationGuard('present');
+                this.logNavigationGuard?.('present');
                 return;
               }
             }
@@ -2893,14 +2894,14 @@ export struct MuseWebHost {
           })
           .onFirstMeaningfulPaint((event: FirstMeaningfulPaint) => {
             if (this.disposed) { return; }
-            if (this.navigation.failedDocument()) { this.logNavigationGuard('failed'); return; }
+            if (this.navigation.failedDocument()) { this.logNavigationGuard?.('failed'); return; }
             if (this.navigation.requestedUrl().length > 0) {
               if (!this.proxyGateReady || !WebEgressGate.isOpen()) {
-                this.logNavigationGuard('gate');
+                this.logNavigationGuard?.('gate');
                 return;
               }
               if (!this.navigation.presentForCurrentGate(this.currentUrlSafe(), WebEgressGate.generation(), true)) {
-                this.logNavigationGuard('present');
+                this.logNavigationGuard?.('present');
                 return;
               }
             }
