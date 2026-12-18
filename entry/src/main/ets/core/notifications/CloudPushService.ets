@@ -155,6 +155,9 @@ export class CloudPushService {
   private systemProfileId: string = '';
   private pending: Promise<void> = Promise.resolve();
   private refreshQueued: boolean = false;
+  private pendingRefreshToken: boolean = false;
+  private pendingProfileId: string = '';
+  private installationIdFlight: Promise<string> | null = null;
   private presenceProfile: string = '';
   private readonly processLeaseId: string = util.generateRandomUUID(true).replace(/-/g, '');
   private receiverReady: boolean = false;
@@ -316,9 +319,26 @@ export class CloudPushService {
         leaseId: this.processLeaseId,
         ttlSeconds: local ? PUSH_PRESENCE_TTL_SECONDS : 0, handled: item.handled
       };
-      await this.request('/v1/push-bindings/' + await this.installationId() + '/presence',
-        http.RequestMethod.POST, binding.credential, JSON.stringify(update));
-      this.receipts.shift();
+      try {
+        await this.request('/v1/push-bindings/' + await this.installationId() + '/presence',
+          http.RequestMethod.POST, binding.credential, JSON.stringify(update));
+        this.receipts.shift();
+      } catch (err) {
+        if (!(err instanceof CloudPushHttpError) || err.status < 400 || err.status >= 500 ||
+          err.status === 408 || err.status === 429) {
+          if (err instanceof CloudPushHttpError) { throw err; }
+          throw new Error('后台推送回执暂不可用');
+        }
+        this.receipts.shift();
+        if (err.status === 404) {
+          if (this.installedProfile === item.profileId) {
+            try { await this.parkInstalledProfile(); } catch (parkError) {
+              CoreServices.logger.warn('CloudPush', 'revoked receipt binding park deferred');
+            }
+          }
+          await CoreServices.prefs.putStringDurable(this.key(item.profileId), '');
+        }
+      }
     }
   }
 
@@ -433,9 +453,16 @@ export class CloudPushService {
     if (ID_PATTERN.test(current)) {
       return current;
     }
+    if (this.installationIdFlight !== null) { return await this.installationIdFlight; }
     const created: string = util.generateRandomUUID(true).replace(/-/g, '');
-    await CoreServices.prefs.putStringDurable(INSTALLATION_KEY, created);
-    return created;
+    const flight: Promise<string> = CoreServices.prefs.putStringDurable(INSTALLATION_KEY, created)
+      .then((): string => created);
+    this.installationIdFlight = flight;
+    try {
+      return await flight;
+    } finally {
+      if (this.installationIdFlight === flight) { this.installationIdFlight = null; }
+    }
   }
 
   private async request(path: string, method: http.RequestMethod, credential: string,
@@ -611,7 +638,12 @@ export class CloudPushService {
   }
 
   async restoreProfile(profileId: string, refreshToken: boolean = false): Promise<void> {
-    if (!this.isConfigured() || profileId.length === 0 || this.refreshQueued) {
+    if (!this.isConfigured() || profileId.length === 0) {
+      return;
+    }
+    if (this.refreshQueued) {
+      this.pendingRefreshToken = this.pendingRefreshToken || refreshToken;
+      this.pendingProfileId = profileId;
       return;
     }
     this.refreshQueued = true;
@@ -643,6 +675,13 @@ export class CloudPushService {
       });
     } finally {
       this.refreshQueued = false;
+      if (this.pendingProfileId.length > 0) {
+        const nextProfileId: string = this.pendingProfileId;
+        const nextRefreshToken: boolean = this.pendingRefreshToken;
+        this.pendingProfileId = '';
+        this.pendingRefreshToken = false;
+        this.restoreProfile(nextProfileId, nextRefreshToken).catch((): void => {});
+      }
     }
   }
 

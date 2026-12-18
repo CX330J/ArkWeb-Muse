@@ -243,27 +243,37 @@ function makeBridgeFixture() {
   const observerClass = makeObserverClass();
   let nextTimer = 1;
   const timers = new Map();
+  const themeReports = [];
+  const mediaListeners = [];
+  let theme = 'dark';
+  let background = 'rgb(0, 0, 0)';
+  const media = { matches: true, addEventListener: (_type, callback) => mediaListeners.push(callback) };
   const add = (map) => (type, callback) => {
     if (!map.has(type)) map.set(type, []);
     map.get(type).push(callback);
   };
-  const html = { nodeName: 'HTML' };
+  const html = { nodeName: 'HTML', getAttribute: name => name === 'data-theme' ? theme : null };
   const head1 = { nodeName: 'HEAD' };
   const title1 = { nodeName: 'TITLE' };
   let currentTitle = title1;
   const document = {
     hidden: false, title: 'Muse', readyState: 'complete',
-    documentElement: html, head: head1,
+    documentElement: html, body: { nodeName: 'BODY', getAttribute: name => name === 'data-theme' ? theme : null },
+    head: head1,
     addEventListener: add(listeners.document),
     querySelector: selector => selector === 'title' ? currentTitle : null,
     querySelectorAll: () => []
   };
   const win = {
     addEventListener: add(listeners.window),
+    MutationObserver: observerClass,
+    matchMedia: () => media,
+    getComputedStyle: () => ({ backgroundColor: background }),
     museNotifyBridge: {
       isEnabled: () => true,
       isForeground: () => true,
-      notifyPayload: () => {}
+      notifyPayload: () => {},
+      report: value => themeReports.push(JSON.parse(value))
     }
   };
   const context = vm.createContext({
@@ -282,8 +292,10 @@ function makeBridgeFixture() {
     return total;
   };
   return {
-    win, document, context, observerClass, listenerCount,
+    win, document, context, observerClass, listenerCount, themeReports, mediaListeners, media,
     initialTitle: title1, initialHead: head1,
+    setTheme(value) { theme = value; },
+    setBackground(value) { background = value; },
     setTitle(title) { currentTitle = title; },
     setHead(head) { document.head = head; },
     fireMutation(target) {
@@ -336,25 +348,33 @@ test('notification bridge re-injection is idempotent and releases replaced head 
     'head observer also watches html direct children for future head swaps');
 });
 
-test('theme report re-injection does not stack media listeners or duplicate reports', () => {
-  let mediaListeners = 0;
-  let reports = 0;
-  const media = { matches: true, addEventListener: () => { mediaListeners++; } };
-  const windowObj = {
-    matchMedia: () => media,
-    getComputedStyle: () => ({ backgroundColor: 'rgb(0, 0, 0)' }),
-    addEventListener() {},
-    museThemeBridge: () => { reports++; }
-  };
-  const document = {
-    body: {}, documentElement: {},
-    addEventListener() {}
-  };
-  const context = vm.createContext({ window: windowObj, document });
-  vm.runInContext(enhancement.THEME_REPORT_JS, context);
-  vm.runInContext(enhancement.THEME_REPORT_JS, context);
-  assert.equal(mediaListeners, 1, 'media change listener is installed once');
-  assert.equal(reports, 1, 'theme report fires once per document');
+test('theme reports use the registered notify proxy and react to page theme changes once', () => {
+  const fixture = makeBridgeFixture();
+  vm.runInContext(enhancement.THEME_REPORT_JS, fixture.context);
+  const reportsAfterFirstRun = fixture.themeReports.length;
+  const observerCount = fixture.observerClass.instances.length;
+  vm.runInContext(enhancement.THEME_REPORT_JS, fixture.context);
+  assert.equal(fixture.mediaListeners.length, 1, 'media change listener is installed once');
+  assert.equal(fixture.observerClass.instances.length, observerCount, 'theme observers are installed once');
+  assert.equal(fixture.themeReports.length, reportsAfterFirstRun, 're-injection does not duplicate reports');
+  assert.equal(fixture.themeReports[0].dark, true);
+  assert.equal(fixture.themeReports[0].source, 'attribute');
+  assert.equal(typeof fixture.themeReports[0].epoch, 'number');
+
+  fixture.setTheme('light');
+  const themeObserver = fixture.observerClass.instances.find(observer =>
+    observer.targets.has(fixture.document.documentElement));
+  assert.ok(themeObserver, 'document theme attributes are observed');
+  themeObserver.callback([{ type: 'attributes', target: fixture.document.documentElement }]);
+  assert.equal(fixture.themeReports.at(-1).dark, false);
+  assert.equal(fixture.themeReports.at(-1).source, 'attribute');
+
+  fixture.setTheme('');
+  fixture.setBackground('transparent');
+  fixture.media.matches = true;
+  fixture.mediaListeners[0]();
+  assert.equal(fixture.themeReports.at(-1).dark, true);
+  assert.equal(fixture.themeReports.at(-1).source, 'system', 'ambiguous page background falls back to media preference');
 });
 
 test('hydration-hold teardown drops detached overlay references and queued nav nodes', () => {

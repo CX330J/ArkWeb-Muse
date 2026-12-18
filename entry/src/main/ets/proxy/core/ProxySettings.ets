@@ -684,6 +684,14 @@ export class ProxySettingsStore {
     await this.putBoolean(KEY_AUTO_SELECT_ON_START, value);
   }
 
+  getRefreshAfterSwitch(): boolean {
+    return this.cached.refreshAfterSwitch;
+  }
+
+  getAutoSelectOnStart(): boolean {
+    return this.cached.autoSelectOnStart;
+  }
+
   /**
    * Persist the user-adjustable auto-probe / auto-switch schedule. Keeps
    * `chainAdvanced.switchCooldownSeconds` in lock-step so a later chain config

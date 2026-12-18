@@ -77,7 +77,7 @@ function abilityFixture() {
     startBackgroundTail(complete) { events.push('tail-start'); this.complete = complete; },
     cancelBackgroundTail() { events.push('tail-cancel'); } };
   const Fixture = harness(abilitySource, ['onConfigurationUpdate', 'applyDarkModeChrome',
-    'applySystemBarProperties', 'reapplyForegroundStatusBar', 'onForeground', 'onBackground',
+    'applySystemBarProperties', 'resolveChromeDark', 'reapplyWindowChrome', 'reapplyForegroundStatusBar', 'onForeground', 'onBackground',
     'cancelBackgroundTailDelay', 'requestBackgroundTailDelay'], {
     ...time, Date: { now: () => now }, TAG: 'fixture', appLogger: logger,
     TRANSIENT_REMAINING_QUERY_TIMEOUT_MS: 1000,
@@ -90,9 +90,13 @@ function abilityFixture() {
     backgroundTaskManager: api
   });
   const value = Object.assign(new Fixture(), { mainWindow: null, contentLoaded: true,
-    chromeIsDark: false, chromeSurfaceReady: true, systemBarEpoch: 0, systemBarUpdate: Promise.resolve(),
+    chromeIsDark: false, systemIsDark: false, chromeSurfaceReady: true, systemBarEpoch: 0, systemBarUpdate: Promise.resolve(), webTheme: null,
     abilityVisible: true, transientEpoch: 0, transientRequestId: -1, transientTimer: -1,
     context: { config: { colorMode: 0 } }, publishedImeHeightVp: 0 });
+  value.applyWindowChrome = (target, dark) => {
+    target.setWindowBackgroundColor(dark ? '#111317' : '#FFFFFF');
+    value.applySystemBarProperties(target, dark, value.systemBarEpoch);
+  };
   return { value, storage, events, api, requests, canceled, quota, coordinator, ...time,
     advance(ms) { now += ms; } };
 }
@@ -209,11 +213,44 @@ function recoveryFixture() {
     f.value.applySystemBarProperties(win, false); f.value.mainWindow = {};
     await f.value.systemBarUpdate; assert.equal(calls, 2);
   });
-  await test('ordinary foreground only reapplies ink and reconciles before publishing visibility', async () => {
+  await test('web theme, native overlay priority and unchanged-mode reapply share one chrome epoch', async () => {
+    const f = abilityFixture(), inks = [], surfaces = [];
+    const win = { setWindowBackgroundColor: color => surfaces.push(color),
+      async setWindowSystemBarProperties(properties) { inks.push(properties.statusBarContentColor); } };
+    f.value.mainWindow = win;
+    f.value.applyWindowChrome = (target, dark, epoch) => {
+      target.setWindowBackgroundColor(dark ? '#111317' : '#FFFFFF');
+      f.value.applySystemBarProperties(target, dark, epoch);
+    };
+
+    f.storage.set('muse_native_overlay_dark_mode', false);
+    f.value.webTheme = { dark: true, source: 'attribute', epoch: 1 };
+    f.value.reapplyWindowChrome();
+    await f.value.systemBarUpdate;
+    assert.equal(inks.at(-1), '#000000', 'native light overlay wins over dark webpage');
+
+    f.storage.delete('muse_native_overlay_dark_mode');
+    f.value.reapplyWindowChrome();
+    await f.value.systemBarUpdate;
+    assert.equal(inks.at(-1), '#FFFFFF', 'webpage theme wins over system light');
+
+    f.value.webTheme = { dark: true, source: 'system', epoch: 2 };
+    f.value.reapplyWindowChrome();
+    await f.value.systemBarUpdate;
+    assert.equal(inks.at(-1), '#000000', 'system-sourced page report falls back to system light');
+
+    const writes = inks.length;
+    f.value.reapplyWindowChrome();
+    await f.value.systemBarUpdate;
+    assert.equal(inks.length, writes + 1, 'unchanged dark bit still rewrites status-bar content color');
+    assert.equal(f.value.systemBarEpoch, writes + 1);
+    assert.equal(surfaces.at(-1), '#FFFFFF');
+  });
+  await test('foreground reapplies full chrome and reconciles before publishing visibility', async () => {
     const f = abilityFixture(); let inks = 0;
     const win = { setWindowSystemBarProperties: async () => { inks++; } };
     f.value.mainWindow = f.value.chromeWindow = win;
-    f.value.applyWindowChrome = () => assert.fail('redundant fullscreen/decor/enable IPC');
+    f.value.applyWindowChrome = (target, dark, epoch) => f.value.applySystemBarProperties(target, dark, epoch);
     f.value.onForeground(); await f.value.systemBarUpdate;
     assert.equal(inks, 1);
     assert.ok(f.events.indexOf('coordinator-foreground') < f.events.indexOf('storage-foreground-true'));

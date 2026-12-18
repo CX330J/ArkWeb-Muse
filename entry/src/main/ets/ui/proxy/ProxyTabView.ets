@@ -404,11 +404,15 @@ export struct ProxyTabView {
   @Prop autoSwitchGainMs: number = DEFAULT_AUTO_GAIN_MS;
   @Prop autoScheduleSaving: boolean = false;
   @Prop autoSwitchEnabled: boolean = true;
+  @Prop refreshAfterSwitch: boolean = true;
+  @Prop autoSelectOnStart: boolean = true;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   // ---- callbacks ----------------------------------------------------------
   onAutoScheduleChange: (probeIntervalSec: number, switchCooldownSec: number,
     autoSwitchEnabled: boolean, minGainMs: number) => void = () => {};
+  onRefreshAfterSwitchChange: (enabled: boolean) => void = () => {};
+  onAutoSelectOnStartChange: (enabled: boolean) => void = () => {};
   onToggleProxy: () => void = () => {};
   onSmartSelect: () => void = () => {};
   onBatchTest: () => void = () => {};
@@ -809,6 +813,36 @@ export struct ProxyTabView {
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
+
+          Row({ space: SPACE_SM }) {
+            Text('切换后刷新网页')
+              .fontSize(TITLE_ROW)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+              .layoutWeight(1)
+            Toggle({ type: ToggleType.Switch, isOn: this.refreshAfterSwitch })
+              .selectedColor(ProxyUiColors.primary(this.darkMode))
+              .accessibilityText('切换后刷新网页')
+              .onChange((enabled: boolean) => this.onRefreshAfterSwitchChange(enabled))
+          }
+          .width('100%')
+          .constraintSize({ minHeight: BUTTON_COMPACT_HEIGHT })
+          .alignItems(VerticalAlign.Center)
+
+          Row({ space: SPACE_SM }) {
+            Text('启动时自动选优')
+              .fontSize(TITLE_ROW)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+              .layoutWeight(1)
+            Toggle({ type: ToggleType.Switch, isOn: this.autoSelectOnStart })
+              .selectedColor(ProxyUiColors.primary(this.darkMode))
+              .accessibilityText('启动时自动选优')
+              .onChange((enabled: boolean) => this.onAutoSelectOnStartChange(enabled))
+          }
+          .width('100%')
+          .constraintSize({ minHeight: BUTTON_COMPACT_HEIGHT })
+          .alignItems(VerticalAlign.Center)
         }
         .width('100%')
         .padding({ top: SPACE_SM })

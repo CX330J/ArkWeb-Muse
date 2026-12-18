@@ -420,8 +420,11 @@ export function refreshEnabled(ctx: common.UIAbilityContext, tokenChanged: boole
         stage = 'renew';
         const result = await invoke(g,'renew',r.revision);
         if (!result.enabled) { throw new Error('pending'); }
+        await recordMode(boundProfile(), result);
+        remember(ctx, result.enabled ? 'enabled' : (result.clean ? 'clean' : 'inactive'));
+      } else {
+        remember(ctx,r.enabled ? 'enabled' : (r.clean ? 'clean' : 'inactive'));
       }
-      remember(ctx,r.enabled ? 'enabled' : (r.clean ? 'clean' : 'inactive'));
       await CoreServices.prefs.putString(LAST_CHECK,now.toString());
     } catch (e) {
       const reason = (e as Error).message;

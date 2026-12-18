@@ -121,6 +121,7 @@ import {
   shouldReloadOnGateReopen
 } from './HandoffGatePolicy';
 import { common } from '@kit.AbilityKit';
+import { emitter } from '@kit.BasicServicesKit';
 import { MobileUsFingerprint, SecChBrandVersion } from '../contracts/ProfileContracts';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
 import { getPalette } from '../ui/theme/DesignTokens';
@@ -274,6 +275,14 @@ export { NOTIFY_PAYLOAD_SENTINEL };
 export { shouldPreserveDocumentAcrossHandoff };
 /** Stable permission JSON — built once, reused across every re-render. */
 const NOTIFY_BRIDGE_PERMISSION: string = buildNotifyBridgePermission();
+const WEB_THEME_EVENT: string = 'museWebTheme';
+let museWebThemeEpoch: number = 0;
+
+interface MuseWebThemeReport {
+  dark: boolean;
+  source: string;
+  epoch: number;
+}
 
 /** Idle window (ms) after the last touch sample that keeps 120 Hz on. */
 export const FRAME_BOOST_IDLE_MS: number = 600;
@@ -598,6 +607,21 @@ export class MuseNotifyBridge {
   /** Cancel/withdraw a tagged notification. */
   cancel(tag: string): void {
     this.onCancel(tag);
+  }
+
+  /** Forward page theme reports through the single registered ArkWeb proxy. */
+  report(themeJson: string): void {
+    try {
+      const report: MuseWebThemeReport = JSON.parse(themeJson);
+      if (typeof report.dark !== 'boolean' ||
+        (report.source !== 'attribute' && report.source !== 'background' && report.source !== 'system')) {
+        return;
+      }
+      report.epoch = ++museWebThemeEpoch;
+      emitter.emit(WEB_THEME_EVENT, { data: JSON.stringify(report) });
+    } catch (err) {
+      appLogger.warn(TAG, 'web theme event dispatch failed');
+    }
   }
 }
 

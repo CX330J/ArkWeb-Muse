@@ -58,7 +58,7 @@ function domFixture(videos = []) {
     getElementById: () => ({}), querySelectorAll: s => s === 'nav' ? [nav] : [],
     querySelector: () => null, getSelection: () => ({ isCollapsed: true }) });
   class Observer {
-    constructor(callback) { this.callback = callback; this.targets = new Map(); observers.push(this); }
+    constructor(callback, options) { this.callback = callback; this.options = options; this.targets = new Map(); observers.push(this); }
     observe(t, opts) { this.targets.set(t, opts); }
     unobserve(t) { this.targets.delete(t); }
     disconnect() { this.targets.clear(); }
@@ -82,6 +82,7 @@ function domFixture(videos = []) {
   }
   return { context, window, document, observers, tasks, frames, idles, listeners, node, nav,
     reads: () => reads, emit,
+    flushTasks() { const pending = [...tasks.values()]; tasks.clear(); for (const fn of pending) fn(); },
     flushFrames() { const pending = [...frames.values()]; frames.clear(); for (const fn of pending) fn(); },
     pending: () => tasks.size + frames.size + idles.size };
 }
@@ -166,6 +167,7 @@ function domFixture(videos = []) {
     f.flushFrames(); assert.ok(f.reads() > before);
     assert.ok(f.pending() > 0);
     f.emit(f.window, 'pagehide');
+    f.flushTasks();
     assert.equal(f.pending(), 0);
     assert.ok(f.observers.every(o => o.targets.size === 0));
     assert.equal(f.listeners.size, 0);
@@ -176,10 +178,10 @@ function domFixture(videos = []) {
     const pending = f.pending(), listeners = f.listeners.size;
     f.emit(f.window, 'pagehide', { persisted: true }); assert.equal(f.pending(), 0);
     assert.ok(f.observers.every(o => o.targets.size === 0));
-    f.emit(f.window, 'pageshow', { persisted: true }); assert.equal(f.pending(), pending);
+    f.emit(f.window, 'pageshow', { persisted: true }); assert.ok(f.pending() > 0 && f.pending() <= pending);
     assert.equal(f.listeners.size, listeners);
     assert.ok(f.observers.some(o => o.targets.size > 0));
-    f.emit(f.window, 'pagehide'); assert.equal(f.pending(), 0);
+    f.emit(f.window, 'pagehide'); f.flushTasks(); assert.equal(f.pending(), 0);
   });
 
   await test('offscreen media pauser preserves visible, audible, streaming and user-controlled video', () => {
@@ -191,6 +193,8 @@ function domFixture(videos = []) {
       video({ closest: () => ({ streaming: true }) }), video({ controls: true }), video()];
     const f = domFixture(videos); vm.runInContext(scripts.OFFSCREEN_MEDIA_PAUSER_JS, f.context);
     const io = f.observers.find(o => o.targets.has(videos[0])); assert.ok(io);
+    assert.equal(io.options.rootMargin, '240px');
+    assert.equal(io.options.threshold, 0, 'owned IntersectionObserver preserves constructor options');
     io.callback(videos.map((target, i) => ({ target, isIntersecting: i === 5 })));
     assert.deepEqual(videos.map(v => v.paused), [true, false, false, false, false, false]);
     io.callback([{ target: videos[0], isIntersecting: true }]); assert.equal(videos[0].paused, false);

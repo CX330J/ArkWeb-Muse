@@ -51,11 +51,19 @@ function setup(running, hasRule) {
   Object.assign(environment, { netId: 1, bearer: 1, ssid: 'fixture' });
   const config = { ...engine.createDefaultAutomationConfig(), enabled: true, defaultWifiAction: 'enable_standard',
     ssidRules: hasRule ? [{ ...rule }] : [] };
-  const prefs = { async putStringDurable(key, value) {
-    assert.equal(key, KEY_NETWORK_AUTOMATION);
-    this.saved = JSON.parse(value);
-    trace.push('durable');
-  }};
+  const stored = new Map();
+  const prefs = {
+    getString(key, fallback) { return stored.get(key) ?? fallback; },
+    getBoolean(key, fallback) { return stored.has(key) ? stored.get(key) : fallback; },
+    getNumber(_key, fallback) { return fallback; },
+    async putBoolean(key, value) { stored.set(key, value); },
+    async putStringDurable(key, value) {
+      assert.equal(key, KEY_NETWORK_AUTOMATION);
+      this.saved = JSON.parse(value);
+      stored.set(key, value);
+      trace.push('durable');
+    }
+  };
   const settings = new ProxySettingsStore(prefs, log);
   settings.getCached().automation = config;
   settings.loadAll = async () => settings.getCached();
@@ -224,6 +232,19 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
     assert.equal(m.mode, Mode.CHAINED);
     assert.equal(trace.filter(x => x === 'start').length, 1);
     assert.ok(!trace.includes('direct'));
+    await ui.setAutomationBaseAction('ethernet', 'enable_standard');
+    assert.equal(prefs.saved.ethernetAction, 'enable_standard');
+    const restored = new ProxySettingsStore(prefs, log);
+    await restored.loadAll(true);
+    assert.equal(restored.getCached().automation.ethernetAction, 'enable_standard',
+      'durable network automation JSON round-trips ethernetAction');
+    await restored.saveRefreshAfterSwitch(false);
+    await restored.saveAutoSelectOnStart(false);
+    const restoredPreferences = new ProxySettingsStore(prefs, log);
+    await restoredPreferences.loadAll(true);
+    assert.equal(restoredPreferences.getCached().refreshAfterSwitch, false);
+    assert.equal(restoredPreferences.getCached().autoSelectOnStart, false,
+      'both exposed proxy toggles round-trip through their existing settings keys');
     await ui.setAutomationEnabled(false);
     assert.equal(prefs.saved.enabled, false);
     assert.equal(ui.automationState.enabled, false);

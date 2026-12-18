@@ -46,7 +46,7 @@ const declaration = ast.statements.find(node => ts.isClassDeclaration(node) && n
 const names = ['runInit', 'initRuntimeBranch', 'startProxyEarlyIfReady', 'initProfileBranch',
   'cancelBackgroundTail', 'checkBackgroundTailCompletion',
   'finishLocalReply', 'waitForLocalReply', 'dispose', 'syncBackgroundKeeper', 'syncDownloadKeeper', 'releaseKeeperIfIdle', 'onPageShow', 'onPageHide',
-  'queueNotificationRoute', 'queueCloudDelivery', 'releaseNotificationRoute',
+  'beginNotificationTap', 'isCurrentNotificationTap', 'queueNotificationRoute', 'queueCloudDelivery', 'releaseNotificationRoute',
   'scheduleNotificationRouteRetry', 'clearNotificationRouteRetry'];
 const methods = names.map(name => {
   const found = declaration.members.find(member => member.name?.getText(ast) === name);
@@ -78,6 +78,7 @@ function coordinator() {
     pageVisible: true, initialized: false, proxySnapshot: { state: ProxyRuntimeState.RUNNING },
     backgroundTailComplete: null, backgroundTailTimer: -1,
     pendingCloudDeliveryId: '',
+    notificationTapSequence: 0,
     downloadState: {}, notificationRetryTimer: -1, pushPresenceTimerId: -1,
     notificationRouteRetryTimerId: -1, notificationRouteRetryAttempt: 0, pendingNotificationRoute: null,
     conversationReplies: new Map(), cloudPush: { setLocalReceiver: async () => {} },
@@ -97,6 +98,24 @@ async function test(name, run) { await run(); checks++; console.log('PASS ' + na
 (async () => {
   const route = session => ({ profileId: 'p1', sessionId: session,
     url: 'https://muse.ai/thread/' + session, notificationId: 1, action: 'open' });
+  await test('personal, normal and cloud entries share a monotonic notification tap generation', () => {
+    timers.clear();
+    const value = coordinator();
+    value.prepareNotificationPresentation = () => {};
+    value.resumeWebNavigation = () => {};
+    const personalTicket = value.beginNotificationTap();
+    assert.equal(value.isCurrentNotificationTap(personalTicket), true);
+    value.queueCloudDelivery('cloud-delivery');
+    assert.equal(value.isCurrentNotificationTap(personalTicket), false,
+      'cloud tap invalidates an earlier asynchronous personal decrypt');
+    value.queueNotificationRoute(JSON.stringify(route('stale-personal')), false, personalTicket);
+    assert.equal(value.pendingNotificationRoute, null, 'stale personal route cannot replace cloud delivery');
+    const cloudTicket = value.notificationTapSequence;
+    value.queueNotificationRoute(JSON.stringify(route('normal')));
+    assert.equal(value.notificationTapSequence, cloudTicket + 1, 'normal route entry advances the same sequence');
+    assert.equal(value.pendingNotificationRoute.url, 'https://muse.ai/thread/normal');
+    value.dispose();
+  });
   await test('route replacement gets a fresh retry ladder and cancels the earlier timer', () => {
     timers.clear();
     const value = coordinator(); let resumed = 0;

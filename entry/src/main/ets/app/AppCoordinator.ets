@@ -461,6 +461,8 @@ export interface AppUiSnapshot {
   autoSwitchEnabled: boolean;
   autoSwitchGainMs: number;
   autoScheduleSaving: boolean;
+  refreshAfterSwitch: boolean;
+  autoSelectOnStart: boolean;
   chainSaving: boolean;
   filterSaving: boolean;
   chainError: string;
@@ -719,6 +721,8 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     autoSwitchCooldownSec: DEFAULT_AUTO_SWITCH_COOLDOWN_SEC,
     autoSwitchGainMs: DEFAULT_AUTO_GAIN_MS,
     autoScheduleSaving: false,
+    refreshAfterSwitch: true,
+    autoSelectOnStart: true,
     autoSwitchEnabled: true,
     chainSaving: false,
     filterSaving: false,
@@ -1144,6 +1148,7 @@ export class AppCoordinator {
   private pendingRouteUrl: string = '';
   private pendingGateUrl: string = '';
   private pendingNotificationRoute: NotificationRoute | null = null;
+  private notificationTapSequence: number = 0;
   private pendingCloudDeliveryId: string = '';
   private resolvingCloudDelivery: boolean = false;
   private cloudLinkRetryTimerId: number = -1;
@@ -1309,6 +1314,8 @@ export class AppCoordinator {
   private autoSwitchCooldownSec: number = DEFAULT_AUTO_SWITCH_COOLDOWN_SEC;
   private autoSwitchGainMs: number = DEFAULT_AUTO_GAIN_MS;
   private autoScheduleSaving: boolean = false;
+  private refreshAfterSwitch: boolean = true;
+  private autoSelectOnStart: boolean = true;
   private autoSwitchEnabled: boolean = true;
   private hasPendingScreeningResult: boolean = false;
   private chainSaving: boolean = false;
@@ -1844,6 +1851,8 @@ export class AppCoordinator {
     logger: ILogger): Promise<void> {
     await Promise.all([settings.loadAll(), this.proxyManager.init(context, context.filesDir, context.bundleCodeDir)]);
     if (this.disposed) { return; }
+    this.refreshAfterSwitch = settings.getCached().refreshAfterSwitch;
+    this.autoSelectOnStart = settings.getCached().autoSelectOnStart;
     this.proxyManager.wireDependencies(prefs, vault, logger, settings);
     this.proxyManager.setChainInjectionBuilder((): Promise<ChainConfigInjection | null> =>
       this.buildChainInjection());
@@ -6042,6 +6051,30 @@ export class AppCoordinator {
     }
   }
 
+  async updateRefreshAfterSwitch(enabled: boolean): Promise<void> {
+    const settings: ProxySettingsStore | null = this.settings;
+    if (this.disposed || settings === null) { return; }
+    try {
+      await settings.saveRefreshAfterSwitch(enabled);
+      this.refreshAfterSwitch = enabled;
+      this.publish();
+    } catch (err) {
+      this.toast('代理偏好保存失败，请重试');
+    }
+  }
+
+  async updateAutoSelectOnStart(enabled: boolean): Promise<void> {
+    const settings: ProxySettingsStore | null = this.settings;
+    if (this.disposed || settings === null) { return; }
+    try {
+      await settings.saveAutoSelectOnStart(enabled);
+      this.autoSelectOnStart = enabled;
+      this.publish();
+    } catch (err) {
+      this.toast('代理偏好保存失败，请重试');
+    }
+  }
+
   // --------------------------------------------------------------------------
   // web host integration
   // --------------------------------------------------------------------------
@@ -6749,8 +6782,21 @@ export class AppCoordinator {
     }
   }
 
+  /** Allocate one generation for every notification entry, including async decrypts. */
+  beginNotificationTap(): number {
+    if (!Number.isFinite(this.notificationTapSequence)) { this.notificationTapSequence = 0; }
+    this.notificationTapSequence++;
+    return this.notificationTapSequence;
+  }
+
+  isCurrentNotificationTap(sequence: number): boolean {
+    return sequence === this.notificationTapSequence;
+  }
+
   /** Register the tap before the shell can issue its default first load. */
-  queueNotificationRoute(routeJson: string, fromCloud: boolean = false): void {
+  queueNotificationRoute(routeJson: string, fromCloud: boolean = false, tapSequence: number = -1): void {
+    if (tapSequence >= 0 && tapSequence !== this.notificationTapSequence) { return; }
+    if (tapSequence < 0) { this.beginNotificationTap(); }
     const route: NotificationRoute | null = parseNotificationRoute(routeJson);
     if (route === null) {
       return;
@@ -6774,6 +6820,7 @@ export class AppCoordinator {
   }
 
   queueCloudDelivery(deliveryId: string): void {
+    this.beginNotificationTap();
     if (this.pendingCloudDeliveryId === deliveryId) {
       if (!this.resolvingCloudDelivery && this.cloudLinkRetryCount >= CLOUD_LINK_MAX_ATTEMPTS) {
         this.clearCloudLinkRetry();
@@ -7784,6 +7831,8 @@ export class AppCoordinator {
       autoSwitchEnabled: this.autoSwitchEnabled,
       autoSwitchGainMs: this.autoSwitchGainMs,
       autoScheduleSaving: this.autoScheduleSaving,
+      refreshAfterSwitch: this.refreshAfterSwitch,
+      autoSelectOnStart: this.autoSelectOnStart,
       chainSaving: this.chainSaving,
       filterSaving: this.filterSaving,
       chainError: this.chainError,

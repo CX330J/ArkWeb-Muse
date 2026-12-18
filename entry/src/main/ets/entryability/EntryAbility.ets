@@ -16,7 +16,7 @@
  */
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { display, KeyboardAvoidMode, window } from '@kit.ArkUI';
-import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
+import { BusinessError, deviceInfo, emitter } from '@kit.BasicServicesKit';
 import { i18n } from '@kit.LocalizationKit';
 import { pushService } from '@kit.PushKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
@@ -46,6 +46,12 @@ import {
 } from '../core/notifications/NotificationModels';
 
 const TAG: string = 'ArkWebMuseAbility';
+const WEB_THEME_EVENT: string = 'museWebTheme';
+interface WebThemeReport {
+  dark: boolean;
+  source: string;
+  epoch: number;
+}
 const TRANSIENT_REMAINING_QUERY_TIMEOUT_MS: number = 1000;
 
 /** Default for US_LOCALE_FORCE_ENABLED before preferences exist. */
@@ -146,10 +152,26 @@ export function resolveImeHeightFromAvoidArea(type: number, typeKeyboardValue: n
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | null = null;
   private chromeIsDark: boolean = false;
+  private systemIsDark: boolean = false;
   private chromeWindow: window.Window | null = null;
   private chromeSurfaceReady: boolean = false;
   private systemBarEpoch: number = 0;
   private systemBarUpdate: Promise<void> = Promise.resolve();
+  private webTheme: WebThemeReport | null = null;
+  private webThemeSequence: number = 0;
+  private readonly onWebThemeReport: Callback<emitter.GenericEventData<string>> =
+    (eventData: emitter.GenericEventData<string>): void => {
+      try {
+        const report: WebThemeReport = JSON.parse(eventData.data ?? '');
+        if (!Number.isFinite(report.epoch) || report.epoch <= this.webThemeSequence ||
+          typeof report.dark !== 'boolean') { return; }
+        this.webThemeSequence = report.epoch;
+        this.webTheme = report;
+        this.reapplyWindowChrome();
+      } catch (err) {
+        appLogger.warn(TAG, 'web theme report rejected');
+      }
+    };
   private abilityVisible: boolean = true;
   private transientEpoch: number = 0;
   private transientRequestId: number = -1;
@@ -191,6 +213,7 @@ export default class EntryAbility extends UIAbility {
   };
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    emitter.on<string>(WEB_THEME_EVENT, this.onWebThemeReport);
     const hasNotification: boolean = this.registerNotificationWant(want, true);
     if (cloudPushSupported()) {
       try {
@@ -302,7 +325,7 @@ export default class EntryAbility extends UIAbility {
       // immersive chrome / window background that failed pre-first-frame.
       this.publishWindowMetrics(windowClass);
       this.publishAvoidAreaInsets(windowClass);
-      this.applyWindowChrome(windowClass);
+      this.reapplyWindowChrome();
       // Keyboard avoidance is a UIContext call; after content load is the
       // safe point and does not block first frame.
       this.applyKeyboardAvoidMode(windowClass);
@@ -316,15 +339,16 @@ export default class EntryAbility extends UIAbility {
       return;
     }
     const isDark: boolean = newConfig.colorMode === darkMode;
+    this.systemIsDark = isDark;
     this.chromeIsDark = isDark;
     const previous: boolean | undefined = AppStorage.get<boolean>(IS_DARK_MODE);
     if (previous !== isDark) {
       AppStorage.setOrCreate(IS_DARK_MODE, isDark);
       appLogger.info(TAG, 'dark mode updated: ' + (isDark ? 'dark' : 'light'));
     }
-    // Use the explicit incoming mode. context.config may still contain the
-    // previous mode while this callback is being delivered.
-    this.applyDarkModeChrome(isDark);
+    // Use the explicit incoming mode; the unified applier preserves web and
+    // overlay overrides while still rewriting bars when the mode is unchanged.
+    this.reapplyWindowChrome();
   }
 
   onWindowStageRestore(windowStage: window.WindowStage): void {
@@ -341,7 +365,7 @@ export default class EntryAbility extends UIAbility {
       this.publishWindowMetrics(windowClass);
       this.publishAvoidAreaInsets(windowClass);
       this.subscribeWindowListeners(windowClass);
-      this.applyWindowChrome(windowClass);
+      this.reapplyWindowChrome();
       this.applyKeyboardAvoidMode(windowClass);
       this.reconcileImeHeight(windowClass, false);
     }
@@ -486,6 +510,7 @@ export default class EntryAbility extends UIAbility {
       }
       this.pushTokenSubscribed = false;
     }
+    emitter.off<string>(WEB_THEME_EVENT, this.onWebThemeReport);
     // Defensive teardown: onWindowStageDestroy normally runs first, but an
     // ability destroyed without it must not retain window listeners/window.
     this.detachWindowListeners();
@@ -546,8 +571,11 @@ export default class EntryAbility extends UIAbility {
    */
   private registerNotificationWant(want: Want, cold: boolean = false): boolean {
     if (PERSONAL_PUSH_MODE && isPersonalTap(want.uri ?? '')) {
-      openPersonalTap(this.context, want.uri ?? '', cold, (route: string): void => {
-        AppCoordinator.acquireShared().queueNotificationRoute(route);
+      const coordinator: AppCoordinator = AppCoordinator.acquireShared();
+      const sequence: number = coordinator.beginNotificationTap();
+      openPersonalTap(this.context, want.uri ?? '', cold,
+        (): boolean => coordinator.isCurrentNotificationTap(sequence), (route: string): void => {
+        coordinator.queueNotificationRoute(route, false, sequence);
       });
       return true;
     }
@@ -641,6 +669,7 @@ export default class EntryAbility extends UIAbility {
 
   private publishDarkMode(): void {
     const isDark: boolean = this.resolveIsDarkMode();
+    this.systemIsDark = isDark;
     this.chromeIsDark = isDark;
     const previous: boolean | undefined = AppStorage.get<boolean>(IS_DARK_MODE);
     if (previous !== isDark) {
@@ -969,7 +998,8 @@ export default class EntryAbility extends UIAbility {
    * method after setting `contentLoaded`, so both still apply before the
    * first visible frame.
    */
-  private applyWindowChrome(windowClass: window.Window, isDark: boolean = this.chromeIsDark): void {
+  private applyWindowChrome(windowClass: window.Window, isDark: boolean = this.chromeIsDark,
+    epoch: number = ++this.systemBarEpoch): void {
     this.chromeWindow = windowClass;
     this.chromeSurfaceReady = this.contentLoaded;
     try {
@@ -983,7 +1013,7 @@ export default class EntryAbility extends UIAbility {
     // Adaptive immersive: keep the status bar (it hosts the punch-hole row)
     // and hide only the bottom gesture indicator (小白条).
     this.applySystemBars(windowClass);
-    this.applySystemBarProperties(windowClass, isDark);
+    this.applySystemBarProperties(windowClass, isDark, epoch);
     if (!this.contentLoaded) {
       return;
     }
@@ -1071,18 +1101,30 @@ export default class EntryAbility extends UIAbility {
     if (windowClass === null || !this.contentLoaded) {
       return;
     }
-    if (this.chromeWindow !== windowClass || !this.chromeSurfaceReady) {
-      this.applyWindowChrome(windowClass, this.chromeIsDark);
-      return;
-    }
-    this.applySystemBarProperties(windowClass, this.chromeIsDark);
+    this.reapplyWindowChrome();
+  }
+
+  private resolveChromeDark(): boolean {
+    const overlay: boolean | undefined = AppStorage.get<boolean>('muse_native_overlay_dark_mode');
+    if (overlay !== undefined) { return overlay; }
+    if (this.webTheme !== null && this.webTheme.source !== 'system') { return this.webTheme.dark; }
+    return this.systemIsDark;
+  }
+
+  private reapplyWindowChrome(): void {
+    const windowClass: window.Window | null = this.mainWindow;
+    if (windowClass === null || !this.contentLoaded) { return; }
+    const epoch: number = ++this.systemBarEpoch;
+    const dark: boolean = this.resolveChromeDark();
+    this.chromeIsDark = dark;
+    this.applyWindowChrome(windowClass, dark, epoch);
   }
 
   /** Transparent system bars with content color following the theme. */
-  private applySystemBarProperties(windowClass: window.Window, isDark: boolean): void {
+  private applySystemBarProperties(windowClass: window.Window, isDark: boolean,
+    epoch: number = ++this.systemBarEpoch): void {
     // Inlined 2in1 guard: setWindowSystemBarProperties is unsupported there.
     if (deviceInfo.deviceType !== '2in1') {
-      const epoch: number = ++this.systemBarEpoch;
       const update: Promise<void> = this.systemBarUpdate.then(async (): Promise<void> => {
         if (epoch !== this.systemBarEpoch || this.mainWindow !== windowClass) {
           return;

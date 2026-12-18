@@ -11,6 +11,8 @@ import { pushService } from '@kit.PushKit';
 const STATUS_KEY: string = 'musePersonalPushStatus';
 let inFlight: boolean = false;
 let foregroundChecked: boolean = false;
+let pendingRenewed: string = '';
+let pendingRequest: boolean = false;
 
 function writePrivate(path: string, text: string): void {
   try {
@@ -55,7 +57,11 @@ async function encryptedAddress(context: common.UIAbilityContext, token: string)
 
 export async function refreshPersonalPush(context: common.UIAbilityContext, request: boolean = false,
   renewed: string = ''): Promise<void> {
-  if (inFlight) { return; }
+  if (inFlight) {
+    if (renewed.length > 0) { pendingRenewed = renewed; }
+    pendingRequest = pendingRequest || request;
+    return;
+  }
   inFlight = true;
   let stage: string = 'permission';
   try {
@@ -101,6 +107,13 @@ export async function refreshPersonalPush(context: common.UIAbilityContext, requ
     status(context, text, stage + '_' + id);
   } finally {
     inFlight = false;
+    if (pendingRenewed.length > 0 || pendingRequest) {
+      const nextRenewed: string = pendingRenewed;
+      const nextRequest: boolean = pendingRequest;
+      pendingRenewed = '';
+      pendingRequest = false;
+      refreshPersonalPush(context, nextRequest, nextRenewed).catch((): void => {});
+    }
   }
 }
 

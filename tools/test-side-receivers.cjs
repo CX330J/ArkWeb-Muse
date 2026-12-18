@@ -1,7 +1,20 @@
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
+const ts = require(process.env.TYPESCRIPT_MODULE ||
+  'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
 require('./test-notification-content.cjs');
 const { WEB_SIDE_REPLY_RECEIVER } = require('../entry/src/main/ets/web/WebNotificationReceivers.ets');
+const lifetimeSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/web/WebEnhancementScripts.ets'), 'utf8');
+const lifetimeAst = ts.createSourceFile('WebEnhancementScripts.ts', lifetimeSource, ts.ScriptTarget.Latest, true);
+const lifetimeDeclaration = lifetimeAst.statements.find(statement =>
+  ts.isFunctionDeclaration(statement) && statement.name?.text === 'withDomLifetime');
+assert.ok(lifetimeDeclaration, 'withDomLifetime production wrapper exists');
+const lifetimeJs = ts.transpileModule(lifetimeDeclaration.getText(lifetimeAst), {
+  compilerOptions: { target: ts.ScriptTarget.ES2021 }
+}).outputText;
+const withDomLifetime = new Function(lifetimeJs + '\nreturn withDomLifetime;')();
 
 function fixture() {
   let now = 10000, seq = 0, enabled = true;
@@ -16,12 +29,17 @@ function fixture() {
     setTimeout(fn, delay) { const id = ++seq; timers.set(id, { fn, at: now + delay }); return id; },
     clearTimeout(id) { timers.delete(id); },
     Date: class extends Date { static now() { return now; } },
-    addEventListener(type, fn) { events.set(type, fn); },
+    addEventListener(type, fn) {
+      const listeners = events.get(type) || [];
+      listeners.push(fn);
+      events.set(type, listeners);
+    },
     recentIntent() { return null; },
-    state, main, calls, requests
+    state, main, calls, requests, document: {}
   });
   context.window = context;
-  vm.runInContext(WEB_SIDE_REPLY_RECEIVER, context);
+  vm.runInContext(withDomLifetime(WEB_SIDE_REPLY_RECEIVER + '\nwindow.__testSideReceiver=sideReceiver;',
+    'side-receivers'), context);
   // Exercise the initial array, runtime replacement object and module context.
   vm.runInContext('TURBOPACK=[]; TURBOPACK={push:function(chunk){chunk[2]({s:function(values){for(var i=0;i<values.length;i+=3){window[values[i]]=values[i+2];}}});}};', context);
   vm.runInContext('TURBOPACK.push(["client",1,function(e){function Z(config,policy){state.created++;calls.push(["config",config]);calls.push(["policy",policy]);return {retainForDocument:function(){},retain:function(){state.retains++;return function(){state.releases++;};},activateConfig:function(){},subscribe:function(fn){state.listener=fn;return function(){state.listener=null;};},updateConfig:function(value){calls.push(["config",value,requests.every(function(r){return r.signal.aborted;})]);},updatePolicy:function(value){calls.push(["policy",value]);},getSnapshot:function(){return {isConnected:state.connected,getConnectionHealth:function(){return {connectionId:state.connectionId};},disconnect:function(){state.disconnects++;},sendRequest:function(name,params,options){requests.push({name:name,params:params,signal:options.signal,meta:options.onResponseMeta});return Promise.resolve(state.implicitAck?undefined:{session_id:params.session_id,conn_id:state.connectionId,capabilities:{official:true}});}};}};}function q(){return main;}e.s(["Z",0,Z,"q",0,q,"o",0,function(){}]);}]);', context);
@@ -40,10 +58,15 @@ function fixture() {
     now = end;
   }
   function arm(id, request = id) { context.__museArmSideReceiver(id, request, now); }
-  function event(name, value = {}) { events.get(name)?.(value); }
+  function event(name, value = {}) {
+    for (const listener of events.get(name) || []) listener(value);
+  }
   return { context, main, state, calls, requests, arm, tick, event, now: () => now,
     disable() { enabled = false; },
-    accept(record) { context.record = record; return vm.runInContext('sideReceiver.accept(record)', context); } };
+    accept(record) {
+      context.record = record;
+      return vm.runInContext('window.__testSideReceiver.accept(record)', context);
+    } };
 }
 
 (async () => {

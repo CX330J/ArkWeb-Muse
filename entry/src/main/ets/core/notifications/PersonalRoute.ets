@@ -12,7 +12,6 @@ const PREFIX: string = 'musearkweb://conversation/v1/';
 const AGE_LIMIT_SECONDS: number = 7 * 86400;
 export const PERSONAL_PROFILE: string = 'museCloud.registeredProfile.v1';
 export const PERSONAL_TARGET: string = '_personal_phone_';
-let lastTap: number = 0;
 
 function record(context: common.UIAbilityContext, state: string): void {
   // Only a fixed, non-sensitive diagnostic code. No URL, message, token or identifiers.
@@ -78,12 +77,12 @@ async function decryptTap(uri: string): Promise<string> {
 }
 
 export async function openPersonalTap(context: common.UIAbilityContext, uri: string,
-  cold: boolean, queue: (route: string) => void): Promise<void> {
-  const sequence = ++lastTap;
+  cold: boolean, isCurrent: () => boolean, queue: (route: string) => void): Promise<void> {
   try {
     const decoded = await decryptTap(uri);
-    if (lastTap !== sequence) { return; }
+    if (!isCurrent()) { return; }
     await CoreServices.init(context);
+    if (!isCurrent()) { return; }
     const earliest = Number(CoreServices.prefs.getString(PERSONAL_SINCE, '0'));
     if (!CoreServices.prefs.getString(PERSONAL_PROFILE, '') || Number(decoded.split('|')[0]) < earliest) {
       record(context, 'invalid_or_expired');
@@ -94,7 +93,7 @@ export async function openPersonalTap(context: common.UIAbilityContext, uri: str
       record(context, 'invalid_or_expired');
       return;
     }
-    queue(route);
+    if (isCurrent()) { queue(route); }
     record(context, (cold ? 'cold_' : 'warm_') + (decoded.includes('|m|') ? 'main' : 'side'));
   } catch (err) {
     record(context, 'invalid_or_unavailable');

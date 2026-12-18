@@ -11,7 +11,9 @@ let gateOpen = true, gateProtected = true, gateWaiting = false, gatePort = 16789
 const prefs = new Map();
 const requests = [];
 let failReceipt = false, nextId = 1, localAllowed = true, failClaim = false, leaseRemainingSeconds = 15,
-  sourceEnabled = true;
+  sourceEnabled = true, sdkToken = 'T'.repeat(108), installationWriteGate = null,
+  notificationGate = null, notificationGateReached = null;
+const receiptStatuses = new Map();
 const bindingId = 'b'.repeat(32), credential = 'c'.repeat(43);
 const logger = { warn() {} };
 const originalLoad = Module._load;
@@ -29,8 +31,16 @@ Module._load = function (name, parent, main) {
   if (name === '@kit.ArkTS') return { util: { generateRandomUUID: () => (nextId++).toString(16).padStart(32, '0'),
     TextDecoder: { create: () => ({ decodeToString: bytes => Buffer.from(bytes).toString() }) } } };
   if (name === '@kit.PushKit') return { pushCommon: { AppProfileType: { PROFILE_TYPE_APPLICATION_ACCOUNT: 1 } },
-    pushService: { getToken: async () => 'T'.repeat(108), bindAppProfileId: async () => {}, unbindAppProfileId: async () => {} } };
-  if (name === '@kit.NotificationKit') return { notificationManager: { isNotificationEnabled: async () => true } };
+    pushService: { getToken: async () => sdkToken, bindAppProfileId: async () => {}, unbindAppProfileId: async () => {} } };
+  if (name === '@kit.NotificationKit') return { notificationManager: { isNotificationEnabled: async () => {
+    if (notificationGate !== null) {
+      const gate = notificationGate;
+      notificationGate = null;
+      notificationGateReached?.();
+      await gate;
+    }
+    return true;
+  } } };
   if (name === '@kit.NetworkKit') return { http: { RequestMethod: { POST: 'POST', PUT: 'PUT', DELETE: 'DELETE', GET: 'GET' },
     HttpDataType: { STRING: 1 }, createHttp: () => ({ destroy() {}, request: async (url, options) => {
       const body = options.extraData ? JSON.parse(options.extraData) : {};
@@ -38,6 +48,9 @@ Module._load = function (name, parent, main) {
         usingProxy: options.usingProxy, usingCache: options.usingCache,
         reuseConnections: options.reuseConnections });
       if (failReceipt && body.handled) { failReceipt = false; throw new Error('fixture offline'); }
+      if (body.handled && receiptStatuses.has(body.handled.replyId)) {
+        return { responseCode: receiptStatuses.get(body.handled.replyId), result: '{}' };
+      }
       if (failClaim && url.endsWith('/local-claims')) { throw new Error('fixture claim offline'); }
       let data = {};
       if (url.endsWith('/claim')) data = { credential, pushProfileId: bindingId };
@@ -50,7 +63,14 @@ Module._load = function (name, parent, main) {
     } }) } };
   if (name === '../CoreServices') return { CoreServices: { logger, prefs: {
     getString: (key, fallback) => prefs.get(key) ?? fallback,
-    putStringDurable: async (key, value) => { prefs.set(key, value); }
+    putStringDurable: async (key, value) => {
+      if (key === 'cloud_push_installation' && installationWriteGate !== null) {
+        const gate = installationWriteGate;
+        installationWriteGate = null;
+        await gate;
+      }
+      prefs.set(key, value);
+    }
   }, vault: { encryptString: async text => text, decryptString: async text => text } } };
   return originalLoad.call(this, name, parent, main);
 };
@@ -64,6 +84,17 @@ let count = 0;
 async function test(name, run) { await run(); count++; console.log('PASS ' + name); }
 const payload = overrides => ({ eventId: 'ws:delta.message_done:s1:m1:completed', kind: 'chat', source: 'websocket',
   sessionId: 's1', messageId: 'm1', contentStage: 'final', ...overrides });
+function deferred() {
+  let resolve;
+  const promise = new Promise(yes => { resolve = yes; });
+  return { promise, resolve };
+}
+async function waitFor(predicate, label) {
+  for (let index = 0; index < 30 && !predicate(); index++) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.ok(predicate(), label);
+}
 (async () => {
   await test('receipts preserve real ids and reject tags, delta previews and non-chat events', () => {
     assert.deepEqual(presence.handledReplyForPayload(payload()), { conversationId: 's1', replyId: 'm1' });
@@ -235,6 +266,71 @@ const payload = overrides => ({ eventId: 'ws:delta.message_done:s1:m1:completed'
       { profileId: 'p1', sessionId: 's1', url: 'https://muse.ai/chat/s1', test: false });
     assert.equal(getCloudPushDeliveryId('musearkweb://push/' + 'a'.repeat(32)), 'a'.repeat(32));
     assert.equal(getCloudPushDeliveryId('musearkweb://push/' + 'a'.repeat(32) + '?url=evil'), '');
+  });
+  await test('first-run installation id creation and durable write are single-flight', async () => {
+    prefs.delete('cloud_push_installation');
+    const gate = deferred();
+    installationWriteGate = gate.promise;
+    const beforeUuid = nextId;
+    const first = service.installationId();
+    const second = service.installationId();
+    await Promise.resolve();
+    gate.resolve();
+    const ids = await Promise.all([first, second]);
+    assert.equal(ids[0], ids[1]);
+    assert.equal(nextId, beforeUuid + 1, 'concurrent callers generate only one installation UUID');
+    assert.equal(prefs.get('cloud_push_installation'), ids[0]);
+  });
+  await test('busy profile restore merges a concurrent PushKit token refresh', async () => {
+    const gate = deferred(), reached = deferred();
+    notificationGate = gate.promise;
+    notificationGateReached = reached.resolve;
+    const before = requests.filter(item => item.method === 'PUT' && item.url.includes('/push-bindings/')).length;
+    const initialRefresh = service.restoreProfile('p1', false);
+    await reached.promise;
+    sdkToken = 'U'.repeat(108);
+    await service.restoreProfile('p1', true);
+    gate.resolve();
+    await initialRefresh;
+    await waitFor(() => requests.filter(item => item.method === 'PUT' &&
+      item.url.includes('/push-bindings/')).length > before, 'merged token refresh should register');
+    const updates = requests.filter(item => item.method === 'PUT' && item.url.includes('/push-bindings/'));
+    assert.equal(updates.at(-1).body.token, sdkToken, 'rerun registers the latest PushKit token');
+    notificationGateReached = null;
+  });
+  await test('permanent receipt 4xx is dropped per item while later receipts drain', async () => {
+    receiptStatuses.set('permanent-bad', 400);
+    service.receipts.push(
+      { profileId: 'p1', handled: { conversationId: 's1', replyId: 'permanent-bad' } },
+      { profileId: 'p1', handled: { conversationId: 's1', replyId: 'after-bad' } });
+    const before = requests.length;
+    await service.flushReceipts();
+    const handled = requests.slice(before).filter(item => item.body.handled).map(item => item.body.handled.replyId);
+    assert.deepEqual(handled, ['permanent-bad', 'after-bad']);
+    assert.equal(service.receipts.length, 0);
+    receiptStatuses.delete('permanent-bad');
+  });
+  await test('receipt 408 and 429 remain queued for retry', async () => {
+    for (const status of [408, 429]) {
+      const replyId = 'retry-' + status;
+      receiptStatuses.set(replyId, status);
+      service.receipts.push({ profileId: 'p1', handled: { conversationId: 's1', replyId } });
+      await assert.rejects(service.flushReceipts());
+      assert.equal(service.receipts.length, 1, status.toString() + ' is transient');
+      receiptStatuses.delete(replyId);
+      await service.flushReceipts();
+      assert.equal(service.receipts.length, 0);
+    }
+  });
+  await test('receipt 404 parks the installed binding and clears its saved credentials', async () => {
+    receiptStatuses.set('revoked-binding', 404);
+    service.receipts.push({ profileId: 'p1',
+      handled: { conversationId: 's1', replyId: 'revoked-binding' } });
+    await service.flushReceipts();
+    assert.equal(prefs.get('cloud_push_p1'), '');
+    assert.equal(prefs.get('cloud_push_system_binding'), '');
+    assert.equal(service.receipts.length, 0);
+    receiptStatuses.delete('revoked-binding');
   });
   console.log('Passed ' + count + ' cloud presence checks.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

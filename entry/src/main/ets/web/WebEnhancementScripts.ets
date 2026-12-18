@@ -149,15 +149,13 @@ function withDomLifetime(script: string, key: string): string {
     'function setTimeout(fn,ms){return task(fn,ms,0);}function clearTimeout(id){var job=tasks.get(id);if(job){cancel(job);tasks.delete(id);}}',
     'function requestAnimationFrame(fn){return task(fn,16,1);}function cancelAnimationFrame(id){clearTimeout(id);}',
     'function requestIdleCallback(fn,opts){return task(fn,opts&&opts.timeout||16,2);}',
-    'function listen(target,type,fn,opts){if(stopped||!target||!target.addEventListener)return;if(type==="pagehide"){var original=fn;fn=function(event){if(!event||!event.persisted)original(event);};}target.addEventListener(type,fn,opts);listeners.push([target,type,fn,opts]);}',
-    'function ownedObserver(Native){if(!Native)return undefined;return function(fn){var o=new Native(function(a,b){if(!stopped&&!suspended)fn(a,b);}),seen=new Map(),observe=o.observe,disconnect=o.disconnect,unobserve=o.unobserve;',
+    'function listen(target,type,fn,opts){if(stopped||!target||!target.addEventListener)return;target.addEventListener(type,fn,opts);listeners.push([target,type,fn,opts]);}',
+    'function ownedObserver(Native){if(!Native)return undefined;return function(fn,opts){var o=new Native(function(a,b){if(!stopped&&!suspended)fn(a,b);},opts),seen=new Map(),observe=o.observe,disconnect=o.disconnect,unobserve=o.unobserve;',
     'var record={o:o,seen:seen,observe:observe,disconnect:disconnect};o.observe=function(target,opts){seen.set(target,opts);observers.add(record);if(!suspended)observe.call(o,target,opts);};o.disconnect=function(){seen.clear();observers.delete(record);disconnect.call(o);};if(unobserve)o.unobserve=function(target){seen.delete(target);unobserve.call(o,target);};return o;};}',
     'var MutationObserver=ownedObserver(g.MutationObserver),PerformanceObserver=ownedObserver(g.PerformanceObserver),IntersectionObserver=ownedObserver(g.IntersectionObserver);',
     'function cleanup(event){if(stopped)return;suspended=true;tasks.forEach(cancel);observers.forEach(function(r){r.disconnect.call(r.o);});if(event&&event.persisted)return;',
-    // Run inner teardown hooks before dropping their captured DOM references.
-    'listeners.slice().forEach(function(v){if(v[1]==="pagehide")try{v[2](event);}catch(e){}});stopped=true;',
-    'listeners.forEach(function(v){if(v[0].removeEventListener)v[0].removeEventListener(v[1],v[2],v[3]);});tasks.forEach(cancel);tasks.clear();observers.clear();listeners=[];',
-    'if(w.removeEventListener){w.removeEventListener("pagehide",cleanup);w.removeEventListener("pageshow",restore);}',
+    // Defer teardown until the browser finishes dispatching pagehide listeners.
+    'stopped=true;g.setTimeout(function(){listeners.forEach(function(v){if(v[0].removeEventListener)v[0].removeEventListener(v[1],v[2],v[3]);});tasks.forEach(cancel);tasks.clear();observers.clear();listeners=[];if(w.removeEventListener){w.removeEventListener("pagehide",cleanup);w.removeEventListener("pageshow",restore);}},0);',
     '}',
     'function restore(event){if(stopped||!suspended||!event.persisted)return;suspended=false;observers.forEach(function(r){r.seen.forEach(function(opts,target){r.observe.call(r.o,target,opts);});});tasks.forEach(arm);}',
     'w.addEventListener("pagehide",cleanup);w.addEventListener("pageshow",restore);',
@@ -169,22 +167,32 @@ function withDomLifetime(script: string, key: string): string {
 /** Default script rule list — Muse web origins only. */
 export const DEFAULT_SCRIPT_RULES: Array<string> = ['https://muse.ai', 'https://*.muse.ai'];
 
-/** Bridge callback name the theme report JS looks up on `window`. */
+/** Compatibility alias used by the theme report script on Muse pages. */
 export const THEME_BRIDGE_NAME: string = 'museThemeBridge';
 
 const THEME_REPORT_TEMPLATE: string =
   '(function(){try{var BRIDGE=\'__MUSE_BRIDGE__\';' +
   'if(window.__museThemeReportInstalled){return;}' +
   'window.__museThemeReportInstalled=true;' +
+  'var epoch=0;' +
   'var media=window.matchMedia(\'(prefers-color-scheme: dark)\');' +
-  'var readBg=function(){try{var el=document.body||document.documentElement;' +
-  'if(!el){return \'\';}var bg=window.getComputedStyle(el).backgroundColor;' +
-  'return bg?bg:\'\';}catch(e){return \'\';}};' +
-  'var report=function(){try{var bridge=window[BRIDGE];' +
-  'if(typeof bridge!==\'function\'){return;}' +
-  'bridge({dark:media.matches,background:readBg()});}catch(e){}};' +
+  'var report=function(){try{var bridge=window[BRIDGE]||window.museNotifyBridge;' +
+  'if(!bridge||typeof bridge.report!==\'function\')return;' +
+  'if(!window[BRIDGE])window[BRIDGE]=bridge;' +
+  'var root=document.documentElement,body=document.body,theme=(root&&root.getAttribute(\'data-theme\'))||' +
+  '(body&&body.getAttribute(\'data-theme\'))||\'\',dark,source,bg=\'\';' +
+  'if(/^(dark|night)$/i.test(theme)){dark=true;source=\'attribute\';}' +
+  'else if(/^(light|day)$/i.test(theme)){dark=false;source=\'attribute\';}' +
+  'else{try{var el=body||root;bg=el?window.getComputedStyle(el).backgroundColor:\'\';' +
+  'if((!bg||bg===\'transparent\'||/rgba\\([^)]*,\\s*0\\s*\\)$/.test(bg))&&root&&body)bg=window.getComputedStyle(root).backgroundColor||bg;' +
+  'var m=bg.match(/rgba?\\(([^)]+)\\)/),parts=m?m[1].split(\',\'):[];' +
+  'if(parts.length>=3&&parts[3]!==\'0\'){dark=(Number(parts[0])*299+Number(parts[1])*587+Number(parts[2])*114)<128000;source=\'background\';}' +
+  '}catch(e){}}if(typeof dark!==\'boolean\'){dark=media.matches;source=\'system\';}' +
+  'bridge.report(JSON.stringify({dark:dark,source:source,epoch:Date.now()*1000+(++epoch)}));}catch(e){}};' +
   'if(typeof media.addEventListener===\'function\'){media.addEventListener(\'change\',report);}' +
   'else if(typeof media.addListener===\'function\'){media.addListener(report);}' +
+  'if(window.MutationObserver&&document.documentElement){new window.MutationObserver(report).observe(document.documentElement,{attributes:true,attributeFilter:[\'data-theme\'],subtree:true});}' +
+  'if(window.MutationObserver&&document.body){new window.MutationObserver(report).observe(document.body,{attributes:true,attributeFilter:[\'data-theme\'],subtree:true,childList:true});}' +
   'document.addEventListener(\'DOMContentLoaded\',report,{once:true});' +
   'window.addEventListener(\'load\',report,{once:true});' +
   'report();}catch(e){}})();';
