@@ -530,7 +530,6 @@ export struct CapsuleBackupPanel {
     .border({ width: CARD_BORDER, color: this.palette().border })
     .borderRadius(CARD_RADIUS)
     .clip(true)
-    .transition(dropdownExpandTransition())
   }
 
   /**
@@ -703,6 +702,9 @@ export struct CapsuleBackupPanel {
 
       Scroll(this.settingsScroller) {
         Column({ space: CARD_GAP }) {
+          // updateForm() animates the state change as one layout transaction.
+          // A second transition on only the incoming branch retains the old
+          // row during insertion and can overlap the following settings cards.
           if (this.formMode.length > 0) {
             this.transferForm()
           } else {

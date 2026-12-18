@@ -252,6 +252,8 @@ async function testPageHideAndManualPreemption() {
   const hidden = createCoordinator();
   hidden.instance.waitForLocalReply = () => {};
   hidden.instance.flushPendingReplies = () => {};
+  hidden.instance.clearUpdateCheckTimer = () => {};
+  hidden.instance.stopLocalPushPresence = () => {};
   hidden.instance.pollLocalPushReceiver = () => {};
   hidden.instance.proxyManager.setAppForeground = () => {};
   hidden.instance.stopTrafficRefresh = () => {};

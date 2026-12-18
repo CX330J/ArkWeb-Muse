@@ -41,7 +41,7 @@ import {
   isSubscriptionEnabledInPool
 } from './SubscriptionSheetLogic';
 import {
-  DROPDOWN_ANIM_MS, dropdownCurve, dropdownExpandTransition,
+  DROPDOWN_ANIM_MS, dropdownCurve,
   SPACE_SM,
   SPACE_MD,
   SPACE_LG,
@@ -957,7 +957,6 @@ export struct SubscriptionSheet {
                 .placeholderFont(FIELD_PLACEHOLDER)
                 .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
                 .clip(true)
-                .transition(dropdownExpandTransition())
                 .accessibilityText('订阅链接输入框')
                 .onChange((value: string) => {
                   if (this.inputUrl !== value) {
@@ -977,7 +976,6 @@ export struct SubscriptionSheet {
                 .placeholderFont(FIELD_PLACEHOLDER)
                 .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
                 .clip(true)
-                .transition(dropdownExpandTransition())
                 .accessibilityText('订阅配置粘贴框')
                 .onChange((value: string) => {
                   if (this.inputPaste !== value) {

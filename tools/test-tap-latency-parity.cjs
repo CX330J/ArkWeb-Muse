@@ -76,6 +76,10 @@ test('frame boost drag gate requires 8 vp movement from the Down point', () => {
 
 test('MuseWebHost disables ArkUI drag recognizer and keeps pinch-zoom default', () => {
   const host = fs.readFileSync(path.join(root, 'web/MuseWebHost.ets'), 'utf8');
+  assert.match(host, /renderMode:\s*RenderMode\.ASYNC_RENDER/,
+    'Web content stays on the asynchronous renderer');
+  assert.equal(/\.onScroll\s*\(/.test(host), false,
+    'a per-frame ArkWeb scroll callback cannot delay taps on the ArkTS bridge');
   assert.ok(host.includes('.enableDrag(false)'),
     'ArkUI built-in drag recognizer is disabled on the Web host');
   assert.equal(/\.zoomAccess\s*\(/.test(host), false,
@@ -85,6 +89,8 @@ test('MuseWebHost disables ArkUI drag recognizer and keeps pinch-zoom default', 
   assert.equal(/\.(?:PanGesture|TapGesture|LongPressGesture|PinchGesture)\s*\(/.test(host), false,
     'Web host has no competing high-level gesture recognizer on ordinary taps');
   assert.match(host, /\.onTouch\(\(event: TouchEvent\): void => \{\s*this\.onWebTouch\(event\);\s*\}\)/);
+  assert.equal((host.match(/\.runJavaScriptOnDocument(?:Start|End)\(/g) || []).length, 2,
+    'enhancement scripts are installed through one document-start/end registration each');
   assert.match(host,
     /\.onVisibleAreaChange\(\[0\.0\], \(isExpanding: boolean, currentRatio: number\): void => \{\s*this\.onWebSurfaceVisibilityChanged\(isExpanding, currentRatio\);\s*\}\)/);
   assert.match(host,

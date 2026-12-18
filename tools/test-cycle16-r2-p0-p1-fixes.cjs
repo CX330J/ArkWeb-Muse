@@ -212,7 +212,10 @@ test('gallery request enforces 20 MiB, destroys handles on every exit and retain
   const http = { RequestMethod: { GET: 1 }, HttpDataType: { ARRAY_BUFFER: 2 }, ResponseCode: { OK: 200 },
     createHttp: () => ({ async request(url, opts) { options = opts; return response(); }, destroy() { destroyed++; } }) };
   const image = { createImageSource() { decoded++; throw Error('decode'); } };
-  const { saveNetworkImageToGallery: save } = load(id, {}, { http, image, appLogger: logger, describeCatchError: String },
+  const { saveNetworkImageToGallery: save } = load(id, {}, {
+    http, image, appLogger: logger, describeCatchError: String,
+    WebEgressGate: { isOpen: () => true, isWaitingForRoute: () => false }
+  },
     text.slice(text.indexOf('const TAG:'), text.indexOf('@Component')).replace(/^@SuppressWarnings.*$/m, ''));
   const limit = 20 * 1024 * 1024;
   assert.equal(await save('image', {}, 0, true), false);
@@ -220,9 +223,11 @@ test('gallery request enforces 20 MiB, destroys handles on every exit and retain
   for (response of [() => { throw Error('offline'); }, () => ({ responseCode: 404 }),
     () => ({ responseCode: 200, result: { byteLength: limit + 1 } }),
     () => ({ responseCode: 200, result: { byteLength: limit } })]) {
-    assert.equal(await save('image', {}, 31000, true), false);
+    assert.equal(await save('image', {}, 31000, true, true), false);
     assert.equal(options.maxLimit, limit);
     assert.equal(options.usingProxy.port, 31000);
+    assert.equal(options.usingCache, false);
+    assert.equal(options.reuseConnections, false);
   }
   assert.equal(decoded, 1);
   assert.equal(destroyed, 4);

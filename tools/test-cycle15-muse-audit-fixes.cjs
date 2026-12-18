@@ -323,6 +323,7 @@ function presenceFixture() {
   const value = new sandbox.module.exports();
   Object.assign(value, { disposed: false, initialized: true, switching: false, pushPresenceRevision: 0,
     pushPresenceTimerId: -1, pushPresenceProbeInFlight: false, activeProfile: { id: 'p1', isIncognito: false },
+    isAppForeground: () => true,
     context: {}, webMountKey: 'mount', controller: { runJavaScript: async () => '1' }, proxyGateReady: true,
     pushReceiverWebReady: true, getLiveNotificationHost: () => ({}), currentUrl: 'https://muse.ai/',
     notificationService: { isPermissionEnabled: () => true }, hasPendingNotificationOpen: () => false, toast() {},

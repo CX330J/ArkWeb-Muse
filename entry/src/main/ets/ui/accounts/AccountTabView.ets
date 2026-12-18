@@ -906,7 +906,7 @@ export struct AccountTabView {
       .width('100%')
       .height('100%')
       .accessibilityLevel(this.generalSettingsOpen || this.settingsLayerActive ? 'no-hide-descendants' : 'auto')
-      .hitTestBehavior(this.generalSettingsOpen || this.settingsLayerActive ? HitTestMode.None : HitTestMode.Default)
+      .hitTestBehavior(this.generalSettingsOpen || this.settingsLayerActive ? HitTestMode.BLOCK_DESCENDANTS : HitTestMode.Default)
       if (this.generalSettingsOpen) {
         CapsuleBackupPanel({
           isDark: this.isDark,

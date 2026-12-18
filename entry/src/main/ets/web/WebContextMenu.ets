@@ -28,6 +28,7 @@ import lazy { photoAccessHelper } from '@kit.MediaLibraryKit';
 import lazy { fileIo } from '@kit.CoreFileKit';
 import { SuppressWarnings, SuppressWarningsType } from '@kit.BasicServicesKit';
 import { appLogger } from '../core/logging/SafeLogger';
+import { WebEgressGate } from '../proxy/core/WebEgressGate';
 import { describeCatchError } from './WebErrorText';
 
 const TAG: string = 'WebContextMenu';
@@ -63,31 +64,33 @@ export interface ImageProxyDecision {
 }
 
 /**
- * Pure image-save proxy policy.
- *
- * The image request MUST travel through the app's local Mihomo mixed port:
- * `http`'s `usingProxy: true` means "system proxy / direct", which leaks the
- * real IP. Policy:
- *   - proxyPort > 0        → allow, explicit 127.0.0.1:<port> proxy.
- *   - required & no port   → fail closed (no socket, no URL in the log).
- *   - not required, no port→ allow intentional direct mode.
+ * Pure image-save proxy policy. The gate arguments are explicit so a stale
+ * shell snapshot can never reopen a socket during a handoff.
  */
-export function resolveImageDownloadProxy(proxyRequired: boolean, proxyPort: number): ImageProxyDecision {
-  if (proxyPort > 0) {
+export function resolveImageDownloadProxy(proxyRequired: boolean, proxyPort: number,
+  gateOpen: boolean = false, gateWaiting: boolean = false,
+  proxyGateReady: boolean = false): ImageProxyDecision {
+  if (!gateOpen || gateWaiting || !proxyGateReady) {
+    return {
+      allow: false,
+      useLocalProxy: false,
+      proxyPort: 0
+    };
+  }
+  if (proxyRequired && (!Number.isInteger(proxyPort) || proxyPort <= 0 || proxyPort > 65535)) {
+    return {
+      allow: false,
+      useLocalProxy: false,
+      proxyPort: 0
+    };
+  }
+  if (proxyRequired) {
     const throughLocalProxy: ImageProxyDecision = {
       allow: true,
       useLocalProxy: true,
       proxyPort: proxyPort
     };
     return throughLocalProxy;
-  }
-  if (proxyRequired) {
-    const failClosed: ImageProxyDecision = {
-      allow: false,
-      useLocalProxy: false,
-      proxyPort: 0
-    };
-    return failClosed;
   }
   const intentionalDirect: ImageProxyDecision = {
     allow: true,
@@ -164,7 +167,8 @@ export function buildContextMenuActions(param: WebContextMenuParam, kind: Contex
  */
 @SuppressWarnings({ rules: [SuppressWarningsType.PERMISSION] })
 export async function saveNetworkImageToGallery(imageUrl: string, context: common.UIAbilityContext,
-  proxyPort: number = 0, proxyRequired: boolean = false): Promise<boolean> {
+  proxyPort: number = 0, proxyRequired: boolean = true,
+  proxyGateReady: boolean = false): Promise<boolean> {
   if (imageUrl.length === 0) {
     return false;
   }
@@ -172,9 +176,14 @@ export async function saveNetworkImageToGallery(imageUrl: string, context: commo
   // proxy is set — every image save leaked the real IP. Route explicitly
   // through 127.0.0.1:<mixedPort>, or fail closed while the proxy is required
   // but not yet running.
-  const decision: ImageProxyDecision = resolveImageDownloadProxy(proxyRequired, proxyPort);
+  // Consult the process-owned gate at the socket boundary, not only the
+  // rendered snapshot passed by ShellPanels.
+  const gateOpen: boolean = WebEgressGate.isOpen();
+  const gateWaiting: boolean = WebEgressGate.isWaitingForRoute();
+  const decision: ImageProxyDecision = resolveImageDownloadProxy(proxyRequired, proxyPort,
+    gateOpen, gateWaiting, proxyGateReady);
   if (!decision.allow) {
-    appLogger.warn(TAG, 'image save refused: proxy required but unavailable');
+    appLogger.warn(TAG, 'image save refused: egress gate closed or proxy unavailable');
     return false;
   }
   let proxySetting: boolean | connection.HttpProxy = false;
@@ -201,7 +210,9 @@ export async function saveNetworkImageToGallery(imageUrl: string, context: commo
       readTimeout: 60000,
       expectDataType: http.HttpDataType.ARRAY_BUFFER,
       maxLimit: MAX_IMAGE_BYTES,
-      usingProxy: proxySetting
+      usingProxy: proxySetting,
+      usingCache: false,
+      reuseConnections: false
     });
     if (response.responseCode !== http.ResponseCode.OK) {
       appLogger.error(TAG, 'http status ' + response.responseCode.toString());
@@ -301,7 +312,9 @@ export struct WebContextMenuView {
    */
   @Prop proxyPort: number = 0;
   /** When true, an unavailable proxy refuses the save (fail closed). */
-  @Prop proxyRequired: boolean = false;
+  @Prop proxyRequired: boolean = true;
+  /** Snapshot acknowledgement that the coordinator has opened the gate. */
+  @Prop proxyGateReady: boolean = false;
   /** Menu rows built once per input change instead of twice per build(). */
   @State private cachedItems: Array<ContextMenuItem> = [];
   /** Live result handle from OnContextMenuShowEvent.result. */
@@ -452,7 +465,8 @@ export struct WebContextMenuView {
               this.onSaved(false);
               return;
             }
-            saveNetworkImageToGallery(targetUrl, ctx, this.proxyPort, this.proxyRequired)
+            saveNetworkImageToGallery(targetUrl, ctx, this.proxyPort, this.proxyRequired,
+              this.proxyGateReady)
               .then((ok: boolean) => {
                 this.onSaved(ok);
               });

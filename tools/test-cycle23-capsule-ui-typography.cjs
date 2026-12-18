@@ -235,7 +235,7 @@ assert.match(hub, /\.height\(SEGMENT_BAR_HEIGHT\)\s*\.padding\(3\)\s*\.borderRad
 assert.match(hub, /\.animation\(this\.measuredReady \? SEGMENT_THUMB_ANIMATION : SEGMENT_THUMB_SNAP\)/);
 assert.match(hub, /this\.measuredReady = false;\s*this\.segmentTrackInnerWidthVp = rawWidth/);
 const account = sources.get('accounts/AccountTabView');
-assert.match(account, /\.hitTestBehavior\(this\.generalSettingsOpen \|\| this\.settingsLayerActive \? HitTestMode\.None/);
+assert.match(account, /\.hitTestBehavior\(this\.generalSettingsOpen \|\| this\.settingsLayerActive \? HitTestMode\.BLOCK_DESCENDANTS/);
 assert.match(account, /\.transition\(CAPSULE_SETTINGS_TRANSITION,[\s\S]*?if \(!transitionIn && !this\.disposed && !this\.generalSettingsOpen\)/);
 assert.match(account, /additionalSettings: .*this\.cloudPushPanel\(\)/);
 assert.match(sources.get('hub/CapsuleBackupPanel'), /this\.additionalSettings\(\)\s*this\.diagnosticsCard\(\)/);

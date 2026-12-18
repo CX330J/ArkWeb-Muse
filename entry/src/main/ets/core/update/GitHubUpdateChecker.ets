@@ -3,8 +3,9 @@
  *
  * Resolves the latest published release (tag/version/title/notes/published
  * date/release page/.hap asset) and compares it with the installed app
- * version using a dependency-free semver comparison. The network call routes
- * through the local mihomo mixed port when `proxyPort > 0`, otherwise direct.
+ * version using a dependency-free semver comparison. The network call uses
+ * the local mihomo mixed port when required, and uses direct transport only
+ * when the caller explicitly permits it.
  *
  * FOUR-TIER ZERO-RATE-LIMIT CHAIN: unauthenticated `api.github.com` allows
  * only 60 requests/hour per IP, and shared proxy exit IPs exhaust that
@@ -980,6 +981,7 @@ async function requestText(url: string, accept: string,
       maxLimit: UPDATE_RESPONSE_MAX_BYTES,
       expectDataType: http.HttpDataType.STRING,
       usingCache: false,
+      reuseConnections: false,
       usingProxy: proxySetting
     });
     const outcome: HttpTextOutcome = {
@@ -1149,8 +1151,9 @@ async function runUpdateChain(currentVersion: string,
 /**
  * Fetches the latest GitHub release and resolves to the resulting state.
  *
- * Uses `127.0.0.1:<proxyPort>` (mihomo mixed port) when `proxyPort > 0`,
- * otherwise `usingProxy: false` (direct) — for EVERY tier.
+ * Uses `127.0.0.1:<proxyPort>` (mihomo mixed port) when required. In that
+ * mode, a closed gate or invalid port returns an error before opening a
+ * network handle. Direct transport is used only when `proxyRequired` is false.
  *
  * Sources are tried in order (see `buildUpdateSources`), and the FIRST one to
  * return a usable UP_TO_DATE or AVAILABLE state wins (with `lastCheckedAt`
@@ -1167,17 +1170,13 @@ async function runUpdateChain(currentVersion: string,
  * does not suppress the next silent retry for 24 hours.
  */
 export async function fetchLatestGitHubRelease(currentVersion: string,
-  proxyPort: number = 0,
-  timeoutMs: number = UPDATE_CHECK_TIMEOUT_MS): Promise<AppUpdateState> {
+  proxyPort: number = 0, timeoutMs: number = UPDATE_CHECK_TIMEOUT_MS,
+  proxyRequired: boolean = true, gateOpen: boolean = false): Promise<AppUpdateState> {
   const timeout: number = sanitizeTimeoutMs(timeoutMs);
-  let proxySetting: boolean | connection.HttpProxy = false;
-  if (Number.isFinite(proxyPort) && proxyPort > 0 && proxyPort <= 65535) {
-    const localProxy: connection.HttpProxy = {
-      host: '127.0.0.1',
-      port: Math.floor(proxyPort),
-      exclusionList: []
-    };
-    proxySetting = localProxy;
+  const proxySetting: boolean | connection.HttpProxy | null =
+    resolveUpdateProxySetting(proxyRequired, proxyPort, gateOpen);
+  if (proxySetting === null) {
+    return buildErrorState(currentVersion, '代理未就绪，已跳过更新检查');
   }
 
   const outcome: ChainOutcome = await runUpdateChain(currentVersion, proxySetting, timeout);
@@ -1205,4 +1204,26 @@ export async function fetchLatestGitHubRelease(currentVersion: string,
   }
   return buildErrorState(currentVersion,
     '检查更新失败，请稍后重试（HTTP ' + outcome.lastStatusCode.toString() + '）');
+}
+
+/**
+ * Resolves the update request's explicit transport setting. Required-proxy
+ * checks fail closed before `http.createHttp()` so a STARTING/handing-off
+ * runtime cannot silently fall back to a direct socket.
+ */
+export function resolveUpdateProxySetting(proxyRequired: boolean, proxyPort: number,
+  gateOpen: boolean): boolean | connection.HttpProxy | null {
+  if (proxyRequired && (!gateOpen || !Number.isInteger(proxyPort)
+    || proxyPort <= 0 || proxyPort > 65535)) {
+    return null;
+  }
+  if (!proxyRequired) {
+    return false;
+  }
+  const localProxy: connection.HttpProxy = {
+    host: '127.0.0.1',
+    port: proxyPort,
+    exclusionList: []
+  };
+  return localProxy;
 }

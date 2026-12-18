@@ -238,7 +238,7 @@ async function invoke(g: Grant, operation: string, revision: string = ''): Promi
   try {
     const options: http.HttpRequestOptions = { method:http.RequestMethod.POST,header:headers,extraData:data,
       connectTimeout:6000,readTimeout:30000,usingCache:false,maxLimit:16384,maxRedirects:0,
-      expectDataType:http.HttpDataType.STRING };
+      expectDataType:http.HttpDataType.STRING,usingProxy:false,reuseConnections:false };
     const res = await h.request('https://' + HOST + path,options);
     if (res.responseCode!==200 || typeof res.result!=='string') { throw new Error('http'); }
     const report = JSON.parse(res.result) as TimerReport;

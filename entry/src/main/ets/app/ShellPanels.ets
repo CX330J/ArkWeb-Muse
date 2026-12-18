@@ -682,6 +682,8 @@ export struct ContextMenuHost {
   @Prop proxyPort: number = 0;
   /** Fail closed: while true, an unavailable proxy refuses the image save. */
   @Prop proxyRequired: boolean = true;
+  /** Coordinator snapshot of the process-owned WebEgressGate. */
+  @Prop proxyGateReady: boolean = false;
   @Prop isDark: boolean = false;
   menuResult: WebContextMenuResult | null = null;
   hostContext: common.UIAbilityContext | null = null;
@@ -698,6 +700,7 @@ export struct ContextMenuHost {
       saveImageUrl: this.saveImageUrl,
       proxyPort: this.proxyPort,
       proxyRequired: this.proxyRequired,
+      proxyGateReady: this.proxyGateReady,
       isDark: this.isDark,
       menuResult: this.menuResult,
       hostContext: this.hostContext,
@@ -1022,6 +1025,7 @@ export struct MuseWebHostPanel {
       proxyPort: this.ui.proxySnapshot.state === ProxyRuntimeState.RUNNING
         ? this.ui.proxySnapshot.mixedPort : 0,
       proxyRequired: this.ui.proxyRequired,
+      proxyGateReady: this.ui.proxyGateReady,
       isDark: this.isDark,
       menuResult: this.menuResult,
       hostContext: this.hostContext(),

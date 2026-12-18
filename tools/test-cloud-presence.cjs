@@ -28,7 +28,9 @@ Module._load = function (name, parent, main) {
   if (name === '@kit.NetworkKit') return { http: { RequestMethod: { POST: 'POST', PUT: 'PUT', DELETE: 'DELETE', GET: 'GET' },
     HttpDataType: { STRING: 1 }, createHttp: () => ({ destroy() {}, request: async (url, options) => {
       const body = options.extraData ? JSON.parse(options.extraData) : {};
-      requests.push({ url, method: options.method, body, authorization: options.header.Authorization });
+      requests.push({ url, method: options.method, body, authorization: options.header.Authorization,
+        usingProxy: options.usingProxy, usingCache: options.usingCache,
+        reuseConnections: options.reuseConnections });
       if (failReceipt && body.handled) { failReceipt = false; throw new Error('fixture offline'); }
       if (failClaim && url.endsWith('/local-claims')) { throw new Error('fixture claim offline'); }
       let data = {};
@@ -130,6 +132,9 @@ const payload = overrides => ({ eventId: 'ws:delta.message_done:s1:m1:completed'
     assert.equal(heartbeats[0].body.ttlSeconds, 90);
     assert.equal(heartbeats[0].body.leaseId, heartbeats[1].body.leaseId);
     assert.equal(heartbeats[0].authorization, 'Bearer ' + credential);
+    assert.equal(heartbeats[0].usingProxy, false);
+    assert.equal(heartbeats[0].usingCache, false);
+    assert.equal(heartbeats[0].reuseConnections, false);
     failReceipt = true;
     await assert.rejects(service.acknowledgeReply('p1', { conversationId: 's1', replyId: 'm1' }));
     await service.setLocalReceiver('p1', true);

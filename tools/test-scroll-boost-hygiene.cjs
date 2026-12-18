@@ -81,12 +81,13 @@ class FakePump {
   constructor() {
     this.startCount = 0;
     this.stopCount = 0;
+    this.onCount = 0;
     this.offCount = 0;
     this.handler = null;
     this.range = null;
   }
   setFrameRateRange(range) { this.range = range; }
-  onFrame(handler) { this.handler = handler; }
+  onFrame(handler) { this.onCount++; this.handler = handler; }
   offFrame(handler) { this.offCount++; if (this.handler === handler) this.handler = null; }
   start() { this.startCount++; }
   stop() { this.stopCount++; }
@@ -125,7 +126,7 @@ test('shouldAllowScrollBoost requires foreground and a positive visible ratio', 
   assert.equal(shouldAllowScrollBoost(false, 0), false);
 });
 
-test('stop releases the pump and resets coalescing for the next gesture', () => {
+test('stop idles and reuses the pump while resetting coalescing for the next gesture', () => {
   const host = new FakeTimerHost();
   const factory = new FakePumpFactory();
   const booster = makeBooster(host, factory);
@@ -137,11 +138,19 @@ test('stop releases the pump and resets coalescing for the next gesture', () => 
   assert.equal(booster.isRunning(), false);
   assert.equal(host.pendingCount(), 0);
   assert.equal(factory.last.stopCount, 1);
+  assert.equal(factory.last.offCount, 1, 'stop detaches the first frame subscription');
+  assert.equal(factory.last.handler, null, 'stop leaves no frame handler attached');
   // The next gesture must arm immediately, not wait out the old 250 ms gap.
   assert.equal(booster.coalescedBoostFor(600), true);
   assert.equal(booster.isRunning(), true);
-  assert.equal(factory.pumps.length, 2);
+  assert.equal(factory.pumps.length, 1, 'a later gesture reuses its stopped displaySync pump');
+  assert.equal(factory.last.startCount, 2);
+  assert.equal(factory.last.onCount, 2, 'pump reuse registers a fresh frame subscription');
+  assert.notEqual(factory.last.handler, null, 'reused pump has an active frame handler');
   booster.dispose();
+  assert.equal(factory.last.stopCount, 2, 'dispose stops the reused pump before dropping it');
+  assert.equal(factory.last.offCount, 2, 'dispose detaches the reused frame subscription');
+  assert.equal(factory.last.handler, null, 'dispose leaves no frame handler attached');
   assert.equal(host.pendingCount(), 0);
 });
 
@@ -160,12 +169,15 @@ test('continuous scroll keeps one pump alive and scroll stop releases at once', 
   assert.equal(factory.pumps.length, 1, 'one pump across the whole scroll');
   assert.equal(factory.last.stopCount, 0);
   assert.equal(factory.last.startCount, 1);
+  assert.equal(factory.last.onCount, 1);
+  assert.notEqual(factory.last.handler, null);
   // onScrollStop() path.
   booster.stop();
   assert.equal(booster.isRunning(), false);
   assert.equal(host.pendingCount(), 0);
   assert.equal(factory.last.stopCount, 1);
   assert.equal(factory.last.offCount, 1);
+  assert.equal(factory.last.handler, null);
   booster.dispose();
 });
 

@@ -82,7 +82,9 @@ function coordinator() {
     startupTimeline: { reset() {}, markLaunch() {}, mark() {} },
     proxyManager: { shutdown() {} } });
   for (const name of ['clearCloudLinkRetry', 'clearUpdateCheckTimer', 'cancelDirectPrewarm',
-    'clearBfCacheRelax', 'clearIdlePrefetch', 'stopTrafficRefresh', 'handleMemoryLevel']) value[name] = () => {};
+    'clearBfCacheRelax', 'clearIdlePrefetch', 'stopLocalPushPresence',
+    'scheduleSilentUpdateCheck', 'rearmDeferredSilentUpdateCheck',
+    'stopTrafficRefresh', 'handleMemoryLevel']) value[name] = () => {};
   return value;
 }
 let checks = 0;

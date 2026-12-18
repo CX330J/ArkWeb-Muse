@@ -434,7 +434,10 @@ export class CloudPushService {
     }
     const options: http.HttpRequestOptions = {
       method: method, header: headers, connectTimeout: 4000, readTimeout: 6500,
-      expectDataType: http.HttpDataType.STRING
+      expectDataType: http.HttpDataType.STRING,
+      usingProxy: false,
+      usingCache: false,
+      reuseConnections: false
     };
     if (body.length > 0) {
       options.extraData = body;

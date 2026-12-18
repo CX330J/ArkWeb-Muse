@@ -216,7 +216,7 @@ test('both back paths keep the list inaccessible until the cached exit transitio
   const { Layer } = compile(`export class Layer {
     back = ${back}; appear = ${appear}; finish = ${finish};
     gates() { return [${hit}, ${access}].join('/'); }
-  }`, { HitTestMode: { None: 'none', Default: 'default' } });
+  }`, { HitTestMode: { None: 'none', BLOCK_DESCENDANTS: 'block-descendants', Default: 'default' } });
   for (const systemBack of [false, true]) {
     const layer = new Layer();
     layer.generalSettingsOpen = true;
@@ -225,7 +225,7 @@ test('both back paths keep the list inaccessible until the cached exit transitio
     else layer.back();
     assert.equal(layer.generalSettingsOpen, false);
     layer.finish(true);
-    assert.equal(layer.gates(), 'none/no-hide-descendants');
+    assert.equal(layer.gates(), 'block-descendants/no-hide-descendants');
     layer.generalSettingsOpen = true;
     layer.finish(false);
     assert.equal(layer.settingsLayerActive, true);

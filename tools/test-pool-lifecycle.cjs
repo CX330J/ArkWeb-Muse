@@ -13,6 +13,8 @@ const { ProxyManagerImpl, ProxyMode, ProxyRuntimeState, timers, ticks } = harnes
 const fixtureNode = { name: 'original', type: 'ss', server: 'reserved.test', port: 443,
   airport: 'fixture', lines: ['- name: original', '  type: ss'] };
 const chainName = '落地出口 | fixture | original';
+const poolFixtureRepos = [];
+const durableStoreFixtureRepos = [];
 function fixture() {
   const warnings = [];
   const manager = new ProxyManagerImpl({ info() {}, debug() {}, warn(...args) { warnings.push(args); }, error() {} });
@@ -26,8 +28,15 @@ function fixture() {
 }
 (async () => {
   for (const repo of ['ArkWeb-Muse', 'ArkWeb-ChatGPT', 'ArkWeb-Gemini']) {
-    const { ProxyManagerImpl: Manager } = require(path.join(__dirname, '../../', repo,
-      'entry/src/main/ets/proxy/core/ProxyManager.ets'));
+    const repoRoot = repo === 'ArkWeb-Muse' ? path.resolve(__dirname, '..')
+      : path.resolve(__dirname, '../../', repo);
+    const managerPath = path.join(repoRoot, 'entry/src/main/ets/proxy/core/ProxyManager.ets');
+    if (!fs.existsSync(managerPath)) {
+      console.log('SKIP ' + repo + ' pool lifecycle fixture is not present in this isolated worktree');
+      continue;
+    }
+    poolFixtureRepos.push(repo);
+    const { ProxyManagerImpl: Manager } = require(managerPath);
     const manager = new Manager({ info() {}, debug() {}, warn() {}, error() {} });
     let healthSamples = 0;
     manager.measuredDelays.set(chainName, 91);
@@ -112,7 +121,15 @@ function fixture() {
       return load.call(this, name, parent, main);
     };
     for (const repo of ['ArkWeb-Muse', 'ArkWeb-ChatGPT', 'ArkWeb-Gemini']) {
-      const { PreferencesStore } = require(path.join(__dirname, '../../', repo, 'entry/src/main/ets/core/storage/PreferencesStore.ets'));
+      const repoRoot = repo === 'ArkWeb-Muse' ? path.resolve(__dirname, '..')
+        : path.resolve(__dirname, '../../', repo);
+      const preferencesStorePath = path.join(repoRoot, 'entry/src/main/ets/core/storage/PreferencesStore.ets');
+      if (!fs.existsSync(preferencesStorePath)) {
+        console.log('SKIP ' + repo + ' durable-store fixture is not present in this isolated worktree');
+        continue;
+      }
+      durableStoreFixtureRepos.push(repo);
+      const { PreferencesStore } = require(preferencesStorePath);
       const store = new PreferencesStore();
       await assert.rejects(store.putStringDurable('fixture', 'value'));
       store.store = { putSync() { throw Error('fixture write'); }, flush: async () => {} };
@@ -124,5 +141,9 @@ function fixture() {
     }
     Module._load = load;
   }
-  console.log('PASS three-app cached-ranking isolation, stale probe context, strict-chain evidence, ordered durable writes/failure, manual admission priority/revision, teardown');
+  console.log('PASS cached-ranking isolation fixtures: ' +
+    (poolFixtureRepos.length > 0 ? poolFixtureRepos.join(', ') : 'none') +
+    '; durable-store fixtures: ' +
+    (durableStoreFixtureRepos.length > 0 ? durableStoreFixtureRepos.join(', ') : 'none') +
+    '; shared stale-probe, strict-chain, ordered-write, manual-admission and teardown cases');
 })().catch(error => { console.error(error); process.exitCode = 1; });

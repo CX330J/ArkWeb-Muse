@@ -74,7 +74,8 @@ import {
 import {
   fetchLatestGitHubRelease,
   shouldAutoCheckUpdate,
-  UPDATE_CHECK_COOLDOWN_MS
+  UPDATE_CHECK_COOLDOWN_MS,
+  UPDATE_CHECK_TIMEOUT_MS
 } from '../core/update/GitHubUpdateChecker';
 import {
   LastExitRequirement,
@@ -395,6 +396,9 @@ const DEFAULT_APP_VERSION: string = '1.0.0';
  * background request (zero toast unless a newer release is found).
  */
 const UPDATE_SILENT_CHECK_DELAY_MS: number = 3000;
+const UPDATE_GATE_RETRY_DELAY_MS: number = 30000;
+const UPDATE_GATE_MAX_RETRIES: number = 3;
+const UPDATE_FAILURE_COOLDOWN_MS: number = 300000;
 
 /**
  * Delay before the automatic DIRECT (直连) standby pre-warm after a cold
@@ -1368,6 +1372,15 @@ export class AppCoordinator {
   private updateChecking: boolean = false;
   /** One-shot silent update-check timer (-1 = disarmed). */
   private updateCheckTimerId: number = -1;
+  /** Delay retained when a pending check is canceled by a background hide. */
+  private updateCheckTimerDelayMs: number = 0;
+  /** Only a check canceled before its callback ran may be resumed on page show. */
+  private updateCheckDeferredForForeground: boolean = false;
+  private updateCheckDeferredDelayMs: number = UPDATE_SILENT_CHECK_DELAY_MS;
+  /** Consecutive gate deferrals are bounded for each startup check. */
+  private updateGateRetryCount: number = 0;
+  /** Failed checks get a short in-memory cooldown; success keeps the daily policy. */
+  private updateLastFailedAt: number = 0;
 
   /** One-shot automatic DIRECT standby pre-warm timer (-1 = disarmed). */
   private directPrewarmTimerId: number = -1;
@@ -2283,24 +2296,70 @@ export class AppCoordinator {
   }
 
   /**
-   * Arm the one-shot silent check. Fully non-blocking: the timer fires ~3 s
-   * after bootstrap, only while the persisted 24-hour (once-per-day) cooldown
-   * allows it, and a disposed coordinator is a no-op. A manual 检查更新 tap
-   * goes through `checkForAppUpdate(true)` and bypasses this cooldown.
+   * Arm the silent check after bootstrap. Gate deferrals are bounded, completed
+   * failures observe a short cooldown, and only a timer canceled before firing
+   * is resumed by the next foreground event. Manual checks bypass these limits.
    */
-  private scheduleSilentUpdateCheck(): void {
+  private scheduleSilentUpdateCheck(delayMs: number = UPDATE_SILENT_CHECK_DELAY_MS): void {
     this.clearUpdateCheckTimer();
-    if (!shouldAutoCheckUpdate(this.updateLastCheckedAt, Date.now(),
-      UPDATE_CHECK_COOLDOWN_MS)) {
+    const now: number = Date.now();
+    if (!shouldAutoCheckUpdate(this.updateLastCheckedAt, now, UPDATE_CHECK_COOLDOWN_MS)) {
       return;
     }
+    if (this.updateLastFailedAt > 0) {
+      const failureCooldownRemaining: number = UPDATE_FAILURE_COOLDOWN_MS - (now - this.updateLastFailedAt);
+      if (failureCooldownRemaining > 0) {
+        delayMs = Math.max(delayMs, failureCooldownRemaining);
+      }
+    }
+    this.updateCheckDeferredForForeground = false;
+    this.updateCheckTimerDelayMs = delayMs;
     this.updateCheckTimerId = setTimeout((): void => {
       this.updateCheckTimerId = -1;
+      this.updateCheckTimerDelayMs = 0;
       if (this.disposed || this.updateChecking) {
         return;
       }
+      const callbackNow: number = Date.now();
+      if (!shouldAutoCheckUpdate(this.updateLastCheckedAt, callbackNow, UPDATE_CHECK_COOLDOWN_MS)) {
+        return;
+      }
+      if (this.updateLastFailedAt > 0) {
+        const failureCooldownRemaining: number = UPDATE_FAILURE_COOLDOWN_MS -
+          (callbackNow - this.updateLastFailedAt);
+        if (failureCooldownRemaining > 0) {
+          this.scheduleSilentUpdateCheck(failureCooldownRemaining);
+          return;
+        }
+      }
+      if (!this.isAppForeground()) {
+        this.updateCheckDeferredForForeground = true;
+        this.updateCheckDeferredDelayMs = delayMs;
+        return;
+      }
+      // A silent check must never turn a still-starting or handoff-paused
+      // required-proxy runtime into a direct GitHub socket.
+      if (this.proxyRequired && (!WebEgressGate.isOpen()
+        || this.proxySnapshot.state !== ProxyRuntimeState.RUNNING)) {
+        if (this.updateGateRetryCount < UPDATE_GATE_MAX_RETRIES) {
+          this.updateGateRetryCount++;
+          this.scheduleSilentUpdateCheck(UPDATE_GATE_RETRY_DELAY_MS);
+        }
+        return;
+      }
+      this.updateGateRetryCount = 0;
       this.checkForAppUpdate(false);
-    }, UPDATE_SILENT_CHECK_DELAY_MS);
+    }, delayMs);
+  }
+
+  private rearmDeferredSilentUpdateCheck(): void {
+    if (this.disposed || !this.updateCheckDeferredForForeground) {
+      return;
+    }
+    const delayMs: number = this.updateCheckDeferredDelayMs;
+    this.updateCheckDeferredForForeground = false;
+    this.updateCheckDeferredDelayMs = UPDATE_SILENT_CHECK_DELAY_MS;
+    this.scheduleSilentUpdateCheck(delayMs);
   }
 
   private clearUpdateCheckTimer(): void {
@@ -2308,6 +2367,7 @@ export class AppCoordinator {
       clearTimeout(this.updateCheckTimerId);
       this.updateCheckTimerId = -1;
     }
+    this.updateCheckTimerDelayMs = 0;
   }
 
   /**
@@ -2315,8 +2375,9 @@ export class AppCoordinator {
    *
    * Single-flight: a second tap joins the in-flight check (manual taps get a
    * short toast). The active mihomo mixed port is used when the proxy is
-   * RUNNING, otherwise the request goes direct. A manual check always reports
-   * the outcome via toast; the silent startup check stays quiet.
+   * RUNNING and the egress gate is open, otherwise required-proxy checks fail
+   * closed before transport creation. Explicit DIRECT mode may use direct
+   * transport. A manual check reports via toast; the silent check stays quiet.
    */
   checkForAppUpdate(manual: boolean): void {
     if (!this.initialized) {
@@ -2338,7 +2399,8 @@ export class AppCoordinator {
     this.publish();
     const proxyPort: number = this.proxySnapshot.state === ProxyRuntimeState.RUNNING
       ? this.proxySnapshot.mixedPort : 0;
-    fetchLatestGitHubRelease(currentVersion, proxyPort)
+    fetchLatestGitHubRelease(currentVersion, proxyPort, UPDATE_CHECK_TIMEOUT_MS,
+      this.proxyRequired, WebEgressGate.isOpen())
       .then((result: AppUpdateState): void => {
         this.updateChecking = false;
         this.applyUpdateResult(result, manual);
@@ -2369,12 +2431,15 @@ export class AppCoordinator {
         result.lastCheckedAt = Date.now();
       }
       this.updateLastCheckedAt = result.lastCheckedAt;
+      this.updateLastFailedAt = 0;
       CoreServices.prefs.putNumber(UPDATE_LAST_CHECKED_AT, this.updateLastCheckedAt)
         .catch((): void => {
           CoreServices.logger.warn(TAG, 'persist update lastCheckedAt failed');
         });
     } else {
-      // A failed check must not suppress the next silent retry.
+      // Failed checks do not advance the daily timestamp, but avoid a rapid
+      // foreground re-arm loop with a short in-memory cooldown.
+      this.updateLastFailedAt = Date.now();
       result.lastCheckedAt = this.updateLastCheckedAt;
     }
     this.updateState = result;
@@ -6186,7 +6251,8 @@ export class AppCoordinator {
   /** Keep probing the actual background renderer only for an enabled binding. */
   private pollLocalPushReceiver(): void {
     // Check configuration BEFORE single-flight: it may change during an await.
-    if (this.disposed || !this.cloudPush.isConfigured() || this.activeProfile.isIncognito) {
+    if (this.disposed || !this.isAppForeground() || !this.cloudPush.isConfigured()
+      || this.activeProfile.isIncognito) {
       this.stopLocalPushPresence();
       return;
     }
@@ -6207,10 +6273,19 @@ export class AppCoordinator {
     const controller: webview.WebviewController | null = this.controller;
     const state: CloudPushView = await this.cloudPush.refreshStatus(profileId);
     if (this.disposed || this.pushPresenceRevision !== revision || this.activeProfile.id !== profileId ||
-      this.switching) { return; }
+      this.switching || !this.isAppForeground()) {
+      if (!this.isAppForeground()) {
+        this.stopLocalPushPresence();
+      }
+      return;
+    }
     if (!this.cloudPush.isConfigured() || !state.configured || !state.registered || state.state === 'off') {
       this.stopLocalPushPresence();
       await this.cloudPush.setLocalReceiver('', false);
+      return;
+    }
+    if (!this.isAppForeground()) {
+      this.stopLocalPushPresence();
       return;
     }
     if (this.pushPresenceTimerId === -1) {
@@ -7346,6 +7421,8 @@ export class AppCoordinator {
     this.proxyManager.setAppForeground(true);
     this.refreshProxyData();
     this.refreshGateView();
+    // Resume only a startup check whose timer was canceled before it ran.
+    this.rearmDeferredSilentUpdateCheck();
     // Resume the 5 s live traffic poll only while the kernel is running.
     this.syncTrafficRefresh(this.proxySnapshot.state);
     // A DATA_TRANSFER task acquired in onPageHide() is only still legitimate
@@ -7403,11 +7480,16 @@ export class AppCoordinator {
     this.pageVisible = false;
     this.cancelBatchScan?.();
     this.cancelSmartScreening?.(true);
+    if (this.updateCheckTimerId !== -1) {
+      this.updateCheckDeferredForForeground = true;
+      this.updateCheckDeferredDelayMs = this.updateCheckTimerDelayMs;
+    }
+    this.clearUpdateCheckTimer();
     this.waitForLocalReply();
     this.notificationReadGeneration++;
     this.notificationRetryAttempt = 0;
     this.flushPendingReplies();
-    this.pollLocalPushReceiver();
+    this.stopLocalPushPresence();
     // Iter 54: a backgrounded app stops the DIRECT standby pre-warm at once
     // (no probe traffic while hidden; the 60 s standby idle timer then tears
     // the probe-only kernel down).
@@ -7525,6 +7607,7 @@ export class AppCoordinator {
     });
     // A silent update check must never fire after teardown.
     this.clearUpdateCheckTimer();
+    this.updateCheckDeferredForForeground = false;
     // No DIRECT standby pre-warm may outlive the coordinator either.
     this.cancelDirectPrewarm();
     // Memory pressure must never reach a dead coordinator.

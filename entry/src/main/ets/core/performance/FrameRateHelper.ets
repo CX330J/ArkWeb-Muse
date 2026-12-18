@@ -9,8 +9,8 @@
  *   2. `DisplaySync120HzBooster` — a lifecycle-safe `displaySync` burst
  *      controller for continuous scroll / drag gestures. `boostFor(ms)`
  *      starts a 120 Hz frame pump and re-arms its idle timeout on every
- *      gesture tick; when the gesture stops the pump tears itself down and
- *      the compositor immediately relaxes to its idle frame rate.
+ *      gesture tick; when the gesture stops frame callbacks stop and the
+ *      compositor immediately relaxes, while the pump stays reusable.
  *
  * Iteration 16C additions (zero-IPC 120 Hz touch window):
  *   - The web host no longer listens to `onScroll` (per-frame ArkWeb→ArkTS
@@ -400,7 +400,8 @@ const createSystemDisplaySyncPump: DisplaySyncPumpFactory =
  * keeps the 120 Hz pump alive while a single stray event relaxes after the
  * requested window. The deadline is monotonic while a window is alive: a
  * shorter request can never cut an active fling budget short. `stop()` is
- * idempotent; `dispose()` permanently disables the booster so a late async
+ * idempotent and retains the stopped pump for reuse by the next gesture;
+ * `dispose()` drops it and permanently disables the booster so a late async
  * continuation cannot restart the pump.
  */
 export class DisplaySync120HzBooster {
@@ -514,7 +515,7 @@ export class DisplaySync120HzBooster {
     return true;
   }
 
-  /** Stops the pump and relaxes to the compositor's idle frame rate. */
+  /** Stops frame callbacks but keeps the pump reusable until permanent teardown. */
   stop(): void {
     this.clearIdleTimer();
     // Drop the deadline so the next gesture starts a fresh extend-only
@@ -526,7 +527,6 @@ export class DisplaySync120HzBooster {
     this.hasCoalescedArm = false;
     this.lastCoalescedArmMs = 0;
     const pump: DisplaySyncPump | null = this.pump;
-    this.pump = null;
     this.running = false;
     if (pump === null) {
       return;
@@ -551,6 +551,7 @@ export class DisplaySync120HzBooster {
     this.disposed = true;
     this.frameListener = null;
     this.stop();
+    this.pump = null;
   }
 
   /** Creates + starts the displaySync pump on first use. */
@@ -558,26 +559,28 @@ export class DisplaySync120HzBooster {
     if (this.running && this.pump !== null) {
       return true;
     }
-    let created: DisplaySyncPump | null = null;
+    let activePump: DisplaySyncPump | null = this.pump;
     try {
-      created = this.pumpFactory();
-      created.setFrameRateRange(FRAME_RATE_120HZ);
-      created.onFrame(this.pumpFrameHandler);
-      created.start();
-      this.pump = created;
+      if (activePump === null) {
+        activePump = this.pumpFactory();
+        activePump.setFrameRateRange(FRAME_RATE_120HZ);
+      }
+      activePump.onFrame(this.pumpFrameHandler);
+      activePump.start();
+      this.pump = activePump;
       this.running = true;
       return true;
     } catch (err) {
       // displaySync unavailable / rejected the range: stay on the default
       // frame rate instead of throwing into the gesture handler.
-      if (created !== null) {
+      if (activePump !== null) {
         try {
-          created.offFrame(this.pumpFrameHandler);
+          activePump.offFrame(this.pumpFrameHandler);
         } catch (offErr) {
           // Not subscribed yet.
         }
         try {
-          created.stop();
+          activePump.stop();
         } catch (stopErr) {
           // Never started.
         }

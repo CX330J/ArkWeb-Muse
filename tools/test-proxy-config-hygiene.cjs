@@ -668,7 +668,7 @@ async function test(name, body) {
       responseCode: 200,
       result: '{"version":"1.2.0","tagName":"v1.2.0","title":"Muse 1.2.0"}'
     });
-    const state = await fetchLatestGitHubRelease('1.0.0', 0, 999999);
+    const state = await fetchLatestGitHubRelease('1.0.0', 0, 999999, false, true);
     assert.equal(state.status, UpdateCheckStatus.AVAILABLE);
     assert.equal(state.release.version, '1.2.0');
     assert.equal(createdHandles, 1);
@@ -680,17 +680,52 @@ async function test(name, body) {
     assert.equal(options.readTimeout, UPDATE_CHECK_MAX_TIMEOUT_MS);
     assert.equal(options.maxLimit, UPDATE_RESPONSE_MAX_BYTES);
     assert.equal(options.usingProxy, false);
+    assert.equal(options.usingCache, false);
+    assert.equal(options.reuseConnections, false);
 
     // A throwing destroy() must not mask the successful result.
     createdHandles = 0;
     destroyedHandles = 0;
     destroyThrows = true;
     requestOptions = [];
-    const resilient = await fetchLatestGitHubRelease('1.0.0', 0, 1000);
+    const resilient = await fetchLatestGitHubRelease('1.0.0', 0, 1000, false, true);
     assert.equal(resilient.status, UpdateCheckStatus.AVAILABLE);
     assert.equal(createdHandles, 1);
     assert.equal(destroyedHandles, 1);
     destroyThrows = false;
+  });
+
+  await test('required-proxy update checks fail closed until the gate and mixed port are ready', async () => {
+    createdHandles = 0;
+    destroyedHandles = 0;
+    requestOptions = [];
+    httpResponder = () => ({
+      responseCode: 200,
+      result: '{"version":"1.2.0","tagName":"v1.2.0","title":"Muse 1.2.0"}'
+    });
+    const closed = await fetchLatestGitHubRelease('1.0.0', 17894, 1000, true, false);
+    assert.equal(closed.status, UpdateCheckStatus.ERROR);
+    assert.equal(createdHandles, 0, 'a closed gate creates no direct HTTP handle');
+    assert.equal(requestOptions.length, 0);
+
+    const open = await fetchLatestGitHubRelease('1.0.0', 17894, 1000, true, true);
+    assert.equal(open.status, UpdateCheckStatus.AVAILABLE);
+    assert.equal(createdHandles, 1);
+    assert.equal(destroyedHandles, 1);
+    assert.deepEqual(requestOptions[0].options.usingProxy, {
+      host: '127.0.0.1', port: 17894, exclusionList: []
+    });
+    assert.equal(requestOptions[0].options.usingCache, false);
+    assert.equal(requestOptions[0].options.reuseConnections, false);
+  });
+
+  await test('omitted update transport arguments fail closed by default', async () => {
+    createdHandles = 0;
+    requestOptions = [];
+    const closed = await fetchLatestGitHubRelease('1.0.0', 17894, 1000);
+    assert.equal(closed.status, UpdateCheckStatus.ERROR);
+    assert.equal(createdHandles, 0, 'omitted gate arguments cannot create an unpinned request');
+    assert.equal(requestOptions.length, 0);
   });
 
   await test('update fetch destroys handles on transport failures and oversized bodies', async () => {
@@ -700,7 +735,7 @@ async function test(name, body) {
     httpResponder = () => {
       throw new Error('transport down');
     };
-    const failed = await fetchLatestGitHubRelease('1.0.0', 0, 0);
+    const failed = await fetchLatestGitHubRelease('1.0.0', 0, 0, false, true);
     assert.equal(failed.status, UpdateCheckStatus.ERROR);
     assert.equal(createdHandles, 5);
     assert.equal(destroyedHandles, 5);
@@ -718,7 +753,7 @@ async function test(name, body) {
       responseCode: 200,
       result: 'x'.repeat(UPDATE_RESPONSE_MAX_BYTES + 1)
     });
-    const oversized = await fetchLatestGitHubRelease('1.0.0', 0, 1000);
+    const oversized = await fetchLatestGitHubRelease('1.0.0', 0, 1000, false, true);
     assert.equal(oversized.status, UpdateCheckStatus.ERROR);
     assert.equal(createdHandles, 5);
     assert.equal(destroyedHandles, 5);

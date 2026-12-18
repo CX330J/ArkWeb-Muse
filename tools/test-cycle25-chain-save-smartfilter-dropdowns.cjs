@@ -327,8 +327,8 @@ test('every disclosure is wired to its own state and every inline reveal is clip
     'advanced/PoolTargetCard': [['expanded'], 1],
     'accounts/AccountTabView': [[], 2],
     'hub/CapsuleBackupPanel': [['diagExpanded'], 2],
-    'accounts/CloudPushPanel': [['expanded'], 2],
-    'proxy/SubscriptionSheet': [[], 2],
+    'accounts/CloudPushPanel': [['expanded'], 1],
+    'proxy/SubscriptionSheet': [[], 0],
     'accounts/FingerprintDetailSheet': [['advancedExpanded'], 2],
     'hub/ControlHubSheet': [['updateDrawerOpen'], 1]
   };

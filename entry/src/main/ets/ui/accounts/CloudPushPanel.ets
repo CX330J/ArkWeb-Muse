@@ -456,7 +456,6 @@ export struct CloudPushPanel {
     .alignItems(HorizontalAlign.Start)
     .padding({ left: CARD_PADDING, right: CARD_PADDING, bottom: CARD_PADDING })
     .clip(true)
-    .transition(dropdownExpandTransition())
   }
 
   build() {
@@ -481,35 +480,39 @@ export struct CloudPushPanel {
       .onClick(() => { this.togglePanel(); })
 
       if (this.expanded) {
-        if (this.statusLoaded) {
-          this.pushDetails()
-        } else {
-          Row({ space: SPACE_SM }) {
-            Text(this.loading ? '正在读取后台推送状态…' : LOAD_ERROR)
-              .fontSize(CAPTION)
-              .fontWeight(WEIGHT_REGULAR)
-              .fontColor(this.palette().textSecondary)
-              .layoutWeight(1)
-            if (!this.loading) {
-              Button('重试', { type: ButtonType.Normal })
-                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-                .fontSize(BUTTON_COMPACT)
-                .fontWeight(WEIGHT_MEDIUM)
-                .height(BUTTON_COMPACT_HEIGHT)
-                .borderRadius(BUTTON_COMPACT_RADIUS)
-                .padding(COMPACT_INSETS)
-                .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
-                .backgroundColor(this.palette().bgElevated)
-                .fontColor(ProxyUiColors.primary(this.isDark))
-                .onClick(() => { this.reload(); })
+        Column() {
+          if (this.statusLoaded) {
+            this.pushDetails()
+          } else {
+            Row({ space: SPACE_SM }) {
+              Text(this.loading ? '正在读取后台推送状态…' : LOAD_ERROR)
+                .fontSize(CAPTION)
+                .fontWeight(WEIGHT_REGULAR)
+                .fontColor(this.palette().textSecondary)
+                .layoutWeight(1)
+              if (!this.loading) {
+                Button('重试', { type: ButtonType.Normal })
+                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                  .fontSize(BUTTON_COMPACT)
+                  .fontWeight(WEIGHT_MEDIUM)
+                  .height(BUTTON_COMPACT_HEIGHT)
+                  .borderRadius(BUTTON_COMPACT_RADIUS)
+                  .padding(COMPACT_INSETS)
+                  .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
+                  .backgroundColor(this.palette().bgElevated)
+                  .fontColor(ProxyUiColors.primary(this.isDark))
+                  .onClick(() => { this.reload(); })
+              }
             }
+            .width('100%')
+            .height(64)
+            .padding({ left: CARD_PADDING, right: CARD_PADDING, bottom: CARD_PADDING })
+            .clip(true)
           }
-          .width('100%')
-          .height(64)
-          .padding({ left: CARD_PADDING, right: CARD_PADDING, bottom: CARD_PADDING })
-          .clip(true)
-          .transition(dropdownExpandTransition())
         }
+        .width('100%')
+        .clip(true)
+        .transition(dropdownExpandTransition())
       }
     }
     .alignItems(HorizontalAlign.Start)
