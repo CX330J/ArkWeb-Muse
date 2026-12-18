@@ -1,0 +1,340 @@
+'use strict';
+// Production parsers and registry run with controllable OS boundaries. No network/device data.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+const vm = require('node:vm');
+const ts = require(process.env.ARKWEB_TYPESCRIPT || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript');
+const root = path.resolve(__dirname, '../entry/src/main/ets');
+const read = file => fs.readFileSync(path.join(root, file + '.ets'), 'utf8');
+const deferred = () => {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+};
+const disk = new Map();
+const io = {
+  OpenMode: { CREATE: 1, READ_WRITE: 2, TRUNC: 4 },
+  async access(file) { return disk.has(file); },
+  async mkdir(file) { disk.set(file, ''); },
+  async open(file) { return { fd: file }; },
+  async write(file, text) { disk.set(file, text); return Buffer.byteLength(text); },
+  async readText(file) { if (!disk.has(file)) throw Error('ENOENT'); return disk.get(file); },
+  async fsync() {}, async close() {},
+  async rename(from, to) { assert(disk.has(from)); disk.set(to, disk.get(from)); disk.delete(from); },
+  async unlink(file) { disk.delete(file); }
+};
+const gate = { protected: true, open: true, waiting: false,
+  isProtected() { return this.protected; }, isOpen() { return this.open; },
+  isWaitingForRoute() { return this.waiting; } };
+const yaml = 'proxies:\n  - name: Tokyo\n    type: ss\n    server: node.example.test\n    port: 443\n';
+let ingressPort = 31999, creates = 0, destroyed = 0;
+let response = () => ({ responseCode: 200, header: {}, result: yaml });
+let normalize = input => ({ ok: true, yaml: input.body, providers: [] });
+const requests = [];
+let tasks = [], rejectTask = false;
+const taskpool = {
+  Priority: { HIGH: 1 },
+  GenericsTask: class { constructor(fn, ...args) { this.fn = fn; this.args = args; } },
+  async execute(task, priority) {
+    assert.equal(priority, this.Priority.HIGH);
+    tasks.push(task);
+    if (rejectTask) throw Error('worker rejected');
+    // Re-evaluate in a separate global environment: captured locals are unavailable.
+    const context = vm.createContext({
+      SubscriptionLoader_1: loader,
+      Subscriptions_1: subscriptionsModule,
+      parseSubscriptionYaml: loader.parseSubscriptionYaml,
+      parseSubscriptionTextFallback: loader.parseSubscriptionTextFallback
+    });
+    const fn = vm.runInContext('(' + task.fn.toString() + ')', context);
+    return structuredClone(fn(...structuredClone(task.args)));
+  }
+};
+const arkts = { taskpool };
+const log = { debug() {}, info() {}, warn() {}, error() {} };
+const originalLoad = Module._load;
+Module._load = function(name, parent, main) {
+  if (name === '@kit.CoreFileKit') return { fileIo: io };
+  if (name === '@kit.ArkTS') return arkts;
+  if (name === '@kit.NetworkKit') return { http: {
+    RequestMethod: { GET: 'GET' }, HttpDataType: { STRING: 1 },
+    createHttp() {
+      creates++;
+      return { async request(url, options) {
+        requests.push({ url, options });
+        assert.deepEqual(options.usingProxy, { host: '127.0.0.1', port: 31999, exclusionList: [] });
+        return response(url);
+      }, destroy() { destroyed++; } };
+    }
+  } };
+  if (name === 'libmihomo.so') return { default: { webEgressPort: () => ingressPort } };
+  if (name.endsWith('/WebEgressGate')) return { WebEgressGate: gate };
+  if (name.endsWith('/MihomoCore')) return { MihomoCore: {
+    async normalizeSubscriptionAsync(text) { return JSON.stringify(normalize(JSON.parse(text))); }
+  } };
+  if (name.endsWith('/SafeLogger')) return { appLogger: log };
+  if (name.endsWith('/ProxyUiWidgets') || name.endsWith('/FrameRateHelper') ||
+      name.endsWith('/ProxyUiModels') || name.endsWith('/DesignTokens') || name === '@kit.ArkUI') return {};
+  return originalLoad.call(this, name, parent, main);
+};
+require.extensions['.ets'] = (module, file) => {
+  let text = fs.readFileSync(file, 'utf8').replace(/^@Concurrent\s*$/gm, '').replace(/^@Observed\s*$/gm, '');
+  if (file.endsWith('NodeExplorerView.ets')) text = text.split('@Component\nstruct NodeExplorerLazyRow')[0];
+  module._compile(ts.transpileModule(text, {
+    compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+  }).outputText, file);
+};
+const load = file => require(path.join(root, file + '.ets'));
+const loader = load('proxy/subscription/SubscriptionLoader');
+const { SubscriptionLoader: Loader } = loader;
+const subscriptionsModule = load('proxy/subscription/Subscriptions');
+const { Subscriptions } = subscriptionsModule;
+const view = load('ui/proxy/NodeExplorerView');
+const { ProxySettingsStore } = load('proxy/core/ProxySettings');
+const cases = [];
+const test = (name, run) => cases.push({ name, run });
+
+test('async-only storage surfaces and memory-only diagnostic UI reads', () => {
+  for (const file of ['profiles/ProfileRepository', 'proxy/core/ProxyDiagnostics', 'proxy/subscription/Subscriptions']) {
+    assert.doesNotMatch(read(file), /fileIo\.\w+Sync\s*\(/, file);
+  }
+  const diagnostics = read('proxy/core/ProxyDiagnostics');
+  for (const method of ['list', 'count', 'exportText']) {
+    const body = diagnostics.match(new RegExp('^  ' + method + '\\([\\s\\S]*?^  }', 'm'));
+    assert(body, method);
+    assert.doesNotMatch(body[0], /fileIo|flush\(|loadFromDisk/);
+  }
+});
+
+test('64 KiB threshold, isolated concurrent entries, clone parity and Node fallback', async () => {
+  tasks = [];
+  const expected = Loader.parseYaml(yaml);
+  assert.deepEqual(await loader.parseSubscriptionYamlAsync(yaml), expected);
+  assert.equal(tasks.length, 0);
+  const large = yaml + '# ' + 'x'.repeat(loader.SUBSCRIPTION_PARSE_OFFLOAD_CHARS);
+  const largeExpected = Loader.parseYaml(large);
+  assert.deepEqual(await loader.parseSubscriptionYamlAsync(large), largeExpected);
+  assert.equal(tasks.length, 1);
+  const worker = load('proxy/subscription/ProxyParserTask');
+  assert.deepEqual(await worker.parseLargeFallback(large), loader.parseSubscriptionTextFallback(large));
+  const source = read('proxy/subscription/ProxyParserTask');
+  for (const body of source.matchAll(/@Concurrent\s+export function[^]*?\n}/g)) {
+    assert.doesNotMatch(body[0], /\bthis\b|=>|taskpool|fileIo|AppStorage|UIContext/);
+  }
+  assert.doesNotMatch(source, /from ['"][^'"]*(?:ui\/|WebEgressGate|ProxyManager)/);
+  assert.doesNotMatch(source, /\bthis\b|new Subscriptions\b/);
+  arkts.taskpool = undefined;
+  assert.deepEqual(await worker.parseLargeYaml(large), largeExpected);
+  arkts.taskpool = taskpool;
+  rejectTask = true;
+  await assert.rejects(worker.parseLargeYaml(large), /worker rejected/);
+  rejectTask = false;
+});
+
+test('P0-3 closed, unprotected, handoff and invalid ingress reject before creating HTTP', async () => {
+  for (const state of [{ open: false }, { protected: false }, { waiting: true }]) {
+    Object.assign(gate, { open: true, protected: true, waiting: false }, state);
+    const before = creates;
+    assert.equal((await Loader.fetchAndParse('https://public.example.test/list')).ok, false);
+    assert.equal(creates, before);
+  }
+  Object.assign(gate, { open: true, protected: true, waiting: false });
+  for (const port of [0, -1, 65536, NaN, 1.5]) {
+    ingressPort = port;
+    const before = creates;
+    assert.equal((await Loader.fetchAndParse('https://public.example.test/list')).ok, false);
+    assert.equal(creates, before);
+  }
+  ingressPort = 31999;
+});
+
+test('large cache codecs and pool merges match pure results without leaking mutable registry objects', async () => {
+  const worker = load('proxy/subscription/ProxyParserTask');
+  const data = Loader.parseYaml(yaml);
+  const json = await worker.serializeLargeCache(yaml, data);
+  assert.equal(json, subscriptionsModule.serializeParsedSubscriptionCache(yaml, data));
+  assert.deepEqual(await worker.deserializeLargeCache(json, yaml), data);
+  assert.equal(await worker.deserializeLargeCache(json, yaml + '# changed'), null);
+  assert.equal(await worker.deserializeLargeCache('{partial', yaml), null);
+  const inputs = [{ subscriptionName: 'first', data }, { subscriptionName: 'second', data }];
+  const before = structuredClone(inputs);
+  assert.deepEqual(await worker.mergeLargePool(inputs), subscriptionsModule.mergeSubscriptionPools(inputs));
+  assert.deepEqual(inputs, before, 'workers do not mutate their source pools');
+  const subs = new Subscriptions(null, '/large-cache', log);
+  await subs.init();
+  subs.records = [{ id: 'one', name: 'fixture', url: '', enabled: true }];
+  subs.activeId = 'one';
+  const large = yaml + '# ' + 'x'.repeat(loader.SUBSCRIPTION_PARSE_OFFLOAD_CHARS);
+  disk.set(subs.cachePath('one'), large);
+  const count = tasks.length;
+  assert.equal((await subs.getActiveData()).proxies.length, 1);
+  assert(tasks.length >= count + 2, 'large YAML parse and cache serialization execute in tasks');
+  subs.dataCache.clear();
+  const warm = tasks.length;
+  assert.equal((await subs.getActiveData()).proxies.length, 1);
+  assert.equal(tasks.length, warm + 1, 'large cache hit offloads its JSON decode and fingerprint validation');
+});
+
+test('P0-3 every successful request uses ingress and failure text never exposes URL secrets', async () => {
+  const before = destroyed;
+  assert.equal((await Loader.fetchAndParse('https://public.example.test/list')).ok, true);
+  assert.equal(destroyed, before + 1);
+  response = () => { throw Error('https://private.example.test/path?credential=fixture'); };
+  const failed = await Loader.fetchAndParse('https://public.example.test/list');
+  assert.equal(failed.ok, false);
+  assert.doesNotMatch(failed.error, /private|credential|fixture/);
+  assert.equal(destroyed, before + 2);
+  response = () => ({ responseCode: 200, header: {}, result: yaml });
+});
+
+test('provider SSRF/IP rejection precedes dispatch and provider handoff stays closed', async () => {
+  for (const url of ['http://127.0.0.1/x', 'http://10.0.0.1/x', 'http://localhost/x',
+    'http://2130706433/x', 'http://[::ffff:127.0.0.1]/x', 'http://[fe80::1]/x', 'file:///local']) {
+    normalize = () => ({ ok: true, yaml: '', providers: [{ name: 'fixture', url }] });
+    const before = creates;
+    const result = await Loader.parsePasted(yaml);
+    assert.equal(result.ok, false, url);
+    assert.match(result.error, /url rejected/);
+    assert.equal(creates, before);
+  }
+  normalize = () => {
+    gate.waiting = true;
+    return { ok: true, yaml: '', providers: [{ name: 'fixture', url: 'https://public.example.test/provider' }] };
+  };
+  const before = creates;
+  assert.equal((await Loader.parsePasted(yaml)).ok, false);
+  assert.equal(creates, before);
+  gate.waiting = false;
+  normalize = input => input.providers.length ? { ok: true, yaml, providers: [] } :
+    { ok: true, yaml: '', providers: [{ name: 'fixture', url: 'https://public.example.test/provider' }] };
+  assert.equal((await Loader.parsePasted(yaml)).ok, true);
+  assert.equal(creates, before + 1);
+  normalize = input => ({ ok: true, yaml: input.body, providers: [] });
+});
+
+test('remove during disk read cannot publish data, resurrect files or warm a parsed sibling', async () => {
+  const subs = new Subscriptions(null, '/fixture', log);
+  await subs.init();
+  subs.records = [{ id: 'one', name: 'fixture', url: '', enabled: true }];
+  subs.activeId = 'one';
+  const path = subs.cachePath('one');
+  disk.set(path, yaml);
+  const pending = deferred(), entered = deferred(), readText = io.readText;
+  io.readText = async file => {
+    if (file === path) { entered.resolve(); return pending.promise; }
+    return readText(file);
+  };
+  const read = subs.getActiveData();
+  await entered.promise;
+  await subs.remove('one');
+  pending.resolve(yaml);
+  assert.equal(await read, null);
+  assert.equal(subs.dataCache.size, 0);
+  assert.equal(disk.has(path), false);
+  assert.equal(disk.has(subs.parsedCachePath('one')), false);
+  io.readText = readText;
+});
+
+test('independent port saves start together and settle only after both writes', async () => {
+  const waits = [deferred(), deferred()], calls = [];
+  const store = new ProxySettingsStore({ putNumber(key, value) {
+    calls.push([key, value]); return waits[calls.length - 1].promise;
+  } }, log);
+  let finished = false;
+  const save = store.savePorts(7890, 9090).then(() => { finished = true; });
+  assert.equal(calls.length, 2);
+  waits[0].resolve(); await Promise.resolve();
+  assert.equal(finished, false);
+  waits[1].resolve(); await save;
+  assert.equal(store.getCached().mixedPort, 7890);
+  assert.equal(store.getCached().controllerPort, 9090);
+});
+
+test('remove waits for an in-flight rename and cannot leave a late raw or parsed file', async () => {
+  const subs = new Subscriptions(null, '/rename-race', log);
+  await subs.init();
+  subs.records = [{ id: 'one', name: 'fixture', url: '', enabled: true }];
+  subs.activeId = 'one';
+  subs.beginRequest('one');
+  const entered = deferred(), pending = deferred(), rename = io.rename;
+  const path = subs.cachePath('one');
+  io.rename = async (from, to) => {
+    if (to === path) { entered.resolve(); await pending.promise; }
+    return rename(from, to);
+  };
+  try {
+    const write = subs.writeRawYaml('one', yaml, Loader.parseYaml(yaml));
+    await entered.promise;
+    const removal = subs.remove('one');
+    await Promise.resolve();
+    pending.resolve();
+    await Promise.all([write, removal]);
+    for (const file of [path, path + '.tmp', subs.parsedCachePath('one'), subs.parsedCachePath('one') + '.tmp']) {
+      assert.equal(disk.has(file), false, file);
+    }
+    assert.equal(subs.dataCache.size, 0);
+    assert.equal(subs.fileWrites.size, 0, 'settled queues retain no subscription paths');
+  } finally { io.rename = rename; }
+});
+
+test('short async writes preserve the last-known-good file and release the writer queue', async () => {
+  const subs = new Subscriptions(null, '/short-write', log);
+  await subs.init();
+  subs.beginRequest('one');
+  const path = subs.cachePath('one');
+  disk.set(path, 'previous');
+  const write = io.write;
+  io.write = async (file, text) => { disk.set(file, text.slice(0, 3)); return 3; };
+  assert.equal(await subs.writeRawYaml('one', yaml), false);
+  assert.equal(disk.get(path), 'previous');
+  assert.equal(disk.has(path + '.tmp'), false);
+  io.write = write;
+  assert.equal(await subs.writeRawYaml('one', yaml), true);
+  assert.equal(disk.get(path), yaml);
+  assert.equal(subs.fileWrites.size, 0);
+});
+
+test('5000 lazy rows use unique stable identities and observed equal-count updates', () => {
+  const { NodeExplorerDataSource: Source } = view;
+  const base = Loader.parseYaml(yaml).proxies[0];
+  const nodes = Array.from({ length: 5000 }, (_, i) => ({ ...base, server: 'n' + i + '.example.test' }));
+  nodes[1] = { ...nodes[0] };
+  const source = new Source();
+  let reloads = 0;
+  const listener = { onDataReloaded() { reloads++; } };
+  source.registerDataChangeListener(listener); source.registerDataChangeListener(listener);
+  source.replaceAll(nodes);
+  assert.equal(source.totalCount(), 5000);
+  assert.equal(new Set(Array.from({ length: 5000 }, (_, i) => source.getData(i).key)).size, 5000);
+  const retained = source.getData(2), key = retained.key;
+  source.replaceAll(nodes.map(node => ({ ...node, delayMs: 42, alive: true })));
+  assert.equal(source.getData(2), retained);
+  assert.equal(retained.key, key);
+  assert.equal(retained.node.delayMs, 42);
+  source.replaceAll([nodes[2]]);
+  assert.equal(source.getData(0).key, key, 'filter/reorder retains business identity');
+  source.replaceAll([nodes[3]]);
+  assert.equal(source.getData(0).node.server, nodes[3].server, 'equal counts notify new membership');
+  assert.equal(reloads, 4);
+  source.unregisterDataChangeListener(listener);
+  source.replaceAll([]);
+  assert.equal(reloads, 4);
+  const component = read('ui/proxy/NodeExplorerView');
+  assert.equal((component.match(/LazyForEach\(this\.(?:primarySource|timeoutSource)/g) || []).length, 2);
+  assert.equal((component.match(/\.cachedCount\(8\)/g) || []).length, 2);
+  assert.match(component, /@ObjectLink model: NodeExplorerRowState/);
+  assert.match(component, /scrollToIndex\(index, true, ScrollAlign.CENTER\)/);
+  assert.match(component, /this\.publishVisibleWindows\(\)/);
+});
+
+let finished = false;
+process.on('beforeExit', () => { if (!finished && !process.exitCode) throw Error('Wave 4 fixture did not settle'); });
+(async () => {
+  try {
+    for (const { name, run } of cases) { await run(); console.log('PASS ' + name); }
+    finished = true;
+    console.log('Wave 4 Muse: ' + cases.length + ' behavioral checks passed.');
+  } finally { Module._load = originalLoad; }
+})().catch(error => { console.error(error.stack); process.exitCode = 1; });
