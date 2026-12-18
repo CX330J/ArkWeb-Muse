@@ -58,7 +58,7 @@ const landing = builder.buildLandingProxyLines('chain', 'transit', {
   passwordEncrypted: '', uuidOrSecretEncrypted: '', sni: 'example.test', skipCertVerify: false, tls: true
 }, 'secret');
 assert.match(landing.join('\n'), /tls: true/);
-const https = normalize('https://{{PROXY_LINK_lrebe7yr}}');
+const https = normalize('https://proxy.example:8443?allowInsecure=true#secure');
 assert.match(https, /tls: true/);
 assert.match(https, /skip-cert-verify: true/);
 console.log('Protocol URI fidelity: 5 focused fixtures passed.');
