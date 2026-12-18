@@ -143,6 +143,8 @@ export interface LandingExitConfig {
   uuidOrSecretEncrypted: string;
   sni: string;
   skipCertVerify: boolean;
+  /** HTTPS / socks5+tls transport selected by quick import. */
+  tls?: boolean;
 }
 
 /** Advanced chained-mode configuration. */

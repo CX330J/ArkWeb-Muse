@@ -227,6 +227,10 @@ export function buildLandingProxyLines(chainName: string, transitName: string,
     lines.push('  port: ' + landing.port);
     lines.push('  username: ' + q(landing.username));
     lines.push('  password: ' + q(decryptedSecret));
+    if (landing.tls === true) {
+      lines.push('  tls: true');
+      if (landing.sni.length > 0) { lines.push('  sni: ' + q(landing.sni)); }
+    }
     lines.push('  dialer-proxy: ' + q(transitName));
     return lines;
   }
@@ -238,6 +242,7 @@ export function buildLandingProxyLines(chainName: string, transitName: string,
       lines.push('  username: ' + q(landing.username));
       lines.push('  password: ' + q(decryptedSecret));
     }
+    if (landing.tls === true) { lines.push('  tls: true'); }
     // TCP-only 2-hop exit: no UDP relay buffer on the landing.
     lines.push('  udp: false');
     lines.push('  dialer-proxy: ' + q(transitName));
