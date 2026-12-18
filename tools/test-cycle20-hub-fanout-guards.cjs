@@ -253,6 +253,7 @@ test('P2-7: disposal prevents snapshot construction and any access to a late web
     proxyGateReady: true, canTouchController: () => true,
     navigation: { acceptsError: () => true, revision: () => 1, failDocument() {} },
     resetInitialRetryState() {},
+    dismissContinuityRecovery() { events.push('recovery-dismissed'); },
     controller: { loadUrl: url => events.push(url) }, retireStartupOverlay() {},
     publishState: (error, description) => events.push([error, description])
   });
@@ -266,5 +267,5 @@ test('P2-7: disposal prevents snapshot construction and any access to a late web
   assert.equal(view.handleMainFrameError({ isMainFrame: () => false }, 'subframe', 500), false);
   assert.equal(view.handleMainFrameError(request, 'live', 500), true);
   assert.equal(reads, 1);
-  assert.deepEqual(events, ['error.html', [true, 'live']]);
+  assert.deepEqual(events, ['recovery-dismissed', 'error.html', [true, 'live']]);
 });

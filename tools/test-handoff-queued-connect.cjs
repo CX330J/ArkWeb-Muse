@@ -65,15 +65,18 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
   console.log('PASS direct cut followed by one verified proxy release, four queued requests delivered once');
   for (const [proxy, key, expected] of [
     [true, 'verified-cellular', ['pause', 'proxy']],
-    [true, 'changed-route', ['pause', 'proxy']],
+    [true, 'changed-route', ['pause', 'block', 'proxy']],
     [true, '', ['pause', 'block', 'proxy']],
     [false, '', ['pause', 'block', 'direct']]
   ]) {
     events.length = 0; gate.beginHandoff(); enqueue();
+    const beforeForwarded = forwarded, beforeDropped = dropped;
     assert.equal(gate.open(proxy, 17890, 74, key), true);
     assert.deepEqual(events, expected);
+    assert.equal(forwarded - beforeForwarded, expected.includes('block') ? 0 : 1);
+    assert.equal(dropped - beforeDropped, expected.includes('block') ? 1 : 0);
   }
-  console.log('PASS a changed verified route key reuses the same proxy ingress; missing identity and DIRECT still hard-block');
+  console.log('PASS only an identical paused proxy route resumes; changed identity, missing identity and DIRECT hard-block');
   for (const kind of ['invalid', 'empty', 'denied', 'stopped', 'direct']) {
     gate.open(false, 0, 31);
     const before = forwarded;

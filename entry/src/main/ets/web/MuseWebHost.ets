@@ -872,8 +872,11 @@ export struct MuseWebHost {
     this.firstLoadCompleted = false;
     this.needsReloadOnGateOpen = false;
     this.deferredRenderRecovery = false;
-    this.continuityRecovering = false;
-    this.continuityRecoveryPainted = false;
+    this.renderRecoveryNotBeforeMs = 0;
+    if (this.reloadTimerId >= 0) { clearTimeout(this.reloadTimerId); this.reloadTimerId = -1; }
+    this.dismissContinuityRecovery();
+    this.webMarkedInactive = false;
+    this.notificationForegroundPending = true;
     this.disposed = false;
     this.controllerAttached = false;
     this.loadStateUrl = '';
@@ -1039,6 +1042,23 @@ export struct MuseWebHost {
     this.continuityRecovering = true;
   }
 
+  private dismissContinuityRecovery(): void {
+    this.continuityRecovering = false;
+    this.continuityRecoveryPainted = false;
+    this.clearContinuitySnapshot();
+  }
+
+  private retryContinuityRecovery(): void {
+    if (this.disposed || !this.nativeForeground) { return; }
+    if (!this.proxyGateReady || !WebEgressGate.isOpen()) { this.onRetryProxyGate?.(); return; }
+    if (!this.canTouchController()) { return; }
+    // An explicit retry supersedes the automatic backoff, including when
+    // its crash budget is exhausted. Never dispatch both reloads.
+    this.deferredRenderRecovery = false;
+    if (this.reloadTimerId >= 0) { clearTimeout(this.reloadTimerId); this.reloadTimerId = -1; }
+    this.loadGateTarget();
+  }
+
   private retireContinuityRecoveryAfterPaint(): void {
     if (!this.continuityRecovering || this.disposed ||
       !this.proxyGateReady || !this.navigation.hasContent || this.navigation.failedDocument()) { return; }
@@ -1164,7 +1184,8 @@ export struct MuseWebHost {
       }
       return;
     }
-    if ((this.nativeForeground || keepActive) && this.webMarkedInactive) {
+    if ((this.nativeForeground || keepActive) && this.webMarkedInactive &&
+      this.proxyGateReady && WebEgressGate.isOpen()) {
       try {
         this.controller.onActive();
         this.webMarkedInactive = false;
@@ -1196,7 +1217,7 @@ export struct MuseWebHost {
       this.notificationForegroundPending = true;
       return;
     }
-    if (!this.canTouchController()) {
+    if (!this.canTouchController() || !this.proxyGateReady || !WebEgressGate.isOpen()) {
       return;
     }
     if (this.webMarkedInactive || isFilePickerActive()) {
@@ -1207,6 +1228,7 @@ export struct MuseWebHost {
         this.webMarkedInactive = false;
       } catch (err) {
         appLogger.warn(TAG, 'picker compositor reactivation unavailable');
+        return;
       }
     }
     if (!this.notificationForegroundPending) {
@@ -1383,6 +1405,8 @@ export struct MuseWebHost {
       //    the initial document owns the freshly verified 2-hop exit with
       //    100 % priority during its cold TLS+HTTP/2 handshake.
       this.gateOpenEpoch = beginPostGatePrewarmEpoch();
+      this.syncWebActivity();
+      this.syncNotificationForeground();
       this.scheduleGatePresentationMark();
       return;
     }
@@ -1530,6 +1554,7 @@ export struct MuseWebHost {
       this.firstLoadCompleted = false;
       this.dispatchFailed = true;
       this.isLoading = false;
+      this.dismissContinuityRecovery();
       return false;
     }
   }
@@ -2161,7 +2186,7 @@ export struct MuseWebHost {
    * host; the old one must not terminate or reload a detached renderer.
    */
   aboutToDisappear(): void {
-    this.clearContinuitySnapshot();
+    this.dismissContinuityRecovery();
     // Dispatch document-owned receiver cleanup while the old controller is live.
     // Background visibility changes keep the receiver alive and never use this path.
     this.webIme?.reset();
@@ -2291,6 +2316,9 @@ export struct MuseWebHost {
     this.firstLoadDone = false;
     this.firstLoadCompleted = false;
     this.isLoading = false;
+    // A terminal failure hands control to the local error page / native
+    // failed-load action; a stale recovery frame must not hide either.
+    this.dismissContinuityRecovery();
     try {
       this.controller.loadUrl($rawfile(ERROR_PAGE_RAWFILE));
       this.retireStartupOverlay(StartupOverlayEvent.ERROR_PAGE);
@@ -2686,6 +2714,7 @@ export struct MuseWebHost {
               return;
             }
             if (event.url.indexOf(ERROR_PAGE_RAWFILE) >= 0 && !event.url.startsWith('http')) {
+              this.dismissContinuityRecovery();
               if (this.isLoading) {
                 this.isLoading = false;
               }
@@ -2945,16 +2974,14 @@ export struct MuseWebHost {
           }
           Button('重试恢复')
             .height(32).fontSize(13)
+            .accessibilityText('重试恢复页面')
             .position({ right: 12, top: this.topInsetVp + 8 })
-            .onClick((): void => {
-              if (this.proxyGateReady) { this.loadGateTarget(); } else { this.onRetryProxyGate?.(); }
-            })
+            .onClick((): void => { this.retryContinuityRecovery(); })
         }
         .width('100%').height('100%')
         .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
-        .hitTestBehavior(HitTestMode.Block)
-        .accessibilityText('页面恢复中，暂不可交互')
-        .accessibilityGroup(true)
+        .hitTestBehavior(HitTestMode.Default)
+        .accessibilityGroup(false)
       }
 
       // Thin top progress bar (2vp) while loading — below the status bar.

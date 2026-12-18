@@ -15,6 +15,7 @@ function extract(name) {
   return source.slice(start, end + 4);
 }
 const code = 'class Host {' + extract('aboutToDisappear():') +
+  extract('private dismissContinuityRecovery():') +
   extract('private resetInitialRetryState():') + extract('private clearInitialRetryTimer():') +
   extract('private disposeSideReceivers():') + extract('private canTouchController():') +
   '} globalThis.Host=Host;';
@@ -58,6 +59,8 @@ function host(attached = true) {
   } };
   live.aboutToDisappear();
   assert(live.disposed); assert(!live.controllerAttached); assert.equal(cleanups, 1);
+  assert.equal(live.continuityRecovering, false);
+  assert.equal(live.continuityRecoveryPainted, false);
   assert.equal(live.snapshotCleared, true, 'teardown also evicts the in-memory continuity frame');
   assert.equal(live.initialRetryTimerId, -1);
   assert.equal(live.pendingInitialRetryTarget, '');

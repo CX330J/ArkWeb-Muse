@@ -62,6 +62,7 @@ const blankless = compile(read('web/BlanklessLoadingPolicy'), {
 
 function abilityFixture() {
   const time = timerHost(), storage = new Map(), events = [], requests = [], canceled = [];
+  let now = 1000;
   const quota = { remainingQuota: 20000, transientTasks: [] };
   const api = { getTransientTaskInfo: async () => quota,
     requestSuspendDelay(reason, callback) {
@@ -78,7 +79,8 @@ function abilityFixture() {
   const Fixture = harness(abilitySource, ['onConfigurationUpdate', 'applyDarkModeChrome',
     'applySystemBarProperties', 'reapplyForegroundStatusBar', 'onForeground', 'onBackground',
     'cancelBackgroundTailDelay', 'requestBackgroundTailDelay'], {
-    ...time, TAG: 'fixture', appLogger: logger,
+    ...time, Date: { now: () => now }, TAG: 'fixture', appLogger: logger,
+    TRANSIENT_REMAINING_QUERY_TIMEOUT_MS: 1000,
     ConfigurationConstant: { ColorMode: { COLOR_MODE_DARK: 0, COLOR_MODE_LIGHT: 1 } },
     IS_DARK_MODE: 'dark', APP_FOREGROUND_KEY: 'foreground', PERSONAL_PUSH_MODE: false,
     canIUse: () => true, deviceInfo: { deviceType: 'phone' },
@@ -91,18 +93,23 @@ function abilityFixture() {
     chromeIsDark: false, chromeSurfaceReady: true, systemBarEpoch: 0, systemBarUpdate: Promise.resolve(),
     abilityVisible: true, transientEpoch: 0, transientRequestId: -1, transientTimer: -1,
     context: { config: { colorMode: 0 } }, publishedImeHeightVp: 0 });
-  return { value, storage, events, api, requests, canceled, quota, coordinator, ...time };
+  return { value, storage, events, api, requests, canceled, quota, coordinator, ...time,
+    advance(ms) { now += ms; } };
 }
 
 function hostFixture() {
   const time = timerHost(), frames = [], captures = [], activity = [], scripts = [];
+  let gateOpen = true, picker = false;
   const Fixture = harness(hostSource, ['releaseContinuityFrame', 'cancelContinuityCapture',
     'clearContinuitySnapshot', 'trackContinuityRoute', 'showContinuityRecovery',
-    'retireContinuityRecoveryAfterPaint',
+    'retireContinuityRecoveryAfterPaint', 'dismissContinuityRecovery', 'retryContinuityRecovery',
+    'onProxyGateChanged',
     'captureContinuityAfterMeaningfulPaint', 'syncWebActivity', 'syncNotificationForeground'], {
     ...lifecycle, ...time, normalizeMuseRoute: blankless.normalizeMuseRoute,
     TAG: 'fixture', appLogger: logger,
-    MUSE_BACKGROUND_WEB_MODE_INACTIVE: 'inactive', isFilePickerActive: () => false,
+    MUSE_BACKGROUND_WEB_MODE_INACTIVE: 'inactive', isFilePickerActive: () => picker,
+    WebEgressGate: { isOpen: () => gateOpen },
+    beginPostGatePrewarmEpoch: () => 1, shouldReloadOnGateReopen: () => false,
     buildNotificationForegroundScript: value => 'foreground=' + value,
     ContinuityFrameCallback: class { constructor(task) { this.task = task; } }
   });
@@ -113,6 +120,7 @@ function hostFixture() {
     continuityCaptureTimer: -1, continuityComponentId: 'fixture-web', continuityFrame: undefined,
     continuityScope: { profileId: '', routeEpoch: -1, capturedAtMs: 0 }, continuityRecovering: false,
     continuityRecoveryPainted: false,
+    reloadTimerId: -1, deferredRenderRecovery: false, scheduleGatePresentationMark: noop,
     webMarkedInactive: false, backgroundWebMode: 'active-retained', notificationForegroundPending: true,
     navigation: { hasContent: true, failedDocument: () => false }, canTouchController: () => true,
     controller: { onActive() { activity.push('active'); }, onInactive() { activity.push('inactive'); },
@@ -125,6 +133,7 @@ function hostFixture() {
   });
   value.trackContinuityRoute('https://muse.ai/thread/a');
   return { value, activity, scripts, frames, captures, ...time,
+    gate(open) { gateOpen = open; }, picker(active) { picker = active; },
     frame() { assert.ok(frames.length > 0); frames.shift()(); } };
 }
 function pixelMap(width = 500, height = 1000) {
@@ -142,7 +151,8 @@ function recoveryFixture() {
     ts.ScriptTarget.Latest, true);
   const callback = ast.statements[0].expression.arguments[0].getText(ast);
   const Fixture = compile('class Fixture {\nonRenderExit = ' + callback + ';\n' +
-    ['resumeDeferredRenderRecovery', 'onNativeForegroundChanged', 'onWebSurfaceVisibilityChanged']
+    ['resumeDeferredRenderRecovery', 'onNativeForegroundChanged', 'onWebSurfaceVisibilityChanged',
+      'retryContinuityRecovery']
       .map(name => method(hostSource, name)).join('\n') + '\n} exports.Fixture=Fixture;', {
     ...time, Date: { now: () => now }, RenderRecoveryPolicy: lifecycle.RenderRecoveryPolicy,
     WebEgressGate: { isOpen: () => gateOpen }, isFilePickerActive: () => picker
@@ -151,7 +161,7 @@ function recoveryFixture() {
     disposed: false, nativeForeground: false, frameBoostSurfaceVisible: true, proxyGateReady: true,
     reloadTimerId: -1, deferredRenderRecovery: false, renderRecoveryNotBeforeMs: 0,
     recoveryPolicy: new lifecycle.RenderRecoveryPolicy(), canTouchController: () => true,
-    showContinuityRecovery: noop, performRenderReload() { reloads++; },
+    showContinuityRecovery: noop, performRenderReload() { reloads++; }, loadGateTarget() { reloads++; },
     stopFrameRateBoost: noop, cancelContinuityCapture: noop, clearInitialRetryTimer: noop,
     resumeInitialRetry: noop, syncWebActivity: noop, syncNotificationForeground: noop,
     scheduleGatePresentationMark: noop
@@ -248,6 +258,51 @@ function recoveryFixture() {
     denied.value.onBackground(); await ticks(); assert.deepEqual(denied.canceled, [1]);
     assert.equal(denied.events.includes('tail-start'), false);
   });
+  await test('hung remaining-time query cannot hang the request or hold the lease after its watchdog', async () => {
+    const f = abilityFixture(), pending = deferred();
+    f.api.getRemainingDelayTime = () => pending.promise;
+    f.value.abilityVisible = false;
+    await f.value.requestBackgroundTailDelay(f.coordinator);
+    assert.equal(f.requests.length, 1);
+    const [id, timer] = [...f.timers][0];
+    assert.equal(timer.delay, 1000);
+    f.timers.delete(id); f.advance(timer.delay); timer.callback(); timer.callback();
+    assert.deepEqual(f.canceled, [1]); assert.equal(f.timers.size, 0);
+    pending.resolve(8000); await ticks();
+    assert.equal(f.events.includes('tail-start'), false, 'late response cannot revive the lease');
+    assert.equal(f.timers.size, 0);
+  });
+  await test('remaining-time rejection and elapsed grant budget release without starting work', async () => {
+    for (const mode of ['reject', 'expired']) {
+      const f = abilityFixture(), pending = deferred();
+      f.api.getRemainingDelayTime = () => pending.promise;
+      f.value.onBackground(); await ticks();
+      if (mode === 'reject') pending.reject(Error('unavailable'));
+      else { f.advance(10001); pending.resolve(8000); }
+      await ticks(); assert.deepEqual(f.canceled, [1]);
+      assert.equal(f.events.includes('tail-start'), false); assert.equal(f.timers.size, 0);
+    }
+  });
+  await test('both memory callbacks retain MODERATE frames and evict only at LOW or CRITICAL pressure', () => {
+    const MemoryLevel = { MEMORY_LEVEL_MODERATE: 0, MEMORY_LEVEL_LOW: 1, MEMORY_LEVEL_CRITICAL: 2,
+      MEMORY_LEVEL_UI_HIDDEN: 3, MEMORY_LEVEL_BACKGROUND_MODERATE: 4,
+      MEMORY_LEVEL_BACKGROUND_LOW: 5, MEMORY_LEVEL_BACKGROUND_CRITICAL: 6 };
+    for (const source of [abilitySource, read('application/MyAbilityStage')]) {
+      const storage = new Map(), dispatched = [];
+      const Fixture = harness(source, ['onMemoryLevel'], {
+        AbilityConstant: { MemoryLevel },
+        AppStorage: { get: key => storage.get(key), setOrCreate: (key, value) => storage.set(key, value) },
+        AppCoordinator: { dispatchMemoryLevel: level => dispatched.push(level) }
+      });
+      const value = new Fixture(), key = 'muse_continuity_snapshot_evict_tick';
+      storage.set(key, 10);
+      for (const level of [0, 3, 4]) value.onMemoryLevel(level);
+      assert.equal(storage.get(key), 10, 'light pressure and UI-hidden retain warm pixels');
+      for (const level of [1, 2, 5, 6]) value.onMemoryLevel(level);
+      assert.equal(storage.get(key), 14);
+      if (source === abilitySource) assert.deepEqual(dispatched, [0, 3, 4, 1, 2, 5, 6]);
+    }
+  });
   await test('tail eligibility follows accepted draft flushes and handoff work, then releases on completion', () => {
     const time = timerHost(); let complete = 0, queueIdle = true, busy = false;
     const Fixture = harness(coordinatorSource, ['hasPendingBackgroundTail', 'startBackgroundTail',
@@ -290,6 +345,66 @@ function recoveryFixture() {
     assert.deepEqual(f.activity, ['inactive', 'active']);
     assert.deepEqual(f.scripts, ['foreground=true']);
   });
+  await test('neither lifecycle nor picker notification activation bypasses a closed or healing gate', async () => {
+    for (const gate of ['projected-closed', 'native-closed']) {
+      const f = hostFixture(); f.value.webMarkedInactive = true;
+      f.value.proxyGateReady = gate !== 'projected-closed';
+      f.gate(gate !== 'native-closed'); f.picker(true);
+      f.value.syncWebActivity(); f.value.syncNotificationForeground();
+      assert.deepEqual(f.activity, []); assert.deepEqual(f.scripts, []);
+      assert.equal(f.value.webMarkedInactive, true);
+      assert.equal(f.value.notificationForegroundPending, true);
+      f.picker(false); f.value.proxyGateReady = true; f.gate(true);
+      f.value.onProxyGateChanged(); await ticks();
+      assert.deepEqual(f.activity, ['active']); assert.deepEqual(f.scripts, ['foreground=true']);
+      assert.equal(f.value.webMarkedInactive, false);
+    }
+    const retained = hostFixture(); retained.value.nativeForeground = false;
+    retained.value.webMarkedInactive = true; retained.gate(false);
+    retained.value.syncWebActivity(); assert.deepEqual(retained.activity, []);
+    retained.gate(true); retained.value.onProxyGateChanged();
+    assert.deepEqual(retained.activity, ['active']); assert.deepEqual(retained.scripts, []);
+  });
+  await test('recycled hosts reset activity, pending notification delivery and all old recovery work', () => {
+    const f = hostFixture(), oldFrame = pixelMap(); let controllers = 0;
+    const Fixture = harness(hostSource, ['aboutToAppear'], {
+      ...f, TAG: 'fixture', appLogger: logger,
+      webview: { WebviewController: class { constructor() { controllers++; } } },
+      BlanklessSessionController: class {}, DisplaySync120HzBooster: class {},
+      initialStartupLoadState: () => ({ progress: 0, isLoading: true, awaitingFirstContent: true }),
+      isMuseOrigin: () => true, beginPostGatePrewarmEpoch: () => 1,
+      NotificationHostScope: class {}, MUSE_BACKGROUND_WEB_MODE_INACTIVE: 'inactive'
+    });
+    Object.assign(f.value, { disposed: true, webMarkedInactive: true, notificationForegroundPending: false,
+      continuityRecovering: true, continuityRecoveryPainted: true, deferredRenderRecovery: true,
+      continuityFrame: oldFrame, initialUrl: 'https://muse.ai/thread/a', notifyBridge: {},
+      renderRecoveryNotBeforeMs: 9000, onHighRefreshRequestsChanged: noop,
+      navigation: { clear: noop }, perfTracker: { markColdStart: noop },
+      reloadTimerId: f.setTimeout(() => assert.fail('stale reload'), 100),
+      continuityCaptureTimer: f.setTimeout(() => assert.fail('stale snapshot'), 100) });
+    Fixture.prototype.aboutToAppear.call(f.value);
+    assert.equal(controllers, 1); assert.equal(f.value.webMarkedInactive, false);
+    assert.equal(f.value.notificationForegroundPending, true);
+    assert.equal(f.value.continuityRecovering, false); assert.equal(f.value.continuityRecoveryPainted, false);
+    assert.equal(f.value.deferredRenderRecovery, false); assert.equal(f.value.renderRecoveryNotBeforeMs, 0);
+    assert.equal(f.timers.size, 0); assert.equal(oldFrame.releases, 1);
+  });
+  await test('manual recovery remains available after crash exhaustion and cancels a pending automatic reload', () => {
+    const f = hostFixture(); let loads = 0, gateRetries = 0;
+    f.value.continuityRecovering = true;
+    f.value.loadGateTarget = () => loads++;
+    f.value.onRetryProxyGate = () => gateRetries++;
+    // Exhaustion deliberately leaves no automatic grant; the visible action still reloads.
+    f.value.deferredRenderRecovery = false; f.value.retryContinuityRecovery();
+    assert.equal(loads, 1);
+    f.value.deferredRenderRecovery = true;
+    f.value.reloadTimerId = f.setTimeout(() => assert.fail('duplicate auto-reload'), 50);
+    f.value.retryContinuityRecovery(); assert.equal(loads, 2);
+    assert.equal(f.value.deferredRenderRecovery, false); assert.equal(f.timers.size, 0);
+    f.gate(false); f.value.retryContinuityRecovery();
+    assert.equal(loads, 2); assert.equal(gateRetries, 1);
+    f.value.disposed = true; f.value.retryContinuityRecovery(); assert.equal(gateRetries, 1);
+  });
   await test('hidden renderer exit resumes on foreground even when the gate never changes', () => {
     const f = recoveryFixture();
     f.value.onRenderExit({ renderExitReason: 2 });
@@ -324,6 +439,7 @@ function recoveryFixture() {
     assert.equal(f.timers.size, 0); assert.equal(f.value.deferredRenderRecovery, false);
     f.value.onNativeForegroundChanged(); assert.equal(f.timers.size, 0);
     assert.equal(f.reloads, 0);
+    f.value.retryContinuityRecovery(); assert.equal(f.reloads, 1, 'manual recovery survives the crash cap');
   });
   await test('foreground post-FMP captures once and retains only bounded in-memory pixels', async () => {
     const f = hostFixture(), frame = pixelMap();
@@ -418,6 +534,50 @@ function recoveryFixture() {
     assert.throws(() => api.block()); assert.equal(blocks, 1);
     assert.equal(api.isOpen(), false); assert.equal(api.isWaitingForRoute(), false);
   });
+  await test('handoff resumes only the identical verified key and port; changed or unknown routes cut old streams first', () => {
+    for (const route of ['same', 'changed', 'missing', 'port', 'direct']) {
+      const events = [];
+      const api = compile(read('proxy/core/WebEgressGate'), { require: name =>
+        name === 'libmihomo.so' ? { default: {
+          webEgressBlock(paused) { events.push(paused ? 'pause' : 'block'); },
+          webEgressRoute(port) { events.push('route:' + port); return true; }
+        } } : name.includes('SafeLogger') ? { appLogger: logger } : {} }).exports.WebEgressGate;
+      api.ingressApplied = true; api.port = 32000;
+      assert.equal(api.open(true, 31999, 0, 'verified-a'), true);
+      api.beginHandoff(); const epoch = api.generation(); api.beginHandoff();
+      assert.equal(api.generation(), epoch, 'duplicate handoff preserves the original paused identity');
+      const before = events.length;
+      const proxy = route !== 'direct', port = route === 'port' ? 31998 : 31999;
+      const key = route === 'missing' ? '' : route === 'changed' ? 'verified-b' : 'verified-a';
+      assert.equal(api.open(proxy, port, 17, key), true);
+      assert.deepEqual(events.slice(before), route === 'same' ? ['route:31999'] :
+        ['block', 'route:' + (proxy ? port : 0)]);
+      assert.equal(api.isWaitingForRoute(), false); assert.equal(api.pausedRouteKey, '');
+      assert.equal(api.pausedPort, -1); assert.equal(api.openedRouteKey, proxy ? key : '');
+    }
+  });
+  await test('same-port verified switches cut old streams and failed native opens erase both route identities', () => {
+    const events = []; let failure = '';
+    const api = compile(read('proxy/core/WebEgressGate'), { require: name =>
+      name === 'libmihomo.so' ? { default: {
+        webEgressBlock(paused) { events.push(paused ? 'pause' : 'block'); },
+        webEgressRoute() { events.push('route'); if (failure === 'throw') throw Error('fixture');
+          return failure !== 'false'; }
+      } } : name.includes('SafeLogger') ? { appLogger: logger } : {} }).exports.WebEgressGate;
+    api.ingressApplied = true; api.port = 32000;
+    api.open(true, 31999, 0, 'a'); events.length = 0;
+    api.open(true, 31999, 0, 'a'); assert.deepEqual(events, ['route']); events.length = 0;
+    api.open(true, 31999, 0, 'b'); assert.deepEqual(events, ['block', 'route']);
+    assert.equal(api.openedRouteKey, 'b');
+    for (const mode of ['false', 'throw']) {
+      api.beginHandoff(); failure = mode; events.length = 0;
+      assert.equal(api.open(true, 31999, 0, 'b'), false);
+      assert.deepEqual(events, ['route', 'block']);
+      assert.equal(api.isOpen(), false); assert.equal(api.isWaitingForRoute(), false);
+      assert.equal(api.openedRouteKey, ''); assert.equal(api.pausedRouteKey, '');
+      failure = ''; api.open(true, 31999, 0, 'b');
+    }
+  });
   await test('system-default stops existing pumps, skips animation hints and allows adaptive reentry', () => {
     const frame = compile(read('core/performance/FrameRateHelper'), { require: name =>
       name.endsWith('FrameRateTokens') ? { FRAME_RATE_120HZ: { min: 60, max: 120, expected: 120 } } : {} }).exports;
@@ -462,7 +622,14 @@ function recoveryFixture() {
     assert.ok(start > 0 && end > start);
     assert.doesNotMatch(hostSource.slice(start, end), /StartupLoadingView/);
     assert.match(hostSource.slice(start, end), /Button\('网络暂停 · 重试'\)/);
-    assert.match(hostSource, /continuityRecovering\)[\s\S]*?HitTestMode\.Block/);
+    const overlay = hostSource.slice(hostSource.indexOf('if (this.continuityRecovering) {'),
+      hostSource.indexOf('// Thin top progress bar'));
+    assert.match(overlay, /Button\('重试恢复'\)[\s\S]*?\.onClick\(.*?this\.retryContinuityRecovery\(\)/);
+    assert.match(overlay, /HitTestMode\.Default/);
+    assert.match(overlay, /\.accessibilityGroup\(false\)/);
+    assert.match(overlay, /\.accessibilityText\('重试恢复页面'\)/);
+    assert.doesNotMatch(overlay, /HitTestMode\.Block|accessibilityGroup\(true\)|暂不可交互/);
+    assert.match(method(hostSource, 'handleMainFrameError'), /dismissContinuityRecovery\(\)[\s\S]*?loadUrl/);
     assert.match(hostSource, /@StorageProp\('muse_continuity_snapshot_evict_tick'\).*clearContinuitySnapshot/);
     assert.match(coordinatorSource, /beginCookieJarTransition[\s\S]*?muse_continuity_snapshot_evict_tick/);
     assert.doesNotMatch(hostSource, /(?:packToFile|ImagePacker|writeFile|writeSync)\s*\(/);

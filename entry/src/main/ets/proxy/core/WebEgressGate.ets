@@ -13,6 +13,9 @@ export class WebEgressGate {
   private static ingressApplied: boolean = false;
   private static initializing: Promise<void> | null = null;
   private static lastOpenedPort: number = -1;
+  private static openedRouteKey: string = '';
+  private static pausedRouteKey: string = '';
+  private static pausedPort: number = -1;
   private static waiting: boolean = false;
   private static epoch: number = 0;
 
@@ -113,6 +116,9 @@ export class WebEgressGate {
     // Always close it; clear the local projection even when native throws.
     const wasOpen: boolean = WebEgressGate.lastOpenedPort >= 0;
     WebEgressGate.lastOpenedPort = -1;
+    WebEgressGate.openedRouteKey = '';
+    WebEgressGate.pausedRouteKey = '';
+    WebEgressGate.pausedPort = -1;
     mihomoNative.webEgressBlock();
     if (wasOpen) {
       appLogger.info('WebEgressGate', 'transport blocked');
@@ -128,6 +134,9 @@ export class WebEgressGate {
     }
     WebEgressGate.epoch++;
     WebEgressGate.waiting = WebEgressGate.ingressApplied;
+    WebEgressGate.pausedRouteKey = WebEgressGate.openedRouteKey;
+    WebEgressGate.pausedPort = WebEgressGate.lastOpenedPort;
+    WebEgressGate.openedRouteKey = '';
     WebEgressGate.lastOpenedPort = -1;
     if (WebEgressGate.port > 0) {
       mihomoNative.webEgressBlock(WebEgressGate.waiting);
@@ -152,20 +161,34 @@ export class WebEgressGate {
       WebEgressGate.block();
       return false;
     }
-    // Keep the authorization check in ArkTS, but let native compare the
-    // upstream port and handoff deadline before retaining existing tunnels.
-    // Route keys change during a verified node switch even when the local
-    // mixed port is unchanged; hard-blocking here would drop every live stream.
-    const canResume: boolean = proxyRequired && key.length > 0;
-    if (WebEgressGate.waiting && !canResume) {
-      mihomoNative.webEgressBlock();
+    // Native checks the paused port/deadline; ArkTS also checks the verified
+    // route identity, since a different exit can use the same mixed port.
+    // With no paused proxy route, only unsent queued requests can survive;
+    // let their first verified proxy route release them without a second cut.
+    const canResume: boolean = proxyRequired && key.length > 0 &&
+      (WebEgressGate.pausedPort <= 0 ||
+        (key === WebEgressGate.pausedRouteKey && port === WebEgressGate.pausedPort));
+    const routeChanged: boolean = WebEgressGate.lastOpenedPort > 0 &&
+      WebEgressGate.openedRouteKey !== key;
+    if ((WebEgressGate.waiting && !canResume) || routeChanged) {
+      WebEgressGate.block();
     }
-    const opened: boolean = mihomoNative.webEgressRoute(port, directNetworkId);
+    let opened: boolean = false;
+    try {
+      opened = mihomoNative.webEgressRoute(port, directNetworkId);
+    } catch (err) {
+      WebEgressGate.block();
+      appLogger.error('WebEgressGate', 'native route unavailable');
+      return false;
+    }
     WebEgressGate.waiting = false;
+    WebEgressGate.pausedRouteKey = '';
+    WebEgressGate.pausedPort = -1;
     if (!opened) {
       WebEgressGate.block();
       return false;
     }
+    WebEgressGate.openedRouteKey = proxyRequired ? key : '';
     if (opened && WebEgressGate.lastOpenedPort !== port) {
       WebEgressGate.lastOpenedPort = port;
       appLogger.info('WebEgressGate', 'route opened mode=' + (port === 0 ? 'direct' : 'proxy')

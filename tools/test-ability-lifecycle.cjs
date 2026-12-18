@@ -261,7 +261,7 @@ async function test(name, run) { await run(); checks++; console.log('PASS ' + na
     beginTransfer.resolve(); await acquired; await BackgroundKeeper.pending;
     assert.equal(stops, 1); assert.equal(BackgroundKeeper.isActive(), false);
     assert.equal(BackgroundKeeper.renewTimer, 0); beginTransfer = null;
-    value.onPageHide(); value.onPageShow(); value.syncBackgroundKeeper(ProxyRuntimeState.RUNNING);
+    value.onPageHide(); value.onPageShow(); value.syncBackgroundKeeper();
     value.syncDownloadKeeper(true); await ticks(); assert.equal(starts, 1);
   });
   await test('normal lifecycle is idempotent and an idle RUNNING tunnel owns no transfer task', async () => {

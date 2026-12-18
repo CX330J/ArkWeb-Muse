@@ -67,7 +67,11 @@ export function resolveBfCacheFeatureConfig(): BfCacheFeatureConfig {
 let webEngineInitialized: boolean = false;
 
 export default class MyAbilityStage extends AbilityStage {
-  onMemoryLevel(_level: AbilityConstant.MemoryLevel): void {
+  onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    if (level !== AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW &&
+      level !== AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL &&
+      level !== AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW &&
+      level !== AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL) { return; }
     const key: string = 'muse_continuity_snapshot_evict_tick';
     const tick: number | undefined = AppStorage.get<number>(key);
     AppStorage.setOrCreate(key, (tick === undefined ? 0 : tick) + 1);

@@ -46,6 +46,7 @@ import {
 } from '../core/notifications/NotificationModels';
 
 const TAG: string = 'ArkWebMuseAbility';
+const TRANSIENT_REMAINING_QUERY_TIMEOUT_MS: number = 1000;
 
 /** Default for US_LOCALE_FORCE_ENABLED before preferences exist. */
 const US_LOCALE_DEFAULT: boolean = true;
@@ -413,13 +414,28 @@ export default class EntryAbility extends UIAbility {
         return;
       }
       this.transientRequestId = grant.requestId;
-      const remaining: number = await backgroundTaskManager.getRemainingDelayTime(grant.requestId);
-      if (epoch !== this.transientEpoch) { return; }
-      const budget: number = Math.min(30000, remaining, grant.actualDelayTime, info.remainingQuota);
-      if (this.abilityVisible || !Number.isFinite(budget) || budget <= 0 ||
-        !coordinator.hasPendingBackgroundTail()) { stop(); return; }
-      this.transientTimer = setTimeout(stop, budget);
-      coordinator.startBackgroundTail(stop);
+      const grantBudget: number = Math.min(30000, grant.actualDelayTime, info.remainingQuota);
+      if (!Number.isFinite(grantBudget) || grantBudget <= 0) { stop(); return; }
+      const deadlineMs: number = Date.now() + grantBudget;
+      // Own a watchdog BEFORE querying the OS. A hung query must neither
+      // hold the lease nor keep this async method pending indefinitely.
+      this.transientTimer = setTimeout((): void => {
+        appLogger.info(TAG, 'transient remaining-time query timed out');
+        stop();
+      }, Math.min(TRANSIENT_REMAINING_QUERY_TIMEOUT_MS, grantBudget));
+      backgroundTaskManager.getRemainingDelayTime(grant.requestId).then((remainingMs: number): void => {
+        if (epoch !== this.transientEpoch) { return; }
+        clearTimeout(this.transientTimer);
+        this.transientTimer = -1;
+        const budget: number = Math.min(remainingMs, deadlineMs - Date.now());
+        if (this.abilityVisible || !Number.isFinite(budget) || budget <= 0 ||
+          !coordinator.hasPendingBackgroundTail()) { stop(); return; }
+        this.transientTimer = setTimeout(stop, budget);
+        coordinator.startBackgroundTail(stop);
+      }).catch((): void => {
+        stop();
+        appLogger.info(TAG, 'transient remaining-time query unavailable');
+      });
     } catch (err) {
       stop();
       appLogger.info(TAG, 'transient tail granted=0');
@@ -437,9 +453,14 @@ export default class EntryAbility extends UIAbility {
    * this is a safe no-op.
    */
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
-    const snapshotTickKey: string = 'muse_continuity_snapshot_evict_tick';
-    const previousTick: number | undefined = AppStorage.get<number>(snapshotTickKey);
-    AppStorage.setOrCreate(snapshotTickKey, (previousTick === undefined ? 0 : previousTick) + 1);
+    if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW ||
+      level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL ||
+      level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW ||
+      level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL) {
+      const snapshotTickKey: string = 'muse_continuity_snapshot_evict_tick';
+      const previousTick: number | undefined = AppStorage.get<number>(snapshotTickKey);
+      AppStorage.setOrCreate(snapshotTickKey, (previousTick === undefined ? 0 : previousTick) + 1);
+    }
     AppCoordinator.dispatchMemoryLevel(level);
   }
 

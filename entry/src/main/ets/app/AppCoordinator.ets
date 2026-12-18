@@ -2007,7 +2007,7 @@ export class AppCoordinator {
     }
     this.syncProxyRequirementFromRuntime();
     this.refreshGateView();
-    this.syncBackgroundKeeper(snap.state);
+    this.syncBackgroundKeeper();
     this.syncTrafficRefresh(snap.state);
     // Hub closed: only a change the edge pill / web host actually paints is
     // worth a full ArkUI publish. A traffic-only counter tick never is.
@@ -2030,7 +2030,7 @@ export class AppCoordinator {
   }
 
   /** DATA_TRANSFER is reserved for a real, backgrounded user download. */
-  private syncBackgroundKeeper(state: ProxyRuntimeState, releaseOnly: boolean = false): void {
+  private syncBackgroundKeeper(releaseOnly: boolean = false): void {
     if (this.disposed) {
       return;
     }
@@ -3919,7 +3919,7 @@ export class AppCoordinator {
       this.refreshProxyData();
       this.syncProxyRequirementFromRuntime();
       this.refreshGateView();
-      this.syncBackgroundKeeper(this.proxySnapshot.state);
+      this.syncBackgroundKeeper();
       this.publish();
       if (!outcome.ok && !this.lifecycleQueue.isSupersededInLane(PROXY_LANE_TOGGLE, seq)) {
         // P2-APP-9: runtime errors may embed URLs / tokens — redact first.
@@ -3946,7 +3946,7 @@ export class AppCoordinator {
       this.proxyRequired = outcome.proxyRequired;
       this.syncProxyRequirementFromRuntime();
       this.refreshGateView();
-      this.syncBackgroundKeeper(this.proxySnapshot.state);
+      this.syncBackgroundKeeper();
       this.publish();
       if (!this.lifecycleQueue.isSupersededInLane(PROXY_LANE_TOGGLE, seq)) {
         this.toast(outcome.toast);
@@ -3960,7 +3960,7 @@ export class AppCoordinator {
     await this.persistLastProxyMode(serializeLastProxyMode(ProxyMode.DIRECT));
     this.syncProxyRequirementFromRuntime();
     this.refreshGateView();
-    this.syncBackgroundKeeper(this.proxySnapshot.state);
+    this.syncBackgroundKeeper();
     this.publish();
     return proxyTransitionDone();
   }
@@ -7217,13 +7217,13 @@ export class AppCoordinator {
     if (!downloading) {
       this.releaseKeeperIfIdle();
     } else if (!this.pageVisible) {
-      this.syncBackgroundKeeper(this.proxySnapshot.state);
+      this.syncBackgroundKeeper();
     }
   }
 
   /** Release the keeper after transfer completion or foreground return. */
   private releaseKeeperIfIdle(): void {
-    this.syncBackgroundKeeper(this.proxySnapshot.state, true);
+    this.syncBackgroundKeeper(true);
   }
 
   getDownloadState(): DownloadTaskUiState {
@@ -7390,7 +7390,7 @@ export class AppCoordinator {
           // A revival replaces the kernel (STARTING -> RUNNING) and re-selects
           // the live node, so re-read both the proxy snapshot and node cache.
           this.refreshProxyData();
-          this.syncBackgroundKeeper(this.proxySnapshot.state);
+          this.syncBackgroundKeeper();
           this.publish();
           if (!alive) {
             CoreServices.logger.warn(TAG,
@@ -7561,7 +7561,7 @@ export class AppCoordinator {
     this.proxyManager.setAppForeground(false);
     // A hidden page has no visible counters: stop polling the controller.
     this.stopTrafficRefresh();
-    this.syncBackgroundKeeper(this.proxySnapshot.state);
+    this.syncBackgroundKeeper();
   }
 
   // --------------------------------------------------------------------------

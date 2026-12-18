@@ -39,7 +39,8 @@ const members = [
   'markLoadStarted', 'targetUrlAfterGateOpen', 'loadGateTarget',
   'isTransientWebError', 'onProxyGateChanged', 'executePendingNavCommand',
   'currentUrlSafe', 'canTouchController', 'performRenderReload',
-  'onNativeForegroundChanged', 'onWebSurfaceVisibilityChanged', 'resumeInitialRetry'
+  'onNativeForegroundChanged', 'onWebSurfaceVisibilityChanged', 'resumeInitialRetry',
+  'dismissContinuityRecovery'
 ].map(method);
 const events = ['onErrorReceive', 'onHttpErrorReceive', 'onPageBegin', 'onPageEnd',
   'onPageVisible', 'onFirstContentfulPaint'].map(callback);
@@ -83,7 +84,7 @@ function fixture(verb = 'GET', url = HOME_URL) {
     invalidateBlankless: noop, syncNotificationForeground: noop, stopFrameRateBoost: noop,
     trackContinuityRoute: noop, syncWebActivity: noop, cancelContinuityCapture: noop,
     scheduleGatePresentationMark: noop, resumeDeferredRenderRecovery: noop,
-    retireContinuityRecoveryAfterPaint: noop
+    retireContinuityRecoveryAfterPaint: noop, clearContinuitySnapshot: noop
   });
   ctx.prewarmMuseOrigins = noop;
   ctx.isMuseOrigin = value => { try { return new URL(value).hostname === 'muse.ai'; } catch { return false; } };
@@ -183,6 +184,29 @@ test('second failure stays terminal across route changes until manual recovery',
   x.h.pendingNavCommand = 'reload'; x.h.executePendingNavCommand();
   assert.equal(x.loads[2], x.url);
   assert.equal(x.h.retriedInitialGet, false);
+});
+
+test('terminal recovery errors and local error pages cannot hide the usable failure surface', () => {
+  for (const loadThrows of [false, true]) {
+    const x = fixture(); x.h.continuityRecovering = true; x.h.continuityRecoveryPainted = true;
+    let cleared = 0; x.h.clearContinuitySnapshot = () => cleared++;
+    if (loadThrows) x.h.controller.loadUrl = () => { throw Error('renderer unavailable'); };
+    x.error(500);
+    assert.equal(x.h.continuityRecovering, false); assert.equal(x.h.continuityRecoveryPainted, false);
+    assert.equal(cleared, 1);
+    if (loadThrows) assert.equal(x.h.dispatchFailed, true, 'native failed-load retry becomes visible');
+    else assert.equal(x.loads.at(-1), 'resource://rawfile/' + errorPage);
+    x.h.continuityRecovering = true;
+    x.h.onPageEnd({ url: 'resource://rawfile/' + errorPage });
+    assert.equal(x.h.continuityRecovering, false, 'a loaded local error page is never covered');
+  }
+});
+
+test('a synchronous renderer reload rejection exposes the native failed-load retry', () => {
+  const x = fixture(); x.h.continuityRecovering = true;
+  x.h.controller.loadUrl = () => { throw Error('renderer unavailable'); };
+  assert.equal(x.h.safeLoadUrl(x.url), false);
+  assert.equal(x.h.dispatchFailed, true); assert.equal(x.h.continuityRecovering, false);
 });
 test('painted chats survive handoff, aborted redirects and subresource errors', () => {
   const x = fixture(); x.error(-3); x.error(-400); x.error(-324, request(x.url, 'GET', false));

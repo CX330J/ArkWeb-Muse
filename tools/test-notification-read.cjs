@@ -28,7 +28,7 @@ function fixture() {
     pushReceiverWebReady: true, disposed: false, switching: false,
     notificationReadGeneration: 0, notificationRetryAttempt: 0, context: null,
     proxySnapshot: { state: 'idle' },
-    syncBackgroundKeeper(state) { assert.equal(state, this.proxySnapshot.state); },
+    syncBackgroundKeeper(...args) { assert.deepEqual(args, []); },
     isAppForeground() { return this.pageVisible; },
     conversationReplies: { viewed: () => [] }, acknowledgeLocalReply() {},
     cloudPush: { trackConversation: async () => {} },
