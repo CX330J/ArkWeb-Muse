@@ -42,11 +42,13 @@ import { classifyNodeRegion } from '../filter/RegionDict';
 import {
   ParsedSubscriptionData,
   parseSubscriptionYamlAsync,
+  SUBSCRIPTION_PARSE_OFFLOAD_CHARS,
   SubscriptionLoader,
   SubscriptionParseResult
 } from './SubscriptionLoader';
 
 const TAG: string = 'Subscriptions';
+const SUBSCRIPTION_POOL_OFFLOAD_NODES: number = 128;
 
 export const KEY_REGISTRY: string = 'subs.registry';
 export const KEY_ACTIVE_ID: string = 'subs.active_id';
@@ -1088,6 +1090,7 @@ export class Subscriptions {
       }
       const loaded: Array<ParsedSubscriptionData | null> = await Promise.all(loads);
       const inputs: Array<PooledSubscriptionInput> = [];
+      let nodeCount: number = 0;
       for (let i = 0; i < selected.length; i++) {
         const data: ParsedSubscriptionData | null = loaded[i];
         if (data !== null && data.proxies.length > 0) {
@@ -1096,11 +1099,13 @@ export class Subscriptions {
             data: data
           };
           inputs.push(input);
+          nodeCount += data.proxies.length;
         }
       }
       let merged: ParsedSubscriptionData | null = null;
       if (inputs.length > 0) {
-        merged = mergeSubscriptionPools(inputs);
+        merged = nodeCount < SUBSCRIPTION_POOL_OFFLOAD_NODES ? mergeSubscriptionPools(inputs)
+          : await (await import('./ProxyParserTask')).mergeLargePool(inputs);
       }
       if (this.poolGeneration !== generation) {
         if (attempt >= 2) { return null; }
@@ -1702,7 +1707,9 @@ export class Subscriptions {
   private async readParsedCache(id: string, rawYaml: string): Promise<ParsedSubscriptionData | null> {
     try {
       const json: string = await fileIo.readText(this.parsedCachePath(id));
-      return tryDeserializeParsedSubscriptionCache(json, rawYaml);
+      return Math.max(json.length, rawYaml.length) < SUBSCRIPTION_PARSE_OFFLOAD_CHARS
+        ? tryDeserializeParsedSubscriptionCache(json, rawYaml)
+        : await (await import('./ProxyParserTask')).deserializeLargeCache(json, rawYaml);
     } catch (err) {
       return null;
     }
@@ -1760,7 +1767,10 @@ export class Subscriptions {
     const generation: number | undefined = this.requestGenerations.get(id);
     try {
       await this.queueFile(path, async () => {
-        const json: string = serializeParsedSubscriptionCache(rawYaml, data);
+        const json: string = rawYaml.length < SUBSCRIPTION_PARSE_OFFLOAD_CHARS &&
+          data.proxies.length < SUBSCRIPTION_POOL_OFFLOAD_NODES
+          ? serializeParsedSubscriptionCache(rawYaml, data)
+          : await (await import('./ProxyParserTask')).serializeLargeCache(rawYaml, data);
         await this.replaceFile(path, json, id, generation);
       });
     } catch (err) {
