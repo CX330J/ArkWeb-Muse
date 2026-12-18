@@ -35,6 +35,7 @@ import mihomoNative, {
 import {
   KERNEL_START_RETRY_DELAY_MS,
   KERNEL_STOP_START_GRACE_MS,
+  isPortConflictError,
   shouldRetryKernelStart
 } from './ProxyRecoveryPolicy';
 
@@ -250,17 +251,21 @@ export class MihomoCore {
       if (stopEpoch !== MihomoCore.stopEpoch) {
         break;
       }
-      if (result.ok || !shouldRetryKernelStart(MihomoCore.resultError(result), retries)) {
+      const error: string = MihomoCore.resultError(result);
+      const retryable: boolean = shouldRetryKernelStart(error, retries) ||
+        (retries === 1 && isPortConflictError(error));
+      if (result.ok || !retryable) {
         return result;
       }
       retries++;
       // This cleanup belongs to the retry. Keep queued starts in the same epoch.
       MihomoCore.lastStopAtMs = Date.now();
-      await MihomoCore.invokeStopAsync();
+      await MihomoCore.awaitStopForRetry();
       if (stopEpoch !== MihomoCore.stopEpoch) {
         break;
       }
-      await MihomoCore.sleep(KERNEL_START_RETRY_DELAY_MS);
+      const backoffMs: number = retries === 1 ? 250 : 500;
+      await MihomoCore.sleep(Math.max(KERNEL_START_RETRY_DELAY_MS, backoffMs));
     }
     return MihomoCore.canceledResult();
   }
@@ -325,6 +330,18 @@ export class MihomoCore {
     } catch (err) {
       return { ok: false, error: 'NAPI exception: ' + MihomoCore.errText(err) };
     }
+  }
+
+  /** Wait for native teardown before retrying a bind-conflicted start. */
+  private static async awaitStopForRetry(): Promise<void> {
+    const stop: Promise<CoreOpResult> = MihomoCore.invokeStopAsync();
+    let timer: number = 0;
+    const timeout: Promise<void> = new Promise<void>((resolve: () => void): void => {
+      timer = setTimeout((): void => { resolve(); }, 2000);
+    });
+    await Promise.race([stop.then((): void => {
+      if (timer !== 0) { clearTimeout(timer); }
+    }), timeout]);
   }
 
   /** One native stop call with in-band error mapping (never throws). */
