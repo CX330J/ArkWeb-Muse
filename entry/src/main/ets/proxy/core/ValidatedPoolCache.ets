@@ -71,12 +71,24 @@ export class ValidatedPoolCache {
     try {
       const envelope: PoolEnvelope = JSON.parse(raw);
       if (envelope === null || envelope.version !== 1 || !Array.isArray(envelope.samples)) { return; }
-      this.samples = envelope.samples.filter((sample: PoolSample): boolean => sample !== null &&
+      const validSamples: Array<PoolSample> = envelope.samples.filter((sample: PoolSample): boolean => sample !== null &&
         typeof sample.identity === 'string' && typeof sample.route === 'string' &&
         typeof sample.nodeName === 'string' && typeof sample.network === 'string' &&
         typeof sample.mode === 'string' && typeof sample.topology === 'string' &&
         Number.isFinite(sample.testedAt) && Number.isFinite(sample.delayMs) && sample.delayMs > 0 &&
-        this.sampleFits(sample)).slice(-MAX_SAMPLES);
+        this.sampleFits(sample));
+      const latestByKey: Map<string, PoolSample> = new Map<string, PoolSample>();
+      for (const sample of validSamples) {
+        const key: string = JSON.stringify([sample.identity, sample.route, sample.mode,
+          sample.network, sample.topology]);
+        const previous: PoolSample | undefined = latestByKey.get(key);
+        if (previous === undefined || sample.testedAt >= previous.testedAt) {
+          latestByKey.set(key, sample);
+        }
+      }
+      this.samples = [];
+      for (const sample of latestByKey.values()) { this.samples.push(sample); }
+      this.samples = this.samples.slice(-MAX_SAMPLES);
       this.members = Array.isArray(envelope.members)
         ? envelope.members.filter((name: string): boolean => typeof name === 'string')
           .filter((name: string): boolean => name.length <= MAX_FIELD_LENGTH).slice(0, MAX_MEMBERS) : [];
@@ -191,7 +203,8 @@ export class ValidatedPoolCache {
       if (mode === 'chained') {
         // A chained score belongs to its full route. Never restore a plain
         // node alias from a chained sample, including legacy renamed entries.
-        if (node.name === sample.nodeName && sample.route !== sample.nodeName) {
+        if (node.name === sample.nodeName && sample.route !== sample.nodeName &&
+          sample.route !== node.name) {
           delays.set(sample.route, sample.delayMs);
         }
       } else if (sample.route === sample.nodeName) {

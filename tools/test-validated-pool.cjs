@@ -23,6 +23,13 @@ restored.importJson(json);
 restored.restore([], 'wifi:fixture', 'standard', 'topology', now);
 assert.equal(JSON.parse(restored.exportJson()).samples.length, 0);
 restored.importJson('{broken'); assert.equal(JSON.parse(restored.exportJson()).samples.length, 0);
+const duplicateEnvelope = JSON.parse(json);
+duplicateEnvelope.samples.push({ ...duplicateEnvelope.samples[0], delayMs: 70, testedAt: now + 1 });
+const deduped = new ValidatedPoolCache();
+deduped.importJson(JSON.stringify(duplicateEnvelope));
+assert.equal(JSON.parse(deduped.exportJson()).samples.length, 1, 'legacy duplicate keys collapse on import');
+assert.equal(deduped.restore([node('original')], 'wifi:fixture', 'standard', 'topology', now + 10).get('original'), 70,
+  'the newest duplicate sample wins');
 restored.record(node('original'), 'original', -1, '', '', '', now);
 assert.equal(JSON.parse(restored.exportJson()).samples.length, 0);
 restored.importJson(json); restored.importJson('{"version":2,"samples":[]}');
