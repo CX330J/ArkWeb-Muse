@@ -412,7 +412,8 @@ export function q(s: string): string {
   let needsEscape: boolean = false;
   for (let i = 0; i < s.length; i++) {
     const code: number = s.charCodeAt(i);
-    if (code === 92 || code === 34 || code < 0x20 || code === 0x7F) {
+    if (code === 92 || code === 34 || code < 0x20 || code === 0x7F ||
+      code === 0x85 || code === 0x2028 || code === 0x2029) {
       needsEscape = true;
       break;
     }
@@ -435,7 +436,11 @@ export function q(s: string): string {
       out += '\\t';
     } else {
       const code: number = s.charCodeAt(i);
-      if (code < 0x20 || code === 0x7F) {
+      if (code === 0x85 || code === 0x2028 || code === 0x2029) {
+        let hex: string = code.toString(16);
+        while (hex.length < 4) { hex = '0' + hex; }
+        out += '\\u' + hex;
+      } else if (code < 0x20 || code === 0x7F) {
         let hex: string = code.toString(16);
         while (hex.length < 2) {
           hex = '0' + hex;

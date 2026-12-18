@@ -34,6 +34,9 @@ import { ManualProbeProgress } from './ManualProbeProgress';
 import { normalizePoolTargetCount } from './PoolTargetPolicy';
 import { ProxyDiagnostics, classifyControlRoute } from './ProxyDiagnostics';
 import { HandoffProofDeadline } from './HandoffProofDeadline';
+import { ProbePriority, ProbeRoundOptions, ProxyProbeScheduler, ScheduledProbeResult } from './ProxyProbeScheduler';
+import { confirmFreshUpgrade, FreshUpgradeConfirmation, freshMedian } from './AutoSwitchPolicy';
+import { HeartbeatScheduler } from './HeartbeatScheduler';
 import { fileIo } from '@kit.CoreFileKit';
 import { connection, http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
@@ -67,7 +70,7 @@ import {
   NetworkEnvironmentSnapshot
 } from '../../contracts/NetworkAutomationContracts';
 import { MihomoCore } from './MihomoCore';
-import { WebEgressGate } from './WebEgressGate';
+import { stableProxyIngressKey, WebEgressGate } from './WebEgressGate';
 import { ListenerPair, proxyListeners } from './ProxyListenerPorts';
 import {
   DEFAULT_CONTROLLER_PORT,
@@ -530,7 +533,7 @@ const PORT_CONFLICT_RETRY_MS: number = 250;
  * highest-priority diverse/remembered chains. The comparison window starts
  * at the first positive delay. Web route verification still gates egress.
  */
-const STARTUP_PROBE_CONCURRENCY: number = 6;
+const STARTUP_PROBE_CONCURRENCY: number = 8;
 /**
  * Per-probe wall-clock budget (ms). MUST stay well above the measured
  * 1.45-2.20 s 2-hop dial + TLS wall-clock: `unified-delay` under-reports the
@@ -616,18 +619,24 @@ const STARTUP_WAVE_SIZE: number = 6;
  * (each 2-hop probe may legitimately take ~2 s of wall-clock) before the
  * fail-closed cap, instead of stacking 4-5 aborted waves inside 8 s.
  */
-export const STARTUP_TOTAL_BUDGET_MS: number = 10000;
+export const STARTUP_TOTAL_BUDGET_MS: number = 7500;
 /** Manual "自动选优" race: wider wave, crisper (~2-3 s) result. */
-const MANUAL_PROBE_CONCURRENCY: number = 10;
+const MANUAL_PROBE_CONCURRENCY: number = 8;
 /**
  * Manual per-probe budget (ms). Iteration 32A raises this above the measured
  * 2-hop dial wall-clock too (1.45-2.20 s), so a live chain is never falsely
  * reported dead by a premature 504.
  */
-const MANUAL_PROBE_TIMEOUT_MS: number = 4500;
-const MANUAL_TARGET_SUCCESSES: number = 6;
-const MANUAL_GRACE_AFTER_FIRST_MS: number = 1200;
-const MANUAL_WAVE_SIZE: number = 24;
+const MANUAL_PROBE_TIMEOUT_MS: number = 1200;
+const MANUAL_TARGET_SUCCESSES: number = 2;
+const MANUAL_GRACE_AFTER_FIRST_MS: number = 0;
+const MANUAL_WAVE_SIZE: number = 12;
+const MANUAL_TOTAL_BUDGET_MS: number = 7500;
+const AUTO_SELECT_FALLBACK_RESERVE_MS: number = 1500;
+const STARTUP_ROUTE_PROOF_RESERVE_MS: number = 2500;
+const MANUAL_ROUTE_PROOF_RESERVE_MS: number = 2500;
+const MANUAL_BATCH_PRIMARY_TIMEOUT_MS: number = 3500;
+const MANUAL_BATCH_FALLBACK_TIMEOUT_MS: number = 1000;
 
 /**
  * Fast-boot race tuning (pure data, unit-tested by ProxyGatePolicy.test.ets).
@@ -644,7 +653,7 @@ export interface FastBootRaceConfig {
 }
 
 /** Race config for a boot (`initial`) or manual `"自动选优"` pass. */
-export function fastBootRaceConfig(initial: boolean): FastBootRaceConfig {
+export function fastBootRaceConfig(initial: boolean, chained: boolean = false): FastBootRaceConfig {
   if (initial) {
     const boot: FastBootRaceConfig = {
       concurrency: STARTUP_PROBE_CONCURRENCY,
@@ -656,7 +665,7 @@ export function fastBootRaceConfig(initial: boolean): FastBootRaceConfig {
     return boot;
   }
   const manual: FastBootRaceConfig = {
-    concurrency: MANUAL_PROBE_CONCURRENCY,
+    concurrency: chained ? 4 : MANUAL_PROBE_CONCURRENCY,
     probeTimeoutMs: MANUAL_PROBE_TIMEOUT_MS,
     targetSuccesses: MANUAL_TARGET_SUCCESSES,
     graceAfterFirstMs: MANUAL_GRACE_AFTER_FIRST_MS,
@@ -902,6 +911,7 @@ export interface ManualProbeScan {
   current: () => boolean;
   measure: (name: string) => Promise<number>;
   finish: () => void;
+  status: (name: string) => string;
 }
 
 /** Probe nearby regions first. These values determine work order, never the live winner. */
@@ -1087,6 +1097,7 @@ export function chainedPoolStartError(enabledSubscriptionCount: number): string 
 export const SELECTION_BUSY_ERROR: string = '正在测速或切换中，请稍候再试';
 /** Cooldown after a failed hot reload before background callers retry (ms). */
 export const HOT_RELOAD_FAILURE_COOLDOWN_MS: number = 180000;
+const HOT_RELOAD_TRANSIENT_COOLDOWN_MS: number = 15000;
 /** Manual node selection waits for an active control write (ms). */
 export const SELECTION_BUSY_WAIT_MS: number = 10000;
 /** Busy-flag poll cadence during that wait (ms). */
@@ -1852,7 +1863,7 @@ export const DIRECT_PREWARM_MAX_ROUNDS: number = 60;
 // are missing, and allow only one background probe at a time.
 export const SILENT_SCREEN_MAX_CONCURRENCY: number = STARTUP_PROBE_CONCURRENCY;
 /** Per-probe budget for silent screening (real 2-hop dial + TLS wall clock). */
-const SILENT_SCREEN_PROBE_TIMEOUT_MS: number = PROBE_TIMEOUT_MS;
+const SILENT_SCREEN_PROBE_TIMEOUT_MS: number = 3000;
 /** Minimum gap between two automatic silent screening passes (ms). */
 export const SILENT_SCREEN_MIN_GAP_MS: number = 1500;
 /** Delay before the first staggered post-boot warm-up pass (ms). */
@@ -1867,13 +1878,13 @@ export const POST_BOOT_SILENT_WARMUP_MAX_PASSES: number = 4;
  * unprobed-first ordering, so a 12-chain replenish never stretches one
  * heartbeat into a minute-long probe round.
  */
-const SILENT_SCREEN_REPLENISH_PROBE_MAX: number = 4;
+const SILENT_SCREEN_REPLENISH_PROBE_MAX: number = 8;
 /**
  * Cooldown before an EXHAUSTED screening cycle may start over (ms). Without
  * it a pool whose every candidate is confirmed dead would be re-probed on
  * every heartbeat forever; a manual `triggerSilentPoolScreenNow()` bypasses it.
  */
-export const SILENT_SCREEN_CYCLE_RESTART_MS: number = 5 * 60 * 1000;
+export const SILENT_SCREEN_CYCLE_RESTART_MS: number = 30000;
 /**
  * HARD cap on the bounded passes ONE manual screen tap (including the
  * DIRECT-mode standby entry point) may chain together to chase the alive
@@ -2071,17 +2082,12 @@ export function countAliveChainMembers(members: Array<string>,
       continue;
     }
     seen.add(member);
-    const front: string = resolveTransitNameForChain(member);
     const node: ProxyNode | undefined = resolveFrontNodeForCandidate(member,
       indexes.byName, indexes.byAirportLabel, indexes.byLabel);
-    let delay: number | undefined = measured.get(member);
-    if (delay === undefined && front.length > 0) {
-      delay = measured.get(front);
-    }
-    if (delay === undefined && node !== undefined) {
-      delay = measured.get(node.name);
-    }
-    if (delay !== undefined && delay > 0) {
+    const identity: string = node !== undefined ? node.name : member;
+    const delay: number | undefined = measured.get(member);
+    if (delay !== undefined && delay > 0 && !seen.has('node:' + identity)) {
+      seen.add('node:' + identity);
       alive++;
     }
   }
@@ -2327,6 +2333,8 @@ export class ProxyManagerImpl implements IProxyManager {
   private manualSelectionRevision: number = 0;
   /** Suppresses speculative background hot reloads right after a reload failure. */
   private hotReloadCooldownUntil: number = 0;
+  private lastHotReloadRejectReason: string = '';
+  private pendingReloadRecovery: boolean = false;
   /** False once embedded mihomo controller reports HTTP 405/501 on PUT /configs. */
   private hotReloadSupported: boolean = true;
   private lastApplyKernelStatusCode: number = 0;
@@ -2351,6 +2359,8 @@ export class ProxyManagerImpl implements IProxyManager {
   // ---- sticky health (OpenWrt v3.1 mobile port) ----
   /** Dual-URL probing, 3-round anti-flap, cooldown/quarantine, diversity. */
   private stickyHealth: LatencyHealthController = new LatencyHealthController();
+  private readonly probeScheduler: ProxyProbeScheduler = new ProxyProbeScheduler();
+  private readonly heartbeatScheduler: HeartbeatScheduler = new HeartbeatScheduler();
   /** Pending heartbeat timeout id (-1 = none scheduled). */
   private stickyTimerId: number = -1;
   /** Absolute deadline of the pending health check; zero while it is running. */
@@ -2428,6 +2438,7 @@ export class ProxyManagerImpl implements IProxyManager {
    * instead of issuing the same `/proxies` walks twice.
    */
   private bootPlanCache: AutoSelectPlan | null = null;
+  private bootVerificationDeadlineAt: number = 0;
   /**
    * D2-5: true when the LAST `runAutoSelectInternal` pass actually had
    * probeable candidates and a target group. A failure with an empty/invalid
@@ -2737,8 +2748,8 @@ export class ProxyManagerImpl implements IProxyManager {
   protectedRouteKey(): string {
     if (this.state !== ProxyRuntimeState.RUNNING || !this.snapshot.verifiedExitReady ||
       this.snapshot.activeNode.length === 0) { return ''; }
-    return JSON.stringify([this.lifecycleGeneration.toString(), this.configRevision.toString(),
-      this.mode.toString(), this.snapshot.activeGroup, this.snapshot.activeNode]);
+    return stableProxyIngressKey(this.snapshot.mixedPort, this.networkHandoffEpoch,
+      this.lifecycleGeneration, this.snapshot.verifiedExitReady === true);
   }
 
   getSnapshot(): ProxySnapshot {
@@ -4464,12 +4475,8 @@ export class ProxyManagerImpl implements IProxyManager {
         return this.state === ProxyRuntimeState.IDLE && !this.standbyProbeActive
           ? countAliveLoadedNodes(this.getLoadedNodes(), measured) : 0;
       }
-      const live: Set<string> = new Set<string>(this.liveChainMembers);
-      let count: number = 0;
-      live.forEach((name: string): void => {
-        if (validLatency(this.measuredDelays.get(name) ?? 0)) { count++; }
-      });
-      return count;
+      return countAliveChainMembers(this.liveChainMembers, measured,
+        buildNodeLookupIndexes(this.getLoadedNodes()));
     }
     return countAliveLoadedNodes(this.getLoadedNodes(), measured);
   }
@@ -4862,12 +4869,17 @@ export class ProxyManagerImpl implements IProxyManager {
       (owns === undefined || owns()) && context === this.poolProbeContext() && revision === this.selectionRevision &&
       canProbeInCurrentState(this.state, this.standbyProbeActive) && !this.autoSelecting && !this.routeWriting;
     const targets: Array<string> = candidates.filter((name: string): boolean => name !== this.snapshot.activeNode);
-    const concurrency: number = this.appForeground ? SILENT_SCREEN_MAX_CONCURRENCY : 1;
-    const probeFn = (name: string): Promise<number> =>
-      current() ? this.probeDelay(name, FALLBACK_PROBE_URL, SILENT_SCREEN_PROBE_TIMEOUT_MS, false) :
-        Promise.resolve(STICKY_PROBE_OFFLINE);
-    const outcomes: Array<NodeProbeOutcome> =
-      await probeConcurrently(targets, probeFn, concurrency);
+    const options: ProbeRoundOptions = {
+      generation: generation, networkEpoch: this.networkHandoffEpoch,
+      deadlineAt: Date.now() + SILENT_SCREEN_PROBE_TIMEOUT_MS,
+      chained: chainProbes || !this.appForeground, priority: ProbePriority.RESERVE,
+      maxConcurrency: this.appForeground ? (chainProbes ? 4 : 8) : 1,
+      url: FALLBACK_PROBE_URL, probeTimeoutMs: SILENT_SCREEN_PROBE_TIMEOUT_MS,
+      current: current,
+      probe: (name: string, url: string, budget: number, pending: Set<() => void>): Promise<number> =>
+        current() ? this.probeDelay(name, url, budget, false, pending) : Promise.resolve(STICKY_PROBE_OFFLINE)
+    };
+    const outcomes: Array<ScheduledProbeResult> = await this.probeScheduler.runRound(targets, options);
     if (!current()) { return 0; }
     if (candidates.indexOf(this.snapshot.activeNode) >= 0) {
       this.silentScreenCycleProbed.add(this.snapshot.activeNode);
@@ -4886,9 +4898,9 @@ export class ProxyManagerImpl implements IProxyManager {
       if (chainProbes) {
         // Chain-only reputation update: a 2-hop failure must not poison the
         // shared front-host EWMA of a healthy airport.
-        this.stickyHealth.recordChainProbe(nodeName, delay);
+        this.stickyHealth.recordScreenProbe(nodeName, delay);
       } else {
-        this.stickyHealth.recordProbe(nodeName, delay);
+        this.stickyHealth.recordScreenProbe(nodeName, delay);
       }
       recorded++;
     }
@@ -4968,8 +4980,8 @@ export class ProxyManagerImpl implements IProxyManager {
       if (delay === STICKY_PROBE_OFFLINE || !Number.isFinite(delay) || isBuiltinProxyName(name) ||
         (chained && !isStrictLandingChainName(name))) { return; }
       this.recordMeasuredDelay(name, delay, indexes);
-      if (chained) { this.stickyHealth.recordChainProbe(name, delay); }
-      else { this.stickyHealth.recordProbe(name, delay); }
+      if (chained) { this.stickyHealth.recordScreenProbe(name, delay); }
+      else { this.stickyHealth.recordScreenProbe(name, delay); }
       recorded++;
     });
     if (recorded > 0) { this.persistStickyState(true); }
@@ -5025,6 +5037,7 @@ export class ProxyManagerImpl implements IProxyManager {
    * network handoff or manual selection invalidates every outstanding result. */
   async prepareManualProbeScan(cancelled: () => boolean,
     pending?: Set<() => void>): Promise<ManualProbeScan> {
+    this.probeScheduler.cancelBackgroundReserves();
     this.manualProbePasses++;
     let prepared: boolean = false;
     try {
@@ -5091,14 +5104,20 @@ export class ProxyManagerImpl implements IProxyManager {
     const done: Set<string> = current() ? this.manualProgress.resume(source, ids, targets.length) : new Set<string>();
     const remaining: Array<string> = targets.filter((name: string): boolean => !done.has(keys.get(name) ?? ''));
     const eligible: Set<string> = new Set<string>(remaining);
-    const measure = async (name: string): Promise<number> => {
+    const measureNode = async (name: string, owned: Set<() => void>): Promise<number> => {
       if (!current() || !eligible.delete(name) || (chained && !isStrictLandingChainName(name))) {
         return STICKY_PROBE_OFFLINE;
       }
-      let delay: number = await this.probeDelay(name, PRIMARY_PROBE_URL, PROBE_TIMEOUT_MS, false, pending);
+      const candidateBudget: number = chained ? 4500 : 3500;
+      const candidateEnd: number = Date.now() + candidateBudget;
+      let delay: number = await this.probeDelay(name, PRIMARY_PROBE_URL,
+        Math.min(MANUAL_BATCH_PRIMARY_TIMEOUT_MS, candidateBudget - MANUAL_BATCH_FALLBACK_TIMEOUT_MS), false, owned);
       if (!current()) { return STICKY_PROBE_OFFLINE; }
       if (delay !== STICKY_PROBE_OFFLINE && !validLatency(delay)) {
-        delay = await this.probeDelay(name, FALLBACK_PROBE_URL, PROBE_TIMEOUT_MS, false, pending);
+        const fallbackBudget: number = Math.min(MANUAL_BATCH_FALLBACK_TIMEOUT_MS, candidateEnd - Date.now());
+        if (fallbackBudget > 0) {
+          delay = await this.probeDelay(name, FALLBACK_PROBE_URL, fallbackBudget, false, owned);
+        }
       }
       if (!current() || delay === STICKY_PROBE_OFFLINE) { return STICKY_PROBE_OFFLINE; }
       const result: number = validLatency(delay) ? delay : -1;
@@ -5110,9 +5129,56 @@ export class ProxyManagerImpl implements IProxyManager {
       recorded++;
       return result;
     };
+    const results: Map<string, number> = new Map<string, number>();
+    const waiting: Map<string, Array<(delay: number) => void>> = new Map<string, Array<(delay: number) => void>>();
+    let scan: Promise<Array<ScheduledProbeResult>> | null = null;
+    const deliver = (rows: Array<ScheduledProbeResult>): void => {
+      for (const row of rows) {
+        results.set(row.name, row.delay);
+        const listeners: Array<(delay: number) => void> | undefined = waiting.get(row.name);
+        waiting.delete(row.name);
+        listeners?.forEach((resolve: (delay: number) => void): void => resolve(row.delay));
+      }
+    };
+    const cancelScan = (): void => this.probeScheduler.cancelPriority(ProbePriority.MANUAL_BATCH);
+    const measure = (name: string): Promise<number> => {
+      if (!current()) { return Promise.resolve(STICKY_PROBE_OFFLINE); }
+      const ready: number | undefined = results.get(name);
+      if (ready !== undefined) { return Promise.resolve(ready); }
+      if (remaining.indexOf(name) < 0) { return Promise.resolve(STICKY_PROBE_OFFLINE); }
+      const result: Promise<number> = new Promise<number>((resolve: (delay: number) => void): void => {
+        const listeners: Array<(delay: number) => void> = waiting.get(name) ?? [];
+        listeners.push(resolve);
+        waiting.set(name, listeners);
+      });
+      if (scan === null) {
+        const width: number = chained ? 4 : 8;
+        const roundBudget: number = chained ? 4500 : 3500;
+        const options: ProbeRoundOptions = {
+          generation: kernel, networkEpoch: networkEpoch, priority: ProbePriority.MANUAL_BATCH,
+          chained: chained, maxConcurrency: width, url: PRIMARY_PROBE_URL,
+          deadlineAt: Date.now() + Math.ceil(remaining.length / width) * roundBudget,
+          probeTimeoutMs: roundBudget, current: current,
+          probe: (node: string, _url: string, _budget: number, owned: Set<() => void>): Promise<number> =>
+            measureNode(node, owned), publish: deliver
+        };
+        pending?.add(cancelScan);
+        scan = this.probeScheduler.runRound(remaining, options);
+        scan.then(deliver).finally((): void => {
+          pending?.delete(cancelScan);
+          waiting.forEach((listeners: Array<(delay: number) => void>): void =>
+            listeners.forEach((resolve: (delay: number) => void): void => resolve(STICKY_PROBE_OFFLINE)));
+          waiting.clear();
+        });
+      }
+      return result;
+    };
+    const status = (name: string): string => results.has(name) ? 'fresh' :
+      (done.has(keys.get(name) ?? '') ? 'cached' : 'pending');
     const finish = (): void => {
       if (!open) { return; }
       open = false;
+      if (scan !== null) { this.probeScheduler.cancelPriority(ProbePriority.MANUAL_BATCH); }
       this.manualProbePasses--;
       this.manualProgress.flush();
       if (recorded > 0 && context === this.poolProbeContext() && !this.poolTasksStopped) {
@@ -5120,7 +5186,7 @@ export class ProxyManagerImpl implements IProxyManager {
       }
     };
     return { targets: targets, remaining: remaining, current: current, stopReason: stopReason,
-      measure: measure, finish: finish };
+      measure: measure, finish: finish, status: status };
   }
 
   /**
@@ -5276,7 +5342,7 @@ export class ProxyManagerImpl implements IProxyManager {
         cfg.preseededFallbackChains.indexOf(active) < 0) { return unchanged; }
       const reloaded: boolean = await this.hotReloadConfig(cfg, true);
       if (!reloaded) {
-        this.logWarn('pool replenish: candidate not committed');
+        this.logWarn('pool replenish: notCommitted reason=' + this.lastHotReloadRejectReason);
         return unchanged;
       }
       if (!current()) {
@@ -5499,6 +5565,9 @@ export class ProxyManagerImpl implements IProxyManager {
     // A real probe failure / timeout (-1) is stored as `0` (超时) so the UI
     // can distinguish it from a never-probed node (-1, 未测速).
     const stored: number = delayMs < 0 ? 0 : delayMs;
+    if (this.silentScreenCycleDoneAt > 0 && validLatency(stored) !== validLatency(this.measuredDelays.get(nodeName) ?? 0)) {
+      this.resetSilentScreenCycle();
+    }
     this.measuredDelays.set(nodeName, stored);
     // Dirty the mirrored-delay cache: the next getMeasuredDelays() must
     // rebuild instead of returning a snapshot that predates this sample.
@@ -5875,6 +5944,18 @@ export class ProxyManagerImpl implements IProxyManager {
 
   async probeDelay(nodeName: string, url?: string, timeoutMs?: number, cacheResult: boolean = true,
     pending?: Set<() => void>): Promise<number> {
+    const probeUrl: string = url !== undefined && url.length > 0 ? url : PRIMARY_PROBE_URL;
+    const generation: number = this.lifecycleGeneration;
+    const epoch: number = this.networkHandoffEpoch;
+    const key: string = this.probeScheduler.probeKey(nodeName, probeUrl, epoch);
+    return this.probeScheduler.run(key, generation, epoch,
+      (expectedGeneration: number, expectedEpoch: number): boolean =>
+        expectedGeneration === this.lifecycleGeneration && expectedEpoch === this.networkHandoffEpoch,
+      (): Promise<number> => this.performProbeDelay(nodeName, probeUrl, timeoutMs, cacheResult, pending), pending);
+  }
+
+  private async performProbeDelay(nodeName: string, probeUrl: string, timeoutMs?: number,
+    cacheResult: boolean = true, pending?: Set<() => void>): Promise<number> {
     // P0-APP-5: builtin outbounds are not probeable proxies.
     if (isBuiltinProxyName(nodeName)) {
       return -1;
@@ -5887,14 +5968,12 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     this.noteStandbyProbeActivity();
     const probeContext: string = this.poolProbeContext();
-    const probeUrl: string = url !== undefined && url.length > 0
-      ? url : PRIMARY_PROBE_URL;
     const timeout: number = timeoutMs !== undefined && timeoutMs > 0
       ? timeoutMs : PROBE_TIMEOUT_MS;
     // P1-PERF: the socket read must expire shortly AFTER mihomo's own probe
     // budget. The old unconditional 10 s readTimeout let one hung `/delay`
     // request stall a 1.8-2.2 s startup probe by a full 10 s.
-    const readTimeoutMs: number = Math.min(10000, timeout + PROBE_READ_TIMEOUT_PAD_MS);
+    const readTimeoutMs: number = Math.min(10000, timeout);
     const result: ControlResult = await this.control(
       '/proxies/' + encodeURIComponent(nodeName) +
       '/delay?timeout=' + timeout.toString() + '&url=' + encodeURIComponent(probeUrl),
@@ -6647,6 +6726,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // A handoff can reuse a parallel reserve, but both paths keep the gate
     // closed until a fresh web proof and the controller readbacks succeed.
     const verifyStartedAt: number = Date.now();
+    this.bootVerificationDeadlineAt = verifyStartedAt + STARTUP_TOTAL_BUDGET_MS;
     // A background start can outlive an entire cellular interval. Never
     // capture a replacement bearer in a fallback belonging to this boot.
     const currentBoot = (): boolean => generation === this.lifecycleGeneration && !this.poolTasksStopped &&
@@ -6674,6 +6754,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (!currentBoot()) { return yieldBoot(); }
       verifyMs = Date.now() - verifyStartedAt;
     }
+    this.bootVerificationDeadlineAt = 0;
     // P2-18: the pending idle-tap preference is one-shot. The config build
     // above minted it into this boot's strict 2-hop pool and the verified
     // race honoured it; clear it so a historical tap can never keep pinning
@@ -6921,6 +7002,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // never after a non-transient failure. A cancelled lifecycle exits the
     // loop too, so a stale retry can never outlive its boot.
     while (!verified && current() &&
+      (this.bootVerificationDeadlineAt <= 0 || Date.now() + COLD_BOOT_VERIFY_RETRY_BACKOFF_MS < this.bootVerificationDeadlineAt) &&
       shouldRetryColdBootVerification(attempt, COLD_BOOT_VERIFY_MAX_RETRIES,
         transient, this.isNetworkOffline())) {
       attempt++;
@@ -7305,6 +7387,10 @@ export class ProxyManagerImpl implements IProxyManager {
     const revocable: boolean = !this.busy;
     const old: string = this.snapshot.activeNode;
     const approved: boolean = this.snapshot.verifiedExitReady === true;
+    const remainingBoot: number = this.bootVerificationDeadlineAt > 0
+      ? Math.max(0, this.bootVerificationDeadlineAt - Date.now()) : 7500;
+    const proofDeadline: HandoffProofDeadline = deadline !== undefined
+      ? deadline : new HandoffProofDeadline(Date.now(), remainingBoot, remainingBoot);
     this.routeWriting = true;
     this.selectionRevision++;
     try {
@@ -7313,18 +7399,27 @@ export class ProxyManagerImpl implements IProxyManager {
         this.snapshot.verifiedExitReady = false;
         this.publish(ProxyRuntimeState.RUNNING);
       }
-      const measured: number = await this.writeRoute(group, leaf, generation, epoch, id, probeTimeoutMs, deadline);
+      // A failed candidate cannot consume the incumbent's entire rollback budget.
+      const remaining: number = proofDeadline.remainingMs();
+      const rollbackReserve: number = approved ? Math.min(2000, remaining * 0.4) : 0;
+      const attemptBudget: number = Math.max(0, remaining - rollbackReserve);
+      const attemptDeadline: HandoffProofDeadline = proofDeadline;
+      let measured: number = -1;
+      try {
+        measured = await this.writeRoute(group, leaf, generation, epoch, id, probeTimeoutMs, attemptDeadline);
+      } catch (err) { this.logWarn('selector attempt failed; restoring incumbent'); }
+      finally { }
       if (!this.routeCurrent(generation, epoch, id)) { this.reconcileNetwork(); return -1; }
       // Restore the incumbent if a tap superseded this automatic PUT during verification.
       if (measured > 0 && (!revocable || tap === this.manualSelectionRevision)) {
         if (approved) { this.snapshot.verifiedExitReady = true; }
         return measured;
       }
-      if (approved) {
+      if (approved && attemptBudget > 0 && !attemptDeadline.expired && proofDeadline.remainingMs() > 0) {
         const oldGroup: string = this.mode === ProxyMode.CHAINED && this.stickyTargetGroup.length > 0
           ? this.stickyTargetGroup : this.snapshot.activeGroup;
         const restored: number = old.length > 0
-          ? await this.writeRoute(oldGroup, old, generation, epoch, id, probeTimeoutMs, deadline) : -1;
+          ? await this.writeRoute(oldGroup, old, generation, epoch, id, probeTimeoutMs, proofDeadline) : -1;
         if (!this.routeCurrent(generation, epoch, id)) { this.reconcileNetwork(); return -1; }
         if (restored > 0) {
           // The HTTP proof is not a controller delay sample.
@@ -7472,13 +7567,13 @@ export class ProxyManagerImpl implements IProxyManager {
    * collapse a transient `/proxies/<group>` 500/timeout into that verdict.
    */
   private async fetchGroupMembersDetailed(group: string,
-    pending?: Set<() => void>): Promise<GroupMembersFetchResult> {
+    pending?: Set<() => void>, deadline?: HandoffProofDeadline): Promise<GroupMembersFetchResult> {
     const failed: GroupMembersFetchResult = { ok: false, members: [] };
     if (group.length === 0) {
       return failed;
     }
     const result: ControlResult = await this.control(
-      '/proxies/' + encodeURIComponent(group), http.RequestMethod.GET, '', false, undefined, pending);
+      '/proxies/' + encodeURIComponent(group), http.RequestMethod.GET, '', false, undefined, pending, deadline);
     if (!result.ok) {
       return failed;
     }
@@ -7508,7 +7603,8 @@ export class ProxyManagerImpl implements IProxyManager {
    *    inside the exit group.
    * Standard mode probes the pooled real nodes and selects in the exit group.
    */
-  private async buildAutoSelectPlan(live?: LiveGroupMembers, current?: () => boolean): Promise<AutoSelectPlan> {
+  private async buildAutoSelectPlan(live?: LiveGroupMembers, current?: () => boolean,
+    deadline?: HandoffProofDeadline): Promise<AutoSelectPlan> {
     const exitGroup: string = this.snapshot.activeGroup;
     const stale: AutoSelectPlan = { candidates: [], targetGroup: '' };
     // P1-4: a FAILED live group read (transport/HTTP error) is transient, not
@@ -7527,7 +7623,7 @@ export class ProxyManagerImpl implements IProxyManager {
           exitMembers = cachedExit;
         } else {
           const exitRead: GroupMembersFetchResult =
-            await this.fetchGroupMembersDetailed(exitGroup);
+            await this.fetchGroupMembersDetailed(exitGroup, undefined, deadline);
           if (current !== undefined && !current()) { return stale; }
           if (!exitRead.ok) {
             fetchFailed = true;
@@ -7542,7 +7638,7 @@ export class ProxyManagerImpl implements IProxyManager {
             fallbackMembers = cachedFallback;
           } else {
             const fallbackRead: GroupMembersFetchResult =
-              await this.fetchGroupMembersDetailed(GROUP_FALLBACK);
+              await this.fetchGroupMembersDetailed(GROUP_FALLBACK, undefined, deadline);
             if (current !== undefined && !current()) { return stale; }
             if (!fallbackRead.ok) {
               fetchFailed = true;
@@ -7579,7 +7675,7 @@ export class ProxyManagerImpl implements IProxyManager {
         fallbackMembersOnly = cachedFallbackOnly;
       } else {
         const fallbackOnlyRead: GroupMembersFetchResult =
-          await this.fetchGroupMembersDetailed(GROUP_FALLBACK);
+          await this.fetchGroupMembersDetailed(GROUP_FALLBACK, undefined, deadline);
         if (current !== undefined && !current()) { return stale; }
         if (!fallbackOnlyRead.ok) {
           fetchFailed = true;
@@ -7865,6 +7961,55 @@ export class ProxyManagerImpl implements IProxyManager {
     return frontLoadAutoSelectCandidate(ready.concat(fallback), incumbent);
   }
 
+  private async fastScreen(names: Array<string>, url: string, end: number,
+    current: () => boolean): Promise<Array<RouteSample>> {
+    const options: ProbeRoundOptions = {
+      generation: this.lifecycleGeneration, networkEpoch: this.networkHandoffEpoch,
+      deadlineAt: end, chained: this.mode === ProxyMode.CHAINED, priority: ProbePriority.AUTO_SELECT,
+      url: url, probeTimeoutMs: this.mode === ProxyMode.CHAINED ? 2400 : 1200, current: current,
+      probe: (name: string, endpoint: string, budget: number, pending: Set<() => void>): Promise<number> =>
+        this.probeDelay(name, endpoint, budget, false, pending),
+      publish: (rows: Array<ScheduledProbeResult>): void => {
+        if (!current()) { return; }
+        for (const row of rows) {
+          if (validLatency(row.delay)) { this.recordMeasuredDelay(row.name, row.delay); }
+        }
+        this.publish(this.state);
+      }
+    };
+    const rows: Array<ScheduledProbeResult> = await this.probeScheduler.runRound(names, options);
+    return rows.map((row: ScheduledProbeResult): RouteSample => ({ name: row.name, delay: row.delay, score: 0 }));
+  }
+
+  /** The successful screen is sample one; two more same-URL samples give a 2-of-3 verdict. */
+  private async confirmFastShortlist(seeds: Array<RouteSample>, names: Array<string>, url: string,
+    end: number, current: () => boolean): Promise<Array<RouteSample>> {
+    const samples: Map<string, Array<number>> = new Map<string, Array<number>>();
+    for (const name of names) {
+      const first: RouteSample | undefined = seeds.find((row: RouteSample): boolean => row.name === name);
+      samples.set(name, first !== undefined && validLatency(first.delay) ? [first.delay] : []);
+    }
+    for (let round = 0; round < 2; round++) {
+      const waiting: Array<string> = names.filter((name: string): boolean => (samples.get(name)?.length ?? 0) < 2);
+      if (waiting.length === 0 || !current() || Date.now() >= end) { break; }
+      const rows: Array<RouteSample> = await this.fastScreen(waiting, url, end, current);
+      if (!current()) { return []; }
+      for (const row of rows) {
+        const collected: Array<number> | undefined = samples.get(row.name);
+        if (collected !== undefined && validLatency(row.delay)) { collected.push(row.delay); }
+      }
+    }
+    const confirmed: Array<RouteSample> = [];
+    for (const name of names) {
+      const collected: Array<number> = samples.get(name) ?? [];
+      if (collected.length < 2) { continue; }
+      const median: number = freshMedian(collected);
+      const result: RouteSample = { name: name, delay: median, score: 0 };
+      confirmed.push(result);
+    }
+    return confirmed;
+  }
+
   private bestLiveSample(rows: Array<RouteSample>, active: string): RouteSample | null {
     const successes: Array<RouteSample> = rows.filter((row: RouteSample): boolean => validLatency(row.delay));
     const eligible: Array<RouteSample> = successes.filter((row: RouteSample): boolean =>
@@ -7886,12 +8031,16 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Compare same-URL samples before committing a verified route. Cached delays only seed probe order. */
   private async runAutoSelectInternal(initial: boolean, generation: number,
-    concurrency: number = fastBootRaceConfig(initial).concurrency,
-    probeTimeoutMs: number = fastBootRaceConfig(initial).probeTimeoutMs,
-    targetSuccesses: number = fastBootRaceConfig(initial).targetSuccesses,
-    graceAfterFirstMs: number = fastBootRaceConfig(initial).graceAfterFirstMs,
-    firstWaveSize: number = fastBootRaceConfig(initial).firstWaveSize,
-    totalBudgetMs: number = STARTUP_TOTAL_BUDGET_MS): Promise<boolean> {
+    concurrency: number = fastBootRaceConfig(initial, this.mode === ProxyMode.CHAINED).concurrency,
+    probeTimeoutMs: number = fastBootRaceConfig(initial, this.mode === ProxyMode.CHAINED).probeTimeoutMs,
+    targetSuccesses: number = fastBootRaceConfig(initial, this.mode === ProxyMode.CHAINED).targetSuccesses,
+    graceAfterFirstMs: number = fastBootRaceConfig(initial, this.mode === ProxyMode.CHAINED).graceAfterFirstMs,
+    firstWaveSize: number = fastBootRaceConfig(initial, this.mode === ProxyMode.CHAINED).firstWaveSize,
+    totalBudgetMs: number = initial ? STARTUP_TOTAL_BUDGET_MS : MANUAL_TOTAL_BUDGET_MS): Promise<boolean> {
+    const operationStartedAt: number = Date.now();
+    const wallBudget: number = initial && this.bootVerificationDeadlineAt > 0
+      ? Math.min(totalBudgetMs, Math.max(0, this.bootVerificationDeadlineAt - operationStartedAt)) : totalBudgetMs;
+    const proofDeadline: HandoffProofDeadline = new HandoffProofDeadline(operationStartedAt, wallBudget, wallBudget);
     if (this.state !== ProxyRuntimeState.RUNNING) {
       return false;
     }
@@ -7923,7 +8072,7 @@ export class ProxyManagerImpl implements IProxyManager {
         plan = this.bootPlanCache;
         this.bootPlanCache = null;
       } else {
-        plan = await this.buildAutoSelectPlan(undefined, current);
+        plan = await this.buildAutoSelectPlan(undefined, current, proofDeadline);
       }
       if (!current()) { return false; }
       if (plan.candidates.length === 0 || plan.targetGroup.length === 0) {
@@ -7967,15 +8116,9 @@ export class ProxyManagerImpl implements IProxyManager {
           preferredName = this.resolveFixedBootNode(plan);
           fixedBoot = preferredName.length > 0;
         }
-        if (preferredName.length > 0) {
-          preferredDelay = await this.probeDelay(preferredName, PRIMARY_PROBE_URL,
-            probeTimeoutMs);
-          if (!current()) { return false; }
-          if (!validLatency(preferredDelay)) {
-            this.stickyHealth.recordChainProbe(preferredName, preferredDelay);
-            this.recordMeasuredDelay(preferredName, preferredDelay);
-          }
-        }
+        // Preferences share the shortlist race; a dead remembered node
+        // cannot add a serial timeout ahead of the same wall deadline.
+
       }
       const probeStartedAt: number = Date.now();
       const active: string = initial ? '' : this.snapshot.activeNode;
@@ -7983,23 +8126,31 @@ export class ProxyManagerImpl implements IProxyManager {
       let bestDelay: number = preferredDelay;
       let probed: number = 1;
       if (!validLatency(preferredDelay)) {
-        const order: Array<string> = this.raceOrder(plan.candidates, active, initial);
+        const allOrdered: Array<string> = this.raceOrder(plan.candidates, active, initial);
+        const order: Array<string> = frontLoadAutoSelectCandidate(allOrdered, preferredName);
         const incumbent: string = order.indexOf(active) >= 0 ? active : '';
         if (active.length > 0 && incumbent.length === 0 && this.snapshot.verifiedExitReady) { return false; }
         const spent: HandoffProbeBatch | undefined = initial && this.snapshot.networkTransitionPending &&
           plan.exhaustedHandoff?.epoch === epoch && plan.exhaustedHandoff.networkId === id
           ? plan.exhaustedHandoff : undefined;
-        const end: number = (spent === undefined ? probeStartedAt : Math.min(probeStartedAt, spent.startedAt)) +
-          totalBudgetMs;
-        const primaryTargets: Array<string> = spent === undefined ? order :
-          order.filter((name: string): boolean => spent.names.indexOf(name) < 0);
+        const comparisonStartedAt: number = spent === undefined ? operationStartedAt
+          : Math.min(operationStartedAt, spent.startedAt);
+        const routeReserve: number = initial ? STARTUP_ROUTE_PROOF_RESERVE_MS : MANUAL_ROUTE_PROOF_RESERVE_MS;
+        const end: number = comparisonStartedAt + Math.max(0, wallBudget - routeReserve);
+        const shortlistSize: number = active.length > 0 ? MANUAL_WAVE_SIZE : 8;
+        const fastPath: boolean = !initial || !this.snapshot.networkTransitionPending;
+        const selectedTargets: Array<string> = fixedBoot ? [preferredName] :
+          (fastPath ? order.slice(0, shortlistSize) : order);
+        const primaryTargets: Array<string> = spent === undefined ? selectedTargets :
+          selectedTargets.filter((name: string): boolean => spent.names.indexOf(name) < 0);
         let best: RouteSample | null = null;
         let primaryWinner: RouteSample | null = null;
+        let shortlistRows: Array<RouteSample> = [];
+        let comparisonUrl: string = PRIMARY_PROBE_URL;
         probed = 0;
         for (const url of [PRIMARY_PROBE_URL, FALLBACK_PROBE_URL]) {
           if (url === PRIMARY_PROBE_URL && primaryTargets.length === 0) { continue; }
-          const targets: Array<string> = url === PRIMARY_PROBE_URL ? primaryTargets :
-            order.slice(0, Math.max(firstWaveSize, targetSuccesses));
+          const targets: Array<string> = url === PRIMARY_PROBE_URL ? primaryTargets : selectedTargets.slice();
           if (primaryWinner !== null && targets.indexOf(primaryWinner.name) < 0) {
             targets.push(primaryWinner.name);
           }
@@ -8007,16 +8158,27 @@ export class ProxyManagerImpl implements IProxyManager {
             this.probeDelay(name, url, Math.min(probeTimeoutMs, remaining), false);
           const workers: number = initial && this.snapshot.networkTransitionPending && !this.appForeground
             ? Math.min(concurrency, HIDDEN_HANDOFF_PROBES) : concurrency;
-          const rows: Array<RouteSample> = await compareProbeWindow(targets, workers, end - Date.now(),
+          const remainingWall: number = end - Date.now();
+          const phaseBudget: number = url === PRIMARY_PROBE_URL
+            ? Math.max(0, remainingWall - AUTO_SELECT_FALLBACK_RESERVE_MS) : remainingWall;
+          if (phaseBudget <= 0) { continue; }
+          const rows: Array<RouteSample> = fastPath ? await this.fastScreen(targets, url,
+            Math.min(end, Date.now() + phaseBudget, Date.now() + (this.mode === ProxyMode.CHAINED ? 2200 : 1200)), current) :
+            await compareProbeWindow(targets, workers, phaseBudget,
             initial ? Math.max(graceAfterFirstMs, PIPELINED_BG_VERIFY_HEADSTART_MS) : graceAfterFirstMs,
             incumbent, probe, current);
           if (!current()) { return false; }
           probed += rows.length;
+          shortlistRows = rows;
+          comparisonUrl = url;
           const activeRow: RouteSample | undefined = rows.find((row: RouteSample): boolean => row.name === incumbent);
-          if (incumbent.length > 0 && (activeRow === undefined || activeRow.delay === STICKY_PROBE_OFFLINE)) {
+          if (incumbent.length > 0 && activeRow !== undefined && activeRow.delay === STICKY_PROBE_OFFLINE) {
             return false;
           }
           best = this.bestLiveSample(rows, incumbent);
+          const preferred: RouteSample | undefined = rows.find((row: RouteSample): boolean =>
+            row.name === preferredName && validLatency(row.delay));
+          if (preferred !== undefined) { best = preferred; }
           // A target-specific outage is not proof that a healthy incumbent failed.
           // Compare both leaves on the alternate URL before allowing a downgrade.
           if (url === PRIMARY_PROBE_URL && activeRow !== undefined && !validLatency(activeRow.delay)) {
@@ -8032,23 +8194,41 @@ export class ProxyManagerImpl implements IProxyManager {
             if (spent !== undefined && best === null) { continue; }
             if (row.delay === STICKY_PROBE_OFFLINE || (best !== null && row.name === best.name)) { continue; }
             this.recordMeasuredDelay(row.name, row.delay);
-            this.stickyHealth.recordChainProbe(row.name, row.delay);
+            this.stickyHealth.recordScreenProbe(row.name, row.delay);
           }
-          if (best !== null || rows.length === 0 || rows.every((row: RouteSample): boolean =>
-            row.delay === STICKY_PROBE_OFFLINE)) { break; }
+          if (best !== null || (rows.length > 0 && rows.every((row: RouteSample): boolean =>
+            row.delay === STICKY_PROBE_OFFLINE))) { break; }
         }
         if (initial) {
           this.lastBootProbeWallMs += Date.now() - probeStartedAt;
           this.lastBootSlot0Hit = best !== null && best.name === order[0];
         }
         if (best === null) { return false; }
+        if (fastPath) {
+          const rankedShortlist: Array<RouteSample> = rankLiveRoutes(shortlistRows, incumbent);
+          const preferredFirst: Array<RouteSample> = preferredName.length > 0
+            ? rankedShortlist.filter((row: RouteSample): boolean => row.name === preferredName).concat(
+              rankedShortlist.filter((row: RouteSample): boolean => row.name !== preferredName)) : rankedShortlist;
+          const confirmNames: Array<string> = preferredFirst.slice(0, 2).map((row: RouteSample): string => row.name);
+          if (confirmNames.length === 0) { return false; }
+          const confirmed: Array<RouteSample> = await this.confirmFastShortlist(shortlistRows,
+            confirmNames, comparisonUrl, end, current);
+          if (!current()) { return false; }
+          const confirmedPreferred: RouteSample | undefined = confirmed.find((row: RouteSample): boolean =>
+            row.name === preferredName && validLatency(row.delay));
+          const confirmedBest: RouteSample | null = confirmedPreferred !== undefined ? confirmedPreferred :
+            this.bestLiveSample(confirmed, incumbent);
+          if (confirmedBest === null) { return false; }
+          best = confirmedBest;
+        }
         bestName = best.name;
         bestDelay = best.delay;
       } else {
         this.logInfo(fixedBoot ? 'auto-select startup keeps the fixed node' : 'startup honours the pending node');
       }
       if (!current() || !validLatency(bestDelay) || bestName.length === 0) { return false; }
-      const proof: number = await this.selectVerifiedRoute(plan.targetGroup, bestName, generation, epoch, id);
+      const proof: number = await this.selectVerifiedRoute(plan.targetGroup, bestName, generation, epoch, id,
+        probeTimeoutMs, proofDeadline);
       if (!current() || proof <= 0) { return false; }
       this.stickyHealth.observeActive(bestName, this.tierForName(bestName));
       this.stickyHealth.recordChainProbe(bestName, bestDelay);
@@ -8070,27 +8250,12 @@ export class ProxyManagerImpl implements IProxyManager {
       this.publish(ProxyRuntimeState.RUNNING, true);
       this.persistStickyState(true);
       if (this.mode === ProxyMode.CHAINED) {
-        if (initial) {
-          // Fire-and-forget, generation/state guarded inside.
-          this.fillAttributionAsync(bestName, frontName, bestDelay, probeTimeoutMs,
-            generation).catch((err: Object): void => {
-            this.logWarn('async hop attribution failed: ' + this.errText(err));
-          });
-        } else {
-          // Manual 自动选优 keeps the awaited attribution so the result is
-          // visible by the time the tap resolves.
-          const frontDelay: number = await this.probeDelay(frontName, PRIMARY_PROBE_URL,
-            probeTimeoutMs, false);
-          if (!current() || this.snapshot.activeNode !== bestName) { return false; }
-          this.snapshot.attribution.chainDelayMs = bestDelay > 0 ? bestDelay : 0;
-          this.snapshot.attribution.frontDelayMs = frontDelay > 0 ? frontDelay : 0;
-          this.snapshot.attribution.overheadMs = frontDelay > 0 && bestDelay > 0
-            ? Math.max(0, bestDelay - frontDelay) : 0;
-          this.snapshot.attribution.status = frontDelay > 0
-            ? HopAttributionStatus.OK : HopAttributionStatus.TRANSIENT;
-          this.snapshot.attribution.checkedAt = Date.now();
-          this.publish(ProxyRuntimeState.RUNNING, true);
-        }
+        // Attribution is telemetry after the committed route. It cannot extend
+        // either the cold-boot or manual 7.5s route-selection deadline.
+        this.fillAttributionAsync(bestName, frontName, bestDelay, 2400,
+          generation).catch((err: Object): void => {
+          this.logWarn('async hop attribution failed: ' + this.errText(err));
+        });
       }
       return true;
     } catch (err) {
@@ -8336,17 +8501,19 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.poolTasksStopped) {
       return;
     }
-    if (this.stickyTimerId !== -1) {
-      clearTimeout(this.stickyTimerId);
-      this.stickyTimerId = -1;
-    }
-    const delay: number = Math.max(1000, Math.round(delayMs));
+    const delay: number = Math.max(0, Math.round(delayMs));
     this.stickyHeartbeatDueAt = Date.now() + delay;
-    this.stickyTimerId = setTimeout((): void => {
+    this.stickyTimerId = this.heartbeatScheduler.schedule(delay, this.stickyHeartbeatGeneration, this.networkHandoffEpoch,
+      (generation: number, epoch: number): boolean => generation === this.stickyHeartbeatGeneration &&
+        epoch === this.networkHandoffEpoch && this.stickyHeartbeatActive && !this.poolTasksStopped,
+      (): Promise<void> => {
       this.stickyTimerId = -1;
       this.stickyHeartbeatDueAt = 0;
-      this.runStickyHeartbeatCycle();
-    }, delay);
+      return this.runStickyHeartbeatCycle();
+    }, (timerId: number, dueAt: number): void => {
+      this.stickyTimerId = timerId;
+      this.stickyHeartbeatDueAt = dueAt;
+    });
   }
 
   /**
@@ -8354,9 +8521,9 @@ export class ProxyManagerImpl implements IProxyManager {
    * fresh fail streak asks for (10 s burst after a failure, normal cadence
    * as soon as the active recovers).
    */
-  private runStickyHeartbeatCycle(): void {
+  private runStickyHeartbeatCycle(): Promise<void> {
     const generation: number = this.stickyHeartbeatGeneration;
-    this.stickyTick().then((): void => {
+    return this.stickyTick().then((): void => {
       if (generation === this.stickyHeartbeatGeneration) { this.rescheduleStickyHeartbeat(); }
     }).catch((err: Object): void => {
       this.logWarn('sticky heartbeat failed: ' + this.errText(err));
@@ -8372,6 +8539,7 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     const streak: number = this.stickyHealth.getActiveFailRounds();
     const online: boolean = !this.stickyHealth.isNetworkOffline();
+    if (this.pendingReloadRecovery && online) { this.scheduleStickyHeartbeat(5000); return; }
     this.scheduleStickyHeartbeat(
       computeStickyRescheduleDelayMs(this.normalHeartbeatIntervalSec(), streak, online));
   }
@@ -8389,6 +8557,7 @@ export class ProxyManagerImpl implements IProxyManager {
   /** Stop the heartbeat, cancelling any pending timeout (no leaks). */
   private stopStickyHeartbeat(): void {
     this.stickyHeartbeatGeneration++;
+    this.heartbeatScheduler.stop();
     this.stickyHeartbeatActive = false;
     this.stickyHeartbeatDueAt = 0;
     if (this.stickyTimerId !== -1) {
@@ -8419,6 +8588,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (foreground) { ProxyLatencyTelemetry.resume(); }
     if (foreground) { this.expediteHandoff?.(); }
     if (!foreground) {
+      this.probeScheduler.cancelBackgroundReserves();
       this.foregroundCatchupPending = false;
       this.manualProgress.flush();
       this.clearPostBootPoolReplenish();
@@ -8433,6 +8603,10 @@ export class ProxyManagerImpl implements IProxyManager {
       this.schedulePendingLifecycleDrain();
     }
     if (!this.stickyHeartbeatActive) {
+      return;
+    }
+    if (foreground && !this.stickyTickRunning && !this.heartbeatScheduler.isRunning()) {
+      this.scheduleStickyHeartbeat(0);
       return;
     }
     if (this.stickyTimerId === -1) {
@@ -8476,6 +8650,21 @@ export class ProxyManagerImpl implements IProxyManager {
       !this.snapshot.networkTransitionPending && !this.selectionLocked() && !this.autoSelecting;
     try {
       if (!current() || this.isPoolMaintenanceRunning() || this.probeAdmissionRunning) {
+        return;
+      }
+      if (this.pendingReloadRecovery && !this.snapshot.verifiedExitReady) {
+        const deadline: HandoffProofDeadline = new HandoffProofDeadline(Date.now(), 7500, 7500);
+        const old: string = this.snapshot.activeNode;
+        const group: string = this.stickyTargetGroup || this.snapshot.activeGroup;
+        const applied: boolean = await this.applyKernelConfig(this.filesDir + ACTIVE_CONFIG_FILENAME, deadline);
+        if (!current() || !applied) { return; }
+        const proof: number = await this.selectVerifiedRoute(group, old, generation, epoch,
+          NetworkWatcher.currentNetId(), 3500, deadline);
+        if (proof > 0 && current()) {
+          this.pendingReloadRecovery = false;
+          this.snapshot.verifiedExitReady = true;
+          this.publish(ProxyRuntimeState.RUNNING, true);
+        }
         return;
       }
       // P1-PROXY-4: re-read the LIVE leaf before probing. A manual tap, a
@@ -8570,25 +8759,31 @@ export class ProxyManagerImpl implements IProxyManager {
       // A healthy dual-URL heartbeat already proved the incumbent this tick.
       if (row.name === active && !validLatency(row.delay)) { continue; }
       this.recordMeasuredDelay(row.name, row.delay);
-      if (row.name === active) { baseline = row.delay; }
-      else { this.stickyHealth.recordChainProbe(row.name, row.delay); }
+      if (row.name === active) { baseline = row.delay; this.stickyHealth.recordScreenProbe(active, row.delay); }
+      else { this.stickyHealth.recordScreenProbe(row.name, row.delay); }
     }
     if (!validLatency(baseline)) { return false; }
     this.updateActiveSnapshot(active, baseline);
     this.publish(this.state);
-    const qualifies = (row: RouteSample): boolean => this.stickyHealth.canUpgrade(active, baseline, row,
-      this.tierForName(active) === PoolTier.FAR && this.tierForName(row.name) === PoolTier.NEAR);
-    const candidates: Array<string> = rows.filter(qualifies).map((row: RouteSample): string => row.name);
-    const verified: Array<RouteSample> = await this.stickyHealth.compareVerified(candidates, probe, current,
-      policy.probeMaxBudgetMs, MANUAL_GRACE_AFTER_FIRST_MS);
-    if (!current()) { return false; }
-    for (const row of verified) { this.recordMeasuredDelay(row.name, row.delay); }
-    for (const row of verified) {
-      if (!qualifies(row)) { continue; }
-      if (await this.stickySwitch(row.name, this.tierForName(row.name), 'latency upgrade')) { return true; }
-      if (!current()) { return false; }
+    for (const row of rows) {
+      if (row.name === active) { continue; }
+      const promotion: boolean = this.tierForName(active) === PoolTier.FAR &&
+        this.tierForName(row.name) === PoolTier.NEAR;
+      const reason: string = this.stickyHealth.candidateUpgradeRejectionReason(active, baseline, row, promotion);
+      if (reason.length > 0) {
+        this.logInfo('auto-switch candidate rejected node=' + row.name + ' reason=' + reason);
+        ProxyDiagnostics.record('auto_switch_reject', true, 0, row.delay, reason);
+      }
     }
-    return false;
+    // The formerly dormant sticky promotion/proactive evaluator now owns
+    // healthy candidate selection. stickySwitch owns the same-URL paired
+    // confirmation and final threshold gate, so no second engine can drift.
+    const decision: StickyTickDecision = await this.stickyHealth.evaluateProactiveOrPromote(probe,
+      (name: string, tier: PoolTier, reason: string): Promise<boolean> =>
+        current() ? this.stickySwitch(name, tier, reason) : Promise.resolve(false), true);
+    if (!current() && !decision.switched) { return false; }
+    this.applyStickyDecision(decision);
+    return decision.switched;
   }
 
   private async stickySwitch(nodeName: string, tier: PoolTier, reason: string): Promise<boolean> {
@@ -8612,34 +8807,50 @@ export class ProxyManagerImpl implements IProxyManager {
     const current = (): boolean => this.routeCurrent(generation, epoch, id) && revision === this.selectionRevision &&
       this.snapshot.activeNode === previous && tap === this.manualSelectionRevision &&
       !this.busy && !this.autoSelecting && !this.snapshot.networkTransitionPending;
-    let fresh: number = await this.probeDelay(nodeName, PRIMARY_PROBE_URL, PROBE_TIMEOUT_MS, false);
-    if (!validLatency(fresh) || !current()) { return false; }
-    this.recordMeasuredDelay(nodeName, fresh);
+    const proofDeadline: HandoffProofDeadline = new HandoffProofDeadline(Date.now(), 7500, 7500);
+    const shadowEnd: number = Date.now() + 5000;
+    const probePair = (name: string, url: string, remaining: number): Promise<number> =>
+      this.probeDelay(name, url, Math.min(2400, remaining), false);
+    let fresh: number = -1;
     if (!emergency && previous.length > 0) {
-      let baseline: number = await this.probeDelay(previous, PRIMARY_PROBE_URL, PROBE_TIMEOUT_MS, false);
-      if (!current() || baseline === STICKY_PROBE_OFFLINE) { return false; }
-      if (!validLatency(baseline) && manual) {
-        baseline = await this.probeDelay(previous, FALLBACK_PROBE_URL, PROBE_TIMEOUT_MS, false);
-        if (!current() || baseline === STICKY_PROBE_OFFLINE) { return false; }
-        if (validLatency(baseline)) {
-          fresh = await this.probeDelay(nodeName, FALLBACK_PROBE_URL, PROBE_TIMEOUT_MS, false);
-          if (!current() || !validLatency(fresh)) { return false; }
-          this.recordMeasuredDelay(nodeName, fresh);
-        }
+      const confirmed: FreshUpgradeConfirmation | null = await confirmFreshUpgrade(previous, nodeName,
+        [PRIMARY_PROBE_URL, FALLBACK_PROBE_URL], manual ? 5 : this.autoSwitchGainMs, epoch,
+        shadowEnd, probePair, current);
+      if (confirmed === null || !current()) {
+        this.logInfo('auto-switch candidate rejected reason=samples/url/epoch node=' + nodeName);
+        return false;
       }
-      if (validLatency(baseline)) {
-        this.recordMeasuredDelay(previous, baseline);
-        this.updateActiveSnapshot(previous, baseline);
-        const promotion: boolean = this.tierForName(previous) === PoolTier.FAR && tier === PoolTier.NEAR;
-        const sample: RouteSample = { name: nodeName, delay: fresh, score: 0 };
-        if (fresh >= baseline || (!manual && !this.stickyHealth.canUpgrade(previous, baseline, sample, promotion))) {
-          this.publish(this.state);
-          return false;
-        }
-      } else if (!manual) { return false; }
+      fresh = confirmed.candidateMedianMs;
+      const baseline: number = confirmed.activeMedianMs;
+      const promotion: boolean = this.tierForName(previous) === PoolTier.FAR && tier === PoolTier.NEAR;
+      // Both medians belong to this same-URL, same-epoch, <=30s cohort.
+      // A failed screening pass never feeds this confirmation history.
+      for (let i = 0; i < confirmed.successes; i++) {
+        this.stickyHealth.recordChainProbe(previous, baseline);
+        this.stickyHealth.recordChainProbe(nodeName, fresh);
+      }
+      const sample: RouteSample = { name: nodeName, delay: fresh, score: 0 };
+      if (confirmed.gainConfirmations < 2 || (!manual &&
+        !this.stickyHealth.canUpgrade(previous, baseline, sample, promotion))) {
+        const rejection: string = this.stickyHealth.candidateUpgradeRejectionReason(previous, baseline, sample, promotion);
+        this.logInfo('auto-switch candidate rejected reason=' + rejection + ' gain=' +
+          (baseline - fresh).toString() + ' minGain=' + this.autoSwitchGainMs.toString());
+        return false;
+      }
+      this.recordMeasuredDelay(previous, baseline);
+      this.updateActiveSnapshot(previous, baseline);
+    } else {
+      fresh = await probePair(nodeName, PRIMARY_PROBE_URL, Math.min(2400, shadowEnd - Date.now()));
+      if (!current()) { return false; }
+      if (!validLatency(fresh) && fresh !== STICKY_PROBE_OFFLINE) {
+        const left: number = shadowEnd - Date.now();
+        if (left > 0) { fresh = await probePair(nodeName, FALLBACK_PROBE_URL, left); }
+      }
+      if (!validLatency(fresh) || !current()) { return false; }
     }
+    this.recordMeasuredDelay(nodeName, fresh);
     if (!manual && !this.stickyHealth.isAutoSwitchEnabled()) { return false; }
-    const delay: number = await this.selectVerifiedRoute(group, nodeName, generation, epoch, id);
+    const delay: number = await this.selectVerifiedRoute(group, nodeName, generation, epoch, id, 2400, proofDeadline);
     if (delay <= 0 || !this.routeCurrent(generation, epoch, id) ||
       tap !== this.manualSelectionRevision || this.busy) { return false; }
     if (!emergency) {
@@ -8660,17 +8871,19 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
-   * Close ONLY the connections whose chain includes the dead proxy. Falls back
-   * to a full `/connections` flush when the connection list cannot be read.
+   * Close only IDs whose chain includes the confirmed dead proxy. An unreadable
+   * list never authorizes a global flush or affects unrelated SSE/WS tunnels.
    */
   private async closeConnectionsForDeadProxy(deadName: string): Promise<void> {
     if (deadName.length === 0) {
-      await this.control('/connections', http.RequestMethod.DELETE);
+      this.logWarn('dead connection cleanup skipped: missing dead node name');
       return;
     }
-    const result: ControlResult = await this.control('/connections', http.RequestMethod.GET);
+    const cleanupDeadline: HandoffProofDeadline = new HandoffProofDeadline(Date.now(), 2000, 2000);
+    const result: ControlResult = await this.control('/connections', http.RequestMethod.GET,
+      '', false, 1500, undefined, cleanupDeadline);
     if (!result.ok || result.body.length === 0) {
-      await this.control('/connections', http.RequestMethod.DELETE);
+      this.logWarn('dead connection cleanup unavailable; preserved all connections');
       return;
     }
     const ids: Array<string> = ProxyManagerImpl.deadProxyConnectionIds(result.body, deadName);
@@ -8678,7 +8891,9 @@ export class ProxyManagerImpl implements IProxyManager {
       return;
     }
     for (let i = 0; i < ids.length; i++) {
-      await this.control('/connections/' + ids[i], http.RequestMethod.DELETE);
+      if (cleanupDeadline.remainingMs() <= 0) { break; }
+      await this.control('/connections/' + encodeURIComponent(ids[i]), http.RequestMethod.DELETE,
+        '', false, 1000, undefined, cleanupDeadline);
     }
     this.logInfo('closed ' + ids.length.toString() + ' dead connections for ' + deadName);
   }
@@ -8710,7 +8925,7 @@ export class ProxyManagerImpl implements IProxyManager {
         }
       }
     } catch (err) {
-      // Non-JSON body: caller falls back to a full flush.
+      // Non-JSON body: preserve unrelated connections and let dead flows expire.
     }
     return ids;
   }
@@ -8941,15 +9156,22 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /** `PUT /configs?force=false` with `{ path }` — zero-disconnect reload. */
-  private async applyKernelConfig(path: string): Promise<boolean> {
+  private async applyKernelConfig(path: string, deadline?: HandoffProofDeadline): Promise<boolean> {
     const result: ControlResult = await this.control('/configs?force=false', http.RequestMethod.PUT,
-      JSON.stringify({ path: path }));
+      JSON.stringify({ path: path }), false, undefined, undefined, deadline);
     this.lastApplyKernelStatusCode = result.statusCode !== undefined ? result.statusCode : 0;
     return result.ok;
   }
 
+  private rejectHotReload(reason: string): boolean {
+    this.lastHotReloadRejectReason = reason;
+    ProxyDiagnostics.record('hot_reload_not_committed', true, 0, 0, reason);
+    return false;
+  }
+
   private async hotReloadConfig(cfg: ActiveConfigResult, background: boolean = false): Promise<boolean> {
     const startedAt: number = Date.now();
+    this.lastHotReloadRejectReason = '';
     if (!this.hotReloadSupported) {
       if (background && startedAt < this.hotReloadCooldownUntil) {
         return false;
@@ -8957,9 +9179,11 @@ export class ProxyManagerImpl implements IProxyManager {
       this.hotReloadCooldownUntil = startedAt + HOT_RELOAD_FAILURE_COOLDOWN_MS;
       ProxyDiagnostics.record('hot_reload_unsupported', true, 405, 0,
         background ? 'bg_skip' : 'fg_skip');
+      this.lastHotReloadRejectReason = 'unsupported';
       return false;
     }
     if (background && startedAt < this.hotReloadCooldownUntil) {
+      this.lastHotReloadRejectReason = 'cooldown';
       ProxyDiagnostics.record('hot_reload_cooldown_skip', true, 0, 0, 'cooldown');
       return false;
     }
@@ -8972,12 +9196,17 @@ export class ProxyManagerImpl implements IProxyManager {
     const candidate: string = active + '.candidate';
     const snap: ProxySettingsSnapshot | undefined = cfg.candidateSettings;
     const nodes: Array<ProxyNode> | undefined = cfg.candidateNodes;
-    if (!this.routeCurrent(generation, epoch, id) || this.routeWriting || this.snapshot.networkTransitionPending ||
-      !this.snapshot.verifiedExitReady || !old || !group || !snap || !nodes || !cfg.candidateYaml ||
-      cfg.exitGroup !== this.snapshot.activeGroup || cfg.controllerPort !== this.snapshot.controllerPort ||
-      cfg.mixedPort !== this.snapshot.mixedPort || cfg.candidateRevision !== this.selectionRevision) { return false; }
+    if (!this.routeCurrent(generation, epoch, id) || this.snapshot.networkTransitionPending) {
+      return this.rejectHotReload('networkEpoch');
+    }
+    if (this.routeWriting) { return this.rejectHotReload('routeBusy'); }
+    if (!this.snapshot.verifiedExitReady || !old || !group) { return this.rejectHotReload('notVerified'); }
+    if (!snap || !nodes || !cfg.candidateYaml) { return this.rejectHotReload('candidateMissing'); }
+    if (cfg.exitGroup !== this.snapshot.activeGroup || cfg.controllerPort !== this.snapshot.controllerPort ||
+      cfg.mixedPort !== this.snapshot.mixedPort) { return this.rejectHotReload('ingressChanged'); }
+    if (cfg.candidateRevision !== this.selectionRevision) { return this.rejectHotReload('commitRevision'); }
+    const proofDeadline: HandoffProofDeadline = new HandoffProofDeadline(startedAt, 7500, 7500);
     this.routeWriting = true;
-    this.selectionRevision++;
     ProxyDiagnostics.record('hot_reload_start', true, 0, 0, background ? 'bg' : 'fg');
     let submitted: boolean = false;
     let committed: boolean = false;
@@ -8990,17 +9219,20 @@ export class ProxyManagerImpl implements IProxyManager {
       this.publish(this.state);
       submitted = true;
       this.lastApplyKernelStatusCode = 0;
-      const applied: boolean = await this.applyKernelConfig(candidate);
+      const applied: boolean = await this.applyKernelConfig(candidate, proofDeadline);
       if (!applied) {
         if (this.lastApplyKernelStatusCode === 405 || this.lastApplyKernelStatusCode === 501) {
           this.hotReloadSupported = false;
           reloadUnsupportedCode = this.lastApplyKernelStatusCode;
         }
-        return false;
+        const permanent: boolean = this.lastApplyKernelStatusCode >= 400 && this.lastApplyKernelStatusCode < 500;
+        this.hotReloadCooldownUntil = Date.now() + (permanent
+          ? HOT_RELOAD_FAILURE_COOLDOWN_MS : HOT_RELOAD_TRANSIENT_COOLDOWN_MS);
+        return this.rejectHotReload(permanent ? 'configRejected' : 'reloadTransient');
       }
       if (!this.routeCurrent(generation, epoch, id)) { return false; }
-      const membership: GroupMembersFetchResult = await this.fetchGroupMembersDetailed(group);
-      if (!membership.ok || !this.routeCurrent(generation, epoch, id)) { return false; }
+      const membership: GroupMembersFetchResult = await this.fetchGroupMembersDetailed(group, undefined, proofDeadline);
+      if (!membership.ok || !this.routeCurrent(generation, epoch, id)) { return this.rejectHotReload('membership'); }
       let leaf: string = old;
       let leafDelay: number = this.snapshot.activeDelayMs;
       if (membership.members.indexOf(old) < 0) {
@@ -9016,10 +9248,12 @@ export class ProxyManagerImpl implements IProxyManager {
         leafDelay = best.delay;
       }
       if (leaf.length === 0) { return false; }
-      const proof: number = await this.writeRoute(group, leaf, generation, epoch, id);
-      if (proof <= 0 || !this.routeCurrent(generation, epoch, id)) { return false; }
+      const proof: number = await this.writeRoute(group, leaf, generation, epoch, id,
+        STARTUP_PROBE_TIMEOUT_MS, proofDeadline);
+      if (proof <= 0 || !this.routeCurrent(generation, epoch, id)) { return this.rejectHotReload('proofTimeout'); }
       fileIo.renameSync(candidate, active);
       committed = true;
+      this.selectionRevision++;
       this.configRevision++;
       this.applyChainPolicy(snap.chainAdvanced);
       this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec,
@@ -9033,6 +9267,7 @@ export class ProxyManagerImpl implements IProxyManager {
       this.updateActiveSnapshot(leaf, leafDelay);
       this.stickyHealth.observeActive(leaf, this.tierForName(leaf));
       this.snapshot.verifiedExitReady = true;
+      this.pendingReloadRecovery = false;
       this.clearSelectionErrors();
       this.hotReloadCooldownUntil = 0;
       if (leaf !== old) { this.bumpPipelinedRouteSwitchTick(); }
@@ -9048,7 +9283,8 @@ export class ProxyManagerImpl implements IProxyManager {
         // A timeout does not tell us which file the kernel is using. Reapply the
         // last committed file and prove its complete route before resuming.
         if (submitted && !committed && generation === this.lifecycleGeneration && !this.poolTasksStopped) {
-          this.hotReloadCooldownUntil = Date.now() + HOT_RELOAD_FAILURE_COOLDOWN_MS;
+          this.hotReloadCooldownUntil = Math.max(this.hotReloadCooldownUntil,
+            Date.now() + HOT_RELOAD_TRANSIENT_COOLDOWN_MS);
           // HTTP 405/501 means embedded mihomo rejected PUT /configs before
           // touching the active config; skip futile rollback PUT retries and
           // prove the untouched route directly so a live proxy is never killed.
@@ -9060,22 +9296,27 @@ export class ProxyManagerImpl implements IProxyManager {
               if (!this.routeCurrent(generation, epoch, id)) { break; }
             }
             if (!restored) {
-              try { restored = await this.applyKernelConfig(active); } catch (err) { restored = false; }
+              try { restored = await this.applyKernelConfig(active, proofDeadline); } catch (err) { restored = false; }
             }
             if (generation !== this.lifecycleGeneration || this.poolTasksStopped) { break; }
             if (!restored) {
               if (attempt === 2 || !this.routeCurrent(generation, epoch, id)) {
                 ProxyDiagnostics.record('hot_reload_fail', false, attempt + 1, Date.now() - startedAt, 'rollback_put');
-                this.fail('无法确认代理配置，请重试');
+                this.snapshot.verifiedExitReady = false;
+                this.pendingReloadRecovery = true;
+                ProxyDiagnostics.record('hot_reload_fail', false, attempt + 1, Date.now() - startedAt, 'rollback_put_blocked');
+                this.logWarn('hot reload rollback could not be proven; ingress remains blocked');
                 break;
               }
               continue;
             }
             if (!this.routeCurrent(generation, epoch, id)) { break; }
-            const proof: number = await this.writeRoute(group, old, generation, epoch, id);
+            const proof: number = await this.writeRoute(group, old, generation, epoch, id,
+              STARTUP_PROBE_TIMEOUT_MS, proofDeadline);
             if (!this.routeCurrent(generation, epoch, id)) { break; }
             if (proof > 0) {
               this.snapshot.verifiedExitReady = true;
+              this.pendingReloadRecovery = false;
               this.updateActiveSnapshot(old, this.snapshot.activeDelayMs);
               if (reloadUnsupportedCode > 0) {
                 ProxyDiagnostics.record('hot_reload_unsupported', true, reloadUnsupportedCode,
@@ -9088,7 +9329,10 @@ export class ProxyManagerImpl implements IProxyManager {
             }
             if (attempt === 2) {
               ProxyDiagnostics.record('hot_reload_fail', false, attempt + 1, Date.now() - startedAt, 'rollback_proof');
-              this.fail('原代理出口复验失败，请重试');
+              this.snapshot.verifiedExitReady = false;
+              this.pendingReloadRecovery = true;
+              ProxyDiagnostics.record('hot_reload_fail', false, attempt + 1, Date.now() - startedAt, 'rollback_proof_blocked');
+              this.logWarn('hot reload rollback route proof failed; ingress remains blocked');
             }
           }
         }
@@ -9230,8 +9474,8 @@ export class ProxyManagerImpl implements IProxyManager {
     if (!current()) { return; }
     for (const outcome of outcomes) {
       this.recordMeasuredDelay(outcome.name, outcome.delay);
-      if (this.mode === ProxyMode.CHAINED) { this.stickyHealth.recordChainProbe(outcome.name, outcome.delay); }
-      else { this.stickyHealth.recordProbe(outcome.name, outcome.delay); }
+      if (this.mode === ProxyMode.CHAINED) { this.stickyHealth.recordScreenProbe(outcome.name, outcome.delay); }
+      else { this.stickyHealth.recordScreenProbe(outcome.name, outcome.delay); }
     }
     this.persistValidatedPool();
     this.publish(this.state);

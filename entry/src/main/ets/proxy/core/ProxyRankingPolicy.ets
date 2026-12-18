@@ -5,10 +5,12 @@ import {
   StickyHealthController, StickyPersistedState, StickyPersistedTimestamp, StickyProbeFn, StickySwitchFn,
   StickyTickDecision
 } from '../chain/StickyHealthController';
-import { DEFAULT_AUTO_GAIN_MS, clampAutoGainMs } from './ProxySettings';
+import { DEFAULT_AUTO_GAIN_MS } from './ProxySettings';
+import { autoSwitchGainEligible } from './AutoSwitchPolicy';
 
 const FAILOVER_COMPARE_MS: number = 500;
 const FAILOVER_COMMIT_MARGIN_MS: number = 100;
+const AUTO_SWITCH_MIN_DWELL_SEC: number = 60;
 
 export interface RouteSample {
   name: string;
@@ -58,11 +60,9 @@ export async function compareProbeWindow(names: Array<string>, concurrency: numb
   current: () => boolean, compareBy: number = 0): Promise<Array<RouteSample>> {
   const rows: Array<RouteSample> = [];
   if (names.length === 0 || budgetMs <= 0) { return rows; }
-  let end: number = Date.now() + budgetMs;
+  const end: number = Date.now() + budgetMs;
   let cursor: number = 0;
   let closed: boolean = false;
-  let compared: boolean = incumbent.length === 0;
-  let success: boolean = false;
   let deadline: number = -1;
   let grace: number = -1;
   const window: Promise<void> = new Promise<void>((resolve: () => void, reject: (err: Error) => void): void => {
@@ -76,16 +76,12 @@ export async function compareProbeWindow(names: Array<string>, concurrency: numb
         try { delay = await probe(name, remaining); } catch (err) { delay = STICKY_PROBE_OFFLINE; }
         if (closed || Date.now() >= end || !current()) { return; }
         rows.push({ name: name, delay: delay, score: 0 });
-        if (name === incumbent) { compared = true; }
-        if (validLatency(delay)) { success = true; }
-        if (success && compared && grace < 0 && graceMs > 0) {
-          // During handoff the primary already ran in parallel. Preserve the
-          // full window for early results. A late reserve still gets 100 ms
-          // for close competitors, without adding a fresh 350 ms stall.
-          const now: number = Date.now();
-          const graceBudget: number = compareBy > 0 ? Math.min(graceMs, Math.max(100, compareBy - now)) : graceMs;
-          end = Math.min(end, now + graceBudget);
-          grace = setTimeout(resolve, graceBudget);
+        // Only the bearer-handoff caller may shorten its parallel reserve
+        // after an already-running route proof. Healthy patrols retain the
+        // complete dial window, including 1.6-2.2s two-hop candidates.
+        if (compareBy > 0 && graceMs > 0 && grace < 0 && validLatency(delay)) {
+          const remainingGrace: number = Math.min(graceMs, Math.max(100, compareBy - Date.now()));
+          grace = setTimeout(resolve, remainingGrace);
         }
       }
     };
@@ -125,10 +121,8 @@ export function upgradeAllowed(active: number, candidate: number, elapsed: numbe
   if (!validLatency(active) || !validLatency(candidate) || candidate >= active) { return false; }
   const gain: number = active - candidate;
   const policy = DEFAULT_MOBILE_STICKY_POLICY;
-  if (gain < clampAutoGainMs(minGainMs)) { return false; }
-  const gate: number = promotion ? policy.emergencyMinGapSec :
-    (dramaticGain(active, candidate) ? Math.min(cooldown, DRAMATIC_UPGRADE_MAX_COOLDOWN_SEC) : cooldown);
-  return elapsed >= Math.max(policy.emergencyMinGapSec, gate);
+  if (!autoSwitchGainEligible(active, candidate, minGainMs)) { return false; }
+  return elapsed >= Math.max(AUTO_SWITCH_MIN_DWELL_SEC, policy.emergencyMinGapSec, cooldown);
 }
 
 /**
@@ -139,11 +133,6 @@ export function upgradeAllowed(active: number, candidate: number, elapsed: numbe
  */
 export class LatencyHealthController extends StickyHealthController {
   private changedAt: number = Date.now();
-  private minGainMs: number = DEFAULT_AUTO_GAIN_MS;
-
-  setUpgradeThreshold(minGainMs: number): void {
-    this.minGainMs = clampAutoGainMs(minGainMs);
-  }
   private readonly held: Map<string, number> = new Map<string, number>();
   private emergency: boolean = false;
   private compared: boolean = false;
@@ -181,7 +170,15 @@ export class LatencyHealthController extends StickyHealthController {
   }
 
   isAbandoned(name: string): boolean {
-    return (this.held.get(name) ?? 0) > Date.now() || super.isAbandoned(name);
+    const held: boolean = (this.held.get(name) ?? 0) > Date.now() || super.isAbandoned(name);
+    if (!held) { return false; }
+    // A proven dramatic recovery may re-enter comparison after the configured
+    // dwell/cooldown. A dead/quarantined route is never covered by this grace.
+    const active: string = this.getActiveNode();
+    if (this.elapsedSeconds() >= Math.max(60, this.getProactiveCooldownSec()) &&
+      !this.isQuarantined(name) && !this.isBackedOff(name) && active.length > 0 &&
+      this.isDramaticUpgrade(active, name)) { return false; }
+    return true;
   }
 
   /** Persist proactive holds in the existing quarantine-free abandonment list. */
@@ -204,32 +201,43 @@ export class LatencyHealthController extends StickyHealthController {
       return false;
     }
     if (this.isBackedOff(name)) { return false; }
-    const stats: NodeHealthStats | null = this.computeStats(name);
-    return stats === null || stats.ewmaFail <= DEFAULT_MOBILE_STICKY_POLICY.viableMaxEwmaFail;
+    const stats: NodeHealthStats | null = this.computeStats(name, 30);
+    return stats === null || this.proactiveSuccessEligible(stats) ||
+      stats.ewmaFail <= DEFAULT_MOBILE_STICKY_POLICY.viableMaxEwmaFail;
   }
 
   canUpgrade(active: string, baseline: number, row: RouteSample, promotion: boolean): boolean {
-    if (active === row.name || !this.eligible(row.name) ||
-      !upgradeAllowed(baseline, row.delay, this.elapsedSeconds(), this.getProactiveCooldownSec(), promotion, this.minGainMs)) {
-      return false;
+    if (this.candidateUpgradeRejectionReason(active, baseline, row, promotion).length > 0) { return false; }
+    return true;
+  }
+
+  candidateUpgradeRejectionReason(active: string, baseline: number, row: RouteSample,
+    promotion: boolean): string {
+    const reasons: Array<string> = [];
+    if (active === row.name) { reasons.push('active'); }
+    if (!this.eligible(row.name)) { reasons.push('notCommitted'); }
+    if (!validLatency(baseline) || !validLatency(row.delay)) { reasons.push('samples'); }
+    if (validLatency(baseline) && validLatency(row.delay) &&
+      !autoSwitchGainEligible(baseline, row.delay, this.configuredMinGainMs)) { reasons.push('gain/minGain'); }
+    const stats: NodeHealthStats | null = this.computeStats(row.name, 30);
+    const incumbent: NodeHealthStats | null = this.computeStats(active, 30);
+    if (incumbent === null || incumbent.samples < 2) { reasons.push('samples'); }
+    if (stats === null || stats.samples < (promotion ? DEFAULT_MOBILE_STICKY_POLICY.promoteMinSamples :
+      DEFAULT_MOBILE_STICKY_POLICY.fastUpgradeMinSamples)) {
+      reasons.push('samples');
     }
-    const policy = DEFAULT_MOBILE_STICKY_POLICY;
-    const stats: NodeHealthStats | null = this.computeStats(row.name);
-    const incumbent: NodeHealthStats | null = this.computeStats(active);
-    if (stats === null || stats.successRate < policy.proactiveMinSuccess ||
-      (incumbent !== null && incumbent.host !== 'unknown' && incumbent.host === stats.host)) { return false; }
-    if (!dramaticGain(baseline, row.delay) &&
-      this.liveRouteCost(row.name, row.delay) > this.liveRouteCost(active, baseline)) { return false; }
-    // A large gain is still multi-verified on both endpoints before switching.
-    if (dramaticGain(baseline, row.delay)) { return true; }
-    if (promotion) {
-      return stats.samples >= policy.promoteMinSamples && stats.successRate >= policy.promoteMinSuccess &&
-        stats.spanSec >= policy.promoteMinSpanSec;
+    if (stats !== null && stats.spanSec < DEFAULT_MOBILE_STICKY_POLICY.proactiveMinSpanSec &&
+      !this.isDramaticUpgrade(active, row.name)) { reasons.push('span'); }
+    if (stats !== null && !this.proactiveSuccessEligible(stats)) { reasons.push('success'); }
+    if (incumbent !== null && stats !== null && incumbent.host !== 'unknown' && incumbent.host === stats.host) {
+      reasons.push('host');
     }
-    if (baseline >= policy.proactiveDegradedMedianMs) {
-      return stats.samples >= policy.proactiveMinSamples && stats.spanSec >= policy.proactiveMinSpanSec;
-    }
-    return stats.samples >= policy.fastUpgradeMinSamples;
+    if ((stats !== null && this.now() - stats.lastAt > 30) ||
+      (incumbent !== null && this.now() - incumbent.lastAt > 30)) { reasons.push('samples'); }
+    if (this.elapsedSeconds() < 60) { reasons.push('dwell'); }
+    const cooldown: number = this.getProactiveCooldownSec();
+    if (this.elapsedSeconds() < cooldown) { reasons.push('cooldown'); }
+    return reasons.join(',');
   }
 
   async tickActiveHealth(probe: StickyProbeFn, apply: StickySwitchFn,
@@ -268,9 +276,11 @@ export class LatencyHealthController extends StickyHealthController {
       this.shortlist = healthy.concat(reserve).slice(0, FAILOVER_MAX_CANDIDATES);
       // Latency hints from one region must not consume the entire live probe budget.
       if (healthy.length > FAILOVER_MAX_CANDIDATES) {
-        const firstNear: boolean = near.indexOf(healthy[0]) >= 0;
+        const nearNames: Set<string> = new Set<string>(near);
+        const hasNear: boolean = this.shortlist.some((name: string): boolean => nearNames.has(name));
+        const hasFar: boolean = this.shortlist.some((name: string): boolean => !nearNames.has(name));
         const other: string | undefined = healthy.find((name: string): boolean =>
-          (near.indexOf(name) >= 0) !== firstNear);
+          (!hasNear && nearNames.has(name)) || (!hasFar && !nearNames.has(name)));
         if (other !== undefined && this.shortlist.indexOf(other) < 0) {
           this.shortlist[FAILOVER_MAX_CANDIDATES - 1] = other;
         }

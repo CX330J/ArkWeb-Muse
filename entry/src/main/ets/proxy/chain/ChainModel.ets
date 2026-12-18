@@ -109,6 +109,7 @@ export interface ParsedLandingInput {
   port: number;
   username: string;
   password: string;
+  tls: boolean;
 }
 
 /**
@@ -466,6 +467,7 @@ interface QuickSchemeSplit {
   hasScheme: boolean;
   protocol: LandingProtocol;
   rest: string;
+  tls: boolean;
 }
 
 /** Case-insensitive scheme detection for the landing quick-import grammar. */
@@ -475,7 +477,7 @@ function splitQuickScheme(input: string): QuickSchemeSplit {
     const httpsSplit: QuickSchemeSplit = {
       hasScheme: true,
       protocol: LandingProtocol.HTTP,
-      rest: input.substring('https://'.length)
+      rest: input.substring('https://'.length), tls: true
     };
     return httpsSplit;
   }
@@ -483,7 +485,7 @@ function splitQuickScheme(input: string): QuickSchemeSplit {
     const httpSplit: QuickSchemeSplit = {
       hasScheme: true,
       protocol: LandingProtocol.HTTP,
-      rest: input.substring('http://'.length)
+      rest: input.substring('http://'.length), tls: false
     };
     return httpSplit;
   }
@@ -491,15 +493,23 @@ function splitQuickScheme(input: string): QuickSchemeSplit {
     const socks5hSplit: QuickSchemeSplit = {
       hasScheme: true,
       protocol: LandingProtocol.SOCKS5,
-      rest: input.substring('socks5h://'.length)
+      rest: input.substring('socks5h://'.length), tls: false
     };
     return socks5hSplit;
+  }
+  if (lower.indexOf('socks5+tls://') === 0) {
+    const socks5TlsSplit: QuickSchemeSplit = {
+      hasScheme: true,
+      protocol: LandingProtocol.SOCKS5,
+      rest: input.substring('socks5+tls://'.length), tls: true
+    };
+    return socks5TlsSplit;
   }
   if (lower.indexOf('socks5://') === 0) {
     const socks5Split: QuickSchemeSplit = {
       hasScheme: true,
       protocol: LandingProtocol.SOCKS5,
-      rest: input.substring('socks5://'.length)
+      rest: input.substring('socks5://'.length), tls: false
     };
     return socks5Split;
   }
@@ -507,14 +517,14 @@ function splitQuickScheme(input: string): QuickSchemeSplit {
     const socksSplit: QuickSchemeSplit = {
       hasScheme: true,
       protocol: LandingProtocol.SOCKS5,
-      rest: input.substring('socks://'.length)
+      rest: input.substring('socks://'.length), tls: false
     };
     return socksSplit;
   }
   const plain: QuickSchemeSplit = {
     hasScheme: false,
     protocol: LandingProtocol.HTTP,
-    rest: input
+    rest: input, tls: false
   };
   return plain;
 }
@@ -602,7 +612,7 @@ function parseQuickAuthority(rest: string, protocol: LandingProtocol,
     server: server,
     port: portNum,
     username: username,
-    password: password
+    password: password, tls: false
   };
   return out;
 }
@@ -631,7 +641,7 @@ function parseHostColonForm(s: string): ParsedLandingInput | null {
     server: server,
     port: portNum,
     username: username,
-    password: password
+    password: password, tls: false
   };
   return out;
 }
@@ -657,7 +667,9 @@ export function parseLandingQuickString(raw: string): ParsedLandingInput | null 
     if (authority.length === 0) {
       return null;
     }
-    return parseQuickAuthority(authority, scheme.protocol, false);
+    const parsed: ParsedLandingInput | null = parseQuickAuthority(authority, scheme.protocol, false);
+    if (parsed !== null) { parsed.tls = scheme.tls; }
+    return parsed;
   }
   // Bare form. A userinfo `@` routes through the authority parser so
   // `user:pass@host:port` (and passwords containing `@`) work; when that
@@ -688,7 +700,8 @@ export function landingConfigFromQuick(parsed: ParsedLandingInput, name: string,
     passwordEncrypted: passwordEncrypted,
     uuidOrSecretEncrypted: '',
     sni: '',
-    skipCertVerify: false
+    skipCertVerify: false,
+    tls: parsed.tls
   };
   return cfg;
 }

@@ -87,12 +87,15 @@ Module._load = function (name, parent, main) {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021
   } }).outputText, { exports: api, webview: { WebDownloadDelegate: Delegate }, emitter,
     fileIo: { accessSync: () => true, mkdirSync() {}, unlink: async value => { deletions.push(value); } },
-    describeCatchError: String, CoreServices: { logger } });
+    describeCatchError: String, CoreServices: { logger },
+    WebEgressGate: { isOpen: () => true, isWaitingForRoute: () => false },
+    SchemeActionKind: { ALLOW_IN_WEB: 'allow_in_web' }, extractWebUrlHost: () => 'fixture.test',
+    evaluateWebViewLoadIntercept: () => ({ action: 'allow_in_web' }) });
   let delegate;
   const coordinator = new api.WebDownloadCoordinator({ setDownloadDelegate(d) { delegate = d; } }, '/cache');
   coordinator.attachToController();
   let failedPath = '';
-  const failing = { getGuid: () => 'g1', getSuggestedFileName: () => 'fail.bin',
+  const failing = { getGuid: () => 'g1', getSuggestedFileName: () => 'fail.bin', getUrl: () => 'https://fixture.test/fail',
     getPercentComplete: () => 0, cancel() {},
     start(value) { failedPath = value; throw new Error('disk full'); } };
   delegate.before(failing);

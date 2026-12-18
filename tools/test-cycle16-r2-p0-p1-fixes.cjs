@@ -166,13 +166,19 @@ test('cancel, copy errors and short writes allow retry while superseded saves re
     async close(file) { if (file.fd === 'dest' && mode === 'close') throw Error('close'); } };
   const picker = { DocumentSaveOptions: class {}, DocumentViewPicker: class { save() { return choice; } } };
   const { WebDownloadCoordinator } = load(id, {}, { picker, fileIo, webview: { WebDownloadDelegate: Delegate },
-    CoreServices: { logger }, describeCatchError: String, emitter: { emit(key, value) { events.push([key, value.data]); } }
+    CoreServices: { logger }, describeCatchError: String,
+    WebEgressGate: { isOpen: () => true, isWaitingForRoute: () => false },
+    SchemeActionKind: { ALLOW_IN_WEB: 'allow_in_web' },
+    extractWebUrlHost: () => 'fixture.test',
+    evaluateWebViewLoadIntercept: () => ({ action: 'allow_in_web' }),
+    emitter: { emit(key, value) { events.push([key, value.data]); } }
   }, text.slice(text.indexOf('const TAG:'), text.indexOf('@CustomDialog')) +
     text.slice(text.indexOf('const DOWNLOAD_PROGRESS_EVENT_ID:')));
   const transfer = new WebDownloadCoordinator({ setDownloadDelegate(d) { delegate = d; } }, '/cache');
   transfer.attachToController();
   function start(name) {
-    const item = { getGuid: () => name, getSuggestedFileName: () => name, start(p) { this.path = p; }, cancel() {} };
+    const item = { getGuid: () => name, getSuggestedFileName: () => name,
+      getUrl: () => 'https://fixture.test/' + name, start(p) { this.path = p; }, cancel() {} };
     delegate.before(item); delegate.finish(item);
     return item;
   }

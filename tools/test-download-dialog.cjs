@@ -12,6 +12,7 @@ const code = source.slice(source.indexOf('const TAG:'), source.indexOf('@CustomD
     .replace('export struct', 'export class').replaceAll('@State ', '') + '}\n' +
   source.slice(source.indexOf('const DOWNLOAD_PROGRESS_EVENT_ID:'));
 const events = [], listeners = new Map(), api = {};
+let gateOpen = true, gateWaiting = false, downloadStarts = 0, downloadCancels = 0;
 const emitter = {
   on(name, fn) { listeners.set(name, fn); },
   off(name, fn) { assert.equal(listeners.get(name), fn); listeners.delete(name); },
@@ -27,13 +28,37 @@ vm.runInNewContext(ts.transpileModule(code, { compilerOptions: {
   module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021
 } }).outputText, { exports: api, webview: { WebDownloadDelegate: Delegate }, emitter,
   fileIo: { accessSync: () => true, unlink: async () => {} }, describeCatchError: String,
-  CoreServices: { logger: { warn() {}, error(message, detail) { throw Error(detail); } } } });
+  CoreServices: { logger: { warn() {}, error(message, detail) { throw Error(detail); } } },
+  WebEgressGate: { isOpen: () => gateOpen, isWaitingForRoute: () => gateWaiting },
+  SchemeActionKind: { ALLOW_IN_WEB: 0 },
+  extractWebUrlHost: url => {
+    const match = /^https?:\/\/([^/?#]+)/i.exec(url);
+    return match && !/[@\\\s]/.test(match[1]) ? 'example.test' : '';
+  },
+  evaluateWebViewLoadIntercept: url => ({ action: /^https?:\/\/[^/?#@\\\s]+(?:[/?#].*)?$/i.test(url) ? 0 : 1 }) });
 let delegate;
 const transfer = new api.WebDownloadCoordinator({ setDownloadDelegate(d) { delegate = d; } }, '/cache');
 transfer.attachToController();
 const item = guid => ({ getGuid: () => guid, getSuggestedFileName: () => 'github-readme-53.txt',
-  getPercentComplete: () => 65, start() {}, cancel() {} });
+  getPercentComplete: () => 65, getUrl: () => 'https://example.test/file',
+  start() { downloadStarts++; }, cancel() { downloadCancels++; } });
+gateOpen = false;
+delegate.before(item('closed-gate'));
+assert.equal(downloadStarts, 0, 'closed gate must not start a transfer');
+assert.equal(downloadCancels, 1, 'closed gate cancels the pending native item');
+gateOpen = true;
+gateWaiting = true;
+delegate.before(item('waiting-gate'));
+assert.equal(downloadStarts, 0, 'route handoff must not start a transfer');
+assert.equal(downloadCancels, 2);
+gateWaiting = false;
+const invalidUrlItem = item('invalid-url');
+invalidUrlItem.getUrl = () => 'https://example.test\\@evil.test/file';
+delegate.before(invalidUrlItem);
+assert.equal(downloadStarts, 0, 'ambiguous download URL must be rejected');
+assert.equal(downloadCancels, 3);
 delegate.before(item('first'));
+assert.equal(downloadStarts, 1);
 assert.deepEqual(events[0], ['webDownloadName', 'github-readme-53.txt']);
 delegate.update(item('first'));
 assert.deepEqual(events.at(-1), ['webDownloadProgress', 65]);

@@ -64,6 +64,7 @@
 import { AutoSelectScoreWeights } from '../../contracts/ProxyContracts';
 import { defaultAutoSelectScoreWeights, normalizeAutoSelectScoreWeights, evaluateRouteScore, RouteScoreBreakdown } from '../core/AutoSelectScorePolicy';
 import { FALLBACK_PROBE_URL, PRIMARY_PROBE_URL } from '../core/ProxyConstants';
+import { AUTO_SWITCH_DEFAULT_MIN_GAIN_MS, autoSwitchGainEligible, clampAutoSwitchMinGain } from '../core/AutoSwitchPolicy';
 
 /** Two-tier topology. `NEAR` = JP/HK/TW/SG/KR; `FAR` = US/EU/other. */
 export enum PoolTier {
@@ -389,15 +390,15 @@ export const DEFAULT_MOBILE_STICKY_POLICY: StickyHealthPolicy = {
   candidateVerifyProbes: 3,
   candidateVerifyRequired: 2,
   hostReserveMax: 2,
-  proactiveMinSamples: 3,
-  proactiveMinSpanSec: 45,
+  proactiveMinSamples: 2,
+  proactiveMinSpanSec: 0,
   proactiveMinSuccess: 0.85,
-  proactiveMinAdvantageMs: 60,
-  proactiveMinAdvantageRatio: 0.20,
+  proactiveMinAdvantageMs: AUTO_SWITCH_DEFAULT_MIN_GAIN_MS,
+  proactiveMinAdvantageRatio: 0,
   proactiveDegradedMedianMs: 280,
   proactiveDegradedSuccess: 0.85,
-  fastUpgradeMinAdvantageMs: 80,
-  fastUpgradeMinAdvantageRatio: 0.25,
+  fastUpgradeMinAdvantageMs: AUTO_SWITCH_DEFAULT_MIN_GAIN_MS,
+  fastUpgradeMinAdvantageRatio: 0,
   fastUpgradeMinSamples: 2,
   // Mobile adaptation: a far -> near promotion is the single most important
   // recovery action (the landing exit is already in the US, so staying on a
@@ -777,6 +778,10 @@ export class StickyHealthController {
   applyScoreWeights(weights: AutoSelectScoreWeights | undefined): void {
     this.scoreWeights = normalizeAutoSelectScoreWeights(weights);
   }
+
+  setUpgradeThreshold(minGainMs: number): void {
+    this.configuredMinGainMs = clampAutoSwitchMinGain(minGainMs);
+  }
   private readonly clockFn: ClockFn;
 
   private topology: Map<string, NodeTopologyMeta> = new Map<string, NodeTopologyMeta>();
@@ -784,6 +789,7 @@ export class StickyHealthController {
   private farPool: Array<string> = [];
 
   private history: Map<string, Array<StickySample>> = new Map<string, Array<StickySample>>();
+  protected configuredMinGainMs: number = AUTO_SWITCH_DEFAULT_MIN_GAIN_MS;
   /**
    * Monotonic revision of everything `getLatestDelays()` reads (topology
    * membership + per-node history). ProxyManager's mirrored-delay cache uses
@@ -1311,12 +1317,12 @@ export class StickyHealthController {
   }
 
   /** Exact composite stats / score for one node, or null with no samples. */
-  computeStats(nodeName: string): NodeHealthStats | null {
+  computeStats(nodeName: string, windowSec: number = this.policy.windowSec): NodeHealthStats | null {
     const allRows: Array<StickySample> | undefined = this.history.get(nodeName);
     if (allRows === undefined || allRows.length === 0) {
       return null;
     }
-    const cutoff: number = this.now() - this.policy.windowSec;
+    const cutoff: number = this.now() - windowSec;
     const delays: Array<number> = [];
     let total: number = 0;
     let firstAt: number = 0;
@@ -1412,6 +1418,11 @@ export class StickyHealthController {
    */
   recordChainProbe(nodeName: string, delayMs: number): void {
     this.recordProbeWithHostPolicy(nodeName, delayMs, false);
+  }
+
+  /** Speculative timeouts update display availability, never active-route reputation. */
+  recordScreenProbe(nodeName: string, delayMs: number): void {
+    if (this.isSuccess(delayMs)) { this.recordProbeWithHostPolicy(nodeName, delayMs, false); }
   }
 
   /**
@@ -1758,13 +1769,14 @@ export class StickyHealthController {
     if (this.isQuarantined(name)) {
       return true;
     }
-    if (this.abandonedNow(name)) {
+    if (this.isAbandoned(name)) {
       return true;
     }
     const state: StickyNodeState | undefined = this.nodeState.get(name);
     const ewma: number = state !== undefined ? state.ewmaFail : 0;
     if (ewma > this.policy.viableMaxEwmaFail) {
-      return true;
+      const recent: NodeHealthStats | null = this.computeStats(name, 30);
+      if (recent === null || !this.proactiveSuccessEligible(recent)) { return true; }
     }
     const streak: number = state !== undefined ? state.failStreak : 0;
     if (this.isBackedOff(name) && streak >= this.policy.candidateBlockStreak) {
@@ -3134,32 +3146,11 @@ export class StickyHealthController {
   // promotion / conservative proactive switching
   // --------------------------------------------------------------------------
 
-  /**
-   * Far -> near promotion and seamless proactive switching.
-   *
-   * Two proactive paths are allowed, both guarded by `proactiveCooldownSec`,
-   * verified with `verifyCandidate` and skipping quarantined / abandoned /
-   * failing nodes:
-   *  1. degraded active (median >= 280 ms or success < 0.85): a proven,
-   *     independent-host candidate with >= 60 ms AND >= 20% advantage;
-   *  2. healthy active: a proven candidate with >= 2 samples, success
-   *     >= 0.85 and a >= 80 ms AND >= 25% advantage (fast upgrade).
-   *
-   * A DRAMATIC upgrade (>= 150 ms AND >= 40% measured RTT gain) is allowed
-   * after `min(proactiveCooldownSec, 60)` seconds — floored at
-   * `emergencyMinGapSec` — instead of waiting the full 180-300 s cooldown, so
-   * a vastly faster clean candidate is adopted promptly without allowing
-   * ping-pong (the previous route is still abandoned for
-   * `abandonCooldownSec`).
-   *
-   * A FAR -> NEAR promotion is evaluated FIRST whenever the active tier is
-   * FAR, and only waits for `emergencyMinGapSec` (never the full proactive
-   * cooldown), so the phone returns to a recovered HK/JP/SG transit quickly.
-   * Proactive switches never drop live connections (`isEmergencyFailover`
-   * stays false).
-   */
+  /** Healthy upgrades share the configured median gain, dwell and cooldown.
+   * The manager owns paired same-URL/epoch confirmation before a selector PUT.
+   * Standalone callers retain candidate verification for compatibility. */
   async evaluateProactiveOrPromote(probeFn: StickyProbeFn,
-    switchFn: StickySwitchFn): Promise<StickyTickDecision> {
+    switchFn: StickySwitchFn, switchOwnsConfirmation: boolean = false): Promise<StickyTickDecision> {
     if (this.active === null || this.active.length === 0) {
       const noActive: StickyTickDecision = this.baseDecision(STICKY_ACTION_NO_ACTIVE, STICKY_PROBE_FAIL);
       noActive.detail = 'no observed active node';
@@ -3190,7 +3181,7 @@ export class StickyHealthController {
     let dramaticUpgrade: boolean = false;
 
     if (this.activeTier === PoolTier.FAR) {
-      candidate = this.findPromotionCandidate();
+      candidate = this.findPromotionCandidate(switchOwnsConfirmation ? 1 : this.policy.promoteMinSamples);
       if (candidate.length > 0) {
         candidateTier = PoolTier.NEAR;
         reason = 'stable nearby connection recovered';
@@ -3198,16 +3189,16 @@ export class StickyHealthController {
       }
     }
     if (candidate.length === 0) {
-      candidate = this.findProactiveCandidate();
+      candidate = this.findProactiveCandidate(switchOwnsConfirmation ? 1 : this.policy.proactiveMinSamples);
       if (candidate.length > 0) {
-        candidateTier = this.activeTier;
+        candidateTier = this.topology.get(candidate)?.tier ?? this.activeTier;
         reason = 'sustained median RTT advantage';
       }
     }
     if (candidate.length === 0) {
-      candidate = this.findFastUpgradeCandidate();
+      candidate = this.findFastUpgradeCandidate(switchOwnsConfirmation ? 1 : this.policy.fastUpgradeMinSamples);
       if (candidate.length > 0) {
-        candidateTier = this.activeTier;
+        candidateTier = this.topology.get(candidate)?.tier ?? this.activeTier;
         reason = 'significantly faster proven candidate';
       }
     }
@@ -3238,7 +3229,9 @@ export class StickyHealthController {
     // Promotion keeps its single fresh probe; proactive upgrades are verified
     // with the multi-probe candidate gate (one lucky probe is never enough).
     let probe: number = 0;
-    if (promotion) {
+    if (switchOwnsConfirmation) {
+      probe = this.computeStats(candidate, 30)?.lastDelay ?? 0;
+    } else if (promotion) {
       probe = await probeFn(candidate, this.policy.primaryUrl, this.policy.promoteProbeBudgetMs);
       this.recordProbe(candidate, probe);
       if (!this.isSuccess(probe)) {
@@ -3264,11 +3257,11 @@ export class StickyHealthController {
       probe = verify.results.length > 0 ? verify.results[verify.results.length - 1] : 0;
     }
 
-    const currentStats: NodeHealthStats | null = this.computeStats(activeName);
-    const candidateStats: NodeHealthStats | null = this.computeStats(candidate);
-    if (currentStats && currentStats.median !== null && (!candidateStats || candidateStats.median === null ||
-      candidateStats.median >= currentStats.median || !this.isSuccess(probe) || probe >= currentStats.median ||
-      candidateStats.score > currentStats.score)) {
+    const currentStats: NodeHealthStats | null = this.computeStats(activeName, 30);
+    const candidateStats: NodeHealthStats | null = this.computeStats(candidate, 30);
+    if (!switchOwnsConfirmation && (currentStats === null || candidateStats === null ||
+      currentStats.median === null || candidateStats.median === null ||
+      !autoSwitchGainEligible(currentStats.median, candidateStats.median, this.configuredMinGainMs))) {
       const refused: StickyTickDecision = this.baseDecision(STICKY_ACTION_PROACTIVE_UNPROVEN, probe);
       refused.detail = 'fresh candidate no longer improves the active route';
       return refused;
@@ -3299,28 +3292,43 @@ export class StickyHealthController {
     return decision;
   }
 
+  /** Historical scores order probes; only recent evidence admits an upgrade. */
+  private rankedUpgradeCandidates(tier: PoolTier, minimum: number): Array<string> {
+    return this.poolFor(tier).filter((name: string): boolean => {
+      const stats: NodeHealthStats | null = this.computeStats(name, 30);
+      return stats !== null && stats.samples >= minimum && stats.lastDelay !== null &&
+        this.proactiveSuccessEligible(stats);
+    }).sort((a: string, b: string): number =>
+      (this.computeStats(a, 30)?.median ?? Number.MAX_SAFE_INTEGER) -
+      (this.computeStats(b, 30)?.median ?? Number.MAX_SAFE_INTEGER));
+  }
+
   /** Stable, fresh, proven near node while the active sits in the far pool. */
-  private findPromotionCandidate(): string {
-    const near: Array<string> = this.ranked(PoolTier.NEAR, this.policy.promoteMinSamples);
+  private findPromotionCandidate(minimum: number = this.policy.promoteMinSamples): string {
+    const near: Array<string> = this.rankedUpgradeCandidates(PoolTier.NEAR, minimum);
     const nowSec: number = this.now();
+    const activeStats: NodeHealthStats | null = this.active !== null ? this.computeStats(this.active, 30) : null;
     for (const name of near) {
-      const stats: NodeHealthStats | null = this.computeStats(name);
+      const stats: NodeHealthStats | null = this.computeStats(name, 30);
       if (stats === null) {
         continue;
       }
-      if (stats.successRate < this.policy.promoteMinSuccess) {
+      if (!this.proactiveSuccessEligible(stats)) {
         continue;
       }
       if (stats.lastDelay === null) {
         continue;
       }
+      if (activeStats === null || activeStats.median === null || stats.median === null ||
+        nowSec - activeStats.lastAt > 30 || nowSec - stats.lastAt > 30 ||
+        !autoSwitchGainEligible(activeStats.median, stats.median, this.configuredMinGainMs)) { continue; }
       if (nowSec - stats.lastAt > this.policy.promoteFreshnessSec) {
         continue;
       }
       if (stats.spanSec < this.policy.promoteMinSpanSec) {
         continue;
       }
-      if (this.candidateBlocked(name)) {
+      if (this.candidateBlocked(name) || (activeStats.host !== 'unknown' && activeStats.host === stats.host)) {
         continue;
       }
       return name;
@@ -3340,14 +3348,13 @@ export class StickyHealthController {
   }
 
   /**
-   * Degraded-active path: a proven, independent-host candidate with a
-   * >= 60 ms AND >= 20% median RTT advantage.
+   * Degraded-active path: fresh, independent-host evidence at the configured gain.
    */
-  private findProactiveCandidate(): string {
+  private findProactiveCandidate(minimum: number = this.policy.proactiveMinSamples): string {
     if (this.activeTier === null) {
       return '';
     }
-    const current: NodeHealthStats | null = this.computeStats(this.active !== null ? this.active : '');
+    const current: NodeHealthStats | null = this.computeStats(this.active !== null ? this.active : '', 30);
     if (current === null) {
       return '';
     }
@@ -3355,7 +3362,11 @@ export class StickyHealthController {
       return '';
     }
     const currentHost: string = this.hostFor(this.active !== null ? this.active : '');
-    const candidates: Array<string> = this.ranked(this.activeTier, this.policy.proactiveMinSamples);
+    const otherTier: PoolTier = this.activeTier === PoolTier.NEAR ? PoolTier.FAR : PoolTier.NEAR;
+    const candidates: Array<string> = this.rankedUpgradeCandidates(this.activeTier, minimum).concat(
+      this.rankedUpgradeCandidates(otherTier, minimum)).sort((a: string, b: string): number =>
+        (this.computeStats(a, 30)?.median ?? Number.MAX_SAFE_INTEGER) -
+        (this.computeStats(b, 30)?.median ?? Number.MAX_SAFE_INTEGER));
     for (const name of candidates) {
       if (name === this.active) {
         continue;
@@ -3366,27 +3377,25 @@ export class StickyHealthController {
       if (currentHost !== 'unknown' && this.hostFor(name) === currentHost) {
         continue;
       }
-      const stats: NodeHealthStats | null = this.computeStats(name);
+      const stats: NodeHealthStats | null = this.computeStats(name, 30);
       if (stats === null) {
         continue;
       }
-      if (stats.samples < this.policy.proactiveMinSamples) {
+      if (stats.samples < minimum) {
         continue;
       }
       if (stats.spanSec < this.policy.proactiveMinSpanSec) {
         continue;
       }
-      if (stats.successRate < this.policy.proactiveMinSuccess) {
+      if (!this.proactiveSuccessEligible(stats)) {
         continue;
       }
       if (stats.lastDelay === null) {
         continue;
       }
-      if (current.median === null || stats.median === null || stats.score > current.score) { continue; }
-      const advantage: number = current.median - stats.median;
-      const required: number = Math.max(this.policy.proactiveMinAdvantageMs,
-        current.median * this.policy.proactiveMinAdvantageRatio);
-      if (advantage < required) {
+      if (this.now() - stats.lastAt > 30 || this.now() - current.lastAt > 30) { continue; }
+      if (current.median === null || stats.median === null) { continue; }
+      if (!autoSwitchGainEligible(current.median, stats.median, this.configuredMinGainMs)) {
         continue;
       }
       return name;
@@ -3395,16 +3404,14 @@ export class StickyHealthController {
   }
 
   /**
-   * Healthy-active fast-upgrade path: even a healthy active is upgraded
-   * seamlessly when a proven candidate is dramatically faster
-   * (>= 80 ms AND >= 25% median RTT advantage).
+   * Healthy-active path uses the same configured gain as the degraded path.
    */
-  private findFastUpgradeCandidate(): string {
+  private findFastUpgradeCandidate(minimum: number = this.policy.fastUpgradeMinSamples): string {
     if (this.activeTier === null) {
       return '';
     }
     const activeName: string = this.active !== null ? this.active : '';
-    const current: NodeHealthStats | null = this.computeStats(activeName);
+    const current: NodeHealthStats | null = this.computeStats(activeName, 30);
     if (current === null) {
       return '';
     }
@@ -3414,7 +3421,11 @@ export class StickyHealthController {
       return '';
     }
     const currentHost: string = this.hostFor(activeName);
-    const candidates: Array<string> = this.ranked(this.activeTier, this.policy.fastUpgradeMinSamples);
+    const otherTier: PoolTier = this.activeTier === PoolTier.NEAR ? PoolTier.FAR : PoolTier.NEAR;
+    const candidates: Array<string> = this.rankedUpgradeCandidates(this.activeTier, minimum).concat(
+      this.rankedUpgradeCandidates(otherTier, minimum)).sort((a: string, b: string): number =>
+        (this.computeStats(a, 30)?.median ?? Number.MAX_SAFE_INTEGER) -
+        (this.computeStats(b, 30)?.median ?? Number.MAX_SAFE_INTEGER));
     for (const name of candidates) {
       if (name === activeName) {
         continue;
@@ -3425,29 +3436,35 @@ export class StickyHealthController {
       if (currentHost !== 'unknown' && this.hostFor(name) === currentHost) {
         continue;
       }
-      const stats: NodeHealthStats | null = this.computeStats(name);
+      const stats: NodeHealthStats | null = this.computeStats(name, 30);
       if (stats === null) {
         continue;
       }
-      if (stats.samples < this.policy.fastUpgradeMinSamples) {
+      if (stats.samples < minimum) {
         continue;
       }
-      if (stats.successRate < this.policy.proactiveMinSuccess) {
+      if (!this.proactiveSuccessEligible(stats)) {
         continue;
       }
       if (stats.lastDelay === null) {
         continue;
       }
-      if (current.median === null || stats.median === null || stats.score > current.score) { continue; }
-      const advantage: number = current.median - stats.median;
-      const required: number = Math.max(this.policy.fastUpgradeMinAdvantageMs,
-        current.median * this.policy.fastUpgradeMinAdvantageRatio);
-      if (advantage < required) {
+      if (this.now() - stats.lastAt > 30 || this.now() - current.lastAt > 30) { continue; }
+      if (current.median === null || stats.median === null) { continue; }
+      if (!autoSwitchGainEligible(current.median, stats.median, this.configuredMinGainMs)) {
         continue;
       }
       return name;
     }
     return '';
+  }
+
+  /** Tolerate one isolated failure in a bounded recent history while a route recovers. */
+  protected proactiveSuccessEligible(stats: NodeHealthStats): boolean {
+    if (stats.successRate >= this.policy.proactiveMinSuccess) { return true; }
+    const rows: Array<StickySample> = this.recent(stats.name).slice(-2);
+    return stats.samples >= 3 && stats.samples <= 6 && stats.ok >= 2 && stats.samples - stats.ok <= 1 &&
+      rows.length === 2 && rows.every((row: StickySample): boolean => row.delayMs !== null);
   }
 
   // --------------------------------------------------------------------------
@@ -3469,7 +3486,7 @@ export class StickyHealthController {
    * come from the same `computeStats` scoring model, so "ms" here is the
    * composite score delta (latency plus penalties).
    */
-  private isDramaticUpgrade(activeName: string, candidateName: string): boolean {
+  protected isDramaticUpgrade(activeName: string, candidateName: string): boolean {
     const current: NodeHealthStats | null = this.computeStats(activeName);
     const candidate: NodeHealthStats | null = this.computeStats(candidateName);
     if (current === null || candidate === null || current.median === null ||
@@ -3483,34 +3500,12 @@ export class StickyHealthController {
     return advantage >= current.median * DRAMATIC_UPGRADE_MIN_ADVANTAGE_RATIO;
   }
 
-  /**
-   * Effective wait before a promotion / proactive pass.
-   *
-   * A FAR -> NEAR promotion only waits for the (much shorter) emergency gap.
-   * A non-promotion DRAMATIC upgrade waits at most 60 s, floored at
-   * `emergencyMinGapSec` so two quick switches can never ping-pong.
-   */
+  /** Every healthy path respects the configured cooldown and minimum dwell. */
   private proactiveSwitchGateSec(promotion: boolean, dramatic: boolean): number {
-    if (promotion && this.activeTier === PoolTier.FAR) {
-      return this.policy.emergencyMinGapSec;
-    }
-    if (dramatic) {
-      return Math.max(this.policy.emergencyMinGapSec,
-        Math.min(this.policy.proactiveCooldownSec, DRAMATIC_UPGRADE_MAX_GATE_SEC));
-    }
-    return this.policy.proactiveCooldownSec;
+    return Math.max(60, this.policy.emergencyMinGapSec, this.policy.proactiveCooldownSec);
   }
 
-  /**
-   * Switch gate for a promotion / proactive pass.
-   *
-   * A FAR -> NEAR promotion is the phone's escape from a US transit node and
-   * is the highest-value recovery action, so it only waits for the (much
-   * shorter) emergency gap instead of the full 180 s proactive cooldown.
-   * Without this the phone stayed stuck on a US transit for up to 30 minutes
-   * after HK/JP/SG recovered. A dramatic non-promotion upgrade uses the
-   * accelerated 60 s gate described in `proactiveSwitchGateSec`.
-   */
+  /** Emergency failover has its own gate; healthy promotions do not bypass cooldown. */
   private promotionSwitchAllowed(promotion: boolean, dramatic: boolean): boolean {
     const elapsed: number = this.now() - this.lastSwitchAt;
     return elapsed >= this.proactiveSwitchGateSec(promotion, dramatic);
@@ -3844,7 +3839,7 @@ export class StickyHealthController {
   // internals
   // --------------------------------------------------------------------------
 
-  private now(): number {
+  protected now(): number {
     return this.clockFn();
   }
 

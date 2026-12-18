@@ -1022,6 +1022,14 @@ int main()
 #endif
     Require(muse::OpenWebEgressGate(proxy->port, 0) && Read(waiting) == "hold" &&
         proxy->accepted == oldProxyCount + 1, "same approved proxy resumes original tunnel after two pauses");
+    const std::string wsFrame = "GET /stream HTTP/1.1\r\nUpgrade: websocket\r\n\r\n";
+    muse::BlockWebEgressGate(true);
+    Require(Send(waiting, wsFrame), "queue SSE/WebSocket stream data during leaf switch");
+    Require(poll(&held, 1, HANDOFF_PROBE_MS) == 0,
+        "leaf switch pauses new ingress without closing active SSE/WebSocket stream");
+    Require(muse::OpenWebEgressGate(proxy->port, 0) && Read(waiting) == wsFrame &&
+        proxy->accepted == oldProxyCount + 1,
+        "leaf switch resumes the same established proxied stream without reconnecting");
     muse::BlockWebEgressGate(true);
     Require(muse::OpenWebEgressGate(0, 1) && Read(waiting).empty(), "a direct route cannot inherit a proxy stream");
     close(waiting);

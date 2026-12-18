@@ -209,7 +209,8 @@ process.on('beforeExit', () => {
       assert.equal(restores, 3);
       assert.equal(m.appliedConfigDigest, digest);
       assert.equal(m.snapshot.verifiedExitReady, false);
-      assert.equal(m.snapshot.state, State.ERROR);
+      assert.equal(m.snapshot.state, State.RUNNING);
+      assert.equal(m.pendingReloadRecovery, true);
     } finally { m.constructor.sleep = oldSleep; }
   });
   await test('route writers and probe admission defer the newest explicit update without restarting', async () => {

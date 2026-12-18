@@ -385,7 +385,8 @@ function parseChainAdvanced(value: Object | null): ChainAdvancedConfig {
       passwordEncrypted: asString((lo as Record<string, Object>)['passwordEncrypted']),
       uuidOrSecretEncrypted: asString((lo as Record<string, Object>)['uuidOrSecretEncrypted']),
       sni: asString((lo as Record<string, Object>)['sni']),
-      skipCertVerify: asBool((lo as Record<string, Object>)['skipCertVerify'])
+      skipCertVerify: asBool((lo as Record<string, Object>)['skipCertVerify']),
+      tls: asBool((lo as Record<string, Object>)['tls'])
     };
   }
   let transitMode: TransitSelectionMode = def.transitMode;

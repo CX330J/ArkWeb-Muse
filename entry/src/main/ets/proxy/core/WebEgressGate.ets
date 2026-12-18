@@ -8,6 +8,15 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import mihomoNative from 'libmihomo.so';
 import { appLogger } from '../../core/logging/SafeLogger';
 
+/** Leaf identity is deliberately absent: selector changes preserve established tunnels. */
+export function stableProxyIngressKey(mixedPort: number, networkEpoch: number,
+  lifecycleGeneration: number, verified: boolean): string {
+  if (!verified || !Number.isInteger(mixedPort) || mixedPort <= 0 || mixedPort > 65535 ||
+    !Number.isInteger(networkEpoch) || networkEpoch < 0) { return ''; }
+  return JSON.stringify(['proxy-required', lifecycleGeneration.toString(), '127.0.0.1',
+    mixedPort.toString(), networkEpoch.toString(), 'verified']);
+}
+
 export class WebEgressGate {
   private static port: number = 0;
   private static ingressApplied: boolean = false;
@@ -161,8 +170,9 @@ export class WebEgressGate {
       WebEgressGate.block();
       return false;
     }
-    // Native checks the paused port/deadline; ArkTS also checks the verified
-    // route identity, since a different exit can use the same mixed port.
+    // Native checks paused port/deadline; ArkTS matches the verified stable
+    // ingress policy and network epoch. A leaf selector change is hitless;
+    // a different ingress or network must retain the strict hard-cut policy.
     // With no paused proxy route, only unsent queued requests can survive;
     // let their first verified proxy route release them without a second cut.
     const canResume: boolean = proxyRequired && key.length > 0 &&

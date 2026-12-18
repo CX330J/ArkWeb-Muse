@@ -428,7 +428,9 @@ Module._load = function (name, parent, main) {
       destroy: () => { destroyed++; } }) } };
   if (name === '@kit.ArkWeb') return { webview: {} };
   if (name === 'libmihomo.so') return { default: { webEgressPort: () => 31999 } };
-  if (name === '../core/WebEgressGate' || name.endsWith('/core/WebEgressGate')) return { WebEgressGate: { isProtected: () => true, isOpen: () => true, isWaitingForRoute: () => false } };
+  if (name === '../core/WebEgressGate' || name.endsWith('/core/WebEgressGate')) return { WebEgressGate: {
+    isProtected: () => true, isOpen: () => true, isWaitingForRoute: () => false, generation: () => 1
+  } };
   if (name.endsWith('/core/MihomoCore')) return { MihomoCore: { normalizeSubscription: raw => {
     nativeCalls++; return JSON.stringify(normalize(JSON.parse(raw)));
   } } };
@@ -502,7 +504,7 @@ test('P1 HTTP success, rejection and non-200 paths destroy each request and appl
           result: mode === 'oversize' ? 'x'.repeat(limit + 1) : validYaml,
           header: { 'profile-update-interval': '24' } };
       };
-      const result = await Loader.fetchAndParse('https://subscription.example.test/list');
+      const result = await Loader.fetchAndParse('https://subscription.example.test/list', false);
       assert.equal(result.ok, mode === 'success'); assert.equal(destroyed, before + 1);
       assert.equal(requests.at(-1).options.maxLimit, limit);
       if (result.ok) assert.equal(result.updateIntervalHours, 24);
@@ -518,21 +520,21 @@ test('P1 provider bytes and count are bounded and all provider requests are dest
       { ok: true, yaml: '', providers };
     response = async () => ({ responseCode: 200, result: 'x'.repeat(limit), header: {} });
     let before = destroyed;
-    const aggregate = await Loader.parsePasted(validYaml);
+    const aggregate = await Loader.parsePasted(validYaml, false);
     assert.equal(aggregate.ok, false); assert.match(aggregate.error, /16 MB aggregate/);
     assert.equal(destroyed, before + 3);
     response = async () => ({ responseCode: 200, result: '\u4e2d'.repeat(Math.floor(limit / 3) + 1), header: {} });
     before = destroyed;
-    const wide = await Loader.parsePasted(validYaml);
+    const wide = await Loader.parsePasted(validYaml, false);
     assert.equal(wide.ok, false); assert.match(wide.error, /provider body.*8 MB/); assert.equal(destroyed, before + 1);
     normalize = () => ({ ok: true, yaml: '', providers: Array.from({ length: 17 }, () => providers[0]) });
     before = destroyed;
-    assert.equal((await Loader.parsePasted(validYaml)).ok, false); assert.equal(destroyed, before);
+    assert.equal((await Loader.parsePasted(validYaml, false)).ok, false); assert.equal(destroyed, before);
     normalize = savedNormalize;
     normalize = input => input.providers.length ? { ok: true, yaml: validYaml, providers: [] } :
       { ok: true, yaml: '', providers: [providers[0]] };
     response = savedResponse;
-    assert.equal((await Loader.parsePasted(validYaml)).ok, true, 'valid two-pass providers remain supported');
+    assert.equal((await Loader.parsePasted(validYaml, false)).ok, true, 'valid two-pass providers remain supported');
   } finally { normalize = savedNormalize; response = savedResponse; }
 });
 

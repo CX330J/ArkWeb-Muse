@@ -120,7 +120,7 @@ const fixture=async(chained=false)=>{
   };
   await ui.batchPingVisibleNodes();
   assert.deepEqual(events.calls,plan);
-  assert.equal(peak,4);assert.equal(active,0);
+  assert.equal(peak,8);assert.equal(active,0);
   assert.equal(events.writes.length,220);assert.equal(events.indexes.size,1);
   assert.equal(m.getMeasuredDelays().get(fast),12);
   assert.equal((await m.getProbeTargets())[0],fast,'a late measured route can participate in the next race');
@@ -136,8 +136,8 @@ const fixture=async(chained=false)=>{
     const waiting=new Promise(resolve=>{release=resolve;});
     f.m.probeDelay=async(name)=>{ f.events.calls.push(name);await waiting;return 30; };
     const work=f.ui.batchPingVisibleNodes();
-    for(let i=0;i<25&&f.events.calls.length<4;i++)await Promise.resolve();
-    assert.equal(f.events.calls.length,4,invalidation);
+    for(let i=0;i<25&&f.events.calls.length<8;i++)await Promise.resolve();
+    assert.equal(f.events.calls.length,8,invalidation);
     if(invalidation==='network')f.m.networkHandoffEpoch++;
     if(invalidation==='kernel')f.m.standbyProbeGeneration++;
     if(invalidation==='route')f.m.selectionRevision++;
@@ -147,7 +147,7 @@ const fixture=async(chained=false)=>{
     if(invalidation==='background')f.m.appForeground=false;
     if(invalidation==='dispose')f.ui.disposed=true;
     release();await work;
-    assert.equal(f.events.calls.length,4,invalidation);
+    assert.equal(f.events.calls.length,8,invalidation);
     assert.equal(f.events.writes.length,0,invalidation);
     assert.equal(f.events.settles,0,invalidation);
     assert.equal(f.ui.batchTesting,false);
@@ -218,7 +218,7 @@ const fixture=async(chained=false)=>{
       for(const req of requests.slice(1))req.ok({responseCode:504,result:''});
       await tick();
     }
-    const expected={delays:4,secondary:8,catalogue:1,standby:0,hidden:4,dispose:4}[reason];
+    const expected={delays:8,secondary:16,catalogue:1,standby:0,hidden:8,dispose:8}[reason];
     assert.equal(requests.length,expected+1,reason);
     if(reason==='catalogue')assert.equal(requests[1].delay,false);
     if(reason==='dispose')f.ui.disposed=true;
@@ -260,7 +260,7 @@ const fixture=async(chained=false)=>{
     };
     const job=f.ui.batchPingVisibleNodes();
     await tick();
-    assert.equal(arrivals.length,4);
+    assert.equal(arrivals.length,8);
     if (cut==='network') f.m.beginNetworkChange(false);
     else if (cut==='stop') await f.ui.batchPingVisibleNodes();
     else if (cut==='hidden') { f.ui.cancelBatchScan(); f.m.setAppForeground(false); }
@@ -268,7 +268,7 @@ const fixture=async(chained=false)=>{
     arrivals.forEach(ok=>ok(23));await job;await tick();
     assert.equal(f.ui.batchTesting,false);assert.equal(f.m.manualProbePasses,0);
     assert.equal(f.events.writes.length,goal,'late packets cannot count as completed');
-    assert.equal(f.events.calls.length,goal+4,'no automatic restart');
+    assert.equal(f.events.calls.length,goal+8,'no automatic restart');
   }
   for (const cut of ['network','stop','hidden']) {
     const f=await fixture(), names=(await f.m.getProbeTargets(true)).slice(0,202);
@@ -376,8 +376,8 @@ const fixture=async(chained=false)=>{
   bg.restoredPoolNames.add(priorName);
   const savedPool=bg.validatedPool.exportJson();
   const beforeList=Array.from(bg.getMeasuredDelays());
-  assert.equal(beforeList.length,172);
-  const beforeProgress=bg.manualProbeResumeText();assert.equal(beforeProgress,'已测 172/220');
+  assert.equal(beforeList.length,220);
+  const beforeProgress=bg.manualProbeResumeText();assert.equal(beforeProgress,'');
   for(let round=0;round<3;round++){
     bg.setAppForeground(false);
     if (typeof bg.trimMemoryCaches==='function')bg.trimMemoryCaches();else bg.trimDisposableCaches();
@@ -387,17 +387,17 @@ const fixture=async(chained=false)=>{
     console.log('MEASURE background round='+round+' catalogue='+bg.getLoadedNodes().length+
       ' measured='+next.size+' saved='+priorSamples);
     assert.equal(bg.getLoadedNodes(),catalogue,'subscription catalogue stays loaded');
-    assert.equal(next.size,172,'background must retain all 172 tested rows');
-    assert.equal(priorSamples,171,'pressure cannot evict earlier successful results');
+    assert.equal(next.size,220,'background must retain all 172 tested rows');
+    assert.equal(priorSamples,219,'pressure cannot evict earlier successful results');
     assert.equal(bg.validatedPool.exportJson(),savedPool);
     assert.ok(bg.restoredPoolNames.has(priorName));
     assert.deepEqual(Array.from(next),beforeList);
     assert.equal(next.get(counted.targets[171]),0,'confirmed timeout survives');
-    assert.equal(next.has(counted.targets[172]),false,'unmeasured is distinct from timeout');
+    assert.equal(next.has(counted.targets[172]),true,'scheduler completes the shared manual round');
     assert.equal(bg.manualProbeResumeText(),beforeProgress);
   }
   const resumedPlan=await bg.prepareManualProbeScan(()=>false);
-  assert.equal(resumedPlan.remaining.length,48);resumedPlan.finish();
+  assert.equal(resumedPlan.remaining.length,220);resumedPlan.finish();
   console.log('PASS 3 background/pressure/return cycles preserve the catalogue, prior results, timeout and remaining work');
   const partial=await fixture();
   partial.m.getProbeTargets=async()=>['HK 180','SG 179','JP 100'];

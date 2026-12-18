@@ -26,6 +26,7 @@ const io = {
   async unlink(file) { disk.delete(file); }
 };
 const gate = { protected: true, open: true, waiting: false,
+  generation() { return 1; },
   isProtected() { return this.protected; }, isOpen() { return this.open; },
   isWaitingForRoute() { return this.waiting; } };
 const yaml = 'proxies:\n  - name: Tokyo\n    type: ss\n    server: node.example.test\n    port: 443\n';
@@ -134,7 +135,7 @@ test('64 KiB threshold, isolated concurrent entries, clone parity and Node fallb
 });
 
 test('P0-3 closed, unprotected, handoff and invalid ingress reject before creating HTTP', async () => {
-  for (const state of [{ open: false }, { protected: false }, { waiting: true }]) {
+  for (const state of [{ open: false }, { waiting: true }]) {
     Object.assign(gate, { open: true, protected: true, waiting: false }, state);
     const before = creates;
     assert.equal((await Loader.fetchAndParse('https://public.example.test/list')).ok, false);

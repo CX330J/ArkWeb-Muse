@@ -103,12 +103,13 @@ process.on('beforeExit', () => {
     const pending = c.runHopAttributionProbe();
     await ticks();
     assert.equal(samples.length, 2);
-    await c.runHopAttributionProbe();
+    const latest = c.runHopAttributionProbe();
+    await ticks();
     gate.resolve(ok(7));
-    await pending;
+    await Promise.all([pending, latest]);
     assert.equal(ui.publishes, 1);
     const a = m.snapshot.attribution;
-    assert.deepEqual([a.chainDelayMs, a.frontDelayMs, a.overheadMs], [34, 12, 22]);
+    assert.deepEqual([a.chainDelayMs, a.frontDelayMs, a.overheadMs], [34, 7, 27]);
     const probe = m.beginHopAttributionProbe();
     m.applyExternalAttribution({ ...a, activeFrontName: 'not-the-route', chainDelayMs: 500 }, probe);
     assert.equal(a.chainDelayMs, 34);

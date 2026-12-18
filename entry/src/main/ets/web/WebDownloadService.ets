@@ -29,6 +29,8 @@ import { fileIo, picker } from '@kit.CoreFileKit';
 import { DownloadTaskUiState } from '../contracts/WebContracts';
 import { CoreServices } from '../core/CoreServices';
 import { describeCatchError } from './WebErrorText';
+import { WebEgressGate } from '../proxy/core/WebEgressGate';
+import { extractWebUrlHost, evaluateWebViewLoadIntercept, SchemeActionKind } from './WebSchemeRouter';
 
 const TAG: string = 'WebDownloadService';
 
@@ -390,6 +392,8 @@ export class WebDownloadCoordinator {
   private readonly controller: webview.WebviewController | null = null;
   private readonly delegate: webview.WebDownloadDelegate = new webview.WebDownloadDelegate();
   private readonly cacheDir: string;
+  private readonly proxyRequired: boolean;
+  private readonly proxyGateReady: boolean;
 
   private currentItem: webview.WebDownloadItem | null = null;
   private currentGuid: string = '';
@@ -403,9 +407,12 @@ export class WebDownloadCoordinator {
   private callbacksBound: boolean = false;
   private attached: boolean = false;
 
-  constructor(controller: webview.WebviewController, cacheDir: string) {
+  constructor(controller: webview.WebviewController, cacheDir: string,
+    proxyRequired: boolean = true, proxyGateReady: boolean = true) {
     this.controller = controller;
     this.cacheDir = cacheDir;
+    this.proxyRequired = proxyRequired;
+    this.proxyGateReady = proxyGateReady;
   }
 
   /** Bind the download delegate to this controller (idempotent). */
@@ -455,6 +462,11 @@ export class WebDownloadCoordinator {
 
   private bindDelegateCallbacks(): void {
     this.delegate.onBeforeDownload((item: webview.WebDownloadItem) => {
+      if (!WebEgressGate.isOpen() || (this.proxyRequired && !this.proxyGateReady) ||
+        WebEgressGate.isWaitingForRoute()) {
+        try { item.cancel(); } catch (err) { /* detached item */ }
+        return;
+      }
       if (!this.attached) {
         try {
           item.cancel();
@@ -464,6 +476,13 @@ export class WebDownloadCoordinator {
         return;
       }
       try {
+        const sourceUrl: string = item.getUrl();
+        const decision = evaluateWebViewLoadIntercept(sourceUrl);
+        if (sourceUrl.length === 0 || sourceUrl !== sourceUrl.trim() || extractWebUrlHost(sourceUrl).length === 0 ||
+          decision.action !== SchemeActionKind.ALLOW_IN_WEB) {
+          item.cancel();
+          return;
+        }
         // P2-19: a new download supersedes any previous session. Cancel the
         // stale item and drop its temp file BEFORE it can replace this
         // coordinator's state, so the old transfer never keeps running (or

@@ -577,7 +577,7 @@ function cellular() {
         assert.equal(m.snapshot.verifiedExitReady, !['stop', 'rollback', 'cancelRetry'].includes(failure));
         assert.equal(applied, ok || failure === 'stop' ? 1 : failure === 'rollback' ? 4 : failure === 'transient' ? 3 : 2);
         if (failure === 'proofRetry') assert.equal(proofs, 2);
-        if (failure === 'rollback') assert.equal(m.state, ProxyRuntimeState.ERROR);
+        if (failure === 'rollback') assert.equal(m.state, ProxyRuntimeState.RUNNING);
         if (failure === 'transient') assert.equal(m.state, ProxyRuntimeState.RUNNING);
         m.stopNetworkWatcher();
       }

@@ -21,7 +21,7 @@ assert.match(update,
   /if \(proxySetting === null\) \{\s*return buildErrorState/,
   'a required-proxy check returns before creating a request if the gate is down');
 assert.match(update,
-  /if \(proxyRequired && \(!gateOpen \|\| !Number\.isInteger\(proxyPort\)/,
+  /const validPort:\s*boolean\s*=\s*Number\.isInteger\(proxyPort\)[\s\S]*?if \(!gateOpen \|\| \(proxyRequired && !validPort\)\)/,
   'invalid or unavailable required proxy settings fail closed');
 assert.match(coordinator,
   /fetchLatestGitHubRelease\(currentVersion, proxyPort,[\s\S]*?this\.proxyRequired, WebEgressGate\.isOpen\(\)\)/,

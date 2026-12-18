@@ -31,13 +31,10 @@ import {
 import { MuseAccountProfile } from '../contracts/ProfileContracts';
 
 /**
- * Worker-pool width for batch ping.
- *
- * iter31 cold-start profiling proved 2-hop residential chains saturate at
- * 4 concurrent `/delay` probes: wider waves pile Meta-edge rate limiting onto
- * the same residential transit and turn healthy chains into false timeouts.
+ * Maximum 1-hop worker width. Chained candidates stay at four because the
+ * shared residential transit saturates at wider `/delay` waves.
  */
-export const BATCH_PING_CONCURRENCY: number = 4;
+export const BATCH_PING_CONCURRENCY: number = 8;
 
 /** Shared cursor for the bounded worker pool (ArkTS-safe mutable state). */
 class BatchCursor {
@@ -76,7 +73,11 @@ export async function runBoundedBatch<T>(items: Array<T>, concurrency: number,
   if (total === 0) {
     return;
   }
-  const limit: number = concurrency > 0 ? Math.min(concurrency, total) : 1;
+  const firstText: string = String(items[0]);
+  const parts: Array<string> = firstText.split(' | ');
+  const chained: boolean = parts.length === 3 && parts[0] === '落地出口';
+  const requested: number = chained ? Math.min(concurrency, 4) : concurrency;
+  const limit: number = requested > 0 ? Math.min(requested, total) : 1;
   const state: BatchCursor = new BatchCursor();
   const workers: Array<Promise<void>> = [];
   for (let i = 0; i < limit; i++) {
@@ -190,16 +191,17 @@ export function copyProxyNode(source: ProxyNode): ProxyNode {
  * every other node keeps its identity. The input array is never mutated.
  */
 export function applyDelaysToNodes(nodes: Array<ProxyNode>,
-  delays: Map<string, number>): Array<ProxyNode> {
+  delays: Map<string, number>, clearMissing: boolean = false): Array<ProxyNode> {
   const next: Array<ProxyNode> = [];
   for (let i = 0; i < nodes.length; i++) {
     const node: ProxyNode = nodes[i];
-    const delayMs: number | undefined = delays.get(node.name);
-    if (delayMs === undefined) {
+    const measured: number | undefined = delays.get(node.name);
+    if (measured === undefined && !clearMissing) {
       next.push(node);
       continue;
     }
     const copy: ProxyNode = copyProxyNode(node);
+    const delayMs: number = measured !== undefined ? measured : -1;
     copy.delayMs = delayMs;
     copy.alive = delayMs > 0;
     next.push(copy);
@@ -543,10 +545,7 @@ export function reuseOrRebuildNodeList(previousNodes: Array<ProxyNode>,
   if (!shouldRebuildNodeList(previousLoaded, previousDelays, loaded, delays)) {
     return previousNodes;
   }
-  if (delays.size > 0) {
-    return applyDelaysToNodes(loaded, delays);
-  }
-  return loaded.slice();
+  return applyDelaysToNodes(loaded, delays, true);
 }
 
 /**

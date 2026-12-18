@@ -11,7 +11,7 @@ const ts = require(process.env.TYPESCRIPT_MODULE ||
   'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
 const root = path.resolve(__dirname, '../entry/src/main/ets');
 const log = { info() {}, debug() {}, warn() {}, error() {}, fatal() {} };
-const bridge = { __esModule: true, default: {} };
+const bridge = { __esModule: true, default: { webEgressPort: () => 17894 } };
 let providerBody = 'provider-body';
 const http = {
   RequestMethod: { GET: 'GET' }, HttpDataType: { STRING: 'string' },
@@ -32,7 +32,7 @@ const mocks = {
 const originalLoad = Module._load;
 Module._load = function (name, parent, main) {
   if (name === '../core/WebEgressGate' || name.endsWith('/core/WebEgressGate')) return { WebEgressGate: {
-    isProtected: () => true, isOpen: () => true, isWaitingForRoute: () => false
+    isProtected: () => true, isOpen: () => true, isWaitingForRoute: () => false, generation: () => 1
   } };
   return Object.hasOwn(mocks, name) ? mocks[name] : originalLoad.call(this, name, parent, main);
 };
@@ -248,7 +248,7 @@ async function test(name, body) {
     };
     native.coreStopAsync = async () => { calls.push('cleanup'); return ok; };
     const first = core.start('first'), next = core.start('next');
-    await fire(KERNEL_START_RETRY_DELAY_MS);
+    await fire(250);
     assert.deepEqual(await Promise.all([first, next]), [ok, ok]);
     assert.deepEqual(calls, ['first', 'cleanup', 'first', 'next']);
   });
@@ -263,6 +263,16 @@ async function test(name, body) {
     assert.deepEqual(await start, canceled);
     cleanup.resolve(ok);
     await flush();
+  });
+
+  await test('failed port-conflict cleanup fails closed without retrying start', async native => {
+    const calls = [];
+    native.coreStart = async () => { calls.push('start'); return { ok: false, error: 'address already in use' }; };
+    native.coreStopAsync = async () => { calls.push('stop'); return { ok: false, error: 'stop failed' }; };
+    const result = await core.start('occupied');
+    assert.equal(result.ok, false);
+    assert.match(result.error, /cleanup failed/);
+    assert.deepEqual(calls, ['start', 'stop']);
   });
 
   await test('async stop/status take precedence, map failures and support sync-only bridges', async native => {
@@ -358,7 +368,7 @@ async function test(name, body) {
         { name: 'one', url: 'https://provider.example/nodes' }
       ] }) : final;
     };
-    const opaqueResult = await loader.parsePasted('opaque');
+    const opaqueResult = await loader.parsePasted('opaque', false);
     assert.equal(opaqueResult.rawYaml, yaml, opaqueResult.error);
     assert.deepEqual(inputs, [
       { body: 'opaque', providers: [] },
@@ -366,10 +376,10 @@ async function test(name, body) {
     ]);
     assert.equal(syncCalls, 0);
     delete native.normalizeSubscriptionAsync;
-    assert.equal((await loader.parsePasted('legacy')).rawYaml, yaml);
+    assert.equal((await loader.parsePasted('legacy', false)).rawYaml, yaml);
     assert.equal(syncCalls, 1);
     native.normalizeSubscriptionAsync = async () => { throw Error('worker failed'); };
-    assert.equal((await loader.parsePasted(yaml)).ok, true);
+    assert.equal((await loader.parsePasted(yaml, false)).ok, true);
     assert.equal(syncCalls, 1, 'worker failure uses the existing ArkTS parser');
   });
 
@@ -389,7 +399,7 @@ async function test(name, body) {
     };
     providerBody = 'p'.repeat(limit);
     try {
-      assert.equal((await loader.parsePasted('s'.repeat(limit))).ok, true);
+      assert.equal((await loader.parsePasted('s'.repeat(limit), false)).ok, true);
       assert.deepEqual(sizes, [[limit], [limit, limit, limit]]);
     } finally {
       providerBody = 'provider-body';

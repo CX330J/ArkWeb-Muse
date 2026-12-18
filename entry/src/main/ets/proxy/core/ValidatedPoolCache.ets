@@ -4,8 +4,26 @@ export const VALIDATED_POOL_TTL_MS: number = 24 * 60 * 60 * 1000;
 const MAX_SAMPLES: number = 256;
 /** In-memory latency-sample retention after a memory-pressure trim. */
 export const VALIDATED_POOL_MEMORY_SAMPLE_CAP: number = 64;
-/** Reject pathological cache payloads before JSON.parse allocates them. */
-export const VALIDATED_POOL_MAX_JSON_CHARS: number = 256 * 1024;
+const MAX_MEMBERS: number = 60;
+const MAX_FIELD_LENGTH: number = 512;
+const MAX_IMPORT_CHARS: number = 1048576;
+const MAX_EXPORT_BYTES: number = 131072;
+
+/** Count UTF-8 bytes without allocating an encoded copy of the JSON payload. */
+function utf8ByteLength(value: string): number {
+  let bytes: number = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code: number = value.charCodeAt(i);
+    if (code <= 0x7f) { bytes++; }
+    else if (code <= 0x7ff) { bytes += 2; }
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length &&
+      value.charCodeAt(i + 1) >= 0xdc00 && value.charCodeAt(i + 1) <= 0xdfff) {
+      bytes += 4;
+      i++;
+    } else { bytes += 3; }
+  }
+  return bytes;
+}
 
 interface PoolSample {
   identity: string;
@@ -49,39 +67,78 @@ export class ValidatedPoolCache {
   importJson(raw: string): void {
     this.samples = [];
     this.members = [];
-    if (raw.length === 0 || raw.length > VALIDATED_POOL_MAX_JSON_CHARS) {
-      return;
-    }
+    if (raw.length > MAX_IMPORT_CHARS) { return; }
     try {
       const envelope: PoolEnvelope = JSON.parse(raw);
       if (envelope === null || envelope.version !== 1 || !Array.isArray(envelope.samples)) { return; }
-      this.samples = envelope.samples.filter((sample: PoolSample): boolean => sample !== null &&
+      const validSamples: Array<PoolSample> = envelope.samples.filter((sample: PoolSample): boolean => sample !== null &&
         typeof sample.identity === 'string' && typeof sample.route === 'string' &&
         typeof sample.nodeName === 'string' && typeof sample.network === 'string' &&
         typeof sample.mode === 'string' && typeof sample.topology === 'string' &&
-        Number.isFinite(sample.testedAt) && Number.isFinite(sample.delayMs) && sample.delayMs > 0).slice(-MAX_SAMPLES);
+        Number.isFinite(sample.testedAt) && Number.isFinite(sample.delayMs) && sample.delayMs > 0 &&
+        this.sampleFits(sample));
+      const latestByKey: Map<string, PoolSample> = new Map<string, PoolSample>();
+      for (const sample of validSamples) {
+        const key: string = JSON.stringify([sample.identity, sample.route, sample.mode,
+          sample.network, sample.topology]);
+        const previous: PoolSample | undefined = latestByKey.get(key);
+        if (previous === undefined || sample.testedAt >= previous.testedAt) {
+          latestByKey.set(key, sample);
+        }
+      }
+      this.samples = [];
+      for (const sample of latestByKey.values()) { this.samples.push(sample); }
+      this.samples = this.samples.slice(-MAX_SAMPLES);
       this.members = Array.isArray(envelope.members)
-        ? envelope.members.filter((name: string): boolean => typeof name === 'string').slice(0, 60) : [];
+        ? envelope.members.filter((name: string): boolean => typeof name === 'string')
+          .filter((name: string): boolean => name.length <= MAX_FIELD_LENGTH).slice(0, MAX_MEMBERS) : [];
     } catch (err) { this.samples = []; this.members = []; }
   }
 
   exportJson(): string {
-    const envelope: PoolEnvelope = { version: 1, members: this.members, samples: this.samples };
-    return JSON.stringify(envelope);
+    let json: string = this.serialize();
+    while (utf8ByteLength(json) > MAX_EXPORT_BYTES) {
+      // Geometric eviction bounds serialization work even for worst-case
+      // escaped fields. Members alone can exceed the byte budget too.
+      if (this.samples.length > 0) {
+        this.samples.splice(0, Math.max(1, Math.floor(this.samples.length / 4)));
+      } else if (this.members.length > 0) {
+        this.members.splice(Math.floor(this.members.length * 3 / 4));
+      } else { break; }
+      json = this.serialize();
+    }
+    return json;
   }
 
-  setMembers(members: Array<string>): void { this.members = members.slice(0, 60); }
+  setMembers(members: Array<string>): void {
+    this.members = members.filter((name: string): boolean => name.length <= MAX_FIELD_LENGTH).slice(0, MAX_MEMBERS);
+  }
 
-  /** Drops every cached latency sample and pool membership (reset/teardown). */
+  record(node: ProxyNode, route: string, delayMs: number, network: string,
+    mode: string, topology: string, nowMs: number): void {
+    if (!Number.isFinite(delayMs) || delayMs <= 0 || !Number.isFinite(nowMs)) { return; }
+    const identity: string = poolNodeIdentity(node);
+    const sample: PoolSample = { identity: identity, nodeName: node.name, route: route,
+      delayMs: delayMs, testedAt: nowMs, network: network, mode: mode, topology: topology };
+    if (!this.sampleFits(sample)) { return; }
+    this.samples = this.samples.filter((sample: PoolSample): boolean =>
+      !(sample.identity === identity && sample.route === route && sample.mode === mode &&
+        sample.network === network && sample.topology === topology));
+    this.samples.push(sample);
+    this.samples = this.samples.slice(-MAX_SAMPLES);
+  }
+
+  invalidate(route: string, network: string, mode: string): void {
+    this.samples = this.samples.filter((sample: PoolSample): boolean =>
+      !(sample.route === route && sample.network === network && sample.mode === mode));
+  }
+
   clear(): void {
     this.samples = [];
     this.members = [];
   }
 
-  /**
-   * Evicts the oldest latency samples under system memory pressure, keeping
-   * the newest bounded window that still ranks recent candidates.
-   */
+  /** Keep the existing memory-pressure hook while bounding retained history. */
   trimForMemoryPressure(maxSamples: number = VALIDATED_POOL_MEMORY_SAMPLE_CAP): void {
     let safeMax: number = VALIDATED_POOL_MEMORY_SAMPLE_CAP;
     if (Number.isFinite(maxSamples) && maxSamples > 0) {
@@ -92,22 +149,16 @@ export class ValidatedPoolCache {
     }
   }
 
-  record(node: ProxyNode, route: string, delayMs: number, network: string,
-    mode: string, topology: string, nowMs: number): void {
-    if (!Number.isFinite(delayMs) || delayMs <= 0) { return; }
-    const identity: string = poolNodeIdentity(node);
-    this.samples = this.samples.filter((sample: PoolSample): boolean =>
-      !(sample.identity === identity && sample.route === route && sample.mode === mode &&
-        sample.network === network && sample.topology === topology));
-    const sample: PoolSample = { identity: identity, nodeName: node.name, route: route,
-      delayMs: delayMs, testedAt: nowMs, network: network, mode: mode, topology: topology };
-    this.samples.push(sample);
-    this.samples = this.samples.slice(-MAX_SAMPLES);
+  private sampleFits(sample: PoolSample): boolean {
+    // Never truncate matching keys: a shortened route could alias another node.
+    return sample.identity.length <= MAX_FIELD_LENGTH && sample.nodeName.length <= MAX_FIELD_LENGTH &&
+      sample.route.length <= MAX_FIELD_LENGTH && sample.network.length <= MAX_FIELD_LENGTH &&
+      sample.mode.length <= MAX_FIELD_LENGTH && sample.topology.length <= MAX_FIELD_LENGTH;
   }
 
-  invalidate(route: string, network: string, mode: string): void {
-    this.samples = this.samples.filter((sample: PoolSample): boolean =>
-      !(sample.route === route && sample.network === network && sample.mode === mode));
+  private serialize(): string {
+    const envelope: PoolEnvelope = { version: 1, members: this.members, samples: this.samples };
+    return JSON.stringify(envelope);
   }
 
   /** Exact, recent successes on any radio can prioritize a fresh probe.
@@ -149,9 +200,19 @@ export class ValidatedPoolCache {
       if (mode === 'chained' && sample.route === sample.nodeName) { continue; }
       // A renamed front may change the structured route label too. Keep its
       // ranking score, but never revive the old structured route by substring.
-      if (sample.route === sample.nodeName) { delays.set(node.name, sample.delayMs); }
-      else if (node.name === sample.nodeName) { delays.set(sample.route, sample.delayMs); }
-      delays.set(node.name, sample.delayMs);
+      if (mode === 'chained') {
+        // A chained score belongs to its full route. Never restore a plain
+        // node alias from a chained sample, including legacy renamed entries.
+        if (node.name === sample.nodeName && sample.route !== sample.nodeName &&
+          sample.route !== node.name) {
+          delays.set(sample.route, sample.delayMs);
+        }
+      } else if (sample.route === sample.nodeName) {
+        delays.set(node.name, sample.delayMs);
+      } else if (node.name === sample.nodeName) {
+        delays.set(sample.route, sample.delayMs);
+        delays.set(node.name, sample.delayMs);
+      }
     }
     this.members = this.members.filter((name: string): boolean => delays.has(name));
     return delays;
