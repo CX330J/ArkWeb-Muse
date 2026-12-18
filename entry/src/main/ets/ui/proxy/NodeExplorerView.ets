@@ -432,6 +432,8 @@ export class NodeExplorerDataSource implements IDataSource {
     for (const row of this.data) { retained.set(row.key, row); }
     const occurrences: Map<string, number> = new Map<string, number>();
     const rows: Array<NodeExplorerRowState> = [];
+    const changedIndices: Array<number> = [];
+    let sameKeys: boolean = this.data.length === next.length;
     for (let i = 0; i < next.length; i++) {
       const node: ProxyNode = next[i];
       const identity: string = nodeExplorerIdentity(node);
@@ -439,16 +441,24 @@ export class NodeExplorerDataSource implements IDataSource {
       occurrences.set(identity, ordinal + 1);
       const key: string = JSON.stringify([identity, ordinal]);
       const snapshot: string = snapshots[i] ?? JSON.stringify(node);
+      if (sameKeys && this.data[i].key !== key) { sameKeys = false; }
       let row: NodeExplorerRowState | undefined = retained.get(key);
       if (row === undefined) {
         row = new NodeExplorerRowState(key, snapshotNode(node), snapshot);
       } else if (row.snapshot !== snapshot || !visibleNodeEqual(row.node, node)) {
         row.snapshot = snapshot;
         row.node = snapshotNode(node);
+        changedIndices.push(i);
       }
       rows.push(row);
     }
     this.data = rows;
+    if (sameKeys) {
+      for (let i = 0; i < changedIndices.length; i++) {
+        for (const listener of this.listeners) { listener.onDataChange(changedIndices[i]); }
+      }
+      return;
+    }
     for (const listener of this.listeners) { listener.onDataReloaded(); }
   }
 
@@ -493,14 +503,14 @@ export struct NodeExplorerView {
   @Prop @Watch('scheduleDataRebuild') activeNodeName: string = '';
   @Prop @Watch('scheduleDataRebuild') purityEntries: Array<NodePurityEntry> = [];
   /** Name of the node whose single-node probe is in flight ('' = none). */
-  @Prop @Watch('onRowVisualChanged') pingingNodeName: string = '';
+  @Prop pingingNodeName: string = '';
   /**
    * Live chained-pool membership (exact node names). When non-empty and
    * `isChainedMode` is true, eligible rows get a `链式池` badge and the rest
    * a subtle `池外` marker. Optional — existing hosts compile unchanged.
    */
   @Prop @Watch('onChainedEligibleChanged') chainedEligibleNames: Array<string> = [];
-  @Prop @Watch('onRowVisualChanged') isChainedMode: boolean = false;
+  @Prop isChainedMode: boolean = false;
   /**
    * Resolved landing exit name (chained mode only). Shown beside the mode
    * badge so `落地出口` is always visible; ignored in standard mode.
@@ -508,7 +518,7 @@ export struct NodeExplorerView {
   @Prop landingDisplayName: string = '';
   /** True while a batch speed test runs (gates the recovery CTA label). */
   @Prop batchTesting: boolean = false;
-  @StorageProp(PROXY_UI_DARK_KEY) @Watch('onRowVisualChanged') darkMode: boolean = isProxyUiDark();
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   // ---- callbacks ----------------------------------------------------------
   onSelectNode: (nodeName: string) => void = () => {};
@@ -558,7 +568,7 @@ export struct NodeExplorerView {
    * on the VERY NEXT FRAME (0ms perceived latency) instead of waiting for the
    * host echo; a 2s safety timer retires it if the host rejects/ignores.
    */
-  @State @Watch('onRowVisualChanged') private pendingActiveName: string = '';
+  @State private pendingActiveName: string = '';
   /** Safety timeout that retires the optimistic selection (ms handle). */
   private pendingActiveTimer: number = -1;
 
@@ -790,10 +800,6 @@ export struct NodeExplorerView {
     if (!visibleWindowEqual(this.visibleTimedOutRows, nextTimedOut)) { this.visibleTimedOutRows = nextTimedOut; }
     this.primarySource.replaceAll(nextRows, this.rowSnapshots(nextRows));
     this.timeoutSource.replaceAll(nextTimedOut, this.rowSnapshots(nextTimedOut));
-  }
-
-  private onRowVisualChanged(): void {
-    if (!this.disposed) { this.publishVisibleWindows(); }
   }
 
   private rowSnapshots(rows: Array<ProxyNode>): Array<string> {

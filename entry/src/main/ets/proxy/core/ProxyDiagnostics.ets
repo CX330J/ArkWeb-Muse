@@ -21,6 +21,21 @@ export const PROXY_DIAG_MEMORY_TRIM_ENTRIES: number = 50;
 /** Coalesce bursts of controller failures into one bounded asynchronous write. */
 const PROXY_DIAG_PERSIST_DELAY_MS: number = 200;
 
+function utf8ByteLength(value: string): number {
+  let bytes: number = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code: number = value.charCodeAt(i);
+    if (code < 0x80) { bytes++; }
+    else if (code < 0x800) { bytes += 2; }
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length &&
+      value.charCodeAt(i + 1) >= 0xdc00 && value.charCodeAt(i + 1) <= 0xdfff) {
+      bytes += 4;
+      i++;
+    } else { bytes += 3; }
+  }
+  return bytes;
+}
+
 /** Whitelisted event identifiers (anything else is rejected to `'unknown'`). */
 const ALLOWED_EVENTS: Set<string> = new Set<string>([
   'enable_start',
@@ -234,11 +249,22 @@ class ProxyDiagnosticsStore {
     return this.list(limit).map((row: ProxyDiagEntry): string => formatDiagEntryLine(row)).join('\n');
   }
 
-  clear(): void {
-    this.session.revision++;
-    this.session.entries = [];
-    this.session.bytes = 0;
-    this.schedulePersist();
+  clear(): Promise<void> {
+    if (this.persistTimer !== -1) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = -1;
+    }
+    const session: DiagnosticsSession = this.session;
+    session.revision++;
+    session.entries = [];
+    session.bytes = 0;
+    this.writes = this.writes.then(async (): Promise<void> => {
+      await session.hydration;
+      if (session.path.length === 0) { return; }
+      try { await fileIo.unlink(session.path); } catch (_) { /* absent journal */ }
+      try { await fileIo.unlink(session.path + '.tmp'); } catch (_) { /* absent temp */ }
+    });
+    return this.writes;
   }
 
   trimForMemoryPressure(maxEntries: number = PROXY_DIAG_MEMORY_TRIM_ENTRIES): void {
@@ -291,10 +317,11 @@ class ProxyDiagnosticsStore {
         return;
       }
       const payload: string = session.entries.map((row: ProxyDiagEntry): string => JSON.stringify(row)).join('\n');
+      const payloadBytes: number = utf8ByteLength(payload);
       const file: fileIo.File = await fileIo.open(temp,
         fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
       try {
-        if (await fileIo.write(file.fd, payload) !== payload.length) { throw new Error('Short write'); }
+        if (await fileIo.write(file.fd, payload) !== payloadBytes) { throw new Error('Short write'); }
         await fileIo.fsync(file.fd);
       } finally {
         await fileIo.close(file);

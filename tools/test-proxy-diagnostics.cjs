@@ -56,13 +56,13 @@ const {
 
 const managerSource = fs.readFileSync(path.resolve(__dirname,
   '../entry/src/main/ets/proxy/core/ProxyManager.ets'), 'utf8');
-const shutdownStart = managerSource.indexOf('shutdown(): void {');
+const shutdownStart = managerSource.indexOf('async shutdown(): Promise<void> {');
 const shutdownEnd = managerSource.indexOf('// IProxyManager surface', shutdownStart);
 assert.ok(shutdownStart >= 0 && shutdownEnd > shutdownStart, 'manager shutdown is present');
 const shutdownBody = managerSource.slice(shutdownStart, shutdownEnd);
 assert.ok(shutdownBody.indexOf('ProxyDiagnostics.flush()') >= 0,
   'manager shutdown explicitly flushes diagnostics');
-assert.ok(shutdownBody.indexOf('ProxyDiagnostics.flush()') < shutdownBody.indexOf('MihomoCore.stop()'),
+assert.ok(shutdownBody.indexOf('await ProxyDiagnostics.flush()') < shutdownBody.indexOf('MihomoCore.stop()'),
   'diagnostics flush precedes native teardown');
 
 (async () => {
@@ -79,7 +79,7 @@ try {
   // 2. Persistence & reload
   const dir = path.join(os.tmpdir(), 'diag-sim');
   await ProxyDiagnostics.configure(dir);
-  ProxyDiagnostics.clear();
+  await ProxyDiagnostics.clear();
   ProxyDiagnostics.record('hot_reload_start', true, 0, 12, 'bg');
   ProxyDiagnostics.record('hot_reload_fail', false, 3, 450, 'rollback_put');
   ProxyDiagnostics.record('evil_unlisted_event', false, 500, 10, 'https://leak.invalid');
@@ -119,7 +119,7 @@ try {
   failWrite = false;
 
   // 5. UI reads never cause persistence; an explicit async flush coalesces the burst.
-  ProxyDiagnostics.clear();
+  await ProxyDiagnostics.clear();
   await ProxyDiagnostics.flush();
   writeCount = 0;
   for (let i = 0; i < 100; i++) {
@@ -151,11 +151,9 @@ try {
   // 7. Clear cancels a pending write and removes the journal.
   ProxyDiagnostics.record('handoff_start', true);
   assert.equal(pendingTimers.size, 1);
-  ProxyDiagnostics.clear();
+  await ProxyDiagnostics.clear();
   assert.equal(ProxyDiagnostics.count(), 0);
-  assert.equal(pendingTimers.size, 1, 'clear coalesces behind pending persistence');
-  await ProxyDiagnostics.flush();
-  assert.equal(pendingTimers.size, 0);
+  assert.equal(pendingTimers.size, 0, 'clear cancels the pending debounce before unlinking');
   assert.equal(files.has(dir + PROXY_DIAG_FILENAME), false);
 
   // Hydration merges early records; a clear invalidates the pending historical read.
@@ -168,7 +166,7 @@ try {
   await ProxyDiagnostics.flush();
   files.set('/early-clear' + PROXY_DIAG_FILENAME, history);
   const cleared = ProxyDiagnostics.configure('/early-clear');
-  ProxyDiagnostics.clear();
+  await ProxyDiagnostics.clear();
   ProxyDiagnostics.record('handoff_ok', true);
   await cleared;
   assert.equal(ProxyDiagnostics.count(), 1);

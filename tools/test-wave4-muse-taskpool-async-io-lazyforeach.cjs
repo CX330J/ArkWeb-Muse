@@ -81,7 +81,7 @@ Module._load = function(name, parent, main) {
 };
 require.extensions['.ets'] = (module, file) => {
   let text = fs.readFileSync(file, 'utf8').replace(/^@Concurrent\s*$/gm, '').replace(/^@Observed\s*$/gm, '');
-  if (file.endsWith('NodeExplorerView.ets')) text = text.split('@Component\nstruct NodeExplorerLazyRow')[0];
+  if (file.endsWith('NodeExplorerView.ets')) text = text.replace(/\r\n/g, '\n').split('@Component\nstruct NodeExplorerLazyRow')[0];
   module._compile(ts.transpileModule(text, {
     compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
   }).outputText, file);
@@ -301,9 +301,10 @@ test('5000 lazy rows use unique stable identities and observed equal-count updat
   const base = Loader.parseYaml(yaml).proxies[0];
   const nodes = Array.from({ length: 5000 }, (_, i) => ({ ...base, server: 'n' + i + '.example.test' }));
   nodes[1] = { ...nodes[0] };
+  const component = read('ui/proxy/NodeExplorerView');
   const source = new Source();
-  let reloads = 0;
-  const listener = { onDataReloaded() { reloads++; } };
+  let reloads = 0, changes = 0;
+  const listener = { onDataReloaded() { reloads++; }, onDataChange() { changes++; } };
   source.registerDataChangeListener(listener); source.registerDataChangeListener(listener);
   source.replaceAll(nodes);
   assert.equal(source.totalCount(), 5000);
@@ -313,15 +314,18 @@ test('5000 lazy rows use unique stable identities and observed equal-count updat
   assert.equal(source.getData(2), retained);
   assert.equal(retained.key, key);
   assert.equal(retained.node.delayMs, 42);
+  assert.equal(reloads, 1, 'equal visible keys update retained rows without a full reload');
+  assert.equal(changes, 5000, 'changed row states notify by index');
   source.replaceAll([nodes[2]]);
   assert.equal(source.getData(0).key, key, 'filter/reorder retains business identity');
   source.replaceAll([nodes[3]]);
   assert.equal(source.getData(0).node.server, nodes[3].server, 'equal counts notify new membership');
-  assert.equal(reloads, 4);
+  assert.equal(reloads, 3);
   source.unregisterDataChangeListener(listener);
   source.replaceAll([]);
-  assert.equal(reloads, 4);
-  const component = read('ui/proxy/NodeExplorerView');
+  assert.equal(reloads, 3);
+  assert.match(component, /listener\.onDataChange\(changedIndices\[i\]\)/);
+  assert.doesNotMatch(component, /onRowVisualChanged/);
   assert.equal((component.match(/LazyForEach\(this\.(?:primarySource|timeoutSource)/g) || []).length, 2);
   assert.equal((component.match(/\.cachedCount\(8\)/g) || []).length, 2);
   assert.match(component, /@ObjectLink model: NodeExplorerRowState/);

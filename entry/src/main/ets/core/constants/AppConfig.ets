@@ -41,46 +41,38 @@ export const WEB_SOCKET_IDLE_TIMEOUT_S: number = 90;
  * Returns true only for https + allowed host.
  */
 export function isAllowedMuseHost(url: string): boolean {
-  if (url.length === 0 || url.length <= HTTPS_PREFIX.length) {
+  if (url.length === 0 || url.length <= HTTPS_PREFIX.length ||
+    /[\x00-\x20\x7f\\]/.test(url) || /%(?:0[0-9a-f]|1[0-9a-f]|5c|7f)/i.test(url)) {
     return false;
   }
-  if (!url.startsWith(HTTPS_PREFIX)) {
+  if (!url.toLowerCase().startsWith(HTTPS_PREFIX)) {
     return false;
   }
   const rest: string = url.substring(HTTPS_PREFIX.length);
-  let host: string = rest;
-  const slashIndex: number = rest.indexOf('/');
-  if (slashIndex >= 0) {
-    host = rest.substring(0, slashIndex);
-  }
-  const queryIndex: number = host.indexOf('?');
-  if (queryIndex >= 0) {
-    host = host.substring(0, queryIndex);
-  }
-  const hashIndex: number = host.indexOf('#');
-  if (hashIndex >= 0) {
-    host = host.substring(0, hashIndex);
-  }
-  // Strip userinfo (https://user:pass@host).
-  const atIndex: number = host.lastIndexOf('@');
-  if (atIndex >= 0) {
-    host = host.substring(atIndex + 1);
-  }
-  // Strip port; IPv6 literals can never match the allowlist, so cutting at
-  // the first colon is sufficient and always safe here.
-  const colonIndex: number = host.indexOf(':');
-  if (colonIndex >= 0) {
-    host = host.substring(0, colonIndex);
-  }
-  const normalized: string = host.toLowerCase();
-  if (normalized.length === 0) {
+  const endIndex: number = rest.search(/[/?#]/);
+  const authority: string = endIndex >= 0 ? rest.substring(0, endIndex) : rest;
+  if (authority.length === 0 || /[@\[\]%]/.test(authority)) {
     return false;
   }
-  if (normalized === MUSE_BASE_HOST) {
-    return true;
+  const colonIndex: number = authority.indexOf(':');
+  let host: string = authority;
+  if (colonIndex >= 0) {
+    if (authority.indexOf(':', colonIndex + 1) >= 0) { return false; }
+    host = authority.substring(0, colonIndex);
+    const portText: string = authority.substring(colonIndex + 1);
+    if (!/^[0-9]{1,5}$/.test(portText)) { return false; }
+    const port: number = Number(portText);
+    if (port < 1 || port > 65535) { return false; }
   }
-  // Exact subdomain match: "<label>.muse.ai". A suffix like
-  // "evil-muse.ai" or "muse.ai.evil.com" must not pass.
+  const normalized: string = host.toLowerCase();
+  if (normalized.length === 0 || normalized.length > 253 || normalized.endsWith('.')) { return false; }
+  const labels: Array<string> = normalized.split('.');
+  for (const label of labels) {
+    if (label.length === 0 || label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) {
+      return false;
+    }
+  }
+  if (normalized === MUSE_BASE_HOST) { return true; }
   const suffix: string = '.' + MUSE_BASE_HOST;
   return normalized.length > suffix.length && normalized.endsWith(suffix);
 }

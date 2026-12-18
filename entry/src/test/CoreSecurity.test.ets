@@ -145,6 +145,7 @@ export default function coreSecurityTest() {
       expect(isAllowedMuseHost('https://auth.muse.ai/login?x=1')).assertTrue();
       expect(isAllowedMuseHost('https://www.muse.ai/home#top')).assertTrue();
       expect(isAllowedMuseHost('https://MUSE.AI/path')).assertTrue();
+      expect(isAllowedMuseHost('https://muse.ai:443')).assertTrue();
     });
 
     it('rejectsNonHttpsSchemes', 0, () => {
@@ -157,6 +158,11 @@ export default function coreSecurityTest() {
       expect(isAllowedMuseHost('https://evil-muse.ai')).assertFalse();
       expect(isAllowedMuseHost('https://muse.ai.evil.com')).assertFalse();
       expect(isAllowedMuseHost('https://muse.ai:8443@evil.com')).assertFalse();
+      expect(isAllowedMuseHost('https://evil.test\\@muse.ai/')).assertFalse();
+      expect(isAllowedMuseHost('https://evil.test%5c.muse.ai/')).assertFalse();
+      expect(isAllowedMuseHost('https://muse.ai./')).assertFalse();
+      expect(isAllowedMuseHost('https://muse.ai:70000/')).assertFalse();
+      expect(isAllowedMuseHost('https://[::1]/')).assertFalse();
     });
 
     it('rejectsGarbageAndEmpty', 0, () => {

@@ -29,9 +29,9 @@ assert.match(coordinator,
 console.log('PASS GitHub update checks fail closed and pin explicit request transport');
 
 assert.match(cloudPush,
-  /usingProxy:\s*false[\s\S]*?usingCache:\s*false[\s\S]*?reuseConnections:\s*false/,
-  'cloud push explicitly uses direct uncached non-reused requests');
+  /usingProxy:\s*proxy[\s\S]*?usingCache:\s*false[\s\S]*?reuseConnections:\s*false[\s\S]*?generation/,
+  'cloud push requires its validated proxy and guards asynchronous completion');
 assert.match(museTimer,
-  /usingCache:\s*false[\s\S]*?usingProxy:\s*false[\s\S]*?reuseConnections:\s*false/,
-  'personal push timer explicitly uses direct uncached non-reused requests');
+  /usingCache:\s*false[\s\S]*?usingProxy:\s*proxy[\s\S]*?reuseConnections:\s*false[\s\S]*?generation/,
+  'personal push timer requires its validated proxy and guards asynchronous completion');
 console.log('PASS cloud push and MuseTimer pin their explicit direct-request options');

@@ -245,21 +245,29 @@ test('P2 cold-start ordinary paragraph, SVG and streaming text churn performs ze
   assert.equal([...f.timers.values()].filter(item => item.delay === NAV_HOLD_NONNAV_COALESCE_MS).length, 0);
 });
 
-test('P2 actual nav mutations are synchronous and stylesheet changes still coalesce', () => {
+test('P2 actual nav mutations are animation-frame batched and stylesheet changes still coalesce', () => {
   const f = iconFixture();
   let before = f.reads();
   const target = f.node('div', { closest: selector => selector === 'nav' ? f.nav : null });
   f.observer([{ target, addedNodes: [f.node('path')], removedNodes: [] }]);
-  assert.ok(f.reads() > before, 'nav subtree update remains zero-delay');
+  assert.equal(f.reads(), before, 'nav geometry is deferred to a coalesced animation frame');
+  assert.equal(f.idleCallbacks.length, 1, 'one animation frame is queued');
+  f.idleCallbacks.shift()();
+  assert.ok(f.reads() > before, 'nav subtree update runs in the animation-frame batch');
   before = f.reads();
   f.observer([{ target: f.node('main'), addedNodes: [], removedNodes: [f.node('section', {
     querySelector: selector => selector === 'nav' ? f.nav : null
   })] }]);
-  assert.ok(f.reads() > before, 'nav removal remains zero-delay');
+  assert.equal(f.reads(), before, 'nav removal is deferred');
+  assert.equal(f.idleCallbacks.length, 1, 'nav removal queues one frame');
+  f.idleCallbacks.shift()();
+  assert.ok(f.reads() > before, 'nav removal is measured in the animation-frame batch');
   const style = f.node('style', { matches: selector => selector === 'style,link[rel=stylesheet]' });
   before = f.reads();
   for (let i = 0; i < 20; i++) f.observer([{ target: f.node('head'), addedNodes: [style], removedNodes: [] }]);
   assert.equal(f.reads(), before);
+  assert.equal(f.idleCallbacks.length, 1, 'stylesheet mutations coalesce behind one animation frame');
+  f.idleCallbacks.shift()();
   const timers = [...f.timers.values()].filter(item => item.delay === NAV_HOLD_NONNAV_COALESCE_MS);
   assert.equal(timers.length, 1);
   timers[0].callback();
@@ -278,8 +286,9 @@ test('P2 image decoding performs all geometry reads before any writes and isolat
     img('broken', 900, '', true), img('off-2', -100)]);
   const timer = [...f.timers.values()].find(item => item.delay === ICON_RETRY_SCAN_DELAY_MS);
   assert.ok(timer); timer.callback();
-  assert.deepEqual(order, ['read-off-1', 'read-visible', 'read-broken', 'read-off-2', 'write-off-1', 'write-off-2']);
-  assert.deepEqual(changed, ['off-1', 'off-2']);
+  while (f.idleCallbacks.length > 0) f.idleCallbacks.shift()();
+  assert.deepEqual(order, ['write-off-1', 'write-visible', 'write-broken', 'write-off-2']);
+  assert.deepEqual(changed, ['off-1', 'visible', 'broken', 'off-2']);
 });
 
 test('P2 render recovery cancels timer zero and positive IDs, including disposed hosts', () => {
@@ -417,6 +426,9 @@ Module._load = function (name, parent, main) {
   if (name === '@kit.NetworkKit') return { http: { HttpDataType: { STRING: 1 }, RequestMethod: { GET: 'GET' },
     createHttp: () => ({ request: async (url, options) => { requests.push({ url, options }); return response(url); },
       destroy: () => { destroyed++; } }) } };
+  if (name === '@kit.ArkWeb') return { webview: {} };
+  if (name === 'libmihomo.so') return { default: { webEgressPort: () => 31999 } };
+  if (name === '../core/WebEgressGate' || name.endsWith('/core/WebEgressGate')) return { WebEgressGate: { isProtected: () => true, isOpen: () => true, isWaitingForRoute: () => false } };
   if (name.endsWith('/core/MihomoCore')) return { MihomoCore: { normalizeSubscription: raw => {
     nativeCalls++; return JSON.stringify(normalize(JSON.parse(raw)));
   } } };
@@ -425,7 +437,6 @@ Module._load = function (name, parent, main) {
   return originalLoad.call(this, name, parent, main);
 };
 const loader = require(path.join(root, 'proxy/subscription/SubscriptionLoader.ets'));
-Module._load = originalLoad;
 const { SubscriptionLoader: Loader, MAX_SUBSCRIPTION_BODY_BYTES: limit } = loader;
 const node = i => `  - name: n${i}\n    type: ss\n    server: public${i}.example\n    port: 443`;
 
@@ -528,4 +539,4 @@ test('P1 provider bytes and count are bounded and all provider requests are dest
 (async () => {
   for (const item of cases) { await item.body(); console.log('PASS ' + item.name); }
   console.log(`Cycle 15 audit fixes: ${cases.length} behavioral tests passed.`);
-})().catch(error => { console.error(error); process.exitCode = 1; });
+})().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => { Module._load = originalLoad; });

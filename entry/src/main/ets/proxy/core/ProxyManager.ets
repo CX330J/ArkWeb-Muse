@@ -2577,7 +2577,7 @@ export class ProxyManagerImpl implements IProxyManager {
   async init(context: Object, filesDir: string, bundleCodeDir: string): Promise<void> {
     if (this.poolTasksStopped) { return; }
     this.filesDir = filesDir;
-    ProxyDiagnostics.configure(filesDir);
+    await ProxyDiagnostics.configure(filesDir);
     removeActiveConfigFile(filesDir + ACTIVE_CONFIG_FILENAME + '.candidate');
     this.bundleCodeDir = bundleCodeDir;
     // Phase 2 passes concrete implementations; this branch compiles against
@@ -2685,11 +2685,8 @@ export class ProxyManagerImpl implements IProxyManager {
    * Block native ingress and invalidate pending work before stopping the
    * kernel, so no stale continuation can resurrect the discarded runtime.
    */
-  shutdown(): void {
+  async shutdown(): Promise<void> {
     if (this.poolTasksStopped) { return; }
-    // Persist the final coalesced diagnostic burst before teardown can stop
-    // the ability or discard the shared manager.
-    ProxyDiagnostics.flush();
     // Close the egress barrier first. A failed or still-running native stop
     // must never leave ArkWeb with a direct route during disposal.
     this.blockEgress();
@@ -2710,6 +2707,8 @@ export class ProxyManagerImpl implements IProxyManager {
     this.foregroundCatchupPending = false;
     this.clearNetworkTransition();
     this.snapshot.verifiedExitReady = false;
+    // Drain the async journal after ingress is closed but before native teardown.
+    await ProxyDiagnostics.flush();
     const stopped: CoreOpResult = MihomoCore.stop();
     if (!stopped.ok) {
       this.fail('shutdown: mihomo stop failed; egress remains blocked');

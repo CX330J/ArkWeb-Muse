@@ -20,6 +20,7 @@
  */
 
 import { http } from '@kit.NetworkKit';
+import type { MihomoNativeApi } from 'libmihomo.so';
 import { MihomoCore } from '../core/MihomoCore';
 import {
   ProxyNode,
@@ -1559,13 +1560,9 @@ export async function parseSubscriptionYamlAsync(yaml: string): Promise<ParsedSu
 
 // The native ingress routes protected and explicitly authorized DIRECT modes.
 // Subscription and provider requests must never bypass the barrier.
-interface SubscriptionIngress {
-  webEgressPort(): number;
-}
-
 async function subscriptionProxy(): Promise<http.HttpProxy> {
   const gate = await import('../core/WebEgressGate');
-  const native: SubscriptionIngress = (await import('libmihomo.so')).default;
+  const native: MihomoNativeApi = (await import('libmihomo.so')).default;
   if (!gate.WebEgressGate.isProtected() || !gate.WebEgressGate.isOpen() || gate.WebEgressGate.isWaitingForRoute()) {
     throw new Error('subscription egress unavailable');
   }

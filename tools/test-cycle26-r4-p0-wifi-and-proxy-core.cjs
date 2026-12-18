@@ -25,6 +25,14 @@ const { MihomoCore } = load('core/MihomoCore');
 const disk = new Map();
 const writes = [];
 Object.assign(kit['@kit.CoreFileKit'].fileIo, {
+  OpenMode: { CREATE: 1, READ_WRITE: 2, TRUNC: 4 },
+  async access(key) { return disk.has(key); }, async mkdir() {},
+  async open(key) { return { fd: key }; },
+  async write(key, body) { writes.push(key); disk.set(key, body); return Buffer.byteLength(body); },
+  async readText(key) { if (!disk.has(key)) throw Error('ENOENT'); return disk.get(key); },
+  async fsync() {}, async close() {},
+  async rename(from, to) { disk.set(to, disk.get(from)); disk.delete(from); },
+  async unlink(key) { disk.delete(key); },
   accessSync: key => disk.has(key), mkdirSync() {}, closeSync() {},
   openSync: key => ({ fd: key }), readTextSync: key => disk.get(key),
   writeSync(key, body) { writes.push(key); disk.set(key, body); },

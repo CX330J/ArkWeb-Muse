@@ -16,6 +16,7 @@ require.extensions['.ets'] = (m, f) => {
     compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
   }).outputText, f);
 };
+const { isAllowedMuseHost } = require('../entry/src/main/ets/core/constants/AppConfig.ets');
 
 let systemGrantStatus = 0;
 let systemRequestResult = 0;
@@ -148,6 +149,16 @@ function permissionUiContext(choice, dialogs) {
 }
 
 (async () => {
+  await test('Muse host validator rejects browser authority normalization ambiguities', async () => {
+    assert.equal(isAllowedMuseHost('https://muse.ai'), true);
+    assert.equal(isAllowedMuseHost('https://evil.test\\@muse.ai/'), false);
+    assert.equal(isAllowedMuseHost('https://evil.test%5c.muse.ai/'), false);
+    assert.equal(isAllowedMuseHost('https://muse.ai./'), false);
+    assert.equal(isAllowedMuseHost('https://muse.ai:0/'), false);
+    assert.equal(isAllowedMuseHost('https://muse.ai:65536/'), false);
+    assert.equal(isAllowedMuseHost('https://[::1]/'), false);
+    assert.equal(isAllowedMuseHost('https://muse.ai/%0a'), false);
+  });
   await test('trusted permission origins are strict bare HTTPS Muse origins', () => {
     const accepted = [
       ['https://muse.ai', 'https://muse.ai'],

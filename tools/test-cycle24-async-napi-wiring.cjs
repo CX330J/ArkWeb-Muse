@@ -11,7 +11,7 @@ const ts = require(process.env.TYPESCRIPT_MODULE ||
   'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
 const root = path.resolve(__dirname, '../entry/src/main/ets');
 const log = { info() {}, debug() {}, warn() {}, error() {}, fatal() {} };
-const bridge = { default: {} };
+const bridge = { __esModule: true, default: {} };
 let providerBody = 'provider-body';
 const http = {
   RequestMethod: { GET: 'GET' }, HttpDataType: { STRING: 'string' },
@@ -31,6 +31,9 @@ const mocks = {
 };
 const originalLoad = Module._load;
 Module._load = function (name, parent, main) {
+  if (name === '../core/WebEgressGate' || name.endsWith('/core/WebEgressGate')) return { WebEgressGate: {
+    isProtected: () => true, isOpen: () => true, isWaitingForRoute: () => false
+  } };
   return Object.hasOwn(mocks, name) ? mocks[name] : originalLoad.call(this, name, parent, main);
 };
 require.extensions['.ets'] = (module, filename) => {
@@ -44,7 +47,6 @@ const { KERNEL_STOP_START_GRACE_MS, KERNEL_START_RETRY_DELAY_MS } =
   require(path.join(root, 'proxy/core/ProxyRecoveryPolicy.ets'));
 const { ProxyRuntimeState: state, ProxyMode } = require(path.join(root, 'contracts/ProxyContracts.ets'));
 const { SubscriptionLoader: loader } = require(path.join(root, 'proxy/subscription/SubscriptionLoader.ets'));
-Module._load = originalLoad;
 
 const pending = new Map();
 let nextTimer = 0;
@@ -98,7 +100,7 @@ const ok = { ok: true };
 const canceled = { ok: false, error: 'start canceled by stop' };
 async function test(name, body) {
   now += 1000;
-  const native = { webEgressBlock() {}, coreStop: () => ok };
+  const native = { webEgressBlock() {}, webEgressPort: () => 31999, coreStop: () => ok };
   bridge.default = native;
   let watchdog;
   try {
@@ -288,7 +290,9 @@ async function test(name, body) {
     const page = manager();
     const enabling = page.enableInternal(false);
     await flush();
-    page.shutdown();
+    const shutdown = page.shutdown();
+    await flush();
+    await shutdown;
     assert.deepEqual(events, ['status', 'sync shutdown']);
     const disposedState = page.state;
     status.resolve({ ok: true, running: 1 });
@@ -333,7 +337,7 @@ async function test(name, body) {
       assert.equal(page.state, state.STOPPING);
       assert.equal(page.snapshot.verifiedExitReady, false);
       assert.equal(removed, false);
-      if (outcome === 'shutdown') page.shutdown();
+      if (outcome === 'shutdown') await page.shutdown();
       stop.resolve({ ok: outcome !== 'failed' });
       await disabling;
       if (outcome === 'failed') assert.equal(page.state, state.ERROR);
@@ -354,7 +358,8 @@ async function test(name, body) {
         { name: 'one', url: 'https://provider.example/nodes' }
       ] }) : final;
     };
-    assert.equal((await loader.parsePasted('opaque')).rawYaml, yaml);
+    const opaqueResult = await loader.parsePasted('opaque');
+    assert.equal(opaqueResult.rawYaml, yaml, opaqueResult.error);
     assert.deepEqual(inputs, [
       { body: 'opaque', providers: [] },
       { body: 'opaque', providers: [{ name: 'one', body: 'provider-body' }] }
@@ -397,4 +402,5 @@ async function test(name, body) {
   Date.now = realNow;
   global.setTimeout = timers.setTimeout;
   global.clearTimeout = timers.clearTimeout;
+  Module._load = originalLoad;
 });

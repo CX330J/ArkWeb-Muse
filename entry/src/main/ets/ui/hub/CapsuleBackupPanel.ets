@@ -148,8 +148,8 @@ export struct CapsuleBackupPanel {
     }
   }
 
-  private clearDiagnostics(): void {
-    ProxyDiagnostics.clear();
+  private async clearDiagnostics(): Promise<void> {
+    await ProxyDiagnostics.clear();
     this.diagLines = [];
     this.diagCount = 0;
     this.diagCopied = false;
