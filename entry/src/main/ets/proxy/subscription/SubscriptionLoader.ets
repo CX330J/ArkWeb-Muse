@@ -1135,9 +1135,13 @@ function buildHttpProxy(uri: string, tls: boolean): Array<string> {
   }
   if (tls) {
     lines.push('  tls: true');
-    const sni: string = queryValue(parseUriQuery(parsed.query), 'sni');
+    const query: UriQuery = parseUriQuery(parsed.query);
+    const sni: string = queryValue(query, 'sni');
     if (sni.length > 0) {
       lines.push('  sni: ' + q(sni));
+    }
+    if (queryFlag(query, 'insecure') || queryFlag(query, 'allowInsecure')) {
+      lines.push('  skip-cert-verify: true');
     }
   }
   lines.push('  udp: false');
