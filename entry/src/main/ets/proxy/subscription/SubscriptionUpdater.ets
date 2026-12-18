@@ -18,6 +18,7 @@
 
 import { redactUrlSecrets, Subscriptions } from './Subscriptions';
 import { SubscriptionRecord } from '../../contracts/ProxyContracts';
+import { appLogger } from '../../core/logging/SafeLogger';
 
 /** Default hours when the subscription did not declare an interval. */
 const DEFAULT_INTERVAL_HOURS: number = 24;
@@ -84,7 +85,7 @@ export class SubscriptionUpdater {
           SubscriptionUpdater.inFlight = null;
           try {
             // Redacted: exception text may embed the failing subscription URL.
-            console.warn(redactUrlSecrets(
+            appLogger.warn('SubscriptionUpdater', redactUrlSecrets(
               'SubscriptionUpdater: round failed ' + JSON.stringify(err)));
           } catch (ignored) {
             // Best-effort logging only.
@@ -136,11 +137,11 @@ export class SubscriptionUpdater {
         if (result.error !== undefined) {
           // Fetch failed but the last-known-good cache was kept: surface it
           // (redacted) without failing the round.
-          console.warn(redactUrlSecrets('SubscriptionUpdater: [' + sub.name + '] ' + result.error));
+          appLogger.warn('SubscriptionUpdater', redactUrlSecrets('SubscriptionUpdater: [' + sub.name + '] ' + result.error));
         }
       } else {
         errorText = result.error !== undefined ? result.error : 'subscription update failed';
-        console.warn(redactUrlSecrets('SubscriptionUpdater: [' + sub.name + '] ' + errorText));
+        appLogger.warn('SubscriptionUpdater', redactUrlSecrets('SubscriptionUpdater: [' + sub.name + '] ' + errorText));
       }
     }
     // EVERY saved airport feeds the live merged pool, so a successful update

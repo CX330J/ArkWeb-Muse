@@ -264,6 +264,9 @@ function policyWith(overrides) {
       if (name === './Subscriptions' && parent && parent.filename === updaterPath) {
         return { redactUrlSecrets: (text) => text, Subscriptions: class {} };
       }
+      if (name === '../../core/logging/SafeLogger' && parent && parent.filename === updaterPath) {
+        return { appLogger: { warn() {}, error() {}, info() {} } };
+      }
       return originalLoad.call(this, name, parent, main);
     };
     let updater;

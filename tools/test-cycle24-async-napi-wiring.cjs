@@ -368,7 +368,7 @@ async function test(name, body) {
         { name: 'one', url: 'https://provider.example/nodes' }
       ] }) : final;
     };
-    const opaqueResult = await loader.parsePasted('opaque');
+    const opaqueResult = await loader.parsePasted('opaque', false);
     assert.equal(opaqueResult.rawYaml, yaml, opaqueResult.error);
     assert.deepEqual(inputs, [
       { body: 'opaque', providers: [] },
@@ -376,10 +376,10 @@ async function test(name, body) {
     ]);
     assert.equal(syncCalls, 0);
     delete native.normalizeSubscriptionAsync;
-    assert.equal((await loader.parsePasted('legacy')).rawYaml, yaml);
+    assert.equal((await loader.parsePasted('legacy', false)).rawYaml, yaml);
     assert.equal(syncCalls, 1);
     native.normalizeSubscriptionAsync = async () => { throw Error('worker failed'); };
-    assert.equal((await loader.parsePasted(yaml)).ok, true);
+    assert.equal((await loader.parsePasted(yaml, false)).ok, true);
     assert.equal(syncCalls, 1, 'worker failure uses the existing ArkTS parser');
   });
 
@@ -399,7 +399,7 @@ async function test(name, body) {
     };
     providerBody = 'p'.repeat(limit);
     try {
-      assert.equal((await loader.parsePasted('s'.repeat(limit))).ok, true);
+      assert.equal((await loader.parsePasted('s'.repeat(limit), false)).ok, true);
       assert.deepEqual(sizes, [[limit], [limit, limit, limit]]);
     } finally {
       providerBody = 'provider-body';

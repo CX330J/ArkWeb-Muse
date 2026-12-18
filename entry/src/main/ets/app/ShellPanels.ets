@@ -1,4 +1,7 @@
 import { systemToastOptions } from '../ui/shell/SystemToast';
+import { WebEgressGate } from '../proxy/core/WebEgressGate';
+import { extractWebUrlHost, evaluateWebViewLoadIntercept, SchemeActionKind } from '../web/WebSchemeRouter';
+import { appLogger } from '../core/logging/SafeLogger';
 /**
  * ShellPanels.ets — thin host components that bind the Phase 2 tab views and
  * modal sheets to AppCoordinator. Keeps pages/Index.ets under its 280-line
@@ -24,7 +27,7 @@ import { getPalette, Palette } from '../ui/theme/DesignTokens';
 import { normalizeLandingRoleName } from '../proxy/chain/ChainModel';
 import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
 import { US_MOBILE_DEVICE_PRESETS } from '../fingerprint/UsPersonaPresets';
-import { AccountTabView } from '../ui/accounts/AccountTabView';
+import { AccountTabView, isSwitchStageActive } from '../ui/accounts/AccountTabView';
 import { CloudPushPanel } from '../ui/accounts/CloudPushPanel';
 import { PersonalPushPanel } from '../ui/accounts/PersonalPushPanel';
 import { HuaweiAccountRow } from '../ui/accounts/HuaweiAccountRow';
@@ -793,9 +796,19 @@ export struct MuseWebHostPanel {
   private downloadDialogOpen: boolean = false;
   /** Iter 39: the initial isDark assignment is not a theme transition. */
   private themeSeen: boolean = false;
+  private disposed: boolean = false;
+  private popupSessionKey: string = '';
+  private popupSequence: number = 0;
 
   aboutToAppear(): void {
+    this.disposed = false;
     this.themeSeen = true;
+  }
+
+  aboutToDisappear(): void {
+    this.disposed = true;
+    this.onCloseOverlayTick();
+    this.closeContextMenu();
   }
 
   /**
@@ -830,6 +843,11 @@ export struct MuseWebHostPanel {
   }
 
   private onUiChanged(): void {
+    const session: string = this.ui.activeProfile.id + ':' + this.ui.webMountKey;
+    if (this.oauthVisible && (session !== this.popupSessionKey || isSwitchStageActive(this.ui.switchProgress.stage) ||
+      !this.ui.proxyGateReady || !WebEgressGate.isOpen() || WebEgressGate.isWaitingForRoute())) {
+      this.onCloseOverlayTick();
+    }
     if (this.ui.downloadState.visible && !this.downloadDialogOpen) {
       this.openDownloadDialog();
     } else if (!this.ui.downloadState.visible && this.downloadDialogOpen) {
@@ -853,7 +871,9 @@ export struct MuseWebHostPanel {
   private onCloseOverlayTick(): void {
     if (this.oauthVisible) {
       this.oauthVisible = false;
+      try { this.oauthController.stop(); } catch (err) { appLogger.warn('ShellPanels', 'popup controller already detached'); }
     }
+    this.popupSessionKey = '';
     if (this.menuVisible) {
       this.closeContextMenu();
     }
@@ -861,18 +881,34 @@ export struct MuseWebHostPanel {
   }
 
   private handleWindowNew(targetUrl: string, isUserTrigger: boolean, handler: ControllerHandler): void {
+    try {
+      const blank: boolean = targetUrl === '' || targetUrl === 'about:blank';
+      if (this.disposed || this.oauthVisible || !this.ui.initialized || isSwitchStageActive(this.ui.switchProgress.stage) ||
+        !this.ui.proxyGateReady || !WebEgressGate.isOpen() || WebEgressGate.isWaitingForRoute() || (!blank &&
+        (extractWebUrlHost(targetUrl).length === 0 ||
+        evaluateWebViewLoadIntercept(targetUrl).action !== SchemeActionKind.ALLOW_IN_WEB))) {
+        handler.setWebController(null);
+        return;
+      }
+    } catch (err) {
+      try { handler.setWebController(null); } catch (releaseErr) { }
+      return;
+    }
+    this.onCloseOverlayTick();
+    this.popupSessionKey = this.ui.activeProfile.id + ':' + this.ui.webMountKey;
+    this.popupSequence++;
     const controller: webview.WebviewController = new webview.WebviewController();
     const needsOpener: boolean = isOAuthPopupUrl(targetUrl);
-    if (!needsOpener && (targetUrl.startsWith('http://') || targetUrl.startsWith('https://'))) {
+    if (!needsOpener && extractWebUrlHost(targetUrl).length > 0) {
       // Plain article/external link (target="_blank"): finish the handler
       // FIRST so Chromium's OnWindowNew wait is released immediately — the
       // main renderer can never block. The in-app sheet then loads the URL
       // itself through a freshly attached controller.
-      handler.setWebController(null);
+      try { handler.setWebController(null); } catch (err) { }
       this.oauthController = controller;
       this.oauthUrl = targetUrl;
       this.oauthLoadOnAttach = true;
-      this.oauthKey = 'inapp_' + Date.now().toString();
+      this.oauthKey = 'inapp_' + Date.now().toString() + '_' + this.popupSequence.toString();
       this.oauthVisible = true;
       this.onOverlayChange(true);
       return;
@@ -885,7 +921,7 @@ export struct MuseWebHostPanel {
     this.oauthController = controller;
     this.oauthUrl = targetUrl;
     this.oauthLoadOnAttach = false;
-    this.oauthKey = 'oauth_' + Date.now().toString();
+    this.oauthKey = 'oauth_' + Date.now().toString() + '_' + this.popupSequence.toString();
     // P2-APP-11: a dead/abandoned renderer can throw here. Never let that
     // leave a half-open sheet or a dangling handler — release the handler and
     // close the sheet instead.

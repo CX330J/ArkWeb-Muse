@@ -1662,22 +1662,38 @@ export async function parseSubscriptionYamlAsync(yaml: string): Promise<ParsedSu
 
 // The native ingress routes protected and explicitly authorized DIRECT modes.
 // Subscription and provider requests must never bypass the barrier.
-async function subscriptionProxy(): Promise<http.HttpProxy> {
+interface SubscriptionProxyRoute {
+  proxy: http.HttpProxy;
+  generation: number;
+}
+
+async function subscriptionProxy(): Promise<SubscriptionProxyRoute> {
   const gate = await import('../core/WebEgressGate');
   const native: MihomoNativeApi = (await import('libmihomo.so')).default;
-  if (!gate.WebEgressGate.isProtected() || !gate.WebEgressGate.isOpen() || gate.WebEgressGate.isWaitingForRoute()) {
+  if (!gate.WebEgressGate.isOpen() || gate.WebEgressGate.isWaitingForRoute()) {
     throw new Error('subscription egress unavailable');
   }
+  const generation: number = gate.WebEgressGate.generation();
   const port: number = native.webEgressPort();
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     throw new Error('subscription egress unavailable');
   }
-  return { host: '127.0.0.1', port: port, exclusionList: [] };
+  if (!gate.WebEgressGate.isOpen() || gate.WebEgressGate.isWaitingForRoute() ||
+    gate.WebEgressGate.generation() !== generation) {
+    throw new Error('subscription egress unavailable');
+  }
+  const proxy: http.HttpProxy = { host: '127.0.0.1', port: port, exclusionList: [] };
+  return { proxy: proxy, generation: generation };
 }
 
 /** Fetch a URL as text with subscription-friendly headers. */
-async function httpGetText(url: string, intervalOut: IntervalBox): Promise<string> {
-  const proxy: http.HttpProxy = await subscriptionProxy();
+async function httpGetText(url: string, intervalOut: IntervalBox, proxyRequired: boolean): Promise<string> {
+  const route: SubscriptionProxyRoute | null = proxyRequired ? await subscriptionProxy() : null;
+  const gate = proxyRequired ? await import('../core/WebEgressGate') : null;
+  if (proxyRequired && (gate === null || route === null || !gate.WebEgressGate.isOpen() ||
+    gate.WebEgressGate.isWaitingForRoute() || gate.WebEgressGate.generation() !== route.generation)) {
+    throw new Error('subscription egress unavailable');
+  }
   const req = http.createHttp();
   try {
     const resp = await req.request(url, {
@@ -1690,8 +1706,13 @@ async function httpGetText(url: string, intervalOut: IntervalBox): Promise<strin
       readTimeout: 20000,
       expectDataType: http.HttpDataType.STRING,
       maxLimit: MAX_SUBSCRIPTION_BODY_BYTES,
-      usingProxy: proxy
+      maxRedirects: 0,
+      usingProxy: route === null ? false : route.proxy
     });
+    if (proxyRequired && (gate === null || route === null || !gate.WebEgressGate.isOpen() ||
+      gate.WebEgressGate.isWaitingForRoute() || gate.WebEgressGate.generation() !== route.generation)) {
+      throw new Error('subscription egress unavailable');
+    }
     if (resp.responseCode !== 200) {
       throw new Error('HTTP ' + resp.responseCode.toString());
     }
@@ -1741,7 +1762,7 @@ class IntervalBox {
 
 export class SubscriptionLoader {
   /** Fetch a subscription URL, normalize (2-pass providers), and parse. */
-  static async fetchAndParse(url: string): Promise<SubscriptionParseResult> {
+  static async fetchAndParse(url: string, proxyRequired: boolean = true): Promise<SubscriptionParseResult> {
     const failed: SubscriptionParseResult = emptyResult();
     const trimmedUrl: string = url.trim();
     if (trimmedUrl.length === 0) {
@@ -1751,7 +1772,7 @@ export class SubscriptionLoader {
     let body: string = '';
     const interval: IntervalBox = new IntervalBox();
     try {
-      body = await httpGetText(trimmedUrl, interval);
+      body = await httpGetText(trimmedUrl, interval, proxyRequired);
     } catch (err) {
       failed.error = 'fetch failed: ' + (err instanceof Error ? err.message : JSON.stringify(err));
       return failed;
@@ -1765,7 +1786,7 @@ export class SubscriptionLoader {
       return failed;
     }
     const result: SubscriptionParseResult =
-      await SubscriptionLoader.normalizeAndParse(body);
+      await SubscriptionLoader.normalizeAndParse(body, proxyRequired);
     result.updateIntervalHours = interval.hours;
     return result;
   }
@@ -1774,7 +1795,7 @@ export class SubscriptionLoader {
    * Parse DIRECTLY PASTED text (YAML, Base64, or URI list) — identical
    * normalization as remote fetch, no network involved.
    */
-  static async parsePasted(text: string): Promise<SubscriptionParseResult> {
+  static async parsePasted(text: string, proxyRequired: boolean = true): Promise<SubscriptionParseResult> {
     const failed: SubscriptionParseResult = emptyResult();
     if (exceedsSubscriptionLimit(text)) {
       failed.error = 'subscription body exceeds the 8 MB limit';
@@ -1784,7 +1805,7 @@ export class SubscriptionLoader {
       failed.error = 'pasted content is empty';
       return failed;
     }
-    return SubscriptionLoader.normalizeAndParse(text);
+    return SubscriptionLoader.normalizeAndParse(text, proxyRequired);
   }
 
   private static async normalize(input: NormalizeInput): Promise<NormalizeResult> {
@@ -1797,7 +1818,7 @@ export class SubscriptionLoader {
   }
 
   /** Shared normalize (incl. proxy-providers 2-pass) + parse pipeline. */
-  private static async normalizeAndParse(body: string): Promise<SubscriptionParseResult> {
+  private static async normalizeAndParse(body: string, proxyRequired: boolean = true): Promise<SubscriptionParseResult> {
     const failed: SubscriptionParseResult = emptyResult();
     // Hard body cap applies to BOTH the network fetch and direct paste paths,
     // before any parsing / decoding work can allocate on a hostile payload.
@@ -1831,7 +1852,7 @@ export class SubscriptionLoader {
           const providerInterval: IntervalBox = new IntervalBox();
           let providerBody: string = '';
           try {
-            providerBody = await httpGetText(provider.url, providerInterval);
+            providerBody = await httpGetText(provider.url, providerInterval, proxyRequired);
           } catch (err) {
             failed.error = 'proxy-provider fetch failed: ' +
               (err instanceof Error ? err.message : JSON.stringify(err));

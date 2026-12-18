@@ -44,6 +44,11 @@ const previousLoad = Module._load;
 Module._load = function (name, parent, main) {
   if (name === '@kit.PerformanceAnalysisKit') return { hilog: logger };
   if (name === '@kit.ArkWeb') return { webview: { WebDownloadDelegate: delegate } };
+  if (name.endsWith('/WebEgressGate')) return { WebEgressGate: { isOpen: () => true, isWaitingForRoute: () => false } };
+  if (name.endsWith('/WebSchemeRouter')) return {
+    SchemeActionKind: { ALLOW_IN_WEB: 'allow_in_web' },
+    extractWebUrlHost: () => 'fixture.test', evaluateWebViewLoadIntercept: () => ({ action: 'allow_in_web' })
+  };
   if (name === '@kit.ArkData') return { preferences: { getPreferencesSync: () => ({
     putSync() { if (putFails) throw new Error('fixture write failed'); },
     flush: async () => { if (flushFails) throw new Error('fixture flush failed'); }
@@ -387,7 +392,7 @@ Module._load = function (name, parent, main) {
     const coordinator = new testModule.exports.WebDownloadCoordinator(
       { setDownloadDelegate(value) { bound = value; } }, 'fixture-cache');
     coordinator.attachToController();
-    const item = () => ({ cancel() {}, start(value) { this.path = value; } });
+    const item = () => ({ cancel() {}, getUrl: () => 'https://fixture.test/file', start(value) { this.path = value; } });
     const first = item(), second = item();
     bound.before(first);
     const save = coordinator.saveCompletedFile(context);
