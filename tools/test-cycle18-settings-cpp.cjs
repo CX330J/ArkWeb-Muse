@@ -272,13 +272,38 @@ test('settings placement, rendering and native route ownership stay guarded', ()
   assert.doesNotMatch(ui('proxy/ProxyTabView'), /本地诊断日志/);
   const cpp = read('cpp/web_egress_gate.cpp');
   const relay = section(cpp, 'void Relay(', 'void Serve(');
-  assert.match(relay, /AwaitRoute\(gate, lock, route\) \|\| shutdown\(peer, SHUT_WR\)/);
-  assert.match(relay, /SendAll\(peer, buffer,[^]*?route, i == 0\)/);
-  assert.match(cpp, /if \(outbound && !AllowOutbound\(route\)\)[^]*?AwaitRoute\(gate, lock, route\)[^]*?send\(fd,/);
+  assert.match(relay, /AwaitRoute\(gate, lock, route\) \|\| !ShutdownWrite\(peer\)/);
+  assert.match(relay, /SendAll\(peer, buffer,[^]*?route, i == 0,[^]*?true\)/);
+  assert.match(cpp, /if \(!AllowOutbound\(route, forceCheck\)\)[^]*?AwaitRoute\(gate, lock, route, deadline\)[^]*?send\(fd,/);
   assert.match(cpp, /OH_NetConn_GetDefaultNet\(&current\) == 0[^]*?current\.netId == route\.directNetworkId/);
+  assert.match(cpp, /gate\.route\.directNetworkId = 0;/);
+  assert.match(cpp, /directNetworkCheckedAt[^]*?< 50/);
+  const block = section(cpp, 'void BlockWebEgressGate(bool handoff)', 'bool OpenWebEgressGate(');
+  assert.match(block, /BlockLocked\(gate\);\s*gate\.waitingForRoute = handoff;\s*if \(handoff\) \{\s*gate\.resumeBy = NowMs\(\) \+ HANDOFF_WAIT_MS;/);
+  assert.match(cpp, /CLIENT_LIMIT[^]*?MULTI_DIAL_MS[^]*?SLOW_DNS_MS/);
+  assert.match(cpp, /RELAY_THREAD_STACK_BYTES = 512 \* 1024/);
+  assert.match(cpp, /ValidHeaderName[^]*?ValidHeaderValue[^]*?ValidHeaderBlock/);
+  assert.match(cpp, /Lower\(target\)[^]*?ws:\/\/[^]*?http:\/\/|http:\/\/[^]*?ws:\/\//);
   const startup = section(cpp, 'int EnsureWebEgressGate()', 'void BlockWebEgressGate(');
   assert.match(startup, /StartDetached\(PauseWatchdog[^]*?StartDetached\(AcceptLoop[^]*?gate\.listener = fd/);
   assert.doesNotMatch(startup, /\.detach\(/);
   assert.match(cpp, /POLLERR \| POLLNVAL \| POLLHUP/);
   assert.match(cpp, /EMFILE.*ENFILE.*ENOBUFS[^]*?sleep_for/);
+  const napi = read('cpp/napi_init.cpp');
+  assert.match(napi, /MAX_NAPI_STRING_BYTES = 8 \* 1024 \* 1024/);
+  assert.match(napi, /memchr\(out\.data\(\), '\\0', copied\)/);
+  assert.match(napi, /class ScopedEnvironment[^]*?Restore\("SAFE_PATHS"[^]*?Restore\("HOME"/);
+  assert.match(napi, /wait_for\(lock, std::chrono::milliseconds\(1000\)/);
+  const status = section(napi, 'StatusOutcome ReadStatus(', 'napi_value BuildStatusResult(');
+  assert.match(status, /g_opMutex[^]*?out\.busy = true[^]*?lock\.unlock\(\)[^]*?fnIsRunning/);
+  assert.match(status, /g_kernelMutex, std::try_to_lock/);
+  assert.match(napi, /napi_value CoreStop\([^]*?QueueCoreWork\(env, Task::STOP/);
+  assert.match(napi, /g_opChanged\.wait\(lock, \[\] \{ return g_operation == KernelOp::IDLE; \}\)/);
+  assert.match(napi, /g_stopQueuedCount > 0[^]*?g_stopRequested = false/);
+  const core = read('ets/proxy/core/MihomoCore.ets');
+  for (const method of ['loadCore', 'loadCoreAsync', 'coreStart', 'coreStop', 'coreStopAsync',
+    'coreStatus', 'coreStatusAsync', 'normalizeSubscription', 'normalizeSubscriptionAsync']) {
+    assert.match(core, new RegExp(`typeof mihomoNative\\?\\.${method} === 'function'`), method);
+  }
+  assert.match(read('cpp/types/libmihomo/index.d.ts'), /busy\?: boolean/);
 });

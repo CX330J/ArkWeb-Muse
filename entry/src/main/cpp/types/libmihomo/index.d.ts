@@ -24,6 +24,8 @@ export interface CoreOpResult {
 
 export interface CoreStatusResult {
   ok: boolean;
+  /** True while a lifecycle operation owns the kernel; running is omitted. */
+  busy?: boolean;
   running?: number;
   version?: string;
   lastError?: string;
@@ -50,10 +52,17 @@ export interface MihomoNativeApi {
   coreStart(configPath: string): Promise<CoreOpResult>;
   /** Abandon a pending start. A completed start is unaffected. */
   coreCancelStart(): CoreOpResult;
-  /** Stop listening. Safe to call while a start is pending (requests cancellation). */
+  /**
+   * Queue kernel teardown off the JS/UI thread and return immediately.
+   * Use coreStopAsync() to await teardown completion.
+   */
   coreStop(): CoreOpResult;
+  /** Queue teardown off-thread and resolve only after any in-flight teardown settles. */
   coreStopAsync(): Promise<CoreOpResult>;
-  /** Reports running only after startup completes. */
+  /**
+   * Read runtime state. During a lifecycle transition returns
+   * { ok: false, busy: true, error } without a running field.
+   */
   coreStatus(): CoreStatusResult;
   coreStatusAsync(): Promise<CoreStatusResult>;
   /** Normalize a subscription payload into mihomo provider JSON. */

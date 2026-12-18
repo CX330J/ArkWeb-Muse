@@ -10,6 +10,8 @@ void SetDefaultNetworkForTest(int network);
 // accepted client and dialed upstream socket.
 bool ConfigureGateSocketForTest(int fd);
 bool WaitReadableForTest(int fd, int timeoutMs);
+bool DirectNetworkIdIsClearForTest();
+int ConnectForTest(const char *host, int port, int timeoutMs);
 // Exercise the production send loop against constrained test sockets.
 bool SendAllForTest(int fd, const char *bytes, size_t length);
 }

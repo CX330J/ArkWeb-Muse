@@ -18,7 +18,9 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cctype>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -36,14 +38,16 @@ namespace muse {
 namespace {
 constexpr size_t MAX_HEADER = 32768;
 constexpr size_t MAX_CLIENTS = 64;
-// Relay workers only hold small header/relay buffers (~20 KB deepest frame),
-// so cap each detached thread stack at 256 KB (>= PTHREAD_STACK_MIN) to keep
-// peak virtual/RSS memory compact under 64 concurrent SSE/WS/media tunnels.
-constexpr size_t RELAY_THREAD_STACK_BYTES = 256 * 1024;
+// Resolver and relay helpers can nest several libc frames; keep enough room
+// for every detached worker under the 64-client cap.
+constexpr size_t RELAY_THREAD_STACK_BYTES = 512 * 1024;
 constexpr size_t RELAY_STACK_PAGE_BYTES = 4096;
 constexpr int IO_SLICE_MS = 1000;
 constexpr int CONNECT_TIMEOUT_MS = 10000;
-constexpr int HANDOFF_WAIT_MS = 12000;
+#ifndef MUSE_WEB_EGRESS_HANDOFF_WAIT_MS
+#define MUSE_WEB_EGRESS_HANDOFF_WAIT_MS 12000
+#endif
+constexpr int HANDOFF_WAIT_MS = MUSE_WEB_EGRESS_HANDOFF_WAIT_MS;
 constexpr int SEND_TIMEOUT_MS = 30000;
 constexpr int ACCEPT_BACKOFF_MS = 50;
 #ifndef MUSE_WEB_EGRESS_IDLE_TIMEOUT_MS
@@ -76,6 +80,10 @@ struct Gate {
     unsigned loggedStages = 0;
     size_t clients = 0;
     std::unordered_set<int> sockets;
+#ifdef MUSE_OHOS_NETWORK_BINDING
+    int64_t directNetworkCheckedAt = 0;
+    int directNetworkCheckedId = 0;
+#endif
 };
 
 // Native process owner: renderer/account remounts must not destroy live routes.
@@ -109,25 +117,29 @@ bool CurrentLocked(const Gate &gate, const Route &route)
 }
 
 // A repeated proxy handoff can extend the pause while a worker is asleep.
-void WaitForRoute(Gate &gate, std::unique_lock<std::mutex> &lock, const Route &route, int64_t deadline)
+bool WaitForApproval(Gate &gate, std::unique_lock<std::mutex> &lock, const Route &route, int64_t deadline)
 {
     while (gate.waitingForRoute && gate.route.epoch == route.epoch) {
-        const int64_t until = gate.pausedProxyPort > 0 ? std::min(deadline, gate.resumeBy) : deadline;
+        const int64_t until = gate.resumeBy > 0 ? std::min(deadline, gate.resumeBy) : deadline;
         const int64_t remaining = until - NowMs();
         if (remaining <= 0) {
             break;
         }
         gate.routeChanged.wait_for(lock, std::chrono::milliseconds(remaining));
     }
+    return NowMs() < deadline;
 }
 
 // No sends while approval is pending. Only an already proxied route can wait.
 bool AwaitRoute(Gate &gate, std::unique_lock<std::mutex> &lock, const Route &route, int64_t deadline = INT64_MAX)
 {
     if (route.upstreamPort > 0 && gate.pausedProxyPort == route.upstreamPort) {
-        WaitForRoute(gate, lock, route, deadline);
+        if (!WaitForApproval(gate, lock, route, deadline)) {
+            return false;
+        }
     }
-    return CurrentLocked(gate, route) && gate.route.upstreamPort == route.upstreamPort;
+    return NowMs() < deadline && CurrentLocked(gate, route) &&
+        gate.route.upstreamPort == route.upstreamPort;
 }
 
 bool Current(const Route &route, int64_t deadline = INT64_MAX)
@@ -137,7 +149,9 @@ bool Current(const Route &route, int64_t deadline = INT64_MAX)
     return AwaitRoute(gate, lock, route, deadline);
 }
 
-enum class IoStage : unsigned { DNS, BIND, CONNECT, RECEIVED, HEADER, NETWORK_CHANGED };
+enum class IoStage : unsigned {
+    DNS, BIND, CONNECT, RECEIVED, HEADER, NETWORK_CHANGED, MULTI_DIAL_MS, SLOW_DNS_MS, CLIENT_LIMIT
+};
 
 // At most one numeric sample per stage per route. Never log a destination.
 void TraceIo(const Route &route, IoStage stage, int code)
@@ -187,6 +201,16 @@ void CloseSocket(int fd)
     }
 }
 
+bool ShutdownWrite(int fd)
+{
+    while (shutdown(fd, SHUT_WR) != 0) {
+        if (errno != EINTR) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Wait(int fd, short events, const Route &route, int64_t deadline)
 {
     while (Current(route, deadline)) {
@@ -205,7 +229,7 @@ bool Wait(int fd, short events, const Route &route, int64_t deadline)
         }
         if (result > 0) {
             if ((pending.revents & events) != 0) {
-                return true;
+                return Current(route, deadline);
             }
             if ((pending.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
                 return false;
@@ -221,24 +245,56 @@ void BlockLocked(Gate &gate);
 // Check from the relay thread, never under the gate lock or on the UI thread.
 // DNS and sockets remain pinned to the approved handle even if the OS changes
 // the default between this check and the following system call.
-bool AllowOutbound(const Route &route)
+bool AllowOutbound(const Route &route, bool forceNetworkCheck = false)
 {
-    if (route.upstreamPort != 0) {
-        return route.upstreamPort > 0;
+    (void)forceNetworkCheck;
+    Gate &gate = State();
+    {
+        std::lock_guard<std::mutex> lock(gate.mutex);
+        if (route.upstreamPort != 0) {
+            if (route.upstreamPort <= 0) {
+                return false;
+            }
+            return (CurrentLocked(gate, route) && gate.route.upstreamPort == route.upstreamPort) ||
+                (gate.route.epoch == route.epoch && gate.waitingForRoute &&
+                 gate.pausedProxyPort == route.upstreamPort);
+        }
+        if (!CurrentLocked(gate, route) || gate.route.upstreamPort != 0 ||
+            gate.route.directNetworkId != route.directNetworkId) {
+            return false;
+        }
     }
 #ifdef MUSE_OHOS_NETWORK_BINDING
+    const int64_t now = NowMs();
+    {
+        std::lock_guard<std::mutex> lock(gate.mutex);
+        if (!forceNetworkCheck && gate.directNetworkCheckedAt > 0 &&
+            now - gate.directNetworkCheckedAt < 50 &&
+            gate.directNetworkCheckedId == route.directNetworkId) {
+            return true;
+        }
+    }
     NetConn_NetHandle current{};
     const bool approved = OH_NetConn_GetDefaultNet(&current) == 0 &&
         current.netId > 0 && current.netId == route.directNetworkId;
 #else
+    // The test seam is atomic and intentionally sampled on every chunk so a
+    // simulated network flip cannot be hidden behind the production throttle.
     const int network = testDefaultNetwork.load();
     const bool approved = network > 0 && network == route.directNetworkId;
 #endif
     if (approved) {
+#ifdef MUSE_OHOS_NETWORK_BINDING
+        std::lock_guard<std::mutex> lock(gate.mutex);
+        if (CurrentLocked(gate, route) && gate.route.upstreamPort == 0 &&
+            gate.route.directNetworkId == route.directNetworkId) {
+            gate.directNetworkCheckedAt = NowMs();
+            gate.directNetworkCheckedId = route.directNetworkId;
+        }
+#endif
         return true;
     }
     TraceIo(route, IoStage::NETWORK_CHANGED, ENETDOWN);
-    Gate &gate = State();
     std::lock_guard<std::mutex> lock(gate.mutex);
     if (CurrentLocked(gate, route) && gate.route.upstreamPort == 0 &&
         gate.route.directNetworkId == route.directNetworkId) {
@@ -248,19 +304,23 @@ bool AllowOutbound(const Route &route)
     return false;
 }
 
-bool SendAll(int fd, const char *bytes, size_t length, const Route &route, bool outbound = true)
+bool SendAll(int fd, const char *bytes, size_t length, const Route &route,
+    bool outbound = true, int64_t operationDeadline = INT64_MAX, bool forceNetworkCheck = false)
 {
-    const int64_t deadline = NowMs() + SEND_TIMEOUT_MS;
+    (void)outbound;
+    const int64_t deadline = std::min(operationDeadline, NowMs() + SEND_TIMEOUT_MS);
     size_t sent = 0;
+    bool forceCheck = forceNetworkCheck;
     while (sent < length) {
-        if (outbound && !AllowOutbound(route)) {
+        if (!AllowOutbound(route, forceCheck)) {
             return false;
         }
+        forceCheck = false;
         ssize_t count;
         {
             Gate &gate = State();
             std::unique_lock<std::mutex> lock(gate.mutex);
-            if (!AwaitRoute(gate, lock, route)) {
+            if (!AwaitRoute(gate, lock, route, deadline)) {
                 return false;
             }
             // Nonblocking send is serialized with the barrier. Once Block
@@ -273,6 +333,7 @@ bool SendAll(int fd, const char *bytes, size_t length, const Route &route, bool 
             if (!Wait(fd, POLLOUT, route, deadline)) {
                 return false;
             }
+            forceCheck = true;
         } else {
             return false;
         }
@@ -343,9 +404,9 @@ struct DialOrder {
     }
 };
 
-int DialAddresses(const addrinfo *addresses, const Route &route)
+int DialAddresses(const addrinfo *addresses, const Route &route, int64_t operationDeadline)
 {
-    const int64_t deadline = NowMs() + CONNECT_TIMEOUT_MS;
+    const int64_t deadline = std::min(operationDeadline, NowMs() + CONNECT_TIMEOUT_MS);
     DialOrder order(addresses);
     PendingDials pending;
     int64_t launchAt = 0;
@@ -354,6 +415,7 @@ int DialAddresses(const addrinfo *addresses, const Route &route)
             // Do not throw away a slow first attempt just to start a second.
             // If both stall, retire only the oldest after allowing a SYN retry.
             if (pending.count == 2) {
+                TraceIo(route, IoStage::MULTI_DIAL_MS, DIAL_ROTATE_MS);
                 CloseSocket(pending.Take(0));
             }
             const addrinfo *address = order.Pop();
@@ -376,7 +438,7 @@ int DialAddresses(const addrinfo *addresses, const Route &route)
                 }
             }
 #endif
-            if (!AllowOutbound(route)) {
+            if (!AllowOutbound(route, true)) {
                 close(fd);
                 return -1;
             }
@@ -401,7 +463,7 @@ int DialAddresses(const addrinfo *addresses, const Route &route)
             }
             pending.Add(fd);
             if (result == 0) {
-                return AllowOutbound(route) && Current(route, deadline) && NowMs() < deadline ?
+                return AllowOutbound(route, true) && Current(route, deadline) && NowMs() < deadline ?
                     pending.Take(pending.count - 1) : -1;
             }
             launchAt = pending.count == 2 ? pending.started[0] + DIAL_ROTATE_MS : NowMs() + DIAL_STAGGER_MS;
@@ -438,7 +500,7 @@ int DialAddresses(const addrinfo *addresses, const Route &route)
             if (error == 0 && (candidate.revents & POLLOUT) != 0 &&
                 (candidate.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0) {
                 // Exactly one transport reaches CONNECT 200 or request writes.
-                return AllowOutbound(route) && Current(route, deadline) && NowMs() < deadline ?
+                return AllowOutbound(route, true) && Current(route, deadline) && NowMs() < deadline ?
                     pending.Take(i) : -1;
             }
             TraceIo(route, IoStage::CONNECT, error == 0 ? ECONNABORTED : error);
@@ -452,9 +514,9 @@ int DialAddresses(const addrinfo *addresses, const Route &route)
     return -1;
 }
 
-int Connect(const std::string &host, int port, const Route &route)
+int Connect(const std::string &host, int port, const Route &route, int64_t operationDeadline)
 {
-    if (!Current(route) || !AllowOutbound(route)) {
+    if (!Current(route, operationDeadline) || !AllowOutbound(route, true)) {
         return -1;
     }
     // Stack-owned literals bypass both resolvers and still use the same
@@ -469,7 +531,7 @@ int Connect(const std::string &host, int port, const Route &route)
         literal.ai_family = AF_INET;
         literal.ai_addr = reinterpret_cast<sockaddr *>(&v4);
         literal.ai_addrlen = sizeof(v4);
-        return DialAddresses(&literal, route);
+        return DialAddresses(&literal, route, operationDeadline);
     }
     if (inet_pton(AF_INET6, host.c_str(), &v6.sin6_addr) == 1) {
         v6.sin6_family = AF_INET6;
@@ -477,7 +539,7 @@ int Connect(const std::string &host, int port, const Route &route)
         literal.ai_family = AF_INET6;
         literal.ai_addr = reinterpret_cast<sockaddr *>(&v6);
         literal.ai_addrlen = sizeof(v6);
-        return DialAddresses(&literal, route);
+        return DialAddresses(&literal, route, operationDeadline);
     }
 
     addrinfo hints{};
@@ -487,6 +549,7 @@ int Connect(const std::string &host, int port, const Route &route)
     addrinfo *addresses = nullptr;
     const std::string service = std::to_string(port);
     int resolved = -1;
+    const int64_t dnsStarted = NowMs();
 #ifdef MUSE_OHOS_NETWORK_BINDING
     if (route.upstreamPort == 0) {
         std::vector<char> hostText(host.begin(), host.end());
@@ -505,7 +568,12 @@ int Connect(const std::string &host, int port, const Route &route)
         TraceIo(route, IoStage::DNS, resolved);
         return -1;
     }
-    const int connected = Current(route) ? DialAddresses(addresses, route) : -1;
+    const int64_t dnsElapsed = NowMs() - dnsStarted;
+    if (dnsElapsed >= 250) {
+        TraceIo(route, IoStage::SLOW_DNS_MS, static_cast<int>(std::min<int64_t>(dnsElapsed, INT_MAX)));
+    }
+    const int connected = Current(route, operationDeadline) && NowMs() < operationDeadline ?
+        DialAddresses(addresses, route, operationDeadline) : -1;
 #ifdef MUSE_OHOS_NETWORK_BINDING
     if (route.upstreamPort == 0) {
         OH_NetConn_FreeDnsResult(addresses);
@@ -518,11 +586,11 @@ int Connect(const std::string &host, int port, const Route &route)
     return connected;
 }
 
-bool ReadHeader(int client, std::string &request, size_t &headerEnd, const Route &route)
+bool ReadHeader(int client, std::string &request, size_t &headerEnd, const Route &route,
+    int64_t operationDeadline)
 {
-    const int64_t deadline = NowMs() + CONNECT_TIMEOUT_MS;
     char bytes[4096];
-    while (request.size() < MAX_HEADER && Wait(client, POLLIN, route, deadline)) {
+    while (request.size() < MAX_HEADER && Wait(client, POLLIN, route, operationDeadline)) {
         const ssize_t count = recv(client, bytes, sizeof(bytes), 0);
         if (count > 0) {
             request.append(bytes, static_cast<size_t>(count));
@@ -596,6 +664,59 @@ std::string Lower(std::string text)
     return text;
 }
 
+bool ValidHeaderName(std::string_view name)
+{
+    if (name.empty()) {
+        return false;
+    }
+    static constexpr char punctuation[] = "!#$%&'*+-.^_`|~";
+    for (const unsigned char ch : name) {
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= '0' && ch <= '9') ||
+              (ch != 0 && std::strchr(punctuation, ch) != nullptr))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ValidHeaderValue(std::string_view value)
+{
+    for (const unsigned char ch : value) {
+        if ((ch < 0x20 && ch != '\t') || ch == 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ValidHeaderBlock(const std::string &request, size_t lineEnd, size_t headerEnd)
+{
+    bool sawHost = false;
+    size_t start = lineEnd + 2;
+    while (start < headerEnd - 2) {
+        const size_t end = request.find("\r\n", start);
+        if (end == std::string::npos) {
+            return false;
+        }
+        const std::string_view line(request.data() + start, end - start);
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos ||
+            !ValidHeaderName(line.substr(0, colon)) ||
+            !ValidHeaderValue(line.substr(colon + 1))) {
+            return false;
+        }
+        if (Lower(std::string(line.substr(0, colon))) == "host") {
+            if (sawHost) {
+                return false;
+            }
+            sawHost = true;
+        }
+        start = end + 2;
+    }
+    return start == headerEnd - 2;
+}
+
 bool HasHeaderToken(std::string_view value, std::string_view token)
 {
     while (!value.empty()) {
@@ -622,7 +743,9 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
     const size_t version = request.find(' ', space == std::string::npos ? 0 : space + 1);
     if (space == std::string::npos || version == std::string::npos || version >= lineEnd ||
         lineEnd == std::string::npos || space > 32 ||
-        request.substr(version + 1, lineEnd - version - 1) != "HTTP/1.1") {
+        request.substr(version + 1, lineEnd - version - 1) != "HTTP/1.1" ||
+        headerEnd > request.size() || headerEnd < lineEnd + 4 ||
+        !ValidHeaderBlock(request, lineEnd, headerEnd)) {
         return false;
     }
     const std::string method = request.substr(0, space);
@@ -631,8 +754,15 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
     if (tunnel) {
         return ParseAuthority(target, 443, host, port);
     }
-    const bool wsTarget = target.compare(0, 5, "ws://") == 0;
-    if (!wsTarget && target.compare(0, 7, "http://") != 0) {
+    static const std::unordered_set<std::string> methods{
+        "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"
+    };
+    if (methods.find(method) == methods.end()) {
+        return false;
+    }
+    const std::string lowerTarget = Lower(target);
+    const bool wsTarget = lowerTarget.compare(0, 5, "ws://") == 0;
+    if (!wsTarget && lowerTarget.compare(0, 7, "http://") != 0) {
         return false;
     }
     const size_t authorityStart = wsTarget ? 5 : 7;
@@ -649,6 +779,7 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
     forward = method + " " + resource + " HTTP/1.1\r\n";
     bool connectionUpgrade = false;
     bool websocketUpgrade = false;
+    bool sawHost = false;
     size_t start = lineEnd + 2;
     while (start < headerEnd - 2) {
         const size_t end = request.find("\r\n", start);
@@ -657,11 +788,18 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
         }
         const std::string line = request.substr(start, end - start);
         const size_t colon = line.find(':');
-        if (colon == std::string::npos) {
+        if (colon == std::string::npos || !ValidHeaderName(std::string_view(line).substr(0, colon)) ||
+            !ValidHeaderValue(std::string_view(line).substr(colon + 1))) {
             return false;
         }
         const std::string name = Lower(line.substr(0, colon));
-        if (name == "connection") {
+        if (name == "host") {
+            if (sawHost) {
+                return false;
+            }
+            sawHost = true;
+            forward += line + "\r\n";
+        } else if (name == "connection") {
             connectionUpgrade |= HasHeaderToken(Lower(line.substr(colon + 1)), "upgrade");
         } else if (name == "upgrade") {
             websocketUpgrade |= HasHeaderToken(Lower(line.substr(colon + 1)), "websocket");
@@ -669,6 +807,9 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
             forward += line + "\r\n";
         }
         start = end + 2;
+    }
+    if (connectionUpgrade && websocketUpgrade && method != "GET") {
+        return false;
     }
     if (method == "GET" && connectionUpgrade && websocketUpgrade) {
         forward += "Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
@@ -696,7 +837,12 @@ void Relay(int client, int upstream, const Route &route)
         }
         const int timeout = static_cast<int>(remaining < INT_MAX ? remaining : INT_MAX);
         const int count = poll(pending, 2, timeout);
-        if (count < 0 && errno != EINTR) {
+        if (count < 0) {
+            if (errno == EINTR) {
+                pending[0].revents = 0;
+                pending[1].revents = 0;
+                continue;
+            }
             return;
         }
         if (count == 0) {
@@ -723,12 +869,13 @@ void Relay(int client, int upstream, const Route &route)
                 pending[i].fd = -1;
                 Gate &gate = State();
                 std::unique_lock<std::mutex> lock(gate.mutex);
-                if (!AwaitRoute(gate, lock, route) || shutdown(peer, SHUT_WR) < 0) {
+                if (!AwaitRoute(gate, lock, route) || !ShutdownWrite(peer)) {
                     return;
                 }
                 continue;
             }
-            if (bytes < 0 || !SendAll(peer, buffer, static_cast<size_t>(bytes), route, i == 0)) {
+            if (bytes < 0 || !SendAll(peer, buffer, static_cast<size_t>(bytes),
+                route, i == 0, INT64_MAX, true)) {
                 return;
             }
             idleDeadline = NowMs() + RELAY_IDLE_TIMEOUT_MS;
@@ -743,31 +890,35 @@ void Relay(int client, int upstream, const Route &route)
 void Serve(int client, Route route)
 {
     int upstream = -1;
+    int64_t operationDeadline = NowMs() + CONNECT_TIMEOUT_MS;
     // Only sockets accepted AFTER the synchronous cut may wait. No DNS,
     // connect, read or write occurs until the same epoch gets a route.
     if (route.upstreamPort < 0) {
         Gate &gate = State();
         std::unique_lock<std::mutex> lock(gate.mutex);
-        WaitForRoute(gate, lock, route, gate.pausedProxyPort > 0 ? INT64_MAX : NowMs() + HANDOFF_WAIT_MS);
-        if (CurrentLocked(gate, route)) {
+        const int64_t approvalDeadline = gate.resumeBy > 0 ? gate.resumeBy : operationDeadline;
+        WaitForApproval(gate, lock, route, approvalDeadline);
+        if (NowMs() < approvalDeadline && CurrentLocked(gate, route)) {
             route = gate.route;
+            operationDeadline = NowMs() + CONNECT_TIMEOUT_MS;
         }
     }
     std::string request;
     size_t headerEnd = 0;
-    if (route.upstreamPort >= 0 && ReadHeader(client, request, headerEnd, route)) {
+    if (route.upstreamPort >= 0 && ReadHeader(client, request, headerEnd, route, operationDeadline)) {
         std::string host;
         std::string forward;
         int port = 0;
         bool tunnel = false;
         if (route.upstreamPort > 0) {
-            upstream = Connect("127.0.0.1", route.upstreamPort, route);
+            upstream = Connect("127.0.0.1", route.upstreamPort, route, operationDeadline);
             forward = request;
         } else if (DirectRequest(request, headerEnd, host, port, tunnel, forward)) {
-            upstream = Connect(host, port, route);
+            upstream = Connect(host, port, route, operationDeadline);
             if (upstream >= 0 && tunnel) {
                 const std::string established = "HTTP/1.1 200 Connection Established\r\n\r\n";
-                if (!SendAll(client, established.data(), established.size(), route, false)) {
+                if (!SendAll(client, established.data(), established.size(), route,
+                    false, operationDeadline, true)) {
                     CloseSocket(upstream);
                     upstream = -1;
                 }
@@ -776,7 +927,8 @@ void Serve(int client, Route route)
         } else {
             TraceIo(route, IoStage::HEADER, EPROTO);
         }
-        if (upstream >= 0 && SendAll(upstream, forward.data(), forward.size(), route)) {
+        if (upstream >= 0 && SendAll(upstream, forward.data(), forward.size(), route,
+            true, operationDeadline, true)) {
             Relay(client, upstream, route);
         }
     }
@@ -859,20 +1011,27 @@ void *AcceptLoop(void *)
             break;
         }
         Route route;
-        int client = -1;
-        bool accepted = false;
-        int acceptError = 0;
+        uint64_t observedEpoch;
         {
             std::lock_guard<std::mutex> lock(gate.mutex);
-            client = accept(listener, nullptr, nullptr);
-            if (client < 0) {
-                acceptError = errno;
-            } else if ((gate.route.upstreamPort >= 0 || gate.waitingForRoute) && gate.clients < MAX_CLIENTS &&
-                ConfigureSocket(client)) {
+            observedEpoch = gate.route.epoch;
+        }
+        const int client = accept(listener, nullptr, nullptr);
+        bool accepted = false;
+        int acceptError = 0;
+        if (client < 0) {
+            acceptError = errno;
+        } else if (ConfigureSocket(client)) {
+            std::lock_guard<std::mutex> lock(gate.mutex);
+            if (gate.route.epoch == observedEpoch &&
+                (gate.route.upstreamPort >= 0 || gate.waitingForRoute) && gate.clients < MAX_CLIENTS) {
                 route = gate.route;
                 gate.sockets.insert(client);
                 gate.clients++;
                 accepted = true;
+            } else if (gate.clients >= MAX_CLIENTS) {
+                route = gate.route;
+                acceptError = EUSERS;
             }
         }
         if (client < 0) {
@@ -888,6 +1047,9 @@ void *AcceptLoop(void *)
         }
         if (!accepted) {
             close(client);
+            if (acceptError == EUSERS) {
+                TraceIo(route, IoStage::CLIENT_LIMIT, static_cast<int>(MAX_CLIENTS));
+            }
             continue;
         }
         if (!StartRelayThread(client, route)) {
@@ -915,6 +1077,11 @@ void BlockLocked(Gate &gate)
     gate.resumeBy = 0;
     gate.route.epoch++;
     gate.route.upstreamPort = -1;
+    gate.route.directNetworkId = 0;
+#ifdef MUSE_OHOS_NETWORK_BINDING
+    gate.directNetworkCheckedAt = 0;
+    gate.directNetworkCheckedId = 0;
+#endif
     gate.waitingForRoute = false;
     gate.loggedStages = 0;
     gate.routeChanged.notify_all();
@@ -939,15 +1106,15 @@ void *PauseWatchdog(void *)
     Gate &gate = State();
     std::unique_lock<std::mutex> lock(gate.mutex);
     while (true) {
-        gate.routeChanged.wait(lock, [&] { return gate.pausedProxyPort > 0; });
-        while (gate.pausedProxyPort > 0) {
+        gate.routeChanged.wait(lock, [&] { return gate.waitingForRoute && gate.resumeBy > 0; });
+        while (gate.waitingForRoute && gate.resumeBy > 0) {
             const int64_t remaining = gate.resumeBy - NowMs();
             if (remaining <= 0) {
                 BlockLocked(gate);
                 break;
             }
             gate.routeChanged.wait_for(lock, std::chrono::milliseconds(remaining), [&] {
-                return gate.pausedProxyPort <= 0;
+                return !gate.waitingForRoute || gate.resumeBy <= 0;
             });
         }
     }
@@ -967,6 +1134,27 @@ bool testing::WaitReadableForTest(int fd, int timeoutMs)
     const Route route = gate.route;
     lock.unlock();
     return Wait(fd, POLLIN, route, NowMs() + timeoutMs);
+}
+
+bool testing::DirectNetworkIdIsClearForTest()
+{
+    Gate &gate = State();
+    std::lock_guard<std::mutex> lock(gate.mutex);
+    return gate.route.directNetworkId == 0;
+}
+
+int testing::ConnectForTest(const char *host, int port, int timeoutMs)
+{
+    Gate &gate = State();
+    Route route;
+    {
+        std::lock_guard<std::mutex> lock(gate.mutex);
+        route = gate.route;
+        if (!CurrentLocked(gate, route)) {
+            return -1;
+        }
+    }
+    return Connect(host, port, route, NowMs() + std::max(timeoutMs, 0));
 }
 
 void testing::SetDefaultNetworkForTest(int network)
@@ -1044,6 +1232,10 @@ void BlockWebEgressGate(bool handoff)
     }
     BlockLocked(gate);
     gate.waitingForRoute = handoff;
+    if (handoff) {
+        gate.resumeBy = NowMs() + HANDOFF_WAIT_MS;
+        gate.routeChanged.notify_all();
+    }
 }
 
 bool OpenWebEgressGate(int upstreamPort, int directNetworkId)
@@ -1057,14 +1249,19 @@ bool OpenWebEgressGate(int upstreamPort, int directNetworkId)
     }
     if (gate.route.upstreamPort != upstreamPort ||
         (upstreamPort == 0 && gate.route.directNetworkId != directNetworkId)) {
-        if (!gate.waitingForRoute || (gate.pausedProxyPort > 0 &&
-            (gate.pausedProxyPort != upstreamPort || NowMs() >= gate.resumeBy))) {
+        if (!gate.waitingForRoute || gate.resumeBy <= 0 || NowMs() >= gate.resumeBy ||
+            (gate.pausedProxyPort > 0 && gate.pausedProxyPort != upstreamPort)) {
             BlockLocked(gate);
         }
         gate.pausedProxyPort = -1;
         gate.route.upstreamPort = upstreamPort;
         gate.route.directNetworkId = upstreamPort == 0 ? directNetworkId : 0;
+#ifdef MUSE_OHOS_NETWORK_BINDING
+        gate.directNetworkCheckedAt = 0;
+        gate.directNetworkCheckedId = 0;
+#endif
         gate.waitingForRoute = false;
+        gate.resumeBy = 0;
         gate.routeChanged.notify_all();
     }
     return true;

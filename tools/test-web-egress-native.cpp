@@ -25,6 +25,11 @@
 namespace {
 std::atomic<int> resolverCalls{0};
 int ResolveCandidates(const char *host, const char *service, const addrinfo *hints, addrinfo **addresses);
+#ifndef MUSE_WEB_EGRESS_HANDOFF_WAIT_MS
+#define MUSE_WEB_EGRESS_HANDOFF_WAIT_MS 12000
+#endif
+constexpr int HANDOFF_WAIT_MS = MUSE_WEB_EGRESS_HANDOFF_WAIT_MS;
+constexpr int HANDOFF_PROBE_MS = std::max(1, std::min(100, HANDOFF_WAIT_MS / 4));
 }
 
 // Interpose only in this test executable. Never contact an external resolver.
@@ -51,6 +56,9 @@ extern "C" int getaddrinfo(const char *host, const char *service, const addrinfo
 
 // Optional WSL fault injection: -DMUSE_TEST_LISTENER_FAULTS
 // -Wl,--wrap=pthread_create,--wrap=poll,--wrap=accept. No hooks in the app.
+#if defined(MUSE_WEB_EGRESS_TEST_FAULTS) && !defined(MUSE_TEST_LISTENER_FAULTS)
+#define MUSE_TEST_LISTENER_FAULTS
+#endif
 #ifdef MUSE_TEST_LISTENER_FAULTS
 namespace {
 std::atomic<int> failStartAt{0};
@@ -198,6 +206,17 @@ bool AtEof(int fd)
 {
     char byte;
     return recv(fd, &byte, 1, 0) == 0;
+}
+
+bool AtClosed(int fd)
+{
+    char byte;
+    ssize_t count;
+    do {
+        count = recv(fd, &byte, 1, 0);
+    } while (count < 0 && errno == EINTR);
+    // Closing with unread request bytes can deliver RST instead of FIN.
+    return count == 0 || (count < 0 && errno == ECONNRESET);
 }
 
 int Listen(int &port)
@@ -447,6 +466,14 @@ void CheckDialRace(int gate, FixtureServer &echo)
         stalled = poll(&pending, 1, 100) == 0;
     }
     Require(stalled, "DIAL first loopback address reproducibly stalls instead of refusing");
+    const auto deadlineStart = std::chrono::steady_clock::now();
+    Require(muse::testing::ConnectForTest("127.0.0.2", echo.port, 75) < 0 &&
+        std::chrono::steady_clock::now() - deadlineStart < std::chrono::milliseconds(500),
+        "operation deadline bounds a stalled first address");
+    const int acceptedBeforeExpiredWinner = echo.accepted.load();
+    Require(muse::testing::ConnectForTest("127.0.0.1", echo.port, 0) < 0 &&
+        echo.accepted == acceptedBeforeExpiredWinner,
+        "expired operation deadline rejects an immediately reachable winner");
     const std::string suffix = ":" + std::to_string(echo.port);
     const auto millis = []() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -623,7 +650,7 @@ void TestDirectHeaders(int gate)
     const std::string proxyHeaders = "Proxy-Connection: keep-alive\r\nProxy-Authorization: test-only\r\n";
     const std::string wsHeaders = "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat\r\n";
     const std::string upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
-    for (const char *scheme : {"http://", "ws://"}) {
+    for (const char *scheme : {"http://", "ws://", "WS://"}) {
         const int client = Dial(gate);
         Require(Send(client, std::string("GET ") + scheme + authority + "/stream?x=1 HTTP/1.1\r\n" +
             host + proxyHeaders + "Connection: keep-alive\r\ncOnNeCtIoN: keep-alive,\tuPgRaDe \r\n"
@@ -658,7 +685,36 @@ void TestDirectHeaders(int gate)
     Require(Send(invalid, "GET ws://" + authority + "/ HTTP/1.1\r\n" + host + "\r\n") &&
         AtEof(invalid) && poll(&pending, 1, 0) == 0, "ws target without upgrade never dials the origin");
     close(invalid);
+    for (const std::string &badHeader : {
+        std::string("Bad Header: value\r\n"),
+        std::string("Bad\0Name: value\r\n", sizeof("Bad\0Name: value\r\n") - 1),
+        std::string("X-Test: bad\x01value\r\n", sizeof("X-Test: bad\x01value\r\n") - 1),
+        std::string("Host: duplicate\r\n")}) {
+        const int rejected = Dial(gate);
+        const std::string request = "GET http://" + authority +
+            "/ HTTP/1.1\r\n" + host + badHeader + "\r\n";
+        Require(Send(rejected, request) && AtEof(rejected) && poll(&pending, 1, 0) == 0,
+            "malformed header name, CTL value or duplicate Host is rejected before dialing");
+        close(rejected);
+    }
     close(listener);
+}
+
+void TestNoPortHandoffDeadline(int gate, const std::string &authority)
+{
+    muse::BlockWebEgressGate(true);
+    const int waiting = Dial(gate);
+    const std::string handshake = "CONNECT " + authority + " HTTP/1.1\r\n\r\n";
+    Require(waiting >= 0 && Send(waiting, handshake), "no-port handoff accepts a waiting client");
+    pollfd pending{waiting, POLLIN, 0};
+    const int quietMs = std::max(1, std::min(100, HANDOFF_WAIT_MS / 4));
+    Require(poll(&pending, 1, quietMs) == 0, "no-port handoff holds requests before approval");
+    const int expiryMs = HANDOFF_WAIT_MS + std::max(500, HANDOFF_WAIT_MS / 2);
+    Require(poll(&pending, 1, expiryMs) > 0 && AtClosed(waiting),
+        "no-port handoff closes waiting requests at its bounded deadline");
+    Require(muse::OpenWebEgressGate(0, 1) && AtClosed(waiting),
+        "a new approved route opens without reviving expired waiting clients");
+    close(waiting);
 }
 
 #ifdef MUSE_TEST_LISTENER_FAULTS
@@ -725,6 +781,10 @@ int main()
     Require(Tunnel(gate, authority) < 0 && echo->accepted == 0, "starts blocked");
     Require(!muse::OpenWebEgressGate(0, 0), "unknown direct network fails closed");
     Require(muse::OpenWebEgressGate(0, 1), "open intentional direct");
+    muse::BlockWebEgressGate();
+    Require(muse::testing::DirectNetworkIdIsClearForTest(),
+        "blocking clears the stale direct-network identity");
+    Require(muse::OpenWebEgressGate(0, 1), "reopen direct after reset assertion");
     // Simulate an OS route change before delivery of any ArkTS callback.
     const int direct = Tunnel(gate, authority);
     Require(direct >= 0 && Send(direct, "before") && Read(direct) == "before",
@@ -744,6 +804,8 @@ int main()
     muse::testing::SetDefaultNetworkForTest(0);
     Require(muse::OpenWebEgressGate(0, 1) && Tunnel(gate, authority) < 0 &&
         echo->accepted.load() == acceptedBefore, "unknown default rejects direct dials");
+    Require(muse::testing::DirectNetworkIdIsClearForTest(),
+        "network mismatch block clears direct-network identity");
     Require(muse::OpenWebEgressGate(proxy->port, 0), "verified proxy remains local during native network checks");
     const int verifiedProxy = Tunnel(gate, authority);
     Require(verifiedProxy >= 0 && Send(verifiedProxy, "proxy") && Read(verifiedProxy) == "proxy" &&
@@ -752,11 +814,31 @@ int main()
     muse::testing::SetDefaultNetworkForTest(1);
     muse::BlockWebEgressGate();
     Require(muse::OpenWebEgressGate(0, 1), "restore direct after native network checks");
+    int pushPort;
+    const int pushListener = Listen(pushPort);
+    const int inbound = Tunnel(gate, "127.0.0.1:" + std::to_string(pushPort));
+    const int pushPeer = AcceptPeer(pushListener);
+    Require(inbound >= 0, "direct inbound fixture establishes");
+    muse::testing::SetDefaultNetworkForTest(2);
+    Require(Send(pushPeer, "inbound-forbidden"), "stage stale direct inbound bytes");
+    pollfd inboundReady{inbound, POLLIN, 0};
+    char inboundByte = 0;
+    Require(poll(&inboundReady, 1, 1000) > 0 &&
+        recv(inbound, &inboundByte, sizeof(inboundByte), 0) == 0,
+        "default-network change blocks direct inbound relay before delivery");
+    Require(muse::testing::DirectNetworkIdIsClearForTest(),
+        "inbound network mismatch blocks and clears direct-network identity");
+    close(inbound);
+    close(pushPeer);
+    close(pushListener);
+    muse::testing::SetDefaultNetworkForTest(1);
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct after inbound mismatch");
     TestAddresses(gate);
     CheckDialRace(gate, *echo);
     TestWaitDeadline();
     TestHalfClose(gate);
     TestDirectHeaders(gate);
+    TestNoPortHandoffDeadline(gate, authority);
     int constrained[2] = {-1, -1};
     Require(socketpair(AF_UNIX, SOCK_STREAM, 0, constrained) == 0,
         "create constrained send-loop test sockets");
@@ -814,7 +896,7 @@ int main()
     const int oldOriginCount = echo->accepted;
     Require(waiting >= 0 && Send(waiting, handshake), "new request admitted locally");
     pollfd held{waiting, POLLIN, 0};
-    Require(poll(&held, 1, 100) == 0 && echo->accepted == oldOriginCount,
+    Require(poll(&held, 1, HANDOFF_PROBE_MS) == 0 && echo->accepted == oldOriginCount,
         "pending handoff neither fails the browser request nor dials an origin");
     const int oldProxyCount = proxy->accepted;
     const int beforeProxyDns = resolverCalls;
@@ -825,16 +907,17 @@ int main()
     Require(resolverCalls == beforeProxyDns, "127.0.0.1 proxy upstream bypasses DNS");
     muse::BlockWebEgressGate(true);
     Require(Send(waiting, "hold"), "queue data on a protected tunnel");
-    Require(poll(&held, 1, 100) == 0, "no forwarding while revalidation is pending");
+    Require(poll(&held, 1, HANDOFF_PROBE_MS) == 0, "no forwarding while revalidation is pending");
 #ifdef MUSE_TEST_LISTENER_FAULTS
-    // Cross the original 12 s deadline, with margin on both sides of the
-    // renewed deadline. This also exercises workers asleep before the refresh.
-    Require(poll(&held, 1, 6000) == 0, "original pause keeps the proxy tunnel alive");
+    const int pauseHoldMs = std::max(1, HANDOFF_WAIT_MS * 3 / 4);
+    // Cross the original deadline but remain within the renewed one.
+    Require(poll(&held, 1, pauseHoldMs) == 0, "original pause keeps the proxy tunnel alive");
 #endif
     muse::BlockWebEgressGate(true);
-    Require(poll(&held, 1, 100) == 0, "second handoff keeps the protected tunnel paused");
+    Require(poll(&held, 1, HANDOFF_PROBE_MS) == 0,
+        "second handoff keeps the protected tunnel paused");
 #ifdef MUSE_TEST_LISTENER_FAULTS
-    Require(poll(&held, 1, 6100) == 0, "refreshed pause survives the original resume deadline");
+    Require(poll(&held, 1, pauseHoldMs) == 0, "refreshed pause survives the original resume deadline");
 #endif
     Require(muse::OpenWebEgressGate(proxy->port, 0) && Read(waiting) == "hold" &&
         proxy->accepted == oldProxyCount + 1, "same approved proxy resumes original tunnel after two pauses");
@@ -893,11 +976,12 @@ int main()
     char resetByte = 0;
     const ssize_t resetRead = resetResult > 0 ? recv(resetClient, &resetByte, sizeof(resetByte), 0) : -1;
     const int resetError = resetRead < 0 ? errno : 0;
-    if (resetRead != 0 || resetResult <= 0 || !resetProxy->resetIssued.load()) {
+    const bool resetClosed = resetRead == 0 || (resetRead < 0 && resetError == ECONNRESET);
+    if (!resetClosed || resetResult <= 0 || !resetProxy->resetIssued.load()) {
         std::cout << "reset probe: issued=" << resetProxy->resetIssued.load() << " poll=" << resetResult
                   << " events=" << resetPoll.revents << " read=" << resetRead << " errno=" << resetError << std::endl;
     }
-    Require(resetProxy->resetIssued.load() && resetResult > 0 && resetRead == 0,
+    Require(resetProxy->resetIssued.load() && resetResult > 0 && resetClosed,
         "upstream peer reset is observed as a closed relay client socket");
     close(resetClient);
     muse::BlockWebEgressGate();

@@ -56,11 +56,14 @@
 #include <dlfcn.h>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <utility>
+#include <vector>
 #include "web_egress_gate.h"
 
 #include "napi/native_api.h"
@@ -108,6 +111,8 @@ uint64_t g_startGeneration = 0;
 bool g_startPending = false;
 bool g_stopRequested = false;
 bool g_startEntered = false;
+unsigned g_stopQueuedCount = 0;
+std::vector<napi_deferred> g_stopWaiters;
 std::shared_timed_mutex g_kernelMutex;
 
 /** Consistent copy of the bound kernel symbols (taken under g_coreMutex). */
@@ -142,14 +147,23 @@ CoreSnapshot SnapshotCore() {
     return snapshot;
 }
 
+constexpr size_t MAX_NAPI_STRING_BYTES = 8 * 1024 * 1024;
+
 bool GetStringArg(napi_env env, napi_value value, std::string &out) {
     size_t len = 0;
-    if (napi_get_value_string_utf8(env, value, nullptr, 0, &len) != napi_ok || len == 0) {
+    if (napi_get_value_string_utf8(env, value, nullptr, 0, &len) != napi_ok ||
+        len == 0 || len > MAX_NAPI_STRING_BYTES) {
         return false;
     }
     out.resize(len + 1);
     size_t copied = 0;
     if (napi_get_value_string_utf8(env, value, &out[0], len + 1, &copied) != napi_ok) {
+        out.clear();
+        return false;
+    }
+    if (copied == 0 || copied > MAX_NAPI_STRING_BYTES ||
+        std::memchr(out.data(), '\0', copied) != nullptr) {
+        out.clear();
         return false;
     }
     out.resize(copied);
@@ -215,6 +229,46 @@ struct LoadOutcome {
     int symbols = 0;
 };
 
+class ScopedEnvironment {
+public:
+    ScopedEnvironment() : safePaths_(Capture("SAFE_PATHS")), home_(Capture("HOME")) {}
+
+    ~ScopedEnvironment()
+    {
+        Restore("SAFE_PATHS", safePaths_);
+        Restore("HOME", home_);
+    }
+
+    bool Set(const char *name, const std::string &value)
+    {
+        return setenv(name, value.c_str(), 1) == 0;
+    }
+
+private:
+    struct Value {
+        bool present;
+        std::string text;
+    };
+
+    static Value Capture(const char *name)
+    {
+        const char *value = std::getenv(name);
+        return {value != nullptr, value == nullptr ? std::string() : std::string(value)};
+    }
+
+    static void Restore(const char *name, const Value &value)
+    {
+        if (value.present) {
+            setenv(name, value.text.c_str(), 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+
+    Value safePaths_;
+    Value home_;
+};
+
 /**
  * Load the kernel. Runs on the caller's thread; `loadCoreAsync` invokes the
  * exact same function from a libuv worker thread, so NOTHING here may touch
@@ -262,15 +316,22 @@ void PerformLoad(const std::string &bundleCodeDir, const std::string &safeDir,
         return;
     }
 
-    // [KEY] setenv before dlopen.
+    ScopedEnvironment environment;
+    // [KEY] environment is restored after dlopen initializes Go globals.
     // safeDir is the app private directory (filesDir); the kernel writes
     // rule-set caches under it.
     if (!safeDir.empty()) {
-        setenv("SAFE_PATHS", safeDir.c_str(), 1);
+        if (!environment.Set("SAFE_PATHS", safeDir)) {
+            out.error = "failed to set SAFE_PATHS";
+            return;
+        }
         // HOME too: mihomo's homeDir logic prefers HOME, and some path
         // validation falls back to the home directory, so setting both
         // removes edge cases.
-        setenv("HOME", safeDir.c_str(), 1);
+        if (!environment.Set("HOME", safeDir)) {
+            out.error = "failed to set HOME";
+            return;
+        }
         OH_LOG_INFO(LOG_APP, "pre-dlopen SAFE_PATHS=%{public}s", safeDir.c_str());
     } else {
         OH_LOG_WARN(LOG_APP, "LoadCore missing safeDir, rule-set path validation may fail");
@@ -522,6 +583,7 @@ struct StartWork {
     std::string configPath;
     std::string error;
     int ret = -1;
+    bool waitTimedOut = false;
 };
 
 // All *Locked helpers run under g_opMutex. A later start resets the stop
@@ -537,7 +599,7 @@ bool CurrentStart(uint64_t generation) {
 
 bool AdmitStart(StartWork &startup) {
     std::lock_guard<std::mutex> lock(g_opMutex);
-    if (g_startPending) {
+    if (g_startPending || g_stopQueuedCount > 0 || g_operation == KernelOp::STOPPING) {
         return false;
     }
     startup.generation = ++g_startGeneration;
@@ -557,6 +619,9 @@ void AbandonStartLocked() {
 
 void ReleaseOperationLocked() {
     g_operation = KernelOp::IDLE;
+    if (!g_startPending && g_stopQueuedCount == 0) {
+        g_stopRequested = false;
+    }
     g_opChanged.notify_all();
 }
 
@@ -566,8 +631,6 @@ int PerformStop(const CoreSnapshot &core) {
         std::lock_guard<std::shared_timed_mutex> kernelLock(g_kernelMutex);
         ret = core.fnStop();
     }
-    std::lock_guard<std::mutex> lock(g_opMutex);
-    ReleaseOperationLocked();
     OH_LOG_INFO(LOG_APP, "MihomoStop ret=%{public}d", ret);
     return ret;
 }
@@ -579,9 +642,21 @@ void ExecuteStart(napi_env, void *data) {
     const uint64_t generation = startup->generation;
     {
         std::unique_lock<std::mutex> lock(g_opMutex);
-        g_opChanged.wait(lock, [generation] {
+        const bool ready = g_opChanged.wait_for(lock, std::chrono::milliseconds(1000), [generation] {
             return g_operation == KernelOp::IDLE || !CurrentStartLocked(generation);
         });
+        if (!ready) {
+            if (CurrentStartLocked(generation)) {
+                g_startPending = false;
+                startup->waitTimedOut = true;
+                startup->error = "kernel startup wait timed out";
+                if (g_stopQueuedCount == 0) {
+                    g_stopRequested = false;
+                }
+                g_opChanged.notify_all();
+            }
+            return;
+        }
         if (!CurrentStartLocked(generation)) {
             return;
         }
@@ -617,16 +692,51 @@ void ExecuteStart(napi_env, void *data) {
                 startup->ret, static_cast<long long>(elapsed));
 }
 
+void ResolveStart(napi_env env, StartWork &startup) {
+    ResultBuilder result(env);
+    result.SetBool("ok", startup.ret == 0);
+    result.SetInt("ret", startup.ret);
+    result.SetStr("lastError", startup.error);
+    napi_resolve_deferred(env, startup.deferred, result.Value());
+}
+
+void ExecuteStartCleanup(napi_env, void *data) {
+    auto *startup = static_cast<StartWork *>(data);
+    PerformStop(startup->core);
+}
+
+void CompleteStartCleanup(napi_env env, napi_status status, void *data) {
+    std::unique_ptr<StartWork> startup(static_cast<StartWork *>(data));
+    if (status != napi_ok) {
+        startup->error = "proxy startup cleanup task did not complete";
+    }
+    // Retain cleanup ownership until completion, including work cancelled
+    // before Execute. No later lifecycle owner can be released by this callback.
+    {
+        std::lock_guard<std::mutex> lock(g_opMutex);
+        ReleaseOperationLocked();
+    }
+    ResolveStart(env, *startup);
+    if (startup->work != nullptr) {
+        napi_delete_async_work(env, startup->work);
+    }
+}
+
 void CompleteStart(napi_env env, napi_status status, void *data) {
     std::unique_ptr<StartWork> startup(static_cast<StartWork *>(data));
     bool cleanup = false;
     {
         std::lock_guard<std::mutex> lock(g_opMutex);
         if (!CurrentStartLocked(startup->generation)) {
-            // The cancelling call or worker already owns cleanup. Never stop
-            // a replacement kernel or clear its admission from this callback.
-            startup->ret = -1;
-            startup->error = "proxy startup cancelled";
+            // A cancellation/timeout already invalidated this generation.
+            if (!startup->waitTimedOut) {
+                startup->ret = -1;
+                startup->error = "proxy startup cancelled";
+            }
+            if (startup->generation == g_startGeneration && !g_startPending &&
+                g_operation == KernelOp::IDLE && g_stopQueuedCount == 0) {
+                g_stopRequested = false;
+            }
         } else {
             g_startPending = false;
             if (status != napi_ok) {
@@ -638,16 +748,37 @@ void CompleteStart(napi_env env, napi_status status, void *data) {
                 }
             }
         }
+        g_opChanged.notify_all();
+    }
+    if (startup->work != nullptr) {
+        napi_delete_async_work(env, startup->work);
+        startup->work = nullptr;
     }
     if (cleanup) {
-        PerformStop(startup->core);
+        napi_value resource = MakeString(env, "MihomoStartCleanup");
+        napi_status queued = napi_create_async_work(env, nullptr, resource,
+            ExecuteStartCleanup, CompleteStartCleanup, startup.get(), &startup->work);
+        if (queued == napi_ok) {
+            queued = napi_queue_async_work(env, startup->work);
+        }
+        if (queued == napi_ok) {
+            startup.release();
+            return;
+        }
+        if (startup->work != nullptr) {
+            napi_delete_async_work(env, startup->work);
+            startup->work = nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_opMutex);
+            ReleaseOperationLocked();
+        }
+        startup->error = "failed to schedule proxy startup cleanup";
     }
-    ResultBuilder result(env);
-    result.SetBool("ok", startup->ret == 0);
-    result.SetInt("ret", startup->ret);
-    result.SetStr("lastError", startup->error);
-    napi_resolve_deferred(env, startup->deferred, result.Value());
-    if (startup->work != nullptr) { napi_delete_async_work(env, startup->work); }
+    ResolveStart(env, *startup);
+    if (startup->work != nullptr) {
+        napi_delete_async_work(env, startup->work);
+    }
 }
 
 /** Parse and start on the worker pool; resolve the result on the JS thread. */
@@ -685,6 +816,9 @@ napi_value CoreStart(napi_env env, napi_callback_info info) {
         std::lock_guard<std::mutex> lock(g_opMutex);
         if (CurrentStartLocked(startup->generation)) {
             AbandonStartLocked();
+            if (g_operation == KernelOp::IDLE && g_stopQueuedCount == 0) {
+                g_stopRequested = false;
+            }
         }
         error = "failed to schedule proxy startup task";
     }
@@ -706,37 +840,11 @@ napi_value BuildStopResult(napi_env env, int ret, const std::string &error = {})
     return r.Value();
 }
 
-napi_value StopOrCancel(napi_env env, bool cancelOnly) {
-    const CoreSnapshot core = SnapshotCore();
-    if (!core.handle || !core.fnStop) {
-        return BuildStopResult(env, -1, "kernel not loaded");
-    }
-    bool stop;
-    {
-        std::lock_guard<std::mutex> lock(g_opMutex);
-        // A cancel after successful publication (or before the worker ran)
-        // must leave an already running kernel alone.
-        stop = g_operation == KernelOp::IDLE && (!cancelOnly || (g_startPending && g_startEntered));
-        AbandonStartLocked();
-        if (stop) {
-            g_operation = KernelOp::STOPPING;
-        }
-    }
-    return BuildStopResult(env, stop ? PerformStop(core) : 0);
-}
-
-napi_value CoreCancelStart(napi_env env, napi_callback_info) {
-    return StopOrCancel(env, true);
-}
-
-napi_value CoreStop(napi_env env, napi_callback_info) {
-    return StopOrCancel(env, false);
-}
-
 struct StatusOutcome {
     int running = 0;
     std::string lastError;
     std::string error;
+    bool busy = false;
 };
 
 StatusOutcome ReadStatus(const CoreSnapshot &core) {
@@ -748,12 +856,15 @@ StatusOutcome ReadStatus(const CoreSnapshot &core) {
     // Never enter the Go status functions during a transition, including
     // the gap between a successful worker and its JS completion.
     std::unique_lock<std::mutex> lock(g_opMutex);
-    if (g_startPending || g_operation != KernelOp::IDLE) {
+    if (g_startPending || g_stopRequested || g_operation != KernelOp::IDLE) {
+        out.busy = true;
+        out.error = "kernel lifecycle operation in progress";
         return out;
     }
     std::shared_lock<std::shared_timed_mutex> kernelLock(g_kernelMutex, std::try_to_lock);
     lock.unlock();
     if (!kernelLock.owns_lock()) {
+        out.busy = true;
         out.error = "kernel status busy";
         return out;
     }
@@ -766,6 +877,9 @@ napi_value BuildStatusResult(napi_env env, const CoreSnapshot &core, const Statu
     ResultBuilder r(env);
     if (!out.error.empty()) {
         r.SetBool("ok", false);
+        if (out.busy) {
+            r.SetBool("busy", true);
+        }
         r.SetStr("error", out.error);
         return r.Value();
     }
@@ -826,10 +940,23 @@ struct CoreWork {
 void ExecuteCoreWork(napi_env, void *data) {
     auto &job = *static_cast<CoreWork *>(data);
     switch (job.task) {
-        case Task::STOP:
-            job.ret = PerformStop(job.core);
-            job.stopReserved = false;
+        case Task::STOP: {
+            {
+                std::unique_lock<std::mutex> lock(g_opMutex);
+                g_opChanged.wait(lock, [] { return g_operation == KernelOp::IDLE; });
+                g_operation = KernelOp::STOPPING;
+            }
+            {
+                std::lock_guard<std::shared_timed_mutex> kernelLock(g_kernelMutex);
+                job.ret = job.core.fnStop();
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_opMutex);
+                g_operation = KernelOp::IDLE;
+                g_opChanged.notify_all();
+            }
             break;
+        }
         case Task::STATUS:
             job.status = ReadStatus(job.core);
             break;
@@ -841,19 +968,38 @@ void ExecuteCoreWork(napi_env, void *data) {
 
 void CompleteCoreWork(napi_env env, napi_status status, void *data) {
     std::unique_ptr<CoreWork> job(static_cast<CoreWork *>(data));
+    const bool ownsStop = job->task == Task::STOP && job->stopReserved;
     if (job->stopReserved) {
         // A cancelled work item may complete without ever entering Execute.
         std::lock_guard<std::mutex> lock(g_opMutex);
-        ReleaseOperationLocked();
+        if (g_stopQueuedCount > 0) {
+            --g_stopQueuedCount;
+        }
+        job->stopReserved = false;
+        if (!g_startPending && g_operation == KernelOp::IDLE && g_stopQueuedCount == 0) {
+            g_stopRequested = false;
+        }
+        g_opChanged.notify_all();
     }
     if (status != napi_ok) {
         job->status.error = "native core task did not complete";
         job->output = PARSE_FAILED;
     }
-    napi_value result;
+    napi_value result = nullptr;
     switch (job->task) {
         case Task::STOP:
             result = BuildStopResult(env, job->ret, job->status.error);
+            {
+                std::vector<napi_deferred> waiters;
+                if (ownsStop) {
+                    std::lock_guard<std::mutex> lock(g_opMutex);
+                    waiters.swap(g_stopWaiters);
+                }
+                napi_resolve_deferred(env, job->deferred, result);
+                for (napi_deferred waiter : waiters) {
+                    napi_resolve_deferred(env, waiter, result);
+                }
+            }
             break;
         case Task::STATUS:
             result = BuildStatusResult(env, job->core, job->status);
@@ -862,11 +1008,17 @@ void CompleteCoreWork(napi_env env, napi_status status, void *data) {
             result = MakeString(env, job->output);
             break;
     }
-    napi_resolve_deferred(env, job->deferred, result);
+    if (job->task != Task::STOP) {
+        napi_resolve_deferred(env, job->deferred, result);
+    }
     if (job->work) { napi_delete_async_work(env, job->work); }
 }
 
-napi_value QueueCoreWork(napi_env env, Task task, const char *name, std::string input = {}) {
+napi_value QueueCoreWork(napi_env env, Task task, const char *name, std::string input = {},
+    bool *wasQueued = nullptr) {
+    if (wasQueued != nullptr) {
+        *wasQueued = false;
+    }
     auto job = std::make_unique<CoreWork>();
     job->core = SnapshotCore();
     job->task = task;
@@ -879,36 +1031,80 @@ napi_value QueueCoreWork(napi_env env, Task task, const char *name, std::string 
     napi_status queued = napi_create_async_work(env, nullptr, MakeString(env, name),
         ExecuteCoreWork, CompleteCoreWork, job.get(), &job->work);
     if (task == Task::STOP) {
-        // Decide ownership at submission, never in a delayed worker that
-        // could otherwise tear down a newer generation.
         std::lock_guard<std::mutex> lock(g_opMutex);
         if (!job->core.handle || !job->core.fnStop) {
             job->status.error = "kernel not loaded";
             queued = napi_ok;
-        } else if (g_operation != KernelOp::IDLE) {
-            AbandonStartLocked();
-            queued = napi_ok;
+        } else if (g_stopQueuedCount > 0) {
+            g_stopWaiters.push_back(job->deferred);
+            job->deferred = nullptr;
+            if (job->work != nullptr) {
+                napi_delete_async_work(env, job->work);
+                job->work = nullptr;
+            }
+            if (wasQueued != nullptr) {
+                *wasQueued = true;
+            }
+            return promise;
         } else if (queued == napi_ok) {
-            g_operation = KernelOp::STOPPING;
+            ++g_stopQueuedCount;
+            g_stopRequested = true;
+            AbandonStartLocked();
             job->stopReserved = true;
             queued = napi_queue_async_work(env, job->work);
             if (queued == napi_ok) {
-                AbandonStartLocked();
+                if (wasQueued != nullptr) {
+                    *wasQueued = true;
+                }
                 job.release();
                 return promise;
             }
+            --g_stopQueuedCount;
             job->stopReserved = false;
-            ReleaseOperationLocked();
+            if (!g_startPending && g_operation == KernelOp::IDLE && g_stopQueuedCount == 0) {
+                g_stopRequested = false;
+            }
+            g_opChanged.notify_all();
         }
     } else if (queued == napi_ok) {
         queued = napi_queue_async_work(env, job->work);
         if (queued == napi_ok) {
+            if (wasQueued != nullptr) {
+                *wasQueued = true;
+            }
             job.release();
             return promise;
         }
     }
     CompleteCoreWork(env, queued, job.release());
     return promise;
+}
+
+napi_value CoreCancelStart(napi_env env, napi_callback_info) {
+    bool needsStop = false;
+    {
+        std::lock_guard<std::mutex> lock(g_opMutex);
+        needsStop = g_operation == KernelOp::IDLE && g_startPending && g_startEntered;
+        AbandonStartLocked();
+        if (!needsStop && g_operation == KernelOp::IDLE && g_stopQueuedCount == 0) {
+            g_stopRequested = false;
+        }
+        g_opChanged.notify_all();
+    }
+    if (needsStop) {
+        bool queued = false;
+        QueueCoreWork(env, Task::STOP, "MihomoCancelStop", {}, &queued);
+        return BuildStopResult(env, queued ? 0 : -1,
+            queued ? std::string() : "failed to schedule proxy stop");
+    }
+    return BuildStopResult(env, 0);
+}
+
+napi_value CoreStop(napi_env env, napi_callback_info) {
+    bool queued = false;
+    QueueCoreWork(env, Task::STOP, "MihomoStop", {}, &queued);
+    return BuildStopResult(env, queued ? 0 : -1,
+        queued ? std::string() : "failed to schedule proxy stop");
 }
 
 napi_value CoreStopAsync(napi_env env, napi_callback_info) {

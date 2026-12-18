@@ -17,7 +17,8 @@
  * - `start(configPath)` parses config on a worker pool and resolves back on
  *   the JS thread; it is safe to await it from lifecycle code.
  * - `cancelStart()`, `stop()` and `stopAsync()` invalidate pending starts
- *   immediately, even if the native worker never completes.
+ *   immediately. Native `stop()` only schedules teardown; await `stopAsync()`
+ *   when the caller needs to observe kernel-stop completion.
  * - Every result is a structured object with in-band error strings; nothing
  *   throws across the NAPI boundary.
  *
@@ -78,11 +79,14 @@ export class MihomoCore {
 
   /** Normalize a subscription payload (YAML / Base64 / URI list) into mihomo YAML. */
   static normalizeSubscription(input: string): string {
-    return mihomoNative.normalizeSubscription(input);
+    if (typeof mihomoNative?.normalizeSubscription === 'function') {
+      return mihomoNative.normalizeSubscription(input);
+    }
+    return '{"ok":false,"error":"subscription parser not ready","providers":[]}';
   }
 
   static async normalizeSubscriptionAsync(inputJson: string): Promise<string> {
-    if (mihomoNative && typeof mihomoNative.normalizeSubscriptionAsync === 'function') {
+    if (typeof mihomoNative?.normalizeSubscriptionAsync === 'function') {
       return await mihomoNative.normalizeSubscriptionAsync(inputJson);
     }
     return MihomoCore.normalizeSubscription(inputJson);
@@ -100,7 +104,13 @@ export class MihomoCore {
     }
     let result: CoreLoadResult;
     try {
-      result = mihomoNative.loadCore(bundleCodeDir, safeDir);
+      if (typeof mihomoNative?.loadCore === 'function') {
+        result = mihomoNative.loadCore(bundleCodeDir, safeDir);
+      } else {
+        result = {
+          ok: false, path: '', version: '', error: 'native core load binding unavailable'
+        };
+      }
     } catch (err) {
       const failResult: CoreLoadResult = {
         ok: false,
@@ -152,12 +162,16 @@ export class MihomoCore {
     safeDir: string): Promise<CoreLoadResult> {
     let result: CoreLoadResult;
     try {
-      if (typeof mihomoNative.loadCoreAsync === 'function') {
+      if (typeof mihomoNative?.loadCoreAsync === 'function') {
         result = await mihomoNative.loadCoreAsync(bundleCodeDir, safeDir);
-      } else {
+      } else if (typeof mihomoNative?.loadCore === 'function') {
         // Legacy binary / local test stub: fall back to the synchronous NAPI
         // call so behavior is exactly the pre-iter38b one.
         result = mihomoNative.loadCore(bundleCodeDir, safeDir);
+      } else {
+        result = {
+          ok: false, path: '', version: '', error: 'native core load binding unavailable'
+        };
       }
     } catch (err) {
       const failResult: CoreLoadResult = {
@@ -265,12 +279,15 @@ export class MihomoCore {
     const pending: boolean = MihomoCore.abortStart !== null;
     MihomoCore.invalidateStarts();
     try {
-      if (MihomoCore.testHooks === null && mihomoNative && typeof mihomoNative.coreCancelStart === 'function') {
+      if (MihomoCore.testHooks === null && typeof mihomoNative?.coreCancelStart === 'function') {
         return mihomoNative.coreCancelStart();
       }
       if (pending && !MihomoCore.hasAsyncStop() &&
-        (MihomoCore.testHooks !== null || (mihomoNative && typeof mihomoNative.coreStop === 'function'))) {
+        (MihomoCore.testHooks !== null || typeof mihomoNative?.coreStop === 'function')) {
         return MihomoCore.invokeStop();
+      }
+      if (pending && MihomoCore.hasAsyncStop()) {
+        void MihomoCore.invokeStopAsync();
       }
       return { ok: true };
     } catch (err) {
@@ -278,7 +295,10 @@ export class MihomoCore {
     }
   }
 
-  /** Stop listening. Safe to call repeatedly or while a start is pending. */
+  /**
+   * Schedule stop and invalidate pending starts without waiting for Go teardown.
+   * Use stopAsync() when completion must be observed.
+   */
   static stop(): CoreOpResult {
     MihomoCore.invalidateStarts();
     return MihomoCore.invokeStop();
@@ -293,7 +313,7 @@ export class MihomoCore {
   }
 
   private static hasAsyncStop(): boolean {
-    return MihomoCore.testHooks === null && !!mihomoNative && typeof mihomoNative.coreStopAsync === 'function';
+    return MihomoCore.testHooks === null && typeof mihomoNative?.coreStopAsync === 'function';
   }
 
   private static async invokeStopAsync(): Promise<CoreOpResult> {
@@ -324,7 +344,10 @@ export class MihomoCore {
       }
     }
     try {
-      return mihomoNative.coreStop();
+      if (typeof mihomoNative?.coreStop === 'function') {
+        return mihomoNative.coreStop();
+      }
+      return { ok: false, error: 'native core stop binding unavailable' };
     } catch (err) {
       const failResult: CoreOpResult = {
         ok: false,
@@ -357,7 +380,10 @@ export class MihomoCore {
       }
     }
     try {
-      return await mihomoNative.coreStart(configPath);
+      if (typeof mihomoNative?.coreStart === 'function') {
+        return await mihomoNative.coreStart(configPath);
+      }
+      return { ok: false, error: 'native core start binding unavailable' };
     } catch (err) {
       const failResult: CoreOpResult = {
         ok: false,
@@ -409,7 +435,10 @@ export class MihomoCore {
   /** Query runtime status (running flag, version, last kernel error). */
   static status(): CoreStatusResult {
     try {
-      return mihomoNative.coreStatus();
+      if (typeof mihomoNative?.coreStatus === 'function') {
+        return mihomoNative.coreStatus();
+      }
+      return { ok: false, error: 'native core status binding unavailable' };
     } catch (err) {
       const failResult: CoreStatusResult = {
         ok: false,
@@ -421,7 +450,7 @@ export class MihomoCore {
 
   static async statusAsync(): Promise<CoreStatusResult> {
     try {
-      if (mihomoNative && typeof mihomoNative.coreStatusAsync === 'function') {
+      if (typeof mihomoNative?.coreStatusAsync === 'function') {
         return await mihomoNative.coreStatusAsync();
       }
       return MihomoCore.status();
