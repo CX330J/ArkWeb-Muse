@@ -1857,6 +1857,9 @@ export class AppCoordinator {
     this.refreshAfterSwitch = settings.getCached().refreshAfterSwitch;
     this.autoSelectOnStart = settings.getCached().autoSelectOnStart;
     this.proxyManager.wireDependencies(prefs, vault, logger, settings);
+    this.proxyManager.setSwitchObserver?.((_reason: string, _manual: boolean): void => {
+      this.refreshWebAfterProxySwitch();
+    });
     this.proxyManager.setChainInjectionBuilder((): Promise<ChainConfigInjection | null> =>
       this.buildChainInjection());
     const coreStartMs: number = Date.now();
@@ -1885,6 +1888,19 @@ export class AppCoordinator {
     await coreReady;
     if (this.disposed) { return; }
     await this.startProxyEarlyIfReady(settings);
+  }
+
+  private refreshWebAfterProxySwitch(): void {
+    if (!this.refreshAfterSwitch || this.disposed || this.switching ||
+      this.currentUrl.length === 0 || this.controller === null || !this.proxyGateReady ||
+      !WebEgressGate.isOpen()) {
+      return;
+    }
+    try {
+      this.controller.refresh();
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'refresh after proxy switch failed: ' + this.errText(err));
+    }
   }
 
   /**

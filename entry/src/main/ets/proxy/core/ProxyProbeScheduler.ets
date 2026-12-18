@@ -49,11 +49,13 @@ export class ProxyProbeScheduler {
   private cancelRound: (() => void) | null = null;
   private oneHopConcurrency: number = 8;
   private activeRoundKey: string = '';
+  private busyRoundDeferred: boolean = false;
 
   probeKey(node: string, url: string, networkEpoch: number,
-    priority: ProbePriority = ProbePriority.ACTIVE): string {
+    priority: ProbePriority = ProbePriority.ACTIVE, timeoutMs: number = 0): string {
     return node + '\u0000' + url + '\u0000' + networkEpoch.toString() +
-      '\u0000' + priority.toString();
+      '\u0000' + priority.toString() + '\u0000' +
+      (timeoutMs > 0 ? Math.ceil(timeoutMs / 250).toString() : 'default');
   }
 
   run(key: string, generation: number, networkEpoch: number,
@@ -91,13 +93,27 @@ export class ProxyProbeScheduler {
     return this.requests.size;
   }
 
+  wasBusyRoundDeferred(): boolean {
+    const value: boolean = this.busyRoundDeferred;
+    this.busyRoundDeferred = false;
+    return value;
+  }
+
   /** A caller never queues an unbounded second scan behind another owner. */
   runRound(names: Array<string>, options: ProbeRoundOptions): Promise<Array<ScheduledProbeResult>> {
     const key: string = options.generation.toString() + '|' + options.networkEpoch.toString() + '|' +
-      options.priority.toString() + '|' + options.url + '|' + names.join('\u0000');
+      options.priority.toString() + '|' + options.deadlineAt.toString() + '|' +
+      options.probeTimeoutMs.toString() + '|' + (options.maxConcurrency ?? 0).toString() + '|' +
+      (options.chained ? '1' : '0') + '|' + options.url + '|' + names.join('\u0000');
     if (this.activeRound !== null) {
       if (this.activeRoundKey === key) { return this.activeRound; }
-      if (options.priority <= this.activePriority) { return Promise.resolve([]); }
+      if (options.priority <= this.activePriority) {
+        // Preserve the historical empty-row result for callers that only
+        // render completed rows, but expose the reason so a manual scan never
+        // translates a preemption/busy result into controller-offline (-2).
+        this.busyRoundDeferred = true;
+        return Promise.resolve([]);
+      }
       this.cancelRound?.();
     }
     const state: ProbeRoundState = new ProbeRoundState();

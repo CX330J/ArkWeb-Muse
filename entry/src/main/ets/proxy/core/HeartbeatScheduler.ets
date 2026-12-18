@@ -9,6 +9,7 @@ export class HeartbeatScheduler {
   private onTimer: ((timerId: number, dueAt: number) => void) | null = null;
   private currentCheck: ((generation: number, networkEpoch: number) => boolean) | null = null;
   private runCallback: (() => Promise<void>) | null = null;
+  private onStale: (() => void) | null = null;
 
   nextDueAt(): number { return this.dueAtMs; }
   currentNetworkEpoch(): number { return this.networkEpoch; }
@@ -16,8 +17,10 @@ export class HeartbeatScheduler {
 
   schedule(delayMs: number, generation: number, networkEpoch: number,
     current: (generation: number, networkEpoch: number) => boolean,
-    run: () => Promise<void>, onTimer?: (timerId: number, dueAt: number) => void): number {
+    run: () => Promise<void>, onTimer?: (timerId: number, dueAt: number) => void,
+    onStale?: () => void): number {
     this.onTimer = onTimer ?? null;
+    this.onStale = onStale ?? null;
     this.generation = generation;
     this.networkEpoch = networkEpoch;
     this.currentCheck = current;
@@ -59,7 +62,11 @@ export class HeartbeatScheduler {
     const epoch: number = this.networkEpoch;
     this.timerId = setTimeout((): void => {
       this.timerId = -1;
-      if (this.paused || !current(generation, epoch)) { return; }
+      if (this.paused) { return; }
+      if (!current(generation, epoch)) {
+        this.onStale?.();
+        return;
+      }
       this.dueAtMs = 0;
       let task: Promise<void> = Promise.resolve();
       task = run().catch((_err: Error): void => {}).finally((): void => {

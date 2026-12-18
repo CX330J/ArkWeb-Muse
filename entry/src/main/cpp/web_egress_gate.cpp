@@ -59,6 +59,7 @@ static_assert(RELAY_IDLE_TIMEOUT_MS > 0, "relay idle timeout must be positive");
 
 #ifndef MUSE_OHOS_NETWORK_BINDING
 std::atomic<int> testDefaultNetwork{1};
+std::atomic<bool> testAllowPrivateDestinations{false};
 #endif
 
 struct Route {
@@ -515,6 +516,31 @@ int DialAddresses(const addrinfo *addresses, const Route &route, int64_t operati
     return -1;
 }
 
+bool ForbiddenDestination(std::string host);
+
+bool NonPublicSockaddr(const sockaddr *address, socklen_t length)
+{
+#ifndef MUSE_OHOS_NETWORK_BINDING
+    if (testAllowPrivateDestinations.load()) {
+        return false;
+    }
+#endif
+    char text[INET6_ADDRSTRLEN]{};
+    if (address == nullptr) {
+        return true;
+    }
+    if (address->sa_family == AF_INET && length >= sizeof(sockaddr_in)) {
+        const auto *v4 = reinterpret_cast<const sockaddr_in *>(address);
+        if (inet_ntop(AF_INET, &v4->sin_addr, text, sizeof(text)) == nullptr) return true;
+    } else if (address->sa_family == AF_INET6 && length >= sizeof(sockaddr_in6)) {
+        const auto *v6 = reinterpret_cast<const sockaddr_in6 *>(address);
+        if (inet_ntop(AF_INET6, &v6->sin6_addr, text, sizeof(text)) == nullptr) return true;
+    } else {
+        return true;
+    }
+    return ForbiddenDestination(text);
+}
+
 int Connect(const std::string &host, int port, const Route &route, int64_t operationDeadline)
 {
     if (!Current(route, operationDeadline) || !AllowOutbound(route, true)) {
@@ -526,7 +552,9 @@ int Connect(const std::string &host, int port, const Route &route, int64_t opera
     literal.ai_socktype = SOCK_STREAM;
     sockaddr_in v4{};
     sockaddr_in6 v6{};
+    const bool internalProxy = route.upstreamPort > 0 && host == "127.0.0.1" && port == route.upstreamPort;
     if (inet_pton(AF_INET, host.c_str(), &v4.sin_addr) == 1) {
+        if (!internalProxy && ForbiddenDestination(host)) return -1;
         v4.sin_family = AF_INET;
         v4.sin_port = htons(port);
         literal.ai_family = AF_INET;
@@ -535,6 +563,7 @@ int Connect(const std::string &host, int port, const Route &route, int64_t opera
         return DialAddresses(&literal, route, operationDeadline);
     }
     if (inet_pton(AF_INET6, host.c_str(), &v6.sin6_addr) == 1) {
+        if (!internalProxy && ForbiddenDestination(host)) return -1;
         v6.sin6_family = AF_INET6;
         v6.sin6_port = htons(port);
         literal.ai_family = AF_INET6;
@@ -573,16 +602,28 @@ int Connect(const std::string &host, int port, const Route &route, int64_t opera
     if (dnsElapsed >= 250) {
         TraceIo(route, IoStage::SLOW_DNS_MS, static_cast<int>(std::min<int64_t>(dnsElapsed, INT_MAX)));
     }
-    const int connected = Current(route, operationDeadline) && NowMs() < operationDeadline ?
+    addrinfo *resolvedAddresses = addresses;
+    std::vector<addrinfo> filtered;
+    for (addrinfo *candidate = resolvedAddresses; candidate != nullptr; candidate = candidate->ai_next) {
+        if (candidate->ai_addr == nullptr || NonPublicSockaddr(candidate->ai_addr, candidate->ai_addrlen)) {
+            continue;
+        }
+        filtered.push_back(*candidate);
+    }
+    for (size_t i = 0; i < filtered.size(); ++i) {
+        filtered[i].ai_next = i + 1 < filtered.size() ? &filtered[i + 1] : nullptr;
+    }
+    addresses = filtered.empty() ? nullptr : &filtered[0];
+    const int connected = addresses != nullptr && Current(route, operationDeadline) && NowMs() < operationDeadline ?
         DialAddresses(addresses, route, operationDeadline) : -1;
 #ifdef MUSE_OHOS_NETWORK_BINDING
     if (route.upstreamPort == 0) {
-        OH_NetConn_FreeDnsResult(addresses);
+        OH_NetConn_FreeDnsResult(resolvedAddresses);
     } else {
-        freeaddrinfo(addresses);
+        freeaddrinfo(resolvedAddresses);
     }
 #else
-    freeaddrinfo(addresses);
+    freeaddrinfo(resolvedAddresses);
 #endif
     return connected;
 }
@@ -649,9 +690,9 @@ bool NumericIpv4Variant(const std::string &host)
 
 bool ForbiddenDestination(std::string host)
 {
-    if (!host.empty() && host.back() == '.') host.pop_back();
+    while (!host.empty() && host.back() == '.') host.pop_back();
     const std::string lower = Lower(host);
-    if (lower == "localhost" || (lower.size() > 10 && lower.compare(lower.size() - 10, 10, ".localhost") == 0)) return true;
+    if (lower == "localhost" || (lower.size() >= 10 && lower.compare(lower.size() - 10, 10, ".localhost") == 0)) return true;
     in_addr v4{};
     if (inet_pton(AF_INET, host.c_str(), &v4) == 1) return PrivateIpv4(v4);
     if (NumericIpv4Variant(host)) return true;
@@ -660,10 +701,19 @@ bool ForbiddenDestination(std::string host)
     if (inet_pton(AF_INET6, host.c_str(), &v6) != 1) return false;
     const unsigned char *bytes = v6.s6_addr;
     const bool zero = std::all_of(bytes, bytes + 16, [](unsigned char byte) { return byte == 0; });
-    if (zero || (std::all_of(bytes, bytes + 15, [](unsigned char byte) { return byte == 0; }) && bytes[15] == 1) ||
-        (bytes[0] & 0xfe) == 0xfc || (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) || bytes[0] == 0xff) return true;
-    const bool mapped = std::all_of(bytes, bytes + 10, [](unsigned char byte) { return byte == 0; }) &&
+    const bool compat = std::all_of(bytes, bytes + 12, [](unsigned char byte) { return byte == 0; });
+    const bool translated = std::all_of(bytes, bytes + 10, [](unsigned char byte) { return byte == 0; }) &&
         bytes[10] == 0xff && bytes[11] == 0xff;
+    const bool nat64 = bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b;
+    const bool sixToFour = bytes[0] == 0x20 && bytes[1] == 0x02;
+    const bool teredo = bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00;
+    const bool documentation = bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8;
+    const bool discard = bytes[0] == 0x01 && bytes[1] == 0x00 &&
+        std::all_of(bytes + 2, bytes + 8, [](unsigned char byte) { return byte == 0; });
+    if (zero || (std::all_of(bytes, bytes + 15, [](unsigned char byte) { return byte == 0; }) && bytes[15] == 1) ||
+        (bytes[0] & 0xfe) == 0xfc || (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) || bytes[0] == 0xff ||
+        compat || translated || nat64 || sixToFour || teredo || documentation || discard) return true;
+    const bool mapped = translated;
     if (mapped) {
         in_addr mapped4{};
         std::memcpy(&mapped4.s_addr, bytes + 12, sizeof(mapped4.s_addr));
@@ -855,6 +905,7 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
     bool connectionUpgrade = false;
     bool websocketUpgrade = false;
     bool sawHost = false;
+    std::string hostHeader;
     size_t start = lineEnd + 2;
     while (start < headerEnd - 2) {
         const size_t end = request.find("\r\n", start);
@@ -873,6 +924,9 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
                 return false;
             }
             sawHost = true;
+            hostHeader = line.substr(colon + 1);
+            while (!hostHeader.empty() && (hostHeader.front() == ' ' || hostHeader.front() == '\t')) hostHeader.erase(0, 1);
+            while (!hostHeader.empty() && (hostHeader.back() == ' ' || hostHeader.back() == '\t')) hostHeader.pop_back();
             forward += line + "\r\n";
         } else if (name == "connection") {
             connectionUpgrade |= HasHeaderToken(Lower(line.substr(colon + 1)), "upgrade");
@@ -884,6 +938,9 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
         start = end + 2;
     }
     if (connectionUpgrade && websocketUpgrade && method != "GET") {
+        return false;
+    }
+    if (!sawHost || Lower(hostHeader) != Lower(authority)) {
         return false;
     }
     if (method == "GET" && connectionUpgrade && websocketUpgrade) {
@@ -1247,6 +1304,11 @@ int testing::ConnectForTest(const char *host, int port, int timeoutMs)
 void testing::SetDefaultNetworkForTest(int network)
 {
     testDefaultNetwork = network;
+}
+
+void testing::SetAllowPrivateDestinationsForTest(bool allow)
+{
+    testAllowPrivateDestinations = allow;
 }
 
 bool testing::SendAllForTest(int fd, const char *bytes, size_t length)

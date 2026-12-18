@@ -2321,6 +2321,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private lastError: string = '';
   private busy: boolean = false;
   private listeners: Array<(snap: ProxySnapshot) => void> = [];
+  private switchObserver: ((reason: string, manual: boolean) => void) | null = null;
   private secret: string = ProxyManagerImpl.PROCESS_SECRET;
   private mode: ProxyMode = ProxyMode.DIRECT;
   private snapshot: ProxySnapshot = ProxyManagerImpl.emptySnapshot();
@@ -3902,6 +3903,7 @@ export class ProxyManagerImpl implements IProxyManager {
         if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
         this.clearSelectionErrors();
         this.publish(ProxyRuntimeState.RUNNING, true);
+        this.switchObserver?.('manual', true);
       } else {
         this.clearSelectionErrors();
       }
@@ -5169,8 +5171,10 @@ export class ProxyManagerImpl implements IProxyManager {
         scan = this.probeScheduler.runRound(remaining, options);
         scan.then(deliver).finally((): void => {
           pending?.delete(cancelScan);
+          const busyDeferred: boolean = this.probeScheduler.wasBusyRoundDeferred();
           waiting.forEach((listeners: Array<(delay: number) => void>): void =>
-            listeners.forEach((resolve: (delay: number) => void): void => resolve(STICKY_PROBE_OFFLINE)));
+            listeners.forEach((resolve: (delay: number) => void): void =>
+              resolve(busyDeferred ? -1 : STICKY_PROBE_OFFLINE)));
           waiting.clear();
         });
       }
@@ -5713,6 +5717,10 @@ export class ProxyManagerImpl implements IProxyManager {
     };
   }
 
+  setSwitchObserver(observer: ((reason: string, manual: boolean) => void) | null): void {
+    this.switchObserver = observer;
+  }
+
   // --------------------------------------------------------------------------
   // network automation surface
   // --------------------------------------------------------------------------
@@ -5950,7 +5958,8 @@ export class ProxyManagerImpl implements IProxyManager {
     const probeUrl: string = url !== undefined && url.length > 0 ? url : PRIMARY_PROBE_URL;
     const generation: number = this.lifecycleGeneration;
     const epoch: number = this.networkHandoffEpoch;
-    const key: string = this.probeScheduler.probeKey(nodeName, probeUrl, epoch, priority);
+    const key: string = this.probeScheduler.probeKey(nodeName, probeUrl, epoch, priority,
+      timeoutMs !== undefined && timeoutMs > 0 ? timeoutMs : PROBE_TIMEOUT_MS);
     return this.probeScheduler.run(key, generation, epoch,
       (expectedGeneration: number, expectedEpoch: number): boolean =>
         expectedGeneration === this.lifecycleGeneration && expectedEpoch === this.networkHandoffEpoch,
@@ -5976,7 +5985,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // P1-PERF: the socket read must expire shortly AFTER mihomo's own probe
     // budget. The old unconditional 10 s readTimeout let one hung `/delay`
     // request stall a 1.8-2.2 s startup probe by a full 10 s.
-    const readTimeoutMs: number = Math.min(10000, timeout);
+    const readTimeoutMs: number = Math.min(10000, timeout + PROBE_READ_TIMEOUT_PAD_MS);
     const result: ControlResult = await this.control(
       '/proxies/' + encodeURIComponent(nodeName) +
       '/delay?timeout=' + timeout.toString() + '&url=' + encodeURIComponent(probeUrl),
@@ -8120,6 +8129,19 @@ export class ProxyManagerImpl implements IProxyManager {
           preferredName = this.resolveFixedBootNode(plan);
           fixedBoot = preferredName.length > 0;
         }
+        const settingsSnapshot: ProxySettingsSnapshot | null = this.settings !== null
+          ? this.settings.getCached() : null;
+        if (settingsSnapshot !== null && !settingsSnapshot.autoSelectOnStart) {
+          // The user explicitly disabled startup auto-selection. Only the
+          // remembered/selected leaf may be freshly verified; an absent or
+          // unreachable preference fails closed and never falls back to a
+          // different node or DIRECT.
+          if (preferredName.length === 0) {
+            preferredName = this.resolveFixedBootNode(plan);
+          }
+          fixedBoot = true;
+          if (preferredName.length === 0) { return false; }
+        }
         // Preferences share the shortlist race; a dead remembered node
         // cannot add a serial timeout ahead of the same wall deadline.
 
@@ -8517,6 +8539,14 @@ export class ProxyManagerImpl implements IProxyManager {
     }, (timerId: number, dueAt: number): void => {
       this.stickyTimerId = timerId;
       this.stickyHeartbeatDueAt = dueAt;
+    }, (): void => {
+      // A due timer can belong to an old network epoch. Re-arm immediately
+      // under the live epoch instead of leaving the sticky flag without a timer.
+      if (this.stickyHeartbeatActive && !this.poolTasksStopped) {
+        this.stickyTimerId = -1;
+        this.stickyHeartbeatDueAt = 0;
+        this.scheduleStickyHeartbeat(this.normalHeartbeatIntervalSec() * 1000);
+      }
     });
   }
 
@@ -8563,7 +8593,13 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Start the adaptive heartbeat (idempotent). */
   private startStickyHeartbeat(): void {
-    if (this.poolTasksStopped || this.stickyHeartbeatActive) {
+    if (this.poolTasksStopped) {
+      return;
+    }
+    if (this.stickyHeartbeatActive) {
+      if (this.stickyTimerId === -1 && !this.heartbeatScheduler.isRunning()) {
+        this.scheduleStickyHeartbeat(this.normalHeartbeatIntervalSec() * 1000);
+      }
       return;
     }
     this.stickyHeartbeatActive = true;
@@ -8581,6 +8617,14 @@ export class ProxyManagerImpl implements IProxyManager {
       clearTimeout(this.stickyTimerId);
       this.stickyTimerId = -1;
     }
+  }
+
+  private rearmStickyHeartbeatAfterEpochChange(): void {
+    if (!this.stickyHeartbeatActive || this.poolTasksStopped) { return; }
+    this.heartbeatScheduler.stop();
+    this.stickyTimerId = -1;
+    this.stickyHeartbeatDueAt = 0;
+    this.scheduleStickyHeartbeat(this.normalHeartbeatIntervalSec() * 1000);
   }
 
   /** Drop derived data only. A later background save must still contain
@@ -8883,6 +8927,9 @@ export class ProxyManagerImpl implements IProxyManager {
     this.clearSelectionErrors();
     this.publish(ProxyRuntimeState.RUNNING, true);
     this.logInfo('sticky switch -> ' + nodeName + ' (' + reason + ')');
+    if (!emergency) {
+      this.switchObserver?.(reason, manual);
+    }
     if (shouldCloseConnectionsOnSwitch(reason, emergency)) {
       await this.closeConnectionsForDeadProxy(previous);
       if (!this.routeCurrent(generation, epoch, id) || revision + 1 !== this.selectionRevision ||
@@ -9579,6 +9626,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // settled observation even if the OS reuses its network ID and SSID.
     if (!pending || this.networkObservationSettled) {
       this.networkHandoffEpoch++;
+      this.rearmStickyHeartbeatAfterEpochChange();
       this.cancelNetworkProbes();
       this.measuredDelays.clear();
       this.restoredPoolNames.clear();
@@ -9787,6 +9835,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.networkTransitionPending = false;
     this.approvedNetworkKey = key;
     this.snapshot.approvedDirectNetworkId = networkId;
+    this.rearmStickyHeartbeatAfterEpochChange();
     if (this.lastError === UNKNOWN_WIFI_HOLD_LABEL || this.lastError === UNKNOWN_BEARER_HOLD_LABEL) { this.clearSelectionErrors(); }
     this.publish(this.state);
     this.schedulePendingLifecycleDrain();
@@ -9977,7 +10026,7 @@ export class ProxyManagerImpl implements IProxyManager {
           ? await this.waitForNetworkProbe(operation, limit, scanRead ? pending : undefined) : await operation;
       }
       if (response === null) {
-        return { ok: false, body: '', error: 'cannot reach proxy controller', statusCode: -1 };
+        return { ok: false, body: '', error: delayProbe ? 'probe timeout' : 'cannot reach proxy controller', statusCode: -1 };
       }
       const text: string = typeof response.result === 'string' ? response.result : '';
       const ok: boolean = response.responseCode >= 200 && response.responseCode < 300;
@@ -9997,7 +10046,10 @@ export class ProxyManagerImpl implements IProxyManager {
         ProxyDiagnostics.record('control_fail', false, -1,
           Date.now() - startedAt, classifyControlRoute(path) + ':unreachable');
       }
-      return { ok: false, body: '', error: 'cannot reach proxy controller', statusCode: -1 };
+      const elapsed: number = Date.now() - startedAt;
+      const timeoutLike: boolean = probe && path.startsWith('/proxies/') && path.indexOf('/delay?') > 0 &&
+        readTimeoutMs !== undefined && elapsed + 25 >= Math.min(10000, Math.floor(readTimeoutMs));
+      return { ok: false, body: '', error: timeoutLike ? 'probe timeout' : 'cannot reach proxy controller', statusCode: -1 };
     } finally {
       request.destroy();
     }

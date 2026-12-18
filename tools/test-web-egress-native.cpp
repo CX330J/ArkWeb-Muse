@@ -37,14 +37,17 @@ extern "C" int getaddrinfo(const char *host, const char *service, const addrinfo
 {
     ++resolverCalls;
     const std::string name(host);
-    if (name != "fixture.test" && name != "stale.test" && name != "move.test") {
+    if (name != "fixture.test" && name != "stale.test" && name != "move.test" &&
+        name != "evil.test" && name != "evil-v4.test" && name != "evil-v6.test") {
         return ResolveCandidates(host, service, hints, out);
     }
     const auto resolve = reinterpret_cast<decltype(&getaddrinfo)>(dlsym(RTLD_NEXT, "getaddrinfo"));
     if (!resolve) {
         return EAI_FAIL;
     }
-    const int result = resolve("127.0.0.1", service, hints, out);
+    const char *mapped = name == "evil-v6.test" ? "::1" :
+        (name == "evil-v4.test" ? "10.0.0.1" : "127.0.0.1");
+    const int result = resolve(mapped, service, hints, out);
     if (name == "move.test") {
         muse::testing::SetDefaultNetworkForTest(2);
     }
@@ -839,6 +842,7 @@ int main()
 
     FixtureServer *echo = new FixtureServer(false);
     FixtureServer *proxy = new FixtureServer(true);
+    muse::testing::SetAllowPrivateDestinationsForTest(true);
     const int gate = muse::EnsureWebEgressGate();
     Require(gate > 0, "gate starts on loopback");
     const std::string authority = "fixture.test:" + std::to_string(echo->port);
@@ -863,6 +867,13 @@ int main()
     Require(GateResponse(gate, "[2001:4860:4860::8888]").find("HTTP/1.1 403 Forbidden") != 0,
         "public IPv6 destination is not rejected by the private-address filter");
     Require(GateResponse(gate, "[fe80::1%25eth0]").empty(), "IPv6 zone identifiers fail closed");
+    muse::testing::SetAllowPrivateDestinationsForTest(false);
+    for (const std::string &host : {"evil.test", "evil-v4.test", "evil-v6.test"}) {
+        const std::string response = GateResponse(gate, host + ":" + std::to_string(echo->port));
+        Require(response.empty() || response.find("HTTP/1.1 403 Forbidden") == 0,
+            "resolved private destination fails closed");
+    }
+    muse::testing::SetAllowPrivateDestinationsForTest(true);
     Require(muse::OpenWebEgressGate(proxy->port, 0), "open verified proxy for destination validation");
     const int proxyAcceptedBefore = proxy->accepted.load();
     Require(GateResponse(gate, "127.0.0.1").find("HTTP/1.1 403 Forbidden") == 0 &&
