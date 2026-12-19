@@ -137,10 +137,17 @@ test('terminal verification failure releases manual selection and hot reload aft
   assert.equal(restarts, 1);
 
   const fileIo = kit['@kit.CoreFileKit'].fileIo;
-  fileIo.openSync = () => ({ fd: 1 });
-  fileIo.writeSync = () => 1;
-  fileIo.closeSync = () => {};
-  fileIo.renameSync = () => {};
+  const configDisk = new Map();
+  fileIo.open = async key => ({ fd: key });
+  fileIo.write = async (fd, body) => { configDisk.set(fd, body); return Buffer.byteLength(body); };
+  fileIo.fsync = async () => {};
+  fileIo.close = async () => {};
+  fileIo.readText = async key => {
+    if (!configDisk.has(key)) throw Error('ENOENT');
+    return configDisk.get(key);
+  };
+  fileIo.unlink = async key => { configDisk.delete(key); };
+  fileIo.rename = async (from, to) => { configDisk.set(to, configDisk.get(from)); configDisk.delete(from); };
   manager.filesDir = '/fixture/';
   manager.applyKernelConfig = async () => true;
   manager.fetchGroupMembersDetailed = async () => ({ ok: true, members: ['node-a'] });

@@ -622,8 +622,17 @@ function cellular() {
       for (const failure of ['none', 'reassert', 'timeout', 'stop', 'rollback', 'rename', 'transient', 'proofRetry', 'cancelRetry']) {
         const m = await managerFixture();
         let renamed = false, applied = 0, proofs = 0;
-        Object.assign(io, { openSync: () => ({ fd: 1 }), closeSync() {}, writeSync() {}, unlinkSync() {},
-          renameSync() { if (failure === 'rename') throw Error('disk'); renamed = true; } });
+        const configDisk = new Map();
+        Object.assign(io, {
+          async open(key) { return { fd: key }; }, async close() {},
+          async write(fd, body) { configDisk.set(fd, body); }, async fsync() {},
+          async readText(key) { if (!configDisk.has(key)) throw Error('ENOENT'); return configDisk.get(key); },
+          async unlink(key) { configDisk.delete(key); },
+          async rename(from, to) {
+            if (failure === 'rename') throw Error('disk');
+            renamed = true; configDisk.set(to, configDisk.get(from)); configDisk.delete(from);
+          }
+        });
         m.filesDir = '/fixture';
         m.snapshot.activeGroup = 'G'; m.snapshot.activeNode = 'A';
         m.snapshot.controllerPort = 22; m.snapshot.mixedPort = 33;
@@ -828,7 +837,10 @@ function cellular() {
     const oldBegin = WebEgressGate.beginHandoff;
     let handoffs = 0;
     WebEgressGate.beginHandoff = () => { handoffs++; return oldBegin.call(WebEgressGate); };
-    Object.assign(io, { openSync: () => ({ fd: 1 }), closeSync() {}, writeSync() {}, unlinkSync() {}, renameSync() {} });
+    Object.assign(io, {
+      async open(key) { return { fd: key }; }, async close() {}, async write() {}, async fsync() {},
+      async readText() { throw Error('ENOENT'); }, async unlink() {}, async rename() {}
+    });
     try {
       const m = await managerFixture();
       m.filesDir = '/fixture';

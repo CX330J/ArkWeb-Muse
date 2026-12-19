@@ -44,7 +44,14 @@ async function run(name, body) {
 (async () => {
   await run('F-04 unsupported reload is sticky, quiet, and background refill never builds', async () => {
     const { fileIo } = kit['@kit.CoreFileKit'];
-    Object.assign(fileIo, { openSync: () => ({ fd: 1 }), closeSync() {}, writeSync() {}, unlinkSync() {}, renameSync() {} });
+    const configDisk = new Map();
+    Object.assign(fileIo, {
+      async open(key) { return { fd: key }; }, async close() {},
+      async write(fd, body) { configDisk.set(fd, body); }, async fsync() {},
+      async readText(key) { if (!configDisk.has(key)) throw Error('ENOENT'); return configDisk.get(key); },
+      async unlink(key) { configDisk.delete(key); },
+      async rename(from, to) { configDisk.set(to, configDisk.get(from)); configDisk.delete(from); }
+    });
     const m = await managerFixture();
     m.filesDir = '/fixture';
     m.snapshot.activeGroup = 'G';

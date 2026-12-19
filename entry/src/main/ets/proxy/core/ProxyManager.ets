@@ -745,28 +745,84 @@ export const COLD_BOOT_VERIFY_RETRY_BUDGET_MS: number = 5500;
 /** On-disk filename of the live kernel config (controller secret inside). */
 const ACTIVE_CONFIG_FILENAME: string = '/mihomo_active.yaml';
 
+let activeConfigFileIoTail: Promise<void> = Promise.resolve();
+
+function enqueueActiveConfigFileIo(operation: () => Promise<void>): Promise<void> {
+  const result: Promise<void> = activeConfigFileIoTail.then(operation);
+  activeConfigFileIoTail = result.then((): void => {}, (): void => {});
+  return result;
+}
+
+async function unlinkActiveConfigFileQuietly(path: string): Promise<void> {
+  try {
+    await fileIo.unlink(path);
+  } catch (err) {
+    // Already absent or unlink refused: best effort only.
+  }
+}
+
+/** Compare against disk on every call so cleanup and failed writes cannot stale a digest cache. */
+export function writeActiveConfigFileAtomically(path: string, content: string): Promise<void> {
+  return enqueueActiveConfigFileIo(async (): Promise<void> => {
+    try {
+      if (await fileIo.readText(path) === content) {
+        return;
+      }
+    } catch (err) {
+      // Missing/unreadable destination: attempt a fresh atomic write below.
+    }
+
+    const temp: string = path + '.tmp';
+    let file: fileIo.File | null = null;
+    let committed: boolean = false;
+    try {
+      file = await fileIo.open(temp,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+      await fileIo.write(file.fd, content);
+      await fileIo.fsync(file.fd);
+      await fileIo.close(file);
+      file = null;
+      if (await fileIo.readText(temp) !== content) {
+        throw new Error('Incomplete config write');
+      }
+      await fileIo.rename(temp, path);
+      committed = true;
+    } finally {
+      if (file !== null) {
+        try {
+          await fileIo.close(file);
+        } catch (err) {
+          // The descriptor may already be unusable; continue temp cleanup.
+        }
+      }
+      if (!committed) {
+        await unlinkActiveConfigFileQuietly(temp);
+      }
+    }
+  });
+}
+
+export function renameActiveConfigFile(source: string, destination: string): Promise<void> {
+  return enqueueActiveConfigFileIo(async (): Promise<void> => {
+    await fileIo.rename(source, destination);
+  });
+}
+
 /**
  * Best-effort unlink of the generated active mihomo config. The file carries
  * the runtime controller secret and node credentials, so it must not linger
  * at rest in the app sandbox after the proxy stops. Removing an already
  * absent file is harmless (disable/shutdown may race a failed build).
  */
-export function removeActiveConfigFile(path: string): void {
+export function removeActiveConfigFile(path: string): Promise<void> {
   if (path.length === 0) {
-    return;
+    return Promise.resolve();
   }
-  try {
-    fileIo.unlinkSync(path);
-  } catch (err) {
-    // Already absent or unlink refused: nothing else to clean up.
-  }
-  // A crash mid-atomic-write can leave the sibling `.tmp` copy behind; it
-  // carries the same secrets, so remove it too (best effort).
-  try {
-    fileIo.unlinkSync(path + '.tmp');
-  } catch (err) {
-    // No temp file present.
-  }
+  return enqueueActiveConfigFileIo(async (): Promise<void> => {
+    await unlinkActiveConfigFileQuietly(path);
+    // A crash mid-atomic-write can leave the sibling `.tmp` copy behind.
+    await unlinkActiveConfigFileQuietly(path + '.tmp');
+  });
 }
 /** Max nested-group depth followed when resolving the live leaf proxy. */
 const LIVE_GROUP_MAX_DEPTH: number = 4;
@@ -2617,7 +2673,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.poolTasksStopped) { return; }
     this.filesDir = filesDir;
     await ProxyDiagnostics.configure(filesDir);
-    removeActiveConfigFile(filesDir + ACTIVE_CONFIG_FILENAME + '.candidate');
+    await removeActiveConfigFile(filesDir + ACTIVE_CONFIG_FILENAME + '.candidate');
     this.bundleCodeDir = bundleCodeDir;
     // Phase 2 passes concrete implementations; this branch compiles against
     // the contracts only. Casts through Object are the documented DI seam.
@@ -2768,7 +2824,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.listeners.splice(0, this.listeners.length);
     // P0-2: the shell/page is being torn down; the on-disk config (controller
     // secret + node credentials) must not survive in the app sandbox.
-    removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
+    await removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
   }
 
   // --------------------------------------------------------------------------
@@ -3137,7 +3193,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // P0-2: the kernel has stopped and will never re-read the file this
       // session — unlink it so the controller secret + node credentials do
       // not linger at rest in the app sandbox.
-      removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
+      await removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
       // Only a confirmed teardown supersedes errors from the previous route.
       this.lastError = '';
       this.snapshot.lastError = '';
@@ -3184,7 +3240,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (generation !== this.lifecycleGeneration) { return; }
       // Best-effort cleanup on the same teardown path: the kernel was asked
       // to stop, so the on-disk config must not outlive the disable.
-      removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
+      await removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
       this.fail(this.errText(err));
     } finally {
       this.busy = false;
@@ -6461,24 +6517,10 @@ export class ProxyManagerImpl implements IProxyManager {
     // the live config. A crash/freeze mid-write can therefore never leave a
     // truncated mihomo_active.yaml that the next start would parse.
     if (!candidate) {
-      const tmpPath: string = configPath + '.tmp';
       const writeStartedAt: number = Date.now();
       try {
-        const f = fileIo.openSync(tmpPath,
-          fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
-        try {
-          fileIo.writeSync(f.fd, yaml);
-        } finally {
-          fileIo.closeSync(f);
-        }
-        fileIo.renameSync(tmpPath, configPath);
+        await writeActiveConfigFileAtomically(configPath, yaml);
       } catch (err) {
-        // Never leave a partial temp file behind for the next start to trip on.
-        try {
-          fileIo.unlinkSync(tmpPath);
-        } catch (cleanupErr) {
-          // Best effort: the temp file is inert if it cannot be removed.
-        }
         timing.writeMs = Date.now() - writeStartedAt;
         return fail('config write failed: ' + this.errText(err));
       }
@@ -9355,8 +9397,7 @@ export class ProxyManagerImpl implements IProxyManager {
     let committed: boolean = false;
     let reloadUnsupportedCode: number = 0;
     try {
-      const f = fileIo.openSync(candidate, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
-      try { fileIo.writeSync(f.fd, cfg.candidateYaml); } finally { fileIo.closeSync(f); }
+      await writeActiveConfigFileAtomically(candidate, cfg.candidateYaml);
       WebEgressGate.beginHandoff();
       this.snapshot.verifiedExitReady = false;
       this.publish(this.state);
@@ -9398,7 +9439,7 @@ export class ProxyManagerImpl implements IProxyManager {
       const proof: number = await this.writeRoute(group, leaf, generation, epoch, id,
         STARTUP_PROBE_TIMEOUT_MS, proofDeadline);
       if (proof <= 0 || !this.routeCurrent(generation, epoch, id)) { return this.rejectHotReload('proofTimeout'); }
-      fileIo.renameSync(candidate, active);
+      await renameActiveConfigFile(candidate, active);
       committed = true;
       this.selectionRevision++;
       this.configRevision++;
@@ -9486,7 +9527,7 @@ export class ProxyManagerImpl implements IProxyManager {
       } catch (err) {
         if (generation === this.lifecycleGeneration && !this.poolTasksStopped) { this.fail('代理恢复失败，请重试'); }
       } finally {
-        if (!committed) { removeActiveConfigFile(candidate); }
+        if (!committed) { await removeActiveConfigFile(candidate); }
         this.routeWriting = false;
         this.reconcileNetwork();
         this.schedulePendingLifecycleDrain();
