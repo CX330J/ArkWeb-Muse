@@ -29,7 +29,8 @@ function method(source, name) {
   return ast.statements[0].members[0].getText(ast);
 }
 function compile(text, bindings = {}) {
-  const sandbox = { exports: {}, console, setTimeout, clearTimeout, ...bindings };
+  const sandbox = { exports: {}, console, setTimeout, clearTimeout,
+    AppStorage: { get: () => true }, ...bindings };
   vm.runInNewContext(ts.transpileModule(text, { compilerOptions: {
     target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS
   } }).outputText, sandbox);
@@ -111,7 +112,7 @@ function hostFixture() {
     'captureContinuityAfterMeaningfulPaint', 'syncWebActivity', 'syncNotificationForeground'], {
     ...lifecycle, ...time, normalizeMuseRoute: blankless.normalizeMuseRoute,
     TAG: 'fixture', appLogger: logger,
-    MUSE_BACKGROUND_WEB_MODE_INACTIVE: 'inactive', isFilePickerActive: () => picker,
+    MUSE_BACKGROUND_WEB_MODE_INACTIVE: 'inactive', MUSE_BACKGROUND_WEB_MODE_ACTIVE: 'active-retained', isFilePickerActive: () => picker,
     WebEgressGate: { isOpen: () => gateOpen },
     beginPostGatePrewarmEpoch: () => 1, shouldReloadOnGateReopen: () => false,
     buildNotificationForegroundScript: value => 'foreground=' + value,
@@ -125,7 +126,7 @@ function hostFixture() {
     continuityScope: { profileId: '', routeEpoch: -1, capturedAtMs: 0 }, continuityRecovering: false,
     continuityRecoveryPainted: false,
     reloadTimerId: -1, deferredRenderRecovery: false, scheduleGatePresentationMark: noop,
-    webMarkedInactive: false, backgroundWebMode: 'active-retained', notificationForegroundPending: true,
+    webMarkedInactive: false, backgroundWebMode: 'inactive', notificationForegroundPending: true,
     navigation: { hasContent: true, failedDocument: () => false }, canTouchController: () => true,
     controller: { onActive() { activity.push('active'); }, onInactive() { activity.push('inactive'); },
       runJavaScript(script) { scripts.push(script); return Promise.resolve(''); } },
@@ -369,11 +370,17 @@ function recoveryFixture() {
     value.cancelBackgroundTail(); assert.equal(complete, 1);
   });
   await test('background notification state is deferred; both A/B paths are tracked and idempotent', async () => {
+    assert.match(hostSource, /private backgroundWebMode: string = MUSE_BACKGROUND_WEB_MODE_INACTIVE/);
     const f = hostFixture(); f.value.nativeForeground = false;
     f.value.syncWebActivity(); f.value.syncNotificationForeground(); assert.equal(f.scripts.length, 0);
-    assert.deepEqual(f.activity, [], 'default preserves the active-retained baseline');
+    assert.deepEqual(f.activity, ['inactive'], 'default suspends the Web controller');
+    const explicit = hostFixture(); explicit.value.nativeForeground = false;
+    explicit.value.backgroundWebMode = 'active-retained'; explicit.value.syncWebActivity();
+    assert.deepEqual(explicit.activity, [], 'explicit active-retained opt-in remains supported');
+    const picker = hostFixture(); picker.value.nativeForeground = false; picker.picker(true);
+    picker.value.syncWebActivity(); assert.deepEqual(picker.activity, [], 'file picker keeps its live Web surface');
     f.value.backgroundWebMode = 'unknown'; f.value.syncWebActivity();
-    assert.deepEqual(f.activity, [], 'unknown A/B values preserve the baseline');
+    assert.deepEqual(f.activity, ['inactive'], 'unknown A/B values preserve the inactive baseline');
     f.value.backgroundWebMode = 'inactive';
     f.value.syncWebActivity(); f.value.syncWebActivity(); assert.deepEqual(f.activity, ['inactive']);
     f.value.nativeForeground = true;
@@ -397,6 +404,7 @@ function recoveryFixture() {
       assert.equal(f.value.webMarkedInactive, false);
     }
     const retained = hostFixture(); retained.value.nativeForeground = false;
+    retained.value.backgroundWebMode = 'active-retained';
     retained.value.webMarkedInactive = true; retained.gate(false);
     retained.value.syncWebActivity(); assert.deepEqual(retained.activity, []);
     retained.gate(true); retained.value.onProxyGateChanged();

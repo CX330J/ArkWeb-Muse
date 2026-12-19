@@ -21,6 +21,7 @@ Module._load = function (name, parent, isMain) {
   return originalLoad.call(this, name, parent, isMain);
 };
 const root = path.resolve(__dirname, '../entry/src/main/ets');
+global.AppStorage = { get: () => true };
 const {
   DisplaySync120HzBooster,
   FRAME_BOOST_SCROLL_MS,

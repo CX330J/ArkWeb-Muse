@@ -46,7 +46,8 @@ const router = compile(read('web/WebSchemeRouter'), {
   }, '@kit.TelephonyKit': {}
 });
 const frame = compile(read('core/performance/FrameRateHelper'), { '@kit.ArkGraphics2D': {},
-  './FrameRateTokens': compile(read('core/performance/FrameRateTokens')) });
+  './FrameRateTokens': compile(read('core/performance/FrameRateTokens')),
+  '../notifications/NotificationModels': models });
 const hostSource = read('web/MuseWebHost');
 const coordinatorSource = read('app/AppCoordinator');
 const abilitySource = read('entryability/EntryAbility');

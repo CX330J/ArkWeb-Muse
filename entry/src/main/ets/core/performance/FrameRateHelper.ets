@@ -52,6 +52,7 @@
 import { displaySync } from '@kit.ArkGraphics2D';
 import { UIContext } from '@kit.ArkUI';
 import { FRAME_RATE_120HZ } from './FrameRateTokens';
+import { APP_FOREGROUND_KEY } from '../notifications/NotificationModels';
 
 export { FRAME_RATE_120HZ };
 
@@ -580,6 +581,10 @@ export class DisplaySync120HzBooster {
 
   /** Creates + starts the displaySync pump on first use. */
   private ensureRunning(): boolean {
+    if (AppStorage.get<boolean>(APP_FOREGROUND_KEY) === false) {
+      this.stop();
+      return false;
+    }
     if (this.running && this.pump !== null) {
       return true;
     }

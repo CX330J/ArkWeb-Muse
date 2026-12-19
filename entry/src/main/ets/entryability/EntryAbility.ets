@@ -20,7 +20,7 @@ import { BusinessError, deviceInfo, emitter } from '@kit.BasicServicesKit';
 import { i18n } from '@kit.LocalizationKit';
 import { pushService } from '@kit.PushKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
-import { onPersonalForeground, refreshPersonalPush } from '../core/notifications/PersonalPush';
+import { onPersonalBackground, onPersonalForeground, refreshPersonalPush } from '../core/notifications/PersonalPush';
 import { isPersonalTap, openPersonalTap } from '../core/notifications/PersonalRoute';
 import { PERSONAL_PUSH_MODE } from '../core/constants/AppConfig';
 import { CoreServices } from '../core/CoreServices';
@@ -388,6 +388,7 @@ export default class EntryAbility extends UIAbility {
 
   onBackground(): void {
     if (!this.abilityVisible) { return; }
+    if (PERSONAL_PUSH_MODE) { onPersonalBackground(); }
     // The process may still be alive with the WebSocket running; the page
     // uses this flag to decide whether a new event deserves a notification.
     const coordinator: AppCoordinator = AppCoordinator.acquireShared();

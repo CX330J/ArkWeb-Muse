@@ -64,6 +64,11 @@ export class BackgroundKeeper {
   /** Serializes acquire/release: both await system calls; interleaving would
    *  double-request or miss renewals. */
   private static pending: Promise<void> = Promise.resolve();
+  /** Optional transfer evidence; legacy acquire(ctx) remains ungated. */
+  private static transferGateEnabled: boolean = false;
+  private static hasUserVisibleTransfer: boolean = false;
+  private static transferProgress: number = -1;
+  private static renewedProgress: number = -1;
 
   /**
    * System-initiated cancellation (low speed, no progress, user action, ...).
@@ -104,12 +109,31 @@ export class BackgroundKeeper {
   }
 
   /** Acquire the continuous task; returns success when already held. */
-  static acquire(ctx: common.UIAbilityContext): Promise<KeepResult> {
+  static reportTransferProgress(progress: number): void {
+    if (BackgroundKeeper.transferGateEnabled && Number.isFinite(progress)) {
+      BackgroundKeeper.transferProgress = Math.max(BackgroundKeeper.transferProgress, progress);
+    }
+  }
+
+  static acquire(ctx: common.UIAbilityContext, hasUserVisibleTransfer?: boolean,
+    progress: number = 0): Promise<KeepResult> {
+    if (hasUserVisibleTransfer !== undefined) {
+      BackgroundKeeper.transferGateEnabled = true;
+      BackgroundKeeper.hasUserVisibleTransfer = hasUserVisibleTransfer;
+      if (Number.isFinite(progress)) {
+        BackgroundKeeper.transferProgress = Math.max(BackgroundKeeper.transferProgress, progress);
+      }
+    }
     return BackgroundKeeper.serialize(() => BackgroundKeeper.acquireInner(ctx));
   }
 
   /** Release the continuous task; returns success when not held. */
   static release(ctx: common.UIAbilityContext): Promise<KeepResult> {
+    BackgroundKeeper.transferGateEnabled = false;
+    BackgroundKeeper.hasUserVisibleTransfer = false;
+    BackgroundKeeper.transferProgress = -1;
+    BackgroundKeeper.renewedProgress = -1;
+    BackgroundKeeper.stopRenew();
     return BackgroundKeeper.serialize(() => BackgroundKeeper.releaseInner(ctx));
   }
 
@@ -123,6 +147,9 @@ export class BackgroundKeeper {
   }
 
   private static async acquireInner(ctx: common.UIAbilityContext): Promise<KeepResult> {
+    if (BackgroundKeeper.transferGateEnabled && !BackgroundKeeper.hasUserVisibleTransfer) {
+      return { ok: false, error: 'no user-visible transfer' };
+    }
     BackgroundKeeper.stateEpoch++;
     const acquireEpoch: number = BackgroundKeeper.stateEpoch;
     BackgroundKeeper.acquiring = true;
@@ -267,15 +294,16 @@ export class BackgroundKeeper {
       await backgroundTaskManager.stopBackgroundRunning(ctx);
       BackgroundKeeper.active = false;
       BackgroundKeeper.continuousTaskId = 0;
-      // Only stop renewing after a successful release: when the system call
-      // fails the task may still exist and must keep being renewed.
-      BackgroundKeeper.stopRenew();
       appLogger.info('BackgroundKeeper', 'continuous task stopped');
       return { ok: true };
     } catch (err) {
       const text: string = BackgroundKeeper.errText(err);
       appLogger.warn('BackgroundKeeper', 'stop failed ' + text);
       return { ok: false, error: text };
+    } finally {
+      // A failed OS release must never leave the four-minute renewal interval
+      // alive indefinitely after ownership has been relinquished.
+      BackgroundKeeper.stopRenew();
     }
   }
 
@@ -289,10 +317,19 @@ export class BackgroundKeeper {
    */
   private static startRenew(ctx: common.UIAbilityContext): void {
     BackgroundKeeper.stopRenew();
+    BackgroundKeeper.renewedProgress = BackgroundKeeper.transferProgress;
     BackgroundKeeper.renewTimer = setInterval(() => {
       if (!BackgroundKeeper.active) {
         BackgroundKeeper.stopRenew();
         return;
+      }
+      if (BackgroundKeeper.transferGateEnabled && (!BackgroundKeeper.hasUserVisibleTransfer ||
+        BackgroundKeeper.transferProgress <= BackgroundKeeper.renewedProgress)) {
+        BackgroundKeeper.release(ctx).catch((): void => {});
+        return;
+      }
+      if (BackgroundKeeper.transferGateEnabled) {
+        BackgroundKeeper.renewedProgress = BackgroundKeeper.transferProgress;
       }
       // The string form of the mode (module.json5 backgroundModes entry).
       const epoch: number = BackgroundKeeper.stateEpoch;

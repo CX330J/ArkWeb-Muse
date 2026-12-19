@@ -13,6 +13,7 @@ let inFlight: boolean = false;
 let foregroundChecked: boolean = false;
 let pendingRenewed: string = '';
 let pendingRequest: boolean = false;
+let foregroundTimers: Array<number> = [];
 
 function writePrivate(path: string, text: string): void {
   try {
@@ -118,12 +119,24 @@ export async function refreshPersonalPush(context: common.UIAbilityContext, requ
 }
 
 export function onPersonalForeground(context: common.UIAbilityContext): void {
-  setTimeout((): void => { refreshEnabled(context).catch((): void => {}); }, 2100);
+  onPersonalBackground();
+  foregroundTimers.push(setTimeout((): void => {
+    if (AppStorage.get<boolean>('muse_app_foreground') === false) { return; }
+    refreshEnabled(context).catch((): void => {});
+  }, 2100));
   if (foregroundChecked) { return; }
   foregroundChecked = true;
   let firstRun: boolean = false;
   try { firstRun = !fs.accessSync(context.cacheDir + '/muse-phone.state'); } catch (e) {}
-  setTimeout((): void => { refreshPersonalPush(context, firstRun); }, 1400);
+  foregroundTimers.push(setTimeout((): void => {
+    if (AppStorage.get<boolean>('muse_app_foreground') === false) { return; }
+    refreshPersonalPush(context, firstRun).catch((): void => {});
+  }, 1400));
+}
+
+export function onPersonalBackground(): void {
+  for (let i = 0; i < foregroundTimers.length; i++) { clearTimeout(foregroundTimers[i]); }
+  foregroundTimers = [];
 }
 
 export async function copyRegistration(context: common.UIAbilityContext): Promise<void> {

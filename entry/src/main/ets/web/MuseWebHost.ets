@@ -641,7 +641,7 @@ export struct MuseWebHost {
   @StorageProp(APP_FOREGROUND_KEY) @Watch('onNativeForegroundChanged')
   private nativeForeground: boolean = true;
   @StorageProp(MUSE_BACKGROUND_WEB_MODE_KEY) @Watch('onBackgroundWebModeChanged')
-  private backgroundWebMode: string = MUSE_BACKGROUND_WEB_MODE_ACTIVE;
+  private backgroundWebMode: string = MUSE_BACKGROUND_WEB_MODE_INACTIVE;
   @StorageProp(HIGH_REFRESH_REQUESTS_KEY) @Watch('onHighRefreshRequestsChanged')
   private highRefreshRequests: string = 'adaptive';
   @StorageProp('muse_continuity_snapshot_evict_tick') @Watch('clearContinuitySnapshot')
@@ -1212,7 +1212,7 @@ export struct MuseWebHost {
       return;
     }
     const keepActive: boolean = !this.nativeForeground &&
-      this.backgroundWebMode !== MUSE_BACKGROUND_WEB_MODE_INACTIVE;
+      this.backgroundWebMode === MUSE_BACKGROUND_WEB_MODE_ACTIVE;
     if (!this.nativeForeground && !keepActive && !this.webMarkedInactive && !isFilePickerActive()) {
       try {
         this.controller.onInactive();
