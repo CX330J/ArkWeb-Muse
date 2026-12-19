@@ -545,6 +545,7 @@ export struct ProxyTabView {
     const dark: boolean = this.darkMode;
     const verified: boolean = hasVerifiedProxyRoute(snapshot);
     const running: boolean = snapshot.state === ProxyRuntimeState.RUNNING;
+    const showLiveCounters: boolean = running || snapshot.state === ProxyRuntimeState.STARTING;
     const idleDirect: boolean = snapshot.state === ProxyRuntimeState.IDLE &&
       snapshot.mode === ProxyMode.DIRECT;
     const statusText: string = resolveHeroProxyStateText(snapshot);
@@ -577,9 +578,9 @@ export struct ProxyTabView {
       delayText: delayText,
       delayInk: delayInk,
       delayBackground: delayBackground,
-      trafficText: '↑ ' + formatByteSize(snapshot.traffic.uploadBytes)
-        + '  ↓ ' + formatByteSize(snapshot.traffic.downloadBytes),
-      connectionsText: snapshot.traffic.activeConnections.toString() + ' 连接',
+      trafficText: '↑ ' + formatByteSize(showLiveCounters ? snapshot.traffic.uploadBytes : 0)
+        + '  ↓ ' + formatByteSize(showLiveCounters ? snapshot.traffic.downloadBytes : 0),
+      connectionsText: (showLiveCounters ? snapshot.traffic.activeConnections : 0).toString() + ' 连接',
       showErrorBanner: showErrorBanner,
       errorMessage: showErrorBanner ? toUserFacingProxyError(snapshot.lastError) : '',
       running: running,
