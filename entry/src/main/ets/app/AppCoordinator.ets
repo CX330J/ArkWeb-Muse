@@ -1098,6 +1098,7 @@ export class AppCoordinator {
   private pushPresenceTimerId: number = -1;
   private pushPresenceProbeInFlight: boolean = false;
   private pushPresenceRevision: number = 0;
+  private localPushPresenceActive: boolean = false;
   private pushReceiverWebReady: boolean = false;
   private downloadCoordinator: WebDownloadCoordinator | null = null;
   private controller: webview.WebviewController | null = null;
@@ -1194,6 +1195,7 @@ export class AppCoordinator {
   private localReplyEpoch: number = 0;
   private backgroundTailComplete: (() => void) | null = null;
   private backgroundTailTimer: number = -1;
+  private backgroundTailDelayMs: number = 200;
   private localReplyTick: number = -1;
   private localReplyLimit: number = -1;
   private lastLocalSubmission: number = 0;
@@ -5180,6 +5182,7 @@ export class AppCoordinator {
       passwordEncrypted: config.landing.passwordEncrypted,
       uuidOrSecretEncrypted: config.landing.uuidOrSecretEncrypted,
       sni: config.landing.sni,
+      tls: config.landing.tls === true,
       skipCertVerify: config.landing.skipCertVerify
     };
     const copy: ChainAdvancedConfig = {
@@ -5269,6 +5272,7 @@ export class AppCoordinator {
       this.toast(this.filterError);
     } finally {
       this.filterSaving = false;
+      this.checkBackgroundTailCompletion();
       if (!this.disposed) { this.publish(); }
     }
   }
@@ -5300,6 +5304,7 @@ export class AppCoordinator {
       CoreServices.logger.warn(TAG, 'persist pool target failed');
     } finally {
       this.filterSaving = false;
+      this.checkBackgroundTailCompletion();
       if (!this.disposed) { this.publish(); }
     }
   }
@@ -5336,6 +5341,7 @@ export class AppCoordinator {
       CoreServices.logger.warn(TAG, 'persist auto-select weights failed');
     } finally {
       this.filterSaving = false;
+      this.checkBackgroundTailCompletion();
       if (!this.disposed) { this.publish(); }
     }
   }
@@ -5419,6 +5425,7 @@ export class AppCoordinator {
       }, ProxyBusyPolicy.EXECUTOR_WAITS);
     if (this.disposed || requestSeq !== this.chainSaveRequestSeq) { return; }
     this.chainSaving = false;
+    this.checkBackgroundTailCompletion();
     if (completion.result.outcome !== ProxyTransitionOutcome.SUPERSEDED) {
       if (completion.result.outcome === ProxyTransitionOutcome.FAILED) {
         this.chainError = notice.length > 0 ? notice : '保存失败，请重试';
@@ -5965,6 +5972,7 @@ export class AppCoordinator {
       this.lifecycleQueue.isSupersededInLane(PROXY_LANE_FILTER, completion.seq);
     if (requestSeq === this.filterSaveRequestSeq) {
       this.filterSaving = false;
+      this.checkBackgroundTailCompletion();
     }
     if (!dropped) {
       if (completion.result.outcome === ProxyTransitionOutcome.BUSY) {
@@ -6079,6 +6087,7 @@ export class AppCoordinator {
       if (!this.disposed) { this.toast('自动切换设置未保存，请重试'); }
     } finally {
       this.autoScheduleSaving = false;
+      this.checkBackgroundTailCompletion();
       if (!this.disposed) { this.publish(); }
     }
   }
@@ -6319,6 +6328,12 @@ export class AppCoordinator {
       clearInterval(this.pushPresenceTimerId);
       this.pushPresenceTimerId = -1;
     }
+    if (this.localPushPresenceActive) {
+      this.localPushPresenceActive = false;
+      this.cloudPush.setLocalReceiver('', false).catch((): void => {
+        CoreServices.logger.warn(TAG, 'local push presence release deferred');
+      });
+    }
   }
 
   /** Keep probing the actual background renderer only for an enabled binding. */
@@ -6354,7 +6369,6 @@ export class AppCoordinator {
     }
     if (!this.cloudPush.isConfigured() || !state.configured || !state.registered || state.state === 'off') {
       this.stopLocalPushPresence();
-      await this.cloudPush.setLocalReceiver('', false);
       return;
     }
     if (!this.isAppForeground()) {
@@ -6368,6 +6382,7 @@ export class AppCoordinator {
     if (this.webMountKey !== mountKey || this.controller !== controller) { return; }
     if (!this.proxyGateReady || !this.pushReceiverWebReady || this.getLiveNotificationHost() === null ||
       controller === null || !this.notificationService.isPermissionEnabled()) {
+      this.localPushPresenceActive = false;
       await this.cloudPush.setLocalReceiver('', false);
       return;
     }
@@ -6387,7 +6402,9 @@ export class AppCoordinator {
     if (this.disposed || this.pushPresenceRevision !== revision || this.switching || this.activeProfile.id !== profileId ||
       this.webMountKey !== mountKey || this.controller !== controller) { return; }
     if (!this.cloudPush.isConfigured()) { this.stopLocalPushPresence(); return; }
-    await this.cloudPush.setLocalReceiver(profileId, result === '1' && this.pushReceiverWebReady && this.proxyGateReady);
+    const localReceiverActive: boolean = result === '1' && this.pushReceiverWebReady && this.proxyGateReady;
+    this.localPushPresenceActive = localReceiverActive;
+    await this.cloudPush.setLocalReceiver(profileId, localReceiverActive);
     if (this.disposed || this.pushPresenceRevision !== revision || this.switching ||
       this.activeProfile.id !== profileId || this.webMountKey !== mountKey) { return; }
     await this.cloudPush.trackConversation(profileId, this.currentUrl);
@@ -6515,6 +6532,7 @@ export class AppCoordinator {
 
   startBackgroundTail(onComplete: () => void): void {
     this.backgroundTailComplete = onComplete;
+    this.backgroundTailDelayMs = 200;
     if (!this.hasPendingBackgroundTail()) { this.cancelBackgroundTail(); return; }
     this.waitForLocalReply();
     this.checkBackgroundTailCompletion();
@@ -6527,8 +6545,13 @@ export class AppCoordinator {
     if (!this.hasPendingBackgroundTail()) { this.cancelBackgroundTail(); return; }
     this.backgroundTailTimer = setTimeout((): void => {
       this.backgroundTailTimer = -1;
+      if (this.backgroundTailDelayMs < 500) {
+        this.backgroundTailDelayMs = 500;
+      } else if (this.backgroundTailDelayMs < 2000) {
+        this.backgroundTailDelayMs = Math.min(this.backgroundTailDelayMs * 2, 2000);
+      }
       this.checkBackgroundTailCompletion();
-    }, 200);
+    }, this.backgroundTailDelayMs);
   }
 
   cancelBackgroundTail(): void {
@@ -6536,6 +6559,7 @@ export class AppCoordinator {
     this.backgroundTailComplete = null;
     if (this.backgroundTailTimer >= 0) { clearTimeout(this.backgroundTailTimer); }
     this.backgroundTailTimer = -1;
+    this.backgroundTailDelayMs = 200;
     this.finishLocalReply();
     complete?.();
   }
@@ -7636,6 +7660,7 @@ export class AppCoordinator {
     this.notificationRetryAttempt = 0;
     this.flushPendingReplies();
     this.stopLocalPushPresence();
+    this.clearBfCacheRelax();
     // Iter 54: a backgrounded app stops the DIRECT standby pre-warm at once
     // (no probe traffic while hidden; the 60 s standby idle timer then tears
     // the probe-only kernel down).
@@ -7706,9 +7731,12 @@ export class AppCoordinator {
   /** (Re-)arms the one-shot BFCache relaxation back to defaults. */
   private armBfCacheRelax(): void {
     this.clearBfCacheRelax();
+    if (this.disposed || !this.pageVisible) {
+      return;
+    }
     this.bfCacheRelaxTimerId = setTimeout((): void => {
       this.bfCacheRelaxTimerId = -1;
-      if (this.disposed) {
+      if (this.disposed || !this.pageVisible) {
         return;
       }
       const controller: webview.WebviewController | null = this.controller;

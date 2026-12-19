@@ -39,7 +39,7 @@ function fixture() {
       cancelByTag(profile, session) { cancellations.push({ profile, session }); return Promise.resolve(); }
     }
   });
-  for (const name of ['waitForLocalReply', 'pollLocalPushReceiver', 'clearUpdateCheckTimer',
+for (const name of ['waitForLocalReply', 'pollLocalPushReceiver', 'clearUpdateCheckTimer', 'clearBfCacheRelax',
     'stopLocalPushPresence', 'clearStorageRestoreAfterFirstMusePageEnd',
     'maybeCommitCookieJarClean', 'maybeAdvanceBlanklessEpoch', 'maybeEmitStartupTimeline',
     'maybeScheduleIdlePrefetch', 'flushPendingReplies', 'cancelDirectPrewarm', 'stopTrafficRefresh']) value[name] = () => {};

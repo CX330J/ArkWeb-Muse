@@ -365,8 +365,10 @@ test('P2 unconfigured push clears interval even during a probe and cannot publis
   const before = f.leases.length;
   f.setConfigured(false); f.value.pollLocalPushReceiver();
   assert.equal(f.value.pushPresenceTimerId, -1); assert.equal(f.intervals().length, 0);
+  assert.equal(f.leases.length, before + 1, 'an active stale presence lease is released immediately');
+  assert.deepEqual(f.leases.at(-1), ['', false]);
   gate.resolve('1'); await ticks();
-  assert.equal(f.leases.length, before);
+  assert.equal(f.leases.length, before + 1, 'the stale probe cannot renew after release');
 });
 
 test('P2 disabled/unregistered status removes interval and enabling restores it', async () => {
@@ -391,7 +393,8 @@ test('P2 explicit disable and session revocation invalidate pending refresh and 
     const before = f.leases.length;
     const pending = f.value[method]('p1'); assert.equal(f.intervals().length, 0);
     await pending; gate.resolve({ configured: true, registered: true, state: 'active' }); await ticks();
-    assert.equal(f.intervals().length, 0); assert.equal(f.leases.length, before);
+    assert.equal(f.intervals().length, 0); assert.equal(f.leases.length, before + 1);
+    assert.deepEqual(f.leases.at(-1), ['', false], 'disable releases the active local presence lease');
   }
 });
 

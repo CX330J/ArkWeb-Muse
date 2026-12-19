@@ -58,6 +58,7 @@ const { Coordinator } = compile(`
   ${section(app, 'const PROXY_ENABLE_RECOVERY_RETRY_MS', '/**')}
   ${methods(app, 'buildEnableOutcome', 'buildKernelReloadOutcome')}
   export class Coordinator {
+    checkBackgroundTailCompletion(): void {}
     ${methods(app, 'saveChainConfig', 'cloneChainConfig', 'fixedTransitIssue', 'runChainConfigTransition', 'chainSaveObsolete',
       'applySavedChain', 'chainApplyFailure', 'applyKernelConfigChange', 'enableKernelWithRecovery', 'errText')}
   }`, {

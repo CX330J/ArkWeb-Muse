@@ -19,7 +19,7 @@ assert.ok(declaration, 'AppCoordinator class exists');
 const names = [
   'stopLocalPushPresence', 'pollLocalPushReceiver', 'updateLocalPushReceiver',
   'isAppForeground', 'clearUpdateCheckTimer', 'scheduleSilentUpdateCheck',
-  'rearmDeferredSilentUpdateCheck', 'onPageHide'
+  'rearmDeferredSilentUpdateCheck', 'clearBfCacheRelax', 'onPageHide'
 ];
 const methods = names.map(name => {
   const member = declaration.members.find(item => item.name?.getText(ast) === name);

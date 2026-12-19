@@ -13,7 +13,7 @@ const methods = ['onPageHide', 'subscribeDownloadEvents', 'syncBackgroundKeeper'
   'syncDownloadKeeper', 'releaseKeeperIfIdle'].map(name =>
   source.match(new RegExp('^  (?:private )?' + name + '\\([\\s\\S]*?^  }', 'm'))[0]);
 const js = ts.transpileModule(constants.join('\n') + '\nclass Coordinator {\n' +
-  '  clearUpdateCheckTimer(): void {}\n  stopLocalPushPresence(): void {}\n' +
+  '  clearUpdateCheckTimer(): void {}\n  clearBfCacheRelax(): void {}\n  stopLocalPushPresence(): void {}\n' +
   methods.join('\n') + '\n}',
   { compilerOptions: { target: ts.ScriptTarget.ES2021 } }).outputText;
 const noop = () => {};

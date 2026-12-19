@@ -38,6 +38,7 @@ const sandbox = {
   CoreServices: { prefs: {}, logger: { warn() {} } }
 };
 vm.runInNewContext(ts.transpileModule('class Harness {' + methods.join('\n') +
+  '\ncheckBackgroundTailCompletion(): void {}' +
   '} module.exports = Harness;', {
   compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
 }).outputText, sandbox);
