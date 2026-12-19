@@ -19,8 +19,8 @@
  *   CRITICAL (2)             → everything, including inactive web caches and
  *                              ArkWeb's RAM-only cache (disk/cookies kept)
  *   UI_HIDDEN (3)            → UI caches (hidden UI cannot repaint anyway)
- *   BACKGROUND_MODERATE (4)  → UI + web back/forward caches
- *   BACKGROUND_LOW (5)       → everything except the live WebView
+ *   BACKGROUND_MODERATE (4)  → UI caches (inactive caches only)
+ *   BACKGROUND_LOW (5)       → UI + fingerprint + inactive web caches
  *   BACKGROUND_CRITICAL (6)  → everything except the live WebView
  *
  * Cooldown: a repeated plan at the same or lower severity inside
@@ -33,11 +33,11 @@
  * scrolls a media-heavy chat), the destructive RAM-only ArkWeb cache flush
  * (`removeCache(false)`) is additionally rate-limited to one per
  * `RAM_CACHE_FLUSH_COOLDOWN_MS` (30 s) while the app is foreground. A
- * foreground pressure burst therefore keeps purging inactive caches and
- * trimming BFCache but never re-decodes the visible textures every few
- * seconds. Hidden / background plans (UI_HIDDEN, BACKGROUND_*) flush
- * immediately — nothing visible can jank — and a backwards wall clock can
- * never lock the flush out permanently.
+ * foreground pressure burst therefore keeps purging inactive caches without
+ * re-decoding the visible textures every few seconds. Only a foreground
+ * CRITICAL plan may request a live RAM-cache flush; background plans preserve
+ * the live renderer and its BFCache. A backwards wall clock can never lock
+ * the flush out permanently.
  */
 
 import { AbilityConstant } from '@kit.AbilityKit';
@@ -86,12 +86,11 @@ export interface MemoryTrimPlan {
   /**
    * Safe to clear ArkWeb's RAM-only cache (`removeCache(clearRom = false)`).
    * The persistent disk cache, cookies, localStorage and the live document
-   * all survive; only the in-memory image/JS cache is dropped. Granted for
-   * CRITICAL-class plans only (exactly the plans that already purge inactive
-   * web caches) — MODERATE / LOW / UI_HIDDEN / BACKGROUND_MODERATE never
-   * grant it. The stateful policy may additionally downgrade it to false
-   * while the foreground RAM-flush cooldown is active; the cheaper purge
-   * flags stay untouched.
+   * all survive; only the in-memory image/JS cache is dropped. Only a
+   * foreground CRITICAL plan may request it. Background levels preserve the
+   * live renderer even when they purge inactive caches. The stateful policy
+   * may additionally downgrade it to false while the 30 s RAM-flush cooldown
+   * is active; the cheaper purge flags stay untouched.
    */
   readonly clearRamCache: boolean;
   /** ALWAYS true: the active session's cookies survive every pressure level. */
@@ -105,7 +104,8 @@ export interface MemoryTrimPlan {
 /** Builds a fully-populated plan; the two keep-invariants are hardcoded. */
 function buildPlan(level: AbilityConstant.MemoryLevel, levelName: string,
   severity: MemoryTrimSeverity, trimUiCaches: boolean, trimFingerprintCache: boolean,
-  trimWebBackForwardCache: boolean, purgeInactiveWebCaches: boolean): MemoryTrimPlan {
+  trimWebBackForwardCache: boolean, purgeInactiveWebCaches: boolean,
+  clearRamCache: boolean): MemoryTrimPlan {
   const plan: MemoryTrimPlan = {
     level: level,
     levelName: levelName,
@@ -114,9 +114,8 @@ function buildPlan(level: AbilityConstant.MemoryLevel, levelName: string,
     trimFingerprintCache: trimFingerprintCache,
     trimWebBackForwardCache: trimWebBackForwardCache,
     purgeInactiveWebCaches: purgeInactiveWebCaches,
-    // RAM-only engine cache flush is granted exactly for CRITICAL-class
-    // plans (the same plans allowed to purge inactive web caches).
-    clearRamCache: purgeInactiveWebCaches,
+    // Only foreground CRITICAL may flush the live renderer's RAM cache.
+    clearRamCache: clearRamCache,
     keepActiveSessionCookies: true,
     keepLiveMuseWebView: true,
     hasWork: trimUiCaches || trimFingerprintCache || trimWebBackForwardCache
@@ -133,31 +132,31 @@ function buildPlan(level: AbilityConstant.MemoryLevel, levelName: string,
 export function planForMemoryLevel(level: AbilityConstant.MemoryLevel): MemoryTrimPlan {
   if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL) {
     return buildPlan(level, 'critical', MemoryTrimSeverity.AGGRESSIVE,
-      true, true, true, true);
+      true, true, true, true, true);
   }
   if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL) {
     return buildPlan(level, 'background-critical', MemoryTrimSeverity.BACKGROUND_CRITICAL,
-      true, true, true, true);
+      true, true, true, true, false);
   }
   if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW) {
     return buildPlan(level, 'low', MemoryTrimSeverity.STANDARD,
-      true, true, true, false);
+      true, true, true, false, false);
   }
   if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW) {
     return buildPlan(level, 'background-low', MemoryTrimSeverity.AGGRESSIVE,
-      true, true, true, true);
+      true, true, false, true, false);
   }
   if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_MODERATE) {
     return buildPlan(level, 'background-moderate', MemoryTrimSeverity.STANDARD,
-      true, false, true, false);
+      true, false, false, false, false);
   }
   if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_UI_HIDDEN) {
     return buildPlan(level, 'ui-hidden', MemoryTrimSeverity.LIGHT,
-      true, false, false, false);
+      true, false, false, false, false);
   }
   // MEMORY_LEVEL_MODERATE and any future/unknown value: lightest safe plan.
   return buildPlan(level, 'moderate', MemoryTrimSeverity.LIGHT,
-    true, false, false, false);
+    true, false, false, false, false);
 }
 
 /**
@@ -188,11 +187,7 @@ export function shouldApplyMemoryTrim(lastAppliedAtMs: number,
   return nowMs - lastAppliedAtMs >= safeCooldown;
 }
 
-/**
- * True for the hidden / background trim classes. Their work happens while
- * nothing is visible, so a RAM-cache flush can never cause scroll jank and
- * must never be delayed by the foreground flush cooldown.
- */
+/** Identifies hidden/background levels for diagnostics and callers. */
 export function isBackgroundClassTrim(plan: MemoryTrimPlan): boolean {
   return plan.level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_UI_HIDDEN
     || plan.level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_MODERATE
@@ -206,7 +201,6 @@ export function isBackgroundClassTrim(plan: MemoryTrimPlan): boolean {
  * pressure burst.
  *
  *   - plan does not request the flush        → false
- *   - hidden / background plan               → true  (nothing visible janks)
  *   - first-ever flush                       → true
  *   - wall clock moved backwards             → true  (re-stamp from the new
  *     clock; a clock jump can never lock the flush out permanently)
@@ -221,9 +215,6 @@ export function shouldFlushRamCache(lastRamFlushAtMs: number, plan: MemoryTrimPl
   nowMs: number, cooldownMs: number): boolean {
   if (!plan.clearRamCache) {
     return false;
-  }
-  if (isBackgroundClassTrim(plan)) {
-    return true;
   }
   if (lastRamFlushAtMs < 0) {
     return true;

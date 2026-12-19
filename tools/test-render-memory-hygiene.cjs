@@ -81,7 +81,8 @@ const {
   VALIDATED_POOL_MAX_JSON_CHARS
 } = require(path.join(root, 'proxy/core/ValidatedPoolCache.ets'));
 const {
-  MemoryPressurePolicy
+  MemoryPressurePolicy,
+  planForMemoryLevel
 } = require(path.join(root, 'core/performance/MemoryPressurePolicy.ets'));
 
 let passed = 0;
@@ -352,6 +353,42 @@ try {
     policy.reset();
     assert.equal(policy.getLastLevelName(), '');
     assert.equal(policy.getLastAppliedAtMs(), -1);
+  });
+
+  await test('MemoryPressurePolicy retains live caches in background and enforces the 30 s RAM cooldown', () => {
+    const backgroundModerate = planForMemoryLevel(MemoryLevel.MEMORY_LEVEL_BACKGROUND_MODERATE);
+    const backgroundLow = planForMemoryLevel(MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW);
+    assert.equal(backgroundModerate.clearRamCache, false);
+    assert.equal(backgroundModerate.trimWebBackForwardCache, false);
+    assert.equal(backgroundLow.clearRamCache, false);
+    assert.equal(backgroundLow.trimWebBackForwardCache, false);
+    assert.equal(backgroundLow.purgeInactiveWebCaches, true);
+
+    const policy = new MemoryPressurePolicy(3000, 30000);
+    const firstCritical = policy.evaluate(MemoryLevel.MEMORY_LEVEL_CRITICAL, 1000);
+    assert.ok(firstCritical !== null);
+    assert.equal(firstCritical.clearRamCache, true);
+    assert.equal(policy.getLastRamFlushAtMs(), 1000);
+
+    const background = policy.evaluate(MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW, 4000);
+    assert.ok(background !== null);
+    assert.equal(background.clearRamCache, false);
+    assert.equal(background.trimWebBackForwardCache, false);
+    assert.equal(background.purgeInactiveWebCaches, true);
+    assert.equal(policy.getLastRamFlushAtMs(), 1000,
+      'background trim must not bypass the live RAM-cache cooldown');
+
+    const cooledCritical = policy.evaluate(MemoryLevel.MEMORY_LEVEL_CRITICAL, 7000);
+    assert.ok(cooledCritical !== null);
+    assert.equal(cooledCritical.clearRamCache, false,
+      'foreground RAM cache remains retained before 30 seconds');
+    assert.equal(policy.getLastRamFlushAtMs(), 1000);
+
+    const eligibleCritical = policy.evaluate(MemoryLevel.MEMORY_LEVEL_CRITICAL, 31000);
+    assert.ok(eligibleCritical !== null);
+    assert.equal(eligibleCritical.clearRamCache, true,
+      'foreground CRITICAL may flush again after 30 seconds');
+    assert.equal(policy.getLastRamFlushAtMs(), 31000);
   });
 
   console.log('Render/memory hygiene: ' + passed + ' tests passed.');

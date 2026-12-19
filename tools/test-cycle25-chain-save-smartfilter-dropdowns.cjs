@@ -252,6 +252,14 @@ test('real boot, restart and reverted switch failures show a short redacted reas
   assert.deepEqual(disk.calls, []);
 });
 
+test('preset chip keys stay tied to preset identity while selection remains reactive', () => {
+  const prefs = section(smart, '  preferenceCard() {', '\n  build() {');
+  assert.match(prefs, /ForEach\(PREF_PRESETS,[\s\S]*?this\.prefChip\(preset\.label, preset\.order\)[\s\S]*?\}, \(preset: PrefPreset\) => preset\.label\)/);
+  assert.doesNotMatch(prefs, /draftRev|isPrefSelected\(preset\.order\).*\+|_1|_0/);
+  const chip = section(smart, '  prefChip(', '  preferenceCard() {');
+  assert.match(chip, /this\.isPrefSelected\(order\)/);
+});
+
 test('the compact runner starts from a detached normalized draft and stops without re-emitting it', () => {
   const runner = section(smart, '  runnerCard() {', '  prefChip(');
   const header = section(runner, '      Row(', '\n      }\n');

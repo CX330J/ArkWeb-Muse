@@ -579,14 +579,11 @@ export struct SmartFilterPanel {
               .fontColor(ProxyUiColors.text(this.darkMode))
 
             Row({ space: 8 }) {
-              // draftRev in the key recreates the chips on every draft publish, so
-              // the selected highlight lands on the tap frame even if a builder
-              // argument were ever captured by value.
+              // The builder reads selected state reactively; identity stays tied
+              // to the preset so draft publishes do not recreate every chip.
               ForEach(PREF_PRESETS, (preset: PrefPreset) => {
                 this.prefChip(preset.label, preset.order)
-              }, (preset: PrefPreset) => preset.label
-                + (this.isPrefSelected(preset.order) ? '_1' : '_0')
-                + '_' + this.draftRev.toString())
+              }, (preset: PrefPreset) => preset.label)
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)
