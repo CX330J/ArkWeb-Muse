@@ -1622,9 +1622,6 @@ export struct FingerprintDetailSheet {
           open: this.advancedExpanded, label: this.advancedExpanded ? '收起' : '展开',
           ink: this.palette().textSecondary
         })
-          .height(BUTTON_COMPACT_HEIGHT)
-          .borderRadius(BUTTON_COMPACT_RADIUS)
-          .padding(COMPACT_INSETS)
       }
       .width('100%')
       .height(36)

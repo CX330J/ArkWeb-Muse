@@ -95,9 +95,6 @@ export struct PoolTargetCard {
           open: this.expanded, label: this.expanded ? '收起' : '展开',
           ink: ProxyUiColors.primary(this.darkMode)
         })
-          .height(BUTTON_COMPACT_HEIGHT)
-          .borderRadius(BUTTON_COMPACT_RADIUS)
-          .padding(COMPACT_INSETS)
       }
         .width('100%')
         .height(40)

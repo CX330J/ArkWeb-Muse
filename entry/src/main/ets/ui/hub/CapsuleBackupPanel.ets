@@ -558,9 +558,6 @@ export struct CapsuleBackupPanel {
           open: this.diagExpanded, label: this.diagExpanded ? '收起' : '查看',
           ink: ProxyUiColors.primary(this.isDark)
         })
-          .height(BUTTON_COMPACT_HEIGHT)
-          .borderRadius(BUTTON_COMPACT_RADIUS)
-          .padding(COMPACT_INSETS)
       }
       .width('100%')
       .height(36)

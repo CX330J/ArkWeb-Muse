@@ -71,7 +71,11 @@ export struct DropdownIndicator {
         .animation(dropdownAnimation())
         .accessibilityLevel('no')
     }
+    .height(BUTTON_COMPACT_HEIGHT)
+    .borderRadius(BUTTON_COMPACT_RADIUS)
+    .padding(this.label.length > 0 ? { left: 8, right: 0 } : 0)
     .alignItems(VerticalAlign.Center)
+    .justifyContent(FlexAlign.Center)
   }
 }
 

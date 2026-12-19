@@ -709,9 +709,6 @@ export struct NetworkAutomationCard {
           open: this.expanded, label: this.expanded ? '收起' : '规则',
           ink: ProxyUiColors.primary(this.darkMode)
         })
-          .height(BUTTON_COMPACT_HEIGHT)
-          .borderRadius(BUTTON_COMPACT_RADIUS)
-          .padding(COMPACT_INSETS)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           // The chevron visual is compact; its tap band reaches 36vp.
           .responseRegion({
