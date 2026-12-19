@@ -582,6 +582,8 @@ export const POST_GATE_PREWARM_TARGETS: Array<PrewarmTarget> = [
  * before the delay elapses opens ZERO prewarm sockets (100 % fail-closed).
  */
 export const POST_GATE_PREWARM_DEFER_MS: number = 450;
+/** Bounded post-FCP fallback if neither LCP nor onPageEnd is reported. */
+export const POST_GATE_PREWARM_FALLBACK_MS: number = 2500;
 
 /**
  * Hard cap on simultaneous TLS sockets across every post-gate target table.
@@ -680,6 +682,14 @@ export function prewarmPostGateOrigins(epoch: number, nowMs: number = Date.now()
     const regionalTarget: PrewarmTarget = POST_GATE_REGIONAL_PREWARM_TARGETS[i];
     prewarmOrigin(regionalTarget.url, regionalTarget.sockets);
   }
+  return true;
+}
+
+/** Claim a post-gate warm pass before scheduling its staggered host calls. */
+export function claimPostGatePrewarmEpoch(epoch: number, nowMs: number = Date.now()): boolean {
+  if (epoch <= 0 || epoch === lastPrewarmedPostGateEpoch) { return false; }
+  lastPrewarmedPostGateEpoch = epoch;
+  lastPrewarmAtMs = nowMs;
   return true;
 }
 

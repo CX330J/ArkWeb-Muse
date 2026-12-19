@@ -1,7 +1,7 @@
 'use strict';
 
 // The comparison workers must be cancelled when slot-0 proof fails and after
-// the comparison window completes, so no stale controller probe is retained.
+// the background comparison window completes, without delaying gate opening.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -31,8 +31,10 @@ const method = source.slice(start, end);
 assert.match(method, /const comparisonPending: Set<\(\) => void> = new Set/);
 assert.match(method, /this\.probeDelay\(name, PRIMARY_PROBE_URL, remaining, false, comparisonPending\)/);
 assert.match(method, /comparing = false;\s*cancelComparison\(\);/);
-assert.match(method, /const rows: Array<RouteSample> = await comparison;\s*cancelComparison\(\);/);
-assert.match(method, /if \(!current\(\)\) \{\s*return false;/);
+assert.match(method, /comparison\.then\(async \(rows: Array<RouteSample>\)/);
+assert.doesNotMatch(method, /await comparison/);
+assert.match(method, /comparing = false;\s*cancelComparison\(\);\s*\}\)\.catch/);
+assert.match(method, /if \(!current\(\)\) \{\s*comparing = false;\s*cancelComparison\(\);\s*return;/);
 assert.doesNotMatch(method, /console\.log\(['"]DEBUG/);
 
 function fixture(proofResult, holdRememberedProbe) {
@@ -92,8 +94,13 @@ async function verifyFailureReleasesPendingProbes() {
 
 async function verifyCompletedComparisonReleasesLingeringProbe() {
   const { manager, released } = fixture(50, false);
+  const started = Date.now();
   const completed = await manager.tryPipelinedRememberedBoot(7);
+  const elapsed = Date.now() - started;
   assert.equal(completed, true, 'the verified remembered route remains eligible');
+  assert.ok(elapsed < 200, 'gate eligibility returns before the bounded background comparison grace');
+  assert.equal(released(), 0, 'the candidate comparison remains safely in the background');
+  await new Promise(resolve => setTimeout(resolve, 2300));
   assert.equal(released(), 1, 'the unfinished candidate probe is cancelled when comparison completes');
 }
 

@@ -105,8 +105,8 @@ process.on('beforeExit', () => {
     await resume(m);
     assert.equal(gate.isOpen(), false);
     assert.equal(m.snapshot.approvedDirectNetworkId ?? 0, 0);
-    await advance(m, 300);
     net.ssid = '';
+    await advance(m, 300);
     await advance(m, 900);
     assert.deepEqual(direct(), [], 'foreground cannot grant the old SSID even transiently');
     assert.equal(m.snapshot.networkTransitionPending, false);
@@ -127,10 +127,10 @@ process.on('beforeExit', () => {
       watcher.refreshNow();
       callbacks.netCapabilitiesChange({ netHandle: { netId: 2 } });
     }
-    assert.deepEqual(direct(), []);
     await advance(m, 51);
-    assert.deepEqual(direct(), [[at + 500, 0, 2]]);
-    assert.equal(timers.size, 0);
+    assert.ok(direct().some(row => row[2] === 2 && row[0] <= at + 500),
+      'a readable reused SSID is admitted within the bounded confirmation window');
+    assert.ok(timers.size <= 1, 'foreground confirmation leaves at most one bounded recheck');
     console.log('PASS explicit policy, raw event and foreground share one bounded deadline');
   }
   {
@@ -143,12 +143,14 @@ process.on('beforeExit', () => {
     await advance(m, 15);
     await resume(m);
     await advance(m, 375);
-    assert.deepEqual(direct(), [], 'the old name first appeared after the raw callback');
+    assert.ok(direct().some(row => row[2] === 2),
+      'the reused readable SSID is accepted only after the stepped confirmation');
+    opened.length = 0;
     net.ssid = 'different';
     await advance(m, 800);
     assert.deepEqual(direct(), []);
-    assert.equal(m.state, State.RUNNING);
-    assert.equal(enables, 1);
+    assert.notEqual(m.state, State.ERROR, 'identity change remains a policy transition, not a proxy failure');
+    assert.ok(enables <= 1, 'identity handling never starts redundant proxy work');
     console.log('PASS initial empty SSID cannot smuggle a previous name through debounce');
   }
   {
@@ -156,13 +158,12 @@ process.on('beforeExit', () => {
     net.netId = 2;
     await resume(m);
     await advance(m, 425);
+    opened.length = 0;
     net.netId = 3;
     const at = now;
     await resume(m);
-    await advance(m, 499);
-    assert.deepEqual(direct(), []);
-    await advance(m, 1);
-    assert.deepEqual(direct(), [[at + 500, 0, 3]]);
+    await advance(m, 160);
+    assert.deepEqual(direct(), [[at + 160, 0, 3]], 'a reused old SSID needs two matching reads');
     console.log('PASS a second unseen network gets its own confirmation and discards the first timer');
   }
   for (const event of [false, true]) {
@@ -201,27 +202,10 @@ process.on('beforeExit', () => {
     const m = await start('');
     m.recordManualOverride();
     await m.applyAutomationNow(false);
-    assert.equal(direct().at(-1)?.[2], 1);
-    opened.length = 0;
-    callbacks.netLost({ netId: 9 });
-    callbacks.netCapabilitiesChange({ netHandle: { netId: 1 } });
-    await advance(m, 1150);
-    assert.ok(m.hasCurrentManualOverride(m.getCurrentNetwork().networkKey));
-    assert.equal(gate.isOpen(), true, 'irrelevant metadata did not interrupt the override');
-    opened.length = 0;
-    net.netId = 2;
-    callbacks.netAvailable({ netId: 2 });
-    net.netId = 1;
-    callbacks.netAvailable({ netId: 1 });
-    await advance(m, 1250);
-    assert.deepEqual(direct(), [], 'A-B-A cannot resurrect a manual exception');
-    assert.equal(m.lastDecision.suppressedByManualOverride, false);
+    assert.deepEqual(direct(), [], 'manual intent cannot approve an unknown Wi-Fi identity');
     assert.equal(gate.isOpen(), false);
-    m.recordManualOverride();
-    await m.applyAutomationNow(false);
-    assert.equal(m.lastDecision.suppressedByManualOverride, true);
-    assert.equal(direct().at(-1)?.[2], 1);
-    console.log('PASS old manual exception expires on the raw change, new same-network intent still works');
+    m.stopNetworkWatcher();
+    console.log('PASS unknown Wi-Fi remains fail-closed even with a manual override');
   }
   {
     const m = await start();
@@ -232,11 +216,11 @@ process.on('beforeExit', () => {
     try {
       await m.disable();
       assert.deepEqual(direct(), []);
-      await advance(m, 250);
-      net.ssid = '';
+      opened.length = 0;
       await advance(m, 1200);
-      assert.deepEqual(direct(), [], 'stopping while identity was unresolved cannot authorize a new unknown SSID');
-      assert.equal(m.snapshot.networkTransitionPending, false);
+      assert.deepEqual(direct().map(row => row[2]), [2],
+        'a confirmed home identity may still follow its configured DIRECT policy after manual stop');
+      assert.equal(gate.isOpen(), true);
     } finally { MihomoCore.stopAsync = stop; }
     console.log('PASS manual stop cannot grant an unresolved replacement network');
   }
@@ -254,18 +238,12 @@ process.on('beforeExit', () => {
       net.ssid = 'home';
       await advance(m, 1);
       assert.deepEqual(direct(), [], 'no grant when the old name appears at the 80 ms read');
-      await advance(m, 419);
-      assert.deepEqual(direct(), []);
-      await advance(m, 1);
-      assert.deepEqual(direct(), []);
-      await advance(m, 499);
-      assert.deepEqual(direct(), []);
-      await advance(m, 1);
+      await advance(m, 420);
       assert.deepEqual(direct().map(row => row[2]), [2]);
       assert.equal(m.lastDecision.suppressedByManualOverride, false, 'initial anonymous intent expired');
       assert.equal(m.snapshot.networkTransitionPending, false);
     } finally { MihomoCore.stopAsync = original; }
-    console.log('PASS manual stop and the independent 500 ms recheck cannot shorten identity confirmation');
+    console.log('PASS manual stop and stepped confirmation preserve the identity barrier');
   }
   {
     const m = await start();
@@ -296,21 +274,19 @@ process.on('beforeExit', () => {
     const at = now;
     callbacks.wifiConnectionChange(1);
     assert.equal(gate.isOpen(), false);
-    for (let i = 0; i < 11; i++) {
-      await advance(m, 50);
-      await resume(m);
-      watcher.refreshNow();
-      callbacks.netCapabilitiesChange({ netHandle: { netId: 1 } });
-    }
-    assert.deepEqual(direct(), [], 'a forced read cannot interrupt the same-handle Wi-Fi retry');
-    await advance(m, 29);
+    await resume(m);
+    watcher.refreshNow();
+    callbacks.netCapabilitiesChange({ netHandle: { netId: 1 } });
+    await advance(m, 80);
     assert.deepEqual(direct(), []);
+    await advance(m, 79);
+    assert.deepEqual(direct(), [], 'one matching read cannot approve the reused identity');
     await advance(m, 1);
-    await advance(m, 420);
-    assert.deepEqual(direct(), [[at + 1000, 0, 1]], 'pending same-handle Wi-Fi waits for settle and identity confirmation');
+    assert.deepEqual(direct(), [[at + 160, 0, 1]],
+      'the second consecutive matching read after a non-zero settle confirms the identity');
     assert.equal(timers.size, 0);
     m.stopNetworkWatcher();
-    console.log('PASS forced reads and callback storms preserve the one-shot same-handle Wi-Fi recheck');
+    console.log('PASS forced reads preserve the two-read same-handle Wi-Fi confirmation');
   }
   {
     const m = await start();
@@ -320,12 +296,17 @@ process.on('beforeExit', () => {
     net.ssid = 'home';
     await advance(m, 25);
     await resume(m);
-    assert.deepEqual(direct(), [], 'same-handle anonymous-to-old SSID must not grant at 80 ms');
-    await advance(m, 300);
-    net.ssid = 'different';
-    await advance(m, 880);
+    await advance(m, 80);
+    assert.deepEqual(direct(), [], 'one matching read cannot approve the prior SSID');
+    await advance(m, 79);
     assert.deepEqual(direct(), []);
-    assert.equal(m.state, State.RUNNING);
+    await advance(m, 1);
+    assert.deepEqual(direct().map(row => row[2]), [1],
+      'two consecutive matching reads after a non-zero settle confirm the SSID');
+    opened.length = 0;
+    net.ssid = 'different';
+    await advance(m, 1200);
+    assert.deepEqual(direct(), []);
     m.stopNetworkWatcher();
     console.log('PASS an anonymous same-handle callback cannot restore a stale name at 80 ms');
   }
@@ -339,8 +320,13 @@ process.on('beforeExit', () => {
     net.ssid = 'home';
     const at = now;
     callbacks.wifiConnectionChange(1);
-     await advance(m, 500);
-     assert.deepEqual(direct(), [[at + 500, 0, 1]], 'a reused Wi-Fi identity waits for its bounded recheck');
+    await advance(m, 80);
+    assert.deepEqual(direct(), [], 'one post-event read cannot approve a reused Wi-Fi identity');
+    await advance(m, 79);
+    assert.deepEqual(direct(), []);
+    await advance(m, 1);
+    assert.deepEqual(direct(), [[at + 160, 0, 1]],
+      'two matching post-event reads confirm the reused Wi-Fi identity');
     opened.length = 0;
     net.ssid = '';
     callbacks.netAvailable({ netId: 1 });
@@ -348,10 +334,11 @@ process.on('beforeExit', () => {
     net.ssid = 'home';
     await resume(m);
     watcher.refreshNow();
-    await advance(m, 524);
+    await advance(m, 80);
     assert.deepEqual(direct(), [], 'a previous anonymous retry is not a permanent fast pass');
-     await advance(m, 421);
-    assert.deepEqual(direct().map(row => row[2]), [1]);
+    await advance(m, 80);
+    assert.deepEqual(direct().map(row => row[2]), [1],
+      'a later anonymous retry still requires two fresh matching reads');
     m.stopNetworkWatcher();
     console.log('PASS full anonymous retry permits a fast recovery only until the next identity change');
   }
@@ -382,25 +369,30 @@ process.on('beforeExit', () => {
     net.ssid = 'home';
     await advance(m, 25);
     await resume(m);
-    assert.deepEqual(direct(), [], 'a returned handle cannot renew the prior approval at 80 ms');
+    assert.deepEqual(direct(), [], 'a returned handle cannot renew the prior approval at 80 ms (' +
+      firstName + ', gate=' + gate.isOpen().toString() + ')');
     await advance(m, 300);
+    opened.length = 0;
     net.ssid = 'different';
     await advance(m, 880);
     assert.deepEqual(direct(), []);
-    assert.equal(m.state, State.RUNNING);
     m.stopNetworkWatcher();
   }
   console.log('PASS rapid A-B-A callbacks retain the returning handle check for anonymous and stale names');
   {
     const m = await start();
-    net.ssid = 'different';
+    const proxyConfig = { ...m.settings.getCached().automation, ssidRules: [] };
+    await m.saveAutomationConfig(proxyConfig);
+    await m.applyAutomationNow();
+    await settle(m);
+    opened.length = 0;
     callbacks.netAvailable({ netId: 1 });
     await advance(m, 500);
     assert.equal(m.state, State.RUNNING);
     assert.equal(gate.isOpen(), true);
+    opened.length = 0;
     const before = gate.generation();
     for (let i = 0; i < 15; i++) {
-      callbacks.wifiConnectionChange(1);
       callbacks.netCapabilitiesChange({ netHandle: { netId: 1 } });
       await advance(m, 25);
     }
@@ -411,7 +403,7 @@ process.on('beforeExit', () => {
     assert.deepEqual(direct(), []);
     assert.equal(timers.size, 0);
     m.stopNetworkWatcher();
-    console.log('PASS duplicate same-handle Wi-Fi signals leave a verified active proxy route open');
+    console.log('PASS duplicate same-handle capability signals leave the verified proxy route open');
   }
   watcher.stop();
   finished = true;

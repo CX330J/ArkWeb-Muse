@@ -4,8 +4,10 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
 const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/application/MyAbilityStage.ets'), 'utf8');
-function fixture(failingCall = '') {
-  const calls = [];
+function fixture(failingCall = '', coreAvailable = true) {
+  const calls = [], events = [], loadArgs = [];
+  let resolveInit;
+  let coreLoad = null, nativeLoads = 0, loadAsyncCalls = 0;
   const controller = {};
   for (const name of ['initializeWebEngine', 'enableBackForwardCache', 'setRenderProcessMode',
     'setSiteIsolationMode', 'setUserAgentClientHintsEnabled', 'setWebDebuggingAccess',
@@ -21,20 +23,38 @@ function fixture(failingCall = '') {
   const storage = new Map();
   const sandbox = { exports: {}, Date, AppStorage: { setOrCreate: (key, value) => storage.set(key, value) },
     require(name) {
-      if (name === '@kit.AbilityKit') return { AbilityStage: class {} };
+      if (name === '@kit.AbilityKit') return { AbilityStage: class {
+        context = { bundleCodeDir: 'bundle-code-dir', filesDir: 'safe-files-dir' };
+      } };
       if (name === '@kit.ArkWeb') return { webview: { WebviewController: controller,
         BackForwardCacheSupportedFeatures: class {}, RenderProcessMode: { MULTIPLE: 1 },
         SiteIsolationMode: { STRICT: 1 } } };
-      if (name.endsWith('/CoreServices')) return { CoreServices: { init: async () => {} } };
+      if (name.endsWith('/CoreServices')) return { CoreServices: { init: () => {
+        events.push('core-services-init');
+        return new Promise(resolve => { resolveInit = resolve; });
+      } } };
       if (name.endsWith('/SafeLogger')) return { appLogger: { info() {}, errorObject() {} } };
       if (name.endsWith('/AppConfig')) return { WEB_CONNECTION_TIMEOUT_S: 30, WEB_SOCKET_IDLE_TIMEOUT_S: 60 };
       if (name.endsWith('/StorageKeys')) return { STAGE_STARTED_AT_MS: 'stage' };
-      if (name.endsWith('/MihomoCore')) return { MihomoCore: { isAvailable: () => true } };
+      if (name.endsWith('/MihomoCore')) return { MihomoCore: {
+        isAvailable: () => coreAvailable,
+        loadAsync: (...args) => {
+          loadAsyncCalls++;
+          loadArgs.push(args);
+          if (coreLoad) return coreLoad;
+          events.push('core-load-start');
+          nativeLoads++;
+          coreLoad = Promise.resolve({ ok: true });
+          return coreLoad;
+        }
+      } };
       throw Error('Unexpected import ' + name);
     }
   };
   vm.runInNewContext(output, sandbox);
-  return { Stage: sandbox.exports.default, calls, storage };
+  return { Stage: sandbox.exports.default, calls, storage, events, loadArgs,
+    resolveInit: () => resolveInit(), nativeLoads: () => nativeLoads,
+    loadAsyncCalls: () => loadAsyncCalls };
 }
 let checks = 0;
 function test(name, run) { run(); checks++; console.log('PASS ' + name); }
@@ -72,3 +92,19 @@ test('debugging stays disabled and process isolation remains strict', () => {
   assert.equal(calls.find(call => call.name === 'setSiteIsolationMode').args[0], 1);
 });
 console.log('Passed ' + checks + ' application stage checks.');
+async function verifyEarlyProxyCoreLoad() {
+  const f = fixture('', false);
+  new f.Stage().onCreate();
+  assert.deepEqual(f.events, ['core-load-start', 'core-services-init'],
+    'native preload begins before asynchronous CoreServices initialization');
+  assert.deepEqual(f.loadArgs[0], ['bundle-code-dir', 'safe-files-dir'],
+    'the safe directory is supplied before native core loading');
+  f.resolveInit();
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(f.loadAsyncCalls(), 2, 'CoreServices completion retains the idempotent fallback call');
+  assert.equal(f.nativeLoads(), 1, 'both calls join one native load');
+  checks++;
+  console.log('PASS proxy core preload starts before CoreServices with a single-flight fallback');
+  console.log('Passed ' + checks + ' application stage checks.');
+}
+verifyEarlyProxyCoreLoad().catch(error => { console.error(error.stack); process.exitCode = 1; });

@@ -67,7 +67,10 @@ async function run() {
   }
   {
     assert.match(watcherSource, /isResolvedWifiFastPath\(env\)/);
-    assert.match(watcherSource, /!NetworkWatcher\.transitionPending && !isUnknownWifiSsid\(env\.ssid\)/);
+    assert.match(watcherSource, /!isUnknownWifiSsid\(env\.ssid\) && env\.networkKey !== NetworkWatcher\.lastWifiKey/);
+    assert.match(watcherSource, /NetworkWatcher\.currentNetId\(\) !== NetworkWatcher\.lastNetId/);
+    assert.doesNotMatch(watcherSource.match(/private static isResolvedWifiFastPath[\s\S]*?\n  \}/)[0],
+      /!NetworkWatcher\.transitionPending/);
     assert.match(watcherSource, /resolvedWifiFastPath \? ONLINE_DEBOUNCE_MS/);
     assert.match(watcherSource, /unresolvedWifiSettlePath/);
     assert.match(watcherSource, /WIFI_SETTLE_RECHECK_MS: number = 500/);

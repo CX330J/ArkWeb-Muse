@@ -7389,35 +7389,59 @@ export class ProxyManagerImpl implements IProxyManager {
       cancelComparison();
       return false;
     }
-    const rows: Array<RouteSample> = await comparison;
-    cancelComparison();
-    if (!current()) {
-      return false;
-    }
-    const compared: boolean = rows.some((row: RouteSample): boolean => row.name === remembered &&
-      validLatency(row.delay));
-    const best: RouteSample | null = compared ? this.bestLiveSample(rows, remembered) : null;
-    for (const row of rows) {
-      if (best !== null && row.name !== best.name) {
-        this.recordMeasuredDelay(row.name, row.delay);
-        this.stickyHealth.recordChainProbe(row.name, row.delay);
+    // The remembered slot has already passed a fresh select/readback/HEAD
+    // proof. Open the gate immediately instead of waiting for the comparison
+    // grace window. A background winner is only a suggestion: it must pass a
+    // second fresh select/readback/HEAD proof before changing the active route.
+    comparison.then(async (rows: Array<RouteSample>): Promise<void> => {
+      if (!current()) {
+        comparing = false;
+        cancelComparison();
+        return;
       }
-    }
-    let selected: string = remembered;
-    if (best !== null && best.name !== remembered) {
-      const verified: number = await this.selectVerifiedRoute(plan.targetGroup, best.name, generation, epoch, netId);
-      if (!current() || verified <= 0) { return false; }
-      selected = best.name;
-    }
-    const measured: number = best !== null ? best.delay : 0;
-    this.stickyHealth.observeActive(selected, this.tierForName(selected));
-    this.stickyHealth.recordProbe(selected, measured > 0 ? measured : STICKY_PROBE_OFFLINE);
-    if (measured > 0) { this.recordMeasuredDelay(selected, measured); }
-    this.updateActiveSnapshot(selected, measured);
+      const compared: boolean = rows.some((row: RouteSample): boolean => row.name === remembered &&
+        validLatency(row.delay));
+      const best: RouteSample | null = compared ? this.bestLiveSample(rows, remembered) : null;
+      for (const row of rows) {
+        if (best !== null && row.name !== best.name) {
+          this.recordMeasuredDelay(row.name, row.delay);
+          this.stickyHealth.recordChainProbe(row.name, row.delay);
+        }
+      }
+      if (best !== null && best.name !== remembered && current()) {
+        const verified: number = await this.selectVerifiedRoute(plan.targetGroup, best.name,
+          generation, epoch, netId);
+        if (!current() || verified <= 0) {
+          comparing = false;
+          cancelComparison();
+          return;
+        }
+        this.stickyHealth.observeActive(best.name, this.tierForName(best.name));
+        this.stickyHealth.recordProbe(best.name, best.delay);
+        this.recordMeasuredDelay(best.name, best.delay);
+        this.updateActiveSnapshot(best.name, best.delay);
+        this.stickyTargetGroup = plan.targetGroup;
+        this.persistStickyState(true);
+      } else if (best !== null && best.name === remembered && current()) {
+        this.stickyHealth.recordProbe(remembered, best.delay);
+        this.recordMeasuredDelay(remembered, best.delay);
+        this.updateActiveSnapshot(remembered, best.delay);
+        this.persistStickyState(true);
+      }
+      comparing = false;
+      cancelComparison();
+    }).catch((err: Object): void => {
+      comparing = false;
+      cancelComparison();
+      appLogger.warn(TAG, 'remembered boot comparison failed ' + JSON.stringify(err));
+    });
+    this.stickyHealth.observeActive(remembered, this.tierForName(remembered));
+    this.stickyHealth.recordProbe(remembered, STICKY_PROBE_OFFLINE);
+    this.updateActiveSnapshot(remembered, 0);
     this.rememberedVerifiedNetworkKey = NetworkWatcher.queryCurrentEnvironment().networkKey;
     this.clearSelectionErrors();
     this.stickyTargetGroup = plan.targetGroup;
-    this.lastBootSlot0Hit = selected === remembered;
+    this.lastBootSlot0Hit = true;
     this.bootPlanCache = null;
     this.persistStickyState(true);
     if (this.appForeground) {

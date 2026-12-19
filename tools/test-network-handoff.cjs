@@ -244,6 +244,19 @@ function cellular() {
     flush();
     assert.deepEqual(events, ['blocked', 'settled']);
   });
+  await test('a confirmed new Wi-Fi identity uses the 80 ms path despite a pending transition', () => {
+    const events = [];
+    NetworkWatcher.start(() => events.push('settled'), () => events.push('blocked'));
+    environment = { netId: 2, bearer: 1, ssid: 'fixture-new-wifi' };
+    callbacks.wifiConnectionChange(1);
+    assert.deepEqual(events, ['blocked'], 'the fail-closed handoff barrier is synchronous');
+    const fast = [...timers.entries()].find(([, timer]) => timer.delay === 80);
+    assert.ok(fast, 'a readable new Wi-Fi handle is scheduled at ONLINE_DEBOUNCE_MS');
+    timers.delete(fast[0]);
+    fast[1].callback();
+    assert.deepEqual(events, ['blocked', 'settled'],
+      'transitionPending cannot veto the confirmed new Wi-Fi fast path');
+  });
   await test('stop invalidates pending timers and old barrier callbacks', () => {
     let policies = 0;
     NetworkWatcher.start(() => policies++, () => {});
@@ -269,17 +282,23 @@ function cellular() {
     assert.equal(timers.size, 0);
     assert.equal(published, 0);
   });
-  await test('manual refresh consumes SSID retry and coalesces reentrant refresh', () => {
+  await test('manual refresh enters stepped Wi-Fi confirmation and coalesces reentrant refresh', () => {
     let published = 0;
     NetworkWatcher.start(() => { if (++published === 1) NetworkWatcher.refreshNow(); });
     environment.ssid = '';
     callbacks.netAvailable({});
     flush();
     const retry = [...timers.values()][0];
-    assert.equal(retry.delay, 600);
+    assert.equal(retry.delay, 80);
     NetworkWatcher.refreshNow();
     environment.ssid = 'fixture-new';
     retry.callback();
+    for (let i = 0; i < 5 && published === 0; i++) {
+      const next = [...timers.entries()].sort((a, b) => a[1].delay - b[1].delay)[0];
+      assert.ok(next, 'bounded Wi-Fi confirmation keeps a next step');
+      timers.delete(next[0]);
+      next[1].callback();
+    }
     assert.equal(published, 1);
     assert.equal(timers.size, 0);
   });
