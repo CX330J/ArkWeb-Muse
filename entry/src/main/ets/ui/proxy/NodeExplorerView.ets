@@ -83,7 +83,14 @@ import {
   WEIGHT_MEDIUM,
   WEIGHT_SEMI
 } from '../theme/DesignTokens';
-import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
+import {
+  animateAt120Hz,
+  DisplaySync120HzBooster,
+  FRAME_BOOST_SCROLL_COALESCE_MS,
+  FRAME_BOOST_SCROLL_MS,
+  shouldAllowScrollBoost
+} from '../../core/performance/FrameRateHelper';
+import { APP_FOREGROUND_KEY } from '../../core/notifications/NotificationModels';
 /** Flat purity entry the host passes down (Map is not @Prop-friendly). */
 export interface NodePurityEntry {
   nodeName: string;
@@ -357,6 +364,51 @@ function snapshotNode(node: ProxyNode): ProxyNode {
   return snapshot;
 }
 
+type NodeKeyValue = string | number | boolean | null | undefined;
+
+/** Encode typed values without delimiter ambiguity or JSON serialization. */
+export function nodeExplorerKeyParts(values: Array<NodeKeyValue>): string {
+  let key: string = '';
+  for (const value of values) {
+    let part: string;
+    if (value === null) {
+      part = 'null';
+    } else if (value === undefined) {
+      part = 'undefined';
+    } else if (typeof value === 'string') {
+      part = 's' + value;
+    } else if (typeof value === 'number') {
+      part = 'n' + value.toString();
+    } else {
+      part = 'b' + value.toString();
+    }
+    key += part.length.toString() + ':' + part;
+  }
+  return key;
+}
+
+/** Full fallback fingerprint preserves IDataSource mutation detection. */
+function nodeExplorerSnapshotKey(node: ProxyNode): string {
+  const values: Array<NodeKeyValue> = [
+    node.name, node.type, node.server, node.port, node.airport, node.regionCode,
+    node.regionLabel, node.regionTier, node.multiplier, node.ispTag,
+    node.isNativeTag, node.delayMs, node.alive, node.lines.length
+  ];
+  for (const line of node.lines) { values.push(line); }
+  return nodeExplorerKeyParts(values);
+}
+
+/** Reuse detached rows whose visible data did not change. */
+function snapshotNodeWindow(nodes: Array<ProxyNode>, previous: Array<ProxyNode> | null): Array<ProxyNode> {
+  const snapshots: Array<ProxyNode> = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const node: ProxyNode = nodes[i];
+    const prior: ProxyNode | undefined = previous === null ? undefined : previous[i];
+    snapshots.push(prior !== undefined && visibleNodeEqual(prior, node) ? prior : snapshotNode(node));
+  }
+  return snapshots;
+}
+
 function purityEntriesEqual(a: Array<NodePurityEntry>, b: Array<NodePurityEntry>): boolean {
   if (a.length !== b.length) {
     return false;
@@ -390,7 +442,7 @@ function emptyProxyNode(): ProxyNode {
 
 /** Keys describe node identity, never its changing latency or selection state. */
 export function nodeExplorerIdentity(node: ProxyNode): string {
-  return JSON.stringify([node.airport, node.name, node.type, node.server, node.port]);
+  return nodeExplorerKeyParts([node.airport, node.name, node.type, node.server, node.port]);
 }
 
 @Observed
@@ -439,16 +491,23 @@ export class NodeExplorerDataSource implements IDataSource {
       const identity: string = nodeExplorerIdentity(node);
       const ordinal: number = occurrences.get(identity) ?? 0;
       occurrences.set(identity, ordinal + 1);
-      const key: string = JSON.stringify([identity, ordinal]);
-      const snapshot: string = snapshots[i] ?? JSON.stringify(node);
+      const key: string = nodeExplorerKeyParts([identity, ordinal]);
+      const snapshot: string = snapshots[i] ?? nodeExplorerSnapshotKey(node);
       if (sameKeys && this.data[i].key !== key) { sameKeys = false; }
       let row: NodeExplorerRowState | undefined = retained.get(key);
       if (row === undefined) {
         row = new NodeExplorerRowState(key, snapshotNode(node), snapshot);
-      } else if (row.snapshot !== snapshot || !visibleNodeEqual(row.node, node)) {
-        row.snapshot = snapshot;
-        row.node = snapshotNode(node);
-        changedIndices.push(i);
+      } else {
+        let rowChanged: boolean = false;
+        if (row.snapshot !== snapshot) {
+          row.snapshot = snapshot;
+          rowChanged = true;
+        }
+        if (!visibleNodeEqual(row.node, node)) {
+          row.node = snapshotNode(node);
+          rowChanged = true;
+        }
+        if (rowChanged) { changedIndices.push(i); }
       }
       rows.push(row);
     }
@@ -519,6 +578,8 @@ export struct NodeExplorerView {
   /** True while a batch speed test runs (gates the recovery CTA label). */
   @Prop batchTesting: boolean = false;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
+  @StorageProp(APP_FOREGROUND_KEY) @Watch('onAppForegroundChanged')
+  private appForeground: boolean = true;
 
   // ---- callbacks ----------------------------------------------------------
   onSelectNode: (nodeName: string) => void = () => {};
@@ -586,6 +647,8 @@ export struct NodeExplorerView {
   /** True after unmount — queued microtasks / timers must not mutate state. */
   private disposed: boolean = false;
   private lifecycleEpoch: number = 0;
+  private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
+  private scrollVisibleRatio: number = 1;
   /** Detached input snapshots detect in-place delay / purity updates too. */
   private lastNodesSource: Array<ProxyNode> | null = null;
   private lastActiveNodeName: string = '';
@@ -609,10 +672,12 @@ export struct NodeExplorerView {
   aboutToAppear(): void {
     this.disposed = false;
     this.lifecycleEpoch += 1;
+    this.scrollVisibleRatio = 1;
     this.rebuildDataSource(true);
   }
 
   aboutToDisappear(): void {
+    this.scrollBooster.stop();
     this.disposed = true;
     this.lifecycleEpoch += 1;
     this.rebuildScheduled = false;
@@ -632,6 +697,27 @@ export struct NodeExplorerView {
     this.lastPuritySource = null;
     this.chainedEligibleSource = null;
     this.hasRebuildSnapshot = false;
+  }
+
+  private onAppForegroundChanged(): void {
+    if (!shouldAllowScrollBoost(this.appForeground, this.scrollVisibleRatio)) {
+      this.scrollBooster.stop();
+    }
+  }
+
+  private onScrollSurfaceVisibilityChanged(currentRatio: number): void {
+    if (this.scrollVisibleRatio === currentRatio) { return; }
+    this.scrollVisibleRatio = currentRatio;
+    if (!shouldAllowScrollBoost(this.appForeground, this.scrollVisibleRatio)) {
+      this.scrollBooster.stop();
+    }
+  }
+
+  private boostForInnerScroll(): void {
+    if (shouldAllowScrollBoost(this.appForeground, this.scrollVisibleRatio)) {
+      this.scrollBooster.coalescedBoostFor(FRAME_BOOST_SCROLL_MS,
+        FRAME_BOOST_SCROLL_COALESCE_MS);
+    }
   }
 
   private animateDropdown(update: () => void): void {
@@ -719,7 +805,7 @@ export struct NodeExplorerView {
       return;
     }
     if (!sameNodes) {
-      this.lastNodesSource = this.nodes.map((node: ProxyNode): ProxyNode => snapshotNode(node));
+      this.lastNodesSource = snapshotNodeWindow(this.nodes, this.lastNodesSource);
     }
     this.lastActiveNodeName = this.activeNodeName;
     if (!samePurity) {
@@ -1644,6 +1730,8 @@ export struct NodeExplorerView {
       .scrollable(ScrollDirection.Horizontal)
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring)
+      .onDidScroll(() => this.boostForInnerScroll())
+      .onScrollStop(() => this.scrollBooster.stop())
       // Pin the pre-API-12 crisp 0.6 fling profile for this one-row chip
       // strip (API 26 defaults to 0.75).
       .friction(0.6)
@@ -1677,6 +1765,8 @@ export struct NodeExplorerView {
             .height(Math.min(420, this.visibleRows.length * 66))
             .cachedCount(8)
             .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+            .onDidScroll(() => this.boostForInnerScroll())
+            .onScrollStop(() => this.scrollBooster.stop())
           }
 
           if (this.visibleCount < this.resultCount) {
@@ -1741,6 +1831,8 @@ export struct NodeExplorerView {
                 .height(Math.min(360, this.visibleTimedOutRows.length * 66))
                 .cachedCount(8)
                 .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+                .onDidScroll(() => this.boostForInnerScroll())
+                .onScrollStop(() => this.scrollBooster.stop())
 
                 if (this.timedOutVisibleCount < this.timedOutRows.length) {
                   Button('展开更多超时节点 (' + this.timedOutVisibleCount.toString() + ' / '
@@ -1777,6 +1869,9 @@ export struct NodeExplorerView {
     // Identical 120 Hz opacity transition to NetworkAutomationCard / 自动优选巡检.
     .clip(true)
     .transition(dropdownExpandTransition())
+    .onVisibleAreaChange([0.0, 0.5, 1.0], (_isExpanding: boolean, currentRatio: number): void => {
+      this.onScrollSurfaceVisibilityChanged(currentRatio);
+    })
   }
 }
 

@@ -298,7 +298,7 @@ test('short async writes preserve the last-known-good file and release the write
 });
 
 test('5000 lazy rows use unique stable identities and observed equal-count updates', () => {
-  const { NodeExplorerDataSource: Source } = view;
+  const { NodeExplorerDataSource: Source, nodeExplorerIdentity, nodeExplorerKeyParts } = view;
   const base = Loader.parseYaml(yaml).proxies[0];
   const nodes = Array.from({ length: 5000 }, (_, i) => ({ ...base, server: 'n' + i + '.example.test' }));
   nodes[1] = { ...nodes[0] };
@@ -311,6 +311,10 @@ test('5000 lazy rows use unique stable identities and observed equal-count updat
   assert.equal(source.totalCount(), 5000);
   assert.equal(new Set(Array.from({ length: 5000 }, (_, i) => source.getData(i).key)).size, 5000);
   const retained = source.getData(2), key = retained.key;
+  const unchangedNode = retained.node;
+  source.replaceAll(nodes.map(node => ({ ...node })));
+  assert.equal(retained.node, unchangedNode);
+  assert.equal(changes, 0, 'unchanged observed rows emit no onDataChange notifications');
   source.replaceAll(nodes.map(node => ({ ...node, delayMs: 42, alive: true })));
   assert.equal(source.getData(2), retained);
   assert.equal(retained.key, key);
@@ -325,13 +329,35 @@ test('5000 lazy rows use unique stable identities and observed equal-count updat
   source.unregisterDataChangeListener(listener);
   source.replaceAll([]);
   assert.equal(reloads, 3);
+  const delimitersA = { ...base, airport: 'a|b', name: 'c' };
+  const delimitersB = { ...base, airport: 'a', name: 'b|c' };
+  assert.notEqual(nodeExplorerIdentity(delimitersA), nodeExplorerIdentity(delimitersB),
+    'length-prefixed identities cannot collide on embedded delimiters');
+  assert.notEqual(nodeExplorerKeyParts(['1', '23']), nodeExplorerKeyParts(['12', '3']));
+  assert.notEqual(nodeExplorerKeyParts([1, null, undefined]), nodeExplorerKeyParts(['1', 'null', 'undefined']),
+    'typed nullish and non-string values remain distinct');
+  source.replaceAll([delimitersA, delimitersA, delimitersB]);
+  assert.equal(new Set(Array.from({ length: 3 }, (_, i) => source.getData(i).key)).size, 3,
+    'duplicate identities receive unique ordinal row keys');
   assert.match(component, /listener\.onDataChange\(changedIndices\[i\]\)/);
+  const identityBody = component.match(/export function nodeExplorerIdentity\([\s\S]*?\n}/)[0];
+  const replaceBody = component.match(/replaceAll\(next: Array<ProxyNode>[\s\S]*?\n  }/)[0];
+  assert.doesNotMatch(identityBody, /JSON\.stringify/);
+  assert.doesNotMatch(replaceBody, /JSON\.stringify/);
   assert.doesNotMatch(component, /onRowVisualChanged/);
   assert.equal((component.match(/LazyForEach\(this\.(?:primarySource|timeoutSource)/g) || []).length, 2);
   assert.equal((component.match(/\.cachedCount\(8\)/g) || []).length, 2);
   assert.match(component, /@ObjectLink model: NodeExplorerRowState/);
   assert.match(component, /scrollToIndex\(index, true, ScrollAlign.CENTER\)/);
   assert.match(component, /this\.publishVisibleWindows\(\)/);
+  assert.match(component, /DisplaySync120HzBooster/);
+  assert.match(component, /FRAME_BOOST_SCROLL_MS/);
+  assert.match(component, /FRAME_BOOST_SCROLL_COALESCE_MS/);
+  assert.match(component, /shouldAllowScrollBoost\(this\.appForeground, this\.scrollVisibleRatio\)/);
+  assert.match(component, /aboutToDisappear\(\): void \{\s*this\.scrollBooster\.stop\(\)/);
+  assert.equal((component.match(/\.onDidScroll\(\(\) => this\.boostForInnerScroll\(\)\)/g) || []).length, 3,
+    'both inner lists and the horizontal chip scroll request the coalesced boost');
+  assert.equal((component.match(/\.onScrollStop\(\(\) => this\.scrollBooster\.stop\(\)\)/g) || []).length, 3);
 });
 
 let finished = false;
