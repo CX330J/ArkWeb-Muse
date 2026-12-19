@@ -1754,7 +1754,10 @@ export struct NodeExplorerView {
             List({ scroller: this.primaryScroller, space: 6 }) {
               LazyForEach(this.primarySource, (row: NodeExplorerRowState) => {
                 ListItem() {
-                  NodeExplorerLazyRow({ model: row, content: this.lazyRowContent })
+                  NodeExplorerLazyRow({
+                    model: row,
+                    content: (node: ProxyNode): void => { this.lazyRowContent(node); }
+                  })
                 }
               }, (row: NodeExplorerRowState) => row.key)
             }
@@ -1820,7 +1823,10 @@ export struct NodeExplorerView {
                 List({ scroller: this.timeoutScroller, space: 6 }) {
                   LazyForEach(this.timeoutSource, (row: NodeExplorerRowState) => {
                     ListItem() {
-                      NodeExplorerLazyRow({ model: row, content: this.lazyRowContent })
+                      NodeExplorerLazyRow({
+                        model: row,
+                        content: (node: ProxyNode): void => { this.lazyRowContent(node); }
+                      })
                     }
                   }, (row: NodeExplorerRowState) => row.key)
                 }
