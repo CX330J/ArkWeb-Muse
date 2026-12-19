@@ -287,8 +287,30 @@ function webRuntimeCases() {
   console.log('PASS P1-1/P1-2 gate presentation and unlocked reload runtime cases');
 }
 
+function refreshAfterSwitchCases() {
+  const coordinatorText = fs.readFileSync(path.join(root, 'entry/src/main/ets/app/AppCoordinator.ets'), 'utf8');
+  const refreshMethod = methodText(coordinatorText, 'private refreshWebAfterProxySwitch');
+  const refreshClass = ts.transpileModule('class Coordinator { ' + refreshMethod + ' }', {
+    compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+  }).outputText;
+  const Coordinator = new Function('WebEgressGate', refreshClass + '; return Coordinator;')
+    ({ isOpen: () => true });
+  const coordinator = new Coordinator();
+  let refreshes = 0;
+  Object.assign(coordinator, { refreshAfterSwitch: true, disposed: false, switching: false,
+    currentUrl: 'https://fixture.example/path', controller: { refresh: () => { refreshes++; } },
+    proxyGateReady: true });
+  coordinator.refreshWebAfterProxySwitch();
+  assert.equal(refreshes, 1, 'enabled refresh-after-switch policy refreshes the current web page');
+  coordinator.refreshAfterSwitch = false;
+  coordinator.refreshWebAfterProxySwitch();
+  assert.equal(refreshes, 1, 'disabled refresh-after-switch policy leaves the page intact');
+  console.log('PASS P2-3 refresh-after-switch runtime policy cases');
+}
+
 (async () => {
   await schedulerCases();
   sourceCases();
   webRuntimeCases();
+  refreshAfterSwitchCases();
 })().catch(error => { console.error(error.stack); process.exitCode = 1; });
