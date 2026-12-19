@@ -140,28 +140,28 @@ function withDomLifetime(script: string, key: string): string {
     .replace(/window\.requestIdleCallback/g, 'requestIdleCallback');
   return [
     '(function(){',
-    'var g=globalThis,w=window,d=document,key="__museLifetime_' + key + '";',
+    'var g=globalThis,w=window,key="__museLifetime_' + key + '";',
     'if(w[key])return;w[key]=true;',
     'var stopped=false,suspended=false,seq=0,tasks=new Map(),observers=new Set(),listeners=[];',
-    'function arm(job){var run=function(t){tasks.delete(job.token);if(!stopped&&!suspended)job.fn(t);};if(job.kind===1&&g.requestAnimationFrame)job.id=g.requestAnimationFrame(run);else if(job.kind===2&&w.requestIdleCallback)job.id=w.requestIdleCallback(run,{timeout:job.ms});else job.id=g.setTimeout(run,job.ms);}',
-    'function task(fn,ms,kind){if(stopped)return 0;var job={token:++seq,fn:fn,ms:ms||0,kind:kind,id:0};tasks.set(job.token,job);if(!suspended)arm(job);return job.token;}',
-    'function cancel(job){if(job.kind===1&&g.cancelAnimationFrame)g.cancelAnimationFrame(job.id);else if(job.kind===2&&w.cancelIdleCallback)w.cancelIdleCallback(job.id);else g.clearTimeout(job.id);}',
-    'function setTimeout(fn,ms){return task(fn,ms,0);}function clearTimeout(id){var job=tasks.get(id);if(job){cancel(job);tasks.delete(id);}}',
-    'function requestAnimationFrame(fn){return task(fn,16,1);}function cancelAnimationFrame(id){clearTimeout(id);}',
-    'function requestIdleCallback(fn,opts){return task(fn,opts&&opts.timeout||16,2);}',
+    'function arm(j){var r=function(t){tasks.delete(j.t);if(!stopped&&!suspended)j.f(t);};if(j.k===1&&g.requestAnimationFrame)j.i=g.requestAnimationFrame(r);else if(j.k===2&&w.requestIdleCallback)j.i=w.requestIdleCallback(r,{timeout:j.m});else j.i=g.setTimeout(r,j.m);}',
+    'function task(f,m,k){if(stopped)return 0;var j={t:++seq,f:f,m:m||0,k:k,i:0};tasks.set(j.t,j);if(!suspended)arm(j);return j.t;}',
+    'function cancel(j){if(j.k===1&&g.cancelAnimationFrame)g.cancelAnimationFrame(j.i);else if(j.k===2&&w.cancelIdleCallback)w.cancelIdleCallback(j.i);else g.clearTimeout(j.i);}',
+    'function setTimeout(f,m){return task(f,m,0);}function clearTimeout(i){var j=tasks.get(i);if(j){cancel(j);tasks.delete(i);}}',
+    'function requestAnimationFrame(f){return task(f,16,1);}function cancelAnimationFrame(i){clearTimeout(i);}',
+    'function requestIdleCallback(f,o){return task(f,o&&o.timeout||16,2);}',
     'function listen(target,type,fn,opts){if(stopped||!target||!target.addEventListener)return;target.addEventListener(type,fn,opts);listeners.push([target,type,fn,opts]);}',
-    'function ownedObserver(Native){if(!Native)return undefined;return function(fn,opts){var o=new Native(function(a,b){if(!stopped&&!suspended)fn(a,b);},opts),seen=new Map(),observe=o.observe,disconnect=o.disconnect,unobserve=o.unobserve;',
-    'var record={o:o,seen:seen,observe:observe,disconnect:disconnect};o.observe=function(target,opts){seen.set(target,opts);observers.add(record);if(!suspended)observe.call(o,target,opts);};o.disconnect=function(){seen.clear();observers.delete(record);disconnect.call(o);};if(unobserve)o.unobserve=function(target){seen.delete(target);unobserve.call(o,target);};return o;};}',
+    'function ownedObserver(Native){if(!Native)return undefined;return function(fn,opts){var o=new Native(function(a,b){if(!stopped&&!suspended)fn(a,b);},opts),s=new Map(),ob=o.observe,dc=o.disconnect,un=o.unobserve;',
+    'var r={o:o,s:s,ob:ob,dc:dc};o.observe=function(t,p){s.set(t,p);observers.add(r);if(!suspended)ob.call(o,t,p);};o.disconnect=function(){s.clear();observers.delete(r);dc.call(o);};if(un)o.unobserve=function(t){s.delete(t);un.call(o,t);};return o;};}',
     'var MutationObserver=ownedObserver(g.MutationObserver),PerformanceObserver=ownedObserver(g.PerformanceObserver),IntersectionObserver=ownedObserver(g.IntersectionObserver);',
-    'function cleanup(event){if(stopped)return;suspended=true;tasks.forEach(cancel);observers.forEach(function(r){r.disconnect.call(r.o);});if(event&&event.persisted)return;',
+    'function cleanup(event){if(stopped)return;suspended=true;tasks.forEach(cancel);observers.forEach(function(r){r.dc.call(r.o);});if(event&&event.persisted)return;',
     // Defer teardown until the browser finishes dispatching pagehide listeners.
     'stopped=true;g.setTimeout(function(){listeners.forEach(function(v){if(v[0].removeEventListener)v[0].removeEventListener(v[1],v[2],v[3]);});tasks.forEach(cancel);tasks.clear();observers.clear();listeners=[];if(w.removeEventListener){w.removeEventListener("pagehide",cleanup);w.removeEventListener("pageshow",restore);}},0);',
     '}',
-    'function restore(event){if(stopped||!suspended||!event.persisted)return;suspended=false;observers.forEach(function(r){r.seen.forEach(function(opts,target){r.observe.call(r.o,target,opts);});});tasks.forEach(arm);}',
+    'function restore(event){if(stopped||!suspended||!event.persisted)return;suspended=false;observers.forEach(function(r){r.s.forEach(function(p,t){r.ob.call(r.o,t,p);});});tasks.forEach(arm);}',
     'w.addEventListener("pagehide",cleanup);w.addEventListener("pageshow",restore);',
     owned,
     '})();'
-  ].join('\n');
+  ].join('');
 }
 
 /** Default script rule list — Muse web origins only. */
@@ -287,7 +287,7 @@ export const CHAT_ROUTE_TRANSITION_JS: string = [
   'return transition;',
   '};',
   '})();'
-].join('\n');
+].join('');
 
 // A whole-sheet replacement such as More → Settings should land in its final
 // position. A still-mounted closing sheet can be replaced across DOM commits.
@@ -359,7 +359,7 @@ const SHEET_REPLACEMENT_JS: string = [
   '  if (document.body) start();',
   '  else document.addEventListener("DOMContentLoaded", start, { once: true });',
   '})();'
-].join('\n');
+].join('');
 
 const TOUCH_RESPONSE_CONTROL_SELECTOR: string =
   'a,button,[role="button"],[role="menuitem"],[role="menuitemradio"],' +
@@ -401,7 +401,6 @@ export const TOUCH_RESPONSE_CSS: string =
 const HOVER_FIX_JS_BODY: string =
   '(function(){try{' +
   'var STYLE_ID=\'muse-tap-css\';' +
-  'if(document.getElementById(STYLE_ID)){return;}' +
   'var CSS=' + JSON.stringify(TOUCH_RESPONSE_CSS + SHEET_MOTION_CSS) + ';' +
   'var inject=function(){try{' +
   'var head=document.head||document.documentElement;' +
