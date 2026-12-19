@@ -69,7 +69,8 @@ assert.match(capsule, /account\.name\.startsWith\(prefix\) \? account\.name : pr
 assert.doesNotMatch(html, /word-break:\s*break-all/);
 assert.match(html, /\.row \{[^}]*min-width:\s*0/);
 assert.match(html, /\.v \{[^}]*overflow-wrap:\s*anywhere[^}]*word-break:\s*normal/);
-assert.match(muse, /if \(!this\.proxyGateReady && this\.retainedNetworkDocument\) \{\s*Button\('网络暂停 · 重试'\)/);
+assert.match(muse, /if \(!this\.proxyGateReady && this\.retainedNetworkDocument && this\.proxyGateError\.length > 0\) \{[\s\S]*?Row\(\)[\s\S]*?Button\('网络暂停 · 重试'\)[\s\S]*?\.align\(Alignment\.Bottom\)/);
+assert.doesNotMatch(muse, /Column\(\) \{[\s\S]*?网络暂停 · 重试[\s\S]*?Web\(\{/);
 assert.match(index, /!this\.hubVisible && !this\.selfTestBarVisible\(\)/);
 assert.match(scripts, /v\.loop=false;v\.pause\(\)/);
 assert.match(scripts, /v\.autoplay===true&&v\.loop===true&&v\.muted===true&&v\.controls!==true/);

@@ -2457,15 +2457,6 @@ export struct MuseWebHost {
             .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
         }
 
-        if (!this.proxyGateReady && this.retainedNetworkDocument) {
-          Button('网络暂停 · 重试')
-            .height(36).fontSize(13).fontColor(getPalette(this.isDark).textPrimary)
-            .backgroundColor(getPalette(this.isDark).bgCard)
-            .margin({ bottom: 8, left: 12 })
-            .accessibilityText('网络暂停，点击重试')
-            .onClick((): void => { this.onRetryProxyGate?.(); })
-        }
-
         Web({
           src: '',
           controller: this.controller,
@@ -3064,6 +3055,21 @@ export struct MuseWebHost {
       .height('100%')
       .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
       .id(this.continuityComponentId)
+
+      // A retained document stays in place during a normal handoff. Show a
+      // retry affordance only after the gate reports a real error, and keep it
+      // in the Stack overlay so it cannot change the Web viewport geometry.
+      if (!this.proxyGateReady && this.retainedNetworkDocument && this.proxyGateError.length > 0) {
+        Row() {
+          Button('网络暂停 · 重试')
+            .height(36).fontSize(13).fontColor(getPalette(this.isDark).textPrimary)
+            .backgroundColor(getPalette(this.isDark).bgCard)
+            .accessibilityText('网络暂停，点击重试')
+            .onClick((): void => { this.onRetryProxyGate?.(); })
+        }
+        .align(Alignment.Bottom)
+        .margin({ bottom: 24 })
+      }
 
       if (this.continuityRecovering) {
         Stack() {

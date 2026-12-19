@@ -663,13 +663,15 @@ function recoveryFixture() {
   });
   await test('retained handoff cannot select an opaque startup mask and recovery blocks stale input', () => {
     const buildStart = hostSource.indexOf('build() {');
-    const start = hostSource.indexOf('if (!this.proxyGateReady && this.retainedNetworkDocument) {', buildStart);
+    const start = hostSource.indexOf('if (!this.proxyGateReady && this.retainedNetworkDocument && this.proxyGateError.length > 0) {', buildStart);
     const end = hostSource.indexOf('Button(\'网络暂停 · 重试\')', start);
     assert.ok(start > 0 && end > start);
-    assert.match(hostSource.slice(start, end + 30), /Button\('网络暂停 · 重试'\)/);
+    const retryOverlay = hostSource.slice(start, hostSource.indexOf('if (this.continuityRecovering) {', start));
+    assert.match(retryOverlay, /Row\(\)[\s\S]*?Button\('网络暂停 · 重试'\)[\s\S]*?\.align\(Alignment\.Bottom\)[\s\S]*?\.margin\(\{ bottom: 24 \}\)/);
     const webStart = hostSource.indexOf('        Web({', start);
     const flow = hostSource.slice(hostSource.indexOf('build() {'), webStart + '        Web({'.length);
-    assert.match(flow, /Column\(\) \{[\s\S]*?网络暂停 · 重试[\s\S]*?Web\(\{/);
+    assert.doesNotMatch(flow, /Column\(\) \{[\s\S]*?网络暂停 · 重试[\s\S]*?Web\(\{/);
+    assert.doesNotMatch(hostSource, /if \(!this\.proxyGateReady && this\.retainedNetworkDocument\) \{\s*Button\('网络暂停 · 重试'\)/);
     assert.doesNotMatch(hostSource.slice(hostSource.indexOf('if (this.continuityRecovering) {'),
       hostSource.indexOf('// Thin top progress bar')), /网络暂停 · 重试/);
     const overlay = hostSource.slice(hostSource.indexOf('if (this.continuityRecovering) {'),
