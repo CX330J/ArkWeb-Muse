@@ -76,6 +76,22 @@ export const KEY_AUTO_SWITCH_COOLDOWN_SEC: string = 'proxy.auto_switch_cooldown_
 export const KEY_AUTO_SWITCH_ENABLED: string = 'proxy.auto_switch_enabled';
 export const KEY_AUTO_SCHEDULE: string = 'proxy.auto_schedule.v2';
 
+export interface ListenerPorts {
+  mixedPort: number;
+  controllerPort: number;
+}
+
+/** Validate persisted/imported ports together, including fallback collisions. */
+export function resolveListenerPorts(mixed: number, controller: number): ListenerPorts {
+  const inbound: number = Number.isInteger(mixed) && mixed > 0 && mixed <= 65535 ? mixed : DEFAULT_MIXED_PORT;
+  const api: number = Number.isInteger(controller) && controller > 0 && controller <= 65535
+    ? controller : DEFAULT_CONTROLLER_PORT;
+  return {
+    mixedPort: inbound === api ? DEFAULT_MIXED_PORT : inbound,
+    controllerPort: inbound === api ? DEFAULT_CONTROLLER_PORT : api
+  };
+}
+
 /** User-adjustable auto-probe / auto-switch schedule. */
 export interface AutoScheduleSnapshot {
   /** Foreground probe heartbeat interval (15..1800 s). */
@@ -522,10 +538,10 @@ export class ProxySettingsStore {
       snap.enabled = prefs.getBoolean(KEY_PROXY_ENABLED, false);
       snap.refreshAfterSwitch = prefs.getBoolean(KEY_REFRESH_AFTER_SWITCH, true);
       snap.autoSelectOnStart = prefs.getBoolean(KEY_AUTO_SELECT_ON_START, true);
-      const mixedPort: number = prefs.getNumber(KEY_MIXED_PORT, DEFAULT_MIXED_PORT);
-      snap.mixedPort = mixedPort > 0 ? mixedPort : DEFAULT_MIXED_PORT;
-      const ctrlPort: number = prefs.getNumber(KEY_CONTROLLER_PORT, DEFAULT_CONTROLLER_PORT);
-      snap.controllerPort = ctrlPort > 0 ? ctrlPort : DEFAULT_CONTROLLER_PORT;
+      const ports: ListenerPorts = resolveListenerPorts(prefs.getNumber(KEY_MIXED_PORT, DEFAULT_MIXED_PORT),
+        prefs.getNumber(KEY_CONTROLLER_PORT, DEFAULT_CONTROLLER_PORT));
+      snap.mixedPort = ports.mixedPort;
+      snap.controllerPort = ports.controllerPort;
       snap.chainAdvanced = parseChainAdvanced(this.parseJson(prefs.getString(KEY_CHAIN_ADVANCED, '')));
       // The auto schedule is backward-compatible: a legacy install has no
       // keys, so the switch cooldown inherits the persisted chain cooldown

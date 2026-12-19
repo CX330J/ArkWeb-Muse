@@ -9,6 +9,7 @@ import { HUKS_PAYLOAD_PREFIX } from '../security/HuksVault';
 import { PREFS_FILE_NAME } from '../storage/PreferencesStore';
 import { ChainAdvancedConfig } from '../../contracts/ProxyContracts';
 import { AutoScheduleSnapshot, KEY_AUTO_SCHEDULE, readAutoSchedule, DEFAULT_AUTO_GAIN_MS } from '../../proxy/core/ProxySettings';
+import { ListenerPorts, resolveListenerPorts } from '../../proxy/core/ProxySettings';
 import { KEY_ACTIVE_ID, KEY_REGISTRY, SUB_DIR, redactUrlSecrets } from '../../proxy/subscription/Subscriptions';
 import {
   CAPSULE_FIELDS, CAPSULE_FORMAT, CAPSULE_VERSION, LEGACY_PLAINTEXT_CAPSULE_VERSION, ENCRYPTED_CAPSULE_VERSION,
@@ -618,10 +619,18 @@ export async function applyPendingCapsuleRestore(context: common.Context): Promi
   }
   const prefs: preferences.Preferences = getStore(context);
   try {
+    const mixed: CapsuleValue = snapshot.settings.find((item: CapsuleSetting): boolean => item.id === 'mixedPort')?.value ?? null;
+    const controller: CapsuleValue = snapshot.settings.find((item: CapsuleSetting): boolean => item.id === 'controllerPort')?.value ?? null;
+    const ports: ListenerPorts = resolveListenerPorts(typeof mixed === 'number' ? mixed : 0,
+      typeof controller === 'number' ? controller : 0);
     for (const field of CAPSULE_FIELDS) {
       const setting: CapsuleSetting | undefined =
         snapshot.settings.find((item: CapsuleSetting): boolean => item.id === field.id);
-      if (setting && setting.value !== null) {
+      if (field.id === 'mixedPort') {
+        prefs.putSync(field.key, ports.mixedPort);
+      } else if (field.id === 'controllerPort') {
+        prefs.putSync(field.key, ports.controllerPort);
+      } else if (setting && setting.value !== null) {
         prefs.putSync(field.key, setting.value);
       } else {
         prefs.deleteSync(field.key);

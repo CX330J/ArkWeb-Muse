@@ -1,0 +1,97 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const ts = require(process.argv[2] || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
+const root = path.resolve(__dirname, '../entry/src/main/ets');
+const read = file => fs.readFileSync(path.join(root, file + '.ets'), 'utf8');
+function compile(source, globals = {}, imports = {}) {
+  const module = { exports: {} };
+  const js = ts.transpileModule(source, { compilerOptions: {
+    target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS
+  } }).outputText;
+  new Function('module', 'exports', 'require', ...Object.keys(globals), js)(module, module.exports,
+    name => { assert.ok(Object.hasOwn(imports, name), 'unexpected import: ' + name); return imports[name]; },
+    ...Object.values(globals));
+  return module.exports;
+}
+function section(source, start, end) {
+  const from = source.indexOf(start), to = end ? source.indexOf(end, from) : source.length;
+  assert.ok(from >= 0 && to > from, 'missing source boundary: ' + start);
+  return source.slice(from, to);
+}
+const constants = compile(read('proxy/core/ProxyConstants'));
+const settings = compile(read('proxy/core/ProxySettings'), {}, {
+  '../../core/logging/SafeLogger': { appLogger: { warn() {} } },
+  '../../contracts/ProxyContracts': {
+    ProxyMode: { DIRECT: 'direct', STANDARD: 'standard', CHAINED: 'chained' },
+    LandingProtocol: { VLESS: 'vless' }, TransitSelectionMode: { AUTO_FALLBACK_POOL: 'auto' }
+  },
+  '../../contracts/NetworkAutomationContracts': {},
+  './NetworkAutoRuleEngine': { createDefaultAutomationConfig: () => ({}) },
+  './ProxyConstants': constants
+});
+const defaults = { mixedPort: constants.DEFAULT_MIXED_PORT, controllerPort: constants.DEFAULT_CONTROLLER_PORT };
+const service = read('core/backup/CapsuleBackupService');
+let passed = 0;
+async function test(name, body) { await body(); passed++; console.log('PASS ' + name); }
+
+function portCases() {
+  const cases = [
+    [1, 65535, { mixedPort: 1, controllerPort: 65535 }],
+    [65535, 1, { mixedPort: 65535, controllerPort: 1 }],
+    [23456, 34567, { mixedPort: 23456, controllerPort: 34567 }],
+    [23456, 23456, defaults],
+    [0, defaults.mixedPort, defaults],
+    [defaults.controllerPort, 0, defaults]
+  ];
+  for (const invalid of [-1, 0, 1.5, 65535.5, 65536, Infinity, -Infinity, NaN, '8080', null, undefined]) {
+    cases.push([invalid, 23456, { mixedPort: defaults.mixedPort, controllerPort: 23456 }]);
+    cases.push([23456, invalid, { mixedPort: 23456, controllerPort: defaults.controllerPort }]);
+  }
+  return cases;
+}
+
+(async () => {
+  await test('listener ports reject invalid bounds and reset both on direct/fallback collision', () => {
+    for (const [mixed, controller, expected] of portCases()) {
+      assert.deepEqual(settings.resolveListenerPorts(mixed, controller), expected);
+    }
+  });
+  await test('loadAll validates the persisted pair before publishing the snapshot', async () => {
+    for (const [mixed, controller, expected] of portCases()) {
+      const prefs = {
+        getNumber(key, fallback) {
+          return key === settings.KEY_MIXED_PORT ? mixed : key === settings.KEY_CONTROLLER_PORT ? controller : fallback;
+        },
+        getString: (_key, fallback) => fallback, getBoolean: (_key, fallback) => fallback
+      };
+      const store = new settings.ProxySettingsStore(prefs, null);
+      const snapshot = await store.loadAll();
+      assert.equal(snapshot.mixedPort, expected.mixedPort);
+      assert.equal(snapshot.controllerPort, expected.controllerPort);
+    }
+  });
+  await test('capsule restore normalizes ports before persisting, including omitted ports', async () => {
+    for (const [mixed, controller, expected] of portCases()) {
+      const writes = new Map(), events = [];
+      const snapshot = { settings: [{ id: 'mixedPort', value: mixed }, { id: 'controllerPort', value: controller }],
+        subscriptions: [], activeSubscription: '' };
+      const api = compile(section(service, 'export async function applyPendingCapsuleRestore('), {
+        PENDING_RESTORE: '/restore', SUB_DIR: 'subs', KEY_AUTO_SCHEDULE: 'schedule', KEY_REGISTRY: 'registry', KEY_ACTIVE_ID: 'active',
+        fileExists: async () => true, readText: async () => '{}', readCapsuleSnapshot: () => snapshot,
+        resolveListenerPorts: settings.resolveListenerPorts,
+        CAPSULE_FIELDS: [{ id: 'mixedPort', key: 'mixed' }, { id: 'controllerPort', key: 'controller' }],
+        getStore: () => ({ putSync: (k, v) => writes.set(k, v), deleteSync: k => writes.delete(k),
+          flush: async () => events.push('flush') }),
+        removeFile: async () => events.push('remove')
+      });
+      await api.applyPendingCapsuleRestore({ filesDir: '/fixture' });
+      assert.equal(writes.get('mixed'), expected.mixedPort);
+      assert.equal(writes.get('controller'), expected.controllerPort);
+      assert.deepEqual(events, ['flush', 'remove']);
+    }
+  });
+  console.log('PASS total=' + passed);
+})().catch(err => { console.error(err); process.exitCode = 1; });
