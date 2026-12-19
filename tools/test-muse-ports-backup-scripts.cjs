@@ -93,5 +93,41 @@ function portCases() {
       assert.deepEqual(events, ['flush', 'remove']);
     }
   });
+  const invalidCapsule = compile(section(read('core/backup/CapsuleBackupCodec'),
+    'export function invalidCapsule()', '/** UTF-8 size')).invalidCapsule;
+  await test('landing credentials convert malformed JSON to a clean capsule error without side effects', async () => {
+    const calls = [];
+    const api = compile(section(service, 'async function transferLandingCredentials(', '\nasync function transferSecret(')
+      + '\nmodule.exports = { transferLandingCredentials };', {
+      invalidCapsule, transferSecret: async (...args) => { calls.push(args); return 'converted'; }
+    });
+    for (const restore of [false, true]) {
+      for (const value of ['{', '{"landing":', 'not-json', '[', 'null', '{}']) {
+        const setting = { value };
+        await assert.rejects(api.transferLandingCredentials(setting, restore), error => {
+          assert.equal(error.message, invalidCapsule().message);
+          assert.equal(error instanceof SyntaxError, false);
+          return true;
+        });
+        assert.equal(setting.value, value);
+      }
+    }
+    assert.deepEqual(calls, []);
+  });
+  await test('valid landing credentials still transfer both secrets in export and restore directions', async () => {
+    for (const restore of [false, true]) {
+      const calls = [], setting = { value: JSON.stringify({ landing: {
+        passwordEncrypted: 'password-fixture', uuidOrSecretEncrypted: 'uuid-fixture', server: 'fixture.invalid'
+      } }) };
+      const api = compile(section(service, 'async function transferLandingCredentials(', '\nasync function transferSecret(')
+        + '\nmodule.exports = { transferLandingCredentials };', {
+        invalidCapsule, transferSecret: async (value, direction) => { calls.push([value, direction]); return 'converted-' + value; }
+      });
+      await api.transferLandingCredentials(setting, restore);
+      assert.deepEqual(calls, [['password-fixture', restore], ['uuid-fixture', restore]]);
+      assert.deepEqual(JSON.parse(setting.value).landing, { passwordEncrypted: 'converted-password-fixture',
+        uuidOrSecretEncrypted: 'converted-uuid-fixture', server: 'fixture.invalid' });
+    }
+  });
   console.log('PASS total=' + passed);
 })().catch(err => { console.error(err); process.exitCode = 1; });

@@ -327,7 +327,12 @@ async function transferLandingCredentials(setting: CapsuleSetting, restore: bool
   if (typeof setting.value !== 'string' || !setting.value.length) {
     return;
   }
-  const chain: ChainAdvancedConfig = JSON.parse(setting.value);
+  let chain: ChainAdvancedConfig;
+  try {
+    chain = JSON.parse(setting.value);
+  } catch (_) {
+    throw invalidCapsule();
+  }
   if (!chain || typeof chain !== 'object' || !chain.landing ||
     typeof chain.landing.passwordEncrypted !== 'string' || typeof chain.landing.uuidOrSecretEncrypted !== 'string') {
     throw invalidCapsule();
