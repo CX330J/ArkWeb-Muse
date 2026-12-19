@@ -35,6 +35,7 @@ const settings = compile(read('proxy/core/ProxySettings'), {}, {
 const defaults = { mixedPort: constants.DEFAULT_MIXED_PORT, controllerPort: constants.DEFAULT_CONTROLLER_PORT };
 const service = read('core/backup/CapsuleBackupService');
 const view = fs.readFileSync(path.resolve(__dirname, '../entry/src/main/ets/ui/proxy/ProxyTabView.ets'), 'utf8');
+const webScripts = read('web/WebEnhancementScripts');
 let passed = 0;
 async function test(name, body) { await body(); passed++; console.log('PASS ' + name); }
 
@@ -147,6 +148,19 @@ function portCases() {
       /this\.autoSwitchCooldownSec === seconds/);
     assert.match(section(view, 'gainPresetChip(gain: number)', '\n  @Builder'),
       /this\.autoSwitchGainMs === gain/);
+  });
+  await test('nav SVGs are batch-measured before raster-reset writes and navProbe stays layout-free', () => {
+    const flush = section(webScripts, "'var flushNavQueue=", "'var scheduleNavReset=");
+    const measure = flush.indexOf('navSvgReady(svg)');
+    const firstWrite = flush.indexOf('resetNavSvg(ready[j],true)');
+    assert.ok(measure >= 0 && firstWrite > measure);
+    assert.match(flush, /var ready=\[\]/);
+    assert.equal((flush.match(/navSvgReady\(svg\)/g) || []).length, 1);
+    const probe = section(webScripts, "'var navProbe=", "'var scheduleHoldCheck=");
+    assert.ok(probe.includes('VEC.indexOf(nm)>=0){return false;}'));
+    assert.doesNotMatch(probe, /offset(?:Height|Width)|getBoundingClientRect|getComputedStyle/);
+    assert.match(webScripts, /if\(navProbe\(an,fromNav\)\)\{/);
+    assert.match(webScripts, /if\(navProbe\(rn,fromNav\)\)\{strong=true;hit=true;\}/);
   });
   console.log('PASS total=' + passed);
 })().catch(err => { console.error(err); process.exitCode = 1; });

@@ -1632,11 +1632,11 @@ const ICON_BOOST_JS_BODY: string =
   'var r=svg&&svg.getBoundingClientRect?svg.getBoundingClientRect():null;' +
   'return !!(r&&r.width>=GMIN&&r.height>=GMIN);' +
   '}catch(e){return false;}};' +
-  'var resetNavSvg=function(svg){try{' +
+  'var resetNavSvg=function(svg,measuredReady){try{' +
   'if(!svg||!svg.style||svg.__museNavSvgReset){return false;}' +
   // A queued node may have been detached by SPA navigation before the rAF.
   'if(svg.isConnected===false){return true;}' +
-  'if(!navSvgReady(svg)){return false;}' +
+  'if(measuredReady!==true&&!navSvgReady(svg)){return false;}' +
   'svg.__museNavSvgReset=1;' +
   // ONE synchronous display-list record on the freshly replaced page node.
   'svg.style.display="none";void svg.offsetHeight;svg.style.display="";' +
@@ -1648,13 +1648,18 @@ const ICON_BOOST_JS_BODY: string =
   'var flushNavQueue=function(){try{if(heavyPaused){nraf=0;return;}' +
   'nraf=0;' +
   'var q=nq;nq=[];' +
+  'var ready=[];' +
   'for(var i=0;i<q.length;i++){' +
   'var svg=q[i];' +
-  'if(resetNavSvg(svg)){continue;}' +
-  // Zero layout in the immediate rAF: ONE 80 ms follow-up check only.
+  'if(!svg||!svg.style||svg.__museNavSvgReset||svg.isConnected===false){continue;}' +
+  'if(navSvgReady(svg)){ready.push(svg);continue;}' +
+  // Zero-layout insertions get ONE 80 ms follow-up check only.
   'var r=svg&&svg.getBoundingClientRect?svg.getBoundingClientRect():null;' +
   'if(r&&r.width===0){laterReset(svg);}' +
   '}' +
+  // Read every candidate before the first style write, forcing at most one
+  // layout for this coalesced batch while retaining the one-shot raster reset.
+  'for(var j=0;j<ready.length;j++){resetNavSvg(ready[j],true);}' +
   '}catch(e){}};' +
   'var scheduleNavReset=function(){try{' +
   'if(nraf){return;}' +
