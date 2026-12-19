@@ -293,10 +293,10 @@ test('a stale proof cannot finish a newer same-ID transition or release its paus
   manager.startNetworkWatcher();
   await manager.networkEvaluationTail;
   callbacks.netLost({});
-  runTimer(80);
+  runTimer(500);
   await ticks();
   callbacks.netLost({});
-  runTimer(80);
+  runTimer(500);
   manager.verifyAndSelectInitialExit = async () => false;
   finish(true);
   await manager.networkEvaluationTail;
@@ -320,9 +320,11 @@ test('Wi-Fi link events recheck a stale same-ID SSID and apply the matching rule
     runTimer(80);
     assert.deepEqual(seen, [], event);
     setEnvironment(1, 1, 'new-wifi');
+    callbacks[event](event === 'wifiConnectionChange' ? 1 : { netId: 1 });
+    assert.deepEqual(seen, ['cut'], event);
     runTimer(500);
-    assert.deepEqual(seen, ['cut']);
-    runTimer(80);
+    assert.deepEqual(seen, ['cut', 'disable_proxy'], event);
+    runTimer(500);
     assert.deepEqual(seen, ['cut', 'disable_proxy'], event);
     assert.equal(timers.size, 0);
     NetworkWatcher.stop();
@@ -334,7 +336,7 @@ test('unknown SSID becomes known without restarting the bounded retry', () => {
   const seen = [];
   NetworkWatcher.start(env => seen.push(env.networkKey), () => {});
   callbacks.netCapabilitiesChange({});
-  runTimer(80);
+  runTimer(500);
   const retry = [...timers.values()].find(timer => timer.delay === 600);
   assert.equal(seen.length, 0, 'the first unknown SSID should remain in the bounded retry path');
   setEnvironment(1, 1, 'known-wifi');
@@ -346,6 +348,7 @@ test('unknown SSID becomes known without restarting the bounded retry', () => {
 });
 
 test('superseded or disposed Wi-Fi timers cannot steal a pending deadline or rearm', () => {
+  setEnvironment(1, 1, '');
   NetworkWatcher.start(() => assert.fail('stale publish'), () => assert.fail('stale barrier'));
   callbacks.wifiConnectionChange(1);
   const stale = [...timers.values()].find(timer => timer.delay === 500);

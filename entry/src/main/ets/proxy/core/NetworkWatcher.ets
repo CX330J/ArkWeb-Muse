@@ -392,14 +392,19 @@ export class NetworkWatcher {
     }
     if (recheck) {
       // An outstanding debounce/retry already reads the live environment.
-      if (changed && NetworkWatcher.pendingTimer < 0) { NetworkWatcher.scheduleFire(env.online); }
+      if (changed && NetworkWatcher.pendingTimer < 0) {
+        NetworkWatcher.scheduleFire(env.online, NetworkWatcher.isResolvedWifiFastPath(env),
+          NetworkWatcher.isUnresolvedWifiSettlePath(env));
+      }
       return;
     }
     if (!NetworkWatcher.retryPending || env.transport !== NetworkTransportType.WIFI ||
       !isUnknownWifiSsid(env.ssid)) {
-      NetworkWatcher.scheduleFire(env.online);
+      NetworkWatcher.scheduleFire(env.online, NetworkWatcher.isResolvedWifiFastPath(env),
+        NetworkWatcher.isUnresolvedWifiSettlePath(env));
     }
-    if (wifiEvent || env.transport === NetworkTransportType.WIFI) {
+    if (env.transport === NetworkTransportType.WIFI &&
+      (NetworkWatcher.transitionPending || isUnknownWifiSsid(env.ssid))) {
       NetworkWatcher.scheduleWifiSettleRecheck();
     }
   }
@@ -427,13 +432,25 @@ export class NetworkWatcher {
    * classifyTransitionDebounceMs — so a handoff's offline gap is absorbed
    * while genuine online arrivals are confirmed fast.
    */
-  private static scheduleFire(nextOnline: boolean): void {
+  private static isResolvedWifiFastPath(env: NetworkEnvironmentSnapshot): boolean {
+    return env.online && env.transport === NetworkTransportType.WIFI &&
+      !NetworkWatcher.transitionPending && !isUnknownWifiSsid(env.ssid);
+  }
+
+  private static isUnresolvedWifiSettlePath(env: NetworkEnvironmentSnapshot): boolean {
+    return env.online && env.transport === NetworkTransportType.WIFI &&
+      (NetworkWatcher.transitionPending || isUnknownWifiSsid(env.ssid));
+  }
+
+  private static scheduleFire(nextOnline: boolean, resolvedWifiFastPath: boolean = false,
+    unresolvedWifiSettlePath: boolean = false): void {
     const now: number = Date.now();
     if (NetworkWatcher.burstAt === 0) { NetworkWatcher.burstAt = now; }
     const prevOnline: boolean = NetworkWatcher.lastEnv !== null
       ? NetworkWatcher.lastEnv.online : true;
-    const delay: number = classifyTransitionDebounceMs(prevOnline, nextOnline,
-      ONLINE_DEBOUNCE_MS, OFFLINE_DEBOUNCE_MS);
+    const delay: number = resolvedWifiFastPath ? ONLINE_DEBOUNCE_MS : unresolvedWifiSettlePath
+      ? WIFI_SETTLE_RECHECK_MS
+      : classifyTransitionDebounceMs(prevOnline, nextOnline, ONLINE_DEBOUNCE_MS, OFFLINE_DEBOUNCE_MS);
     const remaining: number = OFFLINE_DEBOUNCE_MS - (now - NetworkWatcher.burstAt);
     NetworkWatcher.armTimer(Math.min(delay, Math.max(0, remaining)), false, !nextOnline);
   }

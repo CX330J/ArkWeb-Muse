@@ -254,6 +254,10 @@ process.on('beforeExit', () => {
       net.ssid = 'home';
       await advance(m, 1);
       assert.deepEqual(direct(), [], 'no grant when the old name appears at the 80 ms read');
+      await advance(m, 419);
+      assert.deepEqual(direct(), []);
+      await advance(m, 1);
+      assert.deepEqual(direct(), []);
       await advance(m, 499);
       assert.deepEqual(direct(), []);
       await advance(m, 1);
@@ -273,7 +277,7 @@ process.on('beforeExit', () => {
     try {
       await m.disable();
       assert.deepEqual(direct(), []);
-      const queued = [...timers.values()].find(t => t.at === now + 80);
+      const queued = [...timers.values()].find(t => t.at === now + 500);
       assert.ok(queued);
       queued.callback();
       m.stopNetworkWatcher();
@@ -302,7 +306,8 @@ process.on('beforeExit', () => {
     await advance(m, 29);
     assert.deepEqual(direct(), []);
     await advance(m, 1);
-    assert.deepEqual(direct(), [[at + 580, 0, 1]], 'the same handle keeps its 80 + 500 ms schedule');
+    await advance(m, 420);
+    assert.deepEqual(direct(), [[at + 1000, 0, 1]], 'pending same-handle Wi-Fi waits for settle and identity confirmation');
     assert.equal(timers.size, 0);
     m.stopNetworkWatcher();
     console.log('PASS forced reads and callback storms preserve the one-shot same-handle Wi-Fi recheck');
@@ -328,14 +333,14 @@ process.on('beforeExit', () => {
     const m = await start();
     net.ssid = '';
     callbacks.netAvailable({ netId: 1 });
-    await advance(m, 680);
+     await advance(m, 1100);
     assert.deepEqual(direct(), []);
     assert.equal(m.snapshot.networkTransitionPending, false);
     net.ssid = 'home';
     const at = now;
     callbacks.wifiConnectionChange(1);
-    await advance(m, 80);
-    assert.deepEqual(direct(), [[at + 80, 0, 1]], 'a completed anonymous retry can recover without another slow wait');
+     await advance(m, 500);
+     assert.deepEqual(direct(), [[at + 500, 0, 1]], 'a reused Wi-Fi identity waits for its bounded recheck');
     opened.length = 0;
     net.ssid = '';
     callbacks.netAvailable({ netId: 1 });
@@ -345,7 +350,7 @@ process.on('beforeExit', () => {
     watcher.refreshNow();
     await advance(m, 524);
     assert.deepEqual(direct(), [], 'a previous anonymous retry is not a permanent fast pass');
-    await advance(m, 1);
+     await advance(m, 421);
     assert.deepEqual(direct().map(row => row[2]), [1]);
     m.stopNetworkWatcher();
     console.log('PASS full anonymous retry permits a fast recovery only until the next identity change');
@@ -390,7 +395,7 @@ process.on('beforeExit', () => {
     const m = await start();
     net.ssid = 'different';
     callbacks.netAvailable({ netId: 1 });
-    await advance(m, 80);
+    await advance(m, 500);
     assert.equal(m.state, State.RUNNING);
     assert.equal(gate.isOpen(), true);
     const before = gate.generation();

@@ -121,8 +121,8 @@ test('unknown Wi-Fi identity cannot prematurely confirm direct mode', () => {
   environment = { netId: 3, bearer: 1, ssid: '' };
   callbacks.netCapabilitiesChange({});
   assert.deepEqual(events, ['barrier']);
-  assert.deepEqual(pendingDelays(), [80, 500]);
-  fireDelay(80);
+  assert.deepEqual(pendingDelays(), [500, 500]);
+  fireDelay(500);
   assert.equal(events.length, 1);
   assert.ok(pendingDelays().includes(600));
   environment.ssid = 'settled-wifi';

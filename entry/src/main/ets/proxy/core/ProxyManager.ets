@@ -2655,6 +2655,10 @@ export class ProxyManagerImpl implements IProxyManager {
    * and the best route pre-warmed before the user switches to cellular.
    */
   private standbyProbeActive: boolean = false;
+  private standbyConfig: ActiveConfigResult | null = null;
+  private standbyConfigRevision: number = -1;
+  private standbySettingsFingerprint: string = '';
+  private standbyNetworkKey: string = '';
   /** Pending idle-teardown timer id (-1 = none armed). */
   private standbyIdleTimerId: number = -1;
   /** Single-flight boot guard: concurrent ensure calls join ONE kernel start. */
@@ -3042,9 +3046,14 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.settings === null || this.subs === null) {
       return this.failBool('proxy runtime not wired (wireDependencies missing)');
     }
-    // A DIRECT-mode standby probe kernel owns the controller/mixed ports right
-    // now: tear it down BEFORE the real boot so two kernels can never collide.
-    this.stopStandbyProbeKernel();
+    const standbyPromotionPending: boolean = this.standbyProbeActive;
+    if (standbyPromotionPending) {
+      this.clearStandbyIdleTimer();
+      this.standbyProbeGeneration++;
+      WebEgressGate.beginHandoff();
+    } else {
+      this.stopStandbyProbeKernel();
+    }
     this.busy = true;
     // Invalidate any in-flight background auto-select from a previous run.
     this.clearSelectionErrors();
@@ -3436,6 +3445,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (settings === null || this.subs === null) {
       return false;
     }
+    const standbyNetworkKeyAtStart: string = NetworkWatcher.queryCurrentEnvironment().networkKey;
     if (!this.appForeground || this.busy || this.state !== ProxyRuntimeState.IDLE) {
       return false;
     }
@@ -3539,6 +3549,10 @@ export class ProxyManagerImpl implements IProxyManager {
         proxyListeners.confirm(this.listenerPrefs, { mixedPort: cfg.mixedPort, controllerPort: cfg.controllerPort });
       }
       this.standbyProbeActive = true;
+      this.standbyConfig = cfg;
+      this.standbyConfigRevision = this.configRevision;
+      this.standbySettingsFingerprint = JSON.stringify(settings.getCached());
+      this.standbyNetworkKey = standbyNetworkKeyAtStart;
       this.standbyLastProbeAt = Date.now();
       this.rearmStandbyIdleTimer();
       this.logInfo('standby probe kernel ready (mode=' + targetMode.toString() +
@@ -3586,6 +3600,10 @@ export class ProxyManagerImpl implements IProxyManager {
     this.standbyProbeStartPromise = null;
     const wasActive: boolean = this.standbyProbeActive;
     this.standbyProbeActive = false;
+    this.standbyConfig = null;
+    this.standbyConfigRevision = -1;
+    this.standbySettingsFingerprint = '';
+    this.standbyNetworkKey = '';
     this.standbyProbeMode = ProxyMode.DIRECT;
     this.standbyLastProbeAt = 0;
     this.standbyRotationKey = '';
@@ -6673,21 +6691,63 @@ export class ProxyManagerImpl implements IProxyManager {
       return this.failEnable(localizeKernelLoadFailure(loadError));
     }
     const configStartedAt: number = Date.now();
-    const cfg: ActiveConfigResult = await this.buildActiveConfig(true);
+    let cfg: ActiveConfigResult | null = null;
+    let reusedStandbyKernel: boolean = false;
+    const settings: ProxySettingsStore | null = this.settings;
+    const subscriptions: Subscriptions | null = this.subs;
+    if (this.standbyProbeActive && this.standbyConfig !== null && settings !== null && subscriptions !== null) {
+      const currentSettings: ProxySettingsSnapshot = settings.getCached();
+      const currentMode: ProxyMode = resolveEffectiveProxyMode(currentSettings.mode,
+        currentSettings.chainAdvanced.enabled, true, this.mode);
+      const currentData: ParsedSubscriptionData | null = currentMode === ProxyMode.STANDARD
+        ? subscriptions.getActiveLoadedData() : await subscriptions.getEnabledPooledData();
+      const currentSignature: string = currentData !== null ? computePoolSignature(currentData.proxies) : '';
+      const standby: ActiveConfigResult = this.standbyConfig;
+      const matches: boolean = generation === this.lifecycleGeneration && currentMode === this.standbyProbeMode &&
+        this.configRevision === this.standbyConfigRevision && currentSignature.length > 0 &&
+        currentSignature === standby.signature && JSON.stringify(currentSettings) === this.standbySettingsFingerprint &&
+        this.snapshot.mixedPort === standby.mixedPort && this.snapshot.controllerPort === standby.controllerPort;
+      if (matches) {
+        const healthy: ControlResult = await this.control('/version', http.RequestMethod.GET, '', true, 150);
+        if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
+        if (healthy.ok && healthy.statusCode === 200) {
+          cfg = standby;
+          reusedStandbyKernel = true;
+          this.mode = currentMode;
+          this.clearStandbyIdleTimer();
+          this.standbyProbeActive = false;
+          this.standbyConfig = null;
+          this.standbyConfigRevision = -1;
+          const bearerChanged: boolean = this.standbyNetworkKey !==
+            NetworkWatcher.queryCurrentEnvironment().networkKey;
+          this.standbySettingsFingerprint = '';
+          this.standbyNetworkKey = '';
+          if (bearerChanged) {
+            await this.control('/connections', http.RequestMethod.DELETE, '', true, 100);
+          }
+          if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
+          this.logInfo('standbyReuse=1');
+        }
+      }
+      if (!reusedStandbyKernel) { this.stopStandbyProbeKernel(); }
+    } else if (this.standbyProbeActive) {
+      this.stopStandbyProbeKernel();
+    }
+    const activeConfig: ActiveConfigResult = cfg !== null ? cfg : await this.buildActiveConfig(true);
     const configMs: number = Date.now() - configStartedAt;
     if (generation !== this.lifecycleGeneration) {
       return { ok: false, error: 'start canceled' };
     }
-    if (!cfg.ok) {
-      return this.failEnable(cfg.error !== undefined ? cfg.error : 'config build failed');
+    if (!activeConfig.ok) {
+      return this.failEnable(activeConfig.error !== undefined ? activeConfig.error : 'config build failed');
     }
-    const configPath: string = cfg.configPath;
-    const exitGroup: string = cfg.exitGroup;
+    const configPath: string = activeConfig.configPath;
+    const exitGroup: string = activeConfig.exitGroup;
     this.snapshot.state = ProxyRuntimeState.STARTING;
     this.snapshot.mode = this.mode;
     this.snapshot.activeGroup = exitGroup;
-    this.snapshot.mixedPort = cfg.mixedPort;
-    this.snapshot.controllerPort = cfg.controllerPort;
+    this.snapshot.mixedPort = activeConfig.mixedPort;
+    this.snapshot.controllerPort = activeConfig.controllerPort;
     // (The stale-route reset already ran at the TOP of this method, before the
     // config build, so a build failure cannot publish a vanished exit.)
     // FAIL-CLOSED FIRST (iter32a): point ArkWeb at 127.0.0.1:<mixedPort>
@@ -6703,7 +6763,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // the two numbers must never be conflated.
     const applyStartedAt: number = Date.now();
     let applyResolvedAt: number = -1;
-    const webProxyPromise: Promise<void> = this.applyWebProxy(cfg.mixedPort).then(
+    const webProxyPromise: Promise<void> = this.applyWebProxy(activeConfig.mixedPort).then(
       (): void => {
         applyResolvedAt = Date.now();
       });
@@ -6718,16 +6778,18 @@ export class ProxyManagerImpl implements IProxyManager {
     // (new subscriptions / edited chain) would be silently ignored and the old
     // pool would keep routing. Stop the stale kernel first so the new YAML is
     // always applied. The caller already owns generation/busy.
-    const status: CoreStatusResult = await MihomoCore.statusAsync();
+    const status: CoreStatusResult = reusedStandbyKernel
+      ? { ok: true, running: 1 } : await MihomoCore.statusAsync();
     if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
     // A failed status read cannot prove the previous config is gone.
-    if (!status.ok || status.running !== 0) {
+    if (!reusedStandbyKernel && (!status.ok || status.running !== 0)) {
       this.logInfo('startCore: confirming previous kernel stopped before applying the rebuilt config');
       const stopped: CoreOpResult = await MihomoCore.stopAsync();
       if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
       if (!stopped.ok) { return this.failEnable('cannot stop previous kernel instance'); }
     }
-    let started: CoreOpResult = await ProxyManagerImpl.startKernelBounded(configPath);
+    let started: CoreOpResult = reusedStandbyKernel
+      ? { ok: true } : await ProxyManagerImpl.startKernelBounded(configPath);
     if (generation !== this.lifecycleGeneration) {
       return { ok: false, error: 'start canceled' };
     }
@@ -6764,7 +6826,7 @@ export class ProxyManagerImpl implements IProxyManager {
     ProxyLatencyTelemetry.kernelStarted(kernelStartedAt);
     // Bounded readiness probe: count + total-time double bound.
     const readyStartedAt: number = Date.now();
-    const ready: boolean = await this.waitForControllerReady((): boolean =>
+    const ready: boolean = reusedStandbyKernel || await this.waitForControllerReady((): boolean =>
       generation === this.lifecycleGeneration);
     if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
     if (!ready) {
@@ -6773,7 +6835,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return this.failEnable('controller not ready; retry');
     }
     if (this.listenerPrefs !== null) {
-      proxyListeners.confirm(this.listenerPrefs, { mixedPort: cfg.mixedPort, controllerPort: cfg.controllerPort });
+      proxyListeners.confirm(this.listenerPrefs, { mixedPort: activeConfig.mixedPort, controllerPort: activeConfig.controllerPort });
     }
     const readyMs: number = Date.now() - readyStartedAt;
     // Fail-closed default: the exit is NOT verified yet. Keep the gate shut
@@ -6787,8 +6849,8 @@ export class ProxyManagerImpl implements IProxyManager {
     // The seed is all-or-nothing (strict 2-hop landing chains only); STANDARD
     // mode or an empty seed keeps the live controller walk.
     const seededGroups: LiveGroupMembers | null =
-      this.mode === ProxyMode.CHAINED && cfg.preseededFallbackChains.length > 0
-        ? ProxyManagerImpl.seededLiveGroups(exitGroup, cfg.preseededFallbackChains)
+      this.mode === ProxyMode.CHAINED && activeConfig.preseededFallbackChains.length > 0
+        ? ProxyManagerImpl.seededLiveGroups(exitGroup, activeConfig.preseededFallbackChains)
         : null;
     let liveGroupsPromise: Promise<LiveGroupMembers> | null = null;
     if (seededGroups === null) {
@@ -6875,7 +6937,7 @@ export class ProxyManagerImpl implements IProxyManager {
         watcherAtStart === this.watcherGeneration && this.snapshot.networkTransitionPending === true) {
         this.snapshot.verifiedExitReady = false;
         this.pendingAutomationEval = true;
-        this.recordAppliedConfig(cfg);
+        this.recordAppliedConfig(activeConfig);
         this.publish(ProxyRuntimeState.RUNNING);
         this.logInfo('handoff boot superseded');
       }
@@ -6924,10 +6986,10 @@ export class ProxyManagerImpl implements IProxyManager {
       fastGate: fastGate,
       totalMs: Date.now() - bootStartedAt,
       slot0: this.lastBootSlot0Hit,
-      cfgInputsMs: cfg.timing.inputsMs,
-      cfgChainMs: cfg.timing.chainMs,
-      cfgYamlMs: cfg.timing.yamlMs,
-      cfgWriteMs: cfg.timing.writeMs,
+      cfgInputsMs: activeConfig.timing.inputsMs,
+      cfgChainMs: activeConfig.timing.chainMs,
+      cfgYamlMs: activeConfig.timing.yamlMs,
+      cfgWriteMs: activeConfig.timing.writeMs,
       fastGateOpenMs: this.fastGateOpenAtMs
     };
     this.logInfo(formatBootTiming(bootSample));
@@ -6935,7 +6997,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return { ok: false, error: 'start canceled' };
     }
     if (verified) {
-      this.recordAppliedConfig(cfg);
+      this.recordAppliedConfig(activeConfig);
       // Immediate gate-open marker, right BEFORE the fail-closed state
       // transition the next publish carries to snapshot listeners. Guarded so
       // a pipelined boot logs only its FIRST (fast-gate) open.
@@ -7220,10 +7282,6 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     const remembered: string = resolveLastGoodInPool(
       this.stickyHealth.getLastGoodNode(), plan.candidates);
-    if (this.snapshot.networkTransitionPending === true && remembered.length > 0 &&
-      (this.rememberedVerifiedNetworkKey.length === 0 || this.rememberedVerifiedNetworkKey !== networkKey)) {
-      return false;
-    }
     if (this.snapshot.networkTransitionPending === true && this.autoSwitchEnabled &&
       plan.candidates.length > 1) {
       return this.tryHandoffPlan(plan, remembered, generation);
@@ -7329,10 +7387,12 @@ export class ProxyManagerImpl implements IProxyManager {
     if (order.length === 0) { return false; }
     const primary: string = order[0];
     const reserve: Array<string> = order.slice(1);
+    const crossBearer: boolean = this.rememberedVerifiedNetworkKey.length === 0 ||
+      this.rememberedVerifiedNetworkKey !== key;
     const sampled: Array<string> = [primary];
     const started: number = Date.now();
     const deadline: HandoffProofDeadline = new HandoffProofDeadline(started,
-      PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS, PIPELINED_SLOT0_MAX_WALL_MS);
+      crossBearer ? 1600 : PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS, PIPELINED_SLOT0_MAX_WALL_MS);
     // Only this handoff owns these read-only /delay calls. A successful
     // proof must not leave the other probes competing with the first page.
     const reservesInFlight: Set<() => void> = new Set<() => void>();
@@ -7347,7 +7407,7 @@ export class ProxyManagerImpl implements IProxyManager {
         const group: Array<string> = this.appForeground ? reserve : reserve.slice(0, HIDDEN_HANDOFF_PROBES);
         const elapsed: number = Math.max(0, Date.now() - started);
         const budget: number = Math.min(STARTUP_PROBE_TIMEOUT_MS,
-          HANDOFF_RESERVE_DELAY_MS + STARTUP_PROBE_TIMEOUT_MS - elapsed);
+          (crossBearer ? 0 : HANDOFF_RESERVE_DELAY_MS) + STARTUP_PROBE_TIMEOUT_MS - elapsed);
         comparison = compareProbeWindow(group, group.length, budget, PIPELINED_BG_VERIFY_HEADSTART_MS, '',
           (name: string, remaining: number): Promise<number> => {
             sampled.push(name);
@@ -7378,7 +7438,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (this.expediteHandoff === launch) { this.expediteHandoff = null; }
       if (current()) { startReserve(); }
     };
-    if (reserve.length > 0) {
+    if (reserve.length > 0 && !crossBearer) {
       if (!this.appForeground) { this.expediteHandoff = launch; }
       timer = setTimeout(launch, this.appForeground ? HANDOFF_RESERVE_DELAY_MS : HIDDEN_HANDOFF_RESERVE_DELAY_MS);
     }
@@ -7387,12 +7447,16 @@ export class ProxyManagerImpl implements IProxyManager {
     let measured: number = 0;
     let success: boolean = false;
     try {
-      const proof: number = await this.selectVerifiedRoute(plan.targetGroup, primary, generation, epoch, netId,
+      const primaryProof: Promise<number> = this.selectVerifiedRoute(plan.targetGroup, primary, generation, epoch, netId,
         PIPELINED_SLOT0_MAX_WALL_MS, deadline);
+      if (crossBearer && reserve.length > 0) { startReserve(); }
+      const proof: number = await primaryProof;
       deadline.finish();
       primaryMs = Math.max(0, Date.now() - started);
       if (!current()) { return false; }
-      if (!validLatency(proof) || primaryMs > PIPELINED_SLOT0_MAX_WALL_MS) {
+      const primaryHealthy: boolean = validLatency(proof) && primaryMs <= PIPELINED_SLOT0_MAX_WALL_MS;
+      if (primaryHealthy) { releaseReserves(); }
+      if (!primaryHealthy) {
         if (reserve.length === 0) { return false; }
         const rows: Array<RouteSample> = await startReserve();
         if (!current()) { return false; }
@@ -10338,6 +10402,8 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       const readiness: boolean = probe && method === http.RequestMethod.GET && path === '/version' &&
         readTimeoutMs !== undefined && readTimeoutMs > 0;
+      const boundedProbe: boolean = probe && readTimeoutMs !== undefined && readTimeoutMs > 0 &&
+        (readiness || (method === http.RequestMethod.DELETE && path === '/connections'));
       const operation: Promise<http.HttpResponse> = request.request(
         'http://127.0.0.1:' + port.toString() + path, {
         method: method,
@@ -10349,7 +10415,7 @@ export class ProxyManagerImpl implements IProxyManager {
         connectTimeout: deadline !== undefined
           ? Math.min(readiness ? Math.min(700, readTimeout) : 700,
             Math.max(1, Math.floor(deadlineRemaining)))
-          : readiness ? Math.min(700, readTimeout) : 700,
+          : boundedProbe ? Math.min(700, readTimeout) : 700,
         readTimeout: readTimeout,
         expectDataType: http.HttpDataType.STRING,
         usingCache: false,
@@ -10361,13 +10427,13 @@ export class ProxyManagerImpl implements IProxyManager {
       // Selection PUTs and their verification reads never join that set.
       const scanRead: boolean = pending !== undefined && method === http.RequestMethod.GET &&
         path.startsWith('/proxies/');
-      const limit: HandoffProofDeadline | undefined = readiness
+      const limit: HandoffProofDeadline | undefined = boundedProbe
         ? new HandoffProofDeadline(startedAt, readTimeout, readTimeout) : undefined;
       let response: http.HttpResponse | null;
       if (deadline !== undefined) {
         response = await this.waitForControllerRequest(operation, deadline);
       } else {
-        response = (delayProbe || readiness || scanRead)
+        response = (delayProbe || readiness || scanRead || boundedProbe)
           ? await this.waitForNetworkProbe(operation, limit, scanRead ? pending : undefined) : await operation;
       }
       if (response === null) {

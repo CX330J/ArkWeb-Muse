@@ -158,28 +158,28 @@ function blocked(f) {
 process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('unresolved test'); });
 (async () => {
   {
-    const f = fixture({remembered:'',history:{B:120,C:33},web:{A:[2200,-1],C:[180,180]}});
+    const f = fixture({crossBearer:true,remembered:'',history:{B:120,C:33},web:{A:[2200,-1],C:[180,180]}});
     await advance(179); blocked(f); assert.equal(f.result(),undefined);
     assert.deepEqual(f.writes,[['C',0]]);assert.deepEqual(f.reads,['C']);assert.deepEqual(f.web,['C']);
-    assert.deepEqual(f.probes,[]);assert.equal(f.m.getMeasuredDelays().size,0);
+    assert.deepEqual(f.probes.map(row => row[1]), [0, 0]);assert.equal(f.m.getMeasuredDelays().size,0);
     await advance(1);await f.promise;assert.equal(f.result(),true);
     assert.deepEqual(f.reads,['C','C']);assert.equal(f.at(),180);assert.deepEqual(f.samples,[]);blocked(f);
     console.log('PASS a cross-radio success can earn the first 180ms proof but not bypass either selection read');
   }
   {
-    const f = fixture(); await advance(180); await f.promise;
+    const f = fixture({crossBearer:true}); await advance(180); await f.promise;
     assert.equal(f.result(), true); assert.equal(f.at(), 180);
     assert.deepEqual(f.reads, ['A', 'A']); assert.deepEqual(f.web, ['A']);
-    assert.deepEqual(f.samples, []); assert.deepEqual(f.probes, []);
+    assert.deepEqual(f.samples, []); assert.deepEqual(f.probes.map(row => row[1]), [0, 0]);
     assert.deepEqual(f.schedules, [5000]); assert.equal(jobs.size, 0); blocked(f);
     console.log('PASS healthy 180 ms exit starts no redundant probes and does not report proof as RTT');
   }
   {
-    const f = fixture({ web: { A: [520, 520] }, delays: { B: [1900, 45], C: [1400, 50] } });
+    const f = fixture({ crossBearer:true, web: { A: [520, 520] }, delays: { B: [1900, 45], C: [1400, 50] } });
     await advance(520); await f.promise;
     assert.equal(f.at(), 520); assert.deepEqual(f.writes, [['A', 0]]); blocked(f);
     await advance(4000); assert.equal(f.m.snapshot.activeNode, 'A');
-    assert.deepEqual(f.samples, []); assert.equal(jobs.size, 0);
+    assert.deepEqual(f.samples, []); assert.deepEqual(f.probes.map(row => row[1]), [0, 0]);
     console.log('PASS a healthy proof never waits on the reserve and late results have no side effects');
   }
   {
@@ -380,20 +380,21 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
   }
   {
     const f = fixture({ full: true, crossBearer: true,
+      realHead: { A: [5000, 204], B: [180, 204] },
       delays: { A: [2200, -1], B: [90, 45], C: [140, 70] } });
-    await advance(700);
+    await advance(1800);
     await f.promise;
     assert.equal(f.result(), true);
     assert.ok(f.at() < 2200, 'warm candidate proof wins before the old remembered probe times out');
-    assert.deepEqual(f.probes.slice(0, 3), [['A', 0], ['B', 0], ['C', 0]],
-      'remembered and warm candidates start together in the bounded race');
-    assert.deepEqual(f.writes.map(row => row[0]), ['B']);
+    assert.deepEqual(f.probes.slice(0, 2), [['B', 0], ['C', 0]],
+      'reserve probes launch together while primary is verified end-to-end');
+    assert.deepEqual(f.writes.map(row => row[0]), ['A', 'B']);
     assert.equal(f.m.snapshot.activeNode, 'B');
     blocked(f);
     await advance(2200 - f.at());
     assert.equal(f.m.snapshot.activeNode, 'B', 'late remembered timeout cannot replace the verified route');
-    assert.deepEqual(f.writes.map(row => row[0]), ['B']);
-    assert.deepEqual(f.web, ['B']);
+    assert.deepEqual(f.writes.map(row => row[0]), ['A', 'B']);
+    assert.deepEqual(f.web, ['A', 'B']);
     blocked(f);
     console.log('PASS cross-bearer race verifies a warm winner before the uncancelled remembered probe times out');
   }

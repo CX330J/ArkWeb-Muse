@@ -119,7 +119,7 @@ async function test(name, action) {
     let handoffShortcut = false;
     m.tryHandoffPlan = async () => { handoffShortcut = true; return false; };
     assert.equal(await m.tryPipelinedRememberedBoot(m.lifecycleGeneration), false);
-    assert.equal(handoffShortcut, false, 'unknown bearer skips the serial sticky-route handoff path');
+    assert.equal(handoffShortcut, true, 'unknown bearer enters the verified parallel handoff path');
     const runAutoSelect = m.runAutoSelectInternal.bind(m);
     m.runAutoSelectInternal = async (initial, generation, concurrency, timeout, successes, grace, wave,
       budget, remembered) => runAutoSelect(initial, generation, concurrency, timeout, successes, 0, wave,

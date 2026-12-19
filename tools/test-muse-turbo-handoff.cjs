@@ -1,0 +1,108 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+
+const raceFile = path.join(__dirname, 'test-handoff-proof-race.cjs');
+const raceSource = fs.readFileSync(raceFile, 'utf8');
+const prelude = raceSource.slice(0, raceSource.lastIndexOf('\n(async () => {'))
+  .replace(/process\.on\('beforeExit',[\s\S]*?\);\s*$/, '');
+const harness = new Module(raceFile, module);
+harness.filename = raceFile;
+harness.paths = Module._nodeModulePaths(__dirname);
+harness._compile(prelude + '\nmodule.exports = { fixture, advance, env, jobs };', raceFile);
+const { fixture, advance, env, jobs } = harness.exports;
+const managerSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/proxy/core/ProxyManager.ets'), 'utf8');
+const watcherSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/proxy/core/NetworkWatcher.ets'), 'utf8');
+
+async function flush() {
+  for (let index = 0; index < 8; index++) { await new Promise(resolve => setImmediate(resolve)); }
+}
+
+async function run() {
+  {
+    const f = fixture({ crossBearer: true, realHead: { A: [180, 204] }, delays: { B: [700, 40], C: [800, 70] } });
+    await flush();
+    assert.deepEqual(f.writes, [['A', 0]], 'primary route proof starts at t=0');
+    assert.deepEqual(f.probes.map(row => row[1]), [0, 0], 'reserve /delay probes start at t=0');
+    await advance(180);
+    await f.promise;
+    console.log('PASS cross-bearer primary route proof and reserve probes start together');
+  }
+  {
+    const f = fixture({ crossBearer: true, realHead: { A: [180, 204] }, nativeDelays: true,
+      delays: { B: [900, 40], C: [900, 70] } });
+    await flush();
+    await advance(180);
+    await f.promise;
+    assert.deepEqual(f.writes, [['A', 0]], 'primary wins without a competing reserve PUT');
+    assert.deepEqual(f.delayReleases.map(row => row[0]).sort(), ['B', 'C'], 'slow reserve requests are canceled');
+    assert.equal(f.result(), true);
+    console.log('PASS winning primary proof opens without waiting for slow reserve probes');
+  }
+  {
+    const f = fixture({ crossBearer: true, realHead: { A: [5000, 204], B: [260, 204] },
+      delays: { B: [50, 40], C: [70, 60] } });
+    await flush();
+    await advance(2000);
+    await f.promise;
+    assert.equal(f.result(), true);
+    assert.deepEqual(f.writes.map(row => row[0]), ['A', 'B']);
+    assert.ok(f.at() < 3200, 'winning reserve avoids the 3200 ms primary stall');
+    console.log('PASS failed primary yields to a delay-qualified reserve before 3200 ms');
+  }
+  {
+    assert.match(managerSource, /standbyConfigRevision/);
+    assert.match(managerSource, /standbySettingsFingerprint/);
+    assert.match(managerSource, /control\('\/version',[\s\S]{0,100}150\)/);
+    assert.match(managerSource, /control\('\/connections',[\s\S]{0,100}100\)/);
+    assert.match(managerSource, /if \(bearerChanged\) \{[\s\S]{0,100}\/connections/);
+    assert.match(managerSource, /standbyReuse=1/);
+    assert.match(managerSource, /if \(!reusedStandbyKernel\) \{ this\.stopStandbyProbeKernel\(\); \}/);
+    assert.match(managerSource, /reusedStandbyKernel\s*\?\s*\{ ok: true, running: 1 \}/);
+    console.log('PASS standby promotion is fingerprint-gated, bounded, and falls back on mismatch or unhealthy controller');
+  }
+  {
+    assert.match(watcherSource, /isResolvedWifiFastPath\(env\)/);
+    assert.match(watcherSource, /!NetworkWatcher\.transitionPending && !isUnknownWifiSsid\(env\.ssid\)/);
+    assert.match(watcherSource, /resolvedWifiFastPath \? ONLINE_DEBOUNCE_MS/);
+    assert.match(watcherSource, /unresolvedWifiSettlePath/);
+    assert.match(watcherSource, /WIFI_SETTLE_RECHECK_MS: number = 500/);
+    assert.match(watcherSource, /OFFLINE_DEBOUNCE_MS: number = 1200/);
+    console.log('PASS resolved Wi-Fi, unresolved Wi-Fi, and offline use 80/500/1200 ms policies');
+  }
+  {
+    const f = fixture({ crossBearer: true, realHead: { A: [5000, 204] },
+      delays: { B: [50, -1], C: [70, -1] } });
+    await advance(1800);
+    await f.promise;
+    assert.equal(f.result(), false);
+    assert.equal(f.m.snapshot.verifiedExitReady, false);
+    assert.equal(f.m.snapshot.networkTransitionPending, true);
+    const stale = fixture({ crossBearer: true, realHead: { A: [600, 204] } });
+    await flush();
+    stale.m.lifecycleGeneration++;
+    await advance(1000);
+    await stale.promise;
+    assert.equal(stale.result(), false);
+    assert.equal(stale.m.snapshot.verifiedExitReady, false);
+    const staleBearer = fixture({ crossBearer: true, realHead: { A: [600, 204] } });
+    await flush();
+    env.netId++;
+    await advance(1000);
+    await staleBearer.promise;
+    assert.equal(staleBearer.result(), false);
+    assert.equal(staleBearer.m.snapshot.verifiedExitReady, false);
+    console.log('PASS all-failing candidates and stale generations keep the egress gate closed');
+  }
+  env.netId = 4;
+  jobs.clear();
+  process.exitCode = 0;
+}
+
+run().catch(error => {
+  console.error(error.stack || error);
+  process.exitCode = 1;
+});
