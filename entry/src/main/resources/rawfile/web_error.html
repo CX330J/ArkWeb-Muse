@@ -131,21 +131,15 @@
   <div class="hint">Muse Web · 安全浏览</div>
   <script>
     function museReload() {
-      try {
-        // Prefer going back one entry: the error page replaced the failed
-        // main-frame URL inside the same history stack.
-        if (window.history && window.history.length > 1) {
-          window.history.back();
-          // If back() did not navigate away shortly after, retry in place.
-          window.setTimeout(function () {
-            window.location.reload();
-          }, 600);
-        } else {
-          window.location.reload();
-        }
-      } catch (e) {
-        window.location.reload();
+      // This local page may be the only committed history entry. Reloading it
+      // or going back can leave the user on the same error document, so retry
+      // the last Muse URL when available and otherwise return to Muse home.
+      var target = document.referrer;
+      var museUrl = /^https:\/\/(?:muse\.ai|(?:www|app|auth)\.muse\.ai)(?:[/?#]|$)/i;
+      if (!museUrl.test(target)) {
+        target = 'https://muse.ai';
       }
+      window.location.replace(target);
     }
     function museBackOrHome() {
       try {
