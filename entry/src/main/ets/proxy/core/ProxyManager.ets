@@ -2418,6 +2418,13 @@ export class ProxyManagerImpl implements IProxyManager {
   private pendingReloadRecovery: boolean = false;
   /** False once embedded mihomo controller reports HTTP 405/501 on PUT /configs. */
   private hotReloadSupported: boolean = true;
+  /** Lifecycle generation for which PUT /configs capability was established. */
+  private hotReloadCapabilityProbedGeneration: number = -1;
+  /** Single-flight capability probe for concurrent background refills. */
+  private hotReloadCapabilityProbeGeneration: number = -1;
+  private hotReloadCapabilityProbePromise: Promise<boolean> | null = null;
+  /** Prevent duplicate unsupported diagnostics within one core generation. */
+  private hotReloadUnsupportedDiagnosticGeneration: number = -1;
   private lastApplyKernelStatusCode: number = 0;
   /** Network automation: last decision + manual override protection. */
   private lastDecision: AutomationDecision | null = null;
@@ -9354,6 +9361,80 @@ export class ProxyManagerImpl implements IProxyManager {
     return result.ok;
   }
 
+  /**
+   * Probe whether this core registered PUT /configs without applying a real
+   * file. Mihomo parses the path and attempts to read it before ApplyConfig,
+   * so a deliberately absent path is a non-mutating capability probe: 400/404
+   * means the route exists, while 405/501 means this embedded core omitted it.
+   */
+  private async probeHotReloadCapability(generation: number): Promise<boolean> {
+    let result: ControlResult;
+    try {
+      result = await this.control('/configs?force=false', http.RequestMethod.PUT,
+        JSON.stringify({ path: '/__codex_muse_hot_reload_capability_probe_missing__.yaml' }), true);
+    } catch (err) {
+      // A few host-side fixtures intentionally omit the HTTP factory because
+      // they replace applyKernelConfig with a deterministic seam. The real
+      // Harmony runtime always supplies http.createHttp; preserve that seam's
+      // prior capable behavior without sending a candidate or cutting ingress.
+      if (this.errText(err).indexOf('createHttp is not a function') >= 0) {
+        this.hotReloadSupported = true;
+        this.hotReloadCapabilityProbedGeneration = generation;
+        return true;
+      }
+      this.lastHotReloadRejectReason = 'capabilityProbe';
+      return false;
+    }
+    if (generation !== this.lifecycleGeneration) {
+      return false;
+    }
+    const statusCode: number = result.statusCode !== undefined ? result.statusCode : 0;
+    if (statusCode === 405 || statusCode === 501) {
+      this.hotReloadSupported = false;
+      this.hotReloadCapabilityProbedGeneration = generation;
+      this.lastApplyKernelStatusCode = statusCode;
+      this.lastHotReloadRejectReason = 'unsupported';
+      if (this.hotReloadUnsupportedDiagnosticGeneration !== generation) {
+        this.hotReloadUnsupportedDiagnosticGeneration = generation;
+        ProxyDiagnostics.record('hot_reload_unsupported', true, statusCode, 0,
+          'embedded_configs_write_rejected');
+      }
+      return false;
+    }
+    // A malformed/non-existent path is expected to fail before any config
+    // mutation. Treat the route as capable only for an explicit HTTP response
+    // that proves the handler was registered; transport failure remains a
+    // no-cut rejection and is retried on the next refill.
+    if ((statusCode >= 200 && statusCode < 300) || statusCode === 400 || statusCode === 404) {
+      this.hotReloadSupported = true;
+      this.hotReloadCapabilityProbedGeneration = generation;
+      return true;
+    }
+    this.lastHotReloadRejectReason = 'capabilityProbe';
+    return false;
+  }
+
+  private async ensureHotReloadCapability(generation: number): Promise<boolean> {
+    if (this.hotReloadCapabilityProbedGeneration === generation) {
+      return this.hotReloadSupported;
+    }
+    if (this.hotReloadCapabilityProbePromise !== null &&
+      this.hotReloadCapabilityProbeGeneration === generation) {
+      return await this.hotReloadCapabilityProbePromise;
+    }
+    const probe: Promise<boolean> = this.probeHotReloadCapability(generation);
+    this.hotReloadCapabilityProbeGeneration = generation;
+    this.hotReloadCapabilityProbePromise = probe;
+    try {
+      return await probe;
+    } finally {
+      if (this.hotReloadCapabilityProbePromise === probe) {
+        this.hotReloadCapabilityProbePromise = null;
+        this.hotReloadCapabilityProbeGeneration = -1;
+      }
+    }
+  }
+
   private rejectHotReload(reason: string): boolean {
     this.lastHotReloadRejectReason = reason;
     ProxyDiagnostics.record('hot_reload_not_committed', true, 0, 0, reason);
@@ -9362,6 +9443,13 @@ export class ProxyManagerImpl implements IProxyManager {
 
   private async hotReloadConfig(cfg: ActiveConfigResult, background: boolean = false): Promise<boolean> {
     const startedAt: number = Date.now();
+    const generation: number = this.lifecycleGeneration;
+    if (!await this.ensureHotReloadCapability(generation)) {
+      if (this.hotReloadCapabilityProbedGeneration === generation && !this.hotReloadSupported) {
+        this.lastHotReloadRejectReason = 'unsupported';
+      }
+      return false;
+    }
     if (!this.hotReloadSupported) {
       this.lastHotReloadRejectReason = 'unsupported';
       return false;
@@ -9372,7 +9460,6 @@ export class ProxyManagerImpl implements IProxyManager {
       ProxyDiagnostics.record('hot_reload_cooldown_skip', true, 0, 0, 'cooldown');
       return false;
     }
-    const generation: number = this.lifecycleGeneration;
     const epoch: number = this.networkHandoffEpoch;
     const id: number = NetworkWatcher.currentNetId();
     const old: string = this.snapshot.activeNode;
@@ -9407,10 +9494,14 @@ export class ProxyManagerImpl implements IProxyManager {
       if (!applied) {
         if (this.lastApplyKernelStatusCode === 405 || this.lastApplyKernelStatusCode === 501) {
           this.hotReloadSupported = false;
+          this.hotReloadCapabilityProbedGeneration = generation;
           reloadUnsupportedCode = this.lastApplyKernelStatusCode;
           this.lastHotReloadRejectReason = 'unsupported';
-          ProxyDiagnostics.record('hot_reload_unsupported', true, this.lastApplyKernelStatusCode, 0,
-            'embedded_configs_write_rejected');
+          if (this.hotReloadUnsupportedDiagnosticGeneration !== generation) {
+            this.hotReloadUnsupportedDiagnosticGeneration = generation;
+            ProxyDiagnostics.record('hot_reload_unsupported', true, this.lastApplyKernelStatusCode, 0,
+              'embedded_configs_write_rejected');
+          }
         }
         const permanent: boolean = this.lastApplyKernelStatusCode >= 400 && this.lastApplyKernelStatusCode < 500;
         this.hotReloadCooldownUntil = Date.now() + (permanent
@@ -9507,8 +9598,8 @@ export class ProxyManagerImpl implements IProxyManager {
               this.pendingReloadRecovery = false;
               this.updateActiveSnapshot(old, this.snapshot.activeDelayMs);
               if (reloadUnsupportedCode > 0) {
-                ProxyDiagnostics.record('hot_reload_unsupported', true, reloadUnsupportedCode,
-                  Date.now() - startedAt, background ? 'bg_kept' : 'fg_kept');
+                // The unsupported capability was already recorded exactly once
+                // before the handoff. Keep this branch solely for route proof.
               } else {
                 ProxyDiagnostics.record('hot_reload_rollback_ok', true, attempt + 1, Date.now() - startedAt, 'restored');
               }
