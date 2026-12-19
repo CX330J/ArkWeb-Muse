@@ -77,9 +77,7 @@ test('P0-1 DIRECT to unknown Wi-Fi stays closed after debounce and SSID retry, t
   Object.assign(environment, { netId: 2, ssid: '<unknown ssid>' });
   callbacks.netAvailable({ netId: 2 });
   assert.equal(nativeRoute(), -1);
-  fire(500);
-  fire(500);
-  fire(600);
+  for (const delay of [80, 80, 120, 120, 100]) fire(delay);
   await m.networkEvaluationTail;
   assert.equal(m.lastDecision.ruleLabel, UNKNOWN_WIFI_HOLD_LABEL);
   assert.equal(m.snapshot.approvedDirectNetworkId, 0);
@@ -87,7 +85,8 @@ test('P0-1 DIRECT to unknown Wi-Fi stays closed after debounce and SSID retry, t
   assert.equal(nativeRoute(), -1);
   environment.ssid = 'home';
   callbacks.wifiConnectionChange(1);
-  fire(500);
+  fire(80);
+  fire(80);
   await m.networkEvaluationTail;
   assert.equal(m.snapshot.approvedDirectNetworkId, 2);
   assert.equal(m.snapshot.lastError, '');

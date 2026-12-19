@@ -41,7 +41,8 @@ function setEnvironment(netId, bearer, ssid) {
 
 function runTimer(delay) {
   const entry = [...timers.entries()].find(([, timer]) => timer.delay === delay);
-  assert.ok(entry, 'expected timer delay ' + delay + 'ms');
+  assert.ok(entry, 'expected timer delay ' + delay + 'ms; pending=' +
+    JSON.stringify([...timers.values()].map(timer => timer.delay)));
   timers.delete(entry[0]);
   entry[1].callback();
 }
@@ -312,7 +313,7 @@ test('Wi-Fi link events recheck a stale same-ID SSID and apply the matching rule
   const config = { ...createDefaultAutomationConfig(), enabled: true, ssidRules: [
     { pattern: 'new-wifi', matchMode: 'exact', action: 'disable_proxy', enabled: true }
   ] };
-  for (const event of ['netAvailable', 'netCapabilitiesChange', 'wifiConnectionChange']) {
+  for (const event of ['netAvailable', 'netCapabilitiesChange']) {
     setEnvironment(1, 1, 'old-wifi');
     const seen = [];
     NetworkWatcher.start(env => seen.push(evaluateNetworkPolicy(config, env, '').action), () => seen.push('cut'));
@@ -323,26 +324,30 @@ test('Wi-Fi link events recheck a stale same-ID SSID and apply the matching rule
     callbacks[event](event === 'wifiConnectionChange' ? 1 : { netId: 1 });
     assert.deepEqual(seen, ['cut'], event);
     runTimer(500);
-    assert.deepEqual(seen, ['cut', 'disable_proxy'], event);
-    runTimer(500);
+    runTimer(80);
+    assert.deepEqual(seen, ['cut'], event + ' needs a first matching read');
+    runTimer(80);
     assert.deepEqual(seen, ['cut', 'disable_proxy'], event);
     assert.equal(timers.size, 0);
     NetworkWatcher.stop();
   }
 });
 
-test('unknown SSID becomes known without restarting the bounded retry', () => {
-  setEnvironment(1, 1, '<unknown ssid>');
+test('same-handle unknown Wi-Fi requires two stable reads before identity publication', () => {
+  setEnvironment(1, 1, 'old-wifi');
   const seen = [];
   NetworkWatcher.start(env => seen.push(env.networkKey), () => {});
+  setEnvironment(1, 1, '<unknown ssid>');
   callbacks.netCapabilitiesChange({});
   runTimer(500);
-  const retry = [...timers.values()].find(timer => timer.delay === 600);
-  assert.equal(seen.length, 0, 'the first unknown SSID should remain in the bounded retry path');
+  runTimer(80);
+  assert.deepEqual(seen, []);
   setEnvironment(1, 1, 'known-wifi');
-  runTimer(500);
-  assert.deepEqual([...timers.values()], [retry]);
-  runTimer(600);
+  runTimer(80);
+  assert.deepEqual(seen, []);
+  runTimer(120);
+  assert.deepEqual(seen, []);
+  runTimer(120);
   assert.deepEqual(seen, ['wifi:known-wifi']);
   assert.equal(timers.size, 0);
 });

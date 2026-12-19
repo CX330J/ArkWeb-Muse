@@ -456,8 +456,7 @@ export class NetworkWatcher {
   private static isUnresolvedWifiSettlePath(env: NetworkEnvironmentSnapshot): boolean {
     return env.online && env.transport === NetworkTransportType.WIFI &&
       !NetworkWatcher.isResolvedWifiFastPath(env) &&
-      (NetworkWatcher.transitionPending || isUnknownWifiSsid(env.ssid) ||
-        env.networkKey === NetworkWatcher.lastWifiKey);
+      (NetworkWatcher.transitionPending || isUnknownWifiSsid(env.ssid));
   }
 
   private static scheduleFire(nextOnline: boolean, resolvedWifiFastPath: boolean = false,

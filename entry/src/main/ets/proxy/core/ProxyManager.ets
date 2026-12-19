@@ -7429,7 +7429,7 @@ export class ProxyManagerImpl implements IProxyManager {
         this.persistStickyState(true);
       }
       comparing = false;
-      comparisonPending.clear();
+      cancelComparison();
     }).catch((err: Object): void => {
       comparing = false;
       cancelComparison();
