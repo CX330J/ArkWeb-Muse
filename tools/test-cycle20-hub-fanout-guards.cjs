@@ -163,25 +163,44 @@ test('P1-5: only the header and the selected slot follow traffic and ordinary pu
 });
 
 test('P1-5: mount only on first visit, keep hidden bodies mounted and out of hit testing', () => {
+  const timers = [];
   const Sheet = compile(`class Harness {
     ${hub.match(/@State private visited\w+: boolean = \w+;/g).join('\n').replaceAll('@State ', '')}
-    ${blocks(hub, 'aboutToAppear', 'onCurrentTabChanged', 'markTabVisited')}
-  }`, { HubTab });
+    tabMountTimer = -1;
+    lastMountedTab = HubTab.ACCOUNTS;
+    ${blocks(hub, 'aboutToAppear', 'onCurrentTabChanged', 'isTabVisited', 'isTabBodyVisible', 'markTabVisited')}
+  }`, { HubTab,
+    setTimeout: (callback, delay) => { assert.equal(delay, 0); timers.push(callback); return timers.length; },
+    clearTimeout: () => {}
+  });
   const body = blocks(hub, 'activeTabBody');
   for (const [index, name] of ['Accounts', 'Proxy', 'Advanced'].entries()) {
     assert.match(modal, new RegExp(`@State private ${name.toLowerCase()}Ui: AppUiSnapshot`));
     const tab = `this.currentTab === HubTab.${name.toUpperCase()}`;
     const slot = body.split(`if (this.visited${name}) {`)[1].split('\n      }')[0].replace(/\s+/g, ' ');
     assert.ok(slot.includes(`this.${slots[index]}()`));
-    assert.ok(slot.includes(`.visibility(${tab} ? Visibility.Visible : Visibility.None)`));
+    assert.ok(slot.includes(`.visibility(this.isTabBodyVisible(HubTab.${name.toUpperCase()})`));
     assert.ok(slot.includes(`.hitTestBehavior(${tab} ? HitTestMode.Default : HitTestMode.None)`));
     const sheet = new Sheet();
     sheet.currentTab = index;
     sheet.aboutToAppear();
     const visited = new Set([index]);
     for (const next of [index, 2, 0, 1, index]) {
+      const changed = next !== sheet.currentTab;
+      const previousMounted = sheet.lastMountedTab;
       sheet.currentTab = next;
-      sheet.onCurrentTabChanged();
+      if (changed) {
+        sheet.onCurrentTabChanged();
+        if (!visited.has(next)) {
+          assert.equal(timers.length, 1, 'first visit is queued outside the thumb update');
+          assert.equal(sheet.isTabBodyVisible(previousMounted), true,
+            'previous mounted body remains visible until the new body is ready');
+          assert.equal(sheet.isTabVisited(next), false);
+          timers.shift()();
+        } else {
+          assert.equal(timers.length, 0, 'visited tabs switch without a mount delay');
+        }
+      }
       visited.add(next);
       assert.deepEqual([sheet.visitedAccounts, sheet.visitedProxy, sheet.visitedAdvanced],
         [0, 1, 2].map(i => visited.has(i)));

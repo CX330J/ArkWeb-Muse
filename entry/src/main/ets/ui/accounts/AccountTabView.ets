@@ -173,9 +173,6 @@ export struct AccountTabView {
    */
   private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
   private createGuardTimer: number = -1;
-  private renameFocusTimer: number = -1;
-  /** 250ms alert-presentation beat owned by showConfirm (P2-12). */
-  private confirmTimer: number = -1;
   private disposed: boolean = false;
   private lifecycleEpoch: number = 0;
   /** Last accepted account intent (dedupe of same-frame duplicate taps). */
@@ -223,14 +220,6 @@ export struct AccountTabView {
     this.createGuardArmed = false;
     this.lastIntentProfileId = '';
     this.lastIntentAtMs = 0;
-    if (this.renameFocusTimer !== -1) {
-      clearTimeout(this.renameFocusTimer);
-      this.renameFocusTimer = -1;
-    }
-    if (this.confirmTimer !== -1) {
-      clearTimeout(this.confirmTimer);
-      this.confirmTimer = -1;
-    }
   }
 
   private clearCreateGuardTimer(): void {
@@ -295,30 +284,18 @@ export struct AccountTabView {
     if (this.disposed) {
       return;
     }
-    if (this.renameFocusTimer !== -1) {
-      clearTimeout(this.renameFocusTimer);
+    // The rename bar is a ListItem right after the status strip (index 1),
+    // so index 0 reveals it at the top of the list viewport.
+    try {
+      this.listScroller.scrollToIndex(0);
+    } catch (err) {
+      // List not laid out yet — the bar still renders at the top.
     }
-    const epoch: number = this.lifecycleEpoch;
-    const timer: number = setTimeout(() => {
-      if (this.disposed || epoch !== this.lifecycleEpoch || this.renameFocusTimer !== timer) { return; }
-      this.renameFocusTimer = -1;
-      if (this.disposed) {
-        return;
-      }
-      // The rename bar is a ListItem right after the status strip (index 1),
-      // so index 0 reveals it at the top of the list viewport.
-      try {
-        this.listScroller.scrollToIndex(0);
-      } catch (err) {
-        // List not laid out yet — the bar still renders at the top.
-      }
-      try {
-        this.getUIContext().getFocusController().requestFocus('accountRenameInput');
-      } catch (err) {
-        // Focus is best-effort; the input remains tappable.
-      }
-    }, 120);
-    this.renameFocusTimer = timer;
+    try {
+      this.getUIContext().getFocusController().requestFocus('accountRenameInput');
+    } catch (err) {
+      // Focus is best-effort; the input remains tappable.
+    }
   }
 
   /** Confirmation dialog shared by 清空会话 / 删除账号. */
@@ -349,24 +326,11 @@ export struct AccountTabView {
         }
       }
     };
-    // The native menu may still be closing when the promise resolves;
-    // present the alert on the next beat so the two surfaces never race.
-    if (this.confirmTimer !== -1) {
-      clearTimeout(this.confirmTimer);
+    try {
+      this.getUIContext().showAlertDialog(params);
+    } catch (err) {
+      // UIContext torn down (sheet dismissed) — the action is dropped.
     }
-    const timer: number = setTimeout(() => {
-      if (this.disposed || epoch !== this.lifecycleEpoch || this.confirmTimer !== timer) { return; }
-      this.confirmTimer = -1;
-      if (this.disposed || epoch !== this.lifecycleEpoch) {
-        return;
-      }
-      try {
-        this.getUIContext().showAlertDialog(params);
-      } catch (err) {
-        // UIContext torn down (sheet dismissed) — the action is dropped.
-      }
-    }, 250);
-    this.confirmTimer = timer;
   }
 
   private confirmClearSession(profile: MuseAccountProfile): void {
@@ -499,10 +463,6 @@ export struct AccountTabView {
 
   /** Clears the rename bar synchronously (120 Hz settle for dependent UI). */
   private hideRenameBar(): void {
-    if (this.renameFocusTimer !== -1) {
-      clearTimeout(this.renameFocusTimer);
-      this.renameFocusTimer = -1;
-    }
     if (this.disposed) {
       return;
     }

@@ -4430,6 +4430,7 @@ export class AppCoordinator {
       let unavailable: number = 0;
       let alive: number = 0;
       let lastUpdate: number = 0;
+      let firstSuccessPublished: boolean = false;
       const collector: DelayBatchCollector = new DelayBatchCollector(BATCH_PING_CONCURRENCY);
       try {
         if (!plan.current()) { this.batchTestStatusText = plan.stopReason(); return; }
@@ -4453,8 +4454,10 @@ export class AppCoordinator {
               collector.record(name, delay);
             }
             const now: number = Date.now();
-            if (finished < names.length && now - lastUpdate >= 120) {
+            const firstSuccess: boolean = delay !== PROBE_OFFLINE && !firstSuccessPublished;
+            if (finished < names.length && (firstSuccess || now - lastUpdate >= 200)) {
               lastUpdate = now;
+              if (firstSuccess) { firstSuccessPublished = true; }
               this.batchTestStatusText = '正在测速 (' + finished.toString() + '/' + names.length.toString() + ')…';
               if (collector.hasPending()) { this.flushPingBatch(collector); }
               else { this.publish(); }
@@ -4550,12 +4553,9 @@ export class AppCoordinator {
     if (delays.size === 0) {
       return;
     }
-    // STANDARD mode keys are plain node names, so the direct merge paints the
-    // batch immediately. In CHAINED mode the keys are structured chain names
-    // that can never equal a plain ProxyNode.name; refreshProxyData() re-
-    // projects the manager's mirrored measured-delay map (chain sample →
-    // plain row) so those rows light up live as each batch finishes.
-    this.nodes = applyDelaysToNodes(this.nodes, delays);
+    // refreshProxyData projects the manager's measured-delay map for both
+    // STANDARD and CHAINED rows; merging this batch here would apply delays
+    // twice in one flush.
     this.refreshProxyData();
     this.publish();
   }

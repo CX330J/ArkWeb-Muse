@@ -38,6 +38,7 @@ import {
 } from '../fingerprint/FingerprintGenerator';
 
 const TAG: string = 'ProfileRepository';
+const MAX_FALLBACK_FINGERPRINT_CACHE: number = 64;
 
 /** Canonical home URL used when a persisted `lastUrl` is not acceptable. */
 export const FALLBACK_LAST_URL: string = 'https://muse.ai/';
@@ -797,6 +798,12 @@ export class ProfileRepository implements IProfileRepository {
     }
     const generated: MobileUsFingerprint =
       generateUniqueMobileFingerprint([], undefined, 'America/New_York');
+    if (this.fallbackFingerprints.size >= MAX_FALLBACK_FINGERPRINT_CACHE) {
+      const oldest: string | undefined = this.fallbackFingerprints.keys().next().value;
+      if (oldest !== undefined) {
+        this.fallbackFingerprints.delete(oldest);
+      }
+    }
     this.fallbackFingerprints.set(entryId, generated);
     return generated;
   }

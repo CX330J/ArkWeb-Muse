@@ -344,17 +344,25 @@ export struct ControlHubSheet {
 
   private disposed: boolean = false;
   private lifecycleEpoch: number = 0;
+  private tabMountTimer: number = -1;
+  /** Last mounted body remains visible until a first-visit body is ready. */
+  private lastMountedTab: HubTab = HubTab.ACCOUNTS;
 
   aboutToAppear(): void {
     this.disposed = false;
     // Cold open: only the initially selected tab is built now; the other two
     // mount lazily on their first visit (P2-7).
+    this.lastMountedTab = this.currentTab;
     this.markTabVisited(this.currentTab);
   }
 
   aboutToDisappear(): void {
     this.disposed = true;
     this.lifecycleEpoch++;
+    if (this.tabMountTimer !== -1) {
+      clearTimeout(this.tabMountTimer);
+      this.tabMountTimer = -1;
+    }
   }
 
   private animateDropdown(update: () => void): void {
@@ -370,7 +378,35 @@ export struct ControlHubSheet {
   onCurrentTabChanged(): void {
     // Arm only on a tab change AFTER measurement. The percent-to-vp swap must snap.
     this.measuredReady = this.segmentTrackInnerWidthVp > 0;
-    this.markTabVisited(this.currentTab);
+    if (this.tabMountTimer !== -1) {
+      clearTimeout(this.tabMountTimer);
+      this.tabMountTimer = -1;
+    }
+    const epoch: number = this.lifecycleEpoch;
+    const tab: HubTab = this.currentTab;
+    if (this.isTabVisited(tab)) {
+      this.lastMountedTab = tab;
+      return;
+    }
+    const timer: number = setTimeout((): void => {
+      if (this.disposed || epoch !== this.lifecycleEpoch || this.tabMountTimer !== timer) { return; }
+      this.tabMountTimer = -1;
+      this.lastMountedTab = tab;
+      this.markTabVisited(tab);
+    }, 0);
+    this.tabMountTimer = timer;
+  }
+
+  private isTabVisited(tab: HubTab): boolean {
+    if (tab === HubTab.ACCOUNTS) { return this.visitedAccounts; }
+    if (tab === HubTab.PROXY) { return this.visitedProxy; }
+    return this.visitedAdvanced;
+  }
+
+  /** Keep the previous mounted body visible until an unvisited tab is ready. */
+  private isTabBodyVisible(tab: HubTab): boolean {
+    if (tab === this.currentTab) { return true; }
+    return !this.isTabVisited(this.currentTab) && tab === this.lastMountedTab;
   }
 
   private markTabVisited(tab: HubTab): void {
@@ -952,7 +988,7 @@ export struct ControlHubSheet {
         }
         .width('100%')
         .height('100%')
-        .visibility(this.currentTab === HubTab.ACCOUNTS ? Visibility.Visible : Visibility.None)
+        .visibility(this.isTabBodyVisible(HubTab.ACCOUNTS) ? Visibility.Visible : Visibility.None)
         .hitTestBehavior(this.currentTab === HubTab.ACCOUNTS
           ? HitTestMode.Default : HitTestMode.None)
       }
@@ -963,7 +999,7 @@ export struct ControlHubSheet {
         }
         .width('100%')
         .height('100%')
-        .visibility(this.currentTab === HubTab.PROXY ? Visibility.Visible : Visibility.None)
+        .visibility(this.isTabBodyVisible(HubTab.PROXY) ? Visibility.Visible : Visibility.None)
         .hitTestBehavior(this.currentTab === HubTab.PROXY
           ? HitTestMode.Default : HitTestMode.None)
       }
@@ -974,7 +1010,7 @@ export struct ControlHubSheet {
         }
         .width('100%')
         .height('100%')
-        .visibility(this.currentTab === HubTab.ADVANCED ? Visibility.Visible : Visibility.None)
+        .visibility(this.isTabBodyVisible(HubTab.ADVANCED) ? Visibility.Visible : Visibility.None)
         .hitTestBehavior(this.currentTab === HubTab.ADVANCED
           ? HitTestMode.Default : HitTestMode.None)
       }

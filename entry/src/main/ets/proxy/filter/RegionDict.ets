@@ -675,6 +675,9 @@ export function regionSearchAliases(code: string): string {
   if (upper.length === 0 || upper === REGION_OTHER) {
     return '';
   }
+  if (!REGION_CODE_SET.has(upper)) {
+    return '';
+  }
   const cached: string | undefined = REGION_SEARCH_ALIAS_CACHE.get(upper);
   if (cached !== undefined) {
     return cached;

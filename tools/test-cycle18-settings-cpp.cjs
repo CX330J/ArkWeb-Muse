@@ -236,13 +236,16 @@ test('both back paths keep the list inaccessible until the cached exit transitio
 });
 
 test('proxy and advanced start in place, snap on measure or resize, then spring on a tab change', () => {
+  const timers = [];
   const measure = hub.match(/\.onAreaChange\(([^]*?\n\s*})\)/)[1];
   const animation = hub.match(/\.animation\((this\.measuredReady[^\n]*)\)/)[1];
   const { HubTab, Thumb } = compile(section(hub, 'export enum HubTab', 'enum HubGlyph') +
     'export class Thumb {\n' + section(hub, '@State private visitedAccounts', '// Quick browser actions') +
     section(hub, '  aboutToAppear()', '  private palette()') +
     section(hub, '  private segmentThumbWidth()', '  private proxyStatusText()') +
-    `measure = ${measure}; animation() { return ${animation}; } }`);
+    `tabMountTimer = -1; measure = ${measure}; animation() { return ${animation}; } }`, {
+      setTimeout: callback => { timers.push(callback); return timers.length; }, clearTimeout: () => {}
+    });
   for (const tab of [HubTab.PROXY, HubTab.ADVANCED]) {
     const thumb = new Thumb();
     thumb.currentTab = tab;
@@ -257,6 +260,7 @@ test('proxy and advanced start in place, snap on measure or resize, then spring 
     assert.equal(thumb.segmentThumbTranslateX(), tab * 107);
     thumb.currentTab = tab === HubTab.PROXY ? HubTab.ADVANCED : HubTab.PROXY;
     thumb.onCurrentTabChanged();
+    timers.shift()();
     assert.equal(thumb.animation().expectedFrameRateRange.expected, 120);
     assert.equal(thumb.animation().duration, 180);
     assert.ok(thumb.visitedProxy && thumb.visitedAdvanced);
