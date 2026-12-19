@@ -31,6 +31,7 @@ async function advance(ms) {
 function fixture(options = {}) {
   jobs.clear();
   Object.assign(env, { netId: 4, bearer: 1, ssid: 'fixture' });
+  if (options.crossBearer) Object.assign(env, { netId: 8, bearer: 2, ssid: '' });
   const m = new ProxyManagerImpl(log);
   const names = options.names || ['A', 'B', 'C'];
   const writes = [], reads = [], probes = [], samples = [], web = [], schedules = [];
@@ -42,6 +43,7 @@ function fixture(options = {}) {
   m.networkObservationSettled = true;
   m.autoSwitchEnabled = true;
   Object.assign(m.snapshot, { activeGroup: 'G', activeNode: '', networkTransitionPending: true, verifiedExitReady: false });
+  m.rememberedVerifiedNetworkKey = 'wifi:fixture';
   m.bootPlanCache = { targetGroup: 'G', candidates: names };
   m.preferredBootChainName = m.preferredBootPlainNode = () => options.preferred || '';
   m.stickyHealth.getLastGoodNode = () => options.remembered ?? names[0];
@@ -375,6 +377,25 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     assert.deepEqual(f.destroyed,[['A',2200],['B',2460]]);
     assert.deepEqual(f.samples,[['B',45]]);assert.equal(f.m.pendingNetworkProbes.size,0);blocked(f);
     console.log('PASS a closed comparison drains slow delay sockets before proof completion');
+  }
+  {
+    const f = fixture({ full: true, crossBearer: true,
+      delays: { A: [2200, -1], B: [90, 45], C: [140, 70] } });
+    await advance(700);
+    await f.promise;
+    assert.equal(f.result(), true);
+    assert.ok(f.at() < 2200, 'warm candidate proof wins before the old remembered probe times out');
+    assert.deepEqual(f.probes.slice(0, 3), [['A', 0], ['B', 0], ['C', 0]],
+      'remembered and warm candidates start together in the bounded race');
+    assert.deepEqual(f.writes.map(row => row[0]), ['B']);
+    assert.equal(f.m.snapshot.activeNode, 'B');
+    blocked(f);
+    await advance(2200 - f.at());
+    assert.equal(f.m.snapshot.activeNode, 'B', 'late remembered timeout cannot replace the verified route');
+    assert.deepEqual(f.writes.map(row => row[0]), ['B']);
+    assert.deepEqual(f.web, ['B']);
+    blocked(f);
+    console.log('PASS cross-bearer race verifies a warm winner before the uncancelled remembered probe times out');
   }
   // Four apps may see the same handoff, only one is on screen. Background
   // work must still prove a route even when no reserve has been started.

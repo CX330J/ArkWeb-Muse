@@ -1,0 +1,179 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+
+const sourceFile = path.join(__dirname, 'test-cycle21-autoselect-latency.cjs');
+const harness = new Module(sourceFile, module);
+harness.filename = sourceFile;
+harness.paths = Module._nodeModulePaths(__dirname);
+const source = fs.readFileSync(sourceFile, 'utf8');
+harness._compile(source.slice(0, source.lastIndexOf('\n(async () => {'))
+  .replace("if (!finished && !process.exitCode) throw Error('An offline fixture never settled');", '')
+  .replace('managerFixture, test, ProxyMode, NetworkWatcher };',
+    'managerFixture, test, ProxyMode, NetworkWatcher, environment };')
+  .replace('managerFixture, test, ProxyMode, NetworkWatcher } = harness.exports;',
+    'managerFixture, test, ProxyMode, NetworkWatcher, environment } = harness.exports;') +
+  '\nmodule.exports = { fixture, ProxyMode, environment, timers, ticks, NetworkWatcher };', sourceFile);
+
+const { fixture, ProxyMode, environment, ticks, NetworkWatcher } = harness.exports;
+const deferred = () => {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+};
+let failures = 0;
+async function test(name, action) {
+  try {
+    await action();
+    console.log('PASS ' + name);
+  } catch (error) {
+    failures++;
+    console.error('FAIL ' + name + ': ' + error.stack);
+  }
+}
+
+(async () => {
+  await test('cross-bearer transition races remembered and warm candidates without serial slot-0', async () => {
+    Object.assign(environment, { netId: 1, bearer: 1, ssid: 'fixture-wifi' });
+    const { m, probes } = await fixture({ A: 180, B: 45, C: 70 }, 'A');
+    delete m.verifyAndSelectInitialExit;
+    Object.assign(environment, { netId: 2, bearer: 2, ssid: '' });
+    assert.equal(NetworkWatcher.queryCurrentEnvironment().networkKey, 'cellular');
+    m.snapshot.networkTransitionPending = true;
+    m.snapshot.verifiedExitReady = false;
+    m.rememberedVerifiedNetworkKey = 'wifi:fixture-wifi';
+    m.bootPlanCache = { targetGroup: 'fixture-group', candidates: ['B', 'C', 'A'] };
+    const serial = [];
+    const writeRoute = m.writeRoute.bind(m);
+    m.writeRoute = async (group, name, generation, epoch, id, timeout) => {
+      serial.push([name, timeout]);
+      return writeRoute(group, name, generation, epoch, id, timeout);
+    };
+    const runAutoSelect = m.runAutoSelectInternal.bind(m);
+    m.runAutoSelectInternal = async (initial, generation, concurrency, timeout, successes, grace, wave,
+      budget, remembered) => runAutoSelect(initial, generation, concurrency, timeout, successes, 0, wave,
+        budget, remembered);
+    assert.equal(await m.verifyAndSelectInitialExit(m.lifecycleGeneration), true);
+    assert.deepEqual(probes.map(row => row[0]).slice(0, 3), ['A', 'B', 'C']);
+    assert.ok(probes.length >= 3, 'all fast candidates start in the bounded race');
+    assert.equal(serial.some(row => row[1] === 2200), false, 'old-bearer slot-0 timeout is skipped');
+    assert.equal(m.snapshot.activeNode, 'B', 'freshly verified candidate is selected');
+    assert.equal(m.snapshot.verifiedExitReady, false, 'selector proof alone does not open the gate');
+    assert.equal(m.snapshot.networkTransitionPending, true);
+  });
+
+  await test('same-bearer transition retains the fast slot-0 remembered proof', async () => {
+    Object.assign(environment, { netId: 1, bearer: 1, ssid: 'fixture-wifi' });
+    const { m } = await fixture({ A: 50, B: 100 }, 'A');
+    delete m.verifyAndSelectInitialExit;
+    m.snapshot.networkTransitionPending = true;
+    m.snapshot.verifiedExitReady = false;
+    m.rememberedVerifiedNetworkKey = 'wifi:fixture-wifi';
+    const writes = [];
+    m.writeRoute = async (group, name, generation, epoch, id, timeout) => {
+      writes.push([name, timeout]);
+      return 200;
+    };
+    m.runAutoSelectInternal = async () => { throw Error('same bearer must not start the candidate race'); };
+    assert.equal(await m.verifyAndSelectInitialExit(m.lifecycleGeneration), true);
+    assert.deepEqual(writes, [['A', 2200]]);
+  });
+
+  await test('unknown remembered bearer also skips serial proof and enters race', async () => {
+    Object.assign(environment, { netId: 1, bearer: 1, ssid: 'fixture-wifi' });
+    const { m, probes } = await fixture({ A: 100, B: 45 }, 'A');
+    delete m.verifyAndSelectInitialExit;
+    Object.assign(environment, { netId: 2, bearer: 2, ssid: '' });
+    m.snapshot.networkTransitionPending = true;
+    m.snapshot.verifiedExitReady = false;
+    m.rememberedVerifiedNetworkKey = '';
+    m.bootPlanCache = { targetGroup: 'fixture-group', candidates: ['B', 'A'] };
+    const calls = [];
+    const writeRoute = m.writeRoute.bind(m);
+    m.writeRoute = async (group, name, generation, epoch, id, timeout) => {
+      calls.push([name, timeout]);
+      return writeRoute(group, name, generation, epoch, id, timeout);
+    };
+    const runAutoSelect = m.runAutoSelectInternal.bind(m);
+    m.runAutoSelectInternal = async (initial, generation, concurrency, timeout, successes, grace, wave,
+      budget, remembered) => runAutoSelect(initial, generation, concurrency, timeout, successes, 0, wave,
+        budget, remembered);
+    assert.equal(await m.verifyAndSelectInitialExit(m.lifecycleGeneration), true);
+    assert.equal(calls.some(row => row[1] === 2200), false, 'unknown remembered identity never gets serial proof');
+    assert.deepEqual(probes.map(row => row[0]).slice(0, 2), ['A', 'B']);
+  });
+
+  await test('settled handoff with no active node bypasses the serial sticky-route shortcut', async () => {
+    Object.assign(environment, { netId: 1, bearer: 1, ssid: 'fixture-wifi' });
+    const { m, probes } = await fixture({ A: 100, B: 45 }, '');
+    delete m.verifyAndSelectInitialExit;
+    Object.assign(environment, { netId: 2, bearer: 2, ssid: '' });
+    m.snapshot.networkTransitionPending = true;
+    m.snapshot.verifiedExitReady = false;
+    m.rememberedVerifiedNetworkKey = '';
+    m.stickyHealth.getLastGoodNode = () => 'A';
+    m.bootPlanCache = { targetGroup: 'fixture-group', candidates: ['B', 'A'] };
+    let handoffShortcut = false;
+    m.tryHandoffPlan = async () => { handoffShortcut = true; return false; };
+    assert.equal(await m.tryPipelinedRememberedBoot(m.lifecycleGeneration), false);
+    assert.equal(handoffShortcut, false, 'unknown bearer skips the serial sticky-route handoff path');
+    const runAutoSelect = m.runAutoSelectInternal.bind(m);
+    m.runAutoSelectInternal = async (initial, generation, concurrency, timeout, successes, grace, wave,
+      budget, remembered) => runAutoSelect(initial, generation, concurrency, timeout, successes, 0, wave,
+        budget, remembered);
+    assert.equal(await m.verifyAndSelectInitialExit(m.lifecycleGeneration), true);
+    assert.deepEqual(probes.map(row => row[0]).slice(0, 2), ['A', 'B']);
+  });
+
+  await test('all failed race candidates keep the egress gate closed', async () => {
+    Object.assign(environment, { netId: 1, bearer: 1, ssid: 'fixture-wifi' });
+    const { m } = await fixture({ A: -1, B: -1 }, 'A');
+    delete m.verifyAndSelectInitialExit;
+    Object.assign(environment, { netId: 2, bearer: 2, ssid: '' });
+    m.snapshot.networkTransitionPending = true;
+    m.snapshot.verifiedExitReady = false;
+    m.rememberedVerifiedNetworkKey = 'wifi:fixture-wifi';
+    m.bootPlanCache = { targetGroup: 'fixture-group', candidates: ['B', 'A'] };
+    m.bootVerificationDeadlineAt = Date.now() + 1;
+    const runAutoSelect = m.runAutoSelectInternal.bind(m);
+    m.runAutoSelectInternal = async (initial, generation, concurrency, timeout, successes, grace, wave,
+      budget, remembered) => runAutoSelect(initial, generation, concurrency, timeout, successes, 0, wave,
+        budget, remembered);
+    assert.equal(await m.verifyAndSelectInitialExit(m.lifecycleGeneration), false);
+    assert.equal(m.snapshot.verifiedExitReady, false);
+    assert.equal(m.snapshot.networkTransitionPending, true);
+  });
+
+  await test('stale generation and bearer results cannot reopen a newer transition', async () => {
+    Object.assign(environment, { netId: 1, bearer: 1, ssid: 'fixture-wifi' });
+    const pending = deferred();
+    const { m } = await fixture({ A: () => pending.promise, B: 60 }, 'A');
+    delete m.verifyAndSelectInitialExit;
+    Object.assign(environment, { netId: 2, bearer: 2, ssid: '' });
+    m.snapshot.networkTransitionPending = true;
+    m.snapshot.verifiedExitReady = false;
+    m.rememberedVerifiedNetworkKey = 'wifi:fixture-wifi';
+    m.bootPlanCache = { targetGroup: 'fixture-group', candidates: ['A', 'B'] };
+    const runAutoSelect = m.runAutoSelectInternal.bind(m);
+    m.runAutoSelectInternal = async (initial, generation, concurrency, timeout, successes, grace, wave,
+      budget, remembered) => runAutoSelect(initial, generation, concurrency, timeout, successes, 0, wave,
+        budget, remembered);
+    const result = m.verifyAndSelectInitialExit(m.lifecycleGeneration);
+    await ticks();
+    m.lifecycleGeneration++;
+    Object.assign(environment, { netId: 3, bearer: 1, ssid: 'newer-wifi' });
+    pending.resolve(20);
+    assert.equal(await result, false);
+    assert.equal(m.snapshot.verifiedExitReady, false);
+    assert.equal(m.snapshot.networkTransitionPending, true);
+    assert.equal(m.snapshot.activeNode, 'A');
+  });
+
+  if (failures > 0) process.exitCode = 1;
+})().catch(error => {
+  console.error(error.stack);
+  process.exitCode = 1;
+});

@@ -514,6 +514,7 @@ function cellular() {
     m.snapshot.activeNode = '';
     m.snapshot.networkTransitionPending = true;
     m.snapshot.verifiedExitReady = false;
+    m.rememberedVerifiedNetworkKey = 'wifi:fixture-wifi';
     m.bootPlanCache = { candidates: ['A'], targetGroup: 'G' };
     m.preferredBootPlainNode = () => '';
     m.stickyHealth.getLastGoodNode = () => 'A';

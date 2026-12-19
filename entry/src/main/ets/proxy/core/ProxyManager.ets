@@ -2430,6 +2430,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private lastDecision: AutomationDecision | null = null;
   private lastDecisionNetworkId: number = 0;
   private networkHandoffEpoch: number = 0;
+  private rememberedVerifiedNetworkKey: string = '';
   // Only read-only latency requests and web proofs can be discarded on a
   // network cut. Controller writes and their readbacks keep their own locks.
   private pendingNetworkProbes: Set<() => void> = new Set<() => void>();
@@ -7107,15 +7108,21 @@ export class ProxyManagerImpl implements IProxyManager {
   private async verifyAndSelectInitialExit(generation: number): Promise<boolean> {
     const epoch: number = this.networkHandoffEpoch;
     const id: number = NetworkWatcher.currentNetId();
+    const networkKey: string = NetworkWatcher.queryCurrentEnvironment().networkKey;
     const current = (): boolean => this.routeCurrent(generation, epoch, id) &&
+      NetworkWatcher.queryCurrentEnvironment().networkKey === networkKey &&
       (!this.watcherStarted || this.networkObservationSettled);
     if (!current()) { return false; }
     // Defaults come from `fastBootRaceConfig(true)` (the same pure contract
     // pinned by ProxyGatePolicy.test.ets).
-    // A handoff with a remembered route probes it with the TIGHT budget: a
-    // route that survived the bearer switch answers quickly, while a stale
-    // one fails fast into the parallel Wave-1 race (no serial 3.5-5.5 s wait).
-    if (this.snapshot.networkTransitionPending && this.snapshot.activeNode.length > 0) {
+    // Keep slot-0 for a remembered route only when its last full proof used
+    // this bearer. An unknown or changed bearer races the remembered route
+    // alongside warm candidates instead of serially proving stale state.
+    const crossBearerRemembered: boolean = this.snapshot.networkTransitionPending === true &&
+      (this.rememberedVerifiedNetworkKey.length === 0 || this.rememberedVerifiedNetworkKey !== networkKey);
+    const rememberedRaceNode: string = crossBearerRemembered
+      ? (this.snapshot.activeNode.length > 0 ? this.snapshot.activeNode : this.stickyHealth.getLastGoodNode()) : '';
+    if (this.snapshot.networkTransitionPending && this.snapshot.activeNode.length > 0 && !crossBearerRemembered) {
       const group: string = this.stickyTargetGroup.length > 0 ? this.stickyTargetGroup : this.snapshot.activeGroup;
       const delay: number = await this.writeRoute(group, this.snapshot.activeNode, generation, epoch, id,
         PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS);
@@ -7123,11 +7130,15 @@ export class ProxyManagerImpl implements IProxyManager {
       if (delay > 0) {
         // This is a web-route proof. The next controller probe supplies the comparable RTT.
         this.updateActiveSnapshot(this.snapshot.activeNode, 0);
+        this.rememberedVerifiedNetworkKey = networkKey;
         this.clearSelectionErrors();
         return true;
       }
     }
-    let verified: boolean = await this.runAutoSelectInternal(true, generation);
+    const initialRace: FastBootRaceConfig = fastBootRaceConfig(true, this.mode === ProxyMode.CHAINED);
+    let verified: boolean = await this.runAutoSelectInternal(true, generation, initialRace.concurrency,
+      initialRace.probeTimeoutMs, initialRace.targetSuccesses, initialRace.graceAfterFirstMs,
+      initialRace.firstWaveSize, STARTUP_TOTAL_BUDGET_MS, rememberedRaceNode);
     let attempt: number = 0;
     // D2-5: the retry is only justified when the failed pass actually had
     // something to probe. An empty/invalid candidate pool is permanent
@@ -7149,10 +7160,10 @@ export class ProxyManagerImpl implements IProxyManager {
       // The retry re-fetches the live groups (`buildAutoSelectPlan`) and races
       // them again inside a bounded wall-clock cap that still fits a FULL
       // 2-hop probe (backoff + retry <= 5.75 s).
-      const boot: FastBootRaceConfig = fastBootRaceConfig(true);
+      const boot: FastBootRaceConfig = fastBootRaceConfig(true, this.mode === ProxyMode.CHAINED);
       verified = await this.runAutoSelectInternal(true, generation, boot.concurrency,
         boot.probeTimeoutMs, boot.targetSuccesses, boot.graceAfterFirstMs,
-        boot.firstWaveSize, COLD_BOOT_VERIFY_RETRY_BUDGET_MS);
+        boot.firstWaveSize, COLD_BOOT_VERIFY_RETRY_BUDGET_MS, rememberedRaceNode);
     }
     // Both the initial attempt and the single bounded retry failed: the
     // caller keeps `verifiedExitReady = false` and publishes ERROR — the gate
@@ -7171,6 +7182,7 @@ export class ProxyManagerImpl implements IProxyManager {
    * Concurrent delay samples are compared before releasing the first page load.
    */
   private async tryPipelinedRememberedBoot(generation: number): Promise<boolean> {
+    const networkKey: string = NetworkWatcher.queryCurrentEnvironment().networkKey;
     // A settled handoff may reuse the candidate name only. writeRoute still
     // checks both selections around a fresh web request on the new network.
     // An existing live route is handled by verifyAndSelectInitialExit.
@@ -7208,6 +7220,10 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     const remembered: string = resolveLastGoodInPool(
       this.stickyHealth.getLastGoodNode(), plan.candidates);
+    if (this.snapshot.networkTransitionPending === true && remembered.length > 0 &&
+      (this.rememberedVerifiedNetworkKey.length === 0 || this.rememberedVerifiedNetworkKey !== networkKey)) {
+      return false;
+    }
     if (this.snapshot.networkTransitionPending === true && this.autoSwitchEnabled &&
       plan.candidates.length > 1) {
       return this.tryHandoffPlan(plan, remembered, generation);
@@ -7233,6 +7249,7 @@ export class ProxyManagerImpl implements IProxyManager {
       comparisonPending.clear();
     };
     const current = (): boolean => comparing && this.routeCurrent(generation, epoch, netId) &&
+      NetworkWatcher.queryCurrentEnvironment().networkKey === networkKey &&
       this.networkObservationSettled;
     const names: Array<string> = this.autoSwitchEnabled ? this.raceOrder(plan.candidates, remembered, true) : [remembered];
     const comparison: Promise<Array<RouteSample>> = compareProbeWindow(names, STARTUP_PROBE_CONCURRENCY,
@@ -7275,6 +7292,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.stickyHealth.recordProbe(selected, measured > 0 ? measured : STICKY_PROBE_OFFLINE);
     if (measured > 0) { this.recordMeasuredDelay(selected, measured); }
     this.updateActiveSnapshot(selected, measured);
+    this.rememberedVerifiedNetworkKey = NetworkWatcher.queryCurrentEnvironment().networkKey;
     this.clearSelectionErrors();
     this.stickyTargetGroup = plan.targetGroup;
     this.lastBootSlot0Hit = selected === remembered;
@@ -7402,6 +7420,7 @@ export class ProxyManagerImpl implements IProxyManager {
         this.recordMeasuredDelay(selected, measured);
       }
       this.updateActiveSnapshot(selected, measured);
+      this.rememberedVerifiedNetworkKey = key;
       this.clearSelectionErrors();
       this.stickyTargetGroup = plan.targetGroup;
       this.lastBootSlot0Hit = selected === primary;
@@ -8176,7 +8195,8 @@ export class ProxyManagerImpl implements IProxyManager {
     targetSuccesses: number = fastBootRaceConfig(initial, this.mode === ProxyMode.CHAINED).targetSuccesses,
     graceAfterFirstMs: number = fastBootRaceConfig(initial, this.mode === ProxyMode.CHAINED).graceAfterFirstMs,
     firstWaveSize: number = fastBootRaceConfig(initial, this.mode === ProxyMode.CHAINED).firstWaveSize,
-    totalBudgetMs: number = initial ? STARTUP_TOTAL_BUDGET_MS : MANUAL_TOTAL_BUDGET_MS): Promise<boolean> {
+    totalBudgetMs: number = initial ? STARTUP_TOTAL_BUDGET_MS : MANUAL_TOTAL_BUDGET_MS,
+    rememberedRaceNode: string = ''): Promise<boolean> {
     const operationStartedAt: number = Date.now();
     const wallBudget: number = initial && this.bootVerificationDeadlineAt > 0
       ? Math.min(totalBudgetMs, Math.max(0, this.bootVerificationDeadlineAt - operationStartedAt)) : totalBudgetMs;
@@ -8200,7 +8220,9 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     const epoch: number = this.networkHandoffEpoch;
     const id: number = NetworkWatcher.currentNetId();
+    const networkKey: string = NetworkWatcher.queryCurrentEnvironment().networkKey;
     const current = (): boolean => this.routeCurrent(generation, epoch, id) &&
+      NetworkWatcher.queryCurrentEnvironment().networkKey === networkKey &&
       shouldCommitAutoSelection(initial, manualRevision, this.manualSelectionRevision) && (initial || !this.busy);
     this.autoSelecting = true;
     try {
@@ -8280,7 +8302,18 @@ export class ProxyManagerImpl implements IProxyManager {
       let bestDelay: number = preferredDelay;
       let probed: number = 1;
       if (!validLatency(preferredDelay)) {
-        const allOrdered: Array<string> = this.raceOrder(plan.candidates, active, initial);
+        const raceOrdered: Array<string> = this.raceOrder(plan.candidates, active, initial);
+        let handoffRememberedNode: string = initial && this.snapshot.networkTransitionPending === true &&
+          rememberedRaceNode.length > 0
+          ? resolveLastGoodInPool(rememberedRaceNode, plan.candidates) : '';
+        if (handoffRememberedNode.length === 0 && initial && this.snapshot.networkTransitionPending === true) {
+          handoffRememberedNode = resolveLastGoodInPool(this.stickyHealth.getLastGoodNode(), plan.candidates);
+        }
+        const rememberedEligible: boolean = handoffRememberedNode.length > 0;
+        const withRemembered: Array<string> = rememberedEligible && raceOrdered.indexOf(handoffRememberedNode) < 0
+          ? [handoffRememberedNode].concat(raceOrdered) : raceOrdered;
+        const allOrdered: Array<string> = initial && this.snapshot.networkTransitionPending === true
+          ? frontLoadAutoSelectCandidate(withRemembered, handoffRememberedNode) : raceOrdered;
         const order: Array<string> = frontLoadAutoSelectCandidate(allOrdered, preferredName);
         const incumbent: string = order.indexOf(active) >= 0 ? active : '';
         if (active.length > 0 && incumbent.length === 0 && this.snapshot.verifiedExitReady) { return false; }
@@ -8316,11 +8349,14 @@ export class ProxyManagerImpl implements IProxyManager {
           const phaseBudget: number = url === PRIMARY_PROBE_URL
             ? Math.max(0, remainingWall - AUTO_SELECT_FALLBACK_RESERVE_MS) : remainingWall;
           if (phaseBudget <= 0) { continue; }
+          const parallelHandoffRace: boolean = initial && this.snapshot.networkTransitionPending === true &&
+            handoffRememberedNode.length > 0;
+          const comparisonDeadline: number = parallelHandoffRace ? Date.now() + phaseBudget : 0;
           const rows: Array<RouteSample> = fastPath ? await this.fastScreen(targets, url,
             Math.min(end, Date.now() + phaseBudget, Date.now() + (this.mode === ProxyMode.CHAINED ? 2200 : 1200)), current) :
             await compareProbeWindow(targets, workers, phaseBudget,
             initial ? Math.max(graceAfterFirstMs, PIPELINED_BG_VERIFY_HEADSTART_MS) : graceAfterFirstMs,
-            incumbent, probe, current);
+            incumbent, probe, current, comparisonDeadline);
           if (!current()) { return false; }
           probed += rows.length;
           shortlistRows = rows;
@@ -8391,6 +8427,7 @@ export class ProxyManagerImpl implements IProxyManager {
         this.bumpPipelinedRouteSwitchTick();
       }
       this.updateActiveSnapshot(bestName, bestDelay);
+      this.rememberedVerifiedNetworkKey = networkKey;
       const frontName: string = this.snapshot.attribution.activeFrontName;
       this.logInfo('auto-select ' + (initial ? 'startup' : 'manual') + ' picked ' +
         bestName + ' (' + bestDelay.toString() + 'ms, ' +
