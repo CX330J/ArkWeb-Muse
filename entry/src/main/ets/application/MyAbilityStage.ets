@@ -85,6 +85,9 @@ export default class MyAbilityStage extends AbilityStage {
     } catch (err) {
       // Non-UI harnesses have no AppStorage; the coordinator falls back.
     }
+    // Set Mihomo's safe directory and start the native load before the
+    // asynchronous preference/vault initialization. loadAsync is single-flight.
+    this.preloadProxyCore();
     this.initializeCoreServices();
     this.disableAutomaticPreconnect();
     this.warmUpWebEngine();
@@ -105,9 +108,8 @@ export default class MyAbilityStage extends AbilityStage {
   private initializeCoreServices(): void {
     try {
       CoreServices.init(this.context).then((): void => {
-        // Iter 35C: only AFTER the async init resolved does the core pre-load
-        // run — the `.then` callback executes on a later microtask, so
-        // AbilityStage.onCreate() and the first frame are never blocked.
+        // Idempotent single-flight fallback if early preload could not start
+        // or the core became unavailable while services initialized.
         this.preloadProxyCore();
       }).catch((err: BusinessError) => {
         appLogger.errorObject(TAG, 'CoreServices.init failed: ' + err.message, err);
