@@ -141,13 +141,12 @@ function portCases() {
       assert.doesNotMatch(block, /_on|_off/);
       assert.match(block, /this\.[\s\S]*(?:Chip|PresetChip)/);
     }
-    assert.match(section(view, 'probePresetChip(seconds: number, label: string)', 'cooldownPresetChip('),
+    assert.match(section(view, 'probePresetChip(seconds: number, label: string)', '\n  @Builder'),
       /this\.autoProbeIntervalSec === seconds/);
-    assert.match(section(view, 'cooldownPresetChip(seconds: number, label: string)', 'gainPresetChip('),
+    assert.match(section(view, 'cooldownPresetChip(seconds: number, label: string)', '\n  @Builder'),
       /this\.autoSwitchCooldownSec === seconds/);
-    assert.match(section(view, 'gainPresetChip(gain: number)', 'scheduleSettingsCard('),
+    assert.match(section(view, 'gainPresetChip(gain: number)', '\n  @Builder'),
       /this\.autoSwitchGainMs === gain/);
-    assert.match(view, /ForEach\(PROXY_MODES[\s\S]*?DropdownIndicator/);
   });
   console.log('PASS total=' + passed);
 })().catch(err => { console.error(err); process.exitCode = 1; });

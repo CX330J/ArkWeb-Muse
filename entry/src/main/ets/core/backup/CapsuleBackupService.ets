@@ -8,8 +8,8 @@ import { CoreServices } from '../CoreServices';
 import { HUKS_PAYLOAD_PREFIX } from '../security/HuksVault';
 import { PREFS_FILE_NAME } from '../storage/PreferencesStore';
 import { ChainAdvancedConfig } from '../../contracts/ProxyContracts';
-import { AutoScheduleSnapshot, KEY_AUTO_SCHEDULE, readAutoSchedule, DEFAULT_AUTO_GAIN_MS } from '../../proxy/core/ProxySettings';
-import { ListenerPorts, resolveListenerPorts } from '../../proxy/core/ProxySettings';
+import { AutoScheduleSnapshot, KEY_AUTO_SCHEDULE, readAutoSchedule, DEFAULT_AUTO_GAIN_MS,
+  ListenerPorts, resolveListenerPorts } from '../../proxy/core/ProxySettings';
 import { KEY_ACTIVE_ID, KEY_REGISTRY, SUB_DIR, redactUrlSecrets } from '../../proxy/subscription/Subscriptions';
 import {
   CAPSULE_FIELDS, CAPSULE_FORMAT, CAPSULE_VERSION, LEGACY_PLAINTEXT_CAPSULE_VERSION, ENCRYPTED_CAPSULE_VERSION,
