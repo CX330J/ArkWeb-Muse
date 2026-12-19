@@ -34,6 +34,7 @@ const settings = compile(read('proxy/core/ProxySettings'), {}, {
 });
 const defaults = { mixedPort: constants.DEFAULT_MIXED_PORT, controllerPort: constants.DEFAULT_CONTROLLER_PORT };
 const service = read('core/backup/CapsuleBackupService');
+const view = fs.readFileSync(path.resolve(__dirname, '../entry/src/main/ets/ui/proxy/ProxyTabView.ets'), 'utf8');
 let passed = 0;
 async function test(name, body) { await body(); passed++; console.log('PASS ' + name); }
 
@@ -128,6 +129,25 @@ function portCases() {
       assert.deepEqual(JSON.parse(setting.value).landing, { passwordEncrypted: 'converted-password-fixture',
         uuidOrSecretEncrypted: 'converted-uuid-fixture', server: 'fixture.invalid' });
     }
+  });
+  await test('preset chip ForEach keys remain stable as selection state changes', () => {
+    const gain = section(view, 'ForEach(SWITCH_GAIN_PRESETS', '\n            }');
+    const probe = section(view, 'ForEach(PROBE_INTERVAL_PRESETS', '\n            }');
+    const cooldown = section(view, 'ForEach(SWITCH_COOLDOWN_PRESETS', '\n            }');
+    assert.match(gain, /\(gain: number\) => 'g_' \+ gain\.toString\(\)\)/);
+    assert.match(probe, /\(seconds: number\) => 'p_' \+ seconds\.toString\(\)\)/);
+    assert.match(cooldown, /\(seconds: number\) => 'c_' \+ seconds\.toString\(\)\)/);
+    for (const block of [gain, probe, cooldown]) {
+      assert.doesNotMatch(block, /_on|_off/);
+      assert.match(block, /this\.[\s\S]*(?:Chip|PresetChip)/);
+    }
+    assert.match(section(view, 'probePresetChip(seconds: number, label: string)', 'cooldownPresetChip('),
+      /this\.autoProbeIntervalSec === seconds/);
+    assert.match(section(view, 'cooldownPresetChip(seconds: number, label: string)', 'gainPresetChip('),
+      /this\.autoSwitchCooldownSec === seconds/);
+    assert.match(section(view, 'gainPresetChip(gain: number)', 'scheduleSettingsCard('),
+      /this\.autoSwitchGainMs === gain/);
+    assert.match(view, /ForEach\(PROXY_MODES[\s\S]*?DropdownIndicator/);
   });
   console.log('PASS total=' + passed);
 })().catch(err => { console.error(err); process.exitCode = 1; });

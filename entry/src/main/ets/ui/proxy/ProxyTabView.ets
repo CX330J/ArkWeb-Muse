@@ -773,7 +773,7 @@ export struct ProxyTabView {
             Row({ space: SPACE_XS }) {
               ForEach(SWITCH_GAIN_PRESETS, (gain: number) => {
                 this.gainPresetChip(gain)
-              }, (gain: number) => 'g_' + gain.toString() + (this.autoSwitchGainMs === gain ? '_on' : '_off'))
+              }, (gain: number) => 'g_' + gain.toString())
             }
             .width('100%')
           }
@@ -789,8 +789,7 @@ export struct ProxyTabView {
             Row({ space: SPACE_XS }) {
               ForEach(PROBE_INTERVAL_PRESETS, (seconds: number) => {
                 this.probePresetChip(seconds, autoSchedulePresetLabel(seconds))
-              }, (seconds: number) => 'p_' + seconds.toString()
-                + (this.autoProbeIntervalSec === seconds ? '_on' : '_off'))
+              }, (seconds: number) => 'p_' + seconds.toString())
             }
             .width('100%')
           }
@@ -806,8 +805,7 @@ export struct ProxyTabView {
             Row({ space: SPACE_XS }) {
               ForEach(SWITCH_COOLDOWN_PRESETS, (seconds: number) => {
                 this.cooldownPresetChip(seconds, autoSchedulePresetLabel(seconds))
-              }, (seconds: number) => 'c_' + seconds.toString()
-                + (this.autoSwitchCooldownSec === seconds ? '_on' : '_off'))
+              }, (seconds: number) => 'c_' + seconds.toString())
             }
             .width('100%')
           }
