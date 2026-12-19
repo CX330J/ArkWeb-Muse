@@ -323,8 +323,81 @@ function cellular() {
     flush();
     await manager.networkEvaluationTail;
     assert.equal(manager.state, ProxyRuntimeState.ERROR);
-    assert.equal(manager.snapshot.networkTransitionPending, false);
+    assert.equal(manager.snapshot.networkTransitionPending, true,
+      'a transient first proof keeps the handoff pending for its single delayed retry');
     assert.equal(lastNativeRoute, -1);
+    manager.stopNetworkWatcher();
+  });
+  await test('transient RUNNING handoff proof retries once while egress stays blocked', async () => {
+    const manager = await managerFixture();
+    let proofs = 0;
+    manager.verifyAndSelectInitialExit = async () => ++proofs === 2;
+    cellular();
+    flush();
+    await manager.networkEvaluationTail;
+    assert.equal(proofs, 1);
+    assert.equal(manager.snapshot.networkTransitionPending, true);
+    assert.equal(manager.state, ProxyRuntimeState.ERROR);
+    assert.equal(WebEgressGate.isOpen(), false);
+    const retry = [...timers.entries()].find(([, timer]) => timer.delay === 500);
+    assert.ok(retry, 'one delayed retry is armed');
+    timers.delete(retry[0]);
+    retry[1].callback();
+    await manager.networkEvaluationTail;
+    assert.equal(proofs, 2);
+    assert.equal(manager.snapshot.networkTransitionPending, false);
+    assert.equal(manager.snapshot.verifiedExitReady, true);
+    assert.equal(WebEgressGate.isOpen(), false, 'gate remains closed until the route publisher opens it');
+    assert.equal([...timers.values()].some(timer => timer.delay === 500), false,
+      'a successful second proof cannot arm a retry storm');
+    manager.stopNetworkWatcher();
+  });
+  await test('a failed delayed handoff proof terminates without scheduling another retry', async () => {
+    const manager = await managerFixture();
+    let proofs = 0;
+    manager.verifyAndSelectInitialExit = async () => { proofs++; return false; };
+    cellular();
+    flush();
+    await manager.networkEvaluationTail;
+    const retry = [...timers.entries()].find(([, timer]) => timer.delay === 500);
+    assert.ok(retry, 'first transient failure schedules one delayed proof');
+    timers.delete(retry[0]);
+    retry[1].callback();
+    await manager.networkEvaluationTail;
+    assert.equal(proofs, 2, 'the initial proof and one delayed proof ran');
+    assert.equal(manager.state, ProxyRuntimeState.ERROR);
+    assert.equal(manager.snapshot.networkTransitionPending, false,
+      'a failed retry is terminal and clears its pending handoff state');
+    assert.equal(WebEgressGate.isOpen(), false, 'terminal retry failure remains fail-closed');
+    assert.equal([...timers.values()].some(timer => timer.delay === 500), false,
+      'the terminal failure cannot arm another retry');
+    manager.stopNetworkWatcher();
+  });
+  await test('retry defers behind a busy lifecycle and the drain resumes handoff proof', async () => {
+    const manager = await managerFixture();
+    let proofs = 0;
+    manager.verifyAndSelectInitialExit = async () => ++proofs > 1;
+    cellular();
+    flush();
+    await manager.networkEvaluationTail;
+    const retry = [...timers.entries()].find(([, timer]) => timer.delay === 500);
+    assert.ok(retry, 'transient first proof schedules the bounded retry');
+    manager.routeWriting = true;
+    timers.delete(retry[0]);
+    retry[1].callback();
+    await manager.networkEvaluationTail;
+    assert.equal(proofs, 1, 'busy lifecycle prevents overlapping verification');
+    assert.equal(manager.snapshot.networkTransitionPending, true,
+      'busy retry keeps the handoff barrier armed');
+    assert.equal(manager.pendingAutomationEval, true, 'busy retry asks lifecycle drain to resume policy');
+    assert.equal(WebEgressGate.isOpen(), false);
+    manager.routeWriting = false;
+    manager.drainPendingLifecycleWork();
+    await ticks();
+    await manager.networkEvaluationTail;
+    assert.equal(proofs, 2, 'lifecycle drain resumes the handoff proof');
+    assert.equal(manager.snapshot.networkTransitionPending, false);
+    assert.equal(WebEgressGate.isOpen(), false, 'the native gate remains closed pending route publication');
     manager.stopNetworkWatcher();
   });
   await test('late successful verification cannot reopen a newer transition', async () => {

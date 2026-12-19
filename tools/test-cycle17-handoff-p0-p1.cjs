@@ -46,6 +46,13 @@ function runTimer(delay) {
   entry[1].callback();
 }
 
+function runTimerId(id) {
+  const timer = timers.get(id);
+  assert.ok(timer, 'expected timer id ' + id);
+  timers.delete(id);
+  timer.callback();
+}
+
 async function readyGate() {
   await WebEgressGate.initialize();
   WebEgressGate.block();
@@ -96,6 +103,10 @@ test('terminal verification failure releases manual selection and hot reload aft
   callbacks.netAvailable({ netId: 2 });
   const blockedBefore = counts().hardBlocks;
   runTimer(80);
+  await manager.networkEvaluationTail;
+  assert.equal(manager.snapshot.networkTransitionPending, true,
+    'transient first proof retains the blocked handoff while one retry is pending');
+  runTimerId(manager.handoffRetryTimer);
   await manager.networkEvaluationTail;
   assertFailed(manager, /验证失败/);
   assert.notEqual(manager.snapshot.approvedDirectNetworkId, 2);
@@ -281,6 +292,10 @@ test('a stale proof cannot finish a newer same-ID transition or release its paus
   runTimer(80);
   manager.verifyAndSelectInitialExit = async () => false;
   finish(true);
+  await manager.networkEvaluationTail;
+  assert.equal(manager.snapshot.networkTransitionPending, true,
+    'failed proof leaves the current barrier armed while the single retry waits');
+  runTimerId(manager.handoffRetryTimer);
   await manager.networkEvaluationTail;
   assertFailed(manager, /验证失败/);
   manager.stopNetworkWatcher();

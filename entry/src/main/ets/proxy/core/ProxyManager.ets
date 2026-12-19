@@ -593,6 +593,10 @@ export const PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS: number = 2200;
 // On a bearer change the first real web proof owns the link. A still-pending
 // proof gets a bounded parallel reserve, never a second concurrent group write.
 const HANDOFF_RESERVE_DELAY_MS: number = 250;
+// A transient first proof can race default-route installation. Allow one
+// delayed proof while the egress gate remains closed; a second failure is
+// terminal for this network epoch.
+const HANDOFF_SETTLE_MS: number = 500;
 // Several apps can be listening to the same bearer. Keep a full proof in
 // each but let the visible one have priority over speculative measurements.
 const HIDDEN_HANDOFF_RESERVE_DELAY_MS: number = 1000;
@@ -2371,6 +2375,8 @@ export class ProxyManagerImpl implements IProxyManager {
   private manualOverrideObservation: number = -1;
   private watcherStarted: boolean = false;
   private watcherGeneration: number = 0;
+  private handoffRetryTimer: number = -1;
+  private handoffRetryEpoch: number = -1;
 
   // ---- sticky health (OpenWrt v3.1 mobile port) ----
   /** Dual-URL probing, 3-round anti-flap, cooldown/quarantine, diversity. */
@@ -2684,6 +2690,10 @@ export class ProxyManagerImpl implements IProxyManager {
 
   stopNetworkWatcher(): void {
     this.cancelNetworkProbes();
+    if (this.handoffRetryTimer !== -1) {
+      clearTimeout(this.handoffRetryTimer);
+      this.handoffRetryTimer = -1;
+    }
     // A manual stop can release the UI barrier before a queued watcher
     // evaluation starts. Neither that callback nor an older proof may reopen.
     if (this.watcherStarted || this.snapshot.networkTransitionPending || this.pendingNetworkEvaluation !== null) {
@@ -5152,6 +5162,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const results: Map<string, number> = new Map<string, number>();
     const waiting: Map<string, Array<(delay: number) => void>> = new Map<string, Array<(delay: number) => void>>();
     let scan: Promise<Array<ScheduledProbeResult>> | null = null;
+    const roundOwner: Set<() => void> = new Set<() => void>();
     const deliver = (rows: Array<ScheduledProbeResult>): void => {
       for (const row of rows) {
         results.set(row.name, row.delay);
@@ -5160,7 +5171,7 @@ export class ProxyManagerImpl implements IProxyManager {
         listeners?.forEach((resolve: (delay: number) => void): void => resolve(row.delay));
       }
     };
-    const cancelScan = (): void => this.probeScheduler.cancelPriority(ProbePriority.MANUAL_BATCH);
+    const cancelScan = (): void => this.probeScheduler.cancelRoundOwner(roundOwner);
     const measure = (name: string): Promise<number> => {
       if (!current()) { return Promise.resolve(STICKY_PROBE_OFFLINE); }
       const ready: number | undefined = results.get(name);
@@ -5180,13 +5191,13 @@ export class ProxyManagerImpl implements IProxyManager {
           deadlineAt: Date.now() + Math.ceil(remaining.length / width) * roundBudget,
           probeTimeoutMs: roundBudget, current: current,
           probe: (node: string, _url: string, _budget: number, owned: Set<() => void>): Promise<number> =>
-            measureNode(node, owned), publish: deliver
+            measureNode(node, owned), publish: deliver, owner: roundOwner
         };
         pending?.add(cancelScan);
         scan = this.probeScheduler.runRound(remaining, options);
         scan.then(deliver).finally((): void => {
           pending?.delete(cancelScan);
-          const busyDeferred: boolean = this.probeScheduler.wasBusyRoundDeferred();
+          const busyDeferred: boolean = scan !== null && this.probeScheduler.wasBusyRoundDeferred(scan);
           waiting.forEach((listeners: Array<(delay: number) => void>): void =>
             listeners.forEach((resolve: (delay: number) => void): void =>
               resolve(busyDeferred ? -1 : STICKY_PROBE_OFFLINE)));
@@ -5978,7 +5989,8 @@ export class ProxyManagerImpl implements IProxyManager {
     return this.probeScheduler.run(key, generation, epoch,
       (expectedGeneration: number, expectedEpoch: number): boolean =>
         expectedGeneration === this.lifecycleGeneration && expectedEpoch === this.networkHandoffEpoch,
-      (): Promise<number> => this.performProbeDelay(nodeName, probeUrl, timeoutMs, cacheResult, pending), pending);
+      (sharedPending?: Set<() => void>): Promise<number> =>
+        this.performProbeDelay(nodeName, probeUrl, timeoutMs, cacheResult, sharedPending), pending);
   }
 
   private async performProbeDelay(nodeName: string, probeUrl: string, timeoutMs?: number,
@@ -9492,7 +9504,18 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private scheduleValidatedPoolSave(): void {
-    if (this.poolTasksStopped || this.poolPersistTimer >= 0) { return; }
+    if (this.poolTasksStopped) { return; }
+    if (!this.appForeground) {
+      // Background wakeups already own a short execution window; persist now
+      // instead of arming a debounce timer that wakes the process again.
+      if (this.poolPersistTimer >= 0) {
+        clearTimeout(this.poolPersistTimer);
+        this.poolPersistTimer = -1;
+      }
+      this.persistValidatedPool();
+      return;
+    }
+    if (this.poolPersistTimer >= 0) { return; }
     this.poolPersistTimer = setTimeout((): void => {
       this.poolPersistTimer = -1;
       this.persistValidatedPool();
@@ -9643,7 +9666,12 @@ export class ProxyManagerImpl implements IProxyManager {
     // Reuse the transport pause, but invalidate proofs from a previously
     // settled observation even if the OS reuses its network ID and SSID.
     if (!pending || this.networkObservationSettled) {
+      if (this.handoffRetryTimer !== -1) {
+        clearTimeout(this.handoffRetryTimer);
+        this.handoffRetryTimer = -1;
+      }
       this.networkHandoffEpoch++;
+      this.handoffRetryEpoch = -1;
       this.rearmStickyHeartbeatAfterEpochChange();
       this.cancelNetworkProbes();
       this.measuredDelays.clear();
@@ -9818,6 +9846,7 @@ export class ProxyManagerImpl implements IProxyManager {
       (this.snapshot.verifiedExitReady !== true || this.verifiedNetworkEpoch !== epoch)) {
       this.busy = true;
       const generation: number = this.lifecycleGeneration;
+      const started: number = Date.now();
       let verified: boolean = false;
       try {
         verified = await this.verifyAndSelectInitialExit(generation);
@@ -9832,7 +9861,11 @@ export class ProxyManagerImpl implements IProxyManager {
         return decision;
       }
       if (!verified) {
-        this.fail('新网络的代理出口验证失败，已保持阻断');
+        if (Date.now() - started < HANDOFF_SETTLE_MS && this.watcherStarted) {
+          this.scheduleHandoffRetry(generation, epoch, networkId, env.networkKey);
+        } else {
+          this.fail('新网络的代理出口验证失败，已保持阻断');
+        }
         return decision;
       }
       this.snapshot.verifiedExitReady = true;
@@ -9847,6 +9880,82 @@ export class ProxyManagerImpl implements IProxyManager {
     this.logInfo('handoff approved epoch=' + epoch.toString()
       + ' verified=' + (this.snapshot.verifiedExitReady === true ? '1' : '0'));
     return decision;
+  }
+
+  private scheduleHandoffRetry(generation: number, epoch: number, networkId: number, key: string): void {
+    // Exactly one retry belongs to this handoff epoch. Keep the transition
+    // pending and the native egress gate blocked while waiting.
+    if (this.handoffRetryTimer !== -1 || this.handoffRetryEpoch === epoch || this.poolTasksStopped ||
+      generation !== this.lifecycleGeneration || epoch !== this.networkHandoffEpoch ||
+      !this.snapshot.networkTransitionPending || !this.networkObservationSettled) { return; }
+    this.handoffRetryEpoch = epoch;
+    this.blockEgress();
+    this.snapshot.networkTransitionPending = true;
+    this.snapshot.verifiedExitReady = false;
+    this.lastError = '新网络的代理出口验证失败，已保持阻断';
+    this.snapshot.lastError = this.lastError;
+    this.publish(ProxyRuntimeState.ERROR);
+    const timer: number = setTimeout((): void => {
+      this.networkEvaluationTail = this.networkEvaluationTail.then(async (): Promise<void> => {
+        if (timer !== this.handoffRetryTimer || epoch !== this.networkHandoffEpoch) { return; }
+        this.handoffRetryTimer = -1;
+        const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+        if (!this.sameNetwork(epoch, networkId, key) || generation !== this.lifecycleGeneration ||
+          this.poolTasksStopped || this.state !== ProxyRuntimeState.ERROR ||
+          !this.snapshot.networkTransitionPending || !this.networkObservationSettled) {
+          return;
+        }
+        if (this.isKernelLifecycleBusy()) {
+          this.state = ProxyRuntimeState.RUNNING;
+          this.snapshot.networkTransitionPending = true;
+          this.snapshot.verifiedExitReady = false;
+          this.pendingAutomationEval = true;
+          this.lastError = '网络切换后的出口重试遇到代理操作占用，已保持阻断';
+          this.snapshot.lastError = this.lastError;
+          this.blockEgress();
+          this.publish(ProxyRuntimeState.RUNNING);
+          this.schedulePendingLifecycleDrain();
+          return;
+        }
+        // The state is only made RUNNING for the internal proof. The gate is
+        // still held by networkTransitionPending until approveNetwork().
+        this.state = ProxyRuntimeState.RUNNING;
+        this.busy = true;
+        let verified: boolean = false;
+        let verificationError: Object | null = null;
+        try {
+          verified = await this.verifyAndSelectInitialExit(generation);
+        } catch (err) {
+          verificationError = err as Object;
+        } finally {
+          this.busy = false;
+          this.schedulePendingLifecycleDrain();
+        }
+        if (verificationError !== null) {
+          if (generation === this.lifecycleGeneration && this.sameNetwork(epoch, networkId, env.networkKey)) {
+            this.fail(this.errText(verificationError));
+          }
+          return;
+        }
+        if (generation !== this.lifecycleGeneration || !this.sameNetwork(epoch, networkId, env.networkKey) ||
+          !this.networkObservationSettled || !this.snapshot.networkTransitionPending ||
+          this.state !== ProxyRuntimeState.RUNNING || !verified) {
+          if (generation === this.lifecycleGeneration && epoch === this.networkHandoffEpoch &&
+            this.snapshot.networkTransitionPending) {
+            this.fail('新网络的代理出口验证失败，已保持阻断');
+          }
+          return;
+        }
+        this.snapshot.verifiedExitReady = true;
+        this.verifiedNetworkEpoch = epoch;
+        this.approveNetwork(networkId, key);
+      }).catch((): void => {
+        if (epoch === this.networkHandoffEpoch && !this.poolTasksStopped) {
+          this.fail('新网络的代理出口验证失败，已保持阻断');
+        }
+      });
+    }, HANDOFF_SETTLE_MS);
+    this.handoffRetryTimer = timer;
   }
 
   private approveNetwork(networkId: number, key: string): void {

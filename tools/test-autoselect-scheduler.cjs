@@ -32,12 +32,16 @@ function options(s,{chain=false,priority=ProbePriority.AUTO_SELECT,duration=90,d
  const key=s.probeKey('A','url',epoch);
  const a=s.run(key,1,epoch,(g,e)=>e===epoch,operation);
  const b=s.run(key,1,epoch,(g,e)=>e===epoch,operation);
- assert.equal(a,b);assert.equal(calls,1);epoch++;release(30);assert.equal(await a,-2);assert.equal(s.pendingCount(),0);count++;
+  assert.notEqual(a,b,'joined callers receive independent waiter promises');assert.equal(calls,1);epoch++;release(30);
+  assert.deepEqual(await Promise.all([a,b]),[-2,-2]);assert.equal(s.pendingCount(),0);count++;
  const names=Array.from({length:197},(_,i)=>'node'+i);
  for(const [chain,width] of [[false,8],[false,10],[false,12],[true,4]]){
   const start=now,updates=[];const o=options(s,{chain,publish:rows=>updates.push([now,rows.length])});
   const run=s.runRound([...names,names[0]],o);
-  assert.equal(s.runRound([...names,names[0]],o),run,'same scan single flight');
+  const callsBeforeJoin=o.stats().calls;
+  const joined=s.runRound([...names,names[0]],o);
+  assert.notEqual(joined,run,'joined scans receive caller-scoped result promises');
+  assert.equal(o.stats().calls,callsBeforeJoin,'joining does not duplicate probe work');
   await advance(7500);const rows=await run;
   assert.equal(rows.length,197);assert.equal(new Set(rows.map(r=>r.name)).size,197);assert.equal(o.stats().peak,width);
   assert.equal(updates[0][0]-start,90,'first success is immediate');

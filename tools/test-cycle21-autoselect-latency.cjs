@@ -319,6 +319,15 @@ async function fixture(delays, active, chained = false) {
     assert.ok(await m.runAutoSelectInternal(true, m.lifecycleGeneration));
     assert.ok(['JP','US'].includes(m.snapshot.activeNode));
   });
+  await test('autoSelectOnStart=false fails closed when no remembered route can be verified', async () => {
+    const { m, writes, probes } = await fixture({ JP: 120, US: 60 }, '');
+    m.settings = { getCached: () => ({ autoSelectOnStart: false }) };
+    m.preferredBootPlainNode = () => '';
+    m.resolveFixedBootNode = () => '';
+    assert.equal(await m.runAutoSelectInternal(true, m.lifecycleGeneration), false);
+    assert.deepEqual(writes, [], 'startup cannot fall back to an arbitrary node');
+    assert.deepEqual(probes, [], 'startup does not probe routes when the fixed route is absent');
+  });
   await test('remembered boot compares controller delays and never publishes the web proof as latency', async () => {
     const { m } = await fixture({ JP: 450, US: 60 }, '');
     m.stickyHealth.getLastGoodNode = () => 'JP';

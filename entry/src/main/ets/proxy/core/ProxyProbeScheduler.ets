@@ -17,6 +17,7 @@ export interface ProbeRoundOptions {
   current: () => boolean;
   probe: (node: string, url: string, budgetMs: number, pending: Set<() => void>) => Promise<number>;
   publish?: (rows: Array<ScheduledProbeResult>) => void;
+  owner?: Set<() => void>;
 }
 
 export interface ScheduledProbeResult {
@@ -37,19 +38,41 @@ class ProbeRoundState {
   publishTimer: number = -1;
   firstSuccess: boolean = false;
   release: (() => void) | null = null;
+  currentOwners: Map<() => boolean, number> = new Map<() => boolean, number>();
+  ownerCleanup: Set<() => void> = new Set<() => void>();
+}
+
+interface ProbeRunOwner {
+  active: boolean;
+  generation: number;
+  networkEpoch: number;
+  current: (generation: number, networkEpoch: number) => boolean;
+  pending?: Set<() => void>;
+  cancel: () => void;
+}
+
+interface ProbeRunFlight {
+  task: Promise<number>;
+  pending: Set<() => void>;
+  owners: Set<ProbeRunOwner>;
 }
 
 /** Single-flight keyspace and bounded priority rounds; stale epochs never publish. */
 export class ProxyProbeScheduler {
   private requests: Map<string, Promise<number>> = new Map<string, Promise<number>>();
-  private requestOwners: Map<string, Set<() => void>> = new Map<string, Set<() => void>>();
+  private requestOwners: Map<string, Set<ProbeRunOwner>> = new Map<string, Set<ProbeRunOwner>>();
+  private requestFlights: Map<string, ProbeRunFlight> = new Map<string, ProbeRunFlight>();
   private cancelledBackgroundGeneration: number = 0;
   private activeRound: Promise<Array<ScheduledProbeResult>> | null = null;
+  private activeRoundState: ProbeRoundState | null = null;
   private activePriority: ProbePriority = ProbePriority.RESERVE;
   private cancelRound: (() => void) | null = null;
   private oneHopConcurrency: number = 8;
   private activeRoundKey: string = '';
-  private busyRoundDeferred: boolean = false;
+  private busyRoundDeferred: WeakSet<Promise<Array<ScheduledProbeResult>>> =
+    new WeakSet<Promise<Array<ScheduledProbeResult>>>();
+  private roundOwnerCancels: Map<Set<() => void>, Set<() => void>> =
+    new Map<Set<() => void>, Set<() => void>>();
 
   probeKey(node: string, url: string, networkEpoch: number,
     priority: ProbePriority = ProbePriority.ACTIVE, timeoutMs: number = 0): string {
@@ -60,19 +83,70 @@ export class ProxyProbeScheduler {
 
   run(key: string, generation: number, networkEpoch: number,
     current: (generation: number, networkEpoch: number) => boolean,
-    operation: () => Promise<number>, owner?: Set<() => void>): Promise<number> {
-    const scopedKey: string = generation.toString() + '|' + key;
-    const existing: Promise<number> | undefined = this.requests.get(scopedKey);
-    if (existing !== undefined) { return existing; }
-    let task: Promise<number> = Promise.resolve(-1);
-    task = operation().then((value: number): number => {
-      return current(generation, networkEpoch) ? value : -2;
-    }).catch((_err: Error): number => -1).finally((): void => {
-      if (this.requests.get(scopedKey) === task) { this.requests.delete(scopedKey); this.requestOwners.delete(scopedKey); }
+    operation: (pending?: Set<() => void>) => Promise<number>, owner?: Set<() => void>): Promise<number> {
+    const scopedKey: string = generation.toString() + '|' + networkEpoch.toString() + '|' + key;
+    let flight: ProbeRunFlight | undefined = this.requestFlights.get(scopedKey);
+    if (flight === undefined) {
+      const sharedPending: Set<() => void> = new Set<() => void>();
+      let task: Promise<number> = Promise.resolve(-1);
+      task = operation(sharedPending)
+        .then((value: number): number => value)
+        .catch((_err: Error): number => -1)
+        .finally((): void => {
+          if (this.requestFlights.get(scopedKey)?.task === task) {
+            this.requestFlights.delete(scopedKey);
+            this.requests.delete(scopedKey);
+            this.requestOwners.delete(scopedKey);
+          }
+        });
+      flight = { task: task, pending: sharedPending, owners: new Set<ProbeRunOwner>(),
+      };
+      this.requestFlights.set(scopedKey, flight);
+      this.requests.set(scopedKey, task);
+      this.requestOwners.set(scopedKey, flight.owners);
+    }
+    return this.joinProbeFlight(flight, generation, networkEpoch, current, owner);
+  }
+
+  private joinProbeFlight(flight: ProbeRunFlight, generation: number, networkEpoch: number,
+    current: (generation: number, networkEpoch: number) => boolean,
+    pending?: Set<() => void>): Promise<number> {
+    return new Promise<number>((resolve): void => {
+      let settled: boolean = false;
+      const owner: ProbeRunOwner = {
+        active: true, generation: generation, networkEpoch: networkEpoch,
+        current: current, pending: pending, cancel: (): void => {}
+      };
+      const finish = (value: number): void => {
+        if (settled) { return; }
+        settled = true;
+        owner.active = false;
+        pending?.delete(owner.cancel);
+        flight.owners.delete(owner);
+        resolve(value);
+      };
+      owner.cancel = (): void => {
+        if (!owner.active) { return; }
+        finish(-2);
+        let anotherCurrentOwner: boolean = false;
+        for (const other of flight.owners) {
+          if (other.active && other.current(other.generation, other.networkEpoch)) {
+            anotherCurrentOwner = true;
+            break;
+          }
+        }
+        if (!anotherCurrentOwner) {
+          flight.pending.forEach((cancel: () => void): void => cancel());
+          flight.pending.clear();
+        }
+      };
+      flight.owners.add(owner);
+      pending?.add(owner.cancel);
+      flight.task.then((value: number): void => {
+        if (!owner.active) { return; }
+        finish(owner.current(generation, networkEpoch) ? value : -2);
+      });
     });
-    this.requests.set(scopedKey, task);
-    if (owner !== undefined) { this.requestOwners.set(scopedKey, owner); }
-    return task;
   }
 
   cancelBackgroundReserves(): number {
@@ -90,13 +164,17 @@ export class ProxyProbeScheduler {
   }
 
   pendingCount(): number {
-    return this.requests.size;
+    return this.requestFlights.size;
   }
 
-  wasBusyRoundDeferred(): boolean {
-    const value: boolean = this.busyRoundDeferred;
-    this.busyRoundDeferred = false;
-    return value;
+  wasBusyRoundDeferred(round: Promise<Array<ScheduledProbeResult>>): boolean {
+    return this.busyRoundDeferred.delete(round);
+  }
+
+  cancelRoundOwner(owner: Set<() => void>): void {
+    const cancels: Set<() => void> | undefined = this.roundOwnerCancels.get(owner);
+    if (cancels === undefined) { return; }
+    Array.from(cancels).forEach((cancel: () => void): void => cancel());
   }
 
   /** A caller never queues an unbounded second scan behind another owner. */
@@ -106,38 +184,88 @@ export class ProxyProbeScheduler {
       options.probeTimeoutMs.toString() + '|' + (options.maxConcurrency ?? 0).toString() + '|' +
       (options.chained ? '1' : '0') + '|' + options.url + '|' + names.join('\u0000');
     if (this.activeRound !== null) {
-      if (this.activeRoundKey === key) { return this.activeRound; }
+      if (this.activeRoundKey === key) {
+        const state: ProbeRoundState | null = this.activeRoundState;
+        if (state !== null) {
+          this.addRoundOwner(state, options.current, options.owner);
+        }
+        const shared: Promise<Array<ScheduledProbeResult>> = this.activeRound;
+        return shared.then((rows: Array<ScheduledProbeResult>): Array<ScheduledProbeResult> =>
+          options.current() ? rows : []);
+      }
       if (options.priority <= this.activePriority) {
         // Preserve the historical empty-row result for callers that only
         // render completed rows, but expose the reason so a manual scan never
         // translates a preemption/busy result into controller-offline (-2).
-        this.busyRoundDeferred = true;
-        return Promise.resolve([]);
+        const deferred: Promise<Array<ScheduledProbeResult>> = Promise.resolve([]);
+        this.busyRoundDeferred.add(deferred);
+        return deferred;
       }
       this.cancelRound?.();
     }
     const state: ProbeRoundState = new ProbeRoundState();
+    this.addRoundOwner(state, options.current, options.owner);
     const unique: Array<string> = Array.from(new Set<string>(names));
     let task: Promise<Array<ScheduledProbeResult>> = Promise.resolve([]);
     task = this.executeRound(unique, options, state).finally((): void => {
-      if (this.activeRound === task) { this.activeRound = null; this.cancelRound = null; }
+      if (this.activeRound === task) {
+        this.activeRound = null;
+        this.activeRoundState = null;
+        this.cancelRound = null;
+      }
     });
     this.activeRound = task;
+    this.activeRoundState = state;
     this.activeRoundKey = key;
     this.activePriority = options.priority;
     this.cancelRound = (): void => this.closeRound(state);
-    return task;
+    return task.then((rows: Array<ScheduledProbeResult>): Array<ScheduledProbeResult> =>
+      options.current() ? rows : []);
+  }
+
+  private addRoundOwner(state: ProbeRoundState, current: () => boolean,
+    owner?: Set<() => void>): void {
+    const previous: number = state.currentOwners.get(current) ?? 0;
+    state.currentOwners.set(current, previous + 1);
+    if (owner === undefined) { return; }
+    let cancels: Set<() => void> | undefined = this.roundOwnerCancels.get(owner);
+    if (cancels === undefined) {
+      cancels = new Set<() => void>();
+      this.roundOwnerCancels.set(owner, cancels);
+    }
+    const ownedCancels: Set<() => void> = cancels;
+    let active: boolean = true;
+    let cancel: () => void = (): void => {};
+    let cleanup: () => void = (): void => {};
+    const release = (): boolean => {
+      if (!active) { return false; }
+      active = false;
+      const count: number = state.currentOwners.get(current) ?? 0;
+      if (count <= 1) { state.currentOwners.delete(current); }
+      else { state.currentOwners.set(current, count - 1); }
+      owner.delete(cancel);
+      ownedCancels.delete(cancel);
+      state.ownerCleanup.delete(cleanup);
+      if (ownedCancels.size === 0) { this.roundOwnerCancels.delete(owner); }
+      return true;
+    };
+    cancel = (): void => {
+      if (release() && !this.roundCurrent(state)) { this.closeRound(state); }
+    };
+    cleanup = (): void => { release(); };
+    ownedCancels.add(cancel);
+    state.ownerCleanup.add(cleanup);
+    owner.add(cancel);
   }
 
   private closeRound(state: ProbeRoundState, cancelled: boolean = true): void {
     state.closed = true;
     state.cancelled = state.cancelled || cancelled;
     if (state.publishTimer !== -1) { clearTimeout(state.publishTimer); state.publishTimer = -1; }
+    state.ownerCleanup.forEach((cleanup: () => void): void => cleanup());
+    state.ownerCleanup.clear();
     // Remove canceled requests before a higher-priority round starts; its probes
     // must not inherit a canceled reserve's not-yet-settled promise.
-    this.requestOwners.forEach((owner: Set<() => void>, key: string): void => {
-      if (owner === state.pending) { this.requests.delete(key); this.requestOwners.delete(key); }
-    });
     state.pending.forEach((cancel: () => void): void => cancel());
     state.pending.clear();
     state.release?.();
@@ -160,7 +288,7 @@ export class ProxyProbeScheduler {
     }
     try {
       await Promise.race([Promise.all(workers), end]);
-      if (state.cancelled || !options.current()) { return []; }
+      if (state.cancelled || !this.roundCurrent(state)) { return []; }
       const successes: number = state.rows.filter((row: ScheduledProbeResult): boolean => row.delay > 0).length;
       if (!options.chained && state.rows.length >= 8) {
         this.oneHopConcurrency = successes / state.rows.length >= 0.85
@@ -176,7 +304,7 @@ export class ProxyProbeScheduler {
 
   private async roundWorker(names: Array<string>, options: ProbeRoundOptions,
     state: ProbeRoundState): Promise<void> {
-    while (!state.closed && options.current() && state.cursor < names.length) {
+    while (!state.closed && this.roundCurrent(state) && state.cursor < names.length) {
       const left: number = options.deadlineAt - Date.now();
       if (left <= 0) { return; }
       const name: string = names[state.cursor++];
@@ -184,7 +312,7 @@ export class ProxyProbeScheduler {
       try {
         delay = await options.probe(name, options.url, Math.min(left, options.probeTimeoutMs), state.pending);
       } catch (err) { delay = -1; }
-      if (state.closed || !options.current() || Date.now() >= options.deadlineAt) { return; }
+      if (state.closed || !this.roundCurrent(state) || Date.now() >= options.deadlineAt) { return; }
       const row: ScheduledProbeResult = { name: name, delay: delay, measuredAt: Date.now(),
         url: options.url, networkEpoch: options.networkEpoch, status: 'fresh' };
       state.rows.push(row);
@@ -195,10 +323,18 @@ export class ProxyProbeScheduler {
         } else if (state.publishTimer === -1) {
           state.publishTimer = setTimeout((): void => {
             state.publishTimer = -1;
-            if (!state.closed && options.current()) { options.publish?.(state.rows.slice()); }
+            if (!state.closed && this.roundCurrent(state)) { options.publish?.(state.rows.slice()); }
           }, 120);
         }
       }
     }
+  }
+
+  private roundCurrent(state: ProbeRoundState): boolean {
+    if (state.currentOwners.size === 0) { return false; }
+    for (const current of state.currentOwners.keys()) {
+      if (current()) { return true; }
+    }
+    return false;
   }
 }

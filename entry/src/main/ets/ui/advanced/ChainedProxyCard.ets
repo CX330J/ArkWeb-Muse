@@ -268,6 +268,7 @@ export interface LandingEditorDraft {
   username: string;
   secret: string;
   sni: string;
+  tls?: boolean;
 }
 
 /** Map a parsed quick-import draft onto the editor working fields. */
@@ -279,7 +280,8 @@ export function quickDraftToEditor(draft: QuickLandingDraft): LandingEditorDraft
     portText: draft.port.toString(),
     username: draft.username,
     secret: draft.secret,
-    sni: draft.sni
+    sni: draft.sni,
+    tls: draft.tls
   };
   return editor;
 }
@@ -325,6 +327,8 @@ export struct ChainedProxyCard {
   @State editUsername: string = '';
   @State editSecret: string = '';
   @State editSni: string = '';
+  @State editTls: boolean = false;
+  @State editTlsOverride: boolean = false;
   @State editSkipCertVerify: boolean = false;
 
   // ---- transit candidate picker ------------------------------------------
@@ -550,6 +554,12 @@ export struct ChainedProxyCard {
     if (this.editSni !== config.landing.sni) {
       this.editSni = config.landing.sni;
     }
+    if (this.editTls !== (config.landing.tls === true)) {
+      this.editTls = config.landing.tls === true;
+    }
+    if (this.editTlsOverride) {
+      this.editTlsOverride = false;
+    }
     if (this.editSkipCertVerify !== config.landing.skipCertVerify) {
       this.editSkipCertVerify = config.landing.skipCertVerify;
     }
@@ -582,6 +592,9 @@ export struct ChainedProxyCard {
     // `落地出口` / `落地出口 <ip>` filler is stripped here so a saved old
     // config heals itself the next time it is saved.
     const trimmedName: string = stripLegacyLandingPrefix(this.editName);
+    const landingEndpointUnchanged: boolean = this.editProtocol === this.config.landing.protocol &&
+      this.editServer === this.config.landing.server &&
+      parsePortOr(this.editPortText, this.config.landing.port) === this.config.landing.port;
     const landing: LandingExitConfig = {
       enabled: true,
       name: trimmedName,
@@ -597,7 +610,11 @@ export struct ChainedProxyCard {
       uuidOrSecretEncrypted: this.editSecret.length > 0 ? this.editSecret
         : this.config.landing.uuidOrSecretEncrypted,
       sni: this.editSni,
-      skipCertVerify: this.editSkipCertVerify
+      skipCertVerify: this.editSkipCertVerify,
+      // A quick import can select TLS, while edits to the same endpoint keep
+      // its saved transport setting even when the pasted scheme omits TLS.
+      tls: this.editTlsOverride && (!landingEndpointUnchanged || this.editTls) ? this.editTls
+        : landingEndpointUnchanged && this.config.landing.tls === true
     };
     const next: ChainAdvancedConfig = {
       enabled: this.config.enabled,
@@ -648,6 +665,9 @@ export struct ChainedProxyCard {
     if (this.editUsername !== editor.username) this.editUsername = editor.username;
     if (this.editSecret !== editor.secret) this.editSecret = editor.secret;
     if (this.editSni !== editor.sni) this.editSni = editor.sni;
+    const tlsOverridden: boolean = editor.tls !== undefined;
+    if (this.editTlsOverride !== tlsOverridden) this.editTlsOverride = tlsOverridden;
+    if (editor.tls !== undefined && this.editTls !== editor.tls) this.editTls = editor.tls;
     // From this instant the editor owns the credential fields: a stale async
     // config echo must not re-sync and blank them.
     if (!this.landingUserEdited) {

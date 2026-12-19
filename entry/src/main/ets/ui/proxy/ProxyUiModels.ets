@@ -93,6 +93,7 @@ export interface QuickLandingDraft {
   username: string;
   secret: string;
   sni: string;
+  tls?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -666,7 +667,8 @@ export function parseQuickLandingPreview(raw: string): QuickLandingDraft | null 
     port: parsed.port,
     username: parsed.username,
     secret: parsed.password,
-    sni: ''
+    sni: '',
+    tls: parsed.tls
   };
   return draft;
 }
