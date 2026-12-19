@@ -54,6 +54,7 @@ function coordinator(m) {
   const Coordinator = new Function(...Object.keys(bindings), js + '\nreturn Coordinator;')(...Object.values(bindings));
   return Object.assign(new Coordinator(), {
     initialized: true, disposed: false, proxyManager: m, subs: m.subs, pageVisible: true,
+    proxySnapshot: m.snapshot,
     lifecycleQueue: new queue.ProxyLifecycleQueue(), refreshProxyData: noop, publish: noop,
     isKernelBusy: () => m.isBusy(), errText: () => 'fixture'
   });
@@ -133,6 +134,11 @@ process.on('beforeExit', () => {
     c.maybeAutoUpdateSubscriptions();
     await SubscriptionUpdater.inFlight;
     await turn();
+    assert.equal(puts.length, 0, 'automatic refresh leaves the verified running tunnel untouched');
+    assert.notEqual(m.subs.getActiveLoadedData().rules[0], 'DOMAIN,first.invalid,Local',
+      'fresh provider data is retained in the local subscription cache');
+    assert.equal(await m.notifyPoolChanged(), true,
+      'the normal explicit pool-change path still applies after a user action');
     assert.equal(puts.length, 1);
   });
   await test('P1-4 ignored rules produce no PUT, rejected PUT keeps the last verified digest', async () => {

@@ -2068,8 +2068,9 @@ export class AppCoordinator {
     if (context === null) {
       return;
     }
-    if (!releaseOnly && !this.pageVisible && this.downloadState.isDownloading) {
-      BackgroundKeeper.acquire(context).catch((): void => {
+    if (!releaseOnly && !this.pageVisible && this.downloadState.visible &&
+      this.downloadState.isDownloading) {
+      BackgroundKeeper.acquire(context, true, this.downloadState.percent).catch((): void => {
         CoreServices.logger.warn(TAG, 'background transfer acquisition failed');
       });
       return;
@@ -7525,6 +7526,13 @@ export class AppCoordinator {
 
   /** Kernel reload hook for SubscriptionUpdater after an active-provider refresh. */
   private async reloadKernelAfterSubscriptionUpdate(): Promise<boolean> {
+    // Automatic refreshes may replace the local node cache, but must not
+    // interrupt a verified tunnel. Explicit user actions still use the
+    // regular pool-change path and retain its restart behavior.
+    if (this.proxySnapshot.state === ProxyRuntimeState.RUNNING &&
+      this.proxySnapshot.verifiedExitReady === true) {
+      return true;
+    }
     let restarted: boolean = false;
     await this.lifecycleQueue.enqueue(PROXY_LANE_POOL, 'subscription-reload',
       async (seq: number): Promise<ProxyTransitionResult> => {

@@ -19,7 +19,9 @@ const js = ts.transpileModule(constants.join('\n') + '\nclass Coordinator {\n' +
 const noop = () => {};
 const events = new Map();
 const keeper = { active: false, starts: 0, stops: 0,
-  async acquire() { this.active = true; this.starts++; },
+  progress: [], async acquire(_context, visibleTransfer, progress) {
+    this.active = true; this.starts++; this.progress.push([visibleTransfer, progress]);
+  },
   async release() { this.active = false; this.stops++; } };
 const State = { IDLE: 'idle', RUNNING: 'running', ERROR: 'error', STARTING: 'starting' };
 const bindings = { emitter: { on: (name, fn) => events.set(name, fn) }, ProxyRuntimeState: State,
@@ -28,7 +30,7 @@ const Coordinator = new Function(...Object.keys(bindings), js + '\nreturn Coordi
 const c = Object.assign(new Coordinator(), {
   context: {}, pageVisible: true, disposed: false, notificationReadGeneration: 0,
   proxyManager: { setAppForeground: noop }, proxySnapshot: { state: State.IDLE, networkTransitionPending: false },
-  downloadState: { visible: false, isDownloading: false }, cancelDirectPrewarm: noop, stopTrafficRefresh: noop,
+  downloadState: { visible: false, percent: 0, isDownloading: false }, cancelDirectPrewarm: noop, stopTrafficRefresh: noop,
   waitForLocalReply: noop, flushPendingReplies: noop, pollLocalPushReceiver: noop, publish: noop
 });
 c.subscribeDownloadEvents();
@@ -53,10 +55,24 @@ assert.equal(keeper.active, false, 'a running proxy cannot retain a completed tr
 c.proxySnapshot.state = State.ERROR;
 c.syncBackgroundKeeper();
 assert.equal(keeper.active, false);
+c.pageVisible = false;
 send(1);
 c.proxySnapshot.state = State.IDLE;
 c.syncBackgroundKeeper();
-assert.equal(keeper.active, true, 'closing the proxy cannot interrupt an actual download');
+assert.equal(keeper.active, true, 'a visible active download can retain DATA_TRANSFER');
+c.downloadState.visible = false;
+c.downloadState.percent = 37;
+c.syncBackgroundKeeper();
+assert.equal(keeper.active, false, 'download state alone is not user-visible transfer evidence');
+send(1);
+assert.equal(keeper.active, true, 'visible active transfer reacquires DATA_TRANSFER');
+c.downloadState.isDownloading = false;
+c.syncBackgroundKeeper();
+assert.equal(keeper.active, false, 'a visible completed transfer cannot retain DATA_TRANSFER');
+send(1);
+c.downloadState.percent = 37;
+c.syncBackgroundKeeper();
+assert.deepEqual(keeper.progress.at(-1), [true, 37], 'keeper receives transfer evidence and real percent');
 send(3);
 assert.equal(keeper.active, false);
 send(1);
