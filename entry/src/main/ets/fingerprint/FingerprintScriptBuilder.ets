@@ -297,16 +297,9 @@ export function buildFingerprintDocumentStartScript(fp: MobileUsFingerprint): st
 function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): string {
   const cfg: string = escapeJsStringLiteral(JSON.stringify({
     ua: fp.userAgent,
-    brands: fp.brands,
-    fullVersionList: fp.brands,
     mobile: fp.isMobile,
     model: fp.deviceModel,
-    platform: fp.platform,
     platformVersion: fp.platformVersion,
-    architecture: '',
-    bitness: '',
-    wow64: false,
-    formFactors: ['Mobile'],
     uaFullVersion: fp.chromeFullVersion,
     maxTouchPoints: fp.maxTouchPoints,
     hardwareConcurrency: fp.hardwareConcurrency,
@@ -319,11 +312,6 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     locale: fp.locale,
     languages: fp.languages,
     seed: fp.seed,
-    canvasNoiseEnabled: fp.canvasNoiseEnabled,
-    webglNoiseEnabled: fp.webglNoiseEnabled,
-    audioNoiseEnabled: fp.audioNoiseEnabled,
-    clientRectsNoiseEnabled: fp.clientRectsNoiseEnabled,
-    webrtcProtectionEnabled: fp.webrtcProtectionEnabled,
     hideWebViewArtifacts: fp.hideWebViewArtifacts,
     webglVendor: fp.webglVendor,
     webglRenderer: fp.webglRenderer,
@@ -393,10 +381,6 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'function def(obj,prop,value){'
     + 'try{Object.defineProperty(obj,prop,{value:value,writable:true,enumerable:true,configurable:true});}'
     + 'catch(_e){try{obj[prop]=value;}catch(_e2){}}}'
-    + 'function defHidden(obj,prop,value){'
-    + 'try{Object.defineProperty(obj,prop,{value:value,writable:true,enumerable:false,configurable:true});}'
-    + 'catch(_e){try{obj[prop]=value;}catch(_e2){}}}'
-
     // ===== 2. navigator & userAgentData =====
     + 'var NAV=window.navigator;'
     + 'if(NAV){'
@@ -427,7 +411,7 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'platform:"Android",'
     + 'toJSON:function(){return{brands:BRANDS,mobile:true===CFG.mobile,platform:"Android"};}'
     + '};'
-    + 'UAD.getHighEntropyValues=function(hints){'
+    + 'UAD.getHighEntropyValues=function(){'
     + 'return Promise.resolve({'
     + 'architecture:"",bitness:"",brands:BRANDS,fullVersionList:FULL_BRANDS,'
     + 'mobile:true===CFG.mobile,model:CFG.model,platform:"Android",'
