@@ -173,18 +173,23 @@ import {
   CONTINUITY_CAPTURE_TIMEOUT_MS,
   CONTINUITY_MAX_PIXELS,
   ContinuitySnapshotScope,
+  PrewarmTarget,
   canUseContinuitySnapshot,
   BF_CACHE_DEFAULT_SIZE,
   BF_CACHE_DEFAULT_TTL_SEC,
   MUSE_PERF_LOG_PREFIX,
   NOTIFY_BRIDGE_METHOD_LIST,
   POST_GATE_PREWARM_DEFER_MS,
+  POST_GATE_PREWARM_FALLBACK_MS,
+  POST_GATE_PREWARM_TARGETS,
+  POST_GATE_REGIONAL_PREWARM_TARGETS,
   RenderAnrPolicy,
   RenderRecoveryPolicy,
   WebPerfSnapshot,
   WebPerfTracker,
   WebStartupLoadState,
   beginPostGatePrewarmEpoch,
+  claimPostGatePrewarmEpoch,
   buildAcceptLanguageHeaders,
   buildNotifyBridgePermission,
   buildProxyGateBlockedResponse,
@@ -194,8 +199,7 @@ import {
   initialStartupLoadState,
   isControllerCallable,
   isMuseOrigin,
-  prewarmMuseOrigins,
-  prewarmPostGateOrigins,
+  prewarmOrigin,
   resolveIncognitoMode,
   resolveLargestContentfulPaintMs,
   sanitizeMusePerfLine,
@@ -665,6 +669,8 @@ export struct MuseWebHost {
   @Prop @Watch('onDarkModeChanged') isDark: boolean = false;
   /** In-app host allowlist (defaults to Muse origins). */
   @Prop inAppHosts: Array<string> = DEFAULT_IN_APP_HOSTS;
+  /** Disable all speculative origin sockets in local performance bench mode. */
+  @Prop benchMode: boolean = false;
 
   // ---- Iter 39: API 26 Blankless perceived-loading (privacy-scoped) ----
   /** Master switch; false disables every Blankless SDK call for this host. */
@@ -837,6 +843,7 @@ export struct MuseWebHost {
    * open a socket after the gate closes.
    */
   private postGatePrewarmTimerId: number = -1;
+  private postGatePrewarmFallbackTimerId: number = -1;
   /**
    * Iteration 40B: gate-open epoch whose secondary-origin warm-up was already
    * ARMED. Set at schedule time (not at fire time) so FCP + `onPageEnd` firing
@@ -844,6 +851,7 @@ export struct MuseWebHost {
    * allocates a fresh epoch and re-arms normally.
    */
   private postGatePrewarmArmedEpoch: number = -1;
+  private postGatePrewarmStep: number = 0;
   /**
    * Iteration 40B: last observed `pipelinedSwitchTick`. The @Watch compares
    * against it so only a genuinely ADVANCING tick can trigger the stuck-load
@@ -1289,6 +1297,26 @@ export struct MuseWebHost {
       clearTimeout(this.postGatePrewarmTimerId);
       this.postGatePrewarmTimerId = -1;
     }
+    if (this.postGatePrewarmFallbackTimerId >= 0) {
+      clearTimeout(this.postGatePrewarmFallbackTimerId);
+      this.postGatePrewarmFallbackTimerId = -1;
+    }
+  }
+
+  /** Arm a bounded fallback only when the page reports FCP but no later LCP/end. */
+  private armPostPaintPrewarmFallback(): void {
+    const epoch: number = this.gateOpenEpoch;
+    if (this.disposed || this.benchMode || !this.proxyGateReady || !WebEgressGate.isOpen() ||
+      epoch <= 0 || this.postGatePrewarmArmedEpoch === epoch ||
+      this.postGatePrewarmFallbackTimerId >= 0) { return; }
+    const timer: number = setTimeout((): void => {
+      if (this.postGatePrewarmFallbackTimerId !== timer) { return; }
+      this.postGatePrewarmFallbackTimerId = -1;
+      if (this.disposed || this.benchMode || !this.proxyGateReady || !WebEgressGate.isOpen() ||
+        this.gateOpenEpoch !== epoch) { return; }
+      this.schedulePostPaintPrewarm();
+    }, POST_GATE_PREWARM_FALLBACK_MS);
+    this.postGatePrewarmFallbackTimerId = timer;
   }
 
   private clearInitialRetryTimer(): void {
@@ -1341,11 +1369,10 @@ export struct MuseWebHost {
    * Arm the ONE deferred POST-PAINT secondary-origin prewarm pass for the
    * current gate-open epoch (Iteration 32C timer, re-anchored in 40B).
    *
-   * Called ONLY from the first `onFirstContentfulPaint` / `onPageEnd` of the
-   * initial document: by then the primary `https://muse.ai` TLS + HTTP/2
-   * connection is established, so the lean 10-socket `prewarmPostGateOrigins`
-   * pass no longer competes with it for the freshly verified 2-hop exit (the
-   * old `loadUrl + 450 ms` arming produced the 5.8–6.9 s
+   * Called after LCP or page end fallback, followed by idle and staggered
+   * per-origin calls. Each socket is guarded independently so a gate close
+   * or epoch change stops the remaining warm-up immediately.
+   * The old FCP + 450 ms arming produced the 5.8–6.9 s
    * `ERR_CONNECTION_CLOSED` cold-start storm — iter38a §1.2 / §2.2).
    *
    * `shouldSchedulePostPaintPrewarm` admits the pass only while the gate is
@@ -1356,28 +1383,44 @@ export struct MuseWebHost {
    * prewarm sockets.
    */
   private schedulePostPaintPrewarm(): void {
-    if (this.disposed) {
+    if (this.disposed || this.benchMode) {
       return;
     }
     const epoch: number = this.gateOpenEpoch;
     if (!shouldSchedulePostPaintPrewarm(this.proxyGateReady, epoch,
-      this.postGatePrewarmArmedEpoch)) {
+      this.postGatePrewarmArmedEpoch) || !WebEgressGate.isOpen() ||
+      !claimPostGatePrewarmEpoch(epoch)) {
       return;
     }
     // Armed at schedule time: a second post-paint callback in this same
     // epoch (FCP then onPageEnd) must not arm a second timer.
     this.postGatePrewarmArmedEpoch = epoch;
     this.clearPostGatePrewarmTimer();
+    this.postGatePrewarmStep = 0;
     this.postGatePrewarmTimerId = setTimeout(() => {
       this.postGatePrewarmTimerId = -1;
-      if (this.disposed) {
-        return;
-      }
-      if (!shouldRunDeferredPostGatePrewarm(this.proxyGateReady, this.gateOpenEpoch, epoch)) {
-        return;
-      }
-      prewarmPostGateOrigins(epoch);
+      this.runNextPostGatePrewarm(epoch);
     }, POST_GATE_PREWARM_DEFER_MS);
+  }
+
+  private runNextPostGatePrewarm(epoch: number): void {
+    if (this.disposed || this.benchMode || !this.proxyGateReady || !WebEgressGate.isOpen() ||
+      !shouldRunDeferredPostGatePrewarm(this.proxyGateReady, this.gateOpenEpoch, epoch)) { return; }
+    const total: number = POST_GATE_PREWARM_TARGETS.length + POST_GATE_REGIONAL_PREWARM_TARGETS.length;
+    if (this.postGatePrewarmStep >= total) { return; }
+    const index: number = this.postGatePrewarmStep++;
+    const target: PrewarmTarget = index < POST_GATE_PREWARM_TARGETS.length
+      ? POST_GATE_PREWARM_TARGETS[index] : POST_GATE_REGIONAL_PREWARM_TARGETS[index - POST_GATE_PREWARM_TARGETS.length];
+    // Recheck every guard immediately before every individual socket request.
+    if (this.disposed || this.benchMode || !this.proxyGateReady || !WebEgressGate.isOpen() ||
+      this.gateOpenEpoch !== epoch) { return; }
+    prewarmOrigin(target.url, target.sockets);
+    const timer: number = setTimeout((): void => {
+      if (this.postGatePrewarmTimerId !== timer) { return; }
+      this.postGatePrewarmTimerId = -1;
+      this.runNextPostGatePrewarm(epoch);
+    }, 120);
+    this.postGatePrewarmTimerId = timer;
   }
 
   /**
@@ -2812,9 +2855,7 @@ export struct MuseWebHost {
             this.retireContinuityRecoveryAfterPaint();
             this.recoveryPolicy.onSuccessfulPageEnd();
             this.resetInitialRetryState();
-            // Iteration 40B: the primary document finished — the one allowed
-            // secondary-origin warm-up of this gate-open epoch may now arm
-            // (at most once; FCP usually already armed it).
+            // Page end is the fallback when LCP is not reported.
             this.schedulePostPaintPrewarm();
             if (event.url && isMuseOrigin(event.url)) {
               this.lastRealUrl = event.url;
@@ -2825,11 +2866,6 @@ export struct MuseWebHost {
             // frame 0. buildScrollSmoothnessScript() stays exported for the
             // third-party OAuth popup (WebOAuthSheet), which receives no
             // document-start sheet.
-            // Re-warm sockets dropped during an idle tab; debounced. Never
-            // while the gate is closed (would open a direct socket).
-            if (this.proxyGateReady) {
-              prewarmMuseOrigins();
-            }
             this.publishState(false, '');
           })
           .onPageVisible((event: OnPageVisibleEvent) => {
@@ -2876,12 +2912,7 @@ export struct MuseWebHost {
             }
             this.perfTracker.markFirstContentfulPaint(event.firstContentfulPaintMs);
             this.logPerf();
-            // Iteration 40B: first real paint — the primary document's TLS +
-            // HTTP/2 connection is established, so the lean secondary-origin
-            // warm-up may arm (at most once per gate-open epoch). Never
-            // before this point: the old pre-FCP 10-socket burst caused the
-            // ERR_CONNECTION_CLOSED / NetworkTransactionTimeout storm.
-            this.schedulePostPaintPrewarm();
+            this.armPostPaintPrewarmFallback();
           })
           .onFirstMeaningfulPaint((event: FirstMeaningfulPaint) => {
             if (this.disposed) { return; }
@@ -2907,6 +2938,7 @@ export struct MuseWebHost {
               event.largestImagePaintTime, event.largestTextPaintTime);
             this.perfTracker.markLargestContentfulPaint(metric);
             this.logPerf();
+            this.schedulePostPaintPrewarm();
           })
           .onFirstScreenPaint((event: FirstScreenPaint) => {
             // Iteration 24D telemetry ONLY. Deliberately does NOT call
