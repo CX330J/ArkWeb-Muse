@@ -3060,15 +3060,18 @@ export struct MuseWebHost {
       // retry affordance only after the gate reports a real error, and keep it
       // in the Stack overlay so it cannot change the Web viewport geometry.
       if (!this.proxyGateReady && this.retainedNetworkDocument && this.proxyGateError.length > 0) {
-        Row() {
+        Column() {
           Button('网络暂停 · 重试')
             .height(36).fontSize(13).fontColor(getPalette(this.isDark).textPrimary)
             .backgroundColor(getPalette(this.isDark).bgCard)
             .accessibilityText('网络暂停，点击重试')
             .onClick((): void => { this.onRetryProxyGate?.(); })
         }
-        .align(Alignment.Bottom)
-        .margin({ bottom: 24 })
+        .width('100%').height('100%')
+        .justifyContent(FlexAlign.End)
+        .alignItems(HorizontalAlign.Center)
+        .padding({ bottom: 24 })
+        .hitTestBehavior(HitTestMode.Transparent)
       }
 
       if (this.continuityRecovering) {

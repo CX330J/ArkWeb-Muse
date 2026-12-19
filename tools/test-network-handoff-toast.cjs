@@ -54,8 +54,8 @@ const museSource = source('web/MuseWebHost');
 const retryStart = museSource.indexOf('if (!this.proxyGateReady && this.retainedNetworkDocument && this.proxyGateError.length > 0) {');
 assert.ok(retryStart > 0);
 const retryOverlay = museSource.slice(retryStart, museSource.indexOf('if (this.continuityRecovering) {', retryStart));
-assert.match(retryOverlay, /Row\(\)[\s\S]*?Button\('网络暂停 · 重试'\)[\s\S]*?\.accessibilityText\('网络暂停，点击重试'\)[\s\S]*?\.onClick\([\s\S]*?this\.onRetryProxyGate/);
-assert.match(retryOverlay, /\.align\(Alignment\.Bottom\)/);
+assert.match(retryOverlay, /Column\(\)[\s\S]*?Button\('网络暂停 · 重试'\)[\s\S]*?\.accessibilityText\('网络暂停，点击重试'\)[\s\S]*?\.onClick\([\s\S]*?this\.onRetryProxyGate/);
+assert.match(retryOverlay, /FlexAlign\.End/);
 const museWebStart = museSource.indexOf('        Web({', retryStart);
 assert.doesNotMatch(museSource.slice(museSource.indexOf('build() {'), museWebStart + '        Web({'.length),
   /Column\(\) \{[\s\S]*?网络暂停 · 重试[\s\S]*?Web\(\{/);

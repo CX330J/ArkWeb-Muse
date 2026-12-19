@@ -667,7 +667,7 @@ function recoveryFixture() {
     const end = hostSource.indexOf('Button(\'网络暂停 · 重试\')', start);
     assert.ok(start > 0 && end > start);
     const retryOverlay = hostSource.slice(start, hostSource.indexOf('if (this.continuityRecovering) {', start));
-    assert.match(retryOverlay, /Row\(\)[\s\S]*?Button\('网络暂停 · 重试'\)[\s\S]*?\.align\(Alignment\.Bottom\)[\s\S]*?\.margin\(\{ bottom: 24 \}\)/);
+    assert.match(retryOverlay, /Column\(\)[\s\S]*?Button\('网络暂停 · 重试'\)[\s\S]*?FlexAlign\.End[\s\S]*?padding\(\{ bottom: 24 \}\)[\s\S]*?HitTestMode\.Transparent/);
     const webStart = hostSource.indexOf('        Web({', start);
     const flow = hostSource.slice(hostSource.indexOf('build() {'), webStart + '        Web({'.length);
     assert.doesNotMatch(flow, /Column\(\) \{[\s\S]*?网络暂停 · 重试[\s\S]*?Web\(\{/);

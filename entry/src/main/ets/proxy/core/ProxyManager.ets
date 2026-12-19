@@ -3551,7 +3551,7 @@ export class ProxyManagerImpl implements IProxyManager {
       this.standbyProbeActive = true;
       this.standbyConfig = cfg;
       this.standbyConfigRevision = this.configRevision;
-      this.standbySettingsFingerprint = JSON.stringify(settings.getCached());
+      this.standbySettingsFingerprint = this.standbyConfigSettingsKey(settings.getCached());
       this.standbyNetworkKey = standbyNetworkKeyAtStart;
       this.standbyLastProbeAt = Date.now();
       this.rearmStandbyIdleTimer();
@@ -3661,6 +3661,11 @@ export class ProxyManagerImpl implements IProxyManager {
       this.publish(this.state);
     }, STANDBY_PROBE_IDLE_TIMEOUT_MS);
     this.standbyIdleTimerId = timer;
+  }
+
+  private standbyConfigSettingsKey(snap: ProxySettingsSnapshot): string {
+    return JSON.stringify([snap.mode, snap.chainAdvanced, snap.groupSelections,
+      snap.mixedPort, snap.controllerPort]);
   }
 
   private clearStandbyIdleTimer(): void {
@@ -6705,7 +6710,8 @@ export class ProxyManagerImpl implements IProxyManager {
       const standby: ActiveConfigResult = this.standbyConfig;
       const matches: boolean = generation === this.lifecycleGeneration && currentMode === this.standbyProbeMode &&
         this.configRevision === this.standbyConfigRevision && currentSignature.length > 0 &&
-        currentSignature === standby.signature && JSON.stringify(currentSettings) === this.standbySettingsFingerprint &&
+        currentSignature === standby.signature &&
+        this.standbyConfigSettingsKey(currentSettings) === this.standbySettingsFingerprint &&
         this.snapshot.mixedPort === standby.mixedPort && this.snapshot.controllerPort === standby.controllerPort;
       if (matches) {
         const healthy: ControlResult = await this.control('/version', http.RequestMethod.GET, '', true, 150);
