@@ -33,5 +33,22 @@ assert.match(nativeTest, /stale direct epoch cannot dial a literal/);
 assert.match(nativeTest, /second handoff keeps the protected tunnel paused/);
 assert.match(nativeTest, /forbidden destination receives 403 before forwarding to mihomo/);
 assert.match(nativeTest, /IPv6 zone identifiers fail closed/);
+assert.match(nativeTest, /void TestPlan1DirectDns\(int gate, int port\)/);
+assert.match(nativeTest, /direct DNS allow reaches the controlled connect boundary/);
+assert.match(nativeTest, /direct DNS floor blocks before connect/);
+for (const address of ['198.18.0.8', '198.20.0.1', '100.64.0.1', '10.0.0.1', '172.16.0.1',
+  '192.168.1.1', '240.0.0.1', 'fc00::1', '0.0.0.0', '224.0.0.1',
+  'fe80::1', 'ff02::1', '::ffff:127.0.0.1',
+  '::ffff:0.0.0.1']) {
+  assert.ok(nativeTest.includes(address), `Plan-1 DNS matrix includes ${address}`);
+}
+for (const literal of ['"127.0.0.1"', '"198.18.0.1"', '"10.0.0.1"', '"[::1]"',
+  '"169.254.169.254"']) {
+  assert.ok(nativeTest.includes(literal), `direct literal block corpus includes ${literal}`);
+}
+assert.ok(nativeTest.includes('"::"') && nativeTest.includes('"::1"') &&
+  nativeTest.includes('"::ffff:169.254.169.254"'),
+  'Plan-1 DNS floor corpus includes unspecified, loopback and mapped floor addresses');
+assert.match(cpp, /if \(addresses == nullptr\)\s*\{\s*TraceIo\(route, IoStage::DNS, EACCES\);\s*\}/);
 
 console.log('PASS native destination guard, 512 KiB stack, locked route-state checks and regression corpus');

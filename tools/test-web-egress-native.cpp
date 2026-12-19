@@ -20,10 +20,22 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
 std::atomic<int> resolverCalls{0};
+std::mutex plan1DnsMutex;
+std::unordered_map<std::string, std::string> plan1DnsAnswers;
+std::string plan1LastResolvedName;
+std::string plan1LastResolvedAddress;
+int plan1LastResolveCode = EAI_FAIL;
+std::atomic<bool> plan1ConnectCapture{false};
+std::atomic<int> plan1ConnectAttempts{0};
+std::mutex plan1ConnectMutex;
+std::string plan1LastConnectAddress;
 int ResolveCandidates(const char *host, const char *service, const addrinfo *hints, addrinfo **addresses);
 #ifndef MUSE_WEB_EGRESS_HANDOFF_WAIT_MS
 #define MUSE_WEB_EGRESS_HANDOFF_WAIT_MS 12000
@@ -37,6 +49,25 @@ extern "C" int getaddrinfo(const char *host, const char *service, const addrinfo
 {
     ++resolverCalls;
     const std::string name(host);
+    std::string plan1Address;
+    {
+        std::lock_guard<std::mutex> lock(plan1DnsMutex);
+        const auto it = plan1DnsAnswers.find(name);
+        if (it != plan1DnsAnswers.end()) {
+            plan1Address = it->second;
+        }
+    }
+    if (!plan1Address.empty()) {
+        const auto resolve = reinterpret_cast<decltype(&getaddrinfo)>(dlsym(RTLD_NEXT, "getaddrinfo"));
+        const int result = resolve ? resolve(plan1Address.c_str(), service, hints, out) : EAI_FAIL;
+        {
+            std::lock_guard<std::mutex> lock(plan1DnsMutex);
+            plan1LastResolvedName = name;
+            plan1LastResolvedAddress = plan1Address;
+            plan1LastResolveCode = result;
+        }
+        return result;
+    }
     if (name != "fixture.test" && name != "stale.test" && name != "move.test" &&
         name != "evil.test" && name != "evil-v4.test" && name != "evil-v6.test") {
         return ResolveCandidates(host, service, hints, out);
@@ -55,6 +86,39 @@ extern "C" int getaddrinfo(const char *host, const char *service, const addrinfo
         muse::BlockWebEgressGate();
     }
     return result;
+}
+
+// Plan-1 test addresses are documentation/private ranges that must never be
+// contacted from the host. Record the exact destination at connect(2), then
+// fail locally to prove policy accepted the DNS result up to the dial boundary.
+extern "C" int connect(int fd, const sockaddr *address, socklen_t length)
+{
+    if (plan1ConnectCapture.load() && address != nullptr) {
+        char text[INET6_ADDRSTRLEN]{};
+        const void *binaryAddress = nullptr;
+        if (address->sa_family == AF_INET && length >= sizeof(sockaddr_in)) {
+            binaryAddress = &reinterpret_cast<const sockaddr_in *>(address)->sin_addr;
+        } else if (address->sa_family == AF_INET6 && length >= sizeof(sockaddr_in6)) {
+            binaryAddress = &reinterpret_cast<const sockaddr_in6 *>(address)->sin6_addr;
+        }
+        const bool loopback = (address->sa_family == AF_INET &&
+            (ntohl(reinterpret_cast<const sockaddr_in *>(address)->sin_addr.s_addr) >> 24) == 127) ||
+            (address->sa_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(
+                &reinterpret_cast<const sockaddr_in6 *>(address)->sin6_addr));
+        if (!loopback && binaryAddress != nullptr && inet_ntop(address->sa_family, binaryAddress, text, sizeof(text)) != nullptr) {
+            std::lock_guard<std::mutex> lock(plan1ConnectMutex);
+            plan1LastConnectAddress = text;
+            ++plan1ConnectAttempts;
+            errno = ECONNREFUSED;
+            return -1;
+        }
+    }
+    const auto realConnect = reinterpret_cast<decltype(&connect)>(dlsym(RTLD_NEXT, "connect"));
+    if (realConnect == nullptr) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return realConnect(fd, address, length);
 }
 
 // Optional WSL fault injection: -DMUSE_TEST_LISTENER_FAULTS
@@ -338,6 +402,89 @@ int Tunnel(int gate, const std::string &authority)
         return -1;
     }
     return client;
+}
+
+int plan1Failures = 0;
+
+void RequirePlan1(bool condition, const std::string &name)
+{
+    if (!condition) {
+        ++plan1Failures;
+        std::cerr << "FAIL " << name << std::endl;
+    } else {
+        std::cout << "PASS " << name << std::endl;
+    }
+}
+
+std::string NormalizedAddress(int family, const std::string &address)
+{
+    unsigned char binary[sizeof(in6_addr)]{};
+    char text[INET6_ADDRSTRLEN]{};
+    const int parsed = inet_pton(family, address.c_str(), binary);
+    return parsed == 1 && inet_ntop(family, binary, text, sizeof(text)) != nullptr ? text : std::string();
+}
+
+void TestPlan1DirectDns(int gate, int port)
+{
+    const std::vector<std::pair<std::string, std::string>> allowed = {
+        {"198.18.0.8", "198.18.0.8"}, {"198.20.0.1", "198.20.0.1"},
+        {"100.64.0.1", "100.64.0.1"}, {"10.0.0.1", "10.0.0.1"},
+        {"172.16.0.1", "172.16.0.1"}, {"192.168.1.1", "192.168.1.1"},
+        {"240.0.0.1", "240.0.0.1"},
+        {"fc00::1", "fc00::1"},
+        {"::ffff:198.18.0.8", "::ffff:198.18.0.8"}
+    };
+    const std::vector<std::string> blocked = {
+        "0.0.0.0", "127.0.0.1", "127.0.0.2", "169.254.169.254",
+        "224.0.0.1", "::", "::1", "fe80::1", "ff02::1",
+        "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:0.0.0.1"
+    };
+    {
+        std::lock_guard<std::mutex> lock(plan1DnsMutex);
+        plan1DnsAnswers.clear();
+        for (size_t i = 0; i < allowed.size(); ++i) {
+            plan1DnsAnswers.emplace("plan1-allow-" + std::to_string(i) + ".test", allowed[i].second);
+        }
+        for (size_t i = 0; i < blocked.size(); ++i) {
+            plan1DnsAnswers.emplace("plan1-block-" + std::to_string(i) + ".test", blocked[i]);
+        }
+    }
+
+    plan1ConnectAttempts = 0;
+    {
+        std::lock_guard<std::mutex> lock(plan1ConnectMutex);
+        plan1LastConnectAddress.clear();
+    }
+    plan1ConnectCapture = true;
+    for (size_t i = 0; i < allowed.size(); ++i) {
+        const int before = plan1ConnectAttempts.load();
+        const int family = allowed[i].second.find(':') == std::string::npos ? AF_INET : AF_INET6;
+        const std::string expected = NormalizedAddress(family, allowed[i].second);
+        RequirePlan1(Tunnel(gate, "plan1-allow-" + std::to_string(i) + ".test:" + std::to_string(port)) < 0 &&
+            plan1ConnectAttempts == before + 1,
+            "direct DNS allow reaches the controlled connect boundary for " + allowed[i].second);
+        std::lock_guard<std::mutex> lock(plan1ConnectMutex);
+        RequirePlan1(plan1LastConnectAddress == expected,
+            "direct DNS allow preserves the resolved destination " + allowed[i].second);
+        std::lock_guard<std::mutex> dnsLock(plan1DnsMutex);
+        RequirePlan1(plan1LastResolvedName == "plan1-allow-" + std::to_string(i) + ".test" &&
+            plan1LastResolvedAddress == allowed[i].second && plan1LastResolveCode == 0,
+            "direct DNS allow fixture resolves to " + allowed[i].second);
+    }
+    for (size_t i = 0; i < blocked.size(); ++i) {
+        const int before = plan1ConnectAttempts.load();
+        const int resolvedBefore = resolverCalls.load();
+        const int client = Tunnel(gate, "plan1-block-" + std::to_string(i) + ".test:" + std::to_string(port));
+        if (client >= 0) close(client);
+        RequirePlan1(client < 0 && plan1ConnectAttempts == before && resolverCalls == resolvedBefore + 1,
+            "direct DNS floor blocks before connect " + blocked[i]);
+        std::lock_guard<std::mutex> lock(plan1DnsMutex);
+        RequirePlan1(plan1LastResolvedName == "plan1-block-" + std::to_string(i) + ".test" &&
+            plan1LastResolvedAddress == blocked[i] && plan1LastResolveCode == 0,
+            "direct DNS floor fixture resolves to " + blocked[i]);
+    }
+    plan1ConnectCapture = false;
+    Require(plan1Failures == 0, "Plan-1 direct DNS matrix passes without external dialing");
 }
 
 void TestAddresses(int gate)
@@ -849,9 +996,10 @@ int main()
     Require(Tunnel(gate, authority) < 0 && echo->accepted == 0, "starts blocked");
     Require(!muse::OpenWebEgressGate(0, 0), "unknown direct network fails closed");
     Require(muse::OpenWebEgressGate(0, 1), "open intentional direct");
-    for (const std::string &host : {"localhost", "LOCALHOST.", "a.localhost", "127.0.0.1", "127.1",
-        "0x7f.0.0.1", "0177.0.0.1", "2130706433", "10.1.2.3", "100.64.0.1", "172.31.1.1",
-        "0.1.2.3", "100.127.255.254", "169.254.1.1", "192.0.0.1", "192.168.1.1",
+    for (const std::string host : {"localhost", "LOCALHOST.", "a.localhost", "127.0.0.1", "127.1",
+        "0x7f.0.0.1", "0177.0.0.1", "2130706433", "10.0.0.1", "10.1.2.3", "100.64.0.1", "172.31.1.1",
+        "0.1.2.3", "100.127.255.254", "169.254.169.254",
+        "169.254.1.1", "192.0.0.1", "192.168.1.1",
         "198.18.0.1", "198.19.255.254", "224.0.0.1", "240.0.0.1",
         "[::]", "[::1]", "[fc00::1]", "[fe80::1]", "[ff02::1]", "[::ffff:127.0.0.1]",
         "[::ffff:7f00:1]", "[0:0:0:0:0:ffff:c0a8:0101]"}) {
@@ -868,11 +1016,14 @@ int main()
         "public IPv6 destination is not rejected by the private-address filter");
     Require(GateResponse(gate, "[fe80::1%25eth0]").empty(), "IPv6 zone identifiers fail closed");
     muse::testing::SetAllowPrivateDestinationsForTest(false);
-    for (const std::string &host : {"evil.test", "evil-v4.test", "evil-v6.test"}) {
+    plan1ConnectCapture = true;
+    for (const std::string host : {"evil.test", "evil-v4.test", "evil-v6.test"}) {
         const std::string response = GateResponse(gate, host + ":" + std::to_string(echo->port));
         Require(response.empty() || response.find("HTTP/1.1 403 Forbidden") == 0,
             "resolved private destination fails closed");
     }
+    plan1ConnectCapture = false;
+    TestPlan1DirectDns(gate, echo->port);
     muse::testing::SetAllowPrivateDestinationsForTest(true);
     Require(muse::OpenWebEgressGate(proxy->port, 0), "open verified proxy for destination validation");
     const int proxyAcceptedBefore = proxy->accepted.load();
