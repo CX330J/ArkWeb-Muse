@@ -149,10 +149,10 @@ function withDomLifetime(script: string, key: string): string {
     'function setTimeout(f,m){return task(f,m,0);}function clearTimeout(i){var j=tasks.get(i);if(j){cancel(j);tasks.delete(i);}}',
     'function requestAnimationFrame(f){return task(f,16,1);}function cancelAnimationFrame(i){clearTimeout(i);}',
     'function requestIdleCallback(f,o){return task(f,o&&o.timeout||16,2);}',
-    'function listen(t,n,f,o){if(stopped||!t||!t.addEventListener)return;t.addEventListener(n,f,o);listeners.push([t,n,f,o]);}',
-    'function ownedObserver(N){if(!N)return undefined;return function(fn,opts){var o=new N(function(a,b){if(!stopped&&!suspended)fn(a,b);},opts),s=new Map(),ob=o.observe,dc=o.disconnect,un=o.unobserve;',
+    'function listen(target,type,fn,opts){if(stopped||!target||!target.addEventListener)return;target.addEventListener(type,fn,opts);listeners.push([target,type,fn,opts]);}',
+    'function ownedObserver(Native){if(!Native)return undefined;return function(fn,opts){var o=new Native(function(a,b){if(!stopped&&!suspended)fn(a,b);},opts),s=new Map(),ob=o.observe,dc=o.disconnect,un=o.unobserve;',
     'var r={o:o,s:s,ob:ob,dc:dc};o.observe=function(t,p){s.set(t,p);observers.add(r);if(!suspended)ob.call(o,t,p);};o.disconnect=function(){s.clear();observers.delete(r);dc.call(o);};if(un)o.unobserve=function(t){s.delete(t);un.call(o,t);};return o;};}',
-    'var MutationObserver=ownedObserver(w.MutationObserver),PerformanceObserver=ownedObserver(w.PerformanceObserver),IntersectionObserver=ownedObserver(w.IntersectionObserver);',
+    'var MutationObserver=ownedObserver(g.MutationObserver),PerformanceObserver=ownedObserver(g.PerformanceObserver),IntersectionObserver=ownedObserver(g.IntersectionObserver);',
     'function cleanup(event){if(stopped)return;suspended=true;tasks.forEach(cancel);observers.forEach(function(r){r.dc.call(r.o);});if(event&&event.persisted)return;',
     // Defer teardown until the browser finishes dispatching pagehide listeners.
     'stopped=true;g.setTimeout(function(){listeners.forEach(function(v){if(v[0].removeEventListener)v[0].removeEventListener(v[1],v[2],v[3]);});tasks.forEach(cancel);tasks.clear();observers.clear();listeners=[];if(w.removeEventListener){w.removeEventListener("pagehide",cleanup);w.removeEventListener("pageshow",restore);}},0);',

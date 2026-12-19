@@ -55,8 +55,8 @@ const start = web.buildDefaultEnhancementScripts();
 const deferred = web.buildDeferredEnhancementScripts();
 const startBytes = start.reduce((total, item) => total + item.script.length, 0);
 const deferredBytes = deferred.reduce((total, item) => total + item.script.length, 0);
-assert.equal(startBytes, 70123, 'document-start payload byte budget');
-assert.equal(deferredBytes, 11704, 'document-end payload byte budget');
+assert.equal(startBytes, 70245, 'document-start payload byte budget');
+assert.equal(deferredBytes, 11826, 'document-end payload byte budget');
 assert.equal(start.some(item => item.script === web.WEB_PERF_PROBE_JS), false,
   'post-parse perf probe stays out of document-start');
 assert.equal(start.some(item => item.script === web.OFFSCREEN_MEDIA_PAUSER_JS), false,
