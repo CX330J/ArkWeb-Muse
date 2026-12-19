@@ -18,17 +18,28 @@ assert(/\.justifyContent\(FlexAlign\.Center\)/.test(row[0]), 'Row centers its co
 assert(/\.padding\(this\.label\.length > 0 \? \{ left: 8, right: 0 \} : 0\)/.test(row[0]),
   'only labeled indicators receive left padding, preserving the right edge');
 
-const callers = [
-  'entry/src/main/ets/ui/proxy/NetworkAutomationCard.ets',
-  'entry/src/main/ets/ui/proxy/NodeExplorerView.ets',
-  'entry/src/main/ets/ui/advanced/AutoSelectScoreCard.ets',
-  'entry/src/main/ets/ui/advanced/PoolTargetCard.ets',
-  'entry/src/main/ets/ui/accounts/FingerprintDetailSheet.ets',
-  'entry/src/main/ets/ui/hub/CapsuleBackupPanel.ets'
-];
+function collectArkTsFiles(directory) {
+  const files = [];
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    const absolute = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...collectArkTsFiles(absolute));
+    } else if (entry.isFile() && entry.name.endsWith('.ets')) {
+      files.push(absolute);
+    }
+  }
+  return files;
+}
+
+const uiRoot = path.join(root, 'entry/src/main/ets/ui');
+const callers = collectArkTsFiles(uiRoot)
+  .filter((absolute) => /DropdownIndicator\s*\(/.test(fs.readFileSync(absolute, 'utf8')))
+  .map((absolute) => path.relative(root, absolute));
+assert(callers.length > 0, 'DropdownIndicator callers exist under the UI source tree');
+
 for (const relative of callers) {
   const source = fs.readFileSync(path.join(root, relative), 'utf8');
-  const matches = [...source.matchAll(/DropdownIndicator\s*\([\s\S]*?\n\s*\}\)/g)];
+  const matches = [...source.matchAll(/DropdownIndicator\s*\([\s\S]*?\}\)/g)];
   assert(matches.length > 0, `${relative} retains a DropdownIndicator call`);
   for (const match of matches) {
     const tail = source.slice(match.index + match[0].length).match(/^(?:\s*\.[\s\S]*?)(?=\n\s{4,}[A-Za-z_$][\w$]*\s*\(|\n\s{4,}\}|$)/)?.[0] || '';

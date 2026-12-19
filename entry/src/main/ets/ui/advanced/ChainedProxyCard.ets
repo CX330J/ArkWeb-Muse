@@ -866,9 +866,6 @@ export struct ChainedProxyCard {
         open: this.landingExpanded, label: this.landingExpanded ? '收起' : '修改',
         ink: ProxyUiColors.primary(this.darkMode)
       })
-        .height(BUTTON_COMPACT_HEIGHT)
-        .borderRadius(BUTTON_COMPACT_RADIUS)
-        .padding(COMPACT_INSETS)
         .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .onClick(() => this.toggleLandingEditor())
@@ -1258,9 +1255,6 @@ export struct ChainedProxyCard {
           open: this.advancedExpanded, label: '高级设置',
           ink: ProxyUiColors.primary(this.darkMode)
         })
-          .height(BUTTON_COMPACT_HEIGHT)
-          .borderRadius(BUTTON_COMPACT_RADIUS)
-          .padding(COMPACT_INSETS)
         Blank()
       }
       .width('100%')
