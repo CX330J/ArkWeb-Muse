@@ -134,7 +134,8 @@ test('R-08 dedupe keys separate reserve and higher-priority probe owners', () =>
   const active = scheduler.probeKey('node', 'url', 7, ProbePriority.ACTIVE);
   assert.notEqual(reserve, automatic);
   assert.notEqual(reserve, active);
-  assert.match(read('proxy/core/ProxyManager.ets'), /probeKey\(nodeName, probeUrl, epoch, priority\)/);
+  assert.match(read('proxy/core/ProxyManager.ets'),
+    /probeKey\(nodeName, probeUrl, epoch, priority(?:,|\))/);
 });
 
 test('R-09 removed probe-URL history has no unbounded map to retain stale nodes', () => {
