@@ -3451,6 +3451,7 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     const generation: number = ++this.standbyProbeGeneration;
     const prevMode: ProxyMode = this.mode;
+    const configRevisionAtStart: number = this.configRevision;
     this.standbyPrevMixedPort = this.snapshot.mixedPort;
     this.standbyPrevControllerPort = this.snapshot.controllerPort;
     try {
@@ -3467,6 +3468,7 @@ export class ProxyManagerImpl implements IProxyManager {
       const snap: ProxySettingsSnapshot = settings.getCached();
       const targetMode: ProxyMode = resolveEffectiveProxyMode(snap.mode,
         snap.chainAdvanced.enabled, false, prevMode);
+      const settingsFingerprintAtBuild: string = this.standbyConfigSettingsKey(snap);
       // Standby uses the saved chain without publishing a temporary mode.
       const cfg: ActiveConfigResult = await this.buildActiveConfig(false, false, generation);
       if (this.standbyStartStale(generation)) {
@@ -3478,6 +3480,13 @@ export class ProxyManagerImpl implements IProxyManager {
         const reason: string = cfg !== null && cfg.error !== undefined
           ? cfg.error : 'unknown';
         this.logWarn('standby probe kernel: config build failed: ' + reason);
+        return false;
+      }
+      if (configRevisionAtStart !== this.configRevision ||
+        settingsFingerprintAtBuild !== this.standbyConfigSettingsKey(settings.getCached())) {
+        this.logInfo('standby probe kernel: config inputs changed during start');
+        await removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
+        this.restoreStandbyPorts();
         return false;
       }
       this.snapshot.mixedPort = cfg.mixedPort;
@@ -3545,13 +3554,21 @@ export class ProxyManagerImpl implements IProxyManager {
       } else {
         this.liveChainMembers = [];
       }
+      if (configRevisionAtStart !== this.configRevision ||
+        settingsFingerprintAtBuild !== this.standbyConfigSettingsKey(settings.getCached())) {
+        await MihomoCore.stopAsync();
+        if (this.standbyStartStale(generation)) { return false; }
+        this.restoreStandbyPorts();
+        this.logInfo('standby probe kernel: config inputs changed during start');
+        return false;
+      }
       if (this.listenerPrefs !== null) {
         proxyListeners.confirm(this.listenerPrefs, { mixedPort: cfg.mixedPort, controllerPort: cfg.controllerPort });
       }
       this.standbyProbeActive = true;
       this.standbyConfig = cfg;
-      this.standbyConfigRevision = this.configRevision;
-      this.standbySettingsFingerprint = this.standbyConfigSettingsKey(settings.getCached());
+      this.standbyConfigRevision = configRevisionAtStart;
+      this.standbySettingsFingerprint = settingsFingerprintAtBuild;
       this.standbyNetworkKey = standbyNetworkKeyAtStart;
       this.standbyLastProbeAt = Date.now();
       this.rearmStandbyIdleTimer();
@@ -3664,8 +3681,27 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private standbyConfigSettingsKey(snap: ProxySettingsSnapshot): string {
-    return JSON.stringify([snap.mode, snap.chainAdvanced, snap.groupSelections,
-      snap.mixedPort, snap.controllerPort]);
+    const chain: ChainAdvancedConfig = snap.chainAdvanced;
+    const landing: LandingExitConfig = chain.landing;
+    const selections: Array<Array<string>> = [];
+    for (let i = 0; i < snap.groupSelections.length; i++) {
+      const selection = snap.groupSelections[i];
+      selections.push([selection.group, selection.node]);
+    }
+    // Serialize explicit fields in a fixed order. saveChainAdvanced() stores
+    // the caller's object directly in the cache, while loadAll() rebuilds it
+    // in parser order; JSON.stringify(object) therefore produced false misses
+    // for equivalent settings after a cross-store reload.
+    // Mode is checked independently during promotion; omit the persisted mode
+    // because buildActiveConfig() may canonicalize DIRECT+chainEnabled to
+    // CHAINED while constructing the same effective configuration.
+    return JSON.stringify([chain.enabled, chain.transitMode, chain.pinnedTransitNode,
+      landing.enabled, landing.name, landing.protocol, landing.server, landing.port, landing.username,
+      landing.passwordEncrypted, landing.uuidOrSecretEncrypted, landing.sni, landing.skipCertVerify,
+      landing.tls === true, chain.probeTransitSeparately, chain.consecutiveFailThreshold,
+      chain.switchCooldownSeconds, chain.fallbackPoolSize, chain.maxSlotsPerSharedHost,
+      chain.strictProtocolGate, chain.rejectOverseasQuic, chain.bypassAirportDomains,
+      selections, snap.mixedPort, snap.controllerPort]);
   }
 
   private clearStandbyIdleTimer(): void {
@@ -6700,20 +6736,39 @@ export class ProxyManagerImpl implements IProxyManager {
     let reusedStandbyKernel: boolean = false;
     const settings: ProxySettingsStore | null = this.settings;
     const subscriptions: Subscriptions | null = this.subs;
-    if (this.standbyProbeActive && this.standbyConfig !== null && settings !== null && subscriptions !== null) {
+    const standbyConfig: ActiveConfigResult | null = this.standbyConfig;
+    // Numeric miss map: 1=inactive, 2=noConfig, 3=stoppedDuringStart,
+    // 4=mode, 5=revision, 6=signature, 7=settings, 8=ports, 9=health,
+    // 10=dependencies. Keep this line free of settings and network identity.
+    let standbyMissCode: number = 0;
+    if (!this.standbyProbeActive) {
+      standbyMissCode = this.standbyProbeStartPromise !== null ? 3 : 1;
+    } else if (standbyConfig === null) {
+      standbyMissCode = 2;
+    } else if (settings === null || subscriptions === null) {
+      standbyMissCode = 10;
+    } else {
       const currentSettings: ProxySettingsSnapshot = settings.getCached();
       const currentMode: ProxyMode = resolveEffectiveProxyMode(currentSettings.mode,
         currentSettings.chainAdvanced.enabled, true, this.mode);
       const currentData: ParsedSubscriptionData | null = currentMode === ProxyMode.STANDARD
         ? subscriptions.getActiveLoadedData() : await subscriptions.getEnabledPooledData();
       const currentSignature: string = currentData !== null ? computePoolSignature(currentData.proxies) : '';
-      const standby: ActiveConfigResult = this.standbyConfig;
-      const matches: boolean = generation === this.lifecycleGeneration && currentMode === this.standbyProbeMode &&
-        this.configRevision === this.standbyConfigRevision && currentSignature.length > 0 &&
-        currentSignature === standby.signature &&
-        this.standbyConfigSettingsKey(currentSettings) === this.standbySettingsFingerprint &&
-        this.snapshot.mixedPort === standby.mixedPort && this.snapshot.controllerPort === standby.controllerPort;
-      if (matches) {
+      const standby: ActiveConfigResult = standbyConfig;
+      if (generation !== this.lifecycleGeneration) {
+        standbyMissCode = 5;
+      } else if (currentMode !== this.standbyProbeMode) {
+        standbyMissCode = 4;
+      } else if (this.configRevision !== this.standbyConfigRevision) {
+        standbyMissCode = 5;
+      } else if (currentSignature.length === 0 || currentSignature !== standby.signature) {
+        standbyMissCode = 6;
+      } else if (this.standbyConfigSettingsKey(currentSettings) !== this.standbySettingsFingerprint) {
+        standbyMissCode = 7;
+      } else if (this.snapshot.mixedPort !== standby.mixedPort ||
+        this.snapshot.controllerPort !== standby.controllerPort) {
+        standbyMissCode = 8;
+      } else {
         const healthy: ControlResult = await this.control('/version', http.RequestMethod.GET, '', true, 150);
         if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
         if (healthy.ok && healthy.statusCode === 200) {
@@ -6733,11 +6788,14 @@ export class ProxyManagerImpl implements IProxyManager {
           }
           if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
           this.logInfo('standbyReuse=1');
+        } else {
+          standbyMissCode = 9;
         }
       }
-      if (!reusedStandbyKernel) { this.stopStandbyProbeKernel(); }
-    } else if (this.standbyProbeActive) {
-      this.stopStandbyProbeKernel();
+    }
+    if (!reusedStandbyKernel) {
+      this.logInfo('standbyReuse=0 miss=' + standbyMissCode.toString());
+      if (this.standbyProbeActive) { this.stopStandbyProbeKernel(); }
     }
     const activeConfig: ActiveConfigResult = cfg !== null ? cfg : await this.buildActiveConfig(true);
     const configMs: number = Date.now() - configStartedAt;

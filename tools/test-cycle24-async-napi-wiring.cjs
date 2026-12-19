@@ -60,7 +60,10 @@ global.setTimeout = (callback, delay) => {
 global.clearTimeout = id => pending.delete(id);
 const flush = () => new Promise(resolve => setImmediate(resolve));
 async function fire(delay) {
-  await flush();
+  // Production lifecycle awaits can add more than one microtask turn before
+  // the bounded start watchdog is registered. Let that scheduling settle while
+  // retaining the exact timer assertion below.
+  for (let turn = 0; turn < 4; turn++) { await flush(); }
   const matches = [...pending].filter(([, timer]) => timer.delay === delay);
   assert.equal(matches.length, 1, `expected one ${delay}ms timer`);
   const [id, timer] = matches[0];
@@ -79,7 +82,15 @@ function manager() {
   page.poolTasksStopped = false;
   page.appForeground = true;
   page.mode = ProxyMode.STANDARD;
-  const settings = { mode: ProxyMode.STANDARD, chainAdvanced: { enabled: false } };
+  const settings = { mode: ProxyMode.STANDARD, mixedPort: 7890, controllerPort: 9090,
+    groupSelections: [], chainAdvanced: {
+      enabled: false, transitMode: 'auto_fallback_pool', pinnedTransitNode: '',
+      landing: { enabled: false, name: '', protocol: 'vless', server: '', port: 0, username: '',
+        passwordEncrypted: '', uuidOrSecretEncrypted: '', sni: '', skipCertVerify: false, tls: false },
+      probeTransitSeparately: false, consecutiveFailThreshold: 3, switchCooldownSeconds: 60,
+      fallbackPoolSize: 60, maxSlotsPerSharedHost: 4, strictProtocolGate: true,
+      rejectOverseasQuic: true, bypassAirportDomains: true
+    } };
   page.settings = {
     loadAll: async () => settings,
     getCached: () => settings,

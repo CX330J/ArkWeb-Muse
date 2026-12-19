@@ -60,7 +60,8 @@ async function run() {
     assert.match(managerSource, /control\('\/connections',[\s\S]{0,100}100\)/);
     assert.match(managerSource, /if \(bearerChanged\) \{[\s\S]{0,100}\/connections/);
     assert.match(managerSource, /standbyReuse=1/);
-    assert.match(managerSource, /if \(!reusedStandbyKernel\) \{ this\.stopStandbyProbeKernel\(\); \}/);
+    assert.match(managerSource, /if \(!reusedStandbyKernel\) \{[\s\S]{0,120}if \(this\.standbyProbeActive\) \{ this\.stopStandbyProbeKernel\(\); \}/);
+    assert.match(managerSource, /standbyReuse=0 miss=' \+ standbyMissCode\.toString\(\)/);
     assert.match(managerSource, /reusedStandbyKernel\s*\?\s*\{ ok: true, running: 1 \}/);
     console.log('PASS standby promotion is fingerprint-gated, bounded, and falls back on mismatch or unhealthy controller');
   }

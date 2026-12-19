@@ -56,6 +56,8 @@ function fire(ms) {
 }
 function wifiManager() {
   const m = new ProxyManagerImpl(log);
+  m.appForeground = true;
+  m.ensureCoreLoadedAsync = async () => ({ ok: true });
   const config = { ...createDefaultAutomationConfig(), enabled: true,
     ssidRules: [{ enabled: true, pattern: 'home', matchMode: 'exact', action: 'disable_proxy' }] };
   m.getAutomationConfig = async () => config;
@@ -482,17 +484,27 @@ test('P2-1 hiding the app cancels refill timers and preempts in-flight refill pr
 });
 test('P2-1 background prevents standby and cancels an in-flight build without leaking mode, ports or YAML', async () => {
   const m = new ProxyManagerImpl(log);
+  m.appForeground = true;
   const gate = deferred();
-  m.settings = { getCached: () => ({ mode: ProxyMode.STANDARD, chainAdvanced: { enabled: false } }),
-    loadAll: () => gate.promise };
+  const standbySettings = { mode: ProxyMode.STANDARD, mixedPort: 7890, controllerPort: 9090,
+    groupSelections: [], chainAdvanced: {
+      enabled: false, transitMode: 'auto_fallback_pool', pinnedTransitNode: '',
+      landing: { enabled: false, name: '', protocol: 'vless', server: '', port: 0, username: '',
+        passwordEncrypted: '', uuidOrSecretEncrypted: '', sni: '', skipCertVerify: false, tls: false },
+      probeTransitSeparately: false, consecutiveFailThreshold: 3, switchCooldownSeconds: 60,
+      fallbackPoolSize: 60, maxSlotsPerSharedHost: 4, strictProtocolGate: true,
+      rejectOverseasQuic: true, bypassAirportDomains: true
+    } };
+  m.settings = { getCached: () => standbySettings, loadAll: () => gate.promise };
   m.subs = {};
   m.snapshot.mixedPort = 8123;
   m.ensureCoreLoadedAsync = async () => ({ ok: true });
   const boot = m.ensureStandbyProbeKernelReady();
   await ticks();
+  await ticks();
   assert.ok(m.standbyProbeStartPromise);
   m.setAppForeground(false);
-  gate.resolve(m.settings.getCached());
+  gate.resolve(standbySettings);
   assert.equal(await boot, false);
   assert.equal(m.standbyProbeStartPromise, null);
   assert.equal(m.standbyProbeActive, false);
