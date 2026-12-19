@@ -518,13 +518,27 @@ int DialAddresses(const addrinfo *addresses, const Route &route, int64_t operati
 
 bool ForbiddenDestination(std::string host);
 
-bool NonPublicSockaddr(const sockaddr *address, socklen_t length)
+bool IsFakeIpIpv4(const sockaddr *address, socklen_t length)
+{
+    if (address == nullptr || address->sa_family != AF_INET || length < sizeof(sockaddr_in)) {
+        return false;
+    }
+    const auto *v4 = reinterpret_cast<const sockaddr_in *>(address);
+    return (ntohl(v4->sin_addr.s_addr) & 0xfffe0000U) == 0xc6120000U;
+}
+
+bool NonPublicSockaddr(const sockaddr *address, socklen_t length, bool allowFakeIp = false)
 {
 #ifndef MUSE_OHOS_NETWORK_BINDING
     if (testAllowPrivateDestinations.load()) {
         return false;
     }
 #endif
+    if (allowFakeIp && IsFakeIpIpv4(address, length)) {
+        // Direct-mode DNS on OpenWrt/Clash fake-IP Wi-Fi returns 198.18.0.0/15;
+        // loopback, LAN, metadata and literal 198.18/15 targets remain blocked.
+        return false;
+    }
     char text[INET6_ADDRSTRLEN]{};
     if (address == nullptr) {
         return true;
@@ -604,8 +618,9 @@ int Connect(const std::string &host, int port, const Route &route, int64_t opera
     }
     addrinfo *resolvedAddresses = addresses;
     std::vector<addrinfo> filtered;
+    const bool allowFakeIp = route.upstreamPort == 0;
     for (addrinfo *candidate = resolvedAddresses; candidate != nullptr; candidate = candidate->ai_next) {
-        if (candidate->ai_addr == nullptr || NonPublicSockaddr(candidate->ai_addr, candidate->ai_addrlen)) {
+        if (candidate->ai_addr == nullptr || NonPublicSockaddr(candidate->ai_addr, candidate->ai_addrlen, allowFakeIp)) {
             continue;
         }
         filtered.push_back(*candidate);
@@ -614,6 +629,9 @@ int Connect(const std::string &host, int port, const Route &route, int64_t opera
         filtered[i].ai_next = i + 1 < filtered.size() ? &filtered[i + 1] : nullptr;
     }
     addresses = filtered.empty() ? nullptr : &filtered[0];
+    if (addresses == nullptr) {
+        TraceIo(route, IoStage::DNS, EACCES);
+    }
     const int connected = addresses != nullptr && Current(route, operationDeadline) && NowMs() < operationDeadline ?
         DialAddresses(addresses, route, operationDeadline) : -1;
 #ifdef MUSE_OHOS_NETWORK_BINDING
