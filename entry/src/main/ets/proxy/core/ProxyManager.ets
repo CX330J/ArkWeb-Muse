@@ -480,6 +480,21 @@ export interface HopProbeContext {
 export type ChainInjectionBuilder = () => Promise<ChainConfigInjection | null>;
 
 const TAG: string = 'ProxyManager';
+
+/**
+ * Keep native dlopen diagnostics out of user-facing gate banners while still
+ * giving emulator users an actionable explanation for the common missing
+ * kernel-library case.
+ */
+export function localizeKernelLoadFailure(loadError: string): string {
+  const lower: string = loadError.toLowerCase();
+  if (lower.indexOf('libmihomo_core.so') >= 0 ||
+    lower.indexOf('no such file') >= 0 || lower.indexOf('dlopen') >= 0) {
+    return '当前设备未提供 mihomo 内核（x86_64 模拟器常见），无法开启代理';
+  }
+  return '代理内核加载失败，已阻止联网，请重试';
+}
+
 /**
  * Readiness probe cadence (ms) and overall cap (ms). Iteration 16B halved the
  * cadence (50 -> 25 ms); iteration 32A tightens it again (25 -> 15 ms, tries
@@ -6545,7 +6560,10 @@ export class ProxyManagerImpl implements IProxyManager {
     if (load === null || !load.ok) {
       const loadError: string = load !== null && load.error !== undefined
         ? load.error : 'runtime paths not wired';
-      return this.failEnable('kernel load failed: ' + loadError);
+      // Keep the native diagnostic available to redacted system logs, but do
+      // not put dlopen paths or ABI details into the gate overlay.
+      appLogger.error(TAG, 'kernel load failed: ' + loadError);
+      return this.failEnable(localizeKernelLoadFailure(loadError));
     }
     const configStartedAt: number = Date.now();
     const cfg: ActiveConfigResult = await this.buildActiveConfig(true);
