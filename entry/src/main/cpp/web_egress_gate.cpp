@@ -518,26 +518,56 @@ int DialAddresses(const addrinfo *addresses, const Route &route, int64_t operati
 
 bool ForbiddenDestination(std::string host);
 
-bool IsFakeIpIpv4(const sockaddr *address, socklen_t length)
+bool IsCoreForbiddenDirectDnsIpv4(uint32_t ip)
 {
-    if (address == nullptr || address->sa_family != AF_INET || length < sizeof(sockaddr_in)) {
-        return false;
-    }
-    const auto *v4 = reinterpret_cast<const sockaddr_in *>(address);
-    return (ntohl(v4->sin_addr.s_addr) & 0xfffe0000U) == 0xc6120000U;
+    const uint32_t a = ip >> 24;
+    const uint32_t b = (ip >> 16) & 0xffU;
+    // Block only local-attack/non-routable floor (0/8, loopback 127/8 protecting
+    // localhost control/proxy ports, link-local/metadata 169.254/16, multicast 224/4).
+    // Allow RFC1918, CGNAT, 198.18/15, 198.20/15, 240/4, etc. so custom router/VPN
+    // fake-IP ranges work for all users without false-positive outages.
+    return a == 0 || a == 127 || (a == 169 && b == 254) || (a >= 224 && a <= 239);
 }
 
-bool NonPublicSockaddr(const sockaddr *address, socklen_t length, bool allowFakeIp = false)
+bool IsAllowedDirectDnsSockaddr(const sockaddr *address, socklen_t length)
+{
+    if (address == nullptr) {
+        return false;
+    }
+    if (address->sa_family == AF_INET && length >= sizeof(sockaddr_in)) {
+        const auto *v4 = reinterpret_cast<const sockaddr_in *>(address);
+        return !IsCoreForbiddenDirectDnsIpv4(ntohl(v4->sin_addr.s_addr));
+    }
+    if (address->sa_family == AF_INET6 && length >= sizeof(sockaddr_in6)) {
+        const auto *v6 = reinterpret_cast<const sockaddr_in6 *>(address);
+        const uint8_t *b = v6->sin6_addr.s6_addr;
+        const bool allZero12 = std::all_of(b, b + 12, [](uint8_t x) { return x == 0; });
+        const bool unspecifiedOrLoopback = allZero12 &&
+            b[12] == 0 && b[13] == 0 && b[14] == 0 && (b[15] == 0 || b[15] == 1);
+        const bool mapped = std::all_of(b, b + 10, [](uint8_t x) { return x == 0; }) &&
+            b[10] == 0xff && b[11] == 0xff;
+        if (mapped) {
+            const uint32_t ip = (static_cast<uint32_t>(b[12]) << 24) |
+                (static_cast<uint32_t>(b[13]) << 16) |
+                (static_cast<uint32_t>(b[14]) << 8) | b[15];
+            return !IsCoreForbiddenDirectDnsIpv4(ip);
+        }
+        const bool linkLocal = b[0] == 0xfe && (b[1] & 0xc0) == 0x80;
+        const bool multicast = b[0] == 0xff;
+        return !unspecifiedOrLoopback && !linkLocal && !multicast;
+    }
+    return false;
+}
+
+bool NonPublicSockaddr(const sockaddr *address, socklen_t length, bool allowCustomFakeIp = false)
 {
 #ifndef MUSE_OHOS_NETWORK_BINDING
     if (testAllowPrivateDestinations.load()) {
         return false;
     }
 #endif
-    if (allowFakeIp && IsFakeIpIpv4(address, length)) {
-        // Direct-mode DNS on OpenWrt/Clash fake-IP Wi-Fi returns 198.18.0.0/15;
-        // loopback, LAN, metadata and literal 198.18/15 targets remain blocked.
-        return false;
+    if (allowCustomFakeIp) {
+        return !IsAllowedDirectDnsSockaddr(address, length);
     }
     char text[INET6_ADDRSTRLEN]{};
     if (address == nullptr) {
@@ -618,9 +648,9 @@ int Connect(const std::string &host, int port, const Route &route, int64_t opera
     }
     addrinfo *resolvedAddresses = addresses;
     std::vector<addrinfo> filtered;
-    const bool allowFakeIp = route.upstreamPort == 0;
+    const bool allowCustomFakeIp = route.upstreamPort == 0;
     for (addrinfo *candidate = resolvedAddresses; candidate != nullptr; candidate = candidate->ai_next) {
-        if (candidate->ai_addr == nullptr || NonPublicSockaddr(candidate->ai_addr, candidate->ai_addrlen, allowFakeIp)) {
+        if (candidate->ai_addr == nullptr || NonPublicSockaddr(candidate->ai_addr, candidate->ai_addrlen, allowCustomFakeIp)) {
             continue;
         }
         filtered.push_back(*candidate);
