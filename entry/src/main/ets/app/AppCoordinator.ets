@@ -4092,7 +4092,8 @@ export class AppCoordinator {
       this.toast(delay > 0 ? '已选择最优节点：' + node + ' · ' + delay.toString() + 'ms'
         : '已选择最优节点：' + node);
     } else {
-      this.toast('智能选优失败，请稍后重试');
+      const failure = this.proxyManager.getLastAutoSelectFailure();
+      this.toast(failure.message.length > 0 ? failure.message : '智能选优失败，请稍后重试');
     }
   }
 

@@ -343,6 +343,11 @@ export interface GroupMembersFetchResult {
   members: Array<string>;
 }
 
+export interface AutoSelectFailure {
+  code: string;
+  message: string;
+}
+
 /**
  * Group membership captured while walking the live active-selection chain.
  * Reused by the boot plan so `startCore()` does not fetch the same
@@ -2469,6 +2474,7 @@ export class ProxyManagerImpl implements IProxyManager {
    * (504 / timeout / rejected PUT) is transient and earns the single retry.
    */
   private lastAutoSelectHadCandidates: boolean = false;
+  private lastAutoSelectFailure: AutoSelectFailure = { code: '', message: '' };
   /**
    * P1-4: true when the LAST `buildAutoSelectPlan()` live group read FAILED
    * (transport / HTTP error), as opposed to returning a genuinely empty
@@ -3150,6 +3156,22 @@ export class ProxyManagerImpl implements IProxyManager {
           if (!waiting) {
             this.approvedNetworkKey = env.networkKey;
             this.snapshot.approvedDirectNetworkId = networkId;
+          }
+        }
+        if (!isManual && env.online && env.networkKey.length > 0 && networkId > 0 && !waiting && this.networkObservationSettled &&
+          !this.snapshot.networkTransitionPending &&
+          stopObservation === NetworkWatcher.observeIdentity(networkId, env.networkKey)) {
+          const policyRevision: number = this.automationRevision;
+          const policyConfig: NetworkAutomationConfig = await this.getAutomationConfig();
+          const policy: AutomationDecision = evaluateNetworkPolicy(policyConfig, env,
+            this.hasCurrentManualOverride(env.networkKey) ? env.networkKey : '');
+          const currentEnv: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+          if (!this.automationSaving && policyRevision === this.automationRevision &&
+            policy.action === NetworkAutoAction.DISABLE_PROXY && this.sameNetwork(epoch, networkId, env.networkKey) &&
+            currentEnv.online && currentEnv.networkKey.length > 0 && currentEnv.networkKey === env.networkKey &&
+            NetworkWatcher.currentNetId() === networkId &&
+            this.networkObservationSettled && !this.snapshot.networkTransitionPending) {
+            this.approveNetwork(networkId, env.networkKey);
           }
         }
       }
@@ -4327,20 +4349,30 @@ export class ProxyManagerImpl implements IProxyManager {
    * this same 自动选优 pass can promote a healthy replacement immediately.
    */
   async runAutoSelect(): Promise<boolean> {
+    this.lastAutoSelectFailure = { code: '', message: '' };
     if (this.selectionLocked() || this.autoSelecting || this.isPoolMaintenanceRunning() ||
-      this.snapshot.networkTransitionPending) { return false; }
+      this.snapshot.networkTransitionPending) {
+      this.lastAutoSelectFailure = { code: 'busy', message: '代理线路正在切换，请稍后重试' };
+      return false;
+    }
     const generation: number = this.lifecycleGeneration;
     const revision: number = this.manualSelectionRevision;
     const epoch: number = this.networkHandoffEpoch;
     const current = (): boolean => generation === this.lifecycleGeneration && epoch === this.networkHandoffEpoch &&
       revision === this.manualSelectionRevision && !this.busy && !this.poolTasksStopped;
     const picked: boolean = await this.runAutoSelectInternal(false, generation);
-    if (!current()) { return false; }
+    if (!current()) {
+      this.lastAutoSelectFailure = { code: 'superseded', message: '网络或线路已变化，请重新选优' };
+      return false;
+    }
     let promoted: boolean = false;
     if (this.mode === ProxyMode.CHAINED && this.state === ProxyRuntimeState.RUNNING) {
       try {
         const replenish: PoolReplenishResult = await this.replenishDepletedChainedPool();
-        if (!current()) { return false; }
+        if (!current()) {
+          this.lastAutoSelectFailure = { code: 'superseded', message: '网络或线路已变化，请重新选优' };
+          return false;
+        }
         if (replenish.replenished && replenish.newlyAddedChains.length > 0) {
           // When the race found nothing usable in the OLD pool, a promoted
           // replacement IS the verified result of this 自动选优 tap.
@@ -4353,7 +4385,17 @@ export class ProxyManagerImpl implements IProxyManager {
         this.logWarn('auto-select pool replenish failed: ' + this.errText(err));
       }
     }
-    return current() && (picked || promoted);
+    const succeeded: boolean = current() && (picked || promoted);
+    if (succeeded) {
+      this.lastAutoSelectFailure = { code: '', message: '' };
+    } else if (this.lastAutoSelectFailure.code.length === 0) {
+      this.lastAutoSelectFailure = { code: 'route_unverified', message: '候选线路验证失败，当前线路已恢复' };
+    }
+    return succeeded;
+  }
+
+  getLastAutoSelectFailure(): AutoSelectFailure {
+    return { code: this.lastAutoSelectFailure.code, message: this.lastAutoSelectFailure.message };
   }
 
   async pingNode(name: string): Promise<number> {
@@ -5276,7 +5318,7 @@ export class ProxyManagerImpl implements IProxyManager {
       newlyAddedChains: [],
       aliveBefore: 0
     };
-    if (!this.appForeground || this.poolTasksStopped || this.snapshot.networkTransitionPending ||
+    if (!this.appForeground || (!this.hotReloadSupported && !measuredAdmission) || this.poolTasksStopped || this.snapshot.networkTransitionPending ||
       this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.CHAINED) {
       return empty;
     }
@@ -5375,7 +5417,9 @@ export class ProxyManagerImpl implements IProxyManager {
         cfg.preseededFallbackChains.indexOf(active) < 0) { return unchanged; }
       const reloaded: boolean = await this.hotReloadConfig(cfg, true);
       if (!reloaded) {
-        this.logWarn('pool replenish: notCommitted reason=' + this.lastHotReloadRejectReason);
+        if (this.lastHotReloadRejectReason !== 'unsupported') {
+          this.logWarn('pool replenish: notCommitted reason=' + this.lastHotReloadRejectReason);
+        }
         return unchanged;
       }
       if (!current()) {
@@ -5865,6 +5909,7 @@ export class ProxyManagerImpl implements IProxyManager {
       this.snapshot.networkTransitionPending || this.isKernelLifecycleBusy() || !this.poolChangeDue()) { return; }
     const version: number = this.downloadedPoolVersion;
     const explicit: boolean = this.pendingPoolChanged;
+    if (!explicit && !this.hotReloadSupported) { return; }
     const generation: number = this.lifecycleGeneration;
     const epoch: number = this.networkHandoffEpoch;
     const tap: number = this.manualSelectionRevision;
@@ -7423,7 +7468,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   private async selectVerifiedRoute(group: string, leaf: string, generation: number,
     epoch: number, id: number, probeTimeoutMs: number = STARTUP_PROBE_TIMEOUT_MS,
-    deadline?: HandoffProofDeadline): Promise<number> {
+    deadline?: HandoffProofDeadline, reserveIncumbent: boolean = false): Promise<number> {
     if (this.routeWriting || !this.routeCurrent(generation, epoch, id) || isBuiltinProxyName(leaf) ||
       (this.mode === ProxyMode.CHAINED && !isStrictLandingChainName(leaf))) { return -1; }
     const tap: number = this.manualSelectionRevision;
@@ -7444,9 +7489,12 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       // A failed candidate cannot consume the incumbent's entire rollback budget.
       const remaining: number = proofDeadline.remainingMs();
-      const rollbackReserve: number = approved ? Math.min(2000, remaining * 0.4) : 0;
+      const rollbackReserve: number = approved && reserveIncumbent ? Math.min(2000, remaining * 0.4) : 0;
       const attemptBudget: number = Math.max(0, remaining - rollbackReserve);
-      const attemptDeadline: HandoffProofDeadline = proofDeadline;
+      const boundedAttemptMs: number = Math.min(attemptBudget, proofDeadline.remainingMs());
+      const attemptStartedAt: number = Date.now();
+      const attemptDeadline: HandoffProofDeadline = reserveIncumbent
+        ? new HandoffProofDeadline(attemptStartedAt, boundedAttemptMs, boundedAttemptMs) : proofDeadline;
       let measured: number = -1;
       try {
         measured = await this.writeRoute(group, leaf, generation, epoch, id, probeTimeoutMs, attemptDeadline);
@@ -7458,7 +7506,7 @@ export class ProxyManagerImpl implements IProxyManager {
         if (approved) { this.snapshot.verifiedExitReady = true; }
         return measured;
       }
-      if (approved && attemptBudget > 0 && !attemptDeadline.expired && proofDeadline.remainingMs() > 0) {
+      if (approved && proofDeadline.remainingMs() > 0) {
         const oldGroup: string = this.mode === ProxyMode.CHAINED && this.stickyTargetGroup.length > 0
           ? this.stickyTargetGroup : this.snapshot.activeGroup;
         const restored: number = old.length > 0
@@ -8122,6 +8170,7 @@ export class ProxyManagerImpl implements IProxyManager {
         // Empty entry pool / no routable group: a permanent configuration
         // failure, not a transient probe hiccup, so record it for D2-5.
         this.lastAutoSelectHadCandidates = false;
+        this.lastAutoSelectFailure = { code: 'no_candidates', message: '没有可验证的代理线路，请检查订阅或候选池' };
         return false;
       }
       this.lastAutoSelectHadCandidates = true;
@@ -8284,7 +8333,7 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       if (!current() || !validLatency(bestDelay) || bestName.length === 0) { return false; }
       const proof: number = await this.selectVerifiedRoute(plan.targetGroup, bestName, generation, epoch, id,
-        probeTimeoutMs, proofDeadline);
+        probeTimeoutMs, proofDeadline, !initial);
       if (!current() || proof <= 0) { return false; }
       this.stickyHealth.observeActive(bestName, this.tierForName(bestName));
       this.stickyHealth.recordChainProbe(bestName, bestDelay);
@@ -8315,7 +8364,9 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       return true;
     } catch (err) {
-      this.logWarn('auto-select failed: ' + this.errText(err));
+      const message: string = this.errText(err);
+      this.lastAutoSelectFailure = { code: 'selection_error', message: message };
+      this.logWarn('auto-select failed: ' + message);
       return false;
     } finally {
       // Generation guard: a stale pass cancelled by enable/restart/disable must
@@ -9269,17 +9320,11 @@ export class ProxyManagerImpl implements IProxyManager {
 
   private async hotReloadConfig(cfg: ActiveConfigResult, background: boolean = false): Promise<boolean> {
     const startedAt: number = Date.now();
-    this.lastHotReloadRejectReason = '';
     if (!this.hotReloadSupported) {
-      if (background && startedAt < this.hotReloadCooldownUntil) {
-        return false;
-      }
-      this.hotReloadCooldownUntil = startedAt + HOT_RELOAD_FAILURE_COOLDOWN_MS;
-      ProxyDiagnostics.record('hot_reload_unsupported', true, 405, 0,
-        background ? 'bg_skip' : 'fg_skip');
       this.lastHotReloadRejectReason = 'unsupported';
       return false;
     }
+    this.lastHotReloadRejectReason = '';
     if (background && startedAt < this.hotReloadCooldownUntil) {
       this.lastHotReloadRejectReason = 'cooldown';
       ProxyDiagnostics.record('hot_reload_cooldown_skip', true, 0, 0, 'cooldown');
@@ -9322,11 +9367,15 @@ export class ProxyManagerImpl implements IProxyManager {
         if (this.lastApplyKernelStatusCode === 405 || this.lastApplyKernelStatusCode === 501) {
           this.hotReloadSupported = false;
           reloadUnsupportedCode = this.lastApplyKernelStatusCode;
+          this.lastHotReloadRejectReason = 'unsupported';
+          ProxyDiagnostics.record('hot_reload_unsupported', true, this.lastApplyKernelStatusCode, 0,
+            'embedded_configs_write_rejected');
         }
         const permanent: boolean = this.lastApplyKernelStatusCode >= 400 && this.lastApplyKernelStatusCode < 500;
         this.hotReloadCooldownUntil = Date.now() + (permanent
           ? HOT_RELOAD_FAILURE_COOLDOWN_MS : HOT_RELOAD_TRANSIENT_COOLDOWN_MS);
-        return this.rejectHotReload(permanent ? 'configRejected' : 'reloadTransient');
+        return this.rejectHotReload(reloadUnsupportedCode > 0 ? 'unsupported' :
+          (permanent ? 'configRejected' : 'reloadTransient'));
       }
       if (!this.routeCurrent(generation, epoch, id)) { return false; }
       const membership: GroupMembersFetchResult = await this.fetchGroupMembersDetailed(group, undefined, proofDeadline);
