@@ -120,13 +120,18 @@ export function sanitizeDiagDetail(raw: string): string {
   if (/\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/.test(raw)) {
     return 'redacted';
   }
+  // Reject DNS-style host names as well; diagnostics only need policy tags.
+  if (/\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+\b/i.test(raw)) {
+    return 'redacted';
+  }
   let out: string = '';
   for (let i = 0; i < raw.length && out.length < 48; i++) {
     const ch: string = raw.charAt(i);
     const code: number = raw.charCodeAt(i);
     const isAlphaNum: boolean = (code >= 48 && code <= 57) ||
       (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
-    if (isAlphaNum || ch === '_' || ch === '-' || ch === ':' || ch === ' ') {
+    if (isAlphaNum || ch === '_' || ch === '-' || ch === ':' || ch === '/' ||
+      ch === ',' || ch === ' ') {
       out += ch;
     }
   }
