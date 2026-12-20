@@ -56,8 +56,11 @@ import {
 import {
   AppCoordinator,
   AppUiSnapshot,
+  BfCacheRelaxSchedule,
   BootstrapInitGate,
+  createBfCacheRelaxSchedule,
   resolveStartupAnchorMs,
+  resolveBfCacheRelaxDelay,
   shouldJoinInFlightInit
 } from '../../../main/ets/app/AppCoordinator';
 
@@ -694,6 +697,39 @@ export default function startupTimingPolicyTest() {
       expect(resolveStartupAnchorMs(Number.NaN, Number.NaN, 1234.6)).assertEqual(1235);
       expect(resolveStartupAnchorMs(Number.POSITIVE_INFINITY, -5, -1)).assertEqual(0);
       expect(resolveStartupAnchorMs(-0.5, 2500, 9000)).assertEqual(2500);
+    });
+
+    it('bfCachePressureRestoreKeepsTheForegroundDeadline', 0, () => {
+      const schedule: BfCacheRelaxSchedule = createBfCacheRelaxSchedule(1000);
+      expect(schedule.pending).assertTrue();
+      expect(schedule.deadlineMs).assertEqual(61000);
+      expect(resolveBfCacheRelaxDelay(schedule, 1000)).assertEqual(60000);
+    });
+
+    it('bfCachePressureRestoreRetainsRemainingTimeAcrossHideShow', 0, () => {
+      const schedule: BfCacheRelaxSchedule = createBfCacheRelaxSchedule(1000);
+      // onPageHide pauses only the timer; the deadline stays authoritative.
+      expect(resolveBfCacheRelaxDelay(schedule, 11000)).assertEqual(50000);
+      // A foreground return after the deadline restores immediately.
+      expect(resolveBfCacheRelaxDelay(schedule, 61000)).assertEqual(0);
+    });
+
+    it('bfCachePressureRestoreNeverCreatesDuplicateDeadlineOnResume', 0, () => {
+      const schedule: BfCacheRelaxSchedule = createBfCacheRelaxSchedule(1000);
+      const resumedAt: number = 21000;
+      const firstDelay: number = resolveBfCacheRelaxDelay(schedule, resumedAt);
+      const secondDelay: number = resolveBfCacheRelaxDelay(schedule, resumedAt);
+      expect(firstDelay).assertEqual(40000);
+      expect(secondDelay).assertEqual(firstDelay);
+      expect(schedule.deadlineMs).assertEqual(61000);
+    });
+
+    it('bfCachePressureRestoreIgnoresDisposedOrInvalidSchedules', 0, () => {
+      const disposed: BfCacheRelaxSchedule = { pending: false, deadlineMs: 61000 };
+      expect(resolveBfCacheRelaxDelay(disposed, 2000)).assertEqual(-1);
+      const invalid: BfCacheRelaxSchedule = { pending: true, deadlineMs: Number.NaN };
+      expect(resolveBfCacheRelaxDelay(invalid, 2000)).assertEqual(-1);
+      expect(resolveBfCacheRelaxDelay(invalid, Number.NaN)).assertEqual(-1);
     });
 
     it('resubscribeReplaysTheLatestSnapshotImmediately', 0, () => {

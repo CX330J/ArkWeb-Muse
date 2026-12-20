@@ -821,6 +821,43 @@ export function resolveStartupAnchorMs(explicitLaunchAnchorMs: number,
 }
 
 /**
+ * Pure BFCache relaxation schedule used by the lifecycle timer.
+ *
+ * The pressure trim is allowed to happen while the page is hidden, but the
+ * one-shot restore must retain its deadline across hide/show transitions.
+ * Keeping this calculation pure makes the deadline and remaining-delay
+ * contract testable without a device timer.
+ */
+export interface BfCacheRelaxSchedule {
+  pending: boolean;
+  deadlineMs: number;
+}
+
+export function createBfCacheRelaxSchedule(nowMs: number): BfCacheRelaxSchedule {
+  const startMs: number = Number.isFinite(nowMs) && nowMs >= 0 ? nowMs : 0;
+  const schedule: BfCacheRelaxSchedule = {
+    pending: true,
+    deadlineMs: startMs + BF_CACHE_RELAX_DELAY_MS
+  };
+  return schedule;
+}
+
+/**
+ * Returns the one-shot timer delay, 0 when the deadline has elapsed and -1
+ * when no restore is pending. This deliberately rounds up so a timer never
+ * fires before the recorded deadline because of fractional timestamps.
+ */
+export function resolveBfCacheRelaxDelay(schedule: BfCacheRelaxSchedule,
+  nowMs: number): number {
+  if (!schedule.pending || !Number.isFinite(schedule.deadlineMs) ||
+    !Number.isFinite(nowMs)) {
+    return -1;
+  }
+  const remainingMs: number = schedule.deadlineMs - nowMs;
+  return remainingMs > 0 ? Math.ceil(remainingMs) : 0;
+}
+
+/**
  * Iter 42B: pure single-flight state machine behind the process-shared
  * AppCoordinator bootstrap.
  *
@@ -1181,6 +1218,9 @@ export class AppCoordinator {
   private readonly memoryPressurePolicy: MemoryPressurePolicy = new MemoryPressurePolicy();
   /** Restores default BFCache sizing after a high-pressure trim window. */
   private bfCacheRelaxTimerId: number = -1;
+  /** Retained across page hide/show so pressure mode cannot become permanent. */
+  private bfCacheRelaxPending: boolean = false;
+  private bfCacheRelaxDeadlineMs: number = 0;
   /**
    * Iter 16D: one-shot post-load idle prefetch of the fixed Muse tab routes.
    * `idlePrefetchDone` flips true when a pass is scheduled (at most once per
@@ -7703,6 +7743,7 @@ export class AppCoordinator {
     this.cancelBackgroundTail();
     const repeated: boolean = this.pageVisible && this.lastNetworkResumeAt > 0 && Date.now() - this.lastNetworkResumeAt < 500;
     this.pageVisible = true;
+    this.resumeBfCacheRelax();
     if (this.initialized) { this.proxyManager.reconcileNetwork(); }
     if (this.pendingCloudDeliveryId.length > 0 && this.cloudLinkRetryCount >= CLOUD_LINK_MAX_ATTEMPTS) {
       this.clearCloudLinkRetry();
@@ -7783,7 +7824,9 @@ export class AppCoordinator {
     this.notificationRetryAttempt = 0;
     this.flushPendingReplies();
     this.stopLocalPushPresence();
-    this.clearBfCacheRelax();
+    // Keep the pressure restore deadline while hidden. Clearing it here would
+    // leave the live controller at the 1-page/30 s pressure policy forever.
+    this.pauseBfCacheRelax();
     // Iter 54: a backgrounded app stops the DIRECT standby pre-warm at once
     // (no probe traffic while hidden; the 60 s standby idle timer then tears
     // the probe-only kernel down).
@@ -7854,7 +7897,27 @@ export class AppCoordinator {
   /** (Re-)arms the one-shot BFCache relaxation back to defaults. */
   private armBfCacheRelax(): void {
     this.clearBfCacheRelax();
-    if (this.disposed || !this.pageVisible) {
+    const schedule: BfCacheRelaxSchedule = createBfCacheRelaxSchedule(Date.now());
+    this.bfCacheRelaxPending = schedule.pending;
+    this.bfCacheRelaxDeadlineMs = schedule.deadlineMs;
+    this.scheduleBfCacheRelax();
+  }
+
+  /** Arms a timer only while visible; the deadline remains authoritative. */
+  private scheduleBfCacheRelax(): void {
+    if (this.bfCacheRelaxTimerId !== -1) {
+      clearTimeout(this.bfCacheRelaxTimerId);
+      this.bfCacheRelaxTimerId = -1;
+    }
+    if (this.disposed || !this.pageVisible || !this.bfCacheRelaxPending) {
+      return;
+    }
+    const schedule: BfCacheRelaxSchedule = {
+      pending: this.bfCacheRelaxPending,
+      deadlineMs: this.bfCacheRelaxDeadlineMs
+    };
+    const delayMs: number = resolveBfCacheRelaxDelay(schedule, Date.now());
+    if (delayMs < 0) {
       return;
     }
     this.bfCacheRelaxTimerId = setTimeout((): void => {
@@ -7862,11 +7925,36 @@ export class AppCoordinator {
       if (this.disposed || !this.pageVisible) {
         return;
       }
+      const current: BfCacheRelaxSchedule = {
+        pending: this.bfCacheRelaxPending,
+        deadlineMs: this.bfCacheRelaxDeadlineMs
+      };
+      const remainingMs: number = resolveBfCacheRelaxDelay(current, Date.now());
+      if (remainingMs > 0) {
+        this.scheduleBfCacheRelax();
+        return;
+      }
       const controller: webview.WebviewController | null = this.controller;
       if (controller !== null) {
         configureControllerPerformance(controller, BF_CACHE_DEFAULT_SIZE, BF_CACHE_DEFAULT_TTL_SEC);
       }
-    }, BF_CACHE_RELAX_DELAY_MS);
+      this.clearBfCacheRelax();
+    }, delayMs);
+  }
+
+  /** Pauses only the active timer; keeps the pending deadline for resume. */
+  private pauseBfCacheRelax(): void {
+    if (this.bfCacheRelaxTimerId !== -1) {
+      clearTimeout(this.bfCacheRelaxTimerId);
+      this.bfCacheRelaxTimerId = -1;
+    }
+  }
+
+  /** Re-arms a retained pressure restore after the page returns foreground. */
+  private resumeBfCacheRelax(): void {
+    if (this.bfCacheRelaxPending) {
+      this.scheduleBfCacheRelax();
+    }
   }
 
   private clearBfCacheRelax(): void {
@@ -7874,6 +7962,8 @@ export class AppCoordinator {
       clearTimeout(this.bfCacheRelaxTimerId);
       this.bfCacheRelaxTimerId = -1;
     }
+    this.bfCacheRelaxPending = false;
+    this.bfCacheRelaxDeadlineMs = 0;
   }
 
   /**

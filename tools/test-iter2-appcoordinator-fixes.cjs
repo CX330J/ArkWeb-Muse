@@ -11,13 +11,18 @@ const source = fs.readFileSync(path.resolve(__dirname,
   '../entry/src/main/ets/app/AppCoordinator.ets'), 'utf8').replace(/\r/g, '');
 const ast = ts.createSourceFile('AppCoordinator.ts', source, ts.ScriptTarget.Latest, true);
 const declaration = ast.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'AppCoordinator');
+const helperNames = new Set(['createBfCacheRelaxSchedule', 'resolveBfCacheRelaxDelay']);
+const helpers = ast.statements
+  .filter(node => ts.isFunctionDeclaration(node) && node.name !== undefined &&
+    helperNames.has(node.name.text))
+  .map(node => node.getText(ast));
 function method(name) {
   const member = declaration.members.find(item => item.name?.getText(ast) === name);
   assert.ok(member, name + ' exists');
   return member.getText(ast);
 }
 function fixture(names, bindings = {}) {
-  const output = ts.transpileModule('class Fixture { ' + names.map(method).join('\n') +
+  const output = ts.transpileModule(helpers.join('\n') + '\nclass Fixture { ' + names.map(method).join('\n') +
     ' } exports.Fixture = Fixture;', { compilerOptions: {
       target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS
     } }).outputText;
@@ -83,7 +88,10 @@ test('background tail backs off to 2000 ms and completes as soon as reply settle
 test('BFCache relax requires a visible page and page hide cancels its timer', () => {
   const clock = timerHost();
   let relaxed = 0;
-  const Fixture = fixture(['armBfCacheRelax', 'clearBfCacheRelax', 'onPageHide'], {
+  const Fixture = fixture([
+    'armBfCacheRelax', 'scheduleBfCacheRelax', 'pauseBfCacheRelax',
+    'resumeBfCacheRelax', 'clearBfCacheRelax', 'onPageHide'
+  ], {
     ...clock, BF_CACHE_RELAX_DELAY_MS: 500,
     configureControllerPerformance() { relaxed++; },
     CoreServices: { logger: { warn() {} } }, TAG: 'fixture'
@@ -106,7 +114,7 @@ test('BFCache relax requires a visible page and page hide cancels its timer', ()
 
 test('page hide releases an active cloud presence lease only once', () => {
   const clock = timerHost(), releases = [];
-  const Fixture = fixture(['stopLocalPushPresence', 'onPageHide'], {
+  const Fixture = fixture(['stopLocalPushPresence', 'pauseBfCacheRelax', 'onPageHide'], {
     ...clock, CoreServices: { logger: { warn() {} } }, TAG: 'fixture'
   });
   const value = Object.assign(new Fixture(), { disposed: false, foregroundLifecycleStarted: false,
