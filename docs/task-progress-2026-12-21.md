@@ -18,15 +18,15 @@
 | O1 | Muse 网络与半屏修复基线 | 已完成（历史证据） | `839b9e5071e91b84b95563f7523abaf88fa12558`；保留已有真机限制，不能宣称稳定两秒首屏或一秒内切网 |
 | O2 | ChatGPT 同步修复 | 已完成并远端核验 | 12 套回归通过，HAP 构建成功（23s830ms）；提交 `5b2719fea6cf6547b6f202372da052ce8a608e1c` 与 origin/main 一致；真机仍待设备 |
 | O3 | Gemini 同步修复 | 已提交远端核验；13/13 套与 HAP 构建通过 | `325b262904e758f7e2580be54bb7052f2b6472ca` 与 origin/main 一致。DIRECT standby 提升同步有效模式、健康阈值及巡检策略；证明预算仍为 8500ms。本地 restool 兼容启动后完整 debug HAP（含签名）34s778ms 成功；真机待验 |
-| O4 | Omni 同步修复 | 源码已提交并远端核验；待兼容启动完整构建 | `f5576320113575d62baa7e4a25c32750f1793bc7` 与 origin/main 一致。13/13 套及 17 项 turbo 通过；三处负向内存变体均可被新测试检出。局部 restool 兼容启动已在 Gemini 完整构建验证，Omni 待串行使用；没有修改签名或 SDK |
+| O4 | Omni 同步修复 | 源码已提交并远端核验；完整 HAP 通过 | `f5576320113575d62baa7e4a25c32750f1793bc7` 与 origin/main 一致。13/13 套及 17 项 turbo 通过；三处负向内存变体均可被新测试检出。含后续直推单元的完整 debug HAP（编译、打包、签名）20s386ms 成功；没有修改签名或 SDK |
 | N1 | 通知方案包盘点与现有实现对照 | 已完成代码差距审查，配置继续核对 | 已确认 Muse 有加密 token、通用云/个人云两套协议与 Ability 冷热跳转；AGC client_id 仍占位，已登录开发者中心可见 Muse 现有应用。个人云 timer 的服务端实现在仓库外，真实事件来源及发送端点不能据客户端推断 |
 | N1a | Muse 通用设置本地通知开关 | 源码、9/9 套回归及完整 HAP 通过 | 默认开启并保存用户选择，云端接管时保留选择、关闭云后恢复；发布前反查、关闭时释放租约。Muse 经局部 restool 兼容启动成功完成 ArkTS 编译、打包及签名（18s704ms），真机待验 |
-| N2 | 通知点击与 Ability 跳转合并 | 两端源码及回归通过；Muse HAP 通过，Omni 待构建 | cloud-chat 共用冷/热入口；目标强制为导出配置的真实非隐私账号、对应服务、精确首页或会话地址；待恢复/已撤销通道拒绝点击，nonce 必须为规范安全整数。保留原有业务 open |
-| N3 | 本地 token 与推送链接 | Muse 25 项行为回归及 HAP 通过；Omni 11 项通过待构建 | 正规 PushKit token 获取/更新、加密保存及受控复制配置；配置指向真实非隐私账号，关闭后重开轮换通道，发送端生成精确会话地址。无设备时不伪造 token，不把鉴权 POST 称为裸推送链接 |
+| N2 | 通知点击与 Ability 跳转合并 | 两端源码、回归和完整 HAP 通过；待真实收发 | cloud-chat 共用冷/热入口；目标强制为导出配置的真实非隐私账号、对应服务、精确首页或会话地址；待恢复/已撤销通道拒绝点击，nonce 必须为规范安全整数。保留原有业务 open |
+| N3 | 本地 token 与推送链接 | Muse 25 项、Omni 11 项行为回归及两端 HAP 通过 | 正规 PushKit token 获取/更新、加密保存及受控复制配置；配置指向真实非隐私账号，关闭后重开轮换通道，发送端生成精确会话地址。无设备时不伪造 token，不把鉴权 POST 称为裸推送链接 |
 | N4 | 云端 Muse 直发华为 Push 配套代码 | 已提交、推送并远端核验 | `f02423aeb9811c31b33d890c43734f965d4cee50` 与 origin/main 一致；最新发送器与原 payload 契约 12/12 项通过。--check 仅离线构造签名请求，--send 才请求华为；没有部署、没有真实发送，事件触发及秘密文件供给仍需云端实际配置 |
-| N5 | 通知回归、构建与本地交付 | 待执行 | 合法/非法跳转、token 更新及失效、错误响应、重复点击、本地脚本联调；真实收发需配置与设备证据 |
+| N5 | 通知回归、构建与本地交付 | 源码、离线回归、两端 HAP 及远端核验完成；真实收发待验 | Muse 手机 `840329ff55f55244b66097070a82393c277de11d`、Omni 手机 `142654a9bc4b4d8178242b472aa160ef63c9d44b` 均 push 后核对一致；发送器单元独立交付。真实收发需 AGC 配置、云端任务事件与真机证据 |
 | V1 | 真机切网与胶囊手势复测 | 待设备 | 最近一次设备列表为空；离线回归和构建不能替代真机时延、流畅度、真实推送验收 |
-| P1 | 后续性能与稳定性优化 | 排队 | 以上收尾后依据既定目标与真实数据推进，不把未测项目标为通过 |
+| P1 | 后续性能与稳定性优化 | 继续 Muse 设置/高负载生命周期源码复核；逐帧与压力待设备 | 依据既定目标与真实数据推进；不以静态审查或 fake OS 测试替代设备性能数据 |
 
 ## 步骤记录
 
@@ -53,6 +53,9 @@
 | 19 · 发送脚本远端核验与手机端边界收尾 | sender 提交 `f02423aeb9811c31b33d890c43734f965d4cee50`，push 后 ls-remote 与本地 HEAD 完全一致。Muse 已将后台定时 renew 纳入模式锁；待恢复通道保守抑制本地重复通知，同时用独立 confirmed 检查拒绝点击；Token 读取同时核对写入 flight 与 generation。Omni 三服务 main/side 与 sender 对齐，Muse cloud-chat 仅接受规范首页或 /thread/ID，旧业务 open 路由保留；Omni 新套件 11/11 再次通过 | Muse 新增行为测试收尾，同时用局部 restool 兼容启动器串行构建 Muse / Omni；签名和 SDK 原值保留 |
 | 20 · Muse 编译校验与真实命名错误修复 | 局部 restool 兼容启动已通过 CompileResource，首次 CompileArkTS 检出新增组件状态字段 enabled 与 ArkUI 基类方法重名；Muse/Omni 两端该字段均已改为 pushEnabled，保留控件 .enabled() 用法。Muse 新增并发/待恢复点击回归已扩为 25 项，首次全通过，正同步组件改名断言 | 重新完整构建；不把 fake OS 测试通过视为 ArkTS 编译或真机通过 |
 | 21 · Muse 手机直推完整构建通过 | 修正后的 Muse `assembleHap` 完成 CompileArkTS、PackageHap、SignHap，BUILD SUCCESSFUL 18s704ms；日志位于 `.local-build/direct-cloud-push-build-20261221-compatible-final.log`。新版实际方法回归 25/25，原有相关通知回归 9/9 套通过。尚无设备安装或真实推送，系统能力提示仍保留 | 显式提交 Muse 手机单元并 push/核验；Omni nonce 已和 Muse 一致，11/11 及 Ability 恢复回归通过，接着串行完整构建 |
+| 22 · Muse 手机交付与 Omni 编译收尾 | Muse 手机提交 `840329ff55f55244b66097070a82393c277de11d` 已 push 并核对 origin/main 一致；三处仅内存回退分别触发新增 2/3/1 项失败，验证 6 个新用例确实捕捉修复。Omni 首次完整编译检出 token 掩码字段 mask 与 ArkUI 基类冲突，以及移除本地聊天标题 fallback 后遗留的必需模型字段；已更名 tokenMask 并移除该无用字段及转发。TimelyNotify MIT 许可与固定源码版本已核对，参考记录在本地 `.local-build/timelynotify-reference-20261221.md` | Omni 复跑必要回归与完整 HAP；保护原有账号日志改动并单独暂存通知部分 |
+| 23 · Omni 完整构建与双端本地交付说明 | Omni CompileArkTS、PackageHap、SignHap 全部完成，BUILD SUCCESSFUL 20s386ms；最新通知 11 项及账号/三服务/Ability/预热共 5 套回归通过。Muse cloud/push/README 已将当前入口改为直接发送指南，旧服务维护说明保留；Omni 新交付说明记录真实能力与待验事项。两端签名 HAP 已在各自 entry/build/default/outputs/default 生成，没有安装设备 | 核对 Omni 精确暂存内容回归后独立 commit/push/SHA；随后记录产物指纹及仍待真机的优化项 |
+| 24 · Omni 远端核验、产物与后续优化 | Omni 提交 `142654a9bc4b4d8178242b472aa160ef63c9d44b` 已 push，ls-remote 与 HEAD 一致；精确使用暂存 coordinator 与 HEAD 原账号测试独立回归通过，工作树仅保留原有 6 处日志字段替换及其他原差异。两端 HAP 指纹保存在 `.local-build/notification-hap-fingerprints-20261221.json`：Muse SHA256 `B82B2796D2F8BB2AE7F33D94BADDCFC6CE45670A46BD0944BD95B97EF4AF8E22`；Omni `1F6D27039C09C195BB4669ACF3F04AE5DDDB6932DC399C01F19647026753D604`。再次 hdc list targets 为 [Empty] | 本地通知单元交付完毕；继续设置导航及高负载生命周期复核，AGC、云端事件接入、真机收发/逐帧/压力均保留待验 |
 
 ## 验收边界
 
