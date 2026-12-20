@@ -229,6 +229,21 @@ process.on('beforeExit', () => {
     assert.deepEqual(f.writes, [f.names[1]]);
   }
   console.log('PASS paired sticky confirmation and its independent route proof each cover the slow dial');
+  {
+    const f = await fixture(2);
+    f.m.snapshot.verifiedExitReady = false;
+    f.m.networkObservationSettled = true;
+    f.m.bootPlanCache = { targetGroup: GROUP_FALLBACK, candidates: f.names };
+    f.m.stickyHealth.getLastGoodNode = () => f.names[0];
+    f.m.preferredBootChainName = () => '';
+    f.m.probeWebRoute = async () => { await wait(1400); return 1400; };
+    const started = now;
+    assert.equal(await complete(f.m.tryPipelinedRememberedBoot(f.m.lifecycleGeneration)), true);
+    assert.equal(now - started, 1400);
+    assert.deepEqual(f.writes, [f.names[0]]);
+    assert.equal(f.requests.length, 0, 'speculative comparisons cannot compete with the first chained document');
+  }
+  console.log('PASS remembered chained boot proves its route without speculative delay traffic on the first connection');
   finished = true;
 })().catch(err => { console.error(err.stack); process.exitCode = 1; })
   .finally(() => { NetworkWatcher.stop(); jobs.clear(); });

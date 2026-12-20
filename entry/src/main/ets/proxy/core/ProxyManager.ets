@@ -7392,10 +7392,15 @@ export class ProxyManagerImpl implements IProxyManager {
       NetworkWatcher.queryCurrentEnvironment().networkKey === networkKey &&
       this.networkObservationSettled;
     const names: Array<string> = this.autoSwitchEnabled ? this.raceOrder(plan.candidates, remembered, true) : [remembered];
-    const comparison: Promise<Array<RouteSample>> = compareProbeWindow(names, STARTUP_PROBE_CONCURRENCY,
-      PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS, PIPELINED_BG_VERIFY_HEADSTART_MS, remembered,
-      (name: string, remaining: number): Promise<number> =>
-        this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, comparisonPending), current);
+    // The first chained document must own the radio during its handshake.
+    // Parallel delay tests can make a healthy remembered route miss this
+    // short proof window. The existing heartbeat compares chains afterwards.
+    const comparison: Promise<Array<RouteSample>> = this.mode === ProxyMode.CHAINED
+      ? Promise.resolve(new Array<RouteSample>()) :
+      compareProbeWindow(names, STARTUP_PROBE_CONCURRENCY,
+        PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS, PIPELINED_BG_VERIFY_HEADSTART_MS, remembered,
+        (name: string, remaining: number): Promise<number> =>
+          this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, comparisonPending), current);
     const delay: number = await this.selectVerifiedRoute(plan.targetGroup, remembered, generation, epoch, netId,
       PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS);
     const wallMs: number = Date.now() - started;
