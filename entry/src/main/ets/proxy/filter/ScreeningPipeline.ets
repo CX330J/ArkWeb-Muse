@@ -26,13 +26,10 @@ export const PROBE_URL = 'https://www.gstatic.com/generate_204';
 /**
  * Default per-probe timeout (ms).
  *
- * P1-13: raised 4000 -> 6000 to match the empirical 2-hop chained dial +
- * TLS wall-clock (a healthy chain takes 1.45-2.20 s solo and 3.6-5.8 s on
- * badly-peered transit). A 4 s budget cut healthy-but-slow chains, marking
- * them dead before they could answer — so they never reached the finalists
- * and a worse route could win.
+ * A cellular 2-hop dial measured 5.5–6.1 s even when unified delay reported
+ * only hundreds of milliseconds. Allow headroom for the whole handshake.
  */
-export const PROBE_TIMEOUT_MS = 6000;
+export const PROBE_TIMEOUT_MS = 8500;
 /**
  * Default bounded concurrency for the network phase.
  *

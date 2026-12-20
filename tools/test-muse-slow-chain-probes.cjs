@@ -15,6 +15,9 @@ harness._compile(fs.readFileSync(file, 'utf8').split('(async () => {')[0] +
 const { managerFixture, ProxyMode, NetworkWatcher, root } = harness.exports;
 const { formatLandingChainName } = require(path.join(root, 'proxy/chain/ChainModel.ets'));
 const { PRIMARY_PROBE_URL } = require(path.join(root, 'proxy/core/ProxyConstants.ets'));
+const { GROUP_FALLBACK } = require(path.join(root, 'proxy/chain/ChainBuilder.ets'));
+const { DEFAULT_MOBILE_STICKY_POLICY, FAILOVER_MAX_WALL_MS } =
+  require(path.join(root, 'proxy/chain/StickyHealthController.ets'));
 const { http } = require('@kit.NetworkKit');
 http.RequestMethod = { GET: 'GET', PUT: 'PUT', HEAD: 'HEAD' };
 http.HttpDataType = { STRING: 0 };
@@ -53,16 +56,34 @@ async function fixture(count = 1, primaryFails = false) {
   const names = nodes.map(node => formatLandingChainName('fixture', node.name));
   m.mode = m.snapshot.mode = ProxyMode.CHAINED;
   m.snapshot.activeNode = '';
+  m.snapshot.activeGroup = GROUP_FALLBACK;
+  m.snapshot.mixedPort = 7891;
+  m.stickyTargetGroup = GROUP_FALLBACK;
   m.getLoadedNodes = () => nodes;
   m.fetchGroupMembersDetailed = async () => ({ ok: true, members: names });
   m.getProbeTargets = async () => names;
   m.scheduleValidatedPoolSave = m.persistStickyState = () => {};
+  m.schedulePendingLifecycleDrain = () => {};
+  m.fillAttributionAsync = async () => {};
+  m.schedulePostBootPoolReplenish = m.schedulePostBootSilentWarmup = () => {};
+  m.syncLiveActiveSelection = async () => {};
+  m.applyStickyTopology(names);
+  m.buildAutoSelectPlan = async () => ({ targetGroup: GROUP_FALLBACK, candidates: names });
+  const writes = [], proofs = [];
+  let selected = '';
+  m.putSelection = async (_group, leaf) => { selected = leaf; writes.push(leaf); return { ok: true }; };
+  m.fetchGroupNow = async () => selected;
   const requests = [];
   let active = 0, peak = 0;
   http.createHttp = () => {
     let owned = false;
     return {
       async request(url, options) {
+        if (options.method === 'HEAD') {
+          proofs.push({ timeout: options.readTimeout, selected });
+          await wait(Math.min(6100, options.readTimeout));
+          return { responseCode: options.readTimeout >= 6100 ? 204 : 504 };
+        }
         const parsed = new URL(url);
         const timeout = Number(parsed.searchParams.get('timeout'));
         const primary = parsed.searchParams.get('url') === PRIMARY_PROBE_URL;
@@ -76,7 +97,7 @@ async function fixture(count = 1, primaryFails = false) {
       destroy() { if (owned) { owned = false; active--; } }
     };
   };
-  return { m, names, requests, peak: () => peak };
+  return { m, names, requests, writes, proofs, peak: () => peak };
 }
 process.on('beforeExit', () => {
   if (!finished && !process.exitCode) throw Error('slow-chain regression did not finish');
@@ -104,6 +125,110 @@ process.on('beforeExit', () => {
     assert.equal(f.m.manualProbeResumeText(), '');
   }
   console.log('PASS five slow chained candidates finish across two waves, including secondary URL recovery');
+  for (const initial of [false, true]) {
+    const f = await fixture(2);
+    f.m.snapshot.verifiedExitReady = false;
+    if (initial) {
+      delete f.m.verifyAndSelectInitialExit;
+      // Reproduce a remembered proof that consumed the previous boot window.
+      f.m.bootVerificationDeadlineAt = now + 1;
+    }
+    const started = now;
+    const run = initial ? f.m.verifyAndSelectInitialExit(f.m.lifecycleGeneration) :
+      f.m.runAutoSelectInternal(false, f.m.lifecycleGeneration);
+    assert.equal(await complete(run), true);
+    assert.equal(now - started, 12200);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.proofs.length, 1);
+    assert.equal(f.proofs[0].timeout, 8500);
+    assert.ok(f.requests.every(row => row.timeout === 8500));
+  }
+  console.log('PASS chained startup and manual selection complete a 6.1 s comparison plus independent 6.1 s proof');
+  {
+    const f = await fixture(5);
+    const started = now;
+    assert.equal(await complete(f.m.probeSilentCandidates(f.names, f.m.lifecycleGeneration, true)), 5);
+    assert.equal(now - started, 12200);
+    assert.equal(f.peak(), 4);
+    assert.ok(f.requests.every(row => row.timeout === 8500));
+  }
+  console.log('PASS silent chained screening gives both waves enough time without cancelling the last wave');
+  {
+    const f = await fixture();
+    const budgets = [];
+    assert.equal(await complete(f.m.stickyHealth.checkRouteDualUrl(f.names[0],
+      async (_name, _url, budget) => { budgets.push(budget); await wait(6100); return 800; })), 800);
+    assert.deepEqual(budgets, [8500]);
+    for (const key of ['probeMinBudgetMs', 'probeMaxBudgetMs', 'verifyProbeBudgetMs', 'promoteProbeBudgetMs']) {
+      assert.equal(DEFAULT_MOBILE_STICKY_POLICY[key], 8500);
+    }
+    assert.equal(FAILOVER_MAX_WALL_MS, 30000);
+  }
+  console.log('PASS sticky health accepts a healthy slow chained response');
+  {
+    const f = await fixture(2);
+    f.m.snapshot.activeNode = f.names[0];
+    f.m.snapshot.verifiedExitReady = true;
+    let proofIndex = 0;
+    f.m.probeWebRoute = async (timeout, deadline) => {
+      proofIndex++;
+      assert.equal(timeout, 8500);
+      assert.ok(deadline.remainingMs() >= 8500);
+      await wait(proofIndex === 1 ? 8500 : 6100);
+      return proofIndex === 1 ? -1 : 6100;
+    };
+    const { HandoffProofDeadline } = require(path.join(root, 'proxy/core/HandoffProofDeadline.ets'));
+    const limit = new HandoffProofDeadline(now, 8500, 8500);
+    const started = now;
+    assert.equal(await complete(f.m.selectVerifiedRoute(GROUP_FALLBACK, f.names[1],
+      f.m.lifecycleGeneration, f.m.networkHandoffEpoch, NetworkWatcher.currentNetId(), 8500, limit, true)), -1);
+    limit.finish();
+    assert.equal(now - started, 14600);
+    assert.deepEqual(f.writes, [f.names[1], f.names[0]]);
+    assert.equal(f.m.snapshot.verifiedExitReady, true);
+  }
+  console.log('PASS a timed-out chained switch restores the incumbent with a fresh complete proof window');
+  {
+    const f = await fixture(2);
+    f.m.snapshot.networkTransitionPending = true;
+    f.m.snapshot.verifiedExitReady = false;
+    f.m.networkObservationSettled = true;
+    f.m.bootVerificationDeadlineAt = now + 8500;
+    let proofs = 0;
+    f.m.probeWebRoute = async (timeout, deadline) => {
+      proofs++;
+      assert.equal(timeout, 8500);
+      assert.ok(deadline.remainingMs() >= 8500);
+      await wait(proofs === 1 ? 8500 : 6100);
+      return proofs === 1 ? -1 : 6100;
+    };
+    const started = now;
+    assert.equal(await complete(f.m.tryHandoffPlan(
+      { targetGroup: GROUP_FALLBACK, candidates: f.names }, f.names[0], f.m.lifecycleGeneration)), true);
+    assert.equal(now - started, 14600);
+    assert.deepEqual(f.writes, f.names);
+    assert.equal(proofs, 2);
+  }
+  console.log('PASS a handoff reserve winner receives a full proof after the original boot deadline expires');
+  {
+    const f = await fixture(2);
+    f.m.snapshot.activeNode = f.names[0];
+    f.m.snapshot.verifiedExitReady = true;
+    const budgets = [];
+    f.m.probeDelay = async (name, _url, budget) => {
+      budgets.push(budget);
+      await wait(6100);
+      return name === f.names[0] ? 900 : 800;
+    };
+    const started = now;
+    assert.equal(await complete(f.m.stickySwitch(f.names[1], f.m.tierForName(f.names[1]),
+      'pool-replenish')), true);
+    assert.equal(now - started, 18300);
+    assert.equal(budgets.length, 4);
+    assert.ok(budgets.every(budget => budget === 8500));
+    assert.deepEqual(f.writes, [f.names[1]]);
+  }
+  console.log('PASS paired sticky confirmation and its independent route proof each cover the slow dial');
   finished = true;
 })().catch(err => { console.error(err.stack); process.exitCode = 1; })
   .finally(() => { NetworkWatcher.stop(); jobs.clear(); });

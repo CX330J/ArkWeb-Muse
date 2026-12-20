@@ -593,7 +593,7 @@ export default function stickyHealthControllerTest() {
     // P1-6: failover must be bounded — never scan a 60-chain pool for minutes.
     it('failoverStopsAtCandidateCap', 0, async () => {
       expect(FAILOVER_MAX_CANDIDATES).assertEqual(8);
-      expect(FAILOVER_MAX_WALL_MS).assertEqual(10000);
+      expect(FAILOVER_MAX_WALL_MS).assertEqual(30000);
       const clock = new FakeClock(1000000);
       const controller = controllerAt(clock);
       // 1 active + 12 dead near candidates, all failing.
@@ -625,8 +625,8 @@ export default function stickyHealthControllerTest() {
     it('heartbeatAndPromotionFloorsMatchTwoHopWallClock', 0, () => {
       // P1-13: a healthy 2-hop chain takes 1.45-5.8 s of dial + TLS wall-clock.
       // A 4000 ms floor cut slow-but-alive chains; both floors are now 5500 ms.
-      expect(DEFAULT_MOBILE_STICKY_POLICY.probeMinBudgetMs).assertEqual(5500);
-      expect(DEFAULT_MOBILE_STICKY_POLICY.promoteProbeBudgetMs).assertEqual(5500);
+      expect(DEFAULT_MOBILE_STICKY_POLICY.probeMinBudgetMs).assertEqual(8500);
+      expect(DEFAULT_MOBILE_STICKY_POLICY.promoteProbeBudgetMs).assertEqual(8500);
       // The min/max invariant must stay valid (min <= max).
       expect(DEFAULT_MOBILE_STICKY_POLICY.probeMaxBudgetMs >=
         DEFAULT_MOBILE_STICKY_POLICY.probeMinBudgetMs).assertTrue();

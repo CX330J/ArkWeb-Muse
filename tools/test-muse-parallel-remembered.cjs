@@ -168,8 +168,8 @@ async function test(name, action) {
     };
     assert.equal(await m.verifyAndSelectInitialExit(m.lifecycleGeneration), true);
     assert.equal(budgets.length, 2, 'one transient failure gets exactly one retry');
-    assert.equal(budgets[1], 12000, 'retry race receives its complete bounded budget');
-    assert.ok(retryDeadline - Date.now() > 11900,
+    assert.equal(budgets[1], 18000, 'retry race receives its complete bounded budget');
+    assert.ok(retryDeadline - Date.now() > 17900,
       'retry replaces the expired startup deadline before entering the race');
   });
 

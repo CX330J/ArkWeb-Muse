@@ -13,9 +13,9 @@ function exportedNumber(name) {
   return Number(match[1]);
 }
 
-assert.equal(exportedNumber('STARTUP_TOTAL_BUDGET_MS'), 10000,
-  'cold startup matches the 10 s Omni/Gemini verification window');
-assert.equal(exportedNumber('COLD_BOOT_VERIFY_RETRY_BUDGET_MS'), 12000,
+assert.equal(exportedNumber('STARTUP_TOTAL_BUDGET_MS'), 18000,
+  'cold startup reserves separate windows for a slow probe and an independent proof');
+assert.equal(exportedNumber('COLD_BOOT_VERIFY_RETRY_BUDGET_MS'), 18000,
   'the one bounded retry can contain a full slow 2-hop probe and route proof');
 assert.match(source, /const STARTUP_PROBE_TIMEOUT_MS: number = 8500;/,
   'a slow cellular 2-hop response must not be cut off at 3.5 s');
@@ -27,7 +27,7 @@ assert.ok(retryStart >= 0 && retryRace > retryStart,
 assert.match(source, /while \(!verified && current\(\) && shouldRetryColdBootVerification/,
   'the expired first-attempt deadline cannot suppress the single bounded retry');
 assert.match(source, /const STARTUP_FALLBACK_RESERVE_MS: number = 500;/,
-  'the 10 s cold-boot race leaves a full 8 s primary cellular probe window');
+  'the cold-boot comparison leaves a full primary cellular probe window');
 
 assert.match(source, /crossBearer \? STARTUP_PROBE_TIMEOUT_MS/,
   'cross-bearer handoff proof receives the full cellular probe window');

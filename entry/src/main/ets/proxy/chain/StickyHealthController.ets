@@ -151,7 +151,7 @@ export const STICKY_MAX_HOST_RECORDS: number = 512;
  * surfaces) instead of stalling the heartbeat indefinitely.
  */
 export const FAILOVER_MAX_CANDIDATES: number = 8;
-export const FAILOVER_MAX_WALL_MS: number = 10000;
+export const FAILOVER_MAX_WALL_MS: number = 30000;
 
 /**
  * Dramatic-upgrade cooldown acceleration. When a healthy candidate beats the
@@ -412,10 +412,10 @@ export const DEFAULT_MOBILE_STICKY_POLICY: StickyHealthPolicy = {
   viableMaxEwmaFail: 0.35,
   candidateBlockStreak: 3,
   defaultMedianMs: 250,
-  probeMinBudgetMs: 5500,
-  probeMaxBudgetMs: 6000,
-  verifyProbeBudgetMs: 5000,
-  promoteProbeBudgetMs: 5500,
+  probeMinBudgetMs: 8500,
+  probeMaxBudgetMs: 8500,
+  verifyProbeBudgetMs: 8500,
+  promoteProbeBudgetMs: 8500,
   initialProbeBudgetMs: 4000,
   initialConcurrency: 4
 };

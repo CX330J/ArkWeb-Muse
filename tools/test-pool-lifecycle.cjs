@@ -8,8 +8,13 @@ const harness = new Module(harnessFile, module);
 harness.filename = harnessFile;
 harness.paths = module.paths;
 harness._compile(fs.readFileSync(harnessFile, 'utf8').split('(async () => {')[0] +
-  String.fromCharCode(10) + 'module.exports = { ProxyManagerImpl, ProxyMode, ProxyRuntimeState, timers, ticks };', harnessFile);
-const { ProxyManagerImpl, ProxyMode, ProxyRuntimeState, timers, ticks } = harness.exports;
+  String.fromCharCode(10) + 'module.exports = { ProxyManagerImpl, ProxyMode, ProxyRuntimeState, timers, ticks, kit };', harnessFile);
+const { ProxyManagerImpl, ProxyMode, ProxyRuntimeState, timers, ticks, kit } = harness.exports;
+// Sibling managers use monotonic telemetry. Keep that OS boundary simulated
+// when the cross-repository lifecycle fixtures are available.
+kit['@kit.BasicServicesKit'] = {
+  systemDateTime: { TimeType: { STARTUP: 0 }, getUptime: () => 0 }
+};
 const fixtureNode = { name: 'original', type: 'ss', server: 'reserved.test', port: 443,
   airport: 'fixture', lines: ['- name: original', '  type: ss'] };
 const chainName = '落地出口 | fixture | original';
