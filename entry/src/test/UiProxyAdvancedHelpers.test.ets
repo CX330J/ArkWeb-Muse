@@ -1412,11 +1412,11 @@ export default function uiProxyAdvancedHelpersTest() {
       ];
       source.replaceAll(first);
       expect(source.totalCount()).assertEqual(2);
-      expect(source.getData(0).name).assertEqual('a');
-      expect(source.getData(1).name).assertEqual('b');
+      expect(source.getData(0).node.name).assertEqual('a');
+      expect(source.getData(1).node.name).assertEqual('b');
       // Defensive clamping: out-of-range indices resolve to a real node.
-      expect(source.getData(-5).name).assertEqual('a');
-      expect(source.getData(99).name).assertEqual('b');
+      expect(source.getData(-5).node.name).assertEqual('a');
+      expect(source.getData(99).node.name).assertEqual('b');
       // replaceAll snapshots the array — later caller mutation is invisible.
       first.push(makeNode('c', 'DE', 300, true));
       expect(source.totalCount()).assertEqual(2);
