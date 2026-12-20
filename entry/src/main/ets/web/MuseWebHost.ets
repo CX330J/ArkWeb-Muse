@@ -810,9 +810,10 @@ export struct MuseWebHost {
         if (this.startupTimeline !== null) { this.startupTimeline.mark(StartupPhase.LOAD_DISPATCH, Date.now()); }
         this.navigation.request(this.initialUrl, WebEgressGate.generation(), undefined, true);
         const headers: Array<Header> = buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage);
-        headers.push({ headerKey: 'Cache-Control', headerValue: 'no-cache' });
-        // Only the main document is revalidated. Subresources retain normal
-        // browser caching and the restored account keeps its cookie jar.
+        // Keep the browser's validated document cache available for the
+        // initial paint. The independent native HTTPS proof still controls
+        // route readiness, and all network requests remain behind the selected
+        // proxy ingress.
         this.controller.loadUrl(this.initialUrl, headers);
         appLogger.info(TAG, 'cold navigation dispatched through selected proxy');
         return true;

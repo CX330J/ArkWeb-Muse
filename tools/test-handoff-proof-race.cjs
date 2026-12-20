@@ -179,8 +179,8 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     await advance(520); await f.promise;
     assert.equal(f.at(), 520); assert.deepEqual(f.writes, [['A', 0]]); blocked(f);
     await advance(4000); assert.equal(f.m.snapshot.activeNode, 'A');
-    assert.deepEqual(f.samples, []); assert.deepEqual(f.probes, []);
-    console.log('PASS a healthy proof never waits on the reserve and late results have no side effects');
+    assert.deepEqual(f.samples, []); assert.deepEqual(f.probes, [['B', 250], ['C', 250]]);
+    console.log('PASS a healthy proof opens immediately while early reserves are canceled without side effects');
   }
   {
     const f = fixture({ web: { A: [2000, -1], B: [380, 380] }, delays: { B: [900, 45], C: [800, 155] } });
@@ -386,8 +386,8 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     await f.promise;
     assert.equal(f.result(), true);
     assert.equal(f.at(), 2380, 'a fresh reserve can replace a stalled primary after its short window');
-    assert.deepEqual(f.probes.slice(0, 2), [['B', 1200], ['C', 1200]],
-      'reserve probes wait for the first website handshake');
+    assert.deepEqual(f.probes.slice(0, 2), [['B', 250], ['C', 250]],
+      'reserve probes start early without changing the selected route');
     assert.deepEqual(f.writes.map(row => row[0]), ['A', 'B']);
     assert.equal(f.m.snapshot.activeNode, 'B');
     blocked(f);

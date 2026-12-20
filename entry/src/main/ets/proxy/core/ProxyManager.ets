@@ -597,9 +597,12 @@ export const PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS: number = 2200;
 // On a bearer change the first real web proof owns the link. A still-pending
 // proof gets a bounded parallel reserve, never a second concurrent group write.
 const HANDOFF_RESERVE_DELAY_MS: number = 250;
-// Give the first cross-bearer website handshake exclusive access to the radio.
-// The router health script uses the same delayed reserve interval.
-const CROSS_BEARER_RESERVE_DELAY_MS: number = 1200;
+// Start reserve delay probes shortly after the first cross-bearer write. A
+// remembered route can be stale on the new radio, and waiting 1.2 s before
+// sampling alternatives turned a single dead slot into an 8.5 s proof stall.
+// The reserves never change the selected route, so the primary HEAD still has
+// the radio while a small candidate set races for a fast replacement.
+const CROSS_BEARER_RESERVE_DELAY_MS: number = 250;
 const HANDOFF_RESERVE_MAX_PROBES: number = 3;
 // A transient first proof can race default-route installation. Allow one
 // delayed proof while the egress gate remains closed; a second failure is
@@ -5986,8 +5989,12 @@ export class ProxyManagerImpl implements IProxyManager {
     // Idle chained boot: prime the enabled-only pool BEFORE the first UI
     // paint, so getLoadedNodes() already shows exactly the airports the next
     // 开启代理 will use. A running kernel built this cache in startCore().
+    // A DIRECT-mode standby kernel already built and fingerprint-checked the
+    // same pool, so repeating the subscription decryption here only delays a
+    // cellular handoff.
     if (snap.chainAdvanced.enabled && this.subs !== null &&
-      this.state !== ProxyRuntimeState.RUNNING) {
+      this.state !== ProxyRuntimeState.RUNNING && !this.standbyProbeActive &&
+      this.standbyProbeStartPromise === null) {
       await this.subs.getEnabledPooledData();
     }
     // Idle Wi-Fi may never start a kernel. Restore matching history before
@@ -10476,6 +10483,12 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.networkTransitionPending = false;
     this.approvedNetworkKey = key;
     this.snapshot.approvedDirectNetworkId = networkId;
+    // A DIRECT approval has no verified proxy bearer to remember. Clearing the
+    // proxy key forces the next cellular handoff to use the cross-bearer race
+    // even when HarmonyOS reuses the same cellular netId after a Wi-Fi stay.
+    if (this.state === ProxyRuntimeState.IDLE || this.mode === ProxyMode.DIRECT) {
+      this.rememberedVerifiedNetworkKey = '';
+    }
     this.rearmStickyHeartbeatAfterEpochChange();
     if (this.lastError === UNKNOWN_WIFI_HOLD_LABEL || this.lastError === UNKNOWN_BEARER_HOLD_LABEL) { this.clearSelectionErrors(); }
     this.publish(this.state);
@@ -10520,22 +10533,28 @@ export class ProxyManagerImpl implements IProxyManager {
         await this.disableInternal(false);
       }
     } else if (action === NetworkAutoAction.ENABLE_STANDARD) {
-      if (this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.STANDARD) {
+      // IDLE/ERROR automation can let enableInternal() resolve the persisted
+      // mode directly. Calling setModeInternal() first only saves the same
+      // mode and rehydrates the subscription pool, adding avoidable latency
+      // to a Wi-Fi→cellular handoff.
+      if (this.state === ProxyRuntimeState.RUNNING && this.mode !== ProxyMode.STANDARD) {
         await this.setModeInternal(ProxyMode.STANDARD, false);
-        if (this.state !== ProxyRuntimeState.RUNNING) {
-          if (this.automationSaving || revision !== this.automationRevision ||
-            !this.sameNetwork(epoch, networkId, env.networkKey)) { return decision; }
-          await this.enableInternal(false);
-        }
+      }
+      if (this.state !== ProxyRuntimeState.RUNNING) {
+        if (this.automationSaving || revision !== this.automationRevision ||
+          !this.sameNetwork(epoch, networkId, env.networkKey)) { return decision; }
+        await this.enableInternal(false);
       }
     } else if (action === NetworkAutoAction.ENABLE_CHAINED) {
-      if (this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.CHAINED) {
+      // Same fast path for the strict chained cellular policy. The persisted
+      // chain setting is already the source of truth after direct Wi-Fi.
+      if (this.state === ProxyRuntimeState.RUNNING && this.mode !== ProxyMode.CHAINED) {
         await this.setModeInternal(ProxyMode.CHAINED, false);
-        if (this.state !== ProxyRuntimeState.RUNNING) {
-          if (this.automationSaving || revision !== this.automationRevision ||
-            !this.sameNetwork(epoch, networkId, env.networkKey)) { return decision; }
-          await this.enableInternal(false);
-        }
+      }
+      if (this.state !== ProxyRuntimeState.RUNNING) {
+        if (this.automationSaving || revision !== this.automationRevision ||
+          !this.sameNetwork(epoch, networkId, env.networkKey)) { return decision; }
+        await this.enableInternal(false);
       }
     }
     // KEEP: nothing to do.

@@ -613,15 +613,14 @@ struct Index {
                 }
               },
             onAppear: (): void => { this.coordinator.onHubSurfaceAppeared(); },
-            // Half-screen first, swipe up to full-screen. CONTINUOUS keeps
-            // the tab content height stable while the detent changes, so the
-            // half→full transition has no snap jump and the bottom buttons
-            // never flicker.
+            // Half-screen first, swipe up to full-screen. FOLLOW_DETENT
+            // updates content size after the detent settles, so a downward
+            // drag does not fight a per-frame layout resize.
             detents: [SheetSize.MEDIUM, SheetSize.LARGE],
             detentSelection: this.hubSheetSize(),
             onDetentsDidChange: (heightPx: number): void => { this.rememberHubSize(heightPx); },
             preferType: SheetType.BOTTOM,
-            scrollSizeMode: ScrollSizeMode.CONTINUOUS,
+            scrollSizeMode: ScrollSizeMode.FOLLOW_DETENT,
             dragBar: true,
             // ControlHubSheet renders its own header ✕ — no double close.
             showClose: false,
