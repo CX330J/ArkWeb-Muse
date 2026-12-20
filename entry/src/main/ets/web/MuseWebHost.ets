@@ -147,6 +147,7 @@ import {
 import { buildNotificationForegroundScript } from './WebNotificationContent';
 import { isFilePickerActive } from './WebFileChooser';
 import { WEB_SHEET_BACK_JS } from './WebSheetNavigation';
+import { WEB_DOWNLOAD_BRIDGE_JS } from './WebDownloadService';
 import { BLUR_NOTIFICATION_EDITOR_JS } from './WebNotificationKeyboard';
 import { IME_HEIGHT_VP } from '../core/constants/StorageKeys';
 import { restoreImeViewport, WebImeRecovery } from './WebImeRecovery';
@@ -662,6 +663,11 @@ export struct MuseWebHost {
   @Prop initialUrl: string = HOME_URL;
   /** Document-start scripts passed by the parent (fingerprint bootstrap etc.). */
   @Prop documentStartScripts: Array<ScriptItem> = [];
+  onWebDownloadStart: (url: string) => void = (url: string): void => {};
+  private readonly downloadScripts: Array<ScriptItem> = [{
+    script: WEB_DOWNLOAD_BRIDGE_JS,
+    scriptRules: ['https://muse.ai', 'https://www.muse.ai', 'https://app.muse.ai']
+  }];
   /** Safe-area insets for the top bar layout. */
   @Prop topInsetVp: number = 0;
   @Prop bottomInsetVp: number = 0;
@@ -2565,9 +2571,9 @@ export struct MuseWebHost {
           // NEVER (the documented default): the web page owns its overscroll,
           // so HarmonyOS edge effects cannot double-apply during a fling.
           .overScrollMode(OverScrollMode.NEVER)
-          .runJavaScriptOnDocumentStart(this.documentStartScripts.length > 0
+          .runJavaScriptOnDocumentStart((this.documentStartScripts.length > 0
             ? this.documentStartScripts
-            : this.defaultEnhancementScripts)
+            : this.defaultEnhancementScripts).concat(this.downloadScripts))
           // Iteration 24D (iter23b §2.1): the one-shot [MUSE_PERF] probe is
           // non-FCP telemetry, so it is injected after the document has
           // been parsed instead of on the critical pre-FCP path. Its
@@ -2651,6 +2657,11 @@ export struct MuseWebHost {
             this.perfTracker.markControllerAttached();
             this.logPerf();
             this.applyControllerBfCache();
+            // Register the download delegate and bridge before the first load.
+            this.onControllerReady?.(this.controller,
+              (target: string): boolean => this.navigateNotificationTarget(target),
+              (): void => { this.resumeInitialLoad(); },
+              (): void => { this.deferNotificationKeyboard(); });
             // Fail-closed: while the gate is closed, do not load ANY external
             // URL and do not preconnect. The gate watcher (onProxyGateChanged)
             // issues the deferred first load once the proxy is ready.
@@ -2669,10 +2680,9 @@ export struct MuseWebHost {
               // keeps the freshly verified proxy exit exclusively during
               // cold start.
             }
-            this.onControllerReady?.(this.controller,
-              (target: string): boolean => this.navigateNotificationTarget(target),
-              (): void => { this.resumeInitialLoad(); },
-              (): void => { this.deferNotificationKeyboard(); });
+          })
+          .onDownloadStart((event: OnDownloadStartEvent): void => {
+            if (!this.disposed) { this.onWebDownloadStart(event.url); }
           })
           .onConsole((event: OnConsoleEvent): boolean => {
             // [MUSE_PERF] is the in-page, numeric-only post-load probe

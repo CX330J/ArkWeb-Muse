@@ -6148,7 +6148,7 @@ export class AppCoordinator {
     }
     if (this.context !== null) {
       const coordinator: WebDownloadCoordinator =
-        createWebDownloadCoordinator(controller, this.context);
+        createWebDownloadCoordinator(controller, this.context, (message: string): void => { this.toast(message); });
       coordinator.attachToController();
       this.downloadCoordinator = coordinator;
       this.subscribeDownloadEvents();
@@ -7355,6 +7355,26 @@ export class AppCoordinator {
         coordinator.cancelQuietly();
       }
     }
+  }
+
+  async openCompletedDownload(): Promise<void> {
+    const coordinator = this.downloadCoordinator;
+    const context = this.context;
+    this.downloadCompleted = false;
+    this.downloadState = buildHiddenDownloadState();
+    this.syncDownloadKeeper(false);
+    this.publish();
+    if (coordinator !== null && context !== null) {
+      await coordinator.openCompletedFile(context);
+    }
+  }
+
+  noteWebDownloadStart(url: string): void {
+    this.downloadCoordinator?.onDownloadStart(url);
+  }
+
+  attachDownloadPopup(controller: webview.WebviewController): void {
+    this.downloadCoordinator?.attachPopupController(controller);
   }
 
   /** Clamp the persisted pill ratio into the safe `0.10..0.84` band. */

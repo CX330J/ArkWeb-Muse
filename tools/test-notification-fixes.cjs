@@ -44,6 +44,9 @@ const previousLoad = Module._load;
 Module._load = function (name, parent, main) {
   if (name === '@kit.PerformanceAnalysisKit') return { hilog: logger };
   if (name === '@kit.ArkWeb') return { webview: { WebDownloadDelegate: delegate } };
+  if (name === '@kit.ArkTS') return { util: { Base64Helper: class {
+    decodeSync(value) { return new Uint8Array(Buffer.from(value, 'base64')); }
+  } } };
   if (name.endsWith('/WebEgressGate')) return { WebEgressGate: { isOpen: () => true, isWaitingForRoute: () => false } };
   if (name.endsWith('/WebSchemeRouter')) return {
     SchemeActionKind: { ALLOW_IN_WEB: 'allow_in_web' },

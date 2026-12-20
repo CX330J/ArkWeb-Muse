@@ -588,6 +588,8 @@ export struct WebOAuthSheet {
             // P1-APP-15: apply the account identity IMMEDIATELY on attach,
             // before any document can be requested.
             this.applyIdentity();
+            // Bind downloads before a plain-link popup issues its first load.
+            this.onSheetWebAttached(this.popupController);
             // Per-controller back/forward cache sizing (4 pages / 5 min):
             // back from an SSO redirect is instant instead of a reload.
             configureControllerPerformance(
@@ -610,7 +612,6 @@ export struct WebOAuthSheet {
               // document and performs the navigation.
             }
             this.syncBackState();
-            this.onSheetWebAttached(this.popupController);
           })
           .onTitleReceive((event: OnTitleReceiveEvent) => {
             if (event && event.title.length > 0) {
