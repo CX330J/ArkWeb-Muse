@@ -98,9 +98,12 @@ export async function readDevicePushToken(): Promise<string> {
   throw new Error('Device token changed; retry copying');
 }
 
-export function copyPushPayload(read: () => Promise<string>): Promise<void> {
+export function copyPushPayload(read: () => Promise<string>,
+  isCurrent: () => boolean = (): boolean => true): Promise<void> {
   const operation: Promise<void> = clipboardFlight.then(async (): Promise<void> => {
+    if (!isCurrent()) { throw new Error('Push copy expired'); }
     const text: string = await read();
+    if (!isCurrent()) { throw new Error('Push copy expired'); }
     const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
     await pasteboard.getSystemPasteboard().setData(data);
   });

@@ -23,10 +23,16 @@ export struct PersonalPushPanel {
   @State private code: string = '';
   @State private status: string = '正在核对云端状态';
   @State private feedback: string = '';
+  private disposed: boolean = true;
+  private lifecycleEpoch: number = 0;
 
-  aboutToAppear(): void { this.profileChanged(); }
+  aboutToAppear(): void {
+    this.disposed = false;
+    this.profileChanged();
+  }
 
   private profileChanged(): void {
+    this.lifecycleEpoch++;
     this.ownerId = boundProfile();
     this.code = '';
     this.showBind = false;
@@ -66,7 +72,11 @@ export struct PersonalPushPanel {
     }
   }
 
-  aboutToDisappear(): void { this.code = ''; }
+  aboutToDisappear(): void {
+    this.disposed = true;
+    this.lifecycleEpoch++;
+    this.code = '';
+  }
 
   private context(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -130,14 +140,24 @@ export struct PersonalPushPanel {
   }
 
   private async copyDevice(): Promise<void> {
-    if (this.busy) { return; }
+    if (this.busy || this.disposed) { return; }
+    const epoch: number = this.lifecycleEpoch;
+    const profile: string = this.profile;
+    const isCurrent: () => boolean = (): boolean =>
+      !this.disposed && epoch === this.lifecycleEpoch && profile === this.profile;
     this.busy = true;
     try {
-      await copyRegistration(this.context());
-      this.feedback = '已复制加密的设备信息，仅交给邀请人';
+      await copyRegistration(this.context(), isCurrent);
+      if (isCurrent()) { this.feedback = '已复制加密的设备信息，仅交给邀请人'; }
     } catch (e) {
-      this.feedback = '请允许系统通知后重试';
-    } finally { this.busy = false; }
+      if (isCurrent()) { this.feedback = '请允许系统通知后重试'; }
+    } finally {
+      this.busy = false;
+      if (!this.disposed && epoch !== this.lifecycleEpoch &&
+        (!this.ownerId || this.ownerId === this.profile)) {
+        await this.apply('read');
+      }
+    }
   }
 
   @Builder

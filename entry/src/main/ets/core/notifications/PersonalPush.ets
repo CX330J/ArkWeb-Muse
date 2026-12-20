@@ -5,8 +5,8 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { refreshEnabled } from './MuseTimer';
-import { pasteboard } from '@kit.BasicServicesKit';
 import { pushService } from '@kit.PushKit';
+import { copyPushPayload } from './PushTokenStore';
 
 const STATUS_KEY: string = 'musePersonalPushStatus';
 let inFlight: boolean = false;
@@ -139,17 +139,23 @@ export function onPersonalBackground(): void {
   foregroundTimers = [];
 }
 
-export async function copyRegistration(context: common.UIAbilityContext): Promise<void> {
+export async function copyRegistration(context: common.UIAbilityContext,
+  isCurrent: () => boolean = (): boolean => true): Promise<void> {
   try {
-    if (!await notificationManager.isNotificationEnabled()) {
-      await notificationManager.requestEnableNotification(context);
-      if (!await notificationManager.isNotificationEnabled()) { throw new Error('permission'); }
-    }
-    const token = await pushService.getToken();
-    if (!/^[A-Za-z0-9_+.\/=:-]{24,512}$/.test(token)) { throw new Error('token'); }
-    const packet = await encryptedAddress(context, token);
-    const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, packet);
-    await pasteboard.getSystemPasteboard().setData(data);
+    await copyPushPayload(async (): Promise<string> => {
+      const permitted: boolean = await notificationManager.isNotificationEnabled();
+      if (!isCurrent()) { throw new Error('registration'); }
+      if (!permitted) {
+        await notificationManager.requestEnableNotification(context);
+        if (!isCurrent()) { throw new Error('registration'); }
+        const permittedNow: boolean = await notificationManager.isNotificationEnabled();
+        if (!isCurrent() || !permittedNow) { throw new Error('permission'); }
+      }
+      const token: string = await pushService.getToken();
+      if (!isCurrent()) { throw new Error('registration'); }
+      if (!/^[A-Za-z0-9_+.\/=:-]{24,512}$/.test(token)) { throw new Error('token'); }
+      return encryptedAddress(context, token);
+    }, isCurrent);
   } catch (_err) {
     throw new Error('registration');
   }
