@@ -30,6 +30,7 @@ import { US_MOBILE_DEVICE_PRESETS } from '../fingerprint/UsPersonaPresets';
 import { AccountTabView, isSwitchStageActive } from '../ui/accounts/AccountTabView';
 import { CloudPushPanel } from '../ui/accounts/CloudPushPanel';
 import { DevicePushTokenPanel } from '../ui/accounts/DevicePushTokenPanel';
+import { DirectPushPanel } from '../ui/accounts/DirectPushPanel';
 import { PersonalPushPanel } from '../ui/accounts/PersonalPushPanel';
 import { LocalNotificationPanel } from '../ui/accounts/LocalNotificationPanel';
 import { HuaweiAccountRow } from '../ui/accounts/HuaweiAccountRow';
@@ -79,6 +80,16 @@ export struct AccountTabHost {
     })
     if (CLOUD_SERVICES_ENABLED && !this.ui.activeProfile.isIncognito) {
       DevicePushTokenPanel({ isDark: this.isDark })
+      DirectPushPanel({
+        isDark: this.isDark,
+        profileId: this.ui.activeProfile.id,
+        onChange: (enabled: boolean): Promise<void> =>
+          this.coordinator?.changeDirectCloudPush(this.ui.activeProfile.id, enabled) ?? Promise.reject(new Error('应用尚未就绪')),
+        onCopy: (): Promise<void> =>
+          this.coordinator?.copyDirectCloudPush(this.ui.activeProfile.id) ?? Promise.reject(new Error('应用尚未就绪')),
+        onRetry: (): Promise<void> =>
+          this.coordinator?.restoreDirectCloudPush() ?? Promise.reject(new Error('应用尚未就绪'))
+      })
     }
     if (CLOUD_SERVICES_ENABLED && PERSONAL_PUSH_MODE && !this.ui.activeProfile.isIncognito) {
       PersonalPushPanel({

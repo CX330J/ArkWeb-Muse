@@ -57,6 +57,7 @@ function fixture() {
       if (name === '../CoreServices') return { CoreServices };
       if (name === '../constants/AppConfig') return { PERSONAL_PUSH_MODE: true };
       if (name === './MuseTimer') return { cloudOwnsChat };
+      if (name === './DirectPushSettings') return { directPushOwnsChat: () => false };
       throw new Error('Unexpected import: ' + name);
     },
     AppStorage: { setOrCreate: (key, value) => visible.set(key, value) }
@@ -169,6 +170,7 @@ for (const failWrite of [false, true]) {
     const noOpDecorator = () => {};
     vm.runInNewContext(panelJs, {
       module, ...settings, Prop: noOpDecorator, State: noOpDecorator,
+      DIRECT_PUSH_REVISION: 'directPushRevision',
       Watch: () => noOpDecorator, StorageProp: () => noOpDecorator,
       saveLocalChatNotifications: async enabled => {
         await pendingWrite;

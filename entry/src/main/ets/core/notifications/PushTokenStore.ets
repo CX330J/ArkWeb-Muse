@@ -12,6 +12,7 @@ let tokenGeneration: number = 0;
 let saveFlight: Promise<void> = Promise.resolve();
 let tokenContext: common.UIAbilityContext | null = null;
 let initFlight: Promise<void> | null = null;
+let clipboardFlight: Promise<void> = Promise.resolve();
 
 export function initializeDevicePushToken(context: common.UIAbilityContext): Promise<void> {
   if (initFlight !== null && tokenContext === context) { return initFlight; }
@@ -84,15 +85,33 @@ export function saveDevicePushToken(context: common.UIAbilityContext, token: str
 }
 
 export async function readDevicePushToken(): Promise<string> {
-  await saveFlight;
-  const encrypted: string = CoreServices.prefs.getString(DEVICE_PUSH_TOKEN_KEY, '');
-  if (encrypted.length === 0) { return ''; }
-  return CoreServices.vault.decryptString(encrypted);
+  for (let attempt: number = 0; attempt < 3; attempt++) {
+    const generation: number = tokenGeneration;
+    const flight: Promise<void> = saveFlight;
+    await flight;
+    if (generation !== tokenGeneration || flight !== saveFlight) { continue; }
+    const encrypted: string = CoreServices.prefs.getString(DEVICE_PUSH_TOKEN_KEY, '');
+    if (encrypted.length === 0) { return ''; }
+    const token: string = await CoreServices.vault.decryptString(encrypted);
+    if (generation === tokenGeneration && flight === saveFlight) { return token; }
+  }
+  throw new Error('Device token changed; retry copying');
 }
 
-export async function copyDevicePushToken(): Promise<void> {
-  const token: string = await readDevicePushToken();
-  if (token.length === 0) { throw new Error('No device token'); }
-  const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, token);
-  await pasteboard.getSystemPasteboard().setData(data);
+export function copyPushPayload(read: () => Promise<string>): Promise<void> {
+  const operation: Promise<void> = clipboardFlight.then(async (): Promise<void> => {
+    const text: string = await read();
+    const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+    await pasteboard.getSystemPasteboard().setData(data);
+  });
+  clipboardFlight = operation.catch((): void => {});
+  return operation;
+}
+
+export function copyDevicePushToken(): Promise<void> {
+  return copyPushPayload(async (): Promise<string> => {
+    const token: string = await readDevicePushToken();
+    if (token.length === 0) { throw new Error('No device token'); }
+    return token;
+  });
 }

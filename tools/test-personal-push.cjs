@@ -44,6 +44,9 @@ const remembered=[];
 const timers=compile('core/notifications/MuseTimer',
   ['boundProfile','cloudOwnsChat','recordMode','requireOwner','single','changeTimer','refreshEnabled','readTimer'],{
     CoreServices:{isInitialized:true,prefs},PERSONAL_PROFILE:'owner',CHAT_MODE:'mode',LAST_CHECK:'last',
+    DIRECT_PUSH_STATE_KEY:'directState', DIRECT_PUSH_PENDING_KEY:'directPending',
+    parseDirectPushState:raw=>raw?JSON.parse(raw):{profileId:'',pushProfileId:''},
+    changeNotificationMode:work=>work(),
     CAP_FILE:'fixture',RENEW_AFTER:30,hasRegistration:async()=>true,fs:{accessSync:()=>false},
     ensureGrant:async()=>({}),notificationManager:{isNotificationEnabled:async()=>true},remember:(_ctx,stage)=>remembered.push(stage),
     invoke:async(_,op,revision)=>{

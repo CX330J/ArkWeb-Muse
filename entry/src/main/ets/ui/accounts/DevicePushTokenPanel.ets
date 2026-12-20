@@ -59,8 +59,8 @@ export struct DevicePushTokenPanel {
     } catch (err) {
       message = copy ? '复制失败，请先刷新令牌' : '刷新失败，请检查 AGC 配置和通知权限';
     }
+    this.busy = false;
     if (!this.disposed && epoch === this.epoch) {
-      this.busy = false;
       this.feedback = message;
     }
   }

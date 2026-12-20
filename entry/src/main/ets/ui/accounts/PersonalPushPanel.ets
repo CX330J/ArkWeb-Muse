@@ -110,9 +110,12 @@ export struct PersonalPushPanel {
         this.showBind = true;
       } else {
         this.status = '未能确认云端状态，请刷新';
+        if (message === 'direct-push-active') {
+          this.feedback = '请先关闭此账号的云端 Muse 直推，再启用定时检查。';
+        }
         if (action === 'bind') {
           this.feedback = message === 'previous' ? '请先关闭原账号的云端推送' : '绑定失败，请核对本机专用授权码';
-        } else if (action === 'off' || action === 'on') {
+        } else if ((action === 'off' || action === 'on') && message !== 'direct-push-active') {
           this.feedback = message === 'profile' ? '请切换到已绑定的账号' :
             (message === 'permission' ? '请先允许系统通知' : '操作未确认，请检查网络后重试');
         }
@@ -155,7 +158,7 @@ export struct PersonalPushPanel {
   build() {
     Column({ space: 9 }) {
       Row({ space: 12 }) {
-        Text('云端推送')
+        Text('云端定时检查')
           .fontSize(TITLE_SECTION)
           .fontWeight(WEIGHT_SEMI)
           .fontColor(getPalette(this.isDark).textPrimary).layoutWeight(1)

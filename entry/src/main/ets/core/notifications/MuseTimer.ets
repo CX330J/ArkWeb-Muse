@@ -10,6 +10,8 @@ import { cryptoFramework as crypto } from '@kit.CryptoArchitectureKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { CoreServices } from '../CoreServices';
 import { PERSONAL_PROFILE, PERSONAL_SINCE } from './PersonalRoute';
+import { DIRECT_PUSH_PENDING_KEY, DIRECT_PUSH_STATE_KEY, parseDirectPushState } from './DirectPushPolicy';
+import { changeNotificationMode } from './NotificationModeLock';
 
 // Native HTTP must enter the same barrier as ArkWeb, including intentional DIRECT.
 // The ingress has no bypass list and native route invalidation closes live sockets.
@@ -386,8 +388,12 @@ export function readTimer(ctx: common.UIAbilityContext, profile: string): Promis
 }
 
 export function changeTimer(ctx: common.UIAbilityContext, enabled: boolean, profile: string): Promise<TimerReport> {
-  return single(async (): Promise<TimerReport> => {
+  return single((): Promise<TimerReport> => changeNotificationMode(async (): Promise<TimerReport> => {
     requireOwner(profile);
+    if (enabled && (CoreServices.prefs.getString(DIRECT_PUSH_PENDING_KEY, '').length > 0 ||
+      parseDirectPushState(CoreServices.prefs.getString(DIRECT_PUSH_STATE_KEY, '')).profileId === profile)) {
+      throw new Error('direct-push-active');
+    }
     const g = await ensureGrant(ctx);
     if (enabled) {
       if (!await notificationManager.isNotificationEnabled()) {
@@ -401,12 +407,16 @@ export function changeTimer(ctx: common.UIAbilityContext, enabled: boolean, prof
     await recordMode(profile, next);
     if (enabled ? !next.enabled : !next.clean || next.scheduled) { throw new Error('pending'); }
     return next;
-  });
+  }));
 }
 
 export function refreshEnabled(ctx: common.UIAbilityContext, tokenChanged: boolean = false): Promise<void> {
-  return single(async (): Promise<void> => {
+  return single((): Promise<void> => changeNotificationMode(async (): Promise<void> => {
     if (!CoreServices.isInitialized || !boundProfile()) { return; }
+    if (CoreServices.prefs.getString(DIRECT_PUSH_PENDING_KEY, '').length > 0 ||
+      parseDirectPushState(CoreServices.prefs.getString(DIRECT_PUSH_STATE_KEY, '')).profileId === boundProfile()) {
+      return;
+    }
     const last = Number(CoreServices.prefs.getString(LAST_CHECK,'0'));
     const now = Math.floor(Date.now()/1000);
     if (!tokenChanged && now >= last && now-last < 6*3600 && !fs.accessSync(ctx.cacheDir+CAP_FILE) &&
@@ -430,5 +440,5 @@ export function refreshEnabled(ctx: common.UIAbilityContext, tokenChanged: boole
       const reason = (e as Error).message;
       remember(ctx, /^(unconfirmed|pending|http|vault|activation|token|grant|command|length|previous)$/.test(reason) ? reason : stage);
     }
-  });
+  }));
 }

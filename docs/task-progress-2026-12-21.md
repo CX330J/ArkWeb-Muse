@@ -20,10 +20,10 @@
 | O3 | Gemini 同步修复 | 已提交远端核验；13/13 套与 HAP 构建通过 | `325b262904e758f7e2580be54bb7052f2b6472ca` 与 origin/main 一致。DIRECT standby 提升同步有效模式、健康阈值及巡检策略；证明预算仍为 8500ms。本地 restool 兼容启动后完整 debug HAP（含签名）34s778ms 成功；真机待验 |
 | O4 | Omni 同步修复 | 源码已提交并远端核验；待兼容启动完整构建 | `f5576320113575d62baa7e4a25c32750f1793bc7` 与 origin/main 一致。13/13 套及 17 项 turbo 通过；三处负向内存变体均可被新测试检出。局部 restool 兼容启动已在 Gemini 完整构建验证，Omni 待串行使用；没有修改签名或 SDK |
 | N1 | 通知方案包盘点与现有实现对照 | 已完成代码差距审查，配置继续核对 | 已确认 Muse 有加密 token、通用云/个人云两套协议与 Ability 冷热跳转；AGC client_id 仍占位，已登录开发者中心可见 Muse 现有应用。个人云 timer 的服务端实现在仓库外，真实事件来源及发送端点不能据客户端推断 |
-| N1a | Muse 通用设置本地通知开关 | 源码及 9/9 套回归通过；构建受环境依赖阻塞 | 默认开启并保存用户选择，个人云接管时保留选择、关闭云后恢复；发布前反查、关闭时释放租约；保存期间关闭/重开组件的成功与失败行为共 5 项通过。Muse 同样复现 CompileResource DLL 加载报 126 |
-| N2 | 通知点击与 Ability 跳转合并 | 两端实施与离线验证中 | direct cloud-chat 分支共用冷/热入口；目标强制为导出配置的真实非隐私账号、对应服务、精确首页或会话地址；保留原有业务通知 |
-| N3 | 本地 token 与推送链接 | 两端源码已实施，Muse 19 项行为回归通过；待构建及真机 | 正规 PushKit token 获取/更新、加密保存及受控复制配置；配置指向真实非隐私账号，关闭后重开轮换通道，发送端生成精确会话地址。无设备时不伪造 token，不把鉴权 POST 称为裸推送链接 |
-| N4 | 云端 Muse 直发华为 Push 配套代码 | 源码及离线回归完成，准备独立交付 | 全套 Python 67 项通过（1 项跳过）后，补齐 Muse/Omni 独立账号长度边界，最新发送器与原 payload 契约 12/12 项通过。--check 仅离线构造签名请求，--send 才请求华为；没有部署、没有真实发送，事件触发及秘密文件供给仍需云端实际配置 |
+| N1a | Muse 通用设置本地通知开关 | 源码、9/9 套回归及完整 HAP 通过 | 默认开启并保存用户选择，云端接管时保留选择、关闭云后恢复；发布前反查、关闭时释放租约。Muse 经局部 restool 兼容启动成功完成 ArkTS 编译、打包及签名（18s704ms），真机待验 |
+| N2 | 通知点击与 Ability 跳转合并 | 两端源码及回归通过；Muse HAP 通过，Omni 待构建 | cloud-chat 共用冷/热入口；目标强制为导出配置的真实非隐私账号、对应服务、精确首页或会话地址；待恢复/已撤销通道拒绝点击，nonce 必须为规范安全整数。保留原有业务 open |
+| N3 | 本地 token 与推送链接 | Muse 25 项行为回归及 HAP 通过；Omni 11 项通过待构建 | 正规 PushKit token 获取/更新、加密保存及受控复制配置；配置指向真实非隐私账号，关闭后重开轮换通道，发送端生成精确会话地址。无设备时不伪造 token，不把鉴权 POST 称为裸推送链接 |
+| N4 | 云端 Muse 直发华为 Push 配套代码 | 已提交、推送并远端核验 | `f02423aeb9811c31b33d890c43734f965d4cee50` 与 origin/main 一致；最新发送器与原 payload 契约 12/12 项通过。--check 仅离线构造签名请求，--send 才请求华为；没有部署、没有真实发送，事件触发及秘密文件供给仍需云端实际配置 |
 | N5 | 通知回归、构建与本地交付 | 待执行 | 合法/非法跳转、token 更新及失效、错误响应、重复点击、本地脚本联调；真实收发需配置与设备证据 |
 | V1 | 真机切网与胶囊手势复测 | 待设备 | 最近一次设备列表为空；离线回归和构建不能替代真机时延、流畅度、真实推送验收 |
 | P1 | 后续性能与稳定性优化 | 排队 | 以上收尾后依据既定目标与真实数据推进，不把未测项目标为通过 |
@@ -50,6 +50,9 @@
 | 16 · Gemini 完整构建恢复与直推手机单元实施 | Gemini 经局部兼容启动，CompileResource、CompileArkTS、PackageHap、SignHap 全部完成，BUILD SUCCESSFUL 34s778ms。Muse/Omni 直推手机代码实施中；设计为耐久保存绑定意图、失败恢复、每次重新启用轮换通道，避免旧配置在其他账号重用；交叉审查正补 SDK/存储故障与组件离开场景 | 完成实际方法回归后构建两端；核对已有 AGC 项目权益与设备连接，保持“离线通过”和“真机通过”区分 |
 | 17 · 直推故障回归与本地状态复核 | 云端 Python 全套 67 项 OK（1 项跳过）；Muse 实际生产方法的 19 项 fake OS 行为回归通过，覆盖绑定/存储失败、进程重启恢复、撤销后不复活、令牌更新、剪贴板串行、冷热启动和非法 nonce。补充将私人定时器后台 renew 纳入同一通知模式锁，待新增回归。AGC 只读曾确认登录后 Muse Web（com.muse.arkweb）；未修改配置，Push 权益和 Omni 项目仍未核验。hdc 为 [Empty] | 对齐 Omni 三服务首页与 sender 的 main 契约、独立 account/session 校验；完成必要回归、串行构建与各单元提交核验 |
 | 18 · 云端脚本独立单元验收 | `cloud/push/send_direct.py` 与 `DIRECT-PUSH.md` 完成本机及云端调用方式；保留旧 send/outbox 契约。最新版 `python -B -m unittest test_direct test_push.HuaweiPayloadTests` 为 12/12，通过账号长度、三服务主/子会话、离线签名、体积、拒绝重定向、脱敏及不确定投递不重发验证。Muse 现有 9 套通知回归全部通过。重新读取官方 llms 及 Push 二级索引/原文，确认匿名绑定（小于64字符）、Want data、冷热入口及前台不展示的当前行为 | 本步只提交四个脚本/说明文件及清单；手机端新增 mode lock、pending 点击门控及令牌同 tick 竞态回归继续收尾，随后完整 HAP |
+| 19 · 发送脚本远端核验与手机端边界收尾 | sender 提交 `f02423aeb9811c31b33d890c43734f965d4cee50`，push 后 ls-remote 与本地 HEAD 完全一致。Muse 已将后台定时 renew 纳入模式锁；待恢复通道保守抑制本地重复通知，同时用独立 confirmed 检查拒绝点击；Token 读取同时核对写入 flight 与 generation。Omni 三服务 main/side 与 sender 对齐，Muse cloud-chat 仅接受规范首页或 /thread/ID，旧业务 open 路由保留；Omni 新套件 11/11 再次通过 | Muse 新增行为测试收尾，同时用局部 restool 兼容启动器串行构建 Muse / Omni；签名和 SDK 原值保留 |
+| 20 · Muse 编译校验与真实命名错误修复 | 局部 restool 兼容启动已通过 CompileResource，首次 CompileArkTS 检出新增组件状态字段 enabled 与 ArkUI 基类方法重名；Muse/Omni 两端该字段均已改为 pushEnabled，保留控件 .enabled() 用法。Muse 新增并发/待恢复点击回归已扩为 25 项，首次全通过，正同步组件改名断言 | 重新完整构建；不把 fake OS 测试通过视为 ArkTS 编译或真机通过 |
+| 21 · Muse 手机直推完整构建通过 | 修正后的 Muse `assembleHap` 完成 CompileArkTS、PackageHap、SignHap，BUILD SUCCESSFUL 18s704ms；日志位于 `.local-build/direct-cloud-push-build-20261221-compatible-final.log`。新版实际方法回归 25/25，原有相关通知回归 9/9 套通过。尚无设备安装或真实推送，系统能力提示仍保留 | 显式提交 Muse 手机单元并 push/核验；Omni nonce 已和 Muse 一致，11/11 及 Ability 恢复回归通过，接着串行完整构建 |
 
 ## 验收边界
 

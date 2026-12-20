@@ -5,6 +5,7 @@ import {
   localChatNotificationsEnabled,
   saveLocalChatNotifications
 } from '../../core/notifications/NotificationPreferences';
+import { DIRECT_PUSH_REVISION } from '../../core/notifications/DirectPushPolicy';
 import {
   CAPTION, CARD_BORDER, CARD_PADDING, CARD_RADIUS, getPalette, SPACE_SM, TITLE_SECTION,
   WEIGHT_REGULAR, WEIGHT_SEMI
@@ -16,6 +17,7 @@ export struct LocalNotificationPanel {
   @Prop @Watch('refreshMode') profileId: string = '';
   @Prop @Watch('refreshMode') cloudModeRevision: number = 0;
   @StorageProp(LOCAL_CHAT_NOTIFICATIONS_KEY) @Watch('savedChoiceChanged') private savedChoice: boolean = true;
+  @StorageProp(DIRECT_PUSH_REVISION) @Watch('refreshMode') private directModeRevision: number = 0;
   onChanged: () => void = (): void => {};
   @State private choice: boolean = true;
   @State private mode: ChatNotificationMode = 'local';

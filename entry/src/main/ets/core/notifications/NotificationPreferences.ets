@@ -1,6 +1,7 @@
 import { CoreServices } from '../CoreServices';
 import { PERSONAL_PUSH_MODE } from '../constants/AppConfig';
 import { cloudOwnsChat } from './MuseTimer';
+import { directPushOwnsChat } from './DirectPushSettings';
 
 export const LOCAL_CHAT_NOTIFICATIONS_KEY: string = 'notifications.localChat.v1';
 
@@ -12,7 +13,7 @@ export function localChatNotificationsEnabled(): boolean {
 }
 
 export function chatNotificationMode(profileId: string): ChatNotificationMode {
-  if (PERSONAL_PUSH_MODE && cloudOwnsChat(profileId)) {
+  if (directPushOwnsChat(profileId) || (PERSONAL_PUSH_MODE && cloudOwnsChat(profileId))) {
     return 'cloud';
   }
   return localChatNotificationsEnabled() ? 'local' : 'off';
