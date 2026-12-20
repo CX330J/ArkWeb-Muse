@@ -337,15 +337,39 @@ void PerformLoad(const std::string &bundleCodeDir, const std::string &safeDir,
         OH_LOG_WARN(LOG_APP, "LoadCore missing safeDir, rule-set path validation may fail");
     }
 
-    // Bare library name load: see header "runtime loading conventions" item 1.
+    // Bare library name load is the normal path. Test modules can run in a
+    // separate linker namespace, though, where the sibling HAP library is not
+    // on the bare-name search path. In that case use the caller-provided
+    // bundleCodeDir as a bounded fallback. The production path remains the
+    // bare name and never depends on a guessed absolute location.
     const char *libName = "libmihomo_core.so";
+    std::vector<std::string> loadCandidates;
+    loadCandidates.emplace_back(libName);
+    if (!bundleCodeDir.empty()) {
+        loadCandidates.emplace_back(bundleCodeDir + "/libs/arm64-v8a/libmihomo_core.so");
+        loadCandidates.emplace_back(bundleCodeDir + "/libs/x86_64/libmihomo_core.so");
+        loadCandidates.emplace_back(bundleCodeDir + "/libmihomo_core.so");
+    }
     const auto began = std::chrono::steady_clock::now();
 
-    void *h = dlopen(libName, RTLD_NOW | RTLD_LOCAL);
+    void *h = nullptr;
+    std::string loadedPath;
+    std::string lastDlopenError;
+    for (const std::string &candidate : loadCandidates) {
+        dlerror();
+        h = dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (h != nullptr) {
+            loadedPath = candidate;
+            break;
+        }
+        const char *candidateError = dlerror();
+        lastDlopenError = candidateError ? std::string(candidateError)
+                                         : std::string("dlopen returned nullptr");
+    }
     if (h == nullptr) {
-        const char *e = dlerror();
         out.path = libName;
-        out.error = e ? std::string(e) : std::string("dlopen returned nullptr");
+        out.error = lastDlopenError.empty() ? std::string("dlopen returned nullptr")
+                                            : lastDlopenError;
         {
             std::lock_guard<std::mutex> coreLock(g_coreMutex);
             g_core.loadError = out.error;
@@ -387,7 +411,7 @@ void PerformLoad(const std::string &bundleCodeDir, const std::string &safeDir,
             g_core.loadError = out.error;
         }
         OH_LOG_ERROR(LOG_APP, "dlopen ok but kernel symbols missing path=%{public}s",
-                     libName);
+                     loadedPath.c_str());
         return;
     }
 
@@ -402,7 +426,7 @@ void PerformLoad(const std::string &bundleCodeDir, const std::string &safeDir,
         g_core.fnLastError = fnLastError;
         g_core.fnFree = fnFree;
         g_core.fnNormalize = fnNormalize;
-        g_core.libPath = libName;
+        g_core.libPath = loadedPath;
         g_core.version = version;
         g_core.loadError.clear();
     }
@@ -412,11 +436,11 @@ void PerformLoad(const std::string &bundleCodeDir, const std::string &safeDir,
     OH_LOG_INFO(LOG_APP,
                 "dlopen ok path=%{public}s version=%{public}s hasCore=%{public}d "
                 "symbols=%{public}d durationMs=%{public}lld",
-                libName, version.c_str(), static_cast<int>(hasCore), symbols,
+                 loadedPath.c_str(), version.c_str(), static_cast<int>(hasCore), symbols,
                 static_cast<long long>(elapsed));
 
     out.ok = true;
-    out.path = libName;
+    out.path = loadedPath;
     out.version = version;
     out.symbols = symbols;
 }

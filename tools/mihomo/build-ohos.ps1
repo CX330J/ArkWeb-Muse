@@ -49,6 +49,8 @@ foreach ($generatedPath in @($binaryPath, $headerPath)) {
 Get-ChildItem -LiteralPath $sourcePath -Force |
   Where-Object { $_.Name -notin @('.git', 'libmihomo_core.so', 'libmihomo_core.h') } |
   Copy-Item -Destination $BUILD -Recurse -Force
+Get-ChildItem -LiteralPath $BUILD -Recurse -File |
+  ForEach-Object { $_.IsReadOnly = $false }
 Copy-Item (Join-Path $PSScriptRoot 'cshared_main.go') $BUILD
 Copy-Item (Join-Path $PSScriptRoot 'subscription.go') $BUILD
 # Patch the private source copy. Browser forwarding must cover the same
@@ -57,6 +59,11 @@ Copy-Item (Join-Path $PSScriptRoot 'subscription.go') $BUILD
 if ($LASTEXITCODE -ne 0) { throw 'TCP forwarding timeout patch failed.' }
 & python (Join-Path $PSScriptRoot 'patch_chain_timing.py') $BUILD
 if ($LASTEXITCODE -ne 0) { throw 'Chained connection timing patch failed.' }
+& python (Join-Path $PSScriptRoot 'patch_listener_cleanup.py') $BUILD
+if ($LASTEXITCODE -ne 0) { throw 'Listener cleanup patch failed.' }
+& python (Join-Path $PSScriptRoot 'patch_route_lifecycle.py') $BUILD
+if ($LASTEXITCODE -ne 0) { throw 'Route lifecycle patch failed.' }
+Copy-Item (Join-Path $PSScriptRoot 'route_stop.go') (Join-Path $BUILD 'hub/route/stop_embed.go')
 
 $sdkRoot = $env:DEVECO_SDK_HOME
 if ([string]::IsNullOrWhiteSpace($sdkRoot)) {

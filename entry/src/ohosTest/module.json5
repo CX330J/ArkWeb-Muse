@@ -8,6 +8,11 @@
       "2in1"
     ],
     "pages": "$profile:viewport_pages",
+    "requestPermissions": [
+      {
+        "name": "ohos.permission.INTERNET"
+      }
+    ],
     "abilities": [
       {
         "name": "ViewportTestAbility",

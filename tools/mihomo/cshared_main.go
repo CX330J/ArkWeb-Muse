@@ -41,6 +41,7 @@ const coreVersion = "ohos-mihomo-socks"
 
 var (
 	mu                sync.Mutex
+	lifecycleMu       sync.Mutex
 	running           bool
 	lastError         string
 	curConfig         *config.Config
@@ -77,6 +78,8 @@ func MihomoInit(cfgPath *C.char) (ret C.int) {
 			ret = -2
 		}
 	}()
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
 
 	if cfgPath == nil {
 		setErr(errors.New("config path is nil"))
@@ -108,6 +111,8 @@ func MihomoStart() (ret C.int) {
 			ret = -2
 		}
 	}()
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
 
 	mu.Lock()
 	cfg := curConfig
@@ -154,15 +159,24 @@ func MihomoStop() (ret C.int) {
 			ret = -2
 		}
 	}()
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
 
 	mu.Lock()
 	wasRunning := running
+	hasController := controllerStarted
 	running = false
 	mu.Unlock()
 
-	if !wasRunning {
+	if !wasRunning && !hasController {
 		return 0
 	}
+	// Invalidate and close the controller before listener cleanup so no new
+	// controller request can race with listener state teardown.
+	route.StopEmbedServer()
+	mu.Lock()
+	controllerStarted = false
+	mu.Unlock()
 	// executor.Shutdown 关闭所有 listener 与连接
 	executor.Shutdown()
 	setErr(nil)
