@@ -596,6 +596,10 @@ export const PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS: number = 2200;
 // On a bearer change the first real web proof owns the link. A still-pending
 // proof gets a bounded parallel reserve, never a second concurrent group write.
 const HANDOFF_RESERVE_DELAY_MS: number = 250;
+// Give the first cross-bearer website handshake exclusive access to the radio.
+// The router health script uses the same delayed reserve interval.
+const CROSS_BEARER_RESERVE_DELAY_MS: number = 1200;
+const HANDOFF_RESERVE_MAX_PROBES: number = 3;
 // A transient first proof can race default-route installation. Allow one
 // delayed proof while the egress gate remains closed; a second failure is
 // terminal for this network epoch.
@@ -7498,7 +7502,7 @@ export class ProxyManagerImpl implements IProxyManager {
       .filter((name: string): boolean => canUsePipelinedRememberedBoot(mode, name, plan.candidates, true, true));
     if (order.length === 0) { return false; }
     const primary: string = order[0];
-    const reserve: Array<string> = order.slice(1);
+    const reserve: Array<string> = order.slice(1, 1 + HANDOFF_RESERVE_MAX_PROBES);
     const crossBearer: boolean = this.rememberedVerifiedNetworkKey.length === 0 ||
       this.rememberedVerifiedNetworkKey !== key;
     const sampled: Array<string> = [primary];
@@ -7507,7 +7511,7 @@ export class ProxyManagerImpl implements IProxyManager {
       PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS;
     const handoffWallLimit: number = crossBearer ? STARTUP_PROBE_TIMEOUT_MS : PIPELINED_SLOT0_MAX_WALL_MS;
     const deadline: HandoffProofDeadline = new HandoffProofDeadline(started,
-      handoffProbeWindow, handoffWallLimit);
+      PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS, handoffWallLimit);
     // Only this handoff owns these read-only /delay calls. A successful
     // proof must not leave the other probes competing with the first page.
     const reservesInFlight: Set<() => void> = new Set<() => void>();
@@ -7523,7 +7527,7 @@ export class ProxyManagerImpl implements IProxyManager {
         const elapsed: number = Math.max(0, Date.now() - started);
         const budget: number = Math.min(STARTUP_PROBE_TIMEOUT_MS,
           (crossBearer ? 0 : HANDOFF_RESERVE_DELAY_MS) + STARTUP_PROBE_TIMEOUT_MS - elapsed);
-        comparison = compareProbeWindow(group, group.length, budget, PIPELINED_BG_VERIFY_HEADSTART_MS, '',
+        comparison = compareProbeWindow(group, group.length, budget, STARTUP_GRACE_AFTER_FIRST_MS, '',
           (name: string, remaining: number): Promise<number> => {
             sampled.push(name);
             return this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, reservesInFlight,
@@ -7552,9 +7556,11 @@ export class ProxyManagerImpl implements IProxyManager {
       if (this.expediteHandoff === launch) { this.expediteHandoff = null; }
       if (current()) { startReserve(); }
     };
-    if (reserve.length > 0 && !crossBearer) {
+    if (reserve.length > 0) {
       if (!this.appForeground) { this.expediteHandoff = launch; }
-      timer = setTimeout(launch, this.appForeground ? HANDOFF_RESERVE_DELAY_MS : HIDDEN_HANDOFF_RESERVE_DELAY_MS);
+      const reserveDelay: number = crossBearer ? CROSS_BEARER_RESERVE_DELAY_MS :
+        this.appForeground ? HANDOFF_RESERVE_DELAY_MS : HIDDEN_HANDOFF_RESERVE_DELAY_MS;
+      timer = setTimeout(launch, reserveDelay);
     }
     let primaryMs: number = 0;
     let selected: string = primary;
@@ -7563,7 +7569,6 @@ export class ProxyManagerImpl implements IProxyManager {
     try {
       const primaryProof: Promise<number> = this.selectVerifiedRoute(plan.targetGroup, primary, generation, epoch, netId,
         handoffWallLimit, deadline);
-      if (crossBearer && reserve.length > 0) { startReserve(); }
       const proof: number = await primaryProof;
       deadline.finish();
       primaryMs = Math.max(0, Date.now() - started);
@@ -7683,6 +7688,14 @@ export class ProxyManagerImpl implements IProxyManager {
         this.logWarn('web route proof timeout elapsed=' + (Date.now() - started).toString() +
           'ms limit=' + timeoutMs.toString() + 'ms');
         return -1;
+      }
+      const timing: http.PerformanceTiming = response.performanceTiming;
+      if (timing !== undefined && timing !== null) {
+        this.logInfo('web proof timing dns=' + timing.dnsTiming.toFixed(0) +
+          'ms tcp=' + timing.tcpTiming.toFixed(0) + 'ms tls=' + timing.tlsTiming.toFixed(0) +
+          'ms firstByte=' + timing.firstReceiveTiming.toFixed(0) +
+          'ms total=' + timing.totalFinishTiming.toFixed(0) + 'ms wall=' +
+          (Date.now() - started).toString() + 'ms');
       }
       const code: number = response.responseCode;
       if (code < 200 || code >= 300) {

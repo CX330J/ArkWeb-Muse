@@ -230,6 +230,57 @@ process.on('beforeExit', () => {
   }
   console.log('PASS a handoff reserve winner receives a full proof after the original boot deadline expires');
   {
+    const f = await fixture(8, false, [], 900);
+    f.m.snapshot.networkTransitionPending = true;
+    f.m.snapshot.verifiedExitReady = false;
+    f.m.networkObservationSettled = true;
+    const started = now;
+    assert.equal(await complete(f.m.tryHandoffPlan(
+      { targetGroup: GROUP_FALLBACK, candidates: f.names }, f.names[0], f.m.lifecycleGeneration)), true);
+    assert.equal(now - started, 900);
+    assert.equal(f.requests.length, 0, 'a fast cross-bearer website proof finishes before speculative traffic starts');
+    assert.deepEqual(f.writes, [f.names[0]]);
+  }
+  console.log('PASS a fast cross-bearer proof owns the radio before the delayed reserve');
+  {
+    const reserveDelays = Array(8).fill(8500);
+    reserveDelays[1] = 1600;
+    const f = await fixture(8, false, reserveDelays);
+    f.m.snapshot.networkTransitionPending = true;
+    f.m.snapshot.verifiedExitReady = false;
+    f.m.networkObservationSettled = true;
+    const originalCreate = http.createHttp;
+    let headCount = 0, cancelledHead = 0;
+    http.createHttp = () => {
+      const request = originalCreate();
+      let head = false, completed = false;
+      return {
+        async request(url, options) {
+          if (options.method !== 'HEAD') return request.request(url, options);
+          head = true;
+          const first = ++headCount === 1;
+          await wait(first ? 8500 : 500);
+          completed = true;
+          return { responseCode: first ? 504 : 204 };
+        },
+        destroy() {
+          if (head && !completed) cancelledHead++;
+          request.destroy();
+        }
+      };
+    };
+    const started = now;
+    assert.equal(await complete(f.m.tryHandoffPlan(
+      { targetGroup: GROUP_FALLBACK, candidates: f.names }, f.names[0], f.m.lifecycleGeneration)), true);
+    assert.equal(now - started, 3350, 'a fresh reserve cancels the stale primary without waiting 8.5 s');
+    assert.equal(cancelledHead, 1);
+    assert.equal(headCount, 2, 'the reserve still needs an independent website proof');
+    assert.equal(f.requests.length, 3, 'cross-bearer fallback is limited to three read-only probes');
+    assert.equal(f.writes.length, 2);
+    assert.notEqual(f.writes[0], f.writes[1]);
+  }
+  console.log('PASS a fresh reserve cancels a stalled cross-bearer proof and independently verifies its replacement');
+  {
     const f = await fixture(2);
     f.m.snapshot.activeNode = f.names[0];
     f.m.snapshot.verifiedExitReady = true;
