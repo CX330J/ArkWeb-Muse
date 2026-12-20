@@ -16,7 +16,7 @@
     "metadata": [
       {
         "name": "client_id",
-        "value": "6917624150739330829"
+        "value": "YOUR_AGC_CLIENT_ID"
       }
     ],
     "requestPermissions": [
@@ -81,7 +81,13 @@
             ]
           },
           {
-            "actions": [""],
+            "entities": [
+              "entity.system.browser"
+            ],
+            "actions": [
+              "action.view",
+              "ohos.want.action.viewData"
+            ],
             "uris": [
               {
                 "scheme": "musearkweb",
@@ -110,7 +116,11 @@
             ]
           },
           {
+            "entities": [
+              "entity.system.browser"
+            ],
             "actions": [
+              "action.view",
               "ohos.want.action.viewData"
             ],
             "uris": [
@@ -118,6 +128,26 @@
                 "scheme": "musearkweb",
                 "host": "push",
                 "pathStartWith": "/"
+              }
+            ]
+          },
+          {
+            "entities": [
+              "entity.system.browser"
+            ],
+            "actions": [
+              "action.view",
+              "ohos.want.action.viewData"
+            ],
+            "uris": [
+              {
+                "scheme": "musearkweb",
+                "host": "thread",
+                "pathStartWith": "/"
+              },
+              {
+                "scheme": "musearkweb",
+                "host": "main"
               }
             ]
           }

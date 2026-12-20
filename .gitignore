@@ -41,6 +41,8 @@ node_modules/
 signing/
 .env
 .env.*
+agconnect-services.json
+**/agconnect-services.json
 local.properties
 
 # ===== Logs & OS noise =====
