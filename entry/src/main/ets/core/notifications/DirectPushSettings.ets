@@ -183,7 +183,9 @@ export function changeDirectPush(context: common.UIAbilityContext, profileId: st
 }
 
 export function copyDirectPushConfiguration(profileId: string): Promise<void> {
-  return serializeOperation((): Promise<void> => copyPushPayload(async (): Promise<string> => {
+  const priorSettings: Promise<void> = settingsFlight;
+  const copying: Promise<void> = copyPushPayload(async (): Promise<string> => {
+    await priorSettings;
     const state: DirectPushState = directPushState();
     if (directPushNeedsRecovery() || state.profileId !== profileId || state.pushProfileId.length === 0) {
       throw new Error('请先为当前账号开启云端直推');
@@ -195,5 +197,6 @@ export function copyDirectPushConfiguration(profileId: string): Promise<void> {
       profileId: profileId, serviceId: 'muse'
     };
     return JSON.stringify(config);
-  }));
+  });
+  return serializeOperation((): Promise<void> => copying);
 }

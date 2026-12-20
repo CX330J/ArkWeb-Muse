@@ -53,6 +53,9 @@ const code = Object.fromEntries([
   'DirectPushPolicy', 'DirectPushSettings', 'NotificationModeLock', 'NotificationModels',
   'NotificationPreferences', 'PushTokenPolicy', 'PushTokenStore'
 ].map(name => [name, compile(read(notification(name)))]));
+if (process.env.ARKWEB_DIRECT_PUSH_SETTINGS_SOURCE_FILE) {
+  code.DirectPushSettings = compile(fs.readFileSync(process.env.ARKWEB_DIRECT_PUSH_SETTINGS_SOURCE_FILE, 'utf8'));
+}
 const appConfig = load(compile(read('core/constants/AppConfig')));
 const policy = load(code.DirectPushPolicy);
 const models = load(code.NotificationModels, {}, { '../constants/AppConfig': appConfig });
@@ -542,6 +545,107 @@ test('the raw Token and the configuration share one clipboard write queue', asyn
   assert.equal(r.os.copied[0], token);
   assert.equal(JSON.parse(r.os.copied[1]).profileId, profileId);
 });
+
+test('a configuration reserves its clipboard position while an earlier setting is pending',
+  { timeout: 2000 }, async () => {
+    const r = runtime();
+    const started = deferred(), release = deferred();
+    r.os.hooks.beforeBind = () => { started.finish(); return release.promise; };
+    const enabling = enable(r);
+    await started.promise;
+    const config = r.settings.copyDirectPushConfiguration(profileId);
+    const raw = r.tokens.copyDevicePushToken();
+    try {
+      await tick();
+      assert.deepEqual(r.os.copied, [], 'The later raw copy cannot pass the reserved configuration');
+    } finally {
+      release.finish();
+      await Promise.all([enabling, config, raw]);
+    }
+    assert.equal(r.os.copied.length, 2);
+    assert.equal(JSON.parse(r.os.copied[0]).pushProfileId, r.settings.directPushState().pushProfileId);
+    assert.equal(r.os.copied[1], token);
+  });
+
+test('multiple configurations queued behind a setting finish before raw without a dependency cycle',
+  { timeout: 2000 }, async () => {
+    const r = runtime();
+    const started = deferred(), release = deferred();
+    r.os.hooks.beforeBind = () => { started.finish(); return release.promise; };
+    const enabling = enable(r);
+    await started.promise;
+    const first = r.settings.copyDirectPushConfiguration(profileId);
+    const second = r.settings.copyDirectPushConfiguration(profileId);
+    const raw = r.tokens.copyDevicePushToken();
+    try {
+      await tick();
+      assert.deepEqual(r.os.copied, []);
+    } finally {
+      release.finish();
+      await Promise.all([enabling, first, second, raw]);
+    }
+    assert.equal(r.os.copied.length, 3);
+    for (const value of r.os.copied.slice(0, 2)) {
+      assert.equal(JSON.parse(value).pushProfileId, r.settings.directPushState().pushProfileId);
+      assert.equal(JSON.parse(value).profileId, profileId);
+    }
+    assert.equal(r.os.copied[2], token);
+  });
+
+test('a preceding off rejects the reserved configuration and releases both queues for later work',
+  { timeout: 2000 }, async () => {
+    const r = runtime();
+    await enable(r);
+    const started = deferred(), release = deferred();
+    r.os.hooks.beforeUnbind = () => { started.finish(); return release.promise; };
+    const off = disable(r);
+    await started.promise;
+    const rejectedConfig = assert.rejects(r.settings.copyDirectPushConfiguration(profileId), /开启云端直推/);
+    const raw = r.tokens.copyDevicePushToken();
+    try {
+      await tick();
+      assert.deepEqual(r.os.copied, [], 'A rejected configuration still keeps its invocation order');
+    } finally {
+      release.finish();
+      await Promise.all([off, rejectedConfig, raw]);
+    }
+    assertOff(r);
+    assert.deepEqual(r.os.copied, [token]);
+    r.os.hooks = {};
+    await enable(r);
+    await r.settings.copyDirectPushConfiguration(profileId);
+    assert.equal(r.os.copied.length, 2);
+    assert.equal(JSON.parse(r.os.copied[1]).profileId, profileId);
+  });
+
+test('a failed preceding setting does not block reserved copies or later settings',
+  { timeout: 2000 }, async () => {
+    const r = runtime();
+    const started = deferred(), release = deferred();
+    r.os.hooks.beforeBind = async () => {
+      started.finish();
+      await release.promise;
+      throw new Error('fixture SDK unavailable');
+    };
+    const failedSetting = assert.rejects(enable(r), /状态未确认/);
+    await started.promise;
+    const rejectedConfig = assert.rejects(r.settings.copyDirectPushConfiguration(profileId), /开启云端直推/);
+    const raw = r.tokens.copyDevicePushToken();
+    try {
+      await tick();
+      assert.deepEqual(r.os.copied, [], 'A pending failed setting must not let raw bypass a reserved copy');
+    } finally {
+      release.finish();
+      await Promise.all([failedSetting, rejectedConfig, raw]);
+    }
+    assertOff(r);
+    assert.deepEqual(r.os.copied, [token]);
+    r.os.hooks = {};
+    await enable(r);
+    await r.settings.copyDirectPushConfiguration(profileId);
+    assert.equal(r.os.copied.length, 2);
+    assert.equal(JSON.parse(r.os.copied[1]).profileId, profileId);
+  });
 
 test('direct push and the personal timer cannot both win when either setting starts first', async () => {
   for (const directFirst of [true, false]) {
