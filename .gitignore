@@ -57,3 +57,6 @@ Thumbs.db
 # Local implementation workspaces and deployable bundles
 .codex-work/
 cloud/push/dist/
+
+# Generated emulator proxy core; reproduce with tools/mihomo/build-ohos.ps1.
+entry/libs/x86_64/libmihomo_core.so
