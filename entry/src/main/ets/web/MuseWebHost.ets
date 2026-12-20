@@ -168,7 +168,8 @@ import {
 import { StartupPhase, StartupTimelineTracker } from './StartupTimingPolicy';
 import {
   buildDefaultEnhancementScripts,
-  buildDeferredEnhancementScripts
+  buildDeferredEnhancementScripts,
+  ICON_BOOST_JS
 } from './WebEnhancementScripts';
 import {
   ANR_GRACE_PERIOD_MS,
@@ -956,6 +957,32 @@ export struct MuseWebHost {
     buildDefaultEnhancementScripts();
   private readonly deferredEnhancementScripts: Array<ScriptItem> =
     buildHostDeferredEnhancementScripts();
+  private iconBoostDispatched: boolean = false;
+
+  private documentStartScriptsForLoad(): Array<ScriptItem> {
+    const source: Array<ScriptItem> = this.documentStartScripts.length > 0
+      ? this.documentStartScripts : this.defaultEnhancementScripts;
+    const result: Array<ScriptItem> = [];
+    for (let i: number = 0; i < source.length; i++) {
+      if (source[i].script !== ICON_BOOST_JS) {
+        result.push(source[i]);
+      }
+    }
+    return result;
+  }
+
+  private dispatchIconBoostAfterPaint(): void {
+    if (this.iconBoostDispatched || this.disposed || !this.canTouchController() ||
+      !isMuseOrigin(this.currentUrlSafe())) {
+      return;
+    }
+    this.iconBoostDispatched = true;
+    this.controller.runJavaScript(ICON_BOOST_JS).catch((): void => {
+      if (!this.disposed) {
+        this.iconBoostDispatched = false;
+      }
+    });
+  }
 
   aboutToAppear(): void {
     // Iter 51: a recycled instance may re-appear after a teardown. A
@@ -970,6 +997,7 @@ export struct MuseWebHost {
     this.retainedNetworkDocument = false;
     this.firstLoadDone = false;
     this.firstLoadCompleted = false;
+    this.iconBoostDispatched = false;
     this.needsReloadOnGateOpen = false;
     this.deferredRenderRecovery = false;
     this.renderRecoveryNotBeforeMs = 0;
@@ -2645,9 +2673,7 @@ export struct MuseWebHost {
           // NEVER (the documented default): the web page owns its overscroll,
           // so HarmonyOS edge effects cannot double-apply during a fling.
           .overScrollMode(OverScrollMode.NEVER)
-          .runJavaScriptOnDocumentStart((this.documentStartScripts.length > 0
-            ? this.documentStartScripts
-            : this.defaultEnhancementScripts).concat(this.downloadScripts))
+          .runJavaScriptOnDocumentStart(this.documentStartScriptsForLoad().concat(this.downloadScripts))
           // Iteration 24D (iter23b §2.1): the one-shot [MUSE_PERF] probe is
           // non-FCP telemetry, so it is injected after the document has
           // been parsed instead of on the critical pre-FCP path. Its
@@ -2860,6 +2886,7 @@ export struct MuseWebHost {
             if (this.disposed) {
               return;
             }
+            this.iconBoostDispatched = false;
             this.onWebSheetChange?.(false);
             if (event.url === 'about:blank' ||
               ((!this.proxyGateReady || !WebEgressGate.isOpen()) && !this.coldTransportAvailable())) {
@@ -2904,6 +2931,7 @@ export struct MuseWebHost {
               this.coldNavigationEnded = true;
               this.perfTracker.markPageEnd();
               if (this.startupTimeline !== null) { this.startupTimeline.mark(StartupPhase.PAGE_END, Date.now()); }
+              this.dispatchIconBoostAfterPaint();
             }
             if (this.disposed || event.url === 'about:blank' ||
               (event.url.startsWith('http') && !this.navigation.matches(event.url))) {
@@ -2949,6 +2977,7 @@ export struct MuseWebHost {
             this.resetInitialRetryState();
             // Page end is the fallback when LCP is not reported.
             this.schedulePostPaintPrewarm();
+            this.dispatchIconBoostAfterPaint();
             if (event.url && isMuseOrigin(event.url)) {
               this.lastRealUrl = event.url;
             }
@@ -2989,6 +3018,7 @@ export struct MuseWebHost {
               this.perfTracker.markFirstContentfulPaint(event.firstContentfulPaintMs);
               if (this.startupTimeline !== null) { this.startupTimeline.markFcpRelative(event.firstContentfulPaintMs); }
               appLogger.info(TAG, 'cold navigation painted ready=0');
+              this.dispatchIconBoostAfterPaint();
               return;
             }
             // D1: first real paint — retire the startup overlay immediately
@@ -3012,6 +3042,7 @@ export struct MuseWebHost {
               this.startupTimeline.markFcpRelative(event.firstContentfulPaintMs);
             }
             this.perfTracker.markFirstContentfulPaint(event.firstContentfulPaintMs);
+            this.dispatchIconBoostAfterPaint();
             this.logPerf();
             this.armPostPaintPrewarmFallback();
           })

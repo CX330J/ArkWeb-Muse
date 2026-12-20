@@ -41,7 +41,7 @@ const members = [
   'isTransientWebError', 'onProxyGateChanged', 'executePendingNavCommand',
   'currentUrlSafe', 'canTouchController', 'performRenderReload',
   'onNativeForegroundChanged', 'onWebSurfaceVisibilityChanged', 'resumeInitialRetry',
-  'dismissContinuityRecovery', 'coldTransportAvailable'
+  'dismissContinuityRecovery', 'coldTransportAvailable', 'dispatchIconBoostAfterPaint'
 ].map(method);
 const events = ['onErrorReceive', 'onHttpErrorReceive', 'onPageBegin', 'onPageEnd',
   'onPageVisible', 'onFirstContentfulPaint'].map(callback);
@@ -57,7 +57,8 @@ function fixture(verb = 'GET', url = HOME_URL) {
   let now = 0, seq = 0, epoch = 3, open = true, current = url;
   const timers = new Map(), loads = [], network = [];
   const ctx = {
-    ...nav, ...policy, ...config, HOME_URL, TAG: 'test', ERROR_PAGE_RAWFILE: errorPage, $rawfile: name => 'resource://rawfile/' + name,
+    ...nav, ...policy, ...config, HOME_URL, TAG: 'test', ICON_BOOST_JS: '',
+    ERROR_PAGE_RAWFILE: errorPage, $rawfile: name => 'resource://rawfile/' + name,
     INITIAL_GET_RETRY_DELAY_MS: delay, StartupOverlayEvent: {}, WebNavCommand: { RELOAD: 'reload' },
     WebEgressGate: { isOpen: () => open, generation: () => epoch, isProtected: () => true, isWaitingForRoute: () => false },
     appLogger: { info: noop, warn: noop }, beginPostGatePrewarmEpoch: () => 1,
@@ -78,7 +79,8 @@ function fixture(verb = 'GET', url = HOME_URL) {
     perfTracker: { markPageEnd: noop, markPageBegin: noop, markFirstContentfulPaint: noop },
     recoveryPolicy: { onSuccessfulPageEnd: noop, onPageVisible: noop }, scheduleGrantedRenderRecovery: noop,
     controller: { getUrl: () => current, loadUrl(target) { loads.push(target); current = target; },
-      stop: noop, setNetworkAvailable(value) { network.push(value); } },
+      stop: noop, setNetworkAvailable(value) { network.push(value); },
+      runJavaScript() { return Promise.resolve(''); } },
     markNavigationStarted: noop, dispatchBlanklessLoad(target) { this.safeLoadUrl(target); },
     retireStartupOverlay() { this.awaitingFirstContent = false; }, setLastProgress: noop, logPerf: noop,
     publishState: noop, syncWebViewActive: noop, schedulePostPaintPrewarm: noop,

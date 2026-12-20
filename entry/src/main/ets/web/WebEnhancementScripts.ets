@@ -2699,8 +2699,8 @@ export const WEB_NOTIFICATION_BRIDGE_JS: string = withDomLifetime(WEB_NOTIFICATI
  * Iteration 24D: WEB_PERF_PROBE_JS is deliberately NOT in this list. It is
  * non-FCP telemetry and is injected at document-end through
  * `buildDeferredEnhancementScripts()`, keeping ~4 KB off the critical
- * pre-FCP path. ICON_BOOST_JS stays here: its cold-load icon repair must
- * run before the first paint.
+ * pre-FCP path. ICON_BOOST_JS is dispatched by MuseWebHost after the first
+ * contentful paint so its hydration observer cannot delay first paint.
  */
 export function buildDefaultEnhancementScripts(): Array<ScriptItem> {
   const scripts: Array<ScriptItem> = [];
