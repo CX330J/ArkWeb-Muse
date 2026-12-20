@@ -8478,7 +8478,11 @@ export class ProxyManagerImpl implements IProxyManager {
         const routeReserve: number = initial ? STARTUP_ROUTE_PROOF_RESERVE_MS : MANUAL_ROUTE_PROOF_RESERVE_MS;
         const end: number = comparisonStartedAt + Math.max(0, wallBudget - routeReserve);
         const shortlistSize: number = active.length > 0 ? MANUAL_WAVE_SIZE : 8;
-        const fastPath: boolean = !initial || !this.snapshot.networkTransitionPending;
+        // The short screen and its repeated samples are for manual selection
+        // and single-hop cold starts. Two-hop cellular dials can take 3–8 s.
+        // Use the full parallel race and then independently prove the web route.
+        const chainedBoot: boolean = initial && this.mode === ProxyMode.CHAINED;
+        const fastPath: boolean = !initial || (!chainedBoot && !this.snapshot.networkTransitionPending);
         const selectedTargets: Array<string> = fixedBoot ? [preferredName] :
           (fastPath ? order.slice(0, shortlistSize) : order);
         const primaryTargets: Array<string> = spent === undefined ? selectedTargets :
@@ -8505,7 +8509,7 @@ export class ProxyManagerImpl implements IProxyManager {
           if (phaseBudget <= 0) { continue; }
           const parallelHandoffRace: boolean = initial && this.snapshot.networkTransitionPending === true &&
             handoffRememberedNode.length > 0;
-          const comparisonDeadline: number = parallelHandoffRace ? Date.now() + phaseBudget : 0;
+          const comparisonDeadline: number = parallelHandoffRace || chainedBoot ? Date.now() + phaseBudget : 0;
           const rows: Array<RouteSample> = fastPath ? await this.fastScreen(targets, url,
             Math.min(end, Date.now() + phaseBudget, Date.now() + (this.mode === ProxyMode.CHAINED ? 2200 : 1200)), current) :
             await compareProbeWindow(targets, workers, phaseBudget,

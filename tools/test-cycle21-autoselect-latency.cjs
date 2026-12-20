@@ -83,6 +83,27 @@ async function fixture(delays, active, chained = false) {
 }
 
 (async () => {
+  await test('cold chained startup admits a slow cellular sample only after an independent route proof', async () => {
+    for (const proof of [350, -1]) {
+      const { m, writes } = await fixture({ JP: 120 }, '', true);
+      m.snapshot.networkTransitionPending = false;
+      const budgets = [];
+      m.probeDelay = async (name, url, budget) => {
+        budgets.push(budget);
+        if (budget < 5500) return -1;
+        now += 5500;
+        return 120;
+      };
+      let checks = 0;
+      m.probeWebRoute = async () => { checks++; return proof; };
+      assert.equal(await m.runAutoSelectInternal(true, m.lifecycleGeneration), proof > 0);
+      assert.ok(budgets[0] >= 7500 && budgets[0] <= 8500);
+      assert.equal(writes.length, 1);
+      assert.equal(checks, 1);
+      if (proof < 0) assert.equal(m.snapshot.verifiedExitReady, false);
+    }
+  });
+
   await test('automatic schedule is durable, shared across stores and backwards compatible', async () => {
     const policy = load('core/ProxySettings');
     const log = { info() {}, warn() {}, error() {}, debug() {} };
