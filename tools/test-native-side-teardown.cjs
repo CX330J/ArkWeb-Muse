@@ -33,6 +33,7 @@ function host(attached = true) {
   const instance = new context.Host();
   instance.disposed = false;
   instance.controllerAttached = attached;
+  instance.releaseColdNavigation = null;
   instance.notifyBridge = {};
   instance.blanklessSession = { invalidateOnTransition() {
     assert(instance.disposed); assert(!instance.controllerAttached);

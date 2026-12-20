@@ -17,8 +17,8 @@ export const PRIMARY_PROBE_URL: string = 'https://www.gstatic.com/generate_204';
  */
 export const FALLBACK_PROBE_URL: string = 'https://cp.cloudflare.com/generate_204';
 
-/** Fresh website reachability proof before releasing a selected web route. */
-export const WEB_ROUTE_PROOF_URL: string = 'https://muse.ai/favicon.ico';
+/** Fresh, empty-body Google HTTPS response proves a selected proxy egress route. */
+export const WEB_ROUTE_PROOF_URL: string = 'https://www.gstatic.com/generate_204';
 
 /**
  * Per-probe timeout in milliseconds.

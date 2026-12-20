@@ -19,6 +19,8 @@ const { PRIMARY_PROBE_URL, FALLBACK_PROBE_URL, WEB_ROUTE_PROOF_URL } =
   require(path.join(root, 'proxy/core/ProxyConstants.ets'));
 http.RequestMethod = { GET: 'GET', PUT: 'PUT', HEAD: 'HEAD' };
 http.HttpDataType = { STRING: 0 };
+assert.equal(WEB_ROUTE_PROOF_URL, 'https://www.gstatic.com/generate_204',
+  'route proof must be a tiny bodyless HTTPS response');
 
 let now = 1000;
 let timerId = 0;
@@ -218,7 +220,8 @@ process.on('beforeExit', () => {
     await advance(5);
     assert.ok(await proof > 0, '2xx response ' + code + ' is valid exit proof');
     assert.equal(requests[0].url, WEB_ROUTE_PROOF_URL);
-    assert.notEqual(requests[0].url, PRIMARY_PROBE_URL);
+    assert.equal(requests[0].url, PRIMARY_PROBE_URL,
+      'the route proof reuses the lightweight Google endpoint');
     assert.notEqual(requests[0].url, FALLBACK_PROBE_URL);
     assert.equal(requests[0].method, 'HEAD');
     assert.equal(requests[0].options.usingCache, false);

@@ -31,6 +31,7 @@ import {
 } from './ProxyRankingPolicy';
 import { ValidatedPoolCache, poolFingerprint, poolNodeIdentity } from './ValidatedPoolCache';
 import { ManualProbeProgress } from './ManualProbeProgress';
+import { coldNavigationWarmup } from './ColdNavigationWarmup';
 import { normalizePoolTargetCount } from './PoolTargetPolicy';
 import { ProxyDiagnostics, classifyControlRoute } from './ProxyDiagnostics';
 import { HandoffProofDeadline } from './HandoffProofDeadline';
@@ -7746,11 +7747,32 @@ export class ProxyManagerImpl implements IProxyManager {
     const results: Array<ControlResult> = await Promise.all(writes);
     if (results.some((v: ControlResult): boolean => !v.ok) || !this.routeCurrent(generation, epoch, id) ||
       !await this.readRoute(group, leaf, deadline) || !this.routeCurrent(generation, epoch, id)) { return -1; }
-    const delay: number = await this.probeWebRoute(probeTimeoutMs, deadline);
-    if (delay <= 0 || !this.routeCurrent(generation, epoch, id) ||
-      !await this.readRoute(group, leaf, deadline) ||
-      !this.routeCurrent(generation, epoch, id)) { return -1; }
-    return delay;
+    const current = (): boolean => this.routeCurrent(generation, epoch, id) && this.networkObservationSettled;
+    const cold: boolean = this.busy && this.bootStartedAtMs > 0 && this.fastGateOpenAtMs < 0 &&
+      !this.snapshot.verifiedExitReady && this.mode === ProxyMode.CHAINED && isStrictLandingChainName(leaf) &&
+      this.networkObservationSettled && coldNavigationWarmup.available();
+    const key: string = stableProxyIngressKey(this.snapshot.mixedPort, epoch, generation, true);
+    const staged: boolean = cold && WebEgressGate.beginColdNavigation(this.snapshot.mixedPort, key,
+      (): void => { coldNavigationWarmup.abort(); });
+    let approved: boolean = false;
+    const cancel = (): void => { if (staged) { WebEgressGate.block(); } };
+    try {
+      if (staged) {
+        if (deadline !== undefined) { deadline.attach(cancel); }
+        if (coldNavigationWarmup.start(current) === 0) { return -1; }
+      }
+      // The browser loads concurrently, but only this independent request can
+      // prove a fresh TLS response. No page script or navigation event grants
+      // readiness. Both controller readbacks still enclose the native proof.
+      const delay: number = await this.probeWebRoute(probeTimeoutMs, deadline);
+      if (delay <= 0 || !this.routeCurrent(generation, epoch, id) ||
+        !await this.readRoute(group, leaf, deadline) || !this.routeCurrent(generation, epoch, id)) { return -1; }
+      approved = !staged || WebEgressGate.approveColdNavigation(key);
+      return approved ? delay : -1;
+    } finally {
+      if (deadline !== undefined) { deadline.detach(cancel); }
+      if (staged && !approved) { WebEgressGate.block(); }
+    }
   }
 
   private async selectVerifiedRoute(group: string, leaf: string, generation: number,

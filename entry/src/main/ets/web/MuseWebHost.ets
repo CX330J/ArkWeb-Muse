@@ -115,6 +115,7 @@ import { image } from '@kit.ImageKit';
 import { FrameCallback } from '@kit.ArkUI';
 import { ProxyLatencyTelemetry } from '../proxy/core/ProxyManager';
 import { WebEgressGate } from '../proxy/core/WebEgressGate';
+import { ColdNavigationHost, coldNavigationWarmup } from '../proxy/core/ColdNavigationWarmup';
 import { HandoffNavigation } from './HandoffNavigation';
 import {
   shouldPreserveDocumentAcrossHandoff,
@@ -781,6 +782,58 @@ export struct MuseWebHost {
   /** Last REAL Muse URL seen — never about:blank / web_error.html. */
   private lastRealUrl: string = '';
   private controllerAttached: boolean = false;
+  private coldNavigationTicket: number = 0;
+  private coldNavigationEnded: boolean = false;
+  private coldNavigationPainted: boolean = false;
+  private releaseColdNavigation: (() => void) | null = null;
+
+  private coldTransportAvailable(): boolean {
+    return this.coldNavigationTicket > 0 && coldNavigationWarmup.owns(this.coldNavigationTicket) && WebEgressGate.isColdNavigation() &&
+      this.canTouchController();
+  }
+
+  private registerColdNavigation(): void {
+    const host: ColdNavigationHost = {
+      available: (): boolean => this.canTouchController() && this.nativeForeground && !this.firstLoadDone &&
+        !this.proxyGateReady && this.hasReservedNavigation?.() !== true &&
+        this.isRetryableDocument(this.initialUrl),
+      start: (ticket: number): boolean => {
+        if (!this.canTouchController() || this.firstLoadDone || !WebEgressGate.isColdNavigation()) { return false; }
+        this.coldNavigationTicket = ticket;
+        this.coldNavigationEnded = false;
+        this.coldNavigationPainted = false;
+        this.firstLoadDone = true;
+        this.firstLoadCompleted = false;
+        this.needsReloadOnGateOpen = false;
+        this.markLoadStarted();
+        if (this.startupTimeline !== null) { this.startupTimeline.mark(StartupPhase.LOAD_DISPATCH, Date.now()); }
+        this.navigation.request(this.initialUrl, WebEgressGate.generation(), undefined, true);
+        const headers: Array<Header> = buildAcceptLanguageHeaders(this.fingerprint.acceptLanguage);
+        headers.push({ headerKey: 'Cache-Control', headerValue: 'no-cache' });
+        // Only the main document is revalidated. Subresources retain normal
+        // browser caching and the restored account keeps its cookie jar.
+        this.controller.loadUrl(this.initialUrl, headers);
+        appLogger.info(TAG, 'cold navigation dispatched through selected proxy');
+        return true;
+      },
+      cancel: (ticket: number): void => {
+        if (ticket !== this.coldNavigationTicket) { return; }
+        this.coldNavigationTicket = 0;
+        this.coldNavigationEnded = false;
+        this.coldNavigationPainted = false;
+        this.firstLoadDone = false;
+        this.firstLoadCompleted = false;
+        this.needsReloadOnGateOpen = true;
+        this.navigation.clear();
+        if (WebEgressGate.isColdNavigation()) { WebEgressGate.block(); }
+        if (this.canTouchController()) {
+          try { this.controller.stop(); this.controller.loadUrl('about:blank'); } catch (_) {}
+        }
+      }
+    };
+    this.releaseColdNavigation = coldNavigationWarmup.register(host);
+  }
+
   private webMarkedInactive: boolean = false;
   private notificationForegroundPending: boolean = true;
   private readonly continuityComponentId: string = 'muse-continuity-' + (++continuityHostSequence).toString();
@@ -1022,6 +1075,7 @@ export struct MuseWebHost {
 
   private onNativeForegroundChanged(): void {
     if (!this.nativeForeground) {
+      if (this.coldNavigationTicket > 0) { coldNavigationWarmup.abort(); }
       // A fling boost must never keep the 120 Hz pump alive while the app is
       // in the background; the next foreground gesture starts a fresh window.
       this.stopFrameRateBoost();
@@ -1457,7 +1511,24 @@ export struct MuseWebHost {
       // A document retained across the handoff resumes in place: never issue
       // loadGateTarget() / reload() / refresh() for it. Capture the flag
       // BEFORE the retained marker is cleared for the next transition.
-      const retained: boolean = this.retainedNetworkDocument;
+      const provenColdDocument: boolean = this.coldNavigationTicket > 0 && WebEgressGate.isOpen() &&
+        coldNavigationWarmup.commit(this.coldNavigationTicket);
+      const retained: boolean = this.retainedNetworkDocument || provenColdDocument;
+      this.coldNavigationTicket = 0;
+      if (provenColdDocument && (this.coldNavigationEnded || this.coldNavigationPainted)) {
+        if (this.coldNavigationEnded) {
+          this.firstLoadCompleted = true;
+          this.isLoading = false;
+          this.recoveryPolicy.onSuccessfulPageEnd();
+        }
+        this.navigation.presentForCurrentGate(this.currentUrlSafe(), WebEgressGate.generation(), true);
+        this.retireStartupOverlay(this.coldNavigationPainted ? StartupOverlayEvent.FIRST_CONTENTFUL_PAINT :
+          StartupOverlayEvent.PAGE_END);
+        this.logPerf();
+        this.armPostPaintPrewarmFallback();
+      }
+      this.coldNavigationEnded = false;
+      this.coldNavigationPainted = false;
       if (retained && this.canTouchController()) {
         try {
           this.controller.setNetworkAvailable(true);
@@ -1498,6 +1569,7 @@ export struct MuseWebHost {
       this.scheduleGatePresentationMark();
       return;
     }
+    if (this.coldNavigationTicket > 0 && this.coldTransportAvailable()) { return; }
     // The newly verified route takes ownership from any pending GET timer.
     this.resetInitialRetryState();
     this.clearPostGatePrewarmTimer();
@@ -1655,6 +1727,7 @@ export struct MuseWebHost {
    * frame, and clear the GLOBAL snapshot cache (old pixels must not survive).
    */
   onBlanklessTransition(): void {
+    if (this.coldNavigationTicket > 0) { coldNavigationWarmup.abort(); }
     this.clearContinuitySnapshot();
     if (this.disposed) {
       return;
@@ -2287,6 +2360,7 @@ export struct MuseWebHost {
     // Dispatch document-owned receiver cleanup while the old controller is live.
     // Background visibility changes keep the receiver alive and never use this path.
     this.webIme?.reset();
+    if (this.releaseColdNavigation !== null) { this.releaseColdNavigation(); this.releaseColdNavigation = null; }
     this.webIme = null;
     this.disposeSideReceivers();
     // Iter 51: order matters. Flip BOTH flags before other teardown so any callback that
@@ -2662,9 +2736,10 @@ export struct MuseWebHost {
               (target: string): boolean => this.navigateNotificationTarget(target),
               (): void => { this.resumeInitialLoad(); },
               (): void => { this.deferNotificationKeyboard(); });
-            // Fail-closed: while the gate is closed, do not load ANY external
-            // URL and do not preconnect. The gate watcher (onProxyGateChanged)
-            // issues the deferred first load once the proxy is ready.
+            this.registerColdNavigation();
+            // Normal loads wait for a verified route. The optional first
+            // document overlaps native proof only through the selected proxy.
+            // It cannot grant readiness or bypass this protected ingress.
             if (this.proxyGateReady) {
               // Iteration 32C: the first load owns the proxy exit. The lean
               // post-gate CDN warm-up is (re)anchored to THIS load, so it
@@ -2711,7 +2786,8 @@ export struct MuseWebHost {
               // the proxy tunnel. Local resource:/about:/blob: pages still
               // load so the fingerprint self-test keeps working; top-level
               // data: navigations are refused by evaluateWebViewLoadIntercept.
-              if (shouldBlockUrlForProxyGate(requestUrl, this.proxyGateReady && WebEgressGate.isOpen())) {
+              if (shouldBlockUrlForProxyGate(requestUrl,
+                (this.proxyGateReady && WebEgressGate.isOpen()) || this.coldTransportAvailable())) {
                 return true;
               }
               // NEVER abort http(s) once the gate is open: server redirects
@@ -2785,7 +2861,8 @@ export struct MuseWebHost {
               return;
             }
             this.onWebSheetChange?.(false);
-            if (event.url === 'about:blank' || !this.proxyGateReady || !WebEgressGate.isOpen()) {
+            if (event.url === 'about:blank' ||
+              ((!this.proxyGateReady || !WebEgressGate.isOpen()) && !this.coldTransportAvailable())) {
               return;
             }
             if (!this.navigation.matches(event.url) && event.url === this.currentUrlSafe()) {
@@ -2823,6 +2900,11 @@ export struct MuseWebHost {
             this.publishState(false, '', false, event.url);
           })
           .onPageEnd((event: OnPageEndEvent) => {
+            if (this.coldTransportAvailable() && this.navigation.matches(event.url)) {
+              this.coldNavigationEnded = true;
+              this.perfTracker.markPageEnd();
+              if (this.startupTimeline !== null) { this.startupTimeline.mark(StartupPhase.PAGE_END, Date.now()); }
+            }
             if (this.disposed || event.url === 'about:blank' ||
               (event.url.startsWith('http') && !this.navigation.matches(event.url))) {
               if (event.url.startsWith('http') && !this.navigation.matches(event.url)) {
@@ -2898,6 +2980,15 @@ export struct MuseWebHost {
           })
           .onFirstContentfulPaint((event: OnFirstContentfulPaintEvent) => {
             if (this.disposed) {
+              return;
+            }
+            if (this.coldTransportAvailable() && this.navigation.matches(this.currentUrlSafe())) {
+              // Remember native paint timing while readiness is still false.
+              // It cannot approve the proxy or retire the startup overlay.
+              this.coldNavigationPainted = true;
+              this.perfTracker.markFirstContentfulPaint(event.firstContentfulPaintMs);
+              if (this.startupTimeline !== null) { this.startupTimeline.markFcpRelative(event.firstContentfulPaintMs); }
+              appLogger.info(TAG, 'cold navigation painted ready=0');
               return;
             }
             // D1: first real paint — retire the startup overlay immediately
@@ -2999,6 +3090,10 @@ export struct MuseWebHost {
               // noise — never replace the live page with web_error.html.
               return;
             }
+            if (this.coldTransportAvailable() && event.request.isMainFrame()) {
+              coldNavigationWarmup.abort();
+              return;
+            }
             const description: string = event.error.getErrorInfo();
             this.handleMainFrameError(event.request, description, code);
           })
@@ -3010,11 +3105,16 @@ export struct MuseWebHost {
               return;
             }
             const code: number = event.response.getResponseCode();
+            if (this.coldTransportAvailable() && code >= 400) {
+              coldNavigationWarmup.abort();
+              return;
+            }
             if (code >= 500) {
               this.handleMainFrameError(event.request, 'HTTP ' + code, code);
             }
           })
           .onRenderExited((event: OnRenderExitedEvent) => {
+            if (this.coldNavigationTicket > 0) { coldNavigationWarmup.abort(); }
             this.webIme?.reset();
             if (this.disposed) {
               return;

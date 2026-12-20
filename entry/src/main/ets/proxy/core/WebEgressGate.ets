@@ -27,6 +27,39 @@ export class WebEgressGate {
   private static pausedPort: number = -1;
   private static waiting: boolean = false;
   private static epoch: number = 0;
+  private static openedOnce: boolean = false;
+  private static coldAttempted: boolean = false;
+  private static coldPort: number = -1;
+  private static coldKey: string = '';
+  private static coldApproved: boolean = false;
+  private static cancelCold: (() => void) | null = null;
+
+  /** Overlap the first document with independent native HTTPS verification.
+   * All HTTP(S) uses the selected proxy. Readiness remains false. */
+  static beginColdNavigation(port: number, key: string, cancel: () => void): boolean {
+    if (!WebEgressGate.ingressApplied || WebEgressGate.openedOnce || WebEgressGate.coldAttempted ||
+      WebEgressGate.isOpen() || WebEgressGate.pausedPort > 0 || key.length === 0 ||
+      !Number.isInteger(port) || port <= 0 || port > 65535 || port === WebEgressGate.port) { return false; }
+    WebEgressGate.coldAttempted = true;
+    try {
+      if (!mihomoNative.webEgressRoute(port, 0)) { WebEgressGate.block(); return false; }
+    } catch (_) { WebEgressGate.block(); return false; }
+    WebEgressGate.coldPort = port;
+    WebEgressGate.coldKey = key;
+    WebEgressGate.coldApproved = false;
+    WebEgressGate.cancelCold = cancel;
+    WebEgressGate.waiting = true;
+    appLogger.info('WebEgressGate', 'cold navigation warmup transport=proxy ready=0');
+    return true;
+  }
+
+  static isColdNavigation(): boolean { return WebEgressGate.coldPort > 0; }
+
+  static approveColdNavigation(key: string): boolean {
+    if (WebEgressGate.coldPort <= 0 || key !== WebEgressGate.coldKey) { return false; }
+    WebEgressGate.coldApproved = true;
+    return true;
+  }
 
   static generation(): number {
     return WebEgressGate.epoch;
@@ -117,9 +150,14 @@ export class WebEgressGate {
 
   /** Native and synchronous: invalidates socket workers before returning. */
   static block(): void {
-    if (WebEgressGate.isOpen() || WebEgressGate.waiting) {
+    if (WebEgressGate.isOpen() || WebEgressGate.waiting || WebEgressGate.coldPort > 0) {
       WebEgressGate.epoch++;
     }
+    const cancel: (() => void) | null = WebEgressGate.cancelCold;
+    WebEgressGate.cancelCold = null;
+    WebEgressGate.coldPort = -1;
+    WebEgressGate.coldKey = '';
+    WebEgressGate.coldApproved = false;
     WebEgressGate.waiting = false;
     // Native may already own sockets even if ArkTS has not learned its port.
     // Always close it; clear the local projection even when native throws.
@@ -128,13 +166,16 @@ export class WebEgressGate {
     WebEgressGate.openedRouteKey = '';
     WebEgressGate.pausedRouteKey = '';
     WebEgressGate.pausedPort = -1;
-    mihomoNative.webEgressBlock();
+    try { mihomoNative.webEgressBlock(); }
+    finally { if (cancel !== null) { cancel(); } }
     if (wasOpen) {
       appLogger.info('WebEgressGate', 'transport blocked');
     }
   }
 
   static beginHandoff(): void {
+    // Every raw bearer event revokes a speculative document immediately.
+    if (WebEgressGate.coldPort > 0) { WebEgressGate.block(); }
     // A second raw network event can arrive while the same handoff is already
     // paused. Keep the original paused route/streams; a repeated native block
     // can otherwise turn the pause into a destructive close.
@@ -170,6 +211,13 @@ export class WebEgressGate {
       WebEgressGate.block();
       return false;
     }
+    if (WebEgressGate.coldPort > 0) {
+      if (!proxyRequired || port !== WebEgressGate.coldPort || key !== WebEgressGate.coldKey ||
+        !WebEgressGate.coldApproved) { WebEgressGate.block(); return false; }
+      // Independent native HTTPS proof and both readbacks certify this route.
+      // Preserve the concurrent document connection across promotion. Keep
+      // cancellation ownership until the native route call also succeeds.
+    }
     // Native checks paused port/deadline; ArkTS matches the verified stable
     // ingress policy and network epoch. A leaf selector change is hitless;
     // a different ingress or network must retain the strict hard-cut policy.
@@ -198,7 +246,14 @@ export class WebEgressGate {
       WebEgressGate.block();
       return false;
     }
+    if (WebEgressGate.coldPort > 0) {
+      WebEgressGate.coldPort = -1;
+      WebEgressGate.coldKey = '';
+      WebEgressGate.coldApproved = false;
+      WebEgressGate.cancelCold = null;
+    }
     WebEgressGate.openedRouteKey = proxyRequired ? key : '';
+    WebEgressGate.openedOnce = true;
     if (opened && WebEgressGate.lastOpenedPort !== port) {
       WebEgressGate.lastOpenedPort = port;
       appLogger.info('WebEgressGate', 'route opened mode=' + (port === 0 ? 'direct' : 'proxy')

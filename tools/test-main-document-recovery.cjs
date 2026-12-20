@@ -41,7 +41,7 @@ const members = [
   'isTransientWebError', 'onProxyGateChanged', 'executePendingNavCommand',
   'currentUrlSafe', 'canTouchController', 'performRenderReload',
   'onNativeForegroundChanged', 'onWebSurfaceVisibilityChanged', 'resumeInitialRetry',
-  'dismissContinuityRecovery'
+  'dismissContinuityRecovery', 'coldTransportAvailable'
 ].map(method);
 const events = ['onErrorReceive', 'onHttpErrorReceive', 'onPageBegin', 'onPageEnd',
   'onPageVisible', 'onFirstContentfulPaint'].map(callback);
