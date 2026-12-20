@@ -285,6 +285,7 @@ struct Index {
 
   private onDeepLinkChanged(): void {
     if (this.deepLinkUrl.length > 0) {
+      this.onNotificationOpen();
       this.coordinator.loadUrl(this.deepLinkUrl);
       AppStorage.setOrCreate(DEEP_LINK_URL, '');
     }

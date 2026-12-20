@@ -19,6 +19,9 @@ import { display, KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { BusinessError, deviceInfo, emitter } from '@kit.BasicServicesKit';
 import { i18n } from '@kit.LocalizationKit';
 import { pushService } from '@kit.PushKit';
+import { initializeDevicePushToken, releaseDevicePushTokenContext,
+  saveDevicePushToken } from '../core/notifications/PushTokenStore';
+import { PushTokenFrameCallback, shouldStartPushTokenRequest } from '../core/notifications/PushTokenPolicy';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { onPersonalBackground, onPersonalForeground, refreshPersonalPush } from '../core/notifications/PersonalPush';
 import { isPersonalTap, openPersonalTap } from '../core/notifications/PersonalRoute';
@@ -27,7 +30,7 @@ import { CoreServices } from '../core/CoreServices';
 import { AppCoordinator } from '../app/AppCoordinator';
 import { appLogger } from '../core/logging/SafeLogger';
 import { extractStrictMuseHttpsUrl } from '../core/constants/AppConfig';
-import { cloudPushSupported, getCloudPushDeliveryId } from '../core/notifications/CloudPushService';
+import { getCloudPushDeliveryId } from '../core/notifications/CloudPushService';
 import {
   INSET_TOP_VP,
   INSET_BOTTOM_VP,
@@ -204,9 +207,14 @@ export default class EntryAbility extends UIAbility {
   /** True once loadContent succeeded — window APIs are safe to re-apply. */
   private contentLoaded: boolean = false;
   private pushTokenSubscribed: boolean = false;
-  private readonly onPushTokenChanged: Callback<string> = (_token: string): void => {
+  private pushTokenRequestInFlight: boolean = false;
+  private pushTokenRequestStarted: boolean = false;
+  private readonly onPushTokenChanged: Callback<string> = (token: string): void => {
+    saveDevicePushToken(this.context, token).catch((): void => {
+      appLogger.warn(TAG, 'Push Kit token refresh could not be stored');
+    });
     if (PERSONAL_PUSH_MODE) {
-      refreshPersonalPush(this.context, false, _token);
+      refreshPersonalPush(this.context, false, token);
       return;
     }
     AppCoordinator.acquireShared().refreshCloudPush(true);
@@ -215,7 +223,7 @@ export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     emitter.on<string>(WEB_THEME_EVENT, this.onWebThemeReport);
     const hasNotification: boolean = this.registerNotificationWant(want, true);
-    if (cloudPushSupported()) {
+    if (canIUse('SystemCapability.Push.PushService')) {
       try {
         pushService.on('tokenUpdate', this, this.onPushTokenChanged);
         this.pushTokenSubscribed = true;
@@ -329,6 +337,11 @@ export default class EntryAbility extends UIAbility {
       // Keyboard avoidance is a UIContext call; after content load is the
       // safe point and does not block first frame.
       this.applyKeyboardAvoidMode(windowClass);
+      windowClass.getUIContext().postFrameCallback(new PushTokenFrameCallback((): void => {
+        if (this.mainWindow === windowClass && this.contentLoaded) {
+          this.startPushTokenInitialization();
+        }
+      }));
     });
   }
 
@@ -501,6 +514,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    releaseDevicePushTokenContext(this.context);
     this.abilityVisible = false;
     this.cancelBackgroundTailDelay();
     if (this.pushTokenSubscribed) {
@@ -557,12 +571,33 @@ export default class EntryAbility extends UIAbility {
     if (uri === undefined || uri.length === 0) {
       return '';
     }
+    if (uri === 'musearkweb://main' || uri === 'musearkweb://main/') { return 'https://muse.ai/'; }
+    const threadMatch: RegExpMatchArray | null =
+      uri.match(/^musearkweb:\/\/thread\/([A-Za-z0-9_-][A-Za-z0-9._~-]{0,127})$/);
+    if (threadMatch !== null && threadMatch[0] === uri) {
+      return 'https://muse.ai/thread/' + encodeURIComponent(threadMatch[1]);
+    }
     const canonicalUrl: string = extractStrictMuseHttpsUrl(uri);
     if (canonicalUrl.length === 0) {
       appLogger.warn(TAG, 'deep link rejected (host not allowed)');
       return '';
     }
     return canonicalUrl;
+  }
+
+  private startPushTokenInitialization(): void {
+    if (!shouldStartPushTokenRequest(canIUse('SystemCapability.Push.PushService'), this.contentLoaded,
+      this.pushTokenRequestInFlight) || this.pushTokenRequestStarted) {
+      return;
+    }
+    this.pushTokenRequestStarted = true;
+    this.pushTokenRequestInFlight = true;
+    initializeDevicePushToken(this.context).catch((): void => {
+      this.pushTokenRequestStarted = false;
+      appLogger.warn(TAG, 'Push Kit token initialization unavailable');
+    }).finally((): void => {
+      this.pushTokenRequestInFlight = false;
+    });
   }
 
   /**

@@ -29,6 +29,7 @@ import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerato
 import { US_MOBILE_DEVICE_PRESETS } from '../fingerprint/UsPersonaPresets';
 import { AccountTabView, isSwitchStageActive } from '../ui/accounts/AccountTabView';
 import { CloudPushPanel } from '../ui/accounts/CloudPushPanel';
+import { DevicePushTokenPanel } from '../ui/accounts/DevicePushTokenPanel';
 import { PersonalPushPanel } from '../ui/accounts/PersonalPushPanel';
 import { HuaweiAccountRow } from '../ui/accounts/HuaweiAccountRow';
 import { FingerprintDetailSheet } from '../ui/accounts/FingerprintDetailSheet';
@@ -68,6 +69,9 @@ export struct AccountTabHost {
 
   @Builder
   private renderCloudPushPanel() {
+    if (CLOUD_SERVICES_ENABLED && !this.ui.activeProfile.isIncognito) {
+      DevicePushTokenPanel({ isDark: this.isDark })
+    }
     if (CLOUD_SERVICES_ENABLED && PERSONAL_PUSH_MODE && !this.ui.activeProfile.isIncognito) {
       PersonalPushPanel({ isDark: this.isDark, profile: this.ui.activeProfile.id, profiles: this.ui.profiles })
     } else if (CLOUD_SERVICES_ENABLED && !this.ui.activeProfile.isIncognito) {
