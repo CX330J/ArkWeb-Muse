@@ -1073,14 +1073,13 @@ export default function proxyGatePolicyTest() {
       });
 
       it('retryLatencyStaysTightlyBounded', 0, () => {
-        // The retry must fit a FULL 2-hop probe (measured 1.45-2.20 s dial +
-        // TLS wall-clock), so backoff + retry may add at most 5.75 s over the
-        // fast-boot budget (healthy boots still succeed on attempt #1 with
-        // 0 ms overhead).
-        expect(COLD_BOOT_VERIFY_RETRY_BUDGET_MS).assertEqual(5500);
-        expect(COLD_BOOT_VERIFY_RETRY_BACKOFF_MS + COLD_BOOT_VERIFY_RETRY_BUDGET_MS <= 6000)
+        // One transient failure gets a fresh retry window that can fit an
+        // 8.5 s cellular 2-hop probe plus fallback and controller readbacks.
+        // Healthy boots still succeed on attempt #1 with no retry overhead.
+        expect(COLD_BOOT_VERIFY_RETRY_BUDGET_MS).assertEqual(12000);
+        expect(COLD_BOOT_VERIFY_RETRY_BACKOFF_MS + COLD_BOOT_VERIFY_RETRY_BUDGET_MS <= 12500)
           .assertTrue();
-        expect(COLD_BOOT_VERIFY_RETRY_BUDGET_MS < STARTUP_TOTAL_BUDGET_MS).assertTrue();
+        expect(COLD_BOOT_VERIFY_RETRY_BUDGET_MS > STARTUP_TOTAL_BUDGET_MS).assertTrue();
       });
     });
 

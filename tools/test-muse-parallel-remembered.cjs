@@ -138,13 +138,39 @@ async function test(name, action) {
     m.rememberedVerifiedNetworkKey = 'wifi:fixture-wifi';
     m.bootPlanCache = { targetGroup: 'fixture-group', candidates: ['B', 'A'] };
     m.bootVerificationDeadlineAt = Date.now() + 1;
-    const runAutoSelect = m.runAutoSelectInternal.bind(m);
-    m.runAutoSelectInternal = async (initial, generation, concurrency, timeout, successes, grace, wave,
-      budget, remembered) => runAutoSelect(initial, generation, concurrency, timeout, successes, 0, wave,
-        budget, remembered);
+    m.hasActiveExitCandidates = () => true;
+    m.isNetworkOffline = () => false;
+    m.constructor.sleep = async () => {};
+    let attempts = 0;
+    m.runAutoSelectInternal = async () => { attempts++; return false; };
     assert.equal(await m.verifyAndSelectInitialExit(m.lifecycleGeneration), false);
+    assert.equal(attempts, 2, 'one failed retry remains bounded and is followed by terminal failure');
     assert.equal(m.snapshot.verifiedExitReady, false);
     assert.equal(m.snapshot.networkTransitionPending, true);
+  });
+
+  await test('the one cold-boot retry gets a fresh full deadline after startup budget expiry', async () => {
+    Object.assign(environment, { netId: 1, bearer: 1, ssid: 'fixture-wifi' });
+    const { m } = await fixture({ A: 80 }, 'A');
+    delete m.verifyAndSelectInitialExit;
+    m.bootVerificationDeadlineAt = Date.now() + 1;
+    m.hasActiveExitCandidates = () => true;
+    m.isNetworkOffline = () => false;
+    m.constructor.sleep = async () => {};
+    const budgets = [];
+    let retryDeadline = 0;
+    m.runAutoSelectInternal = async (initial, generation, concurrency, timeout, successes, grace, wave,
+      budget) => {
+      budgets.push(budget);
+      if (budgets.length === 1) { return false; }
+      retryDeadline = m.bootVerificationDeadlineAt;
+      return true;
+    };
+    assert.equal(await m.verifyAndSelectInitialExit(m.lifecycleGeneration), true);
+    assert.equal(budgets.length, 2, 'one transient failure gets exactly one retry');
+    assert.equal(budgets[1], 12000, 'retry race receives its complete bounded budget');
+    assert.ok(retryDeadline - Date.now() > 11900,
+      'retry replaces the expired startup deadline before entering the race');
   });
 
   await test('stale generation and bearer results cannot reopen a newer transition', async () => {
