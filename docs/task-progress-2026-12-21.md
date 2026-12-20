@@ -16,7 +16,7 @@
 | --- | --- | --- | --- |
 | O1 | Muse 网络与半屏修复基线 | 已完成（历史证据） | `839b9e5071e91b84b95563f7523abaf88fa12558`；保留已有真机限制，不能宣称稳定两秒首屏或一秒内切网 |
 | O2 | ChatGPT 同步修复 | 已完成并远端核验 | 12 套回归通过，HAP 构建成功（23s830ms）；提交 `5b2719fea6cf6547b6f202372da052ce8a608e1c` 与 origin/main 一致；真机仍待设备 |
-| O3 | Gemini 同步修复 | 进行中 | 生产证明预算为 8500ms；两项回归仍有旧 3500ms 夹具断言，已定位根因，修正后重跑整组回归与构建 |
+| O3 | Gemini 同步修复 | 进行中 | 生产证明预算保持 8500ms；旧夹具预算与三处精确时序已校准，proof-race、network-handoff 通过；夹具提交 `b97405bd3ebd9b5b44c6b2ec64e1f88b8b4fbba5` 已与 origin/main 核对，整组回归和构建待完成 |
 | O4 | Omni 同步修复 | 只读审查完成，待修回归 | 网络核心差异保留；`test-cellular-common.cjs` 仍要求路由证明 URL 与测速 URL 不同，但当前实现明确使用同一 URL 的独立无缓存 HEAD 请求 |
 | N1 | 通知方案包盘点与现有实现对照 | 进行中 | 已确认 Muse 有加密 token 存储、Ability 冷热跳转及 cloud/push 服务；AGC client_id 仍为占位值，继续对照及时通知仓库和官方文档 |
 | N2 | 通知点击与 Ability 跳转合并 | 待执行（O2–O4 后） | 冷启、已有实例 onNewWant、主/侧会话与账号目标正确；校验外部 URI 和参数 |
@@ -36,7 +36,8 @@
 | 4 · 恢复与官方索引 | 重新读取 llms.txt、docs-capabilities.txt、docs-references.txt、docs-ui-dev.txt；已定位 Push Token、通知消息、WantAgent 与半模态官方 Markdown 全文入口 | 阅读相关全文、修正旧时间夹具并继续验证 |
 | 5 · ChatGPT 竞速夹具修正 | 按现有 8500ms 探针预算推导并修正 5130ms、9500ms、5300ms 精确时间断言；proof-race 全部场景通过，生产预算未改 | 整组回归及最终构建进行中；仍待真机 |
 | 6 · ChatGPT 交付 | 12/12 套回归 exit=0；HAP BUILD SUCCESSFUL（23s830ms），签名 skip-worktree 保留；显式提交 10 个相关文件，`5b2719f` 已推送并核对远端完整 SHA；hdc 返回空 | Gemini / Omni 收尾；不把离线通过写成真机通过 |
-| 7 · Gemini / Omni 基线复核 | Gemini `test-handoff-proof-race.cjs` 的替代探针回归传入 8500ms，而 fixture 仍断言不超过 3500ms；断言抛错使备选测速被当成失败。`test-network-handoff.cjs` 也把实际 8500ms 配置与旧 3500ms 期望比较。Omni 只读审查确认 39 项切网测试及 proof-race、toast、direct-authorization 回归通过；`test-cellular-common.cjs` 唯一失败是同一端点策略的旧反向断言。官方全文已读“应用网络重连”“网络连接管理”，半模态 `scrollSizeMode` 官方定义默认 `FOLLOW_DETENT` | 只更新 Gemini 两处旧测试期望并重跑；之后单独处理 Omni 端点断言，不能把离线结果写成设备通过 |
+| 7 · Gemini / Omni 基线复核 | Gemini `test-handoff-proof-race.cjs` 的替代探针回归传入 8500ms，而 fixture 仍断言不超过 3500ms；断言抛错使备选测速被当成失败。`test-network-handoff.cjs` 也把实际 8500ms 配置与旧 3500ms 期望比较。Omni 只读审查确认 39 项切网测试及 proof-race、toast、direct-authorization 回归通过；`test-cellular-common.cjs` 唯一失败是同一端点策略的旧反向断言。官方全文已读“应用网络重连”“网络连接管理”，半模态 `scrollSizeMode` 官方定义默认 `FOLLOW_DETENT` | Gemini 夹具和精确时序已校准，单独交付；继续整组回归与构建，再按独立单元处理 Omni |
+| 8 · Gemini 回归夹具修正 | `test-handoff-proof-race.cjs` 预算上限由 3500 调整为 8500ms，精确时序校正为 5130/9500/5300ms；24 个固定回归场景通过。`test-network-handoff.cjs` 37 项通过，fast boot 快照更新为 8500ms。仅改测试期望，生产预算未动；提交 `b97405bd3ebd9b5b44c6b2ec64e1f88b8b4fbba5` 推送并核对 origin/main 一致 | 跑 Gemini 全套相关回归、构建并审查现有源码差异；再处理 Omni |
 
 ## 验收边界
 
