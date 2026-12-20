@@ -11,6 +11,7 @@ export struct PersonalPushPanel {
   @Prop isDark: boolean = false;
   @Prop @Watch('profileChanged') profile: string = '';
   @Prop profiles: Array<MuseAccountProfile> = [];
+  onModeChanged: () => void = (): void => {};
   @State private ownerId: string = '';
   @State private askForget: boolean = false;
   @StorageProp('musePersonalPushStatus') phoneStatus: string = '';
@@ -61,6 +62,7 @@ export struct PersonalPushPanel {
     } finally {
       this.askForget = false;
       this.busy = false;
+      this.onModeChanged();
     }
   }
 
@@ -77,7 +79,7 @@ export struct PersonalPushPanel {
     if (this.incomplete) {
       this.status = r.scheduled ? '云端配置未完成，请先关闭并清除' : '已停止检查，云端资料待清除';
     } else {
-      this.status = r.enabled ? '已开启 · 云端定时检查' : '已关闭 · 已切回本地通知，云端资料已清除';
+      this.status = r.enabled ? '已开启 · 云端定时检查' : '已关闭 · 云端资料已清除';
     }
   }
 
@@ -104,7 +106,7 @@ export struct PersonalPushPanel {
       const message = (e as Error).message;
       this.known = false;
       if (message === 'unbound') {
-        this.status = '未绑定云端 · 使用本地通知';
+        this.status = '尚未绑定云端推送';
         this.showBind = true;
       } else {
         this.status = '未能确认云端状态，请刷新';
@@ -120,6 +122,7 @@ export struct PersonalPushPanel {
       }
     } finally {
       this.busy = false;
+      this.onModeChanged();
     }
   }
 
@@ -179,7 +182,7 @@ export struct PersonalPushPanel {
         .fontColor(getPalette(this.isDark).textPrimary)
         .lineHeight(20)
       if (this.ownerId && this.ownerId !== this.profile) {
-        Text('当前账号使用本地通知。请切回绑定账号管理云端推送。')
+        Text('请切回绑定账号管理云端推送。')
           .id('museOtherProfile')
           .fontSize(CAPTION)
           .fontWeight(WEIGHT_REGULAR)
@@ -196,7 +199,7 @@ export struct PersonalPushPanel {
         .fontWeight(WEIGHT_REGULAR)
         .fontColor(getPalette(this.isDark).textSecondary)
         .lineHeight(20)
-      Text('开启后由云端推送，专用授权和推送地址加密上传至华为云香港区。关闭后删除云端资料并切回本地通知，需保持网页运行。本机保留授权。')
+      Text('开启后由云端推送，专用授权和推送地址加密上传至华为云香港区。关闭后删除云端资料，恢复本地通知设置。本机保留授权。')
         .fontSize(CAPTION)
         .fontWeight(WEIGHT_REGULAR)
         .fontColor(getPalette(this.isDark).textSecondary)

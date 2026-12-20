@@ -31,6 +31,7 @@ import { AccountTabView, isSwitchStageActive } from '../ui/accounts/AccountTabVi
 import { CloudPushPanel } from '../ui/accounts/CloudPushPanel';
 import { DevicePushTokenPanel } from '../ui/accounts/DevicePushTokenPanel';
 import { PersonalPushPanel } from '../ui/accounts/PersonalPushPanel';
+import { LocalNotificationPanel } from '../ui/accounts/LocalNotificationPanel';
 import { HuaweiAccountRow } from '../ui/accounts/HuaweiAccountRow';
 import { FingerprintDetailSheet } from '../ui/accounts/FingerprintDetailSheet';
 import { AdvancedProxyTabView } from '../ui/advanced/AdvancedProxyTabView';
@@ -58,6 +59,7 @@ import { isOAuthPopupTarget } from './CoordinatorHelpers';
 export struct AccountTabHost {
   @Prop ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
   @Prop isDark: boolean = false;
+  @State private cloudModeRevision: number = 0;
   coordinator: AppCoordinator | null = null;
   onEditFingerprint: (profileId: string) => void = (profileId: string): void => {
   };
@@ -68,12 +70,23 @@ export struct AccountTabHost {
   onOpenSdkTokenPage: () => void = (): void => {};
 
   @Builder
-  private renderCloudPushPanel() {
+  private renderNotificationSettings() {
+    LocalNotificationPanel({
+      isDark: this.isDark,
+      profileId: this.ui.activeProfile.id,
+      cloudModeRevision: this.cloudModeRevision,
+      onChanged: (): void => { this.coordinator?.onLocalChatNotificationSettingChanged(); }
+    })
     if (CLOUD_SERVICES_ENABLED && !this.ui.activeProfile.isIncognito) {
       DevicePushTokenPanel({ isDark: this.isDark })
     }
     if (CLOUD_SERVICES_ENABLED && PERSONAL_PUSH_MODE && !this.ui.activeProfile.isIncognito) {
-      PersonalPushPanel({ isDark: this.isDark, profile: this.ui.activeProfile.id, profiles: this.ui.profiles })
+      PersonalPushPanel({
+        isDark: this.isDark,
+        profile: this.ui.activeProfile.id,
+        profiles: this.ui.profiles,
+        onModeChanged: (): void => { this.cloudModeRevision++; }
+      })
     } else if (CLOUD_SERVICES_ENABLED && !this.ui.activeProfile.isIncognito) {
       Column({ space: 8 }) {
         HuaweiAccountRow({ isDark: this.isDark })
@@ -92,7 +105,7 @@ export struct AccountTabHost {
     AccountTabView({
       profiles: this.ui.profiles,
       activeProfileId: this.ui.activeProfile.id,
-      cloudPushPanel: (): void => { this.renderCloudPushPanel(); },
+      cloudPushPanel: (): void => { this.renderNotificationSettings(); },
       auditState: this.ui.auditState,
       switchProgress: this.ui.switchProgress,
       isDark: this.isDark,

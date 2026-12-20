@@ -191,14 +191,17 @@ test('delivered identity tracking is bounded, contains no reply body and keeps o
 const source = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8');
 const ast = ts.createSourceFile('AppCoordinator.ts', source, ts.ScriptTarget.Latest, true);
 const methods = [];
+const methodNames = [
+  'handleWebNotification', 'flushPendingReplies', 'shouldSuppressWebNotification', 'canPublishLocalNotification'
+];
 for (const statement of ast.statements) {
   if (!ts.isClassDeclaration(statement)) continue;
-  for (const name of ['handleWebNotification', 'flushPendingReplies', 'shouldSuppressWebNotification']) {
+  for (const name of methodNames) {
     const method = statement.members.find(member => member.name?.getText(ast) === name);
     if (method) methods.push(method.getText(ast));
   }
 }
-assert.equal(methods.length, 3, 'the production notification methods must exist');
+assert.equal(methods.length, methodNames.length, 'the production notification methods must exist');
 const compiled = ts.transpileModule('class Harness {' + methods.join('\n') +
   '} module.exports = Harness;', { compilerOptions: { target: ts.ScriptTarget.ES2021,
     module: ts.ModuleKind.CommonJS } }).outputText;
@@ -210,6 +213,7 @@ const sandbox = { module: { exports: {} }, PERSONAL_PUSH_MODE: false, parseBridg
   isViewingReplySession: require(path.join(root, 'core/notifications/ConversationReplies.ets')).isViewingReplySession,
   setTimeout: (callback, delay) => { const id = nextTimer++; timers.set(id, { callback, delay }); return id; },
   formatNotificationDisplay: payload => ({ suppress: payload.body === 'suppress-fixture' }),
+  chatNotificationMode: () => 'local',
   CoreServices: { logger: { info() {} } }, TAG: 'test' };
 vm.runInNewContext(compiled, sandbox);
 const Harness = sandbox.module.exports;

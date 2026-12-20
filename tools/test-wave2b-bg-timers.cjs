@@ -48,6 +48,7 @@ const sandbox = {
     return id;
   },
   CoreServices: { logger: { warn() {} } },
+  localChatNotificationsEnabled: () => true,
   TAG: 'fixture',
   PUSH_PRESENCE_INTERVAL_MS: 30000,
   UPDATE_SILENT_CHECK_DELAY_MS: 3000,

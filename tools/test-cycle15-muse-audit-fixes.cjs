@@ -322,6 +322,7 @@ function presenceFixture() {
   let next = 0;
   const sandbox = { module: { exports: {} }, PERSONAL_PUSH_MODE: false, Promise, Error, TAG: 'fixture', PUSH_PRESENCE_INTERVAL_MS: 30000,
     PUSH_RECEIVER_PROBE_TIMEOUT_MS: 1500, CoreServices: { logger: { warn() {} } },
+    localChatNotificationsEnabled: () => true,
     setInterval: (callback, delay) => { const id = next++; timers.set(id, { callback, delay, interval: true }); return id; },
     setTimeout: (callback, delay) => { const id = next++; timers.set(id, { callback, delay }); return id; },
     clearInterval: id => timers.delete(id), clearTimeout: id => timers.delete(id) };

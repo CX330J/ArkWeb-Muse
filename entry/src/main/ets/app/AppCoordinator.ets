@@ -25,6 +25,7 @@ import { CoreServices } from '../core/CoreServices';
 import { extractStrictMuseHttpsUrl, PERSONAL_PUSH_MODE } from '../core/constants/AppConfig';
 import { PERSONAL_PROFILE, PERSONAL_TARGET } from '../core/notifications/PersonalRoute';
 import { cloudOwnsChat } from '../core/notifications/MuseTimer';
+import { chatNotificationMode, localChatNotificationsEnabled } from '../core/notifications/NotificationPreferences';
 import { normalizePoolTargetCount } from '../proxy/core/PoolTargetPolicy';
 import { hasAutoSelectScoreWeight, normalizeAutoSelectScoreWeights } from '../proxy/core/AutoSelectScorePolicy';
 import { AutoSelectScoreWeights } from '../contracts/ProxyContracts';
@@ -6340,10 +6341,21 @@ export class AppCoordinator {
     }
   }
 
+  onLocalChatNotificationSettingChanged(): void {
+    if (this.disposed) { return; }
+    if (localChatNotificationsEnabled()) {
+      this.pollLocalPushReceiver();
+    } else {
+      this.stopLocalPushPresence();
+      this.finishLocalReply();
+    }
+  }
+
   /** Keep probing the actual background renderer only for an enabled binding. */
   private pollLocalPushReceiver(): void {
     // Check configuration BEFORE single-flight: it may change during an await.
     if (this.disposed || !this.isAppForeground() || !this.cloudPush.isConfigured()
+      || !localChatNotificationsEnabled()
       || this.activeProfile.isIncognito) {
       this.stopLocalPushPresence();
       return;
@@ -6522,7 +6534,7 @@ export class AppCoordinator {
   private hasPendingLocalReply(): boolean {
     return PERSONAL_PUSH_MODE && !this.disposed && !this.switching &&
       !this.activeProfile.isIncognito && this.controller !== null &&
-      !cloudOwnsChat(this.activeProfile.id) && Date.now() - this.lastLocalSubmission <= 120000 &&
+      chatNotificationMode(this.activeProfile.id) === 'local' && Date.now() - this.lastLocalSubmission <= 120000 &&
       isMuseOrigin(this.currentUrl) &&
       this.conversationReplies.awaiting(this.activeProfile.id).length > 0;
   }
@@ -6588,7 +6600,7 @@ export class AppCoordinator {
     const check = (): void => {
       if (epoch !== this.localReplyEpoch) { return; }
       if (this.disposed || this.switching || this.isAppForeground() || this.controller !== host ||
-        mount !== this.webMountKey || this.activeProfile.id !== profile || cloudOwnsChat(profile) ||
+        mount !== this.webMountKey || this.activeProfile.id !== profile || chatNotificationMode(profile) !== 'local' ||
         !isMuseOrigin(this.currentUrl) || !this.conversationReplies.awaiting(profile).length) { stop(); return; }
       const script = '(function(){try{if(location.protocol!=="https:"||!/(^|[.])muse[.]ai$/.test(location.hostname)){return 0;}' +
         'if(typeof window.__museCheckLocalReply!=="function"){return 1;}' +
@@ -6607,17 +6619,23 @@ export class AppCoordinator {
     this.localReplyTick = setTimeout(check, 180);
   }
 
+  private canPublishLocalNotification(payload: NotificationPayload): boolean {
+    return payload.kind !== 'chat' || chatNotificationMode(payload.profileId) === 'local';
+  }
+
   private queueWebNotification(payload: NotificationPayload, tag: string,
     scope: NotificationHostScope | undefined): void {
-    if (PERSONAL_PUSH_MODE && payload.kind === 'chat' && cloudOwnsChat(payload.profileId)) { return; }
+    if (!this.canPublishLocalNotification(payload)) { return; }
     const context: common.UIAbilityContext | null = this.context;
     if (context === null || !this.isCurrentNotificationScope(scope)) {
       return;
     }
     this.notificationDelivery.deliver(tag, payload,
       (): boolean => this.isCurrentNotificationScope(scope)
+        && this.canPublishLocalNotification(payload)
         && !this.shouldSuppressWebNotification(payload),
       async (candidate: NotificationPayload): Promise<boolean> => {
+        if (!this.canPublishLocalNotification(candidate)) { return false; }
         const claimable: PushHandledReply | null = PERSONAL_PUSH_MODE ? null : claimableReplyForPayload(candidate);
         if (!PERSONAL_PUSH_MODE && candidate.kind === 'chat' && claimable === null &&
           !await this.cloudPush.shouldPublishUnidentifiedReply(candidate.profileId)) {
@@ -6625,7 +6643,7 @@ export class AppCoordinator {
           return false;
         }
         const current = (): boolean => {
-          if (!this.isCurrentNotificationScope(scope)) { return false; }
+          if (!this.isCurrentNotificationScope(scope) || !this.canPublishLocalNotification(candidate)) { return false; }
           if (this.shouldSuppressWebNotification(candidate)) {
             this.acknowledgeLocalReply(candidate);
             return false;
@@ -6638,9 +6656,16 @@ export class AppCoordinator {
           (): Promise<void> => this.cloudPush.releaseLocalReply(candidate.profileId, claimable));
         CoreServices.logger.info(TAG, 'notify delivery source=' + candidate.source
           + ' chars=' + candidate.body.length.toString() + ' ok=' + (published ? '1' : '0'));
-        if (published && (!this.isCurrentNotificationScope(scope) || this.shouldSuppressWebNotification(candidate))) {
+        const currentScope: boolean = this.isCurrentNotificationScope(scope);
+        const allowed: boolean = this.canPublishLocalNotification(candidate);
+        const suppressed: boolean = currentScope && this.shouldSuppressWebNotification(candidate);
+        if (published && (!currentScope || !allowed || suppressed)) {
           await this.notificationService.cancelByTag(candidate.profileId, candidate.sessionId);
-          if (this.isCurrentNotificationScope(scope)) { this.acknowledgeLocalReply(candidate); }
+          if (suppressed && this.isCurrentNotificationScope(scope)) {
+            this.acknowledgeLocalReply(candidate);
+          } else if (!allowed && claimable !== null) {
+            await this.cloudPush.releaseLocalReply(candidate.profileId, claimable);
+          }
           return false;
         }
         if (published) {
@@ -6686,7 +6711,8 @@ export class AppCoordinator {
     if (this.disposed || this.switching) { return; }
     const scope: NotificationHostScope = new NotificationHostScope(this.activeProfile.id, this.webMountKey);
     const replies: Array<NotificationPayload> = this.conversationReplies.forProfile(this.activeProfile.id)
-      .filter((reply: NotificationPayload): boolean => !this.shouldSuppressWebNotification(reply));
+      .filter((reply: NotificationPayload): boolean => this.canPublishLocalNotification(reply)
+        && !this.shouldSuppressWebNotification(reply));
     for (const reply of replies) { this.queueWebNotification(reply, resolveNotificationThrottleTag(reply, ''), scope); }
     if (replies.length > 0 && this.notificationRetryTimer < 0 && this.notificationRetryAttempt < 3) {
       const delays: Array<number> = [1500, 6000, 15000];
@@ -6768,6 +6794,7 @@ export class AppCoordinator {
       this.acknowledgeLocalReply(payload);
       return;
     }
+    if (!this.canPublishLocalNotification(payload)) { return; }
     // P1-1 (audit-2): brand-only title noise is dropped BEFORE the throttle so
     // it can never burn a real notification's cooldown window.
     if (formatNotificationDisplay(payload).suppress) {
