@@ -4549,10 +4549,11 @@ export class ProxyManagerImpl implements IProxyManager {
       if (!current() || !isStrictLandingChainName(measuredName)) { return STICKY_PROBE_OFFLINE; }
       this.liveChainMembers = live;
     }
-    let delay: number = await this.probeDelay(measuredName, PRIMARY_PROBE_URL, PROBE_TIMEOUT_MS, false);
+    const probeTimeout: number = chained ? STARTUP_PROBE_TIMEOUT_MS : PROBE_TIMEOUT_MS;
+    let delay: number = await this.probeDelay(measuredName, PRIMARY_PROBE_URL, probeTimeout, false);
     if (!current() || delay === STICKY_PROBE_OFFLINE) { return STICKY_PROBE_OFFLINE; }
     if (!validLatency(delay)) {
-      delay = await this.probeDelay(measuredName, FALLBACK_PROBE_URL, PROBE_TIMEOUT_MS, false);
+      delay = await this.probeDelay(measuredName, FALLBACK_PROBE_URL, probeTimeout, false);
     }
     if (!current() || delay === STICKY_PROBE_OFFLINE) { return STICKY_PROBE_OFFLINE; }
     this.recordMeasuredDelay(measuredName, delay);
@@ -5298,14 +5299,16 @@ export class ProxyManagerImpl implements IProxyManager {
       if (!current() || !eligible.delete(name) || (chained && !isStrictLandingChainName(name))) {
         return STICKY_PROBE_OFFLINE;
       }
-      const candidateBudget: number = chained ? 4500 : 3500;
+      const primaryTimeout: number = chained ? STARTUP_PROBE_TIMEOUT_MS : MANUAL_BATCH_PRIMARY_TIMEOUT_MS;
+      const fallbackTimeout: number = chained ? STARTUP_PROBE_TIMEOUT_MS : MANUAL_BATCH_FALLBACK_TIMEOUT_MS;
+      const candidateBudget: number = primaryTimeout + fallbackTimeout;
       const candidateEnd: number = Date.now() + candidateBudget;
       let delay: number = await this.probeDelay(name, PRIMARY_PROBE_URL,
-        Math.min(MANUAL_BATCH_PRIMARY_TIMEOUT_MS, candidateBudget - MANUAL_BATCH_FALLBACK_TIMEOUT_MS), false,
+        Math.min(primaryTimeout, candidateBudget - fallbackTimeout), false,
         owned, ProbePriority.MANUAL_BATCH);
       if (!current()) { return STICKY_PROBE_OFFLINE; }
       if (delay !== STICKY_PROBE_OFFLINE && !validLatency(delay)) {
-        const fallbackBudget: number = Math.min(MANUAL_BATCH_FALLBACK_TIMEOUT_MS, candidateEnd - Date.now());
+        const fallbackBudget: number = Math.min(fallbackTimeout, candidateEnd - Date.now());
         if (fallbackBudget > 0) {
           delay = await this.probeDelay(name, FALLBACK_PROBE_URL, fallbackBudget, false, owned,
             ProbePriority.MANUAL_BATCH);
@@ -5346,11 +5349,15 @@ export class ProxyManagerImpl implements IProxyManager {
       });
       if (scan === null) {
         const width: number = chained ? 4 : 8;
-        const roundBudget: number = chained ? 4500 : 3500;
+        // Include controller response padding so the round cannot cancel the
+        // final fallback just before mihomo returns its timeout response.
+        const roundBudget: number = chained ? STARTUP_PROBE_TIMEOUT_MS * 2 :
+          MANUAL_BATCH_PRIMARY_TIMEOUT_MS + MANUAL_BATCH_FALLBACK_TIMEOUT_MS;
         const options: ProbeRoundOptions = {
           generation: kernel, networkEpoch: networkEpoch, priority: ProbePriority.MANUAL_BATCH,
           chained: chained, maxConcurrency: width, url: PRIMARY_PROBE_URL,
-          deadlineAt: Date.now() + Math.ceil(remaining.length / width) * roundBudget,
+          deadlineAt: Date.now() + Math.ceil(remaining.length / width) *
+            (roundBudget + PROBE_READ_TIMEOUT_PAD_MS * 2) + 1000,
           probeTimeoutMs: roundBudget, current: current,
           probe: (node: string, _url: string, _budget: number, owned: Set<() => void>): Promise<number> =>
             measureNode(node, owned), publish: deliver, owner: roundOwner
