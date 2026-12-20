@@ -659,6 +659,8 @@ export struct OAuthSheetHost {
   @Prop acceptLanguage: string = 'en-US,en;q=0.9';
   /** Plain (non-@Prop) so the EXACT controller reference reaches the Web. */
   popupController: webview.WebviewController = new webview.WebviewController();
+  onDownloadControllerReady: (controller: webview.WebviewController) => void =
+    (controller: webview.WebviewController): void => {};
   onClose: () => void = (): void => {
   };
 
@@ -675,6 +677,9 @@ export struct OAuthSheetHost {
       acceptLanguage: this.acceptLanguage,
       documentStartScripts: this.documentStartScripts,
       proxyGateReady: this.proxyGateReady,
+      onSheetWebAttached: (controller: webview.WebviewController): void => {
+        this.onDownloadControllerReady(controller);
+      },
       onRequestClose: (): void => {
         this.onClose();
       }
@@ -1016,6 +1021,11 @@ export struct MuseWebHostPanel {
           if (!this.downloadDialogOpen) { return; }
           this.closeDownloadDialog();
           this.coordinator?.resolveDownloadDialog(save);
+        },
+        onOpen: (): void => {
+          if (!this.downloadDialogOpen) { return; }
+          this.closeDownloadDialog();
+          this.coordinator?.openCompletedDownload();
         }
       }),
       autoCancel: false,
@@ -1049,6 +1059,9 @@ export struct MuseWebHostPanel {
         acceptLanguage: this.ui.activeProfile.fingerprint.acceptLanguage,
         documentStartScripts: this.ui.documentStartScripts,
         proxyGateReady: this.ui.proxyGateReady,
+        onDownloadControllerReady: (controller: webview.WebviewController): void => {
+          this.coordinator?.attachDownloadPopup(controller);
+        },
         onClose: (): void => {
           this.oauthVisible = false;
           this.onOverlayChange(false);
@@ -1104,6 +1117,9 @@ export struct MuseWebHostPanel {
           initialUrl: this.ui.activeProfile.lastUrl.length > 0
             ? this.ui.activeProfile.lastUrl : MUSE_HOME_URL,
           documentStartScripts: this.ui.documentStartScripts,
+          onWebDownloadStart: (url: string): void => {
+            this.coordinator?.noteWebDownloadStart(url);
+          },
           proxyGateReady: this.ui.proxyGateReady,
           // Iter 39: Blankless perceived loading, strictly scoped to this
           // profile's epoch + fingerprint/locale visual revision. The shared

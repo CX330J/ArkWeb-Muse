@@ -21,10 +21,14 @@
  *
  * Strict ArkTS: no `any`, no index signatures, no deprecated getContext()
  * (context flows in explicitly) and no deprecated bare promptAction.
+ * ArkWeb download and pending-item semantics:
+ * https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/web-download
+ * https://developer.huawei.com/consumer/cn/doc/harmonyos-references/arkts-apis-webview-webdownloaddelegate
  */
 import { webview } from '@kit.ArkWeb';
-import { common } from '@kit.AbilityKit';
+import { common, Want } from '@kit.AbilityKit';
 import { emitter } from '@kit.BasicServicesKit';
+import { util } from '@kit.ArkTS';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { DownloadTaskUiState } from '../contracts/WebContracts';
 import { CoreServices } from '../core/CoreServices';
@@ -45,6 +49,77 @@ const DOWNLOAD_SUBDIR: string = 'web_download';
 
 /** Unique cache names prevent a new transfer overwriting a pending save. */
 let nextDownloadSequence: number = 1;
+
+/** Local content crosses the bridge one acknowledged 64 KiB chunk at a time. */
+const MAX_LOCAL_DOWNLOAD_BYTES: number = 512 * 1024 * 1024;
+const DOWNLOAD_BRIDGE_NAME: string = 'museDownloadBridge';
+const DOWNLOAD_BRIDGE_PERMISSION: string = '{"javascriptProxyPermission":{"urlPermissionList":[' +
+  '{"scheme":"https","host":"muse.ai","port":"","path":""},' +
+  '{"scheme":"https","host":"www.muse.ai","port":"","path":""},' +
+  '{"scheme":"https","host":"app.muse.ai","port":"","path":""}]}}';
+
+export const WEB_DOWNLOAD_BRIDGE_JS: string =
+  '(function(){if(window.__museDownloadInstalled||window!==window.top)return;' +
+  'if(!/^https:\\/\\/(?:muse\\.ai|www\\.muse\\.ai|app\\.muse\\.ai)(?:[/:]|$)/i.test(location.href))return;' +
+  'window.__museDownloadInstalled=true;' +
+  'function local(u){return /^(blob:|data:)/i.test(u);}' +
+  'function wait(b,id){return new Promise(function(resolve,reject){function poll(){' +
+  'var s=b.status(id);if(s==="ready"||s==="done")return resolve(s);' +
+  'if(s==="failed")return reject(new Error("download stopped"));setTimeout(poll,25);}poll();});}' +
+  'async function transfer(b,id,u){var content=fetch(u).then(function(r){if(!r.ok)throw new Error("local fetch failed");' +
+  'return r.blob();}).catch(function(){return null;});try{await wait(b,id);' +
+  'var blob=await content;if(!blob)throw new Error("local fetch failed");' +
+  'if(!b.metadata(id,blob.size,blob.type))throw new Error("download too large");' +
+  'for(var p=0;p<blob.size;p+=65536){var bytes=await new Promise(function(resolve,reject){' +
+  'var f=new FileReader();f.onload=function(){resolve(String(f.result).split(",")[1]||"");};' +
+  'f.onerror=reject;f.readAsDataURL(blob.slice(p,p+65536));});' +
+  'if(!b.append(id,p,bytes))throw new Error("write rejected");await wait(b,id);}' +
+  'if(!b.finish(id))throw new Error("finish rejected");await wait(b,id);' +
+  '}catch(e){b.abort(id);}}' +
+  'function download(u,n){var b=window.museDownloadBridge;if(!b)return false;' +
+  'if(local(u)){var id=b.begin(u,n||"");if(id)transfer(b,id,u);return true;}' +
+  'return b.download(u,n||"");}' +
+  'function anchor(a){return a&&a.tagName==="A"&&(a.hasAttribute("download")||local(a.href))&&download(a.href,a.download);}' +
+  'document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("a"):null;' +
+  'if(anchor(a)){e.preventDefault();e.stopImmediatePropagation();}},true);' +
+  'var click=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){' +
+  'if(!anchor(this))return click.apply(this,arguments);};' +
+  'var open=window.open;window.open=function(u){if(typeof u==="string"&&local(u)&&download(u,""))return null;' +
+  'return open.apply(this,arguments);};' +
+  '})();';
+
+class LocalDownloadTask {
+  readonly id: string;
+  readonly pageUrl: string;
+  readonly name: string;
+  uri: string = '';
+  mimeType: string = 'application/octet-stream';
+  file: fileIo.File | null = null;
+  state: string = 'pending';
+  received: number = 0;
+  total: number = -1;
+  timer: number = -1;
+  io: Promise<void> = Promise.resolve();
+
+  constructor(id: string, pageUrl: string, name: string) {
+    this.id = id;
+    this.pageUrl = pageUrl;
+    this.name = name;
+  }
+}
+
+/** Synchronous bridge methods return acknowledgements, never file contents. */
+class WebDownloadBridge {
+  private readonly owner: WebDownloadCoordinator;
+  constructor(owner: WebDownloadCoordinator) { this.owner = owner; }
+  begin(url: string, name: string): string { return this.owner.beginLocalDownload(url, name); }
+  status(id: string): string { return this.owner.localDownloadStatus(id); }
+  metadata(id: string, size: number, mime: string): boolean { return this.owner.localDownloadMetadata(id, size, mime); }
+  append(id: string, offset: number, data: string): boolean { return this.owner.appendLocalDownload(id, offset, data); }
+  finish(id: string): boolean { return this.owner.finishLocalDownload(id); }
+  abort(id: string): void { this.owner.abortLocalDownload(id); }
+  download(url: string, name: string): boolean { return this.owner.requestDownload(url, name); }
+}
 
 /**
  * Pure filename sanitizer + path builder (B2).
@@ -229,6 +304,7 @@ export struct DownloadConfirmDialog {
   dialogController: CustomDialogController;
   readState: () => DownloadTaskUiState | null = (): DownloadTaskUiState | null => null;
   onResolve: (save: boolean) => void = (save: boolean): void => {};
+  onOpen: () => void = (): void => {};
 
   // B4: keep the exact listener references passed to emitter.on.
   private progressListener: Callback<emitter.GenericEventData<number>> | null = null;
@@ -333,13 +409,16 @@ export struct DownloadConfirmDialog {
             .margin({ top: 4 })
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Row({ space: 12 }) {
-            Button('取消下载')
-              .width(132).height(40)
+          Row({ space: 8 }) {
+            Button('关闭')
+              .width(88).height(40)
               .onClick(() => { this.handleCancel(); })
-            Button('保存')
-              .width(132).height(40)
+            Button('完成')
+              .width(88).height(40)
               .onClick(() => { this.onResolve(true); })
+            Button('打开文件')
+              .width(104).height(40)
+              .onClick(() => { this.onOpen(); })
           }.margin({ top: 16 })
         } else if (this.isDownloading) {
           Text('下载中 ' + this.percent + '%')
@@ -392,6 +471,7 @@ export class WebDownloadCoordinator {
   private readonly controller: webview.WebviewController | null = null;
   private readonly delegate: webview.WebDownloadDelegate = new webview.WebDownloadDelegate();
   private readonly cacheDir: string;
+  private readonly context: common.UIAbilityContext | null;
   private readonly proxyRequired: boolean;
   private readonly proxyGateReady: boolean;
 
@@ -399,6 +479,17 @@ export class WebDownloadCoordinator {
   private currentGuid: string = '';
   private currentTempPath: string = '';
   private currentSuggestedName: string = '';
+  private currentDestinationUri: string = '';
+  private currentMimeType: string = 'application/octet-stream';
+  private savedUri: string = '';
+  private savedMimeType: string = 'application/octet-stream';
+  private readonly feedback: (message: string) => void;
+  private localTask: LocalDownloadTask | null = null;
+  private bridgeRegistered: boolean = false;
+  private requestedUrl: string = '';
+  private requestedName: string = '';
+  private nativeUrl: string = '';
+  private fallbackTimer: number = -1;
   private completed: boolean = false;
   private readonly activeSavePaths: Set<string> = new Set<string>();
   /** Defensive cap for overlapping save-picker operations in long sessions. */
@@ -408,11 +499,15 @@ export class WebDownloadCoordinator {
   private attached: boolean = false;
 
   constructor(controller: webview.WebviewController, cacheDir: string,
-    proxyRequired: boolean = true, proxyGateReady: boolean = true) {
+    proxyRequired: boolean = true, proxyGateReady: boolean = true,
+    context: common.UIAbilityContext | null = null,
+    feedback: (message: string) => void = (message: string): void => {}) {
     this.controller = controller;
+    this.context = context;
     this.cacheDir = cacheDir;
     this.proxyRequired = proxyRequired;
     this.proxyGateReady = proxyGateReady;
+    this.feedback = feedback;
   }
 
   /** Bind the download delegate to this controller (idempotent). */
@@ -421,11 +516,16 @@ export class WebDownloadCoordinator {
       return;
     }
     try {
-      this.controller.setDownloadDelegate(this.delegate);
-      this.attached = true;
       if (!this.callbacksBound) {
         this.bindDelegateCallbacks();
         this.callbacksBound = true;
+      }
+      this.controller.setDownloadDelegate(this.delegate);
+      this.attached = true;
+      if (this.context !== null) {
+        this.controller.registerJavaScriptProxy(new WebDownloadBridge(this), DOWNLOAD_BRIDGE_NAME,
+          ['begin', 'status', 'metadata', 'append', 'finish', 'abort', 'download'], [], DOWNLOAD_BRIDGE_PERMISSION);
+        this.bridgeRegistered = true;
       }
     } catch (err) {
       CoreServices.logger.error(TAG, 'attachToController failed: ' + describeCatchError(err));
@@ -435,16 +535,217 @@ export class WebDownloadCoordinator {
   /** Unbind: cancel any in-flight download, drop listeners and references. */
   detach(): void {
     this.attached = false;
+    if (this.fallbackTimer >= 0) { clearTimeout(this.fallbackTimer); this.fallbackTimer = -1; }
+    if (this.bridgeRegistered && this.controller !== null) {
+      try { this.controller.deleteJavaScriptRegister(DOWNLOAD_BRIDGE_NAME); }
+      catch (err) { CoreServices.logger.warn(TAG, 'download bridge already detached'); }
+      this.bridgeRegistered = false;
+    }
     this.cancelQuietly();
     this.currentItem = null;
     this.currentGuid = '';
     this.currentTempPath = '';
+    this.currentDestinationUri = '';
     this.percent = 0;
   }
 
   /** True while a download is awaiting user confirmation or transferring. */
   hasActiveDownload(): boolean {
-    return this.currentItem !== null;
+    return this.currentItem !== null || this.localTask !== null;
+  }
+
+  /** Popup downloads use the same session-bound delegate and proxy engine. */
+  attachPopupController(controller: webview.WebviewController): void {
+    if (!this.attached) { return; }
+    try { controller.setDownloadDelegate(this.delegate); }
+    catch (err) { this.feedback('无法准备弹窗下载，请重试'); }
+  }
+
+  private routeReady(): boolean {
+    return this.attached && WebEgressGate.isOpen() && !WebEgressGate.isWaitingForRoute() &&
+      (!this.proxyRequired || this.proxyGateReady);
+  }
+
+  private trustedPage(): string {
+    if (!this.routeReady() || this.controller === null) { return ''; }
+    try {
+      const url: string = this.controller.getUrl();
+      const host: string = extractWebUrlHost(url);
+      return url.startsWith('https://') && (host === 'muse.ai' || host === 'www.muse.ai' || host === 'app.muse.ai')
+        ? url : '';
+    } catch (err) { return ''; }
+  }
+
+  requestDownload(url: string, name: string): boolean {
+    if (typeof url !== 'string' || typeof name !== 'string' || name.length > 1024 ||
+      this.trustedPage().length === 0 || this.controller === null ||
+      extractWebUrlHost(url).length === 0 || url !== url.trim() ||
+      evaluateWebViewLoadIntercept(url).action !== SchemeActionKind.ALLOW_IN_WEB) {
+      this.feedback('下载不可用，请检查代理连接');
+      return false;
+    }
+    try {
+      this.requestedUrl = url;
+      this.requestedName = name;
+      this.controller.startDownload(url);
+      return true;
+    } catch (err) {
+      this.feedback('无法开始下载，请重试');
+      return false;
+    }
+  }
+
+  /** Older engines report onDownloadStart without creating a delegate item. */
+  onDownloadStart(url: string): void {
+    if (!this.routeReady() || this.currentItem !== null || this.localTask !== null ||
+      this.nativeUrl === url || this.requestedUrl === url) { return; }
+    if (this.fallbackTimer >= 0) { clearTimeout(this.fallbackTimer); }
+    this.fallbackTimer = setTimeout((): void => {
+      this.fallbackTimer = -1;
+      if (this.routeReady() && this.currentItem === null && this.localTask === null &&
+        this.nativeUrl !== url && this.requestedUrl !== url) {
+        this.requestDownload(url, '');
+      }
+    }, 100);
+  }
+
+  beginLocalDownload(url: string, name: string): string {
+    const page: string = this.trustedPage();
+    if (page.length === 0 || this.context === null || typeof url !== 'string' || typeof name !== 'string' ||
+      name.length > 1024 || (!url.startsWith('blob:') && !url.startsWith('data:'))) { return ''; }
+    if (url.startsWith('blob:') && extractWebUrlHost(url.substring(5)) !== extractWebUrlHost(page)) { return ''; }
+    this.cancelQuietly();
+    this.savedUri = '';
+    const mime: string = url.startsWith('data:') ? url.substring(5, url.indexOf(',')).split(';')[0] : '';
+    const safeName: string = sanitizeDownloadFileName(name, this.fileSuffixFor(mime, ''));
+    const task = new LocalDownloadTask((nextDownloadSequence++).toString(), page, safeName);
+    this.localTask = task;
+    task.timer = setTimeout((): void => { this.failLocalDownload(task); }, 10 * 60 * 1000);
+    this.prepareLocalDownload(task);
+    return task.id;
+  }
+
+  private localTaskCurrent(task: LocalDownloadTask): boolean {
+    return this.localTask === task && this.trustedPage() === task.pageUrl;
+  }
+
+  private async prepareLocalDownload(task: LocalDownloadTask): Promise<void> {
+    if (this.context === null) { return; }
+    try {
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = [task.name];
+      const suffix: string = this.fileSuffixFor(task.mimeType, task.name);
+      if (suffix.length > 0) { options.fileSuffixChoices = ['.' + suffix]; }
+      const uris: Array<string> = await new picker.DocumentViewPicker(this.context).save(options);
+      if (!this.localTaskCurrent(task)) { this.failLocalDownload(task); return; }
+      if (uris.length === 0 || uris[0].length === 0) {
+        this.cancelQuietly();
+        this.postState(0);
+        return;
+      }
+      task.uri = uris[0];
+      task.file = await fileIo.open(task.uri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      if (!this.localTaskCurrent(task)) {
+        this.failLocalDownload(task);
+        this.closeLocalDownload(task, false);
+        return;
+      }
+      task.state = 'ready';
+      this.postDownloadName(task.name);
+      this.postState(DOWNLOAD_STATE_DOWNLOADING);
+      this.feedback('开始下载');
+    } catch (err) { this.failLocalDownload(task); }
+  }
+
+  localDownloadStatus(id: string): string {
+    const task: LocalDownloadTask | null = this.localTask;
+    if (task === null || task.id !== id) { return 'failed'; }
+    if (!this.localTaskCurrent(task)) { this.failLocalDownload(task); return 'failed'; }
+    return task.state;
+  }
+
+  localDownloadMetadata(id: string, size: number, mime: string): boolean {
+    const task: LocalDownloadTask | null = this.localTask;
+    if (task === null || task.id !== id || task.state !== 'ready' || task.total !== -1 ||
+      !this.localTaskCurrent(task) || !Number.isInteger(size) || size < 0 || size > MAX_LOCAL_DOWNLOAD_BYTES) {
+      if (task !== null && task.id === id) { this.failLocalDownload(task); }
+      return false;
+    }
+    task.total = size;
+    task.mimeType = typeof mime === 'string' && mime.length <= 200 && /^[\w.+-]+\/[\w.+-]+$/.test(mime)
+      ? mime : 'application/octet-stream';
+    return true;
+  }
+
+  appendLocalDownload(id: string, offset: number, data: string): boolean {
+    const task: LocalDownloadTask | null = this.localTask;
+    if (task === null || task.id !== id || task.state !== 'ready' || !this.localTaskCurrent(task) ||
+      task.file === null || task.total < 0 || offset !== task.received || typeof data !== 'string' ||
+      data.length === 0 || data.length > 87384 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) { return false; }
+    try {
+      const bytes: Uint8Array = new util.Base64Helper().decodeSync(data);
+      if (bytes.byteLength > COPY_CHUNK_SIZE || task.received + bytes.byteLength > task.total) { return false; }
+      task.state = 'writing';
+      task.io = this.writeLocalChunk(task, bytes);
+      return true;
+    } catch (err) { this.failLocalDownload(task); return false; }
+  }
+
+  private async writeLocalChunk(task: LocalDownloadTask, bytes: Uint8Array): Promise<void> {
+    try {
+      if (task.file === null) { throw new Error('Download file closed'); }
+      const written: number = await fileIo.write(task.file.fd, bytes.buffer, { length: bytes.byteLength });
+      if (written !== bytes.byteLength || !this.localTaskCurrent(task)) { throw new Error('Download write failed'); }
+      const previous: number = task.received;
+      task.received += written;
+      const percent: number = task.total > 0 ? Math.floor(task.received * 100 / task.total) : 0;
+      this.postProgress(percent);
+      if (task.total > 0 && Math.floor(percent / 25) > Math.floor(previous * 100 / task.total / 25) && percent < 100) {
+        this.feedback('下载中 ' + percent.toString() + '%');
+      }
+      task.state = 'ready';
+    } catch (err) { this.failLocalDownload(task); }
+  }
+
+  finishLocalDownload(id: string): boolean {
+    const task: LocalDownloadTask | null = this.localTask;
+    if (task === null || task.id !== id || task.state !== 'ready' || !this.localTaskCurrent(task) ||
+      task.total < 0 || task.received !== task.total) { return false; }
+    task.state = 'closing';
+    this.closeLocalDownload(task, true);
+    return true;
+  }
+
+  abortLocalDownload(id: string): void {
+    const task: LocalDownloadTask | null = this.localTask;
+    if (task !== null && task.id === id && task.state !== 'done') { this.failLocalDownload(task); }
+  }
+
+  private failLocalDownload(task: LocalDownloadTask): void {
+    if (task.state === 'failed' || task.state === 'done') { return; }
+    task.state = 'failed';
+    if (task.timer >= 0) { clearTimeout(task.timer); task.timer = -1; }
+    if (this.localTask === task) {
+      this.localTask = null;
+      this.postState(DOWNLOAD_STATE_FAILED);
+    }
+    this.closeLocalDownload(task, false);
+  }
+
+  private async closeLocalDownload(task: LocalDownloadTask, success: boolean): Promise<void> {
+    try {
+      await task.io;
+      const file: fileIo.File | null = task.file;
+      task.file = null;
+      if (file !== null) { await fileIo.close(file); }
+      if (!success || task.state !== 'closing' || !this.localTaskCurrent(task)) { return; }
+      if (task.timer >= 0) { clearTimeout(task.timer); task.timer = -1; }
+      task.state = 'done';
+      this.savedUri = task.uri;
+      this.savedMimeType = task.mimeType;
+      this.postProgress(100);
+      this.postState(DOWNLOAD_STATE_SUCCESS);
+    } catch (err) { this.failLocalDownload(task); }
   }
 
   private readGuid(item: webview.WebDownloadItem): string {
@@ -475,11 +776,18 @@ export class WebDownloadCoordinator {
         }
         return;
       }
+      if (this.activeSavePaths.size >= WebDownloadCoordinator.MAX_ACTIVE_SAVES) {
+        try { item.cancel(); } catch (err) { /* cancelled item */ }
+        this.feedback('正在保存文件，请稍后再下载');
+        return;
+      }
       try {
         const sourceUrl: string = item.getUrl();
         const decision = evaluateWebViewLoadIntercept(sourceUrl);
-        if (sourceUrl.length === 0 || sourceUrl !== sourceUrl.trim() || extractWebUrlHost(sourceUrl).length === 0 ||
-          decision.action !== SchemeActionKind.ALLOW_IN_WEB) {
+        const localDownload: boolean = sourceUrl.startsWith('blob:') || sourceUrl.startsWith('data:');
+        if (sourceUrl.length === 0 || sourceUrl !== sourceUrl.trim() ||
+          (!localDownload && extractWebUrlHost(sourceUrl).length === 0) ||
+          (!localDownload && decision.action !== SchemeActionKind.ALLOW_IN_WEB)) {
           item.cancel();
           return;
         }
@@ -489,30 +797,43 @@ export class WebDownloadCoordinator {
         // reports into the new session's progress/state UI).
         const stale: webview.WebDownloadItem | null = this.currentItem;
         if (stale !== null && stale !== item) {
+          this.deleteTempQuietly();
+          this.clearSession();
           try {
             stale.cancel();
           } catch (err) {
             CoreServices.logger.warn(TAG, 'cancel stale download failed: ' + describeCatchError(err));
           }
-          this.deleteTempQuietly();
         }
+        if (this.localTask !== null) {
+          const local: LocalDownloadTask = this.localTask;
+          this.localTask = null;
+          this.failLocalDownload(local);
+        }
+        this.nativeUrl = sourceUrl;
         this.currentItem = item;
+        this.currentDestinationUri = '';
+        this.savedUri = '';
         this.completed = false;
         this.currentGuid = this.readGuid(item);
         this.percent = 0;
-        const suggested: string = this.safeSuggestedName(item);
+        const suggested: string = sourceUrl === this.requestedUrl && this.requestedName.length > 0
+          ? this.requestedName : this.safeSuggestedName(item);
+        this.currentMimeType = this.safeMimeType(item);
         const cacheDir: string = this.resolveCacheDir();
         ensureDownloadDir(cacheDir);
-        const safeName: string = sanitizeDownloadFileName(suggested);
+        const safeName: string = sanitizeDownloadFileName(suggested, this.fileSuffixFor(this.currentMimeType, ''));
         this.currentSuggestedName = safeName;
         this.currentTempPath = buildSafeDownloadPath(cacheDir, Date.now().toString()
           + '_' + (nextDownloadSequence++).toString() + '_' + safeName);
         // P2-20: publish the SANITIZED suggested name before the transfer
         // starts so the dialog can render the real file name immediately.
         this.postDownloadName(safeName);
-        // Start immediately into the cache dir; the save picker runs on finish.
-        this.postState(DOWNLOAD_STATE_DOWNLOADING);
-        item.start(this.currentTempPath);
+        // Pick the destination before assigning the item's filesystem target.
+        // ArkWeb may already be receiving data in its own pending-task cache.
+        // ArkWeb's item.start() accepts a filesystem path; SAF content URIs are
+        // therefore written via streamCopyFile after the download completes.
+        this.openSavePicker(item, safeName);
       } catch (err) {
         CoreServices.logger.error(TAG, 'onBeforeDownload failed: ' + describeCatchError(err));
         this.deleteTempQuietly();
@@ -529,8 +850,12 @@ export class WebDownloadCoordinator {
       try {
         const pct: number = item.getPercentComplete();
         if (pct !== this.percent) {
+          const previous: number = this.percent;
           this.percent = pct;
           this.postProgress(pct);
+          if (this.context !== null && pct >= 0 && pct < 100 && Math.floor(pct / 25) > Math.floor(previous / 25)) {
+            this.feedback('下载中 ' + pct.toString() + '%');
+          }
         }
       } catch (err) {
         CoreServices.logger.warn(TAG, 'onDownloadUpdated failed: ' + describeCatchError(err));
@@ -556,8 +881,89 @@ export class WebDownloadCoordinator {
         return;
       }
       this.completed = true;
-      this.postState(DOWNLOAD_STATE_SUCCESS);
+      if (this.context !== null && this.currentDestinationUri.length > 0) {
+        this.finishAndSave(item);
+      } else {
+        this.postState(DOWNLOAD_STATE_SUCCESS);
+      }
     });
+  }
+
+  private async openSavePicker(item: webview.WebDownloadItem, safeName: string): Promise<void> {
+    const tempPath: string = this.currentTempPath;
+    try {
+      // Context-free callers retain the explicit saveCompletedFile flow.
+      // The application factory always supplies the active UI context.
+      if (this.context === null) {
+        this.postState(DOWNLOAD_STATE_DOWNLOADING);
+        item.start(tempPath);
+        return;
+      }
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = [safeName];
+      const suffix: string = this.fileSuffixFor(this.currentMimeType, safeName);
+      if (suffix.length > 0) {
+        options.fileSuffixChoices = ['.' + suffix];
+      }
+      const uris: Array<string> = await new picker.DocumentViewPicker(this.context).save(options);
+      if (!this.attached || this.currentItem !== item || this.currentTempPath !== tempPath) {
+        return;
+      }
+      if (uris.length === 0 || uris[0].length === 0) {
+        this.cancelQuietly();
+        this.postState(0);
+        return;
+      }
+      if (!WebEgressGate.isOpen() || WebEgressGate.isWaitingForRoute()) {
+        throw new Error('Download route unavailable');
+      }
+      this.currentDestinationUri = uris[0];
+      this.postState(DOWNLOAD_STATE_DOWNLOADING);
+      this.feedback('开始下载');
+      item.start(tempPath);
+    } catch (err) {
+      if (!this.attached || this.currentItem !== item || this.currentTempPath !== tempPath) { return; }
+      CoreServices.logger.error(TAG, 'open save picker failed: ' + describeCatchError(err));
+      this.cancelQuietly();
+      this.postState(DOWNLOAD_STATE_FAILED);
+    }
+  }
+
+  private async finishAndSave(item: webview.WebDownloadItem): Promise<void> {
+    const tempPath: string = this.currentTempPath;
+    const uri: string = this.currentDestinationUri;
+    const mimeType: string = this.currentMimeType;
+    this.activeSavePaths.add(tempPath);
+    try {
+      await streamCopyFile(tempPath, uri);
+      if (!this.matchesCurrent(item) || this.currentTempPath !== tempPath) { return; }
+      this.savedUri = uri;
+      this.savedMimeType = mimeType;
+      this.currentTempPath = '';
+      this.postProgress(100);
+      this.postState(DOWNLOAD_STATE_SUCCESS);
+    } catch (err) {
+      if (this.matchesCurrent(item) && this.currentTempPath === tempPath) {
+        this.clearSession();
+        this.postState(DOWNLOAD_STATE_FAILED);
+      }
+    } finally {
+      this.activeSavePaths.delete(tempPath);
+      deleteQuietly(tempPath);
+    }
+  }
+
+  private fileSuffixFor(mimeType: string, fileName: string): string {
+    const dot: number = fileName.lastIndexOf('.');
+    if (dot > 0 && dot < fileName.length - 1) {
+      return fileName.substring(dot + 1);
+    }
+    if (mimeType === 'application/pdf') { return 'pdf'; }
+    if (mimeType === 'text/plain') { return 'txt'; }
+    if (mimeType === 'application/zip') { return 'zip'; }
+    if (mimeType === 'image/png') { return 'png'; }
+    if (mimeType === 'image/jpeg') { return 'jpg'; }
+    return '';
   }
 
   private clearSession(): void {
@@ -566,7 +972,13 @@ export class WebDownloadCoordinator {
     this.currentGuid = '';
     this.currentTempPath = '';
     this.currentSuggestedName = '';
+    this.currentDestinationUri = '';
     this.percent = 0;
+  }
+
+  private safeMimeType(item: webview.WebDownloadItem): string {
+    try { return item.getMimeType() || 'application/octet-stream'; }
+    catch (err) { return 'application/octet-stream'; }
   }
 
   private safeSuggestedName(item: webview.WebDownloadItem): string {
@@ -592,6 +1004,10 @@ export class WebDownloadCoordinator {
 
   /** Keep the completed session available until saved or explicitly discarded. */
   async saveCompletedFile(context: common.UIAbilityContext): Promise<void> {
+    if (this.savedUri.length > 0 && this.currentTempPath.length === 0) {
+      this.cancelQuietly();
+      return;
+    }
     const tempPath: string = this.currentTempPath;
     const savedItem: webview.WebDownloadItem | null = this.currentItem;
     if (!this.attached || tempPath.length === 0 || this.activeSavePaths.has(tempPath)) {
@@ -609,7 +1025,8 @@ export class WebDownloadCoordinator {
       const saveOptions = new picker.DocumentSaveOptions();
       saveOptions.newFileNames = [rawName];
       const picker2 = new picker.DocumentViewPicker(context);
-      const uris: Array<string> = await picker2.save(saveOptions);
+      const uris: Array<string> = this.currentDestinationUri.length > 0
+        ? [this.currentDestinationUri] : await picker2.save(saveOptions);
       if (!this.attached || this.currentItem !== savedItem || this.currentTempPath !== tempPath ||
         uris.length === 0 || uris[0].length === 0) {
         return;
@@ -631,9 +1048,36 @@ export class WebDownloadCoordinator {
     }
   }
 
+  /** Open only a document already flushed to the user's selected URI. */
+  async openCompletedFile(context: common.UIAbilityContext): Promise<void> {
+    const uri: string = this.savedUri;
+    if (!this.attached || uri.length === 0) {
+      return;
+    }
+    try {
+      const want: Want = new Want();
+      want.action = 'ohos.want.action.viewData';
+      want.uri = uri;
+      want.type = this.savedMimeType;
+      want.flags = 1; // FLAG_AUTH_READ_URI_PERMISSION for the receiving viewer.
+      await context.startAbility(want);
+      if (this.savedUri === uri) {
+        this.clearSession();
+        this.localTask = null;
+      }
+    } catch (err) {
+      this.feedback('无法打开文件，请在文件管理中查看');
+    }
+  }
+
   /** Cancel the in-flight download (dialog 取消下载 button). */
   cancelQuietly(): void {
+    const local: LocalDownloadTask | null = this.localTask;
+    this.localTask = null;
+    if (local !== null) { this.failLocalDownload(local); }
     const item: webview.WebDownloadItem | null = this.currentItem;
+    this.deleteTempQuietly();
+    this.clearSession();
     if (item !== null) {
       try {
         item.cancel();
@@ -641,8 +1085,6 @@ export class WebDownloadCoordinator {
         CoreServices.logger.warn(TAG, 'cancel failed: ' + describeCatchError(err));
       }
     }
-    this.deleteTempQuietly();
-    this.clearSession();
   }
 
   private deleteTempQuietly(): void {
@@ -679,6 +1121,8 @@ export class WebDownloadCoordinator {
       return;
     }
     try {
+      if (this.context !== null && state === DOWNLOAD_STATE_SUCCESS) { this.feedback('文件已保存'); }
+      if (this.context !== null && state === DOWNLOAD_STATE_FAILED) { this.feedback('下载或保存失败，请重试'); }
       emitter.emit<number>(DOWNLOAD_STATE_EVENT_ID, { data: state });
     } catch (err) {
       CoreServices.logger.warn(TAG, 'emit state failed: ' + describeCatchError(err));
@@ -691,6 +1135,7 @@ export class WebDownloadCoordinator {
  * coordinator never needs deprecated getContext() internally.
  */
 export function createWebDownloadCoordinator(controller: webview.WebviewController,
-  context: common.UIAbilityContext): WebDownloadCoordinator {
-  return new WebDownloadCoordinator(controller, context.cacheDir);
+  context: common.UIAbilityContext,
+  feedback: (message: string) => void = (message: string): void => {}): WebDownloadCoordinator {
+  return new WebDownloadCoordinator(controller, context.cacheDir, true, true, context, feedback);
 }
