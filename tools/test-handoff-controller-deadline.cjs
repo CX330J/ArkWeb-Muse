@@ -94,7 +94,12 @@ function fixture(options = {}) {
           if (!shouldStall) {
             setTimeout(() => resolve({
               responseCode: kind === 'head' ? (options.headCode || 204) : 200,
-              result: kind === 'get' ? JSON.stringify({ now: active }) : '{}'
+              result: kind === 'get' ? JSON.stringify({ now: active }) : '{}',
+              connectionExtraInfo: kind === 'head' ? {
+                isReusedConnection: options.reused === true,
+                isProxyConnection: options.unproxied !== true,
+                isCacheHit: options.cached === true
+              } : undefined
             }), options.responseDelay || 5);
           }
         });
@@ -217,8 +222,16 @@ process.on('beforeExit', () => {
     assert.notEqual(requests[0].url, FALLBACK_PROBE_URL);
     assert.equal(requests[0].method, 'HEAD');
     assert.equal(requests[0].options.usingCache, false);
+    assert.equal(requests[0].options.reuseConnections, false);
     assert.equal(requests[0].options.usingProxy.host, '127.0.0.1');
   }
+  for (const options of [{ reused: true }, { unproxied: true }, { cached: true }]) {
+    const { manager } = fixture(options);
+    const proof = manager.probeWebRoute();
+    await advance(5);
+    assert.equal(await proof, -1, 'a successful response must prove a fresh connection through the current proxy');
+  }
+  console.log('PASS route proof disables pooling and rejects reused, unproxied or cached 2xx responses');
   for (const code of [301, 302, 403, 404, 407, 408, 429, 500]) {
     const { manager } = fixture({ headCode: code });
     const proof = manager.probeWebRoute();

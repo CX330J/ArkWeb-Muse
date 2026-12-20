@@ -161,7 +161,7 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     const f = fixture({crossBearer:true,remembered:'',history:{B:120,C:33},web:{A:[2200,-1],C:[180,180]}});
     await advance(179); blocked(f); assert.equal(f.result(),undefined);
     assert.deepEqual(f.writes,[['C',0]]);assert.deepEqual(f.reads,['C']);assert.deepEqual(f.web,['C']);
-    assert.deepEqual(f.probes.map(row => row[1]), [0, 0]);assert.equal(f.m.getMeasuredDelays().size,0);
+    assert.deepEqual(f.probes, []);assert.equal(f.m.getMeasuredDelays().size,0);
     await advance(1);await f.promise;assert.equal(f.result(),true);
     assert.deepEqual(f.reads,['C','C']);assert.equal(f.at(),180);assert.deepEqual(f.samples,[]);blocked(f);
     console.log('PASS a cross-radio success can earn the first 180ms proof but not bypass either selection read');
@@ -170,7 +170,7 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     const f = fixture({crossBearer:true}); await advance(180); await f.promise;
     assert.equal(f.result(), true); assert.equal(f.at(), 180);
     assert.deepEqual(f.reads, ['A', 'A']); assert.deepEqual(f.web, ['A']);
-    assert.deepEqual(f.samples, []); assert.deepEqual(f.probes.map(row => row[1]), [0, 0]);
+    assert.deepEqual(f.samples, []); assert.deepEqual(f.probes, []);
     assert.deepEqual(f.schedules, [5000]); assert.equal(jobs.size, 0); blocked(f);
     console.log('PASS healthy 180 ms exit starts no redundant probes and does not report proof as RTT');
   }
@@ -179,7 +179,7 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     await advance(520); await f.promise;
     assert.equal(f.at(), 520); assert.deepEqual(f.writes, [['A', 0]]); blocked(f);
     await advance(4000); assert.equal(f.m.snapshot.activeNode, 'A');
-    assert.deepEqual(f.samples, []); assert.deepEqual(f.probes.map(row => row[1]), [0, 0]);
+    assert.deepEqual(f.samples, []); assert.deepEqual(f.probes, []);
     console.log('PASS a healthy proof never waits on the reserve and late results have no side effects');
   }
   {
@@ -219,11 +219,11 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
       backoff: ['A'], web: { B: [900, 450] } });
     await advance(4000); await f.promise;
     assert.equal(f.result(), true);
-    assert.ok(f.probes.length <= 8);
+    assert.ok(f.probes.length <= 3);
     assert.ok([...f.web, ...f.probes.map(row => row[0])].every(n => !['DIRECT', 'REJECT', 'A'].includes(n)));
     blocked(f);
   }
-  console.log('PASS no built-in or backed-off routes, with at most five reserves');
+  console.log('PASS no built-in or backed-off routes, with at most three reserves');
   {
     const chain = '落地出口 | fixture | route-a';
     const f = fixture({ mode: Mode.CHAINED, names: ['DIRECT', '前置 | fixture | route-a', chain], remembered: '' });
@@ -385,16 +385,16 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     await advance(6000);
     await f.promise;
     assert.equal(f.result(), true);
-    assert.equal(f.at(), 5000, 'a valid slow cellular primary proof gets its full 2-hop window');
-    assert.deepEqual(f.probes.slice(0, 2), [['B', 0], ['C', 0]],
-      'reserve probes launch together while primary is verified end-to-end');
-    assert.deepEqual(f.writes.map(row => row[0]), ['A']);
-    assert.equal(f.m.snapshot.activeNode, 'A');
+    assert.equal(f.at(), 2380, 'a fresh reserve can replace a stalled primary after its short window');
+    assert.deepEqual(f.probes.slice(0, 2), [['B', 1200], ['C', 1200]],
+      'reserve probes wait for the first website handshake');
+    assert.deepEqual(f.writes.map(row => row[0]), ['A', 'B']);
+    assert.equal(f.m.snapshot.activeNode, 'B');
     blocked(f);
     await advance(4000);
-    assert.equal(f.m.snapshot.activeNode, 'A', 'reserve samples cannot replace a freshly proven route');
-    assert.deepEqual(f.writes.map(row => row[0]), ['A']);
-    assert.deepEqual(f.web, ['A']);
+    assert.equal(f.m.snapshot.activeNode, 'B', 'late primary completion cannot replace the proven reserve');
+    assert.deepEqual(f.writes.map(row => row[0]), ['A', 'B']);
+    assert.deepEqual(f.web, ['A', 'B']);
     blocked(f);
     console.log('PASS cross-bearer race verifies a warm winner before the uncancelled remembered probe times out');
   }

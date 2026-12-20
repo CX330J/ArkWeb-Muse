@@ -7527,7 +7527,8 @@ export class ProxyManagerImpl implements IProxyManager {
         const elapsed: number = Math.max(0, Date.now() - started);
         const budget: number = Math.min(STARTUP_PROBE_TIMEOUT_MS,
           (crossBearer ? 0 : HANDOFF_RESERVE_DELAY_MS) + STARTUP_PROBE_TIMEOUT_MS - elapsed);
-        comparison = compareProbeWindow(group, group.length, budget, STARTUP_GRACE_AFTER_FIRST_MS, '',
+        comparison = compareProbeWindow(group, group.length, budget,
+          crossBearer ? STARTUP_GRACE_AFTER_FIRST_MS : PIPELINED_BG_VERIFY_HEADSTART_MS, '',
           (name: string, remaining: number): Promise<number> => {
             sampled.push(name);
             return this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, reservesInFlight,
@@ -7667,6 +7668,8 @@ export class ProxyManagerImpl implements IProxyManager {
 
   // Exercise the same local HTTP proxy as the web ingress. A fresh connection
   // avoids accidentally reusing a previous selection's pooled TLS connection.
+  // API 26 defaults reuseConnections to true. Connection: close alone does
+  // not make an HTTP/2 request prove a newly selected route.
   // `probeTimeoutMs` lets the pipelined remembered-route path use its tight
   // budget while the verified race keeps the wider boot budget.
   private async probeWebRoute(probeTimeoutMs: number = STARTUP_PROBE_TIMEOUT_MS,
@@ -7680,7 +7683,7 @@ export class ProxyManagerImpl implements IProxyManager {
     try {
       const proxy: connection.HttpProxy = { host: '127.0.0.1', port: port, exclusionList: [] };
       const response: http.HttpResponse | null = await this.waitForNetworkProbe(request.request(WEB_ROUTE_PROOF_URL, {
-        method: http.RequestMethod.HEAD, usingProxy: proxy, usingCache: false,
+        method: http.RequestMethod.HEAD, usingProxy: proxy, usingCache: false, reuseConnections: false,
         header: { 'Connection': 'close' }, connectTimeout: timeoutMs,
         readTimeout: timeoutMs
       }), deadline);
@@ -7689,13 +7692,21 @@ export class ProxyManagerImpl implements IProxyManager {
           'ms limit=' + timeoutMs.toString() + 'ms');
         return -1;
       }
+      const extra: http.ConnectionExtraInfo | undefined = response.connectionExtraInfo;
       const timing: http.PerformanceTiming = response.performanceTiming;
       if (timing !== undefined && timing !== null) {
         this.logInfo('web proof timing dns=' + timing.dnsTiming.toFixed(0) +
           'ms tcp=' + timing.tcpTiming.toFixed(0) + 'ms tls=' + timing.tlsTiming.toFixed(0) +
           'ms firstByte=' + timing.firstReceiveTiming.toFixed(0) +
           'ms total=' + timing.totalFinishTiming.toFixed(0) + 'ms wall=' +
-          (Date.now() - started).toString() + 'ms');
+          (Date.now() - started).toString() + 'ms reused=' +
+          (extra === undefined ? '-1' : extra.isReusedConnection ? '1' : '0') +
+          ' proxy=' + (extra === undefined ? '-1' : extra.isProxyConnection ? '1' : '0') +
+          ' cached=' + (extra === undefined ? '-1' : extra.isCacheHit ? '1' : '0'));
+      }
+      if (extra !== undefined && (extra.isReusedConnection || !extra.isProxyConnection || extra.isCacheHit)) {
+        this.logWarn('web route proof rejected stale or unproxied response');
+        return -1;
       }
       const code: number = response.responseCode;
       if (code < 200 || code >= 300) {

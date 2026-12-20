@@ -16,6 +16,10 @@ harness._compile(prelude + '\nmodule.exports = { fixture, advance, env, jobs };'
 const { fixture, advance, env, jobs } = harness.exports;
 const managerSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/proxy/core/ProxyManager.ets'), 'utf8');
 const watcherSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/proxy/core/NetworkWatcher.ets'), 'utf8');
+let completed = false;
+process.on('beforeExit', () => {
+  if (!completed && !process.exitCode) throw Error('handoff regression did not settle');
+});
 
 async function flush() {
   for (let index = 0; index < 8; index++) { await new Promise(resolve => setImmediate(resolve)); }
@@ -26,10 +30,10 @@ async function run() {
     const f = fixture({ crossBearer: true, realHead: { A: [180, 204] }, delays: { B: [700, 40], C: [800, 70] } });
     await flush();
     assert.deepEqual(f.writes, [['A', 0]], 'primary route proof starts at t=0');
-    assert.deepEqual(f.probes.map(row => row[1]), [0, 0], 'reserve /delay probes start at t=0');
+    assert.deepEqual(f.probes, [], 'a fast primary proof has no competing reserve traffic');
     await advance(180);
     await f.promise;
-    console.log('PASS cross-bearer primary route proof and reserve probes start together');
+    console.log('PASS cross-bearer primary route proof starts before the delayed reserve');
   }
   {
     const f = fixture({ crossBearer: true, realHead: { A: [180, 204] }, nativeDelays: true,
@@ -38,7 +42,7 @@ async function run() {
     await advance(180);
     await f.promise;
     assert.deepEqual(f.writes, [['A', 0]], 'primary wins without a competing reserve PUT');
-    assert.deepEqual(f.delayReleases.map(row => row[0]).sort(), ['B', 'C'], 'slow reserve requests are canceled');
+    assert.deepEqual(f.delayReleases, [], 'a fast primary does not start redundant reserve requests');
     assert.equal(f.result(), true);
     console.log('PASS winning primary proof opens without waiting for slow reserve probes');
   }
@@ -46,7 +50,7 @@ async function run() {
     const f = fixture({ crossBearer: true, realHead: { A: [5000, 204], B: [260, 204] },
       delays: { B: [50, 40], C: [70, 60] } });
     await flush();
-    await advance(2000);
+    await advance(2600);
     await f.promise;
     assert.equal(f.result(), true);
     assert.deepEqual(f.writes.map(row => row[0]), ['A', 'B']);
@@ -78,9 +82,14 @@ async function run() {
     console.log('PASS resolved Wi-Fi, unresolved Wi-Fi, and offline use 80/500/1200 ms policies');
   }
   {
-    const f = fixture({ crossBearer: true, realHead: { A: [5000, 204] },
+    const healthy = fixture({ crossBearer: true, realHead: { A: [5000, 204] },
       delays: { B: [50, -1], C: [70, -1] } });
-    await advance(1800);
+    await advance(5000);
+    await healthy.promise;
+    assert.equal(healthy.result(), true, 'failed reserves cannot truncate a usable primary');
+    const f = fixture({ crossBearer: true, realHead: { A: [9000, 503] },
+      delays: { B: [50, -1], C: [70, -1] } });
+    await advance(9000);
     await f.promise;
     assert.equal(f.result(), false);
     assert.equal(f.m.snapshot.verifiedExitReady, false);
@@ -103,6 +112,7 @@ async function run() {
   }
   env.netId = 4;
   jobs.clear();
+  completed = true;
   process.exitCode = 0;
 }
 
