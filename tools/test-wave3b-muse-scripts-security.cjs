@@ -38,14 +38,19 @@ let count = 0;
 async function test(name, run) { await run(); count++; console.log('PASS ' + name); }
 
 function domFixture(videos = []) {
-  const listeners = new Map(), tasks = new Map(), frames = new Map(), idles = new Map();
+  const listeners = new Set(), tasks = new Map(), frames = new Map(), idles = new Map();
   const observers = [];
   let seq = 0, reads = 0;
   function target(extra = {}) {
-    const owner = { addEventListener(type, fn) {
-      const key = [owner, type];
-      listeners.set(fn, { owner, type, key });
-    }, removeEventListener(type, fn) { listeners.delete(fn); }, ...extra };
+    const captureFlag = opts => opts === true || opts?.capture === true;
+    const findListener = (type, fn, capture) => [...listeners].find(l =>
+      l.owner === owner && l.type === type && l.fn === fn && l.capture === capture);
+    const owner = { addEventListener(type, fn, opts) {
+      const capture = captureFlag(opts);
+      if (!findListener(type, fn, capture)) listeners.add({ owner, type, fn, capture, once: opts?.once === true });
+    }, removeEventListener(type, fn, opts) {
+      listeners.delete(findListener(type, fn, captureFlag(opts)));
+    }, ...extra };
     return owner;
   }
   const node = tag => ({ nodeType: 1, nodeName: tag.toUpperCase(), tagName: tag.toUpperCase(),
@@ -76,8 +81,10 @@ function domFixture(videos = []) {
     getComputedStyle: () => ({ opacity: '1' }), URL, console
   });
   function emit(owner, type, event = {}) {
-    for (const [fn, l] of [...listeners]) {
-      if (listeners.has(fn) && l.owner === owner && l.type === type) fn(event);
+    for (const l of [...listeners]) {
+      if (!listeners.has(l) || l.owner !== owner || l.type !== type) continue;
+      if (l.once) listeners.delete(l);
+      l.fn.call(owner, event);
     }
   }
   return { context, window, document, observers, tasks, frames, idles, listeners, node, nav,
@@ -85,6 +92,13 @@ function domFixture(videos = []) {
     flushTasks() { const pending = [...tasks.values()]; tasks.clear(); for (const fn of pending) fn(); },
     flushFrames() { const pending = [...frames.values()]; frames.clear(); for (const fn of pending) fn(); },
     pending: () => tasks.size + frames.size + idles.size };
+}
+
+function video(extra = {}) {
+  return { nodeType: 1, tagName: 'VIDEO', paused: false, ended: false,
+    isConnected: true, muted: true, autoplay: true, loop: true, controls: false, duration: 30,
+    closest: () => null, pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); },
+    ...extra };
 }
 
 (async () => {
@@ -175,20 +189,17 @@ function domFixture(videos = []) {
 
   await test('BFCache suspends and resumes tasks and observers without stacking listeners', () => {
     const f = domFixture(); vm.runInContext(scripts.ICON_BOOST_JS, f.context);
-    const pending = f.pending(), listeners = f.listeners.size;
+    const pending = f.pending();
+    const listeners = [...f.listeners].filter(l => !(l.owner === f.window && l.type === 'pagehide' && l.once));
     f.emit(f.window, 'pagehide', { persisted: true }); assert.equal(f.pending(), 0);
     assert.ok(f.observers.every(o => o.targets.size === 0));
     f.emit(f.window, 'pageshow', { persisted: true }); assert.ok(f.pending() > 0 && f.pending() <= pending);
-    assert.equal(f.listeners.size, listeners);
+    assert.deepEqual([...f.listeners], listeners);
     assert.ok(f.observers.some(o => o.targets.size > 0));
     f.emit(f.window, 'pagehide'); f.flushTasks(); assert.equal(f.pending(), 0);
   });
 
   await test('offscreen media pauser preserves visible, audible, streaming and user-controlled video', () => {
-    function video(extra = {}) { return { nodeType: 1, tagName: 'VIDEO', paused: false, ended: false,
-      isConnected: true, muted: true, autoplay: true, loop: true, controls: false, duration: 30,
-      closest: () => null, pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); },
-      ...extra }; }
     const videos = [video(), video({ muted: false }), video({ srcObject: {} }),
       video({ closest: () => ({ streaming: true }) }), video({ controls: true }), video()];
     const f = domFixture(videos); vm.runInContext(scripts.OFFSCREEN_MEDIA_PAUSER_JS, f.context);
@@ -201,6 +212,58 @@ function domFixture(videos = []) {
     io.callback([{ target: videos[0], isIntersecting: false }]); assert.equal(videos[0].paused, true);
     f.emit(f.window, 'pagehide'); assert.equal(videos[0].paused, false, 'restore only media paused by us');
     assert.ok(f.observers.every(o => o.targets.size === 0));
+  });
+
+  await test('offscreen media rebinds both observers across two BFCache visits and cleans up on unload', () => {
+    const initial = video(), alreadyPaused = video({ paused: true });
+    const videos = [initial, alreadyPaused];
+    const f = domFixture(videos);
+    const inject = () => vm.runInContext(scripts.OFFSCREEN_MEDIA_PAUSER_JS, f.context);
+    inject();
+    const root = f.document.documentElement;
+    const io = f.observers.find(o => o.targets.has(initial));
+    const mo = f.observers.find(o => o.targets.has(root));
+    assert.ok(io && mo && io !== mo);
+    const observers = [...f.observers], listeners = [...f.listeners];
+    const intersection = (target, isIntersecting) => io.callback([{ target, isIntersecting }]);
+
+    function restoreFromCache() {
+      intersection(initial, false);
+      assert.equal(initial.paused, true, 'offscreen playback is paused before hiding');
+      f.emit(f.window, 'pagehide', { persisted: true });
+      assert.ok(observers.every(o => o.targets.size === 0), 'cached page stops observing');
+      f.emit(f.window, 'pageshow', { persisted: true });
+      assert.ok(videos.every(v => io.targets.has(v)), 'the same IO watches each video again');
+      assert.ok(mo.targets.has(root), 'the same MO watches later additions');
+      inject();
+      assert.deepEqual(f.observers, observers, 'reinjection does not create observers');
+      assert.deepEqual([...f.listeners], listeners, 'reinjection does not add or consume listeners');
+      intersection(initial, true);
+      assert.equal(initial.paused, false, 'owned playback resumes when visible again');
+      intersection(alreadyPaused, true);
+      assert.equal(alreadyPaused.paused, true, 'preexisting pauses are preserved');
+    }
+
+    restoreFromCache();
+    const added = video();
+    videos.push(added);
+    mo.callback([{ type: 'childList', target: root, addedNodes: [added], removedNodes: [] }]);
+    assert.ok(io.targets.has(added), 'new video is enrolled after restoration');
+    intersection(added, false);
+    assert.equal(added.paused, true, 'new offscreen video is paused');
+    restoreFromCache();
+
+    intersection(initial, false);
+    intersection(added, false);
+    f.emit(f.window, 'pagehide', { persisted: false });
+    assert.equal(initial.paused, false, 'normal unload releases the first owned pause');
+    assert.equal(added.paused, false, 'normal unload releases the later owned pause');
+    assert.equal(alreadyPaused.paused, true, 'normal unload leaves preexisting pauses alone');
+    f.flushTasks();
+    f.emit(f.window, 'pageshow', { persisted: true });
+    assert.equal(f.pending(), 0);
+    assert.equal(f.listeners.size, 0);
+    assert.ok(observers.every(o => o.targets.size === 0), 'unloaded page stays disconnected');
   });
 
   await test('standalone turn fast path is default-off and absent from production injection lists', () => {

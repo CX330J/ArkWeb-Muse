@@ -2462,7 +2462,9 @@ export const OFFSCREEN_MEDIA_PAUSER_JS: string = withDomLifetime([
   'document.addEventListener("timeupdate",function(e){var v=e.target;if(!tracked.has(v)||!visible.has(v)||v.autoplay!==true||v.loop!==true||v.muted!==true||v.controls===true)return;var now=Number(v.currentTime);var previous=lastTime.get(v);if(previous!==undefined&&previous>1&&now+0.25<previous){try{v.loop=false;v.pause();}catch(err){}}lastTime.set(v,now);},true);',
   'document.addEventListener("ended",function(e){var v=e.target;if(tracked.has(v)&&visible.has(v)&&v.autoplay===true&&v.loop===true&&v.muted===true&&v.controls!==true){try{v.loop=false;v.pause();}catch(err){}}},true);',
   'document.addEventListener("play",function(e){if(tracked.has(e.target))consider(e.target);},true);',
-  'window.addEventListener("pagehide",function(){for(var v of paused)resume(v);tracked.clear();io.disconnect();mo.disconnect();},{once:true});',
+  // The lifetime wrapper retains observer targets for BFCache restoration.
+  // Keep this listener until a real departure so it still releases paused media.
+  'window.addEventListener("pagehide",function(event){if(event&&event.persisted)return;for(var v of paused)resume(v);tracked.clear();io.disconnect();mo.disconnect();});',
   'if(document.documentElement)start();else document.addEventListener("DOMContentLoaded",start,{once:true});',
   '}catch(e){}})();'
 ].join('\n'), 'media');
