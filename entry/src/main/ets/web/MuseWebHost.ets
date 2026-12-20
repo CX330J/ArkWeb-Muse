@@ -2944,6 +2944,20 @@ export struct MuseWebHost {
             this.captureContinuityAfterMeaningfulPaint();
           })
           .onLargestContentfulPaint((event: LargestContentfulPaint) => {
+            if (this.disposed || this.benchMode || !this.nativeForeground || !this.frameBoostSurfaceVisible) {
+              return;
+            }
+            if (this.navigation.failedDocument()) { this.logNavigationGuard?.('failed'); return; }
+            if (this.navigation.requestedUrl().length > 0) {
+              if (!this.proxyGateReady || !WebEgressGate.isOpen()) {
+                this.logNavigationGuard?.('gate');
+                return;
+              }
+              if (!this.navigation.presentForCurrentGate(this.currentUrlSafe(), WebEgressGate.generation(), true)) {
+                this.logNavigationGuard?.('present');
+                return;
+              }
+            }
             const metric: number = resolveLargestContentfulPaintMs(
               event.largestImagePaintTime, event.largestTextPaintTime);
             this.perfTracker.markLargestContentfulPaint(metric);

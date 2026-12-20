@@ -20,6 +20,16 @@ test('prewarm waits for LCP or page end, with a bounded post-FCP fallback', () =
   const pageEnd = callback('.onPageEnd(', '.onPageVisible(');
   assert.match(fcp, /armPostPaintPrewarmFallback\(\)/);
   assert.doesNotMatch(fcp, /schedulePostPaintPrewarm\(\)/);
+  for (const guard of [
+    /this\.disposed \|\| this\.benchMode \|\| !this\.nativeForeground \|\| !this\.frameBoostSurfaceVisible/,
+    /this\.navigation\.failedDocument\(\)/,
+    /!this\.proxyGateReady \|\| !WebEgressGate\.isOpen\(\)/,
+    /this\.navigation\.presentForCurrentGate\(this\.currentUrlSafe\(\), WebEgressGate\.generation\(\), true\)/
+  ]) {
+    assert.match(lcp, guard, 'LCP prewarm requires the current visible, healthy, verified document');
+    assert.ok(lcp.search(guard) < lcp.indexOf('schedulePostPaintPrewarm()'),
+      'LCP admission guards must run before the prewarm epoch can be claimed');
+  }
   assert.match(lcp, /schedulePostPaintPrewarm\(\)/);
   assert.match(pageEnd, /schedulePostPaintPrewarm\(\)/);
   assert.match(lifecycle, /POST_GATE_PREWARM_FALLBACK_MS: number = 2500/);
