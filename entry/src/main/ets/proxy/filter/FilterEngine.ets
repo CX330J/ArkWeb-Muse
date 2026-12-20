@@ -68,7 +68,7 @@ export function defaultFilterConfig(): NodeFilterConfig {
   };
   const config: NodeFilterConfig = {
     excludeMetadataNodes: true,
-    allowedProtocols: ['vless', 'trojan', 'vmess', 'ss', 'socks5', 'http'],
+    allowedProtocols: ['vless', 'trojan', 'vmess', 'ss', 'socks5', 'http', 'hysteria2'],
     // HK is deliberately NOT blocked: it is a NEAR-region transit pool member
     // (lowest-latency 1st hop for the US landing exit). Only sanctioned /
     // high-risk regions stay blocked.
@@ -223,6 +223,18 @@ export function isProtocolAllowed(nodeType: string, allowedProtocols: Array<stri
   return allowedProtocols.indexOf(nodeType) >= 0;
 }
 
+/** Extend the former complete default list when restoring older preferences. */
+export function restoreAllowedProtocols(protocols: Array<string>): Array<string> {
+  const legacy: Array<string> = ['vless', 'trojan', 'vmess', 'ss', 'socks5', 'http'];
+  if (protocols.length !== legacy.length) { return protocols; }
+  for (const protocol of legacy) {
+    if (protocols.indexOf(protocol) < 0) { return protocols; }
+  }
+  const restored: Array<string> = protocols.slice();
+  restored.push('hysteria2');
+  return restored;
+}
+
 /** Parse the value of an already-trimmed `key: value` line. */
 function parseLineValue(trimmedLine: string, key: string): string {
   const value: string = trimmedLine.substring(key.length + 1).trim();
@@ -244,7 +256,8 @@ function parseLineValue(trimmedLine: string, key: string): string {
 
 /**
  * Stage 1 (Stack A, transit compatibility): strict mihomo `dialer-proxy`
- * gate — VLESS+Reality, VLESS+WS+TLS, Trojan (bare or WS), VMess+WS.
+ * gate — VLESS+Reality, VLESS+WS+TLS, Trojan (bare or WS), VMess+WS,
+ * and Hysteria2 supported by the native Mihomo core.
  * Inspects the node's `lines` (verbatim YAML), port of `harmony_compatible?`.
  * Single pass over the lines (previously scanned the block four times).
  */
@@ -292,6 +305,9 @@ export function isHarmonyChainCompatible(node: ProxyNode): boolean {
   }
   if (type === 'vmess') {
     return network === 'ws';
+  }
+  if (type === 'hysteria2') {
+    return true;
   }
   return false;
 }

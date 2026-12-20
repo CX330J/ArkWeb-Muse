@@ -428,7 +428,7 @@ export default function proxyOpenWrtTest() {
       const hysteria2 = makeNode('t6', 'hysteria2', [
         '- name: t6', '  type: hysteria2', '  server: f.example.com', '  port: 443'
       ]);
-      expect(isHarmonyChainCompatible(hysteria2)).assertFalse();
+      expect(isHarmonyChainCompatible(hysteria2)).assertTrue();
     });
 
     it('multiplierParser', 0, () => {
@@ -1061,7 +1061,7 @@ export default function proxyOpenWrtTest() {
       ])).assertFalse();
       expect(passesProtocolGate(['- name: x', '  type: trojan'])).assertTrue();
       expect(passesProtocolGate(['- name: x', '  type: vmess', '  network: ws'])).assertTrue();
-      expect(passesProtocolGate(['- name: x', '  type: hysteria2'])).assertFalse();
+      expect(passesProtocolGate(['- name: x', '  type: hysteria2'])).assertTrue();
       expect(hasDialerProxy(['- name: x', '  dialer-proxy: y'])).assertTrue();
       expect(hasDialerProxy(['- name: x', '  type: vless'])).assertFalse();
     });

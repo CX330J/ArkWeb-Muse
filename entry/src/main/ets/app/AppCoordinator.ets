@@ -209,6 +209,7 @@ import {
   applyStaticFiltersNeverEmpty,
   defaultFilterConfig,
   enrichNodeMetadata,
+  restoreAllowedProtocols,
   StaticFilterReport
 } from '../proxy/filter/FilterEngine';
 import {
@@ -2798,7 +2799,8 @@ export class AppCoordinator {
     const config: NodeFilterConfig = {
       excludeMetadataNodes: this.readBoolOr(parsed.excludeMetadataNodes,
         defaults.excludeMetadataNodes),
-      allowedProtocols: this.readStringArrayOr(parsed.allowedProtocols, defaults.allowedProtocols),
+      allowedProtocols: restoreAllowedProtocols(
+        this.readStringArrayOr(parsed.allowedProtocols, defaults.allowedProtocols)),
       blockedRegions: this.readStringArrayOr(parsed.blockedRegions, defaults.blockedRegions),
       preferredRegions: this.readStringArrayOr(parsed.preferredRegions, defaults.preferredRegions),
       dedupeMode: this.readStringOr(parsed.dedupeMode, defaults.dedupeMode),

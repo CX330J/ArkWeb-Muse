@@ -199,7 +199,7 @@ export function hasDialerProxy(lines: Array<string>): boolean {
 /**
  * Strict transit protocol gate (port of `harmony_compatible?`, §2.1.4):
  * VLESS+Reality | VLESS+WS+TLS | VLESS+TCP+TLS | Trojan (bare or WS) |
- * VMess+WS.
+ * VMess+WS | Hysteria2 (native TCP streams over QUIC).
  *
  * VLESS over plain TCP with TLS is a first-class chain-compatible transport
  * (an empty `network` key means TCP in mihomo). Only an unencrypted VLESS
@@ -236,6 +236,9 @@ export function passesProtocolGate(lines: Array<string>): boolean {
   }
   if (type === 'vmess') {
     return network === 'ws';
+  }
+  if (type === 'hysteria2') {
+    return true;
   }
   return false;
 }
