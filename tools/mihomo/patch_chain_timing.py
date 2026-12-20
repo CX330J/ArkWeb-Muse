@@ -64,11 +64,20 @@ def adapter_source(text: str) -> str:
     return text
 
 
+def cancellation_source(text: str) -> str:
+    original = "context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))"
+    modified = "context.WithTimeout(r.Context(), time.Millisecond*time.Duration(timeout))"
+    if modified in text and original not in text:
+        return text
+    return replace_once(text, original, modified)
+
+
 def patch(root: Path) -> None:
     changes = []
     for name, transform in [
         ("adapter/outbound/http.go", http_source),
         ("adapter/adapter.go", adapter_source),
+        ("hub/route/proxies.go", cancellation_source),
     ]:
         path = root / name
         original = path.read_bytes()

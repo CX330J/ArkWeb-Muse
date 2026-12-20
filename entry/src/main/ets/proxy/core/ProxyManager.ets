@@ -8556,8 +8556,10 @@ export class ProxyManagerImpl implements IProxyManager {
           if (primaryWinner !== null && targets.indexOf(primaryWinner.name) < 0) {
             targets.push(primaryWinner.name);
           }
+          const comparisonPending: Set<() => void> = new Set<() => void>();
           const probe = (name: string, remaining: number): Promise<number> =>
-            this.probeDelay(name, url, Math.min(probeTimeoutMs, remaining), false);
+            this.probeDelay(name, url, Math.min(probeTimeoutMs, remaining), false,
+              comparisonPending, ProbePriority.AUTO_SELECT);
           const workers: number = initial && this.snapshot.networkTransitionPending && !this.appForeground
             ? Math.min(concurrency, HIDDEN_HANDOFF_PROBES) : concurrency;
           const remainingWall: number = end - Date.now();
@@ -8567,11 +8569,21 @@ export class ProxyManagerImpl implements IProxyManager {
             ? Math.max(0, remainingWall - fallbackReserve) : remainingWall;
           if (phaseBudget <= 0) { continue; }
           const comparisonDeadline: number = fastPath ? 0 : Date.now() + phaseBudget;
-          const rows: Array<RouteSample> = fastPath ? await this.fastScreen(targets, url,
-            Math.min(end, Date.now() + phaseBudget, Date.now() + (this.mode === ProxyMode.CHAINED ? 2200 : 1200)), current) :
-            await compareProbeWindow(targets, workers, phaseBudget,
-            initial || chained ? Math.max(graceAfterFirstMs, PIPELINED_BG_VERIFY_HEADSTART_MS) : graceAfterFirstMs,
-            incumbent, probe, current, comparisonDeadline);
+          // Automatic startup can prove the first fresh winner immediately.
+          // Explicit preferences and manual comparisons retain their window.
+          const comparisonGrace: number = initial && preferredName.length === 0
+            ? graceAfterFirstMs : chained
+              ? Math.max(graceAfterFirstMs, PIPELINED_BG_VERIFY_HEADSTART_MS) : graceAfterFirstMs;
+          let rows: Array<RouteSample> = [];
+          try {
+            rows = fastPath ? await this.fastScreen(targets, url,
+              Math.min(end, Date.now() + phaseBudget, Date.now() + (this.mode === ProxyMode.CHAINED ? 2200 : 1200)), current) :
+              await compareProbeWindow(targets, workers, phaseBudget, comparisonGrace,
+                incumbent, probe, current, comparisonDeadline);
+          } finally {
+            comparisonPending.forEach((cancel: () => void): void => { cancel(); });
+            comparisonPending.clear();
+          }
           if (!current()) { return false; }
           probed += rows.length;
           shortlistRows = rows;

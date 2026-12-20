@@ -46,7 +46,7 @@ async function complete(task) {
   if (failure) throw failure;
   return value;
 }
-async function fixture(count = 1, primaryFails = false) {
+async function fixture(count = 1, primaryFails = false, delays = [], proofMs = 6100) {
   jobs.clear();
   const m = await managerFixture();
   const nodes = Array.from({ length: count }, (_, i) => ({
@@ -81,23 +81,25 @@ async function fixture(count = 1, primaryFails = false) {
       async request(url, options) {
         if (options.method === 'HEAD') {
           proofs.push({ timeout: options.readTimeout, selected });
-          await wait(Math.min(6100, options.readTimeout));
-          return { responseCode: options.readTimeout >= 6100 ? 204 : 504 };
+          await wait(Math.min(proofMs, options.readTimeout));
+          return { responseCode: options.readTimeout >= proofMs ? 204 : 504 };
         }
         const parsed = new URL(url);
         const timeout = Number(parsed.searchParams.get('timeout'));
         const primary = parsed.searchParams.get('url') === PRIMARY_PROBE_URL;
+        const name = decodeURIComponent(parsed.pathname.split('/')[2]);
+        const duration = delays[names.indexOf(name)] ?? 6100;
         requests.push({ timeout, readTimeout: options.readTimeout, primary });
         owned = true;
         peak = Math.max(peak, ++active);
-        await wait(Math.min(6100, timeout));
-        const ok = timeout >= 6100 && !(primaryFails && primary);
+        await wait(Math.min(duration, timeout));
+        const ok = timeout >= duration && !(primaryFails && primary);
         return { responseCode: ok ? 200 : 504, result: ok ? '{"delay":800}' : '' };
       },
       destroy() { if (owned) { owned = false; active--; } }
     };
   };
-  return { m, names, requests, writes, proofs, peak: () => peak };
+  return { m, names, requests, writes, proofs, peak: () => peak, active: () => active };
 }
 process.on('beforeExit', () => {
   if (!finished && !process.exitCode) throw Error('slow-chain regression did not finish');
@@ -144,6 +146,23 @@ process.on('beforeExit', () => {
     assert.ok(f.requests.every(row => row.timeout === 8500));
   }
   console.log('PASS chained startup and manual selection complete a 6.1 s comparison plus independent 6.1 s proof');
+  {
+    const f = await fixture(4, false, [1600, 8500, 8500, 8500], 500);
+    f.m.snapshot.verifiedExitReady = false;
+    const proof = f.m.probeWebRoute.bind(f.m);
+    f.m.probeWebRoute = async (...args) => {
+      assert.equal(f.active(), 0, 'remaining comparison requests are destroyed before the website proof');
+      return proof(...args);
+    };
+    const started = now;
+    assert.equal(await complete(f.m.runAutoSelectInternal(true, f.m.lifecycleGeneration)), true);
+    assert.equal(now - started, 2150, 'first live sample, 50 ms collection and independent website proof');
+    assert.deepEqual(f.writes, [f.names[0]]);
+    assert.equal(f.requests.length, 4);
+    assert.equal(f.proofs.length, 1);
+    assert.equal(f.active(), 0);
+  }
+  console.log('PASS startup promptly proves the fresh winner and cancels all abandoned comparison requests');
   {
     const f = await fixture(5);
     const started = now;

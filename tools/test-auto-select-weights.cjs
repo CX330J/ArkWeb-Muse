@@ -19,6 +19,7 @@ const { ProxyManagerImpl, timers } = harness.exports;
 const policy = require(path.join(root, 'proxy/core/AutoSelectScorePolicy.ets'));
 const { StickyHealthController, PoolTier } =
   require(path.join(root, 'proxy/chain/StickyHealthController.ets'));
+const { restoreAllowedProtocols } = require(path.join(root, 'proxy/filter/FilterEngine.ets'));
 const file = ['AppCoordinator.ets', 'GeminiCoordinator.ets']
   .map(name => path.join(root, 'app', name)).find(name => fs.existsSync(name));
 const source = fs.readFileSync(file, 'utf8');
@@ -35,6 +36,7 @@ const sandbox = {
   ...policy, module: { exports: {} }, FILTER_CONFIG_JSON: 'fixture.filter', TAG: 'fixture',
   normalizePoolTargetCount: v => Number.isFinite(v) ? Math.min(60, Math.max(1, Math.floor(v))) : 10,
   resolveAdvancedRulesOnLoad: value => value !== false,
+  restoreAllowedProtocols,
   CoreServices: { prefs: {}, logger: { warn() {} } }
 };
 vm.runInNewContext(ts.transpileModule('class Harness {' + methods.join('\n') +
