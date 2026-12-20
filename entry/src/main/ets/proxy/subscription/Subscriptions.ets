@@ -324,8 +324,8 @@ function isHttpUrl(value: string): boolean {
 // caller transparently falls back to SubscriptionLoader.parseYaml().
 // --------------------------------------------------------------------------
 
-/** Bump when the envelope or ParsedSubscriptionData shape changes. */
-export const PARSED_CACHE_SCHEMA_VERSION: number = 1;
+/** Bump when the envelope, parsed shape or parsing semantics change. */
+export const PARSED_CACHE_SCHEMA_VERSION: number = 2;
 
 /**
  * Fast deterministic fingerprint of the raw (normalized) YAML cache:
