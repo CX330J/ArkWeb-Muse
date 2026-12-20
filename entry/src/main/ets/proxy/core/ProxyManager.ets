@@ -78,6 +78,7 @@ import {
   DEFAULT_CANDIDATE_POOL_SIZE,
   FALLBACK_PROBE_URL,
   PRIMARY_PROBE_URL,
+  WEB_ROUTE_PROOF_URL,
   PROBE_TIMEOUT_MS
 } from './ProxyConstants';
 import {
@@ -7673,7 +7674,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const started: number = Date.now();
     try {
       const proxy: connection.HttpProxy = { host: '127.0.0.1', port: port, exclusionList: [] };
-      const response: http.HttpResponse | null = await this.waitForNetworkProbe(request.request(PRIMARY_PROBE_URL, {
+      const response: http.HttpResponse | null = await this.waitForNetworkProbe(request.request(WEB_ROUTE_PROOF_URL, {
         method: http.RequestMethod.HEAD, usingProxy: proxy, usingCache: false,
         header: { 'Connection': 'close' }, connectTimeout: timeoutMs,
         readTimeout: timeoutMs

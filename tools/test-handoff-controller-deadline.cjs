@@ -15,6 +15,8 @@ const { ProxyManagerImpl, ProxyRuntimeState: State, ProxyMode: Mode, WebEgressGa
 const { http } = require('@kit.NetworkKit');
 const root = path.resolve(__dirname, '../entry/src/main/ets');
 const { HandoffProofDeadline } = require(path.join(root, 'proxy/core/HandoffProofDeadline.ets'));
+const { PRIMARY_PROBE_URL, FALLBACK_PROBE_URL, WEB_ROUTE_PROOF_URL } =
+  require(path.join(root, 'proxy/core/ProxyConstants.ets'));
 http.RequestMethod = { GET: 'GET', PUT: 'PUT', HEAD: 'HEAD' };
 http.HttpDataType = { STRING: 0 };
 
@@ -206,10 +208,16 @@ process.on('beforeExit', () => {
     console.log('PASS successful write, both readbacks, and HEAD proof share one deadline without premature closure');
   }
   for (const code of [200, 204]) {
-    const { manager } = fixture({ headCode: code });
+    const { manager, requests } = fixture({ headCode: code });
     const proof = manager.probeWebRoute();
     await advance(5);
     assert.ok(await proof > 0, '2xx response ' + code + ' is valid exit proof');
+    assert.equal(requests[0].url, WEB_ROUTE_PROOF_URL);
+    assert.notEqual(requests[0].url, PRIMARY_PROBE_URL);
+    assert.notEqual(requests[0].url, FALLBACK_PROBE_URL);
+    assert.equal(requests[0].method, 'HEAD');
+    assert.equal(requests[0].options.usingCache, false);
+    assert.equal(requests[0].options.usingProxy.host, '127.0.0.1');
   }
   for (const code of [301, 302, 403, 404, 407, 408, 429, 500]) {
     const { manager } = fixture({ headCode: code });
