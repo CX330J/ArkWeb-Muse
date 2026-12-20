@@ -10,10 +10,22 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 DEFAULT_NOTIFICATION_CATEGORY = "MARKETING"
+DIRECT_PUSH_PROFILE_PREFIXES = {
+    "muse": "arkweb.muse.direct.v1.",
+    "omni": "arkweb.omni.direct.v1.",
+}
+MAX_NOTIFICATION_BYTES = 4096
+MAX_NOTIFICATION_TTL = 1296000
 
 
 def base64url(data):
     return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def is_direct_push_profile(app, value):
+    prefix = DIRECT_PUSH_PROFILE_PREFIXES.get(app)
+    return (prefix is not None and isinstance(value, str) and value.startswith(prefix)
+            and re.fullmatch(r"[0-9a-f]{32}", value[len(prefix):]) is not None)
 
 
 class PushFailure(Exception):
@@ -22,6 +34,10 @@ class PushFailure(Exception):
         self.retryable = retryable
         self.invalid_token = invalid_token
         self.provider_code = provider_code
+
+
+class DirectPushBodyTooLarge(ValueError):
+    pass
 
 
 class HuaweiPush:
@@ -81,14 +97,49 @@ class HuaweiPush:
         }
         self._send(body)
 
-    def _send(self, body):
-        request = Request(
+    def send_direct(self, app, token, binding, click_data, title, message, *,
+                    test=False, ttl=600, check_only=False):
+        if not is_direct_push_profile(app, binding):
+            raise ValueError("a bound direct push profile is required")
+        if type(ttl) is not int or not 1 <= ttl <= MAX_NOTIFICATION_TTL:
+            raise ValueError("invalid notification TTL")
+        body = {
+            "pushOptions": {"testMessage": test, "ttl": ttl},
+            "payload": {"notification": {
+                "title": title,
+                "body": message,
+                "category": self.category or DEFAULT_NOTIFICATION_CATEGORY,
+                "foregroundShow": False,
+                "profileId": binding,
+                "clickAction": {"actionType": 0, "data": click_data},
+            }},
+            "target": {"token": [""]},
+        }
+        # Huawei excludes the device token itself from the 4096-byte limit.
+        if len(self._encode_body(body)) > MAX_NOTIFICATION_BYTES:
+            raise DirectPushBodyTooLarge("notification exceeds 4096 UTF-8 bytes")
+        body["target"]["token"][0] = token
+        request = self._build_request(body)
+        if not check_only:
+            self._send_request(request)
+
+    @staticmethod
+    def _encode_body(body):
+        return json.dumps(body, ensure_ascii=False).encode()
+
+    def _build_request(self, body):
+        return Request(
             "https://push-api.cloud.huawei.com/v3/" + self.project + "/messages:send",
-            data=json.dumps(body, ensure_ascii=False).encode(),
+            data=self._encode_body(body),
             headers={"Authorization": "Bearer " + self.jwt(), "push-type": "0",
                      "Content-Type": "application/json"},
             method="POST",
         )
+
+    def _send(self, body):
+        self._send_request(self._build_request(body))
+
+    def _send_request(self, request):
         status = 200
         try:
             try:
@@ -99,6 +150,8 @@ class HuaweiPush:
                 raw = response.read(65536)
         except (URLError, TimeoutError, OSError):
             raise PushFailure("Huawei response unavailable", retryable=True) from None
+        if 300 <= status < 400:
+            raise PushFailure("Huawei redirect rejected")
         try:
             result = json.loads(raw)
         except ValueError:
