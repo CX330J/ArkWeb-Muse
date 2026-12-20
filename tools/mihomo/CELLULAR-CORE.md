@@ -8,4 +8,6 @@
 
 `build-ohos.ps1` 将 `MIHOMO_SOURCE_DIR` 复制到工作目录后应用补丁。设置 `MIHOMO_SOURCE_DIR` 指向公开 `v1.19.34` 源码，设置 `OHOS_GO_HOME` 和 `DEVECO_SDK_HOME` 后执行该脚本。原始源码目录不参与写入。
 
+`patch_chain_timing.py` 增加分段计时。`MuseChainTiming` 中的 `transitMs` 覆盖前置拨号，`totalMs` 还包含落地代理的 CONNECT 握手。`MuseProbeTiming` 分别记录拨号、第一次 HEAD、完整墙钟和最终上报延迟。每个进程最多输出十六条链式计时和二十四条探针计时，字段仅包含序号、毫秒和成功标记。通过已认证的控制器日志接口收取这些事件。补丁保持拨号参数、证书校验和网络超时策略。
+
 延长时限用于避免健康慢链路被截断。两秒内进入网站仍需真实连接和页面呈现的设备证据，不能由时限或探测地址成功推导。

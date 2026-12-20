@@ -30,6 +30,8 @@ Copy-Item (Join-Path $PSScriptRoot 'subscription.go') $BUILD
 # cellular chain that succeeds under an 8.5 s controller delay budget.
 & python (Join-Path $PSScriptRoot 'patch_forward_timeout.py') $BUILD
 if ($LASTEXITCODE -ne 0) { throw 'TCP forwarding timeout patch failed.' }
+& python (Join-Path $PSScriptRoot 'patch_chain_timing.py') $BUILD
+if ($LASTEXITCODE -ne 0) { throw 'Chained connection timing patch failed.' }
 
 $sdkRoot = $env:DEVECO_SDK_HOME
 if ([string]::IsNullOrWhiteSpace($sdkRoot)) {
