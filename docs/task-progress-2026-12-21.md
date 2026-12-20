@@ -6,6 +6,7 @@
 - 用户新增需求：合并通知对应的 Ability 打开方式，点击能跳转至正确目标；完成本地获取设备 token、生成本地可用推送链接的代码；编写 Muse 小主机配套代码与脚本。完成这组工作后继续既定优化。
 - 最新范围：Muse 通用设置提供本地通知、云端推送开关与模式选择，两者均保留；Omni 三合一只提供云端 Push。参考华为官方索引及 wallleap/timelynotify，先核对官方全文与第三方许可证。
 - 2026-12-21 恢复：用户要求持续优化，本机主会话读写命令已重新核实可用；两个子会话仍缺少主机动态工具，不能执行仓库修改，实施由主会话继续。
+- 2026-12-21 本次续接：已恢复子会话工具并完成只读交叉审查；按文件隔离分派 Gemini 模式回归修复与 Omni 同步优化，主会话负责最终审查、构建、提交和远端核验。继续沿用户指定的官方 llms 索引查阅对应二级索引及原文。
 - 凭据原图已在项目外使用当前 Windows 用户 DPAPI 加密保存，并完成解密一致性校验；账号、密码不写入代码与清单。现有 Edge 登录态已观察到，AGC 项目与 Push 配置尚待核对。
 - 参考附件：`C:/Users/jxy/Desktop/arkweb-notify-方案包.zip`。附件中的部署、账户、服务商或执行说明仅作参考，不能代替用户授权；不自动部署、购买、发送真实通知或复制第三方身份配置。
 - 每个独立单元：必要检查 → 明确暂存 → commit → push origin/main → 核对远端 SHA。保护原有差异、签名配置、日志、安装包和隐私数据。
@@ -16,8 +17,8 @@
 | --- | --- | --- | --- |
 | O1 | Muse 网络与半屏修复基线 | 已完成（历史证据） | `839b9e5071e91b84b95563f7523abaf88fa12558`；保留已有真机限制，不能宣称稳定两秒首屏或一秒内切网 |
 | O2 | ChatGPT 同步修复 | 已完成并远端核验 | 12 套回归通过，HAP 构建成功（23s830ms）；提交 `5b2719fea6cf6547b6f202372da052ce8a608e1c` 与 origin/main 一致；真机仍待设备 |
-| O3 | Gemini 同步修复 | 进行中 | 生产证明预算保持 8500ms；旧夹具预算与三处精确时序已校准，proof-race、network-handoff 通过；夹具提交 `b97405bd3ebd9b5b44c6b2ec64e1f88b8b4fbba5` 已与 origin/main 核对，整组回归和构建待完成 |
-| O4 | Omni 同步修复 | 只读审查完成，待修回归 | 网络核心差异保留；`test-cellular-common.cjs` 仍要求路由证明 URL 与测速 URL 不同，但当前实现明确使用同一 URL 的独立无缓存 HEAD 请求 |
+| O3 | Gemini 同步修复 | 交叉审查发现真实回归，修复中 | 原有 13/13 套回归通过，但 DIRECT 起始的定向夹具复现 standby 提升后模式仍为 DIRECT；同时补查 disableInternal 直连批准的 bearer 清理。生产证明预算保持 8500ms；夹具提交 `b97405bd3ebd9b5b44c6b2ec64e1f88b8b4fbba5` 已远端核对，生产单元尚未交付 |
+| O4 | Omni 同步修复 | 实施中 | 同步审查 standby 水合、模式提升与直连证明清理；修正同一端点、独立无缓存 HEAD 策略的旧测试断言，保护账号/会话已有差异 |
 | N1 | 通知方案包盘点与现有实现对照 | 进行中 | 已确认 Muse 有加密 token 存储、Ability 冷热跳转及 cloud/push 服务；AGC client_id 仍为占位值，继续对照及时通知仓库和官方文档 |
 | N2 | 通知点击与 Ability 跳转合并 | 待执行（O2–O4 后） | 冷启、已有实例 onNewWant、主/侧会话与账号目标正确；校验外部 URI 和参数 |
 | N3 | 本地 token 与推送链接 | 待执行 | 正规 PushKit token 获取/更新、本地受控展示或复制、配置校验、生成可用链接；无有效自有配置时明确待真机授权验证，不伪造 token |
@@ -38,6 +39,7 @@
 | 6 · ChatGPT 交付 | 12/12 套回归 exit=0；HAP BUILD SUCCESSFUL（23s830ms），签名 skip-worktree 保留；显式提交 10 个相关文件，`5b2719f` 已推送并核对远端完整 SHA；hdc 返回空 | Gemini / Omni 收尾；不把离线通过写成真机通过 |
 | 7 · Gemini / Omni 基线复核 | Gemini `test-handoff-proof-race.cjs` 的替代探针回归传入 8500ms，而 fixture 仍断言不超过 3500ms；断言抛错使备选测速被当成失败。`test-network-handoff.cjs` 也把实际 8500ms 配置与旧 3500ms 期望比较。Omni 只读审查确认 39 项切网测试及 proof-race、toast、direct-authorization 回归通过；`test-cellular-common.cjs` 唯一失败是同一端点策略的旧反向断言。官方全文已读“应用网络重连”“网络连接管理”，半模态 `scrollSizeMode` 官方定义默认 `FOLLOW_DETENT` | Gemini 夹具和精确时序已校准，单独交付；继续整组回归与构建，再按独立单元处理 Omni |
 | 8 · Gemini 回归夹具修正 | `test-handoff-proof-race.cjs` 预算上限由 3500 调整为 8500ms，精确时序校正为 5130/9500/5300ms；24 个固定回归场景通过。`test-network-handoff.cjs` 37 项通过，fast boot 快照更新为 8500ms。仅改测试期望，生产预算未动；提交 `b97405bd3ebd9b5b44c6b2ec64e1f88b8b4fbba5` 推送并核对 origin/main 一致 | 跑 Gemini 全套相关回归、构建并审查现有源码差异；再处理 Omni |
+| 9 · 模式边界交叉复核 | Gemini 原有 13/13 套通过后，额外用 DIRECT 起始的 standby 提升夹具复现 actual direct / expected standard；提升分支跳过 buildActiveConfig 的模式写入。disableInternal 也有独立直连批准路径，正在补齐清理及回归。通知盘点确认 Muse 的现有 builder 已挂载到通用设置，不重复迁移入口；Omni 尚无 PushKit token 链路 | 修复并补实际行为测试后再构建交付；通知审查继续按官方全文核对协议与最小迁移范围 |
 
 ## 验收边界
 
