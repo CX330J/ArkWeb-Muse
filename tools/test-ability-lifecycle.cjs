@@ -63,6 +63,7 @@ const sandbox = { module: { exports: {} }, PERSONAL_PUSH_MODE: false, Promise, D
   },
   STAGE_STARTED_AT_MS: 'stage', resolveStartupAnchorMs: () => 0,
   parseNotificationRoute: require(path.join(root, 'core/notifications/NotificationModels.ets')).parseNotificationRoute,
+  buildDefaultAppUiSnapshot: () => ({}),
   NOTIFICATION_ROUTE_RETRY_DELAYS_MS: [16, 64, 128, 256, 512, 1000], setTimeout,
   StartupPhase: {}, redactSensitiveText: String, emitter: { off() {} },
   clearTimeout, clearInterval };

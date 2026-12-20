@@ -4,7 +4,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
 const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/application/MyAbilityStage.ets'), 'utf8');
-function fixture(failingCall = '', coreAvailable = true) {
+function fixture(failingCall = '', coreAvailable = true, deviceType = 'phone') {
   const calls = [], events = [], loadArgs = [];
   let resolveInit;
   let coreLoad = null, nativeLoads = 0, loadAsyncCalls = 0;
@@ -26,8 +26,9 @@ function fixture(failingCall = '', coreAvailable = true) {
       if (name === '@kit.AbilityKit') return { AbilityStage: class {
         context = { bundleCodeDir: 'bundle-code-dir', filesDir: 'safe-files-dir' };
       } };
+      if (name === '@kit.BasicServicesKit') return { BusinessError: class {}, deviceInfo: { deviceType } };
       if (name === '@kit.ArkWeb') return { webview: { WebviewController: controller,
-        BackForwardCacheSupportedFeatures: class {}, RenderProcessMode: { MULTIPLE: 1 },
+        BackForwardCacheSupportedFeatures: class {}, RenderProcessMode: { SINGLE: 0, MULTIPLE: 1 },
         SiteIsolationMode: { STRICT: 1 } } };
       if (name.endsWith('/CoreServices')) return { CoreServices: { init: () => {
         events.push('core-services-init');
@@ -88,8 +89,12 @@ test('engine failure still applies UDP and service worker security', () => {
 test('debugging stays disabled and process isolation remains strict', () => {
   const { Stage, calls } = fixture(); new Stage().onCreate();
   assert.equal(calls.find(call => call.name === 'setWebDebuggingAccess').args[0], false);
-  assert.equal(calls.find(call => call.name === 'setRenderProcessMode').args[0], 1);
+  assert.equal(calls.find(call => call.name === 'setRenderProcessMode').args[0], 0);
   assert.equal(calls.find(call => call.name === 'setSiteIsolationMode').args[0], 1);
+});
+test('2in1 keeps isolated renderers', () => {
+  const { Stage, calls } = fixture('', true, '2in1'); new Stage().onCreate();
+  assert.equal(calls.find(call => call.name === 'setRenderProcessMode').args[0], 1);
 });
 console.log('Passed ' + checks + ' application stage checks.');
 async function verifyEarlyProxyCoreLoad() {

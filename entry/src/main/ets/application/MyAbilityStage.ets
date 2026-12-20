@@ -12,7 +12,7 @@
  */
 import { AbilityConstant, AbilityStage } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { CoreServices } from '../core/CoreServices';
 import { appLogger } from '../core/logging/SafeLogger';
 import { WEB_CONNECTION_TIMEOUT_S, WEB_SOCKET_IDLE_TIMEOUT_S } from '../core/constants/AppConfig';
@@ -56,6 +56,24 @@ export function resolveBfCacheFeatureConfig(): BfCacheFeatureConfig {
     mediaTakeOver: true
   };
   return config;
+}
+
+/**
+ * Select the renderer process topology from the device form factor.
+ *
+ * HarmonyOS uses a shared renderer on phones to keep memory bounded, while
+ * 2in1 devices default to isolated renderers for desktop-style stability.
+ * Muse has one long-lived primary Web component and only creates additional
+ * Web components for explicit sheets, so forcing MULTIPLE on phones keeps
+ * renderer heaps alive without improving the normal single-Web path.
+ *
+ * Site isolation remains STRICT below; this selector only controls whether
+ * independent Web components are allowed to share their renderer process.
+ */
+export function resolveRenderProcessMode(deviceType: string): webview.RenderProcessMode {
+  return deviceType === '2in1'
+    ? webview.RenderProcessMode.MULTIPLE
+    : webview.RenderProcessMode.SINGLE;
 }
 
 /**
@@ -199,11 +217,14 @@ export default class MyAbilityStage extends AbilityStage {
    * safely: unsupported emulator or device builds log and continue.
    */
   private applyWebEngineOptimizations(): void {
-    // Multi-render-process mode: each <Web> component gets its own renderer
-    // subprocess (prerequisite for strict site isolation).
+    // Phones share one renderer between Web components to bound memory. 2in1
+    // keeps isolated renderers for desktop-style stability. Strict site
+    // isolation remains enabled below for cross-site iframe boundaries.
     try {
-      webview.WebviewController.setRenderProcessMode(webview.RenderProcessMode.MULTIPLE);
-      appLogger.info(TAG, 'render process mode = MULTIPLE');
+      const mode: webview.RenderProcessMode = resolveRenderProcessMode(deviceInfo.deviceType);
+      webview.WebviewController.setRenderProcessMode(mode);
+      appLogger.info(TAG, 'render process mode = ' +
+        (mode === webview.RenderProcessMode.MULTIPLE ? 'MULTIPLE' : 'SINGLE'));
     } catch (err) {
       appLogger.errorObject(TAG, 'setRenderProcessMode exception', err as Object);
     }

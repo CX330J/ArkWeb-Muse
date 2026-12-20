@@ -390,7 +390,10 @@ async function main() {
     observations.push({ case: 'disposed-snapshot', sameSnapshot: after === before,
       liveNodes: f.c.nodes.length, snapshotNodes: after.nodes.length });
     assert.notEqual(after, before, 'coordinator releases its old snapshot reference');
-    assert.deepEqual(after, App.buildDefaultAppUiSnapshot(), 'disposed snapshot is the real default factory value');
+    const expectedDefault = App.buildDefaultAppUiSnapshot();
+    assert.match(after.webMountKey, /^boot_\d+$/, 'disposed snapshot has a fresh boot mount key');
+    expectedDefault.webMountKey = after.webMountKey;
+    assert.deepEqual(after, expectedDefault, 'disposed snapshot is the real default factory value');
     for (const field of ['profiles', 'nodes', 'subscriptions', 'documentStartScripts',
       'enabledSubscriptionIds', 'purityEntries', 'chainedEligibleNames', 'screeningTopNodes']) {
       assert.equal(after[field].length, 0, field + ' is empty after disposal');
@@ -444,7 +447,9 @@ async function main() {
     assert.equal(f.metrics.toasts.length, 0);
     assert.equal(f.c.profiles.length, 0, 'late success cannot repopulate cleared UI data');
     assert.equal(f.c.getSnapshot(), disposedSnapshot, 'late completion cannot replace the disposed snapshot');
-    assert.deepEqual(disposedSnapshot, App.buildDefaultAppUiSnapshot());
+    const expectedDisposedDefault = App.buildDefaultAppUiSnapshot();
+    expectedDisposedDefault.webMountKey = disposedSnapshot.webMountKey;
+    assert.deepEqual(disposedSnapshot, expectedDisposedDefault);
   });
 
   await test('accepted-failure-after-dispose', 'an accepted failed write after disposal settles quietly and keeps prior durable/in-memory metadata', async () => {
@@ -466,7 +471,9 @@ async function main() {
     assert.equal(f.metrics.toasts.length, 0, 'a discarded UI receives no failure toast');
     assert.equal(f.c.profiles.length, 0);
     assert.equal(f.c.getSnapshot(), disposedSnapshot);
-    assert.deepEqual(disposedSnapshot, App.buildDefaultAppUiSnapshot());
+    const expectedDisposedDefault = App.buildDefaultAppUiSnapshot();
+    expectedDisposedDefault.webMountKey = disposedSnapshot.webMountKey;
+    assert.deepEqual(disposedSnapshot, expectedDisposedDefault);
   });
 }
 
