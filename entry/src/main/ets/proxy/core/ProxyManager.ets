@@ -546,24 +546,19 @@ const PORT_CONFLICT_RETRY_MS: number = 250;
  * (1/5 failed closed into a persistent `代理不可用`). Concurrency 4 / 5500 ms
  * restored 38/48 (79%+) Wave-1 success.
  *
- * Handoff tuning: concurrency 6 / 3500 ms keeps the per-probe budget well
- * above the measured 1.45-2.20 s 2-hop wall-clock (a ~1.3 s margin) while a
- * wave finishes ~2 s sooner than the old 5.5 s budget, so a Wi-Fi -> cellular
- * switch reaches a verified exit in ~1.5-2.5 s. Wave 1 races the 6
- * highest-priority diverse/remembered chains. The comparison window starts
- * at the first positive delay. Web route verification still gates egress.
+ * Wave 1 races the 6 highest-priority diverse/remembered chains. On a slow
+ * cellular bearer, the probe budget must cover a full 2-hop TLS handshake.
+ * The comparison window starts at the first positive delay. Web route
+ * verification still gates egress.
  */
 const STARTUP_PROBE_CONCURRENCY: number = 8;
 /**
- * Per-probe wall-clock budget (ms). MUST stay well above the measured
- * 1.45-2.20 s 2-hop dial + TLS wall-clock: `unified-delay` under-reports the
- * real cost by ~5x, and a budget near the reported ~300 ms (or the old
- * 1800 ms) 504s healthy chains right as they are about to answer. 3500 ms
- * keeps a ~1.3 s margin over the measured maximum while cutting ~2 s off a
- * failed wave compared with the old 5500 ms budget. Do NOT regress this to
- * 1800 ms without new device evidence.
+ * Per-probe wall-clock budget (ms). `unified-delay` can under-report a real
+ * chained cellular dial by several seconds. Keep enough room for an 8 s
+ * 2-hop response while the race reserves time for a secondary endpoint and
+ * the final controller route proof.
  */
-const STARTUP_PROBE_TIMEOUT_MS: number = 3500;
+const STARTUP_PROBE_TIMEOUT_MS: number = 8500;
 /**
  * Collect competing samples during the remembered-route proof, before
  * releasing the first document load through the verified exit.
@@ -639,11 +634,12 @@ const STARTUP_GRACE_AFTER_FIRST_MS: number = 50;
 const STARTUP_WAVE_SIZE: number = 6;
 /**
  * HARD wall-clock cap for the entire verified boot race (all waves, the
- * secondary-URL pass and the FAR fallback). 10 s allows 1-2 full 6-way waves
- * (each 2-hop probe may legitimately take ~2 s of wall-clock) before the
- * fail-closed cap, instead of stacking 4-5 aborted waves inside 8 s.
+ * secondary-URL pass and the FAR fallback). 10 s allows a cellular 2-hop
+ * probe to take up to ~8 s of wall-clock and still leaves time for controller
+ * readback and final route proof before the fail-closed cap, instead of
+ * stacking 4-5 aborted waves inside 8 s.
  */
-export const STARTUP_TOTAL_BUDGET_MS: number = 7500;
+export const STARTUP_TOTAL_BUDGET_MS: number = 10000;
 /** Manual "自动选优" race: wider wave, crisper (~2-3 s) result. */
 const MANUAL_PROBE_CONCURRENCY: number = 8;
 /**
@@ -657,7 +653,8 @@ const MANUAL_GRACE_AFTER_FIRST_MS: number = 0;
 const MANUAL_WAVE_SIZE: number = 12;
 const MANUAL_TOTAL_BUDGET_MS: number = 7500;
 const AUTO_SELECT_FALLBACK_RESERVE_MS: number = 1500;
-const STARTUP_ROUTE_PROOF_RESERVE_MS: number = 2500;
+const STARTUP_FALLBACK_RESERVE_MS: number = 500;
+const STARTUP_ROUTE_PROOF_RESERVE_MS: number = 1500;
 const MANUAL_ROUTE_PROOF_RESERVE_MS: number = 2500;
 const MANUAL_BATCH_PRIMARY_TIMEOUT_MS: number = 3500;
 const MANUAL_BATCH_FALLBACK_TIMEOUT_MS: number = 1000;
@@ -733,15 +730,15 @@ export const COLD_BOOT_VERIFY_MAX_RETRIES: number = 1;
 /** Short backoff before the single cold-boot re-probe (ms). */
 export const COLD_BOOT_VERIFY_RETRY_BACKOFF_MS: number = 250;
 /**
- * Wall-clock cap for the single retry race (ms). The retry must fit a FULL
- * 2-hop probe: measured 1.45-2.20 s dial + TLS wall-clock while
- * `unified-delay` under-reports it as ~300 ms, so 5500 ms comfortably bounds
- * the handoff-tuned 3500 ms per-probe budget plus the local controller
- * round-trips. Backoff + retry adds at most 5750 ms (250 + 5500) past the
+ * Wall-clock cap for the single retry race (ms). A retry gets a fresh absolute
+ * deadline rather than inheriting the initial attempt's remaining time. The
+ * 12 s cap reserves room for a full ~8.5 s cellular 2-hop probe, fallback URL
+ * coverage, and the final controller readbacks. Backoff + retry adds at most
+ * 12250 ms (250 + 12000) past the
  * normal fast-boot budget, while a healthy boot still succeeds on attempt #1
  * with 0 ms added overhead.
  */
-export const COLD_BOOT_VERIFY_RETRY_BUDGET_MS: number = 5500;
+export const COLD_BOOT_VERIFY_RETRY_BUDGET_MS: number = 12000;
 /** On-disk filename of the live kernel config (controller secret inside). */
 const ACTIVE_CONFIG_FILENAME: string = '/mihomo_active.yaml';
 
@@ -7274,18 +7271,20 @@ export class ProxyManagerImpl implements IProxyManager {
     // The pure policy decides EVERY re-probe: at most ONE, never offline and
     // never after a non-transient failure. A cancelled lifecycle exits the
     // loop too, so a stale retry can never outlive its boot.
-    while (!verified && current() &&
-      (this.bootVerificationDeadlineAt <= 0 || Date.now() + COLD_BOOT_VERIFY_RETRY_BACKOFF_MS < this.bootVerificationDeadlineAt) &&
-      shouldRetryColdBootVerification(attempt, COLD_BOOT_VERIFY_MAX_RETRIES,
+    while (!verified && current() && shouldRetryColdBootVerification(attempt, COLD_BOOT_VERIFY_MAX_RETRIES,
         transient, this.isNetworkOffline())) {
       attempt++;
       this.logWarn('cold-boot exit verification failed; bounded retry ' +
         attempt.toString() + '/' + COLD_BOOT_VERIFY_MAX_RETRIES.toString());
       await ProxyManagerImpl.sleep(COLD_BOOT_VERIFY_RETRY_BACKOFF_MS);
       if (!current()) { return false; }
+      // The first race owns the startup deadline. Give the one permitted
+      // retry a fresh full window; otherwise runAutoSelectInternal() clamps
+      // its 12 s budget to a few hundred ms left on the original deadline.
+      this.bootVerificationDeadlineAt = Date.now() + COLD_BOOT_VERIFY_RETRY_BUDGET_MS;
       // The retry re-fetches the live groups (`buildAutoSelectPlan`) and races
       // them again inside a bounded wall-clock cap that still fits a FULL
-      // 2-hop probe (backoff + retry <= 5.75 s).
+      // 2-hop probe (backoff + retry <= 12.25 s).
       const boot: FastBootRaceConfig = fastBootRaceConfig(true, this.mode === ProxyMode.CHAINED);
       verified = await this.runAutoSelectInternal(true, generation, boot.concurrency,
         boot.probeTimeoutMs, boot.targetSuccesses, boot.graceAfterFirstMs,
@@ -7479,8 +7478,11 @@ export class ProxyManagerImpl implements IProxyManager {
       this.rememberedVerifiedNetworkKey !== key;
     const sampled: Array<string> = [primary];
     const started: number = Date.now();
+    const handoffProbeWindow: number = crossBearer ? STARTUP_PROBE_TIMEOUT_MS :
+      PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS;
+    const handoffWallLimit: number = crossBearer ? STARTUP_PROBE_TIMEOUT_MS : PIPELINED_SLOT0_MAX_WALL_MS;
     const deadline: HandoffProofDeadline = new HandoffProofDeadline(started,
-      crossBearer ? 1600 : PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS, PIPELINED_SLOT0_MAX_WALL_MS);
+      handoffProbeWindow, handoffWallLimit);
     // Only this handoff owns these read-only /delay calls. A successful
     // proof must not leave the other probes competing with the first page.
     const reservesInFlight: Set<() => void> = new Set<() => void>();
@@ -7501,8 +7503,7 @@ export class ProxyManagerImpl implements IProxyManager {
             sampled.push(name);
             return this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, reservesInFlight,
               ProbePriority.RESERVE);
-          }, current,
-          started + PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS)
+          }, current, started + handoffProbeWindow)
           .then((rows: Array<RouteSample>): Array<RouteSample> => {
             releaseReserves();
             if (current() && rows.some((row: RouteSample): boolean =>
@@ -7536,13 +7537,13 @@ export class ProxyManagerImpl implements IProxyManager {
     let success: boolean = false;
     try {
       const primaryProof: Promise<number> = this.selectVerifiedRoute(plan.targetGroup, primary, generation, epoch, netId,
-        PIPELINED_SLOT0_MAX_WALL_MS, deadline);
+        handoffWallLimit, deadline);
       if (crossBearer && reserve.length > 0) { startReserve(); }
       const proof: number = await primaryProof;
       deadline.finish();
       primaryMs = Math.max(0, Date.now() - started);
       if (!current()) { return false; }
-      const primaryHealthy: boolean = validLatency(proof) && primaryMs <= PIPELINED_SLOT0_MAX_WALL_MS;
+      const primaryHealthy: boolean = validLatency(proof) && primaryMs <= handoffWallLimit;
       if (primaryHealthy) { releaseReserves(); }
       if (!primaryHealthy) {
         if (reserve.length === 0) { return false; }
@@ -8498,8 +8499,9 @@ export class ProxyManagerImpl implements IProxyManager {
           const workers: number = initial && this.snapshot.networkTransitionPending && !this.appForeground
             ? Math.min(concurrency, HIDDEN_HANDOFF_PROBES) : concurrency;
           const remainingWall: number = end - Date.now();
+          const fallbackReserve: number = initial ? STARTUP_FALLBACK_RESERVE_MS : AUTO_SELECT_FALLBACK_RESERVE_MS;
           const phaseBudget: number = url === PRIMARY_PROBE_URL
-            ? Math.max(0, remainingWall - AUTO_SELECT_FALLBACK_RESERVE_MS) : remainingWall;
+            ? Math.max(0, remainingWall - fallbackReserve) : remainingWall;
           if (phaseBudget <= 0) { continue; }
           const parallelHandoffRace: boolean = initial && this.snapshot.networkTransitionPending === true &&
             handoffRememberedNode.length > 0;

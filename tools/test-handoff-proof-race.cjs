@@ -123,7 +123,7 @@ function fixture(options = {}) {
   const endpoints = [];
   m.probeDelay = async (name, url, remaining, cache) => {
     assert.equal(cache, false);
-    assert.ok(remaining > 0 && remaining <= 3500);
+    assert.ok(remaining > 0 && remaining <= 8500);
     probes.push([name, now - start]);
     endpoints.push(url);
     if (options.recoverAtAlternate && endpoints[0] !== url) {
@@ -301,7 +301,7 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     assert.deepEqual(f.reads, ['A', 'B', 'B']);
     assert.equal(f.probes.length, 5);
     assert.notEqual(f.endpoints[2], f.endpoints[0]);
-    assert.equal(f.at(), 4130);
+    assert.equal(f.at(), 5130);
     blocked(f);
     console.log('PASS an exhausted cohort changes the delay endpoint and still requires a full web proof');
   }
@@ -310,7 +310,7 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
       delays: { A: [4000, -1], B: [4000, -1], C: [4500, -1] } });
     await advance(20000); await f.promise;
     assert.equal(f.result(), false); assert.equal(f.probes.length, 5);
-    assert.ok(f.at() <= 7500, 'the shared wall deadline includes retries: elapsed=' + f.at());
+    assert.ok(f.at() <= 10000, 'the startup race remains bounded by its shared wall deadline: elapsed=' + f.at());
     assert.deepEqual(f.failures, []);
     blocked(f);
     console.log('PASS full outage spends one shared budget rather than retrying an identical first wave');
@@ -382,19 +382,19 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     const f = fixture({ full: true, crossBearer: true,
       realHead: { A: [5000, 204], B: [180, 204] },
       delays: { A: [2200, -1], B: [90, 45], C: [140, 70] } });
-    await advance(1800);
+    await advance(6000);
     await f.promise;
     assert.equal(f.result(), true);
-    assert.ok(f.at() < 2200, 'warm candidate proof wins before the old remembered probe times out');
+    assert.equal(f.at(), 5000, 'a valid slow cellular primary proof gets its full 2-hop window');
     assert.deepEqual(f.probes.slice(0, 2), [['B', 0], ['C', 0]],
       'reserve probes launch together while primary is verified end-to-end');
-    assert.deepEqual(f.writes.map(row => row[0]), ['A', 'B']);
-    assert.equal(f.m.snapshot.activeNode, 'B');
+    assert.deepEqual(f.writes.map(row => row[0]), ['A']);
+    assert.equal(f.m.snapshot.activeNode, 'A');
     blocked(f);
-    await advance(2200 - f.at());
-    assert.equal(f.m.snapshot.activeNode, 'B', 'late remembered timeout cannot replace the verified route');
-    assert.deepEqual(f.writes.map(row => row[0]), ['A', 'B']);
-    assert.deepEqual(f.web, ['A', 'B']);
+    await advance(4000);
+    assert.equal(f.m.snapshot.activeNode, 'A', 'reserve samples cannot replace a freshly proven route');
+    assert.deepEqual(f.writes.map(row => row[0]), ['A']);
+    assert.deepEqual(f.web, ['A']);
     blocked(f);
     console.log('PASS cross-bearer race verifies a warm winner before the uncancelled remembered probe times out');
   }
@@ -430,7 +430,7 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
       delays: { B: [4100, -1], C: [4300, -1], D: [60, 49], E: [90, 155], F: [130, 205] } });
     await advance(3700); assert.deepEqual(f.probes, [['B', 1000], ['C', 1000]]);
     await advance(6500); await f.promise;
-    assert.equal(f.result(), false);
+    assert.equal(f.result(), true, 'expanded startup coverage reaches an untried healthy chained candidate');
     assert.equal(f.m.snapshot.verifiedExitReady,false);
     assert.ok(f.at() <= 9000,'retry remains bounded when a saturated candidate cohort expires');
     assert.ok(new Set(f.endpoints).size >= 1); blocked(f);
