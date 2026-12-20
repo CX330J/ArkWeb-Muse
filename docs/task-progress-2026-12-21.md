@@ -33,6 +33,7 @@
 | P2 | 本地模拟器持续优化闭环 | 媒体单元已交付，x86_64核心加载通过；配置与监听生命周期继续定位 | 60Hz x86_64模拟器无closest计数探针、原生DOM/MO每组360次：回调经过时间中位8.2→0.3ms，P95 13.4→0.7ms。播放状态由夹具控制，不等于实际媒体/屏幕帧率。应用真实dlopen通过；shell身份缺网络权限导致独立C诊断不能验收监听，改用应用测试环境继续 |
 | P3 | 订阅flow解析与旧缓存 | 最小修复、关联回归和HAP通过，模拟器首次启动通过出口证明 | 新schema2重建原raw解析；本次无YAML启动错误，网页门控按verified来源打开，proxy=1/reused=0/cached=0。没有读取真实缓存正文，原line36的具体内容未归因；持续/切网另验 |
 | P4 | 原生Stop监听生命周期 | 源码审查发现候选缺陷，待应用身份实测 | 当前Shutdown仅清理TUN；保留mixed监听关闭断言。修复需覆盖停止/重启与操作串行，不以running标志替代端口检查 |
+| P5 | 设置仓储回滚与销毁引用释放 | 生产源码与契约回归已完成，待完整HAP及模拟器验证 | 三字段失败回滚在队列内完成；Coordinator/Host 消费拒绝并阻止销毁后 UI 回填；dispose 替换旧大快照。当前契约13/13，旧版3/13且失败集合精确匹配；8套关联回归通过 |
 
 ## 步骤记录
 
@@ -101,6 +102,8 @@
 | 61 · 核心工具远端核验与flow最小修复 | 核心构建/诊断单元 `c4068adcdb0c348e97c65a3994ec9ec44d72c67c` 已push并核对origin/main完整SHA一致，证据 `core-build-remote-verification.json`。flow拆分器新增嵌套容器、标量起点引号及单引号双写处理；不平衡内容和无冒号片段整体拒绝。parsed cache schema升为2，使旧损坏lines由原raw YAML重新解析。原合成18项目前全绿，block scalar/多行flow仍单列边界 | 完成独立可复用红绿回归、关联订阅回归及完整HAP，再应用内复测现有配置；不提前认定实际line36已修复 |
 | 62 · flow构建、关联回归与应用出口证明 | inline/write-order/live-apply/taskpool/supercache共5套关联回归exit0；完整debug HAP编译/打包/签名25s822ms成功，SHA256 `2860331806FE18F5BA92E5B9B6CF410AA5F6B80AA0415815E90C2DADCBE14A4A`。保留数据覆盖安装、PID1802首次启动未见YAML或kernel-start错误；proxy端口出现，网页遮罩消失且存在Web。allowlist日志确认 `fastGateOpen src=verified`，耗时13359ms；出口证明wall4332ms、proxy=1/reused=0/cached=0。证据 `yaml-flow-application-*.json`，没有保存订阅正文或私密日志 | 该单次运行解除在线验证阻断，但启动耗时未达目标。完成独立红绿及非法输入回归后提交/push/核验；随后应用身份Stop验证与设置释放/持久化单元 |
 | 63 · flow独立红绿与拒绝回归 | 新增单文件 `tools/test-subscription-flow-roundtrip.cjs`，执行真实生产parse/build/cache/chain helpers并通过stdin使用PyYAML6.0.2独立比较模型与值。固定c4068ad旧源码10/32通过、22项失败且精确失败集合匹配；当前32/32通过，含10项非法输入整体拒绝与冻结schema1缓存恢复。2种未支持flow形状和3种block scalar缺口仅报告、不计通过。node语法、缺Python明确失败及交叉diff审查通过；测试SHA256 `5dd811852aea58e24fbafb989f8315f080729f3f798c750a4551059207025cd7` | 本单元仅两个生产文件、独立回归及清单，显式提交/push/核验；继续其他仓同源影响审查及模拟器生命周期/设置优化 |
+| 64 · 设置单元复核与关联回归 | 当前工作树相对已核验HEAD `3ae90f3f76adbed5a5a8f8d7aef1dc3bb4abd580` 仅有本单元三份生产源码与新契约测试，另有用户既有未提交差异均保留。已读取华为 `llms.txt`（索引标注更新时间2026-09-17）及 `docs-ui-dev.txt`、`docs-app-quality.txt`、`docs-scenario.txt`，并读取自定义组件生命周期官方全文；规则指出 `aboutToDisappear` 不应做异步等待、异步闭包会延迟组件回收。契约测试当前13/13，固定旧基线3/13且10项失败集合匹配；账号仓储、账号、菜单、设置切换、本地通知、指纹生命周期、Push复制及云Push共8套关联回归全部通过。独立代码审查无阻断；原子rename提交后才报错的文件系统边界由底层原子写入语义决定。首次全量构建发现 `ProfileRepository.ets:926` 的裸 `throw err` 违反 ArkTS 限制，已改为 `Error` 窄化后原错重抛/非Error包装，契约仍13/13 | 编译与模拟器验证已完成，整理证据后显式提交4个单元文件、push并核对远端完整SHA |
+| 65 · 设置全量构建与模拟器冒烟 | ArkTS 全量 debug HAP 编译、打包、签名成功20s915ms，产物 `entry/build/default/outputs/default/entry-default-signed.hap` 122131338字节，SHA256 `65A9B30EB69AECD52A7A2A2FC90BC1C7E0F4B95DE9B8505F0DD66BF70BCB456B`。保留数据覆盖安装成功；模拟器 OpenHarmony 7.0.0.105 x86_64/60Hz 中进入 Settings→General，滚动并返回 Settings，再返回主会话；Home 后重新 `aa start`，主进程 `com.muse.arkweb` PID17984 与 render 进程仍在。截图 `muse-settings-smoke.jpeg`、`muse-menu2.jpeg`、`muse-general.jpeg`、`muse-general-scroll.jpeg`、`muse-settings-back.jpeg`、`muse-after-settings2.jpeg`，进程记录 `settings-foreground-background.json`。未执行真实重命名 UI 或 Push 收发；网页内容受现有严格代理门控影响，不能把该冒烟写成在线/真机通过 | 显式暂存设置三份生产文件、新契约测试和本清单，独立 commit/push/核对远端；随后接原生Stop应用身份测试及三仓同源YAML同步 |
 
 ## 验收边界
 

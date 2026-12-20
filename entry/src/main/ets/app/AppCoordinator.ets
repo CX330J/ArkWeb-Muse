@@ -3782,12 +3782,22 @@ export class AppCoordinator {
   }
 
   async renameProfile(profileId: string, name: string): Promise<void> {
+    if (this.disposed) { return; }
     if (this.profileTransferBusy) { this.toast('正在处理账号备份，请稍后重试'); return; }
     const repo: ProfileRepository | null = this.repo;
     if (repo === null || name.trim().length === 0) {
       return;
     }
-    await repo.updateProfileMeta(profileId, name.trim(), '');
+    try {
+      await repo.updateProfileMeta(profileId, name.trim(), '');
+    } catch (err) {
+      if (this.disposed || this.repo !== repo) { return; }
+      CoreServices.logger.error(TAG, 'rename profile failed: '
+        + redactSensitiveText(this.errText(err)));
+      this.toast('重命名失败，请重试');
+      return;
+    }
+    if (this.disposed || this.repo !== repo) { return; }
     this.refreshProfiles();
     this.publish();
   }
@@ -7967,6 +7977,7 @@ export class AppCoordinator {
     this.pendingNotificationRoute = null;
     this.pendingCloudDeliveryId = '';
     this.notificationNavigationHost = null;
+    this.snapshot = buildDefaultAppUiSnapshot();
   }
 
   // --------------------------------------------------------------------------

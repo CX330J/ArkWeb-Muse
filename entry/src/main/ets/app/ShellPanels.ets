@@ -134,7 +134,11 @@ export struct AccountTabHost {
         this.onEditFingerprint(profileId);
       },
       onRenameProfile: (profileId: string, newName: string): void => {
-        this.coordinator?.renameProfile(profileId, newName);
+        const coordinator: AppCoordinator | null = this.coordinator;
+        if (coordinator === null) { return; }
+        coordinator.renameProfile(profileId, newName).catch((): void => {
+          appLogger.warn('ShellPanels', 'profile rename callback rejected');
+        });
       },
       onRegenerateFingerprint: (profileId: string): void => {
         this.coordinator?.regenerateFingerprint(profileId);

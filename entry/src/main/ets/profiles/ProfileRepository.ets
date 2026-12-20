@@ -907,14 +907,27 @@ export class ProfileRepository implements IProfileRepository {
     if (entry === null) {
       return null;
     }
-    if (name.length > 0) {
-      entry.name = name;
+    const previousName: string = entry.name;
+    const previousAccentColor: string = entry.accentColor;
+    const previousLastUsedAt: number = entry.lastUsedAt;
+    try {
+      if (name.length > 0) {
+        entry.name = name;
+      }
+      if (accentColor.length > 0) {
+        entry.accentColor = accentColor;
+      }
+      entry.lastUsedAt = Date.now();
+      await this.flushIndex();
+    } catch (err) {
+      entry.name = previousName;
+      entry.accentColor = previousAccentColor;
+      entry.lastUsedAt = previousLastUsedAt;
+      if (err instanceof Error) {
+        throw err;
+      }
+      throw new Error(JSON.stringify(err));
     }
-    if (accentColor.length > 0) {
-      entry.accentColor = accentColor;
-    }
-    entry.lastUsedAt = Date.now();
-    await this.flushIndex();
     return this.entryToProfile(entry);
   }
 
