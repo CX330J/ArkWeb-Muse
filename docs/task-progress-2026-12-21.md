@@ -111,6 +111,7 @@
 | 69 · 云端直推链路与渲染模式有效采样 | 云端只读审查报告 `.local-build/notification-cloud-audit-1221.md`、legacy 文档审查 `.local-build/legacy-docs-audit-1221.md`；确认当前主链路为云端 Muse → Huawei Push → 手机，旧 receiver/outbox/小主机方案仍需移入 LEGACY；AGC真实配置、真实token、真机收发、自动触发和回执仍待验证。修正采样脚本后，SINGLE 手机模式真实采样 2/4/6/8/15/30 秒有效，4秒后1个 render，主进程约439–445MB、render约236–238MB，总RSS约664–681MB | 用同一 HDC 脚本采 MULTIPLE 基线；比较 render 数量、总RSS与冷启动时序后决定是否交付该候选，并继续更新清单 |
 | 70 · SINGLE/MULTIPLE 渲染进程对照 | 使用同一 HDC 脚本和 2/4/6/8/15/30 秒节点完成有效对照。SINGLE：4秒后1个 render，主进程约439–445MB、render约236–238MB，总RSS约664–681MB，30秒约681MB；MULTIPLE：4秒后2个 render，总RSS约866–881MB，30秒约1.069GB，单个render最高约380MB。SINGLE减少1个render，30秒总RSS约低387MB，冷启动后首轮内存压力明显下降；未宣称帧率或功耗收益 | 重建/安装SINGLE交付包；执行应用阶段回归、通知相关回归、完整HAP和模拟器冒烟；通过后独立提交并push，随后处理云端文档迁移 |
 | 71 · 渲染候选回归收口 | 应用阶段回归 7 项通过；生命周期回归补齐 `buildDefaultAppUiSnapshot` 测试桩后 27/27 通过；协调器状态契约修正跨毫秒 `webMountKey` 断言后 13/13 通过；直推、深链、本地通知、通知修复、个人推送及复制生命周期 6 套全部通过。测试夹具改动仅消除已有构建/时间敏感误报，不改变生产逻辑 | 重新构建 SINGLE HAP，安装到模拟器做启动/前后台冒烟；完成后显式提交本单元并推送核验远端 SHA |
+| 72 · 云端 Push 文档迁移 | `cloud/push/README.md` 主流程已收敛为云端 Muse → Huawei Push Kit → 手机；旧 SDK receiver、Linux/小主机、FunctionGraph、outbox、HMAC/DEVICE_TOKEN 和租约服务全部移入 LEGACY 章节。`docs/CLOUD-PUSH-SETUP.md` 改为 AGC、私有设备配置、`HUAWEI_SERVICE_ACCOUNT_JSON`、`send_direct.py`、`clickAction.data` 冷热点击和真实验收边界；`DIRECT-PUSH.md` 增加生产方向与全局回复完成触发缺口说明。Python 直推 12/12，云推深链/Token/冷热入口回归通过，未写入任何凭据 | 独立提交三份文档并 push/核对远端；随后继续下一轮模拟器高负载与生命周期审查 |
 ## 验收边界
 
 - 历史 Muse Wi-Fi→蜂窝完整 gate 约 2.31 秒、独立出口证明约 1.36 秒；纯蜂窝冷启动 FCP 约 2.44 秒。仍未达到稳定两秒首屏或半秒至一秒切网。

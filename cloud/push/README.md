@@ -1,14 +1,34 @@
 # ArkWeb-Muse 本地通知与云推送
 
-当前直推方案为「云端 Muse 任务 → 华为 Push → 手机」，使用 [`send_direct.py`](send_direct.py)，准备设备配置、离线检查和正式发送见 [DIRECT-PUSH.md](DIRECT-PUSH.md)。手机在通用设置开启云端直推并复制配置，点击通知后按真实账号、服务与主/子会话打开。关闭再开启后需重新复制设备配置。
+## 当前主流程：云端 Muse → Huawei Push Kit → 手机
 
-可用 `python -B cloud/push/package_direct.py <新ZIP路径>` 生成直发代码包，云端只安装 `requirements-direct.txt` 的依赖。它与下文既有服务的打包脚本分别使用。
+当前生产方向是：云端 Muse 任务显式调用 [`send_direct.py`](send_direct.py)，由 Huawei Push Kit 将消息送到手机，手机端的 Muse ArkWeb 处理点击并打开对应账号与会话。此路径不需要小主机、Linux 常驻接收器、Muse SDK 订阅、Webhook、FunctionGraph receiver 或 PostgreSQL outbox。
 
-Muse 保留本地聊天通知选择，开启直推时抑制该账号的本地重复提醒，关闭后恢复已保存的选择。三合一的聊天提醒只走云端 Push。当前直推消息在应用处于后台时展示；AGC 开通、真实 Token 和点击效果仍需真机验证。脚本由云端任务显式调用，尚未接入任意会话的全局回复完成事件。
+完整的设备配置、离线检查和发送命令见 [DIRECT-PUSH.md](DIRECT-PUSH.md)。云端只安装 `requirements-direct.txt`；`package.py`、`sdk_receiver.py` 和旧服务入口只属于下方 LEGACY 兼容方案。
 
-下文保留已有 SDK 订阅、outbox 与 API 服务的维护说明。它们独立于上述直推入口；按当前直推方案使用时，只需准备设备配置和华为服务账号私有文件。
+### 当前产品行为
 
-## 既有通用云服务的运行组成
+- Muse 在手机通用设置中保留本地通知和云端推送选择；云端推送开启时，已确认的云端提醒会抑制同一账号的本地重复提醒，关闭后恢复本地选择。
+- 三合一应用只保留云端 Push；Muse 可同时保留本地和云端能力。
+- 直接消息使用 Huawei payload 的 `muse.action=cloud-chat`、`muse.profileId`、`muse.serviceId`、`muse.sessionId`、`muse.url`、`muse.mainConversation` 和 `muse.nonce` 字段。冷启动和热启动都经过同一套账号、服务、会话和 URL 校验。
+- 发送脚本由云端任务显式调用，当前尚未接入所有 Muse 回复完成事件的全局自动触发器；不能把离线单元测试写成自动通知已上线。
+
+### 当前直推最小配置
+
+1. 手机端在通用设置开启云端推送并复制设备配置；关闭后重新开启或 Token 刷新后，需要重新复制配置。
+2. 云端任务私密保存设备配置 JSON 和同一 AGC 项目的 Huawei Push 服务账号 JSON。两者都放在仓库之外，不写入日志、命令参数或 Git。
+3. 用 `python -B cloud/push/send_direct.py --check ...` 做本地构建检查，再由云端任务按需使用 `--send` 发送；具体参数和返回状态见 [DIRECT-PUSH.md](DIRECT-PUSH.md)。
+
+### 验证边界
+
+- **已实现并可离线验证：** Huawei payload 构建、设备配置和服务账号格式校验、Token/绑定通道校验、冷/热 Ability 点击路由、消息大小限制、失败不重发保护及相关单元回归。
+- **尚未证明：** 真实 AGC `client_id` 配置、真实手机 Token、Huawei 在线受理、系统卡片展示、真机点击落到正确会话、每个回复完成事件的自动触发和投递/展示回执。
+- **LEGACY 仅供兼容：** SDK receiver、小主机/Linux 进程、FunctionGraph bounded receiver、PostgreSQL outbox、签名 `/v1/muse-events` 和本地优先租约服务。
+
+## LEGACY 兼容方案说明
+
+以下章节保留旧 SDK/API 服务的维护资料，便于迁移和历史部署排查。它们不是当前直接 Push Kit 路径的一部分，也不需要为当前手机通知部署小主机。所有部署命令、环境变量和验收结果都只适用于 LEGACY 服务。
+## LEGACY 兼容：SDK receiver / FunctionGraph / outbox
 
 | 部分 | 入口 | 用途 |
 | --- | --- | --- |
@@ -22,7 +42,7 @@ Muse 保留本地聊天通知选择，开启直推时抑制该账号的本地重
 
 持续订阅需要进程持续运行。接收器适合放在华为云现有 Linux 主机或容器中，以进程管理器监督运行；API 和推送投递继续使用 FunctionGraph。30 秒请求函数调用结束后便停止收消息。`sdk_receiver.handler` 可验证函数运行期间的连接，定时重新调用之间的空隙没有官方完整补发保证。
 
-## Muse 配对
+## LEGACY Muse 配对与 SDK 接收器
 
 `mgst_…` 是官网 SDK 令牌。用户连接还需要官方 Gadget 配对生成的 `pairing.json`，其中有设备 `access_token`、`refresh_token` 和 `node_id`。配对完成后，云端连接无需蓝牙。
 
@@ -32,7 +52,7 @@ Muse 保留本地聊天通知选择，开启直推时抑制该账号的本地重
 
 本实现固定官方 SDK 版本 `9375b45988fd8ddf3cf4eaae10ed5a9f402599a8`。它支持主聊和已知 `session_id` 的侧聊。客户端登记实际访问过的会话地址，接收器每 10 秒更新订阅。其他设备新建、从未登记的侧聊需要官方会话列表或账号事件接口才能自动发现。跨重连按真实消息 ID 去重；`seq` 每次订阅重新开始，不作为持久游标。
 
-## 环境配置
+## LEGACY 环境配置
 
 | 变量 | 内容 |
 | --- | --- |
@@ -51,7 +71,7 @@ Muse 保留本地聊天通知选择，开启直推时抑制该账号的本地重
 
 设备 Token、配对和会话地址在数据库加密保存。SDK 刷新凭据采用版本检查写回，避免旧接收器覆盖新配对；每账号只允许一个有效接收器租约。不要在访问日志记录请求体、Authorization 或配对环境变量。
 
-## 部署与开通
+## LEGACY 部署与开通
 
 在仓库根目录构建 Python 3.10 Linux x86_64 ZIP：
 
@@ -73,7 +93,7 @@ python cloud/push/package.py cloud/push/dist/ArkWeb-Muse-FunctionGraph.zip
 
 `testPush` 使用华为测试模式，`testNormalPush` 发送普通系统卡片。这两条直接试发验证系统送达和唤起应用；应用内测试及真实回复才验证带投递 ID 的账号和会话查询。
 
-## 本地优先与接管
+## LEGACY 本地优先与接管
 
 手机每 30 秒探测实际网页接收器，消息 WebSocket 已建立且渲染器响应时续期 90 秒本地租约。系统挂起、网络断开或进程清理后停止续期，云端自动接管，不依赖退出回调必达。心跳不用于绕过系统保活。
 
@@ -83,7 +103,7 @@ python cloud/push/package.py cloud/push/dist/ArkWeb-Muse-FunctionGraph.zip
 
 已开通云推送时，预占 API 的不确定失败交给云端恢复，避免绕过互斥。系统通知发送是外部操作，网络分区和调用超时仍需真机测试，不能用数据库测试声称绝对一次展示。
 
-## 接口
+## LEGACY 接口
 
 | 路径 | 内容 |
 | --- | --- |
@@ -100,7 +120,7 @@ python cloud/push/package.py cloud/push/dist/ArkWeb-Muse-FunctionGraph.zip
 
 原有签名 `/v1/authorized-pairings` 和 `/v1/muse-events` 保留给独立授权事件源，由 `MUSE_PUSH_ACCOUNT_EVENTS` 与 `MUSE_PUSH_EVENT_SIGNING_KEY` 启用。SDK 直接进入同一 outbox，不要求 Muse 提供一个尚不存在的 webhook。
 
-## 验证
+## LEGACY 验证
 
 ```powershell
 python -m unittest discover -s cloud/push -p 'test_*.py'
