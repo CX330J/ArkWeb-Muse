@@ -4,6 +4,22 @@
 
 脚本需要 Python 3.10+、`huawei.py` 和 `cryptography`（本项目约束为 `>=46.0.7,<50`）。在 Muse 云端应通过当前账号支持的私有凭据供给方式提供文件，并允许任务访问 `push-api.cloud.huawei.com`。脚本不会发起 OAuth 请求，也不会绕过运行环境的出站授权。此流程适用于显式调用脚本的任务；脚本本身未注册全局“回复完成”触发器。
 
+## 复制到云端任务
+
+在本仓根目录生成只含直发代码和使用说明的 ZIP：
+
+```bash
+python -B cloud/push/package_direct.py .local-build/arkweb-direct-push.zip
+```
+
+解压后保留 `cloud/push/` 目录，从解压根目录安装最小依赖，再使用下文命令：
+
+```bash
+python -m pip install -r cloud/push/requirements-direct.txt
+```
+
+打包脚本只读取五个明确列出的源码和说明文件，遇到已有目标文件会拒绝覆盖。代码包不含设备配置或华为服务账号；这两份私有文件在云端另行提供。项目原有 `package.py` 用于旧版 FunctionGraph 服务，不用于此直发代码包。
+
 ## 准备设备和服务账号
 
 1. 在手机选择接收通知的账号，在通用设置开启云端推送并复制设备配置。Muse 和 ArkWeb 三合一各用自己的配置。
@@ -27,7 +43,7 @@
 
 ## 自检和发送
 
-命令从仓库根目录运行。以下路径是示例，指向仓库外的私有文件。Windows 上可换为本机绝对路径。
+命令从源码仓库根目录或 ZIP 解压根目录运行。以下路径是示例，指向代码目录外的私有文件。Windows 上可换为本机绝对路径。
 
 ```bash
 # 只读取文件并在本地构建及签名请求，验证服务账号格式和华为消息体大小。
@@ -45,7 +61,7 @@ python -B cloud/push/send_direct.py --send --testMessage --device-config ~/.conf
 
 请求结构参考华为官方的[场景化消息请求结构](https://developer.huawei.com/consumer/cn/doc/doccenter-references/api/push-scenariozed-api-request-struct.md)、[发送通知消息](https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/push-send-alert.md)和 [Push Service](https://developer.huawei.com/consumer/cn/doc/doccenter-references/api/push-pushservice.md)。华为通知外层 `profileId` 使用手机绑定的匿名通道；点击时的 `clickAction.data` 使用账号和会话的路由数据。点击参数同样可由冷启动和热启动取得，处理思路参考 [TimelyNotify](https://github.com/wallleap/timelynotify)。
 
-离线验证：
+以下自动回归在完整源码仓库运行，直发 ZIP 不包含测试文件。解压后的配置自检使用上面的 `--check`：
 
 ```bash
 cd cloud/push
