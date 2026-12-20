@@ -68,6 +68,8 @@ OpenWrt `192.168.5.1` 的健康脚本已只读获取，未修改路由器。参�
 
 内核继续使用此前公开 Mihomo `v1.19.34` 重建的 `v1.19.34-muse-cellular`，没有恢复到无法取得的原 dirty revision。本轮含取消补丁的原生库 SHA256 为 `9E63655A5FFC4F331BEBCFD4D43AD253166AAB35F9E8F5D18C2C9FF0C5D95D0A`。
 
+Hvigor 打包时再次执行 native strip，包内库的 SHA256 为 `74A481C9F7664F5EDEF2BAA4C4553F92C7CA6B9F99F18C26DBA3499DD1B2083D`。已确认其与 `stripped_native_libs` 产物逐字节一致，并逐段核对源库与包内库全部可加载文件段，代码和数据均一致。初次直接比较两者完整文件 SHA 的校验方式已按这一打包行为修正。
+
 本地证据保存在 `artifacts/proxy-netdebug/cellular-fix-20261220/`。
 
 - `verified-3d69d17/summary.json` 包含五个样本及新鲜性校验结果。
@@ -75,6 +77,7 @@ OpenWrt `192.168.5.1` 的健康脚本已只读获取，未修改路由器。参�
 - `device-cancellation-result.json` 包含客户端 252 毫秒取消、内核 246 毫秒结束的独立实验。
 - `verified-tests/summary.json` 记录 139/139 通过。
 - `fresh-proof-verified-build.log` 记录最终构建成功。
+- `packaged-native-verification.json` 记录包内库、strip 产物及可加载段核验。
 
 原始配置、控制器日志、截图及其他 PRIVATE 文件均留本地。`AGENTS.md`、原有 artifacts、未跟踪旧交接和本地签名配置未纳入提交。测试结束已恢复 Wi-Fi，并通过 `power-shell timeout -r` 撤销常亮覆盖。
 
