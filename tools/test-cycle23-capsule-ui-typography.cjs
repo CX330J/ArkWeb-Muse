@@ -32,7 +32,7 @@ for (const kind of ['PRIMARY', 'COMPACT']) {
 
 const pages = [
   'accounts/AccountCard', 'accounts/AccountTabView', 'accounts/CloudPushPanel',
-  'accounts/FingerprintDetailSheet', 'accounts/HuaweiAccountRow',
+  'accounts/FingerprintDetailSheet',
   'advanced/AdvancedProxyTabView', 'advanced/AutoSelectScoreCard', 'advanced/ChainedProxyCard',
   'advanced/PoolTargetCard', 'advanced/SmartFilterPanel', 'hub/CapsuleBackupPanel',
   'hub/ControlHubSheet', 'proxy/NetworkAutomationCard', 'proxy/NodeExplorerView',
@@ -119,17 +119,6 @@ for (const [page, source] of sources) {
     }
     let role = values('fontSize')[0];
     if (custom) {
-      // The entire Huawei account card is the accessible hit target. Its
-      // trailing action and title are checked separately as Text controls.
-      if (page === 'accounts/HuaweiAccountRow') {
-        assert.match(text, /Text\('华为帐号'\)\s*\.fontSize\(TITLE_ROW\)/, at);
-        assert.match(text, /Text\(this\.actionLabel\(\)\)\s*\.fontSize\(BUTTON_COMPACT\)/, at);
-        only('height', '52');
-        only('borderRadius', 'CARD_RADIUS');
-        only('padding', '{ left: CARD_PADDING, right: CARD_PADDING }');
-        assert.match(attrs, /\.onClick\(\(\) => \{ this\.authorize\(\); \}\)/, at);
-        continue;
-      }
       const label = text.match(/^\s*Text\(.+?\)\s*\.fontSize\((\w+)\)/m);
       if (!label) {
         assert.equal(page, 'hub/CapsuleBackupPanel', at);
@@ -152,8 +141,7 @@ for (const [page, source] of sources) {
       if (type === 'TextInput') only('height', 'FIELD_HEIGHT');
       fields++;
     }
-    const accountAction = page === 'accounts/HuaweiAccountRow' && text.includes('Text(this.actionLabel())');
-    if (type === 'Text' && (attrs.includes('.onClick(') || accountAction) &&
+    if (type === 'Text' && attrs.includes('.onClick(') &&
         !/Text\((?:rule\.pattern|option\.label|'⋯'|'✕')\)/.test(text)) {
       assert.equal(role, 'BUTTON_COMPACT', at);
       only('height', 'BUTTON_COMPACT_HEIGHT');

@@ -30,7 +30,6 @@ import { US_MOBILE_DEVICE_PRESETS } from '../fingerprint/UsPersonaPresets';
 import { AccountTabView, isSwitchStageActive } from '../ui/accounts/AccountTabView';
 import { CloudPushPanel } from '../ui/accounts/CloudPushPanel';
 import { LocalNotificationPanel } from '../ui/accounts/LocalNotificationPanel';
-import { HuaweiAccountRow } from '../ui/accounts/HuaweiAccountRow';
 import { FingerprintDetailSheet } from '../ui/accounts/FingerprintDetailSheet';
 import { AdvancedProxyTabView } from '../ui/advanced/AdvancedProxyTabView';
 import { ControlHubSheet, HubTab } from '../ui/hub/ControlHubSheet';
@@ -76,7 +75,6 @@ export struct AccountTabHost {
     })
     if (CLOUD_SERVICES_ENABLED && !this.ui.activeProfile.isIncognito) {
       Column({ space: 8 }) {
-        HuaweiAccountRow({ isDark: this.isDark })
         CloudPushPanel({
           profileId: this.ui.activeProfile.id,
           isDark: this.isDark,

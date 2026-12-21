@@ -91,6 +91,7 @@ export struct LocalNotificationPanel {
       if (this.failed) {
         Text('本地通知设置未保存，请重试。')
           .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(getPalette(this.isDark).textPrimary)
       }
     }
