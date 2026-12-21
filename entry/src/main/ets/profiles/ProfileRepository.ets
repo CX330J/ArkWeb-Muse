@@ -36,6 +36,7 @@ import {
   accentColorForSlot,
   computeFingerprintHash
 } from '../fingerprint/FingerprintGenerator';
+import { parseProfileVault, stringifyProfileVault } from './ProfileVaultJsonTask';
 
 const TAG: string = 'ProfileRepository';
 const MAX_FALLBACK_FINGERPRINT_CACHE: number = 64;
@@ -354,7 +355,7 @@ export class ProfileRepository implements IProfileRepository {
       return null;
     }
     if (cipher.length === 0) { throw new Error('Empty session file'); }
-    const value: ProfileVaultPayload = JSON.parse(await this.vault.decryptString(cipher)) as ProfileVaultPayload;
+    const value: ProfileVaultPayload = await parseProfileVault(await this.vault.decryptString(cipher));
     if (!value || value.profileId !== id || !Array.isArray(value.cookies) || !value.storage ||
       !Array.isArray(value.storage.localStorage) || !Array.isArray(value.storage.sessionStorage)) {
       throw new Error('Invalid saved session');
@@ -1071,7 +1072,7 @@ export class ProfileRepository implements IProfileRepository {
       lastUrl: payload.lastUrl,
       savedAt: payload.savedAt
     };
-    const plain: string = JSON.stringify(safePayload);
+    const plain: string = await stringifyProfileVault(safePayload);
     const cipher: string = await this.vault.encryptString(plain);
     const path: string = this.vaultPath(profileId);
     try {
@@ -1110,7 +1111,7 @@ export class ProfileRepository implements IProfileRepository {
       // Iter 51: a decrypted blob that is not a JSON object (truncated write,
       // wrong key, hostile file) must degrade to "no vault" — never a raw
       // cast whose `.cookies` the caller would dereference.
-      const parsed: ProfileVaultPayload | null = JSON.parse(plain) as ProfileVaultPayload;
+      const parsed: ProfileVaultPayload | null = await parseProfileVault(plain);
       if (parsed === null || parsed === undefined || typeof parsed !== 'object') {
         this.logger.warn(TAG, 'loadVault: payload shape invalid for ' + profileId);
         return null;

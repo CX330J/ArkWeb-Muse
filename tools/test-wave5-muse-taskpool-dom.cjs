@@ -1,0 +1,96 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+const vm = require('node:vm');
+const ts = require(process.env.ARKWEB_TYPESCRIPT || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript');
+
+const root = path.resolve(__dirname, '../entry/src/main/ets');
+const read = file => fs.readFileSync(path.join(root, file), 'utf8');
+let executedTasks = 0;
+let rejectTask = false;
+const taskpool = {
+  Priority: { HIGH: 1 },
+  GenericsTask: class {
+    constructor(fn, ...args) { this.fn = fn; this.args = args; }
+  },
+  async execute(task, priority) {
+    assert.equal(priority, this.Priority.HIGH);
+    executedTasks++;
+    if (rejectTask) throw Error('task rejected');
+    const worker = vm.runInNewContext('(' + task.fn.toString() + ')', {});
+    return structuredClone(worker(...structuredClone(task.args)));
+  }
+};
+
+const originalLoad = Module._load;
+Module._load = function(name, parent, main) {
+  if (name === '@kit.ArkTS') return { taskpool };
+  return originalLoad.call(this, name, parent, main);
+};
+require.extensions['.ets'] = (module, file) => {
+  const source = fs.readFileSync(file, 'utf8').replace(/^@Concurrent\s*$/gm, '');
+  module._compile(ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+  }).outputText, file);
+};
+
+const worker = require(path.join(root, 'profiles/ProfileVaultJsonTask.ets'));
+const repository = read('profiles/ProfileRepository.ets');
+
+const payload = {
+  profileId: 'muse-large',
+  cookies: [],
+  storage: {
+    origin: 'https://muse.ai',
+    localStorage: [{ key: 'large', value: 'x'.repeat(60 * 1024) }],
+    sessionStorage: [],
+    capturedAt: 123
+  },
+  lastUrl: 'https://muse.ai/chat',
+  savedAt: 456
+};
+const small = { ...payload, storage: { ...payload.storage, localStorage: [] } };
+
+(async () => {
+  assert.match(read('profiles/ProfileVaultJsonTask.ets'), /48 \* 1024/);
+  assert.match(repository, /from ['"]\.\/ProfileVaultJsonTask['"]/);
+  assert.match(repository, /await stringifyProfileVault\(safePayload\)/);
+  assert.match(repository, /await parseProfileVault\(plain\)/);
+  assert.match(repository, /await parseProfileVault\(await this\.vault\.decryptString\(cipher\)\)/);
+
+  executedTasks = 0;
+  const json = await worker.stringifyProfileVault(payload);
+  assert.equal(json, JSON.stringify(payload));
+  assert.equal(executedTasks, 1, 'large stringify runs in TaskPool');
+  const parsed = await worker.parseProfileVault(json);
+  assert.deepEqual(parsed, payload);
+  assert.equal(executedTasks, 2, 'large parse runs in TaskPool');
+
+  executedTasks = 0;
+  assert.equal(await worker.stringifyProfileVault(small), JSON.stringify(small));
+  assert.deepEqual(await worker.parseProfileVault(JSON.stringify(small)), small);
+  assert.equal(executedTasks, 0, 'small payloads stay inline');
+
+  rejectTask = true;
+  assert.equal(await worker.stringifyProfileVault(payload), JSON.stringify(payload));
+  assert.deepEqual(await worker.parseProfileVault(json), payload);
+  rejectTask = false;
+  taskpool.execute = undefined;
+  assert.equal(await worker.stringifyProfileVault(payload), JSON.stringify(payload));
+  assert.deepEqual(await worker.parseProfileVault(json), payload);
+  taskpool.execute = async (task, priority) => {
+    assert.equal(priority, taskpool.Priority.HIGH);
+    executedTasks++;
+    return structuredClone(task.fn(...structuredClone(task.args)));
+  };
+
+  console.log('Wave 5 Muse: TaskPool vault JSON checks passed.');
+})().catch(error => {
+  console.error(error.stack);
+  process.exitCode = 1;
+}).finally(() => {
+  Module._load = originalLoad;
+});
