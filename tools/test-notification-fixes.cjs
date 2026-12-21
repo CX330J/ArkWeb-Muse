@@ -330,8 +330,6 @@ Module._load = function (name, parent, main) {
     const methods = names.map(name => ability.members.find(member => member.name?.getText(ast) === name).getText(ast));
     const bounded = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'parseBoundedWantNumber');
     const sandbox = { module: { exports: {} }, Number, serializeNotificationRoute: models.serializeNotificationRoute,
-      DIRECT_PUSH_ACTION: 'cloud-chat',
-      ...require(path.join(root, 'core/notifications/DirectPushPolicy.ets')),
       ...require(path.join(root, 'core/constants/AppConfig.ets')),
       MAX_WANT_NUMBER: 2147483647, MAX_WANT_NONCE: Number.MAX_SAFE_INTEGER,
       MAX_NOTIFICATION_ROUTE_FIELD_LENGTH: models.MAX_NOTIFICATION_ROUTE_FIELD_LENGTH };

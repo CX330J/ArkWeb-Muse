@@ -36,7 +36,7 @@ const panelJs = ts.transpileModule(panelClass + '\n}\nmodule.exports = LocalNoti
 }).outputText;
 
 function fixture() {
-  const prefs = new Map(), visible = new Map(), cloudProfiles = new Set();
+  const prefs = new Map(), visible = new Map();
   const state = { failWrite: false, initialized: true };
   const CoreServices = {
     get isInitialized() { return state.initialized; },
@@ -49,24 +49,23 @@ function fixture() {
     },
     logger: { info() {}, warn() {} }
   };
-  const cloudOwnsChat = id => cloudProfiles.has(id);
   const module = { exports: {} };
   vm.runInNewContext(compile(read('core/notifications/NotificationPreferences.ets')), {
     module, exports: module.exports,
     require(name) {
       if (name === '../CoreServices') return { CoreServices };
-      if (name === '../constants/AppConfig') return { PERSONAL_PUSH_MODE: true };
-      if (name === './MuseTimer') return { cloudOwnsChat };
-      if (name === './DirectPushSettings') return { directPushOwnsChat: () => false };
       throw new Error('Unexpected import: ' + name);
     },
     AppStorage: { setOrCreate: (key, value) => visible.set(key, value) }
   });
   const settings = module.exports;
   vm.runInNewContext(coordinatorJs, {
-    module, CoreServices, cloudOwnsChat, PERSONAL_PUSH_MODE: true, TAG: 'test',
+    module, CoreServices, TAG: 'test',
     localChatNotificationsEnabled: settings.localChatNotificationsEnabled,
     chatNotificationMode: settings.chatNotificationMode,
+    claimableReplyForPayload: item => item.kind === 'chat'
+      ? ({ conversationId: 's1', replyId: 'fixture' }) : null,
+    publishClaimedReply: async () => true,
     parseBridgePayload: serialized => JSON.parse(serialized),
     formatNotificationDisplay: () => ({ suppress: false }),
     clearInterval
@@ -91,26 +90,25 @@ function fixture() {
         if (!current()) return false;
         published.push(item);
         return true;
-      }
+      },
+      cancelByTag: async () => {}
     },
-    cloudPush: { setLocalReceiver: async (...args) => { leases.push(args); } },
+    cloudPush: { setLocalReceiver: async (...args) => { leases.push(args); },
+      claimLocalReply: async () => true, releaseLocalReply: async () => {} },
     finishLocalReply: () => { state.tailEnded = true; },
     pollLocalPushReceiver: () => { state.receiverRestarted = true; }
   });
-  return { settings, state, visible, cloudProfiles, value, payload, deliveries, published,
+  return { settings, state, visible, value, payload, deliveries, published,
     acknowledged, completed, remembered, leases };
 }
 
-test('the saved local choice defaults on and survives cloud taking over and stopping', async () => {
-  const { settings, state, visible, cloudProfiles } = fixture();
+test('the saved local choice defaults on and persists independently', async () => {
+  const { settings, state, visible } = fixture();
   assert.equal(settings.chatNotificationMode('main'), 'local');
   await settings.saveLocalChatNotifications(false);
   assert.equal(settings.chatNotificationMode('main'), 'off');
-  cloudProfiles.add('main');
-  assert.equal(settings.chatNotificationMode('main'), 'cloud');
-  assert.equal(settings.chatNotificationMode('other'), 'off');
-  cloudProfiles.clear();
   assert.equal(settings.chatNotificationMode('main'), 'off');
+  assert.equal(settings.chatNotificationMode('other'), 'off');
   state.failWrite = true;
   await assert.rejects(settings.saveLocalChatNotifications(true), /write failed/);
   assert.equal(visible.get(settings.LOCAL_CHAT_NOTIFICATIONS_KEY), false);
@@ -170,7 +168,6 @@ for (const failWrite of [false, true]) {
     const noOpDecorator = () => {};
     vm.runInNewContext(panelJs, {
       module, ...settings, Prop: noOpDecorator, State: noOpDecorator,
-      DIRECT_PUSH_REVISION: 'directPushRevision',
       Watch: () => noOpDecorator, StorageProp: () => noOpDecorator,
       saveLocalChatNotifications: async enabled => {
         await pendingWrite;

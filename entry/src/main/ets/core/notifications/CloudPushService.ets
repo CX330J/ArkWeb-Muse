@@ -28,11 +28,16 @@ function notificationProxy(): connection.HttpProxy {
 
 const INSTALLATION_KEY: string = 'cloud_push_installation';
 const SYSTEM_BINDING_KEY: string = 'cloud_push_system_binding';
+const NOTIFY_INSTALL_CREDENTIAL_KEY: string = 'cloud_push_notify_install_credential';
+const NOTIFY_ENABLED_KEY: string = 'cloud_push_notify_enabled';
+const NOTIFY_SHOW_BODY_KEY: string = 'cloud_push_notify_show_body';
 const SDK_TOKEN_KEY_PREFIX: string = 'cloud_push_sdk_token_';
 const SDK_TOKEN_PATTERN: RegExp = /^mgst_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const ID_PATTERN: RegExp = /^[0-9a-f]{32}$/;
 const CODE_PATTERN: RegExp = /^[A-Za-z0-9_-]{32}$/;
 const CREDENTIAL_PATTERN: RegExp = /^[A-Za-z0-9_-]{43}$/;
+const INSTALL_CREDENTIAL_PATTERN: RegExp = /^[0-9a-f]{64}$/;
+const NOTIFY_CODE_PATTERN: RegExp = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
 const ENDPOINT_PATTERN: RegExp = /^https:\/\/[a-z0-9][a-z0-9.-]+\.[a-z0-9]+(?::[0-9]{1,5})?(?:\/[A-Za-z0-9_-]+)*$/;
 const MAX_PENDING_RECEIPTS: number = 64;
 const LOCAL_CLAIM_MINIMUM_WINDOW_MS: number = 5000;
@@ -72,6 +77,13 @@ interface CloudPushGatewayReply {
   localAllowed?: boolean;
   leaseExpiresAt?: number;
   leaseRemainingSeconds?: number;
+  code?: string;
+  expiresAt?: number;
+  registered?: boolean;
+  paired?: boolean;
+  enabled?: boolean;
+  showBody?: boolean;
+  lastNotificationAt?: number;
 }
 
 interface CloudPushClaim {
@@ -100,6 +112,25 @@ export interface CloudPushView {
   sdkState: string;
   sdkLastSeen: number;
   sdkReady: boolean;
+  notifyRegistered: boolean;
+  notifyPaired: boolean;
+  notifyEnabled: boolean;
+  notifyShowBody: boolean;
+  lastNotificationAt: number;
+}
+
+export interface CloudNotifyPairing {
+  code: string;
+  expiresAt: number;
+  prompt: string;
+}
+
+export interface CloudNotifyStatus {
+  registered: boolean;
+  paired: boolean;
+  enabled: boolean;
+  showBody: boolean;
+  lastNotificationAt: number;
 }
 
 export interface OpenCloudPushLink {
@@ -142,7 +173,8 @@ export function emptyCloudPushView(): CloudPushView {
   const view: CloudPushView = {
     supported: false, configured: false, authorizationUrl: '', consoleTrial: false, sdkTokenSaved: false,
     registered: false, state: 'off', scope: '', preview: false, replyEnabled: false,
-    sdkConfigured: false, sdkState: '', sdkLastSeen: 0, sdkReady: false
+    sdkConfigured: false, sdkState: '', sdkLastSeen: 0, sdkReady: false,
+    notifyRegistered: false, notifyPaired: false, notifyEnabled: true, notifyShowBody: true, lastNotificationAt: 0
   };
   return view;
 }
@@ -163,6 +195,8 @@ export class CloudPushService {
   private receiverReady: boolean = false;
   private receipts: Array<PendingPushReceipt> = [];
   private lastTrackedRoute: string = '';
+  private lastNotifyToken: string = '';
+  private lastNotifySyncAt: number = 0;
 
   configure(context: common.UIAbilityContext): void {
     if (!CLOUD_SERVICES_ENABLED) { return; }
@@ -202,6 +236,8 @@ export class CloudPushService {
     result.consoleTrial = this.consoleTrial;
     result.sdkTokenSaved = profileId.length > 0 &&
       CoreServices.prefs.getString(SDK_TOKEN_KEY_PREFIX + profileId, '').length > 0;
+    result.notifyEnabled = CoreServices.prefs.getBoolean(NOTIFY_ENABLED_KEY, true);
+    result.notifyShowBody = CoreServices.prefs.getBoolean(NOTIFY_SHOW_BODY_KEY, true);
     if (!result.supported || profileId.length === 0) {
       return result;
     }
@@ -235,6 +271,140 @@ export class CloudPushService {
       await this.write(profileId, binding);
     });
     return this.view(profileId);
+  }
+
+  async refreshNotifyStatus(): Promise<CloudNotifyStatus> {
+    const local: CloudNotifyStatus = {
+      registered: false, paired: false,
+      enabled: CoreServices.prefs.getBoolean(NOTIFY_ENABLED_KEY, true),
+      showBody: CoreServices.prefs.getBoolean(NOTIFY_SHOW_BODY_KEY, true),
+      lastNotificationAt: 0
+    };
+    if (!this.isConfigured()) { return local; }
+    return this.serialize(async (): Promise<CloudNotifyStatus> => {
+      const credential: string = await this.notifyInstallCredential(false);
+      if (credential.length === 0) { return local; }
+      try {
+        const status: CloudPushGatewayReply = await this.request(
+          '/v1/notify-devices/' + await this.installationId(), http.RequestMethod.GET, credential);
+        local.registered = status.registered === true;
+        local.paired = status.paired === true;
+        local.enabled = status.enabled === true;
+        local.showBody = status.showBody === true;
+        local.lastNotificationAt = status.lastNotificationAt ?? 0;
+        await CoreServices.prefs.putBoolean(NOTIFY_ENABLED_KEY, local.enabled);
+        await CoreServices.prefs.putBoolean(NOTIFY_SHOW_BODY_KEY, local.showBody);
+      } catch (err) {
+        if (err instanceof CloudPushHttpError && err.status === 404) {
+          await CoreServices.prefs.putStringDurable(NOTIFY_INSTALL_CREDENTIAL_KEY, '');
+          this.lastNotifyToken = '';
+          this.lastNotifySyncAt = 0;
+        }
+      }
+      return local;
+    });
+  }
+
+  async syncNotifyDevice(force: boolean = false): Promise<void> {
+    if (!this.isConfigured()) { return; }
+    await this.serialize(async (): Promise<void> => {
+      const credential: string = await this.notifyInstallCredential(false);
+      if (credential.length === 0 || !await notificationManager.isNotificationEnabled()) { return; }
+      let token: string;
+      try {
+        token = await pushService.getToken();
+      } catch (err) {
+        throw new Error('华为推送令牌获取失败');
+      }
+      if (!force && token === this.lastNotifyToken && Date.now() - this.lastNotifySyncAt < 21600000) {
+        return;
+      }
+      await this.registerNotifyDevice(credential, token);
+    });
+  }
+
+  async createNotifyPairing(context: common.UIAbilityContext): Promise<CloudNotifyPairing> {
+    if (!this.isConfigured()) { throw new Error('后台推送暂不可用'); }
+    return this.serialize(async (): Promise<CloudNotifyPairing> => {
+      await this.requirePermission(context);
+      let token: string;
+      try {
+        token = await pushService.getToken();
+      } catch (err) {
+        throw new Error('华为推送令牌获取失败');
+      }
+      const credential: string = await this.notifyInstallCredential(true);
+      await this.registerNotifyDevice(credential, token);
+      const pairing: CloudPushGatewayReply = await this.request('/v1/pairings', http.RequestMethod.POST,
+        credential, '{}');
+      const code: string = pairing.code ?? '';
+      const expiresAt: number = pairing.expiresAt ?? 0;
+      if (!NOTIFY_CODE_PATTERN.test(code) || !Number.isFinite(expiresAt) || expiresAt <= Date.now() / 1000) {
+        throw new Error('连接码返回格式无效');
+      }
+      const prompt: string = this.buildNotifyPrompt(code);
+      return { code: code, expiresAt: expiresAt, prompt: prompt };
+    });
+  }
+
+  async setNotifyPreferences(enabled: boolean, showBody: boolean): Promise<void> {
+    if (!this.isConfigured()) { throw new Error('后台推送暂不可用'); }
+    await this.serialize(async (): Promise<void> => {
+      const credential: string = await this.notifyInstallCredential(false);
+      if (credential.length === 0) { throw new Error('请先登记本机推送设备'); }
+      const status: CloudPushGatewayReply = await this.request(
+        '/v1/notify-devices/' + await this.installationId(), http.RequestMethod.PATCH, credential,
+        JSON.stringify({ enabled: enabled, showBody: showBody }));
+      await CoreServices.prefs.putBoolean(NOTIFY_ENABLED_KEY, status.enabled === true);
+      await CoreServices.prefs.putBoolean(NOTIFY_SHOW_BODY_KEY, status.showBody === true);
+    });
+  }
+
+  async revokeNotifyDeviceKey(): Promise<void> {
+    if (!this.isConfigured()) { throw new Error('后台推送暂不可用'); }
+    await this.serialize(async (): Promise<void> => {
+      const credential: string = await this.notifyInstallCredential(false);
+      if (credential.length === 0) { return; }
+      await this.request('/v1/device-keys/current', http.RequestMethod.DELETE, credential);
+    });
+  }
+
+  private async notifyInstallCredential(create: boolean): Promise<string> {
+    const stored: string = CoreServices.prefs.getString(NOTIFY_INSTALL_CREDENTIAL_KEY, '');
+    if (stored.length > 0) {
+      const credential: string = await CoreServices.vault.decryptString(stored);
+      if (INSTALL_CREDENTIAL_PATTERN.test(credential)) { return credential; }
+      if (!create) { return ''; }
+    } else if (!create) {
+      return '';
+    }
+    const credential: string = util.generateRandomUUID(true).replace(/-/g, '') +
+      util.generateRandomUUID(true).replace(/-/g, '');
+    const encrypted: string = await CoreServices.vault.encryptString(credential);
+    await CoreServices.prefs.putStringDurable(NOTIFY_INSTALL_CREDENTIAL_KEY, encrypted);
+    return credential;
+  }
+
+  private async registerNotifyDevice(credential: string, token: string): Promise<void> {
+    const installation: string = await this.installationId();
+    const enabled: boolean = CoreServices.prefs.getBoolean(NOTIFY_ENABLED_KEY, true);
+    const showBody: boolean = CoreServices.prefs.getBoolean(NOTIFY_SHOW_BODY_KEY, true);
+    await this.request('/v1/notify-devices/' + installation, http.RequestMethod.PUT, credential,
+      JSON.stringify({ pushToken: token, enabled: enabled, showBody: showBody }));
+    this.lastNotifyToken = token;
+    this.lastNotifySyncAt = Date.now();
+  }
+
+  private buildNotifyPrompt(code: string): string {
+    return '请连接我的 ArkWeb 手机通知，之后重要汇总和任务完成时推到我手机：' +
+      '\n网关 MCP 地址：' + this.endpoint + '/mcp' +
+      '\n连接码：' + code + '（10 分钟内有效，只能用一次）' +
+      '\n步骤：1) POST ' + this.endpoint + '/v1/pairings/claim，body {"code":"' + code + '"}，' +
+      '\n换取 device_key 并存入你的安全存储，不要在聊天里复述；' +
+      '\n2) 用 device_key 作 Authorization: Bearer 头连接上面的 MCP，' +
+      '\n调用 notify 工具发一条测试通知（title「ArkWeb 通知已连接」）；' +
+      '\n3) 之后调用 notify(title, body, threadId) 即可，threadId 填当前会话 ID，' +
+      '\n点击通知会直达该会话。body 只写摘要，不要放敏感正文。';
   }
 
   async shouldPublishUnidentifiedReply(profileId: string): Promise<boolean> {

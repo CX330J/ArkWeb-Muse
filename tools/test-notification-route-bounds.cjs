@@ -18,7 +18,6 @@ require.extensions['.ets'] = (module, filename) => {
 
 const models = require(path.join(root, 'core/notifications/NotificationModels.ets'));
 const config = require(path.join(root, 'core/constants/AppConfig.ets'));
-const policy = require(path.join(root, 'core/notifications/DirectPushPolicy.ets'));
 
 function statements(source, names) {
   const file = ts.createSourceFile('fixture.ts', source, ts.ScriptTarget.Latest, true);
@@ -53,8 +52,6 @@ vm.runInNewContext(abilityCode, {
   module: abilityModule,
   exports: abilityModule.exports,
   serializeNotificationRoute: models.serializeNotificationRoute,
-  DIRECT_PUSH_ACTION: policy.DIRECT_PUSH_ACTION,
-  validDirectPushRoute: policy.validDirectPushRoute,
   extractStrictMuseHttpsUrl: config.extractStrictMuseHttpsUrl,
   MAX_NOTIFICATION_ROUTE_FIELD_LENGTH: models.MAX_NOTIFICATION_ROUTE_FIELD_LENGTH,
   Number
@@ -120,19 +117,19 @@ test('normal route serialization and parsing remain compatible', () => {
 test('oversized Want fields are discarded before a route can be queued', () => {
   const ability = new Ability();
   const giant = 'x'.repeat(models.MAX_NOTIFICATION_ROUTE_FIELD_LENGTH + 1);
-  const direct = {
+  const notificationWant = {
     parameters: {
       'muse.profileId': 'profile_A',
       'muse.sessionId': giant,
       'muse.url': 'https://muse.ai/thread/session_1',
       'muse.mainConversation': 'false',
       'muse.notificationId': '7',
-      'muse.action': policy.DIRECT_PUSH_ACTION,
+      'muse.action': 'open',
       'muse.serviceId': 'muse',
       'muse.nonce': '1730000000000'
     }
   };
-  assert.equal(ability.extractNotificationRoute(direct), '');
+  assert.equal(ability.extractNotificationRoute(notificationWant), '');
 });
 
 test('Want string conversion failures are contained', () => {
