@@ -12,7 +12,7 @@
     {
       "binding": "DB",
       "database_name": "arkweb-muse-push-db",
-      "database_id": "REPLACE_WITH_D1_DATABASE_ID"
+      "database_id": "a8a2f2d5-546e-4905-aaa9-12959fd28c06"
     }
   ],
   "vars": {
