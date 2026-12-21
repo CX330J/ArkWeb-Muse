@@ -130,7 +130,6 @@ import {
 } from '../core/notifications/NotificationModels';
 import { FB_CONTENT_CDN_ORIGIN, FB_STATIC_CDN_ORIGIN, MUSE_PERF_LOG_PREFIX } from './WebLifecycle';
 import { NOTIFICATION_KEYBOARD_INTENT_JS } from './WebNotificationKeyboard';
-import { WEB_SIDE_REPLY_RECEIVER } from './WebNotificationReceivers';
 import { WEB_BACKGROUND_REPLY_OBSERVER, WEB_NOTIFICATION_CONTENT_HELPERS, WEB_UNREAD_REPLY_HELPERS } from './WebNotificationContent';
 
 /** Scope DOM tasks to the document, suspending them across BFCache visits. */
@@ -1071,7 +1070,6 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   // page has decrypted and parsed them; preserve parser results, revivers and
   // exceptions and never parse a frame twice or inspect encrypted bytes.
   'var observingDecoded=false;' +
-  WEB_SIDE_REPLY_RECEIVER +
   'JSON.parse=function(){' +
   'var value=nativeParse.apply(this,arguments);' +
   'if(value&&typeof value==="object"&&!Array.isArray(value)&&(value.sessions||value.session||value.result||value.data||value.payload)){rememberTopics(value);}' +
@@ -1089,7 +1087,6 @@ const WEB_NOTIFICATION_BRIDGE_JS_BODY: string =
   'rememberMainSession(value.payload);' +
   'if(name==="delta.text_append"||name==="delta.message_done"||name==="message.assistant"' +
   '||name==="task.status"||isApprovalEvent(name)){' +
-  'if(sideReceiver&&!sideReceiver.accept(value)){return value;}' +
   'try{observingDecoded=true;handleMessage(arguments[0],null,value);}' +
   'catch(e){}finally{observingDecoded=false;}}}}catch(e){}return value;};' +
   'var Wrapped=new Proxy(NativeWS,{' +

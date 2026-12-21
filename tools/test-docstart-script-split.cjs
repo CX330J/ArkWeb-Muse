@@ -19,12 +19,18 @@ function compile(relative, imports) {
 
 const web = compile('web/WebEnhancementScripts', {
   '../core/notifications/NotificationModels': {
-    SESSION_COOLDOWN_MS: 1000, TAG_COOLDOWN_MS: 1000, TITLE_STARTUP_GRACE_MS: 1000
+    SESSION_COOLDOWN_MS: 5000, TAG_COOLDOWN_MS: 1500, TITLE_STARTUP_GRACE_MS: 1500,
+    CHAT_NOTIFICATION_PREVIEW_CHARS: 200
   },
-  './WebLifecycle': {},
-  './WebNotificationKeyboard': { NOTIFICATION_KEYBOARD_INTENT_JS: '' },
-  './WebNotificationReceivers': {},
-  './WebNotificationContent': {}
+  './WebLifecycle': {
+    FB_CONTENT_CDN_ORIGIN: 'https://scontent.xx.fbcdn.net',
+    FB_STATIC_CDN_ORIGIN: 'https://static.xx.fbcdn.net',
+    MUSE_PERF_LOG_PREFIX: '[MUSE_PERF] '
+  },
+  './WebNotificationKeyboard': compile('web/WebNotificationKeyboard', {}),
+  './WebNotificationContent': compile('web/WebNotificationContent', {
+    '../core/notifications/NotificationModels': { CHAT_NOTIFICATION_PREVIEW_CHARS: 200 }
+  })
 });
 const fingerprint = compile('fingerprint/FingerprintScriptBuilder', {
   '../contracts/ProfileContracts': {}
@@ -57,12 +63,19 @@ assert.ok(fpScript.indexOf('RTCPeerConnection') < fpScript.indexOf('})();'),
 const start = web.buildDefaultEnhancementScripts();
 const deferred = web.buildDeferredEnhancementScripts();
 const iconScript = start.find(item => item.script === web.ICON_BOOST_JS).script;
-const startBytes = start.reduce((total, item) => total + item.script.length, 0);
-const deferredBytes = deferred.reduce((total, item) => total + item.script.length, 0);
-assert.ok(startBytes > 70000 && startBytes < 73000,
-  'document-start payload stays bounded after narrowing the theme observer');
-assert.ok(deferredBytes > 12000 && deferredBytes < 14000,
-  'document-end media lifecycle stays bounded after adding hidden-page suspension');
+const utf8Bytes = script => Buffer.byteLength(script, 'utf8');
+const documentStartLoad = start.filter(item => item.script !== web.ICON_BOOST_JS);
+const startBytes = documentStartLoad.reduce((total, item) => total + utf8Bytes(item.script), 0);
+const deferredBytes = deferred.reduce((total, item) => total + utf8Bytes(item.script), 0);
+assert.equal(utf8Bytes(web.WEB_NOTIFICATION_BRIDGE_JS), 55699,
+  'notification bridge omits the retired always-accepting side receiver');
+assert.equal(startBytes, 66942,
+  'document-start load payload matches the host list after its after-paint icon exclusion');
+assert.equal(deferredBytes, 13236,
+  'document-end media lifecycle and perf probe byte count stays explicit');
+assert.doesNotMatch(web.WEB_NOTIFICATION_BRIDGE_JS,
+  /WEB_SIDE_REPLY_RECEIVER|TURBOPACK|__museDisposeSideReceivers/,
+  'notification bridge does not inject or dispose the retired receiver or touch Turbopack');
 assert.equal(start.some(item => item.script === web.WEB_PERF_PROBE_JS), false,
   'post-parse perf probe stays out of document-start');
 assert.equal(start.some(item => item.script === web.OFFSCREEN_MEDIA_PAUSER_JS), false,
