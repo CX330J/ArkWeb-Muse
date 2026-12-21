@@ -208,6 +208,15 @@ export class CloudPushService {
     return CLOUD_SERVICES_ENABLED && this.endpoint.length > 0 && cloudPushSupported();
   }
 
+  /** Cheap preference markers let cold launch skip an unpaired service entirely. */
+  hasSavedBinding(profileId: string): boolean {
+    return profileId.length > 0 && CoreServices.prefs.getString(this.key(profileId), '').length > 0;
+  }
+
+  hasSavedSystemBinding(): boolean {
+    return CoreServices.prefs.getString(SYSTEM_BINDING_KEY, '').length > 0;
+  }
+
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
     const result: Promise<T> = this.pending.then(operation);
     this.pending = result.then((): void => {}, (): void => {});

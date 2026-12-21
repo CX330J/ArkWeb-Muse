@@ -43,9 +43,10 @@ const { BackgroundKeeper } = require(path.join(root, 'proxy/core/BackgroundKeepe
 const source = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8');
 const ast = ts.createSourceFile('Coordinator.ts', source, ts.ScriptTarget.Latest, true);
 const declaration = ast.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'AppCoordinator');
-const names = ['runInit', 'initRuntimeBranch', 'startProxyEarlyIfReady', 'initProfileBranch',
+const names = ['runInit', 'initRuntimeBranch', 'beginStartupCoreLoad', 'startProxyEarlyIfReady', 'initProfileBranch',
   'cancelBackgroundTail', 'checkBackgroundTailCompletion',
   'finishLocalReply', 'waitForLocalReply', 'dispose', 'syncBackgroundKeeper', 'syncDownloadKeeper', 'releaseKeeperIfIdle', 'onPageShow', 'onPageHide',
+  'scheduleCloudPushWarmup', 'cancelCloudPushWarmup',
   'beginNotificationTap', 'isCurrentNotificationTap', 'queueNotificationRoute', 'queueCloudDelivery', 'releaseNotificationRoute',
   'scheduleNotificationRouteRetry', 'clearNotificationRouteRetry'];
 const methods = names.map(name => {
@@ -62,6 +63,7 @@ const sandbox = { module: { exports: {} }, PERSONAL_PUSH_MODE: false, Promise, D
     }
   },
   STAGE_STARTED_AT_MS: 'stage', resolveStartupAnchorMs: () => 0,
+  shouldPreloadProxyCore: () => false,
   parseNotificationRoute: require(path.join(root, 'core/notifications/NotificationModels.ets')).parseNotificationRoute,
   buildDefaultAppUiSnapshot: () => ({}),
   NOTIFICATION_ROUTE_RETRY_DELAYS_MS: [16, 64, 128, 256, 512, 1000], setTimeout,
@@ -77,6 +79,7 @@ function coordinator() {
   Object.assign(value, { activeProfile: { id: 'p1' }, disposed: false, context: { filesDir: '/fixture', bundleCodeDir: '/fixture',
     abilityInfo: { name: 'EntryAbility', bundleName: 'fixture.app' } },
     pageVisible: true, initialized: false, proxySnapshot: { state: ProxyRuntimeState.RUNNING },
+    cloudPushWarmupTimerId: -1, cloudPushWarmupDone: false,
     backgroundTailComplete: null, backgroundTailTimer: -1,
     pendingCloudDeliveryId: '',
     notificationTapSequence: 0,
@@ -232,7 +235,8 @@ async function test(name, run) { await run(); checks++; console.log('PASS ' + na
     await test('runtime bootstrap stops at disposed ' + boundary + ' boundary', async () => {
       const value = coordinator(), gate = deferred(), reached = [];
       const step = name => { reached.push(name); return name === boundary ? gate.promise : Promise.resolve(); };
-      const subscriptions = { init: () => step('subscriptions'), getActiveData: () => step('provider') };
+      sandbox.shouldPreloadProxyCore = () => ['subscriptions', 'provider', 'core'].includes(boundary);
+      const subscriptions = { init: () => step('subscriptions'), getActiveData: () => step('provider'), list: () => [] };
       value.proxyManager = { init: () => step('manager'), shutdown() {}, wireDependencies() {},
         setChainInjectionBuilder() {}, getSubscriptions: () => subscriptions,
         ensureCoreLoadedAsync: () => step('core') };
@@ -251,7 +255,7 @@ async function test(name, run) { await run(); checks++; console.log('PASS ' + na
   await test('active runtime bootstrap still finishes', async () => {
     const value = coordinator(); let enabled = 0;
     value.proxyManager = { init: async () => {}, wireDependencies() {}, setChainInjectionBuilder() {},
-      getSubscriptions: () => ({ init: async () => {}, getActiveData: async () => {} }),
+      getSubscriptions: () => ({ init: async () => {}, getActiveData: async () => {}, list: () => [] }),
       ensureCoreLoadedAsync: async () => {} };
     value.startProxyEarlyIfReady = async () => { enabled++; };
     await value.initRuntimeBranch(value.context, { loadAll: async () => {}, getCached: () => ({ chainAdvanced: { enabled: false } }) }, {}, {}, log);

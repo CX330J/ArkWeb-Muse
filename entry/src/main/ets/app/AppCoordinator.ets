@@ -181,7 +181,8 @@ import {
   DEFAULT_AUTO_SWITCH_COOLDOWN_SEC,
   DEFAULT_AUTO_GAIN_MS,
   ProxySettingsStore,
-  ProxySettingsSnapshot
+  ProxySettingsSnapshot,
+  shouldPreloadProxyCore
 } from '../proxy/core/ProxySettings';
 import {
   createDefaultAutomationConfig,
@@ -221,6 +222,7 @@ import {
 } from '../proxy/filter/ScreeningPipeline';
 import {
   buildFingerprintDocumentStartScript,
+  buildFingerprintScriptCacheKey,
   resetFingerprintScriptCache
 } from '../fingerprint/FingerprintScriptBuilder';
 import {
@@ -1134,6 +1136,9 @@ export class AppCoordinator {
   private readonly permissionCoordinator: WebPermissionCoordinator = new WebPermissionCoordinator();
   private readonly notificationService: AppNotificationService = new AppNotificationService();
   private readonly cloudPush: CloudPushService = new CloudPushService();
+  private cloudPushConfigured: boolean = false;
+  private cloudPushWarmupTimerId: number = -1;
+  private cloudPushWarmupDone: boolean = false;
   private pushPresenceTimerId: number = -1;
   private pushPresenceProbeInFlight: boolean = false;
   private pushPresenceRevision: number = 0;
@@ -1268,6 +1273,9 @@ export class AppCoordinator {
   private profiles: Array<MuseAccountProfile> = [];
   private activeProfile: MuseAccountProfile = buildPlaceholderProfile();
   private documentStartScripts: Array<ScriptItem> = [];
+  private cachedDocumentStartFingerprintKey: string = '';
+  private cachedDocumentStartRestoreScript: string = '';
+  private documentStartScriptsCacheValid: boolean = false;
   private pendingStorageRestoreScript: string = '';
   private auditState: IsolationAuditState = buildAuditState(buildPlaceholderProfile(), true);
   /** P0-APP-3: last sanitize verdict; false keeps the audit card honest. */
@@ -1607,7 +1615,6 @@ export class AppCoordinator {
       if (this.disposed) { return; }
       await applyPendingCapsuleRestore(context);
       if (this.disposed) { return; }
-      this.cloudPush.configure(context);
       const coreDoneMs: number = Date.now();
       const logger: ILogger = CoreServices.logger;
       const prefs: IPreferencesStore = CoreServices.prefs;
@@ -1758,7 +1765,10 @@ export class AppCoordinator {
       this.publish();
     }
     this.resumeWebNavigation();
-    this.refreshCloudPush(true);
+    // Push configuration and presence work starts from onPageShow after the
+    // first shell frame, and only when a saved binding exists. Opening the
+    // push panel configures the service on demand.
+    if (this.pageVisible) { this.scheduleCloudPushWarmup(); }
   }
 
   /**
@@ -1887,11 +1897,20 @@ export class AppCoordinator {
     CoreServices.logger.warn(TAG, 'lastExit incognito fallback=normal (wipe not clean)');
   }
 
+  /** Starts one async core load when the persisted route can use Mihomo. */
+  private beginStartupCoreLoad(): Promise<void> {
+    const coreStartMs: number = Date.now();
+    return this.proxyManager.ensureCoreLoadedAsync().then((): void => {
+      this.initCoreLoadMs = Date.now() - coreStartMs;
+    }).catch((): void => {
+      // startCore owns the retry and will surface a persistent failure through the gate.
+    });
+  }
+
   /**
-   * Iter 16D Phase A, branch 2: settings, proxy manager wiring, subscription
-   * registry and the 68 MB `libmihomo_core.so` dlopen. Runs concurrently with
-   * the HUKS profile restore, so the core load overlaps the vault work
-   * instead of blocking the later `startCore()`.
+   * Iter 16D Phase A, branch 2: settings, proxy manager wiring and subscription
+   * registry. A configured route starts the 68 MB `libmihomo_core.so` load
+   * concurrently with profile restoration; unconfigured installs skip it.
    *
    * Iter 35C: once this branch's own prerequisites are ready, the startup
    * proxy boot is fired HERE (non-blocking) so the ~0.7 s `buildActiveConfig`
@@ -1913,16 +1932,19 @@ export class AppCoordinator {
     });
     this.proxyManager.setChainInjectionBuilder((): Promise<ChainConfigInjection | null> =>
       this.buildChainInjection());
-    const coreStartMs: number = Date.now();
-    const coreReady: Promise<void> = this.proxyManager.ensureCoreLoadedAsync().then((): void => {
-      this.initCoreLoadMs = Date.now() - coreStartMs;
-    }).catch((): void => {
-      // startCore owns the retry and will surface a persistent failure through the gate.
-    });
+    let coreLoadStarted: boolean = shouldPreloadProxyCore(settings.getCached(), false);
+    let coreReady: Promise<void> = coreLoadStarted
+      ? this.beginStartupCoreLoad() : Promise.resolve();
     this.subs = this.proxyManager.getSubscriptions();
     if (this.subs !== null) {
       await this.subs.init();
       if (this.disposed) { return; }
+      if (!coreLoadStarted && this.subs.list().length > 0) {
+        // Saved subscriptions are a usable route even while the proxy toggle
+        // is off; load before the provider data read begins.
+        coreLoadStarted = true;
+        coreReady = this.beginStartupCoreLoad();
+      }
       // P1-6: the provider read and the core dlopen are the two long poles of
       // this branch; time them separately so the `init timing:` line shows
       // which one dominates a slow cold start.
@@ -2982,6 +3004,12 @@ export class AppCoordinator {
     // fingerprint (primary enforcement is the injected script + the explicit
     // Accept-Language header; this covers anything ArkWeb derives itself).
     this.syncApplicationLanguage();
+    const fingerprintKey: string = buildFingerprintScriptCacheKey(this.activeProfile.fingerprint);
+    if (this.documentStartScriptsCacheValid &&
+      fingerprintKey === this.cachedDocumentStartFingerprintKey &&
+      this.pendingStorageRestoreScript === this.cachedDocumentStartRestoreScript) {
+      return;
+    }
     const scripts: Array<ScriptItem> = [];
     const fingerprintScript: ScriptItem = {
       script: buildFingerprintDocumentStartScript(this.activeProfile.fingerprint),
@@ -3000,6 +3028,9 @@ export class AppCoordinator {
       scripts.push(defaults[i]);
     }
     this.documentStartScripts = scripts;
+    this.cachedDocumentStartFingerprintKey = fingerprintKey;
+    this.cachedDocumentStartRestoreScript = this.pendingStorageRestoreScript;
+    this.documentStartScriptsCacheValid = true;
     // Iter 39: exact UTF-8 byte audit, measured ONCE per cold start. Labels
     // and byte counts only; the script bodies never leave this loop.
     if (this.scriptByteReport === null) {
@@ -7001,6 +7032,7 @@ export class AppCoordinator {
           candidates.push(profile.id);
         }
       });
+      this.ensureCloudPushConfigured(true);
       link = await this.cloudPush.openLink(deliveryId, candidates);
     } catch (err) {
       failed = true;
@@ -7041,10 +7073,12 @@ export class AppCoordinator {
   }
 
   cloudPushView(profileId: string): Promise<CloudPushView> {
+    this.ensureCloudPushConfigured(true);
     return this.cloudPush.view(profileId);
   }
 
   async refreshCloudPushStatus(profileId: string): Promise<CloudPushView> {
+    this.ensureCloudPushConfigured(true);
     const revision: number = this.pushPresenceRevision;
     const state: CloudPushView = await this.cloudPush.refreshStatus(profileId);
     const notify: CloudNotifyStatus = await this.cloudPush.refreshNotifyStatus();
@@ -7066,6 +7100,7 @@ export class AppCoordinator {
       this.activeProfile.id !== profileId || this.activeProfile.isIncognito) {
       throw new Error('请在当前普通账号中连接手机通知');
     }
+    this.ensureCloudPushConfigured(true);
     return await this.cloudPush.createNotifyPairing(context);
   }
 
@@ -7074,6 +7109,7 @@ export class AppCoordinator {
       this.activeProfile.isIncognito) {
       return;
     }
+    this.ensureCloudPushConfigured(true);
     await this.cloudPush.syncNotifyDevice();
   }
 
@@ -7082,6 +7118,7 @@ export class AppCoordinator {
       this.activeProfile.id !== profileId || this.activeProfile.isIncognito) {
       throw new Error('请在当前普通账号中解绑通知');
     }
+    this.ensureCloudPushConfigured(true);
     await this.cloudPush.revokeNotifyDeviceKey();
   }
 
@@ -7090,12 +7127,14 @@ export class AppCoordinator {
     if (context === null || this.switching || this.activeProfile.id !== profileId || this.activeProfile.isIncognito) {
       throw new Error('请在当前普通账号中开通后台推送');
     }
+    this.ensureCloudPushConfigured(true);
     await this.cloudPush.enable(context, profileId, code, preview);
     if (this.activeProfile.id === profileId) { this.stopLocalPushPresence(); }
     this.pollLocalPushReceiver();
   }
 
   async disableCloudPush(profileId: string): Promise<void> {
+    this.ensureCloudPushConfigured(true);
     if (this.activeProfile.id === profileId) { this.stopLocalPushPresence(); }
     try {
       await this.cloudPush.disable(profileId);
@@ -7108,6 +7147,7 @@ export class AppCoordinator {
   }
 
   async openCloudPushAuthorization(profileId: string): Promise<void> {
+    this.ensureCloudPushConfigured(true);
     const state: CloudPushView = await this.cloudPush.view(profileId);
     const context: common.UIAbilityContext | null = this.context;
     if (context !== null && state.authorizationUrl.length > 0 && profileId === this.activeProfile.id) {
@@ -7116,7 +7156,8 @@ export class AppCoordinator {
   }
 
   refreshCloudPush(refreshToken: boolean = false): void {
-    if (!this.cloudPush.isConfigured() || this.activeProfile.isIncognito) {
+    if (this.activeProfile.isIncognito || !this.ensureCloudPushConfigured(false) ||
+      !this.cloudPush.isConfigured()) {
       this.stopLocalPushPresence();
       return;
     }
@@ -7131,7 +7172,31 @@ export class AppCoordinator {
     }).finally((): void => { this.pollLocalPushReceiver(); });
   }
 
+  /** Reads remote_push.json only for a saved binding or an explicit UI action. */
+  private ensureCloudPushConfigured(force: boolean): boolean {
+    if (this.cloudPushConfigured) { return true; }
+    if (!force && !this.hasPersistedCloudPushBinding()) { return false; }
+    const context: common.UIAbilityContext | null = this.context;
+    if (context === null) { return false; }
+    this.cloudPush.configure(context);
+    this.cloudPushConfigured = true;
+    return true;
+  }
+
+  /** Checks encrypted preference markers without opening the vault or network. */
+  private hasPersistedCloudPushBinding(): boolean {
+    if (this.cloudPush.hasSavedSystemBinding() ||
+      this.cloudPush.hasSavedBinding(this.activeProfile.id)) {
+      return true;
+    }
+    for (let i: number = 0; i < this.profiles.length; i++) {
+      if (this.cloudPush.hasSavedBinding(this.profiles[i].id)) { return true; }
+    }
+    return false;
+  }
+
   private async revokeCloudPushForSession(profileId: string): Promise<boolean> {
+    this.ensureCloudPushConfigured(false);
     if (this.activeProfile.id === profileId) { this.stopLocalPushPresence(); }
     try {
       await this.cloudPush.disable(profileId, true);
@@ -7708,6 +7773,25 @@ export class AppCoordinator {
 
   private lastNetworkResumeAt: number = 0;
 
+  /** Defers optional cloud-push bookkeeping until the first shell paint settles. */
+  private scheduleCloudPushWarmup(): void {
+    if (this.cloudPushWarmupDone || this.cloudPushWarmupTimerId !== -1) { return; }
+    this.cloudPushWarmupTimerId = setTimeout((): void => {
+      this.cloudPushWarmupTimerId = -1;
+      if (this.disposed || !this.pageVisible || !this.initialized) { return; }
+      this.cloudPushWarmupDone = true;
+      this.refreshCloudPush(true);
+      this.pollLocalPushReceiver();
+    }, 500);
+  }
+
+  private cancelCloudPushWarmup(): void {
+    if (this.cloudPushWarmupTimerId !== -1) {
+      clearTimeout(this.cloudPushWarmupTimerId);
+      this.cloudPushWarmupTimerId = -1;
+    }
+  }
+
   onPageShow(): void {
     if (this.disposed) { return; }
     if (this.foregroundLifecycleStarted && this.pageVisible) { return; }
@@ -7721,8 +7805,12 @@ export class AppCoordinator {
       this.clearCloudLinkRetry();
       this.resumeWebNavigation();
     }
-    this.refreshCloudPush(true);
-    this.pollLocalPushReceiver();
+    if (this.cloudPushWarmupDone) {
+      this.refreshCloudPush(true);
+      this.pollLocalPushReceiver();
+    } else {
+      this.scheduleCloudPushWarmup();
+    }
     // Foreground cadence: 20 s sticky heartbeat (snappy failover).
     this.proxyManager.setAppForeground(true);
     this.refreshProxyData();
@@ -7785,6 +7873,7 @@ export class AppCoordinator {
     if (this.foregroundLifecycleStarted && !this.pageVisible) { return; }
     this.foregroundLifecycleStarted = true;
     this.pageVisible = false;
+    this.cancelCloudPushWarmup();
     this.cancelBatchScan?.();
     this.cancelSmartScreening?.(true);
     if (this.updateCheckTimerId !== -1) {
@@ -7947,6 +8036,7 @@ export class AppCoordinator {
   dispose(): void {
     this.cancelBackgroundTail();
     if (this.disposed) { return; }
+    this.cancelCloudPushWarmup();
     if (this.notificationRetryTimer >= 0) { clearTimeout(this.notificationRetryTimer); }
     this.notificationRetryTimer = -1;
     this.conversationReplies.clear();
@@ -7957,6 +8047,10 @@ export class AppCoordinator {
     this.screeningToken = null;
     this.clearNotificationRouteRetry();
     this.clearCloudLinkRetry();
+    this.cachedDocumentStartFingerprintKey = '';
+    this.cachedDocumentStartRestoreScript = '';
+    this.documentStartScriptsCacheValid = false;
+    this.documentStartScripts = [];
     if (this.pushPresenceTimerId !== -1) {
       clearInterval(this.pushPresenceTimerId);
       this.pushPresenceTimerId = -1;

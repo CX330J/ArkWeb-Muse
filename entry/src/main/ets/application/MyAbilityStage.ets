@@ -19,6 +19,11 @@ import { appLogger } from '../core/logging/SafeLogger';
 import { WEB_CONNECTION_TIMEOUT_S, WEB_SOCKET_IDLE_TIMEOUT_S } from '../core/constants/AppConfig';
 import { STAGE_STARTED_AT_MS } from '../core/constants/StorageKeys';
 import { MihomoCore } from '../proxy/core/MihomoCore';
+import {
+  ProxySettingsSnapshot,
+  ProxySettingsStore,
+  shouldPreloadProxyCore
+} from '../proxy/core/ProxySettings';
 import { CoreLoadResult } from 'libmihomo.so';
 
 const TAG: string = 'ArkWebMuseStage';
@@ -84,6 +89,9 @@ export function resolveRenderProcessMode(deviceType: string): webview.RenderProc
  * reload) a no-op instead of a second engine boot.
  */
 let webEngineInitialized: boolean = false;
+/** Process-wide preload decision and failure latch; a bad dlopen is not retried by another stage. */
+let proxyPreloadDecisionStarted: boolean = false;
+let proxyPreloadAttempted: boolean = false;
 
 export default class MyAbilityStage extends AbilityStage {
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
@@ -109,9 +117,9 @@ export default class MyAbilityStage extends AbilityStage {
     } catch (err) {
       // Non-UI harnesses have no AppStorage; the coordinator falls back.
     }
-    // Set Mihomo's safe directory and start the native load before the
-    // asynchronous preference/vault initialization. loadAsync is single-flight.
-    this.preloadProxyCore();
+    // The preference store opens synchronously inside CoreServices.init().
+    // Start a cheap settings read in parallel with the HUKS work, then preload
+    // only if a persisted proxy route can use the native kernel.
     this.initializeCoreServices();
     this.disableAutomaticPreconnect();
     this.warmUpWebEngine();
@@ -131,16 +139,33 @@ export default class MyAbilityStage extends AbilityStage {
   /** Starts core services (prefs + HUKS vault); failures are non-fatal. */
   private initializeCoreServices(): void {
     try {
-      CoreServices.init(this.context).then((): void => {
-        // Idempotent single-flight fallback if early preload could not start
-        // or the core became unavailable while services initialized.
-        this.preloadProxyCore();
+      const initialization: Promise<void> = CoreServices.init(this.context);
+      this.tryPreloadConfiguredProxyCore();
+      initialization.then((): void => {
+        // Retry the settings check only if Preferences was not ready on the
+        // first pass. The decision itself is process-local and one-shot.
+        this.tryPreloadConfiguredProxyCore();
       }).catch((err: BusinessError) => {
         appLogger.errorObject(TAG, 'CoreServices.init failed: ' + err.message, err);
       });
     } catch (err) {
       appLogger.errorObject(TAG, 'CoreServices.init exception', err as Object);
     }
+  }
+
+  private tryPreloadConfiguredProxyCore(): void {
+    if (proxyPreloadDecisionStarted || !CoreServices.prefs.isReady()) { return; }
+    proxyPreloadDecisionStarted = true;
+    const settings: ProxySettingsStore = new ProxySettingsStore(CoreServices.prefs, CoreServices.logger);
+    settings.loadAll().then((snapshot: ProxySettingsSnapshot): void => {
+      if (shouldPreloadProxyCore(snapshot, false)) {
+        this.preloadProxyCore();
+      } else {
+        appLogger.info(TAG, 'corePreload skipped: no saved proxy route');
+      }
+    }).catch((err: Object): void => {
+      appLogger.errorObject(TAG, 'corePreload settings check failed', err);
+    });
   }
 
   /**
@@ -156,9 +181,10 @@ export default class MyAbilityStage extends AbilityStage {
    * before. Only numeric timing is logged — no paths, no secrets.
    */
   private preloadProxyCore(): void {
-    if (MihomoCore.isAvailable()) {
+    if (proxyPreloadAttempted || MihomoCore.isAvailable()) {
       return;
     }
+    proxyPreloadAttempted = true;
     try {
       const startMs: number = Date.now();
       MihomoCore.loadAsync(this.context.bundleCodeDir, this.context.filesDir)

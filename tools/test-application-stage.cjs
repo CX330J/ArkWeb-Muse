@@ -4,7 +4,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
 const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/application/MyAbilityStage.ets'), 'utf8');
-function fixture(failingCall = '', coreAvailable = true, deviceType = 'phone') {
+function fixture(failingCall = '', coreAvailable = true, deviceType = 'phone',
+  proxyConfigured = true, loadOk = true) {
   const calls = [], events = [], loadArgs = [];
   let resolveInit;
   let coreLoad = null, nativeLoads = 0, loadAsyncCalls = 0;
@@ -33,7 +34,17 @@ function fixture(failingCall = '', coreAvailable = true, deviceType = 'phone') {
       if (name.endsWith('/CoreServices')) return { CoreServices: { init: () => {
         events.push('core-services-init');
         return new Promise(resolve => { resolveInit = resolve; });
-      } } };
+      }, prefs: { isReady: () => true }, logger: { info() {}, warn() {} } } };
+      if (name.endsWith('/AppCoordinator')) return { AppCoordinator: { dispatchMemoryLevel() {} } };
+      if (name.endsWith('/ProxySettings')) return {
+        ProxySettingsStore: class {
+          loadAll() {
+            events.push('proxy-settings-read');
+            return Promise.resolve({ configured: proxyConfigured });
+          }
+        },
+        shouldPreloadProxyCore: snapshot => snapshot.configured
+      };
       if (name.endsWith('/SafeLogger')) return { appLogger: { info() {}, errorObject() {} } };
       if (name.endsWith('/AppConfig')) return { WEB_CONNECTION_TIMEOUT_S: 30, WEB_SOCKET_IDLE_TIMEOUT_S: 60 };
       if (name.endsWith('/StorageKeys')) return { STAGE_STARTED_AT_MS: 'stage' };
@@ -45,7 +56,7 @@ function fixture(failingCall = '', coreAvailable = true, deviceType = 'phone') {
           if (coreLoad) return coreLoad;
           events.push('core-load-start');
           nativeLoads++;
-          coreLoad = Promise.resolve({ ok: true });
+          coreLoad = Promise.resolve({ ok: loadOk });
           return coreLoad;
         }
       } };
@@ -100,16 +111,38 @@ console.log('Passed ' + checks + ' application stage checks.');
 async function verifyEarlyProxyCoreLoad() {
   const f = fixture('', false);
   new f.Stage().onCreate();
-  assert.deepEqual(f.events, ['core-load-start', 'core-services-init'],
-    'native preload begins before asynchronous CoreServices initialization');
+  assert.deepEqual(f.events, ['core-services-init', 'proxy-settings-read'],
+    'preferences are checked without waiting for HUKS initialization');
+  await Promise.resolve();
+  assert.equal(f.events[2], 'core-load-start',
+    'configured proxy preload begins while the CoreServices promise is still pending');
   assert.deepEqual(f.loadArgs[0], ['bundle-code-dir', 'safe-files-dir'],
     'the safe directory is supplied before native core loading');
   f.resolveInit();
   await Promise.resolve(); await Promise.resolve();
-  assert.equal(f.loadAsyncCalls(), 2, 'CoreServices completion retains the idempotent fallback call');
+  assert.equal(f.loadAsyncCalls(), 1, 'one configured preload is attempted per AbilityStage');
   assert.equal(f.nativeLoads(), 1, 'both calls join one native load');
   checks++;
-  console.log('PASS proxy core preload starts before CoreServices with a single-flight fallback');
+  console.log('PASS configured proxy core preload overlaps CoreServices without duplicate loads');
+  const skipped = fixture('', false, 'phone', false);
+  new skipped.Stage().onCreate();
+  skipped.resolveInit();
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(skipped.loadAsyncCalls(), 0, 'unconfigured installs do not dlopen Mihomo');
+  checks++;
+  console.log('PASS unconfigured installs skip the native proxy preload');
+  const failed = fixture('', false, 'phone', true, false);
+  new failed.Stage().onCreate();
+  await Promise.resolve();
+  failed.resolveInit();
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(failed.loadAsyncCalls(), 1, 'a failed dlopen is not retried by the stage completion callback');
+  new failed.Stage().onCreate();
+  failed.resolveInit();
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(failed.loadAsyncCalls(), 1, 'a second AbilityStage does not retry the process-cached failure');
+  checks++;
+  console.log('PASS a failed AbilityStage dlopen is cached for the stage lifetime');
   console.log('Passed ' + checks + ' application stage checks.');
 }
 verifyEarlyProxyCoreLoad().catch(error => { console.error(error.stack); process.exitCode = 1; });

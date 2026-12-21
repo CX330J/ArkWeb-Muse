@@ -172,6 +172,14 @@ export interface ProxySettingsSnapshot {
   autoSwitchGainMs: number;
 }
 
+/** Whether startup has a persisted route that can actually need the kernel. */
+export function shouldPreloadProxyCore(settings: ProxySettingsSnapshot,
+  hasSavedSubscription: boolean): boolean {
+  return hasSavedSubscription || settings.enabled || settings.mode !== ProxyMode.DIRECT ||
+    settings.chainAdvanced.enabled || settings.automation.enabled ||
+    settings.groupSelections.length > 0 || settings.pendingPreferredNode.length > 0;
+}
+
 /** Default chain config matching ProxyContracts defaults. */
 function defaultChainAdvanced(): ChainAdvancedConfig {
   return {

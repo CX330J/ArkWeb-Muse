@@ -873,18 +873,28 @@ export struct MuseWebHost {
     buildDefaultEnhancementScripts();
   private readonly deferredEnhancementScripts: Array<ScriptItem> =
     buildHostDeferredEnhancementScripts();
+  private cachedDocumentStartSource: Array<ScriptItem> | null = null;
+  private cachedDocumentStartLoadScripts: Array<ScriptItem> = [];
   private iconBoostDispatched: boolean = false;
 
   private documentStartScriptsForLoad(): Array<ScriptItem> {
     const source: Array<ScriptItem> = this.documentStartScripts.length > 0
       ? this.documentStartScripts : this.defaultEnhancementScripts;
+    if (this.cachedDocumentStartSource === source) {
+      return this.cachedDocumentStartLoadScripts;
+    }
     const result: Array<ScriptItem> = [];
     for (let i: number = 0; i < source.length; i++) {
       if (source[i].script !== ICON_BOOST_JS) {
         result.push(source[i]);
       }
     }
-    return result;
+    for (let i: number = 0; i < this.downloadScripts.length; i++) {
+      result.push(this.downloadScripts[i]);
+    }
+    this.cachedDocumentStartSource = source;
+    this.cachedDocumentStartLoadScripts = result;
+    return this.cachedDocumentStartLoadScripts;
   }
 
   private dispatchIconBoostAfterPaint(): void {
@@ -2479,7 +2489,7 @@ export struct MuseWebHost {
           // NEVER (the documented default): the web page owns its overscroll,
           // so HarmonyOS edge effects cannot double-apply during a fling.
           .overScrollMode(OverScrollMode.NEVER)
-          .runJavaScriptOnDocumentStart(this.documentStartScriptsForLoad().concat(this.downloadScripts))
+          .runJavaScriptOnDocumentStart(this.documentStartScriptsForLoad())
           // Iteration 24D (iter23b §2.1): the one-shot [MUSE_PERF] probe is
           // non-FCP telemetry, so it is injected after the document has
           // been parsed instead of on the critical pre-FCP path. Its
