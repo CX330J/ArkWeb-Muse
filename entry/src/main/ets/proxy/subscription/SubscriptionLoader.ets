@@ -28,6 +28,11 @@ import {
   RegionMatch
 } from '../../contracts/ProxyContracts';
 import { classifyNodeRegion } from '../filter/RegionDict';
+import {
+  isNativeOrResidentialTag,
+  parseIspTag,
+  parseMultiplier
+} from '../filter/FilterEngine';
 import { q } from '../config/ConfigBuilder';
 
 interface ProviderPayload {
@@ -1615,6 +1620,9 @@ function splitYamlList(lines: Array<string>, maxItems: number): Array<Array<stri
   for (let i = 0; i < lines.length; i++) {
     const line: string = lines[i];
     if (line.trim().length === 0) {
+      if (cur.length > 0) {
+        cur.push(line);
+      }
       continue;
     }
     const ind: number = indentOf(line);
@@ -1657,6 +1665,143 @@ function normalizeBlock(block: Array<string>): Array<string> {
     }
   }
   return out;
+}
+
+interface BlockScalarHeader {
+  style: string;
+  indent: number;
+  chomping: string;
+}
+
+interface BlockScalarValue {
+  value: string;
+  nextIndex: number;
+}
+
+interface ProxyNameNormalization {
+  lines: Array<string>;
+  name: string;
+  hasBlockScalarName: boolean;
+}
+
+/** Parse the YAML literal/folded header used by a proxy's name field. */
+function blockScalarHeader(value: string): BlockScalarHeader | null {
+  const match: RegExpMatchArray | null =
+    value.trim().match(/^([|>])(?:(?:([1-9])([+-]?))|(?:([+-])([1-9]?)))?$/);
+  if (match === null) {
+    return null;
+  }
+  const indentText: string = match[2] !== undefined ? match[2]
+    : (match[5] !== undefined ? match[5] : '');
+  const chomping: string = match[3] !== undefined && match[3].length > 0
+    ? match[3] : (match[4] !== undefined ? match[4] : '');
+  return {
+    style: match[1],
+    indent: indentText.length > 0 ? parseInt(indentText, 10) : 0,
+    chomping: chomping
+  };
+}
+
+/**
+ * Read a block scalar from a normalized proxy block. Blank lines remain in
+ * `splitYamlList` so YAML's literal/folded line breaks and chomping survive.
+ */
+function readProxyNameBlockScalar(
+  lines: Array<string>,
+  startIndex: number,
+  keyIndent: number,
+  header: BlockScalarHeader
+): BlockScalarValue {
+  let contentIndent: number = header.indent > 0 ? keyIndent + header.indent : -1;
+  if (contentIndent < 0) {
+    for (let i = startIndex; i < lines.length; i++) {
+      const line: string = lines[i];
+      if (line.trim().length === 0) {
+        continue;
+      }
+      const indent: number = indentOf(line);
+      if (indent <= keyIndent) {
+        break;
+      }
+      contentIndent = indent;
+      break;
+    }
+  }
+  if (contentIndent < 0) {
+    return { value: '', nextIndex: startIndex };
+  }
+
+  const content: Array<string> = [];
+  let nextIndex: number = startIndex;
+  for (let i = startIndex; i < lines.length; i++) {
+    const line: string = lines[i];
+    if (line.trim().length === 0) {
+      content.push('');
+      nextIndex = i + 1;
+      continue;
+    }
+    if (indentOf(line) < contentIndent) {
+      break;
+    }
+    content.push(line.substring(contentIndent));
+    nextIndex = i + 1;
+  }
+  if (content.length === 0) {
+    return { value: '', nextIndex: startIndex };
+  }
+
+  let value: string = '';
+  if (header.style === '|') {
+    value = content.join('\n') + '\n';
+  } else {
+    for (let i = 0; i < content.length; i++) {
+      value += content[i];
+      if (i + 1 < content.length) {
+        const current: string = content[i];
+        const next: string = content[i + 1];
+        const moreIndented: boolean = current.startsWith(' ') || next.startsWith(' ');
+        value += current.length === 0 || next.length === 0 || moreIndented ? '\n' : ' ';
+      }
+    }
+    value += '\n';
+  }
+  if (header.chomping === '-') {
+    value = value.replace(/\n+$/, '');
+  } else if (header.chomping !== '+') {
+    value = value.replace(/\n+$/, '\n');
+  }
+  return { value: value, nextIndex: nextIndex };
+}
+
+/**
+ * Replace a proxy's block-scalar name with an equivalent quoted scalar. This
+ * gives the UI a real node name and keeps generated/renamed proxy YAML valid.
+ */
+function normalizeProxyNameBlockScalar(lines: Array<string>): ProxyNameNormalization {
+  const normalized: Array<string> = [];
+  let name: string = '';
+  let hasBlockScalarName: boolean = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line: string = lines[i];
+    const value: string = fieldOf(line, 'name');
+    const header: BlockScalarHeader | null = blockScalarHeader(value);
+    if (!hasBlockScalarName && header !== null) {
+      const trimmed: string = line.trimStart();
+      const item: boolean = trimmed.startsWith('- ');
+      const keyIndent: number = indentOf(line) + (item ? 2 : 0);
+      const scalar: BlockScalarValue =
+        readProxyNameBlockScalar(lines, i + 1, keyIndent, header);
+      const prefix: string = line.substring(0, indentOf(line)) +
+        (item ? '- name: ' : 'name: ');
+      normalized.push(prefix + q(scalar.value));
+      name = scalar.value;
+      hasBlockScalarName = true;
+      i = scalar.nextIndex - 1;
+      continue;
+    }
+    normalized.push(line);
+  }
+  return { lines: normalized, name: name, hasBlockScalarName: hasBlockScalarName };
 }
 
 /**
@@ -2018,8 +2163,10 @@ export class SubscriptionLoader {
       // into a block item first so the field extraction / line preservation
       // below works identically for both YAML shapes.
       const flowBlock: Array<string> | null = flowMappingToBlock(blocks[i][0]);
-      const norm: Array<string> = normalizeBlock(flowBlock !== null ? flowBlock : blocks[i]);
-      let name: string = fieldOf(norm[0], 'name');
+      const normalized: Array<string> = normalizeBlock(flowBlock !== null ? flowBlock : blocks[i]);
+      const named: ProxyNameNormalization = normalizeProxyNameBlockScalar(normalized);
+      const norm: Array<string> = named.lines;
+      let name: string = named.hasBlockScalarName ? named.name : fieldOf(norm[0], 'name');
       let type: string = fieldOf(norm[0], 'type');
       let server: string = fieldOf(norm[0], 'server');
       let port: string = fieldOf(norm[0], 'port');
@@ -2028,7 +2175,7 @@ export class SubscriptionLoader {
         if (indentOf(ln) !== 2) {
           continue;
         }
-        if (name.length === 0) {
+        if (name.length === 0 && !named.hasBlockScalarName) {
           const nm: string = fieldOf(ln, 'name');
           if (nm.length > 0) {
             name = nm;
@@ -2089,11 +2236,19 @@ export class SubscriptionLoader {
         regionCode: region.code,
         regionLabel: region.label,
         regionTier: region.tier,
-        isNativeTag: false,
+        isNativeTag: isNativeOrResidentialTag(name),
         // Freshly parsed, never probed = 未测速 (-1), NOT timeout (0).
         delayMs: -1,
         alive: false
       };
+      const multiplier: number | undefined = parseMultiplier(name);
+      if (multiplier !== undefined) {
+        node.multiplier = multiplier;
+      }
+      const ispTag: string | undefined = parseIspTag(name);
+      if (ispTag !== undefined) {
+        node.ispTag = ispTag;
+      }
       nodes.push(node);
     }
     return nodes;

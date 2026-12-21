@@ -101,6 +101,10 @@ const fields = 'type: trojan, server: 203.0.113.10, port: 443, password: fixture
 const inline = (name, tail = fields) => `proxies:\n  - {name: ${name}, ${tail}}\n`;
 const block = (name, password = 'fixture-only') =>
   `proxies:\n  - name: ${name}\n    type: trojan\n    server: 203.0.113.10\n    port: 443\n    password: ${password}\n`;
+const blockScalarName = (header, content) => {
+  const body = content.split('\n').map(line => line.length === 0 ? '' : `      ${line}`).join('\n');
+  return `proxies:\n  - name: ${header}\n${body}\n    type: trojan\n    server: 203.0.113.10\n    port: 443\n    password: fixture-only\n`;
+};
 const escapedName = 'Synthetic "A, B" \\ tail';
 const wsRaw = inline('Synthetic WS',
   'type: vless, server: 203.0.113.10, port: 443, uuid: "00000000-0000-4000-8000-000000000000", tls: true, network: ws, ws-opts: {path: /synthetic, headers: {Host: edge.invalid}}');
@@ -113,6 +117,12 @@ const positives = [
   ['single-quoted-comma', inline("'Synthetic, B'")],
   ['quoted-colon-comma-value', inline('Synthetic Value', fields.replace('fixture-only', '"fixture:a,b"'))],
   ['block-comma-name', block('"Synthetic, A"')],
+  ['literal-block-scalar-name', blockScalarName('|-', 'Synthetic Literal\nName')],
+  ['folded-block-scalar-name', blockScalarName('>-', 'Synthetic Folded\nName')],
+  ['blank-literal-block-scalar-name', blockScalarName('|-', 'Synthetic Blank\n\nName')],
+  ['indented-block-scalar-name', blockScalarName('|2-', 'Synthetic Indented Name')],
+  ['clipped-block-scalar-name', blockScalarName('|+', 'Synthetic Clipped Name')],
+  ['node-name-tag-metadata', block('🇺🇸 电信 2x Residential')],
   ['double-escaped-name-comma', inline(JSON.stringify(escapedName))],
   ['double-escaped-name-control', inline(JSON.stringify('Synthetic "A" \\ tail'))],
   ['single-doubled-name-comma', inline("'Synthetic O''Brien, C'")],
@@ -149,7 +159,6 @@ const invalids = [
 const boundaries = [
   ['inline-trailing-comment', inline('Synthetic Comment').trimEnd() + ' # synthetic\n', 'unsupported-flow'],
   ['multiline-flow', 'proxies:\n  - {name: Synthetic Multiline,\n     type: trojan, server: 203.0.113.10,\n     port: 443, password: fixture-only}\n', 'unsupported-flow'],
-  ['block-scalar-name-boundary', block('|-').replace('    type:', '      Synthetic Block Scalar\n    type:'), 'block-scalar'],
   ['block-scalar-blank-boundary', block('Synthetic Block Blank', '|-\n      fixture-one\n\n      fixture-two'), 'block-scalar'],
   ['block-scalar-keywords-boundary', block('Synthetic Block Keywords', '|-\n      fixture-start\n      name: scalar-data\n      ech-opts: scalar-data'), 'block-scalar']
 ];
@@ -292,6 +301,12 @@ async function main() {
       ]
     });
   }
+  const taggedNode = cases.find(test => test.id === 'node-name-tag-metadata')?.parsed[0];
+  checks.push({
+    id: 'node-name-tag-metadata-enriched',
+    pass: taggedNode !== undefined && taggedNode.regionCode === 'US' &&
+      taggedNode.multiplier === 2 && taggedNode.ispTag === '电信' && taggedNode.isNativeTag
+  });
   checks.push({
     id: 'legacy-cache-recovery',
     pass: cached === null && recoveryOutput === fresh.output && modelIsSafe(byValidation.get('legacy-cache-recovery')),
