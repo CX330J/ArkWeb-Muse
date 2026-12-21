@@ -166,9 +166,7 @@ import {
   claimPostGatePrewarmEpoch,
   buildAcceptLanguageHeaders,
   buildNotifyBridgePermission,
-  buildProxyGateBlockedResponse,
   configureControllerPerformance,
-  continueResourceRequest,
   formatPerfLog,
   initialStartupLoadState,
   isControllerCallable,
@@ -2663,20 +2661,6 @@ export struct MuseWebHost {
               // marker only — the error payload may embed the failing URL.
               appLogger.warn(TAG, 'onLoadIntercept failed; blocking navigation');
               return true;
-            }
-          })
-          .onInterceptRequest((event: OnInterceptRequestEvent): WebResourceResponse => {
-            if ((this.proxyGateReady && WebEgressGate.isOpen()) || WebEgressGate.isWaitingForRoute()) {
-              return continueResourceRequest();
-            }
-            try {
-              const requestUrl: string = event.request.getRequestUrl();
-              if (shouldBlockUrlForProxyGate(requestUrl, false)) {
-                return buildProxyGateBlockedResponse();
-              }
-              return continueResourceRequest();
-            } catch (err) {
-              return buildProxyGateBlockedResponse();
             }
           })
           .onProgressChange((event: OnProgressChangeEvent) => {

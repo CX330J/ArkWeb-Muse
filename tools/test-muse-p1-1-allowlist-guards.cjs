@@ -211,13 +211,12 @@ test('P1-1 coordinator revalidates pending gate state and attach replays before 
 function hostFixture() {
   const state = { open: true, waiting: false, now: 5000 }, loads = [], dispatches = [], requests = [];
   const Host = harness(hostSource, ['safeLoadUrl', 'navigateNotificationTarget', 'handleSchemeDecision',
-    'recentUserGesture', 'onWebTouch'], ['onLoadIntercept', 'onInterceptRequest', 'onTouch'], {
+    'recentUserGesture', 'onWebTouch'], ['onLoadIntercept', 'onTouch'], {
     ...config, ...router, ...frame, ...models, shouldBlockUrlForProxyGate,
     WebEgressGate: { isOpen: () => state.open, isWaitingForRoute: () => state.waiting, generation: () => 1 },
     Date: { now: () => state.now }, appLogger: { info: noop, warn: noop }, TAG: 'fixture',
     buildAcceptLanguageHeaders: () => [],
     dispatchExternalScheme: (_ctx, decision) => dispatches.push(decision),
-    buildProxyGateBlockedResponse: () => 'blocked', continueResourceRequest: () => 'continue'
   });
   const value = new Host();
   Object.assign(value, { disposed: false, proxyGateReady: true, lastUserGestureMs: 0,
@@ -229,7 +228,6 @@ function hostFixture() {
   return { value, state, loads, dispatches, requests };
 }
 const requestEvent = (url, main = true) => ({ data: { getRequestUrl: () => url, isMainFrame: () => main } });
-const resourceEvent = url => ({ request: { getRequestUrl: () => url } });
 test('P1-1 host native and notification navigation reject all unsafe targets before side effects', () => {
   for (const firstLoad of [true, false]) {
     const f = hostFixture();
@@ -284,28 +282,25 @@ test('P2-4 only native touch Down/Up refresh authorization, never Move/Cancel', 
     f.value.onTouch({ type: kind, touches: [] }); assert.equal(f.value.lastUserGestureMs, 0);
   }
 });
-test('P2-5 stale ready snapshot cannot allow main/subframe navigations or subresources', () => {
+test('P2-5 stale ready snapshot blocks every top-level navigation before side effects', () => {
+  assert.doesNotMatch(hostSource, /\.onInterceptRequest\s*\(/,
+    'MuseWebHost no longer round-trips subresources through the UI thread');
   const f = hostFixture(); f.state.open = false;
   for (const url of ['https://muse.ai/chat/123', 'https://cdn.example.test/a.js', 'HTTP://muse.ai/x']) {
     for (const main of [true, false]) assert.equal(f.value.onLoadIntercept(requestEvent(url, main)), true);
-    assert.equal(f.value.onInterceptRequest(resourceEvent(url)), 'blocked');
   }
   assert.equal(f.requests.length, 0);
   assert.equal(f.value.onLoadIntercept({ data: { getRequestUrl() { throw Error('fixture'); } } }), true);
-  assert.equal(f.value.onInterceptRequest({ request: { getRequestUrl() { throw Error('fixture'); } } }), 'blocked');
 });
-test('P2-5 live open gate passes traffic; waiting handoff preserves protected subresource queue', () => {
+test('P2-5 live open gate permits top-level Muse navigation while closed gate fails closed', () => {
   const f = hostFixture(), url = 'https://muse.ai/chat/123';
   assert.equal(f.value.onLoadIntercept(requestEvent(url)), false);
-  assert.equal(f.value.onInterceptRequest(resourceEvent(url)), 'continue');
   f.value.proxyGateReady = false;
   assert.equal(f.value.onLoadIntercept(requestEvent(url)), true);
-  assert.equal(f.value.onInterceptRequest(resourceEvent(url)), 'blocked');
   f.state.open = false; f.state.waiting = true;
   assert.equal(f.value.onLoadIntercept(requestEvent(url)), true);
-  assert.equal(f.value.onInterceptRequest(resourceEvent(url)), 'continue');
   f.state.waiting = false;
-  assert.equal(f.value.onInterceptRequest(resourceEvent(url)), 'blocked');
-  assert.equal(f.value.onInterceptRequest(resourceEvent('resource://rawfile/web_error.html')), 'continue');
+  f.value.proxyGateReady = true;
+  assert.equal(f.value.onLoadIntercept(requestEvent('resource://rawfile/web_error.html')), true);
 });
 console.log('OK ' + count + ' Muse allowlist/gesture/live-gate regression checks; ' + rejected.length + ' hostile URL cases');
