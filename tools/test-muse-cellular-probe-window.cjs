@@ -16,14 +16,14 @@ function exportedNumber(name) {
 assert.equal(exportedNumber('STARTUP_TOTAL_BUDGET_MS'), 18000,
   'cold startup reserves separate windows for a slow probe and an independent proof');
 assert.equal(exportedNumber('COLD_BOOT_VERIFY_RETRY_BUDGET_MS'), 18000,
-  'the one bounded retry can contain a full slow 2-hop probe and route proof');
+  'the total cold-boot verification budget has a fixed upper bound');
 assert.match(source, /const STARTUP_PROBE_TIMEOUT_MS: number = 8500;/,
   'a slow cellular 2-hop response must not be cut off at 3.5 s');
 
-const retryStart = source.indexOf('this.bootVerificationDeadlineAt = Date.now() + COLD_BOOT_VERIFY_RETRY_BUDGET_MS;');
-const retryRace = source.indexOf('boot.firstWaveSize, COLD_BOOT_VERIFY_RETRY_BUDGET_MS, rememberedRaceNode);');
-assert.ok(retryStart >= 0 && retryRace > retryStart,
-  'retry installs a fresh absolute deadline before starting its bounded race');
+const retryBudget = source.indexOf('const retryRemainingMs: number = Math.min(COLD_BOOT_VERIFY_RETRY_BUDGET_MS,');
+const retryRace = source.indexOf('boot.firstWaveSize, retryRemainingMs, rememberedRaceNode);');
+assert.ok(retryBudget >= 0 && retryRace > retryBudget,
+  'retry uses the remaining original deadline instead of installing another full window');
 assert.match(source, /while \(!verified && current\(\) && shouldRetryColdBootVerification/,
   'the expired first-attempt deadline cannot suppress the single bounded retry');
 assert.match(source, /const STARTUP_FALLBACK_RESERVE_MS: number = 500;/,

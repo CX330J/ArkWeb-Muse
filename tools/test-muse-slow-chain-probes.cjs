@@ -132,8 +132,8 @@ process.on('beforeExit', () => {
     f.m.snapshot.verifiedExitReady = false;
     if (initial) {
       delete f.m.verifyAndSelectInitialExit;
-      // Reproduce a remembered proof that consumed the previous boot window.
-      f.m.bootVerificationDeadlineAt = now + 1;
+      // Preserve a fresh boot's shared absolute deadline across the race.
+      f.m.bootVerificationDeadlineAt = now + 18000;
     }
     const started = now;
     const run = initial ? f.m.verifyAndSelectInitialExit(f.m.lifecycleGeneration) :
@@ -238,10 +238,11 @@ process.on('beforeExit', () => {
     assert.equal(await complete(f.m.tryHandoffPlan(
       { targetGroup: GROUP_FALLBACK, candidates: f.names }, f.names[0], f.m.lifecycleGeneration)), true);
     assert.equal(now - started, 900);
-    assert.equal(f.requests.length, 0, 'a fast cross-bearer website proof finishes before speculative traffic starts');
+    assert.ok(f.requests.length > 0, 'the bounded reserve race starts while the primary proof is pending');
+    assert.equal(f.active(), 0, 'a successful primary cancels every outstanding reserve request');
     assert.deepEqual(f.writes, [f.names[0]]);
   }
-  console.log('PASS a fast cross-bearer proof owns the radio before the delayed reserve');
+console.log('PASS a successful cross-bearer proof cancels the bounded reserve readers');
   {
     const reserveDelays = Array(8).fill(8500);
     reserveDelays[1] = 1600;
@@ -272,7 +273,7 @@ process.on('beforeExit', () => {
     const started = now;
     assert.equal(await complete(f.m.tryHandoffPlan(
       { targetGroup: GROUP_FALLBACK, candidates: f.names }, f.names[0], f.m.lifecycleGeneration)), true);
-    assert.equal(now - started, 3350, 'a fresh reserve cancels the stale primary without waiting 8.5 s');
+    assert.equal(now - started, 2700, 'the 250 ms reserve starts promptly and beats the stalled primary');
     assert.equal(cancelledHead, 1);
     assert.equal(headCount, 2, 'the reserve still needs an independent website proof');
     assert.equal(f.requests.length, 3, 'cross-bearer fallback is limited to three read-only probes');

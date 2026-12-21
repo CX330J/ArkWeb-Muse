@@ -738,11 +738,9 @@ export const COLD_BOOT_VERIFY_MAX_RETRIES: number = 1;
 /** Short backoff before the single cold-boot re-probe (ms). */
 export const COLD_BOOT_VERIFY_RETRY_BACKOFF_MS: number = 250;
 /**
- * Wall-clock cap for the single retry race (ms). A retry gets a fresh absolute
- * deadline rather than inheriting the initial attempt's remaining time. The
- * 18 s cap reserves room for an 8.5 s cellular probe and a separate complete
- * web route proof. Backoff + retry adds at most 18250 ms past the first race.
- * A healthy boot succeeds on its first attempt without a retry delay.
+ * Maximum wall-clock budget for cold verification, including its one retry.
+ * The retry shares the first attempt's absolute deadline so repeated failures
+ * cannot stack another full cellular probe and web-proof window onto startup.
  */
 export const COLD_BOOT_VERIFY_RETRY_BUDGET_MS: number = 18000;
 /** On-disk filename of the live kernel config (controller secret inside). */
@@ -7258,7 +7256,9 @@ export class ProxyManagerImpl implements IProxyManager {
       (!this.watcherStarted || this.networkObservationSettled);
     if (!current()) { return false; }
     const previousDeadline: number = this.bootVerificationDeadlineAt;
-    this.bootVerificationDeadlineAt = Date.now() + STARTUP_TOTAL_BUDGET_MS;
+    if (previousDeadline <= 0) {
+      this.bootVerificationDeadlineAt = Date.now() + STARTUP_TOTAL_BUDGET_MS;
+    }
     try {
       // Defaults come from `fastBootRaceConfig(true)` (the same pure contract
       // pinned by ProxyGatePolicy.test.ets).
@@ -7302,17 +7302,19 @@ export class ProxyManagerImpl implements IProxyManager {
           attempt.toString() + '/' + COLD_BOOT_VERIFY_MAX_RETRIES.toString());
         await ProxyManagerImpl.sleep(COLD_BOOT_VERIFY_RETRY_BACKOFF_MS);
         if (!current()) { return false; }
-        // The first race owns the startup deadline. Give the one permitted
-        // retry a fresh full window; otherwise runAutoSelectInternal() clamps
-        // its full budget to a few hundred ms left on the original deadline.
-        this.bootVerificationDeadlineAt = Date.now() + COLD_BOOT_VERIFY_RETRY_BUDGET_MS;
-        // The retry re-fetches the live groups (`buildAutoSelectPlan`) and races
-        // them again inside a bounded wall-clock cap that still fits a FULL
-        // 2-hop probe and independent proof (backoff + retry <= 18.25 s).
+        // Keep the original absolute startup deadline. A retry is useful only
+        // while enough time remains for a candidate comparison and route proof.
+        const retryRemainingMs: number = Math.min(COLD_BOOT_VERIFY_RETRY_BUDGET_MS,
+          this.bootVerificationDeadlineAt - Date.now());
+        if (retryRemainingMs <= STARTUP_ROUTE_PROOF_RESERVE_MS + STARTUP_FALLBACK_RESERVE_MS) {
+          break;
+        }
+        // The retry re-fetches live groups and can use only the time left in
+        // this boot's original budget; it never extends a slow cellular start.
         const boot: FastBootRaceConfig = fastBootRaceConfig(true, this.mode === ProxyMode.CHAINED);
         verified = await this.runAutoSelectInternal(true, generation, boot.concurrency,
           boot.probeTimeoutMs, boot.targetSuccesses, boot.graceAfterFirstMs,
-          boot.firstWaveSize, COLD_BOOT_VERIFY_RETRY_BUDGET_MS, rememberedRaceNode);
+          boot.firstWaveSize, retryRemainingMs, rememberedRaceNode);
       }
       // Both the initial attempt and the single bounded retry failed: the
       // caller keeps `verifiedExitReady = false` and publishes ERROR — the gate
