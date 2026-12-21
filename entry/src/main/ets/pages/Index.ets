@@ -19,7 +19,6 @@ import {
   OAuthSheetHost,
   SubscriptionSheetHost
 } from '../app/ShellPanels';
-import { MUSE_SDK_TOKENS_URL } from '../core/constants/AppConfig';
 import {
   DEEP_LINK_URL, INSET_BOTTOM_VP, INSET_TOP_VP, IS_DARK_MODE,
   NOTIFICATION_OPEN_TICK, SCREEN_HEIGHT_VP, SCREEN_WIDTH_VP
@@ -90,7 +89,6 @@ struct Index {
   @State private fpVisible: boolean = false;
   @State private fpProfileId: string = '';
   @State private subVisible: boolean = false;
-  @State private sdkTokensVisible: boolean = false;
   @State private overlayOpen: boolean = false;
   @State private closeOverlayTick: number = 0;
   @State private navTick: number = 0;
@@ -104,7 +102,6 @@ struct Index {
    */
   private readonly coordinator: AppCoordinator = AppCoordinator.acquireShared();
   private unsubscribe: (() => void) | null = null;
-  private sdkTokenController: webview.WebviewController = new webview.WebviewController();
   /**
    * Last web mount key seen in the pushed snapshot. When it changes the keyed
    * <Web> is remounted for a different account/fingerprint, so every overlay
@@ -183,7 +180,6 @@ struct Index {
   }
 
   onBackPress(): boolean {
-    if (this.sdkTokensVisible) { this.sdkTokensVisible = false; return true; }
     if (this.fpVisible) { this.fpVisible = false; return true; }
     if (this.subVisible) { this.subVisible = false; return true; }
     // P2-UI-12: close the TOPMOST modal first. The hub sheet/panel sits above
@@ -212,7 +208,7 @@ struct Index {
 
   private hubSheetSize(): SheetSize {
     if (!this.hubVisible && !this.hubDismissPending) { return SheetSize.MEDIUM; }
-    return this.hubKeyboardHeight > 0 && !this.fpVisible && !this.subVisible && !this.sdkTokensVisible ? SheetSize.LARGE : this.restingHubSize;
+    return this.hubKeyboardHeight > 0 && !this.fpVisible && !this.subVisible ? SheetSize.LARGE : this.restingHubSize;
   }
 
   private rememberHubSize(heightPx: number): void {
@@ -225,7 +221,7 @@ struct Index {
   }
 
   private hubKeyboardInset(): number {
-    if ((!this.hubVisible && !this.hubDismissPending) || this.fpVisible || this.subVisible || this.sdkTokensVisible || !Number.isFinite(this.hubKeyboardHeight)) { return 0; }
+    if ((!this.hubVisible && !this.hubDismissPending) || this.fpVisible || this.subVisible || !Number.isFinite(this.hubKeyboardHeight)) { return 0; }
     return Math.max(0, Math.min(this.hubKeyboardHeight, this.screenHeightVp - 240));
   }
 
@@ -276,9 +272,6 @@ struct Index {
   }
 
   private onNotificationOpen(): void {
-    if (this.sdkTokensVisible) {
-      this.sdkTokensVisible = false;
-    }
     if (this.hubVisible) { this.beginHubDismiss(); }
     if (this.fpVisible) {
       this.fpVisible = false;
@@ -314,9 +307,6 @@ struct Index {
   private onUiChanged(): void {
     if (this.ui.webMountKey !== this.lastWebMountKey) {
       this.lastWebMountKey = this.ui.webMountKey;
-      if (this.sdkTokensVisible) {
-        this.sdkTokensVisible = false;
-      }
       if (this.overlayOpen) {
         this.closeOverlayTick = this.closeOverlayTick + 1;
         this.overlayOpen = false;
@@ -444,12 +434,6 @@ struct Index {
       currentTab: $hubTab,
       onNavCommand: (command: WebNavCommand): void => { this.sendNav(command); },
       onClose: (): void => { this.beginHubDismiss(); },
-      onOpenSdkTokenPage: (): void => {
-        if (!this.sdkTokensVisible && !this.ui.activeProfile.isIncognito) {
-          this.sdkTokenController = new webview.WebviewController();
-          this.sdkTokensVisible = true;
-        }
-      },
       onEditFingerprint: (profileId: string): void => {
         this.fpProfileId = profileId;
         this.fpVisible = true;
@@ -497,22 +481,6 @@ struct Index {
     SubscriptionSheetHost({
       coordinator: this.coordinator,
       onClose: (): void => { this.subVisible = false; }
-    })
-  }
-
-  @Builder
-  private sdkTokenSheetBuilder() {
-    OAuthSheetHost({
-      fingerprint: this.ui.activeProfile.fingerprint,
-      isDark: this.isDark,
-      popupUrl: MUSE_SDK_TOKENS_URL,
-      stayInApp: true,
-      loadUrlOnAttach: true,
-      popupController: this.sdkTokenController,
-      acceptLanguage: this.ui.activeProfile.fingerprint.acceptLanguage,
-      documentStartScripts: this.ui.documentStartScripts,
-      proxyGateReady: this.ui.proxyGateReady,
-      onClose: (): void => { this.sdkTokensVisible = false; }
     })
   }
 
@@ -683,17 +651,6 @@ struct Index {
           onDisappear: (): void => { this.subVisible = false; }
         })
 
-      Stack() {}
-        .width(1).height(1).opacity(0)
-        .bindSheet($$this.sdkTokensVisible, this.sdkTokenSheetBuilder, {
-          detents: [SheetSize.LARGE, SheetSize.MEDIUM],
-          preferType: SheetType.BOTTOM,
-          scrollSizeMode: ScrollSizeMode.CONTINUOUS,
-          dragBar: true,
-          showClose: false,
-          backgroundColor: this.palette().bgPage,
-          onDisappear: (): void => { this.sdkTokensVisible = false; }
-        })
     }
     .width('100%')
     .height('100%')

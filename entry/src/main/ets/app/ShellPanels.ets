@@ -65,7 +65,6 @@ export struct AccountTabHost {
   };
   onCloseHub: () => void = (): void => {
   };
-  onOpenSdkTokenPage: () => void = (): void => {};
 
   @Builder
   private renderNotificationSettings() {
@@ -81,8 +80,7 @@ export struct AccountTabHost {
         CloudPushPanel({
           profileId: this.ui.activeProfile.id,
           isDark: this.isDark,
-          coordinator: this.coordinator,
-          onOpenSdkTokenPage: (): void => { this.onOpenSdkTokenPage(); }
+          coordinator: this.coordinator
         })
       }
       .width('100%')
@@ -367,7 +365,6 @@ export struct ControlHubModalHost {
   };
   onManageSubscriptions: () => void = (): void => {
   };
-  onOpenSdkTokenPage: () => void = (): void => {};
 
   @State private ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
   @State private accountsUi: AppUiSnapshot = this.ui;
@@ -426,8 +423,7 @@ export struct ControlHubModalHost {
       },
       onCloseHub: (): void => {
         this.onClose();
-      },
-      onOpenSdkTokenPage: (): void => { this.onOpenSdkTokenPage(); }
+      }
     })
   }
 
