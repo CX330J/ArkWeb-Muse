@@ -45,11 +45,12 @@ async function boundedFreshProbe(name: string, url: string, remainingMs: number,
   } finally { clearTimeout(timer); }
 }
 
-/** Three independent same-URL pairs; fallback starts a new comparison cohort. */
+/** Fresh same-URL pairs; fallback starts a new comparison cohort. */
 export async function confirmFreshUpgrade(active: string, candidate: string, urls: Array<string>,
   configuredMinGainMs: number, networkEpoch: number, deadlineAt: number,
   probe: (name: string, url: string, remainingMs: number) => Promise<number>,
-  current: () => boolean): Promise<FreshUpgradeConfirmation | null> {
+  current: () => boolean, requiredConfirmations: number = 2): Promise<FreshUpgradeConfirmation | null> {
+  const required: number = Math.max(1, Math.min(3, Math.floor(requiredConfirmations)));
   const fallbackReserve: number = urls.length > 1 ? Math.min(2000, (deadlineAt - Date.now()) * 0.4) : 0;
   for (const url of urls) {
     const phaseEnd: number = url === urls[urls.length - 1] ? deadlineAt : deadlineAt - fallbackReserve;
@@ -69,10 +70,10 @@ export async function confirmFreshUpgrade(active: string, candidate: string, url
         candidateSamples.push(pair[1]);
         if (autoSwitchGainEligible(pair[0], pair[1], configuredMinGainMs)) { gains++; }
       }
-      if (activeSamples.length >= 2 && gains >= 2) { break; }
-      if (activeSamples.length + (2 - round) < 2) { break; }
+      if (activeSamples.length >= required && gains >= required) { break; }
+      if (activeSamples.length + (2 - round) < required) { break; }
     }
-    if (activeSamples.length >= 2) {
+    if (activeSamples.length >= required) {
       const result: FreshUpgradeConfirmation = {
         activeMedianMs: freshMedian(activeSamples), candidateMedianMs: freshMedian(candidateSamples),
         successes: activeSamples.length, gainConfirmations: gains, url: url,

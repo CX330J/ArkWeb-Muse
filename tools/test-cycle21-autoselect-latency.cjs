@@ -409,7 +409,22 @@ async function fixture(delays, active, chained = false) {
     pending.resolve(40);
     await patrol;
     assert.deepEqual(writes, ['SG']);
-    assert.equal(m.snapshot.activeDelayMs, 120);
+    assert.equal(m.snapshot.activeDelayMs, 0, 'the web proof is not reported as controller RTT');
+  });
+  await test('manual node switch proves the route once and refreshes latency asynchronously', async () => {
+    for (const chained of [false, true]) {
+      const { m, probes, writes } = await fixture({ JP: 450, US: 60 }, 'JP', chained);
+      let refreshes = 0;
+      m.scheduleManualSelectionLatencyRefresh = () => { refreshes++; };
+      const targetGroup = chained ? GROUP_FALLBACK : m.snapshot.activeGroup;
+      const target = chained ? chain('US') : 'US';
+      const started = now;
+      assert.equal(await m.selectNode(targetGroup, target), true);
+      assert.equal(now - started, 10, 'the route proof is the only awaited network check');
+      assert.equal(probes.length, 0, 'manual switch does not serialize controller latency probes');
+      assert.deepEqual(writes, [target]);
+      assert.equal(refreshes, 1, 'latency is refreshed after the verified route is active');
+    }
   });
   await test('fast verified node beyond regional cap is rechecked alongside the incumbent', async () => {
     const delays = { 'JP active': 410 };
@@ -534,10 +549,10 @@ async function fixture(delays, active, chained = false) {
   });
   await test('final patrol recheck rejects a candidate that became slower', async () => {
     let reads = 0;
-    const { m, writes } = await fixture({ JP: 300, US: () => ++reads >= 5 ? 590 : 60 }, 'JP');
+    const { m, writes } = await fixture({ JP: 300, US: () => ++reads >= 2 ? 590 : 60 }, 'JP');
     now += 180000;
     await m.stickyTick();
-    assert.ok(reads >= 3);
+    assert.ok(reads >= 2);
     assert.ok(writes.length <= 1);
     assert.ok(m.getMeasuredDelays().get('US') > 0);
     assert.equal(upgradeAllowed(200, 190, 900, 180, false), false);

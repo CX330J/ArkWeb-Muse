@@ -294,12 +294,12 @@ console.log('PASS a successful cross-bearer proof cancels the bounded reserve re
     const started = now;
     assert.equal(await complete(f.m.stickySwitch(f.names[1], f.m.tierForName(f.names[1]),
       'pool-replenish')), true);
-    assert.equal(now - started, 18300);
-    assert.equal(budgets.length, 4);
+    assert.equal(now - started, 12200);
+    assert.equal(budgets.length, 2);
     assert.ok(budgets.every(budget => budget === 8500));
     assert.deepEqual(f.writes, [f.names[1]]);
   }
-  console.log('PASS paired sticky confirmation and its independent route proof each cover the slow dial');
+console.log('PASS one fresh paired confirmation and the independent route proof each cover the slow dial');
   {
     const f = await fixture(2);
     f.m.snapshot.verifiedExitReady = false;

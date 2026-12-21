@@ -654,6 +654,7 @@ const MANUAL_PROBE_CONCURRENCY: number = 8;
  * dial budget because unified delay excludes most of the handshake time.
  */
 const MANUAL_PROBE_TIMEOUT_MS: number = 1200;
+const MANUAL_SWITCH_LATENCY_REFRESH_DELAY_MS: number = 650;
 const MANUAL_TARGET_SUCCESSES: number = 2;
 const MANUAL_GRACE_AFTER_FIRST_MS: number = 0;
 const MANUAL_WAVE_SIZE: number = 12;
@@ -3860,8 +3861,6 @@ export class ProxyManagerImpl implements IProxyManager {
       let selectedNode: string = node;
       /** Out-of-pool node this tap injected via the one-shot rebuild (P2-09). */
       let preferredSelection: string = '';
-      /** Positive pre-PUT probe sample for a rebuilt preferred chain. */
-      let preflightDelay: number = -1;
       // A2: a tap while ERROR is a RECOVERY request. The kernel may be dead
       // (an outage) or alive without a verified exit (a failed boot race); a
       // full fail-closed restart converges both on a verified selection.
@@ -3945,12 +3944,6 @@ export class ProxyManagerImpl implements IProxyManager {
           selectedNode = chainedTarget.node;
           selectionGeneration = this.lifecycleGeneration;
           if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
-          preflightDelay = await this.probeDelay(selectedNode, PRIMARY_PROBE_URL, STARTUP_PROBE_TIMEOUT_MS);
-          if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
-          if (preflightDelay <= 0) {
-            if (preferredSelection.length > 0) { return this.keepVerifiedChainAfterDeadTap(preferredSelection); }
-            return this.rejectSelection('节点暂不可用，未切换');
-          }
           if (await this.selectVerifiedRoute(selectedGroup, selectedNode, selectionGeneration,
             selectionEpoch, selectionId) <= 0) { return false; }
           if (preferredSelection.length > 0 && this.preferredChainNode === preferredSelection) {
@@ -3975,9 +3968,6 @@ export class ProxyManagerImpl implements IProxyManager {
           // discovering the REAL Selector group that currently lists the node.
           selectionGeneration = this.lifecycleGeneration;
           selectedGroup = group.length > 0 ? group : this.snapshot.activeGroup;
-          preflightDelay = await this.probeDelay(node);
-          if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
-          if (preflightDelay <= 0) { return this.rejectSelection('节点暂不可用，未切换'); }
           const members: Array<string> = await this.fetchGroupMembers(selectedGroup);
           if (members.indexOf(node) < 0) {
             const discovered: ChainedSelectionTarget | null = await this.discoverSelectorForNode(node);
@@ -4050,11 +4040,7 @@ export class ProxyManagerImpl implements IProxyManager {
         // Manual selection must also refresh the live snapshot: the node list
         // and 链路检测 both read these fields.
         if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
-        const delay: number = preflightDelay > 0
-          ? preflightDelay : await this.probeDelay(selectedNode);
-        if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
-        this.recordMeasuredDelay(selectedNode, delay);
-        this.updateActiveSnapshot(selectedNode, delay);
+        this.updateActiveSnapshot(selectedNode, 0);
         // Manual selection is a deliberate route change: the sticky controller
         // must observe it (resets fail rounds, starts the switch cooldown).
         // In chained mode the switch target is 自动容灾优选 (the exit group does
@@ -4076,6 +4062,8 @@ export class ProxyManagerImpl implements IProxyManager {
         this.clearSelectionErrors();
         this.publish(ProxyRuntimeState.RUNNING, true);
         this.switchObserver?.('manual', true);
+        this.scheduleManualSelectionLatencyRefresh(selectedNode, selectionGeneration, selectionEpoch,
+          selectionId, this.selectionRevision);
       } else {
         this.clearSelectionErrors();
       }
@@ -4084,6 +4072,27 @@ export class ProxyManagerImpl implements IProxyManager {
       this.busy = false;
       this.schedulePendingLifecycleDrain();
     }
+  }
+
+  private scheduleManualSelectionLatencyRefresh(nodeName: string, generation: number, epoch: number,
+    networkId: number, revision: number): void {
+    setTimeout((): void => {
+      if (!this.routeCurrent(generation, epoch, networkId) || revision !== this.selectionRevision ||
+        this.snapshot.activeNode !== nodeName || this.snapshot.networkTransitionPending) { return; }
+      const timeoutMs: number = this.mode === ProxyMode.CHAINED ? STARTUP_PROBE_TIMEOUT_MS :
+        MANUAL_PROBE_TIMEOUT_MS;
+      this.probeDelay(nodeName, PRIMARY_PROBE_URL, timeoutMs, false, undefined, ProbePriority.RESERVE)
+        .then((delay: number): void => {
+          if (!validLatency(delay) || !this.routeCurrent(generation, epoch, networkId) ||
+            revision !== this.selectionRevision || this.snapshot.activeNode !== nodeName ||
+            this.snapshot.networkTransitionPending) { return; }
+          this.recordMeasuredDelay(nodeName, delay);
+          this.updateActiveSnapshot(nodeName, delay);
+          this.publish(this.state);
+        }).catch((err: Error): void => {
+          this.logWarn('manual route latency refresh failed: ' + this.errText(err));
+        });
+    }, MANUAL_SWITCH_LATENCY_REFRESH_DELAY_MS);
   }
 
   /**
@@ -9336,7 +9345,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (!emergency && previous.length > 0) {
       const confirmed: FreshUpgradeConfirmation | null = await confirmFreshUpgrade(previous, nodeName,
         [PRIMARY_PROBE_URL, FALLBACK_PROBE_URL], manual ? 5 : this.autoSwitchGainMs, epoch,
-        shadowEnd, probePair, current);
+        shadowEnd, probePair, current, 1);
       if (confirmed === null || !current()) {
         this.logInfo('auto-switch candidate rejected reason=samples/url/epoch node=' + nodeName);
         return false;
@@ -9351,7 +9360,7 @@ export class ProxyManagerImpl implements IProxyManager {
         this.stickyHealth.recordChainProbe(nodeName, fresh);
       }
       const sample: RouteSample = { name: nodeName, delay: fresh, score: 0 };
-      if (confirmed.gainConfirmations < 2 || (!manual &&
+      if (confirmed.gainConfirmations < 1 || (!manual &&
         !this.stickyHealth.canUpgrade(previous, baseline, sample, promotion))) {
         const rejection: string = this.stickyHealth.candidateUpgradeRejectionReason(previous, baseline, sample, promotion);
         this.logInfo('auto-switch candidate rejected reason=' + rejection + ' gain=' +

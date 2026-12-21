@@ -57,6 +57,11 @@ function fixture(C, baseline, gain, far = false, sameHost = false) {
   assert.equal(fallback.url,'fallback'); assert.equal(fallback.gainConfirmations,2);
   assert.equal(fallback.activeMedianMs-fallback.candidateMedianMs,42);
   assert.ok(calls.every(row=>row[2]>0)); count++;
+  const fastCalls=[];
+  const fast=await confirmFreshUpgrade('A','B',['primary'],30,7,now+5000,
+    async(name,url,budget)=>{fastCalls.push([name,url,budget]);return name==='A'?344:302;},()=>true,1);
+  assert.equal(fast.successes,1); assert.equal(fast.gainConfirmations,1);
+  assert.equal(fastCalls.length,2,'one fresh paired confirmation avoids a redundant second round'); count++;
   let valid=true;
   assert.equal(await confirmFreshUpgrade('A','B',['primary'],30,7,now+5000,
     async()=>{valid=false;return 300;},()=>valid),null); count++;
