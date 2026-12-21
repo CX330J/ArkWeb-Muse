@@ -1,0 +1,64 @@
+# ArkWeb-Muse Push Worker
+
+This directory contains the Cloudflare Workers + D1 implementation of the ArkWeb-Muse Huawei Push Kit v3 notification gateway. The runtime has no Node-only dependencies: token encryption, hashing, RSA-PSS JWT signing, and HTTP delivery use the Web Crypto and Fetch APIs provided by Workers.
+
+## Deployment
+
+The Worker is designed to run on Cloudflare Free plans without a paid queue, VM, database server, or third-party notification relay. Actual free-plan quotas and limits are controlled by Cloudflare and Huawei and must be checked before production rollout.
+
+1. Create the D1 database and replace `REPLACE_WITH_D1_DATABASE_ID` in `wrangler.jsonc` with the returned database ID. The database name must remain `arkweb-muse-push-db`.
+2. Apply the schema with `npx wrangler d1 execute arkweb-muse-push-db --remote --file=schema.sql`.
+3. Set the secrets; never place their values in this repository:
+
+   ```text
+   npx wrangler secret put HUAWEI_SERVICE_ACCOUNT_JSON
+   npx wrangler secret put HUAWEI_PUSH_CATEGORY
+   npx wrangler secret put TOKEN_ENCRYPTION_KEY
+   ```
+
+4. Deploy from this directory with `npx wrangler deploy` after reviewing the generated D1 binding and secrets.
+
+`HUAWEI_SERVICE_ACCOUNT_JSON` must contain the Huawei service-account object with `project_id`, `key_id`, `sub_account`, and a PKCS#8 PEM RSA key. `TOKEN_ENCRYPTION_KEY` must be a URL-safe Base64 encoding of exactly 32 random bytes. `PAIRING_CODE_TTL_SECONDS`, `NOTIFY_DAILY_LIMIT`, and `NOTIFY_MINUTE_LIMIT` are non-secret Worker variables in `wrangler.jsonc` and can be overridden for a deployment.
+
+The orchestrator for this task must run deployment separately. This worktree intentionally does not run `wrangler deploy` or `hdc`.
+
+## API contract
+
+All JSON responses use `Content-Type: application/json; charset=utf-8` and `Cache-Control: no-store`.
+
+| Method | Path | Authentication | Success |
+| --- | --- | --- | --- |
+| `GET` | `/healthz` | None | `200 {"ok":true,"service":"arkweb-muse-push"}` |
+| `PUT` | `/v1/notify-devices/:installationId` | Install credential | `200` registration status; body uses `pushToken`, `enabled`, `showBody` |
+| `GET` | `/v1/notify-devices/:installationId` | Install credential | `200` status without token or key material |
+| `PATCH` | `/v1/notify-devices/:installationId` | Install credential | `200` updated status |
+| `POST` | `/v1/pairings` | Install credential | `201 {code,expiresAt}` |
+| `POST` | `/v1/pairings/claim` | None | `201 {deviceKey,scope}`; the code is one-time and expires |
+| `DELETE` | `/v1/device-keys/current` | Install credential | `200 {revoked:true}` |
+| `POST` | `/v1/notify` | Device key | `202 {accepted:true,deliveryId}` after synchronous Huawei acceptance |
+| `POST` | `/mcp` | Device key only in `Authorization` | Streamable HTTP JSON-RPC for `initialize`, `notifications/initialized`, `tools/list`, and `tools/call` |
+
+The `installationId` is exactly 32 lowercase hexadecimal characters. Install credentials are exactly 64 lowercase hexadecimal characters. Pairing codes are eight characters in the form `XXXX-XXXX` using `[A-HJ-NP-Z2-9]`. Notification titles are limited to 100 characters, bodies to 1000 characters, and `threadId` must match `^[A-Za-z0-9_-]{1,128}$`.
+
+`showBody: false` replaces the body sent to Huawei with `你有一条新的 Muse 通知。`. `enabled: false` returns `409 notifications_disabled`. Minute or daily quota exhaustion returns `429 rate_limited`. The Huawei click action is `musearkweb://thread/<threadId>` when a thread is supplied and `musearkweb://main` otherwise; every notification uses `foregroundShow: false`, the configured category, and `ttl: 600`.
+
+## Security model
+
+- D1 stores SHA-256 hashes of install credentials, pairing codes, and device keys; plaintext credentials are returned only at their intended client handoff.
+- Push tokens, notification titles, and notification bodies are AES-256-GCM encrypted with `TOKEN_ENCRYPTION_KEY` and authenticated with field-specific associated data.
+- A claim revokes the previous active device key for the installation. Device-key authorization is installation-scoped, and a revoked key cannot send notifications.
+- Pairing claims are locked after eight failed attempts from the same client key within 60 seconds, with a five-minute lockout.
+- `/mcp` never reads credentials from URL query strings or paths. It requires a device-key Bearer header and validates an optional same-origin `Origin` header.
+- Error responses contain stable error codes or sanitized Huawei provider codes only. Logs and responses never include tokens, credentials, private keys, pairing codes, or device keys.
+
+## Local verification
+
+From `cloud/push-worker/`:
+
+```text
+npm install --no-package-lock --ignore-scripts
+npm run typecheck
+npm test
+```
+
+The test suite uses Node's built-in `node:sqlite` as an in-memory D1 mock, generates a real RSA-PSS key pair at runtime, verifies the PS256 JWT signature, checks the exact Huawei request payload, and exercises the REST and MCP flows. `npm test` emits a temporary `.test-dist/` directory and removes it before delivery; it is not a production artifact.
