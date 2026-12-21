@@ -80,7 +80,7 @@ function cleanText(value: unknown, name: 'title' | 'body', maximum: number, requ
 function toolDefinition(): Record<string, unknown> {
   return {
     name: 'notify',
-    description: '向已连接的 ArkWeb 手机发送一条通知。',
+    description: '向已连接的 ArkWeb 手机发送简短通知；短间隔更新请批量汇总。每台设备最多 3 条/分钟、60 条/天；收到 rate_limited 或 HTTP 429 后请退避等待，勿紧循环重试。body 只放摘要，不要包含完整日志或秘密。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -158,7 +158,7 @@ export async function handleMcp(
     return mcpResult(requestId, {
       supportedVersions: ['2026-07-28'],
       capabilities: { tools: {} },
-      instructions: 'Use notify to send a concise ArkWeb phone notification.',
+      instructions: 'Use notify for concise ArkWeb phone summaries. Batch short-interval updates, respect the per-device limits of 3 per minute and 60 per day, and back off instead of tight-loop retries after rate_limited or HTTP 429 responses. Keep body to a short summary without full logs or secrets.',
       ttlMs: 0,
       cacheScope: 'private',
       resultType: 'complete',

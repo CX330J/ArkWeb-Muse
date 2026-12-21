@@ -147,7 +147,7 @@ async function sendNotification(
     threadId,
     now,
     parsePositiveInt(env.NOTIFY_DAILY_LIMIT, 60),
-    parsePositiveInt(env.NOTIFY_MINUTE_LIMIT, 5),
+    parsePositiveInt(env.NOTIFY_MINUTE_LIMIT, 3),
   );
   if (enqueueResult.status === 'invalid_credential') {
     throw new ApiError(401, 'invalid_credential');

@@ -23,7 +23,7 @@ export interface HuaweiNotificationPayload {
     title: string;
     body: string;
     category: string;
-    foregroundShow: false;
+    foregroundShow: true;
     clickAction: { actionType: 1; uri: string };
   } };
   target: { token: [string] };
@@ -64,7 +64,7 @@ export function buildNotificationPayload(category: string, title: string, body: 
       title,
       body,
       category,
-      foregroundShow: false,
+      foregroundShow: true,
       clickAction: { actionType: 1, uri: threadId ? `musearkweb://thread/${threadId}` : 'musearkweb://main' },
     } },
     target: { token: [''] },

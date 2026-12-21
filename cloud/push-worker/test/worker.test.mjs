@@ -72,7 +72,7 @@ function createFixture(options = {}) {
     HUAWEI_PUSH_CATEGORY: 'MARKETING',
     PAIRING_CODE_TTL_SECONDS: String(options.ttl ?? 600),
     NOTIFY_DAILY_LIMIT: String(options.daily ?? 60),
-    NOTIFY_MINUTE_LIMIT: String(options.minute ?? 5),
+    NOTIFY_MINUTE_LIMIT: String(options.minute ?? 3),
   } };
 }
 
@@ -199,7 +199,7 @@ test('notify validates input, isolates devices, and builds exact Huawei payload 
   const payload = providerBody(call);
   assert.deepEqual(payload.pushOptions, { testMessage: false, ttl: 600 });
   assert.deepEqual(payload.target, { token: [pushTokenA] });
-  assert.deepEqual(payload.payload.notification, { title: 'ready', body: 'connected', category: 'MARKETING', foregroundShow: false, clickAction: { actionType: 1, uri: 'musearkweb://thread/thread_1' } });
+  assert.deepEqual(payload.payload.notification, { title: 'ready', body: 'connected', category: 'MARKETING', foregroundShow: true, clickAction: { actionType: 1, uri: 'musearkweb://thread/thread_1' } });
   const jwt = headers.get('Authorization').slice(7);
   const jwtParts = jwt.split('.');
   assert.equal(jwtParts.length, 3);

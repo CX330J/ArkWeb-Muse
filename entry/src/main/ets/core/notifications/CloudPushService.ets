@@ -448,7 +448,9 @@ export class CloudPushService {
       '\n2) 用 device_key 作 Authorization: Bearer 头连接上面的 MCP，' +
       '\n调用 notify 工具发一条测试通知（title「ArkWeb 通知已连接」）；' +
       '\n3) 之后调用 notify(title, body, threadId) 即可，threadId 填当前会话 ID，' +
-      '\n点击通知会直达该会话。body 只写摘要，不要放敏感正文。';
+      '\n点击通知会直达该会话。发送策略：短间隔更新先批量汇总，' +
+      '\n每台设备最多每分钟 3 条、每天 60 条；收到 HTTP 429 或 rate_limited 时退避等待，' +
+      '\n不要紧循环重试。body 只写简短摘要，不要放完整日志、令牌或其他秘密。';
   }
 
   async shouldPublishUnidentifiedReply(profileId: string): Promise<boolean> {
