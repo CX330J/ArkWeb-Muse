@@ -235,7 +235,7 @@ export struct CloudPushPanel {
         this.viewState.notifyEnabled = enabled;
         this.viewState.notifyShowBody = showBody;
       }
-    }, '通知偏好已保存', '设置未同步，请联网后重试', false);
+    }, '通知偏好已保存', '设置未同步，请联网后重试');
   }
 
   private revokeNotifyPairing(): void {
@@ -278,7 +278,7 @@ export struct CloudPushPanel {
           .backgroundColor(this.palette().bgElevated)
           .fontColor(ProxyUiColors.primary(this.isDark))
           .enabled(!this.busy && !this.loading)
-          .onClick(() => { this.reload(false); })
+          .onClick(() => { this.reload(); })
       }
       Text('让 Muse 把任务完成和重要提醒推送到这台手机。点下面按钮生成一次性连接码，并把自动复制的提示词粘贴给 Muse。')
         .fontSize(CAPTION)
