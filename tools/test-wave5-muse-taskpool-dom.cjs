@@ -60,10 +60,12 @@ const small = { ...payload, storage: { ...payload.storage, localStorage: [] } };
 
 (async () => {
   assert.match(read('profiles/ProfileVaultJsonTask.ets'), /48 \* 1024/);
-  assert.match(repository, /from ['"]\.\/ProfileVaultJsonTask['"]/);
-  assert.match(repository, /await stringifyProfileVault\(safePayload\)/);
-  assert.match(repository, /await parseProfileVault\(plain\)/);
-  assert.match(repository, /await parseProfileVault\(await this\.vault\.decryptString\(cipher\)\)/);
+  assert.match(repository, /const task = await import\('\.\/ProfileVaultJsonTask'\)/);
+  assert.match(repository, /return await task\.stringifyProfileVault\(payload\)/);
+  assert.match(repository, /return await task\.parseProfileVault\(raw\)/);
+  assert.match(repository, /const plain: string = await this\.vault\.decryptString\(cipher\)/);
+  assert.match(repository, /this\.stringifyVaultJson\(safePayload\)/);
+  assert.match(repository, /this\.parseVaultJson\(plain\)/);
 
   executedTasks = 0;
   const json = await worker.stringifyProfileVault(payload);

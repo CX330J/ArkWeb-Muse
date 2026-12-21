@@ -2,7 +2,7 @@ import { taskpool } from '@kit.ArkTS';
 import { ProfileVaultPayload } from '../contracts/ProfileContracts';
 
 /** JSON work above this estimate is moved off the ArkUI event thread. */
-export const PROFILE_VAULT_JSON_OFFLOAD_CHARS: number = 48 * 1024;
+const PROFILE_VAULT_JSON_OFFLOAD_CHARS: number = 48 * 1024;
 
 @Concurrent
 export function parseProfileVaultConcurrent(raw: string): ProfileVaultPayload {

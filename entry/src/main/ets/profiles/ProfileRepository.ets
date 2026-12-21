@@ -36,7 +36,6 @@ import {
   accentColorForSlot,
   computeFingerprintHash
 } from '../fingerprint/FingerprintGenerator';
-import { parseProfileVault, stringifyProfileVault } from './ProfileVaultJsonTask';
 
 const TAG: string = 'ProfileRepository';
 const MAX_FALLBACK_FINGERPRINT_CACHE: number = 64;
@@ -355,7 +354,8 @@ export class ProfileRepository implements IProfileRepository {
       return null;
     }
     if (cipher.length === 0) { throw new Error('Empty session file'); }
-    const value: ProfileVaultPayload = await parseProfileVault(await this.vault.decryptString(cipher));
+    const plain: string = await this.vault.decryptString(cipher);
+    const value: ProfileVaultPayload = await this.parseVaultJson(plain);
     if (!value || value.profileId !== id || !Array.isArray(value.cookies) || !value.storage ||
       !Array.isArray(value.storage.localStorage) || !Array.isArray(value.storage.sessionStorage)) {
       throw new Error('Invalid saved session');
@@ -1072,7 +1072,7 @@ export class ProfileRepository implements IProfileRepository {
       lastUrl: payload.lastUrl,
       savedAt: payload.savedAt
     };
-    const plain: string = await stringifyProfileVault(safePayload);
+    const plain: string = await this.stringifyVaultJson(safePayload);
     const cipher: string = await this.vault.encryptString(plain);
     const path: string = this.vaultPath(profileId);
     try {
@@ -1111,7 +1111,7 @@ export class ProfileRepository implements IProfileRepository {
       // Iter 51: a decrypted blob that is not a JSON object (truncated write,
       // wrong key, hostile file) must degrade to "no vault" — never a raw
       // cast whose `.cookies` the caller would dereference.
-      const parsed: ProfileVaultPayload | null = await parseProfileVault(plain);
+      const parsed: ProfileVaultPayload | null = await this.parseVaultJson(plain);
       if (parsed === null || parsed === undefined || typeof parsed !== 'object') {
         this.logger.warn(TAG, 'loadVault: payload shape invalid for ' + profileId);
         return null;
@@ -1140,6 +1140,24 @@ export class ProfileRepository implements IProfileRepository {
 
   async clearVault(profileId: string): Promise<void> {
     return this.serialize(() => this.clearVaultLocked(profileId));
+  }
+
+  private async stringifyVaultJson(payload: ProfileVaultPayload): Promise<string> {
+    try {
+      const task = await import('./ProfileVaultJsonTask');
+      return await task.stringifyProfileVault(payload);
+    } catch (_) {
+      return JSON.stringify(payload);
+    }
+  }
+
+  private async parseVaultJson(raw: string): Promise<ProfileVaultPayload> {
+    try {
+      const task = await import('./ProfileVaultJsonTask');
+      return await task.parseProfileVault(raw);
+    } catch (_) {
+      return JSON.parse(raw) as ProfileVaultPayload;
+    }
   }
 
   private async clearVaultLocked(profileId: string): Promise<void> {
