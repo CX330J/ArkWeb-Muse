@@ -14,3 +14,17 @@ assert.match(index, /private beginHubDismiss\(\): void \{[\s\S]*?this\.hubDismis
 assert.match(index, /onWillDismiss: \(action: DismissSheetAction\): void => \{[\s\S]*?this\.hubDismissPending = true;[\s\S]*?action\.dismiss\(\);[\s\S]*?this\.hubVisible = false;/);
 assert.match(index, /onDisappear: \(\): void => \{[\s\S]*?this\.hubDismissPending = false;[\s\S]*?this\.restingHubSize = SheetSize\.MEDIUM;/);
 console.log('PASS Sheet dismissal keeps detent stable until onDisappear cleanup');
+
+const explorer = read('ui/proxy/NodeExplorerView.ets');
+const widgets = read('ui/proxy/ProxyUiWidgets.ets');
+assert.match(explorer, /return nodeExplorerKeyParts\(\[node\.name\]\);/);
+assert.match(explorer, /private listScrolling: boolean = false;/);
+assert.match(explorer, /private pendingStructuralRebuild: boolean = false;/);
+assert.match(explorer, /private onNodeListDidScroll\(\): void \{[\s\S]*?this\.listScrolling = true;[\s\S]*?this\.boostForInnerScroll\(\);/);
+assert.match(explorer, /private onNodeListScrollStop\(\): void \{[\s\S]*?this\.listScrolling = false;[\s\S]*?this\.pendingStructuralRebuild = false;[\s\S]*?this\.scheduleDataRebuild\(\);/);
+assert.match(explorer, /if \(this\.listScrolling && !resetWindow && !sameInputs\) \{[\s\S]*?this\.patchVisibleNodeDataInPlace\(\);[\s\S]*?this\.pendingStructuralRebuild = true;/);
+assert.equal((explorer.match(/\.onDidScroll\(\(\) => this\.onNodeListDidScroll\(\)\)/g) || []).length, 2);
+assert.equal((explorer.match(/\.onScrollStop\(\(\) => this\.onNodeListScrollStop\(\)\)/g) || []).length, 2);
+assert.match(widgets, /sys\.symbol\.chevron_down[\s\S]*?\.width\(14\)[\s\S]*?\.height\(14\)/);
+assert.match(widgets, /\.constraintSize\(\{ minWidth: this\.label\.length > 0 \? 48 : 16 \}\)/);
+console.log('PASS node-list scroll updates stay in place and dropdown indicators keep a stable width');
