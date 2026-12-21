@@ -568,6 +568,7 @@ function cellular() {
     m.stickyHealth.recordProbe = () => samples++;
     m.putSelection = async () => { puts++; return { ok: true }; };
     m.fetchGroupNow = async () => 'A';
+    m.fetchGroupMembers = async () => ['A', 'B'];
     const clock = Date.now;
     let now = clock();
     m.probeWebRoute = async () => { now += 40; return 40; };
@@ -583,7 +584,7 @@ function cellular() {
     m.probeDelay = async () => -1;
     assert.equal(await m.selectNode('G', 'B'), false);
     assert.equal(m.snapshot.activeNode, 'A');
-    assert.equal(puts, 1);
+    assert.equal(puts, 3, 'failed readback rolls the attempted leaf back to the incumbent');
     m.measuredDelays.set('B', 90);
     assert.equal(await m.stickySwitch('B', 'near', 'proactive'), false);
     assert.equal(m.snapshot.activeNode, 'A');
