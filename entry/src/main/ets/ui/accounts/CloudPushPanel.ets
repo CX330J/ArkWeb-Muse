@@ -1,6 +1,7 @@
 import { DropdownIndicator } from '../proxy/ProxyUiWidgets';
 import { AppCoordinator } from '../../app/AppCoordinator';
 import { CloudPushView, emptyCloudPushView } from '../../core/notifications/CloudPushService';
+import { clearNotificationHistory, loadNotificationHistory, NotificationHistoryItem } from '../../core/notifications/NotificationHistoryStore';
 import { copyPushPayload } from '../../core/notifications/PushTokenStore';
 import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
 import {
@@ -33,6 +34,8 @@ export struct CloudPushPanel {
   @State private notifyCountdownSeconds: number = 0;
   @State private status: string = '';
   @State private busy: boolean = false;
+  @State private historyVisible: boolean = false;
+  @State private historyItems: Array<NotificationHistoryItem> = [];
   private disposed: boolean = true;
   private reloadToken: number = 0;
   private lifecycleEpoch: number = 0;
@@ -40,6 +43,7 @@ export struct CloudPushPanel {
 
   aboutToAppear(): void {
     this.disposed = false;
+    this.historyItems = loadNotificationHistory();
     this.onProfileChanged();
   }
 
@@ -52,6 +56,7 @@ export struct CloudPushPanel {
     this.notifyPrompt = '';
     this.notifyExpiresAt = 0;
     this.notifyCountdownSeconds = 0;
+    this.historyVisible = false;
   }
 
   private clearNotifyCountdownTimer(): void {
@@ -82,6 +87,8 @@ export struct CloudPushPanel {
     this.notifyPrompt = '';
     this.notifyExpiresAt = 0;
     this.notifyCountdownSeconds = 0;
+    this.historyVisible = false;
+    this.historyItems = loadNotificationHistory();
     this.clearNotifyCountdownTimer();
     const cached: CloudPushView | undefined = profileCache.get(this.profileId);
     this.viewState = cached === undefined ? emptyCloudPushView() : cached;
@@ -256,8 +263,147 @@ export struct CloudPushPanel {
     }, '已解除 Muse 绑定', '解绑未确认，请联网后重试');
   }
 
+  private openNotificationHistory(): void {
+    this.historyItems = loadNotificationHistory();
+    this.historyVisible = true;
+  }
+
+  private closeNotificationHistory(): void {
+    this.historyVisible = false;
+  }
+
+  private clearNotificationHistoryItems(): void {
+    if (this.busy) {
+      return;
+    }
+    this.busy = true;
+    clearNotificationHistory().then((): void => {
+      if (!this.disposed) {
+        this.historyItems = [];
+        this.status = '通知历史已清空';
+      }
+    }).catch((): void => {
+      if (!this.disposed) {
+        this.status = '清空失败，请重试';
+      }
+    }).finally((): void => {
+      if (!this.disposed) {
+        this.busy = false;
+      }
+    });
+  }
+
+  private historyTime(timestamp: number): string {
+    const date: Date = new Date(timestamp);
+    const month: number = date.getMonth() + 1;
+    const day: number = date.getDate();
+    const hour: number = date.getHours();
+    const minute: number = date.getMinutes();
+    return month.toString() + '/' + day.toString() + ' ' +
+      (hour < 10 ? '0' : '') + hour.toString() + ':' +
+      (minute < 10 ? '0' : '') + minute.toString();
+  }
+
+  @Builder
+  private notificationHistoryDetails() {
+    Column({ space: CARD_GAP }) {
+      Row({ space: SPACE_SM }) {
+        Button('返回', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .backgroundColor(this.palette().bgElevated)
+          .fontColor(this.palette().accent)
+          .onClick(() => { this.closeNotificationHistory(); })
+        Text('通知历史')
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_SEMI)
+          .fontColor(this.palette().textPrimary)
+          .layoutWeight(1)
+        Button('清空', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .backgroundColor(this.palette().bgElevated)
+          .fontColor(this.palette().danger)
+          .enabled(!this.busy && this.historyItems.length > 0)
+          .onClick(() => { this.clearNotificationHistoryItems(); })
+      }
+      .width('100%')
+
+      if (this.historyItems.length === 0) {
+        Text('暂无通知历史')
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
+          .fontColor(this.palette().textSecondary)
+          .width('100%')
+      } else {
+        Scroll() {
+          Column({ space: CARD_GAP }) {
+            ForEach(this.historyItems, (item: NotificationHistoryItem) => {
+              Row({ space: SPACE_SM }) {
+                Column({ space: 2 }) {
+                  Text(item.title)
+                    .fontSize(TITLE_ROW)
+                    .fontWeight(WEIGHT_MEDIUM)
+                    .fontColor(this.palette().textPrimary)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(item.body.length > 0 ? item.body : '已打开后台推送通知')
+                    .fontSize(CAPTION)
+                    .fontWeight(WEIGHT_REGULAR)
+                    .fontColor(this.palette().textSecondary)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .layoutWeight(1)
+                Text(this.historyTime(item.timestamp))
+                  .fontSize(CAPTION)
+                  .fontWeight(WEIGHT_REGULAR)
+                  .fontColor(this.palette().textTertiary)
+                if (item.threadId.length > 0) {
+                  Text('›')
+                    .fontSize(TITLE_ROW)
+                    .fontColor(this.palette().accent)
+                }
+              }
+              .width('100%')
+              .padding({ top: SPACE_SM, bottom: SPACE_SM })
+              .onClick(() => {
+                if (item.threadId.length > 0) {
+                  this.coordinator?.openNotificationHistoryThread(item.threadId);
+                  this.closeNotificationHistory();
+                }
+              })
+            }, (item: NotificationHistoryItem): string => item.id)
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .height(260)
+        .scrollBar(BarState.Off)
+      }
+    }
+    .width('100%')
+  }
+
   @Builder
   private pushDetails() {
+    if (this.historyVisible) {
+      this.notificationHistoryDetails();
+    } else {
+      this.pushSettingsDetails();
+    }
+  }
+
+  @Builder
+  private pushSettingsDetails() {
     Column({ space: CARD_GAP }) {
       Text('任务完成和重要提醒会推送到这台手机。')
         .fontSize(CAPTION)
@@ -312,6 +458,24 @@ export struct CloudPushPanel {
               this.createNotifyPairing();
             }
           })
+
+        Row({ space: SPACE_SM }) {
+          Text('通知历史')
+            .fontSize(TITLE_ROW)
+            .fontWeight(WEIGHT_MEDIUM)
+            .fontColor(this.palette().textPrimary)
+            .layoutWeight(1)
+          Text(this.historyItems.length.toString())
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
+            .fontColor(this.palette().textTertiary)
+          Text('›')
+            .fontSize(TITLE_ROW)
+            .fontColor(this.palette().accent)
+        }
+        .width('100%')
+        .padding({ top: SPACE_SM, bottom: SPACE_SM })
+        .onClick(() => { this.openNotificationHistory(); })
 
         if (this.viewState.notifyPaired) {
           Row({ space: SPACE_SM }) {
