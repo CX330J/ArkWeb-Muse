@@ -442,7 +442,7 @@ function emptyProxyNode(): ProxyNode {
 
 /** Keys describe node identity, never its changing latency or selection state. */
 export function nodeExplorerIdentity(node: ProxyNode): string {
-  return nodeExplorerKeyParts([node.airport, node.name, node.type, node.server, node.port]);
+  return nodeExplorerKeyParts([node.name]);
 }
 
 @Observed
@@ -644,6 +644,9 @@ export struct NodeExplorerView {
   /** True while a coalesced rebuild is already queued for this microtask. */
   private rebuildScheduled: boolean = false;
   private rebuildResetWindow: boolean = false;
+  /** Live speed-test publishes must not reorder rows under the user's finger. */
+  private listScrolling: boolean = false;
+  private pendingStructuralRebuild: boolean = false;
   /** True after unmount — queued microtasks / timers must not mutate state. */
   private disposed: boolean = false;
   private lifecycleEpoch: number = 0;
@@ -678,6 +681,8 @@ export struct NodeExplorerView {
 
   aboutToDisappear(): void {
     this.scrollBooster.stop();
+    this.listScrolling = false;
+    this.pendingStructuralRebuild = false;
     this.disposed = true;
     this.lifecycleEpoch += 1;
     this.rebuildScheduled = false;
@@ -717,6 +722,20 @@ export struct NodeExplorerView {
     if (shouldAllowScrollBoost(this.appForeground, this.scrollVisibleRatio)) {
       this.scrollBooster.coalescedBoostFor(FRAME_BOOST_SCROLL_MS,
         FRAME_BOOST_SCROLL_COALESCE_MS);
+    }
+  }
+
+  private onNodeListDidScroll(): void {
+    this.listScrolling = true;
+    this.boostForInnerScroll();
+  }
+
+  private onNodeListScrollStop(): void {
+    this.listScrolling = false;
+    this.scrollBooster.stop();
+    if (this.pendingStructuralRebuild) {
+      this.pendingStructuralRebuild = false;
+      this.scheduleDataRebuild();
     }
   }
 
@@ -804,6 +823,11 @@ export struct NodeExplorerView {
     if (!resetWindow && sameInputs) {
       return;
     }
+    if (this.listScrolling && !resetWindow && !sameInputs) {
+      this.patchVisibleNodeDataInPlace();
+      this.pendingStructuralRebuild = true;
+      return;
+    }
     if (!sameNodes) {
       this.lastNodesSource = snapshotNodeWindow(this.nodes, this.lastNodesSource);
     }
@@ -876,6 +900,32 @@ export struct NodeExplorerView {
         }
       }
     });
+  }
+
+  private patchVisibleNodeDataInPlace(): void {
+    const latestByName: Map<string, ProxyNode> = new Map<string, ProxyNode>();
+    for (const node of this.nodes) {
+      latestByName.set(node.name, node);
+    }
+    const nextRows: Array<ProxyNode> = this.patchRowsByName(this.visibleRows, latestByName);
+    const nextTimedOutRows: Array<ProxyNode> = this.patchRowsByName(this.visibleTimedOutRows, latestByName);
+    if (!visibleWindowEqual(this.visibleRows, nextRows)) {
+      this.visibleRows = nextRows;
+    }
+    if (!visibleWindowEqual(this.visibleTimedOutRows, nextTimedOutRows)) {
+      this.visibleTimedOutRows = nextTimedOutRows;
+    }
+    this.primarySource.replaceAll(nextRows, this.rowSnapshots(nextRows));
+    this.timeoutSource.replaceAll(nextTimedOutRows, this.rowSnapshots(nextTimedOutRows));
+  }
+
+  private patchRowsByName(rows: Array<ProxyNode>, latestByName: Map<string, ProxyNode>): Array<ProxyNode> {
+    const patched: Array<ProxyNode> = [];
+    for (const row of rows) {
+      const latest: ProxyNode | undefined = latestByName.get(row.name);
+      patched.push(latest === undefined ? row : snapshotNode(latest));
+    }
+    return patched;
   }
 
   /** Retain window state and notify LazyForEach even for equal-count replacements. */
@@ -1766,8 +1816,8 @@ export struct NodeExplorerView {
             .cachedCount(8)
             .edgeEffect(EdgeEffect.None)
             .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
-            .onDidScroll(() => this.boostForInnerScroll())
-            .onScrollStop(() => this.scrollBooster.stop())
+            .onDidScroll(() => this.onNodeListDidScroll())
+            .onScrollStop(() => this.onNodeListScrollStop())
           }
 
           if (this.visibleCount < this.resultCount) {
@@ -1836,8 +1886,8 @@ export struct NodeExplorerView {
                 .cachedCount(8)
                 .edgeEffect(EdgeEffect.None)
                 .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
-                .onDidScroll(() => this.boostForInnerScroll())
-                .onScrollStop(() => this.scrollBooster.stop())
+                .onDidScroll(() => this.onNodeListDidScroll())
+                .onScrollStop(() => this.onNodeListScrollStop())
 
                 if (this.timedOutVisibleCount < this.timedOutRows.length) {
                   Button('展开更多超时节点 (' + this.timedOutVisibleCount.toString() + ' / '

@@ -67,6 +67,8 @@ export struct DropdownIndicator {
       SymbolGlyph($r('sys.symbol.chevron_down'))
         .fontSize(BUTTON_COMPACT)
         .fontColor([this.ink])
+        .width(14)
+        .height(14)
         .rotate({ angle: dropdownChevronAngle(this.open) })
         .animation(dropdownAnimation())
         .accessibilityLevel('no')
@@ -74,6 +76,7 @@ export struct DropdownIndicator {
     .height(BUTTON_COMPACT_HEIGHT)
     .borderRadius(BUTTON_COMPACT_RADIUS)
     .padding(this.label.length > 0 ? { left: 8, right: 0 } : 0)
+    .constraintSize({ minWidth: this.label.length > 0 ? 48 : 16 })
     .alignItems(VerticalAlign.Center)
     .justifyContent(FlexAlign.Center)
   }

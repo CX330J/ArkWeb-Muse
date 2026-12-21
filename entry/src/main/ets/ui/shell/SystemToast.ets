@@ -2,7 +2,7 @@ import { promptAction, uiMaterial } from '@kit.ArkUI';
 
 /** Let ArkUI own the toast window, placement, contrast and accessibility. */
 export function systemToastOptions(message: string, duration?: number): promptAction.ShowToastOptions {
-  const options: promptAction.ShowToastOptions = { message: message };
+  const options: promptAction.ShowToastOptions = { message: message, bottom: 168 };
   if (duration !== undefined) { options.duration = duration; }
   try {
     if (uiMaterial.isImmersiveMaterialSupported()) {

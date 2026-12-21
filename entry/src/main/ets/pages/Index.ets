@@ -83,6 +83,8 @@ struct Index {
   // Only the mounted native hub reports its keyboard. Web typing never subscribes the root.
   @State private hubKeyboardHeight: number = 0;
   private restingHubSize: SheetSize = SheetSize.MEDIUM;
+  /** Keeps the last detent stable while native sheet dismissal animates. */
+  private hubDismissPending: boolean = false;
   @State @Watch('onHubVisibleChanged') private hubVisible: boolean = false;
   @State private hubTab: HubTab = HubTab.ACCOUNTS;
   @State private fpVisible: boolean = false;
@@ -111,6 +113,7 @@ struct Index {
    */
   private lastWebMountKey: string = '';
   private handoffToast: NetworkHandoffToast = new NetworkHandoffToast();
+  private pageVisible: boolean = false;
   /** Plain field: web sheet changes need no ArkUI layout/state publication. */
   private webSheetOpen: boolean = false;
 
@@ -124,7 +127,8 @@ struct Index {
     this.coordinator.bindUiContext(uiContext);
     this.unsubscribe = this.coordinator.subscribe((snap: AppUiSnapshot): void => {
       this.handoffToast.update(uiContext, snap.proxyGateReady,
-        snap.proxySnapshot.networkTransitionPending === true, snap.proxyGateError.length > 0);
+        snap.proxySnapshot.networkTransitionPending === true,
+        snap.proxyGateError.length > 0 || this.hubVisible || !this.pageVisible);
       this.ui = snap;
     });
     const host = uiContext.getHostContext();
@@ -157,6 +161,7 @@ struct Index {
   }
 
   onPageShow(): void {
+    this.pageVisible = true;
     this.handoffToast.setVisible(true);
     // Deferred permission UX: the system dialog is only legal after the UI
     // has loaded, so the first page show is the earliest safe point.
@@ -164,6 +169,7 @@ struct Index {
   }
 
   onPageHide(): void {
+    this.pageVisible = false;
     this.handoffToast.setVisible(false);
   }
 
@@ -183,7 +189,7 @@ struct Index {
     // P2-UI-12: close the TOPMOST modal first. The hub sheet/panel sits above
     // the web host's overlay, so it must win over an overlay tick.
     if (this.dismissCapsuleSettings()) { return true; }
-    if (this.hubVisible) { this.hubVisible = false; return true; }
+    if (this.hubVisible) { this.beginHubDismiss(); return true; }
     if (this.overlayOpen) {
       this.closeOverlayTick = this.closeOverlayTick + 1;
       return true;
@@ -205,7 +211,7 @@ struct Index {
   private onDarkModeChanged(): void { setProxyUiDark(this.isDark); }
 
   private hubSheetSize(): SheetSize {
-    if (!this.hubVisible) { return SheetSize.MEDIUM; }
+    if (!this.hubVisible && !this.hubDismissPending) { return SheetSize.MEDIUM; }
     return this.hubKeyboardHeight > 0 && !this.fpVisible && !this.subVisible && !this.sdkTokensVisible ? SheetSize.LARGE : this.restingHubSize;
   }
 
@@ -219,13 +225,22 @@ struct Index {
   }
 
   private hubKeyboardInset(): number {
-    if (!this.hubVisible || this.fpVisible || this.subVisible || this.sdkTokensVisible || !Number.isFinite(this.hubKeyboardHeight)) { return 0; }
+    if ((!this.hubVisible && !this.hubDismissPending) || this.fpVisible || this.subVisible || this.sdkTokensVisible || !Number.isFinite(this.hubKeyboardHeight)) { return 0; }
     return Math.max(0, Math.min(this.hubKeyboardHeight, this.screenHeightVp - 240));
+  }
+
+  private beginHubDismiss(): void {
+    if (!this.hubVisible) { return; }
+    this.hubDismissPending = true;
+    this.hubVisible = false;
   }
 
   /** Hub opened → coordinator refreshes + publishes the latest projection. */
   private onHubVisibleChanged(): void {
-    if (!this.hubVisible) {
+    this.handoffToast.setVisible(this.pageVisible && !this.hubVisible);
+    if (this.hubVisible) {
+      this.hubDismissPending = false;
+    } else if (!this.hubDismissPending) {
       this.restingHubSize = SheetSize.MEDIUM;
       if (this.hubKeyboardHeight !== 0) { this.hubKeyboardHeight = 0; }
     }
@@ -264,9 +279,7 @@ struct Index {
     if (this.sdkTokensVisible) {
       this.sdkTokensVisible = false;
     }
-    if (this.hubVisible) {
-      this.hubVisible = false;
-    }
+    if (this.hubVisible) { this.beginHubDismiss(); }
     if (this.fpVisible) {
       this.fpVisible = false;
     }
@@ -430,7 +443,7 @@ struct Index {
       webLoadState: this.webLoadState,
       currentTab: $hubTab,
       onNavCommand: (command: WebNavCommand): void => { this.sendNav(command); },
-      onClose: (): void => { this.hubVisible = false; },
+      onClose: (): void => { this.beginHubDismiss(); },
       onOpenSdkTokenPage: (): void => {
         if (!this.sdkTokensVisible && !this.ui.activeProfile.isIncognito) {
           this.sdkTokenController = new webview.WebviewController();
@@ -473,7 +486,7 @@ struct Index {
       // P2-5: dismiss the Control Hub BEFORE navigating to the self-test page,
       // otherwise the hub sheet stays on top and hides the WebView page.
       onSelfTest: (): void => {
-        this.hubVisible = false;
+        this.beginHubDismiss();
         this.sendNav(WebNavCommand.OPEN_FP_TEST);
       }
     })
@@ -609,7 +622,9 @@ struct Index {
           .bindSheet($$this.hubVisible, this.hubModalBuilder, {
               onWillDismiss: (action: DismissSheetAction): void => {
                 if (action.reason !== DismissReason.PRESS_BACK || !this.dismissCapsuleSettings()) {
+                  this.hubDismissPending = true;
                   action.dismiss();
+                  this.hubVisible = false;
                 }
               },
             onAppear: (): void => { this.coordinator.onHubSurfaceAppeared(); },
@@ -632,7 +647,10 @@ struct Index {
             // inside the phone layout closes it.
             onDisappear: (): void => {
               if (this.screenWidthVp < PHONE_BREAKPOINT_VP) {
+                this.hubDismissPending = false;
                 this.hubVisible = false;
+                this.restingHubSize = SheetSize.MEDIUM;
+                if (this.hubKeyboardHeight !== 0) { this.hubKeyboardHeight = 0; }
               }
             }
           })
