@@ -1,0 +1,14 @@
+{
+  "name": "arkweb-muse-push-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:test": "tsc --outDir .test-dist",
+    "test": "npm run build:test && node --test test/worker.test.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "typescript": "^5.9.3"
+  }
+}

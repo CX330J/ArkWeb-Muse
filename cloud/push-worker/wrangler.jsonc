@@ -1,0 +1,23 @@
+{
+  "name": "arkweb-muse-push",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-21",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "arkweb-muse-push-db",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID"
+    }
+  ],
+  "vars": {
+    "PAIRING_CODE_TTL_SECONDS": "600",
+    "NOTIFY_DAILY_LIMIT": "60",
+    "NOTIFY_MINUTE_LIMIT": "5"
+  }
+}
