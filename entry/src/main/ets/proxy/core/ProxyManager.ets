@@ -597,11 +597,9 @@ export const PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS: number = 2200;
 // On a bearer change the first real web proof owns the link. A still-pending
 // proof gets a bounded parallel reserve, never a second concurrent group write.
 const HANDOFF_RESERVE_DELAY_MS: number = 250;
-// Keep the first fresh cross-bearer website proof exclusive use of the new
-// radio for 1.2 s. Fast primary proofs then finish without reserve traffic;
-// stalled proofs still overlap a bounded candidate sample before the 8.5 s
-// route-proof limit.
-const CROSS_BEARER_RESERVE_DELAY_MS: number = 1200;
+// Start a small reserve race quickly enough to overlap a stalled primary
+// proof. Successful primaries cancel it before it can compete with web traffic.
+const CROSS_BEARER_RESERVE_DELAY_MS: number = 250;
 const HANDOFF_RESERVE_MAX_PROBES: number = 3;
 // A transient first proof can race default-route installation. Allow one
 // delayed proof while the egress gate remains closed; a second failure is
