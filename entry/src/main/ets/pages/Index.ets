@@ -113,6 +113,7 @@ struct Index {
    */
   private lastWebMountKey: string = '';
   private handoffToast: NetworkHandoffToast = new NetworkHandoffToast();
+  private pageVisible: boolean = false;
   /** Plain field: web sheet changes need no ArkUI layout/state publication. */
   private webSheetOpen: boolean = false;
 
@@ -126,7 +127,8 @@ struct Index {
     this.coordinator.bindUiContext(uiContext);
     this.unsubscribe = this.coordinator.subscribe((snap: AppUiSnapshot): void => {
       this.handoffToast.update(uiContext, snap.proxyGateReady,
-        snap.proxySnapshot.networkTransitionPending === true, snap.proxyGateError.length > 0);
+        snap.proxySnapshot.networkTransitionPending === true,
+        snap.proxyGateError.length > 0 || this.hubVisible || !this.pageVisible);
       this.ui = snap;
     });
     const host = uiContext.getHostContext();
@@ -159,6 +161,7 @@ struct Index {
   }
 
   onPageShow(): void {
+    this.pageVisible = true;
     this.handoffToast.setVisible(true);
     // Deferred permission UX: the system dialog is only legal after the UI
     // has loaded, so the first page show is the earliest safe point.
@@ -166,6 +169,7 @@ struct Index {
   }
 
   onPageHide(): void {
+    this.pageVisible = false;
     this.handoffToast.setVisible(false);
   }
 
@@ -233,6 +237,7 @@ struct Index {
 
   /** Hub opened → coordinator refreshes + publishes the latest projection. */
   private onHubVisibleChanged(): void {
+    this.handoffToast.setVisible(this.pageVisible && !this.hubVisible);
     if (this.hubVisible) {
       this.hubDismissPending = false;
     } else if (!this.hubDismissPending) {

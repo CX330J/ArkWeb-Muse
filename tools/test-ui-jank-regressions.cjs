@@ -41,3 +41,12 @@ assert.match(smartFilter, /if \(this\.preferencesExpanded\) \{[\s\S]*?\.backgrou
 assert.match(proxyTab, /if \(this\.scheduleExpanded\) \{[\s\S]*?\.backgroundColor\(ProxyUiColors\.card\(this\.darkMode\)\)\s*\.clip\(true\)/);
 assert.equal((hub.match(/\.backgroundColor\(this\.palette\(\)\.bgPage\)\s*\.clip\(true\)/g) || []).length, 4);
 console.log('PASS tab and collapsible surfaces are opaque and clipped without crossfade bleed-through');
+
+const ability = read('entryability/EntryAbility.ets');
+const toast = read('ui/shell/SystemToast.ets');
+assert.match(ability, /onForeground\(\): void \{[\s\S]*?publishWindowMetrics\(foregroundWindow\);[\s\S]*?publishAvoidAreaInsets\(foregroundWindow\);/);
+assert.match(index, /private pageVisible: boolean = false;/);
+assert.match(index, /snap\.proxyGateError\.length > 0 \|\| this\.hubVisible \|\| !this\.pageVisible/);
+assert.match(index, /this\.handoffToast\.setVisible\(this\.pageVisible && !this\.hubVisible\);/);
+assert.match(toast, /message: message, bottom: 168/);
+console.log('PASS foreground refreshes SafeArea and system toast stays clear of bottom controls and hub');

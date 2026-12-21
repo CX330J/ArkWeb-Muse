@@ -391,6 +391,11 @@ export default class EntryAbility extends UIAbility {
     this.abilityVisible = true;
     this.cancelBackgroundTailDelay();
     if (PERSONAL_PUSH_MODE) { onPersonalForeground(this.context); }
+    const foregroundWindow: window.Window | null = this.mainWindow;
+    if (foregroundWindow !== null) {
+      this.publishWindowMetrics(foregroundWindow);
+      this.publishAvoidAreaInsets(foregroundWindow);
+    }
     if (this.mainWindow !== null && this.publishedImeHeightVp > 0) {
       // The IME may have disappeared while this window had no focus.
       this.reconcileImeHeight(this.mainWindow, false);
