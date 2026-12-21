@@ -15,8 +15,8 @@
  * `navy/navh` stay fixed). ICON_BOOST therefore runs ZERO SVG repair passes
  * and performs ZERO writes on page-owned nodes:
  *  - ONE document-start `<style id="__museSvgSafeRaster">` rule
- *    (`svg{filter:opacity(0.999);}`, specificity 0,0,1, no `!important`)
- *    keeps every SVG on Skia's safe offscreen raster path; a direct-childList
+ *    (`nav svg{filter:opacity(0.999);}`, specificity 0,0,2, no `!important`)
+ *    keeps only bottom-nav SVGs on Skia's safe offscreen raster path; a direct-childList
  *    guard on `<head>` / `<html>` re-appends the sheet if hydration removes
  *    it.
  *  - ONE non-mutating `#__museNavGlyphHold` overlay may be mounted during a
@@ -1142,7 +1142,7 @@ export const ICON_RETRY_SCAN_DELAY_MS: number = 1500;
  * `<style>` id of the document-start CSS SVG raster shield (Iteration 33B,
  * the ONLY raster mechanism since Iteration 40A / iter38a Variant B).
  *
- * `svg{filter:opacity(0.999);}` lives in a real stylesheet instead of inline
+ * `nav svg{filter:opacity(0.999);}` lives in a real stylesheet instead of inline
  * `svg.style.filter` attributes: React hydration reconciles inline `style`
  * attributes (and may replace `<svg>` nodes) on muse.ai, which wiped the
  * inline filter and made ArkWeb API 26's Skia drop the 6 bottom-tab icons
@@ -1367,7 +1367,7 @@ export const NAV_HYDRATION_HOLD_MAX_MS: number = 10000;
  * continuity for Muse pages (Iteration 40A: iter38a Variant B, live-proven).
  *
  * 1. Injects the document-start `<style id="__museSvgSafeRaster">` CSS
- *    raster shield (`svg{filter:opacity(0.999);}`, specificity 0,0,1, NO
+ *    raster shield (`nav svg{filter:opacity(0.999);}`, specificity 0,0,2, NO
  *    `!important`). A CSS rule survives React hydration, which reconciles
  *    inline `style` attributes and may replace `<svg>` nodes. A lightweight
  *    direct-`childList` guard on `<head>` / `<html>` re-appends the sheet if
@@ -1481,7 +1481,7 @@ const ICON_BOOST_JS_BODY: string =
   // Chromium/Blink); head is the fallback when documentElement does not
   // exist yet. ensureSvgRasterStyle is idempotent (getElementById guard).
   'var SVG_STYLE_ID="' + SVG_SAFE_RASTER_STYLE_ID + '";' +
-  'var SVG_RASTER_CSS="svg{filter:opacity(0.999);}";' +
+  'var SVG_RASTER_CSS="nav svg{filter:opacity(0.999);}";' +
   'var ensureSvgRasterStyle=function(){try{' +
   'if(document.getElementById&&document.getElementById(SVG_STYLE_ID)){return;}' +
   'var root=document.documentElement||document.head;' +
@@ -1590,7 +1590,7 @@ const ICON_BOOST_JS_BODY: string =
   // mountMissing() layer is never torn down by the hold's timers.
   'var HLOAD=' + NAV_HYDRATION_HOLD_AFTER_LOAD_MS.toString() + ';' +
   'var HCAP=' + NAV_HYDRATION_HOLD_MAX_MS.toString() + ';' +
-  'var hydrationHoldActive=false,hydrationHoldDone=false,ovHydration=false,ht=0,lt=0,hMountedAt=0,hNav=null,hSlots=null,hImgs=null,hRects=null;' +
+  'var hydrationHoldActive=false,hydrationHoldDone=false,ovHydration=false,ht=0,lt=0,hMountedAt=0,hNav=null,hSlots=null,hImgs=null,hRects=null,coldHoldDeadline=0;' +
   // ---- Iteration 46A: 1-frame Skia reset for replaced bottom-nav <svg> ----
   // React hydration can swap the 6 bottom-<nav> <svg> nodes IN PLACE while
   // all 6 stay mounted (`n === 6`), leaving Skia's first paint of the long
@@ -1724,6 +1724,7 @@ const ICON_BOOST_JS_BODY: string =
   'if(holdTimer){clearTimeout(holdTimer);holdTimer=0;}' +
   'if(mo){try{mo.disconnect();}catch(e){}mo=null;}' +
   'armed=false;shots=null;nq=[];' +
+  'coldHoldDeadline=0;' +
   'try{window.' + NAV_HOLD_SHOTS_WINDOW_KEY + '=0;}catch(e){}' +
   '}catch(e){}};' +
   'var findIcons=function(){try{' +
@@ -1926,7 +1927,7 @@ const ICON_BOOST_JS_BODY: string =
   // must not replace it, or the layer dies mid-window and the pill fade is
   // left naked. The 46A takeover resumes as soon as the hold ends.
   'if(hydrationHoldActive&&ovHydration){return;}' +
-  'if(document.hidden||!shots||shots.length<HMIN){return;}' +
+  'if(document.hidden||!armed||coldHoldDeadline<=Date.now()||!shots||shots.length<HMIN){return;}' +
   'var root=document.documentElement||document.body;' +
   'if(!root){return;}' +
   'var liv=liveIcons||[],missing=[],sel=[],i,j;' +
@@ -2056,7 +2057,7 @@ const ICON_BOOST_JS_BODY: string =
   '}' +
   '}catch(e){}};' +
   'var mountHydrationHold=function(){try{' +
-  'if(hydrationHoldActive||hydrationHoldDone){return;}' +
+  'if(hydrationHoldActive||hydrationHoldDone||!armed||coldHoldDeadline<=Date.now()){return;}' +
   // Iter 50 live proof (R1/R3): the pill fade can begin BEFORE the window
   // `load` event (hydration starts at document-end; `load` may lag on
   // subresources), so the hold arms at the FIRST snapshot and relies on the
@@ -2295,7 +2296,7 @@ const ICON_BOOST_JS_BODY: string =
   '}catch(e){}});' +
   '}catch(e){}' +
   'if(!document.hidden){' +
-  'armed=true;rh=window.innerHeight||0;' +
+  'armed=true;rh=window.innerHeight||0;coldHoldDeadline=Date.now()+HWIN;' +
   'wt=setTimeout(disarm,HWIN);' +
   'if(document.readyState==="loading"){' +
   // iter38a: layout is ready ~300 ms after DCL (dcl300 sample), so a
