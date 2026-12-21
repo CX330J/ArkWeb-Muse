@@ -64,11 +64,12 @@ class PushStore:
             native.close()
 
     def initialize(self):
-        schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
         with self.transaction() as db:
-            for statement in schema.split(";"):
-                if statement.strip():
-                    db.execute(statement)
+            for filename in ("schema.sql", "notify_schema.sql"):
+                schema = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+                for statement in schema.split(";"):
+                    if statement.strip():
+                        db.execute(statement)
 
     def seal(self, field, key, value):
         if not value:

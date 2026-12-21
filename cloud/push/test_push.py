@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-from huawei import HuaweiPush, PushFailure
+from huawei import DirectPushBodyTooLarge, HuaweiPush, PushFailure
 from index import PushApi, TITLE_ONLY, console_handler
 from storage import PushStore, REPLY_TTL, LOCAL_RECEIPT_GRACE
 
@@ -342,6 +342,31 @@ class HuaweiPayloadTests(unittest.TestCase):
         self.assertIs(normal["pushOptions"]["testMessage"], False)
         self.assertEqual(normal["payload"]["notification"]["category"], "MARKETING")
         self.assertEqual(normal["payload"]["notification"]["clickAction"]["uri"], "musearkweb://push/" + "a" * 32)
+        client.send_notification("fixture-token", "任务完成", "检查已完成", "thread_123", ttl=600)
+        notify_request, _ = requests[-1]
+        notify = json.loads(notify_request.data)
+        self.assertEqual(notify["payload"]["notification"], {
+            "title": "任务完成",
+            "body": "检查已完成",
+            "category": "APPROVED_FIXTURE_CATEGORY",
+            "foregroundShow": False,
+            "clickAction": {"actionType": 1, "uri": "musearkweb://thread/thread_123"},
+        })
+        self.assertEqual(notify["pushOptions"], {"testMessage": False, "ttl": 600})
+        self.assertEqual(notify["target"], {"token": ["fixture-token"]})
+
+        client.send_notification("fixture-token", "提醒", "有任务", "", ttl=600)
+        self.assertEqual(
+            json.loads(requests[-1][0].data)["payload"]["notification"]["clickAction"],
+            {"actionType": 1, "uri": "musearkweb://main"},
+        )
+        self.assertGreater(client.notification_size("标题", "🙂" * 1000, ""), 4096)
+        with self.assertRaises(DirectPushBodyTooLarge):
+            client.send_notification("fixture-token", "标题", "🙂" * 1000, "")
+
+        unconfigured = HuaweiPush(account, opener=receive)
+        with self.assertRaises(PushFailure):
+            unconfigured.send_notification("fixture-token", "标题", "正文", "")
 
         def reject(request, timeout):
             details = io.BytesIO(b'{"code":"80300007","msg":"details should stay private"}')

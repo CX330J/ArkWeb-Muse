@@ -9,8 +9,8 @@ from urllib.request import urlopen
 from zipfile import ZIP_DEFLATED, ZipFile
 
 SOURCE = Path(__file__).resolve().parent
-FILES = ("index.py", "huawei.py", "storage.py", "schema.sql", "sdk_api.py", "sdk_store.py",
-         "sdk_schema.sql", "sdk_receiver.py")
+FILES = ("index.py", "huawei.py", "storage.py", "schema.sql", "notify_schema.sql", "notify_store.py",
+         "sdk_api.py", "sdk_store.py", "sdk_schema.sql", "sdk_receiver.py")
 SDK_COMMIT = "9375b45988fd8ddf3cf4eaae10ed5a9f402599a8"
 SDK_ARCHIVE = "https://codeload.github.com/facebookincubator/muse-gadget-sdk/zip/" + SDK_COMMIT
 

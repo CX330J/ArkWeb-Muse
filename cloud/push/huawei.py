@@ -97,6 +97,41 @@ class HuaweiPush:
         }
         self._send(body)
 
+    def send_notification(self, token, title, message, thread_id, *, ttl=600):
+        """Send an installation-scoped notification with an ArkWeb deep link."""
+        if not self.category:
+            raise PushFailure("approved notification category is not configured")
+        if type(ttl) is not int or not 1 <= ttl <= MAX_NOTIFICATION_TTL:
+            raise ValueError("invalid notification TTL")
+        body = self._notification_payload(title, message, thread_id, ttl)
+        if len(self._encode_body(body)) > MAX_NOTIFICATION_BYTES:
+            raise DirectPushBodyTooLarge("notification exceeds 4096 UTF-8 bytes")
+        body["target"]["token"][0] = token
+        self._send(body)
+
+    def notification_size(self, title, message, thread_id, *, ttl=600):
+        """Return the Huawei payload size excluding its separately counted token."""
+        if not self.category:
+            return 0
+        return len(self._encode_body(self._notification_payload(title, message, thread_id, ttl)))
+
+    def _notification_payload(self, title, message, thread_id, ttl):
+        if thread_id:
+            click = {"actionType": 1, "uri": "musearkweb://thread/" + thread_id}
+        else:
+            click = {"actionType": 1, "uri": "musearkweb://main"}
+        return {
+            "pushOptions": {"testMessage": False, "ttl": ttl},
+            "payload": {"notification": {
+                "title": title,
+                "body": message,
+                "category": self.category,
+                "foregroundShow": False,
+                "clickAction": click,
+            }},
+            "target": {"token": [""]},
+        }
+
     def send_direct(self, app, token, binding, click_data, title, message, *,
                     test=False, ttl=600, check_only=False):
         if not is_direct_push_profile(app, binding):
