@@ -31,8 +31,6 @@ const SYSTEM_BINDING_KEY: string = 'cloud_push_system_binding';
 const NOTIFY_INSTALL_CREDENTIAL_KEY: string = 'cloud_push_notify_install_credential';
 const NOTIFY_ENABLED_KEY: string = 'cloud_push_notify_enabled';
 const NOTIFY_SHOW_BODY_KEY: string = 'cloud_push_notify_show_body';
-const SDK_TOKEN_KEY_PREFIX: string = 'cloud_push_sdk_token_';
-const SDK_TOKEN_PATTERN: RegExp = /^mgst_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const ID_PATTERN: RegExp = /^[0-9a-f]{32}$/;
 const CODE_PATTERN: RegExp = /^[A-Za-z0-9_-]{32}$/;
 const CREDENTIAL_PATTERN: RegExp = /^[A-Za-z0-9_-]{43}$/;
@@ -55,10 +53,6 @@ interface CloudPushStoredBinding {
   state: string;
   scope: string;
   replyEnabled: boolean;
-  sdkConfigured?: boolean;
-  sdkState?: string;
-  sdkLastSeen?: number;
-  sdkReady?: boolean;
 }
 
 interface CloudPushGatewayReply {
@@ -70,10 +64,6 @@ interface CloudPushGatewayReply {
   test?: boolean;
   url?: string;
   sessionId?: string;
-  sdkConfigured?: boolean;
-  sdkState?: string;
-  sdkLastSeen?: number;
-  sdkReady?: boolean;
   localAllowed?: boolean;
   leaseExpiresAt?: number;
   leaseRemainingSeconds?: number;
@@ -102,16 +92,11 @@ export interface CloudPushView {
   configured: boolean;
   authorizationUrl: string;
   consoleTrial: boolean;
-  sdkTokenSaved: boolean;
   registered: boolean;
   state: string;
   scope: string;
   preview: boolean;
   replyEnabled: boolean;
-  sdkConfigured: boolean;
-  sdkState: string;
-  sdkLastSeen: number;
-  sdkReady: boolean;
   notifyRegistered: boolean;
   notifyPaired: boolean;
   notifyEnabled: boolean;
@@ -171,9 +156,8 @@ export function cloudPushSupported(): boolean {
 
 export function emptyCloudPushView(): CloudPushView {
   const view: CloudPushView = {
-    supported: false, configured: false, authorizationUrl: '', consoleTrial: false, sdkTokenSaved: false,
+    supported: false, configured: false, authorizationUrl: '', consoleTrial: false,
     registered: false, state: 'off', scope: '', preview: false, replyEnabled: false,
-    sdkConfigured: false, sdkState: '', sdkLastSeen: 0, sdkReady: false,
     notifyRegistered: false, notifyPaired: false, notifyEnabled: true, notifyShowBody: true, lastNotificationAt: 0
   };
   return view;
@@ -234,8 +218,6 @@ export class CloudPushService {
     result.configured = this.isConfigured();
     result.authorizationUrl = this.authorizationUrl;
     result.consoleTrial = this.consoleTrial;
-    result.sdkTokenSaved = profileId.length > 0 &&
-      CoreServices.prefs.getString(SDK_TOKEN_KEY_PREFIX + profileId, '').length > 0;
     result.notifyEnabled = CoreServices.prefs.getBoolean(NOTIFY_ENABLED_KEY, true);
     result.notifyShowBody = CoreServices.prefs.getBoolean(NOTIFY_SHOW_BODY_KEY, true);
     if (!result.supported || profileId.length === 0) {
@@ -248,10 +230,6 @@ export class CloudPushService {
       result.state = binding.state;
       result.scope = binding.scope;
       result.replyEnabled = binding.replyEnabled;
-      result.sdkConfigured = binding.sdkConfigured === true;
-      result.sdkState = binding.sdkState ?? '';
-      result.sdkLastSeen = binding.sdkLastSeen ?? 0;
-      result.sdkReady = binding.sdkReady === true;
     }
     return result;
   }
@@ -266,7 +244,7 @@ export class CloudPushService {
           http.RequestMethod.GET, binding.credential);
         this.applyStatus(binding, status);
       } catch (err) {
-        binding.sdkReady = false;
+        CoreServices.logger.warn('CloudPush', 'push binding status refresh deferred');
       }
       await this.write(profileId, binding);
     });
@@ -562,25 +540,6 @@ export class CloudPushService {
     }
   }
 
-  async saveMuseSdkToken(profileId: string, raw: string): Promise<void> {
-    if (!CLOUD_SERVICES_ENABLED) { return; }
-    const token: string = raw.trim();
-    if (!SDK_TOKEN_PATTERN.test(token)) {
-      throw new Error('Muse SDK 令牌格式无效');
-    }
-    await this.serialize(async (): Promise<void> => {
-      const sealed: string = await CoreServices.vault.encryptString(token);
-      await CoreServices.prefs.putStringDurable(SDK_TOKEN_KEY_PREFIX + profileId, sealed);
-    });
-  }
-
-  async clearMuseSdkToken(profileId: string): Promise<void> {
-    if (!CLOUD_SERVICES_ENABLED) { return; }
-    await this.serialize(async (): Promise<void> => {
-      await CoreServices.prefs.putStringDurable(SDK_TOKEN_KEY_PREFIX + profileId, '');
-    });
-  }
-
   private async requirePermission(context: common.UIAbilityContext): Promise<void> {
     try {
       if (!await notificationManager.isNotificationEnabled()) {
@@ -686,11 +645,6 @@ export class CloudPushService {
     binding.state = status.state === 'active' || status.state === 'testing' ? status.state : 'off';
     binding.scope = status.scope === 'account' || status.scope === 'test' ? status.scope : '';
     binding.replyEnabled = binding.state === 'active' && binding.scope === 'account' && status.replyEnabled === true;
-    binding.sdkConfigured = status.sdkConfigured === true;
-    binding.sdkState = status.sdkState ?? '';
-    binding.sdkLastSeen = typeof status.sdkLastSeen === 'number' && Number.isFinite(status.sdkLastSeen)
-      ? status.sdkLastSeen : 0;
-    binding.sdkReady = status.sdkReady === true;
   }
 
   private async bindSystem(profileId: string, binding: CloudPushStoredBinding): Promise<void> {

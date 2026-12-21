@@ -10,7 +10,6 @@ const HTTPS_PREFIX: string = 'https://';
 
 /** Primary home page loaded by the web host. */
 export const MUSE_HOME_URL: string = 'https://muse.ai';
-export const MUSE_SDK_TOKENS_URL: string = 'https://gadgets.muse.ai/settings/sdk-tokens';
 
 /** This private build enrolls one phone without a public gateway. */
 export const CLOUD_SERVICES_ENABLED: boolean = true;

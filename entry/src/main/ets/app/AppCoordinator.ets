@@ -7106,20 +7106,6 @@ export class AppCoordinator {
     }
   }
 
-  async saveCloudPushMuseSdkToken(profileId: string, token: string): Promise<void> {
-    if (!this.initialized || this.switching || this.activeProfile.id !== profileId || this.activeProfile.isIncognito) {
-      throw new Error('请在当前 Muse 账号保存令牌');
-    }
-    await this.cloudPush.saveMuseSdkToken(profileId, token);
-  }
-
-  async clearCloudPushMuseSdkToken(profileId: string): Promise<void> {
-    if (!this.initialized || this.switching || this.activeProfile.id !== profileId || this.activeProfile.isIncognito) {
-      throw new Error('请在当前 Muse 账号移除令牌');
-    }
-    await this.cloudPush.clearMuseSdkToken(profileId);
-  }
-
   async openCloudPushAuthorization(profileId: string): Promise<void> {
     const state: CloudPushView = await this.cloudPush.view(profileId);
     const context: common.UIAbilityContext | null = this.context;
@@ -7148,7 +7134,6 @@ export class AppCoordinator {
     if (this.activeProfile.id === profileId) { this.stopLocalPushPresence(); }
     try {
       await this.cloudPush.disable(profileId, true);
-      await this.cloudPush.clearMuseSdkToken(profileId);
       return true;
     } catch (err) {
       if (this.activeProfile.id === profileId) { this.pollLocalPushReceiver(); }
