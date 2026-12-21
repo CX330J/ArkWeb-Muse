@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build:test": "tsc --outDir .test-dist",
+    "build:test": "tsc --noEmit false --outDir .test-dist",
     "test": "npm run build:test && node --test test/worker.test.mjs"
   },
   "devDependencies": {

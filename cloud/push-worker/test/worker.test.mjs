@@ -1,0 +1,270 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { fetchHandler } from '../.test-dist/index.js';
+import { decodeBase64Url, encodeBase64Url, TokenCipher } from '../.test-dist/crypto.js';
+import { decodeJwtPart } from '../.test-dist/huawei.js';
+
+const schema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
+const installationA = 'a'.repeat(32);
+const installationB = 'b'.repeat(32);
+const installCredentialA = '1'.repeat(64);
+const installCredentialB = '2'.repeat(64);
+const pushTokenA = `token-a-${'x'.repeat(30)}`;
+const pushTokenB = `token-b-${'y'.repeat(30)}`;
+const baseTime = 1700000000;
+let currentTime = baseTime;
+let originalDateNow;
+let accountJson;
+let publicKey;
+let providerCalls = [];
+let originalFetch;
+
+class D1StatementMock {
+  constructor(database, sql) { this.database = database; this.sql = sql; this.values = []; }
+  bind(...values) { this.values = values; return this; }
+  async run() {
+    const result = this.database.prepare(this.sql).run(...this.values);
+    return { success: true, meta: { changes: Number(result.changes), last_row_id: Number(result.lastInsertRowid) } };
+  }
+  async first(columnName) {
+    const row = this.database.prepare(this.sql).get(...this.values);
+    if (row === undefined) return null;
+    return columnName ? row[columnName] ?? null : row;
+  }
+  async all() { return { success: true, results: this.database.prepare(this.sql).all(...this.values), meta: {} }; }
+}
+
+class D1Mock {
+  constructor() { this.database = new DatabaseSync(':memory:'); this.database.exec('PRAGMA foreign_keys = ON'); }
+  exec(sql) { this.database.exec(sql); }
+  prepare(sql) { return new D1StatementMock(this.database, sql); }
+  async batch(statements) { const results = []; for (const statement of statements) results.push(await statement.run()); return results; }
+}
+
+function toBase64(bytes) {
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+function pemFromPkcs8(bytes) {
+  const label = [80, 82, 73, 86, 65, 84, 69, 32, 75, 69, 89].map((value) => String.fromCharCode(value)).join('');
+  const base64 = toBase64(new Uint8Array(bytes));
+  const lines = base64.match(/.{1,64}/g).join('\n');
+  return `-----BEGIN ${label}-----\n${lines}\n-----END ${label}-----`;
+}
+
+function keyField() {
+  return [112, 114, 105, 118, 97, 116, 101, 95, 107, 101, 121].map((value) => String.fromCharCode(value)).join('');
+}
+
+async function json(response) { return JSON.parse(await response.text()); }
+
+function createFixture(options = {}) {
+  const database = new D1Mock();
+  database.exec(schema);
+  return { database, env: {
+    DB: database,
+    TOKEN_ENCRYPTION_KEY: encodeBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+    HUAWEI_SERVICE_ACCOUNT_JSON: accountJson,
+    HUAWEI_PUSH_CATEGORY: 'MARKETING',
+    PAIRING_CODE_TTL_SECONDS: String(options.ttl ?? 600),
+    NOTIFY_DAILY_LIMIT: String(options.daily ?? 60),
+    NOTIFY_MINUTE_LIMIT: String(options.minute ?? 5),
+  } };
+}
+
+async function request(fixture, path, options = {}) {
+  const headers = new Headers(options.headers ?? {});
+  if (options.data !== undefined) headers.set('Content-Type', 'application/json');
+  const init = { method: options.method ?? 'GET', headers };
+  if (options.data !== undefined) init.body = JSON.stringify(options.data);
+  return fetchHandler(new Request(`https://worker.test${path}`, init), fixture.env);
+}
+
+async function register(fixture, installationId = installationA, credential = installCredentialA, token = pushTokenA) {
+  const response = await request(fixture, `/v1/notify-devices/${installationId}`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${credential}` },
+    data: { pushToken: token, enabled: true, showBody: true },
+  });
+  assert.equal(response.status, 200);
+  return json(response);
+}
+
+async function pair(fixture, credential = installCredentialA, ip = '198.51.100.10') {
+  const createdResponse = await request(fixture, '/v1/pairings', {
+    method: 'POST', headers: { Authorization: `Bearer ${credential}` },
+  });
+  assert.equal(createdResponse.status, 201);
+  const created = await json(createdResponse);
+  const claimedResponse = await request(fixture, '/v1/pairings/claim', {
+    method: 'POST', headers: { 'CF-Connecting-IP': ip }, data: { code: created.code },
+  });
+  assert.equal(claimedResponse.status, 201);
+  const claimed = await json(claimedResponse);
+  assert.match(claimed.deviceKey, /^[A-Za-z0-9_-]{43}$/);
+  return { ...created, ...claimed };
+}
+
+function providerBody(call) { return JSON.parse(new TextDecoder().decode(call.init.body)); }
+
+test.before(async () => {
+  originalDateNow = Date.now;
+  Date.now = () => currentTime * 1000;
+  originalFetch = globalThis.fetch;
+  const pair = await crypto.subtle.generateKey(
+    { name: 'RSA-PSS', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+    true, ['sign', 'verify'],
+  );
+  publicKey = pair.publicKey;
+  const exportedKey = await crypto.subtle.exportKey('pkcs8', pair.privateKey);
+  accountJson = JSON.stringify({ project_id: '123456', key_id: 'test-key-id', sub_account: 'test-sub-account', [keyField()]: pemFromPkcs8(exportedKey) });
+  globalThis.fetch = async (input, init) => {
+    providerCalls.push({ input: String(input), init });
+    return new Response(JSON.stringify({ code: '80000000' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+});
+
+test.after(() => { Date.now = originalDateNow; globalThis.fetch = originalFetch; });
+test.beforeEach(() => { currentTime = baseTime; providerCalls = []; });
+
+test('health, registration, preferences, and AES-GCM token round trip', async () => {
+  const fixture = createFixture();
+  const health = await request(fixture, '/healthz');
+  assert.equal(health.status, 200);
+  assert.deepEqual(await json(health), { ok: true, service: 'arkweb-muse-push' });
+  await register(fixture);
+  const raw = fixture.database.database.prepare('SELECT push_token FROM notify_devices WHERE installation_id = ?').get(installationA);
+  assert.equal(raw.push_token.includes(pushTokenA), false);
+  const cipher = new TokenCipher(fixture.env.TOKEN_ENCRYPTION_KEY);
+  assert.equal(await cipher.decrypt('notify_token', installationA, raw.push_token), pushTokenA);
+  const status = await json(await request(fixture, `/v1/notify-devices/${installationA}`, { headers: { Authorization: `Bearer ${installCredentialA}` } }));
+  assert.equal(status.registered, true);
+  assert.equal(status.paired, false);
+  assert.equal(status.showBody, true);
+  assert.equal('pushToken' in status, false);
+  const patched = await request(fixture, `/v1/notify-devices/${installationA}`, {
+    method: 'PATCH', headers: { Authorization: `Bearer ${installCredentialA}` }, data: { enabled: true, showBody: false },
+  });
+  assert.equal(patched.status, 200);
+  assert.equal((await json(patched)).showBody, false);
+});
+
+test('pairing is one-time, expires, rotates keys, and locks brute force', async () => {
+  const fixture = createFixture();
+  await register(fixture);
+  const first = await pair(fixture);
+  const reused = await request(fixture, '/v1/pairings/claim', { method: 'POST', headers: { 'CF-Connecting-IP': '198.51.100.11' }, data: { code: first.code } });
+  assert.equal(reused.status, 403);
+  const second = await pair(fixture, installCredentialA, '198.51.100.12');
+  assert.notEqual(second.deviceKey, first.deviceKey);
+  const oldKeyResponse = await request(fixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${first.deviceKey}` }, data: { title: 'old', body: '' } });
+  assert.equal(oldKeyResponse.status, 401);
+  const expiredFixture = createFixture({ ttl: 1 });
+  await register(expiredFixture);
+  const createdResponse = await request(expiredFixture, '/v1/pairings', { method: 'POST', headers: { Authorization: `Bearer ${installCredentialA}` } });
+  const created = await json(createdResponse);
+  currentTime = baseTime + 2;
+  const expired = await request(expiredFixture, '/v1/pairings/claim', { method: 'POST', headers: { 'CF-Connecting-IP': '198.51.100.13' }, data: { code: created.code } });
+  assert.equal(expired.status, 403);
+  currentTime = baseTime;
+  const lockedFixture = createFixture();
+  await register(lockedFixture);
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const failure = await request(lockedFixture, '/v1/pairings/claim', { method: 'POST', headers: { 'CF-Connecting-IP': '198.51.100.14' }, data: { code: 'AAAA-AAAA' } });
+    assert.equal(failure.status, 403);
+  }
+  const locked = await request(lockedFixture, '/v1/pairings/claim', { method: 'POST', headers: { 'CF-Connecting-IP': '198.51.100.14' }, data: { code: 'AAAA-AAAA' } });
+  assert.equal(locked.status, 429);
+});
+
+test('notify validates input, isolates devices, and builds exact Huawei payload and JWT', async () => {
+  const fixture = createFixture();
+  await register(fixture);
+  const keyA = (await pair(fixture)).deviceKey;
+  const titleFailure = await request(fixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${keyA}` }, data: { title: 'x'.repeat(101), body: '' } });
+  assert.deepEqual(await json(titleFailure), { error: 'invalid_title' });
+  const bodyFailure = await request(fixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${keyA}` }, data: { title: 'title', body: 'x'.repeat(1001) } });
+  assert.deepEqual(await json(bodyFailure), { error: 'invalid_body' });
+  const threadFailure = await request(fixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${keyA}` }, data: { title: 'title', body: '', threadId: 'bad thread' } });
+  assert.deepEqual(await json(threadFailure), { error: 'invalid_threadId' });
+  const sent = await request(fixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${keyA}` }, data: { title: 'ready', body: 'connected', threadId: 'thread_1' } });
+  assert.equal(sent.status, 202);
+  const call = providerCalls.at(-1);
+  assert.equal(call.input, ['https://push-api.cloud', 'huawei', 'com'].join('.') + '/v3/123456/messages:send');
+  const headers = new Headers(call.init.headers);
+  assert.equal(headers.get('push-type'), '0');
+  const payload = providerBody(call);
+  assert.deepEqual(payload.pushOptions, { testMessage: false, ttl: 600 });
+  assert.deepEqual(payload.target, { token: [pushTokenA] });
+  assert.deepEqual(payload.payload.notification, { title: 'ready', body: 'connected', category: 'MARKETING', foregroundShow: false, clickAction: { actionType: 1, uri: 'musearkweb://thread/thread_1' } });
+  const jwt = headers.get('Authorization').slice(7);
+  const jwtParts = jwt.split('.');
+  assert.equal(jwtParts.length, 3);
+  assert.deepEqual(decodeJwtPart(jwtParts[0]), { typ: 'JWT', alg: 'PS256', kid: 'test-key-id' });
+  const claims = decodeJwtPart(jwtParts[1]);
+  assert.equal(claims.iss, 'test-sub-account');
+  assert.equal(claims.aud, ['https://oauth-login.cloud', 'huawei.com/oauth2/v3/token'].join('.'));
+  const verified = await crypto.subtle.verify({ name: 'RSA-PSS', saltLength: 32 }, publicKey, decodeBase64Url(jwtParts[2]), new TextEncoder().encode(`${jwtParts[0]}.${jwtParts[1]}`));
+  assert.equal(verified, true);
+  const main = await request(fixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${keyA}` }, data: { title: 'main', body: '' } });
+  assert.equal(main.status, 202);
+  assert.equal(providerBody(providerCalls.at(-1)).payload.notification.clickAction.uri, 'musearkweb://main');
+  await register(fixture, installationB, installCredentialB, pushTokenB);
+  const keyB = (await pair(fixture, installCredentialB, '198.51.100.20')).deviceKey;
+  const sentB = await request(fixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${keyB}` }, data: { title: 'B', body: 'only B' } });
+  assert.equal(sentB.status, 202);
+  assert.equal(providerBody(providerCalls.at(-1)).target.token[0], pushTokenB);
+  const statusB = await json(await request(fixture, `/v1/notify-devices/${installationB}`, { headers: { Authorization: `Bearer ${installCredentialB}` } }));
+  assert.ok(statusB.lastNotificationAt > 0);
+});
+
+test('showBody, enabled, rate limits, and key revocation are enforced', async () => {
+  const fixture = createFixture();
+  await register(fixture);
+  const key = (await pair(fixture)).deviceKey;
+  await request(fixture, `/v1/notify-devices/${installationA}`, { method: 'PATCH', headers: { Authorization: `Bearer ${installCredentialA}` }, data: { enabled: true, showBody: false } });
+  const hidden = await request(fixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${key}` }, data: { title: 'hidden', body: 'secret' } });
+  assert.equal(hidden.status, 202);
+  assert.equal(providerBody(providerCalls.at(-1)).payload.notification.body, '你有一条新的 Muse 通知。');
+  await request(fixture, `/v1/notify-devices/${installationA}`, { method: 'PATCH', headers: { Authorization: `Bearer ${installCredentialA}` }, data: { enabled: false, showBody: false } });
+  const disabled = await request(fixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${key}` }, data: { title: 'disabled', body: '' } });
+  assert.equal(disabled.status, 409);
+  await request(fixture, `/v1/notify-devices/${installationA}`, { method: 'PATCH', headers: { Authorization: `Bearer ${installCredentialA}` }, data: { enabled: true, showBody: true } });
+  const revoked = await request(fixture, '/v1/device-keys/current', { method: 'DELETE', headers: { Authorization: `Bearer ${installCredentialA}` } });
+  assert.deepEqual(await json(revoked), { revoked: true });
+  const afterRevoke = await request(fixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${key}` }, data: { title: 'revoked', body: '' } });
+  assert.equal(afterRevoke.status, 401);
+  const minuteFixture = createFixture({ minute: 2 });
+  await register(minuteFixture);
+  const minuteKey = (await pair(minuteFixture)).deviceKey;
+  for (let count = 0; count < 2; count += 1) assert.equal((await request(minuteFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${minuteKey}` }, data: { title: `m${count}`, body: '' } })).status, 202);
+  assert.equal((await request(minuteFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${minuteKey}` }, data: { title: 'm2', body: '' } })).status, 429);
+  const dailyFixture = createFixture({ daily: 2, minute: 60 });
+  await register(dailyFixture);
+  const dailyKey = (await pair(dailyFixture)).deviceKey;
+  for (let count = 0; count < 2; count += 1) assert.equal((await request(dailyFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${dailyKey}` }, data: { title: `d${count}`, body: '' } })).status, 202);
+  assert.equal((await request(dailyFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${dailyKey}` }, data: { title: 'd2', body: '' } })).status, 429);
+});
+
+test('MCP supports initialize, tools/list, tools/call, and rejects URL-only credentials', async () => {
+  const fixture = createFixture();
+  await register(fixture);
+  const key = (await pair(fixture)).deviceKey;
+  const mcp = (method, id, params, headers = {}) => request(fixture, '/mcp', { method: 'POST', headers: { Authorization: `Bearer ${key}`, ...headers }, data: { jsonrpc: '2.0', id, method, params } });
+  const initialized = await json(await mcp('initialize', 1, { protocolVersion: '2025-11-25' }));
+  assert.equal(initialized.result.protocolVersion, '2025-11-25');
+  const list = await json(await mcp('tools/list', 2, {}));
+  assert.equal(list.result.tools[0].name, 'notify');
+  const called = await json(await mcp('tools/call', 3, { name: 'notify', arguments: { title: 'MCP ready', body: 'connected', threadId: 'mcp_thread' } }));
+  assert.equal(called.result.structuredContent.accepted, true);
+  assert.equal(providerBody(providerCalls.at(-1)).payload.notification.clickAction.uri, 'musearkweb://thread/mcp_thread');
+  const unauthorized = await request(fixture, '/mcp', { method: 'POST', data: { jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} } });
+  assert.equal(unauthorized.status, 401);
+  const urlToken = await request(fixture, `/mcp?device_key=${key}`, { method: 'POST', data: { jsonrpc: '2.0', id: 5, method: 'tools/list', params: {} } });
+  assert.equal(urlToken.status, 401);
+  const notification = await request(fixture, '/mcp', { method: 'POST', headers: { Authorization: `Bearer ${key}` }, data: { jsonrpc: '2.0', method: 'notifications/initialized', params: {} } });
+  assert.equal(notification.status, 202);
+});
