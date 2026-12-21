@@ -1348,8 +1348,13 @@ export default function webPerformanceTest() {
           'if(strong){if(holdTimer){clearTimeout(holdTimer);holdTimer=0;}checkHold();}'))
           .assertTrue();
         expect(ICON_BOOST_JS.includes('else{scheduleHoldCheck();}')).assertTrue();
-        expect(ICON_BOOST_JS.includes('if(navProbe(an,fromNav)){')).assertTrue();
-        expect(ICON_BOOST_JS.includes('if(navProbe(rn,fromNav)){strong=true;')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'entry.added.push({node:an0,styleHit:anStyle,navHit:anNav});')).assertTrue();
+        expect(ICON_BOOST_JS.includes(
+          'entry.removed.push({node:rn0,styleHit:rnStyle,navHit:rnNav});')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(an.navHit){')).assertTrue();
+        expect(ICON_BOOST_JS.includes('if(rn.navHit){strong=true;hit=true;}')).assertTrue();
+        expect(ICON_BOOST_JS.includes('navMutations.push(entry)')).assertTrue();
         // The 46A nav scan is still gated on a real bottom nav, and the
         // overlay-only forced record + laser-scoped nav reset are unchanged.
         expect(ICON_BOOST_JS.includes('if(nav){try{scanNavSvg(an,nav);}catch(e){}}')).assertTrue();

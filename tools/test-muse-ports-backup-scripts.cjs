@@ -159,8 +159,11 @@ function portCases() {
     const probe = section(webScripts, "'var navProbe=", "'var scheduleHoldCheck=");
     assert.ok(probe.includes('VEC.indexOf(nm)>=0){return false;}'));
     assert.doesNotMatch(probe, /offset(?:Height|Width)|getBoundingClientRect|getComputedStyle/);
-    assert.match(webScripts, /if\(navProbe\(an,fromNav\)\)\{/);
-    assert.match(webScripts, /if\(navProbe\(rn,fromNav\)\)\{strong=true;hit=true;\}/);
+    assert.match(webScripts, /entry\.added\.push\(\{node:an0,styleHit:anStyle,navHit:anNav\}\);/);
+    assert.match(webScripts, /entry\.removed\.push\(\{node:rn0,styleHit:rnStyle,navHit:rnNav\}\);/);
+    assert.match(webScripts, /if\(an\.navHit\)\{/);
+    assert.match(webScripts, /if\(rn\.navHit\)\{strong=true;hit=true;\}/);
+    assert.match(webScripts, /navMutations\.push\(entry\)/);
   });
   console.log('PASS total=' + passed);
 })().catch(err => { console.error(err); process.exitCode = 1; });

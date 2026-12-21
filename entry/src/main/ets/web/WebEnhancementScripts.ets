@@ -2224,40 +2224,38 @@ const ICON_BOOST_JS_BODY: string =
   'try{' +
   'if(window.MutationObserver){' +
   'var navMutations=[],navMutationFrame=0;' +
-  'var processNavMutations=function(ms){try{if(heavyPaused){return;}' +
+  'var processNavMutations=function(entries){try{if(heavyPaused){return;}' +
   'if(!armed){return;}' +
   'var hit=false,strong=false,nav=null;' +
-  'for(var i=0;i<ms.length;i++){' +
-  'var ad=(ms[i]&&ms[i].addedNodes)||[],rm=(ms[i]&&ms[i].removedNodes)||[],j;' +
-  // Streaming text churn usually adds/removes only text nodes: skip the
-  // ancestor closest() walks entirely when no element node changed.
-  'var hasEl=false;' +
-  'for(j=0;j<ad.length;j++){var a0=ad[j];if(a0&&a0.nodeType===1&&a0!==ov){hasEl=true;break;}}' +
-  'if(!hasEl){for(j=0;j<rm.length;j++){var r0=rm[j];if(r0&&r0.nodeType===1&&r0!==ov){hasEl=true;break;}}}' +
-  'if(!hasEl){continue;}' +
-  'var owner=ms[i]&&ms[i].target;' +
+  'for(var i=0;i<entries.length;i++){' +
+  // The observer callback caches one cheap probe result per changed element;
+  // the frame phase consumes the metadata instead of probing the same
+  // subtree a second time.
+  'var entry=entries[i],rec=entry&&entry.record,ad=entry&&entry.added||[],rm=entry&&entry.removed||[],j;' +
+  'if(!rec||(!ad.length&&!rm.length)){continue;}' +
+  'var owner=rec.target;' +
   'if(owner&&(owner.isContentEditable||owner.tagName==="TEXTAREA"||owner.tagName==="INPUT"||(owner.closest&&owner.closest("dialog,[role=dialog]")))){continue;}' +
-  'var fromNav=!!(owner&&owner.closest&&owner.closest("nav"));' +
   'for(j=0;j<ad.length;j++){var an=ad[j];' +
-  'if(an&&an.nodeType===1&&an!==ov){' +
-  'if(an.matches&&an.matches("style,link[rel=stylesheet]")){hit=true;}' +
+  'if(an&&an.node&&an.node!==ov){' +
+  'if(an.styleHit){hit=true;}' +
   // Iteration 49D: only a mutation that actually touches <nav>/<svg> pays
-  // the nav lookup + subtree scan; streaming text churn skips both.
-  'if(navProbe(an,fromNav)){' +
+  // the nav lookup + subtree scan; streaming text churn skips both. The
+  // callback already performed this probe and attached the result to `an`.
+  'if(an.navHit){' +
   'hit=true;strong=true;' +
   'if(!nav){nav=bottomNav();}' +
   // Iteration 46A: only the nav-touching ADDED subtree is scanned, and only
   // when a bottom nav exists, so a newly replaced nav <svg> is queued for
   // the 1-frame reset. Never a full-document SVG scan.
-  'if(nav){try{scanNavSvg(an,nav);}catch(e){}}' +
+  'if(nav){try{scanNavSvg(an.node,nav);}catch(e){}}' +
   '}}' +
   '}' +
   'for(j=0;j<rm.length;j++){var rn=rm[j];' +
-  'if(rn&&rn.nodeType===1&&rn!==ov){' +
-  'if(rn.matches&&rn.matches("style,link[rel=stylesheet]")){hit=true;}' +
+  'if(rn&&rn.node&&rn.node!==ov){' +
+  'if(rn.styleHit){hit=true;}' +
   // A removed subtree that contained <nav>/<svg> is the hydration teardown:
   // mark it strong for the next coalesced frame.
-  'if(navProbe(rn,fromNav)){strong=true;hit=true;}}' +
+  'if(rn.navHit){strong=true;hit=true;}}' +
   '}' +
   '}' +
   'if(!hit){return;}' +
@@ -2267,11 +2265,12 @@ const ICON_BOOST_JS_BODY: string =
   '}catch(e){}};' +
   'mo=new MutationObserver(function(ms){if(!armed||heavyPaused){return;}' +
   'for(var m=0;m<ms.length&&navMutations.length<96;m++){' +
-  'var rec=ms[m],changed=[].slice.call(rec.addedNodes||[]).concat([].slice.call(rec.removedNodes||[])),hit=false,fromNav=false;' +
-  'for(var c=0;c<changed.length;c++){var node=changed[c];if(!node||node.nodeType!==1){continue;}' +
-  'if(!fromNav){fromNav=!!(rec.target&&rec.target.closest&&rec.target.closest("nav"));}' +
-  'if(navProbe(node,fromNav)||(node.matches&&node.matches("style,link[rel=stylesheet]"))){hit=true;break;}}' +
-  'if(hit){navMutations.push(rec);}}if(!navMutations.length){return;}' +
+  // Keep the record plus one probe result per changed element. This removes
+  // duplicate navProbe/closest work from the requestAnimationFrame phase.
+  'var rec=ms[m],ad=[].slice.call(rec.addedNodes||[]),rm=[].slice.call(rec.removedNodes||[]),fromNav=false,fromNavKnown=false,entry={record:rec,fromNav:false,added:[],removed:[],hit:false,strong:false};' +
+  'for(var a=0;a<ad.length;a++){var an0=ad[a];if(!an0||an0.nodeType!==1||an0===ov){continue;}if(!fromNavKnown){fromNav=!!(rec.target&&rec.target.closest&&rec.target.closest("nav"));fromNavKnown=true;entry.fromNav=fromNav;}var anStyle=!!(an0.matches&&an0.matches("style,link[rel=stylesheet]")),anNav=navProbe(an0,fromNav);entry.added.push({node:an0,styleHit:anStyle,navHit:anNav});if(anStyle||anNav){entry.hit=true;}if(anNav){entry.strong=true;}}' +
+  'for(var r=0;r<rm.length;r++){var rn0=rm[r];if(!rn0||rn0.nodeType!==1||rn0===ov){continue;}if(!fromNavKnown){fromNav=!!(rec.target&&rec.target.closest&&rec.target.closest("nav"));fromNavKnown=true;entry.fromNav=fromNav;}var rnStyle=!!(rn0.matches&&rn0.matches("style,link[rel=stylesheet]")),rnNav=navProbe(rn0,fromNav);entry.removed.push({node:rn0,styleHit:rnStyle,navHit:rnNav});if(rnStyle||rnNav){entry.hit=true;}if(rnNav){entry.strong=true;}}' +
+  'if(entry.hit){navMutations.push(entry);}}if(!navMutations.length){return;}' +
   'if(navMutationFrame){return;}navMutationFrame=requestAnimationFrame(function(){' +
   'navMutationFrame=0;var batch=navMutations;navMutations=[];processNavMutations(batch);});});' +
   'mo.observe(document.documentElement||document,{childList:true,subtree:true});' +
