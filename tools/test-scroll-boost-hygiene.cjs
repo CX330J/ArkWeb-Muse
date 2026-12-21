@@ -106,7 +106,11 @@ class FakePumpFactory {
   get last() { return this.pumps[this.pumps.length - 1] || null; }
 }
 
-function makeBooster(host, factory) {
+function makeBooster(host, factory, frameListener = () => {}) {
+  return new DisplaySync120HzBooster(frameListener, host, () => factory.create());
+}
+
+function makeListenerlessBooster(host, factory) {
   return new DisplaySync120HzBooster(undefined, host, () => factory.create());
 }
 
@@ -125,6 +129,19 @@ test('shouldAllowScrollBoost requires foreground and a positive visible ratio', 
   assert.equal(shouldAllowScrollBoost(true, Number.POSITIVE_INFINITY), false);
   assert.equal(shouldAllowScrollBoost(false, 1), false);
   assert.equal(shouldAllowScrollBoost(false, 0), false);
+});
+
+test('listenerless boost keeps the 120Hz range without a frame callback subscription', () => {
+  const host = new FakeTimerHost();
+  const factory = new FakePumpFactory();
+  const booster = makeListenerlessBooster(host, factory);
+  booster.boostFor(600);
+  assert.equal(booster.isRunning(), true);
+  assert.deepEqual(factory.last.range, { expected: 120, min: 60, max: 120 });
+  assert.equal(factory.last.onCount, 0, 'no empty UI-thread frame callback is registered');
+  booster.stop();
+  assert.equal(factory.last.offCount, 0, 'stop does not detach an unsubscribed frame callback');
+  booster.dispose();
 });
 
 test('stop idles and reuses the pump while resetting coalescing for the next gesture', () => {

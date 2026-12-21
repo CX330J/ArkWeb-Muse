@@ -1160,6 +1160,8 @@ export struct ControlHubSheet {
       }
       .width('100%')
       .layoutWeight(1)
+      .backgroundColor(this.palette().bgPage)
+      .clip(true)
       .alignItems(HorizontalAlign.Start)
     }
     .width('100%')

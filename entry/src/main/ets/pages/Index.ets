@@ -594,15 +594,15 @@ struct Index {
                   action.dismiss();
                 }
               },
+            onWillSpringBackWhenDismiss: (_action: SpringBackAction): void => {},
             onAppear: (): void => { this.coordinator.onHubSurfaceAppeared(); },
-            // Half-screen first, swipe up to full-screen. FOLLOW_DETENT
-            // updates content size after the detent settles, so a downward
-            // drag does not fight a per-frame layout resize.
+            // Half-screen first, swipe up to full-screen. CONTINUOUS keeps
+            // the tab viewport in step with the detent on every drag frame.
             detents: [SheetSize.MEDIUM, SheetSize.LARGE],
             detentSelection: this.hubSheetSize(),
             onDetentsDidChange: (heightPx: number): void => { this.rememberHubSize(heightPx); },
             preferType: SheetType.BOTTOM,
-            scrollSizeMode: ScrollSizeMode.FOLLOW_DETENT,
+            scrollSizeMode: ScrollSizeMode.CONTINUOUS,
             dragBar: true,
             // ControlHubSheet renders its own header ✕ — no double close.
             showClose: false,
