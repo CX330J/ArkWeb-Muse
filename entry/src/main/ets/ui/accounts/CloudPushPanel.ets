@@ -43,7 +43,6 @@ export struct CloudPushPanel {
 
   aboutToAppear(): void {
     this.disposed = false;
-    this.historyItems = loadNotificationHistory();
     this.onProfileChanged();
   }
 
@@ -88,7 +87,6 @@ export struct CloudPushPanel {
     this.notifyExpiresAt = 0;
     this.notifyCountdownSeconds = 0;
     this.historyVisible = false;
-    this.historyItems = loadNotificationHistory();
     this.clearNotifyCountdownTimer();
     const cached: CloudPushView | undefined = profileCache.get(this.profileId);
     this.viewState = cached === undefined ? emptyCloudPushView() : cached;
