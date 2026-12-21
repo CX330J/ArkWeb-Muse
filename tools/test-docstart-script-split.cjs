@@ -17,21 +17,10 @@ function compile(relative, imports) {
   return module.exports;
 }
 
-const web = compile('web/WebEnhancementScripts', {
-  '../core/notifications/NotificationModels': {
-    SESSION_COOLDOWN_MS: 5000, TAG_COOLDOWN_MS: 1500, TITLE_STARTUP_GRACE_MS: 1500,
-    CHAT_NOTIFICATION_PREVIEW_CHARS: 200
-  },
-  './WebLifecycle': {
-    FB_CONTENT_CDN_ORIGIN: 'https://scontent.xx.fbcdn.net',
-    FB_STATIC_CDN_ORIGIN: 'https://static.xx.fbcdn.net',
-    MUSE_PERF_LOG_PREFIX: '[MUSE_PERF] '
-  },
-  './WebNotificationKeyboard': compile('web/WebNotificationKeyboard', {}),
-  './WebNotificationContent': compile('web/WebNotificationContent', {
-    '../core/notifications/NotificationModels': { CHAT_NOTIFICATION_PREVIEW_CHARS: 200 }
-  })
-});
+// Reuse the established ETS/native-kit fixture, loading all real script dependencies.
+// Empty content/receiver mocks used to inject the text "undefined" into this budget.
+require('./test-notification-content.cjs');
+const web = require('../entry/src/main/ets/web/WebEnhancementScripts.ets');
 const fingerprint = compile('fingerprint/FingerprintScriptBuilder', {
   '../contracts/ProfileContracts': {}
 });
@@ -98,3 +87,5 @@ assert.doesNotMatch(coordinator, /fingerprintScript:[\s\S]*?scriptRules:\s*\['\*
   'fingerprint injection is never wildcard scoped');
 
 console.log('PASS document-start byte budgets, synchronous fingerprint hooks and deferred enhancement split');
+console.log(JSON.stringify({ notificationBridgeBytes: utf8Bytes(web.WEB_NOTIFICATION_BRIDGE_JS),
+  documentStartEnhancementBytes: startBytes, documentEndEnhancementBytes: deferredBytes }));
