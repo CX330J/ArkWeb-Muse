@@ -30,8 +30,6 @@ function notificationProxy(): connection.HttpProxy {
 const INSTALLATION_KEY: string = 'cloud_push_installation';
 const SYSTEM_BINDING_KEY: string = 'cloud_push_system_binding';
 const NOTIFY_INSTALL_CREDENTIAL_KEY: string = 'cloud_push_notify_install_credential';
-const NOTIFY_ENABLED_KEY: string = 'cloud_push_notify_enabled';
-const NOTIFY_SHOW_BODY_KEY: string = 'cloud_push_notify_show_body';
 const ID_PATTERN: RegExp = /^[0-9a-f]{32}$/;
 const CODE_PATTERN: RegExp = /^[A-Za-z0-9_-]{32}$/;
 const CREDENTIAL_PATTERN: RegExp = /^[A-Za-z0-9_-]{43}$/;
@@ -223,8 +221,8 @@ export class CloudPushService {
     result.configured = this.isConfigured();
     result.authorizationUrl = this.authorizationUrl;
     result.consoleTrial = this.consoleTrial;
-    result.notifyEnabled = CoreServices.prefs.getBoolean(NOTIFY_ENABLED_KEY, true);
-    result.notifyShowBody = CoreServices.prefs.getBoolean(NOTIFY_SHOW_BODY_KEY, true);
+    result.notifyEnabled = true;
+    result.notifyShowBody = true;
     if (!result.supported || profileId.length === 0) {
       return result;
     }
@@ -259,8 +257,8 @@ export class CloudPushService {
   async refreshNotifyStatus(): Promise<CloudNotifyStatus> {
     const local: CloudNotifyStatus = {
       registered: false, paired: false,
-      enabled: CoreServices.prefs.getBoolean(NOTIFY_ENABLED_KEY, true),
-      showBody: CoreServices.prefs.getBoolean(NOTIFY_SHOW_BODY_KEY, true),
+      enabled: true,
+      showBody: true,
       lastNotificationAt: 0
     };
     if (!this.isConfigured()) { return local; }
@@ -280,11 +278,9 @@ export class CloudPushService {
           '/v1/notify-devices/' + await this.installationId(), http.RequestMethod.GET, credential);
         local.registered = status.registered === true;
         local.paired = status.paired === true;
-        local.enabled = status.enabled === true;
-        local.showBody = status.showBody === true;
+        local.enabled = true;
+        local.showBody = true;
         local.lastNotificationAt = status.lastNotificationAt ?? 0;
-        await CoreServices.prefs.putBoolean(NOTIFY_ENABLED_KEY, local.enabled);
-        await CoreServices.prefs.putBoolean(NOTIFY_SHOW_BODY_KEY, local.showBody);
         this.cacheNotifyStatus(local);
       } catch (err) {
         if (err instanceof CloudPushHttpError && err.status === 404) {
@@ -330,26 +326,6 @@ export class CloudPushService {
       }
       const prompt: string = this.buildNotifyPrompt(code);
       return { code: code, expiresAt: expiresAt, prompt: prompt };
-    });
-  }
-
-  async setNotifyPreferences(enabled: boolean, showBody: boolean): Promise<void> {
-    if (!this.isConfigured()) { throw new Error('后台推送暂不可用'); }
-    await this.serialize(async (): Promise<void> => {
-      const credential: string = await this.notifyInstallCredential(false);
-      if (credential.length === 0) { throw new Error('请先登记本机推送设备'); }
-      const status: CloudPushGatewayReply = await this.request(
-        '/v1/notify-devices/' + await this.installationId(), http.RequestMethod.PATCH, credential,
-        JSON.stringify({ enabled: enabled, showBody: showBody }));
-      await CoreServices.prefs.putBoolean(NOTIFY_ENABLED_KEY, status.enabled === true);
-      await CoreServices.prefs.putBoolean(NOTIFY_SHOW_BODY_KEY, status.showBody === true);
-      this.cacheNotifyStatus({
-        registered: status.registered === true,
-        paired: status.paired === true,
-        enabled: status.enabled === true,
-        showBody: status.showBody === true,
-        lastNotificationAt: status.lastNotificationAt ?? 0
-      });
     });
   }
 
@@ -408,18 +384,16 @@ export class CloudPushService {
 
   private async registerNotifyDevice(credential: string, token: string): Promise<void> {
     const installation: string = await this.installationId();
-    const enabled: boolean = CoreServices.prefs.getBoolean(NOTIFY_ENABLED_KEY, true);
-    const showBody: boolean = CoreServices.prefs.getBoolean(NOTIFY_SHOW_BODY_KEY, true);
     const status: CloudPushGatewayReply = await this.request('/v1/notify-devices/' + installation,
       http.RequestMethod.PUT, credential,
-      JSON.stringify({ pushToken: token, enabled: enabled, showBody: showBody }));
+      JSON.stringify({ pushToken: token, enabled: true, showBody: true }));
     this.lastNotifyToken = token;
     this.lastNotifySyncAt = Date.now();
     this.cacheNotifyStatus({
       registered: status.registered === true,
       paired: status.paired === true,
-      enabled: status.enabled === true,
-      showBody: status.showBody === true,
+      enabled: true,
+      showBody: true,
       lastNotificationAt: status.lastNotificationAt ?? 0
     });
   }

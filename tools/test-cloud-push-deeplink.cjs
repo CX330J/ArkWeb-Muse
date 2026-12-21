@@ -12,6 +12,7 @@ const ability = read('entry/src/main/ets/entryability/EntryAbility.ets');
 const panel = read('entry/src/main/ets/ui/accounts/CloudPushPanel.ets');
 const tokenStore = read('entry/src/main/ets/core/notifications/PushTokenStore.ets');
 const coordinator = read('entry/src/main/ets/app/AppCoordinator.ets');
+const cloudService = read('entry/src/main/ets/core/notifications/CloudPushService.ets');
 const moduleText = read('entry/src/main/module.json5');
 const setup = read('docs/CLOUD-PUSH-SETUP.md');
 
@@ -37,6 +38,8 @@ assert.equal(route('musearkweb://thread/' + 'a'.repeat(128)), 'https://muse.ai/t
 assert.match(ability, /onCreate\([\s\S]*?this\.extractAllowedDeepLink\(want\)/);
 assert.match(ability, /onNewWant\([\s\S]*?this\.extractAllowedDeepLink\(want\)/);
 assert.match(coordinator, /const host: NotificationNavigationHost \| null = this\.getLiveNotificationHost\(\);[\s\S]*?host\.navigate\(target\)/);
+assert.doesNotMatch(ability + coordinator, /NotificationHistoryStore|recordNotificationHistory|openNotificationHistoryThread/);
+assert.equal(fs.existsSync(path.join(root, 'entry/src/main/ets/core/notifications/NotificationHistoryStore.ets')), false);
 
 assert.match(routeSource, /shouldStartPushTokenRequest\([\s\S]+return supported && firstFrameReady && !inFlight/);
 assert.match(ability, /shouldStartPushTokenRequest\(canIUse\('SystemCapability\.Push\.PushService'\), this\.contentLoaded/);
@@ -46,8 +49,12 @@ assert.match(tokenStore, /pushService\.getToken\(\)/);
 assert.match(tokenStore, /vault\.encryptString\(token\)/);
 assert.match(tokenStore, /vault\.decryptString\(encrypted\)/);
 assert.match(panel, /复制给 Muse|生成新连接码并复制给 Muse/);
-assert.match(panel, /连接码/);
 assert.match(panel, /notifyPrompt/);
+assert.match(panel, /BUTTON_COMPACT_HEIGHT[\s\S]*?BUTTON_COMPACT_RADIUS[\s\S]*?COMPACT_INSETS/);
+assert.doesNotMatch(panel, /DropdownIndicator|expanded|Toggle\(|通知历史/);
+assert.match(cloudService, /result\.notifyEnabled = true;\s*result\.notifyShowBody = true;/);
+assert.match(cloudService, /JSON\.stringify\(\{ pushToken: token, enabled: true, showBody: true \}\)/);
+assert.doesNotMatch(cloudService, /NOTIFY_ENABLED_KEY|NOTIFY_SHOW_BODY_KEY|setNotifyPreferences/);
 assert.match(moduleText, /"name": "client_id"[\s\S]*?"value": "\d{16,20}"/);
 assert.doesNotMatch(moduleText, /YOUR_AGC_CLIENT_ID/);
 assert.match(moduleText, /"host": "thread"[\s\S]*?"host": "main"/);

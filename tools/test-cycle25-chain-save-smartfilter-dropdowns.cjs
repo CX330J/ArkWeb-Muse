@@ -336,7 +336,6 @@ test('every disclosure is wired to its own state and every inline reveal is clip
     'advanced/PoolTargetCard': [['expanded'], 1],
     'accounts/AccountTabView': [[], 2],
     'hub/CapsuleBackupPanel': [['diagExpanded'], 2],
-    'accounts/CloudPushPanel': [['expanded'], 1],
     'proxy/SubscriptionSheet': [[], 0],
     'accounts/FingerprintDetailSheet': [['advancedExpanded'], 2],
     'hub/ControlHubSheet': [['updateDrawerOpen'], 1]
@@ -372,7 +371,7 @@ test('hub actions remain connected across tabs, standalone sheets, settings and 
     'advanced/PoolTargetCard': 'onSave normalizePoolTargetCount onToggleAutoSilentScreen',
     'accounts/AccountTabView': 'onSwitchProfile onCreateProfile onRenameProfile onDeleteProfile onClearSession onOpenIncognito onEditFingerprint onRegenerateFingerprint onOpenSelfTest',
     'accounts/FingerprintDetailSheet': 'onRandomize onOpenSelfTest onSave',
-    'accounts/CloudPushPanel': 'warmCloudNotifyDevice refreshCloudPushStatus createNotifyPairing copyNotifyPrompt changeNotifyPreferences revokeNotifyPairing',
+    'accounts/CloudPushPanel': 'warmCloudNotifyDevice refreshCloudPushStatus createCloudNotifyPairing copyPrompt connectMuse',
     'hub/CapsuleBackupPanel': 'exportCapsule openCapsule decryptCapsuleSnapshot scheduleCapsuleRestore refreshDiagnostics copyDiagnostics clearDiagnostics onBack',
     'hub/ControlHubSheet': 'onCheckAppUpdate onDismissAppUpdate onOpenUpdateUrl onNavCommand onToggleProxy onClose',
     'shell/EdgeControlPill': 'onOpenHub onPositionCommitted'

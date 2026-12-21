@@ -96,9 +96,7 @@ for (const [page, source] of sources) {
     const before = source.slice(0, match.index);
     const card = before.slice(before.lastIndexOf(`\n${indent}}\n`));
     if (page === 'accounts/CloudPushPanel') {
-      // The header keeps its full-width hit area. Each drawer branch owns its insets.
-      assert.match(source, /\.height\(52\)\s*\.padding\(\{ left: CARD_PADDING, right: CARD_PADDING \}\)/);
-      assert.equal([...source.matchAll(/\.padding\(\{ left: CARD_PADDING, right: CARD_PADDING, bottom: CARD_PADDING \}\)/g)].length, 2);
+      assert.match(card, /\.padding\(CARD_PADDING\)/);
     } else if (page === 'proxy/SubscriptionSheet' && card.includes('left: SPACE_SM, right: SPACE_SM, top: CARD_PADDING')) {
       assert.match(card, /\.padding\(\{ left: SPACE_SM, right: SPACE_SM, top: CARD_PADDING, bottom: CARD_PADDING \}\)/);
     } else {
@@ -230,16 +228,14 @@ assert.match(sources.get('hub/CapsuleBackupPanel'), /this\.additionalSettings\(\
 
 const cloud = 'accounts/CloudPushPanel';
 const panel = sources.get(cloud);
-assert.match(panel, /Text\('后台推送'\)\s*\.fontSize\(TITLE_SECTION\)/);
+assert.match(panel, /Text\('后台推送'\)\s*\.fontSize\(TITLE_ROW\)/);
 assert.match(panel, /profileCache\.get\(this\.profileId\)/);
 assert.match(panel, /profileCache\.set\(profile, state\)/);
-assert.match(panel, /if \(this\.statusLoaded\) \{\s*this\.pushDetails\(\)\s*} else \{\s*Row[\s\S]*?\.height\(64\)[\s\S]*?\.transition\(dropdownExpandTransition\(\)\)/);
-assert.match(panel, /private togglePanel\(\)[\s\S]*?animateAt120Hz\(this\.getUIContext\(\), DROPDOWN_ANIM_MS, dropdownCurve\(\)/);
-assert.match(panel, /Text\('任务完成和重要提醒会推送到这台手机。'\)[\s\S]*?\.maxLines\(1\)/);
+assert.match(panel, /Row\(\{ space: 12 \}\)[\s\S]*?\.layoutWeight\(1\)[\s\S]*?Button\(this\.busy \? '生成中…'/);
+assert.match(panel, /\.padding\(CARD_PADDING\)[\s\S]*?\.backgroundColor\(this\.palette\(\)\.bgCard\)[\s\S]*?\.border\(\{ width: CARD_BORDER, color: this\.palette\(\)\.border \}\)[\s\S]*?\.borderRadius\(CARD_RADIUS\)/);
+assert.match(panel, /\.fontSize\(BUTTON_COMPACT\)[\s\S]*?\.height\(BUTTON_COMPACT_HEIGHT\)[\s\S]*?\.borderRadius\(BUTTON_COMPACT_RADIUS\)[\s\S]*?\.padding\(COMPACT_INSETS\)/);
 assert.match(panel, /this\.busy \? '生成中…' : \(this\.viewState\.notifyPaired \? '重新绑定' : '复制给 Muse'\)/);
-assert.match(panel, /Button\('重新复制'/);
-assert.match(panel, /Button\('解除绑定'/);
-assert.doesNotMatch(panel, /Button\('刷新'|Button\('刷新连接码'|Button\('复制当前提示词'/);
+assert.doesNotMatch(panel, /DropdownIndicator|expanded|Toggle\(|通知历史|解除绑定|重新复制|@Builder/);
 
 // Execute only the pure palette and contrast helpers. The checks follow any
 // change to the actual foreground decision or surface colors in the app.

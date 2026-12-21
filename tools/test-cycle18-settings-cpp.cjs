@@ -44,18 +44,11 @@ function deferred() {
 }
 
 function panelFixture() {
-  const requests = [], animations = [];
+  const requests = [];
   const view = section(read('ets/core/notifications/CloudPushService.ets'),
     'export function emptyCloudPushView', 'export class CloudPushService');
-  const { CloudPushPanel, emptyCloudPushView } = compile(view +
-    section(ui('theme/DesignTokens'), 'export const DROPDOWN_ANIM_MS', 'export function dropdownAnimation') +
-    section(cloud, 'const profileCache', '@Component') +
-    section(cloud, '@Component', '@Builder') + '}', {
-    animateAt120Hz(context, duration, curve, update) {
-      animations.push(duration);
-      update();
-    }
-  });
+  const panelLogic = cloud.slice(cloud.indexOf('const profileCache'), cloud.indexOf('  build() {')) + '}';
+  const { CloudPushPanel, emptyCloudPushView } = compile(view + panelLogic);
   function mount(profileId) {
     const panel = new CloudPushPanel();
     panel.getUIContext = () => ({});
@@ -70,32 +63,27 @@ function panelFixture() {
   }
   const active = { ...emptyCloudPushView(), supported: true, configured: true,
     notifyRegistered: true, notifyPaired: true };
-  return { mount, requests, animations, active, empty: emptyCloudPushView() };
+  return { mount, requests, active, empty: emptyCloudPushView() };
 }
 
-test('cold open stays neutral through failure and retry, then animates details and collapse', async () => {
-  const { mount, requests, animations, active } = panelFixture();
+test('cold open stays neutral through failure and retry without expanding the card', async () => {
+  const { mount, requests, active } = panelFixture();
   const panel = mount('cold');
   assert.equal(panel.stateLabel(), '读取中…');
-  panel.togglePanel();
-  assert.equal(panel.expanded, true);
   assert.equal(requests.length, 1);
   requests[0].reject(Error('offline'));
   await tick();
   assert.equal(panel.statusLoaded, false);
-  assert.equal(panel.stateLabel(), '状态暂不可用');
+  assert.equal(panel.status, '暂时无法读取后台推送状态');
   const retry = panel.reload();
   assert.equal(panel.stateLabel(), '读取中…');
   requests[1].resolve(active);
   await retry;
   assert.equal(panel.stateLabel(), '已绑定');
-  panel.togglePanel();
-  assert.equal(panel.expanded, false);
-  assert.deepEqual(animations, [180, 180, 180]);
-  assert.match(cloud, /if \(this\.statusLoaded\)\s*\{\s*this\.pushDetails\(\)\s*}\s*else\s*\{[^]*?\.height\(64\)/);
-  assert.match(cloud, /DropdownIndicator\(\{ open: this\.expanded/);
-  assert.match(ui('proxy/ProxyUiWidgets'), /\.rotate\(\{ angle: dropdownChevronAngle\(this\.open\) \}\)/);
-  assert.match(ui('theme/DesignTokens'), /return open \? 180 : 0;/);
+  assert.match(cloud, /Text\('后台推送'\)/);
+  assert.match(cloud, /this\.busy \? '生成中…' : \(this\.viewState\.notifyPaired \? '重新绑定' : '复制给 Muse'\)/);
+  assert.match(cloud, /\.padding\(CARD_PADDING\)[\s\S]*?\.backgroundColor\(this\.palette\(\)\.bgCard\)[\s\S]*?\.border\(\{ width: CARD_BORDER, color: this\.palette\(\)\.border \}\)[\s\S]*?\.borderRadius\(CARD_RADIUS\)/);
+  assert.doesNotMatch(cloud, /DropdownIndicator|expanded|Toggle\(|notificationHistory|通知历史|@Builder/);
 });
 
 test('newest request owns loading, label, error and cached result across remounts', async () => {
@@ -144,7 +132,7 @@ test('A to B to A isolates drafts, cached views, stale successes and pending act
   assert.equal(panel.stateLabel(), '读取中…');
   requests[2].resolve(empty);
   await tick();
-  assert.equal(panel.stateLabel(), '未连接');
+  assert.equal(panel.stateLabel(), '未绑定');
   const action = deferred();
   const operation = panel.run(() => action.promise, 'done', 'failed');
   panel.profileId = 'A';
@@ -158,11 +146,11 @@ test('A to B to A isolates drafts, cached views, stale successes and pending act
   await operation;
   await tick();
   assert.deepEqual(requests.map(r => r.profile), ['A', 'A', 'B', 'A']);
-  assert.equal(panel.stateLabel(), '未连接');
+  assert.equal(panel.stateLabel(), '未绑定');
   assert.equal(panel.status, '');
   panel.aboutToDisappear();
-  assert.equal(mount('A').stateLabel(), '未连接');
-  assert.equal(mount('B').stateLabel(), '未连接');
+  assert.equal(mount('A').stateLabel(), '未绑定');
+  assert.equal(mount('B').stateLabel(), '未绑定');
 });
 
 test('saving invalidates pending reads and a failed action still refreshes the current profile', async () => {
@@ -183,7 +171,7 @@ test('saving invalidates pending reads and a failed action still refreshes the c
   assert.equal(panel.busy, false);
   requests[2].resolve(active);
   await tick();
-  assert.equal(panel.status, 'saved');
+  assert.equal(panel.status, '');
   await panel.run(() => Promise.reject(Error('offline')), 'saved', 'failed');
   assert.equal(panel.status, 'failed');
   assert.equal(panel.busy, false);

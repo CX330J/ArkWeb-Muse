@@ -50,7 +50,6 @@ import {
   titleUnreadMarker
 } from '../core/notifications/NotificationModels';
 import { ConversationReplies, isViewingReplySession, notificationSessionFromUrl } from '../core/notifications/ConversationReplies';
-import { recordNotificationHistory } from '../core/notifications/NotificationHistoryStore';
 import { BackgroundKeeper } from '../proxy/core/BackgroundKeeper';
 import {
   COOKIE_JAR_EPOCH,
@@ -7029,11 +7028,6 @@ export class AppCoordinator {
     }
     this.pendingCloudDeliveryId = '';
     this.clearCloudLinkRetry();
-    if (link !== null) {
-      recordNotificationHistory('后台推送', '已打开后台推送通知', link.sessionId).catch((): void => {
-        CoreServices.logger.warn(TAG, 'cloud notification history write deferred');
-      });
-    }
     if (link !== null && !link.test) {
       const route: NotificationRoute = { profileId: link.profileId, sessionId: link.sessionId,
         url: link.url, notificationId: 0, action: 'open' };
@@ -7080,21 +7074,6 @@ export class AppCoordinator {
       return;
     }
     await this.cloudPush.syncNotifyDevice();
-  }
-
-  openNotificationHistoryThread(threadId: string): void {
-    if (!/^[A-Za-z0-9_-][A-Za-z0-9._~-]{0,127}$/.test(threadId)) {
-      return;
-    }
-    this.loadUrl('https://muse.ai/thread/' + encodeURIComponent(threadId));
-  }
-
-  async setCloudNotifyPreferences(profileId: string, enabled: boolean, showBody: boolean): Promise<void> {
-    if (!this.initialized || this.switching ||
-      this.activeProfile.id !== profileId || this.activeProfile.isIncognito) {
-      throw new Error('请在当前普通账号中修改通知设置');
-    }
-    await this.cloudPush.setNotifyPreferences(enabled, showBody);
   }
 
   async revokeCloudNotifyDeviceKey(profileId: string): Promise<void> {
