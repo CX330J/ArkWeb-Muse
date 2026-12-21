@@ -28,7 +28,6 @@ import { AppCoordinator } from '../app/AppCoordinator';
 import { appLogger } from '../core/logging/SafeLogger';
 import { extractStrictMuseHttpsUrl } from '../core/constants/AppConfig';
 import { getCloudPushDeliveryId } from '../core/notifications/CloudPushService';
-import { recordNotificationHistory } from '../core/notifications/NotificationHistoryStore';
 import {
   INSET_TOP_VP,
   INSET_BOTTOM_VP,
@@ -269,7 +268,6 @@ export default class EntryAbility extends UIAbility {
     const coldStartUrl: string = hasNotification ? '' : this.extractAllowedDeepLink(want);
     AppStorage.setOrCreate(DEEP_LINK_URL, coldStartUrl);
     if (!hasNotification) {
-      this.recordOpenedPushDeepLink(want.uri ?? '');
     }
     if (coldStartUrl.length > 0) {
       appLogger.info(TAG, 'cold start deep link accepted');
@@ -292,7 +290,6 @@ export default class EntryAbility extends UIAbility {
         AppStorage.setOrCreate(DEEP_LINK_URL, deepLinkUrl);
         appLogger.info(TAG, 'warm start deep link accepted');
       }
-      this.recordOpenedPushDeepLink(want.uri ?? '');
     }
     appLogger.info(TAG, 'ability onNewWant');
   }
@@ -585,23 +582,6 @@ export default class EntryAbility extends UIAbility {
       return '';
     }
     return canonicalUrl;
-  }
-
-  private recordOpenedPushDeepLink(uri: string): void {
-    let threadId: string = '';
-    if (uri === 'musearkweb://main' || uri === 'musearkweb://main/') {
-      threadId = '';
-    } else {
-      const match: RegExpMatchArray | null = uri.match(
-        /^musearkweb:\/\/thread\/([A-Za-z0-9_-][A-Za-z0-9._~-]{0,127})$/);
-      if (match === null || match[0] !== uri) {
-        return;
-      }
-      threadId = match[1];
-    }
-    recordNotificationHistory('后台推送', '已打开后台推送通知', threadId).catch((): void => {
-      appLogger.warn(TAG, 'notification history write deferred');
-    });
   }
 
   private startPushTokenInitialization(): void {

@@ -46,17 +46,9 @@ assert.match(subscriptions,
 console.log('PASS subscription URL/paste fields switch without cross-fading stale text');
 
 const cloudBuild = section(cloud, '  build() {', '\n}\n');
-const pushDetails = section(cloud, 'private pushDetails() {', '  build() {');
-assert.equal(/\.transition\(dropdownExpandTransition\(\)\)/.test(pushDetails), false,
-  'loaded details do not add a second transition root');
-assert.match(cloudBuild,
-  /if \(this\.expanded\) \{\s*Column\(\) \{\s*if \(this\.statusLoaded\) \{\s*this\.pushDetails\(\)/);
-assert.match(cloudBuild,
-  /\.width\('100%'\)\s*\.clip\(true\)\s*\.transition\(dropdownExpandTransition\(\)\)/,
-  'one clipped stable wrapper owns the expand/collapse animation');
-assert.equal((cloudBuild.match(/\.transition\(dropdownExpandTransition\(\)\)/g) || []).length, 1,
-  'loading and loaded branches cannot overlap through separate transitions');
-console.log('PASS cloud-push loading/details share one clipped transition owner');
+assert.match(cloudBuild, /Row\(\{ space: 12 \}\)[\s\S]*?\.layoutWeight\(1\)[\s\S]*?Button\(this\.busy/);
+assert.doesNotMatch(cloud, /expanded|DropdownIndicator|dropdownExpandTransition|pushDetails/);
+console.log('PASS cloud-push stays a single non-collapsible row');
 
 assert.match(capsule, /private lifecycleEpoch: number/);
 assert.match(subscriptions, /private lifecycleEpoch: number/);
