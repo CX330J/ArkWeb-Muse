@@ -37,6 +37,7 @@ import subscriptionsPoolCacheTest from './SubscriptionsPoolCache.test';
 import blanklessLoadingPolicyTest from './BlanklessLoadingPolicy.test';
 import startupTimingPolicyTest from './StartupTimingPolicy.test';
 import nodeListModelTest from './NodeListModel.test';
+import nativeCoreLifecycleTest from './NativeCoreLifecycle.test';
 
 export default function testsuite() {
   listenerPortsTest();
@@ -77,4 +78,5 @@ export default function testsuite() {
   blanklessLoadingPolicyTest();
   startupTimingPolicyTest();
   nodeListModelTest();
+  nativeCoreLifecycleTest();
 }

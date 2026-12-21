@@ -319,10 +319,14 @@ test('5000 lazy rows use unique stable identities and observed equal-count updat
   assert.equal(source.getData(2), retained);
   assert.equal(retained.key, key);
   assert.equal(retained.node.delayMs, 42);
+  assert.notEqual(nodeExplorerIdentity(nodes[0]), nodeExplorerIdentity(nodes[2]),
+    'same-name nodes on different endpoints have distinct business identities');
   assert.equal(reloads, 1, 'equal visible keys update retained rows without a full reload');
   assert.equal(changes, 5000, 'changed row states notify by index');
   source.replaceAll([nodes[2]]);
+  assert.equal(source.getData(0), retained, 'filter/reorder keeps the retained row object');
   assert.equal(source.getData(0).key, key, 'filter/reorder retains business identity');
+  assert.equal(reloads, 2, 'filtered membership publishes a reload while retaining its row');
   source.replaceAll([nodes[3]]);
   assert.equal(source.getData(0).node.server, nodes[3].server, 'equal counts notify new membership');
   assert.equal(reloads, 3);
@@ -344,6 +348,8 @@ test('5000 lazy rows use unique stable identities and observed equal-count updat
   const replaceBody = component.match(/replaceAll\(next: Array<ProxyNode>[\s\S]*?\n  }/)[0];
   assert.doesNotMatch(identityBody, /JSON\.stringify/);
   assert.doesNotMatch(replaceBody, /JSON\.stringify/);
+  assert.match(component, /patchRowsByIdentity/);
+  assert.doesNotMatch(component, /latestByName|patchRowsByName/);
   assert.doesNotMatch(component, /onRowVisualChanged/);
   assert.equal((component.match(/LazyForEach\(this\.(?:primarySource|timeoutSource)/g) || []).length, 2);
   assert.equal((component.match(/\.cachedCount\(8\)/g) || []).length, 2);
@@ -355,9 +361,12 @@ test('5000 lazy rows use unique stable identities and observed equal-count updat
   assert.match(component, /FRAME_BOOST_SCROLL_COALESCE_MS/);
   assert.match(component, /shouldAllowScrollBoost\(this\.appForeground, this\.scrollVisibleRatio\)/);
   assert.match(component, /aboutToDisappear\(\): void \{\s*this\.scrollBooster\.stop\(\)/);
-  assert.equal((component.match(/\.onDidScroll\(\(\) => this\.boostForInnerScroll\(\)\)/g) || []).length, 3,
-    'both inner lists and the horizontal chip scroll request the coalesced boost');
-  assert.equal((component.match(/\.onScrollStop\(\(\) => this\.scrollBooster\.stop\(\)\)/g) || []).length, 3);
+  assert.equal((component.match(/\.onDidScroll\(\(\) => this\.boostForInnerScroll\(\)\)/g) || []).length, 1,
+    'the horizontal chip scroll requests the coalesced boost directly');
+  assert.equal((component.match(/\.onDidScroll\(\(\) => this\.onNodeListDidScroll\(\)\)/g) || []).length, 2,
+    'both node lists request the coalesced boost and defer structural rebuilds');
+  assert.equal((component.match(/\.onScrollStop\(\(\) => this\.scrollBooster\.stop\(\)\)/g) || []).length, 1);
+  assert.equal((component.match(/\.onScrollStop\(\(\) => this\.onNodeListScrollStop\(\)\)/g) || []).length, 2);
 });
 
 let finished = false;

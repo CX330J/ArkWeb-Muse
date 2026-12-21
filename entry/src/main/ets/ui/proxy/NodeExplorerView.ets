@@ -440,19 +440,21 @@ function emptyProxyNode(): ProxyNode {
   return node;
 }
 
-/** Keys describe node identity, never its changing latency or selection state. */
+/** Stable endpoint identity; mutable latency and selection state are excluded. */
 export function nodeExplorerIdentity(node: ProxyNode): string {
-  return nodeExplorerKeyParts([node.name]);
+  return nodeExplorerKeyParts([node.airport, node.name, node.type, node.server, node.port]);
 }
 
 @Observed
 export class NodeExplorerRowState {
   key: string;
+  identity: string;
   node: ProxyNode;
   snapshot: string;
 
-  constructor(key: string, node: ProxyNode, snapshot: string) {
+  constructor(key: string, identity: string, node: ProxyNode, snapshot: string) {
     this.key = key;
+    this.identity = identity;
     this.node = node;
     this.snapshot = snapshot;
   }
@@ -465,7 +467,7 @@ export class NodeExplorerDataSource implements IDataSource {
   totalCount(): number { return this.data.length; }
 
   getData(index: number): NodeExplorerRowState {
-    if (this.data.length === 0) { return new NodeExplorerRowState('', emptyProxyNode(), ''); }
+    if (this.data.length === 0) { return new NodeExplorerRowState('', '', emptyProxyNode(), ''); }
     const safe: number = Number.isFinite(index) ? Math.max(0, Math.min(Math.floor(index), this.data.length - 1)) : 0;
     return this.data[safe];
   }
@@ -480,8 +482,16 @@ export class NodeExplorerDataSource implements IDataSource {
   }
 
   replaceAll(next: Array<ProxyNode>, snapshots: Array<string> = []): void {
-    const retained: Map<string, NodeExplorerRowState> = new Map<string, NodeExplorerRowState>();
-    for (const row of this.data) { retained.set(row.key, row); }
+    const retained: Map<string, Array<NodeExplorerRowState>> = new Map<string, Array<NodeExplorerRowState>>();
+    for (const row of this.data) {
+      let matchingRows: Array<NodeExplorerRowState> | undefined = retained.get(row.identity);
+      if (matchingRows === undefined) {
+        matchingRows = [];
+        retained.set(row.identity, matchingRows);
+      }
+      matchingRows.push(row);
+    }
+    const retainedCursors: Map<string, number> = new Map<string, number>();
     const occurrences: Map<string, number> = new Map<string, number>();
     const rows: Array<NodeExplorerRowState> = [];
     const changedIndices: Array<number> = [];
@@ -489,14 +499,17 @@ export class NodeExplorerDataSource implements IDataSource {
     for (let i = 0; i < next.length; i++) {
       const node: ProxyNode = next[i];
       const identity: string = nodeExplorerIdentity(node);
-      const ordinal: number = occurrences.get(identity) ?? 0;
-      occurrences.set(identity, ordinal + 1);
-      const key: string = nodeExplorerKeyParts([identity, ordinal]);
+      const identityOrdinal: number = occurrences.get(identity) ?? 0;
+      occurrences.set(identity, identityOrdinal + 1);
       const snapshot: string = snapshots[i] ?? nodeExplorerSnapshotKey(node);
-      if (sameKeys && this.data[i].key !== key) { sameKeys = false; }
-      let row: NodeExplorerRowState | undefined = retained.get(key);
+      const retainedRows: Array<NodeExplorerRowState> | undefined = retained.get(identity);
+      const retainedOrdinal: number = retainedCursors.get(identity) ?? 0;
+      retainedCursors.set(identity, retainedOrdinal + 1);
+      let row: NodeExplorerRowState | undefined = retainedRows !== undefined
+        ? retainedRows[retainedOrdinal] : undefined;
       if (row === undefined) {
-        row = new NodeExplorerRowState(key, snapshotNode(node), snapshot);
+        const key: string = nodeExplorerKeyParts([identity, identityOrdinal]);
+        row = new NodeExplorerRowState(key, identity, snapshotNode(node), snapshot);
       } else {
         let rowChanged: boolean = false;
         if (row.snapshot !== snapshot) {
@@ -509,6 +522,7 @@ export class NodeExplorerDataSource implements IDataSource {
         }
         if (rowChanged) { changedIndices.push(i); }
       }
+      if (sameKeys && this.data[i].key !== row.key) { sameKeys = false; }
       rows.push(row);
     }
     this.data = rows;
@@ -903,12 +917,18 @@ export struct NodeExplorerView {
   }
 
   private patchVisibleNodeDataInPlace(): void {
-    const latestByName: Map<string, ProxyNode> = new Map<string, ProxyNode>();
+    const latestByIdentity: Map<string, Array<ProxyNode>> = new Map<string, Array<ProxyNode>>();
     for (const node of this.nodes) {
-      latestByName.set(node.name, node);
+      const identity: string = nodeExplorerIdentity(node);
+      let matchingNodes: Array<ProxyNode> | undefined = latestByIdentity.get(identity);
+      if (matchingNodes === undefined) {
+        matchingNodes = [];
+        latestByIdentity.set(identity, matchingNodes);
+      }
+      matchingNodes.push(node);
     }
-    const nextRows: Array<ProxyNode> = this.patchRowsByName(this.visibleRows, latestByName);
-    const nextTimedOutRows: Array<ProxyNode> = this.patchRowsByName(this.visibleTimedOutRows, latestByName);
+    const nextRows: Array<ProxyNode> = this.patchRowsByIdentity(this.visibleRows, latestByIdentity);
+    const nextTimedOutRows: Array<ProxyNode> = this.patchRowsByIdentity(this.visibleTimedOutRows, latestByIdentity);
     if (!visibleWindowEqual(this.visibleRows, nextRows)) {
       this.visibleRows = nextRows;
     }
@@ -919,10 +939,16 @@ export struct NodeExplorerView {
     this.timeoutSource.replaceAll(nextTimedOutRows, this.rowSnapshots(nextTimedOutRows));
   }
 
-  private patchRowsByName(rows: Array<ProxyNode>, latestByName: Map<string, ProxyNode>): Array<ProxyNode> {
+  private patchRowsByIdentity(rows: Array<ProxyNode>, latestByIdentity: Map<string, Array<ProxyNode>>): Array<ProxyNode> {
     const patched: Array<ProxyNode> = [];
+    const occurrences: Map<string, number> = new Map<string, number>();
     for (const row of rows) {
-      const latest: ProxyNode | undefined = latestByName.get(row.name);
+      const identity: string = nodeExplorerIdentity(row);
+      const ordinal: number = occurrences.get(identity) ?? 0;
+      occurrences.set(identity, ordinal + 1);
+      const matchingNodes: Array<ProxyNode> | undefined = latestByIdentity.get(identity);
+      const latest: ProxyNode | undefined = matchingNodes !== undefined
+        ? matchingNodes[Math.min(ordinal, matchingNodes.length - 1)] : undefined;
       patched.push(latest === undefined ? row : snapshotNode(latest));
     }
     return patched;

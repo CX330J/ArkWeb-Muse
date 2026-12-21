@@ -48,7 +48,6 @@ import {
   StartupOverlayEvent,
   retiresStartupOverlay,
   shouldArmTransitionOverlay,
-  shouldKeepFrameBoost,
   shouldPrefetchMuseUrl,
   shouldPreserveDocumentAcrossHandoff,
   shouldRunDeferredPostGatePrewarm
@@ -545,24 +544,6 @@ export default function webHostLogicTest() {
     describe('frameRateBoostPolicy', () => {
       it('idleWindowIsSixHundredMs', 0, () => {
         expect(FRAME_BOOST_IDLE_MS).assertEqual(600);
-      });
-
-      it('keepsBoostWhileInteractionIsFresh', 0, () => {
-        expect(shouldKeepFrameBoost(1000, 1000)).assertTrue();
-        expect(shouldKeepFrameBoost(1000, 1300)).assertTrue();
-        expect(shouldKeepFrameBoost(1000, 1599)).assertTrue();
-      });
-
-      it('stopsBoostAfterIdleWindow', 0, () => {
-        // 600 ms of no touch/scroll samples: stop the 120 Hz request so a
-        // statically read page drops back to the system frame rate.
-        expect(shouldKeepFrameBoost(1000, 1600)).assertFalse();
-        expect(shouldKeepFrameBoost(1000, 5000)).assertFalse();
-      });
-
-      it('backwardsClockStopsBoostInsteadOfSticking', 0, () => {
-        // A wall-clock jump backwards must never pin the panel at 120 Hz.
-        expect(shouldKeepFrameBoost(1000, 500)).assertFalse();
       });
     });
 
