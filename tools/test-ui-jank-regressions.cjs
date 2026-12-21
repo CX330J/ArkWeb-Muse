@@ -12,6 +12,8 @@ assert.match(index, /private hubDismissPending: boolean = false;/);
 assert.match(index, /private hubSheetSize\(\): SheetSize \| undefined \{[\s\S]*?if \(!this\.hubVisible \|\| this\.hubDismissPending\) \{ return undefined; \}/);
 assert.match(index, /private beginHubDismiss\(\): void \{[\s\S]*?this\.hubDismissPending = true;[\s\S]*?this\.hubVisible = false;/);
 assert.match(index, /onWillDismiss: \(action: DismissSheetAction\): void => \{[\s\S]*?this\.hubDismissPending = true;[\s\S]*?action\.dismiss\(\);/);
+assert.match(index, /onWillSpringBackWhenDismiss: \(_action: SpringBackAction\): void => \{\}/);
+assert.match(index, /detents: \[SheetSize\.MEDIUM, SheetSize\.LARGE\],[\s\S]*?scrollSizeMode: ScrollSizeMode\.CONTINUOUS,/);
 assert.doesNotMatch(index, /onWillDismiss: \(action: DismissSheetAction\): void => \{[\s\S]*?action\.dismiss\(\);\s*this\.hubVisible = false;/);
 assert.match(index, /onDisappear: \(\): void => \{[\s\S]*?this\.hubDismissPending = false;[\s\S]*?this\.restingHubSize = SheetSize\.MEDIUM;/);
 console.log('PASS Sheet dismissal keeps detent stable until onDisappear cleanup');
@@ -42,7 +44,8 @@ assert.doesNotMatch(scoreCard, /if \(this\.expanded\) \{[\s\S]*?\.transition\(dr
 assert.match(advanced, /\.backgroundColor\(ProxyUiColors\.bg\(this\.darkMode\)\)\s*\.clip\(true\)/);
 assert.match(smartFilter, /if \(this\.preferencesExpanded\) \{[\s\S]*?\.backgroundColor\(ProxyUiColors\.card\(this\.darkMode\)\)\s*\.clip\(true\)/);
 assert.match(proxyTab, /if \(this\.scheduleExpanded\) \{[\s\S]*?\.backgroundColor\(ProxyUiColors\.card\(this\.darkMode\)\)\s*\.clip\(true\)/);
-assert.equal((hub.match(/\.backgroundColor\(this\.palette\(\)\.bgPage\)\s*\.clip\(true\)/g) || []).length, 4);
+assert.equal((hub.match(/\.backgroundColor\(this\.palette\(\)\.bgPage\)\s*\.clip\(true\)/g) || []).length, 5);
+assert.match(hub, /\.layoutWeight\(1\)\s*\.backgroundColor\(this\.palette\(\)\.bgPage\)\s*\.clip\(true\)/);
 console.log('PASS tab and collapsible surfaces are opaque and clipped without crossfade bleed-through');
 
 const ability = read('entryability/EntryAbility.ets');
