@@ -188,7 +188,7 @@ async function routeNotifyDevice(request: Request, env: Env, store: NotifyStore,
     const data = await jsonBody(request);
     const token = textField(data, 'pushToken', tokenPattern);
     const enabled = data.enabled ?? true;
-    const showBody = data.showBody ?? true;
+    const showBody = data.showBody ?? data.showPreview ?? true;
     if (typeof enabled !== 'boolean' || typeof showBody !== 'boolean') {
       throw new ApiError(400, 'invalid_preferences');
     }
@@ -199,10 +199,11 @@ async function routeNotifyDevice(request: Request, env: Env, store: NotifyStore,
   }
   if (request.method === 'PATCH') {
     const data = await jsonBody(request);
-    if (typeof data.enabled !== 'boolean' || typeof data.showBody !== 'boolean') {
+    const showBody = data.showBody ?? data.showPreview;
+    if (typeof data.enabled !== 'boolean' || typeof showBody !== 'boolean') {
       throw new ApiError(400, 'invalid_preferences');
     }
-    if (!await store.setPreferences(installationId, credential, data.enabled, data.showBody, Math.floor(Date.now() / 1000))) {
+    if (!await store.setPreferences(installationId, credential, data.enabled, showBody, Math.floor(Date.now() / 1000))) {
       throw new ApiError(404, 'not_found');
     }
     return jsonResponse(200, await store.deviceStatus(installationId, credential));
