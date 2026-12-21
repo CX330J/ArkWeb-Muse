@@ -1,0 +1,303 @@
+import { createHuaweiPush, HuaweiPushError } from './huawei.js';
+import { handleMcp } from './mcp.js';
+import { NotifyStore, type NotificationJob } from './store.js';
+
+export interface Env {
+  DB: D1Database;
+  PAIRING_CODE_TTL_SECONDS?: string;
+  NOTIFY_DAILY_LIMIT?: string;
+  NOTIFY_MINUTE_LIMIT?: string;
+  HUAWEI_SERVICE_ACCOUNT_JSON?: string;
+  HUAWEI_PUSH_CATEGORY?: string;
+  TOKEN_ENCRYPTION_KEY?: string;
+}
+
+const installationPattern = /^[0-9a-f]{32}$/;
+const installCredentialPattern = /^[0-9a-f]{64}$/;
+const deviceKeyPattern = /^[A-Za-z0-9_-]{43}$/;
+const pairingCodePattern = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
+const threadPattern = /^[A-Za-z0-9_-]{1,128}$/;
+const tokenPattern = /^[A-Za-z0-9_+./=:-]{24,512}$/;
+const maxRequestBytes = 16384;
+const textEncoder = new TextEncoder();
+
+export class ApiError extends Error {
+  public constructor(public readonly status: number, public readonly code: string) {
+    super(code);
+    this.name = 'ApiError';
+  }
+}
+
+function jsonResponse(status: number, data: unknown, extraHeaders: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...extraHeaders,
+    },
+  });
+}
+
+function parsePositiveInt(value: string | undefined, fallback: number): number {
+  if (!value || !/^[0-9]+$/.test(value)) {
+    return fallback;
+  }
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function bearer(request: Request, pattern: RegExp): string {
+  const authorization = request.headers.get('Authorization') ?? '';
+  if (!authorization.startsWith('Bearer ') || !pattern.test(authorization.slice(7))) {
+    throw new ApiError(401, 'invalid_credential');
+  }
+  return authorization.slice(7);
+}
+
+async function jsonBody(request: Request): Promise<Record<string, unknown>> {
+  const raw = await request.text();
+  if (textEncoder.encode(raw).byteLength > maxRequestBytes) {
+    throw new ApiError(413, 'body_too_large');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new ApiError(400, 'invalid_json');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new ApiError(400, 'invalid_json');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function textField(data: Record<string, unknown>, name: string, pattern: RegExp): string {
+  const value = data[name];
+  if (typeof value !== 'string' || !pattern.test(value)) {
+    throw new ApiError(400, `invalid_${name}`);
+  }
+  return value;
+}
+
+function cleanNotifyText(
+  data: Record<string, unknown>,
+  name: 'title' | 'body',
+  maximum: number,
+  required: boolean,
+): string {
+  const value = data[name];
+  if (typeof value !== 'string') {
+    throw new ApiError(400, `invalid_${name}`);
+  }
+  const cleaned = Array.from(value).filter((character) => {
+    if (character === '\n' || character === '\t') {
+      return true;
+    }
+    return !/^\p{C}/u.test(character);
+  }).join('').trim();
+  if ((required && !cleaned) || cleaned.length > maximum) {
+    throw new ApiError(400, `invalid_${name}`);
+  }
+  return cleaned;
+}
+
+function clientKey(request: Request): string {
+  const connecting = request.headers.get('CF-Connecting-IP');
+  if (connecting) {
+    return connecting;
+  }
+  const forwarded = request.headers.get('X-Forwarded-For');
+  return forwarded ? forwarded.split(',', 1)[0].trim() : 'unknown';
+}
+
+function storeFor(env: Env): NotifyStore {
+  if (!env.TOKEN_ENCRYPTION_KEY) {
+    throw new ApiError(503, 'temporarily_unavailable');
+  }
+  return new NotifyStore(env.DB, env.TOKEN_ENCRYPTION_KEY);
+}
+
+function pushFor(env: Env) {
+  const category = env.HUAWEI_PUSH_CATEGORY?.trim() ?? '';
+  if (!category || !env.HUAWEI_SERVICE_ACCOUNT_JSON) {
+    throw new ApiError(503, 'notify_not_configured');
+  }
+  try {
+    return createHuaweiPush(env.HUAWEI_SERVICE_ACCOUNT_JSON, category);
+  } catch {
+    throw new ApiError(503, 'notify_not_configured');
+  }
+}
+
+async function sendNotification(
+  env: Env,
+  store: NotifyStore,
+  deviceKey: string,
+  title: string,
+  body: string,
+  threadId: string,
+): Promise<{ accepted: true; deliveryId: string }> {
+  const push = pushFor(env);
+  const now = Math.floor(Date.now() / 1000);
+  const enqueueResult = await store.enqueue(
+    deviceKey,
+    title,
+    body,
+    threadId,
+    now,
+    parsePositiveInt(env.NOTIFY_DAILY_LIMIT, 60),
+    parsePositiveInt(env.NOTIFY_MINUTE_LIMIT, 5),
+  );
+  if (enqueueResult.status === 'invalid_credential') {
+    throw new ApiError(401, 'invalid_credential');
+  }
+  if (enqueueResult.status === 'notifications_disabled') {
+    throw new ApiError(409, 'notifications_disabled');
+  }
+  if (enqueueResult.status === 'rate_limited') {
+    throw new ApiError(429, 'rate_limited');
+  }
+  const job = enqueueResult.job as NotificationJob;
+  try {
+    await push.sendNotification(job.token, job.title, job.body, job.threadId);
+  } catch (error) {
+    const providerCode = error instanceof HuaweiPushError ? error.providerCode : 'provider_unavailable';
+    await store.markFailed(job.deliveryId, providerCode);
+    throw new ApiError(502, providerCode);
+  }
+  await store.markSent(job.deliveryId);
+  return { accepted: true, deliveryId: job.deliveryId };
+}
+
+async function routeNotifyDevice(request: Request, env: Env, store: NotifyStore, path: string): Promise<Response | null> {
+  const match = /^\/v1\/notify-devices\/([0-9a-f]{32})$/.exec(path);
+  if (!match) {
+    return null;
+  }
+  const installationId = match[1];
+  const credential = bearer(request, installCredentialPattern);
+  if (request.method === 'GET') {
+    const status = await store.deviceStatus(installationId, credential);
+    if (!status) {
+      throw new ApiError(404, 'not_found');
+    }
+    return jsonResponse(200, status);
+  }
+  if (request.method === 'PUT') {
+    const data = await jsonBody(request);
+    const token = textField(data, 'pushToken', tokenPattern);
+    const enabled = data.enabled ?? true;
+    const showBody = data.showBody ?? true;
+    if (typeof enabled !== 'boolean' || typeof showBody !== 'boolean') {
+      throw new ApiError(400, 'invalid_preferences');
+    }
+    if (!await store.registerDevice(installationId, credential, token, enabled, showBody, Math.floor(Date.now() / 1000))) {
+      throw new ApiError(401, 'invalid_credential');
+    }
+    return jsonResponse(200, await store.deviceStatus(installationId, credential));
+  }
+  if (request.method === 'PATCH') {
+    const data = await jsonBody(request);
+    if (typeof data.enabled !== 'boolean' || typeof data.showBody !== 'boolean') {
+      throw new ApiError(400, 'invalid_preferences');
+    }
+    if (!await store.setPreferences(installationId, credential, data.enabled, data.showBody, Math.floor(Date.now() / 1000))) {
+      throw new ApiError(404, 'not_found');
+    }
+    return jsonResponse(200, await store.deviceStatus(installationId, credential));
+  }
+  throw new ApiError(405, 'method_not_allowed');
+}
+
+async function routeRequest(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  if (request.method === 'GET' && path === '/healthz') {
+    return jsonResponse(200, { ok: true, service: 'arkweb-muse-push' });
+  }
+  if (path === '/mcp') {
+    let deviceKey = '';
+    let store: NotifyStore | null = null;
+    return handleMcp(
+      request,
+      async () => {
+        deviceKey = bearer(request, deviceKeyPattern);
+        return deviceKey;
+      },
+      async (input) => {
+        store ??= storeFor(env);
+        return sendNotification(env, store, deviceKey, input.title, input.body, input.threadId);
+      },
+    );
+  }
+  const store = storeFor(env);
+  const deviceResponse = await routeNotifyDevice(request, env, store, path);
+  if (deviceResponse) {
+    return deviceResponse;
+  }
+  if (request.method === 'POST' && path === '/v1/pairings') {
+    const credential = bearer(request, installCredentialPattern);
+    const installationId = await store.installationForCredential(credential);
+    if (!installationId) {
+      throw new ApiError(401, 'invalid_credential');
+    }
+    const pairing = await store.createPairing(
+      installationId,
+      credential,
+      Math.floor(Date.now() / 1000),
+      parsePositiveInt(env.PAIRING_CODE_TTL_SECONDS, 600),
+    );
+    if (!pairing) {
+      throw new ApiError(404, 'not_found');
+    }
+    return jsonResponse(201, pairing);
+  }
+  if (request.method === 'POST' && path === '/v1/pairings/claim') {
+    const data = await jsonBody(request);
+    const code = textField(data, 'code', pairingCodePattern);
+    const result = await store.claimPairing(code, Math.floor(Date.now() / 1000), clientKey(request));
+    if (result.outcome === 'rate_limited') {
+      throw new ApiError(429, 'rate_limited');
+    }
+    if (result.outcome !== 'ok') {
+      throw new ApiError(403, 'invalid_pairing');
+    }
+    return jsonResponse(201, { deviceKey: result.deviceKey, scope: 'notify' });
+  }
+  if (request.method === 'DELETE' && path === '/v1/device-keys/current') {
+    const credential = bearer(request, installCredentialPattern);
+    const installationId = await store.installationForCredential(credential);
+    if (!installationId || !await store.revokeCurrentKey(installationId, credential, Math.floor(Date.now() / 1000))) {
+      throw new ApiError(404, 'not_found');
+    }
+    return jsonResponse(200, { revoked: true });
+  }
+  if (request.method === 'POST' && path === '/v1/notify') {
+    const deviceKey = bearer(request, deviceKeyPattern);
+    const data = await jsonBody(request);
+    const title = cleanNotifyText(data, 'title', 100, true);
+    const body = cleanNotifyText(data, 'body', 1000, false);
+    const threadId = data.threadId ?? '';
+    if (typeof threadId !== 'string' || (threadId && !threadPattern.test(threadId))) {
+      throw new ApiError(400, 'invalid_threadId');
+    }
+    const accepted = await sendNotification(env, store, deviceKey, title, body, threadId);
+    return jsonResponse(202, accepted);
+  }
+  throw new ApiError(404, 'not_found');
+}
+
+export async function fetchHandler(request: Request, env: Env): Promise<Response> {
+  try {
+    return await routeRequest(request, env);
+  } catch (error) {
+    if (error instanceof ApiError) {
+      return jsonResponse(error.status, { error: error.code });
+    }
+    console.error('Push worker failure:', error instanceof Error ? error.name : 'unknown');
+    return jsonResponse(503, { error: 'temporarily_unavailable' });
+  }
+}
+
+export default { fetch: fetchHandler };
