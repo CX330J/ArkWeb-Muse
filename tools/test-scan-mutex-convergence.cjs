@@ -255,6 +255,8 @@ async function testPageHideAndManualPreemption() {
   hidden.instance.clearUpdateCheckTimer = () => {};
   hidden.instance.stopLocalPushPresence = () => {};
   hidden.instance.clearBfCacheRelax = () => {};
+  hidden.instance.pauseBfCacheRelax = () => {};
+  hidden.instance.cancelDirectPrewarm = () => {};
   hidden.instance.pollLocalPushReceiver = () => {};
   hidden.instance.proxyManager.setAppForeground = () => {};
   hidden.instance.stopTrafficRefresh = () => {};
