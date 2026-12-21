@@ -149,6 +149,10 @@ export const NOTIFICATION_THROTTLE_MAX_KEYS: number = 256;
 
 /** Upper bound so ids stay in the positive signed 32-bit range. */
 const MAX_NOTIFICATION_ID: number = 2147483647;
+/** Route JSON is carried through Want/AppStorage and must stay bounded. */
+export const MAX_NOTIFICATION_ROUTE_JSON_LENGTH: number = 16 * 1024;
+/** Individual route fields have a smaller budget to avoid oversized Want values. */
+export const MAX_NOTIFICATION_ROUTE_FIELD_LENGTH: number = 4096;
 
 /**
  * Stable positive 32-bit hash for notification / WantAgent ids.
@@ -549,7 +553,29 @@ export function notificationConversationTarget(rawUrl: string, sessionId: string
 
 export function serializeNotificationRoute(route: NotificationRoute): string {
   // Safe routing ids/query/hash survive; tokens and fragments never do.
+  if (route === null || typeof route !== 'object' || Array.isArray(route) ||
+    typeof route.profileId !== 'string' || typeof route.sessionId !== 'string' ||
+    typeof route.url !== 'string' || typeof route.action !== 'string' ||
+    (route.mainConversation !== undefined && typeof route.mainConversation !== 'boolean')) {
+    return '';
+  }
+  if (route.url.length > MAX_NOTIFICATION_ROUTE_FIELD_LENGTH) {
+    return '';
+  }
   const safeUrl: string = notificationConversationTarget(route.url, route.sessionId, route.mainConversation === true);
+  if (route.profileId.length > MAX_NOTIFICATION_ROUTE_FIELD_LENGTH ||
+    route.sessionId.length > MAX_NOTIFICATION_ROUTE_FIELD_LENGTH ||
+    safeUrl.length > MAX_NOTIFICATION_ROUTE_FIELD_LENGTH ||
+    route.action.length > MAX_NOTIFICATION_ROUTE_FIELD_LENGTH ||
+    !Number.isFinite(route.notificationId) || !Number.isInteger(route.notificationId) ||
+    route.notificationId < 0 || route.notificationId > MAX_NOTIFICATION_ID) {
+    return '';
+  }
+  if (route.nonce !== undefined &&
+    (!Number.isFinite(route.nonce) || !Number.isInteger(route.nonce) ||
+      route.nonce <= 0 || route.nonce > Number.MAX_SAFE_INTEGER)) {
+    return '';
+  }
   const nonce: number = route.nonce !== undefined && route.nonce > 0
     ? Math.floor(route.nonce)
     : nextNotificationNonce();
@@ -562,7 +588,8 @@ export function serializeNotificationRoute(route: NotificationRoute): string {
     action: route.action,
     nonce: nonce
   };
-  return JSON.stringify(record);
+  const serialized: string = JSON.stringify(record);
+  return serialized.length <= MAX_NOTIFICATION_ROUTE_JSON_LENGTH ? serialized : '';
 }
 
 /**
@@ -571,8 +598,14 @@ export function serializeNotificationRoute(route: NotificationRoute): string {
  * `https://muse.ai` / `https://*.muse.ai` URL.
  */
 export function parseNotificationRoute(raw: string): NotificationRoute | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  if (raw.length > MAX_NOTIFICATION_ROUTE_JSON_LENGTH) {
+    return null;
+  }
   const text: string = raw.trim();
-  if (text.length === 0) {
+  if (text.length === 0 || text.length > MAX_NOTIFICATION_ROUTE_JSON_LENGTH) {
     return null;
   }
   let parsed: NotificationRouteJson | null = null;
@@ -581,7 +614,32 @@ export function parseNotificationRoute(raw: string): NotificationRoute | null {
   } catch (err) {
     return null;
   }
-  if (parsed === null) {
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  if ((parsed.profileId !== undefined && typeof parsed.profileId !== 'string') ||
+    (parsed.sessionId !== undefined && typeof parsed.sessionId !== 'string') ||
+    (parsed.url !== undefined && typeof parsed.url !== 'string') ||
+    (parsed.action !== undefined && typeof parsed.action !== 'string') ||
+    (parsed.mainConversation !== undefined && typeof parsed.mainConversation !== 'boolean')) {
+    return null;
+  }
+  if ((parsed.profileId !== undefined && parsed.profileId.length > MAX_NOTIFICATION_ROUTE_FIELD_LENGTH) ||
+    (parsed.sessionId !== undefined && parsed.sessionId.length > MAX_NOTIFICATION_ROUTE_FIELD_LENGTH) ||
+    (parsed.url !== undefined && parsed.url.length > MAX_NOTIFICATION_ROUTE_FIELD_LENGTH) ||
+    (parsed.action !== undefined && parsed.action.length > MAX_NOTIFICATION_ROUTE_FIELD_LENGTH)) {
+    return null;
+  }
+  if (parsed.notificationId !== undefined &&
+    (typeof parsed.notificationId !== 'number' || !Number.isFinite(parsed.notificationId) ||
+      !Number.isInteger(parsed.notificationId) || parsed.notificationId < 0 ||
+      parsed.notificationId > MAX_NOTIFICATION_ID)) {
+    return null;
+  }
+  if (parsed.nonce !== undefined &&
+    (typeof parsed.nonce !== 'number' || !Number.isFinite(parsed.nonce) ||
+      !Number.isInteger(parsed.nonce) || parsed.nonce <= 0 ||
+      parsed.nonce > Number.MAX_SAFE_INTEGER)) {
     return null;
   }
   const profileId: string = readOptionalString(parsed.profileId);

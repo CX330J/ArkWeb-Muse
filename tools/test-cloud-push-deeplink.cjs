@@ -46,9 +46,11 @@ assert.match(tokenStore, /vault\.decryptString\(encrypted\)/);
 assert.match(panel, /云端通知/);
 assert.match(panel, /maskPushToken\(token\)/);
 assert.match(panel, /Button\('复制 Push Token'/);
-assert.match(moduleText, /"value": "YOUR_AGC_CLIENT_ID"/);
+assert.match(moduleText, /"name": "client_id"[\s\S]*?"value": "\d{16,20}"/);
+assert.doesNotMatch(moduleText, /YOUR_AGC_CLIENT_ID/);
 assert.match(moduleText, /"host": "thread"[\s\S]*?"host": "main"/);
-assert.match(setup, /entry\/agconnect-services\.json/);
+assert.match(setup, /HarmonyOS NEXT Developer Beta2[\s\S]*?无需配置 Client ID 或公钥指纹/);
+assert.match(setup, /`@kit\.PushKit`/);
 assert.match(setup, /HUAWEI_SERVICE_ACCOUNT_JSON/);
 assert.match(setup, /HMAC 共享密钥/);
 

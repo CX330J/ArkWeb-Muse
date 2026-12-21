@@ -40,6 +40,7 @@ function harness(source, methods, callbacks, bindings) {
 }
 const config = compile(read('core/constants/AppConfig'));
 const models = compile(read('core/notifications/NotificationModels'), { '../constants/AppConfig': config });
+const directPolicy = compile(read('core/notifications/DirectPushPolicy'), { './NotificationModels': models });
 const router = compile(read('web/WebSchemeRouter'), {
   '@kit.AbilityKit': {}, '@kit.BasicServicesKit': {
     SuppressWarnings: () => () => {}, SuppressWarningsType: {}, deviceInfo: {}
@@ -129,7 +130,8 @@ test('P1-1 reconstructed notification URLs stay validated while secrets are remo
 });
 
 const Ability = harness(abilitySource, ['extractAllowedDeepLink', 'extractNotificationRoute',
-  'readWantString'], [], { ...config, ...models, appLogger: { warn: noop }, TAG: 'fixture',
+  'readWantString', 'hasOversizedWantField'], [], { ...config, ...models, ...directPolicy,
+  appLogger: { warn: noop }, TAG: 'fixture',
   MAX_WANT_NUMBER: 2147483647, MAX_WANT_NONCE: Number.MAX_SAFE_INTEGER });
 test('P1-1 Ability deep links and notification Want URLs never return a raw target', () => {
   const ability = new Ability();

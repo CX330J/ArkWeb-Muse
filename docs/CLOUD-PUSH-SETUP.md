@@ -6,13 +6,14 @@
 
 ## 设备端准备
 
-1. 在 AppGallery Connect 为 `AppScope/app.json5` 对应的 ArkWeb 应用启用 Push Kit，确认签名证书指纹与安装包一致。下载对应应用的 `agconnect-services.json`，按项目私有配置约定放在 `entry/agconnect-services.json`（该文件必须保持 Git 忽略），并将同一应用的 `client_id` 配置到 `entry/src/main/module.json5` 的 `module.metadata[name="client_id"].value`。当前仓库中的 `YOUR_AGC_CLIENT_ID` 仍是占位值，不能据此宣称真实推送已接通。
-2. 在手机通用设置中选择接收通知的账号，开启云端推送并复制设备配置。Muse 和 ArkWeb 三合一各使用自己的配置文件；关闭再开启云端推送或 Token 刷新后，要重新复制。
-3. 设备配置包含 Push Token、应用/服务标识、推送绑定通道和本机账号不透明 ID。原始 Token 由客户端加密保存，复制只在用户主动操作后发生；不要把配置内容粘贴到聊天、源码、普通日志或命令行历史。
+1. 在 AppGallery Connect 的 `Arkweb` 项目中选择与 `AppScope/app.json5` 包名 `com.muse.arkweb` 对应的 HarmonyOS 应用，并在“增长 > 推送服务”开通 Push Kit。华为当前 Push Kit 开发准备说明指出，从 HarmonyOS NEXT Developer Beta2 起，Push Kit 接入无需配置 Client ID 或公钥指纹；本应用直接调用系统 `@kit.PushKit`，所以这条推送链路不依赖 `agconnect-services.json`。如果后续接入其他 AGConnect SDK，应按该 SDK 文档把配置文件放在指定的应用资源目录，并按要求保护配置。
+2. 工程 `module.json5` 中的 `client_id` 如供其他 AGC 能力使用，应填写 AGC 下载配置内应用级 `client.client_id`，不要混用 OAuth 2.0 凭据区单独列出的 Client ID。已按用户提供、且包名和 APP ID 匹配的配置更新此字段；该值不是云端 Push API 的服务账号。
+3. 在手机通用设置中选择接收通知的账号，开启云端推送并复制设备配置。Muse 和 ArkWeb 三合一各使用自己的配置文件；关闭再开启云端推送或 Token 刷新后，要重新复制。
+4. 设备配置包含 Push Token、应用/服务标识、推送绑定通道和本机账号不透明 ID。原始 Token 由客户端加密保存，复制只在用户主动操作后发生；不要把配置内容粘贴到聊天、源码、普通日志或命令行历史。
 
 ## 云端发送端准备
 
-1. 在 Huawei Push Kit/AGC 创建与客户端同一应用对应的服务账号，将服务账号 JSON 作为云端私密文件保存（例如私密 secret `HUAWEI_SERVICE_ACCOUNT_JSON`）。不要放进 ArkWeb 客户端、仓库或公开环境变量。
+1. 在华为开发者联盟 API Console 为目标项目创建 Push Kit 服务账号密钥并下载 JSON。确认 JSON 中 `project_id` 对应 AGC 项目；将该服务账号 JSON 作为云端私密文件保存（例如私密 secret `HUAWEI_SERVICE_ACCOUNT_JSON`）。它与应用配置里的 Client ID、OAuth Client Secret 不是一回事；不要放进 ArkWeb 客户端、仓库或公开环境变量。
 2. 云端任务安装 `cloud/push/requirements-direct.txt`，显式调用 `send_direct.py`。`--check` 只构建并校验请求；`--send` 才向 Huawei Push Kit 发起请求。
 3. 主聊和指定会话分别使用 `--target main` 或 `--target thread --session <ID>`。脚本拒绝完整 URL、查询参数和不符合规则的会话 ID；消息由 `clickAction.data` 携带账号、服务、会话、严格 HTTPS URL、主聊标志和单调 nonce。
 4. 脚本返回 `checked_offline` 只代表本地请求可构建，`accepted_by_huawei` 只代表 Huawei 受理；系统卡片展示、真机点击和正确会话落点仍要在真实手机验证。`delivery_unconfirmed` 时不自动重发，避免首次请求已受理却产生重复通知。
@@ -42,4 +43,7 @@ Muse 可在通用设置中同时保留本地通知和云端 Push 开关；云端
 - [场景化消息请求结构](https://developer.huawei.com/consumer/cn/doc/doccenter-references/api/push-scenariozed-api-request-struct.md)
 - [发送通知消息](https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/push-send-alert.md)
 - [Push Service API](https://developer.huawei.com/consumer/cn/doc/doccenter-references/api/push-pushservice.md)
+- [开通推送服务与接入准备](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/push-config-setting)
+- [基于服务账号生成鉴权令牌](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/push-jwt-token)
+- [配置 Client ID](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/account-client-id)
 - [TimelyNotify 示例仓库](https://github.com/wallleap/timelynotify)

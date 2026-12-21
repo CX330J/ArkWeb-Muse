@@ -4,6 +4,8 @@
 
 这是当前生产方向。旧版 FunctionGraph、SDK receiver、Linux/小主机常驻进程、数据库 outbox 和本地优先租约服务仅作为 LEGACY 兼容方案保留，不是直接 Push Kit 部署的组成部分。脚本由云端任务显式调用；在真实 Muse 回复完成事件接入前，不能把普通回复描述为已自动触发推送。
 
+当前 HarmonyOS NEXT Push Kit 设备端直接使用 `@kit.PushKit`。华为官方“开通推送服务与接入准备”说明：从 HarmonyOS NEXT Developer Beta2 起，Push Kit 接入无需配置 Client ID 或公钥指纹；仍须在 AGC 为对应项目开通 Push Kit。服务端使用的 API Console 服务账号密钥是另一份凭据，只能保存在云端。
+
 脚本需要 Python 3.10+、`huawei.py` 和 `cryptography`（本项目约束为 `>=46.0.7,<50`）。在 Muse 云端应通过当前账号支持的私有凭据供给方式提供文件，并允许任务访问 `push-api.cloud.huawei.com`。脚本不会发起 OAuth 请求，也不会绕过运行环境的出站授权。此流程适用于显式调用脚本的任务；脚本本身未注册全局“回复完成”触发器。
 
 ## 复制到云端任务

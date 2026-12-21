@@ -78,7 +78,7 @@ const timerModeKey = timerConstants.CHAT_MODE;
 const abilitySource = read('entryability/EntryAbility');
 const abilityMethods = [
   'onCreate', 'onNewWant', 'registerNotificationWant', 'extractNotificationRoute',
-  'extractAllowedDeepLink', 'readWantString', 'readWantNumber'
+  'extractAllowedDeepLink', 'readWantString', 'readWantNumber', 'hasOversizedWantField'
 ];
 const abilityCode = compile(statements(abilitySource, ['MAX_WANT_NUMBER', 'MAX_WANT_NONCE', 'parseBoundedWantNumber']) +
   '\nexport class Harness {\n' + methods(abilitySource, 'EntryAbility', abilityMethods) + '\n}');
@@ -838,6 +838,12 @@ test('malformed direct routes never degrade into opening or switching an account
   }
   assert.equal(written.get('test.deepLink'), '');
   assert.deepEqual(routes, []);
+  ability.onCreate({ ...cloudWant({ 'muse.url': 'https://outside.example/thread/s-123' }),
+    uri: 'musearkweb://thread/fallback' }, {});
+  ability.onNewWant({ ...cloudWant({ 'muse.url': 'https://outside.example/thread/s-123' }),
+    uri: 'musearkweb://thread/fallback' }, {});
+  assert.equal(written.get('test.deepLink'), '',
+    'an invalid direct-push Want must consume its URI fallback');
 });
 
 for (const fail of [true, false]) {

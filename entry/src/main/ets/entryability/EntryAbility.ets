@@ -45,6 +45,7 @@ import {
 } from '../core/constants/StorageKeys';
 import {
   APP_FOREGROUND_KEY,
+  MAX_NOTIFICATION_ROUTE_FIELD_LENGTH,
   NotificationRoute,
   serializeNotificationRoute
 } from '../core/notifications/NotificationModels';
@@ -622,9 +623,14 @@ export default class EntryAbility extends UIAbility {
       AppCoordinator.acquireShared().queueCloudDelivery(cloudDelivery);
       return true;
     }
+    const parameters: Record<string, Object> | undefined = want.parameters;
+    const hasNotificationAction: boolean = parameters !== undefined && parameters !== null &&
+      parameters['muse.action'] !== undefined;
     const route: string = this.extractNotificationRoute(want);
     if (route.length === 0) {
-      return false;
+      // A malformed direct-push Want is consumed and dropped. Letting it fall
+      // through to the generic URI handler could open an unrelated deep link.
+      return hasNotificationAction;
     }
     AppCoordinator.acquireShared().queueNotificationRoute(route);
     return true;
@@ -633,6 +639,16 @@ export default class EntryAbility extends UIAbility {
   private extractNotificationRoute(want: Want): string {
     const parameters: Record<string, Object> | undefined = want.parameters;
     if (parameters === undefined || parameters === null) {
+      return '';
+    }
+    if (this.hasOversizedWantField(parameters, 'muse.profileId') ||
+      this.hasOversizedWantField(parameters, 'muse.sessionId') ||
+      this.hasOversizedWantField(parameters, 'muse.url') ||
+      this.hasOversizedWantField(parameters, 'muse.mainConversation') ||
+      this.hasOversizedWantField(parameters, 'muse.notificationId') ||
+      this.hasOversizedWantField(parameters, 'muse.action') ||
+      this.hasOversizedWantField(parameters, 'muse.serviceId') ||
+      this.hasOversizedWantField(parameters, 'muse.nonce')) {
       return '';
     }
     const profileId: string = this.readWantString(parameters, 'muse.profileId');
@@ -676,7 +692,30 @@ export default class EntryAbility extends UIAbility {
     if (value === undefined || value === null) {
       return '';
     }
-    return value.toString();
+    const valueType: string = typeof value;
+    if (valueType !== 'string' && valueType !== 'number' && valueType !== 'boolean') {
+      return '';
+    }
+    try {
+      return value.toString();
+    } catch (err) {
+      return '';
+    }
+  }
+
+  private hasOversizedWantField(parameters: Record<string, Object>, key: string): boolean {
+    const value: Object | undefined = parameters[key];
+    if (value === undefined || value === null) {
+      return false;
+    }
+    const valueType: string = typeof value;
+    if (valueType === 'string') {
+      const stringValue: string = value.toString();
+      return stringValue.length > MAX_NOTIFICATION_ROUTE_FIELD_LENGTH;
+    }
+    // Want parameters only need primitive scalars. Refuse objects instead of
+    // invoking arbitrary conversion methods while validating launch input.
+    return valueType !== 'number' && valueType !== 'boolean';
   }
 
   /** Manual non-negative integer parse with an explicit per-field ceiling. */
