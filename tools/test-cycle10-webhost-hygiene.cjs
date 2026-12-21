@@ -18,7 +18,7 @@ assert.doesNotMatch(host, /private clearInitialRetryTimer\(\): void \{\s*this\.c
 assert.match(host, /if \(this\.anrTimerId >= 0\) \{\s*clearTimeout\(this\.anrTimerId\);/);
 assert.match(host, /aboutToDisappear\(\): void \{[\s\S]*?this\.resetInitialRetryState\(\);/);
 assert.match(host, /private resetInitialRetryState\(\): void \{\s*this\.clearInitialRetryTimer\(\);/);
-assert.match(host, /this\.frameBoostSurfaceVisible === visible/);
+assert.match(host, /this\.webSurfaceVisible = currentRatio > 0/);
 assert.match(host, /this\.lastTitle === event\.title/);
 assert.match(host, /if \(!this\.isLoading\) \{\s*this\.isLoading = true;/);
 assert.match(host, /if \(this\.lastProgress !== 0\) \{\s*this\.lastProgress = 0;/);

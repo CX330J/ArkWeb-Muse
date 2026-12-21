@@ -2985,13 +2985,13 @@ export class AppCoordinator {
     const scripts: Array<ScriptItem> = [];
     const fingerprintScript: ScriptItem = {
       script: buildFingerprintDocumentStartScript(this.activeProfile.fingerprint),
-      scriptRules: ['*']
+      scriptRules: ['https://muse.ai', 'https://www.muse.ai', 'https://app.muse.ai']
     };
     scripts.push(fingerprintScript);
     if (this.pendingStorageRestoreScript.length > 0) {
       const restoreScript: ScriptItem = {
         script: this.pendingStorageRestoreScript,
-        scriptRules: ['*']
+        scriptRules: ['https://muse.ai', 'https://www.muse.ai', 'https://app.muse.ai']
       };
       scripts.push(restoreScript);
     }

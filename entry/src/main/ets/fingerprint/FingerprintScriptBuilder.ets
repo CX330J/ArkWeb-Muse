@@ -19,12 +19,9 @@
  *       a 64×64 probe window on readback or an export copy.
  *   6.  WebGL / WebGL2 vendor+renderer spoofing + readPixels noise.
  *   7.  AudioBuffer / AnalyserNode deterministic noise.
- *   8.  ClientRects deterministic sub-pixel noise (±0.0001 px). The
- *       per-profile offsets are computed ONCE at script init; the
- *       getBoundingClientRect/getClientRects hot paths (called thousands of
- *       times per second by virtualized chat lists) build one native DOMRect
- *       (JRect fallback) from precomputed offsets — no hashing, no
- *       defineProperty, no wrapper closures, no intermediate collections.
+ *   8.  ClientRects noise is intentionally disabled. Layout-read wrappers
+ *       allocate on virtualized chat scroll paths and are not essential to
+ *       the UA / Client Hints / core fingerprint contract.
  *   9.  WebRTC IP-leak guard (relay-only, candidate + SDP filtering).
  *   10. Cross-iframe patch propagation via contentWindow/contentDocument.
  *
@@ -374,7 +371,7 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'var prng=mulberry32(SEED);'
 
     // ===== shared deterministic noise (canvas / webgl / rects) =====
-    + ((fp.canvasNoiseEnabled || fp.webglNoiseEnabled || fp.clientRectsNoiseEnabled)
+    + ((fp.canvasNoiseEnabled || fp.webglNoiseEnabled)
       ? buildNoiseForJs() : '')
 
     // ===== defineProperty helper =====
@@ -791,7 +788,9 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + (fp.audioNoiseEnabled ? buildAudioNoiseJs() : '')
 
     // ===== 8. client rects noise =====
-    + (fp.clientRectsNoiseEnabled ? buildClientRectsJs() : '')
+    // Disabled on purpose: wrapping layout reads allocates a replacement
+    // rectangle on every scroll-time getBoundingClientRect call.
+    + ''
 
     // ===== 9. WebRTC guard =====
     + (fp.webrtcProtectionEnabled ? buildWebRtcGuardJs() : '')
@@ -941,68 +940,6 @@ function buildAudioNoiseJs(): string {
     + '}catch(_e){}'
     + 'return r;};'
     + 'markNative(AnalyserNode.prototype.getFloatFrequencyData);}'
-    + '}catch(_e){}';
-}
-
-/** ClientRects deterministic sub-pixel noise script. */
-function buildClientRectsJs(): string {
-  return ''
-    + 'try{'
-    // Offsets are hashed ONCE from the profile seed. The patched
-    // getBoundingClientRect/getClientRects wrappers (called thousands of
-    // times per second during scrolling) only add two precomputed numbers —
-    // no hashing, no regex, no defineProperty, one rect object per result.
-    //
-    // The jitter is a pure sub-pixel TRANSLATION (±0.0001 px): every edge
-    // moves by the same offset and width/height stay untouched, so
-    // `right-left === width` / `bottom-top === height` still hold. Adding
-    // the offset to width/height as well would report a rectangle whose
-    // own fields disagree — a trivially detectable and unrealistic shape —
-    // while still being far too small to affect layout or scrolling.
-    + 'var RECT_DX=noiseFor(SEED,1,0,1)*0.0001;'
-    + 'var RECT_DY=noiseFor(SEED,0,1,2)*0.0001;'
-    // Prefer the native DOMRect constructor: it produces a genuine DOMRect
-    // (right === x + width, bottom === y + height, instanceof DOMRect) with
-    // no JS property-map setup. Probed ONCE here; engines without a
-    // constructible DOMRect fall back to the shape-stable JRect.
-    + 'var DOMRectCtor=null;'
-    + 'try{if(typeof DOMRect==="function"){var __probeRect=new DOMRect(0,0,0,0);if(__probeRect&&__probeRect.width===0&&__probeRect.height===0){DOMRectCtor=DOMRect;}}}catch(_e){}'
-    // `rect` is the translated x origin (the parameter name keeps the emitted
-    // helper contract stable); y/width/height follow as plain numbers, so the
-    // fallback constructor never allocates an intermediate rect object.
-    + 'function JRect(rect){'
-    + 'var y=arguments[1],w=arguments[2],h=arguments[3];'
-    + 'this.x=rect;this.y=y;'
-    + 'this.width=w;this.height=h;'
-    + 'this.top=y;this.right=rect+w;this.bottom=y+h;this.left=rect;'
-    + '}'
-    + 'try{Object.defineProperty(JRect.prototype,"toJSON",'
-    + '{value:function(){return this;},enumerable:false,configurable:true,writable:true});}'
-    + 'catch(_e){JRect.prototype.toJSON=function(){return this;};}'
-    // One monomorphic helper per result (V8 inlines it); no hashing, no
-    // descriptors, no intermediate collections — just the precomputed
-    // translation applied to a native DOMRect (JRect fallback).
-    + 'function jitterRect(rect){if(!rect){return rect;}return DOMRectCtor?new DOMRectCtor(rect.x+RECT_DX,rect.y+RECT_DY,rect.width,rect.height):new JRect(rect.x+RECT_DX,rect.y+RECT_DY,rect.width,rect.height);}'
-    + 'function listItem(idx){return this[idx];}'
-    // Plain indexed loop, one rect per entry, shared item() — no per-element
-    // wrapper closures and no intermediate maps.
-    + 'function jitterList(list){'
-    + 'try{var n=list?list.length:0;var out=new Array(n);'
-    + 'for(var i=0;i<n;i++){var r=list[i];out[i]=DOMRectCtor?new DOMRectCtor(r.x+RECT_DX,r.y+RECT_DY,r.width,r.height):new JRect(r.x+RECT_DX,r.y+RECT_DY,r.width,r.height);}'
-    + 'out.item=listItem;return out;}catch(_e){return list;}}'
-    + 'function patchRectProto(proto){'
-    + 'if(!proto){return;}'
-    + 'var origGBCR=proto.getBoundingClientRect;'
-    + 'if(origGBCR){proto.getBoundingClientRect=function(){'
-    + 'return jitterRect(origGBCR.call(this));};'
-    + 'markNative(proto.getBoundingClientRect);}'
-    + 'var origGCRs=proto.getClientRects;'
-    + 'if(origGCRs){proto.getClientRects=function(){'
-    + 'return jitterList(origGCRs.call(this));};'
-    + 'markNative(proto.getClientRects);}'
-    + '}'
-    + 'if(typeof Element!=="undefined"){patchRectProto(Element.prototype);}'
-    + 'if(typeof Range!=="undefined"){patchRectProto(Range.prototype);}'
     + '}catch(_e){}';
 }
 

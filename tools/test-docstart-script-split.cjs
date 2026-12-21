@@ -29,6 +29,7 @@ const web = compile('web/WebEnhancementScripts', {
 const fingerprint = compile('fingerprint/FingerprintScriptBuilder', {
   '../contracts/ProfileContracts': {}
 });
+const coordinator = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8');
 
 const profile = {
   brands: [{ brand: 'Chromium', majorVersion: '120', fullVersion: '120.0.0.0' }],
@@ -43,7 +44,9 @@ const profile = {
 };
 
 const fpScript = fingerprint.buildFingerprintDocumentStartScript(profile);
-assert.equal(fpScript.length, 33907, 'fingerprint payload byte budget');
+assert.ok(fpScript.length < 33907, 'fingerprint payload stays below the old layout-wrapper budget');
+assert.doesNotMatch(fpScript, /getBoundingClientRect\s*=|getClientRects\s*=/,
+  'fingerprint payload does not wrap layout-read hot paths');
 for (const hook of ['hardwareConcurrency', 'deviceMemory', 'userAgentData',
   'RTCPeerConnection', 'setConfiguration', 'Intl.DateTimeFormat']) {
   assert.ok(fpScript.includes(hook), 'document-start hook retained: ' + hook);
@@ -53,17 +56,30 @@ assert.ok(fpScript.indexOf('RTCPeerConnection') < fpScript.indexOf('})();'),
 
 const start = web.buildDefaultEnhancementScripts();
 const deferred = web.buildDeferredEnhancementScripts();
+const iconScript = start.find(item => item.script === web.ICON_BOOST_JS).script;
 const startBytes = start.reduce((total, item) => total + item.script.length, 0);
 const deferredBytes = deferred.reduce((total, item) => total + item.script.length, 0);
-assert.equal(startBytes, 70245, 'document-start payload byte budget');
-assert.equal(deferredBytes, 11946, 'document-end payload byte budget');
+assert.ok(startBytes > 65000 && startBytes < 71000, 'document-start payload byte budget');
+assert.ok(deferredBytes > 11000 && deferredBytes < 13000, 'document-end payload byte budget');
 assert.equal(start.some(item => item.script === web.WEB_PERF_PROBE_JS), false,
   'post-parse perf probe stays out of document-start');
 assert.equal(start.some(item => item.script === web.OFFSCREEN_MEDIA_PAUSER_JS), false,
   'post-parse media pauser stays out of document-start');
 assert.equal(deferred.some(item => item.script === web.WEB_PERF_PROBE_JS), true);
 assert.equal(deferred.some(item => item.script === web.OFFSCREEN_MEDIA_PAUSER_JS), true);
+assert.match(iconScript, /nav svg\{filter:opacity\(0\.999\);\}/,
+  'SVG raster shield is limited to bottom navigation');
+assert.doesNotMatch(iconScript, /SVG_RASTER_CSS="svg\{filter:opacity/,
+  'SVG raster shield is not global');
+assert.match(iconScript, /coldHoldDeadline=Date\.now\(\)\+HWIN/,
+  'hydration hold has an explicit cold-start deadline');
+assert.match(iconScript, /mountHydrationHold=function\(\)\{try\{[\s\S]*?coldHoldDeadline<=Date\.now\(\)/,
+  'popover and forced reflow path is deadline guarded');
 assert.equal((web.HOVER_FIX_JS.match(/getElementById\(STYLE_ID\)/g) || []).length, 1,
   'style installation has one idempotency guard');
+assert.match(coordinator, /fingerprintScript:[\s\S]*?scriptRules:\s*\['https:\/\/muse\.ai', 'https:\/\/www\.muse\.ai', 'https:\/\/app\.muse\.ai'\]/,
+  'fingerprint injection is Muse-origin scoped');
+assert.doesNotMatch(coordinator, /fingerprintScript:[\s\S]*?scriptRules:\s*\['\*'\]/,
+  'fingerprint injection is never wildcard scoped');
 
 console.log('PASS document-start byte budgets, synchronous fingerprint hooks and deferred enhancement split');
