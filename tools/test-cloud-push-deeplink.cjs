@@ -11,6 +11,7 @@ const routeSource = read('entry/src/main/ets/core/notifications/PushTokenPolicy.
 const ability = read('entry/src/main/ets/entryability/EntryAbility.ets');
 const panel = read('entry/src/main/ets/ui/accounts/CloudPushPanel.ets');
 const tokenStore = read('entry/src/main/ets/core/notifications/PushTokenStore.ets');
+const coordinator = read('entry/src/main/ets/app/AppCoordinator.ets');
 const moduleText = read('entry/src/main/module.json5');
 const setup = read('docs/CLOUD-PUSH-SETUP.md');
 
@@ -35,6 +36,7 @@ for (const uri of [
 assert.equal(route('musearkweb://thread/' + 'a'.repeat(128)), 'https://muse.ai/thread/' + 'a'.repeat(128));
 assert.match(ability, /onCreate\([\s\S]*?this\.extractAllowedDeepLink\(want\)/);
 assert.match(ability, /onNewWant\([\s\S]*?this\.extractAllowedDeepLink\(want\)/);
+assert.match(coordinator, /const host: NotificationNavigationHost \| null = this\.getLiveNotificationHost\(\);[\s\S]*?host\.navigate\(target\)/);
 
 assert.match(routeSource, /shouldStartPushTokenRequest\([\s\S]+return supported && firstFrameReady && !inFlight/);
 assert.match(ability, /shouldStartPushTokenRequest\(canIUse\('SystemCapability\.Push\.PushService'\), this\.contentLoaded/);

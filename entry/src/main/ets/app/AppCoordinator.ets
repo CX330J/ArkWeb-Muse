@@ -7300,6 +7300,10 @@ export class AppCoordinator {
       this.pendingGateUrl = safeTarget;
       return;
     }
+    const host: NotificationNavigationHost | null = this.getLiveNotificationHost();
+    if (host !== null && host.navigate(target)) {
+      return;
+    }
     const controller: webview.WebviewController | null = this.controller;
     if (controller === null) {
       // Deep link / context-menu navigation before attach: replay on attach.
