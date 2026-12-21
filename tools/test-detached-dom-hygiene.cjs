@@ -365,7 +365,8 @@ test('theme reports use the registered notify proxy and react to page theme chan
   const themeObserver = fixture.observerClass.instances.find(observer =>
     observer.targets.has(fixture.document.documentElement));
   assert.ok(themeObserver, 'document theme attributes are observed');
-  themeObserver.callback([{ type: 'attributes', target: fixture.document.documentElement }]);
+  themeObserver.callback([{ type: 'attributes', target: fixture.document.documentElement,
+    attributeName: 'data-theme' }]);
   assert.equal(fixture.themeReports.at(-1).dark, false);
   assert.equal(fixture.themeReports.at(-1).source, 'attribute');
 

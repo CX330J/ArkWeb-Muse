@@ -10,7 +10,7 @@ const nativeTest = fs.readFileSync(path.join(__dirname, 'test-web-egress-native.
 const allowOutbound = cpp.slice(cpp.indexOf('bool AllowOutbound('), cpp.indexOf('bool SendAll('));
 const serve = cpp.slice(cpp.indexOf('void Serve('), cpp.indexOf('struct RelayJob'));
 
-assert.match(cpp, /RELAY_THREAD_STACK_BYTES = 512 \* 1024/);
+assert.match(cpp, /RELAY_THREAD_STACK_BYTES = 256 \* 1024/);
 assert.match(allowOutbound, /CurrentLocked\(gate, route\).*gate\.route\.upstreamPort == route\.upstreamPort/);
 assert.match(allowOutbound, /gate\.waitingForRoute[\s\S]*gate\.pausedProxyPort == route\.upstreamPort/);
 assert.match(allowOutbound, /gate\.route\.directNetworkId != route\.directNetworkId/);
@@ -51,4 +51,4 @@ assert.ok(nativeTest.includes('"::"') && nativeTest.includes('"::1"') &&
   'Plan-1 DNS floor corpus includes unspecified, loopback and mapped floor addresses');
 assert.match(cpp, /if \(addresses == nullptr\)\s*\{\s*TraceIo\(route, IoStage::DNS, EACCES\);\s*\}/);
 
-console.log('PASS native destination guard, 512 KiB stack, locked route-state checks and regression corpus');
+console.log('PASS native destination guard, 256 KiB stack, locked route-state checks and regression corpus');

@@ -78,7 +78,8 @@ function abilityFixture() {
     startBackgroundTail(complete) { events.push('tail-start'); this.complete = complete; },
     cancelBackgroundTail() { events.push('tail-cancel'); } };
   const Fixture = harness(abilitySource, ['onConfigurationUpdate', 'applyDarkModeChrome',
-    'applySystemBarProperties', 'resolveChromeDark', 'reapplyWindowChrome', 'reapplyForegroundStatusBar', 'onForeground', 'onBackground',
+    'applySystemBarProperties', 'resolveChromeDark', 'reapplyWindowChrome', 'reapplyForegroundStatusBar',
+    'publishWindowMetrics', 'publishAvoidAreaInsets', 'onForeground', 'onBackground',
     'cancelBackgroundTailDelay', 'requestBackgroundTailDelay'], {
     ...time, Date: { now: () => now }, TAG: 'fixture', appLogger: logger,
     TRANSIENT_REMAINING_QUERY_TIMEOUT_MS: 1000,
@@ -98,6 +99,8 @@ function abilityFixture() {
     target.setWindowBackgroundColor(dark ? '#111317' : '#FFFFFF');
     value.applySystemBarProperties(target, dark, value.systemBarEpoch);
   };
+  value.publishWindowMetrics = () => { events.push('window-metrics'); };
+  value.publishAvoidAreaInsets = () => { events.push('avoid-area'); };
   return { value, storage, events, api, requests, canceled, quota, coordinator, ...time,
     advance(ms) { now += ms; } };
 }
@@ -120,6 +123,7 @@ function hostFixture() {
   });
   const value = Object.assign(new Fixture(), {
     disposed: false, nativeForeground: true, proxyGateReady: true, frameBoostSurfaceVisible: true,
+    webSurfaceVisible: true,
     profileId: 'p1', isIncognito: false, continuityRoute: '', continuityRouteIdentity: '',
     continuityRouteEpoch: 0, continuityCaptureEpoch: 0, continuityCapturePending: false,
     continuityCaptureTimer: -1, continuityComponentId: 'fixture-web', continuityFrame: undefined,
@@ -156,16 +160,19 @@ function recoveryFixture() {
     ts.ScriptTarget.Latest, true);
   const callback = ast.statements[0].expression.arguments[0].getText(ast);
   const Fixture = compile('class Fixture {\nonRenderExit = ' + callback + ';\n' +
-    ['resumeDeferredRenderRecovery', 'onNativeForegroundChanged', 'onWebSurfaceVisibilityChanged',
+      ['resumeDeferredRenderRecovery', 'onNativeForegroundChanged', 'onWebSurfaceVisibilityChanged',
+      'showContinuityRecovery',
       'retryContinuityRecovery']
       .map(name => method(hostSource, name)).join('\n') + '\n} exports.Fixture=Fixture;', {
     ...time, Date: { now: () => now }, RenderRecoveryPolicy: lifecycle.RenderRecoveryPolicy,
     WebEgressGate: { isOpen: () => gateOpen }, isFilePickerActive: () => picker
   }).exports.Fixture;
   const value = Object.assign(new Fixture(), {
-    disposed: false, nativeForeground: false, frameBoostSurfaceVisible: true, proxyGateReady: true,
+    disposed: false, nativeForeground: false, frameBoostSurfaceVisible: true, webSurfaceVisible: true,
+    proxyGateReady: true,
     reloadTimerId: -1, deferredRenderRecovery: false, renderRecoveryNotBeforeMs: 0,
     recoveryPolicy: new lifecycle.RenderRecoveryPolicy(), canTouchController: () => true,
+    navigation: { onSuccessfulPageEnd() {}, failedDocument: () => false, awaitingRecovery: () => false },
     showContinuityRecovery: noop, performRenderReload() { reloads++; }, loadGateTarget() { reloads++; },
     stopFrameRateBoost: noop, cancelContinuityCapture: noop, clearInitialRetryTimer: noop,
     resumeInitialRetry: noop, syncWebActivity: noop, syncNotificationForeground: noop,
@@ -254,6 +261,8 @@ function recoveryFixture() {
     f.value.applyWindowChrome = (target, dark, epoch) => f.value.applySystemBarProperties(target, dark, epoch);
     f.value.onForeground(); await f.value.systemBarUpdate;
     assert.equal(inks, 1);
+    assert.ok(f.events.indexOf('window-metrics') < f.events.indexOf('coordinator-foreground'));
+    assert.ok(f.events.indexOf('avoid-area') < f.events.indexOf('coordinator-foreground'));
     assert.ok(f.events.indexOf('coordinator-foreground') < f.events.indexOf('storage-foreground-true'));
     const index = read('pages/Index');
     assert.doesNotMatch(index, /this\.coordinator\.onPage(?:Show|Hide)\(\)/);
@@ -450,11 +459,13 @@ function recoveryFixture() {
     assert.equal(loads, 2); assert.equal(gateRetries, 1);
     f.value.disposed = true; f.value.retryContinuityRecovery(); assert.equal(gateRetries, 1);
   });
-  await test('hidden renderer exit resumes on foreground even when the gate never changes', () => {
+  await test('hidden renderer exit waits for Web visibility and resumes on foreground', () => {
     const f = recoveryFixture();
+    f.value.webSurfaceVisible = false;
     f.value.onRenderExit({ renderExitReason: 2 });
     assert.equal(f.timers.size, 0); assert.equal(f.value.deferredRenderRecovery, true);
     f.value.nativeForeground = true; f.value.onNativeForegroundChanged();
+    f.value.onWebSurfaceVisibilityChanged(true, 0.5);
     f.value.onNativeForegroundChanged(); assert.equal(f.timers.size, 1);
     f.fire(); assert.equal(f.reloads, 1); assert.equal(f.value.deferredRenderRecovery, false);
     f.value.onNativeForegroundChanged(); assert.equal(f.timers.size, 0);
@@ -466,7 +477,7 @@ function recoveryFixture() {
     assert.equal(f.value.deferredRenderRecovery, true);
     f.gate(true); f.picker(true); f.value.resumeDeferredRenderRecovery();
     assert.equal(f.timers.size, 0);
-    f.picker(false); f.value.frameBoostSurfaceVisible = false;
+    f.picker(false); f.value.frameBoostSurfaceVisible = false; f.value.webSurfaceVisible = false;
     f.value.resumeDeferredRenderRecovery(); assert.equal(f.timers.size, 0);
     f.value.onWebSurfaceVisibilityChanged(true, 0.5); assert.equal(f.timers.size, 1);
     f.value.nativeForeground = false; f.value.onNativeForegroundChanged();
@@ -644,22 +655,19 @@ function recoveryFixture() {
     assert.equal(starts, 2); assert.ok(stops >= 1); booster.dispose();
     assert.equal(time.timers.size, 0);
   });
-  await test('system-default gestures cannot poison the host capability flag before adaptive reentry', () => {
-    let boosts = 0;
-    const Fixture = harness(hostSource, ['armFrameRateBoost'], {
-      Date: { now: () => 1000 }, shouldRearmFrameBoost: () => true,
-      isFrameBoostReleaseTouch: () => false, FRAME_BOOST_IDLE_MS: 600
+  await test('Web touch sampling records only down/up timestamps without frame-rate state work', () => {
+    const Fixture = harness(hostSource, ['onWebTouch'], {
+      Date: { now: () => 1000 }, TOUCH_KIND_DOWN: 0, TOUCH_KIND_UP: 1
     });
-    const host = Object.assign(new Fixture(), {
-      frameBoostUnavailable: false, disposed: false, nativeForeground: true,
-      frameBoostSurfaceVisible: true, highRefreshRequests: 'system-default',
-      frameBooster: { boostFor() { boosts++; }, isRunning: () => false }
-    });
-    host.armFrameRateBoost(2);
-    assert.equal(boosts, 0); assert.equal(host.frameBoostUnavailable, false);
-    host.highRefreshRequests = 'adaptive'; host.frameBooster.isRunning = () => true;
-    host.armFrameRateBoost(2);
-    assert.equal(boosts, 1); assert.equal(host.frameBoostUnavailable, false);
+    const host = Object.assign(new Fixture(), { lastUserGestureMs: -1 });
+    host.onWebTouch({ type: 2 });
+    assert.equal(host.lastUserGestureMs, -1, 'move samples do not mutate host fields');
+    host.onWebTouch({ type: 0 });
+    assert.equal(host.lastUserGestureMs, 1000);
+    host.onWebTouch({ type: 1 });
+    assert.equal(host.lastUserGestureMs, 1000);
+    assert.match(method(hostSource, 'onWebTouch'), /if \(kind === TOUCH_KIND_DOWN \|\| kind === TOUCH_KIND_UP\)/);
+    assert.doesNotMatch(method(hostSource, 'onWebTouch'), /frameBooster|setTimeout|publishState/);
   });
   await test('retained handoff cannot select an opaque startup mask and recovery blocks stale input', () => {
     const buildStart = hostSource.indexOf('build() {');
@@ -703,26 +711,12 @@ function recoveryFixture() {
     for (const line of lines) assert.match(line, /^(?:[A-Za-z]+Ms=-?\d+ ?){6}$/);
     api.gate(false); now += 10; api.present(++epoch); assert.equal(lines.length, count);
   });
-  await test('Hero hibernation is landing-page-only, passive and excludes conversation media', () => {
-    const ast = ts.createSourceFile('Host.ts', hostSource, ts.ScriptTarget.Latest, true);
-    const declaration = ast.statements.find(node => ts.isVariableStatement(node) &&
-      node.declarationList.declarations[0].name.getText(ast) === 'MUSE_HERO_VIDEO_HIBERNATION_JS');
-    const script = compile(declaration.getText(ast)).exports.MUSE_HERO_VIDEO_HIBERNATION_JS;
-    let queries = 0, pauses = 0, resumes = 0, visibleCallback;
-    const video = { muted: true, autoplay: true, loop: true, controls: false, paused: false,
-      getBoundingClientRect: () => ({ top: -100, bottom: -1 }),
-      pause() { pauses++; this.paused = true; }, play() { resumes++; this.paused = false; return Promise.resolve(); } };
-    const page = { window: {}, location: { protocol: 'https:', hostname: 'muse.ai', pathname: '/' },
-      innerHeight: 1000, document: { hidden: false,
-        querySelectorAll() { queries++; return [video]; },
-        addEventListener(name, callback) { if (name === 'visibilitychange') visibleCallback = callback; } } };
-    vm.runInNewContext(script, page); assert.equal(pauses, 1);
-    video.getBoundingClientRect = () => ({ top: 0, bottom: 500 });
-    visibleCallback(); assert.equal(resumes, 1);
-    page.location.pathname = '/thread/a'; visibleCallback(); assert.equal(pauses, 1);
-    const signedIn = { ...page, window: {}, document: { ...page.document, querySelectorAll() { assert.fail('chat scanned'); } } };
-    vm.runInNewContext(script, signedIn);
-    assert.ok(queries >= 1);
+  await test('deferred media lifecycle has one owner without a duplicate hero scanner', () => {
+    assert.doesNotMatch(hostSource, /MUSE_HERO_VIDEO_HIBERNATION_JS|museHeroHibernate/);
+    assert.match(hostSource, /function buildHostDeferredEnhancementScripts\(\): Array<ScriptItem> \{\s*return buildDeferredEnhancementScripts\(\);/);
+    assert.match(read('web/WebEnhancementScripts'), /document\.addEventListener\("visibilitychange",onVisibility/);
+    assert.match(read('web/WebEnhancementScripts'), /io\.disconnect\(\);visible=new WeakSet\(\)/);
+    assert.match(read('web/WebEnhancementScripts'), /if\(target===v\|\|\(target\.contains&&target\.contains\(v\)\)\)/);
   });
   console.log('PASS ' + passed + ' Wave 3 architecture and race checks');
 })().catch(error => { console.error(error); process.exitCode = 1; });

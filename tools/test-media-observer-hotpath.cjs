@@ -110,7 +110,8 @@ function makeFixture(payload, videos = []) {
   }
   const root = {
     nodeType: 1, tagName: 'HTML', isConnected: true,
-    querySelectorAll(selector) { return selector === 'video' ? videos : []; }
+    querySelectorAll(selector) { return selector === 'video' ? videos : []; },
+    contains(node) { return videos.includes(node); }
   };
   const document = target({
     documentElement: root, readyState: 'complete', hidden: false,
@@ -164,7 +165,7 @@ function makeFixture(payload, videos = []) {
 }
 
 function attributeRecords(count = 64) {
-  const unrelated = { nodeType: 1, tagName: 'DIV', isConnected: true };
+  const unrelated = { nodeType: 1, tagName: 'DIV', isConnected: true, contains: () => false };
   return Array.from({ length: count }, () => ({
     type: 'attributes', target: unrelated, attributeName: 'data-status',
     addedNodes: [], removedNodes: []
@@ -211,6 +212,8 @@ function main() {
         f.resetStats();
         f.mo.callback(attributeRecords());
         assertAtMostOneProtectionQuery(videos, 'batch ' + batch);
+        assert.equal(videos.reduce((total, video) => total + video.stats.protectionQueries, 0), 0,
+          'unrelated streaming mutations do not scan tracked media');
         assert.ok(videos.every(video => video.paused && video.stats.plays === 0));
       }
     });
@@ -229,7 +232,8 @@ function main() {
     const attributes = attributeRecords();
     f.mo.callback([
       attributes[0], childRecord(f.root, [], [removed]),
-      ...attributes.slice(1, 32), childRecord(f.root, [subtree]),
+      ...attributes.slice(1, 32).map(record => ({ ...record, target: videos[1] })),
+      childRecord(f.root, [subtree]),
       ...attributes.slice(32)
     ]);
     assertAtMostOneProtectionQuery(videos, 'mixed batch');
@@ -250,10 +254,11 @@ function main() {
     videos[0].streaming = true;
     videos[2].streaming = true;
     f.resetStats();
-    f.mo.callback(attributeRecords());
+    f.mo.callback(attributeRecords(64).map(record => ({ ...record, target: videos[0] })));
+    f.mo.callback(attributeRecords(1).map(record => ({ ...record, target: videos[2] })));
     assert.deepEqual(videos.map(video => video.paused), [false, true, true]);
     assert.deepEqual(videos.map(video => video.stats.plays), [1, 0, 0]);
-    f.mo.callback(attributeRecords());
+    f.mo.callback(attributeRecords(64).map(record => ({ ...record, target: f.root })));
     assert.deepEqual(videos.map(video => video.stats.plays), [1, 0, 0],
       'later attributes cannot replay a restored or preexisting pause');
   });
@@ -264,7 +269,7 @@ function main() {
     f.offscreen();
     for (const video of videos) video.streaming = true;
     f.resetStats();
-    f.mo.callback(attributeRecords());
+    f.mo.callback(attributeRecords(64).map(record => ({ ...record, target: f.root })));
     assert.ok(videos.every(video => !video.paused && video.stats.plays === 1),
       'every protected entry is resumed once even though resume removes it from paused');
     assertAtMostOneProtectionQuery(videos, 'adjacent protected entries');
@@ -381,7 +386,7 @@ function main() {
       f.emit(f.window, 'pagehide', { persisted: true });
       assert.ok(observers.every(observer => observer.targets.size === 0));
       f.resetStats();
-      f.mo.callback(attributeRecords());
+      f.mo.callback(attributeRecords(64).map(record => ({ ...record, target: initial })));
       assert.equal(initial.stats.protectionQueries, 0, 'suspended callbacks perform no media work');
       assert.equal(initial.stats.plays, 0);
       f.emit(f.window, 'pageshow', { persisted: true });
@@ -391,7 +396,7 @@ function main() {
       assert.deepEqual([...f.mutations, ...f.intersections], observers);
       assert.deepEqual([...f.listeners], listeners);
       initial.streaming = true;
-      f.mo.callback(attributeRecords());
+      f.mo.callback(attributeRecords(64).map(record => ({ ...record, target: initial })));
       assert.equal(initial.stats.plays, 1, 'attribute restoration works after BFCache');
       assert.equal(preexisting.paused, true, 'preexisting pause remains untouched');
       const added = makeVideo();
@@ -415,8 +420,8 @@ function main() {
     f.offscreen();
     f.resetStats();
     f.emit(f.window, 'pagehide', { persisted: false });
-    assert.equal(owned.paused, false);
-    assert.equal(owned.stats.plays, 1);
+    assert.equal(owned.paused, true, 'unloading does not restart media just to release an owned pause');
+    assert.equal(owned.stats.plays, 0);
     assert.equal(preexisting.paused, true);
     assert.equal(preexisting.stats.plays, 0);
     f.flushTasks();
@@ -424,6 +429,33 @@ function main() {
     assert.equal(f.mo.targets.size + f.io.targets.size, 0);
     assert.equal(f.listeners.size, 0);
     assert.equal(f.tasks.size, 0);
+  });
+
+  test('background hides both observers, pauses eligible playback and resumes observation on return', () => {
+    const decorative = makeVideo();
+    const streaming = makeVideo({ streaming: true });
+    const f = makeFixture(payload, [decorative, streaming]);
+    f.visible();
+    f.resetStats();
+    f.document.hidden = true;
+    f.emit(f.document, 'visibilitychange');
+    assert.equal(f.mo.targets.size, 0, 'streaming observer disconnects while hidden');
+    assert.equal(f.io.targets.size, 0, 'intersection observer disconnects while hidden');
+    assert.equal(decorative.paused, true, 'eligible visible autoplay media pauses in background');
+    assert.equal(decorative.stats.pauses, 1);
+    assert.equal(streaming.paused, false, 'streaming media is protected');
+    f.resetStats();
+    f.mo.callback(attributeRecords(1).map(record => ({ ...record, target: streaming })));
+    assert.equal(streaming.stats.protectionQueries, 0, 'queued hidden callbacks do no work');
+
+    f.document.hidden = false;
+    f.emit(f.document, 'visibilitychange');
+    assert.equal(f.io.targets.size, 2, 'tracked videos are reobserved after foreground return');
+    assert.equal(f.mo.targets.has(f.root), true, 'streaming state observation resumes');
+    f.visible();
+    assert.equal(decorative.paused, false, 'foreground intersection resumes the owned pause');
+    assert.equal(decorative.stats.plays, 1);
+    assert.equal(streaming.stats.plays, 0);
   });
 }
 

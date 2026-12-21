@@ -191,7 +191,13 @@ const THEME_REPORT_TEMPLATE: string =
   'bridge.report(JSON.stringify({dark:dark,source:source,epoch:Date.now()*1000+(++epoch)}));}catch(e){}};' +
   'if(typeof media.addEventListener===\'function\'){media.addEventListener(\'change\',report);}' +
   'else if(typeof media.addListener===\'function\'){media.addListener(report);}' +
-  'if(window.MutationObserver&&document.documentElement){new window.MutationObserver(report).observe(document.documentElement,{attributes:true,attributeFilter:[\'data-theme\'],subtree:true});}' +
+  // Theme attributes live on <html>/<body>. Avoid observing chat descendants.
+  'if(window.MutationObserver&&document.documentElement){var themeBody=null,themeObserver=new window.MutationObserver(function(records){try{' +
+  'var changed=observeThemeBody();for(var i=0;i<records.length&&!changed;i++){if(records[i].type===\'attributes\'&&records[i].attributeName===\'data-theme\')changed=true;}' +
+  'if(changed)report();}catch(e){}});' +
+  'var observeThemeBody=function(){var body=document.body;if(body&&body!==themeBody){themeBody=body;themeObserver.observe(body,{attributes:true,attributeFilter:[\'data-theme\']});return true;}return false;};' +
+  'themeObserver.observe(document.documentElement,{attributes:true,attributeFilter:[\'data-theme\'],childList:true});observeThemeBody();' +
+  'document.addEventListener(\'DOMContentLoaded\',observeThemeBody,{once:true});}' +
   'document.addEventListener(\'DOMContentLoaded\',report,{once:true});' +
   'window.addEventListener(\'load\',report,{once:true});' +
   'report();}catch(e){}})();';
@@ -1497,12 +1503,18 @@ const ICON_BOOST_JS_BODY: string =
   // ONLY (no subtree, no attributes, no characterData). Hydration may
   // reconcile <head> children or replace <head> itself; either churn runs
   // the O(1) getElementById guard and re-appends the sheet if needed.
-  'var guardStyleRoot=function(root){try{' +
-  'if(!root||typeof MutationObserver!=="function"){return;}' +
-  'var guard=new MutationObserver(function(){try{ensureSvgRasterStyle();}catch(e){}});' +
-  'guard.observe(root,{childList:true});' +
+  'var styleGuard=null,styleGuardRoot=null,styleGuardHead=null;' +
+  'var bindStyleGuard=function(){try{' +
+  'var root=document.documentElement,head=document.head;' +
+  'if(typeof MutationObserver!=="function"||(!root&&!head)){return;}' +
+  'if(styleGuardRoot===root&&styleGuardHead===head){return;}' +
+  'if(styleGuard){styleGuard.disconnect();}else{styleGuard=new MutationObserver(function(){try{ensureSvgRasterStyle();bindStyleGuard();}catch(e){}});}' +
+  'styleGuardRoot=root;styleGuardHead=head;' +
+  'if(root)styleGuard.observe(root,{childList:true});if(head&&head!==root)styleGuard.observe(head,{childList:true});' +
   '}catch(e){}};' +
-  'guardStyleRoot(document.head);guardStyleRoot(document.documentElement);' +
+  'var onStyleVisibility=function(){try{if(document.hidden){if(styleGuard)styleGuard.disconnect();styleGuardRoot=null;styleGuardHead=null;return;}' +
+  'ensureSvgRasterStyle();bindStyleGuard();}catch(e){}};' +
+  'document.addEventListener("visibilitychange",onStyleVisibility,{passive:true});bindStyleGuard();' +
   // ---- Iteration 40A: CDN preconnect hints deferred until load + 1000 ms ----
   // iter38a §2.2 proved ZERO static/scontent requests are needed for first
   // paint; warming those sockets before FCP only contends with the main
@@ -2448,24 +2460,28 @@ export const OFFSCREEN_MEDIA_PAUSER_JS: string = withDomLifetime([
   '(function(){try{',
   'if(!/(^|\\.)muse\\.ai$/.test(String(location.hostname||"").toLowerCase()))return;',
   'if(!window.IntersectionObserver||!window.MutationObserver)return;',
-  'var tracked=new Set(),paused=new Set(),visible=new WeakSet(),userMedia=new WeakSet(),lastTime=new WeakMap(),io=null,mo=null;',
+  'var tracked=new Set(),paused=new Set(),visible=new WeakSet(),userMedia=new WeakSet(),lastTime=new WeakMap(),io=null,mo=null,suspended=false,closed=false;',
   'var protectedSelector="[aria-busy=true],[data-is-streaming=true],[data-streaming=true],[data-status=streaming],[data-message-status=streaming]";',
   'function protectedMedia(v){return !!(v.srcObject||v.duration===Infinity||v.controls||!v.muted||(!v.autoplay&&!v.loop)||userMedia.has(v)||v.closest(protectedSelector)||document.pictureInPictureElement===v||document.fullscreenElement===v||document.activeElement===v);}',
   'function resume(v){if(!paused.delete(v))return;if(v.isConnected===false)return;try{var p=v.play();if(p&&p.catch)p.catch(function(){});}catch(e){}}',
-  'function consider(v){if(v.isConnected===false){paused.delete(v);tracked.delete(v);io.unobserve(v);return;}if(visible.has(v)||protectedMedia(v)){resume(v);return;}if(!v.paused&&!v.ended){paused.add(v);v.pause();}}',
+  'function consider(v){if(v.isConnected===false){paused.delete(v);tracked.delete(v);io.unobserve(v);return;}if(document.hidden){if(!protectedMedia(v)&&!v.paused&&!v.ended){paused.add(v);v.pause();}return;}if(visible.has(v)||protectedMedia(v)){resume(v);return;}if(!v.paused&&!v.ended){paused.add(v);v.pause();}}',
   'function add(root){if(!root||root.nodeType!==1)return;var nodes=[];if(root.tagName==="VIDEO")nodes.push(root);var children=root.querySelectorAll?root.querySelectorAll("video"):[];for(var i=0;i<children.length&&nodes.length<128;i++)nodes.push(children[i]);for(var j=0;j<nodes.length&&tracked.size<128;j++){var v=nodes[j];if(!tracked.has(v)){tracked.add(v);visible.add(v);io.observe(v);}}}',
-  'io=new IntersectionObserver(function(entries){for(var i=0;i<entries.length;i++){var e=entries[i];if(e.isIntersecting)visible.add(e.target);else visible.delete(e.target);consider(e.target);}},{rootMargin:"240px",threshold:0});',
-  // Each batch observes the final DOM state; repeated attribute records need
-  // only one protection check per video that this script has paused.
-  'mo=new MutationObserver(function(records){for(var v of tracked)if(v.isConnected===false){paused.delete(v);tracked.delete(v);io.unobserve(v);}var attributesChanged=false;for(var i=0;i<records.length;i++){var r=records[i];if(r.type==="attributes")attributesChanged=true;else for(var j=0;j<r.addedNodes.length;j++)add(r.addedNodes[j]);}if(attributesChanged)for(var v of paused)if(protectedMedia(v))resume(v);});',
-  'function start(){add(document.documentElement);mo.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["aria-busy","data-is-streaming","data-streaming","data-status","data-message-status"]});}',
+  'io=new IntersectionObserver(function(entries){if(suspended||closed)return;for(var i=0;i<entries.length;i++){var e=entries[i];if(e.isIntersecting)visible.add(e.target);else visible.delete(e.target);consider(e.target);}},{rootMargin:"240px",threshold:0});',
+  // Mutation batches only inspect removed subtrees and paused media that are
+  // descendants of changed streaming-state attributes. Chat text churn never
+  // causes a scan across every tracked video.
+  'function forgetRemoved(root){if(!root||root.nodeType!==1)return;for(var v of tracked){if((root===v||(root.contains&&root.contains(v)))&&v.isConnected===false){paused.delete(v);tracked.delete(v);io.unobserve(v);}}}',
+  'mo=new MutationObserver(function(records){if(suspended||closed)return;var attributeTargets=new Set();for(var i=0;i<records.length;i++){var r=records[i];if(r.type==="attributes")attributeTargets.add(r.target);else{for(var j=0;j<r.removedNodes.length;j++)forgetRemoved(r.removedNodes[j]);for(var k=0;k<r.addedNodes.length;k++)add(r.addedNodes[k]);}}if(attributeTargets.size){var protectedVideos=new Set();for(var v of paused){for(var target of attributeTargets){if(target===v||(target.contains&&target.contains(v))){protectedVideos.add(v);break;}}}for(var v of protectedVideos)if(protectedMedia(v))resume(v);}});',
+  'function start(){add(document.documentElement);mo.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["aria-busy","data-is-streaming","data-streaming","data-status","data-message-status"]});if(document.hidden)onVisibility();}',
+  'function onVisibility(){if(closed)return;if(document.hidden){if(!suspended){suspended=true;mo.disconnect();io.disconnect();visible=new WeakSet();}for(var v of tracked)consider(v);return;}if(suspended){suspended=false;visible=new WeakSet();for(var v of tracked){if(v.isConnected===false){paused.delete(v);tracked.delete(v);continue;}io.observe(v);}if(document.documentElement)mo.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["aria-busy","data-is-streaming","data-streaming","data-status","data-message-status"]});}}',
+  'document.addEventListener("visibilitychange",onVisibility,{passive:true});window.addEventListener("pageshow",onVisibility);',
   'document.addEventListener("pointerdown",function(e){var v=e.target&&e.target.closest?e.target.closest("video"):null;if(v){userMedia.add(v);resume(v);}},{capture:true,passive:true});',
   'document.addEventListener("timeupdate",function(e){var v=e.target;if(!tracked.has(v)||!visible.has(v)||v.autoplay!==true||v.loop!==true||v.muted!==true||v.controls===true)return;var now=Number(v.currentTime);var previous=lastTime.get(v);if(previous!==undefined&&previous>1&&now+0.25<previous&&!protectedMedia(v)){try{v.loop=false;v.pause();}catch(err){}}lastTime.set(v,now);},true);',
   'document.addEventListener("ended",function(e){var v=e.target;if(tracked.has(v)&&visible.has(v)&&v.autoplay===true&&v.loop===true&&v.muted===true&&v.controls!==true&&!protectedMedia(v)){try{v.loop=false;v.pause();}catch(err){}}},true);',
   'document.addEventListener("play",function(e){if(tracked.has(e.target))consider(e.target);},true);',
-  // The lifetime wrapper retains observer targets for BFCache restoration.
-  // Keep this listener until a real departure so it still releases paused media.
-  'window.addEventListener("pagehide",function(event){if(event&&event.persisted)return;for(var v of paused)resume(v);tracked.clear();io.disconnect();mo.disconnect();});',
+  // The lifetime wrapper retains listeners for BFCache restoration. A real
+  // departure drops owned references without briefly restarting media.
+  'window.addEventListener("pagehide",function(event){suspended=true;io.disconnect();mo.disconnect();if(event&&event.persisted)return;closed=true;tracked.clear();paused.clear();});',
   'if(document.documentElement)start();else document.addEventListener("DOMContentLoaded",start,{once:true});',
   '}catch(e){}})();'
 ].join('\n'), 'media');

@@ -38,9 +38,10 @@ namespace muse {
 namespace {
 constexpr size_t MAX_HEADER = 32768;
 constexpr size_t MAX_CLIENTS = 64;
-// Resolver and relay helpers can nest several libc frames; keep enough room
-// for every detached worker under the 64-client cap.
-constexpr size_t RELAY_THREAD_STACK_BYTES = 512 * 1024;
+// Relay workers are I/O-bound and use bounded local buffers. 256 KiB leaves
+// headroom for resolver/libc frames while halving worst-case stack reservation
+// at MAX_CLIENTS compared with the former 512 KiB worker stack.
+constexpr size_t RELAY_THREAD_STACK_BYTES = 256 * 1024;
 constexpr size_t RELAY_STACK_PAGE_BYTES = 4096;
 constexpr int IO_SLICE_MS = 1000;
 constexpr int CONNECT_TIMEOUT_MS = 10000;

@@ -217,30 +217,8 @@ class ContinuityFrameCallback extends FrameCallback {
 export const MUSE_BACKGROUND_WEB_MODE_KEY: string = 'muse_background_web_lifecycle_mode';
 export const MUSE_BACKGROUND_WEB_MODE_ACTIVE: string = 'active-retained';
 export const MUSE_BACKGROUND_WEB_MODE_INACTIVE: string = 'inactive';
-// Only silent, looping autoplay decoration on the public landing page.
-// Never pause conversation media, audio, controlled players or user playback.
-export const MUSE_HERO_VIDEO_HIBERNATION_JS: string =
-  '(function(){if(location.protocol!=="https:"||!/^((www|app)[.])?muse[.]ai$/.test(location.hostname)' +
-  '||location.pathname!=="/"||window.__museHeroHibernate){return;}window.__museHeroHibernate=1;' +
-  'var held=new WeakSet();var seen=new WeakSet();' +
-  'function eligible(v){return location.pathname==="/"&&v.muted&&v.loop&&v.autoplay&&!v.controls;}' +
-  'function sync(v,visible){if(!eligible(v)){return;}' +
-  'if(document.hidden||!visible){if(!v.paused){held.add(v);v.pause();}}' +
-  'else if(held.has(v)){held.delete(v);var playRequest=v.play();if(playRequest&&playRequest.catch){' +
-  'playRequest.catch(function(){window.__museHeroResumeFailures=(window.__museHeroResumeFailures||0)+1;});}}}' +
-  'var observer=typeof IntersectionObserver==="function"?new IntersectionObserver(function(entries){' +
-  'entries.forEach(function(e){sync(e.target,e.isIntersecting);});}):null;' +
-  'function scan(){document.querySelectorAll("video[autoplay][loop]").forEach(function(v){' +
-  'if(!eligible(v)){return;}if(!seen.has(v)){seen.add(v);if(observer){observer.observe(v);}}' +
-  'var r=v.getBoundingClientRect();sync(v,r.bottom>0&&r.top<innerHeight);});}' +
-  'document.addEventListener("visibilitychange",scan,{passive:true});' +
-  'document.addEventListener("play",scan,{capture:true,passive:true});scan();})()';
-
 function buildHostDeferredEnhancementScripts(): Array<ScriptItem> {
-  const scripts: Array<ScriptItem> = buildDeferredEnhancementScripts();
-  scripts.push({ script: MUSE_HERO_VIDEO_HIBERNATION_JS,
-    scriptRules: ['https://muse.ai', 'https://www.muse.ai', 'https://app.muse.ai'] });
-  return scripts;
+  return buildDeferredEnhancementScripts();
 }
 const DEFAULT_IN_APP_HOSTS: Array<string> = ['muse.ai', 'www.muse.ai', 'app.muse.ai', 'auth.muse.ai'];
 const HOME_URL: string = 'https://muse.ai';

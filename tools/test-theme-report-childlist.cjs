@@ -114,10 +114,13 @@ function makeFixture() {
 
 function fire(target, type) {
   for (const observer of Observer.instances) {
-    if (!observer.targets.has(target)) {
+    const options = observer.targets.get(target);
+    if (!options || (type === 'childList' && options.childList !== true) ||
+      (type === 'attributes' && options.attributes !== true)) {
       continue;
     }
-    observer.callback([{ type, target, addedNodes: [], removedNodes: [] }]);
+    observer.callback([{ type, target, attributeName: type === 'attributes' ? 'data-theme' : undefined,
+      addedNodes: [], removedNodes: [] }]);
   }
 }
 
@@ -129,8 +132,11 @@ assert.equal(Observer.instances.length, 1,
   'theme report installs one data-theme observer');
 assert.equal(Observer.instances[0].targets.has(fixture.html), true,
   'observer is scoped to documentElement');
-assert.equal(Observer.instances[0].targets.has(fixture.body), false,
+const bodyOptions = Observer.instances[0].targets.get(fixture.body);
+assert.equal(bodyOptions.attributes, true);
+assert.equal(bodyOptions.childList, undefined,
   'body is not observed for streamed childList changes');
+assert.deepEqual(Array.from(bodyOptions.attributeFilter), ['data-theme']);
 
 const initialReports = fixture.reports.length;
 for (let i = 0; i < 10000; i++) {

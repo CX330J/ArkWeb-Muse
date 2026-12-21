@@ -59,8 +59,10 @@ const deferred = web.buildDeferredEnhancementScripts();
 const iconScript = start.find(item => item.script === web.ICON_BOOST_JS).script;
 const startBytes = start.reduce((total, item) => total + item.script.length, 0);
 const deferredBytes = deferred.reduce((total, item) => total + item.script.length, 0);
-assert.ok(startBytes > 65000 && startBytes < 71000, 'document-start payload byte budget');
-assert.ok(deferredBytes > 11000 && deferredBytes < 13000, 'document-end payload byte budget');
+assert.ok(startBytes > 70000 && startBytes < 73000,
+  'document-start payload stays bounded after narrowing the theme observer');
+assert.ok(deferredBytes > 12000 && deferredBytes < 14000,
+  'document-end media lifecycle stays bounded after adding hidden-page suspension');
 assert.equal(start.some(item => item.script === web.WEB_PERF_PROBE_JS), false,
   'post-parse perf probe stays out of document-start');
 assert.equal(start.some(item => item.script === web.OFFSCREEN_MEDIA_PAUSER_JS), false,

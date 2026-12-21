@@ -1622,7 +1622,7 @@ export class AppCoordinator {
       // harness), so the state is always valid.
       this.updateDismissedTag = prefs.getString(UPDATE_DISMISSED_TAG, '');
       this.updateLastCheckedAt = prefs.getNumber(UPDATE_LAST_CHECKED_AT, 0);
-      this.updateState = buildDefaultAppUpdateState(this.readInstalledVersionName());
+      this.updateState = buildDefaultAppUpdateState(await this.readInstalledVersionName());
       this.updateState.dismissedTag = this.updateDismissedTag;
       this.updateState.lastCheckedAt = this.updateLastCheckedAt;
       // Iter 39: one engine-global Blankless cache budget for this process.
@@ -1812,9 +1812,10 @@ export class AppCoordinator {
       // the FULL HUKS restore so the session always self-heals.
       const expectedCookieCount: number = Number.isFinite(this.activeProfile.cookieCount)
         ? Math.max(0, Math.floor(this.activeProfile.cookieCount)) : 0;
+      const liveJarHasMuseCookies: boolean = await this.hasLiveMuseCookiesSafe();
       const decision: CookieRestoreDecision = evaluateColdCookieRestoreWithLiveJar(marker,
         this.activeProfile.id, this.activeProfile.isIncognito, this.cookieJarEpoch,
-        expectedCookieCount, this.hasLiveMuseCookiesSafe());
+        expectedCookieCount, liveJarHasMuseCookies);
       if (decision.shouldSkipRestore) {
         this.cookieJarCleanCommitted = true;
         this.cookieJarRestoreHealthy = true;
@@ -2366,9 +2367,9 @@ export class AppCoordinator {
    * try/catch because the API is unavailable in non-device harnesses and a
    * malformed bundle must never abort the whole bootstrap.
    */
-  private readInstalledVersionName(): string {
+  private async readInstalledVersionName(): Promise<string> {
     try {
-      const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
+      const info: bundleManager.BundleInfo = await bundleManager.getBundleInfoForSelf(
         bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
       const versionName: string = info.versionName;
       return versionName.length > 0 ? versionName : DEFAULT_APP_VERSION;
@@ -3207,15 +3208,15 @@ export class AppCoordinator {
   }
 
   /**
-   * Iter 44B: cheap (< 1 ms) live-jar probe. True when the SHARED ArkWeb jar
+   * Iter 44B: asynchronous live-jar probe. True when the SHARED ArkWeb jar
    * currently holds at least one cookie for the Muse origin. Cookie VALUES are
-   * never read out or logged — only the string length is observed. A throw
+   * never read out or logged — only the string length is observed. A rejection
    * (detached engine / uninitialised stub) fails CLOSED to `false`, so a clean
    * marker can NEVER skip the HUKS restore while the live jar is unproven.
    */
-  private hasLiveMuseCookiesSafe(): boolean {
+  private async hasLiveMuseCookiesSafe(): Promise<boolean> {
     try {
-      const raw: string = webview.WebCookieManager.fetchCookieSync('https://muse.ai');
+      const raw: string = await webview.WebCookieManager.fetchCookie('https://muse.ai');
       return raw.length > 0;
     } catch (err) {
       return false;

@@ -263,7 +263,7 @@ test('settings placement, rendering and native route ownership stay guarded', ()
   const block = section(cpp, 'void BlockWebEgressGate(bool handoff)', 'bool OpenWebEgressGate(');
   assert.match(block, /BlockLocked\(gate\);\s*gate\.waitingForRoute = handoff;\s*if \(handoff\) \{\s*gate\.resumeBy = NowMs\(\) \+ HANDOFF_WAIT_MS;/);
   assert.match(cpp, /CLIENT_LIMIT[^]*?MULTI_DIAL_MS[^]*?SLOW_DNS_MS/);
-  assert.match(cpp, /RELAY_THREAD_STACK_BYTES = 512 \* 1024/);
+  assert.match(cpp, /RELAY_THREAD_STACK_BYTES = 256 \* 1024/);
   assert.match(cpp, /ValidHeaderName[^]*?ValidHeaderValue[^]*?ValidHeaderBlock/);
   assert.match(cpp, /Lower\(target\)[^]*?ws:\/\/[^]*?http:\/\/|http:\/\/[^]*?ws:\/\//);
   const startup = section(cpp, 'int EnsureWebEgressGate()', 'void BlockWebEgressGate(');
