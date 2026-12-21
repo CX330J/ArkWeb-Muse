@@ -1939,7 +1939,8 @@ export class AppCoordinator {
     if (this.subs !== null) {
       await this.subs.init();
       if (this.disposed) { return; }
-      if (!coreLoadStarted && this.subs.list().length > 0) {
+      if (!coreLoadStarted && shouldPreloadProxyCore(settings.getCached(),
+        this.subs.list().length > 0)) {
         // Saved subscriptions are a usable route even while the proxy toggle
         // is off; load before the provider data read begins.
         coreLoadStarted = true;
