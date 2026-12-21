@@ -16,6 +16,7 @@ const { root, ts, log, environment, native, NetworkWatcher, WebEgressGate, Proxy
 const load = name => require(path.join(root, name + '.ets'));
 const contracts = load('contracts/ProxyContracts');
 const { ProxyMode: Mode, ProxyRuntimeState: State } = contracts;
+const { resolveEffectiveProxyMode } = load('proxy/core/ProxyManager');
 const automation = load('contracts/NetworkAutomationContracts');
 const engine = load('proxy/core/NetworkAutoRuleEngine');
 const { computeProxyGateView } = load('proxy/core/ProxyRecoveryPolicy');
@@ -46,7 +47,7 @@ const trace = [];
 const route = native.webEgressRoute, block = native.webEgressBlock;
 native.webEgressRoute = (port, id) => { trace.push(port === 0 ? 'direct' : 'proxy'); return route(port, id); };
 native.webEgressBlock = pause => { trace.push('block'); return block(pause); };
-function setup(running, hasRule) {
+function setup(running, hasRule, chainEnabled = false) {
   NetworkWatcher.stop();
   Object.assign(environment, { netId: 1, bearer: 1, ssid: 'fixture' });
   const config = { ...engine.createDefaultAutomationConfig(), enabled: true, defaultWifiAction: 'enable_standard',
@@ -66,6 +67,7 @@ function setup(running, hasRule) {
   };
   const settings = new ProxySettingsStore(prefs, log);
   settings.getCached().automation = config;
+  settings.getCached().chainAdvanced.enabled = chainEnabled;
   settings.loadAll = async () => settings.getCached();
   const m = new ProxyManagerImpl(log);
   m.settings = settings;
@@ -117,6 +119,8 @@ function setup(running, hasRule) {
   m.enableInternal = async manual => {
     assert.equal(manual, false);
     trace.push('start');
+    const snap = await settings.loadAll();
+    m.mode = m.snapshot.mode = resolveEffectiveProxyMode(snap.mode, snap.chainAdvanced.enabled, true, m.mode);
     m.snapshot.verifiedExitReady = true;
     m.verifiedNetworkEpoch = m.networkHandoffEpoch;
     m.publish(State.RUNNING);
@@ -225,6 +229,49 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
   }
   {
     const { m, ui, prefs } = setup(false, true);
+    environment.bearer = 2;
+    environment.netId = 9;
+    await ui.setAutomationBaseAction('cellular', 'enable_chained');
+    assert.equal(prefs.saved.cellularAction, 'enable_chained');
+    assert.equal(m.mode, Mode.STANDARD,
+      'CHAINED automation is normalized to STANDARD when chain settings are disabled');
+    assert.equal(trace.filter(x => x === 'start').length, 1);
+    assert.ok(!trace.includes('direct'));
+    await ui.setAutomationEnabled(false);
+    assert.equal(prefs.saved.enabled, false);
+    assert.equal(ui.automationState.enabled, false);
+    console.log('PASS cellular chained action follows production mode normalization when chain settings are disabled');
+  }
+  {
+    const { m, ui, prefs } = setup(false, false, true);
+    environment.bearer = 2;
+    environment.netId = 10;
+    await ui.setAutomationBaseAction('cellular', 'enable_standard');
+    assert.equal(prefs.saved.cellularAction, 'enable_standard');
+    assert.equal(m.lastDecision.action, 'enable_chained',
+      'production policy upgrades STANDARD automation while chain settings are enabled');
+    assert.equal(m.mode, Mode.CHAINED,
+      'chain-enabled startup resolves to CHAINED even when the persisted mode is DIRECT');
+    assert.equal(trace.filter(x => x === 'start').length, 1);
+    assert.ok(!trace.includes('direct'));
+    await ui.setAutomationEnabled(false);
+    assert.equal(prefs.saved.enabled, false);
+    assert.equal(ui.automationState.enabled, false);
+    console.log('PASS cellular standard action upgrades and starts chained mode when chain settings are enabled');
+  }
+  {
+    const { m, ui } = setup(false, false);
+    environment.bearer = 2;
+    environment.netId = 11;
+    await ui.setAutomationBaseAction('cellular', 'enable_standard');
+    assert.equal(m.mode, Mode.STANDARD,
+      'STANDARD automation must replace a saved DIRECT mode before the proxy starts');
+    assert.equal(trace.filter(x => x === 'start').length, 1);
+    assert.ok(!trace.includes('direct'));
+    console.log('PASS cellular standard action selects STANDARD before enabling from saved DIRECT mode');
+  }
+  {
+    const { m, ui, prefs } = setup(false, true, true);
     environment.bearer = 2;
     environment.netId = 9;
     await ui.setAutomationBaseAction('cellular', 'enable_chained');

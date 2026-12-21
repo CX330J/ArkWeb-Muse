@@ -597,12 +597,11 @@ export const PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS: number = 2200;
 // On a bearer change the first real web proof owns the link. A still-pending
 // proof gets a bounded parallel reserve, never a second concurrent group write.
 const HANDOFF_RESERVE_DELAY_MS: number = 250;
-// Start reserve delay probes shortly after the first cross-bearer write. A
-// remembered route can be stale on the new radio, and waiting 1.2 s before
-// sampling alternatives turned a single dead slot into an 8.5 s proof stall.
-// The reserves never change the selected route, so the primary HEAD still has
-// the radio while a small candidate set races for a fast replacement.
-const CROSS_BEARER_RESERVE_DELAY_MS: number = 250;
+// Keep the first fresh cross-bearer website proof exclusive use of the new
+// radio for 1.2 s. Fast primary proofs then finish without reserve traffic;
+// stalled proofs still overlap a bounded candidate sample before the 8.5 s
+// route-proof limit.
+const CROSS_BEARER_RESERVE_DELAY_MS: number = 1200;
 const HANDOFF_RESERVE_MAX_PROBES: number = 3;
 // A transient first proof can race default-route installation. Allow one
 // delayed proof while the egress gate remains closed; a second failure is
@@ -10533,11 +10532,10 @@ export class ProxyManagerImpl implements IProxyManager {
         await this.disableInternal(false);
       }
     } else if (action === NetworkAutoAction.ENABLE_STANDARD) {
-      // IDLE/ERROR automation can let enableInternal() resolve the persisted
-      // mode directly. Calling setModeInternal() first only saves the same
-      // mode and rehydrates the subscription pool, adding avoidable latency
-      // to a Wi-Fi→cellular handoff.
-      if (this.state === ProxyRuntimeState.RUNNING && this.mode !== ProxyMode.STANDARD) {
+      // A matching mode needs no extra persistence or pool load. A different
+      // mode must still be selected while IDLE/ERROR before enableInternal(),
+      // otherwise a saved DIRECT mode can ignore an ENABLE_STANDARD verdict.
+      if (this.mode !== ProxyMode.STANDARD) {
         await this.setModeInternal(ProxyMode.STANDARD, false);
       }
       if (this.state !== ProxyRuntimeState.RUNNING) {
@@ -10546,9 +10544,10 @@ export class ProxyManagerImpl implements IProxyManager {
         await this.enableInternal(false);
       }
     } else if (action === NetworkAutoAction.ENABLE_CHAINED) {
-      // Same fast path for the strict chained cellular policy. The persisted
-      // chain setting is already the source of truth after direct Wi-Fi.
-      if (this.state === ProxyRuntimeState.RUNNING && this.mode !== ProxyMode.CHAINED) {
+      // A matching chained mode needs no extra pool load. If the current mode
+      // differs, select CHAINED even while IDLE/ERROR before enabling; otherwise
+      // a saved DIRECT mode can silently violate the strict cellular policy.
+      if (this.mode !== ProxyMode.CHAINED) {
         await this.setModeInternal(ProxyMode.CHAINED, false);
       }
       if (this.state !== ProxyRuntimeState.RUNNING) {
