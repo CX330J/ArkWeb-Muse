@@ -67,8 +67,8 @@ function panelFixture() {
     panel.aboutToAppear();
     return panel;
   }
-  const active = { ...emptyCloudPushView(), supported: true, configured: true, registered: true,
-    state: 'active', replyEnabled: true, preview: true };
+  const active = { ...emptyCloudPushView(), supported: true, configured: true,
+    notifyRegistered: true, notifyPaired: true };
   return { mount, requests, animations, active, empty: emptyCloudPushView() };
 }
 
@@ -87,10 +87,8 @@ test('cold open stays neutral through failure and retry, then animates details a
   assert.equal(panel.stateLabel(), '读取中…');
   requests[1].resolve(active);
   await retry;
-  assert.equal(panel.stateLabel(), '已开通');
-  panel.sdkTokenDraft = 'draft';
+  assert.equal(panel.stateLabel(), '已绑定');
   panel.togglePanel();
-  assert.equal(panel.sdkTokenDraft, '');
   assert.equal(panel.expanded, false);
   assert.deepEqual(animations, [180, 180, 180]);
   assert.match(cloud, /if \(this\.statusLoaded\)\s*\{\s*this\.pushDetails\(\)\s*}\s*else\s*\{[^]*?\.height\(64\)/);
@@ -117,25 +115,21 @@ test('newest request owns loading, label, error and cached result across remount
   panel.reload();
   panel.aboutToDisappear();
   const reopened = mount('A');
-  assert.equal(reopened.stateLabel(), '已开通');
-  assert.equal(reopened.preview, true);
-  reopened.preview = false;
+  assert.equal(reopened.stateLabel(), '已绑定');
   requests[4].resolve(active);
   requests[3].resolve(empty);
   await tick();
-  assert.equal(reopened.preview, false, 'a pending refresh must not undo a toggle');
-  reopened.reload(false);
+  reopened.reload();
   requests[5].reject(Error('offline'));
   await tick();
   assert.match(reopened.status, /无法读取/);
-  assert.equal(reopened.stateLabel(), '已开通');
-  reopened.reload(false);
+  assert.equal(reopened.stateLabel(), '已绑定');
+  reopened.reload();
   requests[6].resolve(active);
   await tick();
-  assert.equal(reopened.preview, false);
   assert.equal(reopened.status, '');
   reopened.aboutToDisappear();
-  assert.equal(mount('A').stateLabel(), '已开通');
+  assert.equal(mount('A').stateLabel(), '已绑定');
 });
 
 test('A to B to A isolates drafts, cached views, stale successes and pending actions', async () => {
@@ -144,12 +138,9 @@ test('A to B to A isolates drafts, cached views, stale successes and pending act
   requests[0].resolve(active);
   await tick();
   panel.reload();
-  panel.code = 'draft';
-  panel.sdkTokenDraft = 'draft';
   panel.profileId = 'B';
   panel.onProfileChanged();
   assert.equal(panel.stateLabel(), '读取中…');
-  assert.equal(panel.code + panel.sdkTokenDraft, '');
   requests[2].resolve(empty);
   await tick();
   assert.equal(panel.stateLabel(), '真机上开通');
@@ -157,19 +148,19 @@ test('A to B to A isolates drafts, cached views, stale successes and pending act
   const operation = panel.run(() => action.promise, 'done', 'failed');
   panel.profileId = 'A';
   panel.onProfileChanged();
-  assert.equal(panel.stateLabel(), '已开通');
+  assert.equal(panel.stateLabel(), '已绑定');
   assert.equal(panel.busy, false);
-  requests[3].resolve({ ...active, state: 'testing' });
+  requests[3].resolve({ ...active, notifyPaired: false });
   await tick();
   requests[1].resolve(empty);
   action.resolve();
   await operation;
   await tick();
   assert.deepEqual(requests.map(r => r.profile), ['A', 'A', 'B', 'A']);
-  assert.equal(panel.stateLabel(), '等待测试通知');
+  assert.equal(panel.stateLabel(), '等待连接');
   assert.equal(panel.status, '');
   panel.aboutToDisappear();
-  assert.equal(mount('A').stateLabel(), '等待测试通知');
+  assert.equal(mount('A').stateLabel(), '等待连接');
   assert.equal(mount('B').stateLabel(), '真机上开通');
 });
 
@@ -178,21 +169,19 @@ test('saving invalidates pending reads and a failed action still refreshes the c
   const panel = mount('A');
   requests[0].resolve(active);
   await tick();
-  panel.preview = false;
   panel.reload();
   const save = deferred();
-  const operation = panel.run(() => save.promise, 'saved', 'failed', false);
+  const operation = panel.run(() => save.promise, 'saved', 'failed');
   assert.equal(panel.busy, true);
   requests[1].resolve(empty);
   await tick();
-  assert.equal(panel.stateLabel(), '已开通');
+  assert.equal(panel.stateLabel(), '已绑定');
   save.resolve();
   await operation;
   assert.equal(panel.status, 'saved');
   assert.equal(panel.busy, false);
   requests[2].resolve(active);
   await tick();
-  assert.equal(panel.preview, false);
   assert.equal(panel.status, 'saved');
   await panel.run(() => Promise.reject(Error('offline')), 'saved', 'failed');
   assert.equal(panel.status, 'failed');
@@ -201,7 +190,7 @@ test('saving invalidates pending reads and a failed action still refreshes the c
   panel.aboutToDisappear();
   requests[3].resolve(empty);
   await tick();
-  assert.equal(mount('A').stateLabel(), '已开通');
+  assert.equal(mount('A').stateLabel(), '已绑定');
 });
 
 test('both back paths keep the list inaccessible until the cached exit transition finishes', () => {
