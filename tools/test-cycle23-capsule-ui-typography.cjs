@@ -235,16 +235,11 @@ assert.match(panel, /profileCache\.get\(this\.profileId\)/);
 assert.match(panel, /profileCache\.set\(profile, state\)/);
 assert.match(panel, /if \(this\.statusLoaded\) \{\s*this\.pushDetails\(\)\s*} else \{\s*Row[\s\S]*?\.height\(64\)[\s\S]*?\.transition\(dropdownExpandTransition\(\)\)/);
 assert.match(panel, /private togglePanel\(\)[\s\S]*?animateAt120Hz\(this\.getUIContext\(\), DROPDOWN_ANIM_MS, dropdownCurve\(\)/);
-assert.equal((panel.match(/\.type\(InputType\.Password\)\s*\.enableAutoFill\(false\)/g) || []).length, 2);
-for (const label of ['保存令牌', '移除令牌', '授权当前 Muse 账号', '打开 Muse 官方令牌页', '开通并测试', '关闭后台推送']) {
-  assert.equal(button(cloud, `'${label}'`).role, 'BUTTON_PRIMARY', label);
-}
-for (const label of ['刷新状态', '重试']) {
-  const action = button(cloud, `'${label}'`);
-  assert.equal(action.role, 'BUTTON_COMPACT', label);
-  assert.match(action.attrs, /\.fontColor\(ProxyUiColors\.primary\(this\.isDark\)\)/);
-  assert.match(action.attrs, /\.backgroundColor\(this\.palette\(\)\.bgElevated\)/);
-}
+assert.match(panel, /Text\('任务完成和重要提醒会推送到这台手机。'\)[\s\S]*?\.maxLines\(1\)/);
+assert.match(panel, /this\.busy \? '生成中…' : \(this\.viewState\.notifyPaired \? '重新绑定' : '复制给 Muse'\)/);
+assert.match(panel, /Button\('重新复制'/);
+assert.match(panel, /Button\('解除绑定'/);
+assert.doesNotMatch(panel, /Button\('刷新'|Button\('刷新连接码'|Button\('复制当前提示词'/);
 
 // Execute only the pure palette and contrast helpers. The checks follow any
 // change to the actual foreground decision or surface colors in the app.

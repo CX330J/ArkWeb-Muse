@@ -49,7 +49,8 @@ function panelFixture() {
     'export function emptyCloudPushView', 'export class CloudPushService');
   const { CloudPushPanel, emptyCloudPushView } = compile(view +
     section(ui('theme/DesignTokens'), 'export const DROPDOWN_ANIM_MS', 'export function dropdownAnimation') +
-    section(cloud, 'const profileCache', '@Builder') + '}', {
+    section(cloud, 'const profileCache', '@Component') +
+    section(cloud, '@Component', '@Builder') + '}', {
     animateAt120Hz(context, duration, curve, update) {
       animations.push(duration);
       update();
@@ -59,7 +60,7 @@ function panelFixture() {
     const panel = new CloudPushPanel();
     panel.getUIContext = () => ({});
     panel.profileId = profileId;
-    panel.coordinator = { refreshCloudPushStatus(profile) {
+    panel.coordinator = { warmCloudNotifyDevice() { return Promise.resolve(); }, refreshCloudPushStatus(profile) {
       const request = { profile, ...deferred() };
       requests.push(request);
       return request.promise;
@@ -143,7 +144,7 @@ test('A to B to A isolates drafts, cached views, stale successes and pending act
   assert.equal(panel.stateLabel(), '读取中…');
   requests[2].resolve(empty);
   await tick();
-  assert.equal(panel.stateLabel(), '真机上开通');
+  assert.equal(panel.stateLabel(), '未连接');
   const action = deferred();
   const operation = panel.run(() => action.promise, 'done', 'failed');
   panel.profileId = 'A';
@@ -157,11 +158,11 @@ test('A to B to A isolates drafts, cached views, stale successes and pending act
   await operation;
   await tick();
   assert.deepEqual(requests.map(r => r.profile), ['A', 'A', 'B', 'A']);
-  assert.equal(panel.stateLabel(), '等待连接');
+  assert.equal(panel.stateLabel(), '未连接');
   assert.equal(panel.status, '');
   panel.aboutToDisappear();
-  assert.equal(mount('A').stateLabel(), '等待连接');
-  assert.equal(mount('B').stateLabel(), '真机上开通');
+  assert.equal(mount('A').stateLabel(), '未连接');
+  assert.equal(mount('B').stateLabel(), '未连接');
 });
 
 test('saving invalidates pending reads and a failed action still refreshes the current profile', async () => {

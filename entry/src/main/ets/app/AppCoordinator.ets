@@ -7068,6 +7068,14 @@ export class AppCoordinator {
     return await this.cloudPush.createNotifyPairing(context);
   }
 
+  async warmCloudNotifyDevice(profileId: string): Promise<void> {
+    if (!this.initialized || this.switching || this.activeProfile.id !== profileId ||
+      this.activeProfile.isIncognito) {
+      return;
+    }
+    await this.cloudPush.syncNotifyDevice();
+  }
+
   async setCloudNotifyPreferences(profileId: string, enabled: boolean, showBody: boolean): Promise<void> {
     if (!this.initialized || this.switching ||
       this.activeProfile.id !== profileId || this.activeProfile.isIncognito) {

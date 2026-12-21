@@ -8,6 +8,7 @@ import { pushCommon, pushService } from '@kit.PushKit';
 import { CoreServices } from '../CoreServices';
 import { CLOUD_SERVICES_ENABLED } from '../constants/AppConfig';
 import { sanitizeNotificationTargetUrl } from './NotificationModels';
+import { readDevicePushToken } from './PushTokenStore';
 import { PushConversationRoute, PushHandledReply, PushLocalClaimUpdate, PushPresenceUpdate,
   PUSH_LOCAL_CLAIM_TTL_SECONDS, PUSH_PRESENCE_TTL_SECONDS,
   pushConversationRoute } from './PushPresenceModels';
@@ -39,6 +40,7 @@ const NOTIFY_CODE_PATTERN: RegExp = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
 const ENDPOINT_PATTERN: RegExp = /^https:\/\/[a-z0-9][a-z0-9.-]+\.[a-z0-9]+(?::[0-9]{1,5})?(?:\/[A-Za-z0-9_-]+)*$/;
 const MAX_PENDING_RECEIPTS: number = 64;
 const LOCAL_CLAIM_MINIMUM_WINDOW_MS: number = 5000;
+const NOTIFY_STATUS_CACHE_MS: number = 5000;
 
 interface CloudPushConfig {
   endpoint?: string;
@@ -181,6 +183,9 @@ export class CloudPushService {
   private lastTrackedRoute: string = '';
   private lastNotifyToken: string = '';
   private lastNotifySyncAt: number = 0;
+  private notifyRegisterFlight: Promise<void> | null = null;
+  private notifyStatusCache: CloudNotifyStatus | null = null;
+  private notifyStatusCachedAt: number = 0;
 
   configure(context: common.UIAbilityContext): void {
     if (!CLOUD_SERVICES_ENABLED) { return; }
@@ -259,7 +264,15 @@ export class CloudPushService {
       lastNotificationAt: 0
     };
     if (!this.isConfigured()) { return local; }
+    if (this.notifyStatusCache !== null &&
+      Date.now() - this.notifyStatusCachedAt < NOTIFY_STATUS_CACHE_MS) {
+      return this.copyNotifyStatus(this.notifyStatusCache);
+    }
     return this.serialize(async (): Promise<CloudNotifyStatus> => {
+      if (this.notifyStatusCache !== null &&
+        Date.now() - this.notifyStatusCachedAt < NOTIFY_STATUS_CACHE_MS) {
+        return this.copyNotifyStatus(this.notifyStatusCache);
+      }
       const credential: string = await this.notifyInstallCredential(false);
       if (credential.length === 0) { return local; }
       try {
@@ -272,11 +285,14 @@ export class CloudPushService {
         local.lastNotificationAt = status.lastNotificationAt ?? 0;
         await CoreServices.prefs.putBoolean(NOTIFY_ENABLED_KEY, local.enabled);
         await CoreServices.prefs.putBoolean(NOTIFY_SHOW_BODY_KEY, local.showBody);
+        this.cacheNotifyStatus(local);
       } catch (err) {
         if (err instanceof CloudPushHttpError && err.status === 404) {
           await CoreServices.prefs.putStringDurable(NOTIFY_INSTALL_CREDENTIAL_KEY, '');
           this.lastNotifyToken = '';
           this.lastNotifySyncAt = 0;
+          this.notifyStatusCache = null;
+          this.notifyStatusCachedAt = 0;
         }
       }
       return local;
@@ -285,34 +301,26 @@ export class CloudPushService {
 
   async syncNotifyDevice(force: boolean = false): Promise<void> {
     if (!this.isConfigured()) { return; }
-    await this.serialize(async (): Promise<void> => {
-      const credential: string = await this.notifyInstallCredential(false);
-      if (credential.length === 0 || !await notificationManager.isNotificationEnabled()) { return; }
-      let token: string;
-      try {
-        token = await pushService.getToken();
-      } catch (err) {
-        throw new Error('华为推送令牌获取失败');
-      }
-      if (!force && token === this.lastNotifyToken && Date.now() - this.lastNotifySyncAt < 21600000) {
-        return;
-      }
-      await this.registerNotifyDevice(credential, token);
-    });
+    if (this.notifyRegisterFlight !== null) {
+      await this.notifyRegisterFlight;
+      return;
+    }
+    const operation: Promise<void> = this.serialize((): Promise<void> =>
+      this.registerNotifyDeviceIfNeeded(force));
+    this.notifyRegisterFlight = operation;
+    try {
+      await operation;
+    } finally {
+      if (this.notifyRegisterFlight === operation) { this.notifyRegisterFlight = null; }
+    }
   }
 
   async createNotifyPairing(context: common.UIAbilityContext): Promise<CloudNotifyPairing> {
     if (!this.isConfigured()) { throw new Error('后台推送暂不可用'); }
     return this.serialize(async (): Promise<CloudNotifyPairing> => {
       await this.requirePermission(context);
-      let token: string;
-      try {
-        token = await pushService.getToken();
-      } catch (err) {
-        throw new Error('华为推送令牌获取失败');
-      }
+      await this.registerNotifyDeviceIfNeeded(false);
       const credential: string = await this.notifyInstallCredential(true);
-      await this.registerNotifyDevice(credential, token);
       const pairing: CloudPushGatewayReply = await this.request('/v1/pairings', http.RequestMethod.POST,
         credential, '{}');
       const code: string = pairing.code ?? '';
@@ -335,6 +343,13 @@ export class CloudPushService {
         JSON.stringify({ enabled: enabled, showBody: showBody }));
       await CoreServices.prefs.putBoolean(NOTIFY_ENABLED_KEY, status.enabled === true);
       await CoreServices.prefs.putBoolean(NOTIFY_SHOW_BODY_KEY, status.showBody === true);
+      this.cacheNotifyStatus({
+        registered: status.registered === true,
+        paired: status.paired === true,
+        enabled: status.enabled === true,
+        showBody: status.showBody === true,
+        lastNotificationAt: status.lastNotificationAt ?? 0
+      });
     });
   }
 
@@ -344,6 +359,8 @@ export class CloudPushService {
       const credential: string = await this.notifyInstallCredential(false);
       if (credential.length === 0) { return; }
       await this.request('/v1/device-keys/current', http.RequestMethod.DELETE, credential);
+      this.notifyStatusCache = null;
+      this.notifyStatusCachedAt = 0;
     });
   }
 
@@ -363,14 +380,63 @@ export class CloudPushService {
     return credential;
   }
 
+  private async registerNotifyDeviceIfNeeded(force: boolean): Promise<void> {
+    const credential: string = await this.notifyInstallCredential(true);
+    if (!await notificationManager.isNotificationEnabled()) { return; }
+    let token: string = '';
+    try {
+      token = await readDevicePushToken();
+    } catch (err) {
+      try {
+        token = await pushService.getToken();
+      } catch (tokenError) {
+        throw new Error('华为推送令牌获取失败');
+      }
+    }
+    if (token.length === 0) {
+      try {
+        token = await pushService.getToken();
+      } catch (tokenError) {
+        throw new Error('华为推送令牌获取失败');
+      }
+    }
+    if (!force && token === this.lastNotifyToken && Date.now() - this.lastNotifySyncAt < 21600000) {
+      return;
+    }
+    await this.registerNotifyDevice(credential, token);
+  }
+
   private async registerNotifyDevice(credential: string, token: string): Promise<void> {
     const installation: string = await this.installationId();
     const enabled: boolean = CoreServices.prefs.getBoolean(NOTIFY_ENABLED_KEY, true);
     const showBody: boolean = CoreServices.prefs.getBoolean(NOTIFY_SHOW_BODY_KEY, true);
-    await this.request('/v1/notify-devices/' + installation, http.RequestMethod.PUT, credential,
+    const status: CloudPushGatewayReply = await this.request('/v1/notify-devices/' + installation,
+      http.RequestMethod.PUT, credential,
       JSON.stringify({ pushToken: token, enabled: enabled, showBody: showBody }));
     this.lastNotifyToken = token;
     this.lastNotifySyncAt = Date.now();
+    this.cacheNotifyStatus({
+      registered: status.registered === true,
+      paired: status.paired === true,
+      enabled: status.enabled === true,
+      showBody: status.showBody === true,
+      lastNotificationAt: status.lastNotificationAt ?? 0
+    });
+  }
+
+  private cacheNotifyStatus(status: CloudNotifyStatus): void {
+    this.notifyStatusCache = this.copyNotifyStatus(status);
+    this.notifyStatusCachedAt = Date.now();
+  }
+
+  private copyNotifyStatus(status: CloudNotifyStatus): CloudNotifyStatus {
+    return {
+      registered: status.registered,
+      paired: status.paired,
+      enabled: status.enabled,
+      showBody: status.showBody,
+      lastNotificationAt: status.lastNotificationAt
+    };
   }
 
   private buildNotifyPrompt(code: string): string {
@@ -607,7 +673,7 @@ export class CloudPushService {
       headers['Authorization'] = 'Bearer ' + credential;
     }
     const options: http.HttpRequestOptions = {
-      method: method, header: headers, connectTimeout: 4000, readTimeout: 6500,
+      method: method, header: headers, connectTimeout: 2500, readTimeout: 5000,
       expectDataType: http.HttpDataType.STRING,
       usingProxy: proxy,
       maxRedirects: 0,

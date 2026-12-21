@@ -3,12 +3,11 @@ import { AppCoordinator } from '../../app/AppCoordinator';
 import { CloudPushView, emptyCloudPushView } from '../../core/notifications/CloudPushService';
 import { copyPushPayload } from '../../core/notifications/PushTokenStore';
 import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
-import { ProxyUiColors } from '../proxy/ProxyUiModels';
 import {
   DROPDOWN_ANIM_MS, dropdownCurve, dropdownExpandTransition,
   BADGE, BUTTON_COMPACT, BUTTON_COMPACT_HEIGHT, BUTTON_COMPACT_RADIUS,
   BUTTON_PRIMARY, BUTTON_PRIMARY_HEIGHT, BUTTON_PRIMARY_RADIUS, CAPTION,
-  CARD_BORDER, CARD_GAP, CARD_PADDING, CARD_RADIUS, COMPACT_INSETS, CONTROL_RADIUS,
+  CARD_BORDER, CARD_GAP, CARD_PADDING, CARD_RADIUS, COMPACT_INSETS,
   Palette, PRIMARY_INSETS, SPACE_SM,
   TITLE_ROW, TITLE_SECTION, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMI, getPalette
 } from '../theme/DesignTokens';
@@ -87,7 +86,14 @@ export struct CloudPushPanel {
     const cached: CloudPushView | undefined = profileCache.get(this.profileId);
     this.viewState = cached === undefined ? emptyCloudPushView() : cached;
     this.statusLoaded = cached !== undefined;
+    this.warmDeviceRegistration();
     this.reload();
+  }
+
+  private warmDeviceRegistration(): void {
+    const coordinator: AppCoordinator | null = this.coordinator;
+    if (coordinator === null) { return; }
+    coordinator.warmCloudNotifyDevice(this.profileId).catch((): void => {});
   }
 
   private isCurrentReload(profile: string, token: number): boolean {
@@ -153,14 +159,12 @@ export struct CloudPushPanel {
 
   private stateLabel(): string {
     if (!this.statusLoaded) { return this.loading ? '读取中…' : '状态暂不可用'; }
-    if (!this.viewState.supported) { return '真机上开通'; }
-    if (!this.viewState.configured) { return '待开放'; }
     if (this.viewState.notifyPaired) { return '已绑定'; }
-    if (this.viewState.notifyRegistered) { return '等待连接'; }
     return '未连接';
   }
 
-  private async run(action: () => Promise<void>, message: string, error: string): Promise<void> {
+  private async run(action: () => Promise<void>, message: string, error: string,
+    refresh: boolean = true): Promise<void> {
     if (this.busy || this.disposed) {
       return;
     }
@@ -177,7 +181,7 @@ export struct CloudPushPanel {
     if (!this.isCurrentProfile(epoch)) { return; }
     this.status = result;
     this.busy = false;
-    this.reload();
+    if (refresh) { this.reload(); }
   }
 
   private createNotifyPairing(): void {
@@ -197,7 +201,8 @@ export struct CloudPushPanel {
         (): boolean => this.isCurrentProfile(epoch) && this.notifyExpiresAt === pairing.expiresAt &&
           Date.now() / 1000 < pairing.expiresAt
       );
-    }, '连接提示词已复制，粘贴给 Muse 即可绑定', '生成失败，请检查通知权限和网关连接');
+      this.reload();
+    }, '连接提示词已复制，粘贴给 Muse 即可绑定', '生成失败，请检查通知权限和网关连接', false);
   }
 
   private copyNotifyPrompt(): void {
@@ -252,65 +257,44 @@ export struct CloudPushPanel {
   }
 
   @Builder
-  private notifyCard() {
-    Column({ space: SPACE_SM }) {
-      Row() {
-        Text('连接 Muse 通知')
-          .fontSize(TITLE_ROW)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(this.palette().textPrimary)
-          .layoutWeight(1)
-        Text(this.viewState.notifyPaired ? '已绑定' :
-          (this.viewState.notifyRegistered ? '等待连接' : '未连接'))
-          .fontSize(BADGE)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(this.palette().textSecondary)
-      }
-      .width('100%')
-      if (this.viewState.notifyRegistered) {
-        Button('刷新', { type: ButtonType.Normal })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .fontSize(BUTTON_COMPACT)
-          .fontWeight(WEIGHT_MEDIUM)
-          .height(BUTTON_COMPACT_HEIGHT)
-          .borderRadius(BUTTON_COMPACT_RADIUS)
-          .padding(COMPACT_INSETS)
-          .backgroundColor(this.palette().bgElevated)
-          .fontColor(ProxyUiColors.primary(this.isDark))
-          .enabled(!this.busy && !this.loading)
-          .onClick(() => { this.reload(); })
-      }
-      Text('让 Muse 把任务完成和重要提醒推送到这台手机。点下面按钮生成一次性连接码，并把自动复制的提示词粘贴给 Muse。')
+  private pushDetails() {
+    Column({ space: CARD_GAP }) {
+      Text('任务完成和重要提醒会推送到这台手机。')
         .fontSize(CAPTION)
         .fontWeight(WEIGHT_REGULAR)
         .fontColor(this.palette().textSecondary)
-      if (this.viewState.notifyPaired && this.viewState.lastNotificationAt > 0) {
-        Text('最近通知：' + new Date(this.viewState.lastNotificationAt * 1000).toLocaleString())
-          .fontSize(CAPTION)
-          .fontWeight(WEIGHT_REGULAR)
-          .fontColor(this.palette().textSecondary)
-      }
-      if (this.notifyCode.length > 0) {
-        Row() {
-          Text('连接码')
-            .fontSize(CAPTION)
-            .fontWeight(WEIGHT_REGULAR)
-            .fontColor(this.palette().textSecondary)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+      if (this.notifyCode.length > 0 && !this.viewState.notifyPaired) {
+        Row({ space: SPACE_SM }) {
           Text(this.notifyCode)
             .fontSize(TITLE_ROW)
             .fontWeight(WEIGHT_MEDIUM)
             .fontColor(this.palette().textPrimary)
             .layoutWeight(1)
-            .textAlign(TextAlign.End)
+          Text(this.notifyPromptValid() ? this.notifyCountdownLabel() : '已过期')
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
+            .fontColor(this.palette().textSecondary)
+          Button('重新复制', { type: ButtonType.Normal })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontSize(BUTTON_COMPACT)
+            .fontWeight(WEIGHT_MEDIUM)
+            .height(BUTTON_COMPACT_HEIGHT)
+            .borderRadius(BUTTON_COMPACT_RADIUS)
+            .padding(COMPACT_INSETS)
+            .backgroundColor(this.palette().bgElevated)
+            .fontColor(this.palette().accent)
+            .enabled(!this.busy && this.notifyPromptValid())
+            .onClick(() => { this.copyNotifyPrompt(); })
         }
         .width('100%')
-        Text(this.notifyPromptValid() ? this.notifyCountdownLabel() + '，只能使用一次。' : '连接码已过期，请重新生成。')
-          .fontSize(CAPTION)
-          .fontWeight(WEIGHT_REGULAR)
-          .fontColor(this.palette().textSecondary)
       }
+
       if (this.viewState.supported && this.viewState.configured) {
-        Button(this.viewState.notifyPaired ? '重新绑定' : '复制给 Muse', { type: ButtonType.Normal })
+        Button(this.busy ? '生成中…' : (this.viewState.notifyPaired ? '重新绑定' : '复制给 Muse'),
+          { type: ButtonType.Normal })
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .fontSize(BUTTON_PRIMARY)
           .fontWeight(WEIGHT_MEDIUM)
@@ -328,73 +312,47 @@ export struct CloudPushPanel {
               this.createNotifyPairing();
             }
           })
-        if (this.notifyPromptValid() && !this.viewState.notifyPaired) {
-          Button('刷新连接码', { type: ButtonType.Normal })
-            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-            .fontSize(BUTTON_PRIMARY)
-            .fontWeight(WEIGHT_MEDIUM)
-            .height(BUTTON_PRIMARY_HEIGHT)
-            .borderRadius(BUTTON_PRIMARY_RADIUS)
-            .padding(PRIMARY_INSETS)
-            .backgroundColor(this.palette().bgCard)
-            .fontColor(ProxyUiColors.primary(this.isDark))
-            .width('100%')
-            .enabled(!this.busy)
-            .onClick(() => { this.createNotifyPairing(); })
-        }
-        if (this.notifyPromptValid()) {
-          Button('复制当前提示词', { type: ButtonType.Normal })
-            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-            .fontSize(BUTTON_PRIMARY)
-            .fontWeight(WEIGHT_MEDIUM)
-            .height(BUTTON_PRIMARY_HEIGHT)
-            .borderRadius(BUTTON_PRIMARY_RADIUS)
-            .padding(PRIMARY_INSETS)
-            .backgroundColor(this.palette().bgCard)
-            .fontColor(ProxyUiColors.primary(this.isDark))
-            .width('100%')
-            .enabled(!this.busy)
-            .onClick(() => { this.copyNotifyPrompt(); })
-        }
-        if (this.viewState.notifyRegistered) {
-          Row() {
-            Text('允许通知')
+
+        if (this.viewState.notifyPaired) {
+          Row({ space: SPACE_SM }) {
+            Text('接收后台推送')
               .fontSize(TITLE_ROW)
               .fontWeight(WEIGHT_MEDIUM)
               .fontColor(this.palette().textPrimary)
               .layoutWeight(1)
             Toggle({ type: ToggleType.Switch, isOn: this.viewState.notifyEnabled })
+              .selectedColor(this.palette().accent)
               .enabled(!this.busy)
               .onChange((enabled: boolean): void =>
                 this.changeNotifyPreferences(enabled, this.viewState.notifyShowBody))
           }
           .width('100%')
-          Row() {
-            Text('通知显示正文')
+
+          Row({ space: SPACE_SM }) {
+            Text('通知显示摘要')
               .fontSize(TITLE_ROW)
               .fontWeight(WEIGHT_MEDIUM)
               .fontColor(this.palette().textPrimary)
               .layoutWeight(1)
             Toggle({ type: ToggleType.Switch, isOn: this.viewState.notifyShowBody })
+              .selectedColor(this.palette().accent)
               .enabled(!this.busy)
               .onChange((showBody: boolean): void =>
                 this.changeNotifyPreferences(this.viewState.notifyEnabled, showBody))
           }
           .width('100%')
-          if (this.viewState.notifyPaired) {
-            Button('解绑', { type: ButtonType.Normal })
-              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-              .fontSize(BUTTON_PRIMARY)
-              .fontWeight(WEIGHT_MEDIUM)
-              .height(BUTTON_PRIMARY_HEIGHT)
-              .borderRadius(BUTTON_PRIMARY_RADIUS)
-              .padding(PRIMARY_INSETS)
-              .width('100%')
-              .backgroundColor(this.palette().bgElevated)
-              .fontColor(this.palette().danger)
-              .enabled(!this.busy)
-              .onClick(() => { this.revokeNotifyPairing(); })
-          }
+
+          Button('解除绑定', { type: ButtonType.Normal })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontSize(BUTTON_COMPACT)
+            .fontWeight(WEIGHT_MEDIUM)
+            .height(BUTTON_COMPACT_HEIGHT)
+            .borderRadius(BUTTON_COMPACT_RADIUS)
+            .padding(COMPACT_INSETS)
+            .backgroundColor(this.palette().bgElevated)
+            .fontColor(this.palette().danger)
+            .enabled(!this.busy)
+            .onClick(() => { this.revokeNotifyPairing(); })
         }
       } else {
         Text(this.viewState.supported ? '推送网关尚未配置。' : '请在支持华为 Push Kit 的手机上开通。')
@@ -402,27 +360,14 @@ export struct CloudPushPanel {
           .fontWeight(WEIGHT_REGULAR)
           .fontColor(this.palette().textSecondary)
       }
-    }
-    .alignItems(HorizontalAlign.Start)
-    .width('100%')
-    .padding(CARD_PADDING)
-    .borderRadius(CONTROL_RADIUS)
-    .backgroundColor(this.palette().bgElevated)
-  }
 
-  @Builder
-  private pushDetails() {
-    Column({ space: CARD_GAP }) {
-      Text('把 Muse 连接到这台手机后，重要提醒会通过华为 Push Kit 送达。')
-        .fontSize(CAPTION)
-        .fontWeight(WEIGHT_REGULAR)
-        .fontColor(this.palette().textSecondary)
-      this.notifyCard()
       if (this.status.length > 0) {
         Text(this.status)
           .fontSize(CAPTION)
           .fontWeight(WEIGHT_REGULAR)
           .fontColor(this.palette().textSecondary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
     }
     .width('100%')
@@ -440,8 +385,8 @@ export struct CloudPushPanel {
           .fontColor(this.palette().textPrimary)
           .layoutWeight(1)
         Text(this.stateLabel())
-          .fontSize(CAPTION)
-          .fontWeight(WEIGHT_REGULAR)
+          .fontSize(BADGE)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textSecondary)
         DropdownIndicator({ open: this.expanded, ink: this.palette().textTertiary })
           .margin({ left: SPACE_SM })
@@ -458,7 +403,7 @@ export struct CloudPushPanel {
             this.pushDetails()
           } else {
             Row({ space: SPACE_SM }) {
-              Text(this.loading ? '正在读取后台推送状态…' : LOAD_ERROR)
+              Text(this.loading ? '读取中…' : LOAD_ERROR)
                 .fontSize(CAPTION)
                 .fontWeight(WEIGHT_REGULAR)
                 .fontColor(this.palette().textSecondary)
@@ -471,9 +416,8 @@ export struct CloudPushPanel {
                   .height(BUTTON_COMPACT_HEIGHT)
                   .borderRadius(BUTTON_COMPACT_RADIUS)
                   .padding(COMPACT_INSETS)
-                  .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
                   .backgroundColor(this.palette().bgElevated)
-                  .fontColor(ProxyUiColors.primary(this.isDark))
+                  .fontColor(this.palette().accent)
                   .onClick(() => { this.reload(); })
               }
             }

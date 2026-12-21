@@ -372,7 +372,7 @@ test('hub actions remain connected across tabs, standalone sheets, settings and 
     'advanced/PoolTargetCard': 'onSave normalizePoolTargetCount onToggleAutoSilentScreen',
     'accounts/AccountTabView': 'onSwitchProfile onCreateProfile onRenameProfile onDeleteProfile onClearSession onOpenIncognito onEditFingerprint onRegenerateFingerprint onOpenSelfTest',
     'accounts/FingerprintDetailSheet': 'onRandomize onOpenSelfTest onSave',
-    'accounts/CloudPushPanel': 'refreshCloudPushStatus createNotifyPairing copyNotifyPrompt changeNotifyPreferences revokeNotifyPairing',
+    'accounts/CloudPushPanel': 'warmCloudNotifyDevice refreshCloudPushStatus createNotifyPairing copyNotifyPrompt changeNotifyPreferences revokeNotifyPairing',
     'hub/CapsuleBackupPanel': 'exportCapsule openCapsule decryptCapsuleSnapshot scheduleCapsuleRestore refreshDiagnostics copyDiagnostics clearDiagnostics onBack',
     'hub/ControlHubSheet': 'onCheckAppUpdate onDismissAppUpdate onOpenUpdateUrl onNavCommand onToggleProxy onClose',
     'shell/EdgeControlPill': 'onOpenHub onPositionCommitted'

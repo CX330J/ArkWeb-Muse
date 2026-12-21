@@ -41,6 +41,7 @@ Module._load = function (name, parent, main) {
     }
     return true;
   } } };
+  if (name === './PushTokenStore') return { readDevicePushToken: async () => '' };
   if (name === '@kit.NetworkKit') return { http: { RequestMethod: { POST: 'POST', PUT: 'PUT', DELETE: 'DELETE', GET: 'GET' },
     HttpDataType: { STRING: 1 }, createHttp: () => ({ destroy() {}, request: async (url, options) => {
       const body = options.extraData ? JSON.parse(options.extraData) : {};
@@ -63,6 +64,7 @@ Module._load = function (name, parent, main) {
     } }) } };
   if (name === '../CoreServices') return { CoreServices: { logger, prefs: {
     getString: (key, fallback) => prefs.get(key) ?? fallback,
+    getBoolean: (key, fallback) => prefs.get(key) ?? fallback,
     putStringDurable: async (key, value) => {
       if (key === 'cloud_push_installation' && installationWriteGate !== null) {
         const gate = installationWriteGate;
@@ -70,7 +72,8 @@ Module._load = function (name, parent, main) {
         await gate;
       }
       prefs.set(key, value);
-    }
+    },
+    putBoolean: async (key, value) => { prefs.set(key, value); }
   }, vault: { encryptString: async text => text, decryptString: async text => text } } };
   return originalLoad.call(this, name, parent, main);
 };
