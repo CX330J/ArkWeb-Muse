@@ -10,8 +10,8 @@
  *
  * Performance additions (API 26 verified):
  * - `cacheMode(CacheMode.Default)` reuses HTTP disk/memory cache.
- * - `renderMode: RenderMode.ASYNC_RENDER` (WebOptions, not a modifier)
- *   decouples ArkWeb GPU composition from the ArkUI main thread.
+ * - `renderMode: RenderMode.SYNC_RENDER` keeps ArkWeb composition aligned
+ *   with the native scroll surface without an async frame lag.
  * - `overScrollMode(OverScrollMode.NEVER)` avoids double overscroll with
  *   HarmonyOS edge gestures (the documented default is already NEVER).
  * - `metaViewport` is applied through a device-gated modifier (2in1 ignores
@@ -60,27 +60,15 @@
  * API 26 SDK `.d.ts` before use):
  * - `prefetchMuseUrl()`: bounded same-origin `controller.prefetchPage(url)`
  *   (webview.d.ts since 10) that only runs after the proxy gate is open.
- * - `onInterceptRequest` fast path: gate open → immediate pass-through with
- *   zero URL parsing; gate closed → unchanged fail-closed 403 kill switch.
- * - Hot-callback audit: `onTouch` records only Down coordinates / drag state,
- *   and one plain timestamp when a real drag arms the pump (no @State, no
- *   allocation); `onProgressChange` updates the local 2vp bar state but parent
+ * - Hot-callback audit: `onTouch` records only one-shot native gesture
+ *   authorization timestamps (no @State allocation); `onProgressChange`
+ *   updates the local 2vp bar state but parent
  *   publishes stay coalesced at 0/25/50/75/100; the paint callbacks fire once
  *   per load, not per frame.
  *
- * Iteration 16C additions (zero-IPC 120 Hz scroll):
- * - `.onScroll` is GONE: `OnScrollEvent` crosses the ArkWeb C++→ArkTS bridge
- *   on every scroll frame, and each sample cancelled + recreated the
- *   booster's idle `setTimeout`. The 120 Hz window is now derived purely
- *   from `.onTouch`: Down only records the start point; a Move crossing
- *   `FRAME_BOOST_START_DISTANCE_VP` (8 vp) arms the drag window; Up / Cancel
- *   extend an ACTIVE drag with the inertial-fling budget
- *   `FRAME_BOOST_FLING_MS` = 1600 ms, while Move re-arms only after
- *   `FRAME_BOOST_REARM_COALESCE_MS` (250 ms), which cuts timer churn during
- *   fast drags by >95 % while keeping the whole drag + inertial fling at
- *   120 Hz. Ordinary light taps (< 8 vp) never create a `displaySync` pump or
- *   idle timer. The admission policy is the pure, unit-tested
- *   `hasFrameBoostDragStarted()` / `shouldRearmFrameBoost()`.
+ * Iteration 16C: `.onScroll` remains absent because per-frame ArkWeb→ArkTS
+ *   callbacks compete with native scrolling. ArkWeb owns drag composition;
+ *   the host observes only native Down/Up events for scheme authorization.
  * - `.onPageVisible` feeds `RenderRecoveryPolicy.onPageVisible(true)` so a
  *   renderer-crash reload deferred while the page was hidden replays as soon
  *   as the new page is about to be drawn. It deliberately does NOT retire
@@ -94,13 +82,6 @@
  *   pure `shouldUpdateProgressBar()` (0 / 100 / regression / >= 8 % steps),
  *   while parent publishes still key off the RAW sample stream, so the
  *   0/25/50/75/100 boundary contract is unchanged.
- *
- * Iteration 14A corrections:
- * - The local `displaySync` pump is replaced by the shared
- *   `DisplaySync120HzBooster` from `core/performance/FrameRateHelper.ets`,
- *   so the 120 Hz range literal lives in exactly one place and the booster
- *   owns the idle timeout; `aboutToDisappear()` always disposes it, so static
- *   reading never burns battery.
  *
  * `enableSmoothDragResize` is NOT declared in API 26 `web.d.ts` (verified),
  * so it is intentionally omitted. `enableHapticFeedback` exists but defaults
@@ -126,17 +107,7 @@ import { emitter } from '@kit.BasicServicesKit';
 import { MobileUsFingerprint, SecChBrandVersion } from '../contracts/ProfileContracts';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
 import { getPalette } from '../ui/theme/DesignTokens';
-import {
-  DisplaySync120HzBooster,
-  FRAME_BOOST_FLING_MS,
-  TOUCH_KIND_DOWN,
-  TOUCH_KIND_UP,
-  TOUCH_KIND_MOVE,
-  hasFrameBoostDragStarted,
-  isFrameBoostReleaseTouch,
-  shouldRearmFrameBoost
-} from '../core/performance/FrameRateHelper';
-import { HIGH_REFRESH_REQUESTS_KEY, setHighRefreshRequests } from '../core/performance/FrameRateHelper';
+import { TOUCH_KIND_DOWN, TOUCH_KIND_UP } from '../core/performance/FrameRateHelper';
 import { appLogger } from '../core/logging/SafeLogger';
 import { extractStrictMuseHttpsUrl } from '../core/constants/AppConfig';
 import {
@@ -300,10 +271,11 @@ interface MuseWebThemeReport {
 }
 
 /** Idle window (ms) after the last touch sample that keeps 120 Hz on. */
-export const FRAME_BOOST_IDLE_MS: number = 600;
-
 /** Same-URL prefetch throttle (ms); ArkWeb itself honours one per 500 ms. */
 export const PREFETCH_MIN_INTERVAL_MS: number = 500;
+
+/** Shared idle window used by the OAuth sheet interaction policy. */
+export const FRAME_BOOST_IDLE_MS: number = 600;
 
 /**
  * Smallest progress step (%) that justifies a local progress-bar repaint.
@@ -347,21 +319,6 @@ export function retiresStartupOverlay(event: StartupOverlayEvent): boolean {
   return event === StartupOverlayEvent.FIRST_CONTENTFUL_PAINT
     || event === StartupOverlayEvent.PAGE_END
     || event === StartupOverlayEvent.ERROR_PAGE;
-}
-
-/**
- * Pure 120 Hz-window predicate: keep the boost while the newest touch
- * sample is younger than `FRAME_BOOST_IDLE_MS`. A wall clock that moved
- * backwards returns false so a clock jump can never pin the display at
- * 120 Hz (battery fail-safe); the next real touch re-arms the window.
- *
- * Retained as the unit-tested statement of the window policy; the production
- * pump (`DisplaySync120HzBooster`) re-arms the same 600 ms window on every
- * gesture tick and relaxes when it elapses.
- */
-export function shouldKeepFrameBoost(lastInteractionMs: number, nowMs: number): boolean {
-  const idleMs: number = nowMs - lastInteractionMs;
-  return idleMs >= 0 && idleMs < FRAME_BOOST_IDLE_MS;
 }
 
 /** Clamps a progress sample into [0, 100]; non-finite → 0. */
@@ -649,8 +606,6 @@ export struct MuseWebHost {
   private nativeForeground: boolean = true;
   @StorageProp(MUSE_BACKGROUND_WEB_MODE_KEY) @Watch('onBackgroundWebModeChanged')
   private backgroundWebMode: string = MUSE_BACKGROUND_WEB_MODE_INACTIVE;
-  @StorageProp(HIGH_REFRESH_REQUESTS_KEY) @Watch('onHighRefreshRequestsChanged')
-  private highRefreshRequests: string = 'adaptive';
   @StorageProp('muse_continuity_snapshot_evict_tick') @Watch('clearContinuitySnapshot')
   private snapshotEvictionTick: number = 0;
   @StorageProp(IME_HEIGHT_VP) @Watch('onWebImeHeightChanged')
@@ -928,23 +883,7 @@ export struct MuseWebHost {
   private blanklessSession: BlanklessSessionController = new BlanklessSessionController();
   /** True once the initial isDark assignment was observed (theme watch). */
   private themeSeen: boolean = false;
-
-  // ---- 120 Hz touch/scroll window (shared DisplaySync booster) ----
-  /** Shared 120 Hz pump for drags and their inertial release. */
-  private frameBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
-  /** Set once displaySync is unavailable (previewer / engine refusal). */
-  private frameBoostUnavailable: boolean = false;
-  /** Wall-clock timestamp of the last forwarded boost arm (0 = none yet). */
-  private lastFrameBoostArmMs: number = 0;
-  /**
-   * Touch-drag gating: Down only records the start coordinates; a Move
-   * crossing 8 vp sets `frameBoostGestureActive` and arms the 120 Hz window.
-   * Light taps never create the pump/timer.
-   */
-  private frameBoostGestureActive: boolean = false;
-  private lastTouchDownXvp: number = -1;
-  private lastTouchDownYvp: number = -1;
-  private frameBoostSurfaceVisible: boolean = true;
+  private webSurfaceVisible: boolean = true;
 
   // ---- bounded prefetch bookkeeping ----
   private lastPrefetchUrl: string = '';
@@ -1016,14 +955,6 @@ export struct MuseWebHost {
       this.controller = new webview.WebviewController();
       this.blanklessSession = new BlanklessSessionController();
       this.themeSeen = false;
-      // The previous teardown disposed the 120 Hz pump; a re-appeared host
-      // must get a fresh one or every touch would see a dead booster.
-      this.frameBooster = new DisplaySync120HzBooster();
-      this.frameBoostUnavailable = false;
-      this.lastFrameBoostArmMs = 0;
-      this.frameBoostGestureActive = false;
-      this.lastTouchDownXvp = -1;
-      this.lastTouchDownYvp = -1;
     }
     // D1: a keyed remount (account switch / incognito switch / fingerprint
     // edit) creates a brand-new host with an EMPTY controller. Reset the
@@ -1059,7 +990,6 @@ export struct MuseWebHost {
     this.lastPipelinedSwitchTick = this.pipelinedSwitchTick;
     const scope: NotificationHostScope = new NotificationHostScope(this.profileId, this.hostMountKey);
     this.notificationScope = scope;
-    this.onHighRefreshRequestsChanged();
     this.trackContinuityRoute(this.initialUrl);
     appLogger.info(TAG, 'background web mode=' +
       (this.backgroundWebMode === MUSE_BACKGROUND_WEB_MODE_INACTIVE ? 'inactive' : 'active-retained'));
@@ -1094,20 +1024,9 @@ export struct MuseWebHost {
     this.themeSeen = true;
   }
 
-  private stopFrameRateBoost(): void {
-    this.frameBooster.stop();
-    this.lastFrameBoostArmMs = 0;
-    this.frameBoostGestureActive = false;
-    this.lastTouchDownXvp = -1;
-    this.lastTouchDownYvp = -1;
-  }
-
   private onNativeForegroundChanged(): void {
     if (!this.nativeForeground) {
       if (this.coldNavigationTicket > 0) { coldNavigationWarmup.abort(); }
-      // A fling boost must never keep the 120 Hz pump alive while the app is
-      // in the background; the next foreground gesture starts a fresh window.
-      this.stopFrameRateBoost();
       this.cancelContinuityCapture();
       this.clearInitialRetryTimer();
       if (this.reloadTimerId >= 0) { clearTimeout(this.reloadTimerId); this.reloadTimerId = -1; }
@@ -1128,10 +1047,6 @@ export struct MuseWebHost {
     this.resumeDeferredRenderRecovery();
     if (this.continuityRecoveryPainted) { this.retireContinuityRecoveryAfterPaint(); }
     if (this.nativeForeground) { this.scheduleGatePresentationMark(); }
-  }
-
-  private onHighRefreshRequestsChanged(): void {
-    setHighRefreshRequests(this.highRefreshRequests === 'system-default' ? 'system-default' : 'adaptive');
   }
 
   private releaseContinuityFrame(frame: image.PixelMap): void {
@@ -1199,14 +1114,14 @@ export struct MuseWebHost {
     if (!this.continuityRecovering || this.disposed ||
       !this.proxyGateReady || !this.navigation.hasContent || this.navigation.failedDocument()) { return; }
     this.continuityRecoveryPainted = true;
-    if (!this.nativeForeground || !this.frameBoostSurfaceVisible) { return; }
+    if (!this.nativeForeground || !this.webSurfaceVisible) { return; }
     const captureEpoch: number = this.continuityCaptureEpoch;
     const routeEpoch: number = this.continuityRouteEpoch;
     const profile: string = this.profileId;
     try {
       this.getUIContext().postFrameCallback(new ContinuityFrameCallback((): void => {
         if (captureEpoch !== this.continuityCaptureEpoch || this.disposed || !this.nativeForeground ||
-          !this.proxyGateReady || !this.frameBoostSurfaceVisible || profile !== this.profileId ||
+          !this.proxyGateReady || !this.webSurfaceVisible || profile !== this.profileId ||
           routeEpoch !== this.continuityRouteEpoch || this.navigation.failedDocument()) { return; }
         // FCP/End can uncover a live frame even on engines that omit FMP.
         // Only the FMP path below may capture a replacement PixelMap.
@@ -1247,7 +1162,7 @@ export struct MuseWebHost {
         // The recovery image intercepts input only until the new meaningful frame.
         this.continuityRecovering = false;
         this.clearContinuitySnapshot();
-        if (this.isIncognito || !this.frameBoostSurfaceVisible || this.continuityRoute.length === 0 ||
+        if (this.isIncognito || !this.webSurfaceVisible || this.continuityRoute.length === 0 ||
           /\/(logout|signout|login|signin)(\/|$)/i.test(this.continuityRoute) ||
           this.continuityRoute.startsWith('https://auth.muse.ai/')) { return; }
         const requestEpoch: number = this.continuityCaptureEpoch;
@@ -1333,19 +1248,14 @@ export struct MuseWebHost {
   }
 
   private onWebSurfaceVisibilityChanged(_isExpanding: boolean, currentRatio: number): void {
-    const visible: boolean = currentRatio > 0;
-    if (this.frameBoostSurfaceVisible === visible) {
+    this.webSurfaceVisible = currentRatio > 0;
+    if (currentRatio <= 0) {
+      this.clearInitialRetryTimer();
       return;
     }
-    this.frameBoostSurfaceVisible = visible;
-    if (!visible) {
-      this.stopFrameRateBoost();
-      this.clearInitialRetryTimer();
-    } else {
-      this.resumeInitialRetry();
-      this.resumeDeferredRenderRecovery();
-      if (this.continuityRecoveryPainted) { this.retireContinuityRecoveryAfterPaint(); }
-    }
+    this.resumeInitialRetry();
+    this.resumeDeferredRenderRecovery();
+    if (this.continuityRecoveryPainted) { this.retireContinuityRecoveryAfterPaint(); }
   }
 
   private syncNotificationForeground(): void {
@@ -1431,7 +1341,7 @@ export struct MuseWebHost {
   }
 
   private resumeInitialRetry(): void {
-    if (this.disposed || !this.nativeForeground || !this.frameBoostSurfaceVisible ||
+    if (this.disposed || !this.nativeForeground || !this.webSurfaceVisible ||
       this.initialRetryTimerId >= 0 || this.pendingInitialRetryTarget.length === 0) { return; }
     const target: string = this.pendingInitialRetryTarget;
     const epoch: number = this.pendingInitialRetryEpoch;
@@ -1443,7 +1353,7 @@ export struct MuseWebHost {
     const timer: number = setTimeout((): void => {
       if (this.initialRetryTimerId !== timer || this.disposed) { return; }
       this.initialRetryTimerId = -1;
-      if (!this.nativeForeground || !this.frameBoostSurfaceVisible) { return; }
+      if (!this.nativeForeground || !this.webSurfaceVisible) { return; }
       this.resetInitialRetryState();
       if (!this.canTouchController() || !this.proxyGateReady || !WebEgressGate.isOpen() ||
         WebEgressGate.generation() !== epoch || !this.navigation.ownsRetry(target, epoch, revision)) { return; }
@@ -2212,88 +2122,13 @@ export struct MuseWebHost {
   }
 
   /**
-   * Arm the 120 Hz window from a hot `<Web>` `onTouch` sample.
-   *
-   * Only called after `onWebTouch()` admitted the sample: a real drag has
-   * crossed the 8 vp start threshold (or an active drag is releasing into
-   * the inertial fling). `touchKind` is the numeric ArkUI `TouchType`
-   * (`event.type`); `shouldRearmFrameBoost` coalesces Move samples inside the
-   * 250 ms window, and the booster re-arms one idle timeout (no allocation,
-   * no @State write) and relaxes itself once the gesture has been quiet.
-   * Up/Cancel get the longer `FRAME_BOOST_FLING_MS` budget so inertial
-   * deceleration stays at 120 Hz. The engine clamps the request to the
-   * panel's real capability (60 Hz panels simply keep 60), so no device
-   * detection is needed.
-   */
-  private armFrameRateBoost(touchKind: number): void {
-    if (this.frameBoostUnavailable || this.disposed || !this.nativeForeground ||
-      !this.frameBoostSurfaceVisible) {
-      return;
-    }
-    if (this.highRefreshRequests === 'system-default') {
-      return;
-    }
-    const nowMs: number = Date.now();
-    if (!shouldRearmFrameBoost(touchKind, this.lastFrameBoostArmMs, nowMs)) {
-      return;
-    }
-    this.lastFrameBoostArmMs = nowMs;
-    const budgetMs: number = isFrameBoostReleaseTouch(touchKind)
-      ? FRAME_BOOST_FLING_MS
-      : FRAME_BOOST_IDLE_MS;
-    this.frameBooster.boostFor(budgetMs);
-    if (!this.frameBooster.isRunning()) {
-      // Previewer or an engine without DisplaySync: never retry per move.
-      this.frameBoostUnavailable = true;
-    }
-  }
-
-  /**
-   * `<Web>` touch sampling: record the Down point and arm the 120 Hz window
-   * only for a real drag.
-   *
-   * - Down records `touches[0]` in vp and never touches the pump, so an
-   *   ordinary tap allocates nothing and creates no `displaySync` frame
-   *   source or idle timer.
-   * - Move arms once the finger travels >= 8 vp from the Down point; later
-   *   Move samples go through the existing 250 ms coalescing predicate.
-   * - Up / Cancel arm the 1600 ms inertial-fling budget only when a drag was
-   *   actually active, so a light tap never starts the pump on release.
+   * `<Web>` touch sampling is limited to native Down/Up timestamps for
+   * external-scheme authorization. ArkWeb owns scrolling and composition.
    */
   private onWebTouch(event: TouchEvent): void {
     const kind: number = event.type;
     if (kind === TOUCH_KIND_DOWN || kind === TOUCH_KIND_UP) {
       this.lastUserGestureMs = Date.now();
-    }
-    if (kind === TOUCH_KIND_DOWN) {
-      this.frameBoostGestureActive = false;
-      this.lastTouchDownXvp = -1;
-      this.lastTouchDownYvp = -1;
-      if (event.touches.length > 0) {
-        const t: TouchObject = event.touches[0];
-        // TouchObject.x/y are already vp coordinates relative to the component.
-        this.lastTouchDownXvp = t.x;
-        this.lastTouchDownYvp = t.y;
-      }
-      return;
-    }
-    if (kind === TOUCH_KIND_MOVE) {
-      if (!this.frameBoostGestureActive) {
-        if (event.touches.length === 0 || this.lastTouchDownXvp < 0 || this.lastTouchDownYvp < 0) {
-          return;
-        }
-        const t: TouchObject = event.touches[0];
-        if (!hasFrameBoostDragStarted(this.lastTouchDownXvp, this.lastTouchDownYvp, t.x, t.y)) {
-          return;
-        }
-        this.frameBoostGestureActive = true;
-      }
-      this.armFrameRateBoost(kind);
-      return;
-    }
-    if (isFrameBoostReleaseTouch(kind) && this.frameBoostGestureActive) {
-      this.frameBoostGestureActive = false;
-      this.armFrameRateBoost(kind);
     }
   }
 
@@ -2407,10 +2242,6 @@ export struct MuseWebHost {
     // Iter 39: a detached host's generation must never enable a frame later.
     this.blanklessSession.invalidateOnTransition('unmount', (): void => {
     });
-    // Always drop the 120 Hz request and its idle timer: a detached host
-    // must never keep the panel at 120 Hz while the user reads statically.
-    this.stopFrameRateBoost();
-    this.frameBooster.dispose();
     if (this.anrTimerId >= 0) {
       clearTimeout(this.anrTimerId);
       this.anrTimerId = -1;
@@ -2458,12 +2289,12 @@ export struct MuseWebHost {
 
   private resumeDeferredRenderRecovery(): void {
     if (!this.deferredRenderRecovery || this.disposed || !this.nativeForeground ||
-      !this.frameBoostSurfaceVisible || isFilePickerActive() || !this.proxyGateReady ||
+      !this.webSurfaceVisible || isFilePickerActive() || !this.proxyGateReady ||
       !WebEgressGate.isOpen() || !this.canTouchController() || this.reloadTimerId >= 0) { return; }
     const delayMs: number = Math.max(0, this.renderRecoveryNotBeforeMs - Date.now());
     this.reloadTimerId = setTimeout((): void => {
       this.reloadTimerId = -1;
-      if (this.disposed || !this.nativeForeground || !this.frameBoostSurfaceVisible ||
+      if (this.disposed || !this.nativeForeground || !this.webSurfaceVisible ||
         isFilePickerActive() || !this.proxyGateReady || !WebEgressGate.isOpen() ||
         !this.canTouchController()) { return; }
       this.deferredRenderRecovery = false;
@@ -2622,9 +2453,7 @@ export struct MuseWebHost {
           // truth; a renderer-side `isIncognito:1` seen during an M1 load is
           // the OLD incognito renderer finishing teardown, not this controller.
           incognitoMode: resolveIncognitoMode(this.isIncognito),
-          // Async GPU composition keeps feed/chat fling off the ArkUI main
-          // thread. Max Web size in this mode is 7680 px — fine on phones.
-          renderMode: RenderMode.ASYNC_RENDER
+          renderMode: RenderMode.SYNC_RENDER
         })
           .width('100%')
           .layoutWeight(1)
@@ -2837,19 +2666,9 @@ export struct MuseWebHost {
             }
           })
           .onInterceptRequest((event: OnInterceptRequestEvent): WebResourceResponse => {
-            // HOT-PATH FAST RETURN: gate open → pass through immediately.
-            // This callback fires for EVERY subresource (icons, JS chunks,
-            // images, fonts), so the open-gate path performs no URL read, no
-            // parsing and no allocation at all.
             if ((this.proxyGateReady && WebEgressGate.isOpen()) || WebEgressGate.isWaitingForRoute()) {
-              // During a handoff new sockets can only wait at the protected
-              // loopback ingress. A synthetic 403 would reach the application.
               return continueResourceRequest();
             }
-            // SUBRESOURCE KILL SWITCH (P0-APP-2): onLoadIntercept only sees
-            // navigations. While the gate is closed, every http(s) fetch /
-            // XHR / script / image request is answered with a synthesized
-            // local 403 so ArkWeb never opens a direct socket for it.
             try {
               const requestUrl: string = event.request.getRequestUrl();
               if (shouldBlockUrlForProxyGate(requestUrl, false)) {
@@ -2857,7 +2676,6 @@ export struct MuseWebHost {
               }
               return continueResourceRequest();
             } catch (err) {
-              // Gate closed + introspection failure: fail CLOSED.
               return buildProxyGateBlockedResponse();
             }
           })
@@ -3067,7 +2885,7 @@ export struct MuseWebHost {
             this.captureContinuityAfterMeaningfulPaint();
           })
           .onLargestContentfulPaint((event: LargestContentfulPaint) => {
-            if (this.disposed || this.benchMode || !this.nativeForeground || !this.frameBoostSurfaceVisible) {
+            if (this.disposed || this.benchMode || !this.nativeForeground || !this.webSurfaceVisible) {
               return;
             }
             if (this.navigation.failedDocument()) { this.logNavigationGuard?.('failed'); return; }

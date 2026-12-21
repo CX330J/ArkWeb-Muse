@@ -25,21 +25,21 @@ const host = fs.readFileSync(path.join(root, 'web/MuseWebHost.ets'), 'utf8');
 const explorer = fs.readFileSync(path.join(root, 'ui/proxy/NodeExplorerView.ets'), 'utf8');
 const model = require(path.join(root, 'ui/proxy/NodeListModel.ets'));
 
-assert.match(host, /renderMode:\s*RenderMode\.ASYNC_RENDER/,
-  'ArkWeb remains on asynchronous rendering');
+assert.match(host, /renderMode:\s*RenderMode\.SYNC_RENDER/,
+  'ArkWeb uses synchronous rendering for native compositor alignment');
 assert.match(host, /\.enableDrag\(false\)/,
   'ArkUI does not compete with the Web gesture recognizer');
 assert.equal(/\.onScroll\s*\(/.test(host), false,
   'scroll frames do not cross the ArkWeb-to-ArkTS bridge');
 assert.match(host, /\.onTouch\(\(event: TouchEvent\): void => \{\s*this\.onWebTouch\(event\);\s*\}\)/,
-  'the zero-IPC touch path remains available for drag-gated frame boosts');
-assert.match(host, /private armFrameRateBoost\(touchKind: number\): void \{\s*if \(this\.frameBoostUnavailable \|\| this\.disposed \|\| !this\.nativeForeground \|\|\s*!this\.frameBoostSurfaceVisible\) \{/,
-  'frame boosts require a live foreground and visible surface');
+  'the touch path remains available for native gesture authorization');
+assert.doesNotMatch(host, /DisplaySync120HzBooster|frameBooster|armFrameRateBoost|stopFrameRateBoost/,
+  'WebHost does not wake ArkUI through a drag frame booster');
 assert.match(host, /\.runJavaScriptOnDocumentStart\(/);
 assert.match(host, /\.runJavaScriptOnDocumentEnd\(/);
 assert.match(host, /private readonly defaultEnhancementScripts: Array<ScriptItem>\s*=\s*buildDefaultEnhancementScripts\(\)/,
   'document-start script wrappers are cached instead of rebuilt per render');
-console.log('PASS ArkWeb async render, touch bridge, visibility guard, and script caching');
+console.log('PASS ArkWeb sync render, touch bridge, visibility guard, and script caching');
 
 assert.match(explorer, /NODE_PAGE_INITIAL: number = 40/);
 assert.match(explorer, /NODE_PAGE_STEP: number = 60/);

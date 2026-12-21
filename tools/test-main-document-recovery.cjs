@@ -70,7 +70,7 @@ function fixture(verb = 'GET', url = HOME_URL) {
   const h = new ctx.Host();
   const req = request(url, verb);
   Object.assign(h, {
-    nativeForeground: true, frameBoostSurfaceVisible: true, disposed: false,
+    nativeForeground: true, webSurfaceVisible: true, disposed: false,
     controllerAttached: true, firstLoadDone: true, firstLoadCompleted: false, awaitingFirstContent: true,
     proxyGateReady: true, initialUrl: HOME_URL, lastRealUrl: url,
     navigation: new nav.HandoffNavigation(), retriedInitialGet: false, initialRetryTimerId: -1,

@@ -21,7 +21,7 @@ test('prewarm waits for LCP or page end, with a bounded post-FCP fallback', () =
   assert.match(fcp, /armPostPaintPrewarmFallback\(\)/);
   assert.doesNotMatch(fcp, /schedulePostPaintPrewarm\(\)/);
   for (const guard of [
-    /this\.disposed \|\| this\.benchMode \|\| !this\.nativeForeground \|\| !this\.frameBoostSurfaceVisible/,
+    /this\.disposed \|\| this\.benchMode \|\| !this\.nativeForeground \|\| !this\.webSurfaceVisible/,
     /this\.navigation\.failedDocument\(\)/,
     /!this\.proxyGateReady \|\| !WebEgressGate\.isOpen\(\)/,
     /this\.navigation\.presentForCurrentGate\(this\.currentUrlSafe\(\), WebEgressGate\.generation\(\), true\)/
