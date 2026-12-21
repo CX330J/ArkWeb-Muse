@@ -22,19 +22,15 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { emitter } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import { CoreServices } from '../core/CoreServices';
-import { extractStrictMuseHttpsUrl, PERSONAL_PUSH_MODE } from '../core/constants/AppConfig';
-import { PERSONAL_PROFILE, PERSONAL_TARGET } from '../core/notifications/PersonalRoute';
-import { cloudOwnsChat } from '../core/notifications/MuseTimer';
+import { extractStrictMuseHttpsUrl } from '../core/constants/AppConfig';
 import { chatNotificationMode, localChatNotificationsEnabled } from '../core/notifications/NotificationPreferences';
-import {
-  changeDirectPush, copyDirectPushConfiguration, directPushCanOpen, directPushOwnsChat, directPushState, reconcileDirectPush
-} from '../core/notifications/DirectPushSettings';
-import { DIRECT_PUSH_ACTION, validDirectPushRoute } from '../core/notifications/DirectPushPolicy';
 import { normalizePoolTargetCount } from '../proxy/core/PoolTargetPolicy';
 import { hasAutoSelectScoreWeight, normalizeAutoSelectScoreWeights } from '../proxy/core/AutoSelectScorePolicy';
 import { AutoSelectScoreWeights } from '../contracts/ProxyContracts';
 import { AppNotificationService } from '../core/notifications/AppNotificationService';
-import { CloudPushService, CloudPushView, OpenCloudPushLink } from '../core/notifications/CloudPushService';
+import {
+  CloudNotifyPairing, CloudNotifyStatus, CloudPushService, CloudPushView, OpenCloudPushLink
+} from '../core/notifications/CloudPushService';
 import { PushHandledReply, claimableReplyForPayload, handledReplyForPayload, publishClaimedReply,
   PUSH_PRESENCE_INTERVAL_MS } from '../core/notifications/PushPresenceModels';
 import {
@@ -1763,9 +1759,6 @@ export class AppCoordinator {
     }
     this.resumeWebNavigation();
     this.refreshCloudPush(true);
-    this.restoreDirectCloudPush().catch((): void => {
-      CoreServices.logger.warn(TAG, 'direct push binding recovery deferred');
-    });
   }
 
   /**
@@ -6414,36 +6407,6 @@ export class AppCoordinator {
     }
   }
 
-  async changeDirectCloudPush(profileId: string, enabled: boolean): Promise<void> {
-    const context: common.UIAbilityContext | null = this.context;
-    if (!this.initialized || this.disposed || this.switching || context === null ||
-      this.activeProfile.id !== profileId || this.activeProfile.isIncognito) {
-      throw new Error('请在当前普通账号中管理云端直推');
-    }
-    await changeDirectPush(context, profileId, enabled);
-    this.onLocalChatNotificationSettingChanged();
-  }
-
-  async copyDirectCloudPush(profileId: string): Promise<void> {
-    if (!this.initialized || this.disposed || this.switching || this.activeProfile.id !== profileId ||
-      this.activeProfile.isIncognito) { throw new Error('请在当前普通账号中复制推送配置'); }
-    await copyDirectPushConfiguration(profileId);
-  }
-
-  async restoreDirectCloudPush(): Promise<void> {
-    const context: common.UIAbilityContext | null = this.context;
-    if (!this.initialized || this.disposed || context === null ||
-      !canIUse('SystemCapability.Push.PushService')) { return; }
-    const owner: string = directPushState().profileId;
-    if (owner.length > 0 && !this.profiles.some((profile: MuseAccountProfile): boolean =>
-      profile.id === owner && !profile.isIncognito)) {
-      await changeDirectPush(context, owner, false);
-    } else {
-      await reconcileDirectPush(context);
-    }
-    this.onLocalChatNotificationSettingChanged();
-  }
-
   /** Keep probing the actual background renderer only for an enabled binding. */
   private pollLocalPushReceiver(): void {
     // Check configuration BEFORE single-flight: it may change during an await.
@@ -6520,7 +6483,6 @@ export class AppCoordinator {
   }
 
   private acknowledgeLocalReply(payload: NotificationPayload): void {
-    if (PERSONAL_PUSH_MODE) { return; }
     const handled: PushHandledReply | null = handledReplyForPayload(payload);
     if (handled === null) { return; }
     this.cloudPush.acknowledgeReply(payload.profileId, handled).catch((): void => {
@@ -6625,7 +6587,7 @@ export class AppCoordinator {
   }
 
   private hasPendingLocalReply(): boolean {
-    return PERSONAL_PUSH_MODE && !this.disposed && !this.switching &&
+    return !this.disposed && !this.switching &&
       !this.activeProfile.isIncognito && this.controller !== null &&
       chatNotificationMode(this.activeProfile.id) === 'local' && Date.now() - this.lastLocalSubmission <= 120000 &&
       isMuseOrigin(this.currentUrl) &&
@@ -6729,8 +6691,8 @@ export class AppCoordinator {
         && !this.shouldSuppressWebNotification(payload),
       async (candidate: NotificationPayload): Promise<boolean> => {
         if (!this.canPublishLocalNotification(candidate)) { return false; }
-        const claimable: PushHandledReply | null = PERSONAL_PUSH_MODE ? null : claimableReplyForPayload(candidate);
-        if (!PERSONAL_PUSH_MODE && candidate.kind === 'chat' && claimable === null &&
+        const claimable: PushHandledReply | null = claimableReplyForPayload(candidate);
+        if (candidate.kind === 'chat' && claimable === null &&
           !await this.cloudPush.shouldPublishUnidentifiedReply(candidate.profileId)) {
           // A title or a legacy tag cannot identify the cloud reply to reserve/acknowledge.
           return false;
@@ -6782,7 +6744,6 @@ export class AppCoordinator {
    */
   private shouldSuppressWebNotification(payload: NotificationPayload): boolean {
     // Also check at publication time in case the switch changed while a reply was queued.
-    if (PERSONAL_PUSH_MODE && payload.kind === 'chat' && cloudOwnsChat(payload.profileId)) { return true; }
     if (this.conversationReplies.wasRead(payload)) {
       return true;
     }
@@ -6868,12 +6829,6 @@ export class AppCoordinator {
       return;
     }
     // Protocol completion ends the turn even when foreground/receipt display is suppressed.
-    if (payload.kind === 'chat' && PERSONAL_PUSH_MODE) {
-      CoreServices.logger.info(TAG, 'local event fg=' + (this.isAppForeground() ? '1' : '0') +
-        ' topic=' + (payload.conversationTitle ? '1' : '0') +
-        ' cloud=' + (cloudOwnsChat(payload.profileId) ? '1' : '0') + ' receipt=' + (payload.cloudReceipt ? '1' : '0') +
-        ' body=' + (payload.body.length > 0 ? '1' : '0') + ' seen=' + (this.shouldSuppressWebNotification(payload) ? '1' : '0'));
-    }
     this.conversationReplies.replyCompleted(payload);
     if (payload.cloudReceipt) {
       if (this.shouldSuppressWebNotification(payload)) {
@@ -7091,11 +7046,42 @@ export class AppCoordinator {
   async refreshCloudPushStatus(profileId: string): Promise<CloudPushView> {
     const revision: number = this.pushPresenceRevision;
     const state: CloudPushView = await this.cloudPush.refreshStatus(profileId);
+    const notify: CloudNotifyStatus = await this.cloudPush.refreshNotifyStatus();
+    state.notifyRegistered = notify.registered;
+    state.notifyPaired = notify.paired;
+    state.notifyEnabled = notify.enabled;
+    state.notifyShowBody = notify.showBody;
+    state.lastNotificationAt = notify.lastNotificationAt;
     if (this.activeProfile.id === profileId && this.pushPresenceRevision === revision &&
       (!state.configured || !state.registered || state.state === 'off')) {
       this.stopLocalPushPresence();
     }
     return state;
+  }
+
+  async createCloudNotifyPairing(profileId: string): Promise<CloudNotifyPairing> {
+    const context: common.UIAbilityContext | null = this.context;
+    if (context === null || !this.initialized || this.switching ||
+      this.activeProfile.id !== profileId || this.activeProfile.isIncognito) {
+      throw new Error('请在当前普通账号中连接手机通知');
+    }
+    return await this.cloudPush.createNotifyPairing(context);
+  }
+
+  async setCloudNotifyPreferences(profileId: string, enabled: boolean, showBody: boolean): Promise<void> {
+    if (!this.initialized || this.switching ||
+      this.activeProfile.id !== profileId || this.activeProfile.isIncognito) {
+      throw new Error('请在当前普通账号中修改通知设置');
+    }
+    await this.cloudPush.setNotifyPreferences(enabled, showBody);
+  }
+
+  async revokeCloudNotifyDeviceKey(profileId: string): Promise<void> {
+    if (!this.initialized || this.switching ||
+      this.activeProfile.id !== profileId || this.activeProfile.isIncognito) {
+      throw new Error('请在当前普通账号中解绑通知');
+    }
+    await this.cloudPush.revokeNotifyDeviceKey();
   }
 
   async enableCloudPush(profileId: string, code: string, preview: boolean): Promise<void> {
@@ -7150,26 +7136,15 @@ export class AppCoordinator {
     if (!this.initialized || this.hasPendingNotificationOpen() || this.switching) {
       return;
     }
+    this.cloudPush.syncNotifyDevice(refreshToken).catch((): void => {
+      CoreServices.logger.warn(TAG, 'notify device token refresh deferred');
+    });
     this.cloudPush.restoreProfile(this.activeProfile.id, refreshToken).catch((): void => {
       CoreServices.logger.warn(TAG, 'cloud push registration refresh deferred');
     }).finally((): void => { this.pollLocalPushReceiver(); });
   }
 
   private async revokeCloudPushForSession(profileId: string): Promise<boolean> {
-    if (directPushOwnsChat(profileId)) {
-      try {
-        const context: common.UIAbilityContext | null = this.context;
-        if (context === null) { return false; }
-        await changeDirectPush(context, profileId, false);
-      } catch (err) {
-        this.toast('请先在通用设置中关闭云端 Muse 直推');
-        return false;
-      }
-    }
-    if (PERSONAL_PUSH_MODE && profileId === CoreServices.prefs.getString(PERSONAL_PROFILE, '')) {
-      this.toast('请先在绑定账号的通用设置中关闭云端推送并解除绑定');
-      return false;
-    }
     if (this.activeProfile.id === profileId) { this.stopLocalPushPresence(); }
     try {
       await this.cloudPush.disable(profileId, true);
@@ -7183,23 +7158,6 @@ export class AppCoordinator {
   }
 
   private advanceNotificationRoute(route: NotificationRoute): void {
-    if (route.action === DIRECT_PUSH_ACTION &&
-      (!validDirectPushRoute(route) || !directPushCanOpen(route.profileId) ||
-        !this.profiles.some((profile: MuseAccountProfile): boolean =>
-          profile.id === route.profileId && !profile.isIncognito))) {
-      this.toast('云端推送已关闭或目标账号不可用');
-      this.releaseNotificationRoute(route, true);
-      return;
-    }
-    if (PERSONAL_PUSH_MODE && route.profileId === PERSONAL_TARGET) {
-      const bound = CoreServices.prefs.getString(PERSONAL_PROFILE, '');
-      if (bound.length === 0) {
-        this.toast('请先在通用设置中登记本机');
-        this.releaseNotificationRoute(route, true);
-        return;
-      }
-      route.profileId = bound;
-    }
     const resolution: NotificationProfileResolution = resolveNotificationTargetProfile(
       this.profiles, this.activeProfile.id, route.profileId);
     if (resolution.missingTarget) {

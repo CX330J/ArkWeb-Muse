@@ -339,6 +339,7 @@ function presenceFixture() {
     pushReceiverWebReady: true, getLiveNotificationHost: () => ({}), currentUrl: 'https://muse.ai/',
     notificationService: { isPermissionEnabled: () => true }, hasPendingNotificationOpen: () => false, toast() {},
     cloudPush: { isConfigured: () => configured, refreshStatus: async () => ({ ...state }),
+      refreshNotifyStatus: async () => ({ registered: true, paired: false, enabled: true, showBody: true }),
       setLocalReceiver: async (...args) => { leases.push(args); }, trackConversation: async (...args) => { tracked.push(args); },
       disable: async () => { state.state = 'off'; }, enable: async () => { state.state = 'active'; state.registered = true; },
       restoreProfile: async () => {}, clearMuseSdkToken: async () => {} }

@@ -40,6 +40,7 @@ function fixture() {
     }
   });
 for (const name of ['waitForLocalReply', 'pollLocalPushReceiver', 'clearUpdateCheckTimer', 'clearBfCacheRelax',
+    'pauseBfCacheRelax',
     'stopLocalPushPresence', 'clearStorageRestoreAfterFirstMusePageEnd',
     'maybeCommitCookieJarClean', 'maybeAdvanceBlanklessEpoch', 'maybeEmitStartupTimeline',
     'maybeScheduleIdlePrefetch', 'flushPendingReplies', 'cancelDirectPrewarm', 'stopTrafficRefresh']) value[name] = () => {};

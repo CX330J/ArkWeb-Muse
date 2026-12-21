@@ -1,6 +1,7 @@
 import { DropdownIndicator } from '../proxy/ProxyUiWidgets';
 import { AppCoordinator } from '../../app/AppCoordinator';
 import { CloudPushView, emptyCloudPushView } from '../../core/notifications/CloudPushService';
+import { copyPushPayload } from '../../core/notifications/PushTokenStore';
 import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
 import { ProxyUiColors } from '../proxy/ProxyUiModels';
 import {
@@ -30,12 +31,17 @@ export struct CloudPushPanel {
   @State private loading: boolean = false;
   @State private preview: boolean = false;
   @State private code: string = '';
+  @State private notifyCode: string = '';
+  @State private notifyPrompt: string = '';
+  @State private notifyExpiresAt: number = 0;
+  @State private notifyCountdownSeconds: number = 0;
   @State private sdkTokenDraft: string = '';
   @State private status: string = '';
   @State private busy: boolean = false;
   private disposed: boolean = true;
   private reloadToken: number = 0;
   private lifecycleEpoch: number = 0;
+  private notifyCountdownTimer: number = -1;
 
   aboutToAppear(): void {
     this.disposed = false;
@@ -44,12 +50,35 @@ export struct CloudPushPanel {
 
   aboutToDisappear(): void {
     this.disposed = true;
+    this.clearNotifyCountdownTimer();
     this.lifecycleEpoch++;
     this.reloadToken++;
     this.code = '';
+    this.notifyCode = '';
+    this.notifyPrompt = '';
+    this.notifyExpiresAt = 0;
+    this.notifyCountdownSeconds = 0;
     this.sdkTokenDraft = '';
   }
 
+  private clearNotifyCountdownTimer(): void {
+    if (this.notifyCountdownTimer >= 0) {
+      clearInterval(this.notifyCountdownTimer);
+      this.notifyCountdownTimer = -1;
+    }
+  }
+
+  private startNotifyCountdown(expiresAt: number): void {
+    this.clearNotifyCountdownTimer();
+    const update: () => void = (): void => {
+      this.notifyCountdownSeconds = Math.max(0, Math.ceil(expiresAt - Date.now() / 1000));
+      if (this.notifyCountdownSeconds <= 0) {
+        this.clearNotifyCountdownTimer();
+      }
+    };
+    update();
+    this.notifyCountdownTimer = setInterval(update, 1000);
+  }
   private onProfileChanged(): void {
     this.lifecycleEpoch++;
     this.reloadToken++;
@@ -57,6 +86,11 @@ export struct CloudPushPanel {
     this.loading = false;
     this.status = '';
     this.code = '';
+    this.notifyCode = '';
+    this.notifyPrompt = '';
+    this.notifyExpiresAt = 0;
+    this.notifyCountdownSeconds = 0;
+    this.clearNotifyCountdownTimer();
     this.sdkTokenDraft = '';
     const cached: CloudPushView | undefined = profileCache.get(this.profileId);
     this.viewState = cached === undefined ? emptyCloudPushView() : cached;
@@ -185,6 +219,77 @@ export struct CloudPushPanel {
     }, message, '开通未完成，请检查绑定码、通知权限和网络后重试');
   }
 
+  private createNotifyPairing(): void {
+    const coordinator: AppCoordinator | null = this.coordinator;
+    if (coordinator === null) { return; }
+    const profile: string = this.profileId;
+    const epoch: number = this.lifecycleEpoch;
+    this.run(async (): Promise<void> => {
+      const pairing = await coordinator.createCloudNotifyPairing(profile);
+      if (!this.isCurrentProfile(epoch)) { return; }
+      this.notifyCode = pairing.code;
+      this.notifyPrompt = pairing.prompt;
+      this.notifyExpiresAt = pairing.expiresAt;
+      this.startNotifyCountdown(pairing.expiresAt);
+      await copyPushPayload(
+        (): Promise<string> => Promise.resolve(pairing.prompt),
+        (): boolean => this.isCurrentProfile(epoch) && this.notifyExpiresAt === pairing.expiresAt &&
+          Date.now() / 1000 < pairing.expiresAt
+      );
+    }, '连接提示词已复制，粘贴给 Muse 即可绑定', '生成失败，请检查通知权限和网关连接');
+  }
+
+  private copyNotifyPrompt(): void {
+    if (!this.notifyPromptValid()) { return; }
+    const prompt: string = this.notifyPrompt;
+    const expiresAt: number = this.notifyExpiresAt;
+    const epoch: number = this.lifecycleEpoch;
+    this.run(async (): Promise<void> => {
+      await copyPushPayload(
+        (): Promise<string> => Promise.resolve(prompt),
+        (): boolean => this.isCurrentProfile(epoch) && this.notifyExpiresAt === expiresAt &&
+          Date.now() / 1000 < expiresAt
+      );
+    }, '连接提示词已复制', '复制失败，请重新生成连接码');
+  }
+
+  private notifyPromptValid(): boolean {
+    return this.notifyPrompt.length > 0 && Date.now() / 1000 < this.notifyExpiresAt;
+  }
+
+  private notifyCountdownLabel(): string {
+    const minutes: number = Math.floor(this.notifyCountdownSeconds / 60);
+    const seconds: number = this.notifyCountdownSeconds % 60;
+    return '连接码剩余 ' + minutes + ':' + (seconds < 10 ? '0' : '') + seconds;
+  }
+
+  private changeNotifyPreferences(enabled: boolean, showBody: boolean): void {
+    const coordinator: AppCoordinator | null = this.coordinator;
+    if (coordinator === null) { return; }
+    const profile: string = this.profileId;
+    const epoch: number = this.lifecycleEpoch;
+    this.run(async (): Promise<void> => {
+      await coordinator.setCloudNotifyPreferences(profile, enabled, showBody);
+      if (this.isCurrentProfile(epoch)) {
+        this.viewState.notifyEnabled = enabled;
+        this.viewState.notifyShowBody = showBody;
+      }
+    }, '通知偏好已保存', '设置未同步，请联网后重试', false);
+  }
+
+  private revokeNotifyPairing(): void {
+    const coordinator: AppCoordinator | null = this.coordinator;
+    if (coordinator === null) { return; }
+    const profile: string = this.profileId;
+    this.run(async (): Promise<void> => {
+      await coordinator.revokeCloudNotifyDeviceKey(profile);
+      this.notifyCode = '';
+      this.notifyPrompt = '';
+      this.notifyExpiresAt = 0;
+      this.notifyCountdownSeconds = 0;
+    }, '已解除 Muse 绑定', '解绑未确认，请联网后重试');
+  }
+
   private deactivate(): void {
     const coordinator: AppCoordinator | null = this.coordinator;
     if (coordinator === null) { return; }
@@ -304,7 +409,7 @@ export struct CloudPushPanel {
   private authorizationCard() {
     Column({ space: SPACE_SM }) {
       Row() {
-        Text('Muse 账号授权')
+        Text('账号回复推送（兼容）')
           .fontSize(TITLE_ROW)
           .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textPrimary)
@@ -369,12 +474,172 @@ export struct CloudPushPanel {
   }
 
   @Builder
-  private pushDetails() {
-    Column({ space: CARD_GAP }) {
-      Text('后台运行时由本机通知；应用退出后由云端接收回复并推送，点击可回到对应聊天。')
+  private notifyCard() {
+    Column({ space: SPACE_SM }) {
+      Row() {
+        Text('连接 Muse 通知')
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.palette().textPrimary)
+          .layoutWeight(1)
+        Text(this.viewState.notifyPaired ? '已绑定' :
+          (this.viewState.notifyRegistered ? '等待连接' : '未连接'))
+          .fontSize(BADGE)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.palette().textSecondary)
+      }
+      .width('100%')
+      if (this.viewState.notifyRegistered) {
+        Button('刷新', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .backgroundColor(this.palette().bgElevated)
+          .fontColor(ProxyUiColors.primary(this.isDark))
+          .enabled(!this.busy && !this.loading)
+          .onClick(() => { this.reload(false); })
+      }
+      Text('让 Muse 把任务完成和重要提醒推送到这台手机。点下面按钮生成一次性连接码，并把自动复制的提示词粘贴给 Muse。')
         .fontSize(CAPTION)
         .fontWeight(WEIGHT_REGULAR)
         .fontColor(this.palette().textSecondary)
+      if (this.viewState.notifyPaired && this.viewState.lastNotificationAt > 0) {
+        Text('最近通知：' + new Date(this.viewState.lastNotificationAt * 1000).toLocaleString())
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
+          .fontColor(this.palette().textSecondary)
+      }
+      if (this.notifyCode.length > 0) {
+        Row() {
+          Text('连接码')
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
+            .fontColor(this.palette().textSecondary)
+          Text(this.notifyCode)
+            .fontSize(TITLE_ROW)
+            .fontWeight(WEIGHT_MEDIUM)
+            .fontColor(this.palette().textPrimary)
+            .layoutWeight(1)
+            .textAlign(TextAlign.End)
+        }
+        .width('100%')
+        Text(this.notifyPromptValid() ? this.notifyCountdownLabel() + '，只能使用一次。' : '连接码已过期，请重新生成。')
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
+          .fontColor(this.palette().textSecondary)
+      }
+      if (this.viewState.supported && this.viewState.configured) {
+        Button(this.viewState.notifyPaired ? '重新绑定' : '复制给 Muse', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_PRIMARY)
+          .fontWeight(WEIGHT_MEDIUM)
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
+          .backgroundColor(this.palette().accentSolid)
+          .fontColor('#FFFFFF')
+          .width('100%')
+          .enabled(!this.busy)
+          .onClick(() => {
+            if (!this.viewState.notifyPaired && this.notifyPromptValid()) {
+              this.copyNotifyPrompt();
+            } else {
+              this.createNotifyPairing();
+            }
+          })
+        if (this.notifyPromptValid() && !this.viewState.notifyPaired) {
+          Button('刷新连接码', { type: ButtonType.Normal })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontSize(BUTTON_PRIMARY)
+            .fontWeight(WEIGHT_MEDIUM)
+            .height(BUTTON_PRIMARY_HEIGHT)
+            .borderRadius(BUTTON_PRIMARY_RADIUS)
+            .padding(PRIMARY_INSETS)
+            .backgroundColor(this.palette().bgCard)
+            .fontColor(ProxyUiColors.primary(this.isDark))
+            .width('100%')
+            .enabled(!this.busy)
+            .onClick(() => { this.createNotifyPairing(); })
+        }
+        if (this.notifyPromptValid()) {
+          Button('复制当前提示词', { type: ButtonType.Normal })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontSize(BUTTON_PRIMARY)
+            .fontWeight(WEIGHT_MEDIUM)
+            .height(BUTTON_PRIMARY_HEIGHT)
+            .borderRadius(BUTTON_PRIMARY_RADIUS)
+            .padding(PRIMARY_INSETS)
+            .backgroundColor(this.palette().bgCard)
+            .fontColor(ProxyUiColors.primary(this.isDark))
+            .width('100%')
+            .enabled(!this.busy)
+            .onClick(() => { this.copyNotifyPrompt(); })
+        }
+        if (this.viewState.notifyRegistered) {
+          Row() {
+            Text('允许通知')
+              .fontSize(TITLE_ROW)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(this.palette().textPrimary)
+              .layoutWeight(1)
+            Toggle({ type: ToggleType.Switch, isOn: this.viewState.notifyEnabled })
+              .enabled(!this.busy)
+              .onChange((enabled: boolean): void =>
+                this.changeNotifyPreferences(enabled, this.viewState.notifyShowBody))
+          }
+          .width('100%')
+          Row() {
+            Text('通知显示正文')
+              .fontSize(TITLE_ROW)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(this.palette().textPrimary)
+              .layoutWeight(1)
+            Toggle({ type: ToggleType.Switch, isOn: this.viewState.notifyShowBody })
+              .enabled(!this.busy)
+              .onChange((showBody: boolean): void =>
+                this.changeNotifyPreferences(this.viewState.notifyEnabled, showBody))
+          }
+          .width('100%')
+          if (this.viewState.notifyPaired) {
+            Button('解绑', { type: ButtonType.Normal })
+              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+              .fontSize(BUTTON_PRIMARY)
+              .fontWeight(WEIGHT_MEDIUM)
+              .height(BUTTON_PRIMARY_HEIGHT)
+              .borderRadius(BUTTON_PRIMARY_RADIUS)
+              .padding(PRIMARY_INSETS)
+              .width('100%')
+              .backgroundColor(this.palette().bgElevated)
+              .fontColor(this.palette().danger)
+              .enabled(!this.busy)
+              .onClick(() => { this.revokeNotifyPairing(); })
+          }
+        }
+      } else {
+        Text(this.viewState.supported ? '推送网关尚未配置。' : '请在支持华为 Push Kit 的手机上开通。')
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
+          .fontColor(this.palette().textSecondary)
+      }
+    }
+    .alignItems(HorizontalAlign.Start)
+    .width('100%')
+    .padding(CARD_PADDING)
+    .borderRadius(CONTROL_RADIUS)
+    .backgroundColor(this.palette().bgElevated)
+  }
+
+  @Builder
+  private pushDetails() {
+    Column({ space: CARD_GAP }) {
+      Text('把 Muse 连接到这台手机后，重要提醒会通过华为 Push Kit 送达。')
+        .fontSize(CAPTION)
+        .fontWeight(WEIGHT_REGULAR)
+        .fontColor(this.palette().textSecondary)
+      this.notifyCard()
       if (this.viewState.registered) {
         Row() {
           Text(this.viewState.sdkReady ? 'Muse 云端接收已连接' :

@@ -68,7 +68,13 @@ class NotifyStore:
     def device_status(self, installation, credential):
         with self.store.transaction() as db:
             row = db.execute(
-                """SELECT enabled, show_body, created_at, token_updated_at, last_active_at
+                """SELECT enabled, show_body, created_at, token_updated_at, last_active_at,
+                          EXISTS (SELECT 1 FROM notify_device_keys k
+                                  WHERE k.installation_id = notify_devices.installation_id
+                                  AND k.revoked_at IS NULL) AS paired,
+                          (SELECT MAX(created_at) FROM notify_log l
+                           WHERE l.installation_id = notify_devices.installation_id
+                           AND l.result_code = 'sent') AS last_notification_at
                    FROM notify_devices WHERE installation_id = ? AND credential_hash = ?""",
                 (installation, digest(credential)),
             ).fetchone()
@@ -76,8 +82,10 @@ class NotifyStore:
             return None
         return {
             "registered": True,
+            "paired": bool(row["paired"]),
             "enabled": bool(row["enabled"]),
             "showBody": bool(row["show_body"]),
+            "lastNotificationAt": int(row["last_notification_at"] or 0),
             "createdAt": row["created_at"],
             "tokenUpdatedAt": row["token_updated_at"],
             "lastActiveAt": row["last_active_at"],

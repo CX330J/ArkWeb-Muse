@@ -23,15 +23,11 @@ import { initializeDevicePushToken, releaseDevicePushTokenContext,
   saveDevicePushToken } from '../core/notifications/PushTokenStore';
 import { PushTokenFrameCallback, shouldStartPushTokenRequest } from '../core/notifications/PushTokenPolicy';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
-import { onPersonalBackground, onPersonalForeground, refreshPersonalPush } from '../core/notifications/PersonalPush';
-import { isPersonalTap, openPersonalTap } from '../core/notifications/PersonalRoute';
-import { PERSONAL_PUSH_MODE } from '../core/constants/AppConfig';
 import { CoreServices } from '../core/CoreServices';
 import { AppCoordinator } from '../app/AppCoordinator';
 import { appLogger } from '../core/logging/SafeLogger';
 import { extractStrictMuseHttpsUrl } from '../core/constants/AppConfig';
 import { getCloudPushDeliveryId } from '../core/notifications/CloudPushService';
-import { DIRECT_PUSH_ACTION, validDirectPushRoute } from '../core/notifications/DirectPushPolicy';
 import {
   INSET_TOP_VP,
   INSET_BOTTOM_VP,
@@ -215,10 +211,6 @@ export default class EntryAbility extends UIAbility {
     saveDevicePushToken(this.context, token).catch((): void => {
       appLogger.warn(TAG, 'Push Kit token refresh could not be stored');
     });
-    if (PERSONAL_PUSH_MODE) {
-      refreshPersonalPush(this.context, false, token);
-      return;
-    }
     AppCoordinator.acquireShared().refreshCloudPush(true);
   };
 
@@ -390,7 +382,6 @@ export default class EntryAbility extends UIAbility {
   onForeground(): void {
     this.abilityVisible = true;
     this.cancelBackgroundTailDelay();
-    if (PERSONAL_PUSH_MODE) { onPersonalForeground(this.context); }
     if (this.mainWindow !== null && this.publishedImeHeightVp > 0) {
       // The IME may have disappeared while this window had no focus.
       this.reconcileImeHeight(this.mainWindow, false);
@@ -403,7 +394,6 @@ export default class EntryAbility extends UIAbility {
 
   onBackground(): void {
     if (!this.abilityVisible) { return; }
-    if (PERSONAL_PUSH_MODE) { onPersonalBackground(); }
     // The process may still be alive with the WebSocket running; the page
     // uses this flag to decide whether a new event deserves a notification.
     const coordinator: AppCoordinator = AppCoordinator.acquireShared();
@@ -609,15 +599,6 @@ export default class EntryAbility extends UIAbility {
    * for account switching.
    */
   private registerNotificationWant(want: Want, cold: boolean = false): boolean {
-    if (PERSONAL_PUSH_MODE && isPersonalTap(want.uri ?? '')) {
-      const coordinator: AppCoordinator = AppCoordinator.acquireShared();
-      const sequence: number = coordinator.beginNotificationTap();
-      openPersonalTap(this.context, want.uri ?? '', cold,
-        (): boolean => coordinator.isCurrentNotificationTap(sequence), (route: string): void => {
-        coordinator.queueNotificationRoute(route, false, sequence);
-      });
-      return true;
-    }
     const cloudDelivery: string = getCloudPushDeliveryId(want.uri ?? '');
     if (cloudDelivery.length > 0) {
       AppCoordinator.acquireShared().queueCloudDelivery(cloudDelivery);
@@ -628,7 +609,7 @@ export default class EntryAbility extends UIAbility {
       parameters['muse.action'] !== undefined;
     const route: string = this.extractNotificationRoute(want);
     if (route.length === 0) {
-      // A malformed direct-push Want is consumed and dropped. Letting it fall
+      // A malformed notification Want is consumed and dropped. Letting it fall
       // through to the generic URI handler could open an unrelated deep link.
       return hasNotificationAction;
     }
@@ -666,21 +647,12 @@ export default class EntryAbility extends UIAbility {
       notificationId: this.readWantNumber(parameters, 'muse.notificationId', MAX_WANT_NUMBER),
       action: this.readWantString(parameters, 'muse.action')
     };
-    if (route.action === DIRECT_PUSH_ACTION) {
-      // A bad cloud target must never degrade into account switching alone.
-      const main: string = this.readWantString(parameters, 'muse.mainConversation');
-      route.url = rawUrl;
-      if (this.readWantString(parameters, 'muse.serviceId') !== 'muse' ||
-        (main !== 'true' && main !== 'false') || !validDirectPushRoute(route)) { return ''; }
-    }
     // Preserve the WantAgent's monotonic nonce so two taps targeting the same
     // muse.ai URL still serialize differently (onNewWant's dedupe guard) and
     // the exact tap identity survives to the coordinator. P2-8: the nonce is
     // a Date.now()-scale value and MUST use the 53-bit ceiling — the shared
     // 32-bit clamp truncated every nonce to 2147483647.
     const nonce: number = this.readWantNumber(parameters, 'muse.nonce', MAX_WANT_NONCE);
-    if (route.action === DIRECT_PUSH_ACTION &&
-      (nonce === 0 || nonce.toString() !== this.readWantString(parameters, 'muse.nonce'))) { return ''; }
     if (nonce > 0) {
       route.nonce = nonce;
     }

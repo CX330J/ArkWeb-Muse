@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-from huawei import DirectPushBodyTooLarge, HuaweiPush, PushFailure
+from huawei import HuaweiPush, NotificationBodyTooLarge, PushFailure
 from index import PushApi, TITLE_ONLY, console_handler
 from storage import PushStore, REPLY_TTL, LOCAL_RECEIPT_GRACE
 
@@ -259,29 +259,14 @@ class PushTests(unittest.TestCase):
         self.assertEqual(self.call("POST", self.open_path(self.push.calls[-1][2]), credential)[1]["state"], "active")
         self.assertEqual(self.store.due(self.now + 60), [])
 
-    def test_console_is_private_and_does_not_expose_token(self):
-        with patch.dict(os.environ, {"MUSE_PUSH_CONSOLE_PILOT": "enabled", "MUSE_PUSH_TEST_TOKEN": "T" * 112,
-                                     "HUAWEI_PUSH_SERVICE_ACCOUNT_JSON": "{}"}, clear=True):
-            with patch("index.huawei", return_value=self.push):
-                self.assertEqual(console_handler({"httpMethod": "POST", "command": "testPush"}, None),
-                                 {"error": "pilot_disabled"})
-                self.assertEqual(console_handler({"command": "testPush"}, None), {"accepted": True})
-                self.assertTrue(self.push.calls[-1][-1]["test"])
-                self.assertEqual(self.push.calls[-1][2], "")
-                self.assertEqual(console_handler({"command": "testNormalPush"}, None), {"accepted": True})
-                self.assertFalse(self.push.calls[-1][-1]["test"])
-
     def test_console_can_check_configuration_without_sending(self):
-        with patch.dict(os.environ, {"MUSE_PUSH_CONSOLE_PILOT": "enabled"}, clear=True):
-            expected = {"serviceAccount": "missing", "deviceToken": "missing", "readyToSend": False}
+        with patch.dict(os.environ, {}, clear=True):
+            expected = {"serviceAccount": "missing", "pushCategory": "missing", "readyToSend": False}
             self.assertEqual(console_handler({"command": "checkSetup"}, None), expected)
-            self.assertEqual(console_handler({"command": "testPush"}, None), {
-                "accepted": False, "error": "pilot_not_configured", **expected,
-            })
-            os.environ["HUAWEI_PUSH_SERVICE_ACCOUNT_JSON"] = "invalid json"
-            os.environ["MUSE_PUSH_TEST_TOKEN"] = "invalid token"
+            os.environ["HUAWEI_SERVICE_ACCOUNT_JSON"] = "invalid json"
+            os.environ["HUAWEI_PUSH_CATEGORY"] = "fixture"
             self.assertEqual(console_handler({"command": "checkSetup"}, None), {
-                "serviceAccount": "invalid", "deviceToken": "invalid", "readyToSend": False,
+                "serviceAccount": "invalid", "pushCategory": "configured", "readyToSend": False,
             })
             self.assertEqual(console_handler({"httpMethod": "POST", "command": "checkSetup"}, None),
                              {"error": "pilot_disabled"})
@@ -361,7 +346,7 @@ class HuaweiPayloadTests(unittest.TestCase):
             {"actionType": 1, "uri": "musearkweb://main"},
         )
         self.assertGreater(client.notification_size("标题", "🙂" * 1000, ""), 4096)
-        with self.assertRaises(DirectPushBodyTooLarge):
+        with self.assertRaises(NotificationBodyTooLarge):
             client.send_notification("fixture-token", "标题", "🙂" * 1000, "")
 
         unconfigured = HuaweiPush(account, opener=receive)

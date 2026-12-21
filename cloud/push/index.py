@@ -8,7 +8,6 @@ import hmac
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import time
 import unicodedata
@@ -105,25 +104,16 @@ def response(status, data):
 
 
 class PushApi:
-    def __init__(self, store, push, *, account_event_secret=None, sdk_enabled=False,
+    def __init__(self, store, push, *, account_event_secret=None,
                  notify_daily_limit=60, notify_minute_limit=5, pairing_ttl=600, clock=time.time):
         self.store = store
         self.push = push
         self.notify = NotifyStore(store)
         self.account_event_secret = account_event_secret
-        self.sdk_enabled = sdk_enabled
         self.notify_daily_limit = notify_daily_limit
         self.notify_minute_limit = notify_minute_limit
         self.pairing_ttl = pairing_ttl
-        self._sdk = None
         self.clock = clock
-
-    @property
-    def sdk(self):
-        if self._sdk is None:
-            from sdk_store import SdkStore
-            self._sdk = SdkStore(self.store)
-        return self._sdk
 
     def authorize(self, headers, installation=""):
         access = headers.get("authorization", "")
@@ -150,15 +140,11 @@ class PushApi:
     def status(self, binding):
         if binding is None:
             raise BadRequest(401, "invalid_credential")
-        sdk = self.sdk.status(binding["account_id"], int(self.clock())) if self.sdk_enabled else {
-            "sdkConfigured": False, "sdkState": "off", "sdkLastSeen": 0, "sdkReady": False,
-        }
         return {
             "state": binding["state"],
             "scope": binding["scope"],
-            "replyEnabled": (bool(self.account_event_secret) or sdk["sdkConfigured"]) and binding["scope"] == "account"
+            "replyEnabled": bool(self.account_event_secret) and binding["scope"] == "account"
             and binding["state"] == "active",
-            **sdk,
         }
 
     def route(self, event):
@@ -177,12 +163,6 @@ class PushApi:
         notify_route = self.route_notify(method, path, headers, event, now)
         if notify_route is not None:
             return notify_route
-
-        if path.endswith(("/sdk", "/conversations")):
-            from sdk_api import route_sdk
-            routed = route_sdk(self, event, headers, now)
-            if routed is not None:
-                return routed
 
         if method == "POST" and path == "/v1/push-pairings/claim":
             _, data = json_body(event)
@@ -579,8 +559,7 @@ class PushApi:
         if not job:
             return
         # Disabling the authorized event integration also pauses previously queued production work.
-        sdk_authorized = self.sdk_enabled and self.sdk.configured(job["account_id"])
-        if not job["is_test"] and not self.account_event_secret and not sdk_authorized:
+        if not job["is_test"] and not self.account_event_secret:
             self.store.finish(job_id, job, int(self.clock()))
             return
         try:
@@ -622,25 +601,29 @@ class PushApi:
 
 @lru_cache(maxsize=1)
 def huawei():
-    serialized = os.getenv("HUAWEI_SERVICE_ACCOUNT_JSON") or os.environ["HUAWEI_PUSH_SERVICE_ACCOUNT_JSON"]
+    serialized = os.environ["HUAWEI_SERVICE_ACCOUNT_JSON"]
     account = json.loads(serialized)
-    category = os.getenv("HUAWEI_PUSH_CATEGORY", os.getenv("HUAWEI_PUSH_APPROVED_CATEGORY", "")).strip()
+    category = os.getenv("HUAWEI_PUSH_CATEGORY", "").strip()
     return HuaweiPush(account, category)
 
 
 @lru_cache(maxsize=1)
-def api():
-    encoded = os.getenv("TOKEN_ENCRYPTION_KEY") or os.environ["MUSE_PUSH_DATA_KEY"]
+def database_store():
+    encoded = os.environ["TOKEN_ENCRYPTION_KEY"]
     data_key = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
-    dsn = os.getenv("DATABASE_URL") or os.environ["MUSE_PUSH_DATABASE_URL"]
-    store = PushStore(dsn, data_key)
+    return PushStore(os.environ["DATABASE_URL"], data_key)
+
+
+@lru_cache(maxsize=1)
+def api():
+    store = database_store()
     secret = None
-    if os.getenv("MUSE_PUSH_ACCOUNT_EVENTS") == "enabled":
-        secret = os.environ["MUSE_PUSH_EVENT_SIGNING_KEY"].encode()
+    secret_value = os.getenv("MUSE_PUSH_EVENT_SIGNING_KEY", "")
+    if len(secret_value) >= 32:
+        secret = bytes(secret_value, "utf-8")
         if len(secret) < 32 or not huawei().category:
             raise ValueError("account events require a trusted signer and an approved category")
     return PushApi(store, huawei(), account_event_secret=secret,
-                   sdk_enabled=os.getenv("MUSE_PUSH_SDK") == "enabled",
                    notify_daily_limit=int(os.getenv("NOTIFY_DAILY_LIMIT", "60")),
                    notify_minute_limit=int(os.getenv("NOTIFY_MINUTE_LIMIT", "5")),
                    pairing_ttl=int(os.getenv("PAIRING_CODE_TTL_SECONDS", "600")))
@@ -667,80 +650,32 @@ def worker_handler(event, context):
 
 def check_console_setup():
     credential = "missing"
-    if os.getenv("HUAWEI_SERVICE_ACCOUNT_JSON") or os.getenv("HUAWEI_PUSH_SERVICE_ACCOUNT_JSON"):
+    if os.getenv("HUAWEI_SERVICE_ACCOUNT_JSON"):
         try:
             huawei()
             credential = "configured"
         except (AttributeError, KeyError, TypeError, ValueError, UnsupportedAlgorithm):
             credential = "invalid"
-
-    token = os.getenv("MUSE_PUSH_TEST_TOKEN", "")
-    device = "missing" if not token else "configured" if TOKEN.fullmatch(token) else "invalid"
-    return {"serviceAccount": credential, "deviceToken": device,
-            "readyToSend": credential == "configured" and device == "configured"}
+    category = "configured" if os.getenv("HUAWEI_PUSH_CATEGORY", "").strip() else "missing"
+    return {"serviceAccount": credential, "pushCategory": category,
+            "readyToSend": credential == "configured" and category == "configured"}
 
 
 def console_handler(event, context):
-    """Private FunctionGraph function for own-device trials. Never attach an HTTP trigger."""
-    if os.getenv("MUSE_PUSH_CONSOLE_PILOT") != "enabled" or not isinstance(event, dict) or event.get("httpMethod"):
+    """Private FunctionGraph setup helper. Never attach an HTTP trigger."""
+    if not isinstance(event, dict) or event.get("httpMethod"):
         return {"error": "pilot_disabled"}
     command = event.get("command")
     if command == "checkSetup":
         return check_console_setup()
-    if command == "checkRuntime":
+    if command in ("initializeStorage", "checkService"):
         try:
-            from musegadget.link_client import LinkSession
-            from musegadget import muse_api, server_hosts
-            sdk_available = bool(LinkSession and muse_api and server_hosts)
-        except ImportError:
-            sdk_available = False
-        version = Path(__file__).with_name("MUSE_SDK_VERSION")
-        return {"protocolVersion": 2, "sdkAvailable": sdk_available,
-                "sdkRevision": version.read_text(encoding="utf-8").strip() if version.is_file() else "",
-                "entries": ["index.handler", "index.worker_handler", "index.console_handler", "sdk_receiver.handler"]}
-    if command in ("initializeStorage", "importSdkPairing", "issueSdkPairing", "checkService"):
-        return sdk_console(command)
-    if command in ("testPush", "testNormalPush"):
-        setup = check_console_setup()
-        if not setup["readyToSend"]:
-            return {"accepted": False, "error": "pilot_not_configured", **setup}
-        test_mode = command == "testPush"
-        try:
-            huawei().send(os.environ["MUSE_PUSH_TEST_TOKEN"], "", "",
-                          "ArkWeb-Muse 已连接华为 Push Kit。", test=test_mode)
-        except PushFailure as error:
-            return {"accepted": False, "error": str(error), "providerCode": error.provider_code}
-        return {"accepted": True}
-    if command == "issuePairing":
-        service = api()
-        account = text_field({"accountId": os.environ["MUSE_PUSH_PILOT_ACCOUNT"]}, "accountId", ID)
-        return {"code": service.store.issue_pairing(account, "test", int(service.clock()))}
+            store = database_store()
+            store.initialize()
+            NotifyStore(store).initialize()
+            return {"database": "ready", "initialized": command == "initializeStorage",
+                    **check_console_setup()}
+        except Exception as error:
+            LOG.error("Push setup failure: %s", type(error).__name__)
+            return {"error": "setup_incomplete", "operation": command}
     return {"error": "unknown_command"}
-
-
-def sdk_console(command):
-    """Private setup operations. Secrets come only from encrypted environment configuration."""
-    try:
-        service = api()
-        if command == "initializeStorage":
-            service.store.initialize()
-            service.sdk.initialize()
-            return {"initialized": True}
-        account = text_field({"accountId": os.environ.get("MUSE_PUSH_PILOT_ACCOUNT")}, "accountId", ID)
-        if command == "importSdkPairing":
-            if not service.sdk_enabled:
-                return {"error": "sdk_disabled"}
-            pairing = json.loads(os.environ["MUSE_PUSH_SDK_PAIRING_JSON"])
-            version = service.sdk.configure(account, pairing, os.getenv("MUSE_PUSH_SDK_TOKEN", ""),
-                                            int(service.clock()))
-            return {"configured": True, "version": version}
-        if command == "issueSdkPairing":
-            if not service.sdk_enabled or not service.sdk.configured(account):
-                return {"error": "sdk_pairing_required"}
-            return {"code": service.store.issue_pairing(account, "account", int(service.clock()))}
-        service.store.due(int(service.clock()), limit=1)
-        return {"database": "ready", "sdkEnabled": service.sdk_enabled,
-                **service.sdk.status(account, int(service.clock())), **check_console_setup()}
-    except Exception as error:
-        LOG.error("Push setup failure: %s", type(error).__name__)
-        return {"error": "setup_incomplete", "operation": command}
