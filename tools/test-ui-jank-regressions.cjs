@@ -9,9 +9,10 @@ function read(relativePath) {
 
 const index = read('pages/Index.ets');
 assert.match(index, /private hubDismissPending: boolean = false;/);
-assert.match(index, /if \(!this\.hubVisible && !this\.hubDismissPending\) \{ return SheetSize\.MEDIUM; \}/);
+assert.match(index, /private hubSheetSize\(\): SheetSize \| undefined \{[\s\S]*?if \(!this\.hubVisible \|\| this\.hubDismissPending\) \{ return undefined; \}/);
 assert.match(index, /private beginHubDismiss\(\): void \{[\s\S]*?this\.hubDismissPending = true;[\s\S]*?this\.hubVisible = false;/);
-assert.match(index, /onWillDismiss: \(action: DismissSheetAction\): void => \{[\s\S]*?this\.hubDismissPending = true;[\s\S]*?action\.dismiss\(\);[\s\S]*?this\.hubVisible = false;/);
+assert.match(index, /onWillDismiss: \(action: DismissSheetAction\): void => \{[\s\S]*?this\.hubDismissPending = true;[\s\S]*?action\.dismiss\(\);/);
+assert.doesNotMatch(index, /onWillDismiss: \(action: DismissSheetAction\): void => \{[\s\S]*?action\.dismiss\(\);\s*this\.hubVisible = false;/);
 assert.match(index, /onDisappear: \(\): void => \{[\s\S]*?this\.hubDismissPending = false;[\s\S]*?this\.restingHubSize = SheetSize\.MEDIUM;/);
 console.log('PASS Sheet dismissal keeps detent stable until onDisappear cleanup');
 

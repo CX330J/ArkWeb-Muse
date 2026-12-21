@@ -206,9 +206,9 @@ struct Index {
 
   private onDarkModeChanged(): void { setProxyUiDark(this.isDark); }
 
-  private hubSheetSize(): SheetSize {
-    if (!this.hubVisible && !this.hubDismissPending) { return SheetSize.MEDIUM; }
-    return this.hubKeyboardHeight > 0 && !this.fpVisible && !this.subVisible ? SheetSize.LARGE : this.restingHubSize;
+  private hubSheetSize(): SheetSize | undefined {
+    if (!this.hubVisible || this.hubDismissPending) { return undefined; }
+    return this.hubKeyboardHeight > 0 && !this.fpVisible && !this.subVisible ? SheetSize.LARGE : undefined;
   }
 
   private rememberHubSize(heightPx: number): void {
@@ -592,7 +592,6 @@ struct Index {
                 if (action.reason !== DismissReason.PRESS_BACK || !this.dismissCapsuleSettings()) {
                   this.hubDismissPending = true;
                   action.dismiss();
-                  this.hubVisible = false;
                 }
               },
             onAppear: (): void => { this.coordinator.onHubSurfaceAppeared(); },
