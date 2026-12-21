@@ -35,6 +35,8 @@ const smartFilter = read('ui/advanced/SmartFilterPanel.ets');
 const proxyTab = read('ui/proxy/ProxyTabView.ets');
 const hub = read('ui/hub/ControlHubSheet.ets');
 assert.match(scoreCard, /\.backgroundColor\(ProxyUiColors\.card\(this\.darkMode\)\)\s*\.clip\(true\)/);
+assert.match(scoreCard, /\.onClick\(\(\) => \{ this\.expanded = !this\.expanded; \}\)/);
+assert.doesNotMatch(scoreCard, /animateAt120Hz|animateDropdown/);
 assert.doesNotMatch(scoreCard, /if \(this\.expanded\) \{[\s\S]*?\.transition\(dropdownExpandTransition\(\)\)/);
 assert.match(advanced, /\.backgroundColor\(ProxyUiColors\.bg\(this\.darkMode\)\)\s*\.clip\(true\)/);
 assert.match(smartFilter, /if \(this\.preferencesExpanded\) \{[\s\S]*?\.backgroundColor\(ProxyUiColors\.card\(this\.darkMode\)\)\s*\.clip\(true\)/);

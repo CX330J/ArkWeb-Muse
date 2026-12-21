@@ -1,4 +1,3 @@
-import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
 import { AutoSelectScoreWeights } from '../../contracts/ProxyContracts';
 import {
   autoSelectWeightTotal,
@@ -12,7 +11,6 @@ import {
 import { DropdownIndicator, NumberFieldRow, ErrorBanner } from '../proxy/ProxyUiWidgets';
 import { PROXY_UI_DARK_KEY, ProxyUiColors, isProxyUiDark } from '../proxy/ProxyUiModels';
 import {
-  DROPDOWN_ANIM_MS, dropdownCurve,
   CARD_RADIUS,
   CARD_BORDER,
   CARD_PADDING,
@@ -39,26 +37,8 @@ export struct AutoSelectScoreCard {
   @State private inputError: string = '';
   private adoptedWeights: AutoSelectScoreWeights = defaultAutoSelectScoreWeights();
 
-  private disposed: boolean = false;
-  private lifecycleEpoch: number = 0;
-
   aboutToAppear(): void {
-    this.disposed = false;
     this.syncWeights();
-  }
-
-  aboutToDisappear(): void {
-    this.disposed = true;
-    this.lifecycleEpoch++;
-  }
-
-  private animateDropdown(update: () => void): void {
-    if (this.disposed) { return; }
-    const epoch: number = this.lifecycleEpoch;
-    animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS, dropdownCurve(), (): void => {
-      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
-      update();
-    });
   }
 
   private syncWeights(): void {
@@ -162,7 +142,7 @@ export struct AutoSelectScoreCard {
       }
       .width('100%')
       .height(40)
-      .onClick(() => this.animateDropdown((): void => { this.expanded = !this.expanded; }))
+      .onClick(() => { this.expanded = !this.expanded; })
       .accessibilityText('自动选优评分权重，' + (this.expanded ? '已展开，点击收起' : '已收起，点击展开'))
 
       if (this.expanded) {
