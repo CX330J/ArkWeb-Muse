@@ -192,7 +192,6 @@ const THEME_REPORT_TEMPLATE: string =
   'if(typeof media.addEventListener===\'function\'){media.addEventListener(\'change\',report);}' +
   'else if(typeof media.addListener===\'function\'){media.addListener(report);}' +
   'if(window.MutationObserver&&document.documentElement){new window.MutationObserver(report).observe(document.documentElement,{attributes:true,attributeFilter:[\'data-theme\'],subtree:true});}' +
-  'if(window.MutationObserver&&document.body){new window.MutationObserver(report).observe(document.body,{attributes:true,attributeFilter:[\'data-theme\'],subtree:true,childList:true});}' +
   'document.addEventListener(\'DOMContentLoaded\',report,{once:true});' +
   'window.addEventListener(\'load\',report,{once:true});' +
   'report();}catch(e){}})();';

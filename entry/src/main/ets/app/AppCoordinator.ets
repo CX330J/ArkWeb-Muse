@@ -1211,6 +1211,12 @@ export class AppCoordinator {
   /** Guards against stacking polls on a wedged local controller. */
   private trafficRefreshInFlight: boolean = false;
   private trafficRefreshGeneration: number = 0;
+  /**
+   * A visible hub may return while the previous controller request is still
+   * in flight. Remember that intent so completion can refresh immediately
+   * instead of waiting for the next cadence.
+   */
+  private trafficRefreshResumePending: boolean = false;
   /** True once Index.aboutToDisappear() tore this coordinator down. */
   private disposed: boolean = false;
 
@@ -7569,7 +7575,16 @@ export class AppCoordinator {
   }
 
   private startTrafficRefresh(): void {
-    if (this.disposed || this.trafficRefreshInFlight || this.trafficRefreshTimerId !== -1) {
+    if (this.disposed) {
+      return;
+    }
+    if (this.trafficRefreshInFlight) {
+      if (this.isAppForeground() && this.hubVisible) {
+        this.trafficRefreshResumePending = true;
+      }
+      return;
+    }
+    if (this.trafficRefreshTimerId !== -1) {
       return;
     }
     this.trafficRefreshTimerId = setTimeout((): void => {
@@ -7580,6 +7595,7 @@ export class AppCoordinator {
 
   private stopTrafficRefresh(): void {
     this.trafficRefreshGeneration++;
+    this.trafficRefreshResumePending = false;
     if (this.trafficRefreshTimerId !== -1) {
       clearTimeout(this.trafficRefreshTimerId);
       this.trafficRefreshTimerId = -1;
@@ -7620,6 +7636,14 @@ export class AppCoordinator {
         CoreServices.logger.warn(TAG, 'traffic refresh failed: ' + this.errText(err));
       }).finally((): void => {
         this.trafficRefreshInFlight = false;
+        if (this.trafficRefreshResumePending) {
+          this.trafficRefreshResumePending = false;
+          if (shouldPollLiveTraffic(this.disposed, this.isAppForeground(), this.hubVisible,
+            this.proxySnapshot.state)) {
+            this.refreshTrafficTick();
+            return;
+          }
+        }
         this.syncTrafficRefresh(this.proxySnapshot.state);
       });
   }
