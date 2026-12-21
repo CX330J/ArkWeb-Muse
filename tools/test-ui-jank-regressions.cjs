@@ -28,3 +28,16 @@ assert.equal((explorer.match(/\.onScrollStop\(\(\) => this\.onNodeListScrollStop
 assert.match(widgets, /sys\.symbol\.chevron_down[\s\S]*?\.width\(14\)[\s\S]*?\.height\(14\)/);
 assert.match(widgets, /\.constraintSize\(\{ minWidth: this\.label\.length > 0 \? 48 : 16 \}\)/);
 console.log('PASS node-list scroll updates stay in place and dropdown indicators keep a stable width');
+
+const scoreCard = read('ui/advanced/AutoSelectScoreCard.ets');
+const advanced = read('ui/advanced/AdvancedProxyTabView.ets');
+const smartFilter = read('ui/advanced/SmartFilterPanel.ets');
+const proxyTab = read('ui/proxy/ProxyTabView.ets');
+const hub = read('ui/hub/ControlHubSheet.ets');
+assert.match(scoreCard, /\.backgroundColor\(ProxyUiColors\.card\(this\.darkMode\)\)\s*\.clip\(true\)/);
+assert.doesNotMatch(scoreCard, /if \(this\.expanded\) \{[\s\S]*?\.transition\(dropdownExpandTransition\(\)\)/);
+assert.match(advanced, /\.backgroundColor\(ProxyUiColors\.bg\(this\.darkMode\)\)\s*\.clip\(true\)/);
+assert.match(smartFilter, /if \(this\.preferencesExpanded\) \{[\s\S]*?\.backgroundColor\(ProxyUiColors\.card\(this\.darkMode\)\)\s*\.clip\(true\)/);
+assert.match(proxyTab, /if \(this\.scheduleExpanded\) \{[\s\S]*?\.backgroundColor\(ProxyUiColors\.card\(this\.darkMode\)\)\s*\.clip\(true\)/);
+assert.equal((hub.match(/\.backgroundColor\(this\.palette\(\)\.bgPage\)\s*\.clip\(true\)/g) || []).length, 4);
+console.log('PASS tab and collapsible surfaces are opaque and clipped without crossfade bleed-through');

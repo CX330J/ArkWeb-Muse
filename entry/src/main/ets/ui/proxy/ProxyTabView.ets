@@ -44,7 +44,7 @@ import {
   UiWifiSsidRule
 } from './ProxyUiModels';
 import {
-  DROPDOWN_ANIM_MS, dropdownCurve, dropdownExpandTransition,
+  DROPDOWN_ANIM_MS, dropdownCurve,
   SPACE_XS,
   SPACE_SM,
   SPACE_MD,
@@ -847,8 +847,8 @@ export struct ProxyTabView {
         .padding({ top: SPACE_SM })
         .enabled(!this.autoScheduleSaving)
         .alignItems(HorizontalAlign.Start)
+        .backgroundColor(ProxyUiColors.card(this.darkMode))
         .clip(true)
-        .transition(dropdownExpandTransition())
       }
     }
     .width('100%')

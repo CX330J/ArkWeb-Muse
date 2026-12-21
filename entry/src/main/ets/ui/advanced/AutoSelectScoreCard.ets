@@ -12,7 +12,7 @@ import {
 import { DropdownIndicator, NumberFieldRow, ErrorBanner } from '../proxy/ProxyUiWidgets';
 import { PROXY_UI_DARK_KEY, ProxyUiColors, isProxyUiDark } from '../proxy/ProxyUiModels';
 import {
-  DROPDOWN_ANIM_MS, dropdownCurve, dropdownExpandTransition,
+  DROPDOWN_ANIM_MS, dropdownCurve,
   CARD_RADIUS,
   CARD_BORDER,
   CARD_PADDING,
@@ -207,8 +207,8 @@ export struct AutoSelectScoreCard {
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
+        .backgroundColor(ProxyUiColors.card(this.darkMode))
         .clip(true)
-        .transition(dropdownExpandTransition())
       }
     }
     .width('100%')

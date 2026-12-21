@@ -650,8 +650,8 @@ export struct SmartFilterPanel {
         .width('100%')
         .alignItems(HorizontalAlign.Start)
         .enabled(!this.saving)
+        .backgroundColor(ProxyUiColors.card(this.darkMode))
         .clip(true)
-        .transition(dropdownExpandTransition())
       }
     }
     .width('100%')

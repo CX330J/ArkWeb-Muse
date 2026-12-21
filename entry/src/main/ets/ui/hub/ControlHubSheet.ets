@@ -988,6 +988,8 @@ export struct ControlHubSheet {
         }
         .width('100%')
         .height('100%')
+        .backgroundColor(this.palette().bgPage)
+        .clip(true)
         .visibility(this.isTabBodyVisible(HubTab.ACCOUNTS) ? Visibility.Visible : Visibility.None)
         .hitTestBehavior(this.currentTab === HubTab.ACCOUNTS
           ? HitTestMode.Default : HitTestMode.None)
@@ -999,6 +1001,8 @@ export struct ControlHubSheet {
         }
         .width('100%')
         .height('100%')
+        .backgroundColor(this.palette().bgPage)
+        .clip(true)
         .visibility(this.isTabBodyVisible(HubTab.PROXY) ? Visibility.Visible : Visibility.None)
         .hitTestBehavior(this.currentTab === HubTab.PROXY
           ? HitTestMode.Default : HitTestMode.None)
@@ -1010,6 +1014,8 @@ export struct ControlHubSheet {
         }
         .width('100%')
         .height('100%')
+        .backgroundColor(this.palette().bgPage)
+        .clip(true)
         .visibility(this.isTabBodyVisible(HubTab.ADVANCED) ? Visibility.Visible : Visibility.None)
         .hitTestBehavior(this.currentTab === HubTab.ADVANCED
           ? HitTestMode.Default : HitTestMode.None)
@@ -1017,6 +1023,8 @@ export struct ControlHubSheet {
     }
     .width('100%')
     .height('100%')
+    .backgroundColor(this.palette().bgPage)
+    .clip(true)
     .alignContent(Alignment.TopStart)
   }
 
