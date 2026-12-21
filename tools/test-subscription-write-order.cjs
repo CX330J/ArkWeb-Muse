@@ -50,6 +50,71 @@ function subscriptions(...ids) {
   subs.activeId = ids[0];
   return subs;
 }
+test('all-enabled getPooledData reuses one merge for the enabled cache', async () => {
+  const subs = subscriptions('one', 'two');
+  await subs.init();
+  subs.dataCache.set('one', parsed('first'));
+  subs.dataCache.set('two', parsed('second'));
+  let loads = 0;
+  subs.loadCached = async id => { loads++; return subs.dataCache.get(id) || null; };
+
+  const pooled = await subs.getPooledData();
+  assert.equal(pooled.proxies.length, 2);
+  assert.equal(loads, 2, 'each source cache is read once, with no second enabled build');
+  assert.equal(subs.getPoolCacheStats().builds, 1);
+  const enabled = await subs.getEnabledPooledData();
+  assert.equal(enabled, pooled, 'the enabled cache is seeded from the all-provider result');
+  assert.equal(loads, 2);
+  assert.equal(subs.getPoolCacheStats().hits, 1);
+});
+test('mixed enabled state retains a filtered enabled-pool build', async () => {
+  const subs = subscriptions('one', 'two');
+  await subs.init();
+  subs.records[1].enabled = false;
+  subs.dataCache.set('one', parsed('first'));
+  subs.dataCache.set('two', parsed('second'));
+  let loads = 0;
+  subs.loadCached = async id => { loads++; return subs.dataCache.get(id) || null; };
+
+  const pooled = await subs.getPooledData();
+  assert.equal(pooled.proxies.length, 2);
+  assert.equal(loads, 3, 'all sources are loaded once, then only the enabled source');
+  const enabled = await subs.getEnabledPooledData();
+  assert.equal(enabled.proxies.length, 1);
+  assert.equal(enabled.proxies[0].name, 'first');
+  assert.equal(subs.getPoolCacheStats().builds, 1);
+  assert.equal(subs.getPoolCacheStats().hits, 1);
+});
+test('concurrent pool mutation retries before seeding an all-enabled cache', async () => {
+  const subs = subscriptions('one', 'two');
+  await subs.init();
+  subs.dataCache.set('one', parsed('old'));
+  subs.dataCache.set('two', parsed('second'));
+  const gate = deferred();
+  let waiting = true;
+  let loads = 0;
+  subs.loadCached = async id => {
+    loads++;
+    if (waiting) { await gate.promise; }
+    return subs.dataCache.get(id) || null;
+  };
+
+  const pending = subs.getPooledData();
+  await settle();
+  subs.dataCache.set('one', parsed('fresh'));
+  subs.invalidatePoolCache();
+  waiting = false;
+  gate.resolve();
+
+  const pooled = await pending;
+  assert.equal(loads, 4, 'the generation change retries the all-provider build once');
+  assert.equal(pooled.proxies.some(node => node.name === 'fresh'), true);
+  const enabled = await subs.getEnabledPooledData();
+  assert.equal(enabled, pooled);
+  assert.equal(enabled.proxies.some(node => node.name === 'fresh'), true);
+  assert.equal(subs.getPoolCacheStats().builds, 1);
+  assert.equal(subs.getPoolCacheStats().hits, 1);
+});
 test('an old batch slot cannot replace a newer manual result even if its worker starts later', async () => {
   const subs = subscriptions('a', 'b');
   await subs.init();

@@ -1024,10 +1024,27 @@ export class Subscriptions {
    * Returns null when no saved subscription has cached nodes.
    */
   async getPooledData(): Promise<ParsedSubscriptionData | null> {
-    const merged: ParsedSubscriptionData | null = await this.buildPooledData(false);
-    // Rebuild the chained-pool view from the caches just (re)loaded, so a
-    // refresh / activation can never leave getEnabledPooledData() stale.
-    await this.buildPooledData(true);
+    const completedGeneration: Array<number> = [-1];
+    const merged: ParsedSubscriptionData | null =
+      await this.buildPooledData(false, completedGeneration);
+    // When every provider is enabled, both views are identical. Reuse the
+    // successful all-pool merge instead of loading and cloning every node a
+    // second time. The generation stamp prevents a mutation queued between
+    // the build's completion and this continuation from seeding stale data.
+    if (this.records.every(isSubscriptionEnabled) && completedGeneration[0] === this.poolGeneration) {
+      const cacheKey: string = this.enabledPoolKey();
+      this.enabledPoolCache = merged;
+      this.enabledPoolCacheKey = cacheKey;
+      this.enabledPoolCacheValid = true;
+      this.enabledPoolBuildCount++;
+      this.assignPoolView(true,
+        merged !== null ? merged.proxies : [],
+        merged !== null ? merged.groups : []);
+    } else {
+      // Mixed enabled/disabled providers still need a separately filtered
+      // chained-pool merge. A failed/stale all-pool build also retries here.
+      await this.buildPooledData(true);
+    }
     return merged;
   }
 
@@ -1055,7 +1072,8 @@ export class Subscriptions {
    * and stay in deterministic merge order: Promise.all preserves the input
    * index order, so the active-first registry ordering is unchanged.
    */
-  private async buildPooledData(enabledOnly: boolean): Promise<ParsedSubscriptionData | null> {
+  private async buildPooledData(enabledOnly: boolean,
+    completedGeneration: Array<number> | null = null): Promise<ParsedSubscriptionData | null> {
     await this.init();
     // A mutation that lands while the per-subscription cache loads below are
     // in flight would make this snapshot stale. Publishing it would let a
@@ -1069,6 +1087,9 @@ export class Subscriptions {
       if (enabledOnly && this.enabledPoolCacheValid && this.enabledPoolCacheKey === cacheKey) {
         this.enabledPoolHitCount++;
         const cached: ParsedSubscriptionData | null = this.enabledPoolCache;
+        if (completedGeneration !== null) {
+          completedGeneration[0] = generation;
+        }
         this.assignPoolView(true,
           cached !== null ? cached.proxies : [],
           cached !== null ? cached.groups : []);
@@ -1111,6 +1132,9 @@ export class Subscriptions {
         if (attempt >= 2) { return null; }
         attempt++;
         continue;
+      }
+      if (completedGeneration !== null) {
+        completedGeneration[0] = generation;
       }
       if (enabledOnly) {
         this.enabledPoolBuildCount++;

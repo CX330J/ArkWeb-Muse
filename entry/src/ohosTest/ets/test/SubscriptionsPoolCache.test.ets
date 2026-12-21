@@ -123,7 +123,7 @@ export default function subscriptionsPoolCacheTest() {
       expect(idB.length > 0).assertTrue();
 
       const baseline: PoolCacheStats = fixture.subs.getPoolCacheStats();
-      // Each add rebuilt the enabled pool exactly once.
+      // Each add seeded the enabled pool from its all-provider merge once.
       expect(baseline.builds).assertEqual(2);
       expect(baseline.hits).assertEqual(0);
 
@@ -160,6 +160,47 @@ export default function subscriptionsPoolCacheTest() {
       expect(restored !== null).assertTrue();
       expect(nodeNames(restored!.proxies).indexOf('US 01')).assertLarger(-1);
       expect(fixture.subs.getPoolCacheStats().builds).assertEqual(afterToggle.builds + 1);
+    });
+
+    it('allEnabledPoolBuildSeedsEnabledCache', 0, async () => {
+      const fixture: CacheFixture = new CacheFixture();
+      await fixture.init();
+      const id: string = await fixture.add('US 01', 'us1.alpha.test', '机场A');
+      expect(id.length > 0).assertTrue();
+
+      const before: PoolCacheStats = fixture.subs.getPoolCacheStats();
+      const pooled: ParsedSubscriptionData | null = await fixture.subs.getPooledData();
+      expect(pooled !== null).assertTrue();
+      const afterPool: PoolCacheStats = fixture.subs.getPoolCacheStats();
+      expect(afterPool.builds).assertEqual(before.builds + 1);
+
+      // The all-provider result is the enabled result too; the subsequent
+      // call is a hit and does not compute another merged pool.
+      const enabled: ParsedSubscriptionData | null = await fixture.subs.getEnabledPooledData();
+      expect(enabled === pooled).assertTrue();
+      const afterEnabled: PoolCacheStats = fixture.subs.getPoolCacheStats();
+      expect(afterEnabled.builds).assertEqual(afterPool.builds);
+      expect(afterEnabled.hits).assertEqual(afterPool.hits + 1);
+    });
+
+    it('mixedEnabledPoolStillBuildsFilteredView', 0, async () => {
+      const fixture: CacheFixture = new CacheFixture();
+      await fixture.init();
+      const idA: string = await fixture.add('US 01', 'us1.alpha.test', '机场A');
+      const idB: string = await fixture.add('JP 01', 'jp2.beta.test', '机场B');
+      expect(idA.length > 0).assertTrue();
+      expect(idB.length > 0).assertTrue();
+      await fixture.subs.setSubscriptionEnabled(idA, false);
+
+      const before: PoolCacheStats = fixture.subs.getPoolCacheStats();
+      const pooled: ParsedSubscriptionData | null = await fixture.subs.getPooledData();
+      expect(pooled !== null).assertTrue();
+      expect(nodeNames(pooled!.proxies).length).assertEqual(2);
+      const enabled: ParsedSubscriptionData | null = await fixture.subs.getEnabledPooledData();
+      expect(enabled !== null).assertTrue();
+      expect(nodeNames(enabled!.proxies).indexOf('US 01')).assertEqual(-1);
+      expect(nodeNames(enabled!.proxies).indexOf('JP 01')).assertLarger(-1);
+      expect(fixture.subs.getPoolCacheStats().builds).assertEqual(before.builds + 1);
     });
 
     it('removeInvalidatesAndExcludesProvider', 0, async () => {
