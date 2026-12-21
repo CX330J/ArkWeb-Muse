@@ -14,6 +14,7 @@ import { AbilityConstant, AbilityStage } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { CoreServices } from '../core/CoreServices';
+import { AppCoordinator } from '../app/AppCoordinator';
 import { appLogger } from '../core/logging/SafeLogger';
 import { WEB_CONNECTION_TIMEOUT_S, WEB_SOCKET_IDLE_TIMEOUT_S } from '../core/constants/AppConfig';
 import { STAGE_STARTED_AT_MS } from '../core/constants/StorageKeys';
@@ -86,6 +87,11 @@ let webEngineInitialized: boolean = false;
 
 export default class MyAbilityStage extends AbilityStage {
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    // EntryAbility is not the only lifecycle owner that can receive this
+    // callback. Forward every level so the coordinator's policy can also
+    // release bounded UI caches at MODERATE pressure; duplicate delivery is
+    // safely coalesced by MemoryPressurePolicy's cooldown.
+    AppCoordinator.dispatchMemoryLevel(level);
     if (level !== AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW &&
       level !== AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL &&
       level !== AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW &&
