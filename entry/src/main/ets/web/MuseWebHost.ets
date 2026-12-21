@@ -695,6 +695,8 @@ export struct MuseWebHost {
 
   private controller: webview.WebviewController = new webview.WebviewController();
   private lastUserGestureMs: number = 0;
+  /** Deduplicates repeated native Down/Up bridge samples without state churn. */
+  private lastUserGestureKind: number = -1;
   private recoveryPolicy: RenderRecoveryPolicy = new RenderRecoveryPolicy();
   private anrPolicy: RenderAnrPolicy = new RenderAnrPolicy();
   private perfTracker: WebPerfTracker = new WebPerfTracker();
@@ -2112,10 +2114,12 @@ export struct MuseWebHost {
    * external-scheme authorization. ArkWeb owns scrolling and composition.
    */
   private onWebTouch(event: TouchEvent): void {
+    if (this.disposed) { return; }
     const kind: number = event.type;
-    if (kind === TOUCH_KIND_DOWN || kind === TOUCH_KIND_UP) {
-      this.lastUserGestureMs = Date.now();
-    }
+    if (kind !== TOUCH_KIND_DOWN && kind !== TOUCH_KIND_UP) { return; }
+    if (kind === this.lastUserGestureKind) { return; }
+    this.lastUserGestureKind = kind;
+    this.lastUserGestureMs = Date.now();
   }
 
   /**
@@ -2367,6 +2371,7 @@ export struct MuseWebHost {
       return true; // no context — refuse silently rather than leak out
     }
     this.lastUserGestureMs = 0;
+    this.lastUserGestureKind = -1;
     dispatchExternalScheme(context, decision);
     return true;
   }

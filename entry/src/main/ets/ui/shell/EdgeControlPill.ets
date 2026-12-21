@@ -549,6 +549,8 @@ export struct EdgeControlPill {
 
   private dragStartTopVp: number = 120;
   private dragStartSide: string = PILL_SIDE_RIGHT;
+  /** Width captured at drag start; avoids label measurement on every move. */
+  private dragWidthVp: number = PILL_WIDTH_VP;
   private autoCollapseTimer: number = -1;
   @StorageProp(PILL_FADE_KEY) @Watch('onPillFadeChanged') private fadeRaw: string = '';
   @State private pillOpacity: number = 1;
@@ -1091,6 +1093,7 @@ export struct EdgeControlPill {
           this.fabTopVp = this.displayTopVp;
           this.dragStartTopVp = this.fabTopVp;
           this.dragStartSide = this.dockSide;
+          this.dragWidthVp = this.capsuleWidthVp();
           if (this.dragDxVp !== 0) {
             this.dragDxVp = 0;
           }
@@ -1103,7 +1106,7 @@ export struct EdgeControlPill {
           if (this.displayTopVp !== nextDisplayTop) {
             this.displayTopVp = nextDisplayTop;
           }
-          const travel: number = Math.max(0, this.screenWidthVp - this.capsuleWidthVp());
+          const travel: number = Math.max(0, this.screenWidthVp - this.dragWidthVp);
           const nextDragDx: number = this.dragStartSide === PILL_SIDE_LEFT
             ? Math.max(0, Math.min(travel, event.offsetX)) : Math.min(0, Math.max(-travel, event.offsetX));
           if (this.dragDxVp !== nextDragDx) {

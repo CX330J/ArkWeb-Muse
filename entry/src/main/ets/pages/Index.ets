@@ -235,7 +235,7 @@ struct Index {
   private onHubVisibleChanged(): void {
     this.handoffToast.setVisible(this.pageVisible && !this.hubVisible);
     if (this.hubVisible) {
-      this.hubDismissPending = false;
+      if (this.hubDismissPending) { this.hubDismissPending = false; }
     } else if (!this.hubDismissPending) {
       this.restingHubSize = SheetSize.MEDIUM;
       if (this.hubKeyboardHeight !== 0) { this.hubKeyboardHeight = 0; }
@@ -316,7 +316,7 @@ struct Index {
   }
 
   private sendNav(command: WebNavCommand): void {
-    this.pendingNav = command;
+    if (this.pendingNav !== command) { this.pendingNav = command; }
     this.navTick = this.navTick + 1;
   }
 

@@ -39,6 +39,10 @@ require.extensions['.ets'] = (module, file) => {
 
 const worker = require(path.join(root, 'profiles/ProfileVaultJsonTask.ets'));
 const repository = read('profiles/ProfileRepository.ets');
+const index = read('pages/Index.ets');
+const pill = read('ui/shell/EdgeControlPill.ets');
+const host = read('web/MuseWebHost.ets');
+const coordinator = read('app/AppCoordinator.ets');
 
 const payload = {
   profileId: 'muse-large',
@@ -86,6 +90,20 @@ const small = { ...payload, storage: { ...payload.storage, localStorage: [] } };
     executedTasks++;
     return structuredClone(task.fn(...structuredClone(task.args)));
   };
+
+  assert.match(index, /if \(this\.pendingNav !== command\) \{ this\.pendingNav = command; \}/);
+  assert.match(index, /if \(this\.hubDismissPending\) \{ this\.hubDismissPending = false; \}/);
+  assert.match(pill, /private dragWidthVp: number = PILL_WIDTH_VP;/);
+  assert.match(pill, /this\.dragWidthVp = this\.capsuleWidthVp\(\);/);
+  assert.match(pill, /this\.screenWidthVp - this\.dragWidthVp/);
+  assert.match(host, /private lastUserGestureKind: number = -1;/);
+  assert.match(host, /private onWebTouch\(event: TouchEvent\): void \{\s*if \(this\.disposed\) \{ return; \}/);
+  assert.match(host, /if \(kind !== TOUCH_KIND_DOWN && kind !== TOUCH_KIND_UP\) \{ return; \}/);
+  assert.match(host, /if \(kind === this\.lastUserGestureKind\) \{ return; \}/);
+  assert.doesNotMatch(host, /\.onScroll\(/);
+  assert.match(coordinator, /const CLOUD_PUSH_WARMUP_DELAY_MS: number = 500;/);
+  assert.match(coordinator, /\}, CLOUD_PUSH_WARMUP_DELAY_MS\);/);
+  assert.match(coordinator, /private cancelCloudPushWarmup\(\): void \{[\s\S]*?clearTimeout\(this\.cloudPushWarmupTimerId\)/);
 
   console.log('Wave 5 Muse: TaskPool vault JSON checks passed.');
 })().catch(error => {

@@ -320,6 +320,7 @@ const NOTIFICATION_ROUTE_RETRY_DELAYS_MS: Array<number> = [16, 64, 128, 256, 512
 const PUSH_RECEIVER_PROBE_TIMEOUT_MS: number = 4000;
 const CLOUD_LINK_MAX_ATTEMPTS: number = 3;
 const CLOUD_LINK_RETRY_DELAY_MS: number = 3000;
+const CLOUD_PUSH_WARMUP_DELAY_MS: number = 500;
 /** Download UI emitter ids (owned by WebDownloadService; string constants). */
 const DOWNLOAD_PROGRESS_EVENT: string = 'webDownloadProgress';
 const DOWNLOAD_STATE_EVENT: string = 'webDownloadState';
@@ -7783,7 +7784,7 @@ export class AppCoordinator {
       this.cloudPushWarmupDone = true;
       this.refreshCloudPush(true);
       this.pollLocalPushReceiver();
-    }, 500);
+    }, CLOUD_PUSH_WARMUP_DELAY_MS);
   }
 
   private cancelCloudPushWarmup(): void {
