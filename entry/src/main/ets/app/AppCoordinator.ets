@@ -170,6 +170,7 @@ import {
   HopProbeContext,
   ProxyManagerImpl,
   ManualProbeScan,
+  ChainInjectionTiming,
   resolveFrontNodeForCandidate,
   shouldAutoPrewarmDirectStandby,
   shouldContinueDirectPrewarm
@@ -1931,8 +1932,8 @@ export class AppCoordinator {
     this.proxyManager.setSwitchObserver?.((_reason: string, _manual: boolean): void => {
       this.refreshWebAfterProxySwitch();
     });
-    this.proxyManager.setChainInjectionBuilder((): Promise<ChainConfigInjection | null> =>
-      this.buildChainInjection());
+    this.proxyManager.setChainInjectionBuilder((timing: ChainInjectionTiming): Promise<ChainConfigInjection | null> =>
+      this.buildChainInjection(timing));
     let coreLoadStarted: boolean = shouldPreloadProxyCore(settings.getCached(), false);
     let coreReady: Promise<void> = coreLoadStarted
       ? this.beginStartupCoreLoad() : Promise.resolve();
@@ -3101,14 +3102,15 @@ export class AppCoordinator {
    * persisted chain + filter config, in-memory HUKS decryption of the landing
    * secret (never logged), static filtering/enrichment, then ChainBuilder.
    */
-  private async buildChainInjection(): Promise<ChainConfigInjection | null> {
+  private async buildChainInjection(timing: ChainInjectionTiming): Promise<ChainConfigInjection | null> {
     const settings: ProxySettingsStore | null = this.settings;
     if (settings === null) {
       return null;
     }
-    await settings.loadAll();
     // Work on a defensive copy: the landing username is normalized for the
-    // kernel WITHOUT mutating the cached settings object.
+    // kernel WITHOUT mutating the cached settings object. buildActiveConfig()
+    // already loaded this cache for the same build, so no async settings read
+    // belongs on the chained cold-start path here.
     const chain: ChainAdvancedConfig = this.cloneChainConfig(settings.getCached().chainAdvanced);
     chain.landing.username = normalizeLandingUsername(chain.landing.username);
     // P0-PROXY-2: fail closed unless the chain AND the landing endpoint are
@@ -3135,6 +3137,7 @@ export class AppCoordinator {
       ? landing.uuidOrSecretEncrypted : landing.passwordEncrypted;
     let secret: string = '';
     if (cipher.length > 0) {
+      const huksStartedAt: number = Date.now();
       try {
         secret = await CoreServices.vault.decryptString(cipher);
       } catch (err) {
@@ -3142,6 +3145,8 @@ export class AppCoordinator {
         CoreServices.logger.warn(TAG,
           'landing secret decrypt failed; refusing to boot the chain');
         return null;
+      } finally {
+        timing.huksMs = Date.now() - huksStartedAt;
       }
     }
     if (secretRequired && secret.length === 0) {
@@ -3149,6 +3154,7 @@ export class AppCoordinator {
         'landing secret missing for protocol ' + landing.protocol.toString());
       return null;
     }
+    const composeStartedAt: number = Date.now();
     const filter: NodeFilterConfig = this.filterConfig;
     // The requested number of usable routes is a lower bound on the
     // automatic candidate pool. An explicit single transit stays pinned.
@@ -3199,6 +3205,7 @@ export class AppCoordinator {
     const output: ChainBuildOutput = buildChainedPool(staticReport.kept, chain, secret,
       healthScores, degradedHosts, this.proxySnapshot.activeNode, preferredNodeName,
       undefined, this.proxyManager.historicalProbeCosts(ProxyMode.CHAINED));
+    timing.composeMs = Date.now() - composeStartedAt;
     // P0-PROXY-2: structural chain errors fail closed (ProxyManager must never
     // boot a partially valid chain pool).
     const fatalErrors: Array<string> = [];

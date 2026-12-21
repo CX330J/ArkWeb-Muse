@@ -62,6 +62,8 @@ function sampleBootTiming(): BootTimingSample {
     slot0: true,
     cfgInputsMs: 61,
     cfgChainMs: 22,
+    cfgHuksMs: 7,
+    cfgComposeMs: 12,
     cfgYamlMs: 8,
     cfgWriteMs: 3,
     fastGateOpenMs: 123
@@ -118,6 +120,8 @@ export default function proxyAsyncCoreLoadTest() {
       expect(line.indexOf('probeWall=2100ms') >= 0).assertTrue();
       expect(line.indexOf('cfgInputs=61ms') >= 0).assertTrue();
       expect(line.indexOf('cfgChain=22ms') >= 0).assertTrue();
+      expect(line.indexOf('cfgHuks=7ms') >= 0).assertTrue();
+      expect(line.indexOf('cfgCompose=12ms') >= 0).assertTrue();
       expect(line.indexOf('cfgYaml=8ms') >= 0).assertTrue();
       expect(line.indexOf('cfgWrite=3ms') >= 0).assertTrue();
       expect(line.indexOf('fastGateOpen=123ms') >= 0).assertTrue();
@@ -147,6 +151,8 @@ export default function proxyAsyncCoreLoadTest() {
       const timing: ConfigBuildTiming = emptyConfigBuildTiming();
       expect(timing.inputsMs).assertEqual(0);
       expect(timing.chainMs).assertEqual(0);
+      expect(timing.huksMs).assertEqual(0);
+      expect(timing.composeMs).assertEqual(0);
       expect(timing.yamlMs).assertEqual(0);
       expect(timing.writeMs).assertEqual(0);
     });

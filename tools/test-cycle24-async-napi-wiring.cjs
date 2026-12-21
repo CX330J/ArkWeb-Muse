@@ -102,7 +102,7 @@ function manager() {
   page.ensureCoreLoadedAsync = async () => ({ ok: true });
   page.buildActiveConfig = async () => ({
     ok: true, configPath: 'old', exitGroup: 'exit', mixedPort: 7890, controllerPort: 9090,
-    timing: { inputsMs: 1, chainMs: 1, yamlMs: 1, writeMs: 1 }
+    timing: { inputsMs: 1, chainMs: 1, huksMs: 0, composeMs: 0, yamlMs: 1, writeMs: 1 }
   });
   page.applyWebProxy = async () => {};
   return page;

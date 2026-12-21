@@ -56,7 +56,7 @@ Object.assign(fileIo, {
   async unlink(key) { return operation(() => { disk.delete(key); }); }
 });
 
-const { writeActiveConfigFileAtomically, removeActiveConfigFile } =
+const { writeActiveConfigFileAtomically, removeActiveConfigFile, formatBootTiming } =
   require(path.join(root, 'proxy/core/ProxyManager.ets'));
 
 async function run(name, body) {
@@ -65,6 +65,17 @@ async function run(name, body) {
 }
 
 (async () => {
+  await run('boot timing includes numeric HUKS, composition, and write phases', async () => {
+    const line = formatBootTiming({
+      configMs: 10, kernelMs: 20, readyMs: 30, applyJoinMs: 4, applyTotalMs: 40,
+      verifyMs: 50, probeWallMs: 60, fastGate: true, totalMs: 70, slot0: false,
+      cfgInputsMs: 8, cfgChainMs: 24, cfgHuksMs: 17, cfgComposeMs: 6,
+      cfgYamlMs: 5, cfgWriteMs: 3, fastGateOpenMs: 9
+    });
+    assert.match(line, /cfgChain=24ms cfgHuks=17ms cfgCompose=6ms cfgYaml=5ms cfgWrite=3ms/);
+    assert.doesNotMatch(line, /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+|https?:\/\//);
+  });
+
   await run('async config writes serialize across overlapping requests', async () => {
     await Promise.all([
       writeActiveConfigFileAtomically('/config/active.yaml', 'first'),

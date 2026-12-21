@@ -374,15 +374,24 @@ interface ChainedSelectionTarget {
  * split makes the remaining duplication visible in the boot log:
  *   - inputs: settings snapshot + subscription pool acquisition (a cache hit
  *     after the generation-validated enabled-pool cache),
- *   - chain:  the transit/landing chain injection builder (decrypt + YAML),
+ *   - chain:  the transit/landing injection callback wall time,
+ *   - huks / compose: callback decryption and synchronous filter/composition,
  *   - yaml:   ConfigBuilder.buildMihomoConfig(),
  *   - write:  open -> write -> close -> rename of the active config file.
  */
 export interface ConfigBuildTiming {
   inputsMs: number;
   chainMs: number;
+  huksMs: number;
+  composeMs: number;
   yamlMs: number;
   writeMs: number;
+}
+
+/** Numeric-only sub-phases reported by the chained injection provider. */
+export interface ChainInjectionTiming {
+  huksMs: number;
+  composeMs: number;
 }
 
 /** All-zero timing for a build that failed before a phase could run. */
@@ -390,6 +399,8 @@ export function emptyConfigBuildTiming(): ConfigBuildTiming {
   const timing: ConfigBuildTiming = {
     inputsMs: 0,
     chainMs: 0,
+    huksMs: 0,
+    composeMs: 0,
     yamlMs: 0,
     writeMs: 0
   };
@@ -415,6 +426,8 @@ export interface BootTimingSample {
   slot0: boolean;
   cfgInputsMs: number;
   cfgChainMs: number;
+  cfgHuksMs: number;
+  cfgComposeMs: number;
   cfgYamlMs: number;
   cfgWriteMs: number;
   /** Boot-relative timestamp of the fail-closed gate opening (-1 = never). */
@@ -438,6 +451,8 @@ export function formatBootTiming(sample: BootTimingSample): string {
     (sample.fastGate ? '1' : '0') + ' fastGateOpen=' +
     sample.fastGateOpenMs.toString() + 'ms cfgInputs=' +
     sample.cfgInputsMs.toString() + 'ms cfgChain=' + sample.cfgChainMs.toString() +
+    'ms cfgHuks=' + sample.cfgHuksMs.toString() + 'ms cfgCompose=' +
+    sample.cfgComposeMs.toString() +
     'ms cfgYaml=' + sample.cfgYamlMs.toString() + 'ms cfgWrite=' +
     sample.cfgWriteMs.toString() + 'ms total=' + sample.totalMs.toString() +
     'ms slot0=' + (sample.slot0 ? '1' : '0');
@@ -484,7 +499,7 @@ export interface HopProbeContext {
 }
 
 /** Optional chain-injection provider wired by Phase 1D/Phase 2 (no import cycle). */
-export type ChainInjectionBuilder = () => Promise<ChainConfigInjection | null>;
+export type ChainInjectionBuilder = (timing: ChainInjectionTiming) => Promise<ChainConfigInjection | null>;
 
 const TAG: string = 'ProxyManager';
 
@@ -6551,26 +6566,24 @@ export class ProxyManagerImpl implements IProxyManager {
     if (!candidate) { this.restoreValidatedPool(data.proxies, effectiveMode, poolSignature); }
     // Phase 1D chain injection (optional): resolve transit/landing YAML.
     //
-    // Iter 44C audit of the `cfgChain` sub-phase (176-337 ms in v16): the cost
-    // is the injected chain builder's HUKS/TEE decryption of the landing exit
-    // secret plus the pure ChainBuilder YAML composition. Every settings read
-    // inside that callback is already an O(1) memoized `loadAll()` cache hit
-    // (see ProxySettingsStore), and the builder runs exactly ONCE per config
-    // build — there is no redundant non-HUKS work to remove here. Caching the
-    // decrypted injection in memory would extend plaintext-secret lifetime for
-    // a marginal boot gain, so the HUKS path is deliberately left 100 %
-    // intact: decrypt once, use it for this YAML, then let it go.
+    // Iter 44C audit of `cfgChain`: split the one-shot provider into HUKS
+    // decryption and synchronous composition timings. The coordinator reads
+    // the already-loaded settings snapshot directly; caching decrypted chain
+    // material is forbidden because it would extend plaintext-secret lifetime.
     const chainStartedAt: number = Date.now();
+    const chainTiming: ChainInjectionTiming = { huksMs: 0, composeMs: 0 };
     let chain: ChainConfigInjection | null = null;
     if (this.chainInjectionBuilder !== null && effectiveMode === ProxyMode.CHAINED) {
       try {
-        chain = await this.chainInjectionBuilder();
+        chain = await this.chainInjectionBuilder(chainTiming);
       } catch (err) {
         this.logWarn('chain builder failed: ' + this.errText(err));
         chain = null;
       }
     }
     timing.chainMs = Date.now() - chainStartedAt;
+    timing.huksMs = chainTiming.huksMs;
+    timing.composeMs = chainTiming.composeMs;
     if (canceled()) { return fail('config build canceled'); }
     if (effectiveMode === ProxyMode.CHAINED && !isUsableChainInjection(chain)) {
       // FAIL CLOSED: never downgrade an enabled chained exit to plain 1-hop
@@ -6609,6 +6622,8 @@ export class ProxyManagerImpl implements IProxyManager {
     // Atomic replace: write the sibling .tmp file, close it, then rename over
     // the live config. A crash/freeze mid-write can therefore never leave a
     // truncated mihomo_active.yaml that the next start would parse.
+    // Candidate builds are compared by effective digest before any disk write;
+    // equal content therefore never replaces the known-good active YAML.
     if (!candidate) {
       const writeStartedAt: number = Date.now();
       try {
@@ -7077,6 +7092,8 @@ export class ProxyManagerImpl implements IProxyManager {
       slot0: this.lastBootSlot0Hit,
       cfgInputsMs: activeConfig.timing.inputsMs,
       cfgChainMs: activeConfig.timing.chainMs,
+      cfgHuksMs: activeConfig.timing.huksMs,
+      cfgComposeMs: activeConfig.timing.composeMs,
       cfgYamlMs: activeConfig.timing.yamlMs,
       cfgWriteMs: activeConfig.timing.writeMs,
       fastGateOpenMs: this.fastGateOpenAtMs
