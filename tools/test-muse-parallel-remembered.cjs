@@ -128,6 +128,22 @@ async function test(name, action) {
     assert.deepEqual(probes.map(row => row[0]).slice(0, 2), ['A', 'B']);
   });
 
+  await test('settled handoff ignores a stale active leaf and enters the parallel proof path', async () => {
+    Object.assign(environment, { netId: 1, bearer: 1, ssid: 'fixture-wifi' });
+    const { m } = await fixture({ A: 100, B: 45 }, 'A');
+    delete m.verifyAndSelectInitialExit;
+    Object.assign(environment, { netId: 2, bearer: 2, ssid: '' });
+    m.snapshot.networkTransitionPending = true;
+    m.snapshot.verifiedExitReady = false;
+    m.snapshot.activeNode = 'A';
+    m.rememberedVerifiedNetworkKey = 'wifi:fixture-wifi';
+    m.bootPlanCache = { targetGroup: 'fixture-group', candidates: ['A', 'B'] };
+    let handoffCalls = 0;
+    m.tryHandoffPlan = async () => { handoffCalls++; return true; };
+    assert.equal(await m.tryPipelinedRememberedBoot(m.lifecycleGeneration), true);
+    assert.equal(handoffCalls, 1, 'the stale active leaf cannot force a serial full-pool scan');
+  });
+
   await test('all failed race candidates keep the egress gate closed', async () => {
     Object.assign(environment, { netId: 1, bearer: 1, ssid: 'fixture-wifi' });
     const { m } = await fixture({ A: -1, B: -1 }, 'A');

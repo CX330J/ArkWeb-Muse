@@ -7337,11 +7337,9 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private async tryPipelinedRememberedBoot(generation: number): Promise<boolean> {
     const networkKey: string = NetworkWatcher.queryCurrentEnvironment().networkKey;
-    // A settled handoff may reuse the candidate name only. writeRoute still
-    // checks both selections around a fresh web request on the new network.
-    // An existing live route is handled by verifyAndSelectInitialExit.
-    if (this.snapshot.networkTransitionPending === true &&
-      (!this.networkObservationSettled || this.snapshot.activeNode.length > 0)) {
+    // A settled handoff may reuse the candidate name only. The active leaf can
+    // still name the old bearer here; writeRoute must freshly prove the route.
+    if (this.snapshot.networkTransitionPending === true && !this.networkObservationSettled) {
       return false;
     }
     // Reuse the plan `prepareStickyRuntime()` just built (zero duplicate
