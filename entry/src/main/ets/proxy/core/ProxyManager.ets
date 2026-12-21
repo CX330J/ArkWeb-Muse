@@ -6547,7 +6547,8 @@ export class ProxyManagerImpl implements IProxyManager {
       }
     }
     if (canceled()) { return fail('config build canceled'); }
-    if (!candidate) { this.restoreValidatedPool(data.proxies, effectiveMode); }
+    const poolSignature: string = computePoolSignature(data.proxies);
+    if (!candidate) { this.restoreValidatedPool(data.proxies, effectiveMode, poolSignature); }
     // Phase 1D chain injection (optional): resolve transit/landing YAML.
     //
     // Iter 44C audit of the `cfgChain` sub-phase (176-337 ms in v16): the cost
@@ -6626,15 +6627,14 @@ export class ProxyManagerImpl implements IProxyManager {
       effectiveMode === ProxyMode.CHAINED
       ? extractPreseededFallbackChains(chain.extraGroupsYaml, chain.primaryExitGroupName)
       : [];
-    const signature: string = computePoolSignature(data.proxies);
     const result: ActiveConfigResult = {
       ok: true,
       configPath: configPath,
       exitGroup: chain !== null ? chain.primaryExitGroupName : 'Muse · 出口',
       mixedPort: ports.mixedPort,
       controllerPort: ports.controllerPort,
-      signature: signature,
-      effectiveDigest: effectiveMode === ProxyMode.STANDARD ? computeEffectiveConfigDigest(yaml) : signature,
+      signature: poolSignature,
+      effectiveDigest: effectiveMode === ProxyMode.STANDARD ? computeEffectiveConfigDigest(yaml) : poolSignature,
       poolVersion: poolVersion,
       preseededFallbackChains: preseededFallbackChains,
       timing: timing
@@ -10005,11 +10005,13 @@ export class ProxyManagerImpl implements IProxyManager {
       this.effectiveProbeMode().toString() + '|' + this.poolTopologyFingerprint();
   }
 
-  private restoreValidatedPool(nodes: Array<ProxyNode>, targetMode: ProxyMode = this.mode): void {
+  private restoreValidatedPool(nodes: Array<ProxyNode>, targetMode: ProxyMode = this.mode,
+    poolSignature: string = ''): void {
     const network: string = this.getCurrentNetwork().networkKey;
     const mode: string = targetMode.toString();
     const topology: string = this.poolTopologyFingerprint();
-    const context: string = network + '|' + mode + '|' + topology + '|' + computePoolSignature(nodes);
+    const resolvedSignature: string = poolSignature.length > 0 ? poolSignature : computePoolSignature(nodes);
+    const context: string = network + '|' + mode + '|' + topology + '|' + resolvedSignature;
     if (this.poolRestoreContext === context && this.restoredPoolNames.size > 0) { return; }
     if (this.poolRestoreContext.length > 0 && this.poolRestoreContext !== context) {
       this.measuredDelays.clear();
