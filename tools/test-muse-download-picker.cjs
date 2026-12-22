@@ -20,7 +20,8 @@ function fixture() {
     writes = [], timers = new Map(), opened = [];
   let nextFd = 1, nextTimer = 1;
   const f = { gate: true, waiting: false, shortWrite: false, closeFails: false, failOpen: false,
-    page: 'https://muse.ai/chat/one', nativeRequests: [] };
+    page: 'https://muse.ai/chat/one', nativeRequests: [], runScript: null, statusCalls: 0,
+    writeGates: [], activeWriteGate: null, writeAttempts: 0, scriptCalls: [] };
   class Delegate {
     onBeforeDownload(fn) { this.before = fn; }
     onDownloadUpdated(fn) { this.update = fn; }
@@ -42,6 +43,12 @@ function fixture() {
     },
     async write(fd, buffer, options) {
       const h = handles.get(fd); assert.ok(h, 'never write through a closed descriptor');
+      f.writeAttempts++;
+      if (f.writeGates.length > 0) {
+        f.activeWriteGate = f.writeGates.shift();
+        await f.activeWriteGate.promise;
+        f.activeWriteGate = null;
+      }
       writes.push(options.length); if (f.shortWrite) return options.length - 1;
       const value = Buffer.from(buffer).subarray(0, options.length);
       files.set(h.path, Buffer.concat([files.get(h.path) || Buffer.alloc(0), value])); return value.length;
@@ -64,6 +71,11 @@ function fixture() {
     registerJavaScriptProxy(value, name, methods, asyncMethods, permission) {
       f.bridge = value; f.permission = JSON.parse(permission); assert.equal(name, 'museDownloadBridge');
     },
+    runJavaScript(script) {
+      f.scriptCalls.push(script);
+      if (f.runScript !== null) f.runScript(script);
+      return Promise.resolve('');
+    },
     deleteJavaScriptRegister() { f.unregistered = true; }, getUrl: () => f.page,
     startDownload(url) { f.nativeRequests.push(url); }
   };
@@ -80,6 +92,8 @@ function fixture() {
   f.context = { cacheDir: '/cache', async startAbility(want) { opened.push(want); } };
   const coordinator = api.createWebDownloadCoordinator(controller, f.context, message => notices.push(message));
   coordinator.attachToController();
+  const nativeStatus = f.bridge.status.bind(f.bridge);
+  f.bridge.status = id => { f.statusCalls++; return nativeStatus(id); };
   const item = (name, url = 'https://files.example/report.pdf') => ({
     starts: [], cancelled: 0, getUrl: () => url, getGuid: () => name,
     getMimeType: () => 'application/pdf', getSuggestedFileName: () => name, getPercentComplete: () => 51,
@@ -185,10 +199,13 @@ async function localTests() {
 }
 
 async function scriptTests() {
-  const f = fixture(), events = new Map(), fetches = [], bytes = Buffer.alloc(140023, 42);
+  const f = fixture(), events = new Map(), fetches = [], delays = [], bytes = Buffer.alloc(140023, 42);
+  f.writeGates = [deferred(), deferred(), deferred()];
   class Anchor {
-    constructor(href, name = '') { this.href = href; this.download = name; this.tagName = 'A'; }
-    hasAttribute(name) { return name === 'download' && this.download.length > 0; }
+    constructor(href, name = '', hasDownload = name.length > 0) {
+      this.href = href; this.download = name; this.hasDownload = hasDownload; this.tagName = 'A';
+    }
+    hasAttribute(name) { return name === 'download' && this.hasDownload; }
     click() { this.defaultClicks = (this.defaultClicks || 0) + 1; }
     closest() { return this; }
   }
@@ -199,23 +216,56 @@ async function scriptTests() {
   }
   let normalWindows = 0;
   const win = { museDownloadBridge: f.bridge, open() { normalWindows++; return 'popup'; } }; win.top = win;
-  vm.runInNewContext(f.api.WEB_DOWNLOAD_BRIDGE_JS, {
+  const realm = {
     window: win, location: { href: f.page }, HTMLAnchorElement: Anchor, FileReader: Reader,
     document: { addEventListener: (name, fn) => events.set(name, fn) },
     fetch(url) { fetches.push(url); assert.match(url, /^(blob:|data:)/);
       return Promise.resolve({ ok: true, blob: async () => new Blob([bytes], { type: 'application/pdf' }) }); },
-    setTimeout: fn => setTimeout(fn, 0)
-  });
+    setTimeout(fn, delay) { delays.push(delay); return setTimeout(fn, delay); }
+  };
+  const context = vm.createContext(realm);
+  vm.runInContext(f.api.WEB_DOWNLOAD_BRIDGE_JS, context);
+  f.runScript = script => vm.runInContext(script, context);
+  const previewAnchor = new Anchor('blob:https://muse.ai/preview');
+  previewAnchor.click();
+  assert.equal(previewAnchor.defaultClicks, 1, 'blob anchors without download intent keep native navigation');
+  assert.equal(fetches.length, 0);
   new Anchor('blob:https://muse.ai/revoked-after-click', 'output.pdf').click();
   assert.equal(fetches.length, 1, 'pin the blob before the caller can immediately revoke its object URL');
+  await flush();
+  assert.equal(f.statusCalls, 1, 'the picker wait checks once and then waits for a native event');
+  assert.deepEqual(delays, [], 'the bridge schedules no status-poll timers');
   f.choices[0].resolve(['content://docs/jsblob']);
-  for (let i = 0; i < 150 && !f.states().includes(2); i++) await new Promise(resolve => setTimeout(resolve, 2));
+  const waitUntil = async predicate => {
+    for (let i = 0; i < 500 && !predicate(); i++) {
+      vm.runInContext('void 0', context);
+      await new Promise(resolve => setTimeout(resolve, 2));
+    }
+    assert.ok(predicate(), 'expected native download state transition');
+  };
+  await waitUntil(() => f.writeAttempts === 1);
+  assert.equal(f.statusCalls, 2, 'the first chunk performs one acknowledgement check');
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal(f.statusCalls, 2, 'a slow native write does not trigger repeated status calls');
+  assert.ok(f.activeWriteGate); f.activeWriteGate.resolve();
+  await waitUntil(() => f.writeAttempts === 2);
+  assert.equal(f.statusCalls, 3);
+  assert.ok(f.activeWriteGate); f.activeWriteGate.resolve();
+  await waitUntil(() => f.writeAttempts === 3);
+  assert.equal(f.statusCalls, 4);
+  assert.ok(f.activeWriteGate); f.activeWriteGate.resolve();
+  await waitUntil(() => f.states().includes(2));
   assert.deepEqual(f.files.get('content://docs/jsblob'), bytes); assert.equal(f.writes.length, 3);
+  assert.equal(f.statusCalls, 5, 'each transfer phase performs at most one race-closing status check');
+  assert.deepEqual(delays, [], 'the complete chunked transfer remains event-driven');
   const anchor = new Anchor('https://files.example/archive.zip', 'archive.zip'); let prevented = false;
   events.get('click')({ target: anchor, preventDefault() { prevented = true; }, stopImmediatePropagation() {} });
   assert.equal(prevented, true); assert.equal(f.nativeRequests.at(-1), anchor.href);
   assert.equal(win.open('https://accounts.example/login'), 'popup'); assert.equal(normalWindows, 1);
-  win.open('data:application/pdf;base64,AAAA'); assert.equal(f.choices.length, 2);
+  assert.equal(win.open('data:application/pdf;base64,AAAA'), 'popup'); assert.equal(normalWindows, 2);
+  assert.equal(f.choices.length, 1, 'window.open of a data URL is not treated as a download');
+  new Anchor('data:application/pdf;base64,AAAA', 'inline.pdf').click();
+  assert.equal(f.choices.length, 2, 'explicit data downloads still use the native save flow');
   f.choices[1].resolve([]); await flush(); f.coordinator.detach();
   assert.ok(f.permission.javascriptProxyPermission.urlPermissionList.every(rule =>
     rule.scheme === 'https' && ['muse.ai', 'www.muse.ai', 'app.muse.ai'].includes(rule.host)));
@@ -225,7 +275,8 @@ async function scriptTests() {
   await nativeTests(); await localTests(); await scriptTests();
   const host = fs.readFileSync(path.join(root, 'web/MuseWebHost.ets'), 'utf8');
   const popup = fs.readFileSync(path.join(root, 'web/WebOAuthSheet.ets'), 'utf8');
-  assert.match(host, /\.onDownloadStart\(/); assert.match(host, /concat\(this\.downloadScripts\)/);
+  assert.match(host, /\.onDownloadStart\(/);
+  assert.match(host, /for \(let i: number = 0; i < this\.downloadScripts\.length; i\+\+\) \{\s*result\.push\(this\.downloadScripts\[i\]\)/);
   const rules = host.match(/private readonly downloadScripts[\s\S]*?scriptRules:\s*(\[[^\]]+\])/)[1];
   for (const rule of vm.runInNewContext(rules)) assert.equal(new URL(rule).origin, rule,
     'ArkWeb ScriptItem rules use origins, not URL path globs');

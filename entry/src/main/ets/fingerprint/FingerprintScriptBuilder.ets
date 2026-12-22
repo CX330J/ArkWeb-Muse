@@ -684,6 +684,8 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'var LOCALE_DT_DEFAULTS={year:"numeric",month:"numeric",day:"numeric",hour:"numeric",minute:"numeric",second:"numeric"};'
     + 'var LOCALE_DATE_DEFAULTS={year:"numeric",month:"numeric",day:"numeric"};'
     + 'var LOCALE_TIME_DEFAULTS={hour:"numeric",minute:"numeric",second:"numeric"};'
+    + 'function hasLocaleDateComponent(o){return o.weekday!==undefined||o.era!==undefined||o.year!==undefined||o.month!==undefined||o.day!==undefined||o.dateStyle!==undefined;}'
+    + 'function hasLocaleTimeComponent(o){return o.dayPeriod!==undefined||o.hour!==undefined||o.minute!==undefined||o.second!==undefined||o.fractionalSecondDigits!==undefined||o.timeStyle!==undefined;}'
     + 'Date.prototype.toLocaleString=function(l,o){'
     + 'var t=NativeGetTime.call(this);if(isNaN(t)){return "Invalid Date";}'
     + 'try{'
@@ -698,12 +700,12 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     // `09:05:07 AM` where V8 emits `9:05:07 AM` — a one-glance parity leak.
     + 'Date.prototype.toLocaleDateString=function(l,o){'
     + 'var t=NativeGetTime.call(this);if(isNaN(t)){return "Invalid Date";}'
-    + 'try{var opt=o?Object.assign({},o):LOCALE_DATE_DEFAULTS;if(o){opt.year=opt.year||"numeric";opt.month=opt.month||"numeric";opt.day=opt.day||"numeric";}'
+    + 'try{var opt=o?Object.assign({},o):LOCALE_DATE_DEFAULTS;if(o&&!hasLocaleDateComponent(opt)){opt.year="numeric";opt.month="numeric";opt.day="numeric";}'
     + 'return fmtFor(l,opt).fmt(this);}catch(_e){return usDateString(t);}};'
     + 'markNative(Date.prototype.toLocaleDateString);'
     + 'Date.prototype.toLocaleTimeString=function(l,o){'
     + 'var t=NativeGetTime.call(this);if(isNaN(t)){return "Invalid Date";}'
-    + 'try{var opt=o?Object.assign({},o):LOCALE_TIME_DEFAULTS;if(o){opt.hour=opt.hour||"numeric";opt.minute=opt.minute||"numeric";opt.second=opt.second||"numeric";}'
+    + 'try{var opt=o?Object.assign({},o):LOCALE_TIME_DEFAULTS;if(o&&!hasLocaleTimeComponent(opt)){opt.hour="numeric";opt.minute="numeric";opt.second="numeric";}'
     + 'return fmtFor(l,opt).fmt(this);}catch(_e){return usTimeString(t).split(" ")[0];}};'
     + 'markNative(Date.prototype.toLocaleTimeString);'
 
@@ -716,21 +718,32 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'try{'
     + 'var OrigDate=Date;'
     + 'var ISO_LOCAL_RE=/^(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.(\\d{1,3}))?)?$/;'
-    // P2-9: resolve the DST offset at the CANDIDATE instant, then re-derive
-    // ONCE. A single `off1 = tzOffsetFor(asUtc)` read the offset at the
-    // pre-shift UTC instant, which is wrong by 60 min for any wall-clock time
-    // that lands after a DST transition (the classic 4-hour-off error for a
-    // zone whose standard offset straddles the change). The second pass keeps
-    // the pre-transition `off1` for the non-existent spring-forward hour (the
-    // candidate does not exist, so no "correct" answer exists) and therefore
-    // never oscillates between two offsets.
+    // Resolve local wall times with compatible DST disambiguation: prefer the
+    // daylight candidate in an overlap and the standard candidate in a gap.
     + 'function localToUtcMs(asUtc){'
-    + 'var off1=tzOffsetFor(asUtc);'
-    + 'var cand=asUtc+off1*60000;'
-    + 'var off2=tzOffsetFor(cand);'
-    + 'if(off2!==off1){cand=asUtc+off2*60000;}'
-    + 'return cand;'
+    + 'if(!OBS_DST){return asUtc+TZ_OFF*60000;}'
+    + 'var standardOffset=TZ_OFF;var daylightOffset=TZ_OFF-60;'
+    + 'var standardCandidate=asUtc+standardOffset*60000;'
+    + 'var daylightCandidate=asUtc+daylightOffset*60000;'
+    + 'if(tzOffsetFor(daylightCandidate)===daylightOffset){return daylightCandidate;}'
+    + 'if(tzOffsetFor(standardCandidate)===standardOffset){return standardCandidate;}'
+    + 'return standardCandidate;'
     + '}'
+    + 'function patchDateSetter(name){'
+    + 'var nativeName=name==="setYear"?"setUTCFullYear":"setUTC"+name.substring(3);'
+    + 'var nativeSetter=OrigDate.prototype[nativeName];'
+    + 'Date.prototype[name]=function(){'
+    + 'var time=NativeGetTime.call(this);'
+    + 'var wall=new OrigDate(isNaN(time)&&name!=="setFullYear"&&name!=="setYear"?NaN:0);'
+    + 'if(!isNaN(time)){var p=dateParts(time);wall.setUTCFullYear(p.y,p.mo,p.dd);wall.setUTCHours(p.h,p.mi,p.s,p.ms);}'
+    + 'if(name==="setYear"){if(arguments.length===0){nativeSetter.call(wall);}else{var year=+arguments[0];if(year>=0&&year<=99){year+=1900;}nativeSetter.call(wall,year);}}'
+    + 'else{nativeSetter.apply(wall,arguments);}'
+    + 'var wallTime=NativeGetTime.call(wall);'
+    + 'return OrigDate.prototype.setTime.call(this,isNaN(wallTime)?NaN:localToUtcMs(wallTime));'
+    + '};markNative(Date.prototype[name]);'
+    + '}'
+    + 'var localSetterNames=["setMilliseconds","setSeconds","setMinutes","setHours","setDate","setMonth","setFullYear","setYear"];'
+    + 'for(var si=0;si<localSetterNames.length;si++){patchDateSetter(localSetterNames[si]);}'
     + 'function isoLocalToUtcMs(str){'
     + 'try{'
     + 'var m=ISO_LOCAL_RE.exec(str);'
@@ -1296,7 +1309,7 @@ function buildIframePropagationJs(): string {
     // EVERY virtualized Date member is copied — including the local-time
     // getters. A child iframe that only gets getTimezoneOffset/toString still
     // leaks the device wall clock through getHours()/getDate()/getFullYear().
-    + 'var dateNames=["getTimezoneOffset","getFullYear","getYear","getMonth","getDate","getDay","getHours","getMinutes","getSeconds","getMilliseconds","toDateString","toString","toTimeString","toLocaleString","toLocaleDateString","toLocaleTimeString"];'
+    + 'var dateNames=["getTimezoneOffset","getFullYear","getYear","getMonth","getDate","getDay","getHours","getMinutes","getSeconds","getMilliseconds","setMilliseconds","setSeconds","setMinutes","setHours","setDate","setMonth","setFullYear","setYear","toDateString","toString","toTimeString","toLocaleString","toLocaleDateString","toLocaleTimeString"];'
     + 'for(var di=0;di<dateNames.length;di++){try{win.Date.prototype[dateNames[di]]=Date.prototype[dateNames[di]];}catch(_e){}}'
     + '}'
     + '}catch(_e){}'
