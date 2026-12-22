@@ -66,6 +66,7 @@ import {
   ISSUE_DEPTH_3,
   ISSUE_DUPLICATE_NAME,
   ISSUE_PROTOCOL_GATE,
+  hasBlockScalarField,
   hasDialerProxy,
   passesProtocolGate,
   validateChainPool,
@@ -530,6 +531,9 @@ function collectEmittedProxyNames(pairs: Array<ChainPair>,
 
 /** The exact `name:` scalar ConfigBuilder will emit for a plain pool node. */
 function emittedPlainNameOf(node: ProxyNode): string {
+  if (hasBlockScalarField(node.lines, 'name')) {
+    return node.name;
+  }
   const fromLines: string = yamlScalar(node.lines, 'name');
   return fromLines.length > 0 ? fromLines : node.name;
 }
@@ -768,12 +772,27 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
       chainName = formatLandingChainName(airport, suffixed, landingRole);
       suffix++;
     }
+    if (transitName === chainName) {
+      issues.push({
+        code: ISSUE_DUPLICATE_NAME,
+        severity: 'error',
+        subject: transitName,
+        message: 'transit and landing chain names collide'
+      });
+      continue;
+    }
     usedRenderedNames.add(transitName);
     usedRenderedNames.add(chainName);
     // Exclude invalid front hops before they can consume a limited slot.
     // Keep the original pin path so an invalid pin never selects a substitute.
-    if (!fixed && (hasDialerProxy(node.lines) ||
-      (chainConfig.strictProtocolGate && !passesProtocolGate(node.lines)))) { continue; }
+    const lineType: string = yamlScalar(node.lines, 'type').trim().toLowerCase();
+    const nodeType: string = node.type.trim().toLowerCase();
+    const transitType: string = lineType.length > 0 ? lineType : nodeType;
+    const isDisallowedTransitType: boolean = hasBlockScalarField(node.lines, 'type') ||
+      transitType === 'direct' || transitType === 'relay';
+    const hasNestedDialer: boolean = hasDialerProxy(node.lines);
+    const failsProtocolGate: boolean = chainConfig.strictProtocolGate && !passesProtocolGate(node.lines);
+    if (isDisallowedTransitType || (!fixed && (hasNestedDialer || failsProtocolGate))) { continue; }
     // THREE-TIER POOL SCORE (iter31d): confirmed-alive keeps its real delay,
     // never-probed ranks in the middle, confirmed-dead/timed-out (`0`) sinks
     // behind every fresh spare so a 60-slot pool can refill itself.
