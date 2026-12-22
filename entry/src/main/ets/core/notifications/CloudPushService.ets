@@ -8,6 +8,7 @@ import { pushCommon, pushService } from '@kit.PushKit';
 import { CoreServices } from '../CoreServices';
 import { CLOUD_SERVICES_ENABLED } from '../constants/AppConfig';
 import { sanitizeNotificationTargetUrl } from './NotificationModels';
+import { NotifyPresencePatch, NotifyPresenceState } from './NotifyPresencePolicy';
 import { readDevicePushToken } from './PushTokenStore';
 import { PushConversationRoute, PushHandledReply, PushLocalClaimUpdate, PushPresenceUpdate,
   PUSH_LOCAL_CLAIM_TTL_SECONDS, PUSH_PRESENCE_TTL_SECONDS,
@@ -207,6 +208,7 @@ export class CloudPushService {
   private presenceProfile: string = '';
   private readonly processLeaseId: string = util.generateRandomUUID(true).replace(/-/g, '');
   private receiverReady: boolean = false;
+  private notifyPresenceState: NotifyPresenceState | null = null;
   private receipts: Array<PendingPushReceipt> = [];
   private lastTrackedRoute: string = '';
   private lastNotifyToken: string = '';
@@ -489,6 +491,41 @@ export class CloudPushService {
     }
   }
 
+  /**
+   * Publish the device-scoped foreground / local-receiver lease for cloud
+   * notify. Best effort: failures mark the policy unsynced for the next call
+   * and never reject into the UI lifecycle.
+   */
+  async syncNotifyPresence(foreground: boolean, localReady: boolean,
+    force: boolean = false): Promise<void> {
+    if (!this.isConfigured()) { return; }
+    try {
+      await this.serialize(async (): Promise<void> => {
+        const credential: string = await this.notifyInstallCredential(false);
+        if (credential.length === 0) { return; }
+        if (this.notifyPresenceState === null) {
+          this.notifyPresenceState = new NotifyPresenceState();
+        }
+        const state: NotifyPresenceState = this.notifyPresenceState;
+        if (force) { state.markUnsynced(); }
+        const patch: NotifyPresencePatch | null = state.next(foreground, localReady);
+        if (patch === null) { return; }
+        try {
+          await this.request('/v1/notify-devices/' + await this.notifyInstallationId(),
+            http.RequestMethod.PATCH, credential, JSON.stringify(patch));
+        } catch (err) {
+          state.markUnsynced();
+          CoreServices.logger.warn('CloudPush', 'notify presence sync deferred');
+        }
+      });
+    } catch (err) {
+      if (this.notifyPresenceState !== null) {
+        this.notifyPresenceState.markUnsynced();
+      }
+      CoreServices.logger.warn('CloudPush', 'notify presence sync deferred');
+    }
+  }
+
   async createNotifyPairing(context: common.UIAbilityContext,
     profileId: string = ''): Promise<CloudNotifyPairing> {
     if (!this.isConfigured()) { throw new Error('后台推送暂不可用'); }
@@ -524,6 +561,9 @@ export class CloudPushService {
       await this.request('/v1/device-keys/current', http.RequestMethod.DELETE, credential);
       this.notifyStatusCache = null;
       this.notifyStatusCachedAt = 0;
+      if (this.notifyPresenceState !== null) {
+        this.notifyPresenceState.reset();
+      }
       await this.clearNotifyPairedProfile();
     });
   }

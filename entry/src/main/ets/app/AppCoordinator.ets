@@ -1137,6 +1137,7 @@ export class AppCoordinator {
   private pushPresenceProbeInFlight: boolean = false;
   private pushPresenceRevision: number = 0;
   private localPushPresenceActive: boolean = false;
+  private notifyPresenceTimerId: number = -1;
   private pushReceiverWebReady: boolean = false;
   private downloadCoordinator: WebDownloadCoordinator | null = null;
   private controller: webview.WebviewController | null = null;
@@ -6538,6 +6539,31 @@ export class AppCoordinator {
   // notifications (Phase A)
   // --------------------------------------------------------------------------
 
+  private syncCloudNotifyPresence(force: boolean = false): void {
+    if (!this.ensureCloudPushConfigured(false) || !this.cloudPush.isConfigured()) { return; }
+    const foreground: boolean = this.isAppForeground();
+    const localReady: boolean = !foreground && this.localPushPresenceActive;
+    this.cloudPush.syncNotifyPresence(foreground, localReady, force).catch((): void => {
+      CoreServices.logger.warn(TAG, 'notify presence update deferred');
+    });
+  }
+
+  /** Device-scoped notify presence renews even without a legacy local-receiver binding. */
+  private startNotifyPresenceHeartbeat(): void {
+    if (this.notifyPresenceTimerId !== -1 || !this.ensureCloudPushConfigured(false) ||
+      !this.cloudPush.isConfigured() || !this.cloudPush.hasSavedNotifyCredential()) { return; }
+    this.notifyPresenceTimerId = setInterval((): void => {
+      this.syncCloudNotifyPresence();
+    }, PUSH_PRESENCE_INTERVAL_MS);
+  }
+
+  private stopNotifyPresenceHeartbeat(): void {
+    if (this.notifyPresenceTimerId !== -1) {
+      clearInterval(this.notifyPresenceTimerId);
+      this.notifyPresenceTimerId = -1;
+    }
+  }
+
   private stopLocalPushPresence(): void {
     this.pushPresenceRevision++;
     this.pushPresenceProbeInFlight = false;
@@ -6595,6 +6621,7 @@ export class AppCoordinator {
       }
       return;
     }
+    this.syncCloudNotifyPresence?.();
     if (!this.cloudPush.isConfigured() || !state.configured || !state.registered || state.state === 'off') {
       this.stopLocalPushPresence();
       return;
@@ -7228,7 +7255,10 @@ export class AppCoordinator {
       throw new Error('请在当前普通账号中连接手机通知');
     }
     this.ensureCloudPushConfigured(true);
-    return await this.cloudPush.createNotifyPairing(context, profileId);
+    const pairing: CloudNotifyPairing = await this.cloudPush.createNotifyPairing(context, profileId);
+    this.syncCloudNotifyPresence();
+    this.startNotifyPresenceHeartbeat();
+    return pairing;
   }
 
   async warmCloudNotifyDevice(profileId: string): Promise<void> {
@@ -7238,6 +7268,8 @@ export class AppCoordinator {
     }
     this.ensureCloudPushConfigured(true);
     await this.cloudPush.syncNotifyDevice();
+    this.syncCloudNotifyPresence();
+    this.startNotifyPresenceHeartbeat();
   }
 
   async revokeCloudNotifyDeviceKey(profileId: string): Promise<void> {
@@ -7246,6 +7278,8 @@ export class AppCoordinator {
       throw new Error('请在当前普通账号中解绑通知');
     }
     this.ensureCloudPushConfigured(true);
+    this.stopNotifyPresenceHeartbeat();
+    await this.cloudPush.syncNotifyPresence(false, false, true);
     await this.cloudPush.revokeNotifyDeviceKey();
   }
 
@@ -7914,6 +7948,8 @@ export class AppCoordinator {
       this.cloudPushWarmupDone = true;
       this.refreshCloudPush(true);
       this.pollLocalPushReceiver();
+      this.syncCloudNotifyPresence?.();
+      this.startNotifyPresenceHeartbeat?.();
     }, CLOUD_PUSH_WARMUP_DELAY_MS);
   }
 
@@ -7940,6 +7976,8 @@ export class AppCoordinator {
     if (this.cloudPushWarmupDone) {
       this.refreshCloudPush(true);
       this.pollLocalPushReceiver();
+      this.syncCloudNotifyPresence?.();
+      this.startNotifyPresenceHeartbeat?.();
     } else {
       this.scheduleCloudPushWarmup();
     }
@@ -8017,6 +8055,8 @@ export class AppCoordinator {
     this.notificationRetryAttempt = 0;
     this.flushPendingReplies();
     this.stopLocalPushPresence();
+    this.stopNotifyPresenceHeartbeat?.();
+    this.syncCloudNotifyPresence?.();
     // Keep the pressure restore deadline while hidden. Clearing it here would
     // leave the live controller at the 1-page/30 s pressure policy forever.
     this.pauseBfCacheRelax();
@@ -8192,6 +8232,7 @@ export class AppCoordinator {
       clearInterval(this.pushPresenceTimerId);
       this.pushPresenceTimerId = -1;
     }
+    this.stopNotifyPresenceHeartbeat?.();
     this.cloudPush.setLocalReceiver('', false).catch((): void => {
       CoreServices.logger.warn(TAG, 'local push presence release deferred');
     });

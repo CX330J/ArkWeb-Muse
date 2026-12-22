@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 
 const root = path.resolve(__dirname, '..');
 const source = fs.readFileSync(
@@ -25,6 +26,20 @@ function load(sourceText) {
     target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS
   } }).outputText;
   new Function('exports', compiled)(exports);
+  return exports;
+}
+
+function loadModule(sourceText, imports = {}, globals = {}) {
+  const exports = {};
+  const compiled = ts.transpileModule(sourceText, { compilerOptions: {
+    target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS
+  } }).outputText;
+  vm.runInNewContext(compiled, {
+    exports,
+    module: { exports },
+    require: name => imports[name] || {},
+    ...globals
+  });
   return exports;
 }
 
@@ -188,4 +203,127 @@ test('markUnsynced re-emits current desired leases after a failed PATCH', () => 
   assert.equal(state.next(false, false, start + 2_002), null);
 });
 
-console.log('NotifyPresencePolicy: ' + passed + ' tests passed.');
+async function wiringTests() {
+  const serviceSource = fs.readFileSync(
+    path.join(root, 'entry/src/main/ets/core/notifications/CloudPushService.ets'), 'utf8');
+  const core = { CoreServices: { logger: { warn() {} }, prefs: { getString: () => '' } } };
+  const serviceModule = loadModule(serviceSource, {
+    '@kit.AbilityKit': {},
+    '@kit.ArkTS': { util: { generateRandomUUID: () => 'f'.repeat(32) } },
+    '@kit.NetworkKit': {
+      connection: {},
+      http: { RequestMethod: { GET: 'GET', POST: 'POST', PUT: 'PUT', PATCH: 'PATCH', DELETE: 'DELETE' } }
+    },
+    'libmihomo.so': {},
+    '../../proxy/core/WebEgressGate': { WebEgressGate: {} },
+    '@kit.NotificationKit': { notificationManager: { isNotificationEnabled: async () => true } },
+    '@kit.PushKit': { pushCommon: {}, pushService: { getToken: async () => '' } },
+    '../CoreServices': core,
+    '../constants/AppConfig': { CLOUD_SERVICES_ENABLED: true },
+    './NotificationModels': { sanitizeNotificationTargetUrl: () => '' },
+    './NotifyPresencePolicy': policy,
+    './PushTokenStore': { readDevicePushToken: async () => '' },
+    './PushPresenceModels': {}
+  }, { canIUse: () => true });
+
+  const INSTALLATION = 'b'.repeat(32);
+  const CREDENTIAL = 'a'.repeat(64);
+  let credential = CREDENTIAL;
+  let failCredential = false;
+  let failRequest = false;
+  const requests = [];
+  const service = new serviceModule.CloudPushService();
+  service.isConfigured = () => true;
+  service.notifyInstallCredential = async () => {
+    if (failCredential) { failCredential = false; throw new Error('vault unavailable'); }
+    return credential;
+  };
+  service.notifyInstallationId = async () => INSTALLATION;
+  service.request = async (requestPath, method, auth, body) => {
+    requests.push({ path: requestPath, method, auth, body: body.length > 0 ? JSON.parse(body) : null });
+    if (failRequest) { failRequest = false; throw new Error('offline'); }
+    return {};
+  };
+  const patch = body => ({
+    path: '/v1/notify-devices/' + INSTALLATION, method: 'PATCH', auth: CREDENTIAL, body
+  });
+
+  const realNow = Date.now;
+  let now = 1_000_000;
+  Date.now = () => now;
+  let wiringPassed = 0;
+  async function wiringTest(name, run) {
+    await run();
+    wiringPassed++;
+    console.log('PASS ' + name);
+  }
+  try {
+    await wiringTest('CloudPushService stays quiet without an install credential or change', async () => {
+      credential = '';
+      await service.syncNotifyPresence(true, false);
+      assert.equal(requests.length, 0, 'no install credential sends nothing');
+      credential = CREDENTIAL;
+      await service.syncNotifyPresence(false, false);
+      assert.equal(requests.length, 0, 'initial background state is already synced');
+    });
+
+    await wiringTest('CloudPushService PATCHes foreground and local leases through NotifyPresencePolicy', async () => {
+      await service.syncNotifyPresence(true, false);
+      assert.equal(requests.length, 1);
+      assert.deepEqual(requests[0], patch({ foregroundTtlSeconds: 299, localReadyTtlSeconds: 0 }));
+      await service.syncNotifyPresence(true, true);
+      assert.equal(requests.length, 1, 'foreground covers the local receiver without another patch');
+
+      now += 269_001;
+      await service.syncNotifyPresence(true, false);
+      assert.equal(requests.length, 2, 'renewal inside the 30s margin emits another patch');
+      assert.deepEqual(requests[1], patch({ foregroundTtlSeconds: 299, localReadyTtlSeconds: 0 }));
+
+      await service.syncNotifyPresence(false, true);
+      assert.equal(requests.length, 3);
+      assert.deepEqual(requests[2], patch({ foregroundTtlSeconds: 0, localReadyTtlSeconds: 119 }));
+      await service.syncNotifyPresence(false, true);
+      assert.equal(requests.length, 3);
+      await service.syncNotifyPresence(false, false);
+      assert.equal(requests.length, 4);
+      assert.deepEqual(requests[3], patch({ foregroundTtlSeconds: 0, localReadyTtlSeconds: 0 }));
+    });
+
+    await wiringTest('CloudPushService marks the policy unsynced after a failed PATCH and never rejects', async () => {
+      await service.syncNotifyPresence(false, true);
+      assert.equal(requests.length, 5);
+      failRequest = true;
+      await service.syncNotifyPresence(false, false);
+      assert.equal(requests.length, 6, 'the failed clearing patch was attempted');
+      await service.syncNotifyPresence(false, false);
+      assert.equal(requests.length, 7, 'markUnsynced re-emits the clearing patch');
+      assert.deepEqual(requests[6], patch({ foregroundTtlSeconds: 0, localReadyTtlSeconds: 0 }));
+      await service.syncNotifyPresence(false, false);
+      assert.equal(requests.length, 7);
+    });
+
+    await wiringTest('CloudPushService force and credential failures preserve retry semantics', async () => {
+      await service.syncNotifyPresence(true, false);
+      assert.equal(requests.length, 8);
+      await service.syncNotifyPresence(true, false, true);
+      assert.equal(requests.length, 9, 'force re-emits an unchanged foreground lease');
+      assert.deepEqual(requests[8], patch({ foregroundTtlSeconds: 299, localReadyTtlSeconds: 0 }));
+
+      now += 269_001;
+      failCredential = true;
+      await service.syncNotifyPresence(true, false);
+      assert.equal(requests.length, 9, 'credential lookup failure sends nothing and does not reject');
+      await service.syncNotifyPresence(true, false);
+      assert.equal(requests.length, 10, 'the pending renewal is retried on the next call');
+      assert.deepEqual(requests[9], patch({ foregroundTtlSeconds: 299, localReadyTtlSeconds: 0 }));
+    });
+
+    console.log('CloudPushService presence wiring: ' + wiringPassed + ' tests passed.');
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+wiringTests().then(() => {
+  console.log('NotifyPresencePolicy: ' + passed + ' tests passed.');
+}).catch(error => { console.error(error); process.exitCode = 1; });
