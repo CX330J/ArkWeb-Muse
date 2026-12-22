@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fetchHandler, processDue } from '../.test-dist/index.js';
 import { decodeBase64Url, encodeBase64Url, TokenCipher } from '../.test-dist/crypto.js';
 import { decodeJwtPart } from '../.test-dist/huawei.js';
+import { NotifyStore } from '../.test-dist/store.js';
 
 const schema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
 const failureStatusMigration = readFileSync(new URL('../migrations/0001_notify_device_failure_status.sql', import.meta.url), 'utf8');
@@ -836,6 +837,164 @@ test('permanent 4xx provider rejections fail immediately without retry queueing'
   }
 });
 
+test('auth-refresh, timeout, expired-token and malformed 2xx responses stay retryable', async () => {
+  const baselineFetch = globalThis.fetch;
+  try {
+    for (const [status, body, code] of [
+      [401, '', 'http_401'],
+      [403, '{"code":"80200005"}', '80200005'],
+      [408, '', 'http_408'],
+      [200, '{"code":"80200005"}', '80200005'],
+      [200, '<html>truncated</html>', 'provider_rejected'],
+    ]) {
+      const fixture = createFixture();
+      await register(fixture);
+      const key = (await pair(fixture)).deviceKey;
+      globalThis.fetch = async (input, init) => {
+        providerCalls.push({ input: String(input), init });
+        return new Response(body, { status });
+      };
+      const response = await request(fixture, '/v1/notify', {
+        method: 'POST', headers: { Authorization: `Bearer ${key}` },
+        data: { title: 'transient', body: code },
+      });
+      assert.equal(response.status, 202, `${status} ${code}`);
+      const deliveryId = (await json(response)).deliveryId;
+      const row = fixture.database.database.prepare(
+        'SELECT state, attempts, next_at FROM notify_outbox WHERE id = ?',
+      ).get(deliveryId);
+      assert.deepEqual({ ...row }, { state: 'queued', attempts: 1, next_at: baseTime + 2 }, `${status} ${code}`);
+      assert.equal(fixture.database.database.prepare(
+        'SELECT result_code FROM notify_log WHERE id = ?',
+      ).get(deliveryId).result_code, code);
+    }
+  } finally {
+    globalThis.fetch = baselineFetch;
+  }
+});
+
+test('MCP notify path queues transient failures for scheduled retry', async () => {
+  const fixture = createFixture();
+  await register(fixture);
+  const key = (await pair(fixture)).deviceKey;
+  const baselineFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    providerCalls.push({ input: String(input), init });
+    throw new TypeError('network unreachable');
+  };
+  try {
+    const response = await request(fixture, '/mcp', {
+      method: 'POST', headers: { Authorization: `Bearer ${key}` },
+      data: { jsonrpc: '2.0', id: 12, method: 'tools/call',
+        params: { name: 'notify', arguments: { title: 'mcp retry', body: 'queued' } } },
+    });
+    assert.equal(response.status, 200);
+    const result = await json(response);
+    assert.equal(result.result.isError, false);
+    assert.equal(result.result.structuredContent.accepted, true);
+    const deliveryId = result.result.structuredContent.deliveryId;
+    assert.match(deliveryId, /^[0-9a-f]{32}$/);
+    const row = fixture.database.database.prepare(
+      'SELECT state, attempts FROM notify_outbox WHERE id = ?',
+    ).get(deliveryId);
+    assert.deepEqual({ ...row }, { state: 'queued', attempts: 1 });
+  } finally {
+    globalThis.fetch = baselineFetch;
+  }
+});
+
+test('stale attempt completion cannot overwrite newer log or device state', async () => {
+  const fixture = createFixture();
+  await register(fixture);
+  const key = (await pair(fixture)).deviceKey;
+  const baselineFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new TypeError('offline'); };
+  try {
+    const accepted = await json(await request(fixture, '/v1/notify', {
+      method: 'POST', headers: { Authorization: `Bearer ${key}` },
+      data: { title: 'stale owner', body: 'attempts' },
+    }));
+    const deliveryId = accepted.deliveryId;
+    const store = new NotifyStore(fixture.database, fixture.env.TOKEN_ENCRYPTION_KEY);
+    currentTime = baseTime + 2;
+    assert.equal(await processDue(fixture.env), 1);
+    let log = fixture.database.database.prepare(
+      'SELECT result_code FROM notify_log WHERE id = ?',
+    ).get(deliveryId);
+    assert.equal(log.result_code, 'provider_unavailable');
+
+    await store.markSent(deliveryId, 1);
+    await store.markFailed(deliveryId, '80300007', currentTime, 1);
+    let device = fixture.database.database.prepare(
+      'SELECT token_invalid_at, last_failure_code FROM notify_devices WHERE installation_id = ?',
+    ).get(installationA);
+    assert.equal(device.token_invalid_at, null);
+    assert.equal(device.last_failure_code, null);
+    log = fixture.database.database.prepare(
+      'SELECT result_code FROM notify_log WHERE id = ?',
+    ).get(deliveryId);
+    assert.equal(log.result_code, 'provider_unavailable');
+
+    await store.markFailed(deliveryId, '80300007', currentTime, 2);
+    device = fixture.database.database.prepare(
+      'SELECT token_invalid_at, last_failure_code FROM notify_devices WHERE installation_id = ?',
+    ).get(installationA);
+    assert.equal(device.token_invalid_at, currentTime);
+    assert.equal(device.last_failure_code, '80300007');
+    assert.equal(fixture.database.database.prepare(
+      'SELECT result_code FROM notify_log WHERE id = ?',
+    ).get(deliveryId).result_code, '80300007');
+  } finally {
+    globalThis.fetch = baselineFetch;
+  }
+});
+
+test('scheduled drain refreshes the clock per job so late leases do not start expired', async () => {
+  const fixture = createFixture();
+  await register(fixture);
+  const key = (await pair(fixture)).deviceKey;
+  const baselineFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new TypeError('offline'); };
+  try {
+    const first = await json(await request(fixture, '/v1/notify', {
+      method: 'POST', headers: { Authorization: `Bearer ${key}` },
+      data: { title: 'first', body: 'batch' },
+    }));
+    const second = await json(await request(fixture, '/v1/notify', {
+      method: 'POST', headers: { Authorization: `Bearer ${key}` },
+      data: { title: 'second', body: 'batch' },
+    }));
+    let calls = 0;
+    let observedLease = null;
+    globalThis.fetch = async () => {
+      calls += 1;
+      if (calls === 1) {
+        currentTime += 70;
+        throw new TypeError('slow timeout');
+      }
+      observedLease = {
+        ...fixture.database.database.prepare(
+          'SELECT state, attempts, next_at FROM notify_outbox WHERE id = ?',
+        ).get(second.deliveryId),
+      };
+      return new Response(JSON.stringify({ code: '80000000' }), { status: 200 });
+    };
+    currentTime = baseTime + 2;
+    assert.equal(await processDue(fixture.env), 2);
+    assert.deepEqual(observedLease, {
+      state: 'queued', attempts: 2, next_at: baseTime + 72 + 60,
+    });
+    assert.equal(fixture.database.database.prepare(
+      'SELECT state FROM notify_outbox WHERE id = ?',
+    ).get(second.deliveryId).state, 'sent');
+    assert.equal(fixture.database.database.prepare(
+      'SELECT state, attempts FROM notify_outbox WHERE id = ?',
+    ).get(first.deliveryId).state, 'queued');
+  } finally {
+    globalThis.fetch = baselineFetch;
+  }
+});
+
 test('scheduled retry drain defers while a presence lease is active', async () => {
   const fixture = createFixture();
   await register(fixture);
@@ -892,21 +1051,28 @@ test('scheduled drain expires overdue rows and fails exhausted queued attempts',
       'UPDATE notify_outbox SET expires_at = ? WHERE id = ?',
     ).run(baseTime, expired.deliveryId);
     fixture.database.database.prepare(
-      'UPDATE notify_outbox SET attempts = 4 WHERE id = ?',
-    ).run(exhausted.deliveryId);
+      'UPDATE notify_outbox SET attempts = 4, next_at = ? WHERE id = ?',
+    ).run(baseTime + 100, exhausted.deliveryId);
     currentTime = baseTime + 10;
     assert.equal(await processDue(fixture.env), 0);
-    for (const [deliveryId, resultCode] of [
-      [expired.deliveryId, 'expired'],
-      [exhausted.deliveryId, 'send_failed'],
-    ]) {
-      assert.equal(fixture.database.database.prepare(
-        'SELECT state FROM notify_outbox WHERE id = ?',
-      ).get(deliveryId).state, 'failed');
-      assert.equal(fixture.database.database.prepare(
-        'SELECT result_code FROM notify_log WHERE id = ?',
-      ).get(deliveryId).result_code, resultCode);
-    }
+    assert.equal(fixture.database.database.prepare(
+      'SELECT state FROM notify_outbox WHERE id = ?',
+    ).get(expired.deliveryId).state, 'failed');
+    assert.equal(fixture.database.database.prepare(
+      'SELECT result_code FROM notify_log WHERE id = ?',
+    ).get(expired.deliveryId).result_code, 'expired');
+    // The exhausted row is still inside its claim lease, so cleanup must wait.
+    assert.equal(fixture.database.database.prepare(
+      'SELECT state FROM notify_outbox WHERE id = ?',
+    ).get(exhausted.deliveryId).state, 'queued');
+    currentTime = baseTime + 100;
+    assert.equal(await processDue(fixture.env), 0);
+    assert.equal(fixture.database.database.prepare(
+      'SELECT state FROM notify_outbox WHERE id = ?',
+    ).get(exhausted.deliveryId).state, 'failed');
+    assert.equal(fixture.database.database.prepare(
+      'SELECT result_code FROM notify_log WHERE id = ?',
+    ).get(exhausted.deliveryId).result_code, 'send_failed');
   } finally {
     globalThis.fetch = baselineFetch;
   }

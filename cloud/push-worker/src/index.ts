@@ -419,12 +419,19 @@ export async function processDue(env: Env): Promise<number> {
   const push = pushFor(env);
   let attempted = 0;
   for (const job of jobs) {
-    if (!await store.claimNotification(job.deliveryId, job.attempts, now)) {
+    // Re-read the clock per job: a slow batch can outlive the initial snapshot,
+    // which would otherwise create already-expired leases and past retry times.
+    const current = Math.floor(Date.now() / 1000);
+    if (current >= job.expiresAt) {
+      await store.markFailed(job.deliveryId, 'send_failed', current, job.attempts);
+      continue;
+    }
+    if (!await store.claimNotification(job.deliveryId, job.attempts, current)) {
       continue;
     }
     attempted += 1;
     try {
-      await deliverNotification(push, store, job, job.attempts + 1, now);
+      await deliverNotification(push, store, job, job.attempts + 1, current);
     } catch (error) {
       console.error('Push worker retry failure:', error instanceof Error ? error.name : 'unknown');
     }

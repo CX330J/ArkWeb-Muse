@@ -678,13 +678,29 @@ export class NotifyStore {
       `UPDATE notify_outbox SET state = 'sent', title = '', body = '', thread_id = ''
        WHERE id = ? AND state = 'queued'${attempt === undefined ? '' : ' AND attempts = ?'}`,
     );
-    await this.db.batch([
-      attempt === undefined ? outbox.bind(deliveryId) : outbox.bind(deliveryId, attempt),
-      this.db.prepare('UPDATE notify_log SET result_code = \'sent\' WHERE id = ?').bind(deliveryId),
-      this.db.prepare(
+    const log = attempt === undefined
+      ? this.db.prepare('UPDATE notify_log SET result_code = \'sent\' WHERE id = ?').bind(deliveryId)
+      : this.db.prepare(
+        `UPDATE notify_log SET result_code = 'sent'
+         WHERE id = ? AND EXISTS (
+           SELECT 1 FROM notify_outbox WHERE id = ? AND state = 'sent' AND attempts = ?
+         )`,
+      ).bind(deliveryId, deliveryId, attempt);
+    const device = attempt === undefined
+      ? this.db.prepare(
         `UPDATE notify_devices SET token_invalid_at = NULL, last_failure_code = NULL
          WHERE installation_id = (SELECT installation_id FROM notify_outbox WHERE id = ?)`,
-      ).bind(deliveryId),
+      ).bind(deliveryId)
+      : this.db.prepare(
+        `UPDATE notify_devices SET token_invalid_at = NULL, last_failure_code = NULL
+         WHERE installation_id = (
+           SELECT installation_id FROM notify_outbox WHERE id = ? AND state = 'sent' AND attempts = ?
+         )`,
+      ).bind(deliveryId, attempt);
+    await this.db.batch([
+      attempt === undefined ? outbox.bind(deliveryId) : outbox.bind(deliveryId, attempt),
+      log,
+      device,
     ]);
   }
 
@@ -701,7 +717,12 @@ export class NotifyStore {
         `UPDATE notify_outbox SET state = 'queued', next_at = ?
          WHERE id = ? AND state = 'queued' AND attempts = ?`,
       ).bind(now + retryDelaySeconds(attempt), deliveryId, attempt),
-      this.db.prepare('UPDATE notify_log SET result_code = ? WHERE id = ?').bind(safeCode, deliveryId),
+      this.db.prepare(
+        `UPDATE notify_log SET result_code = ?
+         WHERE id = ? AND EXISTS (
+           SELECT 1 FROM notify_outbox WHERE id = ? AND state = 'queued' AND attempts = ?
+         )`,
+      ).bind(safeCode, deliveryId, deliveryId, attempt),
     ]);
   }
 
@@ -716,14 +737,31 @@ export class NotifyStore {
       `UPDATE notify_outbox SET state = 'failed', title = '', body = '', thread_id = ''
        WHERE id = ? AND state = 'queued'${attempt === undefined ? '' : ' AND attempts = ?'}`,
     );
-    await this.db.batch([
-      attempt === undefined ? outbox.bind(deliveryId) : outbox.bind(deliveryId, attempt),
-      this.db.prepare('UPDATE notify_log SET result_code = ? WHERE id = ?').bind(safeCode, deliveryId),
-      this.db.prepare(
+    const log = attempt === undefined
+      ? this.db.prepare('UPDATE notify_log SET result_code = ? WHERE id = ?').bind(safeCode, deliveryId)
+      : this.db.prepare(
+        `UPDATE notify_log SET result_code = ?
+         WHERE id = ? AND EXISTS (
+           SELECT 1 FROM notify_outbox WHERE id = ? AND state = 'failed' AND attempts = ?
+         )`,
+      ).bind(safeCode, deliveryId, deliveryId, attempt);
+    const device = attempt === undefined
+      ? this.db.prepare(
         `UPDATE notify_devices SET last_failure_code = ?,
            token_invalid_at = CASE WHEN ? = '80300007' THEN ? ELSE token_invalid_at END
          WHERE installation_id = (SELECT installation_id FROM notify_outbox WHERE id = ?)`,
-      ).bind(safeCode, safeCode, now, deliveryId),
+      ).bind(safeCode, safeCode, now, deliveryId)
+      : this.db.prepare(
+        `UPDATE notify_devices SET last_failure_code = ?,
+           token_invalid_at = CASE WHEN ? = '80300007' THEN ? ELSE token_invalid_at END
+         WHERE installation_id = (
+           SELECT installation_id FROM notify_outbox WHERE id = ? AND state = 'failed' AND attempts = ?
+         )`,
+      ).bind(safeCode, safeCode, now, deliveryId, attempt);
+    await this.db.batch([
+      attempt === undefined ? outbox.bind(deliveryId) : outbox.bind(deliveryId, attempt),
+      log,
+      device,
     ]);
   }
 }

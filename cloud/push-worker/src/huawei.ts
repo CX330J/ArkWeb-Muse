@@ -143,10 +143,12 @@ export class HuaweiPush {
     if (response.status === 401 || response.status === 403 || expired) {
       this.jwtCache = { token: '', expiresAt: 0 };
     }
-    // Transient transport, timeout, throttling, auth-refresh, and 5xx errors
-    // stay retryable; invalid tokens and malformed 4xx requests are permanent.
+    // Transient transport, timeout, throttling, auth-refresh, malformed 2xx
+    // bodies, and 5xx errors stay retryable; invalid tokens and malformed 4xx
+    // requests are permanent.
     const retryable = !invalidToken && (
-      expired || response.status === 401 || response.status === 403
+      (response.status >= 200 && response.status < 300)
+      || expired || response.status === 401 || response.status === 403
       || response.status === 408 || response.status === 429 || response.status >= 500
     );
     throw new HuaweiPushError(providerCode, retryable);
