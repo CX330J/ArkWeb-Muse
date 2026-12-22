@@ -348,6 +348,20 @@ class HuaweiPayloadTests(unittest.TestCase):
         self.assertGreater(client.notification_size("标题", "🙂" * 1000, ""), 4096)
         with self.assertRaises(NotificationBodyTooLarge):
             client.send_notification("fixture-token", "标题", "🙂" * 1000, "")
+        # Without a known token the pre-enqueue check reserves the full token
+        # budget instead of counting an empty token string.
+        self.assertEqual(
+            client.notification_size("标题", "正文", ""),
+            client.notification_size("标题", "正文", "", token="x" * 108) + 512 - 108,
+        )
+        empty_body_without_token = client.notification_size("标题", "", "", token="x" * 108) - 108
+        borderline_body = "x" * (4096 - 256 - empty_body_without_token)
+        without_token = client.notification_size("标题", borderline_body, "", token="x" * 108) - 108
+        self.assertLessEqual(without_token, 4096)
+        self.assertGreater(client.notification_size("标题", borderline_body, ""), 4096)
+        # The same payload fits with an actual 108-byte token, proving the old
+        # empty-token size check let it pass enqueue but reserved sizing catches it.
+        self.assertLessEqual(client.notification_size("标题", borderline_body, "", token="x" * 108), 4096)
 
         unconfigured = HuaweiPush(account, opener=receive)
         with self.assertRaises(PushFailure):

@@ -11,6 +11,10 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 DEFAULT_NOTIFICATION_CATEGORY = "MARKETING"
 MAX_NOTIFICATION_BYTES = 4096
+# Pre-enqueue sizing must reserve room for the longest push token accepted by
+# the API (see TOKEN in index.py), because the real token is only inserted at
+# send time. All permitted token characters are JSON-safe ASCII.
+MAX_NOTIFICATION_TOKEN_BYTES = 512
 MAX_NOTIFICATION_TTL = 1296000
 
 
@@ -93,19 +97,25 @@ class HuaweiPush:
             raise PushFailure("approved notification category is not configured")
         if type(ttl) is not int or not 1 <= ttl <= MAX_NOTIFICATION_TTL:
             raise ValueError("invalid notification TTL")
-        body = self._notification_payload(title, message, thread_id, ttl)
+        body = self._notification_payload(title, message, thread_id, ttl, token)
         if len(self._encode_body(body)) > MAX_NOTIFICATION_BYTES:
             raise NotificationBodyTooLarge("notification exceeds 4096 UTF-8 bytes")
-        body["target"]["token"][0] = token
         self._send(body)
 
-    def notification_size(self, title, message, thread_id, *, ttl=600):
-        """Return the Huawei payload size excluding its separately counted token."""
+    def notification_size(self, title, message, thread_id, *, ttl=600, token=""):
+        """Return the Huawei payload size including the push token overhead.
+
+        When the real token is not known yet, reserve the maximum permitted
+        token length so a notification accepted at enqueue time cannot later
+        fail the 4096-byte send-time check.
+        """
         if not self.category:
             return 0
-        return len(self._encode_body(self._notification_payload(title, message, thread_id, ttl)))
+        effective_token = token if token else "x" * MAX_NOTIFICATION_TOKEN_BYTES
+        payload = self._notification_payload(title, message, thread_id, ttl, effective_token)
+        return len(self._encode_body(payload))
 
-    def _notification_payload(self, title, message, thread_id, ttl):
+    def _notification_payload(self, title, message, thread_id, ttl, token=""):
         if thread_id:
             click = {"actionType": 1, "uri": "musearkweb://thread/" + thread_id}
         else:
@@ -119,7 +129,7 @@ class HuaweiPush:
                 "foregroundShow": False,
                 "clickAction": click,
             }},
-            "target": {"token": [""]},
+            "target": {"token": [token]},
         }
 
     @staticmethod

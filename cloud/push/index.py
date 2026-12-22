@@ -403,6 +403,8 @@ class PushApi:
     def enqueue_notification(self, credential, title, body, thread_id, now):
         if not getattr(self.push, "category", ""):
             raise BadRequest(503, "notify_not_configured")
+        # notification_size() reserves the maximum Huawei token footprint so
+        # this pre-enqueue check agrees with the send-time 4096-byte limit.
         size_check = getattr(self.push, "notification_size", None)
         if callable(size_check) and size_check(title, body, thread_id, ttl=NOTIFY_TTL) > MAX_NOTIFICATION_BYTES:
             raise BadRequest(400, "notification_too_large")
