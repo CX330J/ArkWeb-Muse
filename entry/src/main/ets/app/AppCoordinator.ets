@@ -1062,11 +1062,19 @@ export class AppCoordinator {
    * the whole bootstrap only after `aboutToAppear`, ~1.7 s later).
    */
   private static sharedCoordinator: AppCoordinator | null = null;
+  /**
+   * Settles after every background shutdown started by disposeShared().
+   * Tracking is diagnostic only: acquireShared() deliberately does NOT await
+   * it, so cold-start work is never blocked by a previous Ability's flush.
+   * ProxyManager's active-config ownership token protects the overlap.
+   */
+  private static shutdownTail: Promise<void> = Promise.resolve();
 
   /**
    * Returns the process-shared coordinator, creating it on first use.
    * A disposed instance is never handed out again (the ability that owned
-   * it has exited); a fresh one replaces it.
+   * it has exited); a fresh one replaces it. Creation is non-blocking even
+   * while the previous instance's proxy shutdown is still settling.
    */
   static acquireShared(): AppCoordinator {
     const current: AppCoordinator | null = AppCoordinator.sharedCoordinator;
@@ -1110,7 +1118,17 @@ export class AppCoordinator {
     AppCoordinator.sharedCoordinator = null;
     if (current !== null) {
       current.dispose();
+      const pending: Promise<void> | null = current.shutdownPromise;
+      if (pending !== null) {
+        AppCoordinator.shutdownTail = AppCoordinator.shutdownTail.then(
+          (): Promise<void> => pending, (): Promise<void> => pending);
+      }
     }
+  }
+
+  /** Resolves after the most recent shared teardown finished (tests/diagnostics). */
+  static whenSharedShutdownSettled(): Promise<void> {
+    return AppCoordinator.shutdownTail;
   }
 
   private context: common.UIAbilityContext | null = null;
@@ -1215,6 +1233,8 @@ export class AppCoordinator {
   private trafficRefreshResumePending: boolean = false;
   /** True once Index.aboutToDisappear() tore this coordinator down. */
   private disposed: boolean = false;
+  /** In-flight ProxyManager teardown started by dispose() (null before dispose). */
+  private shutdownPromise: Promise<void> | null = null;
 
   /** Deterministic memory-pressure policy (cooldown-gated trim plans). */
   private readonly memoryPressurePolicy: MemoryPressurePolicy = new MemoryPressurePolicy();
@@ -8263,7 +8283,19 @@ export class AppCoordinator {
     this.lifecycleQueue.dispose();
     // Final Ability destruction owns manager shutdown. A page rebuild only
     // detaches its UI listener and leaves the shared live tunnel intact.
-    this.proxyManager.shutdown();
+    // Track the async teardown (diagnostics flush, kernel stop, config cleanup)
+    // without blocking a replacement Ability's cold start; the manager's
+    // ownership token prevents this late cleanup from deleting new config.
+    let pending: Promise<void>;
+    try {
+      pending = Promise.resolve(this.proxyManager.shutdown());
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'proxy shutdown failed: ' + this.errText(err));
+      pending = Promise.resolve();
+    }
+    this.shutdownPromise = pending.catch((err: Object): void => {
+      CoreServices.logger.warn(TAG, 'proxy shutdown deferred failure: ' + this.errText(err));
+    });
     // shutdown() has stopped the tunnel; the unsubscribed snapshot can still
     // say RUNNING. Always queue release behind an in-flight acquire so this
     // dead Ability cannot keep renewing a DATA_TRANSFER task.

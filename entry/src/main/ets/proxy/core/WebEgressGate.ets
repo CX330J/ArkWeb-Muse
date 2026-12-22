@@ -34,6 +34,12 @@ export class WebEgressGate {
   private static coldKey: string = '';
   private static coldApproved: boolean = false;
   private static cancelCold: (() => void) | null = null;
+  /**
+   * Process-wide egress epoch listeners. Long-lived HTTP work (subscription
+   * downloads, provider fetches) registers here so a handoff/block destroys
+   * its client immediately instead of waiting out a 20 s read timeout.
+   */
+  private static epochListeners: Set<(epoch: number) => void> = new Set<(epoch: number) => void>();
 
   /** Overlap the first document with independent native HTTPS verification.
    * All HTTP(S) uses the selected proxy. Readiness remains false. */
@@ -64,6 +70,33 @@ export class WebEgressGate {
 
   static generation(): number {
     return WebEgressGate.epoch;
+  }
+
+  /**
+   * Subscribe to egress epoch changes. Returns an idempotent detach handle.
+   * Listeners run synchronously inside block()/beginHandoff() so cancellation
+   * happens before the handoff barrier yields to policy I/O.
+   */
+  static onEpochChange(listener: (epoch: number) => void): () => void {
+    WebEgressGate.epochListeners.add(listener);
+    return (): void => {
+      WebEgressGate.epochListeners.delete(listener);
+    };
+  }
+
+  private static notifyEpochChange(): void {
+    if (WebEgressGate.epochListeners.size === 0) { return; }
+    const listeners: Array<(epoch: number) => void> = [];
+    WebEgressGate.epochListeners.forEach((listener: (epoch: number) => void): void => {
+      listeners.push(listener);
+    });
+    for (let i = 0; i < listeners.length; i++) {
+      try {
+        listeners[i](WebEgressGate.epoch);
+      } catch (err) {
+        // Cancellation is best-effort; transport teardown must never abort.
+      }
+    }
   }
 
   static isOpen(): boolean {
@@ -159,8 +192,10 @@ export class WebEgressGate {
 
   /** Native and synchronous: invalidates socket workers before returning. */
   static block(): void {
+    let epochChanged: boolean = false;
     if (WebEgressGate.isOpen() || WebEgressGate.waiting || WebEgressGate.coldPort > 0) {
       WebEgressGate.epoch++;
+      epochChanged = true;
     }
     const cancel: (() => void) | null = WebEgressGate.cancelCold;
     WebEgressGate.cancelCold = null;
@@ -176,7 +211,10 @@ export class WebEgressGate {
     WebEgressGate.pausedRouteKey = '';
     WebEgressGate.pausedPort = -1;
     try { mihomoNative.webEgressBlock(); }
-    finally { if (cancel !== null) { cancel(); } }
+    finally {
+      if (cancel !== null) { cancel(); }
+      if (epochChanged) { WebEgressGate.notifyEpochChange(); }
+    }
     if (wasOpen) {
       appLogger.info('WebEgressGate', 'transport blocked');
     }
@@ -192,6 +230,7 @@ export class WebEgressGate {
       return;
     }
     WebEgressGate.epoch++;
+    WebEgressGate.notifyEpochChange();
     WebEgressGate.waiting = WebEgressGate.ingressApplied;
     WebEgressGate.pausedRouteKey = WebEgressGate.openedRouteKey;
     WebEgressGate.pausedPort = WebEgressGate.lastOpenedPort;

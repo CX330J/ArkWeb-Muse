@@ -2012,6 +2012,59 @@ function resolveHttpRedirect(currentUrl: string, location: string): string {
   return origin + directory + target;
 }
 
+/** Active subscription/provider HTTP fetches that must die on an egress handoff. */
+const activeSubscriptionRequests: Set<() => void> = new Set<() => void>();
+
+/** Destroy every in-flight subscription/provider client immediately. */
+export function cancelActiveSubscriptionRequests(): number {
+  const count: number = activeSubscriptionRequests.size;
+  if (count === 0) { return 0; }
+  const cancellations: Array<() => void> = [];
+  activeSubscriptionRequests.forEach((cancel: () => void): void => {
+    cancellations.push(cancel);
+  });
+  activeSubscriptionRequests.clear();
+  for (let i = 0; i < cancellations.length; i++) {
+    try {
+      cancellations[i]();
+    } catch (err) {
+      // Best-effort cancellation: cleanup continues for every client.
+    }
+  }
+  return count;
+}
+
+/**
+ * Race one HTTP operation against the handoff cancellation signal. Native
+ * destroy() may not settle the request promise promptly, so the losing
+ * operation is still observed and consumed to avoid an unhandled rejection.
+ */
+function waitForSubscriptionResponse(operation: Promise<http.HttpResponse>,
+  waiters: Set<() => void>, isCanceled: () => boolean): Promise<http.HttpResponse | null> {
+  return new Promise<http.HttpResponse | null>((resolve, reject): void => {
+    let settled: boolean = false;
+    const onCancel = (): void => {
+      if (settled) { return; }
+      settled = true;
+      waiters.delete(onCancel);
+      resolve(null);
+    };
+    waiters.add(onCancel);
+    if (isCanceled()) { onCancel(); }
+    operation.then((response: http.HttpResponse): void => {
+      if (settled) { return; }
+      settled = true;
+      waiters.delete(onCancel);
+      resolve(response);
+    }, (err: Object): void => {
+      if (settled) { return; }
+      settled = true;
+      waiters.delete(onCancel);
+      reject(err);
+    });
+  });
+}
+
 /** Fetch a URL as text with subscription-friendly headers. */
 async function httpGetText(url: string, intervalOut: IntervalBox): Promise<string> {
   let currentUrl: string = url.trim();
@@ -2025,14 +2078,51 @@ async function httpGetText(url: string, intervalOut: IntervalBox): Promise<strin
     throw new Error('subscription egress unavailable');
   }
   const req = http.createHttp();
+  let destroyed: boolean = false;
+  let canceled: boolean = false;
+  const waiters: Set<() => void> = new Set<() => void>();
+  const destroyRequest = (): void => {
+    if (destroyed) { return; }
+    destroyed = true;
+    try {
+      req.destroy();
+    } catch (err) {
+      // destroy() is idempotent on the platform; never mask the real outcome.
+    }
+  };
+  const cancelRequest = (): void => {
+    if (canceled) { return; }
+    canceled = true;
+    destroyRequest();
+    const pending: Array<() => void> = [];
+    waiters.forEach((waiter: () => void): void => {
+      pending.push(waiter);
+    });
+    waiters.clear();
+    for (let i = 0; i < pending.length; i++) {
+      try {
+        pending[i]();
+      } catch (err) {
+        // A waiter only settles its own race; keep notifying the rest.
+      }
+    }
+  };
+  activeSubscriptionRequests.add(cancelRequest);
+  let detachEpoch: (() => void) | null = null;
   try {
+    if (typeof gate.WebEgressGate.onEpochChange === 'function') {
+      detachEpoch = gate.WebEgressGate.onEpochChange((): void => { cancelRequest(); });
+    }
+    if (canceled || gate.WebEgressGate.generation() !== route.generation) {
+      throw new Error('subscription egress unavailable');
+    }
     let redirectCount: number = 0;
     while (true) {
-      if (!gate.WebEgressGate.isProtected() || !gate.WebEgressGate.isOpen() ||
+      if (canceled || !gate.WebEgressGate.isProtected() || !gate.WebEgressGate.isOpen() ||
         gate.WebEgressGate.isWaitingForRoute() || gate.WebEgressGate.generation() !== route.generation) {
         throw new Error('subscription egress unavailable');
       }
-      const resp = await req.request(currentUrl, {
+      const operation: Promise<http.HttpResponse> = req.request(currentUrl, {
         method: http.RequestMethod.GET,
         header: {
           'User-Agent': 'clash-verge/v2.0.0',
@@ -2045,6 +2135,11 @@ async function httpGetText(url: string, intervalOut: IntervalBox): Promise<strin
         maxRedirects: 0,
         usingProxy: route.proxy
       });
+      const resp: http.HttpResponse | null = await waitForSubscriptionResponse(
+        operation, waiters, (): boolean => canceled);
+      if (resp === null || canceled) {
+        throw new Error('subscription egress unavailable');
+      }
       if (!gate.WebEgressGate.isProtected() || !gate.WebEgressGate.isOpen() ||
         gate.WebEgressGate.isWaitingForRoute() || gate.WebEgressGate.generation() !== route.generation) {
         throw new Error('subscription egress unavailable');
@@ -2074,6 +2169,9 @@ async function httpGetText(url: string, intervalOut: IntervalBox): Promise<strin
       return typeof result === 'string' ? result : JSON.stringify(result);
     }
   } catch (err) {
+    if (canceled) {
+      throw new Error('subscription request canceled by network handoff');
+    }
     // Keep only a numeric status code (safe, never the URL). Any other
     // failure text may quote the URL — token in query or path — and this
     // string reaches the UI/log, so it is never propagated verbatim.
@@ -2082,7 +2180,9 @@ async function httpGetText(url: string, intervalOut: IntervalBox): Promise<strin
     }
     throw new Error('http request failed');
   } finally {
-    req.destroy();
+    activeSubscriptionRequests.delete(cancelRequest);
+    if (detachEpoch !== null) { detachEpoch(); }
+    destroyRequest();
   }
 }
 

@@ -818,6 +818,26 @@ const ACTIVE_CONFIG_FILENAME: string = '/mihomo_active.yaml';
 
 let activeConfigFileIoTail: Promise<void> = Promise.resolve();
 
+/**
+ * Monotonic ownership for the live mihomo_active.yaml. Each manager instance
+ * receives a token; a write/rename claims ownership and a removal only unlinks
+ * when this owner still owns the file. A late shutdown from a destroyed
+ * Ability can therefore never delete a config written by its replacement.
+ */
+let activeConfigOwnerSequence: number = 0;
+let latestActiveConfigOwner: number = 0;
+let activeConfigFileOwner: number = 0;
+
+function allocateActiveConfigOwner(): number {
+  activeConfigOwnerSequence++;
+  latestActiveConfigOwner = Math.max(latestActiveConfigOwner, activeConfigOwnerSequence);
+  return activeConfigOwnerSequence;
+}
+
+function isActiveConfigCandidatePath(path: string): boolean {
+  return path.endsWith('.candidate') || path.endsWith('.tmp');
+}
+
 function enqueueActiveConfigFileIo(operation: () => Promise<void>): Promise<void> {
   const result: Promise<void> = activeConfigFileIoTail.then(operation);
   activeConfigFileIoTail = result.then((): void => {}, (): void => {});
@@ -833,10 +853,22 @@ async function unlinkActiveConfigFileQuietly(path: string): Promise<void> {
 }
 
 /** Compare against disk on every call so cleanup and failed writes cannot stale a digest cache. */
-export function writeActiveConfigFileAtomically(path: string, content: string): Promise<void> {
+export function writeActiveConfigFileAtomically(path: string, content: string,
+  owner: number = 0): Promise<void> {
   return enqueueActiveConfigFileIo(async (): Promise<void> => {
+    let effectiveOwner: number = owner;
+    if (effectiveOwner <= 0 && !isActiveConfigCandidatePath(path)) {
+      effectiveOwner = allocateActiveConfigOwner();
+    }
+    if (effectiveOwner > 0 && effectiveOwner < latestActiveConfigOwner) {
+      throw new Error('stale active config owner');
+    }
     try {
       if (await fileIo.readText(path) === content) {
+        if (effectiveOwner > 0) {
+          activeConfigFileOwner = effectiveOwner;
+          latestActiveConfigOwner = Math.max(latestActiveConfigOwner, effectiveOwner);
+        }
         return;
       }
     } catch (err) {
@@ -858,6 +890,10 @@ export function writeActiveConfigFileAtomically(path: string, content: string): 
       }
       await fileIo.rename(temp, path);
       committed = true;
+      if (effectiveOwner > 0) {
+        activeConfigFileOwner = effectiveOwner;
+        latestActiveConfigOwner = Math.max(latestActiveConfigOwner, effectiveOwner);
+      }
     } finally {
       if (file !== null) {
         try {
@@ -873,9 +909,21 @@ export function writeActiveConfigFileAtomically(path: string, content: string): 
   });
 }
 
-export function renameActiveConfigFile(source: string, destination: string): Promise<void> {
+export function renameActiveConfigFile(source: string, destination: string,
+  owner: number = 0): Promise<void> {
   return enqueueActiveConfigFileIo(async (): Promise<void> => {
+    let effectiveOwner: number = owner;
+    if (effectiveOwner <= 0 && !isActiveConfigCandidatePath(destination)) {
+      effectiveOwner = allocateActiveConfigOwner();
+    }
+    if (effectiveOwner > 0 && effectiveOwner < latestActiveConfigOwner) {
+      throw new Error('stale active config owner');
+    }
     await fileIo.rename(source, destination);
+    if (effectiveOwner > 0) {
+      activeConfigFileOwner = effectiveOwner;
+      latestActiveConfigOwner = Math.max(latestActiveConfigOwner, effectiveOwner);
+    }
   });
 }
 
@@ -884,15 +932,26 @@ export function renameActiveConfigFile(source: string, destination: string): Pro
  * the runtime controller secret and node credentials, so it must not linger
  * at rest in the app sandbox after the proxy stops. Removing an already
  * absent file is harmless (disable/shutdown may race a failed build).
+ *
+ * Pass the caller's ownership token for active-config cleanup: when a newer
+ * instance has already claimed the file, this cleanup becomes a no-op.
  */
-export function removeActiveConfigFile(path: string): Promise<void> {
+export function removeActiveConfigFile(path: string, owner: number = 0): Promise<void> {
   if (path.length === 0) {
     return Promise.resolve();
   }
   return enqueueActiveConfigFileIo(async (): Promise<void> => {
+    if (owner > 0 && activeConfigFileOwner !== 0 && activeConfigFileOwner !== owner) {
+      return;
+    }
     await unlinkActiveConfigFileQuietly(path);
     // A crash mid-atomic-write can leave the sibling `.tmp` copy behind.
     await unlinkActiveConfigFileQuietly(path + '.tmp');
+    if (owner > 0) {
+      if (activeConfigFileOwner === owner) { activeConfigFileOwner = 0; }
+    } else if (!isActiveConfigCandidatePath(path)) {
+      activeConfigFileOwner = 0;
+    }
   });
 }
 /** Max nested-group depth followed when resolving the live leaf proxy. */
@@ -2467,6 +2526,8 @@ export class ProxyManagerImpl implements IProxyManager {
   private subs: Subscriptions | null = null;
   private filesDir: string = '';
   private bundleCodeDir: string = '';
+  /** Monotonic owner token for mihomo_active.yaml writes/cleanup. */
+  private readonly activeConfigOwner: number = allocateActiveConfigOwner();
   private chainInjectionBuilder: ChainInjectionBuilder | null = null;
 
   // ---- runtime state ----
@@ -2962,7 +3023,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.listeners.splice(0, this.listeners.length);
     // P0-2: the shell/page is being torn down; the on-disk config (controller
     // secret + node credentials) must not survive in the app sandbox.
-    await removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
+    await removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME, this.activeConfigOwner);
   }
 
   // --------------------------------------------------------------------------
@@ -3338,7 +3399,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // P0-2: the kernel has stopped and will never re-read the file this
       // session — unlink it so the controller secret + node credentials do
       // not linger at rest in the app sandbox.
-      await removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
+      await removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME, this.activeConfigOwner);
       // Only a confirmed teardown supersedes errors from the previous route.
       this.lastError = '';
       this.snapshot.lastError = '';
@@ -3385,7 +3446,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (generation !== this.lifecycleGeneration) { return; }
       // Best-effort cleanup on the same teardown path: the kernel was asked
       // to stop, so the on-disk config must not outlive the disable.
-      await removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
+      await removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME, this.activeConfigOwner);
       this.fail(this.errText(err));
     } finally {
       this.busy = false;
@@ -3613,7 +3674,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (configRevisionAtStart !== this.configRevision ||
         settingsFingerprintAtBuild !== this.standbyConfigSettingsKey(settings.getCached())) {
         this.logInfo('standby probe kernel: config inputs changed during start');
-        await removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
+        await removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME, this.activeConfigOwner);
         this.restoreStandbyPorts();
         return false;
       }
@@ -3760,7 +3821,7 @@ export class ProxyManagerImpl implements IProxyManager {
       MihomoCore.stop();
       // The probe-only config holds node credentials + the controller secret;
       // never leave it at rest once the probe kernel is gone.
-      removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
+      removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME, this.activeConfigOwner);
       this.restoreStandbyPorts();
     }
     // Standby probes never seed a REAL chained runtime; a stale pool would
@@ -6771,7 +6832,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (!candidate) {
       const writeStartedAt: number = Date.now();
       try {
-        await writeActiveConfigFileAtomically(configPath, yaml);
+        await writeActiveConfigFileAtomically(configPath, yaml, this.activeConfigOwner);
       } catch (err) {
         timing.writeMs = Date.now() - writeStartedAt;
         return fail('config write failed: ' + this.errText(err));
@@ -10263,7 +10324,7 @@ export class ProxyManagerImpl implements IProxyManager {
       const proof: number = await this.writeRoute(group, leaf, generation, epoch, id,
         STARTUP_PROBE_TIMEOUT_MS, proofDeadline);
       if (proof <= 0 || !this.routeCurrent(generation, epoch, id)) { return this.rejectHotReload('proofTimeout'); }
-      await renameActiveConfigFile(candidate, active);
+      await renameActiveConfigFile(candidate, active, this.activeConfigOwner);
       committed = true;
       this.selectionRevision++;
       this.configRevision++;
