@@ -18,6 +18,7 @@ export function stableProxyIngressKey(mixedPort: number, networkEpoch: number,
 }
 
 export class WebEgressGate {
+  private static readonly ADVANCED_SECURITY_READY_KEY: string = 'muse_advanced_security_udp_disabled';
   private static port: number = 0;
   private static ingressApplied: boolean = false;
   private static initializing: Promise<void> | null = null;
@@ -75,6 +76,14 @@ export class WebEgressGate {
 
   static isProtected(): boolean {
     return WebEgressGate.ingressApplied;
+  }
+
+  private static advancedSecurityReady(): boolean {
+    try {
+      return AppStorage.get<boolean>(WebEgressGate.ADVANCED_SECURITY_READY_KEY) === true;
+    } catch (err) {
+      return false;
+    }
   }
 
   static initialize(): Promise<void> {
@@ -200,6 +209,11 @@ export class WebEgressGate {
    */
   static open(proxyRequired: boolean, mixedPort: number, directNetworkId: number, key: string = ''): boolean {
     if (!WebEgressGate.ingressApplied) {
+      return false;
+    }
+    if (proxyRequired && !WebEgressGate.advancedSecurityReady()) {
+      WebEgressGate.block();
+      appLogger.error('WebEgressGate', 'proxy route denied: ArkWeb security hardening unavailable');
       return false;
     }
     const port: number = proxyRequired ? mixedPort : 0;
