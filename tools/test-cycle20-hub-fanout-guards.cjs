@@ -164,12 +164,18 @@ test('P1-5: only the header and the selected slot follow traffic and ordinary pu
 
 test('P1-5: mount only on first visit, keep hidden bodies mounted and out of hit testing', () => {
   const timers = [];
+  const idleCallbacks = [];
   const Sheet = compile(`class Harness {
     ${hub.match(/@State private visited\w+: boolean = \w+;/g).join('\n').replaceAll('@State ', '')}
+    lifecycleEpoch = 0;
+    disposed = false;
+    initialTabMountPending = false;
     tabMountTimer = -1;
     lastMountedTab = HubTab.ACCOUNTS;
-    ${blocks(hub, 'aboutToAppear', 'onCurrentTabChanged', 'isTabVisited', 'isTabBodyVisible', 'markTabVisited')}
-  }`, { HubTab,
+    segmentTrackInnerWidthVp = 0;
+    getUIContext() { return { postFrameCallback: callbacks => idleCallbacks.push(callbacks.onIdle) }; }
+    ${blocks(hub, 'aboutToAppear', 'aboutToDisappear', 'onCurrentTabChanged', 'isTabVisited', 'isTabBodyVisible', 'markTabVisited')}
+  }`, { HubTab, idleCallbacks,
     setTimeout: (callback, delay) => { assert.equal(delay, 0); timers.push(callback); return timers.length; },
     clearTimeout: () => {}
   });
@@ -185,6 +191,9 @@ test('P1-5: mount only on first visit, keep hidden bodies mounted and out of hit
     sheet.currentTab = index;
     sheet.aboutToAppear();
     const visited = new Set([index]);
+    assert.equal(sheet.isTabVisited(index), false, 'initial tab waits until the first frame is idle');
+    idleCallbacks.shift()();
+    assert.equal(sheet.isTabVisited(index), true, 'initial tab mounts after yielding the first frame');
     for (const next of [index, 2, 0, 1, index]) {
       const changed = next !== sheet.currentTab;
       const previousMounted = sheet.lastMountedTab;
@@ -206,6 +215,14 @@ test('P1-5: mount only on first visit, keep hidden bodies mounted and out of hit
         [0, 1, 2].map(i => visited.has(i)));
     }
   }
+  const disposedSheet = new Sheet();
+  disposedSheet.currentTab = HubTab.PROXY;
+  disposedSheet.aboutToAppear();
+  const pendingInitialMount = idleCallbacks.shift();
+  disposedSheet.aboutToDisappear();
+  pendingInitialMount();
+  assert.equal(disposedSheet.isTabVisited(HubTab.PROXY), false,
+    'closing before the first idle frame cancels the initial tab mount');
 });
 
 test('P2-6: both drawer callbacks reject disposed and remounted frames and still toggle live', () => {

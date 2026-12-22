@@ -345,20 +345,30 @@ export struct ControlHubSheet {
   private disposed: boolean = false;
   private lifecycleEpoch: number = 0;
   private tabMountTimer: number = -1;
+  private initialTabMountPending: boolean = false;
   /** Last mounted body remains visible until a first-visit body is ready. */
   private lastMountedTab: HubTab = HubTab.ACCOUNTS;
 
   aboutToAppear(): void {
     this.disposed = false;
-    // Cold open: only the initially selected tab is built now; the other two
-    // mount lazily on their first visit (P2-7).
-    this.lastMountedTab = this.currentTab;
-    this.markTabVisited(this.currentTab);
+    this.lifecycleEpoch += 1;
+    this.initialTabMountPending = true;
+    const epoch: number = this.lifecycleEpoch;
+    this.getUIContext().postFrameCallback({
+      onFrame: (): void => {},
+      onIdle: (): void => {
+        if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
+        this.initialTabMountPending = false;
+        this.lastMountedTab = this.currentTab;
+        this.markTabVisited(this.currentTab);
+      }
+    });
   }
 
   aboutToDisappear(): void {
     this.disposed = true;
     this.lifecycleEpoch++;
+    this.initialTabMountPending = false;
     if (this.tabMountTimer !== -1) {
       clearTimeout(this.tabMountTimer);
       this.tabMountTimer = -1;
@@ -378,6 +388,7 @@ export struct ControlHubSheet {
   onCurrentTabChanged(): void {
     // Arm only on a tab change AFTER measurement. The percent-to-vp swap must snap.
     this.measuredReady = this.segmentTrackInnerWidthVp > 0;
+    if (this.initialTabMountPending) { return; }
     if (this.tabMountTimer !== -1) {
       clearTimeout(this.tabMountTimer);
       this.tabMountTimer = -1;
@@ -982,6 +993,9 @@ export struct ControlHubSheet {
   @Builder
   private activeTabBody() {
     Stack({ alignContent: Alignment.TopStart }) {
+      if (!this.visitedAccounts && !this.visitedProxy && !this.visitedAdvanced) {
+        this.emptySlot()
+      }
       if (this.visitedAccounts) {
         Column() {
           this.accountsTabBuilder()
