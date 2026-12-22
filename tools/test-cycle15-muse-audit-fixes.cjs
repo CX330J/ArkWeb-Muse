@@ -443,7 +443,9 @@ Module._load = function (name, parent, main) {
     nativeCalls++; return JSON.stringify(normalize(JSON.parse(raw)));
   } } };
   if (name.endsWith('/filter/RegionDict')) return { classifyNodeRegion: () => ({ code: 'XX', label: '', tier: 0 }) };
-  if (name.endsWith('/config/ConfigBuilder')) return { q: value => JSON.stringify(String(value)) };
+  if (name.endsWith('/config/ConfigBuilder')) {
+    return { q: value => JSON.stringify(String(value)), isInfoOrJunkText: () => false };
+  }
   return originalLoad.call(this, name, parent, main);
 };
 const loader = require(path.join(root, 'proxy/subscription/SubscriptionLoader.ets'));

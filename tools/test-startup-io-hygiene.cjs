@@ -40,7 +40,9 @@ Module._load = function (name, parent, main) {
   if (name.endsWith('/filter/RegionDict')) {
     return { classifyNodeRegion() { return { code: 'XX', label: '', tier: 0 }; } };
   }
-  if (name.endsWith('/config/ConfigBuilder')) return { q: value => String(value) };
+  if (name.endsWith('/config/ConfigBuilder')) {
+    return { q: value => String(value), isInfoOrJunkText: () => false };
+  }
   return origLoad.call(this, name, parent, main);
 };
 
