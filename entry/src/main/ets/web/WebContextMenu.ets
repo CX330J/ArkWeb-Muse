@@ -324,6 +324,13 @@ export struct WebContextMenuView {
   };
   onSaved: (ok: boolean) => void = (_ok: boolean) => {
   };
+  /**
+   * P2-14: tells the shell the menu is done so it hides the popup and clears
+   * its overlay flag. Closing only the native result left the popup on screen
+   * after 拷贝, and the next Back press was spent on the stale overlay.
+   */
+  onDismiss: () => void = (): void => {
+  };
   /** Ability context used for the gallery write. */
   hostContext: common.UIAbilityContext | null = null;
 
@@ -352,13 +359,22 @@ export struct WebContextMenuView {
     return this.isDark ? '#3A3A3A' : '#EEEEEE';
   }
 
-  /** Close exactly once per interaction — never leave ArkWeb frozen. */
+  /**
+   * Close the native result exactly once per interaction (never leave ArkWeb
+   * frozen) and always tell the shell to hide the popup. The shell is notified
+   * first so its own close path finds no result left to close twice.
+   */
   private closeMenu(): void {
     const result: WebContextMenuResult | null = this.menuResult;
+    this.menuResult = null;
+    try {
+      this.onDismiss();
+    } catch (err) {
+      appLogger.warn(TAG, 'menu dismiss callback failed: ' + describeCatchError(err));
+    }
     if (result === null) {
       return;
     }
-    this.menuResult = null;
     try {
       result.closeContextMenu();
     } catch (err) {
