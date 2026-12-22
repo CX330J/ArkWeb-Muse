@@ -7,6 +7,7 @@ import { decodeBase64Url, encodeBase64Url, TokenCipher } from '../.test-dist/cry
 import { decodeJwtPart } from '../.test-dist/huawei.js';
 
 const schema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
+const failureStatusMigration = readFileSync(new URL('../migrations/0001_notify_device_failure_status.sql', import.meta.url), 'utf8');
 const installationA = 'a'.repeat(32);
 const installationB = 'b'.repeat(32);
 const installCredentialA = '1'.repeat(64);
@@ -22,13 +23,15 @@ let providerCalls = [];
 let originalFetch;
 
 class D1StatementMock {
-  constructor(database, sql) { this.database = database; this.sql = sql; this.values = []; }
+  constructor(database, sql, owner) { this.database = database; this.owner = owner; this.sql = sql; this.values = []; }
   bind(...values) { this.values = values; return this; }
   async run() {
+    this.owner.runCalls += 1;
     const result = this.database.prepare(this.sql).run(...this.values);
     return { success: true, meta: { changes: Number(result.changes), last_row_id: Number(result.lastInsertRowid) } };
   }
   async first(columnName) {
+    this.owner.firstCalls += 1;
     const row = this.database.prepare(this.sql).get(...this.values);
     if (row === undefined) return null;
     return columnName ? row[columnName] ?? null : row;
@@ -37,10 +40,21 @@ class D1StatementMock {
 }
 
 class D1Mock {
-  constructor() { this.database = new DatabaseSync(':memory:'); this.database.exec('PRAGMA foreign_keys = ON'); }
+  constructor() {
+    this.database = new DatabaseSync(':memory:');
+    this.database.exec('PRAGMA foreign_keys = ON');
+    this.firstCalls = 0;
+    this.runCalls = 0;
+    this.batchCalls = 0;
+  }
   exec(sql) { this.database.exec(sql); }
-  prepare(sql) { return new D1StatementMock(this.database, sql); }
-  async batch(statements) { const results = []; for (const statement of statements) results.push(await statement.run()); return results; }
+  prepare(sql) { return new D1StatementMock(this.database, sql, this); }
+  async batch(statements) {
+    this.batchCalls += 1;
+    const results = [];
+    for (const statement of statements) results.push(await statement.run());
+    return results;
+  }
 }
 
 function toBase64(bytes) {
@@ -65,6 +79,7 @@ async function json(response) { return JSON.parse(await response.text()); }
 function createFixture(options = {}) {
   const database = new D1Mock();
   database.exec(schema);
+  database.exec(failureStatusMigration);
   return { database, env: {
     DB: database,
     TOKEN_ENCRYPTION_KEY: encodeBase64Url(crypto.getRandomValues(new Uint8Array(32))),
@@ -144,6 +159,8 @@ test('health, registration, preferences, and AES-GCM token round trip', async ()
   assert.equal(status.registered, true);
   assert.equal(status.paired, false);
   assert.equal(status.showBody, true);
+  assert.equal(status.tokenValid, true);
+  assert.equal(status.lastFailureCode, null);
   assert.equal('pushToken' in status, false);
   const patched = await request(fixture, `/v1/notify-devices/${installationA}`, {
     method: 'PATCH', headers: { Authorization: `Bearer ${installCredentialA}` }, data: { enabled: true, showBody: false },
@@ -152,7 +169,26 @@ test('health, registration, preferences, and AES-GCM token round trip', async ()
   assert.equal((await json(patched)).showBody, false);
 });
 
-test('pairing is one-time, expires, rotates keys, and locks brute force', async () => {
+test('pairing can refresh the push token in one D1 batch', async () => {
+  const fixture = createFixture();
+  await register(fixture);
+  fixture.database.firstCalls = 0;
+  fixture.database.batchCalls = 0;
+  const createdResponse = await request(fixture, '/v1/pairings', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${installCredentialA}` },
+    data: { pushToken: pushTokenB },
+  });
+  assert.equal(createdResponse.status, 201);
+  assert.equal(fixture.database.firstCalls, 1);
+  assert.equal(fixture.database.batchCalls, 1);
+  const raw = fixture.database.database.prepare('SELECT push_token FROM notify_devices WHERE installation_id = ?').get(installationA);
+  assert.equal(raw.push_token.includes(pushTokenB), false);
+  const cipher = new TokenCipher(fixture.env.TOKEN_ENCRYPTION_KEY);
+  assert.equal(await cipher.decrypt('notify_token', installationA, raw.push_token), pushTokenB);
+});
+
+test('pairing is one-time, expires, rotates keys, and fairly rate limits shared IPs', async () => {
   const fixture = createFixture();
   await register(fixture);
   const first = await pair(fixture);
@@ -170,14 +206,51 @@ test('pairing is one-time, expires, rotates keys, and locks brute force', async 
   const expired = await request(expiredFixture, '/v1/pairings/claim', { method: 'POST', headers: { 'CF-Connecting-IP': '198.51.100.13' }, data: { code: created.code } });
   assert.equal(expired.status, 403);
   currentTime = baseTime;
-  const lockedFixture = createFixture();
-  await register(lockedFixture);
+  const sharedIpFixture = createFixture();
+  await register(sharedIpFixture);
+  await register(sharedIpFixture, installationB, installCredentialB, pushTokenB);
+  const sharedIp = '198.51.100.14';
   for (let attempt = 0; attempt < 8; attempt += 1) {
-    const failure = await request(lockedFixture, '/v1/pairings/claim', { method: 'POST', headers: { 'CF-Connecting-IP': '198.51.100.14' }, data: { code: 'AAAA-AAAA' } });
+    const failure = await request(sharedIpFixture, '/v1/pairings/claim', { method: 'POST', headers: { 'CF-Connecting-IP': sharedIp }, data: { code: 'AAAA-AAAA' } });
     assert.equal(failure.status, 403);
   }
-  const locked = await request(lockedFixture, '/v1/pairings/claim', { method: 'POST', headers: { 'CF-Connecting-IP': '198.51.100.14' }, data: { code: 'AAAA-AAAA' } });
-  assert.equal(locked.status, 429);
+  const secondTenantCode = await request(sharedIpFixture, '/v1/pairings', {
+    method: 'POST', headers: { Authorization: `Bearer ${installCredentialB}` },
+  });
+  const secondTenantPairing = await json(secondTenantCode);
+  const sharedIpClaim = await request(sharedIpFixture, '/v1/pairings/claim', {
+    method: 'POST', headers: { 'CF-Connecting-IP': sharedIp }, data: { code: secondTenantPairing.code },
+  });
+  assert.equal(sharedIpClaim.status, 201);
+
+  const limitedFixture = createFixture();
+  await register(limitedFixture);
+  const validCodeResponse = await request(limitedFixture, '/v1/pairings', {
+    method: 'POST', headers: { Authorization: `Bearer ${installCredentialA}` },
+  });
+  const validCode = (await json(validCodeResponse)).code;
+  const limitedIp = '198.51.100.15';
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    const failure = await request(limitedFixture, '/v1/pairings/claim', { method: 'POST', headers: { 'CF-Connecting-IP': limitedIp }, data: { code: 'AAAA-AAAA' } });
+    assert.equal(failure.status, 403);
+  }
+  const limited = await request(limitedFixture, '/v1/pairings/claim', {
+    method: 'POST', headers: { 'CF-Connecting-IP': limitedIp }, data: { code: 'AAAA-AAAA' },
+  });
+  assert.equal(limited.status, 429);
+  assert.equal((await json(limited)).error, 'rate_limited');
+  assert.equal(limited.headers.get('retry-after'), '1');
+  assert.equal(limited.headers.get('ratelimit-limit'), '60');
+  assert.equal(limited.headers.get('ratelimit-remaining'), '0');
+  assert.equal(limited.headers.get('ratelimit-reset'), '1');
+  for (const header of ['retry-after', 'ratelimit-limit', 'ratelimit-remaining', 'ratelimit-reset']) {
+    assert.match(limited.headers.get(header), /^\d+$/);
+  }
+  currentTime = baseTime + 60;
+  const recovered = await request(limitedFixture, '/v1/pairings/claim', {
+    method: 'POST', headers: { 'CF-Connecting-IP': limitedIp }, data: { code: validCode },
+  });
+  assert.equal(recovered.status, 201);
 });
 
 test('notify validates input, isolates devices, and builds exact Huawei payload and JWT', async () => {
@@ -221,6 +294,44 @@ test('notify validates input, isolates devices, and builds exact Huawei payload 
   assert.ok(statusB.lastNotificationAt > 0);
 });
 
+test('invalid Huawei tokens return 410, persist safe status, and clear after re-registration', async () => {
+  const fixture = createFixture();
+  await register(fixture);
+  const key = (await pair(fixture)).deviceKey;
+  const originalFetch = globalThis.fetch;
+  let invalidTokenCalls = 0;
+  globalThis.fetch = async () => {
+    invalidTokenCalls += 1;
+    return new Response(JSON.stringify({ code: '80300007' }), { status: 400 });
+  };
+  try {
+    const rejected = await request(fixture, '/v1/notify', {
+      method: 'POST', headers: { Authorization: `Bearer ${key}` }, data: { title: 'invalid token', body: '' },
+    });
+    assert.equal(rejected.status, 410);
+    assert.deepEqual(await json(rejected), { error: 'device_token_invalid' });
+    const status = await json(await request(fixture, `/v1/notify-devices/${installationA}`, {
+      headers: { Authorization: `Bearer ${installCredentialA}` },
+    }));
+    assert.equal(status.tokenValid, false);
+    assert.equal(status.lastFailureCode, '80300007');
+    assert.equal('pushToken' in status, false);
+    const repeated = await request(fixture, '/v1/notify', {
+      method: 'POST', headers: { Authorization: `Bearer ${key}` }, data: { title: 'retry', body: '' },
+    });
+    assert.equal(repeated.status, 410);
+    assert.equal(invalidTokenCalls, 1);
+    await register(fixture, installationA, installCredentialA, pushTokenB);
+    const refreshed = await json(await request(fixture, `/v1/notify-devices/${installationA}`, {
+      headers: { Authorization: `Bearer ${installCredentialA}` },
+    }));
+    assert.equal(refreshed.tokenValid, true);
+    assert.equal(refreshed.lastFailureCode, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('showBody, enabled, rate limits, and key revocation are enforced', async () => {
   const fixture = createFixture();
   await register(fixture);
@@ -241,12 +352,20 @@ test('showBody, enabled, rate limits, and key revocation are enforced', async ()
   await register(minuteFixture);
   const minuteKey = (await pair(minuteFixture)).deviceKey;
   for (let count = 0; count < 2; count += 1) assert.equal((await request(minuteFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${minuteKey}` }, data: { title: `m${count}`, body: '' } })).status, 202);
-  assert.equal((await request(minuteFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${minuteKey}` }, data: { title: 'm2', body: '' } })).status, 429);
+  const minuteLimited = await request(minuteFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${minuteKey}` }, data: { title: 'm2', body: '' } });
+  assert.equal(minuteLimited.status, 429);
+  assert.equal(minuteLimited.headers.get('ratelimit-limit'), '2');
+  assert.equal(minuteLimited.headers.get('ratelimit-remaining'), '0');
+  assert.equal(minuteLimited.headers.get('retry-after'), '60');
   const dailyFixture = createFixture({ daily: 2, minute: 60 });
   await register(dailyFixture);
   const dailyKey = (await pair(dailyFixture)).deviceKey;
   for (let count = 0; count < 2; count += 1) assert.equal((await request(dailyFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${dailyKey}` }, data: { title: `d${count}`, body: '' } })).status, 202);
-  assert.equal((await request(dailyFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${dailyKey}` }, data: { title: 'd2', body: '' } })).status, 429);
+  const dailyLimited = await request(dailyFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${dailyKey}` }, data: { title: 'd2', body: '' } });
+  assert.equal(dailyLimited.status, 429);
+  assert.equal(dailyLimited.headers.get('ratelimit-limit'), '2');
+  assert.equal(dailyLimited.headers.get('ratelimit-remaining'), '0');
+  assert.equal(dailyLimited.headers.get('retry-after'), '86400');
 });
 
 test('MCP supports initialize, tools/list, tools/call, and rejects URL-only credentials', async () => {

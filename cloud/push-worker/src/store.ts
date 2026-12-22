@@ -2,8 +2,7 @@ import { randomBytes, randomHex, sha256Hex, TokenCipher, encodeBase64Url } from 
 
 export const PAIRING_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const PAIRING_ATTEMPT_WINDOW = 60;
-export const PAIRING_ATTEMPT_LIMIT = 8;
-export const PAIRING_LOCK_SECONDS = 300;
+export const PAIRING_ATTEMPT_LIMIT = 60;
 export const NOTIFY_TTL = 600;
 export const NOTIFY_LOG_RETENTION = 7 * 86400;
 export const GENERIC_BODY = '你有一条新的 Muse 通知。';
@@ -19,6 +18,8 @@ interface DeviceRow extends D1Record {
   created_at: number;
   token_updated_at: number;
   last_active_at: number;
+  token_invalid_at: number | null;
+  last_failure_code: string | null;
 }
 
 interface PairingRow extends D1Record {
@@ -36,6 +37,8 @@ interface PairingAttemptRow extends D1Record {
 interface CountRow extends D1Record {
   daily: number | null;
   minute: number | null;
+  daily_oldest: number | null;
+  minute_oldest: number | null;
 }
 
 export interface NotifyStatus {
@@ -47,6 +50,8 @@ export interface NotifyStatus {
   createdAt: number;
   tokenUpdatedAt: number;
   lastActiveAt: number;
+  tokenValid: boolean;
+  lastFailureCode: string | null;
 }
 
 export interface NotificationJob {
@@ -59,8 +64,12 @@ export interface NotificationJob {
 }
 
 export type PairingClaim = { outcome: 'ok'; deviceKey: string } | {
-  outcome: 'invalid_pairing' | 'rate_limited';
+  outcome: 'invalid_pairing';
   deviceKey: '';
+} | {
+  outcome: 'rate_limited';
+  deviceKey: '';
+  retryAfterSeconds: number;
 };
 
 export class NotifyStore {
@@ -110,15 +119,17 @@ export class NotifyStore {
     now: number,
   ): Promise<boolean> {
     const credentialHash = await this.credentialHash(credential);
-    const current = await this.db.prepare(
-      'SELECT credential_hash FROM notify_devices WHERE installation_id = ?',
-    ).bind(installationId).first<{ credential_hash: string }>();
+    const [current, credentialOwner] = await Promise.all([
+      this.db.prepare(
+        'SELECT credential_hash FROM notify_devices WHERE installation_id = ?',
+      ).bind(installationId).first<{ credential_hash: string }>(),
+      this.db.prepare(
+        'SELECT installation_id FROM notify_devices WHERE credential_hash = ?',
+      ).bind(credentialHash).first<{ installation_id: string }>(),
+    ]);
     if (current && current.credential_hash !== credentialHash) {
       return false;
     }
-    const credentialOwner = await this.db.prepare(
-      'SELECT installation_id FROM notify_devices WHERE credential_hash = ?',
-    ).bind(credentialHash).first<{ installation_id: string }>();
     if (credentialOwner && credentialOwner.installation_id !== installationId) {
       return false;
     }
@@ -143,7 +154,7 @@ export class NotifyStore {
     }
     await this.db.prepare(
       `UPDATE notify_devices SET push_token = ?, enabled = ?, show_body = ?,
-        token_updated_at = ?, last_active_at = ?
+        token_updated_at = ?, last_active_at = ?, token_invalid_at = NULL, last_failure_code = NULL
        WHERE installation_id = ? AND credential_hash = ?`,
     ).bind(
       encryptedToken,
@@ -163,30 +174,38 @@ export class NotifyStore {
   ): Promise<NotifyStatus | null> {
     const credentialHash = await this.credentialHash(credential);
     const row = await this.db.prepare(
-      `SELECT enabled, show_body, created_at, token_updated_at, last_active_at
-       FROM notify_devices WHERE installation_id = ? AND credential_hash = ?`,
+      `SELECT d.enabled, d.show_body, d.created_at, d.token_updated_at, d.last_active_at,
+        d.token_invalid_at, d.last_failure_code,
+        EXISTS (
+          SELECT 1 FROM notify_device_keys k
+          WHERE k.installation_id = d.installation_id AND k.revoked_at IS NULL
+        ) AS paired,
+        COALESCE((
+          SELECT MAX(l.created_at) FROM notify_log l
+          WHERE l.installation_id = d.installation_id AND l.result_code = 'sent'
+        ), 0) AS last_notification_at
+       FROM notify_devices d
+       WHERE d.installation_id = ? AND d.credential_hash = ?`,
     ).bind(installationId, credentialHash).first<Pick<DeviceRow,
-      'enabled' | 'show_body' | 'created_at' | 'token_updated_at' | 'last_active_at'>>();
+      'enabled' | 'show_body' | 'created_at' | 'token_updated_at' | 'last_active_at'
+      | 'token_invalid_at' | 'last_failure_code'> & {
+        paired: number;
+        last_notification_at: number;
+      }>();
     if (!row) {
       return null;
     }
-    const paired = await this.db.prepare(
-      `SELECT 1 AS paired FROM notify_device_keys
-       WHERE installation_id = ? AND revoked_at IS NULL LIMIT 1`,
-    ).bind(installationId).first<{ paired: number }>();
-    const latest = await this.db.prepare(
-      `SELECT MAX(created_at) AS last_notification_at FROM notify_log
-       WHERE installation_id = ? AND result_code = 'sent'`,
-    ).bind(installationId).first<{ last_notification_at: number | null }>();
     return {
       registered: true,
-      paired: Boolean(paired),
+      paired: row.paired === 1,
       enabled: row.enabled === 1,
       showBody: row.show_body === 1,
-      lastNotificationAt: latest?.last_notification_at ?? 0,
+      lastNotificationAt: row.last_notification_at,
       createdAt: row.created_at,
       tokenUpdatedAt: row.token_updated_at,
       lastActiveAt: row.last_active_at,
+      tokenValid: row.token_invalid_at === null,
+      lastFailureCode: row.last_failure_code,
     };
   }
 
@@ -224,77 +243,103 @@ export class NotifyStore {
   }
 
   public async createPairing(
-    installationId: string,
     credential: string,
     now: number,
     ttl: number,
+    token?: string,
   ): Promise<{ code: string; expiresAt: number } | null> {
     const credentialHash = await this.credentialHash(credential);
     const device = await this.db.prepare(
-      `SELECT installation_id FROM notify_devices
-       WHERE installation_id = ? AND credential_hash = ?`,
-    ).bind(installationId, credentialHash).first<{ installation_id: string }>();
+      'SELECT installation_id FROM notify_devices WHERE credential_hash = ?',
+    ).bind(credentialHash).first<{ installation_id: string }>();
     if (!device) {
       return null;
     }
+    const installationId = device.installation_id;
     const code = this.newPairingCode();
     const codeHash = await this.hash(code);
     const expiresAt = now + ttl;
-    await this.db.prepare(
+    const statements: D1PreparedStatement[] = [];
+    if (token !== undefined) {
+      statements.push(this.db.prepare(
+        `UPDATE notify_devices SET push_token = ?, token_updated_at = ?, last_active_at = ?,
+           token_invalid_at = NULL, last_failure_code = NULL
+         WHERE installation_id = ? AND credential_hash = ?`,
+      ).bind(await this.seal('token', installationId, token), now, now, installationId, credentialHash));
+    }
+    statements.push(this.db.prepare(
       `UPDATE notify_pairings SET used_at = ?
        WHERE installation_id = ? AND used_at IS NULL`,
-    ).bind(now, installationId).run();
-    await this.db.prepare(
+    ).bind(now, installationId));
+    statements.push(this.db.prepare(
       `INSERT INTO notify_pairings (code_hash, installation_id, created_at, expires_at)
        VALUES (?, ?, ?, ?)`,
-    ).bind(codeHash, installationId, now, expiresAt).run();
+    ).bind(codeHash, installationId, now, expiresAt));
+    await this.db.batch(statements);
     return { code, expiresAt };
   }
 
-  private async pairingRateLimited(clientHash: string, now: number): Promise<boolean> {
+  private async pairingRateLimited(
+    clientHash: string,
+    now: number,
+  ): Promise<{ limited: boolean; retryAfterSeconds: number }> {
     const row = await this.db.prepare(
       `SELECT window_started_at, attempts, locked_until
        FROM notify_pairing_attempts WHERE client_hash = ?`,
     ).bind(clientHash).first<PairingAttemptRow>();
-    if (!row) {
-      return false;
+    let tokens = PAIRING_ATTEMPT_LIMIT;
+    if (row && row.window_started_at > now - PAIRING_ATTEMPT_WINDOW) {
+      if (row.locked_until > 0 && row.locked_until <= now) {
+        tokens = Math.min(PAIRING_ATTEMPT_LIMIT, row.attempts + Math.max(0, now - row.locked_until));
+      } else if (row.locked_until === 0) {
+        tokens = Math.min(
+          PAIRING_ATTEMPT_LIMIT,
+          PAIRING_ATTEMPT_LIMIT - row.attempts + Math.max(0, now - row.window_started_at),
+        );
+      }
     }
-    if (row.locked_until > now) {
-      return true;
-    }
-    return row.window_started_at > now - PAIRING_ATTEMPT_WINDOW
-      && row.attempts >= PAIRING_ATTEMPT_LIMIT;
+    const limited = tokens < 1;
+    return {
+      limited,
+      retryAfterSeconds: limited ? Math.max(1, Math.ceil(1 - tokens)) : 0,
+    };
   }
 
   private async recordPairingFailure(clientHash: string, now: number): Promise<void> {
-    const row = await this.db.prepare(
-      `SELECT window_started_at, attempts FROM notify_pairing_attempts
-       WHERE client_hash = ?`,
-    ).bind(clientHash).first<Pick<PairingAttemptRow, 'window_started_at' | 'attempts'>>();
-    if (!row || row.window_started_at <= now - PAIRING_ATTEMPT_WINDOW) {
-      await this.db.prepare(
-        `INSERT INTO notify_pairing_attempts
-         (client_hash, window_started_at, attempts, locked_until)
-         VALUES (?, ?, 1, 0)
-         ON CONFLICT (client_hash) DO UPDATE SET
-           window_started_at = excluded.window_started_at,
-           attempts = 1,
-           locked_until = 0`,
-      ).bind(clientHash, now).run();
-      return;
-    }
-    const attempts = row.attempts + 1;
-    const lockedUntil = attempts >= PAIRING_ATTEMPT_LIMIT ? now + PAIRING_LOCK_SECONDS : 0;
     await this.db.prepare(
-      `UPDATE notify_pairing_attempts SET attempts = ?, locked_until = ?
-       WHERE client_hash = ?`,
-    ).bind(attempts, lockedUntil, clientHash).run();
+      `INSERT INTO notify_pairing_attempts
+       (client_hash, window_started_at, attempts, locked_until)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (client_hash) DO UPDATE SET
+         attempts = MAX(0, MIN(?, CASE
+           WHEN notify_pairing_attempts.window_started_at <= excluded.window_started_at - ? THEN ?
+           WHEN notify_pairing_attempts.locked_until > excluded.window_started_at THEN ?
+           WHEN notify_pairing_attempts.locked_until > 0 THEN
+             notify_pairing_attempts.attempts + MAX(0, excluded.window_started_at - notify_pairing_attempts.locked_until)
+           ELSE
+             ? - notify_pairing_attempts.attempts
+             + MAX(0, excluded.window_started_at - notify_pairing_attempts.window_started_at)
+         END) - 1),
+         window_started_at = excluded.window_started_at,
+         locked_until = excluded.locked_until`,
+    ).bind(
+      clientHash,
+      now,
+      PAIRING_ATTEMPT_LIMIT - 1,
+      now,
+      PAIRING_ATTEMPT_LIMIT,
+      PAIRING_ATTEMPT_WINDOW,
+      PAIRING_ATTEMPT_LIMIT,
+      PAIRING_ATTEMPT_LIMIT,
+      PAIRING_ATTEMPT_LIMIT,
+    ).run();
   }
 
   public async claimPairing(code: string, now: number, clientKey: string): Promise<PairingClaim> {
     const clientHash = await this.clientHash(clientKey);
-    if (await this.pairingRateLimited(clientHash, now)) {
-      return { outcome: 'rate_limited', deviceKey: '' };
+    const rateLimit = await this.pairingRateLimited(clientHash, now);
+    if (rateLimit.limited) {
+      return { outcome: 'rate_limited', deviceKey: '', retryAfterSeconds: rateLimit.retryAfterSeconds };
     }
     const codeHash = await this.hash(code);
     const pairing = await this.db.prepare(
@@ -315,18 +360,18 @@ export class NotifyStore {
     }
     const deviceKey = encodeBase64Url(randomBytes(32));
     const keyHash = await this.hash(deviceKey);
-    await this.db.prepare(
-      `UPDATE notify_device_keys SET revoked_at = ?
-       WHERE installation_id = ? AND revoked_at IS NULL`,
-    ).bind(now, pairing.installation_id).run();
-    await this.db.prepare(
-      `INSERT INTO notify_device_keys
-       (key_hash, installation_id, scope, created_at, last_used_at, revoked_at)
-       VALUES (?, ?, 'notify', ?, 0, NULL)`,
-    ).bind(keyHash, pairing.installation_id, now).run();
-    await this.db.prepare(
-      'DELETE FROM notify_pairing_attempts WHERE client_hash = ?',
-    ).bind(clientHash).run();
+    await this.db.batch([
+      this.db.prepare(
+        `UPDATE notify_device_keys SET revoked_at = ?
+         WHERE installation_id = ? AND revoked_at IS NULL`,
+      ).bind(now, pairing.installation_id),
+      this.db.prepare(
+        `INSERT INTO notify_device_keys
+         (key_hash, installation_id, scope, created_at, last_used_at, revoked_at)
+         VALUES (?, ?, 'notify', ?, 0, NULL)`,
+      ).bind(keyHash, pairing.installation_id, now),
+      this.db.prepare('DELETE FROM notify_pairing_attempts WHERE client_hash = ?').bind(clientHash),
+    ]);
     return { outcome: 'ok', deviceKey };
   }
 
@@ -366,7 +411,14 @@ export class NotifyStore {
     now: number,
     dailyLimit: number,
     minuteLimit: number,
-  ): Promise<{ status: 'ok' | 'invalid_credential' | 'notifications_disabled' | 'rate_limited'; job?: NotificationJob }> {
+  ): Promise<{
+    status: 'ok' | 'invalid_credential' | 'notifications_disabled' | 'device_token_invalid';
+    job?: NotificationJob;
+  } | {
+    status: 'rate_limited';
+    limit: number;
+    retryAfterSeconds: number;
+  }> {
     const keyHash = await this.hash(deviceKey);
     const key = await this.db.prepare(
       `SELECT installation_id FROM notify_device_keys
@@ -376,10 +428,15 @@ export class NotifyStore {
       return { status: 'invalid_credential' };
     }
     const device = await this.db.prepare(
-      `SELECT push_token, enabled, show_body FROM notify_devices WHERE installation_id = ?`,
-    ).bind(key.installation_id).first<Pick<DeviceRow, 'push_token' | 'enabled' | 'show_body'>>();
+      `SELECT push_token, enabled, show_body, token_invalid_at
+       FROM notify_devices WHERE installation_id = ?`,
+    ).bind(key.installation_id).first<Pick<DeviceRow,
+      'push_token' | 'enabled' | 'show_body' | 'token_invalid_at'>>();
     if (!device) {
       return { status: 'invalid_credential' };
+    }
+    if (device.token_invalid_at !== null) {
+      return { status: 'device_token_invalid' };
     }
     await this.db.prepare(
       'UPDATE notify_device_keys SET last_used_at = ? WHERE key_hash = ?',
@@ -393,11 +450,23 @@ export class NotifyStore {
     const counts = await this.db.prepare(
       `SELECT
          SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END) AS daily,
-         SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END) AS minute
+         SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END) AS minute,
+         MIN(CASE WHEN created_at > ? THEN created_at END) AS daily_oldest,
+         MIN(CASE WHEN created_at > ? THEN created_at END) AS minute_oldest
        FROM notify_log WHERE installation_id = ?`,
-    ).bind(now - 86400, now - 60, key.installation_id).first<CountRow>();
-    if ((counts?.daily ?? 0) >= dailyLimit || (counts?.minute ?? 0) >= minuteLimit) {
-      return { status: 'rate_limited' };
+    ).bind(now - 86400, now - 60, now - 86400, now - 60, key.installation_id).first<CountRow>();
+    const daily = counts?.daily ?? 0;
+    const minute = counts?.minute ?? 0;
+    const dailyReset = daily >= dailyLimit
+      ? Math.max(1, (counts?.daily_oldest ?? now) + 86400 - now)
+      : 0;
+    const minuteReset = minute >= minuteLimit
+      ? Math.max(1, (counts?.minute_oldest ?? now) + 60 - now)
+      : 0;
+    if (dailyReset || minuteReset) {
+      return dailyReset >= minuteReset
+        ? { status: 'rate_limited', limit: dailyLimit, retryAfterSeconds: dailyReset }
+        : { status: 'rate_limited', limit: minuteLimit, retryAfterSeconds: minuteReset };
     }
     const deliveryId = randomHex(16);
     const safeBody = device.show_body === 1 ? body : GENERIC_BODY;
@@ -437,23 +506,32 @@ export class NotifyStore {
   }
 
   public async markSent(deliveryId: string): Promise<void> {
-    await this.db.prepare(
-      `UPDATE notify_outbox SET state = 'sent', title = '', body = '', thread_id = ''
-       WHERE id = ? AND state = 'queued'`,
-    ).bind(deliveryId).run();
-    await this.db.prepare(
-      `UPDATE notify_log SET result_code = 'sent' WHERE id = ?`,
-    ).bind(deliveryId).run();
+    await this.db.batch([
+      this.db.prepare(
+        `UPDATE notify_outbox SET state = 'sent', title = '', body = '', thread_id = ''
+         WHERE id = ? AND state = 'queued'`,
+      ).bind(deliveryId),
+      this.db.prepare('UPDATE notify_log SET result_code = \'sent\' WHERE id = ?').bind(deliveryId),
+      this.db.prepare(
+        `UPDATE notify_devices SET token_invalid_at = NULL, last_failure_code = NULL
+         WHERE installation_id = (SELECT installation_id FROM notify_outbox WHERE id = ?)`,
+      ).bind(deliveryId),
+    ]);
   }
 
-  public async markFailed(deliveryId: string, providerCode = 'send_failed'): Promise<void> {
+  public async markFailed(deliveryId: string, providerCode: string, now: number): Promise<void> {
     const safeCode = /^[0-9]{8}$/.test(providerCode) ? providerCode : 'send_failed';
-    await this.db.prepare(
-      `UPDATE notify_outbox SET state = 'failed', title = '', body = '', thread_id = ''
-       WHERE id = ? AND state = 'queued'`,
-    ).bind(deliveryId).run();
-    await this.db.prepare(
-      'UPDATE notify_log SET result_code = ? WHERE id = ?',
-    ).bind(safeCode, deliveryId).run();
+    await this.db.batch([
+      this.db.prepare(
+        `UPDATE notify_outbox SET state = 'failed', title = '', body = '', thread_id = ''
+         WHERE id = ? AND state = 'queued'`,
+      ).bind(deliveryId),
+      this.db.prepare('UPDATE notify_log SET result_code = ? WHERE id = ?').bind(safeCode, deliveryId),
+      this.db.prepare(
+        `UPDATE notify_devices SET last_failure_code = ?,
+           token_invalid_at = CASE WHEN ? = '80300007' THEN ? ELSE token_invalid_at END
+         WHERE installation_id = (SELECT installation_id FROM notify_outbox WHERE id = ?)`,
+      ).bind(safeCode, safeCode, now, deliveryId),
+    ]);
   }
 }

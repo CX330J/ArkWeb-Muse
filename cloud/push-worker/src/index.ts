@@ -22,10 +22,26 @@ const maxRequestBytes = 16384;
 const textEncoder = new TextEncoder();
 
 export class ApiError extends Error {
-  public constructor(public readonly status: number, public readonly code: string) {
+  public constructor(
+    public readonly status: number,
+    public readonly code: string,
+    public readonly headers: Record<string, string> = {},
+  ) {
     super(code);
     this.name = 'ApiError';
   }
+}
+
+function rateLimitHeaders(limit: number, remaining: number, resetSeconds: number): Record<string, string> {
+  const safeLimit = Number.isSafeInteger(limit) ? Math.max(1, limit) : 1;
+  const safeRemaining = Number.isSafeInteger(remaining) ? Math.max(0, Math.min(safeLimit, remaining)) : 0;
+  const safeReset = Number.isSafeInteger(resetSeconds) ? Math.max(0, resetSeconds) : 0;
+  return {
+    'Retry-After': String(Math.max(1, safeReset)),
+    'RateLimit-Limit': String(safeLimit),
+    'RateLimit-Remaining': String(safeRemaining),
+    'RateLimit-Reset': String(safeReset),
+  };
 }
 
 function jsonResponse(status: number, data: unknown, extraHeaders: Record<string, string> = {}): Response {
@@ -140,14 +156,16 @@ async function sendNotification(
 ): Promise<{ accepted: true; deliveryId: string }> {
   const push = pushFor(env);
   const now = Math.floor(Date.now() / 1000);
+  const dailyLimit = parsePositiveInt(env.NOTIFY_DAILY_LIMIT, 60);
+  const minuteLimit = parsePositiveInt(env.NOTIFY_MINUTE_LIMIT, 3);
   const enqueueResult = await store.enqueue(
     deviceKey,
     title,
     body,
     threadId,
     now,
-    parsePositiveInt(env.NOTIFY_DAILY_LIMIT, 60),
-    parsePositiveInt(env.NOTIFY_MINUTE_LIMIT, 3),
+    dailyLimit,
+    minuteLimit,
   );
   if (enqueueResult.status === 'invalid_credential') {
     throw new ApiError(401, 'invalid_credential');
@@ -155,15 +173,25 @@ async function sendNotification(
   if (enqueueResult.status === 'notifications_disabled') {
     throw new ApiError(409, 'notifications_disabled');
   }
+  if (enqueueResult.status === 'device_token_invalid') {
+    throw new ApiError(410, 'device_token_invalid');
+  }
   if (enqueueResult.status === 'rate_limited') {
-    throw new ApiError(429, 'rate_limited');
+    throw new ApiError(
+      429,
+      'rate_limited',
+      rateLimitHeaders(enqueueResult.limit, 0, enqueueResult.retryAfterSeconds),
+    );
   }
   const job = enqueueResult.job as NotificationJob;
   try {
     await push.sendNotification(job.token, job.title, job.body, job.threadId);
   } catch (error) {
     const providerCode = error instanceof HuaweiPushError ? error.providerCode : 'provider_unavailable';
-    await store.markFailed(job.deliveryId, providerCode);
+    await store.markFailed(job.deliveryId, providerCode, now);
+    if (providerCode === '80300007') {
+      throw new ApiError(410, 'device_token_invalid');
+    }
     throw new ApiError(502, providerCode);
   }
   await store.markSent(job.deliveryId);
@@ -239,18 +267,21 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   }
   if (request.method === 'POST' && path === '/v1/pairings') {
     const credential = bearer(request, installCredentialPattern);
-    const installationId = await store.installationForCredential(credential);
-    if (!installationId) {
-      throw new ApiError(401, 'invalid_credential');
+    let token: string | undefined;
+    if (request.body) {
+      const data = await jsonBody(request);
+      if (data.pushToken !== undefined) {
+        token = textField(data, 'pushToken', tokenPattern);
+      }
     }
     const pairing = await store.createPairing(
-      installationId,
       credential,
       Math.floor(Date.now() / 1000),
       parsePositiveInt(env.PAIRING_CODE_TTL_SECONDS, 600),
+      token,
     );
     if (!pairing) {
-      throw new ApiError(404, 'not_found');
+      throw new ApiError(401, 'invalid_credential');
     }
     return jsonResponse(201, pairing);
   }
@@ -259,7 +290,11 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
     const code = textField(data, 'code', pairingCodePattern);
     const result = await store.claimPairing(code, Math.floor(Date.now() / 1000), clientKey(request));
     if (result.outcome === 'rate_limited') {
-      throw new ApiError(429, 'rate_limited');
+      throw new ApiError(
+        429,
+        'rate_limited',
+        rateLimitHeaders(60, 0, result.retryAfterSeconds),
+      );
     }
     if (result.outcome !== 'ok') {
       throw new ApiError(403, 'invalid_pairing');
@@ -294,7 +329,7 @@ export async function fetchHandler(request: Request, env: Env): Promise<Response
     return await routeRequest(request, env);
   } catch (error) {
     if (error instanceof ApiError) {
-      return jsonResponse(error.status, { error: error.code });
+      return jsonResponse(error.status, { error: error.code }, error.headers);
     }
     console.error('Push worker failure:', error instanceof Error ? error.name : 'unknown');
     return jsonResponse(503, { error: 'temporarily_unavailable' });
