@@ -42,6 +42,7 @@ const LOCAL_CLAIM_MINIMUM_WINDOW_MS: number = 5000;
 const NOTIFY_STATUS_CACHE_MS: number = 5000;
 const NOTIFY_FORCE_SYNC_WINDOW_MS: number = 60000;
 const NOTIFY_FULL_SYNC_WINDOW_MS: number = 21600000;
+const SAFE_ERROR_CODE_PATTERN: RegExp = /^[a-z0-9_:-]{1,64}$/;
 
 interface CloudPushConfig {
   endpoint?: string;
@@ -74,9 +75,12 @@ interface CloudPushGatewayReply {
   expiresAt?: number;
   registered?: boolean;
   paired?: boolean;
+  error?: string;
   enabled?: boolean;
   showBody?: boolean;
   lastNotificationAt?: number;
+  tokenValid?: boolean;
+  lastFailureCode?: string;
 }
 
 interface CloudPushClaim {
@@ -130,10 +134,12 @@ export interface OpenCloudPushLink {
 
 class CloudPushHttpError extends Error {
   status: number;
+  code: string;
 
-  constructor(status: number) {
+  constructor(status: number, code: string = '') {
     super('后台推送服务请求失败');
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -318,6 +324,19 @@ export class CloudPushService {
       local.enabled = true;
       local.showBody = true;
       local.lastNotificationAt = status.lastNotificationAt ?? 0;
+      if (status.tokenValid === false || status.lastFailureCode === '80300007') {
+        local.registered = false;
+        local.paired = false;
+        this.resetNotifyTokenState();
+        try {
+          await this.syncNotifyDevice(true);
+        } catch (recoveryError) {
+          CoreServices.logger.warn('CloudPush', 'invalid notify token recovery deferred');
+        }
+        if (this.notifyStatusCache !== null) {
+          return this.copyNotifyStatus(this.notifyStatusCache);
+        }
+      }
       this.cacheNotifyStatus(local);
     } catch (err) {
       if (generation !== this.notifyStateGeneration) {
@@ -326,7 +345,20 @@ export class CloudPushService {
       if (this.notifyRegisterFlight !== null) {
         return this.notifyStatusCache === null ? local : this.copyNotifyStatus(this.notifyStatusCache);
       }
-      if (err instanceof CloudPushHttpError && (err.status === 401 || err.status === 404)) {
+      if (err instanceof CloudPushHttpError &&
+        (err.status === 410 || err.code === 'device_token_invalid')) {
+        local.registered = false;
+        local.paired = false;
+        this.resetNotifyTokenState();
+        try {
+          await this.syncNotifyDevice(true);
+        } catch (recoveryError) {
+          CoreServices.logger.warn('CloudPush', 'invalid notify token recovery deferred');
+        }
+        if (this.notifyStatusCache !== null) {
+          return this.copyNotifyStatus(this.notifyStatusCache);
+        }
+      } else if (err instanceof CloudPushHttpError && (err.status === 401 || err.status === 404)) {
         try {
           await this.resetNotifyRegistrationState(true);
           await this.notifyInstallCredential(true);
@@ -377,10 +409,9 @@ export class CloudPushService {
   async createNotifyPairing(context: common.UIAbilityContext): Promise<CloudNotifyPairing> {
     if (!this.isConfigured()) { throw new Error('后台推送暂不可用'); }
     await this.requirePermission(context);
-    await this.syncNotifyDevice(false);
     const credential: string = await this.notifyInstallCredential(true);
-    const pairing: CloudPushGatewayReply = await this.request('/v1/pairings', http.RequestMethod.POST,
-      credential, '{}');
+    const token: string = await this.currentNotifyToken();
+    const pairing: CloudPushGatewayReply = await this.requestNotifyPairing(credential, token);
     const code: string = pairing.code ?? '';
     const expiresAt: number = pairing.expiresAt ?? 0;
     if (!NOTIFY_CODE_PATTERN.test(code) || !Number.isFinite(expiresAt) || expiresAt <= Date.now() / 1000) {
@@ -425,23 +456,7 @@ export class CloudPushService {
   private async registerNotifyDeviceIfNeeded(force: boolean): Promise<void> {
     const credential: string = await this.notifyInstallCredential(true);
     if (!await notificationManager.isNotificationEnabled()) { return; }
-    let token: string = '';
-    try {
-      token = await readDevicePushToken();
-    } catch (err) {
-      try {
-        token = await pushService.getToken();
-      } catch (tokenError) {
-        throw new Error('华为推送令牌获取失败');
-      }
-    }
-    if (token.length === 0) {
-      try {
-        token = await pushService.getToken();
-      } catch (tokenError) {
-        throw new Error('华为推送令牌获取失败');
-      }
-    }
+    const token: string = await this.currentNotifyToken();
     const elapsed: number = Date.now() - this.lastNotifySyncAt;
     const withinFullSyncWindow: boolean = token === this.lastNotifyToken && elapsed < NOTIFY_FULL_SYNC_WINDOW_MS;
     const withinForceSyncWindow: boolean = token === this.lastNotifyToken && elapsed < NOTIFY_FORCE_SYNC_WINDOW_MS;
@@ -459,6 +474,46 @@ export class CloudPushService {
       const rotatedCredential: string = await this.notifyInstallCredential(true);
       await this.registerNotifyDevice(rotatedCredential, token);
     }
+  }
+
+  private async currentNotifyToken(): Promise<string> {
+    try {
+      const liveToken: string = await pushService.getToken();
+      if (liveToken.length > 0) { return liveToken; }
+    } catch (err) {
+    }
+    try {
+      const storedToken: string = await readDevicePushToken();
+      if (storedToken.length > 0) { return storedToken; }
+    } catch (err) {
+    }
+    throw new Error('华为推送令牌获取失败');
+  }
+
+  private async requestNotifyPairing(credential: string, token: string): Promise<CloudPushGatewayReply> {
+    const body: string = JSON.stringify({ pushToken: token });
+    try {
+      return await this.request('/v1/pairings', http.RequestMethod.POST, credential, body);
+    } catch (err) {
+      if (!(err instanceof CloudPushHttpError) || err.status !== 401) {
+        if (err instanceof Error) { throw err; }
+        throw new Error('连接码请求失败');
+      }
+    }
+
+    let activeCredential: string = credential;
+    try {
+      await this.registerNotifyDevice(activeCredential, token);
+    } catch (err) {
+      if (!(err instanceof CloudPushHttpError) || err.status !== 401) {
+        if (err instanceof Error) { throw err; }
+        throw new Error('通知设备注册失败');
+      }
+      await this.resetNotifyRegistrationState(true);
+      activeCredential = await this.notifyInstallCredential(true);
+      await this.registerNotifyDevice(activeCredential, token);
+    }
+    return await this.request('/v1/pairings', http.RequestMethod.POST, activeCredential, body);
   }
 
   private async registerNotifyDevice(credential: string, token: string): Promise<void> {
@@ -494,6 +549,14 @@ export class CloudPushService {
       const replacement: string = util.generateRandomUUID(true).replace(/-/g, '');
       await CoreServices.prefs.putStringDurable(NOTIFY_INSTALLATION_KEY, replacement);
     }
+  }
+
+  private resetNotifyTokenState(): void {
+    this.notifyStateGeneration++;
+    this.lastNotifyToken = '';
+    this.lastNotifySyncAt = 0;
+    this.notifyStatusCache = null;
+    this.notifyStatusCachedAt = 0;
   }
 
   private copyNotifyStatus(status: CloudNotifyStatus): CloudNotifyStatus {
@@ -777,7 +840,18 @@ export class CloudPushService {
       notificationProxy();
       if (generation !== WebEgressGate.generation()) { throw new Error('network-gate'); }
       if (result.responseCode < 200 || result.responseCode >= 300) {
-        throw new CloudPushHttpError(result.responseCode);
+        let errorCode: string = '';
+        if (typeof result.result === 'string' && result.result.length > 0) {
+          try {
+            const errorBody: CloudPushGatewayReply = JSON.parse(result.result);
+            if (typeof errorBody.error === 'string' && SAFE_ERROR_CODE_PATTERN.test(errorBody.error)) {
+              errorCode = errorBody.error;
+            }
+          } catch (parseError) {
+            errorCode = '';
+          }
+        }
+        throw new CloudPushHttpError(result.responseCode, errorCode);
       }
       if (typeof result.result !== 'string') {
         throw new Error('后台推送服务返回格式有误');
