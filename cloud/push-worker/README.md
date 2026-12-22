@@ -7,7 +7,7 @@ This directory contains the Cloudflare Workers + D1 implementation of the ArkWeb
 The Worker is designed to run on Cloudflare Free plans without a paid queue, VM, database server, or third-party notification relay. Actual free-plan quotas and limits are controlled by Cloudflare and Huawei and must be checked before production rollout.
 
 1. Create the D1 database and replace `REPLACE_WITH_D1_DATABASE_ID` in `wrangler.jsonc` with the returned database ID. The database name must remain `arkweb-muse-push-db`.
-2. Apply the schema with `npx wrangler d1 execute arkweb-muse-push-db --remote --file=schema.sql`.
+2. For a new database, apply `schema.sql` with `npx wrangler d1 execute arkweb-muse-push-db --remote --file=schema.sql`. For both new and existing databases, apply the one-time additive migration with `npx wrangler d1 execute arkweb-muse-push-db --remote --file=migrations/0001_notify_device_failure_status.sql`; do not rerun that migration after its columns have been added.
 3. Set the secrets; never place their values in this repository:
 
    ```text
@@ -30,7 +30,7 @@ All JSON responses use `Content-Type: application/json; charset=utf-8` and `Cach
 | --- | --- | --- | --- |
 | `GET` | `/healthz` | None | `200 {"ok":true,"service":"arkweb-muse-push"}` |
 | `PUT` | `/v1/notify-devices/:installationId` | Install credential | `200` registration status; body uses `pushToken`, `enabled`, `showBody` |
-| `GET` | `/v1/notify-devices/:installationId` | Install credential | `200` status without token or key material |
+| `GET` | `/v1/notify-devices/:installationId` | Install credential | `200` status includes `tokenValid` and nullable `lastFailureCode`, without token or key material |
 | `PATCH` | `/v1/notify-devices/:installationId` | Install credential | `200` updated status |
 | `POST` | `/v1/pairings` | Install credential | `201 {code,expiresAt}`; optional body `{pushToken}` refreshes the token in the same request |
 | `POST` | `/v1/pairings/claim` | None | `201 {deviceKey,scope}`; the code is one-time and expires |
@@ -40,7 +40,7 @@ All JSON responses use `Content-Type: application/json; charset=utf-8` and `Cach
 
 The `installationId` is exactly 32 lowercase hexadecimal characters. Install credentials are exactly 64 lowercase hexadecimal characters. Pairing codes are eight characters in the form `XXXX-XXXX` using `[A-HJ-NP-Z2-9]`. Notification titles are limited to 100 characters, bodies to 1000 characters, and `threadId` must match `^[A-Za-z0-9_-]{1,128}$`.
 
-`showBody: false` replaces the body sent to Huawei with `你有一条新的 Muse 通知。`. `enabled: false` returns `409 notifications_disabled`. Minute or daily quota exhaustion returns `429 rate_limited` with numeric `Retry-After`, `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` headers. Pairing claims use a 60-token bucket per client key that refills at one failed claim per second; over-limit responses use the same headers and do not impose a longer lock. The Huawei click action is `musearkweb://thread/<threadId>` when a thread is supplied and `musearkweb://main` otherwise; every notification uses `foregroundShow: false`, the configured category, and `ttl: 600`.
+`showBody: false` replaces the body sent to Huawei with `你有一条新的 Muse 通知。`. `enabled: false` returns `409 notifications_disabled`. Minute or daily quota exhaustion returns `429 rate_limited` with numeric `Retry-After`, `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` headers. Pairing claims use a 60-token bucket per client key that refills at one failed claim per second; over-limit responses use the same headers and do not impose a longer lock. Huawei token rejection `80300007` marks the token invalid and returns `410 device_token_invalid`; device status exposes `tokenValid: false` and the sanitized `lastFailureCode`, and a successful token re-registration clears the failure state. The Huawei click action is `musearkweb://thread/<threadId>` when a thread is supplied and `musearkweb://main` otherwise; every notification uses `foregroundShow: false`, the configured category, and `ttl: 600`.
 
 ## Security model
 

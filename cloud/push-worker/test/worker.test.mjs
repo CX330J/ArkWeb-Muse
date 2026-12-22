@@ -7,6 +7,7 @@ import { decodeBase64Url, encodeBase64Url, TokenCipher } from '../.test-dist/cry
 import { decodeJwtPart } from '../.test-dist/huawei.js';
 
 const schema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
+const failureStatusMigration = readFileSync(new URL('../migrations/0001_notify_device_failure_status.sql', import.meta.url), 'utf8');
 const installationA = 'a'.repeat(32);
 const installationB = 'b'.repeat(32);
 const installCredentialA = '1'.repeat(64);
@@ -78,6 +79,7 @@ async function json(response) { return JSON.parse(await response.text()); }
 function createFixture(options = {}) {
   const database = new D1Mock();
   database.exec(schema);
+  database.exec(failureStatusMigration);
   return { database, env: {
     DB: database,
     TOKEN_ENCRYPTION_KEY: encodeBase64Url(crypto.getRandomValues(new Uint8Array(32))),
@@ -157,6 +159,8 @@ test('health, registration, preferences, and AES-GCM token round trip', async ()
   assert.equal(status.registered, true);
   assert.equal(status.paired, false);
   assert.equal(status.showBody, true);
+  assert.equal(status.tokenValid, true);
+  assert.equal(status.lastFailureCode, null);
   assert.equal('pushToken' in status, false);
   const patched = await request(fixture, `/v1/notify-devices/${installationA}`, {
     method: 'PATCH', headers: { Authorization: `Bearer ${installCredentialA}` }, data: { enabled: true, showBody: false },
@@ -288,6 +292,44 @@ test('notify validates input, isolates devices, and builds exact Huawei payload 
   assert.equal(providerBody(providerCalls.at(-1)).target.token[0], pushTokenB);
   const statusB = await json(await request(fixture, `/v1/notify-devices/${installationB}`, { headers: { Authorization: `Bearer ${installCredentialB}` } }));
   assert.ok(statusB.lastNotificationAt > 0);
+});
+
+test('invalid Huawei tokens return 410, persist safe status, and clear after re-registration', async () => {
+  const fixture = createFixture();
+  await register(fixture);
+  const key = (await pair(fixture)).deviceKey;
+  const originalFetch = globalThis.fetch;
+  let invalidTokenCalls = 0;
+  globalThis.fetch = async () => {
+    invalidTokenCalls += 1;
+    return new Response(JSON.stringify({ code: '80300007' }), { status: 400 });
+  };
+  try {
+    const rejected = await request(fixture, '/v1/notify', {
+      method: 'POST', headers: { Authorization: `Bearer ${key}` }, data: { title: 'invalid token', body: '' },
+    });
+    assert.equal(rejected.status, 410);
+    assert.deepEqual(await json(rejected), { error: 'device_token_invalid' });
+    const status = await json(await request(fixture, `/v1/notify-devices/${installationA}`, {
+      headers: { Authorization: `Bearer ${installCredentialA}` },
+    }));
+    assert.equal(status.tokenValid, false);
+    assert.equal(status.lastFailureCode, '80300007');
+    assert.equal('pushToken' in status, false);
+    const repeated = await request(fixture, '/v1/notify', {
+      method: 'POST', headers: { Authorization: `Bearer ${key}` }, data: { title: 'retry', body: '' },
+    });
+    assert.equal(repeated.status, 410);
+    assert.equal(invalidTokenCalls, 1);
+    await register(fixture, installationA, installCredentialA, pushTokenB);
+    const refreshed = await json(await request(fixture, `/v1/notify-devices/${installationA}`, {
+      headers: { Authorization: `Bearer ${installCredentialA}` },
+    }));
+    assert.equal(refreshed.tokenValid, true);
+    assert.equal(refreshed.lastFailureCode, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('showBody, enabled, rate limits, and key revocation are enforced', async () => {

@@ -173,6 +173,9 @@ async function sendNotification(
   if (enqueueResult.status === 'notifications_disabled') {
     throw new ApiError(409, 'notifications_disabled');
   }
+  if (enqueueResult.status === 'device_token_invalid') {
+    throw new ApiError(410, 'device_token_invalid');
+  }
   if (enqueueResult.status === 'rate_limited') {
     throw new ApiError(
       429,
@@ -185,7 +188,10 @@ async function sendNotification(
     await push.sendNotification(job.token, job.title, job.body, job.threadId);
   } catch (error) {
     const providerCode = error instanceof HuaweiPushError ? error.providerCode : 'provider_unavailable';
-    await store.markFailed(job.deliveryId, providerCode);
+    await store.markFailed(job.deliveryId, providerCode, now);
+    if (providerCode === '80300007') {
+      throw new ApiError(410, 'device_token_invalid');
+    }
     throw new ApiError(502, providerCode);
   }
   await store.markSent(job.deliveryId);

@@ -18,6 +18,8 @@ interface DeviceRow extends D1Record {
   created_at: number;
   token_updated_at: number;
   last_active_at: number;
+  token_invalid_at: number | null;
+  last_failure_code: string | null;
 }
 
 interface PairingRow extends D1Record {
@@ -48,6 +50,8 @@ export interface NotifyStatus {
   createdAt: number;
   tokenUpdatedAt: number;
   lastActiveAt: number;
+  tokenValid: boolean;
+  lastFailureCode: string | null;
 }
 
 export interface NotificationJob {
@@ -150,7 +154,7 @@ export class NotifyStore {
     }
     await this.db.prepare(
       `UPDATE notify_devices SET push_token = ?, enabled = ?, show_body = ?,
-        token_updated_at = ?, last_active_at = ?
+        token_updated_at = ?, last_active_at = ?, token_invalid_at = NULL, last_failure_code = NULL
        WHERE installation_id = ? AND credential_hash = ?`,
     ).bind(
       encryptedToken,
@@ -171,6 +175,7 @@ export class NotifyStore {
     const credentialHash = await this.credentialHash(credential);
     const row = await this.db.prepare(
       `SELECT d.enabled, d.show_body, d.created_at, d.token_updated_at, d.last_active_at,
+        d.token_invalid_at, d.last_failure_code,
         EXISTS (
           SELECT 1 FROM notify_device_keys k
           WHERE k.installation_id = d.installation_id AND k.revoked_at IS NULL
@@ -182,7 +187,8 @@ export class NotifyStore {
        FROM notify_devices d
        WHERE d.installation_id = ? AND d.credential_hash = ?`,
     ).bind(installationId, credentialHash).first<Pick<DeviceRow,
-      'enabled' | 'show_body' | 'created_at' | 'token_updated_at' | 'last_active_at'> & {
+      'enabled' | 'show_body' | 'created_at' | 'token_updated_at' | 'last_active_at'
+      | 'token_invalid_at' | 'last_failure_code'> & {
         paired: number;
         last_notification_at: number;
       }>();
@@ -198,6 +204,8 @@ export class NotifyStore {
       createdAt: row.created_at,
       tokenUpdatedAt: row.token_updated_at,
       lastActiveAt: row.last_active_at,
+      tokenValid: row.token_invalid_at === null,
+      lastFailureCode: row.last_failure_code,
     };
   }
 
@@ -254,7 +262,8 @@ export class NotifyStore {
     const statements: D1PreparedStatement[] = [];
     if (token !== undefined) {
       statements.push(this.db.prepare(
-        `UPDATE notify_devices SET push_token = ?, token_updated_at = ?, last_active_at = ?
+        `UPDATE notify_devices SET push_token = ?, token_updated_at = ?, last_active_at = ?,
+           token_invalid_at = NULL, last_failure_code = NULL
          WHERE installation_id = ? AND credential_hash = ?`,
       ).bind(await this.seal('token', installationId, token), now, now, installationId, credentialHash));
     }
@@ -403,7 +412,7 @@ export class NotifyStore {
     dailyLimit: number,
     minuteLimit: number,
   ): Promise<{
-    status: 'ok' | 'invalid_credential' | 'notifications_disabled';
+    status: 'ok' | 'invalid_credential' | 'notifications_disabled' | 'device_token_invalid';
     job?: NotificationJob;
   } | {
     status: 'rate_limited';
@@ -419,10 +428,15 @@ export class NotifyStore {
       return { status: 'invalid_credential' };
     }
     const device = await this.db.prepare(
-      `SELECT push_token, enabled, show_body FROM notify_devices WHERE installation_id = ?`,
-    ).bind(key.installation_id).first<Pick<DeviceRow, 'push_token' | 'enabled' | 'show_body'>>();
+      `SELECT push_token, enabled, show_body, token_invalid_at
+       FROM notify_devices WHERE installation_id = ?`,
+    ).bind(key.installation_id).first<Pick<DeviceRow,
+      'push_token' | 'enabled' | 'show_body' | 'token_invalid_at'>>();
     if (!device) {
       return { status: 'invalid_credential' };
+    }
+    if (device.token_invalid_at !== null) {
+      return { status: 'device_token_invalid' };
     }
     await this.db.prepare(
       'UPDATE notify_device_keys SET last_used_at = ? WHERE key_hash = ?',
@@ -492,23 +506,32 @@ export class NotifyStore {
   }
 
   public async markSent(deliveryId: string): Promise<void> {
-    await this.db.prepare(
-      `UPDATE notify_outbox SET state = 'sent', title = '', body = '', thread_id = ''
-       WHERE id = ? AND state = 'queued'`,
-    ).bind(deliveryId).run();
-    await this.db.prepare(
-      `UPDATE notify_log SET result_code = 'sent' WHERE id = ?`,
-    ).bind(deliveryId).run();
+    await this.db.batch([
+      this.db.prepare(
+        `UPDATE notify_outbox SET state = 'sent', title = '', body = '', thread_id = ''
+         WHERE id = ? AND state = 'queued'`,
+      ).bind(deliveryId),
+      this.db.prepare('UPDATE notify_log SET result_code = \'sent\' WHERE id = ?').bind(deliveryId),
+      this.db.prepare(
+        `UPDATE notify_devices SET token_invalid_at = NULL, last_failure_code = NULL
+         WHERE installation_id = (SELECT installation_id FROM notify_outbox WHERE id = ?)`,
+      ).bind(deliveryId),
+    ]);
   }
 
-  public async markFailed(deliveryId: string, providerCode = 'send_failed'): Promise<void> {
+  public async markFailed(deliveryId: string, providerCode: string, now: number): Promise<void> {
     const safeCode = /^[0-9]{8}$/.test(providerCode) ? providerCode : 'send_failed';
-    await this.db.prepare(
-      `UPDATE notify_outbox SET state = 'failed', title = '', body = '', thread_id = ''
-       WHERE id = ? AND state = 'queued'`,
-    ).bind(deliveryId).run();
-    await this.db.prepare(
-      'UPDATE notify_log SET result_code = ? WHERE id = ?',
-    ).bind(safeCode, deliveryId).run();
+    await this.db.batch([
+      this.db.prepare(
+        `UPDATE notify_outbox SET state = 'failed', title = '', body = '', thread_id = ''
+         WHERE id = ? AND state = 'queued'`,
+      ).bind(deliveryId),
+      this.db.prepare('UPDATE notify_log SET result_code = ? WHERE id = ?').bind(safeCode, deliveryId),
+      this.db.prepare(
+        `UPDATE notify_devices SET last_failure_code = ?,
+           token_invalid_at = CASE WHEN ? = '80300007' THEN ? ELSE token_invalid_at END
+         WHERE installation_id = (SELECT installation_id FROM notify_outbox WHERE id = ?)`,
+      ).bind(safeCode, safeCode, now, deliveryId),
+    ]);
   }
 }
