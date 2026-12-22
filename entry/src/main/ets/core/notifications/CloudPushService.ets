@@ -182,6 +182,7 @@ export class CloudPushService {
   private lastNotifyToken: string = '';
   private lastNotifySyncAt: number = 0;
   private notifyRegisterFlight: Promise<void> | null = null;
+  private notifyForcePending: boolean = false;
   private notifyStatusCache: CloudNotifyStatus | null = null;
   private notifyStatusCachedAt: number = 0;
 
@@ -306,8 +307,26 @@ export class CloudPushService {
 
   async syncNotifyDevice(force: boolean = false): Promise<void> {
     if (!this.isConfigured()) { return; }
-    if (this.notifyRegisterFlight !== null) {
-      await this.notifyRegisterFlight;
+    const active: Promise<void> | null = this.notifyRegisterFlight;
+    if (active !== null) {
+      if (force) { this.notifyForcePending = true; }
+      let activeError: Error | null = null;
+      try {
+        await active;
+      } catch (err) {
+        activeError = err instanceof Error ? err : new Error('通知设备注册失败');
+      }
+      if (force && this.notifyForcePending) {
+        this.notifyForcePending = false;
+        await this.syncNotifyDevice(true);
+        return;
+      }
+      const followUp: Promise<void> | null = this.notifyRegisterFlight;
+      if (force && followUp !== null && followUp !== active) {
+        await followUp;
+        return;
+      }
+      if (activeError !== null) { throw activeError; }
       return;
     }
     const operation: Promise<void> = this.serialize((): Promise<void> =>

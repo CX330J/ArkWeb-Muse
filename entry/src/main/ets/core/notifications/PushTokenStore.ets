@@ -10,6 +10,7 @@ export const PUSH_TOKEN_STATUS: string = 'cloud_push_token_status';
 export const PUSH_TOKEN_MASK: string = 'cloud_push_token_mask';
 let tokenGeneration: number = 0;
 let saveFlight: Promise<void> = Promise.resolve();
+let latestSaveFlight: Promise<void> = Promise.resolve();
 let tokenContext: common.UIAbilityContext | null = null;
 let initFlight: Promise<void> | null = null;
 let clipboardFlight: Promise<void> = Promise.resolve();
@@ -80,6 +81,7 @@ export function saveDevicePushToken(context: common.UIAbilityContext, token: str
     AppStorage.setOrCreate(PUSH_TOKEN_MASK, maskPushToken(token));
     AppStorage.setOrCreate(PUSH_TOKEN_STATUS, '设备令牌已保存');
   });
+  latestSaveFlight = operation;
   saveFlight = operation.catch((): void => {});
   return operation;
 }
@@ -87,13 +89,18 @@ export function saveDevicePushToken(context: common.UIAbilityContext, token: str
 export async function readDevicePushToken(): Promise<string> {
   for (let attempt: number = 0; attempt < 3; attempt++) {
     const generation: number = tokenGeneration;
-    const flight: Promise<void> = saveFlight;
-    await flight;
-    if (generation !== tokenGeneration || flight !== saveFlight) { continue; }
+    const flight: Promise<void> = latestSaveFlight;
+    try {
+      await flight;
+    } catch (err) {
+      if (generation !== tokenGeneration || flight !== latestSaveFlight) { continue; }
+      throw new Error('Device push token persistence failed');
+    }
+    if (generation !== tokenGeneration || flight !== latestSaveFlight) { continue; }
     const encrypted: string = CoreServices.prefs.getString(DEVICE_PUSH_TOKEN_KEY, '');
     if (encrypted.length === 0) { return ''; }
     const token: string = await CoreServices.vault.decryptString(encrypted);
-    if (generation === tokenGeneration && flight === saveFlight) { return token; }
+    if (generation === tokenGeneration && flight === latestSaveFlight) { return token; }
   }
   throw new Error('Device token changed; retry copying');
 }
