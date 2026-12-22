@@ -40,3 +40,12 @@ assert.match(enableBody, /control\('\/version',[\s\S]{0,100}150\)/,
   'promotion still requires the bounded healthy controller probe');
 
 console.log('PASS standby fingerprint ignores object key order and preserves reuse guards');
+
+const native = fs.readFileSync(path.join(__dirname, 'mihomo/cshared_main.go'), 'utf8');
+const start = native.slice(native.indexOf('func MihomoStart()'), native.indexOf('func MihomoStop()'));
+const stop = native.slice(native.indexOf('func MihomoStop()'), native.indexOf('func MihomoStatus()'));
+assert.match(start, /if !controllerStarted \{[\s\S]*?route\.ReCreateServer\(&route\.Config\{/,
+  'every post-stop start recreates the standby controller from the current config');
+assert.ok(stop.indexOf('route.StopEmbedServer()') < stop.indexOf('controllerStarted = false'));
+assert.ok(stop.indexOf('controllerStarted = false') < stop.indexOf('executor.Shutdown()'));
+console.log('PASS standby stop closes and invalidates the embedded controller before restart');

@@ -680,8 +680,8 @@ const STARTUP_FALLBACK_RESERVE_MS: number = 500;
 const STARTUP_ROUTE_PROOF_RESERVE_MS: number = 8500;
 const MANUAL_ROUTE_PROOF_RESERVE_MS: number = 2500;
 const MANUAL_CHAINED_ROUTE_PROOF_RESERVE_MS: number = 8500;
-const MANUAL_BATCH_PRIMARY_TIMEOUT_MS: number = 3500;
-const MANUAL_BATCH_FALLBACK_TIMEOUT_MS: number = 1000;
+const MANUAL_BATCH_PRIMARY_TIMEOUT_MS: number = 6000;
+const MANUAL_BATCH_FALLBACK_TIMEOUT_MS: number = 6000;
 
 /**
  * Fast-boot race tuning (pure data, unit-tested by ProxyGatePolicy.test.ets).
@@ -4639,10 +4639,8 @@ export class ProxyManagerImpl implements IProxyManager {
   // --------------------------------------------------------------------------
 
   /**
-   * Enable/disable the automatic silent pool screen and optionally override
-   * the confirmed-alive floor (`minAliveThreshold`, clamped to >= 1).
-   * Disabling also cancels a pending staggered post-boot warm-up; the running
-   * kernel and the live route are never touched.
+   * Update silent-screen policy without starting a probe. Explicit screening
+   * actions own full-pool measurement; disabling also cancels a pending warm-up.
    */
   /** Reweight the live selection engine without replacing its measured history. */
   setAutoSelectScoreWeights(weights: AutoSelectScoreWeights | undefined): void {
@@ -4664,9 +4662,6 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     if (!enabled) {
       this.clearPostBootSilentWarmup();
-    } else if (this.appForeground && (!wasEnabled || previousTarget !== this.autoSilentScreenMinAlive) &&
-      this.state === ProxyRuntimeState.RUNNING) {
-      this.schedulePostBootSilentWarmup(this.lifecycleGeneration);
     }
     this.logInfo('silent pool screen ' + (enabled ? 'enabled' : 'disabled') +
       ' threshold=' + this.autoSilentScreenMinAlive.toString());
@@ -7120,15 +7115,9 @@ export class ProxyManagerImpl implements IProxyManager {
       if (this.snapshot.networkTransitionPending === true) { this.pendingAutomationEval = true; }
       this.snapshot.gateReason = '';
       this.clearSelectionErrors();
-      if (!fastGate && this.appForeground) {
-        // The gate is OPEN: boot waves may have confirmed dead pool slots.
-        // Self-heal them in the background without touching boot latency.
-        // (The pipelined path schedules the SAME check from its background
-        // verification once the remembered route is confirmed alive.)
-        this.schedulePostBootPoolReplenish(generation);
-        // Gentle staggered <10-alive pool warm-up after the gate opened.
-        this.schedulePostBootSilentWarmup(generation);
-      }
+      // A successful remembered-route proof ends cold-start probing. If it
+      // failed, the bounded startup race above already owns the fallback; do
+      // not start a second full-pool sweep after opening the gate.
       return { ok: true };
     }
     // Every candidate failed: stay fail-closed (kernel + web proxy still up so
@@ -7364,7 +7353,6 @@ export class ProxyManagerImpl implements IProxyManager {
    * Concurrent delay samples are compared before releasing the first page load.
    */
   private async tryPipelinedRememberedBoot(generation: number): Promise<boolean> {
-    const networkKey: string = NetworkWatcher.queryCurrentEnvironment().networkKey;
     // A settled handoff may reuse the candidate name only. The active leaf can
     // still name the old bearer here; writeRoute must freshly prove the route.
     if (this.snapshot.networkTransitionPending === true && !this.networkObservationSettled) {
@@ -7413,87 +7401,18 @@ export class ProxyManagerImpl implements IProxyManager {
     const epoch: number = this.networkHandoffEpoch;
     const netId: number = NetworkWatcher.currentNetId();
     const started: number = Date.now();
-    // Verify the remembered route while comparing controller delays in parallel.
-    // Only a second verified write can replace that route before the gate opens.
-    // Comparison probes are registered with the same cancellation set as other
-    // network probes so a failed primary does not leave stale controller work
-    // running until its full timeout.
-    let comparing: boolean = true;
-    const comparisonPending: Set<() => void> = new Set<() => void>();
-    const cancelComparison = (): void => {
-      comparisonPending.forEach((cancel: () => void): void => { cancel(); });
-      comparisonPending.clear();
-    };
-    const current = (): boolean => comparing && this.routeCurrent(generation, epoch, netId) &&
-      NetworkWatcher.queryCurrentEnvironment().networkKey === networkKey &&
-      this.networkObservationSettled;
-    const names: Array<string> = this.autoSwitchEnabled ? this.raceOrder(plan.candidates, remembered, true) : [remembered];
-    // The first chained document must own the radio during its handshake.
-    // Parallel delay tests can make a healthy remembered route miss this
-    // short proof window. The existing heartbeat compares chains afterwards.
-    const comparison: Promise<Array<RouteSample>> = this.mode === ProxyMode.CHAINED
-      ? Promise.resolve(new Array<RouteSample>()) :
-      compareProbeWindow(names, STARTUP_PROBE_CONCURRENCY,
-        PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS, PIPELINED_BG_VERIFY_HEADSTART_MS, remembered,
-        (name: string, remaining: number): Promise<number> =>
-          this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, comparisonPending), current);
+    // Cold start performs exactly one live remembered-route proof here. Pool
+    // ranking can use persisted samples for display/order, but cannot launch
+    // speculative /delay calls after the remembered route has succeeded.
     const delay: number = await this.selectVerifiedRoute(plan.targetGroup, remembered, generation, epoch, netId,
       PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS);
     const wallMs: number = Date.now() - started;
     this.lastBootProbeWallMs += Math.max(0, wallMs);
     if (!this.routeCurrent(generation, epoch, netId) || !this.networkObservationSettled ||
       !isPipelinedSlot0Healthy(delay, wallMs)) {
-      // A controller failure or a slow selection does not identify a bad node.
-      comparing = false;
-      cancelComparison();
+      // The failure path is handled by startCore's bounded verified fallback.
       return false;
     }
-    // The remembered slot has already passed a fresh select/readback/HEAD
-    // proof. Open the gate immediately instead of waiting for the comparison
-    // grace window. A background winner is only a suggestion: it must pass a
-    // second fresh select/readback/HEAD proof before changing the active route.
-    comparison.then(async (rows: Array<RouteSample>): Promise<void> => {
-      if (!current()) {
-        comparing = false;
-        cancelComparison();
-        return;
-      }
-      const compared: boolean = rows.some((row: RouteSample): boolean => row.name === remembered &&
-        validLatency(row.delay));
-      const best: RouteSample | null = compared ? this.bestLiveSample(rows, remembered) : null;
-      for (const row of rows) {
-        if (best !== null && row.name !== best.name) {
-          this.recordMeasuredDelay(row.name, row.delay);
-          this.stickyHealth.recordChainProbe(row.name, row.delay);
-        }
-      }
-      if (best !== null && best.name !== remembered && current()) {
-        const verified: number = await this.selectVerifiedRoute(plan.targetGroup, best.name,
-          generation, epoch, netId);
-        if (!current() || verified <= 0) {
-          comparing = false;
-          cancelComparison();
-          return;
-        }
-        this.stickyHealth.observeActive(best.name, this.tierForName(best.name));
-        this.stickyHealth.recordProbe(best.name, best.delay);
-        this.recordMeasuredDelay(best.name, best.delay);
-        this.updateActiveSnapshot(best.name, best.delay);
-        this.stickyTargetGroup = plan.targetGroup;
-        this.persistStickyState(true);
-      } else if (best !== null && best.name === remembered && current()) {
-        this.stickyHealth.recordProbe(remembered, best.delay);
-        this.recordMeasuredDelay(remembered, best.delay);
-        this.updateActiveSnapshot(remembered, best.delay);
-        this.persistStickyState(true);
-      }
-      comparing = false;
-      cancelComparison();
-    }).catch((err: Object): void => {
-      comparing = false;
-      cancelComparison();
-      appLogger.warn(TAG, 'remembered boot comparison failed ' + JSON.stringify(err));
-    });
     this.stickyHealth.observeActive(remembered, this.tierForName(remembered));
     this.stickyHealth.recordProbe(remembered, STICKY_PROBE_OFFLINE);
     this.updateActiveSnapshot(remembered, 0);
@@ -7503,17 +7422,13 @@ export class ProxyManagerImpl implements IProxyManager {
     this.lastBootSlot0Hit = true;
     this.bootPlanCache = null;
     this.persistStickyState(true);
-    if (this.appForeground) {
-      this.schedulePostBootPoolReplenish(generation);
-      this.schedulePostBootSilentWarmup(generation);
-    }
     return true;
   }
 
   /**
    * A settled handoff needs one fresh end-to-end proof before web traffic
    * resumes. History and controller RTTs only choose which route to prove.
-   * Keep the normal comparison policy for manual selection and cold launch.
+   * Keep the normal comparison policy for an explicit network handoff.
    */
   private async tryHandoffPlan(plan: AutoSelectPlan, remembered: string, generation: number): Promise<boolean> {
     const epoch: number = this.networkHandoffEpoch;

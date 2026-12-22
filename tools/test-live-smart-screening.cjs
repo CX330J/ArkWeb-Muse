@@ -23,7 +23,7 @@ const helpers = ts.createSourceFile('helpers.ts', read('app/CoordinatorHelpers')
 const cls = source.statements.find(s => s.name?.text === 'AppCoordinator');
 const methods = ['startSmartScreening', 'clearScreeningReport', 'collectPreviouslyVettedNodes', 'buildChainedScreeningInputs',
   'applyScreeningResult', 'cancelSmartScreening', 'cancelScreeningProbes', 'updateFilterConfigDraft',
-  'updateFilterToggle', 'saveFilterConfig'];
+  'updateFilterToggle', 'saveFilterConfig', 'chainRoutingFilterSignature', 'chainRoutingFilterChanged'];
 const body = methods.map(n => cls.members.find(s => s.name?.text === n).getText(source)).join('\n');
 const pure = ['copyProxyNode', 'mapPurityNamesToPlain'].map(n =>
   helpers.statements.find(s => s.name?.text === n).getText(helpers).replace('export ', '')).join('\n');
@@ -61,7 +61,7 @@ function fixture(chained = true) {
   m.selectNode = async (group, name) => { writes.push(name); return true; };
   Object.assign(c, { proxyManager: m, proxySnapshot: m.snapshot, disposed: false, pageVisible: true,
     filterSaving: false, screeningActive: false, screeningGeneration: 0, screeningDraining: false,
-    screeningPrewarmSuppressed: false, filterError: '', nodes: raw, filterDraft: defaultFilterConfig(),
+    screeningPrewarmSuppressed: false, filterError: '', nodes: raw, filterConfig: defaultFilterConfig(), filterDraft: defaultFilterConfig(),
     applyingScreeningResult: false,
     cloneFilterConfig: structuredClone, clampMinAliveThreshold: x => x ?? 10, cancelDirectPrewarm() {},
     scheduleDirectPrewarm() {}, publish() {}, refreshProxyData() {}, ensureProbeAdmission: async () => true,

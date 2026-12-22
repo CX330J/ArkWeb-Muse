@@ -302,13 +302,13 @@ export struct AdvancedTabHost {
       onFilterConfigChange: (config: NodeFilterConfig): void => {
         this.coordinator?.updateFilterConfigDraft(config);
       },
-      // Same zero-stale-draft pattern as onChainSave.
+      // Commit synchronously in memory; durable preference writes and any
+      // chained-pool rebuild continue asynchronously inside the coordinator.
       onFilterSave: (config?: NodeFilterConfig): void => {
-        this.coordinator?.saveFilterConfig(
-          config !== undefined ? config : this.ui.filterDraft);
+        const committed: NodeFilterConfig = config !== undefined ? config : this.ui.filterDraft;
+        this.coordinator?.saveFilterConfig(committed);
       },
-      // Iter 51 toggles. autoSilentScreen is a LIVE runtime policy (applied +
-      // persisted immediately); the other three stay draft-only until save.
+      // Policy toggles publish synchronously and persist in the background.
       onToggleAutoSilentScreen: (enabled: boolean): void => {
         this.coordinator?.setAutoSilentScreenEnabled(enabled);
       },

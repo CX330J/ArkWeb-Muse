@@ -349,15 +349,19 @@ async function fixture(delays, active, chained = false) {
     assert.deepEqual(writes, [], 'startup cannot fall back to an arbitrary node');
     assert.deepEqual(probes, [], 'startup does not probe routes when the fixed route is absent');
   });
-  await test('remembered boot opens before comparison and applies only a freshly verified winner', async () => {
+  await test('remembered boot proves one route without a cold full-pool comparison', async () => {
     const { m } = await fixture({ JP: 450, US: 60 }, '');
     m.stickyHealth.getLastGoodNode = () => 'JP';
+    m.measuredDelays.set('JP', 450);
+    let nodeDelayProbes = 0;
+    m.probeDelay = async () => { nodeDelayProbes++; return 60; };
     assert.ok(await m.tryPipelinedRememberedBoot(m.lifecycleGeneration));
-    assert.equal(m.snapshot.activeNode, 'JP', 'fresh remembered proof opens before comparison finishes');
+    assert.equal(m.snapshot.activeNode, 'JP', 'fresh remembered proof opens on the remembered route');
     assert.equal(m.snapshot.activeDelayMs, 0, 'web proof is never published as controller latency');
     await ticks();
-    assert.equal(m.snapshot.activeNode, 'US');
-    assert.equal(m.snapshot.activeDelayMs, 60);
+    assert.equal(m.snapshot.activeNode, 'JP', 'cold boot does not select a pool-wide comparison winner');
+    assert.equal(nodeDelayProbes, 0, 'remembered-route proof does not launch speculative /delay probes');
+    assert.equal(m.getMeasuredDelays().get('JP'), 450, 'recent cached latency remains available for display');
     assert.equal(m.snapshot.verifiedExitReady, false);
   });
   await test('chain batch and replenishment ignore front measurements and stale incumbent RTT', async () => {

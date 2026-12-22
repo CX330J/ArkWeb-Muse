@@ -26,7 +26,9 @@ const source = fs.readFileSync(file, 'utf8');
 const ast = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
 const decl = ast.statements.find(n => ts.isClassDeclaration(n) && /Coordinator$/.test(n.name?.text));
 const methods = ['setAutoSelectScoreWeights', 'mergeFilterConfig', 'mergeScoreWeights',
-  'readBoolOr', 'readStringOr', 'readNumberOr', 'readStringArrayOr', 'clampMinAliveThreshold']
+  'readBoolOr', 'readStringOr', 'readNumberOr', 'readStringArrayOr', 'clampMinAliveThreshold',
+  'syncSilentScreenPolicy', 'chainRoutingFilterSignature', 'chainRoutingFilterChanged',
+  'commitFilterConfigImmediately', 'scheduleFilterConfigPersist', 'flushFilterConfigPersist']
   .map(name => {
     const method = decl.members.find(n => n.name?.getText(ast) === name);
     assert.ok(method, name);
@@ -37,7 +39,8 @@ const sandbox = {
   normalizePoolTargetCount: v => Number.isFinite(v) ? Math.min(60, Math.max(1, Math.floor(v))) : 10,
   resolveAdvancedRulesOnLoad: value => value !== false,
   restoreAllowedProtocols,
-  CoreServices: { prefs: {}, logger: { warn() {} } }
+  CoreServices: { prefs: {}, logger: { warn() {} } },
+  setTimeout: () => 1, clearTimeout() {}
 };
 vm.runInNewContext(ts.transpileModule('class Harness {' + methods.join('\n') +
   '\ncheckBackgroundTailCompletion(): void {}' +
@@ -72,10 +75,12 @@ function fixture() {
   const writes = [], runtime = [];
   Object.assign(c, {
     disposed: false, filterSaving: false, filterError: '',
+    filterPersistTimerId: -1, filterPersistRevision: 0, filterPersistCompletedRevision: 0,
+    filterPersistJson: '', filterPersistRunning: false,
     filterConfig: { minAliveThreshold: 30, nativeOnly: false, autoSelectWeights: defaults() },
     filterDraft: { minAliveThreshold: 35, nativeOnly: true, autoSelectWeights: defaults() },
     cloneFilterConfig: v => JSON.parse(JSON.stringify(v)), publish() {}, toast() {},
-    proxyManager: { setAutoSelectScoreWeights: w => runtime.push(w) }
+    proxyManager: { setAutoSelectScoreWeights: w => runtime.push(w), setAutoSilentScreenEnabled() {} }
   });
   sandbox.CoreServices.prefs = {
     putStringDurable: async (key, json) => writes.push(JSON.parse(json)),
@@ -179,7 +184,9 @@ function fixture() {
   });
   await test('save preserves the pool target and unrelated committed/draft preferences', async () => {
     const f = fixture();
-    await f.c.setAutoSelectScoreWeights(latencyOnly());
+    f.c.setAutoSelectScoreWeights(latencyOnly());
+    await f.c.flushFilterConfigPersist();
+    assert.equal(f.writes.length, 1);
     assert.equal(f.writes[0].minAliveThreshold, 30);
     assert.equal(f.writes[0].nativeOnly, false);
     assert.equal(f.c.filterDraft.minAliveThreshold, 35);
@@ -187,31 +194,40 @@ function fixture() {
     assert.deepEqual(f.runtime[0], latencyOnly());
     assert.deepEqual(f.c.filterDraft.autoSelectWeights, latencyOnly());
   });
-  await test('runtime applies only after durable storage completes', async () => {
+  await test('runtime applies immediately and the durable write runs off the UI path', async () => {
     const f = fixture();
     let finish;
-    sandbox.CoreServices.prefs.putStringDurable = () => new Promise(resolve => { finish = resolve; });
-    const saving = f.c.setAutoSelectScoreWeights(latencyOnly());
-    assert.equal(f.runtime.length, 0);
-    assert.deepEqual(f.c.filterConfig.autoSelectWeights, defaults());
-    assert.equal(f.c.filterSaving, true);
+    sandbox.CoreServices.prefs.putStringDurable = (key, json) => new Promise(resolve => {
+      finish = () => { f.writes.push(JSON.parse(json)); resolve(); };
+    });
+    assert.equal(f.c.setAutoSelectScoreWeights(latencyOnly()), undefined);
+    assert.equal(f.runtime.length, 1);
+    assert.deepEqual(f.c.filterConfig.autoSelectWeights, latencyOnly());
+    assert.equal(f.c.filterSaving, false);
+    assert.equal(f.writes.length, 0);
+    const saving = f.c.flushFilterConfigPersist();
+    assert.equal(f.c.filterPersistRunning, true);
     finish();
     await saving;
-    assert.equal(f.runtime.length, 1);
-    assert.equal(f.c.filterSaving, false);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.c.filterPersistRunning, false);
+    assert.equal(f.c.filterPersistCompletedRevision, f.c.filterPersistRevision);
   });
-  await test('failed persistence, zero weights and duplicate writes keep the old runtime', async () => {
+  await test('failed background persistence reports, zero weights and disposal keep the runtime', async () => {
     const f = fixture();
     sandbox.CoreServices.prefs.putStringDurable = async () => { throw Error('fixture'); };
-    await f.c.setAutoSelectScoreWeights(latencyOnly());
-    assert.deepEqual(f.c.filterConfig.autoSelectWeights, defaults());
-    assert.equal(f.runtime.length, 0);
-    assert.ok(f.c.filterError.includes('保存失败'));
-    await f.c.setAutoSelectScoreWeights(zero());
+    f.c.setAutoSelectScoreWeights(latencyOnly());
+    await f.c.flushFilterConfigPersist();
+    assert.deepEqual(f.c.filterConfig.autoSelectWeights, latencyOnly());
+    assert.equal(f.runtime.length, 1);
+    assert.ok(f.c.filterError.includes('后台保存失败'));
+    f.c.setAutoSelectScoreWeights(zero());
     assert.ok(f.c.filterError.includes('至少'));
-    f.c.filterSaving = true;
-    await f.c.setAutoSelectScoreWeights(latencyOnly());
-    assert.equal(f.runtime.length, 0);
+    assert.equal(f.runtime.length, 1);
+    f.c.disposed = true;
+    f.c.setAutoSelectScoreWeights(defaults());
+    assert.equal(f.runtime.length, 1);
+    assert.deepEqual(f.c.filterConfig.autoSelectWeights, latencyOnly());
   });
   await test('production config loading restores weights and normalizes corrupt records', () => {
     const c = new Coordinator();
