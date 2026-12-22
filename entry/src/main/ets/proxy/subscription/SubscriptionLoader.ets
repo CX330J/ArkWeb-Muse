@@ -2029,9 +2029,12 @@ export class SubscriptionLoader {
     }
     let yamlText: string = '';
     let nativeError: string = '';
+    let nativeFallbackAllowed: boolean = false;
+    let nativeCallCompleted: boolean = false;
     const input: NormalizeInput = { body: body, providers: [] };
     try {
       let normalized: NormalizeResult = await SubscriptionLoader.normalize(input);
+      nativeCallCompleted = true;
       if (normalized === undefined || normalized === null) {
         nativeError = 'normalizer returned empty result';
       } else if (!normalized.ok) {
@@ -2089,6 +2092,7 @@ export class SubscriptionLoader {
     } catch (err) {
       // Native bridge unavailable (x86_64 emulator, dlopen failure, NAPI
       // exception, local JSVM stub): the pure-TS fallback below takes over.
+      nativeFallbackAllowed = !nativeCallCompleted;
       nativeError = 'normalize failed: ' +
         (err instanceof Error ? err.message : JSON.stringify(err));
     }
@@ -2097,6 +2101,10 @@ export class SubscriptionLoader {
     input.providers = [];
     input.body = '';
     if (yamlText.length === 0) {
+      if (!nativeFallbackAllowed) {
+        failed.error = nativeError.length > 0 ? nativeError : 'normalizer returned empty yaml';
+        return failed;
+      }
       let fallback: SubscriptionParseResult;
       try {
         fallback = body.length < SUBSCRIPTION_PARSE_OFFLOAD_CHARS
