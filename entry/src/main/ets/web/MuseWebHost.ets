@@ -60,15 +60,16 @@
  * API 26 SDK `.d.ts` before use):
  * - `prefetchMuseUrl()`: bounded same-origin `controller.prefetchPage(url)`
  *   (webview.d.ts since 10) that only runs after the proxy gate is open.
- * - Hot-callback audit: `onTouch` records only one-shot native gesture
- *   authorization timestamps (no @State allocation); `onProgressChange`
+ * - Hot-callback audit: `onTouch` records native gesture authorization
+ *   timestamps and drives a coalesced DisplaySync burst (no @State allocation);
+ *   `onProgressChange`
  *   updates the local 2vp bar state but parent
  *   publishes stay coalesced at 0/25/50/75/100; the paint callbacks fire once
  *   per load, not per frame.
  *
  * Iteration 16C: `.onScroll` remains absent because per-frame ArkWeb→ArkTS
  *   callbacks compete with native scrolling. ArkWeb owns drag composition;
- *   the host observes only native Down/Up events for scheme authorization.
+ *   native touch samples request short 120 Hz windows without a scroll IPC.
  * - `.onPageVisible` feeds `RenderRecoveryPolicy.onPageVisible(true)` so a
  *   renderer-crash reload deferred while the page was hidden replays as soon
  *   as the new page is about to be drawn. It deliberately does NOT retire
@@ -107,7 +108,15 @@ import { emitter } from '@kit.BasicServicesKit';
 import { MobileUsFingerprint, SecChBrandVersion } from '../contracts/ProfileContracts';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
 import { getPalette } from '../ui/theme/DesignTokens';
-import { TOUCH_KIND_DOWN, TOUCH_KIND_UP } from '../core/performance/FrameRateHelper';
+import {
+  DisplaySync120HzBooster,
+  FRAME_BOOST_FLING_MS,
+  FRAME_BOOST_REARM_COALESCE_MS,
+  TOUCH_KIND_CANCEL,
+  TOUCH_KIND_DOWN,
+  TOUCH_KIND_MOVE,
+  TOUCH_KIND_UP
+} from '../core/performance/FrameRateHelper';
 import { appLogger } from '../core/logging/SafeLogger';
 import { extractStrictMuseHttpsUrl } from '../core/constants/AppConfig';
 import {
@@ -694,6 +703,7 @@ export struct MuseWebHost {
   onNavigationReady?: () => void;
 
   private controller: webview.WebviewController = new webview.WebviewController();
+  private frameBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
   private lastUserGestureMs: number = 0;
   /** Deduplicates repeated native Down/Up bridge samples without state churn. */
   private lastUserGestureKind: number = -1;
@@ -919,6 +929,9 @@ export struct MuseWebHost {
     // a re-appearing host gets a brand-new controller; a fresh host already
     // owns its field-initialized one.
     const wasDisposed: boolean = this.disposed;
+    if (wasDisposed) {
+      this.frameBooster = new DisplaySync120HzBooster();
+    }
     this.retriedInitialGet = false;
     this.navigation.clear();
     this.pendingHandoffHome = false;
@@ -1014,6 +1027,7 @@ export struct MuseWebHost {
 
   private onNativeForegroundChanged(): void {
     if (!this.nativeForeground) {
+      this.frameBooster.stop();
       if (this.coldNavigationTicket > 0) { coldNavigationWarmup.abort(); }
       this.cancelContinuityCapture();
       this.clearInitialRetryTimer();
@@ -1238,6 +1252,7 @@ export struct MuseWebHost {
   private onWebSurfaceVisibilityChanged(_isExpanding: boolean, currentRatio: number): void {
     this.webSurfaceVisible = currentRatio > 0;
     if (currentRatio <= 0) {
+      this.frameBooster.stop();
       this.clearInitialRetryTimer();
       return;
     }
@@ -2116,10 +2131,25 @@ export struct MuseWebHost {
   private onWebTouch(event: TouchEvent): void {
     if (this.disposed) { return; }
     const kind: number = event.type;
-    if (kind !== TOUCH_KIND_DOWN && kind !== TOUCH_KIND_UP) { return; }
-    if (kind === this.lastUserGestureKind) { return; }
-    this.lastUserGestureKind = kind;
-    this.lastUserGestureMs = Date.now();
+    if (kind === TOUCH_KIND_DOWN) {
+      if (kind !== this.lastUserGestureKind) {
+        this.lastUserGestureKind = kind;
+        this.lastUserGestureMs = Date.now();
+      }
+      this.frameBooster.coalescedBoostFor(FRAME_BOOST_IDLE_MS, 0);
+      return;
+    }
+    if (kind === TOUCH_KIND_MOVE) {
+      this.frameBooster.coalescedBoostFor(FRAME_BOOST_IDLE_MS, FRAME_BOOST_REARM_COALESCE_MS);
+      return;
+    }
+    if (kind === TOUCH_KIND_UP || kind === TOUCH_KIND_CANCEL) {
+      if (kind === TOUCH_KIND_UP && kind !== this.lastUserGestureKind) {
+        this.lastUserGestureKind = kind;
+        this.lastUserGestureMs = Date.now();
+      }
+      this.frameBooster.coalescedBoostFor(FRAME_BOOST_FLING_MS, 0);
+    }
   }
 
   /**
@@ -2210,6 +2240,7 @@ export struct MuseWebHost {
    * host; the old one must not terminate or reload a detached renderer.
    */
   aboutToDisappear(): void {
+    this.frameBooster.dispose();
     this.dismissContinuityRecovery();
     // Dispatch document-owned receiver cleanup while the old controller is live.
     // Background visibility changes keep the receiver alive and never use this path.
@@ -3019,12 +3050,9 @@ export struct MuseWebHost {
           // ArkWeb C++→ArkTS bridge on EVERY scroll frame, and each sample
           // used to cancel + recreate the booster's idle setTimeout. The
           // window is derived from touch samples instead:
-          //   Down          → record start point only (no pump on light tap),
-          //   Move          → arm once the finger moves >= 8 vp, then re-arm
-          //                   only every 250 ms (a fast drag drops from
-          //                   ~120 arms/s to ~4),
-          //   Up / Cancel   → extend an ACTIVE drag with the 1600 ms
-          //                   inertial-fling budget.
+          //   Down          → immediately request a 600 ms interaction window,
+          //   Move          → extend it at most once per 250 ms,
+          //   Up / Cancel   → extend through the 1600 ms fling tail.
           // No @State write, no allocation on the hot path; the engine
           // clamps the 120 Hz request to the panel's real capability.
           .onTouch((event: TouchEvent): void => {

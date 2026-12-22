@@ -23,6 +23,10 @@ assert.equal((explorer.match(/LazyForEach\(this\.(?:primarySource|timeoutSource)
   'both lists remain LazyForEach-backed');
 assert.equal((explorer.match(/\.cachedCount\(8\)/g) || []).length, 2,
   'both lists retain the eight-row cache');
+assert.match(explorer, /List\(\{\s*scroller:\s*this\.primaryScroller[\s\S]*?\.scrollBar\(BarState\.Off\)/,
+  'the primary vertical node list hides its scrollbar');
+assert.match(explorer, /List\(\{\s*scroller:\s*this\.timeoutScroller[\s\S]*?\.scrollBar\(BarState\.Off\)/,
+  'the timeout vertical node list hides its scrollbar');
 assert.match(explorer, /listener\.onDataChange\(changedIndices\[i\]\)/,
   'changed observed rows notify LazyForEach');
 assert.match(explorer, /nodeExplorerIdentity\(node\)/,

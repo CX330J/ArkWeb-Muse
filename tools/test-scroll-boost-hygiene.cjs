@@ -131,16 +131,18 @@ test('shouldAllowScrollBoost requires foreground and a positive visible ratio', 
   assert.equal(shouldAllowScrollBoost(false, 0), false);
 });
 
-test('listenerless boost keeps the 120Hz range without a frame callback subscription', () => {
+test('listenerless boost registers a stable no-op frame callback only while active', () => {
   const host = new FakeTimerHost();
   const factory = new FakePumpFactory();
   const booster = makeListenerlessBooster(host, factory);
   booster.boostFor(600);
   assert.equal(booster.isRunning(), true);
   assert.deepEqual(factory.last.range, { expected: 120, min: 60, max: 120 });
-  assert.equal(factory.last.onCount, 0, 'no empty UI-thread frame callback is registered');
+  assert.equal(factory.last.onCount, 1, 'HGM receives an active frame callback subscription');
+  assert.notEqual(factory.last.handler, null);
   booster.stop();
-  assert.equal(factory.last.offCount, 0, 'stop does not detach an unsubscribed frame callback');
+  assert.equal(factory.last.offCount, 1, 'stop detaches the active frame callback before stopping');
+  assert.equal(factory.last.handler, null);
   booster.dispose();
 });
 

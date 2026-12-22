@@ -23,11 +23,9 @@
  *   - `coalescedBoostFor(ms, minRearmGapMs?)` is the booster-level variant
  *     for callers that do not track their own arm timestamp; it forwards at
  *     most one `boostFor` per gap and reports whether the request passed.
- *   - `hasFrameBoostDragStarted(startX, startY, x, y)` gates the gesture in
- *     the web host: Down only records the start point, and the pump is armed
- *     only after a real drag crosses `FRAME_BOOST_START_DISTANCE_VP` (8 vp).
- *     Ordinary light taps therefore never start `displaySync` or arm an idle
- *     timer; Up/Cancel only extend an active drag into the inertial fling.
+ *   - The web host arms a short window on Down, coalesces Move extensions,
+ *     and extends Up / Cancel through the inertial fling window. A stable
+ *     frame callback stays subscribed only while the booster is active.
  *
  * Iteration 46C additions (monotonic 120 Hz deadline):
  *   - `boostFor()` no longer shortens an active window. The idle deadline is
@@ -599,10 +597,11 @@ export class DisplaySync120HzBooster {
         activePump = this.pumpFactory();
         activePump.setFrameRateRange(FRAME_RATE_120HZ);
       }
-      if (this.frameListener !== null) {
-        activePump.onFrame(this.pumpFrameHandler);
-        frameSubscribed = true;
-      }
+      // DisplaySync must have a frame subscription for the active range vote
+      // to be honored by HGM. The stable handler is a no-op when no observer
+      // was supplied, so this adds no per-frame allocation or idle wakeups.
+      activePump.onFrame(this.pumpFrameHandler);
+      frameSubscribed = true;
       activePump.start();
       this.pump = activePump;
       this.frameSubscribed = frameSubscribed;
