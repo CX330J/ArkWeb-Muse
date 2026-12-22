@@ -42,6 +42,7 @@ import {
   getPalette
 } from '../ui/theme/DesignTokens';
 import { describeCatchError } from '../web/WebErrorText';
+import { WEB_BACKGROUND_TIMER_ACTIVITY } from '../web/WebLifecycle';
 
 /** hilog tag for shell bootstrap failures. */
 const TAG: string = 'Index';
@@ -126,6 +127,7 @@ struct Index {
       this.handoffToast.update(uiContext, snap.proxyGateReady,
         snap.proxySnapshot.networkTransitionPending === true,
         snap.proxyGateError.length > 0 || this.hubVisible || !this.pageVisible);
+      WEB_BACKGROUND_TIMER_ACTIVITY.reportTransfer(snap.downloadState.isDownloading, true);
       this.ui = snap;
     });
     const host = uiContext.getHostContext();
