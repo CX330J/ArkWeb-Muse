@@ -49,6 +49,10 @@ assert.equal(vm.runInNewContext(WEB_SHEET_BACK_JS, { document: { body: { childre
 assert.equal(vm.runInNewContext(WEB_SHEET_BACK_JS, {
   document: { body: { get children() { throw Error('detached DOM'); } } }
 }), false);
+assert.equal(vm.runInNewContext(WEB_SHEET_BACK_JS, {
+  document: { body: { children: [{ matches: () => true, querySelectorAll: () => [] }] },
+    dispatchEvent: () => true }
+}), false);
 console.log('PASS P1-2 web-sheet script reports absent or failed dismissal');
 
 const hostStart = hostSource.indexOf('export struct MuseWebHost {');

@@ -187,26 +187,33 @@ for (const useIdle of [true, false]) {
 
 const { WEB_SHEET_BACK_JS } = require('../entry/src/main/ets/web/WebSheetNavigation.ets');
 for (const scenario of ['nested', 'root', 'stacked', 'closed', 'disabled-back', 'hidden-back',
-  'retiring-header', 'disabled-old-header']) {
+  'retiring-header', 'disabled-old-header', 'ignored-escape', 'detached-on-escape']) {
   let backClicks = 0, escapes = 0;
+  let sheetOpen = scenario !== 'closed';
   const back = { disabled: scenario === 'disabled-back',
     getClientRects: () => scenario === 'hidden-back' ? [] : [{}], click: () => { backClicks++; } };
   const oldBack = { disabled: scenario === 'disabled-old-header',
     visibility: 'hidden', getClientRects: () => [{}],
     click() { throw Error('departing header must not receive back'); } };
   if (scenario === 'disabled-old-header') oldBack.visibility = 'visible';
-  const sheet = { matches: () => scenario !== 'closed',
-    querySelectorAll: () => scenario === 'root' ? [] :
+  const sheet = { matches: () => sheetOpen,
+    querySelectorAll: () => ['root', 'ignored-escape', 'detached-on-escape'].includes(scenario) ? [] :
       ['retiring-header', 'disabled-old-header'].includes(scenario) ? [oldBack, back] : [back] };
   const lower = { matches: () => true, querySelectorAll() { throw Error('lower sheet must not receive back'); } };
-  const document = { body: { children: scenario === 'stacked' ? [lower, sheet] : [sheet] },
-    dispatchEvent: event => { assert.equal(event.key, 'Escape'); assert(event.bubbles); escapes++; } };
+  const bodyChildren = scenario === 'stacked' ? [lower, sheet] : [sheet];
+  const document = { body: { children: bodyChildren },
+    dispatchEvent: event => {
+      assert.equal(event.key, 'Escape'); assert(event.bubbles); escapes++;
+      if (scenario === 'detached-on-escape') bodyChildren.splice(bodyChildren.indexOf(sheet), 1);
+      if (scenario !== 'ignored-escape') sheetOpen = false;
+    } };
   const result = vm.runInNewContext(WEB_SHEET_BACK_JS, { document,
     getComputedStyle: node => ({ visibility: node.visibility || 'visible' }), KeyboardEvent: class {
       constructor(type, options) { Object.assign(this, { type }, options); }
     } });
-  assert.equal(result, scenario !== 'closed');
+  assert.equal(result, scenario !== 'closed' && scenario !== 'ignored-escape');
   assert.equal(backClicks, ['nested', 'stacked', 'retiring-header', 'disabled-old-header'].includes(scenario) ? 1 : 0);
-  assert.equal(escapes, ['root', 'disabled-back', 'hidden-back'].includes(scenario) ? 1 : 0);
+  assert.equal(escapes, ['root', 'disabled-back', 'hidden-back', 'ignored-escape',
+    'detached-on-escape'].includes(scenario) ? 1 : 0);
   console.log('PASS system back: ' + scenario);
 }
