@@ -45,25 +45,40 @@ function deferred() {
 
 function panelFixture() {
   const requests = [];
+  const pairings = [];
+  const copies = [];
   const view = section(read('ets/core/notifications/CloudPushService.ets'),
     'export function emptyCloudPushView', 'export class CloudPushService');
   const panelLogic = cloud.slice(cloud.indexOf('const profileCache'), cloud.indexOf('  build() {')) + '}';
-  const { CloudPushPanel, emptyCloudPushView } = compile(view + panelLogic);
+  const { CloudPushPanel, emptyCloudPushView } = compile(view + panelLogic, {
+    copyPushPayload: async (readPrompt, isCurrent) => {
+      assert.equal(isCurrent(), true);
+      copies.push(await readPrompt());
+      assert.equal(isCurrent(), true);
+    }
+  });
   function mount(profileId) {
     const panel = new CloudPushPanel();
     panel.getUIContext = () => ({});
     panel.profileId = profileId;
-    panel.coordinator = { warmCloudNotifyDevice() { return Promise.resolve(); }, refreshCloudPushStatus(profile) {
-      const request = { profile, ...deferred() };
-      requests.push(request);
-      return request.promise;
-    } };
+    panel.coordinator = {
+      createCloudNotifyPairing(profile) {
+        const request = { profile, ...deferred() };
+        pairings.push(request);
+        return request.promise;
+      },
+      refreshCloudPushStatus(profile) {
+        const request = { profile, ...deferred() };
+        requests.push(request);
+        return request.promise;
+      }
+    };
     panel.aboutToAppear();
     return panel;
   }
   const active = { ...emptyCloudPushView(), supported: true, configured: true,
     notifyRegistered: true, notifyPaired: true };
-  return { mount, requests, active, empty: emptyCloudPushView() };
+  return { mount, requests, pairings, copies, active, empty: emptyCloudPushView() };
 }
 
 test('cold open stays neutral through failure and retry without expanding the card', async () => {
@@ -119,6 +134,27 @@ test('newest request owns loading, label, error and cached result across remount
   assert.equal(reopened.status, '');
   reopened.aboutToDisappear();
   assert.equal(mount('A').stateLabel(), '已绑定');
+});
+
+test('paired state prefetches one prompt and copy reuses the in-flight request', async () => {
+  const { mount, requests, pairings, copies, active } = panelFixture();
+  const panel = mount('prefetch');
+  requests[0].resolve(active);
+  await tick();
+  assert.equal(pairings.length, 1);
+  assert.equal(panel.busy, false);
+
+  panel.connectMuse();
+  assert.equal(panel.busy, true);
+  assert.equal(panel.status, '正在准备连接码…');
+  assert.equal(pairings.length, 1);
+
+  pairings[0].resolve({ prompt: 'prefetched prompt', expiresAt: Date.now() / 1000 + 600 });
+  await tick();
+  await tick();
+  assert.deepEqual(copies, ['prefetched prompt']);
+  assert.equal(panel.status, '已复制，粘贴给 Muse 即可');
+  assert.equal(panel.busy, false);
 });
 
 test('A to B to A isolates drafts, cached views, stale successes and pending actions', async () => {
