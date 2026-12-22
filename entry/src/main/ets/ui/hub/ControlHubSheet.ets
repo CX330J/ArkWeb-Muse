@@ -387,7 +387,10 @@ export struct ControlHubSheet {
   /** @Watch: the first visit to a tab mounts its body; it then stays mounted. */
   onCurrentTabChanged(): void {
     // Arm only on a tab change AFTER measurement. The percent-to-vp swap must snap.
-    this.measuredReady = this.segmentTrackInnerWidthVp > 0;
+    const measuredReady: boolean = this.segmentTrackInnerWidthVp > 0;
+    if (this.measuredReady !== measuredReady) {
+      this.measuredReady = measuredReady;
+    }
     if (this.initialTabMountPending) { return; }
     if (this.tabMountTimer !== -1) {
       clearTimeout(this.tabMountTimer);
@@ -969,7 +972,9 @@ export struct ControlHubSheet {
           return;
         }
         if (rawWidth > 0 && Math.abs(rawWidth - this.segmentTrackInnerWidthVp) > 0.5) {
-          this.measuredReady = false;
+          if (this.measuredReady) {
+            this.measuredReady = false;
+          }
           this.segmentTrackInnerWidthVp = rawWidth;
         }
       })

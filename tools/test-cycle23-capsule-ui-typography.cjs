@@ -227,7 +227,7 @@ assert.match(sources.get('proxy/NodeExplorerView'), /this\.nodeRow\(node, this\.
 const hub = sources.get('hub/ControlHubSheet');
 assert.match(hub, /\.height\(SEGMENT_BAR_HEIGHT\)\s*\.padding\(3\)\s*\.borderRadius\(CONTROL_RADIUS\)/);
 assert.match(hub, /\.animation\(this\.measuredReady \? SEGMENT_THUMB_ANIMATION : SEGMENT_THUMB_SNAP\)/);
-assert.match(hub, /this\.measuredReady = false;\s*this\.segmentTrackInnerWidthVp = rawWidth/);
+assert.match(hub, /if \(this\.measuredReady\) \{\s*this\.measuredReady = false;\s*\}\s*this\.segmentTrackInnerWidthVp = rawWidth/);
 const account = sources.get('accounts/AccountTabView');
 assert.match(account, /\.hitTestBehavior\(this\.generalSettingsOpen \|\| this\.settingsLayerActive \? HitTestMode\.BLOCK_DESCENDANTS/);
 assert.match(account, /\.transition\(CAPSULE_SETTINGS_TRANSITION,[\s\S]*?if \(!transitionIn && !this\.disposed && !this\.generalSettingsOpen\)/);
