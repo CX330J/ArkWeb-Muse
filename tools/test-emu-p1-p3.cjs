@@ -39,6 +39,7 @@ assert.equal(nav.presentForCurrentGate(target, 6, true), false,
   'failed documents remain rejected until an explicit reload');
 
 const muse = read('web/MuseWebHost');
+const overlays = read('web/MuseWebOverlays');
 const index = read('pages/Index');
 const coordinator = read('app/AppCoordinator');
 const hub = read('ui/hub/ControlHubSheet');
@@ -70,8 +71,9 @@ assert.match(capsule, /account\.name\.startsWith\(prefix\) \? account\.name : pr
 assert.doesNotMatch(html, /word-break:\s*break-all/);
 assert.match(html, /\.row \{[^}]*min-width:\s*0/);
 assert.match(html, /\.v \{[^}]*overflow-wrap:\s*anywhere[^}]*word-break:\s*normal/);
-assert.match(muse, /if \(!this\.proxyGateReady && this\.retainedNetworkDocument && this\.proxyGateError\.length > 0\) \{[\s\S]*?Column\(\)[\s\S]*?Button\('网络暂停 · 重试'\)[\s\S]*?FlexAlign\.End[\s\S]*?HitTestMode\.Transparent/);
-assert.doesNotMatch(muse, /Column\(\) \{[\s\S]*?网络暂停 · 重试[\s\S]*?Web\(\{/);
+assert.match(muse, /if \(!this\.proxyGateReady && this\.retainedNetworkDocument && this\.proxyGateError\.length > 0\) \{\s*MuseWebRetainedRetryBar\(\{/);
+assert.match(overlays, /export struct MuseWebRetainedRetryBar \{[\s\S]*?Column\(\)[\s\S]*?Button\('网络暂停 · 重试'\)[\s\S]*?FlexAlign\.End[\s\S]*?HitTestMode\.Transparent/);
+assert.doesNotMatch(muse, /Column\(\) \{[\s\S]*?MuseWebRetainedRetryBar\(\{[\s\S]*?Web\(\{/);
 assert.match(index, /!this\.hubVisible && !this\.selfTestBarVisible\(\)/);
 assert.match(scripts, /v\.loop=false;v\.pause\(\)/);
 assert.match(scripts, /v\.autoplay===true&&v\.loop===true&&v\.muted===true&&v\.controls!==true/);

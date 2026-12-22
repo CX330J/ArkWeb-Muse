@@ -1208,10 +1208,25 @@ export function shouldShowStartupLoading(
   state: WebStartupLoadState,
   proxyGateReady: boolean
 ): boolean {
+  return shouldShowStartupOverlay(state.isLoading, state.awaitingFirstContent, proxyGateReady);
+}
+
+/**
+ * Flag-only form of {@link shouldShowStartupLoading} for hot overlay
+ * conditions. `WebStartupLoadState.progress` is never consulted by the policy,
+ * so an overlay `if` must not read the progress tick just to build a state
+ * object for this check — that would make the condition re-evaluate on every
+ * `onProgressChange` sample.
+ */
+export function shouldShowStartupOverlay(
+  isLoading: boolean,
+  awaitingFirstContent: boolean,
+  proxyGateReady: boolean
+): boolean {
   if (!proxyGateReady) {
     return false;
   }
-  return state.isLoading && state.awaitingFirstContent;
+  return isLoading && awaitingFirstContent;
 }
 
 // ---------------------------------------------------------------------------

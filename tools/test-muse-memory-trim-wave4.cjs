@@ -179,9 +179,11 @@ const hostSourceA = [
   { script: iconBoost, scriptRules: [] }
 ];
 const host = Object.assign(new HostScripts(), {
-  documentStartScripts: hostSourceA,
+  appliedDocumentStartScripts: hostSourceA,
+  documentStartScriptsRevision: 1,
   defaultEnhancementScripts: [{ script: 'default', scriptRules: [] }],
   downloadScripts: [{ script: 'download', scriptRules: [] }],
+  cachedDocumentStartRevision: -1,
   cachedDocumentStartSource: null,
   cachedDocumentStartLoadScripts: []
 });
@@ -190,9 +192,10 @@ assert.equal(host.documentStartScriptsForLoad(), hostBundle,
   'render repeats reuse the filtered document-start bundle');
 assert.equal(hostBundle.map(item => item.script).join(','), 'fp,download',
   'the icon boost stays excluded and the download bridge remains included');
-host.documentStartScripts = [{ script: 'fp-next', scriptRules: [] }];
+host.appliedDocumentStartScripts = [{ script: 'fp-next', scriptRules: [] }];
+host.documentStartScriptsRevision += 1;
 assert.equal(host.documentStartScriptsForLoad().map(item => item.script).join(','), 'fp-next,download',
-  'a new parent-provided script array invalidates the WebHost cache');
+  'an applied script-set revision invalidates the WebHost cache');
 
 const configCalls = [];
 const LazyCloud = harness(coordinatorSource,

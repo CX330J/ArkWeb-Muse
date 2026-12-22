@@ -191,7 +191,7 @@ import {
   sanitizeMusePerfLine,
   shouldBlockUrlForProxyGate,
   shouldPublishProgress,
-  shouldShowStartupLoading
+  shouldShowStartupOverlay
 } from './WebLifecycle';
 import {
   SchemeActionKind,
@@ -201,6 +201,7 @@ import {
 } from './WebSchemeRouter';
 
 import { FullscreenVideoOverlayModifier, MetaViewportModifier } from './WebAttributeModifiers';
+import { MuseWebGateOverlay, MuseWebProgressBar, MuseWebRetainedRetryBar } from './MuseWebOverlays';
 
 // One shared, device-gated instance (see WebAttributeModifiers).
 const FULLSCREEN_VIDEO_OVERLAY: FullscreenVideoOverlayModifier = new FullscreenVideoOverlayModifier();
@@ -541,6 +542,49 @@ export function computeFirstScreenPaintMs(navigationStartTime: number,
 }
 
 /**
+ * Content equality for the document-start script lists.
+ *
+ * The parent re-creates (deep-copies) the `documentStartScripts` array on
+ * every AppUiSnapshot publish, so reference identity proves nothing. ArkUI V1
+ * object @Props re-notify on EVERY parent prop sync regardless of content;
+ * the host therefore compares the CONTENT before treating an incoming list as
+ * a real script change. Strings inside `ScriptItem` are shared by the deep
+ * copy, so the comparison stays cheap.
+ */
+export function sameDocumentStartScripts(a: Array<ScriptItem>, b: Array<ScriptItem>): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i: number = 0; i < a.length; i++) {
+    const left: ScriptItem = a[i];
+    const right: ScriptItem = b[i];
+    if (left === right) {
+      continue;
+    }
+    if (left.script !== right.script) {
+      return false;
+    }
+    const leftRules: Array<string> = left.scriptRules;
+    const rightRules: Array<string> = right.scriptRules;
+    if (leftRules === rightRules) {
+      continue;
+    }
+    if (leftRules.length !== rightRules.length) {
+      return false;
+    }
+    for (let j: number = 0; j < leftRules.length; j++) {
+      if (leftRules[j] !== rightRules[j]) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
  * Bridge object exposed to the page as `window.museNotifyBridge`.
  *
  * Legacy `notify(title, body, tag)` is unchanged for WEB_NOTIFICATION_BRIDGE_JS
@@ -643,8 +687,17 @@ export struct MuseWebHost {
   @Prop fingerprint: MobileUsFingerprint = defaultFingerprint();
   /** First URL to load (deferred until controller attach, see below). */
   @Prop initialUrl: string = HOME_URL;
-  /** Document-start scripts passed by the parent (fingerprint bootstrap etc.). */
-  @Prop documentStartScripts: Array<ScriptItem> = [];
+  /**
+   * Document-start scripts passed by the parent (fingerprint bootstrap etc.).
+   *
+   * @Watch is mandatory: the parent hands over a freshly deep-copied array on
+   * every AppUiSnapshot publish, and ArkUI V1 object @Props re-notify on
+   * EVERY parent prop sync regardless of content. The host therefore never
+   * reads this @Prop from the <Web> build closure — `onDocumentStartScriptsChanged`
+   * compares CONTENT and only advances `documentStartScriptsRevision` when
+   * the applied script set really changed (see applyDocumentStartScripts).
+   */
+  @Prop @Watch('onDocumentStartScriptsChanged') documentStartScripts: Array<ScriptItem> = [];
   onWebDownloadStart: (url: string) => void = (url: string): void => {};
   private readonly downloadScripts: Array<ScriptItem> = [{
     script: WEB_DOWNLOAD_BRIDGE_JS,
@@ -934,21 +987,79 @@ export struct MuseWebHost {
   private lastPrefetchUrl: string = '';
   private lastPrefetchAtMs: number = 0;
   /**
-   * Cached enhancement script sets: `build()` re-runs on every local state
-   * change (progress bar, loading overlay), so rebuilding the nine ScriptItem
-   * wrappers and rule slices per render is pure allocation churn.
+   * Cached enhancement script sets: the <Web> attribute closure can re-run on
+   * a theme flip, an incognito change or a genuine document-start script
+   * change, so rebuilding the nine ScriptItem wrappers and rule slices per
+   * re-evaluation is pure allocation churn.
    */
   private readonly defaultEnhancementScripts: Array<ScriptItem> =
     buildDefaultEnhancementScripts();
   private readonly deferredEnhancementScripts: Array<ScriptItem> =
     buildHostDeferredEnhancementScripts();
+  /**
+   * Applied document-start script set — the ONLY script list the <Web>
+   * attribute closure may read. Plain field on purpose: the @Prop above is a
+   * deep-copied object that re-notifies on EVERY parent snapshot publish and
+   * must never be a build-time dependency of the Web element (reading it in
+   * build() used to re-run the whole attribute chain — onPageVisible /
+   * onFirstScreenPaint / javaScriptProxy / runJavaScriptOnDocumentStart —
+   * on every progress tick, title/status update and traffic publish).
+   */
+  private appliedDocumentStartScripts: Array<ScriptItem> = [];
+  /**
+   * Primitive @State the <Web> closure actually depends on. Advanced only by
+   * `applyDocumentStartScripts` when the applied script CONTENT changed
+   * (initial mount / storage-restore drop after the first Muse page end), so
+   * identical parent re-syncs never dirty the Web element.
+   */
+  @State private documentStartScriptsRevision: number = 0;
+  private cachedDocumentStartRevision: number = -1;
   private cachedDocumentStartSource: Array<ScriptItem> | null = null;
   private cachedDocumentStartLoadScripts: Array<ScriptItem> = [];
   private iconBoostDispatched: boolean = false;
 
+  /**
+   * `documentStartScripts` @Watch. Fires on every parent prop sync (object
+   * @Props always notify), so it must stay idempotent and allocation-light:
+   * identical content is ignored; only a real change advances the revision.
+   */
+  private onDocumentStartScriptsChanged(): void {
+    this.applyDocumentStartScripts(this.documentStartScripts);
+  }
+
+  /**
+   * Commit a new applied script set only when its CONTENT differs from the
+   * one already applied. The stored list is a plain shallow clone so it never
+   * aliases the parent's deep-copied @Prop local proxy.
+   */
+  private applyDocumentStartScripts(next: Array<ScriptItem>): void {
+    if (sameDocumentStartScripts(this.appliedDocumentStartScripts, next)) {
+      return;
+    }
+    const committed: Array<ScriptItem> = [];
+    for (let i: number = 0; i < next.length; i++) {
+      committed.push(next[i]);
+    }
+    this.appliedDocumentStartScripts = committed;
+    this.documentStartScriptsRevision = this.documentStartScriptsRevision + 1;
+    this.cachedDocumentStartRevision = -1;
+    this.cachedDocumentStartSource = null;
+    this.cachedDocumentStartLoadScripts = [];
+  }
+
   private documentStartScriptsForLoad(): Array<ScriptItem> {
-    const source: Array<ScriptItem> = this.documentStartScripts.length > 0
-      ? this.documentStartScripts : this.defaultEnhancementScripts;
+    // Reading documentStartScriptsRevision is the sole reactive dependency of
+    // the <Web> closure on document-start scripts. It advances only when the
+    // applied content really changed, so a parent snapshot publish (fresh
+    // deep-copied documentStartScripts @Prop + unconditional V1 object-@Prop
+    // notify) cannot re-run the Web attribute chain.
+    if (this.cachedDocumentStartRevision !== this.documentStartScriptsRevision) {
+      this.cachedDocumentStartRevision = this.documentStartScriptsRevision;
+      this.cachedDocumentStartSource = null;
+      this.cachedDocumentStartLoadScripts = [];
+    }
+    const source: Array<ScriptItem> = this.appliedDocumentStartScripts.length > 0
+      ? this.appliedDocumentStartScripts : this.defaultEnhancementScripts;
     if (this.cachedDocumentStartSource === source) {
       return this.cachedDocumentStartLoadScripts;
     }
@@ -1028,6 +1139,11 @@ export struct MuseWebHost {
     this.lastProgressSample = startup.progress;
     this.isLoading = startup.isLoading;
     this.awaitingFirstContent = startup.awaitingFirstContent;
+    // Seed the applied document-start script set from the mount-time @Prop.
+    // The @Prop itself keeps re-syncing (deep-copied) on every parent
+    // snapshot publish; the <Web> closure only depends on the deduped
+    // revision advanced here / from onDocumentStartScriptsChanged.
+    this.applyDocumentStartScripts(this.documentStartScripts);
     // Engine-level BFCache flags live in MyAbilityStage (app-global); the
     // controller-scoped sizing happens after attach via applyControllerBfCache.
     // Startup prewarm is shared/debounced with AbilityStage, so mounting a
@@ -2541,14 +2657,13 @@ export struct MuseWebHost {
     }
   }
 
-  /** True while the remount startup overlay must cover the empty web surface. */
+  /**
+   * True while the remount startup overlay must cover the empty web surface.
+   * Uses the flag-only policy so the overlay `if` closure never registers a
+   * dependency on `lastProgress` (the policy ignores progress entirely).
+   */
   private showStartupLoading(): boolean {
-    const state: WebStartupLoadState = {
-      progress: this.lastProgress,
-      isLoading: this.isLoading,
-      awaitingFirstContent: this.awaitingFirstContent
-    };
-    return shouldShowStartupLoading(state, this.proxyGateReady);
+    return shouldShowStartupOverlay(this.isLoading, this.awaitingFirstContent, this.proxyGateReady);
   }
 
   private logNavigationGuard(reason: string): void {
@@ -3180,21 +3295,20 @@ export struct MuseWebHost {
       // A retained document stays in place during a normal handoff. Show a
       // retry affordance only after the gate reports a real error, and keep it
       // in the Stack overlay so it cannot change the Web viewport geometry.
+      // Volatile overlay UI lives in lightweight child components
+      // (MuseWebOverlays.ets), so progress ticks and gate status changes only
+      // repaint those children and never re-run the <Web> attribute closure.
       if (!this.proxyGateReady && this.retainedNetworkDocument && this.proxyGateError.length > 0) {
-        Column() {
-          Button('网络暂停 · 重试')
-            .height(36).fontSize(13).fontColor(getPalette(this.isDark).textPrimary)
-            .backgroundColor(getPalette(this.isDark).bgCard)
-            .accessibilityText('网络暂停，点击重试')
-            .onClick((): void => { this.onRetryProxyGate?.(); })
-        }
-        .width('100%').height('100%')
-        .justifyContent(FlexAlign.End)
-        .alignItems(HorizontalAlign.Center)
-        .padding({ bottom: 24 })
-        .hitTestBehavior(HitTestMode.Transparent)
+        MuseWebRetainedRetryBar({
+          dark: this.isDark,
+          onRetry: (): void => { this.onRetryProxyGate?.(); }
+        })
       }
 
+      // Crash recovery keeps its inline overlay: it renders the native
+      // PixelMap frame captured before the renderer died (a native object that
+      // must not round-trip through an object @Prop deep copy) and toggles
+      // only on renderer crashes, never on load-progress / status updates.
       if (this.continuityRecovering) {
         Stack() {
           if (this.continuityFrame !== undefined) {
@@ -3215,13 +3329,14 @@ export struct MuseWebHost {
       }
 
       // Thin top progress bar (2vp) while loading — below the status bar.
+      // Isolated in MuseWebProgressBar so a coalesced progress tick repaints
+      // only that tiny child, never the <Web> attribute chain.
       if (this.isLoading && this.lastProgress < 100) {
-        Row()
-          .width(this.lastProgress + '%')
-          .height(2)
-          .backgroundColor(getPalette(this.isDark).accent)
-          .borderRadius(1)
-          .margin({ top: this.topInsetVp })
+        MuseWebProgressBar({
+          progress: this.lastProgress,
+          dark: this.isDark,
+          topInset: this.topInsetVp
+        })
       }
 
       // Remount / first-paint overlay (D1). A keyed remount (account switch,
@@ -3241,62 +3356,16 @@ export struct MuseWebHost {
       // this state — no full-screen mask at all. The only retained-mode
       // affordance is a compact retry button. This does not consult isWaitingForRoute():
       // the coordinator now keeps a live handoff PAUSED (never hard-blocked).
+      // Gate overlay content is isolated in MuseWebGateOverlay (string/number
+      // /boolean @Props only) so status/error updates stay in that child.
       if (!this.proxyGateReady && !this.retainedNetworkDocument && !this.continuityRecovering) {
-        Column({ space: 12 }) {
-          if (this.proxyGateError.length === 0) {
-            StartupLoadingView({ dark: this.isDark, connecting: true,
-              onSettings: (): void => { this.onOpenProxySettings?.(); } })
-          } else {
-            Row({ space: 6 }) {
-              Text('⚠')
-                .fontSize(18)
-                .fontColor(this.isDark ? '#FBBF24' : '#B45309')
-              Text('代理不可用')
-                .fontSize(16)
-                .fontWeight(600)
-                .fontColor(this.isDark ? '#FBBF24' : '#B45309')
-            }
-            Text(this.proxyGateError)
-              .fontSize(13)
-              .fontColor(this.isDark ? '#D1D5DB' : '#4B5563')
-              .textAlign(TextAlign.Center)
-              .maxLines(4)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Row({ space: 10 }) {
-              Button('重试连接')
-                .height(38)
-                .fontSize(14)
-                .fontColor('#FFFFFF')
-                // White ink needs the solid (AA-safe) accent, not the link accent.
-                .backgroundColor(getPalette(this.isDark).accentSolid)
-                .borderRadius(19)
-                .accessibilityText('重试连接代理')
-                .onClick(() => {
-                  if (this.onRetryProxyGate) {
-                    this.onRetryProxyGate();
-                  }
-                })
-              Button('代理设置')
-                .height(38)
-                .fontSize(14)
-                .fontColor(this.isDark ? '#9DB8FF' : '#2A54C7')
-                .backgroundColor(this.isDark ? '#1F2A44' : '#EEF3FF')
-                .borderRadius(19)
-                .accessibilityText('打开代理设置')
-                .onClick(() => {
-                  if (this.onOpenProxySettings) {
-                    this.onOpenProxySettings();
-                  }
-                })
-            }
-          }
-        }
-        .width('100%')
-        .height('100%')
-        .padding({ top: this.topInsetVp, left: 28, right: 28 })
-        .justifyContent(FlexAlign.Center)
-        .alignItems(HorizontalAlign.Center)
-        .backgroundColor(this.isDark ? '#111317' : '#FFFFFF')
+        MuseWebGateOverlay({
+          dark: this.isDark,
+          topInset: this.topInsetVp,
+          errorText: this.proxyGateError,
+          onRetryProxyGate: (): void => { this.onRetryProxyGate?.(); },
+          onOpenProxySettings: (): void => { this.onOpenProxySettings?.(); }
+        })
       }
     }
     .width('100%')

@@ -54,14 +54,20 @@ for (const f of ['web/GeminiWebHost', 'web/MuseWebHost']) {
 }
 for (const surface of surfaces) assert.doesNotMatch(surface, /Text\('正在切换网络/);
 const museSource = source('web/MuseWebHost');
+const overlaysSource = source('web/MuseWebOverlays');
 const retryStart = museSource.indexOf('if (!this.proxyGateReady && this.retainedNetworkDocument && this.proxyGateError.length > 0) {');
 assert.ok(retryStart > 0);
 const retryOverlay = museSource.slice(retryStart, museSource.indexOf('if (this.continuityRecovering) {', retryStart));
-assert.match(retryOverlay, /Column\(\)[\s\S]*?Button\('网络暂停 · 重试'\)[\s\S]*?\.accessibilityText\('网络暂停，点击重试'\)[\s\S]*?\.onClick\([\s\S]*?this\.onRetryProxyGate/);
-assert.match(retryOverlay, /FlexAlign\.End/);
+assert.match(retryOverlay, /MuseWebRetainedRetryBar\(\{[\s\S]*?dark: this\.isDark,[\s\S]*?onRetry:[\s\S]*?this\.onRetryProxyGate\?\.\(\)/);
+const retryBarStart = overlaysSource.indexOf('export struct MuseWebRetainedRetryBar');
+assert.ok(retryBarStart > 0);
+const retryBar = overlaysSource.slice(retryBarStart,
+  overlaysSource.indexOf('export struct MuseWebGateOverlay', retryBarStart));
+assert.match(retryBar, /Column\(\)[\s\S]*?Button\('网络暂停 · 重试'\)[\s\S]*?\.accessibilityText\('网络暂停，点击重试'\)[\s\S]*?\.onClick\([\s\S]*?this\.onRetry\?\.\(\)/);
+assert.match(retryBar, /FlexAlign\.End/);
 const museWebStart = museSource.indexOf('        Web({', retryStart);
 assert.doesNotMatch(museSource.slice(museSource.indexOf('build() {'), museWebStart + '        Web({'.length),
-  /Column\(\) \{[\s\S]*?网络暂停 · 重试[\s\S]*?Web\(\{/);
+  /Column\(\) \{[\s\S]*?MuseWebRetainedRetryBar\(\{[\s\S]*?Web\(\{/);
 if (fs.existsSync(path.join(root, 'web/GeminiWebHost.ets'))) {
   assert.match(source('web/GeminiWebHost'), /else if \(!this\.proxyGateReady && !this\.benchMode && !this\.retainedNetworkDocument\)/);
 }
