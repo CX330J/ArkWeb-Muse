@@ -11,7 +11,13 @@ export const NOTIFY_LOG_RETENTION = 7 * 86400;
 export const GENERIC_BODY = '你有一条新的 Muse 通知。';
 export const FOREGROUND_TTL_MAX = 300;
 export const LOCAL_READY_TTL_MAX = 180;
+export const MAX_NOTIFY_ATTEMPTS = 4;
+export const NOTIFY_LEASE_SECONDS = 60;
 export type NotifySuppressionReason = 'foreground' | 'local_active';
+
+export function retryDelaySeconds(attempt: number): number {
+  return Math.min(300, 2 ** attempt);
+}
 
 type D1Record = Record<string, unknown>;
 
@@ -73,6 +79,8 @@ export interface NotificationJob {
   title: string;
   body: string;
   threadId: string;
+  attempts: number;
+  expiresAt: number;
 }
 
 export type PairingClaim = { outcome: 'ok'; deviceKey: string } | {
@@ -591,16 +599,87 @@ export class NotifyStore {
         title,
         body: safeBody,
         threadId,
+        attempts: 0,
+        expiresAt: now + NOTIFY_TTL,
       },
     };
   }
 
-  public async markSent(deliveryId: string): Promise<void> {
+  public async dueNotifications(now: number, limit = 10): Promise<NotificationJob[]> {
     await this.db.batch([
       this.db.prepare(
-        `UPDATE notify_outbox SET state = 'sent', title = '', body = '', thread_id = ''
-         WHERE id = ? AND state = 'queued'`,
-      ).bind(deliveryId),
+        `UPDATE notify_log SET result_code = 'expired'
+         WHERE id IN (SELECT id FROM notify_outbox
+                      WHERE state = 'queued' AND expires_at <= ?)`,
+      ).bind(now),
+      this.db.prepare(
+        `UPDATE notify_outbox SET state = 'failed', title = '', body = '', thread_id = ''
+         WHERE state = 'queued' AND expires_at <= ?`,
+      ).bind(now),
+      this.db.prepare(
+        `UPDATE notify_log SET result_code = 'send_failed'
+         WHERE id IN (SELECT id FROM notify_outbox
+                      WHERE state = 'queued' AND attempts >= ?)`,
+      ).bind(MAX_NOTIFY_ATTEMPTS),
+      this.db.prepare(
+        `UPDATE notify_outbox SET state = 'failed', title = '', body = '', thread_id = ''
+         WHERE state = 'queued' AND attempts >= ?`,
+      ).bind(MAX_NOTIFY_ATTEMPTS),
+    ]);
+    const result = await this.db.prepare(
+      `SELECT o.id, o.installation_id, o.title, o.body, o.thread_id, o.attempts, o.expires_at,
+              d.push_token
+       FROM notify_outbox o
+       JOIN notify_devices d ON d.installation_id = o.installation_id
+       WHERE o.state = 'queued' AND o.next_at <= ? AND o.expires_at > ?
+         AND o.attempts < ? AND d.enabled = 1
+         AND d.foreground_until <= ? AND d.local_ready_until <= ?
+       ORDER BY o.next_at, o.created_at LIMIT ?`,
+    ).bind(now, now, MAX_NOTIFY_ATTEMPTS, now, now, limit).all<{
+      id: string;
+      installation_id: string;
+      title: string;
+      body: string;
+      thread_id: string;
+      attempts: number;
+      expires_at: number;
+      push_token: string;
+    }>();
+    const jobs: NotificationJob[] = [];
+    for (const row of result.results ?? []) {
+      jobs.push({
+        deliveryId: row.id,
+        installationId: row.installation_id,
+        token: await this.unseal('token', row.installation_id, row.push_token),
+        title: await this.unseal('title', row.id, row.title),
+        body: await this.unseal('body', row.id, row.body),
+        threadId: row.thread_id,
+        attempts: row.attempts,
+        expiresAt: row.expires_at,
+      });
+    }
+    return jobs;
+  }
+
+  public async claimNotification(
+    deliveryId: string,
+    expectedAttempts: number,
+    now: number,
+  ): Promise<boolean> {
+    const result = await this.db.prepare(
+      `UPDATE notify_outbox SET attempts = attempts + 1, next_at = ?
+       WHERE id = ? AND state = 'queued' AND attempts = ? AND next_at <= ? AND expires_at > ?`,
+    ).bind(now + NOTIFY_LEASE_SECONDS, deliveryId, expectedAttempts, now, now).run();
+    return result.meta.changes > 0;
+  }
+
+  public async markSent(deliveryId: string, attempt?: number): Promise<void> {
+    const outbox = this.db.prepare(
+      `UPDATE notify_outbox SET state = 'sent', title = '', body = '', thread_id = ''
+       WHERE id = ? AND state = 'queued'${attempt === undefined ? '' : ' AND attempts = ?'}`,
+    );
+    await this.db.batch([
+      attempt === undefined ? outbox.bind(deliveryId) : outbox.bind(deliveryId, attempt),
       this.db.prepare('UPDATE notify_log SET result_code = \'sent\' WHERE id = ?').bind(deliveryId),
       this.db.prepare(
         `UPDATE notify_devices SET token_invalid_at = NULL, last_failure_code = NULL
@@ -609,13 +688,36 @@ export class NotifyStore {
     ]);
   }
 
-  public async markFailed(deliveryId: string, providerCode: string, now: number): Promise<void> {
-    const safeCode = /^[0-9]{8}$/.test(providerCode) ? providerCode : 'send_failed';
+  public async markRetry(
+    deliveryId: string,
+    providerCode: string,
+    attempt: number,
+    now: number): Promise<void> {
+    const safeCode = /^[0-9]{8}$/.test(providerCode) || /^[a-z0-9_]{1,64}$/.test(providerCode)
+      ? providerCode
+      : 'retrying';
     await this.db.batch([
       this.db.prepare(
-        `UPDATE notify_outbox SET state = 'failed', title = '', body = '', thread_id = ''
-         WHERE id = ? AND state = 'queued'`,
-      ).bind(deliveryId),
+        `UPDATE notify_outbox SET state = 'queued', next_at = ?
+         WHERE id = ? AND state = 'queued' AND attempts = ?`,
+      ).bind(now + retryDelaySeconds(attempt), deliveryId, attempt),
+      this.db.prepare('UPDATE notify_log SET result_code = ? WHERE id = ?').bind(safeCode, deliveryId),
+    ]);
+  }
+
+  public async markFailed(
+    deliveryId: string,
+    providerCode: string,
+    now: number,
+    attempt?: number,
+  ): Promise<void> {
+    const safeCode = /^[0-9]{8}$/.test(providerCode) ? providerCode : 'send_failed';
+    const outbox = this.db.prepare(
+      `UPDATE notify_outbox SET state = 'failed', title = '', body = '', thread_id = ''
+       WHERE id = ? AND state = 'queued'${attempt === undefined ? '' : ' AND attempts = ?'}`,
+    );
+    await this.db.batch([
+      attempt === undefined ? outbox.bind(deliveryId) : outbox.bind(deliveryId, attempt),
       this.db.prepare('UPDATE notify_log SET result_code = ? WHERE id = ?').bind(safeCode, deliveryId),
       this.db.prepare(
         `UPDATE notify_devices SET last_failure_code = ?,

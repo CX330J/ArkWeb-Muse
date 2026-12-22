@@ -16,7 +16,7 @@ The Worker is designed to run on Cloudflare Free plans without a paid queue, VM,
    npx wrangler secret put TOKEN_ENCRYPTION_KEY
    ```
 
-4. Deploy from this directory with `npx wrangler deploy` after reviewing the generated D1 binding and secrets.
+4. Deploy from this directory with `npx wrangler deploy` after reviewing the generated D1 binding, secrets, and the one-minute Cron Trigger in `wrangler.jsonc` that drains retryable outbox rows.
 
 `HUAWEI_SERVICE_ACCOUNT_JSON` must contain the Huawei service-account object with `project_id`, `key_id`, `sub_account`, and a PKCS#8 PEM RSA key. `TOKEN_ENCRYPTION_KEY` must be a URL-safe Base64 encoding of exactly 32 random bytes. `PAIRING_CODE_TTL_SECONDS`, `NOTIFY_DAILY_LIMIT`, `NOTIFY_HOURLY_LIMIT`, and `NOTIFY_MINUTE_LIMIT` are non-secret Worker variables in `wrangler.jsonc` and can be overridden for a deployment (defaults: 100/day, 30/hour, 5/minute per device).
 
@@ -35,10 +35,12 @@ All JSON responses use `Content-Type: application/json; charset=utf-8` and `Cach
 | `POST` | `/v1/pairings` | Install credential | `201 {code,expiresAt}`; optional body `{pushToken}` refreshes the token in the same request |
 | `POST` | `/v1/pairings/claim` | None | `201 {deviceKey,scope}`; the code is one-time and expires |
 | `DELETE` | `/v1/device-keys/current` | Install credential | `200 {revoked:true}` |
-| `POST` | `/v1/notify` | Device key | `202 {accepted:true,deliveryId}` after synchronous Huawei acceptance, or `202 {accepted:true,suppressed:"foreground"\|"local_active"}` without sending or consuming quota |
+| `POST` | `/v1/notify` | Device key | `202 {accepted:true,deliveryId}` after synchronous Huawei acceptance or when a transient provider error is durably re-queued for retry, or `202 {accepted:true,suppressed:"foreground"\|"local_active"}` without sending or consuming quota |
 | `POST` | `/mcp` | Device key only in `Authorization` | Streamable HTTP JSON-RPC for `initialize`, `notifications/initialized`, `tools/list`, and `tools/call` |
 
 The `installationId` is exactly 32 lowercase hexadecimal characters. Install credentials are exactly 64 lowercase hexadecimal characters. Pairing codes are eight characters in the form `XXXX-XXXX` using `[A-HJ-NP-Z2-9]`. Notification titles are limited to 100 characters, bodies to 1000 characters, and `threadId` must match `^[A-Za-z0-9_-]{1,128}$`.
+
+Transient Huawei transport, timeout, HTTP 408/429, HTTP 5xx, and auth-refresh failures are re-queued in `notify_outbox` with exponential backoff (`next_at = now + min(300, 2 ** attempts)`) for up to `MAX_NOTIFY_ATTEMPTS` (4) attempts. The scheduled handler drains due rows (deferring while a foreground or local-ready lease is active); permanent 4xx failures and invalid tokens fail immediately, and only exhausted retryable deliveries are marked `failed`.
 
 `showBody: false` replaces the body sent to Huawei with `你有一条新的 Muse 通知。`. `enabled: false` returns `409 notifications_disabled`. A foreground lease (`foreground_until > now`) suppresses delivery as `foreground`; otherwise a background local-receiver lease (`local_ready_until > now`) suppresses it as `local_active`. Suppressed notifications create no outbox or log row and consume no quota, and suppression automatically ends when its lease expires. `foregroundTtlSeconds: 0` or `localReadyTtlSeconds: 0` clears that lease immediately; omitted PATCH fields keep their current values. Minute, hourly, or daily quota exhaustion (defaults: 5/minute, 30/hour, 100/day per device) returns `429 rate_limited` with numeric `Retry-After`, `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` headers. Pairing claims use a 60-token bucket per client key that refills at one failed claim per second; over-limit responses use the same headers and do not impose a longer lock. Huawei token rejection `80300007` marks the token invalid and returns `410 device_token_invalid`; device status exposes `tokenValid: false` and the sanitized `lastFailureCode`, and a successful token re-registration clears the failure state. The Huawei click action is `musearkweb://thread/<threadId>` when a thread is supplied and `musearkweb://main` otherwise; every notification uses `foregroundShow: false`, the configured category, and `ttl: 600`.
 

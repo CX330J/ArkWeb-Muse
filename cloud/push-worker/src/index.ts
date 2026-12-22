@@ -1,12 +1,14 @@
-import { createHuaweiPush, HuaweiPushError } from './huawei.js';
+import { createHuaweiPush, HuaweiPushError, type HuaweiPush } from './huawei.js';
 import { handleMcp } from './mcp.js';
 import {
   FOREGROUND_TTL_MAX,
   LOCAL_READY_TTL_MAX,
+  MAX_NOTIFY_ATTEMPTS,
   NotifyStore,
   NOTIFY_DAILY_LIMIT,
   NOTIFY_HOURLY_LIMIT,
   NOTIFY_MINUTE_LIMIT,
+  retryDelaySeconds,
   type NotificationJob,
   type NotifySuppressionReason,
 } from './store.js';
@@ -171,6 +173,33 @@ function pushFor(env: Env) {
   }
 }
 
+async function deliverNotification(
+  push: HuaweiPush,
+  store: NotifyStore,
+  job: NotificationJob,
+  attempt: number,
+  now: number,
+): Promise<'sent' | 'retrying'> {
+  try {
+    await push.sendNotification(job.token, job.title, job.body, job.threadId);
+  } catch (error) {
+    const providerCode = error instanceof HuaweiPushError ? error.providerCode : 'provider_unavailable';
+    const retryable = error instanceof HuaweiPushError ? error.retryable : true;
+    if (retryable && attempt < MAX_NOTIFY_ATTEMPTS
+        && now + retryDelaySeconds(attempt) < job.expiresAt) {
+      await store.markRetry(job.deliveryId, providerCode, attempt, now);
+      return 'retrying';
+    }
+    await store.markFailed(job.deliveryId, providerCode, now, attempt);
+    if (providerCode === '80300007') {
+      throw new ApiError(410, 'device_token_invalid');
+    }
+    throw new ApiError(502, providerCode);
+  }
+  await store.markSent(job.deliveryId, attempt);
+  return 'sent';
+}
+
 async function sendNotification(
   env: Env,
   store: NotifyStore,
@@ -214,17 +243,11 @@ async function sendNotification(
     );
   }
   const job = enqueueResult.job as NotificationJob;
-  try {
-    await push.sendNotification(job.token, job.title, job.body, job.threadId);
-  } catch (error) {
-    const providerCode = error instanceof HuaweiPushError ? error.providerCode : 'provider_unavailable';
-    await store.markFailed(job.deliveryId, providerCode, now);
-    if (providerCode === '80300007') {
-      throw new ApiError(410, 'device_token_invalid');
-    }
-    throw new ApiError(502, providerCode);
+  if (!await store.claimNotification(job.deliveryId, job.attempts, now)) {
+    // Another worker already owns this row; it remains durably queued.
+    return { accepted: true, deliveryId: job.deliveryId };
   }
-  await store.markSent(job.deliveryId);
+  await deliverNotification(push, store, job, job.attempts + 1, now);
   return { accepted: true, deliveryId: job.deliveryId };
 }
 
@@ -386,4 +409,39 @@ export async function fetchHandler(request: Request, env: Env): Promise<Response
   }
 }
 
-export default { fetch: fetchHandler };
+export async function processDue(env: Env): Promise<number> {
+  const store = storeFor(env);
+  const now = Math.floor(Date.now() / 1000);
+  const jobs = await store.dueNotifications(now);
+  if (jobs.length === 0) {
+    return 0;
+  }
+  const push = pushFor(env);
+  let attempted = 0;
+  for (const job of jobs) {
+    if (!await store.claimNotification(job.deliveryId, job.attempts, now)) {
+      continue;
+    }
+    attempted += 1;
+    try {
+      await deliverNotification(push, store, job, job.attempts + 1, now);
+    } catch (error) {
+      console.error('Push worker retry failure:', error instanceof Error ? error.name : 'unknown');
+    }
+  }
+  return attempted;
+}
+
+export async function scheduledHandler(
+  _event: ScheduledController,
+  env: Env,
+  _ctx: ExecutionContext,
+): Promise<void> {
+  try {
+    await processDue(env);
+  } catch (error) {
+    console.error('Push worker scheduled failure:', error instanceof Error ? error.name : 'unknown');
+  }
+}
+
+export default { fetch: fetchHandler, scheduled: scheduledHandler };

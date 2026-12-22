@@ -30,7 +30,10 @@ export interface HuaweiNotificationPayload {
 }
 
 export class HuaweiPushError extends Error {
-  public constructor(public readonly providerCode: string) {
+  public constructor(
+    public readonly providerCode: string,
+    public readonly retryable: boolean = false,
+  ) {
     super(providerCode);
     this.name = 'HuaweiPushError';
   }
@@ -135,10 +138,18 @@ export class HuaweiPush {
     if (response.status >= 200 && response.status < 300 && code === '80000000') {
       return;
     }
-    if (response.status === 401 || response.status === 403 || code === '80200005') {
+    const expired = code === '80200005';
+    const invalidToken = code === '80300007';
+    if (response.status === 401 || response.status === 403 || expired) {
       this.jwtCache = { token: '', expiresAt: 0 };
     }
-    throw new HuaweiPushError(providerCode);
+    // Transient transport, timeout, throttling, auth-refresh, and 5xx errors
+    // stay retryable; invalid tokens and malformed 4xx requests are permanent.
+    const retryable = !invalidToken && (
+      expired || response.status === 401 || response.status === 403
+      || response.status === 408 || response.status === 429 || response.status >= 500
+    );
+    throw new HuaweiPushError(providerCode, retryable);
   }
 
   public async fetchPush(body: Uint8Array): Promise<{ status: number; body: string }> {
@@ -153,9 +164,10 @@ export class HuaweiPush {
           'Content-Type': 'application/json',
         },
         body: toArrayBuffer(body),
+        signal: AbortSignal.timeout(8000),
       });
     } catch {
-      throw new HuaweiPushError('provider_unavailable');
+      throw new HuaweiPushError('provider_unavailable', true);
     }
     let responseBody = '';
     try {
