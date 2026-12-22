@@ -5,14 +5,16 @@ const vm = require('node:vm');
 const ts = require('D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
 const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/application/MyAbilityStage.ets'), 'utf8');
 function fixture(failingCall = '', coreAvailable = true, deviceType = 'phone',
-  proxyConfigured = true, loadOk = true) {
+  proxyConfigured = true, loadOk = true, modeToken = 'direct', rememberedNetworkKey = 'wifi:home',
+  environment = { online: true, transport: 'wifi', ssid: 'home', networkKey: 'wifi:home', detectedAt: 1 }) {
   const calls = [], events = [], loadArgs = [], logs = [];
   let resolveInit;
   let coreLoad = null, nativeLoads = 0, loadAsyncCalls = 0;
   const controller = {};
   for (const name of ['initializeWebEngine', 'enableBackForwardCache', 'setRenderProcessMode',
     'setSiteIsolationMode', 'setUserAgentClientHintsEnabled', 'setWebDebuggingAccess',
-    'setAutoPreconnect', 'setConnectionTimeout', 'setSocketIdleTimeout', 'enableAdvancedSecurityMode']) {
+    'setAutoPreconnect', 'setConnectionTimeout', 'setSocketIdleTimeout', 'enableAdvancedSecurityMode',
+    'prepareForPageLoad']) {
     controller[name] = (...args) => {
       calls.push({ name, args });
       if (name === failingCall) throw Error('fixture failure');
@@ -34,7 +36,11 @@ function fixture(failingCall = '', coreAvailable = true, deviceType = 'phone',
       if (name.endsWith('/CoreServices')) return { CoreServices: { init: () => {
         events.push('core-services-init');
         return new Promise(resolve => { resolveInit = resolve; });
-      }, prefs: { isReady: () => true }, logger: { info() {}, warn() {} } } };
+      }, prefs: { isReady: () => true, getString: (key, fallback) => {
+        if (key === 'last-proxy-mode') return modeToken;
+        if (key === 'last-proxy-network') return rememberedNetworkKey;
+        return fallback;
+      } }, logger: { info() {}, warn() {} } } };
       if (name.endsWith('/AppCoordinator')) return { AppCoordinator: { dispatchMemoryLevel() {} } };
       if (name.endsWith('/ProxySettings')) return {
         ProxySettingsStore: class {
@@ -48,8 +54,21 @@ function fixture(failingCall = '', coreAvailable = true, deviceType = 'phone',
       if (name.endsWith('/SafeLogger')) return { appLogger: {
         info: (...args) => logs.push(args), errorObject() {}
       } };
-      if (name.endsWith('/AppConfig')) return { WEB_CONNECTION_TIMEOUT_S: 30, WEB_SOCKET_IDLE_TIMEOUT_S: 60 };
-      if (name.endsWith('/StorageKeys')) return { STAGE_STARTED_AT_MS: 'stage' };
+      if (name.endsWith('/AppConfig')) return { MUSE_HOME_URL: 'https://muse.ai',
+        WEB_CONNECTION_TIMEOUT_S: 30, WEB_SOCKET_IDLE_TIMEOUT_S: 60 };
+      if (name.endsWith('/StorageKeys')) return { STAGE_STARTED_AT_MS: 'stage',
+        LAST_PROXY_MODE: 'last-proxy-mode', LAST_PROXY_NETWORK_KEY: 'last-proxy-network' };
+      if (name.endsWith('/LastExitMemory')) return { LastProxyMode: { DIRECT: 'direct' },
+        parseLastProxyMode: value => value === 'direct' ? 'direct' : value === 'standard' ? 'standard' :
+          value === 'chained' ? 'chained' : 'unknown' };
+      if (name.endsWith('/NetworkAutomationContracts')) return { NetworkTransportType: { WIFI: 'wifi' } };
+      if (name.endsWith('/NetworkWatcher')) return { NetworkWatcher: {
+        queryCurrentEnvironment: () => environment
+      } };
+      if (name.endsWith('/NetworkAutoRuleEngine')) return { isUnknownWifiSsid: ssid => {
+        const value = ssid.trim().toLowerCase();
+        return value.length === 0 || value === '<unknown>' || value === '<unknown ssid>';
+      } };
       if (name.endsWith('/MihomoCore')) return { MihomoCore: {
         isAvailable: () => coreAvailable,
         loadAsync: (...args) => {
@@ -67,6 +86,7 @@ function fixture(failingCall = '', coreAvailable = true, deviceType = 'phone',
   };
   vm.runInNewContext(output, sandbox);
   return { Stage: sandbox.exports.default, calls, storage, events, loadArgs, logs,
+    shouldPreconnectForRememberedDirectWifi: sandbox.exports.shouldPreconnectForRememberedDirectWifi,
     resolveInit: () => resolveInit(), nativeLoads: () => nativeLoads,
     loadAsyncCalls: () => loadAsyncCalls };
 }
@@ -147,6 +167,44 @@ async function verifyEarlyProxyCoreLoad() {
   assert.equal(failed.loadAsyncCalls(), 1, 'a second AbilityStage does not retry the process-cached failure');
   checks++;
   console.log('PASS a failed AbilityStage dlopen is cached for the stage lifetime');
+  await verifyRememberedWifiPreconnect();
   console.log('Passed ' + checks + ' application stage checks.');
 }
+
+async function verifyRememberedWifiPreconnect() {
+  const matching = fixture();
+  new matching.Stage().onCreate();
+  await Promise.resolve(); await Promise.resolve();
+  const prepare = matching.calls.find(call => call.name === 'prepareForPageLoad');
+  assert.deepEqual(prepare.args, ['https://muse.ai', true, 2]);
+  assert.ok(matching.calls.findIndex(call => call.name === 'prepareForPageLoad') >
+    matching.calls.findIndex(call => call.name === 'initializeWebEngine'),
+  'preconnect starts asynchronously after engine initialization');
+  checks++;
+  console.log('PASS matching persisted Wi-Fi direct route prepares two page-load sockets');
+
+  const cases = [
+    ['standard', 'wifi:home', { online: true, transport: 'wifi', ssid: 'home', networkKey: 'wifi:home', detectedAt: 1 }],
+    ['chained', 'wifi:home', { online: true, transport: 'wifi', ssid: 'home', networkKey: 'wifi:home', detectedAt: 1 }],
+    ['direct', 'wifi:home', { online: true, transport: 'cellular', ssid: '', networkKey: 'cellular', detectedAt: 1 }],
+    ['direct', 'wifi:other', { online: true, transport: 'wifi', ssid: 'home', networkKey: 'wifi:home', detectedAt: 1 }],
+    ['direct', 'wifi:<unknown>', { online: true, transport: 'wifi', ssid: '<unknown>',
+      networkKey: 'wifi:<unknown>', detectedAt: 1 }]
+  ];
+  for (const [mode, rememberedKey, environment] of cases) {
+    const skipped = fixture('', true, 'phone', true, true, mode, rememberedKey, environment);
+    new skipped.Stage().onCreate();
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(skipped.calls.some(call => call.name === 'prepareForPageLoad'), false,
+      'non-direct, cellular, mismatched, and unknown Wi-Fi routes do not preconnect');
+  }
+  const failedEngine = fixture('initializeWebEngine');
+  new failedEngine.Stage().onCreate();
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(failedEngine.calls.some(call => call.name === 'prepareForPageLoad'), false,
+    'preconnect is skipped when engine initialization fails');
+  checks++;
+  console.log('PASS proxy-required, cellular, mismatched, unknown Wi-Fi, and failed-engine routes skip preconnect');
+}
+
 verifyEarlyProxyCoreLoad().catch(error => { console.error(error.stack); process.exitCode = 1; });

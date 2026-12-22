@@ -16,9 +16,13 @@ import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { CoreServices } from '../core/CoreServices';
 import { AppCoordinator } from '../app/AppCoordinator';
 import { appLogger } from '../core/logging/SafeLogger';
-import { WEB_CONNECTION_TIMEOUT_S, WEB_SOCKET_IDLE_TIMEOUT_S } from '../core/constants/AppConfig';
-import { STAGE_STARTED_AT_MS } from '../core/constants/StorageKeys';
+import { MUSE_HOME_URL, WEB_CONNECTION_TIMEOUT_S, WEB_SOCKET_IDLE_TIMEOUT_S } from '../core/constants/AppConfig';
+import { LAST_PROXY_MODE, LAST_PROXY_NETWORK_KEY, STAGE_STARTED_AT_MS } from '../core/constants/StorageKeys';
+import { LastProxyMode, parseLastProxyMode } from '../app/LastExitMemory';
+import { NetworkEnvironmentSnapshot, NetworkTransportType } from '../contracts/NetworkAutomationContracts';
 import { MihomoCore } from '../proxy/core/MihomoCore';
+import { NetworkWatcher } from '../proxy/core/NetworkWatcher';
+import { isUnknownWifiSsid } from '../proxy/core/NetworkAutoRuleEngine';
 import {
   ProxySettingsSnapshot,
   ProxySettingsStore,
@@ -82,6 +86,17 @@ export function resolveRenderProcessMode(deviceType: string): webview.RenderProc
     : webview.RenderProcessMode.SINGLE;
 }
 
+export function shouldPreconnectForRememberedDirectWifi(modeToken: string, rememberedNetworkKey: string,
+  environment: NetworkEnvironmentSnapshot): boolean {
+  if (parseLastProxyMode(modeToken) !== LastProxyMode.DIRECT || !environment.online ||
+    environment.transport !== NetworkTransportType.WIFI || isUnknownWifiSsid(environment.ssid)) {
+    return false;
+  }
+  const rememberedKey: string = rememberedNetworkKey.trim().toLowerCase();
+  const currentKey: string = environment.networkKey.trim().toLowerCase();
+  return rememberedKey.startsWith('wifi:') && currentKey.startsWith('wifi:') && rememberedKey === currentKey;
+}
+
 /**
  * Process-global guard. `initializeWebEngine` is documented to take effect
  * globally and to be needed only once per application lifecycle; the guard
@@ -123,7 +138,31 @@ export default class MyAbilityStage extends AbilityStage {
     this.initializeCoreServices();
     this.disableAutomaticPreconnect();
     this.warmUpWebEngine();
+    this.prepareHomePageForRememberedDirectWifi();
     this.applyWebEngineOptimizations();
+  }
+
+  private prepareHomePageForRememberedDirectWifi(): void {
+    if (!webEngineInitialized) {
+      return;
+    }
+    Promise.resolve().then((): void => {
+      try {
+        if (!CoreServices.prefs.isReady()) {
+          return;
+        }
+        const modeToken: string = CoreServices.prefs.getString(LAST_PROXY_MODE, '');
+        const rememberedNetworkKey: string = CoreServices.prefs.getString(LAST_PROXY_NETWORK_KEY, '');
+        const environment: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+        if (!shouldPreconnectForRememberedDirectWifi(modeToken, rememberedNetworkKey, environment)) {
+          return;
+        }
+        webview.WebviewController.prepareForPageLoad(MUSE_HOME_URL, true, 2);
+        appLogger.info(TAG, 'remembered Wi-Fi direct startup preconnect started');
+      } catch (err) {
+        appLogger.errorObject(TAG, 'remembered Wi-Fi direct startup preconnect failed', err as Object);
+      }
+    });
   }
 
   /** Engine startup can preconnect, so close this path before initialization. */
@@ -292,12 +331,9 @@ export default class MyAbilityStage extends AbilityStage {
       appLogger.errorObject(TAG, 'setWebDebuggingAccess exception', err as Object);
     }
 
-    // Auto-preconnect MUST stay disabled. When enabled, ArkWeb opens direct
-    // TCP/TLS connections to `muse.ai` at process startup — BEFORE
-    // ProxyController.applyProxyOverride runs — which leaks the user's real
-    // IP to the origin. Preconnecting is instead triggered deliberately by
-    // MuseWebHost/web lifecycle only after the proxy gate is confirmed ready.
-    // disableAutomaticPreconnect applies the setting before warmUpWebEngine.
+    // Auto-preconnect MUST stay disabled. The only startup preconnect is the
+    // explicit, persisted same-Wi-Fi DIRECT route checked after engine init;
+    // proxy-required and cellular routes never enter that path.
 
     // Socket connection timeout (seconds).
     try {

@@ -60,6 +60,8 @@ export interface CapsuleRestoreResult {
 
 let restoring: boolean = false;
 
+class CapsuleContentValidationError extends Error {}
+
 function thisApp(): CapsuleApp {
   try {
     const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
@@ -79,7 +81,11 @@ function encode(value: string): Uint8Array {
 }
 
 function decode(bytes: Uint8Array): string {
-  return util.TextDecoder.create('utf-8', { fatal: true, ignoreBOM: true }).decodeToString(bytes);
+  try {
+    return util.TextDecoder.create('utf-8', { fatal: true, ignoreBOM: true }).decodeToString(bytes);
+  } catch (err) {
+    throw new CapsuleContentValidationError('备份文件不是有效的 UTF-8 文本');
+  }
 }
 
 function getStore(context: common.Context): preferences.Preferences {
@@ -106,7 +112,7 @@ async function readText(path: string, maxBytes: number = MAX_CAPSULE_BYTES): Pro
       throw new Error('无法读取备份或订阅文件信息');
     }
     if (stats.size < 1 || stats.size > maxBytes) {
-      throw new Error('备份或订阅文件为空，或超过 64 MB');
+      throw new CapsuleContentValidationError('备份或订阅文件为空，或超过 64 MB');
     }
     const buffer: ArrayBuffer = new ArrayBuffer(stats.size);
     const chunkSize: number = Math.min(stats.size, FILE_CHUNK_BYTES);
@@ -230,6 +236,28 @@ async function removeFile(path: string): Promise<void> {
     await fileIo.unlink(path);
   } catch (err) {
     throw new Error('无法清理旧备份文件');
+  }
+}
+
+export function parsePendingRestoreText(text: string): CapsuleSnapshot | null {
+  try {
+    const archived: CapsuleSnapshot = JSON.parse(text);
+    return readCapsuleSnapshot(archived, true);
+  } catch (err) {
+    return null;
+  }
+}
+
+export async function quarantinePendingRestore(journal: string): Promise<void> {
+  try {
+    await fileIo.rename(journal, journal + '.rejected');
+    return;
+  } catch (err) {
+  }
+  try {
+    await fileIo.unlink(journal);
+  } catch (err) {
+    CoreServices.logger.warn('CapsuleBackup', 'corrupt pending restore could not be quarantined');
   }
 }
 
@@ -597,8 +625,26 @@ export async function applyPendingCapsuleRestore(context: common.Context): Promi
   if (!await fileExists(journal)) {
     return;
   }
-  const archived: CapsuleSnapshot = JSON.parse(await readText(journal));
-  const snapshot: CapsuleSnapshot = readCapsuleSnapshot(archived, true);
+  let text: string;
+  try {
+    text = await readText(journal);
+  } catch (err) {
+    if (!(err instanceof CapsuleContentValidationError)) {
+      if (err instanceof Error) {
+        throw err;
+      }
+      throw new Error('无法读取待恢复的备份文件');
+    }
+    await quarantinePendingRestore(journal);
+    CoreServices.logger.warn('CapsuleBackup', 'invalid pending restore quarantined; startup continues');
+    return;
+  }
+  const snapshot: CapsuleSnapshot | null = parsePendingRestoreText(text);
+  if (snapshot === null) {
+    await quarantinePendingRestore(journal);
+    CoreServices.logger.warn('CapsuleBackup', 'invalid pending restore quarantined; startup continues');
+    return;
+  }
   const dir: string = context.filesDir + '/' + SUB_DIR;
   if (snapshot.subscriptions.length > 0 && !await fileExists(dir)) {
     try {
