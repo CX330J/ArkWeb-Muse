@@ -18,6 +18,8 @@ const { PRIMARY_PROBE_URL } = require(path.join(root, 'proxy/core/ProxyConstants
 const { GROUP_FALLBACK } = require(path.join(root, 'proxy/chain/ChainBuilder.ets'));
 const { DEFAULT_MOBILE_STICKY_POLICY, FAILOVER_MAX_WALL_MS } =
   require(path.join(root, 'proxy/chain/StickyHealthController.ets'));
+const { PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS, PIPELINED_SLOT0_MAX_WALL_MS } =
+  require(path.join(root, 'proxy/core/ProxyManager.ets'));
 const { http } = require('@kit.NetworkKit');
 http.RequestMethod = { GET: 'GET', PUT: 'PUT', HEAD: 'HEAD' };
 http.HttpDataType = { STRING: 0 };
@@ -319,6 +321,49 @@ console.log('PASS one fresh paired confirmation and the independent route proof 
     assert.equal(f.requests.length, 0, 'speculative comparisons cannot compete with the first chained document');
   }
   console.log('PASS remembered chained boot proves its route without speculative delay traffic on the first connection');
+  {
+    assert.equal(PIPELINED_SLOT0_MAX_WALL_MS, 3200,
+      'the wall-clock health bar stays strict while the proof request timeout gains margin');
+    assert.ok(PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS >= 3500 && PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS <= 4000,
+      'remembered-route proof budget covers the observed ~2250 ms emulator proofs');
+    const f = await fixture(2, false, [], 2500);
+    f.m.snapshot.verifiedExitReady = false;
+    f.m.snapshot.networkTransitionPending = false;
+    f.m.networkObservationSettled = true;
+    f.m.bootPlanCache = { targetGroup: GROUP_FALLBACK, candidates: f.names };
+    f.m.stickyHealth.getLastGoodNode = () => f.names[0];
+    f.m.preferredBootChainName = () => '';
+    const started = now;
+    assert.equal(await complete(f.m.tryPipelinedRememberedBoot(f.m.lifecycleGeneration)), true);
+    assert.equal(now - started, 2500,
+      'a 2500 ms chained proof succeeds without waiting out the full ceiling');
+    assert.deepEqual(f.writes, [f.names[0]]);
+    assert.equal(f.m.lastBootSlot0Hit, true);
+    assert.equal(f.m.snapshot.activeNode, f.names[0]);
+    assert.equal(f.proofs[0].timeout, PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS);
+    assert.equal(f.requests.length, 0, 'a healthy remembered proof launches no speculative probes');
+  }
+  console.log('PASS a 2500 ms chained remembered-route proof succeeds inside the widened timeout');
+  {
+    const f = await fixture(2, false, [], 6000);
+    f.m.snapshot.verifiedExitReady = false;
+    f.m.snapshot.networkTransitionPending = false;
+    f.m.networkObservationSettled = true;
+    f.m.bootPlanCache = { targetGroup: GROUP_FALLBACK, candidates: f.names };
+    f.m.stickyHealth.getLastGoodNode = () => f.names[0];
+    f.m.preferredBootChainName = () => '';
+    const started = now;
+    assert.equal(await complete(f.m.tryPipelinedRememberedBoot(f.m.lifecycleGeneration)), false);
+    assert.equal(now - started, PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS,
+      'a route beyond the widened ceiling still fails closed at the configured budget');
+    assert.deepEqual(f.writes, [f.names[0]]);
+    assert.equal(f.m.lastBootSlot0Hit, false);
+    assert.equal(f.m.snapshot.activeNode, '');
+    assert.equal(f.m.snapshot.verifiedExitReady, false);
+    assert.equal(f.proofs[0].timeout, PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS);
+    assert.equal(f.requests.length, 0, 'a failed remembered proof launches no speculative probes');
+  }
+  console.log('PASS a remembered-route proof beyond the ceiling remains fail-closed');
   finished = true;
 })().catch(err => { console.error(err.stack); process.exitCode = 1; })
   .finally(() => { NetworkWatcher.stop(); jobs.clear(); });

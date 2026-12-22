@@ -620,17 +620,24 @@ export const PIPELINED_BG_VERIFY_HEADSTART_MS: number = 350;
 export const PIPELINED_SLOT0_MAX_WALL_MS: number = 3200;
 
 /**
- * Tight per-probe budget for the PIPELINED REMEMBERED-ROUTE verification (ms).
+ * Per-request proof budget for the PIPELINED REMEMBERED-ROUTE verification (ms).
  *
- * A remembered exit that survived the bearer switch answers in ~300-600 ms;
- * a stale remembered node on a NEW cellular bearer must fail fast instead of
- * burning the full race budget serially. 2200 ms covers the original
- * 1.45-2.20 s 2-hop dial + TLS wall-clock, and it stays under
- * `PIPELINED_SLOT0_MAX_WALL_MS`, so a healthy remembered route still passes
- * `isPipelinedSlot0Healthy` while a dead one hands over to the parallel
- * Wave-1 race ~3.3 s sooner than the old 5500 ms budget.
+ * Emulator E2E cold-boot proofs failed at 2208-2252 ms, just past the old
+ * 2200 ms ceiling, so healthy high-RTT routes failed closed into `代理不可用`.
+ * 3500 ms leaves headroom for a 2-hop dial + TLS proof while a healthy route
+ * still returns immediately on its first response. The stricter
+ * `PIPELINED_SLOT0_MAX_WALL_MS` health bar still demotes degraded routes.
  */
-export const PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS: number = 2200;
+export const PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS: number = 3500;
+
+/**
+ * Reserve-ready handoff shortening window (ms).
+ *
+ * Kept separate from the remembered-boot request timeout: once a parallel
+ * reserve has a live delay sample, a stale remembered route must still hand
+ * over promptly instead of consuming the wider boot proof budget.
+ */
+const HANDOFF_SHORT_PROOF_WINDOW_MS: number = 2200;
 
 // On a bearer change the first real web proof owns the link. A still-pending
 // proof gets a bounded parallel reserve, never a second concurrent group write.
@@ -7509,10 +7516,15 @@ export class ProxyManagerImpl implements IProxyManager {
         ? (this.snapshot.activeNode.length > 0 ? this.snapshot.activeNode : this.stickyHealth.getLastGoodNode()) : '';
       if (this.snapshot.networkTransitionPending && this.snapshot.activeNode.length > 0 && !crossBearerRemembered) {
         const group: string = this.stickyTargetGroup.length > 0 ? this.stickyTargetGroup : this.snapshot.activeGroup;
+        const proofStarted: number = Date.now();
         const delay: number = await this.writeRoute(group, this.snapshot.activeNode, generation, epoch, id,
           PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS);
+        const proofWallMs: number = Date.now() - proofStarted;
         if (!current()) { return false; }
-        if (delay > 0) {
+        // The wider per-request budget must not let a degraded same-bearer proof
+        // skip the wall-clock health bar: an over-bar success falls through to
+        // the full verified race instead of opening the fast gate.
+        if (isPipelinedSlot0Healthy(delay, proofWallMs)) {
           // This is a web-route proof. The next controller probe supplies the comparable RTT.
           this.updateActiveSnapshot(this.snapshot.activeNode, 0);
           this.rememberedVerifiedNetworkKey = networkKey;
@@ -7569,10 +7581,9 @@ export class ProxyManagerImpl implements IProxyManager {
    * Select and freshly probe the remembered route before opening the gate.
    * Cached history orders this attempt; it never certifies a live route. A
    * missing, user-overridden or failed route falls through to the full race.
-   * The probe uses the TIGHT `PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS` budget:
-   * a route that survived the bearer switch answers in ~300-600 ms, while a
-   * stale remembered node on the new cellular bearer fails fast and hands
-   * over to the parallel Wave-1 race instead of burning ~5.5 s serially.
+   * The probe uses the bounded `PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS` budget:
+   * a healthy route returns on its first response, while a dead one hands over
+   * to the parallel Wave-1 race instead of consuming the full race budget.
    * Concurrent delay samples are compared before releasing the first page load.
    */
   private async tryPipelinedRememberedBoot(generation: number): Promise<boolean> {
@@ -7679,10 +7690,10 @@ export class ProxyManagerImpl implements IProxyManager {
     const sampled: Array<string> = [primary];
     const started: number = Date.now();
     const handoffProbeWindow: number = crossBearer ? STARTUP_PROBE_TIMEOUT_MS :
-      PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS;
+      HANDOFF_SHORT_PROOF_WINDOW_MS;
     const handoffWallLimit: number = crossBearer ? STARTUP_PROBE_TIMEOUT_MS : PIPELINED_SLOT0_MAX_WALL_MS;
     const deadline: HandoffProofDeadline = new HandoffProofDeadline(started,
-      PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS, handoffWallLimit);
+      HANDOFF_SHORT_PROOF_WINDOW_MS, handoffWallLimit);
     // Only this handoff owns these read-only /delay calls. A successful
     // proof must not leave the other probes competing with the first page.
     const reservesInFlight: Set<() => void> = new Set<() => void>();
@@ -7753,7 +7764,7 @@ export class ProxyManagerImpl implements IProxyManager {
         const rows: Array<RouteSample> = await startReserve();
         if (!current()) { return false; }
         const best: RouteSample | null = this.bestLiveSample(rows, '');
-        if (best === null && (deadline.expired || primaryMs >= PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS)) {
+        if (best === null && (deadline.expired || primaryMs >= HANDOFF_SHORT_PROOF_WINDOW_MS)) {
           // These candidates already consumed the primary endpoint budget.
           // A different endpoint can still rescue them, or an untried route
           // may win. Do not restart the same first wave on the same bearer.
