@@ -12,7 +12,7 @@ const prefs = new Map();
 const requests = [];
 let failReceipt = false, nextId = 1, localAllowed = true, failClaim = false, leaseRemainingSeconds = 15,
   sourceEnabled = true, sdkToken = 'T'.repeat(108), installationWriteGate = null,
-  notificationGate = null, notificationGateReached = null;
+  failDecrypt = false, notificationGate = null, notificationGateReached = null;
 const receiptStatuses = new Map();
 const bindingId = 'b'.repeat(32), credential = 'c'.repeat(43);
 const logger = { warn() {} };
@@ -74,7 +74,8 @@ Module._load = function (name, parent, main) {
       prefs.set(key, value);
     },
     putBoolean: async (key, value) => { prefs.set(key, value); }
-  }, vault: { encryptString: async text => text, decryptString: async text => text } } };
+  }, vault: { encryptString: async text => text,
+    decryptString: async text => { if (failDecrypt) { throw new Error('keystore unavailable'); } return text; } } } };
   return originalLoad.call(this, name, parent, main);
 };
 global.canIUse = () => true;
@@ -254,6 +255,13 @@ async function waitFor(predicate, label) {
     }
     const before = requests.length;
     assert.equal(await service.shouldPublishUnidentifiedReply('p1'), false);
+    assert.equal(requests.length, before + 1);
+    failDecrypt = true;
+    try {
+      assert.equal(await service.shouldPublishUnidentifiedReply('p1'), true);
+    } finally {
+      failDecrypt = false;
+    }
     assert.equal(requests.length, before + 1);
   });
   await test('a later enabled account source cannot bypass claims or lose the successful local ACK', async () => {

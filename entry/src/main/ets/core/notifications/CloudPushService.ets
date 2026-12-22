@@ -727,15 +727,16 @@ export class CloudPushService {
 
   async shouldPublishUnidentifiedReply(profileId: string): Promise<boolean> {
     if (!this.isConfigured()) { return true; }
-    const binding: CloudPushStoredBinding | null = await this.read(profileId);
-    if (binding === null || binding.state !== 'active' || binding.scope !== 'account') { return true; }
     try {
+      const binding: CloudPushStoredBinding | null = await this.read(profileId);
+      if (binding === null || binding.state !== 'active' || binding.scope !== 'account') { return true; }
       const status: CloudPushGatewayReply = await this.request('/v1/push-bindings/' + await this.installationId(),
         http.RequestMethod.GET, binding.credential);
       return status.replyEnabled !== true;
     } catch (err) {
-      // Cloud delivery is not confirmed when the status query fails; suppress
-      // local publication only when the gateway explicitly confirms replyEnabled.
+      // Cloud delivery is not confirmed when the binding cannot be read or the
+      // status query fails; suppress local publication only when the gateway
+      // explicitly confirms replyEnabled.
       CoreServices.logger.warn('CloudPush', 'reply source status unavailable; local publication retained');
       return true;
     }
