@@ -1050,17 +1050,51 @@ export struct MuseWebHostPanel {
         }
       }),
       autoCancel: false,
+      onWillDismiss: (action: DismissDialogAction): void => {
+        this.onDownloadDialogWillDismiss(action);
+      },
       customStyle: true
     });
     this.downloadDialogOpen = true;
     this.downloadDialog.open();
   }
 
+  /**
+   * P1-1: system Back on the download dialog. With onWillDismiss registered
+   * ArkUI no longer closes the dialog by itself, so Back resolves the session
+   * exactly like 关闭 / 取消下载: the shell flag resets (a later download can
+   * open its dialog again) and the coordinator hides its state and cancels or
+   * releases the transfer. Without this, Back closed only the view and left
+   * `downloadDialogOpen` and `downloadState.visible` stuck at true.
+   * Other reasons keep the dialog open; only its buttons and Back resolve it.
+   */
+  private onDownloadDialogWillDismiss(action: DismissDialogAction): void {
+    if (action.reason !== DismissReason.PRESS_BACK) {
+      return;
+    }
+    if (!this.downloadDialogOpen) {
+      // Already resolved by a button; let the closing view go.
+      try {
+        action.dismiss();
+      } catch (err) {
+        // The dialog is already gone.
+      }
+      return;
+    }
+    this.closeDownloadDialog();
+    this.coordinator?.resolveDownloadDialog(false);
+  }
+
   private closeDownloadDialog(): void {
     this.downloadDialogOpen = false;
-    if (this.downloadDialog !== null) {
-      this.downloadDialog.close();
-      this.downloadDialog = null;
+    const dialog: CustomDialogController | null = this.downloadDialog;
+    this.downloadDialog = null;
+    if (dialog !== null) {
+      try {
+        dialog.close();
+      } catch (err) {
+        // The window may have already torn down the dialog during unmount.
+      }
     }
   }
 
