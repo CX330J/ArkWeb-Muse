@@ -873,6 +873,45 @@ test('scheduled retry drain defers while a presence lease is active', async () =
   }
 });
 
+test('scheduled drain expires overdue rows and fails exhausted queued attempts', async () => {
+  const fixture = createFixture();
+  await register(fixture);
+  const key = (await pair(fixture)).deviceKey;
+  const baselineFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new TypeError('offline'); };
+  try {
+    const expired = await json(await request(fixture, '/v1/notify', {
+      method: 'POST', headers: { Authorization: `Bearer ${key}` },
+      data: { title: 'overdue', body: 'expire' },
+    }));
+    const exhausted = await json(await request(fixture, '/v1/notify', {
+      method: 'POST', headers: { Authorization: `Bearer ${key}` },
+      data: { title: 'exhausted', body: 'attempts' },
+    }));
+    fixture.database.database.prepare(
+      'UPDATE notify_outbox SET expires_at = ? WHERE id = ?',
+    ).run(baseTime, expired.deliveryId);
+    fixture.database.database.prepare(
+      'UPDATE notify_outbox SET attempts = 4 WHERE id = ?',
+    ).run(exhausted.deliveryId);
+    currentTime = baseTime + 10;
+    assert.equal(await processDue(fixture.env), 0);
+    for (const [deliveryId, resultCode] of [
+      [expired.deliveryId, 'expired'],
+      [exhausted.deliveryId, 'send_failed'],
+    ]) {
+      assert.equal(fixture.database.database.prepare(
+        'SELECT state FROM notify_outbox WHERE id = ?',
+      ).get(deliveryId).state, 'failed');
+      assert.equal(fixture.database.database.prepare(
+        'SELECT result_code FROM notify_log WHERE id = ?',
+      ).get(deliveryId).result_code, resultCode);
+    }
+  } finally {
+    globalThis.fetch = baselineFetch;
+  }
+});
+
 test('legacy D1 database presence migration adds zero-default lease columns', () => {
   const database = new D1Mock();
   database.exec(`CREATE TABLE notify_devices (
