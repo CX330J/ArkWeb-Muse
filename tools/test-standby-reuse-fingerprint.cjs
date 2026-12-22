@@ -43,8 +43,12 @@ console.log('PASS standby fingerprint ignores object key order and preserves reu
 
 const native = fs.readFileSync(path.join(__dirname, 'mihomo/cshared_main.go'), 'utf8');
 const start = native.slice(native.indexOf('func MihomoStart()'), native.indexOf('func MihomoStop()'));
-const stop = native.slice(native.indexOf('func MihomoStop()'), native.indexOf('func MihomoStatus()'));
-assert.match(start, /if !controllerStarted \{[\s\S]*?route\.ReCreateServer\(&route\.Config\{/,
+const stopCoreStart = native.indexOf('func stopCoreLocked()');
+const stopCoreEnd = native.indexOf('func MihomoInit', stopCoreStart);
+assert.notEqual(stopCoreStart, -1, 'stop helper exists');
+assert.notEqual(stopCoreEnd, -1, 'stop helper has a bounded body');
+const stop = native.slice(stopCoreStart, stopCoreEnd);
+assert.match(start, /if !controllerStarted \{[\s\S]*?route\.StartEmbedServer\(&route\.Config\{/,
   'every post-stop start recreates the standby controller from the current config');
 assert.ok(stop.indexOf('route.StopEmbedServer()') < stop.indexOf('controllerStarted = false'));
 assert.ok(stop.indexOf('controllerStarted = false') < stop.indexOf('executor.Shutdown()'));
