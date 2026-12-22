@@ -898,14 +898,33 @@ export class SessionIsolator implements ISessionIsolator {
     if (requireDurable && hasCompletedMuseLoad && !isAllowedMuseHost(snapshot.origin)) {
       throw new Error('当前网页会话尚未可靠保存，已保留当前账号，请重试');
     }
+    const payload: ProfileVaultPayload = {
+      profileId: profileId,
+      cookies: cookies,
+      storage: sanitizeStorageSnapshot(snapshot),
+      lastUrl: activeUrl,
+      savedAt: Date.now()
+    };
     // Iter 44B P0 vault-overwrite shield: never replace a healthy stored
     // session with an empty/aborted capture. The stored payload is loaded
     // here so the count is authoritative (the index count can lag).
     let existing: ProfileVaultPayload | null = null;
+    let vaultReadFailed: boolean = false;
     try {
       existing = await this.repo.loadVault(profileId);
     } catch (err) {
-      this.logger.warn(TAG, 'vault read failed before capture guard');
+      vaultReadFailed = true;
+      this.logger.warn(TAG, 'vault read failed before capture guard: ' + JSON.stringify(err));
+    }
+    if (vaultReadFailed && (requireDurable || !hasCompletedMuseLoad ||
+      cookies.length < AUTHENTICATED_VAULT_COOKIE_THRESHOLD)) {
+      this.logger.warn(TAG, 'vault overwrite blocked after read failure profile=' + profileId
+        + ' captured=' + cookies.length.toString()
+        + ' museLoaded=' + (hasCompletedMuseLoad ? '1' : '0'));
+      if (requireDurable) {
+        throw new Error('无法读取现有账号会话，已中止保存');
+      }
+      return payload;
     }
     // Runtime-shape guard: a corrupt vault must never crash the count read.
     const storedCount: number = (existing !== null && Array.isArray(existing.cookies))
@@ -919,13 +938,6 @@ export class SessionIsolator implements ISessionIsolator {
         + ' museLoaded=' + (hasCompletedMuseLoad ? '1' : '0'));
       return existing;
     }
-    const payload: ProfileVaultPayload = {
-      profileId: profileId,
-      cookies: cookies,
-      storage: sanitizeStorageSnapshot(snapshot),
-      lastUrl: activeUrl,
-      savedAt: Date.now()
-    };
     // Background capture may be best effort. A destructive switch requests
     // durability and must stop BEFORE the caller wipes the shared sandbox.
     try {
