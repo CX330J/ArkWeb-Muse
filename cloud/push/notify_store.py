@@ -387,36 +387,42 @@ class NotifyStore:
             # is retried instead of staying stuck until its TTL expires.
             stale = now - NOTIFY_LEASE_TIMEOUT
             stale_rows = db.execute(
-                """SELECT id, attempts FROM notify_outbox
+                """SELECT id, attempts, leased_at FROM notify_outbox
                    WHERE state = 'sending' AND leased_at <= ? AND expires_at > ?""",
                 (stale, now),
             ).fetchall()
             for row in stale_rows:
+                # Match the observed lease generation so a concurrent worker's
+                # fresh lease is never clobbered after our SELECT.
+                guard = (row["id"], row["leased_at"], row["attempts"])
                 if row["attempts"] >= MAX_NOTIFY_ATTEMPTS:
-                    db.execute(
+                    updated = db.execute(
                         """UPDATE notify_outbox SET state = 'failed', title = '', body = '',
                            thread_id = '', leased_at = 0
-                           WHERE id = ? AND state = 'sending'""",
-                        (row["id"],),
+                           WHERE id = ? AND state = 'sending' AND leased_at = ? AND attempts = ?""",
+                        guard,
                     )
-                    db.execute("UPDATE notify_log SET result_code = 'send_failed' WHERE id = ?", (row["id"],))
+                    if updated.rowcount:
+                        db.execute("UPDATE notify_log SET result_code = 'send_failed' WHERE id = ?", (row["id"],))
                 else:
-                    db.execute(
+                    updated = db.execute(
                         """UPDATE notify_outbox SET state = 'queued', next_at = ?, leased_at = 0
-                           WHERE id = ? AND state = 'sending'""",
-                        (now, row["id"]),
+                           WHERE id = ? AND state = 'sending' AND leased_at = ? AND attempts = ?""",
+                        (now,) + guard,
                     )
-                    db.execute("UPDATE notify_log SET result_code = 'retrying' WHERE id = ?", (row["id"],))
+                    if updated.rowcount:
+                        db.execute("UPDATE notify_log SET result_code = 'retrying' WHERE id = ?", (row["id"],))
             rows = db.execute(
                 """SELECT o.id FROM notify_outbox o
                    WHERE o.state = 'queued' AND o.next_at <= ? AND o.expires_at > ?
+                     AND o.attempts < ?
                      AND NOT EXISTS (
                        SELECT 1 FROM notify_devices d
                        WHERE d.installation_id = o.installation_id
                          AND (d.foreground_until > ? OR d.local_ready_until > ?)
                      )
                    ORDER BY o.next_at, o.created_at LIMIT ?""",
-                (now, now, now, now, limit),
+                (now, now, MAX_NOTIFY_ATTEMPTS, now, now, limit),
             ).fetchall()
         return [row["id"] for row in rows]
 
@@ -425,13 +431,14 @@ class NotifyStore:
             row = db.execute(
                 """UPDATE notify_outbox SET state = 'sending', attempts = attempts + 1, leased_at = ?
                    WHERE id = ? AND state = 'queued' AND next_at <= ? AND expires_at > ?
+                     AND attempts < ?
                      AND NOT EXISTS (
                        SELECT 1 FROM notify_devices d
                        WHERE d.installation_id = notify_outbox.installation_id
                          AND (d.foreground_until > ? OR d.local_ready_until > ?)
                      )
                    RETURNING id, installation_id, title, body, thread_id, expires_at, attempts""",
-                (now, delivery_id, now, now, now, now),
+                (now, delivery_id, now, now, MAX_NOTIFY_ATTEMPTS, now, now),
             ).fetchone()
             if row is None:
                 return None
@@ -457,24 +464,29 @@ class NotifyStore:
 
     def finish(self, delivery_id, job, now, *, accepted=False, retryable=False, provider_code=""):
         with self.store.transaction() as db:
+            # Only the worker holding the current attempt may finish the row; a
+            # worker whose lease was reclaimed must not clobber a newer attempt.
+            guard = (delivery_id, job["attempts"])
             if accepted:
                 state, result = "sent", "sent"
             elif retryable and job["attempts"] < MAX_NOTIFY_ATTEMPTS and job["expires_at"] > now:
                 state, result = "queued", provider_code or "retrying"
                 delay = min(300, 2 ** min(job["attempts"], 8))
-                db.execute(
+                updated = db.execute(
                     """UPDATE notify_outbox SET state = ?, next_at = ?, leased_at = 0
-                       WHERE id = ? AND state = 'sending'""",
-                    (state, now + delay, delivery_id),
+                       WHERE id = ? AND state = 'sending' AND attempts = ?""",
+                    (state, now + delay) + guard,
                 )
-                db.execute("UPDATE notify_log SET result_code = ? WHERE id = ?", (result, delivery_id))
+                if updated.rowcount:
+                    db.execute("UPDATE notify_log SET result_code = ? WHERE id = ?", (result, delivery_id))
                 return
             else:
                 state, result = "failed", provider_code or "send_failed"
-            db.execute(
+            updated = db.execute(
                 """UPDATE notify_outbox SET state = ?, title = '', body = '', thread_id = '',
                    leased_at = 0
-                   WHERE id = ? AND state = 'sending'""",
-                (state, delivery_id),
+                   WHERE id = ? AND state = 'sending' AND attempts = ?""",
+                (state,) + guard,
             )
-            db.execute("UPDATE notify_log SET result_code = ? WHERE id = ?", (result, delivery_id))
+            if updated.rowcount:
+                db.execute("UPDATE notify_log SET result_code = ? WHERE id = ?", (result, delivery_id))

@@ -562,6 +562,40 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual(row["leased_at"], 0)
         self.assertEqual(log["result_code"], "send_failed")
 
+    def test_reclaimed_lease_owner_cannot_finish_newer_attempt(self):
+        key = self.claim(self.create_pairing())[1]["deviceKey"]
+        self.push.failure = PushFailure("transport timeout", retryable=True)
+        status, result = self.call(
+            "POST", "/v1/notify", credential=key,
+            data={"title": "stale owner", "body": "lease"})
+        self.assertEqual(status, 202)
+        delivery_id = result["deliveryId"]
+        self.now += 2
+        stale_job = self.api.notify.lease(delivery_id, self.now)
+        self.assertEqual(stale_job["attempts"], 2)
+        self.now += NOTIFY_LEASE_TIMEOUT
+        self.assertEqual(self.api.notify.due(self.now), [delivery_id])
+        current_job = self.api.notify.lease(delivery_id, self.now)
+        self.assertEqual(current_job["attempts"], 3)
+
+        self.api.notify.finish(delivery_id, stale_job, self.now, accepted=True)
+        self.api.notify.finish(delivery_id, stale_job, self.now, retryable=True, provider_code="timeout")
+        with self.api.store.transaction() as db:
+            row = db.execute(
+                "SELECT state, attempts, leased_at FROM notify_outbox WHERE id = ?", (delivery_id,),
+            ).fetchone()
+            log = db.execute("SELECT result_code FROM notify_log WHERE id = ?", (delivery_id,)).fetchone()
+        self.assertEqual((row["state"], row["attempts"], row["leased_at"]),
+                         ("sending", 3, self.now))
+        self.assertEqual(log["result_code"], "retrying")
+
+        self.api.notify.finish(delivery_id, current_job, self.now, accepted=True)
+        with self.api.store.transaction() as db:
+            row = db.execute("SELECT state FROM notify_outbox WHERE id = ?", (delivery_id,)).fetchone()
+            log = db.execute("SELECT result_code FROM notify_log WHERE id = ?", (delivery_id,)).fetchone()
+        self.assertEqual(row["state"], "sent")
+        self.assertEqual(log["result_code"], "sent")
+
     def test_unexpected_dispatch_exception_requeues_with_bounded_retries(self):
         key = self.claim(self.create_pairing())[1]["deviceKey"]
         self.push.failure = RuntimeError("unexpected provider failure")
