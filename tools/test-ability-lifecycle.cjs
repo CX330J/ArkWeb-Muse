@@ -44,6 +44,8 @@ const source = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8'
 const ast = ts.createSourceFile('Coordinator.ts', source, ts.ScriptTarget.Latest, true);
 const declaration = ast.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'AppCoordinator');
 const names = ['runInit', 'initRuntimeBranch', 'beginStartupCoreLoad', 'startProxyEarlyIfReady', 'initProfileBranch',
+  'scheduleInstalledVersionLookup', 'shouldUseDirectWifiStartupFastLane',
+  'loadStartupSubscriptionCacheInBackground', 'loadStartupSubscriptionCache',
   'cancelBackgroundTail', 'checkBackgroundTailCompletion',
   'finishLocalReply', 'waitForLocalReply', 'dispose', 'syncBackgroundKeeper', 'syncDownloadKeeper', 'releaseKeeperIfIdle', 'onPageShow', 'onPageHide',
   'scheduleCloudPushWarmup', 'cancelCloudPushWarmup',
@@ -63,6 +65,8 @@ const sandbox = { module: { exports: {} }, PERSONAL_PUSH_MODE: false, Promise, D
     }
   },
   STAGE_STARTED_AT_MS: 'stage', resolveStartupAnchorMs: () => 0,
+  DEFAULT_APP_VERSION: '1.0.0',
+  UpdateCheckStatus: { IDLE: 'idle' }, LastProxyMode: { DIRECT: 'direct', UNKNOWN: 'unknown' },
   shouldPreloadProxyCore: () => false,
   parseNotificationRoute: require(path.join(root, 'core/notifications/NotificationModels.ets')).parseNotificationRoute,
   buildDefaultAppUiSnapshot: () => ({}),
@@ -79,7 +83,8 @@ function coordinator() {
   const value = new Coordinator();
   Object.assign(value, { activeProfile: { id: 'p1' }, disposed: false, context: { filesDir: '/fixture', bundleCodeDir: '/fixture',
     abilityInfo: { name: 'EntryAbility', bundleName: 'fixture.app' } },
-    pageVisible: true, initialized: false, proxySnapshot: { state: ProxyRuntimeState.RUNNING },
+    pageVisible: true, initialized: false, lastExitMode: 'unknown',
+    proxySnapshot: { state: ProxyRuntimeState.RUNNING },
     cloudPushWarmupTimerId: -1, cloudPushWarmupDone: false,
     backgroundTailComplete: null, backgroundTailTimer: -1,
     pendingCloudDeliveryId: '',
@@ -92,6 +97,7 @@ function coordinator() {
     downloadCoordinator: null,
     startupTimeline: { reset() {}, markLaunch() {}, mark() {} },
     proxyManager: { shutdown() {} } });
+  value.errText = error => String(error);
   for (const name of ['clearCloudLinkRetry', 'clearUpdateCheckTimer', 'cancelDirectPrewarm',
     'clearBfCacheRelax', 'pauseBfCacheRelax', 'resumeBfCacheRelax',
     'clearIdlePrefetch', 'stopLocalPushPresence',
