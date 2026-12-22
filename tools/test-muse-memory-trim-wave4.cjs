@@ -234,6 +234,9 @@ const warmupTimers = new Map();
 let warmupTimerId = 0;
 const Warmup = harness(coordinatorSource,
   ['scheduleCloudPushWarmup', 'cancelCloudPushWarmup'], {
+    // Bind the production module constant; the delay assertion below pins its value.
+    CLOUD_PUSH_WARMUP_DELAY_MS: Number(
+      /^const CLOUD_PUSH_WARMUP_DELAY_MS: number = (\d+);/m.exec(coordinatorSource)[1]),
     setTimeout: (callback, delay) => {
       const id = ++warmupTimerId;
       warmupTimers.set(id, { callback, delay });

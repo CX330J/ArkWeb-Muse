@@ -125,7 +125,7 @@ async function main() {
   ]);
   const App = compile(appFactories + '\nclass AppCoordinator { static memoryLevelSink = null;\n' +
     methods(appSource, 'AppCoordinator', [
-      'buildSnapshot', 'getSnapshot', 'subscribe', 'publish', 'dispose',
+      'buildSnapshot', 'getSnapshot', 'subscribe', 'publish', 'dispose', 'cancelCloudPushWarmup',
       'renameProfile', 'refreshProfiles', 'errText'
     ]) + '\n}\nmodule.exports = { AppCoordinator, buildDefaultAppUiSnapshot };', globals);
   const Repository = compile('class ProfileRepository {\n' + methods(repoSource, 'ProfileRepository', [
@@ -182,7 +182,7 @@ async function main() {
     const c = new App.AppCoordinator();
     Object.assign(c, App.buildDefaultAppUiSnapshot(), {
       disposed: false, repo, profileTransferBusy: false, listeners: [],
-      notificationRetryTimer: -1, conversationReplies: new Map(), screeningToken: null,
+      notificationRetryTimer: -1, cloudPushWarmupTimerId: -1, conversationReplies: new Map(), screeningToken: null,
       pushPresenceTimerId: -1, cloudPush: { setLocalReceiver: async () => {} },
       proxyUnsubscribe: null, lifecycleQueue: { dispose() {} },
       proxyManager: { shutdown() { metrics.shutdowns++; }, manualProbeResumeText: () => '' },

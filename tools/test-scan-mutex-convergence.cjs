@@ -81,7 +81,7 @@ const env = {
 };
 const Coordinator = compile([
   'runSmartAutoSelect', 'batchPingVisibleNodes', 'startSmartScreening', 'collectPreviouslyVettedNodes',
-  'cancelSmartScreening', 'onPageHide',
+  'cancelSmartScreening', 'cancelCloudPushWarmup', 'onPageHide',
   'cancelScreeningProbes', 'clearScreeningReport', 'selectNode'
 ])(env);
 
@@ -256,6 +256,7 @@ async function testPageHideAndManualPreemption() {
   hidden.instance.stopLocalPushPresence = () => {};
   hidden.instance.clearBfCacheRelax = () => {};
   hidden.instance.pauseBfCacheRelax = () => {};
+  hidden.instance.cloudPushWarmupTimerId = -1;
   hidden.instance.cancelDirectPrewarm = () => {};
   hidden.instance.pollLocalPushReceiver = () => {};
   hidden.instance.proxyManager.setAppForeground = () => {};

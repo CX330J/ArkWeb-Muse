@@ -7,7 +7,7 @@ const ts = require('D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/type
 const source = fs.readFileSync(path.resolve(__dirname, '../entry/src/main/ets/app/AppCoordinator.ets'), 'utf8');
 const ast = ts.createSourceFile('Coordinator.ts', source, ts.ScriptTarget.Latest, true);
 const declaration = ast.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'AppCoordinator');
-const names = ['noteWebLoadState', 'markVisibleConversationRead', 'onPageHide'];
+const names = ['noteWebLoadState', 'markVisibleConversationRead', 'cancelCloudPushWarmup', 'onPageHide'];
 const methods = names.map(name => {
   const method = declaration.members.find(member => member.name?.getText(ast) === name);
   assert.ok(method, name);
@@ -26,7 +26,7 @@ function fixture() {
   Object.assign(value, { activeProfile: { id: 'p1', isIncognito: false },
     currentUrl: 'https://muse.ai/', webMountKey: 'mount1', pageVisible: true,
     pushReceiverWebReady: true, disposed: false, switching: false,
-    notificationReadGeneration: 0, notificationRetryAttempt: 0, context: null,
+    notificationReadGeneration: 0, notificationRetryAttempt: 0, context: null, cloudPushWarmupTimerId: -1,
     proxySnapshot: { state: 'idle' },
     syncBackgroundKeeper(...args) { assert.deepEqual(args, []); },
     isAppForeground() { return this.pageVisible; },

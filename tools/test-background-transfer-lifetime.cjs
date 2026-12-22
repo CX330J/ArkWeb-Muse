@@ -9,7 +9,7 @@ const ts = require(process.env.TYPESCRIPT_MODULE ||
 const root = path.resolve(__dirname, '../entry/src/main/ets');
 const source = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8').replace(/\r/g, '');
 const constants = source.match(/^const DOWNLOAD_\w+:[^;]+;/gm);
-const methods = ['onPageHide', 'subscribeDownloadEvents', 'syncBackgroundKeeper',
+const methods = ['onPageHide', 'cancelCloudPushWarmup', 'pauseBfCacheRelax', 'subscribeDownloadEvents', 'syncBackgroundKeeper',
   'syncDownloadKeeper', 'releaseKeeperIfIdle'].map(name =>
   source.match(new RegExp('^  (?:private )?' + name + '\\([\\s\\S]*?^  }', 'm'))[0]);
 const js = ts.transpileModule(constants.join('\n') + '\nclass Coordinator {\n' +
@@ -28,7 +28,7 @@ const bindings = { emitter: { on: (name, fn) => events.set(name, fn) }, ProxyRun
   BackgroundKeeper: keeper, copyDownloadState: value => ({ ...value }), CoreServices: { logger: { warn: noop } } };
 const Coordinator = new Function(...Object.keys(bindings), js + '\nreturn Coordinator;')(...Object.values(bindings));
 const c = Object.assign(new Coordinator(), {
-  context: {}, pageVisible: true, disposed: false, notificationReadGeneration: 0,
+  context: {}, pageVisible: true, disposed: false, notificationReadGeneration: 0, cloudPushWarmupTimerId: -1, bfCacheRelaxTimerId: -1,
   proxyManager: { setAppForeground: noop }, proxySnapshot: { state: State.IDLE, networkTransitionPending: false },
   downloadState: { visible: false, percent: 0, isDownloading: false }, cancelDirectPrewarm: noop, stopTrafficRefresh: noop,
   waitForLocalReply: noop, flushPendingReplies: noop, pollLocalPushReceiver: noop, publish: noop

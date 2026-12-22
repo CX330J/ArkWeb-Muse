@@ -313,7 +313,8 @@ function presenceFixture() {
   const ast = ts.createSourceFile('Coordinator.ts', text, ts.ScriptTarget.Latest, true);
   const declaration = ast.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'AppCoordinator');
   const names = ['stopLocalPushPresence', 'pollLocalPushReceiver', 'updateLocalPushReceiver',
-    'refreshCloudPushStatus', 'disableCloudPush', 'enableCloudPush', 'revokeCloudPushForSession', 'refreshCloudPush'];
+    'refreshCloudPushStatus', 'disableCloudPush', 'enableCloudPush', 'revokeCloudPushForSession', 'refreshCloudPush',
+    'ensureCloudPushConfigured', 'hasPersistedCloudPushBinding'];
   const methods = names.map(name => {
     const member = declaration.members.find(item => item.name?.getText(ast) === name);
     assert.ok(member, name); return member.getText(ast);
@@ -333,6 +334,7 @@ function presenceFixture() {
   let configured = true;
   const value = new sandbox.module.exports();
   Object.assign(value, { disposed: false, initialized: true, switching: false, pushPresenceRevision: 0,
+    cloudPushConfigured: true, profiles: [],
     pushPresenceTimerId: -1, pushPresenceProbeInFlight: false, activeProfile: { id: 'p1', isIncognito: false },
     isAppForeground: () => true,
     context: {}, webMountKey: 'mount', controller: { runJavaScript: async () => '1' }, proxyGateReady: true,

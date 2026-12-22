@@ -67,6 +67,7 @@ const sandbox = { module: { exports: {} }, PERSONAL_PUSH_MODE: false, Promise, D
   parseNotificationRoute: require(path.join(root, 'core/notifications/NotificationModels.ets')).parseNotificationRoute,
   buildDefaultAppUiSnapshot: () => ({}),
   NOTIFICATION_ROUTE_RETRY_DELAYS_MS: [16, 64, 128, 256, 512, 1000], setTimeout,
+  CLOUD_PUSH_WARMUP_DELAY_MS: Number(/const CLOUD_PUSH_WARMUP_DELAY_MS: number = (\d+);/.exec(source)[1]),
   StartupPhase: {}, redactSensitiveText: String, emitter: { off() {} },
   clearTimeout, clearInterval };
 const compiled = ts.transpileModule('class AppCoordinator {' + methods.join('\n') +
