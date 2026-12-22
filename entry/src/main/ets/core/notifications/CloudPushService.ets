@@ -31,7 +31,10 @@ const INSTALLATION_KEY: string = 'cloud_push_installation';
 const NOTIFY_INSTALLATION_KEY: string = 'cloud_push_notify_installation';
 const SYSTEM_BINDING_KEY: string = 'cloud_push_system_binding';
 const NOTIFY_INSTALL_CREDENTIAL_KEY: string = 'cloud_push_notify_install_credential';
+/** Locally bound account for the single device-scoped notify pairing. */
+export const NOTIFY_PAIRED_PROFILE_KEY: string = 'cloud_push_notify_profile_id';
 const ID_PATTERN: RegExp = /^[0-9a-f]{32}$/;
+const PAIRED_PROFILE_PATTERN: RegExp = /^[A-Za-z0-9_-]{1,128}$/;
 const CODE_PATTERN: RegExp = /^[A-Za-z0-9_-]{32}$/;
 const CREDENTIAL_PATTERN: RegExp = /^[A-Za-z0-9_-]{43}$/;
 const INSTALL_CREDENTIAL_PATTERN: RegExp = /^[0-9a-f]{64}$/;
@@ -106,6 +109,8 @@ export interface CloudPushView {
   replyEnabled: boolean;
   notifyRegistered: boolean;
   notifyPaired: boolean;
+  /** Account profile bound to this device's notify pairing ('' when unbound). */
+  notifyPairedProfileId: string;
   notifyEnabled: boolean;
   notifyShowBody: boolean;
   lastNotificationAt: number;
@@ -123,6 +128,20 @@ export interface CloudNotifyStatus {
   enabled: boolean;
   showBody: boolean;
   lastNotificationAt: number;
+  /** True only when a real gateway response supplied these fields. */
+  confirmed?: boolean;
+  /** Locally bound account profile for this notifier ('' when unbound). */
+  pairedProfileId?: string;
+}
+
+/** Accepts only a bounded, non-incognito profile id for the notify binding. */
+export function validNotifyPairedProfileId(value: string): string {
+  const trimmed: string = typeof value === 'string' ? value.trim() : '';
+  if (trimmed.length === 0 || trimmed.startsWith('incognito-') ||
+    !PAIRED_PROFILE_PATTERN.test(trimmed)) {
+    return '';
+  }
+  return trimmed;
 }
 
 export interface OpenCloudPushLink {
@@ -167,7 +186,8 @@ export function emptyCloudPushView(): CloudPushView {
   const view: CloudPushView = {
     supported: false, configured: false, authorizationUrl: '', consoleTrial: false,
     registered: false, state: 'off', scope: '', preview: false, replyEnabled: false,
-    notifyRegistered: false, notifyPaired: false, notifyEnabled: true, notifyShowBody: true, lastNotificationAt: 0
+    notifyRegistered: false, notifyPaired: false, notifyPairedProfileId: '',
+    notifyEnabled: true, notifyShowBody: true, lastNotificationAt: 0
   };
   return view;
 }
@@ -252,6 +272,10 @@ export class CloudPushService {
     if (!result.supported || profileId.length === 0) {
       return result;
     }
+    const boundProfileId: string = this.getNotifyPairedProfileId();
+    result.notifyPairedProfileId = boundProfileId;
+    result.notifyPaired = boundProfileId.length > 0 && boundProfileId === profileId &&
+      this.notifyStatusCache !== null && this.notifyStatusCache.paired === true;
     const binding: CloudPushStoredBinding | null = await this.read(profileId);
     if (binding !== null) {
       result.registered = true;
@@ -261,6 +285,53 @@ export class CloudPushService {
       result.replyEnabled = binding.replyEnabled;
     }
     return result;
+  }
+
+  /** Persisted account bound to this device's notify pairing ('' when invalid/unbound). */
+  getNotifyPairedProfileId(): string {
+    const stored: string = validNotifyPairedProfileId(
+      CoreServices.prefs.getString(NOTIFY_PAIRED_PROFILE_KEY, ''));
+    if (stored.length === 0) { return ''; }
+    if (this.notifyStatusCache !== null && this.notifyStatusCache.paired !== true) {
+      return '';
+    }
+    return stored;
+  }
+
+  /**
+   * Reconcile the stored account with an authoritative notify status:
+   *  - paired: adopt the caller's account once when an older install has no
+   *    local binding yet;
+   *  - confirmed unpaired: drop the stale binding;
+   *  - unknown/offline status: keep whatever was already stored.
+   */
+  private async reconcileNotifyPairedProfile(profileId: string,
+    status: CloudNotifyStatus): Promise<string> {
+    const stored: string = validNotifyPairedProfileId(
+      CoreServices.prefs.getString(NOTIFY_PAIRED_PROFILE_KEY, ''));
+    if (status.paired === true) {
+      if (stored.length > 0) { return stored; }
+      const candidate: string = validNotifyPairedProfileId(profileId);
+      if (candidate.length > 0) {
+        await CoreServices.prefs.putStringDurable(NOTIFY_PAIRED_PROFILE_KEY, candidate);
+        return candidate;
+      }
+      return '';
+    }
+    if (status.confirmed === true) {
+      if (stored.length > 0) {
+        await CoreServices.prefs.putStringDurable(NOTIFY_PAIRED_PROFILE_KEY, '');
+      }
+      return '';
+    }
+    return stored;
+  }
+
+  private async clearNotifyPairedProfile(): Promise<void> {
+    const stored: string = CoreServices.prefs.getString(NOTIFY_PAIRED_PROFILE_KEY, '');
+    if (stored.length > 0) {
+      await CoreServices.prefs.putStringDurable(NOTIFY_PAIRED_PROFILE_KEY, '');
+    }
   }
 
   async refreshStatus(profileId: string): Promise<CloudPushView> {
@@ -280,26 +351,37 @@ export class CloudPushService {
     return this.view(profileId);
   }
 
-  async refreshNotifyStatus(): Promise<CloudNotifyStatus> {
+  async refreshNotifyStatus(profileId: string = ''): Promise<CloudNotifyStatus> {
     const local: CloudNotifyStatus = {
       registered: false, paired: false,
       enabled: true,
       showBody: true,
-      lastNotificationAt: 0
+      lastNotificationAt: 0,
+      confirmed: false,
+      pairedProfileId: ''
     };
-    if (!this.isConfigured()) { return local; }
+    if (!this.isConfigured()) {
+      local.pairedProfileId = this.getNotifyPairedProfileId();
+      return local;
+    }
     if (this.notifyStatusCache !== null &&
       Date.now() - this.notifyStatusCachedAt < NOTIFY_STATUS_CACHE_MS) {
-      return this.copyNotifyStatus(this.notifyStatusCache);
+      const cached: CloudNotifyStatus = this.copyNotifyStatus(this.notifyStatusCache);
+      cached.pairedProfileId = await this.reconcileNotifyPairedProfile(profileId, cached);
+      return cached;
     }
     const active: Promise<CloudNotifyStatus> | null = this.notifyStatusFlight;
     if (active !== null) {
-      return await active;
+      const shared: CloudNotifyStatus = this.copyNotifyStatus(await active);
+      shared.pairedProfileId = await this.reconcileNotifyPairedProfile(profileId, shared);
+      return shared;
     }
     const operation: Promise<CloudNotifyStatus> = this.readNotifyStatus(local);
     this.notifyStatusFlight = operation;
     try {
-      return await operation;
+      const status: CloudNotifyStatus = await operation;
+      status.pairedProfileId = await this.reconcileNotifyPairedProfile(profileId, status);
+      return status;
     } finally {
       if (this.notifyStatusFlight === operation) { this.notifyStatusFlight = null; }
     }
@@ -324,6 +406,7 @@ export class CloudPushService {
       local.enabled = true;
       local.showBody = true;
       local.lastNotificationAt = status.lastNotificationAt ?? 0;
+      local.confirmed = true;
       if (status.tokenValid === false || status.lastFailureCode === '80300007') {
         local.registered = false;
         local.paired = false;
@@ -337,7 +420,7 @@ export class CloudPushService {
           return this.copyNotifyStatus(this.notifyStatusCache);
         }
       }
-      this.cacheNotifyStatus(local);
+      this.cacheNotifyStatus(local, true);
     } catch (err) {
       if (generation !== this.notifyStateGeneration) {
         return this.notifyStatusCache === null ? local : this.copyNotifyStatus(this.notifyStatusCache);
@@ -406,7 +489,8 @@ export class CloudPushService {
     }
   }
 
-  async createNotifyPairing(context: common.UIAbilityContext): Promise<CloudNotifyPairing> {
+  async createNotifyPairing(context: common.UIAbilityContext,
+    profileId: string = ''): Promise<CloudNotifyPairing> {
     if (!this.isConfigured()) { throw new Error('后台推送暂不可用'); }
     await this.requirePermission(context);
     const credential: string = await this.notifyInstallCredential(true);
@@ -417,6 +501,14 @@ export class CloudPushService {
     if (!NOTIFY_CODE_PATTERN.test(code) || !Number.isFinite(expiresAt) || expiresAt <= Date.now() / 1000) {
       throw new Error('连接码返回格式无效');
     }
+    const boundProfileId: string = validNotifyPairedProfileId(profileId);
+    if (boundProfileId.length > 0) {
+      const stored: string = validNotifyPairedProfileId(
+        CoreServices.prefs.getString(NOTIFY_PAIRED_PROFILE_KEY, ''));
+      if (stored !== boundProfileId) {
+        await CoreServices.prefs.putStringDurable(NOTIFY_PAIRED_PROFILE_KEY, boundProfileId);
+      }
+    }
     const prompt: string = this.buildNotifyPrompt(code);
     return { code: code, expiresAt: expiresAt, prompt: prompt };
   }
@@ -425,10 +517,14 @@ export class CloudPushService {
     if (!this.isConfigured()) { throw new Error('后台推送暂不可用'); }
     await this.serialize(async (): Promise<void> => {
       const credential: string = await this.notifyInstallCredential(false);
-      if (credential.length === 0) { return; }
+      if (credential.length === 0) {
+        await this.clearNotifyPairedProfile();
+        return;
+      }
       await this.request('/v1/device-keys/current', http.RequestMethod.DELETE, credential);
       this.notifyStatusCache = null;
       this.notifyStatusCachedAt = 0;
+      await this.clearNotifyPairedProfile();
     });
   }
 
@@ -533,8 +629,10 @@ export class CloudPushService {
     });
   }
 
-  private cacheNotifyStatus(status: CloudNotifyStatus): void {
-    this.notifyStatusCache = this.copyNotifyStatus(status);
+  private cacheNotifyStatus(status: CloudNotifyStatus, confirmed: boolean = false): void {
+    const cached: CloudNotifyStatus = this.copyNotifyStatus(status);
+    cached.confirmed = confirmed;
+    this.notifyStatusCache = cached;
     this.notifyStatusCachedAt = Date.now();
   }
 
@@ -565,7 +663,9 @@ export class CloudPushService {
       paired: status.paired,
       enabled: status.enabled,
       showBody: status.showBody,
-      lastNotificationAt: status.lastNotificationAt
+      lastNotificationAt: status.lastNotificationAt,
+      confirmed: status.confirmed === true,
+      pairedProfileId: status.pairedProfileId !== undefined ? status.pairedProfileId : ''
     };
   }
 
@@ -574,12 +674,14 @@ export class CloudPushService {
       '\n网关 MCP 地址：' + this.endpoint + '/mcp' +
       '\n连接码：' + code + '（10 分钟内有效，只能用一次）' +
       '\n步骤：1) POST ' + this.endpoint + '/v1/pairings/claim，body {"code":"' + code + '"}，' +
-      '\n换取 device_key 并存入你的安全存储，不要在聊天里复述；' +
-      '\n2) 用 device_key 作 Authorization: Bearer 头连接上面的 MCP，' +
+      '\n换取 deviceKey/device_key 并存入你的安全存储，永远不要在聊天里复述或写入普通文件；' +
+      '\n2) 用 deviceKey/device_key 作 Authorization: Bearer 头连接上面的 MCP，' +
       '\n调用 notify 工具发一条测试通知（title「ArkWeb 通知已连接」）；' +
-      '\n3) 之后调用 notify(title, body, threadId) 即可，threadId 填当前会话 ID，' +
-      '\n点击通知会直达该会话。发送策略：短间隔更新先批量汇总，' +
-      '\n每台设备最多每分钟 3 条、每天 60 条；收到 HTTP 429 或 rate_limited 时退避等待，' +
+      '\n3) 对话 ID 与点击路由：主对话（https://muse.ai/，点击通知跳转 musearkweb://main）调用 notify 时省略 threadId 或传空字符串 ""；严禁填写 "main"、"home"、"default"、"index" 或任何编造 ID，否则会错误跳转到不存在的 /thread/main。' +
+      '\n次聊天/子对话（https://muse.ai/thread/<id>，点击通知跳转 musearkweb://thread/<id>）必须从当前次聊天链接路径 /thread/<id> 或会话上下文提取真实纯对话 ID 填入 threadId；仅允许 [A-Za-z0-9_-]，长度 1–128，不要带完整 URL、斜杠、查询参数或 # 片段。' +
+      '\n每次发通知（包括本次测试通知）都按当前所在会话实时绑定 threadId：主对话省略/留空，次聊天填真实 ID；无法确认真实次聊天 ID 时宁可留空回退到主对话，绝不猜测或伪造。' +
+      '\n发送策略：短间隔更新先批量汇总，' +
+      '\n每台设备最多每分钟 5 条、每小时 30 条、每天 100 条；收到 HTTP 429 或 rate_limited 时退避等待，' +
       '\n不要紧循环重试。body 只写简短摘要，不要放完整日志、令牌或其他秘密。';
   }
 

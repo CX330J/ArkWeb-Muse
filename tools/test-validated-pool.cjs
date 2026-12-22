@@ -14,7 +14,8 @@ const restored = new ValidatedPoolCache(); restored.importJson(json);
 assert.equal(restored.restore([node('original')], 'wifi:fixture', 'standard', 'topology', now + 100).get('original'), 90);
 assert.equal(restored.restore([node('renamed')], 'wifi:fixture', 'standard', 'topology', now + 100).get('renamed'), 90);
 assert.equal(poolNodeIdentity(node('renamed')), poolNodeIdentity(node('original')));
-assert.equal(restored.restore([node('original')], 'wifi:other', 'standard', 'topology', now).size, 0);
+assert.equal(restored.restore([node('original')], 'wifi:other', 'standard', 'topology', now).get('original'), 90,
+  'recent exact-TTL sample from another network seeds a warm fallback');
 assert.equal(restored.restore([node('original')], 'wifi:fixture', 'chained', 'topology', now).size, 0);
 assert.equal(restored.restore([node('original')], 'wifi:fixture', 'standard', 'changed', now).size, 0);
 assert.equal(restored.restore([node('original')], 'wifi:fixture', 'standard', 'topology', now + 86400001).size, 0);
@@ -53,4 +54,37 @@ assert.equal(JSON.parse(bounded.exportJson()).members.includes(huge), false);
 assert.ok(Buffer.byteLength(bounded.exportJson(), 'utf8') <= 131072);
 bounded.importJson(JSON.stringify({ version: 1, members: [huge], samples: [] }));
 assert.equal(JSON.parse(bounded.exportJson()).members.length, 0);
-console.log('PASS pool restart, renamed identity, network/mode/topology isolation, expiry, configuration changes, removed nodes, malformed cache, secret exclusion, strict-chain sample separation');
+
+// Cross-network fallback: exact-network samples stay first, recent Wi-Fi
+// samples seed cellular probes within 45 minutes, and stale/mismatched samples
+// never leak into the restored hints.
+const distinctNode = (name) => ({ name, type: 'ss', server: name + '.reserved.test', port: 443,
+  airport: 'fixture', lines: ['- name: ' + name, '  type: ss', '  password: ' + name] });
+const cross = new ValidatedPoolCache();
+const crossChain = '落地出口 | fixture | original';
+cross.record(distinctNode('original'), 'original', 55, 'wifi:fixture', 'standard', 'topology', now);
+cross.record(distinctNode('second'), 'second', 35, 'wifi:fixture', 'standard', 'topology', now + 1);
+cross.record(distinctNode('exact'), 'exact', 95, 'cellular:fixture', 'standard', 'topology', now + 2);
+const crossDetail = cross.restoreDetailed(
+  [distinctNode('original'), distinctNode('second'), distinctNode('exact')], 'cellular:fixture', 'standard', 'topology', now + 100);
+assert.equal(crossDetail.delays.get('exact'), 95);
+assert.equal(crossDetail.exact.has('exact'), true);
+assert.equal(crossDetail.exact.size, 1);
+assert.equal(crossDetail.delays.size, 3, 'sparse exact-network hints fall back to recent cross-network samples');
+assert.equal(crossDetail.crossNetwork.has('original'), true);
+assert.equal(crossDetail.crossNetwork.has('second'), true);
+assert.deepEqual(Array.from(crossDetail.delays.keys()),
+  ['exact', 'second', 'original'],
+  'exact-network entries are ordered ahead of faster cross-network hints');
+const staleCross = new ValidatedPoolCache();
+staleCross.record(node('original'), 'original', 55, 'wifi:fixture', 'standard', 'topology', now);
+assert.equal(staleCross.restore([node('original')], 'cellular:fixture', 'standard', 'topology',
+  now + 45 * 60 * 1000).size, 0, 'cross-network fallback expires at 45 minutes');
+const chainedCross = new ValidatedPoolCache();
+chainedCross.record(node('original'), crossChain, 120, 'wifi:fixture', 'chained', 'topology', now);
+const chainedDetail = chainedCross.restoreDetailed(
+  [node('original')], 'cellular:fixture', 'chained', 'topology', now + 60 * 1000);
+assert.equal(chainedDetail.delays.get(crossChain), 120);
+assert.equal(chainedDetail.crossNetwork.has(crossChain), true);
+assert.equal(chainedDetail.delays.has('original'), false, 'cross-network chained hints never become plain aliases');
+console.log('PASS pool restart, renamed identity, exact/cross-network fallback, expiry, configuration changes, removed nodes, malformed cache, secret exclusion, strict-chain sample separation');

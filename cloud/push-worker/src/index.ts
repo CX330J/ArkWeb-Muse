@@ -1,11 +1,18 @@
 import { createHuaweiPush, HuaweiPushError } from './huawei.js';
 import { handleMcp } from './mcp.js';
-import { NotifyStore, type NotificationJob } from './store.js';
+import {
+  NotifyStore,
+  NOTIFY_DAILY_LIMIT,
+  NOTIFY_HOURLY_LIMIT,
+  NOTIFY_MINUTE_LIMIT,
+  type NotificationJob,
+} from './store.js';
 
 export interface Env {
   DB: D1Database;
   PAIRING_CODE_TTL_SECONDS?: string;
   NOTIFY_DAILY_LIMIT?: string;
+  NOTIFY_HOURLY_LIMIT?: string;
   NOTIFY_MINUTE_LIMIT?: string;
   HUAWEI_SERVICE_ACCOUNT_JSON?: string;
   HUAWEI_PUSH_CATEGORY?: string;
@@ -156,8 +163,9 @@ async function sendNotification(
 ): Promise<{ accepted: true; deliveryId: string }> {
   const push = pushFor(env);
   const now = Math.floor(Date.now() / 1000);
-  const dailyLimit = parsePositiveInt(env.NOTIFY_DAILY_LIMIT, 60);
-  const minuteLimit = parsePositiveInt(env.NOTIFY_MINUTE_LIMIT, 3);
+  const dailyLimit = parsePositiveInt(env.NOTIFY_DAILY_LIMIT, NOTIFY_DAILY_LIMIT);
+  const hourlyLimit = parsePositiveInt(env.NOTIFY_HOURLY_LIMIT, NOTIFY_HOURLY_LIMIT);
+  const minuteLimit = parsePositiveInt(env.NOTIFY_MINUTE_LIMIT, NOTIFY_MINUTE_LIMIT);
   const enqueueResult = await store.enqueue(
     deviceKey,
     title,
@@ -166,6 +174,7 @@ async function sendNotification(
     now,
     dailyLimit,
     minuteLimit,
+    hourlyLimit,
   );
   if (enqueueResult.status === 'invalid_credential') {
     throw new ApiError(401, 'invalid_credential');

@@ -26,8 +26,7 @@
  *   - Region-pill counts come from ONE O(N) bucket tally with a bounded
  *     region-code memo, not ten full pool scans.
  *   - Row keys exclude the global 地区 / 仅看可用 filter, so surviving rows are
- *     reused (not torn down) on a filter tap; a chained-pool bit keeps
- *     链式池 / 池外 badges accurate.
+ *     reused (not torn down) on a filter tap.
  *   - `nodes` / `activeNodeName` / `purityEntries` updates coalesce into one
  *     rebuild; large pools yield in bounded slices while preserving the full
  *     filtered result and bucket counts.
@@ -592,7 +591,7 @@ export function nodePoolSummary(nodes: Array<ProxyNode>, names: Array<string>, c
       available++;
     }
   }
-  if (members.size > 0) { return '池内 ' + members.size + ' · 可用 ' + available; }
+  if (members.size > 0) { return '可用 ' + available + ' · 全部 ' + members.size; }
   return available > 0 ? '已测可用 ' + available : '暂无可用测速结果';
 }
 
@@ -610,8 +609,8 @@ export struct NodeExplorerView {
   @Prop pingingNodeName: string = '';
   /**
    * Live chained-pool membership (exact node names). When non-empty and
-   * `isChainedMode` is true, eligible rows get a `链式池` badge and the rest
-   * a subtle `池外` marker. Optional — existing hosts compile unchanged.
+   * `isChainedMode` is true, the header summary reports available/total
+   * pool counts. Optional — existing hosts compile unchanged.
    */
   @Prop @Watch('onChainedEligibleChanged') chainedEligibleNames: Array<string> = [];
   @Prop isChainedMode: boolean = false;
@@ -683,9 +682,6 @@ export struct NodeExplorerView {
   private purityByName: Map<string, number> = new Map<string, number>();
   /** Reused per-rebuild output for the combined row filter / pill tally scan. */
   private bucketCounts: Map<string, number> = new Map<string, number>();
-  /** O(1) chained-pool membership for row keys / badges. */
-  private chainedEligibleSet: Set<string> = new Set<string>();
-  private chainedEligibleSource: Array<string> | null = null;
   private searchDebounceTimer: number = -1;
   /** True while a coalesced rebuild is already queued for this microtask. */
   private rebuildScheduled: boolean = false;
@@ -753,7 +749,6 @@ export struct NodeExplorerView {
     this.clearPendingActiveTimer();
     this.purityByName.clear();
     this.bucketCounts.clear();
-    this.chainedEligibleSet.clear();
     this.regionMemo.clear();
     this.primaryRowsAll = [];
     this.primarySource.replaceAll([]);
@@ -762,7 +757,6 @@ export struct NodeExplorerView {
     this.activeSegmentsSource = '';
     this.lastNodesSource = null;
     this.lastPuritySource = null;
-    this.chainedEligibleSource = null;
     this.hasRebuildSnapshot = false;
     this.dataSourceReady = false;
   }
@@ -966,7 +960,6 @@ export struct NodeExplorerView {
       this.bucketCounts = bucketCounts;
       this.reconcilePendingActive();
       this.refreshActiveSegments();
-      this.ensureChainedEligibleSet();
       applyNodeSort(rows, NodeSortMode.DELAY, nextPurityByName, sourceActiveName);
       const cappedRows: Array<ProxyNode> = rows.length > NODE_LIST_MAX_COUNT
         ? rows.slice(0, NODE_LIST_MAX_COUNT) : rows;
@@ -1027,7 +1020,6 @@ export struct NodeExplorerView {
     // 6 calls per row) never re-splits the composite `|` label.
     this.refreshActiveSegments();
     this.refreshRegionMemoForPool();
-    this.ensureChainedEligibleSet();
     const rows: Array<ProxyNode> = filterAndSortNodes(this.lastNodesSource === null ? [] : this.lastNodesSource, this.purityEntries,
       this.countryKey, this.debouncedSearch, this.availableOnly, NodeSortMode.DELAY,
       this.activeNodeName, NODE_LIST_MAX_COUNT, this.purityByName, this.regionMemo,
@@ -1136,7 +1128,7 @@ export struct NodeExplorerView {
   private rowSnapshots(rows: Array<ProxyNode>): Array<string> {
     return rows.map((node: ProxyNode): string => buildNodeRowKey(node.name, node.delayMs, node.alive,
       this.isRowActive(node.name), this.pingingNodeName === node.name,
-      this.purityFor(node.name), this.poolMarkFor(node.name)) + (this.darkMode ? ":dark" : ":light"));
+      this.purityFor(node.name)) + (this.darkMode ? ":dark" : ":light"));
   }
 
   private locateActive(): void {
@@ -1382,48 +1374,9 @@ export struct NodeExplorerView {
     return this.summaryValue;
   }
 
-  /** True when the chained-pool badges are meaningful for this snapshot. */
-  private showPoolBadges(): boolean {
-    return this.isChainedMode && this.chainedEligibleNames.length > 0;
-  }
-
-  /** Refreshes the O(1) pool-membership Set when the host array changes. */
+  /** Recomputes the cached header summary when the live pool membership changes. */
   private onChainedEligibleChanged(): void {
-    this.chainedEligibleSource = null;
-    if (!this.disposed) {
-      this.ensureChainedEligibleSet();
-      this.publishVisibleWindows();
-    }
-  }
-
-  private ensureChainedEligibleSet(): void {
-    if (this.chainedEligibleSource === this.chainedEligibleNames) {
-      return;
-    }
-    this.chainedEligibleSource = this.chainedEligibleNames;
-    const next: Set<string> = new Set<string>();
-    for (let i = 0; i < this.chainedEligibleNames.length; i++) {
-      next.add(this.chainedEligibleNames[i]);
-    }
-    this.chainedEligibleSet = next;
-  }
-
-  /** True when the node belongs to the live chained exit pool. */
-  private isChainedEligible(nodeName: string): boolean {
-    this.ensureChainedEligibleSet();
-    return this.chainedEligibleSet.has(nodeName);
-  }
-
-  /**
-   * Row-key pool bit: `-` when badges are hidden, `e` (链式池) / `o` (池外)
-   * otherwise. Keeping it in the key repaints badge state after every pool
-   * rebuild without folding in the global country / availability filters.
-   */
-  private poolMarkFor(nodeName: string): string {
-    if (!this.showPoolBadges()) {
-      return '-';
-    }
-    return this.isChainedEligible(nodeName) ? 'e' : 'o';
+    this.summaryMembers = null;
   }
 
   /**
@@ -1438,7 +1391,7 @@ export struct NodeExplorerView {
     // The memo is shared with the bucket tally (cleared on pool shape change).
     const regionCode: string = effectiveRegionCode(node, this.regionMemo);
     return buildNodeRowVisualFor(node, this.isRowActive(node.name),
-      this.purityFor(node.name), this.poolMarkFor(node.name), regionCode);
+      this.purityFor(node.name), regionCode);
   }
 
   @Builder
@@ -1635,9 +1588,6 @@ export struct NodeExplorerView {
             Text(visual.displayName)
               .fontSize(TITLE_ROW)
               .fontWeight(WEIGHT_MEDIUM)
-              // Out-of-pool rows keep the SAME primary ink as pool members:
-              // `池外` is informational only, never a disabled / warned state,
-              // and every row stays fully selectable + speed-testable.
               .fontColor(ProxyUiColors.text(this.darkMode))
               .maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1658,22 +1608,6 @@ export struct NodeExplorerView {
                 .padding({ left: 5, right: 5, top: 1, bottom: 1 })
                 .maxLines(1)
                 .accessibilityText('当前出口节点')
-            }
-            if (visual.showPoolBadges) {
-              Text(visual.eligible ? '池内' : '池外')
-                .fontSize(BADGE)
-                .fontWeight(WEIGHT_MEDIUM)
-                .fontColor(visual.eligible
-                  ? ProxyUiColors.success(this.darkMode)
-                  : ProxyUiColors.textTertiary(this.darkMode))
-                .backgroundColor(visual.eligible
-                  ? ProxyUiColors.successSoft(this.darkMode)
-                  : ProxyUiColors.chipRest(this.darkMode))
-                .borderRadius(RADIUS_SM)
-                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
-                .maxLines(1)
-                .accessibilityText(visual.eligible
-                  ? '属于当前链式节点池' : '不在当前链式节点池')
             }
             Text(visual.subTag)
               .fontSize(CAPTION)

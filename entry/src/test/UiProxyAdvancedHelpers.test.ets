@@ -1599,7 +1599,7 @@ export default function uiProxyAdvancedHelpersTest() {
 describe('uiProxyAdvancedCompileAnchors', () => {
   it('factoriesConstruct', 0, () => {
     expect(defaultSnapshot().state).assertEqual('idle');
-    expect(defaultChainConfig().fallbackPoolSize).assertEqual(60);
+    expect(defaultChainConfig().fallbackPoolSize).assertEqual(12);
     expect(defaultChainConfig().maxSlotsPerSharedHost).assertEqual(4);
     expect(defaultChainConfig().switchCooldownSeconds).assertEqual(180);
     expect(defaultFilterConfig().minSamples).assertEqual(6);

@@ -3884,12 +3884,14 @@ export class AppCoordinator {
       this.titleBaseline = '';
       this.titleBaselineAt = 0;
       this.rebuildDocumentStartScripts();
+      // Last-exit memory: the user is now on a NORMAL account, so a cold
+      // start must not silently jump back into incognito. Persist this before
+      // mounting: navigation remains closed while `switching` is true, so an
+      // awaited preference write after remount delays the first page begin.
+      await this.persistLastSessionIncognito(false);
       this.remountWebHost();
       this.setSwitchProgress(SwitchProgressStage.DONE, '账号切换完成', targetId);
       this.toast('已切换到 ' + target.name);
-      // Last-exit memory: the user is now on a NORMAL account, so a cold
-      // start must not silently jump back into incognito.
-      await this.persistLastSessionIncognito(false);
     } catch (err) {
       this.setSwitchProgress(SwitchProgressStage.FAILED,
         '账号切换失败：' + this.errText(err), targetId);
@@ -3970,12 +3972,14 @@ export class AppCoordinator {
       this.auditState = buildAuditState(ephemeral, this.lastSanitizeClean);
       this.pendingStorageRestoreScript = '';
       this.rebuildDocumentStartScripts();
+      // Last-exit memory: a cold start restores directly into a CLEAN
+      // incognito session (never silently back to a normal account). Complete
+      // the preference write before mounting so the navigation gate is not
+      // held closed by storage I/O during the new document's startup.
+      await this.persistLastSessionIncognito(true);
       this.remountWebHost();
       this.setSwitchProgress(SwitchProgressStage.DONE, '无痕会话已开启', ephemeral.id);
       this.toast('无痕会话已开启');
-      // Last-exit memory: a cold start restores directly into a CLEAN
-      // incognito session (never silently back to a normal account).
-      await this.persistLastSessionIncognito(true);
     } catch (err) {
       this.setSwitchProgress(SwitchProgressStage.FAILED,
         '无痕会话失败：' + this.errText(err), 'incognito');
@@ -7202,9 +7206,11 @@ export class AppCoordinator {
     this.ensureCloudPushConfigured(true);
     const revision: number = this.pushPresenceRevision;
     const state: CloudPushView = await this.cloudPush.refreshStatus(profileId);
-    const notify: CloudNotifyStatus = await this.cloudPush.refreshNotifyStatus();
+    const notify: CloudNotifyStatus = await this.cloudPush.refreshNotifyStatus(profileId);
     state.notifyRegistered = notify.registered;
-    state.notifyPaired = notify.paired;
+    const boundProfileId: string = notify.pairedProfileId !== undefined ? notify.pairedProfileId : '';
+    state.notifyPairedProfileId = boundProfileId;
+    state.notifyPaired = notify.paired && boundProfileId.length > 0 && boundProfileId === profileId;
     state.notifyEnabled = notify.enabled;
     state.notifyShowBody = notify.showBody;
     state.lastNotificationAt = notify.lastNotificationAt;
@@ -7222,7 +7228,7 @@ export class AppCoordinator {
       throw new Error('请在当前普通账号中连接手机通知');
     }
     this.ensureCloudPushConfigured(true);
-    return await this.cloudPush.createNotifyPairing(context);
+    return await this.cloudPush.createNotifyPairing(context, profileId);
   }
 
   async warmCloudNotifyDevice(profileId: string): Promise<void> {

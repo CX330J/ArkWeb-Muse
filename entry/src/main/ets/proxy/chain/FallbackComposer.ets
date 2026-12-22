@@ -53,7 +53,7 @@ export interface FallbackRow {
   airport: string;
 }
 
-/** Default pool size (deep 60-slot multi-airport rotation). */
+/** Default pool size (lean multi-airport rotation). */
 export const DEFAULT_POOL_SIZE = DEFAULT_CANDIDATE_POOL_SIZE;
 /** Default shared-host cap (healthy). */
 export const DEFAULT_MAX_SLOTS_PER_SHARED_HOST = DEFAULT_MAX_SLOTS_PER_HOST;

@@ -41,21 +41,26 @@ export const DEFAULT_MIXED_PORT: number = 17890;
 export const DEFAULT_CONTROLLER_PORT: number = 19090;
 
 /**
- * Default chained-mode candidate pool size. 60 slots spread across every
- * imported airport gives the sticky controller a deep, multi-provider
- * near-first rotation instead of a tiny 5-node hot spot.
+ * Default chained-mode candidate pool size. A lean 12-slot active pool gives
+ * the sticky controller airport/region-diverse near-first rotation while
+ * keeping boot and cellular handoff races bounded. The Node Explorer still
+ * uses the full loaded subscription catalogue, and ChainBuilder keeps the
+ * remaining eligible two-hop paths in the passive probe-only group.
  */
-export const DEFAULT_CANDIDATE_POOL_SIZE: number = 60;
+export const DEFAULT_CANDIDATE_POOL_SIZE: number = 12;
 
 /**
  * Default cap of chained candidates admitted per shared transit host. Four
- * slots per host keeps one airport from monopolising the 60-slot pool while
+ * slots per host keeps one airport from monopolising the active pool while
  * still allowing its distinct ports/regions to participate.
  */
 export const DEFAULT_MAX_SLOTS_PER_HOST: number = 4;
 
-/** Legacy tiny pool size persisted by earlier builds (migrated to 60). */
+/** Legacy tiny pool size persisted by earlier builds (migrated to current default). */
 export const LEGACY_CANDIDATE_POOL_SIZE: number = 5;
+
+/** Legacy 60-slot default persisted by earlier builds (migrated to lean default). */
+export const LEGACY_DEFAULT_CANDIDATE_POOL_SIZE: number = 60;
 
 /** Legacy per-host cap persisted by earlier builds (migrated to 4). */
 export const LEGACY_MAX_SLOTS_PER_HOST: number = 2;

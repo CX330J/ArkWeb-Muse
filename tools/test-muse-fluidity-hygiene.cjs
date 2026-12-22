@@ -85,7 +85,7 @@ for (const key of model.NODE_BUCKET_KEYS) {
     'single-pass bucket tally matches reference count for ' + key);
 }
 assert.ok(memo.size <= model.NODE_REGION_MEMO_CAP, 'region memo stays bounded');
-const keyBefore = model.buildNodeRowKey('HK-fast', 30, true, true, false, 0, '-');
-const keyAfterFilter = model.buildNodeRowKey('HK-fast', 30, true, true, false, 0, '-');
+const keyBefore = model.buildNodeRowKey('HK-fast', 30, true, true, false, 0);
+const keyAfterFilter = model.buildNodeRowKey('HK-fast', 30, true, true, false, 0);
 assert.equal(keyBefore, keyAfterFilter, 'stable row identity excludes global filter state');
 console.log('PASS NodeList one-pass bucket tally, bounded region memo, and stable keys');

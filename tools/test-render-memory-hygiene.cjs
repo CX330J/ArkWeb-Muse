@@ -118,7 +118,7 @@ try {
     assert.equal(nodeBadgePrefix('plain node name'), '');
 
     const plain = buildNodeRowVisual(makeNode('plain node', 'JP', 120),
-      true, 88, 'e', { text: '🇯🇵', pill: false });
+      true, 88, { text: '🇯🇵', pill: false });
     assert.equal(plain.displayName, 'plain node');
     assert.equal(plain.flagPrefix, '');
     assert.equal(plain.badge.text, '🇯🇵');
@@ -126,28 +126,24 @@ try {
     assert.equal(plain.delayText, '120 ms');
     assert.equal(plain.active, true);
     assert.equal(plain.purity, 88);
-    assert.equal(plain.showPoolBadges, true);
-    assert.equal(plain.eligible, true);
+    assert.equal(Object.hasOwn(plain, 'showPoolBadges'), false);
+    assert.equal(Object.hasOwn(plain, 'eligible'), false);
 
     const outOfPool = buildNodeRowVisual(makeNode('🇹🇼 V-TW 01', 'TW', 0),
-      false, -1, 'o', { text: 'TW', pill: true });
+      false, -1, { text: 'TW', pill: true });
     assert.equal(outOfPool.displayName, 'V-TW 01');
     assert.equal(outOfPool.flagPrefix, '');
     assert.equal(outOfPool.badge.pill, true);
     assert.equal(outOfPool.delayText, '超时');
     assert.equal(outOfPool.active, false);
     assert.equal(outOfPool.purity, -1);
-    assert.equal(outOfPool.showPoolBadges, true);
-    assert.equal(outOfPool.eligible, false);
 
     const noBadges = buildNodeRowVisual(makeNode('untested', 'US', -1),
-      false, -1, '-', { text: '🇺🇸', pill: false });
+      false, -1, { text: '🇺🇸', pill: false });
     assert.equal(noBadges.delayText, '未测速');
-    assert.equal(noBadges.showPoolBadges, false);
-    assert.equal(noBadges.eligible, false);
 
     const viaRegion = buildNodeRowVisualFor(makeNode('plain node', 'JP', 120),
-      false, -1, '-', 'JP');
+      false, -1, 'JP');
     assert.equal(viaRegion.badge.text, '🇯🇵');
   });
 

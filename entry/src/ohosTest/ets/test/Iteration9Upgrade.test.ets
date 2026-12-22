@@ -772,27 +772,22 @@ export default function iteration9UpgradeTest() {
 
     it('rowKeyIgnoresFiltersAndTracksRowVisuals', 0, () => {
       // Same row under country='all'/availableOnly=false...
-      const base: string = buildNodeRowKey('V美国 01', 120, true, false, false, 88, '-');
+      const base: string = buildNodeRowKey('V美国 01', 120, true, false, false, 88);
       // ...and under country='HK'/availableOnly=true: the filter state is NOT
       // an input, so surviving rows are reused instead of torn down.
-      const filtered: string = buildNodeRowKey('V美国 01', 120, true, false, false, 88, '-');
+      const filtered: string = buildNodeRowKey('V美国 01', 120, true, false, false, 88);
       expect(filtered).assertEqual(base);
       expect(base.indexOf('all') < 0).assertTrue();
       // Every visual input participates in the key.
-      expect(buildNodeRowKey('V美国 01', 121, true, false, false, 88, '-') === base)
+      expect(buildNodeRowKey('V美国 01', 121, true, false, false, 88) === base)
         .assertFalse();
-      expect(buildNodeRowKey('V美国 01', 120, false, false, false, 88, '-') === base)
+      expect(buildNodeRowKey('V美国 01', 120, false, false, false, 88) === base)
         .assertFalse();
-      expect(buildNodeRowKey('V美国 01', 120, true, true, false, 88, '-') === base)
+      expect(buildNodeRowKey('V美国 01', 120, true, true, false, 88) === base)
         .assertFalse();
-      expect(buildNodeRowKey('V美国 01', 120, true, false, true, 88, '-') === base)
+      expect(buildNodeRowKey('V美国 01', 120, true, false, true, 88) === base)
         .assertFalse();
-      expect(buildNodeRowKey('V美国 01', 120, true, false, false, 70, '-') === base)
-        .assertFalse();
-      // Chained-pool membership bit: hidden / 链式池 / 池外.
-      expect(buildNodeRowKey('V美国 01', 120, true, false, false, 88, 'e') === base)
-        .assertFalse();
-      expect(buildNodeRowKey('V美国 01', 120, true, false, false, 88, 'o') === base)
+      expect(buildNodeRowKey('V美国 01', 120, true, false, false, 70) === base)
         .assertFalse();
     });
 

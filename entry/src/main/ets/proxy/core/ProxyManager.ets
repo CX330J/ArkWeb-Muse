@@ -29,7 +29,7 @@ import {
   compareProbeWindow, rankLiveRoutes, LatencyHealthController, orderByLatencyHint,
   RouteSample, validLatency
 } from './ProxyRankingPolicy';
-import { ValidatedPoolCache, poolFingerprint, poolNodeIdentity } from './ValidatedPoolCache';
+import { ValidatedPoolCache, ValidatedPoolRestoreResult, poolFingerprint, poolNodeIdentity } from './ValidatedPoolCache';
 import { ManualProbeProgress } from './ManualProbeProgress';
 import { coldNavigationWarmup } from './ColdNavigationWarmup';
 import { normalizePoolTargetCount } from './PoolTargetPolicy';
@@ -336,6 +336,14 @@ interface HandoffProbeBatch {
   names: Array<string>;
 }
 
+/** Result of Phase 1/2 screened full-chain probing. */
+interface ScreenedFastProbeResult {
+  best: RouteSample | null;
+  winningRows: Array<RouteSample>;
+  allRows: Array<RouteSample>;
+  offlineOnly: boolean;
+}
+
 /**
  * Result of one live `GET /proxies/<group>` read.
  *
@@ -541,7 +549,13 @@ const READY_PROBE_CAP_MS: number = 6000;
 const PROBE_READ_TIMEOUT_PAD_MS: number = 600;
 const CHAINED_MIN_PROBE_REMAINING_MS: number = 1500;
 const SINGLE_MIN_PROBE_REMAINING_MS: number = 800;
-const TRANSIT_PROBE_TIMEOUT_MS: number = 5000;
+/** Screened-first chained boot: Phase 1 races at most this many ready/warm
+ * candidates in parallel, then opens the gate on the first verified chain. */
+const SCREENED_FAST_WAVE_SIZE: number = 6;
+/** Phase 2 only (Phase 1 yielded no healthy chain): small sequential batches. */
+const SCREENED_FAST_BATCH_SIZE: number = 4;
+/** Background fill after gate open: low concurrency so first page load wins. */
+const SCREENED_BACKGROUND_CONCURRENCY: number = 2;
 /** Foreground liveness: grace before the single re-probe after a failed /version (ms). */
 const KERNEL_RECOVERY_RETRY_MS: number = 300;
 /**
@@ -759,8 +773,9 @@ export function fastBootRaceConfig(initial: boolean, chained: boolean = false): 
 }
 
 /**
- * Probe candidate cap: the FULL 60-slot pool (DEFAULT_CANDIDATE_POOL_SIZE) so
- * every imported airport participates in auto-select / warm-reserve rotation.
+ * Probe candidate cap: the lean active pool (DEFAULT_CANDIDATE_POOL_SIZE) so
+ * auto-select / warm-reserve rotation stays bounded; explicit full sweeps use
+ * the passive probe-only catalogue and Node Explorer keeps every loaded node.
  */
 const AUTO_PROBE_MAX_CANDIDATES: number = DEFAULT_CANDIDATE_POOL_SIZE;
 
@@ -2006,8 +2021,10 @@ export const SILENT_SCREEN_MIN_GAP_MS: number = 1500;
 export const POST_BOOT_SILENT_WARMUP_DELAY_MS: number = 5500;
 /** Gap between staggered post-boot warm-up passes (ms). */
 export const POST_BOOT_SILENT_WARMUP_INTERVAL_MS: number = 2500;
-/** Base pass budget; a depleted pool scales it up, bounded by 60 candidates. */
+/** Base pass budget; a depleted pool scales it up to the retry ceiling. */
 export const POST_BOOT_SILENT_WARMUP_MAX_PASSES: number = 4;
+/** Upper bound stays decoupled from the lean active candidate-pool size. */
+export const POST_BOOT_SILENT_WARMUP_PASS_CEILING: number = 60;
 /**
  * Max freshly admitted replacement chains probed in ONE silent pass. The
  * remaining new members are picked up by the next pass through the normal
@@ -2533,6 +2550,10 @@ export class ProxyManagerImpl implements IProxyManager {
   private poolPersistRevision: number = 0;
   private poolTasksStopped: boolean = false;
   private readonly restoredPoolNames: Set<string> = new Set<string>();
+  /** Exact-network subset; verified ahead of cross-network warm fallbacks. */
+  private readonly restoredExactPoolNames: Set<string> = new Set<string>();
+  /** Recent cross-network fallback subset (shorter TTL, never blindly trusted). */
+  private readonly restoredCrossNetworkPoolNames: Set<string> = new Set<string>();
   private poolRestoreContext: string = '';
   private poolMaintenanceAt: number = 0;
   private poolMaintenanceCursor: number = 0;
@@ -2668,6 +2689,12 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private bootStartedAtMs: number = 0;
   private fastGateOpenAtMs: number = -1;
+  /** True when the screened-first chained boot opened the gate on its first
+   * healthy verified chain (reported as `fastGate=1` boot telemetry). */
+  private screenedFastGateOpened: boolean = false;
+  /** Monotonic token cancelling a superseded background pool fill. */
+  private screenedBackgroundGeneration: number = 0;
+  private readonly screenedBackgroundPending: Set<() => void> = new Set<() => void>();
   /**
    * Iter 40B: monotonic count of pipelined-background-verification MID-LOAD
    * route switches. Exposed on `ProxySnapshot.pipelinedSwitchTick` so the web
@@ -2907,6 +2934,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.standbyProbeGeneration++;
     this.poolTasksStopped = true;
     this.cancelNetworkProbes();
+    this.cancelScreenedBackgroundFill();
     this.autoSelecting = false;
     this.pendingPoolChanged = false;
     this.timedRefreshStarted.clear();
@@ -2921,6 +2949,9 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     this.manualProgress.flush();
     this.persistValidatedPool();
+    // Wait for the offset write / flush to finish before the runtime reports
+    // teardown complete, so a quick reopen reuses the newest verified samples.
+    await this.poolPersistTail;
     // Clear standby bookkeeping/timers as well; the live kernel is already
     // stopped above, including starts pending on its native worker.
     this.stopStandbyProbeKernel();
@@ -5502,6 +5533,8 @@ export class ProxyManagerImpl implements IProxyManager {
       this.manualProgress.flush();
       if (recorded > 0 && context === this.poolProbeContext() && !this.poolTasksStopped) {
         this.persistStickyState(true);
+        // Manual speed tests must survive an immediate app close/reopen.
+        this.persistValidatedPool();
       }
     };
     return { targets: targets, remaining: remaining, current: current, stopReason: stopReason,
@@ -5854,7 +5887,7 @@ export class ProxyManagerImpl implements IProxyManager {
       this.stickyHealth.recordChainProbe(nodeName, delayMs);
       this.persistStickyState(true);
     }
-    this.scheduleValidatedPoolSave();
+    this.persistValidatedPool();
   }
 
   /** Store only the measured route. Transit and plain aliases belong to the display view. */
@@ -5866,12 +5899,19 @@ export class ProxyManagerImpl implements IProxyManager {
     // A plain 1-hop fallback and a UI mirror never replace a verified 2-hop sample.
     if (!cacheEligible || !Number.isFinite(delayMs)) { return; }
     this.restoredPoolNames.delete(nodeName);
+    this.restoredExactPoolNames.delete(nodeName);
+    this.restoredCrossNetworkPoolNames.delete(nodeName);
     const indexes: NodeLookupIndexes = sharedIndexes ?? buildNodeLookupIndexes(this.getLoadedNodes());
     const node: ProxyNode | undefined = resolveFrontNodeForCandidate(nodeName,
       indexes.byName, indexes.byAirportLabel, indexes.byLabel);
     // A restored plain alias must never mask a newer chain failure or RTT.
-    if (node !== undefined && node.name !== nodeName && this.restoredPoolNames.delete(node.name)) {
-      this.measuredDelays.delete(node.name);
+    if (node !== undefined && node.name !== nodeName) {
+      const hadRestoredAlias: boolean = this.restoredPoolNames.delete(node.name);
+      this.restoredExactPoolNames.delete(node.name);
+      this.restoredCrossNetworkPoolNames.delete(node.name);
+      if (hadRestoredAlias) {
+        this.measuredDelays.delete(node.name);
+      }
     }
     if (delayMs > 0) {
       if (node !== undefined) {
@@ -6830,6 +6870,8 @@ export class ProxyManagerImpl implements IProxyManager {
     // Gate-open telemetry anchor for THIS boot pass (see markFastGateOpen).
     this.bootStartedAtMs = bootStartedAt;
     this.fastGateOpenAtMs = -1;
+    this.screenedFastGateOpened = false;
+    this.cancelScreenedBackgroundFill();
     // A failed start must never leave a plan from an older kernel config
     // behind for the next verified race.
     this.bootPlanCache = null;
@@ -7166,13 +7208,18 @@ export class ProxyManagerImpl implements IProxyManager {
       verifyMs = Date.now() - verifyStartedAt;
     }
     this.bootVerificationDeadlineAt = 0;
+    // The screened-first chained boot also opens the gate on the first fresh
+    // verified chain without waiting for the rest of the active pool; report
+    // that path as fastGate=1 in boot telemetry.
+    const fastGateOpened: boolean = fastGate || this.screenedFastGateOpened;
     // P2-18: the pending idle-tap preference is one-shot. The config build
     // above minted it into this boot's strict 2-hop pool and the verified
     // race honoured it; clear it so a historical tap can never keep pinning
     // an extra slot into every future build.
     if (verified && generation === this.lifecycleGeneration && this.sameNetwork(networkEpochAtStart, bootNetId, bootKey)) {
       const fastSource: string = this.snapshot.networkTransitionPending ? 'handoff' : 'remembered';
-      this.markFastGateOpen(fastGate ? fastSource : 'verified');
+      this.markFastGateOpen(fastGate ? fastSource :
+        (this.screenedFastGateOpened ? 'screened' : 'verified'));
     }
     await this.consumePendingPreferredNode();
     if (!currentBoot()) { return yieldBoot(); }
@@ -7195,7 +7242,7 @@ export class ProxyManagerImpl implements IProxyManager {
       applyTotalMs: applyTotalMs,
       verifyMs: verifyMs,
       probeWallMs: this.lastBootProbeWallMs,
-      fastGate: fastGate,
+      fastGate: fastGateOpened,
       totalMs: Date.now() - bootStartedAt,
       slot0: this.lastBootSlot0Hit,
       cfgInputsMs: activeConfig.timing.inputsMs,
@@ -7314,7 +7361,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return;
     }
     this.postBootWarmupPassLimit = Math.max(POST_BOOT_SILENT_WARMUP_MAX_PASSES,
-      Math.min(DEFAULT_CANDIDATE_POOL_SIZE, (target - alive) * 2));
+      Math.min(POST_BOOT_SILENT_WARMUP_PASS_CEILING, (target - alive) * 2));
     this.armPostBootSilentWarmup(generation, POST_BOOT_SILENT_WARMUP_DELAY_MS);
   }
 
@@ -7538,6 +7585,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.lastBootSlot0Hit = true;
     this.bootPlanCache = null;
     this.persistStickyState(true);
+    this.persistValidatedPool();
     return true;
   }
 
@@ -7681,6 +7729,7 @@ export class ProxyManagerImpl implements IProxyManager {
       this.lastBootSlot0Hit = selected === primary;
       this.bootPlanCache = null;
       this.persistStickyState(true);
+      this.persistValidatedPool();
       if (this.appForeground) {
         this.schedulePostBootPoolReplenish(generation);
         this.schedulePostBootSilentWarmup(generation);
@@ -8423,6 +8472,25 @@ export class ProxyManagerImpl implements IProxyManager {
     return live.length > 0 && plan.candidates.indexOf(live) >= 0 ? live : '';
   }
 
+  private prioritizeRestoredWarm(names: Array<string>): Array<string> {
+    if (this.restoredExactPoolNames.size === 0 && this.restoredCrossNetworkPoolNames.size === 0) {
+      return names;
+    }
+    const exact: Array<string> = [];
+    const crossNetwork: Array<string> = [];
+    const rest: Array<string> = [];
+    for (const name of names) {
+      if (this.restoredExactPoolNames.has(name)) {
+        exact.push(name);
+      } else if (this.restoredCrossNetworkPoolNames.has(name)) {
+        crossNetwork.push(name);
+      } else {
+        rest.push(name);
+      }
+    }
+    return exact.concat(crossNetwork, rest);
+  }
+
   private raceOrder(candidates: Array<string>, incumbent: string, boot: boolean = false): Array<string> {
     const allowed: Array<string> = this.mode === ProxyMode.CHAINED
       ? filterLandingChainCandidates(candidates) : filterProbeCandidates(candidates);
@@ -8433,6 +8501,9 @@ export class ProxyManagerImpl implements IProxyManager {
       const normal: Array<string> = ordered.filter((name: string): boolean => !isCellularFastTransportName(name));
       ordered = fast.concat(normal);
     }
+    // Restored exact-network hints stay ahead of cross-network warm fallbacks;
+    // both remain ordering hints only and are freshly verified by the race.
+    ordered = this.prioritizeRestoredWarm(ordered);
     const available: Array<string> = [];
     const reserve: Array<string> = [];
     for (const name of ordered) {
@@ -8448,34 +8519,126 @@ export class ProxyManagerImpl implements IProxyManager {
     return frontLoadAutoSelectCandidate(ready.concat(fallback), incumbent);
   }
 
-  private async filterTransitReadyCandidates(candidates: Array<string>,
-    current: () => boolean): Promise<Array<string>> {
-    if (this.mode !== ProxyMode.CHAINED || candidates.length === 0) {
-      return candidates;
+  /**
+   * Screened-first chained boot: never pre-screen all transit nodes.
+   *
+   * Phase 1 probes the first (warm/exact/cached/remembered-ordered) wave of
+   * full chains in parallel and settles on the first healthy wave. Phase 2
+   * runs only when Phase 1 produced no healthy chain, expanding through the
+   * remaining active-pool candidates in small batches until one succeeds or
+   * the bounded startup comparison window expires. A successful wave opens
+   * the fail-closed gate as soon as its independently verified route proof
+   * completes; remaining candidates are screened asynchronously afterwards.
+   */
+  private async probeScreenedChainedWaves(targets: Array<string>, url: string, end: number,
+    fallbackReserveMs: number, probeTimeoutMs: number, graceMs: number, concurrency: number,
+    firstWaveSize: number, current: () => boolean): Promise<ScreenedFastProbeResult> {
+    const allRows: Array<RouteSample> = [];
+    let winningRows: Array<RouteSample> = [];
+    let best: RouteSample | null = null;
+    let offlineOnly: boolean = false;
+    let cursor: number = 0;
+    let waveIndex: number = 0;
+    const topWave: number = Math.max(1, Math.min(SCREENED_FAST_WAVE_SIZE,
+      firstWaveSize > 0 ? firstWaveSize : SCREENED_FAST_WAVE_SIZE));
+    while (cursor < targets.length && current()) {
+      const remainingWall: number = end - Date.now() - fallbackReserveMs;
+      if (remainingWall <= 0) { break; }
+      const waveSize: number = waveIndex === 0 ? topWave : SCREENED_FAST_BATCH_SIZE;
+      const wave: Array<string> = targets.slice(cursor, cursor + waveSize);
+      if (wave.length === 0) { break; }
+      cursor += wave.length;
+      const pending: Set<() => void> = new Set<() => void>();
+      let rows: Array<RouteSample> = [];
+      try {
+        rows = await compareProbeWindow(wave, Math.min(concurrency, Math.max(1, wave.length)),
+          remainingWall, graceMs, '',
+          (name: string, remaining: number): Promise<number> =>
+            this.probeDelay(name, url, Math.min(probeTimeoutMs, remaining), false,
+              pending, ProbePriority.AUTO_SELECT),
+          current, Date.now() + remainingWall);
+      } finally {
+        pending.forEach((cancel: () => void): void => { cancel(); });
+        pending.clear();
+      }
+      if (!current()) { break; }
+      for (const row of rows) { allRows.push(row); }
+      best = this.bestLiveSample(rows, '');
+      if (best !== null) {
+        winningRows = rows;
+        break;
+      }
+      if (rows.length > 0 && rows.every((row: RouteSample): boolean =>
+        row.delay === STICKY_PROBE_OFFLINE)) {
+        offlineOnly = true;
+        break;
+      }
+      waveIndex++;
     }
-    const transitNames: Array<string> = [];
-    for (const candidate of candidates) {
-      const transit: string = resolveTransitNameForChain(candidate);
-      if (transit.length > 0 && transitNames.indexOf(transit) < 0) {
-        transitNames.push(transit);
+    const result: ScreenedFastProbeResult = {
+      best: best, winningRows: winningRows, allRows: allRows, offlineOnly: offlineOnly
+    };
+    return result;
+  }
+
+  /** Stop any in-flight background pool fill (network/shutdown/foreground). */
+  private cancelScreenedBackgroundFill(): void {
+    this.screenedBackgroundGeneration++;
+    if (this.screenedBackgroundPending.size > 0) {
+      this.screenedBackgroundPending.forEach((cancel: () => void): void => { cancel(); });
+      this.screenedBackgroundPending.clear();
+    }
+  }
+
+  /**
+   * Fill the rest of the lean active pool after the gate is already open.
+   * Low concurrency, lowest probe priority and strict generation/network/route
+   * guards keep it from competing with the first verified document load.
+   */
+  private startScreenedBackgroundFill(candidates: Array<string>, url: string,
+    generation: number, epoch: number, id: number, networkKey: string): void {
+    if (this.poolTasksStopped || this.mode !== ProxyMode.CHAINED ||
+      !this.autoSilentScreenEnabled || !this.appForeground || candidates.length === 0) {
+      return;
+    }
+    const token: number = ++this.screenedBackgroundGeneration;
+    const current = (): boolean => !this.poolTasksStopped && token === this.screenedBackgroundGeneration &&
+      this.mode === ProxyMode.CHAINED && this.autoSilentScreenEnabled && this.appForeground &&
+      this.routeCurrent(generation, epoch, id) &&
+      NetworkWatcher.queryCurrentEnvironment().networkKey === networkKey;
+    this.runScreenedBackgroundFill(candidates.slice(), url, current).catch((err: Object): void => {
+      this.logWarn('background chained screen failed: ' + this.errText(err));
+    });
+  }
+
+  private async runScreenedBackgroundFill(candidates: Array<string>, url: string,
+    current: () => boolean): Promise<void> {
+    let cursor: number = 0;
+    while (cursor < candidates.length && current()) {
+      const batch: Array<string> = candidates.slice(cursor, cursor + SCREENED_BACKGROUND_CONCURRENCY);
+      cursor += batch.length;
+      const pending: Set<() => void> = this.screenedBackgroundPending;
+      pending.clear();
+      const outcomes: Array<NodeProbeOutcome> = await probeConcurrently(batch,
+        (name: string): Promise<number> => {
+          if (!current()) { return Promise.resolve(STICKY_PROBE_OFFLINE); }
+          return this.probeDelay(name, url, STARTUP_PROBE_TIMEOUT_MS, false,
+            pending, ProbePriority.RESERVE);
+        }, SCREENED_BACKGROUND_CONCURRENCY);
+      pending.clear();
+      if (!current()) { return; }
+      let changed: boolean = false;
+      for (const outcome of outcomes) {
+        if (outcome.delay === STICKY_PROBE_OFFLINE) { continue; }
+        this.recordMeasuredDelay(outcome.name, outcome.delay);
+        this.stickyHealth.recordScreenProbe(outcome.name, outcome.delay);
+        changed = true;
+      }
+      if (changed) {
+        this.persistValidatedPool();
+        this.publish(this.state);
       }
     }
-    if (transitNames.length === 0 || !current()) { return []; }
-    const outcomes: Array<NodeProbeOutcome> = await probeConcurrently(transitNames,
-      (name: string): Promise<number> => this.probeDelay(name, PRIMARY_PROBE_URL,
-        TRANSIT_PROBE_TIMEOUT_MS, false), 4);
-    if (!current()) { return []; }
-    const ready: Set<string> = new Set<string>();
-    for (const outcome of outcomes) {
-      if (validLatency(outcome.delay)) { ready.add(outcome.name); }
-    }
-    const gated: Array<string> = candidates.filter((candidate: string): boolean => {
-      const transit: string = resolveTransitNameForChain(candidate);
-      return transit.length > 0 && ready.has(transit);
-    });
-    this.logInfo('transit-first gate ready=' + ready.size.toString() + '/' + transitNames.length.toString() +
-      ' chains=' + gated.length.toString() + '/' + candidates.length.toString());
-    return gated;
   }
 
   private async fastScreen(names: Array<string>, url: string, end: number,
@@ -8593,6 +8756,8 @@ export class ProxyManagerImpl implements IProxyManager {
       NetworkWatcher.queryCurrentEnvironment().networkKey === networkKey &&
       shouldCommitAutoSelection(initial, manualRevision, this.manualSelectionRevision) && (initial || !this.busy);
     this.autoSelecting = true;
+    // A new race supersedes any low-priority fill left by the previous route.
+    this.cancelScreenedBackgroundFill();
     try {
       // Boot-cycle dedupe: `prepareStickyRuntime()` already walked the live
       // groups moments ago, so the verified initial pass reuses that plan
@@ -8670,11 +8835,11 @@ export class ProxyManagerImpl implements IProxyManager {
       let bestDelay: number = preferredDelay;
       let probed: number = 1;
       const chained: boolean = this.mode === ProxyMode.CHAINED;
+      let usedScreenedFastPath: boolean = false;
+      let screenedFillNames: Array<string> = [];
+      let screenedFillUrl: string = PRIMARY_PROBE_URL;
       if (!validLatency(preferredDelay)) {
-        const gatedCandidates: Array<string> = chained && initial
-          ? await this.filterTransitReadyCandidates(plan.candidates, current) : plan.candidates;
-        if (gatedCandidates.length === 0) { return false; }
-        const raceOrdered: Array<string> = this.raceOrder(gatedCandidates, active, initial);
+        const raceOrdered: Array<string> = this.raceOrder(plan.candidates, active, initial);
         let handoffRememberedNode: string = initial && this.snapshot.networkTransitionPending === true &&
           rememberedRaceNode.length > 0
           ? resolveLastGoodInPool(rememberedRaceNode, plan.candidates) : '';
@@ -8712,71 +8877,117 @@ export class ProxyManagerImpl implements IProxyManager {
         let shortlistRows: Array<RouteSample> = [];
         let comparisonUrl: string = PRIMARY_PROBE_URL;
         probed = 0;
-        for (const url of [PRIMARY_PROBE_URL, FALLBACK_PROBE_URL]) {
-          if (url === PRIMARY_PROBE_URL && primaryTargets.length === 0) { continue; }
-          const targets: Array<string> = url === PRIMARY_PROBE_URL ? primaryTargets : selectedTargets.slice();
-          if (primaryWinner !== null && targets.indexOf(primaryWinner.name) < 0) {
-            targets.push(primaryWinner.name);
-          }
-          const comparisonPending: Set<() => void> = new Set<() => void>();
-          const probe = (name: string, remaining: number): Promise<number> =>
-            this.probeDelay(name, url, Math.min(probeTimeoutMs, remaining), false,
-              comparisonPending, ProbePriority.AUTO_SELECT);
-          const workers: number = initial && this.snapshot.networkTransitionPending && !this.appForeground
+        if (chained && initial) {
+          // Screened-first chained boot: warm/cached/remembered candidates are
+          // already ordered first by raceOrder(). Phase 1 probes the first
+          // small wave in parallel; Phase 2 expands in small batches only when
+          // that wave yields no healthy chain. Never pre-scan all transits.
+          usedScreenedFastPath = true;
+          const workers: number = this.snapshot.networkTransitionPending && !this.appForeground
             ? Math.min(concurrency, HIDDEN_HANDOFF_PROBES) : concurrency;
-          const remainingWall: number = end - Date.now();
-          const fallbackReserve: number = initial || chained
-            ? STARTUP_FALLBACK_RESERVE_MS : AUTO_SELECT_FALLBACK_RESERVE_MS;
-          const phaseBudget: number = url === PRIMARY_PROBE_URL
-            ? Math.max(0, remainingWall - fallbackReserve) : remainingWall;
-          if (phaseBudget <= 0) { continue; }
-          const comparisonDeadline: number = fastPath ? 0 : Date.now() + phaseBudget;
-          // Automatic startup can prove the first fresh winner immediately.
-          // Explicit preferences and manual comparisons retain their window.
-          const comparisonGrace: number = initial && preferredName.length === 0
-            ? graceAfterFirstMs : chained
-              ? Math.max(graceAfterFirstMs, PIPELINED_BG_VERIFY_HEADSTART_MS) : graceAfterFirstMs;
-          let rows: Array<RouteSample> = [];
-          try {
-            rows = fastPath ? await this.fastScreen(targets, url,
-              Math.min(end, Date.now() + phaseBudget, Date.now() + (this.mode === ProxyMode.CHAINED ? 2200 : 1200)), current) :
-              await compareProbeWindow(targets, workers, phaseBudget, comparisonGrace,
-                incumbent, probe, current, comparisonDeadline);
-          } finally {
-            comparisonPending.forEach((cancel: () => void): void => { cancel(); });
-            comparisonPending.clear();
+          const comparisonGrace: number = preferredName.length === 0
+            ? graceAfterFirstMs : Math.max(graceAfterFirstMs, PIPELINED_BG_VERIFY_HEADSTART_MS);
+          const allScreenedRows: Array<RouteSample> = [];
+          for (const url of [PRIMARY_PROBE_URL, FALLBACK_PROBE_URL]) {
+            if (url === PRIMARY_PROBE_URL && primaryTargets.length === 0) { continue; }
+            const targets: Array<string> = url === PRIMARY_PROBE_URL ? primaryTargets : selectedTargets.slice();
+            const reserve: number = url === PRIMARY_PROBE_URL ? STARTUP_FALLBACK_RESERVE_MS : 0;
+            const result: ScreenedFastProbeResult = await this.probeScreenedChainedWaves(targets, url,
+              end, reserve, probeTimeoutMs, comparisonGrace, workers, firstWaveSize, current);
+            if (!current()) { return false; }
+            for (const row of result.allRows) { allScreenedRows.push(row); }
+            probed += result.allRows.length;
+            if (result.best !== null) {
+              best = result.best;
+              const preferred: RouteSample | undefined = result.winningRows.find(
+                (row: RouteSample): boolean => row.name === preferredName && validLatency(row.delay));
+              if (preferred !== undefined) { best = preferred; }
+              shortlistRows = result.winningRows;
+              comparisonUrl = url;
+              break;
+            }
+            if (url === PRIMARY_PROBE_URL && result.offlineOnly) { break; }
           }
-          if (!current()) { return false; }
-          probed += rows.length;
-          shortlistRows = rows;
-          comparisonUrl = url;
-          const activeRow: RouteSample | undefined = rows.find((row: RouteSample): boolean => row.name === incumbent);
-          if (incumbent.length > 0 && activeRow !== undefined && activeRow.delay === STICKY_PROBE_OFFLINE) {
-            return false;
-          }
-          best = this.bestLiveSample(rows, incumbent);
-          const preferred: RouteSample | undefined = rows.find((row: RouteSample): boolean =>
-            row.name === preferredName && validLatency(row.delay));
-          if (preferred !== undefined) { best = preferred; }
-          // A target-specific outage is not proof that a healthy incumbent failed.
-          // Compare both leaves on the alternate URL before allowing a downgrade.
-          if (url === PRIMARY_PROBE_URL && activeRow !== undefined && !validLatency(activeRow.delay)) {
-            primaryWinner = best;
-            best = null;
-            continue;
-          }
-          if (best === null && primaryWinner !== null && activeRow !== undefined &&
-            !validLatency(activeRow.delay)) { best = primaryWinner; }
-          for (const row of rows) {
-            // A whole cohort timing out during bearer setup says nothing
-            // about one node's reliability. Do not quarantine the entire pool.
+          for (const row of allScreenedRows) {
             if (spent !== undefined && best === null) { continue; }
             if (row.delay === STICKY_PROBE_OFFLINE || (best !== null && row.name === best.name)) { continue; }
             this.recordMeasuredDelay(row.name, row.delay);
             this.stickyHealth.recordScreenProbe(row.name, row.delay);
           }
-          if (best !== null || (rows.length > 0 && rows.every((row: RouteSample): boolean =>
-            row.delay === STICKY_PROBE_OFFLINE))) { break; }
+          if (best !== null && plan.candidates.length > SCREENED_FAST_WAVE_SIZE) {
+            const probedNames: Set<string> = new Set<string>();
+            for (const row of allScreenedRows) { probedNames.add(row.name); }
+            const winnerName: string = best.name;
+            for (const name of order) {
+              if (name !== winnerName && !probedNames.has(name)) { screenedFillNames.push(name); }
+            }
+            screenedFillUrl = comparisonUrl;
+          }
+        } else {
+          for (const url of [PRIMARY_PROBE_URL, FALLBACK_PROBE_URL]) {
+            if (url === PRIMARY_PROBE_URL && primaryTargets.length === 0) { continue; }
+            const targets: Array<string> = url === PRIMARY_PROBE_URL ? primaryTargets : selectedTargets.slice();
+            if (primaryWinner !== null && targets.indexOf(primaryWinner.name) < 0) {
+              targets.push(primaryWinner.name);
+            }
+            const comparisonPending: Set<() => void> = new Set<() => void>();
+            const probe = (name: string, remaining: number): Promise<number> =>
+              this.probeDelay(name, url, Math.min(probeTimeoutMs, remaining), false,
+                comparisonPending, ProbePriority.AUTO_SELECT);
+            const workers: number = initial && this.snapshot.networkTransitionPending && !this.appForeground
+              ? Math.min(concurrency, HIDDEN_HANDOFF_PROBES) : concurrency;
+            const remainingWall: number = end - Date.now();
+            const fallbackReserve: number = initial || chained
+              ? STARTUP_FALLBACK_RESERVE_MS : AUTO_SELECT_FALLBACK_RESERVE_MS;
+            const phaseBudget: number = url === PRIMARY_PROBE_URL
+              ? Math.max(0, remainingWall - fallbackReserve) : remainingWall;
+            if (phaseBudget <= 0) { continue; }
+            const comparisonDeadline: number = fastPath ? 0 : Date.now() + phaseBudget;
+            const comparisonGrace: number = initial && preferredName.length === 0
+              ? graceAfterFirstMs : chained
+                ? Math.max(graceAfterFirstMs, PIPELINED_BG_VERIFY_HEADSTART_MS) : graceAfterFirstMs;
+            let rows: Array<RouteSample> = [];
+            try {
+              rows = fastPath ? await this.fastScreen(targets, url,
+                Math.min(end, Date.now() + phaseBudget, Date.now() + (this.mode === ProxyMode.CHAINED ? 2200 : 1200)), current) :
+                await compareProbeWindow(targets, workers, phaseBudget, comparisonGrace,
+                  incumbent, probe, current, comparisonDeadline);
+            } finally {
+              comparisonPending.forEach((cancel: () => void): void => { cancel(); });
+              comparisonPending.clear();
+            }
+            if (!current()) { return false; }
+            probed += rows.length;
+            shortlistRows = rows;
+            comparisonUrl = url;
+            const activeRow: RouteSample | undefined = rows.find((row: RouteSample): boolean => row.name === incumbent);
+            if (incumbent.length > 0 && activeRow !== undefined && activeRow.delay === STICKY_PROBE_OFFLINE) {
+              return false;
+            }
+            best = this.bestLiveSample(rows, incumbent);
+            const preferred: RouteSample | undefined = rows.find((row: RouteSample): boolean =>
+              row.name === preferredName && validLatency(row.delay));
+            if (preferred !== undefined) { best = preferred; }
+            // A target-specific outage is not proof that a healthy incumbent failed.
+            // Compare both leaves on the alternate URL before allowing a downgrade.
+            if (url === PRIMARY_PROBE_URL && activeRow !== undefined && !validLatency(activeRow.delay)) {
+              primaryWinner = best;
+              best = null;
+              continue;
+            }
+            if (best === null && primaryWinner !== null && activeRow !== undefined &&
+              !validLatency(activeRow.delay)) { best = primaryWinner; }
+            for (const row of rows) {
+              // A whole cohort timing out during bearer setup says nothing
+              // about one node's reliability. Do not quarantine the entire pool.
+              if (spent !== undefined && best === null) { continue; }
+              if (row.delay === STICKY_PROBE_OFFLINE || (best !== null && row.name === best.name)) { continue; }
+              this.recordMeasuredDelay(row.name, row.delay);
+              this.stickyHealth.recordScreenProbe(row.name, row.delay);
+            }
+            if (best !== null || (rows.length > 0 && rows.every((row: RouteSample): boolean =>
+              row.delay === STICKY_PROBE_OFFLINE))) { break; }
+          }
         }
         if (initial) {
           this.lastBootProbeWallMs += Date.now() - probeStartedAt;
@@ -8820,6 +9031,7 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       this.updateActiveSnapshot(bestName, bestDelay);
       this.rememberedVerifiedNetworkKey = networkKey;
+      if (usedScreenedFastPath) { this.screenedFastGateOpened = true; }
       const frontName: string = this.snapshot.attribution.activeFrontName;
       this.logInfo('auto-select ' + (initial ? 'startup' : 'manual') + ' picked ' +
         bestName + ' (' + bestDelay.toString() + 'ms, ' +
@@ -8832,6 +9044,15 @@ export class ProxyManagerImpl implements IProxyManager {
         initial ? 'boot' : 'manual');
       this.publish(ProxyRuntimeState.RUNNING, true);
       this.persistStickyState(true);
+      // Persist the freshly verified route immediately (durable write) so an
+      // app close/reopen within TTL reuses it as a warm candidate.
+      this.persistValidatedPool();
+      if (usedScreenedFastPath && screenedFillNames.length > 0) {
+        // Gate is open on the independently verified winner; fill the rest of
+        // the lean active pool in the background without delaying that proof.
+        this.startScreenedBackgroundFill(screenedFillNames, screenedFillUrl,
+          generation, epoch, id, networkKey);
+      }
       if (this.mode === ProxyMode.CHAINED) {
         // Attribution is telemetry after the committed route. It cannot extend
         // the route-selection deadline.
@@ -9258,6 +9479,7 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     if (!foreground) {
       this.probeScheduler.cancelBackgroundReserves();
+      this.cancelScreenedBackgroundFill();
       this.foregroundCatchupPending = false;
       this.manualProgress.flush();
       this.clearPostBootPoolReplenish();
@@ -10188,16 +10410,33 @@ export class ProxyManagerImpl implements IProxyManager {
     this.poolRestoreContext = context;
     this.restoredPoolNames.forEach((name: string): void => { this.measuredDelays.delete(name); });
     this.restoredPoolNames.clear();
-    const restored: Map<string, number> = this.validatedPool.restore(nodes, network, mode, topology, Date.now());
-    restored.forEach((delay: number, name: string): void => {
+    this.restoredExactPoolNames.clear();
+    this.restoredCrossNetworkPoolNames.clear();
+    const restored: ValidatedPoolRestoreResult =
+      this.validatedPool.restoreDetailed(nodes, network, mode, topology, Date.now());
+    restored.delays.forEach((delay: number, name: string): void => {
       if (!this.measuredDelays.has(name)) {
         this.measuredDelays.set(name, delay);
         this.restoredPoolNames.add(name);
+        if (restored.exact.has(name)) {
+          this.restoredExactPoolNames.add(name);
+        } else if (restored.crossNetwork.has(name)) {
+          this.restoredCrossNetworkPoolNames.add(name);
+        }
       }
     });
     this.measuredDelaysVersion++;
-    const restoredCount: number = countAliveLoadedNodes(nodes, restored);
-    this.logInfo('pool cache restored candidates=' + restoredCount.toString());
+    let restoredCount: number = 0;
+    if (targetMode === ProxyMode.CHAINED) {
+      restored.delays.forEach((_delay: number, name: string): void => {
+        if (isStrictLandingChainName(name)) { restoredCount++; }
+      });
+    } else {
+      restoredCount = countAliveLoadedNodes(nodes, restored.delays);
+    }
+    this.logInfo('pool cache restored candidates=' + restoredCount.toString() +
+      ' exact=' + restored.exact.size.toString() +
+      ' crossNetwork=' + restored.crossNetwork.size.toString());
   }
 
   private scheduleValidatedPoolSave(): void {
@@ -10378,9 +10617,12 @@ export class ProxyManagerImpl implements IProxyManager {
       this.handoffRetryEpoch = -1;
       this.rearmStickyHeartbeatAfterEpochChange();
       this.cancelNetworkProbes();
+      this.cancelScreenedBackgroundFill();
       this.measuredDelays.clear();
       this.realProbeWallMs.clear();
       this.restoredPoolNames.clear();
+      this.restoredExactPoolNames.clear();
+      this.restoredCrossNetworkPoolNames.clear();
       this.measuredDelaysVersion++;
       if (this.snapshot.activeNode) { this.updateActiveSnapshot(this.snapshot.activeNode, 0); }
       this.resetSilentScreenCycle();

@@ -82,6 +82,168 @@ assert.equal(starts, 1, 'post-frame callback executes only once');
 assert.equal(policy.maskPushToken('fixture-token-abcdefghijklmnop'), '••••mnop');
 assert.equal(policy.maskPushToken('short'), '••••');
 
+// ---------------------------------------------------------------------------
+// Account-scoped notify binding + bound background-push deep-link routing
+// ---------------------------------------------------------------------------
+const config = load(read('entry/src/main/ets/core/constants/AppConfig.ets'), {});
+const models = load(read('entry/src/main/ets/core/notifications/NotificationModels.ets'),
+  { '../constants/AppConfig': config });
+const notifyRuleSource = cloudService.slice(
+  cloudService.indexOf('export const NOTIFY_PAIRED_PROFILE_KEY'),
+  cloudService.indexOf('export class CloudPushService'));
+const notifyRules = load(notifyRuleSource, {}, {
+  CLOUD_SERVICES_ENABLED: true, canIUse: () => true
+});
+const boundPrefs = new Map();
+const BoundHarness = load('export class Harness {\n' + ability.slice(methodStart, methodEnd) + '\n}',
+  {}, {
+    extractStrictMuseHttpsUrl: config.extractStrictMuseHttpsUrl,
+    TAG: 'test', appLogger: { warn() {} },
+    CoreServices: { prefs: { getString: (key, fallback = '') =>
+      boundPrefs.has(key) ? boundPrefs.get(key) : fallback } },
+    NOTIFY_PAIRED_PROFILE_KEY: notifyRules.NOTIFY_PAIRED_PROFILE_KEY,
+    validNotifyPairedProfileId: notifyRules.validNotifyPairedProfileId,
+    serializeNotificationRoute: models.serializeNotificationRoute
+  }).Harness;
+assert.equal(notifyRules.NOTIFY_PAIRED_PROFILE_KEY, 'cloud_push_notify_profile_id');
+assert.equal(notifyRules.validNotifyPairedProfileId('M1'), 'M1');
+assert.equal(notifyRules.validNotifyPairedProfileId(' a_1-B '), 'a_1-B');
+for (const bad of ['', '  ', 'incognito-abc', 'bad/id', 'a'.repeat(129), 'a b']) {
+  assert.equal(notifyRules.validNotifyPairedProfileId(bad), '', 'rejects profile id ' + JSON.stringify(bad));
+}
+const boundAbility = new BoundHarness();
+assert.equal(boundAbility.extractBoundDeepLinkRoute({ uri: 'musearkweb://main' }), '');
+boundPrefs.set(notifyRules.NOTIFY_PAIRED_PROFILE_KEY, 'incognito-temp');
+assert.equal(boundAbility.extractBoundDeepLinkRoute({ uri: 'musearkweb://main' }), '');
+boundPrefs.set(notifyRules.NOTIFY_PAIRED_PROFILE_KEY, 'M1');
+const mainBound = models.parseNotificationRoute(
+  boundAbility.extractBoundDeepLinkRoute({ uri: 'musearkweb://main' }));
+assert.equal(mainBound.profileId, 'M1');
+assert.equal(mainBound.url, 'https://muse.ai/');
+assert.equal(mainBound.mainConversation, true);
+assert.equal(mainBound.action, 'open');
+const threadBound = models.parseNotificationRoute(
+  boundAbility.extractBoundDeepLinkRoute({ uri: 'musearkweb://thread/abc_123-X' }));
+assert.equal(threadBound.profileId, 'M1');
+assert.equal(threadBound.url, 'https://muse.ai/thread/abc_123-X');
+assert.equal(threadBound.mainConversation, false);
+for (const uri of ['musearkweb://main/extra', 'musearkweb://thread/a%2Fb',
+  'musearkweb://thread/abc?x=1', 'musearkweb://push/' + 'a'.repeat(32),
+  'https://muse.ai/thread/abc', 'javascript:alert(1)', undefined]) {
+  assert.equal(boundAbility.extractBoundDeepLinkRoute({ uri }), '', 'not a bound deep link: ' + String(uri));
+}
+const onCreateBody = ability.slice(ability.indexOf('onCreate('), ability.indexOf('onNewWant('));
+assert.match(onCreateBody, /AppStorage\.setOrCreate\(CLOUD_PUSH_NOTIFY_PROFILE_ID, this\.boundNotifyProfileId\(\)\)/);
+assert.ok(onCreateBody.indexOf('preloadForAbility(') >= 0);
+assert.ok(onCreateBody.indexOf('preloadForAbility(') <
+  onCreateBody.indexOf('registerNotificationWant(want'), 'preload precedes bound-profile read');
+const registerBody = ability.slice(ability.indexOf('private registerNotificationWant('),
+  ability.indexOf('private extractNotificationRoute('));
+assert.match(registerBody, /!hasNotificationAction[\s\S]*?extractBoundDeepLinkRoute\(want\)[\s\S]*?queueNotificationRoute\(boundRoute\)/);
+assert.match(ability, /private boundNotifyProfileId\(\): string[\s\S]*?validNotifyPairedProfileId\([\s\S]*?CoreServices\.prefs\.getString\(NOTIFY_PAIRED_PROFILE_KEY, ''\)/);
+
+async function notifyBindingCases() {
+  const prefs = new Map([
+    ['cloud_push_notify_installation', 'b'.repeat(32)]
+  ]);
+  const core = { CoreServices: {
+    prefs: {
+      getString: (key, fallback = '') => prefs.has(key) ? prefs.get(key) : fallback,
+      putStringDurable: async (key, value) => { prefs.set(key, value); }
+    },
+    vault: {
+      decryptString: async value => value.slice('encrypted:'.length),
+      encryptString: async value => 'encrypted:' + value
+    },
+    logger: { warn() {} }
+  } };
+  const serviceModule = load(cloudService, {
+    '@kit.AbilityKit': {},
+    '@kit.ArkTS': { util: { generateRandomUUID: () => 'c'.repeat(32) } },
+    '@kit.NetworkKit': { connection: {}, http: { RequestMethod: { GET: 'GET', POST: 'POST', PUT: 'PUT', DELETE: 'DELETE' } } },
+    'libmihomo.so': {},
+    '../../proxy/core/WebEgressGate': { WebEgressGate: {} },
+    '@kit.NotificationKit': { notificationManager: { isNotificationEnabled: async () => true } },
+    '@kit.PushKit': { pushCommon: {}, pushService: { getToken: async () => 'fixture-token-abcdefghijklmnop' } },
+    '../CoreServices': core,
+    '../constants/AppConfig': config,
+    './NotificationModels': models,
+    './PushTokenStore': { readDevicePushToken: async () => 'fixture-token-abcdefghijklmnop' },
+    './PushPresenceModels': {}
+  }, { canIUse: () => true });
+  const KEY = serviceModule.NOTIFY_PAIRED_PROFILE_KEY;
+  const pairedReply = { registered: true, paired: true, enabled: true, showBody: true };
+  const unpairedReply = { registered: true, paired: false, enabled: true, showBody: true };
+  const make = (reply) => {
+    const service = new serviceModule.CloudPushService();
+    service.isConfigured = () => true;
+    service.requirePermission = async () => {};
+    service.notifyInstallCredential = async () => 'a'.repeat(64);
+    service.currentNotifyToken = async () => 'fixture-token-abcdefghijklmnop';
+    service.requestNotifyPairing = async () => ({
+      code: 'ABCD-EFGH', expiresAt: Math.floor(Date.now() / 1000) + 600
+    });
+    if (typeof reply === 'function') { service.request = reply; }
+    return service;
+  };
+
+  prefs.delete(KEY);
+  const pairing = make();
+  await pairing.createNotifyPairing({}, 'M1');
+  assert.equal(prefs.get(KEY), 'M1', 'pairing persists the bound account');
+  await pairing.createNotifyPairing({}, 'incognito-x');
+  assert.equal(prefs.get(KEY), 'M1', 'incognito pairing cannot steal the binding');
+  await pairing.createNotifyPairing({});
+  assert.equal(prefs.get(KEY), 'M1', 'profile-less pairing keeps the stored binding');
+
+  const viewing = make(async () => pairedReply);
+  const statusM1 = await viewing.refreshNotifyStatus('M1');
+  assert.equal(statusM1.paired, true);
+  assert.equal(statusM1.pairedProfileId, 'M1');
+  const viewM1 = await viewing.view('M1');
+  assert.equal(viewM1.notifyPaired, true);
+  assert.equal(viewM1.notifyPairedProfileId, 'M1');
+  const viewM2 = await viewing.view('M2');
+  assert.equal(viewM2.notifyPaired, false, 'an unbound account never reports paired');
+  assert.equal(viewM2.notifyPairedProfileId, 'M1');
+  const statusM2 = await viewing.refreshNotifyStatus('M2');
+  assert.equal(statusM2.pairedProfileId, 'M1', 'refreshing M2 keeps the bound M1 account');
+  assert.equal(prefs.get(KEY), 'M1');
+
+  prefs.set(KEY, '');
+  const upgraded = make(async () => pairedReply);
+  const adopted = await upgraded.refreshNotifyStatus('M1');
+  assert.equal(adopted.pairedProfileId, 'M1', 'upgrade adopts the active account once');
+  assert.equal(prefs.get(KEY), 'M1');
+
+  prefs.set(KEY, 'M1');
+  const cleared = make(async () => unpairedReply);
+  const confirmedUnpaired = await cleared.refreshNotifyStatus('M1');
+  assert.equal(confirmedUnpaired.paired, false);
+  assert.equal(confirmedUnpaired.pairedProfileId, '');
+  assert.equal(prefs.get(KEY), '', 'confirmed unpaired clears the stored binding');
+
+  prefs.set(KEY, 'M1');
+  const offline = make(async () => { throw new Error('offline'); });
+  const offlineStatus = await offline.refreshNotifyStatus('M1');
+  assert.equal(offlineStatus.paired, false);
+  assert.equal(offlineStatus.pairedProfileId, 'M1', 'offline keeps the stored binding');
+  assert.equal(prefs.get(KEY), 'M1');
+
+  const revoking = make(async () => ({}));
+  prefs.set(KEY, 'M1');
+  await revoking.revokeNotifyDeviceKey();
+  assert.equal(prefs.get(KEY), '', 'revoke clears the stored binding');
+  const noCredential = make();
+  noCredential.notifyInstallCredential = async () => '';
+  prefs.set(KEY, 'M1');
+  await noCredential.revokeNotifyDeviceKey();
+  assert.equal(prefs.get(KEY), '', 'revoke without a credential still clears the binding');
+
+  prefs.set(KEY, 'incognito-x');
+  assert.equal(make().getNotifyPairedProfileId(), '', 'invalid stored ids are ignored');
+}
+
 async function tokenCases() {
   let saved = '', gets = 0, permissionRequests = 0, clipboard = '';
   const storage = new Map();
@@ -127,5 +289,5 @@ async function tokenCases() {
   assert.match(storage.get(rejected.PUSH_TOKEN_STATUS), /获取失败/);
   assert.doesNotMatch(storage.get(rejected.PUSH_TOKEN_STATUS), /provider detail/);
 }
-tokenCases().then(() => console.log('PASS strict routes, post-frame single execution, encrypted token refresh races and permission denial'))
+tokenCases().then(notifyBindingCases).then(() => console.log('PASS strict routes, post-frame single execution, encrypted token refresh races, permission denial and account-bound notify routing'))
   .catch(err => { console.error(err); process.exitCode = 1; });

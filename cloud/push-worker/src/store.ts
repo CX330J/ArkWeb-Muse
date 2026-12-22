@@ -4,6 +4,9 @@ export const PAIRING_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const PAIRING_ATTEMPT_WINDOW = 60;
 export const PAIRING_ATTEMPT_LIMIT = 60;
 export const NOTIFY_TTL = 600;
+export const NOTIFY_DAILY_LIMIT = 100;
+export const NOTIFY_HOURLY_LIMIT = 30;
+export const NOTIFY_MINUTE_LIMIT = 5;
 export const NOTIFY_LOG_RETENTION = 7 * 86400;
 export const GENERIC_BODY = '你有一条新的 Muse 通知。';
 
@@ -36,8 +39,10 @@ interface PairingAttemptRow extends D1Record {
 
 interface CountRow extends D1Record {
   daily: number | null;
+  hourly: number | null;
   minute: number | null;
   daily_oldest: number | null;
+  hourly_oldest: number | null;
   minute_oldest: number | null;
 }
 
@@ -411,6 +416,7 @@ export class NotifyStore {
     now: number,
     dailyLimit: number,
     minuteLimit: number,
+    hourlyLimit: number = NOTIFY_HOURLY_LIMIT,
   ): Promise<{
     status: 'ok' | 'invalid_credential' | 'notifications_disabled' | 'device_token_invalid';
     job?: NotificationJob;
@@ -450,23 +456,45 @@ export class NotifyStore {
     const counts = await this.db.prepare(
       `SELECT
          SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END) AS daily,
+         SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END) AS hourly,
          SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END) AS minute,
          MIN(CASE WHEN created_at > ? THEN created_at END) AS daily_oldest,
+         MIN(CASE WHEN created_at > ? THEN created_at END) AS hourly_oldest,
          MIN(CASE WHEN created_at > ? THEN created_at END) AS minute_oldest
        FROM notify_log WHERE installation_id = ?`,
-    ).bind(now - 86400, now - 60, now - 86400, now - 60, key.installation_id).first<CountRow>();
+    ).bind(
+      now - 86400,
+      now - 3600,
+      now - 60,
+      now - 86400,
+      now - 3600,
+      now - 60,
+      key.installation_id,
+    ).first<CountRow>();
     const daily = counts?.daily ?? 0;
+    const hourly = counts?.hourly ?? 0;
     const minute = counts?.minute ?? 0;
     const dailyReset = daily >= dailyLimit
       ? Math.max(1, (counts?.daily_oldest ?? now) + 86400 - now)
       : 0;
+    const hourlyReset = hourly >= hourlyLimit
+      ? Math.max(1, (counts?.hourly_oldest ?? now) + 3600 - now)
+      : 0;
     const minuteReset = minute >= minuteLimit
       ? Math.max(1, (counts?.minute_oldest ?? now) + 60 - now)
       : 0;
-    if (dailyReset || minuteReset) {
-      return dailyReset >= minuteReset
-        ? { status: 'rate_limited', limit: dailyLimit, retryAfterSeconds: dailyReset }
-        : { status: 'rate_limited', limit: minuteLimit, retryAfterSeconds: minuteReset };
+    let retryAfterSeconds = dailyReset;
+    let limitedBy = dailyLimit;
+    if (hourlyReset > retryAfterSeconds) {
+      retryAfterSeconds = hourlyReset;
+      limitedBy = hourlyLimit;
+    }
+    if (minuteReset > retryAfterSeconds) {
+      retryAfterSeconds = minuteReset;
+      limitedBy = minuteLimit;
+    }
+    if (retryAfterSeconds > 0) {
+      return { status: 'rate_limited', limit: limitedBy, retryAfterSeconds };
     }
     const deliveryId = randomHex(16);
     const safeBody = device.show_body === 1 ? body : GENERIC_BODY;

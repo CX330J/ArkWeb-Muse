@@ -15,6 +15,7 @@
  * explicit `无痕` text badge (never color-only).
  */
 import { MobileUsFingerprint, MuseAccountProfile, SecChBrandVersion } from '../../contracts/ProfileContracts';
+import { CLOUD_PUSH_NOTIFY_PROFILE_ID } from '../../core/constants/StorageKeys';
 import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
   Palette,
@@ -107,6 +108,8 @@ export struct AccountCard {
   @Prop isActive: boolean = false;
   /** Current color mode. */
   @Prop isDark: boolean = false;
+  /** Profile bound to this device's notify pairing ('' when unbound). */
+  @StorageLink(CLOUD_PUSH_NOTIFY_PROFILE_ID) private pairedProfileId: string = '';
 
   /** Tapping the card body switches to this account. */
   onCardTapped: () => void = (): void => {
@@ -257,6 +260,21 @@ export struct AccountCard {
       })
       .accessibilityText('账号 ' + this.displayName() + (this.isActive ? '，当前使用中' : '') +
         '，点击切换到该账号')
+
+      if (!this.isIncognitoProfile() && this.pairedProfileId.length > 0 &&
+        this.pairedProfileId === this.profile.id) {
+        Text('推送')
+          .fontSize(BADGE)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.palette().accent)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .backgroundColor(this.palette().bgElevated)
+          .margin({ left: SPACE_SM })
+          .accessibilityText('此账号已绑定后台推送')
+      }
 
       // Keep the quick menu separate from account selection.
       // The visual stays compact; the effective hit target is 44vp.

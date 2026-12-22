@@ -105,12 +105,13 @@ def response(status, data):
 
 class PushApi:
     def __init__(self, store, push, *, account_event_secret=None,
-                 notify_daily_limit=60, notify_minute_limit=5, pairing_ttl=600, clock=time.time):
+                 notify_daily_limit=100, notify_hourly_limit=30, notify_minute_limit=5, pairing_ttl=600, clock=time.time):
         self.store = store
         self.push = push
         self.notify = NotifyStore(store)
         self.account_event_secret = account_event_secret
         self.notify_daily_limit = notify_daily_limit
+        self.notify_hourly_limit = notify_hourly_limit
         self.notify_minute_limit = notify_minute_limit
         self.pairing_ttl = pairing_ttl
         self.clock = clock
@@ -389,6 +390,7 @@ class PushApi:
             raise BadRequest(400, "notification_too_large")
         outcome, delivery_id = self.notify.enqueue(
             credential, title, body, thread_id, now, self.notify_daily_limit, self.notify_minute_limit,
+            self.notify_hourly_limit,
         )
         if outcome == "invalid_credential":
             raise BadRequest(401, outcome)
@@ -471,13 +473,13 @@ class PushApi:
         if method == "tools/list":
             return self.mcp_result(request_id, {"tools": [{
                 "name": "notify",
-                "description": "向已连接的 ArkWeb 手机发送一条通知。",
+                "description": "向已连接的 ArkWeb 手机发送一条通知。主对话 https://muse.ai/ 点击通知跳转 musearkweb://main：调用 notify 时省略 threadId 或传空字符串 \"\"；严禁填写 \"main\"、\"home\"、\"default\"、\"index\" 或任何编造 ID，否则会错误跳转到不存在的 /thread/main。次聊天/子对话 https://muse.ai/thread/<id> 点击通知跳转 musearkweb://thread/<id>：从当前次聊天链接路径 /thread/<id> 或会话上下文提取真实纯对话 ID 填入 threadId，仅允许 [A-Za-z0-9_-]，长度 1–128；不要带完整 URL、斜杠、查询参数或 # 片段。每次发通知（包括本次测试通知）都按当前所在会话实时绑定 threadId：主对话省略/留空，次聊天填真实 ID；无法确认真实次聊天 ID 时留空回退到主对话，绝不猜测或伪造。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "title": {"type": "string", "maxLength": 100},
                         "body": {"type": "string", "maxLength": 1000},
-                        "threadId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+                        "threadId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$", "description": "主对话 https://muse.ai/ 点击通知跳转 musearkweb://main：调用 notify 时省略 threadId 或传空字符串 \"\"；严禁填写 \"main\"、\"home\"、\"default\"、\"index\" 或任何编造 ID，否则会错误跳转到不存在的 /thread/main。次聊天/子对话 https://muse.ai/thread/<id> 点击通知跳转 musearkweb://thread/<id>：从当前次聊天链接路径 /thread/<id> 或会话上下文提取真实纯对话 ID 填入 threadId，仅允许 [A-Za-z0-9_-]，长度 1–128；不要带完整 URL、斜杠、查询参数或 # 片段。每次发通知（包括本次测试通知）都按当前所在会话实时绑定 threadId：主对话省略/留空，次聊天填真实 ID；无法确认真实次聊天 ID 时留空回退到主对话，绝不猜测或伪造。"},
                     },
                     "required": ["title", "body"],
                     "additionalProperties": False,
@@ -624,7 +626,8 @@ def api():
         if len(secret) < 32 or not huawei().category:
             raise ValueError("account events require a trusted signer and an approved category")
     return PushApi(store, huawei(), account_event_secret=secret,
-                   notify_daily_limit=int(os.getenv("NOTIFY_DAILY_LIMIT", "60")),
+                   notify_daily_limit=int(os.getenv("NOTIFY_DAILY_LIMIT", "100")),
+                   notify_hourly_limit=int(os.getenv("NOTIFY_HOURLY_LIMIT", "30")),
                    notify_minute_limit=int(os.getenv("NOTIFY_MINUTE_LIMIT", "5")),
                    pairing_ttl=int(os.getenv("PAIRING_CODE_TTL_SECONDS", "600")))
 

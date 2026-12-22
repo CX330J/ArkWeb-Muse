@@ -146,8 +146,8 @@ process.on('beforeExit', () => {
     assert.equal(f.writes.length, 1);
     assert.equal(f.proofs.length, 1);
     assert.equal(f.proofs[0].timeout, 8500);
-    if (initial) assert.ok(f.requests.some(row => row.timeout === 5000), 'initial chained boot gates on transit first');
-    assert.ok(f.requests.filter(row => row.timeout !== 5000).every(row => row.timeout === 8500));
+    assert.ok(f.requests.every(row => row.timeout === 8500),
+      'chained startup probes full chains directly without a transit sweep');
   }
   console.log('PASS chained startup and manual selection complete a 6.1 s comparison plus independent 6.1 s proof');
   {
@@ -162,7 +162,7 @@ process.on('beforeExit', () => {
     assert.equal(await complete(f.m.runAutoSelectInternal(true, f.m.lifecycleGeneration)), true);
     assert.equal(now - started, 2150, 'first live sample, 50 ms collection and independent website proof');
     assert.deepEqual(f.writes, [f.names[0]]);
-    assert.equal(f.requests.length, 8, 'four transit gates plus four chain probes');
+    assert.equal(f.requests.length, 4, 'only the screened first wave of chain probes is started');
     assert.equal(f.proofs.length, 1);
     assert.equal(f.active(), 0);
   }

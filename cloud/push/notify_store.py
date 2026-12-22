@@ -244,7 +244,7 @@ class NotifyStore:
             )
         return True
 
-    def enqueue(self, device_key, title, body, thread_id, now, daily_limit, minute_limit):
+    def enqueue(self, device_key, title, body, thread_id, now, daily_limit, minute_limit, hourly_limit=30):
         key_hash = digest(device_key)
         with self.store.transaction() as db:
             key = db.execute(
@@ -272,11 +272,13 @@ class NotifyStore:
             counts = db.execute(
                 """SELECT
                      SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END) AS daily,
+                     SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END) AS hourly,
                      SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END) AS minute
                    FROM notify_log WHERE installation_id = ?""",
-                (now - 86400, now - 60, installation),
+                (now - 86400, now - 3600, now - 60, installation),
             ).fetchone()
-            if (counts["daily"] or 0) >= daily_limit or (counts["minute"] or 0) >= minute_limit:
+            if ((counts["daily"] or 0) >= daily_limit or (counts["hourly"] or 0) >= hourly_limit
+                    or (counts["minute"] or 0) >= minute_limit):
                 return "rate_limited", None
             delivery_id = secrets.token_hex(16)
             safe_body = body if device["show_body"] else GENERIC_BODY

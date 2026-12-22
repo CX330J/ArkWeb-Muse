@@ -385,7 +385,7 @@ export struct ProxyTabView {
   @Prop networkEnv: UiNetworkEnv = defaultNetworkEnv();
   /**
    * Live chained-pool membership, passed straight to NodeExplorerView so the
-   * node list can badge the ~60 nodes that are in the live chained pool.
+   * header summary can report available/total pool counts.
    * Optional (empty default) — existing hosts compile unchanged.
    */
   @Prop chainedEligibleNames: Array<string> = [];

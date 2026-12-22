@@ -1,6 +1,14 @@
 import { ProxyNode } from '../../contracts/ProxyContracts';
 
 export const VALIDATED_POOL_TTL_MS: number = 24 * 60 * 60 * 1000;
+/**
+ * Cross-network warm-start TTL. Exact-network samples remain valid for the
+ * full day, but a recently verified route from Wi-Fi can still seed the first
+ * fresh probes after a switch to cellular. These samples are ordering hints
+ * only: the manager re-probes every candidate before using it.
+ */
+export const VALIDATED_POOL_CROSS_NETWORK_TTL_MS: number = 45 * 60 * 1000;
+const MIN_EXACT_NETWORK_CANDIDATES: number = 4;
 const MAX_SAMPLES: number = 256;
 /** In-memory latency-sample retention after a memory-pressure trim. */
 export const VALIDATED_POOL_MEMORY_SAMPLE_CAP: number = 64;
@@ -40,6 +48,14 @@ interface PoolEnvelope {
   version: number;
   members: Array<string>;
   samples: Array<PoolSample>;
+}
+
+/** Restored ordering hints, tagged so the caller can verify exact-network
+ * candidates before recent cross-network fallbacks. */
+export interface ValidatedPoolRestoreResult {
+  delays: Map<string, number>;
+  exact: Set<string>;
+  crossNetwork: Set<string>;
 }
 
 /** Hash configuration, including credentials, without persisting their values. */
@@ -183,38 +199,107 @@ export class ValidatedPoolCache {
     return delays;
   }
 
-  restore(nodes: Array<ProxyNode>, network: string, mode: string, topology: string,
-    nowMs: number): Map<string, number> {
+  private restoredRouteKeys(sample: PoolSample, node: ProxyNode, mode: string): Array<string> {
+    const keys: Array<string> = [];
+    // Legacy chained entries sometimes contained a plain 1-hop mirror.
+    if (mode === 'chained' && sample.route === sample.nodeName) { return keys; }
+    // A renamed front may change the structured route label too. Keep its
+    // ranking score, but never revive the old structured route by substring.
+    if (mode === 'chained') {
+      // A chained score belongs to its full route. Never restore a plain
+      // node alias from a chained sample, including legacy renamed entries.
+      if (node.name === sample.nodeName && sample.route !== sample.nodeName &&
+        sample.route !== node.name) {
+        keys.push(sample.route);
+      }
+    } else if (sample.route === sample.nodeName) {
+      keys.push(node.name);
+    } else if (node.name === sample.nodeName) {
+      keys.push(sample.route);
+      keys.push(node.name);
+    }
+    return keys;
+  }
+
+  private orderRestoredKeys(delays: Map<string, number>, testedAt: Map<string, number>): Array<string> {
+    const keys: Array<string> = [];
+    delays.forEach((_delay: number, key: string): void => { keys.push(key); });
+    keys.sort((left: string, right: string): number => {
+      const leftDelay: number = delays.get(left) ?? Number.MAX_SAFE_INTEGER;
+      const rightDelay: number = delays.get(right) ?? Number.MAX_SAFE_INTEGER;
+      if (leftDelay !== rightDelay) { return leftDelay - rightDelay; }
+      const leftAt: number = testedAt.get(left) ?? 0;
+      const rightAt: number = testedAt.get(right) ?? 0;
+      if (leftAt !== rightAt) { return rightAt - leftAt; }
+      return left < right ? -1 : (left > right ? 1 : 0);
+    });
+    return keys;
+  }
+
+  /** Restore exact-network hints first. When those are sparse, append recent
+   * valid cross-network hints within the shorter warm-start TTL. */
+  restoreDetailed(nodes: Array<ProxyNode>, network: string, mode: string, topology: string,
+    nowMs: number): ValidatedPoolRestoreResult {
     const identities: Map<string, ProxyNode> = new Map<string, ProxyNode>();
     for (const node of nodes) { identities.set(poolNodeIdentity(node), node); }
     // Removed, disabled and changed nodes cannot survive in the saved pool.
     this.samples = this.samples.filter((sample: PoolSample): boolean => identities.has(sample.identity));
-    const delays: Map<string, number> = new Map<string, number>();
+    const exactDelays: Map<string, number> = new Map<string, number>();
+    const exactTestedAt: Map<string, number> = new Map<string, number>();
     for (const sample of this.samples) {
+      if (sample.network !== network || sample.mode !== mode || sample.topology !== topology) { continue; }
       const age: number = nowMs - sample.testedAt;
-      if (age < 0 || age >= VALIDATED_POOL_TTL_MS || sample.network !== network ||
-        sample.mode !== mode || sample.topology !== topology) { continue; }
+      if (age < 0 || age >= VALIDATED_POOL_TTL_MS) { continue; }
       const node: ProxyNode | undefined = identities.get(sample.identity);
       if (node === undefined) { continue; }
-      // Legacy chained entries sometimes contained a plain 1-hop mirror.
-      if (mode === 'chained' && sample.route === sample.nodeName) { continue; }
-      // A renamed front may change the structured route label too. Keep its
-      // ranking score, but never revive the old structured route by substring.
-      if (mode === 'chained') {
-        // A chained score belongs to its full route. Never restore a plain
-        // node alias from a chained sample, including legacy renamed entries.
-        if (node.name === sample.nodeName && sample.route !== sample.nodeName &&
-          sample.route !== node.name) {
-          delays.set(sample.route, sample.delayMs);
+      const keys: Array<string> = this.restoredRouteKeys(sample, node, mode);
+      for (const key of keys) {
+        const previousAt: number | undefined = exactTestedAt.get(key);
+        if (previousAt === undefined || sample.testedAt >= previousAt) {
+          exactTestedAt.set(key, sample.testedAt);
+          exactDelays.set(key, sample.delayMs);
         }
-      } else if (sample.route === sample.nodeName) {
-        delays.set(node.name, sample.delayMs);
-      } else if (node.name === sample.nodeName) {
-        delays.set(sample.route, sample.delayMs);
-        delays.set(node.name, sample.delayMs);
       }
     }
+    const crossDelays: Map<string, number> = new Map<string, number>();
+    const crossTestedAt: Map<string, number> = new Map<string, number>();
+    if (exactDelays.size < MIN_EXACT_NETWORK_CANDIDATES) {
+      for (const sample of this.samples) {
+        if (sample.network === network || sample.mode !== mode || sample.topology !== topology) { continue; }
+        const age: number = nowMs - sample.testedAt;
+        if (age < 0 || age >= VALIDATED_POOL_CROSS_NETWORK_TTL_MS) { continue; }
+        const node: ProxyNode | undefined = identities.get(sample.identity);
+        if (node === undefined) { continue; }
+        const keys: Array<string> = this.restoredRouteKeys(sample, node, mode);
+        for (const key of keys) {
+          if (exactDelays.has(key)) { continue; }
+          const previousAt: number | undefined = crossTestedAt.get(key);
+          if (previousAt === undefined || sample.testedAt >= previousAt) {
+            crossTestedAt.set(key, sample.testedAt);
+            crossDelays.set(key, sample.delayMs);
+          }
+        }
+      }
+    }
+    const delays: Map<string, number> = new Map<string, number>();
+    const exact: Set<string> = new Set<string>();
+    const crossNetwork: Set<string> = new Set<string>();
+    for (const key of this.orderRestoredKeys(exactDelays, exactTestedAt)) {
+      delays.set(key, exactDelays.get(key)!);
+      exact.add(key);
+    }
+    for (const key of this.orderRestoredKeys(crossDelays, crossTestedAt)) {
+      if (delays.has(key)) { continue; }
+      delays.set(key, crossDelays.get(key)!);
+      crossNetwork.add(key);
+    }
     this.members = this.members.filter((name: string): boolean => delays.has(name));
-    return delays;
+    const result: ValidatedPoolRestoreResult = { delays: delays, exact: exact, crossNetwork: crossNetwork };
+    return result;
+  }
+
+  restore(nodes: Array<ProxyNode>, network: string, mode: string, topology: string,
+    nowMs: number): Map<string, number> {
+    return this.restoreDetailed(nodes, network, mode, topology, nowMs).delays;
   }
 }

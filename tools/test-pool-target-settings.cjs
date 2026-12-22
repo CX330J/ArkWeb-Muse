@@ -232,11 +232,12 @@ async function test(name, body) {
       compilerOptions: {target:ts.ScriptTarget.ES2021}
     }).outputText)();
     const rows=[{name:'a',delayMs:160},{name:'b',delayMs:0},{name:'c',delayMs:50},{name:'d',delayMs:NaN}];
-    assert.equal(summary(rows,['a','a','b'],true),'池内 2 · 可用 1');
+    assert.equal(summary(rows,['a','a','b'],true),'可用 1 · 全部 2');
     assert.equal(summary(rows,[],true),'已测可用 2');
     assert.equal(summary(rows,[],false),'已测可用 2');
     assert.equal(summary([],[],true),'暂无可用测速结果');
-    assert.doesNotMatch(code, /'池内 ' \+ this\.chainedEligibleNames\.length/);
+    assert.doesNotMatch(code, /池内|池外/);
+    assert.doesNotMatch(code, /visual\.showPoolBadges|visual\.eligible/);
   });
 
   function makeStandby() {

@@ -181,7 +181,10 @@ async function test(repository, name, body) {
       assert.notEqual(manager.snapshot.verifiedExitReady, true);
       manager.getCurrentNetwork = () => ({ networkKey: 'cellular' });
       await manager.getAutomationConfig();
-      assert.equal(manager.getMeasuredDelays().has('original'), false);
+      assert.equal(manager.getMeasuredDelays().get('original'), 82,
+        'recent Wi-Fi chain sample restores as a cellular warm fallback');
+      assert.equal(manager.restoredCrossNetworkPoolNames.size, 1);
+      assert.equal(manager.restoredExactPoolNames.size, 0);
     });
 
     await test(repository, 'fresh chain failure replaces restored plain-row mirror', () => {

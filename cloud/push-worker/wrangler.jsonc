@@ -17,7 +17,8 @@
   ],
   "vars": {
     "PAIRING_CODE_TTL_SECONDS": "600",
-    "NOTIFY_DAILY_LIMIT": "60",
+    "NOTIFY_DAILY_LIMIT": "100",
+    "NOTIFY_HOURLY_LIMIT": "30",
     "NOTIFY_MINUTE_LIMIT": "5"
   }
 }

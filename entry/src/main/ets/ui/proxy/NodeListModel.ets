@@ -343,18 +343,16 @@ export function compareNodeNames(a: string, b: string): number {
  * Deliberately EXCLUDES the active country pill and 仅看可用 filter: those are
  * global render inputs, not row identity, so folding them in tore down and
  * rebuilt every surviving row on each filter tap. Everything that changes a
- * row's VISUALS is included — name, delay, alive, active, pinging, purity
- * score and the chained-pool mark (`-` hidden, `e` 链式池, `o` 池外) — so a
- * pool rebuild still repaints badges accurately.
+ * row's VISUALS is included — name, delay, alive, active, pinging and purity
+ * score — so in-place updates repaint the affected rows only.
  */
 export function buildNodeRowKey(nodeName: string, delayMs: number, alive: boolean,
-  isActive: boolean, isPinging: boolean, purityScore: number, poolMark: string): string {
+  isActive: boolean, isPinging: boolean, purityScore: number): string {
   return nodeName + '_' + delayMs.toString()
     + '_' + (alive ? '1' : '0')
     + '_' + (isActive ? 'a' : 'i')
     + '_' + (isPinging ? 'p' : 'i')
-    + '_' + purityScore.toString()
-    + '_' + poolMark;
+    + '_' + purityScore.toString();
 }
 
 /**
@@ -372,9 +370,9 @@ export function nodeBadgePrefix(nodeName: string): string {
 
 /**
  * Precomputed presentation values for one node row. The row `@Builder` used
- * to re-run the active matcher, purity lookup, pool membership scan, badge
- * derivation and text formatting several times per row; computing them once
- * here keeps every ArkUI rebuild allocation/recomputation bounded.
+ * to re-run the active matcher, purity lookup, badge derivation and text
+ * formatting several times per row; computing them once here keeps every
+ * ArkUI rebuild allocation/recomputation bounded.
  */
 export interface NodeRowVisual {
   badge: NodeRegionBadge;
@@ -384,14 +382,11 @@ export interface NodeRowVisual {
   delayText: string;
   active: boolean;
   purity: number;
-  poolMark: string;
-  showPoolBadges: boolean;
-  eligible: boolean;
 }
 
 /** Builds the immutable per-row visual snapshot consumed by `nodeRow`. */
 export function buildNodeRowVisual(node: ProxyNode, active: boolean, purityScore: number,
-  poolMark: string, badge: NodeRegionBadge): NodeRowVisual {
+  badge: NodeRegionBadge): NodeRowVisual {
   const visual: NodeRowVisual = {
     badge: badge,
     flagPrefix: nodeBadgePrefix(node.name),
@@ -400,10 +395,7 @@ export function buildNodeRowVisual(node: ProxyNode, active: boolean, purityScore
       node.ispTag === undefined ? '' : node.ispTag, node.isNativeTag),
     delayText: formatDelayText(node.delayMs),
     active: active,
-    purity: purityScore,
-    poolMark: poolMark,
-    showPoolBadges: poolMark !== '-',
-    eligible: poolMark === 'e'
+    purity: purityScore
   };
   return visual;
 }
@@ -413,8 +405,8 @@ export function buildNodeRowVisual(node: ProxyNode, active: boolean, purityScore
  * pure so the explorer and unit tests share the exact same derivation.
  */
 export function buildNodeRowVisualFor(node: ProxyNode, active: boolean, purityScore: number,
-  poolMark: string, regionCode: string): NodeRowVisual {
-  return buildNodeRowVisual(node, active, purityScore, poolMark,
+  regionCode: string): NodeRowVisual {
+  return buildNodeRowVisual(node, active, purityScore,
     nodeRegionBadge(regionCode, node.name));
 }
 

@@ -323,5 +323,21 @@ const clearCache = () => true;
     }
   });
 
+  await test('session preference persistence cannot hold the remounted navigation gate closed', () => {
+    const coordinator = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8');
+    for (const [name, marker] of [
+      ['async switchProfile(', 'await this.persistLastSessionIncognito(false);'],
+      ['async openIncognitoSession(', 'await this.persistLastSessionIncognito(true);']
+    ]) {
+      const start = coordinator.indexOf(name);
+      const end = coordinator.indexOf('\n  async ', start + name.length);
+      const body = coordinator.slice(start, end);
+      assert.ok(start >= 0, name + ' exists');
+      assert.ok(body.indexOf(marker) >= 0, name + ' persists the session mode');
+      assert.ok(body.indexOf(marker) < body.indexOf('this.remountWebHost();'),
+        name + ' finishes asynchronous preference I/O before mounting the new page');
+    }
+  });
+
   console.log('Account-switch fail-closed:', count, 'groups passed.');
 })().catch(error => { console.error(error && error.stack || error); process.exitCode = 1; });

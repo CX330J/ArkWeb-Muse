@@ -28,7 +28,11 @@ import { CoreServices } from '../core/CoreServices';
 import { AppCoordinator } from '../app/AppCoordinator';
 import { appLogger } from '../core/logging/SafeLogger';
 import { extractStrictMuseHttpsUrl } from '../core/constants/AppConfig';
-import { getCloudPushDeliveryId } from '../core/notifications/CloudPushService';
+import {
+  getCloudPushDeliveryId,
+  NOTIFY_PAIRED_PROFILE_KEY,
+  validNotifyPairedProfileId
+} from '../core/notifications/CloudPushService';
 import {
   INSET_TOP_VP,
   INSET_BOTTOM_VP,
@@ -38,7 +42,8 @@ import {
   IS_DARK_MODE,
   DEEP_LINK_URL,
   STAGE_STARTED_AT_MS,
-  US_LOCALE_FORCE_ENABLED
+  US_LOCALE_FORCE_ENABLED,
+  CLOUD_PUSH_NOTIFY_PROFILE_ID
 } from '../core/constants/StorageKeys';
 import {
   APP_FOREGROUND_KEY,
@@ -227,15 +232,6 @@ export default class EntryAbility extends UIAbility {
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     emitter.on<string>(WEB_THEME_EVENT, this.onWebThemeReport);
-    const hasNotification: boolean = this.registerNotificationWant(want, true);
-    if (canIUse('SystemCapability.Push.PushService')) {
-      try {
-        pushService.on('tokenUpdate', this, this.onPushTokenChanged);
-        this.pushTokenSubscribed = true;
-      } catch (err) {
-        appLogger.warn(TAG, 'Push Kit token callback unavailable');
-      }
-    }
     // Iter 42B: bootstrap the PROCESS-SHARED AppCoordinator HERE, before
     // onWindowStageCreate() even runs. CoreServices (prefs + HUKS vault),
     // ProfileRepository.init(), settings, the core load and the startup proxy
@@ -244,10 +240,29 @@ export default class EntryAbility extends UIAbility {
     // of stageToInit on the live emulator). init() is single-flight, so the
     // page joins the same promise; the AbilityStage timestamp keeps the
     // startup timeline anchored to the real process start.
+    // Run BEFORE registerNotificationWant(): the bound background-push
+    // account is read from preferences synchronously and a bound deep link
+    // must queue onto the shared coordinator, never a throwaway instance.
     try {
       AppCoordinator.preloadForAbility(this.context, this.resolveLaunchAnchorMs());
     } catch (err) {
       appLogger.errorObject(TAG, 'coordinator preload exception', err as Object);
+    }
+    // Restore the bound background-push account before the account list
+    // renders so only that card shows the 「推送」 badge right after launch.
+    try {
+      AppStorage.setOrCreate(CLOUD_PUSH_NOTIFY_PROFILE_ID, this.boundNotifyProfileId());
+    } catch (err) {
+      // Non-UI harness: AppStorage is unavailable.
+    }
+    const hasNotification: boolean = this.registerNotificationWant(want, true);
+    if (canIUse('SystemCapability.Push.PushService')) {
+      try {
+        pushService.on('tokenUpdate', this, this.onPushTokenChanged);
+        this.pushTokenSubscribed = true;
+      } catch (err) {
+        appLogger.warn(TAG, 'Push Kit token callback unavailable');
+      }
     }
 
     // ArkWeb engine warm-up is owned EXCLUSIVELY by MyAbilityStage.onCreate
@@ -681,6 +696,47 @@ export default class EntryAbility extends UIAbility {
     return canonicalUrl;
   }
 
+  /** Account locally bound to this device's background-push notify pairing. */
+  private boundNotifyProfileId(): string {
+    try {
+      return validNotifyPairedProfileId(
+        CoreServices.prefs.getString(NOTIFY_PAIRED_PROFILE_KEY, ''));
+    } catch (err) {
+      return '';
+    }
+  }
+
+  /**
+   * Routes an allowed `musearkweb://main` / `musearkweb://thread/<id>` deep
+   * link to the account bound to background push, so a tap arriving while a
+   * different account is active switches accounts BEFORE loading the target.
+   * Returns '' for every other Want or when no bound account exists; the
+   * legacy DEEP_LINK_URL flow then applies unchanged.
+   */
+  private extractBoundDeepLinkRoute(want: Want): string {
+    const uri: string | undefined = want.uri;
+    if (uri === undefined || !uri.startsWith('musearkweb://')) {
+      return '';
+    }
+    const url: string = this.extractAllowedDeepLink(want);
+    if (url.length === 0) {
+      return '';
+    }
+    const boundProfileId: string = this.boundNotifyProfileId();
+    if (boundProfileId.length === 0) {
+      return '';
+    }
+    const route: NotificationRoute = {
+      profileId: boundProfileId,
+      sessionId: '',
+      mainConversation: url === 'https://muse.ai/',
+      url: url,
+      notificationId: 0,
+      action: 'open'
+    };
+    return serializeNotificationRoute(route);
+  }
+
   private startPushTokenInitialization(): void {
     if (!shouldStartPushTokenRequest(canIUse('SystemCapability.Push.PushService'), this.contentLoaded,
       this.pushTokenRequestInFlight) || this.pushTokenRequestStarted) {
@@ -711,6 +767,13 @@ export default class EntryAbility extends UIAbility {
     const parameters: Record<string, Object> | undefined = want.parameters;
     const hasNotificationAction: boolean = parameters !== undefined && parameters !== null &&
       parameters['muse.action'] !== undefined;
+    if (!hasNotificationAction) {
+      const boundRoute: string = this.extractBoundDeepLinkRoute(want);
+      if (boundRoute.length > 0) {
+        AppCoordinator.acquireShared().queueNotificationRoute(boundRoute);
+        return true;
+      }
+    }
     const route: string = this.extractNotificationRoute(want);
     if (route.length === 0) {
       // A malformed notification Want is consumed and dropped. Letting it fall

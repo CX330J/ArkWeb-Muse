@@ -1,4 +1,5 @@
 import { AppCoordinator } from '../../app/AppCoordinator';
+import { CLOUD_PUSH_NOTIFY_PROFILE_ID } from '../../core/constants/StorageKeys';
 import { CloudPushView, emptyCloudPushView } from '../../core/notifications/CloudPushService';
 import { copyPushPayload } from '../../core/notifications/PushTokenStore';
 import {
@@ -29,6 +30,7 @@ export struct CloudPushPanel {
   @State private busy: boolean = false;
   @State private notifyPrompt: string = '';
   @State private notifyExpiresAt: number = 0;
+  @StorageLink(CLOUD_PUSH_NOTIFY_PROFILE_ID) private notifyPairedProfileIdForAccounts: string = '';
   private disposed: boolean = true;
   private reloadToken: number = 0;
   private lifecycleEpoch: number = 0;
@@ -128,7 +130,7 @@ export struct CloudPushPanel {
     this.requestPairing(profile, epoch).catch((): void => {});
   }
 
-  private async reload(): Promise<void> {
+  private async reload(preserveActionStatus: boolean = false): Promise<void> {
     if (this.disposed) { return; }
     const profile: string = this.profileId;
     const token: number = ++this.reloadToken;
@@ -146,8 +148,9 @@ export struct CloudPushPanel {
         profileCache.set(profile, state);
       }
       this.viewState = state;
+      this.notifyPairedProfileIdForAccounts = state.notifyPairedProfileId;
       this.statusLoaded = true;
-      this.status = '';
+      if (!preserveActionStatus) { this.status = ''; }
       if (state.notifyPaired) {
         this.clearPairingPrompt(profile);
         this.prefetchPairing(profile, this.lifecycleEpoch);
@@ -168,7 +171,7 @@ export struct CloudPushPanel {
   }
 
   private async run(action: () => Promise<void>, message: string, error: string,
-    refresh: boolean = true): Promise<void> {
+    refresh: boolean = true, preserveStatusOnRefresh: boolean = false): Promise<void> {
     if (this.busy || this.disposed) { return; }
     const epoch: number = this.lifecycleEpoch;
     this.reloadToken++;
@@ -183,7 +186,7 @@ export struct CloudPushPanel {
     if (!this.isCurrentProfile(epoch)) { return; }
     this.status = result;
     this.busy = false;
-    if (refresh) { this.reload(); }
+    if (refresh) { this.reload(preserveStatusOnRefresh); }
   }
 
   private notifyPromptValid(): boolean {
@@ -215,6 +218,20 @@ export struct CloudPushPanel {
     }, '已复制，粘贴给 Muse 即可', '生成失败，请检查通知权限和网关连接', false);
   }
 
+  private unbindNotifyDevice(): void {
+    const profile: string = this.profileId;
+    const coordinator: AppCoordinator | null = this.coordinator;
+    this.lifecycleEpoch++;
+    this.pairingFlight = null;
+    this.pairingFlightProfile = '';
+    this.run(async (): Promise<void> => {
+      if (coordinator === null) { throw new Error('后台推送暂不可用'); }
+      await coordinator.revokeCloudNotifyDeviceKey(profile);
+      this.clearPairingPrompt(profile);
+      this.notifyPairedProfileIdForAccounts = '';
+    }, '已解除绑定', '解绑未确认，请联网后重试', true, true);
+  }
+
   private palette(): Palette { return getPalette(this.isDark); }
 
   build() {
@@ -234,18 +251,33 @@ export struct CloudPushPanel {
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
 
-      Button(this.busy ? '生成中…' : (this.viewState.notifyPaired ? '重新绑定' : '复制给 Muse'),
-        { type: ButtonType.Normal })
-        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-        .fontSize(BUTTON_COMPACT)
-        .fontWeight(WEIGHT_MEDIUM)
-        .height(BUTTON_COMPACT_HEIGHT)
-        .borderRadius(BUTTON_COMPACT_RADIUS)
-        .padding(COMPACT_INSETS)
-        .backgroundColor(this.palette().bgElevated)
-        .fontColor(this.palette().accent)
-        .enabled(!this.busy && this.viewState.supported && this.viewState.configured)
-        .onClick(() => { this.connectMuse(); })
+      Row({ space: 6 }) {
+        if (this.viewState.notifyPaired) {
+          Button('解除绑定', { type: ButtonType.Normal })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontSize(BUTTON_COMPACT)
+            .fontWeight(WEIGHT_MEDIUM)
+            .height(BUTTON_COMPACT_HEIGHT)
+            .borderRadius(BUTTON_COMPACT_RADIUS)
+            .padding(COMPACT_INSETS)
+            .backgroundColor(this.palette().bgElevated)
+            .fontColor(this.palette().danger)
+            .enabled(!this.busy)
+            .onClick(() => { this.unbindNotifyDevice(); })
+        }
+        Button(this.busy ? '生成中…' : (this.viewState.notifyPaired ? '重新绑定' : '复制给 Muse'),
+          { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .backgroundColor(this.palette().bgElevated)
+          .fontColor(this.palette().accent)
+          .enabled(!this.busy && this.viewState.supported && this.viewState.configured)
+          .onClick(() => { this.connectMuse(); })
+      }
     }
     .width('100%')
     .padding(CARD_PADDING)

@@ -34,6 +34,12 @@ export const IME_HEIGHT_VP: string = 'muse_ime_height_vp';
 /** A notification is opening a conversation over any visible shell panel. */
 export const NOTIFICATION_OPEN_TICK: string = 'muse_notification_open_tick';
 
+/**
+ * AppStorage: profileId bound to this device's background-push notifier
+ * ('' when unbound). Only that account card renders the 「推送」 badge.
+ */
+export const CLOUD_PUSH_NOTIFY_PROFILE_ID: string = 'muse_cloud_notify_paired_profile_id';
+
 // ==================== Preferences: edge pill docking ====================
 //
 // Persisted through PreferencesStore (NOT AppStorage) by AppCoordinator, so

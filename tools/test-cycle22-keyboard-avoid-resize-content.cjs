@@ -15,7 +15,7 @@ const index = read('pages/Index');
 assert.match(entry, /^\s*this\.applyKeyboardAvoidMode\(windowClass\);/m);
 assert.deepEqual([...entry.matchAll(/\.setKeyboardAvoidMode\s*\(([^)]+)\)/g)].map(m => m[1].trim()),
   ['APP_KEYBOARD_AVOID_MODE']);
-assert.match(host, /^export const WEB_KEYBOARD_AVOID_MODE:\s*WebKeyboardAvoidMode\s*=\s*WebKeyboardAvoidMode\.RESIZE_CONTENT;/m);
+assert.match(host, /^export const WEB_KEYBOARD_AVOID_MODE:\s*WebKeyboardAvoidMode\s*=\s*WebKeyboardAvoidMode\.RESIZE_VISUAL;/m);
 assert.deepEqual([...host.matchAll(/\.keyboardAvoidMode\s*\(([^)]+)\)/g)].map(m => m[1].trim()),
   ['WEB_KEYBOARD_AVOID_MODE']);
 assert.doesNotMatch(host, /\.bypassVsyncCondition\s*\(/);
@@ -41,9 +41,19 @@ const win = {
 };
 const modules = {
   '@kit.AbilityKit': { UIAbility: class {} },
+  '@kit.ArkWeb': { webview: { WebviewController: { resumeAllTimers() {} } } },
   '@kit.ArkUI': { KeyboardAvoidMode: { NONE: 4, RESIZE: 1 }, window: { AvoidAreaType: { TYPE_KEYBOARD: 1 } } },
   '../core/constants/StorageKeys': { IME_HEIGHT_VP: 'imeVp' },
-  '../core/logging/SafeLogger': { appLogger: { info() {}, errorObject(tag, message, err) { throw err; } } }
+  '../web/WebFileChooser': { isFilePickerActive: () => false },
+  '../web/WebLifecycle': {
+    resumeAllWebTimers(callback) { callback(); },
+    WEB_BACKGROUND_TIMER_ACTIVITY: {
+      reportPicker() {}, reportDownloadPicker() {}, reportBackgroundWork() {}
+    }
+  },
+  '../core/logging/SafeLogger': { appLogger: {
+    info() {}, warn() {}, errorObject(tag, message, err) { throw err; }
+  } }
 };
 modules['../app/AppCoordinator'] = { AppCoordinator: { acquireShared: () => ({ onAbilityForeground() {} }) } };
 const abilityModule = {};

@@ -243,7 +243,7 @@ assert.match(panel, /Row\(\{ space: 12 \}\)[\s\S]*?\.layoutWeight\(1\)[\s\S]*?Bu
 assert.match(panel, /\.padding\(CARD_PADDING\)[\s\S]*?\.backgroundColor\(this\.palette\(\)\.bgCard\)[\s\S]*?\.border\(\{ width: CARD_BORDER, color: this\.palette\(\)\.border \}\)[\s\S]*?\.borderRadius\(CARD_RADIUS\)/);
 assert.match(panel, /\.fontSize\(BUTTON_COMPACT\)[\s\S]*?\.height\(BUTTON_COMPACT_HEIGHT\)[\s\S]*?\.borderRadius\(BUTTON_COMPACT_RADIUS\)[\s\S]*?\.padding\(COMPACT_INSETS\)/);
 assert.match(panel, /this\.busy \? '生成中…' : \(this\.viewState\.notifyPaired \? '重新绑定' : '复制给 Muse'\)/);
-assert.doesNotMatch(panel, /DropdownIndicator|expanded|Toggle\(|通知历史|解除绑定|重新复制|@Builder/);
+assert.doesNotMatch(panel, /DropdownIndicator|expanded|Toggle\(|通知历史|重新复制|@Builder/);
 
 // Execute only the pure palette and contrast helpers. The checks follow any
 // change to the actual foreground decision or surface colors in the app.

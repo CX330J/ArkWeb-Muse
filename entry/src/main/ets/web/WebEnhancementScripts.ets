@@ -2755,6 +2755,25 @@ export const WEB_PERF_PROBE_JS: string = withDomLifetime(WEB_PERF_PROBE_JS_BODY,
  */
 export const WEB_NOTIFICATION_BRIDGE_JS: string = withDomLifetime(WEB_NOTIFICATION_BRIDGE_JS_BODY, 'notifications');
 
+/** Hide only Muse's fixed bottom navigation while a web editor owns the IME. */
+export const IME_BOTTOM_NAV_GUARD_JS: string = [
+  '(function(){try{if(window.__museImeNavGuard)return;window.__museImeNavGuard=1;',
+  'var SEL="nav,[role=tablist],footer";',
+  'var active=false,activeEditable=null,navs=[],queued=false;',
+  'var editable=function(el){try{return !!(el&&el.closest&&el.closest("input,textarea,select,[contenteditable=true],[role=textbox]"));}catch(e){return false;}};',
+  'var bottomNav=function(el){try{var vw=window.innerWidth||0,vh=window.innerHeight||0;if(!el||!el.matches||!el.matches(SEL)||vw<=0||vh<=0)return false;var r=el.getBoundingClientRect();if(!(r.top>vh*0.55&&r.width>vw*0.65))return false;return !(activeEditable&&el.contains&&el.contains(activeEditable));}catch(e){return false;}};',
+  'var hide=function(n){try{if(!n||n.__museImeNavHidden||!n.style)return;n.__museImeNavVisibility=n.style.getPropertyValue("visibility");n.__museImeNavPriority=n.style.getPropertyPriority("visibility");n.__museImeNavHidden=1;n.style.setProperty("visibility","hidden","important");}catch(e){}};',
+  'var show=function(n){try{if(!n||!n.__museImeNavHidden||!n.style)return;n.style.removeProperty("visibility");if(n.__museImeNavVisibility)n.style.setProperty("visibility",n.__museImeNavVisibility,n.__museImeNavPriority||"");n.__museImeNavHidden=0;}catch(e){}};',
+  'var sync=function(){try{var found=document.querySelectorAll(SEL),next=[];for(var i=0;i<found.length;i++){if(bottomNav(found[i])){next.push(found[i]);if(active)hide(found[i]);else show(found[i]);}}for(var j=0;j<navs.length;j++){if(next.indexOf(navs[j])<0)show(navs[j]);}navs=next;}catch(e){}};',
+  'var setActive=function(value){active=!!value;sync();};window.__museSetImeActive=setActive;',
+  'var onFocusIn=function(e){if(editable(e&&e.target)){activeEditable=e.target;setActive(true);}};',
+  'var onFocusOut=function(){setTimeout(function(){if(editable(document.activeElement)){activeEditable=document.activeElement;return;}activeEditable=null;setActive(false);},0);};',
+  'document.addEventListener("focusin",onFocusIn,true);document.addEventListener("focusout",onFocusOut,true);',
+  'window.addEventListener("resize",function(){if(active)sync();},{passive:true});',
+  'if(window.MutationObserver){var root=document.documentElement||document,mo=new MutationObserver(function(){if(root===document&&document.documentElement){mo.disconnect();root=document.documentElement;mo.observe(root,{childList:true,subtree:true});}if(active&&!queued){queued=true;setTimeout(function(){queued=false;sync();},0);}});mo.observe(root,{childList:true,subtree:true});}',
+  '}catch(e){}})();'
+].join('');
+
 /**
  * ScriptItem shape (component/web.d.ts WEB:3550): { script, scriptRules,
  * urlRegexRules? }. Returns the document-START enhancement set, every entry
@@ -2776,6 +2795,7 @@ export function buildDefaultEnhancementScripts(): Array<ScriptItem> {
   scripts.push({ script: SCROLL_PERF_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: WEB_NOTIFICATION_BRIDGE_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: NOTIFICATION_KEYBOARD_INTENT_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
+  scripts.push({ script: IME_BOTTOM_NAV_GUARD_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: ICON_BOOST_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   return scripts;
 }

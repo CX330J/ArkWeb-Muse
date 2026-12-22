@@ -18,7 +18,7 @@ The Worker is designed to run on Cloudflare Free plans without a paid queue, VM,
 
 4. Deploy from this directory with `npx wrangler deploy` after reviewing the generated D1 binding and secrets.
 
-`HUAWEI_SERVICE_ACCOUNT_JSON` must contain the Huawei service-account object with `project_id`, `key_id`, `sub_account`, and a PKCS#8 PEM RSA key. `TOKEN_ENCRYPTION_KEY` must be a URL-safe Base64 encoding of exactly 32 random bytes. `PAIRING_CODE_TTL_SECONDS`, `NOTIFY_DAILY_LIMIT`, and `NOTIFY_MINUTE_LIMIT` are non-secret Worker variables in `wrangler.jsonc` and can be overridden for a deployment.
+`HUAWEI_SERVICE_ACCOUNT_JSON` must contain the Huawei service-account object with `project_id`, `key_id`, `sub_account`, and a PKCS#8 PEM RSA key. `TOKEN_ENCRYPTION_KEY` must be a URL-safe Base64 encoding of exactly 32 random bytes. `PAIRING_CODE_TTL_SECONDS`, `NOTIFY_DAILY_LIMIT`, `NOTIFY_HOURLY_LIMIT`, and `NOTIFY_MINUTE_LIMIT` are non-secret Worker variables in `wrangler.jsonc` and can be overridden for a deployment (defaults: 100/day, 30/hour, 5/minute per device).
 
 The orchestrator for this task must run deployment separately. This worktree intentionally does not run `wrangler deploy` or `hdc`.
 
@@ -40,7 +40,7 @@ All JSON responses use `Content-Type: application/json; charset=utf-8` and `Cach
 
 The `installationId` is exactly 32 lowercase hexadecimal characters. Install credentials are exactly 64 lowercase hexadecimal characters. Pairing codes are eight characters in the form `XXXX-XXXX` using `[A-HJ-NP-Z2-9]`. Notification titles are limited to 100 characters, bodies to 1000 characters, and `threadId` must match `^[A-Za-z0-9_-]{1,128}$`.
 
-`showBody: false` replaces the body sent to Huawei with `你有一条新的 Muse 通知。`. `enabled: false` returns `409 notifications_disabled`. Minute or daily quota exhaustion returns `429 rate_limited` with numeric `Retry-After`, `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` headers. Pairing claims use a 60-token bucket per client key that refills at one failed claim per second; over-limit responses use the same headers and do not impose a longer lock. Huawei token rejection `80300007` marks the token invalid and returns `410 device_token_invalid`; device status exposes `tokenValid: false` and the sanitized `lastFailureCode`, and a successful token re-registration clears the failure state. The Huawei click action is `musearkweb://thread/<threadId>` when a thread is supplied and `musearkweb://main` otherwise; every notification uses `foregroundShow: false`, the configured category, and `ttl: 600`.
+`showBody: false` replaces the body sent to Huawei with `你有一条新的 Muse 通知。`. `enabled: false` returns `409 notifications_disabled`. Minute, hourly, or daily quota exhaustion (defaults: 5/minute, 30/hour, 100/day per device) returns `429 rate_limited` with numeric `Retry-After`, `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` headers. Pairing claims use a 60-token bucket per client key that refills at one failed claim per second; over-limit responses use the same headers and do not impose a longer lock. Huawei token rejection `80300007` marks the token invalid and returns `410 device_token_invalid`; device status exposes `tokenValid: false` and the sanitized `lastFailureCode`, and a successful token re-registration clears the failure state. The Huawei click action is `musearkweb://thread/<threadId>` when a thread is supplied and `musearkweb://main` otherwise; every notification uses `foregroundShow: false`, the configured category, and `ttl: 600`.
 
 ## Security model
 

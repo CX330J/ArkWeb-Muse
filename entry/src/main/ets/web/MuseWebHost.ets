@@ -132,7 +132,7 @@ import { WEB_SHEET_BACK_JS } from './WebSheetNavigation';
 import { WEB_DOWNLOAD_BRIDGE_JS } from './WebDownloadService';
 import { BLUR_NOTIFICATION_EDITOR_JS } from './WebNotificationKeyboard';
 import { IME_HEIGHT_VP } from '../core/constants/StorageKeys';
-import { restoreImeViewport, WebImeRecovery } from './WebImeRecovery';
+import { buildImeNavigationStateScript } from './WebImeRecovery';
 import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
 import {
   BlanklessCommitResult,
@@ -296,12 +296,17 @@ export const FRAME_BOOST_IDLE_MS: number = 600;
 export const PROGRESS_BAR_MIN_STEP: number = 8;
 
 /**
- * With KeyboardAvoidMode.NONE in EntryAbility, ArkWeb adjusts both the layout
- * and visual viewports to keep the composer above the IME without resizing
- * the ArkUI root or its Web surface.
+ * With KeyboardAvoidMode.NONE in EntryAbility, ArkWeb must avoid the IME
+ * without resizing the ArkUI root or its Web surface. `RESIZE_VISUAL` keeps
+ * the layout viewport full-height and shrinks only the visual viewport around
+ * the focused editor, which is the iOS-Safari keyboard contract `muse.ai` is
+ * built for. `RESIZE_CONTENT` shrinks the layout viewport instead, lifting
+ * `position: fixed; bottom: 0` bottom bars onto the keyboard and compounding
+ * with the app's own composer layout and selection scroll-into-view into a
+ * double offset (composer flung to the top with a gap above the keyboard).
  */
 export const WEB_KEYBOARD_AVOID_MODE: WebKeyboardAvoidMode =
-  WebKeyboardAvoidMode.RESIZE_CONTENT;
+  WebKeyboardAvoidMode.RESIZE_VISUAL;
 
 /**
  * Events evaluated by `retiresStartupOverlay()` for the D1 startup overlay.
@@ -631,7 +636,6 @@ export struct MuseWebHost {
   private snapshotEvictionTick: number = 0;
   @StorageProp(IME_HEIGHT_VP) @Watch('onWebImeHeightChanged')
   private webImeHeightVp: number = 0;
-  private webIme: WebImeRecovery | null = null;
   private notificationScope: NotificationHostScope = new NotificationHostScope('', '');
   /** Incognito mode for the underlying ArkWeb profile. */
   @Prop @Watch('clearContinuitySnapshot') isIncognito: boolean = false;
@@ -1105,8 +1109,8 @@ export struct MuseWebHost {
       if (this.reloadTimerId >= 0) { clearTimeout(this.reloadTimerId); this.reloadTimerId = -1; }
     } else {
       this.resumeInitialRetry();
+      this.onWebImeHeightChanged();
     }
-    this.webIme?.setForeground(this.nativeForeground);
     // EntryAbility publishes foreground only AFTER the coordinator has
     // synchronously reconciled the gate. Do not await network proof to draw.
     this.syncWebActivity();
@@ -1900,26 +1904,17 @@ export struct MuseWebHost {
     if (defer) {
       // Let the renderer return from its synchronous input-method callback before blurring.
       Promise.resolve().then((): void => { this.blurNotificationEditor(); });
-    } else if (!this.disposed && isMuseOrigin(this.navigation.requestedUrl())) {
-      // Keep the synchronous ArkWeb input callback free of controller calls.
-      if (this.webIme === null) {
-        this.webIme = new WebImeRecovery((height: number): void => this.restoreWebViewport(height));
-      }
-      this.webIme.attach(this.webImeHeightVp, this.nativeForeground);
     }
     return { useSystemKeyboard: !defer };
   }
 
   private onWebImeHeightChanged(): void {
-    this.webIme?.heightChanged(this.webImeHeightVp);
-  }
-
-  private restoreWebViewport(imeVp: number): void {
-    if (this.webImeHeightVp !== 0 || !this.nativeForeground || !this.canTouchController() ||
-      !this.isTrustedBridgePage() || this.notificationKeyboardDeferred) {
+    if (!this.nativeForeground || !this.canTouchController() || !this.isTrustedBridgePage()) {
       return;
     }
-    restoreImeViewport(this.controller, imeVp);
+    this.controller.runJavaScript(buildImeNavigationStateScript(this.webImeHeightVp > 0)).catch((): void => {
+      appLogger.debug(TAG, 'IME navigation state update skipped');
+    });
   }
 
   private navigateNotificationTarget(target: string): boolean {
@@ -2346,9 +2341,7 @@ export struct MuseWebHost {
     this.dismissContinuityRecovery();
     // Dispatch document-owned receiver cleanup while the old controller is live.
     // Background visibility changes keep the receiver alive and never use this path.
-    this.webIme?.reset();
     if (this.releaseColdNavigation !== null) { this.releaseColdNavigation(); this.releaseColdNavigation = null; }
-    this.webIme = null;
     this.disposeSideReceivers();
     // Iter 51: order matters. Flip BOTH flags before other teardown so any callback that
     // re-enters during teardown (engine events, pending microtasks) sees a
@@ -2830,7 +2823,6 @@ export struct MuseWebHost {
             }
           })
           .onPageBegin((event: OnPageBeginEvent) => {
-            this.webIme?.reset();
             if (this.disposed) {
               return;
             }
@@ -3095,7 +3087,6 @@ export struct MuseWebHost {
           })
           .onRenderExited((event: OnRenderExitedEvent) => {
             if (this.coldNavigationTicket > 0) { coldNavigationWarmup.abort(); }
-            this.webIme?.reset();
             if (this.disposed) {
               return;
             }

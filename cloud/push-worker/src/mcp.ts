@@ -18,6 +18,7 @@ export type McpNotifier = (input: McpNotifyInput) => Promise<McpNotifyResult>;
 export type McpAuthenticator = () => Promise<string>;
 
 const threadPattern = /^[A-Za-z0-9_-]{1,128}$/;
+const threadIdDescription = '主对话 https://muse.ai/ 点击通知跳转 musearkweb://main：调用 notify 时省略 threadId 或传空字符串 ""；严禁填写 "main"、"home"、"default"、"index" 或任何编造 ID，否则会错误跳转到不存在的 /thread/main。次聊天/子对话 https://muse.ai/thread/<id> 点击通知跳转 musearkweb://thread/<id>：从当前次聊天链接路径 /thread/<id> 或会话上下文提取真实纯对话 ID 填入 threadId，仅允许 [A-Za-z0-9_-]，长度 1–128；不要带完整 URL、斜杠、查询参数或 # 片段。每次发通知（包括本次测试通知）都按当前所在会话实时绑定 threadId：主对话省略/留空，次聊天填真实 ID；无法确认真实次聊天 ID 时留空回退到主对话，绝不猜测或伪造。';
 
 function jsonResponse(status: number, body: unknown, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -80,13 +81,17 @@ function cleanText(value: unknown, name: 'title' | 'body', maximum: number, requ
 function toolDefinition(): Record<string, unknown> {
   return {
     name: 'notify',
-    description: '向已连接的 ArkWeb 手机发送简短通知；短间隔更新请批量汇总。每台设备最多 3 条/分钟、60 条/天；收到 rate_limited 或 HTTP 429 后请退避等待，勿紧循环重试。body 只放摘要，不要包含完整日志或秘密。',
+    description: '向已连接的 ArkWeb 手机发送一条通知。' + threadIdDescription,
     inputSchema: {
       type: 'object',
       properties: {
         title: { type: 'string', maxLength: 100 },
         body: { type: 'string', maxLength: 1000 },
-        threadId: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,128}$' },
+        threadId: {
+          type: 'string',
+          pattern: '^[A-Za-z0-9_-]{1,128}$',
+          description: threadIdDescription,
+        },
       },
       required: ['title', 'body'],
       additionalProperties: false,
@@ -158,7 +163,7 @@ export async function handleMcp(
     return mcpResult(requestId, {
       supportedVersions: ['2026-07-28'],
       capabilities: { tools: {} },
-      instructions: 'Use notify for concise ArkWeb phone summaries. Batch short-interval updates, respect the per-device limits of 3 per minute and 60 per day, and back off instead of tight-loop retries after rate_limited or HTTP 429 responses. Keep body to a short summary without full logs or secrets.',
+      instructions: 'Use notify for concise ArkWeb phone summaries. Batch short-interval updates, respect the per-device limits of 5 per minute, 30 per hour, and 100 per day, and back off instead of tight-loop retries after rate_limited or HTTP 429 responses. Keep body to a short summary without full logs or secrets.',
       ttlMs: 0,
       cacheScope: 'private',
       resultType: 'complete',

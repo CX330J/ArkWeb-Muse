@@ -33,6 +33,8 @@ assert.match(explorer, /nodeExplorerIdentity\(node\)/,
   'row identity remains based on nodeExplorerIdentity');
 assert.match(explorer, /private boostForInnerScroll\(\): void[\s\S]*?coalescedBoostFor\(FRAME_BOOST_SCROLL_MS,\s*FRAME_BOOST_SCROLL_COALESCE_MS\)/,
   'inner scrolling retains the coalesced 120 Hz booster');
+assert.doesNotMatch(explorer, /池内|池外/,
+  'node rows and header summary must not render pool membership badges');
 
 for (const file of proxyFiles) {
   const source = fs.readFileSync(path.join(root, file), 'utf8');

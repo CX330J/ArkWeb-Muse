@@ -138,6 +138,42 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual(status, 429)
         self.assertEqual(limited["error"], "rate_limited")
 
+    def test_hourly_rate_limit_uses_rolling_window(self):
+        _, grant = self.claim(self.create_pairing())
+        key = grant["deviceKey"]
+        for index in range(30):
+            self.now = NOW + index * 61
+            status, _ = self.call("POST", "/v1/notify", credential=key,
+                                  data={"title": "hourly-" + str(index), "body": ""})
+            self.assertEqual(status, 202, index)
+        self.now = NOW + 30 * 61
+        status, limited = self.call("POST", "/v1/notify", credential=key,
+                                    data={"title": "hourly-over", "body": ""})
+        self.assertEqual(status, 429)
+        self.assertEqual(limited["error"], "rate_limited")
+        self.now = NOW + 3601
+        status, _ = self.call("POST", "/v1/notify", credential=key,
+                              data={"title": "hourly-after-window", "body": ""})
+        self.assertEqual(status, 202)
+
+    def test_daily_rate_limit(self):
+        _, grant = self.claim(self.create_pairing())
+        key = grant["deviceKey"]
+        for index in range(100):
+            self.now = NOW + index * 120
+            status, _ = self.call("POST", "/v1/notify", credential=key,
+                                  data={"title": "daily-" + str(index), "body": ""})
+            self.assertEqual(status, 202, index)
+        self.now = NOW + 100 * 120
+        status, limited = self.call("POST", "/v1/notify", credential=key,
+                                    data={"title": "daily-over", "body": ""})
+        self.assertEqual(status, 429)
+        self.assertEqual(limited["error"], "rate_limited")
+        self.now = NOW + 86401
+        status, _ = self.call("POST", "/v1/notify", credential=key,
+                              data={"title": "daily-after-window", "body": ""})
+        self.assertEqual(status, 202)
+
     def test_preferences_hide_body_disable_sends_and_revoke_key(self):
         _, grant = self.claim(self.create_pairing())
         key = grant["deviceKey"]
@@ -185,6 +221,25 @@ class NotifyTests(unittest.TestCase):
         status, tools = mcp("tools/list", 2)
         self.assertEqual(status, 200)
         self.assertEqual(tools["result"]["tools"][0]["name"], "notify")
+        notify_tool = tools["result"]["tools"][0]
+        self.assertIn("https://muse.ai/", notify_tool["description"])
+        self.assertIn("musearkweb://main", notify_tool["description"])
+        self.assertIn('省略 threadId 或传空字符串 ""', notify_tool["description"])
+        self.assertIn('严禁填写 "main"、"home"、"default"、"index"', notify_tool["description"])
+        self.assertIn("[A-Za-z0-9_-]", notify_tool["description"])
+        self.assertIn("长度 1–128", notify_tool["description"])
+        thread_description = notify_tool["inputSchema"]["properties"]["threadId"]["description"]
+        self.assertEqual(thread_description, notify_tool["description"].replace(
+            "向已连接的 ArkWeb 手机发送一条通知。", ""))
+        self.assertIn("https://muse.ai/thread/<id>", thread_description)
+        self.assertIn("musearkweb://thread/<id>", thread_description)
+        self.assertIn("[A-Za-z0-9_-]", thread_description)
+        self.assertIn("长度 1–128", thread_description)
+        self.assertIn("无法确认真实次聊天 ID 时留空回退到主对话", thread_description)
+        self.assertEqual(notify_tool["inputSchema"]["properties"]["threadId"]["pattern"],
+                         "^[A-Za-z0-9_-]{1,128}$")
+        self.assertEqual(notify_tool["inputSchema"]["required"], ["title", "body"])
+        self.assertFalse(notify_tool["inputSchema"]["additionalProperties"])
         status, called = mcp("tools/call", 3, {
             "name": "notify",
             "arguments": {"title": "MCP ready", "body": "connected", "threadId": "mcp_thread"},

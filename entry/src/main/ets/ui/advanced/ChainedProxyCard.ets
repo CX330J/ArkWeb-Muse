@@ -8,7 +8,7 @@
  *      A successful save returns the editor to its one-line summary.
  *   3. `中转方式` (auto pool vs one pinned node), the `链路检测` attribution
  *      pill and equal-width save/probe buttons.
- *   4. The default-collapsed `高级设置` drawer (容灾池大小 60 / 连续故障阈值 /
+ *   4. The default-collapsed `高级设置` drawer (容灾池大小 12 / 连续故障阈值 /
  *      中转服务器直连 / 限制 QUIC / 严格校验中转协议 /
  *      跳过证书验证).
  *
@@ -1452,7 +1452,7 @@ export function defaultChainConfig(): ChainAdvancedConfig {
     probeTransitSeparately: true,
     consecutiveFailThreshold: 3,
     switchCooldownSeconds: 180,
-    fallbackPoolSize: 60,
+    fallbackPoolSize: 12,
     maxSlotsPerSharedHost: 4,
     strictProtocolGate: true,
     rejectOverseasQuic: true,

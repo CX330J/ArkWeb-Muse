@@ -48,6 +48,7 @@ import {
   DEFAULT_MAX_SLOTS_PER_HOST,
   DEFAULT_MIXED_PORT,
   LEGACY_CANDIDATE_POOL_SIZE,
+  LEGACY_DEFAULT_CANDIDATE_POOL_SIZE,
   LEGACY_MAX_SLOTS_PER_HOST
 } from './ProxyConstants';
 
@@ -461,12 +462,14 @@ function parseChainAdvanced(value: Object | null): ChainAdvancedConfig {
     out.switchCooldownSeconds = cooldownRaw as number;
   }
   // Legacy installs persisted the old tiny defaults (pool 5 / 2 slots per
-  // host). Migrate those exact values to the deep 60-slot / 4-slot pool while
-  // leaving every deliberate custom value (10/30/40 …) untouched.
+  // host) or the former 60-slot default. Migrate those exact values to the
+  // lean 12-slot / 4-slot defaults while leaving every deliberate custom
+  // value (10/30/40 …) untouched.
   const poolRaw: Object | null = (obj as Record<string, Object>)['fallbackPoolSize'];
   if (typeof poolRaw === 'number' && (poolRaw as number) > 0) {
     const pool: number = poolRaw as number;
-    out.fallbackPoolSize = pool === LEGACY_CANDIDATE_POOL_SIZE
+    out.fallbackPoolSize = pool === LEGACY_CANDIDATE_POOL_SIZE ||
+      pool === LEGACY_DEFAULT_CANDIDATE_POOL_SIZE
       ? DEFAULT_CANDIDATE_POOL_SIZE : pool;
   }
   const slotsRaw: Object | null = (obj as Record<string, Object>)['maxSlotsPerSharedHost'];

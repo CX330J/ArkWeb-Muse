@@ -23,7 +23,7 @@ function section(text, from, to) {
 }
 
 function compile(text, globals = {}) {
-  const code = text.replace(/@(Component|State|Prop|Watch)(?:\([^)]*\))?\s*/g, '')
+  const code = text.replace(/@(Component|State|Prop|Watch|StorageLink)(?:\([^)]*\))?\s*/g, '')
     .replace('export struct', 'export class');
   const result = ts.transpileModule(code, { reportDiagnostics: true, compilerOptions: {
     target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS
@@ -67,6 +67,11 @@ function panelFixture() {
         pairings.push(request);
         return request.promise;
       },
+      revokeCloudNotifyDeviceKey(profile) {
+        const request = { profile, ...deferred() };
+        pairings.push(request);
+        return request.promise;
+      },
       refreshCloudPushStatus(profile) {
         const request = { profile, ...deferred() };
         requests.push(request);
@@ -77,7 +82,7 @@ function panelFixture() {
     return panel;
   }
   const active = { ...emptyCloudPushView(), supported: true, configured: true,
-    notifyRegistered: true, notifyPaired: true };
+    notifyRegistered: true, notifyPaired: true, notifyPairedProfileId: 'bound-account' };
   return { mount, requests, pairings, copies, active, empty: emptyCloudPushView() };
 }
 
@@ -155,6 +160,95 @@ test('paired state prefetches one prompt and copy reuses the in-flight request',
   assert.deepEqual(copies, ['prefetched prompt']);
   assert.equal(panel.status, '已复制，粘贴给 Muse 即可');
   assert.equal(panel.busy, false);
+});
+
+test('unbind revokes the device key, clears the pairing prompt and refreshes account state', async () => {
+  const { mount, requests, pairings, active, empty } = panelFixture();
+  const panel = mount('unbind');
+  requests[0].resolve(active);
+  await tick();
+  panel.notifyPrompt = 'cached pairing prompt';
+  panel.notifyExpiresAt = Date.now() / 1000 + 600;
+
+  assert.match(cloud, /if \(this\.viewState\.notifyPaired\) \{[\s\S]*?Button\('解除绑定'[\s\S]*?this\.unbindNotifyDevice\(\)/);
+  assert.match(cloud, /coordinator\.revokeCloudNotifyDeviceKey\(profile\)/);
+  assert.match(cloud, /已解除绑定/);
+  assert.match(cloud, /解绑未确认，请联网后重试/);
+  assert.match(cloud, /this\.clearPairingPrompt\(profile\)/);
+  const card = read('ets/ui/accounts/AccountCard.ets');
+  const badgeStart = card.indexOf("Text('推送')");
+  const actionStart = card.indexOf("Text('⋯')");
+  assert.ok(badgeStart >= 0 && actionStart > badgeStart,
+    'background-push badge renders immediately before the three-dots action');
+  assert.match(card, /@StorageLink\(CLOUD_PUSH_NOTIFY_PROFILE_ID\) private pairedProfileId: string = ''/);
+  assert.match(card, /!this\.isIncognitoProfile\(\) && this\.pairedProfileId\.length > 0 &&\s+this\.pairedProfileId === this\.profile\.id/);
+  assert.doesNotMatch(card, /notifyPairedForDevice|cloudPushNotifyPaired/);
+  assert.match(card.slice(badgeStart, actionStart), /\.fontSize\(BADGE\)[\s\S]*?\.maxLines\(1\)/);
+  assert.equal(panel.notifyPairedProfileIdForAccounts, 'bound-account');
+
+  panel.unbindNotifyDevice();
+  await tick();
+  assert.equal(pairings[1].profile, 'unbind');
+  pairings[1].resolve();
+  await tick();
+  await tick();
+  await tick();
+  assert.equal(panel.notifyPrompt, '');
+  assert.equal(panel.notifyPairedProfileIdForAccounts, '');
+  assert.equal(requests[1].profile, 'unbind');
+  requests[1].resolve(empty);
+  await tick();
+  assert.equal(panel.stateLabel(), '未绑定');
+
+  const failedPanel = mount('failed-unbind');
+  requests[2].resolve(active);
+  await tick();
+  failedPanel.unbindNotifyDevice();
+  await tick();
+  pairings[3].reject(Error('offline'));
+  await tick();
+  await tick();
+  assert.equal(requests[3].profile, 'failed-unbind');
+  requests[3].resolve(active);
+  await tick();
+  assert.equal(failedPanel.status, '解绑未确认，请联网后重试');
+  assert.equal(failedPanel.notifyPairedProfileIdForAccounts, 'bound-account');
+});
+
+test('an unbound account panel shows 未绑定 while keeping the bound account id', async () => {
+  const { mount, requests, active } = panelFixture();
+  const panel = mount('M2');
+  requests[0].resolve({ ...active, notifyPaired: false, notifyPairedProfileId: 'M1' });
+  await tick();
+  assert.equal(panel.stateLabel(), '未绑定');
+  assert.equal(panel.notifyPairedProfileIdForAccounts, 'M1');
+  panel.aboutToDisappear();
+});
+
+test('only the bound profile id renders the account-card push badge', () => {
+  const card = read('ets/ui/accounts/AccountCard.ets');
+  const badgeStart = card.indexOf("Text('推送')");
+  assert.ok(badgeStart >= 0, 'background-push badge is rendered');
+  const ifStart = card.lastIndexOf('if (', badgeStart);
+  const badgeMatch = card.slice(ifStart, badgeStart).match(/^if \(([\s\S]*)\) \{\s*$/);
+  assert.ok(badgeMatch, 'background-push badge condition is present');
+  const { Badge } = compile(`export class Badge {
+    pairedProfileId = '';
+    profile = { id: '', isIncognito: false };
+    isIncognitoProfile() { return this.profile.isIncognito === true; }
+    shows() { return ${badgeMatch[1]}; }
+  }`);
+  const badge = new Badge();
+  badge.pairedProfileId = 'M1';
+  badge.profile = { id: 'M1', isIncognito: false };
+  assert.equal(badge.shows(), true, 'bound account M1 shows the badge');
+  badge.profile = { id: 'M2', isIncognito: false };
+  assert.equal(badge.shows(), false, 'unbound account M2 hides the badge');
+  badge.profile = { id: 'M1', isIncognito: true };
+  assert.equal(badge.shows(), false, 'incognito hides the badge');
+  badge.pairedProfileId = '';
+  badge.profile = { id: 'M1', isIncognito: false };
+  assert.equal(badge.shows(), false, 'an unbound device shows no badge');
 });
 
 test('A to B to A isolates drafts, cached views, stale successes and pending actions', async () => {

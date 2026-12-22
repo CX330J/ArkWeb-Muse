@@ -86,8 +86,9 @@ function createFixture(options = {}) {
     HUAWEI_SERVICE_ACCOUNT_JSON: accountJson,
     HUAWEI_PUSH_CATEGORY: 'MARKETING',
     PAIRING_CODE_TTL_SECONDS: String(options.ttl ?? 600),
-    NOTIFY_DAILY_LIMIT: String(options.daily ?? 60),
-    NOTIFY_MINUTE_LIMIT: String(options.minute ?? 3),
+    NOTIFY_DAILY_LIMIT: String(options.daily ?? 100),
+    NOTIFY_HOURLY_LIMIT: String(options.hourly ?? 30),
+    NOTIFY_MINUTE_LIMIT: String(options.minute ?? 5),
   } };
 }
 
@@ -368,6 +369,65 @@ test('showBody, enabled, rate limits, and key revocation are enforced', async ()
   assert.equal(dailyLimited.headers.get('retry-after'), '86400');
 });
 
+test('default limits enforce 5 per minute, 30 per hour, and 100 per day per device', async () => {
+  const minuteFixture = createFixture();
+  await register(minuteFixture);
+  const minuteKey = (await pair(minuteFixture)).deviceKey;
+  for (let index = 0; index < 5; index += 1) {
+    const accepted = await request(minuteFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${minuteKey}` }, data: { title: `minute-${index}`, body: '' } });
+    assert.equal(accepted.status, 202, `minute ${index}`);
+  }
+  const minuteLimited = await request(minuteFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${minuteKey}` }, data: { title: 'minute-over', body: '' } });
+  assert.equal(minuteLimited.status, 429);
+  assert.equal(minuteLimited.headers.get('ratelimit-limit'), '5');
+  assert.equal(minuteLimited.headers.get('ratelimit-remaining'), '0');
+  assert.equal(minuteLimited.headers.get('ratelimit-reset'), '60');
+  assert.equal(minuteLimited.headers.get('retry-after'), '60');
+  currentTime = baseTime + 60;
+  const minuteRecovered = await request(minuteFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${minuteKey}` }, data: { title: 'minute-after-window', body: '' } });
+  assert.equal(minuteRecovered.status, 202);
+
+  currentTime = baseTime;
+  const hourlyFixture = createFixture();
+  await register(hourlyFixture);
+  const hourlyKey = (await pair(hourlyFixture)).deviceKey;
+  for (let index = 0; index < 30; index += 1) {
+    currentTime = baseTime + index * 61;
+    const accepted = await request(hourlyFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${hourlyKey}` }, data: { title: `hourly-${index}`, body: '' } });
+    assert.equal(accepted.status, 202, `hourly ${index}`);
+  }
+  currentTime = baseTime + 30 * 61;
+  const hourlyLimited = await request(hourlyFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${hourlyKey}` }, data: { title: 'hourly-over', body: '' } });
+  assert.equal(hourlyLimited.status, 429);
+  assert.equal(hourlyLimited.headers.get('ratelimit-limit'), '30');
+  assert.equal(hourlyLimited.headers.get('ratelimit-remaining'), '0');
+  assert.equal(hourlyLimited.headers.get('ratelimit-reset'), '1770');
+  assert.equal(hourlyLimited.headers.get('retry-after'), '1770');
+  currentTime = baseTime + 3601;
+  const hourlyRecovered = await request(hourlyFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${hourlyKey}` }, data: { title: 'hourly-after-window', body: '' } });
+  assert.equal(hourlyRecovered.status, 202);
+
+  currentTime = baseTime;
+  const dailyFixture = createFixture();
+  await register(dailyFixture);
+  const dailyKey = (await pair(dailyFixture)).deviceKey;
+  for (let index = 0; index < 100; index += 1) {
+    currentTime = baseTime + index * 120;
+    const accepted = await request(dailyFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${dailyKey}` }, data: { title: `daily-${index}`, body: '' } });
+    assert.equal(accepted.status, 202, `daily ${index}`);
+  }
+  currentTime = baseTime + 100 * 120;
+  const dailyLimited = await request(dailyFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${dailyKey}` }, data: { title: 'daily-over', body: '' } });
+  assert.equal(dailyLimited.status, 429);
+  assert.equal(dailyLimited.headers.get('ratelimit-limit'), '100');
+  assert.equal(dailyLimited.headers.get('ratelimit-remaining'), '0');
+  assert.equal(dailyLimited.headers.get('ratelimit-reset'), '74400');
+  assert.equal(dailyLimited.headers.get('retry-after'), '74400');
+  currentTime = baseTime + 86401;
+  const dailyRecovered = await request(dailyFixture, '/v1/notify', { method: 'POST', headers: { Authorization: `Bearer ${dailyKey}` }, data: { title: 'daily-after-window', body: '' } });
+  assert.equal(dailyRecovered.status, 202);
+});
+
 test('MCP supports initialize, tools/list, tools/call, and rejects URL-only credentials', async () => {
   const fixture = createFixture();
   await register(fixture);
@@ -376,7 +436,14 @@ test('MCP supports initialize, tools/list, tools/call, and rejects URL-only cred
   const initialized = await json(await mcp('initialize', 1, { protocolVersion: '2025-11-25' }));
   assert.equal(initialized.result.protocolVersion, '2025-11-25');
   const list = await json(await mcp('tools/list', 2, {}));
-  assert.equal(list.result.tools[0].name, 'notify');
+  const tool = list.result.tools[0];
+  assert.equal(tool.name, 'notify');
+  const threadIdDescription = '主对话 https://muse.ai/ 点击通知跳转 musearkweb://main：调用 notify 时省略 threadId 或传空字符串 ""；严禁填写 "main"、"home"、"default"、"index" 或任何编造 ID，否则会错误跳转到不存在的 /thread/main。次聊天/子对话 https://muse.ai/thread/<id> 点击通知跳转 musearkweb://thread/<id>：从当前次聊天链接路径 /thread/<id> 或会话上下文提取真实纯对话 ID 填入 threadId，仅允许 [A-Za-z0-9_-]，长度 1–128；不要带完整 URL、斜杠、查询参数或 # 片段。每次发通知（包括本次测试通知）都按当前所在会话实时绑定 threadId：主对话省略/留空，次聊天填真实 ID；无法确认真实次聊天 ID 时留空回退到主对话，绝不猜测或伪造。';
+  assert.equal(tool.description, '向已连接的 ArkWeb 手机发送一条通知。' + threadIdDescription);
+  assert.equal(tool.inputSchema.properties.threadId.pattern, '^[A-Za-z0-9_-]{1,128}$');
+  assert.equal(tool.inputSchema.properties.threadId.description, threadIdDescription);
+  assert.deepEqual(tool.inputSchema.required, ['title', 'body']);
+  assert.equal(tool.inputSchema.additionalProperties, false);
   const called = await json(await mcp('tools/call', 3, { name: 'notify', arguments: { title: 'MCP ready', body: 'connected', threadId: 'mcp_thread' } }));
   assert.equal(called.result.structuredContent.accepted, true);
   assert.equal(providerBody(providerCalls.at(-1)).payload.notification.clickAction.uri, 'musearkweb://thread/mcp_thread');

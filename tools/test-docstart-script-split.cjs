@@ -58,7 +58,7 @@ const startBytes = documentStartLoad.reduce((total, item) => total + utf8Bytes(i
 const deferredBytes = deferred.reduce((total, item) => total + utf8Bytes(item.script), 0);
 assert.equal(utf8Bytes(web.WEB_NOTIFICATION_BRIDGE_JS), 55699,
   'notification bridge omits the retired always-accepting side receiver');
-assert.equal(startBytes, 72154,
+assert.equal(startBytes, 74587,
   'document-start load payload includes synchronous activity tracking and excludes after-paint icon injection');
 assert.equal(deferredBytes, 13236,
   'document-end media lifecycle and perf probe byte count stays explicit');

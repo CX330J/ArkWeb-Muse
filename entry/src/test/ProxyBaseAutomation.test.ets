@@ -1052,8 +1052,8 @@ export default function proxyBaseAutomationTest() {
       await prefs.putString('proxy.chain_advanced', JSON.stringify(legacy));
       const store: ProxySettingsStore = new ProxySettingsStore(prefs, null);
       const snap = await store.loadAll();
-      // Existing installs heal to the 60-slot / 4-per-host defaults.
-      expect(snap.chainAdvanced.fallbackPoolSize).assertEqual(60);
+      // Existing installs heal to the lean 12-slot / 4-per-host defaults.
+      expect(snap.chainAdvanced.fallbackPoolSize).assertEqual(12);
       expect(snap.chainAdvanced.maxSlotsPerSharedHost).assertEqual(4);
       // The responsive default cooldown is part of the same defaults.
       expect(snap.chainAdvanced.switchCooldownSeconds).assertEqual(180);
