@@ -3098,16 +3098,9 @@ export struct MuseWebHost {
             if (this.onWindowNewCallback) {
               this.onWindowNewCallback(event.targetUrl, event.isUserTrigger, event.handler);
             } else {
-              // Iter 51: a popup request that races teardown must not leak an
-              // uncaught handler error; always release the handler.
               try {
-                event.handler.setWebController(new webview.WebviewController());
-              } catch (err) {
-                try {
-                  event.handler.setWebController(null);
-                } catch (releaseErr) {
-                  // Handler already gone.
-                }
+                event.handler.setWebController(null);
+              } catch (releaseErr) {
               }
             }
           })
