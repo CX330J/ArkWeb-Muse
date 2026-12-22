@@ -325,6 +325,10 @@ test('a fresh 120 Hz slide, layout and 180 degree indicator share one timing pol
   assert.match(ui('proxy/ProxyUiWidgets'), /sys\.symbol\.chevron_down[^]*?\.rotate\(\{ angle: dropdownChevronAngle\(this\.open\) \}\)\s*\.animation\(dropdownAnimation\(\)\)/);
 });
 
+// fa88a35 renders the score-weight disclosure on the tap frame: the toggle is
+// a direct state write with no queued animation callback or lifecycle epoch.
+const SYNCHRONOUS_DISCLOSURES = new Set(['advanced/AutoSelectScoreCard']);
+
 test('every disclosure is wired to its own state and every inline reveal is clipped', () => {
   const surfaces = {
     'proxy/ProxyTabView': [['scheduleExpanded'], 1],
@@ -343,13 +347,21 @@ test('every disclosure is wired to its own state and every inline reveal is clip
   for (const [name, [keys, reveals]] of Object.entries(surfaces)) {
     const src = ui(name);
     assert.doesNotMatch(src, /[▴▾]|\.bypassVsyncCondition\s*\(/, name);
-    assert.match(src, /aboutToDisappear\(\): void \{[^]*?this\.disposed = true;[^]*?this\.lifecycleEpoch/, name);
+    if (SYNCHRONOUS_DISCLOSURES.has(name)) {
+      // No deferred animation frame exists, so nothing can write after disposal.
+      assert.doesNotMatch(src, /animateAt120Hz|animateDropdown|animateGuarded|animateState/, name);
+    } else {
+      assert.match(src, /aboutToDisappear\(\): void \{[^]*?this\.disposed = true;[^]*?this\.lifecycleEpoch/, name);
+    }
     for (const key of keys) {
       assert.match(src, new RegExp(`DropdownIndicator\\(\\{\\s*open: this\\.${key}\\b`), name);
       assert.ok(src.includes(`if (this.${key}`), `${name} ${key}`);
     }
+    // A reveal is either clipped with the shared dropdown transition, or (since
+    // b69870b) painted opaque and clipped with no crossfade transition at all.
     const clipped = src.match(/\.clip\(true\)\s*\.transition\(dropdownExpandTransition\(\)\)/g) || [];
-    assert.ok(clipped.length >= reveals, name);
+    const opaque = src.match(/\.backgroundColor\(ProxyUiColors\.card\(this\.darkMode\)\)\s*\.clip\(true\)(?!\s*\.transition)\s*\}/g) || [];
+    assert.ok(clipped.length + opaque.length >= reveals, name);
   }
   const proxy = ui('proxy/ProxyTabView');
   assert.match(proxy, /import \{ SELECTION_BUSY_ERROR \} from '\.\.\/\.\.\/proxy\/core\/ProxyManager'/);
@@ -386,8 +398,11 @@ test('hub actions remain connected across tabs, standalone sheets, settings and 
 });
 
 test('queued UI callbacks cannot write after disposal or remount', () => {
+  for (const name of SYNCHRONOUS_DISCLOSURES) {
+    assert.match(ui(name), /\.onClick\(\(\) => \{ this\.(\w+) = !this\.\1; \}\)/, name + ' toggles synchronously');
+  }
   for (const name of ['proxy/ProxyTabView', 'proxy/NodeExplorerView', 'advanced/PoolTargetCard',
-    'advanced/AutoSelectScoreCard', 'hub/ControlHubSheet', 'proxy/NetworkAutomationCard',
+    'hub/ControlHubSheet', 'proxy/NetworkAutomationCard',
     'accounts/FingerprintDetailSheet', 'accounts/AccountTabView', 'advanced/ChainedProxyCard']) {
     const source = ui(name);
     const method = source.includes('private animateDropdown(') ? 'animateDropdown' :
