@@ -239,7 +239,8 @@ const fixture=async(chained=false)=>{
     assert.ok(requests.every(r=>r.destroyed===1));assert.equal(requests.length,expected+1);
     assert.ok(f.events.notices.every(msg=>msg==='测速已停止'));
   }
-  assert.match(source,/this\.pageVisible = false;\s*this\.cancelBatchScan\?\.\(\);/);
+  // 5440d9e stops the cloud-push warmup first; the batch scan is still cancelled on hide.
+  assert.match(source,/this\.pageVisible = false;\s*this\.cancelCloudPushWarmup\(\);\s*this\.cancelBatchScan\?\.\(\);/);
   assert.match(source,/this\.disposed = true;\s*this\.cancelBatchScan\?\.\(\);/);
   for(const needed of [true,false]){
     const f=await fixture();f.ui.pageVisible=true;f.ui.shouldStartDirectPrewarm=()=>needed;
