@@ -14,6 +14,12 @@ const callbacks = {};
 const timers = new Map();
 let timerSeq = 0, nativeBlocks = 0, hardBlocks = 0, applied = 0, lastNativeRoute = -1, lastDirectNetwork = 0;
 let environment = { netId: 1, bearer: 1, ssid: 'fixture-wifi' };
+// This integration fixture represents a process where MyAbilityStage has
+// already enabled both advanced-security backstops before proxy ingress.
+global.AppStorage = {
+  get: key => key === 'muse_advanced_security_udp_disabled' ? true : undefined,
+  setOrCreate() {}
+};
 const originalTimeout = global.setTimeout;
 const originalClear = global.clearTimeout;
 global.setTimeout = (callback, delay) => { timers.set(++timerSeq, { callback, delay }); return timerSeq; };
