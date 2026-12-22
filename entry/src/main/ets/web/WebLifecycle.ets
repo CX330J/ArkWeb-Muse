@@ -17,6 +17,118 @@ import { MemoryTrimPlan } from '../core/performance/MemoryPressurePolicy';
 export const CONTINUITY_SNAPSHOT_TTL_MS: number = 60000;
 export const CONTINUITY_CAPTURE_TIMEOUT_MS: number = 1200;
 export const CONTINUITY_MAX_PIXELS: number = 4000000;
+export const MUSE_BACKGROUND_WEB_MODE_KEY: string = 'muse_background_web_lifecycle_mode';
+export const MUSE_BACKGROUND_WEB_MODE_ACTIVE: string = 'active-retained';
+export const MUSE_BACKGROUND_WEB_MODE_INACTIVE: string = 'inactive';
+
+export interface WebBackgroundTimerActivitySnapshot {
+  streamingKnown: boolean;
+  streamingBusy: boolean;
+  transferKnown: boolean;
+  transferBusy: boolean;
+  pickerKnown: boolean;
+  pickerBusy: boolean;
+  downloadPickerKnown: boolean;
+  downloadPickerBusy: boolean;
+  retentionKnown: boolean;
+  retentionBusy: boolean;
+  backgroundWorkKnown: boolean;
+  backgroundWorkBusy: boolean;
+}
+
+export class WebBackgroundTimerActivitySignal {
+  private streamingKnown: boolean = false;
+  private streamingBusy: boolean = true;
+  private transferKnown: boolean = false;
+  private transferBusy: boolean = true;
+  private pickerKnown: boolean = false;
+  private pickerBusy: boolean = true;
+  private downloadPickerKnown: boolean = false;
+  private downloadPickerBusy: boolean = true;
+  private retentionKnown: boolean = false;
+  private retentionBusy: boolean = true;
+  private backgroundWorkKnown: boolean = false;
+  private backgroundWorkBusy: boolean = true;
+
+  reportStreaming(busy: boolean, known: boolean): void {
+    this.streamingKnown = known === true;
+    this.streamingBusy = this.streamingKnown ? busy === true : true;
+  }
+
+  reportTransfer(busy: boolean, known: boolean): void {
+    this.transferKnown = known === true;
+    this.transferBusy = this.transferKnown ? busy === true : true;
+  }
+
+  reportPicker(busy: boolean, known: boolean): void {
+    this.pickerKnown = known === true;
+    this.pickerBusy = this.pickerKnown ? busy === true : true;
+  }
+
+  reportDownloadPicker(busy: boolean, known: boolean): void {
+    this.downloadPickerKnown = known === true;
+    this.downloadPickerBusy = this.downloadPickerKnown ? busy === true : true;
+  }
+
+  reportRetention(busy: boolean, known: boolean): void {
+    this.retentionKnown = known === true;
+    this.retentionBusy = this.retentionKnown ? busy === true : true;
+  }
+
+  reportBackgroundWork(busy: boolean, known: boolean): void {
+    this.backgroundWorkKnown = known === true;
+    this.backgroundWorkBusy = this.backgroundWorkKnown ? busy === true : true;
+  }
+
+  markStreamingUnknown(): void {
+    this.reportStreaming(true, false);
+  }
+
+  snapshot(): WebBackgroundTimerActivitySnapshot {
+    const state: WebBackgroundTimerActivitySnapshot = {
+      streamingKnown: this.streamingKnown,
+      streamingBusy: this.streamingBusy,
+      transferKnown: this.transferKnown,
+      transferBusy: this.transferBusy,
+      pickerKnown: this.pickerKnown,
+      pickerBusy: this.pickerBusy,
+      downloadPickerKnown: this.downloadPickerKnown,
+      downloadPickerBusy: this.downloadPickerBusy,
+      retentionKnown: this.retentionKnown,
+      retentionBusy: this.retentionBusy,
+      backgroundWorkKnown: this.backgroundWorkKnown,
+      backgroundWorkBusy: this.backgroundWorkBusy
+    };
+    return state;
+  }
+}
+
+export const WEB_BACKGROUND_TIMER_ACTIVITY: WebBackgroundTimerActivitySignal =
+  new WebBackgroundTimerActivitySignal();
+
+export function shouldPauseAllWebTimers(abilityInBackground: boolean,
+  activity: WebBackgroundTimerActivitySnapshot): boolean {
+  return abilityInBackground === true &&
+    activity.streamingKnown === true && activity.streamingBusy === false &&
+    activity.transferKnown === true && activity.transferBusy === false &&
+    activity.pickerKnown === true && activity.pickerBusy === false &&
+    activity.downloadPickerKnown === true && activity.downloadPickerBusy === false &&
+    activity.retentionKnown === true && activity.retentionBusy === false &&
+    activity.backgroundWorkKnown === true && activity.backgroundWorkBusy === false;
+}
+
+export function pauseAllWebTimersIfIdle(abilityInBackground: boolean,
+  activity: WebBackgroundTimerActivitySnapshot, pause: () => void): boolean {
+  if (!shouldPauseAllWebTimers(abilityInBackground, activity)) {
+    return false;
+  }
+  pause();
+  return true;
+}
+
+export function resumeAllWebTimers(resume: () => void): void {
+  resume();
+}
 
 export interface ContinuitySnapshotScope {
   profileId: string;

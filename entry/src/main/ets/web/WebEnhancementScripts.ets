@@ -2483,6 +2483,54 @@ export const OFFSCREEN_MEDIA_PAUSER_JS: string = withDomLifetime([
   '}catch(e){}})();'
 ].join('\n'), 'media');
 
+export const WEB_BACKGROUND_ACTIVITY_SCRIPT: string = [
+  '(function(){try{',
+  'if(!/(^|\\.)muse\\.ai$/.test(String(location.hostname||"").toLowerCase()))return;',
+  'if(window.__museBackgroundActivityInstalled)return;window.__museBackgroundActivityInstalled=true;',
+  'var activeSelector="[aria-busy=true],[data-is-streaming=true],[data-streaming=true],[data-status=streaming],[data-message-status=streaming],button[aria-label*=stop i],button[title*=stop i],button[data-testid*=stop i],[role=button][aria-label*=stop i]";',
+  'var sendSelector="button[type=submit],button[data-testid*=send i],button[aria-label*=send i],[role=button][aria-label*=send i]";',
+  'var observer=null,reportedKnown=false,reportedBusy=true,pendingSubmission=false,assistantCountAtSubmit=0;',
+  'var assistantCount=function(){try{return document.querySelectorAll("[data-message-role=assistant],[data-message-author-role=assistant],[data-role=assistant]").length;}catch(e){return -1;}};',
+  'var report=function(busy,known){try{var bridge=window.museNotifyBridge;if(!bridge||typeof bridge.reportWebActivityState!=="function")return;' +
+  'busy=busy===true;known=known===true;if(known===reportedKnown&&busy===reportedBusy)return;' +
+  'bridge.reportWebActivityState(busy,known);reportedKnown=known;reportedBusy=busy;}catch(e){}};',
+  'var reportDownload=function(busy,known){try{var bridge=window.museNotifyBridge;if(!bridge||typeof bridge.reportWebDownloadActivity!=="function")return;' +
+  'bridge.reportWebDownloadActivity(busy===true,known===true);}catch(e){}};',
+  'var hasActiveMarker=function(){try{return !!document.querySelector(activeSelector);}catch(e){return true;}};',
+  'var hasReadySendControl=function(){try{var buttons=document.querySelectorAll(sendSelector);for(var i=0;i<buttons.length;i++){' +
+  'if(buttons[i].disabled!==true&&buttons[i].getAttribute("aria-disabled")!=="true")return true;}return false;}catch(e){return false;}};',
+  'var inspect=function(){try{if(!document.documentElement||typeof MutationObserver!=="function"){report(true,false);return;}' +
+  'if(hasActiveMarker()){report(true,true);return;}' +
+  'if(pendingSubmission){var count=assistantCount();if(count>assistantCountAtSubmit&&hasReadySendControl()){pendingSubmission=false;}else{report(true,true);return;}}' +
+  'report(false,true);}catch(e){report(true,false);}};',
+  'var markSubmission=function(){pendingSubmission=true;assistantCountAtSubmit=assistantCount();report(true,true);};',
+  'var targetButton=function(target){try{if(target&&target.nodeType===3)target=target.parentElement;return target&&target.closest?target.closest("button,[role=button]"):null;}catch(e){return null;}};',
+  'var isSendButton=function(button){if(!button)return false;try{var label=((button.getAttribute("aria-label")||"")+" "+' +
+  '(button.getAttribute("data-testid")||"")+" "+(button.textContent||"")).toLowerCase();' +
+  'if(/send|submit|发送|提交/.test(label))return true;var form=button.closest("form");' +
+  'return button.type==="submit"&&!!form&&!!form.querySelector("textarea,[contenteditable=true]");}catch(e){return false;}};',
+  'var onSubmit=function(event){try{var form=event.target;if(form&&form.querySelector&&form.querySelector("textarea,[contenteditable=true]"))markSubmission();}catch(e){report(true,false);}};',
+  'var onClick=function(event){var button=targetButton(event.target);if(isSendButton(button)){markSubmission();return;}' +
+  'try{var target=event.target;if(target&&target.nodeType===3)target=target.parentElement;' +
+  'if(target&&target.closest&&target.closest("a[download]"))reportDownload(true,true);}catch(e){reportDownload(true,false);}};',
+  'var onMutations=function(records){try{var relevant=false;for(var i=0;i<records.length&&!relevant;i++){' +
+  'var record=records[i];if(record.type==="attributes"){relevant=true;continue;}' +
+  'for(var j=0;j<record.addedNodes.length&&!relevant;j++){var node=record.addedNodes[j];if(node.nodeType===1&&' +
+  '(node.matches(activeSelector+","+sendSelector)||(node.querySelector&&node.querySelector(activeSelector+","+sendSelector))))relevant=true;}' +
+  'for(var k=0;k<record.removedNodes.length&&!relevant;k++){var removed=record.removedNodes[k];if(removed.nodeType===1&&' +
+  '(removed.matches(activeSelector+","+sendSelector)||(removed.querySelector&&removed.querySelector(activeSelector+","+sendSelector))))relevant=true;}}' +
+  'if(relevant)inspect();}catch(e){report(true,false);}};',
+  'var attach=function(){try{if(!document.documentElement||typeof MutationObserver!=="function"){report(true,false);return;}' +
+  'if(observer)observer.disconnect();observer=new MutationObserver(onMutations);observer.observe(document.documentElement,{childList:true,subtree:true,' +
+  'attributes:true,attributeFilter:["aria-busy","data-is-streaming","data-streaming","data-status","data-message-status",' +
+  '"data-testid","aria-label","title","disabled","aria-disabled"],characterData:false});inspect();}catch(e){report(true,false);}};',
+  'document.addEventListener("submit",onSubmit,true);document.addEventListener("click",onClick,true);',
+  'window.addEventListener("pagehide",function(){if(observer){observer.disconnect();observer=null;}report(true,false);});',
+  'window.addEventListener("pageshow",attach);if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",attach,{once:true});else attach();',
+  '}catch(e){try{if(window.museNotifyBridge&&typeof window.museNotifyBridge.reportWebActivityState==="function")' +
+  'window.museNotifyBridge.reportWebActivityState(true,false);}catch(ignore){}}})();'
+].join('');
+
 // ---------------------------------------------------------------------------
 // One-shot numeric-only post-load performance probe (Iteration 15A)
 // ---------------------------------------------------------------------------
@@ -2720,6 +2768,7 @@ export const WEB_NOTIFICATION_BRIDGE_JS: string = withDomLifetime(WEB_NOTIFICATI
  */
 export function buildDefaultEnhancementScripts(): Array<ScriptItem> {
   const scripts: Array<ScriptItem> = [];
+  scripts.push({ script: WEB_BACKGROUND_ACTIVITY_SCRIPT, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: THEME_REPORT_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: HOVER_FIX_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: SHEET_REPLACEMENT_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });

@@ -58,8 +58,8 @@ const startBytes = documentStartLoad.reduce((total, item) => total + utf8Bytes(i
 const deferredBytes = deferred.reduce((total, item) => total + utf8Bytes(item.script), 0);
 assert.equal(utf8Bytes(web.WEB_NOTIFICATION_BRIDGE_JS), 55699,
   'notification bridge omits the retired always-accepting side receiver');
-assert.equal(startBytes, 66942,
-  'document-start load payload matches the host list after its after-paint icon exclusion');
+assert.equal(startBytes, 72154,
+  'document-start load payload includes synchronous activity tracking and excludes after-paint icon injection');
 assert.equal(deferredBytes, 13236,
   'document-end media lifecycle and perf probe byte count stays explicit');
 assert.doesNotMatch(web.WEB_NOTIFICATION_BRIDGE_JS,
@@ -67,9 +67,12 @@ assert.doesNotMatch(web.WEB_NOTIFICATION_BRIDGE_JS,
   'notification bridge does not inject or dispose the retired receiver or touch Turbopack');
 assert.equal(start.some(item => item.script === web.WEB_PERF_PROBE_JS), false,
   'post-parse perf probe stays out of document-start');
+assert.equal(start.some(item => item.script === web.WEB_BACKGROUND_ACTIVITY_SCRIPT), true,
+  'activity tracking installs before the page can submit work');
 assert.equal(start.some(item => item.script === web.OFFSCREEN_MEDIA_PAUSER_JS), false,
   'post-parse media pauser stays out of document-start');
 assert.equal(deferred.some(item => item.script === web.WEB_PERF_PROBE_JS), true);
+assert.equal(deferred.some(item => item.script === web.WEB_BACKGROUND_ACTIVITY_SCRIPT), false);
 assert.equal(deferred.some(item => item.script === web.OFFSCREEN_MEDIA_PAUSER_JS), true);
 assert.match(iconScript, /nav svg\{filter:opacity\(0\.999\);\}/,
   'SVG raster shield is limited to bottom navigation');

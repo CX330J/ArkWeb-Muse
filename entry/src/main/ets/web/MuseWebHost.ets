@@ -162,6 +162,9 @@ import {
   BF_CACHE_DEFAULT_SIZE,
   BF_CACHE_DEFAULT_TTL_SEC,
   MUSE_PERF_LOG_PREFIX,
+  MUSE_BACKGROUND_WEB_MODE_ACTIVE,
+  MUSE_BACKGROUND_WEB_MODE_INACTIVE,
+  MUSE_BACKGROUND_WEB_MODE_KEY,
   NOTIFY_BRIDGE_METHOD_LIST,
   POST_GATE_PREWARM_DEFER_MS,
   POST_GATE_PREWARM_FALLBACK_MS,
@@ -172,6 +175,7 @@ import {
   WebPerfSnapshot,
   WebPerfTracker,
   WebStartupLoadState,
+  WEB_BACKGROUND_TIMER_ACTIVITY,
   beginPostGatePrewarmEpoch,
   claimPostGatePrewarmEpoch,
   buildAcceptLanguageHeaders,
@@ -248,9 +252,6 @@ class ContinuityFrameCallback extends FrameCallback {
     this.task();
   }
 }
-export const MUSE_BACKGROUND_WEB_MODE_KEY: string = 'muse_background_web_lifecycle_mode';
-export const MUSE_BACKGROUND_WEB_MODE_ACTIVE: string = 'active-retained';
-export const MUSE_BACKGROUND_WEB_MODE_INACTIVE: string = 'inactive';
 function buildHostDeferredEnhancementScripts(): Array<ScriptItem> {
   return buildDeferredEnhancementScripts();
 }
@@ -554,9 +555,19 @@ export class MuseNotifyBridge {
   onNotificationInputIntent: () => void = (): void => {};
   notificationKeyboardDeferred: () => boolean = (): boolean => false;
   onSheetChange: (open: boolean) => void = (open: boolean): void => {};
+  onWebActivityState: (busy: boolean, known: boolean) => void = (busy: boolean, known: boolean): void => {};
+  onWebDownloadActivity: (busy: boolean, known: boolean) => void = (busy: boolean, known: boolean): void => {};
 
   setSheetOpen(open: boolean): void {
     this.onSheetChange(open === true);
+  }
+
+  reportWebActivityState(busy: boolean, known: boolean): void {
+    this.onWebActivityState(busy === true, known === true);
+  }
+
+  reportWebDownloadActivity(busy: boolean, known: boolean): void {
+    this.onWebDownloadActivity(busy === true, known === true);
   }
 
   notify(title: string, body: string, tag: string): void {
@@ -990,6 +1001,10 @@ export struct MuseWebHost {
     this.notificationForegroundPending = true;
     this.disposed = false;
     this.controllerAttached = false;
+    WEB_BACKGROUND_TIMER_ACTIVITY.markStreamingUnknown();
+    WEB_BACKGROUND_TIMER_ACTIVITY.reportDownloadPicker(false, true);
+    WEB_BACKGROUND_TIMER_ACTIVITY.reportRetention(
+      this.backgroundWebMode === MUSE_BACKGROUND_WEB_MODE_ACTIVE, true);
     this.loadStateUrl = '';
     this.loadStateCanGoBack = false;
     this.loadStateCanGoForward = false;
@@ -1040,6 +1055,20 @@ export struct MuseWebHost {
       if (this.isTrustedBridgePage() && this.onWebNotificationCallback) {
         this.onWebNotificationCallback(title, body, tag, scope);
       }
+    };
+    this.notifyBridge.onWebActivityState = (busy: boolean, known: boolean): void => {
+      if (this.disposed || !this.isTrustedBridgePage()) {
+        WEB_BACKGROUND_TIMER_ACTIVITY.reportStreaming(true, false);
+        return;
+      }
+      WEB_BACKGROUND_TIMER_ACTIVITY.reportStreaming(busy, known);
+    };
+    this.notifyBridge.onWebDownloadActivity = (busy: boolean, known: boolean): void => {
+      if (this.disposed || !this.isTrustedBridgePage()) {
+        WEB_BACKGROUND_TIMER_ACTIVITY.reportDownloadPicker(true, false);
+        return;
+      }
+      WEB_BACKGROUND_TIMER_ACTIVITY.reportDownloadPicker(busy, known);
     };
     this.notifyBridge.onCancel = (tag: string): void => {
       if (this.isTrustedBridgePage() && this.onWebNotificationCancel) {
@@ -1264,11 +1293,13 @@ export struct MuseWebHost {
   }
 
   private syncWebActivity(): void {
+    const keepActive: boolean = !this.nativeForeground &&
+      this.backgroundWebMode === MUSE_BACKGROUND_WEB_MODE_ACTIVE;
+    WEB_BACKGROUND_TIMER_ACTIVITY.reportRetention(
+      this.backgroundWebMode === MUSE_BACKGROUND_WEB_MODE_ACTIVE, true);
     if (!this.canTouchController()) {
       return;
     }
-    const keepActive: boolean = !this.nativeForeground &&
-      this.backgroundWebMode === MUSE_BACKGROUND_WEB_MODE_ACTIVE;
     if (!this.nativeForeground && !keepActive && !this.webMarkedInactive && !isFilePickerActive()) {
       try {
         this.controller.onInactive();
@@ -2625,7 +2656,7 @@ export struct MuseWebHost {
           .javaScriptProxy({
             object: this.notifyBridge,
             name: 'museNotifyBridge',
-            methodList: NOTIFY_BRIDGE_METHOD_LIST,
+            methodList: NOTIFY_BRIDGE_METHOD_LIST.concat(['reportWebActivityState', 'reportWebDownloadActivity']),
             controller: this.controller,
             permission: NOTIFY_BRIDGE_PERMISSION
           })
@@ -2657,6 +2688,7 @@ export struct MuseWebHost {
             }
             this.clearInitialRetryTimer();
             this.controllerAttached = true;
+            WEB_BACKGROUND_TIMER_ACTIVITY.markStreamingUnknown();
             this.syncWebActivity();
             this.notifyBridge.onNotificationInputIntent = (): void => {
               if (this.isTrustedBridgePage()) {
@@ -2721,7 +2753,10 @@ export struct MuseWebHost {
             }
           })
           .onDownloadStart((event: OnDownloadStartEvent): void => {
-            if (!this.disposed) { this.onWebDownloadStart(event.url); }
+            if (!this.disposed) {
+              WEB_BACKGROUND_TIMER_ACTIVITY.reportDownloadPicker(true, true);
+              this.onWebDownloadStart(event.url);
+            }
           })
           .onConsole((event: OnConsoleEvent): boolean => {
             // [MUSE_PERF] is the in-page, numeric-only post-load probe
@@ -2799,6 +2834,7 @@ export struct MuseWebHost {
             if (this.disposed) {
               return;
             }
+            WEB_BACKGROUND_TIMER_ACTIVITY.markStreamingUnknown();
             this.iconBoostDispatched = false;
             this.onWebSheetChange?.(false);
             if (event.url === 'about:blank' ||
@@ -3106,9 +3142,13 @@ export struct MuseWebHost {
             }
           })
           .onShowFileSelector((event: OnShowFileSelectorEvent) => {
+            WEB_BACKGROUND_TIMER_ACTIVITY.reportPicker(true, true);
             if (this.onShowFileSelectorCallback) {
-              return this.onShowFileSelectorCallback(event);
+              const handled: boolean = this.onShowFileSelectorCallback(event);
+              WEB_BACKGROUND_TIMER_ACTIVITY.reportPicker(isFilePickerActive(), true);
+              return handled;
             }
+            WEB_BACKGROUND_TIMER_ACTIVITY.reportPicker(false, true);
             return false;
           })
           .onPermissionRequest((event: OnPermissionRequestEvent) => {

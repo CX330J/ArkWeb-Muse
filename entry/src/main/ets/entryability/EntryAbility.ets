@@ -15,6 +15,7 @@
  * loadContent('pages/Index') stays intact — Phase 2 wires the full host.
  */
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { webview } from '@kit.ArkWeb';
 import { display, KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { BusinessError, deviceInfo, emitter } from '@kit.BasicServicesKit';
 import { i18n } from '@kit.LocalizationKit';
@@ -45,6 +46,12 @@ import {
   NotificationRoute,
   serializeNotificationRoute
 } from '../core/notifications/NotificationModels';
+import { isFilePickerActive } from '../web/WebFileChooser';
+import {
+  WEB_BACKGROUND_TIMER_ACTIVITY,
+  pauseAllWebTimersIfIdle,
+  resumeAllWebTimers
+} from '../web/WebLifecycle';
 
 const TAG: string = 'ArkWebMuseAbility';
 const WEB_THEME_EVENT: string = 'museWebTheme';
@@ -451,6 +458,13 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    resumeAllWebTimers((): void => {
+      try {
+        webview.WebviewController.resumeAllTimers();
+      } catch (err) {
+        appLogger.warn(TAG, 'web timer resume unavailable');
+      }
+    });
     this.abilityVisible = true;
     this.cancelBackgroundTailDelay();
     const foregroundWindow: window.Window | null = this.mainWindow;
@@ -464,6 +478,9 @@ export default class EntryAbility extends UIAbility {
     }
     const coordinator: AppCoordinator = AppCoordinator.acquireShared();
     coordinator.onAbilityForeground();
+    WEB_BACKGROUND_TIMER_ACTIVITY.reportPicker(isFilePickerActive(), true);
+    WEB_BACKGROUND_TIMER_ACTIVITY.reportDownloadPicker(false, true);
+    WEB_BACKGROUND_TIMER_ACTIVITY.reportBackgroundWork(false, true);
     AppStorage.setOrCreate(APP_FOREGROUND_KEY, true);
     this.reapplyForegroundStatusBar();
   }
@@ -476,6 +493,15 @@ export default class EntryAbility extends UIAbility {
     this.abilityVisible = false;
     coordinator.onAbilityBackground();
     AppStorage.setOrCreate(APP_FOREGROUND_KEY, false);
+    WEB_BACKGROUND_TIMER_ACTIVITY.reportPicker(isFilePickerActive(), true);
+    WEB_BACKGROUND_TIMER_ACTIVITY.reportBackgroundWork(coordinator.hasPendingBackgroundTail(), true);
+    pauseAllWebTimersIfIdle(true, WEB_BACKGROUND_TIMER_ACTIVITY.snapshot(), (): void => {
+      try {
+        webview.WebviewController.pauseAllTimers();
+      } catch (err) {
+        appLogger.warn(TAG, 'web timer pause unavailable');
+      }
+    });
     this.requestBackgroundTailDelay(coordinator).catch((): void => {
       appLogger.warn(TAG, 'transient tail unavailable');
     });
