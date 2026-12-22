@@ -479,6 +479,7 @@ export default class EntryAbility extends UIAbility {
     const coordinator: AppCoordinator = AppCoordinator.acquireShared();
     coordinator.onAbilityForeground();
     WEB_BACKGROUND_TIMER_ACTIVITY.reportPicker(isFilePickerActive(), true);
+    WEB_BACKGROUND_TIMER_ACTIVITY.reportDownloadPicker(false, true);
     WEB_BACKGROUND_TIMER_ACTIVITY.reportBackgroundWork(false, true);
     AppStorage.setOrCreate(APP_FOREGROUND_KEY, true);
     this.reapplyForegroundStatusBar();

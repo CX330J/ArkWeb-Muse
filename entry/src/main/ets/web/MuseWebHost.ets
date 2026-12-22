@@ -556,6 +556,7 @@ export class MuseNotifyBridge {
   notificationKeyboardDeferred: () => boolean = (): boolean => false;
   onSheetChange: (open: boolean) => void = (open: boolean): void => {};
   onWebActivityState: (busy: boolean, known: boolean) => void = (busy: boolean, known: boolean): void => {};
+  onWebDownloadActivity: (busy: boolean, known: boolean) => void = (busy: boolean, known: boolean): void => {};
 
   setSheetOpen(open: boolean): void {
     this.onSheetChange(open === true);
@@ -563,6 +564,10 @@ export class MuseNotifyBridge {
 
   reportWebActivityState(busy: boolean, known: boolean): void {
     this.onWebActivityState(busy === true, known === true);
+  }
+
+  reportWebDownloadActivity(busy: boolean, known: boolean): void {
+    this.onWebDownloadActivity(busy === true, known === true);
   }
 
   notify(title: string, body: string, tag: string): void {
@@ -997,6 +1002,7 @@ export struct MuseWebHost {
     this.disposed = false;
     this.controllerAttached = false;
     WEB_BACKGROUND_TIMER_ACTIVITY.markStreamingUnknown();
+    WEB_BACKGROUND_TIMER_ACTIVITY.reportDownloadPicker(false, true);
     WEB_BACKGROUND_TIMER_ACTIVITY.reportRetention(
       this.backgroundWebMode === MUSE_BACKGROUND_WEB_MODE_ACTIVE, true);
     this.loadStateUrl = '';
@@ -1056,6 +1062,13 @@ export struct MuseWebHost {
         return;
       }
       WEB_BACKGROUND_TIMER_ACTIVITY.reportStreaming(busy, known);
+    };
+    this.notifyBridge.onWebDownloadActivity = (busy: boolean, known: boolean): void => {
+      if (this.disposed || !this.isTrustedBridgePage()) {
+        WEB_BACKGROUND_TIMER_ACTIVITY.reportDownloadPicker(true, false);
+        return;
+      }
+      WEB_BACKGROUND_TIMER_ACTIVITY.reportDownloadPicker(busy, known);
     };
     this.notifyBridge.onCancel = (tag: string): void => {
       if (this.isTrustedBridgePage() && this.onWebNotificationCancel) {
@@ -2642,7 +2655,7 @@ export struct MuseWebHost {
           .javaScriptProxy({
             object: this.notifyBridge,
             name: 'museNotifyBridge',
-            methodList: NOTIFY_BRIDGE_METHOD_LIST.concat(['reportWebActivityState']),
+            methodList: NOTIFY_BRIDGE_METHOD_LIST.concat(['reportWebActivityState', 'reportWebDownloadActivity']),
             controller: this.controller,
             permission: NOTIFY_BRIDGE_PERMISSION
           })
@@ -2739,7 +2752,10 @@ export struct MuseWebHost {
             }
           })
           .onDownloadStart((event: OnDownloadStartEvent): void => {
-            if (!this.disposed) { this.onWebDownloadStart(event.url); }
+            if (!this.disposed) {
+              WEB_BACKGROUND_TIMER_ACTIVITY.reportDownloadPicker(true, true);
+              this.onWebDownloadStart(event.url);
+            }
           })
           .onConsole((event: OnConsoleEvent): boolean => {
             // [MUSE_PERF] is the in-page, numeric-only post-load probe

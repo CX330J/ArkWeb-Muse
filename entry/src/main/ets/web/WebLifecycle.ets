@@ -28,6 +28,8 @@ export interface WebBackgroundTimerActivitySnapshot {
   transferBusy: boolean;
   pickerKnown: boolean;
   pickerBusy: boolean;
+  downloadPickerKnown: boolean;
+  downloadPickerBusy: boolean;
   retentionKnown: boolean;
   retentionBusy: boolean;
   backgroundWorkKnown: boolean;
@@ -41,6 +43,8 @@ export class WebBackgroundTimerActivitySignal {
   private transferBusy: boolean = true;
   private pickerKnown: boolean = false;
   private pickerBusy: boolean = true;
+  private downloadPickerKnown: boolean = false;
+  private downloadPickerBusy: boolean = true;
   private retentionKnown: boolean = false;
   private retentionBusy: boolean = true;
   private backgroundWorkKnown: boolean = false;
@@ -59,6 +63,11 @@ export class WebBackgroundTimerActivitySignal {
   reportPicker(busy: boolean, known: boolean): void {
     this.pickerKnown = known === true;
     this.pickerBusy = this.pickerKnown ? busy === true : true;
+  }
+
+  reportDownloadPicker(busy: boolean, known: boolean): void {
+    this.downloadPickerKnown = known === true;
+    this.downloadPickerBusy = this.downloadPickerKnown ? busy === true : true;
   }
 
   reportRetention(busy: boolean, known: boolean): void {
@@ -83,6 +92,8 @@ export class WebBackgroundTimerActivitySignal {
       transferBusy: this.transferBusy,
       pickerKnown: this.pickerKnown,
       pickerBusy: this.pickerBusy,
+      downloadPickerKnown: this.downloadPickerKnown,
+      downloadPickerBusy: this.downloadPickerBusy,
       retentionKnown: this.retentionKnown,
       retentionBusy: this.retentionBusy,
       backgroundWorkKnown: this.backgroundWorkKnown,
@@ -101,6 +112,7 @@ export function shouldPauseAllWebTimers(abilityInBackground: boolean,
     activity.streamingKnown === true && activity.streamingBusy === false &&
     activity.transferKnown === true && activity.transferBusy === false &&
     activity.pickerKnown === true && activity.pickerBusy === false &&
+    activity.downloadPickerKnown === true && activity.downloadPickerBusy === false &&
     activity.retentionKnown === true && activity.retentionBusy === false &&
     activity.backgroundWorkKnown === true && activity.backgroundWorkBusy === false;
 }

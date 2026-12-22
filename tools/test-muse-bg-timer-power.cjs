@@ -51,6 +51,7 @@ function newIdleSignal(policy) {
   signal.reportStreaming(false, true);
   signal.reportTransfer(false, true);
   signal.reportPicker(false, true);
+  signal.reportDownloadPicker(false, true);
   signal.reportRetention(false, true);
   signal.reportBackgroundWork(false, true);
   return signal;
@@ -73,6 +74,7 @@ function testGateMatrix(policy) {
     ['streaming', 'reportStreaming'],
     ['transfer', 'reportTransfer'],
     ['picker', 'reportPicker'],
+    ['download picker', 'reportDownloadPicker'],
     ['retention', 'reportRetention'],
     ['background work', 'reportBackgroundWork']
   ];
@@ -100,6 +102,8 @@ function testLifecycleWiring() {
   assert.ok(resumeAt >= 0 && !foreground.slice(0, resumeAt).includes('if ('),
     'foreground calls resume before any conditional path');
   assert.match(foreground, /webview\.WebviewController\.resumeAllTimers\(\)/);
+  assert.match(foreground, /reportDownloadPicker\(false, true\)/,
+    'foreground return clears a completed download-picker hop');
   assert.match(background, /WEB_BACKGROUND_TIMER_ACTIVITY\.reportPicker\(isFilePickerActive\(\), true\)/);
   assert.match(background, /reportBackgroundWork\(coordinator\.hasPendingBackgroundTail\(\), true\)/);
   assert.match(background, /pauseAllWebTimersIfIdle\(true, WEB_BACKGROUND_TIMER_ACTIVITY\.snapshot\(\)/);
@@ -110,6 +114,10 @@ function testLifecycleWiring() {
     'active-retained mode blocks timer pause even before the storage watcher runs');
   assert.match(index, /reportTransfer\(snap\.downloadState\.isDownloading, true\)/,
     'native download state publishes transfer activity synchronously with coordinator snapshots');
+  assert.match(index, /reportDownloadPicker\(true, true\)/,
+    'completed save/open handoff stays busy until foreground return');
+  assert.match(host, /reportDownloadPicker\(true, true\)/,
+    'native download start marks a pending destination-picker hop');
 }
 
 function testWebActivityScript() {
@@ -123,6 +131,8 @@ function testWebActivityScript() {
     'submission activity is captured in the capture phase');
   assert.match(enhancements, /document\.addEventListener\("click",onClick,true\)/,
     'send-button activity is captured synchronously');
+  assert.match(enhancements, /target\.closest\("a\[download\]"\)\)reportDownload\(true,true\)/,
+    'download link marks the picker handoff before the native download bridge');
   assert.match(enhancements, /report\(true,false\)/,
     'script failures report unknown/busy rather than idle');
   assert.match(host, /WEB_BACKGROUND_TIMER_ACTIVITY\.reportStreaming\(busy, known\)/,

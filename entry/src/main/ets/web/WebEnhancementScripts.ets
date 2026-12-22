@@ -2494,6 +2494,8 @@ export const WEB_BACKGROUND_ACTIVITY_SCRIPT: string = [
   'var report=function(busy,known){try{var bridge=window.museNotifyBridge;if(!bridge||typeof bridge.reportWebActivityState!=="function")return;' +
   'busy=busy===true;known=known===true;if(known===reportedKnown&&busy===reportedBusy)return;' +
   'bridge.reportWebActivityState(busy,known);reportedKnown=known;reportedBusy=busy;}catch(e){}};',
+  'var reportDownload=function(busy,known){try{var bridge=window.museNotifyBridge;if(!bridge||typeof bridge.reportWebDownloadActivity!=="function")return;' +
+  'bridge.reportWebDownloadActivity(busy===true,known===true);}catch(e){}};',
   'var hasActiveMarker=function(){try{return !!document.querySelector(activeSelector);}catch(e){return true;}};',
   'var hasReadySendControl=function(){try{var buttons=document.querySelectorAll(sendSelector);for(var i=0;i<buttons.length;i++){' +
   'if(buttons[i].disabled!==true&&buttons[i].getAttribute("aria-disabled")!=="true")return true;}return false;}catch(e){return false;}};',
@@ -2508,7 +2510,9 @@ export const WEB_BACKGROUND_ACTIVITY_SCRIPT: string = [
   'if(/send|submit|发送|提交/.test(label))return true;var form=button.closest("form");' +
   'return button.type==="submit"&&!!form&&!!form.querySelector("textarea,[contenteditable=true]");}catch(e){return false;}};',
   'var onSubmit=function(event){try{var form=event.target;if(form&&form.querySelector&&form.querySelector("textarea,[contenteditable=true]"))markSubmission();}catch(e){report(true,false);}};',
-  'var onClick=function(event){var button=targetButton(event.target);if(isSendButton(button))markSubmission();};',
+  'var onClick=function(event){var button=targetButton(event.target);if(isSendButton(button)){markSubmission();return;}' +
+  'try{var target=event.target;if(target&&target.nodeType===3)target=target.parentElement;' +
+  'if(target&&target.closest&&target.closest("a[download]"))reportDownload(true,true);}catch(e){reportDownload(true,false);}};',
   'var onMutations=function(records){try{var relevant=false;for(var i=0;i<records.length&&!relevant;i++){' +
   'var record=records[i];if(record.type==="attributes"){relevant=true;continue;}' +
   'for(var j=0;j<record.addedNodes.length&&!relevant;j++){var node=record.addedNodes[j];if(node.nodeType===1&&' +
