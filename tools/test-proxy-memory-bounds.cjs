@@ -324,7 +324,7 @@ function policyWith(overrides) {
     assert.equal(SubscriptionUpdater.inFlight, null);
     assert.equal(subs.refreshed.length, 1);
 
-    // Busy skip must not consume the 30-minute throttle.
+    // Busy skip must not consume the persisted 8-hour idle window.
     reset();
     const busySubs = fakeSubs();
     assert.equal(await SubscriptionUpdater.maybeUpdate(busySubs, () => true, async () => true), null);
@@ -375,6 +375,37 @@ function policyWith(overrides) {
     }
     const recovered = await SubscriptionUpdater.maybeUpdate(fakeSubs(), () => false, async () => true);
     assert.equal(recovered.updated, true);
+
+    // A new process restores lastCheckedAt and skips another due-check round
+    // until the configured idle TTL expires.
+    reset();
+    const memory = new Map();
+    const prefs = {
+      getNumber(key, fallback) { return memory.has(key) ? memory.get(key) : fallback; },
+      async putNumber(key, value) { memory.set(key, value); }
+    };
+    const wallClock = Date.now;
+    let now = 10 * 60 * 60 * 1000;
+    Date.now = () => now;
+    try {
+      const persistent = fakeSubs();
+      const first = await SubscriptionUpdater.maybeUpdate(persistent, () => false, async () => true,
+        undefined, prefs);
+      assert.equal(first.updated, true);
+      assert.equal(memory.get('subscriptions.autoLastCheckedAt'), now);
+      SubscriptionUpdater.lastCheckAt = 0;
+      now += 60 * 60 * 1000;
+      assert.equal(await SubscriptionUpdater.maybeUpdate(persistent, () => false, async () => true,
+        undefined, prefs), null);
+      assert.equal(persistent.refreshed.length, 1, 'cold restart stays inside the persisted idle window');
+      now += 8 * 60 * 60 * 1000;
+      const afterIdle = await SubscriptionUpdater.maybeUpdate(persistent, () => false, async () => true,
+        undefined, prefs);
+      assert.equal(afterIdle.updated, true);
+      assert.equal(persistent.refreshed.length, 2, 'due checks resume after the persisted idle TTL');
+    } finally {
+      Date.now = wallClock;
+    }
   });
 
   console.log('Proxy memory bounds: ' + count + ' behavior tests passed.');

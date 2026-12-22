@@ -1,7 +1,8 @@
 'use strict';
 
-// The comparison workers must be cancelled when slot-0 proof fails and after
-// the background comparison window completes, without delaying gate opening.
+// Cold-start remembered boot performs exactly one verified route proof. It
+// must not launch background comparison /delay probes or post-boot pool
+// sweeps, whether the proof succeeds or fails (P0 probe budget).
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -18,7 +19,7 @@ harness._compile(fs.readFileSync(networkHarnessPath, 'utf8').split('(async () =>
   '\nmodule.exports = { ProxyManagerImpl, ProxyRuntimeState, ProxyMode, NetworkWatcher, log };',
 networkHarnessPath);
 const { ProxyManagerImpl, ProxyRuntimeState: State, ProxyMode: Mode, NetworkWatcher, log } = harness.exports;
-// Use real timers for compareProbeWindow's bounded 350 ms success grace.
+// Use real timers so any stray background work would still be observable.
 global.setTimeout = originalSetTimeout;
 global.clearTimeout = originalClearTimeout;
 
@@ -28,16 +29,14 @@ const start = source.indexOf('private async tryPipelinedRememberedBoot');
 const end = source.indexOf('private async tryHandoffPlan', start);
 assert.ok(start >= 0 && end > start, 'remembered boot method is present');
 const method = source.slice(start, end);
-assert.match(method, /const comparisonPending: Set<\(\) => void> = new Set/);
-assert.match(method, /this\.probeDelay\(name, PRIMARY_PROBE_URL, remaining, false, comparisonPending\)/);
-assert.match(method, /comparing = false;\s*cancelComparison\(\);/);
-assert.match(method, /comparison\.then\(async \(rows: Array<RouteSample>\)/);
-assert.doesNotMatch(method, /await comparison/);
-assert.match(method, /comparing = false;\s*cancelComparison\(\);\s*\}\)\.catch/);
-assert.match(method, /if \(!current\(\)\) \{\s*comparing = false;\s*cancelComparison\(\);\s*return;/);
+assert.equal((method.match(/this\.selectVerifiedRoute\(/g) || []).length, 1,
+  'the remembered boot owns exactly one verified route proof');
+assert.doesNotMatch(method, /compareProbeWindow|comparisonPending|cancelComparison/);
+assert.doesNotMatch(method, /this\.probeDelay\(/);
+assert.doesNotMatch(method, /schedulePostBootPoolReplenish|schedulePostBootSilentWarmup/);
 assert.doesNotMatch(method, /console\.log\(['"]DEBUG/);
 
-function fixture(proofResult, holdRememberedProbe) {
+function fixture(proofResult) {
   const manager = new ProxyManagerImpl(log);
   manager.state = State.RUNNING;
   manager.mode = Mode.STANDARD;
@@ -66,49 +65,42 @@ function fixture(proofResult, holdRememberedProbe) {
   manager.clearSelectionErrors = () => {};
   manager.persistStickyState = () => {};
 
-  let released = 0;
-  manager.probeDelay = (name, url, timeout, cacheResult, pending) => {
-    if (!holdRememberedProbe && name === 'Remembered') return Promise.resolve(50);
-    let resolveProbe;
-    let active = true;
-    const operation = new Promise(resolve => { resolveProbe = resolve; });
-    const cancel = () => {
-      if (!active) return;
-      active = false;
-      released++;
-      pending.delete(cancel);
-      resolveProbe(-2);
-    };
-    pending.add(cancel);
-    return operation;
-  };
-  return { manager, released: () => released };
+  let probes = 0, proofs = 0, sweeps = 0;
+  const proof = manager.selectVerifiedRoute;
+  manager.selectVerifiedRoute = (...args) => { proofs++; return proof(...args); };
+  manager.probeDelay = async () => { probes++; return 50; };
+  manager.schedulePostBootPoolReplenish = () => { sweeps++; };
+  manager.schedulePostBootSilentWarmup = () => { sweeps++; };
+  return { manager, counts: () => ({ probes, proofs, sweeps }) };
 }
 
-async function verifyFailureReleasesPendingProbes() {
-  const { manager, released } = fixture(-1, true);
+async function verifyFailureStartsNoProbes() {
+  const { manager, counts } = fixture(-1);
   const completed = await manager.tryPipelinedRememberedBoot(7);
-  assert.equal(completed, false, 'a failed slot-0 proof must stop the comparison');
-  assert.equal(released(), 2, 'all active comparison probes are cancelled on proof failure');
+  assert.equal(completed, false, 'a failed slot-0 proof hands over to the bounded startup fallback');
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.deepEqual(counts(), { probes: 0, proofs: 1, sweeps: 0 },
+    'a failed proof starts no comparison probe or pool sweep');
 }
 
-async function verifyCompletedComparisonReleasesLingeringProbe() {
-  const { manager, released } = fixture(50, false);
+async function verifySuccessStartsNoBackgroundComparison() {
+  const { manager, counts } = fixture(50);
   const started = Date.now();
   const completed = await manager.tryPipelinedRememberedBoot(7);
   const elapsed = Date.now() - started;
   assert.equal(completed, true, 'the verified remembered route remains eligible');
-  assert.ok(elapsed < 200, 'gate eligibility returns before the bounded background comparison grace');
-  assert.equal(released(), 0, 'the candidate comparison remains safely in the background');
-  await new Promise(resolve => setTimeout(resolve, 2300));
-  assert.equal(released(), 1, 'the unfinished candidate probe is cancelled when comparison completes');
+  assert.ok(elapsed < 200, 'gate eligibility returns right after the single proof');
+  assert.equal(manager.lastBootSlot0Hit, true);
+  await new Promise(resolve => setTimeout(resolve, 400));
+  assert.deepEqual(counts(), { probes: 0, proofs: 1, sweeps: 0 },
+    'a successful proof ends cold-start probing');
 }
 
 (async () => {
   try {
-    await verifyFailureReleasesPendingProbes();
-    await verifyCompletedComparisonReleasesLingeringProbe();
-    console.log('Handoff comparison cancellation: failure and completed-window behavior passed.');
+    await verifyFailureStartsNoProbes();
+    await verifySuccessStartsNoBackgroundComparison();
+    console.log('Remembered boot: one verified proof, no comparison probes or sweeps on success and failure.');
   } finally {
     NetworkWatcher.stop();
     global.setTimeout = originalSetTimeout;

@@ -5,8 +5,8 @@
  *  - FOREGROUND ONLY: callers (Phase 2 page lifecycle) invoke maybeUpdate()
  *    when returning to foreground / on timers. Background updates fight the
  *    continuous task and kernel rebuilds.
- *  - 30-MIN THROTTLE between checks so frequent foreground returns do not
- *    re-read the registry every time.
+ *  - Persisted 8-HOUR IDLE WINDOW so cold process restarts do not repeat due
+ *    checks and fetches on every launch.
  *  - SKIP WHEN BUSY: refreshing the active subscription may restart the
  *    kernel; interleaving with a mode switch or probe batch fails both.
  *  - NEVER auto-updates a subscription that has never been fetched
@@ -18,12 +18,15 @@
 
 import { redactUrlSecrets, Subscriptions } from './Subscriptions';
 import { SubscriptionRecord } from '../../contracts/ProxyContracts';
+import { IPreferencesStore } from '../../contracts/CoreContracts';
 import { appLogger } from '../../core/logging/SafeLogger';
 
 /** Default hours when the subscription did not declare an interval. */
 const DEFAULT_INTERVAL_HOURS: number = 24;
-/** Minimum gap between checks (30 minutes). */
-const CHECK_THROTTLE_MS: number = 30 * 60 * 1000;
+/** Persisted idle window between automatic due checks (8 hours). */
+export const SUBSCRIPTION_CHECK_IDLE_TTL_MS: number = 8 * 60 * 60 * 1000;
+const CHECK_THROTTLE_MS: number = SUBSCRIPTION_CHECK_IDLE_TTL_MS;
+const LAST_CHECKED_AT_KEY: string = 'subscriptions.autoLastCheckedAt';
 
 export interface UpdateOutcome {
   updated: boolean;
@@ -65,16 +68,20 @@ export class SubscriptionUpdater {
    * round was skipped (throttled / busy / nothing due / nothing updated).
    */
   static maybeUpdate(subs: Subscriptions, isBusy: () => boolean,
-    onActiveUpdated: () => Promise<boolean>, hooks?: UpdateHooks): Promise<UpdateOutcome | null> {
+    onActiveUpdated: () => Promise<boolean>, hooks?: UpdateHooks,
+    prefs?: IPreferencesStore): Promise<UpdateOutcome | null> {
     if (SubscriptionUpdater.inFlight !== null) {
       return SubscriptionUpdater.inFlight;
     }
     const now: number = Date.now();
-    if (now - SubscriptionUpdater.lastCheckAt < CHECK_THROTTLE_MS) {
+    const persistedCheckAt: number = prefs !== undefined
+      ? prefs.getNumber(LAST_CHECKED_AT_KEY, 0) : 0;
+    const latestCheckAt: number = Math.max(SubscriptionUpdater.lastCheckAt, persistedCheckAt);
+    if (now - latestCheckAt < CHECK_THROTTLE_MS) {
       return Promise.resolve(null);
     }
     const task: Promise<UpdateOutcome | null> =
-      SubscriptionUpdater.run(subs, isBusy, onActiveUpdated, hooks).then(
+      SubscriptionUpdater.run(subs, isBusy, onActiveUpdated, hooks, prefs).then(
         (value: UpdateOutcome | null): UpdateOutcome | null => {
           SubscriptionUpdater.inFlight = null;
           return value;
@@ -97,7 +104,8 @@ export class SubscriptionUpdater {
   }
 
   private static async run(subs: Subscriptions, isBusy: () => boolean,
-    onActiveUpdated: () => Promise<boolean>, hooks?: UpdateHooks): Promise<UpdateOutcome | null> {
+    onActiveUpdated: () => Promise<boolean>, hooks?: UpdateHooks,
+    prefs?: IPreferencesStore): Promise<UpdateOutcome | null> {
     await subs.init();
     const now: number = Date.now();
     const signatureHook: (() => string) | undefined =
@@ -116,16 +124,16 @@ export class SubscriptionUpdater {
       }
     }
     if (due.length === 0) {
-      SubscriptionUpdater.lastCheckAt = now;
+      await SubscriptionUpdater.recordLastCheck(now, prefs);
       return null;
     }
     // Kernel busy (switching / probing): do not interleave. The throttle is
     // deliberately NOT advanced: a foreground return that lands during a mode
-    // switch must not postpone the next attempt by a full 30 minutes.
+    // switch must not postpone the next attempt by the full idle window.
     if (isBusy()) {
       return null;
     }
-    SubscriptionUpdater.lastCheckAt = now;
+    await SubscriptionUpdater.recordLastCheck(now, prefs);
     const activeId: string = subs.getActiveId();
     let updatedAny: boolean = false;
     let errorText: string = '';
@@ -170,5 +178,16 @@ export class SubscriptionUpdater {
       subscriptionId: activeId,
       error: errorText.length > 0 ? errorText : undefined
     };
+  }
+
+  private static async recordLastCheck(now: number, prefs?: IPreferencesStore): Promise<void> {
+    SubscriptionUpdater.lastCheckAt = now;
+    if (prefs === undefined) { return; }
+    try {
+      await prefs.putNumber(LAST_CHECKED_AT_KEY, now);
+    } catch (err) {
+      // Throttling is best-effort; a storage fault must not hide a due refresh.
+      appLogger.warn('SubscriptionUpdater', 'last-check timestamp could not be persisted');
+    }
   }
 }

@@ -285,8 +285,6 @@ import {
   DelayBatchCollector,
   formatBatchPingSummary,
   formatChainApplyFailure,
-  formatConfigSavedToast,
-  filterSaveRequiresKernelRestart,
   formatSubscriptionActivatedToast,
   formatSubscriptionRefreshToast,
   hasImportedNodes,
@@ -405,14 +403,6 @@ const UPDATE_SILENT_CHECK_DELAY_MS: number = 3000;
 const UPDATE_GATE_RETRY_DELAY_MS: number = 30000;
 const UPDATE_GATE_MAX_RETRIES: number = 3;
 const UPDATE_FAILURE_COOLDOWN_MS: number = 300000;
-
-/**
- * Delay before the automatic DIRECT (直连) standby pre-warm after a cold
- * start (ms). Late enough that the first paint, the HUKS restore and a
- * startup proxy acquisition win the race; early enough that the node list
- * lights up while the user is still on the first screen.
- */
-const DIRECT_PREWARM_STARTUP_DELAY_MS: number = 2000;
 
 /**
  * Delay before re-arming the automatic DIRECT pre-warm after the runtime
@@ -1390,6 +1380,12 @@ export class AppCoordinator {
    */
   private chainSaveRequestSeq: number = 0;
   private filterSaveRequestSeq: number = 0;
+  /** Coalesced off-UI durable write for filter preferences. */
+  private filterPersistTimerId: number = -1;
+  private filterPersistRevision: number = 0;
+  private filterPersistCompletedRevision: number = 0;
+  private filterPersistJson: string = '';
+  private filterPersistRunning: boolean = false;
   /**
    * Signature of the chain config the RUNNING kernel was actually built with.
    * Saving the same draft twice must not drop live connections (P2-APP-3), but
@@ -1724,11 +1720,9 @@ export class AppCoordinator {
       // boot) so the first paint and the startup proxy acquisition are never
       // delayed. Manual taps bypass the cooldown (checkForAppUpdate(true)).
       this.scheduleSilentUpdateCheck();
-      // Iter 54: automatic DIRECT (直连) standby pre-warm. ~2 s after
-      // bootstrap, if the runtime is (and stays) IDLE with fewer than 12
-      // confirmed-alive nodes, gently probe in the background until the
-      // 12-alive target is met — ArkWeb is never pointed at the probe kernel.
-      this.scheduleDirectPrewarm(DIRECT_PREWARM_STARTUP_DELAY_MS);
+      // Cold start projects persisted pool samples immediately. Full-pool
+      // probing is left to an explicit screening action or a failed live boot
+      // route proof instead of an automatic DIRECT standby pre-warm.
       // Boot the required proxy/chain now: the network watcher's initial
       // refreshNow() evaluates + applies automation (verified exit), while a
       // manual saved setting boots enable() directly. Either way the gate only
@@ -2609,17 +2603,144 @@ export class AppCoordinator {
     return normalizePoolTargetCount(value);
   }
 
-  /** Push the filter's silent-screen policy into the live ProxyManager. */
-  private syncSilentScreenPolicy(config: NodeFilterConfig): void {
+  /**
+   * Push the filter's silent-screen policy into the live ProxyManager.
+   * Disabling always cancels a pending DIRECT pre-warm; `allowDirectPrewarm`
+   * only gates arming a new one, so a preference save never starts a probe.
+   */
+  private syncSilentScreenPolicy(config: NodeFilterConfig, allowDirectPrewarm: boolean = true): void {
     this.proxyManager.setAutoSelectScoreWeights(config.autoSelectWeights);
     this.proxyManager.setAutoSilentScreenEnabled(config.autoSilentScreen !== false,
       this.clampMinAliveThreshold(config.minAliveThreshold));
     if (!this.initialized || this.disposed) { return; }
     if (config.autoSilentScreen === false) {
       this.cancelDirectPrewarm();
-    } else if (this.pageVisible && this.proxySnapshot.state === ProxyRuntimeState.IDLE) {
+    } else if (allowDirectPrewarm && this.pageVisible &&
+      this.proxySnapshot.state === ProxyRuntimeState.IDLE) {
       this.scheduleDirectPrewarm(120);
     }
+  }
+
+  /** Fields that change the chained proxy pool composed by buildChainInjection. */
+  private chainRoutingFilterSignature(config: NodeFilterConfig): string {
+    return JSON.stringify([
+      config.excludeMetadataNodes,
+      config.allowedProtocols,
+      config.blockedRegions,
+      config.preferredRegions,
+      config.dedupeMode,
+      config.maxMultiplier,
+      config.ispFilter,
+      config.nativeOnly,
+      config.enableAdvancedRules
+    ]);
+  }
+
+  private chainRoutingFilterChanged(previous: NodeFilterConfig, next: NodeFilterConfig): boolean {
+    return this.chainRoutingFilterSignature(previous) !== this.chainRoutingFilterSignature(next);
+  }
+
+  private isLiveChainedFilterTarget(): boolean {
+    const runtime: ProxySnapshot = this.proxyManager.getSnapshot();
+    return runtime.mode === ProxyMode.CHAINED && runtime.state === ProxyRuntimeState.RUNNING;
+  }
+
+  /** Publish the preference immediately, then persist the latest snapshot off the UI path. */
+  private commitFilterConfigImmediately(committed: NodeFilterConfig,
+    draft: NodeFilterConfig): boolean {
+    const chainRoutingChanged: boolean = this.chainRoutingFilterChanged(this.filterConfig, committed);
+    this.filterConfig = this.cloneFilterConfig(committed);
+    this.filterDraft = this.cloneFilterConfig(draft);
+    this.filterError = '';
+    this.syncSilentScreenPolicy(this.filterConfig, false);
+    this.scheduleFilterConfigPersist(this.filterConfig);
+    this.publish();
+    return chainRoutingChanged;
+  }
+
+  private scheduleFilterConfigPersist(config: NodeFilterConfig): void {
+    this.filterPersistJson = JSON.stringify(config);
+    this.filterPersistRevision++;
+    if (this.filterPersistTimerId >= 0) { clearTimeout(this.filterPersistTimerId); }
+    this.filterPersistTimerId = setTimeout((): void => {
+      this.filterPersistTimerId = -1;
+      this.flushFilterConfigPersist();
+    }, 40);
+  }
+
+  private async flushFilterConfigPersist(): Promise<void> {
+    if (this.disposed || this.filterPersistRunning) { return; }
+    if (this.filterPersistTimerId >= 0) {
+      clearTimeout(this.filterPersistTimerId);
+      this.filterPersistTimerId = -1;
+    }
+    this.filterPersistRunning = true;
+    try {
+      while (!this.disposed && this.filterPersistCompletedRevision < this.filterPersistRevision) {
+        const revision: number = this.filterPersistRevision;
+        const json: string = this.filterPersistJson;
+        try {
+          await CoreServices.prefs.putStringDurable(FILTER_CONFIG_JSON, json);
+          this.filterPersistCompletedRevision = revision;
+        } catch (err) {
+          this.filterPersistCompletedRevision = revision;
+          if (revision === this.filterPersistRevision) {
+            this.filterError = '筛选偏好后台保存失败，请重试';
+            this.toast(this.filterError);
+            this.publish();
+            break;
+          }
+        }
+      }
+    } finally {
+      this.filterPersistRunning = false;
+      if (!this.disposed && this.filterPersistCompletedRevision < this.filterPersistRevision &&
+        this.filterPersistTimerId < 0) {
+        this.filterPersistTimerId = setTimeout((): void => {
+          this.filterPersistTimerId = -1;
+          this.flushFilterConfigPersist();
+        }, 40);
+      }
+      this.checkBackgroundTailCompletion();
+    }
+  }
+
+  private enqueueChainedFilterApply(): void {
+    const requestSeq: number = ++this.filterSaveRequestSeq;
+    this.filterSaving = true;
+    this.publish();
+    this.lifecycleQueue.enqueue(PROXY_LANE_FILTER, 'filter-config',
+      async (seq: number): Promise<ProxyTransitionResult> => {
+        const outcome: FilterConfigTransitionOutcome =
+          await this.runFilterConfigTransition(seq);
+        return outcome.result;
+      }).then((completion: ProxyTransitionCompletion): void => {
+        const dropped: boolean = completion.result.outcome === ProxyTransitionOutcome.SUPERSEDED;
+        const stale: boolean = this.lifecycleQueue.isSupersededInLane(PROXY_LANE_FILTER, completion.seq);
+        if (requestSeq === this.filterSaveRequestSeq) {
+          this.filterSaving = false;
+          this.checkBackgroundTailCompletion();
+        }
+        if (!dropped && !stale) {
+          if (completion.result.outcome === ProxyTransitionOutcome.BUSY) {
+            this.toast('筛选偏好已更新；当前链式操作繁忙，路由稍后生效');
+          } else if (completion.result.outcome === ProxyTransitionOutcome.FAILED) {
+            this.filterError = completion.result.error !== undefined
+              ? completion.result.error : '链式筛选配置应用失败';
+            this.toast(this.filterError);
+          } else {
+            this.toast('筛选偏好已更新并应用');
+          }
+        }
+        this.publish();
+      }).catch((err: Object): void => {
+        if (requestSeq === this.filterSaveRequestSeq) {
+          this.filterSaving = false;
+          this.filterError = '链式筛选配置应用失败：' + this.errText(err);
+          this.toast(this.filterError);
+          this.publish();
+        }
+      });
   }
 
   /** Recompute the gate projection from the live snapshot + policy. */
@@ -5316,11 +5437,7 @@ export class AppCoordinator {
     // P2-APP-2: draft only. The committed `filterConfig` (which feeds the
     // chain pool and screening) changes ONLY through saveFilterConfig().
     this.filterDraft = this.cloneFilterConfig(config);
-    if (this.screeningReport || this.screeningActive) {
-      this.screeningToken?.cancel();
-      this.cancelScreeningProbes();
-      this.clearScreeningReport();
-    }
+    this.filterError = '';
     this.publish();
   }
 
@@ -5342,78 +5459,57 @@ export class AppCoordinator {
       return;
     }
     this.filterDraft = next;
-    this.screeningToken?.cancel();
-    this.cancelScreeningProbes();
     if (this.screeningReport) { this.clearScreeningReport(); }
     this.publish();
   }
 
+  /** A chained route rebuild may cancel probes; pure preference saves never call this. */
+  private cancelFilterOwnedProbes(): void {
+    this.screeningToken?.cancel();
+    this.cancelScreeningProbes();
+    if (this.screeningReport) { this.clearScreeningReport(); }
+    this.cancelDirectPrewarm();
+  }
+
   /**
    * Iter 51: the auto-silent-screen switch is a live runtime policy, not just
-   * a draft field. Apply it to the manager IMMEDIATELY and persist it, so a
-   * toggle takes effect on the very next sticky tick instead of waiting for
-   * 保存偏好. The kernel is untouched (zero disconnect).
+   * a draft field. Apply the policy immediately and persist it in the
+   * background; the preference save does not start a pool probe.
    */
-  async setAutoSilentScreenEnabled(enabled: boolean): Promise<void> {
-    if (this.disposed || this.filterSaving) { return; }
+  setAutoSilentScreenEnabled(enabled: boolean): void {
+    if (this.disposed) { return; }
     const committed: NodeFilterConfig = this.cloneFilterConfig(this.filterConfig);
     committed.autoSilentScreen = enabled;
-    this.filterSaving = true;
-    this.filterError = '';
-    this.publish();
-    try {
-      await CoreServices.prefs.putStringDurable(FILTER_CONFIG_JSON, JSON.stringify(committed));
-      if (this.disposed) { return; }
-      this.filterConfig = committed;
-      const draft: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
-      draft.autoSilentScreen = enabled;
-      this.filterDraft = draft;
-      this.syncSilentScreenPolicy(committed);
-    } catch (err) {
-      this.filterError = '自动补池设置未保存，请重试';
-      this.toast(this.filterError);
-    } finally {
-      this.filterSaving = false;
-      this.checkBackgroundTailCompletion();
-      if (!this.disposed) { this.publish(); }
+    const draft: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
+    draft.autoSilentScreen = enabled;
+    const routeChanged: boolean = this.commitFilterConfigImmediately(committed, draft);
+    if (routeChanged && this.isLiveChainedFilterTarget()) {
+      this.cancelFilterOwnedProbes();
+      this.enqueueChainedFilterApply();
     }
   }
 
-  /** Persist only the available-node target, then apply it without a kernel restart. */
-  async setMinAliveThreshold(value: number): Promise<void> {
-    if (this.disposed || this.filterSaving) {
+  /** Persist the available-node target immediately; chained pool changes apply asynchronously. */
+  setMinAliveThreshold(value: number): void {
+    if (this.disposed) {
       return;
     }
     const target: number = this.clampMinAliveThreshold(value);
     const committed: NodeFilterConfig = this.cloneFilterConfig(this.filterConfig);
     committed.minAliveThreshold = target;
-    this.filterSaving = true;
-    this.filterError = '';
-    this.publish();
-    try {
-      await CoreServices.prefs.putStringDurable(FILTER_CONFIG_JSON, JSON.stringify(committed));
-      if (this.disposed) { return; }
-      this.filterConfig = committed;
-      const draft: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
-      draft.minAliveThreshold = target;
-      this.filterDraft = draft;
-      this.syncSilentScreenPolicy(committed);
-      this.toast('已保存：目标 ' + target.toString() + ' 个可用节点');
-    } catch (err) {
-      if (this.disposed) { return; }
-      this.filterError = '可用节点数量保存失败，请重试';
-      this.toast(this.filterError);
-      CoreServices.logger.warn(TAG, 'persist pool target failed');
-    } finally {
-      this.filterSaving = false;
-      this.checkBackgroundTailCompletion();
-      if (!this.disposed) { this.publish(); }
+    const draft: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
+    draft.minAliveThreshold = target;
+    const routeChanged: boolean = this.commitFilterConfigImmediately(committed, draft);
+    if (routeChanged && this.isLiveChainedFilterTarget()) {
+      this.cancelFilterOwnedProbes();
+      this.enqueueChainedFilterApply();
     }
+    this.toast('目标数量已更新：' + target.toString() + ' 个可用节点');
   }
 
   /** Save scoring independently, preserving unrelated filter drafts and the live route. */
-  async setAutoSelectScoreWeights(weights: AutoSelectScoreWeights): Promise<void> {
-    if (this.disposed || this.filterSaving) {
+  setAutoSelectScoreWeights(weights: AutoSelectScoreWeights): void {
+    if (this.disposed) {
       return;
     }
     if (!hasAutoSelectScoreWeight(weights)) {
@@ -5424,28 +5520,10 @@ export class AppCoordinator {
     const normalized: AutoSelectScoreWeights = normalizeAutoSelectScoreWeights(weights);
     const committed: NodeFilterConfig = this.cloneFilterConfig(this.filterConfig);
     committed.autoSelectWeights = normalized;
-    this.filterSaving = true;
-    this.filterError = '';
-    this.publish();
-    try {
-      await CoreServices.prefs.putStringDurable(FILTER_CONFIG_JSON, JSON.stringify(committed));
-      if (this.disposed) { return; }
-      this.filterConfig = committed;
-      const draft: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
-      draft.autoSelectWeights = normalizeAutoSelectScoreWeights(normalized);
-      this.filterDraft = draft;
-      this.proxyManager.setAutoSelectScoreWeights(normalized);
-      this.toast('自动选优评分权重已保存');
-    } catch (err) {
-      if (this.disposed) { return; }
-      this.filterError = '评分权重保存失败，请重试';
-      this.toast(this.filterError);
-      CoreServices.logger.warn(TAG, 'persist auto-select weights failed');
-    } finally {
-      this.filterSaving = false;
-      this.checkBackgroundTailCompletion();
-      if (!this.disposed) { this.publish(); }
-    }
+    const draft: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
+    draft.autoSelectWeights = normalizeAutoSelectScoreWeights(normalized);
+    this.commitFilterConfigImmediately(committed, draft);
+    this.toast('自动选优评分权重已更新');
   }
 
   async setChainEnabled(enabled: boolean): Promise<void> {
@@ -6039,102 +6117,49 @@ export class AppCoordinator {
     }
   }
 
-  async saveFilterConfig(config: NodeFilterConfig): Promise<void> {
-    if (this.disposed || this.filterSaving || this.screeningActive) { return; }
-    if (config.nativeOnly && this.proxySnapshot.mode === ProxyMode.CHAINED &&
-      this.proxySnapshot.state === ProxyRuntimeState.RUNNING) {
+  saveFilterConfig(config: NodeFilterConfig): void {
+    if (this.disposed) { return; }
+    const committed: NodeFilterConfig = this.cloneFilterConfig(config);
+    const routeChanged: boolean = this.chainRoutingFilterChanged(this.filterConfig, committed);
+    const runtimeNow: ProxySnapshot = this.proxyManager.getSnapshot();
+    if (routeChanged && committed.nativeOnly && runtimeNow.mode === ProxyMode.CHAINED &&
+      runtimeNow.state === ProxyRuntimeState.RUNNING) {
       const candidates: Array<ProxyNode> = this.proxyManager.getLoadedNodes().map(
         (node: ProxyNode): ProxyNode => copyProxyNode(node));
-      if (applyStaticFilters(candidates, config).kept.length === 0) {
+      if (applyStaticFilters(candidates, committed).kept.length === 0) {
         this.filterError = '当前没有匹配的原生或家宽节点，已保留原设置';
         this.publish();
         return;
       }
     }
-    this.filterDraft = this.cloneFilterConfig(config);
-    const committed: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
-    const requestSeq: number = ++this.filterSaveRequestSeq;
-    this.filterSaving = true;
-    this.filterError = '';
-    this.publish();
-    let restarted: boolean = true;
-    let applyError: string = '';
-    const completion: ProxyTransitionCompletion = await this.lifecycleQueue.enqueue(
-      PROXY_LANE_FILTER, 'filter-config',
-      async (seq: number): Promise<ProxyTransitionResult> => {
-        const outcome: FilterConfigTransitionOutcome =
-          await this.runFilterConfigTransition(committed, seq);
-        restarted = outcome.restarted;
-        applyError = outcome.error;
-        return outcome.result;
-      });
-    const dropped: boolean =
-      completion.result.outcome === ProxyTransitionOutcome.SUPERSEDED;
-    const stale: boolean =
-      this.lifecycleQueue.isSupersededInLane(PROXY_LANE_FILTER, completion.seq);
-    if (requestSeq === this.filterSaveRequestSeq) {
-      this.filterSaving = false;
-      this.checkBackgroundTailCompletion();
+    const draft: NodeFilterConfig = this.cloneFilterConfig(committed);
+    const changedRouting: boolean = this.commitFilterConfigImmediately(committed, draft);
+    if (changedRouting && runtimeNow.mode === ProxyMode.CHAINED &&
+      runtimeNow.state === ProxyRuntimeState.RUNNING) {
+      this.cancelFilterOwnedProbes();
+      this.enqueueChainedFilterApply();
+    } else {
+      this.toast('筛选偏好已更新');
     }
-    if (!dropped) {
-      if (completion.result.outcome === ProxyTransitionOutcome.BUSY) {
-        if (!stale) {
-          this.toast(formatConfigSavedToast('筛选配置', true, false));
-        }
-      } else if (completion.result.outcome === ProxyTransitionOutcome.FAILED) {
-        if (!stale) {
-          this.filterError = applyError.length > 0 ? applyError : '保存失败，请重试';
-          this.toast(this.filterError);
-        }
-      } else if (restarted) {
-        // A persisted success is never misleading, even when superseded.
-        this.toast(formatConfigSavedToast('筛选配置', true, true));
-      } else if (!stale) {
-        this.toast(formatConfigSavedToast('筛选配置', true, false));
-      }
-    }
-    this.publish();
   }
 
-  /** One serialized filter-config persist + live kernel apply pass. */
-  private async runFilterConfigTransition(committed: NodeFilterConfig,
-    seq: number): Promise<FilterConfigTransitionOutcome> {
+  /** Apply only real chained-pool changes; persistence is coalesced separately off the UI path. */
+  private async runFilterConfigTransition(seq: number): Promise<FilterConfigTransitionOutcome> {
     if (this.disposed) {
       return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
     }
     try {
-      await CoreServices.prefs.putStringDurable(FILTER_CONFIG_JSON, JSON.stringify(committed));
-      if (this.disposed) { return this.filterTransitionOutcome(proxyTransitionDone(), true, ''); }
-      this.filterConfig = committed;
-      // The auto-silent toggle takes effect as soon as the save commits; the
-      // screening engine reads the committed config, so no kernel restart is
-      // needed for this field alone.
-      this.syncSilentScreenPolicy(committed);
-      if (this.disposed) {
+      // A newer filter save is already queued: it applies the final policy.
+      if (this.lifecycleQueue.isSupersededInLane(PROXY_LANE_FILTER, seq) &&
+        this.lifecycleQueue.hasPendingForLane(PROXY_LANE_FILTER)) {
+        return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
+      }
+      const runtimeNow: ProxySnapshot = this.proxyManager.getSnapshot();
+      if (runtimeNow.state !== ProxyRuntimeState.RUNNING || runtimeNow.mode !== ProxyMode.CHAINED) {
         return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
       }
       if (this.proxyManager.isBusy()) {
         return this.filterTransitionOutcome(proxyTransitionBusy(), false, '');
-      }
-      // A newer filter save is already queued: it applies the final policy.
-      if (this.lifecycleQueue.isSupersededInLane(PROXY_LANE_FILTER, seq) &&
-        this.lifecycleQueue.hasPendingForLane(PROXY_LANE_FILTER)) {
-        this.publish();
-        return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
-      }
-      // The committed filter participates in chain building / screening, and
-      // a RUNNING CHAINED kernel embeds it at config-build time: apply it
-      // live. A STANDARD / DIRECT config never reads the filter, so the old
-      // unconditional restart dropped every live connection for a pure
-      // preference write — persist-only there (zero disconnect). ERROR/IDLE
-      // still fall through to the recovery path below.
-      const runtimeNow: ProxySnapshot = this.proxyManager.getSnapshot();
-      if (runtimeNow.state === ProxyRuntimeState.RUNNING &&
-        !filterSaveRequiresKernelRestart(runtimeNow.mode, runtimeNow.state)) {
-        this.refreshProxyData();
-        this.refreshGateView();
-        this.publish();
-        return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
       }
       const reload: KernelReloadOutcome = await this.applyKernelConfigChange();
       if (reload.busy) {
@@ -6147,7 +6172,7 @@ export class AppCoordinator {
         reload.restarted ? proxyTransitionDone() : proxyTransitionFailed(''),
         reload.restarted, '');
     } catch (err) {
-      const message: string = '保存失败：' + this.errText(err);
+      const message: string = '链式筛选配置应用失败：' + this.errText(err);
       this.refreshProxyData();
       this.publish();
       return this.filterTransitionOutcome(proxyTransitionFailed(message), false, message);
@@ -6637,7 +6662,8 @@ export class AppCoordinator {
 
   hasPendingBackgroundTail(): boolean {
     return !this.disposed && !this.switching && !this.isAppForeground() &&
-      (this.hasPendingLocalReply() || this.filterSaving || this.chainSaving ||
+      (this.hasPendingLocalReply() || this.filterSaving || this.filterPersistRunning ||
+        this.filterPersistRevision > this.filterPersistCompletedRevision || this.chainSaving ||
         this.autoScheduleSaving || this.automationDraft !== null || !this.lifecycleQueue.isIdle() ||
         (this.proxySnapshot.networkTransitionPending === true && this.proxyManager.isBusy()));
   }
@@ -7749,7 +7775,7 @@ export class AppCoordinator {
   }
 
   /**
-   * Throttled (30 min) foreground subscription auto-update. The updater skips
+   * Throttled (8 h) foreground subscription auto-update. The updater skips
    * while the kernel is busy and, because every airport feeds the merged pool,
    * reloads the kernel after any successful provider refresh; a quiet
    * foreground return costs zero network and zero kernel restarts.
@@ -7765,7 +7791,7 @@ export class AppCoordinator {
       {
         computeSignature: (): string => this.proxyManager.getLoadedConfigDigest(),
         onPoolReload: (): Promise<boolean> => this.reloadKernelAfterSubscriptionUpdate()
-      })
+      }, CoreServices.prefs)
       .then((outcome: UpdateOutcome | null): void => {
         if (outcome === null || !outcome.updated) {
           return;
@@ -7834,7 +7860,7 @@ export class AppCoordinator {
     this.markVisibleConversationRead();
     this.publish();
     // Foreground self-heal: revive a kernel frozen by an overnight background
-    // freeze, then let the 30-minute-throttled updater refresh stale
+    // freeze, then let the persisted idle-window updater refresh stale
     // providers. Both are fire-and-forget and never block the page show.
     if (repeated && this.proxySnapshot.networkTransitionPending !== true) { return; }
     this.lastNetworkResumeAt = Date.now();
@@ -8045,6 +8071,11 @@ export class AppCoordinator {
   dispose(): void {
     this.cancelBackgroundTail();
     if (this.disposed) { return; }
+    if (this.filterPersistTimerId >= 0) {
+      clearTimeout(this.filterPersistTimerId);
+      this.filterPersistTimerId = -1;
+      this.flushFilterConfigPersist();
+    }
     this.cancelCloudPushWarmup();
     if (this.notificationRetryTimer >= 0) { clearTimeout(this.notificationRetryTimer); }
     this.notificationRetryTimer = -1;

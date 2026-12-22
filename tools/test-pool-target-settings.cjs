@@ -24,8 +24,10 @@ const source = fs.readFileSync(file, 'utf8');
 const ast = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
 const declaration = ast.statements.find(node => ts.isClassDeclaration(node) &&
   /Coordinator$/.test(node.name?.text || ''));
-const methods = ['clampMinAliveThreshold', 'syncSilentScreenPolicy', 'setMinAliveThreshold',
-  'shouldStartDirectPrewarm', 'runDirectStandbyPrewarm', 'scheduleDirectPrewarm', 'cancelDirectPrewarm',
+const methods = ['clampMinAliveThreshold', 'syncSilentScreenPolicy', 'chainRoutingFilterSignature',
+  'chainRoutingFilterChanged', 'commitFilterConfigImmediately', 'scheduleFilterConfigPersist',
+  'flushFilterConfigPersist', 'isLiveChainedFilterTarget', 'setMinAliveThreshold', 'shouldStartDirectPrewarm',
+  'runDirectStandbyPrewarm', 'scheduleDirectPrewarm', 'cancelDirectPrewarm',
   'setAutoSilentScreenEnabled'].map(name => {
   const method = declaration.members.find(member => member.name?.getText(ast) === name);
   assert.ok(method, name);
@@ -34,7 +36,7 @@ const methods = ['clampMinAliveThreshold', 'syncSilentScreenPolicy', 'setMinAliv
 const jobs = new Map();
 let ticks = 1;
 const sandbox = {
-  module: { exports: {} }, normalizePoolTargetCount, ProxyRuntimeState,
+  module: { exports: {} }, normalizePoolTargetCount, ProxyRuntimeState, ProxyMode,
   ...require(path.join(root, 'proxy/core/ProxyManager.ets')),
   setTimeout: (fn, ms) => { const id = ticks++; jobs.set(id, {fn, ms}); return id; },
   clearTimeout: id => jobs.delete(id),
@@ -54,14 +56,18 @@ function fixture() {
   const value = new Coordinator();
   const writes = [], runtime = [], messages = [];
   Object.assign(value, {
-    disposed: false, filterSaving: false, filterError: '',
+    disposed: false, filterSaving: false, filterError: '', initialized: true, pageVisible: false,
+    filterPersistTimerId: -1, filterPersistRevision: 0, filterPersistCompletedRevision: 0,
+    filterPersistJson: '', filterPersistRunning: false,
     filterConfig: { minAliveThreshold: 10, autoSilentScreen: true, nativeOnly: false },
     filterDraft: { minAliveThreshold: 10, autoSilentScreen: true, nativeOnly: true },
     cloneFilterConfig: config => JSON.parse(JSON.stringify(config)),
     publish() {}, toast: message => messages.push(message),
     proxyManager: {
       setAutoSelectScoreWeights() {},
-      setAutoSilentScreenEnabled: (enabled, count) => runtime.push([enabled, count])
+      setAutoSilentScreenEnabled: (enabled, count) => runtime.push([enabled, count]),
+      getSnapshot: () => ({ mode: ProxyMode.DIRECT, state: ProxyRuntimeState.IDLE }),
+      isBusy: () => false
     }
   });
   sandbox.CoreServices.prefs = {
@@ -86,7 +92,8 @@ async function test(name, body) {
   });
   await test('save persists only the selected target and preserves unrelated unsaved preferences', async () => {
     const f = fixture();
-    await f.value.setMinAliveThreshold(9);
+    f.value.setMinAliveThreshold(9);
+    await f.value.flushFilterConfigPersist();
     assert.equal(f.writes.length, 1);
     assert.equal(f.writes[0][1].minAliveThreshold, 9);
     assert.equal(f.writes[0][1].nativeOnly, false);
@@ -96,45 +103,43 @@ async function test(name, body) {
     assert.equal(f.value.filterSaving, false);
     assert.equal(f.value.filterError, '');
   });
-  await test('durable persistence completes before changing the live target', async () => {
+  await test('live target changes before the coalesced durable flush completes', async () => {
     const f = fixture();
     let finish;
     sandbox.CoreServices.prefs.putStringDurable = () => new Promise(ok => { finish = ok; });
-    const saving = f.value.setMinAliveThreshold(15);
-    assert.equal(f.value.filterSaving, true);
-    assert.equal(f.value.filterConfig.minAliveThreshold, 10);
-    assert.equal(f.runtime.length, 0);
+    f.value.setMinAliveThreshold(15);
+    assert.equal(f.value.filterConfig.minAliveThreshold, 15);
+    assert.deepEqual(f.runtime, [[true, 15]]);
+    const saving = f.value.flushFilterConfigPersist();
     finish();
     await saving;
-    assert.deepEqual(f.runtime, [[true, 15]]);
   });
-  await test('failed persistence retains the old target and reports the failure', async () => {
+  await test('failed background persistence reports the failure after the live target changes', async () => {
     const f = fixture();
     sandbox.CoreServices.prefs.putStringDurable = async () => { throw Error('synthetic storage failure'); };
-    await f.value.setMinAliveThreshold(5);
-    assert.equal(f.value.filterConfig.minAliveThreshold, 10);
-    assert.equal(f.value.filterDraft.minAliveThreshold, 10);
-    assert.equal(f.runtime.length, 0);
-    assert.ok(f.value.filterError.includes('保存失败'));
-    assert.equal(f.value.filterSaving, false);
+    f.value.setMinAliveThreshold(5);
+    await f.value.flushFilterConfigPersist();
+    assert.equal(f.value.filterConfig.minAliveThreshold, 5);
+    assert.deepEqual(f.runtime, [[true, 5]]);
+    assert.ok(f.value.filterError.includes('后台保存失败'));
   });
   await test('saving the count preserves an explicitly disabled auto-screen policy', async () => {
     const f = fixture();
     f.value.filterConfig.autoSilentScreen = false;
     f.value.filterDraft.autoSilentScreen = false;
-    await f.value.setMinAliveThreshold(15);
+    f.value.setMinAliveThreshold(15);
+    await f.value.flushFilterConfigPersist();
     assert.deepEqual(f.runtime, [[false, 15]]);
   });
   await test('busy or disposed coordinators cannot start duplicate writes', async () => {
     const f = fixture();
-    f.value.filterSaving = true;
-    await f.value.setMinAliveThreshold(5);
-    f.value.filterSaving = false;
+    f.value.setMinAliveThreshold(5);
+    await f.value.flushFilterConfigPersist();
     f.value.disposed = true;
-    await f.value.setMinAliveThreshold(9);
-    assert.equal(f.writes.length, 0);
+    f.value.setMinAliveThreshold(9);
+    assert.equal(f.value.filterConfig.minAliveThreshold, 5);
   });
-  await test('higher live target starts bounded replenishment without restarting the kernel', () => {
+  await test('policy changes do not arm a cold-start warmup timer', () => {
     timers.clear();
     const manager = new ProxyManagerImpl(log);
     manager.state = ProxyRuntimeState.RUNNING;
@@ -142,7 +147,7 @@ async function test(name, body) {
     manager.getLiveAliveNodeCount = () => 10;
     manager.setAutoSilentScreenEnabled(true, 15);
     assert.equal(manager.autoSilentScreenMinAlive, 15);
-    assert.ok(timers.has(manager.postBootWarmupTimerId));
+    assert.equal(timers.size, 0);
     assert.equal(manager.state, ProxyRuntimeState.RUNNING);
     manager.setAutoSilentScreenEnabled(true, 5);
     assert.equal(timers.size, 0);
@@ -160,6 +165,7 @@ async function test(name, body) {
   });
   await test('direct mode follows the saved target and rechecks demand between batches', async () => {
     for (const goal of [1, 5, 9, 15, 27, 60]) {
+      jobs.clear();
       const { value } = fixture();
       let alive = 0;
       const counts = [];
@@ -176,18 +182,10 @@ async function test(name, body) {
           return add;
         }
       });
-      await value.setMinAliveThreshold(goal);
-      assert.ok(jobs.has(value.directPrewarmTimerId), 'saving in IDLE must wake the probe kernel');
-      const pending = jobs.get(value.directPrewarmTimerId);
-      jobs.clear();
-      pending.fn();
-      await new Promise(resolve => setImmediate(resolve));
-      assert.equal(alive, goal);
-      assert.equal(counts.length, Math.ceil(goal / 6));
-      assert.ok(counts.every(n => n === goal));
-      await value.setMinAliveThreshold(1);
-      assert.equal(jobs.size, 0, 'no extra direct timer when enough nodes exist');
-      assert.equal(alive, goal, 'lowering the target does not discard working routes');
+      value.setMinAliveThreshold(goal);
+      assert.equal(value.directPrewarmTimerId, -1, 'saving a display target does not arm a cold-start probe');
+      assert.equal(alive, 0);
+      assert.equal(counts.length, 0);
     }
   });
   await test('reducing demand while a batch is running suppresses all subsequent batches', async () => {
@@ -202,16 +200,17 @@ async function test(name, body) {
         return 6;
       }});
     await value.runDirectStandbyPrewarm(1);
-    assert.equal(calls, 1); assert.equal(jobs.size, 0);
+    assert.equal(calls, 1); assert.equal(value.directPrewarmTimerId, -1);
   });
-  await test('auto refill toggle does not change live policy before durable storage succeeds', async () => {
+  await test('auto refill toggle changes live policy before durable storage succeeds', async () => {
     const {value,runtime}=fixture();
     sandbox.CoreServices.prefs.putStringDurable=async()=>{throw Error('storage');};
-    await value.setAutoSilentScreenEnabled(false);
-    assert.equal(value.filterConfig.autoSilentScreen,true);
-    assert.equal(value.filterDraft.autoSilentScreen,true);
-    assert.equal(runtime.length,0);
-    assert.match(value.filterError,/未保存/);
+    value.setAutoSilentScreenEnabled(false);
+    await value.flushFilterConfigPersist();
+    assert.equal(value.filterConfig.autoSilentScreen,false);
+    assert.equal(value.filterDraft.autoSilentScreen,false);
+    assert.deepEqual(runtime,[[false,10]]);
+    assert.match(value.filterError,/后台保存失败/);
   });
   await test('real manager excludes the active route and caps probes by deficit and foreground', async () => {
     for (const [target, foreground, expected] of [[1,true,1],[3,true,3],[30,true,8],[30,false,1]]) {
@@ -410,7 +409,7 @@ async function test(name, body) {
     raw.length = 0;
     assert.equal(m.directRefillRetryMs(), 0);
   });
-  await test('an explicit higher target preempts a scheduled long retry without duplicating it', async () => {
+  await test('an explicit higher target does not start a cold retry', async () => {
     jobs.clear();
     const { value } = fixture();
     Object.assign(value, { initialized:true, pageVisible:true, directPrewarmRunning:false,
@@ -422,13 +421,15 @@ async function test(name, body) {
     await value.runDirectStandbyPrewarm(0);
     const timer = jobs.get(value.directPrewarmTimerId);
     assert.equal(timer.ms, 300000);
-    await value.setMinAliveThreshold(30);
-    assert.equal(jobs.size, 1);
-    assert.equal(jobs.get(value.directPrewarmTimerId).ms, 120);
-    timer.fn();
-    assert.equal(boots, 1);
-    await value.setAutoSilentScreenEnabled(false);
-    assert.equal(jobs.size, 0);
+    const retryId = value.directPrewarmTimerId;
+    const bootsBefore = boots;
+    value.setMinAliveThreshold(30);
+    assert.equal(value.directPrewarmTimerId, retryId, 'a higher target never preempts the scheduled retry');
+    assert.equal(jobs.get(retryId).ms, 300000);
+    assert.equal(boots, bootsBefore, 'a higher target boots no probe kernel');
+    value.setAutoSilentScreenEnabled(false);
+    assert.equal(value.directPrewarmTimerId, -1, 'disabling auto refill still cancels the pending retry');
+    assert.equal(jobs.has(retryId), false);
   });
   await test('a policy change while preparing a running refill prevents a stale hot reload', async () => {
     for (const branch of ['lower','disable','unchanged','more']) {

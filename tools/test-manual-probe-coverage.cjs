@@ -19,6 +19,16 @@ const helpers = require(path.join(root,'app/CoordinatorHelpers.ets'));
 const { PROBE_OFFLINE } = require(path.join(root,'proxy/chain/HopAttribution.ets'));
 const { formatLandingChainName } = require(path.join(root,'proxy/chain/ChainModel.ets'));
 const { PRIMARY_PROBE_URL, FALLBACK_PROBE_URL } = require(path.join(root,'proxy/core/ProxyConstants.ets'));
+const { PROBE_TIMEOUT_MS } = require(path.join(root,'proxy/core/ProxyConstants.ets'));
+const proxyManagerSource = fs.readFileSync(path.join(root,'proxy/core/ProxyManager.ets'),'utf8');
+assert.equal(PROBE_TIMEOUT_MS,6000,'single-node standard probes keep the empirically successful 6 s budget');
+assert.match(proxyManagerSource,/MANUAL_BATCH_PRIMARY_TIMEOUT_MS: number = 6000/);
+assert.match(proxyManagerSource,/MANUAL_BATCH_FALLBACK_TIMEOUT_MS: number = 6000/);
+const singlePingStart=proxyManagerSource.indexOf('async pingNode(name: string)');
+const singlePingEnd=proxyManagerSource.indexOf('\n  private async admitOutOfPoolChainForProbe',singlePingStart);
+const singlePing=proxyManagerSource.slice(singlePingStart,singlePingEnd);
+assert.match(singlePing,/chained \? STARTUP_PROBE_TIMEOUT_MS : PROBE_TIMEOUT_MS/,
+  'single-node probes do not fall back to the short screen timeout');
 const uiFile = path.join(root,'ui/proxy/ProxyTabView.ets');
 const ui = fs.readFileSync(uiFile,'utf8');
 assert.match(ui,/batchTesting \? '停止测速' : \(resume \? '继续测速，' \+ this\.batchResumeText : '测速'\)/);
@@ -239,7 +249,7 @@ const fixture=async(chained=false)=>{
     assert.ok(requests.every(r=>r.destroyed===1));assert.equal(requests.length,expected+1);
     assert.ok(f.events.notices.every(msg=>msg==='测速已停止'));
   }
-  assert.match(source,/this\.pageVisible = false;\s*this\.cancelBatchScan\?\.\(\);/);
+  assert.match(source,/this\.pageVisible = false;[\s\S]{0,180}this\.cancelBatchScan\?\.\(\);/);
   assert.match(source,/this\.disposed = true;\s*this\.cancelBatchScan\?\.\(\);/);
   for(const needed of [true,false]){
     const f=await fixture();f.ui.pageVisible=true;f.ui.shouldStartDirectPrewarm=()=>needed;
@@ -402,12 +412,13 @@ const fixture=async(chained=false)=>{
   console.log('PASS 3 background/pressure/return cycles preserve the catalogue, prior results, timeout and remaining work');
   const partial=await fixture();
   partial.m.getProbeTargets=async()=>['HK 180','SG 179','JP 100'];
-  partial.m.probeDelay=async(n,url)=>{
-    partial.events.calls.push([n,url]);
+  partial.m.probeDelay=async(n,url,timeout)=>{
+    partial.events.calls.push([n,url,timeout]);
     return n==='HK 180'?PROBE_OFFLINE:n==='SG 179'&&url===FALLBACK_PROBE_URL?24:-1;
   };
   await partial.ui.batchPingVisibleNodes();
   assert.equal(partial.events.calls.length,5);
+  assert.ok(partial.events.calls.every(row=>row[2]===6000),'primary and fallback use full final-probe budgets');
   assert.equal(partial.events.writes.length,2);
   assert.ok(partial.events.notices.at(-1).includes('未完成 1'));
   assert.equal(partial.events.settles,0);
