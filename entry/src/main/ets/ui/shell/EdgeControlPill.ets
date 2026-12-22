@@ -1065,10 +1065,6 @@ export struct EdgeControlPill {
     // Immediate press feedback confirms the tap before the expand animation
     // settles, reducing perceived input latency on the floating control.
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
-    // 1st tap expands; 2nd tap opens the Control Hub.
-    .onClick(() => {
-      this.handleTap();
-    })
     .accessibilityText(this.expanded
       ? '控制悬浮条已展开，当前 ' +
         formatPillLabel(this.activeProfileBadge, this.activeProfileName, this.isIncognito) +
@@ -1077,7 +1073,13 @@ export struct EdgeControlPill {
         formatPillLabel(this.activeProfileBadge, this.activeProfileName, this.isIncognito) +
         '，' + this.currentModeSubtitle() + '，点击展开')
     .gesture(
-      PanGesture({ direction: PanDirection.All, distance: PILL_PAN_DISTANCE_VP })
+      GestureGroup(
+        GestureMode.Exclusive,
+        TapGesture({ count: 1 })
+          .onAction(() => {
+            this.handleTap();
+          }),
+        PanGesture({ direction: PanDirection.All, distance: PILL_PAN_DISTANCE_VP })
         .onActionStart((event: GestureEvent) => {
           // A drag is user intent: cancel the pending auto-collapse so the
           // capsule never shrinks out from under the finger mid-drag.
@@ -1164,6 +1166,7 @@ export struct EdgeControlPill {
           }
           if (this.expanded) { this.scheduleAutoCollapse(); }
         })
+      )
     )
   }
 }
