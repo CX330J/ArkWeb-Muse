@@ -985,7 +985,51 @@ int main()
         noDelay == 1 && (statusFlags & O_NONBLOCK) != 0 &&
         (descriptorFlags & FD_CLOEXEC) != 0,
         "gate sockets enable TCP_NODELAY and nonblocking close-on-exec");
+#ifdef SO_KEEPALIVE
+    int keepAlive = -1;
+    socklen_t keepAliveSize = sizeof(keepAlive);
+    Require(getsockopt(optionProbe, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, &keepAliveSize) == 0 &&
+        keepAlive == 0, "proxy/listener socket configuration does not enable direct keepalive");
+#endif
     close(optionProbe);
+
+    const int directOptionProbe = socket(AF_INET, SOCK_STREAM, 0);
+    Require(directOptionProbe >= 0 && muse::testing::ConfigureGateSocketForTest(directOptionProbe),
+        "direct upstream socket base configuration succeeds");
+    muse::testing::ConfigureDirectUpstreamSocketForTest(directOptionProbe);
+#ifdef SO_KEEPALIVE
+    keepAlive = 0;
+    keepAliveSize = sizeof(keepAlive);
+    Require(getsockopt(directOptionProbe, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, &keepAliveSize) == 0 &&
+        keepAlive == 1, "direct upstream enables TCP keepalive");
+#endif
+#ifdef TCP_KEEPIDLE
+    int keepIdle = 0;
+    socklen_t keepIdleSize = sizeof(keepIdle);
+    Require(getsockopt(directOptionProbe, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdle, &keepIdleSize) == 0 &&
+        keepIdle == 30, "direct upstream keepalive idle is bounded to 30 seconds");
+#endif
+#ifdef TCP_KEEPINTVL
+    int keepInterval = 0;
+    socklen_t keepIntervalSize = sizeof(keepInterval);
+    Require(getsockopt(directOptionProbe, IPPROTO_TCP, TCP_KEEPINTVL, &keepInterval,
+        &keepIntervalSize) == 0 && keepInterval == 10,
+        "direct upstream keepalive interval is bounded to 10 seconds");
+#endif
+#ifdef TCP_KEEPCNT
+    int keepCount = 0;
+    socklen_t keepCountSize = sizeof(keepCount);
+    Require(getsockopt(directOptionProbe, IPPROTO_TCP, TCP_KEEPCNT, &keepCount, &keepCountSize) == 0 &&
+        keepCount == 3, "direct upstream keepalive probe count is bounded to three");
+#endif
+#ifdef TCP_USER_TIMEOUT
+    int userTimeout = 0;
+    socklen_t userTimeoutSize = sizeof(userTimeout);
+    Require(getsockopt(directOptionProbe, IPPROTO_TCP, TCP_USER_TIMEOUT, &userTimeout,
+        &userTimeoutSize) == 0 && userTimeout == 30000,
+        "direct upstream TCP user timeout is bounded to 30 seconds");
+#endif
+    close(directOptionProbe);
 
     FixtureServer *echo = new FixtureServer(false);
     FixtureServer *proxy = new FixtureServer(true);

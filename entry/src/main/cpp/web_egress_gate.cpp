@@ -189,6 +189,30 @@ bool ConfigureSocket(int fd)
         fcntl(fd, F_SETFD, FD_CLOEXEC) == 0;
 }
 
+void ConfigureDirectUpstreamSocket(int fd)
+{
+#ifdef SO_KEEPALIVE
+    const int keepAlive = 1;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, sizeof(keepAlive));
+#endif
+#ifdef TCP_KEEPIDLE
+    const int keepIdle = 30;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdle, sizeof(keepIdle));
+#endif
+#ifdef TCP_KEEPINTVL
+    const int keepInterval = 10;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepInterval, sizeof(keepInterval));
+#endif
+#ifdef TCP_KEEPCNT
+    const int keepCount = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepCount, sizeof(keepCount));
+#endif
+#ifdef TCP_USER_TIMEOUT
+    const int userTimeout = 30000;
+    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &userTimeout, sizeof(userTimeout));
+#endif
+}
+
 void CloseSocket(int fd)
 {
     if (fd < 0) {
@@ -429,6 +453,9 @@ int DialAddresses(const addrinfo *addresses, const Route &route, int64_t operati
             if (!ConfigureSocket(fd)) {
                 close(fd);
                 continue;
+            }
+            if (route.upstreamPort == 0) {
+                ConfigureDirectUpstreamSocket(fd);
             }
 #ifdef MUSE_OHOS_NETWORK_BINDING
             if (route.upstreamPort == 0) {
@@ -1365,6 +1392,11 @@ void *PauseWatchdog(void *)
 bool testing::ConfigureGateSocketForTest(int fd)
 {
     return ConfigureSocket(fd);
+}
+
+void testing::ConfigureDirectUpstreamSocketForTest(int fd)
+{
+    ConfigureDirectUpstreamSocket(fd);
 }
 
 bool testing::WaitReadableForTest(int fd, int timeoutMs)
