@@ -61,7 +61,8 @@ import {
   NodeRowVisual,
   nodeMatchesActiveKeys,
   nodeMatchesListFilterNormalized,
-  partitionNodeRows
+  partitionNodeRows,
+  uniqueLazyForEachKeys
 } from './NodeListModel';
 import {
   DROPDOWN_ANIM_MS, dropdownCurve, dropdownExpandTransition,
@@ -522,26 +523,34 @@ export class NodeExplorerDataSource implements IDataSource {
       }
       matchingRows.push(row);
     }
+    // Base each LazyForEach key on the stable endpoint identity, then claim a
+    // snapshot-unique key: the first occurrence keeps the exact identity key
+    // (no churn for unchanged rows) and duplicates get `#2`, `#3`, ... so two
+    // rows can never hand ArkUI the same repeat key.
+    const baseKeys: Array<string> = [];
+    for (let i = 0; i < next.length; i++) {
+      baseKeys.push(nodeExplorerIdentity(next[i]));
+    }
+    const uniqueKeys: Array<string> = uniqueLazyForEachKeys(baseKeys);
     const retainedCursors: Map<string, number> = new Map<string, number>();
-    const occurrences: Map<string, number> = new Map<string, number>();
     const rows: Array<NodeExplorerRowState> = [];
     const changedIndices: Array<number> = [];
     let sameKeys: boolean = this.data.length === next.length;
     for (let i = 0; i < next.length; i++) {
       const node: ProxyNode = next[i];
-      const identity: string = nodeExplorerIdentity(node);
-      const identityOrdinal: number = occurrences.get(identity) ?? 0;
-      occurrences.set(identity, identityOrdinal + 1);
+      const identity: string = baseKeys[i];
+      const key: string = uniqueKeys[i];
       const snapshot: string = snapshots[i] ?? nodeExplorerSnapshotKey(node);
+      if (sameKeys && this.data[i].key !== key) { sameKeys = false; }
       const retainedRows: Array<NodeExplorerRowState> | undefined = retained.get(identity);
       const retainedOrdinal: number = retainedCursors.get(identity) ?? 0;
       retainedCursors.set(identity, retainedOrdinal + 1);
       let row: NodeExplorerRowState | undefined = retainedRows !== undefined
         ? retainedRows[retainedOrdinal] : undefined;
       if (row === undefined) {
-        const key: string = nodeExplorerKeyParts([identity, identityOrdinal]);
         row = new NodeExplorerRowState(key, identity, snapshotNode(node), snapshot);
       } else {
+        if (row.key !== key) { row.key = key; }
         let rowChanged: boolean = false;
         if (row.snapshot !== snapshot) {
           row.snapshot = snapshot;
@@ -553,7 +562,6 @@ export class NodeExplorerDataSource implements IDataSource {
         }
         if (rowChanged) { changedIndices.push(i); }
       }
-      if (sameKeys && this.data[i].key !== row.key) { sameKeys = false; }
       rows.push(row);
     }
     this.data = rows;

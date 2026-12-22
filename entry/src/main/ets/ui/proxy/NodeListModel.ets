@@ -338,6 +338,39 @@ export function compareNodeNames(a: string, b: string): number {
 }
 
 /**
+ * Claims one guaranteed-unique `LazyForEach` row key for the current snapshot.
+ *
+ * `baseKey` is the row's stable business identity (see `nodeExplorerIdentity`).
+ * The first row with that identity keeps the exact base key, so an unchanged
+ * unique row never changes key and ArkUI keeps reusing its list item. Later
+ * rows that produce the same base key (duplicate node entries across
+ * subscriptions, identical name/endpoint pairs) receive a deterministic `#2`,
+ * `#3`, ... occurrence suffix instead, so the LazyForEach key map can never
+ * contain a repeat key.
+ */
+export function claimUniqueLazyForEachKey(baseKey: string,
+  seen: Map<string, number>): string {
+  const seenCount: number = seen.get(baseKey) ?? 0;
+  const occurrence: number = seenCount + 1;
+  seen.set(baseKey, occurrence);
+  return occurrence === 1 ? baseKey : baseKey + '#' + occurrence.toString();
+}
+
+/**
+ * Snapshot form of {@link claimUniqueLazyForEachKey}: returns one key per base
+ * key, in order. Duplicate base keys get `#2`, `#3`, ... suffixes; unique base
+ * keys are returned unchanged and the output is deterministic for equal input.
+ */
+export function uniqueLazyForEachKeys(baseKeys: Array<string>): Array<string> {
+  const seen: Map<string, number> = new Map<string, number>();
+  const keys: Array<string> = [];
+  for (let i = 0; i < baseKeys.length; i++) {
+    keys.push(claimUniqueLazyForEachKey(baseKeys[i], seen));
+  }
+  return keys;
+}
+
+/**
  * Stable `ForEach` row key.
  *
  * Deliberately EXCLUDES the active country pill and 仅看可用 filter: those are

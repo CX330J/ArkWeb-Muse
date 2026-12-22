@@ -7,7 +7,32 @@ const path = require('node:path');
 const root = path.resolve(__dirname, '../entry/src/main/ets/ui/proxy');
 const explorerPath = path.join(root, 'NodeExplorerView.ets');
 const explorer = fs.readFileSync(explorerPath, 'utf8');
+const modelPath = path.join(root, 'NodeListModel.ets');
+const model = fs.readFileSync(modelPath, 'utf8');
 const proxyFiles = fs.readdirSync(root).filter(file => file.endsWith('.ets'));
+const sdkRoot = process.env.DEVECO_HOME || (process.env.DEVECO_SDK_HOME
+  ? path.dirname(process.env.DEVECO_SDK_HOME) : 'D:/DevEco Studio');
+const ts = require(process.argv[2] || path.join(sdkRoot,
+  'tools/ohpm/node_modules/typescript/lib/typescript.js'));
+
+/** Transpile a named top-level function source snippet into callable JS. */
+function transpileFunction(source, name) {
+  const match = source.match(new RegExp('export function ' + name + '\\([\\s\\S]*?\\n\\}'));
+  assert.ok(match, name + ' helper exists');
+  return ts.transpileModule(match[0].replace(/^export\s+/, ''), {
+    compilerOptions: { target: ts.ScriptTarget.ES2021 }
+  }).outputText;
+}
+
+const uniqueHelperScope = new Function(
+  transpileFunction(model, 'claimUniqueLazyForEachKey') + '\n'
+  + transpileFunction(model, 'uniqueLazyForEachKeys') + '\n'
+  + 'return { claimUniqueLazyForEachKey, uniqueLazyForEachKeys };')();
+const { uniqueLazyForEachKeys } = uniqueHelperScope;
+const nodeExplorerIdentity = new Function(
+  transpileFunction(explorer, 'nodeExplorerKeyParts') + '\n'
+  + transpileFunction(explorer, 'nodeExplorerIdentity') + '\n'
+  + 'return nodeExplorerIdentity;')();
 
 assert.doesNotMatch(explorer, /NodeExplorerLazyRow\(\{\s*model:\s*row,\s*content:\s*this\.lazyRowContent\s*\}\)/,
   'lazy row must not receive an unbound parent Builder method');
@@ -46,4 +71,47 @@ assert.match(explorer, /\.padding\(REGION_CHIP_INSETS\)[\s\S]*?\.flexShrink\(0\)
   'region pills use tighter horizontal insets and never shrink inside the horizontal strip');
 assert.match(explorer, /Scroll\(\) \{\s*Row\(\{ space: 6 \}\) \{\s*ForEach\(this\.bucketRows/,
   'region strip keeps the denser 6vp gap so the fifth region pill fits without clipping');
-console.log('PASS NodeExplorer row callbacks retain parent binding and LazyForEach performance invariants');
+
+// LazyForEach key uniqueness: the first occurrence keeps the exact stable base
+// key; only duplicate base keys get a deterministic '#2', '#3', ... suffix.
+const duplicateKeys = uniqueLazyForEachKeys(['dup', 'unique', 'dup', 'dup', 'unique']);
+assert.deepEqual(duplicateKeys, ['dup', 'unique', 'dup#2', 'dup#3', 'unique#2'],
+  'duplicate base keys receive deterministic occurrence suffixes');
+assert.deepEqual(uniqueLazyForEachKeys(['dup', 'unique', 'dup', 'dup', 'unique']), duplicateKeys,
+  'repeated snapshots produce identical LazyForEach keys');
+assert.equal(new Set(duplicateKeys).size, duplicateKeys.length,
+  'every emitted LazyForEach key is distinct');
+assert.equal(duplicateKeys[1], 'unique', 'an unchanged unique row keeps its exact base key');
+
+// Duplicate node names across subscriptions: the same display name on two
+// different endpoints keeps distinct identities/keys; an identical endpoint
+// entry collides only on the base key and is disambiguated by the suffix.
+const sharedNameA = { airport: 'SubA', name: '日本高速1', type: 'vless', server: 'jp-a.example.test', port: 443 };
+const sharedNameB = { airport: 'SubB', name: '日本高速1', type: 'vless', server: 'jp-b.example.test', port: 443 };
+const duplicateEntry = { airport: 'SubA', name: '美国光速1', type: 'vless', server: 'us.example.test', port: 443 };
+const pool = [sharedNameA, sharedNameB, duplicateEntry, { ...duplicateEntry }, sharedNameA];
+const identities = pool.map(node => nodeExplorerIdentity(node));
+assert.notEqual(identities[0], identities[1],
+  'same node name in different subscriptions keeps distinct identities');
+assert.equal(identities[2], identities[3], 'identical endpoints share a base identity');
+assert.equal(identities[0], identities[4], 'the same endpoint keeps its identity on re-publish');
+const poolKeys = uniqueLazyForEachKeys(identities);
+assert.deepEqual(poolKeys, [
+  identities[0],
+  identities[1],
+  identities[2],
+  identities[2] + '#2',
+  identities[0] + '#2'
+], 'duplicate node names/keys produce distinct LazyForEach keys while unique rows stay unchanged');
+assert.deepEqual(uniqueLazyForEachKeys(identities), poolKeys,
+  'duplicate LazyForEach key assignment is deterministic');
+assert.equal(new Set(poolKeys).size, poolKeys.length,
+  'all visible rows map to unique LazyForEach keys');
+
+assert.match(explorer, /const baseKeys: Array<string> = \[\];[\s\S]*?baseKeys\.push\(nodeExplorerIdentity\(next\[i\]\)\);[\s\S]*?const uniqueKeys: Array<string> = uniqueLazyForEachKeys\(baseKeys\);/,
+  'replaceAll claims snapshot-unique keys from the stable row identities');
+assert.equal((explorer.match(/\(row: NodeExplorerRowState\) => row\.key/g) || []).length, 2,
+  'both LazyForEach key generators return the snapshot-unique row key');
+assert.doesNotMatch(explorer, /nodeExplorerKeyParts\(\[identity, identityOrdinal\]\)/,
+  'row keys no longer rely on a raw identity ordinal pair');
+console.log('PASS NodeExplorer row callbacks retain parent binding, unique LazyForEach keys and performance invariants');
