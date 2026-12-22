@@ -1,39 +1,89 @@
-from pathlib import Path
+"""Wire hub/route/server.go to the embedded controller lifecycle helpers.
+
+The helpers live in route_stop.go, which the build copies to
+hub/route/stop_embed.go. This patch:
+  * stores each controller as a controllerSlot (http.Server + raw listener);
+  * makes ReCreateServer stop older controllers synchronously and start a new
+    generation whose start goroutines are tracked as bind phases;
+  * reports the TCP controller bind result and closes stale listeners before
+    a bind phase ends, so stopEmbedServers can wait for every bound socket;
+  * tags each controller request with its server generation (PUT /configs).
+
+Every replacement must match the upstream v1.19.34 shape exactly once. A
+mismatch exits non-zero and leaves the file untouched. Re-running on an
+already patched file is a no-op.
+"""
+
 import sys
+from pathlib import Path
+
+MARKER = "publishServer(&httpServer, generation, server, l)"
 
 
-path = Path(sys.argv[1]) / "hub" / "route" / "server.go"
-text = path.read_text(encoding="utf-8")
+def replace_once(text: str, old: str, new: str, label: str) -> str:
+    count = text.count(old)
+    if count != 1:
+        raise SystemExit(f"route lifecycle patch: {label} shape matched {count} times, expected 1")
+    return text.replace(old, new, 1)
 
-if '"sync"' not in text:
-    text = text.replace(
-        '\t"runtime/debug"\n',
-        '\t"runtime/debug"\n\t"sync"\n',
-        1,
-    )
 
-globals_old = """\thttpServer *http.Server
+def start_head(name: str, slot: str) -> tuple:
+    old = f"""func {name}(cfg *Config) {{
+\t// first stop existing server
+\tif {slot} != nil {{
+\t\t_ = {slot}.Close()
+\t\t{slot} = nil
+\t}}
+"""
+    new = f"""func {name}(cfg *Config, generation uint64, phase *bindPhase) {{
+\t// Every exit releases stopEmbedServers; an explicit finish wins.
+\tdefer phase.finish(nil)
+\t// reCreateServer already closed older servers synchronously.
+\tif !serverGenerationCurrent(generation) {{
+\t\tphase.finish(errStaleController)
+\t\treturn
+\t}}
+"""
+    return old, new
+
+
+def serve_block(slot: str, serve_arg: str, message: str) -> tuple:
+    old = f"""\t\t{slot} = server
+\t\tif err = server.Serve({serve_arg}); err != nil {{
+\t\t\tlog.Errorln("{message}: %s", err)
+\t\t}}
+"""
+    new = f"""\t\tif !publishServer(&{slot}, generation, server, l) {{
+\t\t\tphase.finish(errStaleController)
+\t\t\treturn
+\t\t}}
+\t\tphase.finish(nil)
+\t\tif err = server.Serve({serve_arg}); err != nil {{
+\t\t\tlog.Errorln("{message}: %s", err)
+\t\t}}
+\t\tclearServer(&{slot}, server)
+"""
+    return old, new
+
+
+def patch(root: Path) -> None:
+    path = root / "hub" / "route" / "server.go"
+    text = path.read_text(encoding="utf-8")
+    if MARKER in text:
+        return
+
+    text = replace_once(text, """\thttpServer *http.Server
 \ttlsServer  *http.Server
 \tunixServer *http.Server
 \tpipeServer *http.Server
+""", """\t// Guarded by serverLifecycleMu (stop_embed.go).
+\thttpServer controllerSlot
+\ttlsServer  controllerSlot
+\tunixServer controllerSlot
+\tpipeServer controllerSlot
+""", "controller globals")
 
-\tembedMode = false
-"""
-globals_new = """\thttpServer *http.Server
-\ttlsServer  *http.Server
-\tunixServer *http.Server
-\tpipeServer *http.Server
-
-\tserverLifecycleMu sync.Mutex
-\tserverGeneration  uint64
-
-\tembedMode = false
-"""
-if globals_old not in text:
-    raise SystemExit("route server globals shape not found")
-text = text.replace(globals_old, globals_new, 1)
-
-recreate_old = """func ReCreateServer(cfg *Config) {
+    text = replace_once(text, """func ReCreateServer(cfg *Config) {
 \tgo start(cfg)
 \tgo startTLS(cfg)
 \tgo startUnix(cfg)
@@ -41,202 +91,74 @@ recreate_old = """func ReCreateServer(cfg *Config) {
 \t\tgo startPipe(cfg)
 \t}
 }
-"""
-recreate_new = """func ReCreateServer(cfg *Config) {
-\tserverLifecycleMu.Lock()
-\tserverGeneration++
-\tgeneration := serverGeneration
-\tserverLifecycleMu.Unlock()
-
-\tgo start(cfg, generation)
-\tgo startTLS(cfg, generation)
-\tgo startUnix(cfg, generation)
-\tif inbound.SupportNamedPipe {
-\t\tgo startPipe(cfg, generation)
-\t}
+""", """func ReCreateServer(cfg *Config) {
+\treCreateServer(cfg, nil)
 }
+""", "ReCreateServer")
 
-func serverGenerationCurrent(generation uint64) bool {
-\tserverLifecycleMu.Lock()
-\tdefer serverLifecycleMu.Unlock()
-\treturn generation == serverGeneration
-}
+    for name, slot in (("start", "httpServer"), ("startTLS", "tlsServer"),
+                       ("startUnix", "unixServer"), ("startPipe", "pipeServer")):
+        old, new = start_head(name, slot)
+        text = replace_once(text, old, new, f"{name} head")
 
-func replaceServer(slot **http.Server) *http.Server {
-\tserverLifecycleMu.Lock()
-\tprevious := *slot
-\t*slot = nil
-\tserverLifecycleMu.Unlock()
-\treturn previous
-}
-
-func assignServer(slot **http.Server, generation uint64, server *http.Server) bool {
-\tserverLifecycleMu.Lock()
-\tdefer serverLifecycleMu.Unlock()
-\tif generation != serverGeneration {
-\t\treturn false
-\t}
-\t*slot = server
-\treturn true
-}
-
-func clearServer(slot **http.Server, server *http.Server) {
-\tserverLifecycleMu.Lock()
-\tif *slot == server {
-\t\t*slot = nil
-\t}
-\tserverLifecycleMu.Unlock()
-}
-
-func stopEmbedServers() {
-\tserverLifecycleMu.Lock()
-\tserverGeneration++
-\tservers := []*http.Server{httpServer, tlsServer, unixServer, pipeServer}
-\thttpServer = nil
-\ttlsServer = nil
-\tunixServer = nil
-\tpipeServer = nil
-\tserverLifecycleMu.Unlock()
-
-\tfor _, server := range servers {
-\t\tif server != nil {
-\t\t\t_ = server.Close()
-\t\t}
-\t}
-}
-"""
-if recreate_old not in text:
-    raise SystemExit("ReCreateServer shape not found")
-text = text.replace(recreate_old, recreate_new, 1)
-
-replacements = {
-    """func start(cfg *Config) {
-\t// first stop existing server
-\tif httpServer != nil {
-\t\t_ = httpServer.Close()
-\t\thttpServer = nil
-\t}
-""": """func start(cfg *Config, generation uint64) {
-\t// first stop existing server
-\tif previous := replaceServer(&httpServer); previous != nil {
-\t\t_ = previous.Close()
-\t}
-\tif !serverGenerationCurrent(generation) {
-\t\treturn
-\t}
-""",
-    """func startTLS(cfg *Config) {
-\t// first stop existing server
-\tif tlsServer != nil {
-\t\t_ = tlsServer.Close()
-\t\ttlsServer = nil
-\t}
-""": """func startTLS(cfg *Config, generation uint64) {
-\t// first stop existing server
-\tif previous := replaceServer(&tlsServer); previous != nil {
-\t\t_ = previous.Close()
-\t}
-\tif !serverGenerationCurrent(generation) {
-\t\treturn
-\t}
-""",
-    """func startUnix(cfg *Config) {
-\t// first stop existing server
-\tif unixServer != nil {
-\t\t_ = unixServer.Close()
-\t\tunixServer = nil
-\t}
-""": """func startUnix(cfg *Config, generation uint64) {
-\t// first stop existing server
-\tif previous := replaceServer(&unixServer); previous != nil {
-\t\t_ = previous.Close()
-\t}
-\tif !serverGenerationCurrent(generation) {
-\t\treturn
-\t}
-""",
-    """func startPipe(cfg *Config) {
-\t// first stop existing server
-\tif pipeServer != nil {
-\t\t_ = pipeServer.Close()
-\t\tpipeServer = nil
-\t}
-""": """func startPipe(cfg *Config, generation uint64) {
-\t// first stop existing server
-\tif previous := replaceServer(&pipeServer); previous != nil {
-\t\t_ = previous.Close()
-\t}
-\tif !serverGenerationCurrent(generation) {
-\t\treturn
-\t}
-""",
-}
-for old, new in replacements.items():
-    if old not in text:
-        raise SystemExit("route start function shape not found")
-    text = text.replace(old, new, 1)
-
-assignments = {
-    """\t\thttpServer = server
-\t\tif err = server.Serve(l); err != nil {
-\t\t\tlog.Errorln("External controller serve error: %s", err)
-\t\t}
-""": """\t\tif !assignServer(&httpServer, generation, server) {
-\t\t\t_ = server.Close()
-\t\t\t_ = l.Close()
+    # Report the TCP controller bind failure instead of only logging it.
+    text = replace_once(text, """\t\tl, err := lc.Listen(context.Background(), "tcp", cfg.Addr)
+\t\tif err != nil {
+\t\t\tlog.Errorln("External controller listen error: %s", err)
 \t\t\treturn
 \t\t}
-\t\tif err = server.Serve(l); err != nil {
-\t\t\tlog.Errorln("External controller serve error: %s", err)
-\t\t}
-\t\tclearServer(&httpServer, server)
-""",
-    """\t\ttlsServer = server
-\t\tif err = server.Serve(tls.NewListener(l, tlsConfig)); err != nil {
-\t\t\tlog.Errorln("External controller tls serve error: %s", err)
-\t\t}
-""": """\t\tif !assignServer(&tlsServer, generation, server) {
-\t\t\t_ = server.Close()
-\t\t\t_ = l.Close()
+""", """\t\tl, err := lc.Listen(context.Background(), "tcp", cfg.Addr)
+\t\tif err != nil {
+\t\t\tlog.Errorln("External controller listen error: %s", err)
+\t\t\tphase.finish(listenError(cfg.Addr, err))
 \t\t\treturn
 \t\t}
-\t\tif err = server.Serve(tls.NewListener(l, tlsConfig)); err != nil {
-\t\t\tlog.Errorln("External controller tls serve error: %s", err)
-\t\t}
-\t\tclearServer(&tlsServer, server)
-""",
-    """\t\tunixServer = server
-\t\tif err = server.Serve(l); err != nil {
-\t\t\tlog.Errorln("External controller unix serve error: %s", err)
-\t\t}
-""": """\t\tif !assignServer(&unixServer, generation, server) {
-\t\t\t_ = server.Close()
-\t\t\t_ = l.Close()
-\t\t\treturn
-\t\t}
-\t\tif err = server.Serve(l); err != nil {
-\t\t\tlog.Errorln("External controller unix serve error: %s", err)
-\t\t}
-\t\tclearServer(&unixServer, server)
-""",
-    """\t\tpipeServer = server
-\t\tif err = server.Serve(l); err != nil {
-\t\t\tlog.Errorln("External controller pipe serve error: %s", err)
-\t\t}
-""": """\t\tif !assignServer(&pipeServer, generation, server) {
-\t\t\t_ = server.Close()
-\t\t\t_ = l.Close()
-\t\t\treturn
-\t\t}
-\t\tif err = server.Serve(l); err != nil {
-\t\t\tlog.Errorln("External controller pipe serve error: %s", err)
-\t\t}
-\t\tclearServer(&pipeServer, server)
-""",
-}
-for old, new in assignments.items():
-    if old not in text:
-        raise SystemExit("route server assignment shape not found")
-    text = text.replace(old, new, 1)
+""", "start listen error")
 
-path.write_text(text, encoding="utf-8")
+    text = replace_once(text, """\t\t\tHandler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
+\t\t}
+\t\thttpServer = server
+""", """\t\t\tHandler: withServerGeneration(generation, router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors)),
+\t\t}
+\t\thttpServer = server
+""", "start handler")
+    text = replace_once(text, """\t\t\tHandler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
+\t\t}
+\t\ttlsServer = server
+""", """\t\t\tHandler: withServerGeneration(generation, router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors)),
+\t\t}
+\t\ttlsServer = server
+""", "startTLS handler")
+    text = replace_once(text, """\t\t\tHandler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
+\t\t}
+\t\tunixServer = server
+""", """\t\t\tHandler: withServerGeneration(generation, router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors)),
+\t\t}
+\t\tunixServer = server
+""", "startUnix handler")
+    text = replace_once(text, """\t\t\tHandler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
+\t\t}
+\t\tpipeServer = server
+""", """\t\t\tHandler: withServerGeneration(generation, router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors)),
+\t\t}
+\t\tpipeServer = server
+""", "startPipe handler")
+
+    for slot, arg, message in (
+        ("httpServer", "l", "External controller serve error"),
+        ("tlsServer", "tls.NewListener(l, tlsConfig)", "External controller tls serve error"),
+        ("unixServer", "l", "External controller unix serve error"),
+        ("pipeServer", "l", "External controller pipe serve error"),
+    ):
+        old, new = serve_block(slot, arg, message)
+        text = replace_once(text, old, new, f"{slot} serve")
+
+    if "router(cfg.IsDebug" in text.replace("withServerGeneration(generation, router(cfg.IsDebug", ""):
+        raise SystemExit("route lifecycle patch: untagged controller handler remains")
+    path.write_text(text, encoding="utf-8", newline="")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: patch_route_lifecycle.py <copied-mihomo-source>")
+    patch(Path(sys.argv[1]).resolve())

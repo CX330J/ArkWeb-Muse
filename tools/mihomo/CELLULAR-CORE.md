@@ -6,7 +6,7 @@
 
 `patch_forward_timeout.py` 仅把 `tunnel/tunnel.go` 中真实 TCP 转发的上下文延长为十二秒，保留 UDP 和各协议原有的超时设置。脚本对上游结构进行校验，支持重复运行。上游源码发生变化时需要重新审查匹配位置。
 
-`build-ohos.ps1` 将 `MIHOMO_SOURCE_DIR` 复制到按架构隔离的工作目录后应用两项补丁。设置 `MIHOMO_SOURCE_DIR` 指向公开 `v1.19.34` 源码，`OHOS_GO_HOME` 指向实际含 `bin/go.exe` 的 HarmonyOS Go 工具链根目录，`DEVECO_SDK_HOME` 指向 SDK 根目录。脚本核对 Go 支持对应的 `openharmony` 目标，保持 CGO 和 `-ftls-model=global-dynamic`。原始源码目录不参与写入，也不得与构建目录相同或相互包含。
+`build-ohos.ps1` 将 `MIHOMO_SOURCE_DIR` 复制到按架构隔离的工作目录后依次应用 `patch_forward_timeout.py`、`patch_chain_timing.py`、`patch_listener_cleanup.py`、`patch_embed_config_update.py`、`patch_route_lifecycle.py`，并把 `route_stop.go` 复制为 `hub/route/stop_embed.go`。设置 `MIHOMO_SOURCE_DIR` 指向公开 `v1.19.34` 源码，`OHOS_GO_HOME` 指向实际含 `bin/go.exe` 的 HarmonyOS Go 工具链根目录，`DEVECO_SDK_HOME` 指向 SDK 根目录。脚本核对 Go 支持对应的 `openharmony` 目标，保持 CGO 和 `-ftls-model=global-dynamic`。原始源码目录不参与写入，也不得与构建目录相同或相互包含。
 
 `-Architecture` 接受以下两个值，默认 `arm64-v8a`，控制器版本字符串保持 `v1.19.34-muse-cellular`：
 
@@ -40,3 +40,15 @@
 运行身份必须具有网络权限。当前 API26 模拟器上直接通过 `hdc shell` 执行时，库加载及配置初始化通过，但两个回环监听均被系统拒绝绑定，诊断正确返回失败。这种执行方式不能验收停止和重启，应在具备 `ohos.permission.INTERNET` 的应用测试环境继续验证，保留系统权限检查。
 
 应用订阅生成 YAML 的解析错误应作为配置问题单独定位；库已成功 `dlopen` 时，不能据此判定跨架构库加载失败。原生生命周期诊断与应用配置、Web 转发、网络压力测试分别保留运行证据。
+
+## 停止与重启生命周期
+
+`MihomoStop` 在 `lifecycleMu` 下先调用 `route.StopEmbedServer()`，再执行 `executor.Shutdown()`。`StopEmbedServer` 使控制器代数失效，同步关闭已发布的 `http.Server` 及其原始监听套接字，并等待仍在 `Listen` 中的启动协程发布后被关闭或自行关闭过期套接字，等待上限三秒。函数返回时旧控制器端口已释放，紧接着的 `MihomoStart` 不会因端口占用失败。`patch_listener_cleanup.py` 让 `listener.Cleanup()` 关闭 mixed、socks、http 等全部本地入站，原上游实现只关闭 TUN。
+
+`MihomoStart` 通过 `route.StartEmbedServer` 重建控制器，并等待 TCP 控制器绑定结果，上限两秒。绑定失败时回滚全部监听，返回 `-1`，`MihomoLastError` 给出 `start controller failed: ...`。宿主不再把“内核在线但控制器失效”当作正常启动。
+
+## embed 模式下的 PUT /configs
+
+`patch_embed_config_update.py` 在 embed 模式保留已认证的 `PUT /configs`，PATCH 和 geo 更新仍被禁用。`updateConfigs` 不再直接调用 `executor.ApplyConfig`，而是经 `applyControllerConfig` 交给 `cshared_main.go` 注册的处理函数。该函数持有 `lifecycleMu`，只在内核运行且接收请求的控制器代数仍有效时应用配置。`MihomoStop` 执行时或之后到达的请求返回 503，不会在已停止或新一代内核上重建监听。未注册处理函数时 embed 模式直接拒绝。补丁要求路由和 `updateConfigs` 两处上游结构同时匹配，否则失败且不修改文件。
+
+`route_stop_test.go` 是宿主侧回归测试，覆盖同端口快速停止与重启、绑定失败上报、停止后拒绝 PUT 和 embed 路由范围。OHOS 构建不编译该文件。验证时把它复制到已打补丁的构建副本 `hub/route/stop_embed_test.go`，再用宿主 Go 执行 `go test ./hub/route -run Embed`。

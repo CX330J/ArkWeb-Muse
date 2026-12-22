@@ -61,6 +61,9 @@ if ($LASTEXITCODE -ne 0) { throw 'TCP forwarding timeout patch failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Chained connection timing patch failed.' }
 & python (Join-Path $PSScriptRoot 'patch_listener_cleanup.py') $BUILD
 if ($LASTEXITCODE -ne 0) { throw 'Listener cleanup patch failed.' }
+# PUT /configs in embed mode, routed through the lifecycleMu-guarded applier.
+& python (Join-Path $PSScriptRoot 'patch_embed_config_update.py') $BUILD
+if ($LASTEXITCODE -ne 0) { throw 'Embedded controller config update patch failed.' }
 & python (Join-Path $PSScriptRoot 'patch_route_lifecycle.py') $BUILD
 if ($LASTEXITCODE -ne 0) { throw 'Route lifecycle patch failed.' }
 Copy-Item (Join-Path $PSScriptRoot 'route_stop.go') (Join-Path $BUILD 'hub/route/stop_embed.go')
