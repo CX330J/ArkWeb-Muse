@@ -32,6 +32,8 @@ Module._load = function (name, parent, main) {
 
 const root = path.resolve(__dirname, '../entry/src/main/ets');
 const { SubscriptionLoader } = require(path.join(root, 'proxy/subscription/SubscriptionLoader.ets'));
+const { ConfigBuilder } = require(path.join(root, 'proxy/config/ConfigBuilder.ets'));
+const { ProxyMode } = require(path.join(root, 'contracts/ProxyContracts.ets'));
 const validYaml = [
   'proxies:',
   '  - name: Synthetic SS',
@@ -52,7 +54,49 @@ const validYaml = [
   assert.equal(fallback.ok, true, fallback.error);
   assert.equal(fallback.data.proxies.length, 1);
 
-  console.log('PASS native rejection is fail-closed; thrown native bridge uses TS fallback');
+  const directYaml = validYaml.replace('type: ss', 'type: direct');
+  assert.equal(SubscriptionLoader.parseYaml(directYaml).proxies.length, 0,
+    'direct is not an importable exit protocol');
+  const parsed = SubscriptionLoader.parseYaml(validYaml);
+  const directNode = Object.assign({}, parsed.proxies[0], {
+    type: 'direct',
+    lines: [
+      '- name: Synthetic direct',
+      '  type: direct',
+      '  server: edge.example.net',
+      '  port: 443'
+    ]
+  });
+  const built = ConfigBuilder.buildMihomoConfig({
+    mixedPort: 17891, controllerPort: 19091, controllerSecret: 'synthetic',
+    filesDir: '/synthetic',
+    parsed: { proxies: [directNode], groups: [], ruleProviders: [], rules: [] },
+    groupSelections: new Map(), mode: ProxyMode.STANDARD
+  });
+  assert.doesNotMatch(built, /Synthetic direct|type: direct/,
+    'builder rejects direct nodes supplied outside the parser');
+
+  const policyYaml = validYaml + '\n' + [
+    'proxy-groups:',
+    '  - name: Relay Fixture',
+    '    type: relay',
+    '    proxies: [Synthetic SS]',
+    'rules:',
+    '  - IP-ASN,13335,PROXY',
+    '  - AND,((GEOSITE,google),(NETWORK,TCP)),PROXY',
+    '  - SRC-GEOIP,US,PROXY',
+    '  - DOMAIN,edge.example.net,PROXY'
+  ].join('\n');
+  const policyConfig = ConfigBuilder.buildMihomoConfig({
+    mixedPort: 17891, controllerPort: 19091, controllerSecret: 'synthetic',
+    filesDir: '/synthetic', parsed: SubscriptionLoader.parseYaml(policyYaml),
+    groupSelections: new Map(), mode: ProxyMode.STANDARD
+  });
+  assert.match(policyConfig, /name: "Relay Fixture"\s+type: select/);
+  assert.doesNotMatch(policyConfig, /type: relay|IP-ASN|GEOSITE|SRC-GEOIP/);
+  assert.match(policyConfig, /DOMAIN,edge\.example\.net/);
+
+  console.log('PASS native failure, safe proxy types, relay downgrade and geodata rule filtering');
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

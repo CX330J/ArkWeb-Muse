@@ -343,6 +343,15 @@ interface VmessJson {
   spx?: string;
 }
 
+const SAFE_PROXY_TYPES: Array<string> = [
+  'ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'wireguard',
+  'anytls', 'snell', 'mieru', 'socks5', 'http', 'ssh'
+];
+
+function isSafeProxyType(type: string): boolean {
+  return SAFE_PROXY_TYPES.indexOf(type.trim().toLowerCase()) >= 0;
+}
+
 /** Builtin outbound names that must never be imported as proxy nodes. */
 function isReservedBuiltinNodeName(name: string): boolean {
   const upper: string = name.trim().toUpperCase();
@@ -2218,6 +2227,9 @@ export class SubscriptionLoader {
       // would make the kernel reject the WHOLE config (`proxy type is
       // required`), so it is dropped at parse time like other structural junk.
       if (type.length === 0) {
+        continue;
+      }
+      if (!isSafeProxyType(type)) {
         continue;
       }
       // A node named after a mihomo builtin (DIRECT / GLOBAL / COMPATIBLE /
