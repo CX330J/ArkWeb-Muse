@@ -720,6 +720,8 @@ export class CloudPushService {
       '\n3) 对话 ID 与点击路由：主对话（https://muse.ai/，点击通知跳转 musearkweb://main）调用 notify 时省略 threadId 或传空字符串 ""；严禁填写 "main"、"home"、"default"、"index" 或任何编造 ID，否则会错误跳转到不存在的 /thread/main。' +
       '\n次聊天/子对话（https://muse.ai/thread/<id>，点击通知跳转 musearkweb://thread/<id>）必须从当前次聊天链接路径 /thread/<id> 或会话上下文提取真实纯对话 ID 填入 threadId；仅允许 [A-Za-z0-9_-]，长度 1–128，不要带完整 URL、斜杠、查询参数或 # 片段。' +
       '\n每次发通知（包括本次测试通知）都按当前所在会话实时绑定 threadId：主对话省略/留空，次聊天填真实 ID；无法确认真实次聊天 ID 时宁可留空回退到主对话，绝不猜测或伪造。' +
+      '\n触发时机：重要聊天回复（尤其是用户离开/后台时）、任务完成或需要确认时调用 notify；' +
+      '\n若用户正在前台或本机网页活跃，网关会自动静默且不扣额度（返回 suppressed，无需重试）。' +
       '\n发送策略：短间隔更新先批量汇总，' +
       '\n每台设备最多每分钟 5 条、每小时 30 条、每天 100 条；收到 HTTP 429 或 rate_limited 时退避等待，' +
       '\n不要紧循环重试。body 只写简短摘要，不要放完整日志、令牌或其他秘密。';

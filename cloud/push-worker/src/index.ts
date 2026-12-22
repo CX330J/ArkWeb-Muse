@@ -1,4 +1,10 @@
-import { createHuaweiPush, HuaweiPushError, type HuaweiPush } from './huawei.js';
+import {
+  createHuaweiPush,
+  HuaweiPushError,
+  MAX_NOTIFICATION_BYTES,
+  notificationPayloadSize,
+  type HuaweiPush,
+} from './huawei.js';
 import { handleMcp } from './mcp.js';
 import {
   FOREGROUND_TTL_MAX,
@@ -8,6 +14,7 @@ import {
   NOTIFY_DAILY_LIMIT,
   NOTIFY_HOURLY_LIMIT,
   NOTIFY_MINUTE_LIMIT,
+  NOTIFY_TTL,
   retryDelaySeconds,
   type NotificationJob,
   type NotifySuppressionReason,
@@ -124,7 +131,8 @@ function cleanNotifyText(
     }
     return !/^\p{C}/u.test(character);
   }).join('').trim();
-  if ((required && !cleaned) || cleaned.length > maximum) {
+  // Count Unicode code points, matching cloud/push/index.py and JSON Schema maxLength.
+  if ((required && !cleaned) || Array.from(cleaned).length > maximum) {
     throw new ApiError(400, `invalid_${name}`);
   }
   return cleaned;
@@ -209,6 +217,12 @@ async function sendNotification(
   threadId: string,
 ): Promise<{ accepted: true; deliveryId: string } | { accepted: true; suppressed: NotifySuppressionReason }> {
   const push = pushFor(env);
+  // Reject payloads that would exceed Huawei's send-time limit before enqueue
+  // so quota (5/min, 30/hour, 100/day) is never consumed by a doomed delivery.
+  // notificationPayloadSize reserves the maximum 512-byte push token.
+  if (notificationPayloadSize(title, body, threadId, NOTIFY_TTL, push.category) > MAX_NOTIFICATION_BYTES) {
+    throw new ApiError(400, 'notification_too_large');
+  }
   const now = Math.floor(Date.now() / 1000);
   const dailyLimit = parsePositiveInt(env.NOTIFY_DAILY_LIMIT, NOTIFY_DAILY_LIMIT);
   const hourlyLimit = parsePositiveInt(env.NOTIFY_HOURLY_LIMIT, NOTIFY_HOURLY_LIMIT);
@@ -321,6 +335,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   if (path === '/mcp') {
     let deviceKey = '';
     let store: NotifyStore | null = null;
+    const notifyCategory = env.HUAWEI_PUSH_CATEGORY?.trim() ?? '';
     return handleMcp(
       request,
       async () => {
@@ -331,6 +346,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
         store ??= storeFor(env);
         return sendNotification(env, store, deviceKey, input.title, input.body, input.threadId);
       },
+      notifyCategory && env.HUAWEI_SERVICE_ACCOUNT_JSON ? notifyCategory : '',
     );
   }
   const store = storeFor(env);

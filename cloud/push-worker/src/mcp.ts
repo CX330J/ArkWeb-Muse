@@ -1,3 +1,10 @@
+import {
+  DEFAULT_NOTIFICATION_CATEGORY,
+  MAX_NOTIFICATION_BYTES,
+  notificationPayloadSize,
+} from './huawei.js';
+import { NOTIFY_TTL } from './store.js';
+
 export interface McpNotifyInput {
   title: string;
   body: string;
@@ -77,7 +84,8 @@ function cleanText(value: unknown, name: 'title' | 'body', maximum: number, requ
     }
     return !/^\p{C}/u.test(character);
   }).join('').trim();
-  if ((required && !cleaned) || cleaned.length > maximum) {
+  // Count Unicode code points, matching cloud/push/index.py and JSON Schema maxLength.
+  if ((required && !cleaned) || Array.from(cleaned).length > maximum) {
     throw { code: `invalid_${name}`, status: 400 } satisfies McpApiErrorLike;
   }
   return cleaned;
@@ -108,6 +116,7 @@ export async function handleMcp(
   request: Request,
   authenticate: McpAuthenticator,
   notify: McpNotifier,
+  notifyCategory: string = DEFAULT_NOTIFICATION_CATEGORY,
 ): Promise<Response> {
   if (request.method !== 'POST') {
     return jsonResponse(405, { error: 'method_not_allowed' }, { Allow: 'POST' });
@@ -214,6 +223,14 @@ export async function handleMcp(
       const threadId = args.threadId ?? '';
       if (typeof threadId !== 'string' || (threadId && !threadPattern.test(threadId))) {
         throw { code: 'invalid_threadId', status: 400 } satisfies McpApiErrorLike;
+      }
+      // Fail before enqueue so an oversized notification consumes no quota.
+      // An empty category means the gateway is unconfigured and will report
+      // notify_not_configured itself; otherwise the gateway repeats this
+      // reservation-aware check with the configured category before enqueue.
+      if (notifyCategory
+          && notificationPayloadSize(title, body, threadId, NOTIFY_TTL, notifyCategory) > MAX_NOTIFICATION_BYTES) {
+        throw { code: 'notification_too_large', status: 400 } satisfies McpApiErrorLike;
       }
       const accepted = await notify({ title, body, threadId });
       const payload: { accepted: true; deliveryId?: string; suppressed?: 'foreground' | 'local_active' } =

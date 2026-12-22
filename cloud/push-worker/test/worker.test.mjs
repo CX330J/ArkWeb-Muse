@@ -4,7 +4,13 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { fetchHandler, processDue } from '../.test-dist/index.js';
 import { decodeBase64Url, encodeBase64Url, TokenCipher } from '../.test-dist/crypto.js';
-import { decodeJwtPart } from '../.test-dist/huawei.js';
+import {
+  decodeJwtPart,
+  MAX_NOTIFICATION_BYTES,
+  MAX_NOTIFICATION_TOKEN_BYTES,
+  notificationPayloadSize,
+} from '../.test-dist/huawei.js';
+import { handleMcp } from '../.test-dist/mcp.js';
 import { NotifyStore } from '../.test-dist/store.js';
 
 const schema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
@@ -295,6 +301,144 @@ test('notify validates input, isolates devices, and builds exact Huawei payload 
   assert.equal(providerBody(providerCalls.at(-1)).target.token[0], pushTokenB);
   const statusB = await json(await request(fixture, `/v1/notify-devices/${installationB}`, { headers: { Authorization: `Bearer ${installCredentialB}` } }));
   assert.ok(statusB.lastNotificationAt > 0);
+});
+
+test('notificationPayloadSize reserves a 512-byte token and counts UTF-8 bytes', () => {
+  const encoder = new TextEncoder();
+  const base = notificationPayloadSize('标题', '正文', '', 600, 'MARKETING');
+  assert.equal(notificationPayloadSize('标题', '正文', '', 600), base);
+  const shortToken = 'x'.repeat(108);
+  assert.equal(
+    base,
+    notificationPayloadSize('标题', '正文', '', 600, 'MARKETING', shortToken)
+      + MAX_NOTIFICATION_TOKEN_BYTES - shortToken.length,
+  );
+  assert.equal(
+    notificationPayloadSize('标题', '🙂'.repeat(10), '', 600, 'MARKETING'),
+    base - encoder.encode('正文').byteLength + encoder.encode('🙂'.repeat(10)).byteLength,
+  );
+  const emptyBody = notificationPayloadSize('标题', '', '', 600, 'MARKETING');
+  const fittingBody = 'x'.repeat(MAX_NOTIFICATION_BYTES - emptyBody);
+  assert.equal(notificationPayloadSize('标题', fittingBody, '', 600, 'MARKETING'), 4096);
+  assert.equal(notificationPayloadSize('标题', `${fittingBody}x`, '', 600, 'MARKETING'), 4097);
+  assert.ok(
+    notificationPayloadSize('标'.repeat(100), '🙂'.repeat(860), '', 600, 'MARKETING') > MAX_NOTIFICATION_BYTES,
+  );
+});
+
+test('oversized REST notifications fail pre-enqueue without consuming quota', async () => {
+  const fixture = createFixture({ minute: 1, daily: 20 });
+  await register(fixture, installationA, installCredentialA, 't'.repeat(MAX_NOTIFICATION_TOKEN_BYTES));
+  const key = (await pair(fixture)).deviceKey;
+  const notify = (data) => request(fixture, '/v1/notify', {
+    method: 'POST', headers: { Authorization: `Bearer ${key}` }, data,
+  });
+  const oversized = { title: '标'.repeat(100), body: '🙂'.repeat(860) };
+  const rejected = await notify(oversized);
+  assert.equal(rejected.status, 400);
+  assert.deepEqual(await json(rejected), { error: 'notification_too_large' });
+  assert.equal(providerCalls.length, 0);
+  assert.equal(fixture.database.database.prepare('SELECT COUNT(*) AS n FROM notify_outbox').get().n, 0);
+  assert.equal(fixture.database.database.prepare('SELECT COUNT(*) AS n FROM notify_log').get().n, 0);
+
+  const accepted = await notify({ title: 'fits', body: 'ok' });
+  assert.equal(accepted.status, 202);
+  assert.equal(providerCalls.length, 1);
+  const limited = await notify({ title: 'spent', body: '' });
+  assert.equal(limited.status, 429);
+  assert.equal((await json(limited)).error, 'rate_limited');
+  // Size validation runs before quota evaluation, like cloud/push/index.py.
+  const rejectedAtLimit = await notify(oversized);
+  assert.equal(rejectedAtLimit.status, 400);
+  assert.deepEqual(await json(rejectedAtLimit), { error: 'notification_too_large' });
+  assert.equal(providerCalls.length, 1);
+});
+
+test('pre-enqueue size check matches the exact 4096-byte boundary with reserved token', async () => {
+  const fixture = createFixture({ minute: 5, daily: 20 });
+  await register(fixture, installationA, installCredentialA, 't'.repeat(MAX_NOTIFICATION_TOKEN_BYTES));
+  const key = (await pair(fixture)).deviceKey;
+  const notify = (data) => request(fixture, '/v1/notify', {
+    method: 'POST', headers: { Authorization: `Bearer ${key}` }, data,
+  });
+  const title = '标'.repeat(100);
+  const threadId = 't'.repeat(128);
+  const fittingBody = '🙂'.repeat(700) + '标'.repeat(43) + 'x';
+  assert.equal(notificationPayloadSize(title, fittingBody, threadId, 600, 'MARKETING'), 4096);
+  const fitting = await notify({ title, body: fittingBody, threadId });
+  assert.equal(fitting.status, 202);
+  assert.equal(providerCalls.length, 1);
+  assert.equal(providerCalls[0].init.body.byteLength, 4096);
+
+  const oversizedBody = `${fittingBody}x`;
+  assert.equal(notificationPayloadSize(title, oversizedBody, threadId, 600, 'MARKETING'), 4097);
+  const rejected = await notify({ title, body: oversizedBody, threadId });
+  assert.equal(rejected.status, 400);
+  assert.deepEqual(await json(rejected), { error: 'notification_too_large' });
+  assert.equal(providerCalls.length, 1);
+  assert.equal(fixture.database.database.prepare('SELECT COUNT(*) AS n FROM notify_log').get().n, 1);
+
+  const mcpCall = (id, body) => request(fixture, '/mcp', {
+    method: 'POST', headers: { Authorization: `Bearer ${key}` },
+    data: { jsonrpc: '2.0', id, method: 'tools/call',
+      params: { name: 'notify', arguments: { title, body, threadId } } },
+  });
+  const mcpFitting = await json(await mcpCall(10, fittingBody));
+  assert.equal(mcpFitting.result.isError, false);
+  assert.match(mcpFitting.result.structuredContent.deliveryId, /^[0-9a-f]{32}$/);
+  assert.equal(providerCalls.length, 2);
+  assert.equal(providerCalls[1].init.body.byteLength, 4096);
+  const mcpRejected = await json(await mcpCall(11, oversizedBody));
+  assert.equal(mcpRejected.result.isError, true);
+  assert.equal(mcpRejected.result.content[0].text, 'notification_too_large');
+  assert.equal(providerCalls.length, 2);
+  assert.equal(fixture.database.database.prepare('SELECT COUNT(*) AS n FROM notify_log').get().n, 2);
+});
+
+test('oversized MCP notifications return isError before enqueue without consuming quota', async () => {
+  let notifierCalls = 0;
+  const directResponse = await handleMcp(
+    new Request('https://worker.test/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${'a'.repeat(43)}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'notify', arguments: { title: '标'.repeat(100), body: '🙂'.repeat(860) } },
+      }),
+    }),
+    async () => 'a'.repeat(43),
+    async () => { notifierCalls += 1; return { accepted: true, deliveryId: 'f'.repeat(32) }; },
+  );
+  assert.equal(directResponse.status, 200);
+  const direct = await json(directResponse);
+  assert.equal(direct.result.isError, true);
+  assert.equal(direct.result.content[0].text, 'notification_too_large');
+  assert.equal(notifierCalls, 0);
+
+  const fixture = createFixture({ minute: 1, daily: 20 });
+  await register(fixture);
+  const key = (await pair(fixture)).deviceKey;
+  const call = (id, args) => request(fixture, '/mcp', {
+    method: 'POST', headers: { Authorization: `Bearer ${key}` },
+    data: { jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'notify', arguments: args } },
+  });
+  const oversizedResponse = await call(2, { title: '标'.repeat(100), body: '🙂'.repeat(860) });
+  assert.equal(oversizedResponse.status, 200);
+  const oversized = await json(oversizedResponse);
+  assert.equal(oversized.result.isError, true);
+  assert.equal(oversized.result.content[0].text, 'notification_too_large');
+  assert.equal(providerCalls.length, 0);
+  assert.equal(fixture.database.database.prepare('SELECT COUNT(*) AS n FROM notify_outbox').get().n, 0);
+  assert.equal(fixture.database.database.prepare('SELECT COUNT(*) AS n FROM notify_log').get().n, 0);
+
+  const accepted = await json(await call(3, { title: 'fits', body: 'ok' }));
+  assert.equal(accepted.result.isError, false);
+  assert.match(accepted.result.structuredContent.deliveryId, /^[0-9a-f]{32}$/);
+  assert.equal(providerCalls.length, 1);
+  const limited = await json(await call(4, { title: 'second', body: '' }));
+  assert.equal(limited.result.isError, true);
+  assert.equal(limited.result.content[0].text, 'rate_limited');
+  assert.equal(providerCalls.length, 1);
 });
 
 test('invalid Huawei tokens return 410, persist safe status, and clear after re-registration', async () => {

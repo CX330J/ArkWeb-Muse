@@ -3,7 +3,13 @@ import { decodeBase64Url, encodeBase64Url } from './crypto.js';
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 const tokenAudience = ['https://oauth-login.cloud', 'huawei.com/oauth2/v3/token'].join('.');
-const maxNotificationBytes = 4096;
+export const DEFAULT_NOTIFICATION_CATEGORY = 'MARKETING';
+export const MAX_NOTIFICATION_BYTES = 4096;
+// Pre-enqueue sizing reserves room for the longest push token accepted by the
+// API (see tokenPattern in index.ts), because the real token is only inserted
+// at send time. All permitted token characters are JSON-safe ASCII.
+export const MAX_NOTIFICATION_TOKEN_BYTES = 512;
+const placeholderToken = 'x'.repeat(MAX_NOTIFICATION_TOKEN_BYTES);
 const alg = 'RSA-PSS';
 const keyField = [112, 114, 105, 118, 97, 116, 101, 95, 107, 101, 121]
   .map((value) => String.fromCharCode(value)).join('');
@@ -60,9 +66,16 @@ function pemToDer(pem: string): ArrayBuffer {
   return toArrayBuffer(decodeBase64Url(encoded));
 }
 
-export function buildNotificationPayload(category: string, title: string, body: string, threadId: string): HuaweiNotificationPayload {
+export function buildNotificationPayload(
+  category: string,
+  title: string,
+  body: string,
+  threadId: string,
+  ttl: number = 600,
+  token: string = '',
+): HuaweiNotificationPayload {
   return {
-    pushOptions: { testMessage: false, ttl: 600 },
+    pushOptions: { testMessage: false, ttl },
     payload: { notification: {
       title,
       body,
@@ -70,8 +83,29 @@ export function buildNotificationPayload(category: string, title: string, body: 
       foregroundShow: true,
       clickAction: { actionType: 1, uri: threadId ? `musearkweb://thread/${threadId}` : 'musearkweb://main' },
     } },
-    target: { token: [''] },
+    target: { token: [token] },
   };
+}
+
+/**
+ * Return the Huawei notification payload's UTF-8 byte length including the push
+ * token overhead. When no real token is known (the pre-enqueue case), reserve
+ * the maximum permitted token length so an accepted notification cannot fail
+ * the 4096-byte send-time check. The default category matches
+ * cloud/push/huawei.py; callers with a configured category should pass it as
+ * the optional fifth argument so sizing matches send time exactly.
+ */
+export function notificationPayloadSize(
+  title: string,
+  body: string,
+  threadId: string,
+  ttl: number,
+  category: string = DEFAULT_NOTIFICATION_CATEGORY,
+  token: string = '',
+): number {
+  const effectiveToken = token || placeholderToken;
+  const payload = buildNotificationPayload(category, title, body, threadId, ttl, effectiveToken);
+  return textEncoder.encode(compactJson(payload)).byteLength;
 }
 
 export class HuaweiPush {
@@ -120,10 +154,9 @@ export class HuaweiPush {
   }
 
   public async sendNotification(token: string, title: string, body: string, threadId: string): Promise<void> {
-    const payload = buildNotificationPayload(this.category, title, body, threadId);
-    payload.target.token[0] = token;
+    const payload = buildNotificationPayload(this.category, title, body, threadId, 600, token);
     const encodedPayload = textEncoder.encode(compactJson(payload));
-    if (encodedPayload.byteLength > maxNotificationBytes) {
+    if (encodedPayload.byteLength > MAX_NOTIFICATION_BYTES) {
       throw new HuaweiPushError('notification_too_large');
     }
     const response = await this.fetchPush(encodedPayload);

@@ -45,7 +45,10 @@ for (const fragment of [
   '仅允许 [A-Za-z0-9_-]，长度 1–128',
   '不要带完整 URL、斜杠、查询参数或 # 片段',
   '每次发通知（包括本次测试通知）都按当前所在会话实时绑定 threadId',
-  '无法确认真实次聊天 ID 时宁可留空回退到主对话，绝不猜测或伪造'
+  '无法确认真实次聊天 ID 时宁可留空回退到主对话，绝不猜测或伪造',
+  '触发时机：重要聊天回复（尤其是用户离开/后台时）、任务完成或需要确认时调用 notify',
+  '若用户正在前台或本机网页活跃，网关会自动静默且不扣额度',
+  '返回 suppressed，无需重试'
 ]) assert.ok(prompt.includes(fragment), 'missing prompt fragment: ' + fragment);
 
-console.log('PASS notify prompt security, rate limits, conversation routing, and fallback contract');
+console.log('PASS notify prompt security, rate limits, conversation routing, trigger scope, and fallback contract');
