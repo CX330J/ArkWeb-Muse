@@ -70,6 +70,8 @@ class PushStore:
                 for statement in schema.split(";"):
                     if statement.strip():
                         db.execute(statement)
+            from notify_store import ensure_notify_presence_columns
+            ensure_notify_presence_columns(db, self.postgres)
 
     def seal(self, field, key, value):
         if not value:

@@ -14,6 +14,33 @@ PAIRING_LOCK_SECONDS = 300
 NOTIFY_LOG_RETENTION = 7 * 86400
 MAX_NOTIFY_ATTEMPTS = 4
 GENERIC_BODY = "你有一条新的 Muse 通知。"
+FOREGROUND_TTL_MAX = 300
+LOCAL_READY_TTL_MAX = 180
+PRESENCE_COLUMNS = (
+    ("foreground_until", "BIGINT NOT NULL DEFAULT 0"),
+    ("local_ready_until", "BIGINT NOT NULL DEFAULT 0"),
+)
+
+
+def ensure_notify_presence_columns(db, postgres):
+    """Ensure presence leases exist on a pre-existing notify_devices table."""
+    if postgres:
+        # IF NOT EXISTS is idempotent, survives concurrent setup, and follows
+        # the search_path resolution used by the unqualified ALTER TABLE.
+        for name, definition in PRESENCE_COLUMNS:
+            db.execute("ALTER TABLE notify_devices ADD COLUMN IF NOT EXISTS " + name + " " + definition)
+        return
+    rows = db.execute("PRAGMA table_info(notify_devices)").fetchall()
+    existing = {row["name"] for row in rows}
+    for name, definition in PRESENCE_COLUMNS:
+        if name not in existing:
+            db.execute("ALTER TABLE notify_devices ADD COLUMN " + name + " " + definition)
+
+
+def clamp_presence_ttl(value, maximum):
+    if type(value) is not int:
+        raise ValueError("presence TTL must be an integer")
+    return max(0, min(maximum, value))
 
 
 class NotifyStore:
@@ -27,6 +54,7 @@ class NotifyStore:
             for statement in schema.split(";"):
                 if statement.strip():
                     db.execute(statement)
+            ensure_notify_presence_columns(db, self.store.postgres)
 
     @staticmethod
     def _locked(query, postgres):
@@ -68,7 +96,8 @@ class NotifyStore:
     def device_status(self, installation, credential):
         with self.store.transaction() as db:
             row = db.execute(
-                """SELECT enabled, show_body, created_at, token_updated_at, last_active_at,
+                """SELECT enabled, show_body, foreground_until, local_ready_until,
+                          created_at, token_updated_at, last_active_at,
                           EXISTS (SELECT 1 FROM notify_device_keys k
                                   WHERE k.installation_id = notify_devices.installation_id
                                   AND k.revoked_at IS NULL) AS paired,
@@ -85,22 +114,47 @@ class NotifyStore:
             "paired": bool(row["paired"]),
             "enabled": bool(row["enabled"]),
             "showBody": bool(row["show_body"]),
+            "foregroundUntil": int(row["foreground_until"] or 0),
+            "localReadyUntil": int(row["local_ready_until"] or 0),
             "lastNotificationAt": int(row["last_notification_at"] or 0),
             "createdAt": row["created_at"],
             "tokenUpdatedAt": row["token_updated_at"],
             "lastActiveAt": row["last_active_at"],
         }
 
-    def set_preferences(self, installation, credential, enabled, show_body, now):
+    def set_preferences(self, installation, credential, enabled, show_body, now,
+                        foreground_ttl_seconds=None, local_ready_ttl_seconds=None):
+        foreground_ttl = (None if foreground_ttl_seconds is None
+                          else clamp_presence_ttl(foreground_ttl_seconds, FOREGROUND_TTL_MAX))
+        local_ready_ttl = (None if local_ready_ttl_seconds is None
+                           else clamp_presence_ttl(local_ready_ttl_seconds, LOCAL_READY_TTL_MAX))
         with self.store.transaction() as db:
-            updated = db.execute(
-                """UPDATE notify_devices SET enabled = ?, show_body = ?, last_active_at = ?
-                   WHERE installation_id = ? AND credential_hash = ?""",
-                (int(enabled), int(show_body), now, installation, digest(credential)),
-            )
-            if not updated.rowcount:
+            current = db.execute(
+                self._locked(
+                    """SELECT enabled, show_body, foreground_until, local_ready_until
+                       FROM notify_devices WHERE installation_id = ? AND credential_hash = ?""",
+                    self.store.postgres,
+                ),
+                (installation, digest(credential)),
+            ).fetchone()
+            if current is None:
                 return False
-            if not enabled:
+            next_enabled = current["enabled"] if enabled is None else int(bool(enabled))
+            next_show_body = current["show_body"] if show_body is None else int(bool(show_body))
+            next_foreground = current["foreground_until"]
+            if foreground_ttl is not None:
+                next_foreground = 0 if foreground_ttl == 0 else now + foreground_ttl
+            next_local_ready = current["local_ready_until"]
+            if local_ready_ttl is not None:
+                next_local_ready = 0 if local_ready_ttl == 0 else now + local_ready_ttl
+            db.execute(
+                """UPDATE notify_devices SET enabled = ?, show_body = ?, foreground_until = ?,
+                   local_ready_until = ?, last_active_at = ?
+                   WHERE installation_id = ? AND credential_hash = ?""",
+                (next_enabled, next_show_body, next_foreground, next_local_ready, now,
+                 installation, digest(credential)),
+            )
+            if not next_enabled:
                 db.execute(
                     """UPDATE notify_outbox SET state = 'cancelled', title = '', body = '', thread_id = ''
                        WHERE installation_id = ? AND state IN ('queued', 'sending')""",
@@ -259,8 +313,11 @@ class NotifyStore:
                 return "invalid_credential", None
             installation = key["installation_id"]
             device = db.execute(
-                self._locked("SELECT push_token, enabled, show_body FROM notify_devices WHERE installation_id = ?",
-                             self.store.postgres),
+                self._locked(
+                    """SELECT push_token, enabled, show_body, foreground_until, local_ready_until
+                       FROM notify_devices WHERE installation_id = ?""",
+                    self.store.postgres,
+                ),
                 (installation,),
             ).fetchone()
             if device is None:
@@ -269,6 +326,12 @@ class NotifyStore:
             db.execute("UPDATE notify_devices SET last_active_at = ? WHERE installation_id = ?", (now, installation))
             if not device["enabled"]:
                 return "notifications_disabled", None
+            # Presence suppression happens before quota accounting so a phone
+            # that already showed the update locally never loses push budget.
+            if device["foreground_until"] > now:
+                return "suppressed", "foreground"
+            if device["local_ready_until"] > now:
+                return "suppressed", "local_active"
             counts = db.execute(
                 """SELECT
                      SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END) AS daily,
@@ -306,10 +369,15 @@ class NotifyStore:
                 (now,),
             )
             rows = db.execute(
-                """SELECT id FROM notify_outbox
-                   WHERE state = 'queued' AND next_at <= ? AND expires_at > ?
-                   ORDER BY next_at, created_at LIMIT ?""",
-                (now, now, limit),
+                """SELECT o.id FROM notify_outbox o
+                   WHERE o.state = 'queued' AND o.next_at <= ? AND o.expires_at > ?
+                     AND NOT EXISTS (
+                       SELECT 1 FROM notify_devices d
+                       WHERE d.installation_id = o.installation_id
+                         AND (d.foreground_until > ? OR d.local_ready_until > ?)
+                     )
+                   ORDER BY o.next_at, o.created_at LIMIT ?""",
+                (now, now, now, now, limit),
             ).fetchall()
         return [row["id"] for row in rows]
 
@@ -318,8 +386,13 @@ class NotifyStore:
             row = db.execute(
                 """UPDATE notify_outbox SET state = 'sending', attempts = attempts + 1
                    WHERE id = ? AND state = 'queued' AND next_at <= ? AND expires_at > ?
+                     AND NOT EXISTS (
+                       SELECT 1 FROM notify_devices d
+                       WHERE d.installation_id = notify_outbox.installation_id
+                         AND (d.foreground_until > ? OR d.local_ready_until > ?)
+                     )
                    RETURNING id, installation_id, title, body, thread_id, expires_at, attempts""",
-                (delivery_id, now, now),
+                (delivery_id, now, now, now, now),
             ).fetchone()
             if row is None:
                 return None

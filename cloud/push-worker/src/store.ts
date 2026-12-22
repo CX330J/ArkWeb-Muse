@@ -9,6 +9,9 @@ export const NOTIFY_HOURLY_LIMIT = 30;
 export const NOTIFY_MINUTE_LIMIT = 5;
 export const NOTIFY_LOG_RETENTION = 7 * 86400;
 export const GENERIC_BODY = '你有一条新的 Muse 通知。';
+export const FOREGROUND_TTL_MAX = 300;
+export const LOCAL_READY_TTL_MAX = 180;
+export type NotifySuppressionReason = 'foreground' | 'local_active';
 
 type D1Record = Record<string, unknown>;
 
@@ -18,6 +21,8 @@ interface DeviceRow extends D1Record {
   push_token: string;
   enabled: number;
   show_body: number;
+  foreground_until: number;
+  local_ready_until: number;
   created_at: number;
   token_updated_at: number;
   last_active_at: number;
@@ -51,6 +56,8 @@ export interface NotifyStatus {
   paired: boolean;
   enabled: boolean;
   showBody: boolean;
+  foregroundUntil: number;
+  localReadyUntil: number;
   lastNotificationAt: number;
   createdAt: number;
   tokenUpdatedAt: number;
@@ -76,6 +83,16 @@ export type PairingClaim = { outcome: 'ok'; deviceKey: string } | {
   deviceKey: '';
   retryAfterSeconds: number;
 };
+
+function clampPresenceTtl(value: number | null | undefined, maximum: number): number | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (!Number.isInteger(value)) {
+    throw new Error('invalid presence ttl');
+  }
+  return Math.max(0, Math.min(maximum, value));
+}
 
 export class NotifyStore {
   private readonly cipher: TokenCipher;
@@ -179,7 +196,8 @@ export class NotifyStore {
   ): Promise<NotifyStatus | null> {
     const credentialHash = await this.credentialHash(credential);
     const row = await this.db.prepare(
-      `SELECT d.enabled, d.show_body, d.created_at, d.token_updated_at, d.last_active_at,
+      `SELECT d.enabled, d.show_body, d.foreground_until, d.local_ready_until,
+        d.created_at, d.token_updated_at, d.last_active_at,
         d.token_invalid_at, d.last_failure_code,
         EXISTS (
           SELECT 1 FROM notify_device_keys k
@@ -192,7 +210,8 @@ export class NotifyStore {
        FROM notify_devices d
        WHERE d.installation_id = ? AND d.credential_hash = ?`,
     ).bind(installationId, credentialHash).first<Pick<DeviceRow,
-      'enabled' | 'show_body' | 'created_at' | 'token_updated_at' | 'last_active_at'
+      'enabled' | 'show_body' | 'foreground_until' | 'local_ready_until'
+      | 'created_at' | 'token_updated_at' | 'last_active_at'
       | 'token_invalid_at' | 'last_failure_code'> & {
         paired: number;
         last_notification_at: number;
@@ -205,6 +224,8 @@ export class NotifyStore {
       paired: row.paired === 1,
       enabled: row.enabled === 1,
       showBody: row.show_body === 1,
+      foregroundUntil: row.foreground_until,
+      localReadyUntil: row.local_ready_until,
       lastNotificationAt: row.last_notification_at,
       createdAt: row.created_at,
       tokenUpdatedAt: row.token_updated_at,
@@ -217,23 +238,52 @@ export class NotifyStore {
   public async setPreferences(
     installationId: string,
     credential: string,
-    enabled: boolean,
-    showBody: boolean,
+    enabled: boolean | null,
+    showBody: boolean | null,
     now: number,
+    foregroundTtlSeconds?: number | null,
+    localReadyTtlSeconds?: number | null,
   ): Promise<boolean> {
     const credentialHash = await this.credentialHash(credential);
+    const foregroundTtl = clampPresenceTtl(foregroundTtlSeconds, FOREGROUND_TTL_MAX);
+    const localReadyTtl = clampPresenceTtl(localReadyTtlSeconds, LOCAL_READY_TTL_MAX);
+    const nextForeground = foregroundTtl !== null && foregroundTtl > 0 ? now + foregroundTtl : 0;
+    const nextLocalReady = localReadyTtl !== null && localReadyTtl > 0 ? now + localReadyTtl : 0;
+    // Each supplied field is merged in one UPDATE so overlapping partial PATCHes
+    // cannot overwrite each other with a stale read-modify-write snapshot.
     const result = await this.db.prepare(
-      `UPDATE notify_devices SET enabled = ?, show_body = ?, last_active_at = ?
+      `UPDATE notify_devices SET
+         enabled = CASE WHEN ? = 1 THEN ? ELSE enabled END,
+         show_body = CASE WHEN ? = 1 THEN ? ELSE show_body END,
+         foreground_until = CASE WHEN ? = 1 THEN ? ELSE foreground_until END,
+         local_ready_until = CASE WHEN ? = 1 THEN ? ELSE local_ready_until END,
+         last_active_at = ?
        WHERE installation_id = ? AND credential_hash = ?`,
-    ).bind(enabled ? 1 : 0, showBody ? 1 : 0, now, installationId, credentialHash).run();
+    ).bind(
+      enabled === null ? 0 : 1,
+      enabled === true ? 1 : 0,
+      showBody === null ? 0 : 1,
+      showBody === true ? 1 : 0,
+      foregroundTtl === null ? 0 : 1,
+      nextForeground,
+      localReadyTtl === null ? 0 : 1,
+      nextLocalReady,
+      now,
+      installationId,
+      credentialHash,
+    ).run();
     if (result.meta.changes < 1) {
       return false;
     }
-    if (!enabled) {
+    if (enabled !== true) {
       await this.db.prepare(
         `UPDATE notify_outbox SET state = 'cancelled', title = '', body = '', thread_id = ''
-         WHERE installation_id = ? AND state IN ('queued', 'sending')`,
-      ).bind(installationId).run();
+         WHERE installation_id = ? AND state IN ('queued', 'sending')
+           AND EXISTS (
+             SELECT 1 FROM notify_devices
+             WHERE installation_id = ? AND enabled = 0
+           )`,
+      ).bind(installationId, installationId).run();
     }
     return true;
   }
@@ -424,6 +474,9 @@ export class NotifyStore {
     status: 'rate_limited';
     limit: number;
     retryAfterSeconds: number;
+  } | {
+    status: 'suppressed';
+    reason: NotifySuppressionReason;
   }> {
     const keyHash = await this.hash(deviceKey);
     const key = await this.db.prepare(
@@ -434,10 +487,11 @@ export class NotifyStore {
       return { status: 'invalid_credential' };
     }
     const device = await this.db.prepare(
-      `SELECT push_token, enabled, show_body, token_invalid_at
+      `SELECT push_token, enabled, show_body, token_invalid_at, foreground_until, local_ready_until
        FROM notify_devices WHERE installation_id = ?`,
     ).bind(key.installation_id).first<Pick<DeviceRow,
-      'push_token' | 'enabled' | 'show_body' | 'token_invalid_at'>>();
+      'push_token' | 'enabled' | 'show_body' | 'token_invalid_at'
+      | 'foreground_until' | 'local_ready_until'>>();
     if (!device) {
       return { status: 'invalid_credential' };
     }
@@ -452,6 +506,14 @@ export class NotifyStore {
     ).bind(now, key.installation_id).run();
     if (device.enabled !== 1) {
       return { status: 'notifications_disabled' };
+    }
+    // Presence suppression happens before quota accounting so a phone that
+    // already showed the update locally never loses push budget.
+    if (device.foreground_until > now) {
+      return { status: 'suppressed', reason: 'foreground' };
+    }
+    if (device.local_ready_until > now) {
+      return { status: 'suppressed', reason: 'local_active' };
     }
     const counts = await this.db.prepare(
       `SELECT

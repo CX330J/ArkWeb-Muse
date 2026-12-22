@@ -1,11 +1,14 @@
 import { createHuaweiPush, HuaweiPushError } from './huawei.js';
 import { handleMcp } from './mcp.js';
 import {
+  FOREGROUND_TTL_MAX,
+  LOCAL_READY_TTL_MAX,
   NotifyStore,
   NOTIFY_DAILY_LIMIT,
   NOTIFY_HOURLY_LIMIT,
   NOTIFY_MINUTE_LIMIT,
   type NotificationJob,
+  type NotifySuppressionReason,
 } from './store.js';
 
 export interface Env {
@@ -125,6 +128,21 @@ function cleanNotifyText(
   return cleaned;
 }
 
+function presenceTtlField(
+  data: Record<string, unknown>,
+  name: string,
+  maximum: number,
+): number | undefined {
+  if (!Object.hasOwn(data, name)) {
+    return undefined;
+  }
+  const value = data[name];
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    throw new ApiError(400, 'invalid_preferences');
+  }
+  return Math.max(0, Math.min(maximum, value));
+}
+
 function clientKey(request: Request): string {
   const connecting = request.headers.get('CF-Connecting-IP');
   if (connecting) {
@@ -160,7 +178,7 @@ async function sendNotification(
   title: string,
   body: string,
   threadId: string,
-): Promise<{ accepted: true; deliveryId: string }> {
+): Promise<{ accepted: true; deliveryId: string } | { accepted: true; suppressed: NotifySuppressionReason }> {
   const push = pushFor(env);
   const now = Math.floor(Date.now() / 1000);
   const dailyLimit = parsePositiveInt(env.NOTIFY_DAILY_LIMIT, NOTIFY_DAILY_LIMIT);
@@ -184,6 +202,9 @@ async function sendNotification(
   }
   if (enqueueResult.status === 'device_token_invalid') {
     throw new ApiError(410, 'device_token_invalid');
+  }
+  if (enqueueResult.status === 'suppressed') {
+    return { accepted: true, suppressed: enqueueResult.reason };
   }
   if (enqueueResult.status === 'rate_limited') {
     throw new ApiError(
@@ -236,11 +257,31 @@ async function routeNotifyDevice(request: Request, env: Env, store: NotifyStore,
   }
   if (request.method === 'PATCH') {
     const data = await jsonBody(request);
-    const showBody = data.showBody ?? data.showPreview;
-    if (typeof data.enabled !== 'boolean' || typeof showBody !== 'boolean') {
+    const hasEnabled = Object.hasOwn(data, 'enabled');
+    const hasShowBody = Object.hasOwn(data, 'showBody');
+    const hasShowPreview = Object.hasOwn(data, 'showPreview');
+    const hasShowBodyChoice = hasShowBody || hasShowPreview;
+    const foregroundTtl = presenceTtlField(data, 'foregroundTtlSeconds', FOREGROUND_TTL_MAX);
+    const localReadyTtl = presenceTtlField(data, 'localReadyTtlSeconds', LOCAL_READY_TTL_MAX);
+    if (!hasEnabled && !hasShowBodyChoice && foregroundTtl === undefined && localReadyTtl === undefined) {
       throw new ApiError(400, 'invalid_preferences');
     }
-    if (!await store.setPreferences(installationId, credential, data.enabled, showBody, Math.floor(Date.now() / 1000))) {
+    if (hasEnabled && typeof data.enabled !== 'boolean') {
+      throw new ApiError(400, 'invalid_preferences');
+    }
+    const showBody = data.showBody ?? data.showPreview;
+    if (hasShowBodyChoice && typeof showBody !== 'boolean') {
+      throw new ApiError(400, 'invalid_preferences');
+    }
+    if (!await store.setPreferences(
+      installationId,
+      credential,
+      hasEnabled ? data.enabled as boolean : null,
+      hasShowBodyChoice ? showBody as boolean : null,
+      Math.floor(Date.now() / 1000),
+      foregroundTtl,
+      localReadyTtl,
+    )) {
       throw new ApiError(404, 'not_found');
     }
     return jsonResponse(200, await store.deviceStatus(installationId, credential));

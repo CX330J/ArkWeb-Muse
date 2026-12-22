@@ -4,6 +4,8 @@ CREATE TABLE IF NOT EXISTS notify_devices (
     push_token TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1,
     show_body INTEGER NOT NULL DEFAULT 1,
+    foreground_until BIGINT NOT NULL DEFAULT 0,
+    local_ready_until BIGINT NOT NULL DEFAULT 0,
     created_at BIGINT NOT NULL,
     token_updated_at BIGINT NOT NULL,
     last_active_at BIGINT NOT NULL

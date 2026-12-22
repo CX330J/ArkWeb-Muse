@@ -8,6 +8,7 @@ import { decodeJwtPart } from '../.test-dist/huawei.js';
 
 const schema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
 const failureStatusMigration = readFileSync(new URL('../migrations/0001_notify_device_failure_status.sql', import.meta.url), 'utf8');
+const presenceMigration = readFileSync(new URL('../migrations/0002_notify_device_presence.sql', import.meta.url), 'utf8');
 const installationA = 'a'.repeat(32);
 const installationB = 'b'.repeat(32);
 const installCredentialA = '1'.repeat(64);
@@ -453,4 +454,257 @@ test('MCP supports initialize, tools/list, tools/call, and rejects URL-only cred
   assert.equal(urlToken.status, 401);
   const notification = await request(fixture, '/mcp', { method: 'POST', headers: { Authorization: `Bearer ${key}` }, data: { jsonrpc: '2.0', method: 'notifications/initialized', params: {} } });
   assert.equal(notification.status, 202);
+});
+
+test('foreground presence suppresses push without consuming quota and resumes at expiry', async () => {
+  const fixture = createFixture({ minute: 1, daily: 20 });
+  await register(fixture);
+  const key = (await pair(fixture)).deviceKey;
+  const patched = await request(fixture, `/v1/notify-devices/${installationA}`, {
+    method: 'PATCH', headers: { Authorization: `Bearer ${installCredentialA}` },
+    data: { enabled: true, showBody: true, foregroundTtlSeconds: 300 },
+  });
+  assert.equal(patched.status, 200);
+  const status = await json(patched);
+  assert.equal(status.foregroundUntil, baseTime + 300);
+  assert.equal(status.localReadyUntil, 0);
+
+  for (let index = 0; index < 3; index += 1) {
+    const response = await request(fixture, '/v1/notify', {
+      method: 'POST', headers: { Authorization: `Bearer ${key}` },
+      data: { title: `foreground-${index}`, body: 'already visible' },
+    });
+    assert.equal(response.status, 202);
+    assert.deepEqual(await json(response), { accepted: true, suppressed: 'foreground' });
+  }
+  assert.equal(providerCalls.length, 0);
+  assert.equal(fixture.database.database.prepare('SELECT COUNT(*) AS n FROM notify_outbox').get().n, 0);
+  assert.equal(fixture.database.database.prepare('SELECT COUNT(*) AS n FROM notify_log').get().n, 0);
+
+  currentTime = baseTime + 300;
+  const delivered = await request(fixture, '/v1/notify', {
+    method: 'POST', headers: { Authorization: `Bearer ${key}` },
+    data: { title: 'after foreground', body: 'push now' },
+  });
+  assert.equal(delivered.status, 202);
+  const result = await json(delivered);
+  assert.equal(result.accepted, true);
+  assert.match(result.deliveryId, /^[0-9a-f]{32}$/);
+  assert.equal('suppressed' in result, false);
+  assert.equal(providerCalls.length, 1);
+  assert.equal(fixture.database.database.prepare('SELECT COUNT(*) AS n FROM notify_outbox').get().n, 1);
+  assert.equal(fixture.database.database.prepare('SELECT COUNT(*) AS n FROM notify_log').get().n, 1);
+
+  const limited = await request(fixture, '/v1/notify', {
+    method: 'POST', headers: { Authorization: `Bearer ${key}` },
+    data: { title: 'quota spent', body: '' },
+  });
+  assert.equal(limited.status, 429);
+  assert.equal((await json(limited)).error, 'rate_limited');
+
+  // Presence suppression is evaluated before an exhausted quota can reject it.
+  const patch = (data) => request(fixture, `/v1/notify-devices/${installationA}`, {
+    method: 'PATCH', headers: { Authorization: `Bearer ${installCredentialA}` }, data,
+  });
+  assert.equal((await patch({ foregroundTtlSeconds: 300 })).status, 200);
+  const suppressedAtLimit = await request(fixture, '/v1/notify', {
+    method: 'POST', headers: { Authorization: `Bearer ${key}` },
+    data: { title: 'exhausted but foreground', body: '' },
+  });
+  assert.equal(suppressedAtLimit.status, 202);
+  assert.deepEqual(await json(suppressedAtLimit), { accepted: true, suppressed: 'foreground' });
+  assert.equal(providerCalls.length, 1);
+  assert.equal((await patch({ foregroundTtlSeconds: 0 })).status, 200);
+});
+
+test('local ready lease suppresses in background without consuming quota and expires cleanly', async () => {
+  const fixture = createFixture({ minute: 1, daily: 20 });
+  await register(fixture);
+  const key = (await pair(fixture)).deviceKey;
+  const patched = await request(fixture, `/v1/notify-devices/${installationA}`, {
+    method: 'PATCH', headers: { Authorization: `Bearer ${installCredentialA}` },
+    data: { localReadyTtlSeconds: 120 },
+  });
+  assert.equal(patched.status, 200);
+  const status = await json(patched);
+  assert.equal(status.enabled, true);
+  assert.equal(status.showBody, true);
+  assert.equal(status.foregroundUntil, 0);
+  assert.equal(status.localReadyUntil, baseTime + 120);
+
+  for (let index = 0; index < 2; index += 1) {
+    const response = await request(fixture, '/v1/notify', {
+      method: 'POST', headers: { Authorization: `Bearer ${key}` },
+      data: { title: `local-${index}`, body: 'shown locally' },
+    });
+    assert.equal(response.status, 202);
+    assert.deepEqual(await json(response), { accepted: true, suppressed: 'local_active' });
+  }
+  assert.equal(providerCalls.length, 0);
+  assert.equal(fixture.database.database.prepare('SELECT COUNT(*) AS n FROM notify_outbox').get().n, 0);
+  assert.equal(fixture.database.database.prepare('SELECT COUNT(*) AS n FROM notify_log').get().n, 0);
+
+  // Simulates the background process being killed and the lease expiring.
+  currentTime = baseTime + 120;
+  const delivered = await request(fixture, '/v1/notify', {
+    method: 'POST', headers: { Authorization: `Bearer ${key}` },
+    data: { title: 'after local lease', body: 'fallback to Push Kit' },
+  });
+  assert.equal(delivered.status, 202);
+  const result = await json(delivered);
+  assert.equal(result.accepted, true);
+  assert.match(result.deliveryId, /^[0-9a-f]{32}$/);
+  assert.equal(providerCalls.length, 1);
+});
+
+test('presence PATCH clamps TTLs, preserves omitted preferences, and clears independently', async () => {
+  const fixture = createFixture();
+  await register(fixture);
+  const key = (await pair(fixture)).deviceKey;
+  const patch = (data) => request(fixture, `/v1/notify-devices/${installationA}`, {
+    method: 'PATCH', headers: { Authorization: `Bearer ${installCredentialA}` }, data,
+  });
+
+  const clamped = await patch({ foregroundTtlSeconds: 999, localReadyTtlSeconds: 999 });
+  assert.equal(clamped.status, 200);
+  let status = await json(clamped);
+  assert.equal(status.foregroundUntil, baseTime + 300);
+  assert.equal(status.localReadyUntil, baseTime + 180);
+  assert.equal(status.enabled, true);
+  assert.equal(status.showBody, true);
+
+  const prefsOnly = await patch({ enabled: true, showBody: false });
+  assert.equal(prefsOnly.status, 200);
+  status = await json(prefsOnly);
+  assert.equal(status.showBody, false);
+  assert.equal(status.foregroundUntil, baseTime + 300);
+  assert.equal(status.localReadyUntil, baseTime + 180);
+
+  const showPreviewAlias = await patch({ showPreview: true });
+  assert.equal(showPreviewAlias.status, 200);
+  assert.equal((await json(showPreviewAlias)).showBody, true);
+  const nullableShowBody = await patch({ enabled: true, showBody: null, showPreview: false });
+  assert.equal(nullableShowBody.status, 200);
+  assert.equal((await json(nullableShowBody)).showBody, false);
+
+  const foreground = await request(fixture, '/v1/notify', {
+    method: 'POST', headers: { Authorization: `Bearer ${key}` },
+    data: { title: 'both active', body: '' },
+  });
+  assert.equal(foreground.status, 202);
+  assert.deepEqual(await json(foreground), { accepted: true, suppressed: 'foreground' });
+
+  const clearForeground = await patch({ foregroundTtlSeconds: 0 });
+  assert.equal(clearForeground.status, 200);
+  status = await json(clearForeground);
+  assert.equal(status.foregroundUntil, 0);
+  assert.equal(status.localReadyUntil, baseTime + 180);
+  const local = await request(fixture, '/v1/notify', {
+    method: 'POST', headers: { Authorization: `Bearer ${key}` },
+    data: { title: 'local fallback', body: '' },
+  });
+  assert.equal(local.status, 202);
+  assert.deepEqual(await json(local), { accepted: true, suppressed: 'local_active' });
+
+  const clearLocal = await patch({ localReadyTtlSeconds: -5 });
+  assert.equal(clearLocal.status, 200);
+  assert.equal((await json(clearLocal)).localReadyUntil, 0);
+  const delivered = await request(fixture, '/v1/notify', {
+    method: 'POST', headers: { Authorization: `Bearer ${key}` },
+    data: { title: 'delivered', body: '' },
+  });
+  assert.equal(delivered.status, 202);
+  assert.match((await json(delivered)).deliveryId, /^[0-9a-f]{32}$/);
+  assert.equal(providerCalls.length, 1);
+
+  for (const invalid of [true, 1.5, '300', null, {}, []]) {
+    const rejected = await patch({ foregroundTtlSeconds: invalid });
+    assert.equal(rejected.status, 400, JSON.stringify(invalid));
+    assert.deepEqual(await json(rejected), { error: 'invalid_preferences' });
+  }
+  assert.equal((await patch({})).status, 400);
+});
+
+test('overlapping preference and presence PATCHes merge atomically', async () => {
+  const fixture = createFixture();
+  await register(fixture);
+  const patch = (data) => request(fixture, `/v1/notify-devices/${installationA}`, {
+    method: 'PATCH', headers: { Authorization: `Bearer ${installCredentialA}` }, data,
+  });
+  const [disable, presence] = await Promise.all([
+    patch({ enabled: false }),
+    patch({ foregroundTtlSeconds: 300, localReadyTtlSeconds: 0 }),
+  ]);
+  assert.equal(disable.status, 200);
+  assert.equal(presence.status, 200);
+  const statusResponse = await request(fixture, `/v1/notify-devices/${installationA}`, {
+    headers: { Authorization: `Bearer ${installCredentialA}` },
+  });
+  const status = await json(statusResponse);
+  assert.equal(status.enabled, false);
+  assert.equal(status.foregroundUntil, baseTime + 300);
+  assert.equal(status.localReadyUntil, 0);
+});
+
+test('MCP suppressed result is not an error and uses the active suppression reason', async () => {
+  const fixture = createFixture();
+  await register(fixture);
+  const key = (await pair(fixture)).deviceKey;
+  await request(fixture, `/v1/notify-devices/${installationA}`, {
+    method: 'PATCH', headers: { Authorization: `Bearer ${installCredentialA}` },
+    data: { foregroundTtlSeconds: 300, localReadyTtlSeconds: 120 },
+  });
+  const mcp = (id) => request(fixture, '/mcp', {
+    method: 'POST', headers: { Authorization: `Bearer ${key}` },
+    data: { jsonrpc: '2.0', id, method: 'tools/call',
+      params: { name: 'notify', arguments: { title: 'active', body: 'local' } } },
+  });
+
+  const foregroundResponse = await mcp(10);
+  assert.equal(foregroundResponse.status, 200);
+  const foreground = await json(foregroundResponse);
+  assert.equal(foreground.result.isError, false);
+  assert.deepEqual(foreground.result.structuredContent, { accepted: true, suppressed: 'foreground' });
+  assert.deepEqual(JSON.parse(foreground.result.content[0].text), { accepted: true, suppressed: 'foreground' });
+
+  await request(fixture, `/v1/notify-devices/${installationA}`, {
+    method: 'PATCH', headers: { Authorization: `Bearer ${installCredentialA}` },
+    data: { foregroundTtlSeconds: 0 },
+  });
+  const localResponse = await mcp(11);
+  assert.equal(localResponse.status, 200);
+  const local = await json(localResponse);
+  assert.equal(local.result.isError, false);
+  assert.deepEqual(local.result.structuredContent, { accepted: true, suppressed: 'local_active' });
+  assert.equal(providerCalls.length, 0);
+  assert.equal(fixture.database.database.prepare('SELECT COUNT(*) AS n FROM notify_log').get().n, 0);
+});
+
+test('legacy D1 database presence migration adds zero-default lease columns', () => {
+  const database = new D1Mock();
+  database.exec(`CREATE TABLE notify_devices (
+    installation_id TEXT PRIMARY KEY,
+    key_hash TEXT NOT NULL UNIQUE,
+    push_token TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    show_body INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    token_updated_at INTEGER NOT NULL,
+    last_active_at INTEGER NOT NULL
+  )`);
+  database.exec(failureStatusMigration);
+  database.database.prepare(
+    `INSERT INTO notify_devices
+     (installation_id, key_hash, push_token, enabled, show_body, created_at, token_updated_at, last_active_at)
+     VALUES (?, 'legacy-hash', 'legacy-token', 1, 1, 1, 1, 1)`,
+  ).run(installationA);
+  database.exec(presenceMigration);
+  const columns = new Set(database.database.prepare('PRAGMA table_info(notify_devices)').all().map((row) => row.name));
+  assert.ok(columns.has('foreground_until'));
+  assert.ok(columns.has('local_ready_until'));
+  const row = database.database.prepare(
+    'SELECT foreground_until, local_ready_until FROM notify_devices WHERE installation_id = ?',
+  ).get(installationA);
+  assert.equal(row.foreground_until, 0);
+  assert.equal(row.local_ready_until, 0);
 });

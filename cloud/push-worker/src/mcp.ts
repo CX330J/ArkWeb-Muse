@@ -4,10 +4,15 @@ export interface McpNotifyInput {
   threadId: string;
 }
 
-export interface McpNotifyResult {
+export type McpNotifyResult = {
   accepted: true;
   deliveryId: string;
-}
+  suppressed?: undefined;
+} | {
+  accepted: true;
+  suppressed: 'foreground' | 'local_active';
+  deliveryId?: undefined;
+};
 
 export interface McpApiErrorLike {
   code: string;
@@ -163,7 +168,7 @@ export async function handleMcp(
     return mcpResult(requestId, {
       supportedVersions: ['2026-07-28'],
       capabilities: { tools: {} },
-      instructions: 'Use notify for concise ArkWeb phone summaries. Batch short-interval updates, respect the per-device limits of 5 per minute, 30 per hour, and 100 per day, and back off instead of tight-loop retries after rate_limited or HTTP 429 responses. Keep body to a short summary without full logs or secrets.',
+      instructions: 'Use notify for concise ArkWeb phone summaries. Batch short-interval updates, respect the per-device limits of 5 per minute, 30 per hour, and 100 per day, and back off instead of tight-loop retries after rate_limited or HTTP 429 responses. A suppressed response means the user is already active in the foreground or local notifications are handling delivery; it was accepted without consuming quota, so do not retry. Keep body to a short summary without full logs or secrets.',
       ttlMs: 0,
       cacheScope: 'private',
       resultType: 'complete',
@@ -211,7 +216,10 @@ export async function handleMcp(
         throw { code: 'invalid_threadId', status: 400 } satisfies McpApiErrorLike;
       }
       const accepted = await notify({ title, body, threadId });
-      const payload = { accepted: accepted.accepted, deliveryId: accepted.deliveryId };
+      const payload: { accepted: true; deliveryId?: string; suppressed?: 'foreground' | 'local_active' } =
+        accepted.suppressed !== undefined
+          ? { accepted: true, suppressed: accepted.suppressed }
+          : { accepted: true, deliveryId: accepted.deliveryId };
       return mcpResult(requestId, {
         content: [{ type: 'text', text: JSON.stringify(payload) }],
         structuredContent: payload,

@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from huawei import PushFailure
 from index import PushApi
 from storage import PushStore
 
@@ -75,6 +76,16 @@ class NotifyTests(unittest.TestCase):
 
     def claim(self, code, ip="203.0.113.10"):
         return self.call("POST", "/v1/pairings/claim", data={"code": code}, ip=ip)
+
+    def patch_device(self, data):
+        return self.call("PATCH", "/v1/notify-devices/" + INSTALLATION,
+                         credential=INSTALL_CREDENTIAL, data=data)
+
+    def notify_counts(self):
+        with self.api.store.transaction() as db:
+            outbox = db.execute("SELECT COUNT(*) AS n FROM notify_outbox").fetchone()["n"]
+            log = db.execute("SELECT COUNT(*) AS n FROM notify_log").fetchone()["n"]
+        return outbox, log
 
     def test_pairing_is_single_use_and_claim_rotates_device_key(self):
         first_code = self.create_pairing()
@@ -323,6 +334,255 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual(status, 401)
         status, _ = self.call("POST", "/v1/pairings", credential="e" * 64)
         self.assertEqual(status, 401)
+
+    def test_foreground_suppresses_without_push_or_quota_and_expires(self):
+        key = self.claim(self.create_pairing())[1]["deviceKey"]
+        self.api.notify_daily_limit = 20
+        self.api.notify_minute_limit = 1
+        status, preference = self.patch_device(
+            {"enabled": True, "showBody": True, "foregroundTtlSeconds": 300})
+        self.assertEqual(status, 200)
+        self.assertEqual(preference["foregroundUntil"], self.now + 300)
+        self.assertEqual(preference["localReadyUntil"], 0)
+
+        for index in range(3):
+            status, result = self.call(
+                "POST", "/v1/notify", credential=key,
+                data={"title": "foreground " + str(index), "body": "already visible"})
+            self.assertEqual(status, 202)
+            self.assertEqual(result, {"accepted": True, "suppressed": "foreground"})
+        self.assertEqual(self.push.calls, [])
+        self.assertEqual(self.notify_counts(), (0, 0))
+
+        # At the exact expiry boundary the next notification resumes Push Kit.
+        self.now += 300
+        status, result = self.call(
+            "POST", "/v1/notify", credential=key,
+            data={"title": "after foreground", "body": "push now"})
+        self.assertEqual(status, 202)
+        self.assertTrue(result["accepted"])
+        self.assertIn("deliveryId", result)
+        self.assertNotIn("suppressed", result)
+        self.assertEqual(len(self.push.calls), 1)
+        self.assertEqual(self.notify_counts(), (1, 1))
+
+        status, limited = self.call(
+            "POST", "/v1/notify", credential=key,
+            data={"title": "quota spent", "body": ""})
+        self.assertEqual(status, 429)
+        self.assertEqual(limited["error"], "rate_limited")
+
+        # Presence suppression is evaluated before an exhausted quota can reject it.
+        self.assertEqual(self.patch_device({"foregroundTtlSeconds": 300})[0], 200)
+        status, result = self.call(
+            "POST", "/v1/notify", credential=key,
+            data={"title": "exhausted but foreground", "body": ""})
+        self.assertEqual(status, 202)
+        self.assertEqual(result, {"accepted": True, "suppressed": "foreground"})
+        self.assertEqual(len(self.push.calls), 1)
+        self.assertEqual(self.patch_device({"foregroundTtlSeconds": 0})[0], 200)
+
+    def test_local_ready_lease_suppresses_until_expiry_without_quota(self):
+        key = self.claim(self.create_pairing())[1]["deviceKey"]
+        self.api.notify_daily_limit = 20
+        self.api.notify_minute_limit = 1
+        status, preference = self.patch_device({"localReadyTtlSeconds": 120})
+        self.assertEqual(status, 200)
+        self.assertTrue(preference["enabled"])
+        self.assertTrue(preference["showBody"])
+        self.assertEqual(preference["foregroundUntil"], 0)
+        self.assertEqual(preference["localReadyUntil"], self.now + 120)
+
+        for index in range(2):
+            status, result = self.call(
+                "POST", "/v1/notify", credential=key,
+                data={"title": "local " + str(index), "body": "shown locally"})
+            self.assertEqual(status, 202)
+            self.assertEqual(result, {"accepted": True, "suppressed": "local_active"})
+        self.assertEqual(self.push.calls, [])
+        self.assertEqual(self.notify_counts(), (0, 0))
+
+        # Simulates the OS killing the background process and the lease expiring.
+        self.now += 120
+        status, result = self.call(
+            "POST", "/v1/notify", credential=key,
+            data={"title": "after local lease", "body": "fallback to Push Kit"})
+        self.assertEqual(status, 202)
+        self.assertIn("deliveryId", result)
+        self.assertEqual(len(self.push.calls), 1)
+        self.assertEqual(self.notify_counts(), (1, 1))
+
+    def test_presence_patch_clamps_precedence_and_clears_independently(self):
+        key = self.claim(self.create_pairing())[1]["deviceKey"]
+        status, preference = self.patch_device(
+            {"foregroundTtlSeconds": 999, "localReadyTtlSeconds": 999})
+        self.assertEqual(status, 200)
+        self.assertEqual(preference["foregroundUntil"], self.now + 300)
+        self.assertEqual(preference["localReadyUntil"], self.now + 180)
+        self.assertTrue(preference["enabled"])
+        self.assertTrue(preference["showBody"])
+
+        status, preference = self.patch_device({"enabled": True, "showBody": False})
+        self.assertEqual(status, 200)
+        self.assertFalse(preference["showBody"])
+        self.assertEqual(preference["foregroundUntil"], self.now + 300)
+        self.assertEqual(preference["localReadyUntil"], self.now + 180)
+
+        status, result = self.call(
+            "POST", "/v1/notify", credential=key,
+            data={"title": "both active", "body": ""})
+        self.assertEqual(status, 202)
+        self.assertEqual(result, {"accepted": True, "suppressed": "foreground"})
+
+        status, preference = self.patch_device({"foregroundTtlSeconds": 0})
+        self.assertEqual(status, 200)
+        self.assertEqual(preference["foregroundUntil"], 0)
+        self.assertEqual(preference["localReadyUntil"], self.now + 180)
+        status, result = self.call(
+            "POST", "/v1/notify", credential=key,
+            data={"title": "local fallback", "body": ""})
+        self.assertEqual(status, 202)
+        self.assertEqual(result, {"accepted": True, "suppressed": "local_active"})
+
+        status, preference = self.patch_device({"localReadyTtlSeconds": -5})
+        self.assertEqual(status, 200)
+        self.assertEqual(preference["localReadyUntil"], 0)
+        status, result = self.call(
+            "POST", "/v1/notify", credential=key,
+            data={"title": "delivered", "body": ""})
+        self.assertEqual(status, 202)
+        self.assertIn("deliveryId", result)
+        self.assertEqual(len(self.push.calls), 1)
+
+        for invalid in (True, 1.5, "300", None):
+            status, error = self.patch_device({"foregroundTtlSeconds": invalid})
+            self.assertEqual(status, 400, invalid)
+            self.assertEqual(error["error"], "invalid_preferences")
+        self.assertEqual(self.patch_device({})[0], 400)
+
+    def test_queued_retry_defers_while_presence_lease_active(self):
+        key = self.claim(self.create_pairing())[1]["deviceKey"]
+        self.push.failure = PushFailure("transport timeout", retryable=True)
+        status, result = self.call(
+            "POST", "/v1/notify", credential=key,
+            data={"title": "retry me", "body": "queue"})
+        self.assertEqual(status, 202)
+        delivery_id = result["deliveryId"]
+        self.assertEqual(len(self.push.calls), 1)
+
+        self.assertEqual(self.patch_device({"localReadyTtlSeconds": 120})[0], 200)
+        lease_start = self.now
+        self.now += 3  # Past the first retry delay, still inside the lease.
+        self.assertEqual(self.api.notify.due(self.now), [])
+        self.assertIsNone(self.api.notify.lease(delivery_id, self.now))
+        self.api.send_notify_jobs(self.api.notify.due(self.now))
+        self.assertEqual(len(self.push.calls), 1)
+
+        self.now = lease_start + 120
+        self.push.failure = None
+        due = self.api.notify.due(self.now)
+        self.assertEqual(due, [delivery_id])
+        self.api.send_notify_jobs(due)
+        self.assertEqual(len(self.push.calls), 2)
+        self.assertEqual(self.push.calls[-1][1:3], ("retry me", "queue"))
+        with self.api.store.transaction() as db:
+            row = db.execute(
+                "SELECT state FROM notify_outbox WHERE id = ?", (delivery_id,)
+            ).fetchone()
+        self.assertEqual(row["state"], "sent")
+
+    def test_mcp_suppressed_result_is_not_an_error_and_uses_active_reason(self):
+        key = self.claim(self.create_pairing())[1]["deviceKey"]
+        self.assertEqual(self.patch_device({"foregroundTtlSeconds": 300, "localReadyTtlSeconds": 120})[0], 200)
+
+        def call_mcp(request_id):
+            event = {
+                "httpMethod": "POST", "path": "/mcp",
+                "headers": {"Authorization": "Bearer " + key},
+                "body": json.dumps({
+                    "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                    "params": {"name": "notify", "arguments": {"title": "active", "body": "local"}}
+                }),
+            }
+            result = self.api.handle(event)
+            return result["statusCode"], json.loads(result["body"])
+
+        status, foreground = call_mcp(10)
+        self.assertEqual(status, 200)
+        self.assertFalse(foreground["result"]["isError"])
+        self.assertEqual(foreground["result"]["structuredContent"],
+                         {"accepted": True, "suppressed": "foreground"})
+        self.assertEqual(json.loads(foreground["result"]["content"][0]["text"]),
+                         {"accepted": True, "suppressed": "foreground"})
+
+        self.assertEqual(self.patch_device({"foregroundTtlSeconds": 0})[0], 200)
+        status, local = call_mcp(11)
+        self.assertEqual(status, 200)
+        self.assertFalse(local["result"]["isError"])
+        self.assertEqual(local["result"]["structuredContent"],
+                         {"accepted": True, "suppressed": "local_active"})
+        self.assertEqual(self.push.calls, [])
+        self.assertEqual(self.notify_counts(), (0, 0))
+
+
+class NotifyMigrationTests(unittest.TestCase):
+    def test_existing_sqlite_database_gains_presence_columns_with_zero_defaults(self):
+        import sqlite3
+        from notify_store import NotifyStore
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "legacy.db"
+            connection = sqlite3.connect(path)
+            connection.execute(
+                """CREATE TABLE notify_devices (
+                     installation_id TEXT PRIMARY KEY,
+                     credential_hash TEXT NOT NULL UNIQUE,
+                     push_token TEXT NOT NULL,
+                     enabled INTEGER NOT NULL DEFAULT 1,
+                     show_body INTEGER NOT NULL DEFAULT 1,
+                     created_at BIGINT NOT NULL,
+                     token_updated_at BIGINT NOT NULL,
+                     last_active_at BIGINT NOT NULL)"""
+            )
+            connection.execute(
+                "INSERT INTO notify_devices VALUES (?, 'legacy-hash', 'legacy-token', 1, 1, 1, 1, 1)",
+                (INSTALLATION,),
+            )
+            connection.commit()
+            connection.close()
+
+            store = PushStore(str(path), bytes(32), sqlite_fixture=True)
+            store.initialize()
+            NotifyStore(store).initialize()
+            with store.transaction() as db:
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(notify_devices)")}
+                row = db.execute(
+                    """SELECT foreground_until, local_ready_until FROM notify_devices
+                       WHERE installation_id = ?""",
+                    (INSTALLATION,),
+                ).fetchone()
+            self.assertIn("foreground_until", columns)
+            self.assertIn("local_ready_until", columns)
+            self.assertEqual(row["foreground_until"], 0)
+            self.assertEqual(row["local_ready_until"], 0)
+
+    def test_postgres_migration_uses_idempotent_add_column_if_not_exists(self):
+        from notify_store import ensure_notify_presence_columns
+
+        class FakeConnection:
+            def __init__(self):
+                self.statements = []
+
+            def execute(self, sql, args=()):
+                self.statements.append(sql)
+                return self
+
+        db = FakeConnection()
+        ensure_notify_presence_columns(db, True)
+        self.assertEqual(len(db.statements), 2)
+        self.assertTrue(all("ADD COLUMN IF NOT EXISTS" in sql for sql in db.statements))
+        self.assertTrue(any("foreground_until BIGINT NOT NULL DEFAULT 0" in sql for sql in db.statements))
+        self.assertTrue(any("local_ready_until BIGINT NOT NULL DEFAULT 0" in sql for sql in db.statements))
 
 
 if __name__ == "__main__":

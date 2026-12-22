@@ -16,7 +16,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from cryptography.exceptions import UnsupportedAlgorithm
 from huawei import HuaweiPush, PushFailure, MAX_NOTIFICATION_BYTES
 from storage import PushStore, REPLY_TTL, LOCAL_LEASE_TTL, LOCAL_CLAIM_TTL
-from notify_store import NotifyStore, NOTIFY_TTL
+from notify_store import NotifyStore, NOTIFY_TTL, FOREGROUND_TTL_MAX, LOCAL_READY_TTL_MAX
 
 ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 OPAQUE = re.compile(r"[0-9a-f]{32}")
@@ -287,11 +287,20 @@ class PushApi:
                 return response(200, status)
             if method == "PATCH":
                 _, data = json_body(event)
+                recognized = ("enabled", "showBody", "foregroundTtlSeconds", "localReadyTtlSeconds")
+                if not any(field in data for field in recognized):
+                    raise BadRequest(400, "invalid_preferences")
                 enabled = data.get("enabled")
                 show_body = data.get("showBody")
-                if type(enabled) is not bool or type(show_body) is not bool:
+                if "enabled" in data and type(enabled) is not bool:
                     raise BadRequest(400, "invalid_preferences")
-                if not self.notify.set_preferences(installation, credential, enabled, show_body, now):
+                if "showBody" in data and type(show_body) is not bool:
+                    raise BadRequest(400, "invalid_preferences")
+                foreground_ttl = self.presence_ttl(data, "foregroundTtlSeconds", FOREGROUND_TTL_MAX)
+                local_ready_ttl = self.presence_ttl(data, "localReadyTtlSeconds", LOCAL_READY_TTL_MAX)
+                if not self.notify.set_preferences(
+                        installation, credential, enabled, show_body, now,
+                        foreground_ttl, local_ready_ttl):
                     raise BadRequest(404, "not_found")
                 return response(200, self.notify.device_status(installation, credential))
             if method == "DELETE":
@@ -349,6 +358,15 @@ class PushApi:
         return "unknown"
 
     @staticmethod
+    def presence_ttl(data, field, maximum):
+        if field not in data:
+            return None
+        value = data[field]
+        if type(value) is not int:
+            raise BadRequest(400, "invalid_preferences")
+        return max(0, min(maximum, value))
+
+    @staticmethod
     def notify_text(data, name, maximum, *, required):
         value = data.get(name)
         if not isinstance(value, str):
@@ -388,7 +406,7 @@ class PushApi:
         size_check = getattr(self.push, "notification_size", None)
         if callable(size_check) and size_check(title, body, thread_id, ttl=NOTIFY_TTL) > MAX_NOTIFICATION_BYTES:
             raise BadRequest(400, "notification_too_large")
-        outcome, delivery_id = self.notify.enqueue(
+        outcome, detail = self.notify.enqueue(
             credential, title, body, thread_id, now, self.notify_daily_limit, self.notify_minute_limit,
             self.notify_hourly_limit,
         )
@@ -398,6 +416,9 @@ class PushApi:
             raise BadRequest(409, outcome)
         if outcome == "rate_limited":
             raise BadRequest(429, outcome)
+        if outcome == "suppressed":
+            return response(202, {"accepted": True, "suppressed": detail})
+        delivery_id = detail
         self.send_notify_jobs([delivery_id])
         return response(202, {"accepted": True, "deliveryId": delivery_id})
 
@@ -449,7 +470,7 @@ class PushApi:
             return self.mcp_result(request_id, {
                 "supportedVersions": ["2026-07-28"],
                 "capabilities": {"tools": {}},
-                "instructions": "Use notify to send a concise ArkWeb phone notification.",
+                "instructions": "Use notify for concise ArkWeb phone summaries. Batch short-interval updates, respect the per-device limits of 5 per minute, 30 per hour, and 100 per day, and back off instead of tight-loop retries after rate_limited or HTTP 429 responses. A suppressed response means the user is already active in the foreground or local notifications are handling delivery; it was accepted without consuming quota, so do not retry. Keep body to a short summary without full logs or secrets.",
                 "_meta": {"io.modelcontextprotocol/serverInfo": {
                     "name": "arkweb-notify", "version": "1.0.0",
                 }},
