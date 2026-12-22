@@ -6,7 +6,7 @@ const ts = require('D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/type
 const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/application/MyAbilityStage.ets'), 'utf8');
 function fixture(failingCall = '', coreAvailable = true, deviceType = 'phone',
   proxyConfigured = true, loadOk = true) {
-  const calls = [], events = [], loadArgs = [];
+  const calls = [], events = [], loadArgs = [], logs = [];
   let resolveInit;
   let coreLoad = null, nativeLoads = 0, loadAsyncCalls = 0;
   const controller = {};
@@ -45,7 +45,9 @@ function fixture(failingCall = '', coreAvailable = true, deviceType = 'phone',
         },
         shouldPreloadProxyCore: snapshot => snapshot.configured
       };
-      if (name.endsWith('/SafeLogger')) return { appLogger: { info() {}, errorObject() {} } };
+      if (name.endsWith('/SafeLogger')) return { appLogger: {
+        info: (...args) => logs.push(args), errorObject() {}
+      } };
       if (name.endsWith('/AppConfig')) return { WEB_CONNECTION_TIMEOUT_S: 30, WEB_SOCKET_IDLE_TIMEOUT_S: 60 };
       if (name.endsWith('/StorageKeys')) return { STAGE_STARTED_AT_MS: 'stage' };
       if (name.endsWith('/MihomoCore')) return { MihomoCore: {
@@ -64,7 +66,7 @@ function fixture(failingCall = '', coreAvailable = true, deviceType = 'phone',
     }
   };
   vm.runInNewContext(output, sandbox);
-  return { Stage: sandbox.exports.default, calls, storage, events, loadArgs,
+  return { Stage: sandbox.exports.default, calls, storage, events, loadArgs, logs,
     resolveInit: () => resolveInit(), nativeLoads: () => nativeLoads,
     loadAsyncCalls: () => loadAsyncCalls };
 }
@@ -97,15 +99,17 @@ test('engine failure still applies UDP and service worker security', () => {
   assert.equal(security.args[0].disableServiceWorker, true);
   assert.equal(storage.get('muse_advanced_security_udp_disabled'), true);
 });
-test('debugging stays disabled and process isolation remains strict', () => {
-  const { Stage, calls } = fixture(); new Stage().onCreate();
+test('SINGLE renderer skips unsupported site isolation and logs the reason', () => {
+  const { Stage, calls, logs } = fixture(); new Stage().onCreate();
   assert.equal(calls.find(call => call.name === 'setWebDebuggingAccess').args[0], false);
   assert.equal(calls.find(call => call.name === 'setRenderProcessMode').args[0], 0);
-  assert.equal(calls.find(call => call.name === 'setSiteIsolationMode').args[0], 1);
+  assert.equal(calls.some(call => call.name === 'setSiteIsolationMode'), false);
+  assert.ok(logs.some(args => args[1] === 'site isolation mode skipped for SINGLE render process mode'));
 });
-test('2in1 keeps isolated renderers', () => {
+test('MULTIPLE renderer keeps strict site isolation', () => {
   const { Stage, calls } = fixture('', true, '2in1'); new Stage().onCreate();
   assert.equal(calls.find(call => call.name === 'setRenderProcessMode').args[0], 1);
+  assert.equal(calls.find(call => call.name === 'setSiteIsolationMode').args[0], 1);
 });
 console.log('Passed ' + checks + ' application stage checks.');
 async function verifyEarlyProxyCoreLoad() {

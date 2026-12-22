@@ -251,22 +251,27 @@ export default class MyAbilityStage extends AbilityStage {
   private applyWebEngineOptimizations(): void {
     // Phones share one renderer between Web components to bound memory. 2in1
     // keeps isolated renderers for desktop-style stability. Strict site
-    // isolation remains enabled below for cross-site iframe boundaries.
+    // isolation is applied only when that MULTIPLE topology is selected.
+    const renderProcessMode: webview.RenderProcessMode = resolveRenderProcessMode(deviceInfo.deviceType);
     try {
-      const mode: webview.RenderProcessMode = resolveRenderProcessMode(deviceInfo.deviceType);
-      webview.WebviewController.setRenderProcessMode(mode);
+      webview.WebviewController.setRenderProcessMode(renderProcessMode);
       appLogger.info(TAG, 'render process mode = ' +
-        (mode === webview.RenderProcessMode.MULTIPLE ? 'MULTIPLE' : 'SINGLE'));
+        (renderProcessMode === webview.RenderProcessMode.MULTIPLE ? 'MULTIPLE' : 'SINGLE'));
     } catch (err) {
       appLogger.errorObject(TAG, 'setRenderProcessMode exception', err as Object);
     }
 
-    // Strict site isolation: cross-site iframes run in separate processes.
-    try {
-      webview.WebviewController.setSiteIsolationMode(webview.SiteIsolationMode.STRICT);
-      appLogger.info(TAG, 'site isolation mode = STRICT');
-    } catch (err) {
-      appLogger.errorObject(TAG, 'setSiteIsolationMode exception', err as Object);
+    // Site isolation is supported only with MULTIPLE renderers. Calling this
+    // API in SINGLE mode throws 17100001 on current phone emulator builds.
+    if (renderProcessMode === webview.RenderProcessMode.MULTIPLE) {
+      try {
+        webview.WebviewController.setSiteIsolationMode(webview.SiteIsolationMode.STRICT);
+        appLogger.info(TAG, 'site isolation mode = STRICT');
+      } catch (err) {
+        appLogger.errorObject(TAG, 'setSiteIsolationMode exception', err as Object);
+      }
+    } else {
+      appLogger.info(TAG, 'site isolation mode skipped for SINGLE render process mode');
     }
 
     // User-Agent Client Hints for modern UA negotiation.
