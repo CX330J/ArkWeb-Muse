@@ -27,9 +27,11 @@ vm.runInNewContext(ts.transpileModule(source('ui/shell/SystemToast'), {
 const optionsFor = system.exports.systemToastOptions;
 for (capability of ['unsupported', 'error', 'constructor-error']) {
   const ordinary = optionsFor('test');
-  assert.deepEqual(Object.keys(ordinary), ['message']);
+  // 6471916 lifts every system toast clear of the bottom controls and hub.
+  assert.deepEqual(Object.keys(ordinary), ['message', 'bottom']);
   assert.equal(ordinary.message, 'test');
-  assert.deepEqual(Object.keys(optionsFor('test', 2000)).sort(), ['duration', 'message']);
+  assert.equal(ordinary.bottom, 168);
+  assert.deepEqual(Object.keys(optionsFor('test', 2000)).sort(), ['bottom', 'duration', 'message']);
 }
 capability = 'supported';
 assert.equal(optionsFor('test', 2000).duration, 2000);
@@ -42,8 +44,9 @@ vm.runInNewContext(script, ctx);
 const page = source('pages/Index');
 assert.equal(page.match(/new NetworkHandoffToast\(\)/g)?.length, 1);
 assert.match(page, /coordinator\.subscribe\(\(snap:[^{]+{\s*this\.handoffToast\.update\([\s\S]*?snap\.proxySnapshot\.networkTransitionPending === true/);
-assert.match(page, /onPageShow\(\): void {\s*this\.handoffToast\.setVisible\(true\);/);
-assert.match(page, /onPageHide\(\): void {\s*this\.handoffToast\.setVisible\(false\);/);
+// 6471916 records page visibility first so snapshot pushes keep the toast hidden.
+assert.match(page, /onPageShow\(\): void {\s*this\.pageVisible = true;\s*this\.handoffToast\.setVisible\(true\);/);
+assert.match(page, /onPageHide\(\): void {\s*this\.pageVisible = false;\s*this\.handoffToast\.setVisible\(false\);/);
 assert.match(page, /aboutToDisappear\(\): void {\s*this\.handoffToast\.dispose\(\);/);
 const surfaces = [page];
 for (const f of ['web/GeminiWebHost', 'web/MuseWebHost']) {
@@ -68,7 +71,8 @@ for (const sourceFile of ['ui/shell/NetworkHandoffToast', 'ui/hub/CapsuleBackupP
 const opened = [], closed = [];
 const prompt = {
   openToast(options) {
-    assert.deepEqual(Object.keys(options).sort(), ['duration', 'message', 'systemMaterial']);
+    assert.deepEqual(Object.keys(options).sort(), ['bottom', 'duration', 'message', 'systemMaterial']);
+    assert.equal(options.bottom, 168);
     assert.ok(options.systemMaterial instanceof ImmersiveMaterial);
     assert.equal(options.systemMaterial.style, uiMaterial.ImmersiveStyle.THICK);
     assert.equal(options.message, '正在切换网络…');
