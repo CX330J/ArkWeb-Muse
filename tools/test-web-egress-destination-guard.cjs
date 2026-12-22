@@ -9,6 +9,7 @@ const cpp = fs.readFileSync(path.join(root, 'entry/src/main/cpp/web_egress_gate.
 const nativeTest = fs.readFileSync(path.join(__dirname, 'test-web-egress-native.cpp'), 'utf8');
 const allowOutbound = cpp.slice(cpp.indexOf('bool AllowOutbound('), cpp.indexOf('bool SendAll('));
 const serve = cpp.slice(cpp.indexOf('void Serve('), cpp.indexOf('struct RelayJob'));
+const relay = cpp.slice(cpp.indexOf('void Relay('), cpp.indexOf('void DrainClientInput('));
 
 assert.match(cpp, /RELAY_THREAD_STACK_BYTES = 256 \* 1024/);
 assert.match(allowOutbound, /CurrentLocked\(gate, route\).*gate\.route\.upstreamPort == route\.upstreamPort/);
@@ -18,6 +19,16 @@ assert.match(serve, /DirectRequest\(request, headerEnd, host, port, tunnel, forw
 assert.match(serve, /HTTP\/1\.1 403 Forbidden/);
 assert.ok(serve.indexOf('DirectRequest(') < serve.indexOf('Connect("127.0.0.1", route.upstreamPort'),
   'destination validation precedes proxy forwarding');
+assert.match(cpp, /RELAY_DRAIN_CHUNKS = 16/);
+assert.match(relay, /remaining <= 0 \? 0/);
+assert.match(relay, /poll\(pending, 2, timeout\)[^]*?if \(count == 0\) \{\s*return;/);
+assert.match(relay, /AllowOutbound\(route, true\)[^]*?for \(size_t chunk = 0; chunk < RELAY_DRAIN_CHUNKS/);
+assert.match(serve, /if \(tunnel\) \{\s*forward = request;/);
+assert.match(serve, /ShutdownWrite\(client\);\s*DrainClientInput\(client\);/);
+assert.match(cpp, /void DrainClientInput\(int client\)/);
+assert.match(cpp, /ConfigureDirectUpstreamSocket\(fd\)/);
+assert.match(cpp, /SO_KEEPALIVE/);
+assert.match(cpp, /TCP_USER_TIMEOUT/);
 
 for (const host of ['localhost', 'LOCALHOST.', 'a.localhost', '127.0.0.1', '127.1', '0x7f.0.0.1',
   '0177.0.0.1', '2130706433', '10.1.2.3', '100.64.0.1', '100.127.255.254', '172.31.1.1', '0.1.2.3', '192.0.0.1',

@@ -336,6 +336,18 @@ struct FixtureServer {
     std::atomic<size_t> payloadBytes{0};
     std::atomic<bool> releaseReset{false};
     std::atomic<bool> resetIssued{false};
+    mutable std::mutex requestMutex;
+    std::string lastRequest;
+    void ClearLastRequest()
+    {
+        std::lock_guard<std::mutex> lock(requestMutex);
+        lastRequest.clear();
+    }
+    std::string LastRequest() const
+    {
+        std::lock_guard<std::mutex> lock(requestMutex);
+        return lastRequest;
+    }
     // Lives until test process exits, like the production gate owner.
     explicit FixtureServer(bool proxy, bool resetAfterHandshake = false)
     {
@@ -357,6 +369,10 @@ struct FixtureServer {
                                 return;
                             }
                             header += part;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(requestMutex);
+                            lastRequest = header;
                         }
                         if (!Send(client, "HTTP/1.1 200 Connection Established\r\n\r\n")) {
                             close(client);
@@ -389,6 +405,40 @@ struct FixtureServer {
         }).detach();
     }
 };
+
+void TestProxyHeaders(int gate, FixtureServer &proxy)
+{
+    muse::BlockWebEgressGate();
+    Require(muse::OpenWebEgressGate(proxy.port, 0), "open proxy for rewritten HTTP forwarding");
+    proxy.ClearLastRequest();
+    const int client = Dial(gate);
+    const std::string request =
+        "GET http://example.com:80/stream?q=1 HTTP/1.1\r\n"
+        "Host: example.com:80\r\n"
+        "Proxy-Connection: keep-alive\r\n"
+        "Proxy-Authorization: test-only\r\n"
+        "Connection: keep-alive\r\n\r\n";
+    Require(client >= 0 && Send(client, request), "submit plain HTTP request through proxy");
+    Require(Read(client).find("HTTP/1.1 200 Connection Established") == 0,
+        "proxy responds to the rewritten plain HTTP request");
+    close(client);
+    std::string forwarded;
+    for (int attempt = 0; attempt < 100 && forwarded.empty(); attempt++) {
+        forwarded = proxy.LastRequest();
+        if (forwarded.empty()) {
+            usleep(5000);
+        }
+    }
+    Require(forwarded.find("GET /stream?q=1 HTTP/1.1\r\n") == 0 &&
+        forwarded.find("Host: example.com:80\r\n") != std::string::npos &&
+        forwarded.find("Connection: close\r\n") != std::string::npos &&
+        forwarded.find("http://example.com:80") == std::string::npos &&
+        forwarded.find("Proxy-Connection:") == std::string::npos &&
+        forwarded.find("Proxy-Authorization:") == std::string::npos,
+        "proxy rewrites plain HTTP and strips raw proxy headers");
+    muse::BlockWebEgressGate();
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct route after proxy header test");
+}
 
 int Tunnel(int gate, const std::string &authority)
 {
@@ -1076,6 +1126,7 @@ int main()
         "forbidden destination receives 403 before forwarding to mihomo");
     muse::BlockWebEgressGate();
     Require(muse::OpenWebEgressGate(0, 1), "restore direct route after proxy destination validation");
+    TestProxyHeaders(gate, *proxy);
 #ifdef MUSE_TEST_LISTENER_FAULTS
     TestAcceptAcrossImmediateReopen(gate, authority);
 #endif
